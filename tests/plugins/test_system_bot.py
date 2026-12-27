@@ -1525,6 +1525,24 @@ def test_schedule_from_group_draft(bot, qtbot):
     assert js("return input.value") == "整理周报"
     assert not c.data["schedules"] and not c.data["jobs"]
     js("""const form=root.querySelector('.dri-schedule-editor form');
+        form.querySelector('button[type=submit]').click();return true""")
+    assert "日期和时间" in js("return root.querySelector('.dri-schedule-error').textContent")
+    js("""const form=root.querySelector('.dri-schedule-editor form');
+        form.querySelector('input[type=datetime-local]').value='2001-01-01T10:00';
+        form.querySelector('button[type=submit]').click();return true""")
+    assert "晚于现在" in js("return root.querySelector('.dri-schedule-error').textContent")
+    assert not c.data["schedules"]
+    js("root.querySelector('.dri-schedule-times button').click();return true")
+    qtbot.waitUntil(lambda: bool(js("return root.querySelector('input[type=datetime-local]').value")))
+    assert js("return new Date(root.querySelector('input[type=datetime-local]').value).getTime() > Date.now()")
+    assert js("return root.querySelector('.dri-schedule-error').textContent") == ""
+    js("root.querySelector('.dri-schedule-actions button[type=button]').click();return true")
+    qtbot.waitUntil(lambda: bool(js("return !root.querySelector('.dri-schedule-editor')")))
+    assert js("return input.value") == "整理周报"
+    assert not c.data["schedules"]
+    js("""root.querySelector('.pi-settings').close();root.getElementById('dri-schedule').click();return true""")
+    qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('.dri-schedule-editor form')")))
+    js("""const form=root.querySelector('.dri-schedule-editor form');
         const kind=form.querySelectorAll('select')[1];kind.value='every';kind.dispatchEvent(new Event('change'));
         form.querySelector('button[type=submit]').click();return true""")
     qtbot.waitUntil(lambda: bool(c.data["schedules"]))

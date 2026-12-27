@@ -545,6 +545,25 @@ def __drifox_health__(): return False
         self.assertEqual(self.extra_module.size, 2)
         self.assertFalse(live_source._retry)
 
+    def test_repeated_rejections_do_not_pin_rejected_code_or_discard_first_version(self):
+        from drifox_zero import turns
+
+        self.info["system_services"]["turn_bound"] = True
+        old = turns.Version()
+        callback = self.view.View().label
+        self.make_file("view.py", SOURCE.replace('"a"', '"b"'))
+        self.assertTrue(self.refresh(self.path))
+        newer = turns.Version()
+        saved = old._previous.copy()
+        for number in range(5):
+            self.make_file("view.py", SOURCE.replace('"a"', '"c"').replace("n=1", f"n={number}"))
+            self.make_file("services/__init__.py", f"n={number}")
+            self.assertFalse(self.refresh(self.path, self.entry, accepted=False))
+            self.assertEqual(old._previous, saved)
+            self.assertFalse(newer._previous)
+            self.assertEqual(old.run(callback), "a2")
+            self.assertEqual(newer.run(callback), "b2")
+
     def test_failed_registration_rolls_back_functions_and_declarations(self):
         old = self.view.View.scale
         code = old.__code__

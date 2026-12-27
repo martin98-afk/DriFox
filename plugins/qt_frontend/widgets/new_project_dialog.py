@@ -61,6 +61,7 @@ class NewProjectDialog(MaskDialogBase):
     def __init__(self, parent=None, existing_projects=(), *, project_name="", workspaces=()):
         super().__init__(parent)
         self._original_name = project_name
+        self._auto_name = None
         original_key = str(project_name).strip().casefold()
         self._existing = {
             key
@@ -379,6 +380,19 @@ class NewProjectDialog(MaskDialogBase):
             self.add_workspaces(folders)
             a0.acceptProposedAction()
 
+    def suggest_name(self, name: str):
+        """带入搜索词，保留新建模式及重名校验。"""
+        self._name_edit.setText(name)
+        self._name_edit.selectAll()
+
+    def _sync_folder_name(self):
+        # 只有最初由目录推导的名字随主工作区变化，手动改名后保留用户输入。
+        if self._auto_name is None or self.project_name != self._auto_name:
+            self._auto_name = None
+            return
+        self._auto_name = (os.path.basename(self._paths[0]) or self._paths[0]) if self._paths else ""
+        self.suggest_name(self._auto_name)
+
     def add_workspaces(self, paths: list[str]):
         updated = base_paths.normalize_workspace_paths([*self._paths, *paths])
         if updated == self._paths:
@@ -387,16 +401,19 @@ class NewProjectDialog(MaskDialogBase):
         self._paths = updated
         self._render_workspaces()
         if first and not self.project_name and not self._original_name:
-            self._name_edit.setText(os.path.basename(updated[0]) or updated[0])
+            self._auto_name = ""
+            self._sync_folder_name()
             self._name_edit.setFocus()
-            self._name_edit.selectAll()
 
     def _make_primary(self, index):
         self._paths.insert(0, self._paths.pop(index))
+        self._sync_folder_name()
         self._render_workspaces()
 
     def _remove_workspace(self, index):
         self._paths.pop(index)
+        if index == 0:
+            self._sync_folder_name()
         self._render_workspaces()
 
     def _try_create(self):

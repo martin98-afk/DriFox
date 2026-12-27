@@ -7,6 +7,7 @@
 - 展示层只把 ``group_messages_for_display`` 批次里的条目投影成 ``_subagent_quote=True``
   占位，由 UI 层转成 ``custom_type="subagent_mail"`` 的 custom 块渲染。
 """
+
 from __future__ import annotations
 
 import re
@@ -191,7 +192,11 @@ def apply_delivery_to_session(session: Any, payload: Dict[str, Any]) -> bool:
     messages = getattr(session, "messages", None)
     if isinstance(messages, list):
         for m in messages:
-            if isinstance(m, dict) and str(m.get("_delivery_id") or "") == delivery_id and m.get("_hook_injected") is True:
+            if (
+                isinstance(m, dict)
+                and str(m.get("_delivery_id") or "") == delivery_id
+                and m.get("_hook_injected") is True
+            ):
                 return False
     if hasattr(session, "add_user_message"):
         kwargs: Dict[str, Any] = {

@@ -731,7 +731,8 @@ class SystemCleanerCard(QWidget):
         btn_layout = QHBoxLayout(btn_container)
         btn_layout.setContentsMargins(16, 4, 16, 4)
 
-        self._clean_cache_btn = TransparentPushButton("一键清理选中缓存", btn_container)
+        self._clean_cache_btn = TransparentPushButton("扫描中…", btn_container)
+        self._clean_cache_btn.setEnabled(False)
         self._clean_cache_btn.setCursor(Qt.PointingHandCursor)
         self._clean_cache_btn.setMinimumHeight(46)
         self._clean_cache_btn.setStyleSheet(self._clean_cache_btn_style(self._ctx_accent, fs, isDarkTheme()))
@@ -978,35 +979,30 @@ class SystemCleanerCard(QWidget):
         t.finished.connect(t.deleteLater)
         self._scan_worker, self._scan_thread = w, t
         self._is_scanning = True
+        self._clean_cache_btn.setEnabled(False)
+        self._clean_cache_btn.setText("扫描中…")
         t.start()
 
     def _on_scan_done(self, sizes: Dict[str, int]):
         self._is_scanning = False
         self._refresh_btn.setEnabled(True)
 
-        total = 0
-        checked_count = 0
         for cid, row in self._cache_rows.items():
-            sz = sizes.get(cid, 0)
-            row.set_size(sz)
-            if row.is_checked() and sz > 0:
-                total += sz
-                checked_count += 1
-
+            row.set_size(sizes.get(cid, 0))
         self._update_cache_button()
-        self._count_lb.setText(f"共 {len(self._cache_rows)} 项")
         self._set_status("")
 
     def _on_scan_error(self, err: str):
         self._is_scanning = False
         self._refresh_btn.setEnabled(True)
+        self._clean_cache_btn.setText("扫描失败，请刷新")
         self._set_status("扫描失败")
         logger.error(f"[SystemCleaner] 扫描失败: {err}")
 
     # ── 缓存清理 ──
 
     def _on_clean_cache_clicked(self):
-        if self._is_cleaning:
+        if self._is_cleaning or self._is_scanning:
             return
 
         selected = []
@@ -1018,20 +1014,20 @@ class SystemCleanerCard(QWidget):
                 total_size += row.get_size()
 
         if not selected:
-            _styled_cleaner_info(self.window(), "清理缓存", "没有可清理的缓存项。", color_source=self)
             return
 
-        if total_size == 0:
-            _styled_cleaner_info(self.window(), "清理缓存", "选中项已为空，无需清理。", color_source=self)
-            return
-
-        names = "、".join(item.label for item in selected)
+        lines = [f"• {item.label}　{_format_size(self._cache_rows[item.cid].get_size())}" for item in selected]
+        if any(item.cid in {"edits", "deletes"} for item in selected):
+            lines.append("删除备份后，将无法通过这些备份恢复文件。")
+        if any(item.cid == "projects" for item in selected):
+            lines.append("历史会话将无法读取已清理的完整工具输出。")
         reply = _styled_cleaner_confirm(
             self.window(),
-            "确认清理缓存",
-            f"将清理以下 {len(selected)} 项缓存，共释放 {_format_size(total_size)} 磁盘空间：\n"
-            f"{names}\n此操作不可撤销，确认继续？",
+            f"永久删除这 {len(selected)} 项内容？",
+            "\n".join(lines) + f"\n\n预计释放 {_format_size(total_size)}，删除后无法撤销。",
             color_source=self,
+            yes_text="永久删除",
+            no_text="取消",
         )
 
         if not reply:
@@ -1096,7 +1092,7 @@ class SystemCleanerCard(QWidget):
     def _on_clean_error(self, err: str):
         self._is_cleaning = False
         self._clean_cache_btn.setEnabled(True)
-        self._clean_cache_btn.setText("一键清理选中缓存")
+        self._update_cache_button()
         self._refresh_btn.setEnabled(True)
         self._set_status("清理出错")
         logger.error(f"[SystemCleaner] 清理失败: {err}")
@@ -1104,17 +1100,19 @@ class SystemCleanerCard(QWidget):
     # ── 辅助 ──
 
     def _update_cache_button(self):
-        if self._is_cleaning:
+        if self._is_cleaning or self._is_scanning:
             return
 
-        total_size = sum(row.get_contribution() for row in self._cache_rows.values())
-
-        if total_size > 0:
-            self._clean_cache_btn.setText(f"一键清理 · {_format_size(total_size)}")
-            self._clean_cache_btn.setEnabled(True)
+        sizes = [row.get_contribution() for row in self._cache_rows.values() if row.get_contribution()]
+        self._count_lb.setText(f"已选 {len(sizes)} / {len(self._cache_rows)} 项")
+        self._clean_cache_btn.setEnabled(bool(sizes))
+        if sizes:
+            text = f"清理所选 · {_format_size(sum(sizes))}"
+        elif any(row._checkbox.isEnabled() for row in self._cache_rows.values()):
+            text = "请勾选要清理的项目"
         else:
-            self._clean_cache_btn.setText("勾选下方要清理的缓存项")
-            self._clean_cache_btn.setEnabled(False)
+            text = "暂无可清理的文件"
+        self._clean_cache_btn.setText(text)
 
     def _set_status(self, text: str):
         try:
@@ -1146,6 +1144,7 @@ class SystemCleanerCard(QWidget):
                 pass
         self._scan_thread = None
         self._scan_worker = None
+        self._is_scanning = False
 
     def _cleanup_clean(self):
         # 清理 worker 不可中断（删一半会留垃圾）。同 _cleanup_scan：

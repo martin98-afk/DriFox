@@ -26,8 +26,11 @@ def register_services(pool):
     steps = drive_stream(app, root)
     start = time.monotonic()
     ticks = []
+    ready = []
     def tick():
         ticks.append(time.monotonic())
+        if not ready and any(getattr(w, "_first_window_ready", False) for w in app.topLevelWidgets()):
+            ready.append(ticks[-1])
     timer = QTimer(app)
     timer.timeout.connect(tick)
     timer.start(10)
@@ -44,6 +47,8 @@ def register_services(pool):
             write(root/"failure.txt", traceback.format_exc())
         timer.stop()
         write(root/"ticks", repr(ticks))
+        write(root/"ready", repr(ready))
+        write(root/"probe_start", str(start))
         app.quit()
     QTimer.singleShot(0, advance)
 """
@@ -67,25 +72,65 @@ def verify(bundle, output):
         probe = root / "data/plugins/pack-probe"
         (probe / ".drifox-plugin").mkdir(parents=True)
         (probe / "services").mkdir()
-        write(probe / ".drifox-plugin/plugin.json", json.dumps(dict(
-            name="pack-probe", version="1.0.0", api_version=2, components=dict(services=True),
-        )))
+        write(
+            probe / ".drifox-plugin/plugin.json",
+            json.dumps(
+                dict(
+                    name="pack-probe",
+                    version="1.0.0",
+                    api_version=2,
+                    components=dict(services=True),
+                )
+            ),
+        )
         write(probe / "services/__init__.py", _PROBE)
-        env = {k:v for k,v in os.environ.items() if k.upper() in {
-            "PATH","SYSTEMROOT","WINDIR","COMSPEC","PATHEXT","LANG","LC_ALL","LC_CTYPE","TMP","TEMP","TMPDIR"
-        }}
-        env.update(QT_QPA_PLATFORM="offscreen", HOME=str(root/"home"), USERPROFILE=str(root/"home"),
-                   DRIFOX_DATA_DIR=str(root/"data"), DRIFOX_NO_CODEBUDDY_REFRESH="1", DRIFOX_SERVO_SWEEP="0",
-                   DRIFOX_STARTUP_PROBE="1", PYTHON_KEYRING_BACKEND="keyring.backends.fail.Keyring",
-                   NO_PROXY="localhost,127.0.0.1,::1")
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k.upper()
+            in {
+                "PATH",
+                "SYSTEMROOT",
+                "WINDIR",
+                "COMSPEC",
+                "PATHEXT",
+                "LANG",
+                "LC_ALL",
+                "LC_CTYPE",
+                "TMP",
+                "TEMP",
+                "TMPDIR",
+            }
+        }
+        env.update(
+            QT_QPA_PLATFORM="offscreen",
+            HOME=str(root / "home"),
+            USERPROFILE=str(root / "home"),
+            DRIFOX_DATA_DIR=str(root / "data"),
+            DRIFOX_NO_CODEBUDDY_REFRESH="1",
+            DRIFOX_SERVO_SWEEP="0",
+            DRIFOX_STARTUP_PROBE="1",
+            PYTHON_KEYRING_BACKEND="keyring.backends.fail.Keyring",
+            NO_PROXY="localhost,127.0.0.1,::1",
+        )
         remote = root / "data/plugins/pack-ui"
         (remote / ".drifox-plugin").mkdir(parents=True)
         (remote / "ui").mkdir()
-        write(remote / ".drifox-plugin/plugin.json", json.dumps(dict(
-            name="pack-ui", version="1.0.0", api_version=2, components=dict(ui=True),
-            ui_process={"windows":[{"id":"probe-remote"}]}
-        )))
-        write(remote / "ui/__init__.py", """import os
+        write(
+            remote / ".drifox-plugin/plugin.json",
+            json.dumps(
+                dict(
+                    name="pack-ui",
+                    version="1.0.0",
+                    api_version=2,
+                    components=dict(ui=True),
+                    ui_process={"windows": [{"id": "probe-remote"}]},
+                )
+            ),
+        )
+        write(
+            remote / "ui/__init__.py",
+            """import os
 from PyQt5.QtWidgets import QPushButton
 class Probe(QPushButton):
     def __init__(self):
@@ -93,36 +138,50 @@ class Probe(QPushButton):
         self.clicked.connect(lambda: os._exit(38))
 def register_ui(registry):
     registry.register_window('pack-ui','probe-remote',Probe)
-""")
+""",
+        )
         with loopback(project, root):
-            for helper in ("fake_llm.py","verify_zero_stream.py","eol_guard.py"):
-                source = (root/"tools"/helper).read_text(encoding="utf-8")
-                write(probe/"services"/helper,source.replace("from tools.", "from ."))
+            for helper in ("fake_llm.py", "verify_zero_stream.py", "eol_guard.py"):
+                source = (root / "tools" / helper).read_text(encoding="utf-8")
+                write(probe / "services" / helper, source.replace("from tools.", "from ."))
             start = time.monotonic()
             try:
-                run = subprocess.run([str(exe)],cwd=root,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
-                                     timeout=95)
-                write(output/"console.log",run.stdout.decode(errors="replace"))
+                run = subprocess.run(
+                    [str(exe)], cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=95
+                )
+                write(output / "console.log", run.stdout.decode(errors="replace"))
             finally:
-                for file in ("failure.txt", "result.json", "ticks", "stage-stream-live.png", "stage-stream-finished.png"):
-                    if (root/file).exists():
-                        shutil.copy2(root/file,output)
+                for file in (
+                    "failure.txt",
+                    "result.json",
+                    "ticks",
+                    "stage-stream-live.png",
+                    "stage-stream-finished.png",
+                ):
+                    if (root / file).exists():
+                        shutil.copy2(root / file, output)
                 for log in root.rglob("*.log"):
                     shutil.copy2(log, output / log.name)
-            if (root/"failure.txt").exists():
-                raise RuntimeError((root/"failure.txt").read_text())
+            if (root / "failure.txt").exists():
+                raise RuntimeError((root / "failure.txt").read_text())
             run.check_returncode()
-            result = json.loads((root/"result.json").read_bytes())
-            ticks = json.loads((root/"ticks").read_bytes())
-            gaps = sorted((b-a)*1000 for a,b in zip(ticks,ticks[1:]))
-            live = [t for t in ticks if t >= float((root/"stream_start").read_text())]
-            live_gaps = sorted((b-a)*1000 for a,b in zip(live,live[1:]))
-            result.update(stream_p99_ms=round(live_gaps[int(len(live_gaps)*.99)],1),
-                          stream_max_ms=round(live_gaps[-1],1))
-            result.update(first_tick_ms=round((ticks[0]-start)*1000,1),
-                          p99_tick_ms=round(gaps[int(len(gaps)*.99)],1), max_tick_ms=round(gaps[-1],1))
-            write(output/"metrics.json",json.dumps(result,indent=2))
-            print(json.dumps(result,indent=2))
+            result = json.loads((root / "result.json").read_bytes())
+            ticks = json.loads((root / "ticks").read_bytes())
+            registered = float((root / "probe_start").read_text())
+            gaps = sorted((b - a) * 1000 for a, b in zip([registered, *ticks], ticks))
+            live = [t for t in ticks if t >= float((root / "stream_start").read_text())]
+            live_gaps = sorted((b - a) * 1000 for a, b in zip(live, live[1:]))
+            result.update(
+                stream_p99_ms=round(live_gaps[int(len(live_gaps) * 0.99)], 1), stream_max_ms=round(live_gaps[-1], 1)
+            )
+            result.update(
+                first_chat_ready_ms=round((json.loads((root / "ready").read_bytes())[0] - start) * 1000, 1),
+                startup_first_gap_ms=round((ticks[0] - registered) * 1000, 1),
+                p99_tick_ms=round(gaps[int(len(gaps) * 0.99)], 1),
+                max_tick_ms=round(gaps[-1], 1),
+            )
+            write(output / "metrics.json", json.dumps(result, indent=2))
+            print(json.dumps(result, indent=2))
 
 
 if __name__ == "__main__":

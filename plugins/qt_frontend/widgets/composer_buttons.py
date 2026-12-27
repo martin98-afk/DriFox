@@ -1,7 +1,7 @@
 """输入区按钮的绘制和短时悬停过渡。"""
 
 from PyQt5.QtCore import QPointF, QRectF, QSize, Qt, QVariantAnimation
-from PyQt5.QtGui import QIcon, QLinearGradient, QPainter, QPen, QPolygonF
+from PyQt5.QtGui import QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPolygonF
 from PyQt5.QtWidgets import QHBoxLayout, QLabel, QSizePolicy, QToolButton
 
 from ..utils.design_tokens import Animations, Colors, font_size_css, qcolor_from_token
@@ -86,6 +86,34 @@ class ComposerButton(QToolButton):
             size = self.iconSize().width()
             inset = (self.width() - size) // 2
             icon.paint(painter, inset, inset, size, size, Qt.AlignCenter, QIcon.Normal)
+
+
+class AttachmentButton(ComposerButton):
+    """回形针轮廓使用当前主题的文字颜色。"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setAccessibleName("添加附件")
+        self.setToolTip("添加附件（可多选，也可以直接拖入文件）")
+        path = QPainterPath(QPointF(5.5, 14))
+        path.lineTo(5.5, 8)
+        path.arcTo(QRectF(5.5, 1.5, 13, 13), 180, -180)
+        path.lineTo(18.5, 18)
+        path.arcTo(QRectF(9.5, 13.5, 9, 9), 0, -180)
+        path.lineTo(9.5, 8)
+        path.arcTo(QRectF(9.5, 5.5, 5, 5), 180, -180)
+        path.lineTo(14.5, 17)
+        self._clip_path = path
+
+    def _draw_content(self, painter, hover):
+        painter.translate(self.width() / 2, self.height() / 2)
+        painter.rotate(40)
+        painter.scale(0.82, 0.82)
+        painter.translate(-12, -12)
+        ink = qcolor_from_token(Colors.TEXT_ACCENT if hover > 0.5 else Colors.TEXT_SECONDARY)
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(ink, 1.9, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        painter.drawPath(self._clip_path)
 
 
 class EffortButton(ComposerButton):

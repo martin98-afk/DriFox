@@ -228,6 +228,23 @@ def _upsert_frontmatter_shortcut(content: str, shortcut: str) -> str:
 # ── 冲突 / 作用域判定 ──
 
 
+def _portable_keys(shortcut: str) -> str:
+    """与宿主 QShortcut 使用同一解析器，兼容旧配置里保存的本机符号。"""
+    return QKeySequence(shortcut).toString(QKeySequence.PortableText) or shortcut
+
+
+def _display_keys(shortcut: str) -> str:
+    return (QKeySequence(shortcut).toString(QKeySequence.NativeText) or shortcut).replace("+", " + ")
+
+
+def _search_index(cmd: dict) -> str:
+    shortcut = cmd.get("shortcut") or ""
+    native = _display_keys(shortcut)
+    aliases = native.replace("⇧", "Shift+").replace("⌘", "Cmd+").replace("⌥", "Option+").replace("⌃", "Ctrl+")
+    terms = f"/{cmd['name']} {cmd.get('description', '')} {_portable_keys(shortcut)} {native} {aliases}"
+    return "".join(terms.casefold().split())
+
+
 def _find_conflicts(shortcut: str, all_commands: list, exclude_cmd: str = "") -> list:
     """查找已分配相同快捷键的命令列表
 
@@ -240,11 +257,11 @@ def _find_conflicts(shortcut: str, all_commands: list, exclude_cmd: str = "") ->
         冲突的命令 dict 列表
     """
     conflicts = []
-    key = shortcut.lower()
+    key = _portable_keys(shortcut).casefold()
     for cmd in all_commands:
         if cmd["name"] == exclude_cmd:
             continue
-        if cmd.get("shortcut", "") and cmd["shortcut"].lower() == key:
+        if cmd.get("shortcut", "") and _portable_keys(cmd["shortcut"]).casefold() == key:
             conflicts.append(cmd)
     return conflicts
 
@@ -258,7 +275,7 @@ def _collect_conflict_names(all_commands: list) -> set:
     """
     by_key: dict = {}
     for cmd in all_commands:
-        key = (cmd.get("shortcut") or "").lower()
+        key = _portable_keys(cmd.get("shortcut") or "").casefold()
         if key:
             by_key.setdefault(key, []).append(cmd["name"])
     names: set = set()
@@ -412,7 +429,7 @@ class _KeyCapturePopup(QWidget):
             self.close()
             return
         seq = QKeySequence(int(mods) | key)
-        self.key_captured.emit(seq.toString(QKeySequence.NativeText))
+        self.key_captured.emit(seq.toString(QKeySequence.PortableText))
         self.close()
 
 
@@ -507,7 +524,7 @@ class _CommandRow(QFrame):
 
         # 快捷键
         if self._shortcut:
-            keys = self._shortcut.replace("+", "  +  ")
+            keys = _display_keys(self._shortcut)
             shortcut_lb = QLabel(keys, self)
             shortcut_lb.setObjectName("cmdRowShortcut")
             if self._is_conflict:
@@ -531,6 +548,8 @@ class _CommandRow(QFrame):
             shortcut_lb.setStyleSheet(
                 f"color: {_text_color(True)}; font-size: 12px; font-style: italic; background: transparent;"
             )
+        if scope_tooltip and not self._is_conflict:
+            shortcut_lb.setToolTip(scope_tooltip)
         shortcut_lb.setAlignment(Qt.AlignCenter)
         shortcut_lb.setMinimumWidth(60)
         hly.addWidget(shortcut_lb)
@@ -539,6 +558,7 @@ class _CommandRow(QFrame):
         # 编辑按钮
         self.edit_btn = TransparentToolButton(icons.EDIT, self)
         self.edit_btn.setToolTip("设置自定义快捷键")
+        self.edit_btn.setAccessibleName(f"设置 /{self._cmd_name} 的快捷键")
         self.edit_btn.setFixedSize(28, 28)
         self.edit_btn.clicked.connect(lambda: self.edit_clicked.emit(self._cmd_name))
         hly.addWidget(self.edit_btn)
@@ -546,7 +566,8 @@ class _CommandRow(QFrame):
         # 恢复按钮
         if self._is_customized:
             self.restore_btn = TransparentToolButton(icons.RETURN, self)
-            self.restore_btn.setToolTip("恢复系统配置")
+            self.restore_btn.setToolTip("恢复默认快捷键")
+            self.restore_btn.setAccessibleName(f"恢复 /{self._cmd_name} 的默认快捷键")
             self.restore_btn.setFixedSize(28, 28)
             self.restore_btn.clicked.connect(lambda: self.restore_clicked.emit(self._cmd_name))
             hly.addWidget(self.restore_btn)
@@ -566,7 +587,7 @@ class _CommandRow(QFrame):
         self._is_customized = is_customized
         self._is_conflict = is_conflict
         if shortcut:
-            self._shortcut_lb.setText(shortcut.replace("+", "  +  "))
+            self._shortcut_lb.setText(_display_keys(shortcut))
             if is_conflict:
                 self._shortcut_lb.setProperty("keepStyle", True)
                 self._shortcut_lb.setStyleSheet(
@@ -765,16 +786,17 @@ class ShortcutManagerCard(QWidget):
             hly.addStretch(1)
 
         self._search = QLineEdit(header)
-        self._search.setPlaceholderText("搜索命令…")
+        self._search.setPlaceholderText("搜索命令或快捷键")
+        self._search.setAccessibleName("搜索命令或快捷键")
         self._search.setClearButtonEnabled(True)
-        self._search.setFixedWidth(160)
+        self._search.setMaximumWidth(260)
         self._search_padding = "2px 8px" if self._embedded else "4px 8px"
         self._search.setStyleSheet(
             f"background: rgba(128,128,128,0.1); border-radius: 8px;"
             f" padding: {self._search_padding}; color: {_text_color()};"
         )
         self._search.textChanged.connect(self._on_search)
-        hly.addWidget(self._search)
+        hly.addWidget(self._search, 1)
 
         self._refresh_btn = TransparentToolButton(icons.SYNC, header)
         self._refresh_btn.setToolTip("刷新")
@@ -894,7 +916,15 @@ class ShortcutManagerCard(QWidget):
     # ── 搜索过滤 ──
 
     def _on_search(self, text: str):
-        self._render_list(text)
+        # 只切换可见性，不在每次按键时重建控件、查询自定义文件。
+        query = "".join(text.casefold().split())
+        matches = 0
+        for row in self._rows:
+            match = query in row.search_index
+            row.setVisible(match)
+            matches += match
+        self._empty.setText("没有匹配的命令或快捷键" if query else "暂无命令数据")
+        self._empty.setVisible(not matches)
 
     # ── 渲染列表 ──
 
@@ -909,14 +939,7 @@ class ShortcutManagerCard(QWidget):
         fs = getattr(self, "_cached_font_size", 14)
         conflict_names = _collect_conflict_names(self._all_commands)
 
-        filtered = self._all_commands
-        if filter_text:
-            ft = filter_text.strip().lower()
-            filtered = [
-                c for c in self._all_commands if ft in c["name"].lower() or ft in c.get("description", "").lower()
-            ]
-
-        for cmd in filtered:
+        for cmd in self._all_commands:
             name = cmd["name"]
             shortcut = cmd.get("shortcut", "")
             description = cmd.get("description", "")
@@ -933,13 +956,13 @@ class ShortcutManagerCard(QWidget):
                 parent=self._content,
                 is_conflict=name in conflict_names,
             )
+            row.search_index = _search_index(cmd)
             row.edit_clicked.connect(self._on_edit)
             row.restore_clicked.connect(self._on_restore)
             self._content_layout.addWidget(row)
             self._rows.append(row)
 
-        self._empty.setText("没有匹配的命令" if filter_text else "暂无命令数据")
-        self._empty.setVisible(len(filtered) == 0)
+        self._on_search(filter_text)
 
         self._retheme()
 
@@ -1048,8 +1071,8 @@ class ShortcutManagerCard(QWidget):
             dialog = ConfirmDialog(
                 title="快捷键冲突",
                 content=(
-                    f"快捷键「{key_str}」已被以下命令占用：\n{conflict_names}\n\n"
-                    f"同一按键绑多条命令时 Qt 判定为歧义，两条都不会触发。\n"
+                    f"快捷键「{_display_keys(key_str)}」已被以下命令占用：\n{conflict_names}\n\n"
+                    f"同一快捷键绑定多个命令会导致它们都无法触发。\n"
                     f"仍要分配给 /{cmd_name} 吗？（将清空对方的绑定）"
                 ),
                 confirm_text="覆盖",

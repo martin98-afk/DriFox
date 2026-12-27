@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """ChatBackend.deliver_internal_message: _subagent_mail 贯穿测试（真实类方法执行）。"""
+
 import threading
 from queue import Queue
 from types import SimpleNamespace
@@ -67,9 +68,12 @@ def test_busy_deliver_prewrites_session_and_hook_queue_and_emits_once():
     body, hk, _, envelope = _env_payload()
     full_text = f"子代理进展 [explore] prompt (thread_id=th1, turn_id=t1)\n{body}"
 
-    assert b.deliver_internal_message(
-        full_text, event_id="ev-b1", hook_event=hk, expected_session_id="s1", subagent_mail=envelope
-    ) is True
+    assert (
+        b.deliver_internal_message(
+            full_text, event_id="ev-b1", hook_event=hk, expected_session_id="s1", subagent_mail=envelope
+        )
+        is True
+    )
 
     # 1) 预写入 session 恰好一条
     assert len(sess.messages) == 1
@@ -93,9 +97,13 @@ def test_busy_deliver_prewrites_session_and_hook_queue_and_emits_once():
 def test_deliver_duplicate_against_session_writes_only_once():
     b, sess, q = _mk_backend(busy=True)
     _, _, _, envelope = _env_payload()
-    assert b.deliver_internal_message("正文", event_id="dup-1", hook_event="SubAgentMessage", expected_session_id="s1", subagent_mail=envelope)
+    assert b.deliver_internal_message(
+        "正文", event_id="dup-1", hook_event="SubAgentMessage", expected_session_id="s1", subagent_mail=envelope
+    )
     # 第二次投递同一个 event_id（从 inbox 超时重试并发进来）
-    assert b.deliver_internal_message("正文", event_id="dup-1", hook_event="SubAgentMessage", expected_session_id="s1", subagent_mail=envelope)
+    assert b.deliver_internal_message(
+        "正文", event_id="dup-1", hook_event="SubAgentMessage", expected_session_id="s1", subagent_mail=envelope
+    )
     assert len(sess.messages) == 1
     # hook 队列里也只有第一条
     assert q.qsize() == 1
@@ -105,7 +113,13 @@ def test_deliver_duplicate_against_session_writes_only_once():
 def test_idle_deliver_persists_and_envelope_survives_merge():
     b, sess, q = _mk_backend(busy=False)
     _, _, _, envelope = _env_payload(body="空闲正文", event_id="id-66")
-    ok = b.deliver_internal_message("完整文本\n空闲正文", event_id="id-66", hook_event="SubAgentMessage", expected_session_id="s1", subagent_mail=envelope)
+    ok = b.deliver_internal_message(
+        "完整文本\n空闲正文",
+        event_id="id-66",
+        hook_event="SubAgentMessage",
+        expected_session_id="s1",
+        subagent_mail=envelope,
+    )
     assert ok is True
     assert len(sess.messages) == 1 and q.qsize() == 0
     assert sess.messages[0]["_subagent_mail"]["body"] == "空闲正文"
@@ -204,8 +218,9 @@ def test_answer_receipt_replaces_only_its_quote_and_survives_old_worker_snapshot
     b, sess, _ = _mk_backend(False)
     body, hk, _, mail = _env_payload()
     for key in ("q1", "q2"):
-        assert b.deliver_internal_message(body, expected_session_id="s1", event_id=key, hook_event=hk,
-                                          subagent_mail={**mail, "kind": "question"})
+        assert b.deliver_internal_message(
+            body, expected_session_id="s1", event_id=key, hook_event=hk, subagent_mail={**mail, "kind": "question"}
+        )
     old = deepcopy(sess.messages)
     b.mark_mail_answered("other", "q1")
     b.mark_mail_answered("s1", "q1")

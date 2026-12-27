@@ -620,6 +620,7 @@ def _replace(item: Change, codes, undo, *, versioned=False):
         fn = inspect.unwrap(fn)
         if not isinstance(fn, types.FunctionType) or fn.__globals__ is not vars(item.module):
             raise ValueError(f"{qualname} 由外部实现，不能替换")
+        reference = fn
         if versioned:
             from ._versions import preserve
 
@@ -648,6 +649,8 @@ def _replace(item: Change, codes, undo, *, versioned=False):
             if value is not None
         }
         _set(undo, fn, "__kwdefaults__", kw or None)
+        if before is not None and reference is not fn:
+            _set(undo, reference, "__signature__", inspect.signature(fn))
 
 
 def _module_name(name, directory, path):

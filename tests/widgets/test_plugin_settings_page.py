@@ -421,6 +421,25 @@ def test_settings_search_opens_matching_page(env, qapp):
     card._nav_search.clear()
     assert not card._nav_buttons["plugins"].isHidden()
 
+
+@pytest.mark.parametrize("by_keyboard", [True, False])
+def test_settings_search_routes_to_matching_plugin(env, qtbot, fresh_ui_registry, by_keyboard):
+    from PyQt5.QtCore import Qt
+
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+
+    fresh_ui_registry.register_settings_card("browser", "browser-config", "浏览器自定义配置", QWidget)
+    card = LLMSettingsCard()
+    qtbot.addWidget(card)
+    card._nav_search.setText("浏览器 自定义")
+    assert card.pluginSettingsPage is None
+    if by_keyboard:
+        qtbot.keyClick(card._nav_search, Qt.Key_Return)
+    else:
+        card._nav_buttons["plugins"].click()
+    assert card.showing_plugin_settings("browser")
+
+
 def test_type_combo_filters_by_component(env, qapp):
     """类型下拉按组件能力过滤，并与状态 chips 叠加（AND）；「已停用」档已移除"""
     page = page_mod.PluginSettingsPage()

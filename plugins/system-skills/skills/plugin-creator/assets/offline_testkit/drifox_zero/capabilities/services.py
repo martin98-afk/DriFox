@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 from weakref import ref
 
+from drifox_zero import turns
 from drifox_zero.capabilities import catalog
 from drifox_zero.capabilities.injection import defer_activation, refresh_services
 from drifox_zero.capabilities.pool import CapabilityDenied, CapabilityPool
@@ -83,6 +84,8 @@ class _GroupHandle:
             # 只发布变动的操作，保留其余绑定身份。整组授权、冲突检查和撤销仍共用一份记录。
             current = _ProviderBatch()
             current.entries = before.entries | batch.entries
+            for key, entry in batch.entries.items():
+                turns.advance(before.entries[key], entry, original[key[0]])
             publication.batch = current
             publication.actions = snapshot
             effects = reg._publish_providers(batch, replace=True)
@@ -133,7 +136,7 @@ class _Publication:
                         and publication._live()
                         and publication._dependencies_live()
                     ):
-                        return publication.actions[cid]
+                        return turns.resolve(entry, publication.actions[cid])
             raise CapabilityDenied(plugin, cid, set(), reason="disposed")
 
         def invoke(*args, **kwargs):
@@ -299,7 +302,18 @@ def prepare_swap(registry, retired, candidates):
                 effects.update(registry._effects.get(key, {}))
         for key, publication in incoming.items():
             publication.scope.pending_setups.pop(publication._activate, None)
-            registry._entries[key] = publication.batch.entries[key]
+            entry = publication.batch.entries[key]
+            if key in before and turns.has_sessions():
+                old = before[key].publication()
+                if old is not None and not old.dependencies and not publication.dependencies:
+                    # 只迁移独立函数。绑定管理器、进程代理和注入的动作由各自生命周期管理。
+                    action = old.actions[key[0]]
+                    new_action = publication.actions[key[0]]
+                    if (inspect.isfunction(action) and not action.__closure__ and inspect.isfunction(new_action)
+                            and not new_action.__closure__ and
+                            inspect.iscoroutinefunction(action) == inspect.iscoroutinefunction(new_action)):
+                        turns.advance(before[key], entry, action)
+            registry._entries[key] = entry
             changed.setdefault(key[1], set()).add(key[0])
             effects.update(registry._effects.get(key, {}))
         if changed:

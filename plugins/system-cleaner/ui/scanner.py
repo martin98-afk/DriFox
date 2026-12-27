@@ -30,6 +30,8 @@ def _drifox_dir() -> Path:
     PyInstaller打包: ~/.drifox（用户 home 目录，可写）
     macOS .app: ~/Library/Application Support/Drifox/.drifox
     """
+    if override := os.environ.get("DRIFOX_DATA_DIR"):
+        return Path(override)
     if not hasattr(sys, "_MEIPASS") and not getattr(sys, "frozen", False):
         return Path(".drifox")
     if sys.platform == "darwin":
@@ -65,14 +67,14 @@ class CleanerItem(NamedTuple):
 
 
 CACHE_DEFS: List[CleanerItem] = [
-    # 备份顶层两类：edits=编辑类（可安全清），deletes=删除类（误删恢复手段，默认保留）
+    # 清除任一备份都会丢失恢复能力，需由用户主动选择。
     CleanerItem(
         "edits",
         "copy",
         "编辑类备份",
         "backups/edits",
         True,
-        True,
+        False,
         "AI 修改文件前的自动备份，可用于回滚；清掉后旧编辑无法撤销",
     ),
     CleanerItem(
@@ -86,12 +88,10 @@ CACHE_DEFS: List[CleanerItem] = [
     ),
     CleanerItem("logs", "file", "日志文件", "logs", False, True, "运行日志，排查问题时有用"),
     CleanerItem("cache", "database", "应用缓存", "cache", True, False, "可重建的离线缓存"),
-    CleanerItem("screenshots", "camera", "截图文件", "screenshots", False, True),
+    CleanerItem("screenshots", "camera", "截图文件", "screenshots", False, False, "删除本地截图，历史消息中的图片可能无法打开"),
     CleanerItem("archived", "archive", "归档会话", "archived", False, False),
     CleanerItem("share_sessions", "upload", "分享会话文件", "share/sessions", False, False),
-    # 工具执行结果缓存:plugins/tool_runtime/execution/tool_result_persister.py 写入
-    # {app_data_dir}/projects/{session_id}/tool-results/,属于可重建的离线缓存。
-    CleanerItem("projects", "wrench", "工具缓存结果", "projects", True, True),
+    CleanerItem("projects", "wrench", "工具执行结果", "projects", True, False, "清除后，历史会话将无法读取已保存的完整工具输出"),
 ]
 
 
@@ -109,6 +109,25 @@ def _format_size(n: int) -> str:
     if n >= 1024:
         return f"{n / 1024:.1f} KB"
     return f"{n} B"
+
+
+def _item_dirs(root: Path, item: CleanerItem):
+    """扫描和清理共用相同范围，跳过指向其他目录的链接。"""
+    directory = root
+    for part in Path(item.rel_path).parts:
+        directory /= part
+        if directory.is_symlink() or directory.is_junction() or not directory.is_dir():
+            return
+    if item.cid != "projects":
+        yield directory
+        return
+    # projects 还存放其他会话数据。仅处理持久化器写入的 tool-results。
+    for session in directory.iterdir():
+        if session.is_symlink() or session.is_junction() or not session.is_dir():
+            continue
+        results = session / "tool-results"
+        if results.is_dir() and not results.is_symlink() and not results.is_junction():
+            yield results
 
 
 def _calc_dir_size(path: Path, dir_mode: bool) -> int:
@@ -136,7 +155,7 @@ def _walk_dir_size(path: Path) -> int:
             with os.scandir(cur) as it:
                 for entry in it:
                     try:
-                        if entry.is_dir(follow_symlinks=False):
+                        if entry.is_dir(follow_symlinks=False) and not entry.is_junction():
                             stack.append(entry.path)
                         elif entry.is_file(follow_symlinks=False):
                             total += entry.stat(follow_symlinks=False).st_size
@@ -266,6 +285,8 @@ def _delete_cache(path: Path, dir_mode: bool):
     try:
         for entry in path.iterdir():
             try:
+                if entry.is_symlink() or entry.is_junction():
+                    continue
                 if entry.is_dir():
                     _rmtree_force(entry)
                 else:
@@ -379,8 +400,11 @@ class _ScanWorker(QObject):
             for item in CACHE_DEFS:
                 if self._cancelled:
                     return
-                full = self._drifox_dir / item.rel_path
-                sizes[item.cid] = _calc_dir_size(full, item.dir_mode)
+                sizes[item.cid] = 0
+                for folder in _item_dirs(self._drifox_dir, item):
+                    if self._cancelled:
+                        return
+                    sizes[item.cid] += _calc_dir_size(folder, item.dir_mode)
             if self._cancelled:
                 return
             self.finished.emit(sizes)
@@ -408,11 +432,12 @@ class _CleanWorker(QObject):
             freed: Dict[str, int] = {}
             for item in self._targets:
                 self.progress.emit(item.label)
-                full = self._drifox_dir / item.rel_path
-                before = _calc_dir_size(full, item.dir_mode)
-                _delete_cache(full, item.dir_mode)
-                after = _calc_dir_size(full, item.dir_mode)
-                freed[item.cid] = before - after
+                freed[item.cid] = 0
+                for folder in _item_dirs(self._drifox_dir, item):
+                    before = _calc_dir_size(folder, item.dir_mode)
+                    _delete_cache(folder, item.dir_mode)
+                    after = _calc_dir_size(folder, item.dir_mode)
+                    freed[item.cid] += max(0, before - after)
             self.finished.emit(freed)
         except Exception as e:
             self.error.emit(f"{e}\n{traceback.format_exc()}")

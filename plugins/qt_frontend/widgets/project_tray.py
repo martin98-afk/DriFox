@@ -291,21 +291,34 @@ class _ProjectMenu(TrayMenu):
         names = list(dict.fromkeys([tray.project, *tray.list_projects()]))
         self.projects.set_names(names, get_icon("folder"), checked=-1 if tray.temporary else 0)
         layout.addWidget(self._divider(panel))
-        buttons = []
-        for text, signal in (
-            ("临时会话", tray.temporarySelected),
-            ("新建项目", tray.createRequested),
-        ):
-            action = QPushButton(text, panel)
-            action.clicked.connect(self.close)
-            action.clicked.connect(signal)
-            buttons.append(action)
-            if text == "临时会话":
-                self.temporary_action = action
-                action.setToolTip("切换为临时会话（不进入历史）")
-                if tray.temporary:
-                    break
+        self.temporary_action = QPushButton("临时会话", panel)
+        self.temporary_action.clicked.connect(self.close)
+        self.temporary_action.clicked.connect(tray.temporarySelected)
+        self.temporary_action.setToolTip("切换为临时会话（不进入历史）")
+        buttons = [self.temporary_action]
+        if not tray.temporary:
+            self.create_action = QPushButton("新建项目", panel)
+            self.create_action.clicked.connect(self._request_create)
+            buttons.append(self.create_action)
+            self.empty.setText("没有匹配的项目，按回车新建")
         add_tray_actions(layout, buttons)
+
+    def _choose_current(self):
+        if not self.tray.temporary and self.projects.currentItem() is None:
+            self._request_create()
+        else:
+            super()._choose_current()
+
+    def _request_create(self):
+        if not self.isVisible():
+            return
+        name = self.search.text().strip() if self.projects.currentItem() is None else ""
+        tray = self.tray
+        self.close()
+        if name:
+            tray.createNamedRequested.emit(name)
+        else:
+            tray.createRequested.emit()
 
     def _select(self, item):
         self.tray.projectSelected.emit(item.text())
@@ -536,6 +549,7 @@ class ProjectTray(QFrame):
     projectSelected = pyqtSignal(str)
     temporarySelected = pyqtSignal()
     createRequested = pyqtSignal()
+    createNamedRequested = pyqtSignal(str)
 
     def __init__(self, project, list_projects, parent, host=None):
         super().__init__(parent)

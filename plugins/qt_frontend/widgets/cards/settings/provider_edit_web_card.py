@@ -106,7 +106,7 @@ class _EmbeddedProviderSection:
         return {
             "title": title,
             "back_to": back_to,
-            "back_label": "返回供应商墙" if back_to == "wall" else "返回供应商",
+            "back_label": "返回模板列表" if back_to == "wall" else "返回供应商",
             "sections": schema.get("sections", []),
             "values": form._values(),
         }

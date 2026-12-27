@@ -3791,7 +3791,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         )
         self._project_tray.projectSelected.connect(self._select_welcome_project)
         self._project_tray.temporarySelected.connect(self._select_welcome_temporary)
-        self._project_tray.createRequested.connect(self._on_project_open_folder_btn)
+        # 等输入框处理完回车、浮层关闭后再进入模态循环，避免销毁仍在处理按键的控件。
+        self._project_tray.createRequested.connect(self._on_project_open_folder_btn, Qt.QueuedConnection)
+        self._project_tray.createNamedRequested.connect(self._create_project_from_search, Qt.QueuedConnection)
         self._composer_tray = ComposerTray(
             self._bottom_input_layout,
             self._input_card_wrapper,
@@ -4552,7 +4554,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     # 单帧 UI 插件装载预算：本帧累计装载耗时达到预算即让出事件循环一帧。
     # 快插件（几十 ms）打包在同一帧连续装载，避免逐个让帧引入的调度间隙
     # （实测 25 个插件因此拖出 4.7s 总窗口）；慢插件独占一帧后仍会让出。
-    _UI_PLUGIN_FRAME_BUDGET_MS = 60
+    _UI_PLUGIN_FRAME_BUDGET_MS = 8
 
     def _load_all_ui_plugins(self, on_done=None):
         """加载所有已启用的 UI 插件
@@ -4695,7 +4697,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             loaded += 1
         frame_spent += cost_ms
 
-        next_call = lambda: self._load_ui_plugins_step(plugin_dirs, idx + 1, loaded, on_done, 0.0)  # noqa: E731
         if frame_spent >= self._UI_PLUGIN_FRAME_BUDGET_MS:
             logger.info(
                 f"[MainWidget] UI 插件 {name} 装载耗时 {cost_ms:.0f}ms（本帧累计 {frame_spent:.0f}ms，让出事件循环）"
@@ -4708,7 +4709,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 ),
             )
         else:
-            next_call()
+            self._load_ui_plugins_step(plugin_dirs, idx + 1, loaded, on_done, frame_spent)
 
     def _build_ui_context(self) -> Dict[str, Any]:
         """构建 UI 插件的上下文 dict
@@ -8154,6 +8155,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """首次点击前准备浮层和本地页面，显示时再取最新模型目录。"""
         self._ensure_model_selector_card_content()
         self._model_selector_card.prepare_view()
+
+    def _open_model_selector_for_draft(self):
+        # 通知在主窗口上。切换会话或打开设置后，不能弹出后台会话的选模框。
+        if self.current_model_btn.isVisible() and not self._model_selector_visible():
+            self.current_model_btn.click()
 
     def _toggle_model_selector_card(self):
         """切换模型选择浮层的显示"""
@@ -11666,7 +11672,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """注册工具热重载风险通知监听（进程级一次，多窗口只注册首个）
 
         PluginToolWatcher 检测到插件工具目录变更并完成重扫后，后台线程触发
-        listener → 桥接信号 QueuedConnection 到主线程 → 弹 MaskDialog 风险通知。
+        listener → 桥接信号 QueuedConnection 到主线程 → 显示非阻塞提醒。
         仅 watcher 轮询路径触发；启动对齐 / 插件启停的重扫不触发（用户已知情）。
         """
         if OpenAIChatToolWindow._tool_reload_notice_registered:
@@ -11691,9 +11697,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     @staticmethod
     def _on_tool_reload_notice():
-        """主线程槽：工具热重载完成 → 弹风险通知（MaskDialog 风格）"""
+        """工具更新不打断输入，短时间内多次保存只显示一条提醒。"""
         try:
-            from .widgets.common_dialogs import InfoDialog
+            from .qt.info_bar import InfoBarIcon
 
             cfg = base_settings()
             if not cfg.tool_reload_risk_notice.value:
@@ -11707,23 +11713,31 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                         break
             if parent is None:
                 return
-            dialog = InfoDialog(
-                title="工具热重载完成",
-                content=(
-                    "检测到工具插件已被热重载，模型可用的工具定义已更新。\n\n"
-                    "请注意：\n"
-                    "• 正在进行的对话仍使用重载前的工具列表，新工具需新开对话才生效\n"
-                    "• 历史会话中已记录的工具调用可能与新定义存在差异\n"
-                    "• 若工具不可用或调用异常，请检查插件代码后重试"
-                ),
-                confirm_text="知道了",
-                dismiss_text="不再提醒",
+            for notice in parent.findChildren(InfoBar, options=Qt.FindDirectChildrenOnly):
+                if notice.property("toolReloadNotice") and not notice.isHidden():
+                    return
+            bar = InfoBar(
+                InfoBarIcon.INFORMATION,
+                "工具已更新",
+                "正在执行的任务仍使用旧版。新对话可使用新版工具。",
+                position=InfoBarPosition.TOP,
+                duration=8000,
                 parent=parent,
             )
-            dialog.dismissed.connect(lambda: cfg.set(cfg.tool_reload_risk_notice, False, save=True))
-            dialog.exec_()
+            bar.setProperty("toolReloadNotice", True)
+            mute = PushButton("不再提醒", bar)
+            mute.setAccessibleName("不再提醒工具更新")
+            bar.contentLabel.setToolTip("历史记录中的工具调用可能与新版不同。")
+
+            def disable_notices():
+                cfg.set(cfg.tool_reload_risk_notice, False, save=True)
+                bar.close()
+
+            mute.clicked.connect(disable_notices)
+            bar.addWidget(mute)
+            bar.show()
         except Exception as e:
-            logger.warning(f"[ToolReloadNotice] 弹框失败: {e}")
+            logger.warning(f"[ToolReloadNotice] 显示提醒失败: {e}")
 
     @classmethod
     def _win_alive(cls, win, attr: str = "") -> bool:
@@ -23769,13 +23783,22 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             warning = getattr(self, "_missing_model_warning", None)
             if OpenAIChatToolWindow._qt_widget_alive(warning) and warning.isVisible():
                 return
-            self._missing_model_warning = InfoBar.warning(
-                "请先选择模型",
-                "点击输入框下方的「选择模型」，选择模型或添加供应商。",
+            from .qt.controls import PrimaryPushButton
+            from .qt.info_bar import InfoBarIcon
+
+            warning = self._missing_model_warning = InfoBar(
+                InfoBarIcon.WARNING,
+                "消息未发送",
+                "请先选择模型或添加供应商。",
                 parent=TabManagerWindow.get_instance() or self.window(),
-                duration=4000,
+                duration=7000,
                 position=InfoBarPosition.TOP,
             )
+            choose = PrimaryPushButton("选择模型", warning)
+            warning.addWidget(choose)
+            choose.clicked.connect(warning.close)
+            choose.clicked.connect(self._open_model_selector_for_draft)
+            warning.show()
             return
 
         # 检查当前模型是否支持视觉（effective：声明_支持图像非空时以声明为准，P1-9 批 d）
@@ -29273,7 +29296,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """拖入文件夹时也可继续添加其他工作区。"""
         self._on_project_open_folder_btn(folder_path)
 
-    def _on_project_open_folder_btn(self, folder_path: str = ""):
+    def _create_project_from_search(self, name: str):
+        self._on_project_open_folder_btn(suggested_name=name)
+
+    def _on_project_open_folder_btn(self, folder_path: str = "", *, suggested_name: str = ""):
         """新建项目入口，遮罩覆盖顶层窗口。"""
         from .widgets.new_project_dialog import NewProjectDialog
 
@@ -29281,6 +29307,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             parent=self.window(),
             existing_projects=self.history_manager.get_projects() if self.history_manager else [],
         )
+        if suggested_name:
+            dialog.suggest_name(suggested_name)
         if folder_path:
             dialog.add_workspaces([folder_path])
         dialog.created.connect(self._on_project_created_from_dialog)

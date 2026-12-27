@@ -463,7 +463,8 @@ class RuntimeComponentLoader:
                 del self._offers[path]
         from drifox_zero import turns
 
-        turns.invalidate(self._registry)
+        for table in turns.snapshots(self._registry):
+            getattr(table, self._unregister_attr)(source)
         unregister = getattr(self._registry, self._unregister_attr)
         unregister(source)
         self._sources.discard(source)

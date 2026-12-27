@@ -414,7 +414,13 @@ def test_project_drafts_survive_switch_and_blocked_send(ui_app, qtbot, monkeypat
         assert window._missing_model_warning is warning
         assert not editor.send_btn.is_stop_mode() and editor.send_btn._send_enabled
         assert editor.toPlainText() == "第二份"
-        warning.close()
+        ui_capture(ui_app["tm"], "choose-model")
+        choose_model = next(b for b in warning.findChildren(QPushButton) if b.text() == "选择模型")
+        QTest.mouseClick(choose_model, Qt.LeftButton)
+        qtbot.waitUntil(window._model_selector_visible)
+        assert editor.toPlainText() == "第二份"
+        window._model_selector_card.dismiss()
+        qtbot.waitUntil(window._model_selector_card.isHidden)
     finally:
         window._on_project_selected(origin)
 

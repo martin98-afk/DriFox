@@ -1810,10 +1810,31 @@ class MessageCard(SimpleCardWidget):
         try:
             from ..ui_plugin_registry import UIPluginRegistry
 
-            for key, info in UIPluginRegistry.get_instance().get_welcome_tabs().items():
-                specs.append((key, self._strip_label_emoji(info.label)))
+            tabs = UIPluginRegistry.get_instance().get_welcome_tabs()
+            specs.extend((key, self._strip_label_emoji(info.label)) for key, info in tabs.items())
         except Exception:
-            pass
+            return specs
+
+        # 去掉前缀图标后可能只剩两个同名的「用量」。仅在重名时查询插件显示名。
+        from collections import Counter
+
+        counts = Counter(label for _, label in specs)
+        if all(n == 1 for n in counts.values()):
+            return specs
+
+        from ..dependencies import extensions_manager, plugin_display
+
+        manager = extensions_manager()
+        used = {label for key, label in specs if key not in tabs or counts[label] == 1}
+        for index, (key, label) in enumerate(specs):
+            if key not in tabs or counts[label] == 1:
+                continue
+            plugin = manager.get_plugin(tabs[key].plugin_name) if manager.is_initialized() else None
+            name = plugin_display.plugin_display_name(plugin.manifest) if plugin else ""
+            if not name or name in used:
+                name = f"{label} · {key}"
+            specs[index] = (key, name)
+            used.add(name)
         return specs
 
     def _build_welcome_mode_tabs(self, parent_layout):

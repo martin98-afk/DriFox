@@ -3,7 +3,6 @@
 from types import SimpleNamespace
 
 import pytest
-
 from drifox_zero.capabilities.registry import CapabilityRegistry
 from drifox_zero.capabilities.scope import PluginScope
 from drifox_zero.loaders import service_loader

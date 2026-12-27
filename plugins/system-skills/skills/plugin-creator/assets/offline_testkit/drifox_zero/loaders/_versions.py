@@ -33,7 +33,8 @@ def _dispatcher(count, kind):
         f"    {prefix}def route(*args, **kwargs):\n"
         f"        if False: ({names})\n"
         f"        {result}dispatch(*args, **kwargs){end}\n"
-        "    return route\n", namespace,
+        "    return route\n",
+        namespace,
     )
     return namespace["factory"](*([None] * count)).__code__
 
@@ -55,7 +56,9 @@ def preserve(fn, undo, namespace=None):
         def dispatch(*args, **kwargs):
             return turns.resolve(impl, impl)(*args, **kwargs)
 
-        kind = "async" if inspect.iscoroutinefunction(fn) else "generator" if inspect.isgeneratorfunction(fn) else "sync"
+        kind = (
+            "async" if inspect.iscoroutinefunction(fn) else "generator" if inspect.isgeneratorfunction(fn) else "sync"
+        )
         code = _dispatcher(len(fn.__closure__ or ()), kind).replace(co_names=(key,))
         undo.callback(fn.__globals__.pop, key, None)
         fn.__globals__[key] = dispatch
@@ -66,7 +69,7 @@ def preserve(fn, undo, namespace=None):
             fn.__signature__ = inspect.signature(fn)
         undo.callback(setattr, fn, "__code__", fn.__code__)
         fn.__code__ = code
-    turns.remember(impl, _clone(impl, namespace if namespace is not None else impl.__globals__))
+    turns.remember(impl, _clone(impl, namespace if namespace is not None else impl.__globals__.copy()), undo=undo)
     return impl
 
 

@@ -15,6 +15,8 @@ from types import MethodType
 
 from loguru import logger
 
+from drifox_zero import turns
+
 
 def is_owner_thread() -> bool:
     return threading.current_thread() is threading.main_thread()
@@ -78,6 +80,8 @@ class MainLoop:
         return detach
 
     def post(self, callback):
+        if version := turns.current():
+            callback = partial(version.run, callback)
         with self._condition:
             if self._adapter is not None:
                 self._adapter.post(callback)
@@ -325,8 +329,6 @@ class Worker:
             return
         self._worker_stop.clear()
         self._worker_running = True
-        from drifox_zero import turns
-
         version = turns.current()
         self._worker_thread = threading.Thread(
             target=version.run if version else self._execute, args=(self._execute,) if version else (),
@@ -384,6 +386,8 @@ class TaskPool:
         self._executor = ThreadPoolExecutor(thread_name_prefix="drifox-task")
 
     def start(self, task):
+        if version := turns.current():
+            return self._executor.submit(version.run, task.run)
         return self._executor.submit(task.run)
 
 

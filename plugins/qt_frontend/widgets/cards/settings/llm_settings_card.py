@@ -73,6 +73,7 @@ class _SettingsNavButton(QToolButton):
     def __init__(self, parent):
         super().__init__(parent)
         self._progress = 0.0
+        self.search_target = False
         self._motion = QVariantAnimation(self)
         self._motion.valueChanged.connect(self._set_progress)
 
@@ -93,9 +94,13 @@ class _SettingsNavButton(QToolButton):
 
     def paintEvent(self, a0):
         super().paintEvent(a0)
-        if self._progress <= 0:
+        if self._progress <= 0 and not self.search_target:
             return
         painter = QPainter(self)
+        if self.search_target:
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.setPen(QPen(qcolor_from_token(Colors.TEXT_ACCENT), 1))
+            painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 9, 9)
         painter.setRenderHint(QPainter.Antialiasing)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(qcolor_from_token(Colors.TEXT_ACCENT))
@@ -2525,18 +2530,65 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
     # 搜索常用设置词无需提前构造各页的卡片。
     _NAV_KEYWORDS = {
-        "personal": "个人 昵称 账户 云同步 账号 Gitee GitHub 登录 OAuth 头像 手动同步 API Key 密钥 加密",
-        "provider": "模型 API Key 供应商 刷新模型缓存 模型目录 添加供应商 接口地址",
-        "context": "预算 截断 压缩 落盘",
+        "personal": "个人 昵称 账户 云同步 账号 Gitee GitHub 登录 OAuth 头像 手动同步 API Key 加密方式 密钥",
+        "provider": "模型 API Key API 密钥 供应商 服务商 刷新模型缓存 模型目录 添加供应商 自定义供应商 添加模型 接口地址 API地址 API URL Base URL",
+        "context": "预算 截断 压缩 落盘 Token 上下文长度",
         "plugins": "plugin 配置 权限",
-        "appearance": "外观模式 主题风格 深色 浅色 界面字体 对话字体 界面字号 对话区宽度 音乐 启动动画 始终播放动效",
-        "render": "Servo 网页内核 桌面图形 OpenGL",
-        "common": (
-            "开机自启 单实例 通知 提示音 锁屏远程 消息身份 繁忙时 Enter 键行为 回车发送 插话发送 排队发送 "
-            "纯 Qt 默认项目目录 工作区 系统通知 焦点 崩溃 试听 音效 闲置会话 自动归档"
-        ),
-        "security": "沙箱 黑名单 白名单 删除保护 备份",
-        "update": "版本 检查更新 下载代理 Beta",
+        "appearance": "排版",
+        "render": "Servo 网页内核 桌面图形 完整参数 手动重启",
+        "security": "备份 快照 清理",
+        "update": "版本 发版日志 手动检查更新",
+    }
+
+    # 导航过滤和页内跳转共用同一组关键词，不用为了搜索提前创建 WebView。
+    _NAV_ROWS = {
+        "appearance": {
+            "theme_mode": "外观模式 深色 暗色 夜间模式 浅色 亮色 跟随系统",
+            "theme_style": "主题风格 皮肤 配色",
+            "ui_font": "界面字体",
+            "llm_font": "对话字体 聊天字体",
+            "font_size": "界面字号 字体大小 文字大小",
+            "chat_width": "对话区宽度 聊天宽度",
+            "startup_animation": "启动动画",
+            "motion": "始终播放动效",
+            "music_volume": "主题音乐 背景音乐 音量",
+        },
+        "common": {
+            "workspaces_dir": "默认项目目录 工作目录 工作区 项目路径",
+            "lock_screen_remote": "锁屏远程",
+            "auto_start": "开机自启 开机启动 开机自动启动",
+            "single_instance": "单实例限制",
+            "message_identity": "消息身份行",
+            "qt_renderer": "纯 Qt 消息渲染",
+            "busy_enter": "繁忙时 Enter 键行为 回车发送 发送方式 换行 插话发送 排队发送",
+            "notify_enabled": "系统通知 智能体完成通知 消息提醒",
+            "notify_skip_focused": "窗口在焦点时不通知",
+            "notify_sound": "通知提示音 试听 音效",
+            "crash_notify": "崩溃通知",
+            "session_auto_archive_days": "闲置会话自动归档",
+        },
+        "security": {
+            "approval_mode": "审批策略 人工审批 AI 审批",
+            "approval_model": "审核模型",
+            "approval_timeout": "审批超时时间",
+            "approval_action": "超时处理",
+            "sandbox_enabled": "沙箱 工具安全 工具执行前检查",
+            "delete_protection": "删除保护",
+            "network_enabled": "网络外传检测",
+            "path_whitelist": "写入白名单",
+            "path_blacklist": "文件黑名单",
+            "blacklist_domains": "网络域名黑名单",
+            "allow_prefixes": "命令允许前缀",
+            "confirm_prefixes": "命令确认前缀",
+            "trash_enabled": "删除前移入垃圾桶",
+            "backup_limit_mb": "备份容量上限",
+        },
+        "render": {"share_gl": "共享 Qt 图形上下文 OpenGL"},
+        "update": {
+            "auto_check_update": "自动检查更新",
+            "allow_beta_update": "接收 Beta 版更新 预览版",
+            "update_proxy_mode": "下载代理 代理方式",
+        },
     }
 
     _autostart_toggling = False  # 类级防重入标志
@@ -3071,7 +3123,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                     {
                         "name": "自定义供应商",
                         "raw_name": "__custom__",
-                        "caption": "手动填写全部参数",
+                        "caption": "填写 API 地址和模型名称",
                         "icon": "",
                         "letter": "+",
                         "color": "",
@@ -5458,8 +5510,12 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         self._nav_search.setAccessibleName("查找设置页面")
         self._nav_search.setClearButtonEnabled(True)
         self._nav_search.setStyleSheet(self._nav_search_style())
-        self._nav_search.returnPressed.connect(self._open_first_nav_match)
-        self._nav_search.searchSignal.connect(self._open_first_nav_match)
+        # SearchLineEdit 的回车和放大镜都会发出 searchSignal。
+        self._nav_search.searchSignal.connect(self._open_nav_match)
+        self._nav_matches: list[str] = []
+        self._nav_match = None
+        self._nav_search.installEventFilter(self)
+        self._nav_search.setToolTip("↑ ↓ 选择，回车打开，Esc 清空")
         outer.addWidget(self._nav_search)
 
         # 分组数变多后高度可能超过卡片可视区，导航自身可滚动（内容与分页共用滚动条样式）
@@ -5497,7 +5553,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                 # 13 个按钮逐个 setStyleSheet 会各触发一次全量 repolish（实测 24.8ms）
                 btn.setObjectName("settingsNavBtn")
                 btn.setProperty("active", "false")
-                btn.clicked.connect(lambda _checked=False, tid=tab_id: self._set_active_page(tid))
+                btn.clicked.connect(lambda _checked=False, tid=tab_id: self._open_nav_page(tid))
                 body_layout.addWidget(btn)
                 self._nav_buttons[tab_id] = btn
                 self._nav_order.append(tab_id)
@@ -5506,6 +5562,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         self._nav_empty.hide()
         body_layout.addWidget(self._nav_empty)
         self._has_plugins = False
+        self._nav_plugin_matches: set[str] = set()
         self._nav_search.textChanged.connect(self._filter_nav)
         body_layout.addStretch(1)
 
@@ -5540,7 +5597,16 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
     def _filter_nav(self) -> None:
         words = self._nav_search.text().casefold().split()
-        any_match = False
+        # 只查询已注册的卡片标题，不提前创建插件页。按插件去重，同一插件可能有多张卡。
+        self._nav_plugin_matches = set()
+        if words and self._has_plugins:
+            from ....ui_plugin_registry import UIPluginRegistry
+
+            for card in UIPluginRegistry.get_instance().get_settings_cards():
+                title = "".join(card.title.casefold().split())
+                if all(word in title for word in words):
+                    self._nav_plugin_matches.add(card.plugin_name)
+        matches = []
         for label, (group, items) in zip(self._nav_group_labels, self.NAV_GROUPS):
             keys = [key for key, _, _ in items]
             if "plugins" in keys:
@@ -5549,20 +5615,57 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             for key in keys:
                 button = self._nav_buttons[key]
                 terms = f"{group} {button.text()} {key} {self._NAV_KEYWORDS.get(key, '')}"
+                terms += " " + " ".join(self._NAV_ROWS.get(key, {}).values())
                 index = "".join(terms.casefold().split())
-                match = all(word in index for word in words) and (key != "plugins" or self._has_plugins)
+                match = all(word in index for word in words)
+                if key == "plugins":
+                    match = self._has_plugins and (match or bool(self._nav_plugin_matches))
                 button.setVisible(match)
-                group_match |= match
+                if match:
+                    matches.append(key)
+                    group_match = True
             label.setVisible(group_match)
-            any_match |= group_match
-        self._nav_empty.setVisible(not any_match)
+        self._nav_empty.setVisible(not matches)
+        self._nav_matches = matches
+        query = "".join(words)
+        target = next((key for key in matches if self._nav_buttons[key].text().casefold() == query), None)
+        if query in {"密钥", "模型", "api", "apikey", "key"} and "provider" in matches:
+            target = "provider"
+        self._mark_nav_match((target or matches[0]) if words and matches else None)
 
-    def _open_first_nav_match(self) -> None:
-        for index in range(self._nav_body_layout.count()):
-            button = self._nav_body_layout.itemAt(index).widget()
-            if isinstance(button, QToolButton) and not button.isHidden():
-                button.click()
+    def _mark_nav_match(self, key) -> None:
+        """键盘候选只描边，回车才切页，避免浏览时丢失正在编辑的设置。"""
+        self._nav_match = key
+        for tab, button in self._nav_buttons.items():
+            selected = tab == key and self._nav_search.hasFocus()
+            if button.search_target != selected:
+                button.search_target = selected
+                button.update()
+            if selected:
+                self._nav_scroll.ensureWidgetVisible(button, 0, 4)
+
+    def _open_nav_page(self, tab_id: str) -> None:
+        if tab_id == "plugins" and len(self._nav_plugin_matches) == 1:
+            plugin = next(iter(self._nav_plugin_matches))
+            if self.select_plugin_settings(plugin, tab="", section="auto"):
                 return
+        self._set_active_page(tab_id)
+        words = self._nav_search.text().casefold().split()
+        if not words or self._current_tab != tab_id:
+            return
+        title = self._nav_buttons[tab_id].text().casefold()
+        for key, aliases in self._NAV_ROWS.get(tab_id, {}).items():
+            terms = "".join(aliases.casefold().split())
+            if any(word in terms for word in words) and all(word in terms or word in title for word in words):
+                section = getattr(self, f"{tab_id}WebSection", None)
+                if section is not None:
+                    section.reveal_setting(key)
+                break
+
+    def _open_nav_match(self) -> None:
+        if self._nav_match is None:
+            return
+        self._nav_buttons[self._nav_match].click()
 
     @staticmethod
     def _resolve_nav_icon(icon_src) -> QIcon:
@@ -5679,6 +5782,21 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             pass
 
     def eventFilter(self, obj, event):  # noqa: N802 - Qt 回调
+        if obj is self.__dict__.get("_nav_search"):
+            if event.type() in (QEvent.FocusIn, QEvent.FocusOut):
+                self._mark_nav_match(self._nav_match)
+            elif event.type() in (QEvent.ShortcutOverride, QEvent.KeyPress) and obj.text():
+                key = event.key()
+                if key == Qt.Key_Escape:
+                    event.accept()
+                    if event.type() == QEvent.KeyPress:
+                        obj.clear()
+                    return True
+                if event.type() == QEvent.KeyPress and key in (Qt.Key_Down, Qt.Key_Up) and self._nav_match:
+                    step = 1 if key == Qt.Key_Down else -1
+                    index = self._nav_matches.index(self._nav_match) + step
+                    self._mark_nav_match(self._nav_matches[index % len(self._nav_matches)])
+                    return True
         if (
             obj is self.__dict__.get("_pages_column")
             and event.type() in (QEvent.Resize, QEvent.Show)

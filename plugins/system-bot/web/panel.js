@@ -5867,6 +5867,21 @@
       const kind = select([["at", "指定时间"], ["every", "固定间隔"], ["daily", "每天"], ["weekly", "每周"]], editing?.when?.kind || "at");
       const when = el("div"), at = input("", editing?.when?.at ? localISO(new Date(editing.when.at)) : ""), time = input("", editing?.when?.time || "09:00"), minutes = input("", String(editing?.when?.minutes || 60)), zone = input("IANA 时区", editing?.when?.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone);
       at.type = "datetime-local";
+      at.placeholder = "年-月-日 时:分";
+      const shortcuts = el("div", "", "dri-schedule-times");
+      for (const [label, delay] of [["10 分钟后", 10], ["1 小时后", 60], ["明早 9 点", 0]]) {
+        shortcuts.append(button3(label, () => {
+          const value = new Date();
+          if (delay) value.setMinutes(value.getMinutes() + delay);
+          else {
+            value.setDate(value.getDate() + 1);
+            value.setHours(9, 0, 0, 0);
+          }
+          at.value = localISO(value);
+          at.dispatchEvent(new Event("input", { bubbles: true }));
+          at.focus();
+        }));
+      }
       time.type = "time";
       minutes.type = "number";
       minutes.min = 1;
@@ -5882,7 +5897,7 @@
       }
       const timing = () => {
         when.replaceChildren();
-        if (kind.value === "at") when.append(label4("日期和时间", at));
+        if (kind.value === "at") when.append(label4("日期和时间（本机时间）", at), shortcuts);
         else if (kind.value === "every") when.append(label4("每隔多少分钟", minutes));
         else {
           when.append(label4("时刻", time), label4("时区", zone));
@@ -5893,19 +5908,60 @@
       timing();
       const save = el("button", editing?.id ? "保存修改" : "创建任务", "soft-button");
       save.type = "submit";
-      form.append(label4("名称", name), label4("发送给", target), label4("任务内容", prompt), label4("何时执行", kind), when, save);
+      const errorText = el("p", "", "dri-schedule-error");
+      errorText.setAttribute("role", "alert");
+      const cancel = button3("取消", () => schedules(null, botId, destination));
+      const actions = el("div", "", "dri-schedule-actions");
+      actions.append(cancel, save);
+      form.append(label4("名称", name), label4("发送给", target), label4("任务内容", prompt), label4("何时执行", kind), when, errorText, actions);
+      form.noValidate = true;
+      const clearError = () => {
+        errorText.textContent = "";
+        form.querySelector("[aria-invalid]")?.removeAttribute("aria-invalid");
+      };
+      form.addEventListener("input", clearError);
+      form.addEventListener("change", clearError);
+      const invalid = (field, message) => {
+        errorText.textContent = message;
+        field.setAttribute("aria-invalid", "true");
+        field.focus();
+      };
       editor.append(form);
       form.onsubmit = async (event) => {
         event.preventDefault();
-        save.disabled = true;
+        if (save.disabled) return;
+        clearError();
+        if (!name.value.trim()) return invalid(name, "请填写任务名称。");
+        if (!target.value) return invalid(target, "请选择接收任务的智能体或群聊。");
+        if (!prompt.value.trim()) return invalid(prompt, "请填写任务内容。");
+        const once = kind.value === "at";
+        const scheduled = once ? new Date(at.value) : null;
+        if (once && (!at.value || !Number.isFinite(scheduled.getTime()))) {
+          return invalid(at, "请填写日期和时间，也可以点选下方的常用时间。");
+        }
+        if (once && scheduled.getTime() <= Date.now()) return invalid(at, "请选择晚于现在的时间。");
+        const interval = Number(minutes.value);
+        if (kind.value === "every" && (!Number.isInteger(interval) || interval < 1 || interval > 10080)) {
+          return invalid(minutes, "请输入 1 到 10080 之间的整数分钟数。");
+        }
+        const weekdays = [...days.querySelectorAll("input:checked")].map((i) => Number(i.value));
+        if (kind.value === "daily" || kind.value === "weekly") {
+          if (!time.value) return invalid(time, "请填写执行时刻。");
+          if (kind.value === "weekly" && !weekdays.length) return invalid(days.querySelector("input"), "请至少选择一天。");
+        }
+        save.disabled = cancel.disabled = true;
         try {
           const [targetKind, targetId] = target.value.split(":");
-          await call("team.schedule.save", { id: editing?.id, title: name.value, prompt: prompt.value, targetKind, targetId, when: { kind: kind.value, at: at.value ? new Date(at.value).toISOString() : null, time: time.value, minutes: Number(minutes.value), timeZone: zone.value, weekdays: [...days.querySelectorAll("input:checked")].map((i) => Number(i.value)) } });
-          await schedules();
+          await call("team.schedule.save", {
+            id: editing?.id, title: name.value, prompt: prompt.value, targetKind, targetId,
+            when: { kind: kind.value, at: scheduled?.toISOString() || null, time: time.value,
+              minutes: interval, timeZone: zone.value.trim(), weekdays }
+          });
+          if (token === generation) await schedules();
         } catch (error) {
-          notice(error.message || "保存任务失败，请重试。");
+          errorText.textContent = error.message || "保存任务失败，请重试。";
         } finally {
-          save.disabled = false;
+          save.disabled = cancel.disabled = false;
         }
       };
     }

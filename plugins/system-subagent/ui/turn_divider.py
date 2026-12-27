@@ -56,5 +56,5 @@ def render_turn(data: dict, context=None) -> str:
     return (
         f'<style>{_CSS}</style><div class="{cls}"><div class="st-row">'
         f'<span class="st-number">第 {number} 轮</span><span class="st-line"></span>{state}'
-        f'</div>{task}</div>'
+        f"</div>{task}</div>"
     )

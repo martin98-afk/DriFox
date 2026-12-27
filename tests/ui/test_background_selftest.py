@@ -22,6 +22,12 @@ def test_settings_navigation(ui_app, qtbot, ui_capture):
         assert not card._nav_buttons[target].isHidden(), f"搜索「{query}」没有匹配到设置页"
         qtbot.keyClick(card._nav_search, Qt.Key.Key_Return)
         qtbot.waitUntil(lambda: card._current_tab == target)
+    for query, target in (("API地址", "provider"), ("Token", "context"), ("工作目录", "common"), ("夜间", "appearance")):
+        card._nav_search.setText(query)
+        qtbot.keyClick(card._nav_search, Qt.Key.Key_Return)
+        assert card._current_tab == target
+        qtbot.keyClick(card._nav_search, Qt.Key.Key_Escape)
+        assert not card._nav_search.text() and card.isVisible()
     section = card.appearanceWebSection
     assert section.height() > 1
     qtbot.waitUntil(lambda: section._content_height > 0 and not section._waiting_for_content)

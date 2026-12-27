@@ -8,6 +8,7 @@ import threading
 import time
 from pathlib import Path
 
+from .. import turns
 from ._source_file import read_source
 
 logger = logging.getLogger(__name__)
@@ -152,6 +153,8 @@ class Supervisor:
         self._current = self._previous = None
         self._stateful = False
         self._published = False
+        self._retained = set()
+        self._versioned = True
 
     def snapshot(self):
         with self._state:
@@ -215,6 +218,8 @@ class Supervisor:
                             if self._closed or ticket != self._requested:
                                 self._current = old
                             else:
+                                if self._versioned and old is not None and state is None:
+                                    turns.remember(self, old)
                                 retired, self._previous = self._previous, old
                                 self._generation = ticket
                                 self._current.generation = ticket
@@ -228,15 +233,31 @@ class Supervisor:
                 error = type(exc).__name__
                 logger.warning("独立服务 %s 换代失败 %s", self.path.name, error)
             finally:
-                for worker in (candidate, retired):
-                    if worker:
-                        worker.close()
+                if candidate:
+                    candidate.close()
+                if retired:
+                    self._retire(retired)
             with self._state:
                 self._error = error
                 self._completed = ticket
                 if self._requested == ticket or self._closed:
                     self._ready.set()
                     return
+
+    def _retire(self, worker):
+        if not self._versioned or not turns.has_sessions():
+            worker.close()
+            return
+        with self._state:
+            self._retained.add(worker)
+        turns.retire_when_unused(self, lambda item: item is worker, self._release, worker)
+
+    def _release(self, worker):
+        with self._state:
+            if worker not in self._retained:
+                return
+            self._retained.remove(worker)
+        threading.Thread(target=worker.close, name="service-release", daemon=False).start()
 
     def _failover(self, exc):
         with self._state:
@@ -280,7 +301,7 @@ class Supervisor:
 
         return invoke
 
-    def _invoke(self, cid, args, kwargs):
+    def _invoke(self, cid, args, kwargs, *, generation=None):
         from ._service_worker import encode
 
         data = encode([cid, args, kwargs])
@@ -289,17 +310,23 @@ class Supervisor:
         retired = None
         try:
             with self._calls:
-                if self._closed or self._current is None:
+                worker = turns.resolve(self, self._current) if self._versioned else self._current
+                if self._closed or worker is None:
                     raise ServiceError("独立服务不可用")
+                if generation is not None and generation != worker.generation:
+                    raise ServiceError("目标进程已换代，丢弃上一版输入")
                 try:
-                    value = self._current.request(data)
+                    value = worker.request(data)
                 except ServiceError:
                     raise
                 except Exception as exc:
                     # 崩溃或超时无法确认外部副作用。绝不重放失败的请求。
-                    retired = self._failover(exc)
+                    if worker is self._current:
+                        retired = self._failover(exc)
+                    elif worker is self._previous:
+                        retired, self._previous = worker, None
                     raise ServiceError("独立服务中断，未重放请求") from exc
-                if self._stateful:
+                if self._stateful and worker is self._current:
                     # 已成功写入的新版状态不能回退至迁移前的旧快照。
                     retired, self._previous = self._previous, None
                 return value
@@ -319,7 +346,10 @@ class Supervisor:
 
     def _dispose(self):
         with self._calls:
-            workers = self._current, self._previous
+            turns.invalidate(self)
+            with self._state:
+                workers = (self._current, self._previous, *self._retained)
+                self._retained.clear()
             self._current = self._previous = None
         for worker in workers:
             if worker:

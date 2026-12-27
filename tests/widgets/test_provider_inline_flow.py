@@ -227,7 +227,7 @@ def test_provider_edit_card_embedded_into_same_web_page(qapp, monkeypatch):
     assert form_calls, "表单应推送到统一供应商 Web 页"
     payload = form_calls[0][0]
     assert payload["back_to"] == "wall"
-    assert payload["back_label"] == "返回供应商墙"
+    assert payload["back_label"] == "返回模板列表"
     assert payload["title"] == "添加: DeepSeek"
     assert any(row.get("type") == "models" for sec in payload["sections"] for row in sec.get("rows", []))
 

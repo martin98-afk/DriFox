@@ -301,7 +301,7 @@ class Supervisor:
 
         return invoke
 
-    def _invoke(self, cid, args, kwargs):
+    def _invoke(self, cid, args, kwargs, *, generation=None):
         from ._service_worker import encode
 
         data = encode([cid, args, kwargs])
@@ -313,6 +313,8 @@ class Supervisor:
                 worker = turns.resolve(self, self._current) if self._versioned else self._current
                 if self._closed or worker is None:
                     raise ServiceError("独立服务不可用")
+                if generation is not None and generation != worker.generation:
+                    raise ServiceError("目标进程已换代，丢弃上一版输入")
                 try:
                     value = worker.request(data)
                 except ServiceError:

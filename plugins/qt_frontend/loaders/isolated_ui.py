@@ -27,11 +27,19 @@ class _Views:
     def add(self, owner, key, factory, *args, **kwargs):
         if owner != self.owner or key in self.widgets:
             raise ValueError("独立 UI 归属错误或重复注册")
-        widget = factory()
+        import inspect
+
+        try:
+            parameters = inspect.signature(factory).parameters
+        except (ValueError, TypeError):
+            parameters = {}
+        widget = factory(parent=None) if "parent" in parameters else factory()
         if not isinstance(widget, QWidget):
             raise TypeError("独立 UI 必须是 QWidget")
         self.widgets[key] = widget
         widget.show()
+        if callable(show := getattr(widget, "show_card", None)):
+            show()
 
     def register_window(self, plugin_name, window_id, widget_class, *args, **kwargs):
         self.add(plugin_name, window_id, widget_class)
@@ -52,8 +60,13 @@ class _Views:
                 local = target.mapFrom(widget, point) if target is not widget else point
                 if kind == QEvent.MouseButtonPress:
                     target.setFocus()
-                event = QMouseEvent(QEvent.Type(kind), QPointF(local), Qt.MouseButton(flags),
-                                    Qt.MouseButtons(buttons), Qt.KeyboardModifiers(mods))
+                event = QMouseEvent(
+                    QEvent.Type(kind),
+                    QPointF(local),
+                    Qt.MouseButton(flags),
+                    Qt.MouseButtons(buttons),
+                    Qt.KeyboardModifiers(mods),
+                )
             QApplication.sendEvent(target, event)
         image = widget.grab().toImage()
         if not refresh and image == self.last.get(key):
@@ -96,7 +109,7 @@ def _serve(channel, directory, config):
             elif op != "dump":
                 raise ValueError(op)
             channel.sendall(encode([True, result]))
-        except (EOFError, OSError):
+        except EOFError, OSError:
             return
 
 
@@ -117,8 +130,8 @@ class Controller(Supervisor):
         super().close()
         self.executor.shutdown(wait=False, cancel_futures=True)
 
-    def fetch(self, key, width, height, events, refresh):
-        data = self._invoke("frame", [key, width, height, events, refresh], {})
+    def fetch(self, key, width, height, events, refresh, generation):
+        data = self._invoke("frame", [key, width, height, events, refresh], {}, generation=generation)
         if data is None:
             return None
         pixels = base64.b64decode(data, validate=True)
@@ -135,7 +148,6 @@ class RemoteWidget(QWidget):
         self._events = []
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)
-        self.destroyed.connect(self._events.clear)
 
     def showEvent(self, event):
         self._timer.start(20)
@@ -171,8 +183,13 @@ class RemoteWidget(QWidget):
         events, self._events = self._events, []
         self._timer.setInterval(30 if events else 125)
         self._future = self.controller.executor.submit(
-            self.controller.fetch, self.key, min(_WIDTH, max(self.width(), 1)),
-            min(_HEIGHT, max(self.height(), 1)), events, changed or self._frame is None
+            self.controller.fetch,
+            self.key,
+            min(_WIDTH, max(self.width(), 1)),
+            min(_HEIGHT, max(self.height(), 1)),
+            events,
+            changed or self._frame is None,
+            self._generation,
         )
 
     def _input(self, event):
@@ -181,9 +198,12 @@ class RemoteWidget(QWidget):
         if isinstance(event, QKeyEvent):
             fields = event.key(), event.text()[:512], 0, 0
         else:
-            fields = (event.x() * min(_WIDTH, self.width()) // max(self.width(), 1),
-                      event.y() * min(_HEIGHT, self.height()) // max(self.height(), 1),
-                      int(event.button()), int(event.buttons()))
+            fields = (
+                event.x() * min(_WIDTH, self.width()) // max(self.width(), 1),
+                event.y() * min(_HEIGHT, self.height()) // max(self.height(), 1),
+                int(event.button()),
+                int(event.buttons()),
+            )
         self._events.append([int(event.type()), *fields, int(event.modifiers())])
         self._timer.start(15)
 
@@ -224,7 +244,9 @@ def mount(registry, name, path, spec, runtime=None):
             raise ValueError("改变独立 UI 布局需要重新启用")
         prior.reload()
     else:
-        if any(used.intersection(table) for table in (registry._windows, registry._floating_cards, registry._sidebar_items)):
+        if any(
+            used.intersection(table) for table in (registry._windows, registry._floating_cards, registry._sidebar_items)
+        ):
             raise ValueError("独立 UI ID 已占用")
         if registry.is_loaded(name):
             raise ValueError("改变隔离方式需要重新启用")

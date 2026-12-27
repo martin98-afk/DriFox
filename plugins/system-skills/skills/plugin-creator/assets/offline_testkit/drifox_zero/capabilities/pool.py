@@ -279,6 +279,10 @@ class CapabilityPool(Mapping):
         ):
             check = self._access_check(legacy, cap_id, binding)
         value = None if provider is None else self._call(provider, check)
+        if self._surface == "runtime" and not legacy and self._registry is not None and _function(value):
+            from drifox_zero.turns import route
+
+            value = route(binding, value)
         # 元数据读取和包装可触发插件的属性访问器。先在锁外完成，最后一道检查之后只写缓存。
         # 自管任务仍在入队和交付时复核，保留其已卸载时的 RuntimeError 契约。
         if self._scope is not None and cap_id not in _SELF_GUARDED:

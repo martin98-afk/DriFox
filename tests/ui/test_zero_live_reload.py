@@ -87,7 +87,7 @@ def test_child_report_question_and_completion_reach_parent_without_manual_pollin
     assert len(result["switches"]) == 8 and result["background"] and result["order"]
     assert result["total_deliveries"] == 5 and result["turns"] == 2
     assert result["answered"] and result["opened_from_quote"] and result["between_tools"]
-    assert result["deferred_service"]
+    assert result["deferred_service"] and result["restarted"]
 
 
 @pytest.mark.ui

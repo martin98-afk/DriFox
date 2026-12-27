@@ -125,11 +125,14 @@ def verify(
             timeout=180 if stress else 85,
         )
         result = root / "result.json"
-        if handoff and result.exists() and not run.returncode:
-            from tools.verify_zero_stream import resume_in_js
+        if (handoff or mailbox) and result.exists() and not run.returncode:
+            if handoff:
+                from tools.verify_zero_stream import resume_in_js
 
-            resume_in_js(project, root, env, backend_python or sys.executable)
-            result.rename(root / "handoff.json")
+                resume_in_js(project, root, env, backend_python or sys.executable)
+                result.rename(root / "handoff.json")
+            else:
+                result.rename(root / "mailbox-first.json")
             run = subprocess.run(
                 [sys.executable, "main.py"], env=env, cwd=root, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, text=True, errors="replace", timeout=85,

@@ -887,7 +887,7 @@ function treeRows() {
         }
     }
     if (!projects.length && !temp.length && !prefs.sections.length) {
-        result.push({id:'empty', kind:'empty', title:'通过筛选恢复项目，或点击 ＋ 新建会话'});
+        result.push({id:'empty', kind:'empty', title:'通过筛选恢复项目，或选择「新建对话」'});
     }
     return result;
 }
@@ -899,7 +899,7 @@ function pushProjectRows(result, project, rows, counts) {
         errCount: counts ? counts.error : 0});
     if (folded && !folds.has(projectKey(project))) return;
     if (!rows.length) {
-        result.push({id:'empty:'+project, kind:'empty', title:'点击 ＋ 在这个项目中新建会话'});
+        result.push({id:'empty:'+project, kind:'empty', project, title:'在此项目中新建会话'});
         return;
     }
     const limit = Math.max(4, expanded.get(project) || 4);
@@ -1444,6 +1444,7 @@ function renderRow(node, item) {
                 node.append(reset);
             }
             const actions = el('div', 'label-actions');
+            if (prefs.layout !== 'merged') actions.classList.add('project-actions');
             actions.append(control('筛选与整理项目','sliders', e => settingsMenu(e.currentTarget)),
                 prefs.layout === 'merged'
                     ? control('新建会话','plus',() => act('new_session'))
@@ -1463,7 +1464,11 @@ function renderRow(node, item) {
             el('span','grow','新对话'), el('span','draft-note','草稿'));
         node.title = pin ? '发送首条消息后自动置顶，点击图钉可取消' : '发送首条消息后加入分区';
     } else if (item.kind === 'empty') {
-        node.append(el('span','empty-message',item.title));
+        if (item.project) {
+            node.append(control(item.title, 'plus', () => act('new_session', {project:item.project}), 'new-in-project'));
+        } else {
+            node.append(el('span','empty-message',item.title));
+        }
     } else if (item.kind === 'more') {
         const label = item.full ? '收起显示' : '展开更多 · 还剩 ' + item.remaining + ' 条';
         node.append(control(label, null, () => {

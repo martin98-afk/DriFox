@@ -216,17 +216,10 @@ def reload_system(name: str, *, enabled: bool = True, _candidate=None, _entry_on
                             update.entries.update(old.entries)
                             update.aliases.update(old.aliases)
             previous = registry._service_batches.get((name, "runtime"))
-            if previous is not None and turns.has_sessions():
-                batch = updates.get((name, "runtime"))
-                for key, entry in previous.entries.items():
-                    route = (generation, key[0])
-                    if batch is None or key not in batch.entries:
-                        turns.invalidate(route)
-                    else:
-                        # runtime 的 provider 只解出已登记函数。授权仍在实际调用时复核。
-                        turns.remember(route, entry.provider(None))
-                if _entry_only and _candidate is not None and _candidate.extension and batch is not None:
-                    batch.entries.update(previous.entries)
+            batch = updates.get((name, "runtime"))
+            if (previous is not None and batch is not None and _entry_only and _candidate is not None
+                    and _candidate.extension and turns.has_sessions()):
+                batch.entries.update(previous.entries)
             probe = module is not None and "__drifox_health__" in vars(module)
             if probe:
                 before = {key: registry._service_batches.get(key) for key in updates}
@@ -254,6 +247,13 @@ def reload_system(name: str, *, enabled: bool = True, _candidate=None, _entry_on
             else:
                 registry._service_modules.pop(name, None)
                 registry._service_disabled.add(name)
+            if previous is not None and turns.has_sessions():
+                for key, entry in previous.entries.items():
+                    current = registry._entries.get(key)
+                    if current is None:
+                        turns.invalidate(entry)
+                    elif current is not entry:
+                        turns.advance(entry, current, entry.provider(None))
     return True
 
 

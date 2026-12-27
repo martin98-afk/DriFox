@@ -34,7 +34,8 @@ STYLE = """/* 供应商统一页：列表 / 供应商墙 / 表单共用同一搜
 /* 工具栏：搜索框在列表/供应商墙间保持同一位置 */
 .pr-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .pr-toolbar > .action { margin-left: auto; display: inline-flex; align-items: center; justify-content: center; gap: 5px; }
-.pr-toolbar[hidden] { display: none; }
+.pr-toolbar > .action[hidden], .pr-toolbar[hidden] { display: none; }
+.pr-toolbar > .pr-custom:not([hidden]) + .action { margin-left: 0; }
 @media (max-width: 550px) {
     .pr-toolbar .pr-search { flex: 1 1 100%; min-width: 0; }
     .pr-toolbar .pr-summary { margin-right: auto; }
@@ -344,6 +345,14 @@ function makeProviders(row) {
     toolbar.appendChild(search);
     const summary = el('div', 'plugins-summary pr-summary', '');
     toolbar.appendChild(summary);
+    const customBtn = el('button', 'action small pr-custom', '自定义供应商');
+    customBtn.type = 'button';
+    customBtn.title = '填写自己的 API 地址和模型名称';
+    customBtn.hidden = true;
+    customBtn.addEventListener('click', () => {
+        if (bridge) bridge.invoke('provider:add_custom');
+    });
+    toolbar.appendChild(customBtn);
     const actionBtn = el('button', 'action small pr-primary', row.add_label || '添加供应商');
     actionBtn.type = 'button';
     toolbar.appendChild(actionBtn);
@@ -361,13 +370,14 @@ function makeProviders(row) {
     views.appendChild(formRoot);
     app.appendChild(views);
 
-    function resetSearch(placeholder, aria) {
-        keyword = '';
-        input.value = '';
+    // 同一文档内分别记住列表和模板搜索，返回时不必重新输入。
+    const searches = { list: '', wall: '' };
+    function restoreSearch(placeholder, aria) {
+        keyword = searches[view];
+        input.value = keyword;
         input.placeholder = placeholder;
         input.setAttribute('aria-label', aria || placeholder);
-        clear.hidden = true;
-        if (timer) { clearTimeout(timer); timer = null; }
+        clear.hidden = !keyword;
     }
 
     function moveProviderLocal(groupKey, name, target, before) {
@@ -499,7 +509,7 @@ function makeProviders(row) {
                 const select = () => { if (bridge) bridge.invoke('provider:select:' + (item.id || '')); };
                 line.addEventListener('click', select);
                 line.addEventListener('keydown', (e) => {
-                    if (e.key !== 'Enter' && e.key !== ' ') return;
+                    if (e.target !== line || (e.key !== 'Enter' && e.key !== ' ')) return;
                     e.preventDefault();
                     select();
                 });
@@ -546,7 +556,7 @@ function makeProviders(row) {
         const total = wallGroups.reduce((n, g) => n + ((g.items || []).length), 0);
         for (const group of wallGroups) {
             const items = (group.items || []).filter((it) => !q || matches(
-                [it.name, it.caption, group.label, it.custom ? '自定义' : ''].join(' '), q
+                [it.name, it.caption, group.label, it.custom ? '自定义 API 地址 Base URL OpenAI 兼容 本地模型' : ''].join(' '), q
             ));
             if (!items.length) continue;
             matched += items.length;
@@ -578,7 +588,7 @@ function makeProviders(row) {
                 tile.appendChild(copy);
                 tile.addEventListener('click', () => {
                     if (!bridge) return;
-                    if (item.custom) bridge.invoke('provider:add_custom');
+                    if (item.custom) customBtn.click();
                     else bridge.invoke('provider:wall_pick:' + (item.raw_name || item.name || ''));
                 });
                 grid.appendChild(tile);
@@ -641,7 +651,7 @@ function makeProviders(row) {
         const actions = el('div', 'pr-form-actions');
         const back = el('button', 'pr-back-btn');
         back.type = 'button';
-        back.textContent = data.back_label || (data.back_to === 'wall' ? '返回供应商墙' : '返回供应商');
+        back.textContent = data.back_label || (data.back_to === 'wall' ? '返回模板列表' : '返回供应商');
         back.addEventListener('click', () => { if (bridge) bridge.invoke('provider:inline_back'); });
         const save = el('button', 'action small pr-primary pr-form-save', '保存');
         save.type = 'button';
@@ -661,22 +671,25 @@ function makeProviders(row) {
 
     function applyView(next, opts) {
         const target = next === 'wall' || next === 'form' ? next : 'list';
+        if (view !== 'form') searches[view] = input.value;
+        if (timer) { clearTimeout(timer); timer = null; }
         view = target;
         listRoot.hidden = target !== 'list';
         wallRoot.hidden = target !== 'wall';
         formRoot.hidden = target !== 'form';
         toolbar.hidden = target === 'form';
+        customBtn.hidden = target !== 'wall';
         if (target === 'wall') {
             actionBtn.textContent = '返回列表';
             actionBtn.classList.add('pr-return');
             actionBtn.classList.remove('pr-primary');
-            resetSearch('搜索供应商', '搜索供应商');
+            restoreSearch('搜索供应商模板', '搜索供应商模板');
             renderWall();
         } else if (target === 'list') {
             actionBtn.textContent = row.add_label || '添加供应商';
             actionBtn.classList.remove('pr-return');
             actionBtn.classList.add('pr-primary');
-            resetSearch(row.search_placeholder || '搜索供应商 / 模型', '搜索供应商');
+            restoreSearch(row.search_placeholder || '搜索供应商 / 模型', '搜索供应商');
             renderList();
         } else {
             reportHeight();
@@ -701,6 +714,19 @@ function makeProviders(row) {
         }, 120);
     });
     input.addEventListener('keydown', (e) => {
+        if (e.isComposing || e.keyCode === 229) return;
+        if (e.key === 'Enter' && view === 'wall' && input.value.trim()) {
+            e.preventDefault();
+            if (e.repeat) return;
+            // 快速输入后直接回车也要按最新文字匹配，避免打开上一次的模板。
+            clearTimeout(timer);
+            keyword = input.value;
+            renderWall();
+            const hits = wallRoot.querySelectorAll('.pr-wall-tile');
+            if (hits.length === 1) hits[0].click();
+            else if (hits.length > 1) hits[0].focus();
+            return;
+        }
         if (e.key !== 'Escape' || !input.value) return;
         e.preventDefault();
         input.value = '';

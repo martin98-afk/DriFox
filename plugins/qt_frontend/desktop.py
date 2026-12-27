@@ -867,7 +867,6 @@ def main():
         # 首窗和延迟任务都必须等数据库就绪。升级期间让 Qt 正常派发绘制与输入事件。
         if not tm._opening_database:
             return
-        tm._opening_database = False
         _smark("session_store_ready", level="info")
         tm.set_boot_status("正在准备会话…")
         from .dependencies import host_service
@@ -877,12 +876,19 @@ def main():
         # 宿主不再直接拉取。
         host_service().ensure_started()
         _smark("app_services_start")
-        # perf(startup): 两阶段构造阶段二：壳已可见（show+repaint 已画占位），此处
-        # 同步补建 TabPanel/容器树/signals/workbench（~400ms）。必须在首窗构造前
-        # 完成（add_window 同拍消费 UI 树，singleShot 会时序倒挂）；放 ensure_started
-        # 之后让「壳+占位」窗口最大化（服务启动期用户可见稳定反馈）。
+        # 每个阶段只排入后继一步。壳期关闭会清掉标志，避免在退出途中重建窗口。
+        QTimer.singleShot(0, lambda: _complete_shell(tm))
+
+    def _complete_shell(tm):
+        if not tm._opening_database:
+            return
         tm.complete_construction()
         _smark("tab_manager_complete")
+        QTimer.singleShot(0, lambda: _prepare_chat(tm))
+
+    def _prepare_chat(tm):
+        if not tm._opening_database:
+            return
         from .utils.preheat import preheat_process_level
 
         preheat_process_level()
@@ -896,7 +902,15 @@ def main():
         from .main_widget import OpenAIChatToolWindow
 
         _smark("import_main_widget", level="info")
-        chat_window = OpenAIChatToolWindow(fake_page)
+        QTimer.singleShot(0, lambda: _create_chat(tm, OpenAIChatToolWindow))
+
+    def _create_chat(tm, window_class):
+        if not tm._opening_database:
+            return
+        tm._opening_database = False
+        from .dependencies import host_service
+
+        chat_window = window_class(fake_page)
         chat_window.enable_first_run_guide(_FRESH_INSTALL)
         _smark("first_chat_window", level="info")
         # 启动首窗挂为唯一新建页草稿：左侧标签列表先空着，发送首条消息才生成标签页

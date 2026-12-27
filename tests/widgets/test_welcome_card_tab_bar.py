@@ -68,6 +68,35 @@ class TestStripLabelEmoji:
         assert mc.MessageCard._strip_label_emoji("🎯") == "🎯"
 
 
+def test_duplicate_welcome_labels_follow_plugin_lifecycle(_qt_app, monkeypatch):
+    from types import SimpleNamespace
+
+    from plugins.qt_frontend import dependencies
+
+    registry = UIPluginRegistry.get_instance()
+    owners = ("test-activity", "test-token")
+    names = dict(zip(owners, ("活动趋势", "Token 用量")))
+    manager = SimpleNamespace(
+        is_initialized=lambda: True,
+        get_plugin=lambda name: SimpleNamespace(manifest={"display_name": {"zh": names[name]}}),
+    )
+    card = _make_card(_qt_app)
+    try:
+        for owner, label in zip(owners, ("📊 用量", "🔢 用量")):
+            registry.register_welcome_tab(owner, owner, label, lambda ctx: "")
+        with monkeypatch.context() as patch:
+            patch.setattr(dependencies, "extensions_manager", lambda: manager)
+            card._rebuild_welcome_tab_buttons()
+            assert card._welcome_tab_ids[-2:] == list(owners)
+            assert [b._label.text() for b in card._welcome_tab_buttons[-2:]] == list(names.values())
+        registry.unload_plugin(owners[1])
+        assert dict(card._welcome_tab_specs())[owners[0]] == "用量"
+    finally:
+        for owner in owners:
+            registry.unload_plugin(owner)
+        card.deleteLater()
+
+
 class TestWelcomeHome:
     def test_history_does_not_replace_home(self, _qt_app):
         card = _make_card(_qt_app)

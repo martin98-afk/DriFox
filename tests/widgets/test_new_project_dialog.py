@@ -63,6 +63,22 @@ class TestNewProjectDialog:
         finally:
             dlg.close()
 
+    def test_suggested_name_tracks_primary_folder_until_manually_edited(self):
+        dlg = _dialog(["server"])
+        try:
+            dlg.add_workspaces(["/tmp/docs", "/tmp/server", "/tmp/web"])
+            dlg._make_primary(1)
+            assert dlg.project_name == "server"
+            assert not dlg._create_btn.isEnabled()
+            dlg._remove_workspace(0)
+            assert dlg.project_name == "docs" and dlg._create_btn.isEnabled()
+            dlg._name_edit.setText("我的项目")
+            dlg._make_primary(1)
+            dlg._remove_workspace(0)
+            assert dlg.project_name == "我的项目"
+        finally:
+            dlg.close()
+
     def test_existing_name_kept_when_folder_picked(self):
         dlg = _dialog()
         try:

@@ -290,6 +290,8 @@ class AttachmentInputMixin:
                     kept[chip.filepath] = item
                 else:
                     chip.hide()
+                    # 与清空附件时一致。标注替换后，延迟销毁前也不能让窗口查到旧附件。
+                    chip.setParent(None)
                     chip.deleteLater()
             for path in visible:
                 if path in kept:

@@ -2722,7 +2722,7 @@ class TabPanel(QWidget):
         layout.addWidget(self._plugin_separator_2)
 
         # ── 顶部：「新建对话」行（复用插件行 uiPluginRow 布局惯例）+ 模式按钮 ──
-        # 行结构：icon 最前 + 文案 + 行尾三点（临时对话、搜索会话）。
+        # 历史页可用时直接显示搜索，三点菜单保留旧入口。
         # 收起态隐藏文案与三点，只留 icon（46px 窄条容不下）。
         # ★ 分支入口已迁移到助手消息卡片页脚（用户可在任意一条消息处分支）。
         self._top_bar = QWidget(self)
@@ -2744,6 +2744,14 @@ class TabPanel(QWidget):
         new_row_layout.addWidget(self._new_chat_icon)
         self._new_chat_label = _ElidedLabel("新建对话", self._new_chat_row)
         new_row_layout.addWidget(self._new_chat_label, 1)
+        self._history_search_btn = QPushButton(self._new_chat_row)
+        self._history_search_btn.setAccessibleName("搜索会话")
+        self._history_search_btn.setFixedSize(26, 26)
+        self._history_search_btn.setStyleSheet(get_icon_button_style())
+        self._history_search_btn.setCursor(Qt.PointingHandCursor)
+        self._history_search_btn.clicked.connect(self._open_history_search)
+        self._history_search_btn.hide()
+        new_row_layout.addWidget(self._history_search_btn)
         # 行尾三点：更多新建方式（临时对话页收在菜单里，不再单独占一个按钮）
         # 与标题栏「切换页面」同一外观：24×24 点击区、16px 横向三点、同款 hover。
         self._new_more_btn = QPushButton(self._new_chat_row)
@@ -2752,7 +2760,10 @@ class TabPanel(QWidget):
         self._new_more_btn.setFixedSize(24, 24)
         self._new_more_btn.setStyleSheet(get_icon_button_style())
         self._new_more_btn.setCursor(Qt.PointingHandCursor)
+        self._new_more_btn.setAccessibleName("更多对话操作")
         self._new_more_btn.clicked.connect(self._show_new_chat_menu)
+        for button in (self._history_search_btn, self._new_more_btn):
+            button.installEventFilter(self)
         new_row_layout.addWidget(self._new_more_btn)
         self._new_chat_row.mousePressEvent = self._on_new_chat_row_clicked
         top_layout.addWidget(self._new_chat_row, 1)
@@ -3661,6 +3672,20 @@ class TabPanel(QWidget):
         if event.button() == _Qt.LeftButton:
             self.newTabRequested.emit()
 
+    def eventFilter(self, obj, event):
+        # 行内按钮共用一个悬浮提示，横向移入按钮时切换文案。
+        if obj is self._new_more_btn or obj is self._history_search_btn:
+            if event.type() == QEvent.Enter:
+                self._new_chat_row.setToolTip(obj.accessibleName())
+            elif event.type() in (QEvent.Leave, QEvent.Hide):
+                self._new_chat_row.setToolTip("新建对话")
+        return super().eventFilter(obj, event)
+
+    def _open_history_search(self):
+        page = self._history_page
+        if callable(getattr(page, "open_search", None)) and page.isVisible():
+            page.open_search()
+
     def _show_new_chat_menu(self):
         """行尾三点菜单：新建临时对话页、搜索会话。
 
@@ -3700,7 +3725,7 @@ class TabPanel(QWidget):
         if action == temp_action:
             self.newTempTabRequested.emit()
         elif search_action is not None and action == search_action and page is self._history_page:
-            page.open_search()
+            self._open_history_search()
 
     def _refresh_top_bar_style(self):
         """刷新顶部行样式：「新建对话」行（颜色/字体/图标）+ 图标按钮（主题图标/图标尺寸）
@@ -3726,7 +3751,8 @@ class TabPanel(QWidget):
             # 「⋯」是主题感知图标：明暗翻转时重取，避免位图缓存停留在旧配色
             if getattr(self, "_new_more_btn", None) is not None:
                 self._new_more_btn.setIcon(get_icon("更多"))
-        for _btn in (getattr(self, "_new_more_btn", None),):
+            self._history_search_btn.setIcon(_make_new_chat_menu_icon("search", _icon_px))
+        for _btn in (self._new_more_btn, self._history_search_btn):
             if _btn is not None:
                 _btn.setIconSize(QSize(_icon_px, _icon_px))
 
@@ -4792,6 +4818,7 @@ class TabPanel(QWidget):
         tree_active = self._mode == PANEL_MODE_TREE and not self._collapsed
         show_history = not (custom_list or tree_active or self._collapsed)
         page = self._ensure_history_page(allow_create=show_history)
+        self._history_search_btn.setVisible(show_history and callable(getattr(page, "open_search", None)))
         if custom_list:
             return
         history_active = show_history and page is not None

@@ -42,6 +42,8 @@
 
 通过能力池取得受保护的异步命令后，如果在第一次 `await` 之前发生撤权、换代或卸载，调用会抛出 `CapabilityDenied`。同步函数返回的尚未启动的原生协程也遵循这条规则。声明了 `factory` 的能力在交付命令字典或只读接口时复核授权，保存下来的命令仍绑定原来的作用域。重新授权后请从新池取值。
 
+普通进程内服务可以在任务开始时调用 `release = pool.hold_reload()`，在任务收尾和交付完成后调用 `release()`。DriFox 宿主合并同一目录、同一清单下的服务源码保存，等最后一个任务释放后重新读取磁盘并复核权限。释放函数可重复调用，分支关闭时自动释放。其他服务、界面组件、清单变化、停用和卸载都无需等待。
+
 已经开始的操作和外部 `Task`、`Future` 仍由创建方负责取消。插件可在启动时取得专用的取消或解绑函数，交给 `pool.on_dispose` 或 `ready.on_dispose`。清理阶段再调用已失效的能力可能失败。
 
 可用 `pytest drifox-zero/tests/test_service_modules.py tests/plugins/test_capability_deferred_actions.py` 验证换代与延迟调用，用 `pytest -s tests/perf/test_service_module_retirement.py` 比较不同宿主模块数下的单服务重载耗时。

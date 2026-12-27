@@ -30,38 +30,94 @@ def test_dispatch_pins_tools_between_turns_until_release():
     for number, name in ((2, "second"), (3, "third")):
         old = registry.snapshot()
         updated = replace(old["sample"], impl=lambda n=number: n)
-        registry.replace_plugin_tools("demo", old, {"sample":updated}, None)
+        registry.replace_plugin_tools("demo", old, {"sample": updated}, None)
         service.send(name, "start")
         assert turns.current() is None
     for name in ("first", "second", "third"):
         service.publish(name, ev.RUN_FINISHED, {"ok": True})
         service.send(name, "again")
         service.publish(name, ev.RUN_FINISHED, {"ok": True})
-    assert history == [("first",1),("second",2),("third",3)]*2
+    assert history == [("first", 1), ("second", 2), ("third", 3)] * 2
+    registry.unregister_by_source("plugin:other")
+    assert service.session_version("first").run(lambda: registry.get("sample").impl()) == 1
     registry.unregister_by_source("plugin:demo")
     assert service.session_version("first").run(registry.get, "sample") is None
 
 
-def test_packaged_watch_root_and_read_only_guard_use_real_path(tmp_path,monkeypatch):
+def test_packaged_watch_root_and_read_only_guard_use_real_path(tmp_path, monkeypatch):
     resources = tmp_path / "Resources/plugins"
     resources.mkdir(parents=True)
     frameworks = tmp_path / "Frameworks"
     frameworks.mkdir()
     try:
-        (frameworks/"plugins").symlink_to(resources, target_is_directory=True)
+        (frameworks / "plugins").symlink_to(resources, target_is_directory=True)
     except OSError:
         pytest.skip("无法创建目录链接")
-    monkeypatch.setattr(sys,"_MEIPASS",str(frameworks),raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(frameworks), raising=False)
     assert _resolve_system_plugin_dir() == resources.resolve()
     with pytest.raises(PermissionError):
-        _assert_writable_plugin_target(resources/"test")
+        _assert_writable_plugin_target(resources / "test")
 
 
 def test_simple_windows_are_identified_without_import(tmp_path):
-    entry = tmp_path/"ui/__init__.py"
+    entry = tmp_path / "ui/__init__.py"
     entry.parent.mkdir()
     source = 'raise RuntimeError()\ndef register_ui(r):\n    r.register_window("x","view",Window,title="Hello")\n'
     write(entry, source)
-    assert _standalone_ui(tmp_path,"x") == {"windows":[{"id":"view","title":"Hello"}]}
-    write(entry, source+'    r.register_message_factory("x","view",factory)\n')
-    assert _standalone_ui(tmp_path,"x") is None
+    assert _standalone_ui(tmp_path, "x") == {"windows": [{"id": "view", "title": "Hello"}]}
+    write(entry, source + '    r.register_message_factory("x","view",factory)\n')
+    assert _standalone_ui(tmp_path, "x") is None
+
+
+def test_version_follows_queued_work_without_leaking_to_next_event():
+    from plugins.foundation.infra.dispatch import MainLoop, TaskPool
+
+    loop = MainLoop()
+    pool = TaskPool()
+    session = turns.Version()
+    seen = []
+
+    class Task:
+        def run(self):
+            assert turns.current() is session
+            loop.post(lambda: seen.append(turns.current()))
+
+    try:
+        session.run(pool.start, Task()).result(timeout=3)
+        loop.post(lambda: seen.append(turns.current()))
+        assert loop.wait(lambda: len(seen) == 2, 3000)
+        assert seen == [session, None]
+    finally:
+        pool._executor.shutdown()
+
+
+def test_ui_startup_yields_on_cumulative_cost(monkeypatch, qapp):
+    from functools import partial
+    from types import SimpleNamespace
+
+    from plugins.qt_frontend import dependencies, main_widget
+
+    pending = []
+    calls = []
+    now = [0.0]
+
+    def load(name, path):
+        calls.append(name)
+        now[0] += 0.003
+        return True
+
+    window = SimpleNamespace(
+        _UI_PLUGIN_FRAME_BUDGET_MS=8,
+        _safe_timer_call=lambda callback: callback(),
+        _release_deferred_after_plugin_load=lambda: None,
+        _release_welcome_build_hold=lambda: None,
+    )
+    window._load_ui_plugins_step = partial(main_widget.OpenAIChatToolWindow._load_ui_plugins_step, window)
+    monkeypatch.setattr(dependencies, "extensions_manager", lambda: SimpleNamespace(load_ui_if_current=load))
+    monkeypatch.setattr(main_widget, "time", SimpleNamespace(perf_counter=lambda: now[0]))
+    monkeypatch.setattr(main_widget, "QTimer", SimpleNamespace(singleShot=lambda ms, cb: pending.append(cb)))
+    window._load_ui_plugins_step([(i, None) for i in range(5)], 0, 0, lambda: calls.append("done"))
+    assert calls == [0, 1, 2]
+    pending.pop()()
+    assert calls == [0, 1, 2, 3, 4, "done"]
+    assert not pending

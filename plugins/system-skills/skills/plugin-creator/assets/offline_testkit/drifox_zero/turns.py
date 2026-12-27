@@ -38,15 +38,48 @@ def resolve(key, latest):
     return latest if version is None else version._previous.get(key, latest)
 
 
-def remember(key, previous):
-    """写时保留同一份旧值。连续发布时，各会话只保留自己首次看到的版本。"""
+def remember(key, previous, *, undo=None):
+    """写时保留同一份旧值。回滚只撤掉本批登记，不能移除更早的版本。"""
     with _lock:
         for version in list(_sessions):
-            version._previous.setdefault(key, previous)
+            if key not in version._previous:
+                version._previous[key] = previous
+                if undo is not None:
+                    undo.callback(version._previous.pop, key, None)
+
+
+def advance(previous, current, action):
+    """版本键使用注册项身份。卸载后即使同名重装也不会重新获得旧实现。"""
+    if previous is current or not _sessions:
+        return
+    with _lock:
+        for version in list(_sessions):
+            version._previous[current] = version._previous.pop(previous, action)
+
+
+def route(key, action):
+    """版本选择发生在实际调用时，仍由能力池在外层逐次检查授权。"""
+    from inspect import iscoroutinefunction
+
+    if iscoroutinefunction(action):
+
+        @wraps(action)
+        async def invoke(*args, **kwargs):
+            return await resolve(key, action)(*args, **kwargs)
+    else:
+
+        @wraps(action)
+        def invoke(*args, **kwargs):
+            return resolve(key, action)(*args, **kwargs)
+
+    return invoke
 
 
 def retire_when_unused(key, matches, callback, *args):
     """资源由仍引用它的会话共同保留，最后一个快照消失时只释放一次。"""
+    if not _sessions:
+        callback(*args)
+        return
     from weakref import finalize
 
     class Lease:
@@ -78,6 +111,18 @@ def reader(method):
         return method(resolve(self, self), *args, **kwargs)
 
     return read
+
+
+def snapshots(key):
+    """只读出旧表，调用方在自身的注册表锁下按来源撤销，避免其它插件提前换代。"""
+    if not _sessions:
+        return ()
+    with _lock:
+        copies = {}
+        for version in list(_sessions):
+            if (value := version._previous.get(key)) is not None:
+                copies[id(value)] = value
+        return tuple(copies.values())
 
 
 def preserve_registry(registry, fields):

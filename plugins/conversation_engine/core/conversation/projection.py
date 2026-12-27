@@ -1,11 +1,12 @@
 """把后台正在生成的一轮投影为可渲染的消息。"""
 
+
 def current_round(worker, session=None) -> list:
     """取 worker 当前轮的完整消息：已完成工具轮次 + 当前 API 调用的 partial。"""
     from datetime import datetime
 
+    from .message_content import _is_hook_injected_team_mail, _is_hook_message
 
-    from .message_content import _is_hook_message, _is_hook_injected_team_mail
     # worker 线程的会话副本先于 messages_updated 队列信号更新（切回瞬间信号
     # 可能还在队列里未合并进 session.messages），优先取它才能拿到最新工具轮次。
     worker_messages = getattr(worker, "_current_session_messages", None)
@@ -67,4 +68,3 @@ def current_round(worker, session=None) -> list:
         batches = group_messages_for_display(round_messages, consolidated=True)
         return batches[-1] if batches else []
     return round_messages
-

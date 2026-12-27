@@ -72,3 +72,40 @@ def test_global_scope_commands_matches_tray_hotkey():
     tray_src = (Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "tray_manager.py").read_text(encoding="utf-8")
     for name in cards._GLOBAL_SCOPE_COMMANDS:
         assert f'get_command("{name}")' in tray_src, f"tray_manager 未读取 {name} 的快捷键"
+
+
+def test_shortcut_capture_and_lookup_use_same_sequence(qtbot):
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtGui import QKeySequence
+
+    cards = _load_cards()
+    popup = cards._KeyCapturePopup()
+    qtbot.addWidget(popup)
+    with qtbot.waitSignal(popup.key_captured) as captured:
+        qtbot.keyClick(popup, Qt.Key_N, modifier=Qt.ControlModifier | Qt.ShiftModifier)
+    assert captured.args == ["Ctrl+Shift+N"]
+    native = QKeySequence(captured.args[0]).toString(QKeySequence.NativeText)
+    commands = [{"name": "new", "shortcut": native}, {"name": "another", "shortcut": "Shift+Ctrl+N"}]
+    assert cards._collect_conflict_names(commands) == {"new", "another"}
+    assert cards._find_conflicts(captured.args[0], commands, exclude_cmd="another") == commands[:1]
+
+
+def test_shortcut_filter_preserves_rows_and_matches_displayed_text(qtbot, monkeypatch):
+    cards = _load_cards()
+    card = cards.ShortcutManagerCard(embedded=True)
+    qtbot.addWidget(card)
+    monkeypatch.setattr(card, "_get_customized_names", lambda: set())
+    card._all_commands = [
+        {"name": "new", "description": "新建会话", "shortcut": "Ctrl+Shift+N"},
+        {"name": "clear", "description": "清空会话", "shortcut": ""},
+    ]
+    card._render_list()
+    first, second = card._rows
+    for query in ("/new", "新建", "ctrl + shift + n", first._shortcut_lb.text()):
+        card._search.setText(query)
+        assert not first.isHidden() and second.isHidden() and card._empty.isHidden()
+    card._search.setText("no match")
+    assert not card._empty.isHidden()
+    card._search.clear()
+    assert card._rows == [first, second]
+    assert not first.isHidden() and not second.isHidden()

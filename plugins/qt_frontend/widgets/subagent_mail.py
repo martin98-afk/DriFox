@@ -91,7 +91,11 @@ def _refresh_mail(card, cd, immediate_end):
     lazy_rendered = getattr(card, "_lazy_rendered", False)
     if lazy_rendered and viewer is not None:
         # 非 v2 纯 markdown 增量模式：更新 markdown 缓存来保证 book keeping 正确
-        if hasattr(viewer, "_markdown_text") and hasattr(viewer, "set_text") and not getattr(viewer, "_render_v2", True):
+        if (
+            hasattr(viewer, "_markdown_text")
+            and hasattr(viewer, "set_text")
+            and not getattr(viewer, "_render_v2", True)
+        ):
             from ..dependencies import engine_messages
 
             rendered = engine_messages.content_to_markdown(cd)

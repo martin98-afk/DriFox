@@ -445,11 +445,16 @@ def _styled_message_box(
 
 
 class _SearchEdit(ChoiceSearch):
-    """树筛选输入框：Esc 清空并收起"""
+    """保留输入焦点，方向键只移动文件树里的匹配项。"""
 
     escape_pressed = pyqtSignal()
+    move_requested = pyqtSignal(int)
 
     def keyPressEvent(self, event):  # noqa: N802
+        if event.key() in (Qt.Key_Up, Qt.Key_Down) and event.modifiers() == Qt.NoModifier and self.text().strip():
+            self.move_requested.emit(1 if event.key() == Qt.Key_Down else -1)
+            event.accept()
+            return
         if event.key() == Qt.Key_Escape:
             self.escape_pressed.emit()
             event.accept()
@@ -708,6 +713,10 @@ class FileTreeCard(QWidget):
         self._new_file.clicked.connect(lambda: self._create_new_file(self._project_root))
         self._new_file.hide()
         _ph_layout.addWidget(self._new_file, 0, Qt.AlignCenter)
+        self._new_folder = TransparentPushButton(icons.FOLDER_ADD, "新建文件夹", self._ph_page)
+        self._new_folder.clicked.connect(lambda: self._create_new_dir(self._project_root))
+        self._new_folder.hide()
+        _ph_layout.addWidget(self._new_folder, 0, Qt.AlignCenter)
         # 先挂初始页。Qt 会保留当前 widget，避免启动时切页触发布局与字体计算。
         self._stack.addWidget(self._ph_page)
         self._stack.insertWidget(_PAGE_TREE, self._scroll_area)
@@ -732,7 +741,9 @@ class FileTreeCard(QWidget):
         # 按文件名筛选（⌘F 或点按钮展开输入行）
         self._search_btn = TransparentToolButton(icons.SEARCH, self._tree_header)
         self._search_btn.setFixedSize(26, 26)
-        self._search_btn.setToolTip("按文件名筛选（⌘F）")
+        shortcut = QKeySequence(QKeySequence.Find).toString(QKeySequence.NativeText)
+        self._search_btn.setToolTip(f"按文件名筛选（{shortcut}）")
+        self._search_btn.setAccessibleName("按文件名筛选")
         self._search_btn.clicked.connect(self._toggle_search)
 
         # 快捷预览开关（眼睛）：开启后树下方展开面板，随选中项实时预览
@@ -789,7 +800,7 @@ class FileTreeCard(QWidget):
 
         self._search_bar = QFrame(self)
         self._search_bar.setObjectName("file-tree-searchbar")
-        search_row = QHBoxLayout(self._search_bar)
+        search_row = QVBoxLayout(self._search_bar)
         search_row.setContentsMargins(10, 4, 10, 4)
         search_row.setSpacing(6)
         self._search_edit = _SearchEdit("按文件名筛选（Esc 清除）", self._search_bar)
@@ -797,7 +808,13 @@ class FileTreeCard(QWidget):
         self._search_edit.set_feedback("", "", digits=7)
         self._search_edit.textChanged.connect(self._on_search_text_changed)
         self._search_edit.escape_pressed.connect(self._close_search)
-        search_row.addWidget(self._search_edit, 1)
+        self._search_edit.move_requested.connect(self._move_search_result)
+        self._search_edit.returnPressed.connect(self._activate_search_result)
+        search_row.addWidget(self._search_edit)
+        self._search_hint = QLabel(self._search_bar)
+        self._search_hint.setWordWrap(True)
+        self._search_hint.hide()
+        search_row.addWidget(self._search_hint)
         self._search_bar.hide()
 
         # 别名索引缓存：整树只扫一次（后台），之后每次输入纯内存匹配；
@@ -873,6 +890,40 @@ class FileTreeCard(QWidget):
         self._search_bar.hide()
         self._tree_view.setFocus()
 
+    def _move_search_result(self, step: int) -> None:
+        """沿可见顺序跳过仅因子项匹配而出现的父目录。"""
+        tree = self._tree_view
+        current = tree.currentIndex()
+        move = tree.indexBelow if step > 0 else tree.indexAbove
+        index = move(current) if current.isValid() else self._proxy_model.index(0, 0)
+        while index.isValid():
+            if self._search_pattern.lower() in index.data().lower():
+                tree.setCurrentIndex(index)
+                tree.scrollTo(index)
+                return
+            index = move(index)
+
+    def _activate_search_result(self) -> None:
+        if not self._search_pattern:
+            return
+        tree = self._tree_view
+        if self._search_pattern.lower() not in (tree.currentIndex().data() or "").lower():
+            self._move_search_result(1)
+        path, is_dir = self._selected_tree_path()
+        if not path or self._search_pattern.lower() not in os.path.basename(path).lower():
+            return
+        if is_dir:
+            self._close_search()
+            tree.expand(tree.currentIndex())
+            tree.scrollTo(tree.currentIndex())
+        elif detect_kind(path):
+            # 筛选框回车只在应用内预览，不意外启动系统程序。
+            if not self._open_preview_tab(path) and not self._render_preview(path):
+                self._search_hint.setText("无法预览此文件，可右键选择打开方式")
+        else:
+            tree.setFocus()
+            self._search_hint.setText("已定位文件，可右键选择打开方式")
+
     def _cancel_search_expansion(self):
         self._expand_timer.stop()
         self._search_dirs.clear()
@@ -882,10 +933,12 @@ class FileTreeCard(QWidget):
         self._search_timer.stop()
         self._cancel_search_expansion()
         self._search_pattern = pattern
+        self._search_hint.setVisible(bool(pattern))
         if not pattern:
             self._proxy_model.set_search_text("")
             self._search_edit.set_feedback("", "", digits=7)
             return
+        self._search_hint.setText("↑↓ 选择 · 回车查看 · Esc 退出")
         matches, dirs = self._quick_loaded_matches(pattern)
         self._proxy_model.set_loaded_matches(pattern, matches, dirs)
         self._loaded_match_count = len(matches)
@@ -965,6 +1018,8 @@ class FileTreeCard(QWidget):
         if self._search_pattern and not self._name_index:
             count = self._loaded_match_count
             self._search_edit.set_feedback(str(count), f"已加载内容匹配 {count} 项", digits=7)
+            if not count:
+                self._search_hint.setText("已加载的文件中没有匹配项")
 
     def _index_failed(self, exc):
         self._index_job = None
@@ -995,6 +1050,8 @@ class FileTreeCard(QWidget):
         self._search_edit.set_feedback(
             f"{count}+" if more else str(count), f"匹配{'至少' if more else ''} {count} 项", digits=7
         )
+        if not count:
+            self._search_hint.setText("未找到匹配项，试试更短的文件名" if not more else "已扫描范围内没有匹配项")
         self._queue_search_dirs(dirs, limit=_SEARCH_AUTO_DIRS)
 
     def _queue_search_dirs(self, dirs, *, limit=None):
@@ -1406,6 +1463,7 @@ class FileTreeCard(QWidget):
         self._search_bar.setStyleSheet(search_style)
         self._search_edit.setFixedHeight(max(32, font_size + 18))
         secondary = self._colors.get("text_secondary", QColor(150, 150, 150))
+        self._search_hint.setStyleSheet(f"color: {secondary.name()}; padding: 0 4px 3px;")
         self._search_btn.setIcon(icons.SEARCH.icon(color=secondary))
         self._refresh_btn.setIcon(icons.SYNC.icon(color=secondary))
         self._quick_btn.setIcon(
@@ -1612,6 +1670,8 @@ class FileTreeCard(QWidget):
         """项目根扫描完成：落地条目 + 重挂根目录监听"""
         scan_dir = self._project_root
         self._apply_root_entries(scan_dir, entries)
+        if self._search_pattern:
+            self._on_search_text_changed(self._search_pattern)
         if self._project_root and os.path.isdir(self._project_root):
             self._watcher.add_path(self._project_root)
 
@@ -1670,6 +1730,7 @@ class FileTreeCard(QWidget):
     def _show_placeholder(self, message: str, *, allow_create: bool = False) -> None:
         self._placeholder.setText(message)
         self._new_file.setVisible(allow_create and bool(self._project_root))
+        self._new_folder.setVisible(allow_create and bool(self._project_root))
 
     def _flush_pending_reveal(self) -> None:
         """根条目落地后补一次树内定位（外部投递预览早于根扫描的场景）
@@ -1772,6 +1833,8 @@ class FileTreeCard(QWidget):
                 self._stack.setCurrentIndex(1)
         else:
             self._source_model.refresh_children(dir_path, entries)
+        if self._search_pattern:
+            self._on_search_text_changed(self._search_pattern)
         # 磁盘变更后，当前预览的正是该目录下的文件则重读，保持内容与磁盘一致
         self._refresh_quick_preview_for_dir(dir_path)
 
@@ -2123,7 +2186,8 @@ class FileTreeCard(QWidget):
                         entries.append(_DirEntry(name=entry.name, path=entry.path, is_dir=entry.is_dir()))
                     except OSError:
                         continue
-            self._source_model.refresh_children(dir_path, entries)
+            self._invalidate_name_index()
+            self._on_watcher_reload(entries, dir_path)
         except Exception as e:
             logger.error(f"[FileTree] 刷新目录失败: {e}")
 

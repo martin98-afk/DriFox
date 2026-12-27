@@ -127,4 +127,6 @@ def register_services(pool):
         ready.on_dispose(managers.close)
         ready.provide("service.system-subagent:runtime", managers.get)
 
-    pool.inject(["plugin.config.read", "model.config", "model.config_for", "storage.db", "session.send", "ui.events"], provide)
+    pool.inject(
+        ["plugin.config.read", "model.config", "model.config_for", "storage.db", "session.send", "ui.events"], provide
+    )

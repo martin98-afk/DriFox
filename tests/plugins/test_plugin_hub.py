@@ -467,9 +467,9 @@ def studio(hub, monkeypatch, tmp_path, qtbot):
     root = tmp_path / "plugins/test-card"
     (root / "ui").mkdir(parents=True)
     write_text_keep_eol(root / "ui/__init__.py", "# 原插件")
-    info = SimpleNamespace(plugin_type="user", path=root, overridden_by="", is_system=False)
+    info = SimpleNamespace(plugin_type="user", path=root, overridden_by="", is_system=False, manifest={})
     monkeypatch.setitem(PluginManager.get_instance()._plugins, "test-card", info)
-    monkeypatch.setattr(preview, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(preview, "base_paths", SimpleNamespace(get_app_data_dir=lambda: tmp_path))
     hub.writer = Mock()
     hub.user_plugins = {"test-card"}
 

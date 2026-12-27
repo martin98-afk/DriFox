@@ -183,3 +183,16 @@ def test_desktop_picker_keeps_columns(page, qtbot, width, size):
         "Math.abs(document.querySelector('.name').getBoundingClientRect().top - "
         "document.querySelector('.model .price').getBoundingClientRect().top) < 5"
     )
+
+
+def test_search_provider_and_model_together(page, qtbot):
+    card, js = page
+    js("input.value='  B  MODEL-13 ';input.oninput()")
+    assert js("visible.length === 1 && active === visible[0]")
+    with qtbot.waitSignal(card.modelSelected, timeout=3000) as chosen:
+        js("input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}))")
+    assert chosen.args == ["B", "model-13"]
+    js("input.value='model-15 a';input.oninput()")
+    assert js("visible.length === 1 && visible[0].group.name === 'a'")
+    js("byId('clear').click()")
+    assert js("visible.length === 80 && document.activeElement === input")

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from typing import Any, Dict, List, Tuple
 
 from loguru import logger
@@ -221,8 +222,12 @@ _START_HTML = """
         <div class="search-box">
           <span class="s-ic"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg></span>
           <input id="q" type="text" role="combobox" aria-controls="pop" aria-expanded="false" aria-autocomplete="list"
-            placeholder="搜索网页、插件…" autocomplete="off" spellcheck="false">
-          <span class="kbd">Ctrl K</span>
+            aria-label="搜索网页或插件" placeholder="搜索网页、插件…" autocomplete="off" spellcheck="false">
+          <span class="kbd" id="shortcut">Ctrl K</span>
+          <button type="button" id="clearSearch" aria-label="清空搜索" title="清空搜索" hidden>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+              stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+          </button>
         </div>
         <div class="pop" id="pop" role="listbox"></div>
       </div>
@@ -234,7 +239,10 @@ _START_HTML = """
         </button>
       </div>
       <div class="grid" id="grid"></div>
-      <div class="empty" id="empty">还没有可用的插件</div>
+      <div class="empty" id="empty">
+        <span id="emptyLabel"></span>
+        <button type="button" class="linkbtn" id="showHidden">选择要显示的插件</button>
+      </div>
     </div>
   </div>
   <div class="manager" id="manager">
@@ -281,6 +289,10 @@ button{font-family:inherit}
 .search-box input{flex:1;min-width:0;border:0;outline:0;background:transparent;
   font-family:inherit;font-size:var(--fs-14);color:var(--text)}
 .search-box input::placeholder{color:var(--text-3)}
+#clearSearch{flex:0 0 auto;width:26px;height:26px;line-height:0;padding:0;border:0;
+  border-radius:50%;background:transparent;color:var(--text-2);cursor:pointer}
+#clearSearch:hover,#clearSearch:focus-visible{background:var(--hover);color:var(--text)}
+#showHidden{color:var(--accent);margin-left:4px}
 .kbd{flex:0 0 auto;font-size:var(--fs-10);color:var(--text-3);border:1px solid var(--divider);
   border-radius:4px;padding:1px 5px;line-height:1.4}
 
@@ -493,6 +505,13 @@ _START_JS = r"""
 
   // 宿主替换清单时一次性重建。管理页内的隐藏、恢复和排序只改动对应的卡片。
   var tiles = new Map(), changedTiles = new Set();
+  function updateEmpty(hasVisible) {
+    $('empty').style.display = hasVisible ? 'none' : 'block';
+    if (hasVisible) return;
+    $('emptyLabel').textContent = entries.length ? '插件已全部隐藏' : '还没有可用的插件';
+    $('showHidden').hidden = !entries.length;
+  }
+
   function renderGrid() {
     if (!gridDirty) {
       if (changedTiles.size) syncTiles();
@@ -503,7 +522,7 @@ _START_JS = r"""
     grid.innerHTML = items.map(tileHtml).join('');
     tiles.clear();
     items.forEach(function (entry, i) { tiles.set(entry, grid.children[i]); });
-    $('empty').style.display = items.length ? 'none' : 'block';
+    updateEmpty(items.length);
   }
 
   // 管理期间只更新可见列表和偏好。返回时逆序合并同一项的多次改动，
@@ -528,7 +547,7 @@ _START_JS = r"""
       if (!entry.hidden) next = tile;
     }
     changedTiles.clear();
-    $('empty').style.display = next ? 'none' : 'block';
+    updateEmpty(next);
   }
 
   function updateCount() {
@@ -559,8 +578,14 @@ _START_JS = r"""
   function matchEntries() {
     var q = query.trim().toLowerCase();
     if (!q) return [];
+    var words = q.split(/\s+/);
     return entries.filter(function (e) {
-      return !e.hidden && String(e.title || '').toLowerCase().indexOf(q) !== -1;
+      if (e.hidden) return false;
+      var text = String(e.title || '').toLowerCase();
+      var id = String(e.id || '').toLowerCase();
+      return words.every(function (word) {
+        return text.indexOf(word) !== -1 || id.indexOf(word) !== -1;
+      });
     });
   }
 
@@ -800,8 +825,14 @@ _START_JS = r"""
     $('pop').replaceChildren();
   }
 
+  function setQuery(value) {
+    query = value;
+    $('shortcut').hidden = !!value;
+    $('clearSearch').hidden = !value;
+  }
+
   function closePop() {
-    query = '';
+    setQuery('');
     $('q').value = '';
     hidePop();
   }
@@ -830,7 +861,7 @@ _START_JS = r"""
       renderPop();
     }
     input.addEventListener('input', function () {
-      query = input.value;
+      setQuery(input.value);
       sel = 0;
       hits = [];
       options = [];
@@ -838,6 +869,12 @@ _START_JS = r"""
         popRequested = true;
         renderPop();
       }
+    });
+    $('clearSearch').addEventListener('mousedown', function (ev) { ev.preventDefault(); });
+    $('clearSearch').addEventListener('click', function () {
+      closePop();
+      input.focus();
+      requestPop();
     });
     input.addEventListener('focus', requestPop);
     input.addEventListener('click', requestPop);
@@ -920,6 +957,7 @@ _START_JS = r"""
       if (e) openEntry(e);
     });
 
+    $('showHidden').addEventListener('click', function () { $('manageBtn').click(); });
     $('manageBtn').addEventListener('click', function () {
       closePop();
       $('app').classList.add('managing');
@@ -1028,7 +1066,7 @@ def build_document(theme_css: str, dark: bool) -> str:
         + '<style id="theme">' + theme_css + "</style>\n"
         + "<style>body{" + font_css + "}" + _START_CSS + DRAG_SORT_STYLE + "</style>\n"
         + "</head>\n<body>\n"
-        + _START_HTML
+        + (_START_HTML.replace("Ctrl K", "⌘ K") if sys.platform == "darwin" else _START_HTML)
         + '<script src="qrc:///qtwebchannel/qwebchannel.js"></script>\n'
         + "<script>" + DRAG_SORT_SCRIPT + "</script>\n"
         + "<script>" + _START_JS + "</script>\n"

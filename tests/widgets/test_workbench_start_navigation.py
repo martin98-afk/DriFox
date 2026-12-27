@@ -420,3 +420,26 @@ def test_manager_merges_visibility_and_order_before_grid_return(start_page):
         const shown=Array.from(document.querySelectorAll('#mgrList .mrow:not(.off)'));
         return shown.length===grid.children.length && shown.every((r,i)=>r.dataset.key===grid.children[i].dataset.key);
     })()""")
+
+
+def test_search_by_plugin_id_clear_and_recover_hidden(start_page, qtbot):
+    page, _, js = start_page
+    page.set_entries([
+        dict(key="workbench:terminal", kind="workbench", id="terminal", title="终端"),
+        dict(key="workbench:terminal-old", kind="workbench", id="terminal-old", title="旧终端", hidden=True),
+    ])
+    qtbot.waitUntil(lambda: not page._push_pending)
+    js("""box.value='终端 TERMINAL'; box.dispatchEvent(new Event('input'))""")
+    assert js("panel.querySelectorAll('.pop-item').length===2 && panel.querySelector('.sel').title==='终端'")
+    assert js("!document.getElementById('clearSearch').hidden && document.getElementById('shortcut').hidden")
+    with qtbot.waitSignal(page.pluginRequested) as opened:
+        js("key('Enter')")
+    assert opened.args == ["workbench", "terminal"]
+    js("document.getElementById('clearSearch').click()")
+    assert js("box.value==='' && document.activeElement===box && document.getElementById('clearSearch').hidden")
+    js("""document.getElementById('manageBtn').click();
+        document.querySelector('.eye').click(); document.getElementById('mgrDone').click()""")
+    assert js("!document.querySelector('.pcard') && document.getElementById('showHidden').offsetWidth > 0")
+    js("""document.getElementById('showHidden').click(); document.querySelector('.eye').click();
+        document.getElementById('mgrDone').click()""")
+    assert js("document.querySelector('.pcard').textContent.includes('终端') && !document.getElementById('empty').offsetWidth")

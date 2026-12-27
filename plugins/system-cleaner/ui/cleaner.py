@@ -123,7 +123,10 @@ class _CacheItemRow(QWidget):
         layout.setSpacing(10)
 
         self._checkbox = QCheckBox(self)
+        self._checkbox.setAccessibleName(self._label)
+        self._checkbox.setAccessibleDescription(self._tip)
         self._checkbox.setChecked(self._checked)
+        self._checkbox.setEnabled(False)
         self._checkbox.setFixedSize(20, 20)
         self._checkbox.stateChanged.connect(self._on_toggled)
         self._update_checkbox_style()
@@ -147,7 +150,7 @@ class _CacheItemRow(QWidget):
         self._name_label = _ElidedLabel(self._label, self, min_chars=0)
         self._name_label.setStyleSheet(f"color: {_tc_init}; background: transparent; font-size: 13px;")
         # 名称列吸收多余宽度；窄宽度下允许压到省略号（右侧大小始终保留）
-        self._name_label.setToolTip(self._label)
+        self._name_label.setToolTip(self._tip or self._label)
         layout.addWidget(self._name_label, 1)
 
         _tcs_init = "rgba(255,255,255,0.45)" if self._is_dark else "rgba(0,0,0,0.45)"
@@ -204,7 +207,7 @@ class _CacheItemRow(QWidget):
         ff = self._font_family
         fs = self._font_size
         checked = self._checkbox.isChecked()
-        opacity = 1.0 if checked else 0.35
+        opacity = 1.0 if self._checkbox.isEnabled() else 0.45
 
         if not hasattr(self, "_is_dark"):
             self._is_dark = isDarkTheme()
@@ -255,7 +258,10 @@ class _CacheItemRow(QWidget):
         """)
 
     def mousePressEvent(self, event):
-        self._checkbox.setChecked(not self._checkbox.isChecked())
+        if event.button() == Qt.LeftButton and self._checkbox.isEnabled():
+            self._checkbox.click()
+            event.accept()
+            return
         super().mousePressEvent(event)
 
     def _on_toggled(self):
@@ -273,7 +279,9 @@ class _CacheItemRow(QWidget):
 
     def set_size(self, size_bytes: int):
         self._size_bytes = size_bytes
+        self.setCursor(Qt.PointingHandCursor if size_bytes > 0 else Qt.ArrowCursor)
         if size_bytes < 0:
+            self._checkbox.setChecked(False)
             self._size_label.setText("N/A")
             self._checkbox.setEnabled(False)
         elif size_bytes == 0:

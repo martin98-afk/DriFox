@@ -93,6 +93,11 @@ body {
         border-color var(--hover-ms) ease-out;
 }
 .row + .row { margin-top: 8px; }
+.section-body .search-target {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+    background: var(--selected);
+}
 .section-body .row.group-next { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
 .section-body .row.group-prev {
     margin-top: 0;
@@ -1972,6 +1977,7 @@ function render() {
         let previous = null;
         for (const row of section.rows) {
             const node = makeRow(row);
+            if (row.key) node.dataset.setting = row.key;
             const grouped = node.classList.contains('row') && !node.classList.contains('plain');
             if (grouped && previous) {
                 previous.classList.add('group-next');
@@ -2010,6 +2016,27 @@ function render() {
     enhanceHints(root);
     reportHeight();
 }
+
+// 普通页面由 Qt 外层滚动，超长页面由浏览器内滚。定位不改变输入焦点。
+let searchTimer;
+window.__revealSetting = function (key, inner) {
+    const row = Array.from(document.querySelectorAll('[data-setting]')).find(n => n.dataset.setting === key);
+    if (!row) return null;
+    const previous = document.querySelector('.search-target');
+    if (previous) previous.classList.remove('search-target');
+    if (row.parentElement.hidden) {
+        // 展开会重新上报高度。让宿主在新布局生效后再次定位。
+        row.closest('section').querySelector('.section-toggle').click();
+        return null;
+    }
+    row.classList.add('search-target');
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => row.classList.remove('search-target'), 2400);
+    const rect = row.getBoundingClientRect();
+    const center = rect.top + rect.height / 2;
+    if (inner) window.scrollBy(0, center - window.innerHeight / 2);
+    return center / Math.max(1, document.getElementById('root').getBoundingClientRect().height);
+};
 
 // 内容高度回报：宿主据此 setFixedHeight，滚动交给外层 ScrollArea
 let lastHeight = 0;

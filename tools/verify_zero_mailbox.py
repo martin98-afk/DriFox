@@ -56,7 +56,9 @@ class Mailbox:
 
         def tool(name, args):
             return {
-                "index": 0, "id": f"mail_{self.requests}", "type": "function",
+                "index": 0,
+                "id": f"mail_{self.requests}",
+                "type": "function",
                 "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
             }
 
@@ -78,8 +80,16 @@ class Mailbox:
                     key = re.search(r"question_id=([\w-]+)", body)
                     assert thread and key
                     self.mark("answer")
-                    return tool("subagent_thread", {"action": "send", "thread_id": thread[1], "turn_id": thread[2],
-                                                     "question_id": key[1], "message": ANSWER})
+                    return tool(
+                        "subagent_thread",
+                        {
+                            "action": "send",
+                            "thread_id": thread[1],
+                            "turn_id": thread[2],
+                            "question_id": key[1],
+                            "message": ANSWER,
+                        },
+                    )
                 self.mark("answered")
                 handler.reply = ACK
             elif SECOND in body:
@@ -90,14 +100,21 @@ class Mailbox:
                 handler.reply = IDLE_READ
             elif PROGRESS in body:
                 if self.before_tool:
-                    position = next(i for i, m in enumerate(messages) if PROGRESS in str(m.get("content")) and m.get("role") == "user")
-                    assert messages[position-1].get("tool_call_id") == self.before_tool, messages[position-1].keys()
-                    assert "复核" in str(messages[position-1].get("content"))
+                    position = next(
+                        i
+                        for i, m in enumerate(messages)
+                        if PROGRESS in str(m.get("content")) and m.get("role") == "user"
+                    )
+                    assert messages[position - 1].get("tool_call_id") == self.before_tool, messages[position - 1].keys()
+                    assert "复核" in str(messages[position - 1].get("content"))
                     if not self.after_tool:
                         call = tool("list", {"path": "复核"})
                         self.after_tool = call["id"]
                         return call
-                    assert any(m.get("tool_call_id") == self.after_tool and "通过.txt" in str(m.get("content")) for m in messages[position+1:])
+                    assert any(
+                        m.get("tool_call_id") == self.after_tool and "通过.txt" in str(m.get("content"))
+                        for m in messages[position + 1 :]
+                    )
                 self.mark("read")
                 handler.reply = READ
             elif (self.data / "desktop").exists():
@@ -146,12 +163,12 @@ class Mailbox:
 
 
 def drive_mailbox(app, root, chat, tm, wait):
+    from drifox_zero.capabilities.registry import CapabilityRegistry
     from PyQt5.QtCore import Qt
     from PyQt5.QtTest import QTest
-    from drifox_zero.capabilities.registry import CapabilityRegistry
-    from plugins.qt_frontend.window_services import get_window_services
 
     from plugins.qt_frontend.widgets.message_card import MessageCard
+    from plugins.qt_frontend.window_services import get_window_services
 
     def cards():
         widgets = [chat.chat_layout.itemAt(i).widget() for i in range(chat.chat_layout.count())]
@@ -182,7 +199,8 @@ def drive_mailbox(app, root, chat, tm, wait):
                 assert raw.index("等待子任务") < raw.index(body), raw[-500:]
                 sequence = [
                     b.get("name") if b.get("type") == "tool_result" else b.get("custom_type")
-                    for b in blocks(card) if b.get("type") in ("tool_result", "custom")
+                    for b in blocks(card)
+                    if b.get("type") in ("tool_result", "custom")
                 ]
                 assert sequence == ["subagent", "list", "subagent_mail", "list"], sequence
                 assert all(b.get("success", True) for b in blocks(card) if b.get("type") == "tool_result")
@@ -190,23 +208,83 @@ def drive_mailbox(app, root, chat, tm, wait):
                 assert raw.index(body) < raw.index("subagent_thread") < raw.index(reply), raw[-500:]
                 question = next(b["data"] for b in blocks(card) if b.get("custom_type") == "subagent_mail")
                 assert question.get("answered"), question
-        assert box.toPlainText() == "未发送的草稿"
+        if not restarted:
+            assert box.toPlainText() == "未发送的草稿"
+
+    def open_quote():
+        clicked = yield from dom(
+            cards()[-1],
+            """(() => {
+                const link = document.querySelector('.smp-foot .context-tag');
+                if (!link) return false;
+                link.click();
+                return true;
+            })()""",
+        )
+        assert clicked
+
+        def find_panel():
+            return next(
+                (w for w in app.allWidgets() if type(w).__name__ == "SubAgentSessionCard" and w.isVisible()), None
+            )
+
+        yield from wait(find_panel, "child panel")
+        return find_panel()
+
+    def headers():
+        return [b["data"] for b in blocks(panel._message_card) if b.get("custom_type") == "subagent_turn"]
 
     data = root / "data"
+    box = chat.input_area
+    previous = root / "mailbox-first.json"
+    restarted = previous.exists()
+    if restarted:
+        # 新进程没有首轮的卡片、管理器和 worker。只从常规历史记录恢复，不能重投。
+        report = json.loads(previous.read_bytes())
+        sid = (root / "mail-sid").read_text()
+        record = chat.history_manager.get_session_by_session_id(sid, cache_messages=False)
+        assert record, sid
+        if chat.backend.selected_session_id != sid:
+            chat._load_session_from_record(record)
+        yield from wait(lambda: chat.backend.selected_session_id == sid and bool(cards()), "mailbox restarted")
+        scrollbar = chat.chat_scroll_area.verticalScrollBar()
+        scrollbar.setValue(0)
+        yield from wait(lambda: [PROGRESS] in timeline(), "restore original tools")
+        scrollbar.setValue(scrollbar.maximum())
+        yield from wait(lambda: [CHECKED] in timeline(), "restore followup")
+        pairs = [(PROGRESS, READ), (SECOND, IDLE_READ), (QUESTION, ACK), (FINAL, DONE), (CHECKED, CLOSED)]
+        yield 500
+        assert_replies(*pairs)
+        yield from wait(lambda: chat._subagent_service() is not None, "fresh service")
+        panel = yield from open_quote()
+        yield from wait(lambda: len(headers()) == 2, "restore both turns")
+        assert [h["prompt"] for h in headers()] == [TASK, FOLLOW], headers()
+        assert [h["status"] for h in headers()] == ["finished", "finished"]
+        yield 1500
+        assert_replies(*pairs)
+        assert not chat._is_streaming
+        saved = chat.backend.session_store.get_full_messages(sid)
+        ids = [m["_delivery_id"] for m in saved if m.get("_delivery_id") and m.get("_hook_injected")]
+        assert len(set(ids)) == len(ids) == len(pairs)
+        assert json.loads((data / "mailbox.json").read_bytes()) == report["steps"] + ["followup", "followup_read"]
+        assert tm.grab().save(str(root / "stage-mail-restarted.png"))
+        write(root / "result.json", json.dumps(dict(report, restarted=True)))
+        return
+
     fixture = data / "workspaces" / (chat._current_project or "默认项目") / "复核"
     fixture.mkdir(parents=True, exist_ok=True)
     write(fixture / "通过.txt", "本地验收")
     write(data / "desktop", "yes")
-    box = chat.input_area
     box.insertPlainText(START)
     QTest.mouseClick(box.send_btn, Qt.LeftButton)
     yield from wait(lambda: chat._is_streaming, "start")
     sid = chat.backend.selected_session_id
     box.insertPlainText("未发送的草稿")
     first = chat._current_assistant_card
-    yield from wait(lambda: any(
-        m.get("_subagent_mail", {}).get("pending") for m in chat.backend.get_current_session().messages
-    ), "queued during stream")
+    yield from wait(
+        lambda: any(m.get("_subagent_mail", {}).get("pending") for m in chat.backend.get_current_session().messages),
+        "queued during stream",
+    )
     assert timeline() == [[]], timeline()
     write(data / "pending", "yes")
     yield from wait(lambda: not chat._is_streaming, "parent idle", 15)
@@ -214,9 +292,12 @@ def drive_mailbox(app, root, chat, tm, wait):
     pairs = [(PROGRESS, READ)]
     assert_replies(*pairs)
     yield 450
-    order = yield from dom(first, """
+    order = yield from dom(
+        first,
+        """
         JSON.stringify(Array.from(document.querySelectorAll('.dfx-group-overview,.smp-body'), el => el.textContent))
-    """)
+    """,
+    )
     assert json.loads(order) == ["执行过程 · 2 次操作", PROGRESS, "执行过程 · 1 次操作"], order
     assert tm.grab().save(str(root / "stage-mail-inline.png"))
     facade = chat._subagent_service()
@@ -242,7 +323,9 @@ def drive_mailbox(app, root, chat, tm, wait):
     history = chat.history_manager
     other = "zero-mail-other"
     history.save_session(
-        title="另一个会话", session_id=other, project=chat._current_project or "默认项目",
+        title="另一个会话",
+        session_id=other,
+        project=chat._current_project or "默认项目",
         messages=[{"role": "user", "content": "另一轮"}, {"role": "assistant", "content": "消息隔离测试"}],
     )
     history.flush()
@@ -261,8 +344,10 @@ def drive_mailbox(app, root, chat, tm, wait):
     def received(text):
         messages = chat.backend.session_store.get_full_messages(sid)
         state = chat.backend.session_snapshot(sid)
-        return not state["running"] and not state["queued"] and any(
-            text in str(m.get("content")) for m in messages if m["role"] == "assistant"
+        return (
+            not state["running"]
+            and not state["queued"]
+            and any(text in str(m.get("content")) for m in messages if m["role"] == "assistant")
         )
 
     yield from switch(other, "away")
@@ -314,25 +399,7 @@ def drive_mailbox(app, root, chat, tm, wait):
 
     label = yield from dom(cards()[-2], "document.querySelector('.smp-tag')?.textContent")
     assert label == "已回复", label
-    clicked = yield from dom(
-        cards()[-1], """(() => {
-            const link = document.querySelector('.smp-foot .context-tag');
-            if (!link) return false;
-            link.click();
-            return true;
-        })()""",
-    )
-    assert clicked
-
-    def find_panel():
-        return next((w for w in app.allWidgets() if type(w).__name__ == "SubAgentSessionCard" and w.isVisible()), None)
-
-    yield from wait(find_panel, "child panel")
-    panel = find_panel()
-
-    def headers():
-        return [b["data"] for b in blocks(panel._message_card) if b.get("custom_type") == "subagent_turn"]
-
+    panel = yield from open_quote()
     yield from wait(lambda: len(headers()) == 1, "first turn")
     assert headers()[0]["prompt"] == TASK, headers()
     panel._message.setText(FOLLOW)
@@ -357,11 +424,16 @@ def drive_mailbox(app, root, chat, tm, wait):
     write(data / "complete", "yes")
     yield from wait(lambda: received(CLOSED) and not chat._is_streaming, "second receipt", 16)
     yield from wait(lambda: [h["status"] for h in headers()] == ["finished", "finished"], "two completed turns")
+
     def service_updated():
         view = chat._subagent_service()
         return old.closed and view is not None and view.manager is not None and view.manager is not manager
 
     yield from wait(service_updated, "deferred service updated", 12)
+    from drifox_zero.loaders._service_code import revision as source_revision
+
+    current = registry._service_scopes["system-subagent"]
+    assert current._service_sources[service_file] == source_revision(service_file.read_bytes())
     assert chat._subagent_service().manager.get_task_logs(running[0])["status"] == "finished"
     yield 500
     assert tm.grab().save(str(root / "stage-turns.png"))
@@ -379,8 +451,25 @@ def drive_mailbox(app, root, chat, tm, wait):
     all_steps = json.loads((data / "mailbox.json").read_bytes())
     assert all_steps == steps + ["followup", "followup_read"], all_steps
     assert sid == chat.backend.selected_session_id
-    write(root / "result.json", json.dumps(dict(
-        steps=steps, deliveries=len(delivered), draft=True, same_session=True, reloaded=True,
-        switches=switches, background=True, order=True, turns=len(headers()), total_deliveries=len(pairs),
-        answered=True, opened_from_quote=True, between_tools=True, deferred_service=True,
-    )))
+    write(root / "mail-sid", sid)
+    write(
+        root / "result.json",
+        json.dumps(
+            dict(
+                steps=steps,
+                deliveries=len(delivered),
+                draft=True,
+                same_session=True,
+                reloaded=True,
+                switches=switches,
+                background=True,
+                order=True,
+                turns=len(headers()),
+                total_deliveries=len(pairs),
+                answered=True,
+                opened_from_quote=True,
+                between_tools=True,
+                deferred_service=True,
+            )
+        ),
+    )

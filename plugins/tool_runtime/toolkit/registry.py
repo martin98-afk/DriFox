@@ -328,8 +328,10 @@ class ToolRegistry:
 
     def unregister(self, name: str) -> bool:
         """注销工具。返回是否发生了变更。"""
-        turns.invalidate(self)
         with self._lock:
+            for table in turns.snapshots(self):
+                if table._tools.pop(name, None) is not None:
+                    table._version += 1
             if name not in self._tools:
                 return False
             del self._tools[name]
@@ -343,8 +345,14 @@ class ToolRegistry:
         运行时经能力池注册的工具不经过 PluginToolLoader 的工具名清单，
         卸载时只能按 source 反查，否则会留下指向已卸载插件代码的残留工具。
         """
-        turns.invalidate(self)
         with self._lock:
+            for table in turns.snapshots(self):
+                removed = [n for n, reg in table._tools.items() if reg.source == source]
+                if removed:
+                    for n in removed:
+                        del table._tools[n]
+                    table._version += 1
+                table._schema_filters.pop(source.removeprefix("plugin:"), None)
             names = [n for n, reg in self._tools.items() if reg.source == source]
             for name in names:
                 del self._tools[name]

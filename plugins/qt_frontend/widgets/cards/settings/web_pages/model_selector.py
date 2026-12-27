@@ -140,6 +140,16 @@ header > .caps { text-align:right; padding-right:6px }
 #clear { width:22px }
 #empty { text-align:center; padding:16px 4px; color:var(--muted) }
 #empty button { display:block; margin:6px auto 0; padding:4px 10px; color:var(--blue) }
+/* 尚未接入模型时，不展示空价格表与不可用的搜索。保留参数页和更换供应商入口。 */
+.setup > header { grid-template-columns:minmax(0,1fr) var(--tail) }
+.setup > header .price, .setup > header .caps, .setup #unit, .setup #count,
+.setup > footer label, .setup > footer #keys, .setup.create-provider #add { display:none }
+.setup > footer { justify-content:center; background:transparent; padding:0 var(--pad) 10px; border:0 }
+.setup #empty { padding:16px var(--pad) 12px; line-height:1.55; overflow-wrap:anywhere }
+.setup #empty button { margin-top:12px; background:var(--blue); color:var(--switch-knob);
+  font-weight:600; padding:6px 16px; border-radius:var(--r-control) }
+.setup #empty button:hover { opacity:.9 }
+.setup #empty button:focus-visible { outline:2px solid var(--blue); outline-offset:2px }
 /* margin-top:auto：列表为空或内容比卡片矮时，footer 贴到卡片底部，
    而不是紧跟 header 悬在中间 */
 footer { border-top:1px solid var(--line); background:var(--band); padding:8px var(--pad);
@@ -148,6 +158,10 @@ footer { border-top:1px solid var(--line); background:var(--band); padding:8px v
   gap:5px; background:var(--field); font-size:.92em }
 .action { flex:none; width:2.1em; padding:0; justify-content:center; font-weight:500 }
 .action span { display:none }
+body:not(.tight) .action, .setup .action { width:auto; padding:0 8px }
+body:not(.tight) .action span, .setup .action span { display:inline }
+.action em { font-style:normal }
+.setup .action { border:0; color:var(--muted); background:transparent }
 .action:hover { background:var(--picked); color:var(--blue) }
 footer > label { flex:1; min-width:0; padding-right:6px; color:var(--muted) }
 footer > label { transition:border-color var(--hover-ms) ease-out,box-shadow var(--hover-ms) ease-out }
@@ -493,6 +507,7 @@ function point(item, ensureVisible = true, fromTop = false) {
 }
 function filter(reset, center = false) {
   const query = input.value.trim().toLowerCase();
+  const terms = query.split(/\s+/);
   const clear = byId('clear'), count = byId('count'), empty = byId('empty');
   if (clear.hidden !== !input.value) clear.hidden = !input.value;
   visible = [];
@@ -501,10 +516,11 @@ function filter(reset, center = false) {
     if (reset && g.body.hidden) g.body.hidden = false;
     const expanded = String(!g.body.hidden);
     if (g.head.getAttribute('aria-expanded') !== expanded) g.head.setAttribute('aria-expanded', expanded);
-    const all = g.name.includes(query);
+    // 每组只比较一次供应商名称，其余词交给型号匹配，支持「供应商 型号」。
+    const modelTerms = terms.filter(term => !g.name.includes(term));
     const matches = [];
     for (const item of g.rows) {
-      const show = all || item.key.includes(query);
+      const show = modelTerms.every(term => item.key.includes(term));
       const index = show ? matches.length : -1;
       if (windowed && item.node && index >= 0 && item.index !== index) item.node.style.top = (index * 2.1) + 'em';
       item.index = index;
@@ -662,6 +678,9 @@ window.renderPicker = function(revision, providers, reset, emptyProvider, epoch,
     input.removeAttribute('aria-activedescendant');
     list.replaceChildren();
     groups = providers.map(build);
+    document.body.classList.toggle('setup', !groups.length);
+    document.body.classList.toggle('create-provider', !groups.length && !emptyProvider && !loading);
+    if (!groups.length) input.value = '';
     const empty = add(list, 'div', '');
     empty.id = 'empty';
     if (groups.length) {
@@ -670,10 +689,10 @@ window.renderPicker = function(revision, providers, reset, emptyProvider, epoch,
     } else if (loading) {
       empty.textContent = '正在加载模型…';
     } else if (emptyProvider) {
-      empty.textContent = '暂无可用的聊天模型';
-      add(empty, 'button', '', '配置供应商').onclick = () => api.edit(emptyProvider);
+      empty.textContent = '「' + emptyProvider + '」还没有可用的聊天模型';
+      add(empty, 'button', '', '去启用模型').onclick = () => api.edit(emptyProvider);
     } else {
-      empty.textContent = '添加供应商后即可选择聊天模型';
+      empty.textContent = '先添加供应商，再选择聊天模型。';
       add(empty, 'button', '', '添加供应商').onclick = () => api.create();
     }
   }
@@ -681,8 +700,12 @@ window.renderPicker = function(revision, providers, reset, emptyProvider, epoch,
   if (reset) reportedH = 0;
   layout(false);
   filter(reset || !!providers, reset);
-  if (reset) input.focus();
+  if ((reset || providers) && byId('ppage').hidden) focusPicker();
 };
+function focusPicker() {
+  const target = groups.length ? input : list.querySelector('#empty button');
+  if (target) target.focus();
+}
 input.oninput = () => filter(true);
 byId('clear').onclick = () => {input.value = ''; filter(true); input.focus()};
 byId('close').onclick = () => api.dismiss();
@@ -737,7 +760,7 @@ document.onkeydown = e => {
     } else point(visible[(i + step + visible.length) % visible.length]);
   } else if (e.key === 'Enter' && e.target === input && active) {
     e.preventDefault(); api.choose(active.revision, active.model.id);
-  } else if (e.key === '/' && e.target !== input) {
+  } else if (e.key === '/' && groups.length && e.target !== input) {
     e.preventDefault(); input.focus();
   }
 };
@@ -985,7 +1008,7 @@ function toggleParams(open, immediate = false) {
     return;
   }
   pcloseMenus();
-  input.focus();
+  focusPicker();
   flushParams();
   const finish = () => {
     pcloseTimer = 0;

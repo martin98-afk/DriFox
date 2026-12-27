@@ -35,6 +35,27 @@ class BottomToolbarModule(UIModule):
         row.addStretch(1)
         row.addWidget(host._toolbar_capsule)
 
+    @staticmethod
+    def _choose_attachments(host) -> None:
+        from PyQt5.QtCore import QMimeData, QUrl
+        from PyQt5.QtWidgets import QFileDialog
+
+        draft = host._input_draft_key()
+        paths, _ = QFileDialog.getOpenFileNames(host, "添加附件")
+        if host._input_draft_key() != draft:
+            return
+        edit = host.input_area
+        urls = [QUrl.fromLocalFile(path) for path in dict.fromkeys(paths) if path not in host._attachments]
+        if urls:
+            # 与粘贴共用整批撤销和重做。保留选中的正文，在选区末尾插入引用。
+            cursor = edit.textCursor()
+            cursor.setPosition(cursor.selectionEnd())
+            edit.setTextCursor(cursor)
+            mime = QMimeData()
+            mime.setUrls(urls)
+            edit.insertFromMimeData(mime)
+        edit.setFocus()
+
     def build(self, host) -> None:
         from PyQt5.QtCore import Qt
         from PyQt5.QtGui import QColor
@@ -50,7 +71,7 @@ class BottomToolbarModule(UIModule):
         from ..bottom_input_area import InputGlowUnderlay
         from ..button_warmup import ButtonWarmup
         from ..simple_hover_tooltip import batch_install_hover_tooltips
-        from ..composer_buttons import ComposerButton, EffortButton
+        from ..composer_buttons import AttachmentButton, ComposerButton, EffortButton
         from ..composer_surface import ComposerSurface
         from ..elided_label import _ElidedLabel
         from ..live_row import mount_row
@@ -181,7 +202,12 @@ class BottomToolbarModule(UIModule):
         capsule_layout.setContentsMargins(0, 1, 3, 1)
         capsule_layout.setSpacing(2)
 
-        # 右侧只保留插件入口，新建对话从侧栏进入。旧的宿主属性保留空值。
+        # 固定入口不加入插件重建列表，热重载后仍可使用。
+        host.attachment_btn = AttachmentButton(host._toolbar_capsule)
+        host.attachment_btn.clicked.connect(lambda: self._choose_attachments(host))
+        capsule_layout.addWidget(host.attachment_btn)
+
+        # 新建对话从侧栏进入。旧的宿主属性保留空值。
         host.memory_btn = None
         host.history_btn = None
         host.new_session_btn = None

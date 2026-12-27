@@ -130,4 +130,4 @@ export async function connect(url, token) {
 .venv/bin/python tools/verify_zero_reload.py --mailbox --artifacts /tmp/drifox-mailbox
 ```
 
-前两项分别移除和保留 Qt 插件源码，检查运行过程中没有导入 Qt。`--handoff` 验证同一会话从 Qt 交给标准输入输出客户端，再交给 HTTP 客户端，最后回到 Qt。`--context` 在同一轮中修改上下文长度与压缩比例，检查实际续请求中的摘要、工具结果和桌面用量。`--mailbox` 检查并发收信、工具间的位置、切换会话、界面热重载与两轮任务的显示。完整客户端示例见[跨进程验收脚本](../../tests/fixtures/frontend_client.mjs)。
+前两项分别移除和保留 Qt 插件源码，检查运行过程中没有导入 Qt。`--handoff` 验证同一会话从 Qt 交给标准输入输出客户端，再交给 HTTP 客户端，最后回到 Qt。`--context` 在同一轮中修改上下文长度与压缩比例，检查实际续请求中的摘要、工具结果和桌面用量。`--mailbox` 检查并发收信、工具间的位置、切换会话、界面热重载、任务收尾后的服务更新、两轮任务的显示与进程重启后的历史恢复。完整客户端示例见[跨进程验收脚本](../../tests/fixtures/frontend_client.mjs)。

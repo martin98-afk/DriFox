@@ -56,7 +56,7 @@ def rebuild(previous, candidate, undo):
         if type(new) is not candidate:
             raise TypeError("restore_live 必须返回候选类的实例")
         undo.callback(_close, new)
-        turns.remember(handle, old)
+        turns.remember(handle, old, undo=undo)
         undo.after_commit(turns.retire_when_unused, handle, lambda obj, old=old: obj is old, _close, old)
         items.append((handle, old, new))
     undo.callback(_swap, items, 1)

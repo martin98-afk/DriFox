@@ -20,7 +20,7 @@ import traceback
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from PyQt5.QtCore import QObject, QRectF, QSize, Qt, QThreadPool, QVariantAnimation, pyqtSignal, pyqtSlot
+from PyQt5.QtCore import QEvent, QObject, QRectF, QSize, Qt, QThreadPool, QVariantAnimation, pyqtSignal, pyqtSlot
 from PyQt5.QtGui import QFont, QPainter
 from PyQt5.QtWidgets import (
     QApplication,
@@ -128,7 +128,7 @@ class _LoadWorker(QObject):
 
     def run(self):
         try:
-            records = get_records(limit=500)
+            records = get_records(limit=None)
             self.finished.emit(records)
         except Exception as e:
             self.error.emit(f"{e}\n{traceback.format_exc()}")
@@ -884,6 +884,7 @@ class ShareHistoryCard(QWidget):
 
         # 清空按钮
         self._clear_btn = TransparentToolButton(AppIcon.DELETE, header)
+        self._clear_btn.setEnabled(False)
         self._clear_btn.setToolTip("清空全部记录")
         self._clear_btn.setAccessibleName("清空全部记录")
         self._clear_btn.clicked.connect(self._on_clear_all)
@@ -918,8 +919,9 @@ class ShareHistoryCard(QWidget):
         layout.addWidget(self._search_icon)
 
         self._search_input = QLineEdit(container)
-        self._search_input.setPlaceholderText("搜索标题…")
-        self._search_input.setAccessibleName("搜索分享标题")
+        self._search_input.setPlaceholderText("搜索标题、项目或日期")
+        self._search_input.setAccessibleName("搜索分享记录的标题、项目或日期")
+        self._search_input.installEventFilter(self)
         self._search_input.setClearButtonEnabled(True)
         self._search_input.setMinimumHeight(32)
         self._search_input.textChanged.connect(self._on_search_changed)
@@ -928,6 +930,15 @@ class ShareHistoryCard(QWidget):
         root.addWidget(container, 1)
 
     # ── 搜索 ────────────────────────────────────────────
+
+    def eventFilter(self, obj, event):
+        if obj is self._search_input and event.type() in (QEvent.ShortcutOverride, QEvent.KeyPress):
+            if event.key() == Qt.Key_Escape and obj.text():
+                event.accept()
+                if event.type() == QEvent.KeyPress:
+                    obj.clear()
+                return True
+        return super().eventFilter(obj, event)
 
     def _on_search_changed(self, text: str):
         """搜索文本变化 → 重新过滤渲染"""
@@ -940,10 +951,16 @@ class ShareHistoryCard(QWidget):
 
     def _apply_filter(self, keyword: str, *, position=None):
         """根据关键字过滤并重新渲染"""
-        query = keyword.casefold()
-        filtered = (
-            [r for r in self._all_records if query in r.get("title", "").casefold()] if query else self._all_records
-        )
+        words = keyword.casefold().split()
+
+        def matches(record):
+            extra = record.get("extra_info")
+            project = extra.get("project", "") if isinstance(extra, dict) else ""
+            fields = (record.get("title"), project, record.get("created_at"), record.get("format"))
+            index = " ".join(str(value) for value in fields if value).casefold()
+            return all(word in index for word in words)
+
+        filtered = [record for record in self._all_records if matches(record)] if words else self._all_records
         self._render_records(filtered, update_search=False, position=position)
 
     def showEvent(self, event):
@@ -960,6 +977,7 @@ class ShareHistoryCard(QWidget):
         """异步加载分享记录"""
         if self._worker is not None:
             return
+        self._clear_btn.setEnabled(False)
         self._refresh_btn.setEnabled(False)
         self._status_lb.setText("读取中…")
         if not self._all_records:
@@ -1007,6 +1025,8 @@ class ShareHistoryCard(QWidget):
 
     def _render_records(self, records: List[Dict[str, Any]], update_search: bool = True, *, position=None):
         total = len(self._all_records)
+        self._clear_btn.setEnabled(bool(total and self._loaded and not self._query and self._worker is None))
+        self._clear_btn.setToolTip("先清除搜索条件，再清空全部记录" if self._query else "清空全部记录")
         self._status_lb.setText(f"{len(records)} / {total}" if self._query else f"共 {total} 条")
         empty = "没有匹配的分享记录" if total else "暂无分享记录\n分享会话或导出项目后，记录将出现在这里"
         self._content.set_records(
@@ -1089,19 +1109,20 @@ class ShareHistoryCard(QWidget):
 
     def _on_clear_all(self):
         """清空全部记录"""
-        if not self._all_records:
+        if not self._clear_btn.isEnabled():
             return
 
+        expected = [record.copy() for record in self._all_records]
         parent = self.window()
         reply = QMessageBox.question(
             parent or self,
             "确认清空",
-            f"确定要清空全部 {len(self._all_records)} 条分享记录吗？\n此操作不可撤销。",
+            f"确定要清空全部 {len(self._all_records)} 条分享记录吗？\n只删除记录，不删除本地文件，也不会撤销已分享的链接。此操作不可撤销。",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
         if reply == QMessageBox.Yes:
-            if clear_all_records():
+            if clear_all_records(expected=expected):
                 self._all_records.clear()
                 self._content.reset_records([])
                 self._search_origin = None
@@ -1119,7 +1140,7 @@ class ShareHistoryCard(QWidget):
                 if parent:
                     InfoBar.error(
                         title="",
-                        content="清空失败",
+                        content="未清空记录，列表可能已变更。请刷新后重试。",
                         duration=2000,
                         parent=parent,
                     )

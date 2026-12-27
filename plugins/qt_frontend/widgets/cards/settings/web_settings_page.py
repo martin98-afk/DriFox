@@ -392,6 +392,7 @@ class SettingsWebPage(QWidget):
         self._saved_inner_scroll = 0
         self._inner_scroll_top = 0
         self._scroll_restore = None
+        self._search_target = ""
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -758,6 +759,35 @@ class SettingsWebPage(QWidget):
             f"{json.dumps(key)}, {json.dumps(text)}, {json.dumps(tone)})"
         )
 
+    def reveal_setting(self, key: str) -> None:
+        """首开等页面回报高度，已打开时立即定位。"""
+        self._search_target = key
+        self._reveal_search_target()
+
+    def _reveal_search_target(self) -> None:
+        from PyQt5 import sip
+
+        key, view = self._search_target, self._view
+        if not key or view is None or not self._committed_height or not self.isVisible():
+            return
+
+        def center(fraction):
+            if sip.isdeleted(self) or view is not self._view or self._search_target != key or not self.isVisible():
+                return
+            if not isinstance(fraction, (float, int)):
+                return
+            self._search_target = ""
+            area = self._outer_area()
+            if area is None or self._inner_scroll:
+                return
+            viewport = area.viewport()
+            offset = view.mapTo(viewport, QPoint()).y() + round(fraction * view.height()) - viewport.height() // 2
+            bar = area.verticalScrollBar()
+            bar.setValue(bar.value() + offset)
+
+        inner = json.dumps(self._inner_scroll)
+        view.runJavaScript(f"window.__revealSetting && window.__revealSetting({json.dumps(key)}, {inner})", center)
+
     def call_js(self, function: str, *args: Any) -> None:
         """调用页面上的全局函数（增量更新专用，参数按 JSON 序列化）"""
         payload = json.dumps(list(args), ensure_ascii=False)
@@ -846,6 +876,8 @@ class SettingsWebPage(QWidget):
         self._content_height = content
         self._content_width = self.width()
         self._apply_height()
+        if self._search_target:
+            self._reveal_search_target()
 
     def _outer_area(self) -> QAbstractScrollArea | None:
         widget = self.parentWidget()
@@ -1005,6 +1037,7 @@ class SettingsWebPage(QWidget):
 
     def hideEvent(self, event):  # noqa: N802 - Qt 回调
         super().hideEvent(event)
+        self._search_target = ""
         self._sync_render_visibility()
         if not self._suspended:
             self._suspend_timer.start()

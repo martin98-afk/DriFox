@@ -43,3 +43,17 @@ def isolated_tools(monkeypatch):
     registry = ToolRegistry()
     monkeypatch.setattr(ToolRegistry, "_instance", registry)
     return registry
+
+
+@pytest.fixture
+def isolated_conversation_service(monkeypatch):
+    """模拟引擎没有后台线程自动结束回合。连同运行时一起释放，避免影响后续的服务重载。"""
+    from plugins.conversation_engine.core.conversation.service import ConversationService
+
+    service = ConversationService()
+    monkeypatch.setattr(ConversationService, "_instance", service)
+    yield service
+    for sid in tuple(service._queues):
+        service.drop_pending(sid)
+    for sid in tuple(service._runtimes):
+        service.forget_session(sid)

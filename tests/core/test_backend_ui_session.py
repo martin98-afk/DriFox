@@ -15,7 +15,6 @@ from plugins.conversation_engine.core.conversation import events as ev
 from plugins.conversation_engine.core.conversation.activity import ActivityState
 from plugins.conversation_engine.core.conversation.backend import ChatBackend
 from plugins.conversation_engine.core.conversation.chat_session import ChatSession, SessionManager
-from plugins.conversation_engine.core.conversation.service import ConversationService
 
 
 class _FakeEngine:
@@ -66,11 +65,7 @@ class _FakeEngine:
         return None
 
 
-@pytest.fixture(autouse=True)
-def _fresh_service():
-    ConversationService.reset_instance()
-    yield
-    ConversationService.reset_instance()
+pytestmark = pytest.mark.usefixtures("isolated_conversation_service")
 
 
 def _make_backend():
