@@ -565,11 +565,12 @@ def test_team_member_model_selection_isolated_and_persisted(ui_app, qtbot, tmp_p
     monkeypatch.setattr(mw.backend.agent_manager, "list_agents", lambda *a, **k: list(agents))
     monkeypatch.setattr(mw, "_load_model_configs", lambda *a, **k: None)
 
-    mw._valid_configs = {
+    configs = {
         "cid-a": {"provider_name": "Provider A", "name": "Provider A", "模型名称": "model-a", "API_URL": "http://a"},
         "cid-b": {"provider_name": "Provider B", "name": "Provider B", "模型名称": "model-b", "API_URL": "http://b"},
     }
-    mw._display_to_config_id = {}
+    monkeypatch.setattr(mw, "_valid_configs", configs)
+    monkeypatch.setattr(mw, "_display_to_config_id", {}, raising=False)
 
     try:
         mw._create_new_session()
@@ -646,11 +647,12 @@ def test_team_restore_keeps_member_model_over_stale_runner(ui_app, qtbot, tmp_pa
     monkeypatch.setattr(mw, "_schedule_initial_welcome", lambda *a, **k: None)
     monkeypatch.setattr(mw, "_show_initial_welcome", lambda *a, **k: None)
 
-    mw._valid_configs = {
+    configs = {
         "cid-a": {"provider_name": "Provider A", "name": "Provider A", "模型名称": "model-a", "API_URL": "http://a"},
         "cid-b": {"provider_name": "Provider B", "name": "Provider B", "模型名称": "model-b", "API_URL": "http://b"},
     }
-    mw._display_to_config_id = {}
+    monkeypatch.setattr(mw, "_valid_configs", configs)
+    monkeypatch.setattr(mw, "_display_to_config_id", {}, raising=False)
 
     try:
         mw._create_new_session()
@@ -749,10 +751,11 @@ def test_team_sync_active_keeps_db_members(ui_app, qtbot, tmp_path, monkeypatch)
     monkeypatch.setattr(mw, "_schedule_initial_welcome", lambda *a, **k: None)
     monkeypatch.setattr(mw, "_show_initial_welcome", lambda *a, **k: None)
 
-    mw._valid_configs = {
+    configs = {
         "cid-a": {"provider_name": "Provider A", "name": "Provider A", "模型名称": "model-a", "API_URL": "http://a"},
     }
-    mw._display_to_config_id = {}
+    monkeypatch.setattr(mw, "_valid_configs", configs)
+    monkeypatch.setattr(mw, "_display_to_config_id", {}, raising=False)
 
     try:
         mw._create_new_session()
@@ -820,10 +823,11 @@ def test_team_new_task_fallback_leader(ui_app, qtbot, tmp_path, monkeypatch):
     monkeypatch.setattr(mw, "_schedule_initial_welcome", lambda *a, **k: None)
     monkeypatch.setattr(mw, "_show_initial_welcome", lambda *a, **k: None)
 
-    mw._valid_configs = {
+    configs = {
         "cid-a": {"provider_name": "Provider A", "name": "Provider A", "模型名称": "model-a", "API_URL": "http://a"},
     }
-    mw._display_to_config_id = {}
+    monkeypatch.setattr(mw, "_valid_configs", configs)
+    monkeypatch.setattr(mw, "_display_to_config_id", {}, raising=False)
 
     try:
         mw._create_new_session()

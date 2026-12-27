@@ -44,28 +44,94 @@ def close_compiler() -> None:
             logger.debug("[PluginHost] 关闭预编译解释器失败: {}", exc)
 
 
+class _FrozenCompiler:
+    """打包时独立解释器缺少 PYZ 导入器。只在首次修改大模块时启动受信编译进程。"""
+
+    def __init__(self):
+        import multiprocessing
+
+        context = multiprocessing.get_context("spawn")
+        self.pipe, child = context.Pipe()
+        self.process = context.Process(target=_analyzer, args=(child,), name="source-analysis", daemon=True)
+        try:
+            self.process.start()
+        except BaseException:
+            self.pipe.close()
+            raise
+        finally:
+            child.close()
+
+    def call(self, fn, *args):
+        if fn.__name__ != "_analyze_in_worker":
+            raise ValueError("未知的预处理入口")
+        self.pipe.send_bytes(marshal.dumps(args))
+        if not self.pipe.poll(5):
+            raise TimeoutError("预处理超时")
+        payload = self.pipe.recv_bytes(32 * 1024 * 1024)
+        return payload or None
+
+    def close(self):
+        self.pipe.close()
+        self.process.join(0.25)
+        if self.process.is_alive():
+            self.process.kill()
+            self.process.join(1)
+
+
+def warm_frozen_compiler():
+    """随包服务入口首次编辑时预启编译器，复用同一监听线程的空闲回收机制。"""
+    if (
+        not getattr(sys, "frozen", False)
+        or threading.current_thread() is threading.main_thread()
+        or getattr(_compiler, "instance", None) is not None
+    ):
+        return
+    try:
+        _compiler.instance = _FrozenCompiler()
+        _compiler.expires = time.monotonic() + _MAX_AGE
+    except Exception as exc:
+        logger.debug("[PluginHost] 独立编译预热不可用: {}", exc)
+
+
+def _analyzer(pipe):
+    # 只有宿主编译器和内核参与此连接。插件源码作为字节传入，绝不导入目标插件。
+    from .source_preflight import _analyze_in_worker
+
+    with pipe:
+        while pipe.poll(15):
+            try:
+                args = marshal.loads(pipe.recv_bytes(5 * 1024 * 1024))
+                pipe.send_bytes(_analyze_in_worker(*args) or b"")
+            except EOFError, OSError:
+                return
+
+
 def _isolated(size, fn, *args):
     """大文件的 AST 和编译共用同一个独立解释器。仅传递本进程现场生成的结果。"""
     if (
         # 入口还要遍历语法树。中等大小的密集定义也会长时间占用主解释器。
         size < (16 * 1024 if fn is _entry_data else 32 * 1024)
-        or getattr(sys, "frozen", False)
+        or (getattr(sys, "frozen", False) and fn.__name__ != "_analyze_in_worker")
         or getattr(_compiler, "disabled", False)
         or threading.current_thread() is threading.main_thread()
     ):
         return None
     try:
-        from concurrent import interpreters
-
         if getattr(_compiler, "instance", None) is None:
-            _compiler.instance = interpreters.create()
+            if getattr(sys, "frozen", False):
+                _compiler.instance = _FrozenCompiler()
+            else:
+                from concurrent import interpreters
+
+                _compiler.instance = interpreters.create()
         _compiler.expires = time.monotonic() + _MAX_AGE
         payload = _compiler.instance.call(fn, *args)
         if payload is not None:
             return marshal.loads(payload)
     except Exception as exc:
         close_compiler()
-        _compiler.disabled = True
+        if not getattr(sys, "frozen", False):
+            _compiler.disabled = True
         logger.debug("[PluginHost] 独立编译不可用，回到监听线程: {}", exc)
     return None
 

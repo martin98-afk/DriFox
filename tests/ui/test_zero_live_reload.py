@@ -11,6 +11,7 @@ from tools.verify_zero_reload import verify
 def test_desktop_live_reload():
     result = verify()
     assert result["startup_edit"]["applied"]
+    assert result["live_placeholder"]
     assert result["state_preserved"]
     assert result["reload_warning"] == "qt_frontend 热重载未生效"
     assert result["consumer"] == {

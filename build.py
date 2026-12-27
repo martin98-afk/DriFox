@@ -431,6 +431,33 @@ def inject_macos_info_plist(dist_path):
         print("  [Plist] 已重签 .app（adhoc，deep）")
 
 
+def precompile_host_plugins(plugins: Path) -> int:
+    """只为宿主常规 import 生成有源码哈希校验的字节码。构建缓存绝不取自工作区。"""
+    import py_compile
+
+    count = 0
+    for manifest in plugins.glob("*/.drifox-plugin/plugin.json"):
+        directory = manifest.parents[1]
+        if (
+            directory.is_symlink()
+            or not directory.name.isidentifier()
+            or not (directory / "services/__init__.py").is_file()
+        ):
+            continue
+        for path in directory.rglob("*.py"):
+            if path.is_symlink() or any(p in {"deps", "tests", "__pycache__"} for p in path.relative_to(plugins).parts):
+                continue
+            py_compile.compile(
+                str(path),
+                dfile=path.relative_to(plugins.parent).as_posix(),
+                doraise=True,
+                optimize=0,
+                invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH,
+            )
+            count += 1
+    return count
+
+
 def post_build_cleanup(dist_path):
     """Post-build cleanup to reduce package size"""
     targets = _cleanup_targets(dist_path)
@@ -473,6 +500,10 @@ def post_build_cleanup(dist_path):
                         print(f"  [Cleanup] removed cache: {os.path.join(root, d)}")
                     except Exception as e:
                         print(f"  [Cleanup] remove cache {d} failed: {e}")
+
+        plugin_root = Path(t).parent / "Resources/plugins" if is_resources else Path(t) / "plugins"
+        if plugin_root.is_dir() and not plugin_root.is_symlink():
+            print(f"  [Compile] checked-hash cache: {precompile_host_plugins(plugin_root)}")
 
 
 if __name__ == "__main__":

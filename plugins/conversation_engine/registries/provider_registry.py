@@ -32,6 +32,8 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 from loguru import logger
 
+from drifox_zero import turns
+
 if TYPE_CHECKING:
     from drifox_zero.capabilities.scope import PluginScope
 
@@ -375,6 +377,10 @@ class ProviderRegistry:
             current = {n for n, p in self._providers.items() if p.source == source}
             if current != owned or any(self._providers.get(n) is not before.get(n) for n in owned | incoming.keys()):
                 raise RuntimeError(f"{source} 重载期间服务商注册发生变化")
+            if owned and any(incoming.get(n) is not before[n] for n in owned):
+                snapshot = turns.preserve_registry(self, ("_providers", "_entry_scopes"))
+                if snapshot is not None:
+                    snapshot._warmup_done = True
             # 保留未删除名字的相对位置，避免改变同族服务商声明的覆盖顺序。
             self._providers = {n: p for n, p in self._providers.items() if n not in owned or n in incoming} | incoming
 
@@ -387,6 +393,15 @@ class ProviderRegistry:
             self._entry_scopes.update(pending)
             for scope, entries in tuple(self._entry_scopes.items()):
                 live = {k: v for k, v in entries.items() if self._providers.get(k) is v}
+                if not live and not scope.closed and any(
+                    any(snapshot._providers.get(k) is v for k, v in entries.items())
+                    for snapshot in turns.snapshots(self)
+                ):
+                    del self._entry_scopes[scope]
+                    turns.retire_when_unused(
+                        self, lambda table: any(table._providers.get(k) is v for k, v in entries.items()), scope.close
+                    )
+                    continue
                 if scope.closed or not live:
                     del self._entry_scopes[scope]
                     scope.closed = True
@@ -400,6 +415,11 @@ class ProviderRegistry:
     def clear_source(self, source: str) -> None:
         """卸载指定来源注册的全部服务商（热重载时清理旧版本）"""
         with self._lock:
+            for table in turns.snapshots(self):
+                for scope, entries in tuple(table._entry_scopes.items()):
+                    if scope not in self._entry_scopes and any(entry.source == source for entry in entries.values()):
+                        scope.closed = True
+                table._providers = {n: p for n, p in table._providers.items() if p.source != source}
             for name in [n for n, p in self._providers.items() if p.source == source]:
                 del self._providers[name]
                 logger.debug(f"[ProviderRegistry] 已卸载服务商: {name} (source={source})")
@@ -409,16 +429,19 @@ class ProviderRegistry:
         with self._lock:
             return sorted({p.source for p in self._providers.values() if p.source.startswith("plugin:")})
 
+    @turns.reader
     def get(self, name: str) -> Optional[ProviderDef]:
         self.ensure_loaded()
         with self._lock:
             return self._providers.get(name)
 
+    @turns.reader
     def names(self) -> List[str]:
         self.ensure_loaded()
         with self._lock:
             return sorted(self._providers.keys())
 
+    @turns.reader
     def all(self) -> List[ProviderDef]:
         self.ensure_loaded()
         with self._lock:
@@ -426,6 +449,7 @@ class ProviderRegistry:
 
     # ── 聚合视图（替代 constants 硬编码）────────────────────
 
+    @turns.reader
     def capability_types(self) -> List[str]:
         """已注册的非 chat 能力类型，去重排序。用于服务商墙动态分组与编辑卡下拉。"""
         self.ensure_loaded()
@@ -435,12 +459,14 @@ class ProviderRegistry:
         values.discard("")
         return sorted(values)
 
+    @turns.reader
     def provider_models(self) -> Dict[str, List[str]]:
         """所有服务商的模型列表（PROVIDER_MODELS 替代）"""
         self.ensure_loaded()
         with self._lock:
             return {name: list(p.models) for name, p in self._providers.items() if p.models}
 
+    @turns.reader
     def icon_map(self) -> Dict[str, str]:
         """服务商 → 图标 key（PROVIDER_ICONS 替代）"""
         with self._lock:
@@ -461,6 +487,7 @@ class ProviderRegistry:
         p = self.get(name)
         return p.to_default_config() if p else None
 
+    @turns.reader
     def quota_exclude_keys(self) -> "frozenset[str]":
         """全部服务商用量查询额外字段 key 集合（QUOTA_EXCLUDE_KEYS 替代）"""
         keys = set()
@@ -470,12 +497,14 @@ class ProviderRegistry:
                     keys.add(f.key)
         return frozenset(keys)
 
+    @turns.reader
     def models_dev_map(self) -> Dict[str, str]:
         """服务商 → models.dev provider id（MODELS_DEV_PROVIDER_MAP 替代）"""
         self.ensure_loaded()
         with self._lock:
             return {name: p.models_dev_id for name, p in self._providers.items() if p.models_dev_id}
 
+    @turns.reader
     def family_capabilities(self, family: str) -> Dict[str, Any]:
         """family 能力（PROVIDER_CAPABILITIES 替代）。
 
@@ -543,6 +572,7 @@ class ProviderRegistry:
         """该服务商（或其同 source 插件）是否注册了套餐用量获取器"""
         return self._resolve_coding_plan_fetcher(provider_name) is not None
 
+    @turns.reader
     def _resolve_coding_plan_fetcher(self, provider_name: str) -> Optional[Callable]:
         """按服务商名精确匹配，回退按 family 前缀匹配"""
         p = self.get(provider_name)

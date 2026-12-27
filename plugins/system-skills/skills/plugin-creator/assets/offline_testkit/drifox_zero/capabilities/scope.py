@@ -7,6 +7,7 @@ import logging
 import threading
 from collections.abc import Callable
 from itertools import count
+from pathlib import Path
 from typing import Any
 from weakref import WeakSet
 
@@ -76,6 +77,10 @@ class CleanupStack:
 class PluginScope(CleanupStack):
     # 直接挂载的 Context 可在依赖就绪后发布自己的服务，嵌套挂载继承相同的依赖前提。
     source_bindings: tuple = ()
+    # 服务试载独占的源码快照。非服务组件不需要为此分配字典。
+    _service_inputs: dict[Path, tuple[Path, bytes]] | None = None
+    _service_revision: tuple[Path, bytes] | None = None
+    _service_sources: dict[Path, bytes] | None = None
     _reload_holds: int = 0
     _resume_reload: Callable[[], None] | None = None
 
@@ -152,6 +157,7 @@ class PluginScope(CleanupStack):
 
     def snapshot(self) -> dict:
         with self._lock:
+            worker = getattr(self, "worker", None)
             return {
                 "plugin": self.plugin,
                 "surface": self.surface,
@@ -159,7 +165,7 @@ class PluginScope(CleanupStack):
                 "parent": getattr(getattr(self, "parent", None), "generation", None),
                 "resources": len(self._callbacks),
                 "trial": self.pending_setups is not None,
-                **({"process": self.worker.snapshot()} if hasattr(self, "worker") else {}),
+                **({"process": worker.snapshot()} if worker is not None else {}),
                 "closed": self.closed,
             }
 

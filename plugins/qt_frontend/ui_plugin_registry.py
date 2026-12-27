@@ -5648,6 +5648,12 @@ class UIPluginRegistry:
                 from .loaders.isolated_ui import mount
 
                 return mount(self, plugin_name, plugin_path, manifest["ui_process"], getattr(info, "runtime", None))
+            import os
+
+            if os.environ.get("DRIFOX_REQUIRE_ISOLATED_UI") == "1" and not (
+                info is not None and info.path == plugin_path and getattr(info, "is_system", False)
+            ):
+                raise PermissionError("严格模式拒绝在主进程加载第三方 UI")
             if plugin_name in self._isolated_ui:
                 raise PermissionError("不能在重载期间取消 UI 进程隔离")
         except Exception as exc:

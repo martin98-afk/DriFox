@@ -481,6 +481,21 @@
         ]
       },
       "session.command": {
+        "contract": {
+          "actions": [
+            "open",
+            "send",
+            "stop",
+            "answer",
+            "permission",
+            "configure",
+            "clear",
+            "close"
+          ],
+          "example": "pool[\"session.command\"](\"open\")",
+          "signature": "(action, **params)",
+          "version": 1
+        },
         "flags": [
           "guard",
           "factory"
@@ -492,6 +507,12 @@
         ]
       },
       "session.events": {
+        "contract": {
+          "example": "unsubscribe = pool[\"session.events\"](session_id, on_event)",
+          "returns": "取消订阅的可调用对象",
+          "signature": "(session_id, callback)",
+          "version": 1
+        },
         "flags": [
           "guard",
           "factory"
@@ -558,6 +579,11 @@
         ]
       },
       "session.library": {
+        "contract": {
+          "example": "pool[\"session.library\"]()",
+          "signature": "()",
+          "version": 1
+        },
         "flags": [
           "guard",
           "factory"
@@ -634,6 +660,18 @@
         ]
       },
       "session.state": {
+        "contract": {
+          "example": "pool[\"session.state\"](query=\"protocol\")",
+          "queries": [
+            "protocol",
+            "options",
+            "sessions",
+            "status",
+            "snapshot"
+          ],
+          "signature": "(session_id=\"\", *, query=\"snapshot\", provider=\"\")",
+          "version": 1
+        },
         "flags": [
           "guard",
           "factory"

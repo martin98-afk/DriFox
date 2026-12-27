@@ -8,7 +8,7 @@ from pathlib import Path
 
 from drifox_zero.loaders import live_source
 
-from .tool_preflight import _compile_child, _isolated
+from .tool_preflight import _compile_child, _isolated, warm_frozen_compiler
 
 
 def _analyze_in_worker(engine, filename, module_name, source, old, optimize):
@@ -21,11 +21,14 @@ def _analyze_in_worker(engine, filename, module_name, source, old, optimize):
 
     if sys.flags.optimize != optimize:
         return None
-    sys.path.insert(0, engine)
-    try:
+    if getattr(sys, "frozen", False):
         from drifox_zero.loaders import live_source
-    finally:
-        sys.path.pop(0)
+    else:
+        sys.path.insert(0, engine)
+        try:
+            from drifox_zero.loaders import live_source
+        finally:
+            sys.path.pop(0)
 
     def pack(value):
         if isinstance(value, ast.AST):
@@ -72,6 +75,7 @@ def analyze(path, module_name, previous, source, old):
     import sys
 
     if path.name == "__init__.py" and module_name.split(".")[2:] == ["services"]:
+        warm_frozen_compiler()
         return live_source._prepare_entry(path, previous, source, _compile_child)
     result = _isolated(
         max(len(source), len(old)),

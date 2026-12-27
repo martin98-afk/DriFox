@@ -41,6 +41,14 @@ def reload_status(name: str) -> dict:
     return _receipts.get(name, {}).copy()
 
 
+class _CallbackSignatureChanged(ValueError):
+    """原调用方仍持有回调，无法在运行中改变其调用约定。"""
+
+
+class _ClosureChanged(ValueError):
+    """回调捕获的局部变量已经改变。"""
+
+
 class ReloadTransaction(ExitStack):
     """默认逆序回滚。整批通过后才允许释放上一版资源。"""
 
@@ -385,6 +393,8 @@ def _same_definition(prev, node, lines):
 def _schema(node):
     if isinstance(node, ast.ClassDef):
         for member in node.body:
+            if not isinstance(member, (ast.Assign, ast.AnnAssign)):
+                continue
             if _key(member) == ("LIVE_SCHEMA", "value") and isinstance(member.value, ast.Constant):
                 if type(member.value.value) is int:
                     return member.value.value
@@ -604,7 +614,7 @@ def _replace(item: Change, codes, undo, *, previous_globals=None):
         if after.decorator_list or code.co_freevars not in ((), ("__class__",)):
             raise ValueError(f"不能在线创建带装饰器或闭包的方法 {qualname}")
         closure = (types.CellType(owner),) if code.co_freevars else None
-        fn = types.FunctionType(code, vars(item.module), name, closure=closure)
+        reference = fn = types.FunctionType(code, vars(item.module), name, closure=closure)
         _install(item, fn, undo)
     else:
         if type(before) is not type(after) or not _same(before.decorator_list, after.decorator_list):
@@ -629,7 +639,7 @@ def _replace(item: Change, codes, undo, *, previous_globals=None):
             fn = getattr(fn, "__drifox_dispatch__", fn)
         old_code = fn.__code__
         if (old_code.co_freevars, old_code.co_qualname) != (code.co_freevars, code.co_qualname):
-            raise ValueError(f"闭包结构发生变化 {qualname}")
+            raise _ClosureChanged(f"闭包结构发生变化 {qualname}")
         # 只允许在末尾增加带默认值的仅关键字参数。旧槽位和调用方仍能按原约定调用。
         added = max(0, code.co_kwonlyargcount - old_code.co_kwonlyargcount)
         if (
@@ -638,7 +648,7 @@ def _replace(item: Change, codes, undo, *, previous_globals=None):
             or len(before.args.defaults) > len(after.args.defaults)
             or any(old is not None and new is None for old, new in zip(before.args.kw_defaults, after.args.kw_defaults))
         ):
-            raise ValueError(f"回调参数或执行方式发生变化 {qualname}")
+            raise _CallbackSignatureChanged(f"回调参数或执行方式发生变化 {qualname}")
         # 保持函数身份。宿主已保存的回调和已连接的绑定方法无需重新订阅。
         _set(undo, fn, "__code__", code)
     if before is None or not ast.compare(before.args, after.args):
@@ -649,7 +659,7 @@ def _replace(item: Change, codes, undo, *, previous_globals=None):
             if value is not None
         }
         _set(undo, fn, "__kwdefaults__", kw or None)
-        if before is not None and reference is not fn:
+        if reference is not fn:
             _set(undo, reference, "__signature__", inspect.signature(fn))
 
 
@@ -1006,10 +1016,14 @@ def _apply_batch(name, directory, paths, reload, record, epoch):
         for item, codes in changes:
             try:
                 _replace(item, codes, undo, previous_globals=namespaces.get(item.module))
-            except Exception:
+            except Exception as exc:
                 node = item.after or item.before
                 reason = "definition_rejected"
-                if isinstance(node, ast.ImportFrom):
+                if isinstance(exc, _CallbackSignatureChanged):
+                    reason = "callback_signature_changed"
+                elif isinstance(exc, _ClosureChanged):
+                    reason = "closure_changed"
+                elif isinstance(node, ast.ImportFrom):
                     reason = "import_unavailable"
                 elif isinstance(getattr(node, "value", None), ast.Call):
                     reason = "unsupported_initializer"

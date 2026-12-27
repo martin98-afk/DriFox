@@ -67,7 +67,8 @@ _PLUGIN_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 # [T26/H2] 插件发现缓存 schema 版本：缓存结构变化时递增（整体失效）
 # v6 重新解析错误类型的 api_version，避免沿用早期缓存中的兼容授权。
 # v7 不复用可能来自符号链接或非普通文件的旧清单及入口记录。
-_DISCOVERY_CACHE_SCHEMA_VERSION = 7
+# v8 重新校验跨入口声明，移除旧缓存中把桌面能力标记为未知的警告。
+_DISCOVERY_CACHE_SCHEMA_VERSION = 8
 
 
 def _normalize_plugin_name(raw: object, fallback: str) -> Optional[str]:

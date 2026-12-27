@@ -375,6 +375,21 @@
         ]
       },
       "session.command": {
+        "contract": {
+          "version": 1,
+          "signature": "(action, **params)",
+          "actions": [
+            "open",
+            "send",
+            "stop",
+            "answer",
+            "permission",
+            "configure",
+            "clear",
+            "close"
+          ],
+          "example": "pool[\"session.command\"](\"open\")"
+        },
         "level": "high",
         "summary": "按会话 ID 提交消息、取消、回答提问和处理审批",
         "surfaces": [
@@ -386,6 +401,18 @@
         ]
       },
       "session.state": {
+        "contract": {
+          "version": 1,
+          "signature": "(session_id=\"\", *, query=\"snapshot\", provider=\"\")",
+          "queries": [
+            "protocol",
+            "options",
+            "sessions",
+            "status",
+            "snapshot"
+          ],
+          "example": "pool[\"session.state\"](query=\"protocol\")"
+        },
         "level": "high",
         "summary": "获取前端协议、模型选项、会话列表及当前快照",
         "surfaces": [
@@ -397,6 +424,12 @@
         ]
       },
       "session.events": {
+        "contract": {
+          "version": 1,
+          "signature": "(session_id, callback)",
+          "returns": "取消订阅的可调用对象",
+          "example": "unsubscribe = pool[\"session.events\"](session_id, on_event)"
+        },
         "level": "high",
         "summary": "订阅当前客户端已打开会话的有序数据事件",
         "surfaces": [
@@ -408,6 +441,11 @@
         ]
       },
       "session.library": {
+        "contract": {
+          "version": 1,
+          "signature": "()",
+          "example": "pool[\"session.library\"]()"
+        },
         "level": "high",
         "summary": "连接当前用户的普通历史会话，排除其他插件及 IM 的专属会话",
         "surfaces": [

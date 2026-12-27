@@ -147,3 +147,108 @@ def test_ui_startup_yields_on_cumulative_cost(monkeypatch, qapp):
     pending.pop()()
     assert calls == [0, 1, 2, 3, 4, "done"]
     assert not pending
+
+
+def test_live_stream_shared_commit_and_rollback(monkeypatch):
+    from weakref import WeakSet
+
+    from drifox_zero import live
+    from drifox_zero.loaders.live_source import ReloadTransaction
+    from plugins.conversation_engine.core.conversation.runtime import SessionStream
+
+    monkeypatch.setattr(live, "_handles", WeakSet())
+    service = ConversationService(dispatcher=lambda *_: None)
+    service.send("active", "start")
+    previous = service.session_version("active")
+    stream = service._runtimes["active"].stream
+    service.publish("active", ev.STREAM_CHUNK, {"text": "开"})
+    service.publish("active", ev.REASONING, {"text": "想"})
+
+    class Updated(SessionStream):
+        LIVE_SCHEMA = 2
+
+    class Invalid(Updated):
+        LIVE_SCHEMA = 3
+
+        @classmethod
+        def restore_live(cls, version, data):
+            assert version == 2
+            return super().restore_live(1, data)
+
+        def validate_live(self):
+            return False
+
+    with ReloadTransaction() as undo:
+        live.rebuild(SessionStream, Updated, undo)
+        undo.commit()
+    assert type(stream._value) is Updated
+    previous.run(service.publish, "active", ev.STREAM_CHUNK, {"text": "始"})
+    with pytest.raises(ValueError, match="校验失败"), ReloadTransaction() as undo:
+        live.rebuild(Updated, Invalid, undo)
+    turns.Version().run(service.publish, "active", ev.STREAM_CHUNK, {"text": "。"})
+    assert service.frontend_snapshot("active")["stream"] == {"text": "开始。", "reasoning": "想"}
+    assert type(stream._value) is Updated
+    with pytest.raises(RuntimeError, match="invoke"):
+        _ = stream.current
+
+
+def test_stream_writer_waits_for_failed_publication(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from weakref import WeakSet
+
+    from drifox_zero import live
+    from drifox_zero.loaders.live_source import ReloadTransaction
+    from plugins.conversation_engine.core.conversation.runtime import SessionStream
+
+    class Updated(SessionStream):
+        LIVE_SCHEMA = 2
+
+    monkeypatch.setattr(live, "_handles", WeakSet())
+    stream = live.LiveObject(SessionStream(), shared=True)
+    stream.invoke("append", "text", "A")
+    entered = Event()
+
+    def append():
+        entered.set()
+        stream.invoke("append", "text", "B")
+
+    with ThreadPoolExecutor(1) as pool:
+        with ReloadTransaction() as undo:
+            live.rebuild(SessionStream, Updated, undo)
+            future = pool.submit(append)
+            assert entered.wait(2)
+            assert not future.done()
+        future.result(timeout=2)
+    assert type(stream._value) is SessionStream
+    assert stream.invoke("snapshot") == {"text": "AB"}
+
+
+def test_provider_and_agent_versions_respect_revocation(monkeypatch):
+    from plugins.conversation_engine.core.conversation.agent import AgentManager
+    from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+
+    monkeypatch.setattr(AgentManager, "_load_agents", lambda _: None)
+    agents = AgentManager()
+    agents._agents["a"] = first = object()
+    agents._plugin_agents["demo"] = {"a"}
+    registry = ProviderRegistry()
+    registry._warmup_done = True
+    original = ProviderDef(name="p")
+    assert registry.register(original, source="plugin:demo")
+    old = turns.Version()
+    candidate = ProviderRegistry()
+    replacement = replace(original, default_model="updated")
+    assert candidate.register(replacement, source="plugin:demo")
+    registry.publish_reload("plugin:demo", registry.snapshot(), candidate)
+    agents._preserve_agents()
+    agents._agents["a"] = second = object()
+    new = turns.Version()
+    assert old.run(registry.get, "p") is original
+    assert new.run(registry.get, "p") is replacement
+    assert old.run(agents.get_agent, "a") is first
+    assert new.run(agents.get_agent, "a") is second
+    agents.set_agent_item_enabled("demo", "a", False)
+    registry.clear_source("plugin:demo")
+    assert old.run(registry.get, "p") is None
+    assert old.run(agents.list_agents) == []

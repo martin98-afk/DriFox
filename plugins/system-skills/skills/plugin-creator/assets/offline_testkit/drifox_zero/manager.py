@@ -59,9 +59,9 @@ def _exclusive_update(method):
 class PluginManager:
     """发现并加载 <root>/<name>/services/__init__.py，支持精确更新和幂等释放。"""
 
-    def __init__(self, directory: str | Path | None = None):
+    def __init__(self, directory: str | Path | None = None, *, surface: str = "default"):
         self.directory = Path(directory).resolve() if directory is not None else None
-        self.ctx = Context()
+        self.ctx = Context(surface=surface)
         self._updating = Lock()
         self._plugins: dict[str, PluginInfo] = {}
         self._disabled = set()

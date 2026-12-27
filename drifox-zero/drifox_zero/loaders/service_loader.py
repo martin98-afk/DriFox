@@ -37,6 +37,8 @@ class _Source(importlib.machinery.SourceFileLoader):
         # 遵循 Python 源文件的编码声明，检查和编译共用同一份文本。
         raw = read_source(path)
         code = _service_code.checked_code(path, importlib.util.decode_source(raw), self.plugin)
+        if code is None:
+            raise ImportError(f"服务源码未能生成代码对象 {path.name}")
         # 试载结束后不跟踪延迟导入，避免把整包源码挂在长寿命的作用域上。
         inputs = getattr(self.scope, "_service_inputs", None)
         if inputs is not None:
@@ -130,14 +132,13 @@ def _unload(reg, name):
         scope.close()
 
 
-def _stage(reg, plugin, scope, *, standalone):
+def _stage(reg, plugin, scope, *, standalone, surface):
     from drifox_zero.capabilities.catalog import expand
     from drifox_zero.context import Context
 
     options = {}
     if standalone:
         options["declared"] = expand(plugin.manifest.get("capabilities", []))
-    surface = "default" if standalone else primary_surface()
     pool = reg.runtime_pool(scope, plugin.name, surface, None, **options)
     if "service_process" in plugin.manifest:
         from .process_service import stage
@@ -168,8 +169,11 @@ def _load_batch(reg, plugins, *, standalone=False, remove=(), owner=None, curren
     """先验证所有候选入口，再一次性切换作用域。失败时之前的实例继续工作。"""
     from drifox_zero.capabilities.services import prepare_swap
 
-    if not standalone:
-        ensure_registered(primary_surface())
+    if standalone:
+        surface = owner.surface if owner is not None else "default"
+    else:
+        surface = primary_surface()
+        ensure_registered(surface)
     candidates = {}
     plugins = tuple(plugins)
     changing = set(remove) | {plugin.name for plugin in plugins}
@@ -204,7 +208,7 @@ def _load_batch(reg, plugins, *, standalone=False, remove=(), owner=None, curren
             scope = candidates[plugin.name] = PluginScope(plugin.name, "services")
             scope.pending_setups = {}
             scope._service_inputs = {}
-            _stage(reg, plugin, scope, standalone=standalone)
+            _stage(reg, plugin, scope, standalone=standalone, surface=surface)
         # 整批注册、健康检查完成后统一复核。后一个插件也可能改写先前入口或子模块。
         for plugin in plugins:
             scope = candidates[plugin.name]
@@ -331,8 +335,19 @@ def reload_services(name: str, plugin, *, manager=None, source_paths: tuple[Path
 
 
 def start_services(manager, *, force=False) -> bool:
-    """按插件顺序启动。注入可以先于发布，后到的服务会唤醒等待者。"""
+    """同步入口与桌面分片入口共享完全相同的装配顺序。"""
+    steps = service_startup_steps(manager, force=force)
+    while True:
+        try:
+            next(steps)
+        except StopIteration as done:
+            return done.value
+
+
+def service_startup_steps(manager, *, force=False):
+    """仅在完整的单个插件事务之间交还控制权，不跨帧持有事务或锁。"""
     ensure_runtime()
+    yield None
     reg = CapabilityRegistry.get_instance()
     plugins = {p.name: p for p in manager.iter_load_order() if p.has_component("services")}
     success = True
@@ -361,6 +376,7 @@ def start_services(manager, *, force=False) -> bool:
                 runtime.finish("services", token, ok, error=error, retained=not ok and is_loaded(name))
             else:
                 runtime.retire("services", "" if ok else error or "服务卸载失败")
+        yield None
     return success
 
 

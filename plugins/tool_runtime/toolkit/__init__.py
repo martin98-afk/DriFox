@@ -235,6 +235,40 @@ _plugin_tools_last_fail_ts = 0.0
 _PLUGIN_TOOLS_RETRY_INTERVAL = 60.0  # 秒；加载失败后的节流重试间隔
 
 
+_startup_scan = None
+_scan_lock = RLock()
+
+
+def startup_tool_steps():
+    """桌面冷启动分片注册。同步消费者提前到达时接管同一迭代器，避免重复执行入口。"""
+    global _startup_scan, _plugin_tools_loaded, _plugin_tools_last_fail_ts
+    from ..loaders.plugin_tool_loader import _load_steps, ensure_plugin_tool_watcher
+
+    with _scan_lock:
+        if _plugin_tools_loaded:
+            return
+        if _startup_scan is None:
+            _startup_scan = _load_steps({})
+        scan = _startup_scan
+    while True:
+        with _scan_lock:
+            if _startup_scan is not scan or scan.gi_running:
+                return
+            try:
+                next(scan)
+            except StopIteration:
+                _startup_scan = None
+                ensure_plugin_tool_watcher()
+                _plugin_tools_loaded = True
+                return
+            except Exception:
+                _startup_scan = None
+                _plugin_tools_last_fail_ts = time.monotonic()
+                logger.exception("[BuiltinTools] 启动工具装载失败")
+                return
+        yield None
+
+
 def _ensure_plugin_tools_loaded() -> None:
     """确保系统插件工具已加载（幂等；失败不置位，60s 节流重试）
 
@@ -244,6 +278,10 @@ def _ensure_plugin_tools_loaded() -> None:
     """
     global _plugin_tools_loaded, _plugin_tools_last_fail_ts
     if _plugin_tools_loaded:
+        return
+    if _startup_scan is not None:
+        for _ in startup_tool_steps():
+            pass
         return
     import time as _time
 

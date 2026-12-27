@@ -415,6 +415,18 @@ def _drive(app, root, *, stress=False):
 
     yield 450
     snapshot("original")
+    # 单改默认提示也须刷新已有编辑框，不能依赖同时修改高度、主题或工具栏。
+    default_hint = "输入消息，按 @ 引用项目文件"
+    for text in ("当前窗口的提示", default_hint):
+        write_text_keep_eol(target, source.replace(default_hint, text))
+        for _ in range(90):
+            if box.placeholderText() == text:
+                break
+            yield 50
+        assert box.placeholderText() == text, (box.placeholderText(), text)
+        assert chat.input_area is box and box.toPlainText() == "drifox-zero 草稿"
+        assert box.textCursor().position() == position and not callbacks
+    report["live_placeholder"] = True
     if stress:
         yield from _stress_input_reload(box, target, source, report)
     yield from change_modules()

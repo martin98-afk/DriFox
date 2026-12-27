@@ -280,7 +280,18 @@ class PluginHostService:
         self._init_plugin_system(eager=True)
         self._started = True
 
+    def desktop_steps(self):
+        """仅启动壳调用。服务启动后先完成工具注册，再解析智能体中的工具别名。"""
+        if getattr(self, "_started", False):
+            return
+        self._started = True
+        yield from self._startup_steps(desktop=True)
+
     def _init_plugin_system(self, *, eager=False):
+        for _ in self._startup_steps(eager=eager):
+            pass
+
+    def _startup_steps(self, *, eager=False, desktop=False):
         """初始化 PluginManager，加载所有插件
 
         [PERF] 拆分为关键路径和非关键路径：
@@ -327,7 +338,41 @@ class PluginHostService:
 
             from drifox_zero.loaders.service_loader import start_services
 
-            start_services(pm)
+            if desktop:
+                from drifox_zero.loaders.service_loader import service_startup_steps
+
+                from .dependencies import plugin_tool_loader, provider_registry
+
+                # IM 服务注入会读取默认模型。等注册表就绪再发布服务，避免主线程在
+                # ensure_loaded 的跨线程等待中停顿，也不向调用方暴露半份服务商表。
+                yield None
+                providers = provider_registry.ProviderRegistry.get_instance()
+                if not providers.is_ready():
+                    worker = threading.Thread(target=providers.ensure_loaded, daemon=True, name="startup-providers")
+                    worker.start()
+                    while worker.is_alive():
+                        yield 4
+                yield from service_startup_steps(pm)
+                # 工具加载器首次解析运行时依赖时会逐项核对分发路径。
+                # 避免与上下文扫描同时争抢导入锁，并给已发布的服务一次事件派发机会。
+                yield 1
+                tool_steps = plugin_tool_loader.startup_steps()
+                yield 1
+
+                def prepare_context():
+                    from .loaders.runtime_component_loader import warmup_component
+
+                    try:
+                        warmup_component("context_tiers")
+                        warmup_component("budget_resolvers")
+                    except Exception:
+                        logger.exception("[PluginHost] 上下文预热失败，保留原有按需加载路径")
+
+                # 在工具注册批次之间并行准备请求必需的上下文策略，避免 UI 挂载时等待。
+                threading.Thread(target=prepare_context, daemon=True, name="startup-context").start()
+                yield from tool_steps
+            else:
+                start_services(pm)
 
             # 首个会话即可解析角色并执行 SessionStart 的技能配置。
             if self._agent_manager is not None:
@@ -2591,7 +2636,7 @@ class PluginHostService:
                 if not switched and plugin_before is not None and not plugin_inactive(plugin_before):
                     result = self._deactivate_instance(plugin_before)
                 # 主题是纯数据组件，拦截后仍须刷新主题源。
-                if self._refresh_gated_plugin_theme_sources(plugin):
+                if "themes" in result and self._refresh_gated_plugin_theme_sources(plugin):
                     result["themes"] = True
                 return result
 
@@ -2654,15 +2699,8 @@ class PluginHostService:
                 if active and active.current and active.current.name == plugin_name:
                     active.current.remaining.clear()
 
-            logger.info(
-                f"[PluginHost] Plugin [{plugin_name}] reloaded: "
-                f"agents={result['agents']}, commands={result['commands']}, "
-                f"themes={result['themes']}, skills={result['skills']}, "
-                f"mcp={result['mcp']}, lsp={result.get('lsp', False)}, "
-                f"services={result.get('services', False)}, ui={result.get('ui', False)}, tools={result.get('tools', False)}, "
-                f"providers={result.get('providers', False)}, "
-                f"team_templates={result.get('team_templates', False)}"
-            )
+            changes = {key: value for key, value in result.items() if value}
+            logger.info(f"[PluginHost] Plugin [{plugin_name}] reload changes: {changes}")
             _t_end = time.perf_counter()
             if (_t_end - _t_start) * 1000 >= 20.0:
                 logger.info(
@@ -2895,7 +2933,7 @@ class PluginHostService:
                 plugin = stopping[name]
                 if name in newly_blocked:
                     self._merge_reload_result(result, self._deactivate_instance(plugin), result_keys)
-                    if self._refresh_gated_plugin_theme_sources(pm.get_plugin(name)):
+                    if "themes" in result and self._refresh_gated_plugin_theme_sources(pm.get_plugin(name)):
                         result["themes"] = True
                     continue
                 _manifest = dict(plugin.manifest) if isinstance(getattr(plugin, "manifest", None), dict) else None
@@ -3038,17 +3076,17 @@ class PluginHostService:
         except (ImportError, Exception) as e:
             logger.error(f"[PluginHost] Failed to reload commands: {e}")
 
-        # 4. 重载主题
-        try:
-            from .dependencies import base_configuration
-            from .dependencies import appearance
+        # 4. 无窗口入口未装配主题源。
+        if "themes" in result:
+            try:
+                from .dependencies import appearance, base_configuration
 
-            if appearance:
-                appearance.reload_themes()
-            base_configuration.update_theme_options()
-            result["themes"] = True
-        except (ImportError, Exception) as e:
-            logger.error(f"[PluginHost] Failed to reload themes: {e}")
+                if appearance:
+                    appearance.reload_themes()
+                base_configuration.update_theme_options()
+                result["themes"] = True
+            except Exception as e:
+                logger.error(f"[PluginHost] Failed to reload themes: {e}")
 
         # 5. 技能：PluginManager 已更新，UI 通过 get_local_skills() 懒加载
         result["skills"] = True
@@ -3079,16 +3117,11 @@ class PluginHostService:
 
         # 8. UI 组件：全量 rescan 已在 _load_plugin_ui/_unload_plugin_ui 中处理，
         #    此处标记为 True 以通知 UI 刷新
-        result["ui"] = True
+        if "ui" in result:
+            result["ui"] = True
 
-        logger.info(
-            f"[PluginHost] Plugin subsystems reloaded: agents={result['agents']}, "
-            f"commands={result['commands']}, themes={result['themes']}, "
-            f"skills={result['skills']}, mcp={result['mcp']}, lsp={result.get('lsp', False)}, "
-            f"ui={result['ui']}, tools={result.get('tools', False)}, "
-            f"providers={result.get('providers', False)}, "
-            f"team_templates={result.get('team_templates', False)}"
-        )
+        changes = {key: value for key, value in result.items() if value}
+        logger.info(f"[PluginHost] Plugin subsystem changes: {changes}")
         return result
 
     # ========== MCP 自动发现 ==========

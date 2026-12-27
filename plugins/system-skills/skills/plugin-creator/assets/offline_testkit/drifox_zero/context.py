@@ -53,11 +53,11 @@ class _Registration(dict):
 class Context:
     """独立根拥有自己的注册表。磁盘插件使用受清单约束的子上下文。"""
 
-    def __init__(self, *, name: str = "root", pool: CapabilityPool | None = None):
+    def __init__(self, *, name: str = "root", pool: CapabilityPool | None = None, surface: str = "default"):
         self._pool = pool
         if pool is None:
             self.registry = CapabilityRegistry()
-            self._scope = PluginScope(name, "default")
+            self._scope = PluginScope(name, surface)
         else:
             if pool._scope is None:
                 raise ValueError("插件上下文需要有效的能力池")
@@ -65,6 +65,10 @@ class Context:
             self._scope = pool._scope
         self._acceptors = {}
         self._ready = None
+
+    @property
+    def surface(self) -> str:
+        return self._pool._surface if self._pool is not None else self._scope.surface
 
     @property
     def name(self) -> str:
@@ -93,7 +97,7 @@ class Context:
             return Context(pool=branch)
         child = object.__new__(Context)
         child.registry = self.registry
-        child._scope = PluginScope(name, "default")
+        child._scope = PluginScope(name, self.surface)
         child._scope.source_bindings = self._scope.source_bindings
         child._pool = child._ready = None
         child._acceptors = {}
@@ -101,7 +105,7 @@ class Context:
 
     def isolate(self) -> Context:
         """创建拥有独立服务和事件空间的子树。"""
-        child = Context(name=self.name)
+        child = Context(name=self.name, surface=self.surface)
 
         # 父级释放时关闭子树。子树提前释放时也要注销父级回调，避免长寿命的
         # 根上下文一直持有已关闭的子树、注册表和事件监听器。
@@ -121,7 +125,7 @@ class Context:
         if self._pool is not None:
             return self._pool
         with self.registry._lock:
-            return self.registry._build_pool_locked("default", None, self.name, ids, False, self._scope)
+            return self.registry._build_pool_locked(self.surface, None, self.name, ids, False, self._scope)
 
     def get(self, key: str, default: Any = None) -> Any:
         cid = self._id(key)

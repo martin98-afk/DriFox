@@ -198,3 +198,71 @@ def test_replacement_during_read_rejects_mixed_revision(tmp_path, monkeypatch):
     with pytest.raises(OSError, match="仍在保存"):
         live_source._read_source(path)
     assert reads == 2
+
+
+def test_packaged_analyzer_spawns_without_executing_module(tmp_path):
+    import marshal
+    from pathlib import Path
+
+    marker = tmp_path / "ran"
+    old = f"open({str(marker)!r}, 'x').close()\ndef read(): return 1\n".encode()
+    compiler = tool_preflight._FrozenCompiler()
+    try:
+        payload = compiler.call(
+            source_preflight._analyze_in_worker,
+            str(Path(live_source.__file__).resolve().parents[2]),
+            str(tmp_path / "sample.py"),
+            "plugins.sample.panel",
+            old.replace(b"return 1", b"return 2"),
+            old,
+            sys.flags.optimize,
+        )
+        assert payload and marshal.loads(payload)
+        assert not marker.exists()
+    finally:
+        compiler.close()
+    assert not compiler.process.is_alive()
+
+
+def test_packaged_compiler_warmup_and_idle_release(monkeypatch):
+    from types import SimpleNamespace
+
+    events = []
+    compiler = SimpleNamespace(close=lambda: events.append("closed"))
+    monkeypatch.setattr(tool_preflight, "_FrozenCompiler", lambda: events.append("created") or compiler)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+
+    def simulate():
+        tool_preflight.warm_frozen_compiler()
+        tool_preflight.warm_frozen_compiler()
+        assert tool_preflight._compiler.instance is compiler
+        tool_preflight._compiler.expires = 0
+        tool_preflight.expire_pending()
+        assert tool_preflight._compiler.instance is None
+
+    with ThreadPoolExecutor(1) as pool:
+        pool.submit(simulate).result(timeout=3)
+    assert events == ["created", "closed"]
+
+
+def test_package_compilation_revalidates_source_of_same_size(tmp_path):
+    import importlib.util
+    from importlib.machinery import SourceFileLoader
+
+    from build import precompile_host_plugins
+
+    plugin = tmp_path / "plugins/host"
+    manifest = plugin / ".drifox-plugin/plugin.json"
+    manifest.parent.mkdir(parents=True)
+    write_text_keep_eol(manifest, "{}")
+    module = plugin / "services/__init__.py"
+    module.parent.mkdir()
+    write_text_keep_eol(module, "value = 1")
+    stat = module.stat()
+    assert precompile_host_plugins(plugin.parent) == 1
+    assert os.path.isfile(importlib.util.cache_from_source(str(module), optimization=""))
+    write_text_keep_eol(module, "value = 2")
+    os.utime(module, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    namespace = {}
+    exec(SourceFileLoader("sample", str(module)).get_code("sample"), namespace)
+    assert namespace["value"] == 2

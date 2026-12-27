@@ -443,9 +443,21 @@ def load_plugin_tools(
     Returns:
         {plugin_name: {tool_name, ...}} — 本次加载的插件工具映射
     """
+    loaded: Dict[str, Set[str]] = {}
+    for _ in _load_steps(loaded, registry, plugin_roots, root_tracker):
+        pass
+    return loaded
+
+
+def startup_steps():
+    from ..toolkit import startup_tool_steps
+
+    return startup_tool_steps()
+
+
+def _load_steps(loaded, registry=None, plugin_roots=None, root_tracker=None):
     registry = registry or ToolRegistry.get_instance()
     roots = plugin_roots if plugin_roots is not None else _PLUGIN_ROOTS
-    loaded: Dict[str, Set[str]] = {}
     if root_tracker is None:
         root_tracker = {}  # tool_name -> 来源根（跨根优先级）
     # 禁用类跳过改为函数级收集、末尾各汇总一条：同一插件的 N 个工具模块
@@ -472,11 +484,11 @@ def load_plugin_tools(
                 loaded.setdefault(plugin_name, set()).update(new_tools)
             except Exception as e:
                 logger.warning(f"[PluginToolLoader] 插件 {plugin_name} register 失败: {e}")
+            yield None
     if disabled_skipped:
         logger.debug(f"[PluginToolLoader] 跳过已禁用插件的工具: {', '.join(sorted(disabled_skipped))}")
     if component_skipped:
         logger.debug(f"[PluginToolLoader] 跳过 tools 组件已禁用的插件: {', '.join(sorted(component_skipped))}")
-    return loaded
 
 
 # 冷启动与 watcher 共用精确索引，避免每个工具试载都复制解释器的整张模块表。

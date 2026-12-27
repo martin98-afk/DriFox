@@ -2,47 +2,66 @@
 
 from __future__ import annotations
 
-from drifox_zero.distribution import bundled
+from functools import cache
+
+from drifox_zero import distribution
 from drifox_zero.live import LiveObject as LiveObject
 
-_SYMBOLS = {}
-_STABLE = set()
 
-
+@cache
 def _index_exports():
-    for owner, info in bundled().items():
+    # 只有配置完分发根后才允许缓存，避免一次 IDE 探测永久锁定空目录。
+    distribution.root()
+    symbols = {}
+    stable = set()
+    for owner, info in distribution.bundled().items():
         exports = info["system_services"]
         for name, binding in exports.get("sdk", {}).items():
             group, member = binding.split(".")
-            if name in _SYMBOLS or not name.isidentifier() or not member.isidentifier() or member.startswith("_"):
+            if name in symbols or not name.isidentifier() or not member.isidentifier() or member.startswith("_"):
                 raise ValueError(f"{owner} 声明的 SDK 符号无效或重复 {name}")
-            _SYMBOLS[name] = (f"service.{owner}:{group}", member)
-        _STABLE.update(exports.get("stable", ()))
+            symbols[name] = (f"service.{owner}:{group}", member)
+        stable.update(exports.get("stable", ()))
+    return symbols, stable, sorted([*symbols, "LiveObject"])
 
 
-_index_exports()
-__all__ = sorted([*_SYMBOLS, "LiveObject"])
+def _exports():
+    try:
+        distribution.root()
+    except RuntimeError:
+        return {}, set(), ["LiveObject"]
+    return _index_exports()
 
 
 def sdk_stability(name: str) -> str:
     if name == "LiveObject":
         return "provisional"
-    if name not in _SYMBOLS:
+    symbols, stable, _ = _exports()
+    if name not in symbols:
         return "unknown"
-    return "stable" if name in _STABLE else "provisional"
+    return "stable" if name in stable else "provisional"
 
 
 def __getattr__(name: str):
+    if name.startswith("__") and name != "__all__":
+        raise AttributeError(name)
+    symbols, stable, public = _exports()
+    if name == "__all__":
+        return public
+    if name == "_SYMBOLS":
+        return symbols
+    if name == "_STABLE":
+        return stable
+    if name not in symbols:
+        raise AttributeError(name)
     from drifox_zero.application import service
 
-    if name not in _SYMBOLS:
-        raise AttributeError(name)
-    cid, symbol = _SYMBOLS[name]
+    cid, symbol = symbols[name]
     return service(cid)(symbol)
 
 
 def __dir__():
-    return __all__
+    return _exports()[2]
 
 
 def use(cid: str):
@@ -50,18 +69,17 @@ def use(cid: str):
     import sys
     from pathlib import Path
 
-    from drifox_zero.application import _grants, _Link, _ScopedLink
-    from drifox_zero.capabilities.registry import CapabilityRegistry
-    from drifox_zero.distribution import root
-
     caller = sys._getframe(1)
     source = Path(caller.f_code.co_filename).resolve()
     if source != Path(caller.f_globals.get("__file__", "")).resolve():
         raise PermissionError("插件来源不匹配")
     try:
-        parts = source.relative_to((root() / "plugins").resolve()).parts
+        parts = source.relative_to((distribution.root() / "plugins").resolve()).parts
     except ValueError:
         raise PermissionError("运行时接口仅开放给分发目录中获授权的插件") from None
+    from drifox_zero.application import _grants, _Link, _ScopedLink
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+
     if len(parts) < 2 or not cid.startswith("service.") or cid not in _grants(parts[0]):
         raise PermissionError(f"未声明运行时服务 {cid}")
     name = parts[0]
@@ -74,7 +92,7 @@ def use(cid: str):
         owner, surface = namespace["__drifox_service_origin__"]
         if owner != name:
             raise PermissionError("未安装组件或组件身份不符")
-        module = sys.modules.get(namespace.get("__name__"))
+        module = sys.modules.get(namespace.get("__name__", ""))
         if module is None or vars(module) is not namespace:
             raise PermissionError("服务调用模块已卸载")
         scope = CapabilityRegistry.get_instance().scope_for(name, surface)

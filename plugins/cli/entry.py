@@ -182,6 +182,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     serve.add_argument("--port", type=int, help="额外在本机启动前端接口，0 表示随机端口")
     serve.add_argument("--stdio", action="store_true", help="从标准输入输出收发前端 JSON 消息")
 
+    from .plugin_dev import add_commands
+
+    add_commands(subparsers)
+
     # === doctor 子命令 ===
     subparsers.add_parser("doctor", help="环境诊断")
 
@@ -240,6 +244,11 @@ def main():
                 _run_chat(args)
         else:
             _run_chat(args)
+    elif subcommand == "plugin":
+        from .plugin_dev import run
+
+        if code := run(args):
+            parser.exit(code)
     elif subcommand == "serve":
         from .serve import run
 

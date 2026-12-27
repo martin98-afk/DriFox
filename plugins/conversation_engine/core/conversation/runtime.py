@@ -14,6 +14,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable, Optional
 
+from drifox_zero.live import LiveObject
+
 
 @dataclass
 class RuntimePolicy:
@@ -56,6 +58,42 @@ class SessionSubscription:
         self.unsubscribe()
 
 
+class SessionStream:
+    """不同前端和会话代码代共用唯一的流缓冲。导出不暴露正在追加的列表。"""
+
+    LIVE_SCHEMA = 1
+
+    def __init__(self):
+        self._chunks = {}
+
+    def append(self, key, text):
+        self._chunks.setdefault(key, []).append(text)
+
+    def clear(self):
+        self._chunks.clear()
+
+    def snapshot(self):
+        return {key: "".join(parts) for key, parts in self._chunks.items()}
+
+    def dump_live(self):
+        return self.snapshot()
+
+    @classmethod
+    def restore_live(cls, version, data):
+        if version != 1 or not isinstance(data, dict):
+            raise ValueError("不能恢复当前流缓冲")
+        stream = cls()
+        for key, text in data.items():
+            stream.append(key, text)
+        return stream
+
+    def validate_live(self):
+        return all(
+            key in ("text", "reasoning") and all(isinstance(part, str) for part in parts)
+            for key, parts in self._chunks.items()
+        )
+
+
 class SessionRuntime:
     """会话运行时记账对象（轻量，不依赖 Qt）。"""
 
@@ -79,7 +117,7 @@ class SessionRuntime:
         self.run_active: bool = False
         self.queued = False
         self.current_request_id: str = ""
-        self.stream: dict[str, list[str]] = {}
+        self.stream = LiveObject(SessionStream(), shared=True)
         self.created_at = now
         self.last_active_at = now
         self.idle_since: Optional[float] = now

@@ -13,6 +13,8 @@ from typing import Any, Dict, List, Optional, Set, Union
 import yaml
 from loguru import logger
 
+from drifox_zero import turns
+
 from ..commands.builtin_commands import _generate_tool_restriction_text
 from ..hooks.hook_manager import HookManager
 from ...dependencies import schemas
@@ -572,8 +574,29 @@ class AgentManager:
         except (ImportError, Exception):
             pass
 
+    def _preserve_agents(self):
+        if self._agents or self._hidden_agents:
+            snapshot = turns.preserve_registry(self, ("_agents", "_hidden_agents", "_system_prompt_cache"))
+            if snapshot is not None:
+                snapshot._plugin_agents = {key: set(names) for key, names in self._plugin_agents.items()}
+        self._system_prompt_cache.clear()
+
+    def _revoke_agents(self, plugin_name, name=None):
+        for table in (*turns.snapshots(self), self):
+            names = table._plugin_agents.get(plugin_name, set())
+            for key in tuple(names) if name is None else (name,):
+                if key in names or (name and table is self):
+                    table._agents.pop(key, None)
+                    table._hidden_agents.pop(key, None)
+                    names.discard(key)
+            if name is None:
+                table._plugin_agents.pop(plugin_name, None)
+            table._system_prompt_cache.clear()
+
     def reload_agents(self):
         """重新从已启用插件加载智能体和 hooks（运行时重载用）"""
+        self._preserve_agents()
+        self._plugin_agents.clear()
         self._agents.clear()
         self._hidden_agents.clear()
 
@@ -607,6 +630,11 @@ class AgentManager:
         if not plugin or not plugin.path.exists():
             return 0
 
+        enabled = pm.is_component_enabled(plugin_name, "agents")
+        if enabled:
+            self._preserve_agents()
+        else:
+            self._revoke_agents(plugin_name)
         # 1. 移除该插件之前加载的智能体
         for agent_name in self._plugin_agents.get(plugin_name, set()):
             self._agents.pop(agent_name, None)
@@ -615,7 +643,7 @@ class AgentManager:
 
         # D9：agents 组件整类停用时只卸载、不重载（移除逻辑必须在检查前，
         # 否则「开启→关闭」循环后旧智能体残留注册）
-        if not pm.is_component_enabled(plugin_name, "agents"):
+        if not enabled:
             logger.info(f"[AgentManager] agents 组件已停用，跳过重载: {plugin_name}")
             return 0
 
@@ -650,9 +678,7 @@ class AgentManager:
             True 表示内存态已按请求更新；False 表示启用方向回退重载后仍未注册
         """
         if not enabled:
-            self._agents.pop(agent_name, None)
-            self._hidden_agents.pop(agent_name, None)
-            self._plugin_agents.get(plugin_name, set()).discard(agent_name)
+            self._revoke_agents(plugin_name, agent_name)
             logger.info(f"[AgentManager] Agent item disabled: {agent_name} (plugin={plugin_name})")
             return True
 
@@ -751,10 +777,7 @@ class AgentManager:
         不碰命令和主题（由 backend._reload_single_plugin 统一处理）。
         """
         # 1. 清理智能体
-        for agent_name in self._plugin_agents.get(plugin_name, set()):
-            self._agents.pop(agent_name, None)
-            self._hidden_agents.pop(agent_name, None)
-        self._plugin_agents.pop(plugin_name, None)
+        self._revoke_agents(plugin_name)
 
         # 2. 清理 hooks
         if self._hook_manager is not None:
@@ -921,6 +944,7 @@ class AgentManager:
             return None
         return Agent.from_dict(data)
 
+    @turns.reader
     def get_agent(self, name: str) -> Optional[Agent]:
         agent = self._agents.get(name) or self._hidden_agents.get(name)
         if agent is not None:
@@ -936,14 +960,17 @@ class AgentManager:
             pass
         return None
 
+    @turns.reader
     def list_agents(self, include_hidden: bool = False) -> List[Agent]:
         if include_hidden:
             return list(self._agents.values()) + list(self._hidden_agents.values())
         return list(self._agents.values())
 
+    @turns.reader
     def list_primary_agents(self) -> List[Agent]:
         return [a for a in self._agents.values() if a.is_primary()]
 
+    @turns.reader
     def list_subagents(self, include_hidden: bool = True) -> List[Agent]:
         agents = self._agents.values()
         if include_hidden:
@@ -974,6 +1001,7 @@ class AgentManager:
             self._hook_manager.unregister_skill_hooks(skill_name)
         logger.info(f"[AgentManager] Unloaded skill: {skill_name}")
 
+    @turns.reader
     def get_agent_tools_schema(
         self,
         agent_name: str,
@@ -1079,6 +1107,7 @@ class AgentManager:
 
         return schemas.compact_tool_schemas(filtered_tools, is_subagent_call=is_subagent_call)
 
+    @turns.reader
     def get_agent_system_prompt(
         self,
         agent_name: str,
@@ -1180,6 +1209,7 @@ Use the tools available to you based on your permissions."""
 
         return base
 
+    @turns.reader
     def get_agent_config(self, agent_name: str) -> Dict[str, Any]:
         agent = self.get_agent(agent_name)
         if not agent:

@@ -181,7 +181,7 @@ def _nested_calls():
 def _plugin_tool_loader():
     from ..loaders import plugin_tool_loader
 
-    return exports(plugin_tool_loader, "ensure_plugin_tool_watcher")
+    return exports(plugin_tool_loader, "ensure_plugin_tool_watcher", "startup_steps")
 
 
 def _process_job():

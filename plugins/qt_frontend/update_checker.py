@@ -102,10 +102,8 @@ class UpdateChecker(QWidget):
         """检查更新入口
 
         Args:
-            silent: 静默模式。True 表示自动检查（启动时），不弹"已是最新"提示；
-                     False 表示手动检查（用户点击），已最新时也弹 InfoBar 告知用户。
+            silent: 启动时静默检查，失败只记日志。手动检查时显示检查结果。
         """
-        self._silent_check = silent
         # 安全检查：确保 parent 仍然有效（C++ 对象未删除）
         parent = self.parent_widget()
         if parent is None:
@@ -117,14 +115,15 @@ class UpdateChecker(QWidget):
         # 同类更新（如 b3 → b4）。
         allow_beta = self.cfg.allow_beta_update.value or _is_prerelease(self.current_version)
         self.async_checker.allow_beta = allow_beta
-        self.async_checker.check_finished.connect(self._on_check_finished)
-        self.async_checker.error.connect(
-            lambda msg: self.create_errorbar("检查更新失败", msg)
-        )
+        # 启动检查可能在手动检查之后才返回，提示策略跟随各自的请求。
+        self.async_checker.check_finished.connect(lambda release: self._on_check_finished(release, silent))
+        if silent:
+            self.async_checker.error.connect(lambda msg: logger.warning("[更新] 自动检查失败：{}", msg))
+        else:
+            self.async_checker.error.connect(lambda msg: self.create_errorbar("检查更新失败", msg))
         self.async_checker.start()
 
-
-    def _on_check_finished(self, latest_release):
+    def _on_check_finished(self, latest_release, silent=False):
         """异步请求完成回调"""
         # 通知外部监听者
         self.finished.emit(latest_release)
@@ -137,7 +136,7 @@ class UpdateChecker(QWidget):
                     "release": latest_release,
                 }
                 self.update_available_changed.emit(self.get_available_update())
-            elif not self._silent_check:
+            elif not silent:
                 # 手动触发且已是最新 → 弹 InfoBar 告知用户
                 parent = self.parent_widget() or self
                 InfoBar.success(

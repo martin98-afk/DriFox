@@ -1140,10 +1140,10 @@ def test_new_session_hides_previous_session_queue_card(flow):
 def test_enter_new_chat_noop_on_blank_new_page(flow, monkeypatch):
     """真窗：已在空白新建页重复点「新建」短路——不换会话、不重建欢迎卡片。"""
     tm, mw = flow["tm"], flow["mw"]
+    # 共享窗口可能仍在团队成员或临时会话中。通过真实入口先进入普通空白页。
+    assert tm.enter_new_chat() is mw
     sa = mw.session_manager.get_current_session()
-    monkeypatch.setattr(sa, "messages", [])
-    monkeypatch.setattr(mw, "_is_streaming", False)
-    monkeypatch.setattr(mw, "_deferred_send_pending", 0)
+    assert not sa.messages and not mw._is_streaming and not mw._deferred_send_pending
     invalidated = []
     monkeypatch.setattr(mw, "_invalidate_welcome_card", lambda: invalidated.append(1))
 
@@ -1214,7 +1214,7 @@ def test_switch_back_streaming_card_gets_streaming_viewer_from_pool(flow):
     assert card.viewer._is_history is False
 
 
-def test_display_session_restores_per_session_model_metadata(flow):
+def test_display_session_restores_per_session_model_metadata(flow, monkeypatch):
     """模型选择按会话：切会话按 session.metadata['model'] 恢复，不沿用上一个会话的模型。"""
     tm, mw, backend, svc, engines, qtbot = (
         flow["tm"], flow["mw"], flow["backend"], flow["svc"], flow["engines"], flow["qtbot"]
@@ -1223,10 +1223,10 @@ def test_display_session_restores_per_session_model_metadata(flow):
     flow["history_sids"].add(sa.session_id)
     sa.metadata = dict(getattr(sa, "metadata", None) or {})
     sa.metadata["model"] = {"config_id": "cid-1", "model_name": "m-one", "provider_name": "prov-one"}
-    mw._valid_configs = {
-        "cid-1": {"模型名称": "m-one", "provider_name": "prov-one", "模型列表": ["m-one"]}
-    }
-    mw._current_provider_name, mw._current_model_name = "cid-other", "other-model"
+    configs = {"cid-1": {"模型名称": "m-one", "provider_name": "prov-one", "模型列表": ["m-one"]}}
+    monkeypatch.setattr(mw, "_valid_configs", configs)
+    monkeypatch.setattr(mw, "_current_provider_name", "cid-other")
+    monkeypatch.setattr(mw, "_current_model_name", "other-model")
     mw._display_current_session()
     qtbot.wait(50)
     assert (mw._current_provider_name, mw._current_model_name) == ("cid-1", "m-one"), (

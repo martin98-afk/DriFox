@@ -689,49 +689,52 @@ def main():
     except Exception:
         logger.exception("[Startup] 启动动画不可用，继续显示原有占位")
 
-    # 外观模式（自动跟随系统）对齐，必须在首次 setTheme 之前：
-    # 界面控件首帧深浅由当前主题决定，晚了对不上会先渲染一帧旧配色
-    try:
-        from .utils.theme_mode import reconcile_on_startup
+    def _prepare_appearance():
+        # 外观模式（自动跟随系统）对齐，必须在首次 setTheme 之前：
+        # 界面控件首帧深浅由当前主题决定，晚了对不上会先渲染一帧旧配色
+        try:
+            from .utils.theme_mode import reconcile_on_startup
 
-        reconcile_on_startup()
-    except Exception as exc:
-        logger.warning(f"外观模式初始化失败: {exc}")
+            reconcile_on_startup()
+        except Exception as exc:
+            logger.warning(f"外观模式初始化失败: {exc}")
 
-    # 设置控件主题 — 跟随 DriFox 主题的 mode
-    from .qt.config import Theme, setTheme, setFontFamilies
+        # 设置控件主题 — 跟随 DriFox 主题的 mode
+        from .qt.config import Theme, setTheme, setFontFamilies
 
-    startup_probe.mark("p1a.before_setTheme")
-    try:
-        from .utils.theme_manager import theme_manager
+        startup_probe.mark("p1a.before_setTheme")
+        try:
+            from .utils.theme_manager import theme_manager
 
-        if theme_manager.is_light_theme():
-            setTheme(Theme.LIGHT)
-        else:
+            if theme_manager.is_light_theme():
+                setTheme(Theme.LIGHT)
+            else:
+                setTheme(Theme.DARK)
+        except Exception:
             setTheme(Theme.DARK)
-    except Exception:
-        setTheme(Theme.DARK)
-    startup_probe.mark("p1b.after_setTheme")
+        startup_probe.mark("p1b.after_setTheme")
 
-    from .utils.design_tokens import _get_global_font
+        from .utils.design_tokens import _get_global_font
 
-    def apply_ui_family():
-        from .utils.design_tokens import invalidate_font_cache
-        from .utils.appearance import invalidate_font_family_css_cache
+        def apply_ui_family():
+            from .utils.design_tokens import invalidate_font_cache
+            from .utils.appearance import invalidate_font_family_css_cache
 
-        invalidate_font_cache()
-        invalidate_font_family_css_cache()
-        setFontFamilies([_get_global_font()])
+            invalidate_font_cache()
+            invalidate_font_family_css_cache()
+            setFontFamilies([_get_global_font()])
 
-    apply_ui_family()
-    base_settings().ui_font_family.valueChanged.connect(apply_ui_family)
-    startup_probe.mark("p1c.after_font_config")
+        apply_ui_family()
+        base_settings().ui_font_family.valueChanged.connect(apply_ui_family)
+        startup_probe.mark("p1c.after_font_config")
 
-    # 注意：不在这里设置 QToolTip/ToolTip 样式，
-    # 由 Colors.refresh() 在主题加载后用主题色统一设置。
-    # 见 design_tokens.py: Colors.refresh() step 5。
-    # 创建并显示窗口
-    logger.info("LLM Chatter 启动中...")
+        # 注意：不在这里设置 QToolTip/ToolTip 样式，
+        # 由 Colors.refresh() 在主题加载后用主题色统一设置。
+        # 见 design_tokens.py: Colors.refresh() step 5。
+        # 创建并显示窗口
+        logger.info("LLM Chatter 启动中...")
+
+        QTimer.singleShot(1, _show_popup)
 
     from PyQt5.QtWidgets import QWidget
 
@@ -769,10 +772,12 @@ def main():
         def hide_splitter(self):
             pass
 
-    fake_page = FakePage()
-    _smark("fake_page")
+    fake_page = None
 
     def _show_popup():
+        nonlocal fake_page
+        fake_page = FakePage()
+        _smark("fake_page")
         from .dependencies import base_settings
 
         # 多窗口模式已暂时下线：无论配置如何，一律以 Tab 管理器模式启动。
@@ -784,9 +789,13 @@ def main():
             logger.info("检测到多窗口模式配置，已强制修正为 Tab 管理器模式")
 
         # ── Tab 模式 ──
+        from .ui_plugin_registry import UIPluginRegistry  # noqa: F401
         from .widgets.tab_manager_window import TabManagerWindow, _apply_window_topmost
 
         _smark("import_tab_manager")
+        QTimer.singleShot(1, lambda: _construct_popup(TabManagerWindow, _apply_window_topmost))
+
+    def _construct_popup(TabManagerWindow, _apply_window_topmost):
         tm = TabManagerWindow.create_instance()
         _smark("tab_manager_create")
         # [体验] 置顶 hint 必须在首次 show 之前应用：setWindowFlags 在窗口已可见时
@@ -828,6 +837,13 @@ def main():
             tm.repaint()
         except Exception:
             pass
+        # 壳首帧先交给 Qt。日志文件打开和数据库初始化留到下一轮。
+        tm._opening_database = True
+        QTimer.singleShot(1, lambda: _open_store_after_shell(tm))
+
+    def _open_store_after_shell(tm):
+        if not tm._opening_database:
+            return
         # [T24 R4] 壳已可见 → 立即启用日志与崩溃捕获，缩小 import 期的取证盲窗
         _setup_early_forensics()
         _smark("early_forensics")
@@ -874,10 +890,29 @@ def main():
         _smark("import_services", level="info")
         # IM 网关服务由 system-im 插件在其 ui 组件加载时自行启动（受设置卡总开关约束），
         # 宿主不再直接拉取。
-        host_service().ensure_started()
-        _smark("app_services_start")
-        # 每个阶段只排入后继一步。壳期关闭会清掉标志，避免在退出途中重建窗口。
-        QTimer.singleShot(0, lambda: _complete_shell(tm))
+        steps = host_service().desktop_steps()
+
+        def advance():
+            if not tm._opening_database:
+                steps.close()
+                return
+            deadline = _sm_time.monotonic() + 0.006
+            for delay in steps:
+                if delay or _sm_time.monotonic() >= deadline:
+                    QTimer.singleShot(delay or 1, advance)
+                    return
+            _smark("app_services_start")
+            QTimer.singleShot(1, lambda: _prepare_shell_modules(tm))
+
+        QTimer.singleShot(1, advance)
+
+    def _prepare_shell_modules(tm):
+        if not tm._opening_database:
+            return
+        # 空状态页首次使用的模块会一并导入消息卡。将模块装载与 Qt 控件构建分帧。
+        from .widgets import ui_helpers  # noqa: F401
+
+        QTimer.singleShot(1, lambda: _complete_shell(tm))
 
     def _complete_shell(tm):
         if not tm._opening_database:
@@ -1056,7 +1091,7 @@ def main():
     app.aboutToQuit.connect(_teardown_model_refresh)
 
     # 调度：主窗口先创建 → 再弹窗 → 最后执行延迟启动
-    QTimer.singleShot(0, _show_popup)
+    QTimer.singleShot(0, _prepare_appearance)
 
     # 启动期常驻对象移入永久代（gc.freeze）：全代 GC 的成本与扫描对象数
     # 成正比，本仓启动后 13 万对象全代 10.8ms，用户长时间使用后对象图上
@@ -1066,8 +1101,12 @@ def main():
     # 会被冻进永久代变成真泄漏。见 plugins/qt_frontend/utils/memory_governor.py。
     def _freeze_startup_objects() -> None:
         try:
+            from drifox_zero import turns
             from .utils import memory_governor
 
+            # 版本快照和会话订阅不能进入永久代。已经开始对话时取消本次可选优化。
+            if turns.has_sessions() or turns.busy():
+                return
             frozen = memory_governor.freeze_startup_objects()
             logger.debug(f"[GC] 启动期常驻对象已 freeze: {frozen} 个")
         except Exception:

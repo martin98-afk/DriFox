@@ -104,6 +104,8 @@ def test_context_component_manifest_and_removal(plugin_reload_host, monkeypatch)
     # 复制有特权服务声明的分发插件时，也要在隔离目录模拟真实的分发根。
     pm._SYSTEM_PLUGIN_DIR = pm._SYSTEM_PLUGIN_DIR / "plugins"
     monkeypatch.setattr("drifox_zero.distribution.root", lambda: pm._SYSTEM_PLUGIN_DIR.parent)
+    # SDK 也可能在本测试前已导入并绑定了原分发根函数。
+    monkeypatch.setattr("drifox_zero.sdk.root", lambda: pm._SYSTEM_PLUGIN_DIR.parent, raising=False)
     plugin = pm._SYSTEM_PLUGIN_DIR / name
     shutil.copytree(Path(__file__).resolve().parents[2] / "plugins" / name, plugin)
     registry = ContextPolicyRegistry()

@@ -93,6 +93,62 @@ def apply(ctx):
 
 发布者在 `register_ui` 内调用 `registry.publish_service(cap_id, pool_for(surface="ui"), instance, methods=(...), properties=(...))`。`methods` 列出可调用的方法，`properties` 列出可查询的属性。调用方可用 `caps_for("service.history-manager:history", surface="ui")` 获取操作入口，先检查是否可用，再调用 `history("refresh")`。组件卸载后旧入口失效，长期使用时用 `pool.inject` 订阅或在操作前重新取值。旧版 `register_service` 仅用于兼容没有迁移的 UI 扩展。
 
+## 在用户目录开发插件
+
+在仓库根目录执行 `python cli.py plugin --help`。打包的命令行使用 `drifox plugin`。以下命令会新建一个带健康检查的普通服务插件。它发布 `service.echo-demo:ping`，调用返回 `"pong"`。
+
+```bash
+python cli.py plugin init ~/work/echo-demo
+python cli.py plugin check ~/work/echo-demo --strict
+python cli.py plugin test ~/work/echo-demo --json
+python cli.py plugin link ~/work/echo-demo
+python cli.py plugin inspect service.echo-demo:ping
+python cli.py plugin unlink ~/work/echo-demo
+```
+
+- `init` 只创建新目录，拒绝在分发包的 `plugins/` 下创建插件。清单最后写入，避免宿主读到未完成的入口。
+- `link` 按宿主的数据目录解析规则在用户插件目录创建符号链接。源码运行默认使用当前工作目录下的 `.drifox/plugins/`，设置 `DRIFOX_DATA_DIR` 后使用其下的 `plugins/`。链接可能触发运行中宿主的文件监听。与系统插件重名或目标被占用时会拒绝操作。Windows 需要有创建符号链接的权限。
+- `unlink` 传入原始源码目录，只移除指向该目录的链接，保留源码和配置。
+- `check` 读取清单，校验宿主与 API 版本、能力名、组件和 Python 源码。检查 UI 和服务入口时还会检查同步注册函数。静态检查不会导入待测插件，也不验证外部依赖、设备环境或真实运行授权。默认有错误时返回非零退出码，`--strict` 同时将警告视为失败。
+- `test` 会在新的注册表中实际执行指定普通服务插件，检查首次加载、再次发布、注入依赖、声明的服务和资源释放。只对可信源码执行，进程文件和网络权限与当前用户一致。不会扫描同级插件，不启动桌面，不自动提供真实的宿主能力。UI 插件仍须在对应的界面环境验证。
+
+### 查能力和生成类型
+
+```bash
+python cli.py plugin capabilities session --surface ui
+python cli.py plugin capabilities --owner conversation_engine --json
+python cli.py plugin inspect session.command
+python cli.py plugin inspect service.frontend-gateway:serve --json
+python cli.py plugin types --lang python > plugin_types.py
+python cli.py plugin types --lang typescript > plugin-types.d.ts
+```
+
+`capabilities` 和 `inspect` 按所有随包入口的静态声明查询。查询单个契约时会同时检查用户目录，批量列出用户契约可用 `capabilities --include-user`。桌面专属能力可在 CLI 中查到。通配授权和实际注入始终限于已装配的入口。模式 `*` 表示提供方没有限制启动入口。`declared_by` 包括系统与用户清单中匹配的声明。服务只接受精确 ID。已声明、已注册和已授权是三种不同状态，运行时用 `pool.status(id)` 查看当前能力池的判定。
+
+能力提供方可在 `system_services.provides[id].contract` 写版本、调用签名、示例及动作列表。普通服务插件可在清单顶层的 `service_contracts` 描述自己已精确声明的服务。元数据不会注册或授予能力。命令行只把随包契约用于生成类型。输出包含 `CapabilityId`、`StableSdkSymbol` 及已描述的会话动作和查询名，供编辑器补全。自定义动态服务仍按实际清单和运行时约定调用。
+
+### 测试依赖与热更新
+
+先用 `drifox_zero.configure` 指定分发根与模式。提前导入或探测 SDK 不会锁住空目录。下面的测试只给网关提供注册所需的替身，验证它能发布服务，不会调用网络监听入口。
+
+```python
+from pathlib import Path
+from drifox_zero import configure
+from drifox_zero.testing import PluginTestRuntime
+
+configure(Path.cwd(), mode="cli")
+required = ["session.command", "session.state", "session.events"]
+with PluginTestRuntime("plugins/frontend-gateway", values=dict.fromkeys(required, lambda: None)) as rt:
+    assert rt.services == ["service.frontend-gateway:serve"]
+    assert rt.bindings[0]["status"] == "active"
+    assert rt.reload() == rt.services
+assert not rt.services
+```
+
+`PluginTestRuntime` 默认采用分发包的主入口，独立引擎没有入口声明时使用 `default`。通过 `values` 提供的替身仍受插件清单和入口限制。需要直接测试工具或 UI 回调时，可使用 `drifox_zero.testing.make_context(plugin_dir, surface="tool", values=...)`。插件创建技能中的离线测试包复用这套实现。
+
+随包插件的定义热更新若因回调签名或闭包变化失败，运行监视器会显示失败文件、符号和修改建议。已有回调仍指向上一代。修复后再次保存会同时重试该批尚未提交的文件。
+
 ## 在原窗口里改 Qt
 
 1. 在项目根执行 `uv sync --locked`，按[源码启动说明](../../README.md#从源码运行)准备原生宿主，再运行 `uv run python main.py`。
@@ -178,7 +234,9 @@ QT_QPA_PLATFORM=offscreen uv run pytest tests/perf/test_zero_reload_focus.py -m 
 
 单独运行 `test_zero_reload_focus.py` 可以测量一个能力提供者变更时对 4097 个池的影响，以及大文件重载时主线程提交耗时和 Qt 心跳间隔。大文件样本取自 `main_widget.py`，只更新临时模块末尾的探针常量，不执行原模块。端到端耗时从提交后台准备任务开始，不含文件监听。要测量保存到控件生效的时间，请看 `--stress` 生成的 `result.json` 中的 `input_reload`。
 
-验证脚本只编辑临时分发副本。它从桌面入口启动离屏 Qt，等待真实文件事件，依次验证首窗保存、原始界面、跨文件布局变化、新增辅助方法和按钮、只改常量后的按钮文案与点击、布局失败回滚、首次输入框更新、语法错误、修复重试、回调失败和还原。侧栏部分验证省略标签、提示、布局、样式与既有点击槽的更新，在按钮尺寸无效时检查回滚。设置页部分还会在输入搜索词后修改标题、导航按钮、搜索提示和样式，模拟样式回调出错，恢复源码并点返回按钮。输出包含各阶段截图和 `result.json`。脚本会直接读取窗口截图上的发送按钮像素，检查蓝色、橙色、紫色之间的变化和出错后的回滚。脚本同时检查窗口、输入控件、已挂载模块、后端、会话和 IM 作用域的身份，以及草稿、光标、撤销和信号行为。
+验证脚本只编辑临时分发副本。它从桌面入口启动离屏 Qt，等待真实文件事件，依次验证首窗保存、原始界面、只修改默认输入提示并还原、跨文件布局变化、新增辅助方法和按钮、只改常量后的按钮文案与点击、布局失败回滚、首次输入框更新、语法错误、修复重试、回调失败和还原。侧栏部分验证省略标签、提示、布局、样式与既有点击槽的更新，在按钮尺寸无效时检查回滚。设置页部分还会在输入搜索词后修改标题、导航按钮、搜索提示和样式，模拟样式回调出错，恢复源码并点返回按钮。输出包含各阶段截图和 `result.json`。脚本会直接读取窗口截图上的发送按钮像素，检查蓝色、橙色、紫色之间的变化和出错后的回滚。脚本同时检查窗口、输入控件、已挂载模块、后端、会话和 IM 作用域的身份，以及草稿、光标、撤销和信号行为。
+
+要在已经打开的窗口中修改默认输入提示，可以编辑 `SendableTextEdit._DEFAULT_INPUT_TIP`。保存时控件会按当前宽度重新计算显示内容。团队收件人提示和正在轮播的提示继续使用各自的内容，草稿和光标位置保持不变。
 
 脚本还会装入一个只声明两个服务 ID 的普通插件。启动时它等待 Qt 提供查询入口。测试临时修改 `qt_frontend/services/__init__.py`，让普通插件通过 `apply(ctx)` 消费当前输入框高度并转发给另一个调用方。分别验证发布、候选入口报错、升级、撤回和再次发布。旧回调在服务被替换后必须失效，失败的候选不能中断已有调用。
 

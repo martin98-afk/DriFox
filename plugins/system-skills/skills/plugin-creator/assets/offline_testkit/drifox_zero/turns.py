@@ -152,6 +152,7 @@ def preserve_registry(registry, fields):
             setattr(snapshot, key, copy(getattr(registry, key)))
         for version in readers:
             version._previous[registry] = snapshot
+        return snapshot
 
 
 def pin(owner, key):

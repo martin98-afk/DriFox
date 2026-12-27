@@ -13,7 +13,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from drifox_zero.distribution import bundled
+from drifox_zero.distribution import bundled, installed
 
 # 字段规范表：字段名 → (期望类型元组, 缺省值或 None)
 # 缺省 None 表示：类型不符时直接丢弃该字段（视为未声明，下游按缺省语义处理）
@@ -36,7 +36,11 @@ SPEC: Dict[str, tuple] = {
 
 
 _FIELD_TYPES = {"bool": bool, "dict": dict, "list": list, "str": str, "int": int}
-for _item in bundled().values():
+_COMPONENTS = {"services"}
+_ROOT_FILES = {".drifox-plugin"}
+for _item in installed().values():
+    _COMPONENTS.update(_item["system_services"].get("components", {}))
+    _ROOT_FILES.update(_item["system_services"].get("root_files", {}))
     for _field, _type in _item["system_services"].get("manifest_fields", {}).items():
         if _field in SPEC:
             raise ValueError(f"清单字段冲突 {_field}")
@@ -102,18 +106,16 @@ def validate_manifest(manifest: dict, source: str = "", fallback_name: Optional[
                 valid[key] = value
         out["task_limits"] = valid
     if paths := out.get("reload_paths"):
-        from drifox_zero.kernel import KNOWN_COMPONENTS, ROOT_FILE_COMPONENTS
-
         routes = {}
         for path, targets in paths.items():
             segments = path.lower().split("/") if isinstance(path, str) else [""]
             if (
                 any(s in ("", ".", "..") or "\\" in s or ":" in s or "*" in s for s in segments)
-                or segments[0] in KNOWN_COMPONENTS
-                or segments[0] in ROOT_FILE_COMPONENTS
+                or segments[0] in _COMPONENTS
+                or segments[0] in _ROOT_FILES
                 or not isinstance(targets, list)
                 or not targets
-                or not all(isinstance(t, str) and t in KNOWN_COMPONENTS for t in targets)
+                or not all(isinstance(t, str) and t in _COMPONENTS for t in targets)
             ):
                 warnings.append(f"{tag}忽略无效的共享源码重载规则 {path!r}")
                 continue

@@ -197,7 +197,6 @@ def _mention_basename(path: str) -> str:
 
 # ======== 输入框 placeholder 定时轮播 tips ========
 # 空输入框只有一行高。窄窗口或大字号下用完整短句，避免提示的下半行被裁掉。
-_DEFAULT_INPUT_TIP = "输入消息，按 @ 引用项目文件"
 _COMPACT_TIPS = {
     "点回形针添加附件，也可以直接拖入文件": "拖入文件添加附件",
     "按 Enter 发送，Shift+Enter 换行": "Shift+Enter 换行",
@@ -239,6 +238,8 @@ def _halo_pen(rgb: int, alpha: int) -> QPen:
 
 
 class SendableTextEdit(TextEdit):
+    # 默认文案属于控件类。只保存轮播选择，热重载时现有控件也能读到新文案。
+    _DEFAULT_INPUT_TIP = "输入消息，按 @ 引用项目文件"
     sendMessageRequested = pyqtSignal()
     sendMessageInverseRequested = pyqtSignal()  # Ctrl+Enter 发送：繁忙时恒为设置项的另一行为
     stopMessageRequested = pyqtSignal()
@@ -324,7 +325,7 @@ class SendableTextEdit(TextEdit):
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         install_fast_wheel(self, step_ratio=1.0, native_scrollbar=False)
         self._team_recipient = ""
-        self._input_tip = _DEFAULT_INPUT_TIP
+        self._input_tip = ""
         self._fit_input_tip()
         self.setAcceptRichText(False)
         self.setLineWrapMode(TextEdit.WidgetWidth)
@@ -459,7 +460,8 @@ class SendableTextEdit(TextEdit):
         if self._team_recipient:
             text = metrics.elidedText(f"发给 {self._team_recipient} 的消息…", Qt.ElideMiddle, available)
         else:
-            text = self._input_tip
+            tip = getattr(self, "_input_tip", "")
+            text = tip if tip in PLACEHOLDER_TIPS else self._DEFAULT_INPUT_TIP
             if metrics.horizontalAdvance(text) > available:
                 text = _COMPACT_TIPS.get(text, "输入消息，@ 引用文件")
                 if metrics.horizontalAdvance(text) > available:

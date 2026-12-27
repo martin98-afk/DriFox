@@ -157,3 +157,83 @@ def test_ui_process_rejects_duplicate_ids_before_launch(qapp, tmp_path):
     assert not registry._isolated_ui
     assert "same" not in registry._windows
     assert "same" not in registry._floating_cards
+
+
+def test_strict_ui_rejects_unisolated_before_import_and_allows_lazy_tabs(qapp, tmp_path, monkeypatch):
+    registry = UIPluginRegistry()
+    monkeypatch.setenv("DRIFOX_REQUIRE_ISOLATED_UI", "1")
+    name = "remote-tab"
+    entry = tmp_path / "ui/__init__.py"
+    entry.parent.mkdir()
+    manifest = tmp_path / ".drifox-plugin/plugin.json"
+    manifest.parent.mkdir()
+    marker = tmp_path / "imported"
+    write(manifest, "{}")
+    write(
+        entry,
+        f"""from pathlib import Path
+import os
+Path({str(marker)!r}).touch()
+def render(ctx):
+    assert set(ctx) == {{"is_dark"}}
+    return str(ctx["is_dark"]) + str(os.getpid())
+def register_ui(registry):
+    registry.register_welcome_tab("{name}", "{name}", "tab", render)
+""",
+    )
+    assert not registry.load_plugin(name, tmp_path)
+    assert not marker.exists()
+    write(manifest, json.dumps({"ui_process": {"tabs": [{"id": name}], "lazy": True}}))
+    try:
+        assert registry.load_plugin(name, tmp_path)
+        assert not marker.exists()
+        render = registry.get_welcome_tabs()[name].render_func
+        assert render({"is_dark": True, "session_id": "private"}) == "加载中…"
+        wait_for(lambda: not render.jobs)
+        child = registry._isolated_ui[name]._current.process
+        assert child.pid != os.getpid()
+        assert render({"is_dark": True}) == f"True{child.pid}"
+    finally:
+        registry.unload_plugin(name)
+
+
+def test_ui_migration_is_transactional(qapp, tmp_path):
+    registry = UIPluginRegistry()
+    name = "test-state"
+    entry = tmp_path / "ui/__init__.py"
+    entry.parent.mkdir()
+    manifest = tmp_path / ".drifox-plugin/plugin.json"
+    manifest.parent.mkdir()
+    write(manifest, json.dumps({"ui_process": {"cards": [{"id": name}]}}))
+    code = """
+from PyQt5.QtWidgets import QPushButton
+class Counter(QPushButton):
+    LIVE_SCHEMA = 1
+    def __init__(self):
+        super().__init__('42')
+    def dump_live(self):
+        return self.text()
+    def restore_live(self, version, data):
+        self.setText(str(int(data) + 1))
+        return version == 1
+    def validate_live(self):
+        return self.text() == '43'
+def register_ui(registry):
+    registry.register_floating_card('test-state', 'test-state', Counter)
+"""
+    write(entry, code)
+    try:
+        assert registry.load_plugin(name, tmp_path)
+        controller = registry._isolated_ui[name]
+        wait_for(lambda: controller.snapshot()["ready"])
+        for good in (False, True):
+            candidate = code.replace("LIVE_SCHEMA = 1", "LIVE_SCHEMA = 2")
+            write(entry, candidate if good else candidate.replace("'43'", "'44'"))
+            assert registry.reload_plugin(name, tmp_path)
+            wait_for(lambda: not controller.snapshot()["pending"])
+            assert bool(controller.snapshot()["error"]) != good
+            expected = [2, "43"] if good else [1, "42"]
+            with controller._calls:
+                assert controller._current.call("dump") == [{name: expected}]
+    finally:
+        registry.unload_plugin(name)

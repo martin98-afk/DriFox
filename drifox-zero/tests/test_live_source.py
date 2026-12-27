@@ -768,6 +768,23 @@ def __drifox_health__(): return False
         self.assertEqual(slot(3), 6)
         self.assertEqual(slot(3, offset=1), 7)
 
+    def test_rejected_callback_reports_reason_and_retries_the_entire_batch(self):
+        callback = self.view.View().label
+        self.make_file("other.py", "size = 2\n")
+        self.make_file("view.py", SOURCE.replace("def label(self):", "def label(self, required):"))
+        with self.assertRaises(ValueError):
+            self.refresh(self.extra, self.path)
+        receipt = live_source.reload_status("example")
+        self.assertEqual(receipt["state"], "retained")
+        self.assertEqual(receipt["reason"], "callback_signature_changed")
+        self.assertEqual(receipt["file"], "view.py")
+        self.assertNotIn("required", str(receipt))
+        self.assertEqual((callback(), self.extra_module.size), ("a2", 1))
+        self.make_file("view.py", SOURCE.replace('"a"', '"b"'))
+        self.assertTrue(self.refresh(self.path))
+        self.assertEqual((callback(), self.extra_module.size), ("b2", 2))
+        self.assertEqual(live_source.reload_status("example")["generation"], 1)
+
     def test_incompatible_updates_never_reset_state_or_execute_module(self):
         view = self.view.View()
         for source in (

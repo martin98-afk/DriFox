@@ -44,6 +44,12 @@
     "dependencies.py": [
       "services"
     ],
+    "plugin_dev.py": [
+      "services"
+    ],
+    "plugin_contracts.py": [
+      "services"
+    ],
     "serve.py": [
       "services"
     ],

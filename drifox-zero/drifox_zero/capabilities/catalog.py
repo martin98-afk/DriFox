@@ -7,7 +7,7 @@ from functools import lru_cache
 from typing import Dict, FrozenSet, Iterable, List, Optional, Set
 
 from drifox_zero.contracts.capabilities import CapabilityLevel, CapabilitySpec
-from drifox_zero.distribution import bundled, surfaces
+from drifox_zero.distribution import bundled, installed, surfaces
 
 CATALOG: Dict[str, CapabilitySpec] = {}
 FLAGS: dict[str, set[str]] = {}
@@ -92,6 +92,11 @@ def expand(ids: Iterable[str]) -> FrozenSet[str]:
     return frozenset(out)
 
 
+# 校验清单时也识别其他入口的声明。此集合绝不用于授权、注入和通配符展开。
+_DECLARED = frozenset(cid for info in installed().values() for cid in info["system_services"].get("provides", {}))
+_DECLARED_GROUPS = frozenset(cid.partition(".")[0] for cid in _DECLARED)
+
+
 def unknown_declared(raw: object) -> List[str]:
     """manifest capabilities 声明里的未知项（加载期语义校验用）。
 
@@ -99,8 +104,8 @@ def unknown_declared(raw: object) -> List[str]:
     拿不到能力却看不到原因（typo 如 ``example.Read`` 最典型）。本函数把
     这类声明在加载期挑出来，由 PluginManager 记入 manifest_warnings。
 
-    判定口径与 expand 严格一致：``*`` 合法；``group.*`` 检查 group 存在；
-    其余 token 必须命中 CATALOG 或符合跨插件服务的精确 ID 格式。
+    按所有随包入口声明校验：``*`` 合法；``group.*`` 检查 group 存在；
+    其余 token 必须命中声明目录 或符合跨插件服务的精确 ID 格式。
     """
     if not isinstance(raw, list):
         return []
@@ -110,8 +115,8 @@ def unknown_declared(raw: object) -> List[str]:
         if not token or token == "*":
             continue
         if token.endswith(".*"):
-            if token[:-2] not in groups():
+            if token[:-2] not in _DECLARED_GROUPS and token[:-2] not in groups():
                 out.append(token)
-        elif get(token) is None:
+        elif token not in _DECLARED and get(token) is None:
             out.append(token)
     return out

@@ -16,7 +16,7 @@ _CHUNKS = 40
 
 
 @contextmanager
-def loopback(project, root, *, handoff=False, subagent=False, mailbox=False, context=False):
+def loopback(project, root, *, handoff=False, subagent=False, mailbox=False, context=False, chunks_count=_CHUNKS):
     """在临时数据目录安装一个普通下游平台。仅监听本机随机端口。"""
     requests = []
     if context:
@@ -36,8 +36,8 @@ def loopback(project, root, *, handoff=False, subagent=False, mailbox=False, con
         shutil.copy2(project / "tools/verify_zero_subagent.py", root / "tools")
 
     class LocalModel(_Handler):
-        chunks = _CHUNKS
-        interval = 0.01 if subagent or context else 0.1
+        chunks = chunks_count
+        interval = 0.01 if subagent or context else 4.0 / chunks_count
 
         def tool_request(self, request):
             if subagent or mailbox or context:
@@ -141,7 +141,8 @@ def drive_stream(app, root):
     target = root / "plugins/qt_frontend/widgets/bottom_input_area.py"
     source = target.read_text(encoding="utf-8")
     registry = CapabilityRegistry.get_instance()
-    expected = "".join(_split_chunks(_build_text(_CHUNKS), _CHUNKS))
+    count = int((root / "probe_chunks").read_text()) if (root / "probe_chunks").exists() else _CHUNKS
+    expected = "".join(_split_chunks(_build_text(count), count))
     data = root / "data"
 
     def wait(fn, tag, duration=12):
@@ -224,6 +225,26 @@ def drive_stream(app, root):
 
         ui = UIPluginRegistry.get_instance()
         yield from wait(lambda: "pack-ui" in ui._isolated_ui, "independent UI registered")
+        verified_community = []
+        if names := os.getenv("DRIFOX_PROBE_COMMUNITY"):
+            for name in names.split(","):
+                yield from wait(lambda: name in ui._isolated_ui, f"{name} registered")
+                controller = ui._isolated_ui[name]
+                assert not controller.snapshot()["generation"] and not controller.snapshot()["pending"]
+                if name in ui._floating_cards:
+                    proxy = ui._floating_cards[name].widget_class()
+                    proxy.resize(600, 460)
+                    proxy.show_card()
+                    yield from wait(lambda: proxy._frame is not None, f"{name} first frame")
+                    proxy.hide()
+                    proxy.deleteLater()
+                else:
+                    render = ui.get_welcome_tabs()[name].render_func
+                    render({"is_dark": False})
+                    yield from wait(lambda: not render.jobs, f"{name} rendered")
+                    assert render({"is_dark": False}) not in ("", "加载中…", "插件进程不可用")
+                assert controller._current.process.pid != os.getpid()
+                verified_community.append(name)
         remote = ui._windows["probe-remote"].widget_class()
         remote.resize(120, 40)
         remote.show()
@@ -305,7 +326,29 @@ def drive_stream(app, root):
     assert marker in business_body
     write(business, business_body.replace(marker, marker + "\n        VERSION_PROOF.add(self.session_id)"))
     yield from wait(lambda: reload_status(engine).get("generation", 0) > receipt["generation"], "business changed")
+    if frozen:
+        import multiprocessing
+
+        compiler_seen = any(child.name == "source-analysis" and child.is_alive() for child in multiprocessing.active_children())
     assert chat._is_streaming and not (data / "delivered").exists()
+    migrated = False
+    if frozen and os.getenv("DRIFOX_PROBE_MIGRATE"):
+        from drifox_zero import live as managed
+
+        runtime = sys.modules["plugins.conversation_engine.core.conversation.runtime"]
+        stream_path = root / "plugins" / engine / "core/conversation/runtime.py"
+        assert stream_path in _sources
+        streams = [h for h in list(managed._handles) if type(h._value) is runtime.SessionStream]
+        pinned = [(h, h.invoke("snapshot")) for h in streams]
+        assert any(data.get("text") for _, data in pinned), pinned
+        content = stream_path.read_text(encoding="utf-8")
+        write(stream_path, content.replace("LIVE_SCHEMA = 1", "LIVE_SCHEMA = 2").replace("_chunks", "_segments"))
+        yield from wait(lambda: runtime.SessionStream.LIVE_SCHEMA == 2, "stream migration")
+        for handle, fragment in pinned:
+            assert type(handle._value) is runtime.SessionStream and hasattr(handle._value, "_segments")
+            current = handle.invoke("snapshot")
+            assert all(current[key].startswith(text) for key, text in fragment.items())
+        migrated = True
     pool = registry.build_pool(host=chat, surface="ui", plugin="zero-loopback", declared={"session.background"})
     extra = pool["session.background"]("version-check")
     extra_id = extra["info"]()["session_id"]
@@ -386,7 +429,9 @@ def drive_stream(app, root):
         root / "result.json",
         json.dumps(
             dict(
-                **({"ui_process_crash_contained": True} if frozen else {}),
+                **({"community": verified_community} if frozen and verified_community else {}),
+                **({"stream_migrated": True} if migrated else {}),
+                **({"ui_process_crash_contained": True, "compiler_process": compiler_seen} if frozen else {}),
                 before=len(before),
                 at_reload=len(partial),
                 delivered=len(expected),
