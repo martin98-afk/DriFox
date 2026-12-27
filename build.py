@@ -222,6 +222,24 @@ def runtime_packages():
     return ["drifox_zero", "fox_runtime", *(f"plugins.{name}" for name in bundled())]
 
 
+def _analysis_pathex(root=None):
+    """PyInstaller 静态分析不执行 .pth 中的 MetaPathFinder（如可编辑安装），
+    只把仓库根目录放进 pathex 会漏掉位于子目录的 drifox-zero/ 与 fox-runtime/src/，
+    导致打包后启动即报 ModuleNotFoundError: No module named 'drifox_zero'。
+    """
+    root = Path(root or base_dir).resolve()
+    from PyInstaller.utils.hooks import get_package_paths
+
+    paths = [str(root)]
+    for pkg in ("drifox_zero", "fox_runtime"):
+        try:
+            pkg_base_dir, _ = get_package_paths(pkg)
+        except Exception:
+            continue
+        paths.append(str(Path(pkg_base_dir).resolve()))
+    return list(dict.fromkeys(paths))
+
+
 def hidden_imports():
     # 组件通过服务惰性加载，静态分析无法发现未导入的实现及其第三方依赖。
     from PyInstaller.utils.hooks import collect_submodules

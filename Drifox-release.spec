@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, SPECPATH)
-from build import _exclude_modules, build_native_webviews, bundle_data, hidden_imports
+from build import _analysis_pathex, _exclude_modules, build_native_webviews, bundle_data, hidden_imports
 
 # pywinpty 的两个后端会从 DLL 所在目录启动各自的控制台宿主。
 binaries = []
@@ -23,7 +23,7 @@ binaries.extend(native_binaries)
 
 a = Analysis(
     [str(root / "main.py")],
-    pathex=[SPECPATH],
+    pathex=_analysis_pathex(root),
     binaries=binaries,
     datas=bundle_data,
     hiddenimports=hidden_imports(),
