@@ -1,4 +1,4 @@
-// 此文件由制作工具加入，只连接当前插件的会话，不将宿主对象暴露给网页。
+// 此文件由制作工具加入，操作按插件授权，不将宿主对象暴露给网页。
 (() => {
   const box = document.getElementById("frontInput");
   const drafts = new Map();
@@ -88,7 +88,19 @@
       if (!element.isConnected) return unmount(element);
       const rect=element.getBoundingClientRect();
       let x=Math.max(0,Math.round(rect.left)), y=Math.max(0,Math.round(rect.top));
-      let w=Math.min(innerWidth,Math.round(rect.right))-x, h=Math.min(innerHeight,Math.round(rect.bottom))-y;
+      let right=Math.min(innerWidth,Math.round(rect.right)),bottom=Math.min(innerHeight,Math.round(rect.bottom));
+      for(let p=element.parentElement;p && p!==document.body;p=p.parentElement){
+        const css=getComputedStyle(p),r=p.getBoundingClientRect();
+        if(css.overflowX && css.overflowX!=="visible") {
+          x=Math.max(x,Math.round(r.left)+p.clientLeft);
+          right=Math.min(right,Math.round(r.left)+p.clientLeft+p.clientWidth);
+        }
+        if(css.overflowY && css.overflowY!=="visible") {
+          y=Math.max(y,Math.round(r.top)+p.clientTop);
+          bottom=Math.min(bottom,Math.round(r.top)+p.clientTop+p.clientHeight);
+        }
+      }
+      const w=right-x,h=bottom-y;
       const bounds=[x,y,w,h];
       const key=bounds.join(",");
       const hidden=w<1 || h<1 || getComputedStyle(element).visibility==="hidden";
@@ -96,7 +108,7 @@
       entry.busy=true;
       try {
         if(hidden) {
-          await call("panels.mount",{slot});
+          await call("panels.mount",{slot,hidden:true});
           entry.last="hidden";
         } else {
           await call("panels.mount",{slot,panel,bounds});

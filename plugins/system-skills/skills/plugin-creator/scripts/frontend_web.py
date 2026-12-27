@@ -66,6 +66,10 @@ def _click(host, screen, key, pts=()):
     pt = local(a, b)
     target = host.childAt(screen.mapTo(host, pt))
     _check(target is not None and (target is screen or screen.isAncestorOf(target)), f"#{key} 被网页外部遮住")
+    ancestor = target
+    while ancestor is not None and ancestor is not screen:
+        _check(ancestor.objectName() != "drifoxFrontendPanel", f"#{key} 被嵌入面板遮住")
+        ancestor = ancestor.parentWidget()
     pos = target.mapFrom(screen, pt)
     left = Qt.MouseButton.LeftButton
     mods = Qt.KeyboardModifier.NoModifier
@@ -149,6 +153,8 @@ def _readable_panel(frame):
         return False
     item = layout.itemAt(0)
     content = item.widget() if item is not None else None
+    if content is not None and content.objectName() == "drifoxFrontendForm":
+        content = content.widget()
     if not content or not content.isVisible():
         return False
     bounds = content.rect()
@@ -246,6 +252,29 @@ def drive(host, view, screen, case, base, result, active, sid):
         action, key = step["action"], step["target"]
         text = step.get("text", "")
         if action in ("click", "drag"):
+            # 附加操作可能位于长列表中。只在可滚动的容器内寻找，基本聊天控件始终按原位置验收。
+            if key not in {"frontInput", "frontSend", "frontNew", "frontStop", "frontExit"}:
+                scrolled = yield from _js(
+                    screen,
+                    """(()=>{
+                  if(!el)return false;
+                  const r=el.getBoundingClientRect();
+                  const x=r.left+r.width/2,y=r.top+r.height/2;
+                  if(x>=0 && y>=0 && x<innerWidth && y<innerHeight && el.contains(document.elementFromPoint(x,y)))return false;
+                  for(let p=el.parentElement;p;p=p.parentElement){
+                    const css=getComputedStyle(p);
+                    if ((/^(auto|scroll)$/.test(css.overflowY) && p.scrollHeight>p.clientHeight) ||
+                        (/^(auto|scroll)$/.test(css.overflowX) && p.scrollWidth>p.clientWidth)) {
+                      el.scrollIntoView({block:"center",inline:"nearest"});
+                      return true;
+                    }
+                  }
+                  return false;
+                })()""",
+                    key,
+                )
+                if scrolled:
+                    yield 260
             yield from _click(host, screen, key, step.get("points", []))
         elif action == "scroll":
             _check(

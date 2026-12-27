@@ -4,7 +4,7 @@ import inspect
 
 from PyQt5 import sip
 from PyQt5.QtCore import QThread, QTimer
-from PyQt5.QtWidgets import QApplication, QFrame, QVBoxLayout, QWidget
+from PyQt5.QtWidgets import QApplication, QFrame, QScrollArea, QVBoxLayout, QWidget
 
 
 def _pages(reg):
@@ -69,6 +69,15 @@ def _content(reg, row, parent):
         raise ValueError("插件需要返回新建的子控件")
     if widget.parent() is None:
         widget.setParent(parent)
+    if kind == "settings-card" and (info.metadata or {}).get("auto_config_card") and hasattr(widget, "setExpand"):
+        # 列表中的配置卡默认折叠。单独打开时直接给出表单，长内容交给外层滚动。
+        scroll = QScrollArea(parent)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.setObjectName("drifoxFrontendForm")
+        scroll.setWidget(widget)
+        widget.setExpand(True)
+        return scroll
     if kind in ("card", "window"):
         provider = (
             reg._make_context_provider(info, getattr(win, "_window_id", None))
@@ -147,6 +156,17 @@ def _visible_field(field):
     )
 
 
+def _field_value(store, plugin, field):
+    value = store.get(plugin, field.key)
+    # 插件存储沿用字符串约定。表单协议让数值读回和写入使用同一类型。
+    if field.type == "number" and isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError:
+            pass
+    return value
+
+
 def _validate(field, value):
     if field.type == "bool":
         if type(value) is not bool:
@@ -188,19 +208,19 @@ def preferences(host, ctx):
                     max=f.max,
                     step=f.step,
                     required=f.required,
-                    value=store.get(plugin, f.key),
+                    value=_field_value(store, plugin, f),
                 )
                 for f in fields.values()
             ]
         if action != "set" or key not in fields:
             raise ValueError("未知的可编辑设置")
         _validate(fields[key], value)
-        current = store.get(plugin, key)
+        current = _field_value(store, plugin, fields[key])
         if type(current) is not type(expected) or current != expected:
             raise ValueError("插件配置已变化，请重新加载")
         if not store.set_values(plugin, {key: value}):
             raise RuntimeError("未保存插件配置")
         event_bus().publish("plugin.config.changed", plugin_name=plugin, key=key, keys=(key,))
-        return store.get(plugin, key)
+        return _field_value(store, plugin, fields[key])
 
     return invoke

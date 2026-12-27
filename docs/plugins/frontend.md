@@ -15,12 +15,18 @@ snap = active("state", session_id=sid)
 ```
 
 - `open` 只读当前会话。事件仅携带 `session_id`、`type`、`seq`，收到后合并刷新快照。显示 `messages` 和 `stream.text`，不要重发原请求。
-- `draft` 用 `expected` 对照旧文字后写入 `text`，冲突时保留两个版本。原窗口管理附件，快照只提供附件数。普通文本 `send` 保留原输入框内容和附件，检查返回的 `accepted`。普通前端将授权交互交给原窗口处理。[新版 Web 前端](desktop-studio.md#用-htmlcssjavascript-做整窗前端)可接入宿主的网页内确认页，沿用原窗口的审批策略。
+- `draft` 用 `expected` 对照旧文字后写入 `text`，冲突时保留两个版本。原窗口管理附件，快照只提供附件数。普通文本 `send` 保留原输入框内容和附件，检查返回的 `accepted`。普通 Qt 前端默认将授权交互交给原窗口处理。Web 模板默认在网页内确认。申请 `session.approval` 后也可以自绘确认和提问，沿用原会话审批策略。
 - `stop` 需要会话 ID 和该轮的 `request_id`。过期请求会返回 `accepted=False`。退出时取消订阅即可，无需停止生成或关闭原会话。切换活动会话后不再接受旧 ID 的操作。
 
 使用 `register_chat_frontend` 时，`attach=True` 配合 `session.active` 接续原会话。调用 `api.command("send", session_id=api.current, text=正文, with_attachments=True)` 会打开桌面选取框，待用户选好文件后再次核对当前会话。取消时返回 `accepted=False`，不挪用原输入框的附件。不要在视图初始化时触发选取。原会话等待用户答题、批准操作或切换了会话时，挂载层会把控制权交回桌面。需要自行检测的插件可查询 `active("attention", session_id=sid)`。
 
 需要用户历史时声明 `session.library` 并传 `history=True`，在首次打开会话前连接，随后用 `api.state(query="sessions")` 列出可用会话。需要团队概况时声明 `team.read` 并传 `teams=True`，使用 `api.state(query="teams")` 获取当前团队运行标识和标签。两项均需显式启用和相应授权。私人会话的提问和审批由独立前端按会话协议处理。
+
+## 桌面插件操作
+
+在 DriFox 内运行的插件可以[自制整套桌面](desktop-studio.md#自制整套桌面)。Qt 使用 `api.desktop` 和 `api.panel`，Web 使用 `drifox.call` 和 `drifox.mount`。这些本机界面操作只通过插件声明的能力注入，不随下面的网络会话协议发布。
+
+Qt 自绘确认时，在清单和 `features` 中加入 `session.approval`。收到会话事件后用 `api.state(sid, query="pending")` 读取当前问题或工具申请。用户确认后，审批通过 `api.command("permission", session_id=sid, request_id=rid, call_id=cid, decision="allow")`，拒绝用 `decision="deny", reason=原因`。提问用 `api.command("answer", session_id=sid, request_id=rid, call_id=cid, answer=回答)`。使用原请求标识，过期后重新读状态。不得根据页面内容或模型输出自动批准。
 
 ## 启动后端
 

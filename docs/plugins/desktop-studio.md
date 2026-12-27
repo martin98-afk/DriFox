@@ -22,11 +22,41 @@
 
 工具步骤依据调用 ID 配对，按提问分组。文件、搜索、命令、待办和编辑有专属视图，其他工具显示通用摘要。编辑卡优先展示工具返回的差异，也能从请求的修改前后文本生成“请求差异”。请求差异不代表写入已生效。被拒绝的调用标记为“已拒绝”。通用预览限 500 字符，专属输出限 16000 字符，差异限 30000 字符。展示数据不写回历史。
 
-新版 Web 模板调用 `api.web_chat(view)` 接入宿主交互。需要确认或提问时，宿主在原页面上方打开独立的本地 Servo 子视图。插件脚本拿不到审批通道。桌面会话只处理已交给人工的请求，沿用原窗口的决定和收尾逻辑。插件会话在发送时声明 `permission` 和 `question`，经能力池提交。会话、请求和工具调用 ID 都需要匹配，用户可以允许一次或拒绝并填写原因。退出前端本身不会停止后台任务。
+默认由宿主在页面上方打开独立的本地 Servo 确认页。希望完全自绘时，在清单申请 `session.approval`，让插件在网页顶层实现 `window.renderDecision(request)`，用 `drifox.respond(request, decision, text)` 提交。参数为 null 时关闭确认页。页面未实现渲染或者抛出异常时继续使用默认确认页。桌面会话只处理已交给人工的请求，沿用原窗口的决定和收尾逻辑。插件会话在发送时声明 `permission` 和 `question`，经能力池提交。会话、请求和工具调用 ID 都需要匹配，用户可以允许一次或拒绝并填写原因。退出前端本身不会停止后台任务。
 
 既有 Qt 和未接入网页交互的插件仍按原协议运行。旧 Web 草稿可用新版工具另建草稿，保留其新生成的桥接文件，迁移自己的 `ui/index.html`、可选设计参数和所需清单声明后重新试运行。不要覆盖已有插件目录或把个人会话权限加给不需要的插件。
 
 验证时沿用下方的临时桌面、截图、多方案比较和回滚流程。工具检查网页消息是否被裁切、按钮是否被挡住，用 Qt 事件经过 Servo 实际点击并输入，支持通过元素 ID 指定交互步骤。比如点一次投喂按钮再检查浮游光点计数。模型回环验证可以在不访问个人会话的环境里反复运行。正式发布前还应验证目标模型与实际桌面体验。
+
+### 自制整套桌面
+
+同一套桌面操作可供 Qt 和 Web 插件使用。Qt 在清单中声明所需能力，同时给 `register_chat_frontend` 传 `features=("config.read", "ui.panels")` 等对应名称。Web 模板从自己的清单获取这些名称。程序只在授权后建立连接。用 `api.desktop("describe")` 或 `await drifox.call("describe")` 查看此实例支持的操作，区分动作名与清单里的能力名。
+
+| 用户界面 | 清单追加的能力 | 前端如何实现 |
+| --- | --- | --- |
+| 自绘设置表单 | `config.read`、可选 `config.write` | `settings.list` 提供已公开的标量、类型对应的值、候选、范围和重启标记。调用 `settings.set` 带 key、原值 expected 和新值 value，遇到冲突重新读取 |
+| 插件配置 | `plugin.preferences` | `preferences.list` 带 plugin，`preferences.set` 再带 key、expected、value。只提供公开表单中的可编辑字段，不转发密码框、环境变量字段和隐藏字段 |
+| 会话列表与检索 | `session.library`、`session.history`、`session.history.write` | 分别用于接续普通历史、按内容检索和管理。可使用 `session.history.search_content`、`session.history.write.rename`、`session.history.write.set_pinned`、`session.history.write.move_to_project`、`session.history.write.archive`、`session.history.write.restore` |
+| 侧栏与插件管理 | `plugin.entries`、`plugin.read`、可选 `plugin.enable` | `plugin.entries.entries` 列实际入口，`plugin.entries.activate` 带 kind、key。已装清单用 `plugins.list`。安装数、入口数、可嵌入面板数可能不同 |
+| 原生设置或插件内容 | `ui.panels` | `panels.list` 列出内置设置页、设置扩展、浮动卡片、窗口、工作区和工作台。按实际返回的 id 选用，支持提供新实例的工厂 |
+| 项目、模型和运行状态 | 按需申请 `project.read`、`project.write`、`model.set`、`conversation.activity`、`team.read` 或 `team.session` | `options` 给出对话选项，`project.read.list`、`conversation.activity.states`、`teams` 分别读取项目、活动与团队。Qt 构造时另传 `teams=True` 以启用团队列表 |
+
+在 Web 页中自行设计设置导航，挂载当前选定的视图。宽高由页面提供，切换页时可在同一容器重新调用 mount。关闭按钮放在容器外，关闭时调用 unmount。只需聊天的前端可以不申请面板能力。
+
+```html
+<div id="dock" style="height:75vh"></div>
+<script>
+window.addEventListener("drifox-ready", async () => {
+  const pages = await drifox.call("panels.list");
+  const page = pages.find(p => p.id === "settings:provider");
+  if (page) await drifox.mount(document.getElementById("dock"), page.id);
+});
+</script>
+```
+
+Qt 对应写法为 `layout.addWidget(api.panel("settings:provider", self))`。面板在前端容器里新建，不搬走正在使用的原控件。没有内容工厂的命令入口用 activate。嵌入的 Qt 控件叠在网页之上，不能用 CSS 修改其内部。涉及服务商凭据、安全策略和平台操作的专用设置仍可使用原生页。
+
+想自己处理所有输入、消息和导航，可在页面脚本中设置 `window.drifoxManual = true`，定义 `window.renderChat(state)`，随后自行调用会话操作。无需固定按钮、文本框或气泡。要增加业务操作，在插件自己的 `ui/actions.py` 中实现 `register_actions(api)`，返回名字到函数的映射。页面用 `drifox.call("custom.名称", 参数对象)` 调用，返回值须可 JSON 序列化。跨插件操作仍使用已声明的能力池服务。
 
 ### 让模型自己试运行和修复
 

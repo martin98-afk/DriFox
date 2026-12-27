@@ -1,4 +1,4 @@
-"""独立 Web 聊天前端。只给本地页面提供当前插件的会话操作。"""
+"""独立 Web 前端。仅向本地页面提供当前插件获准的动作。"""
 
 import json
 from pathlib import Path
@@ -167,6 +167,8 @@ class Bridge(QObject):
         self.web = web
         self.sid = ""
         self.panels = {}
+        self.suspended = set()
+        self.deciding = False
         self.opening = set()
         self.actions = {}
         self.rows = {}
@@ -175,7 +177,17 @@ class Bridge(QObject):
         self.refresh.setSingleShot(True)
         self.refresh.timeout.connect(self.push)
 
-    def _panel(self, slot, panel="", bounds=None):
+    def _decision(self, data):
+        from PyQt5 import sip
+
+        # 原生子控件的叠放顺序高于 DOM，确认期间不遮挡插件自绘的按钮。
+        self.deciding = data is not None
+        for slot, frame in tuple(self.panels.items()):
+            if not sip.isdeleted(frame):
+                frame.setVisible(not self.deciding and slot not in self.suspended)
+        self.decision.emit(json.dumps(data, ensure_ascii=False))
+
+    def _panel(self, slot, panel="", bounds=None, *, hidden=False):
         from PyQt5 import sip
 
         if not isinstance(slot, str) or not slot or slot in self.opening:
@@ -184,7 +196,13 @@ class Bridge(QObject):
         if old is not None and sip.isdeleted(old):
             self.panels.pop(slot)
             old = None
+        if hidden:
+            if old is not None:
+                self.suspended.add(slot)
+                old.hide()
+            return True
         if not panel:
+            self.suspended.discard(slot)
             if old is not None:
                 self.panels.pop(slot)
                 old.hide()
@@ -216,7 +234,8 @@ class Bridge(QObject):
         if frame is None:
             raise RuntimeError("面板创建失败")
         frame.setGeometry(x, y, w, h)
-        frame.show()
+        self.suspended.discard(slot)
+        frame.setVisible(not self.deciding)
         frame.raise_()
         return True
 
@@ -245,11 +264,7 @@ class Bridge(QObject):
         if action == "panels.mount":
             return self._panel(**params)
         if action == "approval.render":
-
-            def notify(data):
-                self.decision.emit(json.dumps(data, ensure_ascii=False))
-
-            self.web.use_renderer(notify if params.get("enabled") else None)
+            self.web.use_renderer(self._decision if params.get("enabled") else None)
             return True
         if action == "approval.respond":
             return self.web.submit(**params)

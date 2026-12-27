@@ -42,7 +42,7 @@ def register_ui(registry):
 
 ## 可选接管正在聊天的原会话
 
-用户明确要接续当前桌面对话，才多声明 session.active，并将上例最后一行改为 register_chat_frontend(registry, pool_for(surface="ui"), "my-deck", "deck", MyView, attach=True)。接口保持 api.command/api.state/api.events，不要另写 active 路由。首次进入选中 api.current，文字来自 api.state(api.current)["draft"]。原窗口附件与原草稿默认保留。需要明确同步草稿时用 api.command("draft",session_id=api.current,text=新文本,expected=已读原草稿)，冲突保留两份。当前会话出现需要用户处理的提问、授权时自动交还原窗口。需要用户选择新附件时，在用户点击后调用 api.command("send",session_id=api.current,text=正文,with_attachments=True)，取消选择不发送，不能复用隐藏的原窗口附件。退出、切换时不终止正在运行的请求。
+用户明确要接续当前桌面对话，才多声明 session.active，并将上例最后一行改为 register_chat_frontend(registry, pool_for(surface="ui"), "my-deck", "deck", MyView, attach=True)。接口保持 api.command/api.state/api.events，不要另写 active 路由。首次进入选中 api.current，文字来自 api.state(api.current)["draft"]。原窗口附件与原草稿默认保留。需要明确同步草稿时用 api.command("draft",session_id=api.current,text=新文本,expected=已读原草稿)，冲突保留两份。未接入自绘审批时，当前会话出现需要用户处理的提问、授权会自动交还原窗口。需要用户选择新附件时，在用户点击后调用 api.command("send",session_id=api.current,text=正文,with_attachments=True)，取消选择不发送，不能复用隐藏的原窗口附件。退出、切换时不终止正在运行的请求。
 
 需要浏览用户历史才声明 session.library 并传 history=True，在打开前接入，api.state(query="sessions") 返回可选会话。需要团队概况才声明 team.read 并传 teams=True，用 api.state(query="teams") 只读运行中的团队 run_id 和 label。都默认关闭。私人会话需要交互工具时，在 send 传 features=["question","permission"]，自行展示并转交用户的回答或审批，具体字段查 describe(session.command)，不可自动批准。
 
@@ -53,3 +53,10 @@ def register_ui(registry):
 - 可传 image=true 让视觉模型看 PNG。也可在 trial 传 steps=[{"action":"click","target":"playButton"},{"action":"contains","target":"tip","text":"已启动"}] 验证自创功能。动作在新建会话后执行，target 是草稿内唯一可见 objectName，支持 click、drag、type、enter、contains 共 12 步以内。click 可给 points=[x,y]，drag 给 points=[x,y,to_x,to_y]，相对坐标 0..1。自绘控件用 setAccessibleDescription 暴露实际状态，contains 断言操作结果。自绘气泡用 setAccessibleName("frontBubble") 和 setAccessibleDescription(真实正文)，也支持独立只读 QTextEdit。自绘按钮仍用上述 objectName。
 - 有失败截图时查看 failure.png 和原草稿。若相同错误反复出现，先读回相关方法和完整错误，核对实际控件尺寸再改。在 Qt 布局中给滚动区分配 stretch=1，让消息列表从顶部排列，气泡允许自动换行，不要锁死高度。读取失败的步骤和异常，自己 edit 修复并重跑 trial，不能以 check 代替。必须以最后一次修改后的 trial 为准。多方案通过后必须看图调用 choose，单方案通过后停止。不要自行安装。
 - 试运行成功会原子保存通过的源码、截图和报告。失败不会替换它。只有用户要求恢复才用 restore(name=草稿短名,ui="frontend")，会另外保留失败稿。
+
+
+## 整窗桌面能力
+
+需要聊天之外的功能时，将所需能力同时加入清单和 register_chat_frontend(...,features=("config.read","config.write","plugin.entries","ui.panels"))。api.desktop("describe") 返回获准的动作名。api.desktop("settings.list") 读取可编辑标量，api.desktop("settings.set",key=row["key"],expected=row["value"],value=新值) 按类型保存并返回读回值。api.desktop("plugin.entries.entries") 返回入口，api.desktop("panels.list") 返回实际可嵌入的内容，layout.addWidget(api.panel(row["id"],self)) 创建独立原生实例。插件清单和公开配置另申请 plugin.read 和 plugin.preferences，对应 plugins.list、preferences.list 和 preferences.set。
+
+要自己画桌面对话审批，清单和 features 都加 session.approval。收到事件后读取 api.state(sid,query="pending")，有请求才显示界面。人点击后带原 session_id、request_id、call_id 调用 api.command("permission",decision="allow",...) 或 decision="deny",reason=原因。提问用 api.command("answer",answer=回答,...)。处理失败时重读，禁止自动允许。

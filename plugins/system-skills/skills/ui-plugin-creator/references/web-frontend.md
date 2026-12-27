@@ -1,8 +1,8 @@
 # 独立 Web 聊天前端
 
-使用 plugin_workspace(action="create", ui="web-frontend", name="短名")。这是完整整窗聊天网页，Servo 在原窗口内直接渲染，由原生桥通过能力池接入真实会话。自动生成清单、ui/__init__.py 、ui/connection.js 及 ui/rich.js，命令为插件短名去掉连字符。不要修改这些文件或复制宿主代码。仅明确要求接续原桌面对话时，在 capabilities 里增加 session.active。默认使用插件自己的隔离会话。
+使用 plugin_workspace(action="create", ui="web-frontend", name="短名")。这是完整整窗聊天网页，Servo 在原窗口内直接渲染，由原生桥通过能力池接入真实会话。自动生成清单、ui/__init__.py 、ui/connection.js 及 ui/rich.js，命令为插件短名去掉连字符。不要修改生成的桥接文件或复制宿主代码。制作完整桌面时可按下文追加清单能力。仅明确要求接续原桌面对话时，在 capabilities 里增加 session.active。默认使用插件自己的隔离会话。
 
-只写 ui/index.html（完整 HTML，内联 CSS、JS，含 </body> 结束标签）和多方案时的 ui/designs.json。所有视觉控件自己设计，使用中文。Servo 适合 Flex、SVG、Canvas 2D，避免依赖外网资源和特殊浏览器接口。不要引入外部脚本、远程 iframe 或私有桥。宿主在 body 结束前自动装配连接，不需要写 Python、QWebChannel 或主动请求数据。
+通常只写 ui/index.html（完整 HTML，内联 CSS、JS，含 </body> 结束标签）和多方案时的 ui/designs.json。所有视觉控件自己设计，使用中文。Servo 适合 Flex、SVG、Canvas 2D，避免依赖外网资源和特殊浏览器接口。不要引入外部脚本、远程 iframe 或私有桥。宿主在 body 结束前自动装配连接，不需要写 Python、QWebChannel 或主动请求数据。
 
 ## 自制完整桌面（按用户需求选用）
 
@@ -13,6 +13,15 @@
 - 如需自绘审批，在 capabilities 增加 session.approval 并在 index.html 脚本顶层写 window.renderDecision = function(r){...}。r 为 null 关闭面板，否则展示 r.name、r.arguments（对象）、r.proposal（有值时为请求差异）、r.type、r.session_id。用户点击才调用 await drifox.respond(r,"allow") 或 await drifox.respond(r,"deny",原因)，若 r.type==="question_requested" 展示 r.questions 或 r.question 并用 await drifox.respond(r,"answer",回答)。用 textContent 放外部数据。不要自动批准。未接入则默认原位确认。
 - 选用 plugin.preferences 后 preferences.list 传 {plugin} 读取插件可见字段。preferences.set 传 {plugin,key,expected,value}。隐藏字段、凭据、环境变量配置在原生面板中处理。
 - 选用 team.read 后 drifox.call("teams") 返回团队。window 监听 drifox-event 可看事件标识，实际聊天以 renderChat 为准。
+
+## 完全自行管理交互（可选）
+
+在页面脚本中声明 window.drifoxManual=true 并定义 window.renderChat(state)。此模式不绑定默认 DOM 元素、快捷键、富文本或工具卡。state.id 是当前会话，state.requestId 是当前请求。自己处理草稿、并发状态、错误和退出。通过 drifox.call 调用以下操作。
+- sessions 读取列表。session.open 传 {session_id} 切换，传空对象新建。session.snapshot 读当前快照。
+- session.send 传 {session_id:state.id,text}，session.stop 传 {session_id:state.id,request_id:state.requestId}，session.draft 传 {session_id:state.id,expected,text} 同步桌面草稿。私有会话可用 session.configure 传 {session_id:state.id,agent,model}。exit 退出视图。
+- 需要自己写 Python 功能时，可另建 ui/actions.py，定义 register_actions(api) 返回 {"greet":lambda name:"你好"+name}，用 await drifox.call("custom.greet",{name:"世界"})。函数只接受命名参数并返回可 JSON 序列化的数据，跨插件操作使用已授权的公开能力。
+
+以下 HTML 约定适用于默认绑定模式。自动试运行针对标准聊天控件定位，完全自定义交互需单独验证，或保留相应的测试定位标识和行为。
 
 ## HTML 接口
 
