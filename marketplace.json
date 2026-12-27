@@ -119,6 +119,66 @@
             }
         },
         {
+            "name": "cli",
+            "description": "提供 DriFox 命令行入口和无窗口会话",
+            "version": "1.0.0",
+            "author": "unknown",
+            "license": "GPL-3.0-or-later",
+            "categories": [],
+            "source": {
+                "type": "git-subdir",
+                "url": "https://github.com/martin98-afk/DriFox",
+                "path": "plugins/cli",
+                "ref": "master"
+            },
+            "components": {
+                "services": true
+            },
+            "display_name": {
+                "zh": "命令行"
+            }
+        },
+        {
+            "name": "conversation_engine",
+            "description": "负责会话、后台运行、对话引擎、上下文、模型与智能体服务",
+            "version": "1.0.0",
+            "author": "unknown",
+            "license": "GPL-3.0-or-later",
+            "categories": [],
+            "source": {
+                "type": "git-subdir",
+                "url": "https://github.com/martin98-afk/DriFox",
+                "path": "plugins/conversation_engine",
+                "ref": "master"
+            },
+            "components": {
+                "services": true
+            },
+            "display_name": {
+                "zh": "对话引擎"
+            }
+        },
+        {
+            "name": "extension_host",
+            "description": "桌面端插件来源、配置、版本门禁和旧组件装配",
+            "version": "1.0.0",
+            "author": "unknown",
+            "license": "GPL-3.0-or-later",
+            "categories": [],
+            "source": {
+                "type": "git-subdir",
+                "url": "https://github.com/martin98-afk/DriFox",
+                "path": "plugins/extension_host",
+                "ref": "master"
+            },
+            "components": {
+                "services": true
+            },
+            "display_name": {
+                "zh": "扩展接入"
+            }
+        },
+        {
             "name": "file-tree",
             "description": "当前项目文件树浏览 — 直观展示项目目录结构，支持图片/文本预览（语法高亮、换行开关）、文本就地编辑保存（保留原编码与行尾）、文件内查找（⌘F）、树内按文件名筛选、图片全局面板（可自由拖拽平移与缩放）、用指定程序打开、右键菜单与实时文件监听；树页眼睛按钮开启「快捷预览」在树下方直接选中即看（不必双击进入预览页）；可把文件或选中文字（带路径与行号）引用到对话输入框；并接管主程序里可预览文件的打开动作（工具卡文件地址点击直接用本页预览）",
             "version": "0.8.0",
@@ -146,6 +206,26 @@
             }
         },
         {
+            "name": "foundation",
+            "description": "负责配置、运行环境、任务、网络、密钥及资源管理服务",
+            "version": "1.0.0",
+            "author": "unknown",
+            "license": "GPL-3.0-or-later",
+            "categories": [],
+            "source": {
+                "type": "git-subdir",
+                "url": "https://github.com/martin98-afk/DriFox",
+                "path": "plugins/foundation",
+                "ref": "master"
+            },
+            "components": {
+                "services": true
+            },
+            "display_name": {
+                "zh": "应用基础服务"
+            }
+        },
+        {
             "name": "fox-startup",
             "description": "小狐狸从 DriFox 图标连跳到镜头前，竖耳侧望，探头用鼻尖轻碰星星，眯眼后卷尾跃回图标。可在外观设置中切换，下次启动生效。",
             "version": "1.7.0",
@@ -166,6 +246,26 @@
                 "en": "Fox · A Little Visit"
             },
             "icon": "logo.png"
+        },
+        {
+            "name": "frontend-gateway",
+            "description": "给本机进程和移动端提供版本化的会话命令、状态和事件。仅在显式启动时监听。",
+            "version": "1.0.0",
+            "author": "unknown",
+            "license": "GPL-3.0-or-later",
+            "categories": [],
+            "source": {
+                "type": "git-subdir",
+                "url": "https://github.com/martin98-afk/DriFox",
+                "path": "plugins/frontend-gateway",
+                "ref": "master"
+            },
+            "components": {
+                "services": true
+            },
+            "display_name": {
+                "zh": "前端会话网关"
+            }
         },
         {
             "name": "history-manager",
@@ -192,6 +292,26 @@
             "icon": {
                 "light": "icon.svg",
                 "dark": "icon_dark.svg"
+            }
+        },
+        {
+            "name": "integrations",
+            "description": "负责同步、本地 API、外部授权与平台兼容接口",
+            "version": "1.0.0",
+            "author": "unknown",
+            "license": "GPL-3.0-or-later",
+            "categories": [],
+            "source": {
+                "type": "git-subdir",
+                "url": "https://github.com/martin98-afk/DriFox",
+                "path": "plugins/integrations",
+                "ref": "master"
+            },
+            "components": {
+                "services": true
+            },
+            "display_name": {
+                "zh": "外部集成"
             }
         },
         {
@@ -248,6 +368,46 @@
             "icon": {
                 "light": "icon.svg",
                 "dark": "icon_dark.svg"
+            }
+        },
+        {
+            "name": "qt_frontend",
+            "description": "负责桌面入口、窗口与界面模块、插件 UI 注册、主题、输入及交互服务",
+            "version": "1.0.0",
+            "author": "unknown",
+            "license": "GPL-3.0-or-later",
+            "categories": [],
+            "source": {
+                "type": "git-subdir",
+                "url": "https://github.com/martin98-afk/DriFox",
+                "path": "plugins/qt_frontend",
+                "ref": "master"
+            },
+            "components": {
+                "services": true
+            },
+            "display_name": {
+                "zh": "Qt 桌面前端"
+            }
+        },
+        {
+            "name": "session_storage",
+            "description": "负责会话存储、历史、归档与项目服务",
+            "version": "1.0.0",
+            "author": "unknown",
+            "license": "GPL-3.0-or-later",
+            "categories": [],
+            "source": {
+                "type": "git-subdir",
+                "url": "https://github.com/martin98-afk/DriFox",
+                "path": "plugins/session_storage",
+                "ref": "master"
+            },
+            "components": {
+                "services": true
+            },
+            "display_name": {
+                "zh": "会话存储"
             }
         },
         {
@@ -645,6 +805,7 @@
                 "ref": "master"
             },
             "components": {
+                "services": true,
                 "ui": true
             },
             "display_name": {
@@ -1241,6 +1402,26 @@
             "icon": {
                 "light": "icon.svg",
                 "dark": "icon_dark.svg"
+            }
+        },
+        {
+            "name": "tool_runtime",
+            "description": "负责工具调度、团队、能力学习、执行策略、LSP 与 MCP 服务",
+            "version": "1.0.0",
+            "author": "unknown",
+            "license": "GPL-3.0-or-later",
+            "categories": [],
+            "source": {
+                "type": "git-subdir",
+                "url": "https://github.com/martin98-afk/DriFox",
+                "path": "plugins/tool_runtime",
+                "ref": "master"
+            },
+            "components": {
+                "services": true
+            },
+            "display_name": {
+                "zh": "工具运行时"
             }
         },
         {
