@@ -573,6 +573,30 @@
           "ui"
         ]
       },
+      "ui.panels": {
+        "level": "high",
+        "summary": "枚举设置页和已注册插件视图，按需在独立前端容器中创建新面板",
+        "surfaces": ["ui"],
+        "flags": ["guard", "factory"],
+        "contract": {
+          "version": 1,
+          "signature": "(action, *, panel='', parent=None)",
+          "actions": ["list", "create"],
+          "example": "pool['ui.panels']('list')"
+        }
+      },
+      "session.approval": {
+        "level": "high",
+        "summary": "允许自制前端接收人工审批与提问，按会话、请求和调用标识提交决定",
+        "surfaces": ["ui"],
+        "flags": ["guard", "factory"],
+        "contract": {
+          "version": 1,
+          "signature": "(action, *, session_id, request_id='', call_id='', decision='', text='')",
+          "actions": ["pending", "respond"],
+          "example": "pool['session.approval']('pending', session_id=sid)"
+        }
+      },
       "session.active": {
         "contract": {
           "version": 1,

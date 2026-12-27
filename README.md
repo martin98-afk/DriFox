@@ -13,6 +13,8 @@
   <a href="https://github.com/martin98-afk/DriFox/releases"><strong>下载</strong></a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="#团队协作">团队协作</a> ·
+  <a href="#核心组件">核心组件</a> ·
+  <a href="#智能体基准测试">Benchmark</a> ·
   <a href="#从源码运行">源码运行</a>
 </p>
 
@@ -103,6 +105,63 @@
 
 找不到某个入口时，在对话里输入 `/drifox-help`，或直接查阅[内置使用指南](plugins/system-skills/skills/drifox-help/SKILL.md)。
 
+## 核心组件
+
+<table>
+  <tr>
+    <td align="center" width="112">
+      <a href="drifox-zero/README.md"><img src="drifox-zero/assets/logo.svg" width="76" alt="drifox-zero"></a>
+    </td>
+    <td>
+      <strong><a href="drifox-zero/README.md">drifox-zero</a> · Python 插件引擎</strong><br>
+      让插件通过服务协作，管理依赖、热更新和卸载。比如提供文件搜索的插件更新后，依赖它的插件会自动接入新服务。可独立嵌入其他 Python 3.14+ 项目，运行时只依赖标准库。
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="112">
+      <a href="fox-runtime/README.md"><img src="fox-runtime/assets/logo.svg" width="72" alt="Fox Runtime"></a>
+    </td>
+    <td>
+      <strong><a href="fox-runtime/README.md">Fox Runtime</a> · 智能体运行时</strong><br>
+      在一次对话中调度模型请求、工具调用、重试和续接，记录每一步的上下文用量与执行结果。DriFox 桌面端和命令行都可以选用，也可以独立接入自己的模型和工具，无需 PyQt 或特定模型 SDK。
+    </td>
+  </tr>
+</table>
+
+## 智能体基准测试
+
+六个智能体在同一台 Mac 上使用 **DeepSeek V4.1 Flash** 挑战五道工程题，每题 32 项隐藏验收。首次交付未全对时，可保留文件、另开会话再试两次。分数取最后一次交付，耗时和 token 累计所有尝试。
+
+**五题总成绩** · DSH 和 Claude Code 各通过 159 项，Fox Runtime 通过 158 项。分差全部来自第五题。智能体需要用不超过 100 个事件设计回归测试，找出邮件队列中的 32 个隐藏缺陷。
+
+| 智能体 | 验收通过率 | 主对话轮数 | 累计耗时 | 总 token |
+| --- | ---: | ---: | ---: | ---: |
+| DSH | 159/160（99.4%） | 67 | 56 分 24 秒 | 4,390,789 |
+| Claude Code | 159/160（99.4%） | 255 | 76 分 04 秒 | 26,069,812 |
+| **Fox Runtime** | **158/160（98.8%）** | **100** | **42 分 43 秒** | **6,027,526** |
+| Pi | 157/160（98.1%） | 69 | 34 分 01 秒 | 3,182,762 |
+| HanaAgent | 157/160（98.1%） | 83 | 30 分 56 秒 | 3,153,918 |
+
+Codex 的第五题在第二次尝试时中止，未列入总榜。主对话轮数按带有工具定义的模型请求统计，一轮可调用多个工具。总 token 包含辅助请求、缓存命中和推理用量。
+
+<details>
+<summary><strong>四题全对的六端对比 · Pi 用了 23 轮，DSH 27 轮，Fox Runtime 30 轮</strong></summary>
+
+在跨期 SQL 对账、乱序邮件回放、最优升级排程和跨时钟事故复盘中，六端均在首次交付时通过 **128/128** 项验收。前三题的程序还各通过了 64 个追加样本。
+
+| 智能体 | 主对话轮数 | 全部请求 | 累计耗时 | 总 token |
+| --- | ---: | ---: | ---: | ---: |
+| Pi | 23 | 23 | 7 分 02 秒 | 371,181 |
+| DSH | 27 | 31 | 11 分 02 秒 | 749,962 |
+| **Fox Runtime** | **30** | **30** | **8 分 41 秒** | **708,193** |
+| HanaAgent | 42 | 42 | 10 分 58 秒 | 1,159,804 |
+| Claude Code | 53 | 53 | 12 分 11 秒 | 1,726,088 |
+| Codex | 56 | 56 | 16 分 37 秒 | 1,129,908 |
+
+</details>
+
+2026-12-28 · Fox 通过 DriFox 无界面后端运行，使用内置工具和 Hook，未加载个人配置。各端保留自己的系统提示与工具。每个组合仅测一次，并发和网络会影响耗时。[逐题结果与测试方法](benchmarks/harness/LONG_RUNTIME.md) · [原始回执与交付文件](benchmarks/harness/long-deepseek-20261228.jsonl)
+
 ## 从源码运行
 
 准备 Git、[uv](https://docs.astral.sh/uv/) 和 Python 3.14 或更高版本。首次运行时，用仓库里的脚本下载匹配的 Servo 宿主。
@@ -118,7 +177,7 @@ uv run python main.py
 <details>
 <summary><strong>命令行、离屏自测与开发文档</strong></summary>
 
-插件引擎 [drifox-zero](drifox-zero/README.md) 可以独立运行。桌面界面位于 `plugins/qt_frontend/`，对话和会话由 `plugins/conversation_engine/` 提供。参见[插件架构与 Qt 热重载](docs/plugins/drifox-zero.md)。
+桌面界面位于 `plugins/qt_frontend/`，对话和会话由 `plugins/conversation_engine/` 提供。参见[插件架构与 Qt 热重载](docs/plugins/drifox-zero.md)。
 
 只运行对话和已启用的 IM 时，可用 `uv run --no-default-groups python cli.py serve`。Electron 主进程可以用标准输入输出接入，移动客户端可以通过受保护的本机 HTTP 接口接入。两者共用会话命令、状态和事件，详见[接入其它前端](docs/plugins/frontend.md)。
 

@@ -1,0 +1,70 @@
+<!doctype html><html lang="zh"><head><meta charset="utf-8"><style>
+*{box-sizing:border-box}body{margin:0;color:#eaf1f5;background:#16232e;font:14px/1.5 system-ui,sans-serif}
+main{height:100vh;display:flex;flex-direction:column;border:1px solid #6c8899;padding:18px 22px;gap:12px}
+header,footer{display:flex;align-items:center;gap:10px}header{color:#8fddc5;font-size:12px;font-weight:600;letter-spacing:1px}
+header span:last-child{margin-left:auto;color:#adc2d0;letter-spacing:0}h2{font-size:20px;line-height:1.35;margin:0}
+#body{background:#0d1924;border:1px solid #344d61;flex:1;min-height:0;overflow:auto;padding:12px;border-radius:8px;white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.55 ui-monospace,monospace}
+button,textarea{font:inherit;border:1px solid #506371;background:#1f303f;color:#f1f5f8;border-radius:7px;padding:8px 13px}
+button{cursor:pointer}button:focus,textarea:focus{outline:2px solid #88ddcb}
+#dfAllow{background:#96e5c4;color:#092625;border-color:transparent;font-weight:650}button:hover{border-color:white}
+textarea{width:100%;height:64px;resize:none}footer small{color:#abc1cf;margin-right:auto}
+.path{font-weight:600;color:#aadbe8;overflow-wrap:anywhere;margin-bottom:9px}
+.diff{white-space:pre-wrap;overflow-wrap:anywhere;margin:2px 0;padding:6px 10px}
+.add{color:#aff0c4;background:#12392f}.remove{color:#ffb6b8;background:#452334}
+details{margin-top:10px}summary{cursor:pointer;color:#a6c1d5}pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0}
+#body button{margin:5px;font:14px system-ui}
+</style></head>
+<body><main><header><span>◆　DriFox　·　会话确认</span><span id="origin"></span></header>
+<h2 id="heading"></h2><div id="body"></div>
+<textarea id="dfReason" placeholder="可填写拒绝原因" aria-label="回应"></textarea>
+<footer><small id="note">仅对这一次调用有效</small><button id="dfDeny" disabled>拒绝</button><button id="dfAllow" disabled>允许一次</button></footer></main>
+<div id="request" hidden><!--REQUEST--></div>
+<script src="qrc:///qtwebchannel/qwebchannel.js"></script><script>
+const el=id=>document.getElementById(id);
+const data=JSON.parse(el("request").textContent),ask=data.kind==="question_requested";
+el("origin").textContent=(data.active?"当前对话":"插件会话")+" · "+data.session;
+el("heading").textContent=ask?"需要你的回答":"允许调用 "+data.name+" 吗？";
+const body=el("body"),reply=el("dfReason"),ok=el("dfAllow"),no=el("dfDeny");
+if(ask){
+  ok.textContent="提交回答";no.textContent="跳过";reply.placeholder="输入你的回答";el("note").textContent="回答将发送给当前任务";
+  for(const q of [].concat(data.question)){
+    const row=document.createElement("div");
+    row.textContent=typeof q==="string"?q:(q.question||q.header||q.text||JSON.stringify(q));body.appendChild(row);
+    for(const choice of q.options||[]){
+      const button=document.createElement("button");
+      button.textContent=choice.label||choice.text||String(choice);
+      button.onclick=()=>{reply.value+=(reply.value?"\n":"")+button.textContent};
+      body.appendChild(button);
+    }
+  }
+}else{
+  const args=data.arguments;
+  function line(parent,tag,cls,value){
+    const elem=document.createElement(tag);elem.className=cls;elem.textContent=value;parent.appendChild(elem);return elem;
+  }
+  const edits=args.edits||[args],path=args.path||args.filePath||args.file_path;
+  if(path)line(body,"div","path",path);
+  if(["edit","multi_edit","multiedit"].includes(data.name)&&Array.isArray(edits)){
+    for(const entry of edits){
+      const old=entry?.oldString??entry?.old_string??entry?.oldText;
+      const next=entry?.newString??entry?.new_string??entry?.newText;
+      if(typeof old!=="string"||typeof next!=="string")continue;
+      line(body,"div","diff remove","− "+old.replace(/\n/g,"\n− "));
+      line(body,"div","diff add","+ "+next.replace(/\n/g,"\n+ "));
+    }
+  }
+  if(data.workdir)line(body,"div","", "工作目录  "+data.workdir);
+  const more=line(body,"details","","");more.open=!body.querySelector(".diff");
+  line(more,"summary","","完整参数");
+  line(more,"pre","",JSON.stringify(data.arguments,null,2));
+}
+new QWebChannel(qt.webChannelTransport,channel=>{
+  function submit(accept){
+    if(ask&&accept&&!reply.value.trim()){reply.focus();return}
+    ok.disabled=no.disabled=true;
+    channel.objects.approval.submit(ask?"answer":accept?"allow":"deny",ask?(accept?reply.value:""):(accept?"":reply.value));
+  }
+  no.disabled=ok.disabled=false;
+  ok.onclick=()=>submit(true);no.onclick=()=>submit(false);
+});
+</script></body></html>

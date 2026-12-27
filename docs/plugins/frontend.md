@@ -15,7 +15,7 @@ snap = active("state", session_id=sid)
 ```
 
 - `open` 只读当前会话。事件仅携带 `session_id`、`type`、`seq`，收到后合并刷新快照。显示 `messages` 和 `stream.text`，不要重发原请求。
-- `draft` 用 `expected` 对照旧文字后写入 `text`，冲突时保留两个版本。原窗口管理附件，快照只提供附件数。普通文本 `send` 保留原输入框内容和附件，检查返回的 `accepted`。授权交互交给原窗口处理。
+- `draft` 用 `expected` 对照旧文字后写入 `text`，冲突时保留两个版本。原窗口管理附件，快照只提供附件数。普通文本 `send` 保留原输入框内容和附件，检查返回的 `accepted`。普通前端将授权交互交给原窗口处理。[新版 Web 前端](desktop-studio.md#用-htmlcssjavascript-做整窗前端)可接入宿主的网页内确认页，沿用原窗口的审批策略。
 - `stop` 需要会话 ID 和该轮的 `request_id`。过期请求会返回 `accepted=False`。退出时取消订阅即可，无需停止生成或关闭原会话。切换活动会话后不再接受旧 ID 的操作。
 
 使用 `register_chat_frontend` 时，`attach=True` 配合 `session.active` 接续原会话。调用 `api.command("send", session_id=api.current, text=正文, with_attachments=True)` 会打开桌面选取框，待用户选好文件后再次核对当前会话。取消时返回 `accepted=False`，不挪用原输入框的附件。不要在视图初始化时触发选取。原会话等待用户答题、批准操作或切换了会话时，挂载层会把控制权交回桌面。需要自行检测的插件可查询 `active("attention", session_id=sid)`。

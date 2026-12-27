@@ -1624,7 +1624,11 @@ def register(registry) -> None:
     registry.register("stream.subscribe", _stream_subscribe, surface="ui", owner="qt_frontend")
     registry.register("stream.errors", _stream_errors, surface="ui", owner="qt_frontend")
     registry.register("window.focus_main", _window_focus_main, surface="ui", owner="qt_frontend")
-    from .active_session import active_session
+    from .active_session import active_session, session_approval
+    from .frontend_panels import panels
+
+    registry.register("ui.panels", panels, surface="ui", owner="qt_frontend")
+    registry.register("session.approval", session_approval, surface="ui", owner="qt_frontend")
 
     registry.register("session.active", active_session, surface="ui", owner="qt_frontend")
     registry.register("window.active", _window_active, surface="ui", owner="qt_frontend")

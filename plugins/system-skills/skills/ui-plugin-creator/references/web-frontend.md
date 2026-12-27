@@ -1,16 +1,30 @@
 # 独立 Web 聊天前端
 
-使用 plugin_workspace(action="create", ui="web-frontend", name="短名")。这是完整整窗聊天网页，Servo 在原窗口内直接渲染，由原生桥通过能力池接入真实会话。自动生成清单、ui/__init__.py 及 ui/connection.js，命令为插件短名去掉连字符。不要修改这些文件或复制宿主代码。仅明确要求接续原桌面对话时，在 capabilities 里增加 session.active。默认使用插件自己的隔离会话。
+使用 plugin_workspace(action="create", ui="web-frontend", name="短名")。这是完整整窗聊天网页，Servo 在原窗口内直接渲染，由原生桥通过能力池接入真实会话。自动生成清单、ui/__init__.py 、ui/connection.js 及 ui/rich.js，命令为插件短名去掉连字符。不要修改这些文件或复制宿主代码。仅明确要求接续原桌面对话时，在 capabilities 里增加 session.active。默认使用插件自己的隔离会话。
 
 只写 ui/index.html（完整 HTML，内联 CSS、JS，含 </body> 结束标签）和多方案时的 ui/designs.json。所有视觉控件自己设计，使用中文。Servo 适合 Flex、SVG、Canvas 2D，避免依赖外网资源和特殊浏览器接口。不要引入外部脚本、远程 iframe 或私有桥。宿主在 body 结束前自动装配连接，不需要写 Python、QWebChannel 或主动请求数据。
+
+## 自制完整桌面（按用户需求选用）
+
+在 .drifox-plugin/plugin.json 的 capabilities 数组保留原四项，按下列功能追加准确的能力名。不要给普通聊天多申请权限。JS 在 window.addEventListener("drifox-ready",async()=>{...}) 内调用 await drifox.call("操作名",参数对象)，失败用 try/catch 报错。表单/列表由你自己设计，只渲染实际返回数据，不写假数据。独立抽屉默认关闭，打开不遮住停止和退出。
+- 设置页追加 config.read 和 config.write。const rows=await drifox.call("settings.list") 返回数组 [{key,title,group,value,options,range,default,restart}]。例如 ui_compact_tool_area 是布尔项。用户点击保存时 await drifox.call("settings.set",{key:row.key,expected:row.value,value:新值})，再读列表确认。
+- 插件展示追加 plugin.entries，await drifox.call("plugin.entries.entries") 返回 [{kind,key,title,plugin_name,card_id,group,pinned}]，点击可调 plugin.entries.activate，参数 {kind,key}。另加 plugin.read 可用 plugins.list 读取全部已装插件 [{name,title,enabled,version,system,description}]。要把现有插件真的嵌入自制页面，追加 ui.panels，await drifox.call("panels.list") 返回 [{id,title,kind,plugin,group,key}]，调用 await drifox.mount(可见的DOM容器,行.id)，关闭时 await drifox.unmount(原容器)。也支持 settings:provider 等九个内置设置页。容器应可见且有宽高，关闭按钮放在它外面。
+- 历史会话选择追加 session.library，原有 state.sessions 和 data-session 按钮自动支持历史。需要搜索与置顶再加 session.history、session.history.write，操作 session.history.search_content 传 {query}，session.history.write.set_pinned 传 {session_id,pinned}。drifox.call("sessions") 刷新列表。模型项目数据 await drifox.call("options")。drifox.call("describe") 列可用操作。
+- 如需自绘审批，在 capabilities 增加 session.approval 并在 index.html 脚本顶层写 window.renderDecision = function(r){...}。r 为 null 关闭面板，否则展示 r.name、r.arguments（对象）、r.type、r.session_id。用户点击才调用 await drifox.respond(r,"allow") 或 await drifox.respond(r,"deny",原因)，若 r.type==="question_requested" 展示 r.questions 或 r.question 并用 await drifox.respond(r,"answer",回答)。用 textContent 放外部数据。不要自动批准。未接入则默认原位确认。
+- 选用 team.read 后 drifox.call("teams") 返回团队。window 监听 drifox-event 可看事件标识，实际聊天以 renderChat 为准。
 
 ## HTML 接口
 
 - 需要一个 textarea#frontInput，四个 button，分别为 #frontNew、#frontSend、#frontStop、#frontExit。保持可见并能点击。会话列表用任意带 data-session 属性的按钮，属性值为会话 id。
 - 上述按钮、切换会话、草稿、发送、停止、Enter 发送与 Shift+Enter 换行已接好，不要自己重复绑定。不能重建输入框，不要改输入值。自创功能可自由加 JS、Canvas 等。
 - 必须定义 window.renderChat = function(state){...}。初次、切换、收发和流式更新自动触发。state 包含 id、sessions（每项有 id 和 title）、messages（每项有 role 和 text，已合并生成中的正文）、running、design（当前方案字典）、designName。对话、标题统一使用 textContent，不能直接拼进 innerHTML。自绘动画只初始化一次，状态刷新不能重置动画和自定义交互。
-- 每条消息的正文元素绑定 data-role="user" 或 data-role="assistant"，一条消息一个元素。文字可读、可选择、白空格和换行正常，消息区可以滚动。用 flex:1 和 min-height:0，避免固定高度，宽屏 1320×870 和窄屏 1080×755 都要完整显示首轮问题和长回答。
+- state.tools 按发起顺序列出工具步骤。turn 是从 0 开始的用户提问序号，name 为工具名，arguments 和 result 是预览，status 分为 pending、returned、error、denied。桥接会在提问后加工具专属卡片，展示文件、编辑差异、命令、搜索和待办。要自定义时实现 window.renderTools(state)，使用 textContent 渲染，不能将工具内容直接当 HTML 执行。工具执行、审批仍由客户端负责。
+- 每条消息的正文元素绑定 data-role="user" 或 data-role="assistant"，一条消息一个元素，只放在正文上，不要同时标记外层容器。文字可读、可选择、白空格和换行正常，消息区可以滚动。整个 Flex 链上的可伸缩父节点都设 min-height:0 和 min-width:0。会话栏和聊天区横向并排时，容器用 flex-direction:row。输入区用 flex-shrink:0，长回复必须在消息区内部滚动，不能把停止按钮推到窗口外。避免固定高度，宽屏 1320×870 和窄屏 1080×755 都要完整显示首轮问题和长回答。
 - 建议在 ui/designs.json 写两种布局参数，如 {"north":{"dock":"top"},"south":{"dock":"left"}}，用 state.design 和 state.designName 切换视觉布局。不要写 active-design.json。
+
+## 富文本和交互
+
+保持 data-role 元素可伸缩，内容会在 renderChat 之后自动排版。助手回复内置 Markdown、表格、可复制的语法高亮代码块、公式、任务清单、脚注。不要再加载其他解析器。预留可滚动的正文区域，保证长回答、展开工具卡时输入区仍可见。审批和提问默认在网页上原位展示。自绘方式见上文。
 
 ## 自主验证
 

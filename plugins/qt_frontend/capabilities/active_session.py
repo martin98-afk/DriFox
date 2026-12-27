@@ -25,7 +25,7 @@ def active_session(host, ctx):
         if backend.selected_session_id != sid:
             raise PermissionError("正在切换会话")
         if action == "attention":
-            return bool(getattr(win, "_pending_permission_id", None) or getattr(win, "_pending_question_key", None))
+            return bool(getattr(win, "_pending_permission_id", None) or getattr(win, "_question_tool_call_id", None))
         if action in ("state", "open"):
             return dict(
                 backend.active_view(sid),
@@ -92,5 +92,68 @@ def active_session(host, ctx):
         token = getattr(win, "_reply_token", None)
         win._on_send_clicked(user_text=text, preserve_input=True, attachment_paths=paths)
         return {"accepted": win._current_session_id == sid and getattr(win, "_reply_token", None) is not token}
+
+    return invoke
+
+
+def manual_request(owner, sid):
+    if not owner or not (
+        getattr(owner, "_manual_permission_id", None) or getattr(owner, "_question_tool_call_id", None)
+    ):
+        return None
+    snap = owner.backend.session_snapshot(sid)
+    pending = snap.get("pending") or {}
+    rid = snap.get("request_id")
+    cid = pending.get("call_id")
+    kind = pending.get("type")
+    if not rid or not cid:
+        return None
+    if kind == "permission_requested":
+        if (
+            getattr(owner, "_manual_permission_id", None) != cid
+            or getattr(owner, "_pending_permission_id", None) != cid
+        ):
+            return None
+        tool = getattr(owner, "_pending_permission_tool", None) or {}
+        pending = dict(
+            pending, workdir=tool.get("workdir", ""), arguments=tool.get("arguments", pending.get("arguments", {}))
+        )
+    elif kind != "question_requested" or getattr(owner, "_question_tool_call_id", None) != cid:
+        return None
+    return dict(pending, session_id=sid, request_id=rid)
+
+
+def session_approval(host, ctx):
+    from .ui_core import _window_active
+
+    resolve = _window_active(host)
+
+    def invoke(action, *, session_id, request_id="", call_id="", decision="", text=""):
+        app = QApplication.instance()
+        if app is None or app.thread() is not QThread.currentThread():
+            raise RuntimeError("审批只在 Qt 主线程使用")
+        owner = resolve()
+        if (
+            not session_id
+            or owner is None
+            or getattr(owner, "_is_destroyed", False)
+            or owner._current_session_id != session_id
+            or owner.backend.selected_session_id != session_id
+        ):
+            raise PermissionError("活动会话已切换")
+        pending = manual_request(owner, session_id)
+        if action == "pending":
+            return pending
+        if action != "respond" or not isinstance(text, str):
+            raise ValueError("无效的审批响应")
+        if not pending or pending["call_id"] != call_id or pending["request_id"] != request_id:
+            return {"accepted": False}
+        if pending["type"] == "permission_requested" and decision in ("allow", "deny"):
+            owner._on_permission_decided(decision, "", text if decision == "deny" else "")
+        elif pending["type"] == "question_requested" and decision == "answer":
+            return {"accepted": bool(owner.question_control_answer(text, session_id))}
+        else:
+            raise ValueError("决定与请求不匹配")
+        return {"accepted": True}
 
     return invoke

@@ -93,7 +93,7 @@ def _create(dest: Path, keys: list[str], title: str, position: str, ui: str) -> 
                 "session.events",
             ]
             assets = PACKAGE.parent / "ui-plugin-creator/assets/web_frontend"
-            for filename in ("__init__.py", "connection.js"):
+            for filename in ("__init__.py", "connection.js", "rich.js"):
                 (root / "ui" / filename).write_bytes((assets / filename).read_bytes())
         path = root / ".drifox-plugin/plugin.json"
         path.parent.mkdir(exist_ok=True)
@@ -101,7 +101,7 @@ def _create(dest: Path, keys: list[str], title: str, position: str, ui: str) -> 
         root.rename(dest)
 
 
-def _check(dest: Path, ui: str) -> list[str]:
+def _check(dest: Path, ui: str, *, web=False) -> list[str]:
     total = 0
     for p in dest.rglob("*"):
         if p.is_symlink() or p.is_junction() or not (p.is_dir() or p.is_file()):
@@ -123,8 +123,10 @@ def _check(dest: Path, ui: str) -> list[str]:
     if ui == "frontend":
         if "ui" not in keys:
             raise ValueError("独立前端需要 ui 组件")
-        if (dest / "ui/connection.js").is_file() and not (dest / "ui/index.html").is_file():
-            raise ValueError("Web 前端需要 ui/index.html")
+        if web:
+            for filename in ("index.html", "connection.js"):
+                if not (dest / "ui" / filename).is_file():
+                    raise ValueError(f"Web 前端需要 ui/{filename}")
         required = {"service.desktop-studio:layout", "session.command", "session.state", "session.events"}
         missing = required.difference(manifest["capabilities"])
         if missing:
@@ -249,7 +251,8 @@ def workspace(
                 return f"已创建空白前端 {dest}，按 guide 从零做多套设计，用 compare(name={name},ui=frontend) 运行、观察和修复，再 choose 选优。单案可用 trial。"
             return f"已创建 {dest}。按照 ui={ui} 的 guide 声明所需能力并实现 ui/__init__.py，再用 check 检查，保留 ui={ui} 参数。"
         return f"已创建 {dest}，请实现以下入口后用 check 检查。\n" + "\n".join(_PATHS[k] for k in keys)
-    if ui == "web-frontend":
+    web = ui == "web-frontend"
+    if web:
         ui = "frontend"
     multi = dest / "ui/designs.json"
     if ui == "native" and action in ("compare", "review", "choose", "trial", "restore"):
@@ -271,14 +274,16 @@ def workspace(
             return review["review"](dest, report, winner)
         if action == "choose":
             return review["choose"](dest, round_id, winner, reason, report)
-        return review["compare"](dest, PACKAGE.parents[3], _check, steps, report)
+        return review["compare"](
+            dest, PACKAGE.parents[3], lambda root, kind: _check(root, kind, web=web), steps, report
+        )
     if action == "restore":
         if ui != "frontend":
             raise ValueError("restore 只恢复独立前端草稿")
         return runpy.run_path(str(PACKAGE / "scripts/frontend_trial.py"))["restore"](dest)
     if action in {"check", "trial"}:
         try:
-            keys = _check(dest, ui)
+            keys = _check(dest, ui, web=web)
         except SyntaxError as exc:
             raise ValueError(f"{exc.filename} 第 {exc.lineno} 行 {exc.msg}") from exc
         if action == "trial":

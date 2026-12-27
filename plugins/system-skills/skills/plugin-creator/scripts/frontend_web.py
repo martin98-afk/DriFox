@@ -54,7 +54,11 @@ def _click(host, screen, key, pts=()):
     )
     _check(hit, f"缺少可点击的 #{key}，请检查 ID、显隐和 disabled")
     a, b, ok, w, h, width, height, actual = hit
-    _check(ok, f"#{key} 被遮住或在可视区外，实际命中 {actual}")
+    _check(
+        0 <= a < w and 0 <= b < h,
+        f"#{key} 的点击点 ({a:.0f},{b:.0f}) 在 {w}×{h} 窗口外。检查消息区祖先的 min-height:0，避免新消息挤走输入栏",
+    )
+    _check(ok, f"#{key} 被遮住，实际命中 {actual}，请检查覆盖层的 pointer-events")
 
     def local(s, t):
         return QPoint(round(s * screen.width() / w), round(t * screen.height() / h))
@@ -200,6 +204,7 @@ def drive(host, view, screen, case, base, result, active, sid):
         )
         steps.append("same_session")
     if marker := case.get("interrupt"):
+        yield from _wait(screen, "document.documentElement.dataset.frontBusy!=='1'", "上一轮还未结束")
         yield from _type(screen, "frontInput", marker)
         yield from _click(host, screen, "frontSend")
         for _ in range(60):
