@@ -1149,7 +1149,8 @@
             "components": {
                 "commands": true,
                 "tools": true,
-                "ui": true
+                "ui": true,
+                "services": true
             },
             "display_name": {
                 "zh": "子代理"
