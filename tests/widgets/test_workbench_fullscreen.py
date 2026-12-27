@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pytest
-from PyQt5.QtCore import pyqtSignal
+from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QWidget
 
 from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
@@ -74,6 +74,82 @@ def test_fullscreen_toggle(tm_window, add_chat, qtbot):
     assert not tm_window.is_workbench_fullscreen()
 
 
+def test_fullscreen_chat_tab_tracks_view_and_returns_to_chat(tm_window, add_chat, qtbot):
+    chat = add_chat("A")
+    chat.setWindowTitle("整理发布记录")
+    chat._ai_state = "thinking"
+    tm_window.set_workbench_visible(True, animate=False)
+    panel = tm_window.workbench_panel
+    tab = panel._chat_tab
+    assert tab.isHidden()
+    tm_window.set_workbench_fullscreen(True)
+    qtbot.waitUntil(tab.isVisible)
+    assert tab._label.text() == "整理发布记录"
+    assert "思考中" in tab.toolTip()
+    assert tab.geometry().right() < panel._tab_scroll.x()
+    assert tab not in panel._tab_buttons
+
+    icons = []
+    for state in ("thinking", "streaming", "question", "error", "queued", "idle"):
+        chat._ai_state = state
+        chat.ai_state_changed.emit(state)
+        image = tab._icon_label.pixmap().toImage()
+        assert not image.isNull() and image not in icons
+        icons.append(image)
+
+    title = "更新后的会话标题" * 10
+    chat.setWindowTitle(title)
+    assert title in tab.toolTip()
+    for i in range(12):
+        panel.open_card_tab(f"card-{i}", f"工作台页面 {i}", QWidget(), activate=True)
+    qtbot.waitUntil(lambda: panel._tab_scroll.horizontalScrollBar().value() > 0)
+    assert tab.isVisible() and tab.geometry().right() < panel._tab_scroll.x()
+    host = panel._tab_bar_host
+    assert panel._more_tabs_button.geometry().right() < host.width() - host.layout().contentsMargins().right()
+    scroll = panel._tab_scroll.horizontalScrollBar()
+    scroll.setValue(0)
+    chat._ai_state = "streaming"
+    chat.ai_state_changed.emit(chat._ai_state)
+    assert scroll.value() == 0
+    qtbot.mouseClick(tab, Qt.LeftButton)
+    assert not tm_window.is_workbench_fullscreen() and tab.isHidden()
+    assert tm_window._splitter.sizes()[1] > 1
+    assert panel.current_tab_id() == "card-11"
+
+
+@pytest.mark.parametrize("animate", [True, False])
+def test_fullscreen_keeps_chat_closed_on_sidebar_toggle(tm_window, add_chat, qtbot, monkeypatch, animate):
+    from plugins.qt_frontend.widgets.tab_manager_window import Animations
+
+    monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: True))
+    add_chat("A")
+    tm_window.set_workbench_visible(True, animate=False)
+    qtbot.waitUntil(lambda: tm_window._splitter.sizes()[2] > 0)
+    tm_window.resize(1500, 800)
+    tm_window._on_sidebar_toggled(False, animate=False)
+    tm_window.set_workbench_fullscreen(True)
+    splitter = tm_window._splitter
+    left, _, wb = splitter.sizes()
+    assert left > 100
+    for collapsed in (True, False):
+        tm_window._on_sidebar_toggled(collapsed, animate=animate)
+        if animate:
+            anim = tm_window._sidebar_anim
+            anim.setCurrentTime(anim.duration() // 2)
+            assert splitter.sizes()[1] <= 1, splitter.sizes()
+            anim.setCurrentTime(anim.duration())
+        sizes = splitter.sizes()
+        assert tm_window.is_workbench_fullscreen()
+        assert sizes[1] <= 1, sizes
+        if collapsed:
+            assert sizes[0] < left and sizes[2] > wb, sizes
+        else:
+            assert sizes[0] == left and sizes[2] == wb, sizes
+
+    tm_window.set_workbench_fullscreen(False)
+    assert splitter.sizes()[1] > 1
+
+
 def test_fullscreen_resets_on_hide(tm_window, add_chat, qtbot):
     add_chat("A")
     tm_window.set_workbench_visible(True, animate=False)
@@ -84,6 +160,7 @@ def test_fullscreen_resets_on_hide(tm_window, add_chat, qtbot):
     assert not tm_window.is_workbench_fullscreen()
     assert tm_window._workbench_frame.maximumWidth() == 834
     tm_window.set_workbench_visible(True, animate=False)
+    assert tm_window.workbench_panel._chat_tab.isHidden()
 
 
 def test_fullscreen_survives_tab_switch(tm_window, add_chat, qtbot):
@@ -100,12 +177,25 @@ def test_fullscreen_survives_tab_switch(tm_window, add_chat, qtbot):
     tm_window.set_workbench_fullscreen(True)
     assert tm_window._splitter.sizes()[1] <= 1
 
+    from plugins.conversation_engine.core.conversation.activity import ActivityRow, ActivityState
+
+    tab = tm_window.workbench_panel._chat_tab
+    assert "新对话" in tab.toolTip()
+    row = ActivityRow(session_id="B", state=ActivityState.WAITING_ANSWER)
+    tm_window._on_activity_changed_ui("B", row)
+    assert "空闲" in tab.toolTip()
     current.session_id = "B"
     tm_window._apply_active_window_switch(chat, -1)
     qtbot.wait(50)
+    assert "待确认" in tab.toolTip()
+    tm_window._on_activity_changed_ui("B", None)
+    assert "空闲" in tab.toolTip()
+    chat.setWindowTitle("另一条会话")
     current.session_id = "A"
+    chat.setWindowTitle("回到会话 A")
     tm_window._apply_active_window_switch(chat, -1)
     qtbot.wait(50)
+    assert "回到会话 A" in tab.toolTip()
     sizes = tm_window._splitter.sizes()
     assert tm_window.is_workbench_fullscreen(), "切会话不应退出撑满"
     assert sizes[1] <= 1, f"切会话后应保持撑满，实际 {sizes}"

@@ -53,6 +53,10 @@ class ActivityStrip:
     def session_at(self, index: int) -> str:
         return self._ids[index] if 0 <= index < len(self._ids) else ""
 
+    def state_for(self, session_id: str) -> str:
+        row = self._rows.get(session_id)
+        return row.state if row is not None else ""
+
     def is_unread(self, session_id: str) -> bool:
         return session_id in self._unread
 

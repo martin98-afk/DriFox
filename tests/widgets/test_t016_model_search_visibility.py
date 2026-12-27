@@ -50,15 +50,43 @@ def test_reveal_uses_final_height_once(popup, qtbot, count):
     adjustments = []
     popup._full_anim.valueChanged.connect(adjustments.append)
     heights = []
-    popup._reveal.valueChanged.connect(lambda _: heights.append(card._view.height()))
+    frames = []
+    footer = []
+
+    def capture_reveal(progress):
+        heights.append(card._view.height())
+        if not popup.is_closing and progress > 0:
+            clip = popup.surface.mask().boundingRect()
+            # 起步只露出底部几像素；在整个底栏首次可见时检查内容。
+            frames.append((clip.top(), popup.geometry()))
+            if not footer and popup.height() - clip.top() >= 40:
+                footer.append(popup.grab().toImage())
+
+    popup._reveal.valueChanged.connect(capture_reveal)
     reports = []
     card.heightChanged.connect(reports.append)
 
     def open_once():
         heights.clear()
         reports.clear()
+        frames.clear()
+        footer.clear()
         popup.show_at()
         qtbot.waitUntil(lambda: popup._reveal_progress == 1)
+        first = footer[0]
+        scale = first.devicePixelRatioF()
+        colors = {
+            first.pixel(x, y)
+            for y in range(max(0, first.height() - round(32 * scale)), first.height() - round(4 * scale), 2)
+            for x in range(round(16 * scale), first.width() - round(16 * scale), 3)
+        }
+        assert len(colors) > 8
+        # 整个原生窗口都不能移动或缩放，分数缩放下 y 和高度分别取整会抖动。
+        assert all(rect == popup.geometry() for _, rect in frames)
+        assert popup.surface.mask().isEmpty()
+        assert first.pixelColor(first.width() // 2, 0).alpha() == 0
+        tops = [top for top, _ in frames]
+        assert tops[0] > tops[-1] and tops == sorted(tops, reverse=True)
         assert reports == [popup._content_height]
         assert set(heights) == {card._view.height()}
         assert not adjustments
@@ -88,13 +116,86 @@ def test_dismiss_while_waiting_and_timeout(popup, monkeypatch, qtbot):
     # 用不回报高度的内容模拟页面启动失败。
     monkeypatch.setattr(picker.ModelSelectorCardContent, "showEvent", lambda self, event: None)
     popup.show_at()
-    assert popup._open_timer.isActive() and popup.height() == 1
+    assert popup._open_timer.isActive()
+    assert popup.grab().toImage().pixelColor(popup.width() // 2, popup.height() - 1).alpha() == 0
     popup.dismiss()
     assert not popup.isVisible() and not popup._open_timer.isActive()
     popup.show_at()
     popup._open_timer.start(1)
     qtbot.waitUntil(lambda: popup._reveal_progress == 1)
     assert popup.height() == popup.surface.height()
+
+
+@pytest.mark.parametrize("closing", [False, True])
+def test_live_popup_releases_history_clicks_and_reopens(popup, monkeypatch, qtbot, closing):
+    import ast
+
+    from PyQt5.QtWidgets import QPushButton
+    from drifox_zero.loaders.live_source import Change, ReloadTransaction
+    from plugins.qt_frontend import live_ui
+
+    history = QPushButton("历史会话")
+    qtbot.addWidget(history)
+    history.move(700, 100)
+    history.show()
+    monkeypatch.setattr(picker.ModelSelectorCardContent, "showEvent", lambda self, event: None)
+    popup.show_at()
+    popup._open_timer.stop()
+    popup._frame_timer.deleteLater()
+    del popup._frame_timer, popup._frame_clock
+    popup._dismissing = closing
+    assert popup.isVisible() and popup._reveal_progress == 0
+    node = ast.parse("def migrate_live(self, *, changes, undo): return True").body[0]
+    change = Change(picker, type(popup), "migrate_live", None, node)
+    with ReloadTransaction() as undo:
+        live_ui.refresh([change], undo)
+        undo.commit()
+    assert not popup.isVisible() and not popup.is_closing
+    with qtbot.waitSignal(history.clicked, timeout=500):
+        qtbot.mouseClick(history, picker.Qt.LeftButton)
+    timer = popup._frame_timer
+    popup.show_at()
+    popup._start_reveal()
+    qtbot.waitUntil(lambda: popup._reveal_progress == 1)
+    with ReloadTransaction() as undo:
+        live_ui.refresh([change], undo)
+        undo.commit()
+    assert popup.isVisible() and popup._frame_timer is timer
+    popup.dismiss()
+    qtbot.waitUntil(lambda: not popup.isVisible())
+
+
+@pytest.mark.parametrize("closing", [False, True])
+def test_failed_animation_does_not_block_application(popup, monkeypatch, qtbot, closing):
+    from PyQt5.QtWidgets import QPushButton
+
+    def fail(target):
+        raise RuntimeError("reveal failed")
+
+    button = QPushButton("其他窗口")
+    qtbot.addWidget(button)
+    button.show()
+    monkeypatch.setattr(picker.ModelSelectorCardContent, "showEvent", lambda self, event: None)
+    popup.show_at()
+    monkeypatch.setattr(popup, "_animate_reveal", fail)
+    with pytest.raises(RuntimeError, match="reveal failed"):
+        popup.dismiss() if closing else popup._start_reveal()
+    assert not popup.isVisible() and not popup.is_closing
+    with qtbot.waitSignal(button.clicked, timeout=500):
+        qtbot.mouseClick(button, picker.Qt.LeftButton)
+
+
+def test_reveal_starts_without_large_jump(popup, monkeypatch):
+    monkeypatch.setattr(picker.ModelSelectorCardContent, 'showEvent', lambda self, event: None)
+    popup.show_at()
+    popup._start_reveal()
+    # 按 60Hz 第一拍取样，不依赖 CI 调度快慢。
+    popup._reveal.setCurrentTime(17)
+    assert 0 < popup._reveal_progress < 0.05
+    popup.dismiss()
+    popup.show_at()
+    popup._reveal.setCurrentTime(popup._reveal.duration())
+    assert popup._reveal_progress == 1 and not popup.is_closing
 
 
 @pytest.fixture

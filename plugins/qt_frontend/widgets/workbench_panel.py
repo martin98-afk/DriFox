@@ -62,6 +62,7 @@ from ..utils import project_changed
 from ..utils.design_tokens import Animations, Colors, font_size_css, qcolor_from_token
 from ..utils.motion import retarget
 from ..utils.appearance import get_font_family_css
+from ..utils.app_icon import AppIcon
 from loguru import logger
 from .choice_list import ChoiceList
 from .custom_title_bar import CustomTabButton, TabIndicatorController
@@ -415,6 +416,8 @@ class WorkbenchPanel(QWidget):
         # 顶 5：28px 页签落在 38px 标题行内，与右上悬浮按钮（y=5..33）同排同中线
         tab_bar.setContentsMargins(10, 5, 8, 0)
         tab_bar.setSpacing(4)
+
+        self._install_chat_tab()
 
         self._tab_scroll = _TabScrollArea(self._tab_bar_host)
         self._tab_scroll.setObjectName("workbenchTabScroll")
@@ -1827,6 +1830,67 @@ class WorkbenchPanel(QWidget):
             tabs, self.current_tab(), lambda tab_id: self.set_current_tab_by_id(tab_id, user=True)
         )
 
+    def _install_chat_tab(self) -> None:
+        # 固定在滚动区外，不参与排序、关闭和页签记忆。
+        self._chat_title = None
+        self._chat_state = "idle"
+        self._chat_tab = CustomTabButton(
+            "return-to-chat", "", self._tab_bar_host,
+            icon_provider=self._chat_icon, max_width=TAB_MAX_WIDTH,
+        )
+        self._chat_tab.hide()
+        self._tab_bar_host.layout().insertWidget(0, self._chat_tab)
+
+    def refresh_live(self, *, undo) -> None:
+        if not hasattr(self, "_chat_tab"):
+            self._install_chat_tab()
+            undo.callback(self._remove_chat_tab)
+            host = self.window()
+            if getattr(host, "workbench_panel", None) is self:
+                host._wire_workbench_chat_tab(undo)
+        self.refresh_style()
+
+    def _remove_chat_tab(self) -> None:
+        tab = self._chat_tab
+        tab.hide()
+        self._tab_bar_host.layout().removeWidget(tab)
+        tab.deleteLater()
+        del self._chat_tab, self._chat_state, self._chat_title
+
+    def _chat_presentation(self):
+        return {
+            "queued": ("排队中", AppIcon.PAUSE, Colors.TEXT_SECONDARY),
+            "thinking": ("思考中", AppIcon.ROBOT, Colors.INFO),
+            "streaming": ("生成中", AppIcon.EDIT, Colors.INFO),
+            "question": ("待确认", AppIcon.FEEDBACK, Colors.WARNING),
+            "error": ("出错", AppIcon.WARNING, Colors.ERROR),
+        }.get(self._chat_state, ("空闲", AppIcon.CHAT, Colors.TEXT_SECONDARY))
+
+    def _chat_icon(self) -> QIcon:
+        _, icon, color = self._chat_presentation()
+        return icon.icon(color=qcolor_from_token(color))
+
+    def set_chat_tab(self, title: Optional[str], state: str = "idle") -> None:
+        """全屏时显示当前会话；传 None 撤下入口。"""
+        tab = self._chat_tab
+        if title is not None:
+            title = title.strip() or "新对话"
+        title_changed = title != self._chat_title
+        if not title_changed and (title is None or state == self._chat_state):
+            return
+        self._chat_title = title
+        if title is not None:
+            if state != self._chat_state:
+                self._chat_state = state
+                tab._refresh_icon()
+            tab.set_text(title)
+            status = self._chat_presentation()[0]
+            tab.setToolTip(f"{title} · {status}\n点击退出全屏，返回对话")
+            tab.setAccessibleName(f"返回对话：{title}，{status}")
+        if title_changed:
+            tab.setVisible(title is not None)
+            self._sync_tab_scroll()
+
     def set_header_right_inset(self, px: int) -> None:
         """tab 栏右侧留白：与右上窗口按钮同排时避开悬浮在其上方的按钮组。"""
         bar = self._tab_bar_host.layout()
@@ -1857,12 +1921,17 @@ class WorkbenchPanel(QWidget):
         hint = self._tab_bar_layout.sizeHint()
         self._tab_host.resize(max(0, hint.width()), self._tab_host.height())
         has_tabs = bool(self._tab_ids)
-        self._tab_bar_host.setVisible(has_tabs)
+        self._tab_bar_host.setVisible(has_tabs or not self._chat_tab.isHidden())
 
         bar = self._tab_bar_host.layout()
         margins = bar.contentsMargins()
         spacing = bar.spacing()
         avail = max(0, self._tab_bar_host.width() - margins.left() - margins.right())
+        if not self._chat_tab.isHidden():
+            # 窄窗也给内容页签和右侧操作留空间，长标题由 CustomTabButton 省略。
+            width = min(self._chat_tab.sizeHint().width(), TAB_MAX_WIDTH, max(40, avail // 2))
+            self._chat_tab.setFixedWidth(width)
+            avail -= width + spacing
         plus_visible = not self._new_tab_button.isHidden()
         after_w = self._new_tab_button.width() if plus_visible else 0
         content_w = self._tab_host.width()
@@ -2299,7 +2368,7 @@ class WorkbenchPanel(QWidget):
             f" QScrollBar::handle:vertical {{ background: {Colors.BORDER}; border-radius: 3px; min-height: 22px; }}"
             " QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
         )
-        from ..utils.app_icon import AppIcon
+        self._chat_tab.refresh_style()
         self._more_tabs_button.setIcon(AppIcon.MORE.icon(color=qcolor_from_token(Colors.TEXT_SECONDARY)))
         self._more_tabs_button.setIconSize(QSize(14, 14))
         self._new_tab_button.setIcon(AppIcon.ADD.icon(color=qcolor_from_token(Colors.TEXT_SECONDARY)))
