@@ -255,6 +255,12 @@ class ToolExecutor:
         清理当前窗口的 BuiltinTools（释放 MCP 引用计数），
         其他窗口不受影响。
         """
+        # 子任务与本执行环境共用工具，在释放工作目录和会话资源前先取消。
+        for close in tuple(self.__dict__.pop("_child_cleanup", ())):
+            try:
+                close()
+            except Exception:
+                logger.exception("[ToolExecutor] 关闭子任务失败")
         # 清理文件操作记录器
         self._file_recorder = None
 

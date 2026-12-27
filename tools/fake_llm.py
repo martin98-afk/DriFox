@@ -59,7 +59,7 @@ def _split_chunks(text: str, chunks: int) -> list[str]:
     n = max(1, chunks)
     size = max(1, len(text) // n)
     out = [text[i:i + size] for i in range(0, len(text), size)]
-    return out[:n] if len(out) >= n else out
+    return out[:n - 1] + ["".join(out[n - 1:])] if len(out) >= n else out
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -157,7 +157,7 @@ class _Handler(BaseHTTPRequestHandler):
                 _send({"tool_calls": [tool]})
                 _send({}, "tool_calls")
             else:
-                for piece in _split_chunks(text, self.chunks):
+                for piece in _split_chunks(getattr(self, "reply", text), self.chunks):
                     time.sleep(max(0.0, self.interval))
                     _send({"content": piece})
                 _send({}, "stop")

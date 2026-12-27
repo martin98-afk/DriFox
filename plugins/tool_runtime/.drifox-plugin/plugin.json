@@ -47,7 +47,8 @@
     "service.foundation:tokens",
     "service.integrations:oauth",
     "service.integrations:provider",
-    "service.integrations:sync"
+    "service.integrations:sync",
+    "service.system-subagent:runtime"
   ],
   "system_services": {
     "sdk": {

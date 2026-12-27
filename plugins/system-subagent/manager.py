@@ -379,6 +379,7 @@ class SubAgentManager:
     def __init__(self, agent_manager, tool_executor, get_llm_config: Callable):
         super().__init__()
         self._dispatch_requested.connect(self._run_dispatch, mode="queued")
+        self._parent_session = None
         self._agent_manager = agent_manager
         self._tool_executor = tool_executor
         self._get_llm_config = get_llm_config
@@ -442,6 +443,8 @@ class SubAgentManager:
     def _session_workdir(self, session_id: str) -> str:
         """按会话解析工作目录：派发在主线程执行，不能读前台共享 executor 的当前目录。"""
         sid = str(session_id or "")
+        if self._parent_session is not None:
+            return self._parent_session.get_session_workdir(sid)
         backend = getattr(self._tool_executor, "_backend", None) if self._tool_executor else None
         getter = getattr(backend, "get_session_workdir", None)
         if sid and callable(getter):
@@ -1102,6 +1105,11 @@ class SubAgentManager:
         """
         # 在任务创建时即锁定 session_id，不依赖后续的全局状态
         task_session_id = session_id or self._default_session_id()
+        parent = self._parent_session
+        if parent and (not task_session_id or not parent.owns(task_session_id)):
+            if on_error:
+                on_error("父会话不可用")
+            return False
 
         # 验证 agent 是否存在且是有效的子智能体类型
         agent = self._agent_manager.get_agent(agent_name)
@@ -1167,7 +1175,7 @@ class SubAgentManager:
                     if not llm_config:
                         raise ValueError(f"找不到模型配置 {selected}")
                 else:
-                    llm_config = self._get_llm_config()
+                    llm_config = self._get_llm_config(task_session_id) if parent else self._get_llm_config()
             else:
                 model_ref = model  # 续聊由调用方传入已经确认的完整模型引用
             if not llm_config:
@@ -1180,9 +1188,10 @@ class SubAgentManager:
 
             # 如果启用共享上下文，将获取完整的上下文信息
             full_context = parent_context
-            if share_context and self._get_history_messages:
+            history = partial(parent.history, task_session_id) if parent else self._get_history_messages
+            if share_context and history:
                 try:
-                    history_messages = self._get_history_messages() or []
+                    history_messages = history() or []
                     if history_messages:
                         # 格式化历史消息
                         history_lines = []
@@ -1208,7 +1217,10 @@ class SubAgentManager:
             # 轮数上限：agent.steps 显式声明优先（None=激活策略兜底，默认 subagent 策略 30）
             max_iterations = agent.steps
 
-            executor = subagent_executor_registry.create_executor(
+            spawn = subagent_executor_registry.create_executor
+            if parent:
+                spawn = partial(parent.spawn, spawn)
+            executor = spawn(
                 SubAgentExecutor,
                 getattr(agent, "executor", None),
                 task_id=task_id,
@@ -1239,8 +1251,8 @@ class SubAgentManager:
                 )
 
             # 【新增】设置历史消息获取回调
-            if self._get_history_messages:
-                executor.set_history_getter(self._get_history_messages)
+            if history:
+                executor.set_history_getter(history)
 
             if executor_ref is not None:
                 executor_ref["executor"] = executor
@@ -1331,8 +1343,11 @@ class SubAgentManager:
         精确定位弹窗归属。
         """
         executor = self._running_tasks.get(task_id)
-        window_id = ""
-        if executor is not None and executor.tool_executor is not None:
+        if not self.permission_requested.has_listeners():
+            self.respond_permission(task_id, False)
+            return
+        window_id = self._parent_session.scope_id if self._parent_session else ""
+        if not window_id and executor is not None and executor.tool_executor is not None:
             backend = getattr(executor.tool_executor, "_backend", None)
             if backend is not None:
                 window_id = getattr(backend, "_window_id", "") or ""
@@ -2169,14 +2184,14 @@ class SubAgentManager:
         return ToolResult(True, content={"tasks": tasks_info})
 
 
-def create_manager(backend: Any, caps: Any = None) -> SubAgentManager:
+def create_manager(backend: Any, caps: Any = None, *, parent=None) -> SubAgentManager:
     """宿主工厂入口：窗口宿主 ``SubAgentHost`` 调用本函数建实例。
 
     依赖全部取自宿主公开面：``agent_manager`` / ``tool_executor``（backend 属性）
     与能力池（模型解析）。子智能体默认模型的解析属业务，留在本插件内。
     """
 
-    def _get_llm_config() -> Dict:
+    def _get_llm_config(sid="") -> Dict:
         saved = ""
         if caps is not None and "plugin.config.read" in caps:
             try:
@@ -2192,6 +2207,8 @@ def create_manager(backend: Any, caps: Any = None) -> SubAgentManager:
                     resolved = None
                 if resolved:
                     return resolved
+            if parent and sid:
+                return parent.config(sid)
             if "model.config" in caps:
                 try:
                     current = caps["model.config"]()
@@ -2228,5 +2245,6 @@ def create_manager(backend: Any, caps: Any = None) -> SubAgentManager:
                     pass
         return bool(getattr(getattr(backend, "chat_engine", None), "is_streaming", False))
 
-    manager._engine_busy_getter = _engine_busy_for
+    manager._parent_session = parent
+    manager._engine_busy_getter = parent.busy if parent else _engine_busy_for
     return manager

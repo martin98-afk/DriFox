@@ -7,9 +7,16 @@ def _workspace(*args, **kwargs):
     return invoke(*args, **kwargs)
 
 
+def _child_session(scope_id):
+    from ..execution.children import child_session
+
+    return child_session(scope_id)
+
+
 def register_system(services):
     if services.surface == "runtime":
         services.provide("workspace", _workspace)
+        services.provide("child_session", _child_session)
         from .api import register as register_api
 
         register_api(services)

@@ -20,7 +20,7 @@ def load_module(file):
     return module
 
 
-AgentThreadStore = load_module("ui/thread_store.py").AgentThreadStore
+AgentThreadStore = load_module("services/thread_store.py").AgentThreadStore
 runtime = load_module("manager.py")
 tools = load_module("tools/subagent_tools.py")
 

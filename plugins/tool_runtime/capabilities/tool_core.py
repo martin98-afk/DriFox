@@ -62,19 +62,15 @@ def _mcp(host: Any):
 
 
 def _subagent(host: Any):
-    """子智能体窗口服务（按 ToolExecutor 所属窗口查插件注册的门面）。"""
-    from ..dependencies import frontend_subagent
+    """按执行器所属连接获取子代理，后台任务不会借用桌面焦点。"""
+    from drifox_zero.sdk import pool_for
 
-    backend = getattr(host, "_backend", None)
-    window_id = str(getattr(backend, "_window_id", "") or "")
-    if not window_id:
-        try:
-            from ..dependencies import extensions_capabilities
-
-            window_id = str(getattr(extensions_capabilities.active_main_widget(), "_window_id", "") or "")
-        except Exception:  # noqa: BLE001
-            window_id = ""
-    return frontend_subagent(window_id) if frontend_subagent else None
+    scope = getattr(getattr(host, "_backend", None), "_window_id", "")
+    if not scope:
+        return None
+    pool = pool_for(plugin="tool_runtime", surface="ui", host=host)
+    service = "service.system-subagent:runtime"
+    return pool[service](scope) if pool and service in pool else None
 
 
 def _workdir_read(host: Any):

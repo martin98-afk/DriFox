@@ -21,8 +21,6 @@ from drifox_zero.sdk import use
 from loguru import logger
 from PyQt5.QtCore import QObject, QTimer
 
-from .manager_module import load_manager_module
-from .thread_store import AgentThreadStore
 
 ui_window_services = use("service.qt_frontend:window_services")
 
@@ -97,7 +95,6 @@ class SubAgentHost(QObject):
         self._registry = registry
         self._bindings: Dict[str, _WindowBinding] = {}
         self._services = None
-        self._legacy_imported = False
         self._heartbeat = QTimer(self)
         self._heartbeat.setInterval(_HEARTBEAT_MS)
         self._heartbeat.timeout.connect(self._sync_windows)
@@ -132,11 +129,8 @@ class SubAgentHost(QObject):
                 seen.add(window_id)
                 binding = self._bindings.get(window_id)
                 if binding is not None and binding.main_widget is mw:
-                    try:
-                        binding.manager.deliver_parent_events()
-                    except Exception as exc:
-                        logger.warning(f"[system-subagent] 窗口 {window_id} 父会话通知暂缓投递: {exc}")
-                    continue
+                    if binding.manager is self._manager(binding.pool, window_id):
+                        continue
                 if binding is not None:
                     self._teardown(binding)
                     self._bindings.pop(window_id, None)
@@ -152,35 +146,16 @@ class SubAgentHost(QObject):
 
         return pool_for(surface="ui", host=mw, plugin=_PLUGIN_NAME)
 
+    @staticmethod
+    def _manager(pool, window_id):
+        service = "service.system-subagent:runtime"
+        return pool[service](window_id) if pool is not None and service in pool else None
+
     def _attach(self, window_id: str, mw: Any) -> None:
-        backend = getattr(mw, "backend", None)
-        if backend is None:
+        pool = self._build_pool(mw)
+        manager = self._manager(pool, window_id)
+        if manager is None:
             return
-        if getattr(backend, "tool_executor", None) is None or getattr(backend, "agent_manager", None) is None:
-            return  # 延迟组件未就绪，下个心跳再试
-        try:
-            pool = self._build_pool(mw)
-            module = load_manager_module()
-            manager = module.create_manager(backend, caps=pool)
-        except Exception as e:  # noqa: BLE001 - 插件内部失败不拖垮窗口
-            logger.warning(f"[system-subagent] 窗口 {window_id} 管理器创建失败: {e}")
-            return
-        try:
-            store = module.SubAgentTaskStore(pool["storage.db"] if "storage.db" in pool else None)
-            if not self._legacy_imported:
-                store.import_legacy()
-                self._legacy_imported = True
-            manager.set_task_store(store)
-            if "storage.db" in pool and pool["storage.db"] is not None:
-                manager.thread_store = AgentThreadStore(pool["storage.db"], module.SubAgentExecutor.process_id)
-            if "session.read" in pool:
-                read = pool["session.read"]
-                manager.set_history_getter(lambda: list(read().get("messages") or []))
-            if "session.send" in pool:
-                manager.set_session_send(pool["session.send"])
-            manager.start_stall_detector()
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[system-subagent] 管理器接线失败: {e}")
 
         binding = _WindowBinding(window_id, mw, manager, pool)
         for signal, slot in (
@@ -213,11 +188,8 @@ class SubAgentHost(QObject):
                 signal.disconnect(slot)
             except Exception:
                 pass
+        # 仅撤销视图。会话关闭或服务卸载时由服务插件结束任务。
         binding.connections.clear()
-        try:
-            binding.manager.cancel_all(reason)
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[system-subagent] 取消窗口 {binding.window_id} 任务失败: {e}")
         if self._services is not None:
             try:
                 self._services.drop_window(binding.window_id)

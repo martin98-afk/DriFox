@@ -19,7 +19,8 @@
     "components": {
         "commands": true,
         "tools": true,
-        "ui": true
+        "ui": true,
+        "services": true
     },
     "capabilities": [
         "service.system-subagent:subagent_session",
@@ -47,7 +48,9 @@
         "service.qt_frontend:registry",
         "service.qt_frontend:window_services",
         "service.session_storage:databases",
-        "service.tool_runtime:registry"
+        "service.tool_runtime:registry",
+        "service.system-subagent:runtime",
+        "service.tool_runtime:child_session"
     ],
     "config_schema": {
         "title": "子代理模型",
@@ -110,10 +113,7 @@
     },
     "reload_paths": {
         "manager.py": [
-            "ui"
+            "services"
         ]
-    },
-    "module_prefixes": [
-        "system_subagent_manager"
-    ]
+    }
 }

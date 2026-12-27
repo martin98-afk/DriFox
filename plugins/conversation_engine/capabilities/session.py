@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import math
 from collections import OrderedDict
 from uuid import uuid4
@@ -10,7 +9,7 @@ from uuid import uuid4
 from drifox_zero.capabilities.providers._subscriptions import listen
 
 from ..core.conversation import events as ev
-from ..core.conversation.owned_session import may_open, open_owned
+from ..core.conversation.owned_session import open_owned
 from ..core.modelmeta.selection import ModelSelection
 from ..dependencies import dispatch
 from . import model_meta
@@ -90,6 +89,8 @@ class Frontend:
         return self.sessions[sid]
 
     def _accessible(self, record):
+        from ..core.conversation.owned_session import may_open
+
         if not record or record.get("team_run_id") or record.get("is_temp") or record.get("archived"):
             return False
         return may_open(record.get("metadata") or {}, self.owner, personal=self.personal)
@@ -119,6 +120,8 @@ class Frontend:
         return {"session_id": sid, "seq": self.service.snapshot(sid)["seq"]}
 
     def _send(self, sid, text, request_id="", features=()):
+        import hashlib
+
         if not isinstance(text, str) or not text.strip():
             raise ValueError("消息不能为空")
         if not isinstance(features, (list, tuple)) or any(f not in FEATURES for f in features):

@@ -16,13 +16,23 @@ _CHUNKS = 40
 
 
 @contextmanager
-def loopback(project, root, *, handoff=False):
+def loopback(project, root, *, handoff=False, subagent=False):
     """在临时数据目录安装一个普通下游平台。仅监听本机随机端口。"""
     requests = []
+    if subagent:
+        from tools.verify_zero_subagent import Delegation
+
+        delegate = Delegation(project, root)
+        shutil.copy2(project / "tools/verify_zero_subagent.py", root / "tools")
 
     class LocalModel(_Handler):
         chunks = _CHUNKS
-        interval = 0.1
+        interval = 0.01 if subagent else 0.1
+
+        def tool_request(self, request):
+            if subagent:
+                return delegate.tool_request(self, request.get("messages", []))
+            return None
 
         def do_POST(self):
             requests.append(self.path)
@@ -68,7 +78,8 @@ def loopback(project, root, *, handoff=False):
         finally:
             server.shutdown()
             thread.join(timeout=3)
-    assert requests == ["/v1/chat/completions"] * (4 if handoff else 2), requests
+    if not subagent:
+        assert requests == ["/v1/chat/completions"] * (4 if handoff else 2), requests
 
 
 def resume_in_js(project, root, env, python):
@@ -137,6 +148,11 @@ def drive_stream(app, root):
     yield from wait(lambda: (data / "connected").exists(), "adapter connected")
     box, backend = chat.input_area, chat.backend
     yield from wait(lambda: chat._current_model_name == "fake-llm", "model ready")
+    if (root / "tools/verify_zero_subagent.py").exists():
+        from tools.verify_zero_subagent import drive_subagent
+
+        yield from drive_subagent(app, root, chat, tm, wait)
+        return
     if (root / "handoff.json").exists():
         sid = (root / "sid").read_text().strip()
         record = chat.history_manager.get_session_by_session_id(sid, cache_messages=False)
