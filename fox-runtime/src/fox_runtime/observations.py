@@ -39,13 +39,14 @@ class _Run:
         self.lock = RLock()
         self.summary = dict(run_id="", status="running", steps=0, child=child)
         self.lineage = dict(parent_run_id=audit.parent)
-        self.context = dict(projections=0, sends=0, estimated_request_tokens=0)
+        self.context = dict(projections=0, sends=0, estimated_request_tokens=0, last_request_tokens=0)
         self.permissions = dict(requested=0, approved=0, denied=0, cancelled=0, consumed=0, invalid=0)
         self.evidence = dict(nodes=0, edges=0, results=0, failed=0, verified=0, missing=0)
         self.strategy = dict(accelerated=False, samples=0, reused=0, corrections=0)
         self.hooks = deque(maxlen=256)
         self.evicted_seq = 0
         self.inflight = set()
+        self.writes = OrderedDict()
 
     def update(self, audit, event):
         kind = event["kind"]
@@ -61,7 +62,15 @@ class _Run:
                 self.context["projections"] += 1
                 if event["stage"] == "send":
                     self.context["sends"] += 1
-                    self.context["estimated_request_tokens"] += audit.ledgers[-1][2].request_tokens
+                    tokens = audit.ledgers[event["ledger"]][2].request_tokens
+                    self.context["last_request_tokens"] = tokens
+                    self.context["estimated_request_tokens"] += tokens
+            elif kind == "verification" and event["category"] == "write":
+                key = event["call"]
+                # A reused tool id is ambiguous, so never present it as a verified write.
+                self.writes[key] = event["verified"] if key not in self.writes else None
+                if len(self.writes) > 512:
+                    self.writes.popitem(last=False)
             elif kind == "permission_requested":
                 self.permissions["requested"] += 1
                 hook = "approval_requested"
@@ -104,6 +113,10 @@ class _Run:
                     consumed=self.permissions["consumed"],
                     denied=self.permissions["denied"],
                     verified=self.evidence["verified"],
+                    missing=self.evidence["missing"],
+                    failed=self.evidence["failed"],
+                    corrections=self.strategy["corrections"],
+                    sends=self.context["sends"],
                     reused=self.strategy["reused"],
                 )
             if section == "hooks":
@@ -120,6 +133,7 @@ class RuntimeViews:
         self.parents = OrderedDict()
         self.lock = RLock()
         self.closed = False
+        self.counts = dict(runs=0, completed=0, sends=0, denied=0, failed=0, corrections=0, reused=0, verified=0)
         with _lock:
             _instances[self.generation] = self
 
@@ -139,12 +153,36 @@ class RuntimeViews:
                 sections=list(SECTIONS),
                 read_only=True,
                 subscribe=True,
+                receipts=True,
+                totals=True,
                 native_hooks=[event.value for event in HookEventName],
                 engine_hooks=list(NATIVE),
                 bridged_hooks=list(BRIDGED),
                 bound_hooks=list(NATIVE + BRIDGED),
                 hook_limit=256,
             )
+
+    def totals(self):
+        """Finished foreground runs since service load, independent of the recent session cache."""
+        with self.lock:
+            return None if self.closed else self.counts.copy()
+
+    def receipts(self, session_id, call_ids):
+        """Count only selected write calls in the latest main run. Never infer test coverage."""
+        if not isinstance(session_id, str) or not session_id or not isinstance(call_ids, (list, tuple)):
+            return None
+        if not 0 < len(call_ids) <= 512 or any(not isinstance(c, str) or not 0 < len(c) <= 512 for c in call_ids):
+            return None
+        keys = {reference(c) for c in call_ids}
+        with self.lock:
+            view = self.runs.get((reference(session_id), ""))
+            if view is None:
+                return None
+            with view.lock:
+                matches = [view.writes[k] for k in keys if view.writes.get(k) is not None]
+                if matches:
+                    return dict(matched=len(matches), verified=sum(matches))
+        return None
 
     def attach(self, audit, child):
         key = (audit.session, audit.turn if child else "")
@@ -158,6 +196,14 @@ class RuntimeViews:
 
             def update(current, event):
                 view.update(current, event)
+                if event["kind"] == "finished" and not child:
+                    summary = view.read("summary", 0, "")
+                    with self.lock:
+                        if not self.closed:
+                            self.counts["runs"] += 1
+                            self.counts["completed"] += int(summary["status"] == "completed")
+                            for name in ("sends", "denied", "failed", "corrections", "reused", "verified"):
+                                self.counts[name] += summary[name]
                 # The child may already have finished when the parent receives the dispatch receipt.
                 if event["kind"] == "subtask" and event.get("delegated"):
                     with self.lock:

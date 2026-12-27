@@ -7,6 +7,7 @@ import json
 import os
 import secrets
 import shutil
+import subprocess
 import threading
 import time
 from collections import Counter
@@ -71,7 +72,7 @@ def _handler(root, headers, gate, records, cap):
                 self.send_error(400)
                 return
             if body.get("stream"):
-                body.setdefault("stream_options", {"include_usage": True})
+                body["stream_options"] = {**(body.get("stream_options") or {}), "include_usage": True}
             with lock:
                 if len(records) >= cap:
                     write(root / "aborted", "request_limit")
@@ -142,31 +143,120 @@ def _install_guard(root):
     _store(path, cfg)
 
 
-def _mode_ok(mode, events, result):
-    successes = [e for e in events if e["ok"]]
-    children = lambda name: {e["child"] for e in successes if e["tool"] == name and e.get("child")}
+def _worked(case, first, second):
+    """核对执行回执。子代理共享父 session，只能区分子代理和主会话，不能推断子代理 ID。"""
+
+    def times(events, tool, name):
+        return [e["time"] for e in events if e["tool"] == tool and e["file"] == name]
+
+    if case == "review":
+        return bool(times(first, "read", "shipping.py") and times(second, "read", "credits.py"))
+    writes = times(first, "write", CASES[case].artifact)
+    if not writes:
+        return False
+    if case == "orders":
+        return any(t < max(writes) for t in times(first, "read", "orders.csv")) and all(
+            any(t > max(writes) for t in times(second, "read", f)) for f in ("orders.csv", "totals.csv")
+        )
+    reads = times(first, "read", "schema.sql")
+    other = times(second, "read", "schema.sql")
+    return any(t < max(writes) for t in reads) and bool(other) and (first is not second or len(reads) >= 2)
+
+
+def _mode_ok(mode, events, result, case):
+    successful = [e for e in events if e["ok"]]
+    parent = result["parent"]
+
+    def by(session):
+        return [e for e in successful if e["session"] == session and not e["sub"]]
+
+    def children(tool):
+        return {e["child"] for e in by(parent) if e["tool"] == tool and e.get("child")}
+
     sub = children("subagent")
     threads = children("create_thread")
     tasks = result["tasks"]
+    members = result["members"]
     if mode == "single":
-        return not any((tasks, threads, sub, result["sub_finished"], result["members"])) and all(
-            e["session"] == result["parent"] and not e["sub"] for e in successes
+        return (
+            not any((tasks, threads, sub, result["sub_finished"], members))
+            and bool(successful)
+            and len(by(parent)) == len(successful)
         )
     if mode == "subagents":
-        return len(sub.intersection(result["sub_finished"])) >= 2 and not threads and not tasks
+        work = [e for e in successful if e["sub"]]
+        agents = {e.get("agent") for e in by(parent) if e["tool"] == "subagent" and e.get("child") in sub}
+        return (
+            not (threads or tasks or members)
+            and len(sub) == 2
+            and sub == set(result["sub_finished"])
+            and agents == {"build", "review"}
+            and result["sub_notices"] >= 2
+            and _worked(case, work, work)
+        )
     if mode == "threads":
         return (
-            len(threads.intersection(children("read_thread"))) >= 2
-            and any(e["tool"] == "wait_threads" for e in successes)
-            and not sub
-            and not tasks
+            not (sub or tasks or members)
+            and len(threads) == 2
+            and threads <= children("read_thread")
+            and any(e["tool"] == "wait_threads" for e in by(parent))
+            and any(_worked(case, by(a), by(b)) for a in threads for b in threads if a != b)
         )
     return (
-        not threads
-        and not sub
+        mode == "team"
+        and not (threads or sub)
+        and members.get("leader") == parent
+        and {"build", "review"} <= members.keys()
+        and len({members["build"], members["review"], parent}) == 3
         and {"build", "review"} <= {t["owner"] for t in tasks}
         and all(t["status"] == "completed" for t in tasks)
+        and _worked(case, by(members["build"]), by(members["review"]))
     )
+
+
+def _usage(requests):
+    return {
+        k: sum(r[k] for r in requests) if requests and all(r.get(k) is not None for r in requests) else None
+        for k in ("prompt", "completion", "cached")
+    }
+
+
+def _outcome(mode, case, evidence, result, events, requests):
+    measured = [r for r in requests if not r["follow_up"]]
+    failed = result["stop"] in {"desktop_error", "desktop_timeout"}
+    checks = evaluate(
+        case, result.get("answer", ""), evidence.get("output", ""), events, evidence.get("inputs_preserved", False)
+    )
+    mode_ok = not failed and _mode_ok(mode, events, result, case)
+    ui_ok = not failed and (
+        mode != "team"
+        or (
+            result.get("exit_ok") is True
+            and result.get("board_rows", 0) == len(result["tasks"])
+            and result.get("restored_agent") == "build"
+            and result.get("follow_up", True)
+        )
+    )
+    transport_ok = bool(measured) and all(
+        r.get("status") == 200 and not r.get("error") and r.get("model") in {MODEL, "hy4-flash-free"} for r in measured
+    )
+    ok = result["stop"] == "idle" and mode_ok and ui_ok and all(checks.values()) and transport_ok
+    return {
+        "mode": mode,
+        "case": case,
+        "passed": ok,
+        "mode_ok": mode_ok,
+        "ui_ok": ui_ok,
+        "transport_ok": transport_ok,
+        "score": None if failed else sum(checks.values()),
+        "checks": {} if failed else checks,
+        "requests": len(measured),
+        "usage": _usage(measured),
+        "models": sorted({r.get("model", "") for r in measured}),
+        "tools": dict(Counter(e["tool"] for e in events if e["ok"])),
+        **evidence,
+        **result,
+    }
 
 
 def run(mode, case, out, headers, *, timeout=180, cap=45, follow_up=False):
@@ -188,7 +278,15 @@ def run(mode, case, out, headers, *, timeout=180, cap=45, follow_up=False):
         _install_guard(root)
         _store(
             root / "case.json",
-            dict(mode=mode, model=MODEL, prompt=item.prompt(mode), timeout=timeout, follow_up=follow_up),
+            dict(
+                mode=mode,
+                model=MODEL,
+                prompt=item.prompt(mode),
+                timeout=timeout,
+                follow_up=follow_up,
+                inputs=list(item.files),
+                artifact=item.artifact,
+            ),
         )
         gate = secrets.token_urlsafe(24)
         with ThreadingHTTPServer(("127.0.0.1", 0), _handler(root, headers, gate, requests, cap)) as server:
@@ -217,42 +315,24 @@ def run(mode, case, out, headers, *, timeout=180, cap=45, follow_up=False):
                 for path in (root / "events").glob("*.json"):
                     events.append(json.loads(path.read_bytes()))
                 events.sort(key=lambda e: e["time"])
-                artifact = work / "totals.csv"
-                evidence["output"] = artifact.read_text() if artifact.exists() else ""
+                artifact = work / item.artifact
+                evidence["output"] = artifact.read_text() if item.artifact and artifact.is_file() else ""
                 evidence["inputs_preserved"] = all(
                     (work / f).is_file() and (work / f).read_text() == v for f, v in item.files.items()
                 )
 
     out = Path(out)
     out.mkdir(parents=True, exist_ok=False)
-    result = verify(artifacts=out, scenario=setup, scenario_timeout=timeout + 100)
-    measured = [r for r in requests if not r["follow_up"]]
-    tokens = {
-        k: sum(r[k] for r in measured) if measured and all(r.get(k) is not None for r in measured) else None
-        for k in ("prompt", "completion", "cached")
-    }
-    checks = evaluate(case, result["answer"], evidence["output"], events, evidence["inputs_preserved"])
-    mode_ok = _mode_ok(mode, events, result)
-    ok = (
-        result["stop"] == "idle"
-        and mode_ok
-        and all(checks.values())
-        and all(r.get("status") == 200 and not r.get("error") for r in measured)
-    )
-    row = {
-        "mode": mode,
-        "case": case,
-        "passed": ok,
-        "mode_ok": mode_ok,
-        "score": sum(checks.values()),
-        "checks": checks,
-        "requests": len(measured),
-        "usage": tokens,
-        "models": sorted({r.get("model", "") for r in measured}),
-        "tools": dict(Counter(e["tool"] for e in events if e["ok"])),
-        **evidence,
-        **result,
-    }
+    try:
+        result = verify(artifacts=out, scenario=setup, scenario_timeout=timeout + 100)
+    except (AssertionError, subprocess.TimeoutExpired) as exc:
+        # 保留已发生的调用，崩溃或超时不计为零秒、零分的正常任务。
+        result = {
+            "elapsed": None,
+            "stop": "desktop_timeout" if isinstance(exc, subprocess.TimeoutExpired) else "desktop_error",
+        }
+        print("desktop failed", type(exc).__name__, str(exc).splitlines()[0][:90] if str(exc) else "", flush=True)
+    row = _outcome(mode, case, evidence, result, events, requests)
     _store(out / "trace.json", {"requests": requests, "events": events})
     _store(out / "score.json", row)
     print(
@@ -280,7 +360,9 @@ def main():
         **import_module("plugins.system-providers.providers.codebuddy")._EXTRA_HEADERS,
         "Authorization": f"Bearer {access}",
     }
-    run(args.mode, args.case, args.out, headers, follow_up=args.follow_up)
+    row = run(args.mode, args.case, args.out, headers, follow_up=args.follow_up)
+    if not row["passed"]:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

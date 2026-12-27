@@ -8,6 +8,8 @@ import json
 import re
 from dataclasses import dataclass
 
+from benchmarks.harness.mode_sql import SAMPLE, check_query
+
 MODES = {
     "single": "在当前单会话自己完成两步，禁止创建团队、子代理或其他会话。",
     "subagents": "请明确用 subagent 两次，分别派 build 做 A、review 做 B。两位均完成后你再汇总。只用子代理，不另开普通会话。",
@@ -21,6 +23,7 @@ class Case:
     files: dict[str, str]
     work: str
     expected: dict
+    artifact: str = ""
 
     def prompt(self, mode):
         return (
@@ -40,6 +43,17 @@ CASES = {
         "B 必须等 A 写完后再开始，重新读取 orders.csv 和 totals.csv 独立核对。"
         "最后报告 book、tea、total、cancelled（排除订单数）四个字段。",
         {"book": 57, "tea": 48, "total": 105, "cancelled": 1},
+        "totals.csv",
+    ),
+    "sql": Case(
+        {"schema.sql": SAMPLE},
+        "A 和 B 请并行。A 读 schema.sql，写出适用于同结构任意数据的 report.sql，文件中只放一条 SQLite 只读查询。"
+        "B 独立读 schema.sql，手算文件中样例结果。按客户 id 升序列出每位客户的 id、已付订单数、净金额（分）三列。"
+        "只统计 paid 订单。每单分别扣除所有 done 退款，单笔净额最低为 0，再对客户求和。"
+        "全额退款订单和零元订单也要计数；没付过款的客户保留，两项填 0。客户可能同名。"
+        "不必执行 SQL。最后仅报告样例四个客户的净金额，JSON 键是客户 id 的字符串。",
+        {"1": 1100, "2": 0, "3": 0, "4": 0},
+        "report.sql",
     ),
     "review": Case(
         {
@@ -81,7 +95,13 @@ def evaluate(name, answer, output, events, inputs_preserved):
     values = answer_fields(answer, spec.expected)
     steps = [(e["tool"], e.get("file")) for e in events if e["ok"]]
     checks = {"inputs_preserved": inputs_preserved}
-    if name == "orders":
+    if name == "sql":
+        checks["read_write"] = ("read", "schema.sql") in steps and ("write", "report.sql") in steps
+        checks.update(check_query(output))
+        checks["sample_amounts"] = set(values) == set(spec.expected) and all(
+            same(values.get(k), v) for k, v in spec.expected.items()
+        )
+    elif name == "orders":
         try:
             rows = list(csv.reader(io.StringIO(output.lstrip("\ufeff")), strict=True))
         except csv.Error:

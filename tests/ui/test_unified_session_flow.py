@@ -920,6 +920,7 @@ def test_handoff_action_from_background_session_keeps_current_view(flow, monkeyp
     from tests.plugins.test_handoff_plugin_hooks import _load_hook
 
     sa = mw.session_manager.get_current_session()
+    sa.metadata["agent_runtime"] = "builtin"
     sid_a = sa.session_id
     flow["history_sids"].add(sid_a)
     sa.messages = [{"role": "user", "content": "问题 A"}, {"role": "assistant", "content": "回答 A"}]
@@ -986,6 +987,7 @@ def test_handoff_action_from_background_session_keeps_current_view(flow, monkeyp
         rec = mw.history_manager.get_session_by_session_id(new_sid, cache_messages=False)
         assert rec and rec.get("project") == "UI测试项目", rec
         assert rec.get("metadata", {}).get("model", {}).get("model_name") == "ui-test-model"
+        assert rec["metadata"]["agent_runtime"] == "builtin"
         handoff_msgs = [m for m in (rec.get("messages") or []) if m.get("_handoff_received")]
         assert handoff_msgs and handoff_msgs[0].get("_handoff_content", "").startswith("## 任务目标")
     finally:
@@ -1003,6 +1005,7 @@ def test_handoff_action_from_current_session_switches_to_new_session(flow, monke
     from tests.plugins.test_handoff_plugin_hooks import _load_hook
 
     sa = mw.session_manager.get_current_session()
+    sa.metadata["agent_runtime"] = "fox-runtime"
     sid_a = sa.session_id
     flow["history_sids"].add(sid_a)
     sa.messages = [{"role": "user", "content": "问题 A"}, {"role": "assistant", "content": "回答 A"}]
@@ -1050,6 +1053,7 @@ def test_handoff_action_from_current_session_switches_to_new_session(flow, monke
         flow["history_sids"].add(new_sid)
         assert new_sid != sid_a
         assert backend._ui_session_id == new_sid
+        assert mw.session_manager.get_current_session().metadata["agent_runtime"] == "fox-runtime"
         eng_new = engines.get(new_sid)
         assert eng_new is not None and eng_new.sent and "继续完成" in eng_new.sent[0][0]
         assert len(engine_a.sent) == 1, "源会话不得收到继续指令"

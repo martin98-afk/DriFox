@@ -35,6 +35,21 @@ _SCHEMA = {
 }
 
 
+def _runtime_info(pool):
+    """服务换代时仍可使用宿主自检。只列协议和本次加载后的汇总。"""
+    info = {}
+    try:
+        key = "service.fox-runtime:describe"
+        if key in pool and (desc := pool[key]()):
+            info.update({k: desc[k] for k in ("version", "read_only", "sections", "bound_hooks")})
+        key = "service.fox-runtime:totals"
+        if key in pool and (totals := pool[key]()):
+            info["since_load"] = {k: v for k, v in totals.items() if type(v) is int}
+    except Exception:
+        pass
+    return info
+
+
 def _impl(tool_ctx, **kwargs):
     pool = (tool_ctx or {}).get("capabilities")
     if pool is None or _INSPECT not in pool:
@@ -42,6 +57,9 @@ def _impl(tool_ctx, **kwargs):
         return ToolResult(False, error=f"当前入口无法查询插件（{reason}），请核对宿主服务与诊断工具的授权。")
     try:
         report = pool[_INSPECT](**kwargs)
+        if kwargs.get("action") == "detail" and kwargs.get("plugin") == "fox-runtime":
+            if runtime := _runtime_info(pool):
+                report = dict(report, runtime=runtime)
         content = json.dumps(report, ensure_ascii=False, separators=(",", ":"))
     except ValueError as exc:
         return ToolResult(False, error=str(exc))

@@ -20,6 +20,8 @@
     "tools": true
   },
   "capabilities": [
+    "service.fox-runtime:describe",
+    "service.fox-runtime:totals",
     "lsp.query",
     "service.extension_host:inspect"
   ]

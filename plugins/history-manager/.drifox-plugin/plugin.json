@@ -17,6 +17,7 @@
   "type": "system",
   "api_version": 2,
   "capabilities": [
+    "service.fox-runtime:summary",
     "service.history-manager:history",
     "ui.icons",
     "ui.session_preview",

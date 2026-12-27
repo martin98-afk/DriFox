@@ -38,6 +38,26 @@ from .snapshots import compute_review_task
 from .undo import ChangesUndoReview
 
 
+_REVIEW_HINT = "使用 code-reviewer 子代理审查本回合改动"
+
+
+def _write_receipts(pool, session_id, rows):
+    """只使用当前变更卡片确实涉及的写入，不把会话总数当作这次审查的依据。"""
+    key = "service.fox-runtime:receipts"
+    try:
+        if pool is None or key not in pool:
+            return ""
+        ids = list(dict.fromkeys(op["call_id"] for row in rows for op in row["operations"] if op.get("call_id")))
+        stats = pool[key](session_id, ids) if ids else None
+        if stats:
+            matched, verified = int(stats["matched"]), int(stats["verified"])
+            if 0 <= verified <= matched <= len(ids):
+                return f"Fox 最近一轮匹配 {matched} 次写入，其中 {verified} 次通过回读核验。"
+    except Exception:
+        pass
+    return ""
+
+
 class _FileGlyph(QWidget):
     """文件轮廓和代码标记，使用行内次要文字色。"""
 
@@ -272,7 +292,7 @@ class FileChangesPanel(QFrame):
             button.clicked.connect(callback)
             actions.addWidget(button)
         self.diff.setToolTip("查看本回合所有文件的合并差异（点击单行可只看该文件）")
-        self.review.setToolTip("使用 code-reviewer 子代理审查本回合改动")
+        self.review.setToolTip(_REVIEW_HINT)
         self.footer.addWidget(self.actions, 0, 1, Qt.AlignRight)
         self.reviewReady.connect(self._review_ready, Qt.QueuedConnection)
         self.refresh_style()
@@ -327,6 +347,8 @@ class FileChangesPanel(QFrame):
         if rebound and self._reports is not None:
             self._reports.clear()
         self.host, self.session_id = host, sid
+        note = _write_receipts(pool_for("system-file-changes", surface="ui", host=host), sid, rows)
+        self.review.setToolTip(_REVIEW_HINT + ("\n" + note if note else ""))
         if not rebound and self.rows == rows:
             return
         if rebound or len(rows) <= 3:
@@ -538,11 +560,13 @@ class FileChangesPanel(QFrame):
             return
         self.review.setEnabled(False)
         rows = self.rows
+        sid = self.session_id
 
         def compute():
             result, error = None, ""
             try:
                 result = compute_review_task(rows)
+                result["source"] = (sid, rows)
             except Exception as exc:
                 error = str(exc)
             if not sip.isdeleted(self):
@@ -554,6 +578,8 @@ class FileChangesPanel(QFrame):
         self.review.setEnabled(True)
         if not self._is_current():
             return
+        if result and (result["source"][0] != self.session_id or result["source"][1] is not self.rows):
+            return
         if error or not result or result["kind"] != "ok":
             InfoBar.warning("无法审查", error or "未找到可审查的差异。", parent=self.host.window())
             return
@@ -563,10 +589,14 @@ class FileChangesPanel(QFrame):
             InfoBar.warning("无法审查", "子代理服务尚未就绪。", parent=self.host.window())
             return
         try:
+            description = result["task_description"]
+            note = _write_receipts(pool, self.session_id, self.rows)
+            if note:
+                description += f"\n\n{note}回读只核对写入内容，请独立审查逻辑和测试覆盖。"
             started = service.execute_task(
                 task_id=f"review_{uuid4().hex}",
                 agent_name="code-reviewer",
-                task_description=result["task_description"],
+                task_description=description,
                 parent_context="",
                 share_context=False,
                 on_finished=None,

@@ -66,6 +66,8 @@ def register_services(pool):
     pool.on_dispose(views.close)
     services: dict[str, Callable] = {f"service.fox-runtime:{key}": views.reader(key) for key in SECTIONS}
     services["service.fox-runtime:describe"] = views.describe
+    services["service.fox-runtime:receipts"] = views.receipts
+    services["service.fox-runtime:totals"] = views.totals
     subscriptions = HookSubscriptions(services["service.fox-runtime:hooks"])
     pool.on_dispose(subscriptions.close)
     services["service.fox-runtime:subscribe"] = subscriptions.subscribe

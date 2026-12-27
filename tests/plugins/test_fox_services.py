@@ -30,7 +30,7 @@ def services(monkeypatch):
     manifest = json.loads((PATH / ".drifox-plugin/plugin.json").read_bytes())
     plugin = NS(name=NAME, path=PATH, manifest=manifest)
     registry = CapabilityRegistry()
-    declared = {PREFIX + name for name in (*SECTIONS, "describe", "subscribe")}
+    declared = {PREFIX + name for name in (*SECTIONS, "describe", "subscribe", "receipts", "totals")}
     pool = registry.build_pool(plugin="probe", host=None, surface="default", declared=declared)
     assert PREFIX + "summary" not in pool
 
@@ -319,3 +319,94 @@ def test_strategy_and_evidence_show_only_counters(services):
     assert strategy["reused"] == 1 and strategy["accelerated"]
     assert evidence["verified"] == 1
     assert all(value not in json.dumps([strategy, evidence]) for value in ("private", "secret"))
+
+
+def test_receipts_and_totals_are_scoped_and_reset(services):
+    driver, pool, load, unload, _ = services
+    receipts = pool[PREFIX + "receipts"]
+    totals = pool[PREFIX + "totals"]
+
+    def infer():
+        assert totals()["runs"] == 0
+        for cid, kind, ok in [("c1", "write", True), ("c2", "write", False), ("test", "test", True)]:
+            turn.audit.observe(cid, kind, "private", "private", True, ok, "")
+        turn.audit.reused("c1")
+        turn.audit.project("send", [], [("user", "", "private", 13)], [], policy="private")
+        turn.audit.project("send", [], [("user", "", "private", 21)], [], policy="private")
+        return AgentStep("answer")
+
+    turn = make_turn("s", infer=infer)
+    driver.run(turn)
+    assert receipts("s", ["c1", "c2", "test", "c1", "unknown"]) == {"matched": 2, "verified": 1}
+    assert receipts("s", ["c2"]) == {"matched": 1, "verified": 0}
+    assert receipts("s", ["test"]) is None
+    assert receipts("other", ["c1"]) is None
+    assert receipts("s", ["c1"] * 513) is None
+    assert receipts("s", "c1") is None
+    assert receipts("s", [None]) is None
+    assert totals()["reused"] == 1
+    assert totals()["sends"] == 2
+    assert pool[PREFIX + "context"]("s")["last_request_tokens"] == 21
+    assert pool[PREFIX + "context"]("s")["estimated_request_tokens"] == 34
+    driver.run(make_turn("s", temporary=True))
+    grant = driver.delegate("s", "task", "role", set())
+    driver.run_child(make_turn("s", task="task"), grant)
+    assert totals()["runs"] == totals()["completed"] == 1
+    driver.run(make_turn("s"))
+    assert not receipts("s", ["c1"])
+    assert totals()["runs"] == 2
+    unload()
+    load()
+    assert pool[PREFIX + "totals"]()["runs"] == 0
+    with pytest.raises(PermissionError):
+        totals()
+
+
+def test_runtime_consumers_use_only_declared_data(services, monkeypatch):
+    driver, pool, _, unload, _ = services
+    board = importlib.import_module("plugins.team-board.ui.board")
+    history = importlib.import_module("plugins.history-manager.ui.history_web_page")
+    inspect = importlib.import_module("plugins.system-diagnostics.tools.plugin_inspect")
+    driver.run(make_turn("s"))
+
+    def lookup(key, **kwargs):
+        return pool[key] if key in pool else None
+
+    monkeypatch.setattr(board, "caps_for", lookup)
+    monkeypatch.setattr(history, "_api", lookup)
+    assert "Fox" in board.TeamBoard._owner_runtime("s")
+    assert not board.TeamBoard._owner_runtime("other")
+    preview = Mock()
+    page = NS(
+        _view=object(),
+        isVisible=lambda: True,
+        _active_menu=None,
+        _session_preview=preview,
+        _member_lookup={},
+        _preview_dirs={},
+        _known_ids={"s"},
+        _result=lambda ok: ok,
+    )
+
+    def role():
+        history.HistoryPage.rpc_session_preview(page, {"id": "s", "role": "开发"})
+        return preview.show_for_row.call_args.args[3]["role"]
+
+    assert "开发 · 最近 Fox" in role()
+    page._known_ids.clear()
+    assert role() == "开发"
+    caps = {
+        "service.extension_host:inspect": lambda **kw: {"ok": True},
+        PREFIX + "describe": lookup(PREFIX + "describe"),
+        PREFIX + "totals": lookup(PREFIX + "totals"),
+    }
+
+    def detail(plugin):
+        return inspect._impl({"capabilities": caps}, action="detail", plugin=plugin).data
+
+    assert "runtime" not in detail("another")
+    runtime = detail(NAME)["runtime"]
+    assert runtime["since_load"]["completed"] == 1 and "generation" not in runtime
+    unload()
+    assert not board.TeamBoard._owner_runtime("s")
+    assert "runtime" not in detail(NAME)

@@ -69,6 +69,27 @@ class ContextUsageRing(QAbstractButton):
         self._tooltip_timer.setSingleShot(True)
         self._tooltip_timer.timeout.connect(self._show_tooltip)
 
+    def export_live_state(self):
+        # 只迁移业务快照。定时器、动画、浮层和信号连接由新实例独立持有。
+        return {
+            "usage": (
+                self._percent, self._used_tokens, self._budget_tokens, dict(self._compaction),
+                self._normal_tokens, self._compacted_tokens, list(self._breakdown), getattr(self, "_pruned_tokens", 0),
+            ),
+            "cache": dict(self._cache_data),
+            "session": getattr(self, "_cache_session_id", ""),
+            "pending": getattr(self, "_cache_pending", False),
+            "live": getattr(self, "_cache_live", False),
+        }
+
+    def restore_live_state(self, state):
+        self.set_usage(*state["usage"])
+        if state["cache"]:
+            self.set_cache_stats(**state["cache"], session_id=state["session"], pending=state["pending"])
+            # 迁移已有命中记录无需重放本轮命中动画。
+            self._cache_live = state["live"]
+        return self.export_live_state() == state
+
     @property
     def _tooltip(self):
         """惰性 tooltip（首次读取时构造，并立即用当前状态补一次数据）

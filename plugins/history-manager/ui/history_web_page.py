@@ -1026,6 +1026,17 @@ class HistoryPage(WebUIPage):
             "state": "streaming" if row.get("state") == "thinking" else row.get("state"),
             "role": str(row.get("role") or ""),
         }
+        if key in _known_session_ids(self):
+            try:
+                read = _api("service.fox-runtime:summary")
+                recent = read(key) if callable(read) else None
+                if recent:
+                    text = f"最近 Fox 运行 {int(recent['steps'])} 步"
+                    if recent.get("missing"):
+                        text += f" · {int(recent['missing'])} 类待核验"
+                    payload["role"] = " · ".join(filter(None, (payload["role"], text)))
+            except Exception:
+                pass
         self._session_preview.show_for_row(view, top, bottom, payload, directory)
         return self._result(True)
 

@@ -284,3 +284,60 @@ def test_driver_cancellation_has_one_fox_terminal_event(drivers, monkeypatch):
     drivers["fox-runtime"].run(turn)
     assert events.count(EventType.RUN_CANCELLED) == 1
     assert not ({EventType.RUN_FAILED, EventType.RUN_COMPLETED} & set(events))
+
+
+def test_default_and_plugin_absence_preserve_user_choice(drivers, monkeypatch):
+    setting = Settings.get_instance().llm_agent_runtime
+    assert setting.defaultValue == "fox-runtime"
+    monkeypatch.setattr(setting, "value", "")
+    session = SimpleNamespace(metadata={})
+    assert runtimes.resolve_runtime(session) is drivers["fox-runtime"]
+    monkeypatch.setattr(setting, "value", "builtin")
+    assert runtimes.resolve_runtime(session) is drivers["builtin"]
+    assert runtimes.resolve_runtime(session, override="fox-runtime") is drivers["fox-runtime"]
+    monkeypatch.setattr(setting, "value", "fox-runtime")
+    monkeypatch.setattr(runtimes, "_available", lambda: {"builtin": runtimes.BUILTIN})
+    assert runtimes.resolve_runtime(session) is runtimes.BUILTIN
+    assert setting.value == "fox-runtime" and session.metadata == {}
+
+
+@pytest.mark.parametrize(
+    "global_id,override,expected",
+    [
+        ("fox-runtime", "", "fox-runtime"),
+        ("fox-runtime", "builtin", "builtin"),
+        ("builtin", "", "builtin"),
+        ("builtin", "fox-runtime", "fox-runtime"),
+    ],
+)
+def test_isolated_plugin_session_respects_policy(drivers, monkeypatch, global_id, override, expected):
+    from plugins.conversation_engine.core.conversation.engine_session import EngineSessionImpl
+
+    monkeypatch.setattr(Settings.get_instance().llm_agent_runtime, "value", global_id)
+    session = EngineSessionImpl(
+        "example", lambda: {"模型名称": "local-test"}, permission_strategy="auto_deny", agent_runtime=override
+    )
+    seen = []
+
+    def reply(worker, messages, use_cache):
+        seen.append(
+            (
+                worker.agent_runtime.id,
+                worker.runtime_temporary,
+                worker.runtime_isolated,
+                worker._hook_policy_id,
+                worker.permission_check_callback("write", {}),
+            )
+        )
+        worker._response_chunks.append("完成")
+        worker._response_content_blocks.append({"type": "text", "text": "完成"})
+        return False, False
+
+    monkeypatch.setattr(OpenAIChatWorker, "_make_api_call", reply)
+    monkeypatch.setattr(OpenAIChatWorker, "start", lambda worker: worker.run())
+    try:
+        result = session.turn(user="开始", timeout=2)
+        assert result.ok and result.text == "完成"
+        assert seen == [(expected, True, True, "none", "deny")]
+    finally:
+        session.cleanup()

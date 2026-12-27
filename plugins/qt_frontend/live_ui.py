@@ -319,6 +319,8 @@ def refresh(changes, undo):
         return
     if QThread.currentThread() is not app.thread():
         raise RuntimeError("界面更新必须在 Qt 主线程执行")
+    from .widgets.live_component import instance_plan, migrate, validate_widget
+
     affected = defaultdict(list)
     global_style = False
     for item in changes:
@@ -358,6 +360,7 @@ def refresh(changes, undo):
             if isinstance(item.after, (ast.FunctionDef, ast.AsyncFunctionDef))
             for delta in _delta(item)
         ]
+        plan = instance_plan(relevant)
         methods = {item.name for item in relevant} & _REFRESH
         if hasattr(cls, "refresh_live"):
             methods = {"refresh_live"}
@@ -365,6 +368,8 @@ def refresh(changes, undo):
             methods.add("refresh_theme")
         for widget in instances:
             if sip.isdeleted(widget):
+                continue
+            if relevant and migrate(widget, relevant, plan, undo):
                 continue
             captured = False
             for name in sorted(methods):
@@ -391,5 +396,7 @@ def refresh(changes, undo):
             for delta in properties:
                 _apply(widget, *delta, undo)
             _refresh_styles(widget, styles, undo)
+            if relevant:
+                validate_widget(widget)
             widget.updateGeometry()
             widget.update()

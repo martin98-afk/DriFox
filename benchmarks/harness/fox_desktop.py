@@ -15,6 +15,7 @@ def check(driver, *, scene="stream") -> dict:
     expected = {"stream": 3, "subagent": 1, "context": 2, "handoff": 5, "team": 4}[scene]
     loopback = verify_zero_stream.loopback
     completed = []
+    use_default = driver == "fox-runtime" and scene == "stream"
 
     @contextmanager
     def configured(project, root, **kwargs):
@@ -23,7 +24,10 @@ def check(driver, *, scene="stream") -> dict:
             cfg = json.loads(path.read_bytes())
             # 子任务专门检查单会话覆盖全局，且两个方向都要成立。
             opposite = "builtin" if driver == "fox-runtime" else "fox-runtime"
-            cfg["LLM"]["AgentRuntime"] = opposite if scene == "subagent" else driver
+            if use_default:
+                cfg["LLM"].pop("AgentRuntime", None)
+            else:
+                cfg["LLM"]["AgentRuntime"] = opposite if scene == "subagent" else driver
             write_text_keep_eol(path, json.dumps(cfg))
             if scene == "subagent":
                 write_text_keep_eol(root / "verify-runtime", driver)
@@ -71,6 +75,7 @@ def check(driver, *, scene="stream") -> dict:
             assert all(not result[k] for k in ("parent", "child", "subscribed", "lineage")), result
     return dict(
         runtime=driver,
+        runtime_source="default" if use_default else "session" if scene == "subagent" else "config",
         completed_fox_runs=len(completed),
         fox_sessions=len({r["session"] for r in completed}),
         result=result,

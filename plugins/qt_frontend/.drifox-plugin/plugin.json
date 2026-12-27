@@ -774,6 +774,12 @@
       "frontend.mcp": "mcp_confirm_bar"
     }
   },
+  "reload_groups": {
+    "isolated_views": ["loaders/isolated_ui.py", "loaders/_view_frame.py"],
+    "context_usage": ["widgets/context_usage_ring.py", "widgets/context_usage_tooltip.py", "widgets/usage_feedback.py"],
+    "composer": ["widgets/bottom_input_area.py", "widgets/stop_button.py", "widgets/modules/bottom_toolbar_module.py"],
+    "sidebar": ["widgets/tab_panel.py"]
+  },
   "reload_paths": {
     "capabilities": [
       "services"

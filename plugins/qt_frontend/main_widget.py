@@ -11846,8 +11846,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             ),
             None,
         )
+        from drifox_zero.loaders.live_source import reload_status
+
+        receipt = reload_status(name)
+        title = f"{name} 热重载未生效"
         if "failed" in states:
             text = "组件未能加载。请在插件设置中查看详情。"
+        elif receipt.get("state") == "partial" and receipt.get("pending"):
+            title = f"{name} 部分更新已生效"
+            text = f"其余修改已应用。{receipt['pending'][0]} 等 {len(receipt['pending'])} 份源码仍使用旧版。"
         elif "retained" in states:
             text = "正在使用旧版。修正代码后保存可重试。"
         else:
@@ -11859,7 +11866,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 return
             existing.close()
         bar = InfoBar.warning(
-            f"{name} 热重载未生效", text, parent=parent, duration=6000, position=InfoBarPosition.BOTTOM
+            title, text, parent=parent, duration=6000, position=InfoBarPosition.BOTTOM
         )
         bar.setProperty("reloadPlugin", name)
 
@@ -25956,6 +25963,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 meta["worktree_path"] = loc["worktree_path"]
             src_meta = getattr(src_session, "metadata", None) if src_session is not None else None
             src_model = src_meta.get("model") if isinstance(src_meta, dict) else None
+            runtime = src_meta.get("agent_runtime") if isinstance(src_meta, dict) else None
+            if isinstance(runtime, str) and runtime:
+                meta["agent_runtime"] = runtime
             if isinstance(src_model, dict) and src_model.get("model_name"):
                 meta["model"] = dict(src_model)
             session.metadata = meta

@@ -43,9 +43,6 @@ def drive(app, root):
     def snap(stage):
         assert tm.grab().save(str(root / f"stage-{stage}.png"))
 
-    def save():
-        write(root / "result.json", json.dumps(result, ensure_ascii=False))
-
     def members():
         return {m["agent_name"]: m["window_id"] for m in manager.get_members()}
 
@@ -95,7 +92,7 @@ def drive(app, root):
     stop = "timeout"
     last = None
     first_file = None
-    output = root / "data/workspaces/默认项目/totals.csv"
+    output = root / "data/workspaces/默认项目" / spec["artifact"]
     while monotonic() - t0 < spec["timeout"]:
         yield 110
         now = monotonic()
@@ -147,7 +144,6 @@ def drive(app, root):
         if team
         else [],
     }
-    save()
     yield 420
     snap("result")
     # 自动命名可能晚于主回复。计时已经停止，保留其真实用量再退出。
@@ -202,7 +198,6 @@ def drive(app, root):
         )
         result["history_counts"] = [len(s.get("messages") or []) for s in records()]
         result["restored_agent"] = chat._current_agent
-        save()
         if spec.get("follow_up"):
             write(root / "follow-up", "1")
             marker = "普通会话验证通过"
@@ -220,4 +215,5 @@ def drive(app, root):
                 and all(not rec.get("team_run_id") for rec in records())
             )
             snap("normal")
-            save()
+    # 成员跳转和离开阶段可能抛异常。只在整条路径正常结束后提交结果。
+    write(root / "result.json", json.dumps(result, ensure_ascii=False))

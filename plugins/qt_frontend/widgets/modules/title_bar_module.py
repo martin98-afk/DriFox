@@ -451,6 +451,7 @@ class TitleBarModule(UIModule):
         from ..balance_display import BalanceDisplay
         from ..coding_plan_ring import CodingPlanRing
         from ..context_usage_ring import ContextUsageRing
+        from ..live_component import bind_live_widget
 
         # host 弱耦合回调/属性（主程序路径解析为真实方法，测试 stub 缺失则兜底）
         _current_project = getattr(host, "_current_project", "")
@@ -581,6 +582,7 @@ class TitleBarModule(UIModule):
         # 是否打"无数据"日志，避免多标签页下无数据广播刷屏
         host._coding_plan_hidden = True
         host.context_usage_ring = ContextUsageRing(host)
+        bind_live_widget(host, "context_usage_ring")
 
         # 标题栏右侧：与窗口按钮留白（会话操作已内聚到标题下拉，不再占位）
         right_layout = QHBoxLayout()

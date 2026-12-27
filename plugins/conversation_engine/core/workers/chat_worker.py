@@ -3231,7 +3231,11 @@ class OpenAIChatWorker(dispatch.Worker):
                     self._read_batch = explicit_reads.queue_reads(self, current_messages)
                 strategy = self._runtime_strategy
                 # 插件自建请求只使用执行驱动、租约与本轮审计，不从历史提示推导补写或额外请求。
-                if strategy is None and not getattr(self, "runtime_isolated", False) and hasattr(self._runtime_audit(), "plan"):
+                if (
+                    strategy is None
+                    and not getattr(self, "runtime_isolated", False)
+                    and hasattr(self._runtime_audit(), "plan")
+                ):
                     from .runtime_strategy import Strategy
 
                     strategy = self._runtime_strategy = Strategy(self._runtime_audit())

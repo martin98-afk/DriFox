@@ -42,12 +42,15 @@ def hook(event, context):
     if event == "PreToolUse":
         ok = name in _ALLOWED
         if name in {"write", "read"}:
-            allowed = {"totals.csv"} if name == "write" else {"orders.csv", "totals.csv", "shipping.py", "credits.py"}
-            ok = filename in allowed and (wd / raw).resolve() == (wd / filename).absolute()
+            spec = json.loads((root / "case.json").read_bytes())
+            allowed = {spec["artifact"]}
+            if name == "read":
+                allowed.update(spec["inputs"])
+            ok = bool(filename) and filename in allowed and (wd / raw).resolve() == (wd / filename).absolute()
         if name == "create_thread":
             ok = args.get("environment", "local") == "local"
         if not ok:
-            return {"decision": "block", "output": "本次仅允许读取样本、写 totals.csv 和任务协作。不要调用其他工具。"}
+            return {"decision": "block", "output": "本次仅允许读样本、写指定交付文件、使用协作工具。"}
         return ""
     record = {
         "time": time.monotonic(),
@@ -56,6 +59,7 @@ def hook(event, context):
         "file": filename if name in {"write", "read"} else "",
         "session": context.get("session_id"),
         "sub": bool(context.get("is_subagent_call")),
+        "reported": bool(name == "team_task" and args.get("report")),
         "action": str(args.get("action") or "")[:30],
     }
     if name in {"subagent", "create_thread", "read_thread"}:

@@ -86,6 +86,59 @@ class SourceTests(unittest.TestCase):
 
         return live_source.refresh("example", self.directory, files, reload)
 
+    def test_isolated_pending_file_does_not_block_independent_save(self):
+        self.info["reload_groups"] = {"panel": ["view.py"], "loader": ["other.py"]}
+        self.make_file("other.py", "size = 1\nif !\n")
+        with self.assertRaises(SyntaxError):
+            self.refresh(self.extra)
+        self.make_file("view.py", SOURCE.replace('"a"', '"b"'))
+        self.assertTrue(self.refresh(self.path))
+        self.assertEqual(self.view.CAPTION, "b")
+        self.assertEqual(live_source._retry[self.directory], {self.extra})
+        report = live_source.reload_status("example")
+        self.assertEqual(report["state"], "partial")
+        self.assertEqual(report["pending"], ["other.py"])
+        self.assertEqual(report["applied"], ["view.py"])
+        self.make_file("other.py", "size = 2\n")
+        self.assertTrue(self.refresh(self.extra))
+        self.assertEqual(self.extra_module.size, 2)
+        self.assertNotIn(self.directory, live_source._retry)
+        self.assertEqual(live_source.reload_status("example")["state"], "committed")
+
+    def test_groups_commit_independent_changes_on_same_save_and_rollback_siblings(self):
+        self.info["reload_groups"] = {"panel": ["view.py"], "loader": ["other.py"]}
+        self.info["system_services"]["refresh"] = "update"
+
+        def refresh_views(changes, undo):
+            if any(item.module is self.extra_module for item in changes):
+                raise ValueError("unhealthy")
+
+        self.make_file("view.py", SOURCE.replace('"a"', '"b"'))
+        self.make_file("other.py", "size = 9\n")
+        with patch("drifox_zero.application._resolve", return_value=refresh_views):
+            with self.assertRaisesRegex(ValueError, "unhealthy"):
+                self.refresh(self.path, self.extra)
+        self.assertEqual(self.view.CAPTION, "b")
+        self.assertEqual(self.extra_module.size, 1)
+        self.assertEqual(live_source._retry[self.directory], {self.extra})
+        self.assertEqual(live_source.reload_status("example")["state"], "partial")
+
+    def test_cross_import_or_entry_keeps_groups_atomic(self):
+        self.info["reload_groups"] = {"panel": ["view.py"], "loader": ["other.py"]}
+        self.make_file("view.py", SOURCE.replace('"a"', '"b"'))
+        for code in ("from .view import CAPTION", "from . import view", "import plugins.example.view"):
+            self.make_file("other.py", f"{code}\nsize = object()\n")
+            with self.assertRaises(ValueError):
+                self.refresh(self.path, self.extra)
+            self.assertEqual(self.view.CAPTION, "a")
+        self.make_file("other.py", "size = 5\n")
+        self.make_file("services/__init__.py", "# changed\n")
+        self.assertFalse(self.refresh(self.path, self.extra, self.entry, accepted=False))
+        self.assertEqual(self.view.CAPTION, "a")
+        self.assertEqual(self.extra_module.size, 1)
+        self.assertTrue(self.refresh(self.path))
+        self.assertEqual(self.extra_module.size, 5)
+
     def test_existing_callback_follows_session_across_multiple_publications(self):
         from drifox_zero import turns
 

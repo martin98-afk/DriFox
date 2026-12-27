@@ -348,3 +348,28 @@ def test_background_tool_result_emits_event_for_kept_card(qapp):
         assert len(got) == 1
     finally:
         bus.unsubscribe("assistant_card.tool_result", _on_event)
+
+
+def test_review_only_uses_write_receipts_for_this_card(qtbot, rows, tmp_path, monkeypatch):
+    host = QWidget()
+    qtbot.addWidget(host)
+    host._get_current_workdir = lambda: tmp_path
+    host._current_session_id_for_extras = lambda: "original"
+    host._resolve_model_config_by_query = Mock(return_value={})
+    service = Mock()
+    receipts = Mock(return_value={"matched": 1, "verified": 1})
+    pool = {"subagent.run": service, "service.fox-runtime:receipts": receipts}
+    monkeypatch.setattr(panel_module, "pool_for", lambda *a, **kw: pool)
+    monkeypatch.setattr(panel_module.InfoBar, "success", Mock())
+    rows[0]["operations"][0]["call_id"] = "here"
+    panel = ui.FileChangesPanel(host)
+    panel.set_changes(rows, host, "original")
+    assert "回读核验" in panel.review.toolTip()
+    with qtbot.waitSignal(panel.reviewReady):
+        panel.review.click()
+    qtbot.waitUntil(panel.review.isEnabled)
+    receipts.assert_called_with("original", ["here"])
+    assert "独立审查" in service.execute_task.call_args.kwargs["task_description"]
+    pool.pop("service.fox-runtime:receipts")
+    panel.set_changes(rows, host, "original")
+    assert "Fox" not in panel.review.toolTip()

@@ -874,7 +874,7 @@ def prepare_changes(name, directory, paths, *, analyze=None) -> bool:
         _lock.release()
 
 
-def _plan(name, directory, paths, record):
+def _plan(name, directory, paths, record, checked):
     changes, snapshots = [], {}
     used = {}
     reload_entry = False
@@ -891,6 +891,8 @@ def _plan(name, directory, paths, record):
         if previous is None and not path.exists():
             continue
         source = _read_source(path)
+        if checked and source != checked.get(path):
+            raise RuntimeError(f"分组后源码再次改变 {path.name}")
         with _prepare_lock:
             plan = _prepared.get(path)
             if plan and (plan.previous is not previous or plan.source != source or plan.expires <= time.monotonic()):
@@ -966,8 +968,25 @@ def _finish_stage(record, stage=None):
         record.update(stage=stage, _since=now)
 
 
+def _refresh_group(name, directory, group, reload, record, epoch, manual, checked):
+    started = record["_since"] = time.perf_counter_ns()
+    try:
+        accepted = _apply_batch(name, directory, group, reload, record, epoch, manual, checked)
+        if accepted:
+            record.update(state="committed", generation=record["generation"] + 1)
+        else:
+            record["error_type"] = "RegistrationRejected"
+        return accepted
+    except Exception as exc:
+        record["error_type"] = type(exc).__name__[:64]
+        raise
+    finally:
+        _finish_stage(record)
+        record["elapsed_ms"] = round((time.perf_counter_ns() - started) / 1e6, 3)
+
+
 def refresh(name: str, directory: Path, paths, reload=None):
-    """先编译整批变更，后提交。任何失败还原原有函数、声明和现有视图。"""
+    """默认整批原子提交。显式独立的源码组各有事务，彼此不重试失败的视图回调。"""
     if not trusted_path(directory) or directory.name != name:
         raise PermissionError(f"不可信的服务目录 {directory}")
     directory = directory.resolve()
@@ -975,41 +994,74 @@ def refresh(name: str, directory: Path, paths, reload=None):
         if name in _refreshing:
             raise RuntimeError(f"插件 {name} 的源码更新尚未结束")
         epoch = _epoch
-        record = {
-            "stage": "source", "state": "retained", "error_type": "", "manual": not paths, "prepared": 0,
-            "generation": _receipts.get(name, {}).get("generation", 0), "views": False, "services": False,
-        }
+        manual = not paths
+        fresh = set(paths or (path for path in _sources if path.is_relative_to(directory)))
+        if any(not path.resolve().is_relative_to(directory) for path in fresh):
+            raise PermissionError(f"源码路径超出插件目录 {directory}")
+        pending = fresh | _retry.get(directory, set())
+        groups, checked = [pending], {}
+        if not manual and 1 < len(pending) <= _MAX_EVENTS:
+            from ._reload_groups import partition
+
+            groups, checked = partition(
+                directory, pending, bundled()[name].get("reload_groups"), _sources, _BATCH_BYTES
+            )
+        if not manual:
+            _retry[directory] = pending
+        generation = _receipts.get(name, {}).get("generation", 0)
         _refreshing.add(name)
-        started = record["_since"] = time.perf_counter_ns()
+        applied = set()
+        failure = error = None
+        record = {}
         try:
-            accepted = _apply_batch(name, directory, paths, reload, record, epoch)
-            if accepted:
-                record.update(state="committed", generation=record["generation"] + 1)
-            else:
-                record["error_type"] = "RegistrationRejected"
-            return accepted
-        except Exception as exc:
-            record["error_type"] = type(exc).__name__[:64]
-            raise
+            for group in groups:
+                if not manual and group.isdisjoint(fresh):
+                    continue
+                record = {
+                    "stage": "source", "state": "retained", "error_type": "", "manual": manual, "prepared": 0,
+                    "generation": generation, "views": False, "services": False,
+                }
+                try:
+                    accepted = _refresh_group(name, directory, group, reload, record, epoch, manual, checked)
+                except Exception as exc:
+                    if epoch is not _epoch or len(groups) == 1:
+                        raise
+                    error = error or exc
+                    accepted = False
+                if epoch is not _epoch:
+                    raise RuntimeError("源码更新期间宿主已停止")
+                if not accepted:
+                    failure = failure or record
+                    continue
+                generation = record["generation"]
+                applied.update(group)
+                pending = pending - group
+                if pending:
+                    _retry[directory] = pending
+                else:
+                    _retry.pop(directory, None)
+            if error is not None:
+                raise error
+            return failure is None
         finally:
             _refreshing.remove(name)
-            if epoch is _epoch:
-                _finish_stage(record)
-                record["elapsed_ms"] = round((time.perf_counter_ns() - started) / 1e6, 3)
-                _receipts[name] = record
+            if epoch is _epoch and record:
+                receipt = failure or record
+                if len(groups) > 1:
+                    if pending and applied:
+                        receipt["state"] = "partial"
+                    receipt.update(
+                        generation=generation,
+                        applied=sorted(p.relative_to(directory).as_posix() for p in applied),
+                        pending=sorted(p.relative_to(directory).as_posix() for p in pending),
+                    )
+                _receipts[name] = receipt
 
 
-def _apply_batch(name, directory, paths, reload, record, epoch):
+def _apply_batch(name, directory, batch, reload, record, epoch, manual, checked):
     with ReloadTransaction() as undo:
-        manual = not paths
-        batch = set(paths or (path for path in _sources if path.is_relative_to(directory)))
-        if any(not path.resolve().is_relative_to(directory) for path in batch):
-            raise PermissionError(f"源码路径超出插件目录 {directory}")
-        batch.update(_retry.get(directory, ()))
-        if not manual:
-            _retry[directory] = batch
         try:
-            changes, snapshots, reload_entry, candidate = _plan(name, directory, batch, record)
+            changes, snapshots, reload_entry, candidate = _plan(name, directory, batch, record, checked)
         except SyntaxError as exc:
             if exc.filename and Path(exc.filename).is_relative_to(directory):
                 record.update(file=str(Path(exc.filename).relative_to(directory)), line=exc.lineno, reason="syntax_error")
@@ -1084,7 +1136,6 @@ def _apply_batch(name, directory, paths, reload, record, epoch):
         for path in snapshots:
             linecache.cache.pop(str(path), None)
         _sources.update(snapshots)
-        _retry.pop(directory, None)
         undo.commit()
         logger.info("插件 %s 已更新 %d 份源码，替换 %d 项定义", name, len(snapshots), len(changes))
         return True

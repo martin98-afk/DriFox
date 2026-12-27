@@ -426,6 +426,8 @@ class TeamBoard(QWidget):
                     self._tasks = {t["id"]: t for t in tasks["items"]}
                     self._task_version = tasks["version"]
                     self._render_tasks()
+                elif self._detail_open and not self.tabs.currentIndex():
+                    self._show_detail()
                 if timeline is not None:
                     self._accept(timeline)
                 self._clear_summary()
@@ -595,6 +597,21 @@ class TeamBoard(QWidget):
             self._event_key = (event.mail_id, event.step)
         self._show_detail()
 
+    @staticmethod
+    def _owner_runtime(session_id):
+        if session_id:
+            try:
+                read = caps_for("service.fox-runtime:summary", plugin="team-board", surface="ui")
+                row = read(session_id) if callable(read) else None
+                if row:
+                    return (
+                        f"负责人最近一次 Fox 运行　{int(row['steps'])} 步　·　{int(row['verified'])} 条核验回执"
+                        f"　·　{int(row.get('failed', 0))} 次工具失败　·　{int(row['denied'])} 次拒绝"
+                    )
+            except Exception:
+                pass
+        return ""
+
     def _show_detail(self):
         from drifox_zero.sdk import member_label as _member_label
 
@@ -616,6 +633,8 @@ class TeamBoard(QWidget):
                 if task.get("blocked_reason"):
                     details.append("受阻原因　" + task["blocked_reason"])
                 details.append(f"创建于 {clock_text(task['created_at'])}　·　更新于 {clock_text(task['updated_at'])}")
+                if runtime := self._owner_runtime(task["window"]):
+                    details.append(runtime)
                 body = "\n".join(details)
                 result = task.get("report") or ""
                 for change in task.get("assignment_history", ()):

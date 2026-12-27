@@ -3597,7 +3597,16 @@ class ChatBackend:
         Args:
             trigger_hook: 是否触发 SessionStart hook。初始化时设为 False 避免重复触发。
         """
+        # 交接延续同一任务，只从受管源会话继承显式选择。普通新建继续跟随全局。
+        runtime = None
+        if handoff and (source_id := handoff.get("source_session_id")):
+            source = self._session_by_id(source_id)
+            source_meta = getattr(source, "metadata", None)
+            if isinstance(source_meta, dict):
+                runtime = source_meta.get("agent_runtime")
         session = self._session_manager.create_new_session()
+        if isinstance(runtime, str) and runtime:
+            session.metadata["agent_runtime"] = runtime
         self._owned_session_ids.add(str(session.session_id or ""))
         if self._ui_session_id:
             # UI 窗口路径：新建会话紧跟 UI 绑定（_chat_engine 等新会话引擎就绪）
