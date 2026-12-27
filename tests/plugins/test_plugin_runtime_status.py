@@ -275,6 +275,39 @@ def test_previous_failure_does_not_survive_explicit_component_reenable(plugin_re
     assert pm.runtime_snapshot(NAME)["state"] == "active"
 
 
+def test_host_observes_already_warmed_components_without_rescanning(plugin_reload_host, monkeypatch):
+    from plugins.conversation_engine.registries.context_policy_registry import ContextPolicyRegistry
+    from plugins.extension_host.loaders import runtime_component_loader as runtime
+
+    pm, host = plugin_reload_host
+    root = install(pm, "context_tiers", "budget_resolvers").parent.parent
+    for component in ("context_tiers", "budget_resolvers"):
+        write(root / component / "entry.py", "def register(registry): pass")
+    pm.rescan_plugin(NAME)
+    host._pm_for_deferred = pm
+    registry = ContextPolicyRegistry()
+    components = ("context_tiers", "budget_resolvers")
+    loaders = {key: runtime.RuntimeComponentLoader(key, registry) for key in components}
+    monkeypatch.setattr(runtime, "_LOADER_SPECS", {key: runtime._LOADER_SPECS[key] for key in components})
+    monkeypatch.setattr(runtime, "_persistent_loader", loaders.__getitem__)
+    monkeypatch.setattr(runtime, "_warmup_component_stamps", {})
+    monkeypatch.setattr(runtime, "_warmup_component_done", {})
+    calls = []
+
+    def scan():
+        calls.append(True)
+        loaders["context_tiers"]._occupied_by_source[f"plugin:{NAME}"] = {"test"}
+        return {NAME}
+
+    monkeypatch.setattr(loaders["context_tiers"], "scan_roots", scan)
+    monkeypatch.setattr(loaders["budget_resolvers"], "scan_roots", lambda: set())
+    assert runtime.warmup_component("context_tiers") == {NAME}
+    assert runtime.warmup_component("budget_resolvers") == set()
+    host._deferred_warmup_runtime_components()
+    assert pm.runtime_snapshot(NAME)["components"] == {"context_tiers": "active", "budget_resolvers": "unknown"}
+    assert calls == [True]
+
+
 def test_startup_observes_registrations_without_guessing_from_manifest(plugin_reload_host, monkeypatch):
     from plugins.extension_host import dependencies
     from plugins.extension_host.loaders import runtime_component_loader

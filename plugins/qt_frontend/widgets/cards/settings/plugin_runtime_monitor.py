@@ -165,7 +165,7 @@ class PluginRuntimeMonitor(QWidget):
                 self._page = 1
                 report = dependencies.inspect_plugins("overview", page=1, **params)
         except Exception as exc:
-            self._summary.setText(f"运行监控不可用（{type(exc).__name__}），请刷新或重启后再试")
+            self._summary.setText(f"运行监控不可用（{type(exc).__name__}），请核对宿主服务与授权后刷新")
             self._position.clear()
             self._previous.setEnabled(False)
             self._next.setEnabled(False)
@@ -258,6 +258,15 @@ def _describe(data):
         f"{data['name']}  ·  v{data['version']}  ·  {source}  ·  {'已启用' if data['enabled'] else '已停用'}"
         f"  ·  {data['scopes']} 个作用域 / {data['resources']} 项清理动作",
     ]
+    receipt = data.get("reload")
+    if receipt:
+        stages = {"source": "源码检查", "definitions": "定义替换", "views": "视图刷新", "services": "服务发布"}
+        if receipt["state"] == "committed":
+            result = "已提交"
+        else:
+            stage = stages.get(receipt["stage"], receipt["stage"])
+            result = f"{stage}失败（{receipt['error_type']}），仍用旧版"
+        lines.append(f"热更新 · 第 {receipt['generation']} 代 · {result}")
     if data["reason"]:
         lines.append(data["reason"])
     for key, reason in data["issues"].items():

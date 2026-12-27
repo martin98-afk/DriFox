@@ -960,6 +960,8 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
         }
         if clean_identity.get("name"):
             normalized["_identity"] = clean_identity
+    if isinstance(message.get("_subagent_mail"), dict) and message["_subagent_mail"]:
+        normalized["_subagent_mail"] = dict(message["_subagent_mail"])
 
     if role == "assistant":
         content = content_to_text(message.get("content", ""))

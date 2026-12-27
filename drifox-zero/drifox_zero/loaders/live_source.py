@@ -27,6 +27,12 @@ _retry: dict[Path, set[Path]] = {}
 _functions = (ast.FunctionDef, ast.AsyncFunctionDef)
 # 只允许撤回本轮在线引入的名字，不能删除应用启动时已有的导出。
 _introduced = WeakKeyDictionary()
+_receipts: dict[str, dict] = {}
+
+
+def reload_status(name: str) -> dict:
+    """每个随包插件只保留最后一次事务，不暴露路径、代码或异常正文。"""
+    return _receipts.get(name, {}).copy()
 
 
 class ReloadTransaction(ExitStack):
@@ -116,6 +122,7 @@ def clear() -> None:
         _sources.clear()
         _retry.clear()
         _introduced.clear()
+        _receipts.clear()
 
 
 def _key(node):
@@ -355,6 +362,19 @@ def _replace(item: Change, codes, undo):
     if isinstance(after, (ast.Assign, ast.AnnAssign)):
         if name.startswith("__") or after.value is None:
             raise ValueError(f"不可在线更换描述符 {name}")
+        if before is None and owner is item.module and isinstance(after.value, ast.Call):
+            from drifox_zero.application import _Link, link
+
+            call = after.value
+            if (
+                isinstance(call.func, ast.Name) and vars(owner).get(call.func.id) is link
+                and len(call.args) == 1 and not call.keywords
+                and isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, str)
+            ):
+                # _loaded 已校验模块文件。不能直接调 link()：那会绑定到加载器的内核身份。
+                plugin = owner.__name__.split(".")[1]
+                _install(item, _Link(call.args[0].value, plugin), undo)
+                return
         if before is not None and vars(owner).get(name) != _literal(before.value):
             raise ValueError(f"运行时已更改 {name}，保留当前值")
         _install(item, _literal(after.value), undo)
@@ -461,7 +481,27 @@ def refresh(name: str, directory: Path, paths, reload):
     if not trusted_path(directory) or directory.name != name:
         raise PermissionError(f"不可信的服务目录 {directory}")
     directory = directory.resolve()
-    with _lock, ReloadTransaction() as undo:
+    with _lock:
+        record = {
+            "stage": "source", "state": "retained", "error_type": "", "manual": not paths,
+            "generation": _receipts.get(name, {}).get("generation", 0), "views": False, "services": False,
+        }
+        try:
+            accepted = _apply_batch(name, directory, paths, reload, record)
+            if accepted:
+                record.update(state="committed", stage="commit", generation=record["generation"] + 1)
+            else:
+                record["error_type"] = "RegistrationRejected"
+            return accepted
+        except Exception as exc:
+            record["error_type"] = type(exc).__name__[:64]
+            raise
+        finally:
+            _receipts[name] = record
+
+
+def _apply_batch(name, directory, paths, reload, record):
+    with ReloadTransaction() as undo:
         manual = not paths
         batch = set(paths or (path for path in _sources if path.is_relative_to(directory)))
         if any(not path.resolve().is_relative_to(directory) for path in batch):
@@ -470,16 +510,21 @@ def refresh(name: str, directory: Path, paths, reload):
         if not manual:
             _retry[directory] = batch
         changes, snapshots, reload_entry = _plan(name, directory, batch)
+        record.update(files=len(snapshots), definitions=len(changes), stage="definitions")
         for item, codes in changes:
             _replace(item, codes, undo)
         action = bundled()[name]["system_services"].get("refresh")
         if action and changes:
             from drifox_zero.application import _resolve
 
+            record["stage"] = "views"
             _resolve(f"service.{name}:{action}")(tuple(item for item, _ in changes), undo)
-        if reload_entry or (manual and not snapshots):
+            record["views"] = True
+        if reload_entry or manual:
+            record["stage"] = "services"
             if not reload():
                 return False
+            record["services"] = True
         for path in snapshots:
             linecache.cache.pop(str(path), None)
         _sources.update(snapshots)

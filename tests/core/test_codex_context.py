@@ -328,6 +328,17 @@ def test_worker_retries_from_original_and_keeps_task(monkeypatch,message):
     assert worker._request_context.provider_limit==8192
 
 
+@pytest.mark.parametrize(("window", "server_limit"), [(8192, 16384), (16384, 8192)])
+def test_retry_limit_and_changed_model_window_use_the_smaller_cap(window, server_limit):
+    ctx = RequestContext()
+    ctx.provider_limit = server_limit
+    raw = [SYSTEM, user("old"), reply(" alpha" * 5200), user("task")]
+    config = {**CONFIG, "声明_上下文长度": window}
+    sent = ctx.project(raw, config, [], lambda req: "summary")
+    assert ctx.cache["active"] and raw[2] not in sent
+    assert config["声明_上下文长度"] == window
+
+
 def test_model_failure_does_not_commit_partial_segments():
     raw=[SYSTEM,user("old"),reply(" foo"*9000),user("current")]
     ctx=RequestContext()
@@ -542,6 +553,58 @@ def test_live_ring_does_not_predict_next_compaction(settings):
     # 设置页试跑保留预测行为。
     preview = ContextPipeline().project_for_ui(history, CONFIG, cache=ctx.cache)
     assert preview.compaction_cache["cutoff_index"] > ctx.cache["cutoff_index"]
+
+
+def test_window_follows_only_original_model_during_tool_loop(monkeypatch, settings):
+    from types import SimpleNamespace
+
+    from plugins.conversation_engine.core.modelmeta import selection
+    from plugins.conversation_engine.core.modelmeta.model_capabilities import resolve_context_limit
+
+    settings.update(codex_recent_tokens=0, codex_auto_compact_limit=85, codex_compact_unit="percent")
+    key = "test-a||example"
+    original = {"provider_name": "test-a", "模型名称": "example", "最大Token": 32000}
+    cfg = SimpleNamespace(
+        llm_saved_providers=SimpleNamespace(value={"a": original}),
+        llm_model_overrides=SimpleNamespace(value={key: {"最大Token": 1048576}}),
+    )
+    monkeypatch.setattr(selection, "base_settings", lambda: cfg)
+    config = selection.resolve_config({"a": original}, cfg.llm_model_overrides.value, "a", "example")
+    config["温度"] = 0.1
+    window = selection.ContextWindow(config)
+    ctx = RequestContext()
+    raw = [SYSTEM, user("old"), reply(" alpha" * 3200), user("task")]
+    summaries = []
+
+    def project(current):
+        return ctx.project(raw, current, [], lambda req: summaries.append(req) or "summary")
+
+    assert project(config) == raw
+    # 同名跨服务商、同服务商不同模型都不应影响正在运行的任务。
+    cfg.llm_model_overrides.value.update({"test-b||example": {"最大Token": 4000}, "test-a||other": {"最大Token": 5000}})
+    assert window.refresh(config) is config
+    cfg.llm_model_overrides.value[key] = {"最大Token": 550000, "温度": 0.9, "模型名称": "unrelated"}
+    updated = window.refresh(config)
+    assert resolve_context_limit(updated) == 550000 and resolve_context_limit(config) == 1048576
+    assert updated["温度"] == 0.1 and updated["模型名称"] == "example"
+    # 85% 时还没越线，后续只修改流水线阈值也要在同一个 worker 中生效。
+    raw.extend(group(0, 40))
+    ctx.prompt_tokens = 342189
+    assert project(updated) == raw and not summaries
+    settings.update(codex_auto_compact_limit=62)
+    raw.extend(group(1, 40))
+    ctx.prompt_tokens = 342189
+    sent = project(window.refresh(updated))
+    assert len(summaries) == 1 and sent[-4:] == raw[-4:] and raw[2] not in sent
+    # 显式声明覆盖普通设置。撤销声明、恢复旧版键、删除覆盖都不能留下旧上限。
+    cfg.llm_model_overrides.value[key]["声明_上下文长度"] = 800000
+    updated = window.refresh(updated)
+    assert resolve_context_limit(updated) == 800000
+    cfg.llm_model_overrides.value = {"example": {"最大Token": 36000}}
+    updated = window.refresh(updated)
+    assert resolve_context_limit(updated) == 36000
+    cfg.llm_model_overrides.value.clear()
+    assert resolve_context_limit(window.refresh(updated)) == 32000
 
 
 def test_worker_passes_measured_checkpoint_to_next_turn(settings, monkeypatch):

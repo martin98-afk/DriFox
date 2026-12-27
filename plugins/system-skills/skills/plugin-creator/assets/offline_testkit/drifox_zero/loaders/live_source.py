@@ -27,6 +27,12 @@ _retry: dict[Path, set[Path]] = {}
 _functions = (ast.FunctionDef, ast.AsyncFunctionDef)
 # 只允许撤回本轮在线引入的名字，不能删除应用启动时已有的导出。
 _introduced = WeakKeyDictionary()
+_receipts: dict[str, dict] = {}
+
+
+def reload_status(name: str) -> dict:
+    """每个随包插件只保留最后一次事务，不暴露路径、代码或异常正文。"""
+    return _receipts.get(name, {}).copy()
 
 
 class ReloadTransaction(ExitStack):
@@ -116,6 +122,7 @@ def clear() -> None:
         _sources.clear()
         _retry.clear()
         _introduced.clear()
+        _receipts.clear()
 
 
 def _key(node):
@@ -219,6 +226,14 @@ def _install(item, value, undo):
 def _withdraw(item, undo):
     owner, name = item.owner, item.name
     added = _introduced.get(owner, {})
+    if isinstance(item.before, ast.ImportFrom) and name not in added:
+        # 原始 from 引用不拥有源对象。只有它仍精确指向已加载模块的原属性时才能撤销。
+        expected = _import_value(item.before)
+        if name not in vars(owner) or vars(owner)[name] is not expected:
+            raise ValueError(f"不能在线删除已重绑定的导入 {name}")
+        undo.callback(setattr, owner, name, expected)
+        delattr(owner, name)
+        return
     expected = added.get(name)
     if isinstance(expected, ReferenceType):
         expected = expected()
@@ -229,24 +244,44 @@ def _withdraw(item, undo):
     delattr(owner, name)
 
 
-def _replace_import(item, undo):
-    node = item.after
+def _import_value(node):
     source = sys.modules.get(node.module)
     member = node.names[0].name
     # 不执行任何导入、模块级 __getattr__ 或延迟初始化代码。
     if type(source) is not types.ModuleType or member not in vars(source):
         raise ValueError(f"{node.module}.{member} 未就绪")
-    _install(item, vars(source)[member], undo)
+    return vars(source)[member]
+
+
+def _doc(nodes):
+    # 只有第一条字符串语句是文档。其它表达式仍按初始化代码检查。
+    if nodes and isinstance(nodes[0], ast.Expr):
+        value = nodes[0].value
+        if isinstance(value, ast.Constant) and isinstance(value.value, str):
+            return nodes[0], nodes[1:]
+    return None, nodes
 
 
 def _diff(module, owner, before, after):
+    previous_doc, before = _doc(before)
+    next_doc, after = _doc(after)
+    if sys.flags.optimize < 2 and (
+        (previous_doc is None) != (next_doc is None)
+        or previous_doc and next_doc and previous_doc.value.value != next_doc.value.value
+    ):
+        yield Change(module, owner, "__doc__", previous_doc, next_doc)
     old, old_other = _index(before)
     new, new_other = _index(after)
     if not _same(old_other, new_other):
         if owner is not module:
             raise ValueError(f"{owner.__name__} 的初始化语句改变，需要重新加载插件")
         definitions = {key[0] for key in old.keys() | new.keys()}
-        yield from _import_changes(module, old_other, new_other, definitions)
+        for change in _import_changes(module, old_other, new_other, definitions):
+            if change.after is None and any(
+                isinstance(node, ast.Name) and node.id == change.name for stmt in after for node in ast.walk(stmt)
+            ):
+                raise ValueError(f"移除的导入仍在使用 {change.name}")
+            yield change
     for key in old.keys() - new.keys():
         name, kind = key
         if name not in _introduced.get(owner, {}) or kind == "class" or any(k[0] == name for k in new):
@@ -290,7 +325,7 @@ def _literal(value):
     return result
 
 
-def _signature(code):
+def _signature(code, *, extra_keywords=0):
     # 已连接的槽和已保存的回调仍按旧的调用约定使用参数。
     flags = (
         inspect.CO_VARARGS
@@ -302,23 +337,44 @@ def _signature(code):
     return (
         code.co_argcount,
         code.co_posonlyargcount,
-        code.co_kwonlyargcount,
+        code.co_kwonlyargcount - extra_keywords,
         code.co_flags & flags,
-        code.co_varnames[code.co_posonlyargcount : code.co_argcount + code.co_kwonlyargcount],
+        code.co_varnames[code.co_posonlyargcount : code.co_argcount + code.co_kwonlyargcount - extra_keywords],
     )
 
 
 def _replace(item: Change, codes, undo):
     owner, name, before, after = item.owner, item.name, item.before, item.after
+    if name == "__doc__" and isinstance(before or after, ast.Expr):
+        current = vars(owner).get(name)
+        old_doc = before.value.value if before else None
+        if current == old_doc or (
+            isinstance(current, str) and old_doc is not None and inspect.cleandoc(current) == inspect.cleandoc(old_doc)
+        ):
+            _set(undo, owner, name, inspect.cleandoc(after.value.value) if after else None)
+        return
     if after is None:
         _withdraw(item, undo)
         return
     if isinstance(after, ast.ImportFrom):
-        _replace_import(item, undo)
+        _install(item, _import_value(after), undo)
         return
     if isinstance(after, (ast.Assign, ast.AnnAssign)):
         if name.startswith("__") or after.value is None:
             raise ValueError(f"不可在线更换描述符 {name}")
+        if before is None and owner is item.module and isinstance(after.value, ast.Call):
+            from drifox_zero.application import _Link, link
+
+            call = after.value
+            if (
+                isinstance(call.func, ast.Name) and vars(owner).get(call.func.id) is link
+                and len(call.args) == 1 and not call.keywords
+                and isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, str)
+            ):
+                # _loaded 已校验模块文件。不能直接调 link()：那会绑定到加载器的内核身份。
+                plugin = owner.__name__.split(".")[1]
+                _install(item, _Link(call.args[0].value, plugin), undo)
+                return
         if before is not None and vars(owner).get(name) != _literal(before.value):
             raise ValueError(f"运行时已更改 {name}，保留当前值")
         _install(item, _literal(after.value), undo)
@@ -347,8 +403,11 @@ def _replace(item: Change, codes, undo):
         old_code = fn.__code__
         if (old_code.co_freevars, old_code.co_qualname) != (code.co_freevars, code.co_qualname):
             raise ValueError(f"闭包结构发生变化 {qualname}")
+        # 只允许在末尾增加带默认值的仅关键字参数。旧槽位和调用方仍能按原约定调用。
+        added = max(0, code.co_kwonlyargcount - old_code.co_kwonlyargcount)
         if (
-            _signature(old_code) != _signature(code)
+            _signature(old_code) != _signature(code, extra_keywords=added)
+            or any(value is None for value in after.args.kw_defaults[old_code.co_kwonlyargcount :])
             or len(before.args.defaults) > len(after.args.defaults)
             or any(old is not None and new is None for old, new in zip(before.args.kw_defaults, after.args.kw_defaults))
         ):
@@ -422,7 +481,27 @@ def refresh(name: str, directory: Path, paths, reload):
     if not trusted_path(directory) or directory.name != name:
         raise PermissionError(f"不可信的服务目录 {directory}")
     directory = directory.resolve()
-    with _lock, ReloadTransaction() as undo:
+    with _lock:
+        record = {
+            "stage": "source", "state": "retained", "error_type": "", "manual": not paths,
+            "generation": _receipts.get(name, {}).get("generation", 0), "views": False, "services": False,
+        }
+        try:
+            accepted = _apply_batch(name, directory, paths, reload, record)
+            if accepted:
+                record.update(state="committed", stage="commit", generation=record["generation"] + 1)
+            else:
+                record["error_type"] = "RegistrationRejected"
+            return accepted
+        except Exception as exc:
+            record["error_type"] = type(exc).__name__[:64]
+            raise
+        finally:
+            _receipts[name] = record
+
+
+def _apply_batch(name, directory, paths, reload, record):
+    with ReloadTransaction() as undo:
         manual = not paths
         batch = set(paths or (path for path in _sources if path.is_relative_to(directory)))
         if any(not path.resolve().is_relative_to(directory) for path in batch):
@@ -431,16 +510,21 @@ def refresh(name: str, directory: Path, paths, reload):
         if not manual:
             _retry[directory] = batch
         changes, snapshots, reload_entry = _plan(name, directory, batch)
+        record.update(files=len(snapshots), definitions=len(changes), stage="definitions")
         for item, codes in changes:
             _replace(item, codes, undo)
         action = bundled()[name]["system_services"].get("refresh")
         if action and changes:
             from drifox_zero.application import _resolve
 
+            record["stage"] = "views"
             _resolve(f"service.{name}:{action}")(tuple(item for item, _ in changes), undo)
-        if reload_entry or (manual and not snapshots):
+            record["views"] = True
+        if reload_entry or manual:
+            record["stage"] = "services"
             if not reload():
                 return False
+            record["services"] = True
         for path in snapshots:
             linecache.cache.pop(str(path), None)
         _sources.update(snapshots)

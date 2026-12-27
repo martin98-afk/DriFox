@@ -12,7 +12,7 @@ _SCHEMA = {
         "description": (
             "只读排查当前 DriFox 进程的插件运行状态、能力池与依赖。"
             "overview 查插件，issues_only=true 查装卸异常、等待及失败绑定；"
-            "detail 按插件名查组件、缺失服务 missing、上下游、占用和耗时；"
+            "detail 查组件、热更新回执 reload、缺失服务 missing、上下游、占用和耗时；"
             "capabilities 按关键词查能力 ID、提供者、入口、风险与注册情况，指定 plugin 可对照声明。"
             "已注册不等于获授权。历史统计不代表当前故障。不可执行能力或修改插件。"
         ),

@@ -142,6 +142,9 @@ def _detail(row, status, info, plugins, graph, services, bindings, samples, task
         "metrics": sorted(samples, key=lambda m: (-m["max_ms"], m["operation"])),
     }
     detail = {**row, **status, "overrides": info.overridden_by, "tasks": tasks, "page": page}
+    from drifox_zero.loaders.live_source import reload_status
+
+    detail["reload"] = reload_status(info.name) if info.is_system else {}
     detail["has_more"] = any(len(items) > page * limit for items in sections.values())
     for key, items in sections.items():
         detail[key] = items[(page - 1) * limit : page * limit]

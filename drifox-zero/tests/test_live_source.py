@@ -142,6 +142,40 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(label(), "-b9")
         self.assertEqual(self.reloads, [])
 
+    def test_live_link(self):
+        from drifox_zero.application import link
+
+        self.view.link = link
+        self.make_file("view.py", SOURCE + '\ninspect_plugins = link("service.example:inspect")\n')
+        self.assertTrue(self.refresh(self.path))
+        self.assertEqual(self.view.inspect_plugins._name, "example")
+        self.assertEqual(self.view.inspect_plugins._cid, "service.example:inspect")
+        self.make_file("view.py", SOURCE)
+        self.assertTrue(self.refresh(self.path))
+        self.assertFalse(hasattr(self.view, "inspect_plugins"))
+
+    def test_manual_retry_republishes_even_with_pending_sources(self):
+        live_source.clear()
+        live_source.track("example", self.directory)
+        self.make_file("other.py", "size = 2\n")
+        self.assertTrue(self.refresh())
+        self.assertEqual(self.reloads, ["entry"])
+
+    def test_reload_receipt(self):
+        self.make_file("services/__init__.py", "pass\n")
+        self.assertFalse(self.refresh(self.entry, accepted=False))
+        record = live_source.reload_status("example")
+        self.assertEqual(record["stage"], "services")
+        self.assertEqual(record["state"], "retained")
+        self.assertTrue(self.refresh(self.entry))
+        self.assertEqual(live_source.reload_status("example")["state"], "committed")
+        self.make_file("view.py", "private_secret = \n")
+        with self.assertRaises(SyntaxError):
+            self.refresh(self.path)
+        record = live_source.reload_status("example")
+        self.assertEqual(record["error_type"], "SyntaxError")
+        self.assertNotIn("private_secret", str(record))
+
     def test_batch_is_retried_on_single_file_fix(self):
         self.make_file("view.py", SOURCE.replace('"a"', '"b"'))
         self.make_file("other.py", "size =\n")

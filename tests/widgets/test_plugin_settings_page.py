@@ -88,6 +88,42 @@ def _pump(app, times: int = 8) -> None:
         app.processEvents()
 
 
+def test_live_migration_preserves_existing_widgets_and_rolls_back(env, qapp):
+    from drifox_zero.loaders.live_source import ReloadTransaction
+
+    page = page_mod.PluginSettingsPage()
+    page.reload(force=True)
+    _pump(qapp)
+    page._search.setText("git")
+    detail = page._detail
+    row = page._sidebar_layout.takeAt(0).layout()
+    row.removeWidget(page._search)
+    page._monitor_button.setParent(None)
+    page._sidebar_layout.insertWidget(0, page._search)
+    del page._monitor_button, page._monitor
+    body = page._settings_body
+    page.layout().removeWidget(body)
+    page._panes = page_mod.QHBoxLayout()
+    page._panes.addWidget(page._sidebar)
+    page._panes.addWidget(page._detail_frame, 1)
+    page.layout().addLayout(page._panes, 1)
+    del page._settings_body
+    with ReloadTransaction() as undo:
+        page.refresh_live(undo=undo)
+        assert page._monitor_button.text() == "运行监控"
+    assert not hasattr(page, "_monitor_button")
+    assert page._sidebar_layout.itemAt(0).widget() is page._search
+    assert page.layout().itemAt(0).layout() is page._panes
+    with ReloadTransaction() as undo:
+        page.refresh_live(undo=undo)
+        page.refresh_live(undo=undo)
+        undo.commit()
+    assert page._detail is detail and page._search.text() == "git"
+    assert page._panes.parentWidget() is page._settings_body
+    assert page._sidebar_layout.itemAt(0).layout().count() == 2
+    page.deleteLater()
+
+
 def test_lists_all_plugins_including_without_schema(env, qapp):
     page = page_mod.PluginSettingsPage()
     page.reload(force=True)

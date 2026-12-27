@@ -290,7 +290,10 @@ class SettingsPageBridge(QObject):
 
     @pyqtSlot(int)
     def reportHeight(self, height: int) -> None:
-        self._page.commit_height(height)
+        from PyQt5 import sip
+
+        if not sip.isdeleted(self._page):
+            self._page.commit_height(height)
 
     @pyqtSlot(int)
     def setScrollTop(self, y: int) -> None:
@@ -871,7 +874,12 @@ class SettingsWebPage(QWidget):
             # 还逼 Servo 合成一张与内容不符的大表面（实测桥回执 53ms -> 1170ms）。
             self._request_height()
             return
+        from PyQt5 import sip
+
         cap = self._height_cap()
+        # 测量可能触发延迟导入和旧设置卡回收，入口时存活不代表此时仍存活。
+        if sip.isdeleted(self):
+            return
         inner = self._content_height > cap
         viewport = 0
         if inner:
@@ -898,6 +906,8 @@ class SettingsWebPage(QWidget):
             self.setFixedHeight(target)
         finally:
             self._applying_height = False
+        if sip.isdeleted(self):
+            return
         QTimer.singleShot(0, self._sync_render_visibility)
         self._schedule_menu_space()
         if self._scroll_restore is not None:

@@ -328,7 +328,10 @@ class RequestContext:
     ) -> list[dict]:
         """按完整请求做只读投影。需要模型摘要时先离开纯投影，再把结果交还同一插件处理。"""
         if self.provider_limit:
-            config = {**config, "声明_上下文长度": self.provider_limit}
+            from ..modelmeta.model_capabilities import resolve_context_limit
+
+            # 先前服务商报出的上限不能放宽本轮新调小的窗口。
+            config = {**config, "声明_上下文长度": min(self.provider_limit, resolve_context_limit(config))}
         model = str(config.get("模型名称") or config.get("model") or "gpt-4")
         tools_tokens = base_tokens.count_tools_tokens(tools, model) if tools else 0
         reported = None

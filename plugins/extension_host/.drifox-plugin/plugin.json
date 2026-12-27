@@ -127,6 +127,9 @@
     "builtin_reloaders.py": [
       "services"
     ],
+    "runtime_status.py": [
+      "services"
+    ],
     "host.py": [
       "services"
     ],

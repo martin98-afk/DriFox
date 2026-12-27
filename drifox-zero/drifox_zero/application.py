@@ -66,7 +66,9 @@ def _distribution_grants(name: str, revision: int, size: int) -> frozenset[str]:
 
 def _grants(name: str):
     if name in bundled():
-        return bundled()[name]["capabilities"]
+        # 重扫后只认经过可信路径校验和撤权处理的本代策略；启动清单仅用于首次装配。
+        policy = CapabilityRegistry.get_instance()._runtime_policies.get(name)
+        return policy if policy is not None else bundled()[name]["capabilities"]
     path = (root() / "plugins").resolve() / name / ".drifox-plugin/plugin.json"
     stat = path.stat()
     return _distribution_grants(name, stat.st_mtime_ns, stat.st_size)

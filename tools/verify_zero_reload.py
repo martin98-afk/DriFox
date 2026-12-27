@@ -1,9 +1,10 @@
 """在临时分发目录中启动实际桌面入口，通过文件监听器验证原窗口的热更新。
 
-运行 .venv/bin/python tools/verify_zero_reload.py [--stream | --handoff | --stress | --history | --subagent | --mailbox] [--artifacts 输出目录]。
+运行 .venv/bin/python tools/verify_zero_reload.py [--stream | --handoff | --stress | --history | --subagent | --mailbox | --context] [--artifacts 输出目录]。
 --stream 通过本机测试模型同时验证桌面与 IM 的实际消息投递。
 --handoff 在同一个临时用户目录里由 Qt、独立 JS 子进程、HTTP 客户端依次续聊，再由 Qt 恢复。
 --history 在真实的侧栏点选会话，检查文件变更和异常回滚后仍然能切换。
+--context 在流式请求中调小窗口和阈值，检查同一轮的摘要、工具配对和用量圆环。
 --stress 连续执行 50 次有效布局更新和 10 次回滚。
 不会写入开发工作树、载入用户配置或操作系统桌面。
 """
@@ -22,10 +23,21 @@ from contextlib import ExitStack
 from pathlib import Path
 
 
-def verify(artifacts: Path | None = None, *, stream: bool = False, stress: bool = False, history: bool = False, handoff: bool = False, subagent: bool = False, mailbox: bool = False, backend_python: str = ""):
-    if sum((stream, stress, history, handoff, subagent, mailbox)) > 1:
+def verify(
+    artifacts: Path | None = None,
+    *,
+    stream: bool = False,
+    stress: bool = False,
+    history: bool = False,
+    handoff: bool = False,
+    subagent: bool = False,
+    mailbox: bool = False,
+    context: bool = False,
+    backend_python: str = "",
+):
+    if sum((stream, stress, history, handoff, subagent, mailbox, context)) > 1:
         raise ValueError("不同场景需要分别验证")
-    stream = stream or handoff or subagent or mailbox
+    stream = stream or handoff or subagent or mailbox or context
     project = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory(prefix="drifox-zero-") as directory, ExitStack() as stack:
         root = Path(directory).resolve()
@@ -51,7 +63,9 @@ def verify(artifacts: Path | None = None, *, stream: bool = False, stress: bool 
         elif stream:
             from tools.verify_zero_stream import loopback
 
-            stack.enter_context(loopback(project, root, handoff=handoff, subagent=subagent, mailbox=mailbox))
+            stack.enter_context(
+                loopback(project, root, handoff=handoff, subagent=subagent, mailbox=mailbox, context=context)
+            )
         else:
             from tools.verify_zero_services import prepare_consumer
 
@@ -789,6 +803,7 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--stress", action="store_true", help="连续更新工具栏并检查旧控件回收和信号次数")
     mode.add_argument("--stream", action="store_true", help="发送消息，在收到回复期间修改输入区，同时验证本机 IM")
+    mode.add_argument("--context", action="store_true", help="流式工具请求跨越压缩线后自动生成并使用摘要")
     mode.add_argument("--mailbox", action="store_true", help="验证 send_parent 汇报、提问、回答与最终通知")
     mode.add_argument("--subagent", action="store_true", help="实际派发 build 子代理并列出项目顶层目录")
     mode.add_argument("--history", action="store_true", help="实际点击桌面历史会话侧栏")

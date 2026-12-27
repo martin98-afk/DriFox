@@ -39,6 +39,7 @@ from .provider_profile import get_provider_profile
 # 字段名候选（按这个顺序查 llm_config 里的显式值）
 # =============================================================================
 _CONTEXT_LIMIT_KEYS = ("最大Token", "context_limit", "上下文长度", "max_context_tokens")
+CONTEXT_WINDOW_KEYS = ("声明_上下文长度", *_CONTEXT_LIMIT_KEYS)
 
 # 绝对输出上限兜底值（仅当插件未声明 absolute_limit **且** family 能力链也拿不到时生效）。
 # 语义：防止用户填出明显错误的极值（如 99999999）打爆请求。

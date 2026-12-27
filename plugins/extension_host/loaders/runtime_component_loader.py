@@ -962,6 +962,28 @@ def warmup_component(
     return loaded
 
 
+def warmup_host_components() -> Dict[str, Set[str]]:
+    """宿主收编本轮和先前预热的实际注册。重复预热仍不扫描、不重新执行插件入口。"""
+    loaded = warmup_runtime_components() or {}
+    with _warmup_once_lock:
+        earlier = [
+            (key, stamp(), _warmup_component_done[key])
+            for key, stamp in _warmup_component_stamps.items()
+            if key not in loaded
+        ]
+    for key, loader, done in earlier:
+        if loader is None or not done.wait(timeout=2.0):
+            continue
+        with _warmup_once_lock:
+            if _warmup_component_done.get(key) is not done or key not in _warmup_component_stamps:
+                continue
+        with loader._scan_lock:
+            loaded[key] = {
+                source.removeprefix("plugin:") for source, items in loader._occupied_by_source.items() if items
+            }
+    return loaded
+
+
 def warmup_runtime_components() -> Dict[str, Set[str]]:
     """启动期一次性加载五类运行时组件（系统插件 plugins/system 提供默认实现）。
 

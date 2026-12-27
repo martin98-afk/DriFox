@@ -162,10 +162,11 @@ from ..modelmeta.model_refresh_service import (
     STATUS_UNREACHABLE,
 )
 from ..modelmeta.provider_profile import get_provider_profile, resolve_extra_headers
-from ...dependencies import tool_call_parser
+from ..modelmeta.selection import ContextWindow
+from ...dependencies import tool_call_parser, tool_result_persister
 from ...dependencies import perf_jsonl
 from ...dependencies import base_tokens
-from .cache_tracker import CacheHitRateTracker
+from .cache_tracker import AggregatedCacheStats, CacheHitRateTracker
 from .chat_worker_state import ChatWorkerState
 from .worker_event_bus import WorkerEvent, WorkerEventBus
 
@@ -566,7 +567,7 @@ class OpenAIChatWorker(dispatch.Worker):
         self._max_param_retry_count = 10  # 最多重试10次（每收到一个 chunk 重试一次）
         self._cache_tracker = CacheHitRateTracker()  # 缓存命中率追踪器
         # ========== 工具结果持久化 (懒加载, 按 session_id 隔离) ==========
-        self._result_persister: Optional["ToolResultPersister"] = None
+        self._result_persister: Optional["tool_result_persister.ToolResultPersister"] = None
         self._last_persist_stats: Optional[Dict[str, Any]] = None
         # 同步设置模型名称，用于模型感知的成本计算
         model_name = str(self.llm_config.get("模型名称", "") or "")
@@ -633,7 +634,7 @@ class OpenAIChatWorker(dispatch.Worker):
         # Stop hook 续命时保存上轮的完整响应文本，避免续命后第二轮覆盖丢失
         self._prev_stophook_response: Optional[str] = None
 
-    def _get_persister(self) -> Optional["ToolResultPersister"]:
+    def _get_persister(self) -> Optional["tool_result_persister.ToolResultPersister"]:
         """
         懒加载工具结果持久化器 (按 session_id 隔离)
 
@@ -642,14 +643,11 @@ class OpenAIChatWorker(dispatch.Worker):
         """
         if self._result_persister is None:
             try:
-                from ...dependencies import tool_result_persister
-                ToolResultPersister = tool_result_persister.ToolResultPersister
-
                 # 优先用 worker 当前 session_id, 兜底用 "default"
                 session_id = (
                     getattr(self, "_current_session_id", None) or getattr(self, "session_id", None) or "default"
                 )
-                self._result_persister = ToolResultPersister(session_id=str(session_id))
+                self._result_persister = tool_result_persister.ToolResultPersister(session_id=str(session_id))
             except Exception as e:
                 logger.exception(f"[Persist] 初始化失败: {e}")
                 return None
@@ -3102,7 +3100,7 @@ class OpenAIChatWorker(dispatch.Worker):
 
             # 开始新对话时，清理 round 缓存，但保留 session 缓存
             self._permission_cache.clear_round()
-            budget = resolve_context_budget(self.llm_config)
+            window = ContextWindow(self.llm_config)
 
             # [MEM] 启动快照
             self._mem_snapshot("start", msg_count=len(current_messages), session_count=len(current_session_messages))
@@ -3173,6 +3171,8 @@ class OpenAIChatWorker(dispatch.Worker):
                 # 消费队列中的 PostToolUse 等 hook 消息（来自 tool_executor）
                 self._inject_pending_hook_messages(session_messages_target=current_session_messages)
 
+                # 工具返回时设置可能已变动。投影和发送前校验共用新窗口。
+                self.llm_config = window.refresh(self.llm_config)
                 # ====== PreAssistantMessage hook：每次 API 调用前触发 ======
                 self._trigger_worker_hook(
                     "PreAssistantMessage",
@@ -3196,7 +3196,11 @@ class OpenAIChatWorker(dispatch.Worker):
                 # 明确的文本读取或符号查找可直接进入工具循环。只省去模型选工具的一次往返，
                 # 仍走权限、插话、Hook、结果投影和持久化。该轮没有模型用量或首字计时。
                 self._read_batch = None
-                if self._loop_round_count == 1 and not self._stop_hook_active and budget >= 16384:
+                if (
+                    self._loop_round_count == 1
+                    and not self._stop_hook_active
+                    and resolve_context_budget(self.llm_config) >= 16384
+                ):
                     from ...dependencies import explicit_reads
 
                     self._read_batch = explicit_reads.queue_reads(self, current_messages)
@@ -3305,6 +3309,9 @@ class OpenAIChatWorker(dispatch.Worker):
                         )
                     except (ValueError, TypeError, RuntimeError):
                         ctx_count = 0
+                # 请求发出后用户也可能调整窗口，避免旧分母覆盖界面并传给本轮工具。
+                self.llm_config = window.refresh(self.llm_config)
+                budget = resolve_context_budget(self.llm_config)
                 self._last_context_token_count = ctx_count
                 self._projected_usage = (ctx_count, budget) if ctx_count > 0 and budget > 0 else None
                 if ctx_count > 0 and budget > 0:

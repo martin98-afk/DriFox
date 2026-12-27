@@ -81,3 +81,12 @@ def test_child_report_question_and_completion_reach_parent_without_manual_pollin
     ]
     assert result["deliveries"] == 4
     assert result["draft"] and result["same_session"] and result["reloaded"]
+
+
+@pytest.mark.ui
+def test_tool_loop_applies_changed_window_and_compacts_before_followup():
+    result = verify(context=True)
+    assert result["steps"] == ["seed", "list", "summary", "continue"]
+    assert result["summary"] and not result["old"] and result["tool"]
+    assert result["before"] > result["threshold"] > result["after"]
+    assert result["budget"] == 522500

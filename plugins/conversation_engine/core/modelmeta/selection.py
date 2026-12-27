@@ -46,6 +46,15 @@ def provider_models(config: dict, cid: str) -> list[str]:
     return models
 
 
+def _model_overrides(overrides: dict, provider: str, model: str) -> dict:
+    if not model:
+        return {}
+    values = overrides.get(f"{provider}||{model}")
+    if values is None:
+        values = overrides.get(model)
+    return values if isinstance(values, dict) else {}
+
+
 def resolve_config(configs: dict, overrides: dict, config_id: str, model_name: str) -> dict:
     cid = config_id or provider_profile.chat_fallback_candidate(configs)
     if cid not in configs:
@@ -54,10 +63,7 @@ def resolve_config(configs: dict, overrides: dict, config_id: str, model_name: s
     if model_name:
         config["模型名称"] = model_name
     pname = config.get("provider_name", cid)
-    values = overrides.get(f"{pname}||{model_name}")
-    if values is None:
-        values = overrides.get(model_name, {})
-    values = (values or {}) if model_name else {}
+    values = _model_overrides(overrides, pname, model_name)
     declared = {k: values[k] for k in model_capabilities.DECLARED_CAPABILITY_KEYS if k in values}
     config = model_capabilities.apply_model_defaults(config, model_name, declared=declared, provider=pname)
     config.update(values)
@@ -67,6 +73,45 @@ def resolve_config(configs: dict, overrides: dict, config_id: str, model_name: s
             for key in ("思考模式", "思考等级", "思考预算"):
                 config.pop(key, None)
     return config
+
+
+class ContextWindow:
+    """只跟踪本轮模型的窗口覆盖。流内固定连接、凭据和生成参数，续请求使用新窗口。"""
+
+    def __init__(self, config: dict):
+        self._cid = config.get("config_id", "")
+        self._provider = config.get("provider_name") or self._cid
+        self._model = config.get("模型名称") or config.get("model")
+        self._values = self._read()
+
+    def _read(self) -> dict:
+        if not self._provider or not self._model:
+            return {}
+        overrides = base_settings().llm_model_overrides.value or {}
+        values = _model_overrides(overrides, self._provider, self._model)
+        return {key: values[key] for key in model_capabilities.CONTEXT_WINDOW_KEYS if key in values}
+
+    def refresh(self, config: dict) -> dict:
+        values = self._read()
+        if values == self._values:
+            return config
+        # 删除覆盖时按同一服务商的默认值重算，不能从当前前台选中的模型取值。
+        updated = config.copy()
+        removed = self._values.keys() - values.keys()
+        if removed:
+            saved = (base_settings().llm_saved_providers.value or {}).get(self._cid)
+            source = {"provider_name": self._provider}
+            if saved is not None and saved.get("provider_name", self._cid) == self._provider:
+                source = provider_configs({self._cid: saved})[self._cid]
+            defaults = model_capabilities.apply_model_defaults(source, self._model, provider=self._provider)
+            for key in removed:
+                if key in defaults:
+                    updated[key] = defaults[key]
+                else:
+                    updated.pop(key, None)
+        updated.update(values)
+        self._values = values
+        return updated
 
 
 class ModelSelection:

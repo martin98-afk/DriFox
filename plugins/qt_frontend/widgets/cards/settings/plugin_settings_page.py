@@ -1016,6 +1016,58 @@ class PluginSettingsPage(QWidget):
 
     # ── 数据与刷新 ────────────────────────────────────────
 
+    def refresh_live(self, *, undo) -> None:
+        """迁移旧布局，不重跑构造器，不销毁正在编辑的设置卡。"""
+        if "_settings_body" not in self.__dict__:
+            outer = self.layout()
+            index = outer.indexOf(self._panes)
+            if index < 0:
+                raise RuntimeError("插件设置主体不在原布局中")
+            body = QWidget(self)
+            wrapper = QVBoxLayout(body)
+            wrapper.setContentsMargins(0, 0, 0, 0)
+
+            def restore_body():
+                wrapper.removeItem(self._panes)
+                outer.removeWidget(body)
+                outer.insertLayout(index, self._panes, 1)
+                body.hide()
+                body.deleteLater()
+                del self._settings_body
+
+            self._settings_body = body
+            undo.callback(restore_body)
+            outer.removeItem(self._panes)
+            wrapper.addLayout(self._panes)
+            outer.insertWidget(index, body, 1)
+        if "_monitor_button" not in self.__dict__:
+            sidebar = self._sidebar_layout
+            position = sidebar.indexOf(self._search)
+            if position < 0:
+                raise RuntimeError("插件搜索框不在原布局中")
+            button = PushButton("运行监控", self._sidebar)
+            button.clicked.connect(self._open_monitor)
+            row = QHBoxLayout()
+            row.setSpacing(6)
+
+            def restore_search():
+                row.removeWidget(self._search)
+                sidebar.removeItem(row)
+                sidebar.insertWidget(position, self._search)
+                button.hide()
+                button.deleteLater()
+                row.deleteLater()
+                del self._monitor_button, self._monitor
+
+            self._monitor = None
+            self._monitor_button = button
+            undo.callback(restore_search)
+            sidebar.removeWidget(self._search)
+            row.addWidget(self._search, 1)
+            row.addWidget(button)
+            sidebar.insertLayout(position, row)
+        self._size_sidebar()
+
     def _open_monitor(self) -> None:
         if self._monitor is None:
             from .plugin_runtime_monitor import PluginRuntimeMonitor

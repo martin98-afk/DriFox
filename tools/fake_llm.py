@@ -146,6 +146,8 @@ class _Handler(BaseHTTPRequestHandler):
 
         def _send(delta: Dict[str, Any], finish: Any = None) -> None:
             payload = dict(base)
+            if finish and (tokens := getattr(self, "prompt_tokens", 0)):
+                payload["usage"] = {"prompt_tokens": tokens, "completion_tokens": 12, "total_tokens": tokens + 12}
             payload["choices"] = [{"index": 0, "delta": delta, "finish_reason": finish}]
             self.wfile.write(f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8"))
             self.wfile.flush()

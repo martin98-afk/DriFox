@@ -52,6 +52,28 @@ def _query(reg):
     return pool[INSPECT]
 
 
+def test_live_runtime_grant(env, monkeypatch):
+    from drifox_zero import application
+
+    pm, reg = env
+    name = "qt_frontend"
+    info = PluginInfo(name, {"name": name, "capabilities": [INSPECT]}, ROOT / "plugins" / name, plugin_type="system")
+    pm._plugins[name] = info
+    original = application.bundled()
+    stale = {**original, name: {**original[name], "capabilities": []}}
+    monkeypatch.setattr(application, "bundled", lambda: stale)
+    handle = application._Link(INSPECT, name)
+    reg.invalidate_declared(name)
+    assert handle()["total"] == 5
+    info.manifest["capabilities"] = []
+    reg.invalidate_declared(name)
+    with pytest.raises((PermissionError, CapabilityDenied)):
+        handle()
+    info.manifest["capabilities"] = [INSPECT]
+    reg.invalidate_declared(name)
+    assert handle()["total"] == 5
+
+
 def test_manifest_grant_and_revocation_are_enforced(env):
     pm, reg = env
     query = _query(reg)

@@ -35,6 +35,7 @@ from ..modelmeta.model_capabilities import (
     resolve_model_capabilities,
 )
 from ..modelmeta.provider_profile import get_provider_profile, resolve_extra_headers
+from ..modelmeta.selection import ContextWindow
 from ...dependencies import tool_call_parser
 from ...contracts.loop_policy import LoopDecision, LoopState
 from ...contracts.request_control import MAX_SENDS, RequestControl
@@ -808,6 +809,7 @@ class SubAgentExecutor(dispatch.Worker):
         self._end_turn_requested = False
         # LoopPolicy：轮数上限（per-agent steps 优先，激活策略兜底，默认 30）
         round_limit = self._resolve_round_limit()
+        window = ContextWindow(llm_config)
 
         while not self._is_cancelled:
             if not self._wait_if_paused():
@@ -817,6 +819,8 @@ class SubAgentExecutor(dispatch.Worker):
                 if pending:
                     self._append_to_api_cache(pending)
 
+            llm_config = window.refresh(llm_config)
+            self.llm_config = llm_config
             # 每次迭代开始前刷新活跃时间（即将调 API，算作活跃）
             self._last_activity_time = time.time()
 
@@ -1542,7 +1546,7 @@ class SubAgentExecutor(dispatch.Worker):
         # perf(net): per-task 复用 client——此前每次 API 调用新建 OpenAI client
         # （免 key 路径还新建 httpx.Client+transport）= N 轮工具循环 N 次
         # TCP+TLS 握手（远端 https ~100-300ms/轮，10 轮 ≈ 1-3s 纯握手）。
-        # llm_config 任务内恒定（仅 __init__/run() 防御两处写入），缓存安全；
+        # 任务内只更新窗口长度，连接和认证参数恒定，缓存安全；
         # 任务结束由 run() finally 在本 worker 线程内 close（对齐 chat_worker
         # _close_http_client 惯例：client 留给主线程 gc 析构会卡主线程 695ms）
         native = getattr(transport, "native_http_client", False) is True

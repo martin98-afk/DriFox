@@ -332,6 +332,9 @@ class ChatSession:
         hook_event = kwargs.get("_hook_event")
         if hook_event:
             msg["_hook_event"] = hook_event
+        sm_meta = kwargs.get("_subagent_mail")
+        if isinstance(sm_meta, dict) and sm_meta:
+            msg["_subagent_mail"] = dict(sm_meta)
         # 图片附件路径标记：仅记录用户主动上传/粘贴的图片，供 UI 恢复会话时
         # 渲染气泡上方缩略图预览（消息级字段，API 序列化只取 role/content，不会泄漏）
         atts = kwargs.get("_image_attachments")

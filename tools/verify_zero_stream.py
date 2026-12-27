@@ -16,10 +16,15 @@ _CHUNKS = 40
 
 
 @contextmanager
-def loopback(project, root, *, handoff=False, subagent=False, mailbox=False):
+def loopback(project, root, *, handoff=False, subagent=False, mailbox=False, context=False):
     """在临时数据目录安装一个普通下游平台。仅监听本机随机端口。"""
     requests = []
-    if mailbox:
+    if context:
+        from tools.verify_zero_context import ContextRun
+
+        delegate = ContextRun(project, root)
+        shutil.copy2(project / "tools/verify_zero_context.py", root / "tools")
+    elif mailbox:
         from tools.verify_zero_mailbox import Mailbox
 
         delegate = Mailbox(root)
@@ -32,10 +37,10 @@ def loopback(project, root, *, handoff=False, subagent=False, mailbox=False):
 
     class LocalModel(_Handler):
         chunks = _CHUNKS
-        interval = 0.01 if subagent else 0.1
+        interval = 0.01 if subagent or context else 0.1
 
         def tool_request(self, request):
-            if subagent or mailbox:
+            if subagent or mailbox or context:
                 return delegate.tool_request(self, request.get("messages", []))
             return None
 
@@ -75,6 +80,8 @@ def loopback(project, root, *, handoff=False, subagent=False, mailbox=False):
                 },
             },
         }
+        if context:
+            delegate.configure(config)
         write(root / "data/app.config", json.dumps(config))
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -83,7 +90,7 @@ def loopback(project, root, *, handoff=False, subagent=False, mailbox=False):
         finally:
             server.shutdown()
             thread.join(timeout=3)
-    if not subagent and not mailbox:
+    if not subagent and not mailbox and not context:
         assert requests == ["/v1/chat/completions"] * (4 if handoff else 2), requests
 
 
@@ -153,6 +160,11 @@ def drive_stream(app, root):
     yield from wait(lambda: (data / "connected").exists(), "adapter connected")
     box, backend = chat.input_area, chat.backend
     yield from wait(lambda: chat._current_model_name == "fake-llm", "model ready")
+    if (root / "tools/verify_zero_context.py").exists():
+        from tools.verify_zero_context import drive_context
+
+        yield from drive_context(app, root, chat, tm, wait)
+        return
     if (root / "tools/verify_zero_mailbox.py").exists():
         from tools.verify_zero_mailbox import drive_mailbox
 

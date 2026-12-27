@@ -23,6 +23,42 @@ from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSett
 from plugins.qt_frontend.widgets.cards.settings.web_settings_page import _committed_height_for  # noqa: E402
 
 
+def test_late_height_after_page_disposal(qapp):
+    from PyQt5 import sip
+    from PyQt5.QtWidgets import QWidget
+
+    from plugins.qt_frontend.widgets.cards.settings.web_settings_page import SettingsPageBridge
+
+    page = QWidget()
+    page.commit_height = page.setFixedHeight
+    bridge = SettingsPageBridge(page)
+    bridge.reportHeight(170)
+    assert page.height() == 170
+    sip.delete(page)
+    bridge.reportHeight(200)
+
+
+def test_height_calculation_can_outlive_page(qapp):
+    from PyQt5 import sip
+    from PyQt5.QtWidgets import QWidget
+
+    from plugins.qt_frontend.widgets.cards.settings.web_settings_page import SettingsWebPage
+
+    page = QWidget()
+    page._content_height = 170
+    page._content_width = page.width()
+    page._applying_height = False
+    page._committed_height = 0
+    page._wheel_forwarder = None
+
+    def limit():
+        sip.delete(page)
+        return 500
+
+    page._height_cap = limit
+    SettingsWebPage._apply_height(page)
+
+
 class TestWebHeightCap:
     """超长网页（外观主题墙实测 17019px）不得撑爆 Servo 表面。"""
 
@@ -687,10 +723,17 @@ class TestWidthChangeHeight:
     53ms -> 1170ms）。
     """
 
+    @pytest.fixture(autouse=True)
+    def _require_app(self, qapp):
+        pass
+
     def _page(self):
+        from PyQt5.QtWidgets import QWidget
+
         from plugins.qt_frontend.widgets.cards.settings.web_settings_page import SettingsWebPage
 
         page = SettingsWebPage.__new__(SettingsWebPage)
+        QWidget.__init__(page)
         page.__dict__.update(_resume_until=0.0, _placeholder_height=0, _deferred_height=None, _height_timer=MagicMock())
         page.__dict__.update(_waiting_for_content=True, _placeholder_timer=MagicMock())
         page.__dict__["_content_height"] = 12772

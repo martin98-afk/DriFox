@@ -10,6 +10,28 @@ _DOWNSTREAM = "service.zero-consumer:measure"
 
 
 def prepare_consumer(project, root):
+    # 只改临时分发副本。模拟发布前就已启动、设置页已创建的桌面。
+    for key, path in _inspection_files(root).items():
+        source = path.read_text(encoding="utf-8")
+        write(root / f"original-{key}.txt", source)
+        if key == "host":
+            source = source.replace('        services.provide("inspect", _inspect)\n', '')
+            source = source.split('    elif services.surface == "tool":')[0]
+        elif key == "manifest":
+            manifest = json.loads(source)
+            manifest["capabilities"].remove("service.extension_host:inspect")
+            source = json.dumps(manifest)
+        elif key == "dependencies":
+            source = source.replace('inspect_plugins = link("service.extension_host:inspect")', '')
+        else:
+            start = source.index('        self._monitor_button = PushButton(')
+            end = source.index('        self._status_combo =', start)
+            source = source[:start] + '        sidebar_layout.addWidget(self._search)\n' + source[end:]
+            source = source.replace('        self._settings_body = QWidget(self)\n        body = QHBoxLayout(self._settings_body)', '        body = QHBoxLayout()')
+            source = source.replace('layout.addWidget(self._settings_body, 1)', 'layout.addLayout(body, 1)')
+            start = source.index('    def refresh_live(self, *, undo)')
+            source = source[:start] + source[source.index('    def _open_monitor', start):]
+        write(path, source)
     plugin = root / "data/plugins/zero-consumer"
     (plugin / ".drifox-plugin").mkdir(parents=True)
     (plugin / "services").mkdir()
@@ -23,6 +45,16 @@ def prepare_consumer(project, root):
     write(plugin / ".drifox-plugin/plugin.json", json.dumps(manifest))
     shutil.copy2(project / "tests/ui/fixtures/zero_consumer.py", plugin / "services/__init__.py")
     shutil.copy2(project / "tools/verify_zero_services.py", root / "tools/verify_zero_services.py")
+
+
+def _inspection_files(root):
+    frontend = root / "plugins/qt_frontend"
+    return {
+        "host": root / "plugins/extension_host/services/__init__.py",
+        "manifest": frontend / ".drifox-plugin/plugin.json",
+        "dependencies": frontend / "dependencies.py",
+        "page": frontend / "widgets/cards/settings/plugin_settings_page.py",
+    }
 
 
 def drive_services(root, chat, registry, report):
@@ -75,14 +107,35 @@ def drive_services(root, chat, registry, report):
     entry = ToolRegistry.get_instance().get("plugin_inspect")
     assert entry is not None and entry.source == "plugin:system-diagnostics"
 
-    def inspect_consumer():
+    def inspect_consumer(plugin="zero-consumer"):
         run = executor._execute_registered_tool(
-            entry, {"action": "detail", "plugin": "zero-consumer"}, chat.backend.selected_session_id
+            entry, {"action": "detail", "plugin": plugin}, chat.backend.selected_session_id
         )
         result = run()
         assert result.success, result.error
         return result.data
 
+    chat._open_settings_popup()
+    settings = chat._settings_popup
+    settings._set_active_page("plugins")
+    yield 500
+    existing = settings.pluginSettingsPage
+    assert not hasattr(existing, "_monitor_button")
+    existing._search.setText("zero-consumer")
+    cid = "service.extension_host:inspect"
+    probe = registry.build_pool(host=None, surface="tool", plugin="system-diagnostics")
+    assert probe.status(cid) == "unavailable"
+    for key, path in _inspection_files(root).items():
+        write(path, (root / f"original-{key}.txt").read_text(encoding="utf-8"))
+    yield from wait(lambda: cid in probe and hasattr(existing, "_monitor_button"))
+    assert existing is settings.pluginSettingsPage and existing._search.text() == "zero-consumer"
+    yield 300
+    assert existing._monitor_button.isVisible()
+    existing._monitor_button.click()
+    yield 250
+    assert existing._monitor._table.rowCount() > 0, existing._monitor._summary.text()
+    existing._monitor.back.emit()
+    report["live_inspection"] = True
     initial = inspect_consumer()
     assert initial["waiting"] == 1 and initial["bindings"][0]["missing"] == [_QUERY]
     results = report["consumer"] = {}
@@ -101,9 +154,15 @@ def drive_services(root, chat, registry, report):
     )
     yield from wait(lambda: directory in _retry)
     assert first() == snapshot("rejected") == (1, 44, 1, 0)
+    rejected = inspect_consumer("qt_frontend")["reload"]
+    assert rejected["state"] == "retained" and rejected["stage"] == "services"
     write(target, version(2))
     yield from wait(lambda: directory not in _retry)
     assert snapshot("updated") == (2, 44, 2, 1)
+    recovered = inspect_consumer("qt_frontend")["reload"]
+    assert recovered["state"] == "committed" and recovered["services"]
+    assert recovered["generation"] > rejected["generation"]
+    report["reload_recovery"] = [rejected["state"], recovered["state"]]
     revoked(first)
     second = viewer[_DOWNSTREAM]
     write(target, original)
@@ -119,9 +178,6 @@ def drive_services(root, chat, registry, report):
     results["withdrawn"] = True
     withdrawn = inspect_consumer()
     assert withdrawn["waiting"] == 1
-    chat._open_settings_popup()
-    settings = chat._settings_popup
-    settings._set_active_page("plugins")
     yield 500
     page = settings.pluginSettingsPage
     page._monitor_button.click()

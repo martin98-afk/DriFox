@@ -374,11 +374,11 @@ class PluginHostService:
             # 首次初始化时才需要全量重载智能体
             # 后续窗口复用已有的 PluginManager/AgentManager 单例数据
             if eager:
-                from .loaders.runtime_component_loader import warmup_runtime_components
+                from .loaders.runtime_component_loader import warmup_host_components
 
                 self._pm_for_deferred = pm
                 self._deferred_register_reloaders()
-                self._observe_warmup(warmup_runtime_components())
+                self._observe_warmup(warmup_host_components())
                 self._start_plugin_watcher()
                 self.finish_watcher_baseline()
                 self._notify_runtime_ready()
@@ -607,9 +607,9 @@ class PluginHostService:
         注册均不碰 Qt widget），完成后由队列回主线程发布就绪事件。
         """
         try:
-            from .loaders.runtime_component_loader import warmup_runtime_components
+            from .loaders.runtime_component_loader import warmup_host_components
 
-            self._observe_warmup(warmup_runtime_components())
+            self._observe_warmup(warmup_host_components())
         except Exception as e:
             logger.error(f"[PluginHost] 运行时组件 warmup 失败: {e}")
 
