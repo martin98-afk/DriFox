@@ -1,5 +1,7 @@
 """从隔离的源码副本运行完整桌面，通过真实文件事件修改正在使用的输入框。"""
 
+import shutil
+
 import pytest
 
 from tools.verify_zero_reload import verify
@@ -46,3 +48,17 @@ def test_desktop_and_im_continue_while_editing_qt():
     assert result["stored"] and result["im_stored"] and result["distinct_sessions"]
     assert result["distinct_turns"] and result["reply_metadata_preserved"]
     assert result["draft_preserved"]
+
+
+@pytest.mark.ui
+@pytest.mark.skipif(not shutil.which("node"), reason="跨前端续聊需要 Node.js")
+def test_same_session_survives_frontend_replacement():
+    result = verify(handoff=True)
+    assert result["handoff"] == ["qt", "stdio", "http", "qt"]
+    assert result["turns"] == 3 and result["distinct_sessions"] and result["im_stored"]
+
+
+@pytest.mark.ui
+def test_desktop_history_clicks_survive_reload_and_rollback():
+    result = verify(history=True)
+    assert result["history"] == ["startup", "updated", "rollback", "restored", "migration", "recovered"]

@@ -28,7 +28,7 @@ export class Sessions {
 
   list() { return this.call("session.state", { query: "sessions" }) }
   options(provider = "") { return this.call("session.state", { query: "options", provider }) }
-  state(session_id) { return this.call("session.state", { session_id }) }
+  state(session_id, signal) { return this.call("session.state", { session_id }, signal) }
   open(options = {}) { return this.call("session.command", { ...options, action: "open" }) }
   command(session_id, action, options = {}) {
     return this.call("session.command", { ...options, session_id, action })
@@ -38,6 +38,9 @@ export class Sessions {
     return this.command(session_id, "send", { text, request_id, features: this.features })
   }
 
+  configure(session_id, selection) { return this.command(session_id, "configure", selection) }
+  clear(session_id) { return this.command(session_id, "clear") }
+  close(session_id) { return this.command(session_id, "close") }
   stop(session_id, request_id = "") { return this.command(session_id, "stop", { request_id }) }
   answer(session_id, request_id, call_id, answer) {
     return this.command(session_id, "answer", { request_id, call_id, answer })
@@ -51,7 +54,7 @@ export class Sessions {
     while (!signal?.aborted) {
       const batch = await this.call("session.events", { session_id, after, wait_ms: wait }, signal)
       if (batch.resync) {
-        const snapshot = await this.state(session_id)
+        const snapshot = await this.state(session_id, signal)
         after = snapshot.seq
         yield { type: "snapshot", session_id, seq: after, snapshot }
         continue
@@ -71,6 +74,7 @@ export function httpSessionClient(url, token, features) {
       !(target.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(target.hostname))) {
     throw new Error("Remote frontends require HTTPS")
   }
+  if (!token || target.username || target.password) throw new Error("Provide an access token outside the URL")
   return new Sessions(async (request, signal) => {
     const response = await fetch(url, {
       method: "POST",

@@ -65,6 +65,7 @@ Path(__file__).with_name("guard-active").touch()
 @contextmanager
 def _model(root, requests):
     interactions = []
+    plain = []
     probe = root / "probe.txt"
     write(probe, "read-only-frontend-check")
 
@@ -74,6 +75,21 @@ def _model(root, requests):
 
         def tool_request(self, request):
             body = json.dumps(request.get("messages"), ensure_ascii=False)
+            if "verify-text-only" in body:
+                # 即使供应商无视已公布的工具列表，也不能让无交互客户端无限等待。
+                if not plain:
+                    assert "question" not in {t.get("function", {}).get("name") for t in request.get("tools", [])}
+                    name, args = "question", {"questions": [{"question": "无法显示的交互"}]}
+                elif len(plain) == 1:
+                    name, args = "read", {"path": str(probe)}
+                else:
+                    plain.append("read-only-frontend-check" not in body)
+                    return None
+                plain.append(name)
+                return {
+                    "index": 0, "id": f"plain_{len(plain)}", "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
+                }
             if "verify-frontend-interaction" not in body:
                 return None
             if len(interactions) == 0:
@@ -121,6 +137,7 @@ def _model(root, requests):
         finally:
             server.shutdown()
             thread.join(3)
+    assert plain == ["question", "read", True], plain
     assert interactions == ["question", "read", "read", (True, True)], interactions
 
 
@@ -190,7 +207,7 @@ def verify(python=sys.executable, *, desktop_source=False):
             raise AssertionError((root / "qt-import.log").read_text()[-1900:])
         runtime_log = (root / "runtime.log").read_text(errors="replace")
         assert "Traceback" not in runtime_log and "Failed to cleanup" not in runtime_log, runtime_log[-2400:]
-        assert requests == ["/v1/chat/completions"] * 9, requests
+        assert requests == ["/v1/chat/completions"] * 12, requests
         return dict(result, model_calls=len(requests), qt_imports=0, cli=True)
 
 

@@ -1,0 +1,155 @@
+"""可替换前端的边界与离线协议约束。"""
+
+import ast
+import json
+import shutil
+import subprocess
+import sys
+from importlib import import_module
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from tools.eol_guard import write_text_keep_eol as write
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.mark.parametrize("mode, expected", [("phone", "mobile"), ("desktop", "shell"), ("server", None), ("both", "conflict")])
+def test_frontend_is_selected_only_by_roles_and_mode(tmp_path, mode, expected):
+    """全新的分发目录，无第三方包，也不提供 DriFox 内置插件。"""
+    def plugin(name, spec, source):
+        base = tmp_path / "plugins" / name
+        (base / ".drifox-plugin").mkdir(parents=True)
+        (base / "services").mkdir()
+        write(base / ".drifox-plugin/plugin.json", json.dumps({
+            "name": name, "capabilities": [], "system_services": spec,
+        }))
+        write(base / "services/__init__.py", source)
+        return base
+
+    reader = plugin("reader", {"uses": ["view.title"], "entries": {"start": "main"}}, """
+def register_system(services):
+    def main():
+        from ..bindings import title
+        return title() if title else None
+    services.provide("main", main)
+""")
+    write(reader / "bindings.py", 'from drifox_zero.application import optional\ntitle = optional("view.title")\n')
+    for provider, target in [("mobile", "phone"), ("shell", "desktop")]:
+        plugin(provider, {"implements": {"view.title": "title"}, "modes": [target, "both"]},
+               f'def register_system(services):\n    services.provide("title", lambda: "{provider}")\n')
+    code = """
+import sys
+sys.path[:0] = sys.argv[1:3]
+from drifox_zero import configure
+configure(sys.argv[1], mode=sys.argv[3])
+from drifox_zero.application import launch
+try:
+    result = launch("start")
+except RuntimeError as exc:
+    if "view.title" not in str(exc):
+        raise
+    result = "conflict"
+print(result)
+"""
+    check = subprocess.run([sys.executable, "-I", "-S", "-c", code, tmp_path, ROOT / "drifox-zero", mode],
+                           cwd=tmp_path, check=True, stdout=subprocess.PIPE, text=True, timeout=15)
+    assert check.stdout.strip() == str(expected)
+
+
+def test_backend_has_no_qt_imports_or_named_frontend_services():
+    forbidden = ("PyQt", "PySide", "qtpy", "qframelesswindow", "qfluentwidgets", "plugins.qt_frontend")
+    assert not (ROOT / "app").is_dir()
+    violations = []
+    directories = ("cli", "conversation_engine", "foundation", "extension_host", "integrations", "tool_runtime",
+                   "session_storage", "system-im/services", "frontend-gateway/services")
+    for folder in directories:
+        plugin = ROOT / "plugins" / folder
+        assert plugin.is_dir()
+        manifest = (plugin.parent if plugin.name == "services" else plugin) / ".drifox-plugin/plugin.json"
+        assert "service.qt_frontend:" not in manifest.read_text(encoding="utf-8")
+        for path in plugin.rglob("*.py"):
+            if "deps" in path.parts:
+                continue
+            tree = ast.parse(path.read_bytes(), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    names = [name.name for name in node.names]
+                elif isinstance(node, ast.ImportFrom):
+                    names = [f"{node.module}.{item.name}" for item in node.names]
+                else:
+                    continue
+                if any(name.startswith(forbidden) for name in names):
+                    violations.append((str(path.relative_to(ROOT)), node.lineno))
+    assert violations == []
+
+
+def test_local_session_adapter_cannot_retrieve_execution_objects(local_session_client):
+    client, backend = local_session_client
+    for name in ("backend", "engine", "runner", "worker", "window"):
+        assert not hasattr(client, name)
+    for name in ("backend", "tool_executor", "window"):
+        with pytest.raises(ValueError):
+            client._read(name)
+    # 引擎、运行器、worker 可读取数据快照，不能从状态接口取得对象或其方法。
+    for name, args in [("engine", ()), ("runner", ("unknown",)), ("worker", ())]:
+        snapshot = client._read(name, *args)
+        assert snapshot is None or isinstance(snapshot, dict)
+        json.dumps(snapshot)
+    assert client.tool_executor is None or client.tool_executor is not backend.tool_executor
+
+
+def test_event_replay_covers_reconnect_and_both_limits():
+    events = import_module("plugins.frontend-gateway.services.protocol").Events(9)
+    assert events.read(8)["resync"] and events.read(10)["resync"]
+    assert events.read(9) == {"events": [], "resync": False}
+    for seq in range(10, 1040):
+        events.append({"seq": seq})
+    assert events.read(9)["resync"]
+    assert len(events.read(15)["events"]) == 1024
+    events.append({"seq": 1039})
+    assert events.read(1038)["events"] == [{"seq": 1039}]
+    events.append({"seq": 1041})
+    assert events.read(1039)["resync"]
+    assert events.read(1040)["events"] == [{"seq": 1041}]
+    events.append({"seq": 1042, "text": "中" * 700000})
+    assert events.read(1041)["resync"] and not events.items
+    for after, wait in [(-1, 0), (False, 0), (1.0, 0), (0, -1), (0, 25001), (0, True)]:
+        with pytest.raises(ValueError):
+            events.read(after, wait)
+    events.close()
+    with pytest.raises(PermissionError):
+        events.read(1042, 25000)
+
+
+def test_session_ownership_requires_explicit_personal_access():
+    from plugins.conversation_engine.capabilities.session import Frontend, public_data
+    frontend = Frontend(SimpleNamespace(bind_service=lambda: None), "alpha")
+    def record(owner=None, **extra):
+        metadata = {} if owner is None else {"background_owner": owner}
+        return dict(metadata=metadata, **extra)
+
+    assert frontend._accessible(record(["alpha", "frontend"]))
+    assert not frontend._accessible(record())
+    assert not frontend._accessible(record(["beta", "frontend"]))
+    frontend.personal = True
+    assert frontend._accessible(record())
+    for item in (record(["beta", "frontend"]), record(["alpha", "im"]), record(team_run_id="t"),
+                 record(is_temp=True), record(archived=True)):
+        assert not frontend._accessible(item)
+    payload = {"text": "ok", "_internal": 1, "other": [{"API_KEY": "secret", "Authorization": "x", "fn": lambda: 1}]}
+    safe = public_data(payload)
+    assert safe == {"text": "ok", "other": [{"fn": None}]}
+    safe["other"].clear()
+    assert payload["other"]
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="跨进程会话验收需要 Node.js")
+def test_headless_cli_im_and_independent_clients():
+    from tools.verify_headless import verify
+    result = verify()
+    assert result["qt_imports"] == 0
+    assert all(result[key] for key in ("http", "auth", "stdio", "reconnected", "resumed", "cancelled", "cli", "im"))
+    assert result["question"] and result["permissions"] == 2 and result["text_only"]

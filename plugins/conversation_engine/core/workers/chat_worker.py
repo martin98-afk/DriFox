@@ -5968,8 +5968,9 @@ class OpenAIChatWorker(dispatch.Worker):
                     normalized.append({"label": str(opt), "description": ""})
             q["options"] = normalized
         extra = {"tool_call_id": tool_call_id}
-        self._emit_with_callback("question_asked", self.question_asked, tool_call_id, questions, extra)
+        # 同步订阅者可以在收到事件的调用栈内立即作答。
         self._question_pending = {"tool_call_id": tool_call_id, "questions": questions}
+        self._emit_with_callback("question_asked", self.question_asked, tool_call_id, questions, extra)
         return None  # 通知 run() 等待用户回答
 
     # 审核上下文字段上限（字符）：审批是阻塞链，prompt 越长 worker 等待越久

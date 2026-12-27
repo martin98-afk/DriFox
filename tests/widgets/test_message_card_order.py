@@ -707,5 +707,7 @@ def test_lazy_card_keeps_detached_blocks_and_renders_only_on_mount(qapp, monkeyp
     card._lazy_rendered = True
     card.set_content(card._pending_content)
     assert card._content_data[0] is owned
-    render.assert_called_once_with(card._content_data)
+    from plugins.qt_frontend.messages import _render_custom
+
+    render.assert_called_once_with(card._content_data, render_custom=_render_custom)
     assert "visible" in card.viewer._markdown_text

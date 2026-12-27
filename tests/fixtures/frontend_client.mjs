@@ -69,6 +69,10 @@ async function mobile(url) {
   assert.doesNotMatch(JSON.stringify(options), /smoke-local|API_KEY|API_URL/)
   const { session_id: sid } = await client.open({ title: "客户端验收", model: { config_id } })
   const { session_id: other } = await client.open({ title: "取消验收" })
+  await assert.rejects(() => client.configure(sid, { model: { provider_name: "missing" } }), { code: "invalid_request" })
+  await assert.rejects(() => client.configure(sid, { model: { config_id, provider_name: "missing" } }), { code: "invalid_request" })
+  assert.ok((await client.configure(sid, { model: { provider_name: "openai" }, agent: "build" })).accepted)
+  assert.equal((await client.state(sid)).model.config_id, config_id)
   assert.notEqual(sid, other)
   await assert.rejects(() => client.state("missing"), { code: "session_unavailable" })
   await assert.rejects(() => client.open({ session_id: "missing" }), { code: "session_unavailable" })
@@ -138,9 +142,23 @@ async function mobile(url) {
   await assert.rejects(() => second.open({ session_id: imSid }), { code: "session_unavailable" })
   assert.equal((await second.list()).some(row => row.session_id === imSid), false)
   await interactive(second)
-  await second.command(sid, "close")
+  const basic = httpSessionClient(url, token)
+  const {session_id: simple} = await basic.open({title: "纯文本前端"})
+  await basic.send(simple, "verify-text-only", "plain")
+  for await (const event of basic.events(simple)) {
+    assert.ok(!["question_requested", "permission_requested", "error"].includes(event.type), JSON.stringify(event))
+    if (event.type === "run_finished") {
+      assert.ok(event.ok)
+      break
+    }
+  }
+  assert.equal((await basic.state(simple)).messages.at(-1)?.content, expected)
+  assert.ok((await basic.clear(simple)).accepted)
+  assert.equal((await basic.state(simple)).messages.length, 0)
+  await basic.close(simple)
+  await second.close(sid)
   await assert.rejects(() => second.state(sid), { code: "session_unavailable" })
-  console.log(JSON.stringify({ http: true, auth: true, seq, chars: stream.length, reconnected: true, cancelled, im: true, question: true, permissions: 2 }))
+  console.log(JSON.stringify({ http: true, auth: true, seq, chars: stream.length, reconnected: true, cancelled, im: true, question: true, permissions: 2, text_only: true }))
 }
 
 async function interactive(client) {

@@ -58,10 +58,17 @@ def _choice(model):
     if model:
         catalog = ModelSelection(model)
         cid = catalog._current_provider_name
-        if not catalog._get_current_model_config() or (
+        config = catalog._get_current_model_config()
+        if not config or (
             model.get("model_name") and model["model_name"] not in catalog._get_model_list_for_provider(cid)
         ):
             raise ValueError("模型不可用")
+        if model.get("provider_name") and model["provider_name"].casefold() not in {
+            str(value).casefold() for value in (cid, config.get("provider_name") or cid, config.get("display_name", ""))
+        }:
+            raise ValueError("模型配置与服务商不匹配")
+        # 持久化已解析的配置实例，避免同名服务商的顺序变化把请求发到其它账号。
+        return dict(model, config_id=cid)
     return model
 
 

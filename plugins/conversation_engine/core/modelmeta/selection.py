@@ -76,9 +76,14 @@ class ModelSelection:
         self.cfg = base_settings()
         self._valid_configs = provider_configs(self.cfg.llm_saved_providers.value or {})
         selection = selection or {}
-        cid = selection.get("config_id") or self.cfg.llm_selected_model.value
-        if not selection.get("config_id") and self._valid_configs.get(cid, {}).get("capability_type") != "chat":
-            cid = provider_profile.chat_fallback_candidate(self._valid_configs)
+        cid = selection.get("config_id")
+        if not cid:
+            if selection.get("provider_name"):
+                cid = self._resolve_service_provider(selection["provider_name"])
+            else:
+                cid = self.cfg.llm_selected_model.value
+                if self._valid_configs.get(cid, {}).get("capability_type") != "chat":
+                    cid = provider_profile.chat_fallback_candidate(self._valid_configs)
         self._current_provider_name = cid
         self._current_model_name = selection.get("model_name") or self._valid_configs.get(cid, {}).get("模型名称", "")
 

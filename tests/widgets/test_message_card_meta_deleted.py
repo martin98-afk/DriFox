@@ -137,7 +137,7 @@ def test_context_usage_indicator_guards_sip_deleted():
     func_src = textwrap.dedent(ast.unparse(targets["_on_ctx_usage_ready"]))
 
     # set_meta_info 调用前必须检查 _is_sip_deleted
-    assert re.search(r"\.is_sip_deleted\s*\(", func_src), (
+    assert re.search(r"\._is_sip_deleted\s*\(", func_src), (
         "_on_ctx_usage_ready 必须调用 _is_sip_deleted 守卫（B 层防线）"
     )
     assert "set_meta_info" in func_src, "_on_ctx_usage_ready 必须调用 set_meta_info"
