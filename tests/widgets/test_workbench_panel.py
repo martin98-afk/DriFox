@@ -741,6 +741,26 @@ def test_last_selection_survives_pending_slide(panel, qtbot, monkeypatch, last_i
     assert panel._bottom_layout.indexOf(panel._stack) >= 0
 
 
+def test_direct_selection_cancels_stale_refresh_and_preserves_stretch(panel, qapp, monkeypatch):
+    from plugins.qt_frontend.utils.design_tokens import Animations
+
+    monkeypatch.setattr(Animations, "motion_enabled", classmethod(lambda cls: True))
+    _open_ab(panel)
+    panel.set_current_tab(0)
+    qapp.processEvents()
+    stack = panel._stack
+    page = stack.widget(1)
+    before = page.data_calls
+    origin = stack.geometry()
+    panel.set_current_tab(1, user=True)
+    panel._slide._anim.setCurrentTime(16)
+    assert stack.x() < origin.x()
+    panel.set_current_tab(0)
+    assert not panel._slide.is_running() and stack.currentIndex() == 0
+    assert page.data_calls == before and stack.geometry() == origin
+    assert panel._bottom_layout.stretch(panel._bottom_layout.indexOf(stack)) == 1
+
+
 # ── 其他契约 ──
 
 def test_no_tasks_page_attribute(panel):

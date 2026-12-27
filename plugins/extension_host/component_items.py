@@ -19,6 +19,7 @@ from __future__ import annotations
 import ast
 import json
 import time
+import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import lru_cache
@@ -65,6 +66,7 @@ _PY_SUBDIRS = frozenset(
 _ATOMIC_COMPONENTS = frozenset({"ui"})
 
 _DESC_MAX = 72
+_PY_SOURCE_CACHE_BYTES = 96 * 1024
 
 
 def _shorten(text: str, limit: int = _DESC_MAX) -> str:
@@ -254,7 +256,7 @@ def _py_module_meta(path: Path) -> Tuple[str, str]:
         source = path.read_text(encoding="utf-8")
         if "class" not in source:
             return "", ""
-        if getsizeof(source) > 96 * 1024:
+        if getsizeof(source) > _PY_SOURCE_CACHE_BYTES:
             return _py_labels.__wrapped__(source)
         return _py_labels(source)
     except OSError, SyntaxError, UnicodeDecodeError:
@@ -264,6 +266,11 @@ def _py_module_meta(path: Path) -> Tuple[str, str]:
 @lru_cache(maxsize=48)
 def _py_labels(source: str) -> tuple[str, str]:
     """仅缓存不可变的展示值，不持有 AST。源码键合计最多 4.5 MiB。"""
+    # Python 将标识符按 NFKC 规范化。仅对小文件做候选筛选，解析始终使用原文。
+    if "label" not in source and "description" not in source and getsizeof(source) <= _PY_SOURCE_CACHE_BYTES:
+        normalized = unicodedata.normalize("NFKC", source)
+        if "label" not in normalized and "description" not in normalized:
+            return "", ""
     tree = ast.parse(source)
     for node in tree.body:
         if not isinstance(node, ast.ClassDef):

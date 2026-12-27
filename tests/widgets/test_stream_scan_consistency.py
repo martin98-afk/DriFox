@@ -242,12 +242,21 @@ def test_case12_text_rewrite_invalidates_scan():
         state.advance("abc")
 
 
-def test_case13_registered_tag_unclosed():
+@pytest.fixture
+def mood_tag(monkeypatch):
+    """隔离插件注册表，确保单跑时也能验证分包标签。"""
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+
+    registry = UIPluginRegistry()
+    monkeypatch.setattr(UIPluginRegistry, "_instance", registry)
+    registry.register_tag_renderer("stream-test", "mood", lambda content, ctx: content)
+    assert _registered_tag_names_safe() == ["mood"]
+    return "mood"
+
+
+def test_case13_registered_tag_unclosed(mood_tag):
     """注册 tag（如 <mood>）未闭合：与 think 同规则截尾。"""
-    names = list(_registered_tag_names_safe() or ())
-    if not names:
-        pytest.skip("当前注册表没有插件 tag，跳过")
-    tag = names[0]
+    tag = mood_tag
     state, text = _drive(["abc", f"<{tag}" + GT + "内容"])
     assert state.tail_cut == 3
     _assert_state_matches_full(state, text)
@@ -415,13 +424,10 @@ def test_fence_partial_line_across_batches():
 # ───────────────────── §5 T-026 四个洞的回归 ─────────────────────
 
 
-def test_registered_tag_split_across_batches():
+def test_registered_tag_split_across_batches(mood_tag):
     """注册 tag 跨三批（"<mo" + "od" + ">x"）：前批不截，成形后截到 tag 起点。"""
-    names = list(_registered_tag_names_safe() or ())
-    if not names:
-        pytest.skip("当前注册表没有插件 tag，跳过")
-    tag = names[0]
-    chunks = ["abc<mo", "od", ">x", f"</{tag}>"]
+    tag = mood_tag
+    chunks = [f"abc<{tag[:2]}", tag[2:], ">x", f"</{tag}>"]
     text = ""
     state = StreamScan.initial()
     for i, chunk in enumerate(chunks, 1):

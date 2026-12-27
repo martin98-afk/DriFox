@@ -107,11 +107,13 @@ def test_authorized_plugin_overview(monkeypatch):
     assert "读取文件的内容" in _measure("overview 5000 descriptions", lambda: overview(tools, (), ()))
 
 
-def test_repeated_search_candidates(history):
+@pytest.mark.parametrize("count", [20, 160])
+def test_repeated_search_candidates(history, count):
     # 索引能命中所有三元组，但真实正文没有连续的完整短语。
-    repeated = [msg(f"abc bcd cde def {i}") for i in range(20)]
-    put(history, "duplicates", [msg("abcdef")] + repeated * 200)
+    repeated = [msg(f"abc bcd cde def {i}") for i in range(count)]
+    put(history, "duplicates", [msg("abcdef")] + repeated * (4000 // count))
     hits = _measure(
-        "verify 4000 repeated candidates", lambda: history.search_session_content("abcdef", session_ids=["duplicates"])
+        f"verify 4000 candidates ({count} distinct)",
+        lambda: history.search_session_content("abcdef", session_ids=["duplicates"]),
     )
     assert len(hits) == 1 and hits[0]["message_index"] == 0

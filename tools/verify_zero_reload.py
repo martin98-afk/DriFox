@@ -288,6 +288,11 @@ def _drive(app, root, *, stress=False):
         "service.system-subagent:subagent_session",
         "service.worktree-manager:worktree",
     )
+    # 首窗和监听器就绪时，分帧装载的 UI 插件可能还没发布完服务。
+    for _ in range(120):
+        if all(registry.has(cid, "ui") for cid in ui_services):
+            break
+        yield 50
     frontend = registry.build_pool(surface="ui", host=chat, plugin="qt_frontend")
     handles = frontend.require(*ui_services)
     assert chat._history_service() is not None and chat._worktree_service() is not None
@@ -435,6 +440,10 @@ def _drive(app, root, *, stress=False):
     snapshot("original")
     # 单改默认提示也须刷新已有编辑框，不能依赖同时修改高度、主题或工具栏。
     default_hint = "输入消息，按 @ 引用项目文件"
+    # 慢启动时空编辑框可能已轮播过提示。先恢复默认提示，再验证同一控件上的两次热更新。
+    box._input_tip = ""
+    box._fit_input_tip()
+    assert box.placeholderText() == default_hint
     for text in ("当前窗口的提示", default_hint):
         write_text_keep_eol(target, source.replace(default_hint, text))
         for _ in range(90):

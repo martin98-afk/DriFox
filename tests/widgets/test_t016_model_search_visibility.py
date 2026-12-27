@@ -297,3 +297,24 @@ def test_search_provider_and_model_together(page, qtbot):
     assert js("visible.length === 1 && visible[0].group.name === 'a'")
     js("byId('clear').click()")
     assert js("visible.length === 80 && document.activeElement === input")
+
+
+def test_cold_open_feedback_waits_for_content_and_cancels(popup, monkeypatch, qtbot):
+    # 模拟已经开始加载但还没有首帧的网页。
+    monkeypatch.setattr(picker.ModelSelectorCardContent, "showEvent", lambda self, event: None)
+    popup.content._view = picker.QWidget(popup.content)
+    for dismiss in (True, False):
+        popup.show_at()
+        assert popup._loading_hint is None
+        popup._open_timer.start(1)
+        qtbot.waitUntil(lambda: popup._loading_hint is not None)
+        hint = popup.findChild(picker.QLabel, "pickerLoading")
+        assert hint is not None and hint.isVisible() and popup._reveal_progress == 0
+        assert popup.rect().contains(hint.geometry())
+        if dismiss:
+            popup.dismiss()
+            qtbot.waitUntil(popup.isHidden)
+        else:
+            popup._open_timer.start(1)
+            qtbot.waitUntil(lambda: popup._reveal_progress == 1)
+        assert popup._loading_hint is None and not popup._open_timer.isActive()

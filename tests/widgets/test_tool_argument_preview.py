@@ -15,6 +15,8 @@ def test_json_preview_matches_full_decode(value):
         expected = full[:limit] + "..." if len(full) > limit else full
         assert render._truncate_value(value, limit) == expected
     assert render._format_args_preview({"items": value}) == "items=" + full[:74] + ("..." if len(full) > 74 else "")
+    table_preview = full[:200] + ("..." if len(full) > 200 else "")
+    assert f'<span class="args-value">{escape(table_preview)}</span>' in render._format_unified_table({"items": value})
 
 
 @pytest.mark.parametrize(
@@ -36,6 +38,9 @@ def test_table_argument_matches_clean_then_clip(text):
     html = render._format_unified_table({"x&y": text})
     assert f'<span class="args-value">{escape(expected)}</span>' in html
     assert "x&amp;y" in html
+    encoded = orjson.dumps({"cmd": text})
+    json_text = render._escape_text_for_plain(encoded.decode("utf-8"))
+    assert render._table_arg_preview(encoded) == json_text[:200] + ("..." if len(json_text) > 200 else "")
 
 
 def test_preview_preserves_order_and_cleaning():

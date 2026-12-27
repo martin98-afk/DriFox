@@ -20,9 +20,12 @@ _MAX_FILES = 8
 _MAX_BYTES = 256 * 1024
 _MAX_AGE = 10.0
 _compiler = threading.local()
-# Windows 上看门狗的 sys._current_frames() 与子解释器并行编译可触发堆损坏。
-# 复用打包版的进程边界，避免抓栈线程接触另一个解释器的活动帧。
-_USE_PROCESS = sys.platform == "win32"
+
+
+def _use_process():
+    # Windows 上看门狗的 sys._current_frames() 与子解释器并行编译可触发堆损坏。
+    # 复用打包版的进程边界，避免抓栈线程接触另一个解释器的活动帧。
+    return sys.platform == "win32" or getattr(sys, "frozen", False)
 
 
 def _compile_bytes(raw, filename, optimize):
@@ -53,7 +56,7 @@ def _compiler_handlers():
     return {fn.__name__: fn for fn in (_analyze_in_worker, _service_in_worker, _compile_bytes, _entry_data)}
 
 
-class _ProcessCompiler:
+class _FrozenCompiler:
     """Windows 源码版和打包版共用的编译进程。只接收固定的分析任务。"""
 
     def __init__(self):
@@ -96,7 +99,7 @@ def warm_frozen_compiler():
     ):
         return
     try:
-        _compiler.instance = _ProcessCompiler()
+        _compiler.instance = _FrozenCompiler()
         _compiler.expires = time.monotonic() + _MAX_AGE
     except Exception as exc:
         logger.debug("[PluginHost] 独立编译预热不可用: {}", exc)
@@ -106,12 +109,13 @@ def _analyzer(pipe):
     # 只有宿主编译器和内核参与此连接。插件源码作为字节传入，绝不导入目标插件。
     handlers = _compiler_handlers()
     with pipe:
-        while pipe.poll(15):
-            try:
+        try:
+            while pipe.poll(15):
                 name, args = marshal.loads(pipe.recv_bytes(5 * 1024 * 1024))
                 pipe.send_bytes(handlers[name](*args) or b"")
-            except EOFError, OSError:
-                return
+        except EOFError, OSError:
+            # Windows 上宿主关闭管道后，poll 本身也可能报告 BrokenPipeError。
+            return
 
 
 def _isolated(size, fn, *args):
@@ -125,9 +129,14 @@ def _isolated(size, fn, *args):
     ):
         return None
     try:
+        use_process = _use_process()
+        instance = getattr(_compiler, "instance", None)
+        if use_process and instance is not None and not isinstance(instance, _FrozenCompiler):
+            # 监听线程可能在本模块热更新前已创建子解释器，在原线程先回收旧实例。
+            close_compiler()
         if getattr(_compiler, "instance", None) is None:
-            if _USE_PROCESS or getattr(sys, "frozen", False):
-                _compiler.instance = _ProcessCompiler()
+            if use_process:
+                _compiler.instance = _FrozenCompiler()
             else:
                 from concurrent import interpreters
 

@@ -505,7 +505,7 @@ class Context:
 
         def subscribe():
             with lock:
-                if scope.closed or removed:
+                if self.closed or removed:
                     return
                 handlers = listeners.get(event)
                 # 普通事件仍用 dict。只在首次前插时升级，后续前插与退订均无需复制整表。
@@ -536,7 +536,7 @@ class Context:
                 remove()
             return callback
 
-        def take(*, locked=False):
+        def take(locked=False):
             if locked:
                 return claim()
             with lock:
@@ -572,7 +572,8 @@ class Context:
             if not handlers:
                 return []
             if len(handlers) == 1:
-                fn = next(iter(handlers.values()))(locked=True)
+                take = next(iter(handlers.values()))
+                fn = take(True)  # 已持有注册表锁
                 pending = None
             else:
                 pending = tuple(handlers.values())

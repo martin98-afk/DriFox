@@ -719,10 +719,11 @@ var _lastTipEl=null;
         current = None
         old_left = new_left = 0
         git_path = None
-        i = 0
-        while i < len(lines):
-            line = lines[i].removesuffix("\r")
-            i += 1
+        has_cr = "\r" in diff_output
+        rows = enumerate(lines, 1)
+        for i, line in rows:
+            if has_cr:
+                line = line.removesuffix("\r")
             # 普通正文只检查一次行首。删除行也可能是下一份补丁的文件头，仍按 hunk 剩余行数判断。
             first = line[0] if line else ""
             if first == "d" and line.startswith("diff --git "):
@@ -741,8 +742,8 @@ var _lastTipEl=null;
                 and lines[i].startswith("+++ ")
             ):
                 old_path = cls._patch_path(line[4:])
-                new_path = cls._patch_path(lines[i][4:])
-                i += 1
+                i, new_header = next(rows)
+                new_path = cls._patch_path(new_header[4:])
                 path = old_path if new_path == "/dev/null" else new_path
                 if old_path == "/dev/null":
                     status = "added"
@@ -763,7 +764,7 @@ var _lastTipEl=null;
                         current["additions"] = diff_output.count("\n+", start)
                         current["deletions"] = diff_output.count("\n-", start)
                         del lines[:i]
-                        if diff_output.find("\r", start) >= 0:
+                        if has_cr:
                             lines = [text.removesuffix("\r") for text in lines]
                         current["lines"] = lines
                         return files

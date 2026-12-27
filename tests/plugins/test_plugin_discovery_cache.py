@@ -294,3 +294,26 @@ def test_discovery_uses_current_directory_time(tmp_path, monkeypatch):
         first = pm._plugins_dir_signature()
     assert first[0][-1] == (("sample", root.stat().st_mtime_ns),)
     assert first == pm._plugins_dir_signature()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 清单元数据")
+def test_windows_manifest_stamp_matches_handle(tmp_path, monkeypatch):
+    from plugins.extension_host.managers import _manifest_stamp as stamps
+    from tools.eol_guard import write_text_keep_eol
+
+    path = tmp_path / "子目录" / "plugin.json"
+    path.parent.mkdir()
+    write_text_keep_eol(path, '{"version": 1}')
+    old = path.stat()
+
+    def compare():
+        by_path = stamps.manifest_stamp(str(path))
+        with monkeypatch.context() as patcher:
+            patcher.setattr(stamps, "_query", None)
+            assert by_path is not None and by_path == stamps.manifest_stamp(str(path))
+        return by_path
+
+    first = compare()
+    write_text_keep_eol(path, '{"version": 2}')
+    os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
+    assert compare() != first

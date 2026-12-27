@@ -30,7 +30,8 @@ def test_stream_snapshot_matches_fresh_render(compact, inline):
     previous = render_message(blocks, ctx, cache=cache, live_index=42, live_html="旧", char_count=True)
     blocks[22]["text"] = "修改中间的段落"
     new = render_message(blocks, ctx, cache=cache, live_index=42, live_html="新", char_count=True, previous=previous)
-    fresh = render_message([dict(b) for b in blocks], ctx, live_index=42, live_html="新", char_count=True)
+    raw = [{k: v for k, v in block.items() if not k.startswith("_")} for block in blocks]
+    fresh = render_message(raw, ctx, live_index=42, live_html="新", char_count=True)
     assert new == fresh
     assert new.total_blocks == len(blocks)
     assert (new.content[-1].key == CHAR_COUNT_KEY) is not inline

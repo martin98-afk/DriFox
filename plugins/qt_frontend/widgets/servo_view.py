@@ -1939,6 +1939,8 @@ class ServoView(QWidget):
             # Servo 的共享映射会在 presented 回执后立即复用。复制进 Qt 自有图像，
             # 但复用目标缓冲区，避免逐帧分配整幅图像和像素格式转换。
             image_bits = self._image.bits()
+            if image_bits is None:
+                raise ValueError("无法为 Servo 分配图像缓冲区")
             image_bits.setsize(stride * height)
             # 整行连续，可以直接按物理像素复制。局部列仍交给 Qt 处理跨行步长。
             start, stop = first * stride, end * stride

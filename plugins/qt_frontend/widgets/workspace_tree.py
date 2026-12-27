@@ -944,7 +944,7 @@ class WorkspaceTree(QWidget):
             start = 0
             # 布局满足最小高度时等高占位互不重叠。直接查当前视口上方两行所属的段，
             # 每次读取实时几何，外部页签改高无需另维护坐标缓存。布局尚未撑开时沿用全扫。
-            indexed = len(self._spans) > 8 and self.height() >= self._layout.minimumSize().height()
+            indexed = len(self._spans) > 8 and self._layout.geometry().height() >= self._layout.minimumSize().height()
             if indexed:
                 pos = bisect_right(self._spans, top - 2 * h, key=lambda span: span[0].geometry().y())
                 start = max(0, pos - 1)

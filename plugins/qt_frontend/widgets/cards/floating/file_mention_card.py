@@ -64,8 +64,8 @@ MAX_SCAN_ITEMS = 100000
 # 避免新建超大目录时主线程递归扫描导致 tab 切换尖峰；全量由后台扫描兜底。
 MAX_INCREMENTAL_SCAN_ITEMS = 2000
 
-# 实时查询分片，不改变搜索结果和排序。小清单仍同步完成。
-_SEARCH_BATCH = 8192
+# 实时查询每次处理一片就交还事件循环，限制连续输入时旧查询占用主线程的时间。
+_SEARCH_BATCH = 4096
 
 
 # gitignore 规则的匹配形态（按形态选择最廉价的比较方式）
@@ -1200,9 +1200,11 @@ class FileMentionCard(QWidget):
         # fuzzy 匹配（收紧：仅文件名子序列，且 query ≥3 字符才启用。
         # 路径子序列几乎永不失手——任意 2 字符都能在数千路径中按序命中，
         # 曾致搜索结果过宽；文件名短 query 同理）
+        if len(query) < 3:
+            return 0
         if fuzzy is not None:
             return 40 if fuzzy(name_lower) else 0
-        return 40 if len(query) >= 3 and FileMentionCard._fuzzy_match(name_lower, query) else 0
+        return 40 if FileMentionCard._fuzzy_match(name_lower, query) else 0
 
     @staticmethod
     def _parse_gitignore(root: Path) -> List[str]:

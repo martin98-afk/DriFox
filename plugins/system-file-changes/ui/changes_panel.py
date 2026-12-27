@@ -89,16 +89,20 @@ class _FileChevron(QWidget):
         self._slide = None
 
     def point(self, active):
+        target = float(active)
+        if self._slide is None and not active:
+            return
         if self._slide is None:
             self._slide = QVariantAnimation(self)
             self._slide.valueChanged.connect(self._move)
-        target = float(active)
+        if self._slide.state() and self._slide.endValue() == target:
+            return
         if not retarget(
             self._slide,
             self.progress,
             target,
-            epsilon=0.01,
-            duration=Animations.HOVER_MS,
+            epsilon=1 / 255,
+            duration=round(Animations.HOVER_MS * max(1 / 3, abs(target - self.progress))),
             curve=Animations.EASE_HOVER,
         ):
             self._move(target)
@@ -116,7 +120,10 @@ class _FileChevron(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        color = qcolor_from_token(Colors.TEXT_ACCENT if self.progress else Colors.REALTIME_TEXT_SECONDARY)
+        color = qcolor_from_token(Colors.REALTIME_TEXT_SECONDARY)
+        if self.progress:
+            accent = qcolor_from_token(Colors.TEXT_ACCENT)
+            color.setRgb(*(round(a + (b - a) * self.progress) for a, b in zip(color.getRgb(), accent.getRgb())))
         painter.setPen(QPen(color, 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         if self.progress and Animations.motion_enabled():
             painter.translate(2 * self.progress, 0)
@@ -201,7 +208,15 @@ class _FileChangeRow(QFrame):
 
     def leaveEvent(self, event):
         super().leaveEvent(event)
-        self._chevron.point(False)
+        self._chevron.point(self.hasFocus())
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        self._chevron.point(True)
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        self._chevron.point(self.underMouse() and self.isVisible())
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton and self.rect().contains(event.pos()):
@@ -209,7 +224,17 @@ class _FileChangeRow(QFrame):
         super().mouseReleaseEvent(event)
 
     def keyPressEvent(self, event):
-        if event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+        key = event.key()
+        if event.modifiers() == Qt.NoModifier and key in (Qt.Key_Up, Qt.Key_Down, Qt.Key_Home, Qt.Key_End):
+            # 只访问已经就绪的行，方向键不强制把剩余文件同步建完。
+            rows = self.parentWidget().layout()
+            i = rows.indexOf(self)
+            target = {Qt.Key_Up: i - 1, Qt.Key_Down: i + 1, Qt.Key_Home: 0, Qt.Key_End: rows.count() - 1}[key]
+            if 0 <= target < rows.count():
+                rows.itemAt(target).widget().setFocus(Qt.TabFocusReason)
+            event.accept()
+            return
+        if key in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
             if not event.isAutoRepeat():
                 self.activated.emit(self._change)
             event.accept()
@@ -265,7 +290,8 @@ class FileChangesPanel(QFrame):
         self.footer.setSpacing(2)
         self.footer.setColumnStretch(0, 1)
         body_layout.addLayout(self.footer)
-        self.footer.addWidget(self.more, 0, 0, Qt.AlignLeft)
+        # 审查按钮在窄栏会换行，展开入口始终贴近文件行，避免切换布局时上下抖动。
+        self.footer.addWidget(self.more, 0, 0, Qt.AlignLeft | Qt.AlignTop)
         self._stacked_actions = None
 
         self.actions = QWidget(self)
@@ -384,6 +410,9 @@ class FileChangesPanel(QFrame):
 
     def toggle_files(self):
         self._row_timer.stop()
+        # 反向时布局可能还没应用上一帧的高度，沿用已提交给宿主的裁切值，避免跳回旧位置。
+        wrap = self._file_wrap
+        start = wrap.maximumHeight() if self._file_motion.state() else wrap.height()
         self._file_motion.stop()
         self.expanded = not self.expanded
         Style.style_more(self.more, self.expanded)
@@ -393,7 +422,6 @@ class FileChangesPanel(QFrame):
             return
 
         # 先锁住当前可见高度再增行；收起时保留后续行，等裁切到前三行才回收。
-        start = self._file_wrap.height()
         self._file_wrap.setMaximumHeight(start)
         if self.expanded:
             self._render_rows()
@@ -513,7 +541,9 @@ class FileChangesPanel(QFrame):
                 # 让出本轮事件循环。Windows 的 1 ms 计时可能逐批等满一个系统时钟周期。
                 self._row_timer.start(0)
                 break
-        self._notify_height()
+        # 裁切动画期间实际占高由 _step_files 逐帧上报；同一帧内的建行批次不重复触发宿主布局。
+        if not self._row_timer.isActive() or self._file_motion.state() == QVariantAnimation.Stopped:
+            self._notify_height()
 
     def _is_current(self):
         return (

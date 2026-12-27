@@ -26,14 +26,14 @@ from plugins.qt_frontend.widgets.render.block_render import _thread_markdown
     ],
 )
 def test_plain_node_shortcut_keeps_inline_markdown(source):
-    full = Markdown(extensions=["fenced_code", "nl2br", "tables"], output_format="html5", safe=False)
+    full = Markdown(extensions=["fenced_code", "nl2br", "tables"], output_format="html")
     assert _thread_markdown().reset().convert(source) == full.convert(source)
 
 
 @pytest.mark.parametrize("extra", ["", "```{.python #block}\npass\n```", "~~~py hl_lines=\"1\"\nx\n~~~", "```open\n"])
 def test_many_fences_keep_order_and_escaping(extra):
     source = ("开头\n\n```c++\n\"<&>'\n```\n\n~~~\n<em>中间</em>\n~~~\n\n" * 250) + extra
-    full = Markdown(extensions=["fenced_code", "nl2br", "tables"], output_format="html5")
+    full = Markdown(extensions=["fenced_code", "nl2br", "tables"], output_format="html")
     assert _thread_markdown().reset().convert(source) == full.convert(source)
 
 
@@ -48,7 +48,7 @@ def test_many_fences_keep_order_and_escaping(extra):
     ],
 )
 def test_many_fences_share_html_stash_and_keep_boundaries(tail):
-    full = Markdown(extensions=["fenced_code", "nl2br", "tables"], output_format="html5")
+    full = Markdown(extensions=["fenced_code", "nl2br", "tables"], output_format="html")
     source = "".join(f"段落 {i}\n\n```py\nprint({i})\n```   \n" for i in range(96)) + tail
     for text in (source, source.rstrip(), source.replace("\n", "\r\n"), "独立下一轮"):
         assert _thread_markdown().reset().convert(text) == full.reset().convert(text)
@@ -74,7 +74,7 @@ def test_code_placeholders_do_not_run_inline_patterns(monkeypatch):
 
 def test_single_line_paragraphs_skip_block_probes(monkeypatch):
     md = _thread_markdown().reset()
-    full = Markdown(extensions=["fenced_code", "nl2br", "tables"], output_format="html5")
+    full = Markdown(extensions=["fenced_code", "nl2br", "tables"], output_format="html")
     header = md.parser.blockprocessors["hashheader"]
     seen = []
     original = header.test
@@ -110,7 +110,7 @@ def test_single_line_paragraphs_skip_block_probes(monkeypatch):
 def test_card_inline_html_matches_standard_for_labels(text):
     from plugins.qt_frontend.widgets.card_markdown import new_card_markdown
 
-    reference = Markdown(extensions=["fenced_code", "nl2br", "tables"], output_format="html5")
+    reference = Markdown(extensions=["fenced_code", "nl2br", "tables"], output_format="html")
     card = new_card_markdown()
     for source in (text, f"- {text}\n- 末项", f"| 甲 | 乙 |\n|---|---|\n| {text} | 数值 |", f"> {text}"):
         source += "\n\n[ref]: https://example.org\n\n后续 **强调** 与 `code`"

@@ -180,7 +180,9 @@ def test_mixed_block_fallback_preserves_order_and_legacy_hook():
         {"type": "image_ref", "path": "img"},
         {"type": "tool_result", "name": "read", "result": "ok"},
     ]
-    assert mc.content_to_text(blocks, include_tool_results=True) == "子代理进展 [build]\n\n42\n\n[图片]\n\n[tool:read] ok"
+    assert (
+        mc.content_to_text(blocks, include_tool_results=True) == "子代理进展 [build]\n\n42\n\n[图片]\n\n[tool:read] ok"
+    )
     assert mc.content_to_text(blocks, include_image_placeholder=False) == "子代理进展 [build]\n\n42"
     msg = {"role": "user", "content": blocks[:2], "_turn_id": "x", "_hook_event": "SubAgentMessage"}
     normalized = mc.normalize_message(msg)

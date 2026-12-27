@@ -152,7 +152,8 @@ def diff_renders(old: Sequence[BlockRender], new: Sequence[BlockRender]) -> Patc
     # 长回复通常只更新活动末块，后面可能还有统计节点。用元组批量比较共享前缀。
     # 完全相等是 identity 相等的充分条件。遇到差异仍逐块核对，HTML 变化不代表节点变化。
     prefix = 0
-    snapshots = type(old) is tuple and type(new) is tuple
+    # 限制临时切片大小。超出长回复前缀缓存容量时仍可逐个比较，不额外复制大列表。
+    snapshots = limit <= 4096 and type(old) is tuple and type(new) is tuple
     if snapshots and limit >= 32 and old[0] is new[0]:
         stable = limit - 2
         if old[:stable] == new[:stable]:

@@ -76,13 +76,10 @@ class _ToolArguments:
     def __init__(self):
         self.pending: dict[str, tuple[dict, StringIO]] = {}
 
-    def append(self, call_id: str, function: dict, delta: str) -> int:
+    def append_tail(self, call_id: str, function: dict, delta: str) -> int:
         current = self.pending.get(call_id)
         if current is None:
-            prefix = function["arguments"]
-            if len(prefix) <= _PREVIEW_ARGUMENT_LIMIT or not delta:
-                if delta:
-                    function["arguments"] = prefix + delta
+            if not delta:
                 return len(function["arguments"])
             # 只积累两帧之间的后缀，避免把上一帧完整参数再复制一份。
             stream = StringIO()
@@ -501,7 +498,12 @@ class OpenAIChatStreamSink:
                 buffer = ctx.tool_calls_buffer[tc_id]
 
                 function = buffer["function"]
-                args_len = arguments.append(tc_id, function, args_delta)
+                if len(function["arguments"]) <= _PREVIEW_ARGUMENT_LIMIT:
+                    if args_delta:
+                        function["arguments"] += args_delta
+                    args_len = len(function["arguments"])
+                else:
+                    args_len = arguments.append_tail(tc_id, function, args_delta)
                 name = function["name"]
                 # 完整参数之后可能还有单独的空白包。原文照常保留，避免重新创建空计数器覆盖末帧。
                 # 尚在 JSON 字符串中的空格则必须继续喂给原来的计数器。
@@ -543,7 +545,8 @@ class OpenAIChatStreamSink:
                         or flush
                         or should_emit_progress(prev, args_len, ctx.last_progress_ts.get(tc_id, 0.0), now_ms)
                     ):
-                        arguments.flush()
+                        if arguments.pending:
+                            arguments.flush()
                         raw_args = function["arguments"]
                         ctx.last_progress_len[tc_id] = args_len
                         ctx.last_progress_ts[tc_id] = now_ms

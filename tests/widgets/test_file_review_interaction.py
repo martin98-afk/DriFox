@@ -112,6 +112,30 @@ def test_close_with_pending_selection_drops_both_previews(qtbot, review, delayed
     load.assert_not_called()
 
 
+def test_file_keys_keep_focus_and_feedback_after_refresh(qtbot, monkeypatch, owner, changes):
+    monkeypatch.setattr(panel_module.Animations, "motion_enabled", staticmethod(lambda: False))
+    panel = panel_module.FileChangesPanel(owner)
+    QVBoxLayout(owner).addWidget(panel)
+    panel.set_changes(changes, owner, "test")
+    owner.show()
+    first, second, last = (panel.files.itemAt(i).widget() for i in range(3))
+    first.setFocus()
+    qtbot.waitUntil(first.hasFocus)
+    qtbot.keyClick(first, Qt.Key_Down)
+    assert second.hasFocus() and second._chevron.progress == 1
+    assert not second._chevron._slide.state()
+    panel.set_changes([changes[0], dict(changes[1], deletions=3), changes[2]], owner, "test")
+    assert second.hasFocus() and second._removed.text() == "−3"
+    qtbot.keyClick(second, Qt.Key_End)
+    assert last.hasFocus()
+    qtbot.keyClick(last, Qt.Key_Down)
+    assert last.hasFocus()
+    qtbot.keyClick(last, Qt.Key_Up)
+    assert second.hasFocus()
+    qtbot.keyClick(second, Qt.Key_Home)
+    assert first.hasFocus()
+
+
 def test_more_files_clips_rows_and_reverses(qtbot, monkeypatch, owner, changes):
     monkeypatch.setattr(panel_module.Animations, "motion_enabled", staticmethod(lambda: True))
     panel = panel_module.FileChangesPanel(owner)

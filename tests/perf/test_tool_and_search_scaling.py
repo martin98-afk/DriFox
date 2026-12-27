@@ -9,7 +9,7 @@ pytestmark = pytest.mark.perf
 
 
 def _measure(label, run):
-    run()
+    value = run()
     samples = []
     for _ in range(11):
         start = perf_counter_ns()
@@ -72,6 +72,17 @@ def test_native_tool_history(qapp):
         assert [b["tool_call_id"] for b in blocks] == [f"c{i}" for i in range(48)]
 
 
+def test_markdown_paragraph(qapp):
+    from plugins.qt_frontend.widgets.card_markdown import new_card_markdown
+
+    text = "".join(f"{line}  这段 **Markdown** 正文只有普通段落和行内 `code`。\n" for line in range(600))
+    parser = new_card_markdown()
+    html = _measure("600 lines markdown", lambda: parser.reset().convert(text))
+    assert html.count("<strong>Markdown</strong>") == 600
+    assert html.count("<code>code</code>") == 600
+    assert html.count("<br>") == 599
+
+
 def test_native_cached_prose(qapp):
     from plugins.qt_frontend.widgets.markdown_block_viewer import parse_blocks
 
@@ -98,10 +109,11 @@ def test_history_search(tmp_path, monkeypatch):
         ]
         assert store.save_session({"session_id": "long", "messages": history, "message_count": len(history)})
         for query, last in (("稀有主题", 2), ("早期主题", 239), ("新记录", 9999)):
+
             def search(query=query):
                 return store.search_session_content(query, session_ids=["long"], limit=1)
 
             hits = _measure(f"search {query}", search)
-            assert len(hits) == 1 and hits[0]["message_index"] == last
+            assert hits is not None and len(hits) == 1 and hits[0]["message_index"] == last
     finally:
         store.close()

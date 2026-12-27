@@ -75,21 +75,80 @@ class TestWebHeightCap:
 class TestThemeSwitchSync:
     """切主题必须同步外观页：音乐区块挂在主题上，曲目清单随主题变。"""
 
-    def test_write_theme_style_rebuilds_appearance(self):
+    def _card(self, monkeypatch):
         card = LLMSettingsCard.__new__(LLMSettingsCard)
         cfg = MagicMock()
         cfg.ui_theme_style.value = "midnight"
-        card.cfg = cfg
-        rebuilt = []
-        card.__dict__["_rebuild_theme_swatches"] = lambda: rebuilt.append(True)
+        cfg.ui_theme_mode.value = "dark"
+        cfg.ui_music_volume.value = 42
+        cfg.set.side_effect = lambda item, value, save: setattr(item, "value", value)
+        tracks = {"forest": [("rain", "雨"), ("wind", "风")], "sun": [("birds", "鸟鸣")]}
+        card.__dict__.update(
+            cfg=cfg,
+            _page_ready={"appearance"},
+            _theme_swatch_options=MagicMock(return_value=[{"value": "midnight"}, {"value": "forest"}]),
+            _font_options=lambda: [],
+            _music_tracks=lambda: tracks.get(cfg.ui_theme_style.value, ()),
+            _current_music_track=lambda: "wind",
+            _write_track_enabled=MagicMock(),
+        )
+        monkeypatch.setattr("plugins.qt_frontend.startup_animation.animation_options", lambda: [])
+        monkeypatch.setattr("plugins.qt_frontend.utils.theme_music_store.load_disabled", lambda _: ["rain"])
+        return card
 
+    def test_theme_switch_preserves_swatches_and_updates_tracks(self, monkeypatch):
+        from plugins.qt_frontend.widgets.cards.settings.web_settings_page import SettingsWebPage
+
+        card = self._card(monkeypatch)
+        page = SettingsWebPage.__new__(SettingsWebPage)
+        page.__dict__.update(
+            _schema=card._appearance_schema(),
+            _view=MagicMock(),
+            _values_provider=card._appearance_values,
+            _inner_scroll_top=420,
+            _loading=False,
+            _suspended=False,
+            load=MagicMock(),
+        )
+        card.appearanceWebSection = page
+        swatches = page.snapshot()["sections"][1]
         card._write_theme_style("midnight")
-        cfg.set.assert_not_called()
-        assert not rebuilt
+        card.cfg.set.assert_not_called()
+        page._view.runJavaScript.assert_not_called()
 
         card._write_theme_style("forest")
-        cfg.set.assert_called_once_with(cfg.ui_theme_style, "forest", save=True)
-        assert rebuilt
+        card.cfg.set.assert_called_once_with(card.cfg.ui_theme_style, "forest", save=True)
+        page.load.assert_not_called()
+        card._theme_swatch_options.assert_called_once()
+        state = page.snapshot()
+        assert state["sections"][1] is swatches
+        assert state["sections"][2]["rows"][1]["items"][1]["playing"]
+        assert state["values"]["track:0"] is False
+        assert state["values"]["track:1"] is True
+        page.apply_value("track:1", "false")
+        card._write_track_enabled.assert_called_once_with("wind", "false")
+        assert "swatch" not in page._view.runJavaScript.call_args.args[0]
+
+        # 隐藏期视图已释放，切换深浅仍需更新下次加载的快照和回写目标。
+        page._suspended = True
+        page._view = None
+        card.cfg.ui_theme_style.value = "sun"
+        card.cfg.ui_theme_mode.value = "light"
+        card._theme_swatch_options.return_value = [{"value": "sun"}]
+        monkeypatch.setattr(mod, "apply_light", lambda _: None)
+        card._on_config_changed = MagicMock()
+        card._on_light_mode_changed(True)
+        sections = page.snapshot()["sections"]
+        assert sections[1]["rows"][0]["options"] == [{"value": "sun"}]
+        assert sections[2]["rows"][1]["items"][0]["label"] == "鸟鸣"
+        assert "track:1" not in page._writers
+        page.apply_value("track:0", "true")
+        card._write_track_enabled.assert_called_with("birds", "true")
+
+        card._write_theme_style("midnight")
+        assert page.snapshot()["sections"][2]["title"] == "排版"
+        assert "track:0" not in page._writers
+        page.load.assert_not_called()
 
     def test_set_schema_keeps_inner_scroll(self):
         from plugins.qt_frontend.widgets.cards.settings.web_settings_page import SettingsWebPage

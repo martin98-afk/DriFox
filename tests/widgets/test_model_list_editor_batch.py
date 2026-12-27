@@ -5,9 +5,9 @@
 1. 几十个模型逐个点开关 → 多选 + 右键批量启用/关闭/移除。
 2. 列表长只能肉眼翻 → 表头点列排序（含无价格项恒垫底）、只看启用。
 
-技术约束（实测得出，勿改实现路径）：
+技术约束：
 - 行控件走 setItemWidget；takeItem 会**连带销毁**行控件且无法重新挂载，所以排序
-  只能 sortItems + 自定义 __lt__，不能手动 takeItem/insertItem 重排。
+  使用 sortItems 的原生重排，保留已有行控件。
 - 行控件上的 Ctrl/Shift 点击天然冒泡到 QListWidget（多选不用改事件链路）。
 - 行控件上的右键能收到 customContextMenuRequested，但不改选中态，菜单自己判定位。
 """

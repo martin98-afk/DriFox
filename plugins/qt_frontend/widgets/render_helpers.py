@@ -378,15 +378,18 @@ def _format_args_preview(tool_args: dict, max_total_len: int = 80) -> str:
     return result
 
 
-def _table_arg_preview(text: str, limit: int = 200) -> str:
-    """无标记的前缀已填满预览时，后缀的标签和空白不会改变可见字符。"""
+def _table_arg_preview(text: str | bytes, limit: int = 200) -> str:
+    """纯文本或 orjson 输出。无标记的前缀已填满预览时，后缀不会改变可见字符。"""
     if len(text) > 2 * limit:
-        head = text[: 2 * limit]
+        if isinstance(text, bytes):
+            head = text[: 4 * (limit + 1)].decode("utf-8", errors="ignore")
+        else:
+            head = text[: 2 * limit]
         if "<" not in head and "`" not in head:
             plain = _escape_text_for_plain(head)
             if len(plain) > limit:
                 return plain[:limit] + "..."
-    plain = _escape_text_for_plain(text)
+    plain = _escape_text_for_plain(text.decode("utf-8") if isinstance(text, bytes) else text)
     return plain[:limit] + "..." if len(plain) > limit else plain
 
 
@@ -418,9 +421,9 @@ def _format_unified_table(
     # 参数行
     if tool_args:
         for key, value in tool_args.items():
-            value_str = json.dumps(value).decode("utf-8") if isinstance(value, (dict, list)) else str(value)
+            raw_value = json.dumps(value) if isinstance(value, (dict, list)) else str(value)
             escaped_key = escape(key)
-            escaped_value = escape(_table_arg_preview(value_str))
+            escaped_value = escape(_table_arg_preview(raw_value))
 
             rows.append(
                 f'<div class="args-row">'
@@ -1167,7 +1170,7 @@ def _render_text_output(
             f'<button type="button" data-action="copy" class="code-btn" data-tooltip="复制结果" '
             f'data-copy="{_b64.b64encode(raw.encode("utf-8")).decode("ascii")}" '
             f'style="position:absolute;top:6px;right:6px;height:22px;padding:0 8px;'
-            f'background:var(--panel-soft);border:1px solid var(--border);border-radius:6px;'
+            "background:var(--panel-soft);border:1px solid var(--border);border-radius:6px;"
             f'cursor:pointer;color:var(--text-secondary);font-size:{scale_font_size(11)}px;">复制</button>'
         )
     except Exception:  # base64 失败不影响展示

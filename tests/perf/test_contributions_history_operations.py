@@ -153,3 +153,30 @@ def test_native_pinyin(qapp):
         return [match(row, "xmwj", cache) for row in rows]
 
     assert all(_measure("180 native pinyin lookups, cold", search))
+
+
+def test_web_sidebar_preference_echo(qapp):
+    import copy
+
+    from tests.plugins.test_history_web_incremental import _make_page, _web
+
+    web = _web()
+    page = _make_page(web)
+    order = [f"session-{i:04}" for i in range(3000)]
+    page._preferences = {"orders": {"recent": order}, "pinned": ["项目"]}
+    page._prefs_saved = copy.deepcopy(page._preferences)
+    assert _measure("3000 unchanged sidebar positions", lambda: web.HistoryPage._save_preferences(page))
+
+
+def test_project_skill_refresh(tmp_path, monkeypatch):
+    from plugins.assistant_hub.core import project_skills
+    from tools.eol_guard import write_text_keep_eol
+
+    monkeypatch.setattr(project_skills, "enabled_for_active_assistant", lambda: True)
+    root = project_skills.skills_root(tmp_path)
+    for i in range(80):
+        folder = root / f"demo-{i:02}"
+        folder.mkdir(parents=True)
+        write_text_keep_eol(folder / "SKILL.md", f"---\nname: item-{i}\ndescription: 说明 {i}\n---\n" + "示例正文\n" * 800)
+    data = _measure("80 project skills, rescan", lambda: project_skills.provider(tmp_path))
+    assert [row["name"] for row in data] == [f"item-{i}" for i in range(80)]

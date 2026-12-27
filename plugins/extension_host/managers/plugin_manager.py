@@ -41,7 +41,6 @@ import hashlib
 import json
 import os
 import re
-import stat
 import sys
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
@@ -60,6 +59,7 @@ from ..dependencies import startup_probe
 from ..dependencies import safe_mode
 from ..dependencies import mcp_sdk_bootstrap
 from ..runtime_status import PluginRuntime
+from ._manifest_stamp import manifest_stamp
 
 # 插件名合法字符：首字符必须为字母或数字，后续允许字母数字与 _ . -
 # 严禁路径分隔符与 `..`（plugin_name 会参与配置存储路径拼接，见 plugin_config_store）
@@ -952,17 +952,11 @@ class PluginManager:
                 for folder in (".drifox-plugin", ".claude-plugin"):
                     path = os.path.join(child.path, folder, "plugin.json")
                     try:
-                        st = os.lstat(path)
-                        if os.path.islink(os.path.dirname(path)):
-                            continue
-                        # Windows 路径查询的 ctime 是创建时间。只取普通文件句柄元数据，
-                        # 不读正文，仍能识别保留 mtime 的等长改写。
-                        if os.name == "nt" and stat.S_ISREG(st.st_mode):
-                            with open(path, "rb", buffering=0) as manifest:
-                                st = os.fstat(manifest.fileno())
+                        stamp = manifest_stamp(path)
                     except OSError:
                         continue
-                    manifests.append((path, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+                    if stamp is not None:
+                        manifests.append((path, *stamp))
             try:
                 root_mtime = os.stat(root).st_mtime_ns if include_mtime else 0
             except OSError:

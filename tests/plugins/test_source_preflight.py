@@ -206,7 +206,7 @@ def test_process_preflight_stays_out_of_watchdog_frames(tmp_path, monkeypatch):
     from concurrent import interpreters
 
     if sys.platform != "win32":
-        monkeypatch.setattr(tool_preflight, "_USE_PROCESS", True)
+        monkeypatch.setattr(tool_preflight, "_use_process", lambda: True)
     monkeypatch.setattr(interpreters, "create", lambda: pytest.fail("预处理不应创建子解释器"))
     path = tmp_path / "panel.py"
     source = b"def value(): return 1\n" + b"# test\n" * 8000
@@ -216,7 +216,7 @@ def test_process_preflight_stays_out_of_watchdog_frames(tmp_path, monkeypatch):
             plan = source_preflight.analyze(path, "plugins.sample.panel", b"", source.replace(b"1", b"2"), source)
             process = tool_preflight._compiler.instance.process
             assert process.pid != os.getpid() and process.is_alive()
-            assert len(plan.edits) == 1
+            assert plan is not None and len(plan.edits) == 1
             return process
         finally:
             tool_preflight.close_compiler()
@@ -232,15 +232,16 @@ def test_process_preflight_stays_out_of_watchdog_frames(tmp_path, monkeypatch):
 
 def test_compiler_exit_falls_back_to_latest_source(tmp_path, monkeypatch):
     """后台编译进程意外退出时，同一次保存就能得到本地分析结果，后续保存仍可处理。"""
-    monkeypatch.setattr(tool_preflight, "_USE_PROCESS", True)
+    monkeypatch.setattr(tool_preflight, "_use_process", lambda: True)
     path = tmp_path / "panel.py"
     source = b"def value(): return 1\n" + b"# test\n" * 8000
 
     def prepare(version):
         edited = source.replace(b"1", version)
         plan = source_preflight.analyze(path, "plugins.sample.panel", b"", edited, source)
-        assert plan.source == edited
-        assert plan.edits[0].after.body[0].value.value == int(version)
+        assert plan is not None and plan.source == edited
+        after = plan.edits[0].after
+        assert after is not None and ast.compare(after, ast.parse(edited).body[0])
         return tool_preflight._compiler.instance
 
     with ThreadPoolExecutor(1) as pool:
@@ -262,7 +263,7 @@ def test_packaged_analyzer_spawns_without_executing_module(tmp_path):
 
     marker = tmp_path / "ran"
     old = f"open({str(marker)!r}, 'x').close()\ndef read(): return 1\n".encode()
-    compiler = tool_preflight._ProcessCompiler()
+    compiler = tool_preflight._FrozenCompiler()
     try:
         payload = compiler.call(
             source_preflight._analyze_in_worker,
@@ -280,12 +281,22 @@ def test_packaged_analyzer_spawns_without_executing_module(tmp_path):
     assert not compiler.process.is_alive()
 
 
+def test_analyzer_exits_cleanly_when_parent_closes_between_requests():
+    from unittest.mock import MagicMock
+
+    pipe = MagicMock()
+    pipe.poll.side_effect = BrokenPipeError
+    tool_preflight._analyzer(pipe)
+    pipe.recv_bytes.assert_not_called()
+    pipe.__exit__.assert_called_once_with(None, None, None)
+
+
 def test_packaged_compiler_warmup_and_idle_release(monkeypatch):
     from types import SimpleNamespace
 
     events = []
     compiler = SimpleNamespace(close=lambda: events.append("closed"))
-    monkeypatch.setattr(tool_preflight, "_ProcessCompiler", lambda: events.append("created") or compiler)
+    monkeypatch.setattr(tool_preflight, "_FrozenCompiler", lambda: events.append("created") or compiler)
     monkeypatch.setattr(sys, "frozen", True, raising=False)
 
     def simulate():

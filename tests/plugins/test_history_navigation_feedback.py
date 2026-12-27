@@ -84,8 +84,13 @@ def test_history_press_keeps_current_and_geometry(qtbot, monkeypatch, motion):
             node.scrollWidth <= node.clientWidth + 1, node.dataset.full === full];
         node.style.width = '800px';
         fitAll(host);
-        return [narrow, node.textContent === full];
-    })()""") == [[True, "保留", True, True], True]
+        node.dataset.query = '标题';
+        fitAll(host);
+        const plain = node.firstChild;
+        node.dataset.query = '标题二';
+        fitAll(host);
+        return [narrow, node.textContent === full, plain === node.firstChild, !node.querySelector('mark')];
+    })()""") == [[True, "保留", True, True], True, True, True]
 
 
 def test_history_reuses_search_rows_and_updates_click_target(qtbot, monkeypatch):

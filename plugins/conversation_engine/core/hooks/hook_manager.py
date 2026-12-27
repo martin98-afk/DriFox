@@ -124,14 +124,13 @@ def _compute_plugin_snapshot_diff() -> Optional[dict]:
     added = tools_now.keys() - prev_tools.keys()
     removed = prev_tools.keys() - tools_now.keys()
     updated = [name for name, signature in tools_now.items() if name not in added and prev_tools[name] != signature]
-    diff = {
+    return {
         "tools_added": sorted(added),
         "tools_removed": sorted(removed),
         "tools_updated": sorted(updated),
         "mcp_added": sorted(mcp_now - prev_mcp),
         "mcp_removed": sorted(prev_mcp - mcp_now),
     }
-    return diff
 
 
 def _sub_actions_from_diff(diff: Optional[dict]) -> list:

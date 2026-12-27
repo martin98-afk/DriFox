@@ -191,13 +191,14 @@ class FileOperationRepository:
             ok, rows = self._execute(
                 f"""
                 SELECT * FROM file_operations WHERE id IN (
+                    WITH bounds(lo, hi) AS (VALUES {ranges})
                     SELECT id FROM file_operations WHERE session_id = ? AND call_id IN ({marks})
                     UNION ALL
-                    SELECT op.id FROM (VALUES {ranges}) AS bounds CROSS JOIN file_operations AS op
-                    WHERE op.session_id = ? AND op.call_id >= bounds.column1 AND op.call_id < bounds.column2
+                    SELECT op.id FROM bounds CROSS JOIN file_operations AS op
+                    WHERE op.session_id = ? AND op.call_id >= bounds.lo AND op.call_id < bounds.hi
                 )
                 """,
-                (session_id, *batch, *bounds, session_id),
+                (*bounds, session_id, *batch, session_id),
             )
             if not ok:
                 raise OSError("查询文件操作记录失败")

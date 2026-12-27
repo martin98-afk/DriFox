@@ -10,6 +10,7 @@ from PyQt5.QtWebChannel import QWebChannel
 from PyQt5.QtWidgets import (
     QApplication,
     QFrame,
+    QLabel,
     QVBoxLayout,
     QWidget,
 )
@@ -480,6 +481,7 @@ class ModelSelectorPopup(QWidget):
     WIDTH = 562
     MIN_HEIGHT = 160
     MAX_HEIGHT = 760
+    _loading_hint: QLabel | None = None
 
     def __init__(self, anchor=None, parent=None):
         super().__init__(parent, Qt.Tool | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
@@ -498,7 +500,7 @@ class ModelSelectorPopup(QWidget):
         self._waiting_frame = False
         self._open_timer = QTimer(self)
         self._open_timer.setSingleShot(True)
-        self._open_timer.timeout.connect(self._start_reveal)
+        self._open_timer.timeout.connect(self._on_open_timeout)
         self._height_timer = QTimer(self)
         self._height_timer.setSingleShot(True)
         self._height_timer.timeout.connect(self._apply_height)
@@ -556,6 +558,8 @@ class ModelSelectorPopup(QWidget):
             "QWidget#modelPickerPopup { background: transparent; border: none; }"
             f"QFrame#modelPickerSurface {{ background: {Colors.CARD_BG.format(alpha=255)};"
             f" border: 1px solid {Colors.BORDER}; border-radius: 12px; }}"
+            f"QLabel#pickerLoading {{ background: {Colors.CARD_BG.format(alpha=255)}; color: {Colors.TEXT_SECONDARY};"
+            f" border: 1px solid {Colors.BORDER}; border-radius: 10px; padding: 8px 14px; }}"
         )
         if self.content is not None:
             self.content.refresh_style()
@@ -614,12 +618,40 @@ class ModelSelectorPopup(QWidget):
             self._reveal_progress = 0.0
             self._apply_reveal()
             if self.content is not None:
-                self._open_timer.start(500)
+                self._open_timer.start(500 if self.content._ready else 180)
             self.show()
         self.raise_()
         self.activateWindow()
         if not self._open_timer.isActive():
             self._start_reveal()
+
+    def _on_open_timeout(self):
+        # 冷启动较慢时先给出反馈，避免展开空白的默认高度再突然收缩。
+        if (
+            self._loading_hint is None
+            and self.content is not None
+            and self.content._view is not None
+            and not self.content._web_height
+            and not self._waiting_frame
+            and self.isVisible()
+            and not self._dismissing
+        ):
+            hint = self._loading_hint = QLabel("正在加载模型…", self)
+            hint.setObjectName("pickerLoading")
+            hint.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            hint.adjustSize()
+            self._place_loading_hint()
+            hint.show()
+            self._open_timer.start(1200)  # 页面失联仍按原路径显示宿主错误。
+            return
+        self._start_reveal()
+
+    def _place_loading_hint(self):
+        hint = self._loading_hint
+        if hint is not None:
+            anchor = self._anchor
+            above = anchor is None or self.y() < anchor.mapToGlobal(QPoint()).y()
+            hint.move(0, self.height() - hint.height() if above else 0)
 
     def _on_open_frame(self):
         view = self.content._view
@@ -634,6 +666,10 @@ class ModelSelectorPopup(QWidget):
 
     def _stop_waiting(self):
         self._open_timer.stop()
+        if self._loading_hint is not None:
+            self._loading_hint.hide()
+            self._loading_hint.deleteLater()
+            self._loading_hint = None
         if self._waiting_frame:
             self.content._view.framePresented.disconnect(self._on_open_frame)
             self._waiting_frame = False
@@ -694,6 +730,8 @@ class ModelSelectorPopup(QWidget):
         full = round(self._full_height)
         self.setGeometry(self._geo_x, self._geo_bottom - full, self.width(), full)
         self.surface.setGeometry(self.rect())
+        if self._loading_hint is not None:
+            self._place_loading_hint()
         self._apply_reveal()
 
     def _on_reveal(self, value):

@@ -103,13 +103,16 @@ def _positions(packed: bytearray, keys: set[bytes] | bytearray | None):
             width *= 8
         return
     # 同一正文可能出现在数千个位置。精确候选不足 128 个，按最新位置各复核一次。
-    remaining = keys.copy() if keys is not None else None
+    remaining = keys
     for index in range(len(packed) // size - 1, -1, -1):
         key = message_log.digest_at(packed, index)
         if remaining is None:
             yield index, key
         elif key in remaining:
             yield index, key
+            # 首项命中即结束。只有正文复核失败并继续迭代，才复制候选集。
+            if remaining is keys:
+                remaining = remaining.copy()
             remaining.remove(key)
             if not remaining:
                 break
@@ -135,15 +138,25 @@ def _latest(conn, sid, raw, keys, streaming, needle, cancelled, *, tail=None):
         msg = {"role": "assistant", "content": "".join(row[0] for row in pieces)}
         if hit := make_hit(sid, len(packed) // message_log.DIGEST_SIZE, None, msg, needle):
             return hit
+    # 前缀筛选和索引回填期间的遍历可能重复指向同一正文。只记本会话已排除的
+    # 完整摘要，不缓存正文，也不在不同查询或读事务之间共享结果。
+    rejected: set[bytes] | None = None
     for index, key in islice(_positions(packed, keys), tail):
         if cancelled():
             return None
+        if rejected is not None and key in rejected:
+            continue
         row = conn.execute(
             "SELECT body FROM session_message_objects WHERE session_id=? AND digest=?", (sid, key)
         ).fetchone()
         if row and (hit := make_hit(sid, index, None, deserialize(row[0]), needle)):
             hit["message_id"] = message_log.stable_message_id(index, key)
             return hit
+        if not isinstance(keys, set):
+            if rejected is None:
+                rejected = set()
+            if len(rejected) < 256:
+                rejected.add(key)
     return None
 
 

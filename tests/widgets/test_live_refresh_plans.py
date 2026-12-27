@@ -88,3 +88,53 @@ def test_late_timer_conflict_rolls_back_every_instance(qtbot, monkeypatch):
         live_ui.refresh([change], undo)
     assert not hasattr(first, "timer") and not first.findChildren(QTimer)
     assert second.timer is original
+
+
+def test_signature_reuse_respects_instance_overrides(qtbot, monkeypatch):
+    class Card(QWidget):
+        def refresh_live(self, *, undo):
+            assert undo is tx
+            self.setToolTip("普通方法")
+
+    cards = [Card() for _ in range(4)]
+    for card in cards:
+        qtbot.addWidget(card)
+    monkeypatch.setattr(cards[2], "refresh_live", lambda: cards[2].setToolTip("实例覆盖"))
+    monkeypatch.setattr(cards[3], "refresh_live", lambda required: pytest.fail("不应调用需要额外参数的方法"))
+    change = Change(sys.modules[__name__], Card, "refresh_live", None, None)
+    signatures = []
+    signature = live_ui.inspect.signature
+
+    def track(fn):
+        if getattr(fn, "__func__", None) is Card.refresh_live:
+            signatures.append(fn)
+        return signature(fn)
+
+    monkeypatch.setattr(live_ui.inspect, "signature", track)
+    with ReloadTransaction() as tx:
+        live_ui.refresh([change], tx)
+        assert [card.toolTip() for card in cards] == ["普通方法", "普通方法", "实例覆盖", ""]
+        assert len(signatures) == 1
+    assert all(not card.toolTip() for card in cards)
+
+
+def test_failed_setter_does_not_block_rest_of_rollback(qtbot):
+    class Card(QWidget):
+        def setStatusTip(self, a0: str | None) -> None:
+            if not a0:
+                raise RuntimeError("还原失败")
+            super().setStatusTip(a0)
+
+        def refresh_live(self):
+            self.setFixedWidth(555)
+            self.setToolTip("临时提示")
+            self.setStatusTip("临时状态")
+
+    card = Card()
+    qtbot.addWidget(card)
+    card.setFixedWidth(120)
+    change = Change(sys.modules[__name__], Card, "refresh_live", None, None)
+    with pytest.raises(RuntimeError, match="还原失败"), ReloadTransaction() as tx:
+        live_ui.refresh([change], tx)
+        assert card.width() == 555
+    assert card.width() == 120 and not card.toolTip()

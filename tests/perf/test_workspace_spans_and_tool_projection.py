@@ -9,12 +9,13 @@ pytestmark = pytest.mark.perf
 
 
 def _measure(label, run):
+    result = run()
     samples = []
-    for _ in range(13):
+    for _ in range(12):
         start = perf_counter_ns()
         result = run()
         samples.append((perf_counter_ns() - start) / 1e6)
-    print(f"{label} median_ms={median(samples[2:]):.3f}")
+    print(f"{label} median_ms={median(samples[1:]):.3f}")
     return result
 
 
@@ -37,7 +38,7 @@ def test_scroll_across_projects(qapp, qtbot):
     area.show()
     qapp.processEvents()
     bar = area.verticalScrollBar()
-    assert len(tree._spans) == 128 and bar.maximum() > 50000
+    assert bar is not None and len(tree._spans) == 128 and bar.maximum() > 50000
 
     def scroll():
         for offset in range(80):

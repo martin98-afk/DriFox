@@ -41,6 +41,11 @@ from .selection import CheckBox as CheckBox, IndicatorHover, RadioButton as Radi
 if TYPE_CHECKING:
     from ..utils.motion import HoverMotion
 
+    # 按钮样式混入 QPushButton 和 QToolButton，两者都提供 QAbstractButton 的接口。
+    _ButtonBase = QAbstractButton
+else:
+    _ButtonBase = object
+
 
 def setFont(widget, fontSize=14, weight=None):
     f = widget.font()
@@ -118,7 +123,7 @@ def _button_ink(bg, hover, preferred):
     return fg, readable_text_on(hover, fg)
 
 
-class _ButtonStyle(_Styled):
+class _ButtonStyle(_Styled, _ButtonBase):
     primary = False
     transparent = False
     _tint_motion: "HoverMotion | None" = None
@@ -155,11 +160,11 @@ class _ButtonStyle(_Styled):
             self._tint_motion.set_hovered(True)
         super().enterEvent(a0)
 
-    def paintEvent(self, a0):
+    def paintEvent(self, e):
         progress = self._tint_motion.progress if self._tint_motion is not None else 0
         if self.transparent and progress:
             self._paint_tint(progress)
-        super().paintEvent(a0)
+        super().paintEvent(e)
         if not self.transparent and (progress or (self.primary and self.hasFocus())):
             self._paint_tint(progress)
 
@@ -175,7 +180,7 @@ class _ButtonStyle(_Styled):
         radius = min(ControlMetrics.RADIUS, rect.height() / 2, rect.width() / 2)
         if self.transparent:
             painter.setOpacity(progress)
-            painter.setPen(Qt.NoPen)
+            painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(qcolor_from_token(Colors.HOVER_BG))
             painter.drawRoundedRect(rect, radius, radius)
         else:

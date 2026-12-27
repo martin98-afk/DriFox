@@ -24,6 +24,8 @@ import threading
 import time
 from typing import Any, Dict, List, Sequence
 
+from markdown.treeprocessors import Treeprocessor
+
 from ..card_markdown import new_card_markdown
 from ..card_render_core import (
     _CHAR_COUNT_HTML,
@@ -167,11 +169,8 @@ class _BatchedFences:
         return result
 
 
-class _PlainBlockRun:
+class _PlainBlockRun(Treeprocessor):
     """把已判定为纯文本的长段落和紧凑列表一次序列化，保留 Markdown 的 HTML 还原步骤。"""
-
-    def __init__(self, md):
-        self.md = md
 
     def run(self, root):
         if len(root) < 64 and not (len(root) == 1 and len(root[0]) >= 64):
@@ -180,7 +179,7 @@ class _PlainBlockRun:
 
         # 只接收上一阶段已经标记的纯文本叶子和完整围栏占位符。遇到格式、属性、
         # 嵌套或续行，原树尚未改动，后续处理器仍能看到整篇（包括引用定义）。
-        if root.text or root.attrib:
+        if self.md is None or root.text or root.attrib:
             return
         lines = []
         for block in root:

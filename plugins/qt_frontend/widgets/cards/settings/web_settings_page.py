@@ -651,8 +651,7 @@ class SettingsWebPage(QWidget):
     def set_schema(self, schema: dict) -> None:
         """整体替换 schema 并重载（结构本身变了：分区增减、行数变化）"""
         self._schema = schema
-        # 重载会丢内滚位置：把当前 scrollTop 交给加载完成后的恢复逻辑，
-        # 用户在色块墙中点主题时不会被弹回页首
+        # 重载会丢内滚位置，把当前 scrollTop 交给加载完成后的恢复逻辑。
         if self._inner_scroll_top:
             self._saved_inner_scroll = self._inner_scroll_top
         self.load()
@@ -684,11 +683,7 @@ class SettingsWebPage(QWidget):
         return True
 
     def set_options(self, key: str, options: list) -> None:
-        """替换某个下拉/色块组的选项并重载（主题集随深浅变化时用）
-
-        schema 是构建期快照，选项变了只能重建文档；这条路径低频（切深浅
-        模式、装插件主题），80ms 级的重载成本可以接受。
-        """
+        """替换下拉选项并重载，适用于插件增减等低频变化。"""
         changed = False
         for section in self._schema.get("sections", []):
             for row in section.get("rows", []):
@@ -798,6 +793,22 @@ class SettingsWebPage(QWidget):
         self._run_js(
             f"window.__setListPlaying && window.__setListPlaying({json.dumps(list_key)}, {int(index)})"
         )
+
+    def update_theme_sections(self, *, options: list | None, music: dict | None) -> None:
+        """同步主题墙及其后的可选音乐区。保留其余分区，挂起的页面恢复时直接读取新快照。"""
+        sections = self._schema["sections"]
+        index = next(i for i, sec in enumerate(sections) if any(r.get("key") == "theme_style" for r in sec["rows"]))
+        start = index + 1
+        end = start
+        if start < len(sections) and any(r.get("key") == "music_tracks" for r in sections[start]["rows"]):
+            end += 1
+        sections[start:end] = [music] if music else []
+        if options is not None:
+            start = index
+            sections[index]["rows"][0]["options"] = options
+        if self._view is not None:
+            changed = sections[start : index + 1 + int(music is not None)]
+            self.call_js("__updateThemeSections", start, end - start, changed, self._values_provider())
 
     def set_swatch_image(self, key: str, value: str, image: str) -> None:
         """主题预览图异步解码完成后补图：同步 schema 并即时推给页面。

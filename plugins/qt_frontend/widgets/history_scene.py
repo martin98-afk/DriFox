@@ -23,8 +23,8 @@ class _Strip:
     def decompress(self, size):
         # 大行带的解码长度由实际像素行确定。限制单帧输出，避免通用解码器
         # 按未知长度多次扩展临时缓冲。异常帧交回原解码器校验，不能截断显示。
-        if size >= 256 * 1024 and hasattr(codec, "ZstdDecompressor"):
-            decoder = codec.ZstdDecompressor()
+        if size >= 256 * 1024 and (factory := getattr(codec, "ZstdDecompressor", None)) is not None:
+            decoder = factory()
             pixels = decoder.decompress(self.data, size)
             if decoder.eof and not decoder.unused_data and len(pixels) == size:
                 return pixels

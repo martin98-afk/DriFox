@@ -24,7 +24,7 @@ import sys
 import time
 from collections import OrderedDict
 from collections.abc import MutableMapping
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple, overload
 
 from PyQt5.QtCore import QEvent, QFile, QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRectF, QSize, Qt, QTimer, QVariantAnimation, pyqtSignal
 
@@ -868,6 +868,14 @@ def _split_block_elements(text: str) -> List[Tuple[str, str]]:
     return out
 
 
+@overload
+def parse_blocks(md_text: str, with_spans: Literal[False] = False) -> List[Dict[str, Any]]: ...
+
+
+@overload
+def parse_blocks(md_text: str, with_spans: Literal[True]) -> tuple[List[Dict[str, Any]], list[tuple]]: ...
+
+
 def parse_blocks(md_text: str, with_spans: bool = False):
     """markdown 全文 → 块列表。type ∈ think/tool/code/html/tag/quote/table/hr。
 
@@ -876,31 +884,36 @@ def parse_blocks(md_text: str, with_spans: bool = False):
     _parse_blocks_incremental 流式增量复用。默认 False 返回纯 list，既有
     调用方零影响。
     """
+    # 没有标签和代码围栏时只会产生一个顶层文本段。保留独立列表，后加的进度块不进段缓存。
+    if "<" not in md_text and "```" not in md_text:
+        plain = _plain_text_blocks(md_text)
+        if not with_spans:
+            return plain
+        return (plain, [("text", True, 0, len(md_text), plain.copy())]) if md_text.strip() else ([], [])
+
     blocks: List[Dict[str, Any]] = []
-    think_spans: List[Tuple[int, int]] = [] if with_spans else None
-    top_segs: List[tuple] = [] if with_spans else None
+    think_spans: List[Tuple[int, int]] | None = [] if with_spans else None
+    top_segs: List[tuple] | None = [] if with_spans else None
     for kind, content, closed in _split_tag_segments(md_text, _THINK_OPEN, _THINK_CLOSE, spans=think_spans):
         seg_blocks: List[Dict[str, Any]] = []
         if kind == "tag":
             seg_blocks.append({"type": "think", "content": content, "completed": closed})
         else:
-            tool_spans: List[Tuple[int, int]] = [] if with_spans else None
-            for tkind, tbody, tclosed in _split_tag_segments(content, _TOOL_OPEN, _TOOL_CLOSE, spans=tool_spans):
+            for tkind, tbody, tclosed in _split_tag_segments(content, _TOOL_OPEN, _TOOL_CLOSE):
                 if tkind == "tag":
                     fields = _parse_tool_block(tbody)
                     seg_blocks.append({"type": "tool", **fields, "closed": tclosed})
                     continue
-                fence_spans: List[Tuple[int, int]] = [] if with_spans else None
-                for ckind, cbody, lang, fence_closed in _split_code_fences(tbody, spans=fence_spans):
+                for ckind, cbody, lang, fence_closed in _split_code_fences(tbody):
                     if ckind == "code":
                         seg_blocks.append({"type": "code", "lang": lang, "code": cbody, "closed": fence_closed})
                     else:
                         seg_blocks.extend(_split_plugin_tags(cbody))
         blocks.extend(seg_blocks)
-        if with_spans:
+        if think_spans is not None and top_segs is not None:
             ts, te = think_spans[len(top_segs)]
             top_segs.append((kind, closed, ts, te, seg_blocks))
-    if with_spans:
+    if top_segs is not None:
         return blocks, top_segs
     return blocks
 

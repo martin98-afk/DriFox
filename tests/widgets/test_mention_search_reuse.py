@@ -103,7 +103,7 @@ def test_large_live_query_yields_and_confirmation_uses_latest(qtbot, monkeypatch
 
     monkeypatch.setattr(card, "_score_item", counted)
     card.show_card(str(tmp_path), "cmp")
-    assert len(calls) < 30000
+    assert 0 < len(calls) <= 4096
     previous = len(calls)
     card.show_card(str(tmp_path), "component-29999")
     with qtbot.waitSignal(card.fileSelected) as chosen:

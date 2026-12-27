@@ -3,6 +3,7 @@
 import tracemalloc
 from statistics import median
 from time import perf_counter_ns
+from types import SimpleNamespace
 
 import pytest
 
@@ -32,8 +33,10 @@ def test_card_markdown(qapp):
         _measure(label + "-block", lambda: _thread_markdown().reset().convert(source))
 
 
-def test_runtime_entry_scan(tmp_path):
+def test_runtime_entry_scan(tmp_path, monkeypatch):
+    from plugins.extension_host.loaders._roots import _ordered_plugin_dirs
     from plugins.extension_host.loaders.runtime_component_loader import _entry_paths
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     for index in range(128):
         for name in (f"item{index}.py", f"_helper{index}.py", f"item{index}.json"):
@@ -42,8 +45,17 @@ def test_runtime_entry_scan(tmp_path):
     assert _entry_paths(tmp_path) == expected
     _measure("runtime-entries-128-of-384", lambda: _entry_paths(tmp_path))
 
+    manager = SimpleNamespace(
+        is_initialized=lambda: True,
+        iter_load_order=lambda: [SimpleNamespace(name=f"item{i}.py") for i in reversed(range(128))],
+    )
+    monkeypatch.setattr(PluginManager, "get_instance", lambda: manager)
+    assert _ordered_plugin_dirs(tmp_path)[:128] == [tmp_path / f"item{i}.py" for i in reversed(range(128))]
+    _measure("plugin-order-128-of-384", lambda: _ordered_plugin_dirs(tmp_path))
+
 
 def test_select_history_extras(tmp_path, monkeypatch):
+    from plugins.session_storage.store import message_log
     from plugins.session_storage.store.session_store import SessionStore
     from plugins.session_storage.utils.db_manager import DatabaseManager
 
@@ -64,6 +76,12 @@ def test_select_history_extras(tmp_path, monkeypatch):
 
         assert load() == {i: {"diff": f"补丁{i % 80}"} for i in indices}
         _measure("extras-16-of-20000", load)
+        assert store._db is not None and store._db._conn is not None
+        conn = store._db._conn
+        assert len(message_log.replay(conn, "long", 1)) == 20000
+        _measure("replay-20000", lambda: message_log.replay(conn, "long", 1))
+        if tracemalloc.is_tracing():
+            return  # 外部采样器有自己的峰值统计，不能在这里中断。
         tracemalloc.start()
         try:
             load()

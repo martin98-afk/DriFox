@@ -31,6 +31,22 @@ def fresh_registry(monkeypatch):
     monkeypatch.setattr(ToolRegistry, "_instance", None)
 
 
+@pytest.fixture
+def team_tools_enabled(tmp_path, monkeypatch):
+    """这三个用例需要加载团队工具，独立准备开启配置，保留产品默认关闭的行为。"""
+    from plugins.extension_host.managers.plugin_config_store import PluginConfigStore
+    from tools.eol_guard import write_text_keep_eol
+
+    config = tmp_path / "config.json"
+    write_text_keep_eol(config, '{"enabled":true}')
+    original_path = PluginConfigStore._path
+
+    def path(store, plugin_name):
+        return config if plugin_name == "system-team" else original_path(store, plugin_name)
+
+    monkeypatch.setattr(PluginConfigStore, "_path", path)
+
+
 @pytest.fixture(scope="module")
 def qt_app():
     """Qt 应用（仅需要创建 QWidget 的测试使用，惰性创建）"""
@@ -141,6 +157,7 @@ class TestRegistry:
 class TestSystemPluginTools:
     """系统插件工具（plugins/system-*/tools/，2026-11 由 system-tools 拆分）"""
 
+    @pytest.mark.usefixtures("team_tools_enabled")
     def test_all_30_tools_registered(self):
         reg = ToolRegistry.get_instance()
         load_plugin_tools(registry=reg)
@@ -1935,6 +1952,7 @@ class TestSelfContained:
         assert reg.get_render("question") is not None
         assert reg.get_render("multi_edit") is not None
 
+    @pytest.mark.usefixtures("team_tools_enabled")
     def test_team_tools_danger(self):
         """团队工具/标记文件为安全操作（非危险）"""
         from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools
@@ -1951,6 +1969,7 @@ class TestSelfContained:
         assert not reg.is_team_only("team_send_message")
         assert not reg.is_team_only("team_manage")
 
+    @pytest.mark.usefixtures("team_tools_enabled")
     def test_services_injected(self):
         """平台服务工具：services 缺失优雅降级；todo 自包含（不依赖 services）"""
         from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools

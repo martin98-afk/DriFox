@@ -25,7 +25,7 @@ _MAX_ROUNDS = 40
 _NONSPACE = re.compile(r"\S")
 
 
-def _content_to_text(content: Any, *, limit: int | None = None) -> str:
+def _content_to_text(content: Any, limit: int | None = None) -> str:
     """排除推理和工具段。按需生成摘录时，计入段间换行，不计首尾空白。"""
     if isinstance(content, str):
         if limit is None:
@@ -74,7 +74,7 @@ def _clip_text(text: str, limit: int) -> str:
     text = str(text)
     # 前缀压平后已确定超长时，后缀不可能改变前 limit 个字符。
     end = 2 * (limit + 1)
-    if len(text) > end:
+    if limit >= 0 and len(text) > end:
         prefix = " ".join(text[:end].split())
         if len(prefix) > limit:
             return prefix[:limit] + " …"
@@ -115,7 +115,8 @@ def _summarize_tool_calls(msg: Dict[str, Any]) -> str:
     for tc in calls:
         if not isinstance(tc, dict):
             continue
-        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+        function = tc.get("function")
+        fn = function if isinstance(function, dict) else {}
         name = str(fn.get("name") or tc.get("name") or "").strip()
         raw = fn.get("arguments")
         if raw is None:
@@ -153,7 +154,7 @@ def condense_history_session(session: Dict[str, Any]) -> str:
             continue
         speaker = "用户" if role == "user" else "助手"
 
-        text = _content_to_text(msg.get("content"), limit=_MAX_ENTRY_CHARS)
+        text = _content_to_text(msg.get("content"), _MAX_ENTRY_CHARS)
         if text:
             if rounds >= _MAX_ROUNDS:
                 lines.append("…（后续轮次已省略）")
@@ -167,7 +168,7 @@ def condense_history_session(session: Dict[str, Any]) -> str:
 
         # 带 tool_calls 的轮次补一行摘要（有正文时跟在正文后）；
         # 工具摘要不占对话轮数上限，仍受整体字符预算约束
-        tool_summary = _summarize_tool_calls(msg) if role == "assistant" else ""
+        tool_summary = _summarize_tool_calls(msg) if role == "assistant" and "tool_calls" in msg else ""
         if tool_summary:
             lines.append(f"{speaker}: {tool_summary}")
             total += len(tool_summary)

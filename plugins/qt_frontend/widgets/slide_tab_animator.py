@@ -48,7 +48,7 @@ class SlideTabAnimator(QObject):
 
     def is_running(self) -> bool:
         """是否有滑动在途（调用方可据此避免叠加动画）"""
-        return self._anim.state() == QVariantAnimation.Running
+        return self._anim.state() == QAbstractAnimation.State.Running
 
     # ── 切换 ──
 
@@ -83,8 +83,9 @@ class SlideTabAnimator(QObject):
             else:
                 self._phase = "in" if current else "back_in"
             reverse = self._phase in ("back", "back_in")
-            self._anim.setDirection(QAbstractAnimation.Backward if reverse else QAbstractAnimation.Forward)
-            if self._anim.state() != QVariantAnimation.Running:
+            direction_enum = QAbstractAnimation.Direction
+            self._anim.setDirection(direction_enum.Backward if reverse else direction_enum.Forward)
+            if self._anim.state() != QAbstractAnimation.State.Running:
                 self._anim.start()
             return True
         if index == stack.currentIndex():
@@ -130,7 +131,7 @@ class SlideTabAnimator(QObject):
         anim = self._anim
         # 切段时仍持有上一段的结束时间，屏蔽配置引发的伪帧。
         with QSignalBlocker(anim):
-            anim.setDirection(QAbstractAnimation.Forward)
+            anim.setDirection(QAbstractAnimation.Direction.Forward)
             entering = self._phase == "in"
             anim.setDuration(self.SLIDE_IN_MS if entering else self.SLIDE_OUT_MS)
             anim.setEasingCurve(Animations.EASE_ENTER if entering else Animations.EASE_IN_OUT)
@@ -191,7 +192,7 @@ class SlideTabAnimator(QObject):
     def _finish(self, interrupted: bool) -> None:
         """收尾（幂等）：停动画、必要时补换页、按原布局位置放回并归位"""
         self._anim.stop()
-        self._anim.setDirection(QAbstractAnimation.Forward)
+        self._anim.setDirection(QAbstractAnimation.Direction.Forward)
         # 主动收尾才补换页；被新目标取代的旧页不该再刷新。
         need_swap = interrupted and self._phase in ("out", "back_in") and self._target >= 0
         target = self._target

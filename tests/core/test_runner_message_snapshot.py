@@ -3,6 +3,7 @@
 import copy
 from collections import defaultdict
 from types import SimpleNamespace
+from typing import cast
 
 from plugins.conversation_engine.core.conversation.backend import ChatBackend
 
@@ -15,7 +16,7 @@ def _enqueue(messages):
         _queue_runner_session_persist=lambda hm, snapshot, event: captured.append(snapshot),
     )
     session = SimpleNamespace(session_id="test", messages=messages)
-    ChatBackend._persist_runner_session(backend, session, asynchronous=True)
+    ChatBackend._persist_runner_session(cast(ChatBackend, backend), session, asynchronous=True)
     return captured[0]["messages"]
 
 
@@ -43,7 +44,7 @@ def test_snapshot_keeps_cycles_and_calls_custom_copier_once():
             calls.append(1)
             return {"original": copy.deepcopy(self["parent"], memo)}
 
-    message = {"role": "assistant", "content": "结果"}
+    message: dict[str, object] = {"role": "assistant", "content": "结果"}
     extra = Payload(parent=message)
     message["links"] = [extra, message]
     snapshot = _enqueue([message, {"extension": extra}])

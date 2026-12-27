@@ -28,7 +28,7 @@ def test_script_transfer(qtbot, monkeypatch):
     script = 'append("章节🦊", "<em>正文 & 数字 12</em>");\n' * 100
     batch = [f"// {i}\n" + script for i in range(96)]
     with monkeypatch.context() as patch:
-        patch.setattr(view._process, "state", lambda: QProcess.Running)
+        patch.setattr(view._process, "state", lambda: QProcess.ProcessState.Running)
         patch.setattr(view._process, "write", packets.append)
         patch.setattr(view, "_view_id", 5)
 

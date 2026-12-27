@@ -248,6 +248,13 @@ def sync_layout(host, change, receiver, undo, plans=None):
                 del vars(host)[old.field]
             undo.callback(layout.insertWidget, idx, widget, layout.stretch(idx))
             layout.removeWidget(widget)
+            # 本轮也可能撤回控件类。让后续实例迁移跳过这个待释放控件，回滚时恢复原状态。
+            fields = vars(widget)
+            if "_live_retired" in fields:
+                undo.callback(fields.__setitem__, "_live_retired", fields["_live_retired"])
+            else:
+                undo.callback(fields.pop, "_live_retired", None)
+            fields["_live_retired"] = True
             undo.after_commit(_discard, widget)
             updated.pop(token)
         if new:

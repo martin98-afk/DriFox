@@ -40,7 +40,9 @@ def test_manifest_resolution(monkeypatch, name):
                 for _ in range(1000):
                     action()
                 times.append((perf_counter_ns() - start) / 1e6)
-            print(f"{name} {len(manifest['capabilities'])} grants {action.__name__} x1000 median_ms={median(times):.3f}")
+            print(
+                f"{name} {len(manifest['capabilities'])} grants {action.__name__} x1000 median_ms={median(times):.3f}"
+            )
         assert resolve() is expected
         manifest["capabilities"].clear()
         assert resolve() == frozenset()
@@ -64,7 +66,8 @@ def test_bind_plugin_actions():
         return pool["session.read"]
 
     try:
-        assert bind()["op1"](123) == 123
+        api = bind()
+        assert api["op1"](123) == 123
         times = []
         for _ in range(15):
             start = perf_counter_ns()

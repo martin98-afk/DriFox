@@ -69,29 +69,28 @@ def test_usage_backfill(history):
         }
         for i in range(128)
     ]
-    put(history, "stats", messages)
-    expected = stats._contribution(messages)
 
-    def backfill(_):
-        assert stats._read_contribution(db, engine, "stats") == expected
+    def compare(label, source):
+        put(history, "stats", source)
+        expected = stats._contribution(source)
 
-    _measure("128 messages usage", backfill)
-    tracemalloc.start()
-    try:
-        backfill(0)
-        print(f"usage peak_mib={tracemalloc.get_traced_memory()[1] / 1024**2:.3f}")
-    finally:
-        tracemalloc.stop()
+        def full(_):
+            assert stats._contribution(engine.get_full_session("stats")["messages"]) == expected
 
+        def projected(_):
+            assert stats._read_contribution(db, engine, "stats") == expected
+
+        for kind, action in (("full", full), ("projected", projected)):
+            _measure(f"{label} {kind}", action)
+            tracemalloc.start()
+            try:
+                action(0)
+                peak_mib = tracemalloc.get_traced_memory()[1] / 1024**2
+                print(f"{label} {kind} peak_mib={peak_mib:.3f}")
+            finally:
+                tracemalloc.stop()
+
+    compare("128 messages", messages)
     # 只有少量不同的长工具输出时，统计仍按实际出现次数累计。
     tools = [{"role": "tool", "content": f"{i}" + "输出" * 8192} for i in range(32)]
-    repeated = [messages[0], *tools, messages[1]] * 32
-    put(history, "stats", repeated)
-    expected = stats._contribution(repeated)
-    _measure("1088 mixed messages usage", backfill)
-    tracemalloc.start()
-    try:
-        backfill(0)
-        print(f"mixed peak_mib={tracemalloc.get_traced_memory()[1] / 1024**2:.3f}")
-    finally:
-        tracemalloc.stop()
+    compare("1088 mixed messages", [messages[0], *tools, messages[1]] * 32)

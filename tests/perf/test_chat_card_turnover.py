@@ -30,7 +30,7 @@ def test_recycle_message_cards(qtbot, qapp):
         start = perf_counter()
         assert delete_widgets_from_layout(cards, layout) == len(cards)
         sync.append((perf_counter() - start) * 1000)
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         total.append((perf_counter() - start) * 1000)
         assert not layout.count() and all(sip.isdeleted(card) for card in cards)
     print(f"回收 12 张消息卡，同步中位 {median(sync[1:]):.3f} ms，含延迟销毁中位 {median(total[1:]):.3f} ms")
@@ -55,6 +55,6 @@ def test_model_parameters_refresh(qtbot, qapp):
             card.set_config("test", config)
             samples.append((perf_counter() - start) * 1000)
             qapp.processEvents()
-            QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
             assert card.get_config() == config
         print(f"参数卡刷新，修改温度={updated}，中位 {median(samples[4:]):.3f} ms")

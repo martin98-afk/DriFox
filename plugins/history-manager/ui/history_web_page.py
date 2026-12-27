@@ -1106,9 +1106,9 @@ class HistoryPage(WebUIPage):
 
     def _save_preferences(self) -> bool:
         # view.js 每次 apply(data) 都会回传整份偏好：内容未变不写盘
-        snapshot = copy.deepcopy(self._preferences)
-        if snapshot == self._prefs_saved:
+        if self._preferences == self._prefs_saved:
             return True
+        snapshot = copy.deepcopy(self._preferences)
         try:
 
 

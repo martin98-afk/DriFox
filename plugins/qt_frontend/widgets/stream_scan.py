@@ -217,7 +217,9 @@ class StreamScan:
         nl2_last = nl2 if nl2 >= 0 else self.nl2_last
         slice_to = self.slice_to
         if nl2_last >= slice_to:
-            slice_to = _slice_to(text, slice_to, tail_cut, svg_cut, chart_fence, backticks, marker, open_pos, long_fence)
+            slice_to = _slice_to(
+                text, slice_to, tail_cut, svg_cut, chart_fence, backticks, marker, open_pos, long_fence
+            )
 
         # ⑦ 本帧实际扫描量（埋点）：各状态机推进起点里最靠前的那个到末尾。
         _svg_from = self.svg_pending[3] if self.svg_pending else self.svg_anchor
@@ -568,6 +570,7 @@ def _count_backticks_upto(backticks: tuple, cut: int) -> int:
 
 # ── 段落切点 ──
 
+
 def _seg_has_protocol_tag(text: str, start: int, end: int) -> bool:
     """在原文的待切区间检查开闭标记，避免复制整段。"""
     if text.find("<", start, end) < 0:
@@ -578,7 +581,17 @@ def _seg_has_protocol_tag(text: str, start: int, end: int) -> bool:
     return False
 
 
-def _slice_to(text: str, base: int, tail_cut: int, svg_cut: int, chart_fence: tuple, backticks: tuple, fence_marker: str = "", fence_open_pos: int = -1, long_fence: bool = False) -> int:
+def _slice_to(
+    text: str,
+    base: int,
+    tail_cut: int,
+    svg_cut: int,
+    chart_fence: tuple,
+    backticks: tuple,
+    fence_marker: str = "",
+    fence_open_pos: int = -1,
+    long_fence: bool = False,
+) -> int:
     """`_v2_live_slice` 的 base=0 口径增量实现（与全量逐项等价）。
 
     无未闭合围栏时走快速路径：切点 = 守卫上界内最后一个 `\n\n` 之后（C 级 rfind），

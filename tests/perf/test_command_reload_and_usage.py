@@ -12,13 +12,15 @@ pytestmark = pytest.mark.perf
 
 
 def _measure(label, action, *, settle=lambda: None, rounds=9):
+    result = action()
+    settle()
     samples = []
-    for _ in range(rounds + 1):
+    for _ in range(rounds):
         start = perf_counter()
         result = action()
         samples.append((perf_counter() - start) * 1000)
         settle()
-    print(f"{label} median_ms={median(samples[1:]):.3f}")
+    print(f"{label} median_ms={median(samples):.3f}")
     return result
 
 
@@ -50,8 +52,9 @@ def test_plugin_command_edit(tmp_path, monkeypatch):
         revision = next(versions)
         update(0, revision)
         assert commands.reload_plugin_commands("sample") == len(files)
-        assert manager.get_command("command-0").description == f"命令 0 版本 {revision}"
-        assert manager.get_command("command-0").prompt_text == f"正文 {revision}"
+        changed = manager.get_command("command-0")
+        assert changed is not None and changed.description == f"命令 0 版本 {revision}"
+        assert changed.prompt_text == f"正文 {revision}"
 
     _measure("edit one of 80 commands", edit_one)
 
@@ -80,10 +83,14 @@ def test_shared_window_replay(qapp, qtbot, monkeypatch):
             OpenAIChatToolWindow._register_command_shortcuts(self, force=force)
 
     tabs = [Tab(top) for _ in range(6)]
-    handlers = SimpleNamespace(register=lambda *args: None)
-    builtin = SimpleNamespace(
-        FunctionCommandHandlers=handlers, rebind_command_shortcuts=lambda: session_events._rebind_command_shortcuts({})
-    )
+    notifications = []
+
+    def notify():
+        notifications.append(1)
+        session_events._rebind_command_shortcuts({})
+
+    handlers = SimpleNamespace(register=lambda *args: None, _handlers={})
+    builtin = SimpleNamespace(FunctionCommandHandlers=handlers, rebind_command_shortcuts=notify)
     monkeypatch.setattr(dependencies, "builtin_commands", builtin)
     monkeypatch.setattr(dependencies, "engine_commands", lambda: manager)
     monkeypatch.setattr(dependencies, "command_parser", command_manager)
@@ -97,16 +104,24 @@ def test_shared_window_replay(qapp, qtbot, monkeypatch):
 
     def replay():
         calls.clear()
+        notifications.clear()
         manager._commands.clear()
         ui.re_register_all_commands()
+        assert len(notifications) == len(keys)
         return len(calls)
 
     def settle():
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         assert sorted(s.key().toString() for s in top.findChildren(QShortcut) if s.isEnabled()) == sorted(keys.values())
 
     count = _measure("12 shortcuts on six tabs", replay, settle=settle, rounds=5)
     print(f"Qt registrations per replay={count}")
+    assert count == 1
+    calls.clear()
+    notifications.clear()
+    ui.unregister_ui_commands("sample")
+    assert len(notifications) == len(keys) and len(calls) == 1
+    assert not any(shortcut.isEnabled() for shortcut in top.findChildren(QShortcut))
 
 
 def test_usage_aggregation():

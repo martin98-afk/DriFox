@@ -324,7 +324,7 @@ def read_usage_messages(conn: Connection, sid: str, head: int) -> list[dict]:
     for start in range(0, len(keys), 400):
         for key, body, _, _ in _object_rows(conn, sid, keys[start : start + 400], dense=True):
             msg = deserialize(body)
-            if msg.get("role") == "assistant" and isinstance(msg.get("token_usage"), dict):
+            if isinstance(msg, dict) and msg.get("role") == "assistant" and isinstance(msg.get("token_usage"), dict):
                 usage[key] = {field: msg[field] for field in fields if field in msg}
             else:
                 usage[key] = None

@@ -195,11 +195,19 @@ def test_member_strip_diagonal_wheel_and_keyboard_takeover(qtbot, monkeypatch):
     view.show()
     qtbot.waitExposed(view)
     bar = view.horizontalScrollBar()
+    assert bar is not None
     qtbot.waitUntil(lambda: bar.maximum() > 500)
 
     def wheel(pixels=QPoint()):
         event = QWheelEvent(
-            QPointF(), QPointF(), pixels, QPoint(0, -120), Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False
+            QPointF(),
+            QPointF(),
+            pixels,
+            QPoint(0, -120),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
         )
         view.wheelEvent(event)
         assert event.isAccepted()

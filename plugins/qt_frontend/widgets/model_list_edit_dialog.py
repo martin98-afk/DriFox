@@ -13,6 +13,7 @@
 """
 
 from collections import Counter, deque
+from operator import itemgetter
 from time import perf_counter
 
 from PyQt5.QtCore import (
@@ -21,12 +22,12 @@ from PyQt5.QtCore import (
     QItemSelectionModel,
     QPersistentModelIndex,
     QSignalBlocker,
-    QVariantAnimation,
     QPropertyAnimation,
     QRectF,
     QSize,
     Qt,
     QTimer,
+    QVariantAnimation,
     pyqtSignal,
 )
 from PyQt5.QtGui import QColor, QPainter
@@ -479,7 +480,7 @@ class _SortHeader(QPushButton):
     def __init__(self, column, parent):
         super().__init__(_HEADER_TITLES[column], parent)
         self.setAutoDefault(False)
-        self.setCursor(Qt.PointingHandCursor)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self._column = column
         self._level = 0.0
@@ -519,26 +520,27 @@ class _SortHeader(QPushButton):
         self._level = value
         self.update(0, self.height() - 3, self.width(), 3)
 
-    def hideEvent(self, event):
+    def hideEvent(self, a0):
         self._motion.stop()
         self._level = float(self._active)
-        super().hideEvent(event)
+        super().hideEvent(a0)
 
-    def keyPressEvent(self, event):
-        if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+    def keyPressEvent(self, a0):
+        event = a0
+        if event is not None and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             if not event.isAutoRepeat():
                 self.click()
             event.accept()
             return
         super().keyPressEvent(event)
 
-    def paintEvent(self, event):
-        super().paintEvent(event)
+    def paintEvent(self, a0):
+        super().paintEvent(a0)
         if not self._level and self._progress is None:
             return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        painter.setPen(Qt.NoPen)
+        painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(qcolor_from_token(Colors.TEXT_ACCENT))
         if self._column == _SORT_NAME:
             center = 20
@@ -599,8 +601,8 @@ class ModelListEditorWidget(QWidget):
         self._candidate_folded_hint = "其他"
         # 排序态：列标识 + 是否降序（空 = 未排序，保持磁盘/新增顺序）
         self._price_timer = QTimer(self)
-        self._price_timer.timeout.connect(self._prepare_prices)
-        self._price_cursor = 0
+        self._price_timer.timeout.connect(self._sort_rows)
+        self._price_rows: list[tuple[QListWidgetItem, float]] = []
         self._sort_col: str = ""
         self._sort_desc = False
         # 只看启用（与搜索关键词叠加过滤）
@@ -676,21 +678,7 @@ class ModelListEditorWidget(QWidget):
         if self._price_timer.isActive():
             self._price_timer.stop()
             self._header_cols[self._sort_col].set_progress(None)
-        self._price_cursor = 0
-
-    def _prepare_prices(self):
-        # 能力服务可能依赖界面线程。首次查价逐拍填充既有缓存，期间不改变实际行序。
-        deadline = perf_counter() + _ROW_BUILD_SECONDS
-        view = self.listWidget
-        count = view.count()
-        while self._price_cursor < count:
-            self._caps_for(view.item(self._price_cursor).data(Qt.UserRole))
-            self._price_cursor += 1
-            if self._price_cursor % 8 == 0 and perf_counter() >= deadline:
-                self._header_cols[self._sort_col].set_progress(self._price_cursor / count)
-                return
-        self._cancel_price_sort()
-        self._sort_rows()
+        self._price_rows = []
 
     def _apply_sort(self):
         self._cancel_price_sort()
@@ -701,47 +689,53 @@ class ModelListEditorWidget(QWidget):
         else:
             self._sort_rows()
 
-    def _sort_rows(self):
-        """按当前排序列重算全部 item 的排序键并排序。
-
-        - 用临时数字序号交给原生 sortItems，保留行控件、隐藏态与持久索引。
-        - 无价格项（models.dev 无数据）恒垫底：升序给 +inf、降序给 -inf，
-          翻转后都落到末尾，不参与“便宜/贵”语义。
-        - 排序改变的是 listWidget 实际顺序 → get_models() 即新序 → 保存即落盘。
-        """
+    def _sort_rows(self, *, finish=False):
+        """原地更新列表顺序，保留行控件、隐藏态与持久索引。"""
         col = self._sort_col
         if not col:
             return
-        desc = self._sort_desc
         view = self.listWidget
+        desc = self._sort_desc
+        pending = self._price_timer.isActive()
+        if col in _SORT_PRICE_KEYS:
+            # 查价可能依赖界面线程。每拍只记录后续行的键，整批就绪前不移动任何行。
+            deadline = perf_counter() + _ROW_BUILD_SECONDS if pending and not finish else None
+            rows = self._price_rows
+            count = view.count()
+            missing = float("-inf") if desc else float("inf")
+            for i in range(len(rows), count):
+                item = view.item(i)
+                assert item is not None
+                price = self._price_of(item.data(Qt.ItemDataRole.UserRole), col)
+                rows.append((item, missing if price is None else price))
+                if deadline and len(rows) % 8 == 0 and len(rows) < count and perf_counter() >= deadline:
+                    self._header_cols[col].set_progress(len(rows) / count)
+                    return
+            self._cancel_price_sort()
+        else:
+            rows = []
+            for i in range(view.count()):
+                item = view.item(i)
+                assert item is not None
+                name = item.data(Qt.ItemDataRole.UserRole)
+                rows.append((item, name.lower() if col == _SORT_NAME else name in self._disabled))
 
-        def sort_key(item):
-            name = item.data(Qt.UserRole)
-            if col == _SORT_NAME:
-                return name.lower()
-            if col == _SORT_ENABLED:
-                return name in self._disabled
-            price = self._price_of(name, col)
-            if price is None:
-                return float("-inf") if desc else float("inf")
-            return price
-
-        items = [view.item(i) for i in range(view.count())]
-        ordered = sorted(items, key=sort_key, reverse=desc)
-        if any(a is not b for a, b in zip(items, ordered)):
+        ordered = sorted(rows, key=itemgetter(1), reverse=desc)
+        if any(a is not b for a, b in zip(rows, ordered)):
             # Qt 原生列表只按 DisplayRole 排序。只屏蔽写临时键的通知，排序期间必须
             # 让视图正常接收 layoutChanged。返回前清空键，行内组件始终独占文字。
             try:
                 with QSignalBlocker(view.model()):
-                    for rank, item in enumerate(ordered):
-                        item.setData(Qt.DisplayRole, rank)
-                view.sortItems(Qt.AscendingOrder)
+                    for rank, (item, _) in enumerate(ordered):
+                        item.setData(Qt.ItemDataRole.DisplayRole, rank)
+                view.sortItems(Qt.SortOrder.AscendingOrder)
             finally:
                 with QSignalBlocker(view.model()):
-                    for item in ordered:
-                        item.setData(Qt.DisplayRole, None)
+                    for item, _ in ordered:
+                        item.setData(Qt.ItemDataRole.DisplayRole, None)
         self._prioritize_pending_rows()
-        self._refresh_header_arrows()
+        if not pending:
+            self._refresh_header_arrows()
 
     def _refresh_header_arrows(self):
         """排序列和普通列都显式设置颜色，避免换主题时沿用系统调色板。"""
@@ -948,6 +942,7 @@ class ModelListEditorWidget(QWidget):
             settings.set(settings.llm_model_overrides, updated, save=True)
             self._caps_cache.pop(name, None)
             self._sources_cache.pop(name, None)
+            self._price_rows.clear()
             row = self._row_of(name)
             if row is not None and hasattr(row, "update_caps"):
                 row.update_caps(self._caps_for(name))
@@ -1328,7 +1323,7 @@ class ModelListEditorWidget(QWidget):
     def _remove_names(self, names: list):
         """按名批量移出主列表（关闭态随之清除；候选区可找回）"""
         # 删除后行号改变，重新扫过已缓存的前缀，不持有被移除的 Qt 对象。
-        self._price_cursor = 0
+        self._price_rows.clear()
         remaining = Counter(names)
         self._disabled.difference_update(remaining)
         view = self.listWidget
@@ -1604,7 +1599,7 @@ class ModelListEditorWidget(QWidget):
 
         去重保序：词典 → 已拉取 → 残留。关闭的模型不过滤（仍可见可找回）。
         """
-        in_main = set(self.get_models())
+        in_main = set(self._model_names())
         ordered: list = []
         seen: set = set()
 
@@ -1676,11 +1671,13 @@ class ModelListEditorWidget(QWidget):
         # 一次登记整段空行，保留原行的选中、焦点与控件。填充新行时没有重名，
         # 无需反复触发 itemChanged 并重扫整表。行高由统一委托提供。
         model = view.model()
-        model.insertRows(start, len(models))
+        if model is None or not model.insertRows(start, len(models)):
+            raise RuntimeError("模型列表插入失败")
         with QSignalBlocker(model):
             for i, name in enumerate(models, start):
                 item = view.item(i)
-                item.setData(Qt.UserRole, str(name))
+                assert item is not None
+                item.setData(Qt.ItemDataRole.UserRole, str(name))
                 self._pending_rows.append(item)
         self._invalidate_filter()
         # 首行始终立即可操作。大表的其他行先由委托绘制名称，下一拍只构建可见区。
@@ -1691,11 +1688,11 @@ class ModelListEditorWidget(QWidget):
         self._schedule_row_build()
 
     def _model_names(self) -> list:
-        return [str(self.listWidget.item(i).data(Qt.UserRole) or "") for i in range(self.listWidget.count())]
+        view = self.listWidget
+        return [str(item.data(Qt.ItemDataRole.UserRole) or "") for i in range(view.count()) if (item := view.item(i)) is not None]
 
     def get_models(self) -> list:
         # 排序过程中立即保存时，同步补齐剩余价格，保证保存的顺序与用户选择一致。
         if self._price_timer.isActive():
-            self._cancel_price_sort()
-            self._sort_rows()
+            self._sort_rows(finish=True)
         return self._model_names()

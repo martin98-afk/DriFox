@@ -3,6 +3,7 @@
 from statistics import median
 from time import perf_counter_ns
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -85,3 +86,21 @@ def test_task_status(qapp, qtbot):
             sip.delete(other)
 
     assert _measure("8 completed tasks x 1000 calls", history) == ["🔧1000"] * 8
+
+
+def test_chat_stream():
+    from importlib import import_module
+
+    from openai.types.chat.chat_completion_chunk import ChoiceDelta
+
+    transport = import_module("plugins.system-transports.transports.openai_chat").OpenAIChatTransport()
+    samples: tuple[dict[str, Any], ...] = ({"content": "正文"}, {"reasoning": "思考"})
+    for data in samples:
+        delta = ChoiceDelta(**data)
+        chunk = SimpleNamespace(choices=[SimpleNamespace(delta=delta, finish_reason=None)], usage=None)
+        chunks = [chunk] * 8000
+
+        def stream():
+            return "".join(event.text for event in transport.to_events(chunks))
+
+        assert _measure(f"8k {next(iter(data))}", stream) == next(iter(data.values())) * 8000

@@ -107,8 +107,13 @@ def render_message(
     if single_container:
         content, tool = rendered, ()
     else:
-        content = [item for item in rendered if item.home == HOME_CONTENT]
-        tool = tuple(item for item in rendered if item.home == HOME_TOOL)
+        content, tools = [], []
+        for item in rendered:
+            if item.home == HOME_CONTENT:
+                content.append(item)
+            elif item.home == HOME_TOOL:
+                tools.append(item)
+        tool = tuple(tools)
 
     if char_count and content and not ctx.inline_groups:
         # 统计节点独立成块：位置固定在容器末尾，key 与内容无关。

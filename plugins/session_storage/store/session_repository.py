@@ -988,15 +988,15 @@ class SessionRepository:
         remaining = _DIGEST_SNAPSHOT_BYTES - sum(weights)
         for i in range(prefix, len(messages)):
             msg = messages[i]
-            if (key := reused.get(i)) is not None:
+            if i not in reused and i < len(old) and msg == old[i]:
+                current.append(digests[i])
+                size = sizes[i]
+                saved = old[i]
+            elif (key := reused.get(i)) is not None:
                 current.append(key)
                 previous = old[i] if i < len(old) and digests[i] == key else None
                 saved = previous if isinstance(previous, bytes) else message_log.canonical_bytes(msg)
                 size = len(saved)
-            elif i not in reused and i < len(old) and msg == old[i]:
-                current.append(digests[i])
-                size = sizes[i]
-                saved = old[i]
             else:
                 raw = message_log.canonical_bytes(msg)
                 current.append(hashlib.sha256(raw).digest())

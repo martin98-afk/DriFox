@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import inspect
 from collections import Counter, defaultdict
+from contextlib import ExitStack
 
 from PyQt5 import sip
 from PyQt5.QtCore import Qt, QThread
@@ -206,9 +207,37 @@ def _label_text(widget):
     return widget._full_text if isinstance(widget, _ElidedLabel) else widget.text()
 
 
+def _refresh_kwargs(fn, name, undo, signatures):
+    """相同 Python 方法只绑定一次签名。每个实例仍单独取方法，装饰器和动态回调照常检查。"""
+    key = None
+    if inspect.ismethod(fn) and inspect.isfunction(func := fn.__func__) and not vars(func):
+        key = (name, func, id(func.__code__), len(func.__defaults__ or ()), tuple(func.__kwdefaults__ or ()))
+        if key in signatures:
+            return signatures[key]
+    try:
+        signature = inspect.signature(fn)
+        kwargs = {"undo": undo} if name == "refresh_live" and "undo" in signature.parameters else {}
+        signature.bind(**kwargs)
+    except TypeError, ValueError:
+        return None
+    if key is not None:
+        signatures[key] = kwargs
+    return kwargs
+
+
+def _restore_presentation(widget, sizes, properties):
+    # 只在回滚时装配逐属性清理栈。即使某个 setter 抛错，其余属性和尺寸也会逆序恢复。
+    with ExitStack() as restore:
+        restore.callback(_restore_size, widget, *sizes)
+        for setter, value in properties:
+            restore.callback(_restore_property, widget, setter, value)
+
+
 def _remember_presentation(widget, undo):
     """自定义刷新可能中途抛错。保存当前显示状态，不写回任何可编辑的正文。"""
-    undo.callback(_restore_size, widget, widget.minimumSize(), widget.maximumSize(), widget.size())
+    sizes = widget.minimumSize(), widget.maximumSize(), widget.size()
+    properties = []
+    undo.callback(_restore_presentation, widget, sizes, properties)
     for setter in (
         "setStyleSheet",
         "setToolTip",
@@ -218,11 +247,11 @@ def _remember_presentation(widget, undo):
         "setStatusTip",
         "setContentsMargins",
     ):
-        undo.callback(_restore_property, widget, setter, getattr(widget, _READERS[setter])())
+        properties.append((setter, getattr(widget, _READERS[setter])()))
     if _text_label(widget):
-        undo.callback(_restore_property, widget, "setText", _label_text(widget))
+        properties.append(("setText", _label_text(widget)))
     if hasattr(widget, "placeholderText") and hasattr(widget, "setPlaceholderText"):
-        undo.callback(_restore_property, widget, "setPlaceholderText", widget.placeholderText())
+        properties.append(("setPlaceholderText", widget.placeholderText()))
 
 
 def _apply(widget, path, setter, previous, args, token, undo):
@@ -368,7 +397,7 @@ def refresh(changes, undo):
             continue
         by_type[type(widget)].append(widget)
     # 仅在本轮复用源码分析。控件、信号、定时器及回滚动作始终按实例创建。
-    layout_plans, timer_plans = {}, {}
+    layout_plans, timer_plans, signatures = {}, {}, {}
     plans = []
     for cls, instances in by_type.items():
         relevant = [item for base in cls.__mro__ for item in affected.get(base, ())]
@@ -415,11 +444,8 @@ def refresh(changes, undo):
                 fn = getattr(widget, name, None)
                 if not callable(fn) or inspect.iscoroutinefunction(fn):
                     continue
-                try:
-                    signature = inspect.signature(fn)
-                    kwargs = {"undo": undo} if name == "refresh_live" and "undo" in signature.parameters else {}
-                    signature.bind(**kwargs)
-                except TypeError, ValueError:
+                kwargs = _refresh_kwargs(fn, name, undo, signatures)
+                if kwargs is None:
                     continue
                 if not captured:
                     _remember_presentation(widget, undo)

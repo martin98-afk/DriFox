@@ -25,6 +25,29 @@ def _watch(svc):
     return seen
 
 
+def test_manifest_directory_noise_preserves_services_and_real_edits(plugin_reload_host):
+    pm, svc = plugin_reload_host
+    root = _plugin(pm)
+    pm.rescan_plugin("demo")
+    seen = _watch(svc)
+    index = svc._build_plugin_path_index()
+    folder = root / ".drifox-plugin"
+    manifest = folder / "plugin.json"
+    noise = (2, str(folder))
+    assert svc._emit_precise_known_changes([noise], index)
+    assert seen == []
+    # 文件通知、目录增删与混合批次保留原来的派发语义。
+    for batch in ([(2, str(manifest)), noise], [(3, str(folder))], [(1, str(folder))]):
+        assert svc._emit_precise_known_changes(batch, index)
+    assert seen == [("demo", "__manifest__")] * 3
+
+    # 只有目录通知也要发现清单连续写入，不能按父目录时间戳吞掉修改。
+    for version in ("1", "2"):
+        write_text_keep_eol(manifest, json.dumps({"name": "demo", "version": version}))
+        assert svc._emit_precise_known_changes([noise], index)
+    assert seen == [("demo", "__manifest__")] * 5
+
+
 def test_last_save_within_dedup_window_is_delivered(plugin_reload_host):
     pm, svc = plugin_reload_host
     root = _plugin(pm)

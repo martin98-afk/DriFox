@@ -3,6 +3,7 @@
 from statistics import median
 from time import perf_counter_ns
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 
@@ -40,7 +41,7 @@ def test_enqueue_history(nested):
 
     def save():
         capture.clear()
-        ChatBackend._persist_runner_session(backend, session, asynchronous=True)
+        ChatBackend._persist_runner_session(cast(ChatBackend, backend), session, asynchronous=True)
 
     save()
     _measure(f"enqueue-2000-nested-{nested}", save)
@@ -63,17 +64,18 @@ def test_history_paint(qapp, ratio):
 
     width, height = int(800 * ratio), int(600 * ratio)
     image = QImage(width, height, QImage.Format_ARGB32_Premultiplied)
-    image.fill(Qt.white)
+    image.fill(Qt.GlobalColor.white)
     painter = QPainter(image)
     # 有的离屏平台不绘制系统字体。每行额外画不同的色块，避免退化为相同的纯白行带。
     for y in range(1, height, 25):
-        painter.fillRect(9, y, 15 + y % 280, 5, Qt.blue)
-        painter.fillRect(315, y, 100 + y % 73, 7, Qt.darkGray)
+        painter.fillRect(9, y, 15 + y % 280, 5, Qt.GlobalColor.blue)
+        painter.fillRect(315, y, 100 + y % 73, 7, Qt.GlobalColor.darkGray)
         painter.drawText(10, y, f"第 {y} 行 History · 多行回复与代码片段")
     painter.end()
     pixels = image.constBits()
-    pixels.setsize(image.sizeInBytes())
-    scene = RasterScene(memoryview(pixels), width, height, image.format(), incremental=True)
+    assert pixels is not None
+    data = pixels.asstring(image.sizeInBytes())
+    scene = RasterScene(memoryview(data), width, height, image.format(), incremental=True)
     assert len({strip for _, _, strip in scene.commands}) == len(scene.commands)
     target = QImage(image.size(), image.format())
     target.setDevicePixelRatio(ratio)
@@ -81,7 +83,7 @@ def test_history_paint(qapp, ratio):
     users = Counter({strip: 2 for _, _, strip in scene.commands})
     cache = RowCache(users, budget=image.sizeInBytes())
     for label, rows in (("uncached", None), ("cached", cache), ("adaptive", RowCache(users, adaptive=True))):
-        target.fill(Qt.transparent)
+        target.fill(Qt.GlobalColor.transparent)
         painter = QPainter(target)
         try:
 

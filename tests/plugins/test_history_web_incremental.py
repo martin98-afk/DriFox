@@ -668,3 +668,21 @@ def test_select_with_stale_document_gets_full_snapshot(monkeypatch):
     current = web.HistoryPage.rpc_select(page, "s0", rev=version)
     assert [r["id"] for r in current["data"]["rows"]] == ["s1", "s0"]
     assert current["data"]["rev"] > version
+
+
+def test_archived_rows_preserve_header_and_legacy_fields(monkeypatch):
+    web = _web()
+    page = _make_page(web)
+    calls = []
+    page._archive_meta = lambda path: calls.append(path) or {"title": "旧标题", "preview": "旧预览"}
+    records = [
+        {"path": "a.jsonl.zst", "title": "压缩归档", "project": "项目一"},
+        {"path": "b.json", "title": "备用标题"},
+    ]
+    monkeypatch.setattr(web, "_api", lambda cap: {"archived": records.copy})
+    rows = web.HistoryPage._archived_rows(page)
+    assert calls == ["b.json"]
+    assert [(row["title"], row["desc"], row["project"]) for row in rows] == [
+        ("压缩归档", "", "项目一"),
+        ("旧标题", "旧预览", ""),
+    ]

@@ -84,6 +84,7 @@ class TestEventBus:
 
         def track(ref):
             callback = resolve(ref)
+            assert callback is not None
             checked.append(callback.__self__)
             return callback
 

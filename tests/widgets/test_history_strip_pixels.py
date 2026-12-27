@@ -19,8 +19,9 @@ def test_history_strips_match_source(qapp, ratio, fmt):
         image.setPixel(y % width, y, 0xFF7040DA)
         image.setPixel(width - 1, y, 0xFFABCDEF)
     pixels = image.constBits()
-    pixels.setsize(image.sizeInBytes())
-    scene = RasterScene(memoryview(pixels), width, height, fmt, incremental=True)
+    assert pixels is not None
+    data = pixels.asstring(image.sizeInBytes())
+    scene = RasterScene(memoryview(data), width, height, fmt, incremental=True)
     users = Counter({strip: 2 for _, _, strip in scene.commands})
 
     def render(clip, *, original=False, cache=None):

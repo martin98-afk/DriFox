@@ -1968,7 +1968,13 @@ function render() {
     const root = document.getElementById('root');
     root.textContent = '';
     rowSeq = 0;
-    for (const section of state.sections) {
+    insertSections(root, state.sections);
+    enhanceHints(root);
+    reportHeight();
+}
+
+function insertSections(root, sections, before = null) {
+    for (const section of sections) {
         const sec = el('section', 'section');
         if (section.hero || (section.rows || []).some(r => r.type === 'plugins')) sec.classList.add('section-hero');
         if (section.pe) sec.classList.add('section-pe');
@@ -2011,11 +2017,23 @@ function render() {
         }
         if (section.desc) sec.appendChild(el('div', 'section-desc', section.desc));
         sec.appendChild(body);
-        root.appendChild(sec);
+        root.insertBefore(sec, before);
     }
-    enhanceHints(root);
-    reportHeight();
 }
+
+// 只替换变化的分区，保留其余控件、已解码的预览图和文档滚动位置。
+window.__updateThemeSections = function (start, count, sections, values) {
+    if (!state.sections.length) return;  // 首次握手会读取最新快照
+    const root = document.getElementById('root');
+    state.values = values;
+    state.sections.splice(start, count, ...sections);
+    const before = root.children[start + count] || null;
+    for (let i = 0; i < count; i++) root.children[start].remove();
+    insertSections(root, sections, before);
+    window.__setValue('theme_mode', values.theme_mode, true);
+    window.__setValue('theme_style', values.theme_style, true);
+    reportHeight();
+};
 
 // 普通页面由 Qt 外层滚动，超长页面由浏览器内滚。定位不改变输入焦点。
 let searchTimer;

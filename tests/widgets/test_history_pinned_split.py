@@ -50,3 +50,44 @@ def test_split_defaults_pinned_false():
 def test_split_empty():
     mod = _load_module()
     assert mod.split_pinned_entries([]) == ([], [])
+
+
+def test_group_dates_are_local_to_each_history_refresh(qtbot, monkeypatch):
+    mod = _load_module()
+    card = mod.HistoryCard()
+    qtbot.addWidget(card)
+    calls = []
+    classify = card._get_date_category
+    monkeypatch.setattr(card, "_get_date_category", lambda stamp: calls.append(stamp) or classify(stamp))
+    card._all_history = [
+        _entry(0, "a", last_time="2000-03-01 11:10:00")[1],
+        _entry(1, "b", last_time="2002-03-01 11:10:00")[1],
+        _entry(2, "c", last_time="2002-03-01 12:00:00")[1],
+    ]
+    card._current_index = 2
+    card._prepare_history_render_queue()
+    assert len(calls) == 2
+    assert [item[1:] for item in card._render_queue if item[0] == "header"] == [("2002年", 2), ("2000年", 1)]
+    assert [item[2:] for item in card._render_queue if item[0] == "session"] == [(1, False), (2, True), (0, False)]
+    calls.clear()
+    card._render_queue.clear()
+    card._archived_sessions = [{"saved_at": row["last_time"], "path": row["session_id"]} for row in card._all_history]
+    card._prepare_archived_render_queue()
+    assert len(calls) == 2
+    assert [item[1]["path"] for item in card._render_queue if item[0] == "archived"] == ["a", "b", "c"]
+
+
+def test_search_reuses_syllables_for_full_spelling_and_initials(monkeypatch):
+    import pytest
+
+    pinyin = pytest.importorskip("pypinyin")
+    match = _load_module()._matches_search
+    calls = []
+    original = pinyin.lazy_pinyin
+    monkeypatch.setattr(pinyin, "lazy_pinyin", lambda text: calls.append(text) or original(text))
+    session = {"title": "归档", "preview": "历史记录", "session_id": "s1"}
+    cache = {}
+    assert match(session, "lsjl", cache)
+    assert match(session, "GUI DANG", cache)
+    assert not match(session, "missing", cache)
+    assert calls == ["归档", "历史记录"]

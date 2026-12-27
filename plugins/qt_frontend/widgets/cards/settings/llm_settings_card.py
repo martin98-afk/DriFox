@@ -4917,8 +4917,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
     def _write_theme_mode(self, raw: str) -> None:
         """外观模式：写两个配置项 + 对齐主题 + 广播窗口刷新
 
-        色块墙的重建交给 ui_light_mode 的 valueChanged → _on_light_mode_changed
-        → _rebuild_theme_swatches；这里再 reload 一次会变成同一帧两次 setHtml。
+        生效深浅变化时由 _on_light_mode_changed 同步色块和曲目。
         """
         from ....utils import theme_mode
 
@@ -4930,9 +4929,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         if str(self.cfg.ui_theme_style.value) == str(raw):
             return
         self.cfg.set(self.cfg.ui_theme_style, str(raw), save=True)
-        # 音乐区块挂在主题上（有无曲目、曲目清单都随主题变），必须重建外观页
-        # 才能同步；深浅模式切换已由 _on_light_mode_changed 重建，这里补同模式内切换
-        self._rebuild_theme_swatches()
+        self._sync_appearance_theme()
 
     def _write_font_size(self, raw: str) -> None:
         try:
@@ -5868,8 +5865,10 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         if tab_id == "appearance":
             from ....startup_animation import animation_options
 
-            if animation_options() != getattr(self, "_animation_options", None):
-                self._rebuild_theme_swatches()
+            options = animation_options()
+            if options != self._animation_options:
+                self._animation_options = options
+                self.appearanceWebSection.set_options("startup_animation", options)
             # 播放器可能在本页构建之后才加载曲目，进页时补一次「正在播放」
             self._sync_music_playing()
         self._update_nav_styles()
@@ -6630,7 +6629,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             return
         apply_light(is_light)
         # 主题集按新模式过滤：换一批色块
-        self._rebuild_theme_swatches()
+        self._sync_appearance_theme(refresh_swatches=True)
         # 触发全量刷新
         self._on_config_changed()
 
@@ -6726,7 +6725,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
     def refresh_theme_options(self):
         """热更新后刷新主题选项（外部由 _on_plugin_hot_reload 调用）"""
         try:
-            self._rebuild_theme_swatches()
+            self._sync_appearance_theme(refresh_swatches=True)
         except Exception as e:
             logger.warning(f"[ThemeStyleCard] 主题选项刷新失败: {e}")
 
@@ -6747,15 +6746,18 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         except Exception:
             pass
 
-    def _rebuild_theme_swatches(self):
-        """深浅模式或主题源变化：整页 schema 重建（色块与曲目都跟着换）"""
+    def _sync_appearance_theme(self, *, refresh_swatches: bool = False) -> None:
+        """同模式切换保留预览图，只有深浅或主题来源变化才重新收集色块。"""
         if "appearance" not in self._page_ready:
             return
-        section = getattr(self, "appearanceWebSection", None)
-        if section is None:
+        page = getattr(self, "appearanceWebSection", None)
+        if page is None:
             return
-        section.set_schema(self._appearance_schema())
-        section.set_writers(self._appearance_writers())
+        page.set_writers(self._appearance_writers())
+        page.update_theme_sections(
+            options=self._theme_swatch_options() if refresh_swatches else None,
+            music=self._music_section(),
+        )
 
     def _on_toggled(self, enabled: bool):
         """仅用户操作允许请求提权，取消时交给通用页恢复原值。"""

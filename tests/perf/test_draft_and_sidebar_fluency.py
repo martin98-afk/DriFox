@@ -21,7 +21,7 @@ def _measure(label, action, qapp, rounds):
         action(i)
         times.append(1000 * (perf_counter() - start))
         qapp.processEvents()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     print(f"{label} 中位 {median(times[1:]):.2f} ms  最慢 {max(times[1:]):.2f} ms")
 
 
@@ -61,7 +61,8 @@ def test_activity_row_churn(qapp, qtbot):
         panel.remove_tab(index)
 
     _measure("160 行侧栏追加和移除一项", cycle, qapp, 24)
-    assert panel._list_layout.count() == 161 and panel._list_layout.itemAt(0).widget() is first
+    head = panel._list_layout.itemAt(0)
+    assert panel._list_layout.count() == 161 and head is not None and head.widget() is first
 
 
 def test_streaming_rings(qapp, qtbot):

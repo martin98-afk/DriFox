@@ -21,8 +21,6 @@ _SIMPLE_INLINE = re.compile(
 
 def _simple_paragraph(text: str) -> Element | None:
     """一次构造长段落的行内节点，避免每个占位符都复制整段文字。"""
-    if "  \n" in text:
-        return None
     paragraph = Element("p")
     last = None
     offset = 0
@@ -31,6 +29,9 @@ def _simple_paragraph(text: str) -> Element | None:
         if token is None:
             return None
         before = text[offset : token.start()]
+        # Markdown 的硬换行比 nl2br 先匹配，恰好吃掉换行前的两个空格。
+        if token.lastgroup is None and before.endswith("  "):
+            before = before[:-2]
         if last is None:
             paragraph.text = before
         else:

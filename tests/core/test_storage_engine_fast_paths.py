@@ -225,13 +225,18 @@ def test_long_search_folded_offsets_and_snippets(needle):
     assert hit["snippet"] == ("…" if start else "") + text[start:end] + ("…" if end < len(text) else "")
 
 
-def test_repeated_search_candidates_read_each_body_once(history, monkeypatch):
+@pytest.mark.parametrize("count, pending", [(12, False), (160, False), (12, True)])
+def test_repeated_search_candidates_read_each_body_once(history, monkeypatch, count, pending):
     from plugins.session_storage.store import session_search
 
-    false_positives = [msg(f"abc bcd cde def {i}") for i in range(12)]
+    false_positives = [msg(f"abc bcd cde def {i}") for i in range(count)]
     target = msg("精确匹配 abcdef")
     messages = [target, target] + false_positives * 20
     put(history, "duplicates", messages)
+    if pending:
+        conn = history._session_store.store._db._conn
+        with conn:
+            conn.execute("INSERT OR IGNORE INTO session_search_pending VALUES (?)", ("duplicates",))
     read = []
     decode = session_search.deserialize
 

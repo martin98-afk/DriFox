@@ -34,6 +34,21 @@ def test_replace_many_references(qtbot):
     print(f"1200 个引用间隔删除一半，中位 {median(samples[2:]):.3f} ms")
 
 
+def test_send_many_references(qtbot):
+    edit = SendableTextEdit()
+    qtbot.addWidget(edit)
+    host = _Attachments(edit)
+    paths = [str(Path("repo") / f"part{i}.py") for i in range(1200)]
+    text = " ".join(f"[[{Path(p).name}]]" for p in reversed(paths))
+    samples = []
+    for _ in range(12):
+        start = perf_counter()
+        message = host._build_user_text_with_attachments(text, paths)
+        samples.append((perf_counter() - start) * 1000)
+        assert message == " ".join(reversed(paths))
+    print(f"1200 个引用构造发送文本，中位 {median(samples[2:]):.3f} ms")
+
+
 def test_file_rows_ready(qapp, qtbot, tmp_path):
     module = import_module("plugins.system-file-changes.ui.changes_panel")
     area = QScrollArea()

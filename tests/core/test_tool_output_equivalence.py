@@ -53,3 +53,22 @@ def test_omissions_follow_original_depth_first_order():
     shaped = json.loads(output)
     fields = [shaped["first"][0], shaped["first"][1]["nested"], shaped["first"][3], shaped["last"]]
     assert fields == [value[:200] + f"…(共 8500 字符，其余内容：file-{i})" for i, value in enumerate(long, 1)]
+
+
+def test_persisted_bytes_and_multibyte_preview(tmp_path):
+    from pathlib import Path
+
+    from plugins.tool_runtime.execution.tool_result_persister import PREVIEW_BYTES, ToolResultPersister
+
+    store = ToolResultPersister("history", app_data_root=tmp_path)
+    msg = {"tool_call_id": "read-1", "name": "read"}
+    text = " " * (PREVIEW_BYTES - 1) + "🦊工作日志\n" * 10000
+    path = store.persist_original(msg, text)
+    assert Path(path).read_bytes() == text.encode()
+    assert store.persist_original(msg, text) == path
+    rendered = store._render_persisted_block(len(text), path, text)
+    preview = text.encode()[:PREVIEW_BYTES].decode(errors="replace")
+    assert preview.endswith("�") and preview in rendered and path in rendered
+    structured = '\u3000\t{"ok":true}\n'
+    assert "JSON Object with 1 keys" in store._render_json_preview(structured)
+    assert json.loads(store._try_format_content(structured)) == {"ok": True}

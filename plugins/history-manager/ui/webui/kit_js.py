@@ -115,22 +115,24 @@ function refreshIcons(root) {
 /* ── 文本省略与高亮 ───────────────────────────────── */
 /* Servo 不实现 text-overflow/line-clamp：按实际宽度二分截断，尾部补省略号 */
 function highlightInto(node, text, query) {
-    node.textContent = '';
     const q = (query || '').trim();
-    if (!q) { node.textContent = text; return; }
     const lower = text.toLowerCase();
     const lq = q.toLowerCase();
+    let idx = q ? lower.indexOf(lq) : -1;
+    // 仅标题命中时，摘要通常没有变化，保留原来的文本节点和排版。
+    if (idx < 0) {
+        if (node.firstElementChild || node.textContent !== text) node.textContent = text;
+        return;
+    }
+    node.textContent = '';
     let pos = 0;
-    while (pos <= text.length) {
-        const idx = lower.indexOf(lq, pos);
-        if (idx < 0) {
-            if (pos < text.length) node.appendChild(document.createTextNode(text.slice(pos)));
-            break;
-        }
+    while (idx >= 0) {
         if (idx > pos) node.appendChild(document.createTextNode(text.slice(pos, idx)));
         node.appendChild(el('mark', 'hl', text.slice(idx, idx + q.length)));
         pos = idx + q.length;
+        idx = lower.indexOf(lq, pos);
     }
+    if (pos < text.length) node.appendChild(document.createTextNode(text.slice(pos)));
 }
 // 同一批摘要使用相同字体。只在离屏画布量候选字符串，不用每个前缀都改一次真实行。
 let summaryContext;
@@ -164,9 +166,12 @@ function fitText(node, query, width, ctx) {
         return;
     }
     if (ctx && w > 0) {
-        const shown = fitSummary(full, w, ctx);
-        if (q) highlightInto(node, shown, q);
-        else if (node.firstElementChild || node.textContent !== shown) node.textContent = shown;
+        // 每行只存最后一次裁切。连续输入仅变更高亮时，无需再量一次摘要。
+        let fit = node._summaryFit;
+        if (!fit || fit.full !== full || fit.width !== w) {
+            fit = node._summaryFit = {full, width: w, shown: fitSummary(full, w, ctx)};
+        }
+        highlightInto(node, fit.shown, q);
         return;
     }
     let text = full;
@@ -270,7 +275,10 @@ window.__applyTheme = function (css) {
     if (style) style.textContent = css;
     for (const key in themeColorCache) delete themeColorCache[key];
     iconTemplates.clear();
-    for (const node of document.querySelectorAll('[data-fit]')) delete node._fitSig;
+    for (const node of document.querySelectorAll('[data-fit]')) {
+        delete node._fitSig;
+        delete node._summaryFit;
+    }
     refreshIcons(document);
     fitAll();
 };

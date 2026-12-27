@@ -25,24 +25,29 @@ def test_frontmatter_isolated_with_live_body_and_permissions(tmp_path, monkeypat
     try:
         write_text_keep_eol(path, header + "正文 A")
         first = commands._load_command_file(path)
+        assert first is not None
         assert first["prompt_text"] == "限制 A正文 A"
         first["prompt_sections"]["common"] = "外部修改"
         first["parameters"][0].value_options.clear()
         current[0] = "限制 B"
         write_text_keep_eol(path, header + "正文 B")
         second = commands._load_command_file(path)
+        assert second is not None
         assert second["prompt_sections"] == {"common": "提示"}
         assert second["parameters"][0].value_options == ["a", "b"]
         assert second["prompt_text"] == "限制 B正文 B"
-        assert commands._register_one_agent_command(CommandManager(), path)["description"] == "甲"
+        agent = commands._register_one_agent_command(CommandManager(), path)
+        assert agent is not None and agent["description"] == "甲"
         assert len(reads) == 1
         write_text_keep_eol(path, header.replace("甲", "乙") + "正文 C")
-        assert commands._load_command_file(path)["description"] == "乙"
+        changed = commands._load_command_file(path)
+        assert changed is not None and changed["description"] == "乙"
         assert len(reads) == 2
         write_text_keep_eol(path, "---\ndescription: [\n---\n错误")
         assert commands._load_command_file(path) is None
         write_text_keep_eol(path, header + "修复")
-        assert commands._load_command_file(path)["prompt_text"] == "限制 B修复"
+        fixed = commands._load_command_file(path)
+        assert fixed is not None and fixed["prompt_text"] == "限制 B修复"
     finally:
         commands._parse_frontmatter.cache_clear()
 

@@ -58,16 +58,20 @@ class _ParameterSlider(Slider):
     """和选模浮层共用轨道样式，拖动、按键与取值仍由原生滑块处理。"""
 
     def __init__(self, parent):
-        super().__init__(Qt.Horizontal, parent)
-        self.setCursor(Qt.PointingHandCursor)
+        super().__init__(Qt.Orientation.Horizontal, parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setMinimumHeight(26)
         self._hover = HoverMotion(self)
 
-    def paintEvent(self, event):
+    def paintEvent(self, ev):
         option = QStyleOptionSlider()
         self.initStyleOption(option)
         # 位置直接采用 Qt 的命中区域，兼容反向刻度和从右向左的布局。
-        handle = self.style().subControlRect(QStyle.CC_Slider, option, QStyle.SC_SliderHandle, self)
+        style = self.style()
+        if style is None:
+            super().paintEvent(ev)
+            return
+        handle = style.subControlRect(QStyle.ComplexControl.CC_Slider, option, QStyle.SubControl.SC_SliderHandle, self)
         center = handle.center()
         y = center.y() + 0.5
         x = center.x() + 0.5
@@ -79,9 +83,9 @@ class _ParameterSlider(Slider):
         if not self.isEnabled():
             painter.setOpacity(0.45)
         ink = qcolor_from_token(Colors.TEXT_ACCENT)
-        painter.setPen(QPen(qcolor_from_token(Colors.BORDER), 4, Qt.SolidLine, Qt.RoundCap))
+        painter.setPen(QPen(qcolor_from_token(Colors.BORDER), 4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         painter.drawLine(QPointF(left, y), QPointF(right, y))
-        painter.setPen(QPen(ink, 4, Qt.SolidLine, Qt.RoundCap))
+        painter.setPen(QPen(ink, 4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         point = QPointF(x, y)
         painter.drawLine(QPointF(origin, y), point)
         level = self._hover.progress
@@ -119,9 +123,9 @@ class ModelConfigCard(QWidget):
         self._setup_ui()
 
     def _setup_ui(self):
-        self.layout = QVBoxLayout(self)
-        self.layout.setContentsMargins(8, 8, 8, 8)
-        self.layout.setSpacing(6)
+        self._form_layout = QVBoxLayout(self)
+        self._form_layout.setContentsMargins(8, 8, 8, 8)
+        self._form_layout.setSpacing(6)
 
     def _clear_layout(self, layout):
         """递归清理 layout"""
@@ -216,12 +220,15 @@ class ModelConfigCard(QWidget):
             Colors.TEXT_SECONDARY,
             Colors.TEXT_PRIMARY,
             Colors.HOVER_BG,
-            [(key, meta.get("ui_type") or self._infer_fallback_type(key, value), meta) for _, key, value, meta in items],
+            [
+                (key, meta.get("ui_type") or self._infer_fallback_type(key, value), meta)
+                for _, key, value, meta in items
+            ],
         )
         if spec == self._form_spec and self._sync_values(items):
             return
         self._save_timer.stop()
-        self._clear_layout(self.layout)
+        self._clear_layout(self._form_layout)
         self._widgets.clear()
         # 扩展可能原位修改字段范围或选项，保留构建控件时的快照。
         self._form_spec = deepcopy(spec)
@@ -233,7 +240,7 @@ class ModelConfigCard(QWidget):
             if not group_items:
                 continue
             if not is_first_group:
-                self.layout.addSpacing(_GROUP_SPACING)
+                self._form_layout.addSpacing(_GROUP_SPACING)
             is_first_group = False
 
             # 分组标题
@@ -241,14 +248,14 @@ class ModelConfigCard(QWidget):
             header.setStyleSheet(
                 f"color: {Colors.TEXT_SECONDARY}; font-size: 11px; font-weight: 600; padding: 0 0 4px 2px;"
             )
-            self.layout.addWidget(header)
+            self._form_layout.addWidget(header)
             # 字段行
             for _order, key, value, meta in group_items:
                 ui_type = meta.get("ui_type") or self._infer_fallback_type(key, value)
                 widget = self._create_widget(key, ui_type, value, meta)
                 display_name = meta.get("display_name", key)
                 label = BodyLabel(display_name, self)
-                control = getattr(widget, "slider", widget)
+                control = getattr(widget, "slider", None) or widget
                 control.setAccessibleName(display_name)
                 label.setBuddy(control)
                 hlayout = QHBoxLayout()
@@ -256,7 +263,7 @@ class ModelConfigCard(QWidget):
                 hlayout.setSpacing(8)
                 hlayout.addWidget(label, 0)
                 hlayout.addWidget(widget, 1)
-                self.layout.addLayout(hlayout)
+                self._form_layout.addLayout(hlayout)
                 self._widgets[key] = (label, widget)
 
         # 同一张卡按最宽标题对齐，避免 top_p 等混排标题挤歪相邻的滑轨。
@@ -368,7 +375,7 @@ class ModelConfigCard(QWidget):
 
             label = BodyLabel(container)
             label.setFixedSize(60, 26)
-            label.setAlignment(Qt.AlignCenter)
+            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
             label.setStyleSheet(
                 f"color: {Colors.TEXT_PRIMARY}; background: {Colors.HOVER_BG}; border-radius: {ControlMetrics.RADIUS}px;"
             )

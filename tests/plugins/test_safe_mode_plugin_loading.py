@@ -156,7 +156,9 @@ def test_markdown_overrides_keep_first_position(monkeypatch, tmp_path, kind):
         for name in names:
             write_text_keep_eol(folder / f"{name}.md", name)
     monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
-    monkeypatch.setattr(pm, "_iter_enabled_plugins", lambda component: iter((first, second)) if component == kind else ())
+    monkeypatch.setattr(
+        pm, "_iter_enabled_plugins", lambda component: iter((first, second)) if component == kind else ()
+    )
     load = pm.get_command_files if kind == "commands" else pm.get_agent_files
     assert load() == [custom / "b.md", first.path / kind / "d.md", second.path / kind / "a.md", custom / "c.md"]
     pm._safe_mode = True

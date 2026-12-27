@@ -1,4 +1,4 @@
-"""离线回放运行时扫描、流式事件、工具输出与代码变更。时间不作为 CI 阈值。"""
+"""离线回放插件扫描、热重载、流式事件和长消息增量补丁。时间不作为 CI 阈值。"""
 
 import threading
 from importlib import import_module
@@ -70,7 +70,11 @@ def test_stream_patches(qapp):
         assert patch.is_empty and tools.is_empty
         assert current.total_blocks == 501 and current.content[-2].html == "增长中"
 
-    _measure("50 live updates with 500 stable blocks", lambda: [update() for _ in range(50)])
+    def replay():
+        for _ in range(50):
+            update()
+
+    _measure("50 live updates with 500 stable blocks", replay)
 
 
 def test_long_text_after_tool():

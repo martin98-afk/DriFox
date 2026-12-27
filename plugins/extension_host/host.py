@@ -1525,6 +1525,20 @@ class PluginHostService:
             self._watch_batch_delay, self._watch_request = previous
 
     def _is_watcher_duplicate(self, plugin_name: str, component: str, events) -> bool:
+        # Windows 可能只报告清单目录属性变化。按已加载清单的来源和内容判断，
+        # 避免重启运行中的服务。目录时间戳也无法区分连续改写的清单。
+        if component == "__manifest__" and events and all(
+            kind == 2 and Path(path).name == ".drifox-plugin" for kind, path in events
+        ):
+            from .managers.plugin_manager import PluginManager
+
+            plugin = PluginManager.get_instance().get_plugin(plugin_name)
+            return bool(
+                plugin
+                and not plugin.manifest_pending
+                and all(Path(path).parent == plugin.path for _, path in events)
+                and plugin.manifest_matches_disk()
+            )
         if "_watcher_dedup_cache" not in self.__dict__:
             return False
         if "_recent_changes" not in self.__dict__:

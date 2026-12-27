@@ -921,7 +921,7 @@ class SessionStore:
         return []
 
     def get_usage_messages(self, session_id: str) -> list[dict] | None:
-        """只读取消息正文。统计无需解压推理、参数、差异或最近几轮的扩展字段。"""
+        """按当前版本读取用量统计字段，跳过推理、工具参数和差异等扩展字段。"""
         from . import message_log
 
         db = self._db

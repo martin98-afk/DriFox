@@ -15,9 +15,9 @@ def test_commands_keep_one_line_and_flush_history_before_callbacks(qtbot, monkey
     view = ServoView()
     qtbot.addWidget(view)
     packets = []
-    scripts = ['render("🦊", "<em>消息</em>");\n', "\u2028\r\n\t\x00\\\""]
+    scripts = ['render("🦊", "<em>消息</em>");\n', '\u2028\r\n\t\x00\\"']
     with monkeypatch.context() as patch:
-        patch.setattr(view._process, "state", lambda: QProcess.Running)
+        patch.setattr(view._process, "state", lambda: QProcess.ProcessState.Running)
         patch.setattr(view._process, "write", packets.append)
         patch.setattr(view, "_view_id", view_id)
         view._history_scripts = scripts.copy()
@@ -69,6 +69,8 @@ def test_row_copy_preserves_previous_frame_and_pixel_format(qtbot, monkeypatch, 
     assert updates == [(0, top, math.ceil(width / ratio), math.ceil(end / ratio) - top)]
     assert sent == ["presented", "presented"]
     assert view._image.devicePixelRatioF() == ratio
-    assert previous.constBits().asstring(len(initial)) == initial
+    old_bits, new_bits = previous.constBits(), view._image.constBits()
+    assert old_bits is not None and new_bits is not None
+    assert old_bits.asstring(len(initial)) == initial
     expected = initial[: first * stride] + changes[first * stride : end * stride] + initial[end * stride :]
-    assert view._image.constBits().asstring(len(initial)) == expected
+    assert new_bits.asstring(len(initial)) == expected

@@ -302,7 +302,7 @@ def test_large_child_reuses_isolated_compiler_then_releases_it(loaded, monkeypat
     with ThreadPoolExecutor(max_workers=1) as worker:
         try:
             first = worker.submit(prepare, 8).result(timeout=5)
-            if isinstance(first, prep._ProcessCompiler):
+            if isinstance(first, prep._FrozenCompiler):
                 assert first.process.is_alive()
             else:
                 assert first.id not in ids
@@ -314,7 +314,7 @@ def test_large_child_reuses_isolated_compiler_then_releases_it(loaded, monkeypat
             assert child.label.__code__.co_filename == str(path)
             assert registry.updates == [1, "unloaded", 8, "unloaded", 9]
             worker.submit(expire).result(timeout=5)
-            if isinstance(first, prep._ProcessCompiler):
+            if isinstance(first, prep._FrozenCompiler):
                 assert not first.process.is_alive()
             else:
                 assert first.id not in {i.id for i in interpreters.list_all()}
@@ -337,7 +337,7 @@ def test_failed_compiler_setup_falls_back_without_repeated_attempts(loaded, monk
     registry, root = loaded
     path = root / "ui/nested/value.py"
     monkeypatch.setattr(interpreters, "create", unavailable)
-    monkeypatch.setattr(prep, "_ProcessCompiler", unavailable)
+    monkeypatch.setattr(prep, "_FrozenCompiler", unavailable)
     with ThreadPoolExecutor(max_workers=1) as worker:
         for i in (5, 6):
             write_text_keep_eol(path, f"version = {i}\n#" + "x" * 33000)

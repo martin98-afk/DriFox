@@ -643,17 +643,20 @@ class _SidebarRow(QFrame):
         self._tint_alpha = 0.0
         self._tint_anim = None
         self._keyboard_focus = False
-        self.setFocusPolicy(Qt.TabFocus)
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
 
-    def keyPressEvent(self, event):
+    def keyPressEvent(self, a0):
+        if a0 is None:
+            return
+        event = a0
         key = event.key()
-        if event.modifiers() == Qt.NoModifier:
-            if key in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+        if event.modifiers() == Qt.KeyboardModifier.NoModifier:
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
                 event.accept()
                 if not event.isAutoRepeat():
                     self.clicked.emit()
                 return
-            if key in (Qt.Key_Up, Qt.Key_Down, Qt.Key_Home, Qt.Key_End) and self._focus_list_row(key):
+            if key in (Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_Home, Qt.Key.Key_End) and self._focus_list_row(key):
                 event.accept()
                 return
         super().keyPressEvent(event)
@@ -667,21 +670,27 @@ class _SidebarRow(QFrame):
         index = layout.indexOf(self)
         if index < 0:
             return False
-        step = 1 if key in (Qt.Key_Down, Qt.Key_Home) else -1
-        if key == Qt.Key_Home:
+        step = 1 if key in (Qt.Key.Key_Down, Qt.Key.Key_Home) else -1
+        if key == Qt.Key.Key_Home:
             index = -1
-        elif key == Qt.Key_End:
+        elif key == Qt.Key.Key_End:
             index = layout.count()
         for i in range(index + step, layout.count() if step > 0 else -1, step):
-            row = layout.itemAt(i).widget()
+            item = layout.itemAt(i)
+            row = item.widget() if item is not None else None
             if isinstance(row, _SidebarRow) and row.isVisible() and row.isEnabled():
-                row.setFocus(Qt.TabFocusReason if step > 0 else Qt.BacktabFocusReason)
+                row.setFocus(Qt.FocusReason.TabFocusReason if step > 0 else Qt.FocusReason.BacktabFocusReason)
                 return True
         return False
 
-    def focusInEvent(self, event):
+    def focusInEvent(self, a0):
+        event = a0
         super().focusInEvent(event)
-        if event.reason() in (Qt.TabFocusReason, Qt.BacktabFocusReason, Qt.ShortcutFocusReason):
+        if event is not None and event.reason() in (
+            Qt.FocusReason.TabFocusReason,
+            Qt.FocusReason.BacktabFocusReason,
+            Qt.FocusReason.ShortcutFocusReason,
+        ):
             self._keyboard_focus = True
             # 方向键以编程方式移动焦点，Qt 不一定跟随滚动。整行及焦点描边都应进入视口。
             parent = self.parentWidget()
@@ -693,8 +702,8 @@ class _SidebarRow(QFrame):
             self._refresh_tint()
             self.update()
 
-    def focusOutEvent(self, event):
-        super().focusOutEvent(event)
+    def focusOutEvent(self, a0):
+        super().focusOutEvent(a0)
         if self._keyboard_focus:
             self._keyboard_focus = False
             self._refresh_tint()
@@ -952,7 +961,7 @@ class TabItem(_SidebarRow):
         self.setAccessibleName(title)
         self._project_initials = project_initials
         self._project_color = project_color
-        self._custom_icon = icon
+        self._custom_icon = icon if isinstance(icon, (QIcon, QPixmap)) and not icon.isNull() else None
         self._project_text_color = ""  # 语义常量色的固定字色（空=按亮度自适应）
         self._streaming = False
         self._stream_error = False
@@ -1385,8 +1394,11 @@ class TabItem(_SidebarRow):
             pass
         self._hide_hover_card()
 
-    def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
+    def mousePressEvent(self, a0):
+        if a0 is None:
+            return
+        event = a0
+        if event.button() == Qt.MouseButton.LeftButton:
             event.accept()
             self.clicked.emit()
         else:
@@ -1526,12 +1538,13 @@ class TabItem(_SidebarRow):
             self._icon_widget.set_project(self._project_initials, self._project_color, self._project_text_color)
         elif self._custom_icon is not None:
             self._icon_widget.set_fallback_pixmap(self._custom_icon)
-            self._icon_widget.setVisible(not self._tree_row)
-        else:
-            self._icon_widget.setVisible(False)
+        self._icon_widget.setVisible(not self._tree_row and self._has_icon())
+
+    def _has_icon(self) -> bool:
+        return bool(self._project_initials and self._project_color) or self._custom_icon is not None
 
     def set_project(self, initials: str, color_rgba: str, text_color: str = ""):
-        """设置项目头像（缩写+颜色）；initials 为空时隐藏色块图标（如临时对话页）
+        """设置项目头像（缩写+颜色）。无项目时回退到自定义图标，两者都没有时隐藏。
 
         text_color：语义常量色的固定字色（如临时紫配白），空=按亮度自适应。
         团队模式成员行不用项目 icon（显示角色单字母头像），数据照写不显。
@@ -1547,15 +1560,13 @@ class TabItem(_SidebarRow):
         if self._team_mode:
             # 团队行：头像由角色决定，项目数据变化只影响退出团队后的展示
             self._apply_member_icon()
-        else:
-            self._icon_widget.setVisible(bool(initials and color_rgba) or self._custom_icon is not None)
-            if self._compact:
-                self._apply_compact_icon()
+        elif self._compact:
+            self._apply_compact_icon()
         self._sync_team_row_visible()
 
     def set_icon(self, icon):
         """设置通用 icon（QPixmap/QIcon 兜底）"""
-        self._custom_icon = icon
+        self._custom_icon = icon if isinstance(icon, (QIcon, QPixmap)) and not icon.isNull() else None
         self.set_project("", "")
 
     def set_tree_row(self, on: bool):
@@ -1596,7 +1607,7 @@ class TabItem(_SidebarRow):
             elif self._compact:
                 self._apply_compact_icon()
             else:
-                self._icon_widget.setVisible(bool(self._project_initials and self._project_color) or self._custom_icon is not None)
+                self._icon_widget.setVisible(self._has_icon())
             # 标题/角色文字/时间按团队模式重新裁决
             self._sync_team_row_visible()
         self._apply_title_style()
@@ -1814,7 +1825,7 @@ class TabItem(_SidebarRow):
         """行高分档：树行 44px（两行式）/ 团队模式成员行 32px / 其余 40px
 
 
-        全档位取「分档基线与框+8margin 的较大者」：icon 外框 scale_icon_size(24/26)
+        按行高下限和头像加上下边距的较大值排版。头像外框 scale_icon_size(24/26)
         随字号档放大（默认档团队行即 28），行高若写死 32/40，内容区（高 - margin 4×2）
         装不下外框，头像顶出选中底/hover 底（(2,2,w-4,h-4) 与方块错位，实测）。
         团队行首字母头像比项目 icon 更常驻可见，溢出尤其显眼，必须由外框撑开行高。
@@ -1840,7 +1851,9 @@ class TabItem(_SidebarRow):
                 self.setFixedHeight(max(38, box + 8, self._title_label.fontMetrics().height() + 8))
             return
         if self._compact:
-            margins = self.layout().contentsMargins()
+            layout = self.layout()
+            assert layout is not None
+            margins = layout.contentsMargins()
             self.setFixedHeight(max(32, box + margins.top() + margins.bottom()))
             return
         self.setFixedHeight(max(32 if (self._team_mode and in_list) else 40, box + 8))
@@ -1904,7 +1917,7 @@ class TabItem(_SidebarRow):
         if self._tree_row:
             self._icon_widget.hide()
             return
-        if (self._project_initials and self._project_color) or self._custom_icon is not None:
+        if self._has_icon():
             self._apply_project_to_icon()
         else:
             initial = (self._title.strip() or "聊")[0].upper()
@@ -2013,9 +2026,7 @@ class TabItem(_SidebarRow):
                 self._apply_member_icon()
             else:
                 # 收起期间可能新关联或清除项目，不能恢复旧可见性或泄漏占位头像。
-                self._icon_widget.setVisible(
-                    bool(self._project_initials and self._project_color) or self._custom_icon is not None
-                )
+                self._icon_widget.setVisible(self._has_icon())
             # 展开态按当前语义恢复（非折叠前现场）：折叠期间可能加入团队/设置胶囊，
             # 旧现场会漏显示——标题/时间/图标可见性按团队模式重新裁决，
             # 胶囊按团队模式+文本，close 恒隐（hover 再显）

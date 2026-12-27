@@ -42,7 +42,7 @@ def test_metadata_parse_skips_functions_and_large_sources_do_not_stay_cached(tmp
         assert items._py_module_meta(path) == ("", "")
         assert items._py_labels.cache_info().misses == 0
         # Python 对标识符作规范化，不能仅按 ASCII 字段名跳过含类的模块。
-        source = "class T:\n    ｌａｂｅｌ = '标题'\n    description = '一句   说明'\n"
+        source = "class T:\n    ｌａｂｅｌ = '标题'\n    ｄｅｓｃｒｉｐｔｉｏｎ = '一句   说明'\n"
         write_text_keep_eol(path, source)
         assert items._py_module_meta(path) == items._py_module_meta(path) == ("标题", "一句 说明")
         assert items._py_labels.cache_info().hits == 1

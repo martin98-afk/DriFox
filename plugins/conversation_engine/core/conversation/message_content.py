@@ -1635,7 +1635,9 @@ def group_messages_for_display(
         summary_kind = (
             "模型摘要"
             if "模型摘要" in str(state.get("note") or "")
-            else "本地摘录" if summary_text else "仅保留近期上下文"
+            else "本地摘录"
+            if summary_text
+            else "仅保留近期上下文"
         )
         compacted_count = max(0, int(state.get("summarized_count", 0) or 0))
         clips = (compaction_cache or {}).get("clips") or {}

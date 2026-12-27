@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import re
+import sys
 from typing import Any, Dict, Iterator, List, Optional
 
 import httpx
@@ -448,6 +449,12 @@ class OpenAIChatTransport:
         if isinstance(getattr(chunks, "choices", None), list):
             yield from self._completion_to_events(chunks)
             return
+        # 仅识别已加载的标准 SDK 类型，不让插件发现或其它客户端额外导入 openai。
+        sdk = sys.modules.get("openai.types.chat.chat_completion_chunk")
+        choice_delta = getattr(sdk, "ChoiceDelta", None)
+        if not hasattr(choice_delta, "model_extra"):
+            choice_delta = None
+
         for chunk in chunks:
             choices = getattr(chunk, "choices", None) or []
             usage = getattr(chunk, "usage", None)
@@ -465,7 +472,14 @@ class OpenAIChatTransport:
                 if content:
                     yield StreamEvent(type="content_delta", text=content)
 
-                reasoning = extract_reasoning_delta(delta)
+                # Pydantic 每次读取不存在的可选字段都要走异常路径。标准增量的声明字段
+                # 和网关扩展分别保存在实例字典和 model_extra。子类仍按原属性协议取值。
+                if type(delta) is choice_delta:
+                    extra = delta.model_extra
+                    fields = vars(delta)
+                    reasoning = extract_reasoning_delta({**extra, **fields} if extra else fields)
+                else:
+                    reasoning = extract_reasoning_delta(delta)
                 if reasoning:
                     yield StreamEvent(type="reasoning_delta", text=reasoning)
 

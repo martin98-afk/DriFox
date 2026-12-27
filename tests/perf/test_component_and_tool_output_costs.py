@@ -44,8 +44,16 @@ def test_component_search_index(monkeypatch):
             if path.name in components and path.is_dir():
                 folders.setdefault(path.parent, []).append(path.name)
         entries = [(p.name, p, names) for p, names in folders.items()]
+
+        def cold():
+            for parser in ("_py_labels", "_md_labels"):
+                if fn := getattr(items, parser, None):
+                    fn.cache_clear()
+            return items.build_item_index(entries, force=True)
+
+        first = _measure(label + " cold", cold)
         index = _measure(label, lambda: items.build_item_index(entries, force=True))
-        assert index
+        assert index and first == index
         return index
 
     index = measure(items._PY_SUBDIRS, "python components")
@@ -62,7 +70,7 @@ def test_tool_component_index(monkeypatch, tmp_path):
     monkeypatch.setattr(items, "_item_index_cache", None)
     plugins = [f"p{i}" for i in range(250)]
     entries = [(name, tmp_path / name, ["tools"]) for name in plugins]
-    regs = [SimpleNamespace(name=f"t{n}", source=f"plugin:{name}") for name in plugins for n in range(20)]
+    regs = [SimpleNamespace(name=f"{name}_t{n}", source=f"plugin:{name}") for name in plugins for n in range(20)]
     registry = SimpleNamespace(list=regs.copy)
     monkeypatch.setattr(dependencies, "schemas", SimpleNamespace(ensure_plugin_tools_loaded=lambda: None))
     monkeypatch.setattr(dependencies, "tools_registry", lambda: registry)
@@ -72,6 +80,9 @@ def test_tool_component_index(monkeypatch, tmp_path):
 
 
 def test_tool_ingest():
+    from plugins.conversation_engine.core.context.pipeline import ContextPipeline
+    from plugins.conversation_engine.core.context.view import ContextView
+
     normalize = import_module("plugins.system-context.context_tiers.tool_normalize")
     shape = import_module("plugins.system-context.context_tiers.tool_shape")
     output = import_module("plugins.system-context.context_tiers.codex_tool_output")
@@ -90,6 +101,20 @@ def test_tool_ingest():
     rows = [{"id": i, "path": f"src/mod-{i}.py", "text": "内容" * 20} for i in range(12000)]
     text = json.dumps(rows, ensure_ascii=False)
     assert _measure("short JSON fields", lambda: shape._load_json(text, 8000)) is None
+    # 通过实际 pipeline 串联两层，包含分词统计和消息替换，不进行网络请求和文件持久化。
+    chain = [normalize.ToolNormalizeTier(), shape.ToolResultShapeTier()]
+    pipeline = ContextPipeline()
+    msg = {"role": "tool", "name": "lookup", "tool_call_id": "result", "content": text + " \r\n"}
+
+    def process():
+        normalize._norm_memo.clear()
+        view = ContextView([msg], stage="ingest")
+        return pipeline.run(view, chain).messages[0]["content"]
+
+    try:
+        assert _measure("JSON normalize and shape", process) == text + "\n"
+    finally:
+        normalize._norm_memo.clear()
     clipped = _measure("log diagnostics", lambda: output.truncate_middle(log, 8192))
     assert "tokens truncated" in clipped
 

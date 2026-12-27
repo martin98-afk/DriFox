@@ -1513,9 +1513,9 @@ class MessageCard(SimpleCardWidget):
                     st["fence_inside"] = True
                     st["fence_marker"] = mo.group(1)
                     pending_lang = mo.group(2)
-                else:
+                elif marker := _FENCE_MARKER_RE.match(stripped):
                     st["fence_inside"] = True
-                    st["fence_marker"] = _FENCE_MARKER_RE.match(stripped).group()
+                    st["fence_marker"] = marker.group()
                     st["fence_chart"] = False
             elif stripped == st["fence_marker"] and (not indent or indent == st.get("fence_indent")):
                 st["fence_inside"] = False

@@ -94,21 +94,20 @@ def refresh_services(registry, effects, *, withdrawing=False) -> None:
         del state.service_stack, state.service_pending
 
 
-def _ids(names: Iterable[str]) -> tuple[str, ...]:
+def _ids(names: Iterable[str]) -> dict[str, None]:
     ids = (names,) if isinstance(names, str) else tuple(names)
     if not all(isinstance(cid, str) and cid for cid in ids):
         raise ValueError("能力 ID 必须是非空字符串")
-    return tuple(dict.fromkeys(ids))
+    return dict.fromkeys(ids)
 
 
 def _dependencies(required: Iterable[str], optional: Iterable[str]) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """必需项优先，保留两组各自的声明顺序。只在有重叠可能时建立查找表。"""
+    """复用去重时的有序字典，必需项优先，保留各自的声明顺序。"""
     ids = _ids(required)
     extras = _ids(optional)
     if ids and extras:
-        required_ids = set(ids)
-        extras = tuple(cid for cid in extras if cid not in required_ids)
-    return ids, extras
+        return tuple(ids), tuple(cid for cid in extras if cid not in ids)
+    return tuple(ids), tuple(extras)
 
 
 def inject(
@@ -217,9 +216,9 @@ class _Injection:
             visible = []
             for index, cid in enumerate(self.ids):
                 status = self.pool.status(cid)
-                if index >= len(self.required) and status in ("undeclared", "restricted"):
-                    continue
                 if status not in ("available", "unavailable"):
+                    if index >= len(self.required) and status in ("undeclared", "restricted"):
+                        continue
                     raise self.pool._denied(cid)
                 visible.append(cid)
             self.ids = tuple(visible)
@@ -242,9 +241,9 @@ class _Injection:
             visible = []
             for index, cid in enumerate(required + extras):
                 status = pool.status(cid)
-                if index >= len(required) and status in ("undeclared", "restricted"):
-                    continue
                 if status not in ("available", "unavailable"):
+                    if index >= len(required) and status in ("undeclared", "restricted"):
+                        continue
                     raise pool._denied(cid)
                 visible.append(cid)
             old, new = set(self.ids), set(visible)

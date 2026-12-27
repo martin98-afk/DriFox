@@ -11,6 +11,7 @@ pytestmark = pytest.mark.perf
 
 def _measure(label, action, setup=lambda: None):
     samples = []
+    result = None
     for _ in range(13):
         setup()
         start = perf_counter_ns()
@@ -29,6 +30,7 @@ def test_workspace_pages(qapp):
             registry.register_workspace_page("demo", str(i), f"页面 {i}", object, order_hint=i % 7)
         registry.register_workspace_page("other", "0", "替换", object, order_hint=0)
         pages = _measure("workspace-500", registry.get_workspace_pages)
+        assert pages is not None
         assert [p.page_id for p in pages] == [str(i) for i in sorted(range(500), key=lambda i: i % 7)]
         assert pages[0].plugin_name == "other"
     finally:

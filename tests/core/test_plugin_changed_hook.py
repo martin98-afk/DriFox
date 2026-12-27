@@ -270,4 +270,5 @@ def test_snapshot_detects_nested_edits_and_mcp_changes(monkeypatch):
     }
     assert diff() is None
     servers.clear()
-    assert diff()["mcp_removed"] == ["b"]
+    removed = diff()
+    assert removed is not None and removed["mcp_removed"] == ["b"]

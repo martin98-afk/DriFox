@@ -17,10 +17,10 @@ PREFIX = "drifox-skill:"
 def discover(workspace: str, *, refresh: bool = False) -> dict[str, dict]:
     from drifox_zero.sdk import get_local_skills
 
-
     if refresh:
         base_resources.invalidate_skills_cache()
     result = {}
+    scope = None
     for skill in get_local_skills(project_dir=workspace or None):
         name = skill.get("name")
         if not isinstance(name, str) or not name:
@@ -30,7 +30,8 @@ def discover(workspace: str, *, refresh: bool = False) -> dict[str, dict]:
         origin = "plugin/" + plugin if plugin else "local"
         if source:
             # 同名项目技能不可跟随 Bot 跨项目替换。
-            scope = hashlib.sha256(str(Path(workspace).resolve()).encode()).hexdigest()[:16]
+            if scope is None:
+                scope = hashlib.sha256(str(Path(workspace).resolve()).encode()).hexdigest()[:16]
             origin = f"source/{source}/{scope}"
         result[f"{PREFIX}{origin}:{name}"] = skill
     return result

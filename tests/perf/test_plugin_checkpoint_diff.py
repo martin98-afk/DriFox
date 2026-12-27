@@ -45,7 +45,8 @@ def test_plugin_snapshot(monkeypatch):
     diff = hook_manager._compute_plugin_snapshot_diff
     assert _measure("plugin snapshot 1000", diff) is None
     entries[-1].schema["function"]["parameters"]["properties"]["key_2"]["type"] = "object"
-    assert diff()["tools_updated"] == ["lookup_999"]
+    updated = diff()
+    assert updated is not None and updated["tools_updated"] == ["lookup_999"]
 
 
 def test_tool_previews(qapp):
@@ -55,9 +56,14 @@ def test_tool_previews(qapp):
     args = {"items": rows}
     preview = _measure("preview 5000 items", lambda: render_helpers._format_args_preview(args))
     assert preview.startswith('items=[{"path":"src/组件_0.py"') and preview.endswith("...")
+    table = _measure("table 5000 items", lambda: render_helpers._format_unified_table(args))
+    assert "src/组件_0.py" in table and "src/组件_4999.py" not in table
     text = "step " * 120000
     result = _measure("plain argument 600k", lambda: render_helpers._format_unified_table({"script": text}))
     assert text[:200] + "..." in result
+    small = {"file_path": "D:/文档/工作.py", "offset": 23, "limit": 500}
+    short = _measure("preview 3 small arguments", lambda: render_helpers._format_args_preview(small))
+    assert short == "offset=23; limit=500; file_path=D:/文档/工作.py"
 
 
 def test_referenced_history():
@@ -73,3 +79,6 @@ def test_referenced_history():
     messages = [{"role": "assistant", "content": parts}] * 6
     excerpt = _measure("reference multipart", lambda: condense_history_session({"messages": messages}))
     assert excerpt.count("助手: ") == 5
+    pairs = [{"role": "user", "content": "短问题"}, {"role": "assistant", "content": "简短回答"}] * 15
+    short = _measure("reference 15 short pairs", lambda: condense_history_session({"messages": pairs}))
+    assert short == "\n\n".join(["用户: 短问题", "助手: 简短回答"] * 15)

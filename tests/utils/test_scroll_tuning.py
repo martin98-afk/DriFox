@@ -369,9 +369,9 @@ def test_diagonal_input_uses_main_scroll_axis(flt, precise, monkeypatch):
             QPointF(),
             vector if precise else QPoint(),
             QPoint() if precise else vector,
-            Qt.NoButton,
-            Qt.NoModifier,
-            Qt.ScrollUpdate,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.ScrollUpdate,
             False,
         )
         return flt.handle_wheel(event)
@@ -393,6 +393,6 @@ def test_hidden_viewport_stops_pending_scroll(smooth):
 
     assert smooth.handle_wheel(_wheel(angle=-120))
     before = _advance(smooth, 25)
-    smooth.eventFilter(None, QEvent(QEvent.Hide))
+    smooth.eventFilter(None, QEvent(QEvent.Type.Hide))
     assert not smooth._timer.isActive()
     assert _advance(smooth, 100) == before

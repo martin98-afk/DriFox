@@ -306,3 +306,24 @@ def test_active_transaction_survives_prune_and_uncommitted_failure(history, tmp_
             raise RuntimeError("error after replace")
     assert history.rollback_operations(history.get_all_operations_for_session("s")).success_count == 1
     assert target.read_bytes() == b"old"
+
+
+def test_file_calls_cross_batch_order_and_literal_prefix(history):
+    store = history._session_store
+    parent = "task_%:测试"
+    child = parent + ":1"
+    for sid, call in [
+        ("other", parent),
+        ("s", child + ":0"),
+        ("s", "task_xy:测试"),
+        ("s", parent + ";"),
+        ("s", parent),
+        ("s", child),
+        ("other", child),
+        ("s", "next"),
+    ]:
+        assert store.record_file_operation(sid, call, "write", "example", "backup")
+    calls = [child, "", "next", *[f"unused-{i}" for i in range(200)], parent, child]
+    result = store.get_file_operations_for_calls("s", calls)
+    assert [row["id"] for row in result] == [2, 5, 6, 8]
+    assert store.get_file_operations_for_calls("s", []) == []
