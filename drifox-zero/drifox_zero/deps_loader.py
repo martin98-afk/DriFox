@@ -26,6 +26,7 @@ deps 目录规范：
 from __future__ import annotations
 
 import logging
+import os
 import re
 import sys
 from pathlib import Path
@@ -348,24 +349,22 @@ def deps_paths(plugin_dir: Path) -> List[Path]:
 
     顺序即 sys.path 优先级：平台特定目录在前，公共 deps/ 在后。
     """
-    if not plugin_dir.is_dir():
-        return []
-    paths: List[Path] = []
-    plat = plugin_dir / "deps" / current_platform_key()
-    if plat.is_dir():
-        paths.append(plat)
     common = plugin_dir / "deps"
-    # 公共 deps/ 必须是目录且非空才有意义；空目录不注入
-    if common.is_dir() and any(common.iterdir()):
-        # 平台目录是 deps/ 的子目录，已单独注入；公共注入仍保留（纯 Python 包在顶层）
-        paths.append(common)
+    if not common.is_dir():
+        return []
+    # 公共目录只枚举一次。平台目录即使为空也保持独立注入，且优先于公共目录。
+    entries = os.listdir(common)
+    if not entries:
+        return []
+    plat = common / current_platform_key()
+    paths = [plat, common] if plat.is_dir() else [common]
 
     # —— 安全：剔除会劫持 stdlib / 宿主包的 deps 目录 ——
     # deps 位于 sys.path[0]（优先于 stdlib），deps/json.py 即可替换全进程
     # 的 json 模块。此处按目录粒度拒注入并告警，不影响其余 deps 生效。
     safe: List[Path] = []
     for d in paths:
-        shadowed = _shadowing_entries(d)
+        shadowed = _shadowing_entries(d, entries if d == common else None)
         if shadowed:
             logger.warning(
                 f"[deps_loader] {plugin_dir.name} 的 {d.name} 含与 stdlib/宿主同名的顶层模块 "
@@ -436,22 +435,19 @@ def _host_toplevel_names() -> frozenset:
     return frozenset({"drifox_zero", "plugins"})
 
 
-def _shadowing_entries(dep_dir: Path) -> List[str]:
+def _shadowing_entries(dep_dir: Path, names: list[str] | None = None) -> List[str]:
     """返回 dep_dir 下会劫持 stdlib / 宿主包的顶层模块名列表。"""
     banned = _stdlib_toplevel_names() | _host_toplevel_names()
     if not banned:
         return []
     hits: List[str] = []
     try:
-        for entry in dep_dir.iterdir():
-            stem = entry.name
-            is_pkg = entry.is_dir() and (entry / "__init__.py").exists()
-            if entry.is_file() and entry.suffix == ".py":
-                stem = entry.stem
-            elif not is_pkg:
-                continue
-            if stem in banned:
-                hits.append(stem)
+        # 先按名称筛选。只有可能同名的条目需要查文件类型、包入口和符号链接目标。
+        for name in names if names is not None else os.listdir(dep_dir):
+            if name in banned and (dep_dir / name).is_dir() and (dep_dir / name / "__init__.py").exists():
+                hits.append(name)
+            elif name.endswith(".py") and name[:-3] in banned and (dep_dir / name).is_file():
+                hits.append(name[:-3])
     except OSError as e:
         logger.debug(f"[deps_loader] 扫描 deps 目录失败 {dep_dir}: {e}")
     return sorted(set(hits))
@@ -588,7 +584,7 @@ def ensure_deps_on_path(plugin_dir: Path) -> List[str]:
     return injected
 
 
-def _scan_deps_state(plugin_dir: Path) -> Tuple[Dict[str, str], set]:
+def _scan_deps_state(plugin_dir: Path, wanted: set[str] | None = None) -> Tuple[Dict[str, str], set]:
     """扫描 deps/<platform>/ 与 deps/：返回 (规范化分发名→版本, 无版本顶层名集合)。
 
     两个原始目录都扫（不走 deps_paths）：被安全过滤拒注入的目录同样参与判定，
@@ -608,12 +604,16 @@ def _scan_deps_state(plugin_dir: Path) -> Tuple[Dict[str, str], set]:
     for d in scan_dirs:
         try:
             for entry in d.iterdir():
-                if entry.is_dir():
+                if entry.info.is_dir():
                     if not entry.name.endswith(".dist-info"):
                         loose_names.add(canonical_pkg_name(entry.name))
                         continue
                     # 目录名是 {分发名}-{版本}.dist-info（分发名里的 - 已换成 _）；
                     # 版本优先读 METADATA 的 Version 行，读不到才回退目录名解析
+                    pkg = canonical_pkg_name(entry.name.partition("-")[0])
+                    # 只读声明包的元数据。平台版本已经确定后，公共副本不能覆盖它。
+                    if pkg in versions or (wanted is not None and pkg not in wanted):
+                        continue
                     ver = _read_dist_version(entry)
                     if not ver:
                         rest = entry.name[: -len(".dist-info")]
@@ -621,8 +621,8 @@ def _scan_deps_state(plugin_dir: Path) -> Tuple[Dict[str, str], set]:
                         if tail:
                             ver = tail
                     if ver:
-                        versions.setdefault(canonical_pkg_name(entry.name.split("-")[0]), ver)
-                elif entry.is_file() and entry.suffix == ".py":
+                        versions[pkg] = ver
+                elif entry.suffix == ".py" and entry.info.is_file():
                     loose_names.add(canonical_pkg_name(entry.stem))
         except OSError:
             continue
@@ -657,7 +657,7 @@ def missing_pip_deps(plugin_dir: Path, manifest: dict) -> List[str]:
     specs = resolve_pip_deps(manifest)
     if not specs:
         return []
-    versions, loose_names = _scan_deps_state(plugin_dir)
+    versions, loose_names = _scan_deps_state(plugin_dir, {canonical_pkg_name(spec) for spec in specs})
 
     missing: List[str] = []
     for spec in specs:
@@ -693,7 +693,7 @@ def describe_dep_issues(plugin_dir: Path, manifest: dict) -> List[str]:
     specs = resolve_pip_deps(manifest)
     if not specs:
         return []
-    versions, loose_names = _scan_deps_state(plugin_dir)
+    versions, loose_names = _scan_deps_state(plugin_dir, {canonical_pkg_name(spec) for spec in specs})
 
     out: List[str] = []
     for spec in specs:

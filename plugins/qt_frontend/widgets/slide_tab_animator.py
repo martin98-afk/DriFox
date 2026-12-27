@@ -8,7 +8,7 @@
 from typing import Callable, Optional
 
 from PyQt5.QtCore import QAbstractAnimation, QObject, QRect, QSignalBlocker, QVariantAnimation
-from PyQt5.QtWidgets import QLayout, QStackedWidget
+from PyQt5.QtWidgets import QBoxLayout, QStackedWidget
 
 from ..utils.design_tokens import Animations
 
@@ -22,10 +22,11 @@ class SlideTabAnimator(QObject):
     """QStackedWidget 的方向性两段式滑动切页控制器（每栈一个实例）。"""
 
     # 点击反馈后立即交接，进场与按钮高光使用同一节奏。
-    SLIDE_OUT_MS = Animations.PRESS_MS
+    # 离场约四帧。对称曲线让短距离在第一帧已有位移，交接前减速。
+    SLIDE_OUT_MS = round(Animations.PRESS_MS * 0.8)
     SLIDE_IN_MS = Animations.HOVER_MS
 
-    def __init__(self, stack: QStackedWidget, layout: QLayout, parent: Optional[QObject] = None):
+    def __init__(self, stack: QStackedWidget, layout: QBoxLayout, parent: Optional[QObject] = None):
         super().__init__(parent if parent is not None else stack)
         self._stack = stack
         self._layout = layout
@@ -36,6 +37,7 @@ class SlideTabAnimator(QObject):
         self._anim.finished.connect(self._on_phase_done)
         self._geo = QRect()
         self._layout_index = -1
+        self._stretch = 0
         self._target = -1
         self._dir = 0
         self._pending_dir = 0  # 最后一次选择的进场方向，当前可见帧仍沿原方向移动
@@ -96,10 +98,10 @@ class SlideTabAnimator(QObject):
         self._start_anim()
         return True
 
-    def finish_now(self) -> None:
-        """立即收敛到终态（外部打断：面板隐藏 / 宽度动画 / 页面被移除等）"""
+    def finish_now(self, *, commit: bool = True) -> None:
+        """隐藏或布局变化时完成切页。新目标直接接管时取消未交接的页面及其刷新。"""
         if self._phase:
-            self._finish(interrupted=True)
+            self._finish(interrupted=commit)
 
     # ── 内部 ──
 
@@ -108,6 +110,7 @@ class SlideTabAnimator(QObject):
         stack = self._stack
         self._geo = stack.geometry()
         self._layout_index = self._layout.indexOf(stack)
+        self._stretch = self._layout.stretch(self._layout_index) if self._layout_index >= 0 else 0
         self._layout.removeWidget(stack)
         stack.setGeometry(self._geo)
         stack.raise_()
@@ -117,9 +120,9 @@ class SlideTabAnimator(QObject):
         stack = self._stack
         idx = self._layout_index
         if idx >= 0 and idx <= self._layout.count():
-            self._layout.insertWidget(idx, stack)
+            self._layout.insertWidget(idx, stack, self._stretch)
         else:
-            self._layout.addWidget(stack)
+            self._layout.addWidget(stack, self._stretch)
         self._layout_index = -1
         stack.setGeometry(self._geo)
 
@@ -130,7 +133,7 @@ class SlideTabAnimator(QObject):
             anim.setDirection(QAbstractAnimation.Forward)
             entering = self._phase == "in"
             anim.setDuration(self.SLIDE_IN_MS if entering else self.SLIDE_OUT_MS)
-            anim.setEasingCurve(Animations.EASE_ENTER if entering else Animations.EASE_IN)
+            anim.setEasingCurve(Animations.EASE_ENTER if entering else Animations.EASE_IN_OUT)
             anim.setCurrentTime(0)
         anim.start()
 

@@ -30,7 +30,9 @@ def test_profile_uses_authorized_catalog_only(monkeypatch, mode):
     for name in ("tool_search", "tool_execute", "mcp_manage", "read", "optical", "hidden", "crew"):
         _register(name, team_only=name == "crew")
     for name, group in (("optical", "星图校准"), ("hidden", "保密记录"), ("crew", "成员工具")):
-        reg.get(name).group = group
+        entry = reg.get(name)
+        assert entry is not None
+        entry.group = group
     agent = SimpleNamespace(permission={"hidden": "deny", "mcp": "deny"}, tools={})
     mcp = SimpleNamespace(get_tool_schemas=lambda: _schemas("mcp__secret__fetch"))
     manager = _agent_manager({"build": agent}, SimpleNamespace(mcp_manager=mcp, _team_window_id=""))
@@ -106,6 +108,7 @@ def test_ui_and_send_count_guidance_once_without_mutating_prompt():
     session.system_prompt = "基础规则"
     session._system_prompt_workdir = ""
     engine = _make_engine_with_session([], system_prompt=session.system_prompt)
+    assert engine._tools_snapshot is not None
     engine._tools_snapshot.update(tools=_schemas("tool_search", "tool_execute"), pins=set(), hash="guided")
     builder = ContextBudgetAllocator(None)
     guidance = discovery_rule(engine._tools_snapshot)
@@ -114,7 +117,9 @@ def test_ui_and_send_count_guidance_once_without_mutating_prompt():
         assert prompt["content"] == "基础规则\n\n" + DISCOVERY_RULE
         assert session.system_prompt == "基础规则"
         snap = engine.get_context_usage_snapshot()
-        costs = {b["key"]: b["tokens"] for b in snap["breakdown"]}
+        breakdown = snap["breakdown"]
+        assert isinstance(breakdown, list)
+        costs = {b["key"]: b["tokens"] for b in breakdown}
         assert costs["system"] == per_message_tokens(prompt, "gpt-4")
         assert costs["tools"] > 0
 
@@ -135,9 +140,39 @@ def test_private_index_terms_and_stale_mcp_are_not_advertised():
 
     _register("probe")
     reg = ToolRegistry.get_instance()
-    reg.get("probe").metadata["discovery_terms"] = ["检索专用"]
+    entry = reg.get("probe")
+    assert entry is not None
+    entry.metadata["discovery_terms"] = ["检索专用"]
     cfg = _config()
     cfg.mcp_enabled.value = False
     tools = conversation_tools(_schemas("tool_search", "tool_execute", "probe", "mcp__stale__op"), settings=cfg)
     assert "检索专用" not in str(tools) and "stale" not in str(tools)
     assert overview([], ["online"], ["online", "offline"]).count("online") == 1
+
+
+def test_overview_reads_only_visible_tools_from_the_active_version(monkeypatch):
+    from dataclasses import replace
+
+    from drifox_zero import turns
+
+    registry = ToolRegistry()
+    monkeypatch.setattr(ToolRegistry, "_instance", registry)
+    for name in ("probe", "hidden"):
+        assert registry.register(name, {}, source="plugin:demo", danger="safe", group=f"old {name}")
+    before = registry.snapshot()
+    session = turns.Version()
+    updated = {name: replace(entry, group=f"new {name}") for name, entry in before.items()}
+    registry.replace_plugin_tools("demo", before, updated, None)
+    names = ["probe", "missing", "probe"]
+    assert session.run(registry.get_many, names) == [before["probe"], None, before["probe"]]
+    assert registry.get_many(names) == [updated["probe"], None, updated["probe"]]
+
+    def summary():
+        visible = ({"name": name} for name in ["probe"] * 257 + ["missing"])
+        return overview(visible, ["online"], ["offline", "online"])
+
+    old, new = session.run(summary), summary()
+    assert "old probe、missing" in old and new == old.replace("old probe", "new probe")
+    assert "hidden" not in new and new.count("online") == 1
+    registry.unregister_by_source("plugin:demo")
+    assert "old probe" not in session.run(summary)

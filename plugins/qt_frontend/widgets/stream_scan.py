@@ -20,16 +20,14 @@ T-026 复核确认，任何「从某个 anchor 重扫一段」的方案都必须
   首个围栏标记、开栏按 `` `{3,} `` / `~{3,}` 记录完整 marker、同 marker 的独立行闭合）；
 - `tag_states`：复刻 `_last_unpaired_open_pos` 的 `(depth, first_open)`，逐字符推进，
   跨批半 token（`<thi` + `nk>`）靠「最后一个 `<` 若是真前缀就原地保留」处理；
-- `svg_anchor`：已确认「全部 svg/style/围栏结构闭合」的前缀，增量调
-  `_svg_stream_prefix` 时从这里起算，回退点保留最后一个 `<` / `` ` `` / `~` 本身
-  （半 token 不越过）；
+- `svg_pending`：未闭合结构记录起点和续扫位置，普通正文只回看行首缩进与半截围栏；
 - `backticks`：非重叠 ``` 出现位置（与 `str.count` 同口径），跨批回退 2 字符；
 - `prose`：重叠窗 + 行首对齐窗口跑 `_has_prose_markup` 同一份正则；
 - `slice_to`：从上一帧切点起算（`_extract_closed_segments` 的 break 位置稳定，
   未闭合块会停在那里，不越过）。
 
 `tail_cut` / `chart_fence` 直接由状态机给出，不再每帧跑 `_tail_before_unclosed_block`
-全量扫描；`svg_cut` 由 `svg_anchor` 增量给出。三项结果与全量函数逐项相等，由
+全量扫描；`svg_cut` 由 `svg_pending` 增量给出。三项结果与全量函数逐项相等，由
 `tests/widgets/test_stream_scan_consistency.py` 的所有用例锁定。
 
 契约
@@ -100,7 +98,8 @@ class StreamScan:
         fence_line_pos: 内部量——围栏状态机已处理到的行边界。
         tag_states: 内部量——`((tag, depth, first_open), ...)`。
         tag_upto: 内部量——标签状态机已处理到的位置。
-        svg_anchor: 内部量——svg 结构全闭合的已确认前缀。
+        svg_anchor: 上轮已确认无需重扫的前缀长度。
+        svg_pending: 内部量——等待闭合或等待换行确认的结构。
         backtick_upto: 内部量——``` 位置已收集到的位置。
         backticks: 内部量——` ``` ` 的非重叠出现位置（升序）。
         scanned: 累计实际扫描字节数（埋点：`scan_amplification = scanned / n`）。
@@ -129,6 +128,7 @@ class StreamScan:
     backticks: tuple = ()
     scanned: int = 0
     long_fence: bool = False
+    svg_anchor: int = 0
 
     # ── 构造 ──
 
@@ -182,7 +182,6 @@ class StreamScan:
             out_marker, out_open, out_chart, out_lang = marker, open_pos, chart_pos, lang
 
         # ② 标签状态机：注册表变化时整表重建（罕见，一次性 O(n)）。
-        # ② 标签状态机：注册表变化时整表重建（罕见，一次性 O(n)）。
         states = self.tag_states
         tag_pos = self.tag_upto
         if tuple(state[0] for state in states) != tuple(pair[0] for pair in pairs):
@@ -201,7 +200,7 @@ class StreamScan:
             tail_cut = min(size, out_chart if out_chart >= 0 else size, *tag_open)
         else:
             tail_cut = size
-        svg_cut, svg_pending = _advance_svg(text, self.svg_pending)
+        svg_cut, svg_pending, svg_anchor = _advance_svg(text, self.svg_pending, self.svg_anchor)
 
         # ④ prose：重叠窗 + 行首对齐。
         prose, prose_upto = _advance_prose(text, self.n, self.prose)
@@ -212,18 +211,18 @@ class StreamScan:
         # ⑥ 段落切点：从上一帧切点起算（未闭合块会停在那里，不越过）。
         # 回退 3 字符：4 连反引号/波浪可能跨批（"```" + "`"），只看新增段会漏。
         _lf_from = max(0, self.n - 3)
-        long_fence = self.long_fence or "````" in text[_lf_from:] or "~~~~" in text[_lf_from:]
-        slice_to = _slice_to(
-            text, self.slice_to, tail_cut, svg_cut, chart_fence, backticks, marker, open_pos, long_fence
-        )
+        long_fence = self.long_fence or text.find("````", _lf_from) >= 0 or text.find("~~~~", _lf_from) >= 0
+        # 空行是唯一切段边界。无候选时不要重扫整个未闭合段，跨批换行只需回看一个字符。
+        nl2 = text.rfind("\n\n", max(0, self.n - 1))
+        nl2_last = nl2 if nl2 >= 0 else self.nl2_last
+        slice_to = self.slice_to
+        if nl2_last >= slice_to:
+            slice_to = _slice_to(text, slice_to, tail_cut, svg_cut, chart_fence, backticks, marker, open_pos, long_fence)
 
         # ⑦ 本帧实际扫描量（埋点）：各状态机推进起点里最靠前的那个到末尾。
-        _svg_from = self.svg_pending[3] if self.svg_pending else size
-        _scanned = size - min(self.fence_line_pos, self.tag_upto, _svg_from, self.slice_to)
-
-        # ⑧ 最后一个空行起点（跨批回退 1 字符覆盖 "\n"+"\n"）。
-        nl2 = text.find("\n\n", max(0, self.nl2_last, self.n - 1))
-        nl2_last = nl2 if nl2 >= 0 else self.nl2_last
+        _svg_from = self.svg_pending[3] if self.svg_pending else self.svg_anchor
+        slice_from = self.slice_to if nl2_last >= self.slice_to else max(0, self.n - 1)
+        _scanned = size - min(self.fence_line_pos, self.tag_upto, _svg_from, slice_from)
 
         return replace(
             self,
@@ -250,6 +249,7 @@ class StreamScan:
             tag_states=states,
             tag_upto=tag_pos,
             svg_pending=svg_pending,
+            svg_anchor=svg_anchor,
             backtick_upto=backtick_upto,
             backticks=backticks,
             scanned=self.scanned + max(0, _scanned),
@@ -265,7 +265,12 @@ def _apply_fence_line(line, start, marker, open_pos, chart_pos, lang):
     if not marker:
         stripped = line.lstrip()
         opening = core._CHART_FENCE_OPEN_RE.match(stripped)
-        marker = opening.group(1) if opening else core._FENCE_MARKER_RE.match(stripped).group()
+        if opening:
+            marker = opening.group(1)
+        else:
+            match = core._FENCE_MARKER_RE.match(stripped)
+            assert match is not None  # 调用方已匹配行首围栏。
+            marker = match.group()
         lang = opening.group(2).strip().lower() if opening else ""
         open_pos = start
         if opening and core._is_render_fence_lang(opening.group(2)):
@@ -327,13 +332,11 @@ def _advance_tags(text: str, pos: int, states: tuple, pairs: tuple) -> tuple:
     upto = _safe_tag_upto(text, pos, size, pairs)
     if upto <= pos:
         return pos, states
+    i = text.find("<", pos, upto)
+    if i < 0:
+        return upto, states
     data = list(states)
-    i = pos
-    while i < upto:
-        if text[i] != "<":
-            i += 1
-            continue
-        hit = False
+    while i >= 0:
         for idx, (_name, open_tag, close_tag) in enumerate(pairs):
             if text.startswith(open_tag, i):
                 name, delta, depth, first, last_open, last_close = data[idx]
@@ -341,7 +344,6 @@ def _advance_tags(text: str, pos: int, states: tuple, pairs: tuple) -> tuple:
                     name, delta + 1, depth + 1, i if depth == 0 else first, i, last_close
                 )
                 i += len(open_tag)
-                hit = True
                 break
             if text.startswith(close_tag, i):
                 name, delta, depth, first, last_open, last_close = data[idx]
@@ -350,11 +352,11 @@ def _advance_tags(text: str, pos: int, states: tuple, pairs: tuple) -> tuple:
                     first = -1 if depth == 0 else first
                 data[idx] = (name, delta - 1, depth, first, last_open, i)
                 i += len(close_tag)
-                hit = True
                 break
-        if not hit:
+        else:
             i += 1
-    return i, tuple(data)
+        i = text.find("<", i, upto)
+    return upto, tuple(data)
 
 
 def _count_unclosed(name: str, delta: int, last_open: int, last_close: int) -> bool:
@@ -380,10 +382,9 @@ def _safe_tag_upto(text: str, pos: int, size: int, pairs: tuple) -> int:
     i = text.rfind("<", pos, size)
     if i < 0:
         return size
-    tail = text[i:]
     for _name, open_tag, close_tag in pairs:
         for token in (open_tag, close_tag):
-            if len(tail) < len(token) and token.startswith(tail):
+            if size - i < len(token) and token.startswith(text[i:]):
                 return i
     return size
 
@@ -398,12 +399,23 @@ def _safe_tag_upto(text: str, pos: int, size: int, pairs: tuple) -> int:
 _SVG_STYLE_CLOSE_RE = re.compile(r"</style\s*>", re.I)
 
 
-def _advance_svg(text: str, pending: tuple) -> tuple:
-    """返回 `(svg_cut, 新 pending)`。"""
+# 已匹配的半截标签由 pending 保留。尚未匹配的围栏最多有 3 个缩进空格和 2 个标记。
+_SVG_OVERLAP = 5
+
+
+def _advance_svg(text: str, pending: tuple, anchor: int) -> tuple:
+    """返回可显示的末尾、尚未闭合的结构和下次可直接跳过的前缀长度。
+
+    保留原文绝对位置以维持行首语义。跨包的待定结构闭合后先从原锚点复核一次，
+    防止把跨包的样式结束标签或嵌套 SVG 内的代码误认成独立围栏。
+    """
     core = _core()
     size = len(text)
-    pos = 0
-    if pending:
+    pos = anchor
+    if not pending:
+        if text.find("<", pos) < 0 and text.find("```", pos) < 0 and text.find("~~~", pos) < 0:
+            return size, (), max(pos, size - _SVG_OVERLAP)
+    else:
         kind, start, meta, search_from = pending
         if kind == "fence":
             # 围栏开标记可能随追加变长（"```" -> "`````"）：每帧从 start 重解析 meta，
@@ -421,17 +433,15 @@ def _advance_svg(text: str, pending: tuple) -> tuple:
                     search_from = line_end + 1 if line_end >= 0 else size
                 end = _svg_try_close(text, "fence", start, meta, search_from)
                 if end is None:
-                    new_from = _svg_search_from(text, "fence", search_from, size)
-                    return _svg_cut_of("fence", start, meta, size), (
-                        "fence", start, meta, new_from
-                    )
+                    resume = _svg_search_from(text, "fence", search_from, size)
+                    return _svg_cut_of("fence", start, meta, size), ("fence", start, meta, resume), anchor
                 pos = end
         else:
             end = _svg_try_close(text, kind, start, meta, search_from)
             if end is None:
                 if kind != "partial":
                     new_from = _svg_search_from(text, kind, search_from, size)
-                    return _svg_cut_of(kind, start, meta, size), (kind, start, meta, new_from)
+                    return _svg_cut_of(kind, start, meta, size), (kind, start, meta, new_from), anchor
                 # 半 token：后续字符可能让它不再匹配（"<t" 不是任何标记），重新 search。
                 pos = start
             else:
@@ -439,9 +449,11 @@ def _advance_svg(text: str, pending: tuple) -> tuple:
     while True:
         match = core._SVG_STREAM_MARK.search(text, pos)
         if match is None:
-            return size, ()
+            return size, (), anchor if pending else max(pos, size - _SVG_OVERLAP)
         token = match.group().lstrip().lower()
         start = match.start()
+        if not pending:
+            anchor = start
         if token[0] in "`~":
             line_end = text.find("\n", match.end())
             info = text[match.end(): line_end if line_end >= 0 else size].strip().lower()
@@ -449,22 +461,25 @@ def _advance_svg(text: str, pending: tuple) -> tuple:
             search_from = line_end + 1 if line_end >= 0 else size
             end = _svg_try_close(text, "fence", start, meta, search_from)
             if end is None:
-                new_from = _svg_search_from(text, "fence", search_from, size)
-                return _svg_cut_of("fence", start, meta, size), ("fence", start, meta, new_from)
+                resume = _svg_search_from(text, "fence", search_from, size)
+                return _svg_cut_of("fence", start, meta, size), ("fence", start, meta, resume), anchor
+            if end == size:
+                # 包尾的闭栏当前可显示，下一包若继续写同一行则需从开栏重新判定。
+                return size, (), anchor
             pos = end
         elif token == "<style":
             end = _svg_try_close(text, "style", start, None, start + len("<style"))
             if end is None:
-                return start, ("style", start, None, size)
+                return start, ("style", start, None, size), anchor
             pos = end
         elif token == "<svg":
             end = core._svg_block_end(text, start)
             if end is None:
-                return start, ("svg", start, None, size)
+                return start, ("svg", start, None, size), anchor
             pos = end
         else:
             # 末尾半截 `<` / `<s` / `<sty`：等后续字符决定，不截断。
-            return start, ("partial", start, None, start)
+            return start, ("partial", start, None, start), anchor
 
 
 def _svg_try_close(text: str, kind: str, start: int, meta, search_from: int):
@@ -541,12 +556,10 @@ def _collect_backticks(text: str, pos: int) -> tuple:
 def _advance_backticks(text: str, upto: int, previous: tuple) -> tuple:
     """返回 `(新的 ``` 位置元组, 新位置)`。
 
-    从**最后一个命中点**续扫：贪心非重叠序列对后缀重扫稳定，与从 0 扫逐项
-    相等（`upto - 2` 重扫会让 "````"+"`" 这类 run 内奇偶翻车）。
+    已匹配的三字符不会被追加改写。只回看最多两个未消费字符，避免重扫整个代码块。
     """
-    resume = previous[-1] if previous else max(0, upto - 2)
-    kept = previous[:-1] if previous else ()
-    return kept + _collect_backticks(text, resume), len(text)
+    resume = max(previous[-1] + 3 if previous else 0, upto - 2)
+    return previous + _collect_backticks(text, resume), len(text)
 
 
 def _count_backticks_upto(backticks: tuple, cut: int) -> int:
@@ -555,12 +568,12 @@ def _count_backticks_upto(backticks: tuple, cut: int) -> int:
 
 # ── 段落切点 ──
 
-def _seg_has_protocol_tag(seg: str) -> bool:
-    """切片内是否出现协议块标签（含注册 tag 的开/闭标记）。"""
-    if "<" not in seg:
+def _seg_has_protocol_tag(text: str, start: int, end: int) -> bool:
+    """在原文的待切区间检查开闭标记，避免复制整段。"""
+    if text.find("<", start, end) < 0:
         return False
     for _name, open_tag, close_tag in _tag_pairs():
-        if open_tag in seg or close_tag in seg:
+        if text.find(open_tag, start, end) >= 0 or text.find(close_tag, start, end) >= 0:
             return True
     return False
 
@@ -569,9 +582,8 @@ def _slice_to(text: str, base: int, tail_cut: int, svg_cut: int, chart_fence: tu
     """`_v2_live_slice` 的 base=0 口径增量实现（与全量逐项等价）。
 
     无未闭合围栏时走快速路径：切点 = 守卫上界内最后一个 `\n\n` 之后（C 级 rfind），
-    不再逐段跑 `_extract_closed_segments`。4+ 反引号容器与未闭合围栏仍走全量扫描：
-    前者可能包含嵌套标记，后者
-    成本就是围栏本身长度、闭合后自动恢复线性。
+    不再逐段跑 `_extract_closed_segments`。未闭合围栏前可能有稳定段时，
+    仍由段扫描判定，避免在嵌套标记、协议块中切段。
     """
     size = len(text)
     if base >= size:
@@ -581,10 +593,17 @@ def _slice_to(text: str, base: int, tail_cut: int, svg_cut: int, chart_fence: tu
     limit = min(tail_cut, svg_cut)
     if chart_fence[0] >= 0:
         limit = min(limit, chart_fence[0])
+    if limit <= base:
+        return base
     if fence_marker and fence_open_pos >= 0:
+        # 从当前段开始的第一个围栏仍未闭合。段扫描只认顶格闭栏，围栏状态机
+        # 也一定会认出它。开栏前不足一次切片时，栏内再多空行都不能产生切点。
+        if 0 <= fence_open_pos - base < _live_slice_min_chars():
+            before = text[base:fence_open_pos]
+            if "```" not in before and "~~~" not in before:
+                return base
         limit = min(limit, fence_open_pos)
-    seg = text[base:limit]
-    if fence_marker or long_fence or _seg_has_protocol_tag(seg):
+    if fence_marker or long_fence or _seg_has_protocol_tag(text, base, limit):
         # 围栏/协议块在场：段级闭合判定交给全量扫描（段级 think 平衡比全文 count
         # 更严，也会检查长围栏的闭合行）。
         try:

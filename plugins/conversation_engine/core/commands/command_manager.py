@@ -70,6 +70,14 @@ class CommandType(Enum):
     SUBAGENT = auto()   # 子智能体命令：智能体命令 + --subagent 参数，启动子智能体任务
 
 
+_DISPLAY_TYPES = {
+    CommandType.FUNCTION: "command",
+    CommandType.PROMPT: "prompt",
+    CommandType.AGENT: "agent",
+    CommandType.SUBAGENT: "agent",
+}
+
+
 @dataclass
 class CommandResult:
     """命令执行结果"""
@@ -97,13 +105,7 @@ class CommandDefinition:
 
     def to_display_dict(self) -> Dict[str, str]:
         """返回供 CommandCard 显示用的字典"""
-        type_map = {
-            CommandType.FUNCTION: "command",
-            CommandType.PROMPT: "prompt",
-            CommandType.AGENT: "agent",
-            CommandType.SUBAGENT: "agent",
-        }
-        display_type = type_map.get(self.type, "command")
+        display_type = _DISPLAY_TYPES.get(self.type, "command")
         result = {
             "name": self.name,
             "description": self.description,

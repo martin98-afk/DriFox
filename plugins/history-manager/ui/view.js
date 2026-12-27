@@ -34,6 +34,8 @@ let foldFrame = 0;
 let movingRows = [];
 let query = '';
 let contentHits = new Map();
+// 仅在连续输入时复用大小写转换。按原始行弱引用，关闭搜索即释放，正文命中片段不入缓存。
+let searchText = new WeakMap();
 let contentSearchSeq = 0;
 let contentSearchTimer = 0;
 let appliedQuery = null;
@@ -44,6 +46,7 @@ let stateMemberById = new Map();
 let selectedRow = null;
 const memberOwners = new Map();
 const projected = {history:new Map(), member:new Map(), project:new Map()};
+let searchIndexPending = false;
 const limitedProjects = new Map();
 let projectCounts = new Map();
 // 状态补丁先到、对应行还没进 state.rows（新会话 / 切 tab 瞬间）时暂存，
@@ -78,8 +81,7 @@ const search = kit.search({placeholder:'搜索会话', label:'搜索会话', onI
         contentStatus = '正在搜索正文…';
         contentSearchTimer = window.setTimeout(() => searchContent(seq), 260);
     }
-    host.scrollTop = 0;
-    draw();
+    draw(null, true);
 }});
 const projectOverview = control('项目纵览', 'folder', e => menu(e.currentTarget, overviewMenu()));
 const closeButton = control('关闭', 'close', () => state.embedded ? closeSearch() : act('close'));
@@ -200,7 +202,10 @@ function syncActiveResult() {
 }
 
 function resetSearch(next = '') {
-    if (!next) search.set('');
+    if (!next) {
+        searchText = new WeakMap();
+        search.set('');
+    }
     query = next;
     activeKey = '';
     contentStatus = '';
@@ -670,14 +675,25 @@ function searchRows() {
         const desc = hit?.snippet || (member ? row.title : row.desc) || '';
         let rank = 0;
         if (query) {
-            const text = title.toLowerCase();
-            if (text === query) rank = 0;
-            else if (text.startsWith(query)) rank = 1;
-            else if (text.includes(query)) rank = 2;
-            else if (hit || desc.toLowerCase().includes(query) || parent.branch?.toLowerCase().includes(query)) rank = 3;
-            else if ((parent.temp ? '临时会话'.includes(query) || project.toLowerCase().includes(query) : info.matched)
-                || (member && parent.title.toLowerCase().includes(query))) rank = 4;
-            else return;
+            let cached = searchText.get(row);
+            if (!cached || cached.title !== title) {
+                cached = {title, lower:title.toLowerCase(), desc:null, preview:''};
+                searchText.set(row, cached);
+            }
+            const pos = cached.lower.indexOf(query);
+            if (pos === 0) rank = cached.lower === query ? 0 : 1;
+            else if (pos > 0) rank = 2;
+            else if (hit) rank = 3;
+            else {
+                if (cached.desc !== desc) {
+                    cached.desc = desc;
+                    cached.preview = desc.toLowerCase();
+                }
+                if (cached.preview.includes(query) || parent.branch?.toLowerCase().includes(query)) rank = 3;
+                else if ((parent.temp ? '临时会话'.includes(query) || project.toLowerCase().includes(query) : info.matched)
+                    || (member && parent.title.toLowerCase().includes(query))) rank = 4;
+                else return;
+            }
         }
         if (seen.has(row.id)) return;
         seen.add(row.id);
@@ -1006,7 +1022,20 @@ document.addEventListener('pointerdown', e => {
     pointerAt = {x: e.clientX, y: e.clientY};
 }, {passive: true});
 
-function draw(more = null) {
+function indexProjected(shown) {
+    // 同一会话可同时出现在最近、项目或分区。按稳定 ID 记录所有投影位置。
+    for (const lookup of Object.values(projected)) lookup.clear();
+    shown.forEach((item, index) => {
+        const lookup = projected[item.kind];
+        if (!lookup) return;
+        const positions = lookup.get(item.id);
+        if (positions === undefined) lookup.set(item.id, index);
+        else if (typeof positions === 'number') lookup.set(item.id, [positions, index]);
+        else positions.push(index);
+    });
+}
+
+function draw(more = null, resetTop = false) {
     if (!prefs.hidden) return;
     const archive = state.tab === 'archived';
     const filtered = state.filter !== state.filterAll;
@@ -1033,16 +1062,11 @@ function draw(more = null) {
         const prev = prevByKey.get(rowKey(item));
         return prev && sameTreeItem(prev, item) ? prev : item;
     }) : rows;
-    // 同一会话可同时出现在最近、项目或分区。按稳定 ID 记录所有投影位置。
-    for (const lookup of Object.values(projected)) lookup.clear();
-    shown.forEach((item, index) => {
-        const lookup = projected[item.kind];
-        if (!lookup) return;
-        const positions = lookup.get(item.id);
-        if (positions === undefined) lookup.set(item.id, index);
-        else if (typeof positions === 'number') lookup.set(item.id, [positions, index]);
-        else positions.push(index);
-    });
+    // 搜索每次按键都会换一份结果，只在收到状态补丁时才需要定位未挂载的行。
+    searchIndexPending = searching;
+    if (!searching) indexProjected(shown);
+    // 更新搜索栏后再归顶，让滚动定位和虚拟列表共用这次布局。
+    if (resetTop) host.scrollTop = 0;
     list.update(shown, height);
     if (more) animateMore(more, shown, prevByKey);
     if (previewRow && !previewRow.isConnected) clearSessionPreview();
@@ -2361,6 +2385,10 @@ function chatMenu(anchor,item) {
 
 // 键不变时只触碰受影响的位置。项目分组会把选中项提到分页末尾，此时需要重新投影。
 function patchProjected(kind, id, fields) {
+    if (searchIndexPending) {
+        indexProjected(list.items);
+        searchIndexPending = false;
+    }
     const indexes = projected[kind].get(id);
     if (indexes === undefined) return;
     for (const i of typeof indexes === 'number' ? [indexes] : indexes) {

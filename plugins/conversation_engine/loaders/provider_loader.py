@@ -586,13 +586,11 @@ class ProviderWatcher:
             if not self._scanned_once:
                 return True
             # 规定 2：文件级对比（删/增 .py 均可感知）
-            if self._py_files() != self._last_py_files:
+            files = self._py_files()
+            if files != self._last_py_files:
                 return True
             # 规定 3：启用态对比
-            disk: set = set()
-            for root in self._roots:
-                for pname, _py in _iter_provider_modules(Path(root)):
-                    disk.add(pname)
+            disk = {name for _, name, _ in files}
             expect = {
                 p for p in disk if _is_plugin_enabled(p) and _is_component_enabled(p) and not _is_plugin_load_blocked(p)
             }
@@ -649,12 +647,12 @@ class ProviderWatcher:
                 return
             self._last_py_files = self._py_files()
             # warmup 在本 watcher 之前执行，目录被删后也必须知道此前生效的根。
-            origins = {
-                f"plugin:{name}": root
-                for root in self._roots
-                for kind, name, _ in self._last_py_files
-                if _roots_service.root_kind(root) == kind
-            }
+            origins = {}
+            for root in self._roots:
+                root_kind = _roots_service.root_kind(root)
+                for kind, name, _ in self._last_py_files:
+                    if kind == root_kind:
+                        origins[f"plugin:{name}"] = root
             self._root_tracker = {
                 n: origins[p.source] for n, p in self._registry.snapshot().items() if p.source in origins
             }
@@ -691,10 +689,12 @@ class ProviderWatcher:
         # 2) 回落：在 tracker 记录的所有根里取 rank 最高者（不是首个）
         best_root: Optional[Path] = None
         best_rank = -1
+        seen: set[Path] = set()
         for name in self._plugin_provider_names(plugin_name):
             r = self._root_tracker.get(name)
-            if r is None:
+            if r is None or r in seen:
                 continue
+            seen.add(r)
             rank = _roots_service.ROOT_KIND_PRIORITY.get(_roots_service.root_kind(r), 0)
             if rank > best_rank:
                 best_rank = rank

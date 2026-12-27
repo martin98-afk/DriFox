@@ -784,11 +784,11 @@ class HistoryPage(WebUIPage):
         for record in records:
             project = str(record.get("project") or "默认项目")
             run_id = str(record.get("team_run_id") or "")
+            row_sid = str(record.get("session_id") or "")
             members = []
-            member_states = []
             sids = []
-            selected = str(record.get("session_id") or "") == current_id
-            for member in record.get("members") or []:
+            selected = row_sid == current_id
+            for member in record.get("members") or ():
                 sid = str(member.get("session_id") or "")
                 name = str(member.get("agent_name") or member.get("title") or "团队成员")
                 key = sid or "team-member:" + ":".join((run_id, str(member.get("window_id") or ""), name))
@@ -796,7 +796,6 @@ class HistoryPage(WebUIPage):
                 entry["team_run_id"] = run_id
                 self._member_lookup[key] = entry
                 state = states.get(sid, "") if sid else ""
-                member_states.append(state)
                 sids.append(sid)
                 if sid:
                     row_index[sid] = len(rows)
@@ -811,10 +810,9 @@ class HistoryPage(WebUIPage):
                     }
                 )
                 selected = selected or bool(sid and sid == current_id)
-            row_state = states.get(str(record.get("session_id") or ""), "")
+            row_state = states.get(row_sid, "")
             if run_id:
-                row_state = self._dominant_state(member_states) or row_state
-            row_sid = str(record.get("session_id") or "")
+                row_state = self._dominant_state(member["state"] for member in members) or row_state
             if directory := record.get("worktree_path"):
                 self._preview_dirs[f"{run_id}:{project}" if run_id else row_sid] = str(directory)
             if row_sid:
@@ -848,15 +846,15 @@ class HistoryPage(WebUIPage):
         _apply_unread_transitions(self, states, current_id=current_id)
         unread = self.__dict__.get("_unread") or set()
         self._cached_unread = set(unread)
-        for index, row in enumerate(rows):
-            row_unread_flag = bool(row_sids[index] and row_sids[index] in unread)
-            for m_index, member in enumerate(row["members"]):
-                sids = member_sids[index]
-                msid = sids[m_index] if m_index < len(sids) else ""
-                m_unread = bool(msid and msid in unread)
-                member["unread"] = m_unread
-                row_unread_flag = row_unread_flag or m_unread
-            row["unread"] = row_unread_flag
+        # 构造时行和成员均已标为已读，只有存在未读会话才需要第二遍归并。
+        if unread:
+            for index, row in enumerate(rows):
+                sid = row_sids[index]
+                row_unread = bool(sid and sid in unread)
+                for member, key in zip(row["members"], member_sids[index]):
+                    member["unread"] = bool(key and key in unread)
+                    row_unread |= member["unread"]
+                row["unread"] = row_unread
         self._rows_cache = (rows, row_sids, member_sids, times)
         self._rows_cache_key = cache_key
         self._rows_cache_records = list(records)
@@ -907,7 +905,8 @@ class HistoryPage(WebUIPage):
             title = str(record.get("title") or "已归档会话")
             preview = ""
             last_time = str(record.get("last_time") or "")
-            if path:
+            # .jsonl.zst 的标题已由历史服务从压缩头读取，不能再按旧版纯文本 JSON 整包读取。
+            if path and not path.endswith(".jsonl.zst"):
                 meta = self._archive_meta(path)
                 if meta:
                     title = str(meta.get("title") or title)

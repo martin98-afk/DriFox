@@ -31,6 +31,18 @@ _UNSET = object()
 _CACHE_MAX = 512
 
 
+def _capability_signature(raw: object) -> tuple[str, ...] | str:
+    """只快照不可变的字符串。异常声明保留原来的内容比较，不持有可变元素。"""
+    if type(raw) is list:
+        snapshot = tuple(raw)
+        for cid in snapshot:
+            if type(cid) is not str:
+                break
+        else:
+            return snapshot
+    return repr(raw)
+
+
 class _TrialState(local):
     def __init__(self) -> None:
         self.scopes: dict[tuple[str, str], PluginScope] = {}
@@ -842,19 +854,17 @@ class CapabilityRegistry:
         raw = manifest.get("capabilities")
         if "capabilities" in manifest and not isinstance(raw, list):
             raw = []
-        # S1：签名去掉 mtime（原实现每次取用一次 os.stat(path)，实测占取用开销
-        # 约 69%）。声明的唯一数据源是 PluginManager 内存里的 manifest dict：
-        # 内容变更必改 repr(raw)，磁盘 mtime 在此冗余；变更感知由 S7 在热重载/
-        # 启停/rescan 的 diff 点调 invalidate_declared() 主动失效（见
-        # plugin_host_service.reload_plugin_subsystems 与 plugin_manager）。
-        # 缓存签名仍含声明内容：插件路径可能为空（测试替身 / 无固定目录来源），
-        # 只靠 (path,) 会永久命中过期结果。
-        signature = (str(path), repr(raw), manifest.get("api_version"))
+        # 每次建池仍按内存清单内容核实，原地修改立即生效。正常声明无需反复格式化整份列表。
+        # 热重载、启停和重扫另由 invalidate_declared 主动失效，不依赖磁盘时间戳。
+        content = _capability_signature(raw)
+        signature = (str(path), content, manifest.get("api_version"))
         if cached is not None and cached[0] == signature:
             return cached[1]
 
         if isinstance(raw, list):
-            resolved: Optional[FrozenSet[str]] = catalog.expand([str(x) for x in raw])
+            # 与签名使用同一份快照，避免在缓存未命中时重复遍历并拷贝原始声明。
+            items = content if isinstance(content, tuple) else [str(x) for x in raw]
+            resolved: Optional[FrozenSet[str]] = catalog.expand(items)
         elif int(manifest.get("api_version") or 1) >= 2:
             resolved = frozenset()
             logger.warning(f"[CapabilityAudit] plugin={plugin} api_version>=2 但未写 capabilities，按空清单处理")

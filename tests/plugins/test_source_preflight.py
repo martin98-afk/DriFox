@@ -4,8 +4,9 @@ import ast
 import gc
 import os
 import sys
+import traceback
 import types
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 
 import pytest
 
@@ -200,13 +201,68 @@ def test_replacement_during_read_rejects_mixed_revision(tmp_path, monkeypatch):
     assert reads == 2
 
 
+def test_process_preflight_stays_out_of_watchdog_frames(tmp_path, monkeypatch):
+    """与看门狗同时抓栈时，宿主只能看到预处理请求，不能持有编译器的 Python 帧。"""
+    from concurrent import interpreters
+
+    if sys.platform != "win32":
+        monkeypatch.setattr(tool_preflight, "_USE_PROCESS", True)
+    monkeypatch.setattr(interpreters, "create", lambda: pytest.fail("预处理不应创建子解释器"))
+    path = tmp_path / "panel.py"
+    source = b"def value(): return 1\n" + b"# test\n" * 8000
+
+    def prepare():
+        try:
+            plan = source_preflight.analyze(path, "plugins.sample.panel", b"", source.replace(b"1", b"2"), source)
+            process = tool_preflight._compiler.instance.process
+            assert process.pid != os.getpid() and process.is_alive()
+            assert len(plan.edits) == 1
+            return process
+        finally:
+            tool_preflight.close_compiler()
+
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(prepare)
+        while not future.done():
+            for frame in sys._current_frames().values():
+                assert all(f.f_code.co_name != "_analyze_in_worker" for f, _ in traceback.walk_stack(frame))
+            wait([future], timeout=0.01)
+        assert not future.result().is_alive()
+
+
+def test_compiler_exit_falls_back_to_latest_source(tmp_path, monkeypatch):
+    """后台编译进程意外退出时，同一次保存就能得到本地分析结果，后续保存仍可处理。"""
+    monkeypatch.setattr(tool_preflight, "_USE_PROCESS", True)
+    path = tmp_path / "panel.py"
+    source = b"def value(): return 1\n" + b"# test\n" * 8000
+
+    def prepare(version):
+        edited = source.replace(b"1", version)
+        plan = source_preflight.analyze(path, "plugins.sample.panel", b"", edited, source)
+        assert plan.source == edited
+        assert plan.edits[0].after.body[0].value.value == int(version)
+        return tool_preflight._compiler.instance
+
+    with ThreadPoolExecutor(1) as pool:
+        try:
+            compiler = pool.submit(prepare, b"2").result(timeout=10)
+            compiler.process.terminate()
+            compiler.process.join(3)
+            assert not compiler.process.is_alive()
+            assert pool.submit(prepare, b"3").result(timeout=10) is None
+            assert compiler.pipe.closed
+            assert pool.submit(prepare, b"4").result(timeout=10) is None
+        finally:
+            pool.submit(tool_preflight.close_compiler).result(timeout=5)
+
+
 def test_packaged_analyzer_spawns_without_executing_module(tmp_path):
     import marshal
     from pathlib import Path
 
     marker = tmp_path / "ran"
     old = f"open({str(marker)!r}, 'x').close()\ndef read(): return 1\n".encode()
-    compiler = tool_preflight._FrozenCompiler()
+    compiler = tool_preflight._ProcessCompiler()
     try:
         payload = compiler.call(
             source_preflight._analyze_in_worker,
@@ -229,7 +285,7 @@ def test_packaged_compiler_warmup_and_idle_release(monkeypatch):
 
     events = []
     compiler = SimpleNamespace(close=lambda: events.append("closed"))
-    monkeypatch.setattr(tool_preflight, "_FrozenCompiler", lambda: events.append("created") or compiler)
+    monkeypatch.setattr(tool_preflight, "_ProcessCompiler", lambda: events.append("created") or compiler)
     monkeypatch.setattr(sys, "frozen", True, raising=False)
 
     def simulate():

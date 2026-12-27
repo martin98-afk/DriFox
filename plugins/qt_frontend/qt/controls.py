@@ -36,7 +36,7 @@ from PyQt5.QtWidgets import (
 
 from .config import isDarkTheme, qconfig
 from .icon import ThemeIcon, as_icon
-from .selection import CheckBox as CheckBox, RadioButton as RadioButton
+from .selection import CheckBox as CheckBox, IndicatorHover, RadioButton as RadioButton
 
 if TYPE_CHECKING:
     from ..utils.motion import HoverMotion
@@ -121,7 +121,7 @@ def _button_ink(bg, hover, preferred):
 class _ButtonStyle(_Styled):
     primary = False
     transparent = False
-    _paint_hover = False
+    _tint_motion: "HoverMotion | None" = None
 
     def _style(self, c):
         from ..utils.design_tokens import ControlMetrics
@@ -130,23 +130,66 @@ class _ButtonStyle(_Styled):
         base = "transparent" if self.transparent else ("rgba(255,255,255,0.07)" if dark else "rgba(255,255,255,0.82)")
         border = "transparent" if self.transparent else c.BORDER
         bg = c.TEXT_ACCENT if self.primary else base
-        hover = c.SEND_BTN_END if self.primary else c.HOVER_BG
-        if self._paint_hover:
-            hover = "transparent"
-        fg = hover_fg = c.TEXT_PRIMARY
+        pressed = c.SEND_BTN_END if self.primary else c.SELECTED_BG
+        fg = pressed_fg = c.TEXT_PRIMARY
         if self.primary:
-            fg, hover_fg = _button_ink(bg, hover, c.BUTTON_TEXT_ON_ACCENT)
+            fg, pressed_fg = _button_ink(bg, pressed, c.BUTTON_TEXT_ON_ACCENT)
         pad = "3px" if isinstance(self, QToolButton) else "5px 13px"
         return f"""
         QAbstractButton {{background:{bg}; color:{fg}; border:1px solid {border};
                          border-radius:{ControlMetrics.RADIUS}px; padding:{pad};}}
-        QAbstractButton:hover {{background:{hover};color:{hover_fg};}}
-        QAbstractButton:pressed,QAbstractButton:checked {{background:{c.SELECTED_BG};color:{c.TEXT_PRIMARY};}}
+        QAbstractButton:checked {{background:{c.SELECTED_BG};color:{c.TEXT_PRIMARY};}}
+        QAbstractButton:pressed {{background:{pressed};color:{pressed_fg};}}
         QAbstractButton:focus {{border-color:{c.BORDER_ACCENT};}}
         QAbstractButton:disabled {{color:{c.TEXT_MUTED};}}"""
 
     def setIcon(self, icon):
         super().setIcon(as_icon(icon))
+
+    def enterEvent(self, a0):
+        # 只为真正经过的默认按钮创建动效。插件自定义样式仍由 Qt 处理。
+        if self._tint_motion is None and self.isEnabled() and self.styleSheet() == self._default_sheet:
+            from ..utils.motion import HoverMotion
+
+            self._tint_motion = HoverMotion(self)
+            self._tint_motion.set_hovered(True)
+        super().enterEvent(a0)
+
+    def paintEvent(self, a0):
+        progress = self._tint_motion.progress if self._tint_motion is not None else 0
+        if self.transparent and progress:
+            self._paint_tint(progress)
+        super().paintEvent(a0)
+        if not self.transparent and (progress or (self.primary and self.hasFocus())):
+            self._paint_tint(progress)
+
+    def _paint_tint(self, progress):
+        if not self.isEnabled() or self.isDown() or self.isChecked() or self.styleSheet() != self._default_sheet:
+            return
+        from ..utils.design_tokens import Colors, ControlMetrics, qcolor_from_token
+
+        # 透明按钮先画底色。实心按钮只在原生绘制后补一层细边，不改文字和图标的对比度。
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        rect = QRectF(self.rect())
+        radius = min(ControlMetrics.RADIUS, rect.height() / 2, rect.width() / 2)
+        if self.transparent:
+            painter.setOpacity(progress)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(qcolor_from_token(Colors.HOVER_BG))
+            painter.drawRoundedRect(rect, radius, radius)
+        else:
+            if self.primary:
+                color = self.palette().buttonText().color()
+                color.setAlpha(190 if self.hasFocus() else round(104 * progress))
+                inset = 2.5
+            else:
+                color = qcolor_from_token(Colors.BORDER_ACCENT)
+                color.setAlpha(round(160 * progress))
+                inset = 0.5
+            painter.setPen(QPen(color, 1))
+            radius = max(0, radius - inset)
+            painter.drawRoundedRect(rect.adjusted(inset, inset, -inset, -inset), radius, radius)
 
 
 class PushButton(_ButtonStyle, QPushButton):
@@ -159,44 +202,8 @@ class PushButton(_ButtonStyle, QPushButton):
         self._init_style()
 
 
-def _start_hover(button: "TransparentPushButton | TransparentToolButton"):
-    # 设置、历史和侧栏会批量创建按钮，只有指针实际经过才安装动效。
-    if button._tint_motion is None and button.isEnabled() and button.styleSheet() == button._default_sheet:
-        from ..utils.motion import HoverMotion
-
-        button._tint_motion = HoverMotion(button)
-        button._tint_motion.set_hovered(True)
-
-
-def _paint_hover_tint(button: "TransparentPushButton | TransparentToolButton"):
-    """只在透明按钮内淡入底色，保留原生按下、选中和键盘反馈。"""
-    progress = button._tint_motion.progress if button._tint_motion is not None else 0
-    if progress and button.isEnabled() and not button.isDown() and not button.isChecked():
-        if button.styleSheet() == button._default_sheet:
-            from ..utils.design_tokens import Colors, ControlMetrics, qcolor_from_token
-
-            painter = QPainter(button)
-            painter.setRenderHint(QPainter.Antialiasing)
-            painter.setOpacity(progress)
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(qcolor_from_token(Colors.HOVER_BG))
-            radius = min(ControlMetrics.RADIUS, button.height() / 2, button.width() / 2)
-            painter.drawRoundedRect(QRectF(button.rect()), radius, radius)
-            painter.end()
-
-
 class TransparentPushButton(PushButton):
     transparent = True
-    _paint_hover = True
-    _tint_motion: "HoverMotion | None" = None
-
-    def enterEvent(self, a0):
-        _start_hover(self)
-        super().enterEvent(a0)
-
-    def paintEvent(self, a0):
-        _paint_hover_tint(self)
-        super().paintEvent(a0)
 
 
 class PrimaryPushButton(PushButton):
@@ -217,16 +224,6 @@ class ToolButton(_ButtonStyle, QToolButton):
 
 class TransparentToolButton(ToolButton):
     transparent = True
-    _paint_hover = True
-    _tint_motion: "HoverMotion | None" = None
-
-    def enterEvent(self, a0):
-        _start_hover(self)
-        super().enterEvent(a0)
-
-    def paintEvent(self, a0):
-        _paint_hover_tint(self)
-        super().paintEvent(a0)
 
 
 class PrimaryToolButton(ToolButton):
@@ -668,6 +665,7 @@ class SwitchButton(QAbstractButton):
         self.label.setAttribute(Qt.WA_TransparentForMouseEvents)
         self._position = 0.0
         self._slide = None
+        self._hover_motion = None
         self.toggled.connect(self._sync_state)
         self.toggled.connect(self.checkedChanged)
         self._updateText()
@@ -694,13 +692,21 @@ class SwitchButton(QAbstractButton):
             self._slide,
             self._position,
             target,
-            duration=Animations.HOVER_MS,
+            duration=round(Animations.HOVER_MS * abs(target - self._position)),
             curve=Animations.EASE_HOVER,
             epsilon=1 / 255,
         ):
             self._set_position(target)
 
+    def enterEvent(self, a0):
+        if self._hover_motion is None and self.isEnabled():
+            self._hover_motion = IndicatorHover(self)
+            self._hover_motion.set_hovered(True)
+        super().enterEvent(a0)
+
     def _set_position(self, value):
+        if value == self._position:
+            return
         self._position = value
         self.update(0, 0, 44, self.height())
 
@@ -721,26 +727,32 @@ class SwitchButton(QAbstractButton):
         self.label.adjustSize()
         self.label.move(50, max(0, (self.height() - self.label.height()) // 2))
         self.label.setVisible(bool(text))
-        self.updateGeometry()
         self.update()
 
     def setOnText(self, text):
         self._on = text
         self._updateText()
+        self.updateGeometry()
 
     def setOffText(self, text):
         self._off = text
         self._updateText()
+        self.updateGeometry()
 
     def sizeHint(self):
-        return QSize(44 if self.label.isHidden() else 52 + self.label.sizeHint().width(), 24)
+        # 两态文字共用宽度，开关切换时不推动相邻表单项。
+        if not (self._on or self._off):
+            return QSize(44, 24)
+        metrics = self.label.fontMetrics()
+        width = max(metrics.horizontalAdvance(self._on), metrics.horizontalAdvance(self._off))
+        return QSize(52 + width, max(24, metrics.height()))
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.label.move(50, max(0, (self.height() - self.label.height()) // 2))
 
     def paintEvent(self, event):
-        from ..utils.design_tokens import Colors, ControlMetrics, qcolor_from_token
+        from ..utils.design_tokens import Colors, ControlMetrics, qcolor_from_token, readable_text_on
 
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
@@ -752,7 +764,10 @@ class SwitchButton(QAbstractButton):
         y = (self.height() - height) / 2
         track = QRectF(2, y, width, height)
         painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor(119, 127, 141, 116))
+        hover = self._hover_motion.progress if self._hover_motion is not None else 0.0
+        base = qcolor_from_token(Colors.TEXT_MUTED)
+        base.setAlpha(round(144 + 40 * hover))
+        painter.setBrush(base)
         painter.drawRoundedRect(track, height / 2, height / 2)
         if progress:
             accent = qcolor_from_token(Colors.TEXT_ACCENT)
@@ -760,13 +775,13 @@ class SwitchButton(QAbstractButton):
             painter.setBrush(accent)
             painter.drawRoundedRect(track, height / 2, height / 2)
         # 按下时向轨道中间延伸，滑块外侧保持原位，松开才随业务状态滑动。
-        stretch = 3 if self.isDown() else 0
+        stretch = 3 if self.isDown() else 1.5 * hover
         thumb = QRectF(5 + (width - height - stretch) * progress, y + 3, height - 6 + stretch, height - 6)
         radius = thumb.height() / 2
         painter.setBrush(Qt.white)
         painter.drawRoundedRect(thumb, radius, radius)
         if progress:
-            ink = QColor('#1b1c20') if accent.lightness() > 175 else QColor(Qt.white)
+            ink = qcolor_from_token(readable_text_on(Colors.TEXT_ACCENT, Colors.BUTTON_TEXT_ON_ACCENT))
             ink.setAlphaF(progress)
             painter.setBrush(ink)
             painter.drawRoundedRect(thumb, radius, radius)

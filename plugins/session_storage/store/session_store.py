@@ -920,6 +920,30 @@ class SessionStore:
             return self._session_repo.get_full_messages(session_id)
         return []
 
+    def get_usage_messages(self, session_id: str) -> list[dict] | None:
+        """只读取消息正文。统计无需解压推理、参数、差异或最近几轮的扩展字段。"""
+        from . import message_log
+
+        db = self._db
+        if not db or not self._session_repo:
+            return None
+        with db._read_lock:
+            conn = db._conn
+            if conn is None:
+                return None
+            # 日志标识是短字符串。旧库的整份压缩正文交给原有读取路径，避免取两份大 BLOB。
+            row = conn.execute(
+                "SELECT CASE WHEN length(messages) <= 64 THEN messages END FROM sessions WHERE session_id=?",
+                (session_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            if head := message_log.revision(row[0]):
+                return message_log.read_usage_messages(conn, session_id, head)
+        # 旧库沿用完整读取和图片迁移。读取失败和已删除由调用方核对。
+        session = self._session_repo.get_full_session(session_id)
+        return session.get("messages") if session is not None else None
+
     def session_change_token(self) -> tuple | None:
         """同连接只跟踪 sessions 行变更，其他连接的提交由 SQLite 检测。"""
         if not self._db:

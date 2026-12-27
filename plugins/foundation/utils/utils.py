@@ -17,6 +17,7 @@ import socket
 import sys
 import time
 import weakref
+from functools import lru_cache
 from pathlib import Path
 
 import orjson as json
@@ -157,7 +158,6 @@ def get_local_skills(project_dir: str | None = None) -> list:
 
     results = []
     seen = set()
-    seen_qualified = set()
 
     # ---- Phase 1: PluginManager 路径（带插件上下文） ----
     try:
@@ -169,17 +169,9 @@ def get_local_skills(project_dir: str | None = None) -> list:
                 plugin_name = item["plugin_name"]
                 is_system = item["is_system"]
 
-                if not skills_base.exists():
-                    continue
-                for skill_dir in skills_base.iterdir():
-                    if not skill_dir.is_dir():
-                        continue
-                    if skill_dir.name.startswith("_") or skill_dir.name.startswith("."):
-                        continue
-                    entry = _parse_skill_dir(skill_dir, plugin_name, is_system)
-                    if entry and entry["name"] not in seen:
+                for entry in _directory_skills(skills_base, plugin_name, is_system):
+                    if entry["name"] not in seen:
                         seen.add(entry["name"])
-                        seen_qualified.add(entry["qualified_name"])
                         results.append(entry)
     except (ImportError, Exception):
         pass
@@ -209,7 +201,6 @@ def get_local_skills(project_dir: str | None = None) -> list:
                         continue
                     seen.add(c_item["name"])
                     c_qualified = c_item.get("qualified_name") or c_item["name"]
-                    seen_qualified.add(c_qualified)
                     results.append({
                         "name": c_item["name"],
                         "qualified_name": c_qualified,
@@ -232,17 +223,9 @@ def get_local_skills(project_dir: str | None = None) -> list:
     ]
 
     for skills_base in fallback_dirs:
-        if not skills_base.exists():
-            continue
-        for skill_dir in skills_base.iterdir():
-            if not skill_dir.is_dir():
-                continue
-            if skill_dir.name.startswith("_") or skill_dir.name.startswith("."):
-                continue
-            entry = _parse_skill_dir(skill_dir, plugin_name=None, is_system=True)
-            if entry and entry["name"] not in seen:
+        for entry in _directory_skills(skills_base, None, True):
+            if entry["name"] not in seen:
                 seen.add(entry["name"])
-                seen_qualified.add(entry["qualified_name"])
                 results.append(entry)
 
     # 写入缓存后再返回
@@ -326,22 +309,21 @@ def _compute_skills_cache_key(project_dir: str | None = None) -> tuple:
             continue
         try:
             for skill_dir in skills_base.iterdir():
-                if not skill_dir.is_dir():
+                if not skill_dir.info.is_dir():
                     continue
                 if skill_dir.name.startswith("_") or skill_dir.name.startswith("."):
                     continue
                 for fname in ("SKILL.md", "skill.md"):
                     f = skill_dir / fname
-                    if f.exists():
-                        try:
-                            st = f.stat()
-                            file_count += 1
-                            if st.st_mtime > max_mtime:
-                                max_mtime = st.st_mtime
-                            total_size += st.st_size
-                        except OSError:
-                            pass
-                        break
+                    try:
+                        st = f.stat()
+                    except OSError:
+                        continue
+                    file_count += 1
+                    if st.st_mtime > max_mtime:
+                        max_mtime = st.st_mtime
+                    total_size += st.st_size
+                    break
         except OSError:
             pass
 
@@ -377,19 +359,19 @@ def _scan_contrib_parts(project_dir: str | None) -> list[tuple]:
                 c_exists += 1
                 try:
                     for c_skill in c_base.iterdir():
-                        if not c_skill.is_dir():
+                        if not c_skill.info.is_dir():
                             continue
                         if c_skill.name.startswith(("_", ".")):
                             continue
                         for c_fname in ("SKILL.md", "skill.md"):
                             c_f = c_skill / c_fname
-                            if c_f.exists():
-                                c_files += 1
-                                try:
-                                    c_mtime = max(c_mtime, c_f.stat().st_mtime)
-                                except OSError:
-                                    pass
-                                break
+                            try:
+                                st = c_f.stat()
+                            except OSError:
+                                continue
+                            c_files += 1
+                            c_mtime = max(c_mtime, st.st_mtime)
+                            break
                 except OSError:
                     pass
             contrib_parts.append((c_plugin, c_name, c_exists, c_files, c_mtime))
@@ -407,14 +389,41 @@ def invalidate_skills_cache() -> None:
     _contrib_key_cache = None
 
 
-def _parse_skill_dir(skill_dir: Path, plugin_name: str | None = None,
-                     is_system: bool = True) -> dict | None:
+def _directory_skills(base: Path, plugin_name: str | None, is_system: bool):
+    """目录枚举已给出子项的实际名称。只解析一次共同父路径，链接单独跟随。"""
+    if not base.exists():
+        return
+    parent = base.resolve()
+    for folder in base.iterdir():
+        if folder.name.startswith(("_", ".")) or not folder.info.is_dir():
+            continue
+        entry = _parse_skill_dir(folder, plugin_name, is_system, parent=parent)
+        if entry is not None:
+            yield entry
+
+
+@lru_cache(maxsize=512)
+def _skill_fields(header: str, fallback: str) -> tuple:
+    """按实际头部复用 YAML 解析，不缓存正文、路径、插件归属和项目动态源。"""
+    import yaml
+
+    meta = yaml.safe_load(header)
+    if not isinstance(meta, dict):
+        return fallback, "", None
+    metadata = meta.get("metadata")
+    brief = metadata.get("short-description") if isinstance(metadata, dict) else None
+    return meta.get("name", fallback), meta.get("description", ""), brief if isinstance(brief, str) else None
+
+
+def _parse_skill_dir(
+    skill_dir: Path, plugin_name: str | None = None, is_system: bool = True, *, parent: Path | None = None
+) -> dict | None:
     """解析技能目录，返回技能信息字典"""
     skill_file = skill_dir / "SKILL.md"
     if not skill_file.exists():
         skill_file = skill_dir / "skill.md"
-    if not skill_file.exists():
-        return None
+        if not skill_file.exists():
+            return None
 
     content = skill_file.read_text(encoding="utf-8")
     name = skill_dir.name
@@ -424,16 +433,16 @@ def _parse_skill_dir(skill_dir: Path, plugin_name: str | None = None,
     # 解析 frontmatter
     if content.startswith("---"):
         try:
-            import yaml  # [PERF] 延迟导入
+            end = content.find("---", 3)
+            header = content[3:end] if end >= 0 else content[3:]
+            # 超长头部和缺结束符的大文件不进入缓存，避免持有整份技能文档。
+            parse = _skill_fields if end >= 0 and len(header) <= 2048 else _skill_fields.__wrapped__
+            name, description, brief = parse(header, skill_dir.name)
+            if not isinstance(name, str) or not isinstance(description, str):
+                # 非标准 YAML 可能返回可变列表或字典，不能在不同项目之间共享。
+                from copy import deepcopy
 
-            frontmatter = content.split("---", 2)[1]
-            meta = yaml.safe_load(frontmatter)
-            if meta:
-                name = meta.get("name", skill_dir.name)
-                description = meta.get("description", "")
-                metadata = meta.get("metadata")
-                if isinstance(metadata, dict):
-                    brief = metadata.get("short-description")
+                name, description = deepcopy((name, description))
         except Exception:
             pass
 
@@ -443,6 +452,11 @@ def _parse_skill_dir(skill_dir: Path, plugin_name: str | None = None,
     else:
         qualified_name = name
 
+    if parent is None or skill_dir.info.is_symlink() or skill_dir.is_junction():
+        resolved = skill_dir.resolve()
+    else:
+        resolved = parent / skill_dir.name
+
     return {
         "name": name,
         "qualified_name": qualified_name,
@@ -450,7 +464,7 @@ def _parse_skill_dir(skill_dir: Path, plugin_name: str | None = None,
         **({"short_description": brief.strip()} if isinstance(brief, str) and brief.strip() else {}),
         "plugin_name": plugin_name,
         "is_system": is_system,
-        "path": str(skill_dir.resolve()),
+        "path": str(resolved),
     }
 
 

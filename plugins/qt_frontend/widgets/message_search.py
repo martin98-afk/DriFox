@@ -9,7 +9,7 @@ from bisect import bisect_right
 from dataclasses import dataclass
 from typing import Any, cast
 
-from PyQt5.QtCore import QEvent, QRectF, Qt, QTimer, QVariantAnimation, pyqtSignal
+from PyQt5.QtCore import QEvent, QRectF, Qt, QTimer, QVariantAnimation, pyqtBoundSignal, pyqtSignal
 from PyQt5.QtGui import QColor, QKeyEvent, QPainter, QTextCharFormat, QTextCursor, QTextDocument
 from PyQt5.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QLineEdit, QSizePolicy, QTextEdit
 
@@ -106,6 +106,28 @@ def collect_message_search_hits(batches: list, query: str):
     return hits.results()
 
 
+def _tail_match_start(text: str, query: str, first: int) -> tuple[int, int]:
+    """从末尾定位密集命中窗口，返回起始字符和跳过的匹配数。"""
+    if first <= 512:
+        return 0, 0
+    if _LITERAL_QUERY.fullmatch(query):
+        source, needle = text, query
+    elif text.isascii() and query.isascii():
+        source, needle = text.lower(), query.lower()
+    else:
+        return 0, 0
+    # 首字符在词内重复时可能有重叠匹配，例如 aaa 中的 aa，只能从左向右数。
+    if not needle or needle[0] in needle[1:]:
+        return 0, 0
+    remaining = source.count(needle) - first
+    if not 0 < remaining <= 512:
+        return 0, 0
+    start = len(source)
+    for _ in range(remaining):
+        start = source.rfind(needle, 0, start)
+    return start, first
+
+
 @dataclass(slots=True)
 class _UserMatchWindow:
     document: QTextDocument
@@ -127,8 +149,13 @@ class _UserMatchWindow:
         window = cls(document, document.revision(), query, max(0, index - 128), [], fmt)
         offset = last = 0
         wide = document.characterCount() - 1 != len(text)
-        matches = re.finditer(re.escape(query), text, re.IGNORECASE)
-        for i, match in enumerate(matches):
+        start, base = _tail_match_start(text, query, window.first)
+        if wide and start > len(text) // 2:
+            # 从文档尾反推 UTF-16 偏移，避免把前面几十万字符再次编码。
+            offset = document.characterCount() - 1 - len(text[start:].encode("utf-16-le")) // 2
+            last = start
+        matches = re.compile(re.escape(query), re.IGNORECASE).finditer(text, start)
+        for i, match in enumerate(matches, base):
             window.total = i + 1
             if i < window.first:
                 continue
@@ -280,6 +307,49 @@ class _SearchInput(LineEdit):
         return super()._style(c) + f"QLineEdit {{ padding: 4px 6px 3px; {font_size_css(13)} }}"
 
 
+class _SearchStepButton(ComposerButton):
+    """键盘和鼠标定位使用同一对方向按钮，反馈只在按钮内部绘制。"""
+
+    def __init__(self, parent, direction):
+        super().__init__(parent)
+        self._direction = direction
+        self._flash = None
+        self._level = 0.0
+
+    def _set_level(self, value):
+        self._level = value
+        self.update()
+
+    def confirm_step(self):
+        if not self.isVisible() or not self.isEnabled() or not Animations.motion_enabled():
+            return
+        if self._flash is None:
+            self._flash = QVariantAnimation(self)
+            self._flash.valueChanged.connect(self._set_level)
+        self._set_level(1.0)
+        if not retarget(self._flash, 1.0, 0.0, duration=Animations.HOVER_MS, curve=Animations.EASE_HOVER, epsilon=0.01):
+            self._set_level(0.0)
+
+    def hideEvent(self, a0):
+        if self._flash is not None:
+            self._flash.stop()
+        self._level = 0.0
+        super().hideEvent(a0)
+
+    def _draw_content(self, painter, hover):
+        if self._level and self.isEnabled():
+            ink = qcolor_from_token(Colors.TEXT_ACCENT)
+            ink.setAlpha(round(42 * self._level))
+            painter.setBrush(ink)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 7, 7)
+            painter.translate(0, 2 * self._level * self._direction)
+        # 上下箭头分别往对应方向移动。
+        if self._direction > 0 and not self.isDown() and Animations.motion_enabled():
+            painter.translate(0, 2 * hover)
+        super()._draw_content(painter, hover)
+
+
 class MessageSearchBar(QFrame):
     """聊天消息列表上方的浮动搜索条。"""
 
@@ -327,17 +397,29 @@ class MessageSearchBar(QFrame):
         self.result_label = _MatchCount(self)
         layout.addWidget(self.result_label)
 
-        def button(name, hint, action):
-            control = ComposerButton(self)
-            control.setToolTip(hint)
+        pair = QFrame(self)
+        pair.setObjectName("searchSteps")
+        steps = QHBoxLayout(pair)
+        steps.setContentsMargins(0, 0, 0, 0)
+        steps.setSpacing(0)
+        pair.setFixedSize(56, 28)
+        layout.addWidget(pair)
+
+        def step_button(name, keys, direction):
+            control = _SearchStepButton(pair, direction)
+            control.setToolTip(f"{name}（{keys}）")
             control.setAccessibleName(name)
-            control.clicked.connect(action)
-            layout.addWidget(control)
+            cast(pyqtBoundSignal, control.clicked).connect(lambda: self._navigate(direction))
+            steps.addWidget(control)
             return control
 
-        self.previous_button = button("上一个匹配", "上一个匹配（Shift+Enter）", lambda: self._navigate(-1))
-        self.next_button = button("下一个匹配", "下一个匹配（Enter）", lambda: self._navigate(1))
-        self.close_button = button("关闭搜索", "关闭搜索（Esc）", self._on_closed)
+        self.previous_button = step_button("上一个匹配", "↑ / Shift+Enter", -1)
+        self.next_button = step_button("下一个匹配", "↓ / Enter", 1)
+        self.close_button = ComposerButton(self)
+        self.close_button.setAccessibleName("关闭搜索")
+        self.close_button.setToolTip("关闭搜索（Esc）")
+        self.close_button.clicked.connect(self._on_closed)
+        layout.addWidget(self.close_button)
         self._set_navigation(False)
         self.refresh_theme()
         self.hide()
@@ -395,6 +477,10 @@ class MessageSearchBar(QFrame):
             self._work = None
 
     def _navigate(self, direction):
+        button = self.next_button if direction > 0 else self.previous_button
+        if not button.isEnabled():
+            return
+        button.confirm_step()
         self.direction = direction
         if self._search_debounce.isActive():
             # 同步查找可能在 queryChanged 返回前已经完成。与分批查找一样，由查找任务
@@ -433,6 +519,16 @@ class MessageSearchBar(QFrame):
             event = cast(QKeyEvent, a1)
             if event.key() == Qt.Key.Key_Escape:
                 self._on_closed()
+                return True
+            mods = event.modifiers()
+            if event.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down) and mods == Qt.KeyboardModifier.NoModifier:
+                self._navigate(1 if event.key() == Qt.Key.Key_Down else -1)
+                return True
+            if event.key() == Qt.Key.Key_F3 and mods in (
+                Qt.KeyboardModifier.NoModifier,
+                Qt.KeyboardModifier.ShiftModifier,
+            ):
+                self._navigate(-1 if mods == Qt.KeyboardModifier.ShiftModifier else 1)
                 return True
             if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and bool(
                 event.modifiers() & Qt.KeyboardModifier.ShiftModifier
@@ -501,6 +597,7 @@ class MessageSearchBar(QFrame):
         self.setStyleSheet(
             f"QFrame#messageSearchBar {{ background: {Colors.CARD_BG.format(alpha=245)}; "
             f"border: 1px solid {Colors.BORDER}; border-radius: 9px; }}"
+            f"QFrame#searchSteps {{ background: {Colors.HOVER_BG}; border-radius: 9px; }}"
             f"QLabel {{ color: {Colors.TEXT_SECONDARY}; background: transparent; {font_size_css(12)} }}"
         )
 
@@ -548,16 +645,22 @@ _SEARCH_JS = r"""((q, index, toolId) => {
             cache.plain.textContent = text;
         }
     }
-    for (const el of root.querySelectorAll('[data-dfx-find-whole]')) {
-        el.removeAttribute('data-dfx-find-whole');
-        el.removeAttribute('data-dfx-find-active');
+    // 大部分卡片没有命中，不为首次查询或反复清空遍历整个 DOM。
+    // 标记随正文变化仍可能保留，因此清理标志与会失效的定位窗口分开。
+    if (root._dfxFindDirty) {
+        const parents = new Set();
+        for (const mark of root.querySelectorAll('mark.dfx-find-hit,[data-dfx-find-whole]')) {
+            if (mark.hasAttribute('data-dfx-find-whole')) {
+                mark.removeAttribute('data-dfx-find-whole');
+                mark.removeAttribute('data-dfx-find-active');
+            } else {
+                parents.add(mark.parentNode);
+                mark.replaceWith(...mark.childNodes);
+            }
+        }
+        parents.forEach(parent => parent.normalize());
+        root._dfxFindDirty = false;
     }
-    const parents = new Set();
-    for (const mark of root.querySelectorAll('mark.dfx-find-hit')) {
-        parents.add(mark.parentNode);
-        mark.replaceWith(...mark.childNodes);
-    }
-    parents.forEach(parent => parent.normalize());
     if (!q) return null;
 
     function reveal(element) {
@@ -606,21 +709,22 @@ _SEARCH_JS = r"""((q, index, toolId) => {
     // 批量找出结构节点，长代码段里不为每个着色 span 重复解析选择器。
     const skip = new Set(root.querySelectorAll(
         'script,style,button,textarea,input,summary,.tool-block__header,.args-key,[aria-hidden="true"]'));
-    const blocks = new Set(root.querySelectorAll('p,div,li,td,th,pre,h1,h2,h3,h4,h5,h6,blockquote'));
+    // 只有走到的节点才需要判定块边界。查找靠前的结果时可以直接跳过文档尾部。
+    const blocks = new Set(['P','DIV','LI','TD','TH','PRE','H1','H2','H3','H4','H5','H6','BLOCKQUOTE']);
     const tools = new Map(Array.from(root.querySelectorAll('.tool-block'), el => [el, !!el.querySelector('.result-row')]));
     const results = new Set(root.querySelectorAll('.result-row'));
-    const args = new Set(root.querySelectorAll('.result-row .args-value'));
+    const args = results.size ? new Set(root.querySelectorAll('.result-row .args-value')) : null;
     // 非工具正文仅需当前高亮窗口。每倍增一段才检查一次，稀疏文本不会反复扫描前缀。
     // 匹配是转义后的字面量，已完整命中的前缀不受后续文本影响。
     let checkpoint = tools.size ? Infinity : 512;
     const required = Math.max(0, index - 128) + 256;
     walk: while ((node = walker.nextNode())) {
         const parent = node.parentElement;
-        if (!parent || (args.has(parent) && parent.querySelector('details'))) continue;
+        if (!parent || (args?.has(parent) && parent.querySelector('details'))) continue;
         let tool = null, block = null, result = false;
         for (let el = parent; el; el = el.parentElement) {
             if (skip.has(el)) continue walk;
-            if (!block && blocks.has(el)) block = el;
+            if (!block && blocks.has(el.tagName) && el !== root) block = el;
             if (!tool && tools.has(el)) tool = el;
             if (results.has(el)) result = true;
         }
@@ -684,6 +788,7 @@ _SEARCH_JS = r"""((q, index, toolId) => {
                 match = re.exec(text);
                 continue;
             }
+            if (!painted) root._dfxFindDirty = true;
             painted++;
             const parent = node.parentElement;
             const whole = dense && match.index === start && re.lastIndex === end && inline.has(parent.tagName)

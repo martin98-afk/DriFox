@@ -30,10 +30,13 @@ _MAX_TOOL_SHARE = 0.10
 _OUTPUT_RESERVE = 4_096
 
 
-_DIAGNOSTIC = re.compile(
-    r"(?im)^[ \t]*(?:(?:\[[^\]\r\n]*\]|[\d:.T+-]+)[ \t]+)*"
+# 前缀与关键词都不以空白开头，连续空白无需逐字符回溯。
+_ERROR_LINE = (
+    r"[ \t]*+(?:(?:\[[^\]\r\n]*\]|[\d:.T+-]+)[ \t]++)*+"
     r"(?:error\b|failed\b|fatal\b|panic\b|traceback\b|exception\b|错误|失败|异常)[^\r\n]*"
 )
+_DIAGNOSTIC = re.compile(r"^(" + _ERROR_LINE + ")", re.I | re.M)
+_AFTER_NEWLINE = re.compile(r"\n(" + _ERROR_LINE + ")", re.I)
 
 
 def _diagnostics(text: str, budget: int, head: int, tail: int) -> str:
@@ -43,14 +46,16 @@ def _diagnostics(text: str, budget: int, head: int, tail: int) -> str:
     rows = []
     pos = 0
     line = 1
-    for hit in _DIAGNOSTIC.finditer(text, head):
-        if hit.start() >= tail:
-            break
-        if hit.end() > tail or hit.end() - hit.start() > budget:
+    # 有保留前缀时，每个候选行前必有换行。用字面量定位，跳过行内字符。
+    # 多读一个字符，以排除在 tail 处被截断的诊断行。
+    pattern = _AFTER_NEWLINE if head else _DIAGNOSTIC
+    for hit in pattern.finditer(text, max(0, head - 1), tail + 1):
+        start, end = hit.span(1)
+        if end > tail or end - start > budget:
             continue
-        line += text.count("\n", pos, hit.start())
-        pos = hit.start()
-        row = f"\n{line} │ {hit.group().strip()}"
+        line += text.count("\n", pos, start)
+        pos = start
+        row = f"\n{line} │ {hit[1].strip()}"
         size = len(row.encode("utf-8"))
         if size <= budget:
             rows.append(row)
@@ -60,22 +65,30 @@ def _diagnostics(text: str, budget: int, head: int, tail: int) -> str:
     return "".join(rows) + "\n" if rows else ""
 
 
+def _byte_edges(data: str | bytes, half: int) -> tuple[str, str]:
+    if isinstance(data, str):
+        return data[:half], data[-half:] if half else ""
+    return data[:half].decode("utf-8", "ignore"), data[-half:].decode("utf-8", "ignore") if half else ""
+
+
 def truncate_middle(text: str, tokens: int, path: str = "", diagnostic_percent: int = 25) -> str:
     """错误行从原本的首尾预算扣除，原文仍由路径回读。"""
-    limit = tokens * 4
     if len(text) <= tokens:
         return text
-    data = text.encode("utf-8")
+    data = text if text.isascii() else text.encode("utf-8")
+    return _truncate_bytes(text, data, tokens, path, diagnostic_percent)
+
+
+def _truncate_bytes(text: str, data: str | bytes, tokens: int, path: str, diagnostic_percent: int) -> str:
+    """ASCII 原文可按字节切片。多字节内容复用计量时的 UTF-8 字节串。"""
+    limit = tokens * 4
     if len(data) <= limit:
         return text
-    half = limit // 2
-    head = data[:half].decode("utf-8", "ignore")
-    tail = data[-half:].decode("utf-8", "ignore") if half else ""
+    head, tail = _byte_edges(data, limit // 2)
     diagnostics = _diagnostics(text, limit * diagnostic_percent // 100, len(head), len(text) - len(tail))
     if diagnostics:
         half = max(0, (limit - len(diagnostics.encode("utf-8"))) // 2)
-        head = data[:half].decode("utf-8", "ignore")
-        tail = data[-half:].decode("utf-8", "ignore") if half else ""
+        head, tail = _byte_edges(data, half)
     removed = (len(data) - limit + 3) // 4
     marker = f"…{removed} tokens truncated…"
     if path:
@@ -99,8 +112,9 @@ def _truncate_content(content, tokens: int, diagnostic_percent: int):
         if tokens <= 0:
             omitted += 1
             continue
-        result.append({**part, "text": truncate_middle(text, tokens, diagnostic_percent=diagnostic_percent)})
-        tokens -= (len(text.encode("utf-8")) + 3) // 4
+        data = text if text.isascii() else text.encode("utf-8")
+        result.append({**part, "text": _truncate_bytes(text, data, tokens, "", diagnostic_percent)})
+        tokens -= (len(data) + 3) // 4
     if omitted:
         result.append({"type": "text", "text": f"[omitted {omitted} text items ...]"})
     return result
@@ -163,10 +177,11 @@ class CodexToolOutputTier:
                 result.append(msg)
                 continue
             if isinstance(content, str):
+                # 落盘也需要编码原文，不让整份字节副本跨越文件写入。
                 if (
                     "<persisted-output>" in content
                     or len(content) <= tokens
-                    or len(content.encode("utf-8")) <= tokens * 4
+                    or (len(content) if content.isascii() else len(content.encode("utf-8"))) <= tokens * 4
                 ):
                     result.append(msg)
                     continue

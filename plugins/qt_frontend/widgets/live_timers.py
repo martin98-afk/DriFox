@@ -47,21 +47,41 @@ def _configure(widget, timer, call, change, field, undo):
     raise MigrationError(change, "unsupported_resource_setup", field)
 
 
-def migrate_timers(widget, changes, undo):
+def _timer_plan(before, after):
+    """提取可能的资源声明与配置语句。构造器绑定和字段冲突留到每个实例上检查。"""
+    old = {_field(n) for n in ast.walk(before) if isinstance(n, ast.Attribute)} if before else set()
+    statements = []
+    for stmt in after.body:
+        if any(isinstance(n, ast.Return) for n in ast.walk(stmt)):
+            break
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            field = _field(stmt.targets[0])
+            call = stmt.value
+            if field and field not in old and isinstance(call, ast.Call) and isinstance(call.func, ast.Name):
+                statements.append((field, call))
+        elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            fn = stmt.value.func
+            if not isinstance(fn, ast.Attribute):
+                continue
+            target = fn.value.value if fn.attr == "connect" and isinstance(fn.value, ast.Attribute) else fn.value
+            if field := _field(target):
+                statements.append((field, stmt.value))
+    return _writes(after), statements
+
+
+def migrate_timers(widget, changes, undo, plans=None):
+    if plans is None:
+        plans = {}
     for change in changes:
         if change.name != "__init__" or not isinstance(change.after, ast.FunctionDef):
             continue
-        old = {_field(n) for n in ast.walk(change.before) if isinstance(n, ast.Attribute)} if change.before else set()
-        writes = _writes(change.after)
+        key = (change.before, change.after)
+        if key not in plans:
+            plans[key] = _timer_plan(*key)
+        writes, statements = plans[key]
         timers = {}
-        for stmt in change.after.body:
-            if any(isinstance(n, ast.Return) for n in ast.walk(stmt)):
-                break
-            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
-                field = _field(stmt.targets[0])
-                call = stmt.value
-                if not field or field in old or not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name):
-                    continue
+        for field, call in statements:
+            if isinstance(call.func, ast.Name):
                 factory = vars(change.module).get(call.func.id)
                 if factory is not QElapsedTimer and factory is not QTimer:
                     continue
@@ -78,10 +98,5 @@ def migrate_timers(widget, changes, undo):
                 vars(widget)[field] = resource
                 undo.callback(vars(widget).pop, field, None)
                 count(undo, "fields_migrated")
-            elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
-                fn = stmt.value.func
-                if not isinstance(fn, ast.Attribute):
-                    continue
-                target = fn.value.value if fn.attr == "connect" and isinstance(fn.value, ast.Attribute) else fn.value
-                if (field := _field(target)) in timers:
-                    _configure(widget, timers[field], stmt.value, change, field, undo)
+            elif field in timers:
+                _configure(widget, timers[field], call, change, field, undo)

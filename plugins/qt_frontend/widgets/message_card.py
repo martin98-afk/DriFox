@@ -1452,10 +1452,29 @@ class MessageCard(SimpleCardWidget):
         st["last_line"] = text[max(start, end - 32) : end]
         if "`" not in text and "~" not in text:
             return
-        for line in text[:end].split("\n"):
-            stripped = line.strip()
-            if stripped.startswith(("```", "~~~")):
-                yield stripped, line[:line.index(stripped[0])]
+        if end <= MessageCard._FENCE_CARRY_MAX:
+            if "```" not in text and "~~~" not in text:
+                return
+            # 短增量直接切行，省去双游标查找。
+            for line in text[:end].split("\n"):
+                stripped = line.strip()
+                if stripped.startswith(("```", "~~~")):
+                    yield stripped, line[: line.index(stripped[0])]
+            return
+        # 分别向前查找两种标记。每行只看首个候选，避免把长回复拆成大量临时字符串。
+        backtick = text.find("```", 0, end)
+        tilde = text.find("~~~", 0, end)
+        while backtick >= 0 or tilde >= 0:
+            pos = backtick if tilde < 0 or 0 <= backtick < tilde else tilde
+            line_end = text.find("\n", pos)
+            line_start = text.rfind("\n", 0, pos) + 1
+            indent = text[line_start:pos]
+            if not indent or indent.isspace():
+                yield text[pos:line_end].rstrip(), indent
+            if 0 <= backtick < line_end:
+                backtick = text.find("```", line_end + 1, end)
+            if 0 <= tilde < line_end:
+                tilde = text.find("~~~", line_end + 1, end)
 
     def _proto_scan_chunk(self, st: dict, chunk: str) -> Tuple[bool, bool, bool, bool]:
         """增量扫描新段，推进协议状态机，返回 (think, tag, tool, fence_chart) 未闭合四元组。
@@ -1482,8 +1501,10 @@ class MessageCard(SimpleCardWidget):
                     st["tool_open"] += -1 if closing else 1
                 elif name in tag_names:
                     st["tag_open"][name] = not closing
-            st["carry"] = self._proto_carry_of(seg[max(last_end, len(seg) - self._PROTO_CARRY_MAX):], tag_names)
+            st["carry"] = self._proto_carry_of(seg[max(last_end, len(seg) - self._PROTO_CARRY_MAX) :], tag_names)
         # fence 逐行推进：完整行立即判定，不完整行存 fence_carry（封顶 256）
+        # 同一批内开闭的围栏不会影响最终状态。只为留到下一批的开栏查询插件。
+        pending_lang = None
         for stripped, indent in self._fence_candidates(st, st["fence_carry"] + chunk):
             if not st["fence_inside"]:
                 st["fence_indent"] = indent
@@ -1491,7 +1512,7 @@ class MessageCard(SimpleCardWidget):
                 if mo:
                     st["fence_inside"] = True
                     st["fence_marker"] = mo.group(1)
-                    st["fence_chart"] = _is_render_fence_lang(mo.group(2))
+                    pending_lang = mo.group(2)
                 else:
                     st["fence_inside"] = True
                     st["fence_marker"] = _FENCE_MARKER_RE.match(stripped).group()
@@ -1499,6 +1520,9 @@ class MessageCard(SimpleCardWidget):
             elif stripped == st["fence_marker"] and (not indent or indent == st.get("fence_indent")):
                 st["fence_inside"] = False
                 st["fence_chart"] = False
+                pending_lang = None
+        if pending_lang is not None:
+            st["fence_chart"] = _is_render_fence_lang(pending_lang)
         # 与全文扫描一致，完整闭合行不保留占位。未结束的行只读当前尾窗。
         tag_partial = bool(_PARTIAL_TAG_TAIL_RE.search(st["carry"]))
         tail = st["fence_carry"] or st["last_line"]
@@ -2690,8 +2714,6 @@ class MessageCard(SimpleCardWidget):
         width = self.__dict__.pop("_history_width", 0)
         if width and width == self._last_synced_width:
             self.viewer = PlainTextViewer(self._viewer_container, initial_cap=width - 24)
-            body = self.parentWidget()
-            self.viewer._fixed_history = bool(body is not None and body.__dict__.get("_compact_lines"))
         else:
             self.viewer = PlainTextViewer(self._viewer_container)
         self.viewer.contentHeightChanged.connect(self._update_height)

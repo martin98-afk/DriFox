@@ -40,6 +40,10 @@ class PluginInfo:
         return component == "services" and self.manifest.get("components", {}).get(component, True)
 
 
+# 每批最多保留 2 MiB 的清单和单文件源码，提交后不跨事务复用。
+_BATCH_SOURCE_LIMIT = 2 * 1024 * 1024
+
+
 def _source_revision(files):
     revision = hashlib.blake2b(digest_size=16)
     for name, digest in files:
@@ -238,13 +242,8 @@ class PluginManager:
         if isinstance(names, str):
             names = (names,)
         updates = {}
-        unique = dict.fromkeys(names)
-        # 限定为单个目标，避免一批大目录的源码同时驻留。
-        snapshots = {} if len(unique) == 1 else None
-        for name in unique:
-            if not isinstance(name, str):
-                raise TypeError("插件名必须为字符串")
-            info = self._read(name, capture=snapshots)
+        snapshots = {}
+        for name, info in self._read_batch(dict.fromkeys(names), snapshots):
             if info is None:
                 if name in self._plugins:
                     updates[name] = None
@@ -278,21 +277,34 @@ class PluginManager:
             self._sync(plugins, updates, accept_config=True, snapshots=snapshots)
         return tuple(updates)
 
-    def _scan(self):
+    def _read_batch(self, names, snapshots):
+        """发现和试载共享已检查的入口。大包、多文件包仍独立读取，发布前均要复核。"""
+        remaining = _BATCH_SOURCE_LIMIT
+        for name in names:
+            if not isinstance(name, str):
+                raise TypeError("插件名必须为字符串")
+            info = self._read(name, capture=snapshots if remaining > 0 else None)
+            if snapshot := snapshots.get(name):
+                remaining -= len(snapshot.raw) + len(snapshot.source)
+                if remaining < 0:
+                    del snapshots[name]
+            yield name, info
+
+    def _scan(self, snapshots=None):
         if self.directory is None:
             raise RuntimeError("未指定插件目录")
-        plugins = {}
-        for file in sorted(self.directory.glob("*/services/__init__.py")):
-            if info := self._read(file.parent.parent.name):
-                plugins[info.name] = info
-        return plugins
+        if snapshots is None:
+            snapshots = {}
+        names = (file.parent.parent.name for file in sorted(self.directory.glob("*/services/__init__.py")))
+        return {name: info for name, info in self._read_batch(names, snapshots) if info is not None}
 
     @_exclusive_update
     def start(self):
         """首次发现及加载，后续调用仅更新代码、清单或依赖发生变化的插件。"""
-        plugins = self._scan()
+        snapshots = {}
+        plugins = self._scan(snapshots)
         changed = {name for name, info in plugins.items() if self._changed(info)}
-        self._sync(plugins, changed, accept_config=True)
+        self._sync(plugins, changed, accept_config=True, snapshots=snapshots)
         return self.ctx
 
     @_exclusive_update

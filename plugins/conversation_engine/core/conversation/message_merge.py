@@ -8,9 +8,9 @@ hook 注入；收尾 / 工具迭代落盘时用本模块把 worker 快照与当�
   - 无 ID 的历史消息按字典指纹按次消费匹配；
   - 并发追加的用户消息、可靠内部投递与更新的 ``_partial`` 占位必须保留。
 """
+
 from __future__ import annotations
 
-import collections
 from typing import Any, Dict, List
 
 import orjson
@@ -20,17 +20,15 @@ from .message_content import _is_hook_injected_team_mail, _is_hook_message, user
 
 def _worker_has_reply_after_latest_user(messages: List[Dict[str, Any]]) -> bool:
     """判断 worker 快照是否已包含最新可见用户轮次的 assistant 消息。"""
-    latest_user = -1
-    for index, message in enumerate(messages):
-        if not isinstance(message, dict) or message.get("role") != "user":
+    for message in reversed(messages):
+        if not isinstance(message, dict):
             continue
-        if not _is_hook_message(message) or _is_hook_injected_team_mail(message):
-            latest_user = index
-    start = latest_user + 1 if latest_user >= 0 else 0
-    return any(
-        isinstance(message, dict) and message.get("role") == "assistant"
-        for message in messages[start:]
-    )
+        role = message.get("role")
+        if role == "assistant":
+            return True
+        if role == "user" and (not _is_hook_message(message) or _is_hook_injected_team_mail(message)):
+            return False
+    return False
 
 
 def max_message_ts_ms(messages: List[Dict], window: int = 8) -> int:
@@ -114,14 +112,26 @@ def merge_worker_messages(
     if not incoming:
         return current
 
-    incoming_keys = {
-        key: index for index, message in enumerate(incoming) if (key := worker_message_key(message)) is not None
-    }
-    # fingerprint -> 尚未被 current 认领的 incoming 下标（按顺序消费，重复消息各自独立）
-    incoming_slots: Dict[Any, collections.deque] = collections.defaultdict(collections.deque)
-    for index, message in enumerate(incoming):
-        if isinstance(message, dict):
-            incoming_slots[worker_message_fingerprint(message)].append(index)
+    if not current:
+        return incoming
+
+    incoming_keys = {}
+    incoming_slots: dict[Any, list[int]] = {}
+    # 倒序压栈，重复 ID 仍取最后一项，重复指纹则按原顺序逐个消费。
+    # 普通工具结果和系统消息不会补写元数据或追加，避免为大段输出常驻一份 JSON。
+    for index in range(len(incoming) - 1, -1, -1):
+        message = incoming[index]
+        if not isinstance(message, dict):
+            continue
+        if (key := worker_message_key(message)) is not None:
+            incoming_keys.setdefault(key, index)
+        if message.get("role") in ("user", "assistant") or message.get("_partial"):
+            fingerprint = worker_message_fingerprint(message)
+            if isinstance(fingerprint, bytes):
+                # orjson 的短结果也可能持有数 KiB 的编码缓冲区。索引仅保留精确长度的副本，
+                # 查找时的临时指纹仍直接比较，序列化失败的 repr 字符串保持原样。
+                fingerprint = memoryview(fingerprint).tobytes()
+            incoming_slots.setdefault(fingerprint, []).append(index)
     incoming_max_ts = max_message_ts_ms(incoming)
     worker_has_reply = _worker_has_reply_after_latest_user(incoming)
     merged = list(incoming)
@@ -145,13 +155,15 @@ def merge_worker_messages(
             # 版本替换 pending 标记，避免重复且清除临时状态。
             continue
 
-        fingerprint = worker_message_fingerprint(message)
-        slots = incoming_slots.get(fingerprint)
+        role = message.get("role")
+        if role not in ("user", "assistant") and not message.get("_partial"):
+            continue
+        slots = incoming_slots.get(worker_message_fingerprint(message))
         if slots:
             # 没有稳定 ID 的历史消息按出现次数匹配。这样两条正文相同
             # 的独立用户消息不会因为同一个 fallback key 被吞掉。
-            matched_index = slots.popleft()
-            is_assistant = message.get("role") == "assistant"
+            matched_index = slots.pop()
+            is_assistant = role == "assistant"
             if is_assistant or _is_internal_hook(message):
                 matched = incoming[matched_index]
                 meta = {}
@@ -166,7 +178,6 @@ def merge_worker_messages(
                     merged[matched_index] = {**matched, **meta}
             continue
 
-        role = message.get("role")
         keep = False
         if role == "user":
             # 这些消息可能在 worker 启动后才进入真实会话。

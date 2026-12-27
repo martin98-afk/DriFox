@@ -39,6 +39,9 @@ from ..dependencies import base_paths
 SINGLE_RESULT_THRESHOLD = 50_000  # 单结果 > 50K 字符 -> 持久化
 MESSAGE_TOTAL_THRESHOLD = 200_000  # 单条消息合计 > 200K -> 按大小截断
 PREVIEW_BYTES = 2_000  # 预览字节数
+# 只检查首个非空白字符或标记，避免为大段日志生成去掉首尾空白的副本。
+_JSON_PREFIX = re.compile(r"\s*+[\[{]")
+_PERSISTED_PREFIX = re.compile(r"\s*+<persisted-output>")
 # meta.json 里 arguments 的单项字符串上限：write/edit 的正文可能有数百 KB，
 # 元信息只需可追溯，不需要全文（全文本来就在 .txt 结果文件里）。
 _META_ARGS_MAX_CHARS = 200
@@ -80,8 +83,10 @@ def needs_persist(
 
 def is_command_failure(result: Dict[str, Any]) -> bool:
     content = result.get("content")
-    return result.get("success") is False and isinstance(content, str) and content.removeprefix("[Error] ").startswith(
-        "Command exited with code "
+    return (
+        result.get("success") is False
+        and isinstance(content, str)
+        and content.startswith(("Command exited with code ", "[Error] Command exited with code "))
     )
 
 
@@ -89,11 +94,11 @@ def _command_failure_preview(content: str, file_path: str) -> str:
     lines = content.splitlines()
     # 末尾通常有测试汇总；首个错误附近通常有断言、具体值或编译器定位。
     diagnostic = re.compile(r"^(?:E\s+|FAILED\b|ERROR\b|Traceback\b)|\b(?:AssertionError|error CS\d+|error\[E\d+\])", re.I)
-    selected = next((i for i, line in enumerate(lines[1:], 1) if diagnostic.search(line)), None)
+    selected = next((i for i in range(1, len(lines)) if diagnostic.search(lines[i])), None)
     middle = ""
     if selected is not None:
         middle = "\n".join(lines[max(1, selected - 2):selected + 7])[:1100]
-    tail = "\n".join(lines[-12:])[-1000:]
+    tail = "\n".join(line[-1000:] for line in lines[-12:])[-1000:]
     excerpt = "\n".join(part for part in (middle if middle not in tail else "", tail) if part)
     return f"<persisted-output>\n{lines[0]}\n完整日志（用 read 分段读取）：{file_path}\n{excerpt}\n</persisted-output>"
 
@@ -238,12 +243,12 @@ class ToolResultPersister:
             stats.total_chars_after += content_len
 
             # 1) 防递归：已是固化块的内容不再套一层（异常超长块也不例外）
-            if content.lstrip().startswith("<persisted-output>"):
+            if _PERSISTED_PREFIX.match(content):
                 stats.kept_count += 1
                 continue
 
             is_cf = command_error_threshold is not None and is_command_failure(r)
-            hit_cf = is_cf and content_len > command_error_threshold
+            hit_cf = is_cf and command_error_threshold is not None and content_len > command_error_threshold
             # 2) 兜底：>200K 任意结果 / 失败结果 >50K —— 绕过 SKIP_TOOLS 与失败跳过。
             #    适用范围：完整链路上 SKIP_TOOLS 已由 tool_offload.apply 的 indices
             #    前置排除（同源集合，实测 same set），此处的绕过只在直接调 process
@@ -299,7 +304,7 @@ class ToolResultPersister:
                     if r.get("name") not in SKIP_TOOLS
                     and r.get("success", True)
                     and r.get("tool_call_id", "") not in self._frozen
-                    and not str(r.get("content", "") or "").lstrip().startswith("<persisted-output>")
+                    and not _PERSISTED_PREFIX.match(str(r.get("content", "") or ""))
                 ],
                 key=lambda r: len(str(r.get("content", "") or "")),
                 reverse=True,
@@ -356,11 +361,10 @@ class ToolResultPersister:
         核心目的: 避免单行超长内容写入磁盘后, 读取时拿到单行巨文无法解析,
         导致"读取→超长结果→再次固化"的死循环。
         """
-        stripped = content.strip()
         # 1) JSON 内容 -> prettify
-        if stripped and stripped[0] in ("{", "["):
+        if _JSON_PREFIX.match(content):
             try:
-                parsed = orjson.loads(stripped)
+                parsed = orjson.loads(content.strip())
                 return orjson.dumps(parsed, option=orjson.OPT_INDENT_2).decode("utf-8")
             except (orjson.JSONDecodeError, TypeError, ValueError):
                 pass
@@ -392,7 +396,8 @@ class ToolResultPersister:
         formatted = content if original else self._try_format_content(content)
 
         # 用格式化后的内容计算 hash
-        content_hash = hashlib.sha256(formatted.encode("utf-8", errors="replace")).hexdigest()[:16]
+        payload = formatted.encode("utf-8", errors="replace")
+        content_hash = hashlib.sha256(payload).hexdigest()[:16]
         ts = int(time.time() * 1000)
         # 同一结果在恢复/重试后仍生成相同引用；调用 ID 来自供应商，不直接用作路径。
         call_hash = hashlib.sha256(str(tc_id).encode()).hexdigest()[:16]
@@ -403,7 +408,8 @@ class ToolResultPersister:
         meta_path = file_path.with_suffix(".meta.json")
         if file_path.exists() and meta_path.exists():
             return str(file_path.resolve())
-        self._write_atomic(file_path, formatted.encode("utf-8", errors="replace"))
+        self._write_atomic(file_path, payload)
+        del payload
         # 写元信息 (调试/审计用)
         meta = {
             "tool_call_id": tc_id,
@@ -436,12 +442,11 @@ class ToolResultPersister:
         Returns:
             格式化后的预览字符串 (可能为空: 非 JSON 或解析失败)
         """
-        stripped = content.strip()
-        if not stripped or stripped[0] not in ("{", "["):
+        if not _JSON_PREFIX.match(content):
             return ""
 
         try:
-            parsed = orjson.loads(stripped)
+            parsed = orjson.loads(content.strip())
         except (orjson.JSONDecodeError, TypeError, ValueError):
             return ""
 
@@ -509,8 +514,8 @@ class ToolResultPersister:
                 f"Use the file path above to read it if needed."
             )
         else:
-            # 非 JSON: 原始字节截断
-            preview_bytes = preview_text.encode("utf-8", errors="replace")[:PREVIEW_BYTES]
+            # UTF-8 的每个字符至少占一字节。保留原字节截断规则，跨字符边界仍使用替换符。
+            preview_bytes = preview_text[:PREVIEW_BYTES].encode("utf-8", errors="replace")[:PREVIEW_BYTES]
             preview = preview_bytes.decode("utf-8", errors="replace")
             block = (
                 f"<persisted-output>\n"

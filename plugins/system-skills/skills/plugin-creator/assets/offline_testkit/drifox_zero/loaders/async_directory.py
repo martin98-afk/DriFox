@@ -178,14 +178,15 @@ class Directory:
     def _read(self, action, names, capture):
         manager = self.manager
         if action == "start":
-            plugins = manager._scan()
+            plugins = manager._scan(capture)
             return plugins, tuple(name for name, info in plugins.items() if manager._changed(info))
         plugins = manager._plugins.copy()
         changed = []
-        for name in dict.fromkeys(names):
+        unique = dict.fromkeys(names)
+        entries = ((name, None) for name in unique) if action == "unload" else manager._read_batch(unique, capture)
+        for name, info in entries:
             if not isinstance(name, str):
                 raise TypeError("插件名必须为字符串")
-            info = None if action == "unload" else manager._read(name, capture=capture)
             if info is None:
                 if plugins.pop(name, None) is None:
                     continue
@@ -200,11 +201,11 @@ class Directory:
         """已全部导入的平面服务包只核对文件集合。加载器在提交前统一复读每个已导入文件。"""
         from ..manager import _source_revision
 
-        if len(self.expected) != 1:
-            return bool(self.expected)
-        info = self.expected[0]
-        if info.name in self.snapshots:
+        if all(info.name in self.snapshots for info in self.expected):
             return False
+        if len(self.expected) != 1:
+            return True
+        info = self.expected[0]
         sources = candidates[info.name]._service_inputs
         folder = info.path / "services"
         if not sources or any(file.parent != folder for file in sources):
@@ -311,9 +312,9 @@ class Directory:
             elif action == "enable":
                 manager._disabled.difference_update(names)
             # 取消线程等待时，迟到的扫描结果只能写入本批局部对象。
-            snapshots = {} if len(names) == 1 else None
+            snapshots = {}
             plugins, changed = await asyncio.to_thread(self._read, action, names, snapshots)
-            self.snapshots = snapshots or {}
+            self.snapshots = snapshots
             reasons, order, stage, removed = self._plan(action, plugins, changed)
             reg = manager.ctx.registry
             if (

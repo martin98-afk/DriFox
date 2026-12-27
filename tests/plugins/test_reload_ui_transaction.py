@@ -292,7 +292,7 @@ def test_large_child_reuses_isolated_compiler_then_releases_it(loaded, monkeypat
         source = f"version = {version}\ndef label(x: int): return x\n#" + "x" * 33000
         write_text_keep_eol(path, source)
         prep.prepare_changes([(2, str(path))], ui=True, ui_root=root / "ui")
-        return prep._compiler.instance.id
+        return prep._compiler.instance
 
     def expire():
         prep._compiler.expires = 0
@@ -302,15 +302,22 @@ def test_large_child_reuses_isolated_compiler_then_releases_it(loaded, monkeypat
     with ThreadPoolExecutor(max_workers=1) as worker:
         try:
             first = worker.submit(prepare, 8).result(timeout=5)
-            assert first not in ids and registry.reload_plugin(NAME, root)
-            assert worker.submit(prepare, 9).result(timeout=5) == first
+            if isinstance(first, prep._ProcessCompiler):
+                assert first.process.is_alive()
+            else:
+                assert first.id not in ids
+            assert registry.reload_plugin(NAME, root)
+            assert worker.submit(prepare, 9).result(timeout=5) is first
             assert registry.reload_plugin(NAME, root)
             child = sys.modules[MODULE + ".nested.value"]
             assert child.label.__annotations__["x"] is int
             assert child.label.__code__.co_filename == str(path)
             assert registry.updates == [1, "unloaded", 8, "unloaded", 9]
             worker.submit(expire).result(timeout=5)
-            assert first not in {i.id for i in interpreters.list_all()}
+            if isinstance(first, prep._ProcessCompiler):
+                assert not first.process.is_alive()
+            else:
+                assert first.id not in {i.id for i in interpreters.list_all()}
         finally:
             worker.submit(prep.close_compiler).result(timeout=5)
 
@@ -330,6 +337,7 @@ def test_failed_compiler_setup_falls_back_without_repeated_attempts(loaded, monk
     registry, root = loaded
     path = root / "ui/nested/value.py"
     monkeypatch.setattr(interpreters, "create", unavailable)
+    monkeypatch.setattr(prep, "_ProcessCompiler", unavailable)
     with ThreadPoolExecutor(max_workers=1) as worker:
         for i in (5, 6):
             write_text_keep_eol(path, f"version = {i}\n#" + "x" * 33000)

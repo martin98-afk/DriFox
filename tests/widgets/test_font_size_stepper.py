@@ -54,7 +54,7 @@ def test_nav_btn_style_follows_font_delta(monkeypatch):
             ui_font_family=SimpleNamespace(value=""),
         )
         monkeypatch.setattr("plugins.foundation.utils.config.Settings.get_instance", lambda: fake)
-        return LLMSettingsCard._nav_btn_style(True)
+        return LLMSettingsCard._nav_btn_style()
 
     assert "font-size: 13px;" in _style_at("0")  # 导航基准 13 + delta 0
     assert "font-size: 18px;" in _style_at("5")  # 13 + 5

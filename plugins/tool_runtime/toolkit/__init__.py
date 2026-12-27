@@ -7,7 +7,6 @@ and aggregates tools from separate tool modules, eliminating the need
 for manual method forwarding in a shallow facade.
 """
 
-import copy
 import platform
 import time
 from pathlib import Path
@@ -21,7 +20,7 @@ from loguru import logger
 # mcp(247ms)/lsprotocol(255ms)/plugin_tool_loader(262ms) 三条重链：
 # - get_lsp_manager / LspToolsIntegration → BuiltinTools._register_tools() 内导入
 # - MCPClientManager → BuiltinTools.__init__() 内导入
-from .registry import ToolRegistry
+from .registry import ToolRegistry, _copy_schema
 from .result import ToolResult
 
 
@@ -422,7 +421,7 @@ def get_builtin_tools_schema(
             _CACHE_VERSION = current_version
             _CACHE_AGENT_REF = agent_manager
 
-    return _session_schemas(copy.deepcopy(schemas), builtin_tools, session_id, projection)
+    return _session_schemas(_copy_schema(schemas, {}), builtin_tools, session_id, projection)
 
 
 def _snapshot_mcp_manager(builtin_tools):

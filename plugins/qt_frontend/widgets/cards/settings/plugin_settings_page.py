@@ -247,11 +247,21 @@ class _PluginListRow(QWidget):
         else:
             self._icon.clear()
 
+    def bind_entry(self, entry: PluginEntry) -> None:
+        self._entry = entry
+        title = plugin_display.plugin_display_name(entry.info.manifest)
+        if self._name.text() != title:
+            self._name.setText(title)
+            self.setAccessibleName(title)
+        self.update_entry(entry.state, entry.missing)
+
     def update_entry(self, state: str, missing: list) -> None:
         """配置保存后刷新状态点（不重建行，避免搜索框丢焦点）"""
         self._entry.state = state
         self._entry.missing = missing
-        self._dot.setStyleSheet(f"background: {_state_color(self._entry)}; border-radius: 4px;")
+        style = f"background: {_state_color(self._entry)}; border-radius: 4px;"
+        if self._dot.styleSheet() != style:
+            self._dot.setStyleSheet(style)
         self._dot.setVisible(
             state in ("missing", "unconfigured") or not self._entry.enabled or self._entry.runtime_problem
         )
@@ -1173,10 +1183,11 @@ class PluginSettingsPage(QWidget):
         if self._monitor is not None and self._monitor.isVisible():
             self._monitor.refresh()
         entries = self._collect_entries()
-        if not force and self._signature(entries) == getattr(self, "_sig", None):
+        signature = self._signature(entries)
+        if not force and signature == getattr(self, "_sig", None):
             self._update_counts()
             return
-        self._sig = self._signature(entries)
+        self._sig = signature
         self._entries = entries
         self._rebuild_type_options()
         self._rebuild_rows()
@@ -1242,9 +1253,12 @@ class PluginSettingsPage(QWidget):
             logger.warning(f"[PluginSettingsPage] 读取插件自定义设置卡失败: {e}")
 
         entries: List[PluginEntry] = []
-        snapshot = getattr(pm, "runtime_snapshot", None)
+        # 一次刷新只读一次启用列表。宿主单独热更新前仍兼容逐项查询。
+        batch = getattr(pm, "runtime_snapshots", None)
+        snapshot = batch(plugins).get if batch else getattr(pm, "runtime_snapshot", None)
+        registry = plugin_config_registry.PluginConfigRegistry.get_instance()
         for p in plugins:
-            schema = plugin_config_registry.PluginConfigRegistry.get_instance().get(p.name)
+            schema = registry.get(p.name)
             state, missing = evaluate_config_status(p.name) if schema is not None else ("none", [])
             comps = sorted(k for k, v in (p.components or {}).items() if v)
             # expand 展开通配（`model.*` / `*`），否则通配声明会被字符串比对漏掉
@@ -1268,6 +1282,18 @@ class PluginSettingsPage(QWidget):
 
     def _rebuild_rows(self) -> None:
         self._row_timer.stop()
+        self._pending_icons = iter(())
+        # 顺序相同就保留布局和焦点，立即换成新快照，旧表单的延迟保存不会改写它。
+        # 同路径图标也可能被替换，沿用每批四行的节拍重新读取。
+        if self._rows and len(self._rows) == len(self._entries) and all(
+            row._entry.info.name == entry.info.name for row, entry in zip(self._rows, self._entries, strict=True)
+        ):
+            for row, entry in zip(self._rows, self._entries, strict=True):
+                row.bind_entry(entry)
+            self._pending_rows = iter(())
+            self._pending_icons = iter(self._rows.copy())
+            self._row_timer.start(0)
+            return
         for row in self._rows:
             self._list_layout.removeWidget(row)
             row.hide()
@@ -1282,6 +1308,11 @@ class PluginSettingsPage(QWidget):
         for _ in range(4):
             pending = next(self._pending_rows, None)
             if pending is None:
+                # 旧版页面热更新时可能仍在追加首批行。
+                icon_row = next(self._pending_icons, None) if hasattr(self, "_pending_icons") else None
+                if icon_row is not None:
+                    icon_row.refresh_icon()
+                    continue
                 self._row_timer.stop()
                 if self._reveal_name:
                     QTimer.singleShot(0, self._reveal_selected_row)

@@ -16,6 +16,7 @@ import json
 import os
 import re
 import threading
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -36,9 +37,17 @@ _IO_LOCK = threading.RLock()
 _READ_CACHE_MAX = 128
 _read_cache: Dict[Path, tuple[int, Dict[str, Any]]] = {}
 
+
 def _read_cache_invalidate(path: Path) -> None:
     """写路径主动失效对应条目（_IO_LOCK 内调用）。"""
     _read_cache.pop(path, None)
+
+
+@lru_cache(maxsize=_READ_CACHE_MAX)
+def _config_paths(root: str, plugin_name: str) -> tuple[Path, Path]:
+    """只复用拼接结果。目录切换、旧配置迁移和外部修改仍在每次访问时检查。"""
+    base = Path(root)
+    return base / "plugin_data" / plugin_name / "config.json", base / "plugins" / plugin_name / "config.json"
 
 
 class PluginConfigStore:
@@ -67,18 +76,14 @@ class PluginConfigStore:
 
         plugin_name = self._safe_name(plugin_name)
 
-        new_path = Path(base_paths.get_app_data_dir()) / "plugin_data" / plugin_name / "config.json"
-        legacy_path = Path(base_paths.get_app_data_dir()) / "plugins" / plugin_name / "config.json"
+        new_path, legacy_path = _config_paths(os.fspath(base_paths.get_app_data_dir()), plugin_name)
         # 一次性迁移：旧路径 plugins/<name>/config.json → 新路径 plugin_data/<name>/config.json
         # 与 cron-tasks 一致：所有插件配置统一落 plugin_data/<plugin_name>/ 下
         if legacy_path.exists() and not new_path.exists():
             try:
                 new_path.parent.mkdir(parents=True, exist_ok=True)
                 legacy_path.rename(new_path)
-                logger.info(
-                    f"[PluginConfigStore] {plugin_name} 配置已迁移 "
-                    f"plugins/ → plugin_data/"
-                )
+                logger.info(f"[PluginConfigStore] {plugin_name} 配置已迁移 plugins/ → plugin_data/")
             except Exception as e:
                 logger.warning(f"[PluginConfigStore] {plugin_name} 旧配置迁移失败: {e}")
         return new_path
@@ -91,12 +96,15 @@ class PluginConfigStore:
             with _IO_LOCK:
                 try:
                     mtime_ns = path.stat().st_mtime_ns
+                except FileNotFoundError, NotADirectoryError:
+                    _read_cache_invalidate(path)
+                    return {}
                 except OSError:
                     mtime_ns = 0
                 cached = _read_cache.get(path)
                 if cached is not None and cached[0] == mtime_ns and mtime_ns:
                     return dict(cached[1])
-                if path.exists():
+                if mtime_ns or path.exists():
                     data = json.loads(path.read_text(encoding="utf-8"))
                     if isinstance(data, dict):
                         if mtime_ns == 0:
@@ -201,7 +209,7 @@ class PluginConfigStore:
             if env_val:
                 return self._normalize(f, env_val)
         raw = self._read_raw(plugin_name)
-        if self._is_secret_field(f):
+        if f is not None and self._is_secret_field(f):
             legacy = raw.get(key)
             if isinstance(legacy, str) and legacy:
                 return self._normalize(f, legacy)
@@ -223,7 +231,7 @@ class PluginConfigStore:
         用途：schema 尚未注册时（插件刚装、加载时序早于 PluginManager 注册）
         仍需读出用户已写入的配置，避免消费方把「schema 缺失」误判成「未配置」。
         """
-        return dict(self._read_raw(plugin_name))
+        return self._read_raw(plugin_name)
 
     def effective_values(self, plugin_name: str) -> Dict[str, Any]:
         """全部字段当前生效值，一次读盘（语义同 get：env → 存储 → schema 默认）。

@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import threading
+import unicodedata
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Set, Tuple
 
@@ -107,14 +108,29 @@ def _find_sys_modules_writes_in_tree(tree: "ast.Module") -> List[SysModulesWrite
     return writes
 
 
+_MODULE_LETTERS = frozenset("modules")
+
+
+def _may_reference_modules(source: str) -> bool:
+    """排除不可能含 modules 标识符的源码，包含中文注释时也可省去整树遍历。"""
+    if "modules" in source:
+        return True
+    if source.isascii():
+        return False
+    # Python 标识符按 NFKC 规范化。目标全是 ASCII，无法由组合步骤产生。
+    # 若任一非 ASCII 字符的兼容分解可能贡献目标字母，保守地检查完整语法树。
+    return any(
+        not char.isascii() and not _MODULE_LETTERS.isdisjoint(unicodedata.normalize("NFKD", char))
+        for char in set(source)
+    )
+
+
 def _scan_module_tree(
     tree: ast.Module, entry_names: Set[str], source: str | None = None, *, check_removals: bool = False
 ) -> Tuple[List[SysModulesWrite], bool]:
     """入口只看模块作用域。模块表写入检查覆盖所有函数和显式导入别名。"""
     has_register = _has_register_in_tree(tree, entry_names)
-    # ASCII 标识符无需 Unicode 规范化。没有 modules 这个词时，不可能出现下方检查的
-    # 属性访问或 from sys import modules。非 ASCII 源码保留完整遍历，避免漏掉等价标识符。
-    if source is not None and source.isascii() and "modules" not in source:
+    if source is not None and not _may_reference_modules(source):
         return [], has_register
 
     sys_names = {"sys"}

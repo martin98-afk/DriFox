@@ -58,26 +58,30 @@ def prefix_digest(messages: list[dict], count: int) -> str:
     # 与落库和发送使用同一规范化规则，流式工具调用可能带有空签名、缩进 JSON 或字典参数。
     from ..core.conversation import message_content as engine_messages
 
+    # 一次校验共用编码器，仍按消息逐条处理，保持旧检查点字节格式和内存上限。
+    encode = json.JSONEncoder(ensure_ascii=False, sort_keys=True, default=str).encode
     digest = hashlib.sha256()
     for i in range(count):
         msg = messages[i]
-        calls = [engine_messages.normalize_tool_call(call) for call in msg.get("tool_calls") or ()]
+        role = msg.get("role")
+        raw_calls = msg.get("tool_calls")
+        calls = [engine_messages.normalize_tool_call(call) for call in raw_calls] if raw_calls else []
         fields = (
-            msg.get("role"),
+            role,
             msg.get("content") or "",
             msg.get("_hook_event"),
             calls,
             msg.get("tool_call_id"),
-            (msg.get("name") or "tool") if msg.get("role") == "tool" else msg.get("name"),
+            (msg.get("name") or "tool") if role == "tool" else msg.get("name"),
             msg.get("reasoning_content") or "",
         )
-        if msg.get("role") == "tool" and msg.get("success") is False:
+        if role == "tool" and msg.get("success") is False:
             fields += ("failed",)
         # params 会被 chat 序列化器拼接到用户原文，按发送顺序校验。无附加参数的旧指纹仍有效。
         params = msg.get("params")
-        if msg.get("role") == "user" and isinstance(params, dict) and params:
+        if role == "user" and isinstance(params, dict) and params:
             fields += (list(params.items()),)
-        digest.update(json.dumps(fields, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8"))
+        digest.update(encode(fields).encode("utf-8"))
     return digest.hexdigest()
 
 

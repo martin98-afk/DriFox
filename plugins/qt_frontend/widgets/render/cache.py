@@ -18,19 +18,33 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Dict
 
-from .blocks import KIND_CUSTOM, BlockRender
+from .blocks import KIND_CUSTOM, KIND_TEXT, BlockRender
 
-# 每卡缓存上限。普通消息 block 数实测最多 11（全库统计），但活动长文本会按
-# 闭合段拆成稳定块（96k 纯段落约 400 段），上限必须覆盖一整条长消息，否则
-# 早期段被 LRU 淘汰 → 每批重渲已定型前缀，O(n²) 原样回来（实测容量 128 时
-# 拆段仍是 128ms/批，容量够才降到 1ms 级）。
+# 每卡 HTML 的 LRU 上限。超出容量的普通正文还可以核对上一批已挂载的块。
 _MAX_ENTRIES = 1024
+
+
+@dataclass(frozen=True, slots=True)
+class SegmentPrefix:
+    """单个活动块上次确认的不可合并前缀。只记 LRU 键，不延长渲染对象寿命。"""
+
+    text: str
+    compact: bool
+    tags: tuple[str, ...]
+    offset: int
+    keys: tuple[str, ...]
+    next_offset: int
 
 
 class BlockCache:
     """按内容指纹缓存 BlockRender（LRU）。"""
+
+    # 类默认值也覆盖热更新前已创建的缓存。
+    prefix: SegmentPrefix | None = None
 
     def __init__(self, max_entries: int = _MAX_ENTRIES) -> None:
         self._items: "OrderedDict[str, BlockRender]" = OrderedDict()
@@ -48,6 +62,23 @@ class BlockCache:
         self.hits += 1
         return item
 
+    def resume(self, prefix: SegmentPrefix, previous: Sequence[BlockRender], first: int) -> list[BlockRender]:
+        """完整命中才前移 LRU，已淘汰的普通正文可按位置核对上一批快照。"""
+        try:
+            items = [self._items[key] for key in prefix.keys]
+        except KeyError:
+            end = first + len(prefix.keys)
+            if end > len(previous) or prefix.next_offset or "<" in prefix.text:
+                return []
+            prior = previous[first:end]
+            if any(item.kind != KIND_TEXT or item.key != key for item, key in zip(prior, prefix.keys, strict=True)):
+                return []
+            return list(prior)
+        for key in prefix.keys:
+            self._items.move_to_end(key)
+        self.hits += len(items)
+        return items
+
     def put(self, key: str, value: BlockRender) -> None:
         self._items[key] = value
         self._items.move_to_end(key)
@@ -60,6 +91,7 @@ class BlockCache:
             del self._items[key]
 
     def clear(self) -> None:
+        self.prefix = None
         self._items.clear()
         self.hits = 0
         self.misses = 0

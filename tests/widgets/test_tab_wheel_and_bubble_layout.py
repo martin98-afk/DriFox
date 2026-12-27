@@ -177,3 +177,45 @@ def test_compact_picker_keeps_count_and_model_suffix(page, qtbot):  # noqa: F811
         name.dispatchEvent(new MouseEvent('mouseover', {bubbles:true}));
         return !tip.hidden && tip.textContent === name.textContent;
     })()""")
+
+
+def test_member_strip_diagonal_wheel_and_keyboard_takeover(qtbot, monkeypatch):
+    from PyQt5.QtCore import QSize
+
+    from plugins.qt_frontend.widgets.team_member_tray import Member, _MemberListModel, _MemberListView
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    view = _MemberListView()
+    qtbot.addWidget(view)
+    view.setGridSize(QSize(96, 42))
+    model = _MemberListModel(view)
+    model.set_members(tuple(Member(str(i), "build", str(i), "idle") for i in range(20)), "0")
+    view.setModel(model)
+    view.resize(320, 70)
+    view.show()
+    qtbot.waitExposed(view)
+    bar = view.horizontalScrollBar()
+    qtbot.waitUntil(lambda: bar.maximum() > 500)
+
+    def wheel(pixels=QPoint()):
+        event = QWheelEvent(
+            QPointF(), QPointF(), pixels, QPoint(0, -120), Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False
+        )
+        view.wheelEvent(event)
+        assert event.isAccepted()
+
+    wheel(QPoint(1, -28))
+    assert bar.value() == 28 and not view._glide.state()
+    wheel()
+    slide = view._glide
+    assert slide.endValue() == 124
+    slide.setCurrentTime(30)
+    assert 28 < bar.value() < 124
+    bar.setValue(450)
+    assert bar.value() == 450 and not slide.state()
+    wheel()
+    view.reveal_member(0)
+    assert bar.value() == 0 and not slide.state()
+    wheel()
+    view.hide()
+    assert not slide.state()

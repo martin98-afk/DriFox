@@ -4,7 +4,7 @@ from collections import OrderedDict
 from weakref import WeakValueDictionary, ref
 
 from PyQt5 import sip
-from PyQt5.QtCore import QPointF, QRectF, QTimer
+from PyQt5.QtCore import QRectF, QTimer
 from PyQt5.QtGui import QImage
 
 try:
@@ -20,6 +20,16 @@ class _Strip:
         self.data = data
         self.source = None
 
+    def decompress(self, size):
+        # 大行带的解码长度由实际像素行确定。限制单帧输出，避免通用解码器
+        # 按未知长度多次扩展临时缓冲。异常帧交回原解码器校验，不能截断显示。
+        if size >= 256 * 1024 and hasattr(codec, "ZstdDecompressor"):
+            decoder = codec.ZstdDecompressor()
+            pixels = decoder.decompress(self.data, size)
+            if decoder.eof and not decoder.unused_data and len(pixels) == size:
+                return pixels
+        return codec.decompress(self.data)
+
     def borrowed_rows(self, size):
         # 相邻停放页可能共用完全相同的行带。只借用仍存活且未被改写的原图，
         # 返回时立即拷入目标图，不额外常驻一份解码数据。
@@ -31,7 +41,7 @@ class _Strip:
                 pixels.setsize(image.sizeInBytes())
                 # 保留强引用直到目标拷贝或同步绘制结束。
                 return image, memoryview(pixels)[start : start + size]
-        return None, codec.decompress(self.data)
+        return None, self.decompress(size)
 
     def copy_rows(self, bits, offset, size):
         owner, rows = self.borrowed_rows(size)
@@ -221,7 +231,7 @@ class RasterScene:
             if share_rows and resource.source is not None:
                 resource.copy_rows(bits, y * stride, (end - y) * stride)
             else:
-                bits[y * stride : end * stride] = codec.decompress(resource.data)
+                bits[y * stride : end * stride] = resource.decompress((end - y) * stride)
         if share_rows:
             owner, key = ref(image), image.cacheKey()
             for y, end, resource in self.commands:
@@ -236,18 +246,16 @@ class RasterScene:
                 break
             if end <= top:
                 continue
-            if cache is not None and cache.adaptive:
+            if cache is not None:
                 cache.draw(resource, painter, width, y, end, ratio, self.image_format)
                 continue
-            if cache is not None:
-                owner, data = cache.read(resource, (end - y) * width * 4)
-            elif self.incremental:
+            if self.incremental:
                 owner, data = resource.borrowed_rows((end - y) * width * 4)
             else:
-                data = codec.decompress(resource.data)
+                data = resource.decompress((end - y) * width * 4)
             image = QImage(data, width, end - y, self.image_format)
-            image.setDevicePixelRatio(ratio)
-            painter.drawImage(QPointF(0, y / ratio), image)
+            # 只读像素设置 DPR 会触发隐式整带复制，直接映射到逻辑坐标。
+            painter.drawImage(QRectF(0, y / ratio, width / ratio, (end - y) / ratio), image)
 
 
 def can_reserve(message):

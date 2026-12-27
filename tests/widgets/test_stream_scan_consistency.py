@@ -554,3 +554,95 @@ def test_first_line_markup_on_first_frame():
     """首帧 start==0 也要判行首标记（有序/无序列表）。"""
     assert StreamScan.full("1. 列表首行").prose is True
     assert StreamScan.full("- 项").prose is True
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        ["前文\n   ``", "`svg\n", "<svg/>\n```", "still open", "\n```  ", "\n\n后文"],
+        ["前文\n  ~~", "~svg\n<svg/>\n~~~\t", "\n<sv", "g>", "</svg>"],
+        ["正文\n```py\nx\n```\n", "a\n", "<svg>\n", "<svg/>\n</svg>"],
+        ["正文\n   <st", "yl", "e>\n", "</style>\n<svg/>", "\n末尾"],
+    ],
+)
+def test_svg_resume_keeps_partial_markers_and_tentative_close(chunks):
+    state = StreamScan.initial()
+    text = ""
+    for chunk in chunks:
+        text += chunk
+        state = state.advance(text)
+        assert state.svg_cut == len(_svg_stream_prefix(text))
+        assert state.backticks == StreamScan.full(text).backticks
+
+
+def test_confirmed_fences_are_not_scanned_again(monkeypatch):
+    from plugins.qt_frontend.widgets import card_render_core as core
+
+    original = core._SVG_STREAM_MARK
+    scanned = []
+
+    class RecordSearch:
+        def search(self, text, pos=0):
+            match = original.search(text, pos)
+            scanned.append((match.end() if match else len(text)) - pos)
+            return match
+
+    monkeypatch.setattr(core, "_SVG_STREAM_MARK", RecordSearch())
+    state = StreamScan.initial()
+    text = ""
+    for i in range(100):
+        text += f"说明 {i}\n```python\nprint({i})\n```\n\n"
+        state = state.advance(text)
+        assert state.svg_cut == len(text)
+    assert sum(scanned) < len(text) * 2
+
+
+def test_long_text_has_no_candidate_for_reslicing(monkeypatch):
+    from plugins.qt_frontend.widgets import stream_scan
+
+    calls = []
+    original = stream_scan._slice_to
+
+    def trace(*args):
+        calls.append(len(args[0]))
+        return original(*args)
+
+    monkeypatch.setattr(stream_scan, "_slice_to", trace)
+    state = StreamScan.initial()
+    text = ""
+    for _ in range(60):
+        text += "原文内容" * 60
+        state = state.advance(text)
+        assert state.slice_to == 0
+    assert not calls
+    state = state.advance(text + "\n")
+    state = state.advance(text + "\n\n")
+    assert state.slice_to == len(text) + 2
+    assert calls == [len(text) + 2]
+
+
+@pytest.mark.parametrize("marker", ["```", "~~~~", "````"])
+@pytest.mark.parametrize("prefix", ["", "示例\n\n", "说明" * 31 + "\n\n"])
+def test_open_code_paragraphs_preserve_slice_boundary(monkeypatch, marker, prefix):
+    from plugins.qt_frontend.widgets import card_render_core as core
+
+    calls = []
+    extract = core._extract_closed_segments
+
+    def count(source):
+        calls.append(len(source))
+        return extract(source)
+
+    monkeypatch.setattr(core, "_extract_closed_segments", count)
+    state = StreamScan.initial()
+    text = prefix + marker + "python\n"
+    for _ in range(12):
+        text += "value = 1\n\n# 注释\n\n"
+        state = state.advance(text)
+        _assert_state_matches_full(state, text)
+    # 开栏前有足够长的完整段时允许先提取一次，以后不再重扫栏内的空行。
+    assert len(calls) <= 1
+    text += marker + "\n\n"
+    state = state.advance(text)
+    _assert_state_matches_full(state, text)
+    assert state.slice_to == len(text)

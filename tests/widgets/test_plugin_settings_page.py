@@ -1167,3 +1167,59 @@ def test_settings_capability_routes_bound_plugin(env, qapp, monkeypatch, tmp_pat
         settings.deleteLater()
         shell.deleteLater()
         _pump(qapp)
+
+
+def test_same_order_reload_reuses_rows_and_replaces_content(env, qapp, qtbot, monkeypatch, tmp_path):
+    from PyQt5.QtGui import QColor, QPixmap
+
+    def icon(info, size):
+        if color := info.manifest.get("test_color"):
+            pix = QPixmap(size, size)
+            pix.fill(QColor(color))
+            return pix
+        return None
+
+    monkeypatch.setattr(page_mod, "_plugin_icon", icon)
+    env._plugins.extend(_info(tmp_path, f"z{i}", test_color="#ff0000") for i in range(8))
+    page = page_mod.PluginSettingsPage()
+    qtbot.addWidget(page)
+    page.resize(980, 600)
+    page.reload()
+    page.show()
+    assert page.select_plugin("z6")
+    _pump(qapp)
+    old = page._rows.copy()
+    row = old[-2]
+    assert row._entry.info.name == "z6"
+    pixmap = row._icon.pixmap()
+    assert pixmap is not None and pixmap.toImage().pixelColor(0, 0).name() == "#ff0000"
+    row.setFocus()
+    entry = row._entry
+    env._plugins[-2] = _info(tmp_path, "z6", display_name="新标题", version="2", test_color="#00ff00")
+    env._enabled.add("z6")
+    page.reload()
+    page._append_rows()
+    page.reload(force=True)
+    _pump(qapp)
+    assert page._rows == old and row.hasFocus()
+    assert page.selected_plugin() == "z6" and page._detail._entry is row._entry
+    assert row._entry is not entry and row._entry is page._entries[-2]
+    assert row.accessibleName() == row._name.text() == "新标题"
+    assert row.accessibleDescription() == "已启用" and row._dot.isHidden()
+    assert row.toolTip() == "新标题 · 已启用"
+    pixmap = row._icon.pixmap()
+    assert pixmap is not None and pixmap.toImage().pixelColor(0, 0).name() == "#00ff00"
+    assert not page._row_timer.isActive()
+
+    # 刷图标时插件卸载，停止使用旧批次，重建后行序、筛选和选中项仍然一致。
+    page.reload(force=True)
+    page._append_rows()
+    env._plugins.pop()
+    page.reload()
+    _pump(qapp)
+    assert len(page._rows) == len(page._entries) == len(old) - 1
+    assert all(r._entry is e for r, e in zip(page._rows, page._entries, strict=True))
+    assert page.selected_plugin() == "z6"
+    page._search.setText("新标题")
+    page._apply_filter()
+    assert [r._entry.info.name for r in page._rows if not r.isHidden()] == ["z6"]

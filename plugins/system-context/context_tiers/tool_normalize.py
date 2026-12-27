@@ -12,6 +12,7 @@
 
 cache_impact=none：纯函数、幂等、同内容每轮投影完全一致，前缀稳定。
 """
+
 from __future__ import annotations
 
 import re
@@ -27,17 +28,11 @@ _MIN_LEN = 1024
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 # 除 \n \t 外的 C0 控制字符
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
-# 行尾空白
-_TRAILING_WS_RE = re.compile(r"[ \t]+(?=\n)")
+# 首字符先用字符集定位，再排除前一位也是空白的起点。整段只尝试一次，避免长缩进逐位回溯。
+_TRAILING_WS_RE = re.compile(r"[ \t](?<![ \t][ \t])[ \t]*+(?=\n)")
 # 3 行以上连续空行 → 2 行
 _BLANK_RUN_RE = re.compile(r"\n{3,}")
 
-
-# 快速门控：四个正则各扫全文一次 ≈ 1ms/20KB，且绝大多数工具结果本就是干净文本
-# （源码/JSON/日志无 ANSI、无行尾空白）。先用 C 层子串检测（合计 ≈0.03ms）判断
-# 有没有可处理目标，全无则直接返回原文，不产生任何拷贝。
-# 覆盖关系：`[ \t]+(?=\n)` 命中必然以空格或制表符收尾 → 含 " \n" 或 "\t\n"。
-_CLEAN_HINTS = ("\x1b", " \n", "\t\n", "\n\n\n")
 
 _NORM_MEMO_MAX = 512
 _norm_memo = TextTransformMemo(_NORM_MEMO_MAX, max_bytes=4 * 1024 * 1024)
@@ -48,12 +43,13 @@ def normalize_text(text: str) -> str:
     hit = _norm_memo.get(text)
     if hit is not None:
         return hit
-    if not any(h in text for h in _CLEAN_HINTS) and _CTRL_RE.search(text) is None:
-        return _norm_memo.put(text, text)
-    out = _ANSI_RE.sub("", text)
-    out = _CTRL_RE.sub("", out)
-    out = _TRAILING_WS_RE.sub("", out)
-    out = _BLANK_RUN_RE.sub("\n\n", out)
+    out = _ANSI_RE.sub("", text) if "\x1b" in text else text
+    # 先消除 CRLF 中的 CR。控制字符被移除后，原本分隔的行尾空白和换行可能重新相邻。
+    out = _CTRL_RE.sub("", out.replace("\r", ""))
+    if " \n" in out or "\t\n" in out:
+        out = _TRAILING_WS_RE.sub("", out)
+    if "\n\n\n" in out:
+        out = _BLANK_RUN_RE.sub("\n\n", out)
     return _norm_memo.put(text, out)
 
 
@@ -62,7 +58,9 @@ class ToolNormalizeTier:
     label = "工具结果无损规范化"
     order = 12
     # 设置页细项行副标题（component_items 走 AST 静态读取，仅支持字面量）
-    description = "剥离 ANSI 转义与控制字符、压缩连续空行、去行尾空白；不删任何有效信息，每轮投影一致，不破坏 prompt cache"
+    description = (
+        "剥离 ANSI 转义与控制字符、压缩连续空行、去行尾空白；不删任何有效信息，每轮投影一致，不破坏 prompt cache"
+    )
     stages = frozenset({STAGE_INGEST})
     cache_impact = CACHE_NONE
     preview_safe = True

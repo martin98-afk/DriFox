@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 
+from functools import lru_cache
 from math import cos, sin, tau
 
-from PyQt5.QtCore import QRectF, Qt, QTimer, QVariantAnimation
+from PyQt5.QtCore import QAbstractAnimation, QRectF, Qt, QTimer, QVariantAnimation
 from PyQt5.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen, QRadialGradient
 from PyQt5.QtWidgets import QAbstractButton
 
@@ -13,6 +14,48 @@ from .usage_feedback import USAGE_RING_RADIUS, USAGE_RING_SIZE, position_usage_t
 
 
 _WATER_RADIUS = USAGE_RING_RADIUS - 2.75  # 1× 屏对角像素也不侵入半径 9 的外环
+
+
+# 动画每 50 ms 重画。只复用单位坐标下的静态图元，实际栅格化仍由当前屏幕的 painter 完成。
+_WAVE_POINTS = tuple((x, 3.1 * x, 3.8 * x, 6.4 * x) for x in (i / 8 - 1 for i in range(17)))
+
+
+@lru_cache(maxsize=1)
+def _water_sphere():
+    sphere = QPainterPath()
+    sphere.addEllipse(QRectF(-1, -1, 2, 2))
+    shade = QRadialGradient(0, 0, 1)
+    shade.setColorAt(0.58, Qt.GlobalColor.transparent)
+    shade.setColorAt(1, QColor(0, 30, 39, 130))
+    glint = QRadialGradient(-0.38, -0.55, 0.32)
+    glint.setColorAt(0, QColor(223, 255, 246, 94))
+    glint.setColorAt(1, Qt.GlobalColor.transparent)
+    return sphere, shade, glint
+
+
+@lru_cache(maxsize=8)
+def _water_colors(dark, light, center_y):
+    tint = QColor(light)
+    tint.setAlpha(110)
+    base = QRadialGradient(-0.2, center_y, 1.45)
+    base.setColorAt(0, QColor(light))
+    base.setColorAt(1, QColor(dark))
+    return tint, base
+
+
+@lru_cache(maxsize=8)
+def _flat_water(surface):
+    # 满水位和关闭动效时两条水平线不随相位变化。保留相同的采样点与闭合方向。
+    paths = []
+    for y in (surface - 0.045, surface):
+        path = QPainterPath()
+        path.moveTo(-1, 1)
+        for x, *_ in _WAVE_POINTS:
+            path.lineTo(x, y)
+        path.lineTo(1, 1)
+        path.closeSubpath()
+        paths.append(path)
+    return tuple(paths)
 
 
 class ContextUsageRing(QAbstractButton):
@@ -53,8 +96,8 @@ class ContextUsageRing(QAbstractButton):
 
         self.setAccessibleName("上下文占用")
         self.setAccessibleDescription("暂无用量数据")
-        self.setFocusPolicy(Qt.TabFocus)
-        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.clicked.connect(self._show_tooltip)
         self.setFixedSize(USAGE_RING_SIZE, USAGE_RING_SIZE)
         self.setMouseTracking(True)
@@ -73,8 +116,14 @@ class ContextUsageRing(QAbstractButton):
         # 只迁移业务快照。定时器、动画、浮层和信号连接由新实例独立持有。
         return {
             "usage": (
-                self._percent, self._used_tokens, self._budget_tokens, dict(self._compaction),
-                self._normal_tokens, self._compacted_tokens, list(self._breakdown), getattr(self, "_pruned_tokens", 0),
+                self._percent,
+                self._used_tokens,
+                self._budget_tokens,
+                dict(self._compaction),
+                self._normal_tokens,
+                self._compacted_tokens,
+                list(self._breakdown),
+                getattr(self, "_pruned_tokens", 0),
             ),
             "cache": dict(self._cache_data),
             "session": getattr(self, "_cache_session_id", ""),
@@ -157,7 +206,11 @@ class ContextUsageRing(QAbstractButton):
         target = float(self._percent)
         motion = self._arc_motion
         if animate and self.isVisible() and self._budget_tokens and target and Animations.motion_enabled():
-            if motion is not None and motion.state() == motion.Running and motion.endValue() == target:
+            if (
+                motion is not None
+                and motion.state() == QAbstractAnimation.State.Running
+                and motion.endValue() == target
+            ):
                 self.update()
                 return
             if abs(target - self._shown_percent) >= 2:
@@ -191,8 +244,10 @@ class ContextUsageRing(QAbstractButton):
     ):
         switched = session_id != self._cache_session_id
         # 聚合命中率可能连续相同，按本轮新增命中次数触发，历史快照不重播。
-        new_hit = live and cache_hits > 0 and (
-            not self._cache_live or requests < self._requests or cache_hits > self._cache_hits
+        new_hit = (
+            live
+            and cache_hits > 0
+            and (not self._cache_live or requests < self._requests or cache_hits > self._cache_hits)
         )
         self._cache_session_id = session_id
         self._cache_pending = pending
@@ -360,17 +415,19 @@ class ContextUsageRing(QAbstractButton):
     def leaveEvent(self, a0):
         self._hide_tooltip()
 
-    def focusOutEvent(self, event):
+    def focusOutEvent(self, e):
         self._hide_tooltip()
-        super().focusOutEvent(event)
+        super().focusOutEvent(e)
 
-    def keyPressEvent(self, event):
-        if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+    def keyPressEvent(self, e):
+        if e is None:
+            return
+        if e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             self.click()
-        elif event.key() == Qt.Key_Escape and self._tooltip_obj is not None and self._tooltip_obj.isVisible():
+        elif e.key() == Qt.Key.Key_Escape and self._tooltip_obj is not None and self._tooltip_obj.isVisible():
             self._hide_tooltip()
         else:
-            super().keyPressEvent(event)
+            super().keyPressEvent(e)
 
     def showEvent(self, a0):
         super().showEvent(a0)
@@ -395,8 +452,7 @@ class ContextUsageRing(QAbstractButton):
         painter.save()
         painter.translate(center)
         painter.scale(_WATER_RADIUS, _WATER_RADIUS)
-        sphere = QPainterPath()
-        sphere.addEllipse(QRectF(-1, -1, 2, 2))
+        sphere, shade, glint = _water_sphere()
         painter.setClipPath(sphere)
         phase = self._wave_phase
         level = self._water_level
@@ -411,26 +467,21 @@ class ContextUsageRing(QAbstractButton):
         # 极低的正命中至少留约一像素；浮层始终使用原始数值。
         surface = 1 - 2 * max(0.06, level)
         amplitude = 0.085 * min(1.0, (1 - level) * 10) if self._wave_timer.isActive() else 0.0
-        for back in (True, False):
-            water = QPainterPath()
+        if amplitude:
+            back, water = QPainterPath(), QPainterPath()
+            back.moveTo(-1, 1)
             water.moveTo(-1, 1)
-            for i in range(17):
-                x = i / 8 - 1
-                if back:
-                    y = surface - 0.045 + amplitude * sin(3.1 * x - phase)
-                else:
-                    y = surface + amplitude * (sin(3.8 * x + phase) + 0.33 * sin(6.4 * x - phase))
-                water.lineTo(x, y)
-            water.lineTo(1, 1)
-            water.closeSubpath()
-            if back:
-                tint = QColor(light)
-                tint.setAlpha(110)
-                painter.fillPath(water, tint)
-        painter.setClipPath(water, Qt.IntersectClip)
-        base = QRadialGradient(-0.2, min(0.9, surface + 0.42), 1.45)
-        base.setColorAt(0, QColor(light))
-        base.setColorAt(1, QColor(dark))
+            for x, a, b, c in _WAVE_POINTS:
+                back.lineTo(x, surface - 0.045 + amplitude * sin(a - phase))
+                water.lineTo(x, surface + amplitude * (sin(b + phase) + 0.33 * sin(c - phase)))
+            for path in (back, water):
+                path.lineTo(1, 1)
+                path.closeSubpath()
+        else:
+            back, water = _flat_water(surface)
+        tint, base = _water_colors(dark, light, min(0.9, surface + 0.42))
+        painter.fillPath(back, tint)
+        painter.setClipPath(water, Qt.ClipOperation.IntersectClip)
         painter.fillPath(sphere, base)
 
         if level >= 0.9:
@@ -438,10 +489,11 @@ class ContextUsageRing(QAbstractButton):
             strength = min(1.0, (level - 0.9) * 20)
             for offset, color in ((0, "#006777"), (2.1, "#66ffe0"), (4.2, "#c2ffdb")):
                 angle = phase + offset
+                dx, dy = cos(angle), sin(angle)
                 painter.save()
-                painter.translate(0.36 * cos(angle), 0.46 * sin(angle))
-                painter.rotate(-32 + 22 * sin(angle))
-                painter.scale(1.25, 0.38 + 0.1 * cos(angle))
+                painter.translate(0.36 * dx, 0.46 * dy)
+                painter.rotate(-32 + 22 * dy)
+                painter.scale(1.25, 0.38 + 0.1 * dx)
                 glow = QRadialGradient(0, 0, 1)
                 tint = QColor(color)
                 alpha = 215 if not offset else 155
@@ -458,21 +510,16 @@ class ContextUsageRing(QAbstractButton):
             pos = 3.2 * progress - 1.6
             beam = QLinearGradient(pos - 0.55, 0, pos + 0.33, -0.44)
             peak = QColor(225, 255, 246, round(185 * sin(progress * tau / 2)))
-            beam.setColorAt(0, Qt.transparent)
+            beam.setColorAt(0, Qt.GlobalColor.transparent)
             beam.setColorAt(0.5, peak)
-            beam.setColorAt(1, Qt.transparent)
+            beam.setColorAt(1, Qt.GlobalColor.transparent)
             painter.fillPath(sphere, beam)
-        shade = QRadialGradient(0, 0, 1)
-        shade.setColorAt(0.58, Qt.transparent)
-        shade.setColorAt(1, QColor(0, 30, 39, 130))
         painter.fillPath(sphere, shade)
-        glint = QRadialGradient(-0.38, -0.55, 0.32)
-        glint.setColorAt(0, QColor(223, 255, 246, 94))
-        glint.setColorAt(1, Qt.transparent)
         painter.fillPath(sphere, glint)
         painter.restore()
 
-    def paintEvent(self, a0):
+    # 离屏热更新检查通过此签名定位绘制入口，保留原参数名。
+    def paintEvent(self, a0):  # pyright: ignore[reportIncompatibleMethodOverride]
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
 
@@ -491,7 +538,7 @@ class ContextUsageRing(QAbstractButton):
             painter.setPen(QPen(ink, stroke_w))
             painter.drawEllipse(rect)
             painter.translate(cx, cy)
-            painter.setPen(QPen(ink, 2, Qt.SolidLine, Qt.RoundCap))
+            painter.setPen(QPen(ink, 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             painter.drawPoint(0, -5)
             painter.drawLine(0, 0, 0, 5)
             return

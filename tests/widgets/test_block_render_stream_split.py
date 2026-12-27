@@ -105,3 +105,88 @@ def test_short_text_not_split():
     """短文本不拆：拆了只增加节点数与 patch 数量，没有收益。"""
     text = PARA * 3  # ~600 字符，低于 _SPLIT_MIN_CHARS
     assert len(_content_blocks(text)) == 1
+
+
+def test_appended_segments_match_fresh_render_at_every_boundary():
+    """逐批比对全部 HTML、DOM 键和思考序号，包括合并、改写、回退和淘汰。"""
+    chunks = [
+        PARA * 14,
+        "\n\n\n",
+        LIST,
+        LIST,
+        QUOTE,
+        QUOTE,
+        "~~~python\nvalue = 1\n\n",
+        "print(value)\n~~~\n\n",
+        "正文\n\n<think>推理",
+        "</think>\n\n回答\n\n",
+        "<think>继续</think>\n\n末段",
+    ]
+    for capacity in (3, 64):
+        cache = BlockCache(max_entries=capacity)
+        text = ""
+        for chunk in chunks:
+            text += chunk
+            assert _content_blocks(text, cache) == _content_blocks(text)
+        for source in (text.replace("正文", "改写"), text[:1600], text, text + "</tool>"):
+            assert _content_blocks(source, cache) == _content_blocks(source)
+        cache.clear()
+        assert cache.prefix is None
+
+
+def test_stream_prefix_reuses_only_closed_paragraphs(monkeypatch):
+    from plugins.qt_frontend.widgets.render import block_render
+
+    cache = BlockCache()
+    text = PARA * 30
+    _content_blocks(text, cache)
+    calls = []
+    original = block_render.fingerprint
+
+    def counted(*parts):
+        calls.append(parts[0])
+        return original(*parts)
+
+    monkeypatch.setattr(block_render, "fingerprint", counted)
+    result = _content_blocks(text + "追加\n\n尾段", cache)
+    assert calls == ["text-seg", "text-tail"]
+    assert result == _content_blocks(text + "追加\n\n尾段")
+    _render(text, streaming=False, cache=cache)
+    assert cache.prefix is None
+
+
+def test_snapshot_recovers_evicted_paragraphs_at_correct_index():
+    ctx = RenderCtx(streaming=True)
+    cache = BlockCache(max_entries=3)
+    head = {"type": "text", "text": "开头"}
+    text = PARA * 24
+    first = render_message([head, {"type": "text", "text": text}], ctx, cache=cache)
+    blocks = [head, {"type": "text", "text": text + "尾部"}]
+    current = render_message(blocks, ctx, cache=cache, previous=first)
+    assert current == render_message(blocks, ctx)
+    assert len(cache) == 3
+    assert all(a is b for a, b in zip(first.content, current.content[:-1], strict=True))
+
+    # 调用方可能传入其它内容的快照，不能按下标直接套用。
+    other = render_message([head, {"type": "text", "text": text.replace("中文", "英文")}], ctx)
+    assert render_message(blocks, ctx, cache=cache, previous=other) == current
+
+
+def test_stream_checks_fence_registration_again_on_next_batch(monkeypatch):
+    from plugins.qt_frontend.widgets.render import block_render
+
+    seen = []
+    registered = set()
+
+    def is_renderer(lang):
+        seen.append(lang)
+        return lang in registered
+
+    monkeypatch.setattr(block_render, "_is_render_fence_lang", is_renderer)
+    cache = BlockCache()
+    text = PARA * 14 + FENCE_PY * 4
+    assert len(_content_blocks(text, cache)) > 1
+    assert seen == ["python"]
+    registered.add("python")
+    assert len(_content_blocks(text + "补充", cache)) == 1
+    assert seen == ["python", "python"]

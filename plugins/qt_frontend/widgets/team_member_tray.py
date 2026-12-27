@@ -21,7 +21,7 @@ from PyQt5.QtWidgets import (
 from ..utils.color_parse import parse_color
 from ..utils.appearance import get_font_family_css, get_icon, get_unified_font
 from ..utils.design_tokens import Animations, Colors, font_size_css, scale_font_size, scale_icon_size
-from ..utils.motion import retarget
+from ..utils.motion import HorizontalWheelMotion, retarget
 from .project_tray import TrayMenu
 from .tab_panel import _stable_text_hue
 
@@ -308,6 +308,7 @@ class _MemberListView(QListView):
         self.setMinimumWidth(0)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAccessibleName("团队成员，可横向滚动")
+        self._glide = HorizontalWheelMotion(self)
 
     def refresh_style(self):
         # 抽屉会跨会话重新挂载，列表和滚动条必须自带样式。
@@ -338,6 +339,7 @@ class _MemberListView(QListView):
         viewport, bar = self.viewport(), self.horizontalScrollBar()
         if viewport is None or bar is None:
             return
+        self._glide.stop()
         self.executeDelayedItemsLayout()
         width = self.gridSize().width()
         left = row * width
@@ -349,20 +351,12 @@ class _MemberListView(QListView):
     def wheelEvent(self, e: QWheelEvent | None):
         if e is None:
             return
-        event = e
-        delta = event.pixelDelta().x() or event.pixelDelta().y()
-        if not delta:
-            angle = event.angleDelta()
-            delta = round((angle.x() or angle.y()) * self.gridSize().width() / 120)
-        bar = self.horizontalScrollBar()
-        if bar is None or bar.maximum() == 0:
-            event.ignore()
-            return
-        if delta:
-            bar.setValue(bar.value() - delta)
-            event.accept()
-            return
-        super().wheelEvent(event)
+        if not self._glide.handle_wheel(e, self.gridSize().width()):
+            e.ignore()
+
+    def hideEvent(self, a0):
+        self._glide.stop()
+        super().hideEvent(a0)
 
 
 class _MemberMenu(TrayMenu):

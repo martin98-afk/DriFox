@@ -342,6 +342,86 @@ def test_update_ticket_and_persistent_ceiling(tmp_path, monkeypatch):
     assert not list(instance._cache_dir.iterdir())
 
 
+def test_update_all_one_ticket_separate_download_checks(tmp_path, monkeypatch):
+    from ui import review
+
+    first = {name: {**_meta(name), "capabilities": []} for name in ("demo", "base", "same")}
+    packages = dict(first)
+    ctl, instance, queue, unloads = _local_market(tmp_path, monkeypatch, packages)
+    ctl._all_plugins = list(first.values())
+    for name in first:
+        ticket = ctl.install(name)["review"]["ticket"]
+        assert ctl.confirm_install(name, ticket)["ok"] and queue.pop()()
+    ctl._version_map = instance.get_installed_map()
+    ctl._installed_set = set(ctl._version_map)
+    for name, caps in zip(first, (["session.read"], ["session.write"], [])):
+        packages[name] = {**_meta(name, "2.0"), "capabilities": caps}
+    ctl._all_plugins = list(packages.values())
+    result = ctl.update_all()
+    assert not queue and result["review_required"]
+    batch = result["review"]
+    assert batch["total"] == 3
+    assert [(p["name"], p["added"]) for p in batch["changes"]] == [
+        ("demo", ["session.read"]), ("base", ["session.write"]),
+    ]
+    ticket = batch["ticket"]
+    assert not ctl.confirm_update_all("wrong")["ok"] and not queue
+    assert ctl.confirm_update_all(ticket)["ok"] and len(queue) == 3
+    assert not ctl.confirm_update_all(ticket)["ok"]
+    # 下载包不能继承同批其他插件的授权，也不能借无新增项偷偷扩权。
+    packages["base"] = {**packages["base"], "capabilities": ["session.read"]}
+    packages["same"] = {**packages["same"], "capabilities": ["session.write"]}
+    assert [job() for job in queue] == [True, False, False]
+    assert unloads == ["demo"]
+    assert b"session.read" in review.record_path(instance._plugins_dir / "demo").read_bytes()
+    for name in ("base", "same"):
+        assert instance._read_manifest_at(instance._plugins_dir / name) == first[name]
+
+
+def test_update_all_cancel_stale_and_unchanged(monkeypatch):
+    local = {**_meta(), "capabilities": []}
+    ctl = _new_ctl(monkeypatch, local_manifests={"demo": local})
+    meta = {**_meta(version="2.0"), "capabilities": ["session.write"]}
+    ctl._all_plugins = [meta]
+    ctl._installed_set = {"demo"}
+    ctl._version_map = {"demo": "1.0.0"}
+    queued = []
+    monkeypatch.setattr(ctl, "_async_update", lambda p, **kw: queued.append(p["name"]))
+    ticket = ctl.update_all()["review"]["ticket"]
+    assert ctl.confirm_update_all(ticket, cancel=True)["ok"]
+    assert not ctl.confirm_update_all(ticket)["ok"] and not queued
+    ticket = ctl.update_all()["review"]["ticket"]
+    meta["source"]["ref"] = "other"
+    assert not ctl.confirm_update_all(ticket)["ok"] and not queued
+    meta["capabilities"] = []
+    assert ctl.update_all()["ok"] and queued == ["demo"]
+
+
+def test_update_all_waits_for_old_index_and_skips_unreadable(monkeypatch):
+    local = {n: {**_meta(n), "capabilities": []} for n in ("demo", "base")}
+    ctl = _new_ctl(monkeypatch, local_manifests=local)
+    ctl._all_plugins = [_meta(n, "2.0") for n in local]
+    ctl._installed_set = set(local)
+    ctl._version_map = {n: "1.0.0" for n in local}
+    queued, events = [], []
+    monkeypatch.setattr(ctl, "_async_update", lambda p, **kw: queued.append(p["name"]))
+    monkeypatch.setattr(ctl, "_start_review_manifest_fetch", lambda name, meta: True)
+    ctl.install_review.connect(events.append)
+    pending = ctl.update_all()
+    assert pending["review_pending"] and not queued
+    ticket = pending["review"]["ticket"]
+    assert not ctl.confirm_update_all(ticket)["ok"]
+    demo, base = ctl._all_plugins
+    ctl._on_review_fetched(ctl._review_key(demo), "demo", {"capabilities": ["ui.notify"]}, "")
+    assert not events and not queued
+    ctl._on_review_fetched(ctl._review_key(base), "base", None, "offline")
+    assert len(events) == 1 and not queued
+    batch = events[0]["review"]
+    assert batch["ticket"] == ticket and batch["skipped"] == ["base"]
+    assert batch["changes"][0]["added"] == ["ui.notify"]
+    assert ctl.confirm_update_all(ticket)["ok"] and queued == ["demo"]
+
+
 def test_dependency_review_does_not_inherit_parent_or_changed_source(tmp_path, monkeypatch):
     dep = {**_meta("base"), "capabilities": ["session.read"]}
     app = {**_meta(), "dependencies": {"plugins": {"base": "*"}}, "capabilities": ["session.write"]}

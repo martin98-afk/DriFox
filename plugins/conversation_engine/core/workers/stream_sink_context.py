@@ -90,16 +90,21 @@ class StreamSinkContext:
     # ---------- 属性代理 ----------
 
     def __getattr__(self, name: str) -> Any:
-        runtime = object.__getattribute__(self, "_runtime") if name in self._RUNTIME_FIELDS else None
-        if runtime is not None and name in runtime:
-            return runtime[name]
-        worker = object.__getattribute__(self, "_worker")
-        wdict = getattr(worker, "__dict__", {})
+        # 每个增量都会反复读取这些状态。直接查当前 worker，不能缓存取消标志或可替换的列表。
         mapped = _ATTR_MAP.get(name)
         if mapped is not None:
-            if mapped in wdict:
-                return wdict[mapped]
-            return getattr(worker, mapped)
+            worker = self._worker
+            try:
+                return worker.__dict__[mapped]
+            except KeyError, AttributeError:
+                return getattr(worker, mapped)
+        # 构造完成前缺失内部属性时不能再次进入 __getattr__。
+        if name in ("_worker", "_runtime"):
+            raise AttributeError(name)
+        if name in self._RUNTIME_FIELDS and name in self._runtime:
+            return self._runtime[name]
+        worker = self._worker
+        wdict = getattr(worker, "__dict__", {})
         if name == "reasoning_content":
             # 原 worker 属性 `_reasoning_content`（_ATTR_MAP 里名为 reasoning_content_attr，
             # 此处为 sink 的直读名保留专用分支）
@@ -113,18 +118,17 @@ class StreamSinkContext:
         raise AttributeError(f"StreamSinkContext 无属性 {name!r}（worker 亦无 {private!r}）")
 
     def __setattr__(self, name: str, value: Any) -> None:
-        if name.startswith("_") and name in ("_worker", "_runtime"):
+        mapped = _ATTR_MAP.get(name)
+        if mapped is not None:
+            setattr(self._worker, mapped, value)
+            return
+        if name in ("_worker", "_runtime"):
             object.__setattr__(self, name, value)
             return
         if name in self._RUNTIME_FIELDS:
-            runtime = object.__getattribute__(self, "_runtime")
-            runtime[name] = value
+            self._runtime[name] = value
             return
-        mapped = _ATTR_MAP.get(name)
-        worker = object.__getattribute__(self, "_worker")
-        if mapped is not None:
-            setattr(worker, mapped, value)
-            return
+        worker = self._worker
         private = f"_{name}"
         # 已登记映射直接写；未登记的名字经 __dict__ 判定（hasattr 在未初始化 PyQt 对象上会抛）
         if private in getattr(worker, "__dict__", {}):

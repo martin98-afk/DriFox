@@ -1,4 +1,4 @@
-"""大模块的语法比较与编译复用监听器的独立解释器，避免长时间占用 Qt 的 GIL。"""
+"""大模块的语法比较与编译复用监听器的独立编译器，避免长时间占用 Qt 的 GIL。"""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ def _analyze_in_worker(engine, filename, module_name, source, old, optimize):
             return [pack(item) for item in value]
         return value
 
-    # 仅在独立解释器中合并大批临时 AST 的循环回收。禁止改变宿主的 GC 设置。
+    # 仅在独立编译器中合并大批临时 AST 的循环回收。禁止改变宿主的 GC 设置。
     collect = gc.isenabled() and sys.implementation.name == "cpython" and max(len(source), len(old)) >= 128 * 1024
     if collect:
         gc.disable()

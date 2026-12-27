@@ -41,6 +41,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
@@ -120,7 +121,7 @@ def _standalone_ui(path, name):
                 return None
             item = {"id": ast.literal_eval(call.args[1])}
             for kw in call.keywords:
-                if kw.arg not in (("title", "container") if kind == "cards" else ("title",)):
+                if kw.arg is None or kw.arg not in (("title", "container") if kind == "cards" else ("title",)):
                     return None
                 item[kw.arg] = ast.literal_eval(kw.value)
             if not all(isinstance(value, str) for value in item.values()):
@@ -943,7 +944,8 @@ class PluginManager:
             entries = []
             for child in children:
                 try:
-                    mtime = child.stat().st_mtime_ns if include_mtime else 0
+                    # Windows 枚举结果可能仍是新建子目录时的旧时间，导致重启时误判缓存失效。
+                    mtime = os.stat(child.path).st_mtime_ns if include_mtime else 0
                 except OSError:
                     mtime = -1
                 entries.append((child.name, mtime))
@@ -953,6 +955,11 @@ class PluginManager:
                         st = os.lstat(path)
                         if os.path.islink(os.path.dirname(path)):
                             continue
+                        # Windows 路径查询的 ctime 是创建时间。只取普通文件句柄元数据，
+                        # 不读正文，仍能识别保留 mtime 的等长改写。
+                        if os.name == "nt" and stat.S_ISREG(st.st_mode):
+                            with open(path, "rb", buffering=0) as manifest:
+                                st = os.fstat(manifest.fileno())
                     except OSError:
                         continue
                     manifests.append((path, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
@@ -1674,6 +1681,12 @@ class PluginManager:
         """检查插件是否启用"""
         return name in self._get_enabled_set()
 
+    def runtime_snapshots(self, plugins: List[PluginInfo]) -> dict[str, dict]:
+        """按同一次列表读取的启用集和组件开关生成回执，不跨刷新缓存。"""
+        enabled = self._get_enabled_set()
+        disabled = self.disabled_keys()
+        return {p.name: p.runtime.snapshot(p, p.name in enabled and not p.disabled_by_user, disabled) for p in plugins}
+
     def runtime_snapshot(self, name: str) -> dict | None:
         """读取已有装卸回执，不加载插件、不触发扫描。"""
         plugin = self.get_plugin(name)
@@ -2149,7 +2162,7 @@ class PluginManager:
 
         与 _scan_plugins 的单目录版本，复用相同逻辑但不遍历兄弟目录。
         """
-        if not plugin_dir.exists() or not plugin_dir.is_dir():
+        if not plugin_dir.is_dir():
             return None
 
         # 支持两种清单格式
@@ -2158,8 +2171,8 @@ class PluginManager:
         if not manifest_path.exists():
             manifest_path = plugin_dir / ".claude-plugin" / "plugin.json"
             manifest_format = "claude"
-        if not manifest_path.exists():
-            return None
+            if not manifest_path.exists():
+                return None
 
         try:
             parsed = _read_manifest_revision(manifest_path)
@@ -2482,9 +2495,10 @@ class PluginManager:
         """
         from drifox_zero.plugin_deps import declared_of, topo_order
 
-        names = list(self._plugins)
-        deps = {n: list(declared_of(p)) for n, p in self._plugins.items()}
-        return [self._plugins[n] for n in topo_order(names, deps)]
+        deps = {n: declared for n, p in self._plugins.items() if (declared := declared_of(p))}
+        if not deps:
+            return list(self._plugins.values())
+        return [self._plugins[n] for n in topo_order(self._plugins, deps)]
 
     # ============================================================
     # 资源路径查询（供各子系统使用）
@@ -2553,37 +2567,7 @@ class PluginManager:
         解决 ShortcutManager 写入自定义快捷键后 user-custom 插件未注册
         导致自定义文件不被加载的问题。
         """
-        result = []
-        name_order: Dict[str, int] = {}
-
-        for plugin in self._iter_enabled_plugins("commands"):
-            cmd_dir = plugin.path / "commands"
-            if not cmd_dir.exists():
-                continue
-            for md_file in sorted(cmd_dir.glob("*.md")):
-                if md_file.stem in name_order:
-                    idx = name_order[md_file.stem]
-                    result[idx] = md_file
-                else:
-                    name_order[md_file.stem] = len(result)
-                    result.append(md_file)
-
-        # 始终包含 user-custom 命令目录（最高优先级，覆盖所有其他插件）
-        # 安全模式只加载系统插件，user-custom 也是用户侧内容
-        if not self._safe_mode:
-            from ..dependencies import base_paths
-
-            user_custom_cmd = base_paths.get_app_data_dir() / "plugins" / "user-custom" / "commands"
-            if user_custom_cmd.exists():
-                for md_file in sorted(user_custom_cmd.glob("*.md")):
-                    if md_file.stem in name_order:
-                        idx = name_order[md_file.stem]
-                        result[idx] = md_file
-                    else:
-                        name_order[md_file.stem] = len(result)
-                        result.append(md_file)
-
-        return result
+        return self._get_md_files("commands")
 
     def get_command_files_for_plugin(self, plugin_name: str) -> List[Path]:
         """只获取指定插件的命令文件（精准重载用，不走全量遍历）。
@@ -2766,38 +2750,22 @@ class PluginManager:
 
         始终包含 user-custom 插件对应子目录（即使插件清单不存在）。
         """
-        files: List[Path] = []
-        seen: Set[str] = set()
+        # 字典替换同名值不会改变首次出现的位置，覆盖时无需再逐项查找旧路径。
+        files: dict[str, Path] = {}
+
+        def include(folder: Path) -> None:
+            if folder.exists():
+                for path in sorted(folder.glob("*.md")):
+                    files[path.stem] = path
 
         for plugin in self._iter_enabled_plugins(subdir):
-            d = plugin.path / subdir
-            if not d.exists():
-                continue
-            for md_file in sorted(d.glob("*.md")):
-                if md_file.stem not in seen:
-                    seen.add(md_file.stem)
-                    files.append(md_file)
-                else:
-                    idx = next(i for i, f in enumerate(files) if f.stem == md_file.stem)
-                    files[idx] = md_file
+            include(plugin.path / subdir)
 
-        # 始终包含 user-custom 对应子目录（最高优先级，覆盖所有其他插件）
-        # 安全模式只加载系统插件，跳过用户自定义内容
-        if self._safe_mode:
-            return files
-        from ..dependencies import base_paths
+        if not self._safe_mode:
+            from ..dependencies import base_paths
 
-        user_custom_sub = base_paths.get_app_data_dir() / "plugins" / "user-custom" / subdir
-        if user_custom_sub.exists():
-            for md_file in sorted(user_custom_sub.glob("*.md")):
-                if md_file.stem not in seen:
-                    seen.add(md_file.stem)
-                    files.append(md_file)
-                else:
-                    idx = next(i for i, f in enumerate(files) if f.stem == md_file.stem)
-                    files[idx] = md_file
-
-        return files
+            include(base_paths.get_app_data_dir() / "plugins" / "user-custom" / subdir)
+        return list(files.values())
 
     # ============================================================
     # MCP 配置合并

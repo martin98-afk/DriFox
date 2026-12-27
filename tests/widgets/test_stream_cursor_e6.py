@@ -435,3 +435,54 @@ def test_mixed_text_reasoning_interleave(qapp):
     kinds = [(b["type"], b.get("text") or b.get("content")) for b in card._content_data]
     assert kinds == [("reasoning", "R1"), ("text", "T1"), ("reasoning", "R2"), ("text", "T2")]
     assert all(not b.get("_pend") for b in card._content_data)
+
+
+def test_fence_scan_skips_inline_markers_and_preserves_indentation():
+    state = {}
+    text = "行内 ``` 示例\n" * 100 + "正文 ``` ~~~\n\u3000\t~~~~html ``` \r\n  ```python~~~\n```\n~~"
+    assert list(mc.MessageCard._fence_candidates(state, text)) == [
+        ("~~~~html ```", "\u3000\t"),
+        ("```python~~~", "  "),
+        ("```", ""),
+    ]
+    assert state == {"last_line": "```", "fence_carry": "~~"}
+
+
+def test_stream_paragraph_offsets_preserve_uncommitted_newlines():
+    from plugins.qt_frontend.widgets.card_render_core import _extract_closed_segments
+
+    for leading in range(7):
+        for between in range(2, 8):
+            for trailing in range(8):
+                md = "\n" * leading + "甲" + "\n" * between + "乙" + "\n" * trailing + "尾"
+                first = "\n" * (leading % 2) + "甲"
+                expected = [first]
+                stable = leading + 3
+                if trailing >= 2:
+                    expected.append("\n" * (between % 2) + "乙")
+                    stable = leading + between + 4
+                assert _extract_closed_segments(md) == (stable, expected)
+    assert _extract_closed_segments("\n" * 1001) == (0, [])
+
+
+def test_only_pending_fence_needs_a_plugin_lookup(qapp, qtbot, monkeypatch):
+    card = _make_card()
+    qtbot.addWidget(card)
+    calls = []
+    languages = {"weather"}
+
+    def registered(language):
+        calls.append(language)
+        return language in languages
+
+    monkeypatch.setattr(mc, "_is_render_fence_lang", registered)
+    card._proto_state_reset()
+    state = card._proto_state
+    text = "```python\nprint(1)\n```\n" * 200 + "~~~weather\n内容\n"
+    assert card._proto_scan_chunk(state, text)[3]
+    assert card._proto_scan_chunk(state, "续写\n")[3]
+    assert not card._proto_scan_chunk(state, "~~~\n")[3]
+    assert calls == ["weather"]
+    languages.clear()
+    assert not card._proto_scan_chunk(state, "~~~weather\n内容\n")[3]
+    assert calls == ["weather", "weather"]

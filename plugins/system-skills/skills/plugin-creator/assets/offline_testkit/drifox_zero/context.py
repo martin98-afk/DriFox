@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, AsyncExitStack, contextmanager
 from types import FunctionType
@@ -498,19 +499,29 @@ class Context:
         if not callable(callback):
             raise TypeError("事件监听器必须可调用")
         listeners = self.registry._listeners
+        lock = self.registry._lock
+        scope = self._scope
         token = object()
 
         def subscribe():
-            with self.registry._lock:
-                if not self.closed and not removed:
-                    if prepend:
-                        listeners[event] = {token: take, **listeners.get(event, {})}
-                    else:
-                        listeners.setdefault(event, {})[token] = take
+            with lock:
+                if scope.closed or removed:
+                    return
+                handlers = listeners.get(event)
+                # 普通事件仍用 dict。只在首次前插时升级，后续前插与退订均无需复制整表。
+                if prepend:
+                    if not isinstance(handlers, OrderedDict):
+                        handlers = listeners[event] = OrderedDict(handlers or {})
+                    handlers[token] = take
+                    handlers.move_to_end(token, last=False)
+                else:
+                    if handlers is None:
+                        handlers = listeners[event] = {}
+                    handlers[token] = take
 
         def unsubscribe():
             nonlocal removed
-            with self.registry._lock:
+            with lock:
                 removed = True
                 if handlers := listeners.get(event):
                     handlers.pop(token, None)
@@ -518,7 +529,8 @@ class Context:
                         listeners.pop(event, None)
 
         def claim():
-            if self._scope.closed or removed or token not in listeners.get(event, ()):
+            # take 只通过已提交的监听表发布。退订在同一把锁下标记失效，旧快照也能观察到。
+            if scope.closed or removed:
                 return None
             if once:
                 remove()
@@ -527,10 +539,10 @@ class Context:
         def take(*, locked=False):
             if locked:
                 return claim()
-            with self.registry._lock:
+            with lock:
                 return claim()
 
-        with self.registry._lock:
+        with lock:
             removed = False
             remove = self.on_dispose(unsubscribe)
             # 试载和嵌套挂载期间，旧实例仍是唯一可以接收事件的一代。
@@ -569,7 +581,9 @@ class Context:
                 return [None]
             return [fn(*args, **kwargs) if kwargs else fn(*args)]
         # 前一个回调可以移除后一个，因此不能提前认领整批。
-        return [fn(*args, **kwargs) if (fn := take()) is not None else None for take in pending]
+        if kwargs:
+            return [fn(*args, **kwargs) if (fn := take()) is not None else None for take in pending]
+        return [fn(*args) if (fn := take()) is not None else None for take in pending]
 
     async def emit_async(self, event: str, *args, **kwargs) -> list:
         """并发执行全部监听器。收齐所有结果后按登记顺序返回，失败时统一报告。"""

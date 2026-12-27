@@ -60,7 +60,7 @@ from PyQt5.QtWidgets import (
 
 from ..utils import project_changed
 from ..utils.design_tokens import Animations, Colors, font_size_css, qcolor_from_token
-from ..utils.motion import retarget
+from ..utils.motion import HorizontalWheelMotion, retarget
 from ..utils.appearance import get_font_family_css
 from ..utils.app_icon import AppIcon
 from loguru import logger
@@ -174,9 +174,7 @@ class _TabScrollArea(QScrollArea):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._glide = QVariantAnimation(self)
-        self._glide.valueChanged.connect(self._scroll_frame)
-        self.horizontalScrollBar().rangeChanged.connect(self.stop_glide)
+        self._glide = HorizontalWheelMotion(self)
 
     def stop_glide(self):
         self._glide.stop()
@@ -185,29 +183,9 @@ class _TabScrollArea(QScrollArea):
         self.stop_glide()
         super().hideEvent(event)
 
-    def _scroll_frame(self, value):
-        self.horizontalScrollBar().setValue(round(value))
-
     def wheelEvent(self, event) -> None:
-        bar = self.horizontalScrollBar()
-        pixel = event.pixelDelta()
-        delta = pixel.x() or pixel.y() or event.angleDelta().y() or event.angleDelta().x()
-        if not delta or bar.maximum() <= 0:
+        if not self._glide.handle_wheel(event):
             super().wheelEvent(event)
-            return
-        event.accept()
-        current = bar.value()
-        # 触控板自带惯性，高精度滚轮也要跟手。只对离散整格滚轮补间。
-        if not pixel.isNull() or event.phase() != Qt.NoScrollPhase or abs(delta) < 120 or not self.isVisible():
-            self.stop_glide()
-            bar.setValue(current - delta)
-            return
-        origin = current
-        if self._glide.state() and (self._glide.endValue() - current) * delta < 0:
-            origin = round(self._glide.endValue())
-        target = max(bar.minimum(), min(origin - delta, bar.maximum()))
-        if not retarget(self._glide, current, target, duration=Animations.HOVER_MS, curve=Animations.EASE_OUT):
-            bar.setValue(target)
 
 
 class _WorkbenchTabMenu(QMenu):
@@ -2284,7 +2262,8 @@ class WorkbenchPanel(QWidget):
         if direction != 0:
             switched = self._slide.switch(index, direction, on_switched=self.refresh_current_page_data)
         if not switched:
-            self._slide.finish_now()
+            # 直接切到新目标时，不能先显示并刷新已经过时的中间页。
+            self._slide.finish_now(commit=not changed)
             self._stack.setCurrentIndex(index)
         # 逻辑选中先于高亮/胶囊写入：两者都读它，且滑动段1 stack 仍是旧页
         self._logical_index = index

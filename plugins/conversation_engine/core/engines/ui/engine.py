@@ -1053,11 +1053,6 @@ class UIEngine(BaseEngine):
         if project_request and _ui_view.compaction_cache != checkpoint:
             api_prompt_tokens = 0
 
-        approx_messages: List[Dict] = []
-        if system_prompt:
-            approx_messages.append({"role": "system", "content": system_prompt})
-        approx_messages.extend(_projected)
-
         # 估算总量：系统提示 + 全部消息 + 工具定义（含模型分词校正系数）
         # est_total = sum(per_message_tokens) + tools_tokens，保证与下方 breakdown 之和
         # 内部自洽（scale 等比缩放基线准确）。
@@ -1066,13 +1061,12 @@ class UIEngine(BaseEngine):
         system_tokens = 0
         user_tokens = assistant_tokens = tool_tokens = hook_tokens = 0
         est_raw = tools_tokens
-        _body = approx_messages
-        if system_prompt and approx_messages and approx_messages[0].get("role") == "system":
-            system_tokens = base_tokens.per_message_tokens(approx_messages[0], model, ratio)
+        per_message = base_tokens.per_message_tokens
+        if system_prompt:
+            system_tokens = per_message({"role": "system", "content": system_prompt}, model, ratio)
             est_raw += system_tokens
-            _body = approx_messages[1:]
-        for msg in _body:
-            t = base_tokens.per_message_tokens(msg, model, ratio)
+        for msg in _projected:
+            t = per_message(msg, model, ratio)
             est_raw += t
             if msg.get("_hook_event"):
                 hook_tokens += t
@@ -1129,7 +1123,7 @@ class UIEngine(BaseEngine):
                     used_tokens = reported_tokens
                 else:
                     new_msgs = session.messages[api_message_count:]
-                    delta = sum(base_tokens.per_message_tokens(m, model, ratio) for m in new_msgs)
+                    delta = sum(per_message(m, model, ratio) for m in new_msgs)
                     used_tokens = api_prompt_tokens + int(delta * calibration)
             else:
                 used_tokens = api_prompt_tokens
@@ -1169,7 +1163,7 @@ class UIEngine(BaseEngine):
             summary_msg = checkpoint.get("summary_message")
             if summary_msg:
                 # 性能优化（O-01）：per_message_tokens 直接处理单条 summary_msg
-                compacted_tokens = min(used_tokens, base_tokens.per_message_tokens(summary_msg, model, ratio))
+                compacted_tokens = min(used_tokens, per_message(summary_msg, model, ratio))
                 normal_tokens = used_tokens - compacted_tokens
             else:
                 summarized_count = compaction.get("summarized_count", 0)

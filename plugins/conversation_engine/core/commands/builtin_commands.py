@@ -24,6 +24,8 @@ function 类型仅使用 frontmatter，内容可为空
 
 import json
 import time
+from copy import deepcopy
+from functools import lru_cache
 from hashlib import md5
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -410,6 +412,20 @@ def _parse_raw_params_to_command_params(raw: any, mutex_groups: dict = None) -> 
     return params
 
 
+@lru_cache(maxsize=128)
+def _parse_frontmatter(source: str):
+    return yaml.safe_load(source)
+
+
+def _load_frontmatter(source: str):
+    """仅复用短 YAML 的解析结果。文件、正文和工具授权每次都按当前状态读取。"""
+    # 含锚点或显式标签的复杂对象交由原解析器直接处理，不保留跨次引用。
+    if len(source) > 4096 or "&" in source or "!" in source:
+        return yaml.safe_load(source)
+    # 参数、互斥组和提示词分段可能被调用方修改，不能让一个命令污染其它命令。
+    return deepcopy(_parse_frontmatter(source))
+
+
 def _load_command_file(file_path: Path) -> Optional[Dict[str, Any]]:
     """加载单个命令文件"""
     try:
@@ -434,7 +450,7 @@ def _load_command_file(file_path: Path) -> Optional[Dict[str, Any]]:
         frontmatter = "\n".join(lines[1:close_idx])
         body = "\n".join(lines[close_idx + 1 :]).strip()
 
-        meta = yaml.safe_load(frontmatter)
+        meta = _load_frontmatter(frontmatter)
         if not meta:
             return None
 
@@ -984,7 +1000,7 @@ def _register_one_agent_command(cmd_mgr: CommandManager, md_file) -> Optional[di
         body = "\n".join(lines[close_idx + 1 :]).strip()
 
         try:
-            meta = yaml.safe_load(frontmatter)
+            meta = _load_frontmatter(frontmatter)
         except Exception as e:
             logger.warning(f"[BuiltinCommands] YAML parse failed for {md_file}: {e}")
             return None

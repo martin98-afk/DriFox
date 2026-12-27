@@ -26,6 +26,7 @@
 - 会话行不带图标：项目根节点已经用项目 icon 表达了归属，再叠一层图标反而噪声。
 """
 
+from bisect import bisect_right
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
@@ -940,10 +941,21 @@ class WorkspaceTree(QWidget):
             bottom = top + (viewport.height() if viewport is not None else self.height())
             h = _SESSION_ROW_HEIGHT
             windows = []
-            for index, (spacer, items) in enumerate(self._spans):
+            start = 0
+            # 布局满足最小高度时等高占位互不重叠。直接查当前视口上方两行所属的段，
+            # 每次读取实时几何，外部页签改高无需另维护坐标缓存。布局尚未撑开时沿用全扫。
+            indexed = len(self._spans) > 8 and self.height() >= self._layout.minimumSize().height()
+            if indexed:
+                pos = bisect_right(self._spans, top - 2 * h, key=lambda span: span[0].geometry().y())
+                start = max(0, pos - 1)
+            for index in range(start, len(self._spans)):
+                spacer, items = self._spans[index]
                 rect = spacer.geometry()
-                first = max(0, (top - rect.y()) // h - 2)
-                end = min(len(items), (bottom - rect.y() + h - 1) // h + 2)
+                y = rect.y()
+                if indexed and y >= bottom + 2 * h:
+                    break
+                first = max(0, (top - y) // h - 2)
+                end = min(len(items), (bottom - y + h - 1) // h + 2)
                 if first < end:
                     windows.append((index, rect, first, end))
             if not refresh and windows == self._row_windows:

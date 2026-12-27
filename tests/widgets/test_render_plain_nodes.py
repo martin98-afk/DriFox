@@ -88,3 +88,46 @@ def test_single_line_paragraphs_skip_block_probes(monkeypatch):
     assert md.convert(source) == full.convert(source)
     assert "# 标题" in seen
     assert "普通内容" not in seen and "简介" not in seen
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "**说明** 支持中文、English 和 🦊",
+        "**a > b** 紧跟正文",
+        "**强调**",
+        "**未闭合",
+        "** 两侧空白 **",
+        "***三重*** 和 **多段**",
+        "**x_y** 加 `代码`",
+        "**标题** [链接][ref]",
+        "**a &amp; b** <b>HTML</b>",
+        r"**转义\*星号**",
+        "**标签**  \n第二行",
+        "**标签**\n    - 嵌套",
+    ],
+)
+def test_card_inline_html_matches_standard_for_labels(text):
+    from plugins.qt_frontend.widgets.card_markdown import new_card_markdown
+
+    reference = Markdown(extensions=["fenced_code", "nl2br", "tables"], output_format="html5")
+    card = new_card_markdown()
+    for source in (text, f"- {text}\n- 末项", f"| 甲 | 乙 |\n|---|---|\n| {text} | 数值 |", f"> {text}"):
+        source += "\n\n[ref]: https://example.org\n\n后续 **强调** 与 `code`"
+        expected = reference.reset().convert(source)
+        assert card.reset().convert(source) == expected
+        assert _thread_markdown().reset().convert(source) == expected
+
+
+def test_card_inline_respects_rules_registered_between_replies():
+    from markdown.inlinepatterns import SimpleTagInlineProcessor
+
+    from plugins.qt_frontend.widgets.card_markdown import new_card_markdown
+
+    card = new_card_markdown()
+    text = "~~文字~~ 与标签\n\n**标题** ~~删除~~"
+    original = card.convert(text)
+    card.inlinePatterns.register(SimpleTagInlineProcessor(r"(~~)(.+?)~~", "del"), "strike", 75)
+    assert card.reset().convert(text).count("<del>") == 2
+    card.inlinePatterns.deregister("strike")
+    assert card.reset().convert(text) == original

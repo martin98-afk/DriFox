@@ -9,8 +9,10 @@ user 根可覆盖 system 根同名实现（user > system，对齐 provider_loade
 from __future__ import annotations
 
 import copy
+import fnmatch
 import hashlib
 import importlib.util
+import os
 import sys
 import threading
 import time
@@ -152,7 +154,10 @@ def _entry_paths(directory: Path) -> tuple[Path, ...]:
         raise PermissionError(f"运行时组件目录不能是链接 {directory.name}")
     try:
         # glob 会吞掉权限等读取错误，不能因此把仍在工作的入口当成已删除。
-        return tuple(sorted(p for p in directory.iterdir() if p.match("*.py") and not p.name.startswith("_")))
+        # 先按平台的文件名规则筛选，只为入口构建 Path。排序仍由 Path 决定，
+        # 保持同名注册时的优先顺序；试载和发布前复核各自读取当下的目录。
+        names = fnmatch.filter(os.listdir(directory), "*.py")
+        return tuple(sorted(directory / name for name in names if not name.startswith("_")))
     except FileNotFoundError:
         return ()
 
@@ -295,6 +300,7 @@ class RuntimeComponentLoader:
         # （对齐 ProviderWatcher.scan_now 的 _scan_lock 模式）
         self._scan_lock = threading.Lock()
         self._module_journal: Optional[dict] = None
+        self._trial_owners: set[str] | None = None
         self._trial_sources: dict[Path, bytes] = {}
         self._trial_dirs: dict[Path, tuple[Path, ...]] = {}
         # 记录曾尝试注册的实现（含被高优先级根遮蔽者）。恢复时只执行确有空缺的文件。
@@ -427,6 +433,17 @@ class RuntimeComponentLoader:
         finally:
             self._scan_lock.release()
 
+    def _detach_owner(self, name: str) -> None:
+        """试载只复制要写的内层容器。跨根覆盖或恢复也可能写到目标之外的来源。"""
+        if self._trial_owners is None or name in self._trial_owners:
+            return
+        self._trial_owners.add(name)
+        if name in self._modules:
+            self._modules[name] = self._modules[name].copy()
+        source = f"plugin:{name}"
+        if source in self._occupied_by_source:
+            self._occupied_by_source[source] = self._occupied_by_source[source].copy()
+
     def _restore_displaced(self, rank: int, removed: set[str]) -> None:
         """新实现仍提供的 ID 无需恢复。跳过未被覆盖的插件及不再生效的来源。"""
         missing = removed.difference(self._occupied)
@@ -445,6 +462,7 @@ class RuntimeComponentLoader:
                     for item_id, item in current.__drifox_runtime_items__.items():
                         if item_id in missing and getattr(item, "id", None) == item_id:
                             proxy.register(item)
+                    self._detach_owner(name)
                     self._occupied_by_source[f"plugin:{name}"].update(proxy._occupied_items)
                 missing.difference_update(self._occupied)
                 if not missing:
@@ -458,9 +476,9 @@ class RuntimeComponentLoader:
         released = {item for item in items if self._occupied.get(item) == kind}
         for item in released:
             self._occupied.pop(item, None)
-        for path, (name, origin, _, _) in tuple(self._offers.items()):
-            if name == plugin_name and origin == kind:
-                del self._offers[path]
+        paths = [path for path, offer in self._offers.items() if offer.plugin == plugin_name and offer.kind == kind]
+        for path in paths:
+            del self._offers[path]
         from drifox_zero import turns
 
         for table in turns.snapshots(self._registry):
@@ -509,7 +527,8 @@ class RuntimeComponentLoader:
             return
         owned = self._occupied_by_source[f"plugin:{offer.plugin}"]
         if not any(item in owned and self._occupied.get(item) == offer.kind for item in offer.ids):
-            self._drop_module(offer.module, modules.pop(offer.module))
+            self._detach_owner(offer.plugin)
+            self._drop_module(offer.module, self._modules[offer.plugin].pop(offer.module))
 
     def reload_plugin(self, plugin_name: str) -> bool:
         """在私有注册表中执行整组 register，成功后在读者共用的锁内发布。"""
@@ -523,11 +542,13 @@ class RuntimeComponentLoader:
             staged._sources = self._sources.copy()
             staged._source_kind = self._source_kind.copy()
             staged._occupied = self._occupied.copy()
-            staged._occupied_by_source = {s: ids.copy() for s, ids in self._occupied_by_source.items()}
+            # 整个试载持有 _scan_lock。目标来源先从外层表移除，邻居在首次写入前分离。
+            staged._trial_owners = set()
+            staged._occupied_by_source = self._occupied_by_source.copy()
             staged._module_journal = {}
             staged._scope_changes = self._scope_changes
             staged._offers = self._offers.copy()
-            staged._modules = {owner: entries.copy() for owner, entries in self._modules.items()}
+            staged._modules = self._modules.copy()
             from ..managers.plugin_manager import PluginManager
 
             pm = PluginManager.get_instance()
@@ -613,8 +634,12 @@ class RuntimeComponentLoader:
                     paths = self._trial_dirs[component] = _entry_paths(component)
                 except OSError:
                     return False
+                if not paths:
+                    continue
+                # 与全量扫描一致，同一个根内的所有入口共用来源等级。
+                kind = _root_kind(root)
                 for py in paths:
-                    if not self._load_module(py, plugin_name, _root_kind(root)):
+                    if not self._load_module(py, plugin_name, kind):
                         return False
         self._restore_displaced(removed_rank, removed)
         return True
@@ -718,6 +743,7 @@ class RuntimeComponentLoader:
                 self._occupied = occupied
             # 注册成功（即使代理内部跳过）即记录 source，便于下次重扫清理
             with self._lock:
+                self._detach_owner(plugin_name)
                 modules = self._modules.setdefault(plugin_name, {})
                 self._track_module(mod_name, modules.get(mod_name))
                 modules[mod_name] = mod
@@ -771,7 +797,9 @@ class _RuntimeWatcher:
 
     def scan_now(self) -> None:
         self._loader.scan_roots()
-        self._sigs = self._snapshot()
+        # 常规启动由 watchfiles 接管，只有轮询线程会消费这份磁盘快照。
+        if self._thread is not None:
+            self._sigs = self._snapshot()
 
     def unload_plugin(self, plugin_name: str) -> None:
         """精准卸载单插件（透传 loader，不触发全量重扫）"""

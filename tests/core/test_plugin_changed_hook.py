@@ -238,3 +238,36 @@ class TestFormatToolChangesSchema:
             assert "MCP 工具" not in out
         finally:
             tr.unregister(probe)
+
+
+def test_snapshot_detects_nested_edits_and_mcp_changes(monkeypatch):
+    from types import SimpleNamespace
+
+    from plugins.conversation_engine import dependencies
+    from plugins.conversation_engine.core.hooks import hook_manager as hm
+
+    params = {"properties": {"a": {"type": "string"}}, "type": "object"}
+    tool = SimpleNamespace(name="edit", schema={"description": "编辑", "input_schema": params})
+    entries = [tool, SimpleNamespace(name="old", schema={})]
+    servers = [{"name": "a"}, {"name": "b", "enabled": False}]
+    monkeypatch.setattr(dependencies, "tools_registry", lambda: SimpleNamespace(list=entries.copy))
+    monkeypatch.setattr(dependencies, "extensions_manager", lambda: SimpleNamespace(get_mcp_servers=servers.copy))
+    monkeypatch.setattr(hm, "_plugin_snapshot_tools", None)
+    monkeypatch.setattr(hm, "_plugin_snapshot_mcp", None)
+    diff = hm._compute_plugin_snapshot_diff
+    assert diff() is None
+    tool.schema = {"function": {"description": "编辑", "parameters": dict(reversed(params.items()))}}
+    assert diff() is None
+    params["properties"]["a"]["type"] = "integer"
+    entries[1:] = [SimpleNamespace(name=name, schema={}) for name in ("z", "b")]
+    servers[0]["enabled"], servers[1]["enabled"] = False, True
+    assert diff() == {
+        "tools_added": ["b", "z"],
+        "tools_removed": ["old"],
+        "tools_updated": ["edit"],
+        "mcp_added": ["b"],
+        "mcp_removed": ["a"],
+    }
+    assert diff() is None
+    servers.clear()
+    assert diff()["mcp_removed"] == ["b"]

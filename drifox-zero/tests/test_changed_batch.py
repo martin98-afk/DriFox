@@ -65,6 +65,41 @@ class ChangedBatchTests(unittest.TestCase):
                     self.assertEqual(active(), 1)
                     self.assertEqual(ctx["panel:read"](), 1)
 
+    def test_batch_snapshot_budget_falls_back_without_losing_entries(self):
+        from drifox_zero import manager
+
+        first, manifest = self.plugin("first", 1)
+        self.plugin("second", 2)
+        self.plugin("third", 3)
+        limit = len(first.read_bytes()) + len(manifest.read_bytes()) + 1
+        with patch.object(manager, "_BATCH_SOURCE_LIMIT", limit):
+            snapshots = {}
+            plugins = self.manager._scan(snapshots)
+            self.assertEqual(list(plugins), ["first", "second", "third"])
+            self.assertEqual(list(snapshots), ["first"])
+            ctx = self.manager.start()
+            for index, name in enumerate(plugins, 1):
+                self.assertEqual(ctx[f"{name}:read"](), index)
+                self.plugin(name, index + 10)
+            self.assertEqual(self.manager.reload_changed(plugins), tuple(plugins))
+            self.assertEqual([ctx[f"{name}:read"]() for name in plugins], [11, 12, 13])
+
+    def test_later_service_cannot_replace_earlier_manifest_during_batch(self):
+        _, manifest = self.plugin("first", 1)
+        second, _ = self.plugin("second", 2)
+        ctx = self.manager.start()
+        self.plugin("first", 3)
+        second.write_bytes(
+            (
+                "from pathlib import Path\ndef apply(ctx):\n"
+                '    ctx.provide("read", lambda: 4)\n'
+                f'    Path({str(manifest)!r}).write_bytes(b"{{}}")\n'
+            ).encode()
+        )
+        with self.assertRaisesRegex(RuntimeError, "注册期间"):
+            self.manager.reload_changed(["first", "second"])
+        self.assertEqual((ctx["first:read"](), ctx["second:read"]()), (1, 2))
+
     def test_selective_event_batch_is_atomic_and_ignores_duplicates(self):
         first, _ = self.plugin("first", 1)
         second, _ = self.plugin("second", 2)

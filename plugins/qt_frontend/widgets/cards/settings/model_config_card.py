@@ -10,10 +10,13 @@
   5. 渲染完后根据字段数估算内容高度，调整父 BaseSettingsCard 的高度
 """
 
-import webbrowser
+from copy import deepcopy
 
-from PyQt5.QtCore import Qt, QTimer, pyqtSignal
-from PyQt5.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
+from PyQt5.QtCore import QPointF, QSignalBlocker, Qt, QTimer, pyqtSignal
+from PyQt5.QtGui import QPainter, QPen
+from PyQt5.QtWidgets import QHBoxLayout, QStyle, QStyleOptionSlider, QVBoxLayout, QWidget
+
+from ....dependencies import constants
 from ....qt.controls import (
     BodyLabel,
     ComboBox,
@@ -23,11 +26,10 @@ from ....qt.controls import (
     SpinBox,
     SwitchButton,
 )
-
-from ....dependencies import constants
-from ....utils.design_tokens import Colors
-from .base_settings_card import BaseSettingsCard
+from ....utils.design_tokens import Colors, ControlMetrics, qcolor_from_token
+from ....utils.motion import HoverMotion
 from ...searchable_editable_combobox import SearchableEditableComboBox
+from .base_settings_card import BaseSettingsCard
 
 # =============================================================================
 # 字段分组：定义显示顺序与分类
@@ -52,6 +54,51 @@ _MAX_CARD_HEIGHT = 460  # 卡片最大高度
 _LABEL_MIN_WIDTH = 80  # 标签最小宽度（让控件对齐）
 
 
+class _ParameterSlider(Slider):
+    """和选模浮层共用轨道样式，拖动、按键与取值仍由原生滑块处理。"""
+
+    def __init__(self, parent):
+        super().__init__(Qt.Horizontal, parent)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setMinimumHeight(26)
+        self._hover = HoverMotion(self)
+
+    def paintEvent(self, event):
+        option = QStyleOptionSlider()
+        self.initStyleOption(option)
+        # 位置直接采用 Qt 的命中区域，兼容反向刻度和从右向左的布局。
+        handle = self.style().subControlRect(QStyle.CC_Slider, option, QStyle.SC_SliderHandle, self)
+        center = handle.center()
+        y = center.y() + 0.5
+        x = center.x() + 0.5
+        left = handle.width() / 2
+        right = max(left, self.width() - left)
+        origin = right if option.upsideDown else left
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        if not self.isEnabled():
+            painter.setOpacity(0.45)
+        ink = qcolor_from_token(Colors.TEXT_ACCENT)
+        painter.setPen(QPen(qcolor_from_token(Colors.BORDER), 4, Qt.SolidLine, Qt.RoundCap))
+        painter.drawLine(QPointF(left, y), QPointF(right, y))
+        painter.setPen(QPen(ink, 4, Qt.SolidLine, Qt.RoundCap))
+        point = QPointF(x, y)
+        painter.drawLine(QPointF(origin, y), point)
+        level = self._hover.progress
+        if self.hasFocus() or self.isSliderDown():
+            level = 1.0
+        if level:
+            ring = qcolor_from_token(Colors.TEXT_ACCENT)
+            ring.setAlpha(round((200 if self.hasFocus() else 110) * level))
+            painter.setPen(QPen(ring, 1.5))
+            radius = min(7 + 2 * level, max(0, min(x, self.width() - x) - 0.75))
+            painter.drawEllipse(point, radius, radius)
+        painter.setPen(QPen(qcolor_from_token(Colors.CONTENT_BG), 2))
+        painter.setBrush(ink)
+        radius = 5 if self.isSliderDown() else min(6, max(4, left - 2))
+        painter.drawEllipse(point, radius, radius)
+
+
 class ModelConfigCard(QWidget):
     """模型配置卡片内容 - 有变化自动保存"""
 
@@ -63,6 +110,7 @@ class ModelConfigCard(QWidget):
         self.current_provider = ""
         self.current_model_name = ""
         self._widgets = {}
+        self._form_spec = None
         self._estimated_height = _MIN_CARD_HEIGHT
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
@@ -80,6 +128,7 @@ class ModelConfigCard(QWidget):
         while layout.count():
             child = layout.takeAt(0)
             if child.widget():
+                child.widget().hide()
                 child.widget().deleteLater()
             elif child.layout():
                 self._clear_layout(child.layout())
@@ -131,9 +180,6 @@ class ModelConfigCard(QWidget):
         # 只挡渲染不够——服务商管理键（bool / 时间戳）经此往返会被改坏。
         self.config = {k: v for k, v in config.items() if k not in skip_keys}
 
-        self._clear_layout(self.layout)
-        self._widgets.clear()
-
         # 收集要渲染的字段：[(order, key, value, meta), ...]
         items = []
         seen_display_names = set()
@@ -150,8 +196,10 @@ class ModelConfigCard(QWidget):
                 from ....dependencies import model_metadata
 
                 caps = model_metadata.resolve_capabilities_for_model(self.current_model_name, self.current_provider)
-                if caps.get("thinking_param") != "reasoning_effort" or not caps.get("reasoning_effort_values"):
+                options = caps.get("reasoning_effort_values")
+                if caps.get("thinking_param") != "reasoning_effort" or not options:
                     continue
+                meta = {**meta, "options": list(options)}
             display_name = meta.get("display_name", key)
             if display_name in seen_display_names:
                 continue
@@ -161,6 +209,22 @@ class ModelConfigCard(QWidget):
 
         items.sort(key=lambda x: x[0])
 
+        # 参数保存后的回写通常只改数值。保留控件身份和键盘焦点，避免在拖动中重建表单。
+        spec = (
+            title,
+            self.current_model_name,
+            Colors.TEXT_SECONDARY,
+            Colors.TEXT_PRIMARY,
+            Colors.HOVER_BG,
+            [(key, meta.get("ui_type") or self._infer_fallback_type(key, value), meta) for _, key, value, meta in items],
+        )
+        if spec == self._form_spec and self._sync_values(items):
+            return
+        self._save_timer.stop()
+        self._clear_layout(self.layout)
+        self._widgets.clear()
+        # 扩展可能原位修改字段范围或选项，保留构建控件时的快照。
+        self._form_spec = deepcopy(spec)
         groups = self._group_items(items)
 
         # 渲染各组
@@ -183,8 +247,10 @@ class ModelConfigCard(QWidget):
                 ui_type = meta.get("ui_type") or self._infer_fallback_type(key, value)
                 widget = self._create_widget(key, ui_type, value, meta)
                 display_name = meta.get("display_name", key)
-                label = BodyLabel(f"{display_name}：", self)
-                label.setMinimumWidth(_LABEL_MIN_WIDTH)
+                label = BodyLabel(display_name, self)
+                control = getattr(widget, "slider", widget)
+                control.setAccessibleName(display_name)
+                label.setBuddy(control)
                 hlayout = QHBoxLayout()
                 hlayout.setContentsMargins(0, 0, 0, 0)
                 hlayout.setSpacing(8)
@@ -193,8 +259,32 @@ class ModelConfigCard(QWidget):
                 self.layout.addLayout(hlayout)
                 self._widgets[key] = (label, widget)
 
+        # 同一张卡按最宽标题对齐，避免 top_p 等混排标题挤歪相邻的滑轨。
+        labels = [label for label, _ in self._widgets.values()]
+        width = max([_LABEL_MIN_WIDTH, *(label.sizeHint().width() for label in labels)])
+        for label in labels:
+            label.setMinimumWidth(width)
+
         # 估算内容高度并调整父 BaseSettingsCard 的高度
         self._adjust_parent_height(items, groups)
+
+    def _sync_values(self, items):
+        current = self.get_config()
+        updates = []
+        for _, key, value, _ in items:
+            if current.get(key) == value:
+                continue
+            field = self._widgets[key][1]
+            if not hasattr(field, "slider") or value in (None, ""):
+                return False
+            updates.append((field, round(float(value) * field.scale)))
+        for field, position in updates:
+            # 正在拖动时，以用户手中的位置为准，不让上一拍回写拉回滑块。
+            if not field.slider.isSliderDown():
+                with QSignalBlocker(field.slider):
+                    field.slider.setValue(position)
+                field.update_label(field.slider.value())
+        return True
 
     def _adjust_parent_height(self, items, groups):
         """根据字段数和组数估算高度，向上找 BaseSettingsCard 并设置最小高度
@@ -271,16 +361,17 @@ class ModelConfigCard(QWidget):
             hlayout = QHBoxLayout(container)
             hlayout.setContentsMargins(0, 0, 0, 0)
 
-            slider = Slider(Qt.Horizontal, self)
+            slider = _ParameterSlider(container)
             slider.setRange(slider_min, slider_max)
             slider.setValue(slider_value)
-            slider.setMinimumHeight(22)
             slider.valueChanged.connect(lambda: self._on_field_changed())
 
-            display_value = current if is_float else int(current)
-            label = BodyLabel(f"{display_value:.2f}" if is_float else str(int(display_value)), self)
-            label.setFixedWidth(60)
-            label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            label = BodyLabel(container)
+            label.setFixedSize(60, 26)
+            label.setAlignment(Qt.AlignCenter)
+            label.setStyleSheet(
+                f"color: {Colors.TEXT_PRIMARY}; background: {Colors.HOVER_BG}; border-radius: {ControlMetrics.RADIUS}px;"
+            )
 
             def _update_label(v):
                 logical_val = v / scale
@@ -288,7 +379,10 @@ class ModelConfigCard(QWidget):
                     logical_val = int(logical_val)
                 fmt_val = f"{logical_val:.2f}" if is_float else str(logical_val)
                 label.setText(fmt_val)
+                slider.setAccessibleDescription(fmt_val)
 
+            container.update_label = _update_label
+            _update_label(slider.value())
             slider.valueChanged.connect(_update_label)
 
             hlayout.addWidget(slider, 1)
@@ -345,16 +439,6 @@ class ModelConfigCard(QWidget):
         elif ui_type == "combobox":
             widget = ComboBox(self)
             options = list(meta.get("options", []))
-            # 思考等级：以 models.dev 模型能力为准——下拉选项来自该模型
-            # reasoning_options 中 effort 的 values（如 ["high", "max"]）；
-            # models.dev 无数据时回退 PARAM_SCHEMA 固定默认。
-            if key == "思考等级" and self.current_model_name:
-                from ....dependencies import model_metadata
-
-                caps = model_metadata.resolve_capabilities_for_model(self.current_model_name, self.current_provider)
-                dyn_values = caps.get("reasoning_effort_values")
-                if dyn_values:
-                    options = list(dyn_values)
             widget.addItems(options)
             current = str(value) if value else ""
             if current in options:

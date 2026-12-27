@@ -105,6 +105,11 @@ class _UsageRow(QWidget):
         self.name.setText(label)
         self.value.setText(f"{tokens:,}")
         self.pct.setText(f"{pct}%")
+        # 同一轮刷新所有行共用主题、字号和百分比列宽。数值变化不重新设置固定宽度。
+        style = (tip._style_key, color)
+        if getattr(self, "_row_style", None) == style:
+            return
+        self._row_style = style
         self.pct.setFixedWidth(_pct_column_width())
         font = f"{get_font_family_css()} {font_size_css(12)}"
         set_style_sheet_if_changed(self.swatch, f"background: {color}; border-radius: 2px;")
@@ -327,9 +332,11 @@ class ContextBreakdownTooltip(QWidget):
         气泡错位、show 后尺寸跳变产生闪烁。此处递归 polish + 激活全部布局，
         确保 adjustSize() 一次算准。
         """
-        self.ensurePolished()
-        for child in self.findChildren(QWidget):
-            child.ensurePolished()
+        # 显示后新增的行已在 _update_rows 内逐个 polish。布局仍需激活，尤其是行数减少时。
+        if not self.isVisible():
+            self.ensurePolished()
+            for child in self.findChildren(QWidget):
+                child.ensurePolished()
         # 内层布局（legend 行）先激活，顶层再算一次，避免逐级传播的中间态
         for layout in self.findChildren(QLayout):
             layout.activate()

@@ -1,5 +1,6 @@
 import asyncio
 import unittest
+from inspect import isawaitable
 
 from drifox_zero import Context
 
@@ -83,7 +84,9 @@ class EventTests(unittest.IsolatedAsyncioTestCase):
 
         self.root.once("hook", outer)
         self.root.on("hook", lambda value, proceed: proceed())
-        self.assertEqual(await self.root.cascade("hook", "*", inner), "*end*")
+        result = self.root.cascade("hook", "*", inner)
+        assert isawaitable(result)
+        self.assertEqual(await result, "*end*")
         self.root.on("hook", lambda *_: "stopped", prepend=True)
         self.assertEqual(self.root.cascade("hook", "!", self.fail), "stopped")
 
@@ -96,3 +99,18 @@ class EventTests(unittest.IsolatedAsyncioTestCase):
         self.root.once("plain", lambda: "first", prepend=True)
         self.assertEqual(self.root.emit("plain"), ["first", "old"])
         self.assertEqual(self.root.emit("plain"), ["old"])
+
+    async def test_prepend_during_dispatch_preserves_previous_snapshot_and_order(self):
+        stop = self.root.on("data", lambda **kw: self.fail("removed listener"))
+        self.root.on("data", lambda value: ("end", value))
+
+        def first(value):
+            stop()
+            self.root.on("data", lambda value: ("new", value), prepend=True)
+            return "first", value
+
+        self.root.on("data", lambda value: ("middle", value), prepend=True)
+        self.root.once("data", first, prepend=True)
+        self.assertEqual(self.root.emit("data", value=1), [("first", 1), ("middle", 1), None, ("end", 1)])
+        self.assertEqual(self.root.emit("data", 2), [("new", 2), ("middle", 2), ("end", 2)])
+        self.assertEqual(await self.root.emit_async("data", 3), [("new", 3), ("middle", 3), ("end", 3)])

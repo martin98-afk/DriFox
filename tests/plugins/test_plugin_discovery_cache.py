@@ -252,6 +252,7 @@ def test_startup_reuses_verified_signature_without_masking_a_later_save(tmp_path
     env = _Env(tmp_path)
     root = _make_plugin(env.system, "sample")
     manifest = root / ".drifox-plugin/plugin.json"
+    pm = None
     for _ in range(2):
         pm = _make_pm(env, monkeypatch)
         monkeypatch.setattr(pm, "_schedule_preload_plugin_tools", lambda: None)
@@ -263,6 +264,33 @@ def test_startup_reuses_verified_signature_without_masking_a_later_save(tmp_path
     old = manifest.stat()
     write_text_keep_eol(manifest, manifest.read_text().replace("1.0.0", "2.0.0"))
     os.utime(manifest, ns=(old.st_atime_ns, old.st_mtime_ns))
+    assert pm is not None
     pm._backfill_scan_signature()
     assert [plugin.name for plugin in pm.rescan(load_ui=False)["changed"]] == ["sample"]
-    assert pm.get_plugin("sample").version == "2.0.0"
+    updated = pm.get_plugin("sample")
+    assert updated is not None and updated.version == "2.0.0"
+
+
+def test_discovery_uses_current_directory_time(tmp_path, monkeypatch):
+    """模拟子目录已创建清单、上级枚举的目录修改时间仍滞后的情形。"""
+    from contextlib import contextmanager
+
+    env = _Env(tmp_path)
+    root = _make_plugin(env.system, "sample")
+    pm = _make_pm(env, monkeypatch)
+    scandir = os.scandir
+
+    @contextmanager
+    def stale_directory(path):
+        with scandir(path) as entries:
+            if path == env.system:
+                child = next(entries)
+                yield [SimpleNamespace(name=child.name, path=child.path, stat=lambda: SimpleNamespace(st_mtime_ns=1))]
+            else:
+                yield entries
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(os, "scandir", stale_directory)
+        first = pm._plugins_dir_signature()
+    assert first[0][-1] == (("sample", root.stat().st_mtime_ns),)
+    assert first == pm._plugins_dir_signature()

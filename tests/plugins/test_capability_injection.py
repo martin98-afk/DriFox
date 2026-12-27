@@ -306,3 +306,30 @@ def test_exit_during_setup_or_disposal_unwinds_remaining_callbacks():
         pool.inject("session.read", start)
     assert not reg._effects and events == ["closed"]
     reg.clear()
+
+
+def test_optional_overlap_reconfiguration():
+    from drifox_zero.capabilities.injection import _Handle
+
+    reg = CapabilityRegistry()
+    pool = view(reg, "session.read", "session.write")
+    read, update, denied = "session.read", "session.write", "process.start"
+    try:
+        reg.register(read, lambda _: "r")
+        calls = []
+        handle = pool.inject([read, read], lambda ready: calls.append(tuple(ready)), optional=[read, denied, update])
+        assert handle.snapshot()["optional"] == [update]
+        assert calls == [(read,)]
+        assert isinstance(handle, _Handle)
+        handle.reconfigure(pool, [update, update], [denied, read, update, read])
+        state = handle.snapshot()
+        assert state["required"] == [update] and state["optional"] == [read] and state["missing"] == [update]
+        with pytest.raises(CapabilityDenied):
+            handle.reconfigure(pool, [denied], [denied, update])
+        assert handle.snapshot() == state
+        reg.register(update, lambda _: "w")
+        assert calls == [(read,), (update, read)]
+        handle()
+        assert not reg._effects
+    finally:
+        reg.clear()

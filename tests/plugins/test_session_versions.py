@@ -252,3 +252,31 @@ def test_provider_and_agent_versions_respect_revocation(monkeypatch):
     registry.clear_source("plugin:demo")
     assert old.run(registry.get, "p") is None
     assert old.run(agents.list_agents) == []
+
+
+def test_registry_name_copies_follow_reload_and_revocation():
+    registry = ToolRegistry()
+    for name in ("z", "a"):
+        assert registry.register(name, {}, danger="safe", source="plugin:demo")
+    versions = []
+    registry.on_change(versions.append)
+    old = turns.Version()
+    before = registry.snapshot()
+    names = registry.names()
+    assert names == ["a", "z"]
+    names.clear()
+    with registry.notify_batch():
+        registry.replace_plugin_tools("demo", before, {"b": replace(before["z"], name="b")}, None)
+        assert versions == [2]
+    assert versions == [2, 5]
+    assert registry.names() == ["b"]
+    assert old.run(registry.names) == ["a", "z"]
+    assert old.run(registry.get, name="z") is before["z"]
+    assert old.run(registry.has, "a")
+    assert registry.get(name="z") is None
+    assert registry.unregister_by_source("plugin:demo") == 1
+    assert registry.names() == old.run(registry.names) == []
+    assert registry.register("c", {}, danger="safe", source="plugin:demo")
+    assert registry.names() == ["c"]
+    registry.clear()
+    assert registry.names() == []

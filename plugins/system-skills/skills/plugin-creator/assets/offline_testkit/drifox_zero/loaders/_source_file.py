@@ -24,8 +24,8 @@ def read_source(path: Path, limit: int = -1, *, confined: bool = False) -> bytes
         opened = os.fstat(fd)
         if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(before, opened):
             raise PermissionError(f"读取时源码位置已改变 {path.name}")
-        if confined and 0 <= limit <= 256 * 1024 + 1:
-            # 小包复核按实际大小读，不为几百字节的入口申请整个上限的缓冲区。
+        if limit >= 0 and min(limit, opened.st_size) <= 256 * 1024 + 1:
+            # 清单、入口和预检共用小文件路径。按实际大小多探一个字节，避免为每个入口分配整包预算。
             size = min(limit, opened.st_size)
             source = os.read(fd, min(limit, size + 1))
             if len(source) > size:

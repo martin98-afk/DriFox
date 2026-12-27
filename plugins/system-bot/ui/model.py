@@ -236,20 +236,35 @@ class Calls:
     """兼容仅首块携带 ID、后续只带 index 和一次性交付完整参数的传输器。"""
 
     def __init__(self):
-        self.rows = {}
+        self._rows = {}
         self.indices = {}
+        self._pieces = {}
+
+    @property
+    def rows(self):
+        # 只在消费调用时合并分片。读取中间状态后仍可继续追加或由完整参数覆盖。
+        for key, parts in self._pieces.items():
+            self._rows[key]["function"]["arguments"] = "".join(parts)
+        self._pieces.clear()
+        return self._rows
 
     def add(self, event):
         key = event.tool_call_id or self.indices.get(event.index)
         if not key:
             key = uid()
         self.indices[event.index] = key
-        row = self.rows.setdefault(key, dict(id=key, type="function", function=dict(name="", arguments="")))
+        row = self._rows.get(key)
+        if row is None:
+            row = self._rows[key] = dict(id=key, type="function", function=dict(name="", arguments=""))
         if event.name:
             row["function"]["name"] = event.name
         if event.thought_signature:
             row["thought_signature"] = event.thought_signature
         if event.type == "tool_args_delta":
-            row["function"]["arguments"] += event.text
+            parts = self._pieces.get(key)
+            if parts is None:
+                parts = self._pieces[key] = [row["function"]["arguments"]]
+            parts.append(event.text)
         elif event.type == "tool_call_done" and event.arguments:
+            self._pieces.pop(key, None)
             row["function"]["arguments"] = event.arguments

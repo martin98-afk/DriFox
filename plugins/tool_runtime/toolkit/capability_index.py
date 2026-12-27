@@ -7,7 +7,7 @@ import re
 import unicodedata
 from array import array
 from bisect import bisect_left
-from collections import Counter, defaultdict
+from collections import defaultdict
 from collections.abc import Iterable
 from functools import lru_cache
 from heapq import nlargest
@@ -16,6 +16,7 @@ from .capability_embeddings import DenseIndex, neighbors
 from .capability_semantics import IntentIndex, coding_intent, encode
 
 _WORD = re.compile(r"[\u3400-\u9fff]+|(?:(?![\u3400-\u9fff])[^\W_])+", re.UNICODE)
+_ASCII_WORD = re.compile(r"[a-z0-9]+")
 _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _STEPS = re.compile(
     r"[，,、。；;！!\n]+|然后|接着|之后再|再(?=[将把查搜写发生成导整汇转通运执读])|并且|同时|并(?=[将把查搜写发生成导整汇转通运执读])|\b(?:then|and then|and(?= (?:send|create|generate|run|write|read|summarize|post|notify)\b))\b",
@@ -75,6 +76,14 @@ def _normalize(text: str) -> str:
 
 
 def _tokens(text: str):
+    if text.isascii():
+        # 工具名和别名多为 ASCII 标识符。按原规则先拆驼峰，再切分字母数字串。
+        if not text.islower():
+            text = _CAMEL.sub(" ", text).lower()
+        for word in _ASCII_WORD.findall(text):
+            if word not in _STOP:
+                yield word
+        return
     for word in _WORD.findall(_normalize(_CAMEL.sub(" ", text))):
         if "\u3400" <= word[0] <= "\u9fff":
             if len(word) == 1:
@@ -84,6 +93,22 @@ def _tokens(text: str):
                     yield word[i : i + 2]
         elif word not in _STOP:
             yield word
+
+
+def _description_weights(description: str, group: str) -> tuple[dict[str, int], int]:
+    """说明中每个词至多贡献两次，多余次数仍算文长。分组单独累加。"""
+    weights: dict[str, int] = {}
+    repeats = 0
+    for token in _tokens(description):
+        freq = weights.get(token, 0)
+        if freq < 2:
+            weights[token] = freq + 1
+        else:
+            repeats += 1
+    if group:
+        for token in _tokens(group):
+            weights[token] = weights.get(token, 0) + 1
+    return weights, repeats
 
 
 _OTHER_SERVER = re.compile(r"语言服务器|数据库|网页|mcp|lsp|redis|mysql|代理服务器|ftp|https?", re.I)
@@ -166,19 +191,28 @@ class CapabilityIndex:
         self.dense = DenseIndex()
         self.intents_index = IntentIndex()
         self.total = 0
+        self._unique_names = True
+        # 同一批插件常共享分组和说明。只复用紧邻行的基础权重，名称、别名和意图仍按行计算。
+        previous = None
+        base: dict[str, int] = {}
+        repeats = 0
         for kind, name, aliases, group, description in rows:
-            # 描述重复同一个词不应压过名称和别名。文长仍计入重复词。
-            weights = Counter(_tokens(description[:512]))
-            repeats = sum(max(0, freq - 2) for freq in weights.values())
-            for token in weights:
-                weights[token] = min(weights[token], 2)
-            weights.update(_tokens(group[:128]))
+            metadata = (description[:512], group[:128])
+            if metadata != previous:
+                previous = metadata
+                base, repeats = _description_weights(*metadata)
+            weights = base.copy()
             for alias in aliases:
                 if alias:
-                    weights.update(dict.fromkeys(_tokens(alias[:160]), 4))
+                    for token in dict.fromkeys(_tokens(alias[:160])):
+                        weights[token] = weights.get(token, 0) + 4
                     weights["=" + _normalize(alias)] = 1
-            weights.update(dict.fromkeys(_tokens(name), 7))
-            weights["!" + _normalize(name)] = 1
+            for token in dict.fromkeys(_tokens(name)):
+                weights[token] = weights.get(token, 0) + 7
+            exact = "!" + _normalize(name)
+            if exact in self.postings:
+                self._unique_names = False
+            weights[exact] = 1
             number = len(self.keys)
             text = " ".join((name, *filter(None, aliases), group, description))
             self.intents_index.add(number, weights.keys(), text)
@@ -187,11 +221,13 @@ class CapabilityIndex:
             self.keys.append((kind, name))
             self.lengths.append(len(weights) + repeats)
             self.total += len(weights) + repeats
+            offset = number << 8
             for term, freq in weights.items():
-                if term not in self.postings:
-                    self.postings[term] = array("Q")
+                posting = self.postings.get(term)
+                if posting is None:
+                    posting = self.postings[term] = array("Q")
                 # 低 8 位存饱和词频，避免每个倒排项持有元组和两个 Python 整数。
-                self.postings[term].append((number << 8) | min(freq, 255))
+                posting.append(offset | (freq if freq < 256 else 255))
 
         self.words = sorted(t for t in self.postings if t.isascii() and t.isalpha())
 
@@ -451,6 +487,11 @@ class CapabilityIndex:
                 base_score = 0.0
                 for segment in segments:
                     postings = segment.postings.get(term, ())
+                    if not postings:
+                        continue
+                    # 首个概念直接接管 best。后续无同义变体且只命中一个无重名目录时，
+                    # 每项只打分一次，直接累加，省去第二份大表和遍历。其余情况仍按概念取最大值。
+                    direct = bool(scores) and len(variants) == 1 and len(postings) == df and segment._unique_names
                     if candidates is not None and len(postings) > max(256, 16 * len(candidates)):
                         if segment not in positions:
                             positions[segment] = segment._positions(candidates)
@@ -468,7 +509,9 @@ class CapabilityIndex:
                             base_score = weight * idf * tf * 2.2 / (tf + norm)
                             last_tf, last_length = tf, length
                         score = base_score * 1.5 if term == key[1] else base_score
-                        if score > best.get(key, 0):
+                        if direct:
+                            scores[key] = scores.get(key, 0.0) + score
+                        elif score > best.get(key, 0):
                             best[key] = score
             if not scores:
                 scores = best

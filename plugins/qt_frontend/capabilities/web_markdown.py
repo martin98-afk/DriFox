@@ -84,17 +84,20 @@ class _Clean(HTMLParser):
 
 def _code(language, source):
     from pygments import highlight
-    from pygments.formatters.html import HtmlFormatter
     from pygments.lexers import get_lexer_by_name
     from pygments.util import ClassNotFound
 
-    formatted = html.escape(source)
+    from ..utils.inline_highlight import inline_formatter
+
+    formatted = None
     if language and len(source) < 50000:
         try:
             lexer = get_lexer_by_name(language, stripnl=False, ensurenl=False)
-            formatted = highlight(source, lexer, HtmlFormatter(nowrap=True, noclasses=True, style="monokai"))
+            formatted = highlight(source, lexer, inline_formatter("monokai"))
         except ClassNotFound, ValueError:
             pass
+    if formatted is None:
+        formatted = html.escape(source)
     return (
         '<section class="df-code"><header>'
         + html.escape(language or "text")

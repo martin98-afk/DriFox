@@ -117,12 +117,23 @@ def inactive_services() -> frozenset[str]:
     return frozenset(installed().keys() - bundled().keys())
 
 
+@lru_cache(maxsize=2)
+def _role_index(section: str) -> dict[str, tuple[tuple[str, str], ...]]:
+    """只索引启动时选定的清单，按原顺序保留同名实现。启停、授权和实例仍在调用时解析。"""
+    roles: dict[str, list[tuple[str, str]]] = {}
+    for provider, info in bundled().items():
+        for role, action in info["system_services"].get(section, {}).items():
+            roles.setdefault(role, []).append((provider, f"service.{provider}:{action}"))
+    return {role: tuple(entries) for role, entries in roles.items()}
+
+
 def implementations(role: str):
     """以声明的契约名定位随包实现。实现所在的插件仍拥有对应的服务。"""
-    for provider, info in bundled().items():
-        actions = info["system_services"].get("implements", {})
-        if role in actions:
-            yield provider, f"service.{provider}:{actions[role]}"
+    yield from _role_index("implements").get(role, ())
+
+
+def extension_bindings(role: str) -> tuple[tuple[str, str], ...]:
+    return _role_index("extensions").get(role, ())
 
 
 def runtime_contracts(name: str, manifest: dict) -> frozenset[str]:

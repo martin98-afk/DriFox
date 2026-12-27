@@ -5,9 +5,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 # 只接收独立行。引用、扩展标签、公式、转义、围栏可能跨行改变前文的含义。
-_COMPLEX = re.compile(r"[\x00-\x09\x0b-\x1f<>\[\]$`~\\]")
+_COMPLEX = re.compile(r"[\x00-\x09\x0b-\x1f<>\[\]$~\\]")
 _SEPARATOR = re.compile(r"\|(?: *:?-+:? *\|)+ *")
-_ITEM = re.compile(r"- (?:[^\s#+\->|][^|]*)?")
+_ITEM = re.compile(r"[-+*] (?:[^\s#+\->|][^|]*)?")
 _MIN_SOURCE = 512
 _MAX_HTML = 512 * 1024
 
@@ -24,7 +24,7 @@ def render_rows(
     text: str, compact: bool, previous: LiveRows | None, render: Callable[..., str]
 ) -> tuple[str, LiveRows | None]:
     """用原渲染器转换末尾，表头一起传入以保留列数、对齐和单元格格式。"""
-    if len(text) < _MIN_SOURCE or not text.startswith(("|", "- ")):
+    if len(text) < _MIN_SOURCE or not text.startswith(("|", "- ", "+ ", "* ")):
         return render(text, compact=compact), None
 
     if previous and (previous.compact != compact or not text.startswith(previous.source)):
@@ -48,6 +48,9 @@ def render_rows(
     partial_dash = not header and rows[-1] == "-" and len(rows) > 1
     if (
         _COMPLEX.search(piece)
+        # 单反引号代码在列表项或单元格内解析。只允许最后一行暂未配对，围栏仍整段解析。
+        or "``" in piece
+        or ("`" in piece and any(line.count("`") % 2 for line in piece.split("\n")[:-1]))
         or not tail
         or (header and not all(row.startswith("|") for row in rows))
         or (not header and not all(_ITEM.fullmatch(row) for row in (rows[:-1] if partial_dash else rows)))

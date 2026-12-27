@@ -108,6 +108,7 @@ header { display:grid; align-items:center; height:2.6em; border-bottom:1px solid
 /* 搜索框保留输入焦点。短线表示键盘目标，勾选始终表示已生效的模型。 */
 .model.pointed {
   background:linear-gradient(var(--blue),var(--blue)) 4px center / 3px 1.15em no-repeat var(--over);
+  background-color:color-mix(in srgb,var(--blue) 11%,transparent);
   animation:point-row var(--hover-ms) ease-out }
 @keyframes point-row { from { background-size:3px .55em } to { background-size:3px 1.15em } }
 .model:active { background-color:var(--picked) }
@@ -134,6 +135,17 @@ header > .price,header > .caps { font-size:.79em; color:var(--muted); width:auto
 header > .caps { text-align:right; padding-right:6px }
 .info,#close { width:var(--tail) }
 .info .help { display:flex; cursor:help }
+/* 键盘提示只使用空白的说明列。图标直接绘制，避免小字号下回车符缺字。 */
+.model.pointed .info:empty {
+  justify-self:center; width:1.55em; height:1.28em; color:var(--blue); background:var(--over);
+  border:1px solid var(--stroke); border-radius:4px; position:relative;
+  animation:show-return var(--hover-ms) ease-out }
+.model.pointed .info:empty::before, .model.pointed .info:empty::after {
+  content:""; position:absolute; border:solid currentColor; border-width:0 1.5px 1.5px 0 }
+.model.pointed .info:empty::before { width:.68em; height:.34em; right:.32em; bottom:.46em }
+.model.pointed .info:empty::after { width:.32em; height:.32em; left:.35em; bottom:.30em; transform:rotate(135deg) }
+@keyframes show-return { from { opacity:.4; transform:translateY(2px) } to { opacity:1; transform:none } }
+@media (prefers-reduced-motion:reduce) { .model.pointed .info:empty { animation:none } }
 .info .help:hover { color:var(--blue) }
 #close,#clear { height:22px }
 #close svg { width:11px; height:11px }
@@ -172,6 +184,7 @@ input { flex:1; outline:none; width:100%; height:100%; color:var(--ink) }
 input::placeholder { color:var(--muted) }
 #keys { display:none; font-size:.86em; color:var(--muted); white-space:nowrap; margin-left:4px; gap:5px }
 kbd { font:inherit; background:var(--field); padding:1px 5px; border:1px solid var(--stroke); border-radius:4px }
+@media (min-width:50em) { #keys { display:flex } }
 #tip { position:absolute; z-index:2; border-radius:8px; background:var(--paper); border:1px solid var(--stroke);
   pointer-events:none; max-width:90%; white-space:pre-wrap; overflow-wrap:anywhere; padding:8px 12px }
 .tight { --cost:50px; --features:76px; --pad:11px; --tail:28px }
@@ -387,7 +400,6 @@ function syncColumns() {
 function reportHeight() {
   // 暂停帧时 Servo 将视口缩到 1×1，此时紧凑样式量出的高度不能留给下次展开。
   if (version == null || window.innerWidth <= 1 || window.innerHeight <= 1) return;
-  syncColumns();
   const listH = document.querySelector('body > header').offsetHeight
     + list.offsetHeight + document.querySelector('body > footer').offsetHeight + 2;
   let h = listH;
@@ -399,6 +411,8 @@ function reportHeight() {
     const inner = Array.prototype.reduce.call(body.children, (a, e) => a + e.offsetHeight, 0) + 16;
     h = Math.max(listH, byId('phead').offsetHeight + inner + byId('pfoot').offsetHeight + 2);
   }
+  // 标题右侧补偿只影响列宽。等高度读完再写，避免同一帧重复排版。
+  syncColumns();
   h = Math.ceil(h);
   if (h === reportedH) return;
   reportedH = h;
@@ -502,10 +516,27 @@ function point(item, ensureVisible = true, fromTop = false) {
   if (!ensureVisible || !item?.node || moved) mountRows(fromTop);
   if (previous && previous.node && previous !== item) previous.node.classList.remove('pointed');
   if (item) {
-    if (item.node) item.node.classList.add('pointed');
+    if (item.node && item !== previous) item.node.classList.add('pointed');
     const id = 'row-' + item.model.id;
     if (input.getAttribute('aria-activedescendant') !== id) input.setAttribute('aria-activedescendant', id);
   } else if (previous) input.removeAttribute('aria-activedescendant');
+}
+// 分组折叠、切回原有目录时保留同一批匹配。新目录对象没有旧查询，不会沿用旧价格或行号。
+function matchGroup(g, query, terms) {
+  if (g.query === query) return g.matches;
+  const modelTerms = terms.filter(term => !g.name.includes(term));
+  const matches = [];
+  for (const item of g.rows) {
+    const show = modelTerms.length === 0 || (modelTerms.length === 1
+      ? item.key.includes(modelTerms[0]) : modelTerms.every(term => item.key.includes(term)));
+    const index = show ? matches.length : -1;
+    if (windowed && item.node && index >= 0 && item.index !== index) item.node.style.top = (index * 2.1) + 'em';
+    item.index = index;
+    if (show) matches.push(item);
+    if (!windowed && item.node.hidden === show) item.node.hidden = !show;
+  }
+  g.query = query;
+  return matches;
 }
 function filter(reset, center = false) {
   const query = input.value.trim().toLowerCase();
@@ -518,17 +549,7 @@ function filter(reset, center = false) {
     if (reset && g.body.hidden) g.body.hidden = false;
     const expanded = String(!g.body.hidden);
     if (g.head.getAttribute('aria-expanded') !== expanded) g.head.setAttribute('aria-expanded', expanded);
-    // 每组只比较一次供应商名称，其余词交给型号匹配，支持「供应商 型号」。
-    const modelTerms = terms.filter(term => !g.name.includes(term));
-    const matches = [];
-    for (const item of g.rows) {
-      const show = modelTerms.every(term => item.key.includes(term));
-      const index = show ? matches.length : -1;
-      if (windowed && item.node && index >= 0 && item.index !== index) item.node.style.top = (index * 2.1) + 'em';
-      item.index = index;
-      if (show) matches.push(item);
-      if (!windowed && item.node.hidden === show) item.node.hidden = !show;
-    }
+    const matches = matchGroup(g, query, terms);
     if (windowed) {
       for (const item of g.mounted) {
         if (item.index < 0 || g.body.hidden) {

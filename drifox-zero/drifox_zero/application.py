@@ -10,7 +10,7 @@ from weakref import ref
 
 from drifox_zero.capabilities.bootstrap import ensure_runtime
 from drifox_zero.capabilities.registry import CapabilityRegistry
-from drifox_zero.distribution import bundled, implementations, root
+from drifox_zero.distribution import bundled, extension_bindings, implementations, root
 from drifox_zero.loaders._source_file import read_source
 
 
@@ -234,14 +234,10 @@ def optional(role: str):
 def extension(role: str):
     """可选的部署适配点。不要求独立引擎存在任何实现。"""
     _require_engine(sys._getframe(1))
-    bindings = [
-        f"service.{owner}:{actions[role]}"
-        for owner, info in bundled().items()
-        if role in (actions := info["system_services"].get("extensions", {}))
-    ]
+    bindings = extension_bindings(role)
     if len(bindings) > 1:
-        raise RuntimeError(f"扩展点 {role} 有多个实现 {bindings}")
-    return _resolve(bindings[0]) if bindings else None
+        raise RuntimeError(f"扩展点 {role} 有多个实现 {[cid for _, cid in bindings]}")
+    return _resolve(bindings[0][1]) if bindings else None
 
 
 def launch(mode: str, *args, **kwargs):

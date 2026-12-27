@@ -17,6 +17,7 @@ import heapq
 import logging
 import re
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 
 from drifox_zero.version_gate import parse_semver
@@ -58,6 +59,7 @@ class _ParsedConstraint:
     any_version: bool = False
 
 
+@lru_cache(maxsize=256)
 def _parse_constraint(raw: str) -> Optional[_ParsedConstraint]:
     """解析约束串；非法返回 None（调用方按拒载处理）。"""
     text = (raw or "").strip()
@@ -209,6 +211,8 @@ def evaluate(
     disabled_set = set(disabled)
     blocked_set = set(blocked)
     declared = {name: declared_of(p) for name, p in plugins.items()}
+    if not any(declared.values()):
+        return {}
     reasons: Dict[str, str] = {}
 
     # 1) 逐条核对
@@ -234,14 +238,15 @@ def evaluate(
 
     # 2) 环检测：在「本地已通过」的子图上跑拓扑，剩余节点成环
     alive = [n for n in plugins if n not in reasons]
-    alive_set = set(alive)
-    indeg = {n: 0 for n in alive}
-    children: Dict[str, List[str]] = {n: [] for n in alive}
+    indeg = dict.fromkeys(alive, 0)
+    # 保留被拦截节点的反向边供下游传播，但它们不参与环检测。
+    children: Dict[str, List[str]] = {n: [] for n in plugins}
     for n in alive:
-        for dep in declared.get(n, {}).values():
-            if dep.name in alive_set and dep.name != n:
-                children[dep.name].append(n)
-                indeg[n] += 1
+        for dep in declared[n]:
+            if dep in children and dep != n:
+                children[dep].append(n)
+                if dep in indeg:
+                    indeg[n] += 1
     queue = [n for n in alive if indeg[n] == 0]
     seen = 0
     while queue:
@@ -256,53 +261,81 @@ def evaluate(
         # 必须区分：下游的真实原因应是「前置 X 被拦截」，交给第 3 步传播，
         # 否则文案会把它误报成「循环依赖」。
         remaining = [n for n in alive if indeg[n] > 0]
-        cyclic = _find_cycle_members(remaining, declared)
+        cyclic = _find_cycle_members(remaining, declared, children)
         for n in cyclic:
             chain = _describe_cycle(n, declared, cyclic)
             reasons[n] = f"循环依赖: {chain}"
         logger.warning(f"[PluginDeps] 检测到循环依赖，已拦截 {len(cyclic)} 个插件: {sorted(cyclic)}")
 
-    # 3) 传播：被拦插件的依赖方也拦，迭代到不动点
-    changed = True
-    while changed:
-        changed = False
-        for name, deps in declared.items():
-            if name in reasons:
-                continue
-            for dep in deps.values():
-                if dep.name in reasons:
-                    reasons[name] = f"前置 {dep.name} 被拦截"
-                    changed = True
-                    break
+    if reasons:
+        _propagate_blocked(declared, children, reasons)
     return reasons
 
 
-def _find_cycle_members(candidates: Iterable[str], declared: Mapping[str, Dict[str, PluginDep]]) -> Set[str]:
-    """从拓扑剩余节点中筛出真正在环上的节点（排除环下游）。
+def _propagate_blocked(
+    declared: Mapping[str, Dict[str, PluginDep]], children: Mapping[str, List[str]], reasons: Dict[str, str]
+) -> None:
+    """按原逐轮扫描的次序处理受影响节点，多条前置同时失败时仍按清单顺序选原因。"""
+    positions = {name: i for i, name in enumerate(declared)}
+    scheduled = set(reasons)
+    pending: list[tuple[int, int, str]] = []
 
-    判据：沿依赖边走，能回到自身的节点才在环上。环下游节点（依赖环但不在环内）
-    走到底会停在环入口而回不到自身。
-    """
-    cand = set(candidates)
-    members: Set[str] = set()
-    for start in cand:
-        seen: Set[str] = set()
-        stack = [start]
+    def schedule(name: str, turn: int, position: int) -> None:
+        for child in children[name]:
+            if child not in scheduled:
+                scheduled.add(child)
+                index = positions[child]
+                # 扫描游标已经过了这个插件时，下轮才看得到本次拦截。
+                heapq.heappush(pending, (turn + (index < position), index, child))
+
+    for name in reasons:
+        schedule(name, 0, -1)
+    while pending:
+        turn, position, name = heapq.heappop(pending)
+        first = next(dep for dep in declared[name] if dep in reasons)
+        reasons[name] = f"前置 {first} 被拦截"
+        schedule(name, turn, position)
+
+
+def _find_cycle_members(
+    candidates: List[str], declared: Mapping[str, Dict[str, PluginDep]], children: Mapping[str, List[str]]
+) -> Set[str]:
+    """只标记真正成环的强连通分量。两次非递归遍历，长依赖链不受递归深度限制。"""
+    remaining = set(candidates)
+    finished = []
+    visited = set()
+    for start in candidates:
+        if start in visited:
+            continue
+        visited.add(start)
+        stack = [(start, iter(declared[start]))]
         while stack:
-            cur = stack.pop()
-            for dep in declared.get(cur, {}).values():
-                if dep.name not in cand:
-                    continue
-                if dep.name == start:
-                    members.add(start)
-                    stack.clear()
+            name, edges = stack[-1]
+            for dep in edges:
+                if dep in remaining and dep not in visited:
+                    visited.add(dep)
+                    stack.append((dep, iter(declared[dep])))
                     break
-                if dep.name not in seen:
-                    seen.add(dep.name)
-                    stack.append(dep.name)
-            if start in members:
-                break
-    return members
+            else:
+                finished.append(name)
+                stack.pop()
+
+    members = set()
+    for start in reversed(finished):
+        if start not in remaining:
+            continue
+        component = [start]
+        remaining.remove(start)
+        for name in component:
+            for child in children[name]:
+                if child in remaining:
+                    remaining.remove(child)
+                    component.append(child)
+        # 自依赖在声明解析时已经排除。
+        if len(component) > 1:
+            members.update(component)
+    # 沿用原候选集合的遍历顺序，避免强连通分量的发现次序影响回执。
+    return {name for name in set(candidates) if name in members}
 
 
 def _describe_cycle(start: str, declared: Mapping[str, Dict[str, PluginDep]], cyclic: Iterable[str]) -> str:
@@ -310,7 +343,7 @@ def _describe_cycle(start: str, declared: Mapping[str, Dict[str, PluginDep]], cy
 
     只在 ``cyclic``（真环成员）内走：走环外节点会拼出 ``x → x`` 这类误导描述。
     """
-    inside = set(cyclic)
+    inside = cyclic if isinstance(cyclic, set) else set(cyclic)
     path: List[str] = []
     seen: Dict[str, int] = {}
     cur = start
@@ -339,13 +372,20 @@ def topo_order(names: Iterable[str], deps: Mapping[str, Iterable[str]]) -> List[
     """
     ordered = list(names)
     index = {n: i for i, n in enumerate(ordered)}
-    indeg = {n: 0 for n in ordered}
-    children: Dict[str, List[str]] = {n: [] for n in ordered}
+    in_order = len(index) == len(ordered)
+    if in_order and not any(deps.values()):
+        return ordered
+    indeg = dict.fromkeys(ordered, 0)
+    children: Dict[str, List[str]] = {}
     for n in ordered:
         for dep in deps.get(n, ()) or ():
             if dep in indeg and dep != n:
-                children[dep].append(n)
+                children.setdefault(dep, []).append(n)
                 indeg[n] += 1
+                if index[dep] > index[n]:
+                    in_order = False
+    if in_order:
+        return ordered
 
     heap = [index[n] for n in ordered if indeg[n] == 0]
     heapq.heapify(heap)
@@ -353,7 +393,7 @@ def topo_order(names: Iterable[str], deps: Mapping[str, Iterable[str]]) -> List[
     while heap:
         cur = ordered[heapq.heappop(heap)]
         out.append(cur)
-        for child in children[cur]:
+        for child in children.get(cur, ()):
             indeg[child] -= 1
             if indeg[child] == 0:
                 heapq.heappush(heap, index[child])

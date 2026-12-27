@@ -717,7 +717,9 @@ def extract_last_user_ts_from_log(conn, session_id: str, head: int) -> str:
     """
     from . import message_log
 
-    for digest in reversed(message_log.replay(conn, session_id, head)):
+    packed = message_log.packed_refs(conn, session_id, head)
+    for index in reversed(range(len(packed) // message_log.DIGEST_SIZE)):
+        digest = message_log.digest_at(packed, index)
         row = conn.execute(
             "SELECT body FROM session_message_objects WHERE session_id=? AND digest=?",
             (session_id, digest),
@@ -899,40 +901,33 @@ class SessionRepository:
                 pass
         return ok
 
-    def _resolve_light_refs(self, session_id, messages, pending: dict[bytes, list[int]]) -> dict[int, bytes]:
+    def _resolve_light_refs(self, session_id, messages, pending: dict[bytes, list[int]]) -> dict[int, bytes | None]:
         """在保存事务内核对引用和正文。仅编辑过的轻量消息需要读回扩展字段。"""
         conn = self._db._conn
-        reused = {}
+        reused: dict[int, bytes | None] = {}
         old, digests, _ = self._digest_snapshot.get(session_id, ([], [], []))
-        keys = list(pending)
-        for start in range(0, len(keys), 400):
-            batch = keys[start : start + 400]
-            placeholders = ",".join("?" * len(batch))
-            rows = conn.execute(
-                "SELECT digest, body FROM session_message_objects "
-                f"WHERE session_id=? AND digest IN ({placeholders}) AND extra IS NOT NULL",
-                (session_id, *batch),
-            )
-            for key, body in rows:
-                # 查询仍须确认对象存在。相同摘要的正文不可变，复用已校验的字节可省去反复解压。
-                indices = pending.pop(key)
-                first = indices[0]
-                previous = old[first] if first < len(old) and digests[first] == key else None
-                original = previous if isinstance(previous, bytes) else message_log.canonical_bytes(deserialize(body))
-                extra = None
-                for index in indices:
-                    msg = messages[index]
-                    if message_log.canonical_bytes(msg) == original:
-                        reused[index] = key
-                    else:
-                        # 同一引用可在不同位置出现，编辑其中一条不影响其余位置。
-                        if extra is None:
-                            data = conn.execute(
-                                "SELECT extra FROM session_message_objects WHERE session_id=? AND digest=?",
-                                (session_id, key),
-                            ).fetchone()[0]
-                            extra = deserialize(data)
-                        msg.update(extra)
+        for key, body in message_log.light_bodies(conn, session_id, list(pending), len(messages)):
+            # 查询仍须确认对象存在。相同摘要的正文不可变，复用已校验的字节可省去反复解压。
+            indices = pending.pop(key)
+            first = indices[0]
+            previous = old[first] if first < len(old) and digests[first] == key else None
+            original = previous if isinstance(previous, bytes) else message_log.canonical_bytes(deserialize(body))
+            extra = None
+            for index in indices:
+                msg = messages[index]
+                if message_log.canonical_bytes(msg) == original:
+                    reused[index] = key
+                else:
+                    # 同一引用可在不同位置出现，编辑其中一条不影响其余位置。
+                    if extra is None:
+                        data = conn.execute(
+                            "SELECT extra FROM session_message_objects WHERE session_id=? AND digest=?",
+                            (session_id, key),
+                        ).fetchone()[0]
+                        extra = deserialize(data)
+                    msg.update(extra)
+                    # 已按规范化 JSON 确认正文有改动。不能再用字典相等判定复用（True == 1）。
+                    reused[index] = None
         if pending:
             raise RuntimeError("缺少不可变扩展字段，取消本次保存")
         return reused
@@ -977,7 +972,7 @@ class SessionRepository:
         reused = self._resolve_light_refs(session_id, prepared, pending) if pending else {}
         return prepared, reused
 
-    def _compute_digests(self, session_id: str, messages: list, reused: dict[int, bytes]) -> list[bytes]:
+    def _compute_digests(self, session_id: str, messages: list, reused: dict[int, bytes | None]) -> list[bytes]:
         """有界的独立快照用于检测嵌套编辑，不能直接保存调用方的可变对象。"""
         old, digests, sizes = self._digest_snapshot.get(session_id, ([], [], []))
         prefix = len(old)
@@ -993,13 +988,12 @@ class SessionRepository:
         remaining = _DIGEST_SNAPSHOT_BYTES - sum(weights)
         for i in range(prefix, len(messages)):
             msg = messages[i]
-            if i in reused:
-                key = reused[i]
+            if (key := reused.get(i)) is not None:
                 current.append(key)
                 previous = old[i] if i < len(old) and digests[i] == key else None
                 saved = previous if isinstance(previous, bytes) else message_log.canonical_bytes(msg)
                 size = len(saved)
-            elif i < len(old) and msg == old[i]:
+            elif i not in reused and i < len(old) and msg == old[i]:
                 current.append(digests[i])
                 size = sizes[i]
                 saved = old[i]
@@ -1203,8 +1197,6 @@ class SessionRepository:
         """
         if not self.is_initialized or not session_id:
             return None
-        if not self.is_initialized or not session_id:
-            return None
         try:
             ok, rows = self._execute("SELECT messages FROM sessions WHERE session_id = ?", (session_id,))
             if not ok:
@@ -1217,17 +1209,13 @@ class SessionRepository:
                 return {}
             conn = self._db._conn
             with self._db._read_lock:
-                refs = message_log.replay(conn, session_id, head)
-            cutoff = max(0, len(refs) - KEEP_RECENT_ROUNDS)
-            if idxs:
-                pairs = [(int(i), refs[int(i)]) for i in idxs if 0 <= int(i) < cutoff]
-            else:
-                pairs = [(i, refs[i]) for i in range(cutoff)]
-            if not pairs:
-                return {}
+                packed = message_log.packed_refs(conn, session_id, head)
+            cutoff = max(0, len(packed) // message_log.DIGEST_SIZE - KEEP_RECENT_ROUNDS)
+            # 首屏只拆请求位置的摘要。全量恢复时也只为当前 SQL 批次创建对象。
+            indices = [i for i in map(int, idxs) if 0 <= i < cutoff] if idxs else range(cutoff)
             result: Dict[int, Dict[str, Any]] = {}
-            for start in range(0, len(pairs), 400):
-                chunk = pairs[start : start + 400]
+            for start in range(0, len(indices), 400):
+                chunk = [(i, message_log.digest_at(packed, i)) for i in indices[start : start + 400]]
                 placeholders = ",".join("?" * len(chunk))
                 ok, rows = self._execute(
                     "SELECT digest, extra FROM session_message_objects "
@@ -1575,7 +1563,9 @@ class SessionRepository:
             logger.error(f"[SessionRepository] get_sessions 异常: {e}")
             return []
 
-    def get_all_lightweight(self, limit: int = 100, offset: int = 0, project: Optional[str] = None) -> List[Dict]:
+    def get_all_lightweight(
+        self, limit: int = 100, offset: int = 0, project: Optional[str] = None
+    ) -> Optional[List[Dict]]:
         """获取所有会话的轻量列表（不含 messages），用于启动加载和历史列表展示。
 
         避免 SELECT * 一次性反序列化全部 messages JSON（可达数十 MB），

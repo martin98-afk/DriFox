@@ -20,6 +20,11 @@ from loguru import logger
 engine_messages = use("service.conversation_engine:messages")
 
 
+def _text(content: Any) -> str:
+    """规范化后通常已是字符串，复杂内容仍由引擎提取。"""
+    return content if isinstance(content, str) else engine_messages.extract_text_content(content)
+
+
 def _tool_text(message: Dict[str, Any], content: Any) -> str:
     """入库时已由流水线定稿，仅对未标记的旧记录使用兼容裁剪。"""
     text = str(content or "")
@@ -69,7 +74,7 @@ class OpenAIChatSerializer:
             role = normalized.get("role")
             content = normalized.get("content", "")
             if role == "system":
-                text = engine_messages.extract_text_content(content)
+                text = _text(content)
                 if text:
                     instructions_parts.append(text)
                 continue
@@ -83,7 +88,7 @@ class OpenAIChatSerializer:
                 continue
             if role == "assistant":
                 tool_calls = normalized.get("tool_calls") or []
-                text = engine_messages.extract_text_content(content)
+                text = _text(content)
                 if text:
                     input_items.append(
                         {
@@ -129,7 +134,7 @@ class OpenAIChatSerializer:
                 if not call_id:
                     continue
                 # tool 结果转为纯文本（Responses API 的 output 必须是字符串）
-                output = engine_messages.extract_text_content(content)
+                output = _text(content)
                 if isinstance(content, list):
                     text_parts = []
                     for block in content:
@@ -168,11 +173,13 @@ class OpenAIChatSerializer:
         if role == "system":
             return {
                 "role": "system",
-                "content": engine_messages.extract_text_content(normalized_message.get("content", "")),
+                "content": _text(normalized_message.get("content", "")),
             }
         if role == "user":
             raw_content = normalized_message.get("content", "")
-            api_content = engine_messages.extract_content_for_api(raw_content, supports_vision=ctx.supports_vision)
+            api_content = raw_content
+            if not isinstance(raw_content, str):
+                api_content = engine_messages.extract_content_for_api(raw_content, supports_vision=ctx.supports_vision)
             api_msg = {
                 "role": "user",
                 "content": api_content,
@@ -184,7 +191,7 @@ class OpenAIChatSerializer:
             api_msg: Dict[str, Any] = {
                 "role": "assistant",
             }
-            text = engine_messages.extract_text_content(normalized_message.get("content", ""))
+            text = _text(normalized_message.get("content", ""))
             if text:
                 api_msg["content"] = text
             tool_calls = normalized_message.get("tool_calls")
@@ -205,7 +212,9 @@ class OpenAIChatSerializer:
         if role == "tool":
             raw_content = normalized_message.get("content", "")
             # tool 结果支持 multimodal（如图片 base64 描述）
-            tool_content = engine_messages.extract_content_for_api(raw_content)
+            tool_content = raw_content
+            if not isinstance(raw_content, str):
+                tool_content = engine_messages.extract_content_for_api(raw_content)
             # tool 消息的 content 必须是字符串（OpenAI 协议要求）
             # 如果有 image_url 块，将其转换为文本描述
             if isinstance(tool_content, list):
@@ -229,7 +238,7 @@ class OpenAIChatSerializer:
             }
         return {
             "role": role,
-            "content": engine_messages.extract_text_content(normalized_message.get("content", "")),
+            "content": _text(normalized_message.get("content", "")),
         }
 
 

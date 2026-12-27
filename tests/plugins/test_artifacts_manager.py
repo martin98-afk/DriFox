@@ -1161,7 +1161,10 @@ def test_joined_gallery_keeps_large_images_and_file_actions(panel, qtbot, tmp_pa
     assert thumb.isVisible() and thumb.width() == thumb.height() == 84
     assert panel._list_layout.count() == 1
     assert panel._list_wrap.y() >= panel._thumb_strip.geometry().bottom()
-    assert panel._make_drag(path, thumb).mimeData().urls()[0].toLocalFile() == path
+    # QUrl 在 Windows 上返回正斜杠，校验拖拽目标对应的本地路径。
+    from pathlib import Path
+
+    assert Path(panel._make_drag(path, thumb).mimeData().urls()[0].toLocalFile()) == Path(path)
     with qtbot.waitSignal(panel.previewImageRequested) as signal:
         qtbot.mouseClick(thumb, Qt.LeftButton)
     assert signal.args == [path]

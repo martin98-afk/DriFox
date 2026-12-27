@@ -13,7 +13,7 @@ import orjson as json
 from loguru import logger
 
 from ..dependencies import tools_tool_metadata
-from ..utils.design_tokens import Colors, _get_global_font, chat_font_family, scale_font_size
+from ..utils.design_tokens import Colors, chat_font_family, scale_font_size
 
 # 行内 diff 高亮子系统已抽取至 plugins/qt_frontend/utils/diff_highlight（消除 utils→widgets 反向依赖）。
 # 此处 re-export 供内部渲染管线（format_tool_block 等）与存量引用使用，tests 无需改动。
@@ -141,11 +141,11 @@ def qrc_icon_data_uri(icon_name: str, is_light: bool | None = None) -> str:
     try:
         import base64
 
-        from PyQt5.QtCore import QFile
+        from PyQt5.QtCore import QFile, QIODevice
 
         qrc_path = ":" + prefix[len("qrc:"):] if prefix.startswith("qrc:") else prefix
         f = QFile(f"{qrc_path}/{icon_name}.svg")
-        if f.open(QFile.ReadOnly):
+        if f.open(QIODevice.OpenModeFlag.ReadOnly):
             try:
                 uri = "data:image/svg+xml;base64," + base64.b64encode(
                     bytes(f.readAll())
@@ -174,7 +174,7 @@ _NULL_CHAR = "\x00"  # 避免 str.replace 被重复调用
 def format_tool_block(
     tool_name: str,
     tool_args: dict,
-    result: str = None,
+    result: str | None = None,
     success: bool = True,
 ) -> str:
     """格式化工具块为纯文本标记，用于存储"""
@@ -206,38 +206,34 @@ def _escape_text_for_plain(text: str) -> str:
     """
     if not text:
         return ""
-    # 0. 清理思考标签（避免渲染时被误识别）
-    text = text.replace("<think>", "").replace("", "")
-    # 1. 先移除 HTML 代码块标签 <pre>...</pre> <code>...</code>
-    text = _HTML_CODE_BLOCK_PATTERN.sub("", text)
-    # 2. 移除 markdown 代码块标记 ```language 和 ```
-    text = _CODE_BLOCK_PATTERN.sub("", text)
-    text = _CODE_BLOCK_FINAL_PATTERN.sub("", text)
-    # 3. 移除独立的反引号
-    text = text.replace("`", "")
-    # 4. 移除 HTML 标签（使用预编译正则）
-    text = _HTML_TAG_PATTERN.sub("", text)
-    # 5. 移除可能造成渲染问题的特殊空白字符
-    text = text.replace(_NULL_CHAR, "")  # 移除 null 字符
-    # 6. 规范化换行符并转义为字面量（用于不支持多行的显示）
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    # 日志和普通参数通常没有标记。只在出现对应起始字符时扫描，保持清理顺序。
+    has_tags = "<" in text
+    if has_tags:
+        text = _HTML_CODE_BLOCK_PATTERN.sub("", text.replace("<think>", ""))
+    if "`" in text:
+        text = _CODE_BLOCK_PATTERN.sub("", text)
+        text = _CODE_BLOCK_FINAL_PATTERN.sub("", text)
+        text = text.replace("`", "")
+    if has_tags:
+        text = _HTML_TAG_PATTERN.sub("", text)
+    text = text.replace(_NULL_CHAR, "")
+    if "\r" in text:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
     text = text.replace("\n", "\\n")  # 换行符转为字面量 \n
     return text.strip()
 
 
 def _truncate_value(v, max_len: int = 80) -> str:
     """截断单个参数值"""
-    if isinstance(v, dict):
-        s = json.dumps(v).decode("utf-8")
-        return s[:max_len] + "..." if len(s) > max_len else s
-    elif isinstance(v, list):
-        s = json.dumps(v).decode("utf-8")
-        return s[:max_len] + "..." if len(s) > max_len else s
-    elif isinstance(v, str):
-        return v[:max_len] + "..." if len(v) > max_len else v
+    if isinstance(v, (dict, list)):
+        data = json.dumps(v)
+        # orjson 产出合法 UTF-8。最多四字节一个字符，多读一个用于判断是否需要省略号。
+        if max_len >= 0 and len(data) > 4 * (max_len + 1):
+            return data[: 4 * (max_len + 1)].decode("utf-8", errors="ignore")[:max_len] + "..."
+        s = data.decode("utf-8")
     else:
-        s = str(v)
-        return s[:max_len] + "..." if len(s) > max_len else s
+        s = v if isinstance(v, str) else str(v)
+    return s[:max_len] + "..." if len(s) > max_len else s
 
 
 def _shorten_path(path: str, max_len: int = 56) -> str:
@@ -339,7 +335,9 @@ def _format_args_preview(tool_args: dict, max_total_len: int = 80) -> str:
         return ""
 
     # 按值的长度排序（短的优先），确保重要的简短参数优先显示
-    sorted_args = sorted(tool_args.items(), key=lambda x: len(str(x[1])))
+    # 单参数无需为排序构造嵌套对象的完整 Python 字符串。
+    items = tool_args.items()
+    sorted_args = items if len(tool_args) == 1 else sorted(items, key=lambda x: len(str(x[1])))
 
     parts = []
     total_len = 0
@@ -348,8 +346,6 @@ def _format_args_preview(tool_args: dict, max_total_len: int = 80) -> str:
         # 清理值中的特殊字符
         value_str = _truncate_value(value)
         value_str = _escape_text_for_plain(value_str)
-        # 参数预览也不支持多行，确保换行符被转义
-        value_str = value_str.replace("\n", "\\n")
         # 构建参数片段
         part = f"{key}={value_str}"
 
@@ -382,8 +378,20 @@ def _format_args_preview(tool_args: dict, max_total_len: int = 80) -> str:
     return result
 
 
+def _table_arg_preview(text: str, limit: int = 200) -> str:
+    """无标记的前缀已填满预览时，后缀的标签和空白不会改变可见字符。"""
+    if len(text) > 2 * limit:
+        head = text[: 2 * limit]
+        if "<" not in head and "`" not in head:
+            plain = _escape_text_for_plain(head)
+            if len(plain) > limit:
+                return plain[:limit] + "..."
+    plain = _escape_text_for_plain(text)
+    return plain[:limit] + "..." if len(plain) > limit else plain
+
+
 def _format_unified_table(
-    tool_args: dict, result: str = None, is_sub_agent_task: bool = False, success: bool = None
+    tool_args: dict, result: str | None = None, is_sub_agent_task: bool = False, success: bool | None = None
 ) -> str:
     """
     将参数字典和结果合并为一个表格。
@@ -410,22 +418,9 @@ def _format_unified_table(
     # 参数行
     if tool_args:
         for key, value in tool_args.items():
-            if isinstance(value, dict):
-                value_str = json.dumps(value).decode("utf-8")
-            elif isinstance(value, list):
-                value_str = json.dumps(value).decode("utf-8")
-            else:
-                value_str = str(value)
-
-            value_str = _escape_text_for_plain(value_str)
-
-            # 截断过长的值
-            max_value_len = 200
-            if len(value_str) > max_value_len:
-                value_str = value_str[:max_value_len] + "..."
-
+            value_str = json.dumps(value).decode("utf-8") if isinstance(value, (dict, list)) else str(value)
             escaped_key = escape(key)
-            escaped_value = escape(value_str)
+            escaped_value = escape(_table_arg_preview(value_str))
 
             rows.append(
                 f'<div class="args-row">'
@@ -742,7 +737,7 @@ def _render_diff_preview(diff_text: str) -> str:
     return "".join(rows)
 
 
-def _get_tool_icon_name(tool_name: str, tool_args: dict = None) -> str:
+def _get_tool_icon_name(tool_name: str, tool_args: dict | None = None) -> str:
     """根据工具名（必要时结合 tool_args）查找图标文件名（不含扩展名）
 
     数据源：ToolRegistry（工具插件注册时声明的 icon）。
@@ -780,7 +775,7 @@ def _get_tool_cn_name(tool_name: str) -> str:
     return tool_name
 
 
-def _get_tool_icon_html(icon_name: str, size: int = 18, tool_name: str = None) -> str:
+def _get_tool_icon_html(icon_name: str, size: int = 18, tool_name: str | None = None) -> str:
     """生成工具图标的 HTML <img> 标签（主题感知）
 
     图标来源优先级：
@@ -824,7 +819,7 @@ def _get_tool_icon_html(icon_name: str, size: int = 18, tool_name: str = None) -
     if cached_html is not None:
         return cached_html
 
-    html = _build_tool_icon_html(icon_name, int(size), tool_name, is_light, reg_mgr)
+    html = _build_tool_icon_html(icon_name, int(size), tool_name or "", is_light, reg_mgr)
 
     # 写缓存（含负结果：图标全找不着时同样返回 fallback HTML，也缓存）
     if len(_ICON_HTML_CACHE) >= _ICON_HTML_CACHE_MAX:
@@ -944,7 +939,7 @@ def _build_tool_icon_html(
     )
 
 
-def _get_tool_icon(tool_name: str, tool_args: dict = None) -> str:
+def _get_tool_icon(tool_name: str, tool_args: dict | None = None) -> str:
     """[已弃用] 根据工具名查找图标（保留兼容，返回图标文件名）
 
     新代码请使用 _get_tool_icon_name + _get_tool_icon_html 组合。
@@ -1049,8 +1044,8 @@ def _tool_title_css_var(kind: str = "plain") -> str:
 def _render_inline_tool(
     tool_name: str,
     tool_args: dict,
-    success: bool = None,
-    tool_call_id: str = None,
+    success: bool | None = None,
+    tool_call_id: str | None = None,
     view=None,
 ) -> str:
     """渲染紧凑工具卡及可选的声明式视图，不改变消息分组。
@@ -1110,21 +1105,22 @@ def _unescape_newlines(result: str) -> str:
 _MAX_OUTPUT_CHARS = 5000
 
 
-def _render_text_output(result: str, tool_name: str = "", tool_args: dict = None) -> str:
+def _render_text_output(
+    result: str, tool_name: str = "", tool_args: dict | None = None, *, defer_plain: bool = False
+) -> str | None:
     """将工具结果以格式化 <pre> 文本块渲染
 
     渲染完全由工具插件决定：优先调用插件注册的 render 闭包
     （如 bash 终端风格 / question 弹窗 / screenshot 图片 / codegraph 结构化），
-    未注册闭包时回退通用等宽 <pre> 兜底。主程序不写死任何工具名。
+    未注册闭包时回退通用等宽 <pre> 兜底。允许延迟注入时，None 表示有正文但可延后构造。
     """
     if not isinstance(result, str):
         result = str(result)
-    full = _unescape_newlines(result)
-    raw = full[:_MAX_OUTPUT_CHARS]
-    if not raw.strip():
+    # 每个显示字符最多消耗两个原字符。只还原可见前缀，插件仍拿完整原文。
+    raw = _unescape_newlines(result[: 2 * _MAX_OUTPUT_CHARS])[:_MAX_OUTPUT_CHARS]
+    if not raw or raw.isspace():
         return ""
     tool_args = tool_args or {}
-    _gf = chat_font_family()  # 正文中文字形回退（等宽族无中文字形）
 
     # ── 插件自定义渲染闭包优先（工具完成框渲染插件化） ──
     try:
@@ -1141,34 +1137,41 @@ def _render_text_output(result: str, tool_name: str = "", tool_args: dict = None
     except Exception as e:
         logger.warning(f"[render] 工具 {tool_name} render 闭包异常，回退默认渲染: {e}")
 
+    # 插件照常接收原文。通用输出一旦确定会折叠，就留到展开时再计数、转义和编码。
+    if defer_plain:
+        return None
+    _gf = chat_font_family()
+
     # ── 通用文本输出兜底 (webfetch, websearch, mouse, keyboard 等) ──
     # 颜色一律走主题变量：早先写死深色底 + 浅色字（rgba(13,17,23,.40) / #c9d1d9），
     # 浅色主题下就是一块突兀的深色盒子。
     # word-break 用 break-word 而非 break-all：搜索摘要这类散文会被 break-all 切碎。
     # max-height + 内部滚动：兜底块最长 5000 字符，不设限会把正文顶掉整屏。
     note = ""
-    if len(full) > _MAX_OUTPUT_CHARS:
+    # 换行转义每次恰少一个字符。仅通用渲染需要提示总长，不构造整份副本。
+    length = len(result)
+    if length > _MAX_OUTPUT_CHARS:
+        length -= result.count("\\n")
+    if length > _MAX_OUTPUT_CHARS:
         note = (
             f'<div style="margin-top:6px;color:var(--text-muted);'
             f'font-size:{scale_font_size(11)}px;font-style:italic;">'
-            f"共 {len(full)} 字符，已截断显示前 {_MAX_OUTPUT_CHARS} 字符</div>"
+            f"共 {length} 字符，已截断显示前 {_MAX_OUTPUT_CHARS} 字符</div>"
         )
     # 复制按钮：骨架里已有 document 级委托（button[data-action=copy] → clipboard），
     # 复用即可，不用改骨架 JS。复制的是当前显示的内容（截断后的 raw）。
-    copy_btn = ""
-    if raw.strip():
-        try:
-            import base64 as _b64
+    try:
+        import base64 as _b64
 
-            copy_btn = (
-                f'<button type="button" data-action="copy" class="code-btn" data-tooltip="复制结果" '
-                f'data-copy="{_b64.b64encode(raw.encode("utf-8")).decode("ascii")}" '
-                f'style="position:absolute;top:6px;right:6px;height:22px;padding:0 8px;'
-                f'background:var(--panel-soft);border:1px solid var(--border);border-radius:6px;'
-                f'cursor:pointer;color:var(--text-secondary);font-size:{scale_font_size(11)}px;">复制</button>'
-            )
-        except Exception:  # base64 失败不影响展示
-            copy_btn = ""
+        copy_btn = (
+            f'<button type="button" data-action="copy" class="code-btn" data-tooltip="复制结果" '
+            f'data-copy="{_b64.b64encode(raw.encode("utf-8")).decode("ascii")}" '
+            f'style="position:absolute;top:6px;right:6px;height:22px;padding:0 8px;'
+            f'background:var(--panel-soft);border:1px solid var(--border);border-radius:6px;'
+            f'cursor:pointer;color:var(--text-secondary);font-size:{scale_font_size(11)}px;">复制</button>'
+        )
+    except Exception:  # base64 失败不影响展示
+        copy_btn = ""
     return f"""
     <div style="position:relative;">
     <pre style="margin:0;padding:10px 12px;background:var(--panel-soft);color:var(--text);font-family:Consolas,Menlo,var(--dfx-font-family,'{_gf}'),monospace;font-size:{scale_font_size(13)}px;line-height:1.5;white-space:pre-wrap;word-break:break-word;max-height:520px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;">{escape(raw)}</pre>{copy_btn}</div>{note}"""
@@ -1200,15 +1203,31 @@ def _reg_metadata_flag(tool_name: str, key: str) -> bool:
         return False
 
 
+def _tool_block_key(tool_name: str, tool_args: dict, result: str | None, success: bool | None) -> str:
+    """沿用已有的 name|args|result|success 字节序列。"""
+    digest = hashlib.sha1(str(tool_name or "").encode("utf-8"))
+    digest.update(b"|")
+    digest.update(json.dumps(tool_args or {}, option=json.OPT_SORT_KEYS))
+    digest.update(b"|")
+    # 长结果分段编码，避免一份中文日志临时分配数 MiB。分隔符和原始字节序列保持不变。
+    text = str(result or "")
+    chunk = 64 * 1024
+    for start in range(0, len(text), chunk):
+        digest.update(text[start : start + chunk].encode("utf-8"))
+    digest.update(b"|")
+    digest.update(str(success).encode("utf-8"))
+    return "tool-" + digest.hexdigest()[:12]
+
+
 def render_tool_block(
     tool_name: str,
     tool_args: dict,
-    result: str = None,
-    success: bool = None,
+    result: str | None = None,
+    success: bool | None = None,
     collapsed: bool = False,
-    tool_call_id: str = None,
-    diff: str = None,
-    echarts: str = None,
+    tool_call_id: str | None = None,
+    diff: str | None = None,
+    echarts: str | None = None,
     lazy_body: bool = False,
     body_only: bool = False,
 ) -> str:
@@ -1221,8 +1240,6 @@ def render_tool_block(
         （见 card_viewers 的 tool_body 通道 / window._fillToolBody）。
     body_only：只返回 body 内部 HTML（不含外层块与 header），供懒注入取内容。
     """
-
-    _gf = _get_global_font()  # 用户主题全局字体
 
     # 检测是否为 MCP 工具（mcp__ 前缀，动态发现工具；固定工具走 registry 图标）
     is_mcp_tool = tool_name.startswith("mcp__")
@@ -1241,23 +1258,7 @@ def render_tool_block(
         _sub_reg = None
         is_sub_agent_task = False
 
-    # 图标与颜色按类型区分（标题色走 CSS 变量引用，主题切换零重渲即时跟随）
-    if is_mcp_tool:
-        icon_name = "websearch"
-        title_color = _tool_title_css_var("mcp")
-    elif is_sub_agent_task:
-        icon_name = "设置-subagent"
-        title_color = _tool_title_css_var("subagent")
-    else:
-        icon_name = _get_tool_icon_name(tool_name, tool_args)
-        title_color = _tool_title_css_var("plain")
-
-    # 状态徽章（图标右上角）
-    badge_html = _render_tool_status_badge(success)
-    _succ_attr = _tool_success_attr(success)
-    icon_html = _get_tool_icon_html(icon_name, tool_name=tool_name)
-    cn_name = _get_tool_cn_name(tool_name)
-
+    # to_native 首次调用会加载插件工具，必须在查询展示模式之前执行。
     # 参数展示型工具 → 紧凑单行卡片（无折叠、无 body；render_mode="inline"，read 风格）
     try:
         from ..dependencies import tools_registry
@@ -1277,6 +1278,23 @@ def render_tool_block(
             success=success,
             tool_call_id=tool_call_id,
         )
+
+    # 图标与颜色按类型区分（标题色走 CSS 变量引用，主题切换零重渲即时跟随）
+    if is_mcp_tool:
+        icon_name = "websearch"
+        title_color = _tool_title_css_var("mcp")
+    elif is_sub_agent_task:
+        icon_name = "设置-subagent"
+        title_color = _tool_title_css_var("subagent")
+    else:
+        icon_name = _get_tool_icon_name(tool_name, tool_args)
+        title_color = _tool_title_css_var("plain")
+
+    # 状态徽章（图标右上角）
+    badge_html = _render_tool_status_badge(success)
+    _succ_attr = _tool_success_attr(success)
+    icon_html = _get_tool_icon_html(icon_name, tool_name=tool_name)
+    cn_name = _get_tool_cn_name(tool_name)
 
     # 文件编辑工具判断
     diff_summary = _summarize_diff(diff or "") if diff else {"added": 0, "deleted": 0, "files": []}
@@ -1329,6 +1347,8 @@ def render_tool_block(
     # 右侧预览文字上——标题说的是「做了什么」，预览才是目标对象本身。
     preview_target = ""
     if _sub_reg and success is not False:
+        from ..dependencies import tools_registry
+
         preview_target = tools_registry().preview_target(_native, tool_args, result) or ""
     if preview_target and not preview_text.strip():
         # 有意图描述、无文件路径时仍保留插件入口，避免把内部载荷当文案展示。
@@ -1357,16 +1377,8 @@ def render_tool_block(
 
     title_html = escape(title_text)
 
-    # 生成哈希 key（折叠块懒注入的早返回也要用，故提前到内容构造之前）
-    block_seed = "|".join(
-        [
-            str(tool_name or ""),
-            json.dumps(tool_args or {}, option=json.OPT_SORT_KEYS).decode("utf-8"),
-            str(result or ""),
-            str(success),
-        ]
-    )
-    block_key = "tool-" + hashlib.sha1(block_seed.encode("utf-8")).hexdigest()[:12]
+    # 仅外壳使用块标识。展开正文时无需再次编码整份工具结果。
+    block_key = "" if body_only else _tool_block_key(tool_name, tool_args, result, success)
 
     # ── 不可见工具块懒注入：内容一律不构造，body 只留空占位 ──
     # 两种形态都懒：
@@ -1455,7 +1467,11 @@ def render_tool_block(
     # 未注册闭包则回退通用 <pre>；子智能体任务保持表格渲染。
     raw_output_html = ""
     if result and success is not False and not is_sub_agent_task and not (diff_html or echarts):
-        raw_output_html = _render_text_output(result, tool_name, tool_args)
+        raw_output_html = _render_text_output(
+            result, tool_name, tool_args, defer_plain=bool(tool_call_id and not no_collapse and not body_only)
+        )
+        if raw_output_html is None:
+            return _lazy_body_shell()
 
     # 有 echarts / 截图 / 文本输出 / diff 时：跳过参数表格，直接显示内容
     # 注意：调用方传入的 collapsed 代表模式偏好（简洁模式=True，非简洁=False）。

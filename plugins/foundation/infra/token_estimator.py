@@ -13,6 +13,7 @@ Token 估算模块 - 提供精确的 token 计数功能
 import re
 import threading
 from functools import lru_cache
+from operator import eq
 from typing import Dict, List, Optional
 
 from ..dependencies import context_policy
@@ -188,6 +189,7 @@ def get_model_token_ratio(model: str) -> float:
     return _get_model_token_ratio(model)
 
 
+@lru_cache(maxsize=8)
 def _get_encoding_name(model: str = "gpt-4") -> str:
     """根据模型名称获取编码名称"""
     model = model.lower()
@@ -253,67 +255,39 @@ def _fast_estimate_tokens(text: str) -> int:
     return max(1, estimated)
 
 
-def estimate_tokens(text: str, model: str = "gpt-4") -> int:
-    """
-    估算文本的 token 数量
+class _Estimate:
+    """只保存数字。未完成的计算可以并发重试，清空缓存后旧计算只能写回旧对象。"""
 
-    Args:
-        text: 要估算的文本
-        model: 模型名称 (用于选择编码)
+    __slots__ = ("tokens",)
 
-    Returns:
-        token 数量
-
-    Note:
-        🔧 缓存键改 hash：外层无缓存（同时承担空文本短路），把
-        (hash(text), len(text), model) 传给内层 lru_cache——缓存不再持有
-        消息全文引用（长消息曾致缓存峰值膨胀且阻止已压缩消息字符串被 GC）。
-        hash+len 双键防跨文本碰撞误命中；hash() 进程内一致即可（lru_cache
-        本就是进程内生命周期，不跨进程）。
-
-        ⚠️ 容量 2048：曾降到 256 并断言「键已轻量、下调无命中率损失」，实测
-        是错的。长会话每次快照要估 2N 个文本（content + reasoning_content），
-        200 条消息 = 400 个唯一键，超过 256 就整轮抖动重算——1.48MB 会话实测
-        稳定在 hits=398 / misses=1202，即每遍有一半白算（310ms/次，主线程）。
-        2048 覆盖约 1000 条消息，按每格 ~200 字节算内存约 400KB，可接受。
-        原文传递：lru_cache MISS 时内层需要原文重算，经 thread-local 单槽
-        寄存器获取——同线程内 estimate_tokens 非重入，MISS 必然紧跟外层
-        调用，单槽无交错风险；命中路径不读寄存器，纯缓存返回。
-    """
-    if not text:
-        return 0
-    _cache_text_reg.text = text
-    try:
-        return _estimate_tokens_cached(hash(text), len(text), model)
-    finally:
-        _cache_text_reg.text = None
-
-
-# 内层缓存的原文寄存器：thread-local（各线程独立，无锁）
-_cache_text_reg = threading.local()
+    def __init__(self) -> None:
+        self.tokens: int | None = None
 
 
 @lru_cache(maxsize=8192)
-def _estimate_tokens_cached(text_hash: int, text_len: int, model: str) -> int:
-    """内层缓存实现：键为 (hash, len, model)，不持消息全文。
+def _estimate_tokens_cached(text_hash: int, text_len: int, model: str) -> _Estimate:
+    # 缓存只持有指纹、模型和结果。8192 项覆盖约 4000 条带推理的消息，避免长对话逐轮失效。
+    return _Estimate()
 
-    仅在 MISS 时从 _cache_text_reg 取原文计算；命中时完全不触碰寄存器。
-    容量实测（任务 B，N 档长会话 bench）：2048 在 msgs≈2135（N=800 档）
-    触发 LRU 抖动全 miss，单次全量估算 1.4→91.5ms（65 倍劣化），pipeline
-    单次投影被放大到 500ms+；8192 覆盖 ~4000 条消息，键轻量（hash+len+model
-    +int 值），内存增量可忽略。
-    """
-    text = getattr(_cache_text_reg, "text", "") or ""
-    # 尝试使用 tiktoken
+
+def estimate_tokens(text: str, model: str = "gpt-4") -> int:
+    """估算文本的 token 数量。命中时无需写线程局部变量，未命中时直接使用本次调用的原文。"""
+    if not text:
+        return 0
+    entry = _estimate_tokens_cached(hash(text), len(text), model)
+    if entry.tokens is not None:
+        return entry.tokens
+
     encoder = _get_encoder(_get_encoding_name(model))
     if encoder:
         try:
-            tokens = encoder.encode(text, disallowed_special=())
-            return len(tokens)
+            count = len(encoder.encode(text, disallowed_special=()))
         except Exception:
-            pass
-    # 降级到快速估算
-    return _fast_estimate_tokens(text)
+            count = _fast_estimate_tokens(text)
+    else:
+        count = _fast_estimate_tokens(text)
+    entry.tokens = count
+    return count
 
 
 # ========== count_messages_tokens 多入口 is 缓存 ==========
@@ -371,15 +345,14 @@ def _lookup_token_cache(messages: list, model: str, tools_sig: int, ratio: float
     """
     if ratio is None:
         ratio = _get_model_token_ratio(model)
-    for entry in _get_token_cache():
+    cache = _get_token_cache()
+    for index, entry in enumerate(cache):
         obj, m, ts, sig, result, cached_ratio = entry
         if obj is messages and m == model and ts == tools_sig and cached_ratio == ratio:
             if _content_sig(messages, model) != sig:
                 return None
             # 命中后移到末尾保活（LRU）
-            cache = _get_token_cache()
-            cache.remove(entry)
-            cache.append(entry)
+            cache.append(cache.pop(index))
             return result
     return None
 
@@ -432,13 +405,13 @@ def clear_session_token_caches(*, keep_text_estimates: bool = False) -> None:
         _estimate_tokens_cached.cache_clear()
 
 
-def _prefix_cursor_store(messages: list, model: str, tools_sig: int, raw_total: int) -> None:
+def _prefix_cursor_store(messages: list, model: str, tools_sig: int, raw_total: int, last_raw: int) -> None:
     """全量重算后建/刷新游标（FIFO 有界，与 is 缓存同法）。"""
     cursors = _get_prefix_cursors()
     cursors[(id(messages), model, tools_sig)] = (
-        tuple(id(m) for m in messages),
+        tuple(map(id, messages)),
         raw_total,
-        _compute_message_tokens(messages[-1], model) if messages else 0,
+        last_raw,
     )
     while len(cursors) > _PREFIX_CURSOR_MAX_ENTRIES:
         cursors.pop(next(iter(cursors)))
@@ -467,9 +440,9 @@ def _prefix_cursor_lookup(
     n = len(ids)
     if len(messages) < n:
         return None
-    for i in range(n):
-        if id(messages[i]) != ids[i]:
-            return None
+    # 以较短的 ids 为界，惰性比对每个旧位置，首处变化立即回退，不复制整段历史。
+    if not all(map(eq, ids, map(id, messages))):
+        return None
     # 末条改写检测：重算末条 raw 与游标值对比（O(末条)，微秒级）
     if n:
         if _compute_message_tokens(messages[n - 1], model) != last_raw:
@@ -705,8 +678,10 @@ def count_messages_tokens(
 
     # 消息 overhead + 累加：单条消息 token 计算已抽到 _compute_message_tokens
     # 避免内联 ~70 行循环体在两处（count_messages_tokens 与 per_message_tokens）重复
+    last_raw = 0
     for msg in messages:
-        total += _compute_message_tokens(msg, model)
+        last_raw = _compute_message_tokens(msg, model)
+        total += last_raw
 
     # [B4] ratio 前的纯消息 raw 和（游标重建材料；游标不含 tools、未乘 ratio）
     raw_msgs_total = total
@@ -719,9 +694,9 @@ def count_messages_tokens(
 
     # 确保返回值非负（防御性编程）
     result = max(0, total)
-    _set_token_cache(messages, model, tools_sig, result, ratio=ratio)
+    _set_token_cache(messages, model, tools_sig, result, last_raw=last_raw, ratio=ratio)
     # [B4] 全量重算后重建游标（增量路径的基线）
-    _prefix_cursor_store(messages, model, tools_sig, raw_msgs_total)
+    _prefix_cursor_store(messages, model, tools_sig, raw_msgs_total, last_raw)
     return result
 
 

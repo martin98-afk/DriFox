@@ -54,7 +54,7 @@ from ....utils.design_tokens import (
     qcolor_from_token,
     scale_icon_size,
 )
-from ....utils.motion import retarget
+from ....utils.motion import HoverMotion, retarget
 from ....dependencies import startup_manager
 from ....utils.theme_mode import apply_light
 from ....utils.scroll_tuning import install_fast_wheel
@@ -70,42 +70,88 @@ from .system_card_frame import SystemCardFrame
 class _SettingsNavButton(QToolButton):
     """选中标记在按钮内部展开，页面切换无需等待动画或重新排版。"""
 
+    _hover: HoverMotion | None = None
+
     def __init__(self, parent):
         super().__init__(parent)
         self._progress = 0.0
         self.search_target = False
-        self._motion = QVariantAnimation(self)
-        self._motion.valueChanged.connect(self._set_progress)
+        self._motion = None
+
+    def enterEvent(self, a0):
+        if self._hover is None and self.isEnabled():
+            self._hover = HoverMotion(self)
+            self._hover.set_hovered(True)
+        super().enterEvent(a0)
 
     def set_active(self, active):
+        font = self.font()
+        if font.bold() != active:
+            font.setBold(active)
+            self.setFont(font)
         target = float(active)
-        duration = Animations.HOVER_MS if self.isVisible() else 0
-        if not retarget(self._motion, self._progress, target, duration=duration, epsilon=1 / 255):
-            self._set_progress(target)
+        if self.isVisible() and Animations.motion_enabled():
+            if self._motion is None:
+                self._motion = QVariantAnimation(self)
+                self._motion.valueChanged.connect(self._set_progress)
+            if retarget(
+                self._motion,
+                self._progress,
+                target,
+                duration=Animations.HOVER_MS if active else Animations.PRESS_MS,
+                curve=Animations.EASE_HOVER,
+                epsilon=1 / 255,
+            ):
+                return
+        elif self._motion is not None:
+            self._motion.stop()
+        self._set_progress(target)
 
     def _set_progress(self, progress):
         self._progress = progress
-        self.update(0, 0, 8, self.height())
+        self.update()
 
     def hideEvent(self, a0):
-        self._motion.stop()
+        if self._motion is not None:
+            self._motion.stop()
         self._progress = float(self.property("active") == "true")
         super().hideEvent(a0)
 
     def paintEvent(self, a0):
+        # 文字和图标仍由 Qt 排版。动画只画背景与指示条，逐帧保持几何不变。
+        level = self._progress
+        hover = self._hover.progress if self._hover is not None else 0
+        if self.isDown() or level or hover:
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen)
+            rect = QRectF(self.rect())
+            if self.isDown():
+                painter.setBrush(qcolor_from_token(Colors.TAB_ACTIVE_BG))
+                painter.drawRoundedRect(rect, 9, 9)
+            else:
+                if hover and level < 1:
+                    painter.setOpacity(hover * (1 - level))
+                    painter.setBrush(qcolor_from_token(Colors.TAB_HOVER_BG))
+                    painter.drawRoundedRect(rect, 9, 9)
+                if level:
+                    painter.setOpacity(level)
+                    painter.setBrush(qcolor_from_token(Colors.SELECTED_BG))
+                    painter.drawRoundedRect(rect, 9, 9)
+            painter.end()
         super().paintEvent(a0)
-        if self._progress <= 0 and not self.search_target:
+        if not (level or self.search_target or self.hasFocus()):
             return
         painter = QPainter(self)
-        if self.search_target:
-            painter.setRenderHint(QPainter.Antialiasing)
-            painter.setPen(QPen(qcolor_from_token(Colors.TEXT_ACCENT), 1))
-            painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 9, 9)
         painter.setRenderHint(QPainter.Antialiasing)
+        accent = qcolor_from_token(Colors.TEXT_ACCENT)
+        if self.search_target or self.hasFocus():
+            painter.setPen(QPen(accent, 1))
+            painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 9, 9)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(qcolor_from_token(Colors.TEXT_ACCENT))
-        painter.setOpacity(self._progress)
-        height = 16 * self._progress
+        painter.setBrush(accent)
+        painter.setOpacity(level)
+        height = 8 + 8 * level
         painter.drawRoundedRect(QRectF(3, (self.height() - height) / 2, 3, height), 1.5, 1.5)
         painter.end()
 
@@ -2309,23 +2355,19 @@ class CapabilityActions:
     @staticmethod
     def _render_skill_markdown(text: str, root=None) -> str:
         """SKILL.md → 净化后的 HTML（去掉 frontmatter 与 style/script，内联本地图片）"""
-        import re
         from html import escape
+
+        from .skill_preview import skill_markup
 
         body = text or ""
         if body.startswith("---"):
-            parts = body.split("---", 2)
-            if len(parts) >= 3:
-                body = parts[2].lstrip("\n")
+            end = body.find("---", 3)
+            if end >= 0:
+                body = body[end + 3 :].lstrip("\n")
         try:
-            import markdown
-
-            html = markdown.Markdown(
-                extensions=["fenced_code", "nl2br", "tables"], output_format="html5"
-            ).convert(body)
+            html = skill_markup(body)
         except Exception:  # noqa: BLE001 - 渲染失败退回纯文本
             return f"<pre>{escape(body)}</pre>"
-        html = re.sub(r"<\s*style\b[^>]*>.*?<\s*/\s*style\s*>", "", html, flags=re.I | re.S)
         try:
             from ...card_render_core import _sanitize_widget_html
 
@@ -2344,6 +2386,8 @@ class CapabilityActions:
         from pathlib import Path
         from urllib.parse import unquote
 
+        if not re.search(r"<img\b", html, re.I):
+            return html
         try:
             base = Path(root).resolve()
         except Exception:  # noqa: BLE001
@@ -2381,12 +2425,12 @@ class CapabilityActions:
     def _skill_files(self, root) -> list:
         """技能目录内文件清单（相对路径 + 字节数，最多 1000 个）
 
-        os.walk 剪枝隐藏目录/__pycache__（不再 rglob 全树后再过滤丢弃）；
-        按根目录 mtime + 5s TTL 缓存在实例上，重复点开同一技能不再重复扫盘。
+        隐藏目录和 __pycache__ 不进入清单。根目录 mtime + 5s TTL 在实例上缓存。
         """
-        import os
         import time
         from pathlib import Path
+
+        from .skill_preview import scan_skill_files
 
         try:
             root = Path(root)
@@ -2397,34 +2441,20 @@ class CapabilityActions:
             now = time.monotonic()
             cache = self.__dict__.setdefault("_skill_files_cache", {})
             cached = cache.get(str(root))
-            if cached is not None and cached[0] == root_mtime and (now - cached[1]) < 5.0:
+            if cached is not None and (len(cached) != 4 or cached[0] != root_mtime or now - cached[1] >= 5.0):
+                cached = None
+            if cached is not None and not cached[3]:
                 return cached[2]
 
-            files = []
-            for current, dirnames, filenames in os.walk(root, topdown=True):
-                # 原地剪枝：隐藏目录与 __pycache__ 不进入遍历（技能目录常带 .git/缓存）
-                dirnames[:] = sorted(
-                    d for d in dirnames if not d.startswith(".") and d != "__pycache__"
-                )
-                # 同一目录的相对前缀只计算一次，避免每个文件都重新构造并拆解 Path。
-                relative = Path(current).relative_to(root).as_posix()
-                prefix = "" if relative == "." else relative + "/"
-                for filename in sorted(filenames):
-                    if filename.startswith("."):
-                        continue
-                    try:
-                        size = os.stat(os.path.join(current, filename)).st_size
-                    except OSError:
-                        size = 0
-                    files.append({"path": prefix + filename, "size": size})
-                    if len(files) >= 1000:
-                        break
-                if len(files) >= 1000:
-                    break
-
-            if len(cache) >= 16:
+            # 新建文件可能与上次写入落在同一文件系统时钟刻度。首次越过该窗口时再核对一次。
+            recent = abs(time.time_ns() - root_mtime) < 2_000_000_000
+            files = scan_skill_files(root)
+            if cached is not None and files == cached[2]:
+                files = cached[2]
+                now = cached[1]
+            if cached is None and len(cache) >= 16:
                 cache.clear()
-            cache[str(root)] = (root_mtime, now, files)
+            cache[str(root)] = (root_mtime, now, files, recent)
             return files
         except Exception:  # noqa: BLE001 - 目录不可读时返回空清单
             return []
@@ -5555,8 +5585,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                 # 高度固定、宽度铺满导航整行：选中态色块长度不再随文字长短变化
                 btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
                 btn.setCursor(Qt.PointingHandCursor)
-                # 样式统一由父容器一份 QSS 提供（objectName + active 属性选择器）：
-                # 13 个按钮逐个 setStyleSheet 会各触发一次全量 repolish（实测 24.8ms）
+                # 字体由导航面板统一提供，选中和悬停由按钮绘制。
                 btn.setObjectName("settingsNavBtn")
                 btn.setProperty("active", "false")
                 btn.clicked.connect(lambda _checked=False, tid=tab_id: self._open_nav_page(tid))
@@ -6328,19 +6357,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             page.verticalScrollBar().setValue(0)
 
     def _update_nav_styles(self):
-        """切换导航选中态：只动变化的那两个按钮（动态属性 + 定点 repolish）
-
-        `_nav_qss_dirty` 由字号/字族变更置位（见 _on_config_changed）：按钮 QSS
-        内嵌 font_size_css / get_font_family_css，必须重设父容器 QSS 才吃到新值。
-
-        ⚠ 收益是可维护性，不是性能。早期记录的「逐按钮 setStyleSheet 实测
-        24.8ms」是抓栈采样的失真值——该法把「在等别人」算成「自己在花」
-        （本项目已三次确认：#9 信号连接 197.9ms→实际 0.1ms、#28
-        scroll_bar.__initWidget 216ms→实际 0.02ms、本条 24.8ms→实际
-        0.87ms）。wall-clock 复测：换色后基线逐按钮重设 0.87ms，本实现的
-        父容器重设 1.57ms（反而约 +0.7ms）；同态重复调用 0.02ms vs 0.04ms。
-        换来的是 QSS 只有一处定义、不必逐控件同步，不是省时间。
-        """
+        """切换时只更新新旧按钮。字号或字体变化时才同步面板样式。"""
         if self.__dict__.get("_nav_qss_dirty", False):
             self._nav_qss_dirty = False
             nav = self.__dict__.get("_nav_frame")
@@ -6365,9 +6382,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             btn.setProperty("active", want)
             if isinstance(btn, _SettingsNavButton):
                 btn.set_active(tab_id == cur)
-            btn.style().unpolish(btn)
-            btn.style().polish(btn)
-            btn.update()
+            else:
+                btn.update()
 
     @staticmethod
     def _nav_search_style() -> str:
@@ -6384,15 +6400,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         """
 
     def _nav_frame_style(self) -> str:
-        """导航面板 QSS：面板底 + 导航按钮全部样式（选中态走 active 动态属性）
-
-        按钮样式集中在一份父容器 QSS：原来每个按钮各自 setStyleSheet（Qt5 对
-        同串也不短路，会全量 repolish）。⚠ 动机是可维护性不是性能：实测父容器
-        重设 1.57ms 反而比逐按钮 0.87ms 略贵，省下的是「QSS 只有一处定义」，
-        不是毫秒。_nav_btn_style 仍是唯一真源，字号/字族改动直接反映到这里。
-        """
-        inactive = self._nav_btn_style(False).replace("QToolButton", "QToolButton#settingsNavBtn")
-        active = self._nav_btn_style(True).replace("QToolButton", 'QToolButton#settingsNavBtn[active="true"]')
+        """导航栏静态样式。普通项和动态插件项共用同一套字体和留白。"""
         return f"""
             QFrame#settingsSideNav {{
                 background: transparent;
@@ -6407,8 +6415,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                 {get_font_family_css()}
             }}
             {self._nav_back_btn_style()}
-            {inactive}
-            {active}
+            {self._nav_btn_style()}
         """
 
     @staticmethod
@@ -6505,50 +6512,18 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         """
 
     @staticmethod
-    def _nav_btn_style(active: bool) -> str:
-        if active:
-            return f"""
-                QToolButton {{
-                    color: {Colors.TEXT_PRIMARY};
-                    {font_size_css(13)}
-                    font-weight: bold;
-                    padding: 0 10px;
-                    border: none;
-                    border-radius: 9px;
-                    text-align: left;
-                    background-color: {Colors.SELECTED_BG};
-                    {get_font_family_css()}
-                }}
-                QToolButton:hover, QToolButton:pressed {{
-                    color: {Colors.TEXT_PRIMARY};
-                    background-color: {Colors.SELECTED_BG};
-                }}
-                QToolButton:focus {{
-                    outline: none;
-                }}
-            """
+    def _nav_btn_style() -> str:
         return f"""
-            QToolButton {{
+            QToolButton#settingsNavBtn {{
                 color: {Colors.TEXT_PRIMARY};
                 {font_size_css(13)}
-                font-weight: normal;
                 padding: 0 10px;
                 border: none;
                 border-radius: 9px;
                 text-align: left;
                 background-color: transparent;
-                {get_font_family_css()}
-            }}
-            QToolButton:hover {{
-                color: {Colors.TEXT_PRIMARY};
-                background-color: {Colors.TAB_HOVER_BG};
-            }}
-            QToolButton:pressed {{
-                color: {Colors.TEXT_PRIMARY};
-                background-color: {Colors.TAB_ACTIVE_BG};
-            }}
-            QToolButton:focus {{
                 outline: none;
+                {get_font_family_css()}
             }}
         """
 

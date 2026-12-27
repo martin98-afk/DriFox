@@ -1714,6 +1714,8 @@ class SubAgentExecutor(dispatch.Worker):
         reasoning_parts: List[str] = []
         tool_calls: List[Dict] = []
         by_id: Dict[str, Dict] = {}
+        # 交错的调用各自收集片段，避免每个 delta 都复制此前的全部参数。
+        argument_parts: dict[str, list[str]] = {}
         index_to_id: Dict[Any, str] = {}
         last_usage = None
 
@@ -1726,6 +1728,7 @@ class SubAgentExecutor(dispatch.Worker):
                     "function": {"name": name or "", "arguments": ""},
                 }
                 by_id[tc_id] = tc
+                argument_parts[tc_id] = []
                 tool_calls.append(tc)
             return tc
 
@@ -1758,7 +1761,9 @@ class SubAgentExecutor(dispatch.Worker):
             elif etype == "tool_args_delta":
                 tc_id = ev.tool_call_id or index_to_id.get(ev.index, "")
                 if tc_id and ev.text:
-                    _ensure(tc_id)["function"]["arguments"] += ev.text
+                    if tc_id not in argument_parts:
+                        _ensure(tc_id)
+                    argument_parts[tc_id].append(ev.text)
             elif etype == "tool_call_done":
                 tc_id = ev.tool_call_id or index_to_id.get(ev.index, "")
                 if tc_id:
@@ -1766,7 +1771,8 @@ class SubAgentExecutor(dispatch.Worker):
                     if ev.name:
                         tc["function"]["name"] = ev.name
                     if ev.arguments:
-                        tc["function"]["arguments"] = ev.arguments
+                        # Responses 的完整参数覆盖已收片段。空 done 保留已有内容。
+                        argument_parts[tc_id] = [ev.arguments]
             elif etype == "usage":
                 if ev.usage:
                     self._record_usage(ev.usage)
@@ -1777,8 +1783,7 @@ class SubAgentExecutor(dispatch.Worker):
             return reason, [], ""
 
         for tc in tool_calls:
-            if not tc["function"]["arguments"]:
-                tc["function"]["arguments"] = "{}"
+            tc["function"]["arguments"] = "".join(argument_parts.pop(tc["id"])) or "{}"
         # 无名工具调用无法执行，丢弃（与旧聚合器同口径）
         tool_calls = [tc for tc in tool_calls if tc["function"]["name"]]
 

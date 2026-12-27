@@ -487,10 +487,10 @@ def drive_stream(app, root):
     yield from wait(lambda: any(e["type"] in ("run_finished", "run_stopped") for e in updates), "parallel completion")
     assert updates[-1]["type"] == "run_finished" and updates[-1]["ok"], updates[-1]
     disconnect()
-    response = (data / "outbox").read_text()
+    response = (data / "outbox").read_text(encoding="utf-8")
     assert response.strip() == expected
     storage = backend.session_store
-    im_session = (data / "delivered").read_text()
+    im_session = (data / "delivered").read_text(encoding="utf-8")
     assert im_session and im_session != session
 
     def stored(sid):

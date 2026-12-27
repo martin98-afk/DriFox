@@ -107,7 +107,12 @@ def test_large_entry_isolated_analysis_matches_host_and_checks_current_policy(en
             instance = worker.submit(prepare, source).result(timeout=5)
             assert instance is not None
             assert "temporary_example" not in sys.modules
-            assert not instance.call(_imported_host_ui)
+            if isinstance(instance, prep._ProcessCompiler):
+                # 独立进程只接收固定的编译入口，不能发送任意探针执行。
+                with pytest.raises(ValueError, match="未知的预处理入口"):
+                    instance.call(_imported_host_ui)
+            else:
+                assert not instance.call(_imported_host_ui)
             code = prep.take_code(path, source)
             assert code is not None and code.co_filename == str(path)
             assert not guard.guard_plugin_module(source, path, entry_names=(entry,))
@@ -157,6 +162,7 @@ def test_large_entry_falls_back_to_host_analysis_without_losing_checks(entries, 
 
     monkeypatch.setattr(sys, "frozen", frozen, raising=False)
     monkeypatch.setattr(interpreters, "create", unavailable)
+    monkeypatch.setattr(prep, "_ProcessCompiler", unavailable)
     path = entries[0]
     with ThreadPoolExecutor(max_workers=1) as worker:
         for i in range(2):

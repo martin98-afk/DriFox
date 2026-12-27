@@ -193,7 +193,7 @@ def rebuild_widget(widget, undo):
     return vars(binding.owner())[binding.name]
 
 
-def migrate(widget, changes, changed, undo):
+def migrate(widget, changes, changed, undo, timer_plans=None):
     """返回 True 表示原实例已交给替换事务，不可继续回放它的展示属性。"""
     from drifox_zero.live_instances import MigrationError
 
@@ -224,5 +224,5 @@ def migrate(widget, changes, changed, undo):
     elif "__init__" in changed and not hasattr(widget, "refresh_live"):
         from .live_timers import migrate_timers
 
-        migrate_timers(widget, changes, undo)
+        migrate_timers(widget, changes, undo, timer_plans)
     return False

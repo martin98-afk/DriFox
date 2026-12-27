@@ -493,12 +493,12 @@ def _highlight_inner_cached(code: str, lang: str) -> Optional[str]:
     if not _HAS_PYGMENTS or highlight is None:
         return None
     try:
-        from pygments.formatters import HtmlFormatter
+        from ..utils.inline_highlight import inline_formatter
 
         lexer = _get_lexer_cached(lang)
         # QTextDocument 没有网页的 Pygments 样式表。缓存带主题颜色的 token，
         # 才能让原生代码块显示与简洁模式相同的语法高亮。
-        inner = highlight(code, lexer, HtmlFormatter(style=style, noclasses=True, nowrap=True)).removesuffix("\n")
+        inner = highlight(code, lexer, inline_formatter(style)).removesuffix("\n")
     except Exception:
         inner = None
     if inner is not None and len(inner) <= _CODE_HIGHLIGHT_CACHE_MAX_ITEM_CHARS:
@@ -683,8 +683,20 @@ def _split_code_fences(text: str, spans: Optional[List[Tuple[int, int]]] = None)
 
 
 # ── <tool> 字段解析（简化版，对齐 message_card 规则） ─────────────
-_TOOL_NAME_RE = re.compile(r"^name:\s*(.+)$", re.M)
-_TOOL_SUCCESS_RE = re.compile(r"^success:\s*(true|false)\s*$", re.M | re.I)
+_TOOL_NAME_RE = re.compile(r"\nname:\s*(.+)$", re.M)
+_TOOL_SUCCESS_RE = re.compile(r"\nsuccess:\s*(true|false)\s*$", re.M | re.I)
+_TOOL_RESULT_END_RE = re.compile(r"\n(?:diff|success|tool_call_id|echarts):")
+_TOOL_DIFF_END_RE = re.compile(r"\n(?:success|tool_call_id|echarts):")
+_TOOL_CALL_ID_RE = re.compile(r"\ntool_call_id: (.+)$", re.M)
+
+
+def _last_field_start(content: str, marker: str) -> int:
+    pos = content.rfind(marker)
+    if pos < 0:
+        return -1
+    pos += len(marker)
+    # 与原来的 \s? 一样，只跳过一个空白字符（含换行）。
+    return pos + 1 if content[pos : pos + 1].isspace() else pos
 
 
 def _extract_balanced_braces(text: str, start: int) -> Optional[str]:
@@ -782,7 +794,8 @@ def _tool_args_from_block(block: Dict[str, Any]) -> Dict[str, Any]:
 
 def _parse_tool_block(content: str) -> Dict[str, Any]:
     """解析 <tool> 内部字段 → {name, cn_name, args_json, args_raw, result, success}"""
-    content = content.strip()
+    # 补一个换行使首行和中间行规则一致，正则可按固定前缀跳过长正文。
+    content = "\n" + content.strip()
     name_m = _TOOL_NAME_RE.search(content)
     name = name_m.group(1).strip() if name_m else ""
     success_m = None
@@ -799,31 +812,20 @@ def _parse_tool_block(content: str) -> Dict[str, Any]:
             if extracted:
                 args_raw = extracted
 
-    # result：行首 "result:" 之后，终点 = 各元字段（diff/success/tool_call_id/echarts）
-    # 最后行首匹配位置的最小值（对齐 message_card._render_tool_block_content 规则）
-    meta_positions = [m.start() for m in re.finditer(r"^(?:diff|success|tool_call_id|echarts):", content, re.M)]
+    # 取最后一个字段。result 的结束标记必须严格晚于可选空白之后的位置。
     result = ""
+    if (start := _last_field_start(content, "\nresult:")) >= 0:
+        meta = _TOOL_RESULT_END_RE.search(content, start)
+        result = content[start : meta.start() if meta else None].strip()
+
     diff_content = ""
-    rm = None
-    for rm in re.finditer(r"^result:\s?", content, re.M):
-        pass
-    if rm is not None:
-        result_end = len(content)
-        for pos in meta_positions:
-            if pos > rm.end():
-                result_end = min(result_end, pos)
-        result = content[rm.end() : result_end].strip()
+    if (start := _last_field_start(content, "\ndiff:")) >= 0:
+        # 原规则在截取后的 diff 首位也识别元字段，即使它紧贴冒号。
+        if not content.startswith(("success:", "tool_call_id:", "echarts:"), start):
+            meta = _TOOL_DIFF_END_RE.search(content, start)
+            diff_content = content[start : meta.start() if meta else None].strip()
 
-    # diff：行首 "diff:" 之后到下一个元字段或结尾（仅 edit/write 类工具携带）
-    dm = None
-    for dm in re.finditer(r"^diff:\s?", content, re.M):
-        pass
-    if dm is not None:
-        diff_after = content[dm.end() :]
-        nxt = re.search(r"^(?:success|tool_call_id|echarts):", diff_after, re.M)
-        diff_content = (diff_after[: nxt.start()] if nxt else diff_after).strip()
-
-    call_id = re.search(r"^tool_call_id: (.+)$", content, re.M)
+    call_id = _TOOL_CALL_ID_RE.search(content)
     cn_name = name
     try:
         cn_name = _tool_cn_name_safe(name) if name else name
@@ -1395,78 +1397,80 @@ class TableBlockWidget(QFrame):
         self._build()
 
     def _cell_label(self, html: str, is_header: bool) -> QLabel:
-        t = _qt_theme()
         lb = QLabel(html)
         lb.setProperty("chatBody", True)
         lb.setWordWrap(True)
-        lb.setTextFormat(Qt.RichText)
-        lb.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        lb.setTextFormat(Qt.TextFormat.RichText)
+        lb.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         lb.setContentsMargins(10, 6, 10, 6)
-        color = t["text"] if is_header else t["text_secondary"]
-        weight = 600 if is_header else 400
-        lb.setStyleSheet(
-            f"QLabel {{ font-size:{scale_font_size(14)}px;"
-            f" color:{color}; font-weight:{weight}; background:transparent; padding:2px 4px; }}"
-        )
+        lb.setStyleSheet(self._header_style if is_header else self._body_style)
         return lb
 
-    def _row_bg(self, idx: int, is_header: bool) -> str:
-        """行底色：表头 / 偶数行斑马纹 / 奇数行透明（对齐 WebEngine 版 table CSS）。"""
-        t = _qt_theme()
-        if is_header:
-            return t["row_header"]
-        return t["row_alt"] if idx % 2 == 1 else "transparent"
-
-    def _build(self) -> None:
-        while self._grid.count():
-            it = self._grid.takeAt(0)
-            w = it.widget() if it is not None else None
-            if w is not None:
-                w.deleteLater()
-        self.setStyleSheet(self._frame_style())
-        cols = max([len(self._header)] + [len(r) for r in self._rows]) if (self._header or self._rows) else 0
-        if cols == 0:
+    def _build(self, keep: int = 0) -> None:
+        # 一次更新只解析一次主题。列数、字号或配色改变时旧单元格不能复用。
+        theme = _qt_theme()
+        size = scale_font_size(14)
+        cols = max(len(self._header), max(map(len, self._rows), default=0))
+        if (cols, theme, size) != getattr(self, "_style_key", None):
+            keep = 0
+            self._style_key = (cols, theme, size)
+            self._header_style = (
+                f"QLabel {{ font-size:{size}px; color:{theme['text']}; font-weight:600;"
+                " background:transparent; padding:2px 4px; }"
+            )
+            self._body_style = (
+                f"QLabel {{ font-size:{size}px; color:{theme['text_secondary']}; font-weight:400;"
+                " background:transparent; padding:2px 4px; }"
+            )
+            self.setStyleSheet(
+                f"QFrame#tableBlock {{ background:transparent; border:1px solid {theme['border']}; border-radius:10px; }}"
+            )
+        # 网格按行插入，从末尾移除，避免逐次搬移剩余布局项。
+        while self._grid.count() > keep * cols:
+            item = self._grid.takeAt(self._grid.count() - 1)
+            cell = item.widget() if item is not None else None
+            if cell is not None:
+                cell.hide()
+                cell.deleteLater()
+        if not cols:
             return
-        # 表头
-        if self._header:
-            for c in range(cols):
-                cell = self._wrap_cell(
-                    self._cell_label(self._header[c] if c < len(self._header) else "", True),
-                    self._row_bg(-1, True),
-                    is_last=False,
-                )
-                self._grid.addWidget(cell, 0, c)
-        # 表体
-        for r, row in enumerate(self._rows):
-            is_last = r == len(self._rows) - 1
-            for c in range(cols):
-                text = row[c] if c < len(row) else ""
-                cell = self._wrap_cell(self._cell_label(text, False), self._row_bg(r, False), is_last)
-                self._grid.addWidget(cell, r + (1 if self._header else 0), c)
 
-    def _frame_style(self) -> str:
-        t = _qt_theme()
-        return f"QFrame#tableBlock {{ background:transparent; border:1px solid {t['border']}; border-radius:10px; }}"
+        offset = int(bool(self._header))
+        if self._header and not keep:
+            self._add_row(0, self._header, theme["row_header"], header=True)
+        for r in range(max(0, keep - offset), len(self._rows)):
+            bg = theme["row_alt"] if r % 2 else "transparent"
+            self._add_row(r + offset, self._rows[r], bg, last=r == len(self._rows) - 1)
 
-    def _wrap_cell(self, label: QLabel, bg: str, is_last: bool) -> QWidget:
-        """单元格容器：承载底色 + 单元格分隔线（末行不画底线，避免与外框重叠）。"""
-        t = _qt_theme()
-        cell = QWidget(self)
-        bottom = "" if is_last else f" border-bottom:1px solid {t['border']};"
-        cell.setStyleSheet(f"QWidget {{ background:{bg}; border-right:1px solid {t['border']};{bottom} }}")
-        lay = QVBoxLayout(cell)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.addWidget(label)
-        return cell
+    def _add_row(self, index: int, values: List[str], bg: str, *, header: bool = False, last: bool = False) -> None:
+        cols, theme, _ = self._style_key
+        bottom = "" if last else f" border-bottom:1px solid {theme['border']};"
+        style = f"QWidget {{ background:{bg}; border-right:1px solid {theme['border']};{bottom} }}"
+        for c in range(cols):
+            cell = QWidget(self)
+            cell.setStyleSheet(style)
+            lay = QVBoxLayout(cell)
+            lay.setContentsMargins(0, 0, 0, 0)
+            lay.addWidget(self._cell_label(values[c] if c < len(values) else "", header))
+            self._grid.addWidget(cell, index, c)
 
     def update_content(self, b: Dict[str, Any]) -> None:
-        header = b.get("header")
-        rows = b.get("rows")
+        header = b.get("header") or []
+        rows = b.get("rows") or []
         if header == self._header and rows == self._rows:
             return
-        self._header = list(header or [])
-        self._rows = [list(r) for r in (rows or [])]
-        self._build()
+        keep = 0
+        same_header = header == self._header
+        if same_header:
+            # 末行没有下边框，增减行时旧表和新表的末行均不参与前缀复用。
+            limit = min(len(rows), len(self._rows))
+            if len(rows) != len(self._rows):
+                limit -= 1
+            while keep < limit and self._rows[keep] == rows[keep]:
+                keep += 1
+        self._rows[keep:] = [list(row) for row in rows[keep:]]
+        self._header = list(header)
+        self._build(keep + int(same_header and bool(header)))
 
 
 class HRSeparator(QFrame):

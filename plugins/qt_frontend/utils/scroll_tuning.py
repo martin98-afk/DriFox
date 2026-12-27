@@ -157,9 +157,27 @@ class _FastWheelFilter(QObject):
         self._frac_fine = False
 
     def eventFilter(self, a0, a1):  # noqa: N802 - Qt 回调
-        if a1 is None or a1.type() != QEvent.Type.Wheel:
-            return False
-        return self.handle_wheel(a1)
+        if a1 is not None:
+            kind = a1.type()
+            if kind == QEvent.Type.Wheel:
+                return self.handle_wheel(a1)
+            if kind == QEvent.Type.Hide:
+                self._frac = 0.0
+                if self._anim_bar is not None:
+                    self._stop_animation()
+        return False
+
+    def _wheel_axis(self, delta):
+        """斜滑按主轴，单轴容器只用能滚动的分量。到边界仍交给外层。"""
+        dx, dy = delta.x(), delta.y()
+        if dx and abs(dx) > abs(dy):
+            horizontal = self._area.horizontalScrollBar()
+            if not dy or (horizontal is not None and horizontal.maximum() > horizontal.minimum()):
+                return horizontal, dx, False
+        vertical = self._area.verticalScrollBar()
+        if dx and (vertical is None or vertical.maximum() == vertical.minimum()):
+            return self._area.horizontalScrollBar(), dx, False
+        return vertical, dy, True
 
     def handle_wheel(self, event) -> bool:
         """消费一个 wheel 事件；True = 已滚动并 accept，False = 放行。
@@ -177,22 +195,19 @@ class _FastWheelFilter(QObject):
                 hook(event)
             except Exception:  # noqa: BLE001 - 通知失败不得影响滚动本身
                 pass
-        area = self._area
+        pixel = event.pixelDelta()
+        precise = not pixel.isNull()
         try:
-            vbar = area.verticalScrollBar()
-            hbar = area.horizontalScrollBar()
+            bar, delta, vertical = self._wheel_axis(pixel if precise else event.angleDelta())
         except RuntimeError:
             return False  # area 已销毁
 
-        # ① 触控板/高精度指针：pixelDelta 1:1 跟手（正 delta = 内容下移 = value 减）
-        pixel = event.pixelDelta()
-        if not pixel.isNull():
+        # 触控板/高精度指针：pixelDelta 1:1 跟手（正 delta = 内容下移 = value 减）
+        if precise:
             self._frac = 0.0
             if self._anim_bar is not None:
                 self._stop_animation()
-            py, px = pixel.y(), pixel.x()
-            bar = vbar if py else hbar
-            move = -(py or px)
+            move = -delta
             if move and bar is not None and _can_step(bar, move):
                 mark_scroll_activity()
                 bar.setValue(bar.value() + move)
@@ -200,18 +215,14 @@ class _FastWheelFilter(QObject):
                 return True
             return False
 
-        dy = event.angleDelta().y()
-        dx = event.angleDelta().x()
-        delta = dy or dx
         if not delta:
             return False
 
-        bar = vbar if dy else hbar
         fine = abs(delta) % _WHEEL_NOTCH != 0
-        if fine != self._frac_fine or self._frac_vertical != bool(dy):
+        if fine != self._frac_fine or self._frac_vertical != vertical:
             self._frac = 0.0
             self._frac_fine = fine
-            self._frac_vertical = bool(dy)
+            self._frac_vertical = vertical
         if fine and self._anim_bar is not None:
             self._stop_animation()
         if bar is None or not _can_step(bar, -delta):

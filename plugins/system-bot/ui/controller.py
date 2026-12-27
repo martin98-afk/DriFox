@@ -17,6 +17,27 @@ from .store import Store, close_pending, line, lines, next_due, now, uid
 from .turn import Turn
 
 
+def _chat_events(queue):
+    """一拍最多取 1024 个原始事件。每条消息分字段合并，结构变化和回调前先提交正文。"""
+    parts = {}
+    for _ in range(1024):
+        try:
+            event = queue.get_nowait()
+        except Empty:
+            break
+        if event[0] in ("delta", "thinking"):
+            kind, rid, text = event
+            parts.setdefault((kind, rid), []).append(text)
+            continue
+        if parts:
+            for (kind, rid), chunks in parts.items():
+                yield kind, rid, "".join(chunks)
+            parts.clear()
+        yield event
+    for (kind, rid), chunks in parts.items():
+        yield kind, rid, "".join(chunks)
+
+
 class Controller(QObject):
     changed = pyqtSignal()
     progress = pyqtSignal(str, object)
@@ -227,13 +248,15 @@ class Controller(QObject):
 
     def drain_background(self, key, turn, reviewing):
         card = turn.job
-        before = len(card["answer"])
+        chunks = []
         for _ in range(1024):
             try:
                 event, *args = turn.events.get_nowait()
             except Empty:
                 break
             if event == "finish":
+                if chunks:
+                    card["answer"] += "".join(chunks)
                 if reviewing:
                     self.reviews.pop(key)
                     self.api.finish_review(card, args[1])
@@ -248,9 +271,11 @@ class Controller(QObject):
             if event == "usage":
                 self.data["completions"].append(args[0])
             elif event == "delta":
-                card["answer"] += args[1]
-        if not reviewing and len(card["answer"]) != before:
-            self.aside_progress.emit(card)
+                chunks.append(args[1])
+        if chunks and (answer := "".join(chunks)):
+            card["answer"] += answer
+            if not reviewing:
+                self.aside_progress.emit(card)
 
     def add_request(self, key, request):
         name = request["name"]
@@ -286,11 +311,7 @@ class Controller(QObject):
             log = lines(self.store.get(key))
             changed_rows = {}
             checkpoint = False
-            for _ in range(1024):
-                try:
-                    event, *args = turn.events.get_nowait()
-                except Empty:
-                    break
+            for event, *args in _chat_events(turn.events):
                 if event == "finish":
                     self.finish(key, *args)
                     break

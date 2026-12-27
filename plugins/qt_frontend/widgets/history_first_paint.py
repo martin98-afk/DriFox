@@ -168,7 +168,7 @@ class _FirstPaintCover(QLabel):
         if self._frame is not None:
             painter.setOpacity(self._frame_opacity * self._opacity)
             painter.drawPixmap(0, 0, self._frame)
-        elif self.text():
+        elif self._hint_opacity and self.text():
             painter.setOpacity(self._opacity * self._hint_opacity)
             y = self.height() // 2
             if self.height() > self.fontMetrics().height() + 46:
@@ -191,18 +191,29 @@ class _FirstPaintCover(QLabel):
         phase = elapsed_ms / PERIOD_MS % 1 if motion else None
         progress = min(1.0, elapsed_ms / Animations.HOVER_MS) if motion else 1.0
         opacity = 1 - (1 - progress) ** 2
+        moved = self._hint_phase != phase
+        self._hint_phase = phase
         if self._hint_opacity != opacity:
             self._hint_opacity = opacity
-            # 文字和三点一起淡入，只刷新提示所占的条带，落定后仍只刷新三点。
-            height = self.fontMetrics().height() + 46
-            self.update(0, (self.height() - height) // 2, self.width(), height)
-        if self._hint_phase != phase:
-            self._hint_phase = phase
+            # 淡入时只更新实际的文字和三点。窄窗口允许换行，不能按单行高度裁剪。
+            metrics = self.fontMetrics()
+            width = max(DOTS_WIDTH, metrics.horizontalAdvance(self.text())) + 16
+            height = metrics.height() + 46
+            if width >= self.width():
+                self.update()
+            else:
+                self.update((self.width() - width) // 2, (self.height() - height) // 2, width, height)
+        elif moved and self.height() > self.fontMetrics().height() + 46:
             self.update((self.width() - DOTS_WIDTH) // 2 - 1, self.height() // 2 - 21, DOTS_WIDTH + 3, 12)
 
     def fade_out(self, finished: Callable[[], None]) -> None:
         # 新会话就绪即允许操作。直接绘制淡出，不再为每一帧申请全屏临时表面。
         self._stop_frame_animation()
+        # 正文已就绪，不把旧的加载文案叠到新会话上。仅淡去底色，缩短这段过渡。
+        had_hint = bool(self.text())
+        if had_hint:
+            self._hint_opacity = 0.0
+            self.update()
         # 从淡出的第一帧起就需要下层正文参与合成。
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
@@ -239,7 +250,7 @@ class _FirstPaintCover(QLabel):
             anim,
             1.0,
             0.0,
-            duration=Animations.HOVER_MS,
+            duration=Animations.PRESS_MS if had_hint else Animations.HOVER_MS,
             curve=Animations.EASE_EXIT,
             epsilon=1 / 255,
             on_finished=finished,

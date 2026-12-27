@@ -101,11 +101,26 @@ def capability_index(user_root: Path | None = None) -> dict[str, dict]:
 
 @lru_cache(maxsize=1)
 def _public_index():
-    return capability_index()
+    # 与契约共用一次缓存失效。只存可搜索的公开字段，不保留查询或池的授权状态。
+    index = capability_index()
+    rows = []
+    for cid, item in index.items():
+        contract = item["contract"]
+        text = " ".join(
+            [
+                cid,
+                item["summary"],
+                contract.get("returns", ""),
+                *contract.get("actions", []),
+                *contract.get("queries", []),
+            ]
+        ).casefold()
+        rows.append((cid, item["surfaces"], text))
+    return index, rows
 
 
 def describe(cid: str) -> dict:
-    item = _public_index().get(cid)
+    item = _public_index()[0].get(cid)
     if item is not None:
         return deepcopy(item)
     return {}
@@ -126,25 +141,15 @@ def search(query: str, *, surface: str = "", limit: int = 12) -> list[dict]:
     for part in re.findall(r"[一-龥]+", query):
         terms.update(part[i : i + 2] for i in range(len(part) - 1))
     found = []
-    for cid, item in _public_index().items():
-        if surface and item["surfaces"] and surface not in item["surfaces"]:
+    index, rows = _public_index()
+    for cid, surfaces, text in rows:
+        if surface and surfaces and surface not in surfaces:
             continue
-        contract = item["contract"]
-        text = " ".join(
-            [
-                cid,
-                item["summary"],
-                contract.get("returns", ""),
-                *contract.get("actions", []),
-                *contract.get("queries", []),
-            ]
-        ).casefold()
-        score = (
-            1000 * (cid == query)
-            + 100 * cid.startswith(query)
-            + 30 * (query in text)
-            + sum(term in text for term in terms)
-        )
-        if score:
+        hits = 0
+        for term in terms:
+            hits += term in text
+        contains = query in text
+        if hits or contains or cid.startswith(query):
+            score = 1000 * (cid == query) + 100 * cid.startswith(query) + 30 * contains + hits
             found.append((-score, cid))
-    return [describe(cid) for _, cid in sorted(found)[:limit]]
+    return [deepcopy(index[cid]) for _, cid in sorted(found)[:limit]]

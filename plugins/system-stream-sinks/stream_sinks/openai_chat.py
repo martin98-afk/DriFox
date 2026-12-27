@@ -13,7 +13,7 @@
 - 超长 arguments JSON 解析：>1000 字符跳过逐块解析，避免 O(n²) 异常开销
 - 流结束时保留完整 arguments，由 worker 一次校验并反馈
 - 流式 RSS 增量 > 200MB 自适应 GC + 流结束 final gc.collect
-- batch 阈值：reasoning 20 字/80ms、content 30 字/80ms（性能优化）
+- batch 阈值：reasoning 20 字/80ms、content 120 字/80ms（性能优化）
 - 工具调用出现时强制冲刷内容批处理（避免内容排队到工具执行后才出现）
 - 优先 raw_id 匹配 buffer 失败后回落 index map（避免孤立 chunk 错合并）
 - 新增 buffer 必须含 name（孤立 delta chunk 跳过）
@@ -25,7 +25,8 @@ import gc
 import json
 import os
 import time
-from typing import Any, Dict, Iterable, Optional, Set, Tuple
+from io import StringIO
+from typing import Any, Callable, Dict, Iterable, Optional, Set, Tuple
 
 # 可选依赖：psutil 用于内存诊断（不强制）
 try:
@@ -46,6 +47,55 @@ from drifox_zero.sdk import (
     extract_partial_path,
     should_emit_progress,
 )
+
+
+class _ContentBatch:
+    """原始片段逐包保留。正文块在对外通知前合并，避免每个小包都复制整段回复。"""
+
+    def __init__(self):
+        self.text = ""
+        self.recorded = 0
+
+    def record(self, ctx: SinkContext) -> None:
+        if self.recorded < len(self.text):
+            ctx.response_content_blocks = append_text_block(ctx.response_content_blocks, self.text[self.recorded :])
+            self.recorded = len(self.text)
+
+    def flush(self, ctx: SinkContext) -> None:
+        self.record(ctx)
+        text, self.text, self.recorded = self.text, "", 0
+        ctx.emit("content_received", text)
+
+
+_PREVIEW_ARGUMENT_LIMIT = 1000
+
+
+class _ToolArguments:
+    """短参数直接预览。长参数分调用追加，推送进度、切换事件和退出时交付原文。"""
+
+    def __init__(self):
+        self.pending: dict[str, tuple[dict, StringIO]] = {}
+
+    def append(self, call_id: str, function: dict, delta: str) -> int:
+        current = self.pending.get(call_id)
+        if current is None:
+            prefix = function["arguments"]
+            if len(prefix) <= _PREVIEW_ARGUMENT_LIMIT or not delta:
+                if delta:
+                    function["arguments"] = prefix + delta
+                return len(function["arguments"])
+            # 只积累两帧之间的后缀，避免把上一帧完整参数再复制一份。
+            stream = StringIO()
+            self.pending[call_id] = function, stream
+        else:
+            stream = current[1]
+        stream.write(delta)
+        return len(function["arguments"]) + stream.tell()
+
+    def flush(self) -> None:
+        for function, stream in self.pending.values():
+            function["arguments"] += stream.getvalue()
+        self.pending.clear()
 
 
 class OpenAIChatStreamSink:
@@ -76,6 +126,18 @@ class OpenAIChatStreamSink:
         返回 (tool_calls_found, tool_args_pending)：给 worker 决定后续工具执行流。
         ctx 满足 plugins.conversation_engine.contracts.stream_sink.SinkContext 协议。
         """
+        batch = _ContentBatch()
+        arguments = _ToolArguments()
+        try:
+            return self._consume(events, ctx, batch, arguments)
+        finally:
+            arguments.flush()
+            # 迭代器报错时不额外发信号，但重试、恢复仍能读到最后一批正文。
+            batch.record(ctx)
+
+    def _consume(
+        self, events: Iterable[Any], ctx: SinkContext, batch: _ContentBatch, arguments: _ToolArguments
+    ) -> Tuple[bool, bool]:
         # 🛡️ 保存响应引用，供 cancel() 安全中断流式等待。
         # 锁内写入：与 _abort_current_stream 的锁内读取配对，避免 cancel 抢在
         # 赋值前进锁读到 None 而跳过 shutdown（取消即时性降级为等下一个 chunk）。
@@ -90,7 +152,6 @@ class OpenAIChatStreamSink:
         reasoning_started_this_call = False  # 本轮 API 调用是否已发射 thinking_started
         _reasoning_batch = ""  # 批量积累 reasoning，减少信号频率
         _reasoning_batch_time = time.time()  # 上次发射时间
-        _content_batch = ""  # 批量积累 content，减少信号频率
         _content_batch_time = time.time()  # 上次发射 content 的时间
         chunk_count = 0  # 事件计数器（原 chunk 计数器），用于定期 mem diag
         ctx.mem_total_chunks_logged = 0  # 累计流式 chunk 计数
@@ -101,7 +162,7 @@ class OpenAIChatStreamSink:
         saw_any_chunk = False  # 是否收到过任意事件（区分空迭代 vs 仅 usage/finish）
         # 流式开始时记录 RSS 基线（用于自适应 GC）
         ctx.streaming_rss_base = 0.0
-        if _HAS_PSUTIL:
+        if _HAS_PSUTIL and _psutil is not None:
             try:
                 ctx.streaming_rss_base = _psutil.Process(os.getpid()).memory_info().rss / 1024 / 1024
             except Exception:
@@ -109,10 +170,9 @@ class OpenAIChatStreamSink:
 
         def _flush_content_batch():
             """强制冲刷 content 批次（检测到 tool_call 时清空，避免文本滞留）。"""
-            nonlocal _content_batch, _content_batch_time
-            if _content_batch:
-                ctx.emit("content_received", _content_batch)
-                _content_batch = ""
+            nonlocal _content_batch_time
+            if batch.text:
+                batch.flush(ctx)
                 _content_batch_time = time.time()
 
         def _flush_reasoning_batch():
@@ -134,7 +194,7 @@ class OpenAIChatStreamSink:
                 chunks_total = ctx.chunks_total_len
                 ctx.mem_total_chunks_logged += 1
                 rss_str = ""
-                if _HAS_PSUTIL:
+                if _HAS_PSUTIL and _psutil is not None:
                     try:
                         rss = _psutil.Process(os.getpid()).memory_info().rss / 1024 / 1024
                         rss_str = f"rss={rss:.1f}MB "
@@ -155,7 +215,7 @@ class OpenAIChatStreamSink:
                         logger.debug(f"[MEM] 流式 gc.collect() 释放了 {freed} 个对象")
                     # 在此作用域内获取 RSS，不依赖外部块
                     _gc_rss = 0.0
-                    if _HAS_PSUTIL:
+                    if _HAS_PSUTIL and _psutil is not None:
                         try:
                             _gc_rss = _psutil.Process(os.getpid()).memory_info().rss / 1024 / 1024
                         except Exception:
@@ -176,13 +236,18 @@ class OpenAIChatStreamSink:
                             logger.debug(f"[MEM] 自适应 GC 失败: {e}")
             # processEvents() 从 worker 线程调用仅处理 worker 线程自身事件，
             # 不会处理主线程事件队列中的跨线程 Qt 信号，因此对内容渲染无帮助。
-            # 核心修复见上方「检测到 tool_calls 时强制冲刷 _content_batch」。
+            # 核心修复见上方「检测到 tool_calls 时强制冲刷正文批次」。
             # if chunk_count % 10 == 0:
             #     QCoreApplication.processEvents()
 
         for ev in events:
             saw_any_chunk = True
             etype = ev.type
+            if arguments.pending and etype != "tool_args_delta":
+                arguments.flush()
+            if etype != "content_delta" and batch.text:
+                # 使用量回调等也能读取到最新正文，沿用原信号批次和发射顺序。
+                batch.record(ctx)
 
             # 先提交上一段，再处理工具/正文事件。短摘要不能等到参数流结束才出现。
             if _reasoning_batch and etype != "reasoning_delta":
@@ -233,7 +298,6 @@ class OpenAIChatStreamSink:
                     # 性能优化：使用 list append + join 代替字符串拼接
                     ctx.response_chunks.append(content)
                     ctx.chunks_total_len += len(content)
-                    ctx.response_content_blocks = append_text_block(ctx.response_content_blocks, content)
                     # [PERF] 批量发送：积累到 120 字符或 80ms 才 emit，降低信号频率
                     # 原 15 字符/50ms 过于激进，每 50ms 触发一次完整的
                     # content_received → _on_content_received → append_chunk → _schedule_render → setHtml 链
@@ -243,11 +307,10 @@ class OpenAIChatStreamSink:
                     # 直接压缩总时长。字数与 80ms 为独立或条件（先到者发），
                     # 80ms 保底不受影响；UI 侧 append_chunk 按任意切点增量注入，
                     # 批切分不感知 markdown 结构亦安全。
-                    _content_batch += content
+                    batch.text += content
                     now = time.time()
-                    if len(_content_batch) >= 120 or (now - _content_batch_time) > 0.08:
-                        ctx.emit("content_received", _content_batch)
-                        _content_batch = ""
+                    if len(batch.text) >= 120 or (now - _content_batch_time) > 0.08:
+                        batch.flush(ctx)
                         _content_batch_time = now
                 chunk_count += 1
                 _check_mem_diag()
@@ -437,23 +500,23 @@ class OpenAIChatStreamSink:
 
                 buffer = ctx.tool_calls_buffer[tc_id]
 
-                if args_delta:
-                    # ⚠️ Qwen 末尾 chunk 的 arguments=null，跳过避免 TypeError
-                    buffer["function"]["arguments"] += args_delta
-
-                name = buffer["function"]["name"]
-                raw_args = buffer["function"]["arguments"]
+                function = buffer["function"]
+                args_len = arguments.append(tc_id, function, args_delta)
+                name = function["name"]
                 # 完整参数之后可能还有单独的空白包。原文照常保留，避免重新创建空计数器覆盖末帧。
                 # 尚在 JSON 字符串中的空格则必须继续喂给原来的计数器。
                 padding = tc_id not in line_counters and not args_delta.strip() and StreamingLineCounter.supports(name)
-                if name and raw_args and not padding:
-                    args_len = len(raw_args)
+                if name and args_len and not padding:
                     # 短对象仅在可能闭合时预览。保留 buffer 到流结束，防止后续
                     # 片段被丢弃，或仅凭合法前缀就执行了写操作。
                     parsed_args = None
-                    if args_len <= 1000 and args_delta and raw_args.rstrip().endswith("}"):
+                    if (
+                        args_len <= _PREVIEW_ARGUMENT_LIMIT
+                        and args_delta
+                        and function["arguments"].rstrip().endswith("}")
+                    ):
                         try:
-                            obj = json.loads(raw_args)
+                            obj = json.loads(function["arguments"])
                             if isinstance(obj, dict):
                                 parsed_args = obj
                         except ValueError:
@@ -462,7 +525,9 @@ class OpenAIChatStreamSink:
                     # 每个调用独立消费新增片段。节流只影响推送，最后一包不受时间门槛限制。
                     counter = line_counters.get(tc_id)
                     if counter is None and StreamingLineCounter.supports(name):
-                        factory = getattr(ctx, "make_line_counter", None)
+                        factory: Callable[[str], StreamingLineCounter | None] | None = getattr(
+                            ctx, "make_line_counter", None
+                        )
                         try:
                             counter = factory(name) if callable(factory) else None
                         except Exception as exc:
@@ -478,6 +543,8 @@ class OpenAIChatStreamSink:
                         or flush
                         or should_emit_progress(prev, args_len, ctx.last_progress_ts.get(tc_id, 0.0), now_ms)
                     ):
+                        arguments.flush()
+                        raw_args = function["arguments"]
                         ctx.last_progress_len[tc_id] = args_len
                         ctx.last_progress_ts[tc_id] = now_ms
                         snapshot = None
@@ -511,8 +578,10 @@ class OpenAIChatStreamSink:
         # 流式结束后处理（一次性解析等待中的 tool args / token usage / 截断检测）
         # =====================================================================
 
+        arguments.flush()
         # 非流式响应：usage 在 response 对象本身（而非事件流）
         if not ctx.stream:
+            batch.record(ctx)
             # 通过 ctx 获取 response 上 usage
             response = getattr(ctx, "response", None) or ctx.current_response
             usage = getattr(response, "usage", None) if response is not None else None

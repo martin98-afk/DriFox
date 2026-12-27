@@ -1,7 +1,7 @@
-html, body { overflow: hidden; }
+html, body { overflow: hidden; background: transparent; }
 #root {
     display: flex; flex-direction: column; height: 100%; min-height: 0;
-    padding: 0 12px; color: var(--text); background: color-mix(in srgb,var(--panel) 97%,var(--text));
+    padding: 0 12px; color: var(--text); background: transparent;
     --hairline: color-mix(in srgb, var(--text) 10%, transparent);
     --face: var(--panel);
 }

@@ -142,6 +142,27 @@ def test_plugin_roots_excludes_user_root_in_safe_mode(monkeypatch):
     assert len(roots_mod._plugin_roots()) >= 1
 
 
+@pytest.mark.parametrize("kind", ["agents", "commands"])
+def test_markdown_overrides_keep_first_position(monkeypatch, tmp_path, kind):
+    from types import SimpleNamespace
+
+    from tools.eol_guard import write_text_keep_eol
+
+    pm = _make_pm(tmp_path, False)
+    first, second = (SimpleNamespace(path=tmp_path / name) for name in ("first", "second"))
+    custom = tmp_path / "plugins" / "user-custom" / kind
+    for folder, names in ((first.path / kind, "bd"), (second.path / kind, "ab"), (custom, "cb")):
+        folder.mkdir(parents=True)
+        for name in names:
+            write_text_keep_eol(folder / f"{name}.md", name)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(pm, "_iter_enabled_plugins", lambda component: iter((first, second)) if component == kind else ())
+    load = pm.get_command_files if kind == "commands" else pm.get_agent_files
+    assert load() == [custom / "b.md", first.path / kind / "d.md", second.path / kind / "a.md", custom / "c.md"]
+    pm._safe_mode = True
+    assert load() == [second.path / kind / "b.md", first.path / kind / "d.md", second.path / kind / "a.md"]
+
+
 def test_safe_mode_command_files_skip_user_custom(monkeypatch, tmp_path):
     """命令加载：安全模式跳过 user-custom 兜底目录。"""
     pm = _make_pm(tmp_path, True)

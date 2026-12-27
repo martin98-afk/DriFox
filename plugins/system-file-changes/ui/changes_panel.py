@@ -510,7 +510,8 @@ class FileChangesPanel(QFrame):
             if self._file_wrap.isVisible():
                 row.show()
             if index >= 5 and index + 1 < limit and perf_counter() >= deadline:
-                self._row_timer.start(1)
+                # 让出本轮事件循环。Windows 的 1 ms 计时可能逐批等满一个系统时钟周期。
+                self._row_timer.start(0)
                 break
         self._notify_height()
 

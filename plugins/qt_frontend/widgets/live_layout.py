@@ -213,10 +213,14 @@ def _insert(host, place, layout, widget, undo):
     undo.callback(layout.removeWidget, widget)
 
 
-def sync_layout(host, change, receiver, undo):
+def sync_layout(host, change, receiver, undo, plans=None):
     """只接管本轮新增或之前已由本协议创建的控件。旧对象的销毁延迟到整组提交。"""
-    before = _placements(change.before, receiver)
-    after = _placements(change.after, receiver)
+    if plans is None:
+        plans = {}
+    key = (change.before, change.after, receiver)
+    if key not in plans:
+        plans[key] = _placements(change.before, receiver), _placements(change.after, receiver)
+    before, after = plans[key]
     if not before and not after:
         return
     owned = vars(host).get("_live_insertions", {})

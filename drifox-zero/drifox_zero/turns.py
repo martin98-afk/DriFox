@@ -122,7 +122,14 @@ def has_sessions():
 def reader(method):
     @wraps(method)
     def read(self, *args, **kwargs):
-        return method(resolve(self, self), *args, **kwargs)
+        # 注册表热读大多只取一项或整表，避免重复打包位置参数和空关键字字典。
+        target = resolve(self, self)
+        if not kwargs:
+            if not args:
+                return method(target)
+            if len(args) == 1:
+                return method(target, args[0])
+        return method(target, *args, **kwargs)
 
     return read
 

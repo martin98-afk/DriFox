@@ -194,6 +194,31 @@ class TestReadCache:
         assert s.get_all("plug-x")["api_key"] == "k1"
         assert calls["n"] == 0, f"二次读应命中缓存零 parse，实测 {calls['n']} 次"
 
+    def test_missing_file_rechecks_migration_and_data_root(self, store_env):
+        import os
+
+        from tools.eol_guard import write_text_keep_eol
+
+        root, monkeypatch = store_env
+        store = PluginConfigStore()
+        assert store.get("plug-x", "verbose") is False
+        legacy = root / "plugins" / "plug-x" / "config.json"
+        legacy.parent.mkdir(parents=True)
+        write_text_keep_eol(legacy, '{"verbose":true}')
+        assert store.get("plug-x", "verbose") is True
+        assert not legacy.exists()
+        stored = root / "plugin_data" / "plug-x" / "config.json"
+        before = stored.stat().st_mtime_ns
+        stored.unlink()
+        assert store.get("plug-x", "verbose") is False
+        write_text_keep_eol(stored, '{"verbose":false}')
+        os.utime(stored, ns=(before, before))
+        assert store.get("plug-x", "verbose") is False
+        monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: root / "other")
+        assert store.set_values("plug-x", {"verbose": True})
+        assert store.get("plug-x", "verbose") is True
+        assert json.loads(stored.read_text(encoding="utf-8")) == {"verbose": False}
+
     def test_external_modify_bypasses_cache(self, store_env):
         """外部直改文件（mtime 变）→ 下次读失效重读新值。"""
         s = PluginConfigStore()

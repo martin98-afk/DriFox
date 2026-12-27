@@ -18,6 +18,7 @@ import time
 from typing import cast
 from weakref import WeakSet, ref
 
+import orjson
 from PyQt5 import sip
 from PyQt5.QtCore import (
     QCoreApplication,
@@ -1294,7 +1295,17 @@ class ServoView(QWidget):
         if not self._closed and not sip.isdeleted(self._process) and not self._process.retiring and self._process.state() == QProcess.Running:
             if self._view_id:
                 fields["view_id"] = self._view_id
-            self._process.write(json.dumps({"command": command, **fields}, ensure_ascii=False).encode() + b"\n")
+            packet = {"command": command, **fields}
+            if command in {"evaluate", "evaluate_batch", "user_content", "presented"}:
+                # 脚本可能包含整段历史。一次写出带换行的 UTF-8，避免中间字符串和字节拼接。
+                try:
+                    data = orjson.dumps(packet, option=orjson.OPT_APPEND_NEWLINE)
+                except orjson.JSONEncodeError:
+                    pass
+                else:
+                    self._process.write(data)
+                    return
+            self._process.write(json.dumps(packet, ensure_ascii=False).encode() + b"\n")
 
     def _activate_canvas(self):
         """共享画布由实现绘制带的子类启用。"""
@@ -1916,7 +1927,8 @@ class ServoView(QWidget):
             self._send("presented")
             self._finish_frame_metrics(None)
             return
-        if first == 0 and end == height and first_col == 0 and end_col == width:
+        full_width = first_col == 0 and end_col == width
+        if full_width:
             if (
                 self._image.isNull()
                 or self._image.width() != width
@@ -1928,11 +1940,9 @@ class ServoView(QWidget):
             # 但复用目标缓冲区，避免逐帧分配整幅图像和像素格式转换。
             image_bits = self._image.bits()
             image_bits.setsize(stride * height)
-            image_bits[:] = memoryview(pixels)[: stride * height]
-            self._image.setDevicePixelRatio(ratio)
-            # 预览只在控件变动和交接时画，收到中间帧无需重复缩放同一张图。
-            if self._resize_preview is None:
-                self.update()
+            # 整行连续，可以直接按物理像素复制。局部列仍交给 Qt 处理跨行步长。
+            start, stop = first * stride, end * stride
+            image_bits[start:stop] = memoryview(pixels)[start:stop]
         else:
             column_width = end_col - first_col
             offset = first * stride + first_col * 4
@@ -1948,6 +1958,12 @@ class ServoView(QWidget):
             painter.setCompositionMode(QPainter.CompositionMode_Source)
             painter.drawImage(QPoint(first_col, first), image)
             painter.end()
+        if full_width and first == 0 and end == height:
+            self._image.setDevicePixelRatio(ratio)
+            # 预览只在控件变动和交接时画，收到中间帧无需重复缩放同一张图。
+            if self._resize_preview is None:
+                self.update()
+        else:
             top = math.floor(first / ratio)
             left = math.floor(first_col / ratio)
             self.update(

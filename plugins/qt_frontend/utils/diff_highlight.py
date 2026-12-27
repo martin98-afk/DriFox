@@ -205,6 +205,34 @@ def _highlight_code_line(text: str, lexer) -> str:
     return _highlight_code_line_cached(text, lexer, _current_diff_style)
 
 
+def _word_opcodes(old: list[str], new: list[str]):
+    """纯尾部增删或单处改名时，直接给出与 SequenceMatcher 相同的分段。"""
+    end = min(len(old), len(new))
+    index = 0
+    while index < end and old[index] == new[index]:
+        index += 1
+    if index == end:
+        # 较短序列是完整前缀，首个最长匹配必然从两侧的零位置开始。
+        ops = [("equal", 0, end, 0, end)] if end else []
+        if len(old) != len(new):
+            tag = "insert" if len(new) > end else "delete"
+            ops.append((tag, end, len(old), end, len(new)))
+        return ops
+    if len(old) == len(new):
+        after = index + 1
+        # 改动词在对侧不存在时，匹配块只能落在两端。最长块必为较长的一端，
+        # 等长时优先共同前缀。其余情形（特别是重复词错位）交给标准算法。
+        if old[after:] == new[after:] and old[index] not in new and new[index] not in old:
+            ops = []
+            if index:
+                ops.append(("equal", 0, index, 0, index))
+            ops.append(("replace", index, after, index, after))
+            if after < end:
+                ops.append(("equal", after, end, after, end))
+            return ops
+    return difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes()
+
+
 def _highlighted_word_diff_html(old_text: str, new_text: str, lexer) -> tuple:
     """词级差异高亮（背景叠加）+ 每段语法高亮，返回 (old_html, new_html)
 
@@ -215,10 +243,9 @@ def _highlighted_word_diff_html(old_text: str, new_text: str, lexer) -> tuple:
         return _highlight_code_line(old_text, lexer), _highlight_code_line(new_text, lexer)
     old_tokens = _WORD_RE.findall(old_text) or [old_text]
     new_tokens = _WORD_RE.findall(new_text) or [new_text]
-    matcher = difflib.SequenceMatcher(None, old_tokens, new_tokens, autojunk=False)
     old_parts = []
     new_parts = []
-    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+    for tag, i1, i2, j1, j2 in _word_opcodes(old_tokens, new_tokens):
         if tag == "equal":
             # 相同词段在左右视图复用完全相同的 HTML。
             shared = _highlight_code_line("".join(old_tokens[i1:i2]), lexer)

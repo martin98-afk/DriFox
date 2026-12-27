@@ -11,6 +11,7 @@
 
 import inspect
 import weakref
+from time import perf_counter
 from typing import Any, Callable, Dict, List, Optional
 
 from loguru import logger
@@ -56,6 +57,12 @@ EV_TITLE_REQUEST = "title.request"
 # docs/superpowers/specs/2026-09-12-ui-plugin-project-changed-design.md）
 
 _Callback = Callable[[Dict[str, Any]], None]
+
+
+class _BoundListener(weakref.WeakMethod):
+    """退订时先按宿主筛选，避免给无关监听者逐个重建绑定方法。"""
+
+    __slots__ = ("owner_id",)
 
 
 def _resolve_callable(cb_ref):
@@ -120,7 +127,11 @@ class UIEventBus:
         lambda / 闭包不可安全弱引用（会提前失效），维持强持有，生命周期仍由
         unsubscribe_plugin / unsubscribe 手动通道管理。
         """
-        target = weakref.WeakMethod(callback) if inspect.ismethod(callback) else callback
+        if inspect.ismethod(callback):
+            target = _BoundListener(callback)
+            target.owner_id = id(callback.__self__)
+        else:
+            target = callback
         self._subs.setdefault(event, []).append((plugin_name, target))
 
     def unsubscribe(self, event: str, callback: _Callback) -> None:
@@ -132,8 +143,22 @@ class UIEventBus:
         pairs = self._subs.get(event)
         if not pairs:
             return
-        # 弱持有形态下 pair[1] 是 WeakMethod：按当前可调用/绑定目标身份比对
-        kept = [pair for pair in pairs if not _same_callable(pair[1], callback)]
+        if inspect.ismethod(callback):
+            owner_id = id(callback.__self__)
+            # id 仅作预筛。宿主回收后 id 可复用，命中仍核对实际对象及函数。
+            kept = [
+                pair
+                for pair in pairs
+                if not isinstance(pair[1], _BoundListener)
+                or pair[1].owner_id != owner_id
+                or not _same_callable(pair[1], callback)
+            ]
+        elif inspect.isbuiltin(callback):
+            kept = [pair for pair in pairs if not _same_callable(pair[1], callback)]
+        else:
+            kept = [pair for pair in pairs if pair[1] is not callback]
+        if len(kept) == len(pairs):
+            return
         if kept:
             self._subs[event] = kept
         else:
@@ -141,9 +166,13 @@ class UIEventBus:
 
     def unsubscribe_plugin(self, plugin_name: str) -> None:
         """退订某插件的全部事件（unload_plugin 调用）"""
-        for event in list(self._subs.keys()):
-            self._subs[event] = [pair for pair in self._subs[event] if pair[0] != plugin_name]
-            if not self._subs[event]:
+        for event, pairs in list(self._subs.items()):
+            kept = [pair for pair in pairs if pair[0] != plugin_name]
+            if len(kept) == len(pairs):
+                continue
+            if kept:
+                self._subs[event] = kept
+            else:
                 del self._subs[event]
 
     def publish(self, event: str, **payload: Any) -> None:
@@ -154,21 +183,19 @@ class UIEventBus:
         秒级）。日志给出事件名 + plugin_name + 回调限定名 + 耗时，可直接
         定位是哪个订阅者吃掉了时间，不用逐个插件猜。
         """
-        from time import perf_counter
-
-        pairs = self._subs.get(event, [])
-        live: List[tuple] = []
+        pairs = self._subs.get(event)
+        if not pairs:
+            return
         deliverable: List[tuple] = []
         for pair in pairs:
             cb = _resolve_callable(pair[1])
             if cb is None:
                 continue  # 弱引用宿主已销毁：不投递，顺带惰性清理
-            live.append(pair)
             deliverable.append((pair, cb))
-        if len(live) != len(pairs):
-            # 死引用清出订阅表（纯列表维护，不改变投递/异常语义）
-            if live:
-                self._subs[event] = live
+        if len(deliverable) != len(pairs):
+            # 仅在确实有死引用时重建订阅表。
+            if deliverable:
+                self._subs[event] = [pair for pair, _ in deliverable]
             else:
                 del self._subs[event]
 

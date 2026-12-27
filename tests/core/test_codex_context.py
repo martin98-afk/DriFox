@@ -796,11 +796,12 @@ def test_physical_compaction_requires_readable_copy(monkeypatch, tmp_path, block
         assert not limiter.apply(view).applied and msg["content"] == content
     clipped = limiter.apply(view).messages[0]["content"]
     path, = tmp_path.rglob("*.txt")
-    assert str(path) in str(clipped)
     if blocks:
+        # 直接核对文本块，列表的 repr 会转义 Windows 路径分隔符。
+        assert clipped[-1]["type"] == "text" and str(path) in clipped[-1]["text"]
         assert media in clipped and orjson.loads(path.read_bytes()) == [content[0], content[2]]
     else:
-        assert path.read_text() == text
+        assert str(path) in clipped and path.read_text() == text
         compact = import_module("plugins.system-context.context_tiers.codex_compact")
         limited = compact._clip_tool(clipped, 250)
         assert str(path) in limited and compact.estimate_tokens(limited) <= 250
@@ -1243,3 +1244,35 @@ def test_summary_follow_only_resolves_backup_after_failure(summary_route, settin
         assert starts == ["gpt-4"] and not resolved and "chat result" in str(projected)
     else:
         assert starts == ["gpt-4", "small:7b"] and len(resolved) == 1 and "backup result" in str(projected)
+
+
+def test_checkpoint_matches_prior_message_encoding():
+    from plugins.conversation_engine.contracts.context_policy import checkpoint_matches, prefix_digest
+
+    history = [
+        {"role": "system", "content": "规则\n"},
+        {
+            "role": "user",
+            "content": "读 🦊",
+            "_hook_event": "PreToolUse",
+            "params": {"z": ("A", "前置"), "a": ["B", "第二段"]},
+        },
+        {
+            "role": "assistant",
+            "reasoning_content": "推理",
+            "tool_calls": [{"id": "c", "function": {"name": " read ", "arguments": '{ "id": 2 }'}}],
+        },
+        {"role": "tool", "content": [{"type": "text", "text": "错误"}], "tool_call_id": "c", "success": False},
+    ]
+    # 旧版逐条 json.dumps 的已保存检查点。相同输入和新增尾消息均应命中。
+    expected = "db0b56d3d1594183c4557d4c698bf744e126b92f6ab11753492cbe20551d64e9"
+    cache = {"prefix_digest": expected, "cutoff_index": len(history)}
+    assert prefix_digest(history, len(history)) == expected
+    history.append({"role": "assistant", "content": "新消息"})
+    history[1]["elapsed"] = 20
+    assert checkpoint_matches(history, cache)
+    history[3]["success"] = True
+    assert not checkpoint_matches(history, cache)
+    history[3]["success"] = False
+    history[1]["params"] = dict(reversed(history[1]["params"].items()))
+    assert not checkpoint_matches(history, cache)

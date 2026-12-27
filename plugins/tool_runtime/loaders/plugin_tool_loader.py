@@ -740,10 +740,12 @@ class PluginToolWatcher:
         # 2) 回落：在 tracker 记录的所有根里取 rank 最高者（不是首个）
         best_root: Optional[Path] = None
         best_rank = -1
+        seen: set[Path] = set()
         for name in self._loaded.get(plugin_name, set()):
             r = self._root_tracker.get(name)
-            if r is None:
+            if r is None or r in seen:
                 continue
+            seen.add(r)
             rank = _roots_service.ROOT_KIND_PRIORITY.get(_roots_service.root_kind(r), 0)
             if rank > best_rank:
                 best_rank = rank

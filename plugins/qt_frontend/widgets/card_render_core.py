@@ -22,7 +22,6 @@ if TYPE_CHECKING:
     from .render.web_skeleton import WebSkeleton
 import orjson as json
 from loguru import logger
-from markdown import Markdown
 from pygments import highlight
 from pygments.formatters import HtmlFormatter
 from pygments.lexers import TextLexer, get_lexer_by_name
@@ -69,6 +68,7 @@ from ..utils.design_tokens import (
 _BORDER_RADIUS_CSS_VARS = BorderRadius.CSS_VARS
 from ..utils.render_cache import render_cache
 from ..utils.appearance import get_font_family_css, get_icon
+from .card_markdown import new_card_markdown
 from .custom_title_bar import CustomTabButton, TabHoverSyncHost, TabIndicatorController
 from .flow_layout import FlowLayout
 from .modules.message_bubble import MessageBubble, ensure_bubble_contrast
@@ -230,7 +230,9 @@ _TOOL_PROTOCOL_HEAD_RE = re.compile(r"\n*name:\s*\S")
 _TOOL_SUCCESS_PATTERN = re.compile(r"^success:\s*(.+?)\s*$", re.MULTILINE)
 _TOOL_ID_PATTERN = re.compile(r"^tool_call_id:\s*(.+?)\s*$", re.MULTILINE)
 # 只匹配实际字段名，避免日志内容中的“状态: running”等屏蔽结果
-_NEXT_FIELD_PATTERN = re.compile(r"\n(?:success|tool_call_id|diff|echarts):")
+_TOOL_FIELD = r"(?:success|tool_call_id|diff|echarts):"
+_NEXT_FIELD_PATTERN = re.compile(r"\n" + _TOOL_FIELD)
+_TOOL_FIELD_PATTERN = re.compile(_TOOL_FIELD + r"\s*")
 
 # ===== Pygments lexer/formatter 缓存（避免每个代码块每周期重建） =====
 _LEXER_CACHE: dict = {}
@@ -659,15 +661,14 @@ ADAPTIVE_SAFETY_MS = 300
 def get_markdown_instance():
     global _md_instance
     if _md_instance is None:
-        _md_instance = Markdown(
-            extensions=["fenced_code", "nl2br", "tables"],
-            output_format="html5",
-            safe=False,
-        )
+        _md_instance = new_card_markdown()
     return _md_instance
 
 
 def _unwrap_code_blocks_with_context_links(md_text: str) -> str:
+    if "](" not in md_text or "```" not in md_text:
+        return md_text
+
     def replacer(match):
         lang_part = match.group(1) or ""
         code_content = match.group(2)
@@ -1262,6 +1263,8 @@ def _sanitize_incomplete_markdown(md_text: str, *, final: bool = False) -> str:
     # （GFM 同样不允许表格打断段落），缺空行整张表退化成带 | 的普通文本。
     # 放在所有渲染管线（全量/差量/尾部/worker/viewer/block）的共同入口做一次。
     md_text = _normalize_table_blocks(md_text)
+    if "```" not in md_text and "~~~" not in md_text:
+        return md_text
     # 只处理 markdown 代码块的不完整情况
     # 不再删除尾随的 <，因为它可能是 HTML/工具标签的一部分
     # 行扫描判定末尾未闭合 fence（``` / ~~~，同 marker 闭合，行内标记不计数，
@@ -1307,6 +1310,7 @@ def _sanitize_incomplete_markdown(md_text: str, *, final: bool = False) -> str:
 _SVG_STREAM_MARK = re.compile(r"^ {0,3}(?:`{3,}|~{3,}|<svg(?=[\s/>]|$)|<style(?=[\s>]|$)|<(?:s|sv|st|sty|styl)?\Z)", re.I | re.M)
 # 只作早退过滤；用短字面量捕获 SVG 语言，仍由完整扫描判断围栏配对。
 _SVG_WORD_RE = re.compile(r"[sS][vV][gG]")
+_INLINE_SVG_PREFIX = re.compile(r"<[sS][vV][gG]")
 _PARTIAL_SVG_FENCE_RE = re.compile(r" {0,3}(?:`{3,}+|~{3,}+)[^\S\n]*+(?:sv?[^\S\n]*)?\Z", re.I)
 _SVG_TAG = re.compile(r"""<!--.*?(?:-->|\Z)|</?svg(?=[\s/>])(?:[^>"']|"[^"]*"|'[^']*')*>""", re.I | re.S)
 
@@ -1417,7 +1421,8 @@ def _protect_inline_svg_blocks(md_text: str) -> str:
     - 行首 <svg 开、</svg> 行闭；单行自闭合的 SVG 不动（无撕碎风险）
     - 输出结束时仍未闭合的图只显示一行提示；原始 SVG 留在消息数据中
     """
-    if "<svg" not in md_text.lower():
+    # 只找标签前缀，不为长篇中英混排正文构造整份小写副本。
+    if "<" not in md_text or not _INLINE_SVG_PREFIX.search(md_text):
         return md_text
 
     lines = md_text.split("\n")
@@ -2057,7 +2062,7 @@ def _is_render_fence_lang(lang: str) -> bool:
     try:
         from ..ui_plugin_registry import UIPluginRegistry
 
-        return lang in UIPluginRegistry.get_instance().get_all_fence_renderers()
+        return UIPluginRegistry.get_instance().get_fence_renderer(lang) is not None
     except Exception:
         return False
 
@@ -2759,11 +2764,39 @@ def find_tool_segment_by_call_id(md_text: str, tool_call_id: str) -> str | None:
         end = safe_md.find("</tool>", start + len("<tool>"))
         if end == -1:
             return None
-        seg = safe_md[start : end + len("</tool>")]
-        _ids = _TOOL_ID_PATTERN.findall(seg)
-        if _ids and _ids[-1].strip() == tool_call_id:
-            return seg
         i = end + len("</tool>")
+        # 不复制前面的大段结果。只有包含目标字面量的块才需要核对最后一个 ID 字段。
+        if safe_md.find(tool_call_id, start, i) == -1:
+            continue
+        marker = safe_md.find("\ntool_call_id:", start, i)
+        if marker == -1:
+            continue
+        ids = _TOOL_ID_PATTERN.findall(safe_md, marker + 1, i)
+        if ids and ids[-1].strip() == tool_call_id:
+            return safe_md[start:i]
+
+
+def _tool_fields(content: str) -> tuple[dict[str, tuple[int, int]], bool, str | None]:
+    """按行首定位字段。换行字面量让正则直接跳过大段参数、日志和 diff。"""
+    positions = {}
+    success = call_id = None
+    pos = 0
+    while True:
+        candidate = _NEXT_FIELD_PATTERN.search(content, pos)
+        if field := _TOOL_FIELD_PATTERN.match(content, pos):
+            # 同时记录紧邻的下个字段，提取 diff 和 echarts 时不必复制并重新扫描余文。
+            end = candidate.start() if candidate else len(content)
+            positions[field.group().rstrip(": \t\n")] = (pos, end)
+            # 空字段的值可能跨行。与各自 finditer 一样，不重复匹配已被同类字段消费的行。
+            if content.startswith("success:", pos) and (success is None or pos >= success.end()):
+                success = _TOOL_SUCCESS_PATTERN.match(content, pos) or success
+            elif content.startswith("tool_call_id:", pos) and (call_id is None or pos >= call_id.end()):
+                call_id = _TOOL_ID_PATTERN.match(content, pos) or call_id
+        if candidate is None:
+            break
+        pos = candidate.start() + 1
+    ok = success is None or success.group(1).strip().lower() == "true"
+    return positions, ok, call_id.group(1).strip() if call_id else None
 
 
 # 保留小工具块的重绘命中率，长结果和展开后的 HTML 共享 4 MiB。
@@ -2790,11 +2823,6 @@ def _render_tool_block_content(
     </tool>
     """
     tool_name = ""
-    tool_args_str = ""
-    tool_result = ""
-    tool_success = True
-    tool_call_id = None
-
     content = content.strip()
 
     # ========== 解析 name（行首匹配保持） ==========
@@ -2803,14 +2831,7 @@ def _render_tool_block_content(
     if name_match:
         tool_name = name_match.group(1).strip()
 
-    # ========== 字段位置索引（行锚定，取每个字段最后匹配） ==========
-    # diff/success/tool_call_id/echarts 用 finditer 行锚定（^字段:\s*，MULTILINE）
-    # 取最后一个匹配位置：流式接收中字段可能重复出现（如 result 内容内含字段字样），
-    # 只有行首的字段声明才是真正字段；最后一个行首匹配是最终值。
-    _field_positions = {}
-    for _m in re.finditer(r"^(?:success|tool_call_id|diff|echarts):\s*", content, re.MULTILINE):
-        _fname = _m.group(0).rstrip(": \t\n")
-        _field_positions[_fname] = _m.start()
+    _field_positions, tool_success, tool_call_id = _tool_fields(content)
 
     # ========== 解析 args（定位从 name 之后开始） ===========
     args_start = content.find("args:", name_end)
@@ -2821,19 +2842,24 @@ def _render_tool_block_content(
     if args_start != -1:
         brace_start = content.find("{", args_start)
         if brace_start != -1:
-            # 内置工具的参数是单行 JSON。直接解码，跳过逐字符括号匹配和二次解析。
-            line_end = content.find("\n", brace_start)
-            if line_end == -1:
-                line_end = len(content)
-            line = content[brace_start:line_end].rstrip()
-            if line.endswith("}"):
+            # 完整参数直接解码。多行 JSON 的字符串内不能出现未转义换行，可先尝试 result 行界。
+            args_end = content.find("\n", brace_start)
+            if args_end == -1:
+                args_end = len(content)
+            candidate = content[brace_start:args_end].rstrip()
+            if not candidate.endswith("}"):
+                boundary = content.find("\nresult:", args_end)
+                if boundary != -1:
+                    args_end = boundary
+                    candidate = content[brace_start:args_end].rstrip()
+            if candidate.endswith("}"):
                 try:
-                    parsed_args = json.loads(line)
-                    result_search_start = line_end
+                    parsed_args = json.loads(candidate)
+                    result_search_start = args_end
                 except json.JSONDecodeError:
                     pass
         if brace_start != -1 and parsed_args is None:
-            # 多行、同一行混有其它字段或尚未闭合时保留原有容错路径。
+            # 同一行混有其它字段、格式异常或尚未闭合时保留原有容错路径。
             depth = 0
             i = brace_start
             in_string = False
@@ -2880,22 +2906,6 @@ def _render_tool_block_content(
         if brace_start >= 0:
             tool_args_str = content[brace_start:]
 
-    # ========== 解析 success（取最后一个行首匹配） ==========
-    tool_success = True
-    _success_match = None
-    for _sm in _TOOL_SUCCESS_PATTERN.finditer(content):
-        _success_match = _sm
-    if _success_match:
-        tool_success = _success_match.group(1).strip().lower() == "true"
-
-    # ========== 解析 tool_call_id（取最后一个行首匹配） ==========
-    tool_call_id = None
-    _id_match = None
-    for _im in _TOOL_ID_PATTERN.finditer(content):
-        _id_match = _im
-    if _id_match:
-        tool_call_id = _id_match.group(1).strip()
-
     # ── 形态短路（inline / none）：无 body、不渲染结果，result/diff/echarts 免解析 ──
     # read/glob/list 这类 render_mode="inline" 的块只出单行 header（无折叠、无 body、
     # 无结果内容），"none" 干脆不渲染。旧流程仍要先把 result / diff(几十 KB) /
@@ -2936,7 +2946,7 @@ def _render_tool_block_content(
     # 全 -1（无后续字段）时取到块尾（保留兜底）。
     _result_start = content.find("result:", result_search_start)
     _result_end = len(content)
-    for _fpos in _field_positions.values():
+    for _fpos, _ in _field_positions.values():
         if _fpos > _result_start:
             _result_end = min(_result_end, _fpos)
     if _result_start >= 0:
@@ -2944,29 +2954,11 @@ def _render_tool_block_content(
     else:
         tool_result = ""
 
-    # ========== 解析 diff（可选字段，仅 edit/write 工具有；行锚定取最后一个） ==========
-    diff_content = ""
-    _diff_pos = _field_positions.get("diff", -1)
-    if _diff_pos != -1:
-        diff_after = content[_diff_pos + 5 :]  # skip "diff:"
-        # diff 内容持续到下一个字段（\nsuccess:）或末尾
-        diff_next = _NEXT_FIELD_PATTERN.search(diff_after)
-        if diff_next:
-            diff_content = diff_after[: diff_next.start()].strip()
-        else:
-            diff_content = diff_after.strip()
-
-    # ========== 解析 echarts（可选字段；行锚定取最后一个） ==========
-    echarts_content = ""
-    _echarts_pos = _field_positions.get("echarts", -1)
-    if _echarts_pos != -1:
-        echarts_after = content[_echarts_pos + 8 :]
-        # echarts JSON 持续到末尾或下一个字段
-        echarts_next = _NEXT_FIELD_PATTERN.search(echarts_after)
-        if echarts_next:
-            echarts_content = echarts_after[: echarts_next.start()].strip()
-        else:
-            echarts_content = echarts_after.strip()
+    diff_content = echarts_content = ""
+    if bounds := _field_positions.get("diff"):
+        diff_content = content[bounds[0] + len("diff:") : bounds[1]].strip()
+    if bounds := _field_positions.get("echarts"):
+        echarts_content = content[bounds[0] + len("echarts:") : bounds[1]].strip()
 
     # ========== 解析 args JSON 为字典 ==========
     if parsed_args is not None:
@@ -3788,11 +3780,7 @@ def _render_markdown_to_html_worker(snapshot: dict) -> str:
     # 线程局部 Markdown 实例（非全局 _md_instance，避免 reset() 跨线程竞争）
     md = getattr(tls, "md", None)
     if md is None:
-        md = Markdown(
-            extensions=["fenced_code", "nl2br", "tables"],
-            output_format="html5",
-            safe=False,
-        )
+        md = new_card_markdown()
         tls.md = md
 
     # 线程局部 formatter（style/font_size 变化时重建，非全局 _FORMATTER_CACHE）
@@ -4513,11 +4501,12 @@ _SENTENCE_END_CHARS = frozenset("。！？；…!?;")
 _REGISTERED_TAG_CACHE: Optional[tuple] = None
 
 
-def _extract_closed_segments(md: str):
+def _extract_closed_segments(md: str, *, start: int = 0):
     """提取 markdown 中已闭合的完整段（供差量增量渲染）。
 
     Args:
-        md: 待扫描的 markdown 文本（从上次 stable 偏移之后的部分）
+        md: 待扫描的 markdown 文本
+        start: 已核对原文的闭合段结束偏移。起点保护仍查全文，避免遗漏后补的孤立闭标签。
 
     Returns:
         (stable_md_len, segments)
@@ -4527,6 +4516,21 @@ def _extract_closed_segments(md: str):
     # 空行是唯一切段边界。长段落仍在增长时，可直接跳过协议标签扫描。
     if not md or "\n\n" not in md:
         return 0, []
+
+    if "<" not in md and "```" not in md and "~~~" not in md:
+        # 普通正文只认不重叠的空行。末尾连续空段不推进游标，奇数个换行的余项归下一段。
+        # 已有稳定前缀时，增长中的尾段可能很长，不复制尚未闭合的部分。
+        last = md.rfind("\n\n", start)
+        if last < 0:
+            return start, []
+        # 从头扫描且尾段较短时直接拆原串，避免先复制几乎整篇的前缀。
+        stop = len(md) if not start and last >= len(md) // 2 else last + 2
+        parts = md[start:stop].split("\n\n")
+        stable_len = stop - len(parts.pop())
+        while parts and not parts[-1]:
+            parts.pop()
+            stable_len -= 2
+        return stable_len, list(filter(None, parts)) if "" in parts else parts
 
     # 🐛 起点防护：扫描起点可能位于未闭合 `<think>`/`<tool>` 块内部
     # （历史遗留：首次流式首 chunk 全量渲染把基线推进到 think 中间，
@@ -4552,8 +4556,8 @@ def _extract_closed_segments(md: str):
             return 0, []
 
     segments = []
-    stable_len = 0
-    i = 0
+    stable_len = start
+    i = start
     n = len(md)
     fence_open = False  # 是否在代码块内（跨段累计）
     fence_marker = ""  # 开栏标记（``` / ~~~）：同 marker 才闭合

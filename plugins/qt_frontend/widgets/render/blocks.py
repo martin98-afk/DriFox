@@ -145,10 +145,18 @@ def diff_renders(old: Sequence[BlockRender], new: Sequence[BlockRender]) -> Patc
     new_n = len(new)
     if not old_n and not new_n:
         return _EMPTY_PATCH
+    if old is new:
+        return PatchOps(old_n, 0, ())
     limit = min(old_n, new_n)
 
-    # render_blocks 直接复用上一批的不可变块。相同对象跳过两次 identity 元组构造。
+    # 长回复通常只更新活动末块，后面可能还有统计节点。用元组批量比较共享前缀。
+    # 完全相等是 identity 相等的充分条件。遇到差异仍逐块核对，HTML 变化不代表节点变化。
     prefix = 0
+    snapshots = type(old) is tuple and type(new) is tuple
+    if snapshots and limit >= 32 and old[0] is new[0]:
+        stable = limit - 2
+        if old[:stable] == new[:stable]:
+            prefix = stable
     while prefix < limit:
         left, right = old[prefix], new[prefix]
         if left is not right and left.identity != right.identity:
@@ -156,7 +164,13 @@ def diff_renders(old: Sequence[BlockRender], new: Sequence[BlockRender]) -> Patc
         prefix += 1
 
     suffix = 0
-    while suffix < limit - prefix:
+    remaining = limit - prefix
+    # 中途某一块被修订时，其后的节点也常常整段复用。
+    if snapshots and remaining >= 32 and old[-1] is new[-1]:
+        stable = remaining - 1
+        if old[-stable:] == new[-stable:]:
+            suffix = stable
+    while suffix < remaining:
         left, right = old[old_n - 1 - suffix], new[new_n - 1 - suffix]
         if left is not right and left.identity != right.identity:
             break

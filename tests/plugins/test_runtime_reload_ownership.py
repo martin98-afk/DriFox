@@ -38,6 +38,43 @@ def isolated(plugin_reload_host, monkeypatch):
         loader.unload_plugin(source.removeprefix("plugin:"))
 
 
+def test_runtime_entry_names_match_native_path_rules(tmp_path, monkeypatch):
+    folder = tmp_path / "entries"
+    assert runtime._entry_paths(folder) == ()
+    folder.mkdir()
+    for name in ("z.py", "A.PY", "b.Py", ".hidden.py", ".py", "_private.py", "中文.py", "other.txt", "a.py.bak"):
+        (folder / name).touch()
+    (folder / "nested.py").mkdir()
+    expected = tuple(sorted(p for p in folder.iterdir() if p.match("*.py") and not p.name.startswith("_")))
+    assert runtime._entry_paths(folder) == expected
+    (folder / "changed.py").touch()
+    assert runtime._entry_paths(folder) == tuple(sorted((*expected, folder / "changed.py")))
+
+    def denied(path):
+        raise PermissionError(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime.os, "listdir", denied)
+        with pytest.raises(PermissionError):
+            runtime._entry_paths(folder)
+
+
+def test_plugin_directory_order_with_and_without_topology(plugin_reload_host, monkeypatch):
+    from types import SimpleNamespace
+
+    from plugins.extension_host.loaders._roots import _ordered_plugin_dirs
+
+    pm, _ = plugin_reload_host
+    root = pm._SYSTEM_PLUGIN_DIR
+    for name in ("z-app", "b-extra", "A-extra", "aa", "z-base"):
+        (root / name).mkdir(parents=True)
+    monkeypatch.setattr(pm, "is_initialized", lambda: False)
+    assert _ordered_plugin_dirs(root) == sorted(root.iterdir())
+    monkeypatch.setattr(pm, "is_initialized", lambda: True)
+    monkeypatch.setattr(pm, "iter_load_order", lambda: [SimpleNamespace(name=n) for n in ("z-base", "z-app")])
+    assert [p.name for p in _ordered_plugin_dirs(root)] == ["z-base", "z-app", "A-extra", "aa", "b-extra"]
+
+
 def test_same_id_reload_keeps_explicit_selection_and_deletion_falls_back(isolated):
     _, _, (root, _), loader, reg = isolated
     _entry(root, "rt-base", "default")
@@ -168,6 +205,52 @@ def test_replaced_module_loses_scope_until_restored(isolated):
     loader.unload_plugin("rt-user")
     assert reg.policies()["shared"].version == 1
     assert sys.modules[original.__name__] is not original
+
+
+def test_failed_override_and_restore_leave_live_containers_intact(isolated, monkeypatch):
+    _, _, (system, user), loader, reg = isolated
+    _entry(system, "rt-base", "shared")
+    _entry(system, "rt-other", "unrelated")
+    loader.scan_roots([system, user])
+    original = reg.policies()["shared"]
+    module = sys.modules[original.__module__]
+    other = loader._modules["rt-other"]
+    other_ids = loader._occupied_by_source["plugin:rt-other"]
+    _entry(user, "rt-shadow", "shared", 2)
+
+    # 等覆盖、回收动作都发生之后再拒绝发布，检查原模块与作用域仍能使用。
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime.RuntimeComponentLoader, "_trial_current", lambda *_: False)
+        assert not loader.reload_plugin("rt-shadow")
+    assert loader._modules["rt-base"][original.__module__] is sys.modules[original.__module__] is module
+    assert reg.policies()["shared"] is original and not module.__drifox_runtime_scope__.closed
+    assert loader.reload_plugin("rt-shadow")
+    assert loader._modules["rt-other"] is other
+    assert loader._occupied_by_source["plugin:rt-other"] is other_ids
+
+    # 撤销覆盖也可能失败。旧来源不能因试载重建而重新占位。
+    shadow = reg.policies()["shared"]
+    _entry(user, "rt-shadow", "changed", 3)
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime.RuntimeComponentLoader, "_trial_current", lambda *_: False)
+        assert not loader.reload_plugin("rt-shadow")
+    assert not loader._modules["rt-base"] and original.__module__ not in sys.modules
+    assert reg.policies()["shared"] is shadow
+    assert loader.reload_plugin("rt-shadow")
+    assert reg.policies()["shared"].version == 1 and reg.policies()["changed"].version == 3
+
+
+def test_scan_without_poller_reads_directories_only_once(isolated, monkeypatch):
+    _, _, roots, loader, reg = isolated
+    _entry(roots[0], "rt-scan", "first")
+    monkeypatch.setattr(runtime, "_plugin_roots", lambda: roots)
+    watcher = runtime._RuntimeWatcher(loader, "loop_policies")
+    monkeypatch.setattr(watcher, "_snapshot", lambda: pytest.fail("未启动轮询时不需要第二次扫描"))
+    watcher.scan_now()
+    assert reg.policies()["first"].version == 1
+    _entry(roots[0], "rt-scan", "first", 2)
+    watcher.scan_now()
+    assert reg.policies()["first"].version == 2
 
 
 def test_module_name_collision_preserves_both_owners(isolated):

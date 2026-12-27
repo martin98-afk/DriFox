@@ -153,3 +153,20 @@ def test_fingerprint_distinguishes_token_relevant_fields():
     c = {"role": "user", "content": "abc", "irrelevant_field": 1}
     assert _msg_fingerprint(a) != _msg_fingerprint(b)
     assert _msg_fingerprint(a) == _msg_fingerprint(c)
+
+
+def test_sparse_updates_recount_only_changed_entries(token_spy):
+    view = _make_view(40)
+    args = {"path": "short"}
+    view.messages[15]["tool_calls"][0]["function"]["arguments"] = args
+    assert view.used_tokens
+    token_spy["n"] = 0
+
+    messages = [dict(msg) for msg in view.messages]
+    messages[1]["content"] = "新的工具结果"
+    args["path"] = "长路径" * 100
+    messages[27]["content"][0]["text"] = "修改多模态文字"
+    messages[39]["params"] = {"context": ["label", "额外信息"]}
+    view.replace_messages(messages)
+    assert token_spy["n"] == 4
+    assert view.used_tokens == count_messages_tokens(messages)

@@ -3,6 +3,7 @@
 import re
 import unicodedata
 from collections import Counter
+from itertools import batched
 
 from .registry import GROUP_DEFAULT_DANGEROUS, GROUP_DEFAULT_SAFE, ToolRegistry
 
@@ -13,6 +14,9 @@ DISCOVERY_RULE = (
 )
 OVERVIEW_PREFIX = "按需能力概览"
 _LABEL = re.compile(r"[\w.+\-\u00b7 ]{1,32}")
+_SENTENCE_END = re.compile(r"[\n。，,;；:：!?！？(（]")
+_NUMBER = re.compile(r"\s*\d+\s*")
+_NAME_DELIMITER = re.compile(r"[_\-.]")
 
 
 def _label(value):
@@ -23,46 +27,58 @@ def _label(value):
     return text if _LABEL.fullmatch(text) and not text.isdecimal() else ""
 
 
-def _topic(entry, name, description):
-    # 优先保留插件声明的语义分组，缺少分组时使用显示名或公开说明。检索专用词保持本地。
+def _topic(entry, name, description, group_labels):
+    # 分组只在一次概览内复用，下一次重读插件声明，不缓存注册项或权限。
     if entry:
-        group = _label(entry.group)
+        raw = entry.group
+        if type(raw) is str and len(raw) <= 64:
+            group = group_labels.get(raw)
+            if group is None:
+                group = _label(raw)
+                if len(group_labels) < 128:
+                    group_labels[raw] = group
+        else:
+            group = _label(raw)
         if group and group not in (GROUP_DEFAULT_SAFE, GROUP_DEFAULT_DANGEROUS):
             return group
         if entry.cn_name != name and (label := _label(entry.cn_name)):
             return label
         description = entry.description or description
     if isinstance(description, str):
-        phrase = re.split(r"[\n。，,;；:：!?！？(（]", description[:64], maxsplit=1)[0].strip()
-        phrase = re.sub(r"\s*\d+\s*", "", phrase)
+        phrase = _SENTENCE_END.split(description[:64], maxsplit=1)[0].strip()
+        phrase = _NUMBER.sub("", phrase)
         if len(phrase) > 32 and " " in phrase[:33]:
             phrase = phrase[:33].rsplit(" ", 1)[0]
         if label := _label(phrase):
             return label
-    return _label(re.split(r"[_\-.]", name, maxsplit=1)[0])
+    return _label(_NAME_DELIMITER.split(name, maxsplit=1)[0])
 
 
 def overview(local, connected, servers):
     """输入仅含本会话授权且延后的工具。不扫描完整注册表，不连接服务。"""
     registry = ToolRegistry.get_instance()
     groups = Counter()
-    for fn in local:
-        name = fn["name"]
-        label = _topic(registry.get(name), name, fn.get("description"))
-        if label:
-            groups[label] += 1
+    group_labels = {}
+    # 不在注册表锁内迭代调用方的生成器、规范化标签或运行正则。
+    for batch in batched(local, 256):
+        names = [fn["name"] for fn in batch]
+        entries = registry.get_many(names)
+        for fn, name, entry in zip(batch, names, entries):
+            label = _topic(entry, name, fn.get("description"), group_labels)
+            if label:
+                groups[label] += 1
 
     def labels(values):
-        return sorted({label for v in values if (label := _label(v))})
+        return {label for v in values if (label := _label(v))}
 
     active = labels(connected)
-    pending = sorted(set(labels(servers)).difference(active))
+    pending = sorted(labels(servers) - active)
 
     # 每类独立限额，避免大插件的一批同类能力挤掉其他服务。
     parts = []
     for prefix, values, limit, budget in (
         ("", sorted(groups, key=lambda g: (-groups[g], g)), 12, 144),
-        ("MCP ", active, 6, 72),
+        ("MCP ", sorted(active), 6, 72),
         ("待连接 MCP ", pending, 4, 48),
     ):
         if not values:

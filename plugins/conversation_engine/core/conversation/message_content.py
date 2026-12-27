@@ -260,17 +260,8 @@ def _has_image_content(content: Any) -> bool:
     """
     if isinstance(content, list):
         for block in content:
-            if isinstance(block, dict):
-                if block.get("type") == "image_url":
-                    return True
-                # Anthropic 格式
-                if block.get("type") == "input_image":
-                    return True
-                if block.get("type") == "image":
-                    return True
-                # 方案 1：落盘图片引用（读侧 revive 前的中转形态）
-                if block.get("type") == "image_ref":
-                    return True
+            if isinstance(block, dict) and block.get("type") in ("image_url", "input_image", "image", "image_ref"):
+                return True
     return False
 
 
@@ -618,6 +609,20 @@ def content_to_text(
         return content
 
     texts: List[str] = []
+    if type(content) is list:
+        # 历史纯文本块只需读原文。遇到图片、工具或旧格式就整条交回原转换链。
+        for block in content:
+            if type(block) is not dict or block.get("type") != "text":
+                break
+            text = block.get("text", "")
+            if type(text) is not str:
+                break
+            if text:
+                texts.append(text)
+        else:
+            return "\n\n".join(texts).strip()
+        texts.clear()
+
     for block in ensure_content_blocks(content):
         block_type = block.get("type")
         if block_type == "text":
@@ -634,7 +639,7 @@ def content_to_text(
             result = str(block.get("result", ""))
             snippet = result[:500]
             texts.append(f"[tool:{name}] {snippet}")
-    return "\n\n".join(part for part in texts if part).strip()
+    return "\n\n".join(texts).strip()
 
 
 def content_to_markdown(content: Any, *, render_custom=None) -> str:
@@ -907,16 +912,17 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
 
     normalized: Dict[str, Any] = {"role": role}
     hook_event = message.get("_hook_event")
-    turn_id = user_turn_id(message)
+    turn_id = user_turn_id(message) if role == "user" else None
     # 子代理完成/进展事件本身就代表内部投递。旧版不同版本的文案前缀并不
     # 稳定，因此迁移依据事件身份，避免依赖正文格式再次漏判。
-    raw_text = content_to_text(message.get("content", ""))
-    legacy_subagent_text = raw_text.startswith(("子代理任务完成", "子代理进展", "子代理提问"))
-    internal_subagent = (
-        role == "user"
-        and hook_event in {"SubAgentFinished", "SubAgentMessage"}
-        and (message.get("_hook_injected") is True or legacy_subagent_text)
-    )
+    raw_content = message.get("content", "")
+    legacy_text = None
+    internal_subagent = False
+    if role == "user" and hook_event in {"SubAgentFinished", "SubAgentMessage"}:
+        internal_subagent = message.get("_hook_injected") is True
+        if not internal_subagent:
+            legacy_text = content_to_text(raw_content)
+            internal_subagent = legacy_text.startswith(("子代理任务完成", "子代理进展", "子代理提问"))
     if turn_id and not internal_subagent:
         normalized["_turn_id"] = turn_id
     delivery_id = message.get("_delivery_id")
@@ -976,19 +982,13 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
         normalized["_team_mail"] = team_mail_envelope(message["_team_mail"])
 
     if role == "assistant":
-        content = content_to_text(message.get("content", ""))
+        content = content_to_text(raw_content)
         if content:
             normalized["content"] = content
-        tool_calls = [
-            item
-            for item in (
-                normalize_tool_call(tool_call)
-                for tool_call in (message.get("tool_calls") or [])
-            )
-            if item
-        ]
-        if tool_calls:
-            normalized["tool_calls"] = tool_calls
+        if calls := message.get("tool_calls"):
+            tool_calls = [item for call in calls if (item := normalize_tool_call(call))]
+            if tool_calls:
+                normalized["tool_calls"] = tool_calls
         if isinstance(message.get("_context_activity"), list):
             from ..context.activity import clean_activity
 
@@ -1058,7 +1058,7 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
         if not tool_call_id:
             return None
         normalized["tool_call_id"] = tool_call_id
-        normalized["content"] = content_to_text(message.get("content", ""))
+        normalized["content"] = content_to_text(raw_content)
         normalized["name"] = str(message.get("name", "tool") or "tool")
         # 🛡️ 不伪造空 arguments：轻量剥离消息（无 arguments 键）normalize 后
         # 若带上空 dict，extract_offload_fields 会误判「无剥离字段」，配合
@@ -1084,13 +1084,12 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
             normalized["artifacts"] = artifacts
         return normalized
 
-    raw_content = message.get("content", "")
     # 用户消息：如果含图片块，保留原始 list 格式；否则转为文本
     if role == "user":
         if isinstance(raw_content, list) and _has_image_content(raw_content):
             normalized["content"] = _clean_multimodal_blocks(raw_content)
         else:
-            normalized["content"] = content_to_text(raw_content)
+            normalized["content"] = legacy_text if legacy_text is not None else content_to_text(raw_content)
         if (internal_subagent or "_subagent_mail" in normalized) and isinstance(normalized["content"], str):
             from .subagent_quote import public_mail_content
 
@@ -1421,7 +1420,7 @@ def team_mail_envelope(mail: Any) -> dict:
     if not isinstance(mail, dict):
         return {}
     keys = ("id", "from_agent", "from_window", "from_run_id", "to_window", "to_run_id", "team_task_id")
-    envelope = {key: str(mail[key]) for key in keys if mail.get(key)}
+    envelope: dict[str, str | bool] = {key: str(mail[key]) for key in keys if mail.get(key)}
     if "team_task_id" in envelope:
         for key in ("assignment", "completion_report"):
             if mail.get(key) is True:
@@ -1632,11 +1631,11 @@ def group_messages_for_display(
         import html
 
         state = (compaction_cache or {}).get("state") or {}
-        has_summary = isinstance(summary, str) and bool(summary.strip())
+        summary_text = summary.strip() if isinstance(summary, str) else ""
         summary_kind = (
             "模型摘要"
             if "模型摘要" in str(state.get("note") or "")
-            else "本地摘录" if has_summary else "仅保留近期上下文"
+            else "本地摘录" if summary_text else "仅保留近期上下文"
         )
         compacted_count = max(0, int(state.get("summarized_count", 0) or 0))
         clips = (compaction_cache or {}).get("clips") or {}
@@ -1650,8 +1649,8 @@ def group_messages_for_display(
             label_parts.append(f"截断 {clip_count} 个工具结果")
         label = " · ".join(label_parts)
         body_parts = []
-        if has_summary:
-            body_parts.append(f"<h4>摘要正文</h4><pre>{html.escape(summary.strip())}</pre>")
+        if summary_text:
+            body_parts.append(f"<h4>摘要正文</h4><pre>{html.escape(summary_text)}</pre>")
         else:
             body_parts.append("<p>未生成模型摘要，本次只调整了历史消息保留窗口。</p>")
         if clip_count:

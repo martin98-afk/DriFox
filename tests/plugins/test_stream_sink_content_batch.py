@@ -357,3 +357,73 @@ def test_snapshot_progress_matches_real_tool_diff(mod, tmp_path, monkeypatch, na
     assert result.success, result.error
     changed = result.diff.splitlines()[2:]
     assert (sum(s.startswith("+") for s in changed), sum(s.startswith("-") for s in changed)) == expected
+
+
+def test_body_recorded_before_callbacks_and_tool_markers(mod, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(mod, "time", SimpleNamespace(time=lambda: 0.0, monotonic=time.monotonic))
+    ctx = _Ctx()
+    observed = []
+    emit = ctx.emit
+
+    def observe(name, *args):
+        observed.append((name, [block.copy() for block in ctx.response_content_blocks]))
+        emit(name, *args)
+
+    ctx.emit = observe
+    usage_bodies = []
+    ctx.cache_tracker.record_usage = lambda usage: usage_bodies.append([b.copy() for b in ctx.response_content_blocks])
+    events = [
+        mod.StreamEvent(type="content_delta", text="前"),
+        mod.StreamEvent(type="usage", usage={"total_tokens": 2}),
+        mod.StreamEvent(type="content_delta", text="文"),
+        mod.StreamEvent(type="tool_call_begin", tool_call_id="t", name="read", index=0),
+        mod.StreamEvent(type="content_delta", text="后"),
+        mod.StreamEvent(type="content_delta", text="文"),
+    ]
+    assert mod.OpenAIChatStreamSink().consume(events, ctx) == (True, False)
+    before = {"type": "text", "text": "前文"}
+    marker = {"type": "tool_call_marker", "tool_call_id": "t"}
+    # 与旧的逐包追加结果比较，工具标记的规范化规则由 append_text_block 决定。
+    final = mod.append_text_block(mod.append_text_block([before.copy(), marker.copy()], "后"), "文")
+    assert observed == [
+        ("content_received", [before]),
+        ("tool_call_started", [before, marker]),
+        ("content_received", final),
+    ]
+    assert usage_bodies == [[{"type": "text", "text": "前"}]]
+    assert _content_batches(ctx) == ["前文", "后文"]
+    assert ctx.response_chunks == ["前", "文", "后", "文"] and ctx.chunks_total_len == 4
+
+
+@pytest.mark.parametrize("exit_mode", ["cancel", "transport_error", "callback_error"])
+def test_partial_body_survives_early_exit_exactly_once(mod, monkeypatch, exit_mode):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(mod, "time", SimpleNamespace(time=lambda: 0.0, monotonic=time.monotonic))
+    ctx = _Ctx()
+
+    def events():
+        yield mod.StreamEvent(type="content_delta", text="保留")
+        yield mod.StreamEvent(type="content_delta", text="🦊")
+        if exit_mode == "transport_error":
+            raise OSError("offline")
+        ctx.is_cancelled = True
+        yield mod.StreamEvent(type="content_delta", text="忽略")
+
+    def fail(*args):
+        raise OSError("callback")
+
+    sink = mod.OpenAIChatStreamSink()
+    if exit_mode == "cancel":
+        assert sink.consume(events(), ctx) == (False, False)
+        assert _content_batches(ctx) == ["保留🦊"]
+    else:
+        if exit_mode == "callback_error":
+            ctx.emit = fail
+        with pytest.raises(OSError):
+            sink.consume(events(), ctx)
+        assert not _content_batches(ctx)
+    assert ctx.response_content_blocks == [{"type": "text", "text": "保留🦊"}]
+    assert ctx.response_chunks == ["保留", "🦊"]

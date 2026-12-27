@@ -31,6 +31,7 @@ from .diff_highlight import (
 from .diff_review_html import PAYLOAD_CONTROLS, REVIEW_PANELS, review_style, review_toolbar
 from .diff_review_script import REVIEW_CONTROLS
 
+_HUNK_COUNTS = re.compile(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
 _HUNK_HEADER_PATTERN = re.compile(r"@@ -(\d+),?\d* \+(\d+),?\d* @@")
 
 # 扩展名 → 高亮语言标签（仅用于决定客户端用哪套着色规则；'other' 不高亮）
@@ -543,7 +544,7 @@ class DiffHtmlGenerator:
         session_id: str = "",
         lazy_load: bool = True,
         default_view: str = "unified",
-        light: bool = None,
+        light: bool | None = None,
     ) -> str:
         if diff_output is None:
             diff_output = ""
@@ -593,10 +594,13 @@ class DiffHtmlGenerator:
         else:
             # 与导航索引一致，连续的增删行算作一处改动。
             lines = files[0]["lines"]
-            changes = sum(
-                line.startswith(("+", "-")) and (i == 0 or not lines[i - 1].startswith(("+", "-")))
-                for i, line in enumerate(lines)
-            )
+            changes = 0
+            in_change = False
+            for line in lines:
+                changed = bool(line) and line[0] in "+-"
+                if changed and not in_change:
+                    changes += 1
+                in_change = changed
             toolbar = review_toolbar(files[0], default_view, changes)
         dv = json.dumps(default_view).decode("utf-8")
 
@@ -719,15 +723,23 @@ var _lastTipEl=null;
         while i < len(lines):
             line = lines[i].removesuffix("\r")
             i += 1
-            if line.startswith("diff --git "):
+            # 普通正文只检查一次行首。删除行也可能是下一份补丁的文件头，仍按 hunk 剩余行数判断。
+            first = line[0] if line else ""
+            if first == "d" and line.startswith("diff --git "):
                 # 无文本 hunk 的文件（二进制、权限变更）也有独立文件头。
                 match = re.match(r'diff --git (?:"(?:\\.|[^"])*"|.*?) ("b/.*"|b/.*)$', line)
                 git_path = cls._patch_path(match[1]) if match else None
                 current = None
                 old_left = new_left = 0
                 continue
-            pair = line.startswith("--- ") and i < len(lines) and lines[i].startswith("+++ ")
-            if pair and old_left <= 0 and new_left <= 0:
+            if (
+                first == "-"
+                and old_left <= 0
+                and new_left <= 0
+                and line.startswith("--- ")
+                and i < len(lines)
+                and lines[i].startswith("+++ ")
+            ):
                 old_path = cls._patch_path(line[4:])
                 new_path = cls._patch_path(lines[i][4:])
                 i += 1
@@ -743,6 +755,18 @@ var _lastTipEl=null;
                 current = {"path": path, "status": status, "additions": 0, "deletions": 0, "lines": []}
                 files.append(current)
                 git_path = None
+                # 单文件长补丁没有后续文件头时，不必按 hunk 维护剩余行数。
+                # 偏移指向 +++ 行末尾的换行，保留首个正文行的增删标记。
+                if len(files) == 1 and len(lines) - i >= 256:
+                    start = sum(map(len, lines[:i])) + i - 1
+                    if diff_output.find("\n--- ", start) < 0 and diff_output.find("\ndiff --git ", start) < 0:
+                        current["additions"] = diff_output.count("\n+", start)
+                        current["deletions"] = diff_output.count("\n-", start)
+                        del lines[:i]
+                        if diff_output.find("\r", start) >= 0:
+                            lines = [text.removesuffix("\r") for text in lines]
+                        current["lines"] = lines
+                        return files
                 continue
             if current is None and git_path:
                 if line.startswith("new file mode "):
@@ -757,17 +781,16 @@ var _lastTipEl=null;
                 files.append(current)
             if current is None:
                 continue
-            if line.startswith("@@"):
-                header = re.match(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@", line)
-                if header:
-                    old_left, new_left = (int(n or 1) for n in header.groups())
-            elif line.startswith("-"):
+            if first == "@" and (header := _HUNK_COUNTS.match(line)):
+                old_left = int(header[1] or 1)
+                new_left = int(header[2] or 1)
+            elif first == "-":
                 current["deletions"] += 1
                 old_left -= 1
-            elif line.startswith("+"):
+            elif first == "+":
                 current["additions"] += 1
                 new_left -= 1
-            elif line.startswith(" "):
+            elif first == " ":
                 old_left -= 1
                 new_left -= 1
             current["lines"].append(line)
@@ -1093,7 +1116,7 @@ class ToolPayloadHtmlGenerator:
 
     @classmethod
     def generate_html_report(
-        cls, tool_name: str, tool_call_id: str = "", arguments: Dict = None, light: bool = None
+        cls, tool_name: str, tool_call_id: str = "", arguments: Dict | None = None, light: bool | None = None
     ) -> str:
         args = arguments or {}
         pa = cls._safe_json(args)

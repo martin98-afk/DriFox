@@ -1190,23 +1190,19 @@ class FileMentionCard(QWidget):
         """
         name_lower = item["name"].lower()
 
-        # 完全一致
-        if query == name_lower:
-            return 100
-        # 前缀匹配
-        if name_lower.startswith(query):
-            return 80
-        # 子串匹配（文件名优先于完整路径）
+        # 大清单中绝大多数名称不含查询串。先排除未命中项，避免每项都调用 startswith。
         if query in name_lower:
-            return 60
+            if query == name_lower:
+                return 100
+            return 80 if name_lower.startswith(query) else 60
         if query in item["relative_path"].lower():
             return 55
         # fuzzy 匹配（收紧：仅文件名子序列，且 query ≥3 字符才启用。
         # 路径子序列几乎永不失手——任意 2 字符都能在数千路径中按序命中，
         # 曾致搜索结果过宽；文件名短 query 同理）
-        if len(query) >= 3 and (fuzzy(name_lower) if fuzzy else FileMentionCard._fuzzy_match(name_lower, query)):
-            return 40
-        return 0
+        if fuzzy is not None:
+            return 40 if fuzzy(name_lower) else 0
+        return 40 if len(query) >= 3 and FileMentionCard._fuzzy_match(name_lower, query) else 0
 
     @staticmethod
     def _parse_gitignore(root: Path) -> List[str]:

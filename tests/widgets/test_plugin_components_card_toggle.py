@@ -70,6 +70,8 @@ def env(monkeypatch, qapp):
     )
 
     fake_pm = MagicMock()
+    # 空注册表模拟启动前状态，避免首次取色把空的主题目录缓存给后续消息卡测试。
+    fake_pm.is_initialized.return_value = False
     fake_pm.is_component_enabled.side_effect = lambda p, c: state["component_enabled"]
     fake_pm.set_component_enabled.side_effect = lambda p, c, enabled: state.__setitem__("component_enabled", enabled)
     fake_pm.disabled_keys.return_value = frozenset()

@@ -106,10 +106,35 @@ def test_query_failure_without_cache_is_strict(reg, monkeypatch):
     assert reg.resolve_declared("fresh") == frozenset()
 
 
+def test_in_place_grant_edits_do_not_reuse_the_previous_signature(reg, monkeypatch):
+    declarations = ["session.read", "model.config"]
+    manifest = {"capabilities": declarations}
+    _fake_pm(monkeypatch, "demo", manifest)
+    original = reg.resolve_declared("demo")
+    assert original == set(declarations)
+    assert reg.resolve_declared("demo") is original
+
+    declarations[1] = "session.write"
+    assert reg.resolve_declared("demo") == {"session.read", "session.write"}
+    assert original == {"session.read", "model.config"}
+    declarations.clear()
+    assert reg.resolve_declared("demo") == frozenset()
+    del manifest["capabilities"]
+    assert reg.resolve_declared("demo") is None
+
+
+def test_nested_invalid_declaration_is_not_kept_by_reference(reg, monkeypatch):
+    item = ["session.read"]
+    _fake_pm(monkeypatch, "demo", {"capabilities": [item]})
+    assert reg.resolve_declared("demo") == {str(item)}
+    item.clear()
+    assert reg.resolve_declared("demo") == {str(item)}
+
+
 def test_manifest_content_change_auto_invalidates_without_stat(reg, monkeypatch, tmp_path):
     """S1 内容寻址语义（裁决 A）：内容变化自动换新 + 零 stat + invalidate 幂等无害。
 
-    两道防线分工（leader 裁决）：内容寻址签名（path, repr(raw), api_version）管
+    两道防线分工（leader 裁决）：内容寻址签名（路径、声明内容、API 版本）管
     「manifest 内容变化」——本用例钉死；S7 接线（enable/disable/hot reload/
     get_plugin 对象更换等结构事件）由 test_capability_s7_invalidation_wiring.py
     钉死，不在本用例范围。
@@ -152,8 +177,8 @@ def test_manifest_content_change_auto_invalidates_without_stat(reg, monkeypatch,
 def test_persisted_file_edit_without_pm_awareness_stays_cached(reg, monkeypatch, tmp_path):
     """S1 边界（dependency-mapper 补充）：磁盘直改文件不经 PluginManager 不被感知。
 
-    resolve_declared 的唯一数据源是 PluginManager 内存 manifest dict（签名取
-    repr(raw)），从不读磁盘——磁盘直改 plugin.json 而宿主未 rescan 时，声明
+    resolve_declared 的唯一数据源是 PluginManager 内存 manifest dict，
+    从不读磁盘——磁盘直改 plugin.json 而宿主未 rescan 时，声明
     缓存必须仍命中旧值（与零 stat 契约同源：不会偷偷 stat 磁盘对账）。
     """
     from plugins.extension_host.managers.plugin_manager import PluginManager

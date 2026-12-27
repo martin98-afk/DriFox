@@ -176,3 +176,37 @@ def test_multi_dependency_rechecks_after_provider_reentry(reg, change):
         expected = {"replace": (3, 2), "optional": (1, 2, 3), "unrelated": (1, 2)}[change]
         assert calls == [expected]
     assert calls == [expected]
+
+
+async def test_guarded_actions_preserve_call_style_and_signature(reg):
+    calls = []
+
+    class Reader:
+        def sync(self, value):
+            return value
+
+        async def fetch(self, value):
+            return value
+
+    reader = Reader()
+
+    @inspect.markcoroutinefunction
+    def marked(value):
+        calls.append(value)
+        return reader.fetch(value)
+
+    actions = {"read": reader.sync, "fetch": reader.fetch, "marked": marked, "partial": partial(reader.fetch, 7)}
+    api = view(reg, lambda: actions)["plugin.control"]()
+    for name, original in actions.items():
+        assert inspect.iscoroutinefunction(api[name]) == inspect.iscoroutinefunction(original)
+        assert inspect.signature(api[name]) == inspect.signature(original)
+        assert inspect.unwrap(api[name]) is original
+    assert api["read"](5) == 5
+    assert await api["fetch"](6) == 6
+    assert await api["partial"]() == 7
+    pending = api["marked"](8)
+    assert not calls
+    reg.release_plugin("caller")
+    with pytest.raises(CapabilityDenied):
+        await pending
+    assert not calls

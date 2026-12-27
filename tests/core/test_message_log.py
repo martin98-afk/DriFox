@@ -78,6 +78,29 @@ def test_edit_delete_undo_truncate_and_duplicate_positions(store):
     assert repo.get_by_project("默认项目")[0]["messages"][4]["content"] == "4"
 
 
+def test_history_extras_follow_edited_positions_without_full_replay(store, monkeypatch):
+    repo = store.session_repo
+    sid = "sparse-extras"
+    item = {"role": "assistant", "content": "答复", "arguments": {"files": ["a"]}}
+    messages = [item] * 810
+    assert repo.save({"session_id": sid, "messages": messages})
+    messages[400:402] = [{"role": "user", "content": "插入"}, {**item, "diff": "补丁"}, item]
+    assert repo.save({"session_id": sid, "messages": messages})
+    messages.append({"role": "user", "content": "追加"})
+    assert repo.save({"session_id": sid, "messages": messages})
+    monkeypatch.setattr(message_log, "replay", lambda *_: pytest.fail("不应拆分全部历史摘要"))
+    selected = repo.load_extras_for_session(sid, [401, 0, 400, 402, 0, -1, 809, 812])
+    assert list(selected) == [401, 0, 402]
+    assert selected[401]["diff"] == "补丁"
+    selected[0]["arguments"]["files"].append("b")
+    assert selected[402]["arguments"]["files"] == ["a"]
+    assert repo.load_extras_for_session(sid, [809, 810, 811]) == {}
+    # 兼容空索引表示全部历史，保活窗内与未剥离的消息除外。
+    all_extras = repo.load_extras_for_session(sid, [])
+    assert list(all_extras) == [i for i in range(809) if i != 400]
+    assert all_extras[401]["diff"] == "补丁"
+
+
 def test_message_window_reads_only_requested_log_bodies(store, monkeypatch):
     repo = store.session_repo
     messages = [{"role": "user", "content": f"message-{index}"} for index in range(20)]
@@ -582,6 +605,50 @@ def test_digest_snapshot_recomputes_on_inplace_mutation(store):
     assert repo.save({"session_id": "snap", "messages": msgs})
     assert repo.get_full_messages("snap")[0]["content"] == "新内容"
     assert conn.execute("SELECT count(*) FROM session_message_events WHERE session_id='snap'").fetchone()[0] == 2
+
+
+def test_light_history_across_batches_preserves_order_edits_and_duplicates(store):
+    repo = store.session_repo
+    sid = "light-batches"
+    original = [{"role": "assistant", "content": str(i), "diff": f"补丁{i}", "meta": {"n": i}} for i in range(820)]
+    original.insert(410, original[1])
+    assert repo.save({"session_id": sid, "messages": original})
+    light = repo.get(sid)["messages"]
+    assert [m["content"] for m in light] == [m["content"] for m in original]
+    assert all(m["_x_idx"] == i and "diff" not in m for i, m in enumerate(light[:-3]))
+    assert light[-3:] == original[-3:]
+    assert light[1]["_x_ref"] == light[410]["_x_ref"]
+    light[410]["meta"]["n"] = True
+    assert light[1]["meta"]["n"] is not True
+    assert repo.save({"session_id": sid, "messages": light})
+    full = repo.get_full_messages(sid)
+    assert [m["diff"] for m in full] == [m["diff"] for m in original]
+    assert full[410]["meta"]["n"] is True and full[1]["meta"]["n"] is not True
+    assert "diff" not in light[410]
+
+
+def test_dense_refs_with_obsolete_objects_and_missing_extra(store):
+    repo = store.session_repo
+    sid = "light-obsolete"
+    # 按摘要排序后等距取样，确保一个批次内的旧版本数量超出范围扫描上限。
+    originals = sorted(
+        ({"role": "assistant", "content": str(i), "diff": str(i)} for i in range(600)),
+        key=message_log.digest,
+    )
+    assert repo.save({"session_id": sid, "messages": originals})
+    current = originals[::10]
+    assert repo.save({"session_id": sid, "messages": current})
+    light = repo.get(sid)["messages"]
+    assert [m["content"] for m in light] == [m["content"] for m in current]
+    assert repo.save({"session_id": sid, "messages": light})
+    # 已持有正文快照也必须在事务中核对对象，扩展字段缺失时不能提交新版本。
+    with store._db.atomic_write() as conn:
+        conn.execute(
+            "UPDATE session_message_objects SET extra=NULL WHERE session_id=? AND digest=?",
+            (sid, bytes.fromhex(light[-4]["_x_ref"])),
+        )
+    assert not repo.save({"session_id": sid, "messages": [*light, {"role": "user", "content": "追加"}]})
+    assert len(repo.get(sid)["messages"]) == len(current)
 
 
 def test_light_save_checks_body_per_occurrence_and_preserves_input(store):

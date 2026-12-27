@@ -86,3 +86,50 @@ def test_history_press_keeps_current_and_geometry(qtbot, monkeypatch, motion):
         fitAll(host);
         return [narrow, node.textContent === full];
     })()""") == [[True, "保留", True, True], True]
+
+
+def test_history_reuses_search_rows_and_updates_click_target(qtbot, monkeypatch):
+    web = import_module("plugins.history-manager.ui.history_web_page")
+    rows = [
+        {"session_id": f"s{i}", "project": "DriFox", "title": f"{group} {i}", "preview": f"摘要 {i}"}
+        for i, group in enumerate(["甲"] * 60 + ["乙"] * 60)
+    ]
+    requests = []
+    apis = {
+        "session.history": {"list": lambda *a: rows},
+        "session.manage": {"request_select": lambda sid, **kw: requests.append(sid) or True},
+    }
+    monkeypatch.setattr(web, "_api", apis.get)
+    monkeypatch.setattr(web.HistoryPage, "_snapshot", staticmethod(lambda: {"session_id": "s1"}))
+    monkeypatch.setattr(web.HistoryPage, "_load_preferences", staticmethod(lambda: {"layout": "merged"}))
+    page = web.HistoryPage(context={"embedded": True})
+    qtbot.addWidget(page)
+    page.resize(320, 550)
+    page.show()
+    js = _reader(page, qtbot)
+    qtbot.waitUntil(lambda: page._ready and js("!!host.querySelector('.history')"), timeout=10000)
+    page.open_search()
+    qtbot.waitUntil(lambda: js("!!host.querySelector('.result-detail')"))
+    assert js("""(() => {
+        const input = term => {
+            search.input.value = term;
+            search.input.dispatchEvent(new Event('input'));
+        };
+        input('甲');
+        const buttons = new Set(host.querySelectorAll('.pick'));
+        input('乙');
+        fitAll(host);
+        search.input.dispatchEvent(new KeyboardEvent('keydown', {key:'ArrowDown'}));
+        const active = host.querySelector('.key-active');
+        const nextButtons = Array.from(host.querySelectorAll('.pick'));
+        const snapshot = [
+            nextButtons.filter(row => buttons.has(row)).length >= buttons.size - 1,
+            host.querySelectorAll('.key-active').length, !host.querySelector('.current'),
+            active.querySelector('.pick').getAttribute('aria-label'),
+            active.querySelector('mark').textContent, active.querySelector('.result-detail').textContent,
+            resultCount.textContent, !resultProgress.hidden
+        ];
+        active.querySelector('.pick').click();
+        return snapshot;
+    })()""") == [True, 1, True, "乙 61", "乙", "DriFox · 摘要 61", "2 / 60", True]
+    qtbot.waitUntil(lambda: requests == ["s61"])

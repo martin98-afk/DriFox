@@ -16,8 +16,8 @@ from collections.abc import Iterable
 from collections.abc import Set as AbstractSet
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
-from functools import partial, wraps
-from types import CoroutineType, FunctionType
+from functools import partial, update_wrapper
+from types import CoroutineType, FunctionType, MethodType
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Set
 
 from drifox_zero.capabilities import catalog
@@ -177,7 +177,13 @@ def _guard_call(fn, check: Callable[[], None], *, factory: bool = False, publish
     if published:
         asynchronous = bool(fn.__code__.co_flags & inspect.CO_COROUTINE)
     else:
-        asynchronous = inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(type(fn).__call__)
+        # 普通函数和绑定方法没有协程标记或 partialmethod 元数据时，直接读取本次绑定的代码。
+        # 装饰器、自定义可调用对象等仍交给 inspect，不跨插件、跨代缓存授权或包装器。
+        target = fn.__func__ if type(fn) is MethodType else fn
+        if type(target) is FunctionType and not vars(target):
+            asynchronous = bool(target.__code__.co_flags & inspect.CO_COROUTINE)
+        else:
+            asynchronous = inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(type(fn).__call__)
     if asynchronous:
 
         async def invoke_async(*args, **kwargs):
@@ -185,7 +191,7 @@ def _guard_call(fn, check: Callable[[], None], *, factory: bool = False, publish
             result = await fn(*args, **kwargs)
             return _factory_result(result, check) if factory else result
 
-        return invoke_async if published else wraps(fn)(invoke_async)
+        return invoke_async if published else update_wrapper(invoke_async, fn)
 
     def invoke(*args, **kwargs):
         check()
@@ -198,7 +204,7 @@ def _guard_call(fn, check: Callable[[], None], *, factory: bool = False, publish
             return _DeferredCall(result).run(check, factory, published)
         return _factory_result(result, check) if factory else result
 
-    return invoke if published else wraps(fn)(invoke)
+    return invoke if published else update_wrapper(invoke, fn)
 
 
 class CapabilityPool(Mapping):

@@ -1,6 +1,8 @@
 """将命令和空闲事件映射到当前桌面会话。"""
 
 import logging
+import threading
+from contextlib import contextmanager
 
 from .dependencies import action_queue, engine_session_events, event_bus
 
@@ -92,6 +94,25 @@ def schedule(window):
     QTimer.singleShot(0, attempt)
 
 
+_shortcut_batch = threading.local()
+
+
+@contextmanager
+def batch_command_shortcuts():
+    """命令变更事件仍逐条交付，最外层批次退出前同步更新 Qt 绑定。"""
+    if hasattr(_shortcut_batch, "pending"):
+        yield
+        return
+    _shortcut_batch.pending = False
+    try:
+        yield
+    finally:
+        pending = _shortcut_batch.pending
+        del _shortcut_batch.pending
+        if pending:
+            _rebind_command_shortcuts(None)
+
+
 def _rebind_command_shortcuts(_):
     """命令重载后重建全部窗口快捷键绑定 + 全局热键
 
@@ -99,6 +120,9 @@ def _rebind_command_shortcuts(_):
     - reload_all_commands（命令定义含 shortcut 变更时）
     - reload_agent_commands（agent 命令删除/更新后，保证移除残留快捷键绑定）
     """
+    if hasattr(_shortcut_batch, "pending"):
+        _shortcut_batch.pending = True
+        return
     # 无 GUI 进程（测试/headless）守卫：TrayManager.get_instance() 会构造
     # QSystemTrayIcon，无 QApplication 时是 **native crash**（C 层直接崩进程），
     # try/except 拦不住——必须在任何 Qt 对象构造前返回。
@@ -116,11 +140,17 @@ def _rebind_command_shortcuts(_):
         # QShortcut → Qt 判 ambiguous → activated() 永不触发 → 命令快捷键全灭。
         ui_chat_window.OpenAIChatToolWindow._destroy_all_command_shortcuts()
 
+        # 同一顶层窗口的所有标签共享 QShortcut，激活时由窗口查找当前标签。
+        rebuilt = set()
         for win in ui_windows.alive_window_instances():
             if win._is_destroyed:
                 continue
             try:
+                parent = win.window() or win
+                if id(parent) in rebuilt:
+                    continue
                 win._register_command_shortcuts(force=True)
+                rebuilt.add(id(parent))
             except (RuntimeError, AttributeError):
                 pass
     except Exception:

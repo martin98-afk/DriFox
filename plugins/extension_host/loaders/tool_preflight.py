@@ -20,6 +20,9 @@ _MAX_FILES = 8
 _MAX_BYTES = 256 * 1024
 _MAX_AGE = 10.0
 _compiler = threading.local()
+# Windows 上看门狗的 sys._current_frames() 与子解释器并行编译可触发堆损坏。
+# 复用打包版的进程边界，避免抓栈线程接触另一个解释器的活动帧。
+_USE_PROCESS = sys.platform == "win32"
 
 
 def _compile_bytes(raw, filename, optimize):
@@ -34,18 +37,24 @@ def _compile_bytes(raw, filename, optimize):
 
 
 def close_compiler() -> None:
-    """仅由创建解释器的监听线程调用，空闲或停止监听时释放。"""
+    """仅由创建编译器的监听线程调用，空闲或停止监听时释放。"""
     instance = getattr(_compiler, "instance", None)
     if instance is not None:
         _compiler.instance = None
         try:
             instance.close()
         except Exception as exc:
-            logger.debug("[PluginHost] 关闭预编译解释器失败: {}", exc)
+            logger.debug("[PluginHost] 关闭预编译器失败: {}", exc)
 
 
-class _FrozenCompiler:
-    """打包时独立解释器缺少 PYZ 导入器。只在首次修改大模块时启动受信编译进程。"""
+def _compiler_handlers():
+    from .source_preflight import _analyze_in_worker, _service_in_worker
+
+    return {fn.__name__: fn for fn in (_analyze_in_worker, _service_in_worker, _compile_bytes, _entry_data)}
+
+
+class _ProcessCompiler:
+    """Windows 源码版和打包版共用的编译进程。只接收固定的分析任务。"""
 
     def __init__(self):
         import multiprocessing
@@ -62,9 +71,9 @@ class _FrozenCompiler:
             child.close()
 
     def call(self, fn, *args):
-        if fn.__name__ != "_analyze_in_worker":
+        if _compiler_handlers().get(fn.__name__) is not fn:
             raise ValueError("未知的预处理入口")
-        self.pipe.send_bytes(marshal.dumps(args))
+        self.pipe.send_bytes(marshal.dumps((fn.__name__, args)))
         if not self.pipe.poll(5):
             raise TimeoutError("预处理超时")
         payload = self.pipe.recv_bytes(32 * 1024 * 1024)
@@ -87,7 +96,7 @@ def warm_frozen_compiler():
     ):
         return
     try:
-        _compiler.instance = _FrozenCompiler()
+        _compiler.instance = _ProcessCompiler()
         _compiler.expires = time.monotonic() + _MAX_AGE
     except Exception as exc:
         logger.debug("[PluginHost] 独立编译预热不可用: {}", exc)
@@ -95,19 +104,18 @@ def warm_frozen_compiler():
 
 def _analyzer(pipe):
     # 只有宿主编译器和内核参与此连接。插件源码作为字节传入，绝不导入目标插件。
-    from .source_preflight import _analyze_in_worker
-
+    handlers = _compiler_handlers()
     with pipe:
         while pipe.poll(15):
             try:
-                args = marshal.loads(pipe.recv_bytes(5 * 1024 * 1024))
-                pipe.send_bytes(_analyze_in_worker(*args) or b"")
+                name, args = marshal.loads(pipe.recv_bytes(5 * 1024 * 1024))
+                pipe.send_bytes(handlers[name](*args) or b"")
             except EOFError, OSError:
                 return
 
 
 def _isolated(size, fn, *args):
-    """大文件的 AST 和编译共用同一个独立解释器。仅传递本进程现场生成的结果。"""
+    """大文件的 AST 和编译共用同一个编译器，只接收当前编译器现场生成的结果。"""
     if (
         # 入口还要遍历语法树。中等大小的密集定义也会长时间占用主解释器。
         size < (16 * 1024 if fn is _entry_data else 32 * 1024)
@@ -118,8 +126,8 @@ def _isolated(size, fn, *args):
         return None
     try:
         if getattr(_compiler, "instance", None) is None:
-            if getattr(sys, "frozen", False):
-                _compiler.instance = _FrozenCompiler()
+            if _USE_PROCESS or getattr(sys, "frozen", False):
+                _compiler.instance = _ProcessCompiler()
             else:
                 from concurrent import interpreters
 

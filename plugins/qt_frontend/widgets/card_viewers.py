@@ -2095,11 +2095,17 @@ class CodeWebViewer(ServoView):
     def _frame_draw_y(self):
         # 大幅滚动越过预绘区时，让同一卡片最后一帧停在边缘等新帧。
         # 只改变临时绘制坐标。输入仍排队到新带确认，导出仍使用真实位置。
-        if self._band_pending is None or self._image.isNull() or self.__dict__.get("_exporting_image"):
+        if self._image.isNull() or self.__dict__.get("_exporting_image"):
+            return self._image_y
+        if self._band_pending is None and not self._full_card_height:
+            return self._image_y
+        # 首帧可能只有 40px。高度回报会先把滚动条推到底，此时即使无需切带，
+        # 旧画布也可能已在视口之外。沿用换行时的边缘停靠，等新画布到达。
+        height = round(self._image.height() / self._image.devicePixelRatioF())
+        if not self._image_y and height >= self.height():
             return self._image_y
         visible = self.visibleRegion().boundingRect()
-        height = round(self._image.height() / self._image.devicePixelRatioF())
-        if visible.isEmpty() or height < visible.height():
+        if visible.isEmpty():
             return self._image_y
         return min(visible.top(), max(self._image_y, visible.bottom() + 1 - height))
 
@@ -2117,7 +2123,9 @@ class CodeWebViewer(ServoView):
         if (
             target is not None and abs(self.height() - target) <= 2
             and self._band_pending is None
+            and not visible.isEmpty()
             and self._image.width() == round(self.width() * self.devicePixelRatioF())
+            and self._image.height() == round(self._surface_height() * self.devicePixelRatioF())
             and self._image_y <= visible.top()
             and self._image_y + round(self._image.height() / self._image.devicePixelRatioF()) > visible.bottom()
         ):
@@ -14728,18 +14736,18 @@ class PlainTextViewer(QWidget):
         self.text_edit.setFrameShape(QTextEdit.NoFrame)
         self.text_edit.setContextMenuPolicy(Qt.CustomContextMenu)
         self.text_edit.customContextMenuRequested.connect(self._show_context_menu)
-        # 显式声明：超出可视区域时自动显示垂直滚动条
-        self.text_edit.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        # 短消息无需滚动条，实测达到限高再按需启用。
+        self.text_edit.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         # 气泡内禁横向滚动：超宽行强制软换行（达上限自动折行，不出横向滚动条）
         self.text_edit.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.text_edit.setLineWrapMode(QTextEdit.WidgetWidth)
-        self._install_mention_handler(self.text_edit.document())
+        self._scrollbar_styled = False
         self._apply_text_style()
         # step_ratio 1.0 = Qt 原生速度（20px×3 行×1.0 = 60px/格，约 5 格翻一屏）；
         # 曾用 0.4 压缩重绘，代价是每格 24px、翻一屏要 12 格，与输入框同病。
         # 到顶/到底放行语义保留：边界冒泡仍靠外层 MessageCard.wheelEvent 接管；
         # CodeWebViewer 的 Chromium 内部滚动是引擎边界（事件被子进程拦截），维持原状。
-        install_fast_wheel(self.text_edit, step_ratio=1.0)
+        install_fast_wheel(self.text_edit, step_ratio=1.0, native_scrollbar=False)
         layout.addWidget(self.text_edit)
 
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
@@ -14770,19 +14778,16 @@ class PlainTextViewer(QWidget):
 
     def _fill_document(self, doc):
         """按当前内容重建文档：纯文本，或「文本 + 内联附件胶囊」分段"""
-        from .bottom_input_area import (
-            _FILE_MENTION_PATH_PROP,
-            _FILE_MENTION_TYPE,
-            _OBJECT_REPLACEMENT,
-        )
-
-        doc.clear()
-        cursor = QTextCursor(doc)
         segments = self._segments
         if not segments:
-            if self._text:
-                cursor.insertText(self._text)
+            doc.setPlainText(self._text)
             return
+        from .bottom_input_area import _FILE_MENTION_PATH_PROP, _FILE_MENTION_TYPE, _OBJECT_REPLACEMENT
+
+        # 首次插入胶囊前注册。显示和测量各自持有文档，但共用同一个绘制对象。
+        self._install_mention_handler(doc)
+        doc.clear()
+        cursor = QTextCursor(doc)
         for text, path in segments:
             if path is None:
                 if text:
@@ -14816,10 +14821,17 @@ class PlainTextViewer(QWidget):
         # （CardWidget 透明背景）存在时，text_edit 样式表里的 QScrollBar 规则
         # 不生效（实测退回 19px 原生滚动条）。占位过宽 → 文档在残留视口宽下
         # 折行 → 溢出 → 滚动条自锁，气泡高度按无滚动条算却显示滚动条、文字被裁。
-        sb_qss = get_unified_scrollbar_style(6)
-        for sb in (self.text_edit.verticalScrollBar(), self.text_edit.horizontalScrollBar()):
-            if sb is not None:
-                sb.setStyleSheet(sb_qss)
+        if self._scrollbar_styled:
+            self._style_scrollbar()
+
+    def _style_scrollbar(self):
+        if self.text_edit is None or (bar := self.text_edit.verticalScrollBar()) is None:
+            return
+        bar.setAutoFillBackground(False)
+        style = get_unified_scrollbar_style(6)
+        if bar.styleSheet() != style:
+            bar.setStyleSheet(style)
+        self._scrollbar_styled = True
 
     def refresh_font(self):
         self.refresh_theme()
@@ -14828,6 +14840,7 @@ class PlainTextViewer(QWidget):
         """主题切换后刷新文本颜色"""
         self._apply_text_style()
         self._natural_measure = None
+        self._settled_measure = None
         # [PERF] 字体/字号可能随主题设置变化 → 行数结论失效，清除“超高”缓存待重测
         self._tall_cap = 0
         self._stream_base_w = None  # 字体变化 → 折行/宽度结论失效，增量基线作废
@@ -14903,8 +14916,8 @@ class PlainTextViewer(QWidget):
         _safe_update_height 的 sip.isdeleted 双保险。
         """
         if immediate:
-            if self.__dict__.get("_fixed_history"):
-                self._height_debounce_timer.stop()
+            # 同步定型已覆盖待处理的追加，避免 50ms 后再触发一次全文测量。
+            self._height_debounce_timer.stop()
             self._pending_incremental = False
             self._safe_update_height(incremental)
             return
@@ -14982,8 +14995,6 @@ class PlainTextViewer(QWidget):
         doc = QTextDocument()
         doc.setDefaultFont(src.defaultFont())
         doc.setDocumentMargin(src.documentMargin())
-        if self._segments or not self.__dict__.get("_fixed_history"):
-            self._install_mention_handler(doc)
         return doc
 
     def _try_incremental_height(self) -> bool:
@@ -15047,7 +15058,10 @@ class PlainTextViewer(QWidget):
                 return
         except RuntimeError:
             return
-        want = Qt.ScrollBarAsNeeded if h >= self.MAX_HEIGHT else Qt.ScrollBarAlwaysOff
+        tall = h >= self.MAX_HEIGHT
+        want = Qt.ScrollBarPolicy.ScrollBarAsNeeded if tall else Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        if tall and not self._scrollbar_styled:
+            self._style_scrollbar()
         if te.verticalScrollBarPolicy() != want:
             te.setVerticalScrollBarPolicy(want)
 
@@ -15178,14 +15192,21 @@ class PlainTextViewer(QWidget):
         if not self._segments and self.size() == QSize(bubble_w, h):
             if unwrapped and bubble_w < cap and h < self.MAX_HEIGHT:
                 self._natural_measure = self._measurement_key(natural=True)
-            if self.__dict__.get("_fixed_history"):
-                self._settled_measure = self._measurement_key()
+            self._settled_measure = self._measurement_key()
 
     def _measurement_key(self, *, natural=False):
-        doc = self.text_edit.document()
+        if self.text_edit is None or (doc := self.text_edit.document()) is None:
+            return None
         return (
-            doc.revision(), doc.defaultFont(), doc.documentMargin(), None if natural else self._width_cap,
-            self.width(), self.height(), self.logicalDpiX(), self.logicalDpiY(), self.devicePixelRatioF(),
+            doc.revision(),
+            doc.defaultFont(),
+            doc.documentMargin(),
+            None if natural else self._width_cap,
+            self.width(),
+            self.height(),
+            self.logicalDpiX(),
+            self.logicalDpiY(),
+            self.devicePixelRatioF(),
         )
 
     def resizeEvent(self, event):
@@ -15203,9 +15224,9 @@ class PlainTextViewer(QWidget):
         于是中间容器（_user_bubble）被撑高、气泡与下方按钮栏脱节（2026-09-16
         hover/图片错位问题的根因之一）。这里改为返回当前实测量。
         """
-        size = super().sizeHint()
         if self.width() > 0 and self.height() > 0:
-            return QSize(self.width(), self.height())
+            return self.size()
+        size = super().sizeHint()
         return QSize(size.width(), max(40, min(size.height(), self.MAX_HEIGHT)))
 
     def minimumSizeHint(self):
@@ -15215,7 +15236,8 @@ class PlainTextViewer(QWidget):
     def _do_resize_update(self):
         """防抖后执行高度更新"""
         if (
-            self.__dict__.get("_settled_measure") and not self._segments
+            self.__dict__.get("_settled_measure")
+            and not self._segments
             and self._settled_measure == self._measurement_key()
         ):
             # 已经按完全相同的文本和字体同步定型。显示后仍校准内部滚动条。
@@ -15233,6 +15255,7 @@ class PlainTextViewer(QWidget):
         清理 PlainTextViewer 持有的资源，防止内存泄漏。
         """
         try:
+            self._height_debounce_timer.stop()
             self._resize_debounce_timer.stop()
             self._resize_debounce_timer.deleteLater()
         except RuntimeError:

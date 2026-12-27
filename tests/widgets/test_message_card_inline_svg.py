@@ -54,6 +54,15 @@ def test_protect_wraps_multiline_inline_svg():
     assert "前文" in out and "后文" in out
 
 
+def test_svg_prefix_preserves_mixed_case_and_unicode_text():
+    mixed = SVG_MULTI.replace("<svg ", "<SvG ").replace("</svg>", "</sVg>")
+    result = _protect_inline_svg_blocks("正文 🦊\n" + mixed)
+    assert f"<div>\n{mixed}\n</div>" in result
+    # Unicode 长 s 在 re.I 下可匹配 s，但不属于原先 lower() 识别的标签。
+    literal = "<ſvg>\n保留原始文字"
+    assert _protect_inline_svg_blocks(literal) == literal
+
+
 def test_protect_skips_fence_lines():
     """``` 围栏内的 SVG 行不被误包（围栏由 wrap 透传分支处理）。"""
     src = f"```svg\n{SVG_MULTI}\n```\n\n正文"

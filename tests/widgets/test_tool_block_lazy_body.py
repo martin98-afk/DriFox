@@ -63,6 +63,8 @@ def test_nested_completion_loads_only_requested_body(tmp_path):
     const detail = block.querySelector('.cm-collapsible__body');
     const closed = detail.offsetHeight === 0;
     btn.click();
+    // --dump-dom 在首个动画帧前同步读取。推进真实折叠动画到终帧，再核对展开高度。
+    if (detail.hasAttribute('data-fold-motion')) stepFolds(performance.now() + 1000);
     const output = document.createElement('output');
     output.id = 'observed';
     output.textContent = JSON.stringify([calls, closed, detail.offsetHeight > 0,
@@ -181,6 +183,12 @@ class TestFindToolSegment:
         seg = find_tool_segment_by_call_id(self._MD, "t-2")
         assert seg is not None and "world" in seg
         assert "hello" not in seg
+
+    def test_id_in_result_or_replaced_field_is_not_the_target(self):
+        first = "<tool>\nname: probe\nresult: t-2\ntool_call_id: t-2\ntool_call_id: t-1\n</tool>"
+        second = "<tool>\r\nname: probe\r\nresult: ok\r\ntool_call_id: t-2\r\n</tool>"
+        assert find_tool_segment_by_call_id(first, "t-2") is None
+        assert find_tool_segment_by_call_id(first + second, "t-2") == second
 
     def test_missing_id(self):
         assert find_tool_segment_by_call_id(self._MD, "nope") is None

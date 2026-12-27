@@ -62,6 +62,58 @@ class TestEventBus:
         bus.publish("probe", revision=1)
         assert seen == [{"revision": 1}]
 
+    def test_unsubscribe_checks_receiver_and_method_without_rebuilding_other_methods(self, bus, monkeypatch):
+        from plugins.foundation.infra import ui_event_bus
+
+        seen = []
+
+        class Host:
+            def receive(self, payload):
+                seen.append(self)
+
+            def other(self, payload):
+                seen.append("other")
+
+        first, second = Host(), Host()
+        bus.subscribe("probe", first.receive)
+        bus.subscribe("probe", second.receive)
+        bus.subscribe("probe", first.other)
+        bus.subscribe("probe", first.receive)
+        resolve = ui_event_bus._resolve_callable
+        checked = []
+
+        def track(ref):
+            callback = resolve(ref)
+            checked.append(callback.__self__)
+            return callback
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ui_event_bus, "_resolve_callable", track)
+            bus.unsubscribe("probe", first.receive)
+        assert second not in checked
+        bus.publish("probe")
+        assert seen == [second, "other"]
+
+    def test_reentrant_unsubscribe_keeps_new_registration_for_next_publish(self, bus):
+        seen = []
+
+        class Host:
+            def receive(self, payload):
+                seen.append(payload["revision"])
+
+        host = Host()
+
+        def replace(payload):
+            if payload["revision"] == 1:
+                bus.unsubscribe("probe", host.receive)
+                bus.subscribe("probe", host.receive)
+
+        bus.subscribe("probe", replace)
+        bus.subscribe("probe", host.receive)
+        bus.publish("probe", revision=1)
+        bus.publish("probe", revision=2)
+        assert seen == [2]
+
     def test_event_isolation(self, bus):
         got = []
         bus.subscribe(EV_THEME_CHANGED, lambda p: got.append(p))

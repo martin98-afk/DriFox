@@ -5,9 +5,8 @@
 供设置卡 UI 展开子项时调用，也供过滤链路反查条目合法性。
 
 设计要点：
-- **纯函数、无状态**：每次调用都从磁盘 / registry 现读，不缓存。
-  调用方是「用户展开某个组件」这种低频交互，缓存收益低却容易与
-  热重载失同步。
+- **现读内容**：细项枚举每次读磁盘 / registry。仅按完整源码或 YAML 头复用
+  解析后的展示字符串，同路径等长改写、增删文件和注册表更新仍可见。
 - **尽力而为**：任何一路枚举失败都只记 warning 并返回已收集到的部分，
   绝不让设置界面因为一个插件的怪异目录结构而整体崩掉。
 - **条目 id 必须稳定**：它会被写进 `Settings.disabled_plugin_components`
@@ -17,10 +16,14 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
+from sys import getsizeof
 from typing import Dict, List, Optional, Tuple
 
 from loguru import logger
@@ -86,20 +89,17 @@ def _resolve_plugin_path(plugin_name: str) -> Optional[Path]:
 # ── 各组件枚举实现 ────────────────────────────────
 
 
-def _items_tools(plugin_name: str) -> List[ComponentItem]:
-    """工具：从 ToolRegistry 按 source 反查该插件注册的工具
-
-    插件工具是惰性加载的，这里必须先触发一次加载，否则展开时列表为空。
-    """
-    from .dependencies import schemas
-    from .dependencies import tools_registry
+def _registered_tools() -> list:
+    """插件工具是惰性加载的，读取快照前先触发首次加载。"""
+    from .dependencies import schemas, tools_registry
 
     schemas.ensure_plugin_tools_loaded()
-    source = f"plugin:{plugin_name}"
+    return tools_registry().list()
+
+
+def _items_tools(registrations: Iterable) -> List[ComponentItem]:
     items: List[ComponentItem] = []
-    for reg in tools_registry().list():
-        if reg.source != source:
-            continue
+    for reg in registrations:
         items.append(
             ComponentItem(
                 id=reg.name,
@@ -181,18 +181,29 @@ def _items_json_keys(json_path: Optional[Path], wrapper: str = "") -> List[Compo
     return [ComponentItem(id=name) for name in sorted(node.keys())]
 
 
-def _parse_md_frontmatter(path: Path) -> dict:
-    """解析 md 文件头部 YAML frontmatter（失败返回空字典）"""
-    try:
-        import yaml
+@lru_cache(maxsize=64)
+def _md_labels(header: str) -> tuple[str, str]:
+    import yaml
 
+    meta = yaml.safe_load(header)
+    if not isinstance(meta, dict):
+        return "", ""
+    return str(meta.get("name") or ""), _shorten(str(meta.get("description") or ""))
+
+
+def _parse_md_frontmatter(path: Path) -> tuple[str, str]:
+    """只复用小型 YAML 头的展示值，不保留正文和可变字典。"""
+    try:
         content = path.read_text(encoding="utf-8")
-        if not content.startswith("---"):
-            return {}
-        meta = yaml.safe_load(content.split("---", 2)[1])
-        return meta if isinstance(meta, dict) else {}
+        if content.startswith("---"):
+            end = content.find("---", 3)
+            header = content[3:end] if end >= 0 else content[3:]
+            if getsizeof(header) > 8192:
+                return _md_labels.__wrapped__(header)
+            return _md_labels(header)
     except Exception:
-        return {}
+        pass
+    return "", ""
 
 
 def _items_md(directory: Optional[Path], pattern: str = "*.md") -> List[ComponentItem]:
@@ -207,14 +218,8 @@ def _items_md(directory: Optional[Path], pattern: str = "*.md") -> List[Componen
     for p in sorted(directory.glob(pattern)):
         if p.name.startswith("_"):
             continue
-        meta = _parse_md_frontmatter(p)
-        items.append(
-            ComponentItem(
-                id=p.stem,
-                label=str(meta.get("name") or ""),
-                description=_shorten(str(meta.get("description") or "")),
-            )
-        )
+        label, desc = _parse_md_frontmatter(p)
+        items.append(ComponentItem(id=p.stem, label=label, description=desc))
     return sorted(items, key=lambda it: it.id)
 
 
@@ -246,11 +251,20 @@ def _py_module_meta(path: Path) -> Tuple[str, str]:
     副标题为 description（超长按单行压缩，悬停可看全文由 UI tooltip 兜底）。
     """
     try:
-        import ast
-
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-    except (OSError, SyntaxError, UnicodeDecodeError):
+        source = path.read_text(encoding="utf-8")
+        if "class" not in source:
+            return "", ""
+        if getsizeof(source) > 96 * 1024:
+            return _py_labels.__wrapped__(source)
+        return _py_labels(source)
+    except OSError, SyntaxError, UnicodeDecodeError:
         return "", ""
+
+
+@lru_cache(maxsize=48)
+def _py_labels(source: str) -> tuple[str, str]:
+    """仅缓存不可变的展示值，不持有 AST。源码键合计最多 4.5 MiB。"""
+    tree = ast.parse(source)
     for node in tree.body:
         if not isinstance(node, ast.ClassDef):
             continue
@@ -300,7 +314,8 @@ def list_component_items(
     path = plugin_path or _resolve_plugin_path(plugin_name)
     try:
         if component == "tools":
-            return _items_tools(plugin_name)
+            source = f"plugin:{plugin_name}"
+            return _items_tools(reg for reg in _registered_tools() if reg.source == source)
         if component == "hooks":
             return _items_hooks(path)
         if component == "mcp":
@@ -321,9 +336,6 @@ def list_component_items(
 def supports_items(component: str) -> bool:
     """该组件是否支持细项级开关"""
     return component not in _ATOMIC_COMPONENTS
-
-
-
 
 
 #
@@ -382,10 +394,24 @@ def build_item_index(
             entries = []
 
     index: Dict[str, Dict[str, List[ComponentItem]]] = {}
+    # 只在本次重建期间分组，避免每个工具插件都拷贝、扫描整个注册表。
+    tools: dict[str, list] | None = None
     for name, path, comps in entries:
         per: Dict[str, List[ComponentItem]] = {}
         for comp in comps:
-            items = list_component_items(name, comp, path)
+            if comp == "tools":
+                try:
+                    if tools is None:
+                        groups: dict[str, list] = {}
+                        for reg in _registered_tools():
+                            groups.setdefault(reg.source, []).append(reg)
+                        tools = groups
+                    items = _items_tools(tools.get(f"plugin:{name}", ()))
+                except Exception:
+                    # 异常注册项仍按单个插件隔离处理。
+                    items = list_component_items(name, comp, path)
+            else:
+                items = list_component_items(name, comp, path)
             if items:
                 per[comp] = items
         if per:

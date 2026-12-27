@@ -12,7 +12,7 @@
 LLM 永远看到 DriFox 原生名，此映射器只在系统内部使用。
 """
 
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 
 class _ToolNameMapperMeta(type):
@@ -102,6 +102,13 @@ class ToolNameMapper(metaclass=_ToolNameMapperMeta):
             return name
         _, aliases, reverse = cls._maps()
         return cls._resolve(name, aliases, reverse)
+
+    @classmethod
+    def matcher_for(cls, name: str) -> Callable[[str], bool]:
+        """同一事件的多条工具规则共用一个别名版本。下一次事件重新取表。"""
+        _, aliases, reverse = cls._maps()
+        actual = cls._resolve(name, aliases, reverse)
+        return lambda pattern: cls._resolve(pattern, aliases, reverse) == actual
 
     @classmethod
     def native_names(cls, names) -> set[str]:

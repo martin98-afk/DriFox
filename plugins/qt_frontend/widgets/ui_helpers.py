@@ -2205,20 +2205,16 @@ def delete_widgets_from_layout(widgets_to_remove: list, chat_layout, call_cleanu
             logger.warning(f"[DELETE] Widget already deleted: {widget}")
             continue
 
-        # 调用清理方法（如果有的话）
+        cleaned_card = False
         if call_cleanup and hasattr(widget, "cleanup"):
             try:
                 widget.cleanup()
+                cleaned_card = type(widget) is MessageCard
             except Exception as e:
                 logger.warning(f"[DELETE] Widget cleanup failed: {e}")
 
-        # 从 layout 移除：removeWidget + 解除父引用（removeItem/takeAt 仅摘除
-        # 布局 item，widget 仍挂在父控件树下，QWebEngineView 的 renderer 进程
-        # 不会自然退出；removeWidget 结束父引用后 deleteLater 才能释放 renderer）
-        # 🛡️ 必须先 hide() 再 setParent(None)：可见卡片（含 QWebEngineView 原生
-        # HWND）直接脱离父窗口树会变独立顶层窗口 → 白窗一闪（切换项目/新建
-        # 标签页清理旧卡片时 Chromium 弹出原生窗口）。
-        layout_removed = False
+        # 已清理的内置卡片可以直接在父控件下销毁。未清理、插件或其他原生控件
+        # 仍先隐藏再脱离父窗口树，避免弹出独立窗口。
         widget_id = id(widget)
         if widget_id in layout_member_ids:
             # 命中后即从索引中摘除，保证同一 widget 被重复传入时行为与原实现
@@ -2226,17 +2222,13 @@ def delete_widgets_from_layout(widgets_to_remove: list, chat_layout, call_cleanu
             layout_member_ids.discard(widget_id)
             widget.hide()
             chat_layout.removeWidget(widget)
-            try:
-                widget.setParent(None)
-            except Exception:
-                pass
-            layout_removed = True
-
-        if layout_removed:
+            if not cleaned_card:
+                try:
+                    widget.setParent(None)
+                except Exception:
+                    pass
             widget.deleteLater()
             deleted += 1
-            # 无 role 属性的 widget（分隔条/占位等）显示类名，避免 AttributeError
-            logger.debug(f"[DELETE] Widget deleted: role={getattr(widget, 'role', type(widget).__name__)}")
         else:
             logger.warning(f"[DELETE] Widget not found in layout: role={getattr(widget, 'role', type(widget).__name__)}")
 

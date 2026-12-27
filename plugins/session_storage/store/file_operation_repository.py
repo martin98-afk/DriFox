@@ -175,20 +175,29 @@ class FileOperationRepository:
         return result
 
     def get_for_calls(self, session_id, call_ids):
-        """一次查询，按写入顺序保留编排子调用，父子同时命中也只返回一次。"""
+        """分批查询，按写入顺序保留编排子调用，父子同时命中也只返回一次。"""
         if not self.is_initialized:
             return []
         wanted = list(dict.fromkeys(call for call in call_ids if call))
         result = {}
-        # ':' 到 ';' 的半开区间覆盖全部子调用，沿用 (session_id, call_id) 索引。
-        # 限制每批参数数量，避免长会话触及 SQLite 参数和表达式深度上限。
+        # 多个 OR 会让 SQLite 只用索引的 session_id 列，逐行遍历全部条件。
+        # 精确匹配和子调用区间分开查索引。以小批区间为外循环，每段只查 [call:, call;)。
+        # 外层按主键取整行，同批父子重叠时只解码一次，跨批仍按 id 合并、排序。
         for start in range(0, len(wanted), 200):
-            batch = wanted[start:start + 200]
-            conditions = " OR ".join("call_id = ? OR (call_id >= ? AND call_id < ?)" for _ in batch)
-            args = tuple(value for call in batch for value in (call, call + ":", call + ";"))
+            batch = wanted[start : start + 200]
+            marks = ",".join("?" for _ in batch)
+            ranges = ",".join("(?,?)" for _ in batch)
+            bounds = [value for call in batch for value in (call + ":", call + ";")]
             ok, rows = self._execute(
-                f"SELECT * FROM file_operations WHERE session_id = ? AND ({conditions}) ORDER BY id",
-                (session_id, *args),
+                f"""
+                SELECT * FROM file_operations WHERE id IN (
+                    SELECT id FROM file_operations WHERE session_id = ? AND call_id IN ({marks})
+                    UNION ALL
+                    SELECT op.id FROM (VALUES {ranges}) AS bounds CROSS JOIN file_operations AS op
+                    WHERE op.session_id = ? AND op.call_id >= bounds.column1 AND op.call_id < bounds.column2
+                )
+                """,
+                (session_id, *batch, *bounds, session_id),
             )
             if not ok:
                 raise OSError("查询文件操作记录失败")

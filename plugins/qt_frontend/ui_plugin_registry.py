@@ -2842,11 +2842,8 @@ class UIPluginRegistry:
 
     def get_workspace_pages(self) -> List[Any]:
         """全部工作区页面（order_hint 升序 → 注册序）"""
-        infos = sorted(
-            self._workspace_pages.values(),
-            key=lambda i: (i.order_hint, list(self._workspace_pages).index(i.page_id)),
-        )
-        return list(infos)
+        # 字典按注册顺序迭代，稳定排序会保留同权重页面的位置（包括同 ID 覆盖）。
+        return sorted(self._workspace_pages.values(), key=lambda page: page.order_hint)
 
     def get_workspace_page(self, page_id: str) -> Optional[Any]:
         """按 page_id 精确查询"""
@@ -3696,8 +3693,11 @@ class UIPluginRegistry:
 
     def unregister_ui_commands(self, owner: str) -> None:
         """按归属插件批量注销其全部 UI 命令（含浮动卡 / 工作台页 / 工作区页）"""
-        for name in [n for n, spec in self._ui_commands.items() if spec[2] == owner]:
-            self.unregister_ui_command(name)
+        from .session_events import batch_command_shortcuts
+
+        with batch_command_shortcuts():
+            for name in [n for n, spec in self._ui_commands.items() if spec[2] == owner]:
+                self.unregister_ui_command(name)
 
     def get_ui_commands(self) -> Dict[str, tuple]:
         """返回账本快照（诊断/测试用）"""
@@ -6608,8 +6608,11 @@ class UIPluginRegistry:
         （这些命令会被 reload 清空）。★ 全量重放：覆盖浮动卡 + 工作台页 +
         工作区页 + 侧边栏项 + 输入区按钮 + 标题栏 tab 等一切登记进账本的 UI 命令。
         """
-        for name in list(self._ui_commands):
-            self._apply_ui_command(name)
+        from .session_events import batch_command_shortcuts
+
+        with batch_command_shortcuts():
+            for name in list(self._ui_commands):
+                self._apply_ui_command(name)
         # 诊断留档（支持排查「命令没出现在命令卡片 / 快捷键管理」）：
         # 命中此日志说明命令确已进命令表，问题在消费端；看不到此日志说明账本为空。
         if self._ui_commands:

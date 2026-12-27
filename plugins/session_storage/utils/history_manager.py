@@ -71,6 +71,7 @@ def parse_team_members_snapshot(snap_raw: str) -> List[Dict]:
     if not isinstance(parsed, list):
         return []
     out: List[Dict] = []
+    seen = set()
     for item in parsed:
         if isinstance(item, dict):
             rec = {
@@ -80,7 +81,9 @@ def parse_team_members_snapshot(snap_raw: str) -> List[Dict]:
             }
         else:
             rec = {"agent_name": str(item).strip(), "window_id": "", "model_profile": ""}
-        if rec["agent_name"] and rec not in out:
+        key = (rec["agent_name"], rec["window_id"], rec["model_profile"])
+        if rec["agent_name"] and key not in seen:
+            seen.add(key)
             out.append(rec)
     return out
 
@@ -1370,7 +1373,10 @@ class HistoryManager:
                 group = {
                     "team_run_id": run_id,
                     "team_name": (s.get("team_name") or "").strip(),
-                    "agent_names": [],
+                    "agent_names": {},
+                    "_member_index": {},
+                    "_snapshots": set(),
+                    "_snapshot_members": {},
                     "member_count": 0,
                     "team_merged": True,
                     "session_id": s.get("session_id", ""),
@@ -1389,26 +1395,17 @@ class HistoryManager:
                 team_groups[(run_id, project)] = group
 
             agent = (s.get("agent_name") or "").strip()
-            if agent and agent not in group["agent_names"]:
-                group["agent_names"].append(agent)
-            group["member_count"] = len(group["agent_names"])
-            # 成员轻量记录收集（UI 展开成员列表 / 单独进入成员会话用）
-            # 🛡️ 按 agent 去重：agent_names/member_count 按 agent 去重，members
-            # 必须对齐——同 agent 多会话（多轮 run）时展开区成员行数不得 >
-            # member_count（S-A 修复）。同 agent 多条保留 last_time 最新一条
-            # （与 by_agent 恢复去重语义一致）。
-            member_entry = self._to_lightweight_entry(s)
-            member_agent = member_entry.get("agent_name") or ""
-            replaced = False
-            for i, existing in enumerate(group["members"]):
-                if (existing.get("agent_name") or "") == member_agent:
-                    # 同 agent：保留 last_time 最新一条
-                    if (member_entry.get("last_time") or "") >= (existing.get("last_time") or ""):
-                        group["members"][i] = member_entry
-                    replaced = True
-                    break
-            if not replaced:
-                group["members"].append(member_entry)
+            if agent:
+                group["agent_names"][agent] = None
+            # 以首次出现的位置展示，同一角色只更新到最新会话。成员键沿用未去空白的原值。
+            member_agent = s.get("agent_name") or ""
+            members = group["members"]
+            index = group["_member_index"].get(member_agent)
+            if index is None:
+                group["_member_index"][member_agent] = len(members)
+                members.append(self._to_lightweight_entry(s))
+            elif (s.get("last_time") or "") >= (members[index].get("last_time") or ""):
+                members[index] = self._to_lightweight_entry(s)
             # 组内 last_time 最新会话 → 同步 session_id / last_time / saved_at / worktree_path
             if (s.get("last_time") or "") >= (group.get("last_time") or ""):
                 group["session_id"] = s.get("session_id", "")
@@ -1425,11 +1422,12 @@ class HistoryManager:
             # T3：改用 parse_team_members_snapshot 收集含 window_id 的记录——
             # 同角色多成员（两个 build 异 wid）各保留一条，不再按 agent 名覆盖。
             snap = (s.get("team_members") or "").strip()
-            if snap:
-                group.setdefault("_snapshot_members", [])
+            # 同一轮的各成员通常保存相同快照。仅本次聚合内复用，跨版本仍按首次出现顺序合并。
+            if snap and snap not in group["_snapshots"]:
+                group["_snapshots"].add(snap)
                 for rec in parse_team_members_snapshot(snap):
-                    if rec not in group["_snapshot_members"]:
-                        group["_snapshot_members"].append(rec)
+                    key = (rec["agent_name"], rec["window_id"], rec["model_profile"])
+                    group["_snapshot_members"].setdefault(key, rec)
 
         # 为每个团队组填充 preview（团队首问，仍按 run_id 查，跨 project 组共享）
         for (run_id, _project), group in team_groups.items():
@@ -1442,20 +1440,20 @@ class HistoryManager:
             #    老数据）；同时若 members 无同 agent 行则追加成员行，保证
             #    member_count 与展开区行数一致（F3 手动成员可见）。
             # member_count 语义 = 成员数：同角色异 wid 各算 1（T3 决策）。
-            snap_members = group.pop("_snapshot_members", [])
-            wid_records = [r for r in snap_members if r.get("window_id")]
-            plain_names = [r["agent_name"] for r in snap_members if not r.get("window_id")]
-            for rec in wid_records:
+            del group["_snapshots"]
+            snap_members = group.pop("_snapshot_members").values()
+            unbound = group.pop("_member_index")
+            represented = set(unbound)
+            for rec in snap_members:
+                if not rec["window_id"]:
+                    continue
                 agent = rec["agent_name"]
-                replaced = False
-                for i, existing in enumerate(group["members"]):
-                    if (existing.get("agent_name") or "") == agent and not (existing.get("window_id") or ""):
-                        merged_row = dict(existing)
-                        merged_row["window_id"] = rec["window_id"]
-                        group["members"][i] = merged_row
-                        replaced = True
-                        break
-                if not replaced:
+                represented.add(agent)
+                # 一个真实会话只能补一次窗口 ID，后续同名窗口独立展示。
+                index = unbound.pop(agent, None)
+                if index is not None:
+                    group["members"][index]["window_id"] = rec["window_id"]
+                else:
                     group["members"].append(
                         {
                             "agent_name": agent,
@@ -1467,10 +1465,13 @@ class HistoryManager:
                             "team_run_id": run_id,
                         }
                     )
-            for name in plain_names:
-                if name and name not in group["agent_names"]:
-                    group["agent_names"].append(name)
-                if name and not any((m.get("agent_name") or "") == name for m in group["members"]):
+            for rec in snap_members:
+                if rec["window_id"]:
+                    continue
+                name = rec["agent_name"]
+                group["agent_names"][name] = None
+                if name not in represented:
+                    represented.add(name)
                     group["members"].append(
                         {
                             "agent_name": name,
@@ -1482,6 +1483,7 @@ class HistoryManager:
                             "team_run_id": run_id,
                         }
                     )
+            group["agent_names"] = list(group["agent_names"])
             group["member_count"] = len(group["members"])
             result.append(group)
 

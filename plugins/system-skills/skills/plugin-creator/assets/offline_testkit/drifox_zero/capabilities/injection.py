@@ -101,6 +101,16 @@ def _ids(names: Iterable[str]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(ids))
 
 
+def _dependencies(required: Iterable[str], optional: Iterable[str]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """必需项优先，保留两组各自的声明顺序。只在有重叠可能时建立查找表。"""
+    ids = _ids(required)
+    extras = _ids(optional)
+    if ids and extras:
+        required_ids = set(ids)
+        extras = tuple(cid for cid in extras if cid not in required_ids)
+    return ids, extras
+
+
 def inject(
     pool: CapabilityPool, required: Iterable[str], setup: Setup, *, optional: Iterable[str] = (), _context: bool = False
 ) -> InjectionHandle:
@@ -109,8 +119,7 @@ def inject(
         raise RuntimeError("只有绑定插件的能力池能登记依赖")
     if not callable(setup):
         raise TypeError("setup 必须可调用")
-    ids = _ids(required)
-    extras = tuple(cid for cid in _ids(optional) if cid not in ids)
+    ids, extras = _dependencies(required, optional)
     if not ids and not extras:
         raise ValueError("至少需要一个有效的能力 ID")
     effect = _Injection(pool, ids, extras, setup, context_setup=_context)
@@ -206,9 +215,9 @@ class _Injection:
                 self._post = dispatcher()
         with self.registry._lock:
             visible = []
-            for cid in self.ids:
+            for index, cid in enumerate(self.ids):
                 status = self.pool.status(cid)
-                if cid not in self.required and status in ("undeclared", "restricted"):
+                if index >= len(self.required) and status in ("undeclared", "restricted"):
                     continue
                 if status not in ("available", "unavailable"):
                     raise self.pool._denied(cid)
@@ -224,17 +233,16 @@ class _Injection:
 
     def reconfigure(self, pool, required, optional):
         """在同一作用域内原子更新订阅索引，锁外处理实际发生变化的绑定。"""
-        required = _ids(required)
-        extras = tuple(cid for cid in _ids(optional) if cid not in required)
+        required, extras = _dependencies(required, optional)
         with self.registry._lock:
             if self.closed or self.scope.closed or self.running or self.scope.pending_setups is not None:
                 raise RuntimeError("依赖正在切换或已释放")
             if pool._scope is not self.scope or pool._surface != self.pool._surface:
                 raise PermissionError("不能跨作用域修改依赖")
             visible = []
-            for cid in required + extras:
+            for index, cid in enumerate(required + extras):
                 status = pool.status(cid)
-                if cid in extras and status in ("undeclared", "restricted"):
+                if index >= len(required) and status in ("undeclared", "restricted"):
                     continue
                 if status not in ("available", "unavailable"):
                     raise pool._denied(cid)

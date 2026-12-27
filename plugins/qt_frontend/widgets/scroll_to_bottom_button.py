@@ -58,6 +58,7 @@ _ICON_LIGHT_REL = "icons/light/scroll_to_bottom.svg"
 _ICON_DARK_QRC = ":/icons/scroll_to_bottom.svg"
 _ICON_LIGHT_QRC = ":/icons_light/scroll_to_bottom.svg"
 
+
 def _load_theme_icon(is_light: bool) -> QIcon:
     """按主题取「回到底部」图标。
 
@@ -165,6 +166,7 @@ class ScrollToBottomButton(QPushButton):
         self._fade_anim: Optional[QPropertyAnimation] = None
         self._fade_effect: Optional[QGraphicsOpacityEffect] = None
         self._fade_target = 0.0
+        self._position = 0
 
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -223,21 +225,33 @@ class ScrollToBottomButton(QPushButton):
     def paintEvent(self, a0):
         super().paintEvent(a0)
         progress = self._hover.progress
-        if progress <= 0 and not self.isDown():
+        if not self._position and progress <= 0 and not self.isDown():
             return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         tint = qcolor_from_token(Colors.TEXT_ACCENT)
-        tint.setAlpha(round(24 * progress) + (18 if self.isDown() else 0))
-        painter.setBrush(tint)
-        tint.setAlpha(round(108 * progress) + (36 if self.isDown() else 0))
-        painter.setPen(QPen(tint, 1))
-        painter.drawEllipse(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5))
+        if progress or self.isDown():
+            tint.setAlpha(round(24 * progress) + (18 if self.isDown() else 0))
+            painter.setBrush(tint)
+            tint.setAlpha(round(108 * progress) + (36 if self.isDown() else 0))
+            painter.setPen(QPen(tint, 1))
+            painter.drawEllipse(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5))
+        if self._position:
+            # 从正上方顺时针标出视口下沿，圆弧只跟随滚动，不追赶鼠标。
+            tint.setAlpha(round(168 + 72 * progress))
+            painter.setPen(QPen(tint, 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            arc = QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5)
+            painter.drawArc(arc, 90 * 16, -round(360 * 16 * self._position / 100))
         painter.end()
 
     # ── 定位 ──────────────────────────────────────────────────
     def eventFilter(self, a0, a1):
-        if not self.isHidden() and a1 is not None and a1.type() in (QEvent.Type.Resize, QEvent.Type.Move, QEvent.Type.Show):
+        if (
+            not self.isHidden()
+            and a1 is not None
+            and a1.type() in (QEvent.Type.Resize, QEvent.Type.Move, QEvent.Type.Show)
+        ):
             self._reposition()
         return False  # 不消费事件，宿主自身的 eventFilter 照常工作
 
@@ -293,7 +307,7 @@ class ScrollToBottomButton(QPushButton):
         self._sync_visibility()
 
     def _sync_visibility(self):
-        should_show = self._visible_pref and self._has_scrollable_content()
+        should_show = self._visible_pref and self._sync_position()
         target = 1.0 if should_show else 0.0
         if self._fade_target == target:
             return
@@ -339,12 +353,22 @@ class ScrollToBottomButton(QPushButton):
         if self._fade_target <= 0.0:
             self.hide()
 
-    def _has_scrollable_content(self) -> bool:
-        anchor = self._anchor
-        if anchor is None:
+    def _sync_position(self) -> bool:
+        """只在离底时采样，按百分比合并同一像素附近的绘制。"""
+        if self._anchor is None:
             return False
         try:
-            bar = anchor.verticalScrollBar()
-            return bar is not None and bar.maximum() > 0
+            bar = self._anchor.verticalScrollBar()
+            if bar is None:
+                return False
+            span = bar.maximum() - bar.minimum()
+            if span <= 0:
+                return False
+            page = max(0, bar.pageStep())
+            position = round(100 * (bar.value() - bar.minimum() + page) / (span + page))
         except RuntimeError:
             return False
+        if self._position != position:
+            self._position = position
+            self.update()
+        return True

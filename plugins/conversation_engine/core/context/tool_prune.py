@@ -84,18 +84,16 @@ def resolve_tool_result_max_len(llm_config: Optional[Dict] = None) -> int:
 
 def _is_line_indexed_result(content: str) -> bool:
     """识别行式条目结果（grep/list/glob）：首行带标记，后续按行输出条目。"""
-    # 优化点：原行为=split("\n") 全量构造 N 行列表、仅取前 4 行即丢弃，命中后
-    # _prune_line_indexed 对同一 content 再全量 split 一次，数 MB 工具结果会白分配
-    # 两份完整行列表；新行为=split("\n", 4) 最多切 4 刀，[:4] 只取前 4 段，第 5 段
-    # （剩余原文）明确丢弃，判定结果逐字符不变；根因=探测只需前 4 行却付全量切分开销。
-    for line in content.split("\n", 4)[:4]:
-        stripped = line.strip()
-        if not stripped:
-            continue
-        if stripped.startswith(_LINE_INDEXED_MARKERS):
+    # 逐行定位，避免 split(maxsplit=4) 为未参与判断的剩余原文分配副本。
+    start = 0
+    for _ in range(4):
+        end = content.find("\n", start)
+        line = content[start : end if end >= 0 else None].strip()
+        if line.startswith(_LINE_INDEXED_MARKERS) or "个文件:" in line:
             return True
-        if "个文件:" in stripped:
-            return True
+        if end < 0:
+            break
+        start = end + 1
     return False
 
 
@@ -104,8 +102,8 @@ def _prune_line_indexed(content: str, head_keep: int, tail_keep: int) -> Optiona
 
     返回截断结果；行数不足时返回 None 交给通用截断。
     """
-    lines = content.split("\n")
-    total = len(lines)
+    # 与 split("\n") 一样，末尾换行后的空字符串也占一行。
+    total = content.count("\n") + 1
     if total <= 6:
         return None
     avg_line_len = len(content) / max(1, total)
@@ -113,15 +111,19 @@ def _prune_line_indexed(content: str, head_keep: int, tail_keep: int) -> Optiona
     tail_lines = max(2, int(tail_keep / max(1.0, avg_line_len)))
     if head_lines + tail_lines >= total:
         return None
-    head = lines[:head_lines]
-    tail = lines[-tail_lines:]
+    # 只找保留部分的边界，省略的数万条匹配不必各自生成字符串。
+    left, right = -1, len(content)
+    for _ in range(head_lines):
+        left = content.index("\n", left + 1)
+    for _ in range(tail_lines):
+        right = content.rindex("\n", 0, right)
     dropped = total - head_lines - tail_lines
     marker = (
         f"\n...[结果共 {total} 行，已省略中间第 {head_lines + 1}-{total - tail_lines} 行"
         f"（{dropped} 个条目）。如需查看被省略内容，请重新调用工具并缩小范围"
         f"（更精确的 path/pattern/include）]...\n"
     )
-    return "\n".join(head) + marker + "\n".join(tail)
+    return content[:left] + marker + content[right + 1 :]
 
 
 def _prune_read_result(content: str, head_keep: int, tail_keep: int) -> Optional[str]:

@@ -23,7 +23,7 @@ from drifox_zero.plugin_deps import (
 
 
 def _plugin(name: str, version: str = "1.0.0", deps=None) -> SimpleNamespace:
-    manifest = {"name": name, "version": version}
+    manifest: dict[str, object] = {"name": name, "version": version}
     if deps is not None:
         manifest["dependencies"] = {"plugins": deps}
     return SimpleNamespace(name=name, manifest=manifest, version=version)
@@ -250,6 +250,39 @@ def test_evaluate_cycle_description_stays_inside_cycle():
     desc = reasons["a"].removeprefix("循环依赖: ")
     assert "a" in desc and "b" in desc
     assert "x" not in desc
+
+
+def test_blocked_reason_preserves_scan_and_manifest_order():
+    # left 已处理、right 尚未处理时，early 只能看到 left。late 可见两个前置，按声明顺序选。
+    plugins = {
+        "left": _plugin("left", deps={"bad": "*"}),
+        "early": _plugin("early", deps={"right": "*", "left": "*"}),
+        "right": _plugin("right", deps={"bad": "*"}),
+        "late": _plugin("late", deps={"right": "*", "left": "*"}),
+        "bad": _plugin("bad", deps={"missing": "*"}),
+    }
+    reasons = evaluate(plugins)
+    assert list(reasons) == ["bad", "left", "early", "right", "late"]
+    assert reasons["early"] == "前置 left 被拦截"
+    assert reasons["late"] == "前置 right 被拦截"
+
+
+def test_cycle_after_long_chain_and_between_cycles():
+    plugins = {f"p{i}": _plugin(f"p{i}", deps={f"p{i + 1}": "*"}) for i in range(1500)}
+    plugins.update(
+        {
+            "p1500": _plugin("p1500", deps={"p1499": "*"}),
+            "bridge": _plugin("bridge", deps={"p1500": "*"}),
+            "x": _plugin("x", deps={"y": "*", "bridge": "*"}),
+            "y": _plugin("y", deps={"x": "*"}),
+            "independent": _plugin("independent"),
+        }
+    )
+    reasons = evaluate(plugins)
+    assert {name for name, why in reasons.items() if why.startswith("循环依赖")} == {"x", "y", "p1499", "p1500"}
+    assert reasons["bridge"] == "前置 p1500 被拦截"
+    assert reasons["p0"] == "前置 p1 被拦截"
+    assert "independent" not in reasons
 
 
 # ── 拓扑序 ────────────────────────────────────────────

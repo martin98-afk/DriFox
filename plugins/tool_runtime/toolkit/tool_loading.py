@@ -29,6 +29,8 @@ def pinned_names(settings) -> set[str]:
 
 
 def can_defer(names: Iterable[str]) -> bool:
+    if isinstance(names, list):
+        return all(name in names for name in _DISCOVERY)
     return _DISCOVERY.issubset(names)
 
 
@@ -63,13 +65,20 @@ def project_tools(
     if not getattr(getattr(settings, "ai_capability_management", None), "value", False):
         schemas = [s for s in schemas if s["function"]["name"] != "manage_capabilities"]
     names = [s["function"]["name"] for s in schemas]
-    discoverable = can_defer(names)
-    direct = _DIRECT | pinned_names(settings) if discoverable and settings.tool_loading.value == "auto" else set(names)
-    # team_task 仅对已入队会话可见；保留整组已授权协作入口，不向普通对话注入成员配置。
-    if "team_task" in names:
-        direct = direct | _TEAM
-    if direct_names is not None and discoverable:
+    if not can_defer(names):
+        return list(schemas)
+    if direct_names is not None:
         direct = direct_names
+    elif settings.tool_loading.value == "auto":
+        direct = _DIRECT | pinned_names(settings)
+        # team_task 仅对已入队会话可见；保留整组已授权协作入口。
+        if "team_task" in names:
+            direct |= _TEAM
+    elif not servers or (not summarize and "mcp_manage" not in names):
+        # 全量模式没有延后项，也没有待连接服务提示，无需再逐项分类。
+        return list(schemas)
+    else:
+        direct = set(names)
     kept, catalog, connected = [], [], set()
     local = []
     for name, schema in zip(names, schemas):
@@ -80,7 +89,9 @@ def project_tools(
         elif summarize:
             local.append(schema["function"])
         else:
-            brief = (schema["function"].get("description") or "").strip().partition("\n")[0][:24].strip()
+            description = schema["function"].get("description") or ""
+            # 只取首行的前 24 字，避免 partition 复制整段多行插件说明。
+            brief = description.lstrip()[:24].partition("\n")[0].strip()
             catalog.append(f"{name}（{brief}）" if brief else name)
 
     def describe(label, items, budget=240):
@@ -95,14 +106,14 @@ def project_tools(
         return label + "、".join(shown) + tail
 
     hints = []
-    if summarize and discoverable and (local or connected or servers):
+    if summarize and (local or connected or servers):
         if line := overview(local, connected, servers):
             hints.append(line)
     if catalog:
         hints.append(describe("按需工具（先搜索再用 tool_execute 调用）：", catalog, 480))
     if connected and not summarize:
         hints.append(describe("已连接的 MCP（按服务名和动作搜索）：", connected))
-    if servers and not summarize and discoverable and "mcp_manage" in names:
+    if servers and not summarize and "mcp_manage" in names:
         hints.append(describe("按需 MCP（用 mcp_manage 的 enable 连接，用完 disable）：", servers))
     if not hints:
         return kept
@@ -150,9 +161,10 @@ def _fit_tools(tools: list[dict], pins: set[str], model: str, budget: int) -> li
     search = by_name["tool_search"]
     fn = search["function"]
     description = fn.get("description") or ""
+    original_lines = description.splitlines()
     lines = [
         line
-        for line in description.splitlines()
+        for line in original_lines
         if not line.startswith(
             (
                 OVERVIEW_PREFIX,
@@ -164,27 +176,32 @@ def _fit_tools(tools: list[dict], pins: set[str], model: str, budget: int) -> li
             )
         )
     ]
-    if len(lines) < len(description.splitlines()):
+    if len(lines) < len(original_lines):
         by_name["tool_search"] = {**search, "function": {**fn, "description": "\n".join(lines)}}
     required = [s for name, s in by_name.items() if name in keep]
     # 给延后加载的提示留空间。若必要项已超预算，交由请求层做最终检查。
     remaining = budget - base_tokens.count_tools_tokens(required, model) - 100
     priority = ("grep", "bash", "edit", "skill", "mcp_manage", "manage_capabilities", "question")
-    for name in dict.fromkeys((*priority, *by_name)):
-        if name in keep or name not in by_name:
-            continue
-        cost = base_tokens.count_tools_tokens([by_name[name]], model)
-        if cost <= remaining:
-            keep.add(name)
-            remaining -= cost
-    deferred = [name for name in by_name if name not in keep]
+    # 工具的 token 数非负。必选项已耗尽空间时，不再逐个计算可选工具的开销。
+    if remaining >= 0:
+        for name in dict.fromkeys((*priority, *by_name)):
+            if name in keep or name not in by_name:
+                continue
+            cost = base_tokens.count_tools_tokens([by_name[name]], model)
+            if cost <= remaining:
+                keep.add(name)
+                remaining -= cost
     shown = []
-    for name in deferred:
-        if sum(map(len, shown)) + len(shown) + len(name) > 220:
+    available = 220
+    for name in by_name:
+        if name in keep:
+            continue
+        if len(name) > available:
             break
         shown.append(name)
+        available -= len(name) + 1
     hint = "窗口较小，以下工具也请按需搜索：" + "、".join(shown) if shown else ""
-    preview = next((s for s in description.splitlines() if s.startswith(OVERVIEW_PREFIX)), "")
+    preview = next((s for s in original_lines if s.startswith(OVERVIEW_PREFIX)), "")
     selected = [s for name, s in by_name.items() if name in keep]
     # 按实测剩余空间恢复概览，放不下时只保留延后项提示，绝不截断参数定义。
     base = by_name["tool_search"]

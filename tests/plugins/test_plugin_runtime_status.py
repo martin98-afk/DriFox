@@ -449,3 +449,32 @@ def test_source_switch_does_not_inherit_previous_receipt(plugin_reload_host, mon
     assert pm.rescan_plugin(NAME)
     assert pm.get_plugin(NAME).path == root
     assert pm.runtime_snapshot(NAME)["state"] == "discovered"
+
+
+def test_batch_runtime_snapshots_are_current_and_read_settings_once(tmp_path, monkeypatch):
+    from plugins.extension_host.managers.plugin_manager import PluginInfo, PluginManager
+
+    pm = PluginManager.__new__(PluginManager)
+    pm._plugins = {
+        name: PluginInfo(name, {"components": {"ui": True, "tools": True}}, tmp_path / name)
+        for name in ("active", "disabled", "hidden", "blocked")
+    }
+    plugins = pm.list_plugins()
+    plugins[0].runtime.observe("ui")
+    plugins[2].disabled_by_user = True
+    plugins[3].plugin_deps_reason = "依赖不可用"
+    enabled = {"active", "hidden", "blocked"}
+    disabled = {"active:tools"}
+    reads = []
+    monkeypatch.setattr(pm, "_get_enabled_set", lambda: reads.append("enabled") or enabled.copy())
+    monkeypatch.setattr(pm, "disabled_keys", lambda: reads.append("disabled") or frozenset(disabled))
+
+    for _ in range(2):
+        reads.clear()
+        group = pm.runtime_snapshots(plugins)
+        assert reads == ["enabled", "disabled"]
+        assert group == {p.name: pm.runtime_snapshot(p.name) for p in plugins}
+        assert not group["hidden"]["enabled"] and group["blocked"]["state"] == "blocked"
+        group["active"]["components"].clear()
+        enabled.add("disabled")
+        disabled.clear()

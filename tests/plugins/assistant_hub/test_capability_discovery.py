@@ -341,4 +341,62 @@ def test_discovery_reserves_room_for_all_steps_and_rejects_broken_parameters():
     assert len(text) <= 2400 and text.endswith("下一页 page=2")
     assert text.count("[工具]") == 8 and "NaN" not in text
     encoded = [line.removeprefix("参数定义 ") for line in text.splitlines() if line.startswith("参数定义 ")]
-    assert encoded and all(json.loads(value) == params for value in encoded)
+    expected = matches[-1][2]["function"]["parameters"]
+    assert encoded and all(json.loads(value) == expected for value in encoded)
+
+
+def test_catalog_weights_do_not_leak_between_similar_tools(monkeypatch):
+    from plugins.tool_runtime.toolkit.capability_index import CapabilityIndex, _tokens
+
+    monkeypatch.delenv("DRIFOX_CAPABILITY_ENCODER", raising=False)
+    assert list(_tokens("getID2Code_v3 THE test-Repo / doIt")) == ["get", "id2", "code", "v3", "test", "repo", "do"]
+    assert list(_tokens("Ｆｉｌｅ_查询工单")) == ["file", "查询", "询工", "工单"]
+    description = "file file file file"
+    rows = [
+        ("tool", "fileFile", ("file_file", "file_file"), "file", description),
+        ("tool", "other", (), "file", description),
+        ("tool", "next", ("file",) * 70, "group", description),
+        ("tool", "last", (), "group", "file"),
+    ]
+    index = CapabilityIndex(rows)
+    # 描述最多计两次。组名逐词、每个别名和名称各自去重，低八位在 255 饱和。
+    assert list(index.postings["file"]) == [18, 256 + 3, 512 + 255, 768 + 1]
+    assert list(index.postings["=file_file"]) == [1]
+    assert list(index.lengths) == [5, 5, 7, 4]
+    assert index.total == sum(index.lengths)
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_direct_scoring_preserves_scores_and_order(monkeypatch, strict):
+    from plugins.tool_runtime.toolkit.capability_index import CapabilityIndex
+
+    monkeypatch.delenv("DRIFOX_CAPABILITY_ENCODER", raising=False)
+    rows = [("tool", f"desk_{i}", (), "alpha", "gamma beta" if i % 2 else "gamma") for i in range(600)]
+    local = CapabilityIndex(rows)
+    remote = CapabilityIndex([("mcp", "remote", (), "", "alpha")])
+
+    def ranked():
+        scores = {}
+        order = local.rank("alpha gamma beta", remote, relevance=scores, strict=strict, use_dense=False)
+        return order, list(scores.items())
+
+    assert local._unique_names
+    fast = ranked()
+    assert len(fast[0]) == (300 if strict else 601)
+    monkeypatch.setattr(local, "_unique_names", False)
+    assert ranked() == fast
+
+
+def test_repeated_keys_use_best_score_within_each_concept(monkeypatch):
+    from plugins.tool_runtime.toolkit.capability_index import CapabilityIndex
+
+    monkeypatch.delenv("DRIFOX_CAPABILITY_ENCODER", raising=False)
+    row = ("tool", "desk", (), "", "alpha beta")
+    peer = ("tool", "peer", (), "", "alpha beta")
+    same = CapabilityIndex([row, row, peer])
+    assert not same._unique_names
+    for local, other in ((same, CapabilityIndex([])), (CapabilityIndex([row]), CapabilityIndex([row, peer]))):
+        scores = {}
+        order = local.rank("alpha beta", other, relevance=scores, use_dense=False)
+        assert order == [("tool", "desk"), ("tool", "peer")]
+        assert scores[order[0]] == scores[order[1]]

@@ -205,3 +205,23 @@ def test_picker_scroll_keeps_row_creation_close_to_distance(page):
     })()""")
     # 允许非整数行高产生一行舍入差，不把两次滚动的建行工作挤到同一帧。
     assert 0 < burst <= 5
+
+
+def test_repeated_filter_and_fold_keep_matches_and_keyboard_hint(page):
+    _, js = page
+    assert js("""(() => {
+        input.value = 'model-16';
+        input.oninput();
+        const matches = groups.map(g => g.matches);
+        const first = active.node;
+        const hint = first.querySelector('.info');
+        const noMotion = getComputedStyle(hint).animationName === 'none';
+        const height = first.offsetHeight;
+        point(visible[1]);
+        const stable = first.offsetHeight === height && !first.classList.contains('pointed');
+        fold(groups[1]);
+        if (visible.length !== 20 || active) return false;
+        input.oninput();
+        return noMotion && stable && groups.every((g, i) => g.matches === matches[i])
+            && active.node === first && visible.length === 30 && list.querySelectorAll('.pointed').length === 1;
+    })()""")

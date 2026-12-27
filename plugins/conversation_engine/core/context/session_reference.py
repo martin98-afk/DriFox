@@ -13,6 +13,7 @@ metadata pending 机制）加载并注入上下文。
 """
 
 import json
+import re
 from typing import Any, Dict, List
 
 from loguru import logger
@@ -21,35 +22,63 @@ from loguru import logger
 _MAX_ENTRY_CHARS = 1600
 _MAX_SESSION_CHARS = 8000
 _MAX_ROUNDS = 40
+_NONSPACE = re.compile(r"\S")
 
 
-def _content_to_text(content: Any) -> str:
-    """把消息 content（str 或多段 list）归一为纯文本
-
-    多段 list 只保留 type=="text" 的段，思考/工具段一律丢弃。
-    """
+def _content_to_text(content: Any, *, limit: int | None = None) -> str:
+    """排除推理和工具段。按需生成摘录时，计入段间换行，不计首尾空白。"""
     if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts: List[str] = []
-        for seg in content:
-            if not isinstance(seg, dict):
-                if isinstance(seg, str):
-                    parts.append(seg)
-                continue
-            # 思考/推理/工具相关段一律剔除
+        if limit is None:
+            return content
+        text = content.strip()
+        return text[:limit] + " …" if len(text) > limit else text
+    if not isinstance(content, list):
+        return ""
+    parts: List[str] = []
+    length = 0
+    for seg in content:
+        if isinstance(seg, dict):
             if str(seg.get("type", "text")).lower() not in ("text", ""):
                 continue
             txt = seg.get("text", "")
-            if isinstance(txt, str) and txt.strip():
-                parts.append(txt)
-        return "\n".join(parts)
-    return ""
+            if not isinstance(txt, str) or not txt or txt.isspace():
+                continue
+        elif isinstance(seg, str):
+            txt = seg
+        else:
+            continue
+        if limit is not None:
+            if not parts:
+                txt = txt.lstrip()
+                if not txt:
+                    continue
+            else:
+                length += 1
+            # 只在上限之外确有非空白字符时添加省略号，保留截断位置处的空白。
+            room = max(0, limit - length)
+            if len(txt) > room and _NONSPACE.search(txt, room):
+                if length <= limit:
+                    parts.append(txt[:room])
+                return "\n".join(parts) + " …"
+            if length > limit:
+                continue
+            txt = txt[:room]
+            length += len(txt)
+        parts.append(txt)
+    text = "\n".join(parts)
+    return text if limit is None else text.rstrip()
 
 
 def _clip_text(text: str, limit: int) -> str:
     """压成单行并截断到 limit 字符"""
-    flat = " ".join(str(text).split())
+    text = str(text)
+    # 前缀压平后已确定超长时，后缀不可能改变前 limit 个字符。
+    end = 2 * (limit + 1)
+    if len(text) > end:
+        prefix = " ".join(text[:end].split())
+        if len(prefix) > limit:
+            return prefix[:limit] + " …"
+    flat = " ".join(text.split())
     if len(flat) > limit:
         return flat[:limit] + " …"
     return flat
@@ -69,10 +98,10 @@ def _tool_args_hint(raw: Any) -> str:
     if isinstance(args, dict):
         for key in _TOOL_ARG_HINT_KEYS:
             val = args.get(key)
-            if isinstance(val, str) and val.strip():
+            if isinstance(val, str) and val and not val.isspace():
                 return _clip_text(val, 60)
         return ""
-    if isinstance(raw, str) and raw.strip():
+    if isinstance(raw, str) and raw and not raw.isspace():
         return _clip_text(raw, 60)
     return ""
 
@@ -124,14 +153,12 @@ def condense_history_session(session: Dict[str, Any]) -> str:
             continue
         speaker = "用户" if role == "user" else "助手"
 
-        text = _content_to_text(msg.get("content")).strip()
+        text = _content_to_text(msg.get("content"), limit=_MAX_ENTRY_CHARS)
         if text:
             if rounds >= _MAX_ROUNDS:
                 lines.append("…（后续轮次已省略）")
                 break
             rounds += 1
-            if len(text) > _MAX_ENTRY_CHARS:
-                text = text[:_MAX_ENTRY_CHARS] + " …"
             lines.append(f"{speaker}: {text}")
             total += len(text)
             if total >= _MAX_SESSION_CHARS:

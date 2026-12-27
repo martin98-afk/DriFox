@@ -35,6 +35,9 @@ def instance_plan(changes):
     defaults = {}
     changed = {change.name for change in changes if change.name != "__init__"}
     constructors = [change for change in changes if change.name == "__init__"]
+    # 没有构造函数改动就没有需要补齐的字段，无须遍历每个方法的整棵语法树。
+    if not constructors:
+        return defaults, changed, {}
     previous, writes = Counter(), Counter()
     for change in constructors:
         if isinstance(change.before, ast.FunctionDef):
@@ -43,10 +46,17 @@ def instance_plan(changes):
             writes.update(_writes(change.after))
     required = {}
     reads = set()
-    for change in changes:
-        if change.name != "__init__" and isinstance(change.after, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            reads.update(n.attr for n in ast.walk(change.after) if isinstance(n, ast.Attribute)
-                         and isinstance(n.ctx, ast.Load) and isinstance(n.value, ast.Name) and n.value.id == "self")
+    if writes.keys() - previous.keys():
+        for change in changes:
+            if change.name != "__init__" and isinstance(change.after, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                reads.update(
+                    n.attr
+                    for n in ast.walk(change.after)
+                    if isinstance(n, ast.Attribute)
+                    and isinstance(n.ctx, ast.Load)
+                    and isinstance(n.value, ast.Name)
+                    and n.value.id == "self"
+                )
     for change in constructors:
         if not all(isinstance(n, ast.FunctionDef) for n in (change.before, change.after)):
             changed.add("__init__")
@@ -55,7 +65,9 @@ def instance_plan(changes):
         may_exit = False
         for stmt in change.after.body:
             rest.append(stmt)
-            may_exit = may_exit or any(isinstance(expr, ast.Return) for expr in ast.walk(stmt))
+            # 赋值和表达式语句不能包含 return。分支、嵌套定义等仍按原规则保守检查。
+            if not may_exit and not isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.Expr)):
+                may_exit = any(isinstance(expr, ast.Return) for expr in ast.walk(stmt))
             if may_exit:
                 continue
             if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:

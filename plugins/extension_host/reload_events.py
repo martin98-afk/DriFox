@@ -35,13 +35,23 @@ def partition(changes, prefixes):
     groups = {}
     shared = {}
     unknown = []
+    # 同批、同目录的普通文件共用投递列表。路径本身是插件根时仍优先匹配该插件。
+    destinations = {}
     for kind, path in changes:
         absolute = normalize_path(path)
         root = absolute
-        while root and root not in index:
-            root = root.rpartition("/")[0]
+        folder = ""
+        if absolute not in index:
+            folder = absolute.rpartition("/")[0]
+            if (events := destinations.get(folder)) is not None:
+                events.append((kind, path))
+                continue
+            root = folder
+            while root and root not in index:
+                root = root.rpartition("/")[0]
         if not root:
             unknown.append((kind, path))
+            destinations[folder] = unknown
             continue
         relative = absolute[len(root) + 1 :]
         head, _, rest = relative.partition("/")
@@ -53,7 +63,11 @@ def partition(changes, prefixes):
         name = index[root]
         group = groups.setdefault(name, {})
         if component is not None:
-            group.setdefault(component, []).append((kind, path))
+            events = group.setdefault(component, [])
+            events.append((kind, path))
+            # 根文件、清单和共享源码依赖具体文件名，不能共用目录路由。
+            if rest and head in KNOWN_COMPONENTS and component != "__manifest__":
+                destinations[folder] = events
         elif relative.endswith(".py"):
             # 仅已发现插件自己的共享源码能补充路由。普通组件、清单和控制事件优先。
             if name not in shared:

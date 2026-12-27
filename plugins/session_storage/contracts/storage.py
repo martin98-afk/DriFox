@@ -37,6 +37,13 @@ class SessionFullReadCapability(Protocol):
 
 
 @runtime_checkable
+class SessionUsageReadCapability(Protocol):
+    """用量核对只需要角色、时间、模型和 token_usage。读取失败不可返回空列表。"""
+
+    def get_usage_messages(self, session_id: str) -> list[dict] | None: ...
+
+
+@runtime_checkable
 class SessionWindowCapability(Protocol):
     """按绝对下标或消息标识读取历史窗口。"""
 

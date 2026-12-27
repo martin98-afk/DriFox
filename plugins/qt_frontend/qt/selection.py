@@ -5,10 +5,22 @@ from weakref import ref
 
 from PyQt5.QtCore import QPointF, QRectF, Qt, QVariantAnimation
 from PyQt5.QtGui import QPainter, QPalette, QPen, QPolygonF
-from PyQt5.QtWidgets import QCheckBox, QRadioButton, QStyle, QStyleOptionButton
+from PyQt5.QtWidgets import QAbstractButton, QCheckBox, QRadioButton, QStyle, QStyleOptionButton
 
 from ..utils.design_tokens import Animations, Colors, qcolor_from_token, readable_text_on
-from ..utils.motion import retarget
+from ..utils.motion import HoverMotion, retarget
+
+
+class IndicatorHover(HoverMotion):
+    """鼠标经过时才创建。只刷新勾选框、单选圆点或开关轨道，不重绘整行文字。"""
+
+    def _apply(self, value):
+        self.progress = value
+        button = self.parent()
+        if isinstance(button, (CheckBox, RadioButton)):
+            button.update(button._selection._indicator_rect(button))
+        elif isinstance(button, QAbstractButton):
+            button.update(0, 0, 44, button.height())
 
 
 class _Selection:
@@ -16,6 +28,7 @@ class _Selection:
         self._button = ref(button)
         button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.animation = None
+        self.hover = None
         self.progress = self.target = float(button.isChecked())
         button.toggled.connect(self._select)
         if isinstance(button, QRadioButton):
@@ -26,6 +39,11 @@ class _Selection:
             self._indicator = QStyle.SubElement.SE_CheckBoxIndicator
             self._contents = QStyle.SubElement.SE_CheckBoxContents
             self._label = QStyle.ControlElement.CE_CheckBoxLabel
+
+    def start_hover(self, button):
+        if self.hover is None and button.isEnabled():
+            self.hover = IndicatorHover(button)
+            self.hover.set_hovered(True)
 
     def _select(self, checked):
         button = self._button()
@@ -42,7 +60,7 @@ class _Selection:
             self.animation,
             self.progress,
             target,
-            duration=Animations.HOVER_MS,
+            duration=round(Animations.HOVER_MS * abs(target - self.progress)),
             curve=Animations.EASE_HOVER,
             epsilon=1 / 255,
         ):
@@ -85,7 +103,8 @@ class _Selection:
             painter.setOpacity(0.45)
         progress = self.progress
         accent = qcolor_from_token(Colors.TEXT_ACCENT)
-        edge = accent if button.underMouse() or button.hasFocus() else qcolor_from_token(Colors.TEXT_MUTED)
+        hover = self.hover.progress if self.hover is not None else 0.0
+        edge = accent if button.hasFocus() else qcolor_from_token(Colors.TEXT_MUTED)
         radio = isinstance(button, QRadioButton)
         size = min(rect.width(), rect.height())
         painter.translate(QRectF(rect).center())
@@ -97,9 +116,20 @@ class _Selection:
             painter.scale(0.78, 0.78)
         if button.isDown():
             painter.scale(0.9, 0.9)
+        elif hover and button.isEnabled():
+            painter.scale(1 + 0.04 * hover, 1 + 0.04 * hover)
         box = QRectF(-7, -7, 14, 14)
         painter.setPen(QPen(edge, 1.25))
         painter.drawRoundedRect(box, radius, radius)
+        if hover and progress < 1 and button.isEnabled():
+            painter.save()
+            painter.setOpacity(hover * (1 - progress))
+            painter.setPen(QPen(accent, 1.25))
+            tint = qcolor_from_token(Colors.TEXT_ACCENT)
+            tint.setAlpha(24)
+            painter.setBrush(tint)
+            painter.drawRoundedRect(box, radius, radius)
+            painter.restore()
         if progress:
             painter.setOpacity(painter.opacity() * progress)
             painter.setBrush(accent)
@@ -125,6 +155,10 @@ class RadioButton(QRadioButton):
         super().__init__(*args, **kwargs)
         self._selection = _Selection(self)
 
+    def enterEvent(self, a0):
+        self._selection.start_hover(self)
+        super().enterEvent(a0)
+
     def hideEvent(self, a0):
         self._selection.settle(self.isChecked())
         super().hideEvent(a0)
@@ -137,6 +171,10 @@ class CheckBox(QCheckBox):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._selection = _Selection(self)
+
+    def enterEvent(self, a0):
+        self._selection.start_hover(self)
+        super().enterEvent(a0)
 
     def hideEvent(self, a0):
         self._selection.settle(self.isChecked())

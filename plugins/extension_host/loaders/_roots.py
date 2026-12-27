@@ -94,7 +94,7 @@ def _ordered_plugin_dirs(plugin_root: Path) -> List[Path]:
     PluginManager 未初始化 / 查询失败 → 退回字典序（loader 可独立运行）。
     """
     try:
-        entries = sorted(plugin_root.iterdir())
+        entries = list(plugin_root.iterdir())
     except OSError:
         return []
     try:
@@ -102,15 +102,15 @@ def _ordered_plugin_dirs(plugin_root: Path) -> List[Path]:
 
         pm = PluginManager.get_instance()
         if not pm.is_initialized():
-            return entries
+            return sorted(entries)
         rank = {p.name: i for i, p in enumerate(pm.iter_load_order())}
     except Exception as e:
         # 拓扑序不可用时静默退回字典序会让加载顺序无痕改变，留一条 debug 便于定位
         logger.debug(f"[Loaders] 拓扑序不可用，退回字典序: {e}")
-        return entries
+        return sorted(entries)
     if not rank:
-        return entries
-    # 未在 PluginManager 登记的目录（独立 loader 场景）排在后面，保持字典序
+        return sorted(entries)
+    # 有拓扑序时按排名和原文件名一次排好，避免先对全部 Path 做一遍无效排序。
     return sorted(entries, key=lambda d: (rank.get(d.name, len(rank)), d.name))
 
 

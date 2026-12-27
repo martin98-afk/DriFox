@@ -173,3 +173,21 @@ class TestPreciseUnloadReload:
         assert reg.get("Alpha2") is not None, "新服务商应注册"
         assert reg.get("Beta") is not None, "他插件服务商应保留"
         assert reg.get("Beta").source == f"plugin:{_TEST_PLUGIN}", "Beta source 应不变"
+
+
+def test_unchanged_scan_enumerates_each_root_once(tmp_path, monkeypatch):
+    from plugins.conversation_engine.loaders import provider_loader
+
+    _make_provider(tmp_path, "Alpha")
+    watcher = _make_watcher(tmp_path, ProviderRegistry())
+    watcher.scan_now()
+    scans = []
+    original = provider_loader._iter_provider_modules
+
+    def counted(root):
+        scans.append(root)
+        yield from original(root)
+
+    monkeypatch.setattr(provider_loader, "_iter_provider_modules", counted)
+    assert not watcher._align_needed()
+    assert scans == [tmp_path]

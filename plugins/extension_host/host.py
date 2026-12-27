@@ -1125,12 +1125,22 @@ class PluginHostService:
         pm = PluginManager.get_instance()
         roots = {self._normalize_watch_path(root): kind for kind, root in pm._discovery_roots()}
         candidates = set()
+        # 同批解压的文件常共用父目录。只记录不是发现根的目录，命中后其祖先已经查过。
+        # 发现根本身不能跳过，否则同批的其他一级子目录会漏掉；下一批仍重新识别。
+        visited = set()
         for _, change_path in changes:
-            path = Path(change_path)
-            for parent in (path, *path.parents):
-                if self._normalize_watch_path(parent.parent) in roots:
+            parent = Path(change_path)
+            while True:
+                base = parent.parent
+                if base in visited:
+                    break
+                if self._normalize_watch_path(base) in roots:
                     candidates.add(parent)
                     break
+                if base == parent:
+                    break
+                visited.add(base)
+                parent = base
         names = set()
         for parent in candidates:
             manifest = pm._manifest_file_for(parent)

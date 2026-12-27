@@ -31,6 +31,34 @@ if TYPE_CHECKING:
 _AUTO_COMPACT_COOLDOWN = 30.0
 
 
+def _copy_message_data(value: Any, memo: dict[int, Any]) -> Any:
+    """在主线程隔离待写入的消息，常见的 JSON 字段无需逐项走通用深拷贝分派。
+
+    只处理精确的内置类型。插件对象及容器子类仍走 deepcopy，共用同一张
+    memo 表，使跨消息共享的可变对象、回指和自定义复制逻辑保持原语义。
+    """
+    kind = type(value)
+    if kind is str or kind is int or kind is float or kind is bool or value is None:
+        return value
+    if kind is not dict and kind is not list:
+        return copy.deepcopy(value, memo)
+    key = id(value)
+    if key in memo:
+        return memo[key]
+    if kind is list:
+        items: list[Any] = []
+        memo[key] = items
+        for item in value:
+            items.append(_copy_message_data(item, memo))
+        return items
+    result: dict[Any, Any] = {}
+    memo[key] = result
+    for name, item in value.items():
+        field = item if type(item) is str else _copy_message_data(item, memo)
+        result[name if type(name) is str else copy.deepcopy(name, memo)] = field
+    return result
+
+
 def get_session_storage():
     from ...dependencies import active_storage
 
@@ -2186,7 +2214,7 @@ class ChatBackend:
         # 摘要整份消息历史，不能在回调中同步执行。后台队列按会话合并待写快照，
         # 避免慢盘时积累过时的中间版本。非消息日志存储保留原调度语义。
         if asynchronous and getattr(hm, "writes_message_log", False) is True:
-            snapshot["messages"] = copy.deepcopy(messages)
+            snapshot["messages"] = _copy_message_data(messages, {})
             snapshot["compaction_state"] = copy.deepcopy(snapshot["compaction_state"])
             snapshot["compaction_cache"] = copy.deepcopy(snapshot["compaction_cache"])
             snapshot["metadata"] = copy.deepcopy(metadata)

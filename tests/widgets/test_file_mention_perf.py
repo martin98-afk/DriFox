@@ -387,13 +387,14 @@ class TestBrowseMode:
         h_before = card.height()
         assert h_before == card._card_height(len(card._item_widgets))
 
-        # 模拟缓存过期：闭环 show_card 走异步重扫分支
-        card._root_dir = "/tmp"
+        # 与 set_root_dir 保存的格式一致，Windows 上也要测同根 TTL 重扫，避免误测换根。
+        card._root_dir = os.path.normpath("/tmp")
         card._cache_at = 1.0
         card._cache_dirty = False
         card._async_pending = False
         card.show_card("/tmp", "src/")
         assert card._async_pending is True
+        assert card._file_cache and card._indicator.isHidden()
         assert card.height() == h_before, "已有可见内容时 TTL 重扫不得重置占位高度"
 
         # 扫描完成：path 未变（快速路径）也必须把高度同步回行数

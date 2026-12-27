@@ -71,7 +71,8 @@ def _avatar_font(size: int) -> QFont:
     随控件逻辑尺寸改变 size，自然命中新键。
     """
     if sys.platform == "win32":
-        f = QFont()
+        # Qt 5 的 setFamilies 不会改写 family()，首选字体与回退链需要保持一致。
+        f = QFont("Segoe UI")
         f.setFamilies(["Segoe UI", "Microsoft YaHei UI", "Helvetica", "Arial"])
     else:
         f = QFont(system_font_family())

@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import re
 import threading
+from collections import Counter
 from typing import Optional
 
 import orjson as json
@@ -336,15 +337,17 @@ class AttachmentInputMixin:
         """
         if not self._attachments:
             return
-        removed_any = False
-        for name in names:
-            # 只删一个匹配项：两个同名文件删掉其中一个的引用，不应连带删掉另一个
-            for path in self._attachments:
-                if os.path.basename(path) == name:
-                    self._attachments.remove(path)
-                    removed_any = True
-                    break
-        if removed_any:
+        # 同名仅按删除次数从前往后扣除；大批量撤销也只扫描一次附件列表。
+        pending = Counter(names)
+        kept = []
+        for path in self._attachments:
+            name = os.path.basename(path)
+            if pending[name]:
+                pending[name] -= 1
+            else:
+                kept.append(path)
+        if len(kept) != len(self._attachments):
+            self._attachments[:] = kept
             self._sync_input_draft_attachments()
             self._rebuild_attachment_chips()
 

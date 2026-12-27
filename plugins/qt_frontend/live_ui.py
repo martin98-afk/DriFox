@@ -290,7 +290,7 @@ def _refresh_styles(widget, bindings, undo):
             target.setStyleSheet(style)
 
 
-def _refresh_modules(widget, affected, undo):
+def _refresh_modules(widget, affected, undo, layout_plans=None):
     """按每个窗口实际装配的模块实例刷新，覆盖模块保持自己的实现。"""
     for module in tuple(vars(widget).get("_mounted_ui_modules", {}).values()):
         changes = affected.get(type(module), ())
@@ -305,7 +305,7 @@ def _refresh_modules(widget, affected, undo):
             if change.name == "build":
                 from .widgets.live_layout import sync_layout
 
-                sync_layout(widget, change, "host", undo)
+                sync_layout(widget, change, "host", undo, layout_plans)
                 for delta in _delta(change, "host"):
                     _apply(widget, *delta, undo)
         refresh_live = getattr(module, "refresh_live", None)
@@ -367,6 +367,8 @@ def refresh(changes, undo):
         if sip.isdeleted(widget) or vars(widget).get("_live_retired"):
             continue
         by_type[type(widget)].append(widget)
+    # 仅在本轮复用源码分析。控件、信号、定时器及回滚动作始终按实例创建。
+    layout_plans, timer_plans = {}, {}
     plans = []
     for cls, instances in by_type.items():
         relevant = [item for base in cls.__mro__ for item in affected.get(base, ())]
@@ -381,7 +383,7 @@ def refresh(changes, undo):
         for instances in by_type.values():
             for widget in instances:
                 if not sip.isdeleted(widget):
-                    _refresh_modules(widget, affected, undo)
+                    _refresh_modules(widget, affected, undo, layout_plans)
     for cls, instances, relevant, changed, required in plans:
         styles = tuple(
             binding for base in cls.__mro__ if base in affected for binding in vars(base).get("live_ui_styles", ())
@@ -397,18 +399,19 @@ def refresh(changes, undo):
             methods = {"refresh_live"}
         if global_style and hasattr(cls, "refresh_theme"):
             methods.add("refresh_theme")
+        method_names = sorted(methods)
         for widget in instances:
             if sip.isdeleted(widget):
                 continue
-            if relevant and migrate(widget, relevant, changed, undo):
+            if relevant and migrate(widget, relevant, changed, undo, timer_plans):
                 continue
             for item in relevant:
                 if item.name in _BUILDERS:
                     from .widgets.live_layout import sync_layout
 
-                    sync_layout(widget, item, "self", undo)
+                    sync_layout(widget, item, "self", undo, layout_plans)
             captured = False
-            for name in sorted(methods):
+            for name in method_names:
                 fn = getattr(widget, name, None)
                 if not callable(fn) or inspect.iscoroutinefunction(fn):
                     continue

@@ -17050,13 +17050,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 widget.deleteLater()
                 continue
             if isinstance(widget, MessageCard) and self._is_widget_alive(widget):
-                # 调用卡片自己的 cleanup 方法
                 widget.cleanup()
-            # 解除父引用：takeAt 仅摘除布局项，widget 仍挂在父控件树下，
-            # QWebEngineView 的 renderer 进程不会自然退出；setParent(None)
-            # 结束父引用后 deleteLater 才能释放 renderer
-            # 🛡️ 必须先 hide() 再 setParent(None)：可见卡片（含 QWebEngineView
-            # 原生 HWND）直接脱离父窗口树会变独立顶层窗口 → 白窗一闪。
+                if type(widget) is MessageCard:
+                    # _take_chat_widgets 已隐藏并摘布局，cleanup 已归还或关闭视图。
+                    # 让 Qt 在原父对象下销毁，避免把整棵控件树临时改成顶层窗口。
+                    widget.deleteLater()
+                    continue
+            # 其他控件可能持有自己的原生视图，保留先隐藏再脱离的顺序。
             try:
                 widget.hide()
                 if widget.parent() is not None:

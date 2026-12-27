@@ -11,6 +11,7 @@ HookManager - Hooks 机制核心管理类 (增强版)
 - Skill 与 Hook 深度集成
 """
 
+import hashlib
 import json
 import os
 import re
@@ -66,6 +67,8 @@ def _get_parallel_executor() -> ThreadPoolExecutor:
 # tools 快照存 {name: signature_hash}：检测增删 + 同名工具 schema 变化（updated）
 _plugin_snapshot_tools: Optional[Dict[str, str]] = None
 _plugin_snapshot_mcp: Optional[frozenset] = None
+# 编码器配置固定，每次调用的循环引用检查和输出缓冲相互独立。仍逐次读取可变 schema。
+_encode_tool_signature = json.JSONEncoder(sort_keys=True, ensure_ascii=False).encode
 
 
 def _tool_signature(reg) -> str:
@@ -74,14 +77,13 @@ def _tool_signature(reg) -> str:
     兼容 OpenAI function 格式（schema.function.*）与扁平格式
     （schema.description/input_schema），取 description + 参数 JSON。
     """
-    import hashlib
-
     schema = getattr(reg, "schema", None) or {}
-    fn = schema.get("function") if isinstance(schema.get("function"), dict) else schema
+    function = schema.get("function")
+    fn = function if isinstance(function, dict) else schema
     desc = fn.get("description") or ""
     params = fn.get("parameters") or fn.get("input_schema") or {}
     try:
-        blob = json.dumps({"d": desc, "p": params}, sort_keys=True, ensure_ascii=False)
+        blob = _encode_tool_signature({"d": desc, "p": params})
     except (TypeError, ValueError):
         blob = f"{desc!r}:{sorted(params.keys()) if isinstance(params, dict) else params!r}"
     return hashlib.md5(blob.encode("utf-8")).hexdigest()
@@ -117,13 +119,11 @@ def _compute_plugin_snapshot_diff() -> Optional[dict]:
     if prev_tools is None or prev_mcp is None:
         return None  # 首次：仅建基线
 
-    added = set(tools_now) - set(prev_tools)
-    removed = set(prev_tools) - set(tools_now)
-    updated = {
-        n
-        for n in set(tools_now) & set(prev_tools)  # 同名但签名变化
-        if tools_now[n] != prev_tools[n]
-    }
+    if tools_now == prev_tools and mcp_now == prev_mcp:
+        return None  # 常见的 UI、主题重载不需要分配整张工具表的集合。
+    added = tools_now.keys() - prev_tools.keys()
+    removed = prev_tools.keys() - tools_now.keys()
+    updated = [name for name, signature in tools_now.items() if name not in added and prev_tools[name] != signature]
     diff = {
         "tools_added": sorted(added),
         "tools_removed": sorted(removed),
@@ -131,8 +131,6 @@ def _compute_plugin_snapshot_diff() -> Optional[dict]:
         "mcp_added": sorted(mcp_now - prev_mcp),
         "mcp_removed": sorted(prev_mcp - mcp_now),
     }
-    if not any(diff.values()):
-        return None  # 工具与 MCP 层无变化（如仅 ui/theme 组件重载）
     return diff
 
 
@@ -591,7 +589,7 @@ class HookMatchRule:
                     f"skill={self.skill_name!r} matcher={self.matcher!r} error={e}"
                 )
 
-    def matches(self, context: Dict[str, Any]) -> bool:
+    def matches(self, context: Dict[str, Any], *, match_tool: Optional[Callable[[str], bool]] = None) -> bool:
         """检查规则是否匹配当前上下文"""
         if not self.matcher:
             return True
@@ -653,11 +651,13 @@ class HookMatchRule:
         # 工具名匹配（支持别名）
         if self.matcher.startswith("tool:"):
             pattern = self.matcher[5:]
+            if match_tool is not None:
+                return match_tool(pattern)
             actual = context.get("tool_name", "")
             # 两边都用 ToolNameMapper 归一化（懒导入，避免触发 plugins.tool_runtime.toolkit 全量加载）
             from ...dependencies import tool_names
 
-            return tool_names.ToolNameMapper.to_native(pattern) == tool_names.ToolNameMapper.to_native(actual)
+            return tool_names.ToolNameMapper.matcher_for(actual)(pattern)
 
         # 正则匹配段：matcher 为坏正则时 _compiled 为 None，直接早退 False
         # （与改前三连 try/except re.error → return False 行为等价）
@@ -675,8 +675,8 @@ class HookMatchRule:
         resp_text = context.get("assistant_response") or context.get("response", "")
         if resp_text:
             # 超长护栏：64KB 截断，仅防 DoS 级超长回复拖垮匹配，正常回复永不触发
-            resp_text = resp_text[:65536]
-            if self._compiled.match(resp_text):
+            # endpos 与截断后的字符串具有相同的匹配边界，避免每条规则复制前缀。
+            if self._compiled.match(resp_text, 0, 65536):
                 return True
 
         # 对于工具相关事件，也尝试匹配工具名（大小写不敏感）
@@ -1975,11 +1975,26 @@ class HookManager:
         # D10：细项级停用集合整轮只取一次，避免热路径里逐条查询 Settings
         disabled_keys = self._disabled_component_keys()
         all_hooks: List[Hook] = []
+        # 只在确实遇到 tool: 规则时解析服务，且不将临时状态放进插件可见的上下文。
+        tool_matcher = None
+
+        def match_tool(pattern: str) -> bool:
+            nonlocal tool_matcher
+            if tool_matcher is None:
+                from ...dependencies import tool_names
+
+                tool_matcher = tool_names.ToolNameMapper.matcher_for(context.get("tool_name", ""))
+            return tool_matcher(pattern)
+
         for rule in self._hooks[event_name]:
             # only_matchers 过滤优先于常规匹配：供中途补触发只跑指定规则组
             if only_matchers is not None and rule.matcher not in only_matchers:
                 continue
-            if not rule.matches(context):
+            # 自定义规则仍只接收原来的 context 参数。
+            if type(rule) is HookMatchRule:
+                if not rule.matches(context, match_tool=match_tool):
+                    continue
+            elif not rule.matches(context):
                 continue
             if disabled_keys is not None:
                 # 整类停用（D9 加载链已过滤，这里是热切换后的兜底）

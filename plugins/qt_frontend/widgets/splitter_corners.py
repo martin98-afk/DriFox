@@ -31,10 +31,16 @@ from PyQt5.QtWidgets import QApplication, QScrollBar, QSplitter, QSplitterHandle
 PROP_HOT = "splitterHot"
 
 # 应用级过滤器会收到每次绘制、布局和计时事件，先排除无需检查控件类型的事件。
-_CORNER_EVENTS = frozenset({
-    QEvent.ChildAdded, QEvent.Enter, QEvent.Leave,
-    QEvent.MouseMove, QEvent.MouseButtonPress, QEvent.MouseButtonRelease,
-})
+_CORNER_EVENTS = frozenset(
+    {
+        QEvent.Type.ChildAdded,
+        QEvent.Type.Enter,
+        QEvent.Type.Leave,
+        QEvent.Type.MouseMove,
+        QEvent.Type.MouseButtonPress,
+        QEvent.Type.MouseButtonRelease,
+    }
+)
 
 # _find_corner 的返回：(handle_a, 索引_a, splitter_a, handle_b, 索引_b, splitter_b)
 Corner = Tuple[QSplitterHandle, int, QSplitter, QSplitterHandle, int, QSplitter]
@@ -268,49 +274,50 @@ class SplitterCornerController(QObject):
         if window is None:
             return None
         splitters = self._splitters_for_window(window)
-        for index_a, splitter_a in enumerate(splitters):
+        if len(splitters) < 2:
+            return None
+
+        # 每次事件只读取一次几何，不跨事件缓存，分栏拖动和窗口移动后立即生效。
+        # 相交条件要求端点间距 <= NEAR_PAD，因此可沿窄轴先排除不可能命中的线。
+        candidates = []
+        for splitter in splitters:
             try:
-                if not splitter_a.isVisible():
+                if not splitter.isVisible() or splitter.window() is not window:
                     continue
-                orient_a = splitter_a.orientation()
-                for splitter_b in splitters[index_a + 1 :]:
-                    if not splitter_b.isVisible() or splitter_b.orientation() == orient_a:
+                orientation = splitter.orientation()
+                handles = []
+                for idx in range(1, splitter.count()):
+                    handle = splitter.handle(idx)
+                    if handle is None or not handle.isVisible():
                         continue
-                    for idx_a in range(1, splitter_a.count()):
-                        handle_a = splitter_a.handle(idx_a)
-                        if handle_a is None or not handle_a.isVisible():
-                            continue
-                        for idx_b in range(1, splitter_b.count()):
-                            handle_b = splitter_b.handle(idx_b)
-                            if handle_b is None or not handle_b.isVisible():
-                                continue
-                            if self._hit(
-                                handle_a, orient_a, handle_b, splitter_b.orientation(), global_pos
-                            ):
-                                return (handle_a, idx_a, splitter_a, handle_b, idx_b, splitter_b)
+                    rect = _handle_rect(handle)
+                    if orientation == Qt.Orientation.Horizontal:
+                        distance = abs(global_pos.x() - rect.center().x())
+                        extent = rect.width()
+                    else:
+                        distance = abs(global_pos.y() - rect.center().y())
+                        extent = rect.height()
+                    if distance <= max(self.NEAR_PAD, extent / 2) + self.HIT_PAD:
+                        handles.append((handle, idx, rect))
+                if handles:
+                    candidates.append((splitter, orientation, handles))
             except RuntimeError:
                 continue
+
+        # 多处交点重叠时仍按原来的分栏顺序、手柄顺序选择。
+        for i, (a, axis, first) in enumerate(candidates):
+            for b, other_axis, second in candidates[i + 1 :]:
+                if axis == other_axis:
+                    continue
+                for ha, ia, ra in first:
+                    for hb, ib, rb in second:
+                        vertical, horizontal = (ra, rb) if axis == Qt.Orientation.Horizontal else (rb, ra)
+                        if self._hit(vertical, horizontal, global_pos):
+                            return ha, ia, a, hb, ib, b
         return None
 
-    def _hit(
-        self,
-        handle_a: QSplitterHandle,
-        orient_a: Qt.Orientation,
-        handle_b: QSplitterHandle,
-        orient_b: Qt.Orientation,
-        global_pos: QPoint,
-    ) -> bool:
-        """鼠标是否落在两条正交 handle 构成的角点方块内
-
-        方块 = 竖线的宽度方向 × 横线的高度方向，两者各外扩「端点间距 + HIT_PAD」，
-        因此容器留白（frame padding / 卡片边距）不会把角点顶到用户点不到的位置。
-        """
-        rect_a = _handle_rect(handle_a)
-        rect_b = _handle_rect(handle_b)
-        if orient_a == Qt.Horizontal:
-            vertical_rect, horizontal_rect = rect_a, rect_b
-        else:
-            vertical_rect, horizontal_rect = rect_b, rect_a
+    def _hit(self, vertical_rect: QRect, horizontal_rect: QRect, global_pos: QPoint) -> bool:
+        """相邻分隔条的可拖区域包括两端之间的留白。"""
         # 交点必须落在两条线的可视范围内（±NEAR_PAD），排除两条平行错开的线
         if not (
             vertical_rect.top() - self.NEAR_PAD

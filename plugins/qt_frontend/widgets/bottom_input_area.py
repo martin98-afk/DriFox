@@ -7,15 +7,19 @@ import random
 import re
 import threading
 import time
+from collections import Counter
 from datetime import datetime
+from itertools import pairwise
 from typing import Optional
 
 from PyQt5.QtCore import (
+    QDir,
     QMimeData,
     QObject,
     QPointF,
     QRect,
     QRectF,
+    QSignalBlocker,
     QSize,
     QSizeF,
     Qt,
@@ -793,10 +797,55 @@ class SendableTextEdit(TextEdit):
         （2026-10-13 排障，光标在胶囊尾时 objectType 残留复现）。
         """
         cursor = self.textCursor()
+        cursor.clearSelection()
         cursor.setCharFormat(QTextCharFormat())
         self.setTextCursor(cursor)
         self._image_revisions.clear()
-        super().setPlainText(text)
+        if text and len(text) >= 32768 and "\n" in text:
+            self._restore_long_text(text)
+        else:
+            super().setPlainText(text)
+
+    def _restore_long_text(self, text: str) -> None:
+        """逐段排版长草稿。历史和会话恢复后立即跳到文末，避免 Qt 一次重排全部段落。"""
+        # 只沿硬换行分段，保留 CRLF、字符格式和撤销语义。超长单行仍走原生路径，
+        # 避免主动测量本来可以延迟布局的超长段落。
+        ends = []
+        start = 0
+        while len(text) - start > 8192:
+            newline = text.find("\n", start + 4096, start + 8192)
+            if newline < 0:
+                super().setPlainText(text)
+                return
+            start = newline + 1
+            ends.append(start)
+        ends.append(len(text))
+        doc = self.document()
+        assert doc is not None
+        undo_enabled = doc.isUndoRedoEnabled()
+        had_undo = doc.isUndoAvailable()
+        had_redo = doc.isRedoAvailable()
+        # 不替换 document，保留高亮器和胶囊处理器。输入监听器只收到完整草稿。
+        with QSignalBlocker(self):
+            super().setPlainText(text[: ends[0]])
+            doc.setUndoRedoEnabled(False)
+            try:
+                tail = QTextCursor(doc)
+                tail.movePosition(QTextCursor.End)
+                layout = doc.documentLayout()
+                assert layout is not None
+                for start, end in pairwise(ends):
+                    layout.blockBoundingRect(doc.lastBlock())
+                    tail.insertText(text[start:end])
+            finally:
+                doc.setUndoRedoEnabled(undo_enabled)
+                doc.setModified(False)
+        if had_undo:
+            self.undoAvailable.emit(False)
+        if had_redo:
+            self.redoAvailable.emit(False)
+        self.cursorPositionChanged.emit()
+        self.textChanged.emit()
 
     def toPlainText(self) -> str:
         """返回纯文本，inline 文件胶囊展开为 ``[[basename]]`` 形式
@@ -1837,13 +1886,15 @@ class SendableTextEdit(TextEdit):
         if current == last:
             return
 
-        remaining = list(current)
+        # 同名附件按出现次数消耗。整段替换时避免对每个旧引用都搜索、搬移一次列表。
+        counts = Counter(current)
         removed: list[str] = []
         for name in last:
-            if name in remaining:
-                remaining.remove(name)
+            if counts[name]:
+                counts[name] -= 1
             else:
                 removed.append(name)
+        remaining = list(counts.elements())
 
         self._last_placeholder_names = current
         # 撤销/重做一次标注会同时减少和增加一个引用；恢复附件版本须先于普通删除。
@@ -1920,12 +1971,15 @@ class SendableTextEdit(TextEdit):
             match = doc.find(_OBJECT_REPLACEMENT)
             found = False
             mentioned = set()
+            native_old = QDir.toNativeSeparators(old)
             while not match.isNull():
                 fmt = match.charFormat()
                 if fmt.objectType() == _FILE_MENTION_TYPE:
                     path = fmt.stringProperty(_FILE_MENTION_PATH_PROP)
+                    # Windows 旧草稿的路径可能仍使用 Qt 的正斜杠。
+                    path = QDir.toNativeSeparators(path)
                     mentioned.add(path)
-                    if path == old:
+                    if path == native_old:
                         match.setCharFormat(self._make_mention_format(new))
                         found = True
                 match = doc.find(_OBJECT_REPLACEMENT, match)
@@ -1934,7 +1988,7 @@ class SendableTextEdit(TextEdit):
                 # 同名路径按附件顺序消耗；已有胶囊的路径不占用字面引用。
                 match = QTextCursor(doc)
                 for path in attachments:
-                    if _mention_basename(path) == name and path not in mentioned:
+                    if _mention_basename(path) == name and QDir.toNativeSeparators(path) not in mentioned:
                         match = doc.find(f"[[{name}]]", match, doc.FindCaseSensitively)
                         if match.isNull():
                             break
@@ -2581,7 +2635,8 @@ class SendableTextEdit(TextEdit):
             # 拖放/粘贴本地文件
             if source.hasUrls():
                 for url in source.urls():
-                    local_path = url.toLocalFile()
+                    # QUrl 在 Windows 也返回斜杠。与文件选择、@ 引用及草稿里的本机路径保持一致。
+                    local_path = QDir.toNativeSeparators(url.toLocalFile())
                     if local_path and os.path.exists(local_path):
                         file_paths.append(local_path)
 

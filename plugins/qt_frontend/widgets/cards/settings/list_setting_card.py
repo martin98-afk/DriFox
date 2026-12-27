@@ -38,7 +38,8 @@ def _skill_header(skill_file: Path, _signature: tuple) -> tuple[str, str]:
     fallback = skill_file.parent.name
     if content.startswith("---"):
         try:
-            frontmatter = content.split("---", 2)[1]
+            end = content.find("---", 3)
+            frontmatter = content[3:end] if end >= 0 else content[3:]
             loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
             meta = yaml.load(frontmatter, Loader=loader)
             if isinstance(meta, dict):
@@ -81,6 +82,7 @@ def estimate_enabled_skills_tokens(enabled: List[str]) -> int:
     if not enabled:
         return 0
     all_skills = base_resources.get_local_skills()
+    enabled_names = set(enabled)
     parts = [
         "\n\n## 偏好技能\n"
         "下面的描述供选择技能。已有技能正文（含 /技能名 自动注入）时直接执行。"
@@ -88,7 +90,7 @@ def estimate_enabled_skills_tokens(enabled: List[str]) -> int:
         "其余按当前任务需要选用，常规问答和预期明确的修复可直接完成。\n"
     ]
     for skill in all_skills:
-        if skill["name"] in enabled:
+        if skill["name"] in enabled_names:
             display_name = skill.get("qualified_name", skill["name"])
             parts.append(f"\n### {display_name}\n{skill.get('description', '')}\n")
     content = "\n".join(parts) if len(parts) > 1 else ""
@@ -118,7 +120,7 @@ def discover_skills() -> List[dict]:
                 if not skills_base.exists():
                     continue
                 for skill_dir in skills_base.iterdir():
-                    if not skill_dir.is_dir():
+                    if not skill_dir.info.is_dir():
                         continue
                     if skill_dir.name.startswith("_") or skill_dir.name.startswith("."):
                         continue
@@ -139,7 +141,7 @@ def discover_skills() -> List[dict]:
         if not skills_dir.exists():
             continue
         for skill_dir in skills_dir.iterdir():
-            if not skill_dir.is_dir():
+            if not skill_dir.info.is_dir():
                 continue
             if skill_dir.name.startswith("_") or skill_dir.name.startswith("."):
                 continue
@@ -546,11 +548,12 @@ class SkillListSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         self.enabled_skills = qconfig.get(self.configItem).copy() if qconfig.get(self.configItem) else []
         # blockSignals：同步外部变更时 setChecked 会同步触发 checkedChanged →
         # enabled_changed → 又一轮 Settings.set + token 计算，多窗口下 N 倍放大
+        enabled_names = set(self.enabled_skills)
         for section in self._sections:
             for item in section.items():
                 sw = item.switch
                 sw.blockSignals(True)
-                sw.setChecked(item.name in self.enabled_skills)
+                sw.setChecked(item.name in enabled_names)
                 sw.blockSignals(False)
         # 行还没建时 all_skills 是空的，此时更新计数会把 subtitle 写成 0/0
         if self._items_built:

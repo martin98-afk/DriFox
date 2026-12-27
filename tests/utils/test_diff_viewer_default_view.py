@@ -147,3 +147,44 @@ def test_session_review_uses_live_file_and_exact_backup(tmp_path):
     html = generate_multi_file_diff_html(operations, working_tree=True)
     assert _unified_lines(html) == ["before_one", "on_disk"]
     assert '"-before_two"' in html and '"status":"deleted"' in html
+
+
+def test_change_counter_matches_multifile_patch_with_blank_lines():
+    patch = (
+        "--- a/a.txt\r\n+++ b/a.txt\r\n@@ -1,3 +1,3 @@\r\n"
+        "--- old\r\n+++ new\r\n\r\n-二\r\n+三\r\n context\r\n"
+        "@@ -8 +8 @@\r\n-before\r\n+after\r\n"
+        "--- a/b.txt\r\n+++ b/b.txt\r\n@@ -1 +1 @@\r\n-x\r\n+y\r\n"
+    )
+    first, second = DiffHtmlGenerator._parse_diff(patch)
+    assert first["path"] == "a.txt" and second["path"] == "b.txt"
+    assert first["additions"] == first["deletions"] == 3
+    assert first["lines"][1:4] == ["--- old", "+++ new", ""]
+    for light in (False, True):
+        for view in ("unified", "split"):
+            html = DiffHtmlGenerator.generate_html_report(patch, default_view=view, light=light)
+            assert "<output>3</output>" in html
+
+
+def test_long_single_file_preserves_lines_and_counts_across_patch_boundaries():
+    head = ["diff --git a/x.py b/x.py", "new file mode 100644", "--- /dev/null", "+++ b/x.py"]
+    body = ["@@ -0,0 +1,300 @@"] + [f"+print({i})" for i in range(300)]
+    expected = {"path": "x.py", "status": "added", "additions": 300, "deletions": 0, "lines": body}
+    for newline in ("\n", "\r\n"):
+        patch = newline.join([*head, *body, ""])
+        assert DiffHtmlGenerator._parse_diff(patch) == [expected]
+        # 后续纯文本文件头和无正文的 Git 文件头都必须能切换文件。
+        for suffix in (
+            "--- a/y.txt\n+++ b/y.txt\n@@ -1 +1 @@\n-old\n+new",
+            "diff --git a/y.txt b/y.txt\nBinary files a/y.txt and b/y.txt differ",
+        ):
+            first, second = DiffHtmlGenerator._parse_diff(patch + suffix)
+            assert first == expected and second["path"] == "y.txt"
+
+
+def test_long_patch_keeps_header_like_content_and_zero_counts():
+    body = ["@@ -10,1 +10,1 @@", "--- old", "+++ new", "@@ -11,0 +11,256 @@"] + ["+added"] * 256
+    patch = "\n".join(["--- a/x", "+++ b/x", *body, "--- a/y", "+++ b/y", "@@ -1 +1 @@", "-old", "+new"])
+    first, second = DiffHtmlGenerator._parse_diff(patch)
+    assert first["lines"] == body and first["deletions"] == 1 and first["additions"] == 257
+    assert second["path"] == "y"

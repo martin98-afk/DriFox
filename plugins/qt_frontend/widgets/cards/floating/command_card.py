@@ -2521,9 +2521,13 @@ class CommandCard(QWidget):
 
         # 检测跨类型重名，添加 display_name 后缀以区分
         # 同名不同类型的项（如 "tdd" 同时是技能和提示词）各自加后缀
-        name_type_map = {}
+        # 同一名称只需记住首个类型和是否重名，无需给每条候选分配集合。
+        first_type = {}
+        conflicts = set()
         for item in self._all_items:
-            name_type_map.setdefault(item["name"], set()).add(item["type"])
+            name, kind = item["name"], item["type"]
+            if first_type.setdefault(name, kind) != kind:
+                conflicts.add(name)
 
         suffix_map = {
             "skill": "-skill",
@@ -2532,7 +2536,7 @@ class CommandCard(QWidget):
             "agent": "-agent",
         }
         for item in self._all_items:
-            if len(name_type_map.get(item["name"], set())) > 1:
+            if item["name"] in conflicts:
                 suffix = suffix_map.get(item["type"], "")
                 item["display_name"] = f"{item['name']}{suffix}"
             else:
@@ -2557,11 +2561,15 @@ class CommandCard(QWidget):
 
         def sort_key(item):
             rank = 1 if item.get("subtype") == "ui_plugin" else order.get(item["type"], 99)
-            return (-1 if _pin_key(item) in self._pinned_keys else rank, item["name"])
+            pinned = self._pinned_keys and _pin_key(item) in self._pinned_keys
+            return (-1 if pinned else rank, item["name"])
 
-        # 在目录变更时划分区段。后续只统计各段匹配数量，置顶区仍可混合多种类型。
+        def search_group(item):
+            # 同一显示分区可能混排多种类型，尤其是置顶区。仅分开相邻的不同类型，不改变次序。
+            return self._item_section(item), item["type"], item.get("subtype")
+
         rows = []
-        for section, items_in_section in groupby(sorted(items, key=sort_key), self._item_section):
+        for (section, _, _), items_in_section in groupby(sorted(items, key=sort_key), search_group):
             entries = [
                 (item, (item["name"] + " " + item.get("display_name", item["name"]) + " " + item["description"]).lower())
                 for item in items_in_section
@@ -2697,9 +2705,10 @@ class CommandCard(QWidget):
         starts = []
         previous = None
         for section, entries in self._search_catalog():
+            # 先按类型跳过整组。命中行仍按显示分区合并，保持原有分隔线和导航位置。
+            if type_filter and not self._matches_type_filter(entries[0][0], type_filter):
+                continue
             group = self._filter_text(entries, text_query)
-            if type_filter:
-                group = [item for item in group if self._matches_type_filter(item, type_filter)]
             if group:
                 if section != previous:
                     starts.append(len(matches))
@@ -2806,7 +2815,7 @@ class CommandCard(QWidget):
         -1=置顶区, 0=内置命令, 1=UI 插件, 2=技能, 3=智能体/提示词
         （置顶项跨类型集中成独立分区，与下方区域之间自动出分隔线）
         """
-        if _pin_key(item) in self._pinned_keys:
+        if self._pinned_keys and _pin_key(item) in self._pinned_keys:
             return -1
         t = item["type"]
         if t == "command" and item.get("subtype") == "ui_plugin":

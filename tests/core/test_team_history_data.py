@@ -855,3 +855,31 @@ def test_first_question_skips_leader_mail_injection(hm):
     hm._cache_dirty = True
 
     assert hm.get_team_first_question("run-1") == "真实问题", "应跳过 📨 邮件文本取真实 user（P2）"
+
+
+def test_team_snapshots_merge_once_per_distinct_version(hm, monkeypatch):
+    from plugins.session_storage.utils import history_manager
+
+    first = '["plan", {"agent_name":"build","window_id":"w1"}, "plan"]'
+    second = '[{"agent_name":"build","window_id":"w1"},{"agent_name":"build","window_id":"w2"},"test"]'
+    records = [
+        dict(_light(sid, "task", stamp, "run-1", "dev", "build"), team_members=snapshot)
+        for sid, stamp, snapshot in (("a", "01", first), ("b", "02", second), ("c", "02", first))
+    ]
+    parsed = []
+    parse = history_manager.parse_team_members_snapshot
+    monkeypatch.setattr(history_manager, "parse_team_members_snapshot", lambda text: parsed.append(text) or parse(text))
+    monkeypatch.setattr(hm, "get_team_first_question", lambda _: "任务")
+    (group,) = hm._merge_team_lightweight(records)
+    assert parsed == [first, second]
+    assert group["agent_names"] == ["build", "plan", "test"]
+    assert group["member_count"] == 4
+    assert [(m["agent_name"], m["session_id"], m["window_id"]) for m in group["members"]] == [
+        ("build", "c", "w1"),
+        ("build", "", "w2"),
+        ("plan", "", ""),
+        ("test", "", ""),
+    ]
+    assert not any(key.startswith("_") for key in group)
+    group["members"][0]["title"] = "局部修改"
+    assert hm._merge_team_lightweight(records)[0]["members"][0]["title"] == "task"

@@ -566,6 +566,12 @@ def apply(ctx):
         with patch.object(os, "O_NOFOLLOW_ANY", 0, create=True), patch.object(os, "read", short_read):
             self.assertEqual(read_source(entry, 100, confined=True), entry.read_bytes())
             self.assertEqual(read_source(entry, 5, confined=True), entry.read_bytes()[:5])
+            previous = len(descriptors)
+            # 非受限入口也应按小文件大小读取，短读仍补齐到上限或文件尾。
+            self.assertEqual(read_source(entry, 2 * 1024 * 1024), entry.read_bytes())
+            self.assertEqual(read_source(entry, 5), entry.read_bytes()[:5])
+            self.assertEqual(read_source(entry, 0), b"")
+            self.assertGreater(len(descriptors), previous)
         self.assertTrue(descriptors)
         for fd in descriptors:
             with self.assertRaises(OSError):

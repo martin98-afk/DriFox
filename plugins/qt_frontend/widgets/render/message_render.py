@@ -33,6 +33,10 @@ from .blocks import (
 )
 
 
+# 统计占位符没有每条消息独有的状态，内容和位置不参与活动块的更新。
+_CHAR_COUNT_BLOCK = BlockRender(kind=KIND_TEXT, key=CHAR_COUNT_KEY, html=CHAR_COUNT_HTML, home=HOME_CONTENT)
+
+
 @dataclass(frozen=True)
 class MessageRender:
     """一条消息的完整渲染结果，按归属容器分组。"""
@@ -42,7 +46,11 @@ class MessageRender:
 
     @property
     def total_blocks(self) -> int:
-        return sum(1 for it in (*self.content, *self.tool) if it.key != CHAR_COUNT_KEY)
+        # render_message 只在正文末尾插入一个统计占位符。
+        total = len(self.content) + len(self.tool)
+        if self.content and self.content[-1].key == CHAR_COUNT_KEY:
+            total -= 1
+        return total
 
 
 def active_block_index(blocks: Sequence[Dict[str, Any]], streaming: bool) -> int | None:
@@ -90,13 +98,17 @@ def render_message(
         active_index = active_block_index(blocks, True)
 
     # 两个独立容器的旧布局不保留原始下标；原始模式及插件分组的正文序列才可逐位比对。
-    prior = previous.content if previous is not None and (ctx.inline_groups or not ctx.compact) else ()
+    single_container = ctx.inline_groups or not ctx.compact
+    prior = previous.content if previous is not None and single_container else ()
     rendered = render_blocks(
         blocks, ctx, active_index, cache, live_index=live_index, live_html=live_html, previous=prior
     )
-    # 有序布局只更改物理容器，home 仍用于辨识应保留在正文的编辑工具。
-    content = rendered if ctx.inline_groups else [it for it in rendered if it.home == HOME_CONTENT]
-    tool = [] if ctx.inline_groups else [it for it in rendered if it.home == HOME_TOOL]
+    # 只有未分组的简洁模式需要拆分容器。其它模式沿用渲染顺序，保留各块的 home。
+    if single_container:
+        content, tool = rendered, ()
+    else:
+        content = [item for item in rendered if item.home == HOME_CONTENT]
+        tool = tuple(item for item in rendered if item.home == HOME_TOOL)
 
     if char_count and content and not ctx.inline_groups:
         # 统计节点独立成块：位置固定在容器末尾，key 与内容无关。
@@ -104,11 +116,8 @@ def render_message(
         # 已定型块 identity 不变、不产生 patch。
         # inline_groups 下不追加：分组排版按渲染块下标回查源块元数据，
         # 多一个无源块会让下标错位/越界（统计节点本身是空占位，无视觉损失）。
-        content = [
-            *content,
-            BlockRender(kind=KIND_TEXT, key=CHAR_COUNT_KEY, html=CHAR_COUNT_HTML, home=HOME_CONTENT),
-        ]
-    return MessageRender(content=tuple(content), tool=tuple(tool))
+        content.append(_CHAR_COUNT_BLOCK)
+    return MessageRender(content=tuple(content), tool=tool)
 
 
 def diff_message(old: MessageRender | None, new: MessageRender) -> tuple[PatchOps, PatchOps]:

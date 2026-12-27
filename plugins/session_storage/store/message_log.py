@@ -3,6 +3,7 @@
 import hashlib
 from datetime import datetime
 from sqlite3 import Connection, OperationalError, sqlite_version_info
+from struct import Struct
 from threading import Event
 
 from loguru import logger
@@ -13,6 +14,7 @@ from .serde import deserialize, serialize
 
 PREFIX = "df-log-v1:"
 DIGEST_SIZE = 32
+_DIGEST = Struct(f"{DIGEST_SIZE}s")
 FTS_TABLE = "session_search_grams"
 
 
@@ -177,15 +179,24 @@ def packed_refs(conn: Connection, sid: str, head: int) -> bytearray:
         end = start + removed * DIGEST_SIZE
         if rev != count or pos < 0 or removed < 0 or end > len(refs) or len(data) % DIGEST_SIZE:
             raise ValueError("消息事件序号或区间损坏")
-        refs[start:end] = data
+        # 初始快照与续写都在尾部。extend 可直接从 SQLite 返回的 bytes 复制，
+        # 切片赋值会先创建与整批数据等大的临时 bytearray。
+        if start == len(refs):
+            refs.extend(data)
+        else:
+            refs[start:end] = data
     if count != head:
         raise ValueError("消息事件缺失")
     return refs
 
 
+def digest_at(refs: bytearray, index: int) -> bytes:
+    """按消息位置读取一个摘要，避免拆分整段历史。"""
+    return _DIGEST.unpack_from(refs, index * DIGEST_SIZE)[0]
+
+
 def replay(conn: Connection, sid: str, head: int) -> list[bytes]:
-    refs = bytes(packed_refs(conn, sid, head))
-    return [refs[i : i + DIGEST_SIZE] for i in range(0, len(refs), DIGEST_SIZE)]
+    return [key for (key,) in _DIGEST.iter_unpack(packed_refs(conn, sid, head))]
 
 
 def prune_stream_parts(conn: Connection, sid: str, head: int) -> int:
@@ -260,23 +271,88 @@ def append_part(conn: Connection, sid: str, field: str, piece: str, model: str, 
     )
 
 
+def _object_rows(conn: Connection, sid: str, batch: list[bytes], *, dense: bool, full: bool = False):
+    """轻量历史按主键范围读。单批最多 400 个摘要，重复对象只返回一行。"""
+    placeholders = ",".join("?" * len(batch))
+    if dense and not full and len(batch) >= 32:
+        # WITHOUT ROWID 表的扩展字段可能很大，逐键查找会反复读取相同的溢出页。
+        # IN 放在 CASE 中让 SQLite 顺序扫描，跳过旧版本的正文。旧对象很多时限制扫描量。
+        limit = 4 * len(batch)
+        rows = conn.execute(
+            f"""SELECT digest, CASE WHEN digest IN ({placeholders}) THEN body END, extra IS NOT NULL
+                FROM session_message_objects
+                WHERE session_id=? AND digest BETWEEN ? AND ? ORDER BY digest LIMIT ?""",
+            (*batch, sid, min(batch), max(batch), limit),
+        )
+        count = 0
+        last = b""
+        for last, body, has_extra in rows:
+            count += 1
+            if body is not None:
+                yield last, body, has_extra, None
+        if count < limit:
+            return
+        batch = [digest for digest in batch if digest > last]
+        if not batch:
+            return
+        placeholders = ",".join("?" * len(batch))
+    yield from conn.execute(
+        f"""SELECT digest,body,extra IS NOT NULL,{"extra" if full else "NULL"}
+            FROM session_message_objects WHERE session_id=? AND digest IN ({placeholders})""",
+        (sid, *batch),
+    )
+
+
+def light_bodies(conn: Connection, sid: str, keys: list[bytes], message_count: int):
+    """保存时仍在事务内确认扩展字段存在。稀疏引用直接按摘要查找。"""
+    dense = message_count <= 4 * len(keys)
+    if dense and len(keys) > 400:
+        keys.sort()
+    for start in range(0, len(keys), 400):
+        for key, body, has_extra, _ in _object_rows(conn, sid, keys[start : start + 400], dense=dense):
+            if has_extra:
+                yield key, body
+
+
+def read_usage_messages(conn: Connection, sid: str, head: int) -> list[dict]:
+    """按出现顺序返回只读用量记录，不保留正文、扩展字段和未提交用量的流式片段。"""
+    refs = replay(conn, sid, head)
+    # 同一对象可能出现多次。只解码一次，按版本引用还原次数，不能对用量去重。
+    keys = sorted(set(refs))
+    usage: dict[bytes, dict | None] = {}
+    fields = ("role", "timestamp", "ts_ms", "model_name", "token_usage")
+    for start in range(0, len(keys), 400):
+        for key, body, _, _ in _object_rows(conn, sid, keys[start : start + 400], dense=True):
+            msg = deserialize(body)
+            if msg.get("role") == "assistant" and isinstance(msg.get("token_usage"), dict):
+                usage[key] = {field: msg[field] for field in fields if field in msg}
+            else:
+                usage[key] = None
+    # 缺失对象应使核对失败，保留原统计和待办，不能悄悄少算。
+    return [record for key in refs if (record := usage[key]) is not None]
+
+
 def read_messages(conn: Connection, sid: str, head: int, recent: int, *, full: bool = False) -> list[dict]:
     refs = replay(conn, sid, head)
-    # 只读取当前可见对象，重复的正文也要反序列化为独立可编辑的字典。
-    messages = []
+    # 按摘要划分不重叠的查询区间，但仍按原位置回填。重复正文各自反序列化，保留独立编辑语义。
+    positions = sorted(range(len(refs)), key=refs.__getitem__) if not full and len(refs) > 400 else None
+    # 每个位置都会被独立的反序列化结果替换，避免先分配整份空字典列表。
+    messages: list[dict] = [{}] * len(refs)
     for start in range(0, len(refs), 400):
-        batch = refs[start : start + 400]
-        placeholders = ",".join("?" * len(batch))
-        rows = conn.execute(
-            f"""SELECT digest,body,extra IS NOT NULL,{"extra" if full else "NULL"}
-                FROM session_message_objects WHERE session_id=? AND digest IN ({placeholders})""",
-            (sid, *batch),
-        )
+        if positions is not None:
+            # 从末尾分批释放排序索引，避免在整份历史解码后仍持有所有位置对象。
+            indices = positions[-400:]
+            del positions[-400:]
+            batch = [refs[i] for i in indices]
+        else:
+            batch = refs[start : start + 400]
+            indices = range(start, start + len(batch))
+        rows = _object_rows(conn, sid, batch, dense=True, full=full)
         objects = {key: (body, has_extra, extra) for key, body, has_extra, extra in rows}
-        for key in batch:
+        for i in indices:
+            key = refs[i]
             body, has_extra, extra = objects[key]
             msg = deserialize(body)
-            i = len(messages)
             if has_extra:
                 if i < len(refs) - recent:
                     msg["_x_idx"] = i
@@ -289,7 +365,7 @@ def read_messages(conn: Connection, sid: str, head: int, recent: int, *, full: b
                             "SELECT extra FROM session_message_objects WHERE session_id=? AND digest=?", (sid, key)
                         ).fetchone()[0]
                     msg.update(deserialize(extra))
-            messages.append(msg)
+            messages[i] = msg
 
     chunks: dict[str, list[str]] = {}
     partial = {}
@@ -332,8 +408,8 @@ def read_message_window(
     count = len(packed) // DIGEST_SIZE
     end = count if before_index is None else min(count, max(0, int(before_index)))
     start = max(0, end - limit)
-    raw = bytes(packed[start * DIGEST_SIZE : end * DIGEST_SIZE])
-    selected = [raw[i : i + DIGEST_SIZE] for i in range(0, len(raw), DIGEST_SIZE)]
+    window = memoryview(packed)[start * DIGEST_SIZE : end * DIGEST_SIZE]
+    selected = [key for (key,) in _DIGEST.iter_unpack(window)]
     messages = []
     for offset in range(0, len(selected), 400):
         batch = selected[offset : offset + 400]

@@ -45,6 +45,30 @@ GROUP_DEFAULT_DANGEROUS = "其他"
 DEFAULT_FALLBACK_ICON = "工具"
 
 
+def _copy_schema(value: Any, memo: dict[int, Any]) -> Any:
+    """快速深拷贝常规 JSON 容器，插件自定义类型仍按 deepcopy 协议处理。"""
+    kind = type(value)
+    if kind is str or value is None or kind is bool or kind is int or kind is float:
+        return value
+    if kind is not dict and kind is not list:
+        return copy.deepcopy(value, memo)
+    key = id(value)
+    if key in memo:
+        return memo[key]
+    # 先登记空容器，保留共享子树和循环引用，不能把同一参数拆成两份。
+    if kind is list:
+        items = []
+        memo[key] = items
+        for item in value:
+            items.append(_copy_schema(item, memo))
+        return items
+    fields = {}
+    memo[key] = fields
+    for name, item in value.items():
+        fields[name if type(name) is str else copy.deepcopy(name, memo)] = _copy_schema(item, memo)
+    return fields
+
+
 @dataclass
 class ToolRegistration:
     """单个工具的完整注册信息"""
@@ -148,6 +172,8 @@ class ToolRegistry:
         self._tools: Dict[str, ToolRegistration] = {}
         self._lock = threading.RLock()
         self._version = 0
+        self._names_version = -1
+        self._sorted_names: list[str] = []
         self._listeners: List = []  # 变更监听（bound method 以 (weakref, func) 弱持有，见 _to_listener_ref）
         self._notify_suspend = 0  # 批量通知挂起计数（嵌套安全）
         self._notify_pending = False  # 挂起期间是否发生变更（恢复计数归零时补发一次）
@@ -237,7 +263,7 @@ class ToolRegistry:
             return False
         # A3：schema 规范化（warning 不拒载）——在副本上改，不污染调用方数据；
         # function.name 必须等于注册名、parameters 必须为 object、description 上限 2KB。
-        safe_schema = copy.deepcopy(schema) if isinstance(schema, dict) else schema
+        safe_schema = _copy_schema(schema, {}) if isinstance(schema, dict) else schema
         if isinstance(safe_schema, dict):
             fn = safe_schema.get("function")
             if isinstance(fn, dict):
@@ -303,11 +329,11 @@ class ToolRegistry:
             turns.preserve_registry(self, ("_tools", "_schema_filters"))
             for name in old:
                 del self._tools[name]
-                self._version += 1
-                self._notify_change()
             if incoming:
                 self._tools.update(incoming)
-                self._version += 1
+            if old or incoming:
+                # 批内监听器只观察最终版本。保留逐条删除和整批写入对应的版本增量。
+                self._version += len(old) + bool(incoming)
                 self._notify_change()
             if schema_filter is None:
                 self._schema_filters.pop(owner, None)
@@ -379,6 +405,12 @@ class ToolRegistry:
         with self._lock:
             return self._tools.get(name)
 
+    @turns.reader
+    def get_many(self, names: list[str]) -> list[ToolRegistration | None]:
+        """按输入顺序取同一版本的注册项。未注册的名称保留空位。"""
+        with self._lock:
+            return list(map(self._tools.get, names))
+
     def preview_target(self, name: str, args: dict, result: str):
         if result and (entry := self.get(name)):
             resolve = entry.metadata.get("preview_target")
@@ -428,7 +460,7 @@ class ToolRegistry:
             if target and (target.metadata or {}).get("resolve_call"):
                 return call
             return {**call, "function": {**fn, "name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
-        except (ValueError, TypeError, KeyError):
+        except ValueError, TypeError, KeyError:
             return call
 
     @turns.reader
@@ -439,7 +471,11 @@ class ToolRegistry:
     @turns.reader
     def names(self) -> List[str]:
         with self._lock:
-            return sorted(self._tools.keys())
+            # 热重载时旧回合仍读自己的快照。换代只替换列表，调用方始终拿到独立副本。
+            if self._names_version != self._version:
+                self._sorted_names = sorted(self._tools)
+                self._names_version = self._version
+            return self._sorted_names.copy()
 
     @turns.reader
     def list(self) -> List[ToolRegistration]:
@@ -453,11 +489,13 @@ class ToolRegistry:
         with self._lock:
             if len(visible) < len(self._tools):
                 return {
-                    name for name in visible
+                    name
+                    for name in visible
                     if (entry := self._tools.get(name)) and entry.metadata.get("superseded_by") in visible
                 }
             return {
-                name for name, entry in self._tools.items()
+                name
+                for name, entry in self._tools.items()
                 if entry.metadata.get("superseded_by") in visible and name in visible
             }
 
@@ -727,7 +765,6 @@ class ToolRegistry:
             return self._agg_safe
 
     # ========== 作用域过滤（按 agent 可用工具） ==========
-
 
     # ========== Schema 过滤器（对话前裁剪发给 LLM 的工具列表）==========
 

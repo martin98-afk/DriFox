@@ -41,6 +41,7 @@ from PyQt5.QtCore import (
     QPropertyAnimation,
     QSignalBlocker,
     QTimer,
+    Qt,
     QVariantAnimation,
     pyqtProperty,
     pyqtSignal,
@@ -52,6 +53,7 @@ from .design_tokens import Animations
 __all__ = [
     "Animations",
     "HeightAnimator",
+    "HorizontalWheelMotion",
     "HoverMotion",
     "LoopTimer",
     "cross_fade",
@@ -163,6 +165,62 @@ class HoverMotion(QVariantAnimation):
         elif kind in (QEvent.Type.Hide, QEvent.Type.EnabledChange):
             self.set_hovered(False, animate=False)
         return False
+
+
+class HorizontalWheelMotion(QVariantAnimation):
+    """单行页签与成员列表共用。整格滚轮短滑动，触控板与细分滚轮直接跟手。"""
+
+    def __init__(self, area):
+        super().__init__(area)
+        self._area = area
+        self._bar = area.horizontalScrollBar()
+        self._bar.rangeChanged.connect(self.stop)
+        self._bar.sliderPressed.connect(self.stop)
+        self._bar.valueChanged.connect(self._check_takeover)
+        self.valueChanged.connect(self._advance)
+
+    def _check_takeover(self, value):
+        # 键盘定位、拖动或其他代码已滚动，旧动画不能在下一帧把视口拉回去。
+        if self.state() and value != round(self.currentValue()):
+            self.stop()
+
+    def _advance(self, value):
+        self._bar.setValue(round(value))
+
+    def handle_wheel(self, event, step=120):
+        bar = self._bar
+        if bar.maximum() <= bar.minimum():
+            return False
+        pixels = event.pixelDelta()
+        delta = event.angleDelta() if pixels.isNull() else pixels
+        # 斜向滑动常夹带 1px 的反向噪声，取位移更大的轴。
+        x, y = delta.x(), delta.y()
+        amount = x if abs(x) >= abs(y) else y
+        if not amount:
+            if event.phase() == Qt.ScrollPhase.ScrollBegin:
+                self.stop()
+            return False
+        move = round(amount * step / 120) if pixels.isNull() else amount
+        if not move:
+            return False
+        event.accept()
+        current = bar.value()
+        if (
+            not pixels.isNull()
+            or event.phase() != Qt.ScrollPhase.NoScrollPhase
+            or amount % 120
+            or not self._area.isVisible()
+        ):
+            self.stop()
+            bar.setValue(current - move)
+            return True
+        origin = current
+        if self.state() and (self.endValue() - current) * move < 0:
+            origin = round(self.endValue())
+        target = max(bar.minimum(), min(origin - move, bar.maximum()))
+        if not retarget(self, current, target, duration=Animations.HOVER_MS, curve=Animations.EASE_OUT):
+            bar.setValue(target)
+        return True
 
 
 class _HeightDriver(QObject):

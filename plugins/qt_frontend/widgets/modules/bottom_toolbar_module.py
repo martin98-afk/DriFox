@@ -37,7 +37,7 @@ class BottomToolbarModule(UIModule):
 
     @staticmethod
     def _choose_attachments(host) -> None:
-        from PyQt5.QtCore import QMimeData, QUrl
+        from PyQt5.QtCore import QDir, QMimeData, QUrl
         from PyQt5.QtWidgets import QFileDialog
 
         draft = host._input_draft_key()
@@ -45,7 +45,9 @@ class BottomToolbarModule(UIModule):
         if host._input_draft_key() != draft:
             return
         edit = host.input_area
-        urls = [QUrl.fromLocalFile(path) for path in dict.fromkeys(paths) if path not in host._attachments]
+        existing = {QDir.toNativeSeparators(path) for path in host._attachments}
+        selected = dict.fromkeys(QDir.toNativeSeparators(path) for path in paths)
+        urls = [QUrl.fromLocalFile(path) for path in selected if path not in existing]
         if urls:
             # 与粘贴共用整批撤销和重做。保留选中的正文，在选区末尾插入引用。
             cursor = edit.textCursor()

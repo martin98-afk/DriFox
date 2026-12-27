@@ -24,6 +24,7 @@ import threading
 import time
 from typing import Any, Dict, List, Sequence
 
+from ..card_markdown import new_card_markdown
 from ..card_render_core import (
     _CHAR_COUNT_HTML,
     _extract_fenced_code,
@@ -60,15 +61,12 @@ from .blocks import (
     fingerprint,
     live_key,
 )
+from .cache import BlockCache, SegmentPrefix
 
 # 消息级字符统计节点（流式尾部显示），不属于任何 block，由 message_render 单独拼接
 CHAR_COUNT_HTML = _CHAR_COUNT_HTML
 
 _tls = threading.local()
-
-
-# 仅用于下面这套固定的 Markdown 扩展。保留转义、占位符、链接、强调、HTML 和 nl2br。
-_INLINE_SYNTAX = re.compile(r"[\\\x02\x03\[\x60*_<&\n]")
 
 
 class _SingleLineParagraphs:
@@ -138,19 +136,6 @@ class _SimpleBulletList:
         return True
 
 
-class _PlainTextNodes:
-    """块解析后，纯文字节点不必再逐条运行行内规则。"""
-
-    def run(self, root):
-        from markdown.util import HTML_PLACEHOLDER_RE, AtomicString
-
-        for node in root.iter():
-            text = node.text
-            # 单独一段的 HTML 占位符由后处理器还原，行内规则不会改写它。
-            if type(text) is str and (not _INLINE_SYNTAX.search(text) or HTML_PLACEHOLDER_RE.fullmatch(text)):
-                node.text = AtomicString(text)
-
-
 class _BatchedFences:
     """原生围栏处理器每替换一处都复制整篇。长文按完整围栏分批，仍共用同一份 HTML 存储。"""
 
@@ -182,19 +167,57 @@ class _BatchedFences:
         return result
 
 
+class _PlainBlockRun:
+    """把已判定为纯文本的长段落和紧凑列表一次序列化，保留 Markdown 的 HTML 还原步骤。"""
+
+    def __init__(self, md):
+        self.md = md
+
+    def run(self, root):
+        if len(root) < 64 and not (len(root) == 1 and len(root[0]) >= 64):
+            return
+        from markdown.util import AtomicString
+
+        # 只接收上一阶段已经标记的纯文本叶子和完整围栏占位符。遇到格式、属性、
+        # 嵌套或续行，原树尚未改动，后续处理器仍能看到整篇（包括引用定义）。
+        if root.text or root.attrib:
+            return
+        lines = []
+        for block in root:
+            if block.attrib or block.tail:
+                return
+            if block.tag == "p" and not len(block):
+                text = block.text
+                if not isinstance(text, AtomicString) or "<" in text or "&" in text:
+                    return
+                lines.append(f"<p>{text.replace('>', '&gt;')}</p>")
+            elif block.tag == "ul" and not block.text and len(block):
+                lines.append("<ul>")
+                for item in block:
+                    if item.tag != "li" or len(item) or item.attrib or item.tail:
+                        return
+                    text = item.text
+                    if not isinstance(text, AtomicString) or "<" in text or "&" in text:
+                        return
+                    lines.append(f"<li>{text.replace('>', '&gt;')}</li>")
+                lines.append("</ul>")
+            else:
+                return
+        root.clear()
+        root.text = AtomicString(self.md.htmlStash.store("\n".join(lines)))
+
+
 def _thread_markdown():
     """线程局部 Markdown 实例（配置与全局实例一致）。"""
     md = getattr(_tls, "md", None)
     if md is None:
-        from markdown import Markdown
-
-        md = Markdown(extensions=["fenced_code", "nl2br", "tables"], output_format="html5", safe=False)
+        md = new_card_markdown()
         md.parser.blockprocessors.register(_SingleLineParagraphs(md.parser), "drifox_paragraphs", 105)
         md.parser.blockprocessors.register(_SimpleBulletList(md.parser), "drifox_bullets", 104)
+        # 放在 drifox_plain_text (21) 和通用行内处理器 (20) 之间。
+        md.treeprocessors.register(_PlainBlockRun(md), "drifox_plain_blocks", 20.5)
         fences = md.preprocessors["fenced_code_block"]
         md.preprocessors.register(_BatchedFences(fences), "fenced_code_block", 25)
-        # inline 的优先级为 20。保留原解析器处理所有可能包含语法的节点。
-        md.treeprocessors.register(_PlainTextNodes(), "drifox_plain_text", 21)
         _tls.md = md
     return md
 
@@ -220,8 +243,34 @@ def _thread_formatter(style: str, font_size: int):
     return _tls.fmt
 
 
+# 此处接收完成公式和协议预处理的正文。只直出没有任何转义、占位符、
+# 缩进或行内标记的段落，保留 Markdown 序列化器的段间换行和段尾空格。
+_PLAIN_BLOCK_SPECIAL = re.compile(r"[\\\x02\x03\[\x60*_<>&\r\t~|]")
+
+
+def _plain_block_html(source: str) -> str | None:
+    if _PLAIN_BLOCK_SPECIAL.search(source):
+        return None
+    text = source.strip("\n")
+    if not text:
+        return None
+    if text.startswith(("- ", "+ ")) and not source.startswith("\n"):
+        lines = text.split("\n")
+        if all(_SimpleBulletList._item.match(line) for line in lines):
+            return "<ul>\n" + "".join(f"<li>{line[2:]}</li>\n" for line in lines) + "</ul>"
+        return None
+    if "\n" not in text:
+        return f"<p>{text}</p>" if _SingleLineParagraphs._line.match(text) else None
+    paragraphs = text.split("\n\n")
+    if all(not p.startswith("\n") and _SingleLineParagraphs._line.match(p) for p in paragraphs):
+        return "<p>" + "</p>\n<p>".join(paragraphs) + "</p>"
+    return None
+
+
 def _convert(md_text: str, ctx: RenderCtx) -> str:
     """markdown 串 → HTML（含代码块包装与图片路径解析）。"""
+    if len(md_text) < 12000 and (plain := _plain_block_html(md_text)) is not None:
+        return plain
     md = _thread_markdown()
     md.reset()
     html = md.convert(md_text)
@@ -365,9 +414,10 @@ def block_key(block: Dict[str, Any], ctx: RenderCtx, completed: bool) -> tuple[s
     """
     # perf: custom 块的 data 是可变 dict（就地修改不换引用），无廉价失效判据，
     # 不驻留照旧直算；其余类型 sig 均严格覆盖全部指纹输入。
-    if block.get("type") == "context_activity":
+    btype = block.get("type")
+    if btype == "context_activity":
         return "context_activity", fingerprint("context_activity", repr(block.get("event")), ctx.compact)
-    if block.get("type") == "custom":
+    if btype == "custom":
         return _block_key_uncached(block, ctx, completed)
 
     if view := block.get("_result_view"):
@@ -377,14 +427,25 @@ def block_key(block: Dict[str, Any], ctx: RenderCtx, completed: bool) -> tuple[s
             key = fingerprint("result_view", *sig[1:], block["name"], str(block.get("arguments")), str(view))
             block["_view_key"] = (sig, view, key)
         return KIND_TOOL, block["_view_key"][2]
-    if block.get("type") == "tool_result" and not block.get("tool_call_id"):
+    if btype == "tool_result" and not block.get("tool_call_id"):
         # 旧会话可能缺调用 ID。以实际显示的协议内容区分结果，也识别就地编辑的参数。
         from ...messages import content_to_markdown
 
         return KIND_TOOL, fingerprint("tool", content_to_markdown([block]), ctx.compact)
 
-    sig = _bk_sig(block, ctx)
     cached = block.get("_bk")
+    if btype == "text" and cached is not None and cached[1] == completed:
+        # 固定正文仍是同一个字符串时，不再逐帧搜索 <tool>。None 表示已确认没有标记。
+        prior = cached[2]
+        if (
+            isinstance(prior, tuple)
+            and len(prior) == 4
+            and prior[1] is block.get("text")
+            and prior[3] == ctx.compact
+            and (prior[2] is None or prior[2] == len(ctx.tool_fingerprints))
+        ):
+            return cached[0]
+    sig = _bk_sig(block, ctx)
     if cached is not None and cached[1] == completed and cached[2] == sig:
         return cached[0]
     key = _block_key_uncached(block, ctx, completed)
@@ -445,8 +506,9 @@ def _bk_sig(block: Dict[str, Any], ctx: RenderCtx) -> tuple:
 
     # text 与未知类型统一按文本处理（与 ensure_content_blocks 的兜底语义一致）
     text = str(block.get("text", "") or "")
-    fp_tag = str(len(ctx.tool_fingerprints)) if (ctx.tool_fingerprints and "<tool>" in text) else ""
-    return (id(text), text, fp_tag, ctx.compact)
+    # 尚无工具结果时不扫描正文。首个结果出现后仅含协议标记的块继续跟踪集合大小。
+    size = len(ctx.tool_fingerprints)
+    return (id(text), text, size if not size or "<tool>" in text else None, ctx.compact)
 
 def _block_key_uncached(block: Dict[str, Any], ctx: RenderCtx, completed: bool) -> tuple[str, str]:
     """逐字重算 (kind, key)（block_key 的驻留未命中路径）。"""
@@ -567,6 +629,9 @@ def render_block(block: Dict[str, Any], ctx: RenderCtx, completed: bool, flip_of
 # 长纯段落活动块的拆分门槛：低于此长度整块渲染只要 1~2ms，拆了反而增加
 # 节点数与 patch 数量。
 _SPLIT_MIN_CHARS = 1500
+# 前缀只作增量扫描索引。超过任一上限仍按原规则渲染余下全文。
+_PREFIX_MAX_CHARS = 256 * 1024
+_PREFIX_MAX_KEYS = 4096
 # 相邻同类块级元素必须合并后再渲染：``- a\n\n- b`` 整串渲染是同一个 loose
 # list（还是一个 <ul>），拆成两段各自渲染会变成两个 <ul>（间距翻倍、有序编号
 # 重置）。只在相邻且同类时合并，其余按段独立渲染与整串等价。
@@ -584,7 +649,7 @@ def _block_kind(seg: str) -> str:
     return ""
 
 
-def _locate_segments(text: str, segs: Sequence[str]) -> List[tuple[int, int]]:
+def _locate_segments(text: str, segs: Sequence[str], cursor: int = 0) -> List[tuple[int, int]]:
     """把切出的段映射回原文区间（顺序扫描，O(n)）。
 
     起点必须来自游标而不是全文 ``find``：段内容可能重复（长回答里常见同句
@@ -592,7 +657,6 @@ def _locate_segments(text: str, segs: Sequence[str]) -> List[tuple[int, int]]:
     同一段落被渲染两次。
     """
     spans: List[tuple[int, int]] = []
-    cursor = 0
     for seg in segs:
         if text.startswith(seg, cursor):
             start = cursor
@@ -667,9 +731,16 @@ def _has_render_fence(text: str) -> bool:
     render_func）；拆段后同一围栏可能被拆到两个块里各渲染一次，实测会丢掉
     围栏标记（图表回退成生肉文本）。
     """
+    if "```" not in text and "~~~" not in text:
+        return False
+    checked = set()
     for match in _CHART_FENCE_LANG_RE.finditer(text):
-        if _is_render_fence_lang(match.group(1)):
+        lang = match.group(1)
+        if lang in checked:
+            continue
+        if _is_render_fence_lang(lang):
             return True
+        checked.add(lang)
     return False
 
 
@@ -697,6 +768,8 @@ def _split_protocol_text(
     ctx: RenderCtx,
     flip_offset: int,
     cache=None,
+    previous: Sequence[BlockRender] = (),
+    first: int = 0,
 ) -> List[BlockRender]:
     """把活动 text 块拆成「稳定段 + 活动尾」。
 
@@ -716,11 +789,38 @@ def _split_protocol_text(
     Returns:
         拆分后的 BlockRender 列表；无闭合段时返回空列表（调用方退回整块）。
     """
-    stable_len, segs = _extract_closed_segments(text)
-    if not segs:
-        return []
-    spans = _merge_adjacent_spans(text, _locate_segments(text, segs))
+    initial_offset = flip_offset
+    base = 0
     out: List[BlockRender] = []
+    prefix = cache.prefix if isinstance(cache, BlockCache) else None
+    tags = tuple(_registered_tag_names_safe()) if "<" in text else ()
+    if (
+        isinstance(cache, BlockCache)
+        and prefix is not None
+        and prefix.compact == ctx.compact
+        and prefix.offset == flip_offset
+        and prefix.tags == tags
+        and text.startswith(prefix.text)
+    ):
+        out = cache.resume(prefix, previous, first)
+        if out:
+            base = len(prefix.text)
+            flip_offset = prefix.next_offset
+
+    stable_len, segs = _extract_closed_segments(text, start=base)
+    if not stable_len:
+        return []
+    spans = _merge_adjacent_spans(text, _locate_segments(text, segs, base))
+    # 列表与引用还有可能合并到下一段，保留上次安全切点。只缓存有限长度的原文。
+    remember = (
+        isinstance(cache, BlockCache)
+        and bool(spans)
+        and stable_len <= _PREFIX_MAX_CHARS
+        and len(out) + len(spans) <= _PREFIX_MAX_KEYS
+        and spans[-1][1] + 2 == stable_len
+        and _block_kind(segs[-1]) not in _MERGEABLE_KINDS
+    )
+    keys: list[str] = []
     for start, end in spans:
         seg = text[start:end]
         # 段内容可能重复（同类句子成段），key 必须带绝对起点：
@@ -729,6 +829,8 @@ def _split_protocol_text(
         key = fingerprint("text-seg", start, seg, ctx.compact)
         # flip 序号不同时产物不同（data-flip-key），缓存必须带上 offset
         cache_key = f"{key}@{flip_offset}" if flip_offset else key
+        if remember:
+            keys.append(cache_key)
         cached = cache.get(cache_key) if cache is not None else None
         if cached is not None:
             item = cached
@@ -745,6 +847,11 @@ def _split_protocol_text(
                 cache.put(cache_key, item)
         out.append(item)
         flip_offset += item.think_count
+    if keys and isinstance(cache, BlockCache):
+        prior_keys = prefix.keys if base and prefix is not None else ()
+        cache.prefix = SegmentPrefix(
+            text[:stable_len], ctx.compact, tags, initial_offset, prior_keys + tuple(keys), flip_offset
+        )
     tail = text[stable_len:]
     if tail:
         html, count = _render_text_block(tail, ctx, False, flip_offset)
@@ -786,6 +893,8 @@ def render_blocks(
             后续 diff 不会重传它，DOM 由调用方的增量通道维护。
         live_html: 活动块首帧的纯文本 HTML。
     """
+    if not ctx.streaming and isinstance(cache, BlockCache):
+        cache.prefix = None
     out: List[BlockRender] = []
     flip_offset = 0
     for idx, block in enumerate(blocks):
@@ -807,16 +916,14 @@ def render_blocks(
         # 但整块渲染会让上方已定型正文每批重建。先按闭合段拆成稳定块，
         # 未闭合尾部单独一块（key 随内容变，只替换尾部节点）。
         # 长纯段落同理：不拆则每批重跑全量 markdown（实测 96k 文本末批 128ms）。
-        _active_text = str(block.get("text") or "")
-        _wants_split = ctx.streaming and block.get("type") == "text" and idx == active_index
-        if _wants_split and not ctx.inline_groups and (
-            _text_has_protocol_tag(_active_text) or _safe_to_split(_active_text)
-        ):
-            pieces = _split_protocol_text(_active_text, ctx, flip_offset, cache)
-            if pieces:
-                out.extend(pieces)
-                flip_offset += sum(p.think_count for p in pieces)
-                continue
+        if not completed and not ctx.inline_groups and block.get("type") == "text":
+            active_text = str(block.get("text") or "")
+            if _text_has_protocol_tag(active_text) or _safe_to_split(active_text):
+                pieces = _split_protocol_text(active_text, ctx, flip_offset, cache, previous, len(out))
+                if pieces:
+                    out.extend(pieces)
+                    flip_offset += sum(p.think_count for p in pieces)
+                    continue
         kind, key = block_key(block, ctx, completed)
         # 已挂载的块仍在上一批快照中，即使其 HTML 已从 LRU 淘汰也可以直接复用。
         if completed and idx < len(previous):

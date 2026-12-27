@@ -316,3 +316,41 @@ def test_virtual_scroll_rebinds_actions_and_selection(qtbot, monkeypatch):
     })()""")
     assert js("actions") == [["select", "s209"], ["pin", "s209"], ["archive", "s209"]]
     assert js("host.querySelectorAll('.list-item').length") < 42
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
+def test_search_refreshes_text_and_patches_offscreen_rows(qtbot, monkeypatch):
+    web = import_module("plugins.history-manager.ui.history_web_page")
+    records = [{"session_id": f"s{i}", "title": f"Test {i}", "preview": "QA"} for i in range(160)]
+    monkeypatch.setattr(web, "_api", {"session.history": {"list": lambda *args: records}}.get)
+    monkeypatch.setattr(web.HistoryPage, "_snapshot", staticmethod(dict))
+    monkeypatch.setattr(web.HistoryPage, "_load_preferences", staticmethod(lambda: {"layout": "merged"}))
+    page = web.HistoryPage(context={"embedded": True})
+    qtbot.addWidget(page)
+    page.resize(300, 440)
+    page.show()
+    js = _reader(page, qtbot)
+    qtbot.waitUntil(lambda: page._ready and js("!!host.querySelector('.history')"), timeout=10000)
+    page.open_search()
+    qtbot.waitUntil(lambda: js("!!host.querySelector('.key-active')"))
+    js("""(() => {
+        window.typeTerm = value => {
+            search.input.value = value;
+            search.input.dispatchEvent(new Event('input'));
+        };
+        typeTerm('qa');
+        list.scrollToIndex(120);
+        return true;
+    })()""")
+    qtbot.waitUntil(lambda: js("host.scrollTop > 0"))
+    assert js("typeTerm('TE'); [host.scrollTop, list.items.length]") == [0, 160]
+    # 搜索中原位修改标题和摘要，旧查询应立即排除它，新查询应命中。
+    records[0] = dict(records[0], title="新标题", preview="ZX")
+    page.refresh()
+    qtbot.waitUntil(lambda: js("list.items.length === 159"))
+    assert js("typeTerm('QA'); list.items.length") == 159
+    assert js("typeTerm('zx'); list.items.map(row => row.id)") == ["s0"]
+    assert js("typeTerm('Te'); list.items[158].id") == "s159"
+    page.emit("state", {"rows": {"s159": "question"}})
+    qtbot.waitUntil(lambda: js("list.items[158].state === 'question'"))
+    assert js("host.querySelector('.key-active')._item.id") == "s1"

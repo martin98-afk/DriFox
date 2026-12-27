@@ -10,7 +10,7 @@ import time
 from typing import Dict
 
 from PyQt5.QtCore import QRectF, QSize, Qt, QTimer, pyqtSignal
-from PyQt5.QtGui import QColor, QPainter, QPixmap
+from PyQt5.QtGui import QColor, QPainter, QPixmap, QPixmapCache
 from PyQt5.QtSvg import QSvgRenderer
 from PyQt5.QtWidgets import (
     QFrame,
@@ -43,6 +43,8 @@ class _RotatingIcon(QWidget):
         super().__init__(parent)
         self._svg_path = svg_path
         self._renderer = QSvgRenderer(svg_path)
+        # 仅共享内置静态 SVG。磁盘文件可能热替换，动画 SVG 也不能按角度复用。
+        self._cacheable = svg_path.startswith(":/icons/") and self._renderer.isValid() and not self._renderer.animated()
         self._size = size
         self._angle = 0
         self._tint = None  # 浅色主题叠加色 (None=不叠加)
@@ -55,13 +57,21 @@ class _RotatingIcon(QWidget):
         self.update()
         self._redraw()
 
-    def set_tint(self, color: str = None):
+    def set_tint(self, color: str | None = None):
         """设置主题叠加色（用于浅色主题下加深图标）"""
         self._tint = color
         self._redraw()
         self.update()
 
     def _redraw(self):
+        # 32° 步进每 45 帧循环一次。同一帧的所有任务行共用 Qt 有界缓存中的原尺寸像素。
+        key = None
+        if self._cacheable:
+            key = f"drifox.task:{self._size}:{self._angle}:{self._tint}:{self._svg_path}"
+            cached = QPixmapCache.find(key)
+            if cached is not None:
+                self._last_pixmap = cached
+                return
         self._last_pixmap.fill(Qt.transparent)
         p = QPainter(self._last_pixmap)
         try:
@@ -81,6 +91,8 @@ class _RotatingIcon(QWidget):
                 tp.fillRect(self._last_pixmap.rect(), QColor(self._tint))
             finally:
                 tp.end()
+        if key is not None:
+            QPixmapCache.insert(key, self._last_pixmap)
 
     def paintEvent(self, event):
         p = QPainter(self)
@@ -106,7 +118,7 @@ class _AgentTaskRow(QFrame):
         self._start_time = time.time()
         self._is_finished = False
         self._is_expanded = False
-        self._context_info = ""  # 上下文用量信息（如 token 数）
+        self._context_info = "—"  # 尚未收到上下文用量时的占位符
 
         # 旋转图标（浅色主题时叠加半透明黑色以适配亮背景）
         self._rotating_icon = _RotatingIcon(":/icons/执行中.svg", size=16, parent=self)
@@ -116,8 +128,9 @@ class _AgentTaskRow(QFrame):
         # 硬编码 :/icons/成功.svg 是 #ffffff 描边，浅底上整片看不见）
         self._success_label = None
 
-        # 详情面板
+        # 折叠期间只记录数据。首次展开后保留控件及其信号连接。
         self._detail_panel = None
+        self._detail_style_refreshed = False
 
         self._setup_ui()
         self.setCursor(Qt.PointingHandCursor)
@@ -238,16 +251,15 @@ class _AgentTaskRow(QFrame):
 
         self._main_layout.addWidget(self._header_widget)
 
-        # ── 详情面板（默认隐藏） ──
+    def _ensure_detail_panel(self) -> QFrame:
+        """首次展开时按当前任务状态构建详情。"""
+        if self._detail_panel is not None:
+            return self._detail_panel
         self._detail_panel = QFrame(self)
         self._detail_panel.setObjectName("AgentTaskDetail")
         self._detail_panel.setStyleSheet("QFrame#AgentTaskDetail { background: transparent; border: none; }")
         self._detail_panel.setVisible(False)
-        self._setup_detail_panel()
         self._main_layout.addWidget(self._detail_panel)
-
-    def _setup_detail_panel(self):
-        """构建详情面板内容 - 横向网格布局，宽度不够自动换行"""
         Colors.refresh()
         # 使用 2 列网格布局，每个格子内含 icon+label
         detail_layout = QGridLayout(self._detail_panel)
@@ -276,15 +288,15 @@ class _AgentTaskRow(QFrame):
         detail_layout.addWidget(mdl_icon, 0, 0)
         detail_layout.addWidget(self._model_label_detail, 0, 1)
 
-        tool_icon, self._tool_label_detail = _make_item("工具", "0 次调用")
+        tool_icon, self._tool_label_detail = _make_item("工具", f"{self._tool_count} 次调用")
         detail_layout.addWidget(tool_icon, 0, 2)
         detail_layout.addWidget(self._tool_label_detail, 0, 3)
 
-        ctx_icon, self._ctx_label_detail = _make_item("上下文", "—")
+        ctx_icon, self._ctx_label_detail = _make_item("上下文", self._context_info)
         detail_layout.addWidget(ctx_icon, 1, 0)
         detail_layout.addWidget(self._ctx_label_detail, 1, 1)
 
-        elp_icon, self._elapsed_label_detail = _make_item("历史对话", "00:00")
+        elp_icon, self._elapsed_label_detail = _make_item("历史对话", self.time_label.text().removeprefix("⏱"))
         detail_layout.addWidget(elp_icon, 1, 2)
         detail_layout.addWidget(self._elapsed_label_detail, 1, 3)
 
@@ -339,6 +351,11 @@ class _AgentTaskRow(QFrame):
         self._stop_btn_detail.setCursor(Qt.PointingHandCursor)
         self._stop_btn_detail.clicked.connect(self._on_stop_clicked)
         detail_layout.addWidget(self._stop_btn_detail, 2, 2, 1, 2)
+        if self._is_finished:
+            self._stop_btn_detail.hide()
+        if self._detail_style_refreshed:
+            self._refresh_detail_style()
+        return self._detail_panel
 
     # ── 交互 ──────────────────────────────────────────
 
@@ -349,8 +366,9 @@ class _AgentTaskRow(QFrame):
 
     def _toggle_expand(self):
         """切换展开/收起"""
+        panel = self._ensure_detail_panel()
         self._is_expanded = not self._is_expanded
-        self._detail_panel.setVisible(self._is_expanded)
+        panel.setVisible(self._is_expanded)
         self._expand_indicator.setIcon(get_icon("折叠" if self._is_expanded else "展开"))
         self.toggled.emit(self.task_id)
 
@@ -364,7 +382,7 @@ class _AgentTaskRow(QFrame):
 
     def collapse(self):
         """收起详情"""
-        if self._is_expanded:
+        if self._is_expanded and self._detail_panel is not None:
             self._is_expanded = False
             self._detail_panel.setVisible(False)
             self._expand_indicator.setIcon(get_icon("展开"))
@@ -382,7 +400,7 @@ class _AgentTaskRow(QFrame):
     def sizeHint(self):
         """只返回可见部分的高度：header + 展开后的详情面板"""
         h = self._header_widget.sizeHint().height()
-        if self._is_expanded:
+        if self._is_expanded and self._detail_panel is not None:
             h += self._detail_panel.sizeHint().height()
         return QSize(self._main_layout.sizeHint().width(), h)
 
@@ -393,13 +411,13 @@ class _AgentTaskRow(QFrame):
     def set_model_name(self, model_name: str):
         """设置模型名称（运行时更新）"""
         self.model_name = model_name
-        if self._model_label_detail:
+        if self._detail_panel is not None:
             self._model_label_detail.setText(model_name or "未指定")
 
     def set_context_info(self, info: str):
         """设置上下文用量信息"""
         self._context_info = info
-        if self._ctx_label_detail:
+        if self._detail_panel is not None:
             self._ctx_label_detail.setText(info)
 
     def finish(self, success: bool = True):
@@ -434,10 +452,13 @@ class _AgentTaskRow(QFrame):
 
     def increment_tool_count(self):
         """工具调用次数 +1"""
-        self._tool_count += 1
-        self.tool_count_label.setText(f"🔧{self._tool_count}")
-        if self._tool_label_detail:
-            self._tool_label_detail.setText(f"{self._tool_count} 次调用")
+        self.set_tool_count(self._tool_count + 1)
+
+    def set_tool_count(self, count: int):
+        self._tool_count = count
+        self.tool_count_label.setText(f"🔧{count}")
+        if self._detail_panel is not None:
+            self._tool_label_detail.setText(f"{count} 次调用")
 
     def update_elapsed(self):
         """更新已用时间显示（每秒由父组件定时器驱动）"""
@@ -448,7 +469,7 @@ class _AgentTaskRow(QFrame):
         secs = elapsed % 60
         time_str = f"{mins:02d}:{secs:02d}"
         self.time_label.setText(f"⏱{time_str}")
-        if self._elapsed_label_detail:
+        if self._detail_panel is not None:
             self._elapsed_label_detail.setText(time_str)
 
     # ── 样式刷新 ──────────────────────────────────────
@@ -473,6 +494,11 @@ class _AgentTaskRow(QFrame):
         self.tool_count_label.setStyleSheet(f"color: {Colors.REALTIME_TEXT_SECONDARY}; background: transparent;")
         self.time_label.setStyleSheet(f"color: {Colors.REALTIME_TEXT_SECONDARY}; background: transparent;")
         self._expand_indicator.update()
+        self._detail_style_refreshed = True
+        if self._detail_panel is not None:
+            self._refresh_detail_style()
+
+    def _refresh_detail_style(self):
         self._model_label_detail.setStyleSheet(f"color: {Colors.REALTIME_TEXT_SECONDARY}; background: transparent;")
         self._tool_label_detail.setStyleSheet(f"color: {Colors.REALTIME_TEXT_SECONDARY}; background: transparent;")
         self._ctx_label_detail.setStyleSheet(f"color: {Colors.REALTIME_TEXT_SECONDARY}; background: transparent;")
@@ -534,8 +560,7 @@ class SubAgentCompactFloatingWidget(QWidget):
         self._rotation_angle = 0
         self._has_running = False
         # 旋转 tick 与耗时刷新都走 LoopTimer：卡片不可见 / 系统「减少动态效果」
-        # / 没有 running 行时跳过回调 —— 旋转图标每帧要重新光栅化 SVG，是这一
-        # 块最重的绘制，空转代价很高。
+        # / 没有 running 行时跳过回调，避免空转。
         self._rotation_timer = LoopTimer(self, self._ROTATION_TICK_MS, self._update_all_rotations, gate=self._rotation_needed)
         self._batch_started: bool = False
         self._hide_timer = QTimer(self)
@@ -743,10 +768,7 @@ class SubAgentCompactFloatingWidget(QWidget):
     # ── 旋转动画 ──────────────────────────────────────
 
     # [PERF] 旋转指示器刷新间隔：30ms(≈33fps) → 80ms(12.5fps)。
-    # 每行 set_rotation_angle 都会触发一次重绘（内部要重新光栅化 SVG 到
-    # QPixmap），子代理并行数较多时是这一块最重的持续开销。加载指示器对帧率
-    # 不敏感，80ms 视觉上依然顺滑；步长同步由 12° 提到 32°，保持角速度不变
-    # （80ms × 32° = 400°/s）。再叠加 LoopTimer 门控，不可见时零开销。
+    # 每 80ms 转动 32°，保持 400°/s。LoopTimer 在不可见时停止刷新。
     _ROTATION_TICK_MS = 80
     _ROTATION_STEP_DEG = 32
 
@@ -931,8 +953,7 @@ class SubAgentCompactFloatingWidget(QWidget):
 
         # 设置统计数据
         if tool_call_count > 0:
-            for _ in range(tool_call_count):
-                row.increment_tool_count()
+            row.set_tool_count(tool_call_count)
         # 设置已用时间（直接设置 label，因为 update_elapsed 在 _is_finished 后是空操作）
         if elapsed_seconds > 0:
             import time as _time
@@ -942,8 +963,6 @@ class SubAgentCompactFloatingWidget(QWidget):
             secs = elapsed_seconds % 60
             time_str = f"{mins:02d}:{secs:02d}"
             row.time_label.setText(f"⏱{time_str}")
-            if hasattr(row, "_elapsed_label_detail") and row._elapsed_label_detail:
-                row._elapsed_label_detail.setText(time_str)
 
         # 设置模型名称（详情面板显示）
         if model_name:

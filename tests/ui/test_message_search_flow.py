@@ -41,6 +41,15 @@ def test_search_submit_and_switch_session(ui_app, qtbot, ui_capture):
             ),
             timeout=2000,
         )
+        # 在一轮查询内连续定位，按键与按钮共用计数，焦点仍留在输入框。
+        qtbot.keyClick(bar.input, Qt.Key.Key_Down)
+        assert bar.result_label.text() == "1/12"
+        qtbot.keyClick(bar.input, Qt.Key.Key_F3)
+        assert bar.result_label.text() == "2/12"
+        qtbot.keyClick(bar.input, Qt.Key.Key_F3, Qt.KeyboardModifier.ShiftModifier)
+        assert bar.result_label.text() == "1/12"
+        qtbot.keyClick(bar.input, Qt.Key.Key_Up)
+        assert bar.result_label.text() == "12/12"
         bar.input.setText("不应跨会话执行")
         chat._create_new_session()
         qtbot.waitUntil(bar.isHidden)

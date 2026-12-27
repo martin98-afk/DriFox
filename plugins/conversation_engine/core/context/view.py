@@ -15,12 +15,13 @@ from typing import Any, Dict, List, Optional, Tuple
 from ...dependencies import base_tokens
 from ...contracts.context_policy import SummaryCandidates, SummaryRequest, user_text
 
+
 def _msg_fingerprint(msg: Any) -> Tuple:
     """单条消息的轻量内容指纹：仅覆盖 token 计算消费的字段。
 
     用于 replace_messages 的增量对齐。单向保守：指纹相等 ⇒ per_message_tokens
     结果必相等（指纹不等也可能 token 相等——只多算不错算）。
-    tuple 内直接持有原 str/list 引用（不复制内容），比较走 ==（str 为 memcmp
+    tuple 内复用原 str，嵌套列表只快照计量字段，比较走 ==（str 为 memcmp
     级），远廉于 tiktoken 重编码。覆盖字段与 _compute_message_tokens 一致：
     role / content(None|str|list[type,text]) / reasoning_content / tool_calls
     (name+arguments) / tool_call_id。
@@ -33,18 +34,16 @@ def _msg_fingerprint(msg: Any) -> Tuple:
     elif isinstance(content, str):
         c_sig = content
     elif isinstance(content, list):
-        c_sig = tuple(
-            (it.get("type"), it.get("text", "")) if isinstance(it, dict) else None
-            for it in content
-        )
+        c_sig = tuple((it.get("type"), it.get("text", "")) if isinstance(it, dict) else None for it in content)
     else:
-        c_sig = str(content)
+        # 计量器忽略其余类型，不能与同名字符串共用指纹。
+        c_sig = None
     tool_calls = msg.get("tool_calls")
     if tool_calls and isinstance(tool_calls, list):
         tc_sig = tuple(
             (
-                (tc.get("function") or {}).get("name") or "",
-                (tc.get("function") or {}).get("arguments") or "",
+                str((tc.get("function") or {}).get("name") or ""),
+                str((tc.get("function") or {}).get("arguments") or ""),
             )
             if isinstance(tc, dict)
             else None
@@ -53,13 +52,14 @@ def _msg_fingerprint(msg: Any) -> Tuple:
     else:
         tc_sig = None
     return (
-        msg.get("role", ""),
+        str(msg.get("role") or ""),
         c_sig,
         user_text(msg, "") if msg.get("params") else None,
         msg.get("reasoning_content"),
         tc_sig,
-        msg.get("tool_call_id"),
+        str(msg.get("tool_call_id") or ""),
     )
+
 
 @dataclass
 class TierStat:
@@ -73,6 +73,7 @@ class TierStat:
     cache_impact: str = ""
     note: str = ""
     skipped: bool = False  # True = 抛错被跳过
+
 
 @dataclass
 class ContextView:
@@ -103,7 +104,7 @@ class ContextView:
     reported_tokens: int | None = None
 
     # used_tokens 惰性估算 + per-message 增量数组：与 messages 平行的指纹/单条
-    # token 数组，replace_messages 按「共同前缀+后缀」对齐，仅重算被改条目，
+    # token 数组，replace_messages 等长时按位置、变长时按共同前后缀对齐，仅重算被改条目，
     # 未改条目直接复用 —— 消除 tier 每层 applied 后的下层整表重算（tier 产出
     # 新列表使 count_messages_tokens 的 is 身份缓存必然 MISS）。
     _used_cache: Optional[int] = field(default=None, repr=False, compare=False)
@@ -122,7 +123,7 @@ class ContextView:
     def replace_messages(self, new_messages: List[Dict[str, Any]]) -> None:
         """唯一允许的 messages 写入口：增量维护 token 数组并同步 used 缓存。
 
-        增量对齐（共同前缀+后缀）：指纹相等的条目直接复用旧单条 token，仅重算
+        增量对齐：指纹相等的条目直接复用旧单条 token，仅重算
         被改条目（追加/替换/删头等 tier 常见形态各只付被改部分的成本）。对齐
         任何异常回退全量重算，语义与旧实现（count_messages_tokens 整表）一致。
         """
@@ -148,41 +149,47 @@ class ContextView:
         """
         msgs = self.messages
         self._msg_fps = [_msg_fingerprint(m) for m in msgs]
-        self._per_msg_tokens = [base_tokens.per_message_tokens(m) for m in msgs]
+        # 只在本批内解析服务入口，下一次投影仍跟随插件热更新。
+        self._per_msg_tokens = list(map(base_tokens.per_message_tokens, msgs)) if msgs else []
         self._used_cache = max(0, sum(self._per_msg_tokens))
 
     def _refresh_tokens_incremental(self, old_msgs: List[Dict[str, Any]]) -> None:
-        """前缀+后缀对齐的增量重算：被改条目才付 token 成本。
-
-        old 数组无效（首次/长度失配，含外部绕过 replace_messages 改写 messages
-        的防御）时退化为全量建档。对齐判据是指纹相等；中间段新条目按位重算。
-        """
+        """等长投影可能分散修改大量工具结果。增删消息时仍对齐共同前后缀。"""
         new_msgs = self.messages
         old_fps = self._msg_fps
-        if not old_fps or len(old_fps) != len(old_msgs):
+        if not old_fps or len(old_fps) != len(old_msgs) or len(self._per_msg_tokens) != len(old_fps):
             self._rebuild_tokens()
             return
-        n_cmp = min(len(old_msgs), len(new_msgs))
-        pre = 0
-        while pre < n_cmp and _msg_fingerprint(new_msgs[pre]) == old_fps[pre]:
-            pre += 1
-        suf = 0
-        while suf < n_cmp - pre and _msg_fingerprint(new_msgs[-1 - suf]) == old_fps[-1 - suf]:
-            suf += 1
-        new_len = len(new_msgs)
-        new_fps: List[Tuple] = []
-        new_tokens: List[int] = []
-        for i, m in enumerate(new_msgs):
-            if i < pre:
-                new_fps.append(old_fps[i])
-                new_tokens.append(self._per_msg_tokens[i])
-            elif i >= new_len - suf:
-                j = len(old_msgs) - (new_len - i)
-                new_fps.append(old_fps[j])
-                new_tokens.append(self._per_msg_tokens[j])
-            else:
-                new_fps.append(_msg_fingerprint(m))
-                new_tokens.append(base_tokens.per_message_tokens(m))
+
+        # 即使消息对象相同也要重新取指纹，防止嵌套字段被原地改写。
+        if len(new_msgs) == len(old_fps):
+            new_fps = old_fps.copy()
+            new_tokens = self._per_msg_tokens.copy()
+            count = None
+            for i, msg in enumerate(new_msgs):
+                fp = _msg_fingerprint(msg)
+                if fp != old_fps[i]:
+                    if count is None:
+                        count = base_tokens.per_message_tokens
+                    new_fps[i] = fp
+                    new_tokens[i] = count(msg)
+        else:
+            pre = 0
+            limit = min(len(old_fps), len(new_msgs))
+            while pre < limit and _msg_fingerprint(new_msgs[pre]) == old_fps[pre]:
+                pre += 1
+            old_end, new_end = len(old_fps), len(new_msgs)
+            while old_end > pre and new_end > pre and old_fps[old_end - 1] == _msg_fingerprint(new_msgs[new_end - 1]):
+                old_end -= 1
+                new_end -= 1
+            new_fps = old_fps[:pre]
+            new_tokens = self._per_msg_tokens[:pre]
+            if new_end > pre:
+                changed = new_msgs[pre:new_end]
+                new_fps.extend(map(_msg_fingerprint, changed))
+                new_tokens.extend(map(base_tokens.per_message_tokens, changed))
+            new_fps.extend(old_fps[old_end:])
+            new_tokens.extend(self._per_msg_tokens[old_end:])
         self._msg_fps = new_fps
         self._per_msg_tokens = new_tokens
         self._used_cache = max(0, sum(new_tokens))

@@ -28,6 +28,8 @@ from typing import Any, Dict, List, Optional
 
 from loguru import logger
 
+from ..contracts.storage import SessionUsageReadCapability
+
 _DEFAULT_DAYS = 368  # 53 周 × 7 天 - 3，与热力图列对齐
 _BACKFILL_VERSION = "3"  # 修正旧版重启前后漏记，单列记录未上报缓存明细的输入
 
@@ -158,19 +160,31 @@ def _contribution(messages) -> Dict[str, Any]:
             continue
         if inp <= 0 and out <= 0:
             continue
-        day = _message_day(msg)
-        if day is None:
-            continue
-        day_iso = day.isoformat()
-        slot = days.setdefault(day_iso, [0, 0])
+        # 只有 _message_day 校验过的规范日期才在 days 里。缺失或异常时间仍逐条走 ts_ms 回退。
+        stamp = msg.get("timestamp")
+        day_iso = stamp[:10] if isinstance(stamp, str) else ""
+        slot = days.get(day_iso)
+        if slot is None:
+            day = _message_day(msg)
+            if day is None:
+                continue
+            day_iso = day.isoformat()
+            slot = days.setdefault(day_iso, [0, 0])
+            cache.setdefault(day_iso, [0, 0, 0, 0])
+            models.setdefault(day_iso, {})
+        cslot = cache[day_iso]
+        by_model = models[day_iso]
         slot[0] += inp
         slot[1] += out
-        cslot = cache.setdefault(day_iso, [0, 0, 0, 0])
-        for i, count in enumerate(_cache_totals(usage, inp)):
-            cslot[i] += count
+        read, written, plain, unknown = _cache_totals(usage, inp)
+        cslot[0] += read
+        cslot[1] += written
+        cslot[2] += plain
+        cslot[3] += unknown
         model = str(msg.get("model_name") or "").strip() or "未知模型"
-        by_model = models.setdefault(day_iso, {})
-        mslot = by_model.setdefault(model, [0, 0])
+        mslot = by_model.get(model)
+        if mslot is None:
+            mslot = by_model[model] = [0, 0]
         mslot[0] += inp
         mslot[1] += out
     return {"days": days, "cache": cache, "models": models}
@@ -340,13 +354,16 @@ def _ready_engine():
 def _read_contribution(db, engine, sid: str) -> dict:
     if getattr(engine, "id", None) == "sqlite":
         # get_full_messages 把读取失败和空会话都返回为 []。只有确认已删除时才能撤销旧统计。
-        session = engine.get_full_session(sid)
-        if session is None:
+        if isinstance(engine, SessionUsageReadCapability):
+            messages = engine.get_usage_messages(sid)
+        else:
+            session = engine.get_full_session(sid)
+            messages = session.get("messages") if session is not None else None
+        if messages is None:
             ok, rows = db.execute_sql("SELECT 1 FROM sessions WHERE session_id=?", (sid,))
             if ok and not rows:
                 return {}
             raise RuntimeError("会话暂时无法读取")
-        messages = session.get("messages")
     else:
         messages = engine.get_full_messages(sid)
     if not isinstance(messages, list):
@@ -620,12 +637,15 @@ def collect_daily_usage(today: Optional[_dt.date] = None, days: int = _DEFAULT_D
     cache = [0, 0, 0, 0]
     start_iso = start.isoformat()
     end_iso = today.isoformat()
+    read_usage = (
+        engine.get_usage_messages if isinstance(engine, SessionUsageReadCapability) else engine.get_full_messages
+    )
     for light in _iter_sessions(engine, start_iso):
         sid = str(light.get("session_id") or "")
         if not sid or not light.get("message_count"):
             continue
         try:
-            messages = engine.get_full_messages(sid)
+            messages = read_usage(sid)
         except Exception:
             continue
         if not isinstance(messages, list):

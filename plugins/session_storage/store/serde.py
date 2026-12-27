@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import os
 from compression import zstd  # PEP 784, Python 3.14+
+from threading import local
 from typing import Any
 
 import orjson
@@ -52,6 +53,10 @@ _VERSION_V1 = b"\x01"  # 协议版本号（当前为 1）
 # 3 是 sweet spot：压缩速度比 gzip 快 3-5 倍，压缩率相当
 DEFAULT_COMPRESSION_LEVEL = 3
 
+# 常规消息每线程只保留一个工作区。大附件和归档级别走独立实例，避免长期占用大块内存。
+_MAX_REUSE_BYTES = 128 * 1024
+_compression_state = local()
+
 
 def _zstd_compress(raw: bytes, level: int = DEFAULT_COMPRESSION_LEVEL) -> bytes:
     """
@@ -64,12 +69,19 @@ def _zstd_compress(raw: bytes, level: int = DEFAULT_COMPRESSION_LEVEL) -> bytes:
     Returns:
         完整 zstd frame 字节流
     """
-    compressor = zstd.ZstdCompressor(level=level)
+    reuse = type(level) is int and level == DEFAULT_COMPRESSION_LEVEL and len(raw) <= _MAX_REUSE_BYTES
+    # 取出后只在完整帧结束时归还。异常或重入不能把半帧带到下一条消息。
+    compressor = vars(_compression_state).pop("encoder", None) if reuse else None
+    if compressor is None:
+        compressor = zstd.ZstdCompressor(level=level)
     compressor.set_pledged_input_size(len(raw))
-    return compressor.compress(raw) + compressor.flush()
+    frame = compressor.compress(raw) + compressor.flush()
+    if reuse:
+        _compression_state.encoder = compressor
+    return frame
 
 
-def _zstd_decompress(payload: bytes) -> bytes:
+def _zstd_decompress(payload: bytes | memoryview) -> bytes:
     """
     zstd 解压（PEP 784 streaming API 封装）
 
@@ -133,7 +145,9 @@ def deserialize(data) -> Any:
                 f"[serde] Unsupported zstd payload version: {version!r} "
                 f"(expected {_VERSION_V1!r})"
             )
-        payload = data[5:]
+        # 大消息直接借用 SQLite 返回的不可变字节，避免解压时同时持有两份压缩正文。
+        # 短消息的切片比构建视图更便宜，可变输入也保留原来的复制语义。
+        payload = memoryview(data)[5:] if type(data) is bytes and len(data) >= 4096 else data[5:]
         raw = _zstd_decompress(payload)
         return _json_loads(raw)
 
