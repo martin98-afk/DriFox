@@ -253,6 +253,8 @@ live_ui_styles = (("_nav_search", "_nav_search_style"), ("_nav_frame", "_nav_fra
 
 修改 QWidget 的 `__init__` 时，前端会为已有实例补齐新增的、在构造器正文中直接且唯一赋值的字面量字段，例如 `self._cache_pending = False` 和 `self._hit_flash = None`。每个实例单独构造列表或字典，已有值、类属性和描述符保持不变。条件分支内的赋值、函数调用等复杂表达式不自动执行。所有受影响窗口先补齐字段，再进入刷新回调。失败时撤销这一轮新加的字段。已成功发布的实例状态不会因为删除一行源码而自动清空。
 
+若控件没有自定义 `migrate_live` / `refresh_live`，Qt 适配器还能补装直接导入的 `self.clock = QElapsedTimer()` 和 `self.timer = QTimer(self)`，支持常量间隔、单次模式、计时精度和 `self.timer.timeout.connect(self.tick)`。不自动启动定时器。变更方法直接读取的新增构造字段未补齐时，回执返回 `missing_instance_field` 并撤销整批修改。
+
 需要转换旧数据时可实现下面的控件方法。对既有值的修改要先登记撤销动作。迁移和校验方法都须同步返回 `True`，否则中止该组更新。
 
 ```python
@@ -277,12 +279,14 @@ capsule_layout.addWidget(host.probe_button)
 保存后，已打开窗口的附件按钮旁会出现新按钮，无需调用登记函数。把第二行改为 `capsule_layout.insertWidget(0, host.probe_button)` 可以移动同一个实例。撤回两行会移除本次热插入的按钮，保留原有控件。建议用明确的宿主字段和插入索引定位。
 
 - [布局更新逻辑](../../plugins/qt_frontend/widgets/live_layout.py) 读取已挂载布局模块的 `build` 和 QWidget 的 `__init__`、`setup_ui` 等构建方法里的直接语句。它只装配新增部分，不重跑整个构建方法。已有水平或垂直布局须能从 `self` 或 `host` 定位，例如 `capsule_layout = QHBoxLayout(host._toolbar_capsule)`。支持 `addWidget` 或固定索引的 `insertWidget`、简单字面量参数、部分展示设置及按钮直接连接宿主方法。
-- 可在同一个已加载文件中新增简单的 Qt 子类，例如 `class QuickProbe(QPushButton)`，再用 `host.probe_button = QuickProbe()` 创建。允许的直接基类由随包插件的 `system_services.live_type_bases` 指定。类体只支持普通方法、文档字符串和 `pass`，不接受装饰器、自定义元类或类体初始化代码。构造器仍会执行，避免在其中启动任务、写文件或连接长期存活的外部服务。
+- 可在同一个已加载文件中新增简单的 Qt 子类，例如 `class QuickProbe(QPushButton)`，再用 `host.probe_button = QuickProbe()` 创建。允许的直接基类由随包插件的 `system_services.live_type_bases` 指定。类体支持普通方法、文档字符串、`pass`、简单字面量及清单 `live_descriptors` 登记的信号声明，不接受任意装饰器、自定义元类或其他类体调用。构造器仍会执行，避免在其中启动任务、写文件或连接长期存活的外部服务。
 - 单独新建文件、循环或条件分支生成控件、工厂函数和无法定位的布局不保证自动显示。需要运行排列逻辑时可用前文的 `mount_row`，需要业务状态交接时可用下文的迁移或重建协议。自动移除只处理本次运行中由布局更新创建的实例。
 
 ### 重建有状态的控件
 
 [局部替换逻辑](../../plugins/qt_frontend/widgets/live_component.py) 沿 Qt 父链查找唯一持有该实例的字段。控件须是父控件布局的直接成员，可通过 `type(widget)(parent)` 创建，提供 `export_live_state()` 导出可深拷贝的业务数据，用 `restore_live_state(state)` 恢复并返回 `True`。符合条件时自动识别。上下文圆环、编码用量圆环和余额控件采用此方式。
+
+对简单叶控件，添加、删除或修改直接声明的 `pyqtSignal()` 或 `pyqtSignal(str)` 等信号会自动触发换类，不在旧类型上直接写描述符。支持未被遮蔽的 `str/int/float/bool/bytes/object` 参数；旧实例必须可以交接，不能安全替换时保留上一代。复杂类可显式升级 `LIVE_SCHEMA`，同样须满足控件交接协议。不要在模块外长期缓存旧类或旧控件引用。
 
 构造器只有新增可迁移字段时保留旧实例，其他实质变化默认触发重建。需要维护子控件别名或额外信号时可显式绑定，例如思考强度按钮。
 

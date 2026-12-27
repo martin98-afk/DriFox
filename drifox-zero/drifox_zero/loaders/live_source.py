@@ -374,7 +374,10 @@ def _install(item, value, undo):
         return
     _set(undo, owner, name, value)
     # 函数的 globals 可能经模块字典持有类本身，不能因此阻止插件旧代回收。
-    added[name] = ref(value) if isinstance(value, types.FunctionType) else value
+    if type(value) in (classmethod, staticmethod) and isinstance(item.after, _functions):
+        added[name] = (type(value), ref(value.__func__))
+    else:
+        added[name] = ref(value) if isinstance(value, types.FunctionType) else value
 
 
 def _withdraw(item, undo):
@@ -389,6 +392,12 @@ def _withdraw(item, undo):
         delattr(owner, name)
         return
     expected = added.get(name)
+    if isinstance(item.before, _functions) and isinstance(expected, tuple):
+        descriptor, fn = expected
+        current = vars(owner).get(name)
+        if type(current) is not descriptor or current.__func__ is not fn():
+            raise ValueError(f"不能在线删除已重绑定的方法 {name}")
+        expected = current
     if isinstance(expected, ReferenceType):
         expected = expected()
     if name not in added or name not in vars(owner) or vars(owner)[name] is not expected:
@@ -668,9 +677,12 @@ def _new_type(item, codes, undo):
     base = vars(module).get(node.bases[0].id)
     if not _registered(base, allowed):
         raise ValueError(f"新类型的基类未登记 {node.name}")
-    if item.before is not None and (item.previous_type is not vars(module).get(node.name)
-                                    or item.previous_type.__bases__ != (base,)):
-        raise ValueError(f"旧类型的基类已改变 {node.name}")
+    if item.before is not None:
+        previous = item.previous_type
+        if (not isinstance(previous, type) or previous is not vars(module).get(node.name)
+                or previous.__module__ != module.__name__ or previous.__qualname__ != node.name
+                or previous.__bases__ != (base,) or previous.__subclasses__()):
+            raise ValueError(f"旧类型的归属或继承关系不支持自动替换 {node.name}")
     descriptors = options.get("live_descriptors", ())
     reserved = set()
     for stmt in _doc(node.body)[1]:
@@ -785,11 +797,16 @@ def _replace(item: Change, codes, undo, *, previous_globals=None):
     first = after.decorator_list[0].lineno if after.decorator_list else after.lineno
     code = codes[qualname, first]
     if before is None:
-        if after.decorator_list or code.co_freevars not in ((), ("__class__",)):
+        wrapper = None
+        if len(after.decorator_list) == 1 and isinstance(owner, type):
+            decorator = after.decorator_list[0]
+            if isinstance(decorator, ast.Name) and decorator.id not in vars(owner) and decorator.id not in vars(item.module):
+                wrapper = {"classmethod": classmethod, "staticmethod": staticmethod}.get(decorator.id)
+        if (after.decorator_list and wrapper is None) or code.co_freevars not in ((), ("__class__",)):
             raise ValueError(f"不能在线创建带装饰器或闭包的方法 {qualname}")
         closure = (types.CellType(owner),) if code.co_freevars else None
         reference = fn = types.FunctionType(code, vars(item.module), name, closure=closure)
-        _install(item, fn, undo)
+        _install(item, wrapper(fn) if wrapper else fn, undo)
     else:
         if type(before) is not type(after) or not _same(before.decorator_list, after.decorator_list):
             raise ValueError(f"方法类型或装饰器发生变化 {qualname}")

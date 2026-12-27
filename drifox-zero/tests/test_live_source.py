@@ -618,6 +618,23 @@ def __drifox_health__(): return False
         self.assertIs(seen[0].previous_type, old)
         self.assertIsNot(old, module.Leaf)
 
+    def test_new_builtin_method_descriptors_are_reversible(self):
+        extra = ('    @classmethod\n    def create(cls): return cls()\n'
+                 '    @staticmethod\n    def double(x=3): return x*2\n')
+        self.make_file('view.py', SOURCE + extra)
+        self.assertTrue(self.refresh(self.path))
+        obj = self.view.View.create()
+        self.assertIs(type(obj), self.view.View)
+        self.assertEqual(obj.double(), 6)
+        self.make_file('view.py', SOURCE)
+        self.assertTrue(self.refresh(self.path))
+        self.assertFalse(hasattr(obj, 'create'))
+        self.assertFalse(hasattr(obj, 'double'))
+        self.view.classmethod = lambda fn: self.fail('不得执行遮蔽的装饰器')
+        self.make_file('view.py', SOURCE + extra)
+        with self.assertRaises(ValueError):
+            self.refresh(self.path)
+
     def test_enum_table_never_resolves_arbitrary_attributes(self):
         from enum import Enum
 

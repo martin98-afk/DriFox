@@ -336,8 +336,8 @@ def refresh(changes, undo):
         return
     if QThread.currentThread() is not app.thread():
         raise RuntimeError("界面更新必须在 Qt 主线程执行")
-    from drifox_zero.live_instances import check_fields, count, instance_plan, seed_fields
-    from .widgets.live_component import migrate, validate_widget
+    from drifox_zero.live_instances import check_fields, count
+    from .widgets.live_component import instance_plan, migrate, seed_fields, validate_widget
 
     suspend_customization(undo)
     affected = defaultdict(list)

@@ -6,6 +6,7 @@ import inspect
 from PyQt5.QtCore import QElapsedTimer, QTimer, Qt
 
 from drifox_zero.live_instances import MigrationError, count
+from .live_component import _writes
 
 
 def _field(node):
@@ -51,6 +52,7 @@ def migrate_timers(widget, changes, undo):
         if change.name != "__init__" or not isinstance(change.after, ast.FunctionDef):
             continue
         old = {_field(n) for n in ast.walk(change.before) if isinstance(n, ast.Attribute)} if change.before else set()
+        writes = _writes(change.after)
         timers = {}
         for stmt in change.after.body:
             if any(isinstance(n, ast.Return) for n in ast.walk(stmt)):
@@ -63,7 +65,7 @@ def migrate_timers(widget, changes, undo):
                 factory = vars(change.module).get(call.func.id)
                 if factory is not QElapsedTimer and factory is not QTimer:
                     continue
-                if field in vars(widget) or any(field in vars(t) for t in type(widget).__mro__):
+                if writes[field] != 1 or field in vars(widget) or any(field in vars(t) for t in type(widget).__mro__):
                     raise MigrationError(change, "resource_conflict", field)
                 if factory is QElapsedTimer and not call.args and not call.keywords:
                     resource = QElapsedTimer()

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ast
+from collections import Counter
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
@@ -10,8 +12,6 @@ from weakref import ref
 from PyQt5 import sip
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QWidget
-
-from drifox_zero.live_instances import MigrationError, count
 
 
 @dataclass(frozen=True)
@@ -60,6 +60,27 @@ def binding_for(widget):
                 found = _Binding(ref(owner), name, ("__init__",), None, ())
         owner = owner.parentWidget()
     return found
+
+
+def _writes(node):
+    """定时器自动迁移只接受一次写入，避免把分支中的重复声明误认为独立资源。"""
+    return Counter(
+        field.attr for field in ast.walk(node)
+        if isinstance(field, ast.Attribute) and isinstance(field.value, ast.Name)
+        and field.value.id == "self" and isinstance(field.ctx, (ast.Store, ast.Del))
+    )
+
+
+def instance_plan(changes):
+    from drifox_zero.live_instances import instance_plan as plan
+
+    return plan(changes)
+
+
+def seed_fields(widget, defaults, undo):
+    from drifox_zero.live_instances import seed_fields as seed
+
+    seed(widget, defaults, undo)
 
 
 def _discard(widget):
@@ -157,6 +178,8 @@ def _replace(widget, binding, undo, *, replacement=None):
     for attr, child in binding.aliases:
         undo.callback(setattr, owner, attr, vars(owner)[attr])
         setattr(owner, attr, vars(candidate)[child])
+    from drifox_zero.live_instances import count
+
     undo.after_commit(commit)
     count(undo, "instances_rebuilt")
 
@@ -172,6 +195,8 @@ def rebuild_widget(widget, undo):
 
 def migrate(widget, changes, changed, undo):
     """返回 True 表示原实例已交给替换事务，不可继续回放它的展示属性。"""
+    from drifox_zero.live_instances import MigrationError
+
     fields = vars(widget)
     if fields.get("_live_retired"):
         return True

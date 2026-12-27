@@ -300,6 +300,14 @@ macOS 的 CPython 原生 kqueue 循环在插件连续初始化、重启和清理
 
 同步入口 `apply` 可返回一个清理函数。引擎不会自动回滚插件自行写入的文件、网络请求或自行启动的线程。能力声明负责约束可见接口，运行不可信 Python 代码仍需进程级隔离。Python 接口不直接加载 Cordis 的 JavaScript 模块。
 
+## 随包源码更新与存量对象
+
+普通方法更新不需要注册迁移钩子。需要保留运行状态时，可为类声明整数 `LIVE_SCHEMA`，用 `drifox_zero.live.LiveObject` 持有实例。共享写入用 `shared=True` 及 `invoke`。同一类型更新时，受管对象先补齐构造器中新加、无条件且唯一赋值的字面量字段；复杂资源可由 `migrate_live(self, *, changes, undo)` 负责。用 `undo.callback` 注册回滚，`undo.after_commit` 只做提交后清理。可选的 `validate_live(self)` 与迁移钩子都须同步返回 `True`。变更方法直接读取的新字段仍缺失时，事务拒绝发布。检查不扫描未登记的实例，也不推断条件初始化、动态属性或外部副作用。
+
+显式变更 `LIVE_SCHEMA` 走 `dump_live()` / `restore_live(version, data)` 的整类交接。宿主也可通过 `system_services.refresh` 获取 `(changes, undo)`，用 `change.previous_type` 定位自己管理的旧实例。若需让新描述符触发自动换类，用 `live_type_bases` 和 `live_descriptors` 分别登记已加载的直接基类和描述符类型，格式为 `模块:类型`。只给受信类型声明此权限。服务提供者可用 `live_service_descriptors` 登记 `服务名.成员名`，用于原类已存在同类型描述符的无参声明。
+
+`drifox_zero.loaders.live_source.reload_status(name)` 在提交成功后给出 `methods_replaced`、`fields_migrated`、`instances_checked`、`instances_rebuilt` 和 `signals_connected`。计数只包含引擎和适配器明确记录的操作，不包含自定义代码内部的动作。`validation=not_applicable` 表示没有实例检查或重建。失败查看 `stage`、`reason`、`file` 和 `symbol`。
+
 ## 验证
 
 ```bash
