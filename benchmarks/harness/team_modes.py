@@ -60,7 +60,7 @@ def _handler(root, headers, gate, records, cap):
     lock = threading.Lock()
 
     class Proxy(BaseHTTPRequestHandler):
-        def log_message(self, *_):
+        def log_message(self, format, *args):
             pass
 
         def do_POST(self):
@@ -78,7 +78,7 @@ def _handler(root, headers, gate, records, cap):
                     write(root / "aborted", "request_limit")
                     self.send_error(429)
                     return
-                rec = dict(
+                rec: dict = dict(
                     start=time.monotonic(),
                     follow_up=(root / "follow-up").is_file(),
                     title=any(
@@ -149,6 +149,8 @@ def _worked(case, first, second):
     def times(events, tool, name):
         return [e["time"] for e in events if e["tool"] == tool and e["file"] == name]
 
+    if case == "audit":
+        return bool(times(first, "read", "mail.csv") and times(second, "read", "usage.csv"))
     if case == "review":
         return bool(times(first, "read", "shipping.py") and times(second, "read", "credits.py"))
     writes = times(first, "write", CASES[case].artifact)
@@ -192,6 +194,7 @@ def _mode_ok(mode, events, result, case):
             and sub == set(result["sub_finished"])
             and agents == {"build", "review"}
             and result["sub_notices"] >= 2
+            and not result.get("sub_errors")
             and _worked(case, work, work)
         )
     if mode == "threads":
@@ -235,6 +238,7 @@ def _outcome(mode, case, evidence, result, events, requests):
             and result.get("board_rows", 0) == len(result["tasks"])
             and result.get("restored_agent") == "build"
             and result.get("follow_up", True)
+            and result.get("former_member_open", True)
         )
     )
     transport_ok = bool(measured) and all(
@@ -267,7 +271,8 @@ def run(mode, case, out, headers, *, timeout=180, cap=45, follow_up=False):
 
     @contextmanager
     def setup(project, root):
-        del project
+        if follow_up:
+            shutil.copy2(project / "tools/verify_zero_team.py", root / "tools")
         print("trial", mode, case, root, flush=True)
         for folder in ("events", "requests", "data/workspaces/默认项目"):
             (root / folder).mkdir(parents=True)
@@ -343,14 +348,77 @@ def run(mode, case, out, headers, *, timeout=180, cap=45, follow_up=False):
     return row
 
 
+def _sequence(rounds):
+    """相邻两轮反序运行，避免总让同一模式先跑。每次只启动一个实例。"""
+    schedule = (
+        ("orders", "team"),
+        ("review", "single"),
+        ("orders", "subagents"),
+        ("review", "threads"),
+        ("orders", "single"),
+        ("review", "team"),
+        ("orders", "threads"),
+        ("review", "subagents"),
+        ("sql", "subagents"),
+        ("sql", "single"),
+        ("sql", "threads"),
+        ("sql", "team"),
+        ("audit", "team"),
+        ("audit", "threads"),
+        ("audit", "single"),
+        ("audit", "subagents"),
+    )
+    for n in range(rounds):
+        for case, mode in reversed(schedule) if n % 2 else schedule:
+            yield n + 1, case, mode
+
+
+def run_matrix(out, headers, *, rounds=1):
+    out.mkdir(parents=True, exist_ok=False)
+    results = []
+    for number, case, mode in _sequence(rounds):
+        tag = f"round-{number}-{case}-{mode}"
+        score = run(mode, case, out / tag, headers)
+        row = {
+            k: score[k]
+            for k in (
+                "case",
+                "mode",
+                "elapsed",
+                "passed",
+                "score",
+                "mode_ok",
+                "ui_ok",
+                "transport_ok",
+                "requests",
+                "usage",
+                "stop",
+            )
+        }
+        row["round"] = number
+        row["missed"] = [key for key, v in score["checks"].items() if not v]
+        results.append(row)
+        _store(out / "results.json", results)
+        if score["stop"] != "idle" or not score["transport_ok"]:
+            break
+    return len(results) == rounds * len(CASES) * len(MODES) and all(r["passed"] for r in results)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true", required=True)
-    parser.add_argument("--mode", choices=MODES, required=True)
-    parser.add_argument("--case", choices=CASES, required=True)
+    choices = parser.add_mutually_exclusive_group(required=True)
+    choices.add_argument("--mode", choices=MODES)
+    choices.add_argument("--matrix", action="store_true", help="串行跑完全部模式和题目。每轮启动 16 次。")
+    parser.add_argument("--rounds", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--case", choices=CASES)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--follow-up", action="store_true")
     args = parser.parse_args()
+    if args.matrix and (args.case or args.follow_up):
+        parser.error("--matrix 不与 --case 或 --follow-up 共用")
+    if args.mode and (not args.case or args.rounds != 1):
+        parser.error("单次运行需要 --mode 与 --case，重复轮次仅用于 --matrix")
     access = os.getenv("DRIFOX_CODEBUDDY_ACCESS_TOKEN")
     if not access:
         parser.error("请提供临时 DRIFOX_CODEBUDDY_ACCESS_TOKEN，仅用于 CodeBuddy HY。")
@@ -360,8 +428,11 @@ def main():
         **import_module("plugins.system-providers.providers.codebuddy")._EXTRA_HEADERS,
         "Authorization": f"Bearer {access}",
     }
-    row = run(args.mode, args.case, args.out, headers, follow_up=args.follow_up)
-    if not row["passed"]:
+    if args.matrix:
+        passed = run_matrix(args.out, headers, rounds=args.rounds)
+    else:
+        passed = run(args.mode, args.case, args.out, headers, follow_up=args.follow_up)["passed"]
+    if not passed:
         raise SystemExit(1)
 
 

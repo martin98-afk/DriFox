@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict, Optional
 
-from .config import ConversationConfig
+from .config import ConversationConfig, PermissionStrategy, filter_interactive_tools
 from .core import ConversationCore
 from .executor import ConversationExecutor
 
@@ -40,6 +40,21 @@ class ConversationStackImpl:
             session_manager=session_manager,
         )
 
+    def create_config(
+        self, *, permission_strategy: str, hook_policy_id: str | None = None, agent_runtime: str = ""
+    ) -> ConversationConfig:
+        """插件执行栈使用独立审计。无效的权限策略在执行前报错。"""
+        return ConversationConfig(
+            permission_strategy=PermissionStrategy(permission_strategy),
+            hook_policy_id=hook_policy_id,
+            primary_runtime=True,
+            isolated_runtime=True,
+            agent_runtime=agent_runtime,
+        )
+
+    def filter_tools(self, tools: list[dict], *, permission_strategy: str) -> list[dict]:
+        return filter_interactive_tools(tools, PermissionStrategy(permission_strategy))
+
     def create_executor(
         self,
         core: ConversationCore,
@@ -49,7 +64,7 @@ class ConversationStackImpl:
     ) -> ConversationExecutor:
         return ConversationExecutor(
             core=core,
-            config=config,
+            config=config if config is not None else self.create_config(permission_strategy="auto_deny"),
             tool_executor=tool_executor,
             agent_manager=agent_manager,
         )

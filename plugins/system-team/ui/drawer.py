@@ -168,17 +168,17 @@ class _RunDelegate(QStyledItemDelegate):
         return QSize(1, self.height)
 
     def paint(self, painter, option, index):
-        rid = index.data(Qt.UserRole)
+        rid = index.data(Qt.ItemDataRole.UserRole)
         info = self.drawer.runs.get(rid)
-        if not info:
+        if not info or painter is None:
             return
         painter.save()
         try:
             painter.setRenderHint(QPainter.Antialiasing)
             r = option.rect.adjusted(1, 2, -1, -2)
-            selected = bool(option.state & QStyle.State_Selected)
-            painter.setPen(Qt.NoPen)
-            if selected or option.state & QStyle.State_MouseOver:
+            selected = bool(option.state & QStyle.StateFlag.State_Selected)
+            painter.setPen(Qt.PenStyle.NoPen)
+            if selected or option.state & QStyle.StateFlag.State_MouseOver:
                 painter.setBrush(parse_color(Colors.CARD_BG_SOLID if selected else Colors.HOVER_BG_STRONG))
                 painter.drawRoundedRect(r, 10, 10)
             dark = parse_color(Colors.TEXT_PRIMARY).lightness() > 128
@@ -191,15 +191,17 @@ class _RunDelegate(QStyledItemDelegate):
             painter.drawRoundedRect(avatar, 9, 9)
             painter.setPen(accent)
             painter.setFont(self.title)
-            painter.drawText(avatar, Qt.AlignCenter, info["label"][:1].upper() or "团")
+            painter.drawText(avatar, Qt.AlignmentFlag.AlignCenter, info["label"][:1].upper() or "团")
             left = avatar.right() + 11
-            width = max(0, r.right() - left - 10 - (self.drawer.actions.width() if selected else 0))
-            align = Qt.AlignVCenter | Qt.AlignLeft
+            width = max(0, r.right() - left - 10 - (self.drawer.run_actions.width() if selected else 0))
+            align = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
             top = r.center().y() - (self.tm.height() + self.fm.height() + 2) // 2
             painter.setPen(parse_color(Colors.TEXT_PRIMARY))
             title = info["title"]
             painter.drawText(
-                QRect(left, top, width, self.tm.height()), align, self.tm.elidedText(title, Qt.ElideMiddle, width)
+                QRect(left, top, width, self.tm.height()),
+                align,
+                self.tm.elidedText(title, Qt.TextElideMode.ElideMiddle, width),
             )
             painter.setFont(self.body)
             y = top + self.tm.height() + 2
@@ -209,7 +211,7 @@ class _RunDelegate(QStyledItemDelegate):
                     status, Colors.TEXT_SECONDARY
                 )
             )
-            painter.setPen(Qt.NoPen)
+            painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(dot)
             painter.drawEllipse(left, y + self.fm.height() // 2 - 3, 6, 6)
             caption = status
@@ -221,7 +223,7 @@ class _RunDelegate(QStyledItemDelegate):
             painter.drawText(
                 QRect(left + 11, y, width - 11, self.fm.height()),
                 align,
-                self.fm.elidedText(caption, Qt.ElideRight, max(0, width - 11)),
+                self.fm.elidedText(caption, Qt.TextElideMode.ElideRight, max(0, width - 11)),
             )
         finally:
             painter.restore()
@@ -246,7 +248,7 @@ class OriginDrawer(QFrame):
         self.resume = button(self, "回到团队", self._open)
         self.resume.setObjectName("resumeTeam")
         self.resume.setIcon(AppIcon.CHEVRON_RIGHT_MED.qicon())
-        self.resume.setLayoutDirection(Qt.RightToLeft)
+        self.resume.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
         head.addWidget(self.resume)
         self.alert = button(self, "", self._attention)
         self.alert.setObjectName("teamAlert")
@@ -261,47 +263,58 @@ class OriginDrawer(QFrame):
         self.list.setItemDelegate(self.delegate)
         self.list.setMouseTracking(True)
         self.list.setUniformItemSizes(True)
-        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.list.setAccessibleName("本会话发起的团队")
         self.list.currentRowChanged.connect(self._actions)
         self.list.itemActivated.connect(lambda _: self._open())
         body.addWidget(self.list)
-        self.actions = QFrame(self.list.viewport())
-        self.actions.setObjectName("runActions")
-        actions = QHBoxLayout(self.actions)
+        viewport = self.list.viewport()
+        bar = self.list.verticalScrollBar()
+        assert viewport is not None and bar is not None
+        self.run_actions = QFrame(viewport)
+        self.run_actions.setObjectName("runActions")
+        actions = QHBoxLayout(self.run_actions)
         actions.setContentsMargins(0, 0, 0, 0)
         actions.setSpacing(4)
-        self.result = button(self.actions, "回执", self._result)
-        self.send = button(self.actions, "派单", self._send)
-        self.enter = button(self.actions, "进入", self._open)
-        self.enter.setLayoutDirection(Qt.RightToLeft)
+        self.result = button(self.run_actions, "回执", self._result)
+        self.send = button(self.run_actions, "派单", self._send)
+        self.enter = button(self.run_actions, "进入", self._open)
+        self.enter.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
         self.enter.setIcon(AppIcon.CHEVRON_RIGHT_MED.qicon())
         self.enter.setObjectName("enterRun")
         for btn in (self.result, self.send, self.enter):
             actions.addWidget(btn)
-        self.list.viewport().installEventFilter(self)
-        self.list.verticalScrollBar().valueChanged.connect(self._place_actions)
+        viewport.installEventFilter(self)
+        bar.valueChanged.connect(self._place_actions)
         self.refresh_style()
 
-    def eventFilter(self, watched, event):
-        if event.type() in (QEvent.Resize, QEvent.Show) and watched is self.list.viewport():
+    def eventFilter(self, a0, a1):
+        watched, event = a0, a1
+        if (
+            event is not None
+            and watched is self.list.viewport()
+            and event.type() in (QEvent.Type.Resize, QEvent.Type.Show)
+        ):
             self._place_actions()
         return super().eventFilter(watched, event)
 
     def _place_actions(self):
         index = self.list.currentIndex()
-        if not index.isValid():
-            self.actions.hide()
+        viewport = self.list.viewport()
+        if viewport is None or not index.isValid():
+            self.run_actions.hide()
             return
         rect = self.list.visualRect(index)
         narrow = rect.width() < 440
         self.send.setText("派单" if narrow else "发给 Leader")
         self.enter.setText("" if narrow else "进入")
         self.enter.setAccessibleName("进入团队")
-        self.actions.adjustSize()
-        self.actions.move(rect.right() - self.actions.width() - 9, rect.center().y() - self.actions.height() // 2)
-        self.actions.setVisible(rect.intersects(self.list.viewport().rect()))
-        self.list.viewport().update()
+        self.run_actions.adjustSize()
+        self.run_actions.move(
+            rect.right() - self.run_actions.width() - 9, rect.center().y() - self.run_actions.height() // 2
+        )
+        self.run_actions.setVisible(rect.intersects(viewport.rect()))
+        viewport.update()
 
     def refresh_style(self):
         self.delegate.refresh()
@@ -323,15 +336,17 @@ class OriginDrawer(QFrame):
             QFrame#runActions QPushButton#enterRun:hover {{ background:{Colors.HOVER_BG_STRONG}; }}
         """
         )
-        self.list.verticalScrollBar().setStyleSheet(get_unified_scrollbar_style(4))
-        self.list.viewport().setAutoFillBackground(False)
+        if (bar := self.list.verticalScrollBar()) is not None:
+            bar.setStyleSheet(get_unified_scrollbar_style(4))
+        if (viewport := self.list.viewport()) is not None:
+            viewport.setAutoFillBackground(False)
         if self.runs:
             self.list.setFixedHeight(self.delegate.height * min(len(self.runs), 4))
             self._place_actions()
 
     def selected_run(self):
         item = self.list.currentItem()
-        return item.data(Qt.UserRole) if item else ""
+        return item.data(Qt.ItemDataRole.UserRole) if item else ""
 
     def bind(self, sid, runs):
         selected = self.selected_run() if sid == self.sid else ""
@@ -353,7 +368,7 @@ class OriginDrawer(QFrame):
             if info.get("reply"):
                 text += "　上次回复 · " + " ".join(info["reply"][:120].split())
             row.setText(text)
-            row.setData(Qt.UserRole, rid)
+            row.setData(Qt.ItemDataRole.UserRole, rid)
             row.setToolTip(f"{label} · {rid}")
             if rid == selected:
                 index = i
@@ -366,10 +381,11 @@ class OriginDrawer(QFrame):
         self.alert.setVisible(bool(needs))
         self.alert.setText(f"{len(needs)} 待处理")
         self._actions()
-        if self.parentWidget() is self.controller.host:
+        parent = self.parentWidget()
+        if parent is self.controller.host:
             self.set_context(0, 300, self.queue_open)
-        else:
-            self.parentWidget()._sync_visibility()
+        elif callable(sync := getattr(parent, "_sync_visibility", None)):
+            sync()
 
     def set_context(self, width, available, queue_open):
         self.queue_open = queue_open
@@ -385,19 +401,23 @@ class OriginDrawer(QFrame):
             title = info["title"] + " · " + info["state"]
         if available < 165:
             title = f"团队 {len(self.runs)}"
-        title = self.toggle.fontMetrics().elidedText(title, Qt.ElideRight, max(55, min(230, available - 50)))
+        title = self.toggle.fontMetrics().elidedText(
+            title, Qt.TextElideMode.ElideRight, max(55, min(230, available - 50))
+        )
         self.toggle.setText(title.replace("&", "&&") + ("  ⌃" if full else "  ⌄"))
         self.strip.setVisible(full)
         self._place_actions()
 
     def _toggle(self):
         self.expanded = self.queue_open or not self.expanded
-        self.parentWidget().show_members()
+        if callable(show := getattr(self.parentWidget(), "show_members", None)):
+            show()
 
     def _attention(self):
         self.list.setCurrentRow(0)
         self.expanded = True
-        self.parentWidget().show_members()
+        if callable(show := getattr(self.parentWidget(), "show_members", None)):
+            show()
 
     def _actions(self):
         info = self.runs.get(self.selected_run(), {})
@@ -415,9 +435,9 @@ class OriginDrawer(QFrame):
         if info.get("reply"):
             box = QMessageBox(self)
             box.setWindowTitle(info["title"] + " · Leader 回执")
-            box.setTextFormat(Qt.PlainText)
+            box.setTextFormat(Qt.TextFormat.PlainText)
             box.setText(info["reply"])
-            box.setAttribute(Qt.WA_DeleteOnClose)
+            box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
             box.open()
 
     def _send(self):
@@ -565,9 +585,7 @@ class TeamDrawers:
         role = manager.get_member_agent_name(leader)
         if not role:
             return False
-        return bool(
-            manager.send_task(cur_sid, "user", role + "@" + leader, text, to_run_id=rid, origin_session=sid)
-        )
+        return bool(manager.send_task(cur_sid, "user", role + "@" + leader, text, to_run_id=rid, origin_session=sid))
 
     def tracks(self, window):
         rid = self._member_run_id(session_id(window))

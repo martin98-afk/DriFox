@@ -150,6 +150,83 @@ def test_open_member_checks_active_recipient_run_and_ambiguous_historical_labels
     select.assert_called_once_with("other-team-0001")
 
 
+@pytest.mark.parametrize("injected", [False, True])
+def test_task_quote_shows_real_delivery_preview_after_restore(injected):
+    from pathlib import Path
+    import runpy
+
+    module = runpy.run_path(str(Path(__file__).resolve().parents[2] / "plugins/system-team/ui/mail_quote.py"))
+    for kind, title, lead in (
+        ("assignment", "任务指派", ""),
+        ("completion_report", "任务汇报", "任务已完成，进度 100%。\n"),
+    ):
+        mail = {**MAIL, kind: True, "team_task_id": "T-002", "body": lead + "核对汇总表 105\n" + "详情" * 100}
+        item = message(injected)
+        original = TEXT.partition("\n\n")[2]
+        item["content"] = item["content"].replace(original, "[团队任务 T-002]\n" + mail["body"])
+        item["_team_mail"] = messages.team_mail_envelope(mail)
+        cooked = messages.normalize_message(item)
+        meta = messages.extract_team_quote_meta(cooked)
+        assert meta[kind] and "body" not in cooked["_team_mail"]
+        rendered = module["render_team_mail_quote"](meta)
+        assert f"{title} · T-002" in rendered and 'data-preview="核对汇总表 105"' in rendered
+        assert 'data-expanded="false"' in rendered and "成员会话" in rendered
+        assert cooked["content"] == item["content"]
+        assert "[团队任务 T-002]" in meta["body"]
+
+
+def test_retry_reuses_only_an_unanswered_standalone_letter_at_the_tail():
+    item = message()
+    original = messages.unanswered_team_mail
+    assert original([item], MAIL) is item
+    assert original([item, {"role": "user", "_hook_event": "PostUserMessage"}], MAIL) is item
+    for replacement in ({}, dict(MAIL, id="other"), dict(MAIL, to_window="other"), dict(MAIL, from_run_id="other")):
+        assert original([item], replacement) is None
+    assert original([message(injected=True)], MAIL) is None
+    assert original([message(legacy=True)], MAIL) is None
+    for later in ({"role": "assistant", "tool_calls": [{}]}, {"role": "tool"}, {"role": "user"}, message(injected=True)):
+        assert original([item, later], MAIL) is None
+
+
+@pytest.mark.parametrize("injected", [False, True])
+def test_open_after_leaving_requires_the_original_letter_and_both_history_records(monkeypatch, injected):
+    from plugins.qt_frontend import dependencies
+    from plugins.qt_frontend.capabilities import history_core
+
+    manager, history, host = Mock(), Mock(), Mock()
+    manager.get_member_run_id.return_value = ""
+    manager.get_members.return_value = []
+    history.get_team_sessions_by_run_id.return_value = []
+    monkeypatch.setattr(dependencies, "teams", lambda: manager)
+    monkeypatch.setattr(history_core, "_history", lambda: history)
+    original = message(injected)
+    session = SimpleNamespace(session_id=RECEIVER, metadata={"past_team_runs": ["team-A"]}, messages=[original])
+    host.session_manager.get_current_session.return_value = session
+    target = {"session_id": SENDER, "metadata": {"past_team_runs": ["team-A"]}}
+    history.peek_session_record.return_value = target
+    navigate = history_core._team_member_open(host)
+    params = dict(run_id="team-A", mail_id="letter-1", expected_session_id=RECEIVER)
+    assert navigate(SENDER, **params)
+    host._on_team_member_selected.assert_called_once_with(target)
+    host.reset_mock()
+    for change in ({"run_id": "team-B"}, {"mail_id": ""}, {"mail_id": "made-up"}, {"expected_session_id": "else"}):
+        assert not navigate(SENDER, **{**params, **change})
+    assert not navigate("", label="plan@0001", **params)
+    assert not navigate("another-sender", **params)
+    for record in (None, {**target, "metadata": {}}, {**target, "team_run_id": "team-B"}):
+        history.peek_session_record.return_value = record
+        assert not navigate(SENDER, **params)
+    history.peek_session_record.return_value = target
+    for changed in (dict(original, role="assistant"), message(legacy=True), dict(original, _hook_event="")):
+        session.messages = [changed]
+        assert not navigate(SENDER, **params)
+    session.messages = [original]
+    session.metadata = {}
+    assert not navigate(SENDER, **params)
+    host._on_team_member_selected.assert_not_called()
+    host.window()._select_team_member.assert_not_called()
+
+
 def test_team_quote_uses_shared_presentation_but_dispatches_to_member(monkeypatch):
     import html
     import json
@@ -177,10 +254,14 @@ def test_team_quote_uses_shared_presentation_but_dispatches_to_member(monkeypatc
     monkeypatch.setattr(sdk, "pool_for", pool)
     team["handle_open_session"](token, {"main_widget": view})
     pool.assert_called_once_with("system-team", surface="ui", host=view)
-    navigate.assert_called_once_with(SENDER, label="", run_id="team-A", expected_session_id=RECEIVER)
+    navigate.assert_called_once_with(
+        SENDER, label="", run_id="team-A", expected_session_id=RECEIVER, mail_id="letter-1"
+    )
     warning.assert_not_called()
     navigate.reset_mock()
-    team["handle_open_session"](json.dumps({**json.loads(token), "from_run_id": "team-B"}), {"main_widget": view})
+    malformed = {**json.loads(token), "from_run_id": "team-B"}
+    malformed.pop("mail_id")
+    team["handle_open_session"](json.dumps(malformed), {"main_widget": view})
     navigate.assert_not_called()
     warning.assert_called_once()
     external = team["render_team_mail_quote"](dict(meta, from_agent="user", label="user@1234"))

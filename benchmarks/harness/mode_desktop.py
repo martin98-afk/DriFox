@@ -2,6 +2,7 @@
 
 import json
 from time import monotonic
+from typing import Callable, cast
 
 from tools.eol_guard import write_text_keep_eol as write
 
@@ -11,9 +12,9 @@ def _events(root):
 
 
 def drive(app, root):
-    from PyQt5.QtCore import Qt
+    from PyQt5.QtCore import QPoint, Qt
     from PyQt5.QtTest import QTest
-    from PyQt5.QtWidgets import QAbstractButton
+    from PyQt5.QtWidgets import QAbstractButton, QWidget
     from drifox_zero.sdk import pool_for
 
     spec = json.loads((root / "case.json").read_bytes())
@@ -36,11 +37,15 @@ def drive(app, root):
             None,
         )
 
-    def click(w):
-        assert w and w.isVisible() and w.isEnabled()
-        QTest.mouseClick(w, Qt.LeftButton)
+    # PyQt5 将 QTest 静态函数标成了实例方法，运行时它是 C++ 命名空间。
+    mouse_click = cast(Callable[[QWidget, Qt.MouseButton, Qt.KeyboardModifier, QPoint], None], QTest.mouseClick)
+
+    def click(w, pos=None):
+        assert isinstance(w, QWidget) and w.isVisible() and w.isEnabled()
+        mouse_click(w, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint() if pos is None else pos)
 
     def snap(stage):
+        assert tm is not None
         assert tm.grab().save(str(root / f"stage-{stage}.png"))
 
     def members():
@@ -68,6 +73,7 @@ def drive(app, root):
     snap("home")
     box.insertPlainText(spec["prompt"])
     yield 100
+    entry = 0.0
     if team:
         start = monotonic()
         click(button("team-collaboration"))
@@ -120,7 +126,7 @@ def drive(app, root):
             stop = "idle"
             break
         last = state
-    finished = end if stop == "idle" else monotonic()
+    finished = end if stop == "idle" and end is not None else monotonic()
     session = chat.session_manager.get_current_session()
     messages = session.messages
     answer = chat._last_non_hook_assistant_text(session)
@@ -136,6 +142,7 @@ def drive(app, root):
         "parent": parent,
         "members": by,
         "sub_finished": list(sub._finished_tasks),
+        "sub_errors": sum(bool(task.get("error")) for task in sub._finished_tasks.values()),
         "sub_notices": sum(m.get("_hook_event") == "SubAgentFinished" for m in messages),
         "tasks": [
             {k: t.get(k) for k in ("id", "owner", "status", "depends_on")}
@@ -145,6 +152,9 @@ def drive(app, root):
         else [],
     }
     yield 420
+    if team:
+        meter = tm._team_tray.progress
+        result["progress_label"] = meter.text() if meter.isVisible() else ""
     snap("result")
     # 自动命名可能晚于主回复。计时已经停止，保留其真实用量再退出。
     if stop == "idle":
@@ -159,7 +169,7 @@ def drive(app, root):
             )
             pos = view.visualRect(tray.model.index(row, 0)).center()
             assert view.isVisible() and view.viewport().rect().contains(pos)
-            QTest.mouseClick(view.viewport(), Qt.LeftButton, pos=pos)
+            click(view.viewport(), pos)
             yield from wait(lambda: chat._current_session_id == by[role], "成员跳转")
             yield 600
             snap(role)
@@ -169,13 +179,19 @@ def drive(app, root):
         click(tm.titleBar._tabs["wp-tab:team-board"])
         yield 1050
         board = tm._content_area.currentWidget()
+        if result["tasks"]:
+            yield from wait(lambda: board.table.rowCount() == len(result["tasks"]), "任务板加载")
         result["board_rows"] = board.table.rowCount()
         if result["board_rows"]:
             board.table.selectRow(0)
+            result["board_report"] = "交付结果" in board.detail.toPlainText()
             yield 250
         snap("board")
         click(board.nav_buttons[1])
         yield 900
+        if result["tasks"]:
+            yield from wait(lambda: board.flow_model.events, "消息泳道加载")
+        result["flow_entries"] = len(board.flow_model.events)
         snap("flow")
         click(board.return_button)
         yield 470
@@ -185,8 +201,13 @@ def drive(app, root):
         disband = button("teamDisband")
         if disband and not disband.isChecked():
             click(disband)
+        leave_start = monotonic()
         click(button("teamConfirm"))
-        yield from wait(lambda: not members() and button("team-collaboration").text() == "团队", "团队退出")
+        yield from wait(
+            lambda: not members() and (entry_button := button("team-collaboration")) and entry_button.text() == "团队",
+            "团队退出",
+        )
+        result["exit_elapsed"] = round(monotonic() - leave_start, 2)
         yield 920
         snap("leave")
 
@@ -194,7 +215,8 @@ def drive(app, root):
             return [chat.history_manager.get_session_by_session_id(s) for s in by.values()]
 
         result["exit_ok"] = all(
-            s and not s.get("team_run_id") and not (s.get("metadata") or {}).get("team") for s in records()
+            s and not s.get("team_run_id") and not s.get("team_members") and not (s.get("metadata") or {}).get("team")
+            for s in records()
         )
         result["history_counts"] = [len(s.get("messages") or []) for s in records()]
         result["restored_agent"] = chat._current_agent
@@ -215,5 +237,25 @@ def drive(app, root):
                 and all(not rec.get("team_run_id") for rec in records())
             )
             snap("normal")
+            from tools.verify_zero_team import _mail_view
+
+            def delivered():
+                return _mail_view(chat, lambda data: data.get("from_window") == by["build"])
+
+            yield from wait(delivered, "原始成员来信", 7)
+            viewer = delivered()
+            assert viewer is not None
+            viewer.page().runJavaScript("document.querySelector('.smp-foot button').click()")
+            yield from wait(lambda: chat._current_session_id == by["build"], "离队后回看交付", 7)
+            yield 800
+            active = chat.session_manager.get_current_session()
+            result["former_member_open"] = (
+                not members()
+                and not chat._team_run_id
+                and active.session_id == by["build"]
+                and bool(chat._last_non_hook_assistant_text(active))
+                and button("team-collaboration").text() == "团队"
+            )
+            snap("former")
     # 成员跳转和离开阶段可能抛异常。只在整条路径正常结束后提交结果。
     write(root / "result.json", json.dumps(result, ensure_ascii=False))

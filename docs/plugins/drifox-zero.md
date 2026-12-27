@@ -218,11 +218,80 @@ live_ui_builders = ("_setup_content", "_build_side_nav")
 live_ui_styles = (("_nav_search", "_nav_search_style"), ("_nav_frame", "_nav_frame_style"))
 ```
 
+### 多个文件一起保存时如何隔离失败
+
+默认整个插件的待处理变更一起提交或回滚。随包插件可以在清单顶层用 `reload_groups` 声明经过核对的独立文件组，组名映射到插件内相对路径列表。`reload_paths` 仍决定哪些文件触发更新。当前 Qt 前端登记了隔离视图、上下文用量、输入区和侧栏四组。比如 `loaders/isolated_ui.py` 更换基类被拒绝后，单独保存 `widgets/context_usage_ring.py` 可以刷新旧窗口，隔离视图仍保留上次可用的定义。
+
+- 同组文件一起提交。引擎沿已声明文件的旧版和候选版静态导入关系合并相关组，包括没有修改的中间文件。通过宿主属性、共享状态、注册表等方式关联的代码，需要维护者放进同一组。引擎无法从 Python 源码推断所有运行时依赖。
+- 手动整包刷新、涉及清单、服务入口或未分组文件的批次继续整体处理。缺少基线、声明冲突、发现星号导入或无法确认的动态导入、超过检查预算时也不拆分。
+- 独立组失败后，只在该组或关联组再次保存时重试，整包刷新也会重试。一次保存中若有新失败，其他可独立提交的组仍会完成。用 `plugin_inspect` 查看 `qt_frontend` 的 `detail.reload`。部分成功时 `state` 为 `partial`，`applied` 和 `pending` 分别列出本次通过和仍待修复的路径。每个成功的事务单独推进 `generation`。
+
+### 已打开窗口的字段和局部控件
+
+修改 QWidget 的 `__init__` 时，前端会为已有实例补齐新增的、在构造器正文中直接且唯一赋值的字面量字段，例如 `self._cache_pending = False` 和 `self._hit_flash = None`。每个实例单独构造列表或字典，已有值、类属性和描述符保持不变。条件分支内的赋值、函数调用等复杂表达式不自动执行。所有受影响窗口先补齐字段，再进入刷新回调。失败时撤销这一轮新加的字段。已成功发布的实例状态不会因为删除一行源码而自动清空。
+
+需要转换旧数据时可实现下面的控件方法。对既有值的修改要先登记撤销动作。迁移和校验方法都须同步返回 `True`，否则中止该组更新。
+
+```python
+def migrate_live(self, *, changes, undo):
+    undo.callback(setattr, self, "_count", self._count)
+    self._count = max(0, self._count)
+    return True
+
+def validate_live_update(self):
+    return self._count >= 0
+```
+
+### 在已有布局中新增控件
+
+定义新类只会让代码可以引用它。要让它出现在窗口里，和正常 Qt 开发一样，在布局中放入一个实例。例如在 `widgets/modules/bottom_toolbar_module.py` 顶部导入 `from PyQt5.QtWidgets import QPushButton`，然后在 `BottomToolbarModule.build` 中的 `capsule_layout.addWidget(host.attachment_btn)` 上方加两行。
+
+```python
+host.probe_button = QPushButton("试验", host._toolbar_capsule)
+capsule_layout.addWidget(host.probe_button)
+```
+
+保存后，已打开窗口的附件按钮旁会出现新按钮，无需调用登记函数。把第二行改为 `capsule_layout.insertWidget(0, host.probe_button)` 可以移动同一个实例。撤回两行会移除本次热插入的按钮，保留原有控件。建议用明确的宿主字段和插入索引定位。
+
+- [布局更新逻辑](../../plugins/qt_frontend/widgets/live_layout.py) 读取已挂载布局模块的 `build` 和 QWidget 的 `__init__`、`setup_ui` 等构建方法里的直接语句。它只装配新增部分，不重跑整个构建方法。已有水平或垂直布局须能从 `self` 或 `host` 定位，例如 `capsule_layout = QHBoxLayout(host._toolbar_capsule)`。支持 `addWidget` 或固定索引的 `insertWidget`、简单字面量参数、部分展示设置及按钮直接连接宿主方法。
+- 可在同一个已加载文件中新增简单的 Qt 子类，例如 `class QuickProbe(QPushButton)`，再用 `host.probe_button = QuickProbe()` 创建。允许的直接基类由随包插件的 `system_services.live_type_bases` 指定。类体只支持普通方法、文档字符串和 `pass`，不接受装饰器、自定义元类或类体初始化代码。构造器仍会执行，避免在其中启动任务、写文件或连接长期存活的外部服务。
+- 单独新建文件、循环或条件分支生成控件、工厂函数和无法定位的布局不保证自动显示。需要运行排列逻辑时可用前文的 `mount_row`，需要业务状态交接时可用下文的迁移或重建协议。自动移除只处理本次运行中由布局更新创建的实例。
+
+### 重建有状态的控件
+
+[局部替换逻辑](../../plugins/qt_frontend/widgets/live_component.py) 沿 Qt 父链查找唯一持有该实例的字段。控件须是父控件布局的直接成员，可通过 `type(widget)(parent)` 创建，提供 `export_live_state()` 导出可深拷贝的业务数据，用 `restore_live_state(state)` 恢复并返回 `True`。符合条件时自动识别。上下文圆环、编码用量圆环和余额控件采用此方式。
+
+构造器只有新增可迁移字段时保留旧实例，其他实质变化默认触发重建。需要维护子控件别名或额外信号时可显式绑定，例如思考强度按钮。
+
+```python
+from ..live_component import bind_live_widget
+
+host._settings_effort_label = host.effort_btn.label
+bind_live_widget(
+    host,
+    "effort_btn",
+    connect=lambda owner, button: button.clicked.connect(owner._cycle_effort_level),
+    aliases={"_settings_effort_label": "label"},
+)
+```
+
+`connect` 只连接新控件拥有的信号。可用 `rebuild_on` 指定触发方法，用 `retire_live()` 断开外部订阅。旧实例在整组校验通过后释放，失败则恢复布局位置、宿主引用、别名和热新增控件的预览引用。
+
+### AI 实时预览与前端重建
+
+`system-diagnostics` 注册了两个需要授权的工具，通过 `service.qt_frontend:live_preview` 和 `service.qt_frontend:live_rebuild` 请求 Qt 主线程操作。仅限当前活动窗口的当前会话。已启动的旧版本需先重启一次才能加载新引擎和工具声明。
+
+1. 调用 `qt_preview({"target":"frontend"})` 获取可用的 `targets`、源码版本 `revision.generation`、前端版本 `frontend_generation` 和最近的重载结果。整个前端只返回元数据。检查 `reload.pending` 和目标的 `revision.state` 区分待修复文件与已发布版本。源码哈希对照的是该文件的已发布基线和磁盘内容，无法单独证明屏幕已刷新。
+2. 调用 `qt_preview({"target":"context_usage_ring"})` 查看可见控件的尺寸、像素哈希和局部 PNG。也可从 `targets` 选择当前会话里热插入的按钮或标签。图片可能包含控件展示的内容，例如余额。只查元数据时传 `"image": false`。工具不接受任意属性路径。
+3. 调用 `qt_rebuild` 时传入 `target`、上一步的 `revision.generation` 作为 `generation`，以及 `frontend_generation`。可选 `frontend`、`context_usage_ring`、`coding_plan_ring`、`balance_display` 或 `effort_btn`。发送按钮和动态目标只支持预览。版本过期需重新预览，重建只使用已发布代码，不能跳过失败的源码检查。
+
+[前端重建](../../plugins/qt_frontend/live_frontend.py) 在同一个系统窗口里重新构建根布局、侧栏框架、内容栈、分隔器和工作台外框，并替换支持状态交接的控件。原有会话视图、输入框、流式消息卡、历史页、工作台内容和已挂载的插件页迁入新布局。第三方列表持有原侧栏时保留该侧栏。后端服务和任务继续运行。校验未通过时恢复旧布局。启动、拖动、动画切换、模态弹窗或全屏设置页等期间会拒绝重建。
+
 ### 更新范围
 
-`qt_frontend/.drifox-plugin/plugin.json` 的 `reload_paths` 把变化映射到 `services` 组件。`extension_host` 在后台监听并将变更交给 Qt 主线程。引擎先编译整批文件，核对已导入模块、闭包和调用方式，再原地替换函数实现及可安全更新的常量。已保存的绑定方法和已连接的 Qt 槽保留函数身份。尚未导入的模块在下次使用时读新源码。
+`qt_frontend/.drifox-plugin/plugin.json` 的 `reload_paths` 把变化映射到 `services` 组件。`extension_host` 在后台监听并将变更交给 Qt 主线程。引擎先编译同一事务内的文件，核对已导入模块、闭包和调用方式，再原地替换函数实现及可安全更新的常量。已保存的绑定方法和已连接的 Qt 槽保留函数身份。尚未导入的模块在下次使用时读新源码。
 
-`qt_frontend/live_ui.py` 处理现有窗口。它会回放可定位到原控件的展示属性变化，包括文字、提示、尺寸、间距、边距和直接赋值的样式。它只处理已挂载的实际布局模块，也会调用显式的刷新方法。不会重跑构造器、重复绑定信号、改写可编辑正文或替换会话。已连接的匿名函数、动态创建的子控件和改变布局结构的代码可能需要专门的刷新逻辑。
+`qt_frontend/live_ui.py` 处理现有窗口。它会回放可定位到原控件的展示属性变化，包括文字、提示、尺寸、间距、边距和直接赋值的样式。它只处理已挂载的实际布局模块，也会调用显式的刷新方法。原地刷新不会重跑旧控件的构造器、重复绑定信号、改写可编辑正文或替换会话。已连接的匿名函数、动态创建的子控件和改变布局结构的代码可能需要专门的刷新逻辑。
 
 更新复杂界面时，可给控件写 `refresh_live(self, *, undo)`，给布局模块写 `refresh_live(self, host, *, undo)`。把会修改的状态提前登记到 `undo`，让后续步骤失败时能还原。用 `undo.after_commit` 登记只能在整批成功之后执行的资源清理。例如，一个已有 `self.badge` 的控件可以使用下面的方法。
 
@@ -232,7 +301,7 @@ def refresh_live(self, *, undo):
     self.badge.setText(self.current_label())
 ```
 
-同一批文件有语法错误、回调报错或服务入口试载失败时，会还原引擎记录的定义和登记过的界面状态。修复问题文件后重新保存会重试同批变更。在文件顶部可以从已加载模块新增 `from … import …`，例如 `from PyQt5.QtWidgets import QPushButton`，在本次运行里新增的普通方法、函数、不可变字面量常量和此类导入，也可以通过还原源码撤回。如果程序已重新绑定该名称，热重载会保留运行中的绑定。引擎只读取现有模块字典，不调用动态属性。引入尚未加载的模块、替换已有导入、删除原有定义、改变类的基类、信号声明或不兼容的参数列表需要重新装载，涉及现有 Qt 对象时需要重启。已经执行的任意外部副作用无法撤销。
+同一事务内有语法错误、回调报错或服务入口试载失败时，会还原引擎记录的定义和登记过的界面状态。修复问题文件后重新保存会重试关联变更。在文件顶部可以从已加载模块新增 `from … import …`，例如 `from PyQt5.QtWidgets import QPushButton`，在本次运行里新增的普通方法、函数、不可变字面量常量和此类导入，也可以通过还原源码撤回。如果程序已重新绑定该名称，热重载会保留运行中的绑定。引擎只读取现有模块字典，不调用动态属性。引入尚未加载的模块、替换已有导入、删除原有定义、改变类的基类、信号声明或不兼容的参数列表需要重新装载，涉及现有 Qt 对象时需要重启。已经执行的任意外部副作用无法撤销。
 
 ## 验证
 
@@ -246,11 +315,13 @@ uv run python tools/verify_zero_reload.py --subagent --artifacts /tmp/drifox-sub
 uv run python tools/verify_zero_reload.py --mailbox --artifacts /tmp/drifox-mailbox
 uv run python tools/verify_zero_reload.py --history --artifacts /tmp/drifox-history
 uv run python tools/verify_zero_reload.py --stress --artifacts /tmp/drifox-stress
-uv run pytest tests/ui/test_zero_live_reload.py -m ui
+uv run pytest tests/ui/test_zero_live_reload.py tests/ui/test_zero_live_components.py -m ui
 QT_QPA_PLATFORM=offscreen uv run pytest tests/perf/test_zero_reload_focus.py -m perf -s
 ```
 
 单独运行 `test_zero_reload_focus.py` 可以测量一个能力提供者变更时对 4097 个池的影响，以及大文件重载时主线程提交耗时和 Qt 心跳间隔。大文件样本取自 `main_widget.py`，只更新临时模块末尾的探针常量，不执行原模块。端到端耗时从提交后台准备任务开始，不含文件监听。要测量保存到控件生效的时间，请看 `--stress` 生成的 `result.json` 中的 `input_reload`。
+
+单独运行 `tests/ui/test_zero_live_components.py` 可在隔离副本中复现隔离视图先报错、圆环新增字段和变更绘制、定时器变更触发重建、发布前健康检查失败以及两组先后恢复。测试还会在运行中加入新按钮，通过工具预览、点击、移动并撤回，验证前端重建回滚、连续重建和单控件重建，核对 Qt 像素、布局、信号、草稿撤销与重做、会话和后端身份。用 `--stream` 检查重建期间桌面、IM 与后台会话的流式输出和落盘结果，用 `--history` 检查原历史页能否继续交互。
 
 验证脚本只编辑临时分发副本。它从桌面入口启动离屏 Qt，等待真实文件事件，依次验证首窗保存、原始界面、只修改默认输入提示并还原、跨文件布局变化、新增辅助方法和按钮、只改常量后的按钮文案与点击、布局失败回滚、首次输入框更新、语法错误、修复重试、回调失败和还原。侧栏部分验证省略标签、提示、布局、样式与既有点击槽的更新，在按钮尺寸无效时检查回滚。设置页部分还会在输入搜索词后修改标题、导航按钮、搜索提示和样式，模拟样式回调出错，恢复源码并点返回按钮。输出包含各阶段截图和 `result.json`。脚本会直接读取窗口截图上的发送按钮像素，检查蓝色、橙色、紫色之间的变化和出错后的回滚。脚本同时检查窗口、输入控件、已挂载模块、后端、会话和 IM 作用域的身份，以及草稿、光标、撤销和信号行为。
 

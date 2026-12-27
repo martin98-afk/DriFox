@@ -61,7 +61,10 @@ Team sessions use their own runtime selection. Native DriFox children run a
 separate bound engine with a task-specific permission domain. Their in-memory
 observations are kept apart from the parent journal. The plugin publishes
 optional read-only services under `service.fox-runtime:` for runtime summaries,
-lineage, context, permissions, evidence, strategy and lifecycle events. Hook
+lineage, context, permissions, evidence, strategy and lifecycle events. Version
+0.5 adds write receipt counts scoped to a list of tool calls and aggregate
+counters for finished main runs since service load. Isolated plugin tasks use
+the configured runtime without publishing their data or updating the journal. Hook
 subscribers receive measurements on the host main loop. DriFox retains the
 approval and blocking hooks. The [service contract](../docs/plugins/runtime-engines.md#fox-可选服务与-hook)
 covers subscription lifetime, event semantics and retention.

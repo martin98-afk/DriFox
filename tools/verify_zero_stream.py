@@ -61,6 +61,10 @@ def loopback(
             return None
 
         def do_POST(self):
+            if team and (root / "team-model-failure").exists():
+                self.send_error(403, "Local model rejection for team retry test")
+                self.close_connection = True
+                return
             requests.append(self.path)
             if len(requests) == 2 and delegate is None:
                 write(root / "both-started", "yes")
@@ -68,7 +72,7 @@ def loopback(
                 write(root / "third-started", "yes")
             return super().do_POST()
 
-    for name in ("fake_llm.py", "verify_zero_stream.py"):
+    for name in ("fake_llm.py", "verify_zero_stream.py", "verify_zero_components.py"):
         shutil.copy2(project / "tools" / name, root / "tools" / name)
     plugin = root / "data/plugins/zero-loopback"
     (plugin / ".drifox-plugin").mkdir(parents=True)
@@ -431,6 +435,22 @@ def drive_stream(app, root):
     disconnect = extra["send"]("新版并行验收", updates.append)
     yield from wait(lambda: (root / "third-started").exists(), "parallel request started")
     assert chat._is_streaming and not (data / "delivered").exists()
+    if not frozen:
+        from tools.verify_zero_components import invoke_tool
+
+        previous_tree = tm._shell_content
+        info = yield from invoke_tool(chat, "qt_preview", {"target": "frontend"})
+        assert info.success, info.error
+        report = yield from invoke_tool(chat, "qt_rebuild", dict(
+            target="frontend", generation=info.data["revision"]["generation"],
+            frontend_generation=info.data["frontend_generation"],
+        ))
+        assert report.success, report.error
+        assert tm._shell_content is not previous_tree and tm._content_area.currentWidget() is chat
+        assert chat._is_streaming and chat._current_assistant_card is card
+        assert not (data / "delivered").exists() and im is registry._service_scopes["system-im"]
+        assert worker._current.process.pid == pid and chat.backend is backend and box is chat.input_area
+        assert tm._activity_strip._panel is tm._tab_panel and chat.isVisible()
     updated = (
         source.replace("发送（Enter）", "运行中热更")
         .replace("new_height = max(44, min(300, content_height))", "new_height = max(77, min(300, content_height))")
@@ -512,6 +532,7 @@ def drive_stream(app, root):
                 **({"community": verified_community} if frozen and verified_community else {}),
                 **({"stream_migrated": True} if migrated else {}),
                 **({"ui_process_crash_contained": True, "compiler_process": compiler_seen} if frozen else {}),
+                frontend_rebuilt=not frozen,
                 before=len(before),
                 at_reload=len(partial),
                 delivered=len(expected),

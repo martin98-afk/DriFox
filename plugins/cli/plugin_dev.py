@@ -1,4 +1,4 @@
-"""开发命令。只有显式 test 才执行受测插件的入口。"""
+"""开发命令。test 和 preview 会运行受测插件的入口。"""
 
 from __future__ import annotations
 
@@ -26,7 +26,8 @@ def add_commands(subparsers):
     types = actions.add_parser("types", help="输出 Python 或 TypeScript 类型声明")
     types.add_argument("--lang", choices=["python", "typescript"], default="python")
     for action, description in (
-        ("init", "在新目录创建普通服务插件"),
+        ("init", "在新目录创建服务或 UI 插件"),
+        ("preview", "在临时离屏宿主内运行可信 UI，检查窄屏与宽屏布局并生成截图"),
         ("check", "静态检查清单、能力及 Python 入口，不执行插件"),
         ("test", "执行受信任的普通服务插件，验证加载、重载、释放。进程权限不隔离"),
         ("link", "将本地插件链接到用户插件目录，运行中的宿主可能立即加载它"),
@@ -34,6 +35,13 @@ def add_commands(subparsers):
     ):
         child = command(action, description)
         child.add_argument("path", type=Path, help="插件源码目录")
+        if action == "init":
+            child.add_argument("--template", choices=("service", "process", "scoped", "native", "web", "web-list"), default="service")
+            child.add_argument("--title", help="UI 标题")
+            child.add_argument("--position", default="right", choices=("left", "right", "bottom", "full", "completion", "window"))
+        if action == "preview":
+            child.add_argument("--out", type=Path, required=True, help="插件目录以外的预览输出目录")
+            child.add_argument("--entry", default="", help="多入口卡片或窗口 ID")
         if action == "check":
             child.add_argument("--strict", action="store_true", help="警告也返回非零退出码")
 
@@ -44,7 +52,7 @@ def _user_root():
     return (base_paths.get_app_data_dir() / "plugins").resolve()
 
 
-def _create(path):
+def _create(path, template="service"):
     from drifox_zero.plugin_deps import PLUGIN_NAME_RE
 
     name = path.name
@@ -65,14 +73,18 @@ def _create(path):
         f'def register_services(pool):\n    pool.provide("{cid}", ping)\n\n\n'
         'def __drifox_health__():\n    return ping() == "pong"\n'
     )
+    files = {"services/__init__.py": source}
+    if template in ("process", "scoped"):
+        process = {"actions": ["ping"], "lazy": True, "idle_timeout_ms": 30000, "restart_limit": 2}
+        if template == "scoped":
+            process["sandbox"] = "scoped"
+        manifest["service_process"] = process
     path.mkdir(parents=True, exist_ok=False)
     # 仅在新目录中独占创建。清单最后落盘，避免监听器读到半成品。
-    for filename, content in (
-        ("services/__init__.py", source),
-        (".drifox-plugin/plugin.json", json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"),
-    ):
+    files[".drifox-plugin/plugin.json"] = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
+    for filename, content in files.items():
         target = path / filename
-        target.parent.mkdir()
+        target.parent.mkdir(parents=True, exist_ok=True)
         with target.open("xb") as stream:
             stream.write(content.encode("utf-8"))
     return {"ok": True, "path": str(path), "service": cid}
@@ -113,9 +125,11 @@ def _smoke_test(path):
     try:
         with PluginTestRuntime(path) as runtime:
             initial = runtime.services
+            runtime.probe_process()
             bindings = runtime.bindings
             stage = "reload"
             services = runtime.reload()
+            process = runtime.probe_process()
             bindings.extend(item for item in runtime.bindings if item not in bindings)
             stage = "dispose"
         failures = [item for item in bindings if item["status"] != "active"]
@@ -128,7 +142,10 @@ def _smoke_test(path):
             errors.append("存在未满足或失败的注入，请通过 PluginTestRuntime 提供所需依赖")
         if runtime.services:
             errors.append("关闭后仍有已发布服务")
-        return {"ok": not errors, "services": services, "errors": errors, "bindings": failures}
+        report = {"ok": not errors, "services": services, "errors": errors, "bindings": failures}
+        if process:
+            report["process"] = process
+        return report
     except Exception as exc:
         # 异常可能含有凭据，不输出正文或调用参数。
         report = {"ok": False, "stage": stage, "error": type(exc).__name__}
@@ -141,6 +158,33 @@ def _smoke_test(path):
                 report["location"] = f"{file.relative_to(path)}:{trace.tb_lineno}"
             trace = trace.tb_next
         return report
+
+
+def _ui_command(command, *args):
+    """只从分发包的公开命令声明取脚本，独立解释器运行，用户目录不能覆盖入口。"""
+    import os
+    import subprocess
+
+    from drifox_zero.distribution import root
+
+    from .plugin_contracts import read_manifest
+
+    if getattr(sys, "frozen", False):
+        raise ValueError("UI 制作命令需要源码版 DriFox 的 Python 环境")
+    directory = root() / "plugins" / "system-skills"
+    relative = read_manifest(directory)["developer_commands"][command]
+    script = (directory / relative).resolve(strict=True)
+    if directory.is_symlink() or not script.is_relative_to(directory.resolve()):
+        raise PermissionError("无效的 UI 开发命令路径")
+    try:
+        result = subprocess.run(
+            [sys.executable, "-I", str(script), *map(str, args)],
+            capture_output=True, timeout=45, cwd=root(), env=dict(os.environ, QT_QPA_PLATFORM="offscreen"),
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("UI 开发命令超时") from exc
+    if result.returncode:
+        raise RuntimeError(result.stderr.decode("utf-8", "replace")[-800:] or "UI 开发命令失败")
 
 
 def _execute(args):
@@ -168,7 +212,25 @@ def _execute(args):
     if args.action in {"init", "link"} and path.is_relative_to((root() / "plugins").resolve()):
         raise ValueError("请在系统插件目录以外开发用户插件")
     if args.action == "init":
-        return _create(path)
+        if args.template in ("native", "web", "web-list"):
+            _ui_command("scaffold_ui", path, "--ui", args.template, "--position", args.position,
+                        "--title", args.title or path.name)
+            return {"ok": True, "path": str(path), "card": path.name}
+        return _create(path, args.template)
+    if args.action == "preview":
+        import tempfile
+
+        folder = args.out.expanduser().resolve()
+        if folder.is_relative_to(path):
+            raise ValueError("预览输出必须在插件目录外")
+        folder.mkdir(parents=True, exist_ok=True)
+        target = Path(tempfile.mkdtemp(prefix="preview-", dir=folder))
+        _ui_command("preview_ui", path, "--out", target, "--entry", args.entry, "--host-root", root())
+        receipt, = target.glob("rev-*/preview.json")
+        images = [receipt.parent / filename for filename in ("narrow.png", "wide.png")]
+        if not all(image.is_file() and image.stat().st_size for image in images):
+            raise ValueError("预览未生成完整截图")
+        return {"ok": True, "screenshots": list(map(str, images)), "entry": json.loads(receipt.read_bytes())}
     if args.action == "unlink":
         return _link(path, remove=True)
     report = check_plugin(path, capability_index())

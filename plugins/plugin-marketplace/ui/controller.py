@@ -32,6 +32,7 @@ from loguru import logger
 from PyQt5.QtCore import QObject, QTimer, pyqtSignal
 
 from . import cancel as _cancel
+from . import review as grants
 from ._squircle_avatar import extract_initials, name_color, resolve_remote_icon_urls
 from .data import compare_versions
 from .diagnostics import collect_diagnostics
@@ -42,7 +43,6 @@ from .proxy import detect_system_proxy, get_proxy_config
 from .records import get_records
 
 extensions_manager = use("service.extension_host:manager")
-permission_review = use("service.extension_host:permission_review")
 
 # 取消标记：worker 把 InstallCancelled 走 error 通道时加此前缀，上层据此
 # 区分「用户取消」与「真失败」（不回滚提示、不写失败记录）
@@ -536,6 +536,8 @@ class MarketplaceController(QObject):
         self._page_limit: int = _PAGE_SIZE
         self._permission_reviews: dict[str, dict] = {}
         self._review_targets: dict[str, str] = {}
+        self._review_operations: dict[str, str] = {}
+        self._review_plans: dict[str, list[dict]] = {}
         # 权限审查用的远端清单缓存（key = name@version）/ 拉取中 / 拉取失败
         self._review_manifest_cache: dict[str, dict] = {}
         self._review_fetching: set = set()
@@ -1397,6 +1399,9 @@ class MarketplaceController(QObject):
             "_marketplace",
             "_marketplace_source",
             "dependencies",
+            "service_process",
+            "ui_process",
+            "ui_worker",
         )
         return json.dumps({k: meta[k] for k in fields if k in meta}, sort_keys=True, separators=(",", ":"))
 
@@ -1424,6 +1429,9 @@ class MarketplaceController(QObject):
         return None
 
     def install(self, name: str) -> dict:
+        return self._request_review(name, "install")
+
+    def _request_review(self, name, operation):
         meta = self._find_plugin(name)
         if meta is None:
             return {"ok": False, "message": "插件不存在"}
@@ -1431,10 +1439,17 @@ class MarketplaceController(QObject):
         # 市场条目自报的 type 不能证明它是宿主内置插件。
         self._permission_reviews.pop(name, None)
         self._review_targets[name] = self._review_key(meta)
+        self._review_operations[name] = operation
+        self._review_plans[name] = []
+        dependencies = meta.get("dependencies")
+        if operation == "install" and isinstance(dependencies, dict) and dependencies.get("plugins"):
+            plan, missing = get_installer().resolve_plugin_deps(meta, find_meta=self._find_plugin, use_cache=True)
+            if missing:
+                return {"ok": False, "message": "找不到前置插件 " + "、".join(missing)}
+            self._review_plans[name] = deepcopy(plan)
         review_manifest = self._review_manifest_for(name, meta, manifest)
         if review_manifest is not None:
-            review = permission_review.review_manifest_permissions(review_manifest, raw_manifest=True)
-            self._permission_reviews[name] = deepcopy(review)
+            review = self._build_review(name, grants.summarize(review_manifest))
             return {"ok": True, "review_required": True, "review": review}
         # 索引缺 capabilities（旧索引 / 其他市场源）：后台拉远端插件清单，完成后用 install_review 事件回填审查
         if self._start_review_manifest_fetch(name, meta):
@@ -1442,11 +1457,28 @@ class MarketplaceController(QObject):
                 "ok": True,
                 "review_required": True,
                 "review_pending": True,
-                "review": _pending_permission_review(),
+                "review": {**_pending_permission_review(), "operation": operation},
             }
-        review = _unknown_permission_review()
-        self._permission_reviews[name] = deepcopy(review)
+        review = self._build_review(name, _unknown_permission_review())
         return {"ok": True, "review_required": True, "review": review}
+
+    def _build_review(self, name, review):
+        review["operation"] = self._review_operations[name]
+        if review["operation"] == "update":
+            local = get_installer().get_manifest_map().get(name)
+            if local:
+                previous = grants.summarize(local)
+                review["added"] = grants.additions(previous, review)
+                review["previous_version"] = local.get("version")
+        dependencies = []
+        for meta in self._review_plans[name]:
+            manifest = meta.get("manifest") if isinstance(meta.get("manifest"), dict) else meta
+            dep = self._review_manifest_for(meta["name"], meta, manifest)
+            item = grants.summarize(dep) if dep is not None else _unknown_permission_review()
+            dependencies.append({"name": meta["name"], "version": meta.get("version"), **item})
+        review["dependencies"] = dependencies
+        self._permission_reviews[name] = deepcopy(review)
+        return review
 
     def _start_review_manifest_fetch(self, name: str, meta: dict) -> bool:
         """后台拉远端清单；True=在拉/将推 install_review 事件，False=拉不到"""
@@ -1487,12 +1519,12 @@ class MarketplaceController(QObject):
             return
         if isinstance(manifest, dict):
             self._review_manifest_cache[key] = manifest
-            review = permission_review.review_manifest_permissions(manifest, raw_manifest=True)
+            review = grants.summarize(manifest)
         else:
             self._review_manifest_failed.add(key)
             review = _unknown_permission_review()
             logger.warning(f"[Marketplace] 读取插件清单失败（{name}）: {err}")
-        self._permission_reviews[name] = deepcopy(review)
+        review = self._build_review(name, review)
         self.install_review.emit({"name": name, "review": review})
 
     def confirm_install(self, name: str) -> dict:
@@ -1502,10 +1534,19 @@ class MarketplaceController(QObject):
         target = self._review_targets.pop(name, None)
         if meta is None or review is None or target != self._review_key(meta):
             return {"ok": False, "message": "权限审查已过期，请重新发起安装"}
-        self._async_install(deepcopy(meta), review=review)
+        plan = self._review_plans.pop(name, [])
+        operation = self._review_operations.pop(name, None)
+        for dep in plan:
+            current = self._find_plugin(dep["name"])
+            if not current or self._review_key(current) != self._review_key(dep):
+                return {"ok": False, "message": "前置插件已改变，请重新审查"}
+        if operation == "update":
+            self._async_update(deepcopy(meta), review=review)
+        else:
+            self._async_install(deepcopy(meta), review=review, plan=plan)
         return {"ok": True, "confirmed": True}
 
-    def _async_install(self, plugin_meta: dict, *, review: dict | None = None) -> None:
+    def _async_install(self, plugin_meta: dict, *, review: dict | None = None, plan=()) -> None:
         name = plugin_meta.get("name", "")
 
         def install():
@@ -1513,22 +1554,11 @@ class MarketplaceController(QObject):
             if review is None:
                 return installer.install_with_dependencies(plugin_meta)
 
-            def verify(manifest):
-                if not isinstance(manifest, dict) or str(manifest.get("name") or name).strip() != name:
-                    raise ValueError(f"{name} 的下载清单缺失或名称不符")
-                actual = permission_review.review_manifest_permissions(manifest, raw_manifest=True)
-                approved = {item["id"] for item in review["required"]}
-                if review["compatibility_mode"]:
-                    # 旧版兼容只放行宿主内建能力。插件间服务也要逐项明确确认。
-                    widened = any(item["group"] == "service" for item in actual["required"])
-                else:
-                    widened = actual["compatibility_mode"] or any(
-                        item["id"] not in approved for item in actual["required"]
-                    )
-                if widened or not set(actual["unknown"]).issubset(review["unknown"]):
-                    raise PermissionError(f"{name} 的下载清单超出已确认的能力范围，请刷新市场后重新审查")
-
-            return installer.install_with_dependencies(plugin_meta, verify_manifest=verify)
+            pinned = {dep["name"]: dep for dep in plan}
+            checks = {dep["name"]: grants.verifier(dep["name"], dep) for dep in review["dependencies"]}
+            return installer.install_with_dependencies(
+                plugin_meta, find_meta=pinned.get, verify_manifest=grants.verifier(name, review), dependency_checks=checks
+            )
 
         self._submit_task(
             kind="install",
@@ -1618,18 +1648,30 @@ class MarketplaceController(QObject):
         meta = self._find_plugin(name)
         if meta is None:
             return {"ok": False, "message": "插件不存在"}
-        self._async_update(meta)
+        local = get_installer().get_manifest_map().get(name)
+        manifest = meta.get("manifest") if isinstance(meta.get("manifest"), dict) else meta
+        declared = self._review_manifest_for(name, meta, manifest)
+        if not local or declared is None or grants.additions(grants.summarize(local), grants.summarize(declared)):
+            return self._request_review(name, "update")
+        self._async_update(deepcopy(meta))
         return {"ok": True}
 
-    def _async_update(self, plugin_meta: dict) -> None:
+    def _async_update(self, plugin_meta: dict, *, review=None) -> None:
         name = plugin_meta.get("name", "")
         was_disabled = (self._status_map or {}).get(name) in ("disabled", "builtin_disabled")
-        if not was_disabled:
-            self._unload_plugin_ui_on_gui(name)
+        def update():
+            from .installer import _before_replace, _verify_download
+            from .marketplace_manager import _unload_plugin_ui_on_main
+
+            verify = grants.verifier(name, review) if review is not None else None
+            before = None if was_disabled else _unload_plugin_ui_on_main
+            with _verify_download.set(verify), _before_replace.set(before):
+                return get_installer().update(plugin_meta)
+
         self._submit_task(
             kind="update",
             name=name,
-            fn=lambda m=plugin_meta: get_installer().update(m),
+            fn=update,
             busy_text="下载中…",
             status_text="更新中…",
             status_color="#FFA726",
@@ -1650,7 +1692,9 @@ class MarketplaceController(QObject):
             if not keep_disabled:
                 self._reload_plugin_ui_on_gui(name)
             self._refresh_row_states()
-            self.toast.emit({"text": f"{name} 更新失败：已保留旧版，可稍后重试", "tone": "danger"})
+            err = get_installer().last_error or ""
+            message = err if "下载清单" in err else f"{name} 更新失败，已保留旧版"
+            self.toast.emit({"text": message, "tone": "danger"})
 
     def _on_update_error(self, name: str, err: str) -> None:
         self._refresh_row_states()
@@ -1939,9 +1983,8 @@ class MarketplaceController(QObject):
             # 记录中的包和权限可能早已变化。按当前市场源重建确认页。
             name = rec.get("name") or meta.get("name", "")
             return {"name": name, **self.install(name)}
-        name = _display_name(meta) or rec.get("name", "")
-        self._async_update(meta)
-        return {"ok": True, "message": f"已重新提交更新：{name}"}
+        name = rec.get("name") or meta.get("name", "")
+        return {"name": name, **self.update(name)}
 
     def clear_records(self) -> dict:
         try:

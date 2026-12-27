@@ -49,6 +49,9 @@ tools_process_registry = use("service.tool_runtime:process_registry")
 _verify_download: ContextVar[Callable[[dict | None], None] | None] = ContextVar("verify_download", default=None)
 
 
+_before_replace: ContextVar[Callable[[str], None] | None] = ContextVar("before_replace", default=None)
+
+
 def plugin_control():
     from drifox_zero.sdk import caps_for
 
@@ -659,6 +662,7 @@ class PluginInstaller:
         *,
         find_meta=None,
         max_depth: int = 8,
+        use_cache: bool = False,
     ) -> Tuple[List[dict], List[str]]:
         """解析前置插件，返回按拓扑序（前置先）排列的待安装清单。
 
@@ -685,7 +689,7 @@ class PluginInstaller:
         if not root_name:
             return [], []
 
-        installed = self.get_installed_map(use_cache=False)
+        installed = self.get_installed_map(use_cache=use_cache)
         # 收集：name -> meta（含目标自身）
         metas: Dict[str, dict] = {root_name: plugin_meta}
         edges: Dict[str, List[str]] = {}
@@ -808,7 +812,7 @@ class PluginInstaller:
             return None
         return f"{name} 被 {joined} 依赖，禁用后这些插件会因前置缺失而停止加载。确认要禁用请加 force"
 
-    def install_with_dependencies(self, plugin_meta: dict, *, find_meta=None, verify_manifest=None) -> bool:
+    def install_with_dependencies(self, plugin_meta: dict, *, find_meta=None, verify_manifest=None, dependency_checks=None) -> bool:
         """安装插件并先装其前置插件（按拓扑序，前置先落位）。
 
         失败语义：任一前置装不上即中止，``last_error`` 写明缺谁；已装成功的前置
@@ -828,6 +832,10 @@ class PluginInstaller:
             logger.warning(f"[Installer] {self.last_error}")
             return False
 
+        # 清单或本地版本在排队期间变化时，不给新进入计划的插件借用主插件授权。
+        if dependency_checks is not None and any(meta["name"] not in dependency_checks for meta in plan):
+            self.last_error = "前置插件列表变化，请重新审查"
+            return False
         total = len(plan) + 1
         for idx, dep_meta in enumerate(plan, start=1):
             dep_name = str(dep_meta.get("name") or "")
@@ -838,7 +846,14 @@ class PluginInstaller:
             logger.info(
                 f"[Installer] {action} {name} 的前置插件 {dep_name}（{idx}/{total}，本地 v{local_ver or '无'}）"
             )
-            ok = self.update(dep_meta) if local_ver is not None else self.install(dep_meta)
+            check = (dependency_checks or {}).get(dep_name)
+            if check is None and local_ver is None and verify_manifest is None:
+                # 工具安装走原有危险操作审批，实际下载不能比索引声称的权限更宽。
+                from .review import index_verifier
+
+                check = index_verifier(dep_meta)
+            with _verify_download.set(check):
+                ok = self.update(dep_meta) if local_ver is not None else self.install(dep_meta)
             if not ok:
                 self.last_error = f"{name} 的前置插件 {dep_name} {action}失败：{self.last_error or '未知错误'}"
                 logger.warning(f"[Installer] {self.last_error}")
@@ -851,6 +866,10 @@ class PluginInstaller:
 
         if plan:
             cancel.report(None, f"安装 {name}")
+        if verify_manifest is None:
+            from .review import index_verifier
+
+            verify_manifest = index_verifier(plugin_meta)
         with _verify_download.set(verify_manifest):
             return self.install(plugin_meta)
 
@@ -1027,6 +1046,8 @@ class PluginInstaller:
             if self._install_by_source(name, src, target, mp_source):
                 return True
             last_err = self.last_error or ""
+            if "下载清单" in last_err or "sha256 不匹配" in last_err.lower():
+                return False
             if idx < len(sources) - 1:
                 logger.warning(f"[Installer] {name} source#{idx} 失败，回落下一通道: {last_err}")
         self.last_error = last_err or f"Install {name} failed"
@@ -1346,8 +1367,31 @@ class PluginInstaller:
 
             # 在移走旧目录、安装依赖和触发宿主加载之前核对实际清单。
             verify = _verify_download.get()
+            from .review import permissions, record_grants, record_path
+
+            actual = self._read_manifest_at(sub_src)
             if verify is not None:
-                verify(self._read_manifest_at(sub_src))
+                verify(actual)
+            else:
+                if isinstance(actual, dict) and (issue := permissions.grant_issue(target, name, actual)):
+                    raise PermissionError(f"{name} 的下载清单需要重新审查，{issue}")
+                # 所有未单独确认的更新（含工具、批量与定时更新）最多沿用旧版声明。
+                baseline = self._read_manifest_at(target)
+                if not target.exists() and (system := getattr(self, "_system_dir", None)):
+                    baseline = self._read_manifest_at(system / name)
+                if baseline is not None:
+                    from .review import summarize, verifier
+
+                    verifier(name, summarize(baseline))(actual)
+            if not isinstance(actual, dict) or actual.get("name", name) != name:
+                raise ValueError(f"{name} 的下载清单 plugin.json 缺失或名称不符")
+
+            def commit_grants():
+                if self._read_manifest_at(target) != actual:
+                    raise ValueError(f"{name} 的下载清单 plugin.json 在提交前发生变化")
+                if verify is not None or record_path(target).exists():
+                    record_grants(target, actual)
+
 
             # 解压阶段也允许取消：seal 之前再 check 一次，否则解压期间点的取消
             # 会被 seal 静默吞掉（用户看到「取消中…」却装成功了）
@@ -1356,6 +1400,8 @@ class PluginInstaller:
             # 下载完成 → 进入落位/替换阶段（不可中断：中途取消会让插件目录
             # 处于「旧版已移走、新版未落位」的半状态）
             cancel.seal()
+            if before := _before_replace.get():
+                before(name)
             cancel.report(0.99, "落位中")
 
             # === 2. 确定源目录 ===
@@ -1377,11 +1423,11 @@ class PluginInstaller:
                     self._robust_move(str(sub_src), str(target))
                     # manifest 校验（新版落位后、旧版备份删除前）：缺 manifest
                     # 视为无效内容 → 移走无效版并 raise，走下方既有回滚还原旧版
-                    if self._read_manifest_at(target) is None:
+                    try:
+                        commit_grants()
+                    except Exception:
                         _rmtree_readonly(target)
-                        raise RuntimeError(
-                            f"{name}: 下载内容缺少 .drifox-plugin/plugin.json（市场索引 path 配置错误或上游结构变化）"
-                        )
+                        raise
                 except Exception as move_err:
                     # 替换失败 / 内容无效 → 回滚旧版
                     try:
@@ -1400,14 +1446,11 @@ class PluginInstaller:
             else:
                 self._robust_move(str(sub_src), str(target))
                 # manifest 校验（新装）：缺 manifest → 拒装，不残留无效目录
-                if self._read_manifest_at(target) is None:
+                try:
+                    commit_grants()
+                except Exception:
                     _rmtree_readonly(target)
-                    shutil.rmtree(cache_tmp, ignore_errors=True)
-                    self.last_error = (
-                        f"{name}: 下载内容缺少 .drifox-plugin/plugin.json（市场索引 path 配置错误或上游结构变化）"
-                    )
-                    logger.error(f"[Installer] {self.last_error}")
-                    return False
+                    raise
 
             # === 3. 清理 cache ===
             shutil.rmtree(cache_tmp, ignore_errors=True)
@@ -2037,6 +2080,9 @@ class PluginInstaller:
         self._kill_plugin_processes(name)
         if not self.remove(name):
             return False
+        from .review import record_path
+
+        record_path(self._plugins_dir / name).unlink(missing_ok=True)
         logger.info(f"[Installer] Uninstalled plugin {name}")
         return True
 

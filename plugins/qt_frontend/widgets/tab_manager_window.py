@@ -1847,11 +1847,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 放弃悬浮：QWebEngineView 是原生 HWND，悬浮面板必然与之争 z-order
         # （child 盖不住 / WA_NativeWindow 吞主窗口边缘 resize / Tool 窗口跟随延迟）。
         # 嵌入式与对话区并列不重叠，从根上无遮挡，也不需要任何 HWND 技巧。
-        from .workbench_panel import (
-            PANEL_WIDTH_MAX,
-            PANEL_WIDTH_MIN,
-            WorkbenchPanel,
-        )
+        from .workbench_panel import WorkbenchPanel
 
         self.workbench_panel = WorkbenchPanel(self)
         self.workbench_panel.hide()
@@ -1869,41 +1865,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self.titleBar.workbench_toggle_requested.connect(self.toggle_workbench)
         self.titleBar.workbench_fullscreen_toggle_requested.connect(self.toggle_workbench_fullscreen)
 
-        # 圆角矩形容器（与 #tabFrame / #chatFrame 同款），作为 splitter 第三窗格。
-        # 直接给 #workbenchPanel 设 border 会被 splitter handle 绘制顺序吞掉，
-        # 故同左侧一样再包一层 QFrame 用 objectName 上样式。
-        self._workbench_frame = _WorkbenchFrame()
-        self._workbench_frame.setObjectName("workbenchFrame")
-        self._workbench_frame.set_corner_radii(
-            (0, self._workbench_frame._panel_radius, self._workbench_frame._panel_radius, 0)
-        )
-        self._workbench_frame.set_border_sides((True, True, True, False))
-        # QSplitter 直接子项是 frame，宽约束必须设在 frame 上：
-        #   min = panel min(320) + margins(12) + border(2) = 334
-        #   max = panel max(820) + margins(12) + border(2) = 834
-        # 显式 minimumSize（高度 1 使 QSize 非空）→ QSplitter 采用 334 作为下限，
-        # 不再回落内容 minimumSizeHint；否则单个内容宽的插件页（团队任务板
-        # 按钮行 minHint=624）会把工作台窗格下限顶大，中间对话区跟着被卡住。
-        self._workbench_frame.setMinimumSize(PANEL_WIDTH_MIN + 14, 1)
-        self._workbench_frame.setMaximumWidth(PANEL_WIDTH_MAX + 14)
-        _wb_frame_layout = QVBoxLayout(self._workbench_frame)
-        # 工作台内容与圆角外框之间留 4px 间隙：浏览器等不透明页直角铺满会盖住
-        # 外框 8px 圆角（视觉上像顶出工作台），缩进后圆角与边框重新可见。
-        # 边距落在外框 layout（直接包住 workbench_panel），一处生效、不叠加。
-        # 注：下方 min/max 宽的 +14 是历史补偿（原 12 margins + 2 border），
-        # 4px 边距对拖拽下限影响可忽略，数值保持不动。
-        _wb_frame_layout.setContentsMargins(
-            _WorkbenchFrame.NORMAL_INSET, _WorkbenchFrame.NORMAL_INSET,
-            _WorkbenchFrame.NORMAL_INSET, _WorkbenchFrame.NORMAL_INSET,
-        )
-        _wb_frame_layout.setSpacing(0)
-        _wb_frame_layout.addWidget(self.workbench_panel)
-        self._workbench_frame.hide()  # 默认隐藏（标题栏「右侧边栏」按钮 toggle）
-        # 挂到 splitter：不拉伸（与左侧 tabFrame 同策略），宽度由 handle 拖拽
-        self._splitter.addWidget(self._workbench_frame)
-        self._workbench_frame.installEventFilter(self)
-        self._bind_workbench_splitter_handle()
-        self._splitter.setStretchFactor(2, 0)
+        self._mount_workbench_frame()
 
         # ── 侧边栏 hover 悬浮预览（见 sidebar_hover_preview）──
         # 标题栏 workbench 按钮 hover → 控制器 → 浮层 fade_in/out；
@@ -3849,7 +3811,46 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._shell_content = content_widget
         self.titleBar.raise_()
 
-    def _complete_setup_ui(self):
+    def _mount_workbench_frame(self):
+        from .workbench_panel import PANEL_WIDTH_MAX, PANEL_WIDTH_MIN
+
+        # 圆角矩形容器（与 #tabFrame / #chatFrame 同款），作为 splitter 第三窗格。
+        # 直接给 #workbenchPanel 设 border 会被 splitter handle 绘制顺序吞掉，
+        # 故同左侧一样再包一层 QFrame 用 objectName 上样式。
+        self._workbench_frame = _WorkbenchFrame()
+        self._workbench_frame.setObjectName("workbenchFrame")
+        self._workbench_frame.set_corner_radii(
+            (0, self._workbench_frame._panel_radius, self._workbench_frame._panel_radius, 0)
+        )
+        self._workbench_frame.set_border_sides((True, True, True, False))
+        # QSplitter 直接子项是 frame，宽约束必须设在 frame 上：
+        #   min = panel min(320) + margins(12) + border(2) = 334
+        #   max = panel max(820) + margins(12) + border(2) = 834
+        # 显式 minimumSize（高度 1 使 QSize 非空）→ QSplitter 采用 334 作为下限，
+        # 不再回落内容 minimumSizeHint；否则单个内容宽的插件页（团队任务板
+        # 按钮行 minHint=624）会把工作台窗格下限顶大，中间对话区跟着被卡住。
+        self._workbench_frame.setMinimumSize(PANEL_WIDTH_MIN + 14, 1)
+        self._workbench_frame.setMaximumWidth(PANEL_WIDTH_MAX + 14)
+        _wb_frame_layout = QVBoxLayout(self._workbench_frame)
+        # 工作台内容与圆角外框之间留 4px 间隙：浏览器等不透明页直角铺满会盖住
+        # 外框 8px 圆角（视觉上像顶出工作台），缩进后圆角与边框重新可见。
+        # 边距落在外框 layout（直接包住 workbench_panel），一处生效、不叠加。
+        # 注：下方 min/max 宽的 +14 是历史补偿（原 12 margins + 2 border），
+        # 4px 边距对拖拽下限影响可忽略，数值保持不动。
+        _wb_frame_layout.setContentsMargins(
+            _WorkbenchFrame.NORMAL_INSET, _WorkbenchFrame.NORMAL_INSET,
+            _WorkbenchFrame.NORMAL_INSET, _WorkbenchFrame.NORMAL_INSET,
+        )
+        _wb_frame_layout.setSpacing(0)
+        _wb_frame_layout.addWidget(self.workbench_panel)
+        self._workbench_frame.hide()  # 默认隐藏（标题栏「右侧边栏」按钮 toggle）
+        # 挂到 splitter：不拉伸（与左侧 tabFrame 同策略），宽度由 handle 拖拽
+        self._splitter.addWidget(self._workbench_frame)
+        self._workbench_frame.installEventFilter(self)
+        self._bind_workbench_splitter_handle()
+        self._splitter.setStretchFactor(2, 0)
+
+    def _complete_setup_ui(self, *, handoff=None):
         """阶段二（重 UI 补建）：TabPanel/容器树/splitter/样式/工作区宿主。
 
         由 complete_construction() 驱动；main_layout/content_widget 沿用阶段一骨架。
@@ -3861,7 +3862,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 左侧 Tab 面板（可拖拽调整宽度）
         from .tab_panel import TabPanel
 
-        self._tab_panel = TabPanel(content_widget)
+        self._tab_panel = TabPanel(content_widget) if handoff is None else handoff.sidebar(self, content_widget)
         self._tab_panel.setObjectName("tabPanel")
         self.titleBar.mount_sidebar_pages(self._tab_panel)
         # 最小宽度取收起状态的窄宽度(46px)，展开时由 splitter 控制实际宽度
@@ -3929,7 +3930,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 后台页的恢复链则会被挂起，避免与前台页争抢主线程。
         from .resize_orchestrator import ResizeOrchestrator
 
-        ResizeOrchestrator.get_instance().register_stack(self._content_area)
+        if handoff is None:
+            ResizeOrchestrator.get_instance().register_stack(self._content_area)
 
         # ── 右侧对话区域圆角矩形包裹框架 ──
         self._chat_frame = _ThemedPanel(content_widget, radius=0 if _IS_MAC else 8, border=not _IS_MAC)
@@ -3969,6 +3971,136 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 系统配置 / 服务商编辑 / Hook 编辑 / MCP 编辑等全局卡片不再绑定
         # 单个对话窗口，统一挂在此容器（位于对话区上方，随卡片显隐展开/折叠）。
         # 对话级卡片（项目/会话/模型选择）仍留在各 OpenAIChatToolWindow 内部。
+        if handoff is None:
+            self._create_global_containers()
+
+        # ── 停靠区双层 QSplitter：左/下占比均可拖拽调整 ──
+        # 结构：chatVsplitter(纵向)
+        #         ├─ dockSplitter(横向)：左停靠区 | 内容区(含覆盖层)
+        #         └─ 下停靠区（bottom 容器）
+        #
+        # 内容区内嵌 QStackedWidget：
+        #   Page 0: 对话区（_content_area）
+        #   Page 1: 覆盖层（_global_overlay / _global_top_container）
+        #   覆盖层仅替换对话区，LEFT/RIGHT/BOTTOM 不受影响、始终可见。
+        #
+        # CardContainer 停靠模式协议（enable_dock_mode）：
+        #   展开动画结束 → 释放轴向 max、锁定最小尺寸，占比交给 splitter 拖拽；
+        #   折叠 → 记忆占比、动画收 0 后 hide() 并显式归还空间给内容区；
+        #   重开 → 恢复上次拖出的占比。
+        # ── 覆盖层堆栈（QStackedWidget）：仅替换对话区，不覆盖 LEFT/RIGHT/BOTTOM ──
+        # Page 0: 正常对话视图
+        # Page 1: 系统卡片覆盖层（_global_top_container 内的全局卡片）
+        self._content_stack = _ContentStack(self._chat_frame)
+        self._content_stack.setObjectName("contentStack")
+        self._content_stack.addWidget(self._content_area)  # index 0: 对话区
+
+        # 覆盖层页面：包裹 _global_top_container，使其填满覆盖层空间
+        self._global_overlay = QWidget(self._chat_frame)
+        self._global_overlay.setObjectName("globalOverlay")
+        _overlay_layout = QVBoxLayout(self._global_overlay)
+        # ★ macOS fullSizeContentView：内容区从窗口顶开始，标题栏是透明浮层，
+        #   右上工作台按钮（挂在窗口上，x = 宽 - 40，宽 30）会压在覆盖层卡片
+        #   右上角（实测相交 22×28）。此处让出 24px 右侧留白让卡片「变瘦」避开
+        #   按钮（不与卡片整体下移的 38px 让位叠加，避免突兀）；Windows/Linux
+        #   标题栏是实体条，内容区本就在其下方，无需让位。
+        _overlay_layout.setContentsMargins(0, 0, 24 if _IS_MAC else 0, 0)
+        _overlay_layout.setSpacing(0)
+        _overlay_layout.addWidget(self._global_top_container)
+        self._content_stack.addWidget(self._global_overlay)  # index 1: 覆盖层
+
+        # 默认显示对话区
+        self._content_stack.setCurrentIndex(0)
+
+        # ── 对话内容限宽居中：_chat_frame 矩形边框保持全宽填满 splitter，
+        #    仅内容区（_content_stack：消息列表+输入区+覆盖层）限宽居中。
+        #    wrapper 作为 _dock_splitter 的中间窗格与左右 dock 容器并列：
+        #    dock 卡片展开时从 wrapper 借空间、可占满边框全宽；
+        #    wrapper 内部 content_stack 按当前限宽档位动态居中留白。 ──
+        self._chat_wrapper = QWidget(self._chat_frame)
+        self._chat_wrapper.setObjectName("chatWrapper")
+        self._chat_wrapper_layout = QHBoxLayout(self._chat_wrapper)
+        self._chat_wrapper_layout.setContentsMargins(0, 0, 0, 0)
+        self._chat_wrapper_layout.setSpacing(0)
+        self._chat_wrapper_layout.addWidget(self._content_stack, 1)
+        self._chat_wrapper.installEventFilter(self)
+
+        # dock_splitter: 左停靠区 | 内容区(wrapper) | 右停靠区
+        if handoff is None:
+            self._setup_global_docks(chat_frame_layout)
+        else:
+            handoff.docks(self, chat_frame_layout)
+
+        # 使用 QSplitter 让左侧面板可拖拽
+        from PyQt5.QtWidgets import QSplitter
+
+        self._splitter = QSplitter(Qt.Horizontal, content_widget)
+        self._splitter.addWidget(self._tab_frame)
+        # 矩形边框（_chat_frame）保持全宽填满 splitter 右侧；
+        # 内部对话内容限宽居中逻辑在 chat_frame 内的 _chat_wrapper 中处理
+        self._splitter.addWidget(self._chat_frame)
+        self._splitter.setStretchFactor(0, 0)  # 左面板不拉伸
+        self._splitter.setStretchFactor(1, 1)  # 右侧内容区拉伸
+        # handle 宽 4px：足够宽的拖拽热区确保交互稳定（Qt 中 1px handle
+        # 配合 QSplitter::handle 样式表在某些版本下命中区域会被覆盖，
+        # 导致拖拽不可靠）；由 _apply_theme_stylesheet 给它上 BORDER 颜色，
+        # 形成清晰的"左边框线"视觉效果。
+        self._splitter.setHandleWidth(4)
+        self._splitter.setChildrenCollapsible(False)
+        # ★ 把手双击 = 折叠/展开侧边栏（与标题栏按钮同语义）
+        #   QSplitter 自带 handle 是内部 QSplitterHandle，无法直接 connect，
+        #   用事件过滤器在 handle 上捕获 MouseButtonDblClick（splitter 自己的
+        #   mouseDoubleClickEvent 在 handle 命中时不会到达，故必须过滤 handle）。
+        #   注册在 index 0 的 handle 上：那是左栏与聊天区之间的分隔条。
+        _h = self._splitter.handle(1)
+        if _h is not None:
+            _h.installEventFilter(self)
+            self._splitter_left_handle = _h
+        content_layout.addWidget(self._splitter)
+        content_widget.setLayout(content_layout)
+        if handoff is None:
+            main_layout.addWidget(content_widget, 1)
+        self.titleBar.raise_()
+        self._chat_frame.installEventFilter(self)
+
+        if handoff is not None:
+            self._splitter.splitterMoved.connect(self._on_splitter_manually_moved)
+            if self._tab_panel is not handoff.old["_tab_panel"]:
+                self._connect_sidebar()
+            self._mount_workbench_frame()
+            return
+
+        # 固定默认面板宽度（_DEFAULT_PANEL_WIDTH + _FRAME_PADDING_X 补偿 #tabFrame 边距），不记忆
+        frame_w = _DEFAULT_PANEL_WIDTH + _FRAME_PADDING_X
+        self._splitter.setSizes([frame_w, max(0, self.width() - frame_w)])
+
+        # 恢复侧边栏收起状态（必须在 splitter sizes 设置之后执行）
+        QTimer.singleShot(0, self._restore_sidebar_collapsed)
+
+        # 应用样式（使用 _apply_theme_stylesheet 以确保 objectName 选择器生效）
+        self._apply_theme_stylesheet()
+        if self._splitter_corners is not None:
+            from .servo_view import ServoView
+
+            self._splitter_corners.dragStarted.connect(self._global_bottom_container.prepare_dock_drag)
+            self._splitter_corners.dragFinished.connect(ServoView.flush_splitter_resizes)
+            self._splitter_corners.cornerDragChanged.connect(self._set_chat_splitter_drag)
+
+        # 工作区页面宿主（Phase G）：插件 register_workspace_page 注册的主页面
+        from .workspace_page_host import WorkspacePageHost
+
+        self._workspace_page_host = WorkspacePageHost()
+        self._workspace_page_host.attach_to(self)
+
+        # 整窗系统设置宿主：系统设置卡显示时铺满整个窗口
+        self._settings_fullwindow_host = _SettingsFullWindowHost(self)
+        self._settings_fullwindow_host.sync_geometry()
+        self._settings_fullwindow_active = False
+        self._settings_fullwindow_card = None
+        self._settings_fullwindow_sync_pending = False
+        self._sync_plugin_titlebar_tabs()
+
+    def _create_global_containers(self):
         from .cards.card_container import CardContainer
         from .cards.card_manager import (
             GLOBAL_WINDOW_ID,
@@ -4011,60 +4143,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             frozenset({ContainerType.LEFT, ContainerType.BOTTOM}),
         )
 
-        # ── 停靠区双层 QSplitter：左/下占比均可拖拽调整 ──
-        # 结构：chatVsplitter(纵向)
-        #         ├─ dockSplitter(横向)：左停靠区 | 内容区(含覆盖层)
-        #         └─ 下停靠区（bottom 容器）
-        #
-        # 内容区内嵌 QStackedWidget：
-        #   Page 0: 对话区（_content_area）
-        #   Page 1: 覆盖层（_global_overlay / _global_top_container）
-        #   覆盖层仅替换对话区，LEFT/RIGHT/BOTTOM 不受影响、始终可见。
-        #
-        # CardContainer 停靠模式协议（enable_dock_mode）：
-        #   展开动画结束 → 释放轴向 max、锁定最小尺寸，占比交给 splitter 拖拽；
-        #   折叠 → 记忆占比、动画收 0 后 hide() 并显式归还空间给内容区；
-        #   重开 → 恢复上次拖出的占比。
+    def _setup_global_docks(self, chat_frame_layout):
         from PyQt5.QtWidgets import QSplitter as _DockSplitter
 
-        # ── 覆盖层堆栈（QStackedWidget）：仅替换对话区，不覆盖 LEFT/RIGHT/BOTTOM ──
-        # Page 0: 正常对话视图
-        # Page 1: 系统卡片覆盖层（_global_top_container 内的全局卡片）
-        self._content_stack = _ContentStack(self._chat_frame)
-        self._content_stack.setObjectName("contentStack")
-        self._content_stack.addWidget(self._content_area)  # index 0: 对话区
+        from .cards.card_manager import GLOBAL_WINDOW_ID, ContainerType
 
-        # 覆盖层页面：包裹 _global_top_container，使其填满覆盖层空间
-        self._global_overlay = QWidget(self._chat_frame)
-        self._global_overlay.setObjectName("globalOverlay")
-        _overlay_layout = QVBoxLayout(self._global_overlay)
-        # ★ macOS fullSizeContentView：内容区从窗口顶开始，标题栏是透明浮层，
-        #   右上工作台按钮（挂在窗口上，x = 宽 - 40，宽 30）会压在覆盖层卡片
-        #   右上角（实测相交 22×28）。此处让出 24px 右侧留白让卡片「变瘦」避开
-        #   按钮（不与卡片整体下移的 38px 让位叠加，避免突兀）；Windows/Linux
-        #   标题栏是实体条，内容区本就在其下方，无需让位。
-        _overlay_layout.setContentsMargins(0, 0, 24 if _IS_MAC else 0, 0)
-        _overlay_layout.setSpacing(0)
-        _overlay_layout.addWidget(self._global_top_container)
-        self._content_stack.addWidget(self._global_overlay)  # index 1: 覆盖层
-
-        # 默认显示对话区
-        self._content_stack.setCurrentIndex(0)
-
-        # ── 对话内容限宽居中：_chat_frame 矩形边框保持全宽填满 splitter，
-        #    仅内容区（_content_stack：消息列表+输入区+覆盖层）限宽居中。
-        #    wrapper 作为 _dock_splitter 的中间窗格与左右 dock 容器并列：
-        #    dock 卡片展开时从 wrapper 借空间、可占满边框全宽；
-        #    wrapper 内部 content_stack 按当前限宽档位动态居中留白。 ──
-        self._chat_wrapper = QWidget(self._chat_frame)
-        self._chat_wrapper.setObjectName("chatWrapper")
-        self._chat_wrapper_layout = QHBoxLayout(self._chat_wrapper)
-        self._chat_wrapper_layout.setContentsMargins(0, 0, 0, 0)
-        self._chat_wrapper_layout.setSpacing(0)
-        self._chat_wrapper_layout.addWidget(self._content_stack, 1)
-        self._chat_wrapper.installEventFilter(self)
-
-        # dock_splitter: 左停靠区 | 内容区(wrapper) | 右停靠区
         self._dock_splitter = _DockSplitter(Qt.Horizontal, self._chat_frame)
         self._dock_splitter.setObjectName("dockSplitter")
 
@@ -4161,70 +4244,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # ── 覆盖层状态切换 ──
         self._global_top_container.overlayStateChanged.connect(self._on_overlay_state_changed)
 
-        # 使用 QSplitter 让左侧面板可拖拽
-        from PyQt5.QtWidgets import QSplitter
-
-        self._splitter = QSplitter(Qt.Horizontal, content_widget)
-        self._splitter.addWidget(self._tab_frame)
-        # 矩形边框（_chat_frame）保持全宽填满 splitter 右侧；
-        # 内部对话内容限宽居中逻辑在 chat_frame 内的 _chat_wrapper 中处理
-        self._splitter.addWidget(self._chat_frame)
-        self._splitter.setStretchFactor(0, 0)  # 左面板不拉伸
-        self._splitter.setStretchFactor(1, 1)  # 右侧内容区拉伸
-        # handle 宽 4px：足够宽的拖拽热区确保交互稳定（Qt 中 1px handle
-        # 配合 QSplitter::handle 样式表在某些版本下命中区域会被覆盖，
-        # 导致拖拽不可靠）；由 _apply_theme_stylesheet 给它上 BORDER 颜色，
-        # 形成清晰的"左边框线"视觉效果。
-        self._splitter.setHandleWidth(4)
-        self._splitter.setChildrenCollapsible(False)
-        # ★ 把手双击 = 折叠/展开侧边栏（与标题栏按钮同语义）
-        #   QSplitter 自带 handle 是内部 QSplitterHandle，无法直接 connect，
-        #   用事件过滤器在 handle 上捕获 MouseButtonDblClick（splitter 自己的
-        #   mouseDoubleClickEvent 在 handle 命中时不会到达，故必须过滤 handle）。
-        #   注册在 index 0 的 handle 上：那是左栏与聊天区之间的分隔条。
-        _h = self._splitter.handle(1)
-        if _h is not None:
-            _h.installEventFilter(self)
-            self._splitter_left_handle = _h
-        content_layout.addWidget(self._splitter)
-        content_widget.setLayout(content_layout)
-        main_layout.addWidget(content_widget, 1)
-        self.titleBar.raise_()
-        self._chat_frame.installEventFilter(self)
-
-        # 固定默认面板宽度（_DEFAULT_PANEL_WIDTH + _FRAME_PADDING_X 补偿 #tabFrame 边距），不记忆
-        frame_w = _DEFAULT_PANEL_WIDTH + _FRAME_PADDING_X
-        self._splitter.setSizes([frame_w, max(0, self.width() - frame_w)])
-
-        # 恢复侧边栏收起状态（必须在 splitter sizes 设置之后执行）
-        QTimer.singleShot(0, self._restore_sidebar_collapsed)
-
-        # 应用样式（使用 _apply_theme_stylesheet 以确保 objectName 选择器生效）
-        self._apply_theme_stylesheet()
-        if self._splitter_corners is not None:
-            from .servo_view import ServoView
-
-            self._splitter_corners.dragStarted.connect(self._global_bottom_container.prepare_dock_drag)
-            self._splitter_corners.dragFinished.connect(ServoView.flush_splitter_resizes)
-            self._splitter_corners.cornerDragChanged.connect(self._set_chat_splitter_drag)
-
-        # 工作区页面宿主（Phase G）：插件 register_workspace_page 注册的主页面
-        from .workspace_page_host import WorkspacePageHost
-
-        self._workspace_page_host = WorkspacePageHost()
-        self._workspace_page_host.attach_to(self)
-
-        # 整窗系统设置宿主：系统设置卡显示时铺满整个窗口
-        self._settings_fullwindow_host = _SettingsFullWindowHost(self)
-        self._settings_fullwindow_host.sync_geometry()
-        self._settings_fullwindow_active = False
-        self._settings_fullwindow_card = None
-        self._settings_fullwindow_sync_pending = False
-        self._sync_plugin_titlebar_tabs()
-
-    def _setup_signals(self):
+    def _connect_sidebar(self):
         self._tab_panel.tabSelected.connect(self._on_tab_selected)
-        self.activeTabChanged.connect(self._on_active_tab_changed)
         self._tab_panel.tabCloseRequested.connect(self._on_tab_close_requested)
         self._tab_panel.tabBranchRequested.connect(self._on_tab_branch_requested)
         self._tab_panel.tabSwitchSessionRequested.connect(self._on_tab_switch_session_requested)
@@ -4232,10 +4253,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._tab_panel.newTempTabRequested.connect(lambda: self._on_new_tab_requested(temp_scope=True))
         self._tab_panel.sidebarToggled.connect(self._on_sidebar_toggled)
         self._tab_panel.teamMembersChanged.connect(self._sync_team_tray)
-        from ..dependencies import base_events, event_bus
-
-        event_bus().subscribe(base_events.EV_COMPOSER_ENTRIES_CHANGED, self._drawer_entries_changed)
-        event_bus().subscribe(base_events.EV_SESSION_BOUND, self._on_session_bound)
         self._tab_panel.teamCloseRequested.connect(self._on_team_close_requested)
         self._tab_panel.teamAddMemberRequested.connect(self._on_team_add_member_requested)
         self._tab_panel.teamNewTaskRequested.connect(self._on_team_new_task_requested)
@@ -4244,6 +4261,14 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._tab_panel.openSessionRecordRequested.connect(self._on_open_session_record)
         # 工作区树「工作区」标题行 + → 新建项目（选文件夹流程）
         self._tab_panel.newProjectRequested.connect(self._on_new_project_requested)
+
+    def _setup_signals(self):
+        self._connect_sidebar()
+        self.activeTabChanged.connect(self._on_active_tab_changed)
+        from ..dependencies import base_events, event_bus
+
+        event_bus().subscribe(base_events.EV_COMPOSER_ENTRIES_CHANGED, self._drawer_entries_changed)
+        event_bus().subscribe(base_events.EV_SESSION_BOUND, self._on_session_bound)
         # Tab 增删后同步工作区树（会话归属/历史列表会变）
         self.tabCountChanged.connect(self._on_tab_count_changed_for_tree)
         # 用户手动拖拽 splitter 把手 → 折叠是用户主动，不标记挤压，

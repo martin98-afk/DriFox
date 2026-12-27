@@ -36,7 +36,7 @@ def render_team_mail_quote(data, context=None):
     route = {key: str(data[key]) for key in keys if data.get(key)}
     cross = route.get("from_run_id") and route.get("to_run_id") and route["from_run_id"] != route["to_run_id"]
     external = data.get("from_agent") == "user" or label.startswith("user@")
-    if cross and data.get("id"):
+    if data.get("id"):
         route["mail_id"] = str(data["id"])
     token = json.dumps(route, ensure_ascii=False, separators=(",", ":"))
     review = data.get("review")
@@ -48,6 +48,18 @@ def render_team_mail_quote(data, context=None):
         description = "发起会话"
     elif cross:
         description = "跨团队来信"
+    elif task := data.get("team_task_id"):
+        # 折叠时预览真实任务或结果，编号留在身份行。普通来信不能靠正文冒充任务回执。
+        prefix = f"[团队任务 {task}]\n"
+        if body.startswith(prefix):
+            body = body.removeprefix(prefix).strip() or body
+            if data.get("completion_report"):
+                description = f"任务汇报 · {task}"
+                body = body.removeprefix("任务已完成，进度 100%。\n").strip() or body
+            elif data.get("assignment"):
+                description = f"任务指派 · {task}"
+            else:
+                description = f"团队任务 · {task}"
     # 原始发起会话不是团队成员，已有抽屉返回入口。
     link = not external and (route.get("from_window") or "@" in label)
     identity = str(data.get("event_id") or json.dumps([token, body]))
@@ -93,7 +105,7 @@ def handle_open_session(content, ctx=None):
                 sender,
                 label="" if sender else route.get("label", ""),
                 run_id=route.get("from_run_id") or route.get("to_run_id", ""),
-                **({"mail_id": route["mail_id"]} if cross else {}),
+                **({"mail_id": route["mail_id"]} if route.get("mail_id") else {}),
                 expected_session_id=route.get("to_window", ""),
             )
         ):

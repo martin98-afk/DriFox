@@ -48,6 +48,20 @@ def _inspect(host):
     return inspect_ui
 
 
+def _preview(host):
+    from ..live_preview import for_executor
+
+    return for_executor(host)
+
+
+def _rebuild(host):
+    from ..live_preview import rebuild_for_executor
+
+    return rebuild_for_executor(host)
+
+
 def register(registry) -> None:
+    registry.register("service.qt_frontend:live_rebuild", _rebuild, surface="tool", owner="qt_frontend")
+    registry.register("service.qt_frontend:live_preview", _preview, surface="tool", owner="qt_frontend")
     registry.register("service.qt_frontend:inspect", _inspect, surface="tool", owner="qt_frontend")
     registry.register("ui.artifacts.show", _artifacts_show, surface="tool", owner="qt_frontend")

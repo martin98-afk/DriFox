@@ -166,8 +166,19 @@ class EffortButton(ComposerButton):
         layout.setContentsMargins(23, 0, 5, 0)
         layout.addWidget(self.label)
         self._amount = self._target = 0.0
+        self._level_state = None
         self._transition = QVariantAnimation(self)
         self._transition.valueChanged.connect(self._set_amount)
+
+    def export_live_state(self):
+        return self._level_state
+
+    def restore_live_state(self, state):
+        if state is not None:
+            self.set_level(*state)
+            self._transition.stop()
+            self._set_amount(self._target)
+        return self._level_state == state
 
     def _set_amount(self, amount):
         self._amount = amount
@@ -177,6 +188,7 @@ class EffortButton(ComposerButton):
         """按模型实际支持的顺序点亮刻度，提示里保留原始值。"""
         key = effort.lower()
         levels = [str(v).lower() for v in (values or [])]
+        self._level_state = (effort, tuple(levels))
         active = [v for v in levels if v not in self._OFF]
         title = "关闭" if key in self._OFF else self._LABELS.get(key, effort)
         style = (

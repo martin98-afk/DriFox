@@ -132,6 +132,7 @@ def test_scoring_quality_dispatch_exit_and_provider_are_independent():
     assert good["passed"] and good["usage"] == {"prompt": 100, "completion": 8, "cached": 0}
     assert not score(dict(team, exit_ok=False), receipts("a", "b"))["passed"]
     assert not score(dict(team, follow_up=False), receipts("a", "b"))["ui_ok"]
+    assert not score(dict(team, former_member_open=False), receipts("a", "b"))["ui_ok"]
     failed = score(team, receipts())
     assert failed["score"] == 10 and not failed["mode_ok"] and not failed["passed"]
     assert not score(team, receipts("a", "b"), [])["passed"]
@@ -175,3 +176,62 @@ def test_scope_only_allows_local_sample_and_output(tmp_path, monkeypatch):
     assert not allowed("create_thread", environment="remote")
     assert not allowed("bash", command="echo hello")
     assert not allowed("webfetch")
+
+
+def test_audit_fixture_recomputed_independently():
+    import csv
+    from collections import defaultdict
+
+    task = CASES["audit"]
+    rows = defaultdict(lambda: defaultdict(list))
+    for row in csv.DictReader(task.files["mail.csv"].splitlines()):
+        if row["run"] == "x":
+            rows[row["id"]][row["event"]].append(int(row["t_ms"]))
+    ids = [e for e in rows.values() if "cancel" not in e and e["send"]]
+    delays = [min(e["ack"]) - min(e["send"]) for e in ids if e["ack"]]
+    actual = set()
+    due = set()
+    window = pct = 0
+    for row in csv.DictReader(task.files["usage.csv"].splitlines()):
+        if row["session"] != "s1":
+            continue
+        i = int(row["seq"])
+        window = int(row["window"] or window)
+        pct = int(row["pct"] or pct)
+        if int(row["used"]) * 100 >= window * pct:
+            due.add(i)
+        if int(row["compressed"]):
+            actual.add(i)
+    reference = dict(
+        acked=len(delays),
+        pending=len(ids) - len(delays),
+        extra=sum(max(0, len(e["deliver"]) - 1) for e in ids),
+        slowest=max(delays),
+        due=len(due),
+        missed=len(due - actual),
+        early=len(actual - due),
+        first_miss=min(due - actual),
+    )
+    assert reference == task.expected
+    reads = [event("read", name) for name in task.files]
+    checks = evaluate("audit", json.dumps(reference), "", reads, True)
+    assert len(checks) == 10 and all(checks.values())
+
+
+def test_matrix_runs_each_pair_once_in_reverse_order_and_stops_on_provider_failure(tmp_path, monkeypatch):
+    once = list(team_modes._sequence(1))
+    seq = list(team_modes._sequence(2))
+    assert len(seq) == 2 * len(once)
+    assert {(c, m) for _, c, m in once} == {(c, m) for c in CASES for m in team_modes.MODES}
+    assert [s[1:] for s in seq[len(once) :]] == [s[1:] for s in reversed(once)]
+    calls = []
+
+    def fake(mode, case, out, headers):
+        calls.append((mode, case))
+        return team_modes._outcome(mode, case, {}, {"stop": "desktop_error", "elapsed": None}, [], [])
+
+    monkeypatch.setattr(team_modes, "run", fake)
+    target = tmp_path / "suite"
+    assert not team_modes.run_matrix(target, {}, rounds=2)
+    assert len(calls) == 1
+    assert json.loads((target / "results.json").read_bytes())[0]["stop"] == "desktop_error"

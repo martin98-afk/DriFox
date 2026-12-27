@@ -5,6 +5,8 @@ from weakref import ref
 
 
 def gate_reason(plugin) -> str:
+    if reason := getattr(plugin, "grant_reason", ""):
+        return reason
     if plugin.manifest_pending:
         return "等待有效的插件清单"
     if not plugin.platform_compatible:
@@ -107,9 +109,12 @@ class PluginRuntime:
             cleanup = self._cleanup.copy()
             transition = self._transition
             worker = self._process() if self._process is not None else None
+        process = {}
         component = "ui" if {"ui_process", "ui_worker"}.intersection(plugin.manifest) else "services"
         if worker is not None and component in components and ("service_process" in plugin.manifest or component == "ui"):
             status = worker.snapshot()
+            if "dormant" in status:
+                process = {"process": status}
             if status["pending"]:
                 components[component] = "loading"
             elif status["error"]:
@@ -139,6 +144,7 @@ class PluginRuntime:
             state = "partial" if "unknown" in values else "active"
         components.update(dict.fromkeys(sorted(wanted - eligible), "disabled"))
         return {
+            **process,
             "enabled": enabled,
             "state": state,
             "reason": reason if enabled else "",

@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 from .. import turns
+from ._service_image import ServiceImage
 from ._source_file import read_source
 
 logger = logging.getLogger(__name__)
@@ -119,7 +120,8 @@ class Supervisor:
 
     def __init__(self, plugin):
         spec = plugin.manifest["service_process"]
-        if not isinstance(spec, dict) or set(spec) - {"actions", "timeout_ms", "health_interval_ms"}:
+        keys = {"actions", "timeout_ms", "health_interval_ms", "lazy", "idle_timeout_ms", "restart_limit", "sandbox"}
+        if not isinstance(spec, dict) or set(spec) - keys:
             raise ValueError("service_process 格式错误")
         actions = spec.get("actions")
         if (
@@ -136,6 +138,26 @@ class Supervisor:
         interval = spec.get("health_interval_ms", 0)
         if type(interval) is not int or (interval and not 250 <= interval <= 60000):
             raise ValueError("周期健康检查间隔必须在 250 到 60000 毫秒之间")
+        idle = spec.get("idle_timeout_ms", 0)
+        if type(idle) is not int or (idle and not 250 <= idle <= 86_400_000):
+            raise ValueError("空闲回收间隔必须在 250 到 86400000 毫秒之间")
+        self.idle = idle / 1000
+        self.lazy = spec.get("lazy", False)
+        if type(self.lazy) is not bool:
+            raise ValueError("service_process.lazy 必须是布尔值")
+        self.restart_limit = spec.get("restart_limit", 0)
+        if type(self.restart_limit) is not int or not 0 <= self.restart_limit <= 10:
+            raise ValueError("每分钟允许重启 0 到 10 次")
+        self.sandbox = spec.get("sandbox", "")
+        if self.sandbox not in ("", "scoped"):
+            raise ValueError("未知的独立服务权限模式")
+        if self.sandbox:
+            import sys
+
+            if sys.platform != "darwin":
+                raise PermissionError("当前系统不支持 scoped 服务，拒绝无隔离运行")
+        self._images = bool(self.lazy or idle or self.restart_limit or self.sandbox)
+        self._watching = False
         self.interval = interval / 1000
         self._stop = threading.Event()
         self.timeout = timeout / 1000
@@ -160,7 +182,17 @@ class Supervisor:
 
     def snapshot(self):
         with self._state:
+            info = {}
+            if self._images:
+                image = self._current
+                info = dict(
+                    dormant=image is not None and image.active is None,
+                    starts=image.starts if image else 0,
+                    sleeps=image.sleeps if image else 0,
+                    sandbox=self.sandbox or "none",
+                )
             return dict(
+                **info,
                 generation=self._generation,
                 pending=self._completed < self._requested,
                 ready=not self._closed and self._published,
@@ -174,7 +206,7 @@ class Supervisor:
             if self._closed:
                 raise RuntimeError("服务已关闭")
             start = self._requested == self._completed
-            if self._requested == 0 and self.interval:
+            if self._requested == 0 and self.interval and not self._images:
                 threading.Thread(target=self._monitor, name="service-health", daemon=True).start()
             self._requested += 1
             if start:
@@ -183,6 +215,8 @@ class Supervisor:
                 threading.Thread(target=self._prepare, name="service-prepare", daemon=True).start()
 
     def _start_worker(self):
+        if self._images:
+            return ServiceImage(self.path, self.ids, self.timeout, self.sandbox)
         return _Worker(self.path, self.ids, self.timeout)
 
     def _prepare(self):
@@ -195,6 +229,10 @@ class Supervisor:
             error = ""
             try:
                 candidate = self._start_worker()
+                # 首次只保留代码快照。热更新仍试载候选，不持有调用锁等待子进程启动。
+                cold = self.lazy and ticket == 1
+                if self._images and not cold:
+                    candidate.wake()
                 with self._calls:
                     with self._state:
                         if self._closed:
@@ -202,7 +240,7 @@ class Supervisor:
                         if ticket != self._requested:
                             continue
                     old = self._current
-                    if old is not None and not old.process.is_alive():
+                    if old is not None and not (old.available() if self._images else old.process.is_alive()):
                         retired, old = old, None
                         self._current = None
                         with self._state:
@@ -215,7 +253,10 @@ class Supervisor:
                     # 切换后探测，期间其它调用在锁外等待。上一个进程尚未退役。
                     self._current = candidate
                     try:
-                        candidate.call("health")
+                        if not cold and (not self._images or state is not None):
+                            candidate.call("health")
+                        if self.lazy and old is not None and old.active is None:
+                            candidate.sleep()
                         with self._state:
                             if self._closed or ticket != self._requested:
                                 self._current = old
@@ -228,6 +269,8 @@ class Supervisor:
                                 self._published = True
                                 self._stateful = state is not None
                                 candidate = None
+                        if self._images:
+                            self._watch_images()
                     except BaseException:
                         self._current = old
                         raise
@@ -268,6 +311,53 @@ class Supervisor:
             self._generation = getattr(self._current, "generation", 0)
             self._published = self._current is not None
             return retired
+
+    def _watch_images(self):
+        # 调用方持有 _calls，避免初次唤醒与最后一个进程休眠同时发生。
+        if self._watching or not (self.idle or self.interval):
+            return
+        self._watching = True
+        threading.Thread(target=self._monitor_images, name="service-lifecycle", daemon=True).start()
+
+    def _monitor_images(self):
+        period = min(value for value in (self.idle, self.interval) if value)
+        next_probe = time.monotonic() + self.interval
+        while not self._stop.wait(period):
+            with self._calls:
+                if self._closed:
+                    return
+                with self._state:
+                    images = [self._current, self._previous, *self._retained]
+                now = time.monotonic()
+                probe = self.interval and now >= next_probe
+                if probe:
+                    next_probe = now + self.interval
+                for image in images:
+                    if image is None or image.active is None:
+                        continue
+                    try:
+                        if self.idle and now - image.last_used >= self.idle:
+                            image.sleep()
+                        elif probe and image is self._current:
+                            image.call("health")
+                    except Exception as exc:
+                        # 无法导出状态时保留仍在工作的进程，绝不因回收而丢失状态。
+                        if image is self._current and (not image.available() or not self.idle or now - image.last_used < self.idle):
+                            self._interrupt(image, exc)
+                        else:
+                            logger.warning("独立服务无法休眠 %s", type(exc).__name__)
+                if not any(image is not None and image.active is not None for image in images):
+                    self._watching = False
+                    return
+
+    def _interrupt(self, image, exc):
+        # 仅显式选择重启的无状态服务在下一次新调用恢复。旧请求永不重放。
+        if self._previous is None and not self._stateful and image.can_restart(self.restart_limit):
+            with self._state:
+                self._error = type(exc).__name__
+            return
+        if retired := self._failover(exc):
+            retired.close()
 
     def _monitor(self):
         while not self._stop.wait(self.interval):
@@ -318,13 +408,25 @@ class Supervisor:
                 if generation is not None and generation != worker.generation:
                     raise ServiceError("目标进程已换代，丢弃上一版输入")
                 try:
+                    if self._images and worker.active is None:
+                        worker.wake()
+                        if self._closed:
+                            raise ServiceError("服务已关闭")
+                        self._watch_images()
                     value = worker.request(data)
+                    if self._images and worker is self._current and worker.failures:
+                        with self._state:
+                            if self._generation == self._completed:
+                                self._error = ""
                 except ServiceError:
                     raise
                 except Exception as exc:
                     # 崩溃或超时无法确认外部副作用。绝不重放失败的请求。
                     if worker is self._current:
-                        retired = self._failover(exc)
+                        if self._images:
+                            self._interrupt(worker, exc)
+                        else:
+                            retired = self._failover(exc)
                     elif worker is self._previous:
                         retired, self._previous = worker, None
                     raise ServiceError("独立服务中断，未重放请求") from exc

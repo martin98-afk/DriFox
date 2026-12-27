@@ -115,7 +115,7 @@ def _worker(driver):
         permission_check_callback=lambda *_: "ask",
     )
     worker._trigger_worker_hook = lambda *a, **kw: None
-    worker._sandbox_verdict = lambda *args: "allow"
+    worker._sandbox_verdict = Mock(return_value="allow")
     worker._execute_tool = Mock(
         return_value=(SimpleNamespace(content="tool result", success=True), "tool result", True)
     )
@@ -154,7 +154,7 @@ def _replay(driver, case):
             messages.append({"role": "user", "content": "continue"})
 
     if case == "stop_hook":
-        worker._trigger_worker_hook = hook
+        worker._trigger_worker_hook = Mock(side_effect=hook)
     worker.permission_approval_requested.connect(permission)
     worker.question_asked.connect(question)
 
@@ -185,9 +185,10 @@ def _replay(driver, case):
             raise ValueError("provider failed")
         return False, False
 
-    worker._make_api_call = reply
+    worker._make_api_call = Mock(side_effect=reply)
     worker.run()
     history = [(m["role"], m.get("content"), m.get("tool_call_id")) for m in histories[-1]] if histories else []
+    assert isinstance(worker._execute_tool, Mock)
     return events, history, requests, worker._execute_tool.call_count
 
 

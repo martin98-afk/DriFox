@@ -23,6 +23,8 @@
     "service.fox-runtime:describe",
     "service.fox-runtime:totals",
     "lsp.query",
+    "service.qt_frontend:live_preview",
+    "service.qt_frontend:live_rebuild",
     "service.extension_host:inspect"
   ]
 }

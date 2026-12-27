@@ -27,7 +27,7 @@ from ...conversation.config import ConversationConfig, PermissionStrategy
 from ...context.budget import empty_compaction_state
 from ...conversation.core import ConversationCore
 from ..base import BaseEngine
-from ...conversation.message_content import content_to_text
+from ...conversation.message_content import content_to_text, unanswered_team_mail
 from ....dependencies import base_tokens
 from ...modelmeta.provider_profile import resolve_token_ratio
 from ....dependencies import schemas as _schemas_service
@@ -1552,7 +1552,13 @@ class _PreSendWorker(dispatch.Worker):
         # 可靠内部投递（子代理完成/进展、其它 session.send hook）已经由
         # 生产端完成上下文分类。它不能再次触发用户输入 hooks，否则会把
         # 系统通知当成用户发言，产生额外 hook 消息甚至再次注入子代理。
-        if not self._hook_injected:
+        # 同一封独立来信重试时复用原输入和提交钩子，避免上下文和历史多出一轮。
+        retry_mail = (
+            self._hook_event == "TeamMail"
+            and not self._hook_injected
+            and unanswered_team_mail(session.messages, self._team_mail) is not None
+        )
+        if not self._hook_injected and not retry_mail:
             # ---- 1. UserPromptSubmit hooks ----
             _trigger_and_inject("UserPromptSubmit", self._user_prompt_ctx, session)
 
@@ -1582,7 +1588,7 @@ class _PreSendWorker(dispatch.Worker):
                 _add_kwargs["_input_attachments"] = self._input_attachments
             if self._raw_input_text is not None:
                 _add_kwargs["_raw_input_text"] = self._raw_input_text
-            duplicate_delivery = False
+            duplicate_delivery = retry_mail
             if self._hook_injected and isinstance(self._delivery_id, str) and self._delivery_id:
                 duplicate_delivery = any(
                     isinstance(message, dict)
@@ -1596,7 +1602,7 @@ class _PreSendWorker(dispatch.Worker):
                 self.user_added.emit()
 
         # ---- 4. PostUserMessage hooks ----
-        if not self._hook_injected:
+        if not self._hook_injected and not retry_mail:
             _trigger_and_inject("PostUserMessage", self._post_user_ctx, session)
 
         # ---- 5. 获取 tool schema ----

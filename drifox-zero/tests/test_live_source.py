@@ -86,6 +86,58 @@ class SourceTests(unittest.TestCase):
 
         return live_source.refresh("example", self.directory, files, reload)
 
+    def test_view_only_transaction_checks_version_reentry_and_epoch(self):
+        self.info["system_services"]["refresh"] = "update"
+        history = []
+        with self.assertRaises(ValueError), live_source.view_transaction("example", 1):
+            self.fail("不能重建过期视图")
+        with live_source.view_transaction("example", 0) as transaction:
+            transaction.callback(history.append, "rollback")
+            transaction.after_commit(history.append, "commit")
+            with self.assertRaises(RuntimeError):
+                self.refresh(self.path)
+        self.assertEqual(history, ["commit"])
+        with self.assertRaises(RuntimeError), live_source.view_transaction("example", 0) as transaction:
+            transaction.callback(history.append, "rollback")
+            live_source.clear()
+        self.assertEqual(history, ["commit", "rollback"])
+        self.assertFalse(self.reloads)
+
+    def test_revision_reads_only_tracked_baseline_and_survives_failed_publish(self):
+        with self.assertRaises(ValueError):
+            live_source.source_revision("example", "../another/view.py")
+        first = live_source.source_revision("example", "view.py")
+        self.assertEqual(first["state"], "current")
+        self.assertEqual(first["disk_sha256"], first["published_sha256"])
+        self.make_file("view.py", "broken(")
+        self.assertEqual(live_source.source_revision("example", "view.py")["state"], "changed")
+        with self.assertRaises(SyntaxError):
+            self.refresh(self.path)
+        failed = live_source.source_revision("example", "view.py")
+        self.assertEqual(failed["state"], "pending")
+        self.assertEqual(failed["published_sha256"], first["published_sha256"])
+        self.assertNotEqual(failed["disk_sha256"], first["disk_sha256"])
+
+    def test_new_type_requires_explicit_base_and_inert_class_body(self):
+        self.view.Base = object
+        code = SOURCE + "\nclass Fresh(Base):\n    def label(self): return 'new'\n"
+        self.make_file("view.py", code)
+        with self.assertRaises(ValueError):
+            self.refresh(self.path)
+        self.info["system_services"]["live_type_bases"] = ["builtins:object"]
+        for body in ("cache.append(5)", "def bad(self, x=cache.append(5)): pass", "@cache.append(5)\n    def f(self): pass"):
+            self.make_file("view.py", SOURCE + "\nclass Fresh(Base):\n    " + body + "\n")
+            with self.assertRaises(ValueError):
+                self.refresh(self.path)
+            self.assertFalse(hasattr(self.view, "Fresh"))
+            self.assertEqual(self.view.cache, [])
+        self.make_file("view.py", code)
+        self.assertTrue(self.refresh(self.path))
+        self.assertEqual(self.view.Fresh().label(), "new")
+        self.make_file("view.py", SOURCE)
+        self.assertTrue(self.refresh(self.path))
+        self.assertFalse(hasattr(self.view, "Fresh"))
+
     def test_isolated_pending_file_does_not_block_independent_save(self):
         self.info["reload_groups"] = {"panel": ["view.py"], "loader": ["other.py"]}
         self.make_file("other.py", "size = 1\nif !\n")
@@ -99,6 +151,8 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(report["state"], "partial")
         self.assertEqual(report["pending"], ["other.py"])
         self.assertEqual(report["applied"], ["view.py"])
+        report["pending"].clear()
+        self.assertEqual(live_source.reload_status("example")["pending"], ["other.py"])
         self.make_file("other.py", "size = 2\n")
         self.assertTrue(self.refresh(self.extra))
         self.assertEqual(self.extra_module.size, 2)
@@ -122,6 +176,50 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(self.extra_module.size, 1)
         self.assertEqual(live_source._retry[self.directory], {self.extra})
         self.assertEqual(live_source.reload_status("example")["state"], "partial")
+
+    def test_unchanged_declared_helper_links_groups_transitively(self):
+        self.info["reload_groups"] = {"panel": ["view.py"], "loader": ["other.py"], "helper": ["helper.py"]}
+        self.info["reload_paths"]["helper.py"] = "services"
+        self.make_file("helper.py", "from .view import CAPTION\n")
+        live_source.track("example", self.directory)
+        self.make_file("view.py", SOURCE.replace('"a"', '"b"'))
+        self.make_file("other.py", "from .helper import CAPTION\nsize = object()\n")
+        with self.assertRaises(ValueError):
+            self.refresh(self.path, self.extra)
+        self.assertEqual(self.view.CAPTION, "a")
+        self.assertEqual(live_source._retry[self.directory], {self.path, self.extra})
+
+    def test_unknown_dynamic_or_ambiguous_dependency_rejects_split(self):
+        self.info["reload_groups"] = {"panel": ["view.py"], "loader": ["other.py"]}
+        self.make_file("view.py", SOURCE.replace('"a"', '"b"'))
+        for code in ("__import__('plugins.example.view')", "from .view import *", "from importlib import import_module as resolve"):
+            self.make_file("other.py", f"{code}\nsize = object()\n")
+            with self.assertRaises(ValueError):
+                self.refresh(self.path, self.extra)
+            self.assertEqual(self.view.CAPTION, "a")
+        self.info["reload_groups"]["extra"] = ["./view.py"]
+        self.make_file("other.py", "size = object()\n")
+        with self.assertRaises(ValueError):
+            self.refresh(self.path, self.extra)
+        self.assertEqual(self.view.CAPTION, "a")
+
+    def test_group_rechecks_source_changed_during_previous_commit(self):
+        self.info["reload_groups"] = {"panel": ["view.py"], "loader": ["other.py"]}
+        self.info["system_services"]["refresh"] = "update"
+
+        def save_again(changes, undo):
+            if any(item.module is self.extra_module for item in changes):
+                self.make_file("view.py", SOURCE.replace('"a"', '"c"'))
+
+        self.make_file("other.py", "size = 2\n")
+        self.make_file("view.py", SOURCE.replace('"a"', '"b"'))
+        with patch("drifox_zero.application._resolve", return_value=save_again):
+            with self.assertRaisesRegex(RuntimeError, "再次改变"):
+                self.refresh(self.extra, self.path)
+            self.assertEqual((self.view.CAPTION, self.extra_module.size), ("a", 2))
+            self.assertEqual(live_source._retry[self.directory], {self.path})
+            self.assertTrue(self.refresh(self.path))
+        self.assertEqual(self.view.CAPTION, "c")
 
     def test_cross_import_or_entry_keeps_groups_atomic(self):
         self.info["reload_groups"] = {"panel": ["view.py"], "loader": ["other.py"]}

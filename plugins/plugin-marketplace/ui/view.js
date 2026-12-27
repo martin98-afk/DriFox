@@ -421,9 +421,9 @@ confirmModal.setAttribute('aria-label', '安装前权限审查');
 document.body.append(confirmBackdrop, confirmModal);
 confirmBackdrop.addEventListener('click', () => closeInstallConfirm());
 
-function startInstall(p) {
+function startInstall(p, operation = "install") {
     if (!p || !p.name) return;
-    call('install', { name: p.name }).then((res) => {
+    call(operation, { name: p.name }).then((res) => {
         if (res && res.ok && res.review_required) {
             openInstallConfirm(p.name, res.review || {}, !!res.review_pending);
         }
@@ -452,22 +452,30 @@ function renderInstallConfirm() {
     const name = installConfirm.name;
     const p = pluginMap.get(name) || { name: name };
     const review = installConfirm.review || {};
+    const updating = review.operation === 'update';
+    const verb = updating ? '更新' : '安装';
+    confirmModal.setAttribute('aria-label', verb + '前权限审查');
     confirmModal.textContent = '';
 
     const head = el('div', 'mk-cfhead');
     head.appendChild(iconNode(p, false));
     const idBox = el('div', 'mk-id');
     idBox.appendChild(el('div', 'mk-name', p.display || p.name || name));
-    idBox.appendChild(el('div', 'mk-author', '安装前权限审查'));
+    idBox.appendChild(el('div', 'mk-author', verb + '前权限审查'));
     head.appendChild(idBox);
-    head.appendChild(iconBtn('close', '取消安装', () => closeInstallConfirm()));
+    head.appendChild(iconBtn('close', '取消' + verb, () => closeInstallConfirm()));
     confirmModal.appendChild(head);
 
     const pending = !!installConfirm.pending || !!review.pending;
     const body = el('div', 'mk-cfbody');
     if (pending) body.appendChild(el('div', 'mk-cfsum', '正在读取插件清单…'));
+    if (review.added && review.added.length) {
+        body.appendChild(el('div', 'mk-cfsum mk-cfwarn', '本次新增权限或放宽限制 · ' + review.added.join('、')));
+    }
     for (const line of (review.summary || [])) body.appendChild(el('div', 'mk-cfsum', line));
     const items = review.required || [];
+    const hidden = (review.tokens || []).filter(id => !items.some(item => item.id === id));
+    if (hidden.length) body.appendChild(el('div', 'mk-cfsum', '其他声明 · ' + hidden.join('、')));
     if (items.length) {
         const list = el('div', 'mk-cflist');
         for (const item of items) {
@@ -483,7 +491,12 @@ function renderInstallConfirm() {
     if (unknown.length) {
         body.appendChild(el('div', 'mk-cfsum mk-cfwarn', '未知能力声明：' + unknown.join('、')));
     }
-    body.appendChild(el('div', 'mk-cfsum', '确认后将开始下载并安装「' + (p.display || p.name || name) + '」。'));
+    for (const dep of (review.dependencies || [])) {
+        const ids = Array.from(new Set((dep.required || []).map(item => item.id).concat(dep.tokens || [], dep.unknown || [])));
+        body.appendChild(el('div', 'mk-cfsum', '前置插件 ' + dep.name + ' ' + (dep.version || '')));
+        body.appendChild(el('div', 'mk-cfsum mk-cfwarn', dep.summary.concat(ids).join(' · ')));
+    }
+    body.appendChild(el('div', 'mk-cfsum', '仅' + verb + '可信来源的插件。进程内代码可直接访问本机资源。'));
     confirmModal.appendChild(body);
 
     const foot = el('div', 'mk-cffoot');
@@ -492,7 +505,7 @@ function renderInstallConfirm() {
         onClick: () => closeInstallConfirm(),
     }));
     foot.appendChild(el('span', 'mk-grow'));
-    const okBtn = kit.button('确认并安装', {
+    const okBtn = kit.button('确认并' + verb, {
         size: 'sm', variant: 'primary', disabled: pending,
         onClick: () => {
             if (okBtn.disabled) return;
@@ -706,7 +719,7 @@ function renderDrawer() {
     } else if (p.has_update) {
         foot.appendChild(kit.button('更新', {
             size: 'sm', variant: 'primary',
-            onClick: () => call('update', { name: p.name }),
+            onClick: () => startInstall(p, 'update'),
         }));
     } else if (!installed) {
         foot.appendChild(kit.button('安装', {
@@ -1092,7 +1105,7 @@ function cardNode(p) {
         foot.appendChild(el('span', 'mk-ok', '可更新'));
         const b = kit.button('更新', {
             size: 'sm', variant: 'primary',
-            onClick: (e) => { stopProp(e); call('update', { name: p.name }); },
+            onClick: (e) => { stopProp(e); startInstall(p, 'update'); },
         });
         b.classList.add('mk-act');
         foot.appendChild(b);

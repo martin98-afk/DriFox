@@ -91,3 +91,51 @@ def review_manifest_permissions(manifest: Any, *, raw_manifest: bool = False) ->
         "summary": summary,
         "requires_confirmation": bool(high_risk or required or unknown),
     }
+
+
+def footprint(manifest: dict) -> dict:
+    """只存储授权相关字段。使用声明本身，避免 CLI 和桌面加载了不同的能力目录。"""
+    raw = manifest.get("capabilities")
+    version = manifest.get("api_version")
+    scope = sorted({str(item).strip() for item in raw if str(item).strip()}) if isinstance(raw, list) else []
+    isolation = [key for key in ("service_process", "ui_process", "ui_worker") if key in manifest]
+    spec = manifest.get("service_process")
+    if isinstance(spec, dict) and spec.get("sandbox") == "scoped":
+        isolation.append("scoped")
+    return {
+        "compatibility": "capabilities" not in manifest and not (isinstance(version, int) and version >= 2),
+        "capabilities": scope,
+        "isolation": isolation,
+    }
+
+
+def grant_issue(path, name, manifest):
+    """仅市场受管包有收据。无收据的旧插件和开发链接沿用原有授权路径。"""
+    import json
+    from pathlib import Path
+
+    path = Path(path)
+    if path.parent.name not in ("plugins", "plugins-disabled") or path.is_symlink():
+        return ""
+    record = path.parent.parent / "plugin_grants" / (path.name + ".json")
+    try:
+        with record.open("rb") as stream:
+            approval = json.loads(stream.read(512 * 1024))
+        if approval["name"] != name or approval["schema"] != 1:
+            return "插件身份已变化，需要重新确认权限"
+        allowed = approval["scope"]
+        actual = footprint(manifest)
+        if set(allowed["isolation"]) - set(actual["isolation"]):
+            return "插件进程隔离范围发生变化，请重新确认"
+        additions = set(actual["capabilities"]) - set(allowed["capabilities"])
+        if allowed["compatibility"]:
+            additions = {cap for cap in additions if cap.startswith("service.")}
+        elif actual["compatibility"]:
+            return "插件请求恢复兼容权限，请重新确认"
+        if additions:
+            return "插件新增未确认的权限 " + "、".join(sorted(additions)[:5])
+    except FileNotFoundError:
+        return ""
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        return "无法读取插件权限记录，请重新确认"
+    return ""

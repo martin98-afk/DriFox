@@ -1996,8 +1996,12 @@ class TeamManager:
             leader = self.get_leader_window_id(key[0], run_id=key[1])
             if not leader:
                 raise OSError("团队当前没有队长")
-            mail = dict(mail, to_window=leader, to_agent=self.get_member_agent_name(leader, key[0]))
-            dest = self._mailbox_dir(key[0], leader) / f"{mail['id']}.json"
+            if leader != mail["to_window"]:
+                # 收件人变更必须先持久化。若写信后、清理发件箱前中断，重启可按原编号查到该信。
+                mail = dict(mail, to_window=leader, to_agent=self.get_member_agent_name(leader, key[0]))
+                board = {**board, "outbox": {**board["outbox"], delivery_key: mail}}
+                self._commit_task_list(key, path, board)
+                dest = self._mailbox_dir(key[0], leader) / f"{mail['id']}.json"
         if not dest.exists() and not (mail.get("completion_report") and mail["to_window"] == mail["from_window"]):
             if not any(m["window_id"] == mail["to_window"] for m in self.get_members(key[0], run_id=key[1])):
                 raise OSError("收件人当前不在此团队")

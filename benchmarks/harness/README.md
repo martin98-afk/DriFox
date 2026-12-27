@@ -1,5 +1,7 @@
 # benchmarks/harness — 跨 harness 同题跑分
 
+[同一模型下的四种会话模式](TEAM_MODES.md)比较单会话、多子会话、独立线程和智能体团队的真实桌面耗时、用量和交付正确性。
+
 同一题单、同一 prompt、同一判分器，只换 harness，用来回答「同一模型下，不同 agent harness 的完成率差多少」。
 
 [Fox 六项策略与自我优化实测](FOX_ADAPTIVE.md)包含隔离桌面验证、OpenCode 真实模型的同题比较和连续学习记录。

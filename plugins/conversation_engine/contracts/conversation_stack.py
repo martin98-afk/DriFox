@@ -28,6 +28,16 @@ class ConversationStackFactory(Protocol):
         """
         ...
 
+    def create_config(
+        self, *, permission_strategy: str, hook_policy_id: str | None = None, agent_runtime: str = ""
+    ) -> Any:
+        """构建插件专用的隔离配置，默认跟随当前运行时。"""
+        ...
+
+    def filter_tools(self, tools: list[dict], *, permission_strategy: str) -> list[dict]:
+        """按宿主权限策略过滤交互工具。"""
+        ...
+
     def create_executor(
         self,
         core: Any,

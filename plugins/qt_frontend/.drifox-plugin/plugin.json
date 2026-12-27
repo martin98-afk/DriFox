@@ -757,6 +757,10 @@
       "restart_application"
     ],
     "refresh": "refresh_views",
+    "live_type_bases": [
+      "PyQt5.QtWidgets:QWidget", "PyQt5.QtWidgets:QLabel", "PyQt5.QtWidgets:QPushButton",
+      "PyQt5.QtWidgets:QToolButton", "PyQt5.QtWidgets:QCheckBox", "PyQt5.QtWidgets:QFrame"
+    ],
     "implements": {
       "frontend.plugins": "frontend_plugins",
       "frontend.appearance": "frontend_appearance",
@@ -776,8 +780,8 @@
   },
   "reload_groups": {
     "isolated_views": ["loaders/isolated_ui.py", "loaders/_view_frame.py"],
-    "context_usage": ["widgets/context_usage_ring.py", "widgets/context_usage_tooltip.py", "widgets/usage_feedback.py"],
-    "composer": ["widgets/bottom_input_area.py", "widgets/stop_button.py", "widgets/modules/bottom_toolbar_module.py"],
+    "context_usage": ["widgets/context_usage_ring.py", "widgets/context_usage_tooltip.py", "widgets/usage_feedback.py", "widgets/coding_plan_ring.py", "widgets/balance_display.py"],
+    "composer": ["widgets/bottom_input_area.py", "widgets/stop_button.py", "widgets/composer_buttons.py", "widgets/modules/bottom_toolbar_module.py"],
     "sidebar": ["widgets/tab_panel.py"]
   },
   "reload_paths": {
@@ -850,6 +854,8 @@
     "frontend.py": [
       "services"
     ],
+    "live_preview.py": ["services"],
+    "live_frontend.py": ["services"],
     "dispatch.py": [
       "services"
     ],

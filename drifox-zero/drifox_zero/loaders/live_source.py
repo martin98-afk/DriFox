@@ -11,7 +11,7 @@ import sys
 import time
 import types
 import zlib
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from importlib.machinery import PathFinder, SourceFileLoader
 from importlib.util import cache_from_source, decode_source, resolve_name, spec_from_file_location
@@ -38,7 +38,39 @@ _refreshing: set[str] = set()
 
 def reload_status(name: str) -> dict:
     """每个随包插件只保留最后一次事务，不暴露路径、代码或异常正文。"""
-    return _receipts.get(name, {}).copy()
+    return {key: value.copy() if isinstance(value, list) else value for key, value in _receipts.get(name, {}).items()}
+
+
+def source_revision(name: str, relative: str) -> dict:
+    """对照已发布的源码基线与磁盘文件。只接受已跟踪的随包模块，不返回代码。"""
+    from hashlib import sha256
+
+    directory = root() / "plugins" / name
+    if not trusted_path(directory) or directory.name != name:
+        raise PermissionError("插件目录无效")
+    directory = directory.resolve()
+    path = directory / relative
+    if not path.is_relative_to(directory) or ".." in path.parts or path.relative_to(directory).as_posix() != relative:
+        raise ValueError("源码路径无效")
+    with _lock:
+        snapshot = _sources.get(path)
+        pending = path in _retry.get(directory, ())
+        generation = _receipts.get(name, {}).get("generation", 0)
+    if snapshot is None:
+        return {"file": relative, "state": "untracked", "generation": generation}
+    source = zlib.decompress(snapshot)
+    published = sha256(source).hexdigest()
+    disk = None
+    try:
+        current = _read_source(path, max(_BATCH_BYTES, len(source)) + 1, confined=True)
+        if len(current) <= max(_BATCH_BYTES, len(source)):
+            disk = sha256(current).hexdigest()
+    except OSError:
+        pass
+    return {
+        "file": relative, "generation": generation, "published_sha256": published, "disk_sha256": disk,
+        "state": "pending" if pending else "current" if disk == published else "changed" if disk else "unavailable",
+    }
 
 
 class _CallbackSignatureChanged(ValueError):
@@ -427,7 +459,7 @@ def _diff(module_name, package, before, after, parents=(), *, lines=None):
             yield change
     for key in old.keys() - new.keys():
         name, kind = key
-        if kind == "class" or any(k[0] == name for k in new):
+        if (kind == "class" and parents) or any(k[0] == name for k in new):
             raise ValueError(f"删除或更换原始定义需要重新加载插件 {name}")
         yield _Edit(parents, name, old[key], None)
     for key, node in new.items():
@@ -437,6 +469,9 @@ def _diff(module_name, package, before, after, parents=(), *, lines=None):
         if kind != "class" and prev is not None and _same_definition(prev, node, lines):
             continue
         if kind == "class":
+            if prev is None and not parents:
+                yield _Edit((), name, None, node)
+                continue
             if not parents and (current := _schema(prev)) is not None and _schema(node) not in (None, current):
                 yield _Edit((), name, prev, node)
                 continue
@@ -544,9 +579,41 @@ def _doc_value(node: ast.stmt | None) -> str | None:
     raise ValueError("文档字符串节点已改变")
 
 
+def _new_type(item, codes, undo):
+    """仅接纳以清单指定的已加载类型为唯一基类的简单声明。禁用类体副作用和装饰器。"""
+    module, node = item.module, item.after
+    name = module.__name__.split(".")[1]
+    allowed = bundled()[name]["system_services"].get("live_type_bases", ())
+    if (not allowed or node.decorator_list or node.keywords or node.type_params or len(node.bases) != 1
+            or not isinstance(node.bases[0], ast.Name) or node.name in vars(module) or node.name.startswith("__")):
+        raise ValueError(f"不能在线创建该类型 {node.name}")
+    base = vars(module).get(node.bases[0].id)
+    for spec in allowed:
+        path, _, member = spec.partition(":")
+        if path in sys.modules and isinstance(base, type) and vars(sys.modules[path]).get(member) is base:
+            break
+    else:
+        raise ValueError(f"新类型的基类未登记 {node.name}")
+    for stmt in _doc(node.body)[1]:
+        if isinstance(stmt, ast.Pass):
+            continue
+        if not isinstance(stmt, ast.FunctionDef) or stmt.decorator_list or stmt.type_params:
+            raise ValueError("新增类型只支持普通方法")
+        if stmt.name.startswith("__") and stmt.name != "__init__":
+            raise ValueError("新增类型不支持特殊方法")
+        for value in (*stmt.args.defaults, *stmt.args.kw_defaults):
+            if value is not None:
+                _literal(value)
+    namespace = {}
+    exec(codes[node.name, node.lineno], vars(module), namespace)
+    _install(item, namespace[node.name], undo)
+
+
 def _replace(item: Change, codes, undo, *, previous_globals=None):
     owner, name, before, after = item.owner, item.name, item.before, item.after
     if isinstance(after, ast.ClassDef):
+        if before is None:
+            return _new_type(item, codes, undo)
         from drifox_zero.live import rebuild
 
         previous = vars(owner)[name]
@@ -983,6 +1050,26 @@ def _refresh_group(name, directory, group, reload, record, epoch, manual, checke
     finally:
         _finish_stage(record)
         record["elapsed_ms"] = round((time.perf_counter_ns() - started) / 1e6, 3)
+
+
+@contextmanager
+def view_transaction(name: str, generation: int):
+    """单独重建已发布的视图。持有相同的发布锁，但不重启服务或改写待重试队列。"""
+    with _lock:
+        if name in _refreshing or name not in bundled() or not bundled()[name]["system_services"].get("refresh"):
+            raise RuntimeError("当前视图不可重建")
+        if type(generation) is not int or generation != _receipts.get(name, {}).get("generation", 0):
+            raise ValueError("源码版本已改变，请重新预览")
+        epoch = _epoch
+        _refreshing.add(name)
+        try:
+            with ReloadTransaction() as undo:
+                yield undo
+                if epoch is not _epoch:
+                    raise RuntimeError("视图交接期间宿主已停止")
+                undo.commit()
+        finally:
+            _refreshing.remove(name)
 
 
 def refresh(name: str, directory: Path, paths, reload=None):

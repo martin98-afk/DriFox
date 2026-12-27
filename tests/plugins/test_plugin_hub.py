@@ -280,6 +280,49 @@ def test_sidebar_bound_entry_menu_moves_its_card_without_invoking_click(hub, qtb
     click.assert_not_called()
 
 
+def test_hub_tiles_tint_by_entry_kind_not_plugin(hub, qtbot):
+    js = hub.js
+    original = js("entries.map(e => ({...e}))")
+    js("""
+        entries = [
+            {id:'card:alpha', key:'alpha', kind:'card', container:'left', plugin:'alpha-a', title:'甲卡片', launcher:false, icon:'', pinned:false},
+            {id:'card:beta', key:'beta', kind:'card', container:'bottom', plugin:'alpha-b', title:'乙卡片', launcher:false, icon:'', pinned:false},
+            {id:'window:one', key:'one', kind:'window', container:'left', plugin:'win-p', title:'一窗口', launcher:false, icon:'', pinned:false},
+            {id:'window:two', key:'two', kind:'window', container:'right', plugin:'win-q', title:'二窗口', launcher:false, icon:'', pinned:false},
+            {id:'sidebar:s', key:'s', kind:'sidebar', container:'', plugin:'side-p', title:'侧回调', launcher:false, icon:'', pinned:false},
+            {id:'sidebar:l', key:'l', kind:'sidebar', container:'left', plugin:'launch-p', title:'启动器', launcher:true, icon:'', pinned:false},
+        ];
+        render();
+    """)
+    qtbot.waitUntil(lambda: js("document.querySelectorAll('.hub-card:not(.hub-create)').length") == 6)
+    try:
+        rows = js("""Array.from(document.querySelectorAll('.hub-card:not(.hub-create)'), card => {
+            const pane = card.querySelector('.hub-pane');
+            const icon = card.querySelector('.hub-icon');
+            return {
+                title: card.querySelector('.hub-title').textContent,
+                hue: card.style.getPropertyValue('--hue'),
+                paneBg: getComputedStyle(pane).getPropertyValue('background-color') || getComputedStyle(pane).backgroundColor,
+                iconBorder: getComputedStyle(icon).getPropertyValue('border-top-color'),
+            };
+        })""")
+        by_title = {row["title"]: row for row in rows}
+
+        # 同种类即使来源插件、key、停靠位置都不同，色相与绘制颜色完全一致。
+        assert by_title["甲卡片"]["hue"] == by_title["乙卡片"]["hue"]
+        assert by_title["甲卡片"]["paneBg"] == by_title["乙卡片"]["paneBg"]
+        assert by_title["甲卡片"]["iconBorder"] == by_title["乙卡片"]["iconBorder"]
+        assert by_title["一窗口"]["hue"] == by_title["二窗口"]["hue"]
+        assert by_title["一窗口"]["paneBg"] == by_title["二窗口"]["paneBg"]
+
+        # 四个种类互相区分：卡片、窗口、侧栏、新标签启动器。
+        assert [by_title[t]["hue"] for t in ("甲卡片", "一窗口", "侧回调", "启动器")] == ["32", "217", "158", "268"]
+        assert len({by_title["甲卡片"]["iconBorder"], by_title["一窗口"]["iconBorder"],
+                    by_title["侧回调"]["iconBorder"], by_title["启动器"]["iconBorder"]}) == 4
+    finally:
+        js("entries = " + json.dumps(original) + "; render();")
+
+
 def test_menu_keyboard_and_hide_resume(hub, qtbot):
     page = hub.page
     hub.point(".search input", Qt.MouseButton.LeftButton)

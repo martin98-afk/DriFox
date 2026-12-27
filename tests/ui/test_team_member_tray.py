@@ -405,6 +405,17 @@ def test_team_dialog_draft_return_and_exit(
                 leader=leader,
                 disband=True,
             )
+        # 弹窗打开后又收到新任务，之前的默认结束选项不可直接解散整个团队。
+        with pytest.raises(ValueError, match="任务或待处理来信已变化"):
+            api["leave"](
+                expected_session_id=leader,
+                run_id=run,
+                members=before["members"],
+                leader=leader,
+                disband=True,
+                task_version=before["task_version"] - 1,
+            )
+        assert len(team_manager.get_members()) == 4
         other = next(mid for mid in ids if mid != leader)
         team_manager.set_member_runtime_status(other, "busy")
         with pytest.raises(ValueError, match="处理任务"):

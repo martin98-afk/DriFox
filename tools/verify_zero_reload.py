@@ -69,6 +69,7 @@ def verify(
             stack.enter_context(scenario(project, root))
         elif history:
             shutil.copy2(project / "tools/verify_zero_history.py", root / "tools")
+            shutil.copy2(project / "tools/verify_zero_components.py", root / "tools")
         elif stream:
             from tools.verify_zero_stream import loopback
 

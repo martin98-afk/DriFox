@@ -352,6 +352,15 @@ class PluginInfo:
     # 仅进程内的新扫描结果可用于跨事件循环继续装载，不从发现缓存继承授权凭证。
     _manifest_revision: tuple[Path, bytes] | None = field(default=None, repr=False, compare=False)
 
+    grant_reason: str = field(default="", compare=False)
+
+    def __post_init__(self):
+        # 缓存只保存发现信息。每次恢复和定向重扫都重新核对独立于安装目录的授权记录。
+        if self.plugin_type == "user":
+            from ..capabilities.permission_review import grant_issue
+
+            self.grant_reason = grant_issue(self.path, self.name, self.manifest)
+
     @property
     def module_prefixes(self) -> tuple[str, ...]:
         """只使用发现阶段已验证的清单，避免试载期间从磁盘读入新授权。"""
@@ -463,7 +472,7 @@ def _runtime_uses(manifest: dict) -> frozenset[str]:
 
 def _hard_gate_blocked(p: PluginInfo) -> bool:
     """只校验本插件的清单与兼容性，不受依赖裁决结果影响。"""
-    return p.manifest_pending or not (p.platform_compatible and p.version_compatible and p.api_compatible)
+    return p.manifest_pending or bool(p.grant_reason) or not (p.platform_compatible and p.version_compatible and p.api_compatible)
 
 
 def _pick_deps_winner(plugins: Dict[str, PluginInfo], a: str, b: str) -> tuple:

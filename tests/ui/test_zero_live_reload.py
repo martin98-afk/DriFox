@@ -45,6 +45,7 @@ def test_desktop_live_reload():
 @pytest.mark.ui
 def test_desktop_and_im_continue_while_editing_qt():
     result = verify(stream=True)
+    assert result["frontend_rebuilt"]
     assert 0 < result["before"] <= result["at_reload"] < result["delivered"]
     assert result["service_recovered_while_streaming"]
     assert result["parallel_versions"] and result["parallel_stored"]

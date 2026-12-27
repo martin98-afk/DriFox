@@ -225,8 +225,24 @@ def check_plugin(directory: Path, index: dict) -> dict:
     if not isinstance(components, dict):
         errors.append("components 必须是对象")
         components = {}
+    if "service_process" in data:
+        from types import SimpleNamespace
+        from drifox_zero.loaders.process_service import Supervisor
+
+        if {c for c, enabled in components.items() if enabled} != {"services"}:
+            errors.append("独立服务只能声明 services 组件")
+        if "ui_process" in data or "ui_worker" in data:
+            errors.append("独立服务不能混用 UI 进程模式")
+        try:
+            supervisor = Supervisor(SimpleNamespace(name=name, path=directory, manifest=data))
+            if missing := sorted(set(supervisor.ids) - set(caps)):
+                errors.append("独立服务缺少授权 " + ", ".join(missing))
+        except (ValueError, PermissionError) as exc:
+            errors.append(str(exc))
     symbols, _ = _sdk()
     entries = {"ui": ("register_ui",), "services": ("apply", "register_services")}
+    if "service_process" in data:
+        entries["services"] = ("register_services",)
     if "system_services" in data:
         entries["services"] = ("register_system",)
     known = {"services"}

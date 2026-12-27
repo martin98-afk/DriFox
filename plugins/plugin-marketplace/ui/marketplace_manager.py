@@ -817,11 +817,13 @@ def run_auto_update_check(progress=None, execute: bool = True) -> Dict[str, Any]
         for i, (meta, remote) in enumerate(pending, 1):
             name = meta.get("name", "?")
             _report("update", f"({i}/{len(pending)}) {name} → v{remote}")
-            _unload_plugin_ui_on_main(name)
+            from .installer import _before_replace
+
             try:
-                ok = inst.update(meta)
+                with _before_replace.set(_unload_plugin_ui_on_main):
+                    ok = inst.update(meta)
                 (updated if ok else failed).extend(
-                    [name] if ok else [(name, "update 返回失败")]
+                    [name] if ok else [(name, getattr(inst, "last_error", "") or "update 返回失败")]
                 )
             except Exception as e:
                 failed.append((name, str(e)))

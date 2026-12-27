@@ -165,12 +165,16 @@ function entryActions(tile) {
     return actions;
 }
 
-// 颜色按插件标识稳定映射，搜索、固定和重排都不会改变。
-function tileHue(name) {
-    const hues = [32, 182, 344, 268, 217, 248, 13, 158];
-    let hash = 0;
-    for (const ch of name) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
-    return hues[hash % hues.length];
+// 颜色按入口种类固定映射：卡片 / 窗口 / 侧栏 / 新标签启动器各自同色，不按插件名散色。
+const KIND_HUES = {card: 32, window: 217, sidebar: 158, launcher: 268};
+function tileHue(tile) {
+    return KIND_HUES[tileColorGroup(tile)] ?? KIND_HUES.sidebar;
+}
+function tileColorGroup(tile) {
+    tile = tile && typeof tile === 'object' ? tile : {};
+    if (tile.launcher) return 'launcher';
+    if (tile.kind === 'card' || tile.kind === 'window' || tile.kind === 'sidebar') return tile.kind;
+    return 'sidebar';
 }
 
 // 位置入口停留后可直接选，点击则立即展开并保持。指针经过其他卡片时不弹菜单。
@@ -381,7 +385,7 @@ function createTile() {
 function renderTile(tile) {
     if (tile.create) return createTile();
     const card = el('div', 'hub-card');
-    card.style.setProperty('--hue', String(tileHue(tile.plugin || tile.id)));
+    card.style.setProperty('--hue', String(tileHue(tile)));
     const open = el('button', 'hub-open');
     open.type = 'button';
     open.title = tile.title;

@@ -37,8 +37,10 @@ def team_controls(host):
 
         members = {m["window_id"]: m["agent_name"] for m in manager.get_members(run_id=run)}
         failed = set(members).intersection(host._team_mail_errors)
+        board = manager.get_team_tasks(sid, include_history=False)
         return {
             "run_id": run,
+            "task_version": board["version"],
             "retry": sorted(failed),
             "members": members,
             "leader": manager.get_leader_window_id(run_id=run),
@@ -50,9 +52,7 @@ def team_controls(host):
                 or mid in host._team_processing_sessions
                 or (mid == sid and host._is_streaming)
             ],
-            "unfinished": sum(
-                item["status"] != "completed" for item in manager.get_team_tasks(sid, include_history=False)["items"]
-            ),
+            "unfinished": sum(item["status"] != "completed" for item in board["items"]),
         }
 
     def start(name, *, expected_session_id, roles, carry_draft=False):
@@ -88,12 +88,17 @@ def team_controls(host):
         host.input_area.setFocus()
         return True
 
-    def leave(*, expected_session_id, run_id, members, leader, disband=False):
+    def leave(*, expected_session_id, run_id, members, leader, disband=False, task_version=None, retry=None):
         latest = describe(expected_session_id)
         if not run_id or latest["run_id"] != run_id or latest["members"] != members or latest["leader"] != leader:
             raise ValueError("团队成员已变化，请重新确认。")
         if expected_session_id in latest["busy"] or (disband and latest["busy"]):
             raise ValueError("仍有成员在处理任务。请先返回对话，待任务结束后再离开。")
+        if disband and (
+            (task_version is not None and latest["task_version"] != task_version)
+            or (retry is not None and latest["retry"] != retry)
+        ):
+            raise ValueError("任务或待处理来信已变化，请重新确认。")
         shell = host.window()
         if disband:
             shell._on_team_close_requested(run_id)

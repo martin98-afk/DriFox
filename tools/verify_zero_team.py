@@ -292,6 +292,117 @@ def _exercise_review(root, chat, manager, by, wait, change, submit, snap):
     return handover
 
 
+def _exercise_mail_retry(root, chat, tm, manager, wait, snap):
+    """以一次本地 403 验证失败停留、人工重试、来信去重与结束团队。"""
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtTest import QTest
+    from PyQt5.QtWidgets import QAbstractButton, QApplication
+
+    def button(name):
+        return next(
+            (
+                w
+                for w in QApplication.allWidgets()
+                if isinstance(w, QAbstractButton) and w.objectName() == name and w.isVisible()
+            ),
+            None,
+        )
+
+    def click(name):
+        target = button(name)
+        assert target is not None and target.isEnabled(), name
+        QTest.mouseClick(target, Qt.MouseButton.LeftButton)
+
+    tm.enter_new_chat()
+    yield from wait(lambda: button("team-collaboration"), "team button")
+    click("team-collaboration")
+    yield from wait(lambda: button("teamConfirm"), "team dialog")
+    yield 360
+    snap("team-picker")
+    click("teamConfirm")
+    yield from wait(lambda: len(manager.get_members()) == 4, "team created")
+    members = {m["agent_name"]: m["window_id"] for m in manager.get_members()}
+    sid = members["leader"]
+    yield from wait(lambda: chat._current_session_id == sid, "team leader")
+    run_id = manager.get_member_run_id(sid)
+    yield 300
+    fail = root / "team-model-failure"
+    write(fail, "1")
+    try:
+        assert manager.send_task(
+            members["build"], "build", "leader", "请核对单条通知，收到后回复。", from_run_id=run_id, to_run_id=run_id
+        )
+        yield from wait(
+            lambda: sid in chat._team_mail_errors and not chat._is_streaming and button("errorCardRetry"),
+            "retry available",
+            15,
+        )
+        yield 600
+        assert len(manager.get_pending_tasks(sid)) == 1 and not manager.get_running_tasks(sid)
+        assert manager.get_member_runtime_status(sid) == "idle"
+        snap("retry")
+        click("team-collaboration")
+        yield from wait(lambda: button("teamLeaveOne"), "leave despite failure")
+        assert button("teamLeaveOne").isChecked()
+        yield 380
+        snap("exit-error")
+        click("teamCancel")
+        yield 300
+    finally:
+        fail.unlink(missing_ok=True)
+    draft = "重试时保留的草稿"
+    chat.input_area.setPlainText(draft)
+    session = chat.session_manager.get_current_session()
+    before = len(session.messages)
+    click("errorCardRetry")
+    yield from wait(
+        lambda: manager.get_mailbox_mails(sid)[0]["status"] == "done" and not chat._is_streaming, "mail recovered", 15
+    )
+    yield 700
+    assert len(manager.get_mailbox_mails(sid)) == 1 and sid not in chat._team_mail_errors
+    assert chat.input_area.toPlainText() == draft and not button("errorCardRetry")
+    assert len([m for m in session.messages if m.get("_hook_event") == "TeamMail"]) == 1
+    assert len(session.messages) == before + 1 and session.messages[-1]["role"] == "assistant"
+    assert len(list(_mail_quotes(chat))) == 1
+    snap("recovered")
+    # 用户自己的消息失败时没有待办邮件。也必须能直接离开，不能卡在“忙碌”。
+    write(fail, "1")
+    try:
+        QTest.mouseClick(chat.input_area.send_btn, Qt.MouseButton.LeftButton)
+        yield from wait(lambda: button("errorCardRetry") and not chat._is_streaming, "direct failure", 15)
+        yield 380
+        assert not chat._session_is_running(sid) and manager.get_member_runtime_status(sid) == "idle"
+        click("team-collaboration")
+        yield from wait(lambda: button("teamDisband"), "disband after failure")
+        assert button("teamDisband").isChecked()
+        yield 350
+        click("teamConfirm")
+        yield from wait(lambda: not manager.get_members(), "team left")
+        yield 650
+        labels = []
+        for role, member in members.items():
+            row = chat.history_manager.get_session_by_session_id(member)
+            assert row and not row.get("team_run_id") and not row.get("team_members")
+            assert not (row.get("metadata") or {}).get("team")
+            if role != "leader":
+                labels.append(row["title"])
+                assert row["title"].startswith(role + "@"), row["title"]
+        assert len(set(labels)) == 3
+        assert chat.title_edit.text() == session.topic_summary
+        snap("left-history")
+        # 点旧来信的真实链接。目标只作为普通历史会话打开，不得重新组队。
+        viewer = _mail_view(chat, lambda data: data.get("from_window") == members["build"])
+        assert viewer is not None
+        viewer.page().runJavaScript("document.querySelector('.smp-foot button').click()")
+        yield from wait(lambda: chat._current_session_id == members["build"], "open after leaving", 7)
+        yield 600
+        assert not manager.get_members() and not chat._team_run_id
+        assert button("team-collaboration").text() == "团队"
+        snap("former-member")
+    finally:
+        fail.unlink(missing_ok=True)
+
+
 def drive_team(root, chat, tm, wait):
     from PyQt5.QtCore import Qt
     from PyQt5.QtTest import QTest
@@ -517,9 +628,14 @@ def drive_team(root, chat, tm, wait):
     yield from submit("/team --delete=qa-reload-test")
     yield from wait(lambda: not templates().exists("qa-reload-test"), "template deleted")
     assert not templates().exists("qa-reload-test")
+    yield from _exercise_mail_retry(root, chat, tm, manager, wait, snap)
     finish(
         {
             "team": True,
+            "team_entry": True,
+            "retry_same_letter": True,
+            "exit_after_error": True,
+            "former_member_link": True,
             "tools": True,
             "board": True,
             "members": True,

@@ -363,6 +363,20 @@ def _mw_team_runtime(manager, backend, run_id: str, origin: str = "") -> str:
         return ""
 
 
+def _remember_team_link(metadata, run_id=""):
+    """仅供历史来信验证，不能据此恢复成员、权限或团队状态。"""
+    if not isinstance(metadata, dict):
+        return
+    team = metadata.get("team")
+    run = team.get("run_id") if isinstance(team, dict) else run_id
+    if isinstance(run, str) and run:
+        previous = metadata.get("past_team_runs")
+        runs = list(previous) if isinstance(previous, list) else []
+        if run not in runs:
+            runs.append(run)
+        metadata["past_team_runs"] = runs
+
+
 def _mw_team_member_id(widget) -> str:
     """widget 当前会话的团队成员身份 id（会话化：session_id；无会话上下文回退窗口 id）。"""
     sid = _mw_team_current_session_id(widget)
@@ -5465,7 +5479,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             silent: True 时跳过 InfoBar 提示（批量解散场景）。
             batch_disband: True 时跳过逐步全局同步（解散循环结束后统一同步）。
         """
-        # 下方清理身份时会连同消息一起保存，不能再排入携带旧团队身份的异步快照。
+        # 仅脏会话需要先提交压缩状态、用量和最新消息。等待旧写入结束，避免异步快照在离队后恢复团队身份。
+        self._auto_save_current_session(flush_mode="sync")
         tm = self._get_team_manager()
         member_id = _mw_team_member_id(self)
         session = None
@@ -5487,6 +5502,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._team_name = ""
         self._team_run_id = ""
         self._refresh_team_ui(is_team=False)
+        if session is not None:
+            self.title_edit.setText(self._get_session_display_title(session))
+            self._sync_dialog_title()
 
         # 3) 同步活跃会话集合（触发失效成员清理）
         if not batch_disband:
@@ -6073,6 +6091,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 team_run_id=run_id,
                 team_name=team_name,
                 agent_name=agent_name,
+                team_members=None if run_id else "",
                 metadata=meta,
             )
             if not updated:
@@ -6089,6 +6108,40 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 )
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[team] 会话团队身份落库失败: {e}")
+
+    def _label_departing_member(self, sid, session=None, record=None) -> str:
+        """解除分组前给占位标题补上成员和任务名，保留用户改名及已有的会话标题。"""
+        from .dependencies import tools_team_members
+
+        history = self.history_manager
+        if history is None:
+            return ""
+        try:
+            if record is None:
+                record = history.peek_session_record(sid) or {}
+            if record.get("user_edited_title") or getattr(session, "user_edited_title", False):
+                return ""
+            local = getattr(session, "topic_summary", "") or getattr(session, "name", "")
+            saved = record.get("title") or record.get("name")
+            if not chat_session.is_default_title(local) or not chat_session.is_default_title(saved):
+                return ""
+            identity = tools_team_members.session_team_meta(session) or (record.get("metadata") or {}).get("team") or {}
+            role = identity.get("agent") or record.get("agent_name")
+            run = identity.get("run_id") or record.get("team_run_id")
+            if not role or not run:
+                return ""
+            subject = self._get_team_manager().get_team_title_for_run_id(run)
+            if not subject or chat_session.is_default_title(subject):
+                subject = saved or local or identity.get("name") or "团队对话"
+            # 同一团队允许有多个同名角色，与会话里来信的短标识保持一致。
+            title = f"{tools_team_members.member_label(role, sid)} · {subject}"
+            history.update_session_title_by_id(sid, title)
+            if session is not None:
+                session.set_topic_summary(title)
+            return title
+        except Exception as exc:
+            logger.debug(f"[team] 保留成员原有标题 {sid[:8]}: {exc}")
+            return ""
 
     def _clear_session_team_identity(self, session_id: str, session=None) -> None:
         """清除一个会话的团队身份（会话 metadata + 历史库 team 列）。
@@ -6118,6 +6171,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             except Exception:  # noqa: BLE001
                 session = None
         if session is not None:
+            self._label_departing_member(sid, session=session)
+            _remember_team_link(getattr(session, "metadata", None))
             try:
                 tools_team_members.set_session_team_meta(session, run_id="")
             except Exception:  # noqa: BLE001
@@ -6131,7 +6186,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             rec = hm.get_session_by_session_id(sid, cache_messages=False)
             if not rec:
                 return
+            member_title = self._label_departing_member(sid, record=rec)
             meta = dict(rec.get("metadata") or {})
+            _remember_team_link(meta, rec.get("team_run_id"))
             meta.pop("team", None)
             meta.pop("agent", None)
             messages = list(rec.get("messages") or [])
@@ -6141,12 +6198,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 team_run_id="",
                 team_name="",
                 agent_name="",
+                team_members="",
                 metadata=meta,
             )
             if not updated:
                 hm.save_session(
                     messages,
-                    title=str(rec.get("title") or rec.get("name") or ""),
+                    title=member_title or str(rec.get("title") or rec.get("name") or ""),
                     session_id=sid,
                     project=str(rec.get("project") or "默认项目"),
                     team_run_id="",
@@ -11854,7 +11912,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             text = "组件未能加载。请在插件设置中查看详情。"
         elif receipt.get("state") == "partial" and receipt.get("pending"):
             title = f"{name} 部分更新已生效"
-            text = f"其余修改已应用。{receipt['pending'][0]} 等 {len(receipt['pending'])} 份源码仍使用旧版。"
+            pending = receipt["pending"]
+            files = pending[0] if len(pending) == 1 else f"{pending[0]} 等 {len(pending)} 份源码"
+            text = f"{files} 仍使用旧版。修正后保存可重试。"
         elif "retained" in states:
             text = "正在使用旧版。修正代码后保存可重试。"
         else:
@@ -23620,6 +23680,23 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if new is not None:
             QTimer.singleShot(0, lambda: new._safe_timer_call(new._focus_input_if_active))
 
+    def _team_retry_cards(self, mail):
+        """重试紧邻的未答来信时，沿用同一轮的引用及答复位置。"""
+        session = self.session_manager.get_current_session()
+        pending = engine_messages.unanswered_team_mail(session.messages, mail) if session else None
+        turn_id = engine_messages.user_turn_id(pending)
+        if not turn_id:
+            return None, None, None
+        user = reply = None
+        for card in _chat_message_cards(self.chat_layout):
+            if getattr(card, "_turn_id", None) != turn_id:
+                continue
+            if card.role == "user":
+                user = card
+            elif card.role == "assistant" and card.error:
+                reply = card
+        return turn_id, user, reply
+
     def _on_send_clicked(
         self,
         user_text: str = "",
@@ -23899,8 +23976,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._clear_attachments()
         # 视觉模型时图片以 multimodal 注入：卡片同步预览 + session 消息打标记（恢复会话可回显）
         # hook_event 透传：TeamMail 等系统注入消息的身份按消息源解析（显示成员名而非用户名）
-        turn_id = uuid.uuid4().hex if not ephemeral else None
-        user_card = self._append_user_message(
+        turn_id = user_card = assistant_card = None
+        if team_mail and hook_event == "TeamMail" and not ephemeral:
+            turn_id, user_card, assistant_card = self._team_retry_cards(team_mail)
+        if user_card is not None:
+            user_card._existing_team_turn = True
+        if not turn_id and not ephemeral:
+            turn_id = uuid.uuid4().hex
+        user_card = user_card or self._append_user_message(
             user_text,
             scroll=not ephemeral,
             image_attachments=_image_paths or None,
@@ -23914,10 +23997,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # （session 里也没有这条消息，切走再切回重建时自然消失）
             user_card.setVisible(False)
 
-        assistant_card = self._append_assistant_message(
-            model_name=self._current_model_name,
-            config_id=self._current_provider_name,
-        )
+        if assistant_card is not None:
+            assistant_card.set_error_state(False)
+            assistant_card.set_model_name(self._current_model_name, config_id=self._current_provider_name)
+        else:
+            assistant_card = self._append_assistant_message(
+                model_name=self._current_model_name,
+                config_id=self._current_provider_name,
+            )
 
         assistant_card._turn_id = turn_id
         if _raw_input_text and _raw_input_text.startswith("/ui-plugin-studio "):
@@ -24042,7 +24129,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if self.__dict__.get("_pending_fresh_draft_card") is assistant_card:
             self._pending_fresh_draft_card = None
         for card in (assistant_card, user_card):
-            if card is not None:
+            if card is not None and getattr(card, "_existing_team_turn", False) is not True:
                 with contextlib.suppress(RuntimeError):
                     card.deleteLater()
 
@@ -26953,9 +27040,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             card.set_error_state(True, error_message=error)
 
         self._is_streaming = False
-        self._set_ai_state("error")
+        # 这里已经是最终失败，但 runner 可能要到本次事件分发结束才解除 pin。
+        # 在刷新成员栏前释放忙碌状态，流内自动重试仍沿用原来的状态同步规则。
         if _mw_attr(self, "_team_agent_name", ""):
+            self._sync_team_member_runtime_status("idle")
             self._on_team_session_terminal(_mw_team_member_id(self), "error")
+        self._set_ai_state("error")
 
         self._toggle_send_stop(False)
         # 缺陷 3：引擎错误时收起残留的待输入浮动卡（幂等）

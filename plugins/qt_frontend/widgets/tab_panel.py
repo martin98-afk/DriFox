@@ -2559,7 +2559,7 @@ class TabPanel(QWidget):
     openSessionRecordRequested = pyqtSignal(object)  # 工作区树：打开历史会话（轻量会话记录 dict）
     newProjectRequested = pyqtSignal()  # 工作区树：标题行「+」新建项目（选文件夹流程）
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, defer_content=False):
         super().__init__(parent)
         self._items: list[TabItem | _TabState] = []
         self._native_layout_pending = False
@@ -2653,7 +2653,7 @@ class TabPanel(QWidget):
         self._tree_snapshot = None  # 树节点签名，用于跳过无变化的重建
         self._plugin_divider: Optional[_InsetHLine] = None  # 常驻区 pin ↔ 非 pin 的分隔线（重建时重建）
         self._tab_divider: Optional[_InsetHLine] = None  # 顶部 tab 栏 ↔ 插件栏的分隔线（随 tab 挂载）
-        self._setup_ui()
+        self._setup_ui(defer_content=defer_content)
 
     def _refresh_divider_styles(self):
         """主题/字体刷新入口：分隔线自绘实时读 DIVIDER_COLOR，只需重绘。"""
@@ -2666,7 +2666,7 @@ class TabPanel(QWidget):
             if sep is not None:
                 sep.update()
 
-    def _setup_ui(self):
+    def _setup_ui(self, *, defer_content=False):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
@@ -2923,8 +2923,9 @@ class TabPanel(QWidget):
         # TabPanel 是在 TabManagerWindow.__init__ 里 new 出来的，此刻宿主的
         # _tab_panel 还没赋值，而树要去问 host.get_current_window()（内部读
         # self._tab_panel.active_index）→ 直接 AttributeError 崩在启动路径上。
-        self._apply_mode_visibility(rebuild=False)
-        QTimer.singleShot(0, self._rebuild_layout)
+        if not defer_content:
+            self._apply_mode_visibility(rebuild=False)
+            QTimer.singleShot(0, self._rebuild_layout)
 
     def resizeEvent(self, event):
         """手动拖拽 splitter 把手时自动折叠/展开

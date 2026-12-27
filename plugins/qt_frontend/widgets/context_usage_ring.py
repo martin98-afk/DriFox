@@ -99,6 +99,8 @@ class ContextUsageRing(QAbstractButton):
         """
         if self._tooltip_obj is None:
             self._tooltip_obj = ContextBreakdownTooltip()
+            # 独立浮层没有 Qt 父对象，旧环退役时外部即使还持有 Python 引用也要释放它。
+            self.destroyed.connect(self._tooltip_obj.deleteLater)
             self._rebuild_tooltip()  # 此时 _tooltip_obj 非 None，不会递归早退
         return self._tooltip_obj
 

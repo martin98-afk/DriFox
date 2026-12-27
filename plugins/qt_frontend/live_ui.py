@@ -303,6 +303,9 @@ def _refresh_modules(widget, affected, undo):
             continue
         for change in changes:
             if change.name == "build":
+                from .widgets.live_layout import sync_layout
+
+                sync_layout(widget, change, "host", undo)
                 for delta in _delta(change, "host"):
                     _apply(widget, *delta, undo)
         refresh_live = getattr(module, "refresh_live", None)
@@ -319,7 +322,7 @@ def refresh(changes, undo):
         return
     if QThread.currentThread() is not app.thread():
         raise RuntimeError("界面更新必须在 Qt 主线程执行")
-    from .widgets.live_component import instance_plan, migrate, validate_widget
+    from .widgets.live_component import instance_plan, migrate, seed_fields, validate_widget
 
     affected = defaultdict(list)
     global_style = False
@@ -334,7 +337,7 @@ def refresh(changes, undo):
     widget_only = not global_style and all(
         isinstance(owner, type)
         and issubclass(owner, QWidget)
-        and not owner.__module__.startswith(__package__ + ".widgets.modules.")
+        and not owner.__module__.startswith(f"{__package__}.widgets.modules.")
         for owner in affected
     )
     targets = tuple(affected) if widget_only else ()
@@ -342,15 +345,25 @@ def refresh(changes, undo):
     for widget in app.allWidgets():
         if widget_only and not isinstance(widget, targets):
             continue
-        if sip.isdeleted(widget):
+        if sip.isdeleted(widget) or vars(widget).get("_live_retired"):
             continue
-        if not widget_only:
-            _refresh_modules(widget, affected, undo)
         by_type[type(widget)].append(widget)
+    plans = []
     for cls, instances in by_type.items():
         relevant = [item for base in cls.__mro__ for item in affected.get(base, ())]
-        if not relevant and not (global_style and cls.__module__.startswith(__package__ + ".")):
+        if not relevant and not (global_style and cls.__module__.startswith(f"{__package__}.")):
             continue
+        defaults, changed = instance_plan(relevant)
+        if defaults:
+            for widget in instances:
+                seed_fields(widget, defaults, undo)
+        plans.append((cls, instances, relevant, changed))
+    if not widget_only:
+        for instances in by_type.values():
+            for widget in instances:
+                if not sip.isdeleted(widget):
+                    _refresh_modules(widget, affected, undo)
+    for cls, instances, relevant, changed in plans:
         styles = tuple(
             binding for base in cls.__mro__ if base in affected for binding in vars(base).get("live_ui_styles", ())
         )
@@ -360,7 +373,6 @@ def refresh(changes, undo):
             if isinstance(item.after, (ast.FunctionDef, ast.AsyncFunctionDef))
             for delta in _delta(item)
         ]
-        plan = instance_plan(relevant)
         methods = {item.name for item in relevant} & _REFRESH
         if hasattr(cls, "refresh_live"):
             methods = {"refresh_live"}
@@ -369,8 +381,13 @@ def refresh(changes, undo):
         for widget in instances:
             if sip.isdeleted(widget):
                 continue
-            if relevant and migrate(widget, relevant, plan, undo):
+            if relevant and migrate(widget, relevant, changed, undo):
                 continue
+            for item in relevant:
+                if item.name in _BUILDERS:
+                    from .widgets.live_layout import sync_layout
+
+                    sync_layout(widget, item, "self", undo)
             captured = False
             for name in sorted(methods):
                 fn = getattr(widget, name, None)

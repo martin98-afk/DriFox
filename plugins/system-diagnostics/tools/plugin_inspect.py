@@ -1,8 +1,12 @@
-"""面向模型的只读插件自检。唯一入口是本次工具调用获准的检查服务。"""
+"""面向模型的只读插件自检。常规检查只读宿主元数据，显式请求时附加 Fox 汇总。"""
 
 import json
+from collections.abc import Mapping
 
 from drifox_zero.sdk import ToolResult, make_summarize_from_preview
+
+if not callable(ToolResult) or not callable(make_summarize_from_preview):
+    raise ImportError("宿主缺少工具结果契约")
 
 _INSPECT = "service.extension_host:inspect"
 _SCHEMA = {
@@ -15,7 +19,7 @@ _SCHEMA = {
             "detail 查组件、热更新回执 reload、缺失服务 missing、上下游、占用和耗时；"
             "capabilities 按关键词查能力 ID、提供者、入口、风险与注册情况，指定 plugin 可对照声明。"
             "impact 在重载前查当前注入链上的直接及间接使用者，按 surface 和完整能力 ID 筛选。只覆盖活跃绑定。"
-            "已注册不等于获授权。历史统计不代表当前故障。不可执行能力或修改插件。"
+            "已注册不等于获授权。历史统计不代表当前故障。常规检查只读宿主元数据。"
         ),
         "parameters": {
             "type": "object",
@@ -24,6 +28,7 @@ _SCHEMA = {
                 "plugin": {"type": "string", "description": "插件标识名，detail 和 impact 必填"},
                 "query": {"type": "string", "description": "impact 精确匹配能力 ID，其他查询可用关键词"},
                 "surface": {"type": "string", "enum": ["tool", "ui", "runtime"]},
+                "include_runtime": {"type": "boolean", "description": "仅查询 fox-runtime 详情时，读取其只读运行汇总"},
                 "issues_only": {"type": "boolean", "description": "overview 仅列当前需关注的插件"},
                 "page": {"type": "integer", "minimum": 1, "description": "默认 1，has_more 为真时翻页"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50, "description": "每页每组条数，默认 20"},
@@ -39,7 +44,16 @@ def _runtime_info(pool):
     """服务换代时仍可使用宿主自检。只列协议和本次加载后的汇总。"""
     info = {}
     try:
+        # 服务发布于 UI 入口。跨入口沿用当前插件声明、作用域和撤销检查。
         key = "service.fox-runtime:describe"
+        if key not in pool and hasattr(pool, "declared"):
+            from drifox_zero.sdk import pool_for
+
+            allowed = pool.declared() or set()
+            ui = pool_for("system-diagnostics", surface="ui") if callable(pool_for) else None
+            if not isinstance(ui, Mapping):
+                return info
+            pool = {cid: ui[cid] for cid in (key, "service.fox-runtime:totals") if cid in allowed and cid in ui}
         if key in pool and (desc := pool[key]()):
             info.update({k: desc[k] for k in ("version", "read_only", "sections", "bound_hooks")})
         key = "service.fox-runtime:totals"
@@ -56,8 +70,9 @@ def _impl(tool_ctx, **kwargs):
         reason = pool.status(_INSPECT) if pool is not None and hasattr(pool, "status") else "missing_pool"
         return ToolResult(False, error=f"当前入口无法查询插件（{reason}），请核对宿主服务与诊断工具的授权。")
     try:
+        include_runtime = kwargs.pop("include_runtime", False)
         report = pool[_INSPECT](**kwargs)
-        if kwargs.get("action") == "detail" and kwargs.get("plugin") == "fox-runtime":
+        if include_runtime is True and kwargs.get("action") == "detail" and kwargs.get("plugin") == "fox-runtime":
             if runtime := _runtime_info(pool):
                 report = dict(report, runtime=runtime)
         content = json.dumps(report, ensure_ascii=False, separators=(",", ":"))

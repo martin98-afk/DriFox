@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import cache
+from typing import Any
 
 from drifox_zero import distribution
 from drifox_zero.live import LiveObject as LiveObject
@@ -42,7 +43,8 @@ def sdk_stability(name: str) -> str:
     return "stable" if name in stable else "provisional"
 
 
-def __getattr__(name: str):
+def __getattr__(name: str) -> Any:
+    """符号类型由发布它的服务决定，不能由内部导出清单的容器类型推断。"""
     if name.startswith("__") and name != "__all__":
         raise AttributeError(name)
     symbols, stable, public = _exports()

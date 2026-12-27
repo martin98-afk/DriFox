@@ -32,7 +32,10 @@ def test_fields_migrate_without_touching_live_values_calls_or_descriptors(qtbot)
         qtbot.addWidget(widget)
         widget.level = 12
     first.pending = True
-    change = constructor(Panel, "self.level = 1", """self.level = 2
+    change = constructor(
+        Panel,
+        "self.level = 1",
+        """self.level = 2
 self.pending = False
 self.items: list = [{"x": []}]
 self.private = 1
@@ -40,7 +43,8 @@ self.expensive = run()
 if True:
     self.maybe = 2
 self.ambiguous = 1
-self.ambiguous = 2""")
+self.ambiguous = 2""",
+    )
     for commit in (False, True):
         with ReloadTransaction() as undo:
             live_ui.refresh([change], undo)
@@ -51,6 +55,26 @@ self.ambiguous = 2""")
             if commit:
                 undo.commit()
         assert first.pending is True and hasattr(first, "items") is commit and hasattr(second, "pending") is commit
+
+
+def test_migration_avoids_early_return_and_inherited_conflicts(qtbot):
+    class Base(QWidget):
+        pass
+
+    class Panel(Base):
+        pass
+
+    panel = Panel()
+    qtbot.addWidget(panel)
+    with ReloadTransaction() as undo:
+        live_ui.refresh(
+            [
+                constructor(Base, "pass", "self.count = 1"),
+                constructor(Panel, "pass", "self.count = 2\nif hidden:\n    return\nself.visible_only = True"),
+            ],
+            undo,
+        )
+        assert "count" not in vars(panel) and "visible_only" not in vars(panel)
 
 
 def test_explicit_migration_rolls_back_all_windows(qtbot):
@@ -99,6 +123,7 @@ def test_replace_then_rollback_keeps_slot_focus_and_siblings(qtbot):
     owner.show()
     qtbot.waitUntil(owner.isVisible)
     old.setFocus()
+    assert owner.focusWidget() is old
     change = constructor(Item, "pass", "self.setText('new')")
     for commit in (False, True):
         with ReloadTransaction() as undo:
@@ -113,6 +138,7 @@ def test_replace_then_rollback_keeps_slot_focus_and_siblings(qtbot):
         assert owner.item is (new if commit else old)
         assert row.itemAt(1).widget() is owner.item and row.stretch(1) == 3
         assert row.itemAt(1).alignment() == Qt.AlignVCenter
+        assert owner.focusWidget() is owner.item
         assert row.count() == 2 and row.indexOf(edit) == 0
         assert owner.item.isVisible() and edit.isUndoAvailable() and edit.text() == "草稿"
         owner.item.click()
@@ -150,6 +176,52 @@ def test_failed_candidate_leaves_no_children(qtbot, where):
     assert owner.item is old and row.indexOf(old) == 0 and owner.findChildren(Item) == [old]
 
 
+def test_all_windows_receive_new_defaults_before_first_migration(qtbot):
+    class Panel(QWidget):
+        def migrate_live(self, *, changes, undo):
+            return all(widget.flag == 4 for widget in windows)
+
+    windows = [Panel(), Panel()]
+    for widget in windows:
+        qtbot.addWidget(widget)
+    with ReloadTransaction() as undo:
+        live_ui.refresh([constructor(Panel, "pass", "self.flag = 4")], undo)
+        undo.commit()
+    assert all(w.flag == 4 for w in windows)
+
+
+def test_late_window_failure_restores_earlier_replacement_and_nested_data(qtbot):
+    calls = []
+
+    class Item(QWidget):
+        def export_live_state(self):
+            return self.data
+
+        def restore_live_state(self, state):
+            state[0]["values"].append(2)
+            self.data = state
+            calls.append(self)
+            return len(calls) < 2
+
+    owners = [QWidget(), QWidget()]
+    originals = []
+    for owner in owners:
+        qtbot.addWidget(owner)
+        owner.item = item = Item(owner)
+        originals.append(item)
+        item.data = [{"values": [1]}]
+        QHBoxLayout(owner).addWidget(item)
+        bind_live_widget(owner, "item")
+
+    with pytest.raises(ValueError, match="未接受旧状态"), ReloadTransaction() as undo:
+        live_ui.refresh([constructor(Item, "pass", "self.setMouseTracking(True)")], undo)
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    assert len(calls) == 2 and all(sip.isdeleted(w) for w in calls)
+    for owner, old in zip(owners, originals):
+        assert owner.item is old and owner.layout().itemAt(0).widget() is old
+        assert old.data == [{"values": [1]}] and owner.findChildren(Item) == [old]
+
+
 def test_ring_keeps_usage_and_recreates_only_its_own_timers(qtbot):
     owner = QWidget()
     qtbot.addWidget(owner)
@@ -160,6 +232,7 @@ def test_ring_keeps_usage_and_recreates_only_its_own_timers(qtbot):
     old.set_usage(32, 32, 100, breakdown=[{"tokens": 32}], pruned_tokens=9)
     old.set_cache_stats(0.7, 1400, cache_hits=4, requests=6, live=True, pending=True, session_id="ring")
     state = old.export_live_state()
+    tooltip = old._tooltip
     with ReloadTransaction() as undo:
         live_ui.refresh([constructor(ContextUsageRing, "pass", "self.setMouseTracking(True)")], undo)
         assert owner.ring is not old
@@ -168,3 +241,5 @@ def test_ring_keeps_usage_and_recreates_only_its_own_timers(qtbot):
         assert owner.ring._wave_timer.parent() is owner.ring
         undo.commit()
     assert row.count() == 1 and row.itemAt(0).widget() is owner.ring
+    qtbot.waitUntil(lambda: sip.isdeleted(old) and sip.isdeleted(tooltip), timeout=600)
+    assert owner.ring._tooltip_obj is None

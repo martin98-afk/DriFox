@@ -279,6 +279,7 @@ def _messages():
         "extract_team_quote_meta",
         "team_mail_envelope",
         "team_mail_content",
+        "unanswered_team_mail",
         "find_turn_index",
         "get_user_round_ranges",
         "group_messages_for_display",

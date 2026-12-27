@@ -91,6 +91,13 @@ class PluginTestRuntime:
             raise RuntimeError(f"插件依赖未满足 {info.blocked_reason}")
         return self.services
 
+    def probe_process(self):
+        """等待独立进程的真实注册和健康检查。普通服务已经在发布前执行了检查。"""
+        scope = self.registry._service_scopes[self.name]
+        if worker := getattr(scope, "worker", None):
+            return worker.probe()
+        return None
+
     @property
     def services(self) -> list[str]:
         published = self.registry.dependency_snapshot(self.name)["services"]

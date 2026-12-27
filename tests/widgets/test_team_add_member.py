@@ -1079,6 +1079,32 @@ def test_clear_session_team_identity_persists_without_session_object(qapp):
     assert kwargs["metadata"].get("project") == "p"
 
 
+def test_leaving_team_labels_only_an_untitled_member(qapp):
+    from unittest.mock import MagicMock
+
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+
+    inst = _make_main_widget_instance()
+    inst._get_team_manager = MagicMock()
+    inst._get_team_manager.return_value.get_team_title_for_run_id.return_value = "订单核对"
+    history = inst.history_manager = MagicMock()
+    session = ChatSession()
+    session.session_id = "member-abcd"
+    session.metadata["team"] = {"run_id": "r", "agent": "build"}
+    row = {"title": session.name, "metadata": dict(session.metadata)}
+    history.peek_session_record.return_value = row
+    inst._clear_session_team_identity(session.session_id, session=session)
+    assert session.name == session.topic_summary == "build@abcd · 订单核对"
+    assert "team" not in session.metadata
+    history.update_session_title_by_id.assert_called_once_with("member-abcd", session.name)
+    assert history.update_session_by_id.call_args.kwargs["team_members"] == ""
+    history.update_session_title_by_id.reset_mock()
+    for change in ({"user_edited_title": True}, {"title": "手工命名"}):
+        assert not inst._label_departing_member("member-abcd", record={**row, **change})
+    history.update_session_title_by_id.assert_not_called()
+    assert inst._label_departing_member("member-ef00", record=row) == "build@ef00 · 订单核对"
+
+
 def test_store_window_model_for_session_keeps_existing(qapp):
     """普通会话建立时记录窗口当前模型；已有选择不覆盖。"""
     from plugins.conversation_engine.core.conversation.chat_session import ChatSession

@@ -98,6 +98,20 @@ class BalanceDisplay(QWidget):
         except Exception:
             pass
 
+    def export_live_state(self):
+        return (self._current_provider, self._current_config_id, self._loading,
+                self._balance, self._currency, self.toolTip())
+
+    def restore_live_state(self, state):
+        # 只恢复显示，不能重发余额请求或向其他窗口重复广播。
+        self._current_provider, self._current_config_id, self._loading, self._balance, self._currency, tip = state
+        self._update_display(reveal=False)
+        self.setToolTip(tip)
+        return self.export_live_state() == state
+
+    def retire_live(self):
+        self._disconnect_singleton_connections()
+
     def _has_balance_support(self, provider_name: str) -> bool:
         """服务商是否支持余额查询（providers 插件声明 balance_fetcher）"""
         try:
@@ -159,7 +173,7 @@ class BalanceDisplay(QWidget):
         self.setToolTip(f"{result['provider']} 余额")
         self.balance_updated.emit(self._balance, self._currency)
 
-    def _update_display(self):
+    def _update_display(self, *, reveal=True):
         """更新显示"""
         if self._balance is None:
             self.setVisible(False)
@@ -195,7 +209,8 @@ class BalanceDisplay(QWidget):
             }}
         """)
         self._balance_label.setText(display_text)
-        self.setVisible(True)
+        if reveal:
+            self.setVisible(True)
 
     def clear(self):
         """清除显示"""

@@ -71,6 +71,24 @@ def drive_history(app, root):
         print("history", switches, flush=True)
 
     yield from click("zero-first", "startup")
+    from tools.verify_zero_components import invoke_tool
+
+    def before_after():
+        return (page is tm._tab_panel._history_page, page.isVisible(), tm._tab_panel._collapsed, tm._tab_panel.width(),
+                tm._tab_panel.isVisible(), tm._tab_panel._history_host.isHidden(), tm._splitter.sizes(), tm._sidebar_splitter.sizes())
+
+    before = before_after()
+    preview = yield from invoke_tool(chat, "qt_preview", {"target": "frontend"})
+    assert preview.success, preview.error
+    result = yield from invoke_tool(chat, "qt_rebuild", {
+        "target": "frontend",
+        "generation": preview.data["revision"]["generation"],
+        "frontend_generation": preview.data["frontend_generation"],
+    })
+    assert result.success, result.error
+    panel = tm._tab_panel
+    assert panel._history_page is page and page.isVisible(), (before, before_after())
+    assert chat.backend.selected_session_id == "zero-first"
     write(target, source.replace("发送（Enter）", "历史切换验证"))
     yield from wait(lambda: chat.input_area.send_btn.toolTip() == "历史切换验证", "前端没有更新")
     yield from click("zero-second", "updated")

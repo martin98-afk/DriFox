@@ -47,8 +47,15 @@ def mail_events(mail):
     reply = mail.get("type") == "reply"
     subject = mail.get("body" if reply else "subject") or mail.get("subject") or "消息"
     subject = " ".join(subject[:100].split())
-    if mail.get("team_task_id"):
-        subject = f"{mail['team_task_id']}  {subject}"
+    if task_id := mail.get("team_task_id"):
+        # 指派与汇报已在主题里嵌入任务号，窄列优先给实际内容留空间。
+        for kind in ("任务指派", "交付汇报"):
+            prefix = f"{kind} · {task_id} · "
+            if subject.startswith(prefix):
+                subject = f"{kind} · {subject[len(prefix):]}"
+                break
+        if not subject.startswith(f"{task_id} "):
+            subject = f"{task_id}  {subject}"
     mid = mail["id"]
     yield FlowEvent(mail.get("created_at") or 0, mid, 0, "回复" if reply else "发送", source, target, subject)
     for step, item in enumerate(mail.get("status_history", ()), 1):

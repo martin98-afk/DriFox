@@ -327,6 +327,7 @@ def test_receipts_and_totals_are_scoped_and_reset(services):
     totals = pool[PREFIX + "totals"]
 
     def infer():
+        assert isinstance(turn.audit, AdaptiveAudit)
         assert totals()["runs"] == 0
         for cid, kind, ok in [("c1", "write", True), ("c2", "write", False), ("test", "test", True)]:
             turn.audit.observe(cid, kind, "private", "private", True, ok, "")
@@ -402,11 +403,20 @@ def test_runtime_consumers_use_only_declared_data(services, monkeypatch):
     }
 
     def detail(plugin):
-        return inspect._impl({"capabilities": caps}, action="detail", plugin=plugin).data
+        return inspect._impl({"capabilities": caps}, action="detail", plugin=plugin, include_runtime=True).data
 
     assert "runtime" not in detail("another")
+    assert "runtime" not in inspect._impl({"capabilities": caps}, action="detail", plugin=NAME).data
     runtime = detail(NAME)["runtime"]
     assert runtime["since_load"]["completed"] == 1 and "generation" not in runtime
+    monkeypatch.setitem(vars(sdk), "pool_for", lambda *args, **kwargs: pool)
+    assert inspect._runtime_info(NS(declared=lambda: set())) == {}
+
+    class ToolPool(dict):
+        def declared(self):
+            return {PREFIX + "totals"}
+
+    assert inspect._runtime_info(ToolPool()) == {"since_load": runtime["since_load"]}
     unload()
     assert not board.TeamBoard._owner_runtime("s")
     assert "runtime" not in detail(NAME)

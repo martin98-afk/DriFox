@@ -615,6 +615,12 @@ def test_multi_wait_report_question_and_targeted_answer(store, manager, monkeypa
         return tools._send_parent_impl({"parent_messenger": hook_context["parent_messenger"]}, **args)
 
     manager._tool_executor.execute = execute
+    # 使用真实的子任务授权边界。这里的模拟 agent 默认没有任何工具，只给本例需要的通道。
+    monkeypatch.setattr(
+        manager._agent_manager,
+        "get_agent_tools_schema",
+        lambda *args, **kw: [{"type": "function", "function": {"name": "send_parent"}}] if kw["is_subagent_call"] else [],
+    )
     monkeypatch.setattr(worker, "_make_api_call", respond)
     monkeypatch.setattr(worker, "_check_ui_tool_permission", lambda *args: "allow")
     ref = {}

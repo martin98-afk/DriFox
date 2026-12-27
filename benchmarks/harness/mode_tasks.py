@@ -55,6 +55,87 @@ CASES = {
         {"1": 1100, "2": 0, "3": 0, "4": 0},
         "report.sql",
     ),
+    "audit": Case(
+        {
+            "mail.csv": """run,id,t_ms,event
+x,11,101,send
+x,12,104,send
+y,11,106,send
+x,11,108,deliver
+x,13,109,send
+x,13,110,deliver
+x,12,111,deliver
+y,11,114,deliver
+x,11,116,deliver
+x,11,118,ack
+x,14,120,send
+x,15,122,send
+x,12,127,ack
+x,14,128,cancel
+x,13,130,deliver
+x,15,135,deliver
+x,12,138,ack
+x,14,139,deliver
+x,16,140,send
+x,17,141,send
+x,13,144,deliver
+x,16,149,deliver
+x,15,155,ack
+x,16,159,cancel
+y,11,160,ack
+x,18,162,send
+x,18,168,deliver
+x,18,171,deliver
+x,18,177,ack
+x,15,181,deliver
+x,13,189,ack
+y,17,202,ack
+x,19,205,send
+x,19,207,deliver
+x,19,208,deliver
+x,20,211,send
+x,20,215,deliver
+x,20,281,ack
+x,20,302,ack
+x,13,401,ack
+""",
+            "usage.csv": """session,seq,window,pct,used,compressed
+s1,1,10000,80,7999,0
+s1,2,,,8000,1
+s2,1,32000,90,27800,1
+s1,3,,,8080,0
+s1,4,12000,,9200,1
+s1,5,,75,8999,0
+s1,6,,,9000,0
+s1,7,16000,70,11199,1
+s2,2,,20,6400,1
+s1,8,,,11200,1
+s1,9,8000,,5790,0
+s1,10,,85,6750,0
+s1,11,,,6890,1
+s1,12,12800,65,8319,1
+s1,13,,,8320,1
+s1,14,6400,,4159,0
+s1,15,,,4160,0
+s2,3,2000,50,1800,0
+s1,16,,50,3670,1
+s1,17,10000,,6900,0
+s1,18,,90,8900,1
+s1,19,,,9899,1
+s1,20,5000,,4500,0
+""",
+        },
+        "只读排查两份相互独立的模拟运行日志，A 和 B 请并行。"
+        "A 读 mail.csv，只统计 run=x，凡有 cancel 的 id 整组剔除。"
+        "按 id 统计 acked（有 ack 的消息数，去重）、pending（有 send 但没有 ack 的消息数），"
+        "extra（每条消息首次 deliver 以外的 deliver 事件总数，含未确认及确认后的重复投递），"
+        "slowest（所有已确认消息中从 send 到第一次 ack 的最长耗时，单位毫秒）。"
+        "B 读 usage.csv，只统计 s1。按 seq 升序，空 window、pct 各自沿用本会话上一值，新值当行生效。"
+        "每行独立判断 used * 100 >= window * pct 时应该压缩，compressed=1 表示实际压缩。"
+        "统计 due（应该压缩行数）、missed（应压未压行数）、early（不应压却压了的行数）、first_miss（第一次漏压的 seq）。"
+        "最后仅给出包含 acked、pending、extra、slowest、due、missed、early、first_miss 的扁平 JSON。",
+        {"acked": 6, "pending": 2, "extra": 6, "slowest": 80, "due": 12, "missed": 6, "early": 4, "first_miss": 3},
+    ),
     "review": Case(
         {
             "shipping.py": 'def freight(price, kg):\n    """满 120 免运费，否则首公斤 8 元，每多一公斤加 3 元。"""\n    if price > 120:\n        return 0\n    return 8 + max(0, kg - 1) * 3\n',
@@ -101,6 +182,9 @@ def evaluate(name, answer, output, events, inputs_preserved):
         checks["sample_amounts"] = set(values) == set(spec.expected) and all(
             same(values.get(k), v) for k, v in spec.expected.items()
         )
+    elif name == "audit":
+        checks["read_logs"] = all(("read", f) in steps for f in spec.files)
+        checks.update({f"report_{key}": same(values.get(key), v) for key, v in spec.expected.items()})
     elif name == "orders":
         try:
             rows = list(csv.reader(io.StringIO(output.lstrip("\ufeff")), strict=True))

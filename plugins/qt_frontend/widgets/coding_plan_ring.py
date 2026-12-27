@@ -287,6 +287,14 @@ class CodingPlanRing(QWidget):
         # 初始隐藏
         self.setVisible(False)
 
+    def export_live_state(self):
+        return self._layers, self._has_data, self.accessibleDescription()
+
+    def restore_live_state(self, state):
+        self._layers, self._has_data, description = state
+        self.setAccessibleDescription(description)
+        return self._has_data == any(layer["percent"] is not None for layer in self._layers.values())
+
     def set_usage(
         self, rolling: dict | None = None, weekly: dict | None = None, monthly: dict | None = None
     ) -> bool:
@@ -370,6 +378,7 @@ class CodingPlanRing(QWidget):
     def _tooltip(self):
         if self._tooltip_obj is None:
             self._tooltip_obj = CodingPlanTooltip()
+            self.destroyed.connect(self._tooltip_obj.deleteLater)
             self._tooltip_obj.set_data(self._layers)
         return self._tooltip_obj
 

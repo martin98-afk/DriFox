@@ -608,21 +608,34 @@ def _team_member_open(host: Any):
             return False
         manager = teams()
         team = tools_team_members.session_team_meta(session).get("run_id") or manager.get_member_run_id(current)
-        if not team or (not session_id and "@" not in label):
+        if (not session_id and "@" not in label) or session_id == current:
             return False
-        if run_id and run_id != team:
-            if not mail_id or not session_id or current != expected_session_id:
+
+        def verified_letter():
+            # 旧标签只允许在同一活动团队内唯一匹配。离队或跨团队需要原信和双方的完整身份。
+            if not mail_id or not run_id or not session_id or current != expected_session_id:
                 return False
-            route = {
-                "id": mail_id, "from_window": session_id, "from_run_id": run_id,
-                "to_window": current, "to_run_id": team,
-            }
-            if not any(
-                isinstance(msg, dict) and msg.get("_hook_event") == "TeamMail"
-                and isinstance(envelope := msg.get("_team_mail"), dict)
-                and all(envelope.get(k) == v for k, v in route.items())
-                for msg in reversed(getattr(session, "messages", ()) or ())
-            ):
+            former = (getattr(session, "metadata", None) or {}).get("past_team_runs")
+            for msg in reversed(getattr(session, "messages", ()) or ()):
+                if not isinstance(msg, dict) or msg.get("role") != "user" or msg.get("_hook_event") != "TeamMail":
+                    continue
+                route = msg.get("_team_mail")
+                if not isinstance(route, dict) or route.get("id") != mail_id:
+                    continue
+                recipient = route.get("to_run_id")
+                if (
+                    route.get("from_window") == session_id
+                    and route.get("from_run_id") == run_id
+                    and route.get("from_agent") != "user"
+                    and route.get("to_window") == current
+                    and recipient
+                    and (recipient == team if team else isinstance(former, list) and recipient in former)
+                ):
+                    return True
+            return False
+
+        if not team or (run_id and run_id != team):
+            if not verified_letter():
                 return False
             team = run_id
 
@@ -646,6 +659,19 @@ def _team_member_open(host: Any):
                     break
             elif tools_team_members.member_ident_matches(member, label):
                 matches.add(sid)
+        if not matches and session_id and verified_letter():
+            # 优先正常成员跳转。只在发件人已离队且记录仍可见时打开原始普通会话。
+            record = _history().peek_session_record(session_id)
+            if not isinstance(record, dict) or record.get("session_id") != session_id or record.get("team_run_id"):
+                return False
+            metadata = record.get("metadata") or {}
+            previous = metadata.get("past_team_runs")
+            if metadata.get("team") or not isinstance(previous, list) or run_id not in previous:
+                return False
+            if manager.get_member_run_id(session_id):
+                return False
+            host._on_team_member_selected(record)
+            return True
         # 旧标识的四位后缀可能重合。绝不能用同名的新会话代替缺失的会话。
         if len(matches) != 1:
             return False

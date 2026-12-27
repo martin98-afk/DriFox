@@ -1417,11 +1417,36 @@ def team_mail_content(mail: dict, *, injected: bool = False) -> str:
 
 
 def team_mail_envelope(mail: Any) -> dict:
-    """只带会话路由字段。模型仍收到原来的短标签，正文不在信封里重复落库。"""
+    """保留会话路由和任务类型。模型仍收到原来的短标签，正文不在信封里重复落库。"""
     if not isinstance(mail, dict):
         return {}
-    keys = ("id", "from_agent", "from_window", "from_run_id", "to_window", "to_run_id")
-    return {key: str(mail[key]) for key in keys if mail.get(key)}
+    keys = ("id", "from_agent", "from_window", "from_run_id", "to_window", "to_run_id", "team_task_id")
+    envelope = {key: str(mail[key]) for key in keys if mail.get(key)}
+    if "team_task_id" in envelope:
+        for key in ("assignment", "completion_report"):
+            if mail.get(key) is True:
+                envelope[key] = True
+    return envelope
+
+
+def unanswered_team_mail(messages, mail) -> dict | None:
+    """只复用紧邻末尾、尚未获答的独立来信。插话、同文新信和已开始的工具轮各自保留。"""
+    expected = team_mail_envelope(mail)
+    if not expected.get("id"):
+        return None
+    for message in reversed(messages):
+        if not isinstance(message, dict) or message.get("role") != "user":
+            return None
+        if message.get("_hook_event") == "PostUserMessage":
+            continue
+        if (
+            message.get("_hook_event") == "TeamMail"
+            and not message.get("_hook_injected")
+            and team_mail_envelope(message.get("_team_mail")) == expected
+        ):
+            return message
+        return None
+    return None
 
 
 def extract_team_quote_meta(message: dict) -> dict | None:

@@ -80,7 +80,7 @@ def _host():
 def _permission_review():
     from ..capabilities import permission_review
 
-    return exports(permission_review, "review_manifest_permissions")
+    return exports(permission_review, "review_manifest_permissions", "footprint", "grant_issue")
 
 
 def _plugin_config():

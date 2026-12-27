@@ -203,7 +203,7 @@ class RuntimeViews:
                             self.counts["runs"] += 1
                             self.counts["completed"] += int(summary["status"] == "completed")
                             for name in ("sends", "denied", "failed", "corrections", "reused", "verified"):
-                                self.counts[name] += summary[name]
+                                self.counts[name] += int(summary[name])
                 # The child may already have finished when the parent receives the dispatch receipt.
                 if event["kind"] == "subtask" and event.get("delegated"):
                     with self.lock:

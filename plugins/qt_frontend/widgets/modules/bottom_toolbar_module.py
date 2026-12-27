@@ -176,7 +176,14 @@ class BottomToolbarModule(UIModule):
         # 且思考模式开启时显示当前等级；点击直接循环轮换等级（方便快速调强度）
         host.effort_btn = EffortButton(host._model_btn_container)
         host._settings_effort_label = host.effort_btn.label
-        host.effort_btn.clicked.connect(lambda: host._cycle_effort_level())
+        from ..live_component import bind_live_widget
+
+        bind_live_widget(
+            host,
+            "effort_btn",
+            connect=lambda owner, button: button.clicked.connect(owner._cycle_effort_level),
+            aliases={"_settings_effort_label": "label"},
+        )
         host.effort_btn.hide()
         model_layout.addWidget(host.effort_btn)
         model_layout.addWidget(host._model_sep_usage)

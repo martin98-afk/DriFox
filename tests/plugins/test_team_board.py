@@ -71,6 +71,9 @@ def test_board_tracks_transfers_and_retries(qtbot, tmp_path, monkeypatch):
         board.table.selectRow(0)
         assert "校验 <dist> 路径和输出" in board.detail.toPlainText()
         assert board.return_button.text() == "回到对话"
+        board.splitter.moveSplitter(board.splitter.height() // 2, 1)
+        sizes = board.splitter.sizes()
+        assert board.view_state()["task_sizes"] == sizes
         board.tabs.setCurrentIndex(1)
         qtbot.waitUntil(lambda: len(board.flow_model.mails) == 3, timeout=7000)
         events = [e for e in board.flow_model.events if e.mail_id != greeting]
@@ -85,8 +88,12 @@ def test_board_tracks_transfers_and_retries(qtbot, tmp_path, monkeypatch):
         qtbot.waitUntil(lambda: board.table.item(0, 2).text() == "60%", timeout=7000)
         board.set_state("completed")
         assert board.table.rowCount() == 0 and board.flow_model.events
-        tm.save_team_task("a2", task_id=shared["id"], status="completed")
+        tm.save_team_task("a2", task_id=shared["id"], status="completed", report="已验证 <dist> 目录")
         qtbot.waitUntil(lambda: board.table.rowCount() == 1, timeout=7000)
+        board.tabs.setCurrentIndex(0)
+        assert board.view_state()["task_sizes"] == sizes
+        text = board.detail.toPlainText()
+        assert text.index("交付结果") < text.index("已验证 <dist> 目录") < text.index("校验 <dist> 路径和输出")
 
         current._window_id = "b1"
         tab.on_click()
@@ -247,6 +254,17 @@ def test_titlebar_tracks_active_member_and_leaving(qtbot, tmp_path, monkeypatch)
     registry.invoke_titlebar_tab(tid)
     assert tm._content_area.currentWidget() is chat
     registry.unload_plugin("team-board")
+
+
+def test_mail_lane_keeps_a_single_task_number_and_the_subject():
+    flow = import_module("plugins.team-board.ui.flow")
+    for kind in ("任务指派", "交付汇报"):
+        mail = {"id": "m", "team_task_id": "T-001", "subject": f"{kind} · T-001 · 核对订单"}
+        assert next(flow.mail_events(mail)).subject == f"T-001  {kind} · 核对订单"
+        mail["subject"] = "整理 T-0012 的后续"
+        assert next(flow.mail_events(mail)).subject == "T-001  整理 T-0012 的后续"
+        mail["subject"] = "T-001  更正金额"
+        assert next(flow.mail_events(mail)).subject == "T-001 更正金额"
 
 
 def test_timeline_pages_older_mail_and_tracks_new_mail(tmp_path, monkeypatch):
@@ -653,6 +671,42 @@ def test_pending_report_goes_only_to_acting_leader(tmp_path, monkeypatch):
     assert mail["to_run_id"] == "one"
 
 
+def test_report_retarget_survives_failure_after_mailbox_write(tmp_path, monkeypatch):
+    """原队长离开、补投成功但清发件箱失败，重启后即使换队长也不能重复发。"""
+    monkeypatch.setattr(TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path))
+    tm = TeamManager()
+    for mid, role in (("l", "leader"), ("a", "review"), ("b", "build"), ("p", "plan")):
+        tm.join_team(mid, role, run_id="run")
+    task = tm.save_team_task("l", title="验收", assignee="build")
+    with monkeypatch.context() as patch:
+        def reject(*args):
+            raise OSError("邮箱暂不可写")
+
+        patch.setattr(tm, "_write_mail", reject)
+        rec = tm.save_team_task("b", task_id=task["id"], status="completed", report="已验收")
+        assert rec["notification"] == "queued"
+    tm.leave_team("l")
+    tm.set_leader_window_id("a")
+    commit = tm._commit_task_list
+    with monkeypatch.context() as patch:
+        def fail_cleanup(key, path, board):
+            if not board["outbox"]:
+                raise OSError("清理发件箱前中断")
+            commit(key, path, board)
+
+        patch.setattr(tm, "_commit_task_list", fail_cleanup)
+        with pytest.raises(OSError, match="中断"):
+            tm.retry_assignment_notifications("a")
+    (mail,) = tm.get_pending_tasks("a")
+    assert mail["id"] == rec["report_mail_id"]
+    tm.set_leader_window_id("p")
+    restored = TeamManager()
+    restored.retry_assignment_notifications("p")
+    assert not restored.get_pending_tasks("p")
+    assert len(restored.get_pending_tasks("a")) == 1
+    assert not restored._task_list("b", "default")[2]["outbox"]
+
+
 def test_team_mail_read_returns_scoped_pages(tmp_path, monkeypatch):
     api = import_module("plugins.system-team.tools.team_tools")
     monkeypatch.setattr(TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path))
@@ -805,6 +859,8 @@ def test_team_tool_batch_numbers_follow_call_order(tmp_path, monkeypatch):
     api.register(_PluginRegistryProxy(reg, "system-team"))
     assert reg.has("team_task")
     monkeypatch.setattr(ToolRegistry, "get_instance", classmethod(lambda cls: reg))
+    # 临时表只需要显式注册的团队工具，避免在这张表上预热后让真实注册表误以为已加载。
+    monkeypatch.setattr("plugins.tool_runtime.toolkit._plugin_tools_loaded", True)
     monkeypatch.setattr(api, "_get_team_manage", lambda: tm)
 
     def execute(calls):

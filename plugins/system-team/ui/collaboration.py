@@ -10,7 +10,7 @@ from drifox_zero.sdk import CheckBox, Colors, ComboBox, FormDialog, Member, Radi
 
 def _label(text, *, size=13, bold=False, muted=False):
     label = QLabel(text)
-    label.setTextFormat(Qt.PlainText)
+    label.setTextFormat(Qt.TextFormat.PlainText)
     label.setWordWrap(True)
     color = Colors.TEXT_SECONDARY if muted else Colors.TEXT_PRIMARY
     weight = "font-weight:600;" if bold else ""
@@ -22,7 +22,7 @@ class TeamDialog(FormDialog):
     def __init__(self, parent, sid, state):
         super().__init__(parent)
         self.setObjectName("teamCollaborationDialog")
-        self.setAttribute(Qt.WA_DeleteOnClose)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setClosableOnMaskClicked(True)
         self.widget.setFixedWidth(min(452, max(300, parent.width() - 34)))
         self.viewLayout.setSpacing(12)
@@ -70,10 +70,10 @@ class TeamDialog(FormDialog):
         self._preview(self.picker.currentIndex())
 
     def _preview(self, index):
-        while self.row.count():
-            widget = self.row.takeAt(0).widget()
-            widget.hide()
-            widget.deleteLater()
+        while item := self.row.takeAt(0):
+            if widget := item.widget():
+                widget.hide()
+                widget.deleteLater()
         template = self.templates[index]
         roles = template["roles"]
         limit = max(2, min(5, (self.widget.width() - 76) // 81))
@@ -84,7 +84,7 @@ class TeamDialog(FormDialog):
             column.setContentsMargins(0, 0, 0, 0)
             column.setSpacing(5)
             avatar = _label("", size=14, bold=True)
-            avatar.setAlignment(Qt.AlignCenter)
+            avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
             avatar.setFixedHeight(24)
             if i == limit - 1 and len(roles) > limit:
                 avatar.setText(f"+{len(roles) - i}")
@@ -97,10 +97,10 @@ class TeamDialog(FormDialog):
                 group.setToolTip(member.label)
             caption = _label("", size=12, bold=True)
             caption.setWordWrap(False)
-            caption.setAlignment(Qt.AlignCenter)
+            caption.setAlignment(Qt.AlignmentFlag.AlignCenter)
             caption.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             width = (self.widget.width() - 76) // min(len(roles), limit) - self.row.spacing()
-            caption.setText(caption.fontMetrics().elidedText(name, Qt.ElideRight, width))
+            caption.setText(caption.fontMetrics().elidedText(name, Qt.TextElideMode.ElideRight, width))
             group.setAccessibleName(group.toolTip())
             column.addWidget(avatar)
             column.addWidget(caption)
@@ -168,6 +168,8 @@ class TeamDialog(FormDialog):
             members=self.state["members"],
             leader=self.state["leader"],
             disband=self.disband.isChecked(),
+            task_version=self.state["task_version"],
+            retry=self.state["retry"],
         )
 
 
