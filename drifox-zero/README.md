@@ -1,4 +1,9 @@
-# drifox-zero
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/wordmark-dark.svg">
+    <img src="assets/wordmark.svg" width="420" alt="drifox-zero">
+  </picture>
+</h1>
 
 独立的 Python 3.14+ 插件引擎。运行时只用 Python 标准库。`drifox-zero` 是发行包名，`drifox_zero` 是导入名。宿主可以只安装这个目录，工作目录里不需要任何应用文件。
 
