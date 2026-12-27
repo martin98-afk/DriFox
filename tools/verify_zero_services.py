@@ -184,6 +184,7 @@ def drive_services(root, chat, registry, report):
     yield 150
     monitor = page._monitor
     assert monitor.isVisible() and monitor._timer.isActive()
+    assert monitor.grab().save(str(root / "stage-plugin-overview.png"))
     monitor._search.setText("zero-consumer")
     monitor._search.returnPressed.emit()
     assert monitor._selected() == "zero-consumer" and _QUERY in monitor._detail.toPlainText()

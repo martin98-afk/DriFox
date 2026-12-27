@@ -92,6 +92,7 @@ def test_monitor_keeps_form_and_selection_and_works_at_compact_width(page, qapp,
     original = view._detail._pages["about"].widget()
     view._monitor_button.click()
     monitor = view._monitor
+    assert monitor._table.rowCount() >= 5, monitor._summary.text()
     monitor._table.selectRow(4)
     selected = monitor._selected()
     for width, height in ((640, 390), (980, 620)):
@@ -103,6 +104,12 @@ def test_monitor_keeps_form_and_selection_and_works_at_compact_width(page, qapp,
         assert view.rect().contains(monitor.geometry())
         assert monitor._table.viewport().width() > 0 and monitor._detail.viewport().height() > 0
         assert not monitor.grab().isNull()
+        assert monitor._table.horizontalScrollBar().maximum() == 0
+        assert monitor._table.horizontalHeader().length() == monitor._table.viewport().width()
+        assert monitor._table.columnWidth(0) >= 150
+        assert monitor._table.item(1, 1).text() == "已发现"
+        assert "回执" in monitor._table.item(1, 1).toolTip()
+        assert monitor._table.item(1, 4).text() == "—"
     monitor.back.emit()
     assert view.selected_plugin() == "store" and view._detail._pages["about"].widget() is original
     assert not monitor._timer.isActive()

@@ -1,10 +1,8 @@
 """插件运行监控。只在页面可见时读取汇总与选中行的详情，不访问插件实现。"""
 
 from PyQt5.QtCore import QEvent, QSignalBlocker, Qt, QTimer, pyqtSignal
-from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import (
     QAbstractItemView,
-    QHeaderView,
     QHBoxLayout,
     QPlainTextEdit,
     QSplitter,
@@ -33,13 +31,17 @@ class PluginRuntimeMonitor(QWidget):
         self._timer = QTimer(self, interval=3000)
         self._timer.timeout.connect(self.refresh)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(6, 4, 6, 4)
+        layout.setContentsMargins(12, 8, 12, 8)
+        layout.setSpacing(10)
         header = QHBoxLayout()
-        close = PushButton("返回插件设置", self)
+        close = PushButton("‹  返回", self)
+        close.setToolTip("返回插件设置")
         close.clicked.connect(self.back)
         header.addWidget(close)
-        header.addWidget(StrongBodyLabel("运行监控", self))
+        header.addSpacing(6)
+        header.addWidget(StrongBodyLabel("插件运行监控", self))
         header.addStretch()
+        header.addWidget(CaptionLabel("每 3 秒更新", self))
         update = PushButton("刷新", self)
         update.setShortcut("F5")
         update.setToolTip("每 3 秒更新，按 F5 立即刷新")
@@ -78,7 +80,7 @@ class PluginRuntimeMonitor(QWidget):
         self._table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
         self._table.setShowGrid(False)
         self._table.verticalHeader().hide()
-        self._table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self._table.setWordWrap(False)
         self._table.setMinimumHeight(72)
         self._table.currentCellChanged.connect(self._selection_changed)
         self._table.cellDoubleClicked.connect(self._open_selected)
@@ -88,7 +90,8 @@ class PluginRuntimeMonitor(QWidget):
         self._detail.setReadOnly(True)
         self._detail.setMinimumHeight(44)
         self._detail.setTabChangesFocus(True)
-        splitter.setSizes([320, 190])
+        splitter.setHandleWidth(10)
+        splitter.setSizes([400, 118])
         layout.addWidget(splitter, 1)
         footer = QHBoxLayout()
         self._previous = PushButton("上一页", self)
@@ -111,16 +114,36 @@ class PluginRuntimeMonitor(QWidget):
 
     def refresh_style(self):
         _apply_font(self)
-        self._table.verticalHeader().setDefaultSectionSize(max(32, self._table.fontMetrics().height() + 14))
+        from ....utils.design_tokens import card_container_surface_color
+        from .monitor_table import MonitorCell, MonitorHeader
+
+        self.setObjectName("pluginRuntimeMonitor")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        surface = card_container_surface_color().name()
+
+        table = self._table
+        if not isinstance(table.horizontalHeader(), MonitorHeader):
+            table.setHorizontalHeader(MonitorHeader(table))
+            table.setItemDelegate(MonitorCell(table))
+            table.setMouseTracking(True)
+            table.setHorizontalHeaderLabels(["插件名称", "状态", "发布", "资源", "等待 / 失败", "最慢耗时", "历史错误"])
+        table.verticalHeader().setDefaultSectionSize(max(40, table.fontMetrics().height() + 18))
+        table.horizontalHeader().setFixedHeight(max(34, table.fontMetrics().height() + 12))
+        table.horizontalHeader().fit(table.viewport().width())
         self.setStyleSheet(
-            f"QTableWidget, QPlainTextEdit {{background:{Colors.CARD_BG.format(alpha=130)};"
+            f"QWidget#pluginRuntimeMonitor {{background:{surface};}}"
+            f"QWidget#pluginRuntimeMonitor QLabel {{color:{Colors.TEXT_PRIMARY};}}"
+            f"QTableWidget, QPlainTextEdit {{background:{Colors.CARD_BG.format(alpha=245)};"
             f"color:{Colors.TEXT_PRIMARY};border:1px solid {Colors.BORDER};border-radius:8px;}}"
-            f"QHeaderView::section {{background:{Colors.HOVER_BG};color:{Colors.TEXT_SECONDARY};"
-            "border:0;padding:6px 9px;} QTableWidget::item {padding:4px 9px;}"
-            f"QTableWidget::item:selected {{background:{Colors.SELECTED_BG};color:{Colors.TEXT_PRIMARY};}}"
+            "QTableWidget {outline:none;} QPlainTextEdit {padding:6px 10px;}"
+            "QSplitter::handle {background:transparent;}"
             + get_unified_scrollbar_style(8)
         )
         self._last_rows = None
+
+    def refresh_live(self):
+        self.refresh_style()
+        self.refresh()
 
     def showEvent(self, event):  # noqa: N802
         super().showEvent(event)
@@ -175,8 +198,8 @@ class PluginRuntimeMonitor(QWidget):
         active = sum(t["active"] for t in report["tasks"])
         queued = sum(t["queued"] for t in report["tasks"])
         self._summary.setText(
-            f"插件 {stats['plugins']}   ·   需关注 {stats['attention']}   ·   托管资源 {stats['resources']}   ·   "
-            f"任务 {active} 运行 / {queued} 排队   ·   每 3 秒刷新"
+            f"插件  <b>{stats['plugins']}</b>　　需关注 {stats['attention']}　　托管资源  <b>{stats['resources']}</b>　　"
+            + (f"任务  <b>{active}</b> 运行 / <b>{queued}</b> 排队" if active or queued else "暂无运行任务")
         )
         self._position.setText(f"第 {self._page} 页 · {report['total']} 项")
         self._previous.setEnabled(self._page > 1)
@@ -196,10 +219,10 @@ class PluginRuntimeMonitor(QWidget):
                         target = i
                     values = (
                         row["title"],
-                        _RUNTIME_TEXT[row["state"]],
+                        {"discovered": "已发现", "partial": "部分确认"}.get(row["state"], _RUNTIME_TEXT[row["state"]]),
                         row["services"],
                         row["resources"],
-                        f"{row['waiting']} / {row['binding_errors']}",
+                        f"{row['waiting']} / {row['binding_errors']}" if row["waiting"] or row["binding_errors"] else "—",
                         "—" if row["max_ms"] is None else f"{row['max_ms']:.2f} ms",
                         row["errors"],
                     )
@@ -207,8 +230,17 @@ class PluginRuntimeMonitor(QWidget):
                         item = QTableWidgetItem(str(value))
                         item.setData(Qt.UserRole, row["name"])
                         item.setToolTip(row["name"])
-                        if row["attention"] and col in (1, 4):
-                            item.setForeground(QColor(Colors.ERROR))
+                        tone = "muted" if value in (0, "—") else ""
+                        if col == 0:
+                            item.setToolTip(f"{row['title']} · {row['name']}")
+                        elif col == 1:
+                            item.setToolTip(_RUNTIME_TEXT[row["state"]])
+                            tone = "ok" if row["state"] == "active" else "muted"
+                            if row["attention"]:
+                                tone = "alert"
+                        elif col == 4 and value != "—":
+                            tone = "alert"
+                        item.setData(Qt.UserRole + 1, tone)
                         self._table.setItem(i, col, item)
                 if rows:
                     self._table.setCurrentCell(target, 0)
@@ -254,8 +286,9 @@ class PluginRuntimeMonitor(QWidget):
 
 def _describe(data):
     source = {"system": "内置", "user": "用户", "claude": "Claude"}.get(data["source"], data["source"])
+    title = data['title'] if data['title'] == data['name'] else f"{data['title']}  ·  {data['name']}"
     lines = [
-        f"{data['name']}  ·  v{data['version']}  ·  {source}  ·  {'已启用' if data['enabled'] else '已停用'}"
+        f"{title}  ·  v{data['version']}  ·  {source}  ·  {'已启用' if data['enabled'] else '已停用'}"
         f"  ·  {data['scopes']} 个作用域 / {data['resources']} 项清理动作",
     ]
     receipt = data.get("reload")
@@ -297,7 +330,9 @@ def _describe(data):
     if data["published"]:
         lines.append("已发布：" + "、".join(f"{s['id']} [{s['surface']}]" for s in data["published"]))
     for task in data["tasks"]:
-        lines.append(f"{task['kind']}：运行 {task['active']}，排队 {task['queued']}，未释放 {task['outstanding']}")
+        if task["active"] or task["queued"] or task["outstanding"]:
+            kind = {"task.background": "后台任务", "task.compute": "计算任务"}.get(task["kind"], task["kind"])
+            lines.append(f"{kind}：运行 {task['active']}，排队 {task['queued']}，未释放 {task['outstanding']}")
     if data["metrics"]:
         lines.append("近期累计采样（非当前故障）")
     for m in data["metrics"]:
