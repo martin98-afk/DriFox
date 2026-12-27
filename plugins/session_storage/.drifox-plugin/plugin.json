@@ -1,4 +1,8 @@
 {
+  "icon": {
+    "light": "icon.svg",
+    "dark": "icon_dark.svg"
+  },
   "name": "session_storage",
   "display_name": {
     "zh": "会话存储"

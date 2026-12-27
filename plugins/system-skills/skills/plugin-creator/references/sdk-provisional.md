@@ -81,6 +81,7 @@
 - `ModelPickerRow`
 - `PasswordLineEdit`
 - `PluginChangedEvent`
+- `PluginConfigForm`
 - `PluginConfigValues`
 - `PostAssistantMessageEvent`
 - `PostToolUseEvent`

@@ -1,0 +1,33 @@
+{
+  "name": "desktop-studio",
+  "display_name": {
+    "zh": "界面工坊"
+  },
+  "description": "在当前窗口拾取、组合、移动原生 Qt 控件和互动浮层，预览、撤销与保存个性布局。",
+  "version": "1.0.0",
+  "author": {
+    "name": "DriFox Team"
+  },
+  "license": "GPL-3.0-or-later",
+  "type": "system",
+  "api_version": 2,
+  "components": {
+    "ui": true,
+    "tools": true
+  },
+  "capabilities": [
+    "window.host",
+    "window.active",
+    "window.current",
+    "plugin.config.read",
+    "plugin.config.write",
+    "service.desktop-studio:edit"
+  ],
+  "config_keys": [
+    "layout_v1"
+  ],
+  "icon": {
+    "light": "icon.svg",
+    "dark": "icon.svg"
+  }
+}

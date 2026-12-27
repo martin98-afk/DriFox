@@ -1,4 +1,8 @@
 {
+  "icon": {
+    "light": "icon.svg",
+    "dark": "icon_dark.svg"
+  },
   "name": "frontend-gateway",
   "display_name": {"zh": "前端会话网关"},
   "description": "给本机进程和移动端提供版本化的会话命令、状态和事件。仅在显式启动时监听。",

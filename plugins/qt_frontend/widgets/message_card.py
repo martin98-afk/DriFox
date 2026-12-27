@@ -1455,7 +1455,7 @@ class MessageCard(SimpleCardWidget):
         for line in text[:end].split("\n"):
             stripped = line.strip()
             if stripped.startswith(("```", "~~~")):
-                yield stripped, line.startswith(stripped)
+                yield stripped, line[:line.index(stripped[0])]
 
     def _proto_scan_chunk(self, st: dict, chunk: str) -> Tuple[bool, bool, bool, bool]:
         """增量扫描新段，推进协议状态机，返回 (think, tag, tool, fence_chart) 未闭合四元组。
@@ -1484,8 +1484,9 @@ class MessageCard(SimpleCardWidget):
                     st["tag_open"][name] = not closing
             st["carry"] = self._proto_carry_of(seg[max(last_end, len(seg) - self._PROTO_CARRY_MAX):], tag_names)
         # fence 逐行推进：完整行立即判定，不完整行存 fence_carry（封顶 256）
-        for stripped, at_start in self._fence_candidates(st, st["fence_carry"] + chunk):
+        for stripped, indent in self._fence_candidates(st, st["fence_carry"] + chunk):
             if not st["fence_inside"]:
+                st["fence_indent"] = indent
                 mo = _CHART_FENCE_OPEN_RE.match(stripped)
                 if mo:
                     st["fence_inside"] = True
@@ -1495,7 +1496,7 @@ class MessageCard(SimpleCardWidget):
                     st["fence_inside"] = True
                     st["fence_marker"] = _FENCE_MARKER_RE.match(stripped).group()
                     st["fence_chart"] = False
-            elif at_start and stripped == st["fence_marker"]:
+            elif stripped == st["fence_marker"] and (not indent or indent == st.get("fence_indent")):
                 st["fence_inside"] = False
                 st["fence_chart"] = False
         # 与全文扫描一致，完整闭合行不保留占位。未结束的行只读当前尾窗。
@@ -5499,6 +5500,16 @@ class MessageCard(SimpleCardWidget):
             self.viewer._lazy_markdown_cb = self._build_incremental_md
             self.viewer._schedule_render(immediate=True)
 
+    def _set_fence_note(self, visible: bool) -> None:
+        """占位只存在于当前流的页面上。最后一个分块可以没有行尾换行。"""
+        viewer = self.viewer
+        if viewer is None or visible == getattr(viewer, "_fence_note_shown", False):
+            return
+        viewer._fence_text_streaming = viewer._fence_note_shown = visible
+        if getattr(viewer, "_is_js_ready", False) and (page := viewer.page()) is not None:
+            action = 'show("正在生成图表/代码块…")' if visible else "hide()"
+            page.runJavaScript(f"window._dfxStreamNote && window._dfxStreamNote.{action};")
+
     def append_text(self, text: str, immediate_render: bool = True, *, output_phase=None):
         """追加文本内容。
 
@@ -5614,16 +5625,7 @@ class MessageCard(SimpleCardWidget):
             # [P0-1] 渲染型 fence（```echarts/mermaid 等）未闭合期间唯一可见反馈：
             # 增量注入跳过 + _render_tail_inline 直接 return + 差量不产出 → DOM
             # 无新内容。占位只进 DOM 不进 _content_data，持久化/历史加载零残留。
-            if _fence_unclosed != getattr(self.viewer, "_fence_text_streaming", False):
-                if _fence_unclosed and not getattr(self.viewer, "_fence_note_shown", False):
-                    self.viewer._fence_note_shown = True
-                    if self.viewer._is_js_ready and self.viewer.page():
-                        self.viewer.page().runJavaScript('window._dfxStreamNote && window._dfxStreamNote.show("正在生成图表/代码块…");')
-                elif not _fence_unclosed:
-                    self.viewer._fence_note_shown = False
-                    if self.viewer._is_js_ready and self.viewer.page():
-                        self.viewer.page().runJavaScript("window._dfxStreamNote && window._dfxStreamNote.hide();")
-                self.viewer._fence_text_streaming = _fence_unclosed
+            self._set_fence_note(_fence_unclosed)
             if was_thinking and getattr(self.viewer, "_render_v2", True) is False:
                 self.viewer._needs_full_render = True
             self._stop_existing_timer("_streaming_live_timer")
@@ -7272,6 +7274,8 @@ class MessageCard(SimpleCardWidget):
                 self.update_context_activity({"kind": "interrupted"})
             self._dismiss_waiting_indicator()
             self._stop_existing_timer("_streaming_live_timer")
+            # 正常落定、报错和停止都可能没有下一段文本来撤下占位。
+            self._set_fence_note(False)
             # 先停重试状态刷新，状态标记仍由 stop_streaming_anim 收尾。
             try:
                 self._stop_existing_timer("_anim_timer")

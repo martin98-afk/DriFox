@@ -1,4 +1,8 @@
 {
+  "icon": {
+    "light": "icon.svg",
+    "dark": "icon_dark.svg"
+  },
   "name": "qt_frontend",
   "display_name": {
     "zh": "Qt 桌面前端"
@@ -210,6 +214,7 @@
       "MessageCard": "message_card.MessageCard",
       "ModelPickerRow": "model_picker.ModelPickerRow",
       "PasswordLineEdit": "controls.PasswordLineEdit",
+      "PluginConfigForm": "config_form.PluginConfigForm",
       "PrimaryPushButton": "controls.PrimaryPushButton",
       "PushButton": "controls.PushButton",
       "RadioButton": "controls.RadioButton",

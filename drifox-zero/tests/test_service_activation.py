@@ -43,9 +43,9 @@ def service(tmp_path):
         manifest = tmp_path / "worker/.drifox-plugin/plugin.json"
         manifest.parent.mkdir()
         spec = dict(actions=["read"], lazy=True, **options)
-        manifest.write_bytes(json.dumps(dict(
-            name="worker", capabilities=["service.worker:read"], service_process=spec
-        )).encode())
+        manifest.write_bytes(
+            json.dumps(dict(name="worker", capabilities=["service.worker:read"], service_process=spec)).encode()
+        )
         manager = PluginManager(tmp_path)
         managers.append(manager)
         ctx = manager.start()
@@ -88,9 +88,11 @@ def test_single_activation_sleep_hot_swap_and_failure_rollback(service):
 
 
 def test_state_after_idle_and_update(service):
-    body = SOURCE.replace("def read(n):", "count = 0\ndef read(n):\n    global count\n    count += 1").replace(
-        "n + 1", "n + count"
-    ) + """
+    body = (
+        SOURCE.replace("def read(n):", "count = 0\ndef read(n):\n    global count\n    count += 1").replace(
+            "n + 1", "n + count"
+        )
+        + """
 LIVE_SCHEMA = 1
 
 def dump_live():
@@ -101,6 +103,7 @@ def restore_live(schema, saved):
     count = saved
     return True
 """
+    )
     manager, worker, read, entry = service(body, idle_timeout_ms=250)
     assert asyncio.run(read(3))[1] == 4
     wait_for(lambda: worker.snapshot()["dormant"])
@@ -154,4 +157,41 @@ def register_services(pool):
     _, worker, read, _ = service(body, sandbox="scoped")
     pid, checks = asyncio.run(read())
     assert pid != os.getpid() and all(checks), checks
+    assert worker.snapshot()["sandbox"] == "scoped"
+
+
+@pytest.mark.parametrize("can_restore", [True, False])
+def test_failed_idle_export_never_discards_running_state(service, can_restore):
+    body = (
+        SOURCE
+        + """
+LIVE_SCHEMA = 1
+
+def dump_live():
+    raise ValueError("state busy")
+
+def restore_live(schema, saved):
+    return True
+"""
+    )
+    if not can_restore:
+        body = body.replace("restore_live", "old_restore").replace('raise ValueError("state busy")', "return 42")
+    _, worker, read, _ = service(body, idle_timeout_ms=250)
+    pid, _ = asyncio.run(read(0))
+    time.sleep(0.65)
+    assert asyncio.run(read(2)) == [pid, 3]
+    assert not worker.snapshot()["dormant"]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS service policy")
+def test_scoped_live_downgrade_rejected(service):
+    manager, worker, read, entry = service(sandbox="scoped")
+    pid, _ = asyncio.run(read(0))
+    manifest = entry.parents[1] / ".drifox-plugin/plugin.json"
+    data = json.loads(manifest.read_bytes())
+    del data["service_process"]["sandbox"]
+    manifest.write_bytes(json.dumps(data).encode())
+    with pytest.raises(PermissionError):
+        manager.reload("worker")
+    assert asyncio.run(read(1)) == [pid, 2]
     assert worker.snapshot()["sandbox"] == "scoped"

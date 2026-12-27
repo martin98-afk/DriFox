@@ -363,6 +363,14 @@ def pool_for(plugin: str = "", surface: str = "", host: Any = None, *, active: b
         return None
 
 
+def session_listener_grants(plugin: str) -> FrozenSet[str]:
+    """会话引擎按已注册工具的来源核验监听权限，不代表该插件取池。"""
+    declared = _registry().resolve_declared(plugin)
+    if not declared:
+        return frozenset()
+    return frozenset({"session.read", "session.send", "session.interrupt"}).intersection(declared)
+
+
 def declared_for(plugin: str = "") -> Optional[FrozenSet[str]]:
     """该插件的已解析能力清单（None = 兼容期全量放行）。排查用。"""
     try:

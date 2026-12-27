@@ -17,6 +17,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -24,7 +25,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-from drifox_zero.plugin_deps import normalize_declared, satisfies, topo_order
+from drifox_zero.plugin_deps import PLUGIN_NAME_RE, normalize_declared, satisfies, topo_order
 from drifox_zero.sdk import use
 from loguru import logger
 
@@ -49,6 +50,8 @@ tools_process_registry = use("service.tool_runtime:process_registry")
 _verify_download: ContextVar[Callable[[dict | None], None] | None] = ContextVar("verify_download", default=None)
 
 
+# 仅网络获取失败可以改走其他通道。摘要不符或下载完成后不能用备用源绕过提交检查。
+_stop_fallback = ContextVar("stop_fallback", default=False)
 _before_replace: ContextVar[Callable[[str], None] | None] = ContextVar("before_replace", default=None)
 
 
@@ -317,6 +320,8 @@ def _drifox_dir() -> Path:
     PyInstaller打包: ~/.drifox（用户 home 目录，可写）
     macOS .app: ~/Library/Application Support/Drifox/.drifox
     """
+    if override := os.environ.get("DRIFOX_DATA_DIR"):
+        return Path(override).resolve()
     if not hasattr(sys, "_MEIPASS") and not getattr(sys, "frozen", False):
         return Path(".drifox")
     if sys.platform == "darwin":
@@ -812,7 +817,9 @@ class PluginInstaller:
             return None
         return f"{name} 被 {joined} 依赖，禁用后这些插件会因前置缺失而停止加载。确认要禁用请加 force"
 
-    def install_with_dependencies(self, plugin_meta: dict, *, find_meta=None, verify_manifest=None, dependency_checks=None) -> bool:
+    def install_with_dependencies(
+        self, plugin_meta: dict, *, find_meta=None, verify_manifest=None, dependency_checks=None
+    ) -> bool:
         """安装插件并先装其前置插件（按拓扑序，前置先落位）。
 
         失败语义：任一前置装不上即中止，``last_error`` 写明缺谁；已装成功的前置
@@ -883,7 +890,8 @@ class PluginInstaller:
             True 安装成功
         """
         name = plugin_meta.get("name", "")
-        if not name:
+        if not isinstance(name, str) or not PLUGIN_NAME_RE.fullmatch(name):
+            self.last_error = "无效的插件名"
             return False
 
         target = self._plugins_dir / name
@@ -944,7 +952,8 @@ class PluginInstaller:
             True 更新成功
         """
         name = plugin_meta.get("name", "")
-        if not name:
+        if not isinstance(name, str) or not PLUGIN_NAME_RE.fullmatch(name):
+            self.last_error = "无效的插件名"
             return False
 
         target = self._plugins_dir / name
@@ -1043,11 +1052,12 @@ class PluginInstaller:
         mp_source = plugin_meta.get("_marketplace_source")
         last_err = ""
         for idx, src in enumerate(sources):
-            if self._install_by_source(name, src, target, mp_source):
-                return True
-            last_err = self.last_error or ""
-            if "下载清单" in last_err or "sha256 不匹配" in last_err.lower():
-                return False
+            with _stop_fallback.set(False):
+                if self._install_by_source(name, src, target, mp_source):
+                    return True
+                last_err = self.last_error or ""
+                if _stop_fallback.get():
+                    return False
             if idx < len(sources) - 1:
                 logger.warning(f"[Installer] {name} source#{idx} 失败，回落下一通道: {last_err}")
         self.last_error = last_err or f"Install {name} failed"
@@ -1270,6 +1280,7 @@ class PluginInstaller:
         archive_path = cache_tmp / "_plugin.tar.gz"
         sha = download_tarball(direct_urls, archive_path, proxy=proxy)
         if expected_sha256 and sha.lower() != expected_sha256.lower():
+            _stop_fallback.set(True)
             raise ArchiveFetchError(
                 f"tarball sha256 不匹配: 期望 {expected_sha256[:12]}… 实际 {sha[:12]}…（可能被篡改或传输损坏）"
             )
@@ -1341,6 +1352,7 @@ class PluginInstaller:
             expected_sha256: 非空时校验下载内容哈希（tarball 通道）
             mirrors: tarball 备用 URL（主 URL 失败后依次尝试）
         """
+        ui_released = False
         try:
             self._suppress_backend_watcher()
             self._plugins_dir.mkdir(parents=True, exist_ok=True)
@@ -1349,8 +1361,7 @@ class PluginInstaller:
             was_existing = target.exists()
 
             # === 1. 下载到 cache 目录 ===
-            cache_tmp = self._cache_dir / f"{name}_{int(time.time())}"
-            cache_tmp.mkdir(parents=True, exist_ok=True)
+            cache_tmp = Path(tempfile.mkdtemp(prefix=f"{name}_", dir=self._cache_dir))
             try:
                 sub_src = self._fetch_into_cache(
                     name,
@@ -1366,6 +1377,7 @@ class PluginInstaller:
                 raise
 
             # 在移走旧目录、安装依赖和触发宿主加载之前核对实际清单。
+            _stop_fallback.set(True)
             verify = _verify_download.get()
             from .review import permissions, record_grants, record_path
 
@@ -1392,7 +1404,6 @@ class PluginInstaller:
                 if verify is not None or record_path(target).exists():
                     record_grants(target, actual)
 
-
             # 解压阶段也允许取消：seal 之前再 check 一次，否则解压期间点的取消
             # 会被 seal 静默吞掉（用户看到「取消中…」却装成功了）
             cancel.check()
@@ -1400,8 +1411,9 @@ class PluginInstaller:
             # 下载完成 → 进入落位/替换阶段（不可中断：中途取消会让插件目录
             # 处于「旧版已移走、新版未落位」的半状态）
             cancel.seal()
-            if before := _before_replace.get():
+            if (before := _before_replace.get()) and target.parent != getattr(self, "_disabled_dir", None):
                 before(name)
+                ui_released = True
             cancel.report(0.99, "落位中")
 
             # === 2. 确定源目录 ===
@@ -1415,7 +1427,7 @@ class PluginInstaller:
                 # 旧版；替换失败回滚旧版（下载已完成，失败只可能来自本地
                 # IO/句柄，回滚保证插件不落入「旧版已删、新版未装」状态）。
                 # 备份在 cache 目录（.drifox/cache），不触发插件目录监听。
-                backup = self._cache_dir / f"{name}_old_{int(time.time())}"
+                backup = cache_tmp.with_name(f"{name}_old_{cache_tmp.name[len(name) + 1 :]}")
                 # 释放旧目录的模块/字节码句柄（Windows 下 move 可能失败）
                 self._purge_plugin_module_cache(name)
                 self._robust_move(str(target), str(backup))
@@ -1428,7 +1440,7 @@ class PluginInstaller:
                     except Exception:
                         _rmtree_readonly(target)
                         raise
-                except Exception as move_err:
+                except Exception:
                     # 替换失败 / 内容无效 → 回滚旧版
                     try:
                         if backup.exists() and not target.exists():
@@ -1436,10 +1448,6 @@ class PluginInstaller:
                     except Exception as rb_e:
                         logger.error(f"[Installer] 回滚旧版失败: {name}: {rb_e}")
                     shutil.rmtree(cache_tmp, ignore_errors=True)
-                    if "plugin.json" in str(move_err):
-                        self.last_error = str(move_err)
-                        logger.error(f"[Installer] {self.last_error}")
-                        return False
                     raise
                 if not _rmtree_readonly(backup):
                     logger.warning(f"[Installer] 旧版备份清理失败（残留 cache）: {backup}")
@@ -1477,9 +1485,12 @@ class PluginInstaller:
                 pass
             raise
         except Exception as e:
-            # 恢复 backend watcher（失败不重载），并清理下载缓存与半安装残骸
+            # 验证失败不碰当前 UI。已经释放旧 UI 时，回滚后只恢复这个插件。
             try:
-                self._resume_backend_watcher(reload=False)
+                if ui_released:
+                    self._resume_backend_watcher(reload=True, plugin_name=name, action="updated")
+                else:
+                    self._resume_backend_watcher(reload=False)
             except Exception:
                 pass
             try:

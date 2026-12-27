@@ -36,12 +36,25 @@ def add_commands(subparsers):
         child = command(action, description)
         child.add_argument("path", type=Path, help="插件源码目录")
         if action == "init":
-            child.add_argument("--template", choices=("service", "process", "scoped", "native", "web", "web-list"), default="service")
+            child.add_argument(
+                "--template", choices=("service", "process", "scoped", "native", "web", "web-list"), default="service"
+            )
             child.add_argument("--title", help="UI 标题")
-            child.add_argument("--position", default="right", choices=("left", "right", "bottom", "full", "completion", "window"))
+            child.add_argument(
+                "--position", default="right", choices=("left", "right", "bottom", "full", "completion", "window")
+            )
         if action == "preview":
             child.add_argument("--out", type=Path, required=True, help="插件目录以外的预览输出目录")
             child.add_argument("--entry", default="", help="多入口卡片或窗口 ID")
+        if action == "test":
+            child.add_argument(
+                "--with-plugin",
+                type=Path,
+                action="append",
+                default=[],
+                metavar="DIR",
+                help="加入同级可信服务插件，按依赖顺序重复指定并验证上游热更新",
+            )
         if action == "check":
             child.add_argument("--strict", action="store_true", help="警告也返回非零退出码")
 
@@ -112,7 +125,7 @@ def _link(path: Path, *, remove: bool):
     return {"ok": True, "linked": not remove, "link": str(link), "source": str(path)}
 
 
-def _smoke_test(path):
+def _smoke_test(path, dependencies=()):
     from drifox_zero.capabilities.pool import CapabilityDenied
     from drifox_zero.testing import PluginTestRuntime
 
@@ -123,10 +136,16 @@ def _smoke_test(path):
         return {"ok": False, "error": "独立试载只支持普通插件的 services/__init__.py，请用 check 检查其他组件"}
     stage = "load"
     try:
-        with PluginTestRuntime(path) as runtime:
+        with PluginTestRuntime(path, dependencies=[p.expanduser() for p in dependencies]) as runtime:
             initial = runtime.services
             runtime.probe_process()
             bindings = runtime.bindings
+            if dependencies:
+                stage = "dependencies"
+                runtime.reload_dependencies()
+                bindings.extend(item for item in runtime.bindings if item not in bindings)
+                if runtime.services != initial:
+                    raise RuntimeError("上游换代后服务发布不一致")
             stage = "reload"
             services = runtime.reload()
             process = runtime.probe_process()
@@ -143,6 +162,8 @@ def _smoke_test(path):
         if runtime.services:
             errors.append("关闭后仍有已发布服务")
         report = {"ok": not errors, "services": services, "errors": errors, "bindings": failures}
+        if dependencies:
+            report["dependencies"] = runtime.dependencies
         if process:
             report["process"] = process
         return report
@@ -179,7 +200,10 @@ def _ui_command(command, *args):
     try:
         result = subprocess.run(
             [sys.executable, "-I", str(script), *map(str, args)],
-            capture_output=True, timeout=45, cwd=root(), env=dict(os.environ, QT_QPA_PLATFORM="offscreen"),
+            capture_output=True,
+            timeout=45,
+            cwd=root(),
+            env=dict(os.environ, QT_QPA_PLATFORM="offscreen"),
         )
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError("UI 开发命令超时") from exc
@@ -213,8 +237,16 @@ def _execute(args):
         raise ValueError("请在系统插件目录以外开发用户插件")
     if args.action == "init":
         if args.template in ("native", "web", "web-list"):
-            _ui_command("scaffold_ui", path, "--ui", args.template, "--position", args.position,
-                        "--title", args.title or path.name)
+            _ui_command(
+                "scaffold_ui",
+                path,
+                "--ui",
+                args.template,
+                "--position",
+                args.position,
+                "--title",
+                args.title or path.name,
+            )
             return {"ok": True, "path": str(path), "card": path.name}
         return _create(path, args.template)
     if args.action == "preview":
@@ -226,7 +258,7 @@ def _execute(args):
         folder.mkdir(parents=True, exist_ok=True)
         target = Path(tempfile.mkdtemp(prefix="preview-", dir=folder))
         _ui_command("preview_ui", path, "--out", target, "--entry", args.entry, "--host-root", root())
-        receipt, = target.glob("rev-*/preview.json")
+        (receipt,) = target.glob("rev-*/preview.json")
         images = [receipt.parent / filename for filename in ("narrow.png", "wide.png")]
         if not all(image.is_file() and image.stat().st_size for image in images):
             raise ValueError("预览未生成完整截图")
@@ -240,7 +272,7 @@ def _execute(args):
         return report
     if args.action == "link":
         return _link(path, remove=False)
-    return _smoke_test(path)
+    return _smoke_test(path, args.with_plugin)
 
 
 def _display(action, report):

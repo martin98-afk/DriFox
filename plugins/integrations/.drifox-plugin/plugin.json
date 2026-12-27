@@ -1,4 +1,8 @@
 {
+  "icon": {
+    "light": "icon.svg",
+    "dark": "icon_dark.svg"
+  },
   "name": "integrations",
   "display_name": {
     "zh": "外部集成"

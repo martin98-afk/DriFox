@@ -1,4 +1,8 @@
 {
+  "icon": {
+    "light": "icon.svg",
+    "dark": "icon_dark.svg"
+  },
   "name": "system-file-changes",
   "display_name": {
     "zh": "更改栏"

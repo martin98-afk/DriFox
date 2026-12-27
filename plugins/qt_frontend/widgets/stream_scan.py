@@ -260,7 +260,7 @@ class StreamScan:
 # ── 围栏状态机（复刻 `_scan_chart_fences` 的行级语义）──
 
 def _apply_fence_line(line, start, marker, open_pos, chart_pos, lang):
-    """应用一行围栏标记的状态转换，保留闭栏行的缩进。"""
+    """处理已确认缩进匹配的围栏候选行。"""
     core = _core()
     if not marker:
         stripped = line.lstrip()
@@ -303,15 +303,14 @@ def _advance_fences(text: str, pos: int, marker: str, open_pos: int, chart_pos: 
                 return line_start, marker, open_pos, chart_pos, lang
             pos = end
             continue
-        if end < 0:
-            if include_partial:
-                marker, open_pos, chart_pos, lang = _apply_fence_line(
-                    text[line_start:size].rstrip(), start, marker, open_pos, chart_pos, lang
-                )
+        if end < 0 and not include_partial:
             return line_start, marker, open_pos, chart_pos, lang
-        marker, open_pos, chart_pos, lang = _apply_fence_line(
-            text[line_start:end].rstrip(), start, marker, open_pos, chart_pos, lang
-        )
+        if not marker or core._matches_fence_indent(text, open_pos, line_start, start):
+            marker, open_pos, chart_pos, lang = _apply_fence_line(
+                text[start:end if end >= 0 else size].rstrip(), start, marker, open_pos, chart_pos, lang
+            )
+        if end < 0:
+            return line_start, marker, open_pos, chart_pos, lang
         pos = end
 
 

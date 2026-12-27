@@ -453,7 +453,7 @@ function renderInstallConfirm() {
     const p = pluginMap.get(name) || { name: name };
     const review = installConfirm.review || {};
     const updating = review.operation === 'update';
-    const verb = updating ? '更新' : '安装';
+    const verb = review.operation === 'local' ? '授权' : (updating ? '更新' : '安装');
     confirmModal.setAttribute('aria-label', verb + '前权限审查');
     confirmModal.textContent = '';
 
@@ -510,7 +510,7 @@ function renderInstallConfirm() {
         onClick: () => {
             if (okBtn.disabled) return;
             okBtn.disabled = true;
-            call('confirm_install', { name: name }).then((res) => {
+            call('confirm_install', { name: name, ticket: review.ticket }).then((res) => {
                 if (res && res.ok) closeInstallConfirm();
                 else okBtn.disabled = false;
             });
@@ -702,6 +702,11 @@ function renderDrawer() {
     }
     foot.appendChild(el('span', 'mk-grow'));
 
+    if (installed && detailData && detailData.managed && !p.busy) {
+        foot.appendChild(kit.button('复核权限', {
+            size: 'sm', onClick: () => startInstall(p, 'review_local'),
+        }));
+    }
     if (installed && detailData && detailData.deps_missing > 0) {
         foot.appendChild(kit.button('安装依赖 (' + detailData.deps_missing + ')', {
             size: 'sm',

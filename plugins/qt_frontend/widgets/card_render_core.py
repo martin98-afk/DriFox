@@ -2340,9 +2340,20 @@ def _has_unclosed_chart_fence(text: str, *, fences: LiveFenceScan | None = None)
     return chart_pos >= 0 or (inside and partial_tail is not None)
 
 
+def _matches_fence_indent(text: str, opening: int, line_start: int, start: int) -> bool:
+    """允许顶格闭栏，或与开栏相同的缩进。示例中额外缩进的围栏仍属于正文。"""
+    if line_start == start:
+        return True
+    if opening < 0:
+        return False
+    indent = text.rfind("\n", 0, opening) + 1
+    return text[indent:opening] == text[line_start:start]
+
+
 def _scan_chart_fences(text: str) -> tuple[int, bool]:
     """返回未闭合渲染围栏的起点，以及是否仍在任意围栏内。"""
     marker = ""
+    open_pos = -1
     chart_pos = -1
     consumed = 0
     render_langs: dict[str, bool] = {}
@@ -2357,6 +2368,7 @@ def _scan_chart_fences(text: str) -> tuple[int, bool]:
             continue
         stripped = text[start:consumed].strip()
         if not marker:
+            open_pos = start
             opening = _CHART_FENCE_OPEN_RE.match(stripped)
             marker = opening.group(1) if opening else _FENCE_MARKER_RE.match(stripped).group()
             if opening:
@@ -2366,7 +2378,7 @@ def _scan_chart_fences(text: str) -> tuple[int, bool]:
                     render_langs[lang] = _is_render_fence_lang(lang)
                 if render_langs[lang]:
                     chart_pos = start
-        elif start == line_start and stripped == marker:
+        elif stripped == marker and _matches_fence_indent(text, open_pos, line_start, start):
             marker = ""
             chart_pos = -1
     return chart_pos, bool(marker)

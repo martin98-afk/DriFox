@@ -63,7 +63,7 @@ def serve_restricted(channel, directory, ids):
 
         from . import _entrypoint  # noqa: F401  降权后不可再从宿主目录读取入口辅助代码
 
-        if sys.platform != "darwin":
+        if sys.platform != "darwin" or getattr(sys, "frozen", False):
             raise PermissionError("本机没有可用的服务限制后端")
         directory = str(Path(directory).resolve())
         os.chdir(directory)
@@ -116,7 +116,7 @@ def serve_actions(channel, module, actions):
     """已校验的业务入口共用同一套有界 JSON 协议和健康检查。"""
     from ._entrypoint import check_health
 
-    channel.sendall(encode([True, None]))
+    channel.sendall(encode([True, hasattr(module, "dump_live")]))
     while True:
         try:
             op, args, kwargs = receive(channel)
@@ -126,8 +126,10 @@ def serve_actions(channel, module, actions):
             result = None
             if op == "health":
                 check_health(module)
-            elif op == "dump":
+            elif op in ("dump", "checkpoint"):
                 if hasattr(module, "dump_live"):
+                    if op == "checkpoint" and not callable(getattr(module, "restore_live", None)):
+                        raise ValueError("缺少恢复入口，保留活动服务")
                     result = [module.LIVE_SCHEMA, module.dump_live()]
             elif op == "restore":
                 result = module.restore_live(*args)

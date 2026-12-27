@@ -1,7 +1,6 @@
 """插件安装前的能力权限审查。
 
-该模块只负责把 manifest 解析成适合 UI 展示的审查结果，不执行安装，也不读取
-密钥。安装器和插件运行时仍分别使用自己的校验逻辑。
+解析审查结果，复核安装器和运行时共用的本地授权记录。不执行插件代码。
 """
 
 from __future__ import annotations
@@ -128,6 +127,8 @@ def grant_issue(path, name, manifest):
         if set(allowed["isolation"]) - set(actual["isolation"]):
             return "插件进程隔离范围发生变化，请重新确认"
         additions = set(actual["capabilities"]) - set(allowed["capabilities"])
+        if additions:
+            additions.difference_update(catalog.expand(allowed["capabilities"]))
         if allowed["compatibility"]:
             additions = {cap for cap in additions if cap.startswith("service.")}
         elif actual["compatibility"]:
@@ -136,6 +137,6 @@ def grant_issue(path, name, manifest):
             return "插件新增未确认的权限 " + "、".join(sorted(additions)[:5])
     except FileNotFoundError:
         return ""
-    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+    except OSError, ValueError, TypeError, KeyError, RecursionError:
         return "无法读取插件权限记录，请重新确认"
     return ""

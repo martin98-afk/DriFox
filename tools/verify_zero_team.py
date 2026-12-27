@@ -38,6 +38,12 @@ class TeamRun:
         if "对话标题助手" in whole or "根据对话生成标题" in whole:
             handler.reply = "核验团队协作"
             return
+        if "请核对单条通知，收到后回复。" in whole:
+            # 与 HY 实际回信相同的尾部条件。闭合围栏后直接停流，没有换行或下一个分块。
+            handler.reply = '邮件已收到，已经核对。\n\n```json\n{"verified": true}\n```'
+            handler.chunks = 8
+            handler.interval = 0.1
+            return
         actions = {m.get("tool_call_id", ""): str(m.get("content", "")) for m in messages if m["role"] == "tool"}
         steps = self.root / "steps"
         if steps.is_file():
@@ -365,6 +371,18 @@ def _exercise_mail_retry(root, chat, tm, manager, wait, snap):
     assert len(session.messages) == before + 1 and session.messages[-1]["role"] == "assistant"
     assert len(list(_mail_quotes(chat))) == 1
     snap("recovered")
+    replies = [
+        widget
+        for i in range(chat.chat_layout.count())
+        if getattr((widget := chat.chat_layout.itemAt(i).widget()), "role", "") == "assistant"
+    ]
+    reply = replies[-1].viewer
+    state = []
+    reply.page().runJavaScript(
+        "[document.body.innerText.includes('verified'), !!document.getElementById('dfx-stream-note')]", state.append
+    )
+    yield from wait(lambda: bool(state), "delivery markdown")
+    assert state == [[True, False]] and not getattr(reply, "_fence_note_shown", False), state
     # 用户自己的消息失败时没有待办邮件。也必须能直接离开，不能卡在“忙碌”。
     write(fail, "1")
     try:

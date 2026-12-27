@@ -472,7 +472,11 @@ def _runtime_uses(manifest: dict) -> frozenset[str]:
 
 def _hard_gate_blocked(p: PluginInfo) -> bool:
     """只校验本插件的清单与兼容性，不受依赖裁决结果影响。"""
-    return p.manifest_pending or bool(p.grant_reason) or not (p.platform_compatible and p.version_compatible and p.api_compatible)
+    return (
+        p.manifest_pending
+        or bool(getattr(p, "grant_reason", ""))
+        or not (p.platform_compatible and p.version_compatible and p.api_compatible)
+    )
 
 
 def _pick_deps_winner(plugins: Dict[str, PluginInfo], a: str, b: str) -> tuple:

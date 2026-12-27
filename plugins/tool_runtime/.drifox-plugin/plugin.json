@@ -1,4 +1,8 @@
 {
+  "icon": {
+    "light": "icon.svg",
+    "dark": "icon_dark.svg"
+  },
   "name": "tool_runtime",
   "display_name": {
     "zh": "工具运行时"

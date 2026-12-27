@@ -172,6 +172,46 @@ def test_build_incremental_md_solidifies_pending(qapp):
     assert blk["text"] == "part1 part2"
 
 
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_final_fence_without_newline_drops_the_temporary_note(qapp, interrupted):
+    from unittest.mock import MagicMock
+
+    card = _make_card()
+    card.viewer = viewer = MagicMock()
+    card._lazy_rendered = True
+    viewer._is_js_ready = True
+    viewer._fence_text_streaming = viewer._fence_note_shown = False
+    card.append_text('已核对。\n\n```json\n{"verified": true}\n`')
+    assert viewer._fence_note_shown
+    if not interrupted:
+        card.append_text("``")
+    card.finish_streaming(force_dock_off=interrupted)
+    assert not viewer._fence_note_shown and not viewer._fence_text_streaming
+    scripts = [call.args[0] for call in viewer.page().runJavaScript.call_args_list]
+    assert sum("_dfxStreamNote.hide()" in s for s in scripts) == 1
+    assert "verified" in card.get_plain_text()
+
+
+def test_indented_code_does_not_hide_the_following_chart(qapp):
+    from plugins.qt_frontend.widgets.stream_scan import StreamScan
+
+    card = _make_card()
+    card._proto_state_reset()
+    chunks = ["\t```python\nx = 1\n\t`", "``\n", "~~~mermaid\ngraph TD\n", "    ~~~\n", "~~~\n"]
+    state = StreamScan.full("")
+    text = ""
+    for chunk in chunks:
+        text += chunk
+        state = state.advance(text)
+        flags = card._proto_scan_chunk(card._proto_state, chunk)
+        if chunk.endswith("\n"):
+            assert flags[3] == _has_unclosed_chart_fence(text)
+            assert (state.chart_fence[0] >= 0) == flags[3]
+        if chunk.startswith("    "):
+            assert flags[3]  # 额外缩进的标记仍在图表中
+    assert not flags[3]
+
+
 def test_finish_solidifies_and_resets_proto_state(qapp):
     """落定清账：finish 后块无 _pend、协议状态机复位（数据层持久化干净）。"""
     card = _make_card()

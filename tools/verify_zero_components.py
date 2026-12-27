@@ -27,7 +27,8 @@ def invoke_tool(chat, name, args, *, session=None):
     executor = executor_for(chat.backend.tool_executor.scope_id)
     entry = ToolRegistry.get_instance().get(name)
     assert executor is not None and entry is not None, name
-    assert entry.source == "plugin:system-diagnostics" and entry.danger == "dangerous"
+    owner = "plugin:desktop-studio" if name == "qt_design" else "plugin:system-diagnostics"
+    assert entry.source == owner and entry.danger == "dangerous"
     sid = chat.backend.selected_session_id if session is None else session
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(

@@ -23,6 +23,7 @@ class ServiceImage:
         self.starts = 0
         self.sleeps = 0
         self.closed = False
+        self.stateful = False
         self.failures = []
         try:
             _copy(path, self.path, "services")
@@ -35,7 +36,7 @@ class ServiceImage:
     def available(self):
         return not self.closed and (self.active is None or self.active.process.is_alive())
 
-    def wake(self):
+    def wake(self, *, probe=True):
         from ._service_worker import serve_restricted
         from .process_service import _Worker
 
@@ -47,19 +48,21 @@ class ServiceImage:
         try:
             if self.checkpoint is not None:
                 worker.call("restore", *self.checkpoint)
-            worker.call("health")
+            if probe:
+                worker.call("health")
         except BaseException:
             worker.close()
             raise
         self.checkpoint = None
         self.starts += 1
         self.last_used = time.monotonic()
+        self.stateful = worker.stateful
         self.active = worker
 
     def sleep(self):
         if self.active is None:
             return
-        self.checkpoint = self.active.call("dump")
+        self.checkpoint = self.active.call("checkpoint")
         worker, self.active = self.active, None
         self.sleeps += 1
         worker.close()

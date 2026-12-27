@@ -63,11 +63,24 @@ def _provider(value):
 class PluginTestRuntime:
     """只加载指定的普通服务插件，不扫描兄弟目录。使用 with 自动卸载和撤销句柄。"""
 
-    def __init__(self, plugin_dir, *, values=None, surface=None):
+    def __init__(self, plugin_dir, *, values=None, surface=None, dependencies=()):
         from .manager import PluginManager
 
         directory = Path(plugin_dir).resolve(strict=True)
         self.name = directory.name
+        self.dependencies = []
+        for dependency in dependencies:
+            path = Path(dependency).resolve(strict=True)
+            if path.parent != directory.parent or path == directory or path.name in self.dependencies:
+                raise ValueError("前置插件必须是不同的同级目录")
+            manifest = _manifest(path)
+            if (
+                manifest["name"] != path.name
+                or "system_services" in manifest
+                or not (path / "services/__init__.py").is_file()
+            ):
+                raise ValueError("前置插件必须是名称与目录一致的普通服务插件")
+            self.dependencies.append(path.name)
         surface = surface or primary_surface()
         if surface not in surfaces():
             raise ValueError(f"未知入口 {surface}")
@@ -77,19 +90,38 @@ class PluginTestRuntime:
 
     def __enter__(self):
         try:
+            self.reload_dependencies()
             self.reload()
         except BaseException:
             self.close()
             raise
         return self
 
-    def reload(self):
-        info = self.manager.reload(self.name)
+    def reload_dependencies(self):
+        """按指定顺序加载前置插件，用真实入口验证上游换代，不扫描其他目录。"""
+        for name in self.dependencies:
+            self._load(name)
+            self.probe_process(name)
+            if any(item["status"] != "active" for item in self.registry.dependency_snapshot(name)["bindings"]):
+                raise RuntimeError(f"前置插件依赖未满足 {name}")
+
+    def _load(self, name):
+        info = self.manager.reload(name)
         if info is None or not info.has_component("services"):
             raise ValueError("试载需要普通插件的 services/__init__.py 入口")
         if info.load_blocked:
             raise RuntimeError(f"插件依赖未满足 {info.blocked_reason}")
+
+    def reload(self):
+        self._load(self.name)
         return self.services
+
+    def probe_process(self, name=None):
+        """等待独立进程的真实注册和健康检查。普通服务已经在发布前执行了检查。"""
+        scope = self.registry._service_scopes[name or self.name]
+        if worker := getattr(scope, "worker", None):
+            return worker.probe()
+        return None
 
     @property
     def services(self) -> list[str]:

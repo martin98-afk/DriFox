@@ -23,7 +23,7 @@ def listeners():
         name = entry.source[7:]
         if name in seen:
             continue
-        declared = extensions_capabilities.declared_for(name) or ()
+        declared = extensions_capabilities.session_listener_grants(name)
         if "session.read" in declared:
             seen.add(name)
             yield name, callback, declared

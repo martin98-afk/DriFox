@@ -551,19 +551,14 @@ def _update_impl(tool_ctx, **kwargs):
                 True,
                 content=f"{name} 已是最新（本地 v{local_ver or '?'}，市场 v{remote_ver or '?'}）",
             )
-        # 启用中先卸载 UI；禁用中的插件目录在 plugins-disabled，UI 未加载
-        if status in ("enabled", "builtin_enabled", "system"):
-            if not _unload_ui_on_main(name):
-                # 同卸载：旧 UI 仍被主线程引用时就替换目录，会留下悬空 QWidget
-                return ToolResult(
-                    False,
-                    error=(
-                        f"{name} 的 UI 未能在主线程卸载完成（投递失败或 15s 超时），"
-                        "已中止更新。请稍后重试，或让用户在插件市场手动更新。"
-                    ),
-                )
+
+        def before_replace(plugin):
+            if status in ("enabled", "builtin_enabled", "system") and not _unload_ui_on_main(plugin):
+                raise RuntimeError(f"{plugin} 的界面未能在主线程卸载，已停止更新")
+
         started = time.time()
-        ok = inst.update(meta)
+        with _ui_module("installer")._before_replace.set(before_replace):
+            ok = inst.update(meta)
     except Exception as e:
         logger.warning(f"[MarketplaceTool] 更新 {name} 失败: {e}")
         return ToolResult(False, error=f"更新 {name} 失败: {e}")

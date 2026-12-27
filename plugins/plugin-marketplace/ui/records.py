@@ -12,6 +12,7 @@
 """
 
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -32,6 +33,8 @@ def _drifox_dir() -> Path:
     错误目录而 FileNotFoundError。开发环境改为基于 __file__ 定位仓库根，
     返回绝对路径，彻底脱离 cwd 依赖。
     """
+    if override := os.environ.get("DRIFOX_DATA_DIR"):
+        return Path(override).resolve()
     if not hasattr(sys, "_MEIPASS") and not getattr(sys, "frozen", False):
         here = Path(__file__).resolve()
         root = here.parent

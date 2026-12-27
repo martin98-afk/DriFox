@@ -1,4 +1,8 @@
 {
+  "icon": {
+    "light": "icon.svg",
+    "dark": "icon_dark.svg"
+  },
   "name": "conversation_engine",
   "display_name": {
     "zh": "对话引擎"

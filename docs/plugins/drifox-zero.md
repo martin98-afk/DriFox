@@ -167,6 +167,12 @@ assert not rt.services
 
 随包插件的定义热更新若因回调签名或闭包变化失败，运行监视器会显示失败文件、符号和修改建议。已有回调仍指向上一代。修复后再次保存会同时重试该批尚未提交的文件。
 
+### 社区插件与会话监听
+
+社区插件从 `drifox_zero.sdk` 导入公开类型。桌面表单可直接导入 `PluginConfigForm`。需要连接工具线程与 Qt 时，UI 通过 `registry.publish_service` 和自己的 UI 能力池发布具名方法。工具在清单中声明同名服务，通过 `caps_for` 取得操作，卸载后旧句柄失效。跨线程更新界面仍需由 Qt 排队。
+
+会话引擎从注册工具的来源确定插件名，通过扩展宿主的 `session_listener_grants` 查询当前有效的 `session.read`、`session.send` 和 `session.interrupt`。缺少读取授权时忽略监听器。公开 SDK 的 `declared_for` 仍只允许插件查看自己的声明。
+
 ## 在原窗口里改 Qt
 
 1. 在项目根执行 `uv sync --locked`，按[源码启动说明](../../README.md#从源码运行)准备原生宿主，再运行 `uv run python main.py`。

@@ -265,6 +265,7 @@ class _Handoff:
 
 def rebuild(tm, chat, target, generation, frontend_generation):
     from .live_preview import _TARGETS
+    from .live_ui import suspend_customization
 
     current = getattr(tm, "_frontend_generation", 0)
     if type(frontend_generation) is not int or frontend_generation != current:
@@ -274,6 +275,7 @@ def rebuild(tm, chat, target, generation, frontend_generation):
     tm.setUpdatesEnabled(False)
     try:
         with view_transaction("qt_frontend", generation) as undo:
+            suspend_customization(undo)
             if target == "frontend":
                 handoff = _Handoff(tm, undo)
                 widgets = [w for v in handoff.views for w in v.findChildren(QWidget) if binding_for(w) is not None]

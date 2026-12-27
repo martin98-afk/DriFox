@@ -3188,7 +3188,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 elif self.__dict__.get("_thumb_drag_range") is not None:
                     self._align_held_history_thumb(obj, grip)
         # 欢迎页切换可只移动输入容器而不改变大小，工具栏和发送按钮必须一起跟随。
-        if event.type() in (QEvent.Move, QEvent.Resize):
+        if event.type() in (QEvent.Move, QEvent.Resize, QEvent.ParentChange):
             if obj is self.__dict__.get("_bottom_input_container"):
                 self._position_bottom_toolbar()
             elif obj is self.__dict__.get("_input_card_wrapper"):
@@ -3828,16 +3828,29 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if not hasattr(self, "_bottom_toolbar_strip"):
             return
         container = self._bottom_input_container
+        # 原布局和新布局都让同一组原生控件共用坐标系。移交期间不能向已经脱离的祖先 mapTo。
+        parent = container.parentWidget()
+        if parent is None or parent.window() is not self.window():
+            return
+        send_btn = getattr(getattr(self, "input_area", None), "send_btn", None)
+        if self._bottom_toolbar_strip.parentWidget() is not parent:
+            previous = self._bottom_toolbar_strip.parentWidget()
+            for item in (self._bottom_toolbar_strip, send_btn, getattr(self, "_input_glow_underlay", None)):
+                if item is not None and item.parentWidget() is previous:
+                    hidden = item.isHidden()
+                    item.setParent(parent)
+                    item.setVisible(not hidden)
+                    item.raise_()
+        if not container.property("drifoxMovable"):
+            container.setProperty("drifoxMovable", True)
         slot = container.geometry().marginsRemoved(container.layout().contentsMargins())
         toolbar_h = self._bottom_toolbar_strip.height()
         toolbar_x = slot.x()
         toolbar_y = max(0, slot.bottom() + 1 - toolbar_h)
         toolbar_w = max(0, slot.width())
         self._bottom_toolbar_strip.setGeometry(toolbar_x, toolbar_y, toolbar_w, toolbar_h)
-        # 发送按钮挂主窗口（跨条带与输入区两段、避免被 strip 矩形裁剪），
-        # 几何变化时以主窗口坐标系同步：右距条带右缘 10px、底部距条带底边界 6px
-        send_btn = getattr(getattr(self, "input_area", None), "send_btn", None) if hasattr(self, "input_area") else None
-        if send_btn is not None and send_btn.parent() is self:
+        # 发送按钮横跨条带和输入区。按共同父控件坐标同步，避免被条带裁剪。
+        if send_btn is not None and send_btn.parentWidget() is parent:
             send_btn.move(toolbar_x + toolbar_w - 10 - send_btn.width(), toolbar_y + toolbar_h - 6 - send_btn.height())
         # 工具栏位置 / 大小变了 → 胶囊光晕底层也需要同步
         self._position_input_glow_underlay()
@@ -3858,9 +3871,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if wrapper.width() <= 0 or toolbar.width() <= 0:
             return
 
-        # 取两者在主窗口坐标系中的几何（wrapper 在 layout 里 → 用 mapTo）
+        # Qt5 的 mapTo 要求目标仍是祖先，否则会在 C++ 内崩溃，Python 异常无法拦截。
+        parent = toolbar.parentWidget()
+        if parent is None or not parent.isAncestorOf(wrapper) or self._input_glow_underlay.parentWidget() is not parent:
+            return
         try:
-            wrapper_top_left = wrapper.mapTo(self, wrapper.rect().topLeft())
+            wrapper_top_left = wrapper.mapTo(parent, wrapper.rect().topLeft())
         except Exception:
             return
         wrapper_top = wrapper_top_left.y()

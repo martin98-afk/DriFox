@@ -221,6 +221,10 @@ def _batch_steps(reg, plugins, *, standalone=False, remove=(), owner=None, curre
             previous = {name: scope for name, scope in reg._service_scopes.items() if name in changing}
         for plugin in plugins:
             worker = getattr(previous.get(plugin.name), "worker", None)
+            if worker is not None and getattr(worker, "sandbox", ""):
+                spec = plugin.manifest.get("service_process")
+                if not isinstance(spec, dict) or spec.get("sandbox") != worker.sandbox:
+                    raise PermissionError("不能在线取消服务资源限制")
             if worker is not None and "service_process" not in plugin.manifest:
                 raise PermissionError("不能在线将独立服务降为进程内插件")
             if (

@@ -249,12 +249,14 @@ def drive(app, root):
             yield from wait(lambda: chat._current_session_id == by["build"], "离队后回看交付", 7)
             yield 800
             active = chat.session_manager.get_current_session()
+            ordinary = button("team-collaboration")
             result["former_member_open"] = (
                 not members()
                 and not chat._team_run_id
                 and active.session_id == by["build"]
                 and bool(chat._last_non_hook_assistant_text(active))
-                and button("team-collaboration").text() == "团队"
+                and ordinary is not None
+                and ordinary.text() == "团队"
             )
             snap("former")
     # 成员跳转和离开阶段可能抛异常。只在整条路径正常结束后提交结果。

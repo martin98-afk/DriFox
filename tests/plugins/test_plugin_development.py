@@ -218,3 +218,57 @@ def test_real_gateway_waits_for_required_dependencies_and_accepts_explicit_doubl
     with PluginTestRuntime(path, values=dict.fromkeys(required, lambda: None)) as runtime:
         assert runtime.bindings[0]["status"] == "active"
         assert runtime.services == runtime.reload() == ["service.frontend-gateway:serve"]
+
+
+def test_process_template_checks_real_child_and_rejects_bad_options(tmp_path):
+    path = tmp_path / "cold"
+    cid = cli(tmp_path, "init", path, "--template", "process")["service"]
+    cli(tmp_path, "check", path, "--strict")
+    result = cli(tmp_path, "test", path)
+    assert result["services"] == [cid]
+    assert result["process"]["generation"] == 2 and result["process"]["starts"] == 1
+    entry = path / "services/__init__.py"
+    write(entry, entry.read_text() + '\ndef __drifox_health__(): raise ValueError("private-payload")\n')
+    error = cli(tmp_path, "test", path, code=1)
+    assert error["stage"] == "load" and "private-payload" not in str(error)
+    manifest = path / ".drifox-plugin/plugin.json"
+    data = json.loads(manifest.read_bytes())
+    data["service_process"]["lazy"] = 1
+    write(manifest, json.dumps(data))
+    assert "lazy" in str(cli(tmp_path, "check", path, "--strict", code=1)["errors"])
+
+
+def test_preview_is_offscreen_and_does_not_install(tmp_path):
+    path = tmp_path / "demo-card"
+    cli(tmp_path, "init", path, "--template", "native")
+    cli(tmp_path, "check", path, "--strict")
+    cli(tmp_path, "preview", path, "--out", path / "images", code=1)
+    report = cli(tmp_path, "preview", path, "--out", tmp_path / "images")
+    images = [Path(filename) for filename in report["screenshots"]]
+    assert {img.name for img in images} == {"narrow.png", "wide.png"}
+    assert all(img.read_bytes().startswith(b"\x89PNG") for img in images)
+    assert not (tmp_path / "data/plugins/demo-card").exists()
+
+
+def test_explicit_sibling_smoke_reloads_provider_and_ignores_neighbors(tmp_path):
+    base = tmp_path / "base"
+    app = tmp_path / "client"
+    plugin(base, 'def apply(ctx): ctx.provide("ping", lambda: 5)', capabilities=["service.base:ping"])
+    plugin(
+        app,
+        'def apply(ctx): ctx.provide("run", lambda: ctx["base:ping"]())',
+        capabilities=["service.base:ping", "service.client:run"],
+        dependencies={"plugins": {"base": "*"}},
+    )
+    plugin(tmp_path / "sibling", "raise AssertionError()")
+    cli(tmp_path, "test", app, code=1)
+    report = cli(tmp_path, "test", app, "--with-plugin", base)
+    assert report["dependencies"] == ["base"] and report["services"] == ["service.client:run"]
+    with PluginTestRuntime(app, dependencies=[base]) as runtime:
+        run = runtime["client:run"]
+        assert run() == 5
+        write(base / "services/__init__.py", 'def apply(ctx): ctx.provide("ping", lambda: 10)')
+        runtime.reload_dependencies()
+        assert runtime["client:run"]() == 10
+    with pytest.raises(ValueError):
+        PluginTestRuntime(app, dependencies=[tmp_path])

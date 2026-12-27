@@ -3,6 +3,7 @@
 import json
 import tempfile
 import time
+from pathlib import Path
 
 from drifox_zero.sdk import use
 
@@ -13,10 +14,20 @@ def summarize(manifest):
     review = permissions.review_manifest_permissions(manifest, raw_manifest=True)
     scope = permissions.footprint(manifest)
     review["isolation"] = scope["isolation"]
+    if scope["isolation"]:
+        labels = {
+            "service_process": "独立服务进程",
+            "scoped": "受限计算（实验）",
+            "ui_process": "独立界面进程",
+            "ui_worker": "界面后台进程",
+        }
+        review["summary"].append("运行方式 · " + "、".join(labels[key] for key in scope["isolation"]))
     review["tokens"] = scope["capabilities"]
-    review["patterns"] = [
-        item for item in (manifest.get("capabilities") or []) if isinstance(item, str) and "*" in item
-    ] if isinstance(manifest.get("capabilities"), list) else []
+    review["patterns"] = (
+        [item for item in (manifest.get("capabilities") or []) if isinstance(item, str) and "*" in item]
+        if isinstance(manifest.get("capabilities"), list)
+        else []
+    )
     return review
 
 
@@ -24,7 +35,8 @@ def additions(previous, current):
     """兼容模式没有跨插件服务权限。未知声明和通配模式也不能借升级自动扩张。"""
     known = {item["id"] for item in previous["required"]}
     added = [
-        item["id"] for item in current["required"]
+        item["id"]
+        for item in current["required"]
         if item["id"] not in known and (not previous["compatibility_mode"] or item["group"] == "service")
     ]
     if current["compatibility_mode"] and not previous["compatibility_mode"]:
@@ -45,7 +57,9 @@ def verifier(name, approved):
             raise ValueError(f"{name} 的下载清单 plugin.json 缺失或名称不符")
         extra = additions(approved, summarize(manifest))
         if extra:
-            raise PermissionError(f"{name} 的下载清单超出已确认的能力范围，请在插件市场重新审查（{', '.join(extra[:5])}）")
+            raise PermissionError(
+                f"{name} 的下载清单超出已确认的能力范围，请在插件市场重新审查（{', '.join(extra[:5])}）"
+            )
 
     return verify
 
@@ -67,16 +81,21 @@ def record_grants(target, manifest):
     """在旧目录备份释放前提交，只记录实际安装的最小权限范围。"""
     record = record_path(target)
     receipt = {
-        "schema": 1, "name": target.name, "version": str(manifest.get("version", ""))[:100],
-        "updated": int(time.time()), "scope": permissions.footprint(manifest),
+        "schema": 1,
+        "name": target.name,
+        "version": str(manifest.get("version", ""))[:100],
+        "updated": int(time.time()),
+        "scope": permissions.footprint(manifest),
     }
     record.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=record.parent, delete=False) as stream:
-        from pathlib import Path
-
-        pending = Path(stream.name)
-        stream.write(json.dumps(receipt, ensure_ascii=False).encode())
+    data = json.dumps(receipt, ensure_ascii=False).encode()
+    if len(data) > 512 * 1024:
+        raise ValueError("权限记录过大")
+    stream = tempfile.NamedTemporaryFile(dir=record.parent, delete=False)
+    pending = Path(stream.name)
     try:
+        with stream:
+            stream.write(data)
         pending.replace(record)
     finally:
         pending.unlink(missing_ok=True)

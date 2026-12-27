@@ -315,6 +315,20 @@ def _refresh_modules(widget, affected, undo):
         widget.update()
 
 
+def suspend_customization(undo):
+    """在操作原布局前临时交还控件。提交或回滚后再按新树的目标应用用户布局。"""
+    from .ui_plugin_registry import UIPluginRegistry
+
+    registry = UIPluginRegistry._instance
+    if registry is not None:
+        extension = registry.get_ui_module("desktop_customization")
+        if extension is not None and callable(getattr(extension, "suspend", None)):
+            resume = extension.suspend()
+            if callable(resume):
+                undo.callback(resume)
+                undo.after_commit(resume)
+
+
 def refresh(changes, undo):
     """源码更新后按实际类型刷新所有存活实例。控件可实现 refresh_live 处理结构性变化。"""
     app = QApplication.instance()
@@ -324,6 +338,7 @@ def refresh(changes, undo):
         raise RuntimeError("界面更新必须在 Qt 主线程执行")
     from .widgets.live_component import instance_plan, migrate, seed_fields, validate_widget
 
+    suspend_customization(undo)
     affected = defaultdict(list)
     global_style = False
     for item in changes:
