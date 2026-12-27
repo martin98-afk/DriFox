@@ -202,7 +202,9 @@ def _text_edits(page, records: list[dict]) -> dict[int, dict] | None:
     return edits
 
 
-def _current_rev(page, projects: list[str], window_id: str, finder: bool, embedded: bool, motion: bool) -> int:
+def _current_rev(
+    page, projects: list[str], window_id: str, finder: bool, embedded: bool, motion: bool, structure_extra=None
+) -> int:
     """结构版本只在需要整表同步时改变。切换窗口和选中行共用轻量补丁。"""
     box = page.__dict__
     meta_key = (
@@ -214,6 +216,7 @@ def _current_rev(page, projects: list[str], window_id: str, finder: bool, embedd
         motion,
         box.get("_rows_version", 0),
         json.dumps(page._preferences, sort_keys=True, ensure_ascii=False, default=str),
+        structure_extra,
     )
     selection = (window_id, box.get("_selected_row", ""))
     rev = box.get("_ui_rev", 0)
@@ -958,6 +961,14 @@ class HistoryPage(WebUIPage):
         section_draft = {}
         if history and callable(history.get("section_draft")):
             section_draft = self._sync_section_draft(history["section_draft"](), rows)
+        # 归档页行来自归档目录现扫，不经 _history_rows 的 _mark_rows_changed：
+        # 恢复/删除后 rows_version 不动，必须把行签名计入 meta_key 抬升 rev，
+        # 否则宿主 refresh 与 rpc_data 回包的同 rev 快照都被前端 apply 丢弃。
+        archive_signature = (
+            tuple((row.get("id", ""), row.get("title", "")) for row in rows)
+            if self._tab == "archived"
+            else None
+        )
         return {
             "sectionDraft": section_draft,
             "pinnedDraft": draft,
@@ -971,7 +982,7 @@ class HistoryPage(WebUIPage):
             "finder": finder,
             "embedded": embedded,
             "motion": motion,
-            "rev": _current_rev(self, projects, window_id, finder, embedded, motion),
+            "rev": _current_rev(self, projects, window_id, finder, embedded, motion, archive_signature),
         }
 
     @staticmethod
@@ -1492,11 +1503,19 @@ class HistoryPage(WebUIPage):
 
     def rpc_restore(self, path: str = "") -> dict:
         api = _api("session.history.write")
-        return self._result(bool(api and api["restore"](path)))
+        ok = bool(api and api["restore"](path))
+        if ok:
+            _mark_rows_changed(self)
+            self.refresh()
+        return self._result(ok)
 
     def rpc_delete_archived(self, path: str = "") -> dict:
         api = _api("session.history.write")
-        return self._result(bool(api and api["delete_archived"](path)))
+        ok = bool(api and api["delete_archived"](path))
+        if ok:
+            _mark_rows_changed(self)
+            self.refresh()
+        return self._result(ok)
 
     def rpc_import_sessions(self) -> dict:
         api = _api("session.history.write")

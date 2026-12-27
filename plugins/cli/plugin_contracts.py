@@ -210,6 +210,7 @@ def check_plugin(directory: Path, index: dict) -> dict:
         warnings.append("建议显式列出 capabilities，未申请能力时填写 []")
     if any(not isinstance(item, str) or not item.strip() for item in caps):
         errors.append("capabilities 项必须为非空字符串")
+        caps = [item for item in caps if isinstance(item, str) and item.strip()]
     for bad in catalog.unknown_declared(caps):
         errors.append(f"未知能力 {bad}{suggest(bad, index)}")
     contracts = data.get("service_contracts", {})

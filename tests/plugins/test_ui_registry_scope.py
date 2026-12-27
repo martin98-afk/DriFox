@@ -25,6 +25,15 @@ def _card_info(plugin="plug-scope", card="card-scope"):
     return FloatingCardInfo(plugin_name=plugin, card_id=card, widget_class=object, container="left")
 
 
+def test_card_context_tracks_tab_sync_only_during_projection(reg):
+    info = _card_info()
+    reg.set_context_provider(lambda: {"tab_sync_in_progress": True}, scope="s")
+    assert reg._build_card_context(info, scope="s")["tab_sync_in_progress"] is False
+    with reg.tab_sync_guard():
+        assert reg._build_card_context(info, scope="s")["tab_sync_in_progress"] is True
+    assert reg._build_card_context(info, scope="s")["tab_sync_in_progress"] is False
+
+
 def test_set_context_provider_accepts_scope_alias(reg):
     reg.set_context_provider(lambda: {"project_name": "P", "session_id": "s-1"}, scope="sess-1")
 

@@ -4,6 +4,7 @@ import json
 
 from PyQt5 import sip
 from PyQt5.QtCore import QEvent, Qt
+from PyQt5.QtGui import QKeyEvent
 from PyQt5.QtWidgets import (
     QApplication,
     QComboBox,
@@ -219,8 +220,8 @@ class Editor(QDialog):
 
     def eventFilter(self, a0, a1):
         obj, event = a0, a1
-        if self.picking:
-            if event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
+        if self.picking and event is not None:
+            if isinstance(event, QKeyEvent) and event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
                 self.end_pick()
                 self.status.setText("已取消拾取")
                 return True

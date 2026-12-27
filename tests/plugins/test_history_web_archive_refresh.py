@@ -102,7 +102,10 @@ def _make_archive_env(web, monkeypatch):
     page._archived_rows = lambda: web.HistoryPage._archived_rows(page)
     page._archive_meta = lambda path: {}
     page._project_names = lambda: ["默认项目"]
+    page._sync_section_draft = lambda value, rows: {}
+    page._row_projects = {"默认项目"}
     page._result = lambda ok: {"ok": bool(ok)}
+    page.refresh = lambda: web.HistoryPage.refresh(page)
     page.emit = lambda event, payload=None: page.emitted.append((event, payload))
     return page
 
@@ -128,11 +131,13 @@ def test_restore_in_archived_tab_refreshes_list_and_history(monkeypatch):
     result = web.HistoryPage.rpc_restore(restore_api, path="/tmp/a1.json")
     assert result["ok"] is True
 
-    # Python 侧 _notify_history_data_changed → page.refresh() 应把新快照推出来
-    for event, payload in page.emitted:
-        if event == "data":
-            _apply(state, payload)
-    # JS act('restore') 随后 rpc('data') 再 apply
+    # Python 侧 rpc_restore / _notify_history_data_changed 应主动把新快照推出来
+    pushed = [payload for event, payload in page.emitted if event == "data"]
+    assert pushed, "rpc_restore 成功后未向页面推送 data 事件"
+    assert pushed[-1]["rev"] > state["rev"], "归档页行变化时 rev 未递增"
+    for payload in pushed:
+        _apply(state, payload)
+    # JS act('restore') 随后 rpc('data') 再 apply（大概率已被 bridge.discard('data') 去重）
     _apply(state, web.HistoryPage.rpc_data(page))
 
     assert [r["id"] for r in state["rows"]] == ["/tmp/a2.json"], (
@@ -156,7 +161,7 @@ def test_delete_in_archived_tab_refreshes_list(monkeypatch):
     # 但宿主 refresh 通知在真实 _on_archived_session_deleted 中同样会触发。
     result = web.HistoryPage.rpc_delete_archived(page, path="/tmp/a1.json")
     assert result["ok"] is True
-    web.HistoryPage.refresh(page)
+    page.refresh()
     for event, payload in page.emitted:
         if event == "data":
             _apply(state, payload)

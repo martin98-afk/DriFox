@@ -124,68 +124,86 @@ def drive(app, root):
     assert box.toPlainText() == "改造前已经存在的草稿" and backend is chat.backend
     # 保存的方案与当前编辑分离。整窗接管、重建、撤销时重复使用真正的输入框。
     from PyQt5 import sip
-    from PyQt5.QtCore import QEvent,Qt,QPointF
+    from PyQt5.QtCore import QEvent, Qt, QPointF
     from PyQt5.QtGui import QMouseEvent
     from PyQt5.QtWidgets import QPushButton
 
     class NativeControl(QPushButton):
-        def __init__(self,parent,options):
-            super().__init__("新组件",parent)
-            self.clicked.connect(lambda: self.setText("已命中"))
+        def __init__(self, parent, options):
+            super().__init__("新组件", parent)
+            getattr(self, "clicked").connect(lambda: self.setText("已命中"))
 
     reg.register_ui_module("studio.probe", lambda: NativeControl, plugin_name="studio-acceptance")
     source = chat._bottom_input_container
     parent = source.parentWidget()
     draft = box.toPlainText()
-    steps=[
-        dict(op="add",target="desktop",kind="column",id="workspace",place="cover",style={"background":"#071326"}),
-        dict(op="add",target="workspace",kind="studio.probe",id="canvas",stretch=1),
-        dict(op="move",id="#bottomContainer",target="workspace"),
+    steps = [
+        dict(op="add", target="desktop", kind="column", id="workspace", place="cover", style={"background": "#071326"}),
+        dict(op="add", target="workspace", kind="studio.probe", id="canvas", stretch=1),
+        dict(op="move", id="#bottomContainer", target="workspace"),
     ]
-    takeover=yield from invoke_tool(chat,"qt_design",dict(action="apply",revision=scene.revision,steps=steps))
-    assert takeover.success,takeover.error
+    takeover = yield from invoke_tool(chat, "qt_design", dict(action="apply", revision=scene.revision, steps=steps))
+    assert takeover.success, takeover.error
     yield 150
-    canvas=scene.owned["canvas"]
-    work=scene.owned["workspace"]
-    assert work.size()==tm.size() and work.isAncestorOf(box) and source.parentWidget() is work
+    canvas = scene.owned["canvas"]
+    work = scene.owned["workspace"]
+    assert work.size() == tm.size() and work.isAncestorOf(box) and source.parentWidget() is work
     assert chat._bottom_toolbar_strip.parentWidget() is work and box.send_btn.parentWidget() is work
-    assert tm.childAt(canvas.mapTo(tm,canvas.rect().center())) is canvas
-    left,none=Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton
-    def mouse(event,point,button,buttons):
-        app.sendEvent(canvas,QMouseEvent(event,point,button,buttons,Qt.KeyboardModifier.NoModifier))
-    tm.grab().save(str(root/"stage-enter.png"))
-    mouse(QEvent.Type.MouseButtonPress, QPointF(canvas.rect().center()),left,left)
-    mouse(QEvent.Type.MouseMove, QPointF(canvas.width()*0.7,canvas.height()*0.56),none,left)
-    mouse(QEvent.Type.MouseButtonRelease, QPointF(canvas.width()*0.7,canvas.height()*0.56),left,none)
+    assert tm.childAt(canvas.mapTo(tm, canvas.rect().center())) is canvas
+    left, none = Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton
+
+    def mouse(event, point, button, buttons):
+        app.sendEvent(canvas, QMouseEvent(event, point, button, buttons, Qt.KeyboardModifier.NoModifier))
+
+    tm.grab().save(str(root / "stage-enter.png"))
+    mouse(QEvent.Type.MouseButtonPress, QPointF(canvas.rect().center()), left, left)
+    mouse(QEvent.Type.MouseMove, QPointF(canvas.width() * 0.7, canvas.height() * 0.56), none, left)
+    mouse(QEvent.Type.MouseButtonRelease, QPointF(canvas.width() * 0.7, canvas.height() * 0.56), left, none)
     yield 210
-    assert canvas.text()=="已命中"
-    tm.grab().save(str(root/"stage-flight.png"))
+    assert canvas.text() == "已命中"
+    tm.grab().save(str(root / "stage-flight.png"))
     assert box.toPlainText() == draft
     edit = box.textCursor()
     edit.beginEditBlock()
     edit.insertText(" · 变形中仍可编辑")
     edit.endEditBlock()
-    assert box is chat.input_area and box.toPlainText()!=draft
+    assert box is chat.input_area and box.toPlainText() != draft
     box.undo()
-    assert box.toPlainText()==draft
-    bad=yield from invoke_tool(chat,"qt_design",dict(action="apply",revision=scene.revision,steps=[
-        dict(op="add",kind="row",id="pending",target="workspace"),
-        dict(op="move",id="canvas",target="pending"),
-        *[dict(op="add",kind="label",id=f"p{i}",target="pending") for i in range(96)],
-        dict(op="add",kind="missing",id="fail",target="pending")
-    ]))
+    assert box.toPlainText() == draft
+    bad = yield from invoke_tool(
+        chat,
+        "qt_design",
+        dict(
+            action="apply",
+            revision=scene.revision,
+            steps=[
+                dict(op="add", kind="row", id="pending", target="workspace"),
+                dict(op="move", id="canvas", target="pending"),
+                *[dict(op="add", kind="label", id=f"p{i}", target="pending") for i in range(96)],
+                dict(op="add", kind="missing", id="fail", target="pending"),
+            ],
+        ),
+    )
     assert not bad.success and canvas.parentWidget() is work and canvas.isVisible()
-    assert "pending" not in scene.owned and len(scene.owned)==5
-    tm.resize(tm.width()+64,tm.height()+30)
+    assert "pending" not in scene.owned and len(scene.owned) == 5
+    tm.resize(tm.width() + 64, tm.height() + 30)
     yield 80
-    assert work.size()==tm.size() and work.isAncestorOf(box)
-    info = yield from invoke_tool(chat,"qt_preview",{"target":"frontend"})
+    assert work.size() == tm.size() and work.isAncestorOf(box)
+    info = yield from invoke_tool(chat, "qt_preview", {"target": "frontend"})
     assert info.success, info.error
-    rebuilt=yield from invoke_tool(chat,"qt_rebuild",dict(target="frontend",generation=info.data["revision"]["generation"],frontend_generation=info.data["frontend_generation"]))
-    assert rebuilt.success,rebuilt.error
+    rebuilt = yield from invoke_tool(
+        chat,
+        "qt_rebuild",
+        dict(
+            target="frontend",
+            generation=info.data["revision"]["generation"],
+            frontend_generation=info.data["frontend_generation"],
+        ),
+    )
+    assert rebuilt.success, rebuilt.error
     yield 150
     assert scene.owned["workspace"].isAncestorOf(box) and sip.isdeleted(work)
-    assert scene.owned["title"].isVisible() and box.toPlainText()==draft
+    assert scene.owned["title"].isVisible() and box.toPlainText() == draft
     assert tm._shell_content is not original
     scene.undo()
     assert source.parentWidget() is parent and source.isVisible() and source.isAncestorOf(box)
@@ -193,10 +211,15 @@ def drive(app, root):
     scene.undo()
     assert not scene.owned and scene.exit_key is None
     yield 200
-    assert tm.get_current_window() is chat and chat.backend is backend and box.toPlainText()==draft
+    assert tm.get_current_window() is chat and chat.backend is backend and box.toPlainText() == draft
     box.undo()
     assert not box.toPlainText()
     box.redo()
-    assert box.toPlainText()==draft
-    tm.grab().save(str(root/"stage-restored.png"))
-    write(root / "result.json",json.dumps(dict(pid=pid,same_process=pid==os.getpid(),native=True,rollback=99,rebuilt=True,design=redone.data)))
+    assert box.toPlainText() == draft
+    tm.grab().save(str(root / "stage-restored.png"))
+    write(
+        root / "result.json",
+        json.dumps(
+            dict(pid=pid, same_process=pid == os.getpid(), native=True, rollback=99, rebuilt=True, design=redone.data)
+        ),
+    )

@@ -78,7 +78,7 @@ class _Cover(QObject):
 
     def eventFilter(self, a0, a1):
         obj, event = a0, a1
-        if event.type() == QEvent.Type.Resize and _alive(self.layer):
+        if event is not None and event.type() == QEvent.Type.Resize and _alive(self.layer):
             self.fit(obj)
         return False
 
@@ -306,8 +306,11 @@ class Scene:
                 or not (
                     isinstance(w, (QLabel, QAbstractButton))
                     or w in self.owned.values()
-                    or (w.property("drifoxMovable") is True and target in self.owned.values()
-                        and step.get("place", "inside") == "inside")
+                    or (
+                        w.property("drifoxMovable") is True
+                        and target in self.owned.values()
+                        and step.get("place", "inside") == "inside"
+                    )
                 )
             ):
                 raise ValueError("请选择独立按钮、标签或把会话内的布局组件移入新容器，不能形成环")

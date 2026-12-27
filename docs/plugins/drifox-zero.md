@@ -128,7 +128,7 @@ python cli.py plugin unlink ~/work/echo-demo
 - `link` 按宿主的数据目录解析规则在用户插件目录创建符号链接。源码运行默认使用当前工作目录下的 `.drifox/plugins/`，设置 `DRIFOX_DATA_DIR` 后使用其下的 `plugins/`。链接可能触发运行中宿主的文件监听。与系统插件重名或目标被占用时会拒绝操作。Windows 需要有创建符号链接的权限。
 - `unlink` 传入原始源码目录，只移除指向该目录的链接，保留源码和配置。
 - `check` 读取清单，校验宿主与 API 版本、能力名、组件和 Python 源码。检查 UI 和服务入口时还会检查同步注册函数。静态检查不会导入待测插件，也不验证外部依赖、设备环境或真实运行授权。默认有错误时返回非零退出码，`--strict` 同时将警告视为失败。
-- `test` 会在新的注册表中实际执行指定普通服务插件，检查首次加载、再次发布、注入依赖、声明的服务和资源释放。只对可信源码执行，进程文件和网络权限与当前用户一致。不会扫描同级插件，不启动桌面，不自动提供真实的宿主能力。UI 插件仍须在对应的界面环境验证。
+- `test` 会在新的注册表中实际执行指定普通服务插件，检查首次加载、再次发布、注入依赖、声明的服务和资源释放。只对可信源码执行。独立服务会实际启动并检查换代。用 `--with-plugin DIR` 明确指定同级服务依赖，默认不扫描其他插件，也不自动提供真实的宿主能力。UI 插件可用 `preview` 离屏预览。参见[开发验证](managed-extensions.md#不安装插件也能验证)。
 
 ### 查能力和生成类型
 
@@ -169,7 +169,7 @@ assert not rt.services
 
 ### 社区插件与会话监听
 
-社区插件从 `drifox_zero.sdk` 导入公开类型。桌面表单可直接导入 `PluginConfigForm`。需要连接工具线程与 Qt 时，UI 通过 `registry.publish_service` 和自己的 UI 能力池发布具名方法。工具在清单中声明同名服务，通过 `caps_for` 取得操作，卸载后旧句柄失效。跨线程更新界面仍需由 Qt 排队。
+社区插件从 `drifox_zero.sdk` 导入公开类型。桌面表单可直接导入 `PluginConfigForm`。需要连接工具线程与 Qt 时，UI 通过 `registry.publish_service` 和自己的 UI 能力池发布具名方法。工具在清单中声明同名服务，通过 `caps_for` 取得操作，卸载后旧句柄失效。跨线程更新界面仍需由 Qt 排队。浮动卡片可在隐藏时重新取上下文，通过 `tab_sync_in_progress` 区分切换标签页带来的临时隐藏和主动关闭。
 
 会话引擎从注册工具的来源确定插件名，通过扩展宿主的 `session_listener_grants` 查询当前有效的 `session.read`、`session.send` 和 `session.interrupt`。缺少读取授权时忽略监听器。公开 SDK 的 `declared_for` 仍只允许插件查看自己的声明。
 

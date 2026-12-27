@@ -262,7 +262,7 @@ def test_explicit_sibling_smoke_reloads_provider_and_ignores_neighbors(tmp_path)
     )
     plugin(tmp_path / "sibling", "raise AssertionError()")
     cli(tmp_path, "test", app, code=1)
-    report = cli(tmp_path, "test", app, "--with-plugin", base)
+    report = cli(tmp_path, "test", app, "--strict", "--with-plugin", base)
     assert report["dependencies"] == ["base"] and report["services"] == ["service.client:run"]
     with PluginTestRuntime(app, dependencies=[base]) as runtime:
         run = runtime["client:run"]
@@ -272,3 +272,61 @@ def test_explicit_sibling_smoke_reloads_provider_and_ignores_neighbors(tmp_path)
         assert runtime["client:run"]() == 10
     with pytest.raises(ValueError):
         PluginTestRuntime(app, dependencies=[tmp_path])
+
+
+def test_invalid_dependency_is_rejected_before_any_import(tmp_path):
+    base = tmp_path / "base"
+    app = tmp_path / "consumer"
+    marker = tmp_path / "imported"
+    plugin(base, f"from pathlib import Path\nPath({str(marker)!r}).touch()\ndef apply(ctx): pass",
+           capabilities=["session.missing"])
+    plugin(app, "def apply(ctx): pass")
+    report = cli(tmp_path, "test", app, "--with-plugin", base, code=1)
+    assert report["name"] == base.name and not marker.exists()
+
+
+def test_generated_tool_activates_service_only_on_first_call(plugin_reload_host, tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+    from plugins.tool_runtime.loaders import plugin_tool_loader as tools
+    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+
+    pm, host = plugin_reload_host
+    root = pm._app_data_dir / "plugins"
+    host._agent_manager = None
+    service = root / "example-provider"
+    client = root / "example-reader"
+    cli(tmp_path, "init", client, "--template", "tool", "--service", "*", code=1)
+    assert not client.exists()
+    cid = cli(tmp_path, "init", service, "--template", "process")["service"]
+    name = cli(tmp_path, "init", client, "--template", "tool", "--service", cid)["tool"]
+    cli(tmp_path, "check", client, "--strict")
+    registry = CapabilityRegistry()
+    tool_registry = ToolRegistry()
+    watcher = tools.PluginToolWatcher(tool_registry, roots=[root])
+    monkeypatch.setattr(tools, "ensure_plugin_tool_watcher", lambda: watcher)
+    monkeypatch.setattr(CapabilityRegistry, "_instance", registry)
+    monkeypatch.setattr("plugins.extension_host.capabilities.resolve._resolve_host", lambda *args: None)
+    try:
+        assert host._do_single_reload(service.name, "services")["services"]
+        assert host._do_single_reload(client.name, "tools")["tools"]
+        worker = registry._service_scopes[service.name].worker
+        assert worker._settled.wait(5)
+        assert not worker.snapshot()["starts"]
+        action = tool_registry.get(name)
+        assert action.danger == "dangerous"
+        with ThreadPoolExecutor(1) as executor:
+            first = executor.submit(action.impl, {}).result(8)
+            assert first.success and json.loads(first.content) == "pong", first
+            entry = service / "services/__init__.py"
+            write(entry, entry.read_text().replace("pong", "updated"))
+            assert host._do_single_reload(service.name, "services")["services"]
+            assert worker._settled.wait(5)
+            latest = executor.submit(action.impl, {}).result(8)
+            assert latest.success and json.loads(latest.content) == "updated", latest
+            watcher.unload_plugin(client.name)
+            assert not executor.submit(action.impl, {}).result(8).success
+    finally:
+        watcher.unload_plugin(client.name)
+        registry.clear()

@@ -37,9 +37,10 @@ def add_commands(subparsers):
         child.add_argument("path", type=Path, help="插件源码目录")
         if action == "init":
             child.add_argument(
-                "--template", choices=("service", "process", "scoped", "native", "web", "web-list"), default="service"
+                "--template", choices=("service", "process", "scoped", "tool", "native", "web", "web-list"), default="service"
             )
             child.add_argument("--title", help="UI 标题")
+            child.add_argument("--service", help="tool 模板调用的无参异步服务，如 service.echo-demo:ping")
             child.add_argument(
                 "--position", default="right", choices=("left", "right", "bottom", "full", "completion", "window")
             )
@@ -55,7 +56,7 @@ def add_commands(subparsers):
                 metavar="DIR",
                 help="加入同级可信服务插件，按依赖顺序重复指定并验证上游热更新",
             )
-        if action == "check":
+        if action in ("check", "test"):
             child.add_argument("--strict", action="store_true", help="警告也返回非零退出码")
 
 
@@ -65,7 +66,51 @@ def _user_root():
     return (base_paths.get_app_data_dir() / "plugins").resolve()
 
 
-def _create(path, template="service"):
+def _tool_template(name, cid):
+    from drifox_zero.capabilities.catalog import service_owner
+
+    owner = service_owner(cid or "")
+    if not owner or owner == name:
+        raise ValueError("tool 模板需要指定其他插件的无参异步服务 --service service.<插件名>:<操作>")
+    tool = name.replace("-", "_").replace(".", "_")
+    manifest = {
+        "name": name, "api_version": 2, "version": "0.1.0", "type": "user",
+        "components": {"tools": True}, "capabilities": [cid],
+        "dependencies": {"plugins": {owner: "*"}},
+    }
+    source = f'''import asyncio
+import json
+
+from drifox_zero.sdk import ToolResult, pool_for
+
+
+def register(registry):
+    pool = pool_for()
+    service = "{cid}"
+
+    def invoke(tool_ctx):
+        # 工具在宿主的同步工具线程运行。每次通过当前能力池取句柄，不持有上代函数。
+        try:
+            value = asyncio.run(pool[service]())
+        except Exception as exc:
+            return ToolResult(False, error=f"独立服务调用失败（{{type(exc).__name__}}）")
+        return ToolResult(True, content=json.dumps(value, ensure_ascii=False))
+
+    description = "调用独立服务 " + service
+    registry.register(
+        "{tool}",
+        {{"type": "function", "function": {{
+            "name": "{tool}", "description": description,
+            "parameters": {{"type": "object", "properties": {{}}, "additionalProperties": False}},
+        }}}},
+        impl=invoke, danger="dangerous", cn_name="{name}", description=description,
+        metadata={{"legacy_services": ()}},
+    )
+'''
+    return manifest, {"tools/entry.py": source}, tool
+
+
+def _create(path, template="service", service=None):
     from drifox_zero.plugin_deps import PLUGIN_NAME_RE
 
     name = path.name
@@ -92,6 +137,9 @@ def _create(path, template="service"):
         if template == "scoped":
             process["sandbox"] = "scoped"
         manifest["service_process"] = process
+    if template == "tool":
+        manifest, files, tool = _tool_template(name, service)
+        cid = service
     path.mkdir(parents=True, exist_ok=False)
     # 仅在新目录中独占创建。清单最后落盘，避免监听器读到半成品。
     files[".drifox-plugin/plugin.json"] = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
@@ -100,7 +148,10 @@ def _create(path, template="service"):
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.open("xb") as stream:
             stream.write(content.encode("utf-8"))
-    return {"ok": True, "path": str(path), "service": cid}
+    result = {"ok": True, "path": str(path), "service": cid}
+    if template == "tool":
+        result["tool"] = tool
+    return result
 
 
 def _link(path: Path, *, remove: bool):
@@ -236,6 +287,8 @@ def _execute(args):
     if args.action in {"init", "link"} and path.is_relative_to((root() / "plugins").resolve()):
         raise ValueError("请在系统插件目录以外开发用户插件")
     if args.action == "init":
+        if args.service and args.template != "tool":
+            raise ValueError("--service 仅用于 tool 模板")
         if args.template in ("native", "web", "web-list"):
             _ui_command(
                 "scaffold_ui",
@@ -248,7 +301,7 @@ def _execute(args):
                 args.title or path.name,
             )
             return {"ok": True, "path": str(path), "card": path.name}
-        return _create(path, args.template)
+        return _create(path, args.template, args.service)
     if args.action == "preview":
         import tempfile
 
@@ -265,14 +318,17 @@ def _execute(args):
         return {"ok": True, "screenshots": list(map(str, images)), "entry": json.loads(receipt.read_bytes())}
     if args.action == "unlink":
         return _link(path, remove=True)
-    report = check_plugin(path, capability_index())
-    if not report["ok"] or args.action == "check":
+    index = capability_index()
+    dependencies = [item.expanduser().resolve() for item in getattr(args, "with_plugin", ())]
+    for directory in [path, *dependencies]:
+        report = check_plugin(directory, index)
         if getattr(args, "strict", False) and report["warnings"]:
             report["ok"] = False
-        return report
+        if not report["ok"] or args.action == "check":
+            return report
     if args.action == "link":
         return _link(path, remove=False)
-    return _smoke_test(path, args.with_plugin)
+    return _smoke_test(path, dependencies)
 
 
 def _display(action, report):
@@ -311,6 +367,10 @@ def _display(action, report):
             "linked": "已链接",
             "service": "服务",
             "bindings": "依赖",
+            "dependencies": "已试载的前置插件",
+            "process": "进程状态",
+            "screenshots": "预览截图",
+            "entry": "预览入口",
         }
         for key, value in report.items():
             if key == "ok" or value == []:
