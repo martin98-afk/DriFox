@@ -8,6 +8,18 @@
 
 能力池负责授权、审计和生命周期管理。进程内插件有 Python 代码执行权限，运行不可信代码需要独立的进程隔离。
 
+### 开发时查能力
+
+`drifox_zero.sdk.capability_help("session.command")` 和制作工具的 `describe` 从同一份公开清单查找操作。已取得能力池时还能看到当前插件的授权状态。
+
+```python
+matches = pool.search("当前桌面对话", limit=3)
+entry = pool.describe("session.command")
+sample = pool.example("session.command", "send")
+```
+
+查询不创建能力实例，不会授权或执行示例。搜索按当前入口筛选。可用性以具体池的 `status` 为准。动态服务没有公开文档时，`describe` 仍返回 ID 和状态，缺少示例时 `example` 返回空字符串。
+
 ## 1. 插件依赖的三条边界
 
 | 类型 | 走哪 | 例子 |

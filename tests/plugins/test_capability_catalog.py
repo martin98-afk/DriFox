@@ -8,7 +8,7 @@ import pytest
 def test_catalog_size_and_ids():
     from drifox_zero.capabilities import catalog
 
-    assert len(catalog.CATALOG) == 128
+    assert len(catalog.CATALOG) == 129
     assert catalog.CATALOG["ui.card.show"].surfaces == {"ui", "tool"}
     assert catalog.CATALOG["log.routes"].surfaces == {"tool"}
     for cid in (
@@ -19,6 +19,7 @@ def test_catalog_size_and_ids():
     assert catalog.CATALOG["team.member.open"].surfaces == {"ui"}
     assert catalog.CATALOG["team.member.open"].level.value == "medium"
     assert catalog.CATALOG["ui.session_preview"].surfaces == {"ui"}
+    assert catalog.CATALOG["session.active"].surfaces == {"ui"}
     assert catalog.CATALOG["session.library"].surfaces == {"ui"}
     # 插件自检是精确声明的服务，不能通过宿主能力通配符取得。
     assert "service.extension_host:inspect" not in catalog.expand(["*"])
@@ -62,6 +63,7 @@ def test_high_level_set_is_stable():
         "engine.session",
         "engine.session.resume",
         "session.background",
+        "session.active",
         "session.command",
         "session.state",
         "session.events",

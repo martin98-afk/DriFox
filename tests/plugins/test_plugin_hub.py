@@ -280,45 +280,63 @@ def test_sidebar_bound_entry_menu_moves_its_card_without_invoking_click(hub, qtb
     click.assert_not_called()
 
 
-def test_hub_tiles_tint_by_entry_kind_not_plugin(hub, qtbot):
+def test_hub_tiles_tint_by_place_label(hub, qtbot):
+    """副标题与颜色严格一一对应：副标题文本相同颜色必相同，9 类位置文本互相区分。"""
     js = hub.js
     original = js("entries.map(e => ({...e}))")
-    js("""
-        entries = [
-            {id:'card:alpha', key:'alpha', kind:'card', container:'left', plugin:'alpha-a', title:'甲卡片', launcher:false, icon:'', pinned:false},
-            {id:'card:beta', key:'beta', kind:'card', container:'bottom', plugin:'alpha-b', title:'乙卡片', launcher:false, icon:'', pinned:false},
-            {id:'window:one', key:'one', kind:'window', container:'left', plugin:'win-p', title:'一窗口', launcher:false, icon:'', pinned:false},
-            {id:'window:two', key:'two', kind:'window', container:'right', plugin:'win-q', title:'二窗口', launcher:false, icon:'', pinned:false},
-            {id:'sidebar:s', key:'s', kind:'sidebar', container:'', plugin:'side-p', title:'侧回调', launcher:false, icon:'', pinned:false},
-            {id:'sidebar:l', key:'l', kind:'sidebar', container:'left', plugin:'launch-p', title:'启动器', launcher:true, icon:'', pinned:false},
-        ];
-        render();
-    """)
-    qtbot.waitUntil(lambda: js("document.querySelectorAll('.hub-card:not(.hub-create)').length") == 6)
+    specs = [
+        ("card", "left", False, "甲左侧", "k1", "p-card"),
+        ("window", "left", False, "乙左侧", "k2", "p-win"),
+        ("sidebar", "left", False, "戌左侧", "k13", "p-side-docked"),
+        ("card", "right", False, "丙右侧", "k3", "p3"),
+        ("sidebar", "right", False, "丁右侧", "k4", "p4"),
+        ("card", "top", False, "戊上方", "k5", "p5"),
+        ("window", "bottom", False, "己下方", "k6", "p6"),
+        ("card", "full", False, "庚聊天区", "k7", "p7"),
+        ("sidebar", "completion", False, "辛输入框上方", "k8", "p8"),
+        ("window", "", False, "壬独立窗口", "k9", "p9"),
+        ("sidebar", "", False, "癸点击执行", "k10", "p10"),
+        ("card", "left", True, "子新标签页", "k11", "p11"),
+        ("window", "left", True, "丑新标签页", "k12", "p12"),
+    ]
+    payload = [
+        {"id": f"{k}:{key}", "key": key, "kind": k, "container": cont, "launcher": launcher,
+         "plugin": plugin, "title": title, "badge": "", "icon": "", "pinned": False}
+        for k, cont, launcher, title, key, plugin in specs
+    ]
+    js("entries = " + json.dumps(payload) + "; render();")
+    qtbot.waitUntil(lambda: js("document.querySelectorAll('.hub-card:not(.hub-create)').length") == len(specs))
     try:
         rows = js("""Array.from(document.querySelectorAll('.hub-card:not(.hub-create)'), card => {
-            const pane = card.querySelector('.hub-pane');
+            const place = card.querySelector('.hub-place')?.textContent || '';
             const icon = card.querySelector('.hub-icon');
+            const sub = card.querySelector('.hub-place');
             return {
                 title: card.querySelector('.hub-title').textContent,
-                hue: card.style.getPropertyValue('--hue'),
-                paneBg: getComputedStyle(pane).getPropertyValue('background-color') || getComputedStyle(pane).backgroundColor,
-                iconBorder: getComputedStyle(icon).getPropertyValue('border-top-color'),
+                place,
+                tint: card.style.getPropertyValue('--tint'),
+                iconBorderColor: getComputedStyle(icon).borderTopColor,
+                placeColor: sub ? getComputedStyle(sub).color : '',
             };
         })""")
         by_title = {row["title"]: row for row in rows}
+        assert sorted(r["place"] for r in rows) == sorted([
+            "左侧", "左侧", "左侧", "右侧", "右侧", "上方", "下方", "聊天区",
+            "输入框上方", "独立窗口", "点击执行", "新标签页", "新标签页",
+        ])
 
-        # 同种类即使来源插件、key、停靠位置都不同，色相与绘制颜色完全一致。
-        assert by_title["甲卡片"]["hue"] == by_title["乙卡片"]["hue"]
-        assert by_title["甲卡片"]["paneBg"] == by_title["乙卡片"]["paneBg"]
-        assert by_title["甲卡片"]["iconBorder"] == by_title["乙卡片"]["iconBorder"]
-        assert by_title["一窗口"]["hue"] == by_title["二窗口"]["hue"]
-        assert by_title["一窗口"]["paneBg"] == by_title["二窗口"]["paneBg"]
+        # 副标题同为“左侧”/“右侧”/“新标签页”，即便 kind、container(对 launcher 而言)、plugin 都不同，颜色也完全一致。
+        for group in (("甲左侧", "乙左侧", "戌左侧"), ("丙右侧", "丁右侧"), ("子新标签页", "丑新标签页")):
+            for m in group[1:]:
+                for field in ("tint", "iconBorderColor", "placeColor"):
+                    assert by_title[group[0]][field] == by_title[m][field], (group, field)
 
-        # 四个种类互相区分：卡片、窗口、侧栏、新标签启动器。
-        assert [by_title[t]["hue"] for t in ("甲卡片", "一窗口", "侧回调", "启动器")] == ["32", "217", "158", "268"]
-        assert len({by_title["甲卡片"]["iconBorder"], by_title["一窗口"]["iconBorder"],
-                    by_title["侧回调"]["iconBorder"], by_title["启动器"]["iconBorder"]}) == 4
+        # 副标题不同的 9 个类别，底色标量（--tint）、图标边框颜色、副标题文字颜色 9 款各不相同。
+        unique_places = set(expected for r in rows for expected in (r["place"],))
+        assert len(unique_places) == 9
+        assert len({r["tint"] for r in rows}) == 9
+        assert len({r["iconBorderColor"] for r in rows}) == 9
+        assert len({r["placeColor"] for r in rows}) == 9
     finally:
         js("entries = " + json.dumps(original) + "; render();")
 

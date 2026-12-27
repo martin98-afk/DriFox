@@ -226,6 +226,14 @@ class Client:
         backend = self.backend
         if name in _READS:
             return _READS[name](backend, *args, **kwargs)
+        if name == "active_view":
+            from ..capabilities.session import frontend_view
+
+            sid, = args
+            session = backend.session_manager.get_current_session()
+            if session is None or not sid or sid != session.session_id or sid != backend._ui_session_id:
+                raise PermissionError("会话已切换")
+            return frontend_view(backend, session, {"agent": backend._ui_agent, "project": backend.current_project})
         if name == "selected":
             return backend._ui_session_id
         if name == "sessions":

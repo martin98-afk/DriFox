@@ -521,6 +521,24 @@ class CapabilityPool(Mapping):
                         raise CapabilityDenied(self._plugin, cap_id, self._declared, reason="replaced")
         return values
 
+    def describe(self, cap_id: str) -> dict:
+        """只读取契约与本池授权状态。兼容没有声明文档的动态服务。"""
+        from .metadata import describe
+
+        return {**describe(cap_id), "id": cap_id, "status": self.status(cap_id)}
+
+    def search(self, query: str, *, limit: int = 12) -> list[dict]:
+        from .metadata import search
+
+        return [{**item, "status": self.status(item["id"])}
+                for item in search(query, surface=self._surface, limit=limit)]
+
+    def example(self, cap_id: str, operation: str = "") -> str:
+        contract = self.describe(cap_id).get("contract", {})
+        if operation:
+            return contract.get("examples", {}).get(operation, "")
+        return contract.get("example", "")
+
     def names(self) -> List[str]:
         """已放行的能力 ID（审核用）。"""
         return sorted(self._allowed())

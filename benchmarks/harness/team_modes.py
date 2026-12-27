@@ -299,6 +299,7 @@ def run(mode, case, out, headers, *, timeout=180, cap=45, follow_up=False, chall
         for folder in ("events", "requests", "data/workspaces/默认项目"):
             (root / folder).mkdir(parents=True)
         work = root / "data/workspaces/默认项目"
+        deliveries = getattr(item, "deliveries", {})
         for name, value in item.files.items():
             write(work / name, value)
         shutil.copy2(HERE / "mode_desktop.py", root / "tools/verify_zero_scenario.py")
@@ -316,6 +317,7 @@ def run(mode, case, out, headers, *, timeout=180, cap=45, follow_up=False, chall
                 timeout=timeout,
                 follow_up=follow_up,
                 inputs=list(item.files),
+                deliveries=deliveries,
                 artifact=item.artifact,
                 challenge=challenge is not None,
             ),
@@ -356,7 +358,16 @@ def run(mode, case, out, headers, *, timeout=180, cap=45, follow_up=False, chall
                         json.loads(p.read_bytes()) for p in sorted((root / "attempts").glob("*.json"))
                     ]
                 artifact = work / item.artifact
-                evidence["output"] = artifact.read_text() if item.artifact and artifact.is_file() else ""
+                if deliveries:
+                    evidence["output"] = json.dumps(
+                        {
+                            name: (work / name).read_text(encoding="utf-8") if (work / name).is_file() else ""
+                            for name in deliveries
+                        },
+                        ensure_ascii=False,
+                    )
+                else:
+                    evidence["output"] = artifact.read_text() if item.artifact and artifact.is_file() else ""
                 evidence["inputs_preserved"] = all(
                     (work / f).is_file() and (work / f).read_text() == v for f, v in item.files.items()
                 )

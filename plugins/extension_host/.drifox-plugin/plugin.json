@@ -84,6 +84,7 @@
     "sdk": {
       "PluginConfigValues": "plugin_config.PluginConfigValues",
       "caps_for": "capabilities.caps_for",
+      "capability_help": "capabilities.capability_help",
       "contribution_registry": "contribution_registry.ContributionRegistry",
       "declared_for": "capabilities.declared_for",
       "html_escape": "public.html_escape",

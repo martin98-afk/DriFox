@@ -138,6 +138,19 @@ def _pyqt_exception_hook(exc_type, exc_val, exc_tb):
     # 可能挂着 __traceback__，仍无则 dump 主线程当前栈定位案发调用链。
     tb = exc_tb or getattr(exc_val, "__traceback__", None)
     if tb is not None:
+        # 只将出错的视图交给布局管理器。原异常记录不依赖恢复是否成功。
+        try:
+            from .ui_plugin_registry import UIPluginRegistry
+
+            registry = UIPluginRegistry._instance
+            fault = getattr(registry.get_ui_module("desktop_customization"), "fault", None) if registry else None
+            if callable(fault):
+                node = tb
+                while node.tb_next:
+                    node = node.tb_next
+                fault(node.tb_frame.f_locals.get("self"), exc_type.__name__)
+        except Exception:
+            _hook_logger.exception("撤回异常视图失败")
         _hook_logger.error("".join(_exc_tb.format_exception(exc_type, exc_val, tb)))
         return
     try:

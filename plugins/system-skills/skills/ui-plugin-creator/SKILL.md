@@ -118,4 +118,4 @@ allowed-tools: plugin_workspace, tool_search, tool_execute, Read, Write, Edit, q
 
 ## 5. 验证与闭环
 
-灵感位按本次提交的 result.json 判断真实启动结果，失败只修该工作副本并重新提交。其他草稿通过 plugin_workspace 的 check 检查。明确告诉用户哪个动作可以验证本轮变化，检查通过不能代替实际操作。用户确认后才可以安装。普通制作不要运行技能自检、外部预览、源码测试或同步脚本。
+灵感位按本次提交的 result.json 判断真实启动结果，失败只修该工作副本并重新提交。独立聊天前端使用 plugin_workspace 的 describe 查询契约。获准试运行后用 trial 和 ui=frontend 在临时桌面验证，查看错误、截图和尺寸，修复后再运行，以最后一次修改后的结果为准。回环通过只说明本地链路已验证。其他草稿通过 plugin_workspace 的 check 检查。明确告诉用户哪个动作可以验证本轮变化，检查通过不能代替实际操作。用户确认后才可以安装。普通制作不要运行技能自检、外部预览、源码测试或同步脚本。

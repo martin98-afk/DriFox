@@ -856,7 +856,9 @@ def test_team_tool_batch_numbers_follow_call_order(tmp_path, monkeypatch):
     reg = ToolRegistry()
     from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
 
-    api.register(_PluginRegistryProxy(reg, "system-team"))
+    with monkeypatch.context() as config:
+        config.setattr("drifox_zero.sdk.caps_for", lambda name, **kwargs: {"enabled": True}.get)
+        api.register(_PluginRegistryProxy(reg, "system-team"))
     assert reg.has("team_task")
     monkeypatch.setattr(ToolRegistry, "get_instance", classmethod(lambda cls: reg))
     # 临时表只需要显式注册的团队工具，避免在这张表上预热后让真实注册表误以为已加载。

@@ -15,6 +15,16 @@
     "ui": true,
     "tools": true
   },
+  "service_contracts": {
+    "service.desktop-studio:layout": {
+      "summary": "整窗接管、布置和撤回原生界面",
+      "version": 1,
+      "surfaces": ["ui"],
+      "signature": "(method, *args, **kwargs)",
+      "returns": "mount 返回撤回函数，targets 返回布局目标，health 返回 mounted 和 last_failure",
+      "example": "undo = pool['service.desktop-studio:layout']('mount', steps, widgets={'deck': factory})"
+    }
+  },
   "capabilities": [
     "window.host",
     "window.active",

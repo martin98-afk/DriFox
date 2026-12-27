@@ -71,6 +71,28 @@ def _choice(model):
     return model
 
 
+def frontend_view(backend, session, info):
+    """桌面当前会话和独立会话共享输出投影。借阅不创建运行时、不转移所有权。"""
+    from ..core.conversation.message_content import _is_hook_message
+    from ..core.conversation.subagent_quote import public_delivery
+
+    messages, mail = [], []
+    for msg in session.messages:
+        if not isinstance(msg, dict) or msg.get("role") == "system":
+            continue
+        if _is_hook_message(msg):
+            if delivery := public_delivery(msg):
+                mail.append({"before_index": len(messages), **delivery})
+            continue
+        messages.append({k: msg[k] for k in _MESSAGE_KEYS if k in msg})
+    return public_data({
+        **info, **backend.bind_service().frontend_snapshot(session.session_id),
+        "title": session.name,
+        "busy": backend.session_removal_busy(session.session_id),
+        "messages": messages,
+        "subagent_mail": mail,
+    })
+
 class Frontend:
     """一个插件作用域的已打开会话与近期请求回执，状态保存在原有会话存储。"""
 
@@ -232,26 +254,7 @@ class Frontend:
         if query != "snapshot":
             raise ValueError("未知会话查询")
         owned = self.session(session_id)
-        from ..core.conversation.message_content import _is_hook_message
-        from ..core.conversation.subagent_quote import public_delivery
-
-        session = owned.session
-        messages, mail = [], []
-        for msg in session.messages:
-            if not isinstance(msg, dict) or msg.get("role") == "system":
-                continue
-            if _is_hook_message(msg):
-                if delivery := public_delivery(msg):
-                    mail.append({"before_index": len(messages), **delivery})
-                continue
-            messages.append({k: msg[k] for k in _MESSAGE_KEYS if k in msg})
-        return public_data({
-            **owned.info(usage=True), **self.service.frontend_snapshot(session_id),
-            "title": session.name,
-            "busy": self.backend.session_removal_busy(session_id),
-            "messages": messages,
-            "subagent_mail": mail,
-        })
+        return frontend_view(self.backend, owned.session, owned.info(usage=True))
 
     def subscribe(self, ctx, sid, callback):
         self.session(sid)

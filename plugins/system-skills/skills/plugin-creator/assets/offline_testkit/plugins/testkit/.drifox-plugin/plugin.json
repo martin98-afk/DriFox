@@ -526,6 +526,39 @@
           "ui"
         ]
       },
+      "session.active": {
+        "contract": {
+          "actions": [
+            "open",
+            "state",
+            "events",
+            "draft",
+            "send",
+            "stop"
+          ],
+          "example": "pool['session.active']('open')",
+          "examples": {
+            "draft": "pool['session.active']('draft', session_id=sid, expected=old, text=new)",
+            "events": "pool['session.active']('events', session_id=sid, callback=refresh)",
+            "open": "pool['session.active']('open')",
+            "send": "pool['session.active']('send', session_id=sid, text=text)",
+            "state": "pool['session.active']('state', session_id=sid)",
+            "stop": "pool['session.active']('stop', session_id=sid, request_id=rid)"
+          },
+          "signature": "(action, *, session_id='', **params)",
+          "thread": "Qt 主线程",
+          "version": 1
+        },
+        "flags": [
+          "guard",
+          "factory"
+        ],
+        "level": "high",
+        "summary": "原位连接当前桌面对话，订阅运行中回复并交接文字草稿",
+        "surfaces": [
+          "ui"
+        ]
+      },
       "session.background": {
         "flags": [
           "guard",
@@ -550,7 +583,18 @@
             "close"
           ],
           "example": "pool[\"session.command\"](\"open\")",
+          "examples": {
+            "answer": "pool['session.command']('answer', session_id=sid, request_id=rid, call_id=call, answer=text)",
+            "clear": "pool['session.command']('clear', session_id=sid)",
+            "close": "pool['session.command']('close', session_id=sid)",
+            "configure": "pool['session.command']('configure', session_id=sid, agent=agent)",
+            "open": "pool['session.command']('open', title='新对话')",
+            "permission": "pool['session.command']('permission', session_id=sid, request_id=rid, call_id=call, decision='deny')",
+            "send": "pool['session.command']('send', session_id=sid, text='你好')",
+            "stop": "pool['session.command']('stop', session_id=sid, request_id=rid)"
+          },
           "signature": "(action, **params)",
+          "thread": "Qt 主线程",
           "version": 1
         },
         "flags": [
@@ -719,6 +763,13 @@
       "session.state": {
         "contract": {
           "example": "pool[\"session.state\"](query=\"protocol\")",
+          "examples": {
+            "options": "pool['session.state'](query='options', provider=provider)",
+            "protocol": "pool['session.state'](query='protocol')",
+            "sessions": "pool['session.state'](query='sessions')",
+            "snapshot": "pool['session.state'](sid)",
+            "status": "pool['session.state'](sid, query='status')"
+          },
           "queries": [
             "protocol",
             "options",
@@ -727,6 +778,7 @@
             "snapshot"
           ],
           "signature": "(session_id=\"\", *, query=\"snapshot\", provider=\"\")",
+          "thread": "Qt 主线程",
           "version": 1
         },
         "flags": [

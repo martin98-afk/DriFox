@@ -6,13 +6,33 @@
 
 在普通对话中说明希望替换整个窗口、保留哪些原生控件、如何进入和退出。比如「给我做一个独立的原生 Qt 用户插件，把整个窗口改成深海驾驶舱。下潜、上浮要改变深度。保留原输入区，提供退出按钮。只创建草稿。」
 
-随包工具 `plugin_workspace` 的 `guide` 和 `create` 都支持 `ui="desktop"`，省略 `components` 时自动选中 `ui`。制作工具在数据目录的 `plugin-drafts` 下创建清单和空 UI 目录。模型在草稿里实现原生界面和挂载逻辑。检查清单、导入和入口用 `check`。通过静态检查后仍需实际加载验证绘制、按钮、窗口缩放、原输入框和退出。制作工具不会自动运行或安装生成的代码。
+随包工具 `plugin_workspace` 的 `guide` 和 `create` 都支持 `ui="desktop"`，省略 `components` 时自动选中 `ui`。制作工具在数据目录的 `plugin-drafts` 下创建清单和空 UI 目录。模型在草稿里实现原生界面和挂载逻辑。检查清单、导入和入口用 `check`。通过静态检查后仍需实际加载验证绘制、按钮、窗口缩放、原输入框和退出。创建和静态检查都不运行草稿。下面的独立聊天前端可另外在临时桌面试运行。
 
 ### 自己设计整套聊天前端
 
 要自己设计输入框、消息气泡和会话列表时，可以直接说「做一个独立原生对话前端，自己创建所有控件，通过能力池收发真实消息，保留每个会话的草稿」。制作工具的 `guide` 和 `create` 使用 `ui="frontend"`。从空白 UI 目录起步，清单初始权限为空。用 `check` 检查草稿时也传入 `ui="frontend"`，这样会检查四个必要能力是否都已声明。参见[随包的独立前端指南](../../plugins/system-skills/skills/ui-plugin-creator/references/independent-frontend.md)。
 
 只用 `service.desktop-studio:layout` 挂载原生根视图。插件在其中创建全部新控件，原窗口和输入区保持原位。窗口缩放时，整窗覆盖层仍在原生标题栏上方。通过 `session.command` 新建、恢复、发送和停止，`session.state` 读取历史及当前快照，`session.events` 订阅变化。默认仅列出该插件的会话。已有普通聊天记录需要另行授权，详见[前端协议](frontend.md)。
+
+### 让模型自己试运行和修复
+
+1. 用 `plugin_workspace(action="describe", query="session.command")` 查阅真实契约，用 `guide` 和 `create` 创建 `ui="frontend"` 草稿。实现清单及 `ui/__init__.py`。可通过 SDK 注册开关，`MyView(parent, api)` 自行创建所有控件。
+
+   ```python
+   from drifox_zero.sdk import pool_for, register_chat_frontend
+
+   def register_ui(registry):
+       register_chat_frontend(registry, pool_for(surface="ui"), "my-deck", "deck", MyView)
+   ```
+
+2. 在根视图中用 `api.command`、`api.state` 和 `api.events` 操作会话，退出按钮连接 `api.exit`。只有用户明确要接续当前桌面对话，才声明 `session.active` 并传入 `attach=True`。插件注册时不挂载。输入 `/deck` 进入或退出。
+3. 对可信草稿调用 `plugin_workspace(action="trial", name="my-deck", ui="frontend", image=True)`。工具在临时数据目录启动离屏 DriFox，按开关命令挂载，点击发送，经真实会话链路取得本机回环回复，检查两种窗口尺寸下的气泡、会话新建与退出。没有模型凭据和个人会话的副本。进程和数据目录分开，但 Python 代码仍以本机用户身份运行。
+4. 可以传 `steps=[{"action":"click","target":"boost"}]`，按唯一 objectName 测试自定义按钮。工具返回控件、可见尺寸、动画采样、完成步骤和 PNG 位置。失败时查看异常和可用的现场图，修改后重跑。没有截图的启动失败优先排查清单与导入。
+5. 通过后在 `plugin-previews/<短名>/rev-*/` 保存本次源码、截图和报告。后来的失败不会覆盖已通过的版本。用 `plugin_workspace(action="restore", name="my-deck", ui="frontend")` 恢复最近通过的草稿，原稿另存。试运行和恢复都不会安装插件。正式发布前另做真实模型验收。
+
+通过 `register_chat_frontend` 挂载的视图可提供同步方法 `frontend_healthy(self)`。每 500 毫秒检查一次，返回值须为 `True`。控件提前销毁、检查失败或能定位到该视图的 Qt 回调抛错时，工坊撤回该层，显示原窗口。用布局服务的 `health` 查询现存层数和最近故障。主线程阻塞和进程崩溃无法依靠同一事件循环恢复。
+
+### 手工验收
 
 验证时在原窗口留一段未发送的草稿。用插件新建两个会话，分别发送不同内容，切回第一个追问，检查消息、流式正文、草稿和列表归属。退出视图要释放订阅和定时器。再次进入验证历史，确认原窗口的会话与草稿都未改变。关闭视图和卸载插件有不同的生命周期，卸载会释放该插件的后端运行环境。
 

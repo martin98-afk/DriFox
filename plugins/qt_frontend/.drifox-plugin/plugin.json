@@ -159,6 +159,7 @@
       "ui-preview": "preview"
     },
     "sdk": {
+      "register_chat_frontend": "frontend_binding.register_chat_frontend",
       "Action": "menus.Action",
       "Animations": "design_tokens.Animations",
       "AppIcon": "app_icons.AppIcon",
@@ -571,6 +572,27 @@
         "surfaces": [
           "ui"
         ]
+      },
+      "session.active": {
+        "contract": {
+          "version": 1,
+          "signature": "(action, *, session_id='', **params)",
+          "thread": "Qt 主线程",
+          "examples": {
+            "open": "pool['session.active']('open')",
+            "state": "pool['session.active']('state', session_id=sid)",
+            "events": "pool['session.active']('events', session_id=sid, callback=refresh)",
+            "draft": "pool['session.active']('draft', session_id=sid, expected=old, text=new)",
+            "send": "pool['session.active']('send', session_id=sid, text=text)",
+            "stop": "pool['session.active']('stop', session_id=sid, request_id=rid)"
+          },
+          "actions": ["open", "state", "events", "draft", "send", "stop"],
+          "example": "pool['session.active']('open')"
+        },
+        "level": "high",
+        "summary": "原位连接当前桌面对话，订阅运行中回复并交接文字草稿",
+        "surfaces": ["ui"],
+        "flags": ["guard", "factory"]
       },
       "window.active": {
         "level": "low",

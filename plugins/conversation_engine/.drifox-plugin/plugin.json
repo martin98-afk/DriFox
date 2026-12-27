@@ -385,6 +385,17 @@
         "contract": {
           "version": 1,
           "signature": "(action, **params)",
+          "thread": "Qt 主线程",
+          "examples": {
+            "open": "pool['session.command']('open', title='新对话')",
+            "send": "pool['session.command']('send', session_id=sid, text='你好')",
+            "stop": "pool['session.command']('stop', session_id=sid, request_id=rid)",
+            "answer": "pool['session.command']('answer', session_id=sid, request_id=rid, call_id=call, answer=text)",
+            "permission": "pool['session.command']('permission', session_id=sid, request_id=rid, call_id=call, decision='deny')",
+            "configure": "pool['session.command']('configure', session_id=sid, agent=agent)",
+            "close": "pool['session.command']('close', session_id=sid)",
+            "clear": "pool['session.command']('clear', session_id=sid)"
+          },
           "actions": [
             "open",
             "send",
@@ -411,6 +422,14 @@
         "contract": {
           "version": 1,
           "signature": "(session_id=\"\", *, query=\"snapshot\", provider=\"\")",
+          "thread": "Qt 主线程",
+          "examples": {
+            "options": "pool['session.state'](query='options', provider=provider)",
+            "sessions": "pool['session.state'](query='sessions')",
+            "snapshot": "pool['session.state'](sid)",
+            "status": "pool['session.state'](sid, query='status')",
+            "protocol": "pool['session.state'](query='protocol')"
+          },
           "queries": [
             "protocol",
             "options",

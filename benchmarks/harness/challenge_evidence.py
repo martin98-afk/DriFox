@@ -10,6 +10,7 @@ from functools import lru_cache
 from pathlib import Path
 from statistics import mean
 
+from benchmarks.harness.challenge_project import Project, timeline
 from benchmarks.harness.challenge_regression import inspect_tests
 from benchmarks.harness.challenge_stress import grade_stress
 from benchmarks.harness.mode_box import execute
@@ -44,6 +45,9 @@ def sanitized_trace(task, result, trace):
     for key in result["sub_finished"]:
         subs.setdefault(key, "子任务" + str(len(subs) + 1))
     files = {*task.files, task.artifact, "scratch.js", "checks.json", ""}
+    if isinstance(task, Project):
+        files.update(task.parts)
+        files.update(task.deliveries.values())
     events = []
     epoch = result["start"]
     for row in trace["events"]:
@@ -205,9 +209,23 @@ def summarize(path, seed, *, stress=True):
     record = _read(path / "score.json")
     task = _task(record["case"], seed)
     events, requests, work = sanitized_trace(task, record, _read(path / "trace.json"))
-    versions = _versions(task, seed, record, events)
-    score, missed = score_source(task.name, seed, record["output"])
-    if record["score"] != score:
+    if isinstance(task, Project):
+        outputs = json.loads(record["output"])
+        parts = {
+            f: _artifact(t, task.variant, {**record, "output": outputs[f]}, events, stress)
+            for f, t in task.parts.items()
+        }
+        versions = timeline(parts)
+        content = dict(
+            versions=versions,
+            parts=parts,
+            score=sum(u["score"] for u in parts.values()),
+            missed=[f"{task.parts[f].name}/{key}" for f, part in parts.items() for key in part["missed"]],
+        )
+    else:
+        content = _artifact(task, seed, record, events, stress)
+        versions = content["versions"]
+    if record["score"] != content["score"]:
         raise ValueError(f"{path.name} 隐藏分数复算不同")
     if len(requests) != record["requests"]:
         raise ValueError("计量不全")
@@ -249,8 +267,8 @@ def summarize(path, seed, *, stress=True):
         )
         if k in record
     }
-    data["missed"] = missed
-    data["versions"] = versions
+    data.update(content)
+    data["max_score"] = 96 if isinstance(task, Project) else 32
     log = path / "all.log"
     data["blocked"] = (
         re.findall(
@@ -267,9 +285,9 @@ def summarize(path, seed, *, stress=True):
         if all(data["usage"][k] is not None for k in ("prompt", "completion"))
         else None
     )
-    data["first_perfect"] = next((v["time"] for v in versions if v["score"] == 32), None)
+    data["first_perfect"] = next((v["time"] for v in versions if v["score"] == data["max_score"]), None)
     data["first_score"] = versions[0]["score"] if versions else 0
-    data["delivered"] = bool(score == 32 and data["format_ok"] and data["inputs_preserved"])
+    data["delivered"] = bool(data["score"] == data["max_score"] and data["format_ok"] and data["inputs_preserved"])
     data["complete"] = bool(
         data["delivered"]
         and data["stop"] == "idle"
@@ -277,6 +295,13 @@ def summarize(path, seed, *, stress=True):
         and data["transport_ok"]
         and not data["approvals"]
     )
+    return data
+
+
+def _artifact(task, seed, record, events, stress) -> dict:
+    versions = _versions(task, seed, record, events)
+    score, missed = score_source(task.name, seed, record["output"])
+    data: dict = dict(versions=versions, score=score, missed=missed)
     if stress and task.name in {"mail", "billing", "release"}:
         other = grade_stress(task.name, record["output"])
         data["stress_missed"] = [k for k, v in other.items() if not v]
@@ -291,9 +316,16 @@ def retain_public(row):
     versions = row["versions"]
     if not versions:
         return None
-    if versions[-1]["public_ok"] is False:
+    if versions[-1].get("public_ok") is False:
         return next((v for v in reversed(versions) if v["public_ok"] is True), versions[-1])
     return versions[-1]
+
+
+def retained_score(row):
+    if "parts" in row:
+        return sum(retained_score(part) for part in row["parts"].values())
+    retained = retain_public(row)
+    return retained["score"] if retained else 0
 
 
 def best_available(row):
@@ -339,25 +371,47 @@ def check_record(row, *, stress=True):
     require(transport == row["transport_ok"], "请求状态")
     require(all((c["end"] >= c["at"]) if c["end"] is not None else not transport for c in row["calls"]), "请求时间")
     codes = row["versions"]
-    for entry, link in zip(codes, _version_links(row["events"], task.artifact, codes), strict=True):
-        require(all(entry[k] == v for k, v in link.items()), "落盘回执")
-        require(entry["public_ok"] == _replay_examples(task.name, row["seed"], entry["code"]), "公开样例")
-        n, missing = score_source(task.name, row["seed"], entry["code"])
-        require(n == entry["score"] and missing == entry["missed"], "版本得分")
-    final_code = codes[-1]["code"] if codes else ""
-    n, missing = score_source(task.name, row["seed"], final_code)
-    require((n, missing) == (row["score"], row["missed"]), "最终分数")
+    maximum = 96 if isinstance(task, Project) else 32
+    require(row["max_score"] == maximum, "总分")
+    if isinstance(task, Project):
+        require(set(row["parts"]) == set(task.parts), "交付文件清单")
+        for file, part in task.parts.items():
+            _check_artifact(part, task.variant, row["parts"][file], row["events"], stress, require)
+        require(codes == timeline(row["parts"]), "多文件得分轨迹")
+        require(row["score"] == sum(p["score"] for p in row["parts"].values()), "汇总得分")
+        require(
+            row["missed"]
+            == [f"{task.parts[f].name}/{key}" for f, part in row["parts"].items() for key in part["missed"]],
+            "汇总失分",
+        )
+        require(row["format_ok"], "项目交付标记")
+    else:
+        _check_artifact(task, row["seed"], row, row["events"], stress, require)
+        final_code = codes[-1]["code"] if codes else ""
+        require(row["format_ok"] == (task.validate is None or task.validate(final_code)), "交付格式")
     require(row["first_score"] == (codes[0]["score"] if codes else 0), "第一版")
-    require(row["first_perfect"] == next((v["time"] for v in codes if v["score"] == 32), None), "首次全过")
-    require(row["format_ok"] == (task.validate is None or task.validate(final_code)), "交付格式")
-    if task.name == "regression":
-        require(row["portfolio"] == _portfolio(final_code), "测试集覆盖")
-
-    require(row["delivered"] == (n == 32 and row["format_ok"] and row["inputs_preserved"]), "交付是否合格")
+    require(row["first_perfect"] == next((v["time"] for v in codes if v["score"] == maximum), None), "首次全过")
+    require(
+        row["delivered"] == (row["score"] == maximum and row["format_ok"] and row["inputs_preserved"]), "交付是否合格"
+    )
     complete = (
         row["delivered"] and row["mode_ok"] and row["stop"] == "idle" and row["transport_ok"] and not row["approvals"]
     )
     require(row["complete"] == complete and row["passed"] == (complete and row["ui_ok"]), "整体验收")
+
+
+def _check_artifact(task, seed, row, events, stress, require):
+    codes = row["versions"]
+    for entry, link in zip(codes, _version_links(events, task.artifact, codes), strict=True):
+        require(all(entry[k] == v for k, v in link.items()), "落盘回执")
+        require(entry["public_ok"] == _replay_examples(task.name, seed, entry["code"]), "公开样例")
+        n, missing = score_source(task.name, seed, entry["code"])
+        require(n == entry["score"] and missing == entry["missed"], "版本得分")
+    final_code = codes[-1]["code"] if codes else ""
+    n, missing = score_source(task.name, seed, final_code)
+    require((n, missing) == (row["score"], row["missed"]), "最终分数")
+    if task.name == "regression":
+        require(row["portfolio"] == _portfolio(final_code), "测试集覆盖")
     if stress and task.name in {"mail", "billing", "release"}:
         require("stress" in row, "缺少扩展用例")
         results = grade_stress(task.name, final_code)
@@ -392,7 +446,7 @@ def describe(rows):
             "route": sum(r["mode_ok"] for r in items),
             "strict": sum(r["passed"] for r in items),
             "score": sum(r["score"] for r in items),
-            "quality": round(100 * mean(r["score"] for r in items) / 32, 3),
+            "quality": round(100 * mean(r["score"] / r.get("max_score", 32) for r in items), 3),
             "elapsed": mean_of(items, "elapsed"),
             "tokens": mean_of(items, "tokens"),
             "success_time": mean_of(ok, "elapsed"),
@@ -403,8 +457,10 @@ def describe(rows):
             "pair_file": mean_of(peers, "first_perfect"),
             "first_score": sum(r["first_score"] for r in items),
             "peak_score": sum(best_available(r) for r in items),
-            "retained_score": sum((retain_public(r) or {"score": 0})["score"] for r in items),
-            "lost_perfect": sum(best_available(r) == 32 and r["score"] < 32 for r in items),
+            "retained_score": sum(retained_score(r) for r in items),
+            "lost_perfect": sum(
+                best_available(r) == r.get("max_score", 32) and r["score"] < r.get("max_score", 32) for r in items
+            ),
             "improved": sum(r["first_score"] < r["score"] for r in items),
             "regressed": sum(r["first_score"] > r["score"] for r in items),
             "overwrites": sum(any(a["other_writer_no_read"] for a in r["versions"]) for r in items),
@@ -418,7 +474,7 @@ def main():
     source.add_argument("--check", type=Path, help="用 QuickJS 和 SQLite 重验可信归档中的交付文件")
     source.add_argument("--source", type=Path, help="challenge_run --matrix 创建的目录")
     parser.add_argument("--out", type=Path, help="输出不含上下文和密钥的 JSONL。对外分享前仍需审阅模型生成的代码")
-    parser.add_argument("--suite", choices=["all", "core", "regression"], default="all")
+    parser.add_argument("--suite", choices=["all", "core", "regression", "project"], default="all")
     parser.add_argument("--rounds", type=int, choices=[1, 2], default=2)
     args = parser.parse_args()
     expected = [(seed, name, mode) for seed, name, mode in series(args.rounds, args.suite)]

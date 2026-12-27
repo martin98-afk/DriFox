@@ -240,6 +240,7 @@ class SessionClient(QObject):
     get_current_session = partialmethod(_read, "get_current_session")
     get_primary_agents = partialmethod(_read, "get_primary_agents")
     get_agent = partialmethod(_read, "get_agent")
+    active_view = partialmethod(_read, "active_view")
     session_snapshot = partialmethod(_read, "session_snapshot")
     session_removal_busy = partialmethod(_read, "session_removal_busy")
     get_session_project = partialmethod(_read, "get_session_project")

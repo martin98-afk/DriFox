@@ -43,10 +43,11 @@ class Challenge:
     tests: dict[str, tuple]
     diagnose: Callable | None = None
     validate: Callable[[str], bool] | None = None
+    output_name: str = ""
 
     @property
     def artifact(self):
-        return "solution." + self.language
+        return self.output_name or "solution." + self.language
 
     @property
     def public(self):
@@ -145,6 +146,11 @@ class Challenge:
 
 
 def make(name, seed):
+    if name == "project":
+        from benchmarks.harness.challenge_project import Project
+
+        return Project(seed)
+
     if name == "regression":
         from benchmarks.harness.challenge_regression import regression
 
@@ -170,6 +176,13 @@ def schedule(rounds=2):
 
 def series(rounds=2, suite="all"):
     """原四题保持固定顺序，开放式回归测试题追加在后，结果可分开分析。"""
+    if suite == "project":
+        # 补充实验的 96 分与正式单题的 32 分分开。all 仍专指五题正式矩阵。
+        order = ("team", "threads", "single", "subagents")
+        for r in range(rounds):
+            for mode in order if not r % 2 else reversed(order):
+                yield r + 1, "project", mode
+        return
     if suite not in ("all", "core", "regression"):
         raise ValueError(suite)
     if suite in ("core", "all"):

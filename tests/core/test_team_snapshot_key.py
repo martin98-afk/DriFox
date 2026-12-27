@@ -13,8 +13,11 @@ import pytest
 
 
 @pytest.fixture()
-def registry_env(fresh_tm, isolated_tools):
+def registry_env(fresh_tm, isolated_tools, monkeypatch):
     import importlib.util
+    import drifox_zero.sdk as sdk
+
+    monkeypatch.setattr(sdk, "caps_for", lambda name, **kwargs: {"enabled": True}.get)
 
     reg = isolated_tools
 

@@ -289,10 +289,18 @@ def test_clarification_is_not_replayed(run, response):
         "工具调用能保证成功吗？",
         "write a poem",
         "解释调用原理",
+        "请把我第一次告诉你的星门坐标加 9，用一句话告诉我新坐标。用阿拉伯数字，不调用工具。",
+        "请不调用任何工具，直接回答。",
     ],
 )
 def test_non_action(text):
     assert not action_request(text)
+
+
+def test_negative_tool_clause_does_not_hide_an_action():
+    assert action_request("请调用工具获取库存")
+    assert action_request("请查询库存，不调用工具发送邮件")
+    assert action_request("不得不调用工具核对结果")
 
 
 def test_no_cross_turn_or_restricted_review(lab):

@@ -98,11 +98,11 @@ def drive(app, root):
     stop = "timeout"
     last = None
     first_file = None
-    output = root / "data/workspaces/默认项目" / spec["artifact"]
+    outputs = [root / "data/workspaces/默认项目" / name for name in (spec.get("deliveries") or [spec["artifact"]])]
     while monotonic() - t0 < spec["timeout"]:
         yield 110
         now = monotonic()
-        if first_file is None and output.is_file() and output.stat().st_size:
+        if first_file is None and any(path.is_file() and path.stat().st_size for path in outputs):
             first_file = round(now - t0, 2)
         if prompted or (root / "aborted").exists():
             stop = "permission" if prompted else (root / "aborted").read_text()

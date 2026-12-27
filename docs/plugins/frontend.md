@@ -2,6 +2,22 @@
 
 接入对话、工具调用和历史记录时，客户端只需要三个能力。`session.command` 执行命令，`session.state` 读取状态，`session.events` 订阅增量。后端保存模型配置、工具执行状态和原始会话。桌面客户端可以继续使用 Qt 的窗口、主题和布局，独立客户端可按自己的界面渲染这些数据。
 
+## 在 Qt 中接续当前对话
+
+独立前端默认使用自己的会话。要把正在生成的原会话呈现在另一套界面里，另外声明高权限的 `session.active`，仅限 Qt 主线程。可用[整窗插件入口](desktop-studio.md#让模型自己试运行和修复)自动路由。也可在已授权的 UI 回调中直接调用。
+
+```python
+active = pool["session.active"]
+snap = active("open")
+sid = snap["session_id"]
+unsubscribe = active("events", session_id=sid, callback=refresh)
+snap = active("state", session_id=sid)
+```
+
+- `open` 只读当前会话。事件仅携带 `session_id`、`type`、`seq`，收到后合并刷新快照。显示 `messages` 和 `stream.text`，不要重发原请求。
+- `draft` 用 `expected` 对照旧文字后写入 `text`，冲突时保留两个版本。原窗口管理附件，快照只提供附件数。普通文本 `send` 保留原输入框内容和附件，检查返回的 `accepted`。授权交互交给原窗口处理。
+- `stop` 需要会话 ID 和该轮的 `request_id`。过期请求会返回 `accepted=False`。退出时取消订阅即可，无需停止生成或关闭原会话。切换活动会话后不再接受旧 ID 的操作。
+
 ## 启动后端
 
 以下命令使用独立的虚拟环境，保留已有桌面环境。Windows 对应的解释器路径为 `.venv-server\Scripts\python.exe`。

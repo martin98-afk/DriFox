@@ -35,6 +35,7 @@ class Studio(QObject):
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self.start)
         self.layers: list[Scene] = []
+        self.last_fault = ""
         self.timer.start(250)
 
     def start(self):
@@ -47,7 +48,7 @@ class Studio(QObject):
                 self.timer.start(1200)
                 return
             # 用户插件可以比桌面更早加载。窗口就绪后再唤醒它们的 inject。
-            self.registry.publish_service(LAYOUT, self.pool, self, methods=("mount", "targets"))
+            self.registry.publish_service(LAYOUT, self.pool, self, methods=("mount", "targets", "health"))
         except Exception:
             logging.getLogger(__name__).exception("布局服务启动失败")
 
@@ -91,7 +92,37 @@ class Studio(QObject):
         self._check_thread()
         return Scene(self.ensure().desktop, self.current, self.registry).inspect(query, offset)
 
-    def mount(self, steps, *, widgets=None):
+    def health(self):
+        self._check_thread()
+        return {"mounted": len(self.layers), "last_failure": self.last_fault}
+
+    def _withdraw_fault(self, layer, reason):
+        if self.closed or layer not in self.layers or layer.on_exit is None:
+            return
+        self.last_fault = reason
+        logging.getLogger(__name__).error("自动撤回异常视图 %s", reason)
+        layer.on_exit()
+
+    def fault(self, widget, reason):
+        """Qt 回调异常只归因到出错控件所属的布局。移出当前绘制/信号调用栈后撤回。"""
+        if self.closed or QThread.currentThread() is not self.thread():
+            return
+        from PyQt5.QtWidgets import QWidget
+
+        if not isinstance(widget, QWidget) or sip.isdeleted(widget):
+            return
+        for layer in tuple(self.layers):
+            for key, root in layer.owned.items():
+                if not sip.isdeleted(root) and (widget is root or root.isAncestorOf(widget)):
+
+                    def withdraw():
+                        if layer.owned.get(key) is root:
+                            self._withdraw_fault(layer, reason)
+
+                    QTimer.singleShot(0, withdraw)
+                    return
+
+    def mount(self, steps, *, widgets=None, health=None):
         """每次注入独占一份可撤销布局，不写入用户手工保存的方案。"""
         self._check_thread()
         scene = self.ensure()
@@ -101,9 +132,27 @@ class Studio(QObject):
                 raise ValueError("请提供不与内置组件重名的控件工厂")
             layer.factories[key] = factory
 
+        if health is not None and not callable(health):
+            raise ValueError("health 需要无参数的同步检查函数")
+        timer = QTimer(self)
+        timer.setInterval(500)
+
+        def observe():
+            if self.closed or layer not in self.layers or not layer.batches:
+                return
+            try:
+                if any(sip.isdeleted(w) for w in layer.owned.values()):
+                    self._withdraw_fault(layer, "组件已提前销毁")
+                elif health is not None and health() is not True:
+                    self._withdraw_fault(layer, "健康检查未通过")
+            except Exception as exc:
+                self._withdraw_fault(layer, type(exc).__name__)
+
         def unmount():
             if layer in self.layers:
                 self._check_thread()
+                timer.stop()
+                timer.deleteLater()
                 self.layers.remove(layer)
                 layer.on_exit = None
                 layer.clear()
@@ -111,8 +160,15 @@ class Studio(QObject):
                 scene.revision += 1
 
         layer.on_exit = unmount
-        layer.apply(steps)
+        try:
+            layer.apply(steps)
+        except BaseException:
+            timer.deleteLater()
+            raise
         self.layers.append(layer)
+        if health is not None or layer.exit_key is not None:
+            timer.timeout.connect(observe)
+            timer.start()
         scene.revision += 1
         return unmount
 
@@ -194,7 +250,7 @@ def register_ui(registry):
         raise RuntimeError("界面工坊需要 Qt 主线程")
     pool = pool_for(surface="ui")
     _controller = Studio(registry, pool)
-    hook = SimpleNamespace(suspend=_controller.suspend)
+    hook = SimpleNamespace(suspend=_controller.suspend, fault=_controller.fault)
     registry.register_ui_module("desktop_customization", lambda: hook, plugin_name=NAME)
     registry.publish_service(SERVICE, pool, _controller, methods=("submit",))
 

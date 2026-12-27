@@ -54,7 +54,7 @@ def prepare(project, root):
     reader = root / "data/plugins/layout-reader"
     (reader / ".drifox-plugin").mkdir(parents=True)
     (reader / "ui").mkdir()
-    write(reader / ".drifox-plugin/plugin.json", json.dumps(dict(manifest, name="layout-reader", capabilities=[])))
+    write(reader / ".drifox-plugin/plugin.json", json.dumps(dict(manifest, name="layout-reader", capabilities=["task.background"])))
     write(
         reader / "ui/__init__.py",
         """from drifox_zero.sdk import pool_for
@@ -65,6 +65,7 @@ def register_ui(registry):
         cap = "service.desktop-studio:layout"
         return cap not in pool and registry.get_service(cap) is None
     registry.register_ui_module("probe_permission", check, plugin_name="layout-reader")
+    registry.register_ui_module("probe_job", lambda: pool["task.background"], plugin_name="layout-reader")
 """,
     )
     shutil.copy2(Path(__file__), root / "tools/verify_zero_scenario.py")
@@ -128,6 +129,20 @@ def drive(app, root):
     def probe():
         return tm.findChild(QPushButton, "userProbe")
 
+    # 另一个插件的任务必须跨过挂载、重载、失败、卸载与自动撤回。
+    import threading
+
+    registry = UIPluginRegistry.get_instance()
+    done = []
+    started = threading.Event()
+    release = threading.Event()
+
+    def work(handle):
+        started.set()
+        return release.wait(50) and not handle.cancelled()
+
+    registry.get_ui_module("probe_job")(work, name="layout-independent-task", on_done=done.append)
+    yield from wait(started.is_set, "后台任务未启动")
     assert not probe() and source.parentWidget() is parent
     (root / "incoming").rename(folder)
     yield from wait(probe, "用户目录未接管")
@@ -197,6 +212,43 @@ def drive(app, root):
     folder.rename(root / "withdrawn")
     yield from wait(lambda: sip.isdeleted(latest) and manager.get_plugin(NAME) is None, "用户插件未卸载")
     assert not studio.layers and source.parentWidget() is parent and source.isVisible()
+    # 不能在用户回调栈内销毁正在绘制的控件。故障只撤回自己的覆盖层。
+    recovery = [dict(op="add", target="desktop", kind="column", id="rescue", place="cover")]
+    healthy = [True]
+    stop = studio.mount(recovery, health=lambda: healthy[0])
+    yield 620
+    assert len(studio.layers) == 1
+    healthy[0] = False
+    yield from wait(lambda: not studio.layers, "失效覆盖层未撤回")
+    assert studio.health()["last_failure"] == "健康检查未通过"
+    stop()
+    stop = studio.mount(recovery)
+    ghost = studio.layers[0].owned["rescue"]
+    studio.fault(ghost, "LateError")
+    stop()
+    studio.mount(recovery)
+    yield 60
+    assert len(studio.layers) == 1
+    from plugins.qt_frontend.desktop import _pyqt_exception_hook
+
+    class ViewError(Exception):
+        pass
+
+    class BrokenButton(QPushButton):
+        def fail(self):
+            raise ViewError("layout callback probe")
+
+    button = BrokenButton(studio.layers[0].owned["rescue"])
+    try:
+        button.fail()
+    except ViewError as exc:
+        _pyqt_exception_hook(type(exc), exc, exc.__traceback__)
+    assert len(studio.layers) == 1
+    yield from wait(lambda: not studio.layers, "异常回调未还原界面")
+    assert studio.health()["last_failure"] == "ViewError"
     assert chat is tm.get_current_window() and box is chat.input_area and chat.backend is backend
     assert box.toPlainText() == draft and pid == os.getpid()
-    write(root / "result.json", json.dumps(dict(pid=pid, user=True, click=True, rollback=True, restored=True)))
+    assert not done
+    release.set()
+    yield from wait(lambda: done == [True], "其他插件的后台任务受到影响")
+    write(root / "result.json", json.dumps(dict(pid=pid, user=True, click=True, rollback=True, restored=True, background=True)))

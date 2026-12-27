@@ -12,22 +12,68 @@ pytestmark = pytest.mark.ui
 
 
 @pytest.fixture
-def drawer_plugins(ui_app, qtbot):
+def loaded_team_plugins(ui_app, qtbot):
+    from plugins.extension_host.managers.plugin_manager import PluginManager
     from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     registry = UIPluginRegistry.get_instance()
     plugins = Path(__file__).resolve().parents[2] / "plugins"
     qtbot.waitUntil(lambda: not ui_app["chat_window"]._initialization_in_progress, timeout=25000)
+    # ui_app 只构造窗口，没有运行 main.py 的插件清单扫描。
+    manager = PluginManager.get_instance()
+    if not manager.is_initialized():
+        manager.initialize(ui_app["data_dir"])
     added = []
     for name in ("system-team", "team-board"):
         if name not in registry.list_loaded_plugins():
             assert registry.load_plugin(name, plugins / name)
             added.append(name)
-    ui_app["tm"]._update_shared_launcher()
     yield registry
     for name in reversed(added):
         registry.unload_plugin(name)
     ui_app["tm"]._update_shared_launcher()
+
+
+@pytest.fixture
+def drawer_plugins(ui_app, loaded_team_plugins):
+    from plugins.qt_frontend.widgets.cards.settings.plugin_config_form import PluginConfigForm
+
+    form = PluginConfigForm("system-team")
+    switch = form._rows["enabled"]
+    previous = switch.isChecked()
+    switch.setChecked(True)
+    ui_app["tm"]._update_shared_launcher()
+    yield loaded_team_plugins
+    switch.setChecked(previous)
+    form.deleteLater()
+    # 热重载会在下一帧刷新工作台，须在共享窗口销毁前执行。
+    ui_app["app"].processEvents()
+
+
+def test_team_setting_live_registration(ui_app, qtbot, loaded_team_plugins):
+    from plugins.qt_frontend.widgets.cards.settings.plugin_config_form import PluginConfigForm
+    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+
+    view = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not view._initialization_in_progress, timeout=25000)
+    form = PluginConfigForm("system-team")
+    qtbot.addWidget(form)
+    switch = form._rows["enabled"]
+    names = {"team_manage", "team_send_message", "team_task", "team_review_permission"}
+
+    def entries():
+        return [b for b in view._plugin_input_buttons if b.objectName() == "team-collaboration"]
+
+    assert not switch.isChecked()
+    assert not entries()
+    assert not names.intersection(ToolRegistry.get_instance().names())
+    try:
+        for enabled in (True, False, True, False):
+            switch.setChecked(enabled)
+            qtbot.waitUntil(lambda: len(entries()) == int(enabled), timeout=5000)
+            assert names.intersection(ToolRegistry.get_instance().names()) == (names if enabled else set())
+    finally:
+        switch.setChecked(False)
 
 
 @pytest.fixture
@@ -440,6 +486,10 @@ def test_team_dialog_draft_return_and_exit(
         qtbot.waitUntil(lambda: entry.text() == "离开团队")
         confirm = open_popup()
         assert button("teamDisband").isChecked()
+        from drifox_zero.sdk import scale_font_size
+
+        for control in (button("teamLeaveOne"), button("teamDisband"), button("teamCancel"), confirm):
+            assert control.font().pixelSize() == scale_font_size(14), control.objectName()
         confirm.click()
         qtbot.waitUntil(lambda: not team_manager.get_members())
         assert (

@@ -21,13 +21,17 @@ def test_first_write_only_even_with_concurrent_tools():
     guidance.reset_round("PreUserMessage", ctx)
 
 
-def test_quiet_reads_and_team_followup():
+def test_quiet_reads_and_team_followup(monkeypatch):
     ctx = {"session_id": "test-inline-stop-B", "tool_name": "Bash"}
     assert not guidance.record_write("PreToolUse", {**ctx, "command": "git status && ls"})
     assert not guidance.record_write("PreToolUse", {**ctx, "current_role": "subagent", "command": "make"})
     assert guidance.record_write("PreToolUse", {**ctx, "command": "make"})
     guidance.reset_round("PreUserMessage", ctx)
     team = {"is_team_member": True}
+    tools = set()
+    monkeypatch.setattr("drifox_zero.sdk.caps_for", lambda cap: lambda: {"has": tools.__contains__})
+    assert not guidance.hook("Stop", team)
+    tools.update({"team_task", "team_send_message"})
     assert "team_task" in guidance.hook("Stop", team)
     assert not guidance.hook("Stop", {**team, "reason": "cancelled"})
     assert not guidance.hook("Stop", {**team, "stop_hook_active": True})

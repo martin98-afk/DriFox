@@ -1,5 +1,7 @@
 # benchmarks/harness — 跨 harness 同题跑分
 
+[Fox Runtime、HanaAgent 与 Codex 的 DeepSeek V4.1 Flash 实测](CROSS_RUNTIME.md)用五道多文件难题比较整题全对率、160 项隐藏验收、端到端耗时和逐请求 token，另附可离线复核的交付物。
+
 [同一模型下的四种会话模式](TEAM_MODES.md)比较单会话、多子会话、独立线程和智能体团队的真实桌面耗时、用量和交付正确性。
 
 [四种会话模式的进阶评测](CHALLENGES.md)放开拆题，比较多文件工程任务的逐版隐藏得分、协作过程和交付开销。
@@ -97,6 +99,6 @@ uv run python benchmarks/harness/report.py --glob "tmp/harness_runs/*exercism*" 
 ## 已知坑
 
 - **opencode CLI 本机不可用**：1.19.6 在 init 后 `EISDIR: illegal operation on a directory, fstat`；1.18.8 改为 `FileSystem.open (...\log\opencode.log)` 失败。`--pure`、干净 `XDG_*` 目录同样复现，与本仓库代码无关，无法接入。
-- **HanaAgent 无 headless 入口**：`%LOCALAPPDATA%\Programs\HanaAgent` 只有 Electron GUI，不能脚本化跑题。
+- **HanaAgent 入口因安装包而异**。早期 Windows 测试在 `%LOCALAPPDATA%\Programs\HanaAgent` 只找到 Electron GUI。macOS 1.6.74-beta 可使用独立的 `hana-server`，见[三端入口](cross_clients.py)。
 - **并发**：多 harness 同时跑会拉高单题耗时（API 限流 + 本机 CPU），通过率不受影响，延迟数字只在同批次内可比。
 - **题集天花板**：Exercism practice 难度中低，强 harness 容易接近满分，区分度不足；要真实能力定位需 SWE-bench Verified / Terminal-Bench，两者判分强依赖 Linux 容器，本机未装 Docker 时无法跑。

@@ -152,6 +152,7 @@
 - `build_referenced_context`
 - `cache_read_tokens`
 - `can_defer`
+- `capability_help`
 - `chat_completion_text`
 - `chat_font_family`
 - `checkpoint_matches`
@@ -206,6 +207,7 @@
 - `prepare_windows_encoding`
 - `project_tools`
 - `qrc_icon_data_uri`
+- `register_chat_frontend`
 - `render_agent_quote`
 - `render_message`
 - `require_stream_finish`

@@ -22,6 +22,7 @@ def _capabilities():
         resolve,
         "active_main_widget",
         "caps_for",
+        "capability_help",
         "declared_for",
         "forget_host",
         "host_alive",

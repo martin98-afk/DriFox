@@ -363,6 +363,16 @@ def pool_for(plugin: str = "", surface: str = "", host: Any = None, *, active: b
         return None
 
 
+def capability_help(query: str, *, limit: int = 8) -> list[dict]:
+    """只读发布者声明。开发草稿可以查询尚未获准使用的能力。"""
+    from drifox_zero.capabilities.metadata import describe, search
+
+    if not isinstance(query, str):
+        raise ValueError("请提供能力名或关键词")
+    item = describe(query)
+    return [item] if item else search(query, limit=limit)
+
+
 def session_listener_grants(plugin: str) -> FrozenSet[str]:
     """会话引擎按已注册工具的来源核验监听权限，不代表该插件取池。"""
     declared = _registry().resolve_declared(plugin)

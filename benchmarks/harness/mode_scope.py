@@ -43,13 +43,14 @@ def hook(event, context):
         ok = name in _ALLOWED
         if name in {"write", "read"}:
             spec = json.loads((root / "case.json").read_bytes())
-            allowed = {spec["artifact"]}
+            deliveries = spec.get("deliveries") or {}
+            allowed = set(deliveries) if deliveries else {spec["artifact"]}
             if spec.get("challenge") and spec["artifact"] == "solution.json":
                 allowed.add("scratch.js")
             if name == "read":
                 allowed.update(spec["inputs"])
                 if spec.get("challenge"):
-                    allowed.add("checks.json")
+                    allowed.update(deliveries.values() if deliveries else ["checks.json"])
             ok = bool(filename) and filename in allowed and (wd / raw).resolve() == (wd / filename).absolute()
         if name == "create_thread":
             ok = args.get("environment", "local") == "local"
@@ -89,6 +90,10 @@ def _public_checks(root, wd, filename):
     execute = import_module("tools.mode_box").execute
 
     config = json.loads((root / "public.json").read_bytes())
+    if "outputs" in config:
+        if filename not in config["outputs"]:
+            return
+        config = config["outputs"][filename]
     if filename != config["artifact"] and not (filename == "scratch.js" and config["language"] == "json"):
         return
     saved = time.monotonic()
@@ -111,4 +116,4 @@ def _public_checks(root, wd, filename):
     dest = root / "attempts" / uuid4().hex
     report = json.dumps(result, ensure_ascii=True)
     write(dest, report if len(report) <= 16000 else '{"error":"output exceeds 16000 bytes"}')
-    dest.replace(wd / "checks.json")
+    dest.replace(wd / config.get("feedback", "checks.json"))

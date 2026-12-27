@@ -29,6 +29,8 @@ def team_env(monkeypatch):
     enabled = {"team.read", "team.send", "team.manage"}
 
     def fake_caps_for(cap_id, plugin="", surface=""):
+        if cap_id == "plugin.config.read":
+            return {"enabled": True}.get
         if cap_id in enabled:
             return build_facet(cap_id)
         return None  # team.spawn / agent.read 默认缺失（按用例开启）

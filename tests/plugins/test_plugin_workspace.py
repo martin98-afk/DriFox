@@ -110,6 +110,35 @@ def test_workspace_real_tool_without_shell(deployed, tmp_path, monkeypatch):
     call = tool.impl
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("制作不启动外部进程"))
     assert "model_adapters" in call(action="guide").content
+    desktop = {"components": ["ui"], "ui": "desktop"}
+    guide = call(action="guide", **desktop).content
+    assert "service.desktop-studio:layout" in guide and "#bottomContainer" in guide and "cover" in guide
+    assert call(action="guide", ui="desktop").content == guide
+    assert call(action="create", name="custom-desktop", ui="desktop").success
+    assert call(action="create", name="explicit-desktop", **desktop).success
+    draft = tmp_path / "plugin-drafts/custom-desktop"
+    assert not list((draft / "ui").iterdir())
+    assert json.loads((draft / ".drifox-plugin/plugin.json").read_bytes())["capabilities"] == []
+    assert not call(action="check", name="custom-desktop").success
+    assert not call(action="create", name="wrong-component", components=["tools"], ui="desktop").success
+    frontend = call(action="guide", ui="frontend").content
+    assert "session.command" in frontend and "session.state" in frontend and "session.events" in frontend
+    assert "service.desktop-studio:layout" in frontend and "#bottomContainer" not in frontend
+    assert call(action="guide", ui="frontend", components=["ui"]).content == frontend
+    assert call(action="create", ui="frontend", name="custom-chat").success
+    draft = tmp_path / "plugin-drafts/custom-chat"
+    assert not list((draft / "ui").iterdir())
+    manifest = json.loads((draft / ".drifox-plugin/plugin.json").read_bytes())
+    assert manifest["components"] == {"ui": True} and manifest["capabilities"] == []
+    check_chat = {"action": "check", "name": "custom-chat", "ui": "frontend"}
+    write(draft / "ui/__init__.py", "def register_ui(registry): pass\n")
+    missing = call(**check_chat)
+    assert not missing.success and "session.command" in missing.error
+    assert call(action="check", name="custom-chat").success
+    manifest["capabilities"] = ["service.desktop-studio:layout", "session.command", "session.state", "session.events"]
+    write(draft / ".drifox-plugin/plugin.json", json.dumps(manifest))
+    assert call(**check_chat).success
+    assert not call(action="create", ui="frontend", name="no-chat", components=["tools"]).success
     guide = call(action="guide", components=["tools"]).content
     assert "register" in guide
     assert call(action="create", name="first-tool", components=["tools"]).success

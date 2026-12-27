@@ -155,6 +155,8 @@ def workspace(
     title: str = "",
     position: str = "right",
     ui: str = "native",
+    steps=None,
+    report=None,
 ) -> str:
     drafts = base / "plugin-drafts"
     if drafts.resolve() != drafts:
@@ -205,12 +207,23 @@ def workspace(
         drafts.mkdir(mode=0o700, parents=True, exist_ok=True)
         _create(dest, keys, title or name, position, ui)
         if ui in _FULL_WINDOW:
+            if ui == "frontend":
+                return f"已创建空白前端 {dest}，按 guide 实现后调用 trial(name={name},ui=frontend) 运行、观察和修复。"
             return f"已创建 {dest}。按照 ui={ui} 的 guide 声明所需能力并实现 ui/__init__.py，再用 check 检查，保留 ui={ui} 参数。"
         return f"已创建 {dest}，请实现以下入口后用 check 检查。\n" + "\n".join(_PATHS[k] for k in keys)
-    if action == "check":
+    if action == "restore":
+        if ui != "frontend":
+            raise ValueError("restore 只恢复独立前端草稿")
+        return runpy.run_path(str(PACKAGE / "scripts/frontend_trial.py"))["restore"](dest)
+    if action in {"check", "trial"}:
         try:
             keys = _check(dest, ui)
         except SyntaxError as exc:
             raise ValueError(f"{exc.filename} 第 {exc.lineno} 行 {exc.msg}") from exc
+        if action == "trial":
+            if ui != "frontend" or keys != ["ui"]:
+                raise ValueError("trial 仅接受 ui=frontend 的纯界面草稿")
+            script = PACKAGE / "scripts/frontend_trial.py"
+            return runpy.run_path(str(script))["trial"](dest, PACKAGE.parents[3], steps, report=report)
         return f"{dest} 的 {', '.join(keys)} 已通过清单、入口和静态导入检查。尚未运行或安装。"
-    raise ValueError("支持 list、guide、create、check")
+    raise ValueError("支持 list、guide、create、check、trial、restore")

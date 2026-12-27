@@ -278,8 +278,11 @@ def test_invalid_dependency_is_rejected_before_any_import(tmp_path):
     base = tmp_path / "base"
     app = tmp_path / "consumer"
     marker = tmp_path / "imported"
-    plugin(base, f"from pathlib import Path\nPath({str(marker)!r}).touch()\ndef apply(ctx): pass",
-           capabilities=["session.missing"])
+    plugin(
+        base,
+        f"from pathlib import Path\nPath({str(marker)!r}).touch()\ndef apply(ctx): pass",
+        capabilities=["session.missing"],
+    )
     plugin(app, "def apply(ctx): pass")
     report = cli(tmp_path, "test", app, "--with-plugin", base, code=1)
     assert report["name"] == base.name and not marker.exists()
@@ -318,13 +321,16 @@ def test_generated_tool_activates_service_only_on_first_call(plugin_reload_host,
         assert action.danger == "dangerous"
         with ThreadPoolExecutor(1) as executor:
             first = executor.submit(action.impl, {}).result(8)
-            assert first.success and json.loads(first.content) == "pong", first
+            assert first.success and json.loads(first.content) == "pong", (
+                first.error,
+                registry.dependency_snapshot(service.name),
+            )
             entry = service / "services/__init__.py"
             write(entry, entry.read_text().replace("pong", "updated"))
             assert host._do_single_reload(service.name, "services")["services"]
             assert worker._settled.wait(5)
             latest = executor.submit(action.impl, {}).result(8)
-            assert latest.success and json.loads(latest.content) == "updated", latest
+            assert latest.success and json.loads(latest.content) == "updated", latest.error
             watcher.unload_plugin(client.name)
             assert not executor.submit(action.impl, {}).result(8).success
     finally:

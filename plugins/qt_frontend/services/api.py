@@ -39,6 +39,12 @@ def _base_settings_card():
     return exports(base_settings_card, "BaseSettingsCard")
 
 
+def _frontend_binding():
+    from ..capabilities import frontend_binding
+
+    return exports(frontend_binding, "register_chat_frontend")
+
+
 def _blocks():
     from ..widgets.render import blocks
 
@@ -575,6 +581,7 @@ def register(services):
     services.interface("app_icons", _app_icons)
     services.interface("appearance", _appearance)
     services.interface("base_settings_card", _base_settings_card)
+    services.interface("frontend_binding", _frontend_binding)
     services.interface("blocks", _blocks)
     services.interface("bounded_caches", _bounded_caches)
     services.interface("card_manager", _card_manager)
