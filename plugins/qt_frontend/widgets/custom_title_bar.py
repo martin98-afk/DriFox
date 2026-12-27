@@ -59,7 +59,7 @@ from ..utils.design_tokens import (
     scale_font_size,
     scale_icon_size,
 )
-from ..dependencies import main_thread_watchdog
+from ..utils import main_thread_watchdog
 from ..utils.motion import retarget
 from ..utils.appearance import get_font_family_css, get_icon
 from .elided_label import _ElidedLabel

@@ -11,7 +11,7 @@ import types
 import pytest
 from loguru import logger
 
-from plugins.foundation.infra import ui_callback_watchdog as wd
+from plugins.qt_frontend.utils import ui_callback_watchdog as wd
 
 
 @pytest.fixture(autouse=True)

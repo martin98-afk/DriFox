@@ -3831,7 +3831,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             section.set_badge("render_state", "已是最新", "ok")
 
     def _restart_app(self) -> None:
-        from ....dependencies import restart
+        from ....utils import app_restart as restart
 
         restart.restart_application()
 

@@ -23,7 +23,7 @@ from typing import Sequence
 
 from loguru import logger
 
-from ..dependencies import render_env
+from . import render_env
 
 __all__ = ["build_restart_command", "restart_application"]
 
@@ -113,7 +113,7 @@ def restart_application(
 def _release_single_instance_lock() -> None:
     """释放单实例锁（失败不影响重启尝试，最坏只是新进程多试一次）。"""
     try:
-        from ..infra.single_instance import release_current_lock
+        from .single_instance import release_current_lock
 
         release_current_lock()
     except Exception as e:

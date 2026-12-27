@@ -58,7 +58,7 @@ from PyQt5.QtWidgets import (
     QWidgetAction,
 )
 
-from ..dependencies import project_changed
+from ..utils import project_changed
 from ..utils.design_tokens import Animations, Colors, font_size_css, qcolor_from_token
 from ..utils.motion import retarget
 from ..utils.appearance import get_font_family_css

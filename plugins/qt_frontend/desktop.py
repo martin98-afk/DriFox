@@ -107,9 +107,9 @@ for _env_key in ("QSG_RHI", "QSG_RHI_BACKEND"):
 # ========== qframelesswindow macOS 标题栏缺陷补丁 ==========
 # 上游 paintEvent 每帧都重跑 7 次 AppKit 调用设置幂等窗口属性；用户点最大化
 # /还原时窗口重绘多帧，实测主线程阻塞 513~537ms。补丁加幂等缓存，机制见
-# plugins/foundation/infra/qframelesswindow_compat.py。非 macOS 平台为空操作。
+# plugins/qt_frontend/utils/qframelesswindow_compat.py。非 macOS 平台为空操作。
 try:
-    from .dependencies import qframelesswindow_compat
+    from .utils import qframelesswindow_compat
 
     qframelesswindow_compat.patch_qframelesswindow_mac()
 except Exception:
@@ -332,11 +332,6 @@ def main():
         except Exception:  # noqa: BLE001 - 诊断设施绝不能阻断启动
             pass
 
-    # 在主线程提前建立通知投递桥，后台任务通过排队信号显示通知。
-    from .dependencies import info_bar_guard
-
-    info_bar_guard.install_guard()
-
     # 🐕 主线程阻塞看门狗：后台线程在阻塞持续期抓主线程栈，指名「让帧后等待」
     # 类警告背后的真正占用者（心跳 QTimer 阻塞期不跳，主线程自证不可能）。
     # 仓库版（源码运行）默认开启；打包版默认关闭：200ms 心跳 QTimer + 50ms
@@ -344,7 +339,7 @@ def main():
     _watchdog_packaged = getattr(sys, "frozen", False) or hasattr(sys, "_MEIPASS")
     _watchdog_forced = os.environ.get("DRIFOX_WATCHDOG", "").strip().lower() in ("1", "true", "on", "yes")
     if not _watchdog_packaged or _watchdog_forced:
-        from .dependencies import main_thread_watchdog
+        from .utils import main_thread_watchdog
 
         # 阈值可 env 覆盖（T12 剧本按 200ms 探 500ms 阈下盲区）；非法值回退 500
         try:
@@ -450,7 +445,7 @@ def main():
             except Exception:
                 pass
         try:
-            from .dependencies import crash_handler
+            from .utils import crash_handler
             from .dependencies import base_paths
 
             crash_handler.install_crash_handler(base_paths.get_app_data_dir() / "logs")
@@ -635,7 +630,7 @@ def main():
     app.setQuitOnLastWindowClosed(False)
 
     # ========== 单实例检查 ==========
-    from .dependencies import single_instance
+    from .utils import single_instance
     from .dependencies import startup_probe
     from .dependencies import base_settings
 
@@ -978,7 +973,7 @@ def main():
         # 每条 InfoBar 创建成功即重命名 .reported（显示过就改状态），下次启动不再提示。
         def _check_last_crash():
             try:
-                from .dependencies import crash_handler
+                from .utils import crash_handler
                 from .dependencies import base_settings
                 from .dependencies import base_paths
 
@@ -989,7 +984,7 @@ def main():
                 logger.exception("[CrashHandler] 检查上次崩溃失败")
 
         QTimer.singleShot(8000, _check_last_crash)
-        from .dependencies import startup_idle
+        from .utils import startup_idle
 
         startup_idle.StartupFreezeTimer(tm, _freeze_startup_objects)
         QTimer.singleShot(1500, _preheat_svg_icons)
@@ -1054,10 +1049,10 @@ def main():
     # 百万级，实测主线程阻塞 524ms（2026-12-13 03:00:15 watchdog，栈顶
     # gc.collect()）。freeze 后同样规模的运行期对象全代 10.8ms → 0.8ms。
     # 延迟 8s 是安全边界：必须晚于首帧与一次全代回收，否则启动期临时对象
-    # 会被冻进永久代变成真泄漏。见 plugins/foundation/infra/memory_governor.py。
+    # 会被冻进永久代变成真泄漏。见 plugins/qt_frontend/utils/memory_governor.py。
     def _freeze_startup_objects() -> None:
         try:
-            from .dependencies import memory_governor
+            from .utils import memory_governor
 
             frozen = memory_governor.freeze_startup_objects()
             logger.debug(f"[GC] 启动期常驻对象已 freeze: {frozen} 个")

@@ -39,7 +39,8 @@ def test_tool_text_cache_retained_heap(tier):
 
 
 def test_estimator_after_session_cleanup(qapp):
-    from plugins.foundation.infra import memory_governor, token_estimator
+    from plugins.qt_frontend.utils import memory_governor
+    from plugins.foundation.infra import token_estimator
 
     memory_governor._cleanup_global_lru_caches()
     tracemalloc.start()

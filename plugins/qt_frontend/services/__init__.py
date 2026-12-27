@@ -109,9 +109,10 @@ def register_system(services):
 
     if services.surface == "ui":
         from ..capabilities.ui_core import register
-        from ..capabilities import conversation
+        from ..capabilities import conversation, history_core
 
         conversation.register(services)
+        history_core.register(services)
     elif services.surface == "tool":
         from ..capabilities.tool_core import register
     else:

@@ -53,9 +53,9 @@ def is_active_window(window_id: str) -> bool:
     if not window_id:
         return True
     try:
-        from ..dependencies import tab_manager
+        from ..widgets.tab_manager_window import TabManagerWindow
 
-        tm = tab_manager()
+        tm = TabManagerWindow.get_instance()
         if tm is None:
             return True
         win = tm.get_current_window()

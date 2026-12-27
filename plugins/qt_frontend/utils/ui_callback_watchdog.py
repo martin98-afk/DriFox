@@ -40,9 +40,9 @@ def is_degraded(plugin: str, component: str) -> bool:
 def is_disabled(plugin: str, component: str) -> bool:
     """组件是否已被 watchdog 熔断写入既有禁用矩阵。"""
     try:
-        from ..utils.config import Settings
+        from ..dependencies import base_settings
 
-        disabled = Settings.get_instance().disabled_plugin_components.value or []
+        disabled = base_settings().disabled_plugin_components.value or []
         return f"{plugin}:{component}" in set(disabled)
     except Exception:
         return False
@@ -70,9 +70,9 @@ def _record_degrade(plugin: str, component: str, cost: float, why: str) -> None:
 def _disable_component(plugin: str, component: str) -> None:
     key = f"{plugin}:{component}"
     try:
-        from ..utils.config import Settings
+        from ..dependencies import base_settings
 
-        cfg = Settings.get_instance()
+        cfg = base_settings()
         disabled = list(cfg.disabled_plugin_components.value or [])
         if key not in disabled:
             disabled.append(key)
@@ -82,7 +82,7 @@ def _disable_component(plugin: str, component: str) -> None:
     logger.warning(f"[UIWatchdog] {key} 连续 {DEGRADE_LIMIT} 次 degrade，已自动停用")
     # InfoBar 告知用户（无 QApplication 时降级为纯日志，不抛）
     try:
-        from ..dependencies import info_bar
+        from ..qt import info_bar
 
         info_bar.InfoBar.warning(
             title="UI 组件已自动停用",

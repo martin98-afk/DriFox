@@ -13,7 +13,7 @@ import sys
 import pytest
 
 from plugins.qt_frontend.utils import render_env
-from plugins.foundation.utils.app_restart import build_restart_command
+from plugins.qt_frontend.utils.app_restart import build_restart_command
 
 
 def test_source_run_command_keeps_entry_script(monkeypatch):

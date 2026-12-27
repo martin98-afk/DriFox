@@ -121,9 +121,6 @@ class _Subscription:
         self.bridges: dict[str, tuple[Any, _WindowEventBridge, list]] = {}
         self.bus = event_bus()
         from drifox_zero.capabilities.injection import BoundResource
-        from ..dependencies import info_bar_guard
-
-        info_bar_guard.install_guard()
         self.check = getattr(ctx, "check_access", None)
         self.bus.subscribe(SESSION_REMOVED, self.removed, plugin_name=ctx.plugin)
         try:

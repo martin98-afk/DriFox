@@ -22,7 +22,7 @@ from im_services.core.session_manager import GatewaySessionManager
 def env(qapp, tmp_path, monkeypatch):
     from plugins.session_storage.store.session_store import SessionStore
     from plugins.session_storage.utils.db_manager import DatabaseManager
-    from plugins.session_storage.capabilities import history_core
+    from plugins.qt_frontend.capabilities import history_core
     from plugins.qt_frontend.capabilities import session_lifecycle
     from drifox_zero.sdk import pool_for
 

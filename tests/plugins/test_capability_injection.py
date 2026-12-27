@@ -59,7 +59,7 @@ def test_regrant_cannot_resurrect_a_dormant_pool_or_saved_function(monkeypatch):
 
 
 def test_saved_history_action_is_guarded_without_mutating_the_provider_dict():
-    from plugins.session_storage.capabilities.history_core import _session_history_write
+    from plugins.qt_frontend.capabilities.history_core import _session_history_write
 
     reg = CapabilityRegistry()
     api = _session_history_write(None)

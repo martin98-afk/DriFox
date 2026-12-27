@@ -2,9 +2,8 @@
 
 
 def _dispatcher():
-    from ..utils.info_bar_guard import install_guard, post_to_main
+    from ..utils.info_bar_guard import post_to_main
 
-    install_guard()
     return post_to_main
 
 

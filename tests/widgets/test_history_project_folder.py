@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from plugins.session_storage.capabilities.history_core import _project_write
+from plugins.qt_frontend.capabilities.history_core import _project_write
 
 
 @pytest.fixture

@@ -69,8 +69,8 @@ from .dependencies import command_parser
 from .dependencies import model_metadata
 get_model_capabilities = model_metadata.get_model_capabilities
 from .dependencies import provider_profiles
-from .dependencies import memory_governor as _memory_governor_service
-_cleanup_global_lru_caches = _memory_governor_service.cleanup_global_lru_caches
+from .utils import memory_governor
+_cleanup_global_lru_caches = memory_governor._cleanup_global_lru_caches
 from .dependencies import base_tokens
 from .dependencies import tool_permission_controller
 from . import window_registry
@@ -744,7 +744,7 @@ def _get_gen_thread_pool() -> QThreadPool:
 def _pressure_targets():
     """沿用窗口注册表的弱引用，避免定时器额外持有关闭的会话。"""
     for win in window_registry.alive_window_instances():
-        if _memory_governor_service.is_sip_deleted(win) or getattr(win, "_is_destroyed", False) or not win._batch_cards:
+        if memory_governor._is_sip_deleted(win) or getattr(win, "_is_destroyed", False) or not win._batch_cards:
             continue
         if win._is_virtual_recycling or win._is_loading_history_batches or win._is_jump_in_flight():
             continue
@@ -752,7 +752,7 @@ def _pressure_targets():
 
 
 def _check_renderer_pressure():
-    _memory_governor_service.enforce_renderer_pressure_for_windows(_pressure_targets())
+    memory_governor.enforce_renderer_pressure_for_windows(_pressure_targets())
 
 
 def _ensure_pressure_timer():
@@ -1635,11 +1635,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # [MEM] 配额按本机 dpr 收缩：单卡合成表面成本 ∝ 宽×高×dpr²（实测
         # 9.2MB/百万物理像素），固定 12 页在 225% 缩放的 4K 屏上等于把内存
         # 预算放大 5 倍。dpr=1 的机器行为不变（见 effective_render_quota）。
-        base_quota = _memory_governor_service.MAX_RENDERED_CARDS
+        base_quota = memory_governor._MAX_RENDERED_CARDS
         if sys.platform == "darwin" and chat_servo_owner(self) is not None:
             # macOS 共享宿主的离屏实测覆盖 24 页，16 页留出图表与图片余量。
             base_quota = 16
-        self._max_rendered_cards: int = _memory_governor_service.effective_render_quota(base_quota, _primary_screen_dpr())
+        self._max_rendered_cards: int = memory_governor.effective_render_quota(base_quota, _primary_screen_dpr())
         self._render_tick: float = 0.0
         self._recycle_lru_call_count: int = 0  # 计数校准（每 20 次重算实际计数）
         # ★ 用量聚合（T6）：套餐用量结果由进程级单例 UsageService 广播
@@ -4141,7 +4141,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         （_window_shortcut_cache，Qt 父对象为顶层窗口），生命周期跟随窗口，
         与单个 MainWidget 实例解耦；此处不再 deleteLater 共享对象。
         """
-        if _memory_governor_service.is_sip_deleted(self):
+        if memory_governor._is_sip_deleted(self):
             return
         # 兼容修复前的旧实例字段：仅断开 Python 引用，不触碰窗口共享的 QShortcut
         self._command_shortcuts = []
@@ -4837,7 +4837,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
         for qs in candidates:
             try:
-                if _memory_governor_service.is_sip_deleted(qs):
+                if memory_governor._is_sip_deleted(qs):
                     continue
                 if not qs.property(cls._COMMAND_SHORTCUT_MARKER):
                     continue
@@ -4868,7 +4868,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
         for qs in cached:
             try:
-                if _memory_governor_service.is_sip_deleted(qs):
+                if memory_governor._is_sip_deleted(qs):
                     continue
                 # setEnabled(False) 同步把条目从 QShortcutMap 摘除；
                 # 只调 deleteLater() 不行（延迟删除，同一轮事件内新快捷键仍会撞上旧条目）
@@ -4935,7 +4935,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             alive = []
             for qs in cached:
                 try:
-                    if not _memory_governor_service.is_sip_deleted(qs):
+                    if not memory_governor._is_sip_deleted(qs):
                         alive.append(qs)
                 except RuntimeError:
                     continue
@@ -7818,7 +7818,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._is_streaming = False
         self._set_ai_state("idle")
         self._toggle_send_stop(False)
-        if self._current_assistant_card and not _memory_governor_service.is_sip_deleted(self._current_assistant_card):
+        if self._current_assistant_card and not memory_governor._is_sip_deleted(self._current_assistant_card):
             self._current_assistant_card.stop_streaming_anim()
             self._current_assistant_card.finish_streaming(force_dock_off=True)
         try:
@@ -8586,7 +8586,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         补写消息元数据不得用「结束时刻」的选择覆盖本轮真实来源。
         """
         card = getattr(self, "_current_assistant_card", None)
-        if card is not None and not _memory_governor_service.is_sip_deleted(card):
+        if card is not None and not memory_governor._is_sip_deleted(card):
             m = str(getattr(card, "model_name", "") or "")
             c = str(getattr(card, "_provider_config_id", "") or "")
             if m or c:
@@ -8988,7 +8988,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 # RuntimeError: wrapped C/C++ object ... has been deleted。
                 used_for_display = snapshot.get("used_tokens", 0)
                 card = getattr(self, "_current_assistant_card", None)
-                if card and not _memory_governor_service.is_sip_deleted(card) and used_for_display > 0:
+                if card and not memory_governor._is_sip_deleted(card) and used_for_display > 0:
                     card.set_meta_info(token_usage={"total": used_for_display})
             self._refresh_cache_stats()
         # 合并等待中的刷新，立即补算最新值。
@@ -10448,7 +10448,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if (
             event.oldSize().width() != event.size().width()
             and live_card is not None
-            and not _memory_governor_service.is_sip_deleted(live_card)
+            and not memory_governor._is_sip_deleted(live_card)
             and live_card._streaming
             and live_card.isVisible()
         ):
@@ -15622,8 +15622,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         同时用保底值避免窗口被饿死。
         """
         try:
-            others = max(0, _memory_governor_service.global_rendered_pages - self._rendered_card_count)
-            remaining = _memory_governor_service.MAX_GLOBAL_RENDERED_PAGES - others
+            others = max(0, memory_governor._global_rendered_pages - self._rendered_card_count)
+            remaining = memory_governor._MAX_GLOBAL_RENDERED_PAGES - others
         except Exception:
             return self._max_rendered_cards
         return max(self._render_floor(), min(self._max_rendered_cards, remaining))
@@ -15644,13 +15644,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             n = max(1, len(window_registry.alive_window_instances()))
         except Exception:
             n = 1
-        floor = min(_memory_governor_service.MIN_RENDERED_CARDS_PER_WINDOW, max(1, _memory_governor_service.MAX_GLOBAL_RENDERED_PAGES // n))
+        floor = min(memory_governor._MIN_RENDERED_CARDS_PER_WINDOW, max(1, memory_governor._MAX_GLOBAL_RENDERED_PAGES // n))
         try:
-            if _memory_governor_service.global_rendered_pages >= _memory_governor_service.MAX_GLOBAL_RENDERED_PAGES:
-                floor = _memory_governor_service.MIN_RENDERED_CARDS_PER_WINDOW_FLOOR
+            if memory_governor._global_rendered_pages >= memory_governor._MAX_GLOBAL_RENDERED_PAGES:
+                floor = memory_governor._MIN_RENDERED_CARDS_PER_WINDOW_FLOOR
         except Exception:
             pass
-        return max(_memory_governor_service.MIN_RENDERED_CARDS_PER_WINDOW_FLOOR, floor)
+        return max(memory_governor._MIN_RENDERED_CARDS_PER_WINDOW_FLOOR, floor)
 
     def _sync_global_rendered_pages(self, new_count: int) -> None:
         """把本窗口已渲染计数校准为 new_count，并同步增减全局闸门计数。
@@ -15659,7 +15659,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         进而让闸门误判（配额被永久占用 → 其他窗口被饿死）。
         """
         new_count = max(0, new_count)
-        _memory_governor_service.adjust_rendered_pages(new_count - self._rendered_card_count)
+        memory_governor.adjust_rendered_pages(new_count - self._rendered_card_count)
         self._rendered_card_count = new_count
 
     def _decr_rendered_count(self, n: int) -> None:
@@ -15987,7 +15987,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 logger.debug(
                     f"[B4-recycle] 淘汰 {len(candidates)} 候选中的超限批次，"
                     f"_rendered_card_count={self._rendered_card_count}/{quota}"
-                    f" (global={_memory_governor_service.global_rendered_pages}/{_memory_governor_service.MAX_GLOBAL_RENDERED_PAGES})"
+                    f" (global={memory_governor._global_rendered_pages}/{memory_governor._MAX_GLOBAL_RENDERED_PAGES})"
                 )
                 # 观测：回收后并发页数与复用池占用（判断是否真的回收下来了）
                 self._log_render_quota("recycle")
@@ -17865,7 +17865,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             logger.debug(
                 f"[render-quota] {reason} rendered={self._rendered_card_count} "
                 f"quota={self._effective_max_rendered_cards()} "
-                f"global={_memory_governor_service.global_rendered_pages}/{_memory_governor_service.MAX_GLOBAL_RENDERED_PAGES} "
+                f"global={memory_governor._global_rendered_pages}/{memory_governor._MAX_GLOBAL_RENDERED_PAGES} "
                 f"batches={len(batches)}/{non_empty} "
                 f"pool(full/light)={pool_full}/{pool_light} stats={stats}"
             )
@@ -17893,7 +17893,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                         if not self._is_widget_alive(c):
                             return
                         viewer = getattr(c, "viewer", None)
-                        if viewer is None or _memory_governor_service.is_sip_deleted(viewer):
+                        if viewer is None or memory_governor._is_sip_deleted(viewer):
                             return
                         # 已验证正文像素且没有新内容时，不再让兜底补渲占用首屏队列。
                         if (
@@ -19667,7 +19667,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
 
         card = self._current_assistant_card
-        if card is None or _memory_governor_service.is_sip_deleted(card):
+        if card is None or memory_governor._is_sip_deleted(card):
             return
         blocks = getattr(card, "_content_data", None)
         if not blocks:
@@ -19730,7 +19730,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     def _update_node_preview(self):
         preview = self.__dict__.get("node_preview")
-        if preview is None or _memory_governor_service.is_sip_deleted(preview):
+        if preview is None or memory_governor._is_sip_deleted(preview):
             return
         if QThread.currentThread() != preview.thread():
             # 后台保存完成也会经过这里。读取视图状态和刷新导航都交回主线程。
@@ -20441,7 +20441,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _update_history_questions_badge(self, *, previews=None):
         """按会话消息版本更新导航，悬停和动画均不扫描会话。"""
         edge = getattr(self, "_question_edge", None)
-        if edge is None or _memory_governor_service.is_sip_deleted(edge):
+        if edge is None or memory_governor._is_sip_deleted(edge):
             return
         if QThread.currentThread() != edge.thread():
             edge.refreshRequested.emit()
@@ -22752,10 +22752,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         )
         if active_tail:
             card = self._find_latest_assistant_card()
-        if card is None or _memory_governor_service.is_sip_deleted(card):
+        if card is None or memory_governor._is_sip_deleted(card):
             if pending_kept is not None:
                 held_card = pending_kept.get("active_card")
-                if held_card is not None and not _memory_governor_service.is_sip_deleted(held_card):
+                if held_card is not None and not memory_governor._is_sip_deleted(held_card):
                     # 已被 reconcile 摘出布局的卡（deleteLater 尚未处理）不能当当前卡：
                     # 否则 _current_assistant_card 悬垂，后续正文/工具回调全抛 RuntimeError。
                     try:
@@ -22764,7 +22764,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                         held_in_layout = True
                     if held_in_layout:
                         card = held_card
-        if card is None or _memory_governor_service.is_sip_deleted(card):
+        if card is None or memory_governor._is_sip_deleted(card):
             try:
                 card = self._append_assistant_message(scroll=True)
             except Exception as exc:  # noqa: BLE001 - 占位卡失败不拦流式状态
@@ -22824,7 +22824,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 保留卡片树里已有上次恢复的占位助手卡（尾部仍是 user 消息）：复用，
             # 避免重复建卡。
             card = self._find_latest_assistant_card()
-        if card is None or _memory_governor_service.is_sip_deleted(card):
+        if card is None or memory_governor._is_sip_deleted(card):
             # 报错发生在无内容阶段（尾部仍是 user 消息）：建占位助手卡承载报错卡片，
             # 与前台 _on_send_clicked 的占位卡形态一致。
             try:
@@ -23019,7 +23019,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._response_start_time = None
         self._dismiss_pending_overlay_cards()
         card = self._current_assistant_card
-        if card is not None and not _memory_governor_service.is_sip_deleted(card):
+        if card is not None and not memory_governor._is_sip_deleted(card):
             with contextlib.suppress(Exception):
                 card.finish_streaming()
         if self.history_manager:
@@ -24624,7 +24624,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
         logger.info(f"[Interject] worker 消费插话 {count} 条，开新回复卡 win={getattr(self, '_window_id', '?')}")
         old = self._current_assistant_card
-        if old is not None and not _memory_governor_service.is_sip_deleted(old):
+        if old is not None and not memory_governor._is_sip_deleted(old):
             old.stop_streaming_anim()
             old.finish_streaming()
         card = self._append_assistant_message(
@@ -24848,7 +24848,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if not isinstance(entry, dict) or not entry.get("running"):
             return
         card = entry.get("active_card")
-        if card is None or _memory_governor_service.is_sip_deleted(card):
+        if card is None or memory_governor._is_sip_deleted(card):
             return
         try:
             event_bus().publish(
@@ -25115,7 +25115,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             elapsed = time.time() - self._response_start_time
         self._response_start_time = None
 
-        if self._current_assistant_card and not _memory_governor_service.is_sip_deleted(self._current_assistant_card):
+        if self._current_assistant_card and not memory_governor._is_sip_deleted(self._current_assistant_card):
             if elapsed is not None:
                 self._current_assistant_card.set_meta_info(elapsed=elapsed)
             self._current_assistant_card.finish_streaming()
@@ -26587,7 +26587,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 停止计时器并写入最终耗时到 session 消息（引擎错误路径不走 _on_messages_updated）
         if (
             self._current_assistant_card
-            and not _memory_governor_service.is_sip_deleted(self._current_assistant_card)
+            and not memory_governor._is_sip_deleted(self._current_assistant_card)
             and self._response_start_time is not None
         ):
             elapsed = time.time() - self._response_start_time
@@ -26697,7 +26697,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         )
         # 卡片底部 token 显示与上下文圆环同步（同一 token_count）
         card = getattr(self, "_current_assistant_card", None)
-        if card and not _memory_governor_service.is_sip_deleted(card):
+        if card and not memory_governor._is_sip_deleted(card):
             card.set_meta_info(token_usage={"total": token_count})
         # 后台补全各类用量占比。
         QTimer.singleShot(0, self._refresh_context_usage_indicator)
@@ -30264,7 +30264,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._set_ai_state("idle")
 
         self._toggle_send_stop(False)
-        if self._current_assistant_card and not _memory_governor_service.is_sip_deleted(self._current_assistant_card):
+        if self._current_assistant_card and not memory_governor._is_sip_deleted(self._current_assistant_card):
             # 强制停止计时器（不依赖 set_meta_info）
             self._current_assistant_card._elapsed_timer.stop()
             self._current_assistant_card._elapsed_start_time = None

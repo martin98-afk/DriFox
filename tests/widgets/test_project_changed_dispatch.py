@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """项目切换联动（EV_PROJECT_CHANGED 派发助手）测试"""
 
-from plugins.foundation.infra.project_changed import dispatch_project_changed, is_active_window
+from plugins.qt_frontend.utils.project_changed import dispatch_project_changed, is_active_window
 
 
 class _Sensitive:
@@ -106,7 +106,7 @@ def test_workbench_panel_dispatches_current_page(monkeypatch):
             return _Page()
 
     panel._stack = _Stack()
-    monkeypatch.setattr("plugins.foundation.infra.project_changed.is_active_window", lambda _wid: True)
+    monkeypatch.setattr("plugins.qt_frontend.utils.project_changed.is_active_window", lambda _wid: True)
 
     wbp.WorkbenchPanel._on_project_changed_event(
         panel, {"project": "项目B", "workdir": "D:/b", "window_id": "w1"}
@@ -131,7 +131,7 @@ def test_workbench_panel_skips_background_window(monkeypatch):
             return _Page()
 
     panel._stack = _Stack()
-    monkeypatch.setattr("plugins.foundation.infra.project_changed.is_active_window", lambda _wid: False)
+    monkeypatch.setattr("plugins.qt_frontend.utils.project_changed.is_active_window", lambda _wid: False)
 
     wbp.WorkbenchPanel._on_project_changed_event(panel, {"project": "项目B", "window_id": "w2"})
     assert calls == []
@@ -165,7 +165,7 @@ def test_registry_dispatches_only_visible_cards(monkeypatch):
             "hidden": _Widget("hidden", False),
         }
     }
-    monkeypatch.setattr("plugins.foundation.infra.project_changed.is_active_window", lambda _wid: True)
+    monkeypatch.setattr("plugins.qt_frontend.utils.project_changed.is_active_window", lambda _wid: True)
 
     reg_mod.UIPluginRegistry._on_project_changed_event(
         reg, {"project": "项目C", "workdir": "D:/c", "window_id": "win_a"}
@@ -190,7 +190,7 @@ def test_registry_skips_background_window(monkeypatch):
             calls.append(project)
 
     reg._card_widget_instances = {"win_b": {"card": _Widget()}}
-    monkeypatch.setattr("plugins.foundation.infra.project_changed.is_active_window", lambda _wid: False)
+    monkeypatch.setattr("plugins.qt_frontend.utils.project_changed.is_active_window", lambda _wid: False)
 
     reg_mod.UIPluginRegistry._on_project_changed_event(reg, {"project": "项目D", "window_id": "win_b"})
     assert calls == []

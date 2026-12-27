@@ -803,7 +803,7 @@ def _render_plugin_fence(info, code_content_raw: str) -> str:
         code = code_content_raw
     # P2-1：fence render 入口同口径 watchdog（超时 degrade → 连续熔断停用）
     try:
-        from ..dependencies import ui_callback_watchdog
+        from ..utils import ui_callback_watchdog
 
         html = ui_callback_watchdog.timed_ui_callback(
             info.plugin_name,

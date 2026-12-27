@@ -28,11 +28,9 @@ def _main(fn):
 
 def _ui_thread():
     from PyQt5.QtCore import QCoreApplication
-    from ..dependencies import info_bar_guard
 
     if threading.current_thread() is not threading.main_thread() or QCoreApplication.instance() is None:
         raise RuntimeError("请在 Qt 主线程登记信号与定时器")
-    info_bar_guard.install_guard()
 
 
 def bind_owner(scope, owner):

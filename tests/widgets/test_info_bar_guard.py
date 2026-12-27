@@ -20,6 +20,7 @@ from plugins.qt_frontend.qt import InfoBar, InfoBarIcon, InfoBarPosition
 from plugins.qt_frontend.qt import InfoBarManager
 
 from plugins.foundation.utils import info_bar_guard
+from plugins.qt_frontend.dispatch import install_dispatcher
 
 
 @pytest.fixture
@@ -54,11 +55,12 @@ def _new_bottom_bar(parent):
 
 def test_install_guard_idempotent(qapp):
     """重复安装不叠加 patch"""
-    info_bar_guard.install_guard()
+    install_dispatcher()
+    adapter = qapp._drifox_dispatcher
     once = InfoBarManager.add
-    info_bar_guard.install_guard()
+    install_dispatcher()
     assert InfoBarManager.add is once
-    assert info_bar_guard._dispatcher is not None
+    assert adapter is qapp._drifox_dispatcher
 
 
 def test_add_purges_dead_sibling_and_survives(qtbot, parent_widget):
@@ -67,7 +69,7 @@ def test_add_purges_dead_sibling_and_survives(qtbot, parent_widget):
     未修前的崩溃形态：第一条被绕过 closeEvent 析构（跨线程 GC / 连带删除），
     第二条 show → add → _pos 遍历兄弟死壳 → RuntimeError。
     """
-    info_bar_guard.install_guard()
+    install_dispatcher()
     manager = InfoBarManager.make(InfoBarPosition.BOTTOM)
 
     a = _new_bottom_bar(parent_widget)
@@ -86,7 +88,7 @@ def test_add_purges_dead_sibling_and_survives(qtbot, parent_widget):
 
 def test_add_keeps_alive_siblings(qtbot, parent_widget):
     """存活兄弟条不受清洗影响，堆叠定位正常"""
-    info_bar_guard.install_guard()
+    install_dispatcher()
     manager = InfoBarManager.make(InfoBarPosition.BOTTOM)
 
     a = _new_bottom_bar(parent_widget)

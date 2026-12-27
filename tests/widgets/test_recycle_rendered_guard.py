@@ -139,7 +139,7 @@ def test_unload_batch_still_unloads_rendered_batch(qapp):
 
 
 def test_memory_pressure_preserves_reply_between_tool_iterations(qapp):
-    from plugins.foundation.infra.memory_governor import _gate_soft_unload
+    from plugins.qt_frontend.utils.memory_governor import _gate_soft_unload
 
     win = _make_win()
     container = QWidget()

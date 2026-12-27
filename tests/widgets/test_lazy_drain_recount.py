@@ -162,7 +162,7 @@ def test_scroll_render_yields_with_work_still_queued(qapp, monkeypatch, schedule
 
     first.ensure_rendered.side_effect = render_first
     second.ensure_rendered.side_effect = lambda: setattr(second, "_lazy_rendered", True)
-    monkeypatch.setattr("plugins.foundation.infra.memory_governor._global_rendered_pages", 0)
+    monkeypatch.setattr("plugins.qt_frontend.utils.memory_governor._global_rendered_pages", 0)
     win._process_next_lazy_batch()
 
     assert win._pending_lazy_cards == [second]

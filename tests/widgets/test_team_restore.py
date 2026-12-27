@@ -1227,7 +1227,7 @@ class TestCommandShortcutDestroyedGuard:
         from PyQt5 import sip
 
         from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
-        from plugins.foundation.infra.memory_governor import _is_sip_deleted
+        from plugins.qt_frontend.utils.memory_governor import _is_sip_deleted
 
         w = QLabel("x")
         assert _is_sip_deleted(w) is False
@@ -1242,7 +1242,7 @@ class TestCommandShortcutDestroyedGuard:
         from PyQt5 import sip
 
         from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
-        from plugins.foundation.infra.memory_governor import _is_sip_deleted
+        from plugins.qt_frontend.utils.memory_governor import _is_sip_deleted
 
         w = QLabel("x")
         w._command_shortcuts = []
@@ -1259,7 +1259,7 @@ class TestCommandShortcutDestroyedGuard:
         未断开连接，此 lambda 是兜底防线）。
         """
         from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
-        from plugins.foundation.infra.memory_governor import _is_sip_deleted
+        from plugins.qt_frontend.utils.memory_governor import _is_sip_deleted
 
         w = QLabel("x")
         w._command_shortcuts = []

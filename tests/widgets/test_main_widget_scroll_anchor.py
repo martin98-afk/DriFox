@@ -95,7 +95,7 @@ def _make_card(lazy_rendered: bool = False):
 @pytest.fixture(autouse=True)
 def _reset_global_pages():
     """隔离模块级 _global_rendered_pages 计数器（所有权在 memory_governor）"""
-    from plugins.foundation.infra import memory_governor
+    from plugins.qt_frontend.utils import memory_governor
 
     old = memory_governor._global_rendered_pages
     memory_governor._global_rendered_pages = 0

@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator, List,
 
 from loguru import logger
 
-from .dependencies import project_changed
+from .utils import project_changed
 
 if TYPE_CHECKING:
     from .dependencies import command_parser
@@ -1294,7 +1294,7 @@ class UIPluginRegistry:
         # P2-1：UI 回调 watchdog 包装（单次/滑窗超时 degrade → 连续熔断停用；
         # 重新注册即重置计数=修复恢复语义）
         try:
-            from .dependencies import ui_callback_watchdog
+            from .utils import ui_callback_watchdog
 
             render_func = ui_callback_watchdog.wrap_ui_callback(plugin_name, f"content:{type_name}", render_func)
         except Exception:
@@ -1347,7 +1347,7 @@ class UIPluginRegistry:
             raise ValueError(f"invalid tag_name {tag_name!r}: must match [a-z0-9_-]+")
         # P2-1：UI 回调 watchdog 包装（同 content renderer 口径）
         try:
-            from .dependencies import ui_callback_watchdog
+            from .utils import ui_callback_watchdog
 
             render_func = ui_callback_watchdog.wrap_ui_callback(plugin_name, f"tag:{key}", render_func)
         except Exception:
@@ -1662,7 +1662,7 @@ class UIPluginRegistry:
     ) -> None:
         """身份 provider 通用注册（去重 + 按优先级排序）。"""
         try:
-            from .dependencies import ui_callback_watchdog
+            from .utils import ui_callback_watchdog
 
             resolve_func = ui_callback_watchdog.wrap_ui_callback(plugin_name, f"identity:{provider_id}", resolve_func)
         except Exception:

@@ -49,12 +49,6 @@ def _constants():
     )
 
 
-def _crash_handler():
-    from ..infra import crash_handler
-
-    return exports(crash_handler, "install_crash_handler", "report_pending_crashes")
-
-
 def _deferred_task_queue():
     from ..infra import deferred_task_queue
 
@@ -127,7 +121,7 @@ def _identities():
 def _info_bar_guard():
     from ..utils import info_bar_guard
 
-    return exports(info_bar_guard, "install_guard", "post_to_main")
+    return exports(info_bar_guard, "post_to_main")
 
 
 def _logging_setup():
@@ -136,30 +130,10 @@ def _logging_setup():
     return exports(logging_setup, "setup_logging")
 
 
-def _main_thread_watchdog():
-    from ..utils import main_thread_watchdog
-
-    return exports(main_thread_watchdog, "install_watchdog", "resume_reporting", "suspend_reporting")
-
-
 def _memory_governor():
     from ..infra import memory_governor
 
-    return exports(
-        memory_governor,
-        "adjust_rendered_pages",
-        "effective_render_quota",
-        "enforce_renderer_pressure_for_windows",
-        "freeze_startup_objects",
-        MAX_GLOBAL_RENDERED_PAGES="_MAX_GLOBAL_RENDERED_PAGES",
-        MAX_RENDERED_CARDS="_MAX_RENDERED_CARDS",
-        MIN_RENDERED_CARDS_PER_WINDOW="_MIN_RENDERED_CARDS_PER_WINDOW",
-        MIN_RENDERED_CARDS_PER_WINDOW_FLOOR="_MIN_RENDERED_CARDS_PER_WINDOW_FLOOR",
-        cleanup_global_lru_caches="_cleanup_global_lru_caches",
-        compact_process_heap_after_cleanup="_compact_process_heap_after_cleanup",
-        global_rendered_pages="_global_rendered_pages",
-        is_sip_deleted="_is_sip_deleted",
-    )
+    return exports(memory_governor, compact_process_heap_after_cleanup="_compact_process_heap_after_cleanup")
 
 
 def _model_http():
@@ -188,12 +162,6 @@ def _perf_probe():
     return exports(perf_probe, "record_span", "start_mem_sampler")
 
 
-def _project_changed():
-    from ..infra import project_changed
-
-    return exports(project_changed, "dispatch_project_changed", "is_active_window")
-
-
 def _project_meta():
     from ..utils import project_meta
 
@@ -204,12 +172,6 @@ def _project_meta():
         "invalidate_color_cache",
         alpha_tint="_alpha_tint",
     )
-
-
-def _qframelesswindow_compat():
-    from ..infra import qframelesswindow_compat
-
-    return exports(qframelesswindow_compat, "patch_qframelesswindow_mac")
 
 
 def _resources():
@@ -229,12 +191,6 @@ def _resources():
         "resource_path",
         "serialize_for_json",
     )
-
-
-def _restart():
-    from ..utils import app_restart
-
-    return exports(app_restart, "restart_application")
 
 
 def _rss_sampler():
@@ -274,22 +230,10 @@ def _secret_store():
     )
 
 
-def _single_instance():
-    from ..infra import single_instance
-
-    return exports(single_instance, "SingleInstanceGuard")
-
-
 def _startup():
     from ..infra.telemetry import startup
 
     return exports(startup, "start_gc_tracer", "start_thread_dumper")
-
-
-def _startup_idle():
-    from ..infra import startup_idle
-
-    return exports(startup_idle, "StartupFreezeTimer")
 
 
 def _startup_manager():
@@ -342,12 +286,6 @@ def _tokens():
     )
 
 
-def _ui_callback_watchdog():
-    from ..infra import ui_callback_watchdog
-
-    return exports(ui_callback_watchdog, "timed_ui_callback", "wrap_ui_callback")
-
-
 def _update_proxy():
     from ..utils import update_proxy
 
@@ -389,7 +327,6 @@ def register(services):
     services.interface("ca_bundle", _ca_bundle)
     services.interface("configuration", _configuration)
     services.interface("constants", _constants)
-    services.interface("crash_handler", _crash_handler)
     services.interface("deferred_task_queue", _deferred_task_queue)
     services.interface("events", _events)
     services.interface("execution", _execution)
@@ -399,29 +336,22 @@ def register(services):
     services.interface("identities", _identities)
     services.interface("info_bar_guard", _info_bar_guard)
     services.interface("logging_setup", _logging_setup)
-    services.interface("main_thread_watchdog", _main_thread_watchdog)
     services.interface("memory_governor", _memory_governor)
     services.interface("model_http", _model_http)
     services.interface("paths", _paths)
     services.interface("perf_jsonl", _perf_jsonl)
     services.interface("perf_probe", _perf_probe)
-    services.interface("project_changed", _project_changed)
     services.interface("project_meta", _project_meta)
-    services.interface("qframelesswindow_compat", _qframelesswindow_compat)
     services.interface("resources", _resources)
-    services.interface("restart", _restart)
     services.interface("rss_sampler", _rss_sampler)
     services.interface("safe_mode", _safe_mode)
     services.interface("scene_pixmap_cache", _scene_pixmap_cache)
     services.interface("secret_store", _secret_store)
-    services.interface("single_instance", _single_instance)
     services.interface("startup", _startup)
-    services.interface("startup_idle", _startup_idle)
     services.interface("startup_manager", _startup_manager)
     services.interface("startup_probe", _startup_probe)
     services.interface("state", _state)
     services.interface("terminal_launcher", _terminal_launcher)
     services.interface("tokens", _tokens)
-    services.interface("ui_callback_watchdog", _ui_callback_watchdog)
     services.interface("update_proxy", _update_proxy)
     services.interface("veh_minidump", _veh_minidump)

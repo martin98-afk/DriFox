@@ -65,7 +65,7 @@ def test_preferences_follow_changes(guide, monkeypatch):
 
 @pytest.mark.parametrize("safe", [False, True])
 def test_switch_mode_requires_explicit_restart(guide, monkeypatch, safe):
-    from plugins.foundation.utils import app_restart
+    from plugins.qt_frontend.utils import app_restart
     from plugins.qt_frontend.widgets.common_dialogs import ConfirmDialog
 
     monkeypatch.setattr("plugins.foundation.utils.safe_mode.is_safe_mode", lambda: safe)

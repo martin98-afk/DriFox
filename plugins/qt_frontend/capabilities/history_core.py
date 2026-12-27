@@ -26,7 +26,7 @@ from loguru import logger
 
 def _history():
     """HistoryManager 单例（延迟 import，测试 monkeypatch 时自动跟随）。"""
-    from ..utils.history_manager import shared_history
+    from ..dependencies import shared_history
 
     return shared_history()
 
@@ -271,9 +271,9 @@ def _session_manage(host: Any):
         # 不允许重复加载同一会话：已有标签页承载该会话（含正在流式输出）时
         # 直接切过去，不再新开标签页或重新加载（避免同一会话多标签/多份状态）。
         try:
-            from ..dependencies import tab_manager
+            from ..widgets.tab_manager_window import TabManagerWindow
 
-            tm = tab_manager()
+            tm = TabManagerWindow.get_instance()
         except Exception:
             tm = None
         activate = getattr(tm, "activate_session_window", None)
@@ -296,9 +296,9 @@ def _session_manage(host: Any):
         # 直接调 loader 会在 _load_session_from_record 里把当前对话停掉）。
         if getattr(host, "_is_streaming", False):
             try:
-                from ..dependencies import tab_manager
+                from ..widgets.tab_manager_window import TabManagerWindow
 
-                tm = tab_manager()
+                tm = TabManagerWindow.get_instance()
                 if tm is not None:
                     target_host = tm.spawn_tab(host, session_record=record)
                     if target_host is not None:
@@ -346,7 +346,7 @@ def _session_manage(host: Any):
 
     def new_placed(project: str = "", section: str = "") -> bool:
         """复用正常新建流程，只给目标空白草稿打标，不预写空历史。"""
-        from ..dependencies import ui_helpers
+        from ..widgets import ui_helpers
 
         manager = getattr(host, "session_manager", None)
         if manager is None:
@@ -627,9 +627,9 @@ def _team_session(host: Any):
 
 def register(registry) -> None:
     """把本模块的能力注册到 ui surface。"""
-    registry.register("session.history", _session_history, surface="ui", owner="core:history")
-    registry.register("session.history.write", _session_history_write, surface="ui", owner="core:history")
-    registry.register("session.manage", _session_manage, surface="ui", owner="core:history")
-    registry.register("project.read", _project_read, surface="ui", owner="core:history")
-    registry.register("project.write", _project_write, surface="ui", owner="core:history")
-    registry.register("team.session", _team_session, surface="ui", owner="core:history")
+    registry.register("session.history", _session_history, surface="ui", owner="qt_frontend")
+    registry.register("session.history.write", _session_history_write, surface="ui", owner="qt_frontend")
+    registry.register("session.manage", _session_manage, surface="ui", owner="qt_frontend")
+    registry.register("project.read", _project_read, surface="ui", owner="qt_frontend")
+    registry.register("project.write", _project_write, surface="ui", owner="qt_frontend")
+    registry.register("team.session", _team_session, surface="ui", owner="qt_frontend")

@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from plugins.foundation.infra.crash_handler import (
+from plugins.qt_frontend.utils.crash_handler import (
     _ANOMALY_KEEP,
     _CLEAN_EXIT_MARK,
     EXCEPTION_MARK,
@@ -335,7 +335,7 @@ def test_wer_configures_registry(tmp_path, monkeypatch):
 
     fake = _FakeWinReg()
     monkeypatch.setattr(
-        "plugins.foundation.infra.crash_handler.sys",
+        "plugins.qt_frontend.utils.crash_handler.sys",
         SimpleNamespace(platform="win32", executable=_sys.executable, frozen=True),
     )
     monkeypatch.setitem(__import__("sys").modules, "winreg", fake)
@@ -354,7 +354,7 @@ def test_wer_configures_registry(tmp_path, monkeypatch):
 
 def test_prune_dumps_keeps_latest_and_budget(tmp_path, monkeypatch):
     """dmp 按总大小截断：最新一份必留，超预算的旧现场删除。"""
-    monkeypatch.setattr("plugins.foundation.infra.crash_handler._DUMP_TOTAL_MAX_MB", 1.5)
+    monkeypatch.setattr("plugins.qt_frontend.utils.crash_handler._DUMP_TOTAL_MAX_MB", 1.5)
     dumps = tmp_path / "crash" / "dumps"
     dumps.mkdir(parents=True)
     now = time.time()
@@ -372,7 +372,7 @@ def test_prune_dumps_keeps_latest_and_budget(tmp_path, monkeypatch):
 
 def test_prune_dumps_keeps_single_oversize_latest(tmp_path, monkeypatch):
     """单份超预算时仍保留最新一份（取证现场优先于体积）。"""
-    monkeypatch.setattr("plugins.foundation.infra.crash_handler._DUMP_TOTAL_MAX_MB", 1)
+    monkeypatch.setattr("plugins.qt_frontend.utils.crash_handler._DUMP_TOTAL_MAX_MB", 1)
     dumps = tmp_path / "crash" / "dumps"
     dumps.mkdir(parents=True)
     latest = dumps / "Drifox.exe.9.dmp"
@@ -420,9 +420,9 @@ def test_nearby_wer_report(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
     wer_base = tmp_path / "WER"
-    monkeypatch.setattr("plugins.foundation.infra.crash_handler._WER_REPORT_BASE", wer_base)
+    monkeypatch.setattr("plugins.qt_frontend.utils.crash_handler._WER_REPORT_BASE", wer_base)
     monkeypatch.setattr(
-        "plugins.foundation.infra.crash_handler.sys",
+        "plugins.qt_frontend.utils.crash_handler.sys",
         SimpleNamespace(platform="win32", executable=_sys.executable),
     )
 

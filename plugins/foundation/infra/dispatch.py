@@ -32,6 +32,10 @@ class Deadline:
     def __init__(self, callback):
         self._callback = callback
 
+    @property
+    def active(self):
+        return self._callback is not None
+
     def cancel(self):
         self._callback = None
 
@@ -149,6 +153,14 @@ class Subscription:
         self.active = True
         self.mode = mode
         self.owner_thread = owner_thread
+        # 一些订阅者只关心变更本身，声明的参数可以少于事件的字段。
+        self._limit = None
+        try:
+            parameters = inspect.signature(callback).parameters.values()
+            if not any(p.kind == p.VAR_POSITIONAL for p in parameters):
+                self._limit = sum(p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) for p in parameters)
+        except (ValueError, TypeError):
+            pass
         self._target = None
         self._function = None
         if inspect.ismethod(callback):
@@ -168,7 +180,7 @@ class Subscription:
             return
         owner = getattr(callback, "__self__", None)
         if owner is None or alive(owner):
-            callback(*args)
+            callback(*args[: self._limit])
 
 
 class Channel:

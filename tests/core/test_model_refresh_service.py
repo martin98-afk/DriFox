@@ -832,7 +832,7 @@ class TestFetchStatus:
 
     def test_rest_401_maps_to_auth_failed(self, service, monkeypatch):
         """REST 返回 401 → auth_failed（三元组解析）"""
-        from plugins.qt_frontend.widgets.cards.settings import provider_edit_card as pec
+        from plugins.conversation_engine.core.modelmeta import provider_models as pec
 
         monkeypatch.setattr(
             pec, "fetch_provider_models", lambda *a, **k: ([], [], STATUS_AUTH_FAILED)
@@ -843,7 +843,7 @@ class TestFetchStatus:
         assert got["status_models"] == STATUS_AUTH_FAILED
 
     def test_rest_timeout_maps_to_unreachable(self, service, monkeypatch):
-        from plugins.qt_frontend.widgets.cards.settings import provider_edit_card as pec
+        from plugins.conversation_engine.core.modelmeta import provider_models as pec
 
         monkeypatch.setattr(pec, "fetch_provider_models", lambda *a, **k: ([], [], STATUS_UNREACHABLE))
         info = {"provider_name": "P", "API_URL": "https://x/v1", "API_KEY": "k"}
@@ -852,7 +852,7 @@ class TestFetchStatus:
         assert got["status_models"] == STATUS_UNREACHABLE
 
     def test_rest_ok_returns_models(self, service, monkeypatch):
-        from plugins.qt_frontend.widgets.cards.settings import provider_edit_card as pec
+        from plugins.conversation_engine.core.modelmeta import provider_models as pec
 
         monkeypatch.setattr(pec, "fetch_provider_models", lambda *a, **k: (["m1", "m2"], [], STATUS_OK))
         info = {"provider_name": "P", "API_URL": "https://x/v1", "API_KEY": "k"}
@@ -873,7 +873,7 @@ class TestFetchStatus:
         monkeypatch.setattr(ProviderRegistry, "get_instance", classmethod(lambda cls: reg))
 
         called = {"rest": False}
-        from plugins.qt_frontend.widgets.cards.settings import provider_edit_card as pec
+        from plugins.conversation_engine.core.modelmeta import provider_models as pec
 
         def _boom(*a, **k):
             called["rest"] = True
@@ -939,7 +939,7 @@ class TestInFlightDedup:
 
     def test_in_flight_cleared_after_fetch(self, service, monkeypatch):
         """抓取结束（含失败）必须清 in_flight，否则该条目永久不再刷新"""
-        from plugins.qt_frontend.widgets.cards.settings import provider_edit_card as pec
+        from plugins.conversation_engine.core.modelmeta import provider_models as pec
 
         monkeypatch.setattr(pec, "fetch_provider_models", lambda *a, **k: ([], [], STATUS_UNREACHABLE))
         service._in_flight.add("c1")

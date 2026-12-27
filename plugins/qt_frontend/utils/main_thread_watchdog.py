@@ -26,7 +26,7 @@ from collections import deque
 from loguru import logger
 from PyQt5.QtCore import QTimer
 
-from ..infra.telemetry.perf_jsonl import append_event, env_flag
+from ..dependencies import perf_jsonl
 
 _HEARTBEAT_INTERVAL_MS = 200  # 心跳间隔：事件循环正常调度抖动远小于此
 _CHECK_INTERVAL_S = 0.05  # 监控线程检查粒度
@@ -68,11 +68,11 @@ _BARE_DUMP_FRAMES_PER_THREAD = 8
 
 # [O2a] 阻塞事件 JSONL 落盘门控（默认关）：loguru WARNING 路径逐字不变，
 # JSONL 只是增量旁路，供基线归档/自动化统计消费。
-_WATCHDOG_JSONL_ENABLED = env_flag("DRIFOX_WATCHDOG_JSONL")
+_WATCHDOG_JSONL_ENABLED = perf_jsonl.env_flag("DRIFOX_WATCHDOG_JSONL")
 # [O2b] 事件循环延迟指标门控（默认关）。bare_ratio 与延迟分位数同源、同一次
 # 落盘消费，故合并到这一个 env：分设 DRIFOX_BARE_RATIO 只会让同一行数据要配
 # 两个开关，且缺了它 el_latency 就少了「阻塞性质」维度。
-_EL_METRICS_ENABLED = env_flag("DRIFOX_EL_METRICS")
+_EL_METRICS_ENABLED = perf_jsonl.env_flag("DRIFOX_EL_METRICS")
 _EL_SAMPLE_MAXLEN = 1500  # 200ms × 1500 = 5min 滑窗
 _EL_REPORT_INTERVAL_S = 300.0  # 5min 落一行 el_latency
 
@@ -211,7 +211,7 @@ class MainThreadWatchdog:
 
         if _WATCHDOG_JSONL_ENABLED:
             try:
-                append_event(
+                perf_jsonl.append_event(
                     "watchdog_block",
                     round(gap_s * 1000, 1),
                     {
@@ -231,7 +231,7 @@ class MainThreadWatchdog:
                 return
             p95 = _percentile(samples, 0.95)
             bare_ratio = round(self._bare_count / self._total_reports, 4) if self._total_reports else 0.0
-            append_event(
+            perf_jsonl.append_event(
                 "el_latency",
                 round(p95, 1),
                 {

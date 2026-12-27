@@ -6,7 +6,9 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from PyQt5.QtCore import QObject, Qt, pyqtSignal
+from PyQt5.QtCore import Qt
+
+from plugins.foundation.infra.dispatch import Event
 
 from plugins.conversation_engine.core.conversation.backend import ChatBackend
 from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
@@ -16,9 +18,9 @@ from plugins.agent_trace.ui.trace_card import TraceCardWidget
 from plugins.agent_trace.ui.trace_collector import TraceCollector
 
 
-class Backend(QObject):
-    model_input_captured = pyqtSignal(str, str, object)
-    messages_updated = pyqtSignal()
+class Backend:
+    model_input_captured = Event()
+    messages_updated = Event()
     capture_model_input = ChatBackend.capture_model_input
 
     def __init__(self, messages):

@@ -471,7 +471,7 @@ def prompt_crash_report(dump_path: Path, parent=None) -> None:
         from PyQt5.QtCore import Qt, QUrl
         from PyQt5.QtGui import QDesktopServices
         from PyQt5.QtWidgets import QHBoxLayout, QWidget
-        from ..dependencies import info_bar, controls
+        from ..qt import info_bar, controls
 
         dump_path = Path(dump_path)
         try:
@@ -507,9 +507,9 @@ def prompt_crash_report(dump_path: Path, parent=None) -> None:
             # 关闭「进入时崩溃通知」开关并立即落盘，后续启动不再弹横幅。
             # 与系统设置里的开关共用同一配置项，关闭后用户仍可在设置中重新开启。
             try:
-                from ..utils.config import Settings
+                from ..dependencies import base_settings
 
-                cfg = Settings.get_instance()
+                cfg = base_settings()
                 cfg.crash_notify_on_startup.value = False
                 cfg.save()
                 logger.info("[CrashHandler] 用户已在崩溃横幅上关闭进入时崩溃通知")

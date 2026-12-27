@@ -11,7 +11,7 @@ from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 @pytest.fixture(autouse=True)
 def _no_sip_delete(monkeypatch):
-    monkeypatch.setattr("plugins.foundation.infra.memory_governor._is_sip_deleted", lambda _obj: False)
+    monkeypatch.setattr("plugins.qt_frontend.utils.memory_governor._is_sip_deleted", lambda _obj: False)
 
 
 def _make_stub(session_messages):

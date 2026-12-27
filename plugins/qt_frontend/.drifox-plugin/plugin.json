@@ -68,7 +68,6 @@
     "service.foundation:config_items",
     "service.foundation:configuration",
     "service.foundation:constants",
-    "service.foundation:crash_handler",
     "service.foundation:deferred_task_queue",
     "service.foundation:dispatch",
     "service.foundation:event_bus",
@@ -78,30 +77,23 @@
     "service.foundation:identities",
     "service.foundation:info_bar_guard",
     "service.foundation:logging_setup",
-    "service.foundation:main_thread_watchdog",
     "service.foundation:memory_governor",
     "service.foundation:paths",
     "service.foundation:perf_jsonl",
     "service.foundation:perf_probe",
-    "service.foundation:project_changed",
     "service.foundation:project_meta",
-    "service.foundation:qframelesswindow_compat",
     "service.foundation:resources",
-    "service.foundation:restart",
     "service.foundation:rss_sampler",
     "service.foundation:safe_mode",
     "service.foundation:scene_pixmap_cache",
     "service.foundation:secret_store",
     "service.foundation:settings",
-    "service.foundation:single_instance",
     "service.foundation:startup",
-    "service.foundation:startup_idle",
     "service.foundation:startup_manager",
     "service.foundation:startup_probe",
     "service.foundation:state",
     "service.foundation:terminal_launcher",
     "service.foundation:tokens",
-    "service.foundation:ui_callback_watchdog",
     "service.foundation:update_proxy",
     "service.foundation:usage",
     "service.foundation:veh_minidump",
@@ -301,7 +293,8 @@
       "summarize_diff": "render_helpers.summarize_diff",
       "theme_manager": "theme.theme_manager",
       "unescape_newlines": "render_helpers.unescape_newlines",
-      "web_channel_script": "web_channel_client.web_channel_script"
+      "web_channel_script": "web_channel_client.web_channel_script",
+      "restart_application": "restart.restart_application"
     },
     "provides": {
       "input.read": {
@@ -653,6 +646,55 @@
         "surfaces": [
           "ui"
         ]
+      },
+      "app.restart": {
+        "level": "high",
+        "summary": "重启宿主程序（拉起新进程并退出当前实例；销毁性，会丢弃未保存的界面状态）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "session.history": {
+        "level": "medium",
+        "summary": "持久化历史只读面（会话列表、按 session_id 定位、有限消息窗口与压缩状态；经 HistoryManager）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "session.history.write": {
+        "level": "high",
+        "summary": "改写持久化历史（置顶/移动项目/归档/恢复/删除/导入，破坏性）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "session.manage": {
+        "level": "high",
+        "summary": "切换/新建当前会话（加载历史会话、清空开新会话；破坏性）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "project.read": {
+        "level": "low",
+        "summary": "当前项目与项目清单/元数据（会话数、工作目录数、根目录，不含密钥）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "project.write": {
+        "level": "high",
+        "summary": "切换/新建/归档/导入导出项目与根目录绑定（破坏性，含团队广播）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "team.session": {
+        "level": "high",
+        "summary": "团队历史会话的恢复/归档/成员会话进入（跨窗口开标签页，破坏性）",
+        "surfaces": [
+          "ui"
+        ]
       }
     },
     "extensions": {
@@ -692,7 +734,8 @@
       "scale_icon_size",
       "summarize_diff",
       "theme_manager",
-      "unescape_newlines"
+      "unescape_newlines",
+      "restart_application"
     ],
     "refresh": "refresh_views"
   },

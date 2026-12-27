@@ -159,9 +159,9 @@ def test_ui_failure_does_not_start_queued_tasks(reg):
 
 @pytest.mark.parametrize("side", ["tool", "ui"])
 def test_real_compute_runs_outside_primary_interpreter_and_returns_to_main(reg, qtbot, side):
-    from plugins.foundation.utils.info_bar_guard import install_guard
+    from plugins.qt_frontend.dispatch import install_dispatcher
 
-    install_guard()
+    install_dispatcher()
 
     def probe(payload):
         from concurrent import interpreters
@@ -286,10 +286,10 @@ def test_real_sdk_schedules_only_published_versions(plugin_reload_host, monkeypa
     from plugins.tool_runtime.loaders import plugin_tool_loader as tools
     from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
     from plugins.tool_runtime.toolkit.registry import ToolRegistry
-    from plugins.foundation.utils.info_bar_guard import install_guard
+    from plugins.qt_frontend.dispatch import install_dispatcher
     from tools.eol_guard import write_text_keep_eol as write
 
-    install_guard()
+    install_dispatcher()
     pm, host = plugin_reload_host
     root = pm._SYSTEM_PLUGIN_DIR
     name = "compute-probe"

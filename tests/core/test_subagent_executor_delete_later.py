@@ -68,7 +68,7 @@ def test_executor_released_after_run(qtbot, monkeypatch, fail):
     import gc
     import weakref
 
-    from drifox_zero.sdk import SubAgentExecutor
+    from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
     from plugins.foundation.infra.dispatch import Worker
 
     if not fail:

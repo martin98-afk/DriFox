@@ -1372,7 +1372,7 @@ class TrayManager(QObject):
         安全模式只由「安全模式重启」入口进入，普通重启一律回正常模式，
         避免「任何打开方式都是正常打开」被重启绕过。
         """
-        from .dependencies import restart
+        from .utils import app_restart as restart
 
         drop = [safe_mode.SAFE_MODE_FLAG] if safe_mode.is_safe_mode() else []
         if not restart.restart_application(drop_args=drop):
@@ -1380,14 +1380,14 @@ class TrayManager(QObject):
 
     def _restart_in_safe_mode(self) -> None:
         """安全模式重启：新进程带 --safe-mode，只加载系统插件"""
-        from .dependencies import restart
+        from .utils import app_restart as restart
 
         if not restart.restart_application(extra_args=[safe_mode.SAFE_MODE_FLAG]):
             self._notify_restart_failed()
 
     def _restart_normal_mode(self) -> None:
         """退出安全模式重启：从新进程命令行剥离 --safe-mode"""
-        from .dependencies import restart
+        from .utils import app_restart as restart
 
         if not restart.restart_application(drop_args=[safe_mode.SAFE_MODE_FLAG]):
             self._notify_restart_failed()

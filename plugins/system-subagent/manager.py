@@ -383,6 +383,7 @@ class SubAgentManager:
         self._tool_executor = tool_executor
         self._get_llm_config = get_llm_config
         self._running_tasks: Dict[str, SubAgentExecutor] = {}
+        self.task_finished.connect(self._archive_task)
         # H1：有界字典，防止 _finished_tasks 无限增长（进程生命周期内巨漏）；上限 200，超出弹最旧
         self._finished_tasks = _BoundedTaskDict(
             maxlen=200
@@ -1712,6 +1713,12 @@ class SubAgentManager:
                 logger.warning(f"[SubAgentManager] cancel_all: 取消任务 {task_id} 时出错: {e}")
 
         self._running_tasks.clear()
+
+    def _archive_task(self, task_id, result):
+        """即使没有面板订阅，也要归档并释放已结束的执行器。"""
+        executor = self._running_tasks.get(task_id)
+        if executor is not None:
+            self.mark_task_finished(task_id, result, getattr(executor, "_execution_error", None) or "")
 
     def mark_task_finished(self, task_id: str, result: str, error: str = "") -> Dict:
         """任务完成归档：写入内存 _finished_tasks，并把数据库状态推进到 finished。

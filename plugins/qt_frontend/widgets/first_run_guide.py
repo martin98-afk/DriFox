@@ -195,7 +195,7 @@ class FirstRunGuide(ScrollArea):
             self.addProvider.emit()
 
     def _choose_startup_mode(self):
-        from ..dependencies import restart as _restart_service
+        from ..utils import app_restart as _restart_service
         from .common_dialogs import ConfirmDialog
 
         safe = safe_mode.is_safe_mode()

@@ -4,7 +4,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from plugins.foundation.infra.memory_governor import enforce_renderer_rss_gate
+from plugins.qt_frontend.utils.memory_governor import enforce_renderer_rss_gate
 from plugins.foundation.infra.rss_sampler import rss_sampler
 from plugins.qt_frontend.widgets.webview_pool import WebViewPool
 

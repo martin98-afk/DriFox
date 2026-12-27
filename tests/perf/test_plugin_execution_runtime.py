@@ -16,7 +16,7 @@ from PyQt5.QtCore import QEventLoop, QTimer, Qt
 
 from plugins.foundation.capabilities import ui_core
 from drifox_zero.capabilities.registry import CapabilityRegistry
-from plugins.foundation.utils.info_bar_guard import install_guard
+from plugins.qt_frontend.dispatch import install_dispatcher
 from tests.perf.plugin_compute_probe import _checksum
 from tests.perf.test_memory_budget import footprint_mb
 
@@ -74,7 +74,7 @@ class _PipeWorker:
 def test_compute_heartbeat(qtbot, kind):
     if kind == CPU and not hasattr(ui_core, "_task_compute"):
         pytest.skip("旧宿主未提供独立计算")
-    install_guard()
+    install_dispatcher()
     reg = CapabilityRegistry()
     worker = None
     run = None
@@ -158,7 +158,7 @@ def test_compute_heartbeat(qtbot, kind):
 
 def test_callback_burst(qtbot):
     """后台先完成，等下一次 Qt 循环时一次收到 48 个耗时约 1 ms 的回调。"""
-    install_guard()
+    install_dispatcher()
     reg = CapabilityRegistry()
     reg.register(BG, ui_core._task_background, surface="tool")
     run = _view(reg, BG)[BG]
@@ -291,7 +291,7 @@ def test_file_tree_index_latency(qtbot, monkeypatch, tmp_path):
     """真实文件树控件，测防抖到期至本轮索引结果应用完毕。"""
     from importlib import import_module
 
-    install_guard()
+    install_dispatcher()
     cards = import_module("plugins.file-tree.ui.cards")
     reg = CapabilityRegistry()
     reg.register(BG, ui_core._task_background, surface="ui")

@@ -722,10 +722,8 @@ def test_dispatch_from_parallel_tool_owns_worker_on_ui_thread(manager, monkeypat
     assert constructed == [app.thread()]
     assert manager.thread_store.lookup("session", "parallel")
     child = ref["executor"]
-    from PyQt5 import sip
-
-    if not sip.isdeleted(child):
-        assert child.wait(3000)
+    assert child.wait(3000)
+    assert child.isFinished()
     assert manager.thread_store.lookup("session","parallel")["status"] == "finished"
 
 

@@ -293,11 +293,10 @@ class _CallbackQueue:
         try:
             while self.pending:
                 if self.spent >= 4_000_000:
-                    from PyQt5.QtCore import QCoreApplication, QTimer
+                    from ..infra.dispatch import post
 
-                    if QCoreApplication.instance() is not None:
-                        QTimer.singleShot(0, self._resume)
-                        return
+                    post(self._resume)
+                    return
                 target = self.pending.popleft()
                 if (job := target()) is not None:
                     start = time.perf_counter_ns()

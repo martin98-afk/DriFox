@@ -184,7 +184,6 @@ class SubAgentHost(QObject):
 
         binding = _WindowBinding(window_id, mw, manager, pool)
         for signal, slot in (
-            (manager.task_finished, lambda tid, result, _wid=window_id: self._on_task_finished(_wid, tid, result)),
             (
                 manager.batch_finished,
                 lambda content, failed, _wid=window_id: self._on_batch_finished(_wid, content, failed),
@@ -340,23 +339,6 @@ class SubAgentHost(QObject):
         )
 
     # ── 宿主回调（原 main_widget 槽位） ──
-
-    def _on_task_finished(self, window_id: str, task_id: str, result: str) -> None:
-        """任务完成：内存归档 + DB 推进到 finished。
-
-        完成链（批次计数/流式注入/全完成判定）在 manager 内部；运行面板收尾由
-        run_bridge 订阅同一信号完成。
-        """
-        binding = self._bindings.get(window_id)
-        if binding is None:
-            return
-        manager = binding.manager
-        executor = manager._running_tasks.get(task_id)
-        execution_error = getattr(executor, "_execution_error", None) if executor else None
-        try:
-            manager.mark_task_finished(task_id, result, execution_error or "")
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[system-subagent] 任务归档失败 {task_id}: {e}")
 
     def _on_batch_finished(self, window_id: str, callback_content: str, failed: int) -> None:
         """批次全部完成（非流式路径）：经 session.send 开新轮承接汇总。"""

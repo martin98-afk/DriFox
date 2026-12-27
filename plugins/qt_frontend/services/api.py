@@ -534,7 +534,14 @@ def _workspace_selector():
     return exports(workspace_selector, "WorkspaceSelector")
 
 
+def _restart():
+    from ..utils import app_restart
+
+    return exports(app_restart, "restart_application")
+
+
 def register(services):
+    services.interface("restart", _restart)
     services.provide("tab_manager", _tab_manager)
     services.provide("tray", _tray)
     services.provide("webviews", _webviews)

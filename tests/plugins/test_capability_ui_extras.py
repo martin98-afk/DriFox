@@ -213,7 +213,7 @@ def test_ui_events_publish(monkeypatch):
 
 
 def test_session_history_exposes_bounded_message_window(monkeypatch):
-    import plugins.session_storage.capabilities.history_core as history_core
+    import plugins.qt_frontend.capabilities.history_core as history_core
 
     expected = {"messages": [{"message_index": 12}], "has_more_before": True}
     monkeypatch.setattr(history_core, "_history", lambda: SimpleNamespace(
@@ -233,7 +233,7 @@ def test_session_history_exposes_bounded_message_window(monkeypatch):
 
 
 def test_session_history_exposes_content_search(monkeypatch):
-    import plugins.session_storage.capabilities.history_core as history_core
+    import plugins.qt_frontend.capabilities.history_core as history_core
 
     expected = [{"session_id": "session-x", "message_id": "3:abc"}]
     monkeypatch.setattr(

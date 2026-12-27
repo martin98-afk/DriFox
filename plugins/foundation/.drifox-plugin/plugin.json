@@ -26,16 +26,8 @@
     "service.integrations:meta_recorder",
     "service.integrations:provider_vault",
     "service.integrations:repository",
-    "service.qt_frontend:card_render_core",
-    "service.qt_frontend:controls",
-    "service.qt_frontend:info_bar",
-    "service.qt_frontend:message_card",
     "service.qt_frontend:registry",
-    "service.qt_frontend:render_env",
-    "service.qt_frontend:render_helpers",
-    "service.qt_frontend:tab_manager",
     "service.qt_frontend:theme",
-    "service.qt_frontend:webviews",
     "service.session_storage:session_records",
     "service.tool_runtime:registry"
   ],
@@ -67,7 +59,6 @@
       "load_skill": "resources.load_skill",
       "post_to_main": "info_bar_guard.post_to_main",
       "provider_quota_exclude_keys": "constants.provider_quota_exclude_keys",
-      "restart_application": "restart.restart_application",
       "trace_enabled": "startup_probe.trace_enabled",
       "delay_on_main": "dispatch.call_later",
       "frontend_attached": "dispatch.frontend_attached",
@@ -237,13 +228,6 @@
           "managed"
         ]
       },
-      "app.restart": {
-        "level": "high",
-        "summary": "重启宿主程序（拉起新进程并退出当前实例；销毁性，会丢弃未保存的界面状态）",
-        "surfaces": [
-          "ui"
-        ]
-      },
       "config.read": {
         "level": "medium",
         "summary": "按 key 读主程序配置项（非敏感标量；不含密钥，密钥走 model.config）",
@@ -296,8 +280,7 @@
       "get_skill_by_name",
       "load_skill",
       "post_to_main",
-      "provider_quota_exclude_keys",
-      "restart_application"
+      "provider_quota_exclude_keys"
     ]
   },
   "reload_paths": {

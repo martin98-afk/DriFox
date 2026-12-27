@@ -64,7 +64,7 @@ def test_project_context_follows_session_and_excludes_temp_or_independent_worktr
 
 def test_history_edit_updates_project_preferences_and_filter(monkeypatch):
     web = import_module("plugins.history-manager.ui.history_web_page")
-    from plugins.session_storage.capabilities.history_core import _project_write
+    from plugins.qt_frontend.capabilities.history_core import _project_write
 
     host = MagicMock()
     host._on_edit_project.return_value = "new"

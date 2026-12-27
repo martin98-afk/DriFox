@@ -10,7 +10,7 @@ from unittest.mock import Mock
 import pytest
 from PyQt5.QtWidgets import QApplication, QFileDialog
 
-from plugins.foundation.infra import crash_handler
+from plugins.qt_frontend.utils import crash_handler
 from plugins.qt_frontend.main_widget import OpenAIChatToolWindow, resolve_busy_behavior
 from plugins.qt_frontend.tray_manager import TrayManager
 from plugins.qt_frontend.qt import InfoBar

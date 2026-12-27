@@ -365,7 +365,7 @@ def test_title_commit_temp_notifies_history():
 
 def test_session_manage_close_temp_and_rpc(monkeypatch):
     """session.manage.close_temp 转发宿主关闭；历史页 rpc_close_temp 调该动作。"""
-    from plugins.session_storage.capabilities.history_core import _session_manage
+    from plugins.qt_frontend.capabilities.history_core import _session_manage
 
     seen = []
     host = SimpleNamespace(_close_temp_session=lambda sid: (seen.append(sid), True)[1])
@@ -386,7 +386,7 @@ def test_session_manage_new_exits_temp_scope():
     修复前：临时态下历史面板同项目/无项目新建走 new() → _new_chat_action 继承
     临时态 → 建出来还是临时会话、项目抽屉仍显示「临时会话」。
     """
-    from plugins.session_storage.capabilities.history_core import _session_manage
+    from plugins.qt_frontend.capabilities.history_core import _session_manage
 
     calls = []
     host = SimpleNamespace(
