@@ -254,6 +254,18 @@ def _drive(registry, pool, base, result):
     inputs = [
         w for kind in (QPlainTextEdit, QTextEdit) for w in _visible(host, kind) if w not in old and not w.isReadOnly()
     ]
+    web = [w for w in _visible(host, QWidget) if w not in old and w.objectName() == "drifoxWebFrontend"]
+    if web:
+        _check(len(web) == 1 and not inputs, "Web 试运行只接受一个独立 WebView")
+        screen = web[0]
+        view = screen
+        while view.parentWidget() is not host:
+            view = view.parentWidget()
+        _check(not old.intersection(view.findChildren(QWidget)) and view not in old, "界面混入原版控件")
+        result["_view"] = view
+        driver = runpy.run_path(str(Path(__file__).with_name("web_driver.py")))
+        yield from driver["drive"](host, view, screen, case, base, result, active, sid)
+        return
     if not inputs and any(sip.isdeleted(w) or not w.isVisible() for w in prior):
         raise ValueError(
             "命令执行前就已有界面，执行后却消失。不要在 register_ui 中自动 mount，使用 register_chat_frontend 注册开关。"

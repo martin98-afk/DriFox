@@ -485,3 +485,30 @@ def test_project_timeline_scores_coexisting_versions_only():
     history = timeline(parts)
     assert [event["score"] for event in history] == [32, 64, 32, 64]
     assert history[-1]["file"] == "c"
+
+
+def test_budget_replay_counts_whole_overlapping_calls_and_preserves_regressions():
+    from benchmarks.harness.challenge_evidence import at_budget, version_costs
+
+    sample = {
+        "calls": [
+            {"at": 1, "end": 7, "prompt": 4, "completion": 8, "cached": 3},
+            {"at": 0.1, "end": 2, "prompt": 5, "completion": 15, "cached": 0},
+            {"at": 3, "end": 4, "prompt": 9, "completion": 1},
+            {"at": 8, "end": 9, "prompt": None, "completion": 12},
+        ],
+        "versions": [{"time": 2.5, "score": 32}, {"time": 5, "score": 6}, {"time": 8.5, "score": 18}],
+    }
+    assert [r[1:] for r in version_costs(sample)] == [(2, 32, 0), (3, 42, 0), (4, 54, 1)]
+    assert at_budget(sample, requests=1) == (0, 0)
+    assert at_budget(sample, requests=2) == (32, 32)
+    assert at_budget(sample, requests=4) == (18, 18)
+    assert at_budget(sample, tokens=31) == (0, 0)
+    assert at_budget(sample, tokens=32) == (32, 32)
+    assert at_budget(sample, tokens=53) == (6, 6)
+    assert at_budget(sample, tokens=100) == (6, 18)
+    sample["versions"][-1]["score"] = 0
+    assert at_budget(sample, tokens=100) == (0, 6)
+    with pytest.raises(ValueError):
+        at_budget(sample, requests=3, tokens=50)
+    assert at_budget({"calls": [], "versions": []}, tokens=10) == (0, 0)

@@ -180,6 +180,7 @@ name = "bench"
 base_url = "{url.replace("127.0.0.1", "localhost")}"
 request_max_retries = 0
 stream_max_retries = 0
+stream_idle_timeout_ms = {max(300000, timeout * 1000)}
 env_key = "LOCAL_RELAY"
 wire_api = "responses"
 ''',

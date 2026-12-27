@@ -179,6 +179,14 @@ def _row(entry, rev, digest, report):
     )
 
 
+_SERIOUS = {"不能键盘聚焦", "实绘文字与背景反差可能偏低", "发送热区偏小"}
+
+
+def _risk(row):
+    warnings = set(row["risks"])
+    return (len(warnings & _SERIOUS), len(warnings))
+
+
 def _pointer(row, round_id):
     return dict(revision=row["revision"], sha256=row["sha256"], name=row["name"], round_id=round_id)
 
@@ -190,6 +198,8 @@ def _summary(data, folder, report):
     status = ""
     if data.get("rolled_back"):
         status = "新方案全部退化，已自动恢复之前的通过稿。"
+    elif data["baseline"].get("provisional") and not data.get("decision"):
+        status = "工具暂存可用稿，尚未选版。务必看图选版。若无明确缺陷，不必无限重试落选案。"
     elif data.get("working_sha256") and not data.get("decision"):
         status = "新稿仍可继续编辑和试验，choose 后才会切换保留版本。"
     decision = data.get("decision")
@@ -254,7 +264,7 @@ def choose(draft, round_id, winner, reason, report):
         raise ValueError("选择已生效或已过期，请重新试运行")
     new = _pointer(row, round_id)
     if winner == "previous":
-        new["name"] = old["name"]
+        new["name"] = row.get("original_name", old["name"])
     if row.get("blocked"):
         raise ValueError("已阻止退化版本。请保留旧版或修复后复测")
     _commit(draft, data.get("working_sha256", old["sha256"]), old, new, reason=reason)
@@ -322,9 +332,10 @@ def compare(draft, host, check, steps, report):
             source = _verify(out, draft.name, old)
             history = _read(source.parents[1] / "report.json")
             prior = _row("previous", old["revision"], old["sha256"], history)
+            prior["original_name"] = old["name"]
             for row in good:
                 regressions = set(row["risks"]) - set(prior["risks"])
-                severe = regressions & {"不能键盘聚焦", "实绘文字与背景反差可能偏低", "发送热区偏小"}
+                severe = regressions & _SERIOUS
                 if severe:
                     row["blocked"] = sorted(severe)
             rows.append(prior)
@@ -342,14 +353,22 @@ def compare(draft, host, check, steps, report):
             if child.is_dir() and not child.is_symlink():
                 shutil.rmtree(child, ignore_errors=True)
     # 优先保留无明显可用性问题的版本。已有保留稿时先还原它，等待创作者明确择优。
-    best = min(good, key=lambda r: len(r["risks"]))
-    keep = old if old.get("round_id") else _pointer(best, key)
+    # 未选版时只提升到风险更低且通过同一组交互的方案。已明确选择的版本只能由 choose 更换。
+    best = min((r for r in good if not r.get("blocked")), key=_risk)
+    previous = next((r for r in good if r["name"] == "previous"), None)
+    improve = (
+        previous is not None
+        and old.get("provisional")
+        and _risk(best) < _risk(previous)
+        and set(previous["steps"]).issubset(best["steps"])
+    )
+    keep = old if old.get("round_id") and not improve else dict(_pointer(best, key), provisional=True)
     data: dict = dict(round_id=key, rows=rows, order=[r["name"] for r in good], kept=keep["name"])
     # 旧版的不可变副本仍可恢复。新稿有可选方案时保留可编辑源码，
     # 让随后追加的交互测试和修复真正作用于刚看过的版本。
-    if old.get("round_id") and any(r["name"] != "previous" and not r.get("blocked") for r in good):
+    if keep is old and any(r["name"] != "previous" and not r.get("blocked") for r in good):
         data["working_sha256"] = expected
-    elif old.get("round_id") and expected != keep["sha256"]:
+    elif keep is old and expected != keep["sha256"]:
         data["rolled_back"] = True
     _commit(draft, expected, old, keep, reason=keep.get("reason", "暂存通过版，等待视觉评审"), comparison=data)
     return _summary(data, folder, report)

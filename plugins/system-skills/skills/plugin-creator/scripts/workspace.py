@@ -8,7 +8,11 @@ import tempfile
 from pathlib import Path
 
 PACKAGE = Path(__file__).resolve().parents[1]
-_FULL_WINDOW = {"desktop": "desktop-layout.md", "frontend": "independent-frontend.md"}
+_FULL_WINDOW = {
+    "web-frontend": "web-frontend.md",
+    "desktop": "desktop-layout.md",
+    "frontend": "independent-frontend.md",
+}
 # 文件与注册入口在随包组件文档中定义。与宿主支持的组件集合做双向回归。
 _REGISTER = {
     "tools",
@@ -81,6 +85,16 @@ def _create(dest: Path, keys: list[str], title: str, position: str, ui: str) -> 
             "components": dict.fromkeys(keys, True),
             "capabilities": [],
         }
+        if ui == "web-frontend":
+            manifest["capabilities"] = [
+                "service.desktop-studio:layout",
+                "session.command",
+                "session.state",
+                "session.events",
+            ]
+            assets = PACKAGE.parent / "ui-plugin-creator/assets/web_frontend"
+            for filename in ("__init__.py", "connection.js"):
+                (root / "ui" / filename).write_bytes((assets / filename).read_bytes())
         path = root / ".drifox-plugin/plugin.json"
         path.parent.mkdir(exist_ok=True)
         path.write_bytes((json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode())
@@ -109,6 +123,8 @@ def _check(dest: Path, ui: str) -> list[str]:
     if ui == "frontend":
         if "ui" not in keys:
             raise ValueError("独立前端需要 ui 组件")
+        if (dest / "ui/connection.js").is_file() and not (dest / "ui/index.html").is_file():
+            raise ValueError("Web 前端需要 ui/index.html")
         required = {"service.desktop-studio:layout", "session.command", "session.state", "session.events"}
         missing = required.difference(manifest["capabilities"])
         if missing:
@@ -192,7 +208,18 @@ def workspace(
             if drafts.is_dir()
             else []
         )
-        return f"独立草稿目录 {drafts}\n" + "\n".join(sorted(existing))
+        rows = []
+        for item in sorted(existing):
+            pointer = base / "plugin-previews" / item / "passed.json"
+            if pointer.is_file() and pointer.resolve() == pointer:
+                try:
+                    record = json.loads(pointer.read_bytes())
+                    if isinstance(record, dict) and record.get("pending_round"):
+                        item += f" · 待选版，review(name={item}) 查看画面并 choose"
+                except OSError, ValueError:
+                    pass
+            rows.append(item)
+        return f"独立草稿目录 {drafts}\n" + "\n".join(rows)
     if action == "review" and not name:
         archive = base / "plugin-previews"
         options = [entry.parent.name for entry in archive.glob("*/passed.json") if entry.resolve() == entry]
@@ -216,12 +243,16 @@ def workspace(
         drafts.mkdir(mode=0o700, parents=True, exist_ok=True)
         _create(dest, keys, title or name, position, ui)
         if ui in _FULL_WINDOW:
+            if ui == "web-frontend":
+                return f"创建完成 {dest}。整窗命令 /{name.replace('-', '')}。已提供会话桥接，只需写 ui/index.html 和可选 ui/designs.json。按 guide 用 trial 或 compare 试运行。"
             if ui == "frontend":
                 return f"已创建空白前端 {dest}，按 guide 从零做多套设计，用 compare(name={name},ui=frontend) 运行、观察和修复，再 choose 选优。单案可用 trial。"
             return f"已创建 {dest}。按照 ui={ui} 的 guide 声明所需能力并实现 ui/__init__.py，再用 check 检查，保留 ui={ui} 参数。"
         return f"已创建 {dest}，请实现以下入口后用 check 检查。\n" + "\n".join(_PATHS[k] for k in keys)
+    if ui == "web-frontend":
+        ui = "frontend"
     multi = dest / "ui/designs.json"
-    if ui == "native" and action in ("compare", "review", "choose"):
+    if ui == "native" and action in ("compare", "review", "choose", "trial", "restore"):
         ui = "frontend"
     pointer = base / "plugin-previews" / name / "passed.json"
     if (

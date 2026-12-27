@@ -88,6 +88,7 @@ def prepare(base, draft, case, provider):
     (probe / "ui").mkdir()
     shutil.copy2(Path(__file__).with_name("frontend_driver.py"), probe / "ui/__init__.py")
     shutil.copy2(Path(__file__).with_name("frontend_metrics.py"), probe / "ui/metrics.py")
+    shutil.copy2(Path(__file__).with_name("frontend_web.py"), probe / "ui/web_driver.py")
     _save(base / "case.json", dict(case, name=draft.name, attached=attached))
     _save(
         base / "app.config",
