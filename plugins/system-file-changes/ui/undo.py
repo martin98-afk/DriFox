@@ -16,6 +16,8 @@ class ChangesUndoReview(FileUndoReview):
     def _state(self, path):
         current, before = super()._state(path)
         backup = self.first_operations[path]["backup_path"]
+        if Path(self.histories[path][-1]["backup_path"]).suffix == ".dfx":
+            return current, before
         if before[0] == 0 and not str(backup).endswith((".created.bak", ".empty.bak")):
             raise ValueError("旧备份无法区分新建文件与原有空文件")
         after = _file_state(self.after[path])
@@ -32,6 +34,8 @@ class ChangesUndoReview(FileUndoReview):
         # 打开预览前已改写的同尺寸文件也须保护。按块比较，避免一次载入大文件。
         try:
             for path in paths:
+                if Path(self.histories[path][-1]["backup_path"]).suffix == ".dfx":
+                    continue
                 with Path(path).open("rb") as current, self.after[path].open("rb") as after:
                     if any(
                         a != b

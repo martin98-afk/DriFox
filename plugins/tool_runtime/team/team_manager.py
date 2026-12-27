@@ -23,6 +23,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from loguru import logger
 
+from .permissions import TeamPermissions
+
 
 def check_team_member(backend_or_window_id) -> bool:
     """检查窗口是否是团队成员（共用函數，供 ToolExecutor / chat_worker 調用）
@@ -151,6 +153,7 @@ class TeamManager:
         self._active_window_ids: Optional[set] = None
         # 保护 _team_cache / 邮箱目录的读写（check_team_member 会在 worker 线程调用）
         self._data_lock = threading.RLock()
+        self.permissions = TeamPermissions(self)
         # 🛡️ T26（U3）：延迟保存挂起集合（_save_team_data(save_now=False) 标记，
         # flush_pending_saves() 批量落盘）
         self._pending_saves: set = set()
@@ -2283,6 +2286,10 @@ class TeamManager:
             _, _, board = self._task_list(from_window, team_name)
             if task_id not in board["items"]:
                 raise ValueError("关联任务必须属于发件人所在团队")
+
+    def review_permission(self, actor: str, request_id: str, decision: str, reason: str = "") -> None:
+        """仅通过工具的执行会话答复一个尚在等待的请求。"""
+        self.permissions.decide(actor, request_id, decision, reason)
 
     def _next_mail_id(self) -> str:
         return f"mail_{int(time.time() * 1000)}_{os.urandom(3).hex()}"

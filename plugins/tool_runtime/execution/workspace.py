@@ -28,6 +28,9 @@ def invoke(scope_id, action, *args, **kwargs):
         raise LookupError("执行环境不可用")
     if action in ("set_current_project", "get_workdir", "set_workdir"):
         return getattr(executor, action)(*args, **kwargs)
-    if action in ("clear_session", "get_operations_for_preview", "is_tracked_operation", "rollback_operations"):
+    if action in (
+        "clear_session", "get_operations_for_preview", "get_operations_for_calls",
+        "get_all_operations_for_session", "is_tracked_operation", "rollback_operations",
+    ):
         return getattr(executor.file_recorder, action)(*args, **kwargs)
     raise ValueError("未知工作目录操作")

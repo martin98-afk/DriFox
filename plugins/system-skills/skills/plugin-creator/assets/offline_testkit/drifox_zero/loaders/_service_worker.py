@@ -56,7 +56,7 @@ class _Exports:
 
 
 def serve(channel, directory, ids):
-    from ._entrypoint import call_entry, check_health
+    from ._entrypoint import call_entry
 
     os.chdir(directory)
     sys.dont_write_bytecode = True
@@ -72,10 +72,17 @@ def serve(channel, directory, ids):
         call_entry(module.register_services, exports)
         if set(exports.actions) != set(ids):
             raise ValueError("服务和清单不一致")
-        channel.sendall(encode([True, None]))
     except BaseException as exc:
         channel.sendall(encode([False, type(exc).__name__]))
         return
+    serve_actions(channel, module, exports.actions)
+
+
+def serve_actions(channel, module, actions):
+    """已校验的业务入口共用同一套有界 JSON 协议和健康检查。"""
+    from ._entrypoint import check_health
+
+    channel.sendall(encode([True, None]))
     while True:
         try:
             op, args, kwargs = receive(channel)
@@ -93,7 +100,7 @@ def serve(channel, directory, ids):
                 if result is not True:
                     raise ValueError("状态恢复未确认")
             else:
-                result = exports.actions[op](*args, **kwargs)
+                result = actions[op](*args, **kwargs)
                 if inspect.iscoroutine(result):
                     import asyncio
 

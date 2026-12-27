@@ -206,6 +206,17 @@ def __drifox_health__():
 
 进程隔离限制崩溃传播，没有建立操作系统权限沙箱。现有进程内插件、原生界面和任意外部操作仍可能影响宿主。只运行可信插件。测试方法及耗时见[回合与进程隔离实测](../perf/perf-ledger.md#turn-process-20261227)。
 
+### 原生 Qt 视图与独立业务进程
+
+适用于可信任的卡片和窗口。清单声明 `"components": {"ui": true}` 及 `"ui_worker": {"actions": ["calculate"], "timeout_ms": 3000}`。与 `ui_process`、`service_process` 互斥。先升级宿主，再切换清单，切换隔离方式需要重新启动宿主。严格隔离模式会在导入第三方原生入口前拒绝它。
+
+- `ui/__init__.py` 通过 `register_ui(registry)` 注册本插件的 `register_floating_card` 或 `register_window`。原生 QWidget 在主线程接收 Qt 的布局、字体、主题、鼠标、键盘和输入法事件。不要在视图中导入业务模块、等待计算或执行阻塞 I/O。
+- 控件初始化后，宿主调用 `bind_worker(self, port)`。在此保存端口并请求首份数据。调用 `port.submit("calculate", payload, self.render)` 提交一个 JSON 参数，立即返回是否受理。业务结果经队列回到原生视图线程，`render(result)` 只做短小的显示更新。
+- 每个视图实例惰性创建独立进程。子进程从快照装载 `ui/worker.py` 中同名的 `def calculate(payload)`，允许使用相对导入。入口不会执行视图的注册代码。只发送 JSON 数据，消息上限 4 MiB，保留 `health`、`dump`、`restore` 三个协议名称。工作进程不收宿主对象、Qt 事件或画面。
+- 同一视图一次只执行一个请求，另有 32 个等待位置。只有可替换的连续状态才使用 `replace=True`，仅合并队尾同名且同为可替换的请求。鼠标按下、释放、键盘、命令等离散操作保留原顺序。界面先处理鼠标跟随和拖影，再异步提交落点。
+- 业务异常、队列溢出、超时、进程退出或显示回调抛错时停用该实例，丢弃队列并提示重新启用插件。不会在主线程回退计算，也不会自动重放。关闭、卸载或热更新后忽略迟到的返回值。支持 `LIVE_SCHEMA` 的卡片可用 `dump_live` 导出最后已展示的 JSON，按窗口和卡片标识交给新实例的 `restore_live`。
+- 只把可信、轻量的 Qt 代码放在宿主中。原生视图死循环、原生库崩溃及同一系统用户下的资源耗尽均超出这种隔离的保护能力。不可信视图保留完整进程隔离。
+
 ### 在子进程中运行 Qt 窗口或卡片
 
 源码模式默认从相对目录 `.drifox/plugins` 发现用户插件。独立 UI 和服务进程制作启动快照时，用解析后的组件目录和文件路径检查归属，复制时保留原目录结构。插件根、组件目录和组件内的符号链接仍会被拒绝。验证安装流程时应覆盖相对路径下首次打开卡片的场景，参见[独立 UI 测试](../../tests/plugins/test_process_ui.py)。
@@ -242,7 +253,7 @@ def register_ui(registry):
     registry.register_floating_card("example-view", "example-side", Counter, container="right")
 ```
 
-未声明能力、没有独立依赖目录、只含 UI 的用户插件，如果入口足够小且注册函数仅直接以字面量注册窗口或卡片，宿主会尝试自动识别。动态注册、原生菜单、消息渲染、宿主回调、直接操作主窗口的旧扩展仍可能在宿主执行。需要强制隔离时显式声明 `ui_process`，并按上面的接口迁移。不要把自动识别当作权限边界。
+默认情况下，普通窗口与卡片走原生注册路径。只有在严格隔离模式下才会尝试静态识别无能力、无依赖目录、仅含简单字面量注册的旧插件并转为隔离视图。显式声明 `ui_process` 的旧插件继续在子进程执行，不会自动提升到宿主执行。欢迎页返回 HTML 片段，由宿主渲染，不经过卡片截图通道。
 
 `ui_process.lazy` 可设为 `true`，初次显示才启动。独立欢迎页可声明 `"tabs": [{"id": "calendar", "title": "日历"}]`，使用 `register_welcome_tab` 注册，子进程仅接收 `is_dark`。HTML 片段上限 512 KiB，渲染完成按 mode_key 通知宿主。进程隔离不校验 HTML 的安全性。启动前指定 `DRIFOX_REQUIRE_ISOLATED_UI=1` 可以在 UI 入口导入前拒绝未隔离的第三方 UI，默认保留旧版兼容行为。此开关不隔离其他组件。
 

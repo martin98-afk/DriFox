@@ -1,16 +1,28 @@
 """保持主对话协议原样。Fox 驱动推理和工具轮次，原始数据与审批只由宿主处理。"""
 
 import asyncio
+import sqlite3
 import sys
+from functools import lru_cache
+from pathlib import Path
 
-from drifox_zero.sdk import AgentTurn
+import orjson
+
+from drifox_zero.sdk import AgentTurn, caps_for
 from fox_runtime import AgentEngine, AssistantResponse, RunStatus, ToolCall
+from fox_runtime.governance import BoundAudit, RunJournal
 from loguru import logger
 
 
+@lru_cache(maxsize=2)
+def _archive(path):
+    return RunJournal(path, encode=orjson.dumps)
+
+
 class _BoundTurn:
-    def __init__(self, turn: AgentTurn):
+    def __init__(self, turn: AgentTurn, audit):
         self.turn = turn
+        self.audit = audit
         self.pending = None
 
     @property
@@ -55,6 +67,7 @@ class _BoundTurn:
             if self.cancelled:
                 cancel_event.set()
             return AssistantResponse(metadata={"action": "done"})
+        self.audit.usage(step.usage or {})
         return AssistantResponse(
             tool_calls=[ToolCall(call_id, name) for call_id, name in step.calls],
             usage=step.usage or {},
@@ -74,8 +87,32 @@ class FoxRuntime:
     description = "主智能体循环、运行事件及逐轮上下文用量"
 
     def run(self, turn: AgentTurn) -> None:
-        port = _BoundTurn(turn)
-        result = port.drive(self._drive(port))
+        journal, parent = None, ""
+        if turn.session_id and not turn.temporary:
+            try:
+                getter = caps_for("storage.data_dir", surface="tool") if callable(caps_for) else None
+                directory = getter() if callable(getter) else getter
+                if isinstance(directory, (str, Path)) and directory:
+                    journal = _archive(Path(directory) / "plugin_data" / self.id / "runs.sqlite3")
+                    parent = journal.previous(turn.session_id)
+                else:
+                    logger.debug("[Fox Runtime] 未提供持久化目录，本轮只保留内存审计")
+            except OSError, sqlite3.Error:
+                logger.warning("[Fox Runtime] 无法打开审计库，本轮只保留内存审计")
+        audit = BoundAudit(turn.session_id, turn.turn_id, parent)
+        turn.bind_audit(audit)
+        port = _BoundTurn(turn, audit)
+        status = "failed"
+        try:
+            result = port.drive(self._drive(port))
+            status = result.status.value
+        finally:
+            audit.finish(status)
+            if journal and audit.run_id:
+                try:
+                    journal.put(audit.export(native=True))
+                except OSError, sqlite3.Error, TypeError, ValueError:
+                    logger.warning("[Fox Runtime] 审计写入失败，原会话结算不受影响")
         if turn.failure:
             # 宿主已发送错误终态。禁止重复结算或降级重跑。
             return
@@ -90,7 +127,7 @@ class FoxRuntime:
         # 轮数与总时限由宿主统一执行，不引入独立引擎默认的 32 步上限。
         engine = AgentEngine(model=port, bound_turn=port, max_steps=sys.maxsize, agent_id="fox-runtime")
         session = await engine.create_session(port.turn.session_id or "ephemeral")
-        return await engine.run(session)
+        return await engine.run(session, on_event=port.audit.event, parent_run_id=port.audit.parent)
 
 
 def register(registry):

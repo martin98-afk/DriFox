@@ -4,12 +4,14 @@ import sys
 from functools import partial
 from pathlib import Path
 from time import monotonic
+from typing import cast
 
 from PyQt5 import sip
-from PyQt5.QtCore import QRect, QSignalBlocker, Qt, pyqtSignal
+from PyQt5.QtCore import QRect, QSignalBlocker, Qt, pyqtBoundSignal, pyqtSignal
 from PyQt5.QtGui import QPainter
 from PyQt5.QtWidgets import QHBoxLayout, QListWidgetItem, QStackedWidget, QVBoxLayout, QWidget
 
+from ..dependencies import file_operation_recorder as versions
 from ..qt.controls import BodyLabel, CheckBox, ListWidget, PrimaryPushButton, PushButton, StrongBodyLabel
 from ..qt.config import qconfig
 from ..utils.design_tokens import Colors, ControlMetrics, font_size_css, get_unified_scrollbar_style, qcolor_from_token
@@ -28,15 +30,19 @@ def _file_state(path):
         stat = path.stat()
     except FileNotFoundError:
         return None
-    return stat.st_size, stat.st_mtime_ns, stat.st_ino
+    return stat.st_size, stat.st_mtime_ns, stat.st_ino, stat.st_ctime_ns, stat.st_dev
 
 
-def _build_preview(target, backup, current_state, backup_state, light, cache):
+def _build_preview(target, backup, current_state, backup_state, light, cache, backups=()):
     # 排队期间文件可能已变大或已被替换。沿用打开时的大小限制和状态快照。
     if _file_state(target) != current_state or _file_state(backup) != backup_state:
         raise OSError("文件状态已变化")
-    current = target.read_bytes() if current_state is not None else b""
-    before = backup.read_bytes()
+    current = target.read_bytes() if current_state is not None else None
+    if any(p.suffix == ".dfx" for p in backups):
+        before = versions.plan_restore(target, backups, current, legacy_review=True)
+    else:
+        before = versions.read_snapshot(backup)
+    current, before = current or b"", before or b""
     if not current and not before:
         return ""
     if b"\x00" in current or b"\x00" in before:
@@ -50,6 +56,18 @@ def _build_preview(target, backup, current_state, backup_state, light, cache):
     if html and sys.getsizeof(html) <= 4 * 1024 * 1024:
         cache[key] = html
     return html
+
+
+def _review_changes(histories):
+    selected = []
+    for path, history in histories.items():
+        try:
+            current, desired = versions.review_change(path, [op["backup_path"] for op in history])
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"{Path(path).name} 无法安全还原，{exc}。可取消勾选此文件。") from exc
+        first = dict(history[0], _reviewed=current, _desired=desired)
+        selected.append(dict(history[0], _history=[first, *history[1:]]))
+    return selected
 
 
 class _PreviewNotice(BodyLabel):
@@ -76,12 +94,13 @@ class _PreviewNotice(BodyLabel):
     def _tick(self):
         self.update(self._dots_rect())
 
-    def paintEvent(self, event):
+    def paintEvent(self, a0):
+        event = a0
         super().paintEvent(event)
         if not self._busy:
             return
         dots = self._dots_rect()
-        if dots.top() < 0 or not dots.intersects(event.rect()):
+        if event is None or dots.top() < 0 or not dots.intersects(event.rect()):
             return
         phase = monotonic() * 1000 / PERIOD_MS % 1 if self._clock.active else None
         painter = QPainter(self)
@@ -101,10 +120,12 @@ class FileUndoReview(QWidget):
         self.session_id = owner._current_session_id
         self.panel = getattr(host, "workbench_panel", None)
         self.tab_id = f"file-undo-{id(self)}"
-        # 文件级回滚只需要该文件在撤销范围内最早的快照。
-        self.first_operations = {}
+        # 保留每次写入的版本，避免把夹在两次编辑之间的手动修改一起撤销。
+        self.histories = {}
         for op in operations:
-            self.first_operations.setdefault(op["file_path"], op)
+            self.histories.setdefault(op["file_path"], []).append(op)
+        self.first_operations = {path: history[0] for path, history in self.histories.items()}
+        self._checking = None
         self.states = {}
         self.closed = False
         # 同一窗口的构建任务串行执行，缓存仅由工作线程访问，最多保留三份报告。
@@ -120,24 +141,24 @@ class FileUndoReview(QWidget):
         self.files = ListWidget(self)
         self.files.setAccessibleName("选择要还原的文件")
         self.files.setUniformItemSizes(True)
-        self.files.setTextElideMode(Qt.ElideMiddle)
+        self.files.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         layout.addWidget(self.files)
         root = owner._get_current_workdir()
         for path in self.first_operations:
             target = Path(path)
             label = target.relative_to(root) if root and target.is_relative_to(root) else target
             item = QListWidgetItem(str(label))
-            item.setData(Qt.UserRole, path)
+            item.setData(Qt.ItemDataRole.UserRole, path)
             try:
                 state = self._state(path)
                 self.states[path] = state
             except (OSError, ValueError) as exc:
                 reason = str(exc) if isinstance(exc, ValueError) else "备份或文件不可读"
                 item.setText(f"{label}（{reason}）")
-                item.setFlags(item.flags() & ~Qt.ItemIsUserCheckable)
+                item.setFlags(cast(Qt.ItemFlags, item.flags() & ~Qt.ItemFlag.ItemIsUserCheckable))
             else:
-                item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
-                item.setCheckState(Qt.Checked)
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                item.setCheckState(Qt.CheckState.Checked)
             item.setToolTip(path)
             self.files.addItem(item)
 
@@ -148,9 +169,9 @@ class FileUndoReview(QWidget):
         self.preview = DiffReviewView(self, root)
         self.preview.loadFinished.connect(self._page_loaded)
         self.notice = _PreviewNotice(self)
-        self.notice.setTextFormat(Qt.PlainText)
+        self.notice.setTextFormat(Qt.TextFormat.PlainText)
         self.notice.setWordWrap(True)
-        self.notice.setAlignment(Qt.AlignCenter)
+        self.notice.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.pages = QStackedWidget()
         self.pages.addWidget(self.preview)
         self.pages.addWidget(self.notice)
@@ -197,7 +218,7 @@ class FileUndoReview(QWidget):
 
     def open(self):
         if self.panel is None:
-            self.setWindowFlag(Qt.Window)
+            self.setWindowFlag(Qt.WindowType.Window)
             self.setWindowTitle("撤销更改")
             self.resize(640, 520)
             self.show()
@@ -212,9 +233,9 @@ class FileUndoReview(QWidget):
         ):
             self.close_review()
 
-    def closeEvent(self, event):
+    def closeEvent(self, a0):
         self.close_review()
-        super().closeEvent(event)
+        super().closeEvent(a0)
 
     def close_review(self):
         if self.closed:
@@ -234,13 +255,16 @@ class FileUndoReview(QWidget):
         backup_state = _file_state(Path(backup)) if backup else None
         if backup_state is None:
             raise FileNotFoundError
+        if Path(path).is_symlink() or Path(path).resolve() != Path(path):
+            raise ValueError("目标已改变")
+        versions.backup_info(backup)
         return _file_state(Path(path)), backup_state
 
     def _selected_paths(self):
         return {
-            item.data(Qt.UserRole)
+            item.data(Qt.ItemDataRole.UserRole)
             for i in range(self.files.count())
-            if (item := self.files.item(i)).checkState() == Qt.Checked
+            if (item := self.files.item(i)) is not None and item.checkState() == Qt.CheckState.Checked
         }
 
     def _toggle_all(self):
@@ -248,25 +272,25 @@ class FileUndoReview(QWidget):
         with QSignalBlocker(self.files):
             for i in range(self.files.count()):
                 item = self.files.item(i)
-                if item.flags() & Qt.ItemIsUserCheckable:
-                    item.setCheckState(Qt.Checked if checked else Qt.Unchecked)
+                if item is not None and int(item.flags()) & int(Qt.ItemFlag.ItemIsUserCheckable):
+                    item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
         self._checked = set(self.states) if checked else set()
         self._update_selection()
 
     def _update_selection(self, item=None):
         # 计数只处理本次变化。确认还原仍从列表读取实际选择并重新核验文件快照。
         if item is not None:
-            path = item.data(Qt.UserRole)
-            if path in self.states and item.checkState() == Qt.Checked:
+            path = item.data(Qt.ItemDataRole.UserRole)
+            if path in self.states and item.checkState() == Qt.CheckState.Checked:
                 self._checked.add(path)
             else:
                 self._checked.discard(path)
         count = len(self._checked)
         total = len(self.states)
         self.select_all.setText(f"全选（已选 {count} / {total} 个文件）")
-        state = Qt.Unchecked
+        state = Qt.CheckState.Unchecked
         if count:
-            state = Qt.Checked if count == total else Qt.PartiallyChecked
+            state = Qt.CheckState.Checked if count == total else Qt.CheckState.PartiallyChecked
         self.select_all.setCheckState(state)
         self.select_all.setEnabled(bool(total))
         self.restore.setEnabled(bool(count))
@@ -284,7 +308,7 @@ class FileUndoReview(QWidget):
         self._waiting_for_page = False
         if self.closed or item is None:
             return
-        path = item.data(Qt.UserRole)
+        path = item.data(Qt.ItemDataRole.UserRole)
         self.preview_title.setText("当前内容 → 还原后")
         if path not in self.states:
             self._show_notice(item.text())
@@ -292,20 +316,32 @@ class FileUndoReview(QWidget):
         target = Path(path)
         backup = Path(self.first_operations[path]["backup_path"])
         current_state, backup_state = self.states[path][:2]
-        if backup_state[0] == 0 and not backup.name.endswith(".empty.bak"):
+        try:
+            size, absent = versions.backup_info(backup)
+        except OSError, ValueError:
+            self._show_notice("无法读取备份，请重新打开预览。")
+            return
+        if absent:
             self.preview_title.setText("还原后将删除此文件")
         elif current_state is None:
             self.preview_title.setText("还原后将重新创建此文件")
         if current_state and current_state[0] > self.owner.FILE_SNAPSHOT_MAX_BYTES:
             self._show_notice("当前文件较大，省略文本差异预览。")
             return
-        if backup_state[0] > self.owner.FILE_SNAPSHOT_MAX_BYTES:
+        if size > self.owner.FILE_SNAPSHOT_MAX_BYTES:
             self._show_notice("备份较大，省略文本差异预览。")
             return
 
         self._show_notice("正在生成差异预览", busy=True)
         build = partial(
-            _build_preview, target, backup, current_state, backup_state, is_light_theme(), self._preview_cache
+            _build_preview,
+            target,
+            backup,
+            current_state,
+            backup_state,
+            is_light_theme(),
+            self._preview_cache,
+            tuple(Path(op["backup_path"]) for op in self.histories[path]),
         )
         self._requested_preview = DiffReportTask(build, self._preview_done)
         self._start_preview()
@@ -354,6 +390,38 @@ class FileUndoReview(QWidget):
         if stale:
             self._show_notice("所选文件或备份已变化，请从消息重新打开撤销更改。")
             return
-        selected = [op for path, op in self.first_operations.items() if path in paths]
+        if self._checking is not None:
+            return
+        histories = {name: ops for name, ops in self.histories.items() if name in paths}
+        if any(str(op["backup_path"]).endswith(".dfx") for ops in histories.values() for op in ops):
+            self._show_notice("正在校验版本并检查冲突", busy=True)
+            self._checking = DiffReportTask(partial(_review_changes, histories), self._checked_versions)
+            self.setEnabled(False)
+            self._checking.start()
+            return
+        try:
+            selected = _review_changes(histories)
+        except ValueError as exc:
+            self._show_notice(str(exc))
+            return
+        self._checked_versions(None, selected, "")
+
+    def _checked_versions(self, task, selected, error):
+        if self.closed or self._checking is not task:
+            return
+        self._checking = None
+        self.setEnabled(True)
+        self.sync_owner()
+        if self.closed:
+            return
+        if error:
+            self._show_notice(error)
+            return
+        try:
+            if any(self._state(op["file_path"]) != self.states[op["file_path"]] for op in selected):
+                raise ValueError
+        except OSError, ValueError:
+            self._show_notice("所选文件或备份已变化，请重新打开预览。")
+            return
         self.close_review()
-        self.confirmed.emit(selected)
+        cast(pyqtBoundSignal, self.confirmed).emit(selected)

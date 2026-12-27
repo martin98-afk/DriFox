@@ -9,16 +9,27 @@ from loguru import logger
 tools_registry = use("service.tool_runtime:registry")
 
 
+versions = use("service.foundation:file_operation_recorder")
+
+
 def _read_snapshots(ops):
     before = Path(ops[0]["backup_path"])
-    after = Path(ops[-1]["backup_path"]).with_suffix(".after.bak")
-    target = after if after.exists() else Path(ops[-1]["file_path"])
-    return before.read_text(encoding="utf-8", errors="replace"), target.read_text(encoding="utf-8", errors="replace")
+    last = Path(ops[-1]["backup_path"])
+    target = Path(ops[-1]["file_path"])
+    old = versions.read_snapshot(before, target=target)
+    try:
+        new = versions.read_snapshot(last, True, target)
+    except FileNotFoundError:
+        if last.suffix in (".dfx", ".pin"):
+            raise
+        new = target.read_bytes()
+    return tuple(
+        (data or b"").decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n") for data in (old, new)
+    )
 
 
 def compute_file_changes(operations: list) -> list:
     """按文件比较首个前置快照与末个后置快照，保留更改栏所需的操作范围。"""
-
 
     write_tools = tools_registry().tools_in_group("文件写入")
     by_path = {}
@@ -32,7 +43,7 @@ def compute_file_changes(operations: list) -> list:
             ops.sort(key=lambda op: op["id"])
         try:
             old, new = _read_snapshots(ops)
-        except OSError:
+        except OSError, ValueError:
             continue
         if old == new:
             continue
@@ -55,7 +66,7 @@ def compute_review_task(rows):
         file_key, ops = row["path"], row["operations"]
         try:
             old_content, new_content = _read_snapshots(ops)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             logger.warning(f"无法读取 {file_key} 的审查快照: {exc}")
             continue
 

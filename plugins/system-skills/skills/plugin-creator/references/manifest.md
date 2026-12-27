@@ -262,6 +262,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `tool.read` / `tool.execute` | 工具元信息 / 执行任意工具 | ui, tool |
 | `tool.register` / `tool.unregister` | **运行时**注册/注销插件工具（`source` 强制 `plugin:<name>`、`danger` 必填；卸载/重载时宿主按 source 兜底清理） | ui, tool |
 | `tool.inject` | 为本插件登记或移除工具 schema 过滤器，owner 应与清单名相同 | ui / tool |
+| `file.history` | 为当前文件工具提交登记可校验的修改前后版本 | tool |
 | `file.open` | 打开本地文件：注册接管项（priority 链）或把路径交接管链，无人接管降级系统程序。`value_style=value` | ui |
 | `capability.manage` | 经用户授权管理常用工具、技能和钩子，高权限 | tool |
 | `ui.diff.review` | UI 线程取得准备函数，后台准备补丁，回 UI 线程展示。会话失效取消 | ui |
@@ -297,6 +298,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `plugin.deps` | 查询本插件依赖安装状态（缺失清单 / 环境问题）；装依赖仍由市场流程负责 | ui, tool |
 | `command.read` / `command.reload` | 命令列表 / 命令热重载 | ui |
 | `sync.register` | 注册本地目录进入云同步监控（目录内容打包备份到云端，数据外发） | ui |
+| `team.member.open` | 从当前成员会话切换到同一团队的指定成员会话 | ui |
 | `team.read` / `team.send` | 团队成员与运行状态 / 派发任务邮件（send 仅 tool） | ui, tool / **tool** |
 | `team.manage` / `team.spawn` / `action.queue` | 建队退出加人踢人群发 / 为团队拉起成员窗口 / 窗口动作队列只读（peek） | **tool** / ui, tool / **tool** |
 | `team.session` | 团队历史会话恢复 / 归档 / 进入成员会话（跨窗口开标签页） | ui |

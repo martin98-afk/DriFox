@@ -161,6 +161,12 @@ class SqliteStorageEngine:
     def get_file_operations_by_call_id(self, session_id: str, call_id: str):
         return self._store.get_file_operations_by_call_id(session_id, call_id)
 
+    def get_file_operations_for_calls(self, session_id, call_ids):
+        return self._store.get_file_operations_for_calls(session_id, call_ids)
+
+    def remove_file_backups(self, paths):
+        return self._store.remove_file_backups(paths)
+
     def get_all_file_operations(self, session_id: str):
         return self._store.get_all_file_operations(session_id)
 

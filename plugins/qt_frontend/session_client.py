@@ -61,6 +61,8 @@ class Workspace:
     get_workdir = partialmethod(_invoke, "get_workdir")
     set_workdir = partialmethod(_invoke, "set_workdir")
     clear_session = partialmethod(_invoke, "clear_session")
+    get_operations_for_calls = partialmethod(_invoke, "get_operations_for_calls")
+    get_all_operations_for_session = partialmethod(_invoke, "get_all_operations_for_session")
     get_operations_for_preview = partialmethod(_invoke, "get_operations_for_preview")
     is_tracked_operation = partialmethod(_invoke, "is_tracked_operation")
     rollback_operations = partialmethod(_invoke, "rollback_operations")

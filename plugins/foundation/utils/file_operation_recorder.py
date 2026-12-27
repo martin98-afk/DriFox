@@ -7,42 +7,61 @@
 
 import os
 import re
-import shutil
-from dataclasses import dataclass
+import time
+import uuid
+from collections import Counter
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from loguru import logger
 
-# 预编译文件名清理正则
-_SANITIZE_FILENAME_PATTERN = re.compile(r'[<>:"/\\|?*]')
+from ..dependencies import session_records
+from . import file_versions as versions
+from .file_versions import (
+    backup_info,
+    continuous_history,
+    file_lock,
+    plan_restore,
+    read_snapshot,
+    release_version,
+    review_change,
+)
 
 # ── P2-2b 备份配额扫描缓存 ──────────────────────────────
 # 「配额走缓存/增量」落地：enforce_backup_limit 未超限时把 (目录快速签名,
 # total) 记下；下次同签名直接判定未超限返回 []，免掉全量 rglob+逐文件 stat。
 # 签名未捕获的变更（同路径覆盖写，备份命名含时间戳故罕见）后果是少清一轮，
 # 下次任何新增即触发重扫，渐进收敛；超限场景每次全量扫描，FIFO 语义不变。
-_QUOTA_SCAN_CACHE: Dict[str, tuple] = {}
+_QUOTA_SCAN_CACHE: dict[tuple, tuple] = {}
 _QUOTA_SCAN_CACHE_MAX = 8
-# 病态目录防御上限：遍历条目达到该值即对已见集合执行清理并告警。
-# 正常规模（未触上限）行为与逐字节一致；触上限属配额语义（可变面），
-# 表现为渐进清理——本次可能清不到位，下次触发继续。
+# 扫描不完整时不回收，避免清除未扫描版本仍引用的块。
 _QUOTA_SCAN_ENTRY_LIMIT = 200_000
 
-from ..dependencies import session_records
+__all__ = [
+    "FileOperationRecorder",
+    "cleanup_backups_partitioned",
+    "read_snapshot",
+    "release_version",
+    "backup_info",
+    "continuous_history",
+    "plan_restore",
+    "review_change",
+    "file_lock",
+]
 
 
 @dataclass
 class RollbackResult:
     """回滚结果"""
+
     success_count: int = 0
     failed_count: int = 0
-    failed_files: List[str] = None
-
-    def __post_init__(self):
-        if self.failed_files is None:
-            self.failed_files = []
+    failed_files: list[str] = field(default_factory=list)
+    reasons: dict[str, str] = field(default_factory=dict)
+    redo: list[dict] = field(default_factory=list)
 
 
 class FileOperationRecorder:
@@ -56,11 +75,12 @@ class FileOperationRecorder:
     # 主程序不写死工具名——新写工具注册到该 group 即自动纳入备份跟踪。
     TRACKED_OPERATION_GROUP = "文件写入"
 
-    def __init__(self, session_store: Optional[session_records.SessionStore] = None):
+    def __init__(self, session_store=None):
         self._session_store = session_store or session_records.SessionStore.get_instance()
         from .app_paths import get_app_data_dir
+
         # 编辑类备份根目录（顶层两类：edits=编辑类，deletes=删除类，2026-10-21 起）
-        self._backup_base_dir = get_app_data_dir() / "backups" / "edits"
+        self._backup_base_dir = get_app_data_dir().resolve() / "backups" / "edits"
 
     def is_tracked_operation(self, tool_name: str) -> bool:
         """判断是否为需要记录的操作（registry 分组驱动）"""
@@ -74,98 +94,101 @@ class FileOperationRecorder:
             pass
         return False
 
-    # 编辑后备份文件的后缀
     AFTER_BACKUP_SUFFIX = ".after.bak"
 
-    def record_operation(self, session_id: str, call_id: str,
-                        tool_name: str, file_path: str) -> Optional[str]:
-        """
-        记录文件操作前先备份
-
-        Args:
-            session_id: 会话 ID
-            call_id: 工具调用 ID
-            tool_name: 工具名称
-            file_path: 目标文件路径
-
-        Returns:
-            str: 备份文件路径，失败返回 None
-        """
-
-
-        if not self.is_tracked_operation(tool_name):
-            logger.debug(f"[FileRecorder] 工具不在追踪列表: {tool_name}")
-            return None
-
+    def _index(self, session, call, tool, target, backup):
         try:
-            resolved_path = Path(file_path).resolve()
-
-
-            # 如果文件不存在，可能是新建的文件，创建一个空备份文件用于差异比较
-            file_existed = resolved_path.exists()
-            if not file_existed:
-                # 创建备份目录
-                backup_dir = self._backup_base_dir / session_id
-                backup_dir.mkdir(parents=True, exist_ok=True)
-
-                # 生成备份文件名
-                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-                safe_name = self._sanitize_filename(resolved_path.name)
-                call_prefix = call_id[:8] if len(call_id) >= 8 else call_id
-                backup_name = f"{safe_name}_{timestamp}_{call_prefix}.created.bak"
-                backup_path = backup_dir / backup_name
-
-                # 创建一个空的备份文件
-                backup_path.touch()
-                logger.info(f"[FileRecorder] 新文件已创建空备份: {file_path} -> {backup_path}")
-
-                # 记录到数据库
-                self._session_store.record_file_operation(
-                    session_id=session_id,
-                    call_id=call_id,
-                    tool_name=tool_name,
-                    file_path=str(resolved_path),
-                    backup_path=str(backup_path)
-                )
-
-                return str(backup_path)
-
-            # 创建备份目录
-            backup_dir = self._backup_base_dir / session_id
-            backup_dir.mkdir(parents=True, exist_ok=True)
-
-            # 生成备份文件名
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-            safe_name = self._sanitize_filename(resolved_path.name)
-            call_prefix = call_id[:8] if len(call_id) >= 8 else call_id
-            suffix = ".empty.bak" if resolved_path.stat().st_size == 0 else ".bak"
-            backup_name = f"{safe_name}_{timestamp}_{call_prefix}{suffix}"
-            backup_path = backup_dir / backup_name
-
-            # 复制文件到备份
-            shutil.copy2(resolved_path, backup_path)
-            logger.info(f"[FileRecorder] 已备份: {file_path} -> {backup_path}")
-
-            # 记录到数据库
-
-            self._session_store.record_file_operation(
-                session_id=session_id,
-                call_id=call_id,
-                tool_name=tool_name,
-                file_path=str(resolved_path),
-                backup_path=str(backup_path)
+            ok = self._session_store.record_file_operation(
+                session_id=session, call_id=call, tool_name=tool, file_path=str(target), backup_path=str(backup)
             )
+            if ok is False:
+                raise OSError("写入备份索引失败")
+        except Exception:
+            backup.unlink(missing_ok=True)
+            raise
 
+    def _forget(self, session, call, backup):
+        remove = getattr(self._session_store, "remove_file_backups", None)
+        if callable(remove):
+            remove([str(backup)])
+        else:
+            self._session_store.remove_file_operation(session, call)
 
-            return str(backup_path)
+    @contextmanager
+    def edit_transaction(self, session, call, tool, path, before, after):
+        """在提交前持久化前后版本。只撤掉未提交的记录，工具后处理不参与事务。"""
+        target = Path(path).resolve()
+        with file_lock(target):
+            if before == after:
+                yield
+                return
+            state = versions.file_state(target)
+            if versions.current_bytes(target, state) != before:
+                raise ValueError("备份期间文件已变化，未覆盖外部修改")
+            mode = state[3] if state else 0o600
+            with versions.STORE_LOCK:
+                backup = versions.save_version(
+                    self._backup_base_dir, target, before, after, mode=mode, session=session, call=call, tool=tool
+                )
+                self._index(session, call, tool, target, backup)
+                versions._ACTIVE.add(backup)
+            try:
+                yield
+            except BaseException:
+                # 文件可能在原子替换后才抛异常。无法确认未提交时保留凭据。
+                try:
+                    state = versions.file_state(target)
+                    if versions.current_bytes(target, state) == before:
+                        with versions.STORE_LOCK:
+                            self._forget(session, call, backup)
+                            release_version(backup)
+                except Exception as exc:
+                    logger.warning(f"[FileRecorder] 保留未确认的备份 {backup}: {exc}")
+                raise
+            finally:
+                with versions.STORE_LOCK:
+                    versions._ACTIVE.discard(backup)
 
-        except Exception as e:
-            logger.error(f"[FileRecorder] 备份失败: {e}")
-
+    def record_operation(self, session_id: str, call_id: str, tool_name: str, file_path: str) -> Optional[str]:
+        """兼容未提供提交字节的第三方工具，保留其原始 .bak 契约。"""
+        if not self.is_tracked_operation(tool_name):
             return None
+        target = Path(file_path).resolve()
+        with versions.STORE_LOCK:
+            root = self._backup_base_dir / versions.digest(session_id.encode())[:24]
+            root.mkdir(parents=True, exist_ok=True)
+            state = versions.file_state(target)
+            original = versions.current_bytes(target, state)
+            suffix = ".created.bak" if original is None else ".empty.bak" if not original else ".bak"
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            backup = root / f"{timestamp}_{uuid.uuid4().hex}{suffix}"
+            try:
+                versions._publish(backup, original or b"")
+                if state and state[3] & 0o100:
+                    backup.chmod(0o700)
+                self._index(session_id, call_id, tool_name, target, backup)
+            except Exception:
+                backup.unlink(missing_ok=True)
+                raise
+            versions._ACTIVE.add(backup)
+            return str(backup)
 
-    def record_after_operation(self, session_id: str, call_id: str,
-                               tool_name: str, file_path: str) -> Optional[str]:
+    def finish_operation(self, session, call, target, backup, success):
+        """仅在确认没有写入时丢弃失败操作。后处理异常不影响已提交版本。"""
+        with versions.STORE_LOCK:
+            try:
+                current = versions.current_bytes(target, versions.file_state(target))
+                if not success and current == read_snapshot(backup):
+                    self._forget(session, call, backup)
+                    backup.unlink(missing_ok=True)
+                elif current is not None:
+                    versions._publish(backup.with_suffix(".after.bak"), current)
+                else:
+                    versions._publish(backup.with_suffix(".deleted"), b"")
+            finally:
+                versions._ACTIVE.discard(backup)
+
+    def record_after_operation(self, session_id: str, call_id: str, tool_name: str, file_path: str) -> Optional[str]:
         """
         记录文件操作后的备份（用于差异对比）
 
@@ -185,33 +208,27 @@ class FileOperationRecorder:
             resolved_path = Path(file_path).resolve()
 
             # 获取对应的备份路径
-            backup_path = self._get_backup_path(session_id, call_id)
+            backup_path = self._get_backup_path(session_id, call_id, str(resolved_path))
             if not backup_path:
                 logger.warning(f"[FileRecorder] 未找到对应的备份路径: session={session_id}, call={call_id}")
                 return None
 
             backup_file = Path(backup_path)
-            # 生成编辑后备份路径：xxx.bak -> xxx.after.bak
-            after_backup_path = backup_file.with_suffix('.after.bak')
-
-            # 如果文件不存在（被删除），创建空文件
-            if not resolved_path.exists():
-                after_backup_path.touch()
-            else:
-                shutil.copy2(resolved_path, after_backup_path)
-
-            logger.info(f"[FileRecorder] 已备份编辑后: {file_path} -> {after_backup_path}")
-            return str(after_backup_path)
+            self.finish_operation(session_id, call_id, resolved_path, backup_file, True)
+            return str(
+                backup_file.with_suffix(".deleted" if backup_file.with_suffix(".deleted").exists() else ".after.bak")
+            )
 
         except Exception as e:
             logger.error(f"[FileRecorder] 编辑后备份失败: {e}")
             return None
 
-    def _get_backup_path(self, session_id: str, call_id: str) -> Optional[str]:
+    def _get_backup_path(self, session_id: str, call_id: str, path=None) -> Optional[str]:
         """根据 session_id 和 call_id 获取备份路径"""
         operations = self._session_store.get_file_operations_by_call_id(session_id, call_id)
-        if operations:
-            return operations[0].get("backup_path")
+        for op in reversed(operations):
+            if op.get("call_id") == call_id and (not path or op.get("file_path") == path):
+                return op.get("backup_path")
         return None
 
     def _get_after_backup_path(self, backup_path: str) -> str:
@@ -226,17 +243,26 @@ class FileOperationRecorder:
             session_id: 会话 ID
             call_id: 工具调用 ID
         """
-        backup_path = self._get_backup_path(session_id, call_id)
-        if backup_path:
-            self._cleanup_backup_files(backup_path)
-            # 同时清理数据库中的记录
-            self._session_store.remove_file_operation(session_id, call_id)
-            logger.info(f"[FileRecorder] 已清理失败操作的备份: {backup_path}")
+        rows = self._session_store.get_file_operations_by_call_id(session_id, call_id)
+        for op in reversed(rows):
+            if op.get("call_id") != call_id:
+                continue
+            backup = Path(op["backup_path"])
+            if backup.suffix == ".bak" and backup in versions._ACTIVE:
+                target = Path(op["file_path"])
+                with file_lock(target):
+                    self.finish_operation(session_id, call_id, target, backup, False)
+            return
 
     def _cleanup_backup_files(self, backup_path: str):
         """清理备份文件及其对应的编辑后备份"""
         try:
             backup_file = Path(backup_path)
+            versions._ACTIVE.discard(backup_file)
+            if backup_file.suffix in (".dfx", ".pin"):
+                release_version(backup_file)
+                return
+            backup_file.with_suffix(".deleted").unlink(missing_ok=True)
             # 删除主备份文件
             if backup_file.exists():
                 backup_file.unlink()
@@ -272,72 +298,70 @@ class FileOperationRecorder:
 
         return self._session_store.get_all_file_operations(session_id)
 
-    def rollback_operations(self, operations: List[Dict], *, keep_backups: bool = False) -> RollbackResult:
-        """
-        回滚一组操作
+    def get_operations_for_calls(self, session_id, call_ids):
+        query = getattr(self._session_store, "get_file_operations_for_calls", None)
+        if callable(query) and "get_operations_for_preview" not in self.__dict__:
+            return query(session_id, call_ids)
+        return [op for call in call_ids for op in self.get_operations_for_preview(session_id, call)]
 
-        Args:
-            operations: 操作列表（应按时间正序传入）
-            keep_backups: 撤销消息后仍可恢复对话，再次审阅同一份备份
-
-        Returns:
-            RollbackResult: 回滚结果
-        """
+    def rollback_operations(self, operations, *, keep_backups=False, capture_redo=False) -> RollbackResult:
+        """按文件合并撤销。先验证每个版本，实际写入每个文件一次。"""
         result = RollbackResult()
-
-        # 逆序回滚（后执行的操作先回滚）
-        for op in reversed(operations):
+        grouped = {}
+        for op in operations:
+            grouped.setdefault(op["file_path"], []).extend(op.get("_history") or [op])
+        for name, history in grouped.items():
+            target = Path(name)
+            pin = current = None
             try:
-                file_path = op.get("file_path")
-                backup_path = op.get("backup_path")
-
-                if not file_path:
-                    continue
-
-                # 检查备份文件是否存在
-                if not backup_path or not Path(backup_path).exists():
-                    logger.warning(f"[FileRecorder] 备份文件不存在: {backup_path}")
-                    result.failed_count += 1
-                    result.failed_files.append(file_path)
-                    continue
-
-                backup_file = Path(backup_path)
-
-                # 检查是否是新建文件（备份文件为空）
-                is_new_file = backup_file.stat().st_size == 0 and not backup_file.name.endswith(".empty.bak")
-
-                if is_new_file:
-                    # 新建文件的回滚：删除创建的文件
-                    resolved_path = Path(file_path)
-                    if resolved_path.exists():
-                        resolved_path.unlink()
+                with file_lock(target), versions.STORE_LOCK:
+                    backups = [Path(op["backup_path"]) for op in history]
+                    state = versions.file_state(target)
+                    current = versions.current_bytes(target, state)
+                    reviewed = history[0].get("_reviewed")
+                    if reviewed is not None and reviewed != versions.fingerprint(current):
+                        raise ValueError("文件在预览后已变化")
+                    desired = plan_restore(target, backups, current, legacy_review=reviewed is not None)
+                    if history[0].get("_desired") not in (None, versions.fingerprint(desired)):
+                        raise ValueError("还原目标在预览后已变化")
+                    mode = state[3] if state else 0o600
+                    if not state:
+                        first = backups[0]
+                        mode = (
+                            versions.manifest(first)["mode"]
+                            if first.suffix in (".dfx", ".pin")
+                            else first.stat().st_mode & 0o777
+                        )
+                    if capture_redo:
+                        pin = versions.save_version(
+                            self._backup_base_dir, target, current, desired, mode=mode, pin=True
+                        )
+                    versions.atomic_restore(target, current, desired, state, mode)
+                    if pin:
+                        result.redo.append({"file_path": name, "backup_path": str(pin), "version_pin": True})
                     result.success_count += 1
-                    logger.info(f"[FileRecorder] 已删除新建的文件: {file_path}")
-                else:
-                    # 恢复备份文件
-                    resolved_path = Path(file_path)
-                    shutil.copy2(backup_file, resolved_path)
-
-                    result.success_count += 1
-                    logger.info(f"[FileRecorder] 已回滚: {file_path}")
-
-                if not keep_backups:
-                    self._cleanup_backup_files(backup_path)
-
-            except FileNotFoundError:
-                # 文件已被外部删除，跳过
+                    if not keep_backups:
+                        for op in history:
+                            self._cleanup_backup_files(op["backup_path"])
+                        try:
+                            if remove := getattr(self._session_store, "remove_file_backups", None):
+                                remove([op["backup_path"] for op in history])
+                        except Exception as exc:
+                            logger.warning(f"[FileRecorder] 清理已还原版本索引失败: {exc}")
+            except Exception as exc:
                 result.failed_count += 1
-                result.failed_files.append(op.get("file_path", "unknown"))
-                logger.warning(f"[FileRecorder] 文件已被删除，无法回滚: {op.get('file_path')}")
-            except PermissionError as e:
-                result.failed_count += 1
-                result.failed_files.append(op.get("file_path", "unknown"))
-                logger.error(f"[FileRecorder] 权限错误: {e}")
-            except Exception as e:
-                result.failed_count += 1
-                result.failed_files.append(op.get("file_path", "unknown"))
-                logger.error(f"[FileRecorder] 回滚失败: {e}")
-
+                result.failed_files.append(name)
+                result.reasons[name] = str(exc)
+                logger.warning(f"[FileRecorder] 保留工作区和备份 {name}: {exc}")
+                if pin:
+                    # 提交后回读失败时保留撤销前状态，便于离线提取。
+                    try:
+                        if versions.current_bytes(target, versions.file_state(target)) == current:
+                            release_version(pin)
+                        else:
+                            result.redo.append({"file_path": name, "backup_path": str(pin), "version_pin": True})
+                    except OSError, ValueError:
+                        logger.warning(f"[FileRecorder] 已保留还原前版本 {pin}")
         return result
 
     def clear_session(self, session_id: str) -> Tuple[int, List[str]]:
@@ -350,125 +374,140 @@ class FileOperationRecorder:
         Returns:
             Tuple[int, List[str]]: (删除的记录数, 备份文件路径列表)
         """
-        deleted_count, backup_paths = self._session_store.clear_session_file_operations(session_id)
-
-        # 删除备份文件（包括编辑后备份）
-        for backup_path in backup_paths:
-            self._cleanup_backup_files(backup_path)
-
-        # 删除备份目录（如果为空）
-        backup_dir = self._backup_base_dir / session_id
-        if backup_dir.exists() and not any(backup_dir.iterdir()):
-            try:
-                backup_dir.rmdir()
-            except Exception:
-                pass
-
+        with versions.STORE_LOCK:
+            directory = self._backup_base_dir / versions.digest(session_id.encode())[:24]
+            if any(path.parent == directory for path in versions._ACTIVE):
+                raise OSError("当前会话仍有文件正在写入，请稍后清理")
+            deleted_count, backup_paths = self._session_store.clear_session_file_operations(session_id)
+            for backup_path in backup_paths:
+                self._cleanup_backup_files(backup_path)
+            if any(path.endswith(".dfx") for path in backup_paths):
+                _prune(self._backup_base_dir, None)
         return deleted_count, backup_paths
 
-    def _sanitize_filename(self, filename: str) -> str:
-        """移除文件名中不合法的字符"""
-        return _SANITIZE_FILENAME_PATTERN.sub("_", filename)
 
-
-def enforce_backup_limit(backup_base_dir, limit_mb: float, exclude_names: tuple = ()) -> list:
-    """按 mtime 先进先出清理备份，直到总量 <= limit_mb
-
-    - `limit_mb <= 0` 表示**不限制，不做任何清理**（语义变更说明见下）
-    - `limit_mb > 0`：超出上限时按 mtime 从旧到新删到上限内
-    - `exclude_names`：顶层子目录名命中该元组的项整体跳过（用于分治配额，
-      例如编辑类备份清理时排除删除类备份目录）
-
-    返回被删文件路径列表。模块级独立函数：设置页手动触发 / 启动期触发均可调用。
-
-    ⚠ 语义变更（2026-09-21）：旧实现 `limit_mb <= 0` 会**清空全部备份**
-    （因 `limit_bytes > 0` 判断被跳过，全部文件进删除列表）。这对用户是陷阱：
-    想"设为 0 表示不限制"，结果备份被全删。现统一为"0 = 不限"，与 Docker
-    `--memory=0`、多数限流配置的 0 语义一致；且不再依赖调用方自觉加
-    `if limit > 0` 包壳（任何新调用方漏判都会全删备份 —— 现在的实现自处理）。
-
-    P2-2b 配额扫描（2026-11-15）：
-    - 未超限判定走目录快速签名缓存：同签名且上次未超限 → 直接返回 []，
-      免掉全量 rglob + 逐文件 stat（正常规模返回集合不变：与"确实未超限"
-      时原实现一致）。
-    - 单遍流式扫描：path/size/mtime 一次 stat 收齐，删除排序不再二次 stat。
-    - 遍历条目上限 `_QUOTA_SCAN_ENTRY_LIMIT`：病态目录防无界；触上限时对
-      已见集合执行 FIFO 清理并告警，本次可能清不到位、下次触发继续（渐进收敛）；
-      不写缓存（超大目录状态易变）。未触上限行为与原实现逐字节一致。
-    """
+def enforce_backup_limit(backup_base_dir, limit_mb: float, exclude_names: tuple = (), *, session_store=None) -> list:
+    """按版本时间回收。0 表示不限。旧快照成对处理，块只在最后一份引用删除后回收。"""
     base = Path(backup_base_dir)
-    if not base.exists():
+    if float(limit_mb) <= 0 or not base.is_dir():
         return []
-    if float(limit_mb) <= 0:  # 0 = 不限：不做任何清理
-        return []
-    limit_bytes = int(float(limit_mb) * 1024 * 1024)
-
-    # 配额扫描缓存：签名未变且上次未超限 → 未超限结论对同一文件集依然成立
-    cache_key = str(base)
-    try:
-        sig = _dir_quick_signature(base)
-        cached = _QUOTA_SCAN_CACHE.get(cache_key)
-        if sig and cached is not None and cached[0] == sig and cached[1] <= limit_bytes:
-            return []
-    except OSError:
-        sig = None
-
-    excluded = tuple(str(n) for n in exclude_names) if exclude_names else ()
-    files_meta: list = []  # (path, size, mtime)；stat 失败的文件 size/mtime 记 None，仍参与删除尝试
-    total = 0
-    seen = 0
-    truncated = False
-    try:
-        for f in base.rglob("*"):
-            if not f.is_file():
-                continue
-            if excluded and _has_excluded_ancestor(f, base, excluded):
-                continue
-            try:
-                st = f.stat()
-                size, mtime = st.st_size, st.st_mtime
-            except OSError:
-                size, mtime = None, None
-            files_meta.append((f, size, mtime))
-            if size is not None:
-                total += size
-            seen += 1
-            if seen >= _QUOTA_SCAN_ENTRY_LIMIT:
-                truncated = True
-                break
-    except OSError as e:
-        logger.warning(f"[FileRecorder] 备份目录扫描失败: {e}")
-        return []
-
-    if truncated:
-        logger.warning(
-            f"[FileRecorder] 备份目录遍历达到条目上限 {_QUOTA_SCAN_ENTRY_LIMIT}，"
-            f"本次仅对已扫描部分执行配额清理，剩余超限部分留待下次触发"
-        )
-    elif not truncated and total <= limit_bytes:
-        # 完整扫描且未超限：记录签名缓存，下次免扫
-        if sig:
-            if len(_QUOTA_SCAN_CACHE) >= _QUOTA_SCAN_CACHE_MAX:
-                _QUOTA_SCAN_CACHE.clear()
-            _QUOTA_SCAN_CACHE[cache_key] = (sig, total)
-        return []
-
-    removed: list = []
-    # mtime 缺失（首次 stat 失败）排最前优先尝试；原实现排序时二次 stat 失败会直接抛错
-    for f, size, mtime in sorted(files_meta, key=lambda t: t[2] if t[2] is not None else 0):
-        if total <= limit_bytes:
-            break
+    with versions.STORE_LOCK:
+        removed = _prune(base.resolve(), int(float(limit_mb) * 1024 * 1024), exclude_names)
+    paths = [str(p) for p in removed if p.suffix in (".dfx", ".bak") and not p.name.endswith(".after.bak")]
+    if paths:
         try:
-            if size is None:
-                size = f.stat().st_size
-            f.unlink()
-            if size is not None:
-                total -= size
-            removed.append(f)
-        except OSError as e:
-            logger.warning(f"[FileRecorder] 备份清理失败: {f} ({e})")
-    if removed:
-        logger.info(f"[FileRecorder] 备份 FIFO 清理 {len(removed)} 个文件，剩余 {total / 1024 / 1024:.1f} MB")
+            from .app_paths import get_app_data_dir
+
+            if session_store is None and base.resolve() == get_app_data_dir().resolve() / "backups":
+                session_store = session_records.SessionStore.get_instance()
+            if remove := getattr(session_store, "remove_file_backups", None):
+                remove(paths)
+        except Exception as exc:
+            logger.warning(f"[FileRecorder] 过期备份索引清理失败: {exc}")
+    return removed
+
+
+def _prune(base, limit, excluded=()):
+    """limit=None 仅清扫不可达对象。遍历不完整时绝不根据不完整的引用表删除对象。"""
+    cache_key = str(base), tuple(excluded)
+    sig = _dir_quick_signature(base)
+    cached = _QUOTA_SCAN_CACHE.get(cache_key)
+    if limit is not None and sig and cached and cached[0] == sig and cached[1] <= limit:
+        return []
+
+    sizes, times, groups, records = {}, {}, {}, {}
+    objects = set()
+    references = Counter()
+    total = 0
+
+    def fail(exc):
+        raise exc
+
+    try:
+        for directory, subdirs, names in os.walk(base, onerror=fail):
+            folder = Path(directory)
+            if folder == base:
+                subdirs[:] = [name for name in subdirs if name not in excluded]
+            for name in names:
+                path = folder / name
+                if path.is_symlink() or not path.is_file() or name.startswith(".pending-"):
+                    continue
+                if len(sizes) >= _QUOTA_SCAN_ENTRY_LIMIT:
+                    logger.warning("[FileRecorder] 备份记录过多，跳过本次清理以保护共享版本")
+                    return []
+                info = path.stat()
+                sizes[path] = info.st_size
+                total += info.st_size
+                if path.parent.parent.name == ".objects":
+                    objects.add(path)
+                    continue
+                if path.suffix in (".dfx", ".pin"):
+                    record = versions.manifest(path)
+                    blocks = {
+                        versions.object_path(path.parent.parent, key)
+                        for side in ("before", "after")
+                        for key in (record[side] or {}).get("blocks", ())
+                    }
+                    references.update(blocks)
+                    records[path] = blocks
+                    if path.suffix == ".pin" and time.time_ns() - record["created"] < 48 * 3600 * 10**9:
+                        continue
+                    times[path] = record["created"]
+                    groups[path] = [path]
+                else:
+                    primary = path
+                    if name.endswith(".after.bak"):
+                        primary = path.with_name(name.removesuffix(".after.bak") + ".bak")
+                    elif name.endswith(".deleted"):
+                        primary = path.with_suffix(".bak")
+                    groups.setdefault(primary, []).append(path)
+                    if primary == path or primary not in times:
+                        stamp = re.search(r"(\d{8}_\d{6}_\d{6})_", primary.name)
+                        times[primary] = info.st_mtime_ns
+                        if stamp:
+                            try:
+                                dt = datetime.strptime(stamp[1], "%Y%m%d_%H%M%S_%f")
+                                times[primary] = int(dt.timestamp() * 1e9)
+                            except ValueError:
+                                pass
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        logger.warning(f"[FileRecorder] 无法确认完整的版本引用，跳过清理: {exc}")
+        return []
+
+    removed = []
+
+    def drop(path):
+        nonlocal total
+        try:
+            path.unlink()
+        except OSError as exc:
+            logger.warning(f"[FileRecorder] 备份清理失败: {path} ({exc})")
+            return False
+        total -= sizes[path]
+        removed.append(path)
+        return True
+
+    for path in objects.difference(references):
+        drop(path)
+    for primary in sorted(groups, key=times.__getitem__):
+        if primary in versions._ACTIVE:
+            continue
+        if primary.suffix != ".pin" and (limit is None or total <= limit):
+            continue
+        # 先移除主记录。若受权限保护，仍保留完整配对和所有共享对象。
+        if primary in sizes and not drop(primary):
+            continue
+        for path in groups[primary]:
+            if path != primary:
+                drop(path)
+        for block in records.get(primary, ()):
+            references[block] -= 1
+            if not references[block] and block in objects:
+                drop(block)
+    if sig and not removed and limit is not None and total <= limit and not any(p.suffix == ".pin" for p in records):
+        if len(_QUOTA_SCAN_CACHE) >= _QUOTA_SCAN_CACHE_MAX:
+            _QUOTA_SCAN_CACHE.clear()
+        _QUOTA_SCAN_CACHE[cache_key] = (sig, total)
     return removed
 
 
@@ -524,22 +563,8 @@ def _dir_quick_signature(base: Path) -> tuple:
             try:
                 rel = dp.relative_to(base).as_posix()
                 sig.append((rel, dp.stat().st_mtime_ns))
-            except (OSError, ValueError):
+            except OSError, ValueError:
                 continue
     except OSError:
         return ()
     return tuple(sorted(sig))
-
-
-def _has_excluded_ancestor(path: Path, base: Path, excluded: tuple) -> bool:
-    """判断 path 是否位于 base 下某个被排除的顶层子目录内
-
-    只看**顶层段**（base 的直接子目录名），不做任意层级匹配——否则
-    `a/deleted/b.bak` 这类深层同名目录也会被误排除。
-    """
-    try:
-        rel = path.relative_to(base)
-    except ValueError:
-        return False
-    parts = rel.parts
-    return bool(parts) and parts[0] in excluded

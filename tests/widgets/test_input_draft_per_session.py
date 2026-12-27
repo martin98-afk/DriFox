@@ -259,3 +259,21 @@ def test_input_after_first_send_belongs_to_streaming_session_before_user_is_save
     assert host._input_draft_key(session=SimpleNamespace(session_id="sid-b")) == "__draft__:"
     host._is_streaming = False
     assert host._input_draft_key(session=SimpleNamespace(session_id="sid-a")) == "__draft__:"
+
+
+def test_team_members_keep_independent_drafts_before_their_first_mail():
+    host = _make_host()
+    leader = SimpleNamespace(session_id="sid-a", metadata={"team": {"run_id": "run"}}, messages=[])
+    plan = SimpleNamespace(session_id="sid-b", metadata={"team": {"run_id": "run"}}, messages=[])
+    host.session_manager = _FakeSessionManager(leader)
+    host.input_area.setPlainText("先核对")
+    assert host._input_draft_texts == {"sid-a": "先核对"}
+    host.session_manager.current = plan
+    host._restore_input_draft_for_session("sid-b")
+    assert host.input_area.toPlainText() == ""
+    host.input_area.setPlainText("成员自己的草稿")
+    leader.messages.append({"role": "user", "content": "自动收到的首封邮件", "_hook_event": "TeamMail"})
+    host.session_manager.current = leader
+    host._restore_input_draft_for_session("sid-a")
+    assert host.input_area.toPlainText() == "先核对"
+    assert host._input_draft_texts == {"sid-a": "先核对", "sid-b": "成员自己的草稿"}

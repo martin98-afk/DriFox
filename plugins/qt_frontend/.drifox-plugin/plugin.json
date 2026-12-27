@@ -701,6 +701,13 @@
           "ui"
         ]
       },
+      "team.member.open": {
+        "level": "medium",
+        "summary": "从当前成员会话进入同一团队的指定成员会话",
+        "surfaces": [
+          "ui"
+        ]
+      },
       "team.session": {
         "level": "high",
         "summary": "团队历史会话的恢复/归档/成员会话进入（跨窗口开标签页，破坏性）",

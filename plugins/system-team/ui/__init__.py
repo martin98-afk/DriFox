@@ -8,4 +8,7 @@ def _factory(host):
 
 
 def register_ui(registry):
+    from .mail_quote import register_team_mail
+
+    register_team_mail(registry)
     registry.register_slot_entry("drawer:composer", "system-team", "system-team", payload=_factory)

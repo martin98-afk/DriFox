@@ -257,7 +257,7 @@
       },
       "team.manage": {
         "level": "high",
-        "summary": "管理团队：建队/退出/加人/踢人/群发",
+        "summary": "管理团队、群发任务和由当前 Leader 审批成员的单次工具请求",
         "surfaces": [
           "tool"
         ],

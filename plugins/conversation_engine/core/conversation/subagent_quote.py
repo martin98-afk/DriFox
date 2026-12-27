@@ -36,6 +36,8 @@ def visible_reply(text: str) -> str:
     depth = start = 0
     for marker in _REPLY_MARKER.finditer(text):
         if delimiter := marker[1]:
+            if depth:
+                continue  # 思考里未配对的 Markdown 标记不能吞掉后续公开答复
             if not code:
                 code = delimiter
             elif delimiter == code:
@@ -60,7 +62,7 @@ def visible_reply(text: str) -> str:
 
 def public_mail_content(text: str, mail: dict | None) -> tuple[str, dict | None]:
     """兼容旧收件箱和存档。同步替换模型正文与展示信封，保留投递号和任务指令。"""
-    raw = mail.get("body") if mail else None
+    raw = mail.get("body") if isinstance(mail, dict) else None
     if isinstance(raw, str) and raw:
         reply = visible_reply(raw) or "无执行结果"
         if reply != raw:

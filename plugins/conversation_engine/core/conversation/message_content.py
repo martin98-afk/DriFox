@@ -104,6 +104,11 @@ def _msg_feature(msg: Any):
             msg.get("role", ""),
             user_turn_id(msg),
             msg.get("_delivery_id", ""),
+            (
+                (team.get("id"), team.get("from_window"), team.get("to_window"))
+                if isinstance(team := msg.get("_team_mail"), dict)
+                else None
+            ),
             str(msg.get("timestamp") or ""),
             msg.get("ts_ms") if isinstance(msg.get("ts_ms"), (int, str)) else None,
             msg.get("_hook_event", ""),
@@ -967,6 +972,8 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
             normalized["_identity"] = clean_identity
     if isinstance(message.get("_subagent_mail"), dict) and message["_subagent_mail"]:
         normalized["_subagent_mail"] = dict(message["_subagent_mail"])
+    if role == "user" and message.get("_hook_event") == "TeamMail" and message.get("_team_mail"):
+        normalized["_team_mail"] = team_mail_envelope(message["_team_mail"])
 
     if role == "assistant":
         content = content_to_text(message.get("content", ""))
@@ -1124,7 +1131,8 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
         # （内容为 📨 + 任务邮件 但无标记）在此补 _hook_event="TeamMail"，
         # 使 F2/F4 统一的 round 口径对旧数据生效。assistant 分支（L725 前）
         # 不启用 TeamMail 识别，避免 AI 回复引用邮件文本被误标。
-        _fill_hook_event = _check_hook_content(normalized.get("content", ""), include_team_mail=True)
+        # 现代输入已有独立 turn_id。用户粘贴一封邮件的原文不能变成可跳转的来信。
+        _fill_hook_event = _check_hook_content(normalized.get("content", ""), include_team_mail=not turn_id)
         if _fill_hook_event is not None:
             normalized["_hook_event"] = _fill_hook_event
             message["_hook_event"] = _fill_hook_event
@@ -1317,7 +1325,7 @@ def get_user_round_ranges(
     # 跳过 hook 合成消息（如 Stop block 续命注入的 user 消息），
     # 不作为 round 起点。续命回复纳入前一个真实 user round 范围，
     # 与 build_node_preview_data 的节点过滤保持一致。
-    # TeamMail 分两种形态：流式 hook 注入的邮件不渲染也不占 round（口径与
+    # TeamMail 分两种形态：流式 hook 注入的邮件只渲染引用、不占 round（口径与
     # 渲染 batch 一致，否则撤回/删除按 round_index 定位会错删）；非流式的
     # 普通任务邮件是真实用户消息，照常占 round。判据见 _is_hook_message。
     user_indices = [
@@ -1369,7 +1377,33 @@ _SYSTEM_REMINDER_BLOCK_PATTERN = re.compile(
 # 流式 hook 注入的团队邮件标签：_format_hook_output("TeamMail", ..., 
 # wrap_system_reminder=False) 生成 `<team-mail-hook>…</team-mail-hook>`。
 # 非流式的普通任务邮件是纯文本 `📨 …`，不带该标签（仍应渲染）。
-_TEAM_MAIL_HOOK_TAG = re.compile(r"<team-mail-hook>", re.IGNORECASE)
+_TEAM_MAIL_HOOK_TAG = re.compile(r"<team-?mail-hook>", re.IGNORECASE)
+_TEAM_HEADER = re.compile(r"^📨\s*(?:\*\*)?来自\s*\[([^\]\n]+)\]\s*的任务邮件[：:](?:\*\*)?\s*")
+_TEAM_INSTRUCTION = "（以上是系统自动注入的团队成员任务邮件，请根据上下文酌情处理）"
+
+
+def team_mail_envelope(mail: Any) -> dict:
+    """只带会话路由字段。模型仍收到原来的短标签，正文不在信封里重复落库。"""
+    if not isinstance(mail, dict):
+        return {}
+    keys = ("id", "from_agent", "from_window", "from_run_id", "to_window", "to_run_id")
+    return {key: str(mail[key]) for key in keys if mail.get(key)}
+
+
+def extract_team_quote_meta(message: dict) -> dict | None:
+    """普通任务和流式投递使用相同的公开正文，原始输入仍供模型和撤销使用。"""
+    if message.get("role") != "user" or message.get("_hook_event") != "TeamMail":
+        return None
+    text = content_to_text(message.get("content", "")).strip()
+    if tag := _TEAM_MAIL_HOOK_TAG.match(text):
+        text = text[tag.end() :].removesuffix("</" + tag[0][1:]).strip()
+        text = text.removesuffix(_TEAM_INSTRUCTION).strip()
+    header = _TEAM_HEADER.match(text)
+    if not header or not (body := text[header.end() :].strip()):
+        return None
+    meta = team_mail_envelope(message.get("_team_mail"))
+    event = message.get("_delivery_id") or (f"team-mail:{meta['id']}" if "id" in meta else user_turn_id(message))
+    return {**meta, "label": header[1], "body": body, "event_id": str(event or "")}
 
 
 def strip_system_reminder(text: str) -> str:
@@ -1388,7 +1422,7 @@ def _is_team_mail_text(text: str) -> bool:
     新消息注入路径已带 `_hook_event="TeamMail"` 标记（F1 相关），此处仅用于
     迁移**无标记的历史 TeamMail 消息**（恢复/加载旧数据时），让其 round 口径
     与显示/保存判定一致：非流式普通邮件计入 user round；流式注入形态另由
-    内容里的 `<team-mail-hook>` 标签识别为 hook（不渲染、不占 round）。
+    内容里的 `<team-mail-hook>` 标签识别为 hook（只显示引用、不占 round）。
 
     实际消息格式（两种已知变体均以 📨 开头 + 含"任务邮件"）：
     - main_widget._process_team_task（非流式）：`📨 **来自 [build@win_01] 的任务邮件：**`
@@ -1444,7 +1478,7 @@ def _is_hook_injected_team_mail(msg: Dict[str, Any]) -> bool:
 
     TeamMail 标记同时用于两种形态，显示语义相反：
     - _inject_team_mail_as_hook（流式中）：_format_hook_output 生成
-      `<team-mail-hook>…</team-mail-hook>`，系统投递的任务输入——不渲染卡片、
+      `<team-mail-hook>…</team-mail-hook>`，系统投递的任务输入只显示引用、
       不进提问刻度/时间线、不占 user round；
     - _process_team_task（非流式）：纯文本 `📨 **来自 […] 的任务邮件：**`，
       作为真实用户消息正常渲染。
@@ -1587,13 +1621,19 @@ def group_messages_for_display(
         if role == "system":
             continue
         if _is_hook_injected_team_mail(msg):
-            # 流式 hook 注入的团队邮件不显示为卡片，但仍作为回复批次边界：
-            # 否则多轮邮件触发的 assistant 回复会被合并进同一张卡片
-            # （模型/耗时/操作全混在一起）。非流式的普通任务邮件不在此列，
-            # 会走下面的 user 分支正常渲染。
+            # 仍以流式来信划分回复批次。引用放在回复前，不新增提问或撤回轮次。
             if current_batch:
                 batches.append(current_batch)
                 current_batch = []
+            if meta := extract_team_quote_meta(msg):
+                pending_quotes.append({
+                    "role": "assistant",
+                    "content": "",
+                    "timestamp": msg.get("timestamp", ""),
+                    "_team_quote": True,
+                    "_quote_meta": meta,
+                    "_quote_delivery_id": meta["event_id"],
+                })
             continue
         # 子代理投递给主智能体的消息：在上下文原位插为「内联引用段」块，
         # 不切分前后 OPEN assistant 批次（复用同一张助手卡渲染 custom 块），

@@ -24,8 +24,14 @@ class AgentTurn:
         execute_tools: Callable[[], bool | None],
         finish: Callable[[], bool | None],
         cancelled: Callable[[], bool],
+        *,
+        temporary: bool = False,
+        turn_id: str = "",
     ):
         self.session_id = session_id
+        self.temporary = temporary
+        self.turn_id = turn_id
+        self.audit = None
         self._infer = infer
         self._execute_tools = execute_tools
         self._finish = finish
@@ -49,6 +55,12 @@ class AgentTurn:
         if self._next != action:
             raise RuntimeError(f"本轮应执行 {self._next}，无法调用 {action}")
         self._next = "busy"
+
+    def bind_audit(self, audit) -> None:
+        """在首次推理前绑定本轮的上下文、工具审批及结果观察器。"""
+        if get_ident() != self._owner or self.steps or self._next != "infer" or self.audit is not None:
+            raise RuntimeError("本回合已经开始或已绑定审计")
+        self.audit = audit
 
     def infer(self) -> AgentStep | None:
         self._take("infer")
@@ -75,6 +87,7 @@ class AgentTurn:
         self._infer = lambda: None
         self._execute_tools = self._finish = lambda: False
         self._cancelled = lambda: True
+        self.audit = None
 
 
 class AgentRuntime(Protocol):

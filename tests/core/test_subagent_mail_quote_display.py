@@ -466,3 +466,11 @@ def test_worker_pre_written_delivery_consumed_by_model_with_no_session_duplicate
 
 def test_changed_files_are_syntactically_valid_and_preserve_crlf_if_already_crlf():
     ast.parse(Path(__file__).read_text("utf-8"))
+
+
+def test_live_old_quote_uses_worker_rules_for_nested_and_incomplete_thoughts():
+    plugin = _load_from(SUBAGENT_DIR / "ui" / "mail_quote.py")
+    body = "前缀<think>片段一<think>片段二</think>片段三</think>公开答复"
+    rendered = plugin.render_subagent_mail_quote({"body": body})
+    assert "片段" not in rendered and "前缀公开答复" in rendered
+    assert "无执行结果" in plugin.render_subagent_mail_quote({"body": "<THINK>只返回思考"})

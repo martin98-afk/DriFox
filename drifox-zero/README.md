@@ -163,7 +163,60 @@ asyncio.run(main())
 - `ctx.task(work)` 接收协程或返回协程的无参函数。卸载时先设置 `ctx.signal`，再取消仍未结束的默认任务，等待它们和依赖方收尾，最后逆序清理异步资源。`cancel=False` 适用于自行响应信号的任务。忽略退出信号且拒绝取消的任务会阻塞卸载。
 - 使用 `await fork.set_inject(...)`、`await fork.settle()`、`await fork.dispose()` 与 `await root.adispose()` 等待状态稳定。同步 `root.dispose()` 可发出关闭请求。需要等待收尾时，在创建挂载的循环退出前调用 `adispose()`。
 - `validate=` 可以接收同步或异步函数。返回值是生效的配置，异常表示拒绝。并发更新时，较晚通过验证的配置优先，已被取代的请求会收到 `UpdateSupersededError`。较晚的无效更新不会挤掉仍在等待的有效请求。
-- 异步挂载的 `ctx.accept` 支持异步处理器。未覆盖的字段或返回 `False` 会触发重启。校验失败保留旧实例。重启后新入口执行失败会进入 `failed`，已经释放的资源不会复原。目录加载器仍使用同步的 `apply` 或 `register_services`。
+- 直接异步挂载的 `ctx.accept` 支持异步处理器。未覆盖的字段或返回 `False` 会触发重启。首次挂载失败时向调用方抛错。已有实例重启时，候选版本先在独立作用域内初始化。发布前 `fork.status` 为 `updating`，旧配置、服务及退出信号保持原状。候选入口抛错、服务冲突、更新被取消时，旧版本继续运行。成功提交才切换配置和服务、撤销旧引用并等待旧实例退出。
+- 试载期可能同时存在两个实例。独占端口、进程外写入和原地更新处理器已做的改动无法自动恢复。清理器应幂等，独占资源可由稳定的宿主服务持有。依赖本身消失时仍会撤销相应服务。
+
+### 从目录加载异步插件
+
+同一目录可以混用同步和异步服务。普通进程内插件的清单、能力名和服务目录不变。下面是 `sample/services/__init__.py` 的示例，清单需声明 `service.sample:read`。
+
+```python
+async def apply(ctx):
+    ctx.provide("read", lambda: 42)
+    ctx.task(ctx.signal.wait, cancel=False)
+
+async def __drifox_health__():
+    return True
+```
+
+已有事件循环的宿主用 `await main()`。独立进程可以直接运行以下示例。
+
+```python
+from drifox_zero import PluginManager, run
+
+async def main():
+    manager = PluginManager("plugins")
+    try:
+        root = await manager.start_async()
+        assert root["sample:read"]() == 42
+        changed = await manager.reload_changed_async(["sample"])
+        assert changed == ()
+        await manager.unload_async("sample")
+        await manager.enable_async("sample")
+        await manager.reload_async("sample")
+    finally:
+        await manager.aclose()
+
+run(main())
+```
+
+- `start_async()` 扫描目录，`reload_changed_async(names)` 核对指定目录并返回实际变化的名字，`reload_async(name)` 强制重新加载。单个管理器绑定启动它的循环。同一个批次内会试载受影响的 `inject` 依赖链。并发或递归提交会抛出 `RuntimeError`。目录中存在已加载的异步插件时，请继续使用异步更新方法。
+- 支持 `async def apply(ctx[, config])` 和 `async def register_services(pool)`。前者支持 `inject`、可选依赖、`ctx.task` 和异步清理。二者均可返回一个清理函数。普通函数经装饰后返回协程时，可在模块中显式标记 `__drifox_async__ = True`。可选的 `__drifox_health__` 可以同步或异步执行，须返回 `True`。
+- 磁盘配置的异步入口按新实例试载。初始化、健康检查、候选依赖、源码和清单复核通过后一次发布。旧服务保持到切换时，新服务失败或取消时会清理候选实例。尚未满足的必需依赖允许插件等待。外部宿主补齐或撤销服务后，可用 `await manager.settle()` 等待重绑和清理。
+- 目录扫描和多文件复核交给工作线程。模块导入、同步回调及最后的源码检查仍有同步开销。耗时的阻塞操作应由插件自行转移到合适的执行器。独立进程服务、Qt 界面和桌面监听器沿用各自的入口约定。
+- 始终使用 `await manager.aclose()` 等待异步清理完成。清理器需要的资源应在初始化时取得。已撤权的上下文不能再申请新的宿主调用。提交后旧实例的清理出错会报告异常，已发布的新版本继续提供服务。
+
+### 独立进程的默认循环
+
+独立进程可用 `from drifox_zero import run` 和 `run(main())` 代替示例末尾的 `asyncio.run(main())`。它负责创建和关闭事件循环，支持显式传入 `loop_factory=` 及 `debug=`。直接使用标准库时也可以显式传入相同的工厂。
+
+```python
+from drifox_zero import standalone_loop
+
+asyncio.run(main(), loop_factory=standalone_loop)
+```
+
+在 macOS 上，少量 I/O 使用标准库 `SelectSelector`。超过 32 个登记的描述符或遇到 `select` 不支持的描述符时，将现有登记一次性迁移到系统默认选择器。计数包含事件循环的内部唤醒管道。其他平台调用 `asyncio.new_event_loop()`。该选项不会更改全局策略。使用现有 Qt 或 asyncio 循环的宿主直接在原循环中调用 `await root.plugin_async(...)`。实际收益取决于事件循环和同时监听的 I/O。
 
 ## 事件分发
 

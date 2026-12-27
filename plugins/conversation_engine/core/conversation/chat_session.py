@@ -27,6 +27,7 @@ from .message_content import (
     consolidate_messages,
     invalidate_consolidate_cache,
     normalize_message,
+    team_mail_envelope,
     user_turn_id,
 )
 from ...dependencies import base_tokens
@@ -337,6 +338,8 @@ class ChatSession:
         hook_event = kwargs.get("_hook_event")
         if hook_event:
             msg["_hook_event"] = hook_event
+        if hook_event == "TeamMail" and kwargs.get("_team_mail"):
+            msg["_team_mail"] = team_mail_envelope(kwargs["_team_mail"])
         sm_meta = kwargs.get("_subagent_mail")
         if isinstance(sm_meta, dict) and sm_meta:
             msg["_subagent_mail"] = dict(sm_meta)

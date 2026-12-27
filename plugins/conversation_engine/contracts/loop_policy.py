@@ -30,6 +30,8 @@ SCOPE_SUBAGENT = "subagent"
 
 class LoopDecision(Enum):
     CONTINUE = "continue"
+    WARN = "warn"  # 仅提示模型，仍允许工具调用
+    REDIRECT = "redirect"  # 给模型换方案的机会，拦截原样重放
     STOP = "stop"
 
 

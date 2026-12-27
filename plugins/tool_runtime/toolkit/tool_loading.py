@@ -20,7 +20,7 @@ _DIRECT = _DISCOVERY | {
     "manage_capabilities",
     "websearch",
 }
-_TEAM = {"team_manage", "team_task", "team_send_message"}
+_TEAM = {"team_manage", "team_task", "team_send_message", "team_review_permission"}
 
 
 def pinned_names(settings) -> set[str]:

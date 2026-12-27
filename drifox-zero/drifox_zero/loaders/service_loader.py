@@ -134,7 +134,7 @@ def _unload(reg, name):
         scope.close()
 
 
-def _stage(reg, plugin, scope, *, standalone, surface):
+def _stage(reg, plugin, scope, *, standalone, surface, runtime=None):
     from drifox_zero.capabilities.catalog import expand
     from drifox_zero.context import Context
 
@@ -148,6 +148,8 @@ def _stage(reg, plugin, scope, *, standalone, surface):
         stage(plugin, pool, scope)
         return
     module = _Packages.stage(plugin, scope)
+    if runtime is not None and runtime.stage(module, scope, pool, plugin):
+        return
     if hasattr(module, "apply"):
         from copy import deepcopy
         from weakref import ref
@@ -156,6 +158,10 @@ def _stage(reg, plugin, scope, *, standalone, surface):
         # 插件可以保留和修改收到的配置，不能反向改写用于下一次比对的清单。
         args = [deepcopy(plugin.manifest["config"])] if "config" in plugin.manifest else []
         fork = ctx.plugin(module, *args, name=plugin.name)
+        if runtime is not None and (fork.required or fork.optional):
+            from ..capabilities.catalog import service_owner
+
+            scope.inject_owners = {service_owner(ctx._id(key)) for key in (*fork.required, *fork.optional)}
         if standalone and args:
             scope.config_fork = ref(fork)
     elif callable(getattr(module, "register_services", None)):
@@ -164,6 +170,8 @@ def _stage(reg, plugin, scope, *, standalone, surface):
         raise TypeError(f"{plugin.name} 缺少 apply 或 register_services 入口")
     from ._entrypoint import check_health
 
+    if scope.pending_setups.health is not None:
+        return
     if scope.pending_setups.injections:
         scope.pending_setups.health = lambda: check_health(module)
     else:
@@ -171,6 +179,16 @@ def _stage(reg, plugin, scope, *, standalone, surface):
 
 
 def _load_batch(reg, plugins, *, standalone=False, remove=(), owner=None, current=None):
+    steps = _batch_steps(reg, plugins, standalone=standalone, remove=remove, owner=owner, current=current)
+    try:
+        next(steps)
+    except StopIteration as result:
+        return result.value
+    steps.close()
+    raise RuntimeError("异步服务请使用 start_async 或 reload_async")
+
+
+def _batch_steps(reg, plugins, *, standalone=False, remove=(), owner=None, current=None, runtime=None):
     """先验证所有候选入口，再一次性切换作用域。失败时之前的实例继续工作。"""
     from drifox_zero.capabilities.services import prepare_swap
 
@@ -213,11 +231,19 @@ def _load_batch(reg, plugins, *, standalone=False, remove=(), owner=None, curren
             scope = candidates[plugin.name] = PluginScope(plugin.name, "services")
             scope.pending_setups = ServiceSetups()
             scope._service_inputs = {}
-            _stage(reg, plugin, scope, standalone=standalone, surface=surface)
-        validate = prepare_injections(reg, previous, candidates)
+            _stage(reg, plugin, scope, standalone=standalone, surface=surface, runtime=runtime)
+            if (setup := scope.pending_setups.async_setup) is not None:
+                scope.pending_setups.async_setup = None
+                yield setup
+        validate = yield from prepare_injections(reg, previous, candidates)
         for scope in candidates.values():
-            if scope.pending_setups.health is not None:
-                scope.pending_setups.health()
+            if (check := scope.pending_setups.health) is not None:
+                if runtime is None:
+                    check()
+                else:
+                    yield check
+        if runtime is not None and runtime.needs_scan(candidates):
+            yield runtime.recheck
         # 整批注册、健康检查完成后统一复核。后一个插件也可能改写先前入口或子模块。
         for plugin in plugins:
             scope = candidates[plugin.name]

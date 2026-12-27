@@ -182,6 +182,11 @@
           "open"
         ]
       },
+      "file.history": {
+        "level": "low",
+        "summary": "为当前文件工具提交登记可校验的前后版本",
+        "surfaces": ["tool"]
+      },
       "state.kv": {
         "level": "none",
         "summary": "窗口级 KV 存储（无系统权限）",

@@ -137,7 +137,7 @@ def cli_case(folder, kind, rounds):
             # 过期后即使已收到下一次调用，也不能再执行它。
             require(scenario.requests == 2, "未触发慢响应")
         elif kind != "small":
-            expected = {"rounds": 3, "stall": 8}.get(kind, count)
+            expected = {"rounds": 3, "stall": 10}.get(kind, count)  # 8 次真实执行 + 2 次拦截
             require(scenario.step == expected, f"工具数 {scenario.step}，预期 {expected}")
         if kind in ("fault", "compact", "kill", "default"):
             scenario.resume = True

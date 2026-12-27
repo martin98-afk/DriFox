@@ -205,7 +205,7 @@ def test_clean_btn_noop_when_limit_zero(isolated_cfg, data_dir, monkeypatch):
     assert calls == [], "0 = 不限时不得执行清理"
 
 
-def test_clean_btn_calls_cleanup_partitioned(isolated_cfg, data_dir, monkeypatch):
+def test_clean_btn_calls_cleanup_partitioned(isolated_cfg, data_dir, monkeypatch, qtbot):
     """点清理 → 调 cleanup_backups_partitioned 且路径指向 backups 根、limit 传当前值"""
     calls = []
     import plugins.foundation.utils.file_operation_recorder as rec_mod
@@ -218,6 +218,10 @@ def test_clean_btn_calls_cleanup_partitioned(isolated_cfg, data_dir, monkeypatch
     card = _make_card()
     card.backup_limit_spin.setValue(777)
     card._on_clean_backups()
+    assert not card.clean_btn.isEnabled()
+    card._on_clean_backups()
+    qtbot.waitUntil(lambda: card._backup_cleanup is None)
+    assert card.clean_btn.isEnabled()
     assert len(calls) == 1
     path, limit = calls[0]
     assert str(path).endswith("backups")

@@ -598,6 +598,9 @@ class SessionStore:
                     conn.execute(
                         "CREATE INDEX IF NOT EXISTS idx_file_ops_call ON file_operations(session_id, call_id)"
                     )
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_file_ops_backup ON file_operations(backup_path)"
+                    )
 
                 self._compact_message_log_once(conn)
                 try:
@@ -1194,6 +1197,13 @@ class SessionStore:
         if self._file_op_repo:
             return self._file_op_repo.get_by_call_id(session_id, call_id)
         return []
+
+    def get_file_operations_for_calls(self, session_id, call_ids):
+        return self._file_op_repo.get_for_calls(session_id, call_ids) if self._file_op_repo else []
+
+    def remove_file_backups(self, paths):
+        if self._file_op_repo:
+            self._file_op_repo.remove_backups(paths)
 
     def get_all_file_operations(self, session_id: str) -> List[Dict]:
         """获取指定会话的所有文件操作"""

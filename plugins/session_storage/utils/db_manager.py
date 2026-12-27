@@ -211,10 +211,19 @@ class DatabaseManager:
                 conn = self._conn
                 if conn is None:
                     return False, "未连接数据库"
-                if int(conn.execute("PRAGMA synchronous").fetchone()[0]) != 2:
-                    conn.execute("PRAGMA synchronous=FULL")
-                with self.atomic_write() as conn:
-                    affected = [int(conn.execute(sql, params).rowcount) for sql, params in statements]
+                previous = int(conn.execute("PRAGMA synchronous").fetchone()[0])
+                try:
+                    if previous < 2:
+                        conn.execute("PRAGMA synchronous=FULL")
+                    with self.atomic_write() as conn:
+                        affected = [int(conn.execute(sql, params).rowcount) for sql, params in statements]
+                finally:
+                    if previous < 2:
+                        # FULL 只覆盖本次提交，避免一条编辑记录永久改变整个会话库的写入成本。
+                        try:
+                            conn.execute(f"PRAGMA synchronous={previous}")
+                        except sqlite3.Error as exc:
+                            logger.warning(f"恢复数据库同步模式失败，继续使用 FULL {exc}")
                 return True, affected
             except Exception as e:
                 return False, str(e)

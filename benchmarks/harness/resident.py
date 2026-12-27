@@ -20,7 +20,8 @@ def verify_history(messages, count, stall=False):
     require(len(results) == count, f"落库 {len(results)} 条，预期 {count} 条")
     for i, result in enumerate(results):
         require(result.get("tool_call_id") == f"call_{i}", f"落库 ID 错位 {i}")
-        require(marker(0 if stall else i) in str(result.get("content")), f"落库内容错误 {i}")
+        expected = "重复调用未执行" if stall and i >= 8 else marker(0 if stall else i)
+        require(expected in str(result.get("content")), f"落库内容错误 {i}")
 
 
 def prepare(work, count):

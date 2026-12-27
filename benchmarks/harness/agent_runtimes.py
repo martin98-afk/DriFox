@@ -105,7 +105,7 @@ def loop_cost(drivers, count):
             for key in DRIVERS[:: (-1 if i % 2 else 1)]:
                 step = AgentStep("tools", (("t", "read"),))
                 seq = iter([step] * (rounds - 1) + [AgentStep("answer")])
-                turn = AgentTurn("bench", seq.__next__, lambda: True, lambda: False, lambda: False)
+                turn = AgentTurn("bench", seq.__next__, lambda: True, lambda: False, lambda: False, temporary=True)
                 start = time.perf_counter_ns()
                 drivers[key].run(turn)
                 elapsed = time.perf_counter_ns() - start
@@ -178,6 +178,22 @@ def compare(base, repeats, long_steps, faults):
             app.processEvents()
             if key == "fox-runtime":
                 require(len(calls) == 1 and calls[0][:2] == (sid, "completed"), ("Fox 未实际运行", calls))
+                from tools.fox_audit import runs
+
+                path = base / "data" / "plugin_data" / "fox-runtime" / "runs.sqlite3"
+                audit = next(runs(path, session=sid, limit=1))
+                require(audit["status"] == "completed", "审计未正常结算")
+                finished = [e for e in events if e["type"] == "tool.finished"]
+                leases = [e["lease"] for e in audit["events"] if e["kind"] == "lease_consumed"]
+                require(len(leases) == len(set(leases)) == len(finished), "实际执行与租约消费不一致")
+                require(not any(e["kind"] == "lease_denied" for e in audit["events"]), "意外拒绝租约")
+                stages = {entry["stage"] for entry in audit["ledgers"]}
+                require({"send", "ui"} <= stages and (not finished or "ingest" in stages), "账本缺少阶段")
+                require(any(n["kind"] == "answer" for n in audit["evidence"]["nodes"]), "缺少回复证据")
+                if finished:
+                    require(
+                        any(e["relation"] == "in_context" for e in audit["evidence"]["edges"]), "缺少工具与回答关联"
+                    )
             else:
                 require(not calls, "内置路径调用了 Fox")
             require(output.first_text is not None, "缺失流式文本")

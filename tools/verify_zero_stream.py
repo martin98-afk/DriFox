@@ -16,14 +16,22 @@ _CHUNKS = 40
 
 
 @contextmanager
-def loopback(project, root, *, handoff=False, subagent=False, mailbox=False, context=False, chunks_count=_CHUNKS):
+def loopback(
+    project, root, *, handoff=False, subagent=False, mailbox=False, team_mail=False, context=False, chunks_count=_CHUNKS
+):
     """在临时数据目录安装一个普通下游平台。仅监听本机随机端口。"""
     requests = []
+    delegate = None
     if context:
         from tools.verify_zero_context import ContextRun
 
         delegate = ContextRun(project, root)
         shutil.copy2(project / "tools/verify_zero_context.py", root / "tools")
+    elif team_mail:
+        from tools.verify_zero_team_mail import TeamMail
+
+        delegate = TeamMail(root)
+        shutil.copy2(project / "tools/verify_zero_team_mail.py", root / "tools")
     elif mailbox:
         from tools.verify_zero_mailbox import Mailbox
 
@@ -40,13 +48,13 @@ def loopback(project, root, *, handoff=False, subagent=False, mailbox=False, con
         interval = 0.01 if subagent or context else 4.0 / chunks_count
 
         def tool_request(self, request):
-            if subagent or mailbox or context:
+            if delegate is not None:
                 return delegate.tool_request(self, request.get("messages", []))
             return None
 
         def do_POST(self):
             requests.append(self.path)
-            if len(requests) == 2 and not (subagent or mailbox or context):
+            if len(requests) == 2 and delegate is None:
                 write(root / "both-started", "yes")
             if len(requests) == 3:
                 write(root / "third-started", "yes")
@@ -67,7 +75,7 @@ def loopback(project, root, *, handoff=False, subagent=False, mailbox=False, con
     write(plugin / ".drifox-plugin/plugin.json", json.dumps(manifest))
     shutil.copy2(project / "tests/ui/fixtures/zero_loopback.py", plugin / "services/__init__.py")
 
-    if not (subagent or mailbox or context):
+    if delegate is None:
         probe = root / "data/plugins/isolated-probe"
         (probe / ".drifox-plugin").mkdir(parents=True)
         (probe / "services").mkdir()
@@ -77,6 +85,35 @@ def loopback(project, root, *, handoff=False, subagent=False, mailbox=False, con
         )))
         write(probe / "services/__init__.py",
               'import os\ndef register_services(pool): pool.provide("service.isolated-probe:pid", os.getpid)\n')
+
+        native = root / "data/plugins/native-probe"
+        (native / ".drifox-plugin").mkdir(parents=True)
+        (native / "ui").mkdir()
+        write(native / ".drifox-plugin/plugin.json", json.dumps(dict(
+            name="native-probe", version="1.0.0", components=dict(ui=True),
+            ui_worker={"actions": ["probe"], "timeout_ms": 1500},
+        )))
+        write(native / "ui/__init__.py", """from PyQt5.QtWidgets import QWidget
+import os
+class Probe(QWidget):
+    def bind_worker(self, port):
+        self.port = port
+        self.received = []
+        self.pid = os.getpid()
+        port.submit("probe", "ready", self.received.append)
+def register_ui(registry):
+    registry.register_floating_card("native-probe", "native-probe", Probe, "bottom")
+""")
+        write(native / "ui/worker.py", """import os, time
+def probe(action):
+    if action == "crash":
+        os._exit(23)
+    if action == "hang":
+        time.sleep(20)
+    if action == "error":
+        raise RuntimeError("controlled failure")
+    return os.getpid()
+""")
 
     with ThreadingHTTPServer(("127.0.0.1", 0), LocalModel) as server:
         config = {
@@ -105,7 +142,7 @@ def loopback(project, root, *, handoff=False, subagent=False, mailbox=False, con
         finally:
             server.shutdown()
             thread.join(timeout=3)
-    if not subagent and not mailbox and not context:
+    if delegate is None:
         assert requests == ["/v1/chat/completions"] * (5 if handoff else 3), requests
 
 
@@ -181,6 +218,11 @@ def drive_stream(app, root):
 
         yield from drive_context(app, root, chat, tm, wait)
         return
+    if (root / "tools/verify_zero_team_mail.py").exists():
+        from tools.verify_zero_team_mail import drive_team_mail
+
+        yield from drive_team_mail(root, chat, tm, wait)
+        return
     if (root / "tools/verify_zero_mailbox.py").exists():
         from tools.verify_zero_mailbox import drive_mailbox
 
@@ -212,9 +254,15 @@ def drive_stream(app, root):
     assert box.send_btn.isEnabled()
     import sys
 
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+
     frozen = getattr(sys, "frozen", False)
+    ui = UIPluginRegistry.get_instance()
+    yield from wait(lambda: "native-probe" in ui._native_views, "native UI registered")
+    probes = {mode: ui._floating_cards["native-probe"].widget_class() for mode in ("error", "crash", "hang")}
+    yield from wait(lambda: all(view.received for view in probes.values()), "native workers ready")
+    assert all(view.pid == os.getpid() != view.received[0] for view in probes.values())
     if frozen:
-        from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
         from PyQt5.QtCore import QEvent, QPointF, Qt
         from PyQt5.QtGui import QMouseEvent
 
@@ -223,12 +271,24 @@ def drive_stream(app, root):
                 event = QMouseEvent(kind, QPointF(widget.rect().center()), Qt.LeftButton, buttons, Qt.NoModifier)
                 app.sendEvent(widget, event)
 
-        ui = UIPluginRegistry.get_instance()
         yield from wait(lambda: "pack-ui" in ui._isolated_ui, "independent UI registered")
         verified_community = []
         if names := os.getenv("DRIFOX_PROBE_COMMUNITY"):
             for name in names.split(","):
-                yield from wait(lambda: name in ui._isolated_ui, f"{name} registered")
+                yield from wait(lambda: name in ui._isolated_ui or name in ui._native_views, f"{name} registered")
+                if name in ui._native_views:
+                    group = ui._native_views[name]
+                    assert not group.ports
+                    view = ui._floating_cards[name].widget_class()
+                    view.show_card()
+                    port = next(iter(group.ports))
+                    yield from wait(lambda: port.active is None and not port.pending, f"{name} native")
+                    assert not port.error and port.supervisor._current.process.pid != os.getpid()
+                    assert not hasattr(view, "_frame") and not view.grab().isNull()
+                    view.hide()
+                    view.deleteLater()
+                    verified_community.append(name)
+                    continue
                 controller = ui._isolated_ui[name]
                 assert not controller.snapshot()["generation"] and not controller.snapshot()["pending"]
                 if name in ui._floating_cards:
@@ -284,6 +344,8 @@ def drive_stream(app, root):
     previous = registry._service_modules[engine]
     generation = reload_status(engine).get("generation", 0)
     yield from wait(lambda: (root / "both-started").exists(), "both requests in flight")
+    for mode, view in probes.items():
+        assert view.port.submit("probe", mode, view.received.append)
     if frozen:
         click(remote)
         yield from wait(lambda: not remote.controller.snapshot()["ready"], "UI crash contained")
@@ -370,6 +432,11 @@ def drive_stream(app, root):
     yield from wait(lambda: worker.snapshot()["error"], "isolated candidate died")
     assert worker._current.process.pid == pid and worker._current.process.is_alive() and chat._is_streaming
     write(probe_entry, clean_probe)
+    yield from wait(lambda: all(view.port.error for view in probes.values()), "native failures contained")
+    assert chat._is_streaming and chat._current_assistant_card is card
+    for view in probes.values():
+        assert len(view.received) == 1
+        view.deleteLater()
     assert session not in live.VERSION_PROOF
     trace("progress", len(partial), len(card._stream_text_snapshot()), box.height())
     tm.grab().save(str(root / "stage-stream-live.png"))
@@ -442,6 +509,7 @@ def drive_stream(app, root):
                 service_recovered_while_streaming=True,
                 parallel_versions=True,
                 service_process_crash_contained=True,
+                native_worker_failures_contained=list(probes),
                 distinct_sessions=True,
                 distinct_turns=True,
                 reply_metadata_preserved=True,

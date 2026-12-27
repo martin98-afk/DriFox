@@ -1,9 +1,10 @@
 """在临时分发目录中启动实际桌面入口，通过文件监听器验证原窗口的热更新。
 
-运行 .venv/bin/python tools/verify_zero_reload.py [--stream | --handoff | --stress | --history | --subagent | --mailbox | --context] [--artifacts 输出目录]。
+运行 .venv/bin/python tools/verify_zero_reload.py [--stream | --handoff | --stress | --history | --subagent | --mailbox | --team-mail | --context] [--artifacts 输出目录]。
 --stream 通过本机测试模型同时验证桌面与 IM 的实际消息投递。
 --handoff 在同一个临时用户目录里由 Qt、独立 JS 子进程、HTTP 客户端依次续聊，再由 Qt 恢复。
 --history 在真实的侧栏点选会话，检查文件变更和异常回滚后仍然能切换。
+--team-mail 连续启动两次，验证团队来信、会话跳转、界面热重载与历史恢复。
 --context 在流式请求中调小窗口和阈值，检查同一轮的摘要、工具配对和用量圆环。
 --stress 测量 20 次大模块更新的界面延迟与心跳，另执行 50 次有效布局更新和 10 次回滚。
 不会写入开发工作树、载入用户配置或操作系统桌面。
@@ -32,12 +33,13 @@ def verify(
     handoff: bool = False,
     subagent: bool = False,
     mailbox: bool = False,
+    team_mail: bool = False,
     context: bool = False,
     backend_python: str = "",
 ):
-    if sum((stream, stress, history, handoff, subagent, mailbox, context)) > 1:
+    if sum((stream, stress, history, handoff, subagent, mailbox, team_mail, context)) > 1:
         raise ValueError("不同场景需要分别验证")
-    stream = stream or handoff or subagent or mailbox or context
+    stream = stream or handoff or subagent or mailbox or team_mail or context
     project = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory(prefix="drifox-zero-") as directory, ExitStack() as stack:
         root = Path(directory).resolve()
@@ -64,7 +66,9 @@ def verify(
             from tools.verify_zero_stream import loopback
 
             stack.enter_context(
-                loopback(project, root, handoff=handoff, subagent=subagent, mailbox=mailbox, context=context)
+                loopback(
+                    project, root, handoff=handoff, subagent=subagent, mailbox=mailbox, team_mail=team_mail, context=context
+                )
             )
         else:
             from tools.verify_zero_services import prepare_consumer
@@ -125,7 +129,7 @@ def verify(
             timeout=180 if stress else 85,
         )
         result = root / "result.json"
-        if (handoff or mailbox) and result.exists() and not run.returncode:
+        if (handoff or mailbox or team_mail) and result.exists() and not run.returncode:
             if handoff:
                 from tools.verify_zero_stream import resume_in_js
 
@@ -882,6 +886,7 @@ if __name__ == "__main__":
     mode.add_argument("--stress", action="store_true", help="连续更新工具栏并检查旧控件回收和信号次数")
     mode.add_argument("--stream", action="store_true", help="发送消息，在收到回复期间修改输入区，同时验证本机 IM")
     mode.add_argument("--context", action="store_true", help="流式工具请求跨越压缩线后自动生成并使用摘要")
+    mode.add_argument("--team-mail", action="store_true", help="验证团队成员互发消息、会话跳转和重启恢复")
     mode.add_argument("--mailbox", action="store_true", help="验证 send_parent 汇报、提问、回答与最终通知")
     mode.add_argument("--subagent", action="store_true", help="实际派发 build 子代理并列出项目顶层目录")
     mode.add_argument("--history", action="store_true", help="实际点击桌面历史会话侧栏")

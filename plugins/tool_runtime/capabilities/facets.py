@@ -103,6 +103,7 @@ FACETS: Dict[str, FacetSpec] = {
             "remove_member",
             "send_task_broadcast",
             "save_team_task",
+            "review_permission",
         ),
     ),
     # #4 动作队列只读面：工具层 pending 开窗回执（peek 返回只读副本）

@@ -39,6 +39,14 @@ class PluginInfo:
         return component == "services" and self.manifest.get("components", {}).get(component, True)
 
 
+def _source_revision(files):
+    revision = hashlib.blake2b(digest_size=16)
+    for name, digest in files:
+        revision.update(name.encode())
+        revision.update(digest)
+    return revision.digest()
+
+
 def _exclusive_update(method):
     """管理器一次只能提交一批目录状态。插件回调重入时立即失败，不能持锁等待用户代码。"""
 
@@ -49,6 +57,10 @@ def _exclusive_update(method):
         try:
             if self.ctx.closed:
                 raise RuntimeError("管理器已关闭")
+            if self._directory_runtime is not None and any(
+                getattr(scope, "async_directory", False) for scope in self.ctx.registry._service_scopes.values()
+            ):
+                raise RuntimeError("目录包含异步插件，请使用对应的异步更新方法")
             return method(self, *args, **kwargs)
         finally:
             self._updating.release()
@@ -63,6 +75,7 @@ class PluginManager:
         self.directory = Path(directory).resolve() if directory is not None else None
         self.ctx = Context(surface=surface)
         self._updating = Lock()
+        self._directory_runtime = None
         self._plugins: dict[str, PluginInfo] = {}
         self._disabled = set()
         self._order: dict[str, int] = {}
@@ -105,7 +118,7 @@ class PluginManager:
         info = json.loads(raw)
         if not isinstance(info, dict) or info.get("name") != name or "system_services" in info:
             raise ValueError(f"无效的普通插件清单 {name}")
-        if "ui_process" in info:
+        if "ui_process" in info or "ui_worker" in info:
             # 独立引擎没有 Qt 宿主，也不能因附带 services 目录在本进程执行 UI 插件。
             return None
         caps, components = info.get("capabilities", []), info.get("components", {})
@@ -113,28 +126,36 @@ class PluginManager:
             raise ValueError(f"能力声明格式有误 {name}")
         if not isinstance(components, dict) or not isinstance(components.get("services", True), bool):
             raise ValueError(f"组件声明格式有误 {name}")
-        # 同秒等长保存也需要重载。独立服务同时追踪原生扩展和随包数据。
-        revision = hashlib.blake2b(digest_size=16)
-        if "service_process" in info:
-            from .loaders.process_service import snapshot_files
 
-            for file, data in snapshot_files(path):
-                revision.update(file.relative_to(path).as_posix().encode())
-                revision.update(hashlib.blake2b(data, digest_size=16).digest())
-        else:
-            for file in sorted((path / "services").rglob("*.py")):
-                if file.is_symlink() or not file.resolve().is_relative_to(path / "services"):
-                    raise ValueError(f"服务源码不在插件目录内 {file}")
-                revision.update(file.relative_to(path).as_posix().encode())
-                revision.update(hashlib.blake2b(read_source(file), digest_size=16).digest())
-        return PluginInfo(name, path, info, disabled_by_user=name in self._disabled, revision=revision.digest())
+        # 同秒等长保存也需要重载。独立服务同时追踪原生扩展和随包数据。
+        def sources():
+            if "service_process" in info:
+                from .loaders.process_service import snapshot_files
+
+                files = snapshot_files(path)
+            else:
+                files = ((file, read_source(file)) for file in self._service_files(path))
+            for file, data in files:
+                yield file.relative_to(path).as_posix(), hashlib.blake2b(data, digest_size=16).digest()
+
+        return PluginInfo(
+            name, path, info, disabled_by_user=name in self._disabled, revision=_source_revision(sources())
+        )
+
+    @staticmethod
+    def _service_files(path):
+        services = path / "services"
+        for file in sorted(services.rglob("*.py")):
+            if file.is_symlink() or not file.resolve().is_relative_to(services):
+                raise ValueError(f"服务源码不在插件目录内 {file}")
+            yield file
 
     def _accept_config(self, info: PluginInfo) -> bool:
         old = self._plugins.get(info.name)
         if old is None or info.revision != old.revision or "config" not in info.manifest:
             return False
         scope = self.ctx.registry._service_scopes.get(info.name)
-        if scope is None or scope.closed:
+        if scope is None or scope.closed or getattr(scope, "async_directory", False):
             return False
         ref = getattr(scope, "config_fork", None)
         fork = ref() if ref is not None else None
@@ -148,7 +169,7 @@ class PluginManager:
             raise RuntimeError("配置更新期间插件已卸载")
         return accepted
 
-    def _sync(self, plugins, changed, *, accept_config=False):
+    def _plan(self, plugins, changed):
         if self.ctx.closed:
             raise RuntimeError("管理器已关闭")
         reasons = evaluate(plugins, disabled=self._disabled)
@@ -162,10 +183,18 @@ class PluginManager:
         order = topo_order(plugins, {name: declared_of(info) for name, info in plugins.items()})
         stage = [plugins[name] for name in order if name in enabled and (name in changed or name not in active)]
         removed = active - enabled
+        return reasons, order, stage, removed
+
+    def _sync(self, plugins, changed, *, accept_config=False):
+        reasons, order, stage, removed = self._plan(plugins, changed)
+        reg = self.ctx.registry
         if accept_config and len(stage) == len(changed) == 1 and not removed and self._accept_config(stage[0]):
             stage = []
         if stage or removed:
             _load_batch(reg, stage, standalone=True, remove=removed, owner=self.ctx)
+        self._install(plugins, order, reasons)
+
+    def _install(self, plugins, order, reasons):
         if self.ctx.closed:
             raise RuntimeError("管理器已关闭")
         self._order = {name: i for i, name in enumerate(order)}
@@ -226,15 +255,19 @@ class PluginManager:
             self._sync(plugins, updates, accept_config=True)
         return tuple(updates)
 
-    @_exclusive_update
-    def start(self):
-        """首次发现及加载，后续调用仅更新代码、清单或依赖发生变化的插件。"""
+    def _scan(self):
         if self.directory is None:
             raise RuntimeError("未指定插件目录")
         plugins = {}
         for file in sorted(self.directory.glob("*/services/__init__.py")):
             if info := self._read(file.parent.parent.name):
                 plugins[info.name] = info
+        return plugins
+
+    @_exclusive_update
+    def start(self):
+        """首次发现及加载，后续调用仅更新代码、清单或依赖发生变化的插件。"""
+        plugins = self._scan()
         changed = {name for name, info in plugins.items() if self._changed(info)}
         self._sync(plugins, changed, accept_config=True)
         return self.ctx
@@ -270,8 +303,46 @@ class PluginManager:
                 self._disabled.add(name)
             raise
 
+    def _async_directory(self):
+        from .loaders.async_directory import Directory
+
+        if self._directory_runtime is None:
+            self._directory_runtime = Directory(self)
+        return self._directory_runtime
+
+    async def start_async(self) -> Context:
+        """在当前事件循环内发现并批量加载同步及异步目录插件。"""
+        return await self._async_directory().update("start")
+
+    async def reload_changed_async(self, names: Iterable[str]) -> tuple[str, ...]:
+        return await self._async_directory().update("changes", (names,) if isinstance(names, str) else tuple(names))
+
+    async def reload_async(self, name: str):
+        return await self._async_directory().update("reload", (name,))
+
+    async def unload_async(self, name: str):
+        await self._async_directory().update("unload", (name,))
+
+    async def enable_async(self, name: str):
+        return await self._async_directory().update("enable", (name,))
+
+    async def settle(self):
+        """等待外部服务变化引起的重新绑定及清理。"""
+        if self._directory_runtime is not None:
+            await self._directory_runtime.settle()
+
+    async def aclose(self):
+        if self._directory_runtime is not None:
+            self._directory_runtime.check_waiter()
+        try:
+            await self.ctx.adispose()
+        finally:
+            await self.settle()
+
     def _shutdown(self):
         # start() 交出的根上下文与管理器共用生命周期，任一入口关闭均释放动态模块。
+        if self._directory_runtime is not None:
+            self._directory_runtime.stop()
         for name in reversed(tuple(self.ctx.registry._service_scopes)):
             _unload(self.ctx.registry, name)
         self._order.clear()

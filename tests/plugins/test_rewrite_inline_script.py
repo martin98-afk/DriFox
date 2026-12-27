@@ -17,8 +17,6 @@ import sys
 import tempfile
 from pathlib import Path
 
-import pytest
-
 # 工具插件化：plugins/tool_runtime/toolkit/terminal_tools.py 已迁移为 plugins/system-core/tools/terminal_tools.py
 # （主程序 fallback 已移除）。plugins/ 非 Python 包，用 _load_module 模式加载插件模块
 # （复用 test_file_tree_root_watch.py 的做法）。
@@ -264,18 +262,21 @@ class TestRewriteIntegration:
         assert rc == 0, f"Path A 执行失败: {stderr}"
         assert stdout.strip() == "hello world"
 
-    @pytest.mark.skipif(" " not in tempfile.gettempdir(), reason="临时目录不含空格，跳过")
-    def test_temp_path_with_spaces(self):
-        """[关键修复] 临时目录含空格时路径应被正确引用"""
-        # 这个测试只在临时目录含空格时运行
-        cmd = 'python -c "' + '\nprint("ok")\n' + '"'
-        new_cmd, tmp_path = _rewrite_inline_script(cmd)
-        assert tmp_path is not None
+    def test_temp_path_with_spaces(self, tmp_path, monkeypatch):
+        """临时目录含空格时，整条路径应作为一个参数传给解释器。"""
+        folder = tmp_path / "with spaces"
+        folder.mkdir()
+        monkeypatch.setattr(tempfile, "tempdir", str(folder))
+        cmd = 'python -c "' + '\nprint(\\"ok\\")\n' + '"'
+        new_cmd, script_path = _rewrite_inline_script(cmd)
+        assert script_path is not None
         try:
             # 验证 shlex.split 能正确拆分路径
             args = shlex.split(new_cmd)
             assert len(args) == 2, f"路径被切碎: {args}"
+            assert Path(args[1]).parent == folder
             rc, stdout, stderr = _run_path_a(new_cmd)
             assert rc == 0, f"含空格路径执行失败: {stderr}"
+            assert stdout.strip() == "ok"
         finally:
-            _cleanup_script_temp(tmp_path)
+            _cleanup_script_temp(script_path)

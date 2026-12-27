@@ -88,7 +88,10 @@ def _execution():
 def _file_operation_recorder():
     from ..utils import file_operation_recorder
 
-    return exports(file_operation_recorder, "FileOperationRecorder", "cleanup_backups_partitioned")
+    return exports(
+        file_operation_recorder, "FileOperationRecorder", "cleanup_backups_partitioned",
+        "read_snapshot", "release_version", "continuous_history", "backup_info", "plan_restore", "review_change", "file_lock",
+    )
 
 
 def _git_worktree():

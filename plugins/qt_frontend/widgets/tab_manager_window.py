@@ -7256,13 +7256,15 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         tm = teams()
         try:
             members = tm.get_members(run_id=team_id) or []
-        except Exception:
-            members = []
-        if not members:
-            try:
-                members = tm.get_members()
-            except Exception:
-                members = []
+            if not members:
+                # 旧分组可能只有团队名。过期/重复的关闭请求绝不能落到其他运行。
+                members = [
+                    m for m in tm.get_members(run_id="") or []
+                    if not m.get("run_id") and (m.get("team_label") or "default") == team_id
+                ]
+        except Exception as exc:
+            logger.warning(f"[TabManager] 读取团队成员失败，取消解散 {team_id}: {exc}")
+            return
         member_ids = [str(m.get("window_id") or "") for m in members if m.get("window_id")]
         if not member_ids:
             return

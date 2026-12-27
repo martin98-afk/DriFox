@@ -128,6 +128,13 @@
           "ui"
         ]
       },
+      "file.history": {
+        "level": "low",
+        "summary": "为当前文件工具提交登记可校验的前后版本",
+        "surfaces": [
+          "tool"
+        ]
+      },
       "file.open": {
         "flags": [
           "guard"
@@ -807,9 +814,16 @@
           "factory"
         ],
         "level": "high",
-        "summary": "管理团队：建队/退出/加人/踢人/群发",
+        "summary": "管理团队、群发任务和由当前 Leader 审批成员的单次工具请求",
         "surfaces": [
           "tool"
+        ]
+      },
+      "team.member.open": {
+        "level": "medium",
+        "summary": "从当前成员会话进入同一团队的指定成员会话",
+        "surfaces": [
+          "ui"
         ]
       },
       "team.read": {

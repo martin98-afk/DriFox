@@ -8,7 +8,9 @@ import pytest
 def test_catalog_size_and_ids():
     from drifox_zero.capabilities import catalog
 
-    assert len(catalog.CATALOG) == 118
+    assert len(catalog.CATALOG) == 120
+    assert catalog.CATALOG["team.member.open"].surfaces == {"ui"}
+    assert catalog.CATALOG["team.member.open"].level.value == "medium"
     assert catalog.CATALOG["ui.session_preview"].surfaces == {"ui"}
     assert catalog.CATALOG["session.library"].surfaces == {"ui"}
     # 插件自检是精确声明的服务，不能通过宿主能力通配符取得。

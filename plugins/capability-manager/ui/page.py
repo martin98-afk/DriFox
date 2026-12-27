@@ -458,6 +458,9 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
             return False, "必须选择触发事件", ""
         if not body:
             return False, "执行内容不能为空", ""
+        if event in ("SessionStart", "Stop") and matcher != "#team_member":
+            if any(part.strip() == "#team_member" for part in matcher.split("|")):
+                return False, "团队成员条件须单独使用，请移除其他匹配条件。", ""
         if hook_type not in ("command", "prompt", "python", "http"):
             return False, f"不支持的 Hook 类型: {hook_type}", ""
 

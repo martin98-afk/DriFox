@@ -23,6 +23,8 @@
   "capabilities": [
     "agent.read",
     "team.read",
+    "team.member.open",
+    "ui.notify",
     "team.send",
     "team.manage",
     "team.spawn",

@@ -51,6 +51,8 @@ def test_child_reasoning_stays_in_its_log_and_checkpoint(monkeypatch, end_tool):
         ("<THINK>一</THINK><think>二</think>结果", "结果"),
         ("结果<think>被截断", "结果"),
         ("<think>只有思考", ""),
+        ("<think>日志中有未闭合的 ` </think>结果", "结果"),
+        ("<think>一<think>二</think>三</think>结果", "结果"),
         ("说明 `<think>示例</think>`", "说明 `<think>示例</think>`"),
         ("```xml\n<think>示例</think>\n```", "```xml\n<think>示例</think>\n```"),
     ],
@@ -61,7 +63,7 @@ def test_tagged_stream_is_cleaned_after_reassembly(text, expected):
     assert worker._aggregate_events(parts)[0] == expected
 
 
-@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("legacy", ["text", "envelope", "clean"])
 def test_replayed_mail_has_the_same_public_answer_as_live_delivery(legacy):
     body = "<think>测试专用思考</think>\n\n核对完成"
     mail = {
@@ -71,8 +73,10 @@ def test_replayed_mail_has_the_same_public_answer_as_live_delivery(legacy):
         "_delivery_id": "final-1",
         "content": f"子代理任务完成: ✅ [build] 复核 (id: t1)\n执行结果：\n{body}",
     }
-    if not legacy:
+    if legacy != "text":
         mail["_subagent_mail"] = {"kind": "final", "label": "build", "body": body, "turn_id": "t1"}
+    if legacy == "clean":
+        mail["_subagent_mail"]["body"] = "核对完成"
     for message in (mail, normalize_message(mail)):
         assert public_delivery(message)["mail"]["body"] == "核对完成"
         projected = group_messages_for_display([message], consolidated=True)[0][0]

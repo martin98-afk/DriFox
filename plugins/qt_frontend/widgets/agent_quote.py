@@ -21,6 +21,8 @@ _QUOTE_CSS = """
     margin: .55em -4px;
     padding: 4px 0;
 }
+/* 独立输入卡已有消息间距和悬停操作行。 */
+.smp-quote[data-standalone="true"] { margin-block: 0; padding-block: 0; }
 .smp-quote .smp-head, .smp-quote .smp-body {
     font-size: max(8px, calc(1em - 2px));
 }
@@ -173,6 +175,7 @@ def render_agent_quote(
     token: str,
     link_label: str,
     answered: bool | None = None,
+    standalone: bool = False,
 ) -> str:
     """输出可在消息视图中原位更新的引用，标题折叠和右侧操作互相独立。"""
     who = escape(label)
@@ -202,7 +205,7 @@ def render_agent_quote(
     return (
         f"<style>{_QUOTE_CSS}</style>"
         f'<div class="smp-quote cm-collapsible" data-kind="{escape(kind)}" '
-        f'data-block-key="smp-{block_key}" data-expanded="{expanded}">'
+        f'data-standalone="{str(standalone).lower()}" data-block-key="smp-{block_key}" data-expanded="{expanded}">'
         '<div class="smp-head">'
         f'<button type="button" class="cm-collapsible__summary" aria-expanded="{expanded}" '
         f'data-preview="{preview}" title="{who} · {escape(description)}，展开或收起回信">'

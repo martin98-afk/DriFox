@@ -4,10 +4,70 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from contextlib import AsyncExitStack
+import sys
 from typing import Any
 
 from .context import _UNSET, _changed_keys, _config_snapshot, _names
+
+
+def standalone_loop() -> asyncio.AbstractEventLoop:
+    """供 asyncio.run 的独立宿主选用。保留宿主默认策略，不接管已经运行的事件循环。"""
+    if sys.platform != "darwin":
+        return asyncio.new_event_loop()
+
+    import selectors
+
+    class AdaptiveSelector(selectors.BaseSelector):
+        """小规模 I/O 用标准库 select。超过上限时一次性迁移，避免来回切换。"""
+
+        def __init__(self):
+            self.backend: selectors.BaseSelector = selectors.SelectSelector()
+
+        def _promote(self):
+            replacement = selectors.DefaultSelector()
+            try:
+                for key in self.backend.get_map().values():
+                    replacement.register(key.fileobj, key.events, key.data)
+            except BaseException:
+                replacement.close()
+                raise
+            self.backend.close()
+            self.backend = replacement
+
+        def register(self, fileobj, events, data=None):
+            if isinstance(self.backend, selectors.SelectSelector) and len(self.backend.get_map()) >= 32:
+                self._promote()
+            return self.backend.register(fileobj, events, data)
+
+        def unregister(self, fileobj):
+            return self.backend.unregister(fileobj)
+
+        def modify(self, fileobj, events, data=None):
+            return self.backend.modify(fileobj, events, data)
+
+        def select(self, timeout=None):
+            try:
+                return self.backend.select(timeout)
+            except ValueError, OSError:
+                # 少量文件也可能分到超出 select 范围的描述符。保留现有登记和超时。
+                if not isinstance(self.backend, selectors.SelectSelector):
+                    raise
+                self._promote()
+                return self.backend.select(timeout)
+
+        def get_map(self):
+            return self.backend.get_map()
+
+        def close(self):
+            self.backend.close()
+
+    return asyncio.SelectorEventLoop(AdaptiveSelector())
+
+
+def run(awaitable, *, debug: bool | None = None, loop_factory=None):
+    """运行独立宿主并负责关闭循环。显式提供工厂时完全按宿主的选择创建。"""
+    factory = standalone_loop if loop_factory is None else loop_factory
+    return asyncio.run(awaitable, debug=debug, loop_factory=factory)
 
 
 class UpdateSupersededError(RuntimeError):
@@ -17,11 +77,21 @@ class UpdateSupersededError(RuntimeError):
 async def invoke(callback, *args):
     try:
         result = callback(*args)
+        if result is None:
+            return None
         if inspect.isawaitable(result):
-            result = await result
+            return await result
         return result
     except SystemExit as exc:
         raise RuntimeError("插件请求退出") from exc
+
+
+def _schedule(loop, coroutine, *, eager=True):
+    # 保留调用者安装的任务工厂及第三方事件循环的调度约定。
+    if eager and loop.get_task_factory() is None and isinstance(loop, asyncio.BaseEventLoop):
+        options: dict[str, Any] = {"eager_start": True}
+        return loop.create_task(coroutine, **options)
+    return loop.create_task(coroutine)
 
 
 class Execution:
@@ -31,16 +101,18 @@ class Execution:
         self.ctx = ctx
         self.signal = asyncio.Event()
         self.tasks = {}
-        self.stack = AsyncExitStack()
+        self.stack = []
         self.batch: Any = None
         self.errors = []
         self.dependencies = set()
         self.dependents = set()
-        self.finished = asyncio.Event()
+        self.finished: asyncio.Event | None = None
         ctx._scope.execution = self
         for _, entry in ctx._scope.source_bindings:
             if entry is not None and entry.publication is not None and (pub := entry.publication()):
                 if source := getattr(pub.scope, "execution", None):
+                    if self.finished is None:
+                        self.finished = asyncio.Event()
                     self.dependencies.add(source)
                     source.dependents.add(self)
 
@@ -76,7 +148,7 @@ class Execution:
                 cb, action = action, None
                 await invoke(cb)
 
-        self.stack.push_async_callback(release)
+        self.stack.append(release)
         return release
 
     async def close(self):
@@ -85,31 +157,58 @@ class Execution:
             if self.batch is not None and any(s.publications for s in self.batch.scopes):
                 self.batch.withdraw(self.ctx.registry)
             if self.tasks:
-                # 先给等待 signal 的任务一次主动退出的机会，再取消仍在运行的任务。
-                await asyncio.sleep(0)
+                # 任务已收尾时，不再额外等待一轮。
+                if any(not task.done() for task in self.tasks):
+                    await asyncio.sleep(0)
+                unfinished = []
                 for task, cancel in self.tasks.items():
-                    if cancel and not task.done():
-                        task.cancel()
-                if unfinished := [task for task in self.tasks if not task.done()]:
+                    if not task.done():
+                        if cancel:
+                            task.cancel()
+                        unfinished.append(task)
+                if unfinished:
                     await asyncio.gather(*unfinished, return_exceptions=True)
-                # 完成回调可能仍在就绪队列中。释放前同步取回异常，回调重复进入时直接返回。
                 for task in tuple(self.tasks):
                     self._done(task)
             for dependent in tuple(self.dependents):
                 await dependent.finished.wait()
-            try:
-                await self.stack.aclose()
-            except asyncio.CancelledError as exc:
-                raise RuntimeError("插件清理被取消") from exc
+            # 逐个释放，即使某个清理器失败，也不能漏掉其余资源。
+            failures = []
+            while self.stack:
+                try:
+                    await self.stack.pop()()
+                except asyncio.CancelledError as exc:
+                    error = RuntimeError("插件清理被取消")
+                    error.__cause__ = exc
+                    failures.append(error)
+                except Exception as exc:
+                    failures.append(exc)
+            if failures:
+                if len(failures) == 1 and not self.errors:
+                    raise failures[0]
+                raise ExceptionGroup("插件清理失败", self.errors + failures)
         finally:
             try:
-                await self.ctx.adispose()
+                if self.ctx._async_forks:
+                    await self.ctx.adispose()
+                else:
+                    self.ctx.dispose()
             finally:
                 self.ctx._scope.execution = None
                 for source in self.dependencies:
                     source.dependents.discard(self)
                 self.dependencies.clear()
-                self.finished.set()
+                if self.finished is not None:
+                    self.finished.set()
+
+
+class _Change:
+    def __init__(self, callbacks, config, snapshot):
+        self.callbacks = callbacks
+        self.config = config
+        self.snapshot = snapshot
+        self.cancelled = self.committed = False
+        self.error = None
 
 
 class AsyncFork:
@@ -135,7 +234,7 @@ class AsyncFork:
         self._waiters = []
         self._scheduling = False
         self._driver = self._loading = self._active = None
-        self._change = None
+        self._change = self._applying = None
         self._target = None
         self._disposed = False
         self._epoch = 0
@@ -190,12 +289,9 @@ class AsyncFork:
             # 直接执行到首次 await，避免同步入口和无任务的清理各多轮询一次。
             self._scheduling = True
             try:
-                # 有在途任务时先让事件循环交付取消信号，不在通知者的栈中抢先释放。
-                eager = self._active is None or not self._active.tasks
-                options: dict[str, Any] = {}
-                if eager and self._loop.get_task_factory() is None and isinstance(self._loop, asyncio.BaseEventLoop):
-                    options["eager_start"] = True
-                self._driver = self._loop.create_task(self._drive(), **options)
+                # 试载保留旧任务，可立即开始。直接卸载时先让事件循环交付取消信号。
+                eager = change is not None or self._active is None or not self._active.tasks
+                self._driver = _schedule(self._loop, self._drive(), eager=eager)
             finally:
                 self._scheduling = False
 
@@ -219,32 +315,71 @@ class AsyncFork:
                     waiter.set_result(None)
             self._waiters.clear()
 
-    async def _apply_change(self):
-        assert self._change is not None
-        callbacks, previous, baseline, errors = self._change
-        self._change = None
+    async def _apply_change(self, change):
+        old = self._active
+        assert old is not None
         epoch = self._epoch
         self.status = "updating"
         self._loading = asyncio.current_task()
+        trial = None
+
+        def commit():
+            change.committed = True
+            self.config, self._baseline = change.config, change.snapshot
+            if trial is not None:
+                self._active = trial
+            self.status = "active"
+
         try:
-            for callback in callbacks:
-                if await invoke(callback, self.config) is False or epoch != self._epoch:
-                    return False
+            if change.cancelled:
+                return
+            if change.callbacks is not None:
+                for callback in change.callbacks:
+                    if await invoke(callback, change.config) is False:
+                        break
+                    if epoch != self._epoch or change.cancelled:
+                        return
+                else:
+                    commit()
+                    return
+            if epoch != self._epoch or change.cancelled:
+                return
+            ctx = self.parent._child(self.name)
+            ctx._scope.source_bindings += self._target
+            trial = ctx._execution = Execution(ctx)
+            retiring = old.batch.scopes if old.batch is not None else (old.ctx._scope,)
+            with ctx._registration(retiring=retiring, commit_hook=commit) as batch:
+                trial.batch = batch
+                result = await invoke(self.callback, ctx, change.config)
+                if result is not None:
+                    trial.register(result)
+                if epoch != self._epoch or change.cancelled or ctx.closed:
+                    raise asyncio.CancelledError
         except asyncio.CancelledError:
-            if epoch != self._epoch:
-                self._clear_cancel()
-                return False
-            errors.append(RuntimeError("插件取消了配置更新"))
+            self._clear_cancel()
+            if epoch == self._epoch and not change.cancelled:
+                change.error = RuntimeError("插件取消了配置更新")
         except Exception as exc:
-            errors.append(exc)
+            change.error = exc
         finally:
             self._loading = None
-        if epoch != self._epoch:
-            return False
-        if errors:
-            self.config, self._baseline = previous, baseline
-        self.status = "active"
-        return True
+            self._applying = None
+            if not change.committed:
+                self.status = "active"
+                # 依赖消失时保持等待中的最新有效配置，供下次重新挂载。
+                if epoch != self._epoch and not self._disposed and self._change is None and not change.cancelled:
+                    self.config, self._baseline = change.config, change.snapshot
+            if trial is not None:
+                retiring_run = old if change.committed else trial
+                try:
+                    await retiring_run.close()
+                    if retiring_run.errors:
+                        raise ExceptionGroup("插件任务失败", retiring_run.errors)
+                except Exception as exc:
+                    if change.error is None:
+                        change.error = exc
+                    else:
+                        change.error = ExceptionGroup("插件更新与清理均失败", [change.error, exc])
 
     def _clear_cancel(self):
         assert self._loading is not None
@@ -253,8 +388,13 @@ class AsyncFork:
 
     async def _transition(self):
         while True:
-            if self._change is not None and await self._apply_change():
-                return
+            if self._change is not None:
+                self._applying, self._change = self._change, None
+                epoch = self._epoch
+                await self._apply_change(self._applying)
+                if epoch == self._epoch:
+                    return
+                continue
             if self._active is not None:
                 self.status = "unloading"
                 run, self._active = self._active, None
@@ -404,20 +544,30 @@ class AsyncFork:
             changed = _changed_keys(self._baseline, config)
             if changed == set() and self.status not in ("failed", "updating"):
                 return self.status
-            errors = []
             change = None
-            if self.status == "active" and self._active is not None and not self._active.signal.is_set():
+            if self.status in ("active", "updating") and self._active is not None and not self._active.signal.is_set():
                 callbacks = self._active.ctx._accept_callbacks(changed)
-                if callbacks is not None:
-                    change = callbacks, self.config, self._baseline, errors
-            self.config, self._baseline = config, snapshot
+                change = _Change(callbacks, config, snapshot)
+            else:
+                self.config, self._baseline = config, snapshot
             self._request(self._target, change)
         finally:
             del self._updates[revision]
             decided.set()
-        status = await self.settle()
-        if errors:
-            raise errors[0]
+        try:
+            status = await self.settle()
+        except asyncio.CancelledError:
+            if change is not None and not change.committed:
+                change.cancelled = True
+                if change is self._applying and self._loading is not None:
+                    self._loading.cancel()
+                await self.settle()
+            raise
+        if change is not None:
+            if not change.committed and self._accepted > revision:
+                raise UpdateSupersededError("已有更晚的有效配置")
+            if change.error is not None:
+                raise change.error
         return status
 
     def _dispose(self):

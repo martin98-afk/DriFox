@@ -1384,6 +1384,7 @@ class OpenAIChatWorker(dispatch.Worker):
                     mail = pending[0]
 
                     from ..conversation.backend import _format_hook_output
+                    from ..conversation.message_content import team_mail_envelope
 
                     task_desc = mail.get("body", mail.get("subject", ""))
                     if mail.get("team_task_id"):
@@ -1403,6 +1404,7 @@ class OpenAIChatWorker(dispatch.Worker):
                         "role": "user",
                         "content": hook_content,
                         "_hook_event": "TeamMail",
+                        "_team_mail": team_mail_envelope(mail),
                         "_hook_injected": True,
                         "_delivery_id": f"team-mail:{mail['id']}",
                         "_delivery_session_id": self.session_id,
@@ -3023,6 +3025,9 @@ class OpenAIChatWorker(dispatch.Worker):
             raise RuntimeError("同一工作线程已有运行中的主对话")
         runtime = getattr(self, "agent_runtime", None) or BUILTIN
         self._agent_turn = turn
+        from .runtime_audit import active_turn
+
+        token = active_turn.set(turn) if runtime is not BUILTIN else None
         try:
             runtime.run(turn)
             if not turn.done and not turn.cancelled:
@@ -3033,6 +3038,8 @@ class OpenAIChatWorker(dispatch.Worker):
             # 完成回调已发出。插件退出时的错误不能再次落库或触发第二个终态。
             logger.exception(f"[AgentRuntime] {runtime.id} 在回合结算后退出异常")
         finally:
+            if token is not None:
+                active_turn.reset(token)
             self._agent_turn = None
             turn.close()
 
@@ -3106,13 +3113,15 @@ class OpenAIChatWorker(dispatch.Worker):
             self._run_started_at = time.monotonic()
             self._continuation_count = 0
             progress = ToolProgress()
+            blocked_signature = None
+            blocked_replays = 0
 
             # 仅闭包持有会话、原始参数和已审批目标。运行时只决定下一步，不能替换待执行的调用。
             phase = ""
             interject_tool_results = review = evidence = events = None
 
             def infer() -> AgentStep | None:
-                nonlocal phase, interject_tool_results, review, evidence, events
+                nonlocal phase, interject_tool_results, review, evidence, events, blocked_signature
                 # [ThreadGuard] 每轮开头打活动点：主循环推进 = 线程在干活（不是卡死），
                 # 不能拿 WorkerLifetime 的 `_run_started_at` 当活动判据（它只在起点写一次）。
                 self.mark_active()
@@ -3140,15 +3149,10 @@ class OpenAIChatWorker(dispatch.Worker):
                     session_count=len(current_session_messages),
                 )
 
-                # ⚠️ 客户端循环检测（仅终止会话用，不改写历史）：避免触发 Qwen/DashScope
-                # 的 Repetitive tool calls 错误（服务端拒绝"连续多轮相同 (name, args)"）。
-                # 检测到循环时交 LoopPolicy 门控：STOP → 走完成路径终止会话（会话控制
-                # 而非历史裁剪）；CONTINUE → 历史完整保留继续。
-                # [A34] 用户裁决「主程序不对上下文做任何操作」：重复轮次自动裁剪已拆除，
-                # 死循环时历史膨胀/服务端拒绝的后果由用户的上下文管道插件接管。
+                # 保留完整历史；只在当前请求提示模型。显式 STOP 仍立即生效。
+                loop_hint = ""
                 loop_detected = OpenAIChatWorker._detect_repetitive_tool_loop(current_messages)
                 if loop_detected:
-                    # LoopPolicy 门控：策略要求终止则走完成路径（默认 CONTINUE → 零变化）
                     from ...contracts.loop_policy import LoopDecision, LoopState
 
                     try:
@@ -3166,12 +3170,23 @@ class OpenAIChatWorker(dispatch.Worker):
                     if _lp_decision is LoopDecision.STOP:
                         self._fail_limit(current_session_messages, "loop_stalled", "循环策略已停止重复工具调用")
                         return
-                    # CONTINUE：历史完整保留，不裁剪不改写（[A34] 静默清理已拆除）
+                    if _lp_decision is LoopDecision.WARN:
+                        advice = "请检查上次结果，避免原样重试。" if progress.rounds == 3 else "请分析原因，改用其他参数或方法。"
+                        loop_hint = f"连续 {progress.rounds} 轮工具调用和结果相同。{advice}"
+                    elif _lp_decision is LoopDecision.REDIRECT and not blocked_signature:
+                        blocked_signature = loop_detected["signature"]
+                        loop_hint = (
+                            f"连续 {progress.rounds} 轮工具调用和结果相同，原样重试将被拦截。"
+                            "请换方案继续；若无法推进，说明已完成的工作和阻碍。"
+                        )
 
                 # 消费队列中的 PostToolUse 等 hook 消息（来自 tool_executor）
                 boundary = len(current_session_messages)
                 self._inject_pending_hook_messages(session_messages_target=current_session_messages)
-                if any(m.get("_subagent_mail") for m in current_session_messages[boundary:]):
+                if any(
+                    m.get("_subagent_mail") or m.get("_hook_event") == "TeamMail"
+                    for m in current_session_messages[boundary:]
+                ):
                     # 先提交工具之后、下一段输出之前的准确位置。跨线程回调不能引用后续仍在增长的列表。
                     self._emit_with_callback(
                         "finished_with_messages", self.finished_with_messages, list(current_session_messages)
@@ -3191,6 +3206,12 @@ class OpenAIChatWorker(dispatch.Worker):
                 if self._session_events.before_request(self, current_messages):
                     self._emit_with_callback("finished_with_content", self.finished_with_content, self.full_response)
                     return
+                if loop_hint:
+                    from ...session_events import context_messages
+
+                    notes = [dict(m, _turn_steering=True) for m in context_messages("loop-policy", loop_hint)]
+                    current_messages.extend(notes)
+                    self._append_to_api_cache(notes)
                 self._last_usage = None
                 self._state.session.last_usage = None
                 self._last_context_token_count = 0
@@ -3386,6 +3407,8 @@ class OpenAIChatWorker(dispatch.Worker):
                 return self._agent_step(tool_calls_found, ctx_count)
 
             def finish() -> bool | None:
+                nonlocal blocked_signature, blocked_replays
+                blocked_signature, blocked_replays = None, 0
                 progress.record([])
                 response_sequence = self._build_response_message_sequence()
                 current_messages.extend(response_sequence)
@@ -3520,11 +3543,26 @@ class OpenAIChatWorker(dispatch.Worker):
                 # 🔧 修复：先保存 full_response，再清理状态（_clear_pending_response_state
                 # 内部的 _sync_state_from_state 会用 state 中的旧值覆盖 self.full_response）
                 final_response = self.full_response
+                if audit := self._runtime_audit():
+                    from .runtime_audit import fingerprint
+
+                    audit.answer(fingerprint(final_response))
                 self._clear_pending_response_state()
                 self._emit_with_callback("finished_with_content", self.finished_with_content, final_response)
                 return
 
             def execute_tools() -> bool | None:
+                nonlocal blocked_signature, blocked_replays, interject_tool_results
+                # 合成结果不能算作进展，也不能送去执行或消耗工具自身的失败额度。
+                if blocked_signature:
+                    calls = list(self._current_tool_calls.values())
+                    if interject_tool_results is None and self._compute_tool_call_signature(calls) == blocked_signature:
+                        blocked_replays += 1
+                        interject_tool_results = self._skip_tool_calls_for_interject(
+                            "重复调用未执行。请改用不同参数或其他方法；若无法继续，请说明阻碍。"
+                        )
+                    else:
+                        blocked_signature, blocked_replays = None, 0
                 # [MEM] 执行工具前
                 tool_count = len(self._current_tool_calls) if self._current_tool_calls else 0
                 self._mem_snapshot("before_tool_exec", tool_count=tool_count, msg_count=len(current_messages))
@@ -3592,6 +3630,11 @@ class OpenAIChatWorker(dispatch.Worker):
                         question_args,
                         result_obj,
                     )
+                    if audit := self._runtime_audit():
+                        from . import runtime_audit
+
+                        runtime_audit.result(audit, q["tool_call_id"], "question", True, self._pending_answer)
+                        runtime_audit.project(audit, "ingest", [question_result], [question_result], policy="question")
                     response_sequence = self._build_response_message_sequence([question_result])
                     current_messages.extend(response_sequence)
                     current_session_messages.extend(self._context_display_sequence(response_sequence, phase))
@@ -3656,10 +3699,20 @@ class OpenAIChatWorker(dispatch.Worker):
                                     _total += len(str(_c))
                             return _total
 
+                        original_results = tool_results
                         _before_chars = _stats_chars(tool_results)
                         tool_results = ContextPipeline().ingest_tool_results(
                             tool_results, self.llm_config or {}, session_id=self.session_id or ""
                         )
+                        if audit := self._runtime_audit():
+                            from . import runtime_audit
+
+                            for row in original_results:
+                                runtime_audit.result(
+                                    audit, row.get("tool_call_id", ""), row.get("name", ""), row.get("success", True),
+                                    row.get("content", ""), row.get("raw_content"), row.get("artifacts"),
+                                )
+                            runtime_audit.project(audit, "ingest", original_results, tool_results, policy="context.ingest")
                         _after_chars = _stats_chars(tool_results)
                         if _after_chars < _before_chars:
                             self._last_persist_stats = {
@@ -3717,8 +3770,17 @@ class OpenAIChatWorker(dispatch.Worker):
                         "finished_with_messages", self.finished_with_messages, current_session_messages
                     )
                     final_response = self.full_response
+                    if audit := self._runtime_audit():
+                        from .runtime_audit import fingerprint
+
+                        audit.answer(fingerprint(final_response))
                     self._clear_pending_response_state()
                     self._emit_with_callback("finished_with_content", self.finished_with_content, final_response)
+                    return
+
+                # 已给过一次明确的拦截反馈，仍原样重放才结束。先持久化每个调用的配对结果。
+                if blocked_replays >= 2:
+                    self._fail_limit(current_session_messages, "loop_stalled", "已连续拦截两次相同调用，请换方案后继续")
                     return
 
                 # 工具结果已配对并保留。失败走错误终态，不放行待切换的会话动作。
@@ -3789,7 +3851,12 @@ class OpenAIChatWorker(dispatch.Worker):
                 return True
 
             self._drive_agent_runtime(
-                AgentTurn(self.session_id, infer, execute_tools, finish, lambda: self._is_cancelled)
+                AgentTurn(
+                    self.session_id, infer, execute_tools, finish, lambda: self._is_cancelled,
+                    temporary=getattr(self, "runtime_temporary", False),
+                    turn_id=next((str(m["_turn_id"]) for m in reversed(current_session_messages)
+                                  if m.get("role") == "user" and m.get("_turn_id")), ""),
+                )
             )
 
         except Exception as e:
@@ -3910,6 +3977,10 @@ class OpenAIChatWorker(dispatch.Worker):
                 if msg.get("role") == "assistant":
                     msg["_context_activity"] = self.__dict__.pop("_pending_context_activity")[-8:]
                     break
+        if audit := self._runtime_audit():
+            from . import runtime_audit
+
+            runtime_audit.project(audit, "ui", sequence, display, policy=phase)
         return display
 
     @staticmethod
@@ -5099,6 +5170,13 @@ class OpenAIChatWorker(dispatch.Worker):
                 self._stream_saw_output = False
                 self._stream_idle_aborted = False
                 self._stream_last_chunk_ts = time.monotonic()
+                if audit := self._runtime_audit():
+                    from . import runtime_audit
+
+                    runtime_audit.project(
+                        audit, "send", source_messages, api_messages if api_messages is not None else messages,
+                        self.tools, policy="context.request" if project_request else "context.filter", attempt=attempt,
+                    )
                 response = active_transport.create_stream(
                     self.llm_config,
                     messages,
@@ -5918,6 +5996,10 @@ class OpenAIChatWorker(dispatch.Worker):
 
     def _handle_question_tool(self, tool_call_id, arguments):
         """处理 question 工具调用（阻塞等待用户回答）"""
+        if audit := self._runtime_audit():
+            from .runtime_audit import scope
+
+            audit.consume(tool_call_id, "question", scope(self, arguments, "question"))
         questions = arguments.get("questions", [])
         if not questions and "question" in arguments:
             questions = [
@@ -6032,7 +6114,26 @@ class OpenAIChatWorker(dispatch.Worker):
             ctx["round_steps"] = steps
         return ctx
 
+    def _runtime_audit(self):
+        return getattr(self.__dict__.get("_agent_turn"), "audit", None)
+
     def _check_permission(self, tool_name, arguments, tool_call_id, round_id, results, *, nested=False, deadline=None):
+        audit = self._runtime_audit()
+        if audit:
+            from .runtime_audit import scope, targets
+
+            target = scope(self, arguments, tool_name)
+            audit.request(tool_call_id, tool_name, target, parent=round_id if nested else "", resources=targets(arguments))
+        previous = len(results)
+        allowed = self._host_permission(
+            tool_name, arguments, tool_call_id, round_id, results, nested=nested, deadline=deadline
+        )
+        if audit:
+            state = "cancelled" if not allowed else "denied" if len(results) != previous else "approved"
+            audit.decide(tool_call_id, tool_name, target, state, deadline=deadline)
+        return allowed
+
+    def _host_permission(self, tool_name, arguments, tool_call_id, round_id, results, *, nested=False, deadline=None):
         """
         权限检查。返回 False 表示取消/已处理（调用方应 return None），
         True 表示继续执行。
@@ -6119,39 +6220,27 @@ class OpenAIChatWorker(dispatch.Worker):
                 # 审核上下文（供 AI 审批 prompt 使用）：构造放在 emit 前、锁内，
                 # 保证宿主读到的上下文与本次请求匹配；失败不阻断（返回 None）
                 self._approval_context = self._build_approval_context(tool_name, tool_call_id)
-                self._permission_pending = {
-                    "tool_call_id": tool_call_id,
-                    "tool_name": tool_name,
-                    "arguments": arguments,
-                }
-                self._permission_approved = False
-                self._permission_deny_reason = ""
-                self._permission_event.clear()
-                self._emit_with_callback(
-                    "permission_approval_requested",
-                    self.permission_approval_requested,
-                    tool_call_id,
-                    tool_name,
-                    arguments,
-                )
-                # [ThreadGuard] 等用户审批期间无活动是预期行为：置豁免，不打活动点
-                #（打了会把「人还在看弹窗」当成干活），出等待立即复位。
+                from .team_review import review_member_tool
+
                 _guard_exempt_prev = getattr(self, "_guard_exempt", False)
                 self._guard_exempt = True
                 try:
-                    while (
-                        self._permission_pending is not None and not self._is_cancelled and not self._tool_execution_cancelled
-                    ):
-                        wait_s = 1.0 if deadline is None else min(1.0, deadline - time.monotonic())
-                        if self._lifetime_expired():
-                            self._permission_pending = None
+                    review = review_member_tool(
+                        self.tool_executor,
+                        str(getattr(self, "session_id", "") or ""),
+                        tool_name,
+                        arguments,
+                        cancelled=lambda: self._is_cancelled or self._tool_execution_cancelled or self._lifetime_expired(),
+                        deadline=deadline,
+                        context=self._approval_context,
+                    )
+                    if review is None:
+                        if not self._wait_frontend_permission(tool_call_id, tool_name, arguments, deadline):
                             return False
-                        if wait_s <= 0:
-                            self._permission_pending = None
-                            raise TimeoutError(f"等待子工具 {tool_name} 审批超时")
-                        if self._permission_event.wait(timeout=wait_s):
-                            break
-                        self._permission_event.clear()
+                    elif self._lifetime_expired():
+                        return False
+                    elif deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError(f"等待子工具 {tool_name} 审批超时")
                 finally:
                     self._guard_exempt = _guard_exempt_prev
 
@@ -6161,10 +6250,15 @@ class OpenAIChatWorker(dispatch.Worker):
                     )
                     return False
 
-                if not self._permission_approved:
-                    deny_reason = self._permission_deny_reason
-                    self._permission_deny_reason = ""
-                    deny_msg = _build_deny_message(deny_reason)
+                approved, deny_reason = review if review is not None else (
+                    self._permission_approved, self._permission_deny_reason
+                )
+                self._permission_deny_reason = ""
+                if not approved:
+                    deny_msg = (
+                        f"Error: Team Leader 未批准本次工具调用。{deny_reason}"
+                        if review is not None else _build_deny_message(deny_reason)
+                    )
                     self._emit_with_callback(
                         "tool_result_received",
                         self.tool_result_received,
@@ -6186,6 +6280,38 @@ class OpenAIChatWorker(dispatch.Worker):
                     return True  # 已处理，继续（但不会执行工具）
 
         return True  # 允许执行
+
+    def _wait_frontend_permission(self, tool_call_id, tool_name, arguments, deadline):
+        """普通会话和 Leader 走已有的人工/AI 审核，保留会话授权和取消语义。"""
+        self._permission_pending = {
+            "tool_call_id": tool_call_id,
+            "tool_name": tool_name,
+            "arguments": arguments,
+        }
+        self._permission_approved = False
+        self._permission_deny_reason = ""
+        self._permission_event.clear()
+        self._emit_with_callback(
+            "permission_approval_requested",
+            self.permission_approval_requested,
+            tool_call_id,
+            tool_name,
+            arguments,
+        )
+        while (
+            self._permission_pending is not None and not self._is_cancelled and not self._tool_execution_cancelled
+        ):
+            wait_s = 1.0 if deadline is None else min(1.0, deadline - time.monotonic())
+            if self._lifetime_expired():
+                self._permission_pending = None
+                return False
+            if wait_s <= 0:
+                self._permission_pending = None
+                raise TimeoutError(f"等待子工具 {tool_name} 审批超时")
+            if self._permission_event.wait(timeout=wait_s):
+                break
+            self._permission_event.clear()
+        return True
 
     def _sandbox_verdict(self, tool_name, arguments):
         """沙箱判定；检查异常时拒绝本次调用。
@@ -6270,6 +6396,10 @@ class OpenAIChatWorker(dispatch.Worker):
                 if time.monotonic() >= deadline:
                     raise TimeoutError("等待用户回答超时")
                 self._answer_event.wait(0.25)
+            if audit := self._runtime_audit():
+                from . import runtime_audit
+
+                runtime_audit.result(audit, call_id, "question", True, self._pending_answer)
             return self._pending_answer
         finally:
             self._question_pending = self._pending_answer = None
@@ -6278,6 +6408,11 @@ class OpenAIChatWorker(dispatch.Worker):
 
     def _execute_tool(self, tool_name, arguments, tool_call_id, *, expected=None, deadline=None):
         """执行单个工具调用。"""
+        audit = self._runtime_audit()
+        if audit:
+            from . import runtime_audit
+
+            granted = audit.consume(tool_call_id, tool_name, runtime_audit.scope(self, arguments, tool_name))
         # 删除类命令执行前一律备份（独立于沙箱/删除保护开关，见方法 docstring）
         self._backup_delete_targets(arguments)
 
@@ -6301,6 +6436,12 @@ class OpenAIChatWorker(dispatch.Worker):
         from ...dependencies import tools_registry
 
         extra = {}
+        if audit:
+            # PreToolUse 返回后、真正执行前再次核验。仅在当前调用栈中持有许可。
+            def valid_target(target_name, params):
+                return audit.validate(granted, tool_name, runtime_audit.scope(self, params, target_name))
+
+            extra["_runtime_target"] = valid_target
         batch = self.__dict__.get("_read_batch")
         if batch and tool_call_id in batch.calls:
             extra["_explicit_read"] = batch
@@ -6349,6 +6490,11 @@ class OpenAIChatWorker(dispatch.Worker):
 
         result_content = str(result) if result else ""
         success = bool(getattr(result, "success", True)) if result else False
+        if audit and expected is not None:
+            runtime_audit.result(
+                audit, tool_call_id, tool_name, success, result_content, getattr(result, "content", None),
+                getattr(result, "artifacts", None),
+            )
         events = getattr(self, "_session_events", None)
         if events:
             events.emit("tool", name=tool_name, success=success,

@@ -8,7 +8,6 @@
 from __future__ import annotations
 
 import json
-import re
 from typing import Any, Callable, Dict, Optional
 
 CUSTOM_TYPE = "subagent_mail"
@@ -20,6 +19,7 @@ _VERB_LABELS = {
     "final": "任务完成",
 }
 
+
 def _clean_meta(data: Any) -> Dict[str, str]:
     if not isinstance(data, dict):
         return {}
@@ -28,10 +28,11 @@ def _clean_meta(data: Any) -> Dict[str, str]:
         kind = "report"
     label = str(data.get("label") or data.get("agent") or "子代理").strip() or "子代理"
     body = str(data.get("body") or "").strip()
-    # 热重载前已在卡片上的旧信封未经过新版引擎。只移除旧协议的前导思考段。
-    while re.match(r"(?i)^<think\s*>", body):
-        parts = re.split(r"(?i)</think\s*>", body, maxsplit=1)
-        body = (parts[1].strip() if len(parts) == 2 else "") or "无执行结果"
+    # 热重载前已在卡片上的旧信封也走引擎的公开回复规则。
+    if "<think" in body.lower():
+        from drifox_zero.sdk import use
+
+        body = use("service.conversation_engine:subagent_worker").visible_reply(body) or "无执行结果"
     thread_id = str(data.get("thread_id") or "").strip()
     turn_id = str(data.get("turn_id") or "").strip()
     event_id = str(data.get("event_id") or "").strip()

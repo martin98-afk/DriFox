@@ -588,6 +588,7 @@ class ChatBackend:
         hook_event: str = "SessionSend",
         expected_session_id: str,
         subagent_mail: Optional[Dict[str, Any]] = None,
+        team_mail: Optional[Dict[str, Any]] = None,
         reply_options: Optional[Dict[str, Any]] = None,
     ) -> bool:
         """投递一条父会话内部 mailbox 消息。
@@ -667,6 +668,12 @@ class ChatBackend:
                 from .subagent_quote import public_mail_content
 
                 body, clean_mail = public_mail_content(body, clean_mail)
+            if event == "TeamMail" and team_mail:
+                from .message_content import team_mail_envelope
+
+                team_mail = team_mail_envelope(team_mail)
+            else:
+                team_mail = None
             mail_item = {
                 "role": "user",
                 "content": body,
@@ -675,6 +682,7 @@ class ChatBackend:
                 "_delivery_session_id": session_id,
                 "_hook_injected": True,
                 **({"_subagent_mail": clean_mail} if clean_mail else {}),
+                **({"_team_mail": team_mail} if team_mail else {}),
             }
             if clean_mail:
                 clean_mail.pop("pending", None)
@@ -711,7 +719,7 @@ class ChatBackend:
 
             before_len = len(existing)
             try:
-                add_kwargs = {}
+                add_kwargs = {"_team_mail": team_mail} if team_mail else {}
                 if clean_mail:
                     # 先保存未读占位。启动被拒或在启动前退出时，磁盘上不能出现虚假的已读记录。
                     add_kwargs["_subagent_mail"] = (

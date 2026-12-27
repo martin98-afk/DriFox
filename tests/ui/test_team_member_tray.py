@@ -204,6 +204,37 @@ def test_origin_runs_and_board(ui_app, qtbot, drawer_plugins, team_manager, memb
         source._drop_session_workspace_states([sid])
 
 
+def test_invalid_team_template_name_reports_error_without_losing_members(
+    ui_app, team_manager, member_sessions, monkeypatch
+):
+    from plugins.qt_frontend import main_widget
+
+    host, source = ui_app["tm"], ui_app["chat_window"]
+    sid = member_sessions("leader", "save-run")
+    host._bind_session(sid)
+    errors = []
+    monkeypatch.setattr(main_widget.InfoBar, "error", lambda title, message, **kwargs: errors.append((title, message)))
+    source._handle_team_command("--save=invalid.name")
+    assert len(errors) == 1 and "模板名非法" in errors[0][1]
+    assert source._current_session_id == sid and team_manager.is_team_member(sid)
+
+
+def test_repeated_disband_does_not_close_another_running_team(ui_app, drawer_plugins, team_manager, member_sessions):
+    host, source = ui_app["tm"], ui_app["chat_window"]
+    first = member_sessions("leader", "closed-run")
+    other = member_sessions("leader", "live-run")
+    other_build = member_sessions("build", "live-run")
+    host._bind_session(other)
+    source.input_area.setPlainText("保留正在运行的团队")
+    # 关闭后再次收到旧按钮的请求，不能退回到全体成员。
+    host._on_team_close_requested("closed-run")
+    assert not team_manager.is_team_member(first)
+    host._on_team_close_requested("closed-run")
+    assert {m["window_id"] for m in team_manager.get_members()} == {other, other_build}
+    assert source._current_session_id == other and source._team_run_id == "live-run"
+    assert source.input_area.toPlainText() == "保留正在运行的团队"
+
+
 def test_new_task_leaves_other_team_session_untouched(ui_app, qtbot, drawer_plugins, team_manager, member_sessions):
     host, source = ui_app["tm"], ui_app["chat_window"]
     first = member_sessions("leader", "run-a")

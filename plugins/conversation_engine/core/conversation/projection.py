@@ -46,7 +46,13 @@ def current_round(worker, session=None) -> list:
             and m.get("role") == "user"
             and (not _is_hook_message(m) or _is_hook_injected_team_mail(m))
         ):
-            start = i + 1
+            if _is_hook_injected_team_mail(m):
+                # 相邻来信共用一段回复。交给历史投影决定前导引用和上一段之间的边界。
+                start = i
+                while start and _is_hook_message(base[start - 1]):
+                    start -= 1
+            else:
+                start = i + 1
             break
     round_messages = [m for m in base[start:] if isinstance(m, dict)]
     if reasoning or text:
@@ -64,7 +70,10 @@ def current_round(worker, session=None) -> list:
     from .message_content import group_messages_for_display
     from .subagent_quote import QUOTE_HOOK_EVENTS
 
-    if any(m.get("_subagent_mail") or m.get("_hook_event") in QUOTE_HOOK_EVENTS for m in round_messages):
+    if any(
+        m.get("_subagent_mail") or m.get("_hook_event") in QUOTE_HOOK_EVENTS or _is_hook_injected_team_mail(m)
+        for m in round_messages
+    ):
         batches = group_messages_for_display(round_messages, consolidated=True)
         return batches[-1] if batches else []
     return round_messages

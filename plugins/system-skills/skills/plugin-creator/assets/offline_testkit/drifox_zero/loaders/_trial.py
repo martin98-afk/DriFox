@@ -11,6 +11,7 @@ class ServiceSetups(dict):
         super().__init__()
         self.injections = []
         self.health = None
+        self.async_setup = None
 
 
 def prepare_injections(registry, previous, candidates):
@@ -64,6 +65,10 @@ def prepare_injections(registry, previous, candidates):
             effect._bind(values, tuple(available.items()))
             if effect.bindings is None or effect.closed:
                 raise RuntimeError("试载期间依赖已失效")
+            pending_setups = scope.pending_setups
+            if (setup := pending_setups.async_setup) is not None:
+                pending_setups.async_setup = None
+                yield setup
             prepared.append((effect, desired))
             with registry._lock:
                 collect(scope)

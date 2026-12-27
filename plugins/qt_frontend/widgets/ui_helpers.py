@@ -699,20 +699,13 @@ def read_backup_files(backup_path: str) -> tuple:
     """
     from pathlib import Path
 
+    from ..dependencies import file_operation_recorder as versions
+
     backup_file = Path(backup_path)
-    after_backup_path = str(backup_file.with_suffix(".after.bak"))
-
-    # 检查编辑后备份是否存在
-    after_backup_file = Path(after_backup_path)
-    if not after_backup_file.exists():
-        raise FileNotFoundError("编辑后备份文件不存在")
-
-    # 读取文件
-    with open(backup_path, "r", encoding="utf-8", errors="replace") as f:
-        old_content = f.read()
-    with open(after_backup_path, "r", encoding="utf-8", errors="replace") as f:
-        new_content = f.read()
-
+    old_content, new_content = (
+        (versions.read_snapshot(backup_file, after) or b"").decode("utf-8", "replace")
+        for after in (False, True)
+    )
     return old_content, new_content, backup_file
 
 
@@ -763,6 +756,7 @@ def generate_multi_file_diff_html(
     from pathlib import Path
 
     from ..utils.diff_html import DiffHtmlGenerator
+    from ..dependencies import file_operation_recorder as versions
     from .diff_snapshot import SnapshotPair, SnapshotReport, snapshot_digest
 
     # 同一文件多次修改时，用首次编辑前与末次编辑后的快照保留回合净差异。
@@ -771,37 +765,41 @@ def generate_multi_file_diff_html(
         if backup := op.get("backup_path"):
             before = Path(backup)
             path = str(op.get("file_path") or before.name)
-            first = snapshots.get(path, (before, None))[0]
-            snapshots[path] = (first, before.with_suffix(".after.bak"))
+            snapshots.setdefault(path, []).append(before)
 
     diff_parts = []
     pairs = {}
-    for path, (before, after) in snapshots.items():
+    for path, history in snapshots.items():
+        before, last = history[0], history[-1]
         try:
-            original = before.read_bytes()
+            original = versions.read_snapshot(before, target=path) or b""
             old = original.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
-            target = Path(path) if working_tree or (fallback_to_disk and not after.exists()) else after
+            after = last if last.suffix == ".dfx" else last.with_suffix(".after.bak")
+            missing = last.suffix != ".dfx" and not after.exists() and not last.with_suffix(".deleted").exists()
+            disk = working_tree or (fallback_to_disk and missing)
             destination = path
             try:
-                current = target.read_bytes()
+                current = Path(path).read_bytes() if disk else versions.read_snapshot(last, True, path)
+                if current is None:
+                    current, destination = b"", "/dev/null"
                 new = current.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
                 if (
-                    not working_tree
-                    and target == after
+                    not disk
                     and Path(path).is_absolute()
-                    and (original or before.name.endswith(".empty.bak"))
+                    and (original or not versions.backup_info(before)[1])
                     and current
                     and "\0" not in old
                     and "\0" not in new
                     and "\ufffd" not in old
                     and "\ufffd" not in new
+                    and versions.continuous_history(path, history)
                 ):
                     pairs[path] = SnapshotPair(before, after, snapshot_digest(original), snapshot_digest(current))
             except FileNotFoundError:
                 if not working_tree:
                     raise
                 new, destination = "", "/dev/null"
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             logger.warning(f"[DiffViewer] 无法读取 {path} 的回合快照: {exc}")
             continue
         diff = difflib.unified_diff(normalize_lines(old), normalize_lines(new), fromfile=path, tofile=destination, n=10)
@@ -1151,6 +1149,8 @@ def collect_operations_for_round(file_recorder, session_id: str, call_ids: list)
     Returns:
         操作列表（已去重）
     """
+    if callable(getattr(type(file_recorder), "get_operations_for_calls", None)):
+        return deduplicate_operations(file_recorder.get_operations_for_calls(session_id, call_ids))
     operations = []
     for call_id in call_ids:
         ops = file_recorder.get_operations_for_preview(session_id, call_id)
@@ -1687,13 +1687,13 @@ def render_batch_to_assistant_card(assistant_card, batch: list, immediate_render
     phase_aware = getattr(getattr(assistant_card, "_output_mode", None), "uses_phases", False)
     phases = _infer_history_phases(batch) if phase_aware else {}
     for index, msg in enumerate(batch):
-        if msg.get("_subagent_quote"):
+        if msg.get("_subagent_quote") or msg.get("_team_quote"):
             meta = msg.get("_quote_meta") or {}
             if meta.get("body"):
                 assistant_card.append_history_blocks([
                     {
                         "type": "custom",
-                        "custom_type": "subagent_mail",
+                        "custom_type": "team_mail" if msg.get("_team_quote") else "subagent_mail",
                         "data": meta,
                         "_delivery_id": str(msg.get("_quote_delivery_id") or meta.get("event_id") or ""),
                     }
@@ -2329,7 +2329,8 @@ def add_message_to_layout(widget, chat_layout, is_alive_func=None, *, insert_ind
     if role == "welcome":
         chat_layout.insertWidget(index, widget, 1)
     elif role is not None:
-        chat_layout.insertWidget(index, widget, 0, Qt.AlignRight if role == "user" else Qt.AlignLeft)
+        right = role == "user" and not getattr(widget, "_user_quote", None)
+        chat_layout.insertWidget(index, widget, 0, Qt.AlignRight if right else Qt.AlignLeft)
     else:
         chat_layout.insertWidget(index, widget)
     # 先让布局接管父子关系，防止无父卡片以独立窗口的默认尺寸显示并触发首轮测高。

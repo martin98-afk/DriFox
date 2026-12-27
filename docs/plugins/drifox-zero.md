@@ -32,7 +32,9 @@
 
 同批更新时，目录入口若声明了已经就绪的服务依赖，加载器会在候选表中先执行依赖回调。提交前会重新检查源码、清单、依赖实例和授权。入口抛错时继续提供旧服务，已登记的候选清理动作会执行。应使用 `ctx.effect` 推迟外部动作。尚未就绪的依赖和底层 `pool.inject` 仍按提交后的通知启动。
 
-独立宿主可以使用 [asyncio 挂载、局部隔离和事件接口](../../drifox-zero/README.md#异步插件)。Qt 和目录插件的同步入口保持原有调用方式。测试步骤和适用范围见[与 Cordis 4 的对照记录](../../benchmarks/zero-cordis.md)。
+独立宿主可以使用 [异步目录接口](../../drifox-zero/README.md#从目录加载异步插件)。同一批同步和异步服务共用能力池与候选表，入口通过后再发布。用 `await manager.start_async()` 启动，`await manager.reload_changed_async(names)` 定向更新，退出时用 `await manager.aclose()` 等待清理。直接异步挂载的配置重启也保留旧实例至候选提交。独立进程可用 `drifox_zero.run(main())`，已有循环直接等待异步接口。Qt 和现有同步目录入口保持原有调用方式。
+
+复测方法、失败恢复及适用范围见[异步目录和重启对照](../../benchmarks/zero-next.md)及[上一轮 Cordis 4 对照](../../benchmarks/zero-cordis.md)。
 
 ### 定向撤权与重试
 

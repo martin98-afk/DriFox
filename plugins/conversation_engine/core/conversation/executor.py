@@ -130,6 +130,7 @@ class ConversationExecutor:
             from ...registries.agent_runtime_registry import resolve_runtime
 
             worker.agent_runtime = resolve_runtime(session)
+            worker.runtime_temporary = bool(getattr(session, "is_temp", False))
         self._current_worker = worker
         if session_ticket:
             self._current_worker._session_ticket = session_ticket

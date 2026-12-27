@@ -5,15 +5,25 @@ from typing import TYPE_CHECKING
 from .distribution import configure
 
 if TYPE_CHECKING:
-    from .async_lifecycle import AsyncFork, UpdateSupersededError
+    from .async_lifecycle import AsyncFork, UpdateSupersededError, run, standalone_loop
     from .context import Context, Fork, Service
     from .manager import PluginManager
 
-__all__ = ["AsyncFork", "Context", "Fork", "PluginManager", "Service", "UpdateSupersededError", "configure"]
+__all__ = [
+    "AsyncFork",
+    "Context",
+    "Fork",
+    "PluginManager",
+    "Service",
+    "UpdateSupersededError",
+    "configure",
+    "run",
+    "standalone_loop",
+]
 
 
 def __getattr__(name):
-    if name in {"AsyncFork", "UpdateSupersededError"}:
+    if name in {"AsyncFork", "UpdateSupersededError", "run", "standalone_loop"}:
         from . import async_lifecycle
 
         return getattr(async_lifecycle, name)

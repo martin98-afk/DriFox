@@ -106,7 +106,12 @@ def _plugin_log(host: Any, ctx: Any):
     return logger.bind(plugin=name).patch(lambda r: r.update(name=f"plugin.{name}"))
 
 
+def _file_history(host: Any):
+    return host.versioned_edit
+
+
 def register(registry) -> None:
+    registry.register("file.history", _file_history, surface="tool", owner="foundation")
     registry.register("state.kv", _kv, surface="tool", owner="foundation")
     registry.register("plugin.log", _plugin_log, surface="tool", owner="foundation")
     registry.register("storage.data_dir", _storage_data_dir, surface="tool", owner="foundation")

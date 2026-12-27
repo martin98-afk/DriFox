@@ -115,7 +115,9 @@ def test_assistant_changes_undo_preserves_messages(ui_app, ui_session, qtbot, tm
     monkeypatch.setattr(by_scope(owner._window_id).backend.tool_executor, "_file_recorder", recorder)
     op = {"file_path": str(path), "backup_path": str(backup)}
     panel = module.FileChangesPanel(owner)
-    panel.set_changes([{"path": str(path), "additions": 1, "deletions": 1, "operations": [op]}], owner, session.session_id)
+    panel.set_changes(
+        [{"path": str(path), "additions": 1, "deletions": 1, "operations": [op]}], owner, session.session_id
+    )
     panel.undo.click()
     review = owner._pending_file_undo
     qtbot.waitUntil(review.isVisible)
@@ -136,3 +138,56 @@ def test_assistant_changes_undo_preserves_messages(ui_app, ui_session, qtbot, tm
         assert path.read_bytes() == before
     assert len(session.messages) == count
     panel.deleteLater()
+
+
+@pytest.mark.ui
+def test_versioned_undo_conflict_retry_and_merge(ui_app, ui_session, qtbot, tmp_path, monkeypatch):
+    from importlib import import_module
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from plugins.conversation_engine.services.clients import by_scope
+    from plugins.qt_frontend.widgets.ui_helpers import generate_multi_file_diff_html
+
+    owner = ui_session
+    session = owner.session_manager.get_current_session()
+    card = next(card for batch in reversed(owner._batch_cards) for card in batch or [] if card.role == "user")
+    count = len(session.messages)
+    target = tmp_path / "main.txt"
+    rows = []
+    store = SimpleNamespace(
+        record_file_operation=lambda **op: rows.append(op) or True,
+        get_file_operations_for_calls=lambda sid, calls: rows,
+    )
+    rec = FileOperationRecorder(store)
+    rec._backup_base_dir = tmp_path / "backups" / "edits"
+    monkeypatch.setattr(by_scope(owner._window_id).backend.tool_executor, "_file_recorder", rec)
+    monkeypatch.setattr(owner, "_get_all_tool_call_ids_from_round", lambda index: ["edit1"])
+    target.write_bytes(b"old\nnote\n")
+    with rec.edit_transaction(session.session_id, "edit1", "edit", target, target.read_bytes(), b"new\nnote\n"):
+        target.write_bytes(b"new\nnote\n")
+    target.write_bytes(b"new\nmanual\n")
+    report = generate_multi_file_diff_html(rows)
+    assert str(target) in report.snapshots
+    changes = import_module("plugins.system-file-changes.ui.snapshots")
+    assert changes._read_snapshots(rows) == ("old\nnote\n", "new\nnote\n")
+    owner._undo_from_message(card)
+    review = owner._pending_file_undo
+    qtbot.waitUntil(review.isVisible)
+    review.restore.click()
+    qtbot.waitUntil(lambda: review.closed)
+    assert target.read_bytes() == b"old\nmanual\n"
+    assert len(session.messages) < count
+    entry = owner._undo_store().peek()
+    pin = Path(entry.file_restore_ops[0]["backup_path"])
+    assert pin.is_file()
+    target.write_bytes(b"custom\nmanual\n")
+    owner._restore_deleted_message()
+    assert owner._undo_store().peek() is entry and pin.exists()
+    assert target.read_bytes() == b"custom\nmanual\n"
+    assert len(session.messages) < count
+    target.write_bytes(b"old\nlater\n")
+    owner._restore_deleted_message()
+    assert not pin.exists()
+    assert target.read_bytes() == b"new\nlater\n"
+    assert len(session.messages) == count

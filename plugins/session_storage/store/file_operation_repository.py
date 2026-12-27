@@ -55,7 +55,8 @@ class FileOperationRepository:
 
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-        success, _ = self._execute('''
+        # 文件写入依赖这个索引，不能使用普通会话写入的延迟提交。
+        success, _ = self._db.execute_sql_immediate('''
             INSERT INTO file_operations
             (session_id, call_id, tool_name, file_path, backup_path, created_at)
             VALUES (?, ?, ?, ?, ?, ?)
@@ -173,6 +174,36 @@ class FileOperationRepository:
         logger.info(f"[FileOperationRepository] 返回 {len(result)} 个操作")
         return result
 
+    def get_for_calls(self, session_id, call_ids):
+        """一次查询，按写入顺序保留编排子调用，父子同时命中也只返回一次。"""
+        if not self.is_initialized:
+            return []
+        wanted = list(dict.fromkeys(call for call in call_ids if call))
+        result = {}
+        # ':' 到 ';' 的半开区间覆盖全部子调用，沿用 (session_id, call_id) 索引。
+        # 限制每批参数数量，避免长会话触及 SQLite 参数和表达式深度上限。
+        for start in range(0, len(wanted), 200):
+            batch = wanted[start:start + 200]
+            conditions = " OR ".join("call_id = ? OR (call_id >= ? AND call_id < ?)" for _ in batch)
+            args = tuple(value for call in batch for value in (call, call + ":", call + ";"))
+            ok, rows = self._execute(
+                f"SELECT * FROM file_operations WHERE session_id = ? AND ({conditions}) ORDER BY id",
+                (session_id, *args),
+            )
+            if not ok:
+                raise OSError("查询文件操作记录失败")
+            for row in rows:
+                result[row["id"]] = dict(row)
+        return [result[key] for key in sorted(result)]
+
+    def remove_backups(self, paths):
+        for start in range(0, len(paths), 500):
+            batch = tuple(paths[start:start + 500])
+            marks = ",".join("?" for _ in batch)
+            ok, _ = self._execute(f"DELETE FROM file_operations WHERE backup_path IN ({marks})", batch)
+            if not ok:
+                raise OSError("无法删除备份索引")
+
     def delete_after_id(self, session_id: str, after_id: int) -> int:
         """
         删除指定 session 中 id 大于 after_id 的所有操作记录
@@ -241,7 +272,7 @@ class FileOperationRepository:
         backup_paths = []
         if success and rows:
             for row in rows:
-                path = row[0] if isinstance(row, tuple) else row.get('backup_path', '')
+                path = row["backup_path"] if hasattr(row, "keys") else row[0]
                 if path:
                     backup_paths.append(path)
 
@@ -251,8 +282,10 @@ class FileOperationRepository:
             (session_id,)
         )
 
+        if not success:
+            return 0, []
         deleted_count = 0
-        if success and result:
+        if result:
             deleted_count = int(result)
 
         return deleted_count, backup_paths

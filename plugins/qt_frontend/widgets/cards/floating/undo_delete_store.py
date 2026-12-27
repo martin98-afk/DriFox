@@ -90,6 +90,14 @@ def load_op_content(op: Dict[str, Any]) -> Optional[bytes]:
 def release_ops(ops: Optional[List[Dict[str, Any]]]) -> None:
     """删除落盘快照（条目失效/被逐出时调用）。"""
     for op in ops or []:
+        if op.get("version_pin"):
+            from ....dependencies import file_operation_recorder
+
+            try:
+                file_operation_recorder.release_version(Path(op["backup_path"]))
+            except OSError:
+                pass
+            continue
         path = op.get("snapshot_path")
         if not path:
             continue
@@ -150,9 +158,7 @@ class UndoEntry:
         kind: :data:`KIND_DELETE_ROUND` 或 :data:`KIND_UNDO_TO_ROUND`
         layout_index: 被移除区域在 ``chat_layout`` 中的起始下标。
             ``None`` 表示移除的是尾部内容，回填时直接追加。
-        file_restore_ops: 撤销时一并回滚的文件操作，元素为
-            ``{"file_path": str, "content": bytes}``（内容为 AI 编辑后的快照，
-            恢复消息时写回磁盘，消除「半恢复」）
+        file_restore_ops: 文件重做版本的路径和标记。还原时校验撤销后的状态。
         note: 被删内容摘要，用于卡片 tooltip
         created_at: 入栈时间（调试 / 过期诊断用）
     """

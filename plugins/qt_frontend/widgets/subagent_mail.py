@@ -1,11 +1,11 @@
-"""把子代理事件追加到桌面消息卡，保留流式块和工具锚点。"""
+"""把子代理和团队来信追加到桌面消息卡，保留流式块和工具锚点。"""
 
 from __future__ import annotations
 
 from typing import Any, Dict
 
 
-def _mail_block(card: Any, delivery_id: str) -> dict | None:
+def _mail_block(card: Any, delivery_id: str, kind: str = "subagent_mail") -> dict | None:
     blocks = getattr(card, "_content_data", None) or getattr(card, "_pending_content", None)
     if not isinstance(blocks, list) or not delivery_id:
         return None
@@ -13,7 +13,7 @@ def _mail_block(card: Any, delivery_id: str) -> dict | None:
         if not isinstance(block, dict) or block.get("type") != "custom":
             continue
         data = block.get("data")
-        if block.get("custom_type") == "subagent_mail" and isinstance(data, dict):
+        if block.get("custom_type") == kind and isinstance(data, dict):
             if str(block.get("_delivery_id") or data.get("event_id") or "") == delivery_id:
                 return block
     return None
@@ -37,17 +37,21 @@ def append_batch_tail_mail(cards, batch):
         if _is_sip_deleted(card) or card.role != "assistant":
             continue
         start = len(batch)
-        while start and batch[start - 1].get("_subagent_quote"):
+        while start and batch[start - 1].get("_quote_meta"):
             start -= 1
         for message in batch[start:]:
             meta = message.get("_quote_meta")
             if meta and not meta.get("starts_reply"):
-                card.append_subagent_mail(meta, message.get("_quote_delivery_id", ""))
+                event = message.get("_quote_delivery_id", "")
+                if message.get("_team_quote"):
+                    append_mail_custom_block(card, meta, event, kind="team_mail")
+                else:
+                    card.append_subagent_mail(meta, event)
         return
 
 
 def append_mail_custom_block(
-    card: Any, meta: Dict[str, Any], delivery_id: str = "", *, immediate_end: bool = True
+    card: Any, meta: Dict[str, Any], delivery_id: str = "", *, immediate_end: bool = True, kind: str = "subagent_mail"
 ) -> bool:
     """把「内联引用段 custom 块」原地追加到卡片 _content_data 末尾（引用稳定）。
 
@@ -57,7 +61,7 @@ def append_mail_custom_block(
     if not isinstance(meta, dict) or not meta.get("body"):
         return False
     delivery_id = str(delivery_id or meta.get("event_id") or "")
-    if delivery_id and _mail_block(card, delivery_id) is not None:
+    if delivery_id and _mail_block(card, delivery_id, kind) is not None:
         return False
 
     if hasattr(card, "_solidify_text_blocks"):
@@ -65,7 +69,7 @@ def append_mail_custom_block(
     cd = getattr(card, "_content_data", None)
     block: Dict[str, Any] = {
         "type": "custom",
-        "custom_type": "subagent_mail",
+        "custom_type": kind,
         "data": dict(meta),
         "_delivery_id": delivery_id,
     }

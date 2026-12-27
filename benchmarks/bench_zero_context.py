@@ -47,7 +47,7 @@ def bench(n, chain):
         ms.append((time.perf_counter_ns() - start) / 1e6)
         if chain:
             tail = ["-display"] * n + ["-render"]
-            if sys.argv[1] == "baseline":
+            if sys.argv[1] == "baseline" and not hasattr(Context, "plugin_async"):
                 tail = ["-render"] + ["-display"] * n
             assert ev == ["render"] + [v.upper()] * n + tail, ev
         else:

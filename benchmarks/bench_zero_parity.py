@@ -86,6 +86,29 @@ assert.equal(root.get("num")(),3)
 console.log("async update",mounts)
 await hot.dispose()
 
+const switching = Promise.withResolvers(), proceed = Promise.withResolvers()
+const retired = []
+const restarting = root.use(async (ctx,n)=>{
+    ctx.provide("restarting",()=>n)
+    ctx.effect(()=>()=>{retired.push(n)})
+    if(n===2){
+        switching.resolve()
+        await proceed.promise
+        throw new Error("rejected candidate")
+    }
+},1)
+await restarting
+const readOld=root.get("restarting")
+await restarting.update(2)
+await switching.promise
+const during=root.get("restarting")?.()
+proceed.resolve()
+await restarting.settle()
+console.log("async failed restart", {during,after:root.get("restarting")?.(),saved:readOld(),state:restarting.state,retired})
+assert.equal(restarting.state,"FAILED")
+assert.equal(root.get("restarting"),undefined)
+await restarting.dispose()
+
 const slow = Promise.withResolvers()
 const starts = []
 const plugin = {
@@ -121,6 +144,35 @@ for (const inject of [[],["log"]]){
     console.log("replace",inject,old.state,"current",root.get("read"),"saved",saved())
     await old.dispose()
 }
+import {mkdtempSync,writeFileSync,rmSync} from "node:fs"
+import {tmpdir} from "node:os"
+import {join} from "node:path"
+import {pathToFileURL} from "node:url"
+const folder=mkdtempSync(join(tmpdir(),"cordis-disk-"))
+try {
+    const file=join(folder,"plugin.mjs")
+    const load=async n=>{
+        writeFileSync(file, "export default {async apply(ctx){await Promise.resolve();ctx.provide('disk',()=>"+n+");"+(n===2?"throw Error('rejected')":"")+"}}")
+        return (await import(pathToFileURL(file).href+"?v="+n)).default
+    }
+    const original=await load(1), fork=root.use(original)
+    await fork
+    const saved=root.get("disk")
+    assert.equal(saved(),1)
+    const broken=await load(2)
+    const replaced=root[Context.components].replace(original,broken)
+    await Promise.all(replaced.map(f=>f.settle()))
+    assert.equal(fork.state,"FAILED")
+    assert.equal(root.get("disk"),undefined)
+    console.log("disk async replace",fork.state,"current",root.get("disk"),"saved",saved())
+    const fixed=root[Context.components].replace(broken,await load(3))
+    await Promise.all(fixed.map(f=>f.settle()))
+    assert.equal(root.get("disk")(),3)
+    await fork.dispose()
+    console.log("disk repaired",3)
+} finally {
+    rmSync(folder,{recursive:true,force:true})
+}
 const serve=async (ctx,n)=>{
     ctx.provide("read",()=>n)
     const signal=ctx.fiber.signal
@@ -154,6 +206,9 @@ if __name__ == "__main__":
             "-q",
             "drifox-zero/tests/test_lifetime.py",
             "drifox-zero/tests/test_domains.py",
+            "drifox-zero/tests/test_async_restart.py",
+            "drifox-zero/tests/test_async_directory.py",
+            "drifox-zero/tests/test_standalone_loop.py",
             "drifox-zero/tests/test_event_delivery.py",
             "drifox-zero/tests/test_async_lifecycle.py",
         ],

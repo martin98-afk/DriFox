@@ -40,10 +40,13 @@ arguments, permissions and durable history. The same worker thread serves
 synchronous host calls outside the Fox event loop. This allows tools to start
 their own event loops. Both drivers obey DriFox's step and time budgets.
 
-Bound mode keeps per-run events and step usage in memory. It does not duplicate
-the transcript or run a second context pipeline. The standalone
-`FoxRuntimeHost` API supports separate tools, permissions and storage for
-other embedding applications.
+Bound mode enables run lineage, context ledgers, single-use capability leases
+and an evidence graph for each selected turn. DriFox keeps the transcript and
+projects context once. Fox archives references and measurements for the latest
+512 runs under `plugin_data/fox-runtime/runs.sqlite3` in the host data directory.
+Temporary chats stay in memory. Inspect the archive with `python -m tools.fox_audit`
+from the DriFox checkout. The standalone `FoxRuntimeHost` API supports separate
+tools, permissions and storage for other embedding applications.
 
 See the [plugin contract](../docs/plugins/runtime-engines.md) and
-[paired benchmark](../benchmarks/harness/AGENT_RUNTIMES.md).
+[paired benchmark](../benchmarks/harness/FOX_GOVERNANCE.md).

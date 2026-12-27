@@ -5,7 +5,7 @@ from functools import partial
 
 from loguru import logger
 from PyQt5 import sip
-from PyQt5.QtCore import QObject, Qt, QThreadPool, pyqtSignal
+from PyQt5.QtCore import QObject, QThreadPool, pyqtSignal
 
 
 class DiffReportTask(QObject):
@@ -13,19 +13,24 @@ class DiffReportTask(QObject):
 
     finished = pyqtSignal(object, object, str)
 
-    def __init__(self, build: Callable[[], str], receive):
+    def __init__(self, build: Callable[[], object], receive):
         super().__init__()
         self._build = build
-        self.finished.connect(receive, Qt.QueuedConnection)
+        # 接收者是界面线程的 QObject，Qt 跨线程自动排队。
+        self.finished.connect(receive)
 
     def start(self):
-        QThreadPool.globalInstance().start(self._run)
+        pool = QThreadPool.globalInstance()
+        assert pool is not None
+        pool.start(self._run)
 
     def _run(self):
         try:
             html = self._build()
         except UnicodeError:
             self.finished.emit(self, None, "此文件无法显示文本差异。")
+        except ValueError as exc:
+            self.finished.emit(self, None, str(exc))
         except OSError:
             self.finished.emit(self, None, "文件或备份已变化，请重新打开预览。")
         except Exception:
@@ -74,7 +79,7 @@ class DiffReportQueue(QObject):
         from .ui_helpers import show_diff_viewer
 
         key = next(iter(self._pending), None)
-        if self._pending.get(key) is not task:
+        if key is None or self._pending.get(key) is not task:
             return
         del self._pending[key]
         owner, session_id, title, _, _ = key

@@ -685,7 +685,7 @@ def _write_impl(tool_ctx, **kwargs):
                 # 重连、跨轮重发或并发同内容写入。沿用锁内实际读到的全文，保留文件身份与修改时间。
                 tool_ctx["write_verified"] = True
             else:
-                _edit_engine._write(full_path, raw_before, payload)
+                _edit_engine.commit(tool_ctx, full_path, raw_before, payload)
                 _edit_engine.verify_payload(tool_ctx, full_path, payload)
             # write 提供了完整正文，后续行编辑可直接沿用这个版本。
             ref = None
@@ -1041,7 +1041,7 @@ def _edit_impl(tool_ctx, **kwargs):
         encoding = "utf-8-sig" if raw_bytes.startswith(b"\xef\xbb\xbf") else "utf-8"
         payload = new_content.encode(encoding)
         with _edit_engine.lock(full_path):
-            _edit_engine._write(full_path, expected=raw_bytes, data=payload)
+            _edit_engine.commit(tool_ctx, full_path, expected=raw_bytes, data=payload)
             _edit_engine.verify_payload(tool_ctx, full_path, payload)
         _record_mtime(tool_ctx, full_path)
         diff_lines = _unified_diff_fast(
@@ -1180,7 +1180,7 @@ def _multi_edit_impl(tool_ctx, **kwargs):
             return ToolResult(False, error=f"自校验失败（整体未写盘）：{exc}")
         payload = current.encode("utf-8-sig" if file_has_bom else "utf-8")
         with _edit_engine.lock(full_path):
-            _edit_engine._write(full_path, expected=raw_bytes, data=payload)
+            _edit_engine.commit(tool_ctx, full_path, expected=raw_bytes, data=payload)
             _edit_engine.verify_payload(tool_ctx, full_path, payload)
         _record_mtime(tool_ctx, full_path)
         diff_str = "\n".join(_unified_diff_fast(old_content.splitlines(), current.splitlines(), path, path))
@@ -2121,7 +2121,7 @@ def register(registry):
         summarize=_make_file_summarize("write"),
         render=_render_edit_diff_body,  # 全部 diff 渲染走插件闭包（主程序无兜底）
         keep_in_content=True,  # diff 卡常驻正文，不迁入工具折叠区
-        metadata={"legacy_services": ("window_state",), "permission_arg": "filePath", "discovery_intent": "file_create", "line_preview": _LinePreview.create},
+        metadata={"legacy_services": ("window_state",), "permission_arg": "filePath", "discovery_intent": "file_create", "line_preview": _LinePreview.create, "versioned_write": True},
     )
     registry.register(
         "edit", _EDIT_SCHEMA, impl=_edit_impl,
@@ -2134,7 +2134,7 @@ def register(registry):
         summarize=_make_file_summarize("edit"),
         # reconstruct_diff：历史消息 diff 缺失时，渲染层按 operations 参数重建伪 diff
         # （仅 edit 的 operations/anchor/lines 结构支持重建）
-        metadata={"legacy_services": ("window_state",), "permission_arg": "filePath", "reconstruct_diff": True, "discovery_intent": "file_patch", "line_preview": _LinePreview.create},
+        metadata={"legacy_services": ("window_state",), "permission_arg": "filePath", "reconstruct_diff": True, "discovery_intent": "file_patch", "line_preview": _LinePreview.create, "versioned_write": True},
     )
     registry.register(
         "multi_edit", _MULTI_EDIT_SCHEMA, impl=_multi_edit_impl,
@@ -2145,7 +2145,7 @@ def register(registry):
         keep_in_content=True,
         preview=_desc_preview(_make_file_preview("multi_edit"), _file_path_tail),
         summarize=_make_file_summarize("multi_edit"),
-        metadata={"legacy_services": ("window_state",), "permission_arg": "filePath", "discovery_intent": "file_batch", "line_preview": _LinePreview.create},
+        metadata={"legacy_services": ("window_state",), "permission_arg": "filePath", "discovery_intent": "file_batch", "line_preview": _LinePreview.create, "versioned_write": True},
     )
     registry.register(
         "grep", _GREP_SCHEMA, impl=_grep_impl,

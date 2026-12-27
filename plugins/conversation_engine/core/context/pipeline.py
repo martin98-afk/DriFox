@@ -190,6 +190,10 @@ class ContextPipeline:
             if outcome.summary_request is not None:
                 view.summary_request = outcome.summary_request
             after = view.used_tokens
+            from ..workers.runtime_audit import active_turn
+
+            if audit := getattr(active_turn.get(), "audit", None):
+                audit.tier(view.stage, tier.id, before, after)
             # [#R6] saved 统一增量口径：before/after 均为 view 的 #I3 增量刷新值
             # （O(changed)），差值即本层真实节省。原 outcome.saved_tokens 需 tier
             # 全量 count_messages_tokens(result)（N=800 档整表遍历三处，已删）；

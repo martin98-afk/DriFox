@@ -756,6 +756,7 @@ class UIEngine(BaseEngine):
             tool_executor=self._tool_executor,
             tools_provider=lambda sid: self._model_tools_snapshot(sid, llm_config),
             hook_event=hook_event,
+            team_mail=kwargs.pop("_team_mail", None),
             delivery_id=delivery_id,
             hook_injected=hook_injected,
             image_attachments=_image_attachments,
@@ -1456,6 +1457,7 @@ class _PreSendWorker(dispatch.Worker):
         tool_executor,
         tools_provider=None,
         hook_event: str | None = None,
+        team_mail: dict | None = None,
         image_attachments: list | None = None,
         input_attachments: list | None = None,
         turn_id: str | None = None,
@@ -1482,6 +1484,7 @@ class _PreSendWorker(dispatch.Worker):
         # 插件热重载不换代）；未传时回退到自聚合（子智能体等旧调用点）。
         self._tools_provider = tools_provider
         self._hook_event = hook_event
+        self._team_mail = team_mail
         self._image_attachments = image_attachments
         self._input_attachments = input_attachments
         self._turn_id = turn_id
@@ -1564,6 +1567,8 @@ class _PreSendWorker(dispatch.Worker):
                 _add_kwargs["_turn_id"] = self._turn_id
             if self._hook_event:
                 _add_kwargs["_hook_event"] = self._hook_event
+                if self._hook_event == "TeamMail" and self._team_mail:
+                    _add_kwargs["_team_mail"] = self._team_mail
             if isinstance(self._delivery_id, str) and self._delivery_id:
                 _add_kwargs["_delivery_id"] = self._delivery_id
             if self._hook_injected:

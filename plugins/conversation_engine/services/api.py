@@ -276,6 +276,8 @@ def _messages():
         "ensure_content_blocks",
         "extract_reasoning_delta",
         "extract_subagent_quote_meta",
+        "extract_team_quote_meta",
+        "team_mail_envelope",
         "find_turn_index",
         "get_user_round_ranges",
         "group_messages_for_display",
@@ -511,7 +513,7 @@ def _subagent_executor_registry():
 def _subagent_worker():
     from ..core.workers import subagent_worker
 
-    return exports(subagent_worker, "ExternalSubAgentExecutor", "SubAgentExecutor")
+    return exports(subagent_worker, "ExternalSubAgentExecutor", "SubAgentExecutor", "visible_reply")
 
 
 def _tool_prune():

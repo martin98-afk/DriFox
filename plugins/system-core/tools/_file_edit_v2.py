@@ -633,6 +633,19 @@ def _validate(path: Path, before: str, after: str):
     return "；".join(warnings[:4])
 
 
+def commit(ctx, path, expected, data):
+    """版本凭据绑定提交用的原始字节，不能用事后再次读取的工作区代替。"""
+    history = ctx.get("edit_history")
+    if history is None:
+        _write(path, expected, data)
+    else:
+        if path.is_symlink():
+            raise ValueError("写入路径是符号链接，请编辑其实际目标")
+        target = path.resolve()
+        with history(target, expected, data):
+            _write(target, expected, data)
+
+
 def _write(path: Path, expected: bytes | None, data: bytes):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=".drifox-", suffix=".tmp")
@@ -826,7 +839,7 @@ def execute(
             data = (codecs.BOM_UTF8 if expected and expected.startswith(codecs.BOM_UTF8) else b'') + result.encode('utf-8')
             # 已读全文的修改无需再拆分整份结果计算可见区间。
             visible, windows = ([], []) if full else _next_scope(spans, parts, result)
-            _write(path, expected, data)
+            commit(ctx, path, expected, data)
             verify_payload(ctx, path, data)
         except (ValueError, OSError, UnicodeDecodeError) as exc:
             token = save_pending()

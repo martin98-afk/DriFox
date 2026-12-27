@@ -61,13 +61,79 @@ def test_default_policy_stall_limit(monkeypatch):
     policy = import_module("plugins.system-loop-policies.loop_policies.default").DefaultLoopPolicy()
     state = LoopState(repetitive_loop_detected=True, unchanged_tool_rounds=8)
     monkeypatch.delenv("DRIFOX_MAX_STALLED_ROUNDS", raising=False)
-    assert policy.should_continue(state) is LoopDecision.STOP
+    assert policy.should_continue(state) is LoopDecision.REDIRECT
     monkeypatch.setenv("DRIFOX_MAX_STALLED_ROUNDS", "0")
     assert policy.should_continue(state) is LoopDecision.CONTINUE
     monkeypatch.setenv("DRIFOX_MAX_STALLED_ROUNDS", "9")
     assert policy.should_continue(state) is LoopDecision.CONTINUE
     state.unchanged_tool_rounds = 9
-    assert policy.should_continue(state) is LoopDecision.STOP
+    assert policy.should_continue(state) is LoopDecision.REDIRECT
+
+
+def run_repeated_tools(monkeypatch, paths, *, limit=8, changing=False):
+    import json
+    from importlib import import_module
+
+    monkeypatch.setenv("DRIFOX_MAX_STALLED_ROUNDS", str(limit))
+    w = worker()
+    w._loop_policy_obj = import_module("plugins.system-loop-policies.loop_policies.default").DefaultLoopPolicy()
+    executed, requests, saved, errors, answers = [], [], [], [], []
+    w.finished_with_messages.connect(lambda msgs: saved.append(list(msgs)))
+    w.error_occurred.connect(errors.append)
+    w.finished_with_content.connect(answers.append)
+
+    def model(messages, **kwargs):
+        n = len(requests)
+        requests.append(list(messages))
+        if n == len(paths):
+            w._response_chunks.append("done")
+            w._response_content_blocks.append({"type": "text", "text": "done"})
+            return False, False
+        cid = f"call_{n}"
+        w._current_tool_calls[cid] = {
+            "id": cid, "type": "function",
+            "function": {"name": "read", "arguments": json.dumps({"path": paths[n]})},
+        }
+        w._response_content_blocks.append({"type": "tool_call_marker", "tool_call_id": cid})
+        return True, False
+
+    def execute():
+        (call,) = w._current_tool_calls.values()
+        args = json.loads(call["function"]["arguments"])
+        executed.append(args["path"])
+        return [{"role": "tool", "name": "read", "arguments": args, "tool_call_id": call["id"],
+                 "success": False, "content": f"error {len(executed)}" if changing else "error"}]
+
+    w._make_api_call = model
+    w._execute_all_tools = execute
+    w.run()
+    return executed, requests, saved[-1], errors, answers
+
+
+def test_stall_redirects_without_replaying_or_persisting_hints(monkeypatch):
+    executed, requests, saved, errors, answers = run_repeated_tools(monkeypatch, ["a"] * 9 + ["b"])
+    assert not errors and answers == ["done"]
+    assert executed == ["a"] * 8 + ["b"]
+    for n in (3, 5, 8):
+        assert requests[n][-1].get("_turn_steering") and 'source="loop-policy"' in requests[n][-1]["content"]
+    assert not any(m.get("_turn_steering") for m in saved)
+    results = [m for m in saved if m["role"] == "tool"]
+    assert [m["tool_call_id"] for m in results] == [f"call_{i}" for i in range(10)]
+    assert "未执行" in results[8]["content"] and results[9]["content"] == "error"
+
+
+def test_stall_persistent_replay_is_bounded(monkeypatch):
+    executed, requests, saved, errors, answers = run_repeated_tools(monkeypatch, ["a"] * 12, limit=3)
+    assert len(executed) == 3 and len(requests) == 5
+    assert len(errors) == 1 and errors[0].startswith("[loop_stalled]") and not answers
+    assert [m["tool_call_id"] for m in saved if m["role"] == "tool"] == [f"call_{i}" for i in range(5)]
+
+
+@pytest.mark.parametrize("limit,changing", [(0, False), (8, True)])
+def test_disabled_or_progressing_loop_does_not_intervene(monkeypatch, limit, changing):
+    executed, requests, _, errors, answers = run_repeated_tools(monkeypatch, ["a"] * 10, limit=limit, changing=changing)
+    assert not errors and answers == ["done"] and len(executed) == 10
+    assert not any('source="loop-policy"' in str(m) for m in requests[-1])
 
 
 def test_stream_sink_releases_last_response_without_gc(monkeypatch):

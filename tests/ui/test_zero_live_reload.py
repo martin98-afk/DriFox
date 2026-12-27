@@ -49,6 +49,7 @@ def test_desktop_and_im_continue_while_editing_qt():
     assert result["service_recovered_while_streaming"]
     assert result["parallel_versions"] and result["parallel_stored"]
     assert result["service_process_crash_contained"]
+    assert result["native_worker_failures_contained"] == ["error", "crash", "hang"]
     assert result["im"] == result["delivered"]
     assert result["stored"] and result["im_stored"] and result["distinct_sessions"]
     assert result["distinct_turns"] and result["reply_metadata_preserved"]

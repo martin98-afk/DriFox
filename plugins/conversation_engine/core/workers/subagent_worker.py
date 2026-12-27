@@ -1909,10 +1909,10 @@ class SubAgentExecutor(dispatch.Worker):
             # - ask：emit 信号桥接主线程弹窗，允许才执行，拒绝/超时回填失败
             _ui_permission = self._check_ui_tool_permission(tool_name, arguments)
             _ui_denied = False
-            if _ui_permission == "ask":
+            if _ui_permission == "ask" and _sandbox_verdict not in ("deny", "confirm"):
                 _ui_denied = not self._ask_permission(tool_name, arguments)
                 if _ui_denied:
-                    logger.info(f"[SubAgent] 工具 {tool_name} 被用户拒绝（ask）")
+                    logger.info(f"[SubAgent] 工具 {tool_name} 未通过审批（ask）")
             elif _ui_permission == "deny":
                 _ui_denied = True
                 logger.info(f"[SubAgent] 工具 {tool_name} 已被 UI 禁用（deny），跳过执行")
@@ -2126,6 +2126,15 @@ class SubAgentExecutor(dispatch.Worker):
         主线程连接 permission_requested 后弹窗 → respond_permission(allow)
         → 本方法返回结果。用户 30s 无响应按拒绝处理（不阻塞子智能体任务）。
         """
+        from .team_review import review_member_tool
+
+        review = review_member_tool(
+            self.tool_executor, str(getattr(self, "_task_session_id", "") or ""), tool_name, arguments,
+            cancelled=lambda: self._is_cancelled, deadline=time.monotonic() + timeout,
+        )
+        if review is not None:
+            return review[0] and not self._is_cancelled
+
         self._permission_event.clear()
         self._permission_allow = False
         self._permission_answered = False

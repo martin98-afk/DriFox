@@ -7,6 +7,8 @@ from pathlib import Path
 
 from PyQt5.QtCore import QIODevice, QSaveFile
 
+from ..dependencies import file_operation_recorder as versions
+
 
 @dataclass(frozen=True)
 class SnapshotPair:
@@ -51,7 +53,17 @@ def _check_file(target, root, expected):
 
 def toggle_snapshot_change(target, root, pair, reverted, index, undo, confirm):
     """按回合内的原始改动序号重建文件，多次撤销时不依赖已移动的行号。"""
-    before, after = pair.before.read_bytes(), pair.after.read_bytes()
+
+    def snapshots():
+        before = versions.read_snapshot(pair.before, target=target)
+        after = (
+            versions.read_snapshot(pair.after, True, target) if pair.after.suffix == ".dfx" else pair.after.read_bytes()
+        )
+        if before is None or after is None:
+            raise ValueError("新增和删除文件请使用文件级还原")
+        return before, after
+
+    before, after = snapshots()
     if snapshot_digest(before) != pair.before_digest or snapshot_digest(after) != pair.after_digest:
         raise ValueError("回合快照已变化，请重新查看差异")
     old, old_keys = _lines(before)
@@ -82,7 +94,7 @@ def toggle_snapshot_change(target, root, pair, reverted, index, undo, confirm):
     if not confirm(target, a, b, c, d, undo):
         return "已取消"
     # 确认期间文件或快照可能已被其他应用修改。
-    if pair.before.read_bytes() != before or pair.after.read_bytes() != after:
+    if snapshots() != (before, after):
         raise ValueError("回合快照已变化，已停止写入")
     output = QSaveFile(str(target))
     output.setDirectWriteFallback(False)
@@ -91,9 +103,11 @@ def toggle_snapshot_change(target, root, pair, reverted, index, undo, confirm):
     try:
         if output.write(updated) != len(updated):
             raise OSError(output.errorString())
-        _check_file(target, root, expected)
-        if not output.commit():
-            raise OSError(output.errorString())
+        with versions.file_lock(target):
+            _check_file(target, root, expected)
+            if not output.commit():
+                raise OSError(output.errorString())
+            _check_file(target, root, updated)
     except Exception:
         output.cancelWriting()
         raise

@@ -4439,28 +4439,9 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         self._open_in_explorer(base_paths.get_app_data_dir() / "backups" / "edits")
 
     def _clean_backups(self) -> None:
-        """立即清理编辑类备份（不含删除快照）"""
-        from ....qt.info_bar import InfoBar, InfoBarPosition
+        from .backup_cleanup import start_cleanup
 
-        from ....dependencies import base_paths
-
-        limit = int(self._sandbox_cfg().get("backup_limit_mb") or 0)
-        if limit <= 0:
-            return
-        try:
-            from ....dependencies import file_operation_recorder
-
-            result = file_operation_recorder.cleanup_backups_partitioned(base_paths.get_app_data_dir() / "backups", limit)
-            removed = len(result.get("file_backups_removed") or [])
-            InfoBar.success(
-                title="清理完成",
-                content=f"已清理 {removed} 个备份文件（删除快照不受影响）。",
-                duration=3000,
-                parent=self.window(),
-                position=InfoBarPosition.BOTTOM,
-            )
-        except Exception as e:  # noqa: BLE001 - 清理失败不该崩设置页
-            logger.warning(f"[LLMSettingsCard] 备份清理失败: {e}")
+        start_cleanup(self, int(self._sandbox_cfg().get("backup_limit_mb") or 0))
 
     def _open_snapshot_dir(self) -> None:
         from ....dependencies import base_paths

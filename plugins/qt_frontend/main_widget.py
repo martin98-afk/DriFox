@@ -5630,7 +5630,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 duration=5000,
                 position=InfoBarPosition.BOTTOM,
             )
-        except TemplateError as e:  # noqa: F821 — 由 import 提供
+        except tools_template_types.TemplateError as e:
             InfoBar.error(
                 "保存失败",
                 str(e),
@@ -6954,6 +6954,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         )
         hook_content = session_hooks.format_hook_output("TeamMail", content, wrap_system_reminder=False)
 
+        team_mail = engine_messages.team_mail_envelope(mail)
         delivery = getattr(self.backend, "deliver_internal_message", None)
         accepted = bool(
             callable(delivery)
@@ -6963,6 +6964,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 event_id=f"team-mail:{mail['id']}",
                 hook_event="TeamMail",
                 expected_session_id=mid,
+                team_mail=team_mail,
             )
         )
         if not accepted:
@@ -6975,6 +6977,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                         "role": "user",
                         "content": hook_content,
                         "_hook_event": "TeamMail",
+                        "_team_mail": team_mail,
                         "_hook_injected": True,
                         "_delivery_id": f"team-mail:{mail['id']}",
                         "_delivery_session_id": mid,
@@ -7014,6 +7017,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         sender_id = tools_team_members.member_label(from_agent, from_window)
         user_msg = f"📨 **来自 [{sender_id}] 的任务邮件：**\n\n{task_desc}"
 
+        team_mail = engine_messages.team_mail_envelope(mail)
         ctx = {"mail": mail, "from_agent": from_agent}
         ctxs = _mw_attr(self, "_team_mail_ctx", None)
         if not isinstance(ctxs, dict):
@@ -7023,7 +7027,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if _mw_team_is_bound_member(self, mid):
             # 当前绑定会话：走 UI 发送路径（卡片/流式渲染/哨兵）
             self._current_team_mail = ctx
-            self._on_send_clicked(user_msg, hook_event="TeamMail", preserve_input=True)
+            self._on_send_clicked(user_msg, hook_event="TeamMail", preserve_input=True, team_mail=team_mail)
             # 已排队的请求也持有邮件锁，不能回滚成 pending 造成重复投递。
             if not self._is_streaming and not OpenAIChatToolWindow._session_is_running(self, mid):
                 self._rollback_team_mail_processing(mid)
@@ -7041,7 +7045,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 # send_to_session 的 extra 原样进 engine.send_message，引擎只认
                 # _hook_event；传 hook_event 会被忽略 → 消息无 TeamMail 标记 →
                 # _mail_was_responded 永假 → 邮件回滚 pending 后立即重跑（死循环）
-                delivered = bool(send(mid, user_msg, _hook_event="TeamMail"))
+                delivered = bool(send(mid, user_msg, _hook_event="TeamMail", _team_mail=team_mail))
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[TeamMail] 后台成员会话发送失败 {str(mid)[:8]}: {e}")
         if not delivered:
@@ -7185,7 +7189,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """判断邮件是否被 LLM 实际响应过（修复 T23：收尾不误标 done）。
 
         标准：session.messages 中存在该邮件对应的 TeamMail user 消息
-        （content 含发送方 agent@window 标识 + "任务邮件" 字样），且其后存在
+        （新信核对完整邮件 ID，旧信回退到发送方标识），且其后存在
         非 hook 的 assistant 消息（LLM 针对该邮件给出了回复）。
         未定位到邮件消息（可能未注入 session）→ 保守判定未处理（回滚 pending，
         宁可下次重复处理也不丢失）。
@@ -7200,6 +7204,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         marker_idx = -1
         for i, msg in enumerate(session.messages):
             if msg.get("_hook_event") != "TeamMail":
+                continue
+            envelope = msg.get("_team_mail") or {}
+            delivery = str(msg.get("_delivery_id") or "")
+            event = envelope.get("id") or (delivery.removeprefix("team-mail:") if delivery.startswith("team-mail:") else "")
+            if mail_id and event:
+                if event == mail_id:
+                    marker_idx = i
                 continue
             content = msg.get("content", "")
             if isinstance(content, list):
@@ -10664,7 +10675,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
             if card.role == "welcome":
                 margin = welcome_margin
-            elif card.role == "user":
+            elif card.role == "user" and not getattr(card, "_user_quote", None):
                 # 用户气泡：宽度由唯一口径给（不在此处算 margin）
                 card.sync_width(target_width=user_target_width)
                 continue
@@ -10780,7 +10791,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             card = queue[i]
             try:
                 if viewport_width > 0:
-                    if card.role == "user":
+                    if card.role == "user" and not getattr(card, "_user_quote", None):
                         card.sync_width(force=True, target_width=user_target_width)
                     else:
                         card.sync_width(force=True, target_width=max(4, viewport_width - 20))
@@ -11022,7 +11033,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 # 用户气泡目标宽全链唯一口径（见 user_bubble_target_width 注释）。
                 # 🐛 此处同为 0.06 残留点：滚动同步 / 新增卡片路径会把已按 75%
                 # 落定的气泡重新按 94% 撑宽 → 与拖拽路径互相打架。
-                if card.role == "user":
+                if card.role == "user" and not getattr(card, "_user_quote", None):
                     card.sync_width(force=force, target_width=user_bubble_target_width(viewport_width))
                 else:
                     card.sync_width(force=force, target_width=max(4, viewport_width - 20))
@@ -17847,7 +17858,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             if role == "assistant" or role == "tool":
                 # 🛡️ batch[0] 可能是 tool 消息，不含 provider_name/model_name
                 # 此时需要从 batch 中的 assistant 消息提取
-                if role == "assistant" and not batch[0].get("_subagent_quote"):
+                if role == "assistant" and not batch[0].get("_quote_meta"):
                     provider_name = batch[0].get("provider_name")
                     effective_model_name = model_name
                     history_config_id = batch[0].get("config_id")
@@ -17856,7 +17867,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     effective_model_name = model_name  # 可能在前面已从 assistant 消息提取
                     history_config_id = None
                     for m in batch:
-                        if m.get("role") == "assistant" and not m.get("_subagent_quote"):
+                        if m.get("role") == "assistant" and not m.get("_quote_meta"):
                             if m.get("provider_name"):
                                 provider_name = m["provider_name"]
                             if m.get("config_id"):
@@ -19595,6 +19606,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if live:
             user_round_index = self._get_current_user_round_index()
 
+        if input_meta and input_meta.get("_team_mail"):
+            source_message = {**(source_message or {}), "role": "user", "content": content,
+                              "_hook_event": "TeamMail", "_team_mail": input_meta["_team_mail"]}
         card = MessageCard(
             parent=self.chat_container,
             chat_host=self,
@@ -19616,7 +19630,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 不再以 image_attachments 非空为前提：修复前落库的历史消息（插话等）
         # 缺 _image_attachments 标记，但 content 里有 image_ref 块，仍应出图。
         meta = input_meta or source_message or {}
-        if meta.get("_input_attachments") and isinstance(meta.get("_raw_input_text"), str):
+        if card._user_quote:
+            card.set_content([card._user_quote])
+            card.contextActionRequested.connect(self._on_assistant_context_action)
+        elif meta.get("_input_attachments") and isinstance(meta.get("_raw_input_text"), str):
             visible_input = meta["_raw_input_text"]
             if visible_input.startswith("/ui-plugin-studio ") and visible_input.endswith("\n只在灵感位试制，等我确认后再安装。"):
                 visible_input = visible_input.removeprefix("/ui-plugin-studio ").removesuffix("\n只在灵感位试制，等我确认后再安装。")
@@ -19631,6 +19648,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         setup_user_card_signals(card, self._delete_message, self._undo_from_message, self._on_code_action)
 
         self._add_chat_widget(card, insert_index=insert_index)
+        if card._user_quote:
+            card.ensure_rendered()
         # 🐛 补 away 守卫：此前只看 _suspend_auto_scroll，用户正在阅读历史时
         # 任何一次新卡片插入（含团队成员消息回填）都会把视口拽到底。
         if scroll and not self._suspend_auto_scroll and self._should_follow_bottom():
@@ -19819,7 +19838,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return False  # 后台会话不抢当前窗口界面，切过去时从 session.messages 正常投影
 
         delivery_id = str(payload.get("delivery_id") or payload.get("_delivery_id") or "").strip()
-        meta = payload.get("mail") or engine_messages.extract_subagent_quote_meta(payload)
+        team = payload.get("_hook_event") == "TeamMail"
+        meta = (
+            engine_messages.extract_team_quote_meta(payload)
+            if team
+            else payload.get("mail") or engine_messages.extract_subagent_quote_meta(payload)
+        )
         if not meta:
             return False
         if payload.get("pending") or meta.get("starts_reply"):
@@ -19839,7 +19863,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if target is None:
             # 当前还没有助手卡（如空闲先收到提示，随后服务续轮创建回复卡）：等待下一轮再重建
             return False
-        return bool(append_mail_custom_block(target, meta, delivery_id))
+        kind = "team_mail" if team else "subagent_mail"
+        return bool(append_mail_custom_block(target, meta, delivery_id, kind=kind))
 
     def _bind_resumed_question(self, *, sync: bool = False) -> None:
         """接回后台续发的提问，保留已经开始显示的流式回复。"""
@@ -21152,6 +21177,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         entry = store.pop()
         if not self._restore_undo_entry(session, entry):
+            store.push(entry)
+            self._show_undo_delete_card()
             return
 
         # 栈里还有更早的条目 → 卡片继续驻留，支持逐步回退
@@ -21170,6 +21197,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 anchor_scroll = self.chat_scroll_area.verticalScrollBar().value()
             except (RuntimeError, AttributeError):
                 anchor_scroll = None
+
+        if not self._apply_file_restore_ops(entry):
+            return False
 
         # ── 1. 消息回填 ──
         messages = list(session.messages)
@@ -21193,10 +21223,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # ── 3. 落盘 ──
         self._persist_restored_session(session)
 
-        # ── 4. 文件内容回写（撤销时缓存下来的「AI 编辑后」快照）──
-        self._apply_file_restore_ops(entry)
-
-        # ── 5. 收尾：节点预览 / 上下文占用 / 历史徽章 / 滚动 ──
+        # ── 4. 收尾：节点预览 / 上下文占用 / 历史徽章 / 滚动 ──
         # 会话此时必然非空（刚回填了消息），_finalize_local_session_mutation
         # 走非空分支：只做引用与预览同步，不会清空对话区。
         try:
@@ -21373,89 +21400,22 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         except Exception as e:
             logger.error(f"[RESTORE] Failed to persist session: {e}")
 
-    def _apply_file_restore_ops(self, entry: UndoEntry):
-        """把撤销时缓存的「AI 编辑后文件内容」写回磁盘
+    def _apply_file_restore_ops(self, entry: UndoEntry) -> bool:
+        """重做同样校验工作区，冲突时保留失败项供用户处理后重试。"""
+        from .widgets.cards.floating.undo_delete_store import release_ops
 
-        用二进制写（write_bytes）而非文本模式：Windows 上 open(p, "w") 会把 \\n
-        静默转成 \\r\\n，导致整文件行尾翻转（见 AGENTS.md 行尾纪律）。
-        """
-        ops = entry.file_restore_ops or []
+        ops = entry.file_restore_ops
         if not ops:
-            return
-        from .widgets.cards.floating.undo_delete_store import load_op_content
+            return True
+        result = self.backend.file_recorder.rollback_operations(ops, keep_backups=True)
+        failed = set(result.failed_files)
+        release_ops([op for op in ops if op["file_path"] not in failed])
+        entry.file_restore_ops = [op for op in ops if op["file_path"] in failed]
+        self._show_undo_result(result)
+        return not failed
 
-        restored = 0
-        for op in ops:
-            file_path = op.get("file_path")
-            content = load_op_content(op)
-            if not file_path:
-                continue
-            try:
-                target = Path(file_path)
-                if op.get("was_absent"):
-                    target.unlink(missing_ok=True)
-                    restored += 1
-                    continue
-                if content is None:
-                    continue
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(content)
-                restored += 1
-                logger.info(f"[RESTORE] 已恢复文件编辑: {file_path}")
-            except Exception as e:
-                logger.error(f"[RESTORE] 文件恢复失败: {file_path} - {e}")
-        if restored:
-            InfoBar.success(
-                "文件已恢复",
-                f"已还原 {restored} 个文件",
-                parent=TabManagerWindow.get_instance() or self.window(),
-                duration=3000,
-                position=InfoBarPosition.BOTTOM,
-            )
-
-    # 单文件快照上限：超过此大小的文件不缓存内容（恢复消息时不写回，仅记日志）
+    # 只限制文本差异页面的大小，文件版本和恢复能力不受此限制。
     FILE_SNAPSHOT_MAX_BYTES = 5 * 1024 * 1024
-
-    def _snapshot_files_for_restore(self, operations) -> List[Dict[str, Any]]:
-        """回滚前快照「AI 编辑后」的文件内容，供恢复消息时写回
-
-        读原始字节而非文本：写回走 ``write_bytes``，避免 Windows 文本模式
-        ``open(p, "w")`` 把 \\n 静默转成 \\r\\n、翻转整文件行尾（AGENTS.md 行尾纪律）。
-
-        [MEM] 内存治理：内容直接落盘（cache/undo_snapshots），内存只留路径 + 大小；
-        撤销时由 ``load_op_content`` 读回。落盘失败自动退回内存 bytes（功能不受影响）。
-        """
-        from .widgets.cards.floating.undo_delete_store import spill_snapshot_op
-
-        snapshots: List[Dict[str, Any]] = []
-        seen = set()
-        session_id = ""
-        try:
-            cur = self.session_manager.get_current_session() if self.session_manager else None
-            session_id = str(getattr(cur, "session_id", "") or "")
-        except Exception:  # noqa: BLE001
-            session_id = ""
-        for op in operations or []:
-            file_path = op.get("file_path")
-            if not file_path or file_path in seen:
-                continue
-            seen.add(file_path)
-            try:
-                target = Path(file_path)
-                if not target.exists():
-                    snapshots.append({"file_path": file_path, "was_absent": True})
-                    continue
-                if not target.is_file():
-                    continue
-                if target.stat().st_size > self.FILE_SNAPSHOT_MAX_BYTES:
-                    logger.warning(f"[UNDO] 文件超过快照上限，恢复消息时不会写回: {file_path}")
-                    continue
-                snapshots.append(
-                    spill_snapshot_op({"file_path": file_path, "content": target.read_bytes()}, session_id)
-                )
-            except Exception as e:
-                logger.warning(f"[UNDO] 文件快照失败: {file_path} - {e}")
-        return snapshots
 
     def _resolve_card_round_index(self, card, session=None, round_ranges=None) -> Optional[int]:
         """定位 user 卡片对应的 session 轮次索引（删除/撤销共用口径）。
@@ -21778,15 +21738,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
 
         if selected_ops:
-            from .widgets.cards.floating.undo_delete_store import release_ops
-
-            snapshots = self._snapshot_files_for_restore(selected_ops)
-            result = self.backend.file_recorder.rollback_operations(selected_ops, keep_backups=True)
-            for snap in snapshots:
-                if snap["file_path"] in result.failed_files:
-                    release_ops([snap])
-                else:
-                    undo_entry.file_restore_ops.append(snap)
+            result = self.backend.file_recorder.rollback_operations(
+                selected_ops, keep_backups=True, capture_redo=True
+            )
+            undo_entry.file_restore_ops.extend(result.redo)
             self._show_undo_result(result)
 
         # 入栈并显示撤销卡片（显隐统一由 CardManager 驱动）
@@ -21885,6 +21840,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """显示撤销结果"""
         if result.failed_count > 0:
             failed_list = format_file_list(result.failed_files, max_count=5)
+            if reasons := getattr(result, "reasons", None):
+                failed_list += "\n" + next(iter(reasons.values()))
             InfoBar.warning(
                 "部分文件回滚失败",
                 f"成功: {result.success_count}, 失败: {result.failed_count}\n{failed_list}",
@@ -23043,6 +23000,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 and (
                     tail.get("_partial")
                     or tail.get("_subagent_mail")
+                    or engine_messages.is_hook_injected_team_mail(tail)
                     or tail.get("role") == "tool"
                     or (tail.get("role") == "assistant" and tail.get("tool_calls"))
                 )
@@ -23179,7 +23137,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             round_messages = worker["messages"] if worker else []
             if not round_messages:
                 return
-            has_quotes = any(m.get("_subagent_quote") for m in round_messages)
+            has_quotes = any(m.get("_quote_meta") for m in round_messages)
             if has_quotes and round_messages[0].get("_quote_meta", {}).get("starts_reply"):
                 card._turn_id = round_messages[0]["_quote_delivery_id"]
             if kept is not None and not has_quotes:
@@ -23490,6 +23448,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if session is not None:
             try:
                 if is_session_empty(session):
+                    # 团队成员创建时已有独立会话。首封来信不能把输入框从项目草稿切到另一份空草稿。
+                    from .dependencies import tools_team_members
+
+                    if sid and tools_team_members.session_team_meta(session):
+                        return sid
                     # 第一条用户消息可能还在 PreSendWorker。发送后新输入的草稿已经属于这个会话。
                     if sid and sid == self.__dict__.get("_current_session_id") and self.__dict__.get("_is_streaming"):
                         return sid
@@ -23675,6 +23638,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         attachment_paths=None,
         session_ticket=None,
         session_input=None,
+        team_mail: Optional[dict] = None,
     ):
         """发送消息（用户主动发送 / 系统自动发送共用）。
 
@@ -23900,6 +23864,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         input_meta = (
             {"_input_attachments": _input_attachments, "_raw_input_text": _raw_input_text} if _input_attachments else {}
         )
+        if team_mail and hook_event == "TeamMail":
+            input_meta["_team_mail"] = team_mail
         # 非函数命令：繁忙时按设置项路由（插话/排队），Ctrl+Enter 恒为另一行为。
         # 命令/技能拦截在本分支之前，行为不变（永不排队）。
         # 在途 send 也算繁忙：_is_streaming=False 但前一条已登记 defer 未启动时，
@@ -24111,6 +24077,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
         self._deferred_send_pending = max(0, self._deferred_send_pending - 1)
 
+        source = getattr(user_card, "_source_message", None)
+        team_mail = source.get("_team_mail") if hook_event == "TeamMail" and isinstance(source, dict) else None
         if hook_event == "SessionIdle":
             from . import session_events
             from .dependencies import engine_session_events
@@ -24170,10 +24138,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
             _behavior = resolve_busy_behavior(base_settings().busy_enter_behavior.value, False)
             logger.info(f"[Session] 发送撞上繁忙 worker，按 {_behavior} 重投（避免 Already streaming 半死态）")
-            retry_meta = {"_input_attachments": input_attachments, "_raw_input_text": raw_input_text}
+            retry_meta = {"_input_attachments": input_attachments, "_raw_input_text": raw_input_text} if input_attachments else {}
+            if team_mail:
+                retry_meta["_team_mail"] = team_mail
             self._schedule_busy_send(
                 user_text, list(image_paths or []), _behavior, True, hook_event,
-                **({"input_meta": retry_meta} if input_attachments else {}),
+                **({"input_meta": retry_meta} if retry_meta else {}),
             )
             return
 
@@ -24192,6 +24162,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # （None 时不写入，保持历史行为不变）
         if hook_event:
             engine_kwargs["_hook_event"] = hook_event
+        if team_mail:
+            engine_kwargs["_team_mail"] = team_mail
         if image_paths:
             engine_kwargs["_image_attachments"] = list(image_paths)
         # 原始输入元数据透传：session 消息打 _input_attachments/_raw_input_text 标记，
@@ -24348,7 +24320,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # engine.is_streaming=False 只说明前一条还没轮到执行，不是「worker 已退出」。
         if self._worker_actually_busy() or self._deferred_send_pending > 0:
             extra = {"input_meta": input_meta} if input_meta else {}
-            if behavior == "queue":
+            if behavior == "queue" or hook_event == "TeamMail":
+                # 团队任务已经独立领信。撞上正在结束的流时须保留轮次、身份和草稿。
                 self._enqueue_pending_message(user_text, image_paths, hook_event, **extra)
             else:
                 self._interject_message(user_text, image_paths, **extra)
@@ -26722,7 +26695,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             card._message_index, card._source_message = batch
             # 插话和来信可在同一批消费。新回复卡此时已经建好，插话前的引用仍归前一张。
             previous = card._message_index - 1
-            if previous >= 0 and batches[previous] and batches[previous][-1].get("_subagent_quote"):
+            if previous >= 0 and batches[previous] and batches[previous][-1].get("_quote_meta"):
                 from .widgets.subagent_mail import append_batch_tail_mail
 
                 if previous < len(self._batch_cards):
@@ -26944,7 +26917,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             if message.get("role") != "user" or not engine_messages.is_hook_message(message):
                 break
             mail = message.get("_subagent_mail")
-            if isinstance(mail, dict) and not mail.get("pending"):
+            if (isinstance(mail, dict) and not mail.get("pending")) or engine_messages.is_hook_injected_team_mail(message):
                 received.append(message)
         for message in reversed(received):
             self._enqueue_subagent_mail_delivery(session.session_id, message, live_inject=True)

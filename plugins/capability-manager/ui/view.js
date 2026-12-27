@@ -1427,10 +1427,10 @@ registerPage('capabilities', function (row) {
             };
         }
         const fixed = {
-            SessionStart: ['匹配会话启动来源（state），留空不限制', [
+            SessionStart: ['匹配会话启动来源，留空不限制。“团队成员”需单独使用。', [
                 ['startup', '新会话'], ['resume', '恢复'], ['clear', '清空'], ['compact', '压缩'], ['#team_member', '团队成员'],
             ]],
-            Stop: ['匹配停止原因（reason），留空不限制', [
+            Stop: ['匹配停止原因，留空不限制。“团队成员”需单独使用。', [
                 ['completed', '正常完成'], ['cancelled', '用户取消'], ['error', '异常'], ['#team_member', '团队成员'],
             ]],
             BuildSystemPrompt: ['匹配智能体角色，留空不限制', [
@@ -1481,8 +1481,15 @@ registerPage('capabilities', function (row) {
             for(const opt of preset.options){
                 const on = state.selected.indexOf(opt.value) >= 0;
                 const chip = button(opt.label, () => {
-                    state.selected = on ? state.selected.filter(v => v !== opt.value)
-                                       : state.selected.concat([opt.value]);
+                    // #team_member 只有单独使用才匹配团队成员，不能与 state / reason 拼接。
+                    if (on) {
+                        state.selected = state.selected.filter(v => v !== opt.value);
+                    } else if (opt.value === '#team_member') {
+                        state.selected = [opt.value];
+                        state.rest = customInput.value = '';
+                    } else {
+                        state.selected = state.selected.filter(v => v !== '#team_member').concat(opt.value);
+                    }
                     paintChips(); sync();
                 }, 'ca-he-chip' + (on ? ' selected' : ''));
                 chip.title = opt.value;
@@ -1515,7 +1522,14 @@ registerPage('capabilities', function (row) {
             paintChips();
             sync();
         }
-        customInput.oninput = () => { state.rest = customInput.value; sync(); };
+        customInput.oninput = () => {
+            state.rest = customInput.value;
+            if(state.rest.trim() && state.selected.includes('#team_member')){
+                state.selected = state.selected.filter(v => v !== '#team_member');
+                paintChips();
+            }
+            sync();
+        };
         wrap.append(chipsWrap, customInput, hintEl);
         return {
             el: wrap,

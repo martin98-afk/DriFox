@@ -1128,6 +1128,7 @@ class UIPluginRegistry:
         self._pending_card_restore: list[tuple[str, str, str]] = []
         # P2-2：UI 目录 mtime 签名（静默写入兑底轮询用）
         self._isolated_ui: dict = {}
+        self._native_views: dict = {}
         self._ui_signatures: dict = {}
         self._signature_watch_started = False
         # ── 热重载槽位轨迹（精准刷新溯源）──
@@ -4548,6 +4549,12 @@ class UIPluginRegistry:
         """实例、上下文和关闭信号只初始化一次，关闭时再判断卡片当前挂在哪里。"""
         card_id = info.card_id
         widget = _create_floating_card(info.widget_class, parent)
+        if views := getattr(self, "_native_views", {}).get(info.plugin_name):
+            try:
+                views.restore(window_id, card_id, widget)
+            except (Exception, SystemExit) as exc:
+                widget.deleteLater()
+                raise RuntimeError("插件视图恢复失败") from exc
         if info.metadata.get("stack") and hasattr(widget, "setProperty"):
             widget.setProperty("stackInDock", True)
             if info.title and not widget.windowTitle():
@@ -5644,6 +5651,8 @@ class UIPluginRegistry:
 
                 path = plugin_path / ".drifox-plugin/plugin.json"
                 manifest = json.loads(read_manifest_bytes(path)) if path.exists() else {}
+            if "ui_worker" in manifest and {"ui_process", "service_process"}.intersection(manifest):
+                raise ValueError("ui_worker 与完整进程隔离入口互斥")
             if "ui_process" in manifest:
                 from .loaders.isolated_ui import mount
 
@@ -5656,7 +5665,19 @@ class UIPluginRegistry:
                 raise PermissionError("严格模式拒绝在主进程加载第三方 UI")
             if plugin_name in self._isolated_ui:
                 raise PermissionError("不能在重载期间取消 UI 进程隔离")
-        except Exception as exc:
+            # 旧进程的注册表单例可能在加入业务进程支持前就已创建。
+            previous_views = self.__dict__.setdefault("_native_views", {}).get(plugin_name)
+            views = None
+            if "ui_worker" in manifest:
+                from .loaders.native_ui import NativeViews
+
+                views = NativeViews(self, plugin_name, plugin_path, manifest["ui_worker"], getattr(info, "runtime", None))
+                if previous_views:
+                    previous_views.capture()
+                    views.states.update(previous_views.states)
+            elif previous_views or "service_process" in manifest:
+                raise PermissionError("不能在重载期间取消业务进程隔离")
+        except (Exception, SystemExit) as exc:
             logger.error(f"[UIPluginRegistry] {plugin_name} 无法确认 UI 隔离配置，保留原版本 {exc}")
             return False
 
@@ -5741,7 +5762,9 @@ class UIPluginRegistry:
             # 仅改渲染函数实现（tab 集合不变）也须刷新已打开窗口的快照，
             # 否则「热重载前打开的标签页」永远显示旧 tab 内容。
             before_tabs = {k for k, v in self._welcome_tabs.items() if v.plugin_name == plugin_name}
-            call_entry(register_func, self)
+            if views:
+                self._native_views[plugin_name] = views.activate()
+            call_entry(register_func, views or self)
             if sys.modules.get(module_name) is not module:
                 raise RuntimeError("UI 入口在注册期间被替换或卸载")
             self._loaded_plugins.add(plugin_name)
@@ -5782,7 +5805,9 @@ class UIPluginRegistry:
                     reg = getattr(old_module, "register_ui", None)
                     if not callable(reg):
                         raise RuntimeError("旧 UI 入口不可用")
-                    call_entry(reg, self)
+                    if previous_views:
+                        self._native_views[plugin_name] = previous_views.activate()
+                    call_entry(reg, previous_views or self)
                     if sys.modules.get(module_name) is not old_module:
                         raise RuntimeError("旧 UI 入口在回滚期间被替换或卸载")
                     self._loaded_plugins.add(plugin_name)
@@ -5867,6 +5892,8 @@ class UIPluginRegistry:
         """
         from loguru import logger
 
+        if views := getattr(self, "_native_views", {}).pop(plugin_name, None):
+            views.close()
         if controller := self._isolated_ui.pop(plugin_name, None):
             controller.close()
         # 原逻辑以 ``not in _loaded_plugins`` 为前置拦截；但 config_schema 的
@@ -6779,6 +6806,10 @@ class UIPluginRegistry:
         for controller in self._isolated_ui.values():
             controller.close()
         self._isolated_ui.clear()
+        groups = getattr(self, "_native_views", {})
+        for views in groups.values():
+            views.close()
+        groups.clear()
         self._ui_signatures.clear()
         self._signature_watch_started = False
         self._pending_card_restore.clear()

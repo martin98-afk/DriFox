@@ -14,6 +14,7 @@
   "capabilities": [
     "subagent.run",
     "ui.events",
+    "service.foundation:file_operation_recorder",
     "service.tool_runtime:registry"
   ],
   "components": {

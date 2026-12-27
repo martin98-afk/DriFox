@@ -594,6 +594,55 @@ def _project_write(host: Any):
 # ──────────────────── 团队历史会话 ────────────────────
 
 
+def _team_member_open(host: Any):
+    """只允许跳转到当前团队成员，不开放整个历史库、归档或恢复团队的权限。"""
+
+    def open_member(session_id: str, *, label: str = "", run_id: str = "", expected_session_id: str = "") -> bool:
+        from ..dependencies import teams, tools_team_members
+
+        session = host.session_manager.get_current_session()
+        current = getattr(session, "session_id", "")
+        if not current or (expected_session_id and expected_session_id != current):
+            return False
+        manager = teams()
+        team = tools_team_members.session_team_meta(session).get("run_id") or manager.get_member_run_id(current)
+        if not team or (run_id and run_id != team) or (not session_id and "@" not in label):
+            return False
+
+        def candidates():
+            for member in manager.get_members(run_id=team) or ():
+                if (member.get("run_id") or team) == team:
+                    yield member
+            # 重启后还未绑定的成员可能只在会话历史中。只读元数据，不解压消息。
+            for record in _history().get_team_sessions_by_run_id(team) or ():
+                if (record.get("team_run_id") or team) == team:
+                    yield {"window_id": record.get("session_id"), "agent_name": record.get("agent_name")}
+
+        matches = set()
+        for member in candidates():
+            sid = member.get("window_id")
+            if not sid or sid == current:
+                continue
+            if session_id:
+                if sid == session_id:
+                    matches.add(sid)
+                    break
+            elif tools_team_members.member_ident_matches(member, label):
+                matches.add(sid)
+        # 旧标识的四位后缀可能重合。绝不能用同名的新会话代替缺失的会话。
+        if len(matches) != 1:
+            return False
+        target = matches.pop()
+        select = getattr(host.window(), "_select_team_member", None)
+        if callable(select):
+            select(target)
+        else:
+            host._on_team_member_selected({"session_id": target, "team_run_id": team})
+        return True
+
+    return open_member
+
+
 def _team_session(host: Any):
     """团队历史会话动作（副作用跨窗口：spawn_tab / 批量归档）。"""
 
@@ -643,4 +692,5 @@ def register(registry) -> None:
     registry.register("session.manage", _session_manage, surface="ui", owner="qt_frontend")
     registry.register("project.read", _project_read, surface="ui", owner="qt_frontend")
     registry.register("project.write", _project_write, surface="ui", owner="qt_frontend")
+    registry.register("team.member.open", _team_member_open, surface="ui", owner="qt_frontend")
     registry.register("team.session", _team_session, surface="ui", owner="qt_frontend")

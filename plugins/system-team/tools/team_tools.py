@@ -1322,7 +1322,50 @@ def _team_task_impl(
     return ToolResult(True, content=json.dumps(data, ensure_ascii=False, separators=(",", ":")))
 
 
+def _review_permission(tool_ctx, request_id="", decision="", reason=""):
+    """审批者取自运行时绑定的执行会话，模型不能指定成员、工具参数或长期授权。"""
+    actor = _resolve_window_id(tool_ctx)
+    if not actor or actor != tool_ctx.get("session_id"):
+        return ToolResult(False, error="只有当前团队的 Leader 会话可以审批")
+    manager = _get_team_manage()
+    if manager is None:
+        return ToolResult(False, error="团队管理能力不可用")
+    try:
+        manager.review_permission(actor, request_id, decision, reason)
+    except ValueError as exc:
+        return ToolResult(False, error=str(exc))
+    result = "已批准本次调用" if decision == "allow" else "已拒绝本次调用"
+    return ToolResult(True, content=f"{result}。{reason[:500]}")
+
+
 def register(registry):
+    registry.register(
+        "team_review_permission",
+        {
+            "type": "function",
+            "function": {
+                "name": "team_review_permission",
+                "description": "仅当前 Leader 可用。对成员的一个待决工具调用批准一次或拒绝，不执行工具。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "request_id": {"type": "string", "description": "权限请求中的 approval_ 编号"},
+                        "decision": {"type": "string", "enum": ["allow", "deny"]},
+                        "reason": {"type": "string", "description": "说明依据，拒绝时给出可行的调整建议"},
+                    },
+                    "required": ["request_id", "decision", "reason"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        impl=_review_permission,
+        danger="safe",
+        icon="团队",
+        cn_name="审批成员工具",
+        group=GROUP_TEAM,
+        description="Leader 审批成员的单次工具调用",
+        team_only=True,
+    )
     registry.register(
         "team_task",
         {

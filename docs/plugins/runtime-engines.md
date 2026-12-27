@@ -47,8 +47,34 @@ def register(registry):
 
 [Fox 插件](../../plugins/fox-runtime/agent_runtimes/fox.py) 使用本地 `fox-runtime` 包。
 从源码更新时用项目的 `uv sync` 同步依赖。每回合由 `AgentEngine.run` 驱动，借助 `BoundTurnPort`
-提交一次宿主操作后再取下一步。事件和逐轮用量在回合内生成，持久化继续使用 DriFox 会话库，
-避免再次裁剪上下文或执行工具。复现方法及验证范围见[对比基准](../../benchmarks/harness/AGENT_RUNTIMES.md)。
+提交一次宿主操作后再取下一步。对话历史仍由 DriFox 会话库存储。Fox 不会再次裁剪上下文或执行工具。
+
+### Fox Runtime 的四项能力
+
+选中 Fox 后四项同时启用。插件在第一次推理之前用 `AgentTurn.bind_audit` 绑定本轮观察器。
+宿主沿用原有的消息显示、工具注册、用户审批与取消逻辑。内置运行时不写 Fox 审计库。
+
+| 能力 | 可检查的记录和执行规则 |
+| --- | --- |
+| Run Lineage 运行谱系 | 每轮有独立的运行 ID、顺序号、相对时间、步骤和终态。同一会话关联最近一次已存档的 Fox 运行。嵌套调用、工具返回的子任务和线程 ID 以引用关联，不复制子任务私有历史。 |
+| Context Ledger 上下文账本 | 在 `ingest`、`send` 和 `ui` 记录消息投影、移除的片段、工具定义及上下文策略的用量变化。按可见序列化字节数除以 4 向上取整估算，无法映射来源的变换标记为 `opaque`。模型返回的数字用量单独记录在 `usage`。 |
+| Capability Lease 能力租约 | 通过宿主审批后才能签发，绑定会话、运行、步骤、角色、工具、调用 ID、工作区、参数和解析后的目标路径。最多 60 秒内开始执行，受更短的宿主期限限制。使用一次即消费，钩子改变目标时拒绝执行。嵌套调用单独检查，结束时撤销剩余许可。 |
+| Evidence Graph 证据图 | 把工具、结果、文件或命令目标、产物及子任务引用关联起来。只有最后一次发送上下文中可见的结果才与回复建立 `in_context` 边。它说明模型可以看到哪些结果，无法证明模型采纳了某条证据或结论正确。 |
+
+普通会话在回合结束后通过 `storage.data_dir` 保存到数据目录下的
+`plugin_data/fox-runtime/runs.sqlite3`，整个库最多保留最近 512 次运行。保留工具名、策略、用量、状态和摘要引用，
+不保存聊天正文、工具参数原文、文件内容或凭据。临时对话仅在内存处理。存储不可用时保留原会话流程。
+这份审计记录不提供进程崩溃后的逐步重放，续聊使用宿主会话历史。
+
+在仓库根目录可只读查看最近记录，或把 `RUN_ID` 替换为首条命令输出中的 `run` 值查看详情。
+支持 `--session` 按原会话 ID 过滤，使用 `--db` 指定其他数据目录下的文件。
+
+```bash
+.venv/bin/python -m tools.fox_audit --limit 10
+.venv/bin/python -m tools.fox_audit --run RUN_ID
+```
+
+实测与复现见[四项能力启用后的同模型基准](../../benchmarks/harness/FOX_GOVERNANCE.md)。
 
 ---
 

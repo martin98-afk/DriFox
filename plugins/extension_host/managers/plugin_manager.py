@@ -393,7 +393,7 @@ class PluginInfo:
     def components(self) -> dict:
         """插件包含的组件声明"""
         components = self.manifest.get("components", {})
-        if "ui_process" in self.manifest:
+        if "ui_process" in self.manifest or "ui_worker" in self.manifest:
             return {"ui": True} if components.get("ui") else {}
         if "service_process" in self.manifest:
             return {"services": True} if components.get("services") else {}
@@ -1176,7 +1176,7 @@ class PluginManager:
         return self._merge_discovered(groups["system"], groups["claude"], groups["user"], self._allow_user_override())
 
     def _activate_discovery(self, plugin: PluginInfo):
-        if not plugin.load_blocked and not plugin.disabled_by_user and not {"service_process", "ui_process"}.intersection(plugin.manifest):
+        if not plugin.load_blocked and not plugin.disabled_by_user and not {"service_process", "ui_process", "ui_worker"}.intersection(plugin.manifest):
             ensure_deps_on_path(plugin.path)
         self._register_config_schema(plugin.name, plugin.manifest, plugin.path)
 
@@ -2180,15 +2180,22 @@ class PluginManager:
             # 防止 manifest 声明了实际不存在的组件（如 browser 声明 commands
             # 但无 commands/ 目录）导致热更新触发全量命令重载
             manifest["components"] = _detect_components(plugin_dir)
-            if (plugin_type == "user" and not manifest.get("capabilities")
-                    and not {"ui_process", "service_process"}.intersection(manifest)
+            if (os.environ.get("DRIFOX_REQUIRE_ISOLATED_UI") == "1"
+                    and plugin_type == "user" and not manifest.get("capabilities")
+                    and not {"ui_process", "service_process", "ui_worker"}.intersection(manifest)
                     and {key for key, present in manifest["components"].items() if present} == {"ui"}):
                 if layout := _standalone_ui(plugin_dir, plugin_name):
                     manifest["ui_process"] = layout
             prior = self._plugins.get(plugin_name)
             if prior and "ui_process" in prior.manifest and "ui_process" not in manifest:
                 raise PermissionError("独立 UI 不能在运行时撤掉进程隔离")
-            if "ui_process" in manifest:
+            if prior and "ui_worker" in prior.manifest and "ui_worker" not in manifest:
+                raise PermissionError("不能在运行时撤掉业务进程隔离")
+            if "ui_worker" in manifest:
+                if {"ui_process", "service_process"}.intersection(manifest) or (prior and "service_process" in prior.manifest):
+                    raise PermissionError("原生视图不能接管其他进程入口")
+                manifest["components"] = {"ui": manifest["components"].get("ui", False)}
+            elif "ui_process" in manifest:
                 if "service_process" in manifest or (prior and "service_process" in prior.manifest):
                     raise PermissionError("独立 UI 和服务需要分开声明")
                 manifest["components"] = {"ui": manifest["components"].get("ui", False)}

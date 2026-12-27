@@ -107,7 +107,7 @@ class PluginRuntime:
             cleanup = self._cleanup.copy()
             transition = self._transition
             worker = self._process() if self._process is not None else None
-        component = "ui" if "ui_process" in plugin.manifest else "services"
+        component = "ui" if {"ui_process", "ui_worker"}.intersection(plugin.manifest) else "services"
         if worker is not None and component in components and ("service_process" in plugin.manifest or component == "ui"):
             status = worker.snapshot()
             if status["pending"]:

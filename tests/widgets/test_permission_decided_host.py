@@ -271,7 +271,7 @@ def test_source_classification_delete(monkeypatch):
     host = _make_host()
     source, text = host._classify_permission_source("bash", {"command": "rm x.txt"})
     assert source == "delete"
-    assert "删除保护" in text
+    assert "删除审批" in text
 
 
 def test_source_classification_policy(monkeypatch):

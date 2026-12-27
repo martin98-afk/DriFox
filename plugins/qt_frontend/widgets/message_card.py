@@ -541,6 +541,8 @@ class _WaitingIndicator(QWidget):
 
 class MessageCard(SimpleCardWidget):
     IMAGE_STRIP_MIN_HEIGHT = 86
+    # 文件热重载保留旧卡片实例，兼容构造时还没有此字段的消息。
+    _user_quote = None
 
     heightChanged = pyqtSignal(int)
     groupToggleRequested = pyqtSignal()
@@ -607,6 +609,10 @@ class MessageCard(SimpleCardWidget):
         # 身份行在 __init__ 内构建，晚赋值会拿到未注入的源。
         self._turn_id: str | None = None
         self._source_message = source_message
+        # 用户轮次与排版分开。成员任务仍可复制、撤回和定位，正文复用可热更新的自定义块视图。
+        if role == "user" and source_message and source_message.get("_hook_event") == "TeamMail":
+            if meta := engine_messages.extract_team_quote_meta(source_message):
+                self._user_quote = {"type": "custom", "custom_type": "team_mail", "data": {**meta, "standalone": True}}
         self.timestamp = timestamp or datetime.now().strftime("%m-%d %H:%M")
         # 历史数据 timestamp 格式为 %Y-%m-%d %H:%M:%S，转为 %m-%d %H:%M
         if self.timestamp and len(self.timestamp) >= 19:
@@ -775,11 +781,11 @@ class MessageCard(SimpleCardWidget):
         self._proto_state: Optional[dict] = None
         self._pending_content: str | list | None = None
         # 用户气泡只承载正文。助手气泡还会追加内嵌面板，正文需要独立容器。
-        self._viewer_container = MessageBubble("right", self) if role == "user" else QWidget(self)
+        self._viewer_container = MessageBubble("right", self) if role == "user" and not self._user_quote else QWidget(self)
         self._viewer_layout = QVBoxLayout(self._viewer_container)
         self._viewer_layout.setContentsMargins(0, 0, 0, 0)
         self._setup_ui()
-        if role in ("assistant", "user"):
+        if role in ("assistant", "user") and not self._user_quote:
             from ..dependencies import base_settings
 
             base_settings().ui_message_identity.valueChanged.connect(self._sync_identity_visibility)
@@ -2449,6 +2455,7 @@ class MessageCard(SimpleCardWidget):
 
         self._lazy_rendered = True
 
+    def _setup_user_actions(self, main: QVBoxLayout):
         self._attachment_text = None
         self._attachment_segments = None
         self._file_chips = []
@@ -2698,12 +2705,10 @@ class MessageCard(SimpleCardWidget):
         main.setContentsMargins(4, 2, 4, 2)
         main.setSpacing(4)  # 两侧身份行与气泡保持相同间距
 
-        if self.role == "user":
-            # 用户消息：身份行与气泡均靠右，
-            # 右对齐由 chat_layout 的 AlignRight 控制，宽度自适应见 PlainTextViewer
-            self._setup_user_bubble(main)
-        else:
+        if self.role != "user":
             self._build_card_header(main)
+        elif not self._user_quote:
+            self._setup_user_bubble(main)
 
         # ── 内容区（welcome/assistant 走懒渲染，user 已在气泡方法内创建）──
         if self.role == "welcome":
@@ -2719,7 +2724,7 @@ class MessageCard(SimpleCardWidget):
             main.addWidget(self._viewer_container, 1)
             self._lazy_rendered = False
             self.viewer = None  # 懒加载，延后创建
-        elif self.role != "user":  # user 已在 _setup_user_bubble 创建，不再进入懒渲染
+        elif self.role != "user" or self._user_quote:
             # 懒渲染：占位符，不立即创建QWebEngine，进入可视区域再创建
             placeholder = QLabel("加载中...", self)
             placeholder.setStyleSheet(_placeholder_qss())
@@ -2743,6 +2748,11 @@ class MessageCard(SimpleCardWidget):
             self.viewer = None  # 懒加载，延后创建
 
         # 记录正文末项，按实际使用顺序创建的附加控件始终排在页脚前。
+        if self.role == "user":
+            if self._user_quote:
+                self._viewer_container.setContentsMargins(8, 0, 8, 0)
+                main.setSpacing(0)
+            self._setup_user_actions(main)
         self._details_anchor = main.itemAt(main.count() - 1).widget()
         self._retry_status_widget = None
         self._error_card = None
@@ -4041,7 +4051,7 @@ class MessageCard(SimpleCardWidget):
         探针/测试替身与将来的新渲染器都会让类型判断静默走错分支，而显式状态
         总能一眼看出该走哪条语义。
         """
-        if self.role == "user":
+        if self.role == "user" and not self._user_quote:
             return self.viewer is not None
         try:
             viewer = self.viewer
@@ -4098,7 +4108,7 @@ class MessageCard(SimpleCardWidget):
         # 🐛 纯 Qt 渲染器高度同步落定，不需要占位钉死。重建路径通常在
         # ensure_rendered 之后才调用本方法，此时卡片已经有真实 sizeHint；若
         # 调用顺序相反，则由 _on_qt_viewer_height 在首次同步上报时解除。
-        if self.role == "user" or (
+        if (self.role == "user" and not self._user_quote) or (
             self.viewer is not None and not getattr(self, "_viewer_async_height", True)
         ):
             if self.role == "user":
@@ -4320,7 +4330,7 @@ class MessageCard(SimpleCardWidget):
             if not parent:
                 return
             parent_width = parent.width()
-            if self.role == "user":
+            if self.role == "user" and not self._user_quote:
                 # 与 main_widget 共用唯一口径（见 user_bubble_target_width 注释）
                 target_width = user_bubble_target_width(parent_width)
             else:
@@ -4339,7 +4349,7 @@ class MessageCard(SimpleCardWidget):
             self.__dict__.pop("_group_height_authoritative_until", None)
         self._last_synced_width = target_width
 
-        if self.role == "user":
+        if self.role == "user" and not self._user_quote:
             # 简洁气泡：释放最小宽，只设上限，
             # 实际宽度由 PlainTextViewer 按内容最长行自适应收缩
             self.setMinimumWidth(60)
@@ -4792,7 +4802,7 @@ class MessageCard(SimpleCardWidget):
         四类保留态。`_editing` 与 `_unread_count` 在代码中原本不存在，此处按
         缺省 False/0 处理（新增字段时保持同名即可生效）。
         """
-        if self.role == "user":
+        if self.role == "user" and not self._user_quote:
             return False
         if getattr(self, "_streaming", False):
             return False
@@ -4822,7 +4832,7 @@ class MessageCard(SimpleCardWidget):
         if viewer is None:
             return False
         # user 卡片走 PlainTextViewer；灰度中的纯 Qt 渲染器不参与池化
-        if self.role == "user" or not isinstance(viewer, CodeWebViewer):
+        if not isinstance(viewer, CodeWebViewer):
             return False
         # 流式输出中的卡片不可摘：摘掉会中断正在进行的渲染与高度回传
         if self._streaming:
@@ -4878,7 +4888,7 @@ class MessageCard(SimpleCardWidget):
         Args:
             delay_ms: 延迟加载毫秒数。默认0立即加载，>0则延迟加载并发送信号
         """
-        if self._lazy_rendered or self.role == "user":
+        if self._lazy_rendered or (self.role == "user" and not self._user_quote):
             return
 
         def _do_ensure_rendered():
@@ -5189,7 +5199,7 @@ class MessageCard(SimpleCardWidget):
             self._pending_content = self._content_data
             return
 
-        if self.role == "assistant":
+        if self.role == "assistant" or self._user_quote:
             rendered = content_to_markdown(self._content_data)
         elif isinstance(self._content_data, list):
             # 用户气泡的图片由下方缩略图条承载（set_image_attachments），正文只保留
@@ -5217,7 +5227,7 @@ class MessageCard(SimpleCardWidget):
             return
 
         # 修 #2：用户气泡 viewer 懒加载，首次 set_content 时创建（set_text 前确保存在）
-        if self.role == "user":
+        if self.role == "user" and not self._user_quote:
             if self.viewer is None:
                 self._ensure_user_viewer()
             if self._attachment_text is not None:
@@ -5278,7 +5288,9 @@ class MessageCard(SimpleCardWidget):
     def rerender_custom_blocks(self, plugin_name: str = "", *, changed_types: frozenset[str] | None = None) -> bool:
         """重新绘制已挂载的自定义块。显式类型集合包含已卸载的类型，空字符串匹配全部。"""
         blocks = getattr(self, "_content_data", None)
-        if self.role != "assistant" or not blocks or not self._lazy_rendered or self.viewer is None:
+        if self.role != "assistant" and not self._user_quote:
+            return False
+        if not blocks or not self._lazy_rendered or self.viewer is None:
             return False
         for block in blocks:
             if not isinstance(block, dict) or block.get("type") != "custom":
@@ -6117,11 +6129,16 @@ class MessageCard(SimpleCardWidget):
         消除主线程阻塞（大文本 clipboard 操作）和 InfoBar 滑入动画叠加造成的闪烁。
         传入 button 时复制成功后图标短暂切换为勾号。
         """
-        if hasattr(self.viewer, "_copy_to_clipboard"):
+        if self._user_quote:
+            QApplication.clipboard().setText(self.get_plain_text())
+            self._flash_copy_icon(button)
+        elif hasattr(self.viewer, "_copy_to_clipboard"):
             self.viewer._copy_to_clipboard(copy_selection=False)
             self._flash_copy_icon(button)
 
     def get_plain_text(self) -> str:
+        if self._user_quote:
+            return engine_messages.content_to_text(self._source_message["content"])
         if self.role == "assistant":
             # [E6] 导出/复制口径先固化 pending，保证与渲染落定一致
             self._solidify_text_blocks()

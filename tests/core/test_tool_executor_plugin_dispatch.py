@@ -516,3 +516,91 @@ def test_large_nested_args_not_stringified_for_debug():
             raise AssertionError("不应遍历嵌套参数")
 
     assert "len=1000" in _brief_args({"edits": [Item()] * 1000})
+
+
+@pytest.fixture
+def versioned_tools(tmp_path):
+    from importlib import import_module
+
+    executor, store, recorder = _write_executor(tmp_path, "legacy_write", lambda **kw: None)
+
+    class Register:
+        def register(self, *args, **kwargs):
+            ToolRegistry.get_instance().register(*args, **kwargs, source="plugin:system-core")
+
+    import_module("plugins.system-core.tools.file_tools").register(Register())
+    return executor, store, recorder
+
+
+def test_native_tool_history(versioned_tools, tmp_path, monkeypatch):
+    from plugins.foundation.utils.file_versions import read_snapshot
+
+    executor, store, recorder = versioned_tools
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    target = tmp_path / "note.txt"
+    path = "~/note.txt"
+    for name, args in [
+        ("write", {"content": "abc\n"}),
+        ("edit", {"oldString": "abc", "newString": "def"}),
+        ("multi_edit", {"edits": [{"oldString": "def", "newString": "ghi"}]}),
+    ]:
+        before = target.read_bytes() if target.exists() else None
+        result = executor.execute(name, {"description": "检查备份", "path": path, **args}, call_id=f"outer:{name}")
+        assert result.success, result.error
+        row = store.rows[-1]
+        assert row["file_path"] == str(target.resolve())
+        assert row["call_id"] == f"outer:{name}"
+        backup = Path(row["backup_path"])
+        assert backup.suffix == ".dfx"
+        assert read_snapshot(backup) == before
+        assert read_snapshot(backup, True) == target.read_bytes()
+    assert len(store.rows) == 3
+    assert recorder.rollback_operations(store.rows, keep_backups=True).success_count == 1
+    assert not target.exists()
+
+
+def test_native_database_failure_blocks_write(versioned_tools, tmp_path):
+    executor, store, _ = versioned_tools
+    store.record_file_operation = lambda **kwargs: False
+    result = executor.execute("write", {"description": "检查备份", "path": "missing.txt", "content": "hello"}, call_id="failed")
+    assert not result.success and "索引" in result.error
+    assert not (tmp_path / "missing.txt").exists()
+    assert not list(tmp_path.rglob("*.dfx"))
+
+
+def test_native_post_commit_failure_keeps_version(versioned_tools, tmp_path, monkeypatch):
+    executor, store, recorder = versioned_tools
+
+    def fail(*args):
+        raise RuntimeError("diagnostics")
+
+    monkeypatch.setattr(executor, "_try_auto_lsp_diagnose", fail)
+    result = executor.execute("write", {"description": "检查备份", "path": "note.txt", "content": "hello"}, call_id="committed")
+    assert not result.success and "diagnostics" in result.error
+    assert (tmp_path / "note.txt").read_bytes() == b"hello"
+    assert recorder.rollback_operations(store.rows, keep_backups=True).success_count == 1
+    assert not (tmp_path / "note.txt").exists()
+
+
+def test_reference_edit_records_original_bytes_once(versioned_tools, tmp_path):
+    from plugins.foundation.utils.file_versions import read_snapshot
+
+    executor, store, recorder = versioned_tools
+    target = tmp_path / "example.txt"
+    original = b"\xef\xbb\xbfone\r\ntwo\r\n"
+    target.write_bytes(original)
+    args = {"path": target.name, "description": "检查行编辑备份"}
+    read = executor.execute("read", args, call_id="r")
+    assert read.success, read.error
+    result = executor.execute(
+        "edit",
+        {**args, "ref": read.data["ref"], "edits": [{"start_line": 2, "text": "next"}]},
+        call_id="e",
+    )
+    assert result.success, result.error
+    assert len(store.rows) == 1
+    assert read_snapshot(store.rows[0]["backup_path"]) == original
+    assert read_snapshot(store.rows[0]["backup_path"], True) == target.read_bytes()
+    assert recorder.rollback_operations(store.rows, keep_backups=True).success_count == 1
+    assert target.read_bytes() == original

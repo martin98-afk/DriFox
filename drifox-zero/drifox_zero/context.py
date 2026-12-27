@@ -329,7 +329,7 @@ class Context:
         return release
 
     @contextmanager
-    def _registration(self):
+    def _registration(self, *, retiring=(), commit_hook=None):
         # 文件入口使用加载器的候选作用域。直接挂载也要等 apply 成功后才唤醒订阅者。
         if self._pool is not None or self._scope.pending_setups is not None:
             yield
@@ -339,11 +339,15 @@ class Context:
         try:
             yield pending
             with self.registry._lock:
-                if any(scope.publications for scope in pending.scopes):
+                if retiring or any(scope.publications for scope in pending.scopes):
                     from .capabilities.services import prepare_swap
 
-                    commit = prepare_swap(self.registry, (), pending.scopes)
+                    commit = prepare_swap(self.registry, retiring, pending.scopes)
                     notify = commit()
+                    for previous in retiring:
+                        previous.closed = True
+                if commit_hook is not None:
+                    commit_hook()
         finally:
             for scope in pending.scopes:
                 scope.pending_setups = None

@@ -967,27 +967,9 @@ class SecurityCenterCard(QWidget):
             self.backup_hint.setText("未设上限：不自动清理，也不执行手动清理。")
 
     def _on_clean_backups(self):
-        """立即清理（只清 FileRecorder 侧，不含删除快照）"""
-        limit = self._int_cfg("backup_limit_mb")
-        if limit <= 0:
-            return
-        try:
-            from ....dependencies import file_operation_recorder
-            from ....dependencies import base_paths
-            from ....qt.info_bar import InfoBar, InfoBarPosition
+        from .backup_cleanup import start_cleanup
 
-            result = file_operation_recorder.cleanup_backups_partitioned(base_paths.get_app_data_dir() / "backups", limit)
-            removed = len(result.get("file_backups_removed") or [])
-            InfoBar.success(
-                "清理完成",
-                f"已清理 {removed} 个备份文件（删除快照不受影响）。",
-                duration=3000,
-                parent=self.window(),
-                position=InfoBarPosition.BOTTOM,
-            )
-            self._refresh_snapshot_stats()
-        except Exception as e:  # noqa: BLE001 - 清理失败不应崩设置页
-            logger.warning(f"[SecurityCenter] 备份清理失败: {e}")
+        start_cleanup(self, self._int_cfg("backup_limit_mb"))
 
     # ── EU-G11 快照 ──
 

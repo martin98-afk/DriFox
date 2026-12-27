@@ -171,7 +171,7 @@ def verify(bundle, output, *, profile=False, migrate=False, community=None, chun
             for name in "game2048 breakout snake tetris memory-match minesweeper solitaire calendar sky-glide context-stats".split():
                 path = community / "plugins" / name
                 manifest = json.loads((path / ".drifox-plugin/plugin.json").read_bytes())
-                if not manifest.get("ui_process", {}).get("lazy"):
+                if "ui_worker" not in manifest and not manifest.get("ui_process", {}).get("lazy"):
                     raise ValueError(f"{name} 未声明按需进程隔离")
                 destination = root / "data/plugins" / name
                 for folder in (".drifox-plugin", "ui"):

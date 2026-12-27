@@ -6,7 +6,6 @@
 import json as _json
 import inspect
 import os
-import re
 import sys
 import threading
 import time
@@ -19,9 +18,6 @@ from loguru import logger
 from ..dependencies import hook_events
 from ..dependencies import engine_messages
 from ..toolkit.tool_name_mapper import ToolNameMapper
-
-# 预编译正则表达式
-_FILE_PREFIX_PATTERN = re.compile(r"^file:/{1,3}")
 
 # 插件工具在主线程执行超过此毫秒数即告警（见 _execute_registered_tool 的 _run）
 _MAIN_THREAD_TOOL_WARN_MS = 50.0
@@ -342,121 +338,52 @@ class ToolExecutor:
 
         return check_team_member(session_id or self._backend)
 
-    def _record_file_operation_before(self, tool_name: str, args: dict, session_id: str = None, call_id: str = None):
-        """
-        在文件操作执行前记录备份信息
+    def versioned_edit(self, path, before, after):
+        """file.history 仅对当前写工具调用开放。会话、调用和工具身份由宿主提供。"""
+        from .execution_context import get_active_tool_context
 
-        Args:
-            tool_name: 工具名称
-            args: 工具参数
-            session_id: 会话 ID（不传则使用 self._session_id）
-            call_id: 调用 ID（不传则使用 self._call_id）
+        context = get_active_tool_context()
+        scope = context.get("edit_scope")
+        if context.get("tool_executor") is not self or not scope:
+            raise PermissionError("当前工具没有编辑事务")
+        return self._file_recorder.edit_transaction(*scope, path, before, after)
 
-        Returns:
-            str: 文件完整路径，用于后续的编辑后备份
-        """
-        if not self._is_write_group(tool_name):
-            return None
+    def _record_file_operation_before(self, tool_name, target, session_id, call_id):
+        backup = self._file_recorder.record_operation(session_id, call_id, tool_name, str(target))
+        if not backup:
+            raise OSError("写入前备份失败，已停止编辑")
+        return Path(backup)
 
-        # 使用传入的值或回退到实例变量
-        sid = session_id or self._session_id
-        cid = call_id or self._call_id
+    def _run_with_history(self, reg, args, executor, sid, cid):
+        if not sid or not cid or reg.group != self._WRITE_GROUP:
+            return executor()
+        self._init_file_recorder()
+        if (reg.metadata or {}).get("versioned_write") and _plugin_label_from_source(reg.source) == "system-core":
+            from .execution_context import get_active_tool_context
 
-        if not sid or not cid:
-            return None
+            context = get_active_tool_context()
+            context["edit_scope"] = (sid, cid, reg.name)
+            try:
+                return executor()
+            finally:
+                context.pop("edit_scope", None)
 
-        if not self._file_recorder:
-            return None
-
-        # 获取文件路径
-        path = args.get("path")
+        # 旧写工具不提供提交字节，按目标串行捕获前后内容，锁不跨诊断、Hook。
+        path = args.get("path") or args.get("filePath")
         if not path:
-            return None
-
-        logger.debug(f"[ToolExecutor] 准备记录文件操作: tool={tool_name}, path={path}")
-
-        # 处理 URL 格式的文件路径 (如 file:/D:/xxx 或 file:///D:/xxx)
-        if path.startswith("file:"):
-            # 移除 file: 前缀，处理单斜杠或双斜杠
-            path = _FILE_PREFIX_PATTERN.sub("", path)
-
-        # 获取完整的文件路径（工具插件化：_file_tools 已移除，用 utils.resolve_path）
-        try:
-            full_path = base_resources.resolve_path(self._builtin_tools.workdir, path)
-        except Exception:
-            from pathlib import Path
-
-            full_path = Path(path).resolve()
-
-        # 记录操作（内部会处理文件不存在的情况）
-        try:
-            with self._lock:
-                backup_path = self._file_recorder.record_operation(
-                    session_id=sid, call_id=cid, tool_name=tool_name, file_path=str(full_path)
-                )
-            if backup_path:
-                logger.info(f"[FileRecorder] 已备份: {full_path} -> {backup_path}")
-            else:
-                # 文件不存在（如新建文件 write_file），跳过记录是正常的
-                logger.debug("[ToolExecutor] 文件操作记录返回 None")
-        except Exception as e:
-            # 记录失败不阻塞工具执行
-            logger.warning(f"[ToolExecutor] 记录文件操作失败: {e}")
-
-        return str(full_path)
-
-    def _record_file_operation_after(
-        self, tool_name: str, args: dict, file_path_before: str, session_id: str = None, call_id: str = None
-    ):
-        """
-        在文件操作执行成功后备份编辑后的文件
-
-        Args:
-            tool_name: 工具名称
-            args: 工具参数
-            file_path_before: 执行前的文件路径
-            session_id: 会话 ID（不传则使用 self._session_id）
-            call_id: 调用 ID（不传则使用 self._call_id）
-        """
-        if not file_path_before:
-            return
-
-        if not self._is_write_group(tool_name):
-            return
-
-        sid = session_id or self._session_id
-        cid = call_id or self._call_id
-
-        if not sid or not cid:
-            return
-
-        if not self._file_recorder:
-            return
-
-        try:
-            with self._lock:
-                self._file_recorder.record_after_operation(
-                    session_id=sid, call_id=cid, tool_name=tool_name, file_path=file_path_before
-                )
-        except Exception as e:
-            # 记录失败不阻塞主流程
-            logger.warning(f"[ToolExecutor] 编辑后备份失败: {e}")
-
-    def _cleanup_backup_on_failure(self, session_id: str = None, call_id: str = None):
-        """编辑失败时清理备份文件"""
-        if not self._file_recorder:
-            return
-        sid = session_id or self._session_id
-        cid = call_id or self._call_id
-        if not sid or not cid:
-            return
-
-        try:
-            with self._lock:
-                self._file_recorder.cleanup_on_failure(sid, cid)
-            logger.info(f"[ToolExecutor] 已清理失败操作的备份: session={sid}, call={cid}")
-        except Exception as e:
-            logger.warning(f"[ToolExecutor] 清理备份失败: {e}")
+            return executor()
+        if str(path).startswith("file:"):
+            path = Path.from_uri(str(path))
+        target = (Path(self._resolve_session_workdir(sid) or ".") / Path(os.path.expandvars(path)).expanduser()).resolve()
+        with file_operation_recorder.file_lock(target):
+            recorder = self._file_recorder
+            backup = self._record_file_operation_before(reg.name, target, sid, cid)
+            result = None
+            try:
+                result = executor()
+                return result
+            finally:
+                recorder.finish_operation(sid, cid, target, backup, bool(result and result.success))
 
     # ========== PostToolUse hook 统一触发 ==========
 
@@ -899,6 +826,14 @@ class ToolExecutor:
         )
         return StreamingLineCounter(tool_name, preview)
 
+    def runtime_target(self, session_id, tool_name):
+        """在审批前和实际执行前按同一规则解析活动角色、工作区和唯一 MCP 名称。"""
+        return (
+            self._current_agent_name(None, session_id),
+            self._resolve_session_workdir(session_id),
+            self._try_recover_mcp_prefix(tool_name) or tool_name,
+        )
+
     def _resolve_session_workdir(self, session_id: str) -> str:
         """Resolve a tool call's workdir without consulting the currently bound session."""
         if session_id and self._backend is not None:
@@ -1124,8 +1059,10 @@ class ToolExecutor:
             hint = build_usage_hint(tool_name, missing)
             return ToolResult(False, error=f"{message}\n\n{hint}" if hint else message)
 
-        # 文件操作前记录（用于撤销）
-        file_path_before = self._record_file_operation_before(tool_name, args, local_session_id, local_call_id)
+        # 运行时许可只能收窄宿主授权，钩子修改参数后禁止沿用旧许可。
+        validate_target = (hook_context or {}).get("_runtime_target")
+        if validate_target is not None and not validate_target(tool_name, args):
+            return ToolResult(False, error="已审批的工具、参数或工作目录已变化，请重新请求授权。")
 
         # MCP 工具调用：工具名以 "mcp__" 开头
         if tool_name.startswith("mcp__") and self._builtin_tools:
@@ -1141,8 +1078,6 @@ class ToolExecutor:
         # 执行期间 UI 可能被关闭，导致 BuiltinTools 访问崩溃
         if not self.is_valid():
             logger.warning("[ToolExecutor] ToolExecutor became invalid during hook phase")
-            if self._is_write_group(tool_name):
-                self._cleanup_backup_on_failure(local_session_id, local_call_id)
             return ToolResult(False, error="UI has been closed, tool execution unavailable")
 
         # registry 注册工具（插件工具：系统插件 + 第三方插件）
@@ -1150,8 +1085,6 @@ class ToolExecutor:
 
         _reg = ToolRegistry.get_instance().get(tool_name)
         if expected is not None and _reg is not expected:
-            if self._is_write_group(tool_name):
-                self._cleanup_backup_on_failure(local_session_id, local_call_id)
             return ToolResult(False, error="审批期间工具已变更，请重新调用")
         executor = None
         if _reg is not None and _reg.impl is not None:
@@ -1164,9 +1097,7 @@ class ToolExecutor:
 
             attempt = capability_learning.begin(tool_name, args, entry=_reg)
             try:
-                result = executor()
-                # 工具自身失败与「执行后被 UI 关闭降级为失败」要分开：后者文件可能已写入
-                tool_failed = not (result and result.success)
+                result = self._run_with_history(_reg, args, executor, local_session_id, local_call_id)
                 # ========== 工具执行后的有效性检查（防御性）==========
                 # 对于耗时操作（bash、subagent_batch），执行期间 UI 可能被关闭
                 if not self.is_valid():
@@ -1175,17 +1106,6 @@ class ToolExecutor:
                     if result and result.success:
                         result.success = False
                         result.content = (result.content or "") + "\n[警告: UI 在执行过程中已关闭]"
-                # 文件操作成功后备份编辑后的文件（用于差异对比）
-                if self._is_write_group(tool_name):
-                    if result and result.success:
-                        self._record_file_operation_after(
-                            tool_name, args, file_path_before, local_session_id, local_call_id
-                        )
-                    elif tool_failed:
-                        # 工具以 ToolResult(False) 正常失败（未走异常分支）：清理执行前备份；
-                        # UI 关闭导致的成功后降级不清，文件可能已写入，备份留给撤销。
-                        self._cleanup_backup_on_failure(local_session_id, local_call_id)
-
                 # 自动 LSP 诊断：文件编辑成功后，若开启则自动诊断
                 if result and result.success and self._is_write_group(tool_name):
                     result = self._try_auto_lsp_diagnose(tool_name, args, result)
@@ -1204,9 +1124,6 @@ class ToolExecutor:
                 capability_learning.finish(attempt, result)
                 return result
             except Exception as e:
-                # 文件编辑操作失败时清理备份
-                if self._is_write_group(tool_name):
-                    self._cleanup_backup_on_failure(local_session_id, local_call_id)
                 err_result = ToolResult(False, error=f"Execution error: {str(e)}")
                 self._trigger_post_tool_use(tool_name, args, err_result, enabled=trigger_hooks,
                                             current_message_text=current_message_text, hook_messages=hook_messages,
@@ -1214,8 +1131,6 @@ class ToolExecutor:
                 capability_learning.finish(attempt, err_result)
                 return err_result
 
-        if self._is_write_group(tool_name):
-            self._cleanup_backup_on_failure(local_session_id, local_call_id)
         return ToolResult(False, error=f"Unknown tool: {tool_name}")
 
     def _get_required_args(self, tool_name: str) -> list:
@@ -1481,6 +1396,13 @@ class ToolExecutor:
             _t0 = time.monotonic()
             try:
                 if has_ctx:
+                    if (
+                        plugin_name == "system-core" and (reg.metadata or {}).get("versioned_write")
+                        and session_id and ctx["call_id"]
+                    ):
+                        if "file.history" not in pool:
+                            return ToolResult(False, error="文件版本库能力不可用，已停止编辑")
+                        ctx["edit_history"] = pool["file.history"]
                     if plugin_name == "system-core" and events:
                         from .execution_context import get_active_tool_context
 
