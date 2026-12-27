@@ -1250,7 +1250,9 @@ class PluginManager:
             plugins: 合并后的完整插件集合（rescan 传 new_plugins，缓存路径传重建结果）
         """
         from drifox_zero.deps_loader import (
+            canonical_pkg_name,
             find_deps_conflicts,
+            parse_spec_ops,
             remove_deps_from_path,
             resolve_pip_deps,
         )
@@ -1275,15 +1277,28 @@ class PluginManager:
         if len(declarations) < 2:
             return
 
+        def requirement(name: str, package: str) -> str:
+            # 只展示版本约束，避免把依赖来源或完整安装参数带进日志和界面。
+            parts = [
+                (version if op == "==" else op + version)
+                for spec in declarations[name]
+                if canonical_pkg_name(spec) == package
+                for op, version in parse_spec_ops(spec)
+            ]
+            return f"{package} {', '.join(parts)}".rstrip()
+
         losers: Dict[str, List[str]] = {}
         for pkg, a, b in find_deps_conflicts(declarations):
             keep, drop = _pick_deps_winner(plugins, a, b)
-            losers.setdefault(drop, []).append(f"{pkg}（与 {keep} 要求不可调和）")
+            reason = f"本插件需要 {requirement(drop, pkg)}，{keep} 需要 {requirement(keep, pkg)}"
+            reasons = losers.setdefault(drop, [])
+            if reason not in reasons:
+                reasons.append(reason)
         for name, reasons in losers.items():
             p = plugins.get(name)
             if p is None:
                 continue
-            p.deps_conflict_reason = "；".join(reasons)
+            p.deps_conflict_reason = "依赖冲突。" + "。".join(reasons) + "。"
             live = live_map.get(name)
             if live is not None and live is not p:
                 live.deps_conflict_reason = p.deps_conflict_reason

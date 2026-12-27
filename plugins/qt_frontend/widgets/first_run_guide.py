@@ -97,7 +97,9 @@ class FirstRunGuide(ScrollArea):
             rows, "plug", "插件启动模式", "恢复正常模式" if safe_mode.is_safe_mode() else "切换到安全模式"
         )
         mode_hint.setText(
-            "安全模式 · 本次仅加载系统插件。" if safe_mode.is_safe_mode() else "正常模式 · 可重启并临时停用用户插件来排查问题。"
+            "安全模式 · 本次仅加载系统插件。"
+            if safe_mode.is_safe_mode()
+            else "正常模式 · 可重启并临时停用用户插件来排查问题。"
         )
         mode_button.clicked.connect(self._choose_startup_mode)
         layout.addWidget(panel)

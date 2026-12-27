@@ -278,3 +278,84 @@ def test_idle_retry_respects_explicit_stop_until_next_send(monkeypatch, reason):
     assert q.get_nowait() == foreign
     q.task_done()
     assert q.unfinished_tasks == 0
+
+
+def test_rejected_wakeup_cannot_leave_a_false_receipt_after_restart(monkeypatch):
+    from copy import deepcopy
+    from unittest.mock import Mock
+
+    b, session, _ = _mk_backend(False)
+    b.get_current_session = lambda _: session
+    saved = []
+
+    def store_once(current):
+        if saved:
+            return False  # 首次保存后磁盘不可用，即使回滚也无法再写。
+        saved.extend(deepcopy(current.messages))
+        return True
+
+    b._persist_internal_delivery = store_once
+    b.send_to_session = Mock(return_value=None)
+    assert not _route_parent(monkeypatch, b)()
+    assert len(saved) == 1 and saved[0]["_subagent_mail"]["pending"]
+
+    # 只从已保存的数据启动。旧进程没有消费成功，主智能体仍应收到一次。
+    restarted, restored, queue = _mk_backend(False)
+    restored.messages = list(saved)
+    restarted.get_current_session = lambda _: restored
+    restarted.send_to_session = Mock(return_value="started")
+    deliver = _route_parent(monkeypatch, restarted)
+    assert deliver() and deliver()
+    assert restarted.send_to_session.call_count == 1 and queue.empty()
+    assert len(restored.messages) == 1 and not restored.messages[0]["_subagent_mail"].get("pending")
+    assert saved[0]["_subagent_mail"]["pending"]
+
+
+def test_busy_unwritten_placeholder_survives_until_worker_or_idle_handoff(monkeypatch):
+    from unittest.mock import Mock
+
+    b, session, queue = _mk_backend(True)
+    b.get_current_session = lambda _: session
+    b._persist_internal_delivery = lambda _: False
+    b.send_to_session = Mock(return_value="started")
+    deliver = _route_parent(monkeypatch, b)
+    assert deliver() and queue.qsize() == 1
+    assert len(session.messages) == 1 and session.messages[0]["_subagent_mail"]["pending"]
+    assert not b.persist_mail_receipt("s1", "e1")
+    b._internal_delivery_is_busy = lambda _: False
+    b._persist_internal_delivery = Mock(return_value=True)
+    assert not b.persist_mail_receipt("s1", "e1")
+    assert deliver() and queue.empty()
+    assert not b.persist_mail_receipt("s1", "other")
+    assert not b.persist_mail_receipt("other", "e1")
+    assert b.persist_mail_receipt("s1", "e1")
+    assert b.send_to_session.call_count == 1 and len(session.messages) == 1
+
+
+def test_receipt_io_error_after_accept_does_not_hide_delivery_or_send_again(monkeypatch):
+    from unittest.mock import Mock
+
+    b, session, _ = _mk_backend(False)
+    b.get_current_session = lambda _: session
+    b.send_to_session = Mock(return_value="started")
+    b._persist_internal_delivery = Mock(side_effect=[True, OSError("写盘失败"), True])
+    deliver = _route_parent(monkeypatch, b)
+    assert deliver()
+    assert b._service.publish.call_count == 1
+    assert b.persist_mail_receipt("s1", "e1")
+    assert b.send_to_session.call_count == 1 and len(session.messages) == 1
+
+
+def test_only_successful_tool_call_receipt_can_retry_persistence():
+    from unittest.mock import Mock
+
+    b, session, _ = _mk_backend(False)
+    b._persist_internal_delivery = Mock(return_value=True)
+    session.messages = [
+        {"role": "tool", "tool_call_id": "read", "success": True},
+        {"role": "tool", "tool_call_id": "error", "success": False},
+    ]
+    assert not b.persist_mail_receipt("s1", "error")
+    assert not b.persist_mail_receipt("s1", "nonexistent")
+    assert b.persist_mail_receipt("s1", "read")
+    b._persist_internal_delivery.assert_called_once_with(session)

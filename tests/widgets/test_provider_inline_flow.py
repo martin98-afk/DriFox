@@ -136,6 +136,52 @@ def test_custom_provider_is_independent_of_first_template(qtbot, monkeypatch):
     assert data["模型名称"] == "local-chat" and data["API_KEY"] == ""
 
 
+def test_fetch_button_tracks_current_connection(qtbot, monkeypatch):
+    from plugins.qt_frontend.widgets.cards.settings import provider_edit_card
+
+    card, _ = _provider_card(monkeypatch)
+    qtbot.addWidget(card)
+    calls = []
+
+    def fetch(*args):
+        calls.append(args)
+        return ["example-model"]
+
+    monkeypatch.setattr(provider_edit_card, "fetch_provider_models", fetch)
+    card._write_value("pe:field:api_key", "sample")
+    with qtbot.waitSignal(card.fetchSuccess):
+        card._on_fetch_models()
+        assert card._fetch_running
+        card._on_fetch_models()
+    assert len(calls) == 1
+    assert not card._fetch_running
+    events = [event for event in card._section.events if event[0] == "__setActionState"]
+    assert [args[1] for _, args in events] == [True, False]
+    card._set_fetch_running(True)
+    card._write_value("pe:field:api_url", "http://127.0.0.1:8080")
+    assert not card._fetch_running
+
+
+def test_queued_login_cannot_fill_another_provider(qapp, qtbot, monkeypatch):
+    from threading import Thread
+
+    card, _ = _provider_card(monkeypatch)
+    qtbot.addWidget(card)
+    card._login_running = True
+    generation = card._login_generation
+    worker = Thread(target=card._do_login_thread, args=(lambda: {"api_key": "old-key"}, generation))
+    worker.start()
+    worker.join(2)
+    assert not worker.is_alive()
+    # 在主线程接收排队的回调之前，新的授权已开始。
+    card._login_generation += 1
+    card._form["api_key"] = ""
+    qapp.processEvents()
+    assert card._login_running and not card._form["api_key"]
+    card._accept_login(generation, "", "旧请求失败")
+    assert card._login_running
+
+
 def test_provider_model_unified_list_schema_and_actions(qapp, monkeypatch):
     card, _fake = _provider_card(monkeypatch)
     row = _models_row(card)

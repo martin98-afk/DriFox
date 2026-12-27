@@ -103,3 +103,37 @@ def test_input_scrollbar_and_wheel_after_style_refresh(ui_app, qtbot):
     finally:
         editor.clear()
     qtbot.waitUntil(lambda: not bar.isVisible() and bar.maximum() == 0)
+
+@pytest.mark.ui
+def test_compact_input_tips_restore_on_resize(qtbot, ui_capture):
+    from plugins.qt_frontend.widgets.bottom_input_area import PLACEHOLDER_TIPS, SendableTextEdit
+
+    editor = SendableTextEdit()
+    qtbot.addWidget(editor)
+    editor.resize(680, 44)
+    editor.show()
+    qtbot.waitUntil(lambda: not editor._initializing)
+    full = editor.placeholderText()
+    editor.resize(180, editor.height())
+
+    def fits():
+        width = editor.viewport().width() - 2 * editor.document().documentMargin()
+        return editor.fontMetrics().horizontalAdvance(editor.placeholderText()) <= width
+
+    assert editor.placeholderText() != full
+    assert fits()
+    ui_capture(editor, "compact-input")
+    editor.resize(680, editor.height())
+    assert editor.placeholderText() == full
+    editor.resize(180, editor.height())
+    for tip in PLACEHOLDER_TIPS:
+        editor._input_tip = tip
+        editor._fit_input_tip()
+        assert fits()
+    recipient = "正在整理会议记录的项目助手"
+    editor.set_team_recipient(recipient)
+    assert editor.placeholderText().startswith("发给")
+    assert fits()
+    editor.resize(680, editor.height())
+    assert recipient in editor.placeholderText()
+    assert editor.document().isEmpty()

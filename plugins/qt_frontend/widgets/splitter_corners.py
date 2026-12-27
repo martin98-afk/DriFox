@@ -25,7 +25,7 @@ from typing import Dict, List, Optional, Tuple
 
 from PyQt5.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QCursor
-from PyQt5.QtWidgets import QApplication, QScrollBar, QSplitter, QSplitterHandle, QWidget
+from PyQt5.QtWidgets import QApplication, QScrollBar, QSplitter, QSplitterHandle, QStyle, QStyleOptionSlider, QWidget
 
 # 点亮判定的样式表属性名（样式表作者用 QSplitterHandle[splitterHot="true"]）
 PROP_HOT = "splitterHot"
@@ -76,6 +76,24 @@ def _has_splitter_ancestor(widget: QWidget, depth: int = 8) -> bool:
         if current is None:
             return False
     return False
+
+
+def _on_scrollbar_thumb(bar: QScrollBar, pos: QPoint) -> bool:
+    """按当前样式和滚动位置判断滑块，含 Qt 自己创建的滚动条。"""
+    if not bar.isEnabled() or bar.maximum() <= bar.minimum():
+        return False
+    # QScrollArea 的原生滚动条不允许从 Python 调用受保护的 initStyleOption。
+    option = QStyleOptionSlider()
+    option.initFrom(bar)
+    option.orientation = bar.orientation()
+    option.minimum, option.maximum = bar.minimum(), bar.maximum()
+    option.pageStep, option.singleStep = bar.pageStep(), bar.singleStep()
+    option.sliderPosition, option.sliderValue = bar.sliderPosition(), bar.value()
+    option.upsideDown = bar.invertedAppearance()
+    if bar.orientation() == Qt.Horizontal:
+        option.state |= QStyle.State_Horizontal
+    thumb = bar.style().subControlRect(QStyle.CC_ScrollBar, option, QStyle.SC_ScrollBarSlider, bar)
+    return thumb.contains(pos)
 
 
 class SplitterCornerController(QObject):
@@ -152,10 +170,10 @@ class SplitterCornerController(QObject):
             return False
 
         if isinstance(obj, QScrollBar) and et in (QEvent.MouseMove, QEvent.MouseButtonPress):
-            # 滚动条与分栏角点重叠时（左侧栏贴边滚动条正贴着主分隔条）：
-            # 命中角点的按下优先启动角点拖拽——否则在滚动条上按下永远
-            # 拖不宽侧栏；滚动条其余区域与未命中角点时照常滚动。
-            # MouseMove 只同步对角光标，不拦截事件。
+            # 滑块归滚动条，空轨道和分栏交点重叠的部分仍可双向调宽。
+            if obj.isSliderDown() or _on_scrollbar_thumb(obj, event.pos()):
+                self._restore_cursor()
+                return False
             if et == QEvent.MouseButtonPress:
                 if event.button() == Qt.LeftButton and self._begin_drag(obj, event.globalPos()):
                     return True

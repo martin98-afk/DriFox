@@ -789,12 +789,14 @@ class SubAgentManager:
         waiting = set()
 
         def received(messages):
-            result = set()
+            # 投递号映射到实际的保存凭据。通过查询工具收到完整结果时，只有工具调用号。
+            result = {}
             for raw in messages or []:
                 if not isinstance(raw, dict):
                     continue
                 if finals and raw.get("role") == "tool":
-                    result.update(_queried_finals(raw, finals))
+                    for event_id in _queried_finals(raw, finals):
+                        result.setdefault(event_id, raw["tool_call_id"])
                     continue
                 m = raw
                 if (
@@ -808,12 +810,13 @@ class SubAgentManager:
                     if isinstance(mail, dict) and mail.get("pending"):
                         waiting.add(m["_delivery_id"])
                     else:
-                        result.add(m["_delivery_id"])
+                        result[m["_delivery_id"]] = m["_delivery_id"]
             return result
 
         saved_messages = (self._session_storage().get(sid) or {}).get("messages") or []
         saved = received(saved_messages)
-        live = received(current.messages) if current is not None else set()
+        live = received(current.messages) if current is not None else {}
+        persist = getattr(self._parent_session, "persist_mail_receipt", None)
         deferred_mail = getattr(self._parent_session, "deferred_mail", None)
         deferred = deferred_mail(sid) if callable(deferred_mail) else set()
         # 会话最后一次活动时间：事件早于它说明用户在该任务结束后又继续说过话，
@@ -835,6 +838,11 @@ class SubAgentManager:
                     store.acknowledge(key)
                 else:
                     store.hold_live(key)
+                    # 繁忙时由工作线程保存。空闲时若仍只有内存记录，补存一次整个会话，
+                    # 后续心跳以实际读回的投递号确认。查询工具读到的最终结果不重复发送。
+                    if callable(persist) and not self._engine_busy(sid):
+                        persist(sid, live[key])
+                        persist = None
                 continue
             if key in deferred:
                 # 用户停止或策略限额留下的信仍有效，等下次真实请求读取，避免反复抢租约。

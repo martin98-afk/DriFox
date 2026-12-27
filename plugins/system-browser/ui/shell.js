@@ -197,7 +197,25 @@ function renderRecords(kind){
   const label=kind==="downloads"?"下载记录":"历史记录";
   filter.placeholder="筛选"+label;
   filter.setAttribute("aria-label",filter.placeholder);
+  const controls=line(filter,tiny("刷新","reload",()=>open(kind)));
+  if(kind==="downloads")controls.append(tiny("打开下载目录","folder",()=>send("folder")));
+  controls.classList.add("record-controls");
+  panel.append(controls,list);
+  let actionButton, filtering;
   const draw=()=>{
+    // 筛选时只提供恢复完整列表的动作，同时撤销之前的清空确认。
+    if(filtering!==Boolean(filter.value)){
+      filtering=Boolean(filter.value);
+      if(actionButton)actionButton.remove();
+      if(filtering){
+        actionButton=button("清除筛选",null,()=>{ filter.value=""; draw(); filter.focus(); });
+      }else{
+        actionButton=confirmButton("清空全部",()=>send("clear",kind));
+        actionButton.disabled=!records[kind].length;
+        actionButton.title="清空全部"+label;
+      }
+      controls.append(actionButton);
+    }
     list.replaceChildren();
     for(const row of records[kind]){
       if(![row.title,row.url,row.path].join(" ").toLowerCase().includes(filter.value.toLowerCase()))continue;
@@ -208,14 +226,6 @@ function renderRecords(kind){
     if(!list.children.length)list.append(el("p","",errors[kind]|| (filter.value?"没有匹配项":"暂无"+label)));
   };
   filter.oninput=draw;
-  const controls=line(filter,tiny("刷新","reload",()=>open(kind)));
-  if(kind==="downloads")controls.append(tiny("打开下载目录","folder",()=>send("folder")));
-  controls.classList.add("record-controls");
-  const clear=confirmButton("清空全部",()=>send("clear",kind));
-  clear.disabled=!records[kind].length;
-  clear.title="清空全部"+label+"，包括筛选外的记录";
-  controls.append(clear);
-  panel.append(controls,list);
   draw();
   if(focus){
     filter.focus();

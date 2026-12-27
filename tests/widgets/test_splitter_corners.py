@@ -199,3 +199,35 @@ def test_scrollbar_thumb_wins_at_splitter_corner(qtbot):
         assert sizes == (outer.sizes(), vertical.sizes())
     finally:
         controller.stop()
+
+
+def test_scrollbar_track_at_corner_still_resizes_both_panes(qtbot):
+    from PyQt5.QtWidgets import QScrollArea
+
+    window, outer, vertical = _build_window()
+    qtbot.addWidget(window)
+    controller = SplitterCornerController()
+    try:
+        corner = QPoint(
+            outer.handle(1).mapToGlobal(QPoint(2, 0)).x(),
+            vertical.handle(1).mapToGlobal(QPoint(0, vertical.handle(1).height() // 2)).y(),
+        )
+        area = QScrollArea(window)
+        area.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
+        area.resize(180, 180)
+        area.show()
+        bar = area.verticalScrollBar()
+        bar.setRange(0, 1000)
+        bar.setPageStep(50)
+        center = bar.rect().center()
+        area.move(area.pos() + (corner - bar.mapToGlobal(center)))
+        QTest.mousePress(bar, Qt.LeftButton, pos=center)
+        assert controller._drag is not None and not bar.isSliderDown()
+        QTest.mouseRelease(bar, Qt.LeftButton, pos=center)
+        assert controller._drag is None
+        bar.setValue(500)
+        QTest.mousePress(bar, Qt.LeftButton, pos=center)
+        assert controller._drag is None and bar.isSliderDown()
+        QTest.mouseRelease(bar, Qt.LeftButton, pos=center)
+    finally:
+        controller.stop()

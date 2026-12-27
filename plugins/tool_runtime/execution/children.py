@@ -41,6 +41,7 @@ def child_session(scope_id):
         get_session_workdir=backend.get_session_workdir,
         busy=backend._internal_delivery_is_busy,
         mark_mail_answered=backend.mark_mail_answered,
+        persist_mail_receipt=backend.persist_mail_receipt,
         deferred_mail=backend.deferred_mail,
         owns=backend.owns_session,
         config=config,

@@ -34,6 +34,9 @@ ReleaseHook = Callable[[str], None]  # (session_id) → 释放该会话的重对
 EventSink = Callable[[str, dict], None]  # (session_id, event)
 
 
+Delivery = tuple[list[EventSink], dict, turns.Version | None]
+
+
 @dataclass
 class PendingRequest:
     """一条待派发/在跑的用户请求。"""
@@ -92,12 +95,12 @@ class ConversationService:
         self._queues: dict[str, deque[PendingRequest]] = {}
         self._running: dict[str, PendingRequest] = {}
         self._release_hooks: list[ReleaseHook] = []
-        self._deferred_hooks: list[tuple[ReleaseHook, str]] = []
+        self._deferred_hooks: list[tuple[ReleaseHook, str, turns.Version | None]] = []
         # 等待用户交互的挂起载荷（permission_requested / question_requested）
         self._pending: dict[str, dict] = {}
         # 提问生命周期监听者（跨会话：asked / closed）与待锁外投递队列
         self._question_listeners: list = []
-        self._interaction_notes: list[tuple[str, str, dict]] = []
+        self._interaction_notes: list[tuple[str, str, dict, turns.Version | None]] = []
 
     # ───────────── 活动表（活动会话条 / 历史页角标读这里）─────────────
     def list_active(self) -> list[ActivityRow]:
@@ -135,7 +138,7 @@ class ConversationService:
     def forget_session(self, session_id: str) -> None:
         """会话被删除/归档：移出活动表、清队列与 seq、停 run 并释放运行时。"""
         dispatches: list[tuple[str, PendingRequest]] = []
-        deliveries: list[tuple[list[EventSink], dict]] = []
+        deliveries: list[Delivery] = []
         with self._lock:
             run = self._running.pop(session_id, None)
             self.activity_table.remove(session_id)
@@ -143,16 +146,14 @@ class ConversationService:
             self._seq.pop(session_id, None)
             pending = self._pending.pop(session_id, None)
             if isinstance(pending, dict) and pending.get("type") == ev.QUESTION_REQUESTED:
-                self._interaction_notes.append(
-                    (
-                        session_id,
-                        "closed",
-                        {
-                            "session_id": session_id,
-                            "call_id": str(pending.get("call_id") or ""),
-                            "reason": "forgotten",
-                        },
-                    )
+                self._note_locked(
+                    session_id,
+                    "closed",
+                    {
+                        "session_id": session_id,
+                        "call_id": str(pending.get("call_id") or ""),
+                        "reason": "forgotten",
+                    },
                 )
             rt = self._runtimes.get(session_id)
             runner = rt.runner if rt is not None else None
@@ -165,7 +166,7 @@ class ConversationService:
             dispatches, deliveries = self._pump_locked()
         if run is not None:
             try:
-                self._stop_run(session_id, run.request_id, runner)
+                turns.run_as(rt.version if rt else None, self._stop_run, session_id, run.request_id, runner)
             finally:
                 turns.release(self, (session_id, run.request_id))
         with self._lock:
@@ -296,7 +297,7 @@ class ConversationService:
             runner = rt.runner if rt is not None else None
         self._notify_dropped(dropped)
         if req is not None:
-            self._stop_run(session_id, req.request_id, runner)
+            turns.run_as(rt.version if rt else None, self._stop_run, session_id, req.request_id, runner)
             self.publish(session_id, ev.RUN_STOPPED, {"request_id": req.request_id})
         return req is not None or bool(dropped)
 
@@ -318,7 +319,7 @@ class ConversationService:
         if queued:
             self._notify_dropped([request])
         else:
-            self._stop_run(session_id, request_id, runner)
+            turns.run_as(rt.version if rt else None, self._stop_run, session_id, request_id, runner)
             self.publish(session_id, ev.RUN_STOPPED, {"request_id": request_id})
         return True
 
@@ -397,7 +398,7 @@ class ConversationService:
         ``run_finished`` / ``run_stopped`` 会结束该会话的 run 槽并触发下一轮调度。
         """
         payload = dict(payload or {})
-        deliveries: list[tuple[list[EventSink], dict]] = []
+        deliveries: list[Delivery] = []
         dispatches: list[tuple[str, PendingRequest]] = []
         with self._lock:
             is_dropped = bool(payload.get("dropped"))
@@ -418,7 +419,8 @@ class ConversationService:
                         "stale": True,
                     }
             event, sinks = self._emit_locked(session_id, event_type, payload)
-            deliveries.append((sinks, event))
+            runtime = self._runtimes.get(session_id)
+            deliveries.append((sinks, event, runtime.version if runtime else None))
             if event_type in (ev.RUN_FINISHED, ev.RUN_STOPPED) and not is_dropped:
                 self._finish_run_locked(session_id)
                 dispatches, more = self._pump_locked()
@@ -429,7 +431,9 @@ class ConversationService:
                 from ...dependencies import base_events, event_bus
 
                 ok = bool(payload.get("ok", event_type == ev.RUN_FINISHED))
-                event_bus().publish(
+                turns.run_as(
+                    runtime.version if runtime else None,
+                    event_bus().publish,
                     base_events.EV_TURN_ENDED,
                     session_id=session_id,
                     turn_id=str(payload.get("request_id") or event.get("request_id") or ""),
@@ -516,8 +520,12 @@ class ConversationService:
         del self._runtimes[session_id]
         getattr(self, "_context_activities", {}).pop(session_id, None)
         for hook in self._release_hooks:
-            self._deferred_hooks.append((hook, session_id))
+            self._deferred_hooks.append((hook, session_id, rt.version))
         return True
+
+    def _note_locked(self, session_id, event, data):
+        rt = self._runtimes.get(session_id)
+        self._interaction_notes.append((session_id, event, data, rt.version if rt else None))
 
     def _emit_locked(self, session_id: str, event_type: str, payload: dict) -> tuple[dict, list[EventSink]]:
         seq = self._seq.get(session_id, 0) + 1
@@ -534,21 +542,19 @@ class ConversationService:
                 and previous.get("type") == ev.QUESTION_REQUESTED
                 and str(previous.get("call_id") or "") != str(payload.get("call_id") or "")
             ):
-                self._interaction_notes.append(
-                    (
-                        session_id,
-                        "closed",
-                        {
-                            "session_id": session_id,
-                            "call_id": str(previous.get("call_id") or ""),
-                            "reason": "replaced",
-                        },
-                    )
+                self._note_locked(
+                    session_id,
+                    "closed",
+                    {
+                        "session_id": session_id,
+                        "call_id": str(previous.get("call_id") or ""),
+                        "reason": "replaced",
+                    },
                 )
             # since 用单调时钟：会话级提问超时以「提问发生时刻」为起点（非切回前台时刻）
             self._pending[session_id] = {**payload, "type": event_type, "since": self._clock()}
             if event_type == ev.QUESTION_REQUESTED:
-                self._interaction_notes.append((session_id, "asked", dict(self._pending[session_id])))
+                self._note_locked(session_id, "asked", dict(self._pending[session_id]))
         elif not payload.get("dropped") and event_type in (
             ev.PERMISSION_DECIDED,
             ev.QUESTION_ANSWERED,
@@ -566,16 +572,14 @@ class ConversationService:
                     ev.RUN_STOPPED: "stopped",
                     ev.ERROR: "error",
                 }.get(event_type, "closed")
-                self._interaction_notes.append(
-                    (
-                        session_id,
-                        "closed",
-                        {
-                            "session_id": session_id,
-                            "call_id": str(removed.get("call_id") or ""),
-                            "reason": reason,
-                        },
-                    )
+                self._note_locked(
+                    session_id,
+                    "closed",
+                    {
+                        "session_id": session_id,
+                        "call_id": str(removed.get("call_id") or ""),
+                        "reason": reason,
+                    },
                 )
         self.activity_table.apply_event(session_id, event_type, payload, seq=seq, ts=event["ts"])
         rt = self._runtimes.get(session_id)
@@ -592,10 +596,10 @@ class ConversationService:
         sinks = [s.sink for s in rt.subscriptions] if rt is not None else []
         return event, sinks
 
-    def _pump_locked(self) -> tuple[list[tuple[str, PendingRequest]], list[tuple[list[EventSink], dict]]]:
+    def _pump_locked(self) -> tuple[list[tuple[str, PendingRequest]], list[Delivery]]:
         """在并行上限内按入队顺序派发；返回 (待派发, 待投递)。"""
         dispatches: list[tuple[str, PendingRequest]] = []
-        deliveries: list[tuple[list[EventSink], dict]] = []
+        deliveries: list[Delivery] = []
         limit = max(1, int(self.policy.max_parallel_runs))
         while len(self._running) < limit:
             # 空队列及时删除。旧会话再次排队时按本次请求时间排序。
@@ -616,6 +620,8 @@ class ConversationService:
             rt.run_active = True
             rt.current_request_id = req.request_id
             rt.refresh_idle(now)
+            if rt.version is None:
+                rt.version = turns.begin_dispatch()
             turns.pin(self, (sid, req.request_id))
             self._running[sid] = req
             payload = {"request_id": req.request_id, "title": req.title, "project": req.project}
@@ -624,7 +630,7 @@ class ConversationService:
                 payload["delivery_id"] = str(req.extra["_delivery_id"])
                 payload["source"] = str(req.extra.get("_hook_event") or "SessionSend")
             event, sinks = self._emit_locked(sid, ev.RUN_STARTED, payload)
-            deliveries.append((sinks, event))
+            deliveries.append((sinks, event, rt.version))
             dispatches.append((sid, req))
         return dispatches, deliveries
 
@@ -645,14 +651,14 @@ class ConversationService:
             self._interaction_notes = []
             listeners = list(self._question_listeners)
         if notes and listeners:
-            for session_id, event, data in notes:
+            for session_id, event, data, version in notes:
                 for listener in listeners:
                     try:
-                        listener(session_id, event, dict(data))
+                        turns.run_as(version, listener, session_id, event, dict(data))
                     except Exception:  # noqa: BLE001 - 提问监听者异常不得打断服务主流程
                         logger.exception("[ConversationService] 提问监听者调用失败")
-        for hook, session_id in hooks:
-            self._call_hook(hook, session_id)
+        for hook, session_id, version in hooks:
+            turns.run_as(version, self._call_hook, hook, session_id)
 
     @staticmethod
     def _call_hook(fn: Callable[..., Any], *args: Any) -> None:
@@ -662,11 +668,11 @@ class ConversationService:
             logger.exception("[ConversationService] 钩子调用失败")
 
     @staticmethod
-    def _deliver_all(deliveries: list[tuple[list[EventSink], dict]]) -> None:
-        for sinks, event in deliveries:
+    def _deliver_all(deliveries: list[Delivery]) -> None:
+        for sinks, event, version in deliveries:
             for sink in sinks:
                 try:
-                    sink(event["session_id"], event)
+                    turns.run_as(version, sink, event["session_id"], event)
                 except Exception:  # noqa: BLE001 - 订阅者异常隔离
                     logger.exception("[ConversationService] 订阅者回调失败")
 

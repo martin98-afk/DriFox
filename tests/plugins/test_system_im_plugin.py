@@ -275,3 +275,19 @@ def test_settings_card_refresh_reflects_service_status(monkeypatch, qtbot):
         assert not card._timer.isActive()
     finally:
         reg.unregister_source("test:im")
+
+def test_empty_gateway_distinguishes_enabled_from_connected(monkeypatch, qtbot):
+    card_mod = _load_card_module()
+    status = {"running": True, "session_count": 0, "platforms": {}}
+    monkeypatch.setattr(card_mod, "_resolve_service", lambda: _FakeService(status))
+    monkeypatch.setattr(card_mod, "caps_for", lambda *args, **kwargs: lambda: [])
+    card = card_mod.ImGatewaySettingsCard()
+    qtbot.addWidget(card)
+    card.show()
+    assert card._service_switch.isChecked()
+    assert card._service_state.text() == "已开启，等待接入平台"
+    assert card._empty_label.isVisible() and "安装并启用" in card._empty_label.text()
+    status["running"] = False
+    card._refresh()
+    assert card._service_state.text() == "已停止"
+    assert not card._service_switch.isChecked()

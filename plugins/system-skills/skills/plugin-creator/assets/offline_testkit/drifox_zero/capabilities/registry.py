@@ -33,6 +33,7 @@ _CACHE_MAX = 512
 class _TrialState(local):
     def __init__(self) -> None:
         self.scopes: dict[tuple[str, str], PluginScope] = {}
+        self.manager: Any = _UNSET
 
 
 class _Entry:
@@ -637,7 +638,7 @@ class CapabilityRegistry:
         declared 传 _UNSET（缺省）时按插件 manifest 解析；
         显式传 None 仅放行当前入口的宿主能力。传集合时按集合裁剪。
         """
-        with self._lock:
+        with self._declaration_lock() if plugin and declared is _UNSET else self._lock:
             decl = self.resolve_declared(plugin) if declared is _UNSET else declared
             if surface == "runtime" and plugin in self._runtime_policies and decl is not None:
                 # 撤权同样作用于随后重新建立的连接，旧启动清单不能重新授予权限。
@@ -646,7 +647,7 @@ class CapabilityRegistry:
 
     def cross_surface_pool(self, plugin: str, origin: str, surface: str, host: Any) -> CapabilityPool:
         """SDK 跨入口取值时使用目标 provider，权限和清理仍绑定发起方（含试载）。"""
-        with self._lock:
+        with self._declaration_lock() if plugin else self._lock:
             scope = self.scope_for(plugin, origin)
             return self._build_pool_locked(surface, host, plugin, self.resolve_declared(plugin), False, scope)
 
@@ -654,7 +655,7 @@ class CapabilityRegistry:
         self, scope: PluginScope, plugin: str, surface: str, host: Any, *, declared=_UNSET
     ) -> CapabilityPool:
         """运行时组件沿用清单和 provider，资源与该入口同寿，不能拿到 其他入口的常驻池。"""
-        with self._lock:
+        with self._declaration_lock() if plugin and declared is _UNSET else self._lock:
             self._ensure_open()
             if scope.closed or not plugin or plugin != scope.plugin:
                 raise PermissionError("运行时组件已卸载或来源不符")
@@ -748,6 +749,34 @@ class CapabilityRegistry:
 
     # ── 声明解析 ──
 
+    @contextmanager
+    def _declaration_lock(self):
+        """先取得管理器，再持锁读清单和发布池。管理器的首次装配也需要注册表锁。"""
+        if self._loading.manager is not _UNSET:
+            with self._lock:
+                yield
+            return
+        from drifox_zero.manager import get_manager
+
+        while True:
+            generation = self._bootstrap_token
+            version = self._surface_versions.get("runtime")
+            try:
+                manager = get_manager()
+            except Exception as error:
+                logger.warning(f"[CapabilityAudit] 查询插件管理器失败: {error}")
+                manager = None
+            with self._lock:
+                # 引导、重载或清空可能更换了管理器，不能用前一代的授权构造新池。
+                if generation is not self._bootstrap_token or version != self._surface_versions.get("runtime"):
+                    continue
+                self._loading.manager = manager
+                try:
+                    yield
+                finally:
+                    self._loading.manager = _UNSET
+                return
+
     def resolve_declared(self, plugin: str, *, runtime: bool = False) -> Optional[FrozenSet[str]]:
         """读插件 manifest 的 capabilities 声明。
 
@@ -759,13 +788,18 @@ class CapabilityRegistry:
         """
         if not plugin:
             return None
-        info = None
-        query_failed = False
-        try:
-            from drifox_zero.manager import get_manager
+        if self._loading.manager is _UNSET:
+            with self._declaration_lock():
+                return self._declared_locked(plugin, runtime)
+        return self._declared_locked(plugin, runtime)
 
-            pm = get_manager()
-            info = pm.get_plugin(plugin)
+    def _declared_locked(self, plugin: str, runtime: bool) -> Optional[FrozenSet[str]]:
+        pm = self._loading.manager
+        info = None
+        query_failed = pm is None
+        try:
+            if pm is not None:
+                info = pm.get_plugin(plugin)
             # 已建立索引时，已卸载插件不得以“旧版无清单”的身份重新申请权限。
             if info is None and getattr(pm, "is_initialized", lambda: False)() is True:
                 self._declared_cache.pop(plugin, None)
@@ -842,7 +876,7 @@ class CapabilityRegistry:
         from drifox_zero.capabilities.injection import refresh_services
         from drifox_zero.capabilities.services import detach_inactive
 
-        with self._lock:
+        with self._declaration_lock():
             scopes = self._scopes_for(plugin or None)
             policies = {}
             effects = []

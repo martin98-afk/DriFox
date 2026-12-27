@@ -59,6 +59,8 @@ class TestDepsConflictGate:
             assert a.load_blocked is False
             assert "httpx" in b.deps_conflict_reason
             assert "aaa" in b.deps_conflict_reason
+            assert "httpx <0.24" in b.deps_conflict_reason
+            assert "httpx >=0.28" in b.deps_conflict_reason
             assert b.load_blocked is True
             # 让出方 deps 路径已摘除，不再污染 sys.path
             assert not any(str(b.path) in p for p in sys.path)

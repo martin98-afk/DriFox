@@ -225,6 +225,24 @@ def test_restore_draft_does_not_activate():
     assert card._active is False, "set_content 回填草稿不应自动激活"
 
 
+def test_hide_after_option_references_released():
+    """关闭窗口时，隐藏回调可能晚于选项的 Python 引用释放。"""
+    from PyQt5.QtGui import QHideEvent
+
+    _setup()
+    w = _make(False)
+    try:
+        for option in (w._option_widgets[0], w._custom_input_widget):
+            icon = option._icon
+            del option._icon
+            try:
+                option.hideEvent(QHideEvent())
+            finally:
+                option._icon = icon
+    finally:
+        w.close()
+
+
 if __name__ == "__main__":
     for name, fn in [
         ("1: 多选取消自定义", test_multiple_custom_input_can_be_deselected),

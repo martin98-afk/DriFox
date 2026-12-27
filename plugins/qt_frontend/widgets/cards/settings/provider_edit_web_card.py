@@ -121,6 +121,7 @@ class ProviderEditWebCard(QWidget):
     _fetchDone = pyqtSignal(int, list, list, str)
     fetchSuccess = pyqtSignal(list)
     fetchFailed = pyqtSignal(str)
+    _loginDone = pyqtSignal(int, str, str)
     loginSuccess = pyqtSignal(str, str)  # api_key, info
     loginFailed = pyqtSignal(str)
 
@@ -145,6 +146,7 @@ class ProviderEditWebCard(QWidget):
         self._filtered_out_models = []
         self._fetch_meta = {}
         self._fetch_generation = 0
+        self._fetch_running = False
         self._login_generation = 0
         self._login_running = False
         self._login_cancel = None
@@ -169,6 +171,7 @@ class ProviderEditWebCard(QWidget):
         self._fetchDone.connect(self._accept_fetch)
         self.fetchSuccess.connect(self._on_fetch_success)
         self.fetchFailed.connect(self._on_fetch_failed)
+        self._loginDone.connect(self._accept_login)
         self.loginSuccess.connect(self._on_login_success)
         self.loginFailed.connect(self._on_login_failed)
 
@@ -502,6 +505,7 @@ class ProviderEditWebCard(QWidget):
                 return
             if field in ("api_key", "api_url", "capability") and self._form.get(field) != value:
                 self._fetch_generation += 1
+                self._set_fetch_running(False)
                 self._fetch_meta = {}
             self._form[field] = value
             return
@@ -528,6 +532,7 @@ class ProviderEditWebCard(QWidget):
             self._abort_login()
         self._form["api_key"] = ""
         self._fetch_generation += 1
+        self._set_fetch_running(False)
         self._fetch_meta = {}
         self._form["api_url"] = template.get("API_URL", "")
         self._form["config_name"] = name
@@ -661,10 +666,17 @@ class ProviderEditWebCard(QWidget):
             return "bearer" if str(self._form["api_key"] or "").strip() else "none"
         return get_auth_type(self._provider_type, self.provider_info.get("认证方式", ""))
 
+    def _set_fetch_running(self, busy: bool) -> None:
+        if self._fetch_running != busy:
+            self._fetch_running = busy
+            self._section.call_js("__setActionState", "pe:fetch", busy, "正在获取…" if busy else "获取模型列表")
+
     def _on_fetch_models(self) -> None:
         from ....qt.info_bar import InfoBar, InfoBarPosition
         from ...tab_manager_window import TabManagerWindow
 
+        if self._disposed or self._fetch_running:
+            return
         parent = TabManagerWindow.get_instance() or self.window()
         api_url = str(self._form["api_url"] or "").strip()
         api_key = str(self._form["api_key"] or "").strip()
@@ -675,10 +687,7 @@ class ProviderEditWebCard(QWidget):
         p = provider_registry.ProviderRegistry.get_instance().get(provider_name)
         hook = p.capabilities.get("models_hook") if p else None
         if hook is not None:
-            InfoBar.info(
-                "获取中", "正在获取模型列表...", parent=parent, duration=3000,
-                position=InfoBarPosition.BOTTOM,
-            )
+            self._set_fetch_running(True)
             hook_config = {
                 "API_URL": api_url,
                 "API_KEY": api_key,
@@ -698,10 +707,7 @@ class ProviderEditWebCard(QWidget):
             )
             return
 
-        InfoBar.info(
-            "获取中", "正在获取模型列表...", parent=parent, duration=3000,
-            position=InfoBarPosition.BOTTOM,
-        )
+        self._set_fetch_running(True)
         fetch_capability = str(self._form["capability"] or "chat")
 
         def do_fetch():
@@ -712,27 +718,23 @@ class ProviderEditWebCard(QWidget):
         threading.Thread(target=self._do_fetch_thread, args=(generation, do_fetch), daemon=True).start()
 
     def _do_fetch_thread(self, generation: int, fetch_func, *args) -> None:
-        import time
-
-        time.sleep(0.1)
         try:
             result = fetch_func(*args)
+            if isinstance(result, tuple):
+                models, removed = list(result[0]), list(result[1]) if len(result) > 1 else []
+            else:
+                models, removed = list(result), []
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[ProviderEditWeb] 获取模型列表失败: {e}")
             self._emit_if_alive("_fetchDone", generation, [], [], str(e))
             return
-        if self._disposed:
-            return
-        if isinstance(result, tuple):
-            models, removed = (list(result[0]), list(result[1]) if len(result) > 1 else [])
-        else:
-            models, removed = list(result), []
         self._emit_if_alive("_fetchDone", generation, models, removed, "")
 
     def _accept_fetch(self, generation: int, models: list, removed: list, error: str) -> None:
         # 回到界面线程后再核对，切换供应商或修改连接时丢弃上一请求的结果。
         if self._disposed or generation != self._fetch_generation:
             return
+        self._set_fetch_running(False)
         self._filtered_out_models = removed
         if models:
             self.fetchSuccess.emit(models)
@@ -866,17 +868,24 @@ class ProviderEditWebCard(QWidget):
                 result = hook()
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[ProviderEditWeb] 登录钩子失败: {e}")
-            if gen == self._login_generation:
-                self._emit_if_alive("loginFailed", str(e))
+            self._emit_if_alive("_loginDone", gen, "", str(e))
             return
         if gen != self._login_generation:
             return
         if not result or not result.get("api_key"):
-            logger.warning(f"[ProviderEditWeb] 登录结果为空: {result!r}")
-            self._emit_if_alive("loginFailed", "登录结果为空")
+            logger.warning("[ProviderEditWeb] 登录结果为空")
+            self._emit_if_alive("_loginDone", gen, "", "登录结果为空")
             return
-        logger.info("[ProviderEditWeb] 登录成功，回填 API Key")
-        self._emit_if_alive("loginSuccess", result["api_key"], result.get("info", ""))
+        self._emit_if_alive("_loginDone", gen, result["api_key"], result.get("info") or "")
+
+    def _accept_login(self, generation: int, api_key: str, info: str) -> None:
+        # 旧授权可能已排入 Qt 事件队列，此时用户已切换模板并发起新授权。
+        if self._disposed or not self._login_running or generation != self._login_generation:
+            return
+        if api_key:
+            self.loginSuccess.emit(api_key, info)
+        else:
+            self.loginFailed.emit(info)
 
     def _on_login_success(self, api_key: str, info: str) -> None:
         if self._disposed or not self._login_running:

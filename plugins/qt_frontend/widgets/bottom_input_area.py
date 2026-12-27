@@ -196,14 +196,16 @@ def _mention_basename(path: str) -> str:
 
 
 # ======== 输入框 placeholder 定时轮播 tips ========
-# 轮播能直接在输入框完成的操作。
-PLACEHOLDER_TIPS = [
-    "点回形针添加附件，也可以直接拖入文件",
-    "按 Enter 发送，Shift+Enter 换行",
-    "输入框为空时，按 ↑ 找回上次输入",
-    "输入 @ 引用项目文件或历史会话",
-    "在开头输入 / 查看可用命令",
-]
+# 空输入框只有一行高。窄窗口或大字号下用完整短句，避免提示的下半行被裁掉。
+_DEFAULT_INPUT_TIP = "输入消息，按 @ 引用项目文件"
+_COMPACT_TIPS = {
+    "点回形针添加附件，也可以直接拖入文件": "拖入文件添加附件",
+    "按 Enter 发送，Shift+Enter 换行": "Shift+Enter 换行",
+    "输入框为空时，按 ↑ 找回上次输入": "按 ↑ 找回上次输入",
+    "输入 @ 引用项目文件或历史会话": "@ 引用文件或会话",
+    "在开头输入 / 查看可用命令": "输入 / 查看命令",
+}
+PLACEHOLDER_TIPS = list(_COMPACT_TIPS)
 
 # 轮播间隔（毫秒）
 _PLACEHOLDER_ROTATE_INTERVAL_MS = 15000
@@ -322,7 +324,8 @@ class SendableTextEdit(TextEdit):
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         install_fast_wheel(self, step_ratio=1.0, native_scrollbar=False)
         self._team_recipient = ""
-        self.setPlaceholderText("输入消息，按 @ 引用项目文件")
+        self._input_tip = _DEFAULT_INPUT_TIP
+        self._fit_input_tip()
         self.setAcceptRichText(False)
         self.setLineWrapMode(TextEdit.WidgetWidth)
         self.setAcceptDrops(True)
@@ -437,16 +440,32 @@ class SendableTextEdit(TextEdit):
         self._team_recipient = name
         if name:
             self._placeholder_tip_timer.stop()
-            self.setPlaceholderText(f"发给 {name} 的消息…")
+            self._fit_input_tip()
         else:
-            self.setPlaceholderText(random.choice(PLACEHOLDER_TIPS))
+            self._input_tip = random.choice(PLACEHOLDER_TIPS)
+            self._fit_input_tip()
             if self.isVisible() and not self.hasFocus():
                 self._placeholder_tip_timer.start()
 
     def _rotate_placeholder_tip(self):
         """定时随机切换 placeholder tips (QTimer 15s 触发 random.choice)"""
         if not self.hasFocus() and not self._team_recipient and self.document().isEmpty():
-            self.setPlaceholderText(random.choice(PLACEHOLDER_TIPS))
+            self._input_tip = random.choice(PLACEHOLDER_TIPS)
+            self._fit_input_tip()
+
+    def _fit_input_tip(self) -> None:
+        metrics = self.fontMetrics()
+        available = max(0, self.viewport().width() - int(2 * self.document().documentMargin()) - 2)
+        if self._team_recipient:
+            text = metrics.elidedText(f"发给 {self._team_recipient} 的消息…", Qt.ElideMiddle, available)
+        else:
+            text = self._input_tip
+            if metrics.horizontalAdvance(text) > available:
+                text = _COMPACT_TIPS.get(text, "输入消息，@ 引用文件")
+                if metrics.horizontalAdvance(text) > available:
+                    text = metrics.elidedText("输入消息", Qt.ElideRight, available)
+        if self.placeholderText() != text:
+            self.setPlaceholderText(text)
 
     def set_command_card(self, card):
         """注入命令卡片引用（由 main_widget 创建并注册）"""
@@ -2265,12 +2284,15 @@ class SendableTextEdit(TextEdit):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._position_send_button()
+        if event.size().width() != event.oldSize().width():
+            self._fit_input_tip()
         # 窗口 resize → 宽度变化 → 文本换行量变化 → 文档高度变化
         # 必须触发高度重算，否则滚动条会在远未达到 maxHeight 时出现
         self._adjust_height_to_content()
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._fit_input_tip()
         # 首次显示时字体和视口宽度已确定，按实际行高排版，避免首字输入时撑高卡片。
         self._adjust_height_to_content(initial=True)
         if not self._team_recipient and not self.hasFocus():
@@ -2877,6 +2899,7 @@ class SendableTextEdit(TextEdit):
     def refresh_style(self):
         """刷新样式（响应主题切换）"""
         self._apply_input_style()
+        self._fit_input_tip()
         # 启动时用户字号可能晚于首次布局加载，字体变化本身不会触发 textChanged。
         self._adjust_height_to_content()
         if hasattr(self, "_agent_combo") and self._agent_combo:

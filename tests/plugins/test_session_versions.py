@@ -44,6 +44,32 @@ def test_dispatch_pins_tools_between_turns_until_release():
     assert service.session_version("first").run(registry.get, "sample") is None
 
 
+def test_nested_notifications_stop_and_release_use_target_session():
+    seen = []
+
+    def record(session, *args):
+        seen.append((session, turns.current()))
+
+    service = ConversationService(dispatcher=record, stopper=record)
+    service.add_release_hook(record)
+    service.add_question_listener(record)
+    subscription = service.subscribe("a", record)
+    service.send("a", "first")
+    a = service.session_version("a")
+    a.run(service.send, "b", "second")
+    b = service.session_version("b")
+    assert a is not b
+    b.run(service.publish, "a", ev.QUESTION_REQUESTED, {"call_id": "id"})
+    b.run(service.stop, "a")
+    subscription.unsubscribe()
+    assert b.run(service.release_runtime, "a")
+    assert a.run(service.stop, "b")
+    assert a.run(service.release_runtime, "b")
+    assert len(seen) >= 10
+    assert all(value is (a if session == "a" else b) for session, value in seen)
+    assert turns.current() is None
+
+
 def test_packaged_watch_root_and_read_only_guard_use_real_path(tmp_path, monkeypatch):
     resources = tmp_path / "Resources/plugins"
     resources.mkdir(parents=True)

@@ -57,9 +57,7 @@ def records_lock(records_path: Path):
 
 def parse_records(payload: bytes) -> list[dict]:
     rows = json.loads(payload)
-    if not isinstance(rows, list) or any(
-        not isinstance(row, dict) or type(row.get("id")) is not int for row in rows
-    ):
+    if not isinstance(rows, list) or any(not isinstance(row, dict) or type(row.get("id")) is not int for row in rows):
         raise ValueError("分享记录格式无效")
     return rows
 
@@ -167,16 +165,20 @@ def _delete_records(records: list[dict], removed: list[dict]) -> bool:
         return False
 
 
-def delete_record(record_id: int) -> bool:
+def delete_record(record_id: int, *, expected: dict | None = None) -> bool:
     """删除单条分享记录"""
     with records_lock(get_records_path()):
         records = _load_records()
         if records is None:
             return False
-        new_records = [r for r in records if r.get("id") != record_id]
-        if len(new_records) == len(records):
-            return False  # 未找到
-        ok = _delete_records(new_records, [r for r in records if r.get("id") == record_id])
+        # 同步可能复用编号，只有唯一且仍与弹窗一致的记录可以删除。
+        matches = [i for i, row in enumerate(records) if row.get("id") == record_id]
+        if len(matches) != 1:
+            return False
+        removed = records.pop(matches[0])
+        if expected is not None and _display_record(removed) != expected:
+            return False
+        ok = _delete_records(records, [removed])
         if ok:
             logger.debug(f"[ShareRecords] 删除记录 id={record_id}")
         return ok

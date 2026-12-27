@@ -2,6 +2,7 @@
 
 from importlib import import_module
 
+import pytest
 from PyQt5.QtCore import QTimer, Qt
 from PyQt5.QtWidgets import QLabel, QPushButton, QWidget
 
@@ -62,10 +63,13 @@ def test_review_and_delete_only_selected_files(tmp_path, qtbot, monkeypatch):
         assert buttons["取消"].isDefault()
         qtbot.mouseClick(buttons[label], Qt.LeftButton)
 
+    qtbot.mouseClick(rows["screenshots"], Qt.LeftButton)
     QTimer.singleShot(220, lambda: respond("取消"))
     qtbot.mouseClick(card._clean_cache_btn, Qt.LeftButton)
     assert all(p.exists() for p in paths) and not card._is_cleaning
     assert "日志文件" in snapshots[0] and "完整工具输出" in snapshots[0]
+    assert "历史消息中的图片" in snapshots[0]
+    qtbot.mouseClick(rows["screenshots"], Qt.LeftButton)
     QTimer.singleShot(220, lambda: respond("永久删除"))
     qtbot.mouseClick(card._clean_cache_btn, Qt.LeftButton)
     qtbot.waitUntil(lambda: not card._is_cleaning and not card._is_scanning)
@@ -90,7 +94,12 @@ def test_cleaner_skips_external_links(tmp_path, qtbot):
         (root / "projects" / "linked", outside),
         (root / "projects" / "chat" / "tool-results", target),
     ):
-        link.symlink_to(dest, target_is_directory=True)
+        try:
+            link.symlink_to(dest, target_is_directory=True)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                pytest.skip("当前 Windows 账户没有创建符号链接的权限")
+            raise
     worker = scanner._CleanWorker(root, scanner.CACHE_DEFS)
     with qtbot.waitSignal(worker.finished) as signal:
         worker.run()

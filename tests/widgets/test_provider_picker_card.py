@@ -125,6 +125,19 @@ class TestTileFixedWidth:
             assert (tile.width(), tile.height()) == (_CARD_W, _CARD_H), "tile 尺寸应为固定常量"
             assert tile.maximumWidth() == _CARD_W, "tile 必须有宽度上限约束（setFixedSize 副作用）"
 
+    def test_long_provider_name_fits_after_refresh(self, _qapp):
+        from plugins.qt_frontend.widgets.cards.settings.provider_picker_card import _CARD_W, ProviderPickerTile
+
+        tile = ProviderPickerTile("SiliconFlow (硅基流动) · 国内服务", "example.com")
+        tile.refresh_style()
+        tile.show()
+        _qapp.processEvents()
+        try:
+            assert tile.width() > _CARD_W
+            assert tile.nameLabel.width() >= tile.nameLabel.sizeHint().width()
+        finally:
+            tile.close()
+
     def test_tile_width_invariant_under_container_resize(self, _qapp, registry):
         """红线：容器 resize（含 1920 宽）后 tile 宽度恒定不变"""
         from plugins.qt_frontend.widgets.cards.settings.provider_picker_card import _CARD_W, ProviderPickerCard
@@ -147,6 +160,27 @@ class TestTileFixedWidth:
 
 
 class TestPickerSignals:
+    def test_only_confirmed_picks(self, qtbot):
+        from PyQt5.QtCore import QPoint, Qt
+
+        from plugins.qt_frontend.widgets.cards.settings.provider_picker_card import ProviderPickerTile
+
+        tile = ProviderPickerTile("示例", "example.org")
+        qtbot.addWidget(tile)
+        tile.show()
+        picked = []
+        tile.picked.connect(picked.append)
+        qtbot.mouseClick(tile, Qt.RightButton)
+        qtbot.mousePress(tile, Qt.LeftButton)
+        qtbot.mouseRelease(tile, Qt.LeftButton, pos=QPoint(tile.width() + 2, 20))
+        assert not picked
+        qtbot.mouseClick(tile, Qt.LeftButton)
+        assert tile.focusPolicy() & Qt.TabFocus
+        assert tile.accessibleName() == "示例"
+        qtbot.keyClick(tile, Qt.Key_Return)
+        qtbot.keyClick(tile, Qt.Key_Space)
+        assert picked == ["示例"] * 3
+
     def test_preset_tile_emits_provider_picked(self, _qapp, registry):
         """点预置卡 → providerPicked(name)，不发 customPicked"""
         from plugins.qt_frontend.widgets.cards.settings.provider_picker_card import ProviderPickerCard

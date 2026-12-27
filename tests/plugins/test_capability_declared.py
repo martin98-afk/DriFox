@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 """manifest 声明解析：四态（有清单/空清单/api=2 无清单/api=1 无清单）+ 缓存 + 别名。"""
+
+from threading import Event, Thread
 from types import SimpleNamespace
 
 import pytest
@@ -188,9 +190,7 @@ def test_invalidate_declared_plugin_clears_only_that_plugin(reg, monkeypatch):
         calls.append(name)
         return infos.get(name)
 
-    monkeypatch.setattr(
-        PluginManager, "get_instance", classmethod(lambda cls: SimpleNamespace(get_plugin=_get_plugin))
-    )
+    monkeypatch.setattr(PluginManager, "get_instance", classmethod(lambda cls: SimpleNamespace(get_plugin=_get_plugin)))
     assert reg.resolve_declared("A") == {"session.read"}
     assert reg.resolve_declared("B") == {"model.config"}
     b_entry = reg._declared_cache["B"]
@@ -211,10 +211,7 @@ def test_invalidate_declared_empty_clears_all_and_bumps_version(reg, monkeypatch
     """M1-D2：空插件名全量失效——声明缓存/池规格清空且版本戳恰 +1。"""
     from plugins.extension_host.managers.plugin_manager import PluginManager
 
-    infos = {
-        name: SimpleNamespace(manifest={"capabilities": ["session.read"]}, path="")
-        for name in ("A", "B", "C")
-    }
+    infos = {name: SimpleNamespace(manifest={"capabilities": ["session.read"]}, path="") for name in ("A", "B", "C")}
     monkeypatch.setattr(
         PluginManager,
         "get_instance",
@@ -267,3 +264,66 @@ def test_manifest_change_rebuilds_without_stat(reg, monkeypatch, tmp_path):
     assert "ui.notify" not in set(narrow)
     assert os.stat is not real_stat  # 确认 monkeypatch 生效，计数才有意义
     assert stat_calls == [], f"解析路径出现 os.stat 调用（回退成 stat 兑底）：{stat_calls}"
+
+
+@pytest.mark.parametrize("entry", ["build", "cross", "runtime", "invalidate"])
+def test_fetching_manager_does_not_block_service_publication(reg, monkeypatch, entry):
+    """管理器可能等另一线程首次引导。那条线程仍须能取得注册表锁提交服务。"""
+    from drifox_zero import manager
+    from drifox_zero.capabilities.scope import PluginScope
+
+    ready = Event()
+    writers = []
+    observed = []
+    info = SimpleNamespace(manifest={"capabilities": ["session.read"]})
+    pm = SimpleNamespace(get_plugin=lambda _: info)
+
+    def publish():
+        reg.register("session.read", lambda _: "ready", surface="tool")
+        ready.set()
+
+    def get_manager():
+        if not writers:
+            thread = Thread(target=publish)
+            writers.append(thread)
+            thread.start()
+            observed.append(ready.wait(1))
+        return pm
+
+    monkeypatch.setattr(manager, "get_manager", get_manager)
+    try:
+        if entry == "invalidate":
+            reg.scope_for("demo", "tool")
+            reg.invalidate_declared("demo")
+        elif entry == "runtime":
+            reg.runtime_pool(PluginScope("demo", "tool"), "demo", "tool", None)
+        elif entry == "cross":
+            reg.cross_surface_pool("demo", "ui", "tool", None)
+        else:
+            reg.build_pool(plugin="demo", surface="tool", host=None)
+    finally:
+        for thread in writers:
+            thread.join(2)
+    assert observed == [True]
+    assert reg.has("session.read", "tool")
+
+
+def test_manager_lookup_across_registry_reset_rechecks_grants(reg, monkeypatch):
+    from drifox_zero import manager
+
+    first = True
+
+    def get_manager():
+        nonlocal first
+        grants = []
+        if first:
+            first = False
+            grants = ["session.read"]
+            reg.clear()
+        info = SimpleNamespace(manifest={"capabilities": grants})
+        return SimpleNamespace(get_plugin=lambda _: info)
+
+    monkeypatch.setattr(manager, "get_manager", get_manager)
+    pool = reg.build_pool(plugin="demo", surface="tool", host=None)
+    reg.register("session.read", lambda _: "private", surface="tool")
+    assert "session.read" not in pool

@@ -171,6 +171,9 @@ class PluginEntry:
             return True
         info = self.info
         terms = [plugin_display.plugin_display_name(info.manifest), info.name, info.description, *self.components]
+        terms.append(self.status_text)
+        if self.runtime.get("state") == "blocked":
+            terms.append(self.runtime.get("reason"))
         terms.extend(info.manifest.get("capabilities") or [])
         terms.extend(card.title for card in self.custom_cards)
         schema = plugin_config_registry.PluginConfigRegistry.get_instance().get(info.name)
@@ -376,6 +379,7 @@ _PAINT_RULES = {
     "pluginRowName": "primary",
     "detailTitle": "primary",
     "detailMeta": "secondary",
+    "detailBlocked": "error",
     "fieldLabel": "primary",
     "configHint": "secondary",
     "missingConfig": "error",
@@ -511,6 +515,14 @@ class _PluginDetailView(QWidget):
         header.addWidget(self._seg, 0, Qt.AlignRight | Qt.AlignVCenter)
         layout.addLayout(header)
 
+        self._blocked = CaptionLabel("", self)
+        self._blocked.setObjectName("detailBlocked")
+        self._blocked.setTextFormat(Qt.PlainText)
+        self._blocked.setWordWrap(True)
+        self._blocked.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self._blocked.hide()
+        layout.addWidget(self._blocked)
+
         self._stack = QStackedWidget(self)
         self._stack.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         layout.addWidget(self._stack, 1)
@@ -541,6 +553,15 @@ class _PluginDetailView(QWidget):
         if getattr(info, "overridden_by", "") == "system":
             source += "（覆盖内置版）"
         self._meta.setText(f"v{info.version} · {source} · {entry.status_text}")
+        reason = entry.runtime.get("reason", "") if entry.runtime.get("state") == "blocked" else ""
+        self._blocked.setToolTip(reason)
+        # 头部只给摘要，避免多条冲突挤占配置区。「关于」保留完整诊断。
+        if len(reason) > 100:
+            reason = reason[:96] + "… 详见「关于」。"
+        elif reason and reason == getattr(info, "deps_conflict_reason", ""):
+            reason += "请到插件市场检查更新。"
+        self._blocked.setText(reason)
+        self._blocked.setVisible(bool(reason))
         _font_px(self._title, 3)
         _font_px(self._meta, -1)
         pix = _plugin_icon(info, 32)

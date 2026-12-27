@@ -142,7 +142,7 @@ class _LoadWorker(QObject):
 class _RecordItem(QFrame):
     """单条分享记录展示行"""
 
-    deleted = pyqtSignal(int)  # 删除请求，携带 record id
+    deleted = pyqtSignal(object)  # 删除请求，携带打开确认框时的记录
     downloaded = pyqtSignal(int, str)  # 下载完成，携带 record id 与本地路径
     imported = pyqtSignal(int, str)  # 导入完成，携带 record id 与本地路径
 
@@ -384,18 +384,18 @@ class _RecordItem(QFrame):
 
     def _on_delete_clicked(self):
         """弹出确认对话框，确认后发射 deleted 信号"""
+        expected = self._record.copy()
         parent = self.window()
         reply = QMessageBox.question(
             parent or self,
             "确认删除",
-            f"确定要删除「{self._record.get('title', '未命名')}」这条分享记录吗？",
+            f"确定要删除「{expected.get('title', '未命名')}」这条分享记录吗？\n"
+            "只删除记录，不删除本地文件，也不会撤销已分享的链接。",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
-        if reply == QMessageBox.Yes:
-            rid = self._record.get("id")
-            if rid is not None:
-                self.deleted.emit(rid)
+        if reply == QMessageBox.Yes and expected.get("id") is not None:
+            self.deleted.emit(expected)
 
     def _set_hover(self, value):
         self._hover = value
@@ -1036,9 +1036,10 @@ class ShareHistoryCard(QWidget):
 
     # ── 删除 ────────────────────────────────────────────
 
-    def _on_item_deleted(self, record_id: int):
+    def _on_item_deleted(self, expected: dict):
         """处理单条记录删除"""
-        if delete_record(record_id):
+        record_id = expected["id"]
+        if delete_record(record_id, expected=expected):
             # 自己写的盘：同步签名，避免切回页面时误判为外部变更而全量重载
             self._records_sig = records_signature()
             # 从内存缓存中移除
@@ -1061,7 +1062,7 @@ class ShareHistoryCard(QWidget):
             if parent:
                 InfoBar.error(
                     title="",
-                    content="删除失败",
+                    content="未删除记录，列表可能已变更。请刷新后重试。",
                     duration=2000,
                     parent=parent,
                 )

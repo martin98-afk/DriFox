@@ -952,10 +952,14 @@ def test_web_tool_review(bot, qtbot, monkeypatch, tmp_path):
     )
 
 
-def test_tool_permission_rechecked_during_approval(bot, qtbot, monkeypatch):
+@pytest.mark.parametrize("with_project", [False, True], ids=["fallback", "current-project"])
+def test_tool_permission_rechecked_during_approval(bot, qtbot, monkeypatch, tmp_path, with_project):
     from types import SimpleNamespace
 
     c = bot.controller()
+    # 同一进程先打开主窗口时已有当前项目，显式覆盖两条路径，避免依赖执行顺序。
+    current = str(tmp_path.resolve()) if with_project else ""
+    monkeypatch.setattr(c.api, "_workspaces_locked", lambda: {"current": current})
     b = c.current
     b["hostTools"] = ["list"]
     settings = SimpleNamespace(
@@ -979,7 +983,7 @@ def test_tool_permission_rechecked_during_approval(bot, qtbot, monkeypatch):
     key = b["id"]
     qtbot.waitUntil(lambda: bool(c.pending.get(key)))
     req = c.pending[key][0]
-    assert str(c.store.workspace) in req["detail"]
+    assert req["detail"].splitlines()[0] == f"工作目录  {current or c.store.workspace}"
     settings.tool_toggles.value["list"] = False
     c.answer(key, req, True)
     qtbot.waitUntil(lambda: not c.active)
@@ -1500,6 +1504,27 @@ def test_web_storage_and_starters(bot, qtbot, tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_file_wait_without_worker_opens_bot_creator(bot, qtbot):
+    bot.controller()
+    chat = bot.webview.Chat()
+    qtbot.addWidget(chat)
+    chat.resize(760, 680)
+    chat.show()
+    wait_web(qtbot, chat)
+
+    def js(code):
+        return evaluate(qtbot, chat, code)
+
+    js("root.getElementById('dri-schedule').click();return true")
+    qtbot.waitUntil(lambda: bool(js("return root.textContent.includes('新建执行 Bot')")))
+    assert not js("""return !!root.querySelector('[aria-label="执行条件任务的 Bot"]')""")
+    js("""Array.from(root.querySelectorAll('button')).find(b => b.textContent === '新建执行 Bot').click();
+        return true""")
+    qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('.pi-create-bot:not([hidden])')")))
+    assert not js("return !!root.querySelector('.pi-settings[open]')")
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 def test_schedule_from_group_draft(bot, qtbot):
     c = bot.controller()
     c.api.invoke("team.bot.save", dict(name="编辑"))
@@ -1528,13 +1553,16 @@ def test_schedule_from_group_draft(bot, qtbot):
         form.querySelector('button[type=submit]').click();return true""")
     assert "日期和时间" in js("return root.querySelector('.dri-schedule-error').textContent")
     js("""const form=root.querySelector('.dri-schedule-editor form');
-        form.querySelector('input[type=datetime-local]').value='2001-01-01T10:00';
+        form.querySelector('input[type=date]').value='2001-01-01';
+        form.querySelector('input[type=time]').value='10:00';
         form.querySelector('button[type=submit]').click();return true""")
     assert "晚于现在" in js("return root.querySelector('.dri-schedule-error').textContent")
     assert not c.data["schedules"]
     js("root.querySelector('.dri-schedule-times button').click();return true")
-    qtbot.waitUntil(lambda: bool(js("return root.querySelector('input[type=datetime-local]').value")))
-    assert js("return new Date(root.querySelector('input[type=datetime-local]').value).getTime() > Date.now()")
+    assert js("""const date=root.querySelector('.dri-schedule-once input[type=date]').value;
+        const time=root.querySelector('.dri-schedule-once input[type=time]').value;
+        const delay=new Date(date+'T'+time).getTime()-Date.now();
+        return delay>8*60000 && delay<=10*60000""")
     assert js("return root.querySelector('.dri-schedule-error').textContent") == ""
     js("root.querySelector('.dri-schedule-actions button[type=button]').click();return true")
     qtbot.waitUntil(lambda: bool(js("return !root.querySelector('.pi-settings[open]')")))
@@ -1548,6 +1576,9 @@ def test_schedule_from_group_draft(bot, qtbot):
     qtbot.waitUntil(lambda: bool(c.data["schedules"]))
     task = c.data["schedules"][0]
     assert task["targetId"] == room["id"] and task["prompt"] == "整理周报" and task["when"]["kind"] == "every"
+    qtbot.waitUntil(lambda: bool(js("""return Array.from(root.querySelectorAll('.feature-card')).some(
+        card => card.textContent.includes('发送给 群聊 · 评审') && card.textContent.includes('下次执行')
+    )""")))
 
 
 def test_bot_theme_migration(bot):

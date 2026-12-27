@@ -10,9 +10,8 @@
 - 每卡是独立 ``QFrame``：圆角 8 + 1px 边框 + 浅背景，hover 时边框转强调色
 - 内部**横向分区**：左图标区（固定 30px）+ 右文字区（QVBox：名称 / host）
   —— 绝不叠放（早期版本图标压字）
-- 名称超宽走 elide，全名与 host 进 tooltip
-- 卡片本体 setFixedSize 固定 176×68（系统配置卡同款写法）：容器多宽 tile 都不跟，
-  FlowLayout 自动换行出网格感
+- 卡片宽度由名称与 host 决定，至少 176px，FlowLayout 自动换行。
+- 左键在卡片内松开或用键盘确认时选择，移出卡片松开可取消。
 
 数据源：``ProviderRegistry``（providers 插件声明的 ``ProviderDef``），零硬编码。
 分组复用 ``provider_setting_card._group_of``，配色复用 ``_GROUP_COLORS``。
@@ -120,8 +119,9 @@ class ProviderPickerTile(QFrame):
         self.provider_name = provider_name
         # 高度固定、宽度自适应内容（QLabel 全文自然宽度撑开）：固定 176px 会截断
         # 「阿里云 (DashScope)」「SiliconFlow (硅基流动)」这类长名（用户实测）
+        self._pressed = False
+        self.setFocusPolicy(Qt.TabFocus)
         self.setFixedHeight(_CARD_H)
-        self.setMinimumWidth(_CARD_W)
         self.setCursor(Qt.PointingHandCursor)
         self._apply_style()
 
@@ -138,6 +138,8 @@ class ProviderPickerTile(QFrame):
         text_col.setSpacing(2)
 
         full_name = provider_name if provider_name != CUSTOM_ENTRY else "自定义供应商"
+        self.setAccessibleName(full_name)
+        self.setAccessibleDescription(caption)
         self.nameLabel = QLabel(full_name, self)
         text_col.addWidget(self.nameLabel)
 
@@ -149,10 +151,24 @@ class ProviderPickerTile(QFrame):
 
         text_col.addStretch(1)
         layout.addLayout(text_col, 1)
+        self._fit_content_width()
 
         # tooltip 只留卡片本体一处：全局 setToolTip patch 会给每个调用装一个
         # 自绘悬浮气泡，子控件再各设一份 → hover 文字区时双气泡重叠（用户实测）
         self.setToolTip(f"{full_name}\n{caption}" if caption else full_name)
+
+    def _fit_content_width(self):
+        # 宽度由文字与图标决定，容器拉宽时不再把短名称卡片拉成长条。
+        self.ensurePolished()
+        layout = self.layout()
+        # 放大字体后，先让出部分内边距，仍放不下才加宽卡片，保留完整域名。
+        content = max(self.nameLabel.sizeHint().width(), self.captionLabel.sizeHint().width())
+        available = _CARD_W - self.iconBox.width() - 2 * self.frameWidth() - content
+        margin = max(6, min(10, (available + 1) // 3))
+        layout.setContentsMargins(margin, 10, margin, 10)
+        layout.setSpacing(max(5, min(10, available - 2 * margin)))
+        layout.invalidate()
+        self.setFixedWidth(max(_CARD_W, self.sizeHint().width()))
 
     def _apply_style(self):
         """卡片样式（内嵌主题 token，refresh_style 时需重建）"""
@@ -164,7 +180,7 @@ class ProviderPickerTile(QFrame):
                 border: 1px solid {Colors.BORDER};
                 border-radius: 8px;
             }}
-            ProviderPickerTile:hover {{
+            ProviderPickerTile:hover, ProviderPickerTile:focus {{
                 background-color: {Colors.HOVER_BG};
                 border: 1px solid {Colors.SYSTEM_ACCENT};
             }}
@@ -188,10 +204,31 @@ class ProviderPickerTile(QFrame):
         self._apply_style()
         self._apply_text_style()
         self.iconBox.refresh_style()
+        self._fit_content_width()
 
     def mousePressEvent(self, event):
-        self.picked.emit(self.provider_name)
+        if event.button() == Qt.LeftButton:
+            self._pressed = True
+            event.accept()
+            return
         super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self._pressed:
+            self._pressed = False
+            event.accept()
+            if self.rect().contains(event.pos()):
+                self.picked.emit(self.provider_name)
+            return
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+            event.accept()
+            if not event.isAutoRepeat():
+                self.picked.emit(self.provider_name)
+            return
+        super().keyPressEvent(event)
 
 
 class ProviderPickerCard(QWidget):

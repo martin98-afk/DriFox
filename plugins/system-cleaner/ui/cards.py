@@ -1022,6 +1022,8 @@ class SystemCleanerCard(QWidget):
         lines = [f"• {item.label}　{_format_size(self._cache_rows[item.cid].get_size())}" for item in selected]
         if any(item.cid in {"edits", "deletes"} for item in selected):
             lines.append("删除备份后，将无法通过这些备份恢复文件。")
+        if any(item.cid == "screenshots" for item in selected):
+            lines.append("删除截图后，历史消息中的图片可能无法打开。")
         if any(item.cid == "projects" for item in selected):
             lines.append("历史会话将无法读取已清理的完整工具输出。")
         reply = _styled_cleaner_confirm(

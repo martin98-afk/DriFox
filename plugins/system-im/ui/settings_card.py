@@ -208,7 +208,7 @@ class ImGatewaySettingsCard(QWidget):
         header_layout.addWidget(self._service_switch)
         layout.addWidget(header)
 
-        hint = CaptionLabel("开启后按各平台配置建立连接；关闭则断开全部平台。", self)
+        hint = CaptionLabel("开启后按各平台的配置连接，关闭会断开所有平台。", self)
         hint.setWordWrap(True)
         _hint_style(hint)
         layout.addWidget(hint)
@@ -219,7 +219,8 @@ class ImGatewaySettingsCard(QWidget):
         self._platform_layout.setSpacing(0)
         layout.addWidget(self._platform_box)
 
-        self._empty_label = CaptionLabel("尚未注册任何 IM 平台插件。", self)
+        self._empty_label = CaptionLabel("请先安装并启用对应的即时通讯平台插件，再到该插件的设置中配置账号。", self)
+        self._empty_label.setWordWrap(True)
         bind_theme_qss(self._empty_label, lambda colors: f"color: {colors.TEXT_MUTED}; background: transparent;")
         layout.addWidget(self._empty_label)
 
@@ -303,8 +304,11 @@ class ImGatewaySettingsCard(QWidget):
             self._syncing = True
             self._service_switch.setChecked(running)
             self._syncing = False
-        self._service_state.setText("运行中" if running else "已停止")
-        self._service_state.setStyleSheet(f"color: {Colors.SUCCESS if running else Colors.TEXT_MUTED};")
+        state = "运行中" if running else "已停止"
+        if running and not self._rows and not platforms:
+            state = "已开启，等待接入平台"
+        self._service_state.setText(state)
+        self._service_state.setStyleSheet(f"color: {Colors.SUCCESS if running and online else Colors.TEXT_MUTED};")
         self._session_label.setText(
             f"{len(platforms)} 个平台 · {online} 在线 · {int(status.get('session_count') or 0)} 个会话"
         )

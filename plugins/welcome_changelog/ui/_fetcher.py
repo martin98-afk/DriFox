@@ -8,7 +8,7 @@
   都在**主线程**执行，避免 MessageCard 子线程触碰 PyQt 控件。
 
 模块级单例：
-- ``_changelog_cache``：进程内缓存 ``{releases, fetched_at, etag}``
+- ``_cache``：进程内缓存 ``{releases, fetched_at, etag}``
 - ``_bridge``：主线程 QObject 桥接器（懒构造，需 Qt 事件循环）
 - ``_active_fetcher``：当前在跑的 fetcher（避免并发）
 """
@@ -80,6 +80,7 @@ def get_cached_state() -> dict:
         dict 含以下键：
           - ``releases``: list | None（命中有效缓存时为 list，否则 None）
           - ``last_error``: str | None（最近一次 fetcher 错误信息）
+          - ``previous``: list（缓存过期后，重新加载期间仍可阅读的历史版本）
           - ``loading``: bool（fetcher 是否正在跑）
     """
     with _cache_lock:
@@ -213,7 +214,7 @@ class ChangelogFetcher(QThread):
 
     def run(self) -> None:
         if not callable(self._request):
-            self.error.emit("缺少 net.http 能力")
+            self.error.emit("无法连接更新服务，请检查更新日志插件的网络权限。")
             return
         headers = {
             "Accept": "application/vnd.github+json",

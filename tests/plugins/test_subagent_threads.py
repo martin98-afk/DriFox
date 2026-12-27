@@ -538,8 +538,14 @@ def test_query_with_complete_result_is_a_receipt_only_after_save(store, manager,
     data = {"mapping": result, "json": json.dumps(result), "repr": repr(result)}[encoding]
     message = {"role": "tool", "name": "subagent_status", "tool_call_id": "call", "success": True, "content": data}
     manager._current_session = lambda: SimpleNamespace(session_id="session", messages=[message])
+    attempts = []
+    manager._parent_session = SimpleNamespace(
+        owns=lambda sid: True, get_current_session=lambda sid: manager._current_session(),
+        persist_mail_receipt=lambda sid, key: attempts.append((sid, key)),
+    )
     manager.deliver_parent_events()
     assert not sent and store.deliveries("session")
+    assert attempts == [("session", "call")]
     assert manager._session_storage().save({"session_id": "session", "messages": [message]})
     manager.deliver_parent_events()
     assert not sent and not store.deliveries("session")
@@ -1456,3 +1462,40 @@ def test_reenable_reconciles_revoked_service_without_cancelling_other_processes(
         worker.wait(5000)
     assert not worker.isRunning()
     assert manager._task_store.get("old")["status"] == "cancelled"
+
+
+def test_unwritten_live_receipt_retries_storage_only_when_idle(store, manager):
+    start(store)
+    key = store.publish("first", "report", "进展")
+    message = {
+        "role": "user", "_delivery_id": key, "_hook_injected": True, "_hook_event": "SubAgentMessage",
+        "_subagent_mail": {"event_id": key, "kind": "report", "body": "进展"},
+    }
+    assert store.claim(key)
+    current = SimpleNamespace(session_id="session", messages=[message])
+    disk = {"session": {"messages": []}}
+    attempts = []
+
+    def persist(sid, event_id):
+        attempts.append((sid, event_id))
+        if len(attempts) == 1:
+            return False
+        disk[sid]["messages"] = deepcopy(current.messages)
+        return True
+
+    manager._current_session = lambda: current
+    manager._session_storage = lambda: disk
+    manager._parent_session = SimpleNamespace(
+        owns=lambda sid: True, get_current_session=lambda sid: current, persist_mail_receipt=persist,
+    )
+    manager.set_session_send(lambda *args, **kwargs: pytest.fail("已读来信不能再次触发模型"))
+    manager._engine_busy_getter = lambda sid: True
+    manager.deliver_parent_events()
+    assert store.deliveries("session") and not attempts
+    manager._engine_busy_getter = lambda sid: False
+    manager.deliver_parent_events()
+    assert store.deliveries("session") and attempts == [("session", key)]
+    manager.deliver_parent_events()
+    assert attempts == [("session", key)] * 2
+    manager.deliver_parent_events()
+    assert not store.deliveries("session") and len(attempts) == 2

@@ -25,8 +25,21 @@ class Version:
             _sessions.add(self)
 
     def run(self, fn, /, *args, **kwargs):
-        with _current.set(self):
-            return fn(*args, **kwargs)
+        return run_as(self, fn, *args, **kwargs)
+
+
+def run_as(version, fn, /, *args, **kwargs):
+    """允许显式进入尚未绑定的会话，防止嵌套回调继承上一个会话。"""
+    if _current.get() is version:
+        return fn(*args, **kwargs)
+    with _current.set(version):
+        return fn(*args, **kwargs)
+
+
+def begin_dispatch():
+    # 切换中的首次请求由 defer_start 在事务结束后绑定，避免读到半份旧表。
+    with _lock:
+        return None if _switching else Version()
 
 
 def current():

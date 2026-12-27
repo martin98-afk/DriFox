@@ -237,6 +237,26 @@ def test_runtime_filter_retry_and_reopen(env, qapp, monkeypatch):
     _pump(qapp)
     assert "已加载" in page._detail._meta.text() and "降级" not in page._detail._meta.text()
 
+
+def test_blocked_plugin_reason_visible_and_searchable_without_switching_tabs(env, qapp, monkeypatch):
+    reason = "依赖冲突。本插件需要 idna 3.19，bili-scroll 需要 idna 3.20。"
+    env._plugins[1].deps_conflict_reason = reason
+    status = {"enabled": True, "state": "blocked", "components": {}, "issues": {}, "reason": reason}
+    monkeypatch.setattr(env, "runtime_snapshot", lambda n: status if n == "git-panel" else None, raising=False)
+    page = page_mod.PluginSettingsPage()
+    page.reload()
+    _pump(qapp)
+    page._search.setText("依赖冲突 idna")
+    page._apply_filter()
+    assert page.selected_plugin() == "git-panel"
+    detail = page._detail
+    assert detail._stack.currentWidget() == detail._pages["config"]
+    assert not detail._blocked.isHidden() and reason in detail._blocked.text()
+    assert "检查" in detail._blocked.text()
+    page.select_plugin("voice-reply")
+    assert detail._blocked.isHidden() and not detail._blocked.text()
+
+
 def test_filter_pending(env, qapp):
     page = page_mod.PluginSettingsPage()
     page.reload(force=True)

@@ -109,7 +109,9 @@ def test_remote_input_requires_visible_generation(qapp, tmp_path):
     entry = tmp_path / "ui/__init__.py"
     entry.parent.mkdir()
     receipt = tmp_path / "receipt"
-    write(entry, f"""
+    write(
+        entry,
+        f"""
 from pathlib import Path
 from PyQt5.QtWidgets import QLineEdit
 class Input(QLineEdit):
@@ -117,7 +119,8 @@ class Input(QLineEdit):
         Path({str(receipt)!r}).write_bytes((self.text() + str(event.angleDelta().y())).encode())
 def register_ui(registry):
     registry.register_window("remote-input", "input", Input)
-""")
+""",
+    )
     widget = None
     try:
         assert registry.load_plugin("remote-input", tmp_path)
@@ -130,8 +133,9 @@ def register_ui(registry):
         commit = QInputMethodEvent()
         commit.setCommitString("中文")
         qapp.sendEvent(widget, commit)
-        wheel = QWheelEvent(QPointF(8, 8), QPointF(8, 8), QPoint(), QPoint(0, -120),
-                            Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False)
+        wheel = QWheelEvent(
+            QPointF(8, 8), QPointF(8, 8), QPoint(), QPoint(0, -120), Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False
+        )
         qapp.sendEvent(widget, wheel)
         wait_for(receipt.exists)
         assert receipt.read_text(encoding="utf-8") == "中文-120"

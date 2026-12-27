@@ -201,7 +201,11 @@ class _AnswerSurface(QWidget):
         self.update()
 
     def _sync_surface(self, *, animate=True):
-        target = 1.0 if self._icon._checked else (0.4 if self._hovered else 0.0)
+        # Qt 在窗口析构时仍可能派发隐藏或离开事件，此时 Python 已清理子控件引用。
+        icon = self.__dict__.get("_icon")
+        if icon is None or "_motion" not in self.__dict__:
+            return
+        target = 1.0 if icon._checked else (0.4 if self._hovered else 0.0)
         if not animate or not self.isVisible() or not self.updatesEnabled() or not Animations.motion_enabled():
             if self._motion is not None:
                 self._motion.stop()

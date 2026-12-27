@@ -31,7 +31,7 @@ class _Views:
 
         try:
             parameters = inspect.signature(factory).parameters
-        except (ValueError, TypeError):
+        except ValueError, TypeError:
             parameters = {}
         widget = factory(parent=None) if "parent" in parameters else factory()
         if not isinstance(widget, QWidget):

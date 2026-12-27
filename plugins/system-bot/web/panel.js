@@ -3265,7 +3265,7 @@
     return b;
   }
   var RUN_LABELS = { admitting: "准备派发", dispatching: "派发中", planning: "管理员规划中", running: "执行中", queued: "排队中", waiting_user: "等待你回答", waiting_approval: "等待审批或交互回答", waiting_teammates: "等待队友", completed: "回合结束，尚未独立验收", failed: "执行失败", error: "发生错误", needs_review: "需要核对", cancelled: "已停止", skipped: "上一轮未结束，已跳过", unknown: "旧记录，结果未知", dispatched: "已派发，结果未知", paused: "已暂停", scheduled: "已安排" };
-  async function mountFileWaits({ body, call, getState, notice, isCurrent, refresh, selectChat }) {
+  async function mountFileWaits({ body, call, getState, notice, isCurrent, refresh, selectChat, createBot }) {
     const section2 = el("section", "", "feature-card");
     section2.append(el("h3", "文件条件等待"), el("p", "文件出现，或大小／修改时间改变后，再交给 Bot 执行。等待期间不调用模型；需要 DriFox 保持运行。", "feature-note"));
     body.append(section2);
@@ -3290,6 +3290,13 @@
       option.value = bot.id;
       target.append(option);
     }
+    if (!target.options.length) {
+      section2.append(
+        el("p", "请新建执行 Bot，或把主机器人的「私聊执行方式」改为「直接执行，不分派」。", "feature-note"),
+        button("新建执行 Bot", createBot, notice)
+      );
+      return;
+    }
     const relative = field("工作目录内的相对文件路径");
     relative.placeholder = "例如 outputs/report.txt";
     relative.required = true;
@@ -3311,7 +3318,6 @@
     hours.value = "24";
     const save = el("button", "创建文件等待", "soft-button");
     save.type = "submit";
-    save.disabled = !target.options.length;
     form.append(label("执行 Bot", target), label("相对文件路径", relative), label("触发条件", kind), label("后续任务", task), label("多少小时后到期", hours), save);
     const create = el("details");
     create.append(el("summary", "新建文件等待"), form);
@@ -5815,43 +5821,54 @@
       const view = await call("team.schedules");
       if (token !== generation) return;
       const state = getState();
-      await mountFileWaits({ body, call, getState, notice, isCurrent: () => token === generation, refresh: () => schedules(), selectChat });
-      if (token !== generation) return;
-      for (const task of view.tasks.filter((task2) => !botId || task2.targetKind === "bot" && task2.targetId === botId)) {
-        const card2 = el("section", "", "feature-card");
-        card2.append(el("strong", task.title), el("p", task.prompt), el("small", (task.enabled ? "启用" : "暂停") + " · " + (RUN_LABELS[task.status] || task.status) + " · 下次：" + (task.nextAt ? new Date(task.nextAt).toLocaleString() : "无")));
-        if (task.error) card2.append(el("p", task.error, "message-error"));
-        card2.append(el("p", "工作区：" + task.workspace, "feature-note"), button3("编辑", () => schedules(task)), button3(task.enabled ? "暂停" : "启用", async () => {
-          await call("team.schedule.toggle", { id: task.id, enabled: !task.enabled });
-          await schedules();
-        }));
-        const remove = button3("删除", async () => {
-          if (remove.dataset.confirm !== "yes") {
-            remove.dataset.confirm = "yes";
-            remove.textContent = "再次点击确认删除";
-            return;
-          }
-          await call("team.schedule.delete", { id: task.id });
-          await schedules();
-        });
-        card2.append(remove);
-        if (task.runs?.length) {
-          const details = el("details");
-          details.append(el("summary", "最近执行记录（派发不等于完成）"));
-          for (const run2 of task.runs.slice(-10).reverse()) details.append(el("p", new Date(run2.at).toLocaleString() + " · " + (RUN_LABELS[run2.status] || run2.status) + (run2.error ? " · " + run2.error : "")));
-          card2.append(details);
-        }
-        body.append(card2);
-      }
+      const tasks = view.tasks.filter((task) => !botId || task.targetKind === "bot" && task.targetId === botId);
+      const choices = [...state.bots.map((b) => ["bot:" + b.id, b.name]), ...state.rooms.map((r) => ["room:" + r.id, "群聊 · " + r.name])];
+      const recipients = new Map(choices);
       if (!editing) {
         const create = button3("新建定时任务", () => schedules("new", botId, destination));
-        create.className = "bt-soft bt-soft-sm";
-        body.append(create);
-        if (!view.tasks.length) {
-          const empty = el("div", "", "bt-us-empty");
-          empty.append(el("strong", "还没有定时任务"), el("span", "为 Bot 或群聊安排一项任务。"));
-          body.append(empty);
+        const header = el("div", "", "dri-schedule-header");
+        header.append(el("strong", tasks.length ? "任务列表 · " + tasks.length : "还没有定时任务"), create);
+        body.append(header);
+        for (const task of tasks) {
+          const card2 = el("section", "", "feature-card");
+          const recipient = recipients.get(task.targetKind + ":" + task.targetId) || "接收者已不可用";
+          const next = task.enabled && task.nextAt ? " · 下次执行 " + localISO(new Date(task.nextAt)).replace("T", " ") : "";
+          const status = task.enabled ? RUN_LABELS[task.status] || task.status : "已暂停";
+          card2.append(el("strong", task.title));
+          if (task.prompt !== task.title) card2.append(el("p", task.prompt));
+          card2.append(el("p", "发送给 " + recipient + " · " + status + next, "feature-note"));
+          if (task.error) card2.append(el("p", task.error, "message-error"));
+          if (task.workspace) card2.append(el("p", "工作区 " + task.workspace, "feature-note"));
+          card2.append(button3("编辑", () => schedules(task, botId, destination)), button3(task.enabled ? "暂停" : "启用", async () => {
+            await call("team.schedule.toggle", { id: task.id, enabled: !task.enabled });
+            await schedules(null, botId, destination);
+          }));
+          const remove = button3("删除", async () => {
+            if (remove.dataset.confirm !== "yes") {
+              remove.dataset.confirm = "yes";
+              remove.textContent = "再次点击确认删除";
+              return;
+            }
+            await call("team.schedule.delete", { id: task.id });
+            await schedules(null, botId, destination);
+          });
+          card2.append(remove);
+          if (task.runs?.length) {
+            const details = el("details");
+            details.append(el("summary", "最近执行记录（派发不等于完成）"));
+            for (const run2 of task.runs.slice(-10).reverse()) details.append(el("p", new Date(run2.at).toLocaleString() + " · " + (RUN_LABELS[run2.status] || run2.status) + (run2.error ? " · " + run2.error : "")));
+            card2.append(details);
+          }
+          body.append(card2);
         }
+        await mountFileWaits({
+          body, call, getState, notice, isCurrent: () => token === generation,
+          refresh: () => schedules(null, botId, destination), selectChat,
+          createBot: () => {
+            dialog.close();
+            editEntity("bot");
+          }
+        });
         return;
       }
       editor.append(el("h3", editing?.id ? "编辑任务" : "新建任务"));
@@ -5860,14 +5877,18 @@
       prompt.value = editing?.prompt || "";
       prompt.rows = 4;
       name.required = prompt.required = true;
-      const choices = [...state.bots.map((b) => ["bot:" + b.id, b.name]), ...state.rooms.map((r) => ["room:" + r.id, "群聊 · " + r.name])], target = select(choices,
+      const target = select(choices,
         editing?.id ? editing.targetKind + ":" + editing.targetId :
         destination ? destination.kind + ":" + destination.id : botId ? "bot:" + botId : choices[0]?.[0]);
       target.setAttribute("aria-label","定时任务接收者");
       const kind = select([["at", "指定时间"], ["every", "固定间隔"], ["daily", "每天"], ["weekly", "每周"]], editing?.when?.kind || "at");
-      const when = el("div"), at = input("", editing?.when?.at ? localISO(new Date(editing.when.at)) : ""), time = input("", editing?.when?.time || "09:00"), minutes = input("", String(editing?.when?.minutes || 60)), zone = input("IANA 时区", editing?.when?.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone);
-      at.type = "datetime-local";
-      at.placeholder = "年-月-日 时:分";
+      const initial = editing?.when?.at ? localISO(new Date(editing.when.at)) : "";
+      const date = input("年-月-日", initial.slice(0, 10)), clock = input("时:分", initial.slice(11));
+      date.type = "date";
+      clock.type = "time";
+      const onceFields = el("div", "", "dri-schedule-once");
+      onceFields.append(label4("日期", date), label4("时刻（本机时间）", clock));
+      const when = el("div"), time = input("", editing?.when?.time || "09:00"), minutes = input("", String(editing?.when?.minutes || 60)), zone = input("IANA 时区", editing?.when?.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone);
       const shortcuts = el("div", "", "dri-schedule-times");
       for (const [label, delay] of [["10 分钟后", 10], ["1 小时后", 60], ["明早 9 点", 0]]) {
         shortcuts.append(button3(label, () => {
@@ -5877,9 +5898,9 @@
             value.setDate(value.getDate() + 1);
             value.setHours(9, 0, 0, 0);
           }
-          at.value = localISO(value);
-          at.dispatchEvent(new Event("input", { bubbles: true }));
-          at.focus();
+          [date.value, clock.value] = localISO(value).split("T");
+          clock.dispatchEvent(new Event("input", { bubbles: true }));
+          clock.focus();
         }));
       }
       time.type = "time";
@@ -5897,7 +5918,7 @@
       }
       const timing = () => {
         when.replaceChildren();
-        if (kind.value === "at") when.append(label4("日期和时间（本机时间）", at), shortcuts);
+        if (kind.value === "at") when.append(onceFields, shortcuts);
         else if (kind.value === "every") when.append(label4("每隔多少分钟", minutes));
         else {
           when.append(label4("时刻", time), label4("时区", zone));
@@ -5925,7 +5946,7 @@
       form.addEventListener("change", clearError);
       const invalid = (field, message) => {
         errorText.textContent = message;
-        (field.closest("fieldset") || field.closest("label")).after(errorText);
+        (field.closest(".dri-schedule-once, fieldset") || field.closest("label")).after(errorText);
         field.setAttribute("aria-invalid", "true");
         field.focus();
       };
@@ -5935,21 +5956,25 @@
         if (save.disabled) return;
         clearError();
         if (!name.value.trim()) return invalid(name, "请填写任务名称。");
-        if (!target.value) return invalid(target, "请选择接收任务的智能体或群聊。");
+        if (!recipients.has(target.value)) return invalid(target, "请选择接收任务的智能体或群聊。");
         if (!prompt.value.trim()) return invalid(prompt, "请填写任务内容。");
         const once = kind.value === "at";
-        const scheduled = once ? new Date(at.value) : null;
-        if (once && (!at.value || !Number.isFinite(scheduled.getTime()))) {
-          return invalid(at, "请填写日期和时间，也可以点选下方的常用时间。");
+        const local = date.value + "T" + clock.value;
+        const scheduled = once ? new Date(local) : null;
+        if (once && (!date.value || !clock.value)) {
+          return invalid(!date.value ? date : clock, "请填写日期和时间，也可以点选下方的常用时间。");
         }
-        if (once && scheduled.getTime() <= Date.now()) return invalid(at, "请选择晚于现在的时间。");
+        if (once && (!Number.isFinite(scheduled.getTime()) || localISO(scheduled) !== local)) {
+          return invalid(clock, "本机时间不存在，请核对日期和时刻。");
+        }
+        if (once && scheduled.getTime() <= Date.now()) return invalid(date, "请选择晚于现在的时间。");
         const interval = Number(minutes.value);
         if (kind.value === "every" && (!Number.isInteger(interval) || interval < 1 || interval > 10080)) {
           return invalid(minutes, "请输入 1 到 10080 之间的整数分钟数。");
         }
         const weekdays = [...days.querySelectorAll("input:checked")].map((i) => Number(i.value));
         if (kind.value === "daily" || kind.value === "weekly") {
-          if (!time.value) return invalid(time, "请填写执行时刻。");
+          if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time.value)) return invalid(time, "请用 24 小时制填写执行时刻，例如 09:00。");
           if (kind.value === "weekly" && !weekdays.length) return invalid(days.querySelector("input"), "请至少选择一天。");
         }
         save.disabled = cancel.disabled = true;

@@ -484,6 +484,13 @@ def test_narrow_browser_and_keyboard_history(browser, qtbot, monkeypatch, ui_cap
     assert shell("document.getElementById('filter').value") == "report"
     assert shell("document.getElementById('filter').selectionStart") == 2
     assert shell("document.getElementById('filter').selectionEnd") == 4
+    action = "document.querySelector('.record-controls button:last-child')"
+    assert shell(action + ".textContent") == "清除筛选"
+    ui_capture(card, "downloads-filter")
+    shell(action + ".click()")
+    assert shell("document.activeElement.id") == "filter"
+    assert shell("document.getElementById('filter').value") == ""
+    assert shell(action + ".textContent") == "清空全部"
     card.dismiss()
     card.focus_address()
     qtbot.waitUntil(lambda: shell("document.activeElement.id") == "address")

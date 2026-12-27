@@ -180,7 +180,8 @@ def _find_critical_widths(limit: int = MAX_CRITICAL_CASES):
     host.ask()
     _pump(150)
     try:
-        for win_w in SCAN_RANGE:
+        # 不同平台的中文字体宽度有差异。优先扫描原复现场景，再往窄窗口寻找换行边界。
+        for win_w in (*SCAN_RANGE, *range(SCAN_RANGE.start - 1, 479, -4)):
             host.win.setFixedSize(win_w, 800)
             _pump(12)
             old_basis, real_basis, _content_w, _card_w = host.measurement_basis()

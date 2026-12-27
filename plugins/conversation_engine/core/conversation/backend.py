@@ -686,7 +686,6 @@ class ChatBackend:
                         # 预写只保证可恢复，不决定显示位置。worker 在工具或正文结束后
                         # 消费独立的队列项，以相同投递号替换占位并确定实际阅读顺序。
                         try:
-                            before_len = len(session.messages)
                             session.add_user_message(
                                 body,
                                 _hook_event=event,
@@ -695,9 +694,8 @@ class ChatBackend:
                                 _subagent_mail={**clean_mail, "pending": True},
                             )
                             if not self._persist_internal_delivery(session):
-                                # 落盘失败撤销预写，保留收件箱走正常重试；队列项留给 worker 消费模型侧上下文
-                                del session.messages[before_len:]
-                                session.bump_messages_version()
+                                # 内存占位仍不可见。最后一次排空恰好错过时，下一拍无需等待租约到期。
+                                logger.debug("[ChatBackend] 内部消息占位未保存，保留队列与收件箱")
                         except Exception as exc:  # noqa: BLE001
                             logger.debug(f"[ChatBackend] busy prewrite session failed: {exc}")
                     self._internal_delivery_pending.add(delivery_id)
@@ -710,7 +708,10 @@ class ChatBackend:
             try:
                 add_kwargs = {}
                 if clean_mail:
-                    add_kwargs["_subagent_mail"] = clean_mail
+                    # 先保存未读占位。启动被拒或在启动前退出时，磁盘上不能出现虚假的已读记录。
+                    add_kwargs["_subagent_mail"] = (
+                        {**clean_mail, "pending": True} if reply_options is not None else clean_mail
+                    )
                 session.add_user_message(
                     body,
                     _hook_event=event,
@@ -729,6 +730,9 @@ class ChatBackend:
                 return False
 
             if reply_options is not None:
+                if clean_mail:
+                    # 工作线程与前端只能读到正式消息。另建一份，避免修改存储层持有的浅快照。
+                    self._set_mail_pending(session, delivery_id, False)
                 try:
                     started = self.send_to_session(
                         session_id, body, session=session, **reply_options,
@@ -738,9 +742,14 @@ class ChatBackend:
                     logger.warning(f"[ChatBackend] 内部消息启动失败: {exc}")
                     started = None
                 if not started:
-                    # 拒绝启动时不能让下次轮询将未消费的隐藏消息算成已读。
-                    self._mark_delivery_pending(session, delivery_id)
+                    self._set_mail_pending(session, delivery_id, True)
                     return False
+                if clean_mail:
+                    # 已启动后即使保存失败也不能再次发送。收件箱等到落盘再确认。
+                    try:
+                        self._persist_internal_delivery(session)
+                    except Exception as exc:  # noqa: BLE001 - 保留实时事件，等待空闲补存
+                        logger.warning(f"[ChatBackend] 内部消息回执保存失败: {exc}")
             notify_subscribers(mail_item)
             return True
 
@@ -770,13 +779,37 @@ class ChatBackend:
                     self._service.publish(session_id, ev.SUBAGENT_MAIL_UPDATED, {"payload": payload})
                 return
 
-    def _mark_delivery_pending(self, session, delivery_id):
-        for message in reversed(session.messages):
-            if message.get("_delivery_id") == delivery_id and message.get("_subagent_mail"):
-                message["_subagent_mail"] = {**message["_subagent_mail"], "pending": True}
-                session.bump_messages_version()
-                self._persist_internal_delivery(session)
+    @staticmethod
+    def _set_mail_pending(session, delivery_id, pending):
+        for index in range(len(session.messages) - 1, -1, -1):
+            message = session.messages[index]
+            if message.get("_delivery_id") != delivery_id or not message.get("_subagent_mail"):
+                continue
+            mail = dict(message["_subagent_mail"])
+            if pending:
+                mail["pending"] = True
+            else:
+                mail.pop("pending", None)
+            session.messages[index] = {**message, "_subagent_mail": mail}
+            session.bump_messages_version()
+            return
+
+    def persist_mail_receipt(self, session_id: str, receipt_id: str) -> bool:
+        """补存已读取的来信或成功的查询回执，不调用模型，不唤醒已回收的会话。"""
+        with self._internal_delivery_lock:
+            session = self._session_by_id(session_id)
+            if session is None or not receipt_id or self._internal_delivery_is_busy(session_id):
+                return False
+            for message in reversed(session.messages):
+                if message.get("role") == "tool" and message.get("tool_call_id") == receipt_id:
+                    return bool(message.get("success", True)) and self._persist_internal_delivery(session)
+                if message.get("_delivery_id") != receipt_id or message.get("_hook_injected") is not True:
+                    continue
+                mail = message.get("_subagent_mail")
+                if isinstance(mail, dict) and not mail.get("pending"):
+                    return self._persist_internal_delivery(session)
                 break
+            return False
 
     def deferred_mail(self, session_id: str) -> set[str]:
         """本进程已停止的请求留下的未读信。下一次真实发送取走后自动失效。"""
