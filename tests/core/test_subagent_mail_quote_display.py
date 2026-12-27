@@ -225,6 +225,18 @@ def test_quote_html_reflects_inline_quote_design_and_escaping():
     assert html.unescape(raw) == "turn-xyz"
 
 
+def test_quote_html_uses_inherits_body_font_and_no_duplicated_tail_tag():
+    mod = _load_from(SUBAGENT_DIR / "ui" / "mail_quote.py")
+    out_f = mod.render_subagent_mail_quote(_mail(body="在 `/Users/a` 下跑", kind="final")["_subagent_mail"], None)
+    assert "font-size: var(--dfx-font-size" in out_f
+    head_f = out_f.split('<div class="smp-head">', 1)[1].split('</div>', 1)[0]
+    assert "· 任务完成 · 完成" not in head_f and 'class="smp-tag"' not in head_f
+    assert "任务完成" in out_f
+    assert "<code>/Users/a</code>" in out_f
+    out_q = mod.render_subagent_mail_quote(_mail(kind="question")["_subagent_mail"], None)
+    assert "· 向你提问" in out_q and "待回复" in out_q and out_q.count("待回复") == 1
+
+
 def test_mail_open_session_action_opens_subagent_session_card():
     renderer_mod = _load_from(SUBAGENT_DIR / "ui" / "mail_quote.py")
     shown = []

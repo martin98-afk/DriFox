@@ -94,8 +94,8 @@ def test_timer_host_uses_its_target_engine_state(monkeypatch, mode):
     assert actions.peek("w1")[0]["payload"] == {"text": "提醒", "hook_event": "SessionSend", "ephemeral": False}
 
 
-def test_subagent_delivery_event_is_hidden_from_message_card_batches(monkeypatch):
-    """繁忙态子代理投递带去重 ID，也必须在历史/懒重建时保持为内部 hook。"""
+def test_subagent_delivery_is_quoted_without_creating_a_user_turn(monkeypatch):
+    """子代理投递只投影为助手卡里的引用，保留去重标识并隐藏原始钩子。"""
     from plugins.conversation_engine.core.conversation.message_content import group_messages_for_display
     from plugins.conversation_engine.capabilities import ui_core
     from plugins.conversation_engine.capabilities.ui_core import _session_control
@@ -121,7 +121,13 @@ def test_subagent_delivery_event_is_hidden_from_message_card_batches(monkeypatch
     assert injected["_delivery_id"] == "delivery-1"
     assert "_turn_id" not in injected
     assert injected["_hook_injected"] is True
-    assert group_messages_for_display([injected]) == []
+    batches = group_messages_for_display([injected])
+    assert len(batches) == 1 and len(batches[0]) == 1
+    quote = batches[0][0]
+    assert quote["role"] == "assistant" and quote["_subagent_quote"]
+    assert quote["_quote_delivery_id"] == "delivery-1"
+    assert quote["_quote_meta"]["body"] == "子代理结果"
+    assert "_turn_id" not in quote and "_hook_event" not in quote
 
 
 def test_chat_worker_hook_context_carries_window_id(monkeypatch):

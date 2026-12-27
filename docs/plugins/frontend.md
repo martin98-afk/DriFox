@@ -102,9 +102,10 @@ export async function connect(url, token) {
 1. 先协商能力。示例用空数组表示纯文本客户端。只有已做好提问和审批交互的客户端才声明 `["question", "permission"]`。缺少提问能力时，模型拿不到提问工具。需要交互审批时，缺少审批能力不能自动同意。
 2. 打开会话后读取快照，从 `snapshot.seq` 之后开始消费事件。重连时先恢复 `stream.text`、`stream.reasoning` 和 `pending`。`stream_chunk` 和 `reasoning` 的增量均在 `text` 字段。正在生成的消息结束后，以最新快照为准。
 3. 单会话的事件缓存最多保留 1,024 条和 2 MiB。游标失效时服务端返回 `resync: true`。客户端库会发出 `type: "snapshot"` 事件，用其中的 `snapshot` 整体替换本地视图，避免重复拼接内容。跨进程重启后重新打开并读取状态。
-4. 用 `context_updated` 确认本次输入计量，用 `context_activity` 展示正在压缩和最终采用的摘要方式。压缩只改变模型请求，历史记录仍保留原文。详见[压缩线与有效窗口](runtime-engines.md)。
-5. 收到 `run_finished` 或 `run_stopped` 后，最后一次保存可能仍在进行。修改配置、清空或关闭之前可查 `status(sid).busy`。收到 `session_busy` 时再检查状态，避免旧操作误改新一轮。历史不可用会返回 `session_unavailable`。
-6. 同一个网关运行期只保留最近 1,024 条发送回执。相同会话内复用请求 ID 但改变内容或能力会被拒绝。重启进程或超过保留范围后，要先对照历史再决定是否重发。
+4. `subagent_mail_delivered` 携带 `payload.delivery_id` 和 `payload.mail`。按投递 ID 去重，用 `mail.kind` 区分进展、提问和最终结果。快照的 `subagent_mail` 数组提供同一套字段，`before_index` 是这条回信之前的可见消息数。在对应位置插入引用，不增加用户发言轮次。
+5. 用 `context_updated` 确认本次输入计量，用 `context_activity` 展示正在压缩和最终采用的摘要方式。压缩只改变模型请求，历史记录仍保留原文。详见[压缩线与有效窗口](runtime-engines.md)。
+6. 收到 `run_finished` 或 `run_stopped` 后，最后一次保存可能仍在进行。修改配置、清空或关闭之前可查 `(await client.status(sid)).busy`。收到 `session_busy` 时再检查状态，避免旧操作误改新一轮。历史不可用会返回 `session_unavailable`。
+7. 同一个网关运行期只保留最近 1,024 条发送回执。相同会话内复用请求 ID 但改变内容或能力会被拒绝。重启进程或超过保留范围后，要先对照历史再决定是否重发。
 
 ## 本机插件如何替换界面
 

@@ -18,41 +18,45 @@ _VERB_LABELS = {
     "question": "向你提问",
     "final": "任务完成",
 }
-_SHORT_LABELS = {
-    "report": "进展",
-    "question": "待回复",
-    "final": "完成",
-}
 
 # 纯 CSS 内联在引用段末尾的 <style> 块内，随正文卡片主题样式表本身重渲染刷新：
 # 颜色全部取自宿主文档表自带的 --text / --accent / --success / --accent-warm。
 _QUOTE_CSS = """
 .smp-quote {
-    margin: 14px 0 10px 0;
-    padding: 0 0 0 13px;
-    border-left: 2px solid color-mix(in srgb, var(--accent) 42%, transparent);
+    margin: 16px 0 6px 0;
+    padding: 4px 0 4px 14px;
+    border-left: 2px solid color-mix(in srgb, var(--accent) 38%, transparent);
     background: transparent;
-    line-height: 1.72;
+    font-size: var(--dfx-font-size, 14px);
+    line-height: 1.75;
 }
 .smp-quote.smp-q { border-left-color: color-mix(in srgb, var(--accent-warm) 58%, transparent); }
-.smp-quote.smp-f { border-left-color: color-mix(in srgb, var(--success) 50%, transparent); }
+.smp-quote.smp-f { border-left-color: color-mix(in srgb, var(--success) 48%, transparent); }
 .smp-quote .smp-head {
-    display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 9px;
-    margin: 0 0 3px 0; font-size: 12px; line-height: 1.5; color: var(--text-muted);
+    display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px;
+    margin: 0 0 4px 0;
+    font-size: calc(var(--dfx-font-size, 14px) - 1px);
+    line-height: 1.45;
+    color: var(--text-muted);
 }
-.smp-quote .smp-who { font-weight: 600; color: var(--text-secondary); font-size: 12.5px; }
+.smp-quote .smp-who { font-weight: 600; color: var(--text); font-size: calc(var(--dfx-font-size, 14px) - 1px); opacity: 0.86; }
 .smp-quote .smp-verb { color: var(--text-muted); }
-.smp-quote .smp-tag { font-size: 11.5px; color: var(--text-muted); }
-.smp-quote.smp-q .smp-tag { color: var(--accent-warm); font-weight: 600; }
-.smp-quote.smp-f .smp-tag { color: var(--success); }
+.smp-quote .smp-tag { font-size: calc(var(--dfx-font-size, 14px) - 1px); color: var(--accent-warm); font-weight: 500; margin-left: 4px; }
 .smp-quote .smp-body {
-    margin: 0; color: var(--text); opacity: 0.88; font-size: 13px; line-height: 1.72;
+    margin: 0; color: var(--text); opacity: 0.88;
+    font-size: var(--dfx-font-size, 14px); line-height: 1.75;
     white-space: pre-wrap; overflow-wrap: anywhere;
 }
-.smp-quote .smp-foot { margin-top: 3px; font-size: 12px; line-height: 1.5; }
+.smp-quote .smp-body code {
+    font-family: var(--dfx-mono-font, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: calc(var(--dfx-font-size, 14px) - 1px);
+    background: var(--row-hover, rgba(127, 127, 127, 0.1));
+    border-radius: 4px; padding: 1px 5px;
+}
+.smp-quote .smp-foot { margin-top: 5px; font-size: calc(var(--dfx-font-size, 14px) - 1px); line-height: 1.5; }
 .smp-quote .smp-foot .context-tag {
     display: inline; padding: 0; margin: 0; border: 0; border-radius: 0;
-    background: transparent; font-weight: 400; font-size: 12px;
+    background: transparent; font-weight: 400; font-size: inherit;
     color: var(--text-muted); text-decoration: none; cursor: pointer;
 }
 .smp-quote .smp-foot .context-tag:hover {
@@ -60,8 +64,6 @@ _QUOTE_CSS = """
     text-decoration: underline;
 }
 """
-
-
 def _clean_meta(data: Any) -> Dict[str, str]:
     if not isinstance(data, dict):
         return {}
@@ -85,6 +87,20 @@ def _clean_meta(data: Any) -> Dict[str, str]:
     }
 
 
+def _render_inline_body(text: str) -> str:
+    """转义正文并把 `` `inline code` `` 渲染为 `<code>`，其余纯文本保留 pre-wrap 换行。"""
+    import re
+
+    parts = re.split(r"(`[^`\n]+`)", str(text or ""))
+    out = []
+    for part in parts:
+        if len(part) >= 3 and part.startswith("`") and part.endswith("`"):
+            out.append(f"<code>{escape(part[1:-1])}</code>")
+        else:
+            out.append(escape(part))
+    return "".join(out)
+
+
 def render_subagent_mail_quote(data: Dict[str, Any], context: Any = None) -> str:
     """供 register_content_renderer 注册：data → 内联引用段 HTML。"""
     meta = _clean_meta(data)
@@ -94,8 +110,9 @@ def render_subagent_mail_quote(data: Dict[str, Any], context: Any = None) -> str
     cls = "smp-quote" + (" smp-q" if kind == "question" else (" smp-f" if kind == "final" else ""))
     who = escape(meta["label"])
     verb = escape(_VERB_LABELS[kind])
-    tag = escape(_SHORT_LABELS[kind])
-    body_html = escape(meta["body"])
+    # 避免「· 任务完成 · 完成」「· 进展 · 进展」说两遍：只在提问时补一颗「待回复」
+    tag_html = '<span class="smp-tag">待回复</span>' if kind == "question" else ""
+    body_html = _render_inline_body(meta["body"])
     # data-content 仅放可安全穿越 console.log('pywebview_action:context|||..|||..') 的 ID token，
     # 不放包含中文/%/||| 的 JSON（JS 侧不做 encodeURIComponent）。
     open_token = meta["turn_id"] or meta["thread_id"] or meta["event_id"]
@@ -112,8 +129,7 @@ def render_subagent_mail_quote(data: Dict[str, Any], context: Any = None) -> str
         f"<style>{_QUOTE_CSS}</style>"
         f'<div class="{cls}" data-kind="{escape(kind, quote=True)}">'
         f'<div class="smp-head"><span class="smp-who">{who}</span>'
-        f'<span class="smp-verb">· {verb}</span>'
-        f'<span class="smp-tag">· {tag}</span></div>'
+        f'<span class="smp-verb">· {verb}</span>{tag_html}</div>'
         f'<div class="smp-body">{body_html}</div>'
         f"{foot}</div>"
     )
