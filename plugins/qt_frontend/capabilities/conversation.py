@@ -8,7 +8,7 @@ from loguru import logger
 
 from ..dependencies import activity_feed, builtin_commands, engine_commands, info_bar_guard
 from .. import window_registry as ui_windows
-from .ui_core import _live_session, _resolve_window_by_id, _resolve_tab_window, _raise_main_window
+from . import ui_core
 from .title_core import _session_title_commit
 
 
@@ -16,13 +16,13 @@ def _session_focus(host: Any):
     def focus(window_id: str, session_id: str, *, reopen: bool = False) -> bool:
         if not window_id or not session_id:
             return False
-        win = _live_session(window_id, session_id)
-        tm = _resolve_tab_window()
+        win = ui_core._live_session(window_id, session_id)
+        tm = ui_core._resolve_tab_window()
         if win is None and reopen:
             from drifox_zero.application import service as _service
 
             for candidate in ui_windows.alive_window_instances():
-                if _live_session(candidate._window_id, session_id):
+                if ui_core._live_session(candidate._window_id, session_id):
                     win = candidate
                     break
             if win is None and tm and tm.get_current_window():
@@ -39,13 +39,13 @@ def _session_focus(host: Any):
         if callable(activate):
             try:
                 if activate(session_id) is True:
-                    return _raise_main_window(win.window())
+                    return ui_core._raise_main_window(win.window())
             except Exception as exc:  # noqa: BLE001 - 回退旧窗口索引路径
                 logger.debug(f"[Capability] 激活会话失败 session={session_id}: {exc}")
         if tm and (index := tm._window_to_index.get(id(win), -1)) >= 0:
             tm._tab_panel.set_active_index(index)
             tm._show_conversation_view()
-        return _raise_main_window(win.window())
+        return ui_core._raise_main_window(win.window())
 
     return focus
 
@@ -191,7 +191,7 @@ def _model_set(host: Any):
     def set_model(model: str = "", provider: str = "", config_id: str = "", window_id: str = "") -> dict:
         target_host = host
         if str(window_id or "").strip():
-            target_host = _resolve_window_by_id(str(window_id))
+            target_host = ui_core._resolve_window_by_id(str(window_id))
             if target_host is None:
                 return {"ok": False, "error": "window_not_found", "detail": f"窗口不存在: {window_id}"}
         resolver = getattr(target_host, "_resolve_history_model_target", None)

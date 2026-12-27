@@ -25,6 +25,7 @@ def desktop(monkeypatch):
         session = SimpleNamespace(session_id=ident, name="聊天 " + ident)
         win = SimpleNamespace(
             _window_id="w" + ident, _ai_state="streaming", _is_streaming=True,
+            backend=SimpleNamespace(owns_session=lambda sid, s=session: sid == s.session_id),
             session_manager=SimpleNamespace(get_current_session=lambda s=session: s),
             _question_tool_call_id="q", _manual_permission_id="p", _pending_permission_id="p",
             _pending_permission_tool={"tool_name": "test"}, _on_stop_clicked=Mock(),
@@ -33,6 +34,9 @@ def desktop(monkeypatch):
         )
         win._action_session_matches = OpenAIChatToolWindow._action_session_matches.__get__(win)
         windows[win._window_id] = win
+    from plugins.conversation_engine.services import clients
+
+    monkeypatch.setattr(clients, "by_scope", windows.get)
     monkeypatch.setattr(ui_core, "_resolve_window_by_id", windows.get)
     monkeypatch.setattr(window_registry, "alive_window_instances", lambda: list(windows.values()))
     queue = action_queue.WindowActionQueue()
@@ -174,7 +178,7 @@ def test_targeted_send_to_background_session(desktop):
     b._session_in_window = OpenAIChatToolWindow._session_in_window.__get__(b)
     b.history_manager = None
     b.backend = SimpleNamespace(
-        _session_by_id=lambda sid: object() if sid == "bg" else None,
+        session_by_id=lambda sid: object() if sid == "bg" else None,
         session_runner=lambda sid: None,
         send_to_session=Mock(return_value="rid"),
     )

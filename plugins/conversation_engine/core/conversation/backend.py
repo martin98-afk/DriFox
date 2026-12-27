@@ -39,6 +39,16 @@ def get_session_storage():
 
 
 
+def reload_global_hooks(path: str) -> None:
+    """重新加载所有已启动的会话，包括独立运行的后台连接。"""
+    seen = set()
+    for backend in ChatBackend.active_instances():
+        manager = backend.hook_manager
+        if manager is not None and id(manager) not in seen:
+            seen.add(id(manager))
+            manager.reload_global_hooks(path)
+
+
 def _event_to_tag(event_name: str) -> str:
     """将事件名转换为 Claude Code 兼容的 kebab-case 标签
 
@@ -3418,14 +3428,13 @@ class ChatBackend:
         finally:
             self._background_session_pending.discard(sid)
 
-    def register_owned_session(self, session: ChatSession) -> None:
-        """登记一个外部构造的会话对象（恢复/重建路径）：归属本 backend + 挂重载器。"""
-        if session is None:
+    def register_owned_session(self, session: ChatSession | dict) -> None:
+        """登记当前客户端管理的会话。团队历史记录只有索引，等打开正文再挂加载器。"""
+        record = isinstance(session, dict)
+        sid = session.get("session_id") if record else getattr(session, "session_id", None)
+        if not isinstance(sid, str) or not sid.strip():
             return
-        sid = str(getattr(session, "session_id", "") or "")
-        if not sid:
-            return
-        if self._session_manager is not None:
+        if not record and self._session_manager is not None:
             try:
                 self._session_manager._attach_loader(session)
             except Exception:  # noqa: BLE001 - 重载器挂接失败不影响归属登记

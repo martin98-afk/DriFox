@@ -1,7 +1,8 @@
 """在临时分发目录中启动实际桌面入口，通过文件监听器验证原窗口的热更新。
 
-运行 .venv/bin/python tools/verify_zero_reload.py [--stream | --stress] [--artifacts 输出目录]。
+运行 .venv/bin/python tools/verify_zero_reload.py [--stream | --stress | --history] [--artifacts 输出目录]。
 --stream 通过本机测试模型同时验证桌面与 IM 的实际消息投递。
+--history 在真实的侧栏点选会话，检查文件变更和异常回滚后仍然能切换。
 --stress 连续执行 50 次有效布局更新和 10 次回滚。
 不会写入开发工作树、载入用户配置或操作系统桌面。
 """
@@ -20,9 +21,9 @@ from contextlib import ExitStack
 from pathlib import Path
 
 
-def verify(artifacts: Path | None = None, *, stream: bool = False, stress: bool = False):
-    if stream and stress:
-        raise ValueError("流式对话和连续保存需要分别验证")
+def verify(artifacts: Path | None = None, *, stream: bool = False, stress: bool = False, history: bool = False):
+    if sum((stream, stress, history)) > 1:
+        raise ValueError("不同场景需要分别验证")
     project = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory(prefix="drifox-zero-") as directory, ExitStack() as stack:
         root = Path(directory).resolve()
@@ -43,7 +44,9 @@ def verify(artifacts: Path | None = None, *, stream: bool = False, stress: bool 
             (root / path).mkdir()
         from tools.eol_guard import write_text_keep_eol
 
-        if stream:
+        if history:
+            shutil.copy2(project / "tools/verify_zero_history.py", root / "tools")
+        elif stream:
             from tools.verify_zero_stream import loopback
 
             stack.enter_context(loopback(project, root))
@@ -59,7 +62,7 @@ def verify(artifacts: Path | None = None, *, stream: bool = False, stress: bool 
                 "import os, sys\n"
                 'if os.path.basename(sys.argv[0]) == "main.py" and len(sys.argv) == 1:\n'
                 "    from tools.verify_zero_reload import _observe\n"
-                f"    _observe(stream={stream!r}, stress={stress!r})\n"
+                f"    _observe(stream={stream!r}, stress={stress!r}, history={history!r})\n"
             ),
         )
         env = {
@@ -119,7 +122,7 @@ def verify(artifacts: Path | None = None, *, stream: bool = False, stress: bool 
         return json.loads(result.read_bytes())
 
 
-def _observe(*, stream=False, stress=False):
+def _observe(*, stream=False, stress=False, history=False):
     # 只有临时副本可以修改源码。此函数不从运行中的用户实例调用。
     root = Path.cwd().resolve()
     assert root.name.startswith("drifox-zero-") and (root / "observer/sitecustomize.py").is_file()
@@ -138,7 +141,11 @@ def _observe(*, stream=False, stress=False):
         app = QApplication.instance()
         assert app.platformName() == "offscreen"
         deadline = time.monotonic() + (165 if stress else 65)
-        if stream:
+        if history:
+            from tools.verify_zero_history import drive_history
+
+            steps = drive_history(app, root)
+        elif stream:
             from tools.verify_zero_stream import drive_stream
 
             steps = drive_stream(app, root)
@@ -755,5 +762,6 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--stress", action="store_true", help="连续更新工具栏并检查旧控件回收和信号次数")
     mode.add_argument("--stream", action="store_true", help="发送消息，在收到回复期间修改输入区，同时验证本机 IM")
+    mode.add_argument("--history", action="store_true", help="实际点击桌面历史会话侧栏")
     args = parser.parse_args()
-    print(json.dumps(verify(args.artifacts, stream=args.stream, stress=args.stress), ensure_ascii=False, indent=2))
+    print(json.dumps(verify(args.artifacts, stream=args.stream, stress=args.stress, history=args.history), ensure_ascii=False, indent=2))

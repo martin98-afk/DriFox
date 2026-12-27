@@ -43,6 +43,7 @@ class _ComponentWork:
     remaining: list[str]
     result: dict
     had_agents: bool
+    is_new_plugin: bool = False
 
 
 @dataclass
@@ -683,9 +684,11 @@ class PluginHostService:
     def _reload_themes_from_plugins(self):
         """插件系统初始化后，重新加载插件主题"""
         try:
-            from .dependencies import ui_theme
+            from .dependencies import appearance
 
-            ui_theme.theme_manager.reload()
+            if not appearance or not appearance.themes():
+                return
+            appearance.reload_themes()
             # 同时更新 Settings 中的主题选项
             from .dependencies import base_configuration
 
@@ -698,7 +701,7 @@ class PluginHostService:
             from .dependencies import base_settings
 
             settings = base_settings()
-            themes = ui_theme.theme_manager.list_themes()
+            themes = appearance.themes()
             current = settings.ui_theme_style.value
             from .dependencies import base_paths
             import orjson as json
@@ -1661,213 +1664,15 @@ class PluginHostService:
                 manifest=plugin.manifest, plugin_dir=plugin.path,
             )
         else:
-            self._release_plugin_host_resources(plugin.name)
+            errors = self._release_plugin_host_resources(plugin.name)
+            if getattr(plugin, "runtime", None) is not None:
+                plugin.runtime.reset(errors)
         return result
 
     def _reload_new_plugin(self, plugin_name: str) -> dict:
-        """增量加载新增插件的所有组件，不重启已有子系统
-
-        与 _reload_single_plugin 的区别：
-        - 由 _watch_loop 检测到全新插件时调用（emit "__NEW__"）
-        - 只扫描这一个插件目录（避免全量 rescan）
-        - 只注册/启动该插件新增的 LSP 服务器（不碰已有的）
-        - 不触发全量 rescan 也就不触发全量 reload_plugin_subsystems
-
-        Args:
-            plugin_name: 新增插件名
-
-        Returns:
-            dict: 各组件重载结果；key 集合基于 kernel.KNOWN_COMPONENTS 动态生成，
-            agents → int（数量），其余 → bool。新增组件类型时无需改此处。
-        """
-        from drifox_zero.kernel import KNOWN_COMPONENTS as _KC
-
-        # result 基于 KNOWN_COMPONENTS 动态生成：新增组件类型零改动（Task 7）
-        result: dict = {k: (0 if k == "agents" else False) for k in _KC}
-
-        try:
-            from .managers.plugin_manager import PluginManager
-
-            pm = PluginManager.get_instance()
-            if not pm.is_initialized():
-                logger.warning("[PluginHost] PluginManager not initialized, cannot reload")
-                return result
-
-            # 1. 只重新扫描这一个插件目录（不走全量 rescan）
-            # 重装快照：「先删后装」/「装同名前先有旧版」时，旧注册必须先清。
-            _legacy = pm.get_plugin(plugin_name)
-            legacy_components = (
-                dict(_legacy.components)
-                if _legacy is not None and isinstance(getattr(_legacy, "components", None), dict)
-                else {}
-            )
-            legacy_manifest = (
-                dict(_legacy.manifest)
-                if _legacy is not None and isinstance(getattr(_legacy, "manifest", None), dict)
-                else None
-            )
-            if pm.rescan_plugin(plugin_name) is False:
-                return result
-            self._apply_gate_changes(pm, plugin_name)
-
-            plugin = pm.get_plugin(plugin_name)
-            if not plugin:
-                logger.warning(f"[PluginHost] New plugin '{plugin_name}' not found after scan")
-                return result
-
-            if getattr(plugin, "disabled_by_user", False) is True:
-                if _legacy is not None and not plugin_inactive(_legacy):
-                    return self._deactivate_instance(_legacy)
-                return result
-            # P1/P2：版本/平台门禁闸口——被拦截的插件不进任何组件分派
-            if not self._load_gate(plugin):
-                if _legacy is not None and not plugin_inactive(_legacy):
-                    result = self._deactivate_instance(_legacy)
-                # 主题是纯文件数据（YAML + 资源），不执行插件代码，ThemeManager 的
-                # 目录直扫本就不过门禁。此处直接 return 会让 themes reloader 不跑 →
-                # UI 收不到 on_reload → 装纯主题插件时主题列表不刷新（要等下一次
-                # 别的插件热重载才突然出现）。故拦截后仍补一次主题源刷新。
-                if self._refresh_gated_plugin_theme_sources(plugin):
-                    result["themes"] = True
-                return result
-
-            comps = plugin.components
-            # 重装清理（同名插件此前已注册）：按「插件已删除」语义把旧注册清干净再加载。
-            # 不清理则 hooks/agents/commands/lsp 沿用旧注册（旧模块闭包），
-            # 重装后仍能被旧代码执行，且新代码的 hooks 可能被去重跳过。
-            if legacy_components:
-                from .loaders.runtime_component_loader import _LOADER_SPECS
-
-                # 仍存在的运行时组件自行事务替换；预先卸载会丢掉失败时可用的旧版。
-                legacy_components = {
-                    key: present for key, present in legacy_components.items()
-                    if key not in _LOADER_SPECS or not comps.get(key)
-                }
-                _scratch = {k: (0 if k == "agents" else False) for k in _KC}
-                if any(legacy_components.values()):
-                    self._cleanup_removed_plugin_components(
-                        plugin_name, legacy_components, _scratch, tuple(_KC), manifest=legacy_manifest,
-                        plugin_dir=getattr(_legacy, "path", None),
-                    )
-                logger.info(f"[PluginHost] 新插件「{plugin_name}」存在旧注册，已先执行完整卸载")
-            logger.info(f"[PluginHost] 检测到新插件「{plugin_name}」，执行增量加载")
-
-            # 2. 智能体 + hooks
-            if comps.get("agents") and self._agent_manager:
-                result["agents"] = self._agent_manager.reload_plugin_agents(plugin_name)
-                result["hooks"] = True  # agents 组件包含 hooks 重载
-                try:
-                    from .dependencies import builtin_commands
-
-                    builtin_commands.reload_agent_commands()
-                    result["commands"] = True
-                except (ImportError, Exception) as e:
-                    logger.error(f"[PluginHost] Failed to reload commands after agent change: {e}")
-
-            if comps.get("hooks") and not comps.get("agents") and self._agent_manager:
-                self._agent_manager.reload_plugin_hooks(plugin_name)
-                result["hooks"] = True
-
-            # 3. 命令
-            if comps.get("commands") and not result["commands"]:
-                try:
-                    # #25 问题 3：新装插件高频路径改按 source 精准重载，
-                    # 不再全表重建 + 全窗口快捷键重建（~2500ms 级）
-                    from .dependencies import builtin_commands
-
-                    builtin_commands.reload_plugin_commands(plugin_name)
-                    result["commands"] = True
-                except (ImportError, Exception) as e:
-                    logger.error(f"[PluginHost] Failed to reload commands: {e}")
-
-            # 4. 主题
-            if comps.get("themes"):
-                try:
-                    from .dependencies import base_configuration
-                    from .dependencies import ui_theme
-
-                    ui_theme.theme_manager.reload()
-                    base_configuration.update_theme_options()
-                    result["themes"] = True
-                except (ImportError, Exception) as e:
-                    logger.error(f"[PluginHost] Failed to reload themes: {e}")
-
-            # 5. 技能 / MCP：懒加载，只需标记
-            if comps.get("skills"):
-                from .dependencies import base_resources
-
-                base_resources.invalidate_skills_cache()
-            result["skills"] = bool(comps.get("skills"))
-            result["mcp"] = bool(comps.get("mcp"))
-
-            # 6. LSP：先移除旧服务再注册新服务（幂等，避免对已注册插件重复加载）
-            if comps.get("lsp"):
-                try:
-                    from .dependencies import lsp_manager
-
-                    lsp_mgr = lsp_manager.get_lsp_manager()
-                    # 先移除该插件已有的 LSP 服务器（若此前已加载），再注册新配置
-                    lsp_mgr.remove_plugin_servers(plugin_name)
-                    lsp_config = pm.get_plugin_lsp_config(plugin_name)
-                    if lsp_config:
-                        count = lsp_mgr.add_plugin_servers(
-                            plugin_name,
-                            lsp_config["config"],
-                            source_path=lsp_config.get("source", "") or "",
-                        )
-                        result["lsp"] = count > 0
-                    logger.info(f"[PluginHost] Plugin '{plugin_name}' LSP 增量加载完成")
-                except Exception as e:
-                    logger.error(f"[PluginHost] Plugin '{plugin_name}' LSP 增量加载失败: {e}")
-
-            # 7. UI 组件：增量加载，不重复加载已存在的插件
-            if comps.get("ui"):
-                try:
-                    from .dependencies import ui_registry
-
-                    result["ui"] = ui_registry().ensure_plugin_loaded(plugin_name, plugin.path)
-                except Exception as e:
-                    logger.error(f"[PluginHost] Plugin '{plugin_name}' UI 加载失败: {e}")
-
-            # 8. 其余组件：与 builtin_reloaders 同构的 kernel 分派
-            # 走内核注册表而非硬编码 if，保持单源真理（新增组件类型零改动）。
-            # 遍历 COMPONENT_ORDER（排除上方 1-7 已手工处理的组件），覆盖
-            # tools/providers/team_templates/model_adapters/loop_policies/
-            # storages/serializers/gateways 全部 registry 分派组件——
-            # 历史 bug：此处曾硬编码 3 项漏掉 gateways，卸载重装（__NEW__ 路径）
-            # 后 gateway 平台 def 不注册/adapter 不建/连接不启 → 机器人无响应。
-            from .builtin_reloaders import bind_runtime, register_builtin_reloaders
-            from drifox_zero.kernel import COMPONENT_ORDER, ReloadContext, get_reloader_registry
-
-            bind_runtime(self._agent_manager)
-            registry = get_reloader_registry()
-            register_builtin_reloaders(registry)  # 幂等
-            _MANUAL_STEPS = {"agents", "hooks", "commands", "themes", "skills", "mcp", "lsp", "ui"}
-            for comp in COMPONENT_ORDER:
-                if comp in _MANUAL_STEPS or not comps.get(comp):
-                    continue
-                reloaded = registry.reload(
-                    ReloadContext(
-                        plugin_name=plugin_name,
-                        plugin=plugin,
-                        component=comp,
-                        is_new_plugin=True,
-                    )
-                )
-                result[comp] = reloaded if reloaded is not None else False
-
-            logger.info(
-                f"[PluginHost] 新插件增量加载「{plugin_name}」完成: "
-                f"agents={result['agents']}, commands={result['commands']}, "
-                f"themes={result['themes']}, skills={result['skills']}, "
-                f"mcp={result['mcp']}, lsp={result['lsp']}, ui={result['ui']}, "
-                f"tools={result['tools']}, providers={result['providers']}, "
-                f"team_templates={result['team_templates']}"
-            )
-        except Exception as e:
-            logger.error(f"[PluginHost] Failed to reload new plugin '{plugin_name}': {e}")
-
-        return result
+        """新增事件也可能是同目录重装，不能在试载前释放仍可用的旧注册。"""
+        self._deferred_register_reloaders()
+        return self._reload_single_plugin(plugin_name, "__manifest__", is_new_plugin=True)
 
     @staticmethod
     def _load_gate(plugin) -> bool:
@@ -1914,9 +1719,10 @@ class PluginHostService:
             return False
         try:
             from .dependencies import base_configuration
-            from .dependencies import ui_theme
+            from .dependencies import appearance
 
-            ui_theme.theme_manager.reload()
+            if appearance:
+                appearance.reload_themes()
             base_configuration.update_theme_options()
             return True
         except Exception as e:
@@ -2009,7 +1815,7 @@ class PluginHostService:
         return list(dict.fromkeys(valid + auto))
 
     @staticmethod
-    def _release_plugin_host_resources(plugin_name: str) -> None:
+    def _release_plugin_host_resources(plugin_name: str) -> dict[str, str]:
         """回收插件在宿主级单例里留下的资源（删除/禁用路径共用，全部幂等）。
 
         与组件 reloader 的分工：reloader 管「某一组件类型的注册表」；本方法管
@@ -2020,49 +1826,59 @@ class PluginHostService:
         宿主单例引用，甚至继续被调用执行。历史上四项分散在 disable_plugin 与
         UI unload 里，走「删目录 / 市场卸载」的插件全部漏过。
         """
+        errors = {}
         if not plugin_name:
-            return
-        from .loaders import legacy_sdk
+            return errors
+        try:
+            from .loaders import legacy_sdk
 
-        legacy_sdk.release(plugin_name)
+            legacy_sdk.release(plugin_name)
+        except (Exception, SystemExit) as e:
+            errors["legacy_sdk"] = type(e).__name__
+            logger.warning(f"[PluginHost] 释放旧版 SDK 失败 ({plugin_name}): {e}")
         # 1) 后台子进程：可执行文件可能就在被删目录里，不回收即孤儿进程。
         # 在主线程摘除本代台账，后台线程只等待快照内的进程，避免误杀同名重装的新一代。
         try:
             from .dependencies import tools_process_registry
 
             tools_process_registry.ProcessRegistry.get_instance().retire_plugin(plugin_name)
-        except Exception as e:
+        except (Exception, SystemExit) as e:
+            errors["processes"] = type(e).__name__
             logger.warning(f"[PluginHost] 回收插件后台进程失败 ({plugin_name}): {e}")
         # 2) 贡献注册表：技能源/命令/智能体都是插件模块里的闭包
         try:
             from .registries.contribution_registry import ContributionRegistry
 
             ContributionRegistry.get_instance().unregister_source(plugin_name)
-        except Exception as e:
+        except (Exception, SystemExit) as e:
+            errors["contributions"] = type(e).__name__
             logger.warning(f"[PluginHost] 注销插件贡献失败 ({plugin_name}): {e}")
         # 3) 能力池订阅（事件/流订阅闭包）
         try:
             from drifox_zero.capabilities.registry import CapabilityRegistry
 
             CapabilityRegistry.get_instance().release_plugin(plugin_name)
-        except Exception as e:
+        except (Exception, SystemExit) as e:
+            errors["capabilities"] = type(e).__name__
             logger.warning(f"[PluginHost] 释放插件能力订阅失败 ({plugin_name}): {e}")
         # 4) UI 事件总线订阅
         try:
             from .dependencies import event_bus
 
             event_bus().unsubscribe_plugin(plugin_name)
-        except Exception as e:
+        except (Exception, SystemExit) as e:
+            errors["events"] = type(e).__name__
             logger.warning(f"[PluginHost] 退订插件事件失败 ({plugin_name}): {e}")
         # 5) 窗口级服务槽：以前只有插件自己在 unload_ui 里清，宿主不兜底，
         #    删除/禁用后 WindowServiceRegistry 仍指向已删插件的实例（按窗口取用会拿到幽灵对象）
         try:
-            from .dependencies import ui_window_services
+            from .dependencies import frontend_plugins
 
-            drained = ui_window_services.get_window_services().unregister_plugin(plugin_name)
+            drained = frontend_plugins.release(plugin_name) if frontend_plugins else 0
             if drained:
-                logger.info(f"[PluginHost] 已摘除插件 '{plugin_name}' 窗口服务 {len(drained)} 个")
-        except Exception as e:
+                logger.info(f"[PluginHost] 已摘除插件 '{plugin_name}' 窗口服务 {drained} 个")
+        except (Exception, SystemExit) as e:
+            errors["windows"] = type(e).__name__
             logger.warning(f"[PluginHost] 摘除插件窗口服务失败 ({plugin_name}): {e}")
         # 6) 子代理执行器：外部执行器（ACP 等）由插件注册，卸载后必须摘掉，
         #    否则残留工厂会被已删插件的类继续调用（幽灵执行器）。
@@ -2072,8 +1888,19 @@ class PluginHostService:
             n = subagent_executor_registry.SubAgentExecutorRegistry.get_instance().unregister_plugin(plugin_name)
             if n:
                 logger.info(f"[PluginHost] 已摘除插件 '{plugin_name}' 子代理执行器 {n} 个")
-        except Exception as e:
+        except (Exception, SystemExit) as e:
+            errors["executors"] = type(e).__name__
             logger.warning(f"[PluginHost] 摘除插件子代理执行器失败 ({plugin_name}): {e}")
+        return errors
+
+    @staticmethod
+    def _cleanup_error(ctx, outcome) -> str:
+        # LSP 卸载返回的是「移除了几个」，没有已启动的服务器也算清理完成。
+        if ctx.error:
+            return f"清理失败：{ctx.error}"
+        if outcome is False and ctx.component != "lsp":
+            return "组件清理未完成"
+        return ""
 
     def _cleanup_removed_plugin_components(
         self,
@@ -2127,7 +1954,12 @@ class PluginHostService:
             removed_components = {c: True for c in COMPONENT_ORDER}
 
         # 宿主级资源回收（子进程 / 贡献项 / 能力订阅 / 事件订阅）
-        self._release_plugin_host_resources(plugin_name)
+        from .managers.plugin_manager import PluginManager
+
+        pm = PluginManager._instance
+        current = pm.get_plugin(plugin_name) if pm is not None else None
+        runtime = getattr(current, "runtime", None)
+        errors = self._release_plugin_host_resources(plugin_name) or {}
 
         # 仅凭清单不能删除宿主或其它插件模块。缺少原始目录时跳过。
         if plugin_dir:
@@ -2143,14 +1975,10 @@ class PluginHostService:
         for comp in COMPONENT_ORDER:
             if not removed_components.get(comp):
                 continue
-            reloaded = registry.reload(
-                ReloadContext(
-                    plugin_name=plugin_name,
-                    plugin=None,
-                    component=comp,
-                    is_new_plugin=False,
-                )
-            )
+            ctx = ReloadContext(plugin_name, None, comp, False)
+            reloaded = registry.reload(ctx)
+            if error := self._cleanup_error(ctx, reloaded):
+                errors[comp] = error
             if comp in result_keys:
                 # agents 返回 int(数量)，其余 True/False — agents 删除归零
                 result[comp] = reloaded if reloaded is not None else False
@@ -2164,6 +1992,8 @@ class PluginHostService:
                 result["hooks"] = True
                 result["commands"] = True
 
+        if runtime is not None and (plugin_dir is None or current.path == plugin_dir):
+            runtime.reset(errors)
         logger.info(
             f"[PluginHost] Plugin '{plugin_name}' cleanup done via kernel: { {k: result[k] for k in result_keys} }"
         )
@@ -2196,9 +2026,11 @@ class PluginHostService:
             self.emit_plugin_changed(result, plugin_name, action="enabled")
             return result
         registry = get_reloader_registry()
-        reloaded = registry.reload(
-            ReloadContext(plugin_name=plugin_name, plugin=None, component=component, is_new_plugin=False)
-        )
+        ctx = ReloadContext(plugin_name, None, component, False)
+        reloaded = registry.reload(ctx)
+        plugin = pm.get_plugin(plugin_name)
+        if getattr(plugin, "runtime", None) is not None:
+            plugin.runtime.retire(component, self._cleanup_error(ctx, reloaded))
         # mcp 依赖 30s TTL 缓存失效懒生效；其余组件卸载即时
         pm.invalidate_mcp_cache()
         logger.info(f"[PluginHost] Plugin '{plugin_name}' component '{component}' disabled → unloaded={reloaded}")
@@ -2282,12 +2114,26 @@ class PluginHostService:
 
     def _run_components(self, work: _ComponentWork, batch: _ReloadBatch | None) -> None:
         from drifox_zero.kernel import ReloadContext, get_reloader_registry
+        from .managers.plugin_manager import PluginManager
 
         registry = get_reloader_registry()
+        pm = PluginManager.get_instance()
+        runtime = getattr(work.plugin, "runtime", None)
         while work.remaining:
             comp = work.remaining.pop(0)
-            target = work.plugin if work.plugin.has_component(comp) else None
-            outcome = registry.reload(ReloadContext(work.name, target, comp, False))
+            enabled = work.plugin.has_component(comp) and pm.is_component_enabled(work.name, comp)
+            target = work.plugin if enabled else None
+            ctx = ReloadContext(work.name, target, comp, work.is_new_plugin)
+            token = runtime.begin(comp) if runtime is not None and enabled else None
+            outcome = registry.reload(ctx)
+            if runtime is not None:
+                if enabled:
+                    # 0 个智能体是成功的空集；广播附带的 hooks/commands 位并非加载回执。
+                    ok = outcome is not False and outcome is not None
+                    retained = not ok and self._component_registered(work.name, comp) is True
+                    runtime.finish(comp, token, ok, error=ctx.error, retained=retained)
+                else:
+                    runtime.retire(comp, self._cleanup_error(ctx, outcome))
             work.result[comp] = (outcome or 0) if comp == "agents" else bool(outcome)
             if comp == "agents" and (target is not None or work.had_agents):
                 work.result["hooks"] = work.result["commands"] = True
@@ -2305,6 +2151,7 @@ class PluginHostService:
         previous_components: Optional[dict] = None,
         *,
         batch: _ReloadBatch | None = None,
+        is_new_plugin: bool = False,
     ) -> dict:
         """增量重载单个插件（不清除其他插件的数据）
 
@@ -2380,6 +2227,9 @@ class PluginHostService:
             # 在 rescan（拿到最新 manifest）之后、组件分派之前统一清除，
             # 防旧模块对象滞留导致热更新代码不生效。
             plugin_rescanned = pm.get_plugin(plugin_name)
+            if is_new_plugin and plugin_before is None and plugin_rescanned is None:
+                # 目录尚未写完或已经消失，不能凭空对同名插件执行全组件清理。
+                return result
             # 延迟中的编辑事件可能晚于停用操作送达。仍接受磁盘状态，禁止重挂已停用的代码。
             if getattr(plugin_rescanned, "disabled_by_user", False) is True:
                 # 设置同步可能先于文件事件到达，首次观察到停用必须撤销所有旧注册。
@@ -2430,8 +2280,7 @@ class PluginHostService:
             if not self._load_gate(plugin):
                 if not switched and plugin_before is not None and not plugin_inactive(plugin_before):
                     result = self._deactivate_instance(plugin_before)
-                # 同 _reload_new_plugin：主题是纯数据组件，拦截后仍须刷新主题源，
-                # 否则列表停留在旧快照（详见上方同款注释）。
+                # 主题是纯数据组件，拦截后仍须刷新主题源。
                 if self._refresh_gated_plugin_theme_sources(plugin):
                     result["themes"] = True
                 return result
@@ -2441,6 +2290,10 @@ class PluginHostService:
             # （builtin_reloaders._BUILTIN_REGISTERED 幂等保护，此处不重复）
             # 单组件、多组件、声明变更共用一次快照和一次分派；声明移除仅做清理。
             if component == "__manifest__":
+                runtime = getattr(plugin, "runtime", None)
+                if runtime is not None:
+                    runtime.issue("dispatch")
+                    runtime.issue("manifest")
                 requested = [c for c in COMPONENT_ORDER if plugin.has_component(c)]
             elif not component:
                 requested = [c for c in ("services", "ui", "tools") if plugin.has_component(c)]
@@ -2471,7 +2324,8 @@ class PluginHostService:
             ):
                 batch = None
             work = _ComponentWork(
-                plugin_name, plugin, [c for c in requested if c in _KC], result, bool(removed_components.get("agents"))
+                plugin_name, plugin, [c for c in requested if c in _KC], result,
+                bool(removed_components.get("agents")), is_new_plugin,
             )
             self._run_components(work, batch)
             if batch is not None and batch.current is work:
@@ -2501,6 +2355,9 @@ class PluginHostService:
                     f"合计={(_t_end - _t_start) * 1000:.0f}ms"
                 )
         except Exception as e:
+            runtime = getattr(locals().get("plugin_before"), "runtime", None)
+            if runtime is not None:
+                runtime.issue("dispatch", f"重载中断：{type(e).__name__}")
             logger.error(f"[PluginHost] Failed to reload plugin '{plugin_name}': {e}")
 
         return result
@@ -2796,9 +2653,9 @@ class PluginHostService:
                 # ProviderWatcher 无自身记忆，以注册表实际内容为准（对齐 scan_now 语义）
                 return f"plugin:{plugin_name}" in watcher._registry.provider_sources()
             if comp == "ui":
-                from .dependencies import ui_registry
+                from .dependencies import frontend_plugins
 
-                return ui_registry().is_loaded(plugin_name)
+                return bool(frontend_plugins and frontend_plugins.loaded(plugin_name))
         except Exception as e:
             logger.debug(f"[PluginHost] 组件注册探测失败: {plugin_name}/{comp}: {e}")
         return None
@@ -2841,9 +2698,10 @@ class PluginHostService:
         # 4. 重载主题
         try:
             from .dependencies import base_configuration
-            from .dependencies import ui_theme
+            from .dependencies import appearance
 
-            ui_theme.theme_manager.reload()
+            if appearance:
+                appearance.reload_themes()
             base_configuration.update_theme_options()
             result["themes"] = True
         except (ImportError, Exception) as e:

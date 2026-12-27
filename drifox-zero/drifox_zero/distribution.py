@@ -75,6 +75,23 @@ def bundled() -> dict[str, dict]:
     return result
 
 
+def implementations(role: str):
+    """以声明的契约名定位随包实现。实现所在的插件仍拥有对应的服务。"""
+    for provider, info in bundled().items():
+        actions = info["system_services"].get("implements", {})
+        if role in actions:
+            yield provider, f"service.{provider}:{actions[role]}"
+
+
+def runtime_contracts(name: str, manifest: dict) -> frozenset[str]:
+    """只为运行时依赖展开契约，当前清单可以收窄启动时已获准的范围。"""
+    original = bundled().get(name, {}).get("system_services", {})
+    requested = manifest.get("system_services", {}).get("uses", [])
+    if not isinstance(requested, list):
+        return frozenset()
+    return frozenset(cid for role in original.get("uses", ()) if role in requested for _, cid in implementations(role))
+
+
 @lru_cache(maxsize=1)
 def surfaces() -> dict[str, dict]:
     declared = {"default": {}, "runtime": {}}

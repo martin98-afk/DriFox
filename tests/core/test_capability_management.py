@@ -106,8 +106,8 @@ def test_prompt_hook_create_edit_disable_and_reload(env, monkeypatch):
     cfg, _, pm = env
     path = pm.get_global_hooks_file()
     hm = HookManager()
-    window = SimpleNamespace(backend=SimpleNamespace(hook_manager=hm))
-    monkeypatch.setattr("plugins.qt_frontend.window_registry.alive_window_instances", lambda: [window])
+    backend = SimpleNamespace(hook_manager=hm)
+    monkeypatch.setattr("plugins.conversation_engine.core.conversation.backend.ChatBackend.active_instances", lambda: (backend,))
     assert invoke(env, "save", "hook", "tests", body="完成后运行测试").success
     assert invoke(env, "save", "hook", "tests", event="PostToolUse", matcher="Edit", body="检查变更").success
     hooks = json.loads(path.read_text())["hooks"]
@@ -253,7 +253,7 @@ def test_end_reminder_from_empty_list_to_worker_injection(env, monkeypatch):
     hm = HookManager()
     backend = SimpleNamespace(hook_manager=hm, tool_executor=None)
     monkeypatch.setattr(
-        "plugins.qt_frontend.window_registry.alive_window_instances", lambda: [SimpleNamespace(backend=backend)]
+        "plugins.conversation_engine.core.conversation.backend.ChatBackend.active_instances", lambda: (backend,)
     )
     monkeypatch.setattr(chat_worker, "_check_team_member", lambda *args: False)
     listing = json.loads(executor.execute("manage_capabilities", {"action": "list", "kind": "hook"}).content)

@@ -43,7 +43,7 @@ def _make_widget(monkeypatch):
     w._reply_token = object()
     w._current_assistant_card = object()
     w._toggle_send_stop = lambda flag: setattr(w, "_stop_flag", flag)
-    w.backend = type("B", (), {"chat_engine": type("E", (), {"is_streaming": True})()})()
+    w.backend = type("B", (), {"engine_state": type("E", (), {"is_streaming": True})()})()
     w._get_session_model_config = lambda _sid: {}
     w._scheduled = []
     w._schedule_busy_send = lambda text, paths, behavior, preserve, hook_event=None: w._scheduled.append(
@@ -107,7 +107,7 @@ def test_idle_engine_does_not_treat_ui_flag_as_busy(monkeypatch):
     每一次正常发送都会被重投成排队/插话。
     """
     w = _make_widget(monkeypatch)
-    w.backend = type("B", (), {"chat_engine": type("E", (), {"is_streaming": False})()})()
+    w.backend = type("B", (), {"engine_state": type("E", (), {"is_streaming": False})()})()
     card, user_card = _FakeCard(), _FakeCard()
     w._current_assistant_card = card
 
@@ -117,7 +117,7 @@ def test_idle_engine_does_not_treat_ui_flag_as_busy(monkeypatch):
         "B",
         (),
         {
-            "chat_engine": type("E", (), {"is_streaming": False})(),
+            "engine_state": type("E", (), {"is_streaming": False})(),
             "send_message_to_engine": lambda *a, **k: (_ for _ in ()).throw(AssertionError("已走到直发段")),
         },
     )()
@@ -157,7 +157,7 @@ def test_failed_send_after_reentrant_switch_leaves_new_reply_intact(monkeypatch)
     w = _make_widget(monkeypatch)
     old, user, new = _FakeCard(), _FakeCard(), _FakeCard()
     w._current_assistant_card = old
-    w.backend.chat_engine.is_streaming = False
+    w.backend.engine_state.is_streaming = False
 
     def switch(*args, **kwargs):
         w._current_assistant_card = new

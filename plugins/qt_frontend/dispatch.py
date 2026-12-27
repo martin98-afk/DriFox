@@ -66,6 +66,22 @@ class QtDispatcher(QObject):
             self.delivered.disconnect(check)
 
 
+def watch_setting(item, callback):
+    """显式传递变更源，适配无界面的设置事件。销毁视图时撤销订阅。"""
+    from weakref import WeakMethod
+
+    channel = item.valueChanged
+    method = WeakMethod(callback)
+
+    def changed(*_):
+        slot = method()
+        if slot is not None and not sip.isdeleted(slot.__self__):
+            slot(item)
+
+    token = channel.connect(changed)
+    callback.__self__.destroyed.connect(lambda: channel.disconnect(token))
+
+
 def install_dispatcher():
     app = QCoreApplication.instance()
     if app is None:

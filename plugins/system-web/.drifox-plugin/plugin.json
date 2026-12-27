@@ -22,7 +22,8 @@
   },
   "capabilities": [
     "plugin.config.read",
-    "service.extension_host:plugin_config_store"
+    "service.extension_host:plugin_config_store",
+    "ui.url.open"
   ],
   "config_schema": {
     "title": "网页搜索 API Key",

@@ -14,7 +14,7 @@
 修复：`effective_render_quota` 按 1/dpr 收缩（dpr≤1 时行为完全不变）。
 """
 
-from plugins.foundation.infra.memory_governor import (
+from plugins.qt_frontend.utils.memory_governor import (
     _DPR_QUOTA_MIN,
     _MAX_RENDERED_CARDS,
     effective_render_quota,

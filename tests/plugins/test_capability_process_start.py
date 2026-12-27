@@ -12,19 +12,8 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def _fresh(monkeypatch):
-    # 桌面隔离仍会创建 QApplication，专门模拟无 GUI 的首启确认分支，避免离屏弹窗阻塞。
-    from PyQt5.QtWidgets import QApplication
-
-    from plugins.tool_runtime.capabilities import process_core
-
-    confirm = process_core._confirm_dialog
-
-    def headless_confirm(*args):
-        with monkeypatch.context() as ctx:
-            ctx.setattr(QApplication, "instance", staticmethod(lambda: None))
-            return confirm(*args)
-
-    monkeypatch.setattr(process_core, "_confirm_dialog", headless_confirm)
+    # 进程行为测试显式提供允许回执，不依赖显示器或用户操作。
+    monkeypatch.setattr("plugins.tool_runtime.dependencies.confirm_process", lambda *args: True)
     from drifox_zero.capabilities import bootstrap
     from plugins.tool_runtime.capabilities.process_registry import ProcessRegistry
     from drifox_zero.capabilities.registry import CapabilityRegistry
@@ -381,3 +370,10 @@ def _kill(pid: int) -> None:
             os.kill(pid, signal.SIGKILL)
     except Exception:
         pass
+
+
+def test_confirmation_fails_closed_without_a_frontend(monkeypatch):
+    from plugins.tool_runtime.capabilities.process_core import _confirm_dialog
+
+    monkeypatch.setattr("plugins.tool_runtime.dependencies.confirm_process", None)
+    assert not _confirm_dialog("test", ["executable"], "")

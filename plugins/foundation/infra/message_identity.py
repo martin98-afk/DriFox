@@ -128,24 +128,12 @@ def _query_providers(kind: str, ctx: Dict[str, Any]) -> str:
     kind: "name" | "avatar"。
     插件未加载 / 回调抛异常 → 视作未提供，继续下一个（绝不向上抛）。
     """
-    try:
-        from ..dependencies import ui_registry
+    from ..dependencies import frontend_identity
 
-        registry = ui_registry()
-        providers = (
-            registry.get_identity_name_providers() if kind == "name" else registry.get_identity_avatar_providers()
-        )
+    try:
+        return frontend_identity(kind, ctx) if frontend_identity else ""
     except Exception:
         return ""
-
-    for info in providers:
-        try:
-            value = info.resolve_func(ctx)
-        except Exception:
-            continue
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    return ""
 
 
 def resolve_identity(

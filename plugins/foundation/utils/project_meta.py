@@ -138,9 +138,9 @@ def _is_light_theme() -> bool:
     函数内导入。异常时回退深色，与 Colors 类默认值一致。
     """
     try:
-        from ..dependencies import ui_theme
+        from ..dependencies import appearance
 
-        return bool(ui_theme.theme_manager.is_light_theme())
+        return bool(appearance and appearance.light_mode())
     except Exception:
         return False
 

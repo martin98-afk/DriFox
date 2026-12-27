@@ -142,7 +142,7 @@ class _SwitchBackend:
         self._sessions = {"s-1": _CommitSession(False, False), "s-2": _CommitSession(False, False)}
         self._sessions["s-2"].session_id = "s-2"
 
-    def _session_by_id(self, sid):
+    def session_by_id(self, sid):
         return self._sessions.get(sid)
 
     def get_current_session(self):

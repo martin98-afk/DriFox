@@ -839,7 +839,10 @@ def _connection_feedback(name: str, error: str, *, on_demand: bool, config=None)
         hint = "请检查服务配置和运行状态。"
     if on_demand or recovery:
         try:
-            from ..dependencies import mcp_confirm_bar
+            from ..dependencies import dispatch, mcp_confirm_bar
+
+            if not mcp_confirm_bar or not dispatch.frontend_attached():
+                return
 
             if recovery:
                 mcp_confirm_bar.notify_connection_failure(name, hint, recovery)
@@ -1124,6 +1127,10 @@ class MCPClientManager:
         try:
             from ..dependencies import mcp_confirm_bar
 
+            from ..dependencies import dispatch
+
+            if not mcp_confirm_bar or not dispatch.frontend_attached():
+                raise PermissionError("未提供 MCP 启动确认能力")
             decision = await mcp_confirm_bar.ask_mcp_launch(conn.name, argv, source)
             if decision == "deny":
                 confirm_by_key(key, allow=False)

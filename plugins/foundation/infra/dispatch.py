@@ -232,6 +232,10 @@ class Timer:
         self._revision = 0
 
     @property
+    def interval_ms(self):
+        return self._interval
+
+    @property
     def active(self):
         return self._handle is not None
 

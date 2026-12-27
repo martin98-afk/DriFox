@@ -170,7 +170,7 @@ def test_idle_plugin_send_has_navigable_turn_after_reload(qapp, event):
         return True
 
     inst.backend = MagicMock()
-    inst.backend.chat_engine.is_streaming = False
+    inst.backend.engine_state.is_streaming = False
     inst.backend.send_message_to_engine.side_effect = send
     inst.session_manager.get_current_session.return_value = session
     for name in ("_sync_batch_structures", "_fix_new_card_message_index", "_advance_visible_batch_window",

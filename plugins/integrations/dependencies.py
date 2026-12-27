@@ -1,6 +1,6 @@
 """该组件使用的运行时契约。绑定不会加载提供方或保留过期实例。"""
 
-from drifox_zero.application import link
+from drifox_zero.application import link, optional
 
 agents = link("service.conversation_engine:agents")
 chat_engine = link("service.conversation_engine:chat_engine")
@@ -15,13 +15,12 @@ base_paths = link("service.foundation:paths")
 secret_store = link("service.foundation:secret_store")
 base_settings = link("service.foundation:settings")
 ui_configuration = link("service.foundation:config_items")
-ui_entries = link("service.qt_frontend:entries")
-ui_theme = link("service.qt_frontend:theme")
-theme_mode = link("service.qt_frontend:theme_mode")
-ui_windows = link("service.qt_frontend:windows")
 session_files = link("service.session_storage:session_files")
 storage = link("service.session_storage:storage")
 executors = link("service.tool_runtime:executors")
 sandbox = link("service.tool_runtime:sandbox")
 sandbox_config = link("service.tool_runtime:sandbox_config")
 dispatch = link("service.foundation:dispatch")
+appearance = optional("frontend.appearance")
+frontend_sync = optional("frontend.sync")
+theme_mode = optional("frontend.theme_mode")

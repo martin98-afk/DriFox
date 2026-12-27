@@ -43,17 +43,6 @@
     "service.foundation:settings",
     "service.foundation:startup_probe",
     "service.integrations:gateway_platform_registry",
-    "service.qt_frontend:card_manager",
-    "service.qt_frontend:config_form",
-    "service.qt_frontend:dispatch",
-    "service.qt_frontend:entries",
-    "service.qt_frontend:plugin_config_card",
-    "service.qt_frontend:plugin_webview",
-    "service.qt_frontend:registry",
-    "service.qt_frontend:tab_manager",
-    "service.qt_frontend:theme",
-    "service.qt_frontend:tray",
-    "service.qt_frontend:window_services",
     "service.session_storage:storage_registry",
     "service.tool_runtime:invocations",
     "service.tool_runtime:lsp_manager",
@@ -108,7 +97,16 @@
         "primary": true,
         "main_thread": true
       }
-    }
+    },
+    "uses": [
+      "frontend.active_view",
+      "frontend.appearance",
+      "frontend.legacy.config_form",
+      "frontend.legacy.dispatch",
+      "frontend.legacy.entries",
+      "frontend.legacy.tray",
+      "frontend.plugins"
+    ]
   },
   "reload_paths": {
     "contracts": [

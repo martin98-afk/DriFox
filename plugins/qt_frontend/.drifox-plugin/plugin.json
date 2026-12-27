@@ -26,6 +26,7 @@
     "service.conversation_engine:context_activity",
     "service.conversation_engine:context_policy_registry",
     "service.conversation_engine:conversation_activity",
+    "service.conversation_engine:hook_events",
     "service.conversation_engine:memory",
     "service.conversation_engine:message_merge",
     "service.conversation_engine:messages",
@@ -737,7 +738,23 @@
       "unescape_newlines",
       "restart_application"
     ],
-    "refresh": "refresh_views"
+    "refresh": "refresh_views",
+    "implements": {
+      "frontend.plugins": "frontend_plugins",
+      "frontend.appearance": "frontend_appearance",
+      "frontend.identity": "identity",
+      "frontend.active_view": "active_view",
+      "frontend.legacy.dispatch": "dispatch",
+      "frontend.legacy.entries": "entries",
+      "frontend.legacy.tray": "tray",
+      "frontend.legacy.config_form": "config_form",
+      "frontend.sync": "frontend_sync",
+      "frontend.theme_mode": "theme_mode",
+      "frontend.subagent": "subagent",
+      "frontend.hook_draft": "hook_draft",
+      "frontend.process_confirmation": "confirm_process",
+      "frontend.mcp": "mcp_confirm_bar"
+    }
   },
   "reload_paths": {
     "capabilities": [
@@ -798,6 +815,21 @@
       "services"
     ],
     "live_ui.py": [
+      "services"
+    ],
+    "messages.py": [
+      "services"
+    ],
+    "session_client.py": [
+      "services"
+    ],
+    "frontend.py": [
+      "services"
+    ],
+    "dispatch.py": [
+      "services"
+    ],
+    "session_events.py": [
       "services"
     ]
   }

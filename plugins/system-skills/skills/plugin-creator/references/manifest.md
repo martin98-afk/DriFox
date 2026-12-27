@@ -240,6 +240,9 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `session.interrupt` / `session.new` / `session.send` | 停流 / 新建会话 / 发消息驱动一轮对话（均入队语义；send 支持 mode=queue/skip/hook、ephemeral、`window_id` 与 `expected_session_id` 定向） | ui, tool |
 | `session.lifecycle` | 会话状态、所属窗口、后台事件与移除通知 | ui |
 | `session.handoff` | 在原请求成功结束后将文档与继续指令交给新会话 | tool |
+| `session.command` | 按客户端和会话 ID 管理对话、控制生成、回答问题和审批 | ui |
+| `session.state` | 查询协议、可选配置、所属会话列表及当前快照 | ui |
+| `session.events` | 订阅所属会话的增量事件并在卸载时自动退订 | ui |
 | `session.background` | 按插件和通道路由创建、恢复、配置、发送和停止后台会话，复用主程序会话调度 | ui |
 | `session.thread` | 值式接口字典。创建后台普通会话，按发起会话授权读取目标状态、可见正文和订阅状态变化 | tool |
 | `session.persist` | 把会话快照落库，不依赖窗口（headless 会话用） | ui |

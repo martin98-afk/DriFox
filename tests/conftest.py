@@ -280,3 +280,20 @@ def share_file_provider(monkeypatch):
         yield next(p for p in list_sync_content_providers() if p.provider_id == "file:share_records")
     finally:
         registry.unload_plugin("share-history")
+
+
+@pytest.fixture
+def local_session_client(qapp):
+    """经实际能力池连接桌面适配器与引擎。测试可在引擎侧单独替换模型或执行器。"""
+    from uuid import uuid4
+
+    from plugins.conversation_engine.services.clients import by_scope
+    from plugins.qt_frontend.session_client import SessionClient
+
+    scope = uuid4().hex
+    client = SessionClient(scope, None)
+    backend = by_scope(scope).backend
+    try:
+        yield client, backend
+    finally:
+        client.cleanup()

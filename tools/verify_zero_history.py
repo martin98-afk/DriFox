@@ -1,0 +1,102 @@
+"""在临时桌面实例中从 Servo 历史列表点击进入真实会话，覆盖清单变更与失败回滚。"""
+
+import json
+import time
+
+from tools.eol_guard import write_text_keep_eol as write
+
+
+def drive_history(app, root):
+    from drifox_zero.loaders.live_source import _retry, _sources
+    from plugins.extension_host.host import PluginHostService
+
+    def wait(fn, label, timeout=12):
+        start = time.monotonic()
+        while not fn():
+            if time.monotonic() - start > timeout:
+                raise TimeoutError(label)
+            yield 50
+
+    directory = root / "plugins/qt_frontend"
+    target = directory / "widgets/bottom_input_area.py"
+    source = target.read_text()
+    host = PluginHostService.get_instance()
+    while True:
+        windows = {type(w).__name__: w for w in app.allWidgets() if w.isVisible()}
+        tm, chat = windows.get("TabManagerWindow"), windows.get("OpenAIChatToolWindow")
+        if tm and chat and getattr(chat, "backend", None) and target in _sources and host._plugin_watcher_started:
+            if not host._watcher_suppressed():
+                break
+        yield 100
+    panel = tm._tab_panel
+    tm._update_shared_launcher()
+    yield from wait(lambda: getattr(panel, "_history_page", None) is not None, "没有挂载历史列表")
+    page = panel._history_page
+    yield from wait(lambda: page._ready and page.isVisible() and page._frame_received, "等待历史页首帧")
+    history = chat.history_manager
+    sessions = {"zero-first": "第一次历史对话", "zero-second": "第二次历史对话"}
+    for sid, title in sessions.items():
+        history.save_session(
+            title=title, session_id=sid, project=chat._current_project or "默认项目",
+            messages=[{"role":"user","content":title},{"role":"assistant","content":f"已收到 {title}"}],
+        )
+        history.flush()
+        assert history.get_session_by_session_id(sid)
+    chat._notify_history_data_changed()
+    page.refresh()
+    switches = []
+
+    def click(sid, stage):
+        title = sessions[sid]
+        js = """(() => {
+            const b = [...document.querySelectorAll('.pick')].find(x => x.title.split(' · ')[0] === %s);
+            if (!b) return false;
+            b.click();
+            return true;
+        })()""" % json.dumps(title)
+        fired = []
+        for _ in range(60):
+            page._view.page().runJavaScript(js, fired.append)
+            yield from wait(lambda: bool(fired), "历史列表脚本无响应", 3)
+            if fired.pop():
+                break
+            yield 100
+        else:
+            raise AssertionError(f"未找到历史条目 {title}")
+        yield from wait(lambda: chat.backend.selected_session_id == sid, f"历史点击未切换 {stage} {sid}", 5)
+        yield from wait(lambda: any(m.get("content") == f"已收到 {title}" for m in chat.backend.get_current_session().messages), "消息未恢复")
+        assert page is panel._history_page and chat is tm.get_current_window()
+        switches.append(stage)
+        tm.grab().save(str(root / f"stage-history-{stage}.png"))
+        print("history", switches, flush=True)
+
+    yield from click("zero-first", "startup")
+    write(target, source.replace("发送（Enter）", "历史切换验证"))
+    yield from wait(lambda: chat.input_area.send_btn.toolTip() == "历史切换验证", "前端没有更新")
+    yield from click("zero-second", "updated")
+    write(target, source + "\ndef invalid(:\n")
+    yield from wait(lambda: directory in _retry, "没有捕获错误修改")
+    yield from click("zero-first", "rollback")
+    write(target, source)
+    yield from wait(lambda: directory not in _retry, "恢复源码")
+    yield from click("zero-second", "restored")
+    # 模拟随包插件的已加载模块和授权同时迁移，旧实例仍需可用。
+    store = root / "plugins/session_storage"
+    loaded = store / "utils/history_manager.py"
+    manifest = store / ".drifox-plugin/plugin.json"
+    old = manifest.read_text()
+    changed = json.loads(old)
+    changed["capabilities"] = []
+    moved = loaded.with_suffix(".missing")
+    assert loaded in _sources
+    loaded.rename(moved)
+    try:
+        write(manifest, json.dumps(changed, ensure_ascii=False))
+        yield from wait(lambda: store in _retry, "没有捕获不兼容迁移")
+        yield from click("zero-first", "migration")
+    finally:
+        moved.rename(loaded)
+        write(manifest, old)
+    yield from wait(lambda: store not in _retry, "恢复服务清单")
+    yield from click("zero-second", "recovered")
+    write(root / "result.json", json.dumps({"history":switches}) + "\n")

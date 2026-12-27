@@ -35,6 +35,21 @@ _PARALLEL_EXECUTOR: Optional[ThreadPoolExecutor] = None
 _PARALLEL_MAX_WORKERS = 4
 
 
+HOOK_EVENT_ORDER = (
+    "BuildSystemPrompt",
+    "SessionStart",
+    "PreUserMessage",
+    "UserPromptSubmit",
+    "PostUserMessage",
+    "PreAssistantMessage",
+    "PreToolUse",
+    "PostToolUse",
+    "PostAssistantMessage",
+    "Stop",
+    "PluginChanged",
+)
+
+
 def _get_parallel_executor() -> ThreadPoolExecutor:
     """获取全局共享的 ThreadPoolExecutor，用于并行执行 hook"""
     global _PARALLEL_EXECUTOR

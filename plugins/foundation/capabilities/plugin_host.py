@@ -122,9 +122,10 @@ def enable_disable(host: Any, ctx: Any = None):
             # 全组件补载/清理 + plugin_changed（与插件市场同一封装，避免双通道）
             reload_components(host)(target, want)
             try:
-                from ..dependencies import ui_registry
+                from ..dependencies import frontend_plugins
 
-                ui_registry().refresh_sidebar_launcher()
+                if frontend_plugins:
+                    frontend_plugins.refresh_launcher()
             except Exception as e:  # noqa: BLE001 - 侧栏刷新失败不影响启停结果
                 logger.warning(f"[Capability:plugin.enable] 刷新侧栏失败 ({target}): {e}")
             box.update(ok=True, name=target, enabled=want, reason="")

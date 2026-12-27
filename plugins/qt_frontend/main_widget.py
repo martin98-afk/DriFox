@@ -4542,13 +4542,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         for plugin in pm.iter_load_order():
             if plugin.name not in enabled_names:
                 continue
-            # 前置插件不满足 → 不挂载界面（与组件 loader 同口径）。
-            # 只查 plugin_deps_reason 而非 load_blocked：平台/版本拦截的插件
-            # 历史上仍会挂 UI，本次不改变那部分既有行为。
-            if plugin.plugin_deps_reason:
-                logger.warning(
-                    f"[MainWidget] 跳过前置插件不满足的 UI 装载: {plugin.name}（{plugin.plugin_deps_reason}）"
-                )
+            if plugin.load_blocked or plugin.disabled_by_user:
                 continue
             # D9：ui 组件被整类停用的插件不挂载其界面扩展
             if not pm.is_component_enabled(plugin.name, "ui"):
@@ -4644,9 +4638,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         t0 = time.perf_counter()
         ok = False
         try:
-            from .ui_plugin_registry import UIPluginRegistry
+            from .dependencies import extensions_manager
 
-            ok = UIPluginRegistry.get_instance().ensure_plugin_loaded(name, path)
+            ok = extensions_manager().load_ui_if_current(name, path)
         except Exception as e:
             logger.error(f"[MainWidget] UI 插件 {name} 装载失败: {e}")
         cost_ms = (time.perf_counter() - t0) * 1000

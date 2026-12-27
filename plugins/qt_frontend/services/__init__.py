@@ -100,6 +100,13 @@ def register_system(services):
         from .api import register as register_api
 
         register_api(services)
+        from .. import frontend
+
+        services.provide("active_view", frontend.active_view)
+        services.provide("identity", frontend.identity)
+        services.provide("hook_draft", frontend.hook_draft)
+        services.provide("confirm_process", frontend.confirm_process)
+        services.provide("subagent", frontend.subagent)
         services.provide("launch", _launch)
         services.provide("preview", _preview)
         services.provide("refresh_views", _refresh_views)

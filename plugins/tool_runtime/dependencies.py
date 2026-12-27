@@ -1,6 +1,6 @@
 """该组件使用的运行时契约。绑定不会加载提供方或保留过期实例。"""
 
-from drifox_zero.application import link
+from drifox_zero.application import link, optional
 
 action_queue = link("service.conversation_engine:action_queue")
 agent_policy = link("service.conversation_engine:agent_policy")
@@ -37,12 +37,9 @@ base_tokens = link("service.foundation:tokens")
 oauth = link("service.integrations:oauth")
 provider = link("service.integrations:provider")
 sync = link("service.integrations:sync")
-common_dialogs = link("service.qt_frontend:common_dialogs")
-ui_dispatch = link("service.qt_frontend:dispatch")
-hook_setting_card = link("service.qt_frontend:hook_setting_card")
-mcp_confirm_bar = link("service.qt_frontend:mcp_confirm_bar")
-ui_registry = link("service.qt_frontend:registry")
-ui_window_services = link("service.qt_frontend:window_services")
-ui_windows = link("service.qt_frontend:windows")
 bind_imports = link("service.extension_host:bind_imports")
 dispatch = link("service.foundation:dispatch")
+frontend_subagent = optional("frontend.subagent")
+hook_draft = optional("frontend.hook_draft")
+confirm_process = optional("frontend.process_confirmation")
+mcp_confirm_bar = optional("frontend.mcp")

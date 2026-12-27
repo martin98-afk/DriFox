@@ -19,10 +19,10 @@ def _subscribe(*args, **kwargs):
     return subscribe(*args, **kwargs)
 
 
-def _activity():
+def _activity(name):
     from .clients import activity
 
-    return activity()
+    return activity(name)
 
 
 def _session_reader(pool, session_id: str, *fields: str):
@@ -54,7 +54,7 @@ def register_system(services):
         services.provide("session_command", _command)
         services.provide("session_state", _state)
         services.provide("session_subscribe", _subscribe)
-        services.interface("activity", _activity)
+        services.provide("activity", _activity)
         return
 
     if services.surface == "ui":

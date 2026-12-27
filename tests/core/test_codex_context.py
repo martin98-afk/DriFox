@@ -1120,7 +1120,11 @@ def test_summary_uses_worker_window_and_keeps_chat_connection(monkeypatch, summa
     def configure(worker):
         worker.llm_config = {**CONFIG, "API_KEY": "main-test-key", "API_URL": "https://main.invalid/v1"}
         worker._serialize_for_api = lambda msgs, *args: SimpleNamespace(messages=wire(msgs)[1])
-        backend = SimpleNamespace(_get_model_config=Window()._get_model_config, _hook_message_queue=queue.Queue())
+        from plugins.conversation_engine.services import clients
+
+        client = Window()
+        backend = SimpleNamespace(_get_model_config=client._get_model_config, _hook_message_queue=queue.Queue())
+        monkeypatch.setattr(clients, "by_backend", lambda owner: client if owner is backend else None)
         worker.tool_executor = SimpleNamespace(_backend=backend)
 
     client = MagicMock()
@@ -1140,7 +1144,7 @@ def test_summary_uses_worker_window_and_keeps_chat_connection(monkeypatch, summa
         chat = _make_worker(None, queue.Queue(), monkeypatch)
         configure(chat)
         activity = _SignalStub()
-        # 测试 worker 跳过了 Qt 初始化，直接写入信号替身，避免读取未绑定的 Qt 信号。
+        # 记录上下文活动，以验证摘要模型来自执行该轮的会话。
         chat.__dict__.update(context_activity=activity, context_checkpoint=_SignalStub())
         monkeypatch.setattr(chat, "_emit_compaction_status", lambda state: None)
         chat.__dict__["_chat_transport"].create_stream = main_stream

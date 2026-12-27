@@ -25,10 +25,6 @@
     "service.foundation:paths",
     "service.foundation:secret_store",
     "service.foundation:settings",
-    "service.qt_frontend:entries",
-    "service.qt_frontend:theme",
-    "service.qt_frontend:theme_mode",
-    "service.qt_frontend:windows",
     "service.session_storage:session_files",
     "service.session_storage:storage",
     "service.system-im:control",
@@ -109,6 +105,11 @@
       "get_gateway_data_dir",
       "get_group_history_store",
       "get_platform_manager"
+    ],
+    "uses": [
+      "frontend.appearance",
+      "frontend.sync",
+      "frontend.theme_mode"
     ]
   },
   "reload_paths": {

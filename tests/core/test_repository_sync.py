@@ -919,9 +919,9 @@ def test_manual_preferences_roundtrip(qtbot, monkeypatch, tmp_path):
     repo.read = Mock(return_value=(encode({"LLM": {"NotifyEnabled": True}}), "sha"))
     repo.write = Mock(return_value="changed")
     try:
-        assert not svc._auto_timer.isActive() and svc._watch_thread is None
+        assert not svc._auto_timer.active and svc._watch_thread is None
         svc.set_auto(True)
-        assert svc._auto_timer.interval() == 3600000
+        assert svc._auto_timer.interval_ms == 3600000
         svc.set_auto(False)
         with qtbot.waitSignal(svc.syncDone, timeout=4000) as done:
             svc.request_sync()

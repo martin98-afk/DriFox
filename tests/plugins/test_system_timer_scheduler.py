@@ -292,10 +292,10 @@ def _mount_window(reg, wid: str, session_id: str):
     win = MagicMock()
     win._window_id = wid
     win.session_manager.get_current_session.return_value.session_id = session_id
-    win.backend.chat_engine.is_streaming = False
-    win.backend._session_by_id.return_value = None
+    win.backend.engine_state.is_streaming = False
+    win.backend.session_by_id.return_value = None
     win.backend.session_runner.return_value = None
-    win.backend._internal_delivery_is_busy.return_value = False
+    win.backend.internal_delivery_is_busy.return_value = False
     win._session_in_window.return_value = False
     win._is_streaming = False
     win._deferred_send_pending = 0
@@ -372,7 +372,7 @@ class TestWindowResolve:
         win = MagicMock()
         win._window_id = "w-dead"
         win.session_manager.get_current_session.side_effect = RuntimeError("wrapped C/C++ object deleted")
-        win.backend.chat_engine.is_streaming = False
+        win.backend.engine_state.is_streaming = False
         win._is_streaming = False
         win._deferred_send_pending = 0
         self._reg._window_main_widgets = {"w-dead": win}
@@ -414,7 +414,7 @@ class TestBusyWindowGate:
 
         def fake_send(text, window_id, mode="queue", session_id=""):
             calls.append((window_id, text, mode))
-            win.backend.chat_engine.is_streaming = True
+            win.backend.engine_state.is_streaming = True
             return True
 
         s._send = fake_send
@@ -434,7 +434,7 @@ class TestBusyWindowGate:
         assert all(not t.get("firing") for t in s.list_tasks() if t["id"] in left)
 
         # 首轮结束（窗口转空闲）→ 下个 tick 发第二条，仍不连带第三条
-        win.backend.chat_engine.is_streaming = False
+        win.backend.engine_state.is_streaming = False
         s.tick(base + 6)
         assert [c[1] for c in calls][-1] == "⏰ 定时任务触发：第二条"
         assert len(calls) == 2
@@ -443,7 +443,7 @@ class TestBusyWindowGate:
 
     def test_busy_window_keeps_task_not_missed(self, timer_mod):
         s, win, calls = self._scheduler_with_send(timer_mod)
-        win.backend.chat_engine.is_streaming = True  # 已有别的轮次在跑
+        win.backend.engine_state.is_streaming = True  # 已有别的轮次在跑
         once = s.add_task("s1", "等空闲", delay_seconds=1)
         s.tick(time.monotonic() + 5)
         assert calls == [], "窗口忙时 queue 任务不得入队"
@@ -453,7 +453,7 @@ class TestBusyWindowGate:
     def test_loop_task_does_not_advance_while_busy(self, timer_mod):
         """循环任务被闸门拦下时 fire_at 不推进（否则本轮被静默吞掉）。"""
         s, win, calls = self._scheduler_with_send(timer_mod)
-        win.backend.chat_engine.is_streaming = True
+        win.backend.engine_state.is_streaming = True
         task = s.add_task("s1", "每分钟", interval_minutes=1)
         fire_at_before = s._tasks[task["id"]]["fire_at"]
         s.tick(time.monotonic() + 61)
@@ -464,7 +464,7 @@ class TestBusyWindowGate:
     def test_skip_mode_not_gated(self, timer_mod):
         """skip 语义是「忙时直接忽略」，不能改成排队等待。"""
         s, win, calls = self._scheduler_with_send(timer_mod)
-        win.backend.chat_engine.is_streaming = True
+        win.backend.engine_state.is_streaming = True
         s.add_task("s1", "跳过本次", delay_seconds=1, mode="skip")
         s.tick(time.monotonic() + 5)
         assert [c[2] for c in calls] == ["skip"], "skip 模式必须照常交给 session.send 判定"
@@ -517,9 +517,9 @@ class TestUnifiedSessionBackground:
         stub.install(monkeypatch, s)
         win = _mount_window(self._reg, "w1", "s-current")
         win._session_in_window = lambda sid: sid == "s-bg"
-        win.backend._session_by_id = lambda sid: object() if sid == "s-bg" else None
+        win.backend.session_by_id = lambda sid: object() if sid == "s-bg" else None
         win.backend.session_runner = lambda sid: object() if sid == "s-bg" else None
-        win.backend._internal_delivery_is_busy = lambda sid: bool(busy and sid == "s-bg")
+        win.backend.internal_delivery_is_busy = lambda sid: bool(busy and sid == "s-bg")
         return s, stub, win
 
     def test_background_session_task_fires(self, timer_mod, monkeypatch):
@@ -532,7 +532,7 @@ class TestUnifiedSessionBackground:
 
     def test_current_session_busy_does_not_block_background_task(self, timer_mod, monkeypatch):
         s, stub, win = self._mount_background(timer_mod, monkeypatch)
-        win.backend.chat_engine.is_streaming = True  # 窗口当前会话在流式
+        win.backend.engine_state.is_streaming = True  # 窗口当前会话在流式
         s.add_task("s-bg", "后台照发", delay_seconds=1)
         s.tick(time.monotonic() + 5)
         assert [c[1] for c in stub.sent] == ["⏰ 定时任务触发：后台照发"]
@@ -692,12 +692,15 @@ class TestProviderRealChain:
         reg = UIPluginRegistry.get_instance()
         s = _scheduler_mod(timer_mod).TimerScheduler()  # 构造无副作用，try 外建供 finally 兑底
         try:
+            from plugins.conversation_engine.services import clients
+
             self_win = MagicMock()
+            monkeypatch.setattr(clients, "by_scope", {self.WID: self_win}.get)
             self_win._window_id = self.WID
             self_win.backend._window_id = self.WID
             self_win.backend.owns_session.side_effect = lambda sid: sid == "s-real"
             self_win.session_manager.get_current_session.return_value.session_id = "s-real"
-            self_win.backend.chat_engine.is_streaming = False
+            self_win.backend.engine_state.is_streaming = False
             self_win._deferred_send_pending = 0
             self_win._is_streaming = False
             self_win._deferred_send_pending = 0

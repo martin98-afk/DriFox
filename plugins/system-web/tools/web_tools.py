@@ -403,16 +403,11 @@ def _webfetch_preview_target(tool_args: dict, result) -> str:
 
 
 def _webfetch_open_preview(url: str) -> None:
-    """点击标题 → 打开该网页。
+    """调用当前前端注册的打开网页能力，无可用前端时保留纯文本预览。"""
+    from drifox_zero.sdk import caps_for
 
-    不写死浏览器：走 QDesktopServices.openUrl 标准入口，浏览器插件的外链
-    重定向开着时自动落到内置浏览器，关着时交系统默认浏览器。运行时取模块
-    属性而非顶层 from-import，插件热重载后拿到的仍是当前代理。
-    """
-    import PyQt5.QtGui as _qtgui
-    from PyQt5.QtCore import QUrl
-
-    _qtgui.QDesktopServices.openUrl(QUrl(url))
+    if open_url := caps_for("ui.url.open", surface="ui"):
+        open_url(url)
 
 
 def register(registry):

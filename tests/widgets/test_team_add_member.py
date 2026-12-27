@@ -906,7 +906,7 @@ def test_spawn_team_member_window_inherits_builder_model(qapp):
 
     inst, sess, backend, fake_tm = _make_create_host()
     _make_builder_with_model(inst)
-    backend._session_by_id.return_value = sess
+    backend.session_by_id.return_value = sess
     inst.session_manager = None
     inst._resolve_model_config_for = MagicMock(side_effect=lambda cid, model: {"模型名称": model, "config_id": cid})
     inst._model_belongs_to_provider = MagicMock(return_value=True)

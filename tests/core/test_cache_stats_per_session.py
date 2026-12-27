@@ -75,8 +75,13 @@ class _CacheBackend:
         self.by_session: dict = {}
         self.worker = None
 
-    def get_current_worker(self):
-        return self.worker
+    def _engine_for_session(self, sid):
+        return SimpleNamespace(get_current_worker=lambda: self.worker)
+
+    def worker_state(self, sid, **kwargs):
+        from plugins.conversation_engine.services.clients import _worker_state
+
+        return _worker_state(self, sid, **kwargs)
 
     def get_last_cache_stats(self, session_id=None):
         return self.by_session.get(session_id)

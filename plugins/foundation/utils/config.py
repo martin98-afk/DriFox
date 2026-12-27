@@ -1237,9 +1237,9 @@ def update_theme_options():
     由 _reload_themes_from_plugins() 中的安全网在插件主题加载完成后统一恢复。
     """
     try:
-        from ..dependencies import ui_theme
+        from ..dependencies import appearance
 
-        themes = list(ui_theme.theme_manager.list_themes().keys())
+        themes = list(appearance.themes()) if appearance else []
         if themes:
             settings = Settings.get_instance()
             settings.ui_theme_style.validator.__init__(themes)

@@ -1,0 +1,110 @@
+"""已发现插件的进程内装卸回执。只保存组件名和诊断摘要，不持有入口、异常或宿主。"""
+
+from threading import Lock
+
+
+def gate_reason(plugin) -> str:
+    if plugin.manifest_pending:
+        return "等待有效的插件清单"
+    if not plugin.platform_compatible:
+        return "当前平台不兼容"
+    if not plugin.version_compatible:
+        return plugin.version_reason or "宿主版本不兼容"
+    if not plugin.api_compatible:
+        return plugin.api_reason or "插件 API 版本不兼容"
+    return plugin.deps_conflict_reason or plugin.plugin_deps_reason
+
+
+class PluginRuntime:
+    """同一来源重扫复用；切换来源、移除或重启不继承。每个组件只保留最后一次结果。"""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._pending: dict[str, object] = {}
+        self._results: dict[str, str] = {}
+        self._issues: dict[str, str] = {}
+        self._cleanup: dict[str, str] = {}
+
+    def begin(self, component: str) -> object:
+        with self._lock:
+            token = self._pending[component] = object()
+            return token
+
+    def finish(self, component: str, token: object, ok: bool, *, error: str = "", retained: bool = False):
+        with self._lock:
+            # 回调可以重入同一个加载器，甚至导致插件被卸载。迟到的旧结果不能覆盖新一代。
+            if self._pending.get(component) is not token:
+                return
+            self._pending.pop(component)
+            if ok:
+                self._results[component] = "active"
+                self._issues.pop(component, None)
+            else:
+                self._results[component] = "retained" if retained else "failed"
+                self._issues[component] = error or "组件加载失败"
+
+    def issue(self, key: str, reason: str = ""):
+        with self._lock:
+            if reason:
+                self._issues[key] = reason
+            else:
+                self._issues.pop(key, None)
+
+    def retire(self, component: str, error: str = ""):
+        with self._lock:
+            self._pending.pop(component, None)
+            self._results.pop(component, None)
+            self._issues.pop(component, None)
+            if error:
+                self._cleanup[component] = error
+            else:
+                self._cleanup.pop(component, None)
+
+    def reset(self, cleanup: dict[str, str] | None = None):
+        with self._lock:
+            self._pending.clear()
+            self._issues.clear()
+            self._results.clear()
+            self._cleanup = dict(cleanup or {})
+
+    def snapshot(self, plugin, enabled: bool, disabled: frozenset) -> dict:
+        # 不查加载器、不启动 watcher，不把广播位或「声明了组件」当作注册成功。
+        reason = gate_reason(plugin)
+        wanted = {c for c, present in plugin.components.items() if present}
+        eligible = {c for c in wanted if f"{plugin.name}:{c}" not in disabled}
+        with self._lock:
+            components = {
+                c: ("loading" if c in self._pending else self._results.get(c, "unknown"))
+                for c in sorted(eligible)
+            }
+            issues = {k: v for k, v in self._issues.items() if k in eligible or k in ("manifest", "dispatch")}
+            cleanup = self._cleanup.copy()
+        if not enabled or reason:
+            components = dict.fromkeys(components, "stopped" if not enabled else "blocked")
+            issues.clear()
+        values = set(components.values())
+        if cleanup:
+            state = "cleanup_failed"
+        elif not enabled:
+            state = "stopped"
+        elif reason:
+            state = "blocked"
+        elif "loading" in values:
+            state = "loading"
+        elif issues:
+            state = "degraded" if values & {"active", "retained"} else "failed"
+        elif wanted and not eligible:
+            state = "stopped"
+            reason = "所有组件均已停用"
+        elif "active" not in values:
+            state = "discovered"
+        else:
+            state = "partial" if "unknown" in values else "active"
+        components.update(dict.fromkeys(sorted(wanted - eligible), "disabled"))
+        return {
+            "enabled": enabled,
+            "state": state,
+            "reason": reason if enabled else "",
+            "components": components,
+            "issues": {**issues, **cleanup},
+        }

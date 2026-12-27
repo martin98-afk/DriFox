@@ -540,7 +540,28 @@ def _restart():
     return exports(app_restart, "restart_application")
 
 
+def _frontend_plugins():
+    from .. import frontend
+
+    return exports(frontend, "available", "load", "loaded", "reload", "unload", "release", "refresh_launcher", "settings_registered", "register_settings", "remove_settings")
+
+
+def _frontend_appearance():
+    from .. import frontend
+
+    return exports(frontend, "themes", "light_mode", "reload_themes", "refresh_fonts", "refresh_theme")
+
+
+def _frontend_sync():
+    from .. import frontend
+
+    return exports(frontend, "sync_directory", "sync_directories", "sync_files")
+
+
 def register(services):
+    services.interface("frontend_sync", _frontend_sync)
+    services.interface("frontend_appearance", _frontend_appearance)
+    services.interface("frontend_plugins", _frontend_plugins)
     services.interface("restart", _restart)
     services.provide("tab_manager", _tab_manager)
     services.provide("tray", _tray)

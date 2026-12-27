@@ -148,42 +148,11 @@ def reset_hosts() -> None:
 
 
 def active_main_widget() -> Any:
-    """当前活跃对话窗口（多标签下 = 用户此刻所在标签页）。
+    """旧 UI 扩展当前绑定的视图。后台调用没有活动视图。"""
+    from ..dependencies import active_view
 
-    ★ 不能用 ``UIPluginRegistry._main_widget``：它由窗口 __init__ 的
-    ``set_main_widget(self)`` 写入，语义是「最后构造的窗口」= 最新标签页，
-    切标签页不会更新。历史 bug：全局卡（历史会话页等）在主线程回调里经
-    ``caps_for`` 取 host 时拿到最新标签页，加载会话 / 切项目 / 新建会话
-    全部作用到错误标签页。
-
-    解析顺序：TabManagerWindow 当前选中 → _main_widget → 任一已登记窗口。
-    """
-    from ..dependencies import dispatch
-
-    if not dispatch.frontend_attached():
-        return None
     try:
-        from ..dependencies import tab_manager
-
-        tm = tab_manager()
-        if tm is not None:
-            win = tm.get_current_window()
-            if host_alive(win):
-                return win
-    except Exception:
-        pass
-    try:
-        from ..dependencies import ui_registry
-
-        reg = ui_registry()
-        cached = getattr(reg, "_main_widget", None)
-        if host_alive(cached):
-            return cached
-        # 缓存窗口已销毁时逐个探活：拿死引用比拿 None 更害人（能力静默失效）
-        for win in (getattr(reg, "_window_main_widgets", None) or {}).values():
-            if host_alive(win):
-                return win
-        return None
+        return active_view() if active_view else None
     except Exception:
         return None
 

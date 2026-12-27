@@ -59,7 +59,7 @@ def test_base_engine_default_and_none():
     assert executor.finalize_stop.call_args_list[-1] == call(timeout_ms=None)
 
 
-def test_background_finalize_path_explicit_none():
+def test_background_finalize_path_explicit_none(local_session_client, monkeypatch):
     """主线程取走旧 worker，只有后台线程执行不限短时的 finalize。"""
     from threading import Event, current_thread
 
@@ -75,12 +75,14 @@ def test_background_finalize_path_explicit_none():
 
     executor = MagicMock()
     executor.finalize_stopped_worker.side_effect = finalize
+    client, backend = local_session_client
+    monkeypatch.setattr(backend, "_chat_engine", SimpleNamespace(is_streaming=False, conversation_executor=executor))
     emitted = MagicMock(side_effect=lambda *args: finished.set())
     win = SimpleNamespace(
         _reply_token=object(),
         _finalized_reply=None,
         _interrupt_complete=SimpleNamespace(emit=emitted),
-        backend=SimpleNamespace(chat_engine=SimpleNamespace(conversation_executor=executor)),
+        backend=client,
     )
     OpenAIChatToolWindow._launch_background_finalize(win)
     OpenAIChatToolWindow._launch_background_finalize(win)

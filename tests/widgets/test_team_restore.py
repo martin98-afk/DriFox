@@ -462,7 +462,7 @@ class TestTeamRestoreLogic:
         win._is_destroyed = False
         win._is_streaming = False
         win.backend = MagicMock()
-        win.backend.chat_engine = MagicMock()
+        win.backend.engine_state = MagicMock()
         win.backend.tool_executor = MagicMock()
         win._cache_current_session_cards = MagicMock()
         win._batch_cards = []
@@ -513,7 +513,7 @@ class TestTeamRestoreLogic:
             win._team_run_id = team_run_id
             win._session_dirty = False
             win.backend = MagicMock()
-            win.backend.chat_engine = MagicMock()
+            win.backend.engine_state = MagicMock()
             win.backend.tool_executor = MagicMock()
             win._cache_current_session_cards = MagicMock()
             win._batch_cards = []
@@ -1326,7 +1326,7 @@ class TestCommandShortcutDestroyedGuard:
 class TestTeamRestoreReuseOriginalRun:
     """恢复团队：复用原 run_id + 既有成员会话，合并所有会话快照；不新建团队/会话。"""
 
-    def test_restore_unions_partial_snapshots_and_reuses_sessions(self):
+    def test_restore_unions_partial_snapshots_and_reuses_sessions(self, local_session_client):
         _ensure_qapp()
         from unittest.mock import MagicMock, patch
 
@@ -1358,8 +1358,7 @@ class TestTeamRestoreReuseOriginalRun:
         tm.get_template_for_run_id.return_value = None
         win._get_team_manager.return_value = tm
         win._create_team_member_session = MagicMock()
-        win.backend = MagicMock()
-        win.backend._owned_session_ids = set()
+        win.backend, _ = local_session_client
 
         with patch("plugins.qt_frontend.main_widget.InfoBar"):
             OpenAIChatToolWindow._on_team_restore_requested(win, "run-1")
@@ -1380,5 +1379,5 @@ class TestTeamRestoreReuseOriginalRun:
                 joined.add((sid, agent, rid))
         assert ("s-leader", "leader", "run-1") in joined, f"快照缺 leader 也必须用既有会话登记: {joined}"
         assert ("s-plan", "plan", "run-1") in joined, f"plan 应登记原会话: {joined}"
-        assert win.backend._owned_session_ids == {"s-leader", "s-plan"}
+        assert win.backend.owned_session_ids == {"s-leader", "s-plan"}
         tm.set_leader_window_id.assert_called_once_with("s-leader")

@@ -69,6 +69,7 @@
 - `LoopTimer`
 - `MODEL_TIERS`
 - `MODES`
+- `MainTimer`
 - `MaskDialogBase`
 - `McpListBridge`
 - `Member`
@@ -102,6 +103,7 @@
 - `SegmentedWidget`
 - `SerializeContext`
 - `SerializeResult`
+- `ServiceEvent`
 - `ServoView`
 - `SessionStartEvent`
 - `SettingsWebPage`
@@ -156,9 +158,11 @@
 - `create_input_context`
 - `create_quota_job`
 - `current_request`
+- `delay_on_main`
 - `diff_file_state`
 - `ensure_bubble_contrast`
 - `find_turn_index`
+- `frontend_attached`
 - `generate_multi_file_diff_html`
 - `get_font_family_css`
 - `get_icon`
@@ -172,6 +176,7 @@
 - `isDarkTheme`
 - `is_command_failure`
 - `is_light_theme`
+- `is_main_thread`
 - `legacy_platform`
 - `legacy_platforms`
 - `load_icon_resources`

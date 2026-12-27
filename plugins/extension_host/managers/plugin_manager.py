@@ -56,6 +56,7 @@ from drifox_zero.deps_loader import check_platform, ensure_deps_on_path
 from ..dependencies import startup_probe
 from ..dependencies import safe_mode
 from ..dependencies import mcp_sdk_bootstrap
+from ..runtime_status import PluginRuntime
 
 # 插件名合法字符：首字符必须为字母或数字，后续允许字母数字与 _ . -
 # 严禁路径分隔符与 `..`（plugin_name 会参与配置存储路径拼接，见 plugin_config_store）
@@ -304,6 +305,7 @@ class PluginInfo:
     disabled_by_user: bool = field(default=False, compare=False)
     # 上次有效清单只能维持已运行的实例，不能作为停用后重新启动的授权依据。
     manifest_pending: bool = field(default=False, compare=False)
+    runtime: PluginRuntime = field(default_factory=PluginRuntime, repr=False, compare=False)
     # icon_config 解析缓存（实例级）：重扫/热重载/安装/更新走 _scan_one_plugin_dir
     # 或 _plugin_info_from_cached 重建实例，缓存随旧实例丢弃，无需主动失效钩子
     _icon_config_cache: Any = field(default=_ICON_CONFIG_UNRESOLVED, repr=False, compare=False)
@@ -1084,6 +1086,7 @@ class PluginManager:
                         group[name] = replace(old, manifest_pending=True)
                     else:
                         group[name] = old
+                    old.runtime.issue("manifest", "清单暂不可用，保留上次有效清单")
                     retained.add(name)
                     logger.warning(f"[PluginManager] {name} 的清单暂不可用，保留上次成功加载的版本")
         self._discovery_candidates = groups
@@ -1443,6 +1446,7 @@ class PluginManager:
             if old.disabled_by_user or name not in disabled:
                 # 下次启动必须重读清单，避免残留旧版本的发现缓存。
                 self._invalidate_discovery_cache()
+                old.runtime.issue("manifest", "清单暂不可用，保留上次有效清单")
                 return False
             # 半写清单不能阻止外部停用。保留宿主手中的旧对象供逆序卸载，禁止试载半成品。
             before = self._blocked_names()
@@ -1554,6 +1558,20 @@ class PluginManager:
         """检查插件是否启用"""
         return name in self._get_enabled_set()
 
+    def runtime_snapshot(self, name: str) -> dict | None:
+        """读取已有装卸回执，不加载插件、不触发扫描。"""
+        plugin = self.get_plugin(name)
+        if plugin is None:
+            return None
+        enabled = self.is_enabled(name) and not plugin.disabled_by_user
+        return plugin.runtime.snapshot(plugin, enabled, self.disabled_keys())
+
+    def load_ui_if_current(self, name: str, path: Path) -> bool:
+        """分帧等待后重验来源和开关，不能把刚停用或已替换的插件挂回界面。"""
+        plugin = self.get_plugin(name)
+        if plugin is None or plugin.path != path or not self.is_enabled(name):
+            return False
+        return self._load_plugin_ui(name)
     def enable_plugin(self, name: str, load_components: bool = True):
         """启用插件（配置持久化，调用方需触发各子系统 reload）
 
@@ -1683,12 +1701,13 @@ class PluginManager:
                 return
             if run_on_main_thread(_run):
                 return
-            logger.warning(f"[PluginManager] 启用插件组件加载未能投递主线程 ({name})，回退 UI+工具加载")
         except Exception as e:
-            logger.warning(f"[PluginManager] 启用插件时全组件加载失败，回退 UI+工具加载 ({name}): {e}")
-        # 兜底：保持历史加载面
-        self._load_plugin_ui(name)
-        self._rescan_plugin_tools(name, enabled=True)
+            logger.warning(f"[PluginManager] 启用插件组件加载失败 ({name}): {e}")
+        # 投递失败时不能越过主线程执行 Qt 操作，更不能把半套注册当作已就绪。
+        plugin = self.get_plugin(name)
+        if plugin is not None:
+            plugin.runtime.issue("dispatch", "未能在主线程加载组件，请重试")
+        logger.warning(f"[PluginManager] 未完成插件组件加载: {name}")
 
     def _unload_plugin_components(self, name: str) -> None:
         """禁用路径：按「插件已删除」语义卸载该插件全部组件 + 宿主级资源（幂等）。
@@ -1731,14 +1750,11 @@ class PluginManager:
                 return
             if run_on_main_thread(_run):
                 return
-            logger.warning(
-                f"[PluginManager] 禁用插件组件卸载未能投递主线程 ({name})，回退 UI+工具清理"
-            )
         except Exception as e:
-            logger.warning(f"[PluginManager] 禁用插件时全组件卸载失败，回退 UI+工具清理 ({name}): {e}")
-        # 兜底：至少保持历史清理面（UI + 工具），不让禁用整体失败
-        self._unload_plugin_ui(name)
-        self._rescan_plugin_tools(name, enabled=False)
+            logger.warning(f"[PluginManager] 禁用插件时全组件卸载失败 ({name}): {e}")
+        if plugin is not None:
+            plugin.runtime.retire("dispatch", "未能在主线程卸载组件，请重试")
+        logger.warning(f"[PluginManager] 未完成插件组件卸载: {name}")
 
     def _rescan_plugin_tools(self, name: str, enabled: bool) -> None:
         """插件启停后精准对齐工具注册（工具插件随启停热生效）。
@@ -1759,31 +1775,37 @@ class PluginManager:
         except Exception as e:
             logger.warning(f"[PluginManager] 插件工具重扫失败: {e}")
 
-    def _load_plugin_ui(self, name: str):
-        """加载指定插件的 UI 组件"""
+    def _load_plugin_ui(self, name: str) -> bool:
+        """界面首次装载与扫描补载使用相同的门禁和成功判据。"""
         plugin = self._plugins.get(name)
-        if plugin is None or not plugin.has_component("ui") or plugin.load_blocked or plugin.disabled_by_user:
-            return
-        # D9：ui 组件被整类停用时不再挂载（插件的浮动卡/侧边栏等槽位随之消失）
+        if plugin is None or not plugin.has_component("ui") or plugin_inactive(plugin):
+            return False
         if not self.is_component_enabled(name, "ui"):
-            logger.debug(f"[PluginManager] ui 组件已停用，跳过加载: {name}")
-            return
-        # 只有需要实际导入 UI 时才等待 MCP 首导。
+            return False
+        from ..dependencies import frontend_plugins
+
+        if not frontend_plugins:
+            return False
         self._prepare_mcp_imports(name)
         mcp_sdk_bootstrap.wait_warmup()
+        token = plugin.runtime.begin("ui")
         try:
-            from ..dependencies import ui_registry
-        except ImportError:
-            return
-        ui_registry().ensure_plugin_loaded(name, plugin.path)
+            loaded = frontend_plugins.load(name, plugin.path)
+        except (Exception, SystemExit) as exc:
+            plugin.runtime.finish("ui", token, False, error=type(exc).__name__)
+            logger.warning(f"[PluginManager] 界面加载失败 ({name}): {exc}")
+            return False
+        plugin.runtime.finish("ui", token, bool(loaded))
+        return bool(loaded)
 
     def _unload_plugin_ui(self, name: str):
         """卸载指定插件的 UI 组件"""
         try:
-            from ..dependencies import ui_registry
+            from ..dependencies import frontend_plugins
         except ImportError:
             return
-        ui_registry().unload_plugin(name)
+        if frontend_plugins:
+            frontend_plugins.unload(name)
 
     def _get_enabled_set(self) -> set:
         """从 Settings 读取已启用的插件名集合"""
@@ -2058,6 +2080,9 @@ class PluginManager:
                 api_reason=api_reason,
                 manifest_warnings=schema_warnings,
             )
+            # 组件重扫会重建 PluginInfo；仅同一目录、同一来源继承本进程的回执。
+            if old is not None and old.path == info.path and old.plugin_type == info.plugin_type:
+                info.runtime = old.runtime
             if activate:
                 self._activate_discovery(info)
             return info
@@ -2095,10 +2120,9 @@ class PluginManager:
                 if config_schema is None or plugin_name in getattr(self, "_pending_config_cards", {}):
                     return
                 # UI 注册表有独立生命周期，不能因为解析缓存命中而漏补已丢失的卡。
-                from ..dependencies import ui_registry
+                from ..dependencies import frontend_plugins
 
-                card = ui_registry().get_region_entry("settings:plugins", f"{plugin_name}-config")
-                if card and card.plugin_name == plugin_name and card.metadata.get("auto_config_card"):
+                if not frontend_plugins or frontend_plugins.settings_registered(plugin_name):
                     return
         else:
             config_schema = parse_config_schema(plugin_name, raw)
@@ -2153,25 +2177,14 @@ class PluginManager:
         pending = getattr(self, "_pending_config_cards", None)
         if not pending:
             return 0
-        try:
-            from ..dependencies import ui_registry
-            from ..dependencies import plugin_config_card
-        except ImportError as e:
-            # UI 栈不可用（headless/纯后端进程）：保留 pending，等真正需要时再回放
-            logger.debug(f"[PluginManager] 设置卡回放跳过（UI 栈不可用）: {e}")
-            return 0
+        from ..dependencies import frontend_plugins
 
-        registry = ui_registry()
+        if not frontend_plugins or not frontend_plugins.available():
+            return 0
         count = 0
         for plugin_name, config_schema in list(pending.items()):
             try:
-                registry.register_settings_card(
-                    plugin_name,
-                    f"{plugin_name}-config",
-                    config_schema.title,
-                    plugin_config_card.make_card_class(plugin_name),
-                    metadata={"auto_config_card": True},
-                )
+                frontend_plugins.register_settings(plugin_name, config_schema.title)
                 count += 1
             except Exception as e:
                 logger.warning(f"[PluginManager] config_schema 设置卡注册失败({plugin_name}): {e}")
@@ -2202,12 +2215,10 @@ class PluginManager:
         except Exception as e:
             logger.warning(f"[PluginManager] config_schema 清理失败({plugin_name}): {e}")
         try:
-            from ..dependencies import ui_registry
+            from ..dependencies import frontend_plugins
 
-            from ..dependencies import dispatch
-
-            if dispatch.frontend_attached():
-                ui_registry().unregister_auto_config_cards(plugin_name)
+            if frontend_plugins:
+                frontend_plugins.remove_settings(plugin_name)
         except Exception as e:
             logger.warning(f"[PluginManager] config_schema 设置卡清理失败({plugin_name}): {e}")
 

@@ -17,7 +17,7 @@ def _make_widget(*, ui_streaming: bool, engine_streaming):
     """构造最小 widget：__new__ 绕过 Qt 初始化，仅注入判定链路依赖的属性"""
     w = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     engine = None if engine_streaming is None else type("E", (), {"is_streaming": engine_streaming})()
-    w.backend = type("B", (), {"chat_engine": engine})()
+    w.backend = type("B", (), {"engine_state": engine})()
     w._is_streaming = ui_streaming
     from unittest.mock import Mock
 

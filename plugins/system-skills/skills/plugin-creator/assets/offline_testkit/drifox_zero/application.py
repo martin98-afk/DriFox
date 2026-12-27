@@ -9,7 +9,7 @@ from pathlib import Path
 
 from drifox_zero.capabilities.bootstrap import ensure_runtime
 from drifox_zero.capabilities.registry import CapabilityRegistry
-from drifox_zero.distribution import bundled, root
+from drifox_zero.distribution import bundled, implementations, root
 
 
 def exports(source, *names: str, **aliases: str):
@@ -98,18 +98,28 @@ class _Link:
         self._cid = cid
         self._registry = self._pool = None
 
-    def __call__(self, *args, **kwargs):
+    def _permitted(self):
+        return not self._name or self._cid in _grants(self._name)
+
+    def _bind(self):
         reg = CapabilityRegistry.get_instance()
         pool = self._pool
         if self._name and self._name in reg._service_disabled:
             raise PermissionError(f"{self._name} 已停用")
-        if self._registry is not reg._bootstrap_token or pool is None or (pool._scope and pool._scope.closed):
+        if (
+            self._registry is not reg._bootstrap_token
+            or pool is None
+            or (pool._scope and (pool._scope.closed or pool._scope.grant is not pool._grant))
+        ):
             ensure_runtime()
-            if self._name and self._cid not in _grants(self._name):
+            if not self._permitted():
                 raise PermissionError(f"{self._name} 未声明运行时依赖 {self._cid}")
             pool = reg.build_pool(host=None, surface="runtime", plugin=self._name, declared={self._cid})
             self._pool, self._registry = pool, reg._bootstrap_token
-        return pool[self._cid](*args, **kwargs)
+        return pool
+
+    def __call__(self, *args, **kwargs):
+        return self._bind()[self._cid](*args, **kwargs)
 
     def __getattr__(self, key):
         if key.startswith("_"):
@@ -123,6 +133,51 @@ class _Link:
 def link(cid: str):
     """声明随包插件的惰性依赖。绑定本身不触发业务导入，允许两个服务互相订阅。"""
     return _Link(cid, _consumer(sys._getframe(1)))
+
+
+class _Contract(_Link):
+    """以契约名消费随包服务。实现仍归原插件，卸载、替换和授权由同一个池管理。"""
+
+    __slots__ = ("_role",)
+
+    def __init__(self, role, name):
+        super().__init__("", name)
+        self._role = role
+        if not self._permitted():
+            raise PermissionError(f"{name} 未声明契约 {role}")
+
+    def _permitted(self):
+        consumer = bundled().get(self._name, {}).get("system_services", {})
+        return self._role in consumer.get("uses", ())
+
+    def _resolve(self):
+        reg = CapabilityRegistry.get_instance()
+        if self._name in reg._service_disabled:
+            raise PermissionError(f"{self._name} 已停用")
+        bindings = [cid for owner, cid in implementations(self._role) if owner not in reg._service_disabled]
+        if len(bindings) > 1:
+            raise RuntimeError(f"契约 {self._role} 同时存在多个实现 {bindings}")
+        if not bindings:
+            return None
+        if bindings[0] != self._cid:
+            self._pool = None
+            self._cid = bindings[0]
+        pool = self._bind()
+        return pool[self._cid] if self._cid in pool else None
+
+    def __bool__(self):
+        return self._resolve() is not None
+
+    def __call__(self, *args, **kwargs):
+        callback = self._resolve()
+        if callback is None:
+            raise LookupError(f"没有可用的契约实现 {self._role}")
+        return callback(*args, **kwargs)
+
+
+def optional(role: str):
+    """绑定清单 uses 中声明的可选契约。实现缺席时布尔值为假，不能绕过调用方的停用。"""
+    return _Contract(role, _consumer(sys._getframe(1)))
 
 
 def extension(role: str):

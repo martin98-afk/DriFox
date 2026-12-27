@@ -10,7 +10,7 @@ env 白名单见 plugins/tool_runtime/capabilities/process_registry.py。
 - 只收 argv 数组，拒绝字符串（杜绝 shell 注入面），shell=False 固定；
 - env 只继承白名单子集 + 插件显式增量，宿主密钥不泄漏给子进程；
 - 首启确认：每插件会话内首次启动弹窗（插件名 + 命令），拒绝后本会话内
-  该插件一律拒绝（防骚扰式重试）；无 GUI（headless/测试）跳过确认；
+  该插件一律拒绝（防骚扰式重试）；无可用审批方时拒绝；
 - 限额：per-plugin 8 / 全局 32，超限拒绝；
 - 审计日志记 plugin / name / pid / 参数个数，不打 env（可能含密钥）。
 
@@ -152,40 +152,11 @@ def _confirm_once(registry: ProcessRegistry, plugin: str, argv: list[str], cwd: 
 
 
 def _confirm_dialog(plugin: str, argv: list[str], cwd: str) -> bool:
-    """弹首启确认框（主线程执行）。无 GUI 放行（headless/测试），异常按拒绝。"""
-    from PyQt5.QtWidgets import QApplication
+    """确认能力缺席或失败时不允许进程启动。"""
+    from ..dependencies import confirm_process
 
-    app = QApplication.instance()
-    if app is None:
-        logger.warning("[process.start] 无 GUI 环境，跳过首启确认（headless/测试语义）")
-        return True
     try:
-        from ..dependencies import ui_dispatch
-        from ..dependencies import common_dialogs
-
-        # ★ 预热兜底（幂等）：启动期 ui_core 注册已在主线程预热 _Dispatcher；
-        # 若单例仍未建（异常路径），此处以调用线程兜底建——至少保证单例存在。
-        ui_dispatch.preheat_main_thread_dispatcher()
-
-        def _ask() -> bool:
-            box = {"ok": False}
-            cwd_line = f"\n工作目录：{cwd}" if cwd else ""
-            dlg = common_dialogs.ConfirmDialog(
-                title="插件请求启动后台进程",
-                content=(
-                    f"插件「{plugin}」请求启动后台进程：\n"
-                    f"{argv[0]}（共 {len(argv)} 个参数）{cwd_line}\n\n"
-                    "该进程随主程序退出而终止；拒绝后本会话内该插件不能再启动进程。"
-                ),
-                confirm_text="允许",
-                cancel_text="拒绝",
-                parent=QApplication.activeWindow(),
-            )
-            dlg.confirmed.connect(lambda: box.__setitem__("ok", True))
-            dlg.exec()
-            return bool(box["ok"])
-
-        return bool(ui_dispatch.dispatch(_ask, timeout=_CONFIRM_TIMEOUT_S))
-    except Exception as e:
-        logger.warning(f"[process.start] 首启确认弹窗失败（{e}），按拒绝处理")
+        return bool(confirm_process and confirm_process(plugin, argv, cwd, _CONFIRM_TIMEOUT_S))
+    except Exception as exc:
+        logger.warning(f"[process.start] 首次启动确认失败，按拒绝处理 {exc}")
         return False

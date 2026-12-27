@@ -38,19 +38,9 @@ from .settings_form_widgets import NoWheelComboBox, _make_row
 # → PreAssistantMessage → (PreToolUse → PostToolUse)* → PostAssistantMessage → Stop
 # 其中 PreToolUse/PostToolUse 在助手回复过程中可能多次触发；
 # PluginChanged 为环境事件（插件/MCP 变化时触发），不参与会话流，附在末尾
-HOOK_EVENT_ORDER = [
-    "BuildSystemPrompt",
-    "SessionStart",
-    "PreUserMessage",
-    "UserPromptSubmit",
-    "PostUserMessage",
-    "PreAssistantMessage",
-    "PreToolUse",
-    "PostToolUse",
-    "PostAssistantMessage",
-    "Stop",
-    "PluginChanged",
-]
+from ....dependencies import hook_events
+
+HOOK_EVENT_ORDER = hook_events.HOOK_EVENT_ORDER
 
 # 事件中文描述（用于 UI 标题显示）
 HOOK_EVENT_DISPLAY_NAMES = {

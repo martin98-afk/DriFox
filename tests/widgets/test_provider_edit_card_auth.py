@@ -143,15 +143,15 @@ def test_fetch_hook_config_uses_declared_auth(registry, card, monkeypatch):
 # ══════════════════════════════════════════════════════════════════
 
 
-def test_load_model_configs_source_heals_auth_type():
-    """读点治愈：源码含 `or default_key == "认证方式"` 例外分支"""
-    import inspect
+def test_load_model_configs_heals_auth_type(registry):
+    """桌面和独立客户端使用同一份服务商配置，旧认证类型只在读取时修正。"""
+    from plugins.conversation_engine.core.modelmeta.selection import provider_configs
 
-    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
-
-    src = inspect.getsource(OpenAIChatToolWindow._load_model_configs)
-    assert 'default_key == "认证方式"' in src, "读点治愈缺失：认证方式不会被声明值覆盖"
-    assert "if default_key not in config or default_key" in src, "条件写法应保持单行合并式"
+    original = {"provider_name": "百度千帆", "认证方式": "bearer", "API_URL": "https://local.invalid"}
+    resolved = provider_configs({"local": original})["local"]
+    assert resolved["认证方式"] == "bce"
+    assert resolved["API_URL"] == original["API_URL"]
+    assert original["认证方式"] == "bearer"
 
 
 def test_healing_logic_semantics(registry):

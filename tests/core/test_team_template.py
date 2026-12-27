@@ -1759,5 +1759,5 @@ class TestTeamMailSenderRoleGuard:
                 break
         assert target is not None, "缺少 _on_agent_changed"
         src = ast.unparse(target)
-        assert "chat_engine" in src
+        assert "engine_state" in src
         assert "switch_agent" in src

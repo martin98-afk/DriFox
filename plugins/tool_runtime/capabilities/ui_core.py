@@ -19,9 +19,9 @@ def _subagent_manager(host: Any):
     写入 ``WindowServiceRegistry``，这里只做按窗口查询。
     """
     try:
-        from ..dependencies import ui_window_services
+        from ..dependencies import frontend_subagent
 
-        return ui_window_services.get_window_services().get("subagent", str(getattr(host, "_window_id", "") or ""))
+        return frontend_subagent(str(getattr(host, "_window_id", "") or "")) if frontend_subagent else None
     except Exception as e:  # noqa: BLE001 - 服务表不可用按未加载处理
         logger.debug(f"[Capability] 子代理服务查询失败: {e}")
         return None
@@ -154,8 +154,10 @@ def _sync_working_directory(host: Any):
 
 
 def _tool_execute(host: Any):
-    backend = getattr(host, "backend", None)
-    return lambda: getattr(backend, "tool_executor", None) if backend else None
+    from ..execution.workspace import executor_for
+
+    scope = getattr(host, "_window_id", "")
+    return lambda: executor_for(scope)
 
 
 def _tool_read(host: Any):

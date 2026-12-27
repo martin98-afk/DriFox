@@ -57,17 +57,17 @@ def test_poll_timer_survives_cache_hit(monkeypatch):
     svc.request_coding_plan(PROVIDER, CONFIG_ID, CONFIG)
     _wait(lambda: (PROVIDER, CONFIG_ID) in svc._active_plan_keys)
     assert svc._poll_timer is not None
-    assert svc._poll_timer.isActive()
+    assert svc._poll_timer.active
 
     # 模拟 singleShot 触发完毕（触发后即 inactive）
     svc._poll_timer.stop()
-    assert not svc._poll_timer.isActive()
+    assert not svc._poll_timer.active
 
     # tick：抓取刚完成，缓存 age < TTL → 走缓存命中分支
     svc._on_poll_tick()
 
     # 修复后：timer 存活，下一轮 60s 后继续
-    assert svc._poll_timer.isActive(), "缓存命中后轮询 timer 必须续轮（回归）"
+    assert svc._poll_timer.active, "缓存命中后轮询 timer 必须续轮（回归）"
 
 
 def test_new_request_cache_hit_recovers_poll_after_unregister(monkeypatch):
@@ -86,7 +86,7 @@ def test_new_request_cache_hit_recovers_poll_after_unregister(monkeypatch):
     svc.request_coding_plan(PROVIDER, CONFIG_ID, CONFIG)
 
     assert (PROVIDER, CONFIG_ID) in svc._active_plan_keys, "缓存命中应恢复 active 注册"
-    assert svc._poll_timer.isActive(), "缓存命中后轮询 timer 必须重启（回归）"
+    assert svc._poll_timer.active, "缓存命中后轮询 timer 必须重启（回归）"
 
 
 def test_inflight_keeps_timer_alive(monkeypatch):
@@ -107,7 +107,7 @@ def test_inflight_keeps_timer_alive(monkeypatch):
     # 第二次请求：命中 in_flight 分支
     svc.request_coding_plan(PROVIDER, CONFIG_ID, CONFIG)
     assert len(calls) == 1, "in_flight 去重后不应重复发起抓取"
-    assert svc._poll_timer.isActive(), "in_flight 去重路径也必须保持轮询 timer 存活"
+    assert svc._poll_timer.active, "in_flight 去重路径也必须保持轮询 timer 存活"
 
     gate.set()
 
@@ -169,7 +169,7 @@ def test_poll_tick_tail_backstop(monkeypatch):
     QTimer.singleShot(0, lambda: None)  # 确保 timer 对象就绪
     svc._poll_timer.stop()
     svc._on_poll_tick()
-    assert svc._poll_timer.isActive()
+    assert svc._poll_timer.active
 
 
 def test_failed_fetch_registers_active_key_for_retry(monkeypatch):
@@ -187,13 +187,13 @@ def test_failed_fetch_registers_active_key_for_retry(monkeypatch):
     _wait(lambda: (PROVIDER, CONFIG_ID) in svc._active_plan_keys)
     assert len(calls) == 1
     assert (PROVIDER, CONFIG_ID) not in svc._plan_cache, "失败不写缓存（保持可重拉）"
-    assert svc._poll_timer.isActive(), "失败后轮询 timer 必须存活"
+    assert svc._poll_timer.active, "失败后轮询 timer 必须存活"
 
     # 下一轮 tick：key 在轮询集合中 → 再次发起抓取（自动重试）
     svc._poll_timer.stop()
     svc._on_poll_tick()
     _wait(lambda: len(calls) == 2)
-    assert svc._poll_timer.isActive(), "重试路径轮询继续"
+    assert svc._poll_timer.active, "重试路径轮询继续"
 
 
 def test_poll_tick_force_bypasses_cache(monkeypatch):
@@ -218,7 +218,7 @@ def test_poll_tick_force_bypasses_cache(monkeypatch):
     svc._on_poll_tick()
     _wait(lambda: len(calls) == 2)
     assert len(calls) == 2, "tick(force=True) 必须跳过缓存命中强制重拉（回归）"
-    assert svc._poll_timer.isActive(), "tick 后轮询 timer 继续"
+    assert svc._poll_timer.active, "tick 后轮询 timer 继续"
 
 
 def test_force_request_ignores_cache_hit(monkeypatch):

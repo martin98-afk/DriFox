@@ -322,10 +322,14 @@ def subscribe(token, name, callback):
     return _clients[token].subscribe(name, callback)
 
 
-def activity():
-    from drifox_zero.application import exports
+_ACTIVITY = frozenset({
+    "add_activity_listener", "remove_activity_listener", "list_active", "activity", "dismiss_error",
+    "stop", "pending_count", "snapshot", "sweep",
+})
 
-    return exports(
-        ConversationService.get_instance(), "add_activity_listener", "remove_activity_listener",
-        "list_active", "activity", "dismiss_error", "stop", "pending_count", "snapshot", "sweep",
-    )
+
+def activity(name):
+    """每次绑定查询当前服务，避免重置会话服务后读取上一代的活动表。"""
+    if name not in _ACTIVITY:
+        raise KeyError(name)
+    return getattr(ConversationService.get_instance(), name)

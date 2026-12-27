@@ -1,4 +1,4 @@
-"""AI 接管的受限写入口。所有配置变更串行投递到 Qt 主线程。"""
+"""AI 接管的受限写入口。所有配置变更串行投递到 主线程。"""
 
 import hashlib
 import json
@@ -331,7 +331,7 @@ def _check_prompt(event, rule, entry, req):
 
 def _hook(req, name, action, state):
     from ..dependencies import safe_mode
-    from ..dependencies import hook_setting_card
+    from ..dependencies import hook_events
 
     if safe_mode.is_safe_mode():
         raise ValueError("安全模式下不加载或修改自定义钩子。")
@@ -373,7 +373,7 @@ def _hook(req, name, action, state):
     if event == "Stop" and not matcher:
         matcher = "completed"
     kind = req.get("hook_type", entry.get("type", "prompt"))
-    if event not in hook_setting_card.HOOK_EVENT_ORDER or kind not in ("prompt", "command", "python", "http"):
+    if event not in hook_events.HOOK_EVENT_ORDER or kind not in ("prompt", "command", "python", "http"):
         raise ValueError("请用 list 查看事件，正常结束用 Stop。无需查文件。")
     body = str(req.get("body") or "").strip()
     if action == "save" and not body:
@@ -390,17 +390,13 @@ def _hook(req, name, action, state):
         or (matcher and not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", matcher))
         or body.startswith(("{", "["))
     ):
-        from ..dependencies import ui_registry
+        from ..dependencies import hook_draft
 
-        registry = ui_registry()
-        registry.reveal_floating_card("capability-manager")
-        page = registry.get_floating_card_widget("capability-manager")
-        if page is None:
-            raise ValueError("无法打开钩子草稿，未修改配置。")
         draft = {"type": kind, "event": event, "matcher": matcher, "enabled": enabled}
         if action == "save":
             draft["body"] = body
-        page.open_hook_draft(hook_id if entry else "", draft)
+        if not hook_draft or not hook_draft(hook_id if entry else "", draft):
+            raise ValueError("无法打开钩子草稿，未修改配置。")
         return "已提交钩子草稿，等待用户检查并保存，尚未生效。"
 
     if enabled:
@@ -450,18 +446,27 @@ def _hook(req, name, action, state):
 
 
 def _save_hooks(path, raw, data):
-    from PyQt5.QtCore import QIODevice, QSaveFile
+    import os
+    from tempfile import NamedTemporaryFile
 
-    from ..dependencies import ui_windows
+    from ..dependencies import session_hooks
 
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
-    if (path.read_bytes() if path.exists() else None) != raw:
-        raise ValueError("钩子配置已被修改，请重新读取。")
-    out = QSaveFile(str(path))
-    if not out.open(QIODevice.OpenModeFlag.WriteOnly) or out.write(payload) != len(payload) or not out.commit():
-        raise ValueError("保存钩子失败。")
-    for win in ui_windows.alive_window_instances():
-        manager = getattr(getattr(win, "backend", None), "hook_manager", None)
-        if manager:
-            manager.reload_global_hooks(str(path))
+    tmp = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}-", delete=False) as out:
+            tmp = out.name
+            out.write(payload)
+            out.flush()
+            os.fsync(out.fileno())
+        if (path.read_bytes() if path.exists() else None) != raw:
+            raise ValueError("钩子配置已被修改，请重新读取。")
+        os.replace(tmp, path)
+        tmp = None
+    except OSError as exc:
+        raise ValueError("保存钩子失败。") from exc
+    finally:
+        if tmp is not None:
+            os.unlink(tmp)
+    session_hooks.reload_global_hooks(str(path))

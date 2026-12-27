@@ -86,9 +86,11 @@ def _reload_commands(ctx: ReloadContext) -> Any:
 def _reload_themes(ctx: ReloadContext) -> Any:
     """themes 分支"""
     from .dependencies import base_configuration
-    from .dependencies import ui_theme
+    from .dependencies import appearance
 
-    ui_theme.theme_manager.reload()
+    if not appearance:
+        return False
+    appearance.reload_themes()
     base_configuration.update_theme_options()
     return True
 
@@ -118,7 +120,9 @@ def _reload_lsp(ctx: ReloadContext) -> Any:
     pm = PluginManager.get_instance()
     lsp_config = pm.get_plugin_lsp_config(ctx.plugin_name)
     if lsp_config:
-        count = lsp_mgr.add_plugin_servers(ctx.plugin_name, lsp_config["config"])
+        count = lsp_mgr.add_plugin_servers(
+            ctx.plugin_name, lsp_config["config"], source_path=lsp_config.get("source", "") or ""
+        )
         return count > 0
     return True
 
@@ -131,10 +135,13 @@ def _reload_services(ctx: ReloadContext) -> bool:
 
 def _reload_ui(ctx: ReloadContext) -> Any:
     """ui 分支（删除路径 ctx.plugin is None → unload_plugin）"""
-    from .dependencies import ui_registry
+    from .dependencies import frontend_plugins
+
+    if not frontend_plugins:
+        return False
 
     if ctx.plugin is None:
-        ui_registry().unload_plugin(ctx.plugin_name)
+        frontend_plugins.unload(ctx.plugin_name)
         return True
     if not ctx.plugin.has_component("ui"):
         return False
@@ -142,10 +149,10 @@ def _reload_ui(ctx: ReloadContext) -> Any:
     from .managers.plugin_manager import PluginManager
 
     if not PluginManager.get_instance().is_component_enabled(ctx.plugin_name, "ui"):
-        ui_registry().unload_plugin(ctx.plugin_name)
+        frontend_plugins.unload(ctx.plugin_name)
         logger.info(f"[builtin_reloaders] ui 组件已停用，已卸载: {ctx.plugin_name}")
         return True
-    return ui_registry().reload_plugin(ctx.plugin_name, ctx.plugin.path)
+    return frontend_plugins.reload(ctx.plugin_name, ctx.plugin.path)
 
 
 def _reload_tools(ctx: ReloadContext) -> Any:

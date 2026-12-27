@@ -52,6 +52,8 @@ class ReloadContext:
     plugin: Any
     component: str
     is_new_plugin: bool
+    # 仅回传错误类别，避免宿主持有插件异常、堆栈及其参数。
+    error: str = ""
 
 
 class ComponentReloaderRegistry:
@@ -70,9 +72,11 @@ class ComponentReloaderRegistry:
 
     def reload(self, ctx: ReloadContext) -> Any:
         """按组件名分派重载；未注册返回 False（调用方记入 result 跳过）"""
+        ctx.error = ""
         with self._lock:
             reloader = self._reloaders.get(ctx.component)
         if reloader is None:
+            ctx.error = "未注册组件加载器"
             return False
         from drifox_zero.capabilities.metrics import record
 
@@ -84,6 +88,7 @@ class ComponentReloaderRegistry:
                 state = "error"
             return result
         except (Exception, SystemExit) as e:
+            ctx.error = type(e).__name__
             state = "error"
             logger.error(f"[kernel] reloader '{ctx.component}' 执行失败 ({ctx.plugin_name}): {e}")
             return False

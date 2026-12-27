@@ -44,6 +44,9 @@ def run_client(step, mode, host):
     from PyQt5.QtWidgets import QApplication
 
     app = QApplication([])
+    from plugins.qt_frontend.dispatch import install_dispatcher
+
+    install_dispatcher()
     from plugins.integrations.sync import config_sync, repository
     from plugins.integrations.sync.provider_vault import VAULT
     from plugins.foundation.utils import secret_store

@@ -2750,10 +2750,10 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
         # 连接信号
         # 注意：只有真正影响外观的变更才走 _on_config_changed（触发全量刷新）
-        self.cfg.ui_font_family.valueChanged.connect(self._on_config_changed)
-        self.cfg.llm_font_family.valueChanged.connect(self._on_config_changed)
-        self.cfg.ui_font_size.valueChanged.connect(self._on_config_changed)
-        self.cfg.ui_theme_style.valueChanged.connect(self._on_config_changed)
+        from ....dispatch import watch_setting
+
+        for item in (self.cfg.ui_font_family, self.cfg.llm_font_family, self.cfg.ui_font_size, self.cfg.ui_theme_style):
+            watch_setting(item, self._on_config_changed)
         self.cfg.ui_light_mode.valueChanged.connect(self._on_light_mode_changed)
         self.cfg.llm_api_enabled.valueChanged.connect(self._on_llm_api_enabled_changed)
         self.cfg.llm_api_port.valueChanged.connect(self._on_llm_api_port_changed)
@@ -3530,12 +3530,13 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         )
         common_layout.addWidget(self.commonWebSection)
         common_layout.addStretch(1)
-        for attr in (*self._COMMON_ITEMS.values(), "default_workspaces_dir"):
-            getattr(self.cfg, attr).valueChanged.connect(self._refresh_common_values)
+        from ....dispatch import watch_setting
 
-    def _refresh_common_values(self):
+        for attr in (*self._COMMON_ITEMS.values(), "default_workspaces_dir"):
+            watch_setting(getattr(self.cfg, attr), self._refresh_common_values)
+
+    def _refresh_common_values(self, item):
         # 只推送变更字段，避免旧快照覆盖 Web 页上快速连点的其他开关。
-        item = self.sender()
         for key, attr in self._COMMON_ITEMS.items():
             if item is getattr(self.cfg, attr):
                 unsupported = sys.platform != "win32" and key in ("auto_start", "lock_screen_remote")
@@ -5368,7 +5369,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             self._hot_reload_timer.setSingleShot(True)
             self._hot_reload_timer.setInterval(350)
             self._hot_reload_timer.timeout.connect(self._refresh_after_hot_reload)
-            host_service().plugin_changed.connect(self._on_plugin_changed, Qt.UniqueConnection)
+            host_service().plugin_changed.connect(self._on_plugin_changed)
         except Exception as e:
             logger.warning(f"[LLMSettingsCard] 订阅插件热重载广播失败: {e}")
 
@@ -6522,14 +6523,13 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         # 触发全量刷新
         self._on_config_changed()
 
-    def _on_config_changed(self):
+    def _on_config_changed(self, sender=None):
         """外观/模型相关设置变更 — 需要全量刷新"""
         # 失效字体/字号缓存，让后续渲染读取新配置
         invalidate_font_cache()
         invalidate_font_family_css_cache()
 
         # 检测变更类型，传递给主窗口按需刷新
-        sender = self.sender()
         if sender is self.cfg.ui_theme_style:
             LLMSettingsCard._last_change_type = "theme"
         elif sender in (self.cfg.ui_light_mode, self.cfg.ui_theme_mode):

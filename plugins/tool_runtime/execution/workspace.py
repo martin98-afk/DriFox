@@ -18,8 +18,12 @@ def attach(scope_id, executor):
     return release
 
 
+def executor_for(scope_id):
+    return _executors.get(scope_id)
+
+
 def invoke(scope_id, action, *args, **kwargs):
-    executor = _executors.get(scope_id)
+    executor = executor_for(scope_id)
     if executor is None:
         raise LookupError("执行环境不可用")
     if action in ("set_current_project", "get_workdir", "set_workdir"):

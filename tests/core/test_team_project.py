@@ -235,7 +235,7 @@ class TestTeamProjectApply:
         win._current_project = project
         win._current_workdir = {}
         win.backend = SimpleNamespace(
-            _current_project=project,
+            current_project=project,
             tool_executor=Mock(),
             memory_manager=None,
         )
@@ -257,7 +257,7 @@ class TestTeamProjectApply:
         win = self._make_target(project="P0")
         win._apply_team_project("P0")  # 与当前值相同
 
-        assert win.backend._current_project == "P0", "backend 不应被重写"
+        assert win.backend.current_project == "P0", "backend 不应被重写"
         win.backend.tool_executor.set_current_project.assert_not_called()
         win._project_label.setText.assert_not_called()
         win._refresh_project_branch_style.assert_not_called()
@@ -269,7 +269,7 @@ class TestTeamProjectApply:
         win._apply_team_project("P1")
 
         assert win._current_project == "P1"
-        assert win.backend._current_project == "P1"
+        assert win.backend.current_project == "P1"
         win.backend.tool_executor.set_current_project.assert_called_once_with("P1")
         win._project_label.setText.assert_called_once_with("P1")
         win._refresh_project_branch_style.assert_called_once()

@@ -19,7 +19,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-_GOVERNOR = PROJECT_ROOT / "plugins" / "foundation" / "infra" / "memory_governor.py"
+_GOVERNOR = PROJECT_ROOT / "plugins" / "qt_frontend" / "utils" / "memory_governor.py"
 
 def _cleanup_source() -> str:
     tree = ast.parse(_GOVERNOR.read_text(encoding="utf-8"))
@@ -39,7 +39,7 @@ def test_other_four_caches_kept():
     src = _cleanup_source()
     assert "clear_global_render_cache" in src
     assert "clear_session_token_caches" in src
-    assert "message_card.render_tool_block_content.cache_clear" in src
+    assert "message_card._render_tool_block_content.cache_clear" in src
     assert "invalidate_render_caches" in src
 
 def test_session_switch_keeps_icon_cache_populated():
@@ -51,7 +51,7 @@ def test_session_switch_keeps_icon_cache_populated():
     pytest.importorskip("sip")
     from importlib import import_module
 
-    governor = import_module("plugins.foundation.infra.memory_governor")
+    governor = import_module("plugins.qt_frontend.utils.memory_governor")
     utils_mod = import_module("plugins.qt_frontend.utils.appearance")
     provider_mod = import_module("plugins.qt_frontend.utils.provider_icons")
 

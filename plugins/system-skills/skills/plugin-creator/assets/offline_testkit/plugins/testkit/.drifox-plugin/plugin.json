@@ -480,6 +480,28 @@
           "ui"
         ]
       },
+      "session.command": {
+        "flags": [
+          "guard",
+          "factory"
+        ],
+        "level": "high",
+        "summary": "按会话 ID 提交消息、取消、回答提问和处理审批",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "session.events": {
+        "flags": [
+          "guard",
+          "factory"
+        ],
+        "level": "high",
+        "summary": "订阅当前客户端已打开会话的有序数据事件",
+        "surfaces": [
+          "ui"
+        ]
+      },
       "session.focus": {
         "flags": [
           "guard"
@@ -597,6 +619,17 @@
         "summary": "发消息驱动一轮对话（入队；ephemeral 不写会话不渲染；可按 window_id 定向）",
         "surfaces": [
           "tool",
+          "ui"
+        ]
+      },
+      "session.state": {
+        "flags": [
+          "guard",
+          "factory"
+        ],
+        "level": "high",
+        "summary": "获取前端协议、模型选项、会话列表及当前快照",
+        "surfaces": [
           "ui"
         ]
       },

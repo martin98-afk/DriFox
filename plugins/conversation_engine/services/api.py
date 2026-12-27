@@ -195,6 +195,7 @@ def _hook_events():
         "HookDecision",
         "HookManager",
         "HookMatchRule",
+        "HOOK_EVENT_ORDER",
         "trigger_plugin_changed_hook",
     )
 
@@ -448,6 +449,7 @@ def _session_hooks():
     return exports(
         backend,
         "get_session_storage",
+        "reload_global_hooks",
         format_hook_output="_format_hook_output",
         inject_hook_to_session="_inject_hook_to_session",
         put_hook_message="_put_hook_message",

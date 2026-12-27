@@ -63,7 +63,7 @@ def _mcp(host: Any):
 
 def _subagent(host: Any):
     """子智能体窗口服务（按 ToolExecutor 所属窗口查插件注册的门面）。"""
-    from ..dependencies import ui_window_services
+    from ..dependencies import frontend_subagent
 
     backend = getattr(host, "_backend", None)
     window_id = str(getattr(backend, "_window_id", "") or "")
@@ -74,7 +74,7 @@ def _subagent(host: Any):
             window_id = str(getattr(extensions_capabilities.active_main_widget(), "_window_id", "") or "")
         except Exception:  # noqa: BLE001
             window_id = ""
-    return ui_window_services.get_window_services().get("subagent", window_id)
+    return frontend_subagent(window_id) if frontend_subagent else None
 
 
 def _workdir_read(host: Any):

@@ -50,10 +50,10 @@ def _plugin_control(host: Any, ctx: Any = None):
 
         def unload_ui(name: str, *, timeout=15.0) -> bool:
             from ..dependencies import extensions_host
-            from ..dependencies import ui_registry
+            from ..dependencies import frontend_plugins
 
-            return extensions_host.run_on_main_thread(
-                lambda: ui_registry().unload_plugin(name), wait=True, timeout=timeout
+            return not frontend_plugins or extensions_host.run_on_main_thread(
+                lambda: frontend_plugins.unload(name), wait=True, timeout=timeout
             )
 
         def stop_gateways(name: str, *, wait=False) -> None:

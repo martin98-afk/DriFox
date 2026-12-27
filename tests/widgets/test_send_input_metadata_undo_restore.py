@@ -84,7 +84,7 @@ def test_deferred_send_passes_input_metadata_to_engine(with_image):
     host = MagicMock()
     host._deferred_send_pending = 1
     host._is_destroyed = False
-    host.backend.chat_engine.is_streaming = False
+    host.backend.engine_state.is_streaming = False
     paths = ["D:/x/a.png" if with_image else "D:/x/a.txt"]
     raw = "看看 [[" + paths[0].split("/")[-1] + "]]"
     content = [{"type": "text", "text": "看看"}] if with_image else None

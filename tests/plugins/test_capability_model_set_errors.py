@@ -148,7 +148,10 @@ def _two_windows(monkeypatch):
 
     host_a = _Host(target=("cfg-a", "model-a"), window_id="w-a")
     win_b = _Host(target=("cfg-b", "model-b"), window_id="w-b")
+    from plugins.conversation_engine.services import clients
+
     tm = _Tm([host_a, win_b])
+    monkeypatch.setattr(clients, "by_scope", {"w-a": host_a, "w-b": win_b}.get)
     monkeypatch.setattr(ui_core, "_resolve_tab_window", lambda: tm)
     return host_a, win_b
 

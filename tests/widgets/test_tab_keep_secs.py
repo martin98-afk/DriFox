@@ -265,7 +265,7 @@ def test_restore_preserves_alignment_and_spacer_stretch(monkeypatch, win):
 
 def _attach_running_backend(win, running_ids):
     class _Backend:
-        def _is_session_pinned(self, sid):
+        def is_session_pinned(self, sid):
             return sid in running_ids
 
     win.backend = _Backend()

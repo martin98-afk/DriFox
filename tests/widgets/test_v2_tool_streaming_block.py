@@ -180,9 +180,9 @@ def test_pending_preview_keeps_result_cache_and_custom_fallback(qapp, monkeypatc
     calls = []
     convert = message_card.engine_messages.content_to_markdown
 
-    def tracked(blocks):
+    def tracked(blocks, **options):
         calls.append(blocks)
-        return convert(blocks)
+        return convert(blocks, **options)
 
     monkeypatch.setattr("plugins.conversation_engine.core.conversation.message_content.content_to_markdown", tracked)
     card.update_tool_streaming("b", "read", {"path": "b.txt"})

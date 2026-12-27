@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import ExitStack, contextmanager
+from pathlib import Path
 from threading import RLock, local
 from types import MappingProxyType
 from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
@@ -20,7 +21,7 @@ from drifox_zero.capabilities import catalog
 from drifox_zero.capabilities.pool import CapabilityPool, PoolSpec
 from drifox_zero.capabilities.scope import PluginScope
 from drifox_zero.contracts.capabilities import CapabilityProvider
-from drifox_zero.distribution import primary_surface
+from drifox_zero.distribution import bundled, primary_surface, runtime_contracts, trusted_path
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +113,7 @@ class CapabilityRegistry:
         self._service_batches: dict[tuple[str, str], _ProviderBatch] = {}
         self._service_modules: dict[str, Any] = {}
         self._service_disabled: set[str] = set()
+        self._runtime_policies: dict[str, frozenset[str]] = {}
         self._service_scopes: dict[str, PluginScope] = {}
         # 旧键具名变体：(legacy_key, surface) -> 有该旧键专属实现的 provider。
         self._legacy_entries: Dict[Tuple[str, str], tuple[str, CapabilityProvider]] = {}
@@ -426,6 +428,7 @@ class CapabilityRegistry:
             self._service_batches.clear()
             self._service_modules.clear()
             self._service_disabled.clear()
+            self._runtime_policies.clear()
             self._service_scopes.clear()
             self._legacy_entries.clear()
             self._declared_cache.clear()
@@ -492,6 +495,9 @@ class CapabilityRegistry:
         """
         with self._lock:
             decl = self.resolve_declared(plugin) if declared is _UNSET else declared
+            if surface == "runtime" and plugin in self._runtime_policies and decl is not None:
+                # 撤权同样作用于随后重新建立的连接，旧启动清单不能重新授予权限。
+                decl = self._runtime_policies[plugin].intersection(decl)
             return self._build_pool_locked(surface, host, plugin, decl, host is None and declared is not _UNSET)
 
     def cross_surface_pool(self, plugin: str, origin: str, surface: str, host: Any) -> CapabilityPool:
@@ -588,7 +594,7 @@ class CapabilityRegistry:
 
     # ── 声明解析 ──
 
-    def resolve_declared(self, plugin: str) -> Optional[FrozenSet[str]]:
+    def resolve_declared(self, plugin: str, *, runtime: bool = False) -> Optional[FrozenSet[str]]:
         """读插件 manifest 的 capabilities 声明。
 
         返回 None = 兼容期（未声明且 api_version < 2），放行宿主能力，排除插件服务
@@ -619,11 +625,25 @@ class CapabilityRegistry:
         manifest = getattr(info, "manifest", None) or {}
         if info is None and not query_failed:
             # 独立引导／CLI 尚未发现其它插件时，也严格按随包插件的清单裁剪。
-            from drifox_zero.distribution import bundled
-
             manifest = bundled().get(plugin, {})
         path = getattr(info, "path", "") if info is not None else ""
 
+        # runtime 的 uses 只授予受信目录里的系统服务。不能与 UI 或工具池共用缓存。
+        if runtime and plugin in bundled():
+            if query_failed or (
+                info is not None
+                and not (
+                    getattr(info, "is_system", False)
+                    and path
+                    and Path(path).name == plugin
+                    and trusted_path(Path(path))
+                )
+            ):
+                return frozenset()
+            grants = manifest.get("capabilities")
+            if not isinstance(grants, list):
+                return frozenset()
+            return catalog.expand([str(x) for x in grants]) | runtime_contracts(plugin, manifest)
         cached = self._declared_cache.get(plugin)
         if query_failed:
             return cached[1] if cached is not None else frozenset()
@@ -669,19 +689,30 @@ class CapabilityRegistry:
             scopes = [*self._scopes.values(), *self._trials, *self._runtime_scopes, *self._branches]
             policies = {}
             effects = []
+            for name in bundled():
+                if plugin and name != plugin:
+                    continue
+                try:
+                    self._runtime_policies[name] = self.resolve_declared(name, runtime=True) or frozenset()
+                except Exception:
+                    logger.exception(f"[Capability] {name} 的运行时依赖解析失败，撤回旧授权")
+                    self._runtime_policies[name] = frozenset()
             for scope in scopes:
                 name = scope.plugin
                 if scope.closed or (plugin and name != plugin):
                     continue
-                if name not in policies:
-                    self._declared_cache.pop(name, None)
-                    try:
-                        declared = self.resolve_declared(name)
-                        policies[name] = None if declared is None else frozenset(declared)
-                    except Exception:
-                        logger.exception(f"[Capability] {name} 的授权解析失败，撤回旧授权")
-                        policies[name] = frozenset()
-                policy = policies[name]
+                if scope.surface == "runtime" and name in self._runtime_policies:
+                    policy = self._runtime_policies[name]
+                else:
+                    if name not in policies:
+                        self._declared_cache.pop(name, None)
+                        try:
+                            declared = self.resolve_declared(name)
+                            policies[name] = None if declared is None else frozenset(declared)
+                        except Exception:
+                            logger.exception(f"[Capability] {name} 的授权解析失败，撤回旧授权")
+                            policies[name] = frozenset()
+                    policy = policies[name]
                 if policy is None and scope.has_service_grants:
                     # 切回旧版兼容清单时，仅保留普通能力。显式服务许可必须撤回。
                     policy = frozenset(catalog.CATALOG).union(

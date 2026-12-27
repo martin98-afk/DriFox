@@ -34,7 +34,7 @@ _INITIAL_SYNC_RETRY_BASE = 60.0
 from . import fingerprint as fp
 from .lww import Entry
 from .meta_recorder import SyncState
-from ..dependencies import ui_entries
+from ..dependencies import frontend_sync
 from ..dependencies import base_configuration
 from ..dependencies import base_paths
 
@@ -282,7 +282,7 @@ def register_sync_content_provider(
         enabled=enabled,
     )
     if plugin_name:
-        return ui_entries.UIPluginRegistry.get_instance().register_sync_directory(plugin_name, provider)
+        return frontend_sync.sync_directory(plugin_name, provider)
     _sync_content_providers[provider_id] = provider
     logger.info(f"[ConfigSync] 注册同步内容: {provider_id} ({provider.label}) → {provider.remote_path}")
     return True
@@ -291,9 +291,9 @@ def register_sync_content_provider(
 def list_sync_content_providers() -> List[SyncContentProvider]:
     """列出全部已注册的同步内容 provider（enabled 优先）"""
     directories = _sync_content_providers.copy()
-    directories.update((p.provider_id, p) for p in ui_entries.UIPluginRegistry.registered_sync_directories())
+    directories.update((p.provider_id, p) for p in (frontend_sync.sync_directories() if frontend_sync else ()))
     items = list(directories.values())
-    for name, adapter in ui_entries.UIPluginRegistry.registered_sync_files().items():
+    for name, adapter in (frontend_sync.sync_files() if frontend_sync else {}).items():
         items.append(SyncContentProvider(name, name, remote_path=adapter.remote_path, file_adapter=adapter))
     items.sort(key=lambda p: (not p.enabled, p.provider_id))
     return items
@@ -301,7 +301,7 @@ def list_sync_content_providers() -> List[SyncContentProvider]:
 
 def _file_adapter(unit: str) -> SyncFileAdapter:
     # 即使插件在同步中途被卸载，也不能降级成无合并策略的单文件覆盖。
-    return ui_entries.UIPluginRegistry.registered_sync_files()[unit.removeprefix("ext:")]
+    return frontend_sync.sync_files()[unit.removeprefix("ext:")]
 
 
 def _replace_bytes(path: Path, payload: bytes) -> None:
@@ -1329,9 +1329,10 @@ class ConfigSyncService:
             # 会把值静默改写成 options[0]（默认主题），使自定义主题永久丢失。
             # 因此先 load 主题并刷新验证器，确保自定义主题已注册后再写 ui_theme_style。
             try:
-                from ..dependencies import ui_theme
+                from ..dependencies import appearance
 
-                ui_theme.theme_manager.reload()
+                if appearance:
+                    appearance.reload_themes()
                 base_configuration.update_theme_options()
             except Exception as _te:
                 logger.warning(f"[ConfigSync] 下载后主题注册失败: {_te}")
@@ -1409,7 +1410,8 @@ class ConfigSyncService:
                 # 深色主题），二次重载读到矛盾即把云端主题打回本地旧主题。
                 # 深浅对齐由循环后统一的 apply_light 兜底。
                 from ..dependencies import theme_mode
-                theme_mode.begin_sync_apply()
+                if theme_mode and dispatch.frontend_attached():
+                    theme_mode.begin_sync_apply()
                 try:
                     for _section_name, _section_data in _file_data.items():
                         for _key, _value in _section_data.items():
@@ -1448,7 +1450,8 @@ class ConfigSyncService:
                     if _rec is not None:
                         _rec.end_suppress()
                 finally:
-                    theme_mode.end_sync_apply()
+                    if theme_mode and dispatch.frontend_attached():
+                        theme_mode.end_sync_apply()
 
                 # 🔒 密钥态判定必须在写回循环之后（基于新内存值）：
                 # - 无锁定条目且密码在手上 → 清备份（解锁成功即清，防设置卡误读「等待解锁」）；
@@ -1477,7 +1480,7 @@ class ConfigSyncService:
                 # 不抑制会让 UI.LightMode / UI.ThemeStyle 进 _session_touched，
                 # 下一次合并又被抬到云端之上（双开时直接变成主题互搏）。
                 with self._suppress_recorder():
-                    if theme_mode.apply_light(theme_mode.effective_light(), save=False):
+                    if theme_mode and dispatch.frontend_attached() and theme_mode.apply_light(theme_mode.effective_light(), save=False):
                         _old_theme_id = None
             except Exception as _tme:
                 logger.debug(f"[ConfigSync] 外观模式对齐失败: {_tme}")
@@ -1589,9 +1592,10 @@ class ConfigSyncService:
             if not theme_changed and not _ff_changed and not _fs_changed:
                 return
             if theme_changed:
-                from ..dependencies import ui_theme
+                from ..dependencies import appearance
 
-                ui_theme.theme_manager.dispatch_refresh()
+                if appearance:
+                    appearance.refresh_theme()
                 logger.info(
                     f"[ConfigSync] 主题已从 {old_theme_id} → {cfg.ui_theme_style.value}"
                     + ("（含深浅模式）" if cloud_theme_mode_differs else "")
@@ -1606,15 +1610,10 @@ class ConfigSyncService:
                     _font_scope = "font_family"
                 else:
                     _font_scope = "font_size"
-                from ..dependencies import ui_windows
+                from ..dependencies import appearance
 
-                for _win in ui_windows.alive_window_instances():
-                    try:
-                        if getattr(_win, "_is_destroyed", False):
-                            continue
-                        _win._apply_runtime_ui_settings(scope=_font_scope)
-                    except Exception as _we:
-                        logger.warning(f"[ConfigSync] 字体刷新失败 window={getattr(_win, '_window_id', '?')}: {_we}")
+                if appearance:
+                    appearance.refresh_fonts(_font_scope)
                 _new_ff = getattr(cfg, "llm_font_family", None)
                 _new_fs = getattr(cfg, "ui_font_size", None)
                 logger.info(

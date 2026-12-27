@@ -64,7 +64,7 @@ def test_new_task_interrupt_unblocks_team_mail(qapp, team_manager):
     # 无响应 → _mail_was_responded 返回 False → 回滚 pending（不误标 done）
     sess = SimpleNamespace(messages=[{"role": "user", "content": "x"}])
     backend = SimpleNamespace(
-        chat_engine=object(),
+        engine_state=object(),
         stop_streaming=lambda *, timeout_ms: True,
         create_session=lambda: SimpleNamespace(session_id="new"),
         set_session_context=lambda x: None,

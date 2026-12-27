@@ -15,8 +15,10 @@ SERVICE = "service.data-store:read"
 
 
 @pytest.mark.parametrize("component", ["ui", "tools"])
-def test_sdk_service_reload(plugin_reload_host, monkeypatch, component):
+@pytest.mark.parametrize("event", ["component", "new"])
+def test_sdk_service_reload(plugin_reload_host, monkeypatch, component, event):
     pm, host = plugin_reload_host
+    host._agent_manager = None
     ui = UIPluginRegistry()
     reg = CapabilityRegistry()
     root = pm._SYSTEM_PLUGIN_DIR
@@ -51,6 +53,8 @@ def test_sdk_service_reload(plugin_reload_host, monkeypatch, component):
                 "impl=lambda: pool, danger='safe')\n"
             )
         write(entry, source + code)
+        if event == "new":
+            return host._do_single_reload(host._NEW_PLUGIN_SENTINEL, name)[component]
         return host._do_single_reload(name, component)[component]
 
     def publish(n, broken=False):

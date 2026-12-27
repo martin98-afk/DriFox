@@ -47,14 +47,7 @@
     "service.foundation:tokens",
     "service.integrations:oauth",
     "service.integrations:provider",
-    "service.integrations:sync",
-    "service.qt_frontend:common_dialogs",
-    "service.qt_frontend:dispatch",
-    "service.qt_frontend:hook_setting_card",
-    "service.qt_frontend:mcp_confirm_bar",
-    "service.qt_frontend:registry",
-    "service.qt_frontend:window_services",
-    "service.qt_frontend:windows"
+    "service.integrations:sync"
   ],
   "system_services": {
     "sdk": {
@@ -330,6 +323,12 @@
       "run_with_shell",
       "should_emit_progress",
       "tool_registry_api"
+    ],
+    "uses": [
+      "frontend.hook_draft",
+      "frontend.mcp",
+      "frontend.process_confirmation",
+      "frontend.subagent"
     ]
   },
   "reload_paths": {

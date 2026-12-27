@@ -26,8 +26,6 @@
     "service.integrations:meta_recorder",
     "service.integrations:provider_vault",
     "service.integrations:repository",
-    "service.qt_frontend:registry",
-    "service.qt_frontend:theme",
     "service.session_storage:session_records",
     "service.tool_runtime:registry"
   ],
@@ -281,6 +279,11 @@
       "load_skill",
       "post_to_main",
       "provider_quota_exclude_keys"
+    ],
+    "uses": [
+      "frontend.appearance",
+      "frontend.identity",
+      "frontend.plugins"
     ]
   },
   "reload_paths": {

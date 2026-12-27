@@ -64,16 +64,15 @@ def test_reply_target_respects_interjections_hidden_events_and_ephemeral_boundar
     assert latest([*messages, hidden, second], SimpleNamespace(_turn_id="next")) is None
 
 
-def test_two_stops_claim_their_own_worker_and_ignore_late_snapshot(qtbot):
+def test_two_stops_claim_their_own_worker_and_ignore_late_snapshot(qtbot, local_session_client, monkeypatch):
     widget = _make_widget_with_session([{"role": "user", "content": "second"}])
     widget._finalized_reply = None
     widget._is_destroyed = widget._session_switched = widget._pending_send_after_truncation = False
     widget._persist_stop_elapsed = widget._update_node_preview = MagicMock()
     widget._save_current_session_to_history = MagicMock()
     executor = ConversationExecutor(None, None, None, None)
-    widget.backend = MagicMock()
-    widget.backend.chat_engine.conversation_executor = executor
-    widget.backend.take_recovered_interjects.return_value = []
+    widget.backend, backend = local_session_client
+    monkeypatch.setattr(backend, "_chat_engine", SimpleNamespace(is_streaming=False, conversation_executor=executor))
     delivered = []
     widget._interrupt_complete.connect(lambda msgs, token: delivered.append(token))
     widget._interrupt_complete.connect(widget._on_finalize_complete)

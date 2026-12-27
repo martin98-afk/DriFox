@@ -11,7 +11,9 @@ from drifox_zero import application, sdk
 from drifox_zero.distribution import bundled, trusted_path
 
 
-@pytest.mark.parametrize("lookup", [application.link, application.service, application.extension, sdk.use])
+@pytest.mark.parametrize(
+    "lookup", [application.link, application.optional, application.service, application.extension, sdk.use]
+)
 def test_untrusted_callers_cannot_self_assign_a_runtime_binding(lookup):
     with pytest.raises(PermissionError):
         lookup("service.qt_frontend:inspect")
@@ -66,3 +68,52 @@ assert 'app' not in sys.modules
         check=True,
         timeout=60,
     )
+
+
+def test_contract_survives_rescan_and_tracks_actual_grants(monkeypatch, tmp_path):
+    from copy import deepcopy
+    from types import SimpleNamespace
+
+    from drifox_zero import manager
+    from drifox_zero.capabilities.bootstrap import ensure_runtime, reload_system
+    from drifox_zero.capabilities.pool import CapabilityDenied
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+
+    reg = CapabilityRegistry()
+    monkeypatch.setattr(CapabilityRegistry, "_instance", reg)
+    ensure_runtime()
+    name = "extension_host"
+    path = Path(__file__).resolve().parents[2] / "plugins" / name
+    info = SimpleNamespace(is_system=True, manifest=deepcopy(bundled()[name]), path=path)
+    monkeypatch.setattr(manager, "get_manager", lambda: SimpleNamespace(get_plugin=lambda _: info))
+    role = "frontend.active_view"
+    service_id = "service.qt_frontend:active_view"
+    link = application._Contract(role, name)
+    saved = link._resolve()
+    assert callable(saved)
+    reg.invalidate_declared(name)
+    assert link and callable(link._resolve())
+    assert service_id not in reg.resolve_declared(name)
+    assert service_id in reg.resolve_declared(name, runtime=True)
+    assert reload_system("qt_frontend", enabled=False)
+    assert not link
+    with pytest.raises(CapabilityDenied):
+        saved()
+    assert reload_system("qt_frontend") and link
+    current = link._resolve()
+    info.manifest["system_services"]["uses"].remove(role)
+    reg.invalidate_declared(name)
+    assert not link
+    assert not application._Contract(role, name)
+    with pytest.raises(CapabilityDenied):
+        current()
+    info.manifest["system_services"]["uses"].append(role)
+    reg.invalidate_declared(name)
+    assert link
+    with pytest.raises(CapabilityDenied):
+        current()
+    info.path = tmp_path / name
+    reg.invalidate_declared(name)
+    assert not link
+    with pytest.raises(PermissionError):
+        application._Contract("frontend.process_confirmation", name)
