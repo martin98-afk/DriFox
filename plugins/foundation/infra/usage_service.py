@@ -7,12 +7,12 @@ N tab × 同一 provider 会发起 N 路重复请求（N 路线程 + N 路 HTTP�
 本服务把请求按 (provider_name, config_id) 聚合为**全局 1 路**：
 - 缓存命中直接广播（所有窗口共享同一结果）
 - 未命中由单例后台线程抓取，写缓存后广播
-- active key 注册后由单例 QTimer 统一轮询（TTL 过期重拉）
+- active key 注册后由单例 定时器 统一轮询（TTL 过期重拉）
 
 关键约定：
 - 缓存不缓存 None（失败不污染缓存，下次请求自动重试）
 - in_flight 去重：同一 key 并发请求只发 1 路，防并发风暴
-- get_instance() 首次调用必须在主线程（QTimer 归属主线程）
+- get_instance() 首次调用必须在主线程（定时器 归属主线程）
 - 服务只存 config 快照（dict copy），不持窗口引用；窗口关闭用
   unregister(config_id) 清理轮询注册，不影响其它窗口
 
@@ -27,18 +27,18 @@ import time
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from loguru import logger
-from PyQt5.QtCore import QObject, QTimer, pyqtSignal
+from . import dispatch
 
 from ..dependencies import provider_registry
 
 
-class UsageService(QObject):
+class UsageService:
     """用量聚合服务（进程级单例，风格对齐 PluginManager.get_instance）"""
 
     # (provider_name, config_id, result) — result 为套餐用量 dict 或 None
-    coding_plan_ready = pyqtSignal(str, str, object)
+    coding_plan_ready = dispatch.Event()
     # (provider_name, config_id, result) — result 为余额 dict / {"hide":...} / None
-    balance_ready = pyqtSignal(str, str, object)
+    balance_ready = dispatch.Event()
 
     _instance: Optional["UsageService"] = None
 
@@ -52,13 +52,12 @@ class UsageService(QObject):
 
     @classmethod
     def get_instance(cls) -> "UsageService":
-        """获取全局唯一实例（首次调用应在主线程，QTimer 归属主线程）"""
+        """获取全局唯一实例（首次调用应在主线程，定时器 归属主线程）"""
         if cls._instance is None:
             cls._instance = cls()
         return cls._instance
 
-    def __init__(self, parent: QObject = None):
-        super().__init__(parent)
+    def __init__(self):
         # (provider_name, config_id) → (fetch_ts, result)
         self._plan_cache: Dict[Tuple[str, str], Tuple[float, Any]] = {}
         self._balance_cache: Dict[Tuple[str, str], Tuple[float, Any]] = {}
@@ -73,7 +72,7 @@ class UsageService(QObject):
         # 先发 balance 再发 plan，plan 被判 in_flight 直接丢弃，圆环停在旧模型值）
         self._in_flight_plan: set = set()
         self._in_flight_balance: set = set()
-        self._poll_timer: Optional[QTimer] = None
+        self._poll_timer: Optional[dispatch.Timer] = None
 
     # ========== 套餐用量 ==========
 
@@ -144,7 +143,7 @@ class UsageService(QObject):
             # 集合里，轮询 timer 因集合为空而死亡，圆环停止更新直到新建标签页。
             self._active_plan_keys.add(key)
             self._in_flight_plan.discard(key)
-            # 跨线程信号：接收者（窗口槽）在主线程 → Qt 自动 queued 投递
+            # 订阅者在主线程注册，回调也在主线程执行
             self.coding_plan_ready.emit(provider_name, config_id, result)
 
         threading.Thread(target=_run, daemon=True, name="usage-plan-fetch").start()
@@ -199,14 +198,14 @@ class UsageService(QObject):
                 logger.warning(f"[UsageService] balance fetch error: {e}")
                 result = None
             if result is not None:
-                # 后台线程只读写内存态（GIL 原子）；QTimer 保活统一由主线程
-                # request_balance 路径 / tick 兜底负责，禁止跨线程操作 QTimer。
+                # 后台线程只读写内存态（GIL 原子）；定时器 保活统一由主线程
+                # request_balance 路径 / tick 兜底负责，禁止跨线程操作 定时器。
                 self._balance_cache[key] = (time.monotonic(), result)
             # 同 plan：失败也注册 active key，由 60s 轮询持续重试（防首次
             # 失败后 key 脱离轮询集合、timer 死亡、余额显示永久停止更新）
             self._active_balance_keys.add(key)
             self._in_flight_balance.discard(key)
-            # 跨线程信号：接收者（窗口槽）在主线程 → Qt 自动 queued 投递
+            # 订阅者在主线程注册，回调也在主线程执行
             self.balance_ready.emit(provider_name, config_id, result)
 
         threading.Thread(target=_run, daemon=True, name="usage-balance-fetch").start()
@@ -272,12 +271,10 @@ class UsageService(QObject):
     # ========== 轮询 ==========
 
     def _ensure_poll_timer(self) -> None:
-        """确保轮询定时器存在（QTimer 单例 singleShot，须主线程创建）"""
+        """确保轮询定时器存在（定时器 单例 singleShot，须主线程创建）"""
         if self._poll_timer is None:
-            self._poll_timer = QTimer(self)
-            self._poll_timer.setSingleShot(True)
-            self._poll_timer.timeout.connect(self._on_poll_tick)
-        if not self._poll_timer.isActive():
+            self._poll_timer = dispatch.Timer(self._on_poll_tick)
+        if not self._poll_timer.active:
             self._poll_timer.start(self.POLL_INTERVAL_MS)
 
     def _on_poll_tick(self) -> None:

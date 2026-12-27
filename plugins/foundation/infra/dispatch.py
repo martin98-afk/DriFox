@@ -209,6 +209,49 @@ class Channel:
                 _deliver(partial(sub.deliver, args))
 
 
+class Timer:
+    """主循环的可重排任务。重启会撤销先前一轮，释放拥有者后不会继续轮询。"""
+
+    def __init__(self, callback, interval_ms=0, *, repeat=False):
+        self._callback = callback
+        self._interval = interval_ms
+        self._repeat = repeat
+        self._handle = None
+        self._revision = 0
+
+    @property
+    def active(self):
+        return self._handle is not None
+
+    def stop(self):
+        self._revision += 1
+        if self._handle is not None:
+            self._handle.cancel()
+            self._handle = None
+
+    def start(self, interval_ms=None):
+        self.stop()
+        if interval_ms is not None:
+            self._interval = interval_ms
+        if self._repeat and self._interval <= 0:
+            raise ValueError("周期任务必须设置正间隔")
+        revision = self._revision
+        reference = weakref.ref(self)
+
+        def tick():
+            timer = reference()
+            if timer is None or timer._revision != revision:
+                return
+            timer._handle = None
+            try:
+                timer._callback()
+            finally:
+                if timer._repeat and timer._revision == revision:
+                    timer.start()
+
+        self._handle = call_later(self._interval, tick)
+
+
 class Worker:
     """一次运行一个后台任务，协作式停止，finished 在 run 退出后发布。"""
 

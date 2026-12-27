@@ -1341,11 +1341,11 @@ class CodeWebViewer(ServoView):
             if cached:
                 return cached.strip()
             if self._render_v2:
-                from ..dependencies import engine_messages
+                from ..messages import content_to_markdown
 
                 for block in self._v2_blocks() or ():
                     if block.get("type") == "tool_result" and block.get("tool_call_id") == tid:
-                        return engine_messages.content_to_markdown([block]).strip()
+                        return content_to_markdown([block]).strip()
             _md = self._markdown_text or ""
             if not _md and self._lazy_markdown_cb:
                 try:

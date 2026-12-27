@@ -151,11 +151,13 @@ class _AvatarCircleWidget(QWidget):
         self.setFixedSize(self._size, self._size)
         self.setCursor(Qt.PointingHandCursor)
 
-    def set_image(self, pixmap: "QPixmap | None"):
+    def set_image(self, pixmap: "QPixmap | bytes | None"):
         """设置真实头像图（圆形裁剪渲染）；None 清除回退字母渐变球"""
         if self._image is None and pixmap is None:
             return
-        self._image = pixmap
+        from .avatar import avatar_pixmap
+
+        self._image = avatar_pixmap(pixmap)
         self._scaled_cache = None
         self._scaled_key = None
         self.update()

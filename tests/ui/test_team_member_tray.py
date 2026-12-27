@@ -272,8 +272,11 @@ def test_history_member_entry_refreshes_team_titlebar_tab(ui_app, qtbot, drawer_
             except Exception:
                 pass
             try:
-                source.session_manager.sessions = [
-                    s for s in source.session_manager.sessions if getattr(s, "session_id", "") != sid
+                from plugins.conversation_engine.services.clients import by_scope
+
+                manager = by_scope(source._window_id).session_manager
+                manager.sessions = [
+                    s for s in manager.sessions if getattr(s, "session_id", "") != sid
                 ]
             except Exception:
                 pass

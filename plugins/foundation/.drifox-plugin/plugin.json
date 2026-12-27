@@ -70,7 +70,10 @@
       "restart_application": "restart.restart_application",
       "trace_enabled": "startup_probe.trace_enabled",
       "delay_on_main": "dispatch.call_later",
-      "frontend_attached": "dispatch.frontend_attached"
+      "frontend_attached": "dispatch.frontend_attached",
+      "ServiceEvent": "dispatch.Event",
+      "MainTimer": "dispatch.Timer",
+      "is_main_thread": "dispatch.is_owner_thread"
     },
     "provides": {
       "net.http": {

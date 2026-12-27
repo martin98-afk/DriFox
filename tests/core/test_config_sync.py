@@ -16,7 +16,7 @@ from unittest.mock import MagicMock, PropertyMock, call, patch
 
 import httpx
 import pytest
-from PyQt5.QtCore import QTimer
+from plugins.foundation.infra import dispatch
 from plugins.qt_frontend.qt import Theme
 from plugins.qt_frontend.qt.config import (
     BoolValidator,
@@ -238,7 +238,7 @@ class TestSuppressionWindow:
         svc = reset_sync_service
         svc._state = "idle"
         svc._initial_sync_completed = True
-        svc._debounce_timer = MagicMock(spec=QTimer)
+        svc._debounce_timer = MagicMock(spec=dispatch.Timer)
         svc._config_dirty = True
         return svc
 
@@ -246,7 +246,7 @@ class TestSuppressionWindow:
         """抑制窗口内收到变更 → 调度延迟检查（不直接跳过）"""
         svc._suppress_until = time.time() + 10.0  # 10s 抑制
 
-        with patch("PyQt5.QtCore.QTimer.singleShot") as mock_singleshot:
+        with patch("plugins.foundation.infra.dispatch.call_later") as mock_singleshot:
             svc._on_config_changed_main()
             # 应该调度了延迟检查
             assert svc._suppress_retry_scheduled is True
@@ -257,7 +257,7 @@ class TestSuppressionWindow:
         svc._suppress_until = time.time() + 10.0
         svc._suppress_retry_scheduled = True  # 已调度
 
-        with patch("PyQt5.QtCore.QTimer.singleShot") as mock_singleshot:
+        with patch("plugins.foundation.infra.dispatch.call_later") as mock_singleshot:
             svc._on_config_changed_main()
             # 不会重复调度
             assert mock_singleshot.called is False
@@ -321,7 +321,7 @@ class TestReBinding:
         svc._user_custom_path = MagicMock()
         svc._user_custom_path.exists.return_value = False
         svc._sha_cache_path = MagicMock()
-        svc._debounce_timer = MagicMock(spec=QTimer)
+        svc._debounce_timer = MagicMock(spec=dispatch.Timer)
         svc._upload_lock = threading.Lock()
         return svc
 
@@ -398,7 +398,7 @@ class TestLifecycle:
 
     def test_disable_stops_debounce_timer(self, svc):
         """disable() 停止防抖计时器"""
-        mock_timer = MagicMock(spec=QTimer)
+        mock_timer = MagicMock(spec=dispatch.Timer)
         svc._debounce_timer = mock_timer
         svc.disable()
         assert mock_timer.stop.called
@@ -723,8 +723,8 @@ class TestThemeSyncTiming:
         from plugins.integrations.sync import config_sync as cs
 
         monkeypatch.setattr(
-            cs.QTimer,
-            "singleShot",
+            dispatch,
+            "call_later",
             staticmethod(lambda ms, fn: fn() if ms == 150 else None),
         )
         svc._reload_settings_on_main_thread()
@@ -799,15 +799,7 @@ class TestThemeModeSync:
         # 捕获 150ms 延迟回调（真实链：lambda 闭包携带 tm_diff），手动执行模拟到期
         captured = []
 
-        class _StubQTimer:
-            """最小 QTimer 替身：只捕获 singleShot，避免替换 PyQt5 QTimer 类本体
-            （影响进程内所有调用方）"""
-
-            @staticmethod
-            def singleShot(ms, cb):
-                captured.append(cb)
-
-        monkeypatch.setattr(cs, "QTimer", _StubQTimer)
+        monkeypatch.setattr(dispatch, "call_later", lambda ms, cb: captured.append(cb))
         svc.settingsRestored.connect(lambda: None)  # 占位，避免空连接告警
         try:
             svc._reload_settings_on_main_thread()
@@ -885,7 +877,7 @@ class TestFontSyncFallback:
         monkeypatch.setattr("plugins.qt_frontend.window_registry.alive_window_instances", lambda: [win])
 
         captured = []
-        monkeypatch.setattr(cs.QTimer, "singleShot", staticmethod(lambda ms, cb: captured.append(cb)))
+        monkeypatch.setattr(dispatch, "call_later", staticmethod(lambda ms, cb: captured.append(cb)))
         svc._reload_settings_on_main_thread()
         for cb in captured:
             cb()
@@ -998,7 +990,7 @@ class TestAutoStartExcludedFromSync:
         monkeypatch.setattr("plugins.foundation.utils.config.update_theme_options", lambda: None)
         monkeypatch.setattr("plugins.qt_frontend.utils.theme_manager.ThemeManager.reload", lambda self: None)
         monkeypatch.setattr("plugins.foundation.utils.config.Settings", fake)
-        monkeypatch.setattr(cs.QTimer, "singleShot", staticmethod(lambda ms, cb: None))
+        monkeypatch.setattr(dispatch, "call_later", staticmethod(lambda ms, cb: None))
 
         reset_sync_service._reload_settings_on_main_thread()
 
@@ -1079,7 +1071,7 @@ class TestSecretReloadOnSync:
         monkeypatch.setattr("plugins.foundation.utils.config.update_theme_options", lambda: None)
         monkeypatch.setattr("plugins.qt_frontend.utils.theme_manager.ThemeManager.reload", lambda self: None)
         monkeypatch.setattr("plugins.foundation.utils.config.Settings", fake)
-        monkeypatch.setattr(cs.QTimer, "singleShot", staticmethod(lambda ms, cb: None))
+        monkeypatch.setattr(dispatch, "call_later", staticmethod(lambda ms, cb: None))
         return cfg_id
 
     def test_keyring_read_failure_keeps_memory_key(self, reset_sync_service, tmp_path, monkeypatch):
@@ -1163,7 +1155,7 @@ class TestSecretReloadOnSync:
         monkeypatch.setattr("plugins.foundation.utils.config.update_theme_options", lambda: None)
         monkeypatch.setattr("plugins.qt_frontend.utils.theme_manager.ThemeManager.reload", lambda self: None)
         monkeypatch.setattr("plugins.foundation.utils.config.Settings", fake)
-        monkeypatch.setattr(cs.QTimer, "singleShot", staticmethod(lambda ms, cb: None))
+        monkeypatch.setattr(dispatch, "call_later", staticmethod(lambda ms, cb: None))
 
         reset_sync_service._reload_settings_on_main_thread()
 
@@ -1206,7 +1198,7 @@ class TestDirtyRetryScheduling:
         svc._suppress_until = time.time() + 60
         svc._config_dirty = True
         svc._on_debounce_timeout()
-        assert svc._upload_retry_timer is not None and svc._upload_retry_timer.isActive()
+        assert svc._upload_retry_timer is not None and svc._upload_retry_timer.active
 
     def test_initial_incomplete_schedules_initial_sync_retry(self, svc):
         """初始同步未完成时防抖到期 → 调度初始同步重试（修复前丢弃 dirty）"""
@@ -1215,7 +1207,7 @@ class TestDirtyRetryScheduling:
         svc._suppress_until = 0.0
         svc._config_dirty = True
         svc._on_debounce_timeout()
-        assert svc._initial_sync_retry_timer is not None and svc._initial_sync_retry_timer.isActive()
+        assert svc._initial_sync_retry_timer is not None and svc._initial_sync_retry_timer.active
 
     def test_upload_failure_reschedules_retry(self, svc):
         """_do_upload 部分失败 → dirty 回滚 + 失败计数递增 + 安排重试"""
@@ -1230,7 +1222,7 @@ class TestDirtyRetryScheduling:
             assert svc._do_upload() is False
         assert svc._config_dirty is True
         assert svc._upload_retry_failures == 1
-        assert svc._upload_retry_timer is not None and svc._upload_retry_timer.isActive()
+        assert svc._upload_retry_timer is not None and svc._upload_retry_timer.active
 
     def test_upload_exception_restores_dirty(self, svc):
         """上传抛超时异常 → dirty 恢复（修复前异常路径 dirty 直接丢失）"""
@@ -1247,7 +1239,7 @@ class TestDirtyRetryScheduling:
         assert svc._config_dirty is True
         assert svc._custom_dirty is True
         assert svc._upload_retry_failures == 1
-        assert svc._upload_retry_timer is not None and svc._upload_retry_timer.isActive()
+        assert svc._upload_retry_timer is not None and svc._upload_retry_timer.active
 
     def test_upload_success_resets_failures(self, svc):
         """上传全部成功 → 失败计数归零（退避复位）"""
@@ -1288,7 +1280,7 @@ class TestDirtyRetryScheduling:
         svc._initial_sync_completed = False
         svc._initial_sync_retry_count = _INITIAL_SYNC_RETRY_MAX
         svc._schedule_initial_sync_retry()
-        assert svc._initial_sync_retry_timer is None or not svc._initial_sync_retry_timer.isActive()
+        assert svc._initial_sync_retry_timer is None or not svc._initial_sync_retry_timer.active
 
     def test_initial_sync_retry_tick_dedup_while_active(self, svc):
         """重试等待期间重复调度 → 不重启计时器、不重复消耗计数"""

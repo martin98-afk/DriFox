@@ -23,15 +23,15 @@ import time
 from pathlib import Path
 
 import pytest
-from PyQt5.QtCore import QObject
+from plugins.foundation.infra.dispatch import Worker
 
 _ROOT = Path(__file__).resolve().parents[2]
 
 def _make_worker():
-    """__new__ 桩：绕过 __init__，仅 QObject 初始化（访问 pyqtSignal 描述器需要）。"""
+    """__new__ 桩：绕过 __init__，仅初始化运行状态。"""
     worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.chat_worker").OpenAIChatWorker
     w = worker_cls.__new__(worker_cls)
-    QObject.__init__(w)
+    Worker.__init__(w)
     return w
 
 # ── 判定函数行为级 ────────────────────────────────────────────────────

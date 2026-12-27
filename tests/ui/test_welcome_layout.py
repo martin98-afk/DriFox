@@ -83,7 +83,7 @@ def test_welcome_viewport_and_session_header(ui_app, qtbot, monkeypatch):
         assert menu.projects.currentItem().text() == "canvas_mind"
         QTest.keyClick(menu.search, Qt.Key_Return)
         qtbot.waitUntil(lambda: window._current_project == "canvas_mind" and _visible_menu(tray) is None)
-        assert window.backend._current_project == "canvas_mind"
+        assert window.backend.current_project == "canvas_mind"
         window._show_initial_welcome()
         card = window._welcome_card_cache[window._window_id]
 

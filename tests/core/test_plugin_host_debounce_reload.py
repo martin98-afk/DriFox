@@ -40,7 +40,7 @@ class TestScheduleCollectsTargets:
         host = _make_host()
         fired = []
         monkeypatch.setattr(
-            "plugins.extension_host.host.QTimer.singleShot",
+            "plugins.foundation.infra.dispatch.call_later",
             lambda ms, fn: fired.append(ms),
         )
         host._schedule_debounced_reload("system-agents", "agents")
@@ -51,7 +51,7 @@ class TestScheduleCollectsTargets:
         host = _make_host()
         fired = []
         monkeypatch.setattr(
-            "plugins.extension_host.host.QTimer.singleShot",
+            "plugins.foundation.infra.dispatch.call_later",
             lambda ms, fn: fired.append(ms),
         )
         host._schedule_debounced_reload("p1", "agents")

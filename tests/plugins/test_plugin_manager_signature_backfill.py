@@ -64,12 +64,7 @@ def test_initialize_hit_defers_signature(monkeypatch):
 
     scheduled = []
 
-    class _FakeQTimer:
-        @staticmethod
-        def singleShot(msec, callback):
-            scheduled.append((msec, callback))
-
-    monkeypatch.setattr("PyQt5.QtCore.QTimer", _FakeQTimer)
+    monkeypatch.setattr("plugins.foundation.infra.dispatch.call_later", lambda ms, fn: scheduled.append((ms, fn)))
     monkeypatch.setattr(pm, "_migrate_split_system_states", lambda: None)
     monkeypatch.setattr(pm, "_try_load_from_discovery_cache", lambda: True)
     monkeypatch.setattr(pm, "_restore_enabled_from_settings", lambda: None)

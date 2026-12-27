@@ -135,7 +135,9 @@ def notification_sessions(ui_app, qtbot, monkeypatch):
     sb = backend.create_detached_session()
     try:
         with monkeypatch.context() as patch:
-            patch.setattr(backend, "_session_engine_factory", factory)
+            from plugins.conversation_engine.services.clients import by_scope
+
+            patch.setattr(by_scope(mw._window_id).backend, "_session_engine_factory", factory)
             yield mw, sa, sb, engines
     finally:
         backend.forget_session(sb.session_id)
@@ -162,7 +164,7 @@ def test_notification_counts(notification_sessions, qtbot, monkeypatch):
     mw.history_manager.flush()
     mw._display_current_session()
     qtbot.wait(80)
-    assert backend._ui_session_id == sid_a
+    assert backend.selected_session_id == sid_a
 
     def start_round(text):
         # 测试直调 backend，补上 _on_send_clicked 接受新消息时的切换标志复位。
@@ -208,7 +210,7 @@ def test_notification_counts(notification_sessions, qtbot, monkeypatch):
     bg.emit("messages_updated", [{"role": "user", "content": "hi-background"}, {"role": "assistant", "content": "B!"}])
     bg.emit("stream_finished", "B!")
     qtbot.wait(200)
-    assert backend._ui_session_id == sid_a
+    assert backend.selected_session_id == sid_a
     assert calls == [("后台会话", "B!", {"reply_session_id": sid_b})]
 
     # 4) error

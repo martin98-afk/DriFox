@@ -20,7 +20,7 @@ from typing import Any, Callable, Dict, List, Optional
 import orjson
 from drifox_zero.sdk import MODEL_TIERS, ToolResult, normalize_model_profiles, use
 from loguru import logger
-from PyQt5.QtCore import QCoreApplication, QObject, Qt, QThread, QTimer, pyqtSignal, pyqtSlot
+from drifox_zero.sdk import MainTimer, ServiceEvent, is_main_thread
 
 databases = use("service.session_storage:databases")
 subagent_executor_registry = use("service.conversation_engine:subagent_executor_registry")
@@ -331,11 +331,11 @@ class SubAgentTaskStore:
 
 
 def _dispatch_on_manager_thread(method):
-    """在窗口管理器所属线程创建、接线并启动 QThread；工具线程只等派发回执。"""
+    """在主线程启动任务，工具线程只等派发回执。"""
 
     @wraps(method)
     def submit(self, *args, **kwargs):
-        if QCoreApplication.instance() is None or QThread.currentThread() == self.thread():
+        if is_main_thread():
             return method(self, *args, **kwargs)
         try:
             return self._call_on_manager_thread(partial(method, self, *args, **kwargs))
@@ -348,16 +348,16 @@ def _dispatch_on_manager_thread(method):
     return submit
 
 
-class SubAgentManager(QObject):
+class SubAgentManager:
     """子智能体管理器 - 管理子智能体任务分发"""
 
-    _dispatch_requested = pyqtSignal(object, object)
-    task_started = pyqtSignal(str, str, str)  # task_id, agent_name, task_description
-    task_finished = pyqtSignal(str, str)  # task_id, result
-    delivery_status = pyqtSignal(str, str)  # task_id, status
-    batch_finished = pyqtSignal(str, int)  # callback_content, failed（批次全部完成时触发）
+    _dispatch_requested = ServiceEvent()
+    task_started = ServiceEvent()  # task_id, agent_name, task_description
+    task_finished = ServiceEvent()  # task_id, result
+    delivery_status = ServiceEvent()  # task_id, status
+    batch_finished = ServiceEvent()  # callback_content, failed（批次全部完成时触发）
     # ★ T24：子智能体 ask 权限请求转发（window_id, task_id, tool_name, arguments）→ 主线程弹窗
-    permission_requested = pyqtSignal(str, str, str, dict)
+    permission_requested = ServiceEvent()
 
     # [B2-3] 运行中任务硬上限：防御 exec 线程卡死（isFinished 恒 False）
     # 导致 _running_tasks 条目只增不减。超限**拒绝新任务**，而非挤出旧条目——
@@ -378,7 +378,7 @@ class SubAgentManager(QObject):
 
     def __init__(self, agent_manager, tool_executor, get_llm_config: Callable):
         super().__init__()
-        self._dispatch_requested.connect(self._run_dispatch, Qt.QueuedConnection)
+        self._dispatch_requested.connect(self._run_dispatch, mode="queued")
         self._agent_manager = agent_manager
         self._tool_executor = tool_executor
         self._get_llm_config = get_llm_config
@@ -425,9 +425,7 @@ class SubAgentManager(QObject):
         self._stall_timeout: int = 300  # 日志静默超时秒数（默认 5 分钟）
         # 单次 API/工具在途硬上限：超过即真死锁，避免豁免变成永久泄漏
         self.IN_FLIGHT_MAX_SECONDS = 1800
-        self._stall_timer = QTimer(self)
-        self._stall_timer.setInterval(10000)  # 每 10 秒检查一次
-        self._stall_timer.timeout.connect(self._check_stalled_tasks)
+        self._stall_timer = MainTimer(self._check_stalled_tasks, 10_000, repeat=True)
 
     def _default_session_id(self) -> str:
         """当前会话 id：优先 _active_session_id()（窗口当前会话），退回 _current_session_id。"""
@@ -523,20 +521,20 @@ class SubAgentManager(QObject):
 
     def start_stall_detector(self):
         """启动 stall 检测定时器（默认在 SubAgentManager 初始化时未启动，由外部调用）"""
-        if not self._stall_timer.isActive():
+        if not self._stall_timer.active:
             self._stall_timer.start()
             logger.info("[SubAgentManager] Stall 检测器已启动")
 
     def stop_stall_detector(self):
         """停止 stall 检测定时器"""
-        if self._stall_timer.isActive():
+        if self._stall_timer.active:
             self._stall_timer.stop()
             logger.info("[SubAgentManager] Stall 检测器已停止")
 
     def _check_stalled_tasks(self):
         """
         检查所有运行中任务的最后活跃时间，如果日志静默超过 stall_timeout 则 cancel。
-        由 QTimer 定时触发（默认每 10 秒）。
+        由主循环定时触发（默认每 10 秒）。
 
         「日志静默」不等于卡死：长思考流式聚合、API 重试退避、长工具执行期间
         都不产日志。executor 暴露在途阶段（get_in_flight_duration），在途且未超
@@ -632,16 +630,13 @@ class SubAgentManager(QObject):
             self._on_executor_finished(task_id, "")
 
     @staticmethod
-    def _connect_cb(signal, callback, connection_type: int = None):
-        """连接回调；connection_type 为 None 时沿用 Qt 默认（AutoConnection）。
-
-        抽成方法是为了让「同步等待型」调用方能显式指定 DirectConnection——
-        详见 execute_task 的 connection_type 文档。
-        """
-        if connection_type is None:
+    def _connect_cb(signal, callback, connection_type: int | str | None = None):
+        """同步等结果的调用方可指定 direct。兼容原有插件使用的数值 1 和 2。"""
+        if connection_type in (None, 0, "auto"):
             signal.connect(callback)
         else:
-            signal.connect(callback, connection_type)
+            mode = {1: "direct", 2: "queued"}.get(connection_type, connection_type)
+            signal.connect(callback, mode=mode)
 
     # ========== 完成链（manager 自持：计数/流式注入/全完成判定） ==========
 
@@ -987,7 +982,6 @@ class SubAgentManager(QObject):
                 raise TimeoutError("窗口未能及时处理子任务派发，请重试") from None
             return receipt.result()  # 已开始执行，必须取实际回执，避免重复提交。
 
-    @pyqtSlot(object, object)
     def _run_dispatch(self, receipt, launch):
         if receipt.set_running_or_notify_cancel():
             try:
@@ -1086,7 +1080,7 @@ class SubAgentManager(QObject):
         share_context: bool = False,  # 是否共享主智能体上下文
         session_id: str = "",  # 所属会话 ID（任务创建时锁定，避免跨会话覆盖）
         llm_config: Dict = None,  # 可选：预解析的 LLM 配置（支持覆盖模型）
-        connection_type: int = None,  # 回调连接方式；None=沿用默认 AutoConnection
+        connection_type: int | str | None = None,  # 回调连接方式；None=沿用默认 AutoConnection
         thread_id: str = "",
         parent_thread_id: str = "",
         source_turn: str = "",
@@ -1103,15 +1097,7 @@ class SubAgentManager(QObject):
                         避免同一窗口内切换会话后异步回调用错 session_id。
             llm_config: 预解析的 LLM 配置（可选）。传入时跳过内部 _get_llm_config() 调用，
                         用于 --model=xxx 覆盖模型/服务商的场景。
-            connection_type: on_finished/on_error/on_progress 的连接方式（Qt.ConnectionType）。
-                默认 None 表示沿用 Qt 默认（AutoConnection）。
-
-                ★ 调用方若要在回调里做「同步等待」（典型：workflow 插件 agent() 派发后
-                用 threading.Event.wait() 阻塞等结果），必须显式传 Qt.DirectConnection(1)：
-                AutoConnection 会把回调排进**发起连接那个线程**的事件循环，而该线程此刻正
-                阻塞在 wait() 上——若它是普通 Python 线程（无 Qt 事件循环）更永不会投递，
-                结果是子任务早已跑完、回调永不触发的**永久死锁**（无超时则永远不返回）。
-                DirectConnection 让回调直接在 executor 线程里执行，等待方即可被唤醒。
+            connection_type: 等待结果的线程传 direct，在执行线程内通知等待者，避免阻塞主循环。
         """
         # 在任务创建时即锁定 session_id，不依赖后续的全局状态
         task_session_id = session_id or self._default_session_id()
@@ -1275,11 +1261,6 @@ class SubAgentManager(QObject):
             # 单条注入永不触发，模型永远等不到 [后台任务状态] 通知。
             executor.error_occurred.connect(self._on_executor_error)
 
-            # finished（run() 返回、OS 线程退出）后自动析构 C++ 对象，防 executor
-            # 无主滞留；对照 share_card.py 上传线程先例。禁止挪到 pop 点——那里
-            # deleteLater 有析构抢跑 OS 线程的 qFatal 理论窗口。
-            executor.finished.connect(executor.deleteLater)
-
             # ★ T24：转发子智能体 ask 权限请求到主线程（带 window_id 供多窗口定位弹窗）
             executor.permission_requested.connect(self._forward_permission_request)
 
@@ -1396,8 +1377,6 @@ class SubAgentManager(QObject):
         return self.thread_store.lookup(owner, thread_id, source_turn)
 
     def wait_threads(self, session_id, thread_ids, *, after=0, timeout=10, turn_id=""):
-        from PyQt5.QtCore import QCoreApplication, QThread
-
         if (
             not isinstance(thread_ids, list)
             or not 1 <= len(thread_ids) <= 64
@@ -1405,8 +1384,7 @@ class SubAgentManager(QObject):
         ):
             raise ValueError("请提供 1 至 64 个子线程 ID")
         rows = [self.control_thread(session_id, "status", tid, turn_id=turn_id) for tid in dict.fromkeys(thread_ids)]
-        app = QCoreApplication.instance()
-        seconds = 0 if app and QThread.currentThread() == app.thread() else min(10, max(0, timeout))
+        seconds = 0 if is_main_thread() else min(10, max(0, timeout))
         deadline = time.monotonic() + seconds
         store = self.thread_store
         while True:
@@ -1421,7 +1399,7 @@ class SubAgentManager(QObject):
     def control_thread(
         self, session_id, action, thread_id, *, turn_id="", message="", question_id="", after=0, limit=50, timeout=0
     ):
-        if action in {"send", "close"} and QCoreApplication.instance() and QThread.currentThread() != self.thread():
+        if action in {"send", "close"} and not is_main_thread():
             # 与卡片的点击在同一线程依序解析最新轮次并派发，避免两次发送同时选中旧基线。
             launch = partial(
                 self.control_thread,

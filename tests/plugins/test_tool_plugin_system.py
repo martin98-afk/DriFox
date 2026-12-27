@@ -861,7 +861,7 @@ class TestSourceLabelRender:
         ), f"缺来源标签: {source_texts}"
 
         card.deleteLater()
-        pc.deleteLater()
+        pc.close()
         qt_app.processEvents()
 
 
@@ -959,7 +959,7 @@ class TestPermissionLinkage:
             f"仅注册表 {sorted(registered - set(toggles))}"
         )
         assert toggles["read"] is True
-        pc.deleteLater()
+        pc.close()
         qt_app.processEvents()
 
     def test_control_card_groups(self, qt_app):
@@ -979,7 +979,7 @@ class TestPermissionLinkage:
         assert "read" in groups["文件读取"]
         assert "bash" in groups["终端与后台"]
         card.deleteLater()
-        pc.deleteLater()
+        pc.close()
         qt_app.processEvents()
 
     def test_registry_burst_change_debounced(self, qt_app):
@@ -1021,7 +1021,7 @@ class TestPermissionLinkage:
         assert len(rebuild_calls) == 1  # 35 次变更只重建 1 次
 
         card.deleteLater()
-        pc.deleteLater()
+        pc.close()
         qt_app.processEvents()
 
     def test_registry_change_from_bg_thread_rebuilds(self, qt_app):
@@ -1093,7 +1093,7 @@ class TestPermissionLinkage:
         assert new_tool in latest and "read" not in latest  # 载荷同步到最新工具集
 
         card.deleteLater()
-        pc.deleteLater()
+        pc.close()
         qt_app.processEvents()
 
 
@@ -1148,7 +1148,7 @@ class TestPerToolPolicy:
             # 非法值被忽略
             pc.set_user_tool_policy("bash", "banana")
             assert pc.get_tool_policy("bash") == "deny"
-            pc.deleteLater()
+            pc.close()
             qt_app.processEvents()
         finally:
             self._restore_settings(snap)
@@ -1185,8 +1185,8 @@ class TestPerToolPolicy:
             pc.restore_user()
             assert pc.get_tool_policy("read") == "ask"
             assert pc.get_tool_policy("bash") == "deny"
-            pc.deleteLater()
-            pc2.deleteLater()
+            pc.close()
+            pc2.close()
             qt_app.processEvents()
         finally:
             self._restore_settings(snap)
@@ -1222,7 +1222,7 @@ class TestPerToolPolicy:
             assert combo is not None
             assert combo.isHidden()
             card.deleteLater()
-            pc.deleteLater()
+            pc.close()
             qt_app.processEvents()
         finally:
             self._restore_settings(snap)
@@ -1262,7 +1262,7 @@ class TestPerToolPolicy:
             assert pc.get_tool_policy("bash") == "ask"
             assert frame._behavior_combo.currentData() == "ask"
             frame.deleteLater()
-            pc.deleteLater()
+            pc.close()
             qt_app.processEvents()
         finally:
             self._restore_settings(snap)
@@ -1291,7 +1291,7 @@ class TestPerToolPolicy:
             assert resolve_tool_off_policy("bash", None, {"read": "ask"}, "deny") == "deny"
             # 非法值回退全局 behavior
             assert resolve_tool_off_policy("read", None, {"read": "banana"}, "deny") == "deny"
-            pc.deleteLater()
+            pc.close()
             qt_app.processEvents()
         finally:
             self._restore_settings(snap)
@@ -1327,7 +1327,7 @@ class TestPerToolPolicy:
             # 对照:显式拨开关才进 _user_modified(T28 语义保留)
             pc.set_user_toggle("read", True)
             assert pc.is_user_modified("read")
-            pc.deleteLater()
+            pc.close()
             qt_app.processEvents()
         finally:
             self._restore_settings(snap)
@@ -1360,7 +1360,7 @@ class TestPerToolPolicy:
             # 恢复用户偏好 → 回到用户设置
             pc.restore_user()
             assert pc.get_tool_policy("bash") == "ask"
-            pc.deleteLater()
+            pc.close()
             qt_app.processEvents()
         finally:
             self._restore_settings(snap)
@@ -1397,8 +1397,8 @@ class TestPerToolPolicy:
             # 自写回环不重复应用:set_user_tool_policy 后状态不被外部监听清掉
             pc2.set_user_tool_policy("read", "deny")
             assert pc2.get_user_tool_policy("read") == "deny"
-            pc.deleteLater()
-            pc2.deleteLater()
+            pc.close()
+            pc2.close()
             qt_app.processEvents()
         finally:
             self._restore_settings(snap)
@@ -1437,7 +1437,7 @@ class TestPerToolPolicy:
             # 缺失 per-tool → 回退全局 behavior
             pc.set_user_toggle("bash", False)
             assert worker._check_ui_tool_permission("bash", {}) == "deny"
-            pc.deleteLater()
+            pc.close()
             qt_app.processEvents()
         finally:
             self._restore_settings(snap)
@@ -1495,7 +1495,7 @@ class TestPerToolPolicy:
             # 4. 用户显式关闭 write → 恢复后仍受用户开关控制
             pc.set_user_toggle("write", False)
             assert engine._check_tool_permission("write", {}) == "deny"
-            pc.deleteLater()
+            pc.close()
             qt_app.processEvents()
         finally:
             self._restore_settings(snap)
@@ -1538,7 +1538,7 @@ class TestPerToolPolicy:
             assert engine._check_tool_permission("bash", {}) == "deny"
             # 模板 allow 的工具放行
             assert engine._check_tool_permission("read", {}) == "allow"
-            pc.deleteLater()
+            pc.close()
             qt_app.processEvents()
         finally:
             self._restore_settings(snap)

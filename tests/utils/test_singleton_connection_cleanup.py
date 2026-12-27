@@ -41,8 +41,6 @@ def test_copy_state_from_does_not_copy_singleton_connections():
 def test_permission_registry_listener_is_removed_on_destruction_and_cycle_collection(monkeypatch, qapp):
     import weakref
 
-    from PyQt5 import sip
-
     from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
     registry = ToolRegistry()
@@ -51,7 +49,7 @@ def test_permission_registry_listener_is_removed_on_destruction_and_cycle_collec
     first.copy_state_from(second)
     assert len(registry._listeners) == 2
 
-    sip.delete(first)
+    first.close()
     assert len(registry._listeners) == 1
     second.cycle = second
     ref = weakref.ref(second)

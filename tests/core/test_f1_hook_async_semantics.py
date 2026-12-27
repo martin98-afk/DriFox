@@ -108,7 +108,7 @@ def test_backend_on_hook_finished_parses_and_checks_session_id(monkeypatch, qapp
     assert len(source.messages) == 1 and source.messages[0]["_hook_event"] == "SessionStart"
     assert current.messages == []
     persist.assert_called_once_with(source, asynchronous=True)
-    backend.deleteLater()
+    backend.cleanup()
 
 
 # ──────────────────────────────────────────────

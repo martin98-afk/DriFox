@@ -627,7 +627,7 @@ def content_to_text(
     return "\n\n".join(part for part in texts if part).strip()
 
 
-def content_to_markdown(content: Any, *, resolve_renderer=None) -> str:
+def content_to_markdown(content: Any, *, render_custom=None) -> str:
     if isinstance(content, str):
         return content
 
@@ -642,28 +642,10 @@ def content_to_markdown(content: Any, *, resolve_renderer=None) -> str:
             if event := clean_activity(block.get("event")):
                 parts.append(activity_label(event))
         elif block_type == "custom":
-            # 调用注册渲染器获取 HTML
             custom_type = block.get("custom_type", "")
             data = block.get("data", {}) or {}
-            try:
-                renderer = resolve_renderer(custom_type) if resolve_renderer else None
-            except Exception:
-                renderer = None
-            if renderer:
-                try:
-                    html = renderer.render_func(data, None)
-                    # 用 <div class="custom-block"> 包裹，方便后续处理
-                    parts.append(
-                        f'<div class="custom-block" data-type="{custom_type}">\n{html}\n</div>'
-                    )
-                except Exception as e:
-                    from loguru import logger
-                    logger.error(
-                        f"[content_to_markdown] 渲染自定义块失败 {custom_type}: {e}"
-                    )
-                    parts.append(f"[自定义内容块 {custom_type} 渲染失败]")
-            else:
-                parts.append(f"[自定义内容块: {custom_type}]")
+            rendered = render_custom(custom_type, data) if render_custom is not None else None
+            parts.append(rendered if rendered is not None else f"[自定义内容块: {custom_type}]")
         elif block_type == "reasoning":
             # 思考内容：输出为 <think> 标签，由渲染器 _inject_think_cards 处理
             reasoning_content = str(block.get("content", "") or "")

@@ -80,7 +80,7 @@ def test_slice_preserves_reentrant_requests_and_isolates_failures(plugin_reload_
     outstanding, emitted = [], []
     monkeypatch.setattr(svc, "_RELOAD_BUDGET_MS", 0)
     monkeypatch.setattr(
-        "plugins.extension_host.host.QTimer.singleShot", lambda delay, task: outstanding.append(task)
+        "plugins.foundation.infra.dispatch.call_later", lambda delay, task: outstanding.append(task)
     )
 
     def reload(plugin, component):
@@ -105,7 +105,7 @@ def test_retired_timer_cannot_consume_reopened_window_batch(plugin_reload_host, 
     _, svc = plugin_reload_host
     timers, calls = [], []
     monkeypatch.setattr(
-        "plugins.extension_host.host.QTimer.singleShot", lambda delay, task: timers.append(task)
+        "plugins.foundation.infra.dispatch.call_later", lambda delay, task: timers.append(task)
     )
     monkeypatch.setattr(svc, "_do_single_reload", lambda name, part: calls.append((name, part)) or {})
     monkeypatch.setattr(svc, "emit_plugin_changed", lambda *args: None)

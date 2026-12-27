@@ -70,7 +70,7 @@ def test_one_scan_for_two_components_and_failed_plugin_yields(plugin_reload_host
     svc._do_debounced_reload()
     assert scans == ["demo"] and calls == ["commands", "skills"]
     assert len(sent) == 1 and sent[0][0] == "demo" and sent[0][1]["commands"] and sent[0][1]["skills"]
-    monkeypatch.setattr("plugins.extension_host.host.QTimer.singleShot", lambda ms, fn: timers.append(fn))
+    monkeypatch.setattr("plugins.foundation.infra.dispatch.call_later", lambda ms, fn: timers.append(fn))
 
     def load(name, comp):
         if name == "a":
@@ -112,7 +112,7 @@ def test_restoring_dependency_while_dependents_are_already_queued(plugin_reload_
     svc._RELOAD_BUDGET_MS = 1000
     svc._pending_reload_targets = {("base", "__manifest__"), ("leaf", "skills"), ("middle", "skills")}
     timers = []
-    monkeypatch.setattr("plugins.extension_host.host.QTimer.singleShot", lambda ms, fn: timers.append(fn))
+    monkeypatch.setattr("plugins.foundation.infra.dispatch.call_later", lambda ms, fn: timers.append(fn))
     svc._do_debounced_reload()
     assert actions[3:] == [("base", True), ("middle", True), ("leaf", True)]
     assert not svc._pending_reload_targets and not timers

@@ -3564,7 +3564,7 @@ class MarkdownBlockViewer(QWidget):
 
     def _planned_items(self, source):
         """先按原始块规划，再展开为 Qt 控件；正文中的表格和代码围栏共用同一阶段。"""
-        from ..dependencies import engine_messages
+        from ..messages import content_to_markdown
         from ..contracts.message_layout import describe_group, layout_items
 
         kinds = []
@@ -3577,7 +3577,7 @@ class MarkdownBlockViewer(QWidget):
                 tid = block.get("tool_call_id") if kind == "tool_result" else None
                 md = self._tool_md_cache.get(tid) if tid else None
                 if md is None:
-                    md = engine_messages.content_to_markdown([block])
+                    md = content_to_markdown([block])
                     if tid:
                         self._tool_md_cache[tid] = md
                 if kind == "reasoning" and block is source[-1] and self._streaming and not self._thinking_finalized:
@@ -3658,9 +3658,9 @@ class MarkdownBlockViewer(QWidget):
 
     def _build_block_widget(b: Dict[str, Any]) -> QWidget:
         if b["type"] == "context_activity":
-            from ..dependencies import engine_messages
+            from ..messages import content_to_markdown
 
-            return RichTextLabel(engine_messages.content_to_markdown([b]))
+            return RichTextLabel(content_to_markdown([b]))
         if b["type"] == "group":
             return CompactActivityGroup(b)
         if b["type"] == "think":

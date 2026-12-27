@@ -5,13 +5,13 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-from PyQt5.QtCore import QObject
+from plugins.foundation.infra.dispatch import Worker
 
 
 def _worker():
     worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.chat_worker").OpenAIChatWorker
     worker = worker_cls.__new__(worker_cls)
-    QObject.__init__(worker)
+    Worker.__init__(worker)
     backend = SimpleNamespace(_hook_message_queue=queue.Queue(), _pre_tool_message_queue=queue.Queue(), _window_id=None)
     worker.tool_executor = SimpleNamespace(_backend=backend)
     worker.session_id = "session-1"

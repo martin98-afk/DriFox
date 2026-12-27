@@ -131,7 +131,10 @@ def test_content_to_markdown_renders_custom_via_registry():
 
     try:
         blocks = [{"type": "custom", "custom_type": "my_chart", "data": {"title": "T"}}]
-        md = content_to_markdown(blocks)
+        from plugins.qt_frontend.messages import content_to_markdown as render_desktop
+
+        assert content_to_markdown(blocks) == "[自定义内容块: my_chart]"
+        md = render_desktop(blocks)
         assert "<chart>T</chart>" in md
     finally:
         # 用与 reset 等价的清理：这里直接重置（reset() 会再次清单例，

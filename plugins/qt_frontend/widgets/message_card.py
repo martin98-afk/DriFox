@@ -89,6 +89,7 @@ from ..qt.cards import (
 )
 
 from ..dependencies import engine_messages
+from ..messages import content_to_markdown
 from ..dependencies import tool_arg_lines
 from ..utils.design_tokens import (
     Animations,
@@ -5138,7 +5139,7 @@ class MessageCard(SimpleCardWidget):
             return
 
         if self.role == "assistant":
-            rendered = engine_messages.content_to_markdown(self._content_data)
+            rendered = content_to_markdown(self._content_data)
         elif isinstance(self._content_data, list):
             # 用户气泡的图片由下方缩略图条承载（set_image_attachments），正文只保留
             # 文本块。缩略图来源不可用时保留占位符，避免附件静默消失。
@@ -5256,7 +5257,7 @@ class MessageCard(SimpleCardWidget):
                 break
         if not hit:
             return False
-        rendered = engine_messages.content_to_markdown(blocks)
+        rendered = content_to_markdown(blocks)
         if not self._lazy_rendered:
             # 懒渲染尚未执行：无需主动重绘，下次 ensure_rendered 自然用新 render_func
             return True
@@ -5289,7 +5290,7 @@ class MessageCard(SimpleCardWidget):
         self._solidify_text_blocks()
         content = self._content_data
         if isinstance(content, str) or not isinstance(content, list):
-            return engine_messages.content_to_markdown(content)
+            return content_to_markdown(content)
 
         cache = getattr(self.viewer, "_tool_md_cache", {}) if self.viewer else {}
         parts: List[str] = []
@@ -5311,7 +5312,7 @@ class MessageCard(SimpleCardWidget):
                     parts.append(cached)
                     continue
                 # 懶緩存：首次遇到未緩存的工具塊，轉換後快取
-                single_md = engine_messages.content_to_markdown([block])
+                single_md = content_to_markdown([block])
                 if tid:
                     cache[tid] = single_md
                 parts.append(single_md)
@@ -5369,14 +5370,14 @@ class MessageCard(SimpleCardWidget):
                 if capture is not None:
                     positions.append((len(parts), block))
                 else:
-                    parts.append(engine_messages.content_to_markdown([block]))
+                    parts.append(content_to_markdown([block]))
             elif bt == "tool_streaming":
                 if capture is not None:
                     positions.append((len(parts), block))
                 continue
             else:
                 # 自定义或未知块交给完整转换器。
-                return engine_messages.content_to_markdown(content)
+                return content_to_markdown(content)
 
         if positions:
             capture(parts, positions)
@@ -5682,7 +5683,7 @@ class MessageCard(SimpleCardWidget):
         # [PERF] 預計算並緩存此工具塊的 markdown，後續增量渲染直接拼接
         # 避免 content_to_markdown 遍歷全部 _content_data 做 _sanitize_result + 排序
         if tool_call_id and self.viewer:
-            single_md = engine_messages.content_to_markdown([block])
+            single_md = content_to_markdown([block])
             cache = getattr(self.viewer, "_tool_md_cache", None)
             if cache is not None:
                 cache[tool_call_id] = single_md
@@ -6082,7 +6083,7 @@ class MessageCard(SimpleCardWidget):
         self._dismiss_waiting_indicator()
         self._content_data.insert(0, {"type": "reasoning", "content": content})
         if content and hasattr(self.viewer, "_markdown_text"):
-            self.viewer._markdown_text = engine_messages.content_to_markdown(self._content_data)
+            self.viewer._markdown_text = content_to_markdown(self._content_data)
             self.viewer._schedule_render(immediate=True)
 
     def set_html_direct(self, html: str):

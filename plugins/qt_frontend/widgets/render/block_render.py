@@ -186,7 +186,7 @@ def _render_tool_block(block: Dict[str, Any], ctx: RenderCtx) -> str:
     走 ``content_to_markdown([block])`` → 协议文本 → ``_render_tool_block_content``
     的往返，与既有 ``_build_incremental_md`` 的产物逐字一致（步骤 1 要求等价）。
     """
-    from ...dependencies import engine_messages
+    from ...messages import content_to_markdown
 
     view = block.get("_result_view")
     if view is not None:
@@ -194,7 +194,7 @@ def _render_tool_block(block: Dict[str, Any], ctx: RenderCtx) -> str:
 
         return _render_inline_tool(block["name"], block["arguments"], block["success"],
                                   block.get("tool_call_id"), view)
-    proto = engine_messages.content_to_markdown([block])
+    proto = content_to_markdown([block])
     if not proto.strip():
         return ""
     # perf: 流式消息 bypass lru：content 递增场景 key 永不命中，直算免白付
@@ -214,9 +214,9 @@ def _render_tool_block(block: Dict[str, Any], ctx: RenderCtx) -> str:
 
 def _render_image_block(block: Dict[str, Any], ctx: RenderCtx) -> str:
     """图片块：转成 markdown 图片引用后走文本管线（与既有行为一致）。"""
-    from ...dependencies import engine_messages
+    from ...messages import content_to_markdown
 
-    md_ref = engine_messages.content_to_markdown([block])
+    md_ref = content_to_markdown([block])
     if not md_ref.strip():
         return ""
     processed, _ = _prepare_text(md_ref, ctx, True)
@@ -225,9 +225,9 @@ def _render_image_block(block: Dict[str, Any], ctx: RenderCtx) -> str:
 
 def _render_custom_block(block: Dict[str, Any]) -> str:
     """自定义块：插件渲染器已产出 HTML，直接使用（不再经 md.convert）。"""
-    from ...dependencies import engine_messages
+    from ...messages import content_to_markdown
 
-    return engine_messages.content_to_markdown([block])
+    return content_to_markdown([block])
 
 
 def _tool_home(block: Dict[str, Any], ctx: RenderCtx) -> str:
@@ -276,9 +276,9 @@ def block_key(block: Dict[str, Any], ctx: RenderCtx, completed: bool) -> tuple[s
         return KIND_TOOL, block["_view_key"][2]
     if block.get("type") == "tool_result" and not block.get("tool_call_id"):
         # 旧会话可能缺调用 ID。以实际显示的协议内容区分结果，也识别就地编辑的参数。
-        from ...dependencies import engine_messages
+        from ...messages import content_to_markdown
 
-        return KIND_TOOL, fingerprint("tool", engine_messages.content_to_markdown([block]), ctx.compact)
+        return KIND_TOOL, fingerprint("tool", content_to_markdown([block]), ctx.compact)
 
     sig = _bk_sig(block, ctx)
     cached = block.get("_bk")

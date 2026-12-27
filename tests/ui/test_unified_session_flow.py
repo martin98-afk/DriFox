@@ -202,8 +202,8 @@ def flow(ui_app, qtbot):
                 pass
         for sid in list(seeded):
             try:
-                mw.session_manager.sessions = [
-                    s for s in mw.session_manager.sessions if getattr(s, "session_id", "") != sid
+                backend.session_manager.sessions = [
+                    s for s in backend.session_manager.sessions if getattr(s, "session_id", "") != sid
                 ]
             except Exception:
                 pass
@@ -225,7 +225,9 @@ def _seed_session(mw, sid: str, title: str, messages: list) -> None:
     """把会话写入隔离历史库 + SessionManager，供 _switch_to_session_by_id 读取。"""
     from plugins.conversation_engine.core.conversation.chat_session import ChatSession
 
-    sm = mw.session_manager
+    from plugins.conversation_engine.services.clients import by_scope
+
+    sm = by_scope(mw._window_id).session_manager
     sess = ChatSession(name=title)
     sess.session_id = sid
     sess.messages = messages
@@ -1407,7 +1409,7 @@ def test_switch_to_session_syncs_project_workdir(flow, tmp_path):
         sess = ChatSession(name="会话B")
         sess.session_id = sid_b
         sess.messages = [{"role": "user", "content": "问题 B"}, {"role": "assistant", "content": "回答 B"}]
-        mw.session_manager.sessions.append(sess)
+        backend.session_manager.sessions.append(sess)
         flow["seeded"].add(sid_b)
         flow["history_sids"].add(sid_b)
         mw.history_manager.save_session(

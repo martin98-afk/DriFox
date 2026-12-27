@@ -21,11 +21,6 @@ from plugins.integrations.sync.config_sync import ConfigSyncService
 @pytest.fixture
 def svc(tmp_path, monkeypatch):
     """隔离到 tmp_path 的服务实例（模式对齐 test_config_sync_merge.py）"""
-    from plugins.foundation.utils import info_bar_guard
-
-    # 预热主线程投递桥（对齐真实启动序列 install_guard 的主线程预热）：
-    # 兜底经 run_on_main_thread → post_to_main，桥未就绪时后台线程投递失败
-    info_bar_guard._ensure_dispatcher()
     monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     service = ConfigSyncService.get_instance()
     service._state = "idle"

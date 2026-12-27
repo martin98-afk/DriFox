@@ -22,7 +22,7 @@ from typing import Dict, List, Optional, Protocol, Tuple
 
 import httpx
 from loguru import logger
-from PyQt5.QtCore import QObject, QTimer, pyqtSignal
+from ..dependencies import dispatch
 
 # 待上传变更的延迟重试：30s 起指数退避，封顶 300s（dirty 悬空兜底）
 _UPLOAD_RETRY_BASE = 30.0
@@ -313,7 +313,7 @@ def _replace_bytes(path: Path, payload: bytes) -> None:
         Path(stream.name).replace(path)
 
 
-class ConfigSyncService(QObject):
+class ConfigSyncService:
     """
     云端配置同步服务（单例）
 
@@ -326,25 +326,25 @@ class ConfigSyncService(QObject):
     _instance: Optional["ConfigSyncService"] = None
 
     # 信号
-    stateChanged = pyqtSignal(str)  # idle / syncing / error / disabled
-    syncDone = pyqtSignal(bool, str)  # success, message
-    _configChanged = pyqtSignal()  # 文件变更通知（watch 线程 → 主线程）
-    _reloadSettings = pyqtSignal()  # 请求在主线程重新加载 Settings（后台线程 → 主线程）
+    stateChanged = dispatch.Event()  # idle / syncing / error / disabled
+    syncDone = dispatch.Event()  # success, message
+    _configChanged = dispatch.Event()  # 文件变更通知（watch 线程 → 主线程）
+    _reloadSettings = dispatch.Event()  # 请求在主线程重新加载 Settings（后台线程 → 主线程）
     # save 写盘保护兜底窗口（ms）：置保护后超过此时长仍未被重载链 finally
-    # 复位，则由主线程 QTimer 强制解除。类属性便于测试注入短窗口。
+    # 复位，则由主线程 定时器 强制解除。类属性便于测试注入短窗口。
     SUPPRESSION_FAILSAFE_MS = 60_000
     # 云端配置已在主线程全部写回 ConfigItem 内存后发射（syncDone 之前）。
     # 供窗口级 UI（如模型选择按钮）按云端值做一次性刷新，避免依赖
     # valueChanged（llm_selected_model 无监听器）而错过更新。
-    settingsRestored = pyqtSignal()
-    _resumeReady = pyqtSignal(object, int)
-    _preferencesReady = pyqtSignal(int, object, object, str)
-    _avatarReady = pyqtSignal(int, object)
-    profileChanged = pyqtSignal()
+    settingsRestored = dispatch.Event()
+    _resumeReady = dispatch.Event()
+    _preferencesReady = dispatch.Event()
+    _avatarReady = dispatch.Event()
+    profileChanged = dispatch.Event()
     # 上传/初始同步重试调度（后台线程 → 主线程；_do_upload 在后台线程失败时
-    # 不能直接 QTimer，经信号桥回主线程定时）
-    _uploadRetryTick = pyqtSignal()
-    _initialSyncRetryTick = pyqtSignal()
+    # 不能直接 定时器，经信号桥回主线程定时）
+    _uploadRetryTick = dispatch.Event()
+    _initialSyncRetryTick = dispatch.Event()
 
     def __init__(self):
         if ConfigSyncService._instance is not None:
@@ -358,8 +358,8 @@ class ConfigSyncService(QObject):
         self._backup_path: Path = _get_backup_path().resolve()
         self._user_custom_path: Path = _get_user_custom_path().resolve()
         self._user_custom_backup_path: Path = _get_user_custom_backup_path().resolve()
-        self._debounce_timer: Optional[QTimer] = None
-        self._initial_sync_timer: Optional[QTimer] = None  # 初始同步延迟计时器（enable 时创建）
+        self._debounce_timer: Optional[dispatch.Timer] = None
+        self._initial_sync_timer: Optional[dispatch.Timer] = None  # 初始同步延迟计时器（enable 时创建）
         self._upload_lock = threading.Lock()
         self._watch_stop: Optional[threading.Event] = None
         self._watch_thread: Optional[threading.Thread] = None
@@ -396,7 +396,7 @@ class ConfigSyncService(QObject):
         # 待归档到远端的冲突文件 [(本地路径, 远端路径)]：冲突时对方版本既留本地
         # conflicts/，也推到远端独立目录，两台机器都能找回，且不混入业务 zip。
         self._conflict_archive: List[Tuple[Path, str]] = []
-        self._poll_timer: Optional[QTimer] = None  # 运行期远端变更轮询
+        self._poll_timer: Optional[dispatch.Timer] = None  # 运行期远端变更轮询
         self._poll_busy: bool = False
         # 同步链路共享 HTTP 客户端（keep-alive 连接池）：下载/轮询此前每个请求
         # 新建 client（一次下载 5~10 次 TLS 握手），上传路径早已共享。httpx.Client
@@ -413,14 +413,14 @@ class ConfigSyncService(QObject):
         self._suppress_retry_scheduled: bool = False  # 抑制窗口结束后的重试已调度
         self._resume_pending: bool = False  # 启动恢复已发起（防重复取 token）
         # dirty 悬空兜底：上传被抑制/失败后的延迟重试（见 _schedule_upload_retry）
-        self._upload_retry_timer: Optional[QTimer] = None
+        self._upload_retry_timer: Optional[dispatch.Timer] = None
         self._upload_retry_failures: int = 0
         # 双开互斥：同一数据目录只允许一个进程启用云同步；被占用时定时重试接管
         self._owner_lock = _SyncOwnerLock(base_paths.get_app_data_dir().resolve() / SYNC_OWNER_LOCK_FILE)
-        self._enable_retry_timer: Optional[QTimer] = None
+        self._enable_retry_timer: Optional[dispatch.Timer] = None
         self._owner_blocked_logged: bool = False
         # 初始同步中断后的有限次自动重试（见 _schedule_initial_sync_retry）
-        self._initial_sync_retry_timer: Optional[QTimer] = None
+        self._initial_sync_retry_timer: Optional[dispatch.Timer] = None
         self._initial_sync_retry_count: int = 0
         self._uploadRetryTick.connect(self._on_upload_retry_tick)
         self._initialSyncRetryTick.connect(self._on_initial_sync_retry_tick)
@@ -439,9 +439,7 @@ class ConfigSyncService(QObject):
         self.avatar = None
         self._manual_pending = False
         self._sync_again = False
-        self._auto_timer = QTimer(self)
-        self._auto_timer.setInterval(3600000)
-        self._auto_timer.timeout.connect(self.request_sync)
+        self._auto_timer = dispatch.Timer(self.request_sync, 3600000, repeat=True)
 
     # ── 单例 ──────────────────────────────────────────────
 
@@ -578,13 +576,9 @@ class ConfigSyncService(QObject):
         return self._drive.account if self._drive else None
 
     def _set_avatar(self, generation, raw):
-        from PyQt5.QtGui import QPixmap
-
         if generation == self._generation and raw:
-            image = QPixmap()
-            if image.loadFromData(raw):
-                self.avatar = image
-                self.profileChanged.emit()
+            self.avatar = bytes(raw)
+            self.profileChanged.emit()
 
     def _load_avatar(self, account):
         from .repository import avatar_bytes
@@ -648,7 +642,7 @@ class ConfigSyncService(QObject):
             return
         path = self._sync_base_dir / "base.json"
         self._set_state("syncing")
-        if self._auto_timer.isActive():
+        if self._auto_timer.active:
             self._auto_timer.start()
 
         def work():
@@ -1170,7 +1164,7 @@ class ConfigSyncService(QObject):
                 remaining = self._suppress_until - time.time() + 0.5
                 if 0 < remaining < 3600:
                     logger.debug(f"[ConfigSync] 抑制窗口内，{remaining:.0f}s 后检查待上传变更")
-                    QTimer.singleShot(int(remaining * 1000), self._flush_suppressed_changes)
+                    dispatch.call_later(int(remaining * 1000), self._flush_suppressed_changes)
             return
         self._start_debounce_timer()
 
@@ -1184,7 +1178,7 @@ class ConfigSyncService(QObject):
         self._debounce_timer.start(DEBOUNCE_MS)
 
     def _flush_suppressed_changes(self):
-        """抑制窗口结束：处理被延迟的变更（由 QTimer.singleShot 调用）"""
+        """抑制窗口结束：处理被延迟的变更（由 dispatch.call_later 调用）"""
         self._suppress_retry_scheduled = False
         if self._state == "disabled":
             return
@@ -1224,12 +1218,10 @@ class ConfigSyncService(QObject):
     def _on_upload_retry_tick(self):
         if self._state == "disabled":
             return
-        if self._upload_retry_timer is not None and self._upload_retry_timer.isActive():
+        if self._upload_retry_timer is not None and self._upload_retry_timer.active:
             return  # 已在重试等待中
         if self._upload_retry_timer is None:
-            self._upload_retry_timer = QTimer(self)
-            self._upload_retry_timer.setSingleShot(True)
-            self._upload_retry_timer.timeout.connect(self._fire_upload_retry)
+            self._upload_retry_timer = dispatch.Timer(self._fire_upload_retry)
         delay = min(
             _UPLOAD_RETRY_BASE * (2 ** min(self._upload_retry_failures, 4)),
             _UPLOAD_RETRY_MAX,
@@ -1247,12 +1239,10 @@ class ConfigSyncService(QObject):
 
     def _schedule_enable_retry(self):
         """被其他实例占着同步权：定时重试接管（主实例退出后自动接棒）"""
-        if self._enable_retry_timer is not None and self._enable_retry_timer.isActive():
+        if self._enable_retry_timer is not None and self._enable_retry_timer.active:
             return
         if self._enable_retry_timer is None:
-            self._enable_retry_timer = QTimer(self)
-            self._enable_retry_timer.setSingleShot(True)
-            self._enable_retry_timer.timeout.connect(self._retry_enable)
+            self._enable_retry_timer = dispatch.Timer(self._retry_enable)
         self._enable_retry_timer.start(SYNC_OWNER_RETRY_MS)
 
     def _retry_enable(self):
@@ -1278,12 +1268,10 @@ class ConfigSyncService(QObject):
         if self._initial_sync_retry_count >= _INITIAL_SYNC_RETRY_MAX:
             logger.warning("[ConfigSync] 初始同步自动重试次数用尽；网络恢复后可手动重试同步")
             return
-        if self._initial_sync_retry_timer is not None and self._initial_sync_retry_timer.isActive():
+        if self._initial_sync_retry_timer is not None and self._initial_sync_retry_timer.active:
             return  # 已在重试等待中
         if self._initial_sync_retry_timer is None:
-            self._initial_sync_retry_timer = QTimer(self)
-            self._initial_sync_retry_timer.setSingleShot(True)
-            self._initial_sync_retry_timer.timeout.connect(self._fire_initial_sync_retry)
+            self._initial_sync_retry_timer = dispatch.Timer(self._fire_initial_sync_retry)
         self._initial_sync_retry_count += 1
         delay = _INITIAL_SYNC_RETRY_BASE * (2 ** (self._initial_sync_retry_count - 1))
         logger.info(
@@ -1508,7 +1496,7 @@ class ConfigSyncService(QObject):
             # 写回 + 全窗口 refresh_theme 连续 1-2s 阻塞主线程；主题注册仍保持先于
             # ui_theme_style 写回（上方），顺序约束不变。
             try:
-                QTimer.singleShot(
+                dispatch.call_later(
                     150,
                     lambda cfg=cfg, old=_old_theme_id, tm_diff=_cloud_theme_mode_differs, off=_old_font_family, ofs=_old_font_size: self._delayed_theme_refresh(
                         cfg, old, tm_diff, off, ofs, _old_ui_font
@@ -1538,12 +1526,12 @@ class ConfigSyncService(QObject):
                     svc = extensions_host.PluginHostService.get_instance()
                     if getattr(svc, "_watcher_pending_reload", False):
                         svc._watcher_pending_reload = False
-                        QTimer.singleShot(8000, self._trigger_merged_plugin_reload)
+                        dispatch.call_later(8000, self._trigger_merged_plugin_reload)
                         logger.info("[ConfigSync] 检测到同步期间被抑制的插件变更，8s 后合并重载")
                     # 配套延长 watcher 抑制截止：延迟消费期内解压尾巴事件照旧转 pending
                     # 而不穿透热重载链；8.5s 覆盖 8s 合并消费点（max 叠加语义，见 :43）
                     extensions_host.PluginHostService.suppress_watcher_for_sync(8.5)
-                    QTimer.singleShot(12000, self._consume_watcher_pending)
+                    dispatch.call_later(12000, self._consume_watcher_pending)
             except Exception as _pe:
                 logger.warning(f"[ConfigSync] 合并插件重载调度失败: {_pe}")
         except Exception as e:
@@ -1572,7 +1560,7 @@ class ConfigSyncService(QObject):
     ):
         """延迟分片：写回完成后 ~150ms 执行外观显式刷新（修复 bug#6 兜底）
 
-        🚀 P5d：从 _reload_settings_on_main_thread 拆出的独立 QTimer 分片，
+        🚀 P5d：从 _reload_settings_on_main_thread 拆出的独立 定时器 分片，
         避免单次事件循环内写回 + dispatch_refresh（全窗口 refresh_theme）
         连续 1-2s 阻塞主线程。仅当外观值确实变化才刷新（diff 短路）。
 
@@ -2451,7 +2439,7 @@ class ConfigSyncService(QObject):
             # 兜底解除：重载信号依赖主线程事件循环，若窗口在此期间被销毁或
             # 重载抛异常未能走到 finally，保护会永久生效导致所有 save 失效。
             # SUPPRESSION_FAILSAFE_MS 后无条件清一次（正常路径早已在重载末尾
-            # 清空，此处是幂等空操作）。⚠️ 不能直接 QTimer.singleShot：本方法
+            # 清空，此处是幂等空操作）。⚠️ 不能直接 dispatch.call_later：本方法
             # 跑在 daemon 同步线程上，无事件循环线程上投递静默丢失（同
             # plugin_host_service 2026-10-29 市场更新事故机制），必须先投主线程。
             self._arm_suppression_failsafe()
@@ -2727,9 +2715,7 @@ class ConfigSyncService(QObject):
     def _start_polling(self) -> None:
         if self._poll_timer is not None:
             return
-        self._poll_timer = QTimer(self)
-        self._poll_timer.setInterval(POLL_INTERVAL_MS)
-        self._poll_timer.timeout.connect(self._poll_remote_changes)
+        self._poll_timer = dispatch.Timer(self._poll_remote_changes, POLL_INTERVAL_MS, repeat=True)
         self._poll_timer.start()
         logger.info(f"[ConfigSync] 云端变更轮询已启动（{POLL_INTERVAL_MS // 1000}s）")
 
@@ -3047,28 +3033,8 @@ class ConfigSyncService(QObject):
             return False
 
     def _arm_suppression_failsafe(self) -> None:
-        """save 保护兜底：投递主线程排 QTimer（daemon 线程上 QTimer 静默丢失）。
-
-        旧实现在 daemon 同步线程上直接 ``QTimer.singleShot``——无事件循环线程
-        上投递既不报错也不触发（同 plugin_host_service 2026-10-29 市场更新事故
-        机制），兜底从未生效：下载链错过重载链 finally、上传冲突链全程无复位
-        时，保护即永久置位，所有 Settings.save() 静默丢弃。现改为先投主线程
-        （run_on_main_thread 信号桥），再由主线程 QTimer 按窗口驱动，保证回调
-        真实执行；投递桥不可用（无 QApplication）时记 WARNING 降级，该场景
-        进程本就不在运行期，残留不构成危害。
-        """
-        from ..dependencies import extensions_host
-
-        def _arm_on_main() -> None:
-            from PyQt5.QtCore import QTimer
-
-            QTimer.singleShot(self.SUPPRESSION_FAILSAFE_MS, self._release_save_suppression)
-
-        if not extensions_host.run_on_main_thread(_arm_on_main):
-            logger.warning(
-                "[ConfigSync] save 保护兜底投递失败（无 QApplication/桥未预热），"
-                "只能依赖重载链 finally 复位"
-            )
+        """同步线程也可调度，回调始终在主循环执行，避免写盘保护无法解除。"""
+        dispatch.call_later(self.SUPPRESSION_FAILSAFE_MS, self._release_save_suppression)
 
     def _release_save_suppression(self) -> None:
         """解除合并期间的写盘保护（幂等，正常路径与超时兜底都调用）。

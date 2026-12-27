@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import pytest
+from plugins.conversation_engine.services.clients import by_scope
 from PyQt5.QtCore import QObject, pyqtSignal
 
 pytestmark = pytest.mark.ui
@@ -93,7 +94,7 @@ def test_team_load_creates_member_sessions(ui_app, qtbot, tmp_path, monkeypatch)
         by_agent = {m["agent_name"]: m["window_id"] for m in members}
         assert set(by_agent) == {"leader", "plan", "build", "review"}
         for m in members:
-            assert m["window_id"] in mw.backend._owned_session_ids, "成员会话应归属本窗口 backend"
+            assert m["window_id"] in mw.backend.owned_session_ids, "成员会话应归属本窗口 backend"
             assert tmgr.is_team_member(m["window_id"])
         run_id = tmgr.get_member_run_id(by_agent["leader"])
         assert run_id and all(m.get("run_id") == run_id for m in members)
@@ -264,10 +265,10 @@ def test_team_role_permissions_do_not_leak_to_normal_sessions(ui_app, qtbot, tmp
         tm._bind_session(normal_sid)
         qtbot.wait(50)
         assert mw._current_agent == "build", f"普通会话角色被团队泄漏，实际 {mw._current_agent}"
-        assert mw.backend._ui_agent == "build"
+        assert mw.backend.selected_agent == "build"
         assert ctrl.get_active_agent_name() is None, "普通会话工具权限未恢复用户态"
         assert mw._team_run_id == "" and mw._team_agent_name == ""
-        runner = mw.backend.session_runner(normal_sid)
+        runner = by_scope(mw._window_id).backend.session_runner(normal_sid)
         assert getattr(runner.engine, "_current_agent", None) == "build"
         assert ctrl.get_toggles().get("read") is True, "普通会话工具开关不应被 leader 的 * deny 覆盖"
 
@@ -279,7 +280,7 @@ def test_team_role_permissions_do_not_leak_to_normal_sessions(ui_app, qtbot, tmp
         mw._create_new_session()
         qtbot.wait(50)
         assert mw._current_agent == "build"
-        assert mw.backend._ui_agent == "build"
+        assert mw.backend.selected_agent == "build"
         assert ctrl.get_active_agent_name() is None
         assert mw._team_run_id == "" and mw._team_agent_name == ""
     finally:
@@ -690,7 +691,7 @@ def test_team_restore_keeps_member_model_over_stale_runner(ui_app, qtbot, tmp_pa
                 self.busy = True
                 self.engine = None
 
-        mw.backend._session_runners[by_agent["plan"]] = _BusyRunner(old_plan)
+        by_scope(mw._window_id).backend._session_runners[by_agent["plan"]] = _BusyRunner(old_plan)
 
         with patch("plugins.qt_frontend.main_widget.InfoBar"):
             mw._on_team_restore_requested(run_id)
@@ -766,8 +767,8 @@ def test_team_sync_active_keeps_db_members(ui_app, qtbot, tmp_path, monkeypatch)
         qtbot.wait(80)
         # 模拟重启后：进程内归属/runner 表不再持有团队成员（只剩 DB 记录）
         for m in tmgr.get_members(run_id=run_id):
-            mw.backend._owned_session_ids.discard(m["window_id"])
-            mw.backend._session_runners.pop(m["window_id"], None)
+            by_scope(mw._window_id).backend._owned_session_ids.discard(m["window_id"])
+            by_scope(mw._window_id).backend._session_runners.pop(m["window_id"], None)
 
         mw._sync_active_windows_to_team_manager()
         qtbot.wait(30)

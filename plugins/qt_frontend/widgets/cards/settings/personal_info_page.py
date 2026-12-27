@@ -111,12 +111,14 @@ class PersonalInfoPage(SettingsWebPage):
     def _values(self):
         connected = bool(self.cfg.personal_cloud_connected.value)
         account = self.service.profile if connected else None
-        pixmap = self.service.avatar if account else None
-        key = pixmap.cacheKey() if pixmap and not pixmap.isNull() else None
+        avatar = self.service.avatar if account else None
+        key = avatar if isinstance(avatar, bytes) else avatar.cacheKey() if avatar else None
         if key != self._avatar_key:
             self._avatar_key = key
             self._avatar_url = ""
-            if key:
+            from .avatar import avatar_pixmap
+
+            if key and (pixmap := avatar_pixmap(avatar)) is not None:
                 buf = QBuffer()
                 buf.open(QIODevice.WriteOnly)
                 thumb = pixmap.scaled(192, 192, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
