@@ -1,6 +1,7 @@
 """只作为临时用户插件在离屏桌面中运行。不导入宿主私有实现。"""
 
 import json
+import runpy
 import sys
 import time
 import traceback
@@ -8,7 +9,8 @@ from pathlib import Path
 from typing import Callable, cast
 
 from PyQt5 import sip
-from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt, QTimer
+from PyQt5.QtGui import QMouseEvent
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import (
     QApplication,
@@ -28,18 +30,48 @@ def _check(condition, message):
         raise ValueError(message)
 
 
-def _click(host, button):
-    name = button.objectName() or button.text() or type(button).__name__
+def _click(host, button, path=()):
+    name = button.objectName() or getattr(button, "text", str)() or type(button).__name__
+
+    def point_at(x, y):
+        return QPoint(round(x * (button.width() - 1)), round(y * (button.height() - 1)))
+
     _check(button.isEnabled(), f"{name} 未启用")
-    point = button.mapTo(host, button.rect().center())
+    start = point_at(*path[:2]) if path else button.rect().center()
+    point = button.mapTo(host, start)
     under = host.childAt(point)
     if under is None or not (under is button or button.isAncestorOf(under)):
+        parent = button.parentWidget()
+        while parent is not None and parent is not host:
+            local = button.mapTo(parent, start)
+            if not parent.rect().contains(local):
+                raise ValueError(
+                    f"{name} 的点击点被父控件裁切。控件自身 {button.width()}×{button.height()}，"
+                    f"父级 {type(parent).__name__} {parent.objectName()} 只有 {parent.width()}×{parent.height()}，"
+                    f"点击点相对父级 ({local.x()}, {local.y()})。检查子控件最小尺寸和父级固定尺寸是否冲突。"
+                )
+            parent = parent.parentWidget()
         hit = f"{type(under).__name__} {under.objectName()}" if under is not None else "窗口外"
         raise ValueError(
-            f"{name} 中心被遮住。位置 ({point.x()}, {point.y()})，按钮 {button.width()}×{button.height()}，"
+            f"{name} 点击位置被遮住。位置 ({point.x()}, {point.y()})，按钮 {button.width()}×{button.height()}，"
             f"实际命中 {hit}。检查布局、叠放顺序和装饰层鼠标穿透"
         )
-    cast(Callable, QTest.mouseClick)(button, Qt.MouseButton.LeftButton)
+    left = Qt.MouseButton.LeftButton
+    mods = Qt.KeyboardModifier.NoModifier
+    if len(path) != 4:
+        cast(Callable, QTest.mouseClick)(button, left, mods, start)
+        return
+    end = point_at(*path[2:])
+    cast(Callable, QTest.mousePress)(button, left, mods, start)
+    try:
+        for i in range(1, 9):
+            pt = start + (end - start) * i / 8
+            event = QMouseEvent(
+                QEvent.Type.MouseMove, QPointF(pt), QPointF(button.mapToGlobal(pt)), Qt.MouseButton.NoButton, left, mods
+            )
+            QApplication.sendEvent(button, event)
+    finally:
+        cast(Callable, QTest.mouseRelease)(button, left, mods, end)
 
 
 def _visible(view, kind):
@@ -48,7 +80,7 @@ def _visible(view, kind):
 
 def _button(view, name, words):
     buttons = _visible(view, QAbstractButton)
-    exact = [w for w in buttons if w.objectName() == name]
+    exact = [w for w in _visible(view, QWidget) if w.objectName() == name]
     matches = exact or next(
         ([w for w in buttons if word in w.text()] for word in words if any(word in w.text() for w in buttons)), []
     )
@@ -62,7 +94,17 @@ def _label(view, phrase):
     def plain(text):
         return "".join(text.split())
 
-    return next((w for w in _visible(view, QLabel) if plain(phrase) in plain(w.text())), None)
+    return next((w for w in _visible(view, QWidget) if plain(phrase) in plain(_content(w, bubble=True))), None)
+
+
+def _content(w, *, bubble=False):
+    if isinstance(w, QLabel) or (not bubble and isinstance(w, QAbstractButton)):
+        return w.text()
+    if isinstance(w, (QTextEdit, QPlainTextEdit)) and (not bubble or w.isReadOnly()):
+        return w.toPlainText()
+    if not bubble or w.accessibleName() == "frontBubble":
+        return w.accessibleDescription()
+    return ""
 
 
 def _position(label):
@@ -85,7 +127,7 @@ def _position(label):
 def _bubble(view, phrase):
     w = _label(view, phrase)
     if w is None:
-        raise ValueError(f"缺少可见的纯文本 QLabel 气泡，找不到 {phrase[:32]}")
+        raise ValueError(f"缺少可读气泡，使用纯文本 QLabel 或有无障碍正文的 frontBubble，找不到 {phrase[:32]}")
     rect = w.visibleRegion().boundingRect()
     _check(
         rect.width() >= w.contentsRect().width() - 2
@@ -94,7 +136,14 @@ def _bubble(view, phrase):
         f"气泡裁切或滚出可视区，实际可见 {rect.width()}×{rect.height()}，"
         f"内容区域 {w.contentsRect().width()}×{w.contentsRect().height()}。{_position(w)}",
     )
-    if w.wordWrap():
+    if isinstance(w, (QTextEdit, QPlainTextEdit)):
+        _check(
+            not any(bar.maximum() for bar in (w.verticalScrollBar(), w.horizontalScrollBar()) if bar),
+            "正文区内部还有不可见文字",
+        )
+    elif not isinstance(w, QLabel):
+        _check(w.width() > w.fontMetrics().height(), "自绘气泡过窄")
+    elif w.wordWrap():
         # 自绘子类可以覆盖 heightForWidth，额外核对 Qt 自身的实际换行高度。
         needed = max(w.heightForWidth(w.width()), QLabel.heightForWidth(w, w.width()))
         _check(needed <= w.height() + 2, f"气泡仅高 {w.height()}，换行需要 {needed}")
@@ -115,9 +164,8 @@ def _scenario(host, view, steps, result, base):
         target = found[0]
         action = step["action"]
         value = step.get("text", "")
-        if action == "click":
-            _check(isinstance(target, QAbstractButton), "请点击按钮")
-            _click(host, target)
+        if action in ("click", "drag"):
+            _click(host, target, step.get("points", []))
         elif action == "type":
             _check(isinstance(target, (QPlainTextEdit, QTextEdit)) and not target.isReadOnly(), "需要多行输入框")
             target.insertPlainText(value)
@@ -125,12 +173,54 @@ def _scenario(host, view, steps, result, base):
             _check(isinstance(target, (QPlainTextEdit, QTextEdit)), "需要多行输入框")
             cast(Callable, QTest.keyClick)(target, Qt.Key.Key_Return)
         elif action == "contains":
-            content = target.toPlainText() if isinstance(target, (QPlainTextEdit, QTextEdit)) else target.text()
+            content = _content(target)
             _check(value in content, f"{key} 未显示预期内容 {value[:60]}")
         yield 240
         result["steps"].append(f"{action}({key})")
     if steps:
         _check(view.grab().save(str(base / "scenario.png")), "场景抓帧失败")
+
+
+def _interrupt(host, view, box, base, marker, result):
+    """仅多方案的本机回环服务发送长流。以服务端实际观察到断流为准。"""
+    box.insertPlainText(marker)
+    yield 150
+    _click(host, _button(view, "frontSend", ("发送", "发射")))
+    for _ in range(50):
+        if (base / "streaming").is_file():
+            break
+        yield 80
+    else:
+        raise ValueError("第二次发送未到达后端，请在首轮结束后恢复发送按钮并支持连续聊天")
+    yield 350
+    _check(not (base / "disconnected").exists(), "长回答提前中断")
+    start = time.monotonic()
+    _click(host, _button(view, "frontStop", ("停止", "中止", "终止")))
+    for _ in range(45):
+        if (base / "disconnected").is_file():
+            result["steps"].append("stop_stream")
+            result["stop_ms"] = round((time.monotonic() - start) * 1000)
+            yield 320
+            # 取消请求会在原桌面短暂显示通知。只等待视图外的遮挡，不绕过草稿内重叠。
+            for _ in range(32):
+                external = False
+                for name, words in (
+                    ("frontNew", ("新建", "创建", "建立新", "新会话")),
+                    ("frontExit", ("退出", "返回原", "关闭前端")),
+                ):
+                    button = _button(view, name, words)
+                    hit = host.childAt(button.mapTo(host, button.rect().center()))
+                    if hit is not None and hit is not view and not view.isAncestorOf(hit):
+                        external = True
+                        break
+                if not external:
+                    break
+                yield 100
+            return
+        yield 80
+    raise ValueError(
+        "点击停止后后端仍在持续生成，请用当前快照 request_id 调用 api.command('stop',session_id=sid,request_id=rid)"
+    )
 
 
 def _drive(registry, pool, base, result):
@@ -161,7 +251,9 @@ def _drive(registry, pool, base, result):
         raise ValueError("插件注册时已经接管整窗，应在命令触发时才挂载。请用 register_chat_frontend 注册开关。")
     handler("")
     yield 680
-    inputs = [w for kind in (QPlainTextEdit, QTextEdit) for w in _visible(host, kind) if w not in old]
+    inputs = [
+        w for kind in (QPlainTextEdit, QTextEdit) for w in _visible(host, kind) if w not in old and not w.isReadOnly()
+    ]
     if not inputs and any(sip.isdeleted(w) or not w.isVisible() for w in prior):
         raise ValueError(
             "命令执行前就已有界面，执行后却消失。不要在 register_ui 中自动 mount，使用 register_chat_frontend 注册开关。"
@@ -195,6 +287,13 @@ def _drive(registry, pool, base, result):
         _check(box.toPlainText() == "接续草稿", "请从 session.active('open') 的 draft 初始化输入框")
         box.clear()
         result["steps"].append("attach")
+    _click(host, box)
+    yield 60
+    cast(Callable, QTest.keyClick)(box, Qt.Key.Key_A)
+    _check(box.toPlainText().lower() == "a", "输入框无法正常接收键盘字符")
+    cast(Callable, QTest.keyClick)(box, Qt.Key.Key_Backspace)
+    _check(not box.toPlainText(), "退格删除失败")
+    result["steps"].append("keyboard")
     box.insertPlainText(msg)
     yield 160
     _click(host, _button(view, "frontSend", ("发送", "发射")))
@@ -207,17 +306,22 @@ def _drive(registry, pool, base, result):
     question = _label(view, msg)
     if question is not None:
         _check(question is not _label(view, reply), "提问与回复需要独立的气泡")
+    inspect_layout = runpy.run_path(str(Path(__file__).with_name("metrics.py")))["observe"]
     for shot, width, height in (("wide", 1320, 870), ("narrow", 1080, 755)):
         host.resize(width, height)
         yield 300
         _check(view.size() == host.size() and host.width() <= width, "整窗尺寸不匹配，避免写死最小宽度")
-        _check(view.grab().save(str(base / (shot + ".png"))), "抓帧失败")
+        screenshot = view.grab().toImage()
+        _check(screenshot.save(str(base / (shot + ".png"))), "抓帧失败")
         result[shot] = []
         for role, text in (("提问", msg), ("回答", reply)):
             try:
                 result[shot].append(_bubble(view, text))
             except ValueError as exc:
                 raise ValueError(f"{width}×{height} 的{role}显示异常。{exc}") from None
+        result.setdefault("layout", {})[shot] = inspect_layout(
+            view, screenshot, box, _button(view, "frontSend", ("发送", "发射")), [_label(view, t) for t in (msg, reply)]
+        )
         result["steps"].append(shot)
         if len(reply) > 45:
             if result[shot][1][0] < 240:
@@ -229,6 +333,8 @@ def _drive(registry, pool, base, result):
             "请通过 session.active 发送到桌面会话，不可新建同名聊天替代",
         )
         result["steps"].append("same_session")
+    if marker := case.get("interrupt"):
+        yield from _interrupt(host, view, box, base, marker, result)
     _click(host, _button(view, "frontNew", ("新建", "创建", "建立新", "新会话")))
     yield 430
     _check(_label(view, msg) is None, "新建会话没有切走旧消息")

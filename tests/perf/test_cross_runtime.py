@@ -128,6 +128,8 @@ def test_replay_validates_digest_source_and_receipts():
         verify({**interrupted, "done": True})
     for changes in (
         dict(tokens=999),
+        dict(records=[{**receipt(), "upstream_limit": 8192}]),
+        dict(records=[{**receipt(), "model": "unexpected"}]),
         dict(score=32),
         dict(passed=True),
         dict(digest="wrong"),

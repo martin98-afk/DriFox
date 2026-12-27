@@ -125,6 +125,13 @@ class Bridge:
             input_tokens_details=dict(cached_tokens=rec["cached"] or 0),
             output_tokens_details=dict(reasoning_tokens=rec["reasoning"] or 0),
         )
+        if rec["finish"] == "length":
+            self.event(
+                "response.incomplete",
+                response=dict(id=self.rid, status="incomplete", model=MODEL, output=output, usage=usage,
+                              incomplete_details={"reason": "max_output_tokens"}),
+            )
+            return
         self.event(
             "response.completed",
             response=dict(id=self.rid, status="completed", model=MODEL, output=output, usage=usage),

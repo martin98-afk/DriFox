@@ -20,7 +20,7 @@ allowed-tools: plugin_workspace, tool_search, tool_execute, Read, Write, Edit, q
 - 业务状态归属会话，跨线程操作先保留目标。定时任务、交接、后台会话与历史定位读 references/session-lifecycle.md。
 ## 1. 制作步骤
 
-独立对话前端、自建输入框和消息气泡、通过能力池替换聊天界面时，用 `plugin_workspace` 的 `{"action":"guide","ui":"frontend"}` 查询协议，再用 `ui="frontend"` 创建空白草稿。仅通过会话能力访问后端。用 `describe` 查签名及示例。获得运行授权时在每次修改后用 `{"action":"trial","ui":"frontend","name":"插件短名"}` 验证。失败时读取返回的现场图、控件尺寸、原始异常和对应文件，自己修复后复测。通过后停止。试运行使用本机回环应答，报告中与真实模型对话分开说明。
+独立对话前端、自建输入框和消息气泡、通过能力池替换聊天界面时，用 `plugin_workspace` 的 `{"action":"guide","ui":"frontend"}` 查询协议，再用 `ui="frontend"` 创建空白草稿。仅通过会话能力访问后端。新建整套 UI 默认按独立前端指南用 ui/designs.json 和 api.design 设计多案，compare 实测并看对照图，再 choose 选优。用 `describe` 查签名及示例。获得运行授权时在每次修改后用 `{"action":"trial","ui":"frontend","name":"插件短名"}` 验证。失败时读取返回的现场图、控件尺寸、原始异常和对应文件，自己修复后复测。通过后停止。试运行使用本机回环应答，报告中与真实模型对话分开说明。
 
 整窗换肤、替换整个 UI、全窗接管或保留原输入框重做桌面时，通过 `plugin_workspace` 查询 `{"action":"guide","components":["ui"],"ui":"desktop"}`。同样用 `ui="desktop"` 创建独立用户插件草稿，声明布局服务并自己实现原生 Qt 视图。
 

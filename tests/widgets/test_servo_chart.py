@@ -377,7 +377,8 @@ def test_tool_preview_sweep_survives_parameter_updates_and_execution(qtbot):
     js = chat._run_js_sync
     try:
         qtbot.waitUntil(lambda: chat._is_js_ready, timeout=15000)
-        card.update_tool_streaming("cmd", "write", {"_args_len": 10})
+        # 字符数属于普通工具。文件编辑工具只在差异可用后展示行数，单独验证其预览。
+        card.update_tool_streaming("progress", "read", {"_args_len": 10})
         qtbot.waitUntil(lambda: js("!!document.querySelector('.tool-streaming-preview')"))
         assert not js("!!document.querySelector('.tool-streaming-spinner,.dfx-ring-turn')")
         reduced = js("matchMedia('(prefers-reduced-motion: reduce)').matches")
@@ -400,13 +401,13 @@ def test_tool_preview_sweep_survives_parameter_updates_and_execution(qtbot):
             right = re.search(r" ([\d.]+)%", clip)
             assert right and 0 < float(right[1]) < 100, clip
             assert "100%" in js(count_clip)
-            card.update_tool_streaming("cmd", "write", {"_args_len": 19})
+            card.update_tool_streaming("progress", "read", {"_args_len": 19})
             qtbot.waitUntil(lambda: js("toolCount.textContent") == "(19字符)")
             qtbot.waitUntil(lambda: js("getComputedStyle(toolPreview).clipPath") == "none" and
                             js(count_clip) != "none" and "100%" not in js(count_clip))
         samples = []
         for count in range(20, 40):
-            card.update_tool_streaming("cmd", "write", {"_args_len": count})
+            card.update_tool_streaming("progress", "read", {"_args_len": count})
             qtbot.waitUntil(lambda: str(count) in (js("document.querySelector('.tool-streaming-badge')?.textContent") or ""))
             qtbot.wait(85)
             assert js("toolPreview === document.querySelector('.tool-streaming-preview')")
@@ -415,6 +416,16 @@ def test_tool_preview_sweep_survives_parameter_updates_and_execution(qtbot):
         assert js(count_clip) == "none" and js("toolCount.textContent") == "(39字符)"
         if not reduced:
             assert len(set(samples)) >= 4, samples
+        card.finish_tool_streaming("progress", "read", {"path": "input.txt"})
+        card.append_tool_result("read", {"path": "input.txt"}, result="完成", tool_call_id="progress")
+        qtbot.waitUntil(lambda: not js("!!document.querySelector('.tool-streaming-preview')"))
+        card.update_tool_streaming("cmd", "write", {"_args_len": 10})
+        qtbot.waitUntil(lambda: js("!!document.querySelector('.tool-streaming-preview')"))
+        js("window.toolPreview = document.querySelector('.tool-streaming-preview');"
+           "window.toolTitle = document.querySelector('.tool-streaming-block .tool-progress-title');")
+        assert not js("!!document.querySelector('[data-tool-count]')")
+        assert js("toolPreview.hasAttribute('data-awaiting-args')")
+        qtbot.waitUntil(lambda: js("getComputedStyle(toolPreview).clipPath") == "none")
         path = "src/rendering/commands/example.txt"
         card.update_tool_streaming("cmd", "write", {"path": path})
         qtbot.waitUntil(lambda: bool(js("toolPreview.textContent.includes('example.txt')")))
@@ -522,7 +533,7 @@ def test_parallel_tool_preview_survives_rebuild(qtbot):
         if js("matchMedia('(prefers-reduced-motion: reduce)').matches"):
             pytest.skip("系统设置静态文字")
         card.update_tool_streaming("left", "write", {"path": "left.txt"})
-        card.update_tool_streaming("right", "write", {"_path": "right.txt", "_args_len": 124})
+        card.update_tool_streaming("right", "read", {"_path": "right.txt", "_args_len": 124})
         js("""window.rightRow = () => document.querySelector('[data-tool-call-id="right"] .tool-streaming-preview');
             window.rightClip = () => rightRow() && getComputedStyle(rightRow()).clipPath;
             window.rightVisible = () => !!rightRow() && rightClip() === 'none';""")

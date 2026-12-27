@@ -1,23 +1,57 @@
 """独立对话视图的开关与会话路由。无内置输入框、气泡或会话导航。"""
 
+import inspect
+import json
+from pathlib import Path
 from weakref import ref
 
 from PyQt5 import sip
+from PyQt5.QtCore import QTimer
 
 
 _LAYOUT = "service.desktop-studio:layout"
 
 
+def _design(factory):
+    """设计参数属于插件。无声明的已有前端继续按原样运行。"""
+    try:
+        folder = Path(inspect.getfile(factory)).resolve().parent
+    except TypeError, OSError:
+        return "", {}
+    plans = folder / "designs.json"
+    path = folder / "active-design.json"
+    if not plans.is_file() or not path.is_file():
+        return "", {}
+    try:
+        selected = json.loads(path.read_bytes())
+    except ValueError, OSError:
+        return "", {}
+    if not isinstance(selected, dict) or selected.get("format", "drifox.frontend.v1") != "drifox.frontend.v1":
+        return "", {}
+    options = json.loads(plans.read_bytes())
+    if not isinstance(options, dict) or not options:
+        raise ValueError("ui/designs.json 需要以方案名为键")
+    name = selected.get("name")
+    if not isinstance(name, str) or name not in options or not isinstance(options[name], dict):
+        raise ValueError("当前方案不在 designs.json 中")
+    return name, options[name]
+
+
 class _Connection:
     """原会话永远由桌面拥有。私有会话仍通过原来的三个能力操作。"""
 
-    def __init__(self, ready, close, attach):
+    def __init__(self, ready, close, attach, *, history=False, teams=False):
+        if history:
+            ready["session.library"]()
+        self._teams = ready["team.read"] if teams else None
         self._ready = ready
         self._active = ready["session.active"] if attach else None
         self.current = self._active("open")["session_id"] if self._active else ""
         self.exit = close
         self._subscriptions = set()
         self._closed = False
+        self.design_name = ""
+        self.design = {}
 
     def _live(self):
         if self._closed:
@@ -25,13 +59,21 @@ class _Connection:
 
     def state(self, session_id="", *, query="snapshot", **params):
         self._live()
-        if self._active and session_id == self.current:
+        if query == "teams":
+            if self._teams is None:
+                raise PermissionError("请声明 team.read 并启用 teams")
+            team = self._teams()
+            return [dict(run_id=rid, label=team.get_team_label_by_run(rid)) for rid in team.get_team_run_ids()]
+        if self._active and session_id == self.current and query != "sessions":
             if query not in ("snapshot", "status"):
                 raise ValueError("当前对话仅支持快照和状态")
             return self._active("state", session_id=session_id)
         value = self._ready["session.state"](session_id, query=query, **params)
         if self.current and query == "sessions":
-            return [{"session_id": self.current, "title": "当前对话"}, *value]
+            return [
+                {"session_id": self.current, "title": "当前对话"},
+                *(r for r in value if r["session_id"] != self.current),
+            ]
         return value
 
     def command(self, action, *, session_id="", **params):
@@ -67,11 +109,15 @@ class _Connection:
             release()
 
 
-def register_chat_frontend(registry, pool, name, command, factory, *, attach=False):
+def register_chat_frontend(registry, pool, name, command, factory, *, attach=False, history=False, teams=False):
     """仅在用户执行命令时挂载。factory(parent, api) 创建全新的根视图。"""
     needs = [_LAYOUT, "session.command", "session.state", "session.events"]
     if attach:
         needs.append("session.active")
+    if history:
+        needs.append("session.library")
+    if teams:
+        needs.append("team.read")
     handle = None
     current = None
     view = None
@@ -92,9 +138,10 @@ def register_chat_frontend(registry, pool, name, command, factory, *, attach=Fal
                 if current is link and not link._closed:
                     close()
 
-            link = _Connection(ready, exit_view, attach)
+            link = _Connection(ready, exit_view, attach, history=history, teams=teams)
             current = link
             try:
+                link.design_name, link.design = _design(factory)
                 root = factory(parent, link)
                 view = ref(root)
                 root.destroyed.connect(lambda *_: link.retire())
@@ -107,6 +154,15 @@ def register_chat_frontend(registry, pool, name, command, factory, *, attach=Fal
             root = view() if view else None
             if root is None or sip.isdeleted(root):
                 return False
+            if current is not None and current._active and not current._closed:
+                try:
+                    pending = current._active("attention", session_id=current.current)
+                except PermissionError:
+                    pending = True
+                if pending:
+                    # 交还桌面的原生问答/授权，避开巡检回调里的同步卸载。
+                    QTimer.singleShot(0, current.exit)
+                    return True
             probe = getattr(root, "frontend_healthy", None)
             return not root.isHidden() and (probe is None or probe() is True)
 

@@ -2,6 +2,12 @@
 
 完整前端只需要一个用户插件。界面从空白自行设计，聊天后端由能力池提供。无须查宿主源码。以下为进程内 PyQt5 契约。
 
+## 自主设计对比
+
+整套新界面默认主动做至少两种真正不同的设计。先在草稿 ui/designs.json 写一个简单对象，如 `{"dawn":{"side":"left","paper":"#fff6ed"},"dusk":{"side":"right","paper":"#142036"}}`，键为两个至四个不同的英文短名，值为自己设计的任意参数字典。每个参数都在界面实际使用。视图类放在 ui/ 目录内。构造时 `style = api.design` 就是当前一案的字典，`api.design_name` 是方案名。主动改变主要空间布局、信息层级、视觉风格，不能只换颜色。不要写 active-design.json。
+
+代码完成直接调用 `plugin_workspace(action="compare",name="短名",ui="frontend")`。工具自动实际运行所有方案、点击和收发、测试宽窄窗并提供真实对照图。失败检查报错修复后重试。改坏时先前保留版会自动恢复，失败源码另存。成功后观察图片与尺寸、可读性、交互，必须调用 `choose`，同时传 name、ui="frontend"、返回的 round_id、winner（方案名）和 reason（结合具体画面与测量说明取舍）。看不到图就 read 返回的 comparison.png。可用 review(name=短名,winner=方案名) 放大看单案或交互后的画面。多方案还会做第二轮连续发送，点击停止，并向本地服务端核实断流。正式选版前可继续编辑通过的工作稿，追加自绘操作请直接在 compare 传 steps，让最后选出的版本也经过操作验证。choose 之后收工，勿继续编辑。单方案旧插件仍可用 trial。
+
 ## 推荐入口
 
 下例只负责开关、挂载、订阅清理和路由，不提供任何现成聊天控件。把 my-deck 和 deck 换成实际短名、命令名。直接用这个入口，无需手写挂载逻辑。不要在加载时自动接管。
@@ -36,12 +42,14 @@ def register_ui(registry):
 
 ## 可选接管正在聊天的原会话
 
-用户明确要接续当前桌面对话，才多声明 session.active，并将上例最后一行改为 register_chat_frontend(registry, pool_for(surface="ui"), "my-deck", "deck", MyView, attach=True)。接口保持 api.command/api.state/api.events，不要另写 active 路由。首次进入选中 api.current，文字来自 api.state(api.current)["draft"]。原窗口附件与原草稿默认保留。需要明确同步草稿时用 api.command("draft",session_id=api.current,text=新文本,expected=已读原草稿)，冲突保留两份。审批时用 api.exit() 交还原窗口。退出、切换时不终止正在运行的请求。
+用户明确要接续当前桌面对话，才多声明 session.active，并将上例最后一行改为 register_chat_frontend(registry, pool_for(surface="ui"), "my-deck", "deck", MyView, attach=True)。接口保持 api.command/api.state/api.events，不要另写 active 路由。首次进入选中 api.current，文字来自 api.state(api.current)["draft"]。原窗口附件与原草稿默认保留。需要明确同步草稿时用 api.command("draft",session_id=api.current,text=新文本,expected=已读原草稿)，冲突保留两份。当前会话出现需要用户处理的提问、授权时自动交还原窗口。需要用户选择新附件时，在用户点击后调用 api.command("send",session_id=api.current,text=正文,with_attachments=True)，取消选择不发送，不能复用隐藏的原窗口附件。退出、切换时不终止正在运行的请求。
+
+需要浏览用户历史才声明 session.library 并传 history=True，在打开前接入，api.state(query="sessions") 返回可选会话。需要团队概况才声明 team.read 并传 teams=True，用 api.state(query="teams") 只读运行中的团队 run_id 和 label。都默认关闭。私人会话需要交互工具时，在 send 传 features=["question","permission"]，自行展示并转交用户的回答或审批，具体字段查 describe(session.command)，不可自动批准。
 
 ## 自主运行和修复
 
 - 需要运行时只注册一个开关命令。唯一可编辑多行框用 QPlainTextEdit。发送、新建、停止、退出分别为始终可见的按钮，setObjectName 分别为 frontSend、frontNew、frontStop、frontExit。气泡正文用独立的可选择纯文本 QLabel，让 Qt 布局按可用宽度自动计算换行和高度。不要按字符数估算高度或重写 heightForWidth。滚动区域上方的动画和装饰不能挡住按钮。界面适应 1080×755 和 1320×870。
 - 获得试运行授权后，调用 plugin_workspace(action="trial",name="草稿短名",ui="frontend")。真实离屏 DriFox 进程会加载草稿副本、点击发送，通过会话后端取得本地回环流式消息、检查气泡、缩放、新建、退出，返回元素信息和截图位置。长正文宽度建议至少 240px。animation_samples_changed 是间隔 360ms 的画面变化采样点数，0 表示未见运动，若需要动画请检查画布是否被背景遮挡。试运行不使用用户数据和外部模型，不等于真实模型验收。
-- 可传 image=true 让视觉模型看 PNG。也可在 trial 传 steps=[{"action":"click","target":"playButton"},{"action":"contains","target":"tip","text":"已启动"}] 验证自创功能。动作在新建会话后执行，target 是草稿内唯一可见 objectName，支持 click、type、enter、contains 共 12 步以内。
-- 有失败截图时查看 failure.png 和原草稿。若相同错误反复出现，先读回相关方法和完整错误，核对实际控件尺寸再改。在 Qt 布局中给滚动区分配 stretch=1，让消息列表从顶部排列，气泡允许自动换行，不要锁死高度。读取失败的步骤和异常，自己 edit 修复并重跑 trial，不能以 check 代替。必须以最后一次修改后的 trial 为准。通过后停止，不要自行安装。
+- 可传 image=true 让视觉模型看 PNG。也可在 trial 传 steps=[{"action":"click","target":"playButton"},{"action":"contains","target":"tip","text":"已启动"}] 验证自创功能。动作在新建会话后执行，target 是草稿内唯一可见 objectName，支持 click、drag、type、enter、contains 共 12 步以内。click 可给 points=[x,y]，drag 给 points=[x,y,to_x,to_y]，相对坐标 0..1。自绘控件用 setAccessibleDescription 暴露实际状态，contains 断言操作结果。自绘气泡用 setAccessibleName("frontBubble") 和 setAccessibleDescription(真实正文)，也支持独立只读 QTextEdit。自绘按钮仍用上述 objectName。
+- 有失败截图时查看 failure.png 和原草稿。若相同错误反复出现，先读回相关方法和完整错误，核对实际控件尺寸再改。在 Qt 布局中给滚动区分配 stretch=1，让消息列表从顶部排列，气泡允许自动换行，不要锁死高度。读取失败的步骤和异常，自己 edit 修复并重跑 trial，不能以 check 代替。必须以最后一次修改后的 trial 为准。多方案通过后必须看图调用 choose，单方案通过后停止。不要自行安装。
 - 试运行成功会原子保存通过的源码、截图和报告。失败不会替换它。只有用户要求恢复才用 restore(name=草稿短名,ui="frontend")，会另外保留失败稿。

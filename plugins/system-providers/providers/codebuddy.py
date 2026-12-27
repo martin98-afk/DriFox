@@ -1339,6 +1339,8 @@ def register(registry):
             register_url="https://www.codebuddy.cn/",
             models=_MODELS,
             family="codebuddy",
+            # 免费模型的附件与工具截图均走 OpenAI image_url 协议。保留用户显式覆盖。
+            model_capabilities={"hy4flash-free": {"supports_vision": True}},
             capabilities={
                 "extra_headers": _EXTRA_HEADERS,
                 "login_hook": _auto_login,

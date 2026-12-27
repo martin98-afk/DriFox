@@ -51,12 +51,12 @@
 | 行底 | `--row-alt` `--row-hover` |
 
 规则：
-- HTML widget 界面色一律用上述变量，禁硬编码 hex 界面色。
+- 界面优先使用主题变量。设计独立场景时成对定义前景与背景，检查两种宿主主题下的可读性。
 - 9-ramp 调色板是 **SVG 数据编码专用**（区分数据系列），不承担界面色。
 
 ### Servo 布局与本地资源
 
-- 布局实测：flex `gap` ✅、grid（`grid-template-columns/areas`、`auto-flow: dense`）✅、`aspect-ratio` 只在给 height 时生效（只给 width 高度为 0）、`position: sticky` ✅、`clamp()`/`dvh`/`inset` ✅、`align-content` 在 block 与 table cell 可用、`field-sizing: content` ✅（`input`/`textarea` 随内容自适应宽高）。`:has()`、`subgrid` 不支持（`:is()`/`:where()`/`:focus-visible` 实测支持）；`:has()` 要改用显式类名。容器查询 `cqw` 等引擎 0.9.20 已支持，但消息卡片本地视图未开 `layout_css_container_queries_enabled`，写了 `container-type` 会被忽略、`cqw` 按视口 1% 计算，卡片仍用固定断点 + 显式 grid 列。
+- flex、grid、gap、容器查询、clamp、aspect-ratio、writing-mode 可按内容选择。用 `:has()` 表达局部状态。需要兼顾早期宿主时保留基础布局和显式状态类。
 - 对需要精确尺寸的组件，给出高度或 SVG `viewBox`。`aspect-ratio` 在普通块上可解析，但 flex 子项高度仍建议显式给。
 - 消息里展示本地图片可用 Markdown 图片语法。独立插件页面可用 `WebView.load(QUrl.fromLocalFile(...))` 打开 HTML，或用 `setHtml(html, baseUrl)` 指定素材目录（目录 URL 保留结尾斜杠）。这两种入口都支持相对路径的 CSS、普通脚本和图片，包括带中文和空格的目录。
 - 消息中的 `widget` 围栏仍由宿主生成带 CSP 的沙箱 iframe。将数据和脚本内联，图片可用 data URL。普通消息的 HTML / SVG 继续走正文净化和事件委托。
@@ -65,15 +65,15 @@
 
 | 效果 | 写法 | 备注 |
 |------|------|------|
-| 3D 透视/倾斜卡片 | `perspective` + `rotateX/Y` + `preserve-3d` | 真透视投影；角度 ≤25°；文字加 `backface-visibility:hidden` |
+| 3D 透视 | perspective、rotateX/Y、preserve-3d | 精确标注放在平面上，翻转时选择是否隐藏背面 |
 | 环形进度/仪表盘/饼图 | `conic-gradient` | 角度 = 百分比×3.6deg；数据系列用 9-ramp |
 | 主题色派生 | `color-mix(in srgb, var(--accent) 12%, transparent)` | 底 8-12%、边 30-40%、悬停 60-70% |
 | 发光/景深 | `filter: drop-shadow()` / `blur()`、多层 `text-shadow` | 发光层 ≤3 层；亮色主题减半透明度 |
 | 光效叠加 | `mix-blend-mode: multiply/screen` | 容器加 `isolation:isolate` 防串色 |
-| 圆形/椭圆裁剪 | `clip-path: circle()/ellipse()/inset()` | **polygon/path 不渲染**，异形用 SVG `<clipPath>` |
+| 图形裁剪 | CSS circle、ellipse、inset、polygon、path | 异形卡片优先百分比多边形。独立 SVG 用图内 clipPath |
 | 动效 | HTML 元素用 CSS。组件内 SVG 用 `<animate>`，或把图元选择器和 `@keyframes` 放到 SVG 外的组件样式表中。动态数据用 rAF | 首帧能独立传达含义，持续运动的 widget 提供暂停。消息 SVG 播放器单独读取减少动效偏好 |
 
-完整能力矩阵（含 WebGL/Canvas2D 与禁止清单）见 `servo-visual-capabilities.md`。
+能力范围与降级办法见 [渲染清单](servo-visual-capabilities.md)。
 
 ## 9-ramp 色板（数据编码专用）
 

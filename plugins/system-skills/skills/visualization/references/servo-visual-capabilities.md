@@ -1,8 +1,6 @@
 # DriFox 消息可视化能力
 
-2026-12-27 在 macOS、当前本地宿主（SHA-256 前缀 `05256d86bf3c`）通过 CodeWebViewer 检查消息与 widget。下面的 SVG 分通道结果优先于早期单页探针。未重测的旧版本记录仅作兼容性参考。远程网页、消息 SVG 播放器和沙箱 iframe 各有独立的能力边界。
-
-> 本表由多批探针在 `ServoView.setHtml` 通道实测补齐，与旧版描述冲突处以实测为准。0.9.0 复测重点：CSS `@keyframes`、`::backdrop`、SVG 滤镜、Canvas 阴影、彩色 emoji、devicePixelRatio。像素判定按 `devicePixelRatio=2` 换算逻辑坐标，直接拿 grab 图像坐标会偏移。2026-12-24 按宿主 v0.9.20 复核：`IntersectionObserver`、`field-sizing: content`、range 滑块交互已可用；容器查询长度单位引擎已支持但卡片本地视图未开 pref。
+以当前本地宿主（2026-12-28，macOS）的消息控件、放大查看器和沙箱 iframe 为依据。远程网页与本地消息分别设置能力。旧宿主保留静态初态、文字说明和特性检测。遇到差异先检查围栏类型、控制台、尺寸和实际像素变化，单看属性能否解析不足以判断最终画面。
 
 ## 一、可用能力与适用范围
 
@@ -10,54 +8,41 @@
 |------|------|---------|
 | 渐变 | `linear-gradient` / `radial-gradient` / `conic-gradient` / `repeating-conic-gradient` | 四象限采样验证；conic 做环形图/仪表盘/饼图 |
 | 颜色 | `color-mix(in srgb, ...)` | 从 `var(--accent)` 派生深浅/透明变体，主题自适应 |
-| 滤镜 | CSS `filter: blur()` / `drop-shadow()`；SVG `feGaussianBlur` / `feTurbulence` / `feDisplacementMap` | 0.9.0 起 SVG 滤镜全部真渲染（模糊、噪点、位移纹理）；drop-shadow 沿 alpha 轮廓，比 box-shadow 贴合异形 |
+| 滤镜 | CSS blur、drop-shadow 及 SVG feGaussianBlur、feTurbulence、feDisplacementMap | 给滤镜留出边界。复杂投影和噪声优先固定在背景层，避免每帧重算 |
 | 阴影 | `box-shadow`（多层、外圈） | 发光卡片、悬浮层 |
 | 混合 | `mix-blend-mode` | 红×蓝=黑实测；做光效叠加、纹理混合 |
-| 裁剪 | `clip-path: circle()` / `ellipse()` / `inset()` | `circle()` 实测按 8 边多边形离散，小图标可接受；做大圆头像优先 `border-radius:50%` |
+| 裁剪 | HTML 盒子的 CSS `polygon()`、`path()`、`circle()`、`ellipse()`、`inset()` | 百分比多边形适合自适应。曲线用 path，镂空用 evenodd。独立 SVG 继续用图内 `<clipPath>` |
 | SVG 滤镜 | `feGaussianBlur` | `stdDeviation=5` 实测出模糊，SVG 内画发光/景深可用 |
 | 3D | `perspective` + `rotateX/rotateY/rotate3d` + `transform-style: preserve-3d` | **真透视投影**：40px 块 rotateY 70° 实测渲染宽 13px（cos70°≈0.34 吻合） |
-| 动画 | HTML 元素支持 CSS 过渡与关键帧。消息 SVG 播放器支持声明式动画和图内关键帧 | widget 的 SVG 可用 `<animate>`。CSS 动画把选择器和关键帧写在组件外层样式表中。需要计算时再用 rAF |
-| 布局 | flex `gap` / grid（`grid-template-columns/areas`、`grid-area` 跨列、`auto-flow: dense`） / `position: sticky` / `fixed` / `clamp()` / `dvh` `svh` / `inset` / `object-fit` / `isolation` / **`field-sizing: content`** / **`aspect-ratio`（仅给 height 时生效，只给 width 高度为 0）** | grid 列宽实测 328px 328px 正确；sticky 内滚 60px 仍贴顶；`field-sizing: content` 让 `input` 宽度随内容增长（实测 23.8→167px）、`textarea` 高度随行数增长（22→54px） |
+| 动画 | CSS 过渡、关键帧、声明式 SVG、rAF | 位移、缩放可用，精确交互用 widget。暂停后读数与图形应保持同步 |
+| 布局 | flex、grid、gap、sticky、clamp、dvh、aspect-ratio、容器查询 | 普通卡片按可用宽度切换布局。图形保留 viewBox 或明确尺寸，避免高度依赖尚未加载的内容 |
 | 规则 | `@layer` / `@supports` / `CSS.registerProperty` / `@property` / `random()` | 注册属性在动画和过渡中连续插值（实测 `--p` 750ms 到 74.7px）；`width: random(50px,150px)` 实测 79.5px |
-| 排版 | `text-underline-offset` / `dominant-baseline` / `align-content`（block 与 table cell） | 下划线偏移实测下移 12px；SVG 文字基线对齐、块容器内容垂直居中都生效 |
-| 选择器 | `:is()` / `:where()` / `:not()` / `:focus-visible` / `:hover` | querySelector 与样式生效实测；`:focus-visible` 聚焦后 outline 正确应用 |
-| 组件 | `<dialog>` + `showModal()` + `::backdrop` / `<details>` / `popover` | 0.9.0 起 top layer 与 `::backdrop` 真渲染，模态遮罩可用；`showPopover()` 调用成功 |
-| 表单 | 原生 `input[type=range]`（点击轨道、拖动滑块） | 0.9.19 修复 UA shadow 伪元素事件转发；实测点击 75% 位置 value 变 76，参数滑块可直接绑定 `input` 事件 |
-| 嵌入帧 | `<iframe src>` / `srcdoc` / `sandbox="allow-scripts"`（含动态创建、CSP、内联脚本、`postMessage`） | v0.9.5 复测：内容正常绘制、脚本执行、父子 `postMessage` 可达；沙箱/跨源 iframe 的 `contentDocument` 为 null 属正常同源策略 |
+| 排版 | writing-mode、font-variation-settings、-webkit-text-fill-color、文字背景裁剪、描边 | 字体需要支持相应轴。文字裁剪保留可读前景，跨平台复查抗锯齿与字宽 |
+| 选择器 | `:is()`、`:where()`、`:has()`、`:not()`、`:focus-visible`、`:hover` | `:has()` 适合由局部选中态联动父容器，避免在高频更新中对整页反复查找 |
+| 组件 | dialog、details、popover | 交互保持在当前卡片内，表单有可见标签，焦点可返回 |
+| 表单 | 原生 input、button、select | range 绑定 input，点击、拖动及键盘调整后同步数值与说明 |
+| 嵌入帧 | widget 使用带 CSP 的沙箱 iframe | 通过宿主桥读取主题，不能依赖读取父页面 DOM |
 | 观察器 | `ResizeObserver` / `MutationObserver` / `IntersectionObserver` / `requestAnimationFrame` | 自适应动画、尺寸联动；`IntersectionObserver` 回调实测触发（isIntersecting/intersectionRatio 正常），可做进入视口触发动画，不必 rAF 轮询 |
 | 媒体查询 | `(hover: hover)` | 悬停仅作辅助，重要信息放在静止视图或可聚焦控件中 |
-| Canvas | Canvas 2D（渐变/路径/文字/getImageData/save-restore/clip/setLineDash/measureText/shadowColor） | 0.9.0 修复了 `shadowColor` 卡死：设阴影后仍正常绘制；`getImageData()` 颜色读回不再变暗。发光可用 ctx 阴影或 CSS `filter: drop-shadow` |
-| WebGL | **WebGL 1 真绘制**（着色器/buffer/drawArrays 实测通过）；WebGL 2 仅远程网页视图开启 | 消息卡片的 widget 沙箱只有 WebGL1：宿主 `main.rs` 里 `dom_webgl2_enabled` 只对 remote 视图打开，`getContext("webgl2")` 返回 null。0.9.19 起远程视图修复了 mat4 顶点属性与阴影 sampler 校验，0.9.20 起也同步了 `clientWaitSync` 等修复 |
+| Canvas | Canvas 2D 渐变、路径、文字、像素读回、阴影、裁剪 | 按 CSS 尺寸与像素比设置缓冲区。改变宽高会清空绘制状态，每次缩放后恢复变换 |
+| WebGL | widget 能按需创建 WebGL1、WebGL2 | 先检测所需上下文、扩展和编译结果。没有可用上下文时保留简化画面或数值结论。见 [WebGL2 地形示例](terrain.md) |
 
 ## 二、兼容性限制与回退办法
 
 | 特性 | 症状 | 替代方案 |
 |------|------|---------|
-| `clip-path: polygon()` / `path()` | 计算值保留但**不裁剪**（实测三角形外仍是实色） | 用 SVG `<clipPath>` 或 circle/ellipse/inset |
-| SMIL 的脚本控制 | widget 中 `beginElement()` 不可用 | 自动播放可用声明式 `<animate>`。可拖动时间线使用脚本按进度更新图元 |
-| `getBBox()` | widget 内未暴露，测试路径的 DOM 矩形宽为 0 | 文字留足间距，路径用 `getTotalLength()` 与 `getPointAtLength()` |
-| `:has()` | querySelector 抛 `invalid selector`，样式不生效 | 显式类名或 JS 加类；`:is()`/`:where()`/`:focus-visible` 是支持的，别误伤 |
-| `subgrid` | 不支持 | 固定断点 + 显式 grid 列 |
-| container queries（`container-type` / `@container` / `cqw` 等） | 引擎 0.9.20 已支持容器查询长度单位与尺寸解析，但卡片本地视图未开启 `layout_css_container_queries_enabled`（仅远程网页视图开启），写了 `container-type` 会被忽略、`cqw` 退化为 1% 视口宽度 | 卡片仍用固定断点 + 显式 grid 列；需要 `cqw` 等特性的页面放到远程网页视图 |
-| `mask-image` / `backdrop-filter` | 不支持 | 半透明渐变叠加模拟毛玻璃 |
-| `offset-path` / `scroll-snap` / `scroll-behavior: smooth` | 不支持 | rAF + transform 手动动画 |
-| `text-wrap: balance` / `shape-outside` / `writing-mode` | 不支持（`writing-mode` 在实验 pref `layout_css_writing_mode_enabled` 后面） | 手动换行；竖排用逐字换行或旋转文字 |
-| `scrollbar-width` / `accent-color` / `vector-effect` | 旧版探针未通过 | 需要时自绘 |
-| `contain` / `content-visibility` | 不支持 | 无替代，性能靠控制节点数 |
-| `overflow-wrap: anywhere` | 长串不折行、直接溢出 | `word-break: break-all` 可用；或用 `<wbr>` 手动断点 |
-| SVG `foreignObject` | 不依赖跨通道一致显示 | HTML 与 SVG 并列排布，图中文字用 `<text>` |
-| `font-variation-settings` | 不支持 | 用字重 400/500 两档 |
-| `prefers-color-scheme` / `prefers-reduced-motion` | 恒为 light / no-preference：Servo 0.9 不暴露 color_scheme 设置入口，reduced-motion 值不跟随系统 | 主题靠宿主 CSS 变量注入，不依赖媒体查询；动效降级需宿主侧控制 |
-| `position-anchor` / `view-transition` | 不支持 | 绝对定位 / dialog |
-| Web Animations API `element.animate()` | 当前 widget 测到 `typeof element.animate` 为 `undefined` | CSS 关键帧、过渡或 rAF |
-| `transform-box: fill-box` | 不识别 | SVG 内写显式 `transform-origin` 坐标（svg-guide.md 已有） |
+| 脚本控制 | 消息 widget 的 `element.animate()` 仍缺可靠的可见插值，`beginElement()` 未覆盖 | CSS 关键帧、声明式 SMIL 或 rAF，只有脚本通道可执行自定义 JS |
+| `getBBox()` | 几何元素支持局部填充边界，不包含自身变换、描边、文字排版和分组边界 | 先检查方法，文字单独测量并留出间距，SVG 路径 DOM 矩形可能为零 |
+| 复杂样式 | subgrid、backdrop-filter、mask-image、offset-path、复杂同步时序等尚未在全部通道核实 | 关键内容保留普通布局和静态图，增强部分通过实际画面验证 |
+| 主题与动效 | 嵌入式媒体查询可能与系统偏好不同 | 用宿主主题和播放器，持续运行的 widget 自带暂停 |
+| SVG 内嵌 HTML | foreignObject 在各查看器的表现可能不同 | 标签用 text、tspan，交互控件放在 SVG 外 |
 
 ## 消息 SVG 和 widget 的写法
 
 | 场景 | 建议 | 本机结果 |
 |---|---|---|
 | 消息正文、`svg` 围栏 | 用 `<animate>` 或 SVG 内部的 `<style>`。附上静止时可读的初始值 | 消息和放大查看器中，位移、声明式属性和匹配路径的关键帧均有像素变化。围栏中同时测试了圆点和矩形 |
-| `widget` 中的内联 SVG | 位移关键帧和图元选择器一起放到 `<svg>` 外的组件样式表中 | 选择器和关键帧放在图内时，矩形 10 次采样位置不变。移到外层样式表后 10 次位置均不同。同图中声明式动画两种写法都在动 |
+| `widget` 中的内联 SVG | 位移关键帧优先写在组件外层样式表中。图内关键帧也支持单轴位移和缩放 | `translateX`、`translateY`、`scaleX`、`scaleY` 在栅格化前转为等价 SVG 变换。不要据此推断任意 3D 变换可用 |
 | 主题与绘制属性 | 优先使用带回退值的 `var()`。独立图让样式随图保存 | 围栏能显示局部变量及未定义变量的回退色。widget 能应用外层样式、继承变量、图内变量和脚本修改的 `fill` |
 | 图元描边 | 需要先描边、再绘制填充时用 `paint-order="stroke fill"` | widget 同形矩形内侧像素能区分默认顺序和指定顺序 |
 | 沿路径移动 | 在 widget 中读取 `getTotalLength()` 与 `getPointAtLength(s)` | 长度 120 的水平线读到 120，距起点 50 的点横坐标为 50。不能据此推断文字包围盒可用 |
@@ -83,12 +68,12 @@
 旧版中的中文沿路径排字、复杂同步时序等场景没有完整复核。重要标签使用常规 `<text>`，需要逐步控制时由 widget 脚本设置进度。检查窄屏、静止帧和主要图元的实际位置。
 
 - `mask` + `pattern` + `clipPath` + `marker` + `stroke-dasharray` + `filter: feGaussianBlur` 都可用，全部用属性引用。
-- `transform` 用属性形式（`transform="rotate(25 100 55)"`），`transform-box: fill-box` 不识别，需要显式中心点。
-- 内联 SVG 属性值含 `<` 不再导致整图不绘制（0.9.17 修复属性转义）；克隆/图标模板的 `<svg>` 保留 `viewBox` 比例，无 `viewBox` 时回退尺寸按 DPR 折算，不再放大（0.9.20 修复）。
+- 比较不同渲染通道时优先指定旋转中心，如 `transform="rotate(25 100 55)"`。
+- SVG 写 viewBox，序列化时正确转义标签与属性内容。避免把未经处理的用户文本插入 innerHTML。
 
-## 三、3D 场景配方（新增能力，优先用于「炫酷」诉求）
+## 三、CSS 透视与空间层次
 
-Servo 的 3D 是真透视投影，不是 2D 仿射伪造。适用：3D 柱状图、等距立体结构图、卡片翻转、空间层级图。
+适合卡片翻转、等距分层和空间结构。复杂网格与真实摄像机视角使用 WebGL。
 
 ```html
 <div style="perspective:800px;display:flex;gap:24px;justify-content:center;padding:24px 0">
@@ -101,8 +86,8 @@ Servo 的 3D 是真透视投影，不是 2D 仿射伪造。适用：3D 柱状图
 ```
 
 规则：
-- 透视距离 600–1000px；`rotateX/Y` 角度 ≤ 25°，超过 35° 文字可读性崩。
-- 立体柱状图用「顶面 + 侧面」两个平行四边形拼（`transform: skewY(-30deg)` 或直接 SVG 手绘），不要依赖 3D 柱体。
+- 透视距离可从 600–1000px 起试。把需要精确读数的文字放在平面上。
+- 比较数值时用共同基线，展示空间关系时可用分层 CSS、SVG 等距剖面或真实 WebGL 场景。
 - 多层卡片做 `translateZ` 分层时，父级必须 `preserve-3d`，否则被压平。
 - 3D 元素上文字加 `backface-visibility:hidden` 防翻转镜像。
 - 动效：`rotateY` 从 0 到 ±8° 的 hover 微倾（`transition: transform .3s ease`），比大幅旋转耐看。
@@ -200,11 +185,11 @@ drawGradient(document.getElementById("gl"));
 ```
 
 约束：
-- 脚本必须内联；`fetch`/`XHR`/外链 script 全禁，数据写死。
+- 脚本和数据就地提供，不依赖外部脚本、网络请求或其他卡片的全局变量。
 - `devicePixelRatio` 实测为 2（Retina 宿主），必须按 dpr 缩放 canvas 位图，不要假设为 1。
-- Canvas 动画用 `requestAnimationFrame`；页面不可见时宿主会暂停帧，不用自己处理。HTML 元素的 CSS `@keyframes` 在 0.9.0 可用，但 Canvas 内绘制仍需 rAF。
+- 连续动画用 requestAnimationFrame，离开可见区域暂停。静态图在数据或布局变化时刷新即可。
 - 数据图在 GPU 降级时保留相应数值或说明。
-- Canvas 2D 手绘粒子建议上限 2000 点（软件光栅下超过会掉帧）；WebGL1 走 GPU，实测 50 万点仍满帧，见 [WebGL 配方](webgl-recipes.md)。
+- 粒子数按设备、清晰度和绘制成本调整，避免把一次跑分当成通用预算。见 [WebGL 配方](webgl-recipes.md)。
 - Canvas2D 文字用 `font: '500 13px sans-serif'`，与宿主正文一致；主题色从 `getComputedStyle(document.body)` 读 `--text` 等变量。
 
 Canvas2D 鼠标交互（粒子牵引）：
@@ -220,10 +205,10 @@ Canvas2D 鼠标交互（粒子牵引）：
 |------|------|
 | 静态结构/流程/示意图 | 节点与边用 Mermaid，空间布局或剖面用 SVG |
 | 数据图表（轴/图例/交互 tooltip） | echarts |
-| HTML 动效（旋转/呼吸/进度/关键帧编排） | CSS `@keyframes`（0.9.0 可用） |
+| HTML 动效（旋转、进度、关键帧编排） | CSS 过渡或关键帧 |
 | SVG 内部动效（改属性/路径） | 独立图用 `<animate>` 或图内关键帧。widget 用 `<animate>`、组件样式表中的关键帧或按输入计算的 rAF |
 | 环形进度/仪表盘/饼图（无交互） | conic-gradient HTML |
 | 3D 立体结构/卡片倾斜/空间层级 | HTML + perspective |
-| 粒子/着色器/点云/真 3D | widget + WebGL |
+| 粒子、着色器、点云、三维场景 | widget + WebGL1 或 WebGL2，给出缺少上下文时的结果 |
 | 手绘曲线/动态纹理/自定义动画图表 | widget + Canvas2D |
 | 发光/景深/混合光效 | CSS filter + mix-blend-mode |

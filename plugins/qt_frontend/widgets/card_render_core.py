@@ -1645,7 +1645,8 @@ _FILE_EDIT_TOOLS_FALLBACK_TEXT = {
 def _tool_preview_is_placeholder(tool_name: str, text: str, char_count: int) -> bool:
     if text == "准备中...":
         return True
-    if not char_count:
+    # 编辑工具不展示字符数，仍须在收到文件路径后按新文本重算揭示动画。
+    if not char_count and tool_name not in _FILE_EDIT_TOOLS_FALLBACK_TEXT:
         return False
     # _path 和计数可能一起到达。已有实际路径的预览不应被当成占位文案再播一次。
     generic = _format_natural_preview(tool_name, {}) or _FILE_EDIT_TOOLS_FALLBACK_TEXT.get(tool_name)

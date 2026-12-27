@@ -131,3 +131,18 @@ def test_short_inventory_preserves_full_skill_description(skills_hook, patch_sdk
     assert skill["description"] == "详细的使用条件和说明"
     skill["short_description"] = " "
     assert "详细的使用条件和说明" in skills_hook.hook("SessionStart", {})
+
+
+def test_visualization_brief_reaches_session_and_prompt(skills_hook, patch_sdk):
+    """核对真实技能包的短说明能进入两个入口，且遵守启用名单。"""
+    from plugins.foundation.utils.utils import _parse_skill_dir
+
+    path = _HOOKS_DIR.parents[1] / "system-skills/skills/visualization"
+    skill = _parse_skill_dir(path, "system-skills", True)
+    brief = skill["short_description"]
+    assert "主动" in brief and len(brief) <= 120
+    patch_sdk([skill], enabled=(skill["name"],))
+    for event in ("SessionStart", "BuildSystemPrompt"):
+        assert brief in skills_hook.hook(event, {})
+    patch_sdk([skill], enabled=())
+    assert brief not in skills_hook.hook("SessionStart", {})

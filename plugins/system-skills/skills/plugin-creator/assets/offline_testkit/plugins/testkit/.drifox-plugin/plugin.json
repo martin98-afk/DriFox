@@ -531,6 +531,7 @@
           "actions": [
             "open",
             "state",
+            "attention",
             "events",
             "draft",
             "send",
@@ -538,10 +539,11 @@
           ],
           "example": "pool['session.active']('open')",
           "examples": {
+            "attention": "pool['session.active']('attention', session_id=sid)",
             "draft": "pool['session.active']('draft', session_id=sid, expected=old, text=new)",
             "events": "pool['session.active']('events', session_id=sid, callback=refresh)",
             "open": "pool['session.active']('open')",
-            "send": "pool['session.active']('send', session_id=sid, text=text)",
+            "send": "pool['session.active']('send', session_id=sid, text=text, with_attachments=False)",
             "state": "pool['session.active']('state', session_id=sid)",
             "stop": "pool['session.active']('stop', session_id=sid, request_id=rid)"
           },
