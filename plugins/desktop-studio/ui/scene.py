@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import re
+from collections.abc import Callable
 from contextlib import ExitStack
 from copy import deepcopy
 
@@ -32,6 +34,8 @@ def _drop(widget):
         try:
             if callable(retire := getattr(widget, "retire_live", None)):
                 retire()
+        except Exception:
+            logging.getLogger(__name__).exception("原生插件组件清理失败，继续归还布局")
         finally:
             widget.hide()
             widget.setParent(None)
@@ -206,7 +210,9 @@ class Scene:
         self.batches = []
         self.back = []
         self.owned = {}
+        self.token = object()
         self.exit_key = None
+        self.on_exit: Callable[[], None] | None = None
         self.revision = 0
         self.error = ""
         self.factories = {
@@ -243,6 +249,8 @@ class Scene:
                     if type(w) is QWidget:
                         pending.append(w)
                     continue
+                if getattr(w, "_studio_added_by", None) is not None:
+                    continue
                 name = w.objectName()
                 cls = type(w).__name__
                 key = "#" + name if re.fullmatch("[a-zA-Z_][A-Za-z_0-9-]{0,47}", name) else cls
@@ -267,6 +275,7 @@ class Scene:
                     type=kind,
                     parent=reverse.get(w.parentWidget()),
                     visible=w.isVisible(),
+                    movable=w.property("drifoxMovable") is True or isinstance(w, (QLabel, QAbstractButton)),
                     box=isinstance(w.layout(), QBoxLayout),
                     rect=[point.x(), point.y(), w.width(), w.height()],
                 )
@@ -281,21 +290,34 @@ class Scene:
     def status(self):
         return dict(revision=self.revision, groups=len(self.batches), added=list(self.owned), error=self.error)
 
+    def _claim(self, widget, undo, attr="_studio_modified_by"):
+        owner = getattr(widget, attr, None)
+        if owner is self.token:
+            return
+        if owner is not None:
+            raise ValueError("该控件已由其他布局接管")
+        setattr(widget, attr, self.token)
+        undo.callback(delattr, widget, attr)
+
     def step(self, step, nodes, undo):
         focus = None
         op = step["op"]
         target = nodes.get(step["target"])
         if not _alive(target):
-            raise ValueError("目标已变化，请重新拾取")
+            raise ValueError("目标已变化，请重新查询当前界面")
         if op == "style":
             if target is self.desktop and set(step["style"]) & {"hidden", "width", "height", "direction"}:
                 raise ValueError("请保留系统窗口的恢复入口")
+            self._claim(target, undo)
             _style(target, step["style"], undo)
             return
         if isinstance(target, (QSplitter, QStackedWidget)) and step.get("place") in ("cover", "float"):
             raise ValueError("请在分隔器或页栈的内容区域放置浮层")
         if op == "move":
-            w = nodes[step["id"]]
+            w = nodes.get(step["id"])
+            if not _alive(w):
+                raise ValueError("原控件不可用或已被其他布局接管")
+            self._claim(w, undo)
             parent = w.parentWidget()
             if (
                 not parent
@@ -343,6 +365,8 @@ class Scene:
             parent = target.parentWidget() if step.get("place") in ("before", "after") else target
             if parent is None:
                 raise ValueError("没有可用父控件")
+            if step.get("place") == "cover":
+                self._claim(self.desktop, undo, "_studio_cover_by")
             children = set(parent.children())
             try:
                 w = factory(parent, deepcopy(options))
@@ -354,6 +378,7 @@ class Scene:
                         _drop(child)
                 raise
             undo.callback(_drop, w)
+            self._claim(w, undo, "_studio_added_by")
             self.owned[key] = nodes[key] = w
             undo.callback(self.owned.pop, key, None)
         else:
@@ -363,7 +388,7 @@ class Scene:
             focus.setFocus()
         if step.get("place") == "cover" and self.exit_key is None:
             self.exit_key = QShortcut(QKeySequence("Ctrl+Alt+0"), self.desktop)
-            self.exit_key.activated.connect(self.clear)
+            self.exit_key.activated.connect(self.on_exit or self.clear)
             undo.callback(self._release_shortcut)
         if "style" in step:
             _style(w, step["style"], undo)

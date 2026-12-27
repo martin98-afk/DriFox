@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import logging
 from concurrent.futures import Future
+from types import SimpleNamespace
 
 from PyQt5 import sip
 from PyQt5.QtCore import QObject, QThread, QTimer, pyqtSignal
@@ -15,6 +17,7 @@ from .scene import Scene
 
 NAME = "desktop-studio"
 SERVICE = "service.desktop-studio:edit"
+LAYOUT = "service.desktop-studio:layout"
 _controller = None
 
 
@@ -26,23 +29,27 @@ class Studio(QObject):
         self.registry = registry
         self.pool = pool
         self.posted.connect(self.deliver)
-        self.scene = self.editor = None
+        self.scene = None
         self.closed = False
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self.start)
-        if self.pool["plugin.config.read"]("layout_v1", ""):
-            self.timer.start(250)
+        self.layers: list[Scene] = []
+        self.timer.start(250)
 
     def start(self):
         if self.closed or QApplication.closingDown():
             return
         try:
-            self.ensure()
-        except RuntimeError:
-            self.timer.start(1200)
+            try:
+                self.ensure()
+            except RuntimeError:
+                self.timer.start(1200)
+                return
+            # 用户插件可以比桌面更早加载。窗口就绪后再唤醒它们的 inject。
+            self.registry.publish_service(LAYOUT, self.pool, self, methods=("mount", "targets"))
         except Exception:
-            self.timer.stop()
+            logging.getLogger(__name__).exception("布局服务启动失败")
 
     def current(self):
         return self.pool["window.active"]()
@@ -73,17 +80,41 @@ class Studio(QObject):
         if current is self.active:
             return
         self.active = current
-        if self.scene is not None and self.scene.batches:
-            self.scene.suspend()()
+        if restore := self.suspend():
+            restore()
 
-    def open(self, *_):
-        from .editor import Editor
+    def _check_thread(self):
+        if self.closed or QThread.currentThread() is not self.thread():
+            raise RuntimeError("请在运行中的 Qt 主线程操作界面")
 
-        if self.editor is None or sip.isdeleted(self.editor):
-            self.editor = Editor(self, self.ensure())
-        self.editor.refresh()
-        self.editor.show()
-        self.editor.raise_()
+    def targets(self, query="", offset=0):
+        self._check_thread()
+        return Scene(self.ensure().desktop, self.current, self.registry).inspect(query, offset)
+
+    def mount(self, steps, *, widgets=None):
+        """每次注入独占一份可撤销布局，不写入用户手工保存的方案。"""
+        self._check_thread()
+        scene = self.ensure()
+        layer = Scene(scene.desktop, self.current, self.registry)
+        for key, factory in (widgets or {}).items():
+            if not isinstance(key, str) or not key.isidentifier() or key in layer.factories or not callable(factory):
+                raise ValueError("请提供不与内置组件重名的控件工厂")
+            layer.factories[key] = factory
+
+        def unmount():
+            if layer in self.layers:
+                self._check_thread()
+                self.layers.remove(layer)
+                layer.on_exit = None
+                layer.clear()
+                layer.back.clear()
+                scene.revision += 1
+
+        layer.on_exit = unmount
+        layer.apply(steps)
+        self.layers.append(layer)
+        scene.revision += 1
+        return unmount
 
     def submit(self, window, session, action, **args):
         future = Future()
@@ -129,16 +160,27 @@ class Studio(QObject):
             raise RuntimeError("界面方案保存失败")
 
     def suspend(self):
-        if not self.closed and self.scene is not None and self.scene.batches:
-            return self.scene.suspend()
-        return None
+        if self.closed or self.scene is None:
+            return None
+        pending = [(s, s.suspend()) for s in reversed([self.scene, *self.layers]) if s.batches]
+        if not pending:
+            return None
+
+        def restore():
+            while pending and not self.closed:
+                layer, resume = pending.pop()
+                if layer is self.scene or layer in self.layers:
+                    resume()
+
+        return restore
 
     def dispose(self):
         self.closed = True
         self.timer.stop()
-        if self.editor is not None and not sip.isdeleted(self.editor):
-            self.editor.close()
-            self.editor.deleteLater()
+        while self.layers:
+            layer = self.layers.pop()
+            layer.on_exit = None
+            layer.clear()
         if self.scene is not None and not sip.isdeleted(self.scene.desktop):
             self.scene.desktop.activeTabChanged.disconnect(self.follow)
             self.scene.clear()
@@ -152,9 +194,9 @@ def register_ui(registry):
         raise RuntimeError("界面工坊需要 Qt 主线程")
     pool = pool_for(surface="ui")
     _controller = Studio(registry, pool)
-    registry.register_ui_module("desktop_customization", lambda: _controller, plugin_name=NAME)
+    hook = SimpleNamespace(suspend=_controller.suspend)
+    registry.register_ui_module("desktop_customization", lambda: hook, plugin_name=NAME)
     registry.publish_service(SERVICE, pool, _controller, methods=("submit",))
-    registry.register_ui_command("studio", "界面工坊 · 拾取与改造当前窗口", _controller.open, owner=NAME)
 
 
 def unload_ui(registry):

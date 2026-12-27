@@ -119,9 +119,12 @@ class _Publication:
             asynchronous = inspect.iscoroutinefunction(action) or (
                 type(action) is not FunctionType and inspect.iscoroutinefunction(type(action).__call__)
             )
-            provider = self._provider(cid, asynchronous)
+            provider, resolve = self._provider(cid, asynchronous)
             batch.register(cid, provider, owner=self.plugin, surface=self.surface)
-            batch.entries[cid, self.surface].publication = ref(self)
+            entry = batch.entries[cid, self.surface]
+            entry.publication = ref(self)
+            if not asynchronous:
+                entry.resolve_service = resolve
         return batch
 
     def _provider(self, cid, asynchronous):
@@ -142,7 +145,7 @@ class _Publication:
                         entry.provider is generation()
                         and entries.get(key) is entry
                         and publication._live()
-                        and publication._dependencies_live(entries)
+                        and (not publication.dependencies or publication._dependencies_live(entries))
                     ):
                         return turns.resolve(entry, publication.actions[cid])
             raise CapabilityDenied(plugin, cid, set(), reason="disposed")
@@ -157,7 +160,7 @@ class _Publication:
             return invoke_async if asynchronous else invoke
 
         generation = ref(provider)
-        return provider
+        return provider, resolve
 
     def _dependencies_live(self, entries=None) -> bool:
         """在注册表锁内核对依赖链。只看绑定身份和授权，不构造实现，不执行插件代码。"""

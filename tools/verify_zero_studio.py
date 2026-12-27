@@ -55,18 +55,16 @@ def drive(app, root):
     tm.grab().save(str(root / "stage-original.png"))
     (root / "incoming").rename(root / "plugins/desktop-studio")
     yield from wait(lambda: reg.get_ui_module("desktop_customization") is not None, "未加载工坊")
-    studio = reg.get_ui_module("desktop_customization")
+    assert "studio" not in reg.get_ui_commands()
+    customization = reg.get_ui_module("desktop_customization")
+    assert customization is not None
+    studio = customization.suspend.__self__
     assert studio is not None
     scene = studio.ensure()
     assert scene.desktop is tm
     assert not scene.owned and tm._shell_content is original
     from tools.verify_zero_components import invoke_tool
 
-    studio.open()
-    yield 140
-    assert studio.editor.isVisible() and studio.editor.target.currentText() == "desktop"
-    studio.editor.grab().save(str(root / "stage-editor.png"))
-    studio.editor.close()
     inspection = yield from invoke_tool(chat, "qt_design", dict(action="inspect", query="toolTransparentBg"))
     assert inspection.success, inspection.error
     result = inspection.data

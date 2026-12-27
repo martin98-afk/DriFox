@@ -258,6 +258,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `subagent.run` | 派生子智能体 | tool |
 | `workdir.read` / `workdir.write` | 工作目录读 / 切换 | ui（read 含 tool） |
 | `project.read` / `project.write` | 项目读（当前/清单/元数据/根目录）/ 写（切换·新建·归档·导入导出·拖拽） | ui |
+| `project.roots` | 读取已打开窗口的项目根路径，优先当前窗口 | ui |
 | `project.workdir` | **写库式**切换项目工作目录（关键文档登记 + 持久化 + 根目录标记恢复）；与 `workdir.write`（会话内）互补 | ui |
 | `branch.refresh` | 失效分支检测缓存并刷新标题栏分支标签 | ui |
 | `theme.read` | 主题 id/名称/配色/字体/字号 | ui |
@@ -269,13 +270,18 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `capability.manage` | 经用户授权管理常用工具、技能和钩子，高权限 | tool |
 | `ui.diff.review` | UI 线程取得准备函数，后台准备补丁，回 UI 线程展示。会话失效取消 | ui |
 | `ui.session_preview` | 传入页面对象创建会话预览卡，随页面销毁，可锚定到列表行 | ui |
+| `ui.post` | 将当前插件的回调投递到 Qt 主线程 | ui |
+| `ui.welcome.refresh` | 请求刷新本插件当前显示的欢迎页 | ui |
+| `ui.tray.notify` | 通过系统托盘发送通知 | ui |
 | `ui.icons` | 主题图标集，原生控件也可用 SDK 的 `AppIcon` | ui |
 | `ui.widgets.edge_navigator` | 在插件视口创建带预览和书签的刻度导航控件 | ui |
 | `engine.session` / `engine.stack` | 创建引擎会话（消耗 token）/ 执行栈工厂 | ui |
 | `engine.session.resume` | 按 session_id 恢复已有会话的对话引擎（IM 等 headless 会话续用） | ui |
 | `platform.send` / `platform.read` | 通讯平台收发 | ui |
+| `platform.status` | 读取本插件注册的网关连接状态 | ui |
 | `platform.control` | 启停 IM 网关服务或单个平台连接（含重连、启用状态切换） | ui |
 | `mcp.call` / `mcp.register` / `lsp.query` | MCP 调用 / 注册进程内 MCP server（gateway，接入方式见 components/mcp.md）/ LSP 查询 | tool / **ui** |
+| `log.routes` | 读取宿主日志分流的子系统名，不含日志内容 | tool |
 | `net.http` | 通用 HTTP(S) 请求（数据外发）：宿主统一超时 / 重定向 / 系统证书链，仅 `http(s)`，响应体限 10MB；自带代理或镜像重试的请求不要用它 | ui, tool |
 | `ui.notify` `ui.card.show` `ui.card.hide` | 弹 InfoBar / 显示浮动卡 / 隐藏浮动卡 | ui |
 | `ui.clipboard.write` | 写入系统剪贴板文本 | ui |
@@ -297,6 +303,8 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `plugin.enable` | 启停其他插件并刷新界面，高权限，拒绝禁用自身 | ui |
 | `plugin.reload_components` | 插件启停后的全组件补载/补卸载（含 plugin_changed 广播，宿主侧封装） | ui |
 | `plugin.config.read` / `plugin.config.write` | 读写**本插件自己**的配置项（取值链 env → 存储值 → schema 默认由宿主实现；write 限 `config_schema` 字段或 `config_keys` 声明的自管键） | ui, tool / **ui** |
+| `plugin.config.reset` | 重置当前插件自己的配置 | ui |
+| `plugin.tools.manage` | 查询或切换当前插件自己的工具组件及指定工具 | ui |
 | `plugin.deps` | 查询本插件依赖安装状态（缺失清单 / 环境问题）；装依赖仍由市场流程负责 | ui, tool |
 | `command.read` / `command.reload` | 命令列表 / 命令热重载 | ui |
 | `sync.register` | 注册本地目录进入云同步监控（目录内容打包备份到云端，数据外发） | ui |

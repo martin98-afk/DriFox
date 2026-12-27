@@ -142,6 +142,7 @@ def drive(app, root):
         "parent": parent,
         "members": by,
         "sub_finished": list(sub._finished_tasks),
+        "sub_calls": {task_id: record.get("tool_call_count") or 0 for task_id, record in sub._finished_tasks.items()},
         "sub_errors": sum(bool(task.get("error")) for task in sub._finished_tasks.values()),
         "sub_notices": sum(m.get("_hook_event") == "SubAgentFinished" for m in messages),
         "tasks": [
@@ -151,10 +152,12 @@ def drive(app, root):
         if team
         else [],
     }
+    # 计时段在此结束。观察旧版抽屉或事后 UI 验收失败时，保留已经产生的交付和测量。
+    write(root / "measured.json", json.dumps(result, ensure_ascii=False))
     yield 420
     if team:
-        meter = tm._team_tray.progress
-        result["progress_label"] = meter.text() if meter.isVisible() else ""
+        meter = getattr(tm._team_tray, "progress", None)
+        result["progress_label"] = meter.text() if meter is not None and meter.isVisible() else ""
     snap("result")
     # 自动命名可能晚于主回复。计时已经停止，保留其真实用量再退出。
     if stop == "idle":
@@ -214,11 +217,15 @@ def drive(app, root):
         def records():
             return [chat.history_manager.get_session_by_session_id(s) for s in by.values()]
 
-        result["exit_ok"] = all(
-            s and not s.get("team_run_id") and not s.get("team_members") and not (s.get("metadata") or {}).get("team")
-            for s in records()
-        )
-        result["history_counts"] = [len(s.get("messages") or []) for s in records()]
+        saved = records()
+        result["exit_fields"] = {
+            "history": all(saved),
+            "run_cleared": all(s and not s.get("team_run_id") for s in saved),
+            "members_cleared": all(s and not s.get("team_members") for s in saved),
+            "identity_cleared": all(s and not (s.get("metadata") or {}).get("team") for s in saved),
+        }
+        result["exit_ok"] = all(result["exit_fields"].values())
+        result["history_counts"] = [len((s or {}).get("messages") or []) for s in saved]
         result["restored_agent"] = chat._current_agent
         if spec.get("follow_up"):
             write(root / "follow-up", "1")

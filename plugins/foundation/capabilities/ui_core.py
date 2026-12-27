@@ -320,14 +320,30 @@ def _plugin_config_write(host: Any, ctx: Any):
                 return False
             from ..infra.ui_event_bus import UIEventBus
 
-            for field in updates:
-                UIEventBus.get_instance().publish("plugin.config.changed", plugin_name=plugin_name, key=field)
+            keys = tuple(updates)
+            for field in keys:
+                UIEventBus.get_instance().publish("plugin.config.changed", plugin_name=plugin_name, key=field, keys=keys)
             return True
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[Capability] plugin.config.write 失败（{plugin_name}）: {e}")
             return False
 
     return write
+
+
+def _plugin_config_reset(host: Any, ctx: Any):
+    plugin = _plugin_name_of(ctx)
+
+    def reset() -> bool:
+        from ..dependencies import plugin_config_store
+        from ..infra.ui_event_bus import UIEventBus
+
+        if not plugin or not plugin_config_store.PluginConfigStore().reset(plugin):
+            return False
+        UIEventBus.get_instance().publish("plugin.config.changed", plugin_name=plugin, key="")
+        return True
+
+    return reset
 
 
 def _secret_account(plugin_name: str, key: str) -> str:
@@ -488,6 +504,8 @@ def register(registry) -> None:
     registry.register("task.background", _task_background, surface="ui", owner="foundation")
     registry.register("task.compute", _task_compute, surface="ui", owner="foundation")
     registry.register("plugin.config.read", _plugin_config_read, surface="ui", owner="foundation")
+    registry.register("plugin.config.reset", _plugin_config_reset, surface="ui", owner="foundation")
+    registry.register("plugin.tools.manage", plugin_host.manage_tools, surface="ui", owner="foundation")
     registry.register("plugin.config.write", _plugin_config_write, surface="ui", owner="foundation")
     registry.register("ui.events", _ui_events, surface="ui", owner="foundation")
     registry.register("plugin.read", _plugin_read, surface="ui", owner="foundation")

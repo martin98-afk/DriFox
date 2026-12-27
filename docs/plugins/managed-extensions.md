@@ -58,12 +58,16 @@ python cli.py plugin check ~/work/echo-demo --strict
 python cli.py plugin test ~/work/echo-demo --strict --json
 python cli.py plugin test ~/work/reader --with-plugin ~/work/echo-demo --json
 
+python cli.py plugin init ~/work/echo-tool --template tool --service service.echo-demo:ping
+python cli.py plugin check ~/work/echo-tool --strict
+
 python cli.py plugin init ~/work/status-panel --template web-list --title 状态列表
 python cli.py plugin preview ~/work/status-panel --out ~/work/previews --json
 ```
 
 - 默认 `service` 模板沿用进程内执行。`process` 和 `scoped` 创建可休眠的独立服务。`test` 触发真实进程握手和健康检查，并覆盖重新发布与释放。试载不会猜测参数或执行任意业务动作。
 - `reader` 代表已有的同级消费者目录。可以按依赖顺序重复 `--with-plugin`，只加载指定的普通服务。所有目录通过静态检查后才开始试载，严格模式也会检查前置插件的警告。先重新加载前置插件，检查主插件的服务集合和绑定，再重新加载主插件。需要断言业务结果时使用 `PluginTestRuntime(..., dependencies=[...])` 显式调用。
+- `tool` 模板生成一个单独的同步工具插件，调用指定的无参异步服务。清单只声明这一项服务和对应的前置插件。工具入口在宿主内运行，默认按危险操作审批，独立服务处理业务。先加载服务插件，再加载工具插件，注册工具时不唤醒服务。工具实现按调用查找服务，更新服务源码不必重新注册工具。
 - `native`、`web` 和 `web-list` 生成原生卡片、Web 卡片和长列表。`preview` 在离屏宿主生成窄屏与宽屏截图，输出目录须在插件目录外。多入口插件可传 `--entry`。预览不代表真实桌面输入验收。
 
 ## 复测按需启动
@@ -83,3 +87,28 @@ python cli.py plugin preview ~/work/status-panel --out ~/work/previews --json
 | 空闲后再次调用 | 0.57 ms | 66.67 ms |
 
 以上只衡量 DriFox 两种配置下的小型本地服务。多服务同时使用、真实模型调用、较大插件、不同平台或完整桌面启动需要单独测量。
+
+
+## 开发命令的本机对照
+
+运行 `python -m benchmarks.bench_plugin_validation --hana-server /path/to/installed/server`。脚本需要已信任的本机 Hana Server 分发包。分别使用两个产品的脚手架在临时目录创建一个后端样例，设置独立的用户和应用数据目录。每个命令先预热一次，再交替先后顺序各运行六次。仅在子进程成功结束、JSON 结果显示真实后端就绪时记录命令耗时。生成模板的耗时未计入。
+
+| 样例和命令 | 六轮范围 | 中位数 |
+| --- | ---: | ---: |
+| DriFox `process` 模板，`plugin test DIR --strict --json` | 148.85 至 164.80 ms | 159.66 ms |
+| HanaAgent 1.6.74-beta `tool` 模板，`validate-app.mjs --dir DIR --smoke --json` | 898.98 至 989.67 ms | 923.07 ms |
+
+DriFox 在独立服务中注册 ping，验证进程健康、重新发布与释放。Hana 使用随包 Node 26.13.1 检查 App 清单、图标、SDK 与单工具 AppHost 加载。两套模板、语言和验证范围不同。该结果只能比较开发者运行这两个命令的等待时间。桌面启动、相同业务的调用性能、模型响应、隔离强度和生态成熟度需要另外评估。
+
+## 热更新复测
+
+在 macOS 源码版、Qt 离屏模式下运行以下命令。两项都在独立副本中修改正在使用的界面代码。流式场景使用本地测试模型。
+
+```bash
+QT_QPA_PLATFORM=offscreen python tools/verify_zero_reload.py --stream
+QT_QPA_PLATFORM=offscreen python tools/verify_zero_reload.py --stress
+```
+
+- 流式生成过程中更换前端，桌面和 IM 分别交付并保存 640 段。并行版本、不同会话、草稿、回复信息、独立服务崩溃恢复，以及原生界面后台进程的异常、崩溃与挂起处理均通过检查。
+- 连续编辑大模块 20 次，从保存到界面可见变化的中位数为 71.95 ms，P95 为 76.13 ms。主线程提交耗时 P95 为 3.00 ms。使用 2 ms Qt 计时器，更新期间记录到的最大间隔为 6.00 ms，空闲对照最大间隔为 2.73 ms。
+- 布局更新成功 50 次，另外注入 10 次失败，均回滚。50 次按钮调用均只触发一次。每 10 次采样并回收后，旧按钮引用剩余 0，控件数 276，宿主进程 RSS 约 401.4 MiB。这些是固定时点采样，未测瞬时峰值和长时间使用后的内存。

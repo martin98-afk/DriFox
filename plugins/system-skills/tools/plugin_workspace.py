@@ -20,7 +20,7 @@ def _workspace(
 
 def register(registry):
     name = "plugin_workspace"
-    description = "DriFox 插件制作。列出草稿、查询随包组件契约、创建独立目录或静态检查，不运行或安装草稿。"
+    description = "DriFox 插件制作。自主设计会话列表、消息和输入框的独立整窗前端用 ui=frontend，复用原控件用 ui=desktop。先 guide 再 create。可列出草稿、查询随包组件契约、创建独立目录或静态检查，不运行或安装草稿。"
     schema = {
         "type": "function",
         "function": {
@@ -34,14 +34,14 @@ def register(registry):
                     "components": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "create 选择一种或多种组件，guide 每次查一种，省略可看目录",
+                        "description": "create 选择组件，guide 每次查一种，省略可看目录。desktop 和 frontend 默认选择 ui",
                     },
                     "title": {"type": "string", "description": "作品名称"},
                     "position": {"type": "string", "enum": ["left", "right", "full", "bottom", "completion", "window"]},
                     "ui": {
                         "type": "string",
-                        "enum": ["native", "web", "web-list"],
-                        "description": "原生界面用 native，WebView 用 web，长列表或高频行更新用 web-list",
+                        "enum": ["native", "desktop", "frontend", "web", "web-list"],
+                        "description": "独立对话前端用 frontend，复用原控件换装用 desktop，普通原生界面用 native，WebView 用 web，长列表或高频行更新用 web-list",
                     },
                 },
                 "required": ["action"],

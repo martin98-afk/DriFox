@@ -35,16 +35,17 @@ class _Source(importlib.machinery.SourceFileLoader):
     def _execute(self, module, snapshot):
         if self.scope.closed:
             raise ImportError("服务组件已卸载")
-        requested = Path(self.path)
         if snapshot is None:
+            requested = Path(self.path)
             path = requested.resolve(strict=True)
             if requested.is_symlink() or not path.is_relative_to(self.plugin.path.resolve() / "services"):
                 raise ImportError("服务入口超出插件目录")
             raw = read_source(path)
         else:
-            if requested != snapshot.entry:
+            if self.path != str(snapshot.entry):
                 raise ImportError("试载路径与发现时不一致")
-            path, raw = requested, snapshot.source
+            requested = path = snapshot.entry
+            raw = snapshot.source
         # 遵循 Python 源文件的编码声明，检查和编译共用同一份文本。
         code = _service_code.checked_code(path, importlib.util.decode_source(raw), self.plugin)
         if code is None:
@@ -142,7 +143,7 @@ def _unload(reg, name):
         scope.close()
 
 
-def _stage(reg, plugin, scope, *, standalone, surface, runtime=None):
+def _stage(reg, plugin, scope, *, standalone, surface, runtime=None, snapshot=None):
     from drifox_zero.capabilities.catalog import expand
     from drifox_zero.context import Context
 
@@ -155,7 +156,6 @@ def _stage(reg, plugin, scope, *, standalone, surface, runtime=None):
 
         stage(plugin, pool, scope)
         return
-    snapshot = runtime.snapshots.get(plugin.name) if runtime is not None else None
     module = _Packages.stage(plugin, scope) if snapshot is None else _Packages.stage(plugin, scope, snapshot=snapshot)
     if runtime is not None and runtime.stage(module, scope, pool, plugin):
         return
@@ -187,8 +187,10 @@ def _stage(reg, plugin, scope, *, standalone, surface, runtime=None):
         check_health(module)
 
 
-def _load_batch(reg, plugins, *, standalone=False, remove=(), owner=None, current=None):
-    steps = _batch_steps(reg, plugins, standalone=standalone, remove=remove, owner=owner, current=current)
+def _load_batch(reg, plugins, *, standalone=False, remove=(), owner=None, current=None, snapshots=None):
+    steps = _batch_steps(
+        reg, plugins, standalone=standalone, remove=remove, owner=owner, current=current, snapshots=snapshots
+    )
     try:
         next(steps)
     except StopIteration as result:
@@ -197,7 +199,7 @@ def _load_batch(reg, plugins, *, standalone=False, remove=(), owner=None, curren
     raise RuntimeError("异步服务请使用 start_async 或 reload_async")
 
 
-def _batch_steps(reg, plugins, *, standalone=False, remove=(), owner=None, current=None, runtime=None):
+def _batch_steps(reg, plugins, *, standalone=False, remove=(), owner=None, current=None, runtime=None, snapshots=None):
     """先验证所有候选入口，再一次性切换作用域。失败时之前的实例继续工作。"""
     from drifox_zero.capabilities.services import prepare_swap
 
@@ -206,6 +208,7 @@ def _batch_steps(reg, plugins, *, standalone=False, remove=(), owner=None, curre
     else:
         surface = primary_surface()
         ensure_registered(surface)
+    snapshots = runtime.snapshots if runtime is not None else snapshots or {}
     candidates = {}
     plugins = tuple(plugins)
     changing = set(remove) | {plugin.name for plugin in plugins}
@@ -244,7 +247,15 @@ def _batch_steps(reg, plugins, *, standalone=False, remove=(), owner=None, curre
             scope = candidates[plugin.name] = PluginScope(plugin.name, "services")
             scope.pending_setups = ServiceSetups()
             scope._service_inputs = {}
-            _stage(reg, plugin, scope, standalone=standalone, surface=surface, runtime=runtime)
+            _stage(
+                reg,
+                plugin,
+                scope,
+                standalone=standalone,
+                surface=surface,
+                runtime=runtime,
+                snapshot=snapshots.get(plugin.name),
+            )
             if (setup := scope.pending_setups.async_setup) is not None:
                 scope.pending_setups.async_setup = None
                 yield setup
@@ -261,7 +272,7 @@ def _batch_steps(reg, plugins, *, standalone=False, remove=(), owner=None, curre
         for plugin in plugins:
             scope = candidates[plugin.name]
             inputs, scope._service_inputs = scope._service_inputs, None
-            snapshot = runtime.snapshots.get(plugin.name) if runtime is not None else None
+            snapshot = snapshots.get(plugin.name)
             if snapshot is not None:
                 snapshot.verify(plugin.name)
                 if inputs.pop(snapshot.entry, None) != (snapshot.entry, snapshot.digest):

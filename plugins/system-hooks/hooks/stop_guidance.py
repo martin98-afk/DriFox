@@ -184,6 +184,11 @@ def hook(event: str, context: dict) -> str:
     if event != "Stop" or ctx.get("reason", "completed") != "completed" or ctx.get("stop_hook_active"):
         return ""
     if ctx.get("is_team_member") and not ctx.get("is_team_leader"):
+        from drifox_zero.sdk import caps_for
+
+        tools = caps_for("tool.read")
+        if not tools or not tools()["has"]("team_task"):
+            return ""
         return (
             "本轮若推进了团队任务，检查该 task_id 的状态和进度是否已用 team_task 更新。"
             "需要交付或协调时，用 team_send_message 关联该编号发送尚未汇报的结果。"

@@ -110,7 +110,14 @@ def _file_history(host: Any):
     return host.versioned_edit
 
 
+def _log_routes(host: Any):
+    from ..infra.logging_setup import LOG_ROUTES
+
+    return lambda: tuple(name.removesuffix(".log") for name, _, _ in LOG_ROUTES)
+
+
 def register(registry) -> None:
+    registry.register("log.routes", _log_routes, surface="tool", owner="foundation")
     registry.register("file.history", _file_history, surface="tool", owner="foundation")
     registry.register("state.kv", _kv, surface="tool", owner="foundation")
     registry.register("plugin.log", _plugin_log, surface="tool", owner="foundation")

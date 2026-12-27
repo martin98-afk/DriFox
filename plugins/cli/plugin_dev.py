@@ -37,7 +37,9 @@ def add_commands(subparsers):
         child.add_argument("path", type=Path, help="插件源码目录")
         if action == "init":
             child.add_argument(
-                "--template", choices=("service", "process", "scoped", "tool", "native", "web", "web-list"), default="service"
+                "--template",
+                choices=("service", "process", "scoped", "tool", "native", "web", "web-list"),
+                default="service",
             )
             child.add_argument("--title", help="UI 标题")
             child.add_argument("--service", help="tool 模板调用的无参异步服务，如 service.echo-demo:ping")
@@ -74,8 +76,12 @@ def _tool_template(name, cid):
         raise ValueError("tool 模板需要指定其他插件的无参异步服务 --service service.<插件名>:<操作>")
     tool = name.replace("-", "_").replace(".", "_")
     manifest = {
-        "name": name, "api_version": 2, "version": "0.1.0", "type": "user",
-        "components": {"tools": True}, "capabilities": [cid],
+        "name": name,
+        "api_version": 2,
+        "version": "0.1.0",
+        "type": "user",
+        "components": {"tools": True},
+        "capabilities": [cid],
         "dependencies": {"plugins": {owner: "*"}},
     }
     source = f'''import asyncio
@@ -85,11 +91,14 @@ from drifox_zero.sdk import ToolResult, pool_for
 
 
 def register(registry):
-    pool = pool_for()
     service = "{cid}"
+    # 当前分发的独立服务由 ui 入口发布，跨入口仍使用工具所属插件的权限和生命周期。
+    pool = pool_for(surface="ui")
 
     def invoke(tool_ctx):
         # 工具在宿主的同步工具线程运行。每次通过当前能力池取句柄，不持有上代函数。
+        if pool is None or service not in pool:
+            return ToolResult(False, error="当前服务不可用或尚未授权")
         try:
             value = asyncio.run(pool[service]())
         except Exception as exc:
@@ -110,12 +119,7 @@ def register(registry):
     return manifest, {"tools/entry.py": source}, tool
 
 
-def _create(path, template="service", service=None):
-    from drifox_zero.plugin_deps import PLUGIN_NAME_RE
-
-    name = path.name
-    if not PLUGIN_NAME_RE.fullmatch(name) or ".." in name:
-        raise ValueError("请用字母或数字开头的插件名创建新目录")
+def _service_template(name, template):
     cid = f"service.{name}:ping"
     manifest = {
         "name": name,
@@ -137,9 +141,21 @@ def _create(path, template="service", service=None):
         if template == "scoped":
             process["sandbox"] = "scoped"
         manifest["service_process"] = process
+    return manifest, files, cid
+
+
+def _create(path, template="service", service=None):
+    from drifox_zero.plugin_deps import PLUGIN_NAME_RE
+
+    name = path.name
+    if not PLUGIN_NAME_RE.fullmatch(name) or ".." in name:
+        raise ValueError("请用字母或数字开头的插件名创建新目录")
     if template == "tool":
         manifest, files, tool = _tool_template(name, service)
-        cid = service
+        result = {"tool": tool, "service": service}
+    else:
+        manifest, files, cid = _service_template(name, template)
+        result = {"service": cid}
     path.mkdir(parents=True, exist_ok=False)
     # 仅在新目录中独占创建。清单最后落盘，避免监听器读到半成品。
     files[".drifox-plugin/plugin.json"] = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
@@ -148,10 +164,7 @@ def _create(path, template="service", service=None):
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.open("xb") as stream:
             stream.write(content.encode("utf-8"))
-    result = {"ok": True, "path": str(path), "service": cid}
-    if template == "tool":
-        result["tool"] = tool
-    return result
+    return {"ok": True, "path": str(path), **result}
 
 
 def _link(path: Path, *, remove: bool):
@@ -366,6 +379,7 @@ def _display(action, report):
             "source": "源码",
             "linked": "已链接",
             "service": "服务",
+            "tool": "工具",
             "bindings": "依赖",
             "dependencies": "已试载的前置插件",
             "process": "进程状态",

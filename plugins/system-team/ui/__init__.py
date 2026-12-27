@@ -28,9 +28,25 @@ def _open_team(context):
 def register_ui(registry):
     from pathlib import Path
 
+    from drifox_zero.sdk import caps_for
     from .mail_quote import register_team_mail
 
+    # 关闭入口不影响历史来信的渲染和定位。订阅随本代 UI 卸载自动解除。
     register_team_mail(registry)
+
+    def on_config_changed(payload):
+        if payload.get("plugin_name") == "system-team" and payload.get("key") == "enabled":
+            control = caps_for("plugin.control", plugin="system-team", surface="ui")
+            if control:
+                control()["reload"]("system-team")
+
+    events = caps_for("ui.events", plugin="system-team", surface="ui")
+    if events:
+        events()["subscribe"]("plugin.config.changed", on_config_changed)
+    read = caps_for("plugin.config.read", plugin="system-team", surface="ui")
+    if not read or read("enabled", False) is not True:
+        return
+
     icons = Path(__file__).resolve().parents[1]
     registry.register_input_button(
         plugin_name="system-team",

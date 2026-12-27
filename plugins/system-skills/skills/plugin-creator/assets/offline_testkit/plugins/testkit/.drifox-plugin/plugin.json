@@ -180,6 +180,16 @@
           "ui"
         ]
       },
+      "log.routes": {
+        "flags": [
+          "guard"
+        ],
+        "level": "low",
+        "summary": "读取宿主日志分流的子系统名，不含日志内容",
+        "surfaces": [
+          "tool"
+        ]
+      },
       "lsp.query": {
         "legacy": [
           "lsp"
@@ -312,11 +322,31 @@
           "ui"
         ]
       },
+      "platform.status": {
+        "flags": [
+          "guard"
+        ],
+        "level": "low",
+        "summary": "读取本插件注册的网关连接状态",
+        "surfaces": [
+          "ui"
+        ]
+      },
       "plugin.config.read": {
         "level": "low",
         "summary": "读本插件自己的配置项，省略键名返回全部生效值",
         "surfaces": [
           "tool",
+          "ui"
+        ]
+      },
+      "plugin.config.reset": {
+        "flags": [
+          "guard"
+        ],
+        "level": "medium",
+        "summary": "重置当前插件自己的配置",
+        "surfaces": [
           "ui"
         ]
       },
@@ -387,6 +417,16 @@
           "ui"
         ]
       },
+      "plugin.tools.manage": {
+        "flags": [
+          "guard"
+        ],
+        "level": "high",
+        "summary": "查询或切换当前插件自己的工具组件及指定工具",
+        "surfaces": [
+          "ui"
+        ]
+      },
       "plugin.trial": {
         "level": "high",
         "summary": "插件扩展专用的 UI 试制区和确认安装",
@@ -414,6 +454,16 @@
       "project.read": {
         "level": "low",
         "summary": "当前项目与项目清单/元数据（会话数、工作目录数、根目录，不含密钥）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "project.roots": {
+        "flags": [
+          "guard"
+        ],
+        "level": "medium",
+        "summary": "读取已打开窗口的项目根路径，优先当前窗口",
         "surfaces": [
           "ui"
         ]
@@ -946,6 +996,7 @@
         "level": "low",
         "summary": "显示浮动卡",
         "surfaces": [
+          "tool",
           "ui"
         ]
       },
@@ -1018,6 +1069,16 @@
           "ui"
         ]
       },
+      "ui.post": {
+        "flags": [
+          "guard"
+        ],
+        "level": "medium",
+        "summary": "将当前插件的回调投递到 Qt 主线程",
+        "surfaces": [
+          "ui"
+        ]
+      },
       "ui.session_preview": {
         "level": "low",
         "summary": "创建随页面销毁、可锚定到列表行的会话预览卡",
@@ -1045,12 +1106,32 @@
           "ui"
         ]
       },
+      "ui.tray.notify": {
+        "flags": [
+          "guard"
+        ],
+        "level": "medium",
+        "summary": "通过系统托盘发送通知",
+        "surfaces": [
+          "ui"
+        ]
+      },
       "ui.url.open": {
         "flags": [
           "guard"
         ],
         "level": "medium",
         "summary": "使用系统浏览器打开 HTTP 或 HTTPS 链接",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "ui.welcome.refresh": {
+        "flags": [
+          "guard"
+        ],
+        "level": "low",
+        "summary": "请求刷新本插件当前显示的欢迎页",
         "surfaces": [
           "ui"
         ]

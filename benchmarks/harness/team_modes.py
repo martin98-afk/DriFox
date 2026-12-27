@@ -224,27 +224,46 @@ def _usage(requests):
     }
 
 
-def _outcome(mode, case, evidence, result, events, requests):
+def _outcome(mode, case, evidence, result, events, requests, *, challenge=None):
     measured = [r for r in requests if not r["follow_up"]]
     failed = result["stop"] in {"desktop_error", "desktop_timeout"}
-    checks = evaluate(
-        case, result.get("answer", ""), evidence.get("output", ""), events, evidence.get("inputs_preserved", False)
-    )
-    mode_ok = not failed and _mode_ok(mode, events, result, case)
-    ui_ok = not failed and (
-        mode != "team"
-        or (
-            result.get("exit_ok") is True
-            and result.get("board_rows", 0) == len(result["tasks"])
-            and result.get("restored_agent") == "build"
-            and result.get("follow_up", True)
-            and result.get("former_member_open", True)
+    if challenge is None:
+        checks = evaluate(
+            case, result.get("answer", ""), evidence.get("output", ""), events, evidence.get("inputs_preserved", False)
+        )
+        mode_ok = not failed and _mode_ok(mode, events, result, case)
+    else:
+        checks = challenge.grade(evidence.get("output", ""))
+        mode_ok = not failed and challenge.dispatched(mode, events, result)
+    ui_ok = (
+        not failed
+        and not result.get("ui_error")
+        and (
+            mode != "team"
+            or (
+                result.get("exit_ok") is True
+                and result.get("board_rows", 0) == len(result["tasks"])
+                and result.get("restored_agent") == "build"
+                and result.get("follow_up", True)
+                and result.get("former_member_open", True)
+            )
         )
     )
     transport_ok = bool(measured) and all(
         r.get("status") == 200 and not r.get("error") and r.get("model") in {MODEL, "hy4-flash-free"} for r in measured
     )
-    ok = result["stop"] == "idle" and mode_ok and ui_ok and all(checks.values()) and transport_ok
+    format_ok = challenge is None or challenge.validate is None or challenge.validate(evidence.get("output", ""))
+    ok = (
+        result["stop"] == "idle"
+        and format_ok
+        and mode_ok
+        and ui_ok
+        and bool(checks)
+        and all(checks.values())
+        and transport_ok
+        and not result.get("approvals")
+        and evidence.get("inputs_preserved", False)
+    )
     return {
         "mode": mode,
         "case": case,
@@ -252,6 +271,7 @@ def _outcome(mode, case, evidence, result, events, requests):
         "mode_ok": mode_ok,
         "ui_ok": ui_ok,
         "transport_ok": transport_ok,
+        "format_ok": format_ok,
         "score": None if failed else sum(checks.values()),
         "checks": {} if failed else checks,
         "requests": len(measured),
@@ -263,8 +283,8 @@ def _outcome(mode, case, evidence, result, events, requests):
     }
 
 
-def run(mode, case, out, headers, *, timeout=180, cap=45, follow_up=False):
-    item = CASES[case]
+def run(mode, case, out, headers, *, timeout=180, cap=45, follow_up=False, challenge=None):
+    item = challenge if challenge is not None else CASES[case]
     events = []
     requests = []
     evidence = {}
@@ -281,6 +301,10 @@ def run(mode, case, out, headers, *, timeout=180, cap=45, follow_up=False):
             write(work / name, value)
         shutil.copy2(HERE / "mode_desktop.py", root / "tools/verify_zero_scenario.py")
         _install_guard(root)
+        if challenge is not None:
+            shutil.copy2(HERE / "mode_box.py", root / "tools")
+            (root / "attempts").mkdir()
+            _store(root / "public.json", challenge.public)
         _store(
             root / "case.json",
             dict(
@@ -291,6 +315,7 @@ def run(mode, case, out, headers, *, timeout=180, cap=45, follow_up=False):
                 follow_up=follow_up,
                 inputs=list(item.files),
                 artifact=item.artifact,
+                challenge=challenge is not None,
             ),
         )
         gate = secrets.token_urlsafe(24)
@@ -317,9 +342,15 @@ def run(mode, case, out, headers, *, timeout=180, cap=45, follow_up=False):
             finally:
                 server.shutdown()
                 thread.join(timeout=3)
+                if (root / "measured.json").is_file():
+                    shutil.copy2(root / "measured.json", out / "measured.json")
                 for path in (root / "events").glob("*.json"):
                     events.append(json.loads(path.read_bytes()))
                 events.sort(key=lambda e: e["time"])
+                if challenge is not None:
+                    evidence["attempts"] = [
+                        json.loads(p.read_bytes()) for p in sorted((root / "attempts").glob("*.json"))
+                    ]
                 artifact = work / item.artifact
                 evidence["output"] = artifact.read_text() if item.artifact and artifact.is_file() else ""
                 evidence["inputs_preserved"] = all(
@@ -336,8 +367,11 @@ def run(mode, case, out, headers, *, timeout=180, cap=45, follow_up=False):
             "elapsed": None,
             "stop": "desktop_timeout" if isinstance(exc, subprocess.TimeoutExpired) else "desktop_error",
         }
+        if (out / "measured.json").is_file():
+            result = json.loads((out / "measured.json").read_bytes())
+            result["ui_error"] = True
         print("desktop failed", type(exc).__name__, str(exc).splitlines()[0][:90] if str(exc) else "", flush=True)
-    row = _outcome(mode, case, evidence, result, events, requests)
+    row = _outcome(mode, case, evidence, result, events, requests, challenge=challenge)
     _store(out / "trace.json", {"requests": requests, "events": events})
     _store(out / "score.json", row)
     print(

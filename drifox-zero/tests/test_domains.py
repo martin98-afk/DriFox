@@ -92,6 +92,40 @@ class DomainTests(unittest.TestCase):
         self.assertFalse(root.registry._realms)
         self.assertEqual(len(root.registry._audited), 1)
 
+    def test_repeated_service_lookup_tracks_epochs_and_does_not_keep_implementation(self):
+        import gc
+        import weakref
+
+        root = self.root
+        provider = self.root.isolate("unrelated")
+
+        def action(*, number):
+            return number + 1
+
+        reference = weakref.ref(action)
+        withdraw = provider.provide("a", action)
+        del action
+        saved = root["root:a"]
+        self.assertEqual(root.get("a")(number=1), 2)
+        with root.registry._lock:
+            root._scope.restrict(frozenset())
+            root._scope.restrict(frozenset({"service.root:a"}))
+        with self.assertRaises(PermissionError):
+            saved(number=2)
+        current = root["a"]
+        self.assertEqual(current(number=2), 3)
+        withdraw()
+        gc.collect()
+        self.assertIsNone(reference())
+        self.assertIsNone(root.get("a"))
+        provider.provide("a", lambda: 5)
+        self.assertEqual(root["a"](), 5)
+        with self.assertRaises(PermissionError):
+            current(number=2)
+        root.dispose()
+        with self.assertRaises(PermissionError):
+            root["a"]()
+
     def test_short_service_view_refreshes_without_reviving_old_grants(self):
         root = self.root
         remove = root.provide("a", lambda: 1)

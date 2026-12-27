@@ -110,13 +110,13 @@ class PluginManager:
         if not name or service_owner(f"service.{name}:check") != name:
             raise ValueError(f"非法插件名 {name}")
         path = self.directory / name
-        manifest = path / ".drifox-plugin/plugin.json"
         snapshot = None
         if capture is not None:
             from .loaders._single_entry import SingleEntry
 
             snapshot = SingleEntry.capture(path)
         if snapshot is None:
+            manifest = path / ".drifox-plugin/plugin.json"
             if not path.is_dir() or not manifest.is_file() or not (path / "services/__init__.py").is_file():
                 return None
             if path.is_symlink() or not manifest.resolve().is_relative_to(path) or (path / "services").is_symlink():
@@ -205,13 +205,13 @@ class PluginManager:
         removed = active - enabled
         return reasons, order, stage, removed
 
-    def _sync(self, plugins, changed, *, accept_config=False):
+    def _sync(self, plugins, changed, *, accept_config=False, snapshots=None):
         reasons, order, stage, removed = self._plan(plugins, changed)
         reg = self.ctx.registry
         if accept_config and len(stage) == len(changed) == 1 and not removed and self._accept_config(stage[0]):
             stage = []
         if stage or removed:
-            _load_batch(reg, stage, standalone=True, remove=removed, owner=self.ctx)
+            _load_batch(reg, stage, standalone=True, remove=removed, owner=self.ctx, snapshots=snapshots)
         self._install(plugins, order, reasons)
 
     def _install(self, plugins, order, reasons):
@@ -238,10 +238,13 @@ class PluginManager:
         if isinstance(names, str):
             names = (names,)
         updates = {}
-        for name in dict.fromkeys(names):
+        unique = dict.fromkeys(names)
+        # 限定为单个目标，避免一批大目录的源码同时驻留。
+        snapshots = {} if len(unique) == 1 else None
+        for name in unique:
             if not isinstance(name, str):
                 raise TypeError("插件名必须为字符串")
-            info = self._read(name)
+            info = self._read(name, capture=snapshots)
             if info is None:
                 if name in self._plugins:
                     updates[name] = None
@@ -260,7 +263,7 @@ class PluginManager:
             active = self.ctx.registry._service_scopes
             stage = [updates[name] for name in sorted(updates, key=self._order.__getitem__) if name in active]
             if stage:
-                _load_batch(self.ctx.registry, stage, standalone=True, owner=self.ctx)
+                _load_batch(self.ctx.registry, stage, standalone=True, owner=self.ctx, snapshots=snapshots)
                 if self.ctx.closed:
                     raise RuntimeError("管理器已关闭")
             for name, info in updates.items():
@@ -272,7 +275,7 @@ class PluginManager:
                     plugins.pop(name, None)
                 else:
                     plugins[name] = info
-            self._sync(plugins, updates, accept_config=True)
+            self._sync(plugins, updates, accept_config=True, snapshots=snapshots)
         return tuple(updates)
 
     def _scan(self):
@@ -297,12 +300,31 @@ class PluginManager:
         return self._reload(name)
 
     def _reload(self, name: str):
+        snapshots = {}
+        info = self._read(name, capture=snapshots)
+        old = self._plugins.get(name)
+        # 强制刷新仍要重新执行入口。仅当已运行的插件清单和禁用状态完全一致时复用依赖顺序。
+        if (
+            info is not None
+            and old is not None
+            and name in self.ctx.registry._service_scopes
+            and not old.load_blocked
+            and not old.disabled_by_user
+            and not info.disabled_by_user
+            and info._manifest_digest == old._manifest_digest
+            and _same_config(info.manifest, old.manifest)
+        ):
+            _load_batch(self.ctx.registry, [info], standalone=True, owner=self.ctx, snapshots=snapshots)
+            if self.ctx.closed:
+                raise RuntimeError("管理器已关闭")
+            self._plugins[name] = info
+            return info
         plugins = self._plugins.copy()
-        if info := self._read(name):
+        if info is not None:
             plugins[name] = info
         else:
             plugins.pop(name, None)
-        self._sync(plugins, [name])
+        self._sync(plugins, [name], snapshots=snapshots)
         return info
 
     @_exclusive_update

@@ -171,3 +171,52 @@ def enable_disable(host: Any, ctx: Any = None):
         }
 
     return set_enabled
+
+
+def manage_tools(host: Any, ctx: Any):
+    """设置页只控制发布者自己的工具组件。查询不改变用户的停用选择。"""
+    owner = ctx.plugin
+
+    def manage(tool: str, *, enabled: bool | None = None) -> bool:
+        from ..dependencies import extensions_manager, host_service, tools_registry
+
+        if not owner or not isinstance(tool, str) or not tool.isidentifier():
+            return False
+
+        def registered() -> bool:
+            entry = tools_registry().get(tool)
+            return entry is not None and entry.source == f"plugin:{owner}"
+
+        if enabled is None:
+            return registered()
+        manager = extensions_manager()
+        if not isinstance(enabled, bool) or not manager.is_initialized() or not manager.is_enabled(owner):
+            return False
+        component = manager.is_component_enabled(owner, "tools")
+        item = tool not in manager.disabled_items(owner, "tools")
+        if component == enabled and (item or not enabled) and registered() == enabled:
+            return True
+
+        service = host_service()
+        try:
+            manager.set_component_enabled(owner, "tools", enabled)
+            if enabled and not item:
+                manager.set_item_enabled(owner, "tools", tool, True)
+            if (
+                manager.is_component_enabled(owner, "tools") != enabled
+                or manager.is_item_enabled(owner, "tools", tool) != enabled
+            ):
+                raise RuntimeError("工具组件设置未保存")
+            service.on_plugin_component_toggled(owner, "tools", enabled)
+            if registered() != enabled:
+                raise RuntimeError("工具注册状态不一致")
+            return True
+        except Exception:
+            # 启用失败恢复原选择。关闭失败时保持禁用意图，不能擅自重新启用工具。
+            if enabled:
+                manager.set_item_enabled(owner, "tools", tool, item)
+                manager.set_component_enabled(owner, "tools", component)
+                service.on_plugin_component_toggled(owner, "tools", component)
+            raise
+
+    return manage

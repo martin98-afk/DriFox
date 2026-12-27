@@ -1355,6 +1355,12 @@ def _review_permission(tool_ctx, request_id="", decision="", reason=""):
 
 
 def register(registry):
+    from drifox_zero.sdk import caps_for
+
+    read = caps_for("plugin.config.read", plugin="system-team", surface="tool")
+    if not read or read("enabled", False) is not True:
+        return
+
     registry.register(
         "team_review_permission",
         {

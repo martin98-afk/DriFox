@@ -9,6 +9,29 @@ class EventTests(unittest.IsolatedAsyncioTestCase):
         self.root = Context()
         self.addAsyncCleanup(self.root.adispose)
 
+    async def test_single_emitter_claims_once_before_reentry_and_unlocks_before_callback(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(1) as executor:
+
+            def nested(*, value):
+                return value, executor.submit(self.root.emit, "tick").result(timeout=2)
+
+            self.root.once("tick", nested)
+            self.assertEqual(self.root.emit("tick", value=7), [(7, [])])
+            self.assertEqual(self.root.emit("tick"), [])
+
+    async def test_emitter_skips_removed_sibling_and_defers_new_subscription(self):
+        def replace():
+            remove()
+            self.root.on("tick", lambda: "new")
+            return "first"
+
+        self.root.once("tick", replace)
+        remove = self.root.on("tick", lambda: self.fail("removed"))
+        self.assertEqual(self.root.emit("tick"), ["first", None])
+        self.assertEqual(self.root.emit("tick"), ["new"])
+
     async def test_parallel_waits_for_every_listener_and_aggregates_errors(self):
         seen = []
         gate = asyncio.Event()

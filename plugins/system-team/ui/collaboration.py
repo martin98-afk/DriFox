@@ -113,6 +113,8 @@ class TeamDialog(FormDialog):
         self.picker.setToolTip(template.get("description", ""))
 
     def _exit(self):
+        # 单选项和底部按钮跟随界面正文字号，比说明文字大一档。
+        self.setStyleSheet(f"QAbstractButton {{ {font_size_css(14)} }}")
         self._title("离开团队")
         state = self.state
         count = len(state["members"])

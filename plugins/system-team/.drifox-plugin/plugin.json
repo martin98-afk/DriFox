@@ -18,9 +18,25 @@
   "api_version": 2,
   "components": {
     "tools": true,
+    "hooks": true,
     "ui": true
   },
+  "config_schema": {
+    "title": "智能体团队",
+    "fields": [
+      {
+        "key": "enabled",
+        "label": "启用智能体团队",
+        "type": "bool",
+        "default": false,
+        "description": "开启后显示输入框的团队入口，并为智能体提供团队工具和组队指引。关闭不会删除已有团队和会话。"
+      }
+    ]
+  },
   "capabilities": [
+    "plugin.config.read",
+    "ui.events",
+    "plugin.control",
     "agent.read",
     "team.read",
     "service.fox-runtime:permissions",

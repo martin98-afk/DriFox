@@ -5,7 +5,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 from drifox_zero import PluginManager
 
@@ -29,6 +29,42 @@ class ChangedBatchTests(unittest.TestCase):
         entry.write_bytes(f'def apply(ctx): ctx.provide("read", lambda: {value})'.encode())
         return entry, manifest
 
+    def test_forced_reload_reexecutes_unchanged_source_and_replans_on_permission_change(self):
+        _, manifest = self.plugin("panel", 1)
+        ctx = self.manager.start()
+        old = ctx["panel:read"]
+        with patch.object(self.manager, "_plan", wraps=self.manager._plan) as plan:
+            self.manager.reload("panel")
+            plan.assert_not_called()
+            with self.assertRaises(PermissionError):
+                old()
+            active = ctx["panel:read"]
+            manifest.write_bytes(b'{"name":"panel","capabilities":[]}')
+            with self.assertRaises(PermissionError):
+                self.manager.reload("panel")
+            plan.assert_called_once()
+            self.assertEqual(active(), 1)
+
+    def test_single_file_reload_checks_manifest_and_entry_again_after_apply(self):
+        entry, manifest = self.plugin("panel", 1)
+        ctx = self.manager.start()
+        active = ctx["panel:read"]
+        for target in (manifest, entry):
+            for reload in (self.manager.reload, self.manager.reload_changed):
+                with self.subTest(target=target.name, reload=reload.__name__):
+                    self.plugin("panel", 1)
+                    entry.write_bytes(
+                        (
+                            "from pathlib import Path\ndef apply(ctx):\n"
+                            '    ctx.provide("read", lambda: 2)\n'
+                            f'    Path({str(target)!r}).write_bytes(b"changed")\n'
+                        ).encode()
+                    )
+                    with self.assertRaisesRegex(RuntimeError, "注册期间"):
+                        reload("panel")
+                    self.assertEqual(active(), 1)
+                    self.assertEqual(ctx["panel:read"](), 1)
+
     def test_selective_event_batch_is_atomic_and_ignores_duplicates(self):
         first, _ = self.plugin("first", 1)
         second, _ = self.plugin("second", 2)
@@ -39,7 +75,7 @@ class ChangedBatchTests(unittest.TestCase):
         unrelated.write_bytes(b"{")
         with patch.object(self.manager, "_read", wraps=self.manager._read) as read:
             self.assertEqual(self.manager.reload_changed(["first", "first"]), ())
-            read.assert_called_once_with("first")
+            read.assert_called_once_with("first", capture=ANY)
         first.write_bytes(first.read_bytes().replace(b"1", b"4"))
         os.utime(first, ns=(original.st_atime_ns, original.st_mtime_ns))
         second.write_bytes(b"def apply(ctx): raise RuntimeError('broken')")

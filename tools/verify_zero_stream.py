@@ -21,6 +21,10 @@ def loopback(
     context=False, chunks_count=_CHUNKS
 ):
     """在临时数据目录安装一个普通下游平台。仅监听本机随机端口。"""
+    if team or team_mail:
+        config = root / "data/plugin_data/system-team/config.json"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        write(config, json.dumps({"enabled": True}))
     requests = []
     delegate = None
     if context:

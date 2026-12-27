@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 from collections import OrderedDict
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from threading import RLock, local
@@ -37,13 +38,14 @@ class _TrialState(local):
 
 
 class _Entry:
-    __slots__ = ("provider", "owner", "experimental", "publication")
+    __slots__ = ("provider", "owner", "experimental", "publication", "resolve_service")
 
     def __init__(self, provider: CapabilityProvider, owner: str, experimental: bool):
         self.provider = provider
         self.owner = owner
         self.experimental = experimental
         self.publication: ReferenceType | None = None
+        self.resolve_service: Callable | None = None
 
 
 class _ProviderBatch:

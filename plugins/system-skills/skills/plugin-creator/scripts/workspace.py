@@ -8,6 +8,7 @@ import tempfile
 from pathlib import Path
 
 PACKAGE = Path(__file__).resolve().parents[1]
+_FULL_WINDOW = {"desktop": "desktop-layout.md", "frontend": "independent-frontend.md"}
 # 文件与注册入口在随包组件文档中定义。与宿主支持的组件集合做双向回归。
 _REGISTER = {
     "tools",
@@ -63,7 +64,7 @@ def _create(dest: Path, keys: list[str], title: str, position: str, ui: str) -> 
         raise ValueError("标题需要 1 到 80 个可见字符")
     with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
         root = Path(tmp) / dest.name
-        if "ui" in keys:
+        if "ui" in keys and ui not in _FULL_WINDOW:
             helpers = runpy.run_path(str(PACKAGE.parent / "ui-plugin-creator/scripts/scaffold_ui.py"))
             if position not in helpers["POSITIONS"] or ui not in helpers["UI_MODES"]:
                 raise ValueError("无效的 UI 入口")
@@ -151,12 +152,17 @@ def workspace(
     drafts = base / "plugin-drafts"
     if drafts.resolve() != drafts:
         raise ValueError("草稿根目录不能是链接")
+    if ui in _FULL_WINDOW and components is None and action in {"guide", "create"}:
+        components = ["ui"]
     if action == "guide":
         if not components:
             return "可制作的组件和入口\n" + "\n".join(f"{key}  {value}" for key, value in sorted(_PATHS.items()))
         keys = _components(components)
         if len(keys) != 1:
             raise ValueError("每次查询一种组件")
+        if keys[0] == "ui" and ui in _FULL_WINDOW:
+            guide = PACKAGE.parent / "ui-plugin-creator/references" / _FULL_WINDOW[ui]
+            return guide.read_text(encoding="utf-8")
         if keys[0] == "ui" and ui == "web-list":
             guide = PACKAGE.parent / "ui-plugin-creator/references/webview-performance.md"
             return guide.read_text(encoding="utf-8")
@@ -187,8 +193,12 @@ def workspace(
         raise ValueError("草稿目录不能是链接")
     if action == "create":
         keys = _components(components)
+        if ui in _FULL_WINDOW and "ui" not in keys:
+            raise ValueError("整窗接管需要 ui 组件")
         drafts.mkdir(mode=0o700, parents=True, exist_ok=True)
         _create(dest, keys, title or name, position, ui)
+        if ui in _FULL_WINDOW:
+            return f"已创建 {dest}。按照 ui={ui} 的 guide 声明所需能力并实现 ui/__init__.py，再用 check 检查。"
         return f"已创建 {dest}，请实现以下入口后用 check 检查。\n" + "\n".join(_PATHS[k] for k in keys)
     if action == "check":
         try:

@@ -172,7 +172,7 @@ class _DeferredCall:
         return _factory_result(result, check) if factory else result
 
 
-def _guard_call(fn, check: Callable[[], None], *, factory: bool = False, published: bool = False):
+def _guard_call(fn, check: Callable[[], None], *, factory: bool = False, published: bool = False, resolve=None):
     """同步命令、异步命令及返回协程的同步包装器共用同一代授权。"""
     if published:
         asynchronous = bool(fn.__code__.co_flags & inspect.CO_COROUTINE)
@@ -189,7 +189,10 @@ def _guard_call(fn, check: Callable[[], None], *, factory: bool = False, publish
 
     def invoke(*args, **kwargs):
         check()
-        result = fn(*args, **kwargs)
+        # 同步服务直接解析本代操作，省去第二层可变参数转发。解析器只弱引用发布者，
+        # 每次仍在锁内检查代际、授权、依赖和回合版本，释放锁后再执行用户代码。
+        action = resolve() if resolve is not None else fn
+        result = action(*args, **kwargs) if kwargs else action(*args)
         if isinstance(result, CoroutineType) and inspect.getcoroutinestate(result) == inspect.CORO_CREATED:
             # 只接管尚未执行的原生协程。外部 Task/Future 的调度和取消仍由原调用方管理。
             return _DeferredCall(result).run(check, factory, published)
@@ -290,7 +293,9 @@ class CapabilityPool(Mapping):
             if publication is not None and self._registry is not None:
                 # 插件服务统一返回引擎生成的同步或异步转发函数，无需为每个消费方重新反射和复制元数据。
                 assert check is not None
-                value = _guard_call(value, check, published=True)
+                # runtime 额外包有会话版本路由，保留其完整调用路径。
+                resolve = getattr(binding, "resolve_service", None) if self._surface != "runtime" else None
+                value = _guard_call(value, check, published=True, resolve=resolve)
             elif _function(value):
                 check = check or self._access_check(legacy, cap_id, binding)
                 value = _guard_call(value, check, factory=cap_id in _GUARDED_FACTORIES)
@@ -313,7 +318,7 @@ class CapabilityPool(Mapping):
         plugin, surface = self._plugin, self._surface
         generation = self._surface_version
 
-        def check(*, deferred=False):
+        def check(deferred=False):
             nonlocal generation
             if scope.closed:
                 raise CapabilityDenied(plugin, cap_id, set(), reason="disposed")

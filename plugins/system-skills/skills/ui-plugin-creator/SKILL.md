@@ -1,6 +1,6 @@
 ---
 name: ui-plugin-creator
-description: "DriFox UI 插件技能。何时使用：用户要在插件内做「看得见」的界面——原生控件迁移、设置表单、菜单、创建/修改/美化/调试浮动卡片（悬浮卡）、回复底部折叠面板、内容块渲染器、消息元素工厂、欢迎页插件 tab、输入区按钮、侧栏入口、右键菜单、设置卡、工作台页签。触发语：「加个悬浮卡/浮动卡」「消息里渲染 xxx」「欢迎页加个入口」「输入框加个按钮」「WebView 混合插件首开或滚动卡顿」「卡片显示不出来/不刷新」「美化这个插件的界面」。新建完整 UI 插件时骨架+manifest 交给 plugin-creator，本技能只管 UI 载体部分。不适用：非 UI 组件与插件发布 → plugin-creator；改 app/ 主程序 widget → drifox-dev。"
+description: "DriFox UI 插件技能。何时使用：用户要在插件内做「看得见」的界面——替换整个 UI、全窗接管、原生控件迁移、设置表单、菜单、创建/修改/美化/调试浮动卡片（悬浮卡）、回复底部折叠面板、内容块渲染器、消息元素工厂、欢迎页插件 tab、输入区按钮、侧栏入口、右键菜单、设置卡、工作台页签。触发语：「加个悬浮卡/浮动卡」「消息里渲染 xxx」「欢迎页加个入口」「输入框加个按钮」「WebView 混合插件首开或滚动卡顿」「卡片显示不出来/不刷新」「美化这个插件的界面」。新建完整 UI 插件时骨架+manifest 交给 plugin-creator，本技能只管 UI 载体部分。不适用：非 UI 组件与插件发布 → plugin-creator；改 app/ 主程序 widget → drifox-dev。"
 license: GPL-3.0-or-later
 metadata:
   short-description: "开发 DriFox 插件界面、卡片、菜单和工作台。"
@@ -26,6 +26,10 @@ allowed-tools: plugin_workspace, tool_search, tool_execute, Read, Write, Edit, q
 ## 从「插件扩展」进入制作
 
 带灵感位任务目录时直接使用 `ui-plugin-studio`。它只需要任务内的 API.md 和文件工具。跳过以下开发流程、技能自检和宿主开发指引，禁止搜索主程序实现或其他插件。已有副本只改 work，验证看 result.json，安装留给用户。交互与回执示例见 `references/create-and-preview.md`。
+
+独立对话前端、自建输入框和消息气泡、通过能力池替换聊天界面时，用 `plugin_workspace` 的 `{"action":"guide","ui":"frontend"}` 查询协议，再用 `ui="frontend"` 创建空白草稿。仅通过会话能力访问后端。
+
+整窗换肤、替换整个 UI、全窗接管或保留原输入框重做桌面时，通过 `plugin_workspace` 查询 `{"action":"guide","components":["ui"],"ui":"desktop"}`。同样用 `ui="desktop"` 创建独立用户插件草稿，声明布局服务并自己实现原生 Qt 视图。
 
 没有灵感位引用时也按安装版制作。使用 plugin_workspace 的 guide 查询 ui，list 续作，create 在独立草稿目录生成 UI 入口，check 做静态检查。示例 `{"action":"create","name":"my-notes","title":"随手记","components":["ui"],"ui":"native","position":"right"}`。仅访问指定草稿与随包公开说明，禁止查当前项目、主程序源码、其他插件和安装路径，不执行开发者命令。无需用户配置 Python 或下载仓库。
 

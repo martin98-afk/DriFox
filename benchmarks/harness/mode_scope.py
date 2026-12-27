@@ -44,8 +44,12 @@ def hook(event, context):
         if name in {"write", "read"}:
             spec = json.loads((root / "case.json").read_bytes())
             allowed = {spec["artifact"]}
+            if spec.get("challenge") and spec["artifact"] == "solution.json":
+                allowed.add("scratch.js")
             if name == "read":
                 allowed.update(spec["inputs"])
+                if spec.get("challenge"):
+                    allowed.add("checks.json")
             ok = bool(filename) and filename in allowed and (wd / raw).resolve() == (wd / filename).absolute()
         if name == "create_thread":
             ok = args.get("environment", "local") == "local"
@@ -70,7 +74,41 @@ def hook(event, context):
         if isinstance(result, dict):
             record["child"] = result.get("thread_id") or result.get("task_id") or args.get("thread_id") or ""
             record["agent"] = args.get("agent", "")
+    if name == "write" and record["ok"] and (root / "public.json").exists():
+        _public_checks(root, wd, filename)
     dest = root / "events" / uuid4().hex
     write(dest, json.dumps(record))
     dest.rename(dest.with_suffix(".json"))
     return ""
+
+
+def _public_checks(root, wd, filename):
+    # 题面暴露的样例随项目复制。隐藏输入、参考实现和判分器不进入应用。
+    from importlib import import_module
+
+    execute = import_module("tools.mode_box").execute
+
+    config = json.loads((root / "public.json").read_bytes())
+    if filename != config["artifact"] and not (filename == "scratch.js" and config["language"] == "json"):
+        return
+    saved = time.monotonic()
+    code = (wd / filename).read_text(encoding="utf-8")
+    lang = config["language"]
+    if filename == "scratch.js":
+        result = execute("js", code, [config["examples"][0]["input"]])[0]
+    elif lang == "json":
+        try:
+            item = json.loads(code)
+            result = {"fields": sorted(item) if isinstance(item, dict) else [], "valid_json": True}
+        except ValueError:
+            result = {"valid_json": False}
+    else:
+        examples = config["examples"]
+        outputs = execute(lang, code, [e["input"] for e in examples])
+        result = [{"expected": e["expected"], **obs} for e, obs in zip(examples, outputs, strict=True)]
+    attempt = {"file": filename, "output": code, "public": result, "time": saved}
+    write(root / "attempts" / f"{time.monotonic_ns()}.json", json.dumps(attempt, ensure_ascii=True))
+    dest = root / "attempts" / uuid4().hex
+    report = json.dumps(result, ensure_ascii=True)
+    write(dest, report if len(report) <= 16000 else '{"error":"output exceeds 16000 bytes"}')
+    dest.replace(wd / "checks.json")

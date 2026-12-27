@@ -1,0 +1,101 @@
+# 在用户插件里改造 Qt 界面
+
+原生 UI 插件可以把自己的 `QWidget` 直接装进当前窗口，也可以临时重排已有控件。布局由内置插件 `desktop-studio` 管理，用户插件通过 `drifox_zero.sdk` 使用它。修改插件时无需编辑 `qt_frontend` 或为每种新控件在宿主增加一个槽位。
+
+## 直接让模型做整窗插件
+
+在普通对话中说明希望替换整个窗口、保留哪些原生控件、如何进入和退出。比如「给我做一个独立的原生 Qt 用户插件，把整个窗口改成深海驾驶舱。下潜、上浮要改变深度。保留原输入区，提供退出按钮。只创建草稿。」
+
+随包工具 `plugin_workspace` 的 `guide` 和 `create` 都支持 `ui="desktop"`，省略 `components` 时自动选中 `ui`。制作工具在数据目录的 `plugin-drafts` 下创建清单和空 UI 目录。模型在草稿里实现原生界面和挂载逻辑。检查清单、导入和入口用 `check`。通过静态检查后仍需实际加载验证绘制、按钮、窗口缩放、原输入框和退出。制作工具不会自动运行或安装生成的代码。
+
+### 自己设计整套聊天前端
+
+要自己设计输入框、消息气泡和会话列表时，可以直接说「做一个独立原生对话前端，自己创建所有控件，通过能力池收发真实消息，保留每个会话的草稿」。制作工具的 `guide` 和 `create` 使用 `ui="frontend"`。从空白 UI 目录起步，清单初始权限为空。参见[随包的独立前端指南](../../plugins/system-skills/skills/ui-plugin-creator/references/independent-frontend.md)。
+
+只用 `service.desktop-studio:layout` 挂载原生根视图。插件在其中创建全部新控件，原窗口和输入区保持原位。通过 `session.command` 新建、恢复、发送和停止，`session.state` 读取历史及当前快照，`session.events` 订阅变化。默认仅列出该插件的会话。已有普通聊天记录需要另行授权，详见[前端协议](frontend.md)。
+
+验证时在原窗口留一段未发送的草稿。用插件新建两个会话，分别发送不同内容，切回第一个追问，检查消息、流式正文、草稿和列表归属。退出视图要释放订阅和定时器。再次进入验证历史，确认原窗口的会话与草稿都未改变。关闭视图和卸载插件有不同的生命周期，卸载会释放该插件的后端运行环境。
+
+## 创建一个会响应点击的悬浮按钮
+
+在数据目录的 `plugins/my-deck/` 建立以下两个文件。源码版默认用项目下的 `.drifox/plugins/`，macOS 应用默认用 `~/Library/Application Support/Drifox/.drifox/plugins/`，其他打包版默认用 `~/.drifox/plugins/`。指定了 `DRIFOX_DATA_DIR` 时用它下面的 `plugins/`。
+
+**`.drifox-plugin/plugin.json`**
+
+```json
+{
+  "name": "my-deck",
+  "type": "user",
+  "version": "1.0.0",
+  "api_version": 2,
+  "components": {"ui": true},
+  "capabilities": ["service.desktop-studio:layout"]
+}
+```
+
+**`ui/__init__.py`**
+
+```python
+from PyQt5.QtWidgets import QPushButton
+from drifox_zero.sdk import pool_for
+
+LAYOUT = "service.desktop-studio:layout"
+
+
+def build(parent, options):
+    button = QPushButton("点我", parent)
+    button.setStyleSheet("QPushButton { background: #136E73; color: white; border-radius: 12px; padding: 8px 18px; }")
+    button.setMinimumWidth(96)
+    button.clicked.connect(lambda: button.setText("收到！"))
+    return button
+
+
+def mount(ready):
+    return ready[LAYOUT]("mount", [
+        dict(op="add", id="hello", kind="demo", target="chat", place="float", x=28, y=54),
+    ], widgets={"demo": build})
+
+
+def register_ui(registry):
+    pool_for(surface="ui").inject(LAYOUT, mount)
+```
+
+启用支持该服务的界面工坊。这个例子随插件加载出现。移除或停用插件时，能力池会调用 `mount` 返回的清理函数。服务尚未上线时 `inject` 会等待。需要按命令切换时，在 `register_ui` 取得池，用 `registry.register_ui_command` 注册处理函数。在处理函数内调用 `stop = pool.inject(LAYOUT, mount)`，退出时调用 `stop()`。这样安装时不会改变界面。
+
+## 把窗口改成自己的工作台
+
+把上例中的 `mount` 换成以下函数，把 `build` 换成自己的画布工厂。上方可以是原生绘图、动画、可拖动面板或复杂子布局，下方仍是原有的输入组件。控件与宿主在同一 Qt 树中，直接接收鼠标、键盘和绘制事件。
+
+```python
+def mount(ready):
+    layout = ready[LAYOUT]
+    steps = [
+        dict(op="add", id="deck", kind="column", target="desktop", place="cover",
+             style={"background": "#EDF3FA"}),
+        dict(op="add", id="canvas", kind="demo", target="deck", stretch=1),
+    ]
+    nodes = layout("targets", "bottomContainer")["nodes"]
+    if any(n["id"] == "#bottomContainer" and n["movable"] for n in nodes):
+        steps.append(dict(op="move", id="#bottomContainer", target="deck"))
+    return layout("mount", steps, widgets={"demo": build})
+```
+
+为全窗布局提供一个退出按钮。紧急退出键为 **Ctrl+Alt+0**。每个窗口同一时间只有一份方案能持有覆盖层的恢复快捷键。普通插件布局独立于工坊中通过 AI 编辑、保存和撤销的内容。
+
+| 需要做什么 | 接口与约束 |
+| --- | --- |
+| 查找位置 | 让 AI 使用 `qt_design` 的 `inspect`，或在插件里调用 `layout("targets", query, offset)`。每次最多 60 个节点，返回 ID、类型、父级、位置、可见性和布局信息，省略会话正文。优先使用 `desktop`、`chat`、`#对象名`，序号可能随布局改变。 |
+| 增加控件 | `add` 可使用 `row`、`column`、`label`、`button`，也可在本次 `widgets` 字典中绑定自定义工厂。传入 `(parent, options)`，返回一个新建的直属非窗口 QWidget。工厂名须为合法标识符并避开内置名称。 |
+| 决定位置 | `inside` 放入横排或竖排布局，支持 `index` 和 `stretch`。`before`、`after` 以已有子控件为锚点。`float` 以父控件坐标定位。`cover` 随目标缩放，支持 `top` 留白。分隔器和页栈请选其内部内容区。 |
+| 移动已有控件 | `move` 需可恢复原盒布局。可移动独立按钮、标签、自己创建的控件。宿主显式标记可迁移的输入组件只能放入自己新建的容器。不可移动根窗口、会话根或形成循环。 |
+| 改样式 | `style` 可设颜色、背景、字体大小、圆角、内边距、宽高、隐藏、布局间距和方向。根窗口保留恢复入口。 |
+| 给工坊提供可选组件 | 在 UI 入口调用 `registry.register_ui_module("studio.my_deck", lambda: build, plugin_name="my-deck")`，AI 可用 `qt_design` 添加。需要随插件自动装卸的布局优先用上例的 `inject`。 |
+
+## 生命周期与边界
+
+- 仅在 Qt 主线程使用布局服务。双方必须声明准确的服务 ID。受管插件新增权限需重新确认。进程内 Python 代码能接触原生控件，只安装可信插件。能力声明不能替代代码隔离。完整 `ui_process` 子进程无法传递活的 QWidget，可把运算留在工作进程，在宿主 UI 入口构建和绘制控件。
+- 一次 `mount` 提交 1 到 128 步。某一步失败会撤销该批已登记的布局变更。另一个布局已占用同一控件或整窗覆盖层时会拒绝冲突。宿主无法撤销插件自己发出的网络请求、写盘等外部副作用。
+- 切换会话或重建前端时，工坊先归还原控件，再用新树重新执行方案。工厂可能重复调用，不要缓存已销毁的 Qt 指针。定时器设控件为父对象，必要时在控件的 `retire_live()` 中停止动画、释放资源。要跨重建保留自定义状态，请把它留在插件模型中。旧版窗口未声明输入区可移动时，示例仅覆盖界面。
+- AI 可用 `qt_design` 的 `inspect` 查询当前会话布局，带返回的 `revision` 调用 `apply`、`undo`、`redo`、`clear`。只有显式 `save` 才持久化当前方案。工具接收结构化操作，无法执行任意 Python 工厂。
+
+可运行 `pytest -m ui tests/ui/test_zero_live_studio.py` 在隔离副本验证安装、重建、错误版本和卸载。参见[能力池服务](capabilities.md#plugin-services)与[前端源码热更新](drifox-zero.md#在原窗口里改-qt)。

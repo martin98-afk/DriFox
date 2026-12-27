@@ -145,6 +145,7 @@ class Context:
     _absent: tuple[str, ...] = ()
     _bound = None
     _isolated = None
+    _last_service: tuple[str, _ServiceView] | None = None
     _execution = None
     _async_forks: set[Any] | None = None
     _async_parent: Context | None = None
@@ -300,7 +301,7 @@ class Context:
                 "async_forks": [fork.snapshot() for fork in self._async_forks or () if fork.parent is self],
             }
 
-    def _view(self, ids: Iterable[str]) -> CapabilityPool:
+    def _view(self, ids: Iterable[str], *, lookup: bool = False) -> CapabilityPool:
         if self._pool is not None:
             return self._pool
         with self.registry._lock:
@@ -311,6 +312,23 @@ class Context:
                 and not self.registry.UNGATED
                 and all(cid.startswith("service.") for cid in ids)
             ):
+                # 单项查找只保留最近的服务视图，不缓存原始实现。清单入口走上面的受限池。
+                if lookup and len(ids) == 1 and self.surface != "runtime":
+                    cid = ids[0]
+                    recent = self._last_service
+                    if recent is not None and recent[0] == cid:
+                        cached = recent[1]
+                        if (
+                            cached._grant is self._scope.grant
+                            and cached._surface_version == self.registry._surface_versions.get(self.surface, 0)
+                        ):
+                            self.registry._ensure_open()
+                            return cached
+                    pool = _ServiceView.from_services(self.registry, self._scope, ids)
+                    entry = pool._providers.get(cid)
+                    if entry is not None and entry.publication is not None:
+                        self._last_service = (cid, pool)
+                    return pool
                 return _ServiceView.from_services(self.registry, self._scope, ids)
             return self.registry._build_pool_locked(self.surface, None, self.name, ids, False, self._scope)
 
@@ -320,7 +338,7 @@ class Context:
             return self._bound[cid]
         if cid in self._absent:
             return default
-        pool = self._view((cid,))
+        pool = self._view((cid,), lookup=True)
         return pool[cid] if cid in pool else default
 
     def __getitem__(self, key: str):
@@ -329,7 +347,7 @@ class Context:
             return self._bound[cid]
         if cid in self._absent:
             raise CapabilityDenied(self.name, cid, set(), reason="unavailable")
-        return self._view((cid,))[cid]
+        return self._view((cid,), lookup=True)[cid]
 
     def provide(self, key: str, action: Callable):
         cid = self._id(key)
@@ -416,7 +434,7 @@ class Context:
                 # 注入已经完成服务取值及授权。只增加本次消费方的存活检查，避免重复建池。
                 scope = child._scope
 
-                def check(*, deferred=False):
+                def check(deferred=False):
                     if scope.closed:
                         raise CapabilityDenied(scope.plugin, "", set(), reason="disposed")
 
@@ -497,13 +515,18 @@ class Context:
                     if not handlers:
                         listeners.pop(event, None)
 
-        def take():
-            with self.registry._lock:
-                if self.closed or token not in listeners.get(event, {}):
-                    return None
-                if once:
-                    remove()
+        def claim():
+            if self._scope.closed or removed or token not in listeners.get(event, ()):
+                return None
+            if once:
+                remove()
             return callback
+
+        def take(*, locked=False):
+            if locked:
+                return claim()
+            with self.registry._lock:
+                return claim()
 
         with self.registry._lock:
             removed = False
@@ -526,7 +549,25 @@ class Context:
             return tuple(self.registry._listeners.get(event, {}).values())
 
     def emit(self, event: str, *args, **kwargs) -> list:
-        return [fn(*args, **kwargs) if (fn := take()) is not None else None for take in self._listeners(event)]
+        # 只有一个订阅时，快照和认领只需一次加锁。回调仍在锁外运行，允许重入和卸载。
+        if self._scope.closed:
+            raise RuntimeError("所属插件已卸载")
+        fn = None
+        with self.registry._lock:
+            handlers = self.registry._listeners.get(event)
+            if not handlers:
+                return []
+            if len(handlers) == 1:
+                fn = next(iter(handlers.values()))(locked=True)
+                pending = None
+            else:
+                pending = tuple(handlers.values())
+        if pending is None:
+            if fn is None:
+                return [None]
+            return [fn(*args, **kwargs) if kwargs else fn(*args)]
+        # 前一个回调可以移除后一个，因此不能提前认领整批。
+        return [fn(*args, **kwargs) if (fn := take()) is not None else None for take in pending]
 
     async def emit_async(self, event: str, *args, **kwargs) -> list:
         """并发执行全部监听器。收齐所有结果后按登记顺序返回，失败时统一报告。"""

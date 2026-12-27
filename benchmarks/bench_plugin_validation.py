@@ -42,15 +42,24 @@ def main():
         app = temp / "hana" / name
         cli = [python, ROOT / "cli.py", "plugin"]
         run(*cli, "init", service, "--template", "process")
-        run(python, hana / "skills2set/hana-app-creator/scripts/create_hana_app.py", "Probe Process",
-            "--path", app.parent, "--icon", ROOT / "plugins/plugin-marketplace/icon.svg", "--kind", "tool")
+        run(
+            python,
+            hana / "skills2set/hana-app-creator/scripts/create_hana_app.py",
+            "Probe Process",
+            "--path",
+            app.parent,
+            "--icon",
+            ROOT / "plugins/plugin-marketplace/icon.svg",
+            "--kind",
+            "tool",
+        )
         commands = {
             "DriFox": [*cli, "test", service, "--strict", "--json"],
             "Hana": [node, hana / "scripts/validate-app.mjs", "--dir", app, "--smoke", "--json"],
         }
         samples = {key: [] for key in commands}
         for i in range(7):
-            for key in (commands if i % 2 == 0 else reversed(commands)):
+            for key in commands if i % 2 == 0 else reversed(commands):
                 started = time.perf_counter()
                 output = run(*commands[key])
                 elapsed = (time.perf_counter() - started) * 1000

@@ -3,7 +3,7 @@
   "display_name": {
     "zh": "界面工坊"
   },
-  "description": "在当前窗口拾取、组合、移动原生 Qt 控件和互动浮层，预览、撤销与保存个性布局。",
+  "description": "供 AI 和用户插件查询、组合、移动原生 Qt 控件和互动浮层，支持预览、撤销与恢复布局。",
   "version": "1.0.0",
   "author": {
     "name": "DriFox Team"
@@ -21,7 +21,8 @@
     "window.current",
     "plugin.config.read",
     "plugin.config.write",
-    "service.desktop-studio:edit"
+    "service.desktop-studio:edit",
+    "service.desktop-studio:layout"
   ],
   "config_keys": [
     "layout_v1"

@@ -1,4 +1,4 @@
-"""旧 platform.* 能力的兼容别名。平台行为由服务发布者实现。"""
+"""平台状态由 IM 服务按调用方筛选。保留对已安装第三方扩展的旧别名。"""
 
 from ..gateway.base import SendResult
 
@@ -34,7 +34,26 @@ def _forward(name, unavailable):
     return provider
 
 
+def _platform_status(host, ctx):
+    """只投影当前网关的连接布尔值，禁止枚举其他账号、会话或错误详情。"""
+    owner = ctx.plugin
+
+    def status():
+        if not owner:
+            return None
+        try:
+            state = im_action("control")("plugin_status", plugin_name=owner)
+        except (RuntimeError, PermissionError):
+            return None
+        if not state or not state.get("ok"):
+            return None
+        return {"running": bool(state["running"]), "connected": bool(state["connected"])}
+
+    return status
+
+
 def register_ui(registry):
+    registry.register("platform.status", _platform_status, surface="ui", owner="integrations")
     register = registry.register
     send = _forward("send", lambda e: SendResult(success=False, error=e))
     control = _forward("control", lambda e: {"ok": False, "error": e})

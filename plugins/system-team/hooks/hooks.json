@@ -1,0 +1,32 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "#team_member",
+        "hooks": [
+          {
+            "type": "python",
+            "function": ".orchestration:hook",
+            "add_output_to_context": true,
+            "statusMessage": "团队协作启动指引:",
+            "id": "team_member_session_start"
+          }
+        ]
+      }
+    ],
+    "BuildSystemPrompt": [
+      {
+        "matcher": "primary",
+        "hooks": [
+          {
+            "type": "python",
+            "function": ".orchestration:hook",
+            "add_output_to_context": true,
+            "statusMessage": "团队组建:",
+            "id": "builtin_team_orchestration"
+          }
+        ]
+      }
+    ]
+  }
+}

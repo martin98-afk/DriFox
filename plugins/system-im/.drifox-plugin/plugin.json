@@ -8,7 +8,7 @@
         "zh": "即时通讯网关"
     },
     "description": "IM 网关 — 把 DriFox 接入微信/企微/钉钉/飞书/Telegram 等即时通讯平台：消息接收、会话映射、媒体上传、交互提问与主动投递。平台插件通过能力池注入 service.system-im:register_platform 注册适配器，本插件不含任何具体平台实现",
-    "version": "0.1.0",
+    "version": "0.1.1",
     "author": {
         "name": "DriFox Contributors"
     },
@@ -30,6 +30,7 @@
         "service.system-im:control",
         "service.system-im:legacy_controls",
         "service.system-im:group_history",
+        "service.system-im:capture_group",
         "plugin.config.read",
         "plugin.config.write",
         "ui.events",
