@@ -34,6 +34,7 @@
     "service.tool_runtime:registry"
   ],
   "system_services": {
+    "live_service_descriptors": ["dispatch.Event"],
     "sdk": {
       "DEFAULT_DARK_THEME": "configuration.DEFAULT_DARK_THEME",
       "DEFAULT_LIGHT_THEME": "configuration.DEFAULT_LIGHT_THEME",

@@ -336,13 +336,17 @@ def refresh(changes, undo):
         return
     if QThread.currentThread() is not app.thread():
         raise RuntimeError("界面更新必须在 Qt 主线程执行")
+    from drifox_zero.live_instances import check_fields, count
     from .widgets.live_component import instance_plan, migrate, seed_fields, validate_widget
 
     suspend_customization(undo)
     affected = defaultdict(list)
     global_style = False
     for item in changes:
-        if isinstance(item.owner, type):
+        previous = getattr(item, "previous_type", None)
+        if isinstance(previous, type) and issubclass(previous, QWidget):
+            affected[previous].append(item)
+        elif isinstance(item.owner, type):
             affected[item.owner].append(item)
         elif item.owner is item.module:
             affected[item.module.__name__].append(item)
@@ -368,17 +372,17 @@ def refresh(changes, undo):
         relevant = [item for base in cls.__mro__ for item in affected.get(base, ())]
         if not relevant and not (global_style and cls.__module__.startswith(f"{__package__}.")):
             continue
-        defaults, changed = instance_plan(relevant)
+        defaults, changed, required = instance_plan(relevant)
         if defaults:
             for widget in instances:
                 seed_fields(widget, defaults, undo)
-        plans.append((cls, instances, relevant, changed))
+        plans.append((cls, instances, relevant, changed, required))
     if not widget_only:
         for instances in by_type.values():
             for widget in instances:
                 if not sip.isdeleted(widget):
                     _refresh_modules(widget, affected, undo)
-    for cls, instances, relevant, changed in plans:
+    for cls, instances, relevant, changed, required in plans:
         styles = tuple(
             binding for base in cls.__mro__ if base in affected for binding in vars(base).get("live_ui_styles", ())
         )
@@ -429,6 +433,8 @@ def refresh(changes, undo):
                 _apply(widget, *delta, undo)
             _refresh_styles(widget, styles, undo)
             if relevant:
+                check_fields(widget, required)
                 validate_widget(widget)
+                count(undo, "instances_checked")
             widget.updateGeometry()
             widget.update()

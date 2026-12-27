@@ -207,6 +207,23 @@ def test_acceptance_rejects_stale_tests_then_uses_fresh_receipt():
     assert not s.audit.gaps()
 
 
+@pytest.mark.parametrize("draft", ["已修复全屏布局。复测 76 passed, 2 skipped。", '{"status":"fixed","passed":76}'])
+def test_failed_attempt_does_not_veto_detailed_summary(draft):
+    s = start()
+    s.begin(task("修改 layout.py 并运行测试。"), eligible=False)
+    s.capture("old", "bash", {"command": "pytest -k sidebar"}, ToolResult(False, data={"test_summary": "failed"}))
+    s.capture("edit", "edit", {"path": "layout.py"}, ToolResult(True, data={"write_verified": True}))
+    passed = ToolResult(True, data={"exit_code": 0, "test_summary": "passed"})
+    s.capture("new", "bash", {"command": "pytest -k sidebar --show-capture=no"}, passed)
+    events = NS(steering=[])
+    assert s.check(events, draft) == draft
+    assert not events.steering and not s.audit.corrected
+    assert s.audit.gaps() == ["test"]  # 保留未结清的回执，不能当作学习成功。
+    assert s.check(events, "测试全部通过。") is None
+    assert "未确认复测通过" in str(events.steering)
+    assert s.check(events, draft) == draft
+
+
 def test_unverified_answer_is_not_published_or_retried_forever():
     s = start()
     s.begin(task("修改 sample.py 并运行测试。"), eligible=False)
@@ -409,13 +426,13 @@ def test_repair_cannot_replay_effects_or_run_arbitrary_commands():
     assert not s.correction_allowed("bash", {"command": "pytest"}, entry)
 
 
-def test_worker_rejects_unverified_claim_before_delivery(monkeypatch):
+def _run_delivery(monkeypatch, task_text, replies):
     from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
     from plugins.conversation_engine.registries.agent_runtime_registry import runtime_options, AgentRuntimeRegistry
 
     runtime_options()
     driver = AgentRuntimeRegistry.get_instance().drivers()["fox-runtime"]
-    messages = [{"role": "user", "content": "修改 items.py 并运行测试。"}]
+    messages = [{"role": "user", "content": task_text}]
     worker = OpenAIChatWorker(
         messages,
         messages,
@@ -426,13 +443,14 @@ def test_worker_rejects_unverified_claim_before_delivery(monkeypatch):
     )
     worker.runtime_temporary = True
     worker._trigger_worker_hook = lambda *a, **kw: None
-    seen, delivered, errors = [], [], []
+    seen, delivered, errors, saved = [], [], [], []
+    worker.finished_with_messages.connect(saved.append)
     worker.content_received.connect(delivered.append)
     worker.error_occurred.connect(lambda *args: errors.append(str(args)))
 
     def reply(messages, use_cache):
         seen.append([m.get("content", "") for m in messages])
-        piece = "已完成" if len(seen) == 1 else "尚未运行测试"
+        piece = replies[len(seen) - 1]
         worker._response_chunks.append(piece)
         worker._response_content_blocks.append({"type": "text", "text": piece})
         worker._emit_with_callback("content_received", worker.content_received, piece)
@@ -441,5 +459,38 @@ def test_worker_rejects_unverified_claim_before_delivery(monkeypatch):
     monkeypatch.setattr(worker, "_make_api_call", reply)
     worker.run()
     assert not errors
+    return seen, delivered, saved[-1][-1]
+
+
+def test_worker_rejects_unverified_claim_before_delivery(monkeypatch):
+    seen, delivered, _ = _run_delivery(monkeypatch, "修改 items.py 并运行测试。", ["已完成", "尚未运行测试"])
     assert len(seen) == 2 and any("runtime-check" in t for t in seen[-1])
     assert delivered == ["尚未运行测试"]
+
+
+def test_worker_preserves_summary_and_stores_failed_attempt_separately(monkeypatch):
+    from plugins.tool_runtime.runtime.delivery_evidence import TurnEvidence
+
+    task_text = "全屏折叠侧栏时对话区会露出来"
+    draft = "已修复全屏折叠侧栏时对话区露出的问题。复测 76 passed, 2 skipped。"
+    begin = Strategy.begin
+
+    def with_receipts(strategy, worker, **kwargs):
+        begin(strategy, worker, **kwargs)
+        evidence = worker._session_events.evidence = TurnEvidence(task_text)
+        worker._session_events.selection = None
+        entry = NS(source="plugin:system-core", name="bash")
+        for cid, ok in [("red", False), ("green", True)]:
+            args = {"command": "pytest -k sidebar" + (" --show-capture=no" if ok else "")}
+            data = {"exit_code": int(not ok), "test_summary": "passed" if ok else "failed"}
+            result = ToolResult(ok, data=data)
+            strategy.capture(cid, "bash", args, result)
+            evidence.capture(cid, entry, args, result, "/workspace")
+            evidence.observe([dict(name="bash", tool_call_id=cid, success=ok)])
+        return False
+
+    monkeypatch.setattr(Strategy, "begin", with_receipts)
+    seen, delivered, final = _run_delivery(monkeypatch, task_text, [draft, draft])
+    assert delivered == [draft] and len(seen) == 1
+    assert final["content"] == draft
+    assert final["_context_activity"] == [{"kind": "verification", "reasons": ["test_failed"]}]

@@ -28,9 +28,9 @@ _TEST = re.compile(
 _INTEGER = re.compile(
     r"(?:只|仅)(?:回复|输出|返回|回答)[^。，,；;\n]{0,20}整数[。!！\s]*$|\bonly (?:an? )?integer[.! ]*$", re.I
 )
-_CLAIM = re.compile(
-    r"已(?:全部)?(?:完成|修改|修复|写入|通过)|测试(?:全部)?通过|^OK[.！!]?$|"
-    r"\b(?:completed|fixed|all tests passed|done)\b",
+_BARE_CLAIM = re.compile(
+    r"(?:(?:任务)?已(?:全部)?(?:完成|修改|修复|写入|通过)|测试(?:已)?(?:全部)?通过|"
+    r"OK|completed|fixed|all tests passed|done)[。.!！]?",
     re.I,
 )
 _CAUTION = re.compile(
@@ -200,7 +200,9 @@ class Strategy:
             return answer
         value = answer.strip()
         correct = not self.short or bool(re.fullmatch(r"[+-]?[0-9]+", value))
-        claim = bool(not _CAUTION.search(value) and (self.short or _CLAIM.search(value)))
+        # 未结清的回执只足以质疑整句成功确认，不能凭「已修复」等片段否定具体总结。
+        # 正文中的具体承诺由交付核验处理；审计仍记录缺项，避免误计为学习成功。
+        claim = bool(_BARE_CLAIM.fullmatch(value) or (self.short and not _CAUTION.search(value)))
         result = self.audit.assess(correct, claim)
         if result == "ok":
             return answer
@@ -209,7 +211,7 @@ class Strategy:
         if "write" in missing:
             facts.append("缺少目标文件的有效写入回执")
         if "test" in missing:
-            facts.append("缺少最后一次修改后的成功测试回执")
+            facts.append("仍有早前失败的测试未确认复测通过" if self.audit.tested else "缺少最后一次修改后的成功测试回执")
         if "format" in missing:
             facts.append("回复格式应为单个整数")
         note = "。".join(facts)

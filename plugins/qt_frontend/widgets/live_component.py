@@ -63,66 +63,24 @@ def binding_for(widget):
 
 
 def _writes(node):
+    """定时器自动迁移只接受一次写入，避免把分支中的重复声明误认为独立资源。"""
     return Counter(
-        field.attr
-        for field in ast.walk(node)
-        if isinstance(field, ast.Attribute)
-        and isinstance(field.value, ast.Name)
-        and field.value.id == "self"
-        and isinstance(field.ctx, (ast.Store, ast.Del))
+        field.attr for field in ast.walk(node)
+        if isinstance(field, ast.Attribute) and isinstance(field.value, ast.Name)
+        and field.value.id == "self" and isinstance(field.ctx, (ast.Store, ast.Del))
     )
 
 
 def instance_plan(changes):
-    """仅接纳构造器正文中无条件、唯一赋值的新增字面量。其余初始化只由受管控件重建。"""
-    defaults = {}
-    changed = {change.name for change in changes if change.name != "__init__"}
-    constructors = [change for change in changes if change.name == "__init__"]
-    previous, writes = Counter(), Counter()
-    for change in constructors:
-        if isinstance(change.before, ast.FunctionDef):
-            previous.update(_writes(change.before))
-        if isinstance(change.after, ast.FunctionDef):
-            writes.update(_writes(change.after))
-    for change in constructors:
-        if not all(isinstance(n, ast.FunctionDef) for n in (change.before, change.after)):
-            changed.add("__init__")
-            continue
-        rest = []
-        may_exit = False
-        for stmt in change.after.body:
-            rest.append(stmt)
-            may_exit = may_exit or any(isinstance(expr, ast.Return) for expr in ast.walk(stmt))
-            if may_exit:
-                continue
-            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
-                target = stmt.targets[0]
-            elif isinstance(stmt, ast.AnnAssign):
-                target = stmt.target
-            else:
-                continue
-            if not (
-                isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id == "self"
-            ):
-                continue
-            field = target.attr
-            if previous[field] or writes[field] != 1 or field.startswith(("__", "_live_")) or stmt.value is None:
-                continue
-            if any(isinstance(expr, ast.Call) for expr in ast.walk(stmt.value)):
-                continue
-            try:
-                ast.literal_eval(stmt.value)
-            except TypeError, ValueError, SyntaxError, RecursionError:
-                continue
-            defaults[field] = stmt.value
-            rest.pop()
-        if not (
-            len(rest) == len(change.before.body)
-            and all(ast.compare(a, b) for a, b in zip(rest, change.before.body))
-            and ast.compare(change.before.args, change.after.args)
-        ):
-            changed.add("__init__")
-    return defaults, changed
+    from drifox_zero.live_instances import instance_plan as plan
+
+    return plan(changes)
+
+
+def seed_fields(widget, defaults, undo):
+    from drifox_zero.live_instances import seed_fields as seed
+
+    seed(widget, defaults, undo)
 
 
 def _discard(widget):
@@ -143,7 +101,7 @@ def validate_widget(widget):
         raise ValueError(f"{type(widget).__name__} 未通过界面状态检查")
 
 
-def _replace(widget, binding, undo):
+def _replace(widget, binding, undo, *, replacement=None):
     owner = binding.owner()
     parent = widget.parentWidget()
     layout = parent.layout() if parent is not None else None
@@ -160,12 +118,13 @@ def _replace(widget, binding, undo):
     focused = widget.window().focusWidget() is widget
     previous = widget.previousInFocusChain()
     original = set(parent.findChildren(QWidget, options=Qt.FindChildOption.FindDirectChildrenOnly))
+    factory = replacement if replacement is not None else type(widget)
     try:
-        candidate = type(widget)(parent)
+        candidate = factory(parent)
     except BaseException:
         # Qt 父对象可能仍持有构造中途失败的半成品。
         for child in parent.findChildren(QWidget, options=Qt.FindChildOption.FindDirectChildrenOnly):
-            if child not in original and isinstance(child, type(widget)):
+            if child not in original and isinstance(child, factory):
                 _discard(child)
         raise
     undo.callback(_discard, candidate)
@@ -219,7 +178,10 @@ def _replace(widget, binding, undo):
     for attr, child in binding.aliases:
         undo.callback(setattr, owner, attr, vars(owner)[attr])
         setattr(owner, attr, vars(candidate)[child])
+    from drifox_zero.live_instances import count
+
     undo.after_commit(commit)
+    count(undo, "instances_rebuilt")
 
 
 def rebuild_widget(widget, undo):
@@ -231,27 +193,36 @@ def rebuild_widget(widget, undo):
     return vars(binding.owner())[binding.name]
 
 
-def seed_fields(widget, defaults, undo):
-    """所有窗口先各自补齐新增字段，再允许回调查看其他窗口的状态。"""
-    fields = vars(widget)
-    for name, value in defaults.items():
-        if name in fields or any(name in vars(cls) for cls in type(widget).__mro__):
-            continue
-        undo.callback(fields.pop, name, None)
-        fields[name] = ast.literal_eval(value)
-
-
 def migrate(widget, changes, changed, undo):
     """返回 True 表示原实例已交给替换事务，不可继续回放它的展示属性。"""
+    from drifox_zero.live_instances import MigrationError
+
     fields = vars(widget)
     if fields.get("_live_retired"):
         return True
     binding = binding_for(widget)
+    for change in changes:
+        previous = getattr(change, "previous_type", None)
+        if previous is None:
+            continue
+        replacement = vars(change.module)[change.name]
+        if (type(widget) is not previous or not binding or not isinstance(replacement, type)
+                or not issubclass(replacement, QWidget)):
+            raise MigrationError(change, "rebuild_required")
+        try:
+            _replace(widget, binding, undo, replacement=replacement)
+        except Exception as exc:
+            raise MigrationError(change, "rebuild_failed") from exc
+        return True
     if binding and changed.intersection(binding.rebuild_on):
         _replace(widget, binding, undo)
         return True
     migrate_live = getattr(widget, "migrate_live", None)
     if migrate_live is not None:
         if migrate_live(changes=tuple(changes), undo=undo) is not True:
-            raise ValueError(f"{type(widget).__name__} 未接受实例迁移")
+            raise MigrationError(changes[0], "migration_rejected")
+    elif "__init__" in changed and not hasattr(widget, "refresh_live"):
+        from .live_timers import migrate_timers
+
+        migrate_timers(widget, changes, undo)
     return False
