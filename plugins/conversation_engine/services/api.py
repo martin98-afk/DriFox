@@ -263,6 +263,7 @@ def _messages():
         "counts_as_session_input",
         "ensure_content_blocks",
         "extract_reasoning_delta",
+        "extract_subagent_quote_meta",
         "find_turn_index",
         "get_user_round_ranges",
         "group_messages_for_display",

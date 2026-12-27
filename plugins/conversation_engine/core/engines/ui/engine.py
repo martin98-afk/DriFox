@@ -1250,7 +1250,7 @@ class UIEngine(BaseEngine):
 
             return deliver
 
-        # Qt 已投递的信号在 disconnect 后仍可能送达；每轮 UI 回调绑定发起它的请求。
+        # 队列中可能残留上一次请求的回调，按本轮请求身份过滤。
         callbacks = {name: bind(name, callback) for name, callback in self._adapter.get_callbacks().items()}
         # ⚠️ stream_started 由 executor.execute() 统一发射（执行 callbacks 里的
         # adapter 回调 → 本类 _emit → 各消费者）。这里**不能再补发一次**：
@@ -1266,7 +1266,7 @@ class UIEngine(BaseEngine):
 
     def _on_worker_finished(self, response: str):
         # 🛡️ 防御性检查：如果 Executor 已不在流式状态（stop() 已调用或被新 worker 覆盖），
-        # 忽略此残留信号（防止 RC3：Qt 事件队列中残留的 finished_with_content 触发 UI 更新）
+        # 忽略队列中已停止请求的 finished_with_content 事件。
         if not self._conversation_executor.is_streaming:
             logger.debug("[UIEngine] Ignoring stale stream_finished (stream already stopped)")
             return

@@ -28,6 +28,7 @@ export class Sessions {
 
   list() { return this.call("session.state", { query: "sessions" }) }
   options(provider = "") { return this.call("session.state", { query: "options", provider }) }
+  status(session_id, signal) { return this.call("session.state", { query: "status", session_id }, signal) }
   state(session_id, signal) { return this.call("session.state", { session_id }, signal) }
   open(options = {}) { return this.call("session.command", { ...options, action: "open" }) }
   command(session_id, action, options = {}) {

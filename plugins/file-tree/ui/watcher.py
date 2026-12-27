@@ -93,13 +93,20 @@ class _DirWatcher(QObject):
         else:
             timer = QTimer(self)
             timer.setSingleShot(True)
-            timer.timeout.connect(lambda p=path: self._emit_change(p))
+            timer.setProperty("watchedPath", path)
+            timer.timeout.connect(self._emit_change)
             self._debounce_timers[path] = timer
 
         self._debounce_timers[path].start(_WATCH_DEBOUNCE_MS)
 
-    def _emit_change(self, path: str):
-        if path in self._debounce_timers:
-            self._debounce_timers[path].deleteLater()
-            del self._debounce_timers[path]
+    def _emit_change(self):
+        # 绑定实例槽，随监听器销毁而断开。旧定时器不能消耗同一路径的新通知。
+        timer = self.sender()
+        if not isinstance(timer, QTimer):
+            return
+        path = timer.property("watchedPath")
+        if self._debounce_timers.get(path) is not timer:
+            return
+        del self._debounce_timers[path]
+        timer.deleteLater()
         self.dir_changed.emit(path)

@@ -189,6 +189,16 @@ def _inject_subagent_result(
     send_kwargs = {"mode": mode, "hook_event": "SubAgentFinished"}
     if task_id != "__batch_summary__":
         send_kwargs["event_id"] = task_id
+        send_kwargs["subagent_mail"] = {
+            "kind": "final",
+            "label": str(agent_name or "子代理"),
+            "agent": str(agent_name or ""),
+            "prompt": str(task_description or ""),
+            "body": str(result),
+            "thread_id": "",
+            "turn_id": str(task_id),
+            "event_id": str(task_id),
+        }
     return bool(send(content, **send_kwargs))
 
 

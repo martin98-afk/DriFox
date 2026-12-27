@@ -366,6 +366,42 @@ def _dispatch_on_manager_thread(method):
     return submit
 
 
+def build_subagent_inbox_delivery(event: Dict[str, Any], *, label: str) -> tuple[Dict[str, Any], str, str]:
+    """构造收件箱投递 (envelope, model_text, hook_event) 三元组。
+
+    envelope 给 UI 展示内联引用段（干净正文/任务标签/任务描述/id）；
+    model_text 给主智能体模型看（保持原有完整指引格式不变）。
+    """
+    kwargs = dict(event)
+    kind = str(kwargs.get("kind") or "report")
+    event_id = str(kwargs["event_id"])
+    hook_event = "SubAgentFinished" if kind == "final" else "SubAgentMessage"
+    title = {"final": "子代理任务完成", "report": "子代理进展", "question": "子代理提问"}[kind]
+    thread_id = str(kwargs.get("thread_id") or "")
+    turn_id = str(kwargs.get("turn_id") or "")
+    prompt = str(kwargs.get("prompt") or "")
+    body = str(kwargs.get("body") or "")
+    terminal = str(kwargs.get("terminal") or "")
+    text = f"{title} [{label}] {prompt[:160]} (thread_id={thread_id}, turn_id={turn_id})"
+    if kind == "question":
+        text += f"。请用 subagent_thread(action=send, question_id={event_id}) 回答。"
+    if terminal:
+        text += f" [{terminal}]"
+    envelope = {
+        "kind": kind,
+        "label": str(label or kwargs.get("agent") or "子代理"),
+        "agent": str(kwargs.get("agent") or ""),
+        "prompt": prompt,
+        "body": body,
+        "thread_id": thread_id,
+        "turn_id": turn_id,
+        "event_id": event_id,
+        "terminal": terminal,
+    }
+    text = f"{text}\n{body}"
+    return envelope, text, hook_event
+
+
 class SubAgentManager:
     """子智能体管理器 - 管理子智能体任务分发"""
 
@@ -774,16 +810,8 @@ class SubAgentManager:
                 activity_ts = live_ts
         for event in pending:
             key = event["event_id"]
-            kind = event["kind"]
-            title = {"final": "子代理任务完成", "report": "子代理进展", "question": "子代理提问"}[kind]
             label = self._preset_label(event["agent"])
-            text = f"{title} [{label}] {event['prompt'][:160]} (thread_id={event['thread_id']}, turn_id={event['turn_id']})"
-            if kind == "question":
-                text += f"。请用 subagent_thread(action=send, question_id={key}) 回答。"
-            terminal = str(event.get("terminal") or "")
-            if terminal:
-                text += f" [{terminal}]"
-            hook_event = "SubAgentFinished" if kind == "final" else "SubAgentMessage"
+            envelope, text, hook_event = build_subagent_inbox_delivery(event, label=label)
             if key in saved:
                 store.acknowledge(key)
                 continue
@@ -807,10 +835,11 @@ class SubAgentManager:
                 try:
                     accepted = bool(
                         send(
-                            text + "\n" + event["body"],
+                            text,
                             expected_session_id=sid,
                             event_id=key,
                             hook_event=hook_event,
+                            **({"subagent_mail": envelope} if envelope else {}),
                         )
                     )
                 except Exception as exc:  # noqa: BLE001 - 通知留在收件箱重试

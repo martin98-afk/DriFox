@@ -317,7 +317,9 @@ def test_busy_subagent_hook_with_turn_id_is_hidden_from_display_batches():
 
     assert normalized[0]["_hook_injected"] is True
     assert _is_hook_message(normalized[0])
-    assert group_messages_for_display(normalized) == []
+    _b = group_messages_for_display(normalized)
+    assert len(_b) == 1 and _b[0][0].get('_subagent_quote') is True
+    assert _b[0][0].get('role') != 'user'
 
     # 空闲时降级成普通发送的同类事件仍可见，供用户识别触发本轮的通知。
     idle_message = {key: value for key, value in message.items() if key != "_hook_injected"}
@@ -340,7 +342,9 @@ def test_legacy_subagent_delivery_turn_id_is_migrated_to_internal_delivery_id():
     assert normalized.get("_delivery_id") == "final-event-1"
     assert "_turn_id" not in normalized
     assert normalized.get("_hook_injected") is True
-    assert group_messages_for_display([normalized]) == []
+    _qb = group_messages_for_display([normalized])
+    assert len(_qb) == 1 and _qb[0][0].get('_subagent_quote') is True
+    assert all(m.get('role') != 'user' for b in _qb for m in b)
 
 
 def test_legacy_subagent_delivery_without_completion_colon_is_migrated():
@@ -357,7 +361,9 @@ def test_legacy_subagent_delivery_without_completion_colon_is_migrated():
     assert normalized.get("_delivery_id") == "final-event-2"
     assert "_turn_id" not in normalized
     assert normalized.get("_hook_injected") is True
-    assert group_messages_for_display([normalized]) == []
+    _qb = group_messages_for_display([normalized])
+    assert len(_qb) == 1 and _qb[0][0].get('_subagent_quote') is True
+    assert all(m.get('role') != 'user' for b in _qb for m in b)
 
 
 def test_legacy_subagent_progress_without_colon_is_migrated():
@@ -374,7 +380,9 @@ def test_legacy_subagent_progress_without_colon_is_migrated():
     assert normalized.get("_delivery_id") == "progress-event-1"
     assert "_turn_id" not in normalized
     assert normalized.get("_hook_injected") is True
-    assert group_messages_for_display([normalized]) == []
+    _qb = group_messages_for_display([normalized])
+    assert len(_qb) == 1 and _qb[0][0].get('_subagent_quote') is True
+    assert all(m.get('role') != 'user' for b in _qb for m in b)
 
 
 def test_delete_keeps_next_round_hook():

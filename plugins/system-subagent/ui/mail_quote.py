@@ -46,7 +46,7 @@ _QUOTE_CSS = """
 .smp-quote.smp-q .smp-tag { color: var(--accent-warm); font-weight: 600; }
 .smp-quote.smp-f .smp-tag { color: var(--success); }
 .smp-quote .smp-body {
-    margin: 0; color: var(--text-secondary); font-size: 13px; line-height: 1.72;
+    margin: 0; color: var(--text); opacity: 0.88; font-size: 13px; line-height: 1.72;
     white-space: pre-wrap; overflow-wrap: anywhere;
 }
 .smp-quote .smp-foot { margin-top: 3px; font-size: 12px; line-height: 1.5; }

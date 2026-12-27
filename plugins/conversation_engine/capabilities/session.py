@@ -183,14 +183,15 @@ class Frontend:
             return {"accepted": ok}
         if action in ("answer", "permission"):
             return {"accepted": self._respond(session_id, action, **params)}
+        # 回复终态先于最后一次异步保存。保留写保护，并允许客户端区分忙碌和参数错误。
+        if self.backend.session_removal_busy(session_id):
+            raise BlockingIOError("会话正在生成或保存")
         if action == "configure":
             agent = params.get("agent")
             owned.configure(agent=_identifier(agent) if agent is not None else None, model=_choice(params.get("model")))
         elif action == "clear":
             owned.configure(clear=True)
         elif action == "close":
-            if self.backend.session_removal_busy(session_id):
-                raise RuntimeError("会话正在生成或保存")
             self.detach(session_id)
         else:
             raise ValueError("未知会话命令")
@@ -220,19 +221,36 @@ class Frontend:
                 if self._accessible(record):
                     rows.append({k: item.get(k) for k in ("session_id", "title", "project", "saved_at", "message_count")})
             return public_data(rows)
+        if query == "status":
+            self.session(session_id)
+            snapshot = self.service.snapshot(session_id)
+            return {
+                "session_id": session_id,
+                "busy": self.backend.session_removal_busy(session_id),
+                **{name: snapshot[name] for name in ("seq", "running", "queued", "request_id")},
+            }
         if query != "snapshot":
             raise ValueError("未知会话查询")
         owned = self.session(session_id)
         from ..core.conversation.message_content import _is_hook_message
+        from ..core.conversation.subagent_quote import public_delivery
 
         session = owned.session
+        messages, mail = [], []
+        for msg in session.messages:
+            if not isinstance(msg, dict) or msg.get("role") == "system":
+                continue
+            if _is_hook_message(msg):
+                if delivery := public_delivery(msg):
+                    mail.append({"before_index": len(messages), **delivery})
+                continue
+            messages.append({k: msg[k] for k in _MESSAGE_KEYS if k in msg})
         return public_data({
-            **owned.info(), **self.service.frontend_snapshot(session_id),
+            **owned.info(usage=True), **self.service.frontend_snapshot(session_id),
             "title": session.name,
-            "messages": [
-                {k: msg[k] for k in _MESSAGE_KEYS if k in msg}
-                for msg in session.messages if isinstance(msg, dict) and msg.get("role") != "system" and not _is_hook_message(msg)
-            ],
+            "busy": self.backend.session_removal_busy(session_id),
+            "messages": messages,
+            "subagent_mail": mail,
         })
 
     def subscribe(self, ctx, sid, callback):

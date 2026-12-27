@@ -7,14 +7,15 @@
 | 位置 | 负责的工作 |
 | --- | --- |
 | `drifox-zero/drifox_zero/` | 发现、依赖排序、能力池、作用域、事件、撤销、更新事务 |
-| `plugins/foundation/` | 配置、应用路径、日志、状态、单实例等基础服务 |
-| `plugins/extension_host/` | 应用插件目录、配置和授权、组件加载器、文件监听、主线程调度、已安装扩展兼容 |
+| `plugins/foundation/` | 配置、应用路径、日志、状态、线程和事件调度 |
+| `plugins/extension_host/` | 应用插件目录、配置和授权、组件加载器、文件监听、已安装扩展兼容 |
 | `plugins/conversation_engine/` | 对话、会话、模型、上下文、生成任务和相关契约 |
 | `plugins/session_storage/` | 会话存储、历史查询、序列化落盘相关服务 |
 | `plugins/tool_runtime/` | 工具发现和执行、MCP、任务及协作 |
 | `plugins/integrations/` | 外部平台契约、认证、同步和集成 |
-| `plugins/qt_frontend/` | Qt 进程入口、窗口与控件、主题、页面、布局、前端服务和现场刷新 |
-| `plugins/cli/` | 命令行入口和单次执行 |
+| `plugins/qt_frontend/` | Qt 进程入口、单实例、事件循环适配、窗口与控件、主题、页面、布局、前端服务和现场刷新 |
+| `plugins/cli/` | 命令行入口、单次执行和无窗口服务进程 |
+| `plugins/frontend-gateway/` | 会话协议的标准输入输出和本机 HTTP 传输、客户端库 |
 | `plugins/system-im/` | 取用会话能力，管理网关实例，向具体平台插件提供服务 |
 
 ### 谁可以调用什么
@@ -25,9 +26,15 @@
 - 只有启动时指定的分发根下通过路径校验的插件能发布系统接口。第三方插件写入同名清单不会获得这项权限。已安装扩展的旧 SDK 映射由 `extension_host/loaders/legacy_sdk.py` 在该扩展的模块内提供，范围仅限支持的符号。全局解释器不安装旧包或旧路径别名。
 - `drifox_zero` 中不登记任何应用的具体业务名称。服务、组件类型、入口、能力目录以及各入口的主线程要求都由清单提供。能力池限制接口的使用范围，无法隔离具有进程内执行权限的恶意代码。
 
+### 替换前端
+
+入口在首次发现插件前调用 `configure(root, mode=...)`。Qt 插件的 `system_services.modes` 只包含 `desktop` 和 `ui-preview`。命令行以 `cli` 模式启动，即使分发目录保留了 Qt 源码，也不加载该前端。服务声明中的 `ui` 表示能力池的调用范围，后台运行时也可以访问其中的会话和事件服务。
+
+`foundation` 提供线程、定时器及事件派发。Qt 入口负责安装事件循环适配器，由 `qt_frontend/session_client.py` 将会话事件转为 Qt 信号。无窗口入口依靠同一调度接口等待任务。需要更换客户端时，先看[前端协议和可选角色](frontend.md)。只处理会话的客户端通过 `session.command`、`session.state` 和 `session.events` 即可接入。
+
 ### 会话如何到达 IM
 
-1. `conversation_engine/services/__init__.py` 发布 `session.background` 和 `session.lifecycle`。它也向声明过依赖的运行时调用方提供后端与会话服务。
+1. `conversation_engine/services/__init__.py` 发布 `session.background`。窗口切换、聚焦和 `session.lifecycle` 由 `qt_frontend` 提供。后台会话可以独立于所有窗口运行。
 2. `system-im/services/__init__.py` 用 `pool.inject` 等待 `session.background`、`ui.events` 和 `plugin.config.read`，就绪后由网关管理平台连接。设置卡的重新挂载不需要重建连接。
 3. 平台插件声明所需的 `service.system-im:register_platform` 或 `service.system-im:send` 等具体操作。只有实际使用的操作才需要出现在清单里。
 4. 上游停用时，下游绑定先释放。依赖恢复后使用新一代服务。仅修改 Qt 外观时不重新发布会话和 IM 服务。
@@ -132,6 +139,10 @@ uv run python tools/plugin_import_guard.py --strict
 uv run pytest drifox-zero/tests tests/plugins/test_zero_boundaries.py tests/plugins/test_installed_sdk.py
 uv run python tools/verify_zero_reload.py --artifacts /tmp/drifox-reload
 uv run python tools/verify_zero_reload.py --stream --artifacts /tmp/drifox-stream
+uv run python tools/verify_zero_reload.py --context --artifacts /tmp/drifox-context
+uv run python tools/verify_zero_reload.py --subagent --artifacts /tmp/drifox-subagent
+uv run python tools/verify_zero_reload.py --mailbox --artifacts /tmp/drifox-mailbox
+uv run python tools/verify_zero_reload.py --history --artifacts /tmp/drifox-history
 uv run python tools/verify_zero_reload.py --stress --artifacts /tmp/drifox-stress
 uv run pytest tests/ui/test_zero_live_reload.py -m ui
 ```

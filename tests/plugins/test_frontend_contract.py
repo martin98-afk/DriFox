@@ -101,6 +101,49 @@ def test_local_session_adapter_cannot_retrieve_execution_objects(local_session_c
     assert client.tool_executor is None or client.tool_executor is not backend.tool_executor
 
 
+def test_local_frontend_reads_subagent_data_via_message_service():
+    from plugins.qt_frontend.dependencies import engine_messages
+
+    delivery = {
+        "_hook_event": "SubAgentMessage",
+        "_subagent_mail": {"kind": "report", "body": "检查完成", "event_id": "id-1"},
+    }
+    meta = engine_messages.extract_subagent_quote_meta(delivery)
+    assert meta["body"] == "检查完成" and meta["event_id"] == "id-1"
+    assert engine_messages.extract_subagent_quote_meta({"role": "user", "content": "hi"}) is None
+
+
+def test_save_pending_blocks_mutation_after_run_finished(monkeypatch):
+    from plugins.conversation_engine.capabilities.session import Frontend
+
+    protocol = import_module("plugins.frontend-gateway.services.protocol")
+    monkeypatch.setattr(protocol, "post_to_main", lambda fn: (fn(), True)[1])
+    service = SimpleNamespace(snapshot=lambda sid: {"running": False, "queued": 0, "seq": 7, "request_id": ""})
+    backend = SimpleNamespace(bind_service=lambda: service, session_removal_busy=lambda sid: True)
+    frontend = Frontend(backend, "test-frontend")
+    changes = []
+    frontend.sessions["s"] = SimpleNamespace(configure=lambda **kwargs: changes.append(kwargs))
+    bridge = protocol.Bridge({
+        "session.command": frontend.command,
+        "session.state": frontend.state,
+        "session.events": None,
+    })
+
+    def exchange(method, **params):
+        request = {"id": 2, "method": method, "params": {"session_id": "s", **params}}
+        return json.loads(bridge.exchange(json.dumps(request)))
+
+    status = exchange("session.state", query="status")["result"]
+    assert status["busy"] and not status["running"] and "messages" not in status
+    for action in ("clear", "configure", "close"):
+        assert exchange("session.command", action=action)["error"]["code"] == "session_busy"
+    assert not changes and "s" in frontend.sessions
+    backend.session_removal_busy = lambda sid: False
+    assert not exchange("session.state", query="status")["result"]["busy"]
+    assert exchange("session.command", action="clear")["result"]["accepted"]
+    assert changes == [{"clear": True}]
+
+
 def test_event_replay_covers_reconnect_and_both_limits():
     events = import_module("plugins.frontend-gateway.services.protocol").Events(9)
     assert events.read(8)["resync"] and events.read(10)["resync"]
@@ -151,5 +194,6 @@ def test_headless_cli_im_and_independent_clients():
     from tools.verify_headless import verify
     result = verify()
     assert result["qt_imports"] == 0
+    assert result["context"]
     assert all(result[key] for key in ("http", "auth", "stdio", "reconnected", "resumed", "cancelled", "cli", "im", "subagent", "mailbox"))
     assert result["question"] and result["permissions"] == 2 and result["text_only"]

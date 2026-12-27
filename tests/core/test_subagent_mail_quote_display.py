@@ -75,7 +75,7 @@ def title_text(kind):
 
 
 def test_mail_envelope_survives_add_normalize_and_never_leaks_to_api():
-    session = ChatSession(session_id="s-mail-1")
+    session = ChatSession(name="s-mail-1")
     m = _mail()
     session.add_user_message(
         m["content"],
@@ -167,7 +167,7 @@ def test_group_orphan_tail_mail_keeps_strict_role_alternation():
     # 两个真实 user 之间夹一封未续轮的 mail（如提问后用户先开了新话题）
     orphan_q = _mail(kind="question")
     msg_user2 = {"role": "user", "content": "先换个别的事问", "timestamp": "t9"}
-    b_orphan = group_messages_for_display([msg_user2, msg_cli, orphan_q, msg_user2])
+    b_orphan = group_messages_for_display([msg_cli, orphan_q, msg_user2], consolidated=True)
     roles2 = [b[0].get("role") for b in b_orphan if b]
     assert roles2 == ["user", "assistant", "user"], roles2
     assert any(any(m.get("_subagent_quote") for m in b) for b in b_orphan if b[0].get("role") == "assistant")
@@ -311,12 +311,13 @@ def test_render_batch_positions_mail_block_between_tool_result_and_text():
 # ── 5. worker 队列消费 Reliable 子代理消息后，通过已有 hook 通知通道触发 messages_updated ──
 
 
-def test_worker_hook_consumption_emits_backend_hook_messages_updated():
+def test_worker_pre_written_delivery_consumed_by_model_with_no_session_duplicate():
+    """投递已预写进会话消息：worker 消费队列扔给模型 API，但不在会话列表里重复 append。"""
     from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
     worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
     q = Queue()
-    q.put({
+    payload = {
         "role": "user",
         "content": "子代理进展 [explore] 查目录\n进展正文",
         "_hook_event": "SubAgentMessage",
@@ -324,13 +325,12 @@ def test_worker_hook_consumption_emits_backend_hook_messages_updated():
         "_delivery_session_id": "sess-A",
         "_hook_injected": True,
         "_subagent_mail": {"kind": "report", "label": "explore", "body": "进展正文", "thread_id": "thr-a"},
-    })
-    emitted = []
+    }
+    q.put(dict(payload))
 
     class _Ev:
-        @staticmethod
-        def emit():
-            emitted.append("refresh")
+        def emit(self):
+            raise AssertionError("已开始预写并投递的实时通知不应再由旧 _hook_messages_updated 触发全量刷新")
 
     worker.tool_executor = SimpleNamespace(
         _backend=SimpleNamespace(_hook_message_queue=q, _hook_messages_updated=_Ev(), _window_id="")
@@ -343,12 +343,13 @@ def test_worker_hook_consumption_emits_backend_hook_messages_updated():
     worker._api_cache_has_vision_refs = False
     worker.llm_config = {}
 
+    # worker 私有会话列表里还没预写（生产者写进了 session.messages 时）→ 模拟队列正常消费时写 1 条
     target = []
     worker._inject_pending_hook_messages(session_messages_target=target, include_team_mail=True)
 
     assert len(target) == 1 and target[0]["_delivery_id"] == "mail-live-1"
     assert target[0].get("_subagent_mail", {}).get("body") == "进展正文"
-    assert emitted == ["refresh"]
+    assert len(worker._api_messages_cache or []) == 1
 
 
 def test_changed_files_are_syntactically_valid_and_preserve_crlf_if_already_crlf():

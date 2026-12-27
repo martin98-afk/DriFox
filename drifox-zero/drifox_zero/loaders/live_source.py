@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import inspect
+import re
 import linecache
 import logging
 import sys
@@ -343,6 +344,54 @@ def _signature(code, *, extra_keywords=0):
     )
 
 
+def _declaration(module, node):
+    """只构造已知不可变值，不执行模块提供的工厂或任意 AST。"""
+    if not isinstance(node, ast.Call):
+        return _literal(node)
+    target = node.func
+    if not node.keywords and isinstance(target, ast.Name) and target.id == "frozenset":
+        if vars(module).get(target.id, frozenset) is frozenset:
+            if not node.args:
+                return frozenset()
+            if len(node.args) == 1 and isinstance(node.args[0], (ast.Set, ast.Tuple, ast.List)):
+                return frozenset(_literal(v) for v in node.args[0].elts)
+    if (
+        isinstance(target, ast.Attribute) and target.attr == "compile" and isinstance(target.value, ast.Name)
+        and vars(module).get(target.value.id) is re and not node.keywords and len(node.args) in (1, 2)
+    ):
+        pattern = _literal(node.args[0])
+        flags = 0
+        if len(node.args) == 2:
+            flag = node.args[1]
+            if not (
+                isinstance(flag, ast.Attribute) and isinstance(flag.value, ast.Name)
+                and flag.value.id == target.value.id and flag.attr in {"DOTALL", "IGNORECASE", "MULTILINE", "ASCII", "VERBOSE"}
+            ):
+                raise ValueError("不支持的正则选项")
+            flags = re.RegexFlag[flag.attr]
+        if isinstance(pattern, (str, bytes)):
+            return re.compile(pattern, flags)
+    raise ValueError("不支持在线执行该初始化表达式")
+
+
+def _new_event(item, call):
+    from drifox_zero.application import _Link
+
+    target = call.func
+    if not (isinstance(target, ast.Attribute) and target.attr == "Event" and isinstance(target.value, ast.Name)):
+        return None
+    provider = vars(item.module).get(target.value.id)
+    if type(provider) is not _Link or provider._cid != "service.foundation:dispatch" or call.args or call.keywords:
+        return None
+    # 通过现有插件授权获取描述符类型，不能用加载器身份，也不调用任意同名属性。
+    factory = provider.Event
+    if not isinstance(factory, type) or not any(type(v) is factory for v in vars(item.owner).values()):
+        raise ValueError("未确认事件描述符类型")
+    event = factory()
+    event.__set_name__(item.owner, item.name)
+    return event
+
+
 def _replace(item: Change, codes, undo):
     owner, name, before, after = item.owner, item.name, item.before, item.after
     if name == "__doc__" and isinstance(before or after, ast.Expr):
@@ -375,9 +424,14 @@ def _replace(item: Change, codes, undo):
                 plugin = owner.__name__.split(".")[1]
                 _install(item, _Link(call.args[0].value, plugin), undo)
                 return
-        if before is not None and vars(owner).get(name) != _literal(before.value):
+        if before is None and isinstance(owner, type) and isinstance(after.value, ast.Call):
+            event = _new_event(item, after.value)
+            if event is not None:
+                _install(item, event, undo)
+                return
+        if before is not None and vars(owner).get(name) != _declaration(item.module, before.value):
             raise ValueError(f"运行时已更改 {name}，保留当前值")
-        _install(item, _literal(after.value), undo)
+        _install(item, _declaration(item.module, after.value), undo)
         return
     qualname = name if owner is item.module else f"{owner.__qualname__}.{name}"
     # 同一属性的 getter 和 setter 有相同的限定名。用声明行区分，包含装饰器起始行。
@@ -509,10 +563,26 @@ def _apply_batch(name, directory, paths, reload, record):
         batch.update(_retry.get(directory, ()))
         if not manual:
             _retry[directory] = batch
-        changes, snapshots, reload_entry = _plan(name, directory, batch)
+        try:
+            changes, snapshots, reload_entry = _plan(name, directory, batch)
+        except SyntaxError as exc:
+            if exc.filename and Path(exc.filename).is_relative_to(directory):
+                record.update(file=str(Path(exc.filename).relative_to(directory)), line=exc.lineno, reason="syntax_error")
+            raise
         record.update(files=len(snapshots), definitions=len(changes), stage="definitions")
         for item, codes in changes:
-            _replace(item, codes, undo)
+            try:
+                _replace(item, codes, undo)
+            except Exception:
+                node = item.after or item.before
+                reason = "definition_rejected"
+                if isinstance(node, ast.ImportFrom):
+                    reason = "import_unavailable"
+                elif isinstance(getattr(node, "value", None), ast.Call):
+                    reason = "unsupported_initializer"
+                record.update(file=str(Path(item.module.__file__).resolve().relative_to(directory)),
+                              line=getattr(node, "lineno", None), symbol=item.name[:128], reason=reason)
+                raise
         action = bundled()[name]["system_services"].get("refresh")
         if action and changes:
             from drifox_zero.application import _resolve

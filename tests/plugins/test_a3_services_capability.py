@@ -31,13 +31,24 @@ class _FakeSubAgentManager:
 
 _WINDOW_ID = "win-a3"
 
-@pytest.fixture(autouse=True, scope="module")
-def _clean_window_services():
-    """模块结束后摘掉子智能体窗口服务（避免污染其他测试）。"""
-    yield
-    from plugins.qt_frontend.window_services import get_window_services
+@pytest.fixture(autouse=True)
+def _subagent_service(monkeypatch):
+    """隔离注册表，由工具运行时按执行器作用域访问子代理服务。"""
+    from drifox_zero.capabilities.bootstrap import ensure_registered
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
-    get_window_services().drop_window(_WINDOW_ID)
+    registry = CapabilityRegistry()
+    monkeypatch.setattr(CapabilityRegistry, "_instance", registry)
+    ensure_registered("ui")
+    ensure_registered("tool")
+    managers = {_WINDOW_ID: _FakeSubAgentManager()}
+    registry.register(
+        "service.system-subagent:runtime",
+        lambda host: managers.get,
+        surface="ui",
+        owner="system-subagent",
+        experimental=True,
+    )
 
 
 def _make_executor(tmp_path) -> ToolExecutor:
@@ -46,13 +57,7 @@ def _make_executor(tmp_path) -> ToolExecutor:
     executor._builtin_tools = _FakeBT()
     executor._workdir = str(tmp_path)
     executor._call_id = "call-1"
-    # 子智能体管理器归插件：经窗口服务表按 window_id 提供
     executor._backend = SimpleNamespace(_window_id=_WINDOW_ID)
-    from plugins.qt_frontend.window_services import get_window_services
-
-    get_window_services().register(
-        "subagent", _FakeSubAgentManager(), plugin_name="system-subagent", window_id=_WINDOW_ID
-    )
     executor._window_state = {}
     executor._window_state_lock = threading.Lock()
     return executor

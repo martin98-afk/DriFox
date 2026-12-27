@@ -30,15 +30,15 @@ class ContextRun:
                 raise TimeoutError(name)
             time.sleep(0.025)
 
-    def configure(self, config):
-        config["LLM"]["ModelOverrides"] = overrides(1_048_576)
+    def configure(self, config, *, window=1_048_576, percent=85):
+        config["LLM"]["ModelOverrides"] = overrides(window)
         path = self.data / "plugin_data/system-context/config.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         write(
             path,
             json.dumps(
                 dict(
-                    codex_auto_compact_limit=85,
+                    codex_auto_compact_limit=percent,
                     codex_compact_unit="percent",
                     codex_effective_percent=95,
                     codex_model_summary=True,

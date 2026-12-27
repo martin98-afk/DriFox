@@ -145,6 +145,8 @@ class Bridge:
             return encode({"id": message_id, "result": result})
         except PermissionError:
             code = "session_unavailable"
+        except BlockingIOError:
+            code = "session_busy"
         except (ValueError, KeyError, TypeError, RecursionError):
             code = "invalid_request"
         except TimeoutError:

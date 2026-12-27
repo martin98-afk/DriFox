@@ -7,6 +7,7 @@ __pycache__/
 env/
 venv/
 .venv/
+.venv-server/
 *.egg-info/
 build/
 
@@ -38,6 +39,7 @@ docs/perf/*
 !docs/perf/session-storage.md
 docs/plugins/*
 !docs/plugins/drifox-zero.md
+!docs/plugins/frontend.md
 !docs/plugins/gateway-platforms.md
 !docs/plugins/runtime-engines.md
 !docs/plugins/ui-modules.md

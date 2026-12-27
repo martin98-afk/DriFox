@@ -100,9 +100,9 @@ def open_owned(backend, owner, session_id="", *, title="", project="默认项目
             queued=snap["queued"],
         )
         if usage and config:
-            from ..context.budget import compute_usage, resolve_context_budget
+            from ..context.usage import session_usage
 
-            data["usage"] = compute_usage(session.get_context_messages(), resolve_context_budget(config))
+            data["usage"] = session_usage(backend, session, config)
         return data
 
     def configure(*, model=None, agent=None, clear=False):

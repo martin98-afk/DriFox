@@ -1490,9 +1490,21 @@ def _is_hook_message(msg: Dict[str, Any]) -> bool:
     return False
 
 
+def extract_subagent_quote_meta(message: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """返回可渲染的回信数据。具体卡片和增量渲染逻辑留在前端。"""
+    from .subagent_quote import extract_quote_meta
+
+    return extract_quote_meta(message)
+
+
 def group_messages_for_display(
     messages: List[Dict[str, Any]], *, consolidated: bool = False, compaction_cache: Dict[str, Any] | None = None
 ) -> List[List[Dict[str, Any]]]:
+    from .subagent_quote import (
+        QUOTE_HOOK_EVENTS as _SUBAGENT_QUOTE_HOOK_EVENTS,
+        make_quote_projection as _subagent_quote_projection,
+    )
+
     canonical_messages = messages if consolidated else consolidate_messages(messages or [])
     batches: List[List[Dict[str, Any]]] = []
     current_batch: List[Dict[str, Any]] = []
@@ -1556,6 +1568,8 @@ def group_messages_for_display(
             ]
         )
 
+    pending_quotes: List[Dict[str, Any]] = []
+
     for msg in canonical_messages:
         role = msg.get("role")
         if role == "system":
@@ -1569,21 +1583,52 @@ def group_messages_for_display(
                 batches.append(current_batch)
                 current_batch = []
             continue
+        # 子代理投递给主智能体的消息：在上下文原位插为「内联引用段」块，
+        # 不切分前后 OPEN assistant 批次（复用同一张助手卡渲染 custom 块），
+        # 也不再触发当前的 output_phase 聚合将其归为过程文本。
+        if role == "user" and (
+            msg.get("_subagent_mail") or (msg.get("_hook_event") in _SUBAGENT_QUOTE_HOOK_EVENTS and _is_hook_message(msg))
+        ):
+            meta = extract_subagent_quote_meta(msg)
+            if meta is not None:
+                proj = _subagent_quote_projection(meta, msg)
+                if current_batch:
+                    current_batch.append(proj)
+                else:
+                    pending_quotes.append(proj)
+            continue
         # 跳过 hook 内部通知消息（如 SessionStart、PostToolUse 等），
         # 不显示为消息卡片。
         if _is_hook_message(msg):
             continue
         if role == "user":
+            if pending_quotes:
+                _flush_orphan_quotes(batches, pending_quotes)
             if current_batch:
                 batches.append(current_batch)
                 current_batch = []
             batches.append([msg])
             continue
+        if pending_quotes and not current_batch:
+            current_batch.extend(pending_quotes)
+            pending_quotes = []
         current_batch.append(msg)
 
     if current_batch:
         batches.append(current_batch)
+    if pending_quotes:
+        _flush_orphan_quotes(batches, pending_quotes)
     return batches
+
+
+def _flush_orphan_quotes(batches: List[List[Dict[str, Any]]], pending: List[Dict[str, Any]]) -> None:
+    """孤儿信（前后没有非工具流 assistant 紧邻）保持 user / assistant 批次交替。"""
+    for proj in pending:
+        if batches and batches[-1] and batches[-1][0].get("role") != "user":
+            batches[-1].append(proj)
+        else:
+            batches.append([proj])
+    pending.clear()
 
 
 def _prune_tool_content_for_api(content: str) -> str:

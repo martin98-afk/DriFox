@@ -148,6 +148,14 @@ def test_history_manager_unknown_flag_stays_none():
     assert resolved["last_api_prompt_from_usage"] is None
 
 
+def test_sql_usage_flags_are_restored_as_tristate_booleans():
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+
+    for raw, expected in ((None, None), (0, False), (1, True)):
+        session = ChatSession.from_dict({"last_api_prompt_from_usage": raw})
+        assert session.last_api_prompt_from_usage is expected
+
+
 def test_sql_tri_state_mapping():
     """落库映射：True→1 / False→0 / None→NULL"""
     from plugins.session_storage.store.session_repository import _to_sql_bool_or_null
@@ -253,3 +261,33 @@ def test_calibration_not_updated_when_messages_grew():
         from_api=True,
     )
     assert session.token_calibration == 0.0
+
+
+def test_detached_usage_keeps_measurement_when_engine_has_no_snapshot():
+    """IM 和独立前端可使用没有实现用量快照的会话引擎。"""
+    from plugins.conversation_engine.core.context.usage import session_usage
+    from plugins.conversation_engine.core.conversation.backend import ChatBackend
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+
+    session = ChatSession()
+    session.add_user_message("开头")
+    session.record_prompt_usage(341000, True)
+    config = {"模型名称": "example", "上下文长度": 550000}
+    backend = ChatBackend()
+    runner = SimpleNamespace(engine=SimpleNamespace())
+    backend._session_runners[session.session_id] = runner
+    try:
+        for engine in (
+            SimpleNamespace(),
+            SimpleNamespace(get_context_usage_snapshot=lambda *a, **kw: {"incomplete": True}),
+        ):
+            runner.engine = engine
+            snapshot = session_usage(backend, session, config)
+            assert snapshot["used_tokens"] == 341000
+            assert snapshot["from_api"] is True
+        session.record_prompt_usage(341000, False)
+        local = session_usage(backend, session, config)
+        assert 0 < local["used_tokens"] < 100
+        assert local["from_api"] is False
+    finally:
+        backend._session_runners.pop(session.session_id)

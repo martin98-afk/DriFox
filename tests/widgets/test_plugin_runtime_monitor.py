@@ -67,6 +67,20 @@ def test_monitor_live_inspection_and_navigation(page, qtbot):
     assert view._detail.current_scroll() is view._detail._pages["about"]
 
 
+def test_reopen_and_hot_refresh_repair_stale_orientation(page, qapp):
+    view, _ = page
+    view._monitor_button.click()
+    qapp.processEvents()
+    monitor = view._monitor
+    monitor._split.setOrientation(Qt.Vertical)
+    monitor.back.emit()
+    view._monitor_button.click()
+    assert monitor._split.orientation() == Qt.Horizontal
+    monitor._split.setOrientation(Qt.Vertical)
+    monitor.refresh_live()
+    assert monitor._split.orientation() == Qt.Horizontal
+
+
 def test_monitor_failure_is_not_an_empty_healthy_list(page, monkeypatch):
     from plugins.qt_frontend import dependencies
 
@@ -101,6 +115,12 @@ def test_monitor_keeps_form_and_selection_and_works_at_compact_width(page, qapp,
         view.reload()
         qapp.processEvents()
         assert monitor._selected() == selected
+        assert monitor._split.orientation() == (Qt.Horizontal if width > 900 else Qt.Vertical)
+        assert monitor._metrics.isVisible() == (height >= 460)
+        assert monitor._summary.isVisible() == (height < 460)
+        assert "57" in monitor._metrics.accessibleName()
+        assert selected in monitor._detail.toPlainText()
+        assert monitor._detail.isVisible() and monitor._split.sizes()[1] >= 60
         assert view.rect().contains(monitor.geometry())
         assert monitor._table.viewport().width() > 0 and monitor._detail.viewport().height() > 0
         assert not monitor.grab().isNull()

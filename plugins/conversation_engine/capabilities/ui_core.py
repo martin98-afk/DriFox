@@ -499,6 +499,7 @@ def _session_control(host: Any):
         expected_session_id: str = "",
         attachments=None,
         event_id: str = "",
+        subagent_mail=None,
     ) -> bool:
         if event_id:
             if not expected_session_id or not str(text or "").strip():
@@ -533,6 +534,7 @@ def _session_control(host: Any):
                             event_id=str(event_id),
                             hook_event=hook_event,
                             expected_session_id=str(expected_session_id),
+                            **({'subagent_mail': subagent_mail} if isinstance(subagent_mail, dict) else {}),
                         )
                     )
                 except Exception as e:  # noqa: BLE001 - 收件箱保留事件等待重试
@@ -581,6 +583,7 @@ def _session_control(host: Any):
                             "_delivery_id": event_id,
                             "_delivery_session_id": expected_session_id,
                             "_hook_injected": True,
+                            **({"_subagent_mail": dict(subagent_mail)} if isinstance(subagent_mail, dict) else {}),
                         },
                     )
                     if not accepted:

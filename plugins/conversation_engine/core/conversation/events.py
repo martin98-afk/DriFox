@@ -34,7 +34,9 @@ QUESTION_ANSWERED = "question_answered"  # payload: {"answer": str}
 # ── 其它 ──
 ERROR = "error"  # payload: {"message": str}
 MESSAGES_UPDATED = "messages_updated"
-CONTEXT_UPDATED = "context_updated"  # payload: {"token_count": int, "limit": int}
+SUBAGENT_MAIL_DELIVERED = "subagent_mail_delivered"  # payload: delivery_id, mail
+CONTEXT_UPDATED = "context_updated"  # token_count, limit, from_api
+CONTEXT_ACTIVITY = "context_activity"  # kind, model, trigger 和压缩统计
 
 # 活动表订阅方（活动会话条 / 历史页角标）使用的事件类型
 ACTIVITY_CHANGED = "activity_changed"

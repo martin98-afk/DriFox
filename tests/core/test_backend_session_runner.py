@@ -279,6 +279,36 @@ def _wait_until(predicate, timeout: float = 2.0) -> bool:
     return predicate()
 
 
+@pytest.mark.parametrize("existing", [True, False])
+def test_runner_context_usage_is_session_owned_and_survives_without_ui(qapp, existing):
+    backend, service, foreground, background, engines = _make_backend()
+    history = _FakeHistory()
+    if not existing:
+        history.update_session_by_id = lambda *a, **k: False
+    backend._history_manager = history
+    sid = background.session_id
+    seen = []
+    service.subscribe(sid, lambda _, event: seen.append(event))
+    backend.send_to_session(sid, "start", session=background)
+    engine = engines[sid]
+    background.add_user_message("start")
+    engine.emit("context_updated", 342189, 522500, True)
+    assert seen[-1]["type"] == ev.CONTEXT_UPDATED and seen[-1]["from_api"]
+    assert background.last_api_prompt_tokens == 342189
+    assert background.last_api_message_count == 1 and background.last_api_prompt_from_usage
+    assert foreground.last_api_prompt_tokens == 0
+    engine.emit("context_activity", {"kind": "running", "model": "test", "token": "private"})
+    assert seen[-1]["type"] == ev.CONTEXT_ACTIVITY
+    assert service.frontend_snapshot(sid)["context_activity"] == {"kind": "running", "model": "test"}
+    engine.emit("context_activity", {"kind": "model", "trigger": "window", "content": "private"})
+    assert "content" not in seen[-1] and seen[-1]["kind"] == "model"
+    engine.emit("context_updated", 14125, 522500, True)
+    engine.emit("stream_finished", "done")
+    assert service.frontend_snapshot(sid)["context_activity"] is None
+    saved = history.updated[-1][-1] if existing else history.saved[-1][-1]
+    assert saved["last_api_prompt_tokens"] == 14125 and saved["last_api_prompt_from_usage"] is True
+
+
 def test_runner_messages_updated_merges_and_persists_session(qapp):
     backend, svc, sa, sb, engines = _make_backend()
     hm = _FakeHistory()

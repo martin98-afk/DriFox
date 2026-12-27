@@ -4,7 +4,7 @@ from PyQt5.QtCore import QEvent, QSignalBlocker, Qt, QTimer, pyqtSignal
 from PyQt5.QtWidgets import (
     QAbstractItemView,
     QHBoxLayout,
-    QPlainTextEdit,
+    QTextEdit,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
@@ -85,7 +85,7 @@ class PluginRuntimeMonitor(QWidget):
         self._table.currentCellChanged.connect(self._selection_changed)
         self._table.cellDoubleClicked.connect(self._open_selected)
         self._table.installEventFilter(self)
-        self._detail = QPlainTextEdit(splitter)
+        self._detail = QTextEdit(splitter)
         self._detail.setAccessibleName("选中插件的运行详情")
         self._detail.setReadOnly(True)
         self._detail.setMinimumHeight(44)
@@ -115,7 +115,10 @@ class PluginRuntimeMonitor(QWidget):
     def refresh_style(self):
         _apply_font(self)
         from ....utils.design_tokens import card_container_surface_color
+        from .monitor_dashboard import install, styles
         from .monitor_table import MonitorCell, MonitorHeader
+
+        install(self)
 
         self.setObjectName("pluginRuntimeMonitor")
         self.setAttribute(Qt.WA_StyledBackground, True)
@@ -133,20 +136,37 @@ class PluginRuntimeMonitor(QWidget):
         self.setStyleSheet(
             f"QWidget#pluginRuntimeMonitor {{background:{surface};}}"
             f"QWidget#pluginRuntimeMonitor QLabel {{color:{Colors.TEXT_PRIMARY};}}"
-            f"QTableWidget, QPlainTextEdit {{background:{Colors.CARD_BG.format(alpha=245)};"
+            f"QTableWidget, QTextEdit {{background:{Colors.CARD_BG.format(alpha=245)};"
             f"color:{Colors.TEXT_PRIMARY};border:1px solid {Colors.BORDER};border-radius:8px;}}"
-            "QTableWidget {outline:none;} QPlainTextEdit {padding:6px 10px;}"
+            "QTableWidget {outline:none;} QTextEdit {padding:6px 10px;}"
             "QSplitter::handle {background:transparent;}"
+            + styles()
             + get_unified_scrollbar_style(8)
         )
         self._last_rows = None
 
+    def resizeEvent(self, event):  # noqa: N802
+        super().resizeEvent(event)
+        if "_split" in self.__dict__:
+            from .monitor_dashboard import adapt
+
+            adapt(self)
+
+    def _sync_layout(self):
+        from .monitor_dashboard import adapt
+
+        if "_split" not in self.__dict__:
+            self.refresh_style()
+        adapt(self)
+
     def refresh_live(self):
         self.refresh_style()
+        self._sync_layout()
         self.refresh()
 
     def showEvent(self, event):  # noqa: N802
         super().showEvent(event)
+        self._sync_layout()
         self.refresh()
         self._timer.start()
 
@@ -189,6 +209,9 @@ class PluginRuntimeMonitor(QWidget):
                 report = dependencies.inspect_plugins("overview", page=1, **params)
         except Exception as exc:
             self._summary.setText(f"运行监控不可用（{type(exc).__name__}），请核对宿主服务与授权后刷新")
+            self._summary.setProperty("failed", True)
+            self._summary.show()
+            self._metrics.hide()
             self._position.clear()
             self._previous.setEnabled(False)
             self._next.setEnabled(False)
@@ -201,7 +224,10 @@ class PluginRuntimeMonitor(QWidget):
             f"插件  <b>{stats['plugins']}</b>　　需关注 {stats['attention']}　　托管资源  <b>{stats['resources']}</b>　　"
             + (f"任务  <b>{active}</b> 运行 / <b>{queued}</b> 排队" if active or queued else "暂无运行任务")
         )
-        self._position.setText(f"第 {self._page} 页 · {report['total']} 项")
+        from .monitor_dashboard import summary
+
+        summary(self, stats, active, queued)
+        self._position.setText(f"{self._page} / {max(1, (report['total'] + 29) // 30)} 页  ·  {report['total']} 项")
         self._previous.setEnabled(self._page > 1)
         self._next.setEnabled(report["has_more"])
         self._set_rows(report["items"])
@@ -236,7 +262,7 @@ class PluginRuntimeMonitor(QWidget):
                         elif col == 1:
                             item.setToolTip(_RUNTIME_TEXT[row["state"]])
                             tone = "ok" if row["state"] == "active" else "muted"
-                            if row["attention"]:
+                            if row["attention"] and row["state"] != "active":
                                 tone = "alert"
                         elif col == 4 and value != "—":
                             tone = "alert"
@@ -263,24 +289,30 @@ class PluginRuntimeMonitor(QWidget):
         self._open.setEnabled(bool(name))
         if not name:
             self._more.hide()
+            self._detail.setProperty("markup", None)
             self._detail.setPlainText("没有匹配的插件")
             return
         try:
             report = dependencies.inspect_plugins("detail", plugin=name, page=self._detail_page, limit=30)
         except Exception as exc:
             self._more.hide()
+            self._detail.setProperty("markup", None)
             self._detail.setPlainText(f"无法读取 {name} 的运行详情（{type(exc).__name__}）")
             return
         self._has_more_detail = report["has_more"]
         self._more.setVisible(self._has_more_detail or self._detail_page > 1)
         self._more.setText("更多详情" if report["has_more"] else "首屏详情")
         text = _describe(report)
-        if self._detail.toPlainText() != text:
+        from .monitor_dashboard import detail_html
+
+        markup = detail_html(report, text)
+        if self._detail.property("markup") != markup or self._detail.property("pageKey") != f"{name}:{self._detail_page}":
             scroll = self._detail.verticalScrollBar()
             key = f"{name}:{self._detail_page}"
             position = scroll.value() if self._detail.property("pageKey") == key else 0
             self._detail.setProperty("pageKey", key)
-            self._detail.setPlainText(text)
+            self._detail.setProperty("markup", markup)
+            self._detail.setHtml(markup)
             scroll.setValue(position)
 
 
@@ -300,6 +332,19 @@ def _describe(data):
             stage = stages.get(receipt["stage"], receipt["stage"])
             result = f"{stage}失败（{receipt['error_type']}），仍用旧版"
         lines.append(f"热更新 · 第 {receipt['generation']} 代 · {result}")
+        if receipt.get("file"):
+            location = receipt["file"]
+            if receipt.get("line"):
+                location += f":{receipt['line']}"
+            lines.append(f"失败位置：{location} {receipt.get('symbol', '')}".rstrip())
+            reasons = {
+                "unsupported_initializer": "不支持在线执行该初始化表达式",
+                "definition_rejected": "定义不兼容或运行时绑定已改变",
+                "syntax_error": "源码存在语法错误",
+                "import_unavailable": "依赖模块或导出尚未加载",
+            }
+            if receipt.get("reason") in reasons:
+                lines.append(reasons[receipt["reason"]])
     if data["reason"]:
         lines.append(data["reason"])
     for key, reason in data["issues"].items():

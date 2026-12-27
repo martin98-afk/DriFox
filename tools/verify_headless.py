@@ -67,7 +67,11 @@ def _model(root, requests):
     from tools.verify_zero_mailbox import Mailbox, START, TASK
     from tools.verify_zero_subagent import Delegation, PROMPT
 
-    delegate = Delegation(Path(__file__).resolve().parents[1], root)
+    from tools.verify_zero_context import ContextRun
+
+    project = Path(__file__).resolve().parents[1]
+    context = ContextRun(project, root)
+    delegate = Delegation(project, root)
     mailbox = Mailbox(root)
     interactions = []
     plain = []
@@ -80,6 +84,8 @@ def _model(root, requests):
 
         def tool_request(self, request):
             body = json.dumps(request.get("messages"), ensure_ascii=False)
+            if "verify-context-history" in body or "只总结本段已有记录" in body:
+                return context.tool_request(self, request["messages"])
             if START in body or TASK in body:
                 return mailbox.tool_request(self, request["messages"])
             if PROMPT in body or "只输出列表和总结" in body:
@@ -136,6 +142,7 @@ def _model(root, requests):
                 },
             },
         }
+        context.configure(config, window=550000, percent=62)
         write(root / "data/app.config", json.dumps(config))
         chunks = LocalModel.chunks
         write(root / "expected.txt", "".join(_split_chunks(_build_text(chunks), chunks)))
@@ -220,7 +227,8 @@ def verify(python=sys.executable, *, desktop_source=False):
             raise AssertionError((root / "qt-import.log").read_text()[-1900:])
         runtime_log = (root / "runtime.log").read_text(errors="replace")
         assert "Traceback" not in runtime_log and "Failed to cleanup" not in runtime_log, runtime_log[-2400:]
-        assert requests == ["/v1/chat/completions"] * (12 + delegate.requests + mailbox.requests), requests
+        # 独立前端的四次压缩验收请求分别准备历史、调用工具、生成摘要和继续回答。
+        assert requests == ["/v1/chat/completions"] * (12 + 4 + delegate.requests + mailbox.requests), requests
         return dict(result, model_calls=len(requests), qt_imports=0, cli=True)
 
 

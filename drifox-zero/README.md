@@ -96,4 +96,4 @@ cd drifox-zero
 python3.14 -I -S -B -c 'import sys, unittest; sys.path.insert(0, "."); unittest.main(module=None, argv=["", "discover", "-s", "tests"])'
 ```
 
-测试只依赖本目录和标准库。部署方如需额外的组件类型、入口、能力和 SDK，须在首次发现前调用 `configure(分发根)`。部署清单与热更新实例见[应用接入文档](../docs/plugins/drifox-zero.md)。
+测试只依赖本目录和标准库。部署方如需额外的组件类型、入口、能力和 SDK，须在首次发现前调用 `configure(root, mode=...)`。模式名由分发方定义。若插件声明了 `system_services.modes`，则只在匹配的模式下加载。用 `system_services.implements` 将角色映射到插件发布的服务，用 `system_services.uses` 声明需要的角色。调用方通过 `drifox_zero.application.optional(role)` 获取可选依赖，同一模式下同一角色只能有一个提供者。部署清单与热更新实例见[应用接入文档](../docs/plugins/drifox-zero.md)。

@@ -19642,6 +19642,46 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if getattr(getattr(self, "history_manager", None), "writes_message_log", False) is True:
             self._save_current_session_to_history()
 
+    def _enqueue_subagent_mail_delivery(self, session_id: str, payload: dict, *, live_inject: bool = False) -> bool:
+        """处理一条已投递的子代理通知。
+
+        返回 True 表示已即时上屏显示（或已被当前卡包含）。
+        live_inject=False 是底层信号回调（dispatch.Event 自动投到主线程）：
+        优先按 session.messages 的当前位置重算/追加；未落库（队列中）时先把引用段
+        追加到当前活动卡上，后续 worker 落库重建同轮次时由幂等去重避免重显。
+        """
+        from .widgets.subagent_mail import append_mail_custom_block
+
+        if getattr(self, "_is_destroyed", False) or not isinstance(payload, dict):
+            return False
+        session_id = str(session_id or "")
+        cur_sid = str(getattr(self, "_current_session_id", "") or "")
+        if not cur_sid:
+            cur = self.session_manager.get_current_session() if self.session_manager else None
+            cur_sid = str(getattr(cur, "session_id", "") or "")
+        if not session_id or session_id != cur_sid:
+            return False  # 后台会话不抢当前窗口界面，切过去时从 session.messages 正常投影
+
+        delivery_id = str(payload.get("delivery_id") or payload.get("_delivery_id") or "").strip()
+        meta = payload.get("mail") or engine_messages.extract_subagent_quote_meta(payload)
+        if not meta:
+            return False
+        target = None
+        # 优先投递给当前正在流式接收本轮输出的那张助手卡（或最新助手卡）
+        cand = getattr(self, "_current_assistant_card", None)
+        if cand is not None and self._is_widget_alive(cand) and getattr(cand, "role", "") == "assistant":
+            target = cand
+        if target is None:
+            from .widgets.ui_helpers import find_last_assistant_card
+
+            last = find_last_assistant_card(self.chat_layout)
+            if last is not None and self._is_widget_alive(last):
+                target = last
+        if target is None:
+            # 当前还没有助手卡（如空闲先收到提示，随后服务续轮创建回复卡）：等待下一轮再重建
+            return False
+        return bool(append_mail_custom_block(target, meta, delivery_id))
+
     def _on_user_added(self, session):
         if not getattr(self, "_is_destroyed", False) and self.session_manager.get_current_session() is session:
             self._commit_message_change()
@@ -22978,6 +23018,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 return
             etype = str((event or {}).get("type") or "")
         except Exception:  # noqa: BLE001 - 事件结构异常忽略
+            return
+        if etype == "subagent_mail_delivered":
+            self._enqueue_subagent_mail_delivery(session_id, event.get("payload") or {})
             return
         if etype == "run_started":
             delivery_id = event.get("delivery_id")
@@ -26714,9 +26757,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         session = self.session_manager.get_current_session()
         if session is None:
             return
-        session.last_api_prompt_tokens = token_count
-        session.last_api_message_count = len(session.messages)
-        session.last_api_prompt_from_usage = from_api
+        # 用量已由会话服务按请求归属写入。延迟到达的界面回调不能修改其它会话。
         # usage 已到达：同步刷新缓存命中，不等到工具结果或整轮结束
         self._refresh_cache_stats()
         ring = getattr(self, "context_usage_ring", None)

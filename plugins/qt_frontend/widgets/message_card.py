@@ -5389,6 +5389,18 @@ class MessageCard(SimpleCardWidget):
             return False
         return blocks[-1].get("type") == "context_activity" and blocks[-1]["event"]["kind"] == "running"
 
+    def append_subagent_mail(self, meta: dict, delivery_id: str = "") -> bool:
+        """实时流式中收到子代理来信：在当前开放正文末尾追加「内联引用段」custom 块。
+
+        与后续 continue streaming 共用同一批块序列：custom 块之后的 text 块会自然
+        排在引用段下方。幂等（按 delivery_id 去重），不重建卡片、不闪屏。
+        """
+        if self.role != "assistant" or not isinstance(meta, dict):
+            return False
+        from .subagent_mail import append_mail_custom_block
+
+        return append_mail_custom_block(self, meta, delivery_id)
+
     def update_context_activity(self, event: dict, *, history: bool = False) -> None:
         """压缩是执行过程中的独立一行，分段摘要共用同一个位置。"""
         from ..dependencies import context_activity

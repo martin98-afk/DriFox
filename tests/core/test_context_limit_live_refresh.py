@@ -314,10 +314,11 @@ def test_local_usage_waits_for_calibrated_snapshot(monkeypatch):
         _refresh_context_usage_indicator=MagicMock(),
     )
     monkeypatch.setattr(QTimer, "singleShot", lambda _, callback: callback())
+    session.record_prompt_usage(3100, True)
     OpenAIChatToolWindow._on_context_updated(window, 3200, 5000, False)
     window.context_usage_ring.set_usage.assert_not_called()
     window._refresh_context_usage_indicator.assert_called_once()
-    assert session.last_api_prompt_from_usage is False
+    assert session.last_api_prompt_tokens == 3100 and session.last_api_prompt_from_usage is True
 
 
 def test_empty_snapshot_does_not_paint_zero_and_retries(monkeypatch):

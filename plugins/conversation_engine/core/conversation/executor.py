@@ -131,7 +131,7 @@ class ConversationExecutor:
             checkpoint_callback = callbacks.get("context_checkpoint")
 
             def install_if_current(checkpoint):
-                # 取消时 disconnect 不能撤回已经排入 Qt 事件队列的信号。
+                # 取消订阅时，已排入主线程队列的回调可能仍会执行。
                 if self._current_worker is owner:
                     install(checkpoint)
                     if checkpoint_callback is not None:
@@ -337,16 +337,8 @@ class ConversationExecutor:
             self._current_worker = None
 
             if worker:
-                # 断开业务流信号，防止已取消的 worker 继续向 UI 发送事件
-                # ⚠️ 重要：保留以下 3 个"终结类"信号不断开：
-                #   - `finished`（QThread.finished）：AutoLoopWorker 的主循环
-                #     QEventLoop 依赖此信号退出 wait 状态。断开会导致 QEventLoop
-                #     永久挂起，进而触发闪退。
-                #   - `finished_with_content` / `finished_with_messages`：
-                #     AutoLoopConversationAdapter 通过回调订阅这两个信号来
-                #     set threading.Event，断开后 adapter.wait_for_completion
-                #     会永久阻塞，进而在 5 秒兜底清理时触发
-                #     "QThread: Destroyed while thread is still running"。
+                # 停止业务事件，保留 finished 及带结果的终态通知。
+                # 同步适配器依靠这些回调唤醒等待中的线程。
                 for signal_name in (
                     "retry_status",
                     "error_occurred",
@@ -442,14 +434,7 @@ class ConversationExecutor:
         return interrupted
 
     def _connect_callbacks(self, callbacks: Dict[str, Callable], direct_signals: bool = False):
-        """连接 Worker 信号到回调
-
-        direct_signals=True：强制 DirectConnection（在 worker 发射线程同步执行回调）。
-        供 EngineSession 等后台线程同步等待场景：worker 若在无 Qt 事件循环的
-        daemon 线程创建，AutoConnection 会把 finished 排队到该线程——事件永远
-        不被处理，turn() 等到超时也收不到完成信号（跨线程队列黑洞）。
-        回调方（_SyncAdapter）仅 set Event/存字段，线程安全。
-        """
+        """绑定工作线程事件。同步等待的客户端直接在工作线程接收线程安全的回调。"""
         if not self._current_worker:
             return
 

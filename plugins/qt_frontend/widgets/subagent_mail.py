@@ -1,0 +1,78 @@
+"""把子代理事件追加到桌面消息卡，保留流式块和工具锚点。"""
+
+from __future__ import annotations
+
+from typing import Any, Dict
+
+
+def _card_has_delivery(card: Any, delivery_id: str) -> bool:
+    blocks = getattr(card, "_content_data", None) or getattr(card, "_pending_content", None)
+    if not isinstance(blocks, list):
+        return False
+    for block in blocks:
+        if not isinstance(block, dict) or block.get("type") != "custom":
+            continue
+        if str(block.get("_delivery_id") or "") == delivery_id:
+            return True
+        data = block.get("data")
+        if block.get("custom_type") == "subagent_mail" and isinstance(data, dict):
+            if str(data.get("event_id") or "") == delivery_id:
+                return True
+    return False
+
+
+def append_mail_custom_block(
+    card: Any, meta: Dict[str, Any], delivery_id: str = "", *, immediate_end: bool = True
+) -> bool:
+    """把「内联引用段 custom 块」原地追加到卡片 _content_data 末尾（引用稳定）。
+
+    与 MessageCard.append_text 原地追加块同理：不调用 set_content / ensure_content_blocks
+    重建字典列表，保住流式期间 ``_tool_anchor_refs`` 对既有块对象的引用身份。
+    """
+    if not isinstance(meta, dict) or not meta.get("body"):
+        return False
+    delivery_id = str(delivery_id or meta.get("event_id") or "")
+    if delivery_id and _card_has_delivery(card, delivery_id):
+        return False
+
+    if hasattr(card, "_solidify_text_blocks"):
+        card._solidify_text_blocks()
+    cd = getattr(card, "_content_data", None)
+    block: Dict[str, Any] = {
+        "type": "custom",
+        "custom_type": "subagent_mail",
+        "data": dict(meta),
+        "_delivery_id": delivery_id,
+    }
+    if not isinstance(cd, list):
+        cd = []
+        card._content_data = cd
+    elif not cd:
+        # 若卡片还没渲染、缓冲在 _pending_content，把缓冲内容迁移到 _content_data 保持一致
+        pc = getattr(card, "_pending_content", None)
+        if isinstance(pc, list) and pc:
+            cd.extend(dict(x) if isinstance(x, dict) else x for x in pc)
+            card._pending_content = pc
+    cd.append(block)
+
+    if hasattr(card, "_dismiss_waiting_indicator"):
+        card._dismiss_waiting_indicator()
+    viewer = getattr(card, "viewer", None)
+    lazy_rendered = getattr(card, "_lazy_rendered", False)
+    if lazy_rendered and viewer is not None:
+        # 非 v2 纯 markdown 增量模式：更新 markdown 缓存来保证 book keeping 正确
+        if hasattr(viewer, "_markdown_text") and hasattr(viewer, "set_text") and not getattr(viewer, "_render_v2", True):
+            from ..dependencies import engine_messages
+
+            rendered = engine_messages.content_to_markdown(cd)
+            viewer._markdown_text = rendered
+            viewer.set_text(rendered)
+        elif hasattr(card, "_render_tool_progress"):
+            card.viewer._lazy_markdown_cb = card._build_incremental_md
+            card._render_tool_progress(immediate=immediate_end)
+    else:
+        card._pending_content = cd
+    if hasattr(card, "_height_cache") and isinstance(card._height_cache, dict):
+        card._height_cache.clear()
+    card._content_just_loaded = True
+    return True

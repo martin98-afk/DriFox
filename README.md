@@ -120,6 +120,8 @@ uv run python main.py
 
 插件引擎 [drifox-zero](drifox-zero/README.md) 可以独立运行。桌面界面位于 `plugins/qt_frontend/`，对话和会话由 `plugins/conversation_engine/` 提供。参见[插件架构与 Qt 热重载](docs/plugins/drifox-zero.md)。
 
+只运行对话和已启用的 IM 时，可用 `uv run --no-default-groups python cli.py serve`。Electron 主进程可以用标准输入输出接入，移动客户端可以通过受保护的本机 HTTP 接口接入。两者共用会话命令、状态和事件，详见[接入其它前端](docs/plugins/frontend.md)。
+
 配置好模型后，可以从终端对当前目录提问。加上 `--jsonl` 会逐行输出工具调用和回复等事件。
 
 ```bash

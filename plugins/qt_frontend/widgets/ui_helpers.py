@@ -1680,6 +1680,18 @@ def render_batch_to_assistant_card(assistant_card, batch: list, immediate_render
     phase_aware = getattr(getattr(assistant_card, "_output_mode", None), "uses_phases", False)
     phases = _infer_history_phases(batch) if phase_aware else {}
     for index, msg in enumerate(batch):
+        if msg.get("_subagent_quote"):
+            meta = msg.get("_quote_meta") or {}
+            if meta.get("body"):
+                assistant_card.append_history_blocks([
+                    {
+                        "type": "custom",
+                        "custom_type": "subagent_mail",
+                        "data": meta,
+                        "_delivery_id": str(msg.get("_quote_delivery_id") or meta.get("event_id") or ""),
+                    }
+                ])
+            continue
         if msg.get("role") == "assistant":
             # 跳过 hook 消息（内部通知不显示到 UI，仅用于 LLM 上下文）
             if _is_hook_message_ui(msg):

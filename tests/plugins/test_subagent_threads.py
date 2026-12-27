@@ -666,7 +666,10 @@ def test_subagent_delivery_id_is_not_a_user_turn(manager):
     assert "_turn_id" not in message
     assert not counts_as_session_input(message)
     assert find_turn_index([message], "event-1") is None
-    assert group_messages_for_display([message]) == []
+    # 内联引用段展示：只出 assistant 展示块，不占 user round
+    _qb = group_messages_for_display([message])
+    assert len(_qb) == 1 and _qb[0][0].get('_subagent_quote') is True
+    assert all(m.get('role') != 'user' for b in _qb for m in b)
     assert counts_as_session_input({"role": "user", "content": "真实用户", "_turn_id": "user-1"})
 
 

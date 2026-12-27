@@ -161,6 +161,39 @@ class SourceTests(unittest.TestCase):
         self.assertTrue(self.refresh())
         self.assertEqual(self.reloads, ["entry"])
 
+    def test_immutable_declarations_and_rejection_location(self):
+        import re
+
+        self.view.re = re
+        updated = SOURCE + 'EVENTS = frozenset({"start", "stop"})\nPATTERN = re.compile("a.b", re.DOTALL)\n'
+        self.make_file("view.py", updated)
+        self.assertTrue(self.refresh(self.path))
+        self.assertIsInstance(self.view.EVENTS, frozenset)
+        self.assertTrue(self.view.PATTERN.match("a\nb"))
+        self.make_file("view.py", updated + 'BAD = cache.clear()\n')
+        with self.assertRaises(ValueError):
+            self.refresh(self.path)
+        result = live_source.reload_status("example")
+        self.assertEqual(result["file"], "view.py")
+        self.assertEqual(result["line"], len(updated.splitlines()) + 1)
+        self.assertEqual(result["symbol"], "BAD")
+        self.assertEqual(result["reason"], "unsupported_initializer")
+        self.assertNotIn("cache.clear", str(result))
+        self.make_file("view.py", SOURCE)
+        self.assertTrue(self.refresh(self.path))
+        self.assertNotIn("file", live_source.reload_status("example"))
+
+    def test_fake_event_and_shadowed_factories_are_never_called(self):
+        calls = []
+        self.view.dispatch = types.SimpleNamespace(Event=lambda: calls.append(1))
+        self.view.frozenset = lambda x: calls.append(2)
+        self.view.re = types.SimpleNamespace(compile=lambda x: calls.append(3))
+        for declaration in ('    signal = dispatch.Event()', 'X = frozenset({1})', 'X = re.compile("abc")'):
+            self.make_file("view.py", SOURCE + declaration + "\n")
+            with self.assertRaises(ValueError):
+                self.refresh(self.path)
+        self.assertFalse(calls)
+
     def test_reload_receipt(self):
         self.make_file("services/__init__.py", "pass\n")
         self.assertFalse(self.refresh(self.entry, accepted=False))

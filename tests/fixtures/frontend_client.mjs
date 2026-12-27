@@ -12,12 +12,39 @@ import { connectProcess } from "../../plugins/frontend-gateway/stdio.mjs"
 const expected = await readFile("expected.txt", "utf8")
 const features = ["question", "permission"]
 
+async function waitForSave(client, sid) {
+  // 终态与会话保存并行。查询轻量状态，避免长会话循环传输全文。
+  for (let i = 0; i < 250; i++) {
+    if (!(await client.status(sid)).busy) return
+    await delay(20)
+  }
+  assert.fail("会话没有在限定时间内完成保存")
+}
+
 async function desktopProcess() {
   const child = spawn(process.env.PYTHON, ["cli.py", "serve", "--stdio"], { stdio: ["pipe", "pipe", "inherit"] })
   const exited = once(child, "exit")
   try {
     const client = await connectProcess(child, features)
     assert.equal((await client.handshake()).version, 1)
+    const compacted = await readFile("context-sid", "utf8").catch(() => "")
+    if (compacted) {
+      await client.open({ session_id: compacted })
+      const restored = await client.state(compacted)
+      assert.equal(restored.usage.prompt_tokens, 14125)
+      assert.equal(restored.usage.from_api, true)
+      assert.equal(restored.usage.compaction.active, true)
+      assert.ok(restored.usage.used_tokens < 20000)
+      await client.close(compacted)
+    }
+    const mailSid = await readFile("mail-sid", "utf8").catch(() => "")
+    if (mailSid) {
+      await client.open({session_id: mailSid})
+      const { subagent_mail, messages } = await client.state(mailSid)
+      assert.deepEqual(subagent_mail.map(item => item.mail.kind), ["report", "report", "question", "final"])
+      assert.equal(messages.filter(m => m.role === "user").length, 1)
+      await client.close(mailSid)
+    }
     const sid = await readFile("sid", "utf8")
     const rows = await client.list()
     assert.equal(rows.some(row => row.session_id === sid), true, JSON.stringify(rows))
@@ -100,6 +127,8 @@ async function mobile(url) {
   const snapshot = await second.state(sid)
   assert.equal(snapshot.running, true)
   assert.ok(snapshot.stream.text.startsWith(stream))
+  assert.equal((await second.status(sid)).busy, true)
+  await assert.rejects(() => second.close(sid), { code: "session_busy" })
   seq = snapshot.seq
   stream = snapshot.stream.text
   for await (const event of second.events(sid, seq)) {
@@ -141,6 +170,7 @@ async function mobile(url) {
   assert.notEqual(imSid, sid)
   await assert.rejects(() => second.open({ session_id: imSid }), { code: "session_unavailable" })
   assert.equal((await second.list()).some(row => row.session_id === imSid), false)
+  await compression(second)
   await interactive(second)
   const basic = httpSessionClient(url, token)
   const {session_id: simple} = await basic.open({title: "纯文本前端"})
@@ -153,6 +183,7 @@ async function mobile(url) {
     }
   }
   assert.equal((await basic.state(simple)).messages.at(-1)?.content, expected)
+  await waitForSave(basic, simple)
   assert.ok((await basic.clear(simple)).accepted)
   assert.equal((await basic.state(simple)).messages.length, 0)
   await basic.close(simple)
@@ -160,15 +191,22 @@ async function mobile(url) {
   await mailbox(second)
   await second.close(sid)
   await assert.rejects(() => second.state(sid), { code: "session_unavailable" })
-  console.log(JSON.stringify({ http: true, auth: true, seq, chars: stream.length, reconnected: true, cancelled, im: true, question: true, permissions: 2, text_only: true, subagent: true, mailbox: true }))
+  console.log(JSON.stringify({ http: true, auth: true, seq, chars: stream.length, reconnected: true, cancelled, im: true, question: true, permissions: 2, text_only: true, subagent: true, mailbox: true, context: true }))
 }
 
 async function mailbox(client) {
   const {session_id: sid} = await client.open({title: "父子回信"})
   await client.send(sid, "主会话投递验收", "mail")
-  const sources = [], completed = []
+  const sources = [], completed = [], deliveries = []
   for await (const event of client.events(sid)) {
     assert.ok(!["error", "permission_requested", "question_requested"].includes(event.type), JSON.stringify(event))
+    if (event.type === "subagent_mail_delivered") {
+      const { delivery_id, mail } = event.payload
+      assert.ok(delivery_id && mail.body)
+      assert.equal(event.session_id, sid)
+      assert.equal(event.payload.content, undefined)
+      deliveries.push([delivery_id, mail.kind])
+    }
     if (event.type === "run_started") sources.push(event.source || "user")
     if (event.type !== "run_finished") continue
     assert.ok(event.ok)
@@ -186,12 +224,18 @@ async function mailbox(client) {
       assert.deepEqual(sources, ["user", "SubAgentMessage", "SubAgentMessage", "SubAgentFinished"])
       assert.equal(new Set(completed).size, 4)
       assert.equal(snapshot.messages.filter(m => m.role === "user").length, 1)
+      assert.deepEqual(deliveries.map(row => row[1]), ["report", "report", "question", "final"])
+      assert.equal(new Set(deliveries.map(row => row[0])).size, 4)
+      assert.deepEqual(snapshot.subagent_mail.map(item => [item.delivery_id, item.mail.kind]), deliveries)
+      assert.ok(snapshot.subagent_mail.every(item => item.before_index <= snapshot.messages.length))
+      await writeFile("mail-sid", sid)
       break
     } else {
       assert.match(reply, /主会话已回答问题/)
       await writeFile("data/finish", "yes")
     }
   }
+  await waitForSave(client, sid)
   await client.close(sid)
 }
 
@@ -216,6 +260,50 @@ async function delegate(client) {
   assert.equal(state.running, false)
   assert.equal(state.messages.filter(m => m.role === "assistant" && m.content?.includes("main.py")).length, 1)
   assert.equal(late.events.some(e => e.type === "run_started"), false)
+  await waitForSave(client, sid)
+  await client.close(sid)
+}
+
+async function compression(client) {
+  const { session_id: sid } = await client.open({ title: "上下文压缩" })
+  const events = []
+  let after = 0
+  for (const text of ["verify-context-history", "读取一次目录并继续处理当前任务"]) {
+    const { request_id } = await client.send(sid, text)
+    await writeFile("data/changed", "1")
+    for await (const event of client.events(sid, after)) {
+      after = event.seq
+      if (event.type === "context_activity") {
+        assert.equal(event.request_id, request_id)
+        events.push(event.kind)
+        if (event.kind === "running") {
+          const state = await client.state(sid)
+          assert.equal(state.context_activity.kind, "running")
+          assert.equal(state.usage.prompt_tokens, 342189)
+          await writeFile("data/running", "1")
+        }
+      }
+      if (event.type === "run_finished") {
+        assert.equal(event.ok, true)
+        break
+      }
+      assert.notEqual(event.type, "error", JSON.stringify(event))
+    }
+  }
+  assert.deepEqual(events, ["running", "model"])
+  const state = await client.state(sid)
+  assert.equal(state.context_activity, null)
+  assert.equal(state.usage.from_api, true)
+  assert.equal(state.usage.prompt_tokens, 14125)
+  assert.ok(state.usage.used_tokens >= 14125 && state.usage.used_tokens < 20000)
+  assert.equal(state.usage.budget_tokens, 522500)
+  assert.equal(state.usage.compaction.active, true)
+  assert.equal(state.usage.compaction.trigger, "window")
+  assert.equal(state.messages.at(-1)?.content, "在同一轮中完成了目录检查。")
+  const proof = JSON.parse(await readFile("data/proof.json", "utf8"))
+  assert.ok(!proof.old && proof.summary && proof.tool)
+  await writeFile("context-sid", sid)
+  await waitForSave(client, sid)
   await client.close(sid)
 }
 
@@ -265,6 +353,14 @@ async function resumeViaHttp() {
     const { url } = JSON.parse(value)
     const client = httpSessionClient(url, token, features)
     await client.handshake()
+    const mailSid = await readFile("mail-sid", "utf8").catch(() => "")
+    if (mailSid) {
+      await client.open({session_id: mailSid})
+      const { subagent_mail, messages } = await client.state(mailSid)
+      assert.deepEqual(subagent_mail.map(item => item.mail.kind), ["report", "report", "question", "final"])
+      assert.equal(messages.filter(m => m.role === "user").length, 1)
+      await client.close(mailSid)
+    }
     const sid = await readFile("sid", "utf8")
     const im = await readFile("data/delivered", "utf8")
     const rows = await client.list()

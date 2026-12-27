@@ -1,19 +1,8 @@
 # -*- coding: utf-8 -*-
-"""
-PluginHostService — 应用级插件宿主服务（一个应用一个实例）
+"""应用级插件宿主。桌面和无窗口入口共享一套发现、加载及资源回收流程。
 
-历史问题：插件系统寄生在 ChatBackend（每 tab 一个）——watcher 线程用类级
-标志/引用计数伪装单例、闭包持有首个 backend、广播需遍历活跃 backend 打补丁
-（T3/P1/P5e 系列修复皆源于此）。
-
-修复：插件基础设施整体上移本服务（QObject 应用级单例，TabManagerWindow 持有）：
-- PluginManager 初始化（系统+用户插件发现、AgentManager 重载）
-- watchfiles 文件监听（watcher 线程、变更识别、去重、抑制窗口合并）
-- 热重载调度（debounce / 精准重载 / 新插件注册 / 卸载清理）
-- MCP 自动发现 + 连接
-- PluginChanged hook 触发 + UI 广播（plugin_changed 信号，各窗口直连）
-
-生命周期由 TabManagerWindow 驱动：__init__ → ensure_started()；cleanup() → stop()
+桌面入口调用 ensure_started，首帧之后再完成非关键组件的预热。
+无窗口入口用 start_runtime 同步装载服务。两种入口均在退出时调用 stop。
 """
 
 import os
@@ -144,31 +133,12 @@ def _expire_watcher_holds(now: float) -> None:
 
 
 def run_on_main_thread(fn: Callable[[], Any], wait: bool = False, timeout: float = 5.0) -> bool:
-    """在 Qt 主线程执行 fn（跨线程安全，纯 threading 线程可用）
-
-    纯 ``threading.Thread`` 没有 Qt 事件循环：``QTimer.singleShot`` 在这种
-    线程里既不抛异常也不触发，投递静默丢失。实测 2026-10-29：市场自动更新
-    在 ``threading.Thread`` 里跑，installer 用 ``dispatch.call_later(0, reload)``
-    投递重载 → 从未执行 → 插件目录已被替换且 sys.modules 已 purge，旧 UI 注册
-    仍指向旧模块，点击页脚按钮报 ``No module named 'ui_plugin_voice_reply'``。
-    本函数走 QObject 信号桥（``post_to_main``），跨线程 emit 由 Qt 排队到主线程
-    事件循环，不依赖调用线程自身有无循环。
-
-    Args:
-        fn: 待执行回调
-        wait: True 阻塞当前线程直到主线程执行完（或超时）
-        timeout: wait=True 时的最长等待秒数
-
-    Returns:
-        True 表示已执行或已投递；False 表示投递桥不可用（无 QApplication /
-        桥未预热）或等待超时，调用方需自行降级。
-    """
+    """通过应用调度器向主线程投递。等待超时返回 False，回调仍可能稍后执行。"""
     if dispatch.is_owner_thread():
         fn()
         return True
 
-    # 回调异常必须在此吞掉：信号槽里的未捕获异常会走 excepthook（PyQt5 默认
-    # 打印后 abort），不能让一个插件重载错误带走整个进程。
+    # 保留异常交给同步调用方，避免异常逸出主线程的事件循环。
     box: Dict[str, Any] = {}
     done = threading.Event()
 
@@ -392,7 +362,6 @@ class PluginHostService:
 
                 # ── 非关键路径：延迟到窗口就绪后执行 ──
                 # 主题刷新、插件热更新监听、LSP 初始化不需要阻塞首帧显示
-                # 使用 QTimer 推迟执行（backend 本身不依赖 Qt，由调用方确保）
                 self._defer_non_critical_plugin_init(pm)
             else:
                 # ── 窗口重开场景：补启动插件热更新监听 ──
@@ -604,7 +573,7 @@ class PluginHostService:
         内置实现先注册，插件目录可覆盖内置
 
         以 register_async 投递：本函数在后台线程执行（组件模块 import 与 registry
-        注册均不碰 Qt widget），完成后由队列回主线程发布就绪事件。
+        注册均不访问窗口控件），完成后由队列回主线程发布就绪事件。
         """
         try:
             from .loaders.runtime_component_loader import warmup_host_components
@@ -957,7 +926,7 @@ class PluginHostService:
                     *watch_paths,
                     recursive=True,
                     debounce=500,
-                    # 文件通知在后台收齐，Qt 只需合并跨线程送来的同批组件。
+                    # 文件通知在后台收齐，主线程只需合并跨线程送来的同批组件。
                     step=15,
                     rust_timeout=500,
                     yield_on_timeout=True,
@@ -1292,7 +1261,7 @@ class PluginHostService:
 
     def _emit_precise_known_changes(self, changes, prefixes) -> bool:
         """统一处理即时、抑制期和混合批次，未命中索引的子集独立重试。"""
-        # 一批事件只穿过一次 Qt 队列。token 取自解析前，停止后排队中的旧信号不能复活。
+        # 每批事件只向主线程投递一次。token 取自解析前，停止后排队中的旧信号不能复活。
         stop = self.__dict__.get("_plugin_watcher_stop")
         if stop is not None and stop.is_set():
             return False
@@ -1540,7 +1509,7 @@ class PluginHostService:
     _RELOAD_BUDGET_MS = 6.0
 
     def _take_reload_batch(self) -> _ReloadBatch:
-        """一个批次只分组和拓扑排序一次，跨 Qt 分片保留原来的先后顺序。"""
+        """一个批次只分组和拓扑排序一次，跨调度分片保留原来的先后顺序。"""
         from .managers.plugin_manager import PluginManager
         from drifox_zero.plugin_deps import declared_of, topo_order
 
@@ -1951,8 +1920,7 @@ class PluginHostService:
         """
         # 清空该插件的 watcher 去重缓存键（review B3）：
         # 防止"删除 → 3s 内重装"被 _is_duplicate 误判为重复而吞掉重装加载
-        # 实例字典直查：QObject 未初始化桩（测试 / __new__ 构造）上 getattr 缺失属性
-        # 会落到 C++ 描述符抛 RuntimeError，把整场清理打断。
+        # 清理也可能发生在宿主尚未完成初始化时。
         dedup_cache = self.__dict__.get("_watcher_dedup_cache")
         if dedup_cache is not None:
             from contextlib import nullcontext

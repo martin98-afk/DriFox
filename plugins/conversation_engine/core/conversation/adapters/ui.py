@@ -9,13 +9,8 @@ from ..executor import ConversationExecutor
 
 
 class UIConversationAdapter:
-    """UI 对话适配器 — Qt 信号转发
+    """将交互式会话的回调转换为后端事件。具体前端负责视图和线程适配。"""
 
-    使用组合（而非多继承）持有 BaseConversationAdapter，
-    避免 PyQt5 的 QObject 与普通 Python 类的 MRO 冲突。
-    """
-
-    # Qt 信号
     content_received = dispatch.Event()
     reasoning_content_received = dispatch.Event()
     thinking_started = dispatch.Event()

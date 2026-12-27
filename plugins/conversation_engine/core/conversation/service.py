@@ -191,6 +191,8 @@ class ConversationService:
         with self._lock:
             snapshot = self.snapshot(session_id)
             runtime = self._runtimes.get(session_id)
+            activity = getattr(self, "_context_activities", {}).get(session_id)
+            snapshot["context_activity"] = dict(activity) if activity else None
             snapshot["stream"] = (
                 {key: "".join(chunks) for key, chunks in runtime.stream.items()} if runtime else {}
             )
@@ -507,6 +509,7 @@ class ConversationService:
         if rt is None or rt.pinned:
             return False
         del self._runtimes[session_id]
+        getattr(self, "_context_activities", {}).pop(session_id, None)
         for hook in self._release_hooks:
             self._deferred_hooks.append((hook, session_id))
         return True
@@ -574,6 +577,10 @@ class ConversationService:
         if rt is not None and not event.get("dropped"):
             if event_type in (ev.RUN_STARTED, ev.RUN_FINISHED, ev.RUN_STOPPED):
                 rt.stream.clear()
+                getattr(self, "_context_activities", {}).pop(session_id, None)
+            elif rt.run_active and event_type == ev.CONTEXT_ACTIVITY:
+                # 旧 SessionRuntime 的槽位不可热替换；跟随会话生命周期在服务锁下维护。
+                self.__dict__.setdefault("_context_activities", {})[session_id] = dict(payload)
             elif rt.run_active and event_type in (ev.STREAM_CHUNK, ev.REASONING):
                 key = "text" if event_type == ev.STREAM_CHUNK else "reasoning"
                 rt.stream.setdefault(key, []).append(str(payload.get("text") or ""))

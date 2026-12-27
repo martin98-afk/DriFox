@@ -367,6 +367,12 @@ class ChatSession:
         if summary and not summary.startswith(DEFAULT_TITLE_PREFIX):
             self.name = summary
 
+    def record_prompt_usage(self, token_count: int, from_api: bool) -> None:
+        """记录发起请求的会话及计量边界，与前端当前选中的标签页无关。"""
+        self.last_api_prompt_tokens = token_count
+        self.last_api_message_count = len(self.messages)
+        self.last_api_prompt_from_usage = from_api
+
     def _reset_prompt_usage(self) -> None:
         self.last_api_prompt_tokens = self.last_api_message_count = 0
         self.last_api_prompt_from_usage = None
@@ -484,7 +490,8 @@ class ChatSession:
         session.last_api_prompt_tokens = data.get("last_api_prompt_tokens", 0)
         session.last_api_message_count = data.get("last_api_message_count", 0)
         # 三态：键缺失（老记录）→ None（"未知"，按可用处理），不能用 False
-        session.last_api_prompt_from_usage = data.get("last_api_prompt_from_usage", None)
+        measured = data.get("last_api_prompt_from_usage")
+        session.last_api_prompt_from_usage = None if measured is None else bool(measured)
         session.token_calibration = float(data.get("token_calibration", 0) or 0)
         session.token_calibration_model = str(data.get("token_calibration_model", "") or "")
         session.originating_project = data.get("originating_project", "") or ""

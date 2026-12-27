@@ -48,6 +48,12 @@ def register_ui(registry) -> None:
         logger.warning(f"[system-subagent] 运行面板注册失败: {e}")
         return
     try:
+        from .mail_quote import register_mail_quote_renderer
+
+        register_mail_quote_renderer(registry)
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[system-subagent] 子代理消息引用段渲染器注册失败: {e}")
+    try:
         registry.register_floating_card(
             plugin_name=_PLUGIN_NAME,
             card_id=CARD_ID,

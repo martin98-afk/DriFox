@@ -275,6 +275,16 @@ def test_resume_idle_session_reuses_kept_placeholder_assistant_card():
     kept_card.set_error_state.assert_called_once_with(True, error_message="连接超时")
 
 
+def test_ui_service_event_routes_current_mail_only():
+    inst, _ = _make_stub([])
+    inst._current_session_id = "sess-1"
+    inst._enqueue_subagent_mail_delivery = MagicMock()
+    event = {"type": "subagent_mail_delivered", "payload": {"_delivery_id": "m1"}}
+    for sid in ("other", "sess-1"):
+        OpenAIChatToolWindow._on_ui_service_event(inst, sid, event)
+    inst._enqueue_subagent_mail_delivery.assert_called_once_with("sess-1", event["payload"])
+
+
 def test_ui_service_event_skips_restore_when_ui_callback_handles():
     """当前绑定会话的引擎回调会弹卡+通知：服务事件不得再 restore（否则通知发两遍）。"""
     inst, _runner = _make_stub([])

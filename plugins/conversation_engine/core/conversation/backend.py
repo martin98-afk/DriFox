@@ -585,6 +585,7 @@ class ChatBackend:
         event_id: str,
         hook_event: str = "SessionSend",
         expected_session_id: str,
+        subagent_mail: Optional[Dict[str, Any]] = None,
     ) -> bool:
         """投递一条父会话内部 mailbox 消息。
 
@@ -628,31 +629,67 @@ class ChatBackend:
             if delivery_id in self._internal_delivery_pending:
                 return True
 
+            def notify_subscribers(item):
+                service = getattr(self, "_service", None)
+                if service is None:
+                    return
+                from . import events as ev
+                from .subagent_quote import public_delivery
+
+                payload = public_delivery(item)
+                if payload is not None:
+                    service.publish(session_id, ev.SUBAGENT_MAIL_DELIVERED, {"payload": payload})
+
+            clean_mail = dict(subagent_mail) if isinstance(subagent_mail, dict) and subagent_mail else None
+            mail_item = {
+                "role": "user",
+                "content": body,
+                "_hook_event": event,
+                "_delivery_id": delivery_id,
+                "_delivery_session_id": session_id,
+                "_hook_injected": True,
+                **({"_subagent_mail": clean_mail} if clean_mail else {}),
+            }
             if self._internal_delivery_is_busy(session_id):
-                accepted = _put_hook_message(
-                    self._hook_message_queue,
-                    {
-                        "role": "user",
-                        "content": body,
-                        "_hook_event": event,
-                        "_delivery_id": delivery_id,
-                        "_delivery_session_id": session_id,
-                        "_hook_injected": True,
-                    },
-                )
+                accepted = _put_hook_message(self._hook_message_queue, dict(mail_item))
                 if accepted:
+                    if clean_mail:
+                        # 同时预写进目标 session.messages：① 让当前窗口实时&切走重建都能看到它；
+                        # ② worker 消费队列上传 finished_with_messages 时走 merge_worker_messages，
+                        # 按 _delivery_id 识别已有预写并以 incoming 的真实上下文位置落定（不会重复两条）。
+                        # 与插话预写路径 chat_worker._append_injected_messages 使用同一机制。
+                        try:
+                            before_len = len(session.messages)
+                            session.add_user_message(
+                                body,
+                                _hook_event=event,
+                                _delivery_id=delivery_id,
+                                _hook_injected=True,
+                                **({"_subagent_mail": clean_mail} if clean_mail else {}),
+                            )
+                            if not self._persist_internal_delivery(session):
+                                # 落盘失败撤销预写，保留收件箱走正常重试；队列项留给 worker 消费模型侧上下文
+                                del session.messages[before_len:]
+                                session.bump_messages_version()
+                        except Exception as exc:  # noqa: BLE001
+                            logger.debug(f"[ChatBackend] busy prewrite session failed: {exc}")
                     self._internal_delivery_pending.add(delivery_id)
                     if len(self._internal_delivery_pending) > 2048:
                         self._internal_delivery_pending = set(list(self._internal_delivery_pending)[-1024:])
+                    notify_subscribers(mail_item)
                 return accepted
 
             before_len = len(existing)
             try:
+                add_kwargs = {}
+                if isinstance(subagent_mail, dict) and subagent_mail:
+                    add_kwargs["_subagent_mail"] = dict(subagent_mail)
                 session.add_user_message(
                     body,
                     _hook_event=event,
                     _delivery_id=delivery_id,
                     _hook_injected=True,
+                    **add_kwargs,
                 )
                 persisted = self._persist_internal_delivery(session)
                 if not persisted:
@@ -667,6 +704,7 @@ class ChatBackend:
             self._internal_delivery_pending.add(delivery_id)
             if len(self._internal_delivery_pending) > 2048:
                 self._internal_delivery_pending = set(list(self._internal_delivery_pending)[-1024:])
+            notify_subscribers(mail_item)
             return True
 
 
@@ -1649,7 +1687,7 @@ class ChatBackend:
         set_cb = getattr(engine, "set_callback", None)
         if not callable(set_cb):
             return
-        names = set(self._SERVICE_BRIDGE_EVENTS) | set(self._ui_callbacks_wrapped)
+        names = self._service_bridge_events() | set(self._ui_callbacks_wrapped)
         for name in names:
             try:
                 set_cb(name, self._make_session_callback(name, session_id, engine))
@@ -1943,6 +1981,8 @@ class ChatBackend:
         except Exception:
             team_meta = {}
 
+        export_usage = getattr(session, "api_usage_dict", None)
+        usage = export_usage() if callable(export_usage) else {}
         snapshot = {
             "session_id": sid,
             "messages": messages,
@@ -1952,6 +1992,7 @@ class ChatBackend:
             "system_prompt": getattr(session, "system_prompt", "") or "",
             "metadata": metadata,
             "team_meta": team_meta,
+            "api_usage": usage if isinstance(usage, dict) else {},
             "project": self.get_session_project(sid),
             "worktree_path": (
                 str(raw_meta.get("worktree_path") or "")
@@ -2055,6 +2096,7 @@ class ChatBackend:
                 team_name=team_meta.get("name") or None,
                 agent_name=team_meta.get("agent") or None,
                 metadata=raw_meta,
+                **snapshot.get("api_usage", {}),
             )
             if updated:
                 return
@@ -2079,6 +2121,7 @@ class ChatBackend:
                 "project": project,
                 "metadata": raw_meta,
                 "allow_empty": True,
+                **snapshot.get("api_usage", {}),
             }
             if team_meta:
                 save_kwargs.update(
@@ -2209,9 +2252,13 @@ class ChatBackend:
         }
     )
 
+    def _service_bridge_events(self):
+        # 保持已运行实例的基础事件集合不变，增量事件与处理方法一同更新。
+        return self._SERVICE_BRIDGE_EVENTS.union(("context_activity",))
+
     def _wrap_service_bridge(self, name: str, callback: Callable, *, session_id: Optional[str] = None) -> Callable:
         """把引擎回调再包一层：事件先发布到 ConversationService，再跑原 UI 回调。"""
-        if name not in self._SERVICE_BRIDGE_EVENTS:
+        if name not in self._service_bridge_events():
             return callback
 
         def bridged(*args, **kwargs):
@@ -2353,14 +2400,22 @@ class ChatBackend:
         elif name == "messages_updated":
             svc.publish(sid, ev.MESSAGES_UPDATED)
         elif name == "context_updated":
-            svc.publish(
-                sid,
-                ev.CONTEXT_UPDATED,
-                {
-                    "token_count": args[0] if len(args) > 0 else 0,
-                    "limit": args[1] if len(args) > 1 else 0,
-                },
-            )
+            count = args[0] if args else 0
+            limit = args[1] if len(args) > 1 else 0
+            from_api = bool(args[2]) if len(args) > 2 else False
+            runner = self._session_runners.get(sid)
+            session = runner.session if runner else self._session_by_id(sid)
+            if session is not None:
+                session.record_prompt_usage(count, from_api)
+            svc.publish(sid, ev.CONTEXT_UPDATED, {"token_count": count, "limit": limit, "from_api": from_api})
+        elif name == "context_activity":
+            from ..context.activity import clean_activity
+
+            activity = clean_activity(args[0] if args else None)
+            if activity:
+                # 公开事件只携带状态和计量，历史交接正文继续由本地会话管理。
+                activity.pop("content", None)
+                svc.publish(sid, ev.CONTEXT_ACTIVITY, activity)
         # 活动流按会话归属发布：后台会话也进全局总线，不依赖 UI 绑定与切会话。
         self._publish_conversation_activity(name, args, sid)
 
@@ -2835,15 +2890,22 @@ class ChatBackend:
         engine = getattr(runner, "engine", None) if runner is not None else None
         if engine is None and session_id == self._ui_session_id:
             engine = self._chat_engine
-        if engine is not None:
-            return engine.get_context_usage_snapshot(
-                session,
-                llm_config,
-                api_prompt_tokens=api_prompt_tokens,
-                api_message_count=api_message_count,
-                from_api=from_api,
-            )
-        return {}
+        get_usage = getattr(engine, "get_context_usage_snapshot", None)
+        if not callable(get_usage):
+            return {}
+        snapshot = get_usage(
+            session,
+            llm_config,
+            api_prompt_tokens=api_prompt_tokens,
+            api_message_count=api_message_count,
+            from_api=from_api,
+        )
+        # 自定义会话引擎可以不提供用量。缺少任一计量字段时交给调用方重放。
+        if not isinstance(snapshot, dict) or not all(
+            isinstance(snapshot.get(key), int) for key in ("used_tokens", "budget_tokens")
+        ):
+            return {}
+        return snapshot
 
     def switch_agent(self, agent_name: str):
         """切换 Agent"""

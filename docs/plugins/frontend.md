@@ -1,0 +1,128 @@
+# 从其它前端接入 DriFox 会话
+
+接入对话、工具调用和历史记录时，客户端只需要三个能力。`session.command` 执行命令，`session.state` 读取状态，`session.events` 订阅增量。后端保存模型配置、工具执行状态和原始会话。桌面客户端可以继续使用 Qt 的窗口、主题和布局，独立客户端可按自己的界面渲染这些数据。
+
+## 启动后端
+
+以下命令使用独立的虚拟环境，保留已有桌面环境。Windows 对应的解释器路径为 `.venv-server\Scripts\python.exe`。
+
+```bash
+UV_PROJECT_ENVIRONMENT=.venv-server uv sync --locked --no-default-groups
+.venv-server/bin/python cli.py serve
+```
+
+`serve` 启动会话服务和配置中已启用的 IM。默认没有外部会话端口。按 Ctrl+C 正常退出。启用了真实 IM 账号时，应由一个进程持有连接，避免多进程重复接收。换进程继续同一个会话时，先让前一个进程完成保存并退出。多客户端同时使用时，可以连接同一个 HTTP 后端。
+
+| 方式 | 启动参数 | 用途 |
+| --- | --- | --- |
+| 标准输入输出 | `serve --stdio` | 由 Electron 主进程或本机客户端创建子进程，通过私有管道交换逐行 JSON |
+| HTTP | `serve --port 0` | 监听 `127.0.0.1` 上的随机端口，也可指定固定端口。第一行就绪消息的 `url` 是完整的 `/v1` 地址 |
+| 进程内 | 通过插件声明上述三项能力 | 用能力池直接调用，参照 [frontend-gateway 的服务入口](../../plugins/frontend-gateway/services/__init__.py) |
+
+HTTP 模式从环境变量 `DRIFOX_FRONTEND_TOKEN` 读取随机令牌，至少 32 个可打印 ASCII 字符且不含空格。令牌由启动方生成并安全交给客户端。请求使用 `Authorization: Bearer <token>` 和 `Content-Type: application/json`。只接受 `POST /v1`，请求体上限为 1 MiB，带 `Origin` 的请求会被拒绝。移动设备应通过受保护的隧道或有访问控制的 HTTPS 代理接入。远程客户端库拒绝明文 HTTP。
+
+令牌持有者可读取该网关有权访问的历史、发送消息并响应工具审批。不要把它放进 URL、网页脚本、渲染进程或日志。客户端只传模型选择标识。消息和工具结果仍可能包含敏感内容，按私人会话处理。网关面向同一个用户的可信客户端，不提供多租户隔离。
+
+## Electron 主进程示例
+
+在仓库根目录创建一个 `.mjs` 文件。下面的例子使用已经配置好的默认模型，读取流并在终态后退出。生产客户端要把允许的操作逐个映射到渲染进程的 IPC 接口。
+
+```js
+import { spawn } from "node:child_process"
+import { randomUUID } from "node:crypto"
+import { connectProcess } from "./plugins/frontend-gateway/stdio.mjs"
+
+const child = spawn(".venv-server/bin/python", ["cli.py", "serve", "--stdio"], {
+  stdio: ["pipe", "pipe", "inherit"]
+})
+try {
+  const client = await connectProcess(child, [])
+  await client.handshake()
+  const { session_id: sid } = await client.open({ title: "从新前端开始" })
+  const { seq } = await client.state(sid)
+  const { request_id } = await client.send(sid, "你好", randomUUID())
+  for await (const event of client.events(sid, seq)) {
+    if (event.type === "snapshot") {
+      console.log(event.snapshot.messages, event.snapshot.stream)
+      if (!event.snapshot.running && !event.snapshot.queued) break
+      continue
+    }
+    if (event.request_id !== request_id) continue
+    if (event.type === "stream_chunk") process.stdout.write(event.text)
+    if (event.type === "error") console.error(event.message)
+    if (event.type === "run_finished" || event.type === "run_stopped") break
+  }
+  console.log((await client.state(sid)).usage)
+} finally {
+  child.stdin.end()
+}
+```
+
+移动端有 `fetch`、`URL` 和异步迭代器时，可直接复用 [client.mjs](../../plugins/frontend-gateway/client.mjs)。从安全存储取得 `url` 和 `token` 后，以下代码列出可用会话。要继续某个会话，用 `client.open({ session_id })`，再读取快照和订阅事件。
+
+```js
+import { httpSessionClient } from "./plugins/frontend-gateway/client.mjs"
+
+export async function connect(url, token) {
+  const client = httpSessionClient(url, token, [])
+  await client.handshake()
+  return { client, sessions: await client.list() }
+}
+```
+
+## 会话协议 v1
+
+管道每行一个 JSON 对象，HTTP 每次请求一个对象。`id` 用于配对请求和返回，`request_id` 用于追踪一次生成。两者各自独立。握手示例为
+
+```json
+{"id":1,"method":"session.state","params":{"query":"protocol"}}
+```
+
+成功时读取 `result`，失败时读取 `error.code`。网关只转发下表对应的三个方法。`session.library` 由受信任的进程内插件按需申请，外部请求不能自行扩权。
+
+| JS 客户端 | 协议和用途 |
+| --- | --- |
+| `handshake()` | `session.state` 的 `protocol` 查询，返回版本、命令和可选交互能力 |
+| `options(provider)` | `session.state` 的 `options` 查询，返回服务商、模型、项目和主智能体列表 |
+| `list()` | `session.state` 的 `sessions` 查询，返回可见的历史会话 |
+| `open({title, project, agent, model})` | `session.command` 的 `open` 操作，创建会话。传入 `{session_id}` 可恢复已有会话。返回 `session_id` 和 `seq` |
+| `state(sid)` | `session.state` 的 `snapshot` 查询。返回消息、在途的 `stream`、交互请求 `pending`、`usage`、`context_activity`、运行状态和 `seq` |
+| `status(sid)` | `session.state` 的 `status` 查询，只返回 `session_id`、`seq`、`request_id`、`running`、`queued`、`busy` |
+| `send(sid, text, requestId)` | `session.command` 的 `send`，返回本次的 `request_id`。重试同一请求时沿用原 ID、正文和交互能力 |
+| `events(sid, seq)` | `session.events` 按 `after` 游标读增量，`wait_ms` 可取 0 至 25,000。客户端支持通过 `AbortSignal` 结束监听 |
+| `stop(sid, requestId)` | 取消指定请求。只停止事件监听不会取消生成 |
+| `answer(sid, requestId, callId, text)` | 回答 `question_requested`。请使用事件中的请求和调用 ID |
+| `permission(sid, requestId, callId, decision, reason)` | 响应 `permission_requested`。决定只接受 `allow` 或 `deny`。过期或重复响应返回 `accepted: false` |
+| `configure(sid, {model, agent})` | 切换模型或主智能体。`model` 只接受 `config_id`、`model_name`、`provider_name` 这些选择标识 |
+| `clear(sid)` | 清空该会话的消息和压缩状态，操作前应向用户确认 |
+| `close(sid)` | 解除该会话的运行时绑定和事件订阅，保留历史。共享网关上其它客户端也需要重新打开它 |
+
+### 客户端的处理顺序
+
+1. 先协商能力。示例用空数组表示纯文本客户端。只有已做好提问和审批交互的客户端才声明 `["question", "permission"]`。缺少提问能力时，模型拿不到提问工具。需要交互审批时，缺少审批能力不能自动同意。
+2. 打开会话后读取快照，从 `snapshot.seq` 之后开始消费事件。重连时先恢复 `stream.text`、`stream.reasoning` 和 `pending`。`stream_chunk` 和 `reasoning` 的增量均在 `text` 字段。正在生成的消息结束后，以最新快照为准。
+3. 单会话的事件缓存最多保留 1,024 条和 2 MiB。游标失效时服务端返回 `resync: true`。客户端库会发出 `type: "snapshot"` 事件，用其中的 `snapshot` 整体替换本地视图，避免重复拼接内容。跨进程重启后重新打开并读取状态。
+4. 用 `context_updated` 确认本次输入计量，用 `context_activity` 展示正在压缩和最终采用的摘要方式。压缩只改变模型请求，历史记录仍保留原文。详见[压缩线与有效窗口](runtime-engines.md)。
+5. 收到 `run_finished` 或 `run_stopped` 后，最后一次保存可能仍在进行。修改配置、清空或关闭之前可查 `status(sid).busy`。收到 `session_busy` 时再检查状态，避免旧操作误改新一轮。历史不可用会返回 `session_unavailable`。
+6. 同一个网关运行期只保留最近 1,024 条发送回执。相同会话内复用请求 ID 但改变内容或能力会被拒绝。重启进程或超过保留范围后，要先对照历史再决定是否重发。
+
+## 本机插件如何替换界面
+
+分发根内的受信任插件可以用 `system_services.modes` 选择启动模式，用 `implements` 为某个角色声明实现。使用方在 `uses` 声明需要的角色，调用 `drifox_zero.application.optional` 按角色解析。一个启动模式下，同一角色有两个提供者时会拒绝启动。详见[独立角色测试](../../tests/plugins/test_frontend_contract.py)。
+
+会话入口没有对桌面窗口的要求。需要沿用桌面扩展时，按实际功能提供对应的角色，如 `frontend.identity`、`frontend.appearance`、`frontend.process_confirmation`。Qt 控件扩展仍需在新前端实现对应的界面。缺少需要人工确认的能力时，不授予额外的进程权限。
+
+普通插件默认只可访问自身创建的前端会话。网关在获得 `session.library` 后可列出并继续普通桌面会话。临时、归档、团队运行以及其它路由拥有的会话不会因此开放。IM 通过 `session.background` 按平台和会话分隔。
+
+## 验证接入
+
+在仓库根运行以下命令。需要已安装 Node.js 和桌面开发环境。测试用独立数据目录、本地流式模型和回环 IM，不使用真实账号。
+
+```bash
+.venv/bin/python -m tools.verify_headless --python .venv-server/bin/python
+.venv/bin/python -m tools.verify_headless --python .venv-server/bin/python --desktop-source
+.venv/bin/python tools/verify_zero_reload.py --handoff --backend-python .venv-server/bin/python --artifacts /tmp/drifox-handoff
+.venv/bin/python tools/verify_zero_reload.py --context --artifacts /tmp/drifox-context
+```
+
+前两项分别移除和保留 Qt 插件源码，检查运行过程中没有导入 Qt。`--handoff` 验证同一会话从 Qt 交给标准输入输出客户端，再交给 HTTP 客户端，最后回到 Qt。`--context` 在同一轮中修改上下文长度与压缩比例，检查实际续请求中的摘要、工具结果和桌面用量。完整客户端示例见[跨进程验收脚本](../../tests/fixtures/frontend_client.mjs)。

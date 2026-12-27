@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""hook 注入专用的上下文用量计算 —— 与圆环（engine 快照）同源。
+"""钩子、IM 和前端共享会话引擎的上下文用量快照。
 
 背景 bug（2026-08-24）：auto-compact hook 的 token_count 走
 count_messages_tokens(session.messages)（原始未截断全量、不含 tools/system），
@@ -206,6 +206,52 @@ def snapshot_usage_for_hooks(
 
     # 回退：旧本地全量估算（原始消息不截断 + 完整窗口 limit）
     return _legacy_estimate(session, llm_config)
+
+
+def session_usage(backend, session, config: dict) -> dict:
+    """IM 和独立前端共享会话用量，不把压缩前的完整历史当作当前输入。"""
+    from .budget import resolve_context_budget
+
+    prompt = session.last_api_prompt_tokens
+    count = session.last_api_message_count
+    measured = session.last_api_prompt_from_usage
+    snapshot = {}
+    if session.messages:
+        snapshot = backend.get_context_usage_snapshot(
+            session, config, api_prompt_tokens=prompt, api_message_count=count, from_api=measured
+        )
+    if snapshot:
+        used, budget = snapshot["used_tokens"], snapshot["budget_tokens"]
+        state = snapshot.get("compaction") or {}
+    else:
+        # 重启后还没有会话引擎。只重放已有检查点，不生成新摘要。
+        from ...dependencies import base_tokens
+        from .pipeline import ContextPipeline
+
+        budget = resolve_context_budget(config)
+        state = session.compaction_state
+        if prompt and measured is not False:
+            used = prompt
+            if 0 < count < len(session.messages):
+                used += base_tokens.count_messages_tokens(session.messages[count:], model=config.get("模型名称") or "gpt-4")
+        elif session.messages:
+            view = ContextPipeline().project_for_ui(
+                session.get_context_messages(), config, cache=session.compaction_cache, replay_only=True
+            )
+            used, state = view.used_tokens, view.compaction_state or {}
+        else:
+            used = 0
+    return {
+        "used_tokens": used,
+        "budget_tokens": budget,
+        "percent": min(100, max(0, used * 100 // max(1, budget))),
+        "prompt_tokens": prompt,
+        "from_api": measured,
+        "compaction": {
+            "active": bool(state.get("active")),
+            **{k: state[k] for k in ("trigger", "summarized_count", "kept_count", "summary_method") if k in state},
+        },
+    }
 
 
 def _legacy_estimate(session, llm_config: Optional[Dict] = None) -> Tuple[int, int]:

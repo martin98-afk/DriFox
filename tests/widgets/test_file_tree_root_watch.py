@@ -138,6 +138,22 @@ class TestWatcherRootProtection:
         assert len(w._watcher.directories()) <= _MAX_WATCH_PATHS
         assert str(root) in w._watcher.directories()
 
+    def test_retired_timer_cannot_consume_reopened_path(self, qapp, tmp_path):
+        watcher = _DirWatcher()
+        path = str(tmp_path)
+        changed = []
+        watcher.dir_changed.connect(changed.append)
+        watcher._on_dir_changed(path)
+        old = watcher._debounce_timers[path]
+        watcher.remove_path(path)
+        watcher._on_dir_changed(path)
+        current = watcher._debounce_timers[path]
+        old.timeout.emit()
+        assert changed == [] and watcher._debounce_timers[path] is current
+        current.timeout.emit()
+        assert changed == [path] and path not in watcher._debounce_timers
+        watcher.clear()
+
     def test_remove_path_clears_debounce_timer(self, tmp_path):
         w = _DirWatcher()
         d = tmp_path / "d"

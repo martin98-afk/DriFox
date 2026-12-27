@@ -52,6 +52,30 @@ def _query(reg):
     return pool[INSPECT]
 
 
+def test_live_dispatch_event_on_existing_object(env):
+    import ast
+    import types
+
+    from drifox_zero.loaders.live_source import Change, ReloadTransaction, _replace
+    from plugins.conversation_engine.dependencies import dispatch
+
+    class Publisher:
+        ready = dispatch.Event()
+
+    module = types.ModuleType("plugins.conversation_engine.example")
+    module.dispatch = dispatch
+    instance = Publisher()
+    old = instance.ready
+    node = ast.parse("delivered = dispatch.Event()").body[0]
+    change = Change(module, Publisher, "delivered", None, node)
+    with ReloadTransaction() as undo:
+        _replace(change, {}, undo)
+        assert instance.delivered is instance.delivered
+        assert instance.delivered is not Publisher().delivered
+    assert "delivered" not in vars(Publisher)
+    assert old is instance.ready
+
+
 def test_live_runtime_grant(env, monkeypatch):
     from drifox_zero import application
 
