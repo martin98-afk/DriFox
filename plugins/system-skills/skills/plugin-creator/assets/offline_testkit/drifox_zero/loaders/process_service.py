@@ -19,41 +19,50 @@ class ServiceError(RuntimeError):
     """单次调用被插件拒绝，通信仍然正常。"""
 
 
-def snapshot_files(root, component="services"):
+def snapshot_files(root, component="services", *, private=False):
     """管理器比对与进程试载使用相同的目录边界、文件顺序和读取上限。"""
     services = root / component
     if services.is_symlink() or root.is_symlink():
         raise PermissionError("服务目录不允许链接")
     # 开发环境的插件根可能是相对路径。仅在边界比较时统一解析，保留原路径供快照复制。
     boundary = services.resolve()
+    if private and (
+        root.is_junction() or services.is_junction() or boundary != root.parent.resolve() / root.name / component
+    ):
+        raise PermissionError("隔离服务目录不能重定向")
     files = []
     remaining = 256 * 1024 * 1024
     for index, file in enumerate(services.rglob("*")):
         if index >= 8192:
             raise ValueError("独立服务文件过多")
-        if file.is_symlink() or not file.resolve().is_relative_to(boundary):
+        if file.is_symlink() or (private and file.is_junction()) or not file.resolve().is_relative_to(boundary):
             raise PermissionError("服务文件不允许链接")
         relative = file.relative_to(root)
         if file.is_dir() or "__pycache__" in relative.parts or file.suffix in {".pyc", ".pyo"}:
             continue
         files.append(file)
     for file in sorted(files):
-        data = read_source(file, remaining + 1)
+        if private:
+            # 从已核对的边界重新构造路径，防止遍历后父目录被替换为链接。
+            source = boundary / file.relative_to(services)
+            data = read_source(source, remaining + 1, confined=True, private=True)
+        else:
+            data = read_source(file, remaining + 1)
         remaining -= len(data)
         if remaining < 0:
             raise ValueError("独立服务超过 256 MiB")
         yield file, data
 
 
-def _copy(root, target, component):
-    for file, data in snapshot_files(root, component):
+def _copy(root, target, component, *, private=False):
+    for file, data in snapshot_files(root, component, private=private):
         output = target / file.relative_to(root)
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_bytes(data)
 
 
 class _Worker:
-    def __init__(self, path, ids, timeout, *, entry=None, component="services", wasi_root=None):
+    def __init__(self, path, ids, timeout, *, entry=None, component="services", wasi_root=None, wasi_lifetime=None):
         import multiprocessing
         import socket
 
@@ -66,13 +75,13 @@ class _Worker:
         if wasi_root is not None:
             from ._wasi_process import WasiProcess
 
-            self.process = WasiProcess(child, self.temp.name, ids, wasi_root)
+            self.process = WasiProcess(child, self.temp.name, ids, wasi_root, lifetime=wasi_lifetime)
         else:
             self.process = multiprocessing.get_context("spawn").Process(
                 target=entry or serve, args=(child, self.temp.name, ids), daemon=True, name=f"{component}-{path.name}"
             )
         try:
-            _copy(path, Path(self.temp.name), component)
+            _copy(path, Path(self.temp.name), component, private=wasi_root is not None)
             self.process.start()
             if wasi_root is None:
                 child.close()
@@ -165,12 +174,14 @@ class Supervisor:
             raise ValueError("每分钟允许重启 0 到 10 次")
         self.sandbox = spec.get("sandbox", "")
         self._wasi_root = None
+        self._wasi_lifetime = None
         if self.sandbox not in ("", "scoped", "wasi"):
             raise ValueError("未知的独立服务权限模式")
         if self.sandbox == "wasi":
-            from ._wasi_process import runtime_root
+            from ._wasi_process import WasiLifetime, runtime_root
 
             self._wasi_root = runtime_root()
+            self._wasi_lifetime = WasiLifetime()
         elif self.sandbox == "scoped":
             import sys
 
@@ -255,7 +266,14 @@ class Supervisor:
 
     def _start_worker(self):
         if self._images:
-            return ServiceImage(self.path, self.ids, self.timeout, self.sandbox, wasi_root=self._wasi_root)
+            return ServiceImage(
+                self.path,
+                self.ids,
+                self.timeout,
+                self.sandbox,
+                wasi_root=self._wasi_root,
+                wasi_lifetime=self._wasi_lifetime,
+            )
         return _Worker(self.path, self.ids, self.timeout)
 
     def _prepare(self):
@@ -411,6 +429,8 @@ class Supervisor:
                     return
 
     def _interrupt(self, image, exc):
+        if self._closed:
+            return
         # 仅显式选择重启的无状态服务在下一次新调用恢复。旧请求永不重放。
         if self._previous is None and not (self._stateful or image.stateful) and image.can_restart(self.restart_limit):
             with self._state:
@@ -546,6 +566,9 @@ class Supervisor:
             self._stop.set()
             self._settled.set()
             self._ready.set()
+        # 独立管道唤醒忙碌、冷启动中及旧回合占用的客户机，后台线程负责收尾。
+        if self._wasi_lifetime is not None:
+            self._wasi_lifetime.close()
         # 不阻塞 Qt。进程退出前先收完已发布代，再交由 multiprocessing 清理其它子进程。
         self._retiring = threading.Thread(target=self._dispose, name="service-retire", daemon=False)
         self._retiring.start()

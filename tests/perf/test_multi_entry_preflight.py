@@ -32,7 +32,7 @@ def test_many_tools_one_plugin(plugin_reload_host, monkeypatch, qtbot, entries, 
     manifest.parent.mkdir(parents=True)
     independent = partial == "independent"
     option = ',"tool_reload":"independent"' if independent else ""
-    write(manifest, '{"name":"many-tools","capabilities":[]' + option + '}')
+    write(manifest, '{"name":"many-tools","capabilities":[]' + option + "}")
     (root / "tools").mkdir()
     paths = [root / "tools" / f"entry_{i}.py" for i in range(entries)]
     body = "".join(f"def helper_{i}(x): return (x + {i}) * 7 - 1\n" for i in range(functions))
@@ -121,7 +121,9 @@ def test_many_tools_one_plugin(plugin_reload_host, monkeypatch, qtbot, entries, 
                 assert tool.impl() == (versions[i] + i) * 7 - 1
             gaps.append(1000 * max(b - a for a, b in zip(ticks, ticks[1:])))
             times.append(1000 * (ticks[-1] - ticks[0]))
-        print(f"entries={entries} managed={managed} partial={partial} prepared={sum(hits)}/{len(hits)} exec={len(executed)}")
+        print(
+            f"entries={entries} managed={managed} partial={partial} prepared={sum(hits)}/{len(hits)} exec={len(executed)}"
+        )
         for key, values in (("dispatch", costs), ("qt_gap", gaps), ("delivery", times)):
             if partial:
                 values = values[1:]  # 首次全量改写仅建立基线，计时只取后续单文件改动。

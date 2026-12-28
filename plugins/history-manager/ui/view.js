@@ -497,6 +497,10 @@ function sameTreeItem(a, b) {
 async function act(method, args = {}, hideRowId = null) {
     try {
         const result = await drifox.rpc(method, method === 'select' ? {...args, rev:state.rev ?? -1} : args);
+        if (!result.ok && method === 'restore') {
+            hintDestination('恢复失败 · 返回全部聊天', true);
+            return;
+        }
         if (!result.ok) throw new Error('操作未生效，请刷新后重试');
         if (method === 'select' && state.embedded && head.style.display !== 'none') closeSearch();
         const section = method === 'new_pinned' ? 'pins' : method === 'new_in_section' ? args.section : null;
@@ -512,6 +516,8 @@ async function act(method, args = {}, hideRowId = null) {
             if (result.delta) applyDelta(result.delta);
         } else if (method !== 'close' && method !== 'mark_read') apply(await drifox.rpc('data'));
         if (section) revealSection(section);
+        if (method === 'restore' && state.tab === 'archived') hintDestination('返回全部聊天 · 已恢复');
+        if (method === 'archive' && state.tab === 'history') hintDestination('查看已归档 · 可恢复');
     } catch (e) { report(e); }
 }
 
@@ -594,6 +600,24 @@ function apply(data) {
     }
     draw();
     flushPendingState();
+}
+
+// 复用可点击的页脚入口，不让提示浮层挡住它。连续操作只保留最新提示。
+let destinationTimer;
+function hintDestination(text, failed = false) {
+    const link = foot.querySelector('.archive-link');
+    const caption = link?.querySelector('.caption');
+    if (!caption) return;
+    clearTimeout(destinationTimer);
+    caption.textContent = text;
+    link.setAttribute('aria-label', text);
+    link.classList.add('destination');
+    link.classList.toggle('failed', failed);
+    destinationTimer = window.setTimeout(() => {
+        caption.textContent = link.title;
+        link.setAttribute('aria-label', link.title);
+        link.classList.remove('destination', 'failed');
+    }, 4200);
 }
 
 function switchTab(tab) {

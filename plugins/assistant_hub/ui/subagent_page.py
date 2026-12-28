@@ -29,8 +29,6 @@ from drifox_zero.sdk import (
     BodyLabel,
     Colors,
     ComboBox,
-    InfoBar,
-    InfoBarPosition,
     LineEdit,
     MaskDialogBase,
     SingleDirectionScrollArea,
@@ -108,14 +106,6 @@ def _persona_choices() -> dict[str, str]:
         labels = dict.fromkeys(("butter", "hanako", "ming", "viper", "build"), "")
     labels["none"] = "纯净助手"
     return {key: label or key for key, label in labels.items()}
-
-
-def _toast(parent, text: str, ok: bool = True) -> None:
-    try:
-        fn = InfoBar.success if ok else InfoBar.warning
-        fn("" if ok else "操作失败", text, duration=2500, position=InfoBarPosition.TOP_RIGHT, parent=parent)
-    except Exception:
-        pass
 
 
 class _Avatar(QLabel):
@@ -475,7 +465,7 @@ class _Editor(MaskDialogBase):
         try:
             data = Path(path).read_bytes()
         except OSError as e:
-            _toast(self, f"读取失败：{e}", ok=False)
+            self._show_error(f"读取失败：{e}")
             return
         self._avatar_bytes = data
         self._avatar_ext = Path(path).suffix.lstrip(".").lower()
@@ -592,6 +582,12 @@ class SubAgentPage(QWidget):
         head.addWidget(self.btn_refresh)
         v.addLayout(head)
 
+        self.status = QLabel()
+        self.status.setWordWrap(True)
+        self.status.setStyleSheet(self.hint.styleSheet())
+        self.status.hide()
+        v.addWidget(self.status)
+
         self._scroll = SingleDirectionScrollArea()
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(QFrame.NoFrame)
@@ -619,7 +615,13 @@ class SubAgentPage(QWidget):
         """主题切换后重建行样式（Colors 是模块级快照，需重新取值）。"""
         self.reload()
 
+    def _show_status(self, text: str) -> None:
+        self.status.setTextFormat(Qt.PlainText)
+        self.status.setText(text)
+        self.status.show()
+
     def reload(self) -> None:
+        self.status.hide()
         while self.list_box.count():
             item = self.list_box.takeAt(0)
             w = item.widget()
@@ -638,7 +640,7 @@ class SubAgentPage(QWidget):
         self._scroll.setVisible(bool(items))
         self.hint.setVisible(bool(items))
         if not items:
-            self.empty.setText("点击右上角「新建」，或在对话中让助手创建子代理。")
+            self.empty.setText("点击「+ 新建」，或在对话中让助手创建子代理。")
         self.empty.setVisible(not items)
         personas = _persona_choices() if items else {}
         for sa in items:
@@ -652,7 +654,7 @@ class SubAgentPage(QWidget):
     def _on_create(self) -> None:
         store, core = _store()
         if store is None:
-            _toast(self, "实体库不可用", ok=False)
+            self._show_status("实体库不可用，请稍后刷新重试。")
             return
         dlg = _Editor(store, core, None, self._host_window())
         dlg.saved.connect(self.reload)
@@ -680,14 +682,14 @@ class SubAgentPage(QWidget):
             return
         try:
             if not store.delete(sid):
-                _toast(self, "该子代理已删除", ok=False)
                 self.reload()
+                self._show_status("该子代理已删除。")
                 return
         except OSError as exc:
-            _toast(self, f"删除失败：{exc}", ok=False)
+            self._show_status(f"删除失败：{exc}")
             return
         self.reload()
-        _toast(self, "已删除")
+        self._show_status(f"已删除子代理「{sa.name or sa.id}」。")
 
     def _confirm(self, text: str) -> bool:
         """删除确认走宿主 ConfirmDialog（Mask 风格），不再用 QMessageBox 原生窗。"""

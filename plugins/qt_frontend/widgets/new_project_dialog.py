@@ -223,6 +223,7 @@ class NewProjectDialog(MaskDialogBase):
         return zone
 
     def _render_workspaces(self):
+        self._refresh_create_state()
         self._empty_state.setVisible(not self._paths)
         self._picked_state.setVisible(bool(self._paths))
         content = QWidget()
@@ -345,6 +346,8 @@ class NewProjectDialog(MaskDialogBase):
         name = self._name_edit.text().strip()
         if name and name.casefold() in self._existing:
             error = f"项目「{name}」已存在"
+        elif not self._paths and (name in {".", ".."} or "/" in name or "\\" in name or os.path.splitdrive(name)[0]):
+            error = "项目名请使用单个文件夹名称。要指定路径，请点「添加文件夹」。"
         else:
             error = ""
         self._error_label.setText(error or "工具默认在主工作区运行，@ 可搜索所有工作区的文件。")
@@ -417,7 +420,7 @@ class NewProjectDialog(MaskDialogBase):
         self._render_workspaces()
 
     def _try_create(self):
-        if not self.project_name or self.project_name.casefold() in self._existing:
+        if not self._create_btn.isEnabled():
             return
         if not self._original_name:
             self.created.emit(self.project_name, self.workspaces)

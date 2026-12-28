@@ -7,7 +7,7 @@
    把「当前会话」的待办挂到该会话最新 assistant 卡片上；迁卡只在同会话内进行。
    待办状态由 ``tools/task_tools.py`` 写入窗口级 KV（键 ``todo:<session_id>``），
    本组件只读该容器做投影（待办不落盘，跨重启不恢复）。
-3. **/todos 和 /selftest 命令**：命令元数据在 ``commands/``，handler 在
+3. **/todos 和 /selftest 命令**：自测仅在源码版主进程注册，handler 在
    ``command_handler.py``。
 
 模块级 ``_bridge`` 必须活到插件卸载：它持有订阅回调与迁卡桶。
@@ -50,7 +50,7 @@ def register_ui(registry) -> None:
     try:
         from .command_handler import register_commands
 
-        register_commands(_bridge)
+        register_commands(_bridge, registry)
     except Exception as e:  # noqa: BLE001
         logger.warning(f"[system-core] 内置命令注册失败: {e}")
 

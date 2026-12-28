@@ -319,6 +319,7 @@ class ToolActionDialog(QDialog):
         layout.addWidget(self._image_label)
 
         self._status_label = BodyLabel("正在执行…", self)
+        self._status_label.setTextFormat(Qt.PlainText)
         self._status_label.setWordWrap(True)
         layout.addWidget(self._status_label)
 
@@ -374,15 +375,6 @@ class ToolActionDialog(QDialog):
                 self._config_card._echo()
         except Exception:
             pass
-        if state == "error":
-            from ....qt.info_bar import InfoBar, InfoBarPosition
-
-            InfoBar.error("执行失败", message[:160], parent=self, position=InfoBarPosition.TOP, duration=4000)
-        elif state == "done":
-            from ....qt.info_bar import InfoBar, InfoBarPosition
-
-            InfoBar.success("执行完成", message[:160], parent=self, position=InfoBarPosition.TOP, duration=4000)
-
     def _on_close(self) -> None:
         if self._worker and self._worker.isRunning():
             self._worker.cancel()

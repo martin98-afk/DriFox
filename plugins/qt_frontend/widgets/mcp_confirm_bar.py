@@ -8,9 +8,10 @@ from concurrent.futures import Future, InvalidStateError
 from loguru import logger
 from PyQt5 import sip
 from PyQt5.QtCore import QObject, Qt, QThread, pyqtSignal, pyqtSlot
-from PyQt5.QtWidgets import QApplication, QHBoxLayout, QWidget
+from PyQt5.QtWidgets import QApplication, QWidget
 from ..qt.info_bar import InfoBar, InfoBarIcon, InfoBarPosition
 from ..qt.controls import PushButton
+from .flow_layout import FlowLayout
 
 
 class _ConfirmBridge(QObject):
@@ -127,13 +128,13 @@ class _ConfirmBridge(QObject):
             bar.closedSignal.connect(self._retire_bar)
             bar.destroyed.connect(self._retire_bar)
             buttons = QWidget(bar)
-            layout = QHBoxLayout(buttons)
-            layout.setContentsMargins(0, 0, 0, 0)
+            layout = FlowLayout(buttons, alignment=Qt.AlignRight)
             for label, decision in (("本次拒绝", "deny"), ("仅允许这次", "once"), ("始终允许此命令和参数", "always")):
                 button = PushButton(label, buttons)
                 button.clicked.connect(lambda _, choice=decision: answer(choice))
+                button.setMinimumWidth(button.sizeHint().width())
                 layout.addWidget(button)
-            bar.widgetLayout.addWidget(buttons, 0, Qt.AlignRight)
+            bar.widgetLayout.addWidget(buttons)
             bar.show()
         except Exception as exc:
             logger.warning(f"[MCP] 无法显示 {name} 的启动确认：{exc}")

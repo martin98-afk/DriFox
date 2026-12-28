@@ -28,6 +28,41 @@ class DirectoryTests(unittest.IsolatedAsyncioTestCase):
         entry.write_bytes(source.encode())
         return entry
 
+    async def test_revocation_before_delivery_discards_result_even_after_regrant(self):
+        from unittest.mock import patch
+
+        registry = self.root.registry
+        for wrapped in (False, True):
+            entered, resume = asyncio.Event(), asyncio.Event()
+            calls = []
+
+            async def read():
+                calls.append(1)
+                entered.set()
+                await resume.wait()
+                return 42
+
+            name = "wrapped" if wrapped else "direct"
+            self.root.provide(name, (lambda: read()) if wrapped else read)
+            cid = f"service.{self.root.name}:{name}"
+            policy = {cid}
+            with patch.object(registry, "resolve_declared", lambda _: policy):
+
+                def consumer():
+                    return registry.build_pool(plugin="consumer", host=None, surface=self.root.surface, declared={cid})
+
+                task = asyncio.create_task(consumer()[cid]())
+                await asyncio.wait_for(entered.wait(), 2)
+                policy.clear()
+                registry.invalidate_declared("consumer")
+                policy.add(cid)
+                registry.invalidate_declared("consumer")
+                resume.set()
+                with self.assertRaises(PermissionError):
+                    await task
+                self.assertEqual(calls, [1])
+                self.assertEqual(await consumer()[cid](), 42)
+
     async def test_process_health_is_part_of_async_commit_and_shutdown(self):
         from drifox_zero.loaders.process_service import ServiceError
 

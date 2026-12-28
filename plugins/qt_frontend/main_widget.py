@@ -5482,7 +5482,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         InfoBar.success(
             "已加入团队",
-            f"角色: {agent_name}\n队友可通过 UI 消息界面向你派发任务",
+            f"你现在是 {agent_name}，可以接收队友派发的任务。",
             parent=TabManagerWindow.get_instance() or self.window(),
             duration=4000,
             position=InfoBarPosition.BOTTOM,
@@ -11863,7 +11863,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             bar = InfoBar(
                 InfoBarIcon.INFORMATION,
                 "工具已更新",
-                "当前任务仍用旧版，新对话可用新版。",
+                "新对话启用新版。",
                 position=InfoBarPosition.TOP,
                 duration=8000,
                 parent=parent,
@@ -11942,7 +11942,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 return
             existing.close()
         bar = InfoBar.warning(
-            title, text, parent=parent, duration=6000, position=InfoBarPosition.BOTTOM
+            title, text, parent=parent, duration=6000, position=InfoBarPosition.TOP
         )
         bar.setProperty("reloadPlugin", name)
 
@@ -18997,10 +18997,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             )
             logger.warning(f"[导入会话] 失败: {file_path}")
 
-    def _on_archived_session_restored(self, file_path: str):
+    def _on_archived_session_restored(self, file_path: str, *, notify: bool = True) -> bool:
         """恢复归档会话到历史会话"""
         if not self.history_manager:
-            return
+            return False
 
         # 导入归档的会话
         imported_session = self.history_manager.import_from_json(file_path)
@@ -19020,22 +19020,26 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 历史列表）+ 失效欢迎卡片（recent_sessions 变化）+ 跨窗口广播
             self._notify_history_data_changed()
 
-            InfoBar.success(
-                title="恢复成功",
-                content=f"已恢复会话：{imported_session.get('title', '新对话')}",
-                position=InfoBarPosition.BOTTOM,
-                duration=3000,
-                parent=TabManagerWindow.get_instance() or self.window(),
-            )
+            # Web 历史页会就地更新返回按钮，避免再弹一条遮挡导航的通知。
+            if notify:
+                InfoBar.success(
+                    title="恢复成功",
+                    content=f"已恢复会话：{imported_session.get('title', '新对话')}",
+                    position=InfoBarPosition.TOP,
+                    duration=3000,
+                    parent=TabManagerWindow.get_instance() or self.window(),
+                )
             logger.info(f"[恢复会话] 成功: {file_path}")
-        else:
+            return True
+        if notify:
             InfoBar.error(
                 title="恢复失败",
                 content="无法恢复该会话，文件可能已损坏",
-                position=InfoBarPosition.BOTTOM,
+                position=InfoBarPosition.TOP,
                 duration=3000,
                 parent=TabManagerWindow.get_instance() or self.window(),
             )
+        return False
 
     def _on_archived_session_deleted(self, file_path: str):
         """彻底删除归档会话"""
@@ -19855,7 +19859,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             title="消息尚未写入磁盘",
             content="保存失败，正在自动重试。请检查磁盘空间和写入权限。",
             duration=10000,
-            parent=self,
+            parent=self.window(),
         )
 
     def _persist_internal_delivery(self, session) -> bool:
@@ -23469,7 +23473,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._preview_input_image(path)
             return
         if image.isNull():
-            InfoBar.warning(title="无法预览图片", content=job.error or "图片解码失败", parent=self)
+            InfoBar.warning(title="无法预览图片", content=job.error or "图片解码失败", parent=self.window())
             return
         edited = _show_image_preview(
             QPixmap.fromImage(image),
@@ -29390,7 +29394,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 与自动创建工作区使用同一根目录（含用户自定义默认项目目录），
         # 包括显式隔离的测试实例。
         safe_name = re.sub(r'[<>:"/\\|?*]', "_", (project_name or "imported_project")[:40]).strip()
-        if not safe_name:
+        if safe_name in {"", ".", ".."}:
             safe_name = "imported_project"
         default_dir = self._default_workspaces_dir() / safe_name
         logger.info(f"[MainWidget] 使用默认路径恢复: {default_dir}")
@@ -29855,7 +29859,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         指定 DRIFOX_DATA_DIR 时随该实例隔离。
         """
         try:
-            temp_dir = str(self._default_workspaces_dir() / project)
+            base = self._default_workspaces_dir()
+            directory = base / project
+            if (
+                not project
+                or directory.parent != base
+                or project in {".", ".."}
+                or directory.resolve().parent != base.resolve()
+            ):
+                raise ValueError("请使用有效的项目目录名，或选择工作区")
+            temp_dir = str(directory)
             os.makedirs(temp_dir, exist_ok=True)
             self._current_workdir[project] = temp_dir
 

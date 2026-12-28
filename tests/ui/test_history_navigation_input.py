@@ -143,3 +143,91 @@ def test_sync_select_reuses_restored_history(ui_app, qtbot):
     finally:
         _reset_to_empty_session(chat)
         chat.history_manager.delete_history_by_id(target, missing_ok=True)
+
+
+def test_restored_chat_can_return_immediately_in_narrow_window(ui_app, qtbot):
+    """用窗口实际命中目标点击返回，防止底部通知覆盖侧栏按钮。"""
+    from pathlib import Path
+
+    from PyQt5.QtCore import QPoint, Qt
+
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.widgets.servo_view import ServoView
+
+    chat, tm = ui_app["chat_window"], ui_app["tm"]
+    qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
+    registry = UIPluginRegistry.get_instance()
+    plugin = "history-manager"
+    loaded = registry.is_loaded(plugin)
+    size, widths = tm.size(), tm._splitter.sizes()
+    title = "恢复后不用等待通知消失就能点返回全部聊天"
+    sid = _seed_history(chat, [{"role": "user", "content": title}], title)
+    try:
+        assert registry.ensure_plugin_loaded(plugin, Path(__file__).resolve().parents[2] / "plugins" / plugin)
+        tm._update_shared_launcher()
+        tm.resize(720, 580)
+        tm._splitter.setSizes([338, 378, 0])
+        page = tm._tab_panel._history_page
+        qtbot.waitUntil(lambda: page._ready and page.isVisible() and page._frame_received, timeout=15000)
+        view = page.findChild(ServoView)
+
+        def evaluate(script):
+            result = []
+            view.runJavaScript(script, result.append)
+            qtbot.waitUntil(lambda: bool(result), timeout=2000)
+            return result[0]
+
+        assert chat._archive_session_by_id(sid)
+        qtbot.waitUntil(lambda: any(r.get("title") == title for r in chat.history_manager.get_archived_sessions()))
+        evaluate("document.querySelector('.archive-link').click()")
+        qtbot.waitUntil(lambda: bool(evaluate("document.querySelector('[title=恢复会话]') !== null")))
+        evaluate("document.querySelector('[title=恢复会话]').click()")
+        qtbot.waitUntil(lambda: bool(evaluate("document.querySelector('.archive-link').innerText.includes('已恢复')")))
+        qtbot.wait(240)  # 旧提示条此时仍覆盖返回按钮
+        x, y = evaluate("""(() => {
+            const rect = document.querySelector('.archive-link').getBoundingClientRect();
+            return [rect.left + rect.width / 2, rect.top + rect.height / 2];
+        })()""")
+        pos = QPoint(int(x), int(y))
+        target = tm.childAt(view.mapTo(tm, pos))
+        assert target is view
+        qtbot.mouseClick(target, Qt.LeftButton, pos=pos)
+        qtbot.waitUntil(lambda: page._tab == "history")
+        assert chat.history_manager.get_session_by_session_id(sid)
+    finally:
+        tm.resize(size)
+        tm._splitter.setSizes(widths)
+        chat.history_manager.delete_history_by_id(sid, missing_ok=True)
+        if not loaded:
+            registry.unload_plugin(plugin)
+
+
+def test_narrow_notice_leaves_composer_clickable(ui_app, qtbot):
+    from PyQt5.QtCore import Qt
+
+    from plugins.qt_frontend.qt.info_bar import InfoBar, InfoBarPosition
+
+    chat, tm = ui_app["chat_window"], ui_app["tm"]
+    qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
+    size, widths = tm.size(), tm._splitter.sizes()
+    notices = []
+    try:
+        tm.resize(720, 580)
+        tm._splitter.setSizes([314, 402, 0])
+        qtbot.waitUntil(chat.current_model_btn.isVisible)
+        for text in ("已加入团队", "已保存模板", "已离开团队"):
+            notices.append(InfoBar.success(text, "操作完成", parent=tm, position=InfoBarPosition.BOTTOM))
+        qtbot.wait(220)
+        for control in (chat.input_area, chat.current_model_btn):
+            point = control.mapTo(tm, control.rect().center())
+            target = tm.childAt(point)
+            assert target is control or control.isAncestorOf(target)
+            qtbot.mouseClick(target, Qt.LeftButton, pos=target.mapFrom(tm, point))
+        qtbot.waitUntil(chat._model_selector_visible)
+    finally:
+        if chat._model_selector_visible():
+            chat._model_selector_card.dismiss()
+        for bar in notices:
+            bar.close()
+        tm.resize(size)
+        tm._splitter.setSizes(widths)

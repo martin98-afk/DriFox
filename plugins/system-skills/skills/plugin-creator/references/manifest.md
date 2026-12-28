@@ -59,7 +59,11 @@ description: plugin.json 字段定义、校验规则、E1 配置契约（config_
 | `ptc_parallel` | bool | 未声明 | 宿主识别此清单字段，但当前加载器未自动继承。仅对可并行的安全工具显式传 `metadata={"ptc_parallel": True}`，以实际注册结果为准。 |
 | `module_prefixes` | string[] | 无（默认用目录名） | 热重载/卸载时要摘除的模块前缀。插件自己往 `sys.modules` 塞过与目录名不同名的一级包时才需声明 |
 | `reload_paths` | object | 无 | 把插件根下共享 Python 源码的相对路径映射到需重载的组件列表，例如 `{"shared": ["ui", "tools"]}`。按最长路径匹配，不能包含通配符、上级目录或覆盖标准组件路由 |
+| `tool_reload` | string | 完整注册 | 2 到 64 个平铺工具入口各自独立注册和释放时可设为 `"independent"`。需显式声明 `capabilities` 数组并配置下方入口表，或使用无配置的 `capabilities: []` 模式。监听保存可保留未改动的注册项，手动重载仍完整注册 |
+| `tool_entry_capabilities` | object | 插件级池 | 按工具文件名去掉后缀逐个列出能力 ID 数组，如 `{"task_tools":["state.kv"]}`。必须覆盖全部入口，公开能力也要列出。仅收窄宿主注入的能力，不扩大插件授权。可独立于 `tool_reload` 使用 |
 | `independent_providers` | bool | false | 仅当各服务商入口互不依赖时开启。只改独立入口可保留其它服务商实例。清单、辅助文件或文件集合变化时完整重载本插件的服务商 |
+
+**工具按需加载无需额外声明。** 保持普通 `register(registry)`，直接将同模块的同步函数传给 `registry.register(..., impl=handler, danger=...)`。仅执行时需要的大型依赖可放在函数内导入。宿主按可识别的定义自动拆分和回收实现。无需为了按需加载而填写 `tool_reload` 或 `tool_entry_capabilities`，原有授权和危险等级要求保持不变。
 
 ### `components` 子字段
 

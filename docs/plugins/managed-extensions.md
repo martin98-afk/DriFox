@@ -39,6 +39,10 @@ QT_QPA_PLATFORM=offscreen python -m pytest drifox-zero/tests/test_service_activa
 
 PowerShell 中使用 `python -m tools.setup_wasi_runtime .\python-3.14.11-wasi_sdk-24.zip "$HOME\drifox-wasi"` 和 `$env:DRIFOX_WASI_RUNTIME = "$HOME\drifox-wasi"`。只在已安装的运行时与平台有对应二进制时可用。本轮在 macOS arm64 源码环境和最小 PyInstaller 目录包完成运行验证。发行配置已增加两个只读引擎辅助文件。Windows、Linux 与完整桌面安装包尚未实机验收。
 
+WASI 服务建立快照时，宿主检查插件目录和服务目录边界，拒绝链接、目录联接和有多个硬链接的文件。已打开文件的链接数须为 1，读完再次核对。若打包工具用硬链接复用依赖，应先复制成独立文件。普通进程模式仍使用原有文件规则。
+
+显式卸载时，宿主关闭该服务各代的存活管道，无需等待正在运行的业务调用释放锁。此后才完成启动的进程拿不到启动许可。回收线程负责等待退出、清理管道和快照。普通版本更新依旧保护进行中的回合。这里的中断能力只适用于 WASI 服务，不能撤销已产生的外部副作用。
+
 宿主和启动器另有一条独立存活管道，与插件的输入输出分开。宿主意外退出后，即使插件陷入死循环，客户机外的监控线程也会终止运行时进程。Windows 通过显式句柄列表传递读端，POSIX 只传递指定描述符。旧版启动器不支持这一协议，已有试验运行时应先用当前安装脚本在新目录重建，再更新 `DRIFOX_WASI_RUNTIME`。
 
 适用于同步注册和同步处理的纯计算服务。调用方仍通过能力池异步调用。依赖本机原生扩展、宿主对象、套接字、线程或任意文件访问的服务需要保留原模式或先拆分。首次启动含 Wasm 编译开销。此模式不能限制插件已经得到的业务数据如何使用，也不提供整个进程的内存配额或宿主级安全审计。参考 [Wasmtime 安全模型](https://docs.wasmtime.dev/security.html) 和 [Python API](https://bytecodealliance.github.io/wasmtime-py/)。

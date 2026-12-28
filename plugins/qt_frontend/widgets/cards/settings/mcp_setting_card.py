@@ -1059,7 +1059,7 @@ class MCPServerRow(CardWidget):
             webbrowser.open(url)
         except Exception as e:
             logger.warning(f"[MCP] 打开申请页失败 {url}: {e}")
-            InfoBar.warning(title="打开失败", content=str(e), parent=self)
+            InfoBar.warning(title="打开失败", content=str(e), parent=self.window())
 
     def _on_save_credential(self):
         """保存 Key 并触发热重连（无保存按钮，输入框失焦或回车时自动调用）。
@@ -1080,7 +1080,7 @@ class MCPServerRow(CardWidget):
             self._cred_saved_value = value
             self.credentialSaved.emit(self._name)
         else:
-            InfoBar.error(title="保存失败", content="写入插件配置时出错，详见日志", parent=self)
+            InfoBar.error(title="保存失败", content="写入插件配置时出错，详见日志", parent=self.window())
 
     def set_token_count(self, count):
         """更新本行 token 占用显示（None/缺失 → 清空，未连接时不展示）"""

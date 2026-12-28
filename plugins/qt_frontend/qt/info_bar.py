@@ -7,7 +7,7 @@ from weakref import WeakKeyDictionary
 from PyQt5 import sip
 from PyQt5.QtCore import QEvent, QObject, QSize, Qt, QTimer, QVariantAnimation, pyqtBoundSignal, pyqtSignal
 from PyQt5.QtGui import QColor, QPainter, QPixmap
-from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from PyQt5.QtWidgets import QBoxLayout, QFrame, QHBoxLayout, QLabel, QScrollArea, QVBoxLayout, QWidget
 
 from ..utils.app_icon import AppIcon
 
@@ -95,6 +95,7 @@ class _NoticeStack(list):
 
     def __init__(self):
         super().__init__()
+        self.area = None
         self.motion = QVariantAnimation()
         self.motion.valueChanged.connect(self._step)
         self.moves = []
@@ -129,6 +130,19 @@ class InfoBarManager(QObject):
         super().__init__()
         self.position = position
         self.infoBars = WeakKeyDictionary()
+        # 侧栏拖动、设置切换及多行输入只改变子布局，不一定触发主窗口 Resize。
+        self._follow = QTimer(self)
+        self._follow.setInterval(80)
+        self._follow.timeout.connect(self._follow_content)
+
+    def _follow_content(self):
+        for parent, group in list(self.infoBars.items()):
+            if sip.isdeleted(parent) or not hasattr(parent, "notification_area"):
+                continue
+            if parent.notification_area() != group.area:
+                self._layout(parent)
+        if not any(hasattr(p, "notification_area") for p in self.infoBars if not sip.isdeleted(p)):
+            self._follow.stop()
 
     def add(self, bar):
         parent = bar.parentWidget()
@@ -137,6 +151,8 @@ class InfoBarManager(QObject):
         if parent not in self.infoBars:
             parent.installEventFilter(self)
             self.infoBars[parent] = _NoticeStack()
+            if hasattr(parent, "notification_area"):
+                self._follow.start()
         group = self.infoBars[parent]
         if bar not in group:
             bar.installEventFilter(self)
@@ -173,20 +189,48 @@ class InfoBarManager(QObject):
         offset = 14
         if not bottom and isinstance(title_bar, QWidget) and title_bar.isVisibleTo(parent):
             offset = max(offset, title_bar.geometry().bottom() + 7)
+        area = parent.rect()
+        previous_area = group.area
+        if hasattr(parent, "notification_area"):
+            group.area = parent.notification_area()
+            if group.area.isValid():
+                area = group.area.intersected(area)
+                offset = 8
         previous = None
-        limit = max(120, parent.width() - 28)
+        limit = max(120, area.width() - (16 if group.area else 28))
         for bar in group:
-            if bar is entering or bar is changed or limit != bar.maximumWidth():
-                bar.setMaximumWidth(limit)
-                preferred = bar._measured_hint = bar.sizeHint()
-                width = min(limit, preferred.width())
-                height = bar.heightForWidth(width)
-                bar.resize(width, height if height > 0 else preferred.height())
-            x = (parent.width() - bar.width()) // 2
+            if bar is entering or bar is changed or limit != bar.maximumWidth() or previous_area != group.area:
+                bar._fit(limit, max(80, area.height() - 16) if group.area else None)
+        # 常驻确认按请求顺序展示，其余优先展示最近的反馈，避免上下两端同时挤出内容区。
+        visible = set(group)
+        if group.area:
+            remaining = area.height() - offset
+            persistent = [bar for bar in group if bar.duration <= 0]
+            timed = [bar for bar in reversed(group) if bar.duration > 0]
+            visible.clear()
+            for bar in persistent + timed:
+                if visible and bar.height() + 8 > remaining:
+                    continue
+                visible.add(bar)
+                remaining -= bar.height() + 8
+        for bar in group:
+            if bar not in visible:
+                # 不触发 hideEvent（会从队列移除），超时和异步撤销仍然生效。
+                bar.move(-bar.width(), 0)
+                bar._waiting = True
+                bar.setEnabled(False)
+                continue
+            resumed = bar._waiting
+            if resumed:
+                bar._waiting = False
+                bar.setEnabled(True)
+            x = area.x() + (area.width() - bar.width()) // 2
             if self.position == InfoBarPosition.TOP_RIGHT:
-                x = parent.width() - bar.width() - 14
-            y = max(0, parent.height() - bar.height() - offset if bottom else offset)
-            start = bar.y() if animate else y
+                x = area.right() + 1 - bar.width() - 14
+            x = min(x, parent.width() - bar.width())
+            y = area.bottom() + 1 - bar.height() - offset if bottom else area.top() + offset
+            y = max(0, min(y, parent.height() - bar.height()))
+            start = bar.y() if animate and not resumed else y
             if animate and bar is entering:
                 # 前一条可能仍在补位，从它的外沿出发，避免穿过按钮或正文。
                 if bottom:
@@ -197,6 +241,8 @@ class InfoBarManager(QObject):
                     start = y + Animations.FADE_SLIDE_Y
                     if previous is not None:
                         start = max(start, previous.y() + previous.height() + 8)
+            if group.area and start < area.top():
+                start = y
             bar.move(max(0, x), start)
             if start != y:
                 group.moves.append((bar, start, y))
@@ -238,7 +284,15 @@ class InfoBar(QFrame):
         super().__init__(parent)
         from ..utils.design_tokens import CardStyles, Colors, font_size_css
 
+        # 主窗口的上下提示共享同一内容区，分开堆叠在窄窗口里会相互遮住。
+        if position != InfoBarPosition.NONE and hasattr(parent, "notification_area"):
+            position = InfoBarPosition.BOTTOM
         self.position = position
+        self._notice_icon = icon
+        self._detail_scroll = None
+        self._horizontal = orient == Qt.Orientation.Horizontal
+        self._action = None
+        self._waiting = False
         self._measured_hint = None
         self.duration = duration
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
@@ -293,11 +347,58 @@ class InfoBar(QFrame):
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self._dismiss)
 
+    def _fit(self, limit, available):
+        self.setMaximumWidth(limit)
+        if available and self._horizontal and self.widgetLayout.count() == 2:
+            # 窄栏里标题与正文上下排列，避免标题被挤成逐字竖排。
+            stacked = (self._action is not None or limit < 460) and self.titleLabel.text() and self.contentLabel.text()
+            self.widgetLayout.setDirection(QBoxLayout.TopToBottom if stacked else QBoxLayout.LeftToRight)
+            self.widgetLayout.setSpacing(4 if stacked else 8)
+        preferred = self.sizeHint()
+        width = min(limit, preferred.width())
+        height = self.heightForWidth(width)
+        if height <= 0:
+            height = preferred.height()
+        if available and self.contentLabel.text() and (self._detail_scroll or height > available):
+            # 超长正文独立滚动，关闭和确认按钮始终留在外侧。
+            if self._detail_scroll is None:
+                scroll = self._detail_scroll = QScrollArea(self)
+                scroll.setFrameShape(QFrame.NoFrame)
+                scroll.setStyleSheet("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent }")
+                scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+                scroll.setWidgetResizable(True)
+                self.widgetLayout.removeWidget(self.contentLabel)
+                scroll.setWidget(self.contentLabel)
+                self.widgetLayout.insertWidget(1, scroll)
+                scroll.show()
+                self.contentLabel.show()
+            if self._horizontal and self.widgetLayout.count() == 2:
+                self.widgetLayout.setDirection(QBoxLayout.TopToBottom)
+            width = limit
+            # setFixedHeight 的 LayoutRequest 在下一帧才送达，测量前需同步清除缓存。
+            def measure(detail_height):
+                self._detail_scroll.setFixedHeight(detail_height)
+                self.widgetLayout.invalidate()
+                self.layout().invalidate()
+                return self.heightForWidth(width)
+
+            fixed = measure(0)
+            detail = self.contentLabel.heightForWidth(max(1, width - 72 - self.closeButton.width()))
+            height = measure(max(24, min(detail, available - fixed)))
+        self._measured_hint = self.sizeHint()
+        self.resize(width, height)
+
     def _dismiss(self):
         self.close()
 
     def addWidget(self, widget):
-        self.widgetLayout.addWidget(widget)
+        if self._horizontal and hasattr(self.parentWidget(), "notification_area"):
+            # 操作按钮单独占一列，正文可以在标题下方使用整行。
+            self._action = widget
+            row = self.layout()
+            row.insertWidget(row.count() - 1, widget, 0, Qt.AlignVCenter)
+        else:
+            self.widgetLayout.addWidget(widget)
 
     def showEvent(self, a0):
         super().showEvent(a0)
@@ -320,6 +421,22 @@ class InfoBar(QFrame):
     @classmethod
     def new(cls, *args, **kwargs):
         bar = cls(*args, **kwargs)
+        parent = bar.parentWidget()
+        if bar.duration > 0 and bar.position != InfoBarPosition.NONE and hasattr(parent, "notification_area"):
+            group = InfoBarManager.make(bar.position).infoBars.get(parent, ())
+            for other in group:
+                if (
+                    not sip.isdeleted(other)
+                    and other.duration == bar.duration
+                    and other._action is None
+                    and other.widgetLayout.count() == 2
+                    and other._notice_icon == bar._notice_icon
+                    and other.titleLabel.text() == bar.titleLabel.text()
+                    and other.contentLabel.text() == bar.contentLabel.text()
+                ):
+                    other._timer.start()
+                    bar.deleteLater()
+                    return other
         bar.show()
         return bar
 

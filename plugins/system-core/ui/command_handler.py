@@ -47,18 +47,25 @@ def _active_window():
         return None
 
 
-def register_commands(bridge) -> None:
+def register_commands(bridge, registry) -> None:
     global _bridge
     _bridge = bridge
     FunctionCommandHandlers.register(COMMAND_NAME, handle_command)
-    FunctionCommandHandlers.register("selftest", handle_selftest)
+    if not getattr(sys, "frozen", False) and not os.environ.get("DRIFOX_SELFTEST_OUTPUT"):
+        # 命令面板和输入框共用同一条注册记录。插件卸载时由宿主按 owner 清理。
+        registry.register_ui_command(
+            "selftest",
+            "后台自测 · status 查看进度 · stop 停止 · report 打开报告",
+            handle_selftest,
+            owner=_PLUGIN_NAME,
+            override_external=False,
+        )
 
 
 def unregister_commands() -> None:
     global _bridge
     _bridge = None
     FunctionCommandHandlers.unregister(COMMAND_NAME)
-    FunctionCommandHandlers.unregister("selftest")
     _stop_watch()
 
 
@@ -127,7 +134,10 @@ def handle_selftest(args: str = "") -> None:
                 _notify(mw, "无法打开自测报告", path, "error", 5000)
             return
         if arg in ("status", "stop"):
-            _show_result(mw, request(arg))
+            result = request(arg)
+            if result["status"] != "running":
+                _stop_watch()
+            _show_result(mw, result)
             return
         result = request("start", arg or "all")
     except (ImportError, ValueError, OSError, RuntimeError) as exc:

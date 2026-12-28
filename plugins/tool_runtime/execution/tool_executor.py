@@ -103,7 +103,6 @@ def _hook_tool_input(args: dict, *, pre: bool) -> dict:
     return normalized
 
 
-from ..lsp.lsp_manager import get_lsp_manager
 from ..toolkit import BuiltinTools, ToolResult
 from ..dependencies import base_resources
 from ..dependencies import base_settings
@@ -137,6 +136,13 @@ def _tool_legacy_projection():
             and "tool" in _CAP_CATALOG[_cap].surfaces
         )
     return _TOOL_LEGACY_PROJECTION
+
+
+def _entry_pool(registry, entry, host, plugin):
+    binding = getattr(entry, "_entry_binding", None)
+    if binding is None:
+        return registry.build_pool(surface="tool", host=host, plugin=plugin)
+    return registry.entry_pool(binding.scope, plugin, host, binding.limit)
 
 
 def _plugin_label_from_source(source: str) -> str:
@@ -631,6 +637,8 @@ class ToolExecutor:
 
         # 3. 检查是否有对应的 LSP 客户端
         try:
+            from ..lsp.lsp_manager import get_lsp_manager
+
             lsp_mgr = get_lsp_manager()
             client = lsp_mgr.get_client_for_file(str(full_path))
             if not client:
@@ -809,12 +817,10 @@ class ToolExecutor:
 
         entry = ToolRegistry.get_instance().get(tool_name)
         factory = entry.metadata.get("line_preview") if entry else None
-        if not callable(factory) or not session_id:
+        if entry is None or not callable(factory) or not session_id:
             return None
         ensure_registered("tool")
-        pool = CapabilityRegistry.get_instance().build_pool(
-            surface="tool", host=self, plugin=_plugin_label_from_source(entry.source)
-        )
+        pool = _entry_pool(CapabilityRegistry.get_instance(), entry, self, _plugin_label_from_source(entry.source))
         if "state.kv" not in pool:
             return None
         preview = factory(
@@ -1206,10 +1212,10 @@ class ToolExecutor:
             from drifox_zero.capabilities.registry import CapabilityRegistry
 
             ensure_registered("tool")
-            pool = CapabilityRegistry.get_instance().build_pool(
-                surface="tool", host=self, plugin=plugin_name
-            )
+            pool = _entry_pool(CapabilityRegistry.get_instance(), reg, self, plugin_name)
         except Exception as e:
+            if getattr(reg, "_entry_binding", None) is not None:
+                raise
             logger.warning(f"[ToolExecutor] 能力池构建失败，退回空池: {e}")
             from drifox_zero.capabilities.pool import CapabilityPool
 

@@ -143,6 +143,8 @@
 
 ## 智能体基准测试
 
+**[通用助理实测 · Fox Runtime 与 Pi](benchmarks/harness/GENERAL_SCENARIOS.md)**　两端使用 DeepSeek V4.1 Flash，覆盖跨时区对账、调班、邮件核对、双语通知和多轮文档修订等 20 种非编程场景。双方均通过 29/30。高难组中，Fox 和 Pi 分别通过 20/20、19/20，其中 5 次模型请求内全对的有 14 题和 8 题。在双方都通过的 19 个高难样本上，Fox 少用 8 次模型请求，累计多用 26.3 秒和 41.0% 的 token。[逐题结果和测试方法](benchmarks/harness/GENERAL_SCENARIOS.md) · [原始回执与交付文件](benchmarks/harness/fox-scenarios-20261228.jsonl)
+
 ### 四种模式实测
 
 2026 年 12 月 27–28 日使用 **CodeBuddy HY 4 Flash Free**（配置名 `hy4flash-free`，服务端回执 `hy4-flash-free`）。四种模式通过 DriFox 桌面端离屏运行，分别做邮件投递回放、跨期对账、升级规划、事故复盘和回归测试设计。每题两轮，每轮 32 项隐藏验收，每种模式共 10 次任务。

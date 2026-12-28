@@ -182,14 +182,16 @@ class _DeferredCall:
         if published:
             token = _dispatch_checks.set((*_dispatch_checks.get(), check))
             try:
-                return await pending
+                result = await pending
+                check(deferred=True)
+                return result
             finally:
                 _dispatch_checks.reset(token)
         result = await pending
         return _factory_result(result, check) if factory else result
 
 
-def _guard_call(fn, check: Callable[[], None], *, factory: bool = False, published: bool = False, resolve=None):
+def _guard_call(fn, check: Callable[..., None], *, factory: bool = False, published: bool = False, resolve=None):
     """同步命令、异步命令及返回协程的同步包装器共用同一代授权。"""
     if published:
         asynchronous = bool(fn.__code__.co_flags & inspect.CO_COROUTINE)
@@ -208,7 +210,10 @@ def _guard_call(fn, check: Callable[[], None], *, factory: bool = False, publish
             if published:
                 token = _dispatch_checks.set((*_dispatch_checks.get(), check))
                 try:
-                    return await fn(*args, **kwargs)
+                    result = await fn(*args, **kwargs)
+                    # 从执行器返回到事件循环之间也可能撤权。只丢弃结果，不重试操作。
+                    check(deferred=True)
+                    return result
                 finally:
                     _dispatch_checks.reset(token)
             result = await fn(*args, **kwargs)

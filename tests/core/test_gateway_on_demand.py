@@ -310,3 +310,26 @@ def test_detach_cancels_only_own_requests(env):
     assert not e.backend.bind_service().snapshot(sid)["running"]
     with pytest.raises(PermissionError):
         api["send"]("after unload", other.append)
+
+
+def test_numbered_choices_and_stopped_reply(env):
+    def command(text):
+        return env.dispatch(text).result(timeout=1)
+
+    assert "1." in command("/model")
+    assert "2. `b2`" in command("/model 2")
+    assert "✅" in command("/model 2 2")
+    assert "b2" in command("/status")
+    assert "❌" in command("/model 3 2")
+    assert "❌" in command("/model 2 0")
+    assert "build" in command("/agent 2")
+    assert "❌" in command("/agent 0")
+    original = env.route.metadata["chat_session_id"]
+    command("/new")
+    assert "#2" in command("/session")
+    assert "❌" in command("/session #0")
+    assert "✅" in command("/session #2")
+    assert env.route.metadata["chat_session_id"] == original
+    pending = env.dispatch("请回复")
+    assert "已停止" in command("/stop")
+    assert pending.result(timeout=1) == ""

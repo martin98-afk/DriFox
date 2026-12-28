@@ -22,20 +22,28 @@ def _fetch_models(config):
         base = base[: -len("/openai")]
     if not base:
         base = "https://generativelanguage.googleapis.com/v1beta"
-    try:
-        resp = requests.get(
-            f"{base}/models",
-            params={"key": api_key, "pageSize": 1000},
-            timeout=10,
-        )
-        if resp.status_code != 200:
-            return []
-        data = resp.json()
-    except Exception:
-        return []
-    rows = data.get("models") if isinstance(data, dict) else None
+    params = {"key": api_key, "pageSize": 1000}
+    seen_pages = set()
+    rows = []
+    # 兼容网关可能限制单页大小。重复页标记不能造成永久加载。
+    for _ in range(20):
+        try:
+            resp = requests.get(f"{base}/models", params=params.copy(), timeout=10)
+            if resp.status_code != 200:
+                break
+            data = resp.json()
+        except (requests.RequestException, ValueError):
+            break
+        if not isinstance(data, dict) or not isinstance(data.get("models"), list):
+            break
+        rows.extend(data["models"])
+        token = data.get("nextPageToken")
+        if not isinstance(token, str) or not token or token in seen_pages:
+            break
+        seen_pages.add(token)
+        params["pageToken"] = token
     out = []
-    for row in rows or []:
+    for row in rows:
         if not isinstance(row, dict):
             continue
         name = str(row.get("name", "") or "")
@@ -49,7 +57,7 @@ def _fetch_models(config):
         ):
             continue  # 过滤 embedding / 计数等非对话模型
         out.append(name)
-    return out
+    return list(dict.fromkeys(out))
 
 
 def register(registry):

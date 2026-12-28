@@ -141,7 +141,7 @@ def _roots():
 def _tool_preflight():
     from ..loaders import tool_preflight
 
-    return exports(tool_preflight, "take_child_code", "take_code")
+    return exports(tool_preflight, "take_child_code", "take_code", "take_tool_code", "split_tool")
 
 
 def _bind_imports(module, directory):

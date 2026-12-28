@@ -156,6 +156,9 @@ def test_chat_context_and_picker(browser, ui_app, qtbot, tmp_path):
         document.querySelector('#panel input').checked=true;
         document.querySelector('#panel .primary').click()""")
     qtbot.waitUntil(lambda: len(chat._attachments) == 1)
+    qtbot.waitUntil(lambda: bool(shell("document.getElementById('notice').textContent")))
+    assert shell("""document.getElementById('notice').getBoundingClientRect().top >=
+        document.querySelector('.nav').getBoundingClientRect().bottom""")
     draft = chat.input_area.toPlainText()
     assert draft == "现有问题\n请解释"
     expanded = chat._build_user_text_with_attachments(draft)

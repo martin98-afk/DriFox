@@ -215,7 +215,13 @@ class SimpleHoverTooltip(QWidget):
     _TEXT_GAP: int = 4  # 图像预览模式下图与文本的间距
 
     def __init__(self, parent=None, transient=False):
-        super().__init__(parent, Qt.WindowFlags(Qt.WindowType.ToolTip) | Qt.WindowType.FramelessWindowHint)
+        super().__init__(
+            parent,
+            Qt.WindowFlags(Qt.WindowType.ToolTip)
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowTransparentForInput,
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
 

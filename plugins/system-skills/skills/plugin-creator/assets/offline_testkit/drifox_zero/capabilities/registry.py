@@ -671,6 +671,20 @@ class CapabilityRegistry:
             scope = self.scope_for(plugin, origin)
             return self._build_pool_locked(surface, host, plugin, self.resolve_declared(plugin), False, scope)
 
+    def entry_pool(self, scope: PluginScope, plugin: str, host: Any, limit: frozenset[str]) -> CapabilityPool:
+        """工具入口只在本代权限与实时清单的交集中取值。公开能力也必须在入口列表内。"""
+        with self._declaration_lock():
+            self._ensure_open()
+            if scope.closed or scope.surface != "tool" or scope.plugin != plugin or not plugin:
+                raise PermissionError("工具入口已卸载或来源不符")
+            declared = self.resolve_declared(plugin)
+            # 入口声明仅收窄授权。尚未完成扫描或缺失插件级声明时，只保留允许的公开能力。
+            granted = limit.intersection(declared or ())
+            pool = self.runtime_pool(scope, plugin, "tool", host, declared=granted)
+            pool._limit = limit
+            pool._allowed_set &= limit
+            return pool
+
     def runtime_pool(
         self, scope: PluginScope, plugin: str, surface: str, host: Any, *, declared=_UNSET
     ) -> CapabilityPool:
@@ -973,7 +987,7 @@ class CapabilityRegistry:
             # 子作用域跟随父级逆序回收，试载由加载线程自行收尾。空插件名不能扩大为全量释放。
             for scope in self._scopes_for(plugin):
                 key = (plugin, scope.surface)
-                if surface is None and scope in self._runtime_scopes:
+                if (surface is None or surface == scope.surface == "tool") and scope in self._runtime_scopes:
                     self._runtime_scopes.discard(scope)
                 elif surface is not None and surface != scope.surface:
                     continue

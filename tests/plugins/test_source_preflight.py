@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 import pytest
 
 from drifox_zero.loaders import live_source
+from drifox_zero.loaders._source_file import read_source
 from plugins.extension_host.loaders import source_preflight, tool_preflight
 from tools.eol_guard import write_text_keep_eol
 
@@ -101,7 +102,11 @@ def test_worker_reuses_only_exact_recent_baseline_and_never_shares_host_nodes(tm
     seen.clear()
     plan = live_source._analyze(path, module, b"", two, one, tree_cache=cache)
     assert seen == [two] and len(cache) == 1
-    assert plan.edits[0].before.body[0].value.value == 2
+    before = plan.edits[0].before
+    assert isinstance(before, ast.FunctionDef)
+    statement = before.body[0]
+    assert isinstance(statement, ast.Return) and isinstance(statement.value, ast.Constant)
+    assert statement.value.value == 2
     # 上一候选未被提交。下一次必须从原始基线比较，不能把试载当成已发布。
     seen.clear()
     live_source._analyze(path, module, b"", one, original, tree_cache=cache)
@@ -124,6 +129,7 @@ def test_definition_shortcut_respects_source_encoding_and_decorators(tmp_path):
         result = live_source._analyze(path, "plugins.sample.panel", b"", new, old)
         assert len(result.edits) == 1
         edit = result.edits[0]
+        assert edit.before is not None and edit.after is not None
         assert edit.name == "read" and not ast.compare(edit.before, edit.after)
 
 
@@ -132,7 +138,7 @@ def test_frozen_fallback_never_executes_initializers(tmp_path, monkeypatch):
     old = b"raise RuntimeError('must not execute')\ndef read(): return 1\n" + b"# test\n" * 8000
     new = old.replace(b"return 1", b"return 2")
     plan = source_preflight.analyze(tmp_path / "panel.py", "plugins.sample.panel", b"", new, old)
-    assert len(plan.edits) == 1 and plan.edits[0].name == "read"
+    assert plan is not None and len(plan.edits) == 1 and plan.edits[0].name == "read"
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="平台不支持 FIFO")
@@ -142,7 +148,7 @@ def test_special_file_is_rejected_before_opening(tmp_path, monkeypatch):
     with monkeypatch.context() as scoped:
         scoped.setattr(os, "open", lambda *args: pytest.fail("opened a pipe on the reload thread"))
         with pytest.raises(PermissionError):
-            live_source._read_source(path)
+            read_source(path)
 
 
 def test_same_directory_link_cannot_redirect_a_prepared_edit(tmp_path, monkeypatch):
@@ -197,7 +203,7 @@ def test_replacement_during_read_rejects_mixed_revision(tmp_path, monkeypatch):
 
     monkeypatch.setattr(Path, "lstat", replace_before_verification)
     with pytest.raises(OSError, match="仍在保存"):
-        live_source._read_source(path)
+        read_source(path)
     assert reads == 2
 
 
@@ -275,6 +281,11 @@ def test_packaged_analyzer_spawns_without_executing_module(tmp_path):
             sys.flags.optimize,
         )
         assert payload and marshal.loads(payload)
+        entry = old.decode() + "def register(registry): pass"
+        payload = compiler.call(tool_preflight._entry_data, entry, str(tmp_path / "entry.py"), False, 0, ":bundled:")
+        assert payload is not None
+        present, _, code = marshal.loads(payload)
+        assert present and "register" in code.co_names
         assert not marker.exists()
     finally:
         compiler.close()
@@ -331,5 +342,7 @@ def test_package_compilation_revalidates_source_of_same_size(tmp_path):
     write_text_keep_eol(module, "value = 2")
     os.utime(module, ns=(stat.st_atime_ns, stat.st_mtime_ns))
     namespace = {}
-    exec(SourceFileLoader("sample", str(module)).get_code("sample"), namespace)
+    code = SourceFileLoader("sample", str(module)).get_code("sample")
+    assert code is not None
+    exec(code, namespace)
     assert namespace["value"] == 2

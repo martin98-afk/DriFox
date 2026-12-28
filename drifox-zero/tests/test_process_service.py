@@ -29,6 +29,30 @@ def register_services(pool):
 
 
 class SnapshotTests(unittest.TestCase):
+    def test_wasi_snapshot_rejects_multiply_linked_data_before_copy(self):
+        from drifox_zero.loaders._service_image import ServiceImage
+        from drifox_zero.loaders.process_service import snapshot_files
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "sample"
+            entry = root / "services/__init__.py"
+            entry.parent.mkdir(parents=True)
+            entry.touch()
+            data = Path(folder) / "outside"
+            data.write_bytes(b"test")
+            linked = entry.parent / "data.bin"
+            try:
+                linked.hardlink_to(data)
+            except OSError:
+                self.skipTest("当前文件系统不支持硬链接")
+            self.assertEqual(dict(snapshot_files(root))[linked], b"test")
+            with self.assertRaises(PermissionError):
+                list(snapshot_files(root, private=True))
+            with self.assertRaises(PermissionError):
+                ServiceImage(root, (), 1, "wasi")
+            linked.unlink()
+            self.assertEqual(list(snapshot_files(root, private=True)), [(entry, b"")])
+
     def test_relative_root_keeps_paths_and_never_follows_plugin_links(self):
         from contextlib import chdir
 
@@ -74,7 +98,7 @@ class ProcessTests(unittest.TestCase):
         self.addCleanup(self.manager.close)
         self.ctx = self.manager.start()
         self.read = self.ctx["worker:read"]
-        self.worker = self.ctx.registry._service_scopes["worker"].worker
+        self.worker = getattr(self.ctx.registry._service_scopes["worker"], "worker")
 
     def wait(self):
         start = time.monotonic()

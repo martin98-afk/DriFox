@@ -785,7 +785,9 @@ class AssistantCardWidget(QWidget):
         ap = self._mgr.assistant_avatar_path(a.id)
         self._avatar.set_image(str(ap) if ap else None)
         self._stack.set_avatar(a.id, str(ap) if ap else "")
-        self._notify(f"人格已切换：{'无（纯净助手）' if pid == 'none' else pid}")
+        persona = self._mgr.persona_registry().get(pid)
+        name = "纯净助手" if pid == "none" else (persona.name if persona else pid)
+        self._notify(f"已切换为「{name}」")
 
     # ══════════════════════════════════════════════════
     #  记忆

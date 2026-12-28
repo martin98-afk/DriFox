@@ -19,6 +19,12 @@
   "components": {
     "tools": true
   },
+  "tool_reload": "independent",
+  "tool_entry_capabilities": {
+    "diagnostics_tools": ["lsp.query"],
+    "plugin_inspect": ["service.extension_host:inspect", "service.fox-runtime:describe", "service.fox-runtime:totals"],
+    "qt_live": ["service.qt_frontend:live_preview", "service.qt_frontend:live_rebuild"]
+  },
   "capabilities": [
     "service.fox-runtime:describe",
     "service.fox-runtime:totals",

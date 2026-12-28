@@ -142,7 +142,8 @@ def restricted(root, command):
       (subpath "/dev/fd") (subpath "/private/var/folders") (subpath "/dev/tty"))
     (deny file-read* (subpath {json.dumps(str(ROOT / ".drifox"))}) (subpath {json.dumps(str(Path.home() / ".codex"))})
       (subpath {json.dumps(str(ROOT / "tests"))}) (subpath {json.dumps(str(ROOT / ".git"))})
-      (regex #"/benchmarks/harness/(challenge|mode_box|__pycache__/challenge)"))
+      (regex #"/benchmarks/harness/(challenge|mode_box|__pycache__/challenge)")
+      (regex #"/benchmarks/harness/(__pycache__/)?(general_scenarios|general_hard|fox_scenarios|fox-scenarios|GENERAL_SCENARIOS|frontier|FRONTIER)"))
     """
     return ["/usr/bin/sandbox-exec", "-p", profile, *command]
 

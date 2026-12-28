@@ -346,6 +346,52 @@ def register_services(pool):
         self.assertFalse(process.is_alive())
         self.assertFalse(any(thread.is_alive() for thread in getattr(process, "_threads")))
 
+    @unittest.skipUnless(os.environ.get("DRIFOX_WASI_RUNTIME"), "需要外部 WASI 运行时")
+    def test_wasi_unload_interrupts_busy_guest_while_calls_lock_is_held(self):
+        from drifox_zero.loaders._service_worker import encode, receive
+
+        source = """
+import os
+from struct import pack
+def run(n):
+    if n:
+        return n
+    os.write(1, pack("!I", 4) + b"true")
+    while True:
+        pass
+def register_services(pool):
+    pool.provide("service.worker:read", run)
+"""
+        _, supervisor, read, _ = self.service(source, sandbox="wasi", timeout_ms=15000)
+        self.assertEqual(asyncio.run(read(7)), 7)
+        with supervisor._calls:
+            worker = supervisor._current.active
+            worker.channel.sendall(encode(["service.worker:read", [0], {}]))
+            self.assertIs(receive(worker.channel, time.monotonic() + 3), True)
+            # 业务锁阻止后台清理接管进程，验证卸载主动中止客户机。
+            supervisor.close()
+            worker.process._process.wait(timeout=3)
+            self.assertFalse(worker.process.is_alive())
+        supervisor.join()
+        self.assertFalse(any(thread.is_alive() for thread in worker.process._threads))
+
+    def test_unloaded_wasi_rejects_late_start(self):
+        import io
+        from drifox_zero.loaders._wasi_process import WasiLifetime
+
+        lifetime = WasiLifetime()
+        first, second, late = io.BytesIO(), io.BytesIO(), io.BytesIO()
+        lifetime.attach(first)
+        lifetime.attach(second)
+        self.assertEqual(first.getvalue(), b"1")
+        lifetime.release(first)
+        lifetime.close()
+        lifetime.close()
+        self.assertTrue(first.closed and second.closed)
+        with self.assertRaises(RuntimeError):
+            lifetime.attach(late)
+        self.assertTrue(late.closed)
+
     def test_failed_idle_export_never_discards_running_state(self):
         self.check_failed_export(True)
 

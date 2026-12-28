@@ -430,7 +430,11 @@ window.receive=(event,value)=>{
   else if(event==="toast"){
     $("notice").textContent=value;
     clearTimeout(noticeTimer);
-    noticeTimer=setTimeout(()=>$("notice").textContent="",3000);
+    layout();
+    noticeTimer=setTimeout(()=>{
+      $("notice").textContent="";
+      layout();
+    },3000);
   } else if(event==="resetTools" || event==="toolLoading"){
     $("source").textContent="正在读取当前页面 DOM…";
     $("console").textContent="等待网页控制台输出…";

@@ -31,7 +31,7 @@ def test_no_smooth_scroll_delegate_instantiation_left():
 def test_three_call_sites_wired_correctly():
     """落点参数断言：两处内滚容器均用原生步长；输入框自行控制原生滚动条显隐"""
     viewers = _FILES["viewers"].read_text(encoding="utf-8")
-    assert "install_fast_wheel(self.text_edit, step_ratio=1.0)" in viewers
+    assert "install_fast_wheel(self.text_edit, step_ratio=1.0, native_scrollbar=False)" in viewers
     inp = _FILES["input"].read_text(encoding="utf-8")
     assert "self.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)" in inp
     assert "scrollDelegate" not in inp

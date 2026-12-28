@@ -18,8 +18,10 @@ Qt 侧无 CSS mix-blend-mode，混合在背景层内部完成：覆盖层只压�
 Z 序约定：SceneLayer < VideoOverlayLayer < UI 控件
 （挂载方负责：layer.lower() + scene_layer.stackUnder(layer)）。
 """
+from pathlib import Path
 from typing import Callable, Optional
 
+from loguru import logger
 from PyQt5.QtCore import QEvent, QRect, QSize, Qt, QUrl
 from PyQt5.QtGui import QColor, QImage, QPainter
 from PyQt5.QtMultimedia import (
@@ -109,6 +111,7 @@ class VideoOverlayLayer(QWidget):
         self._player = QMediaPlayer(self, QMediaPlayer.VideoSurface)
         self._player.setVideoOutput(self._surface)
         self._player.setMuted(True)
+        self._video_path = None
         self._player.mediaStatusChanged.connect(self._on_status)
         self._opacity = 0.28
         self._boost: Optional[QColor] = None
@@ -138,10 +141,35 @@ class VideoOverlayLayer(QWidget):
         self._boost = qcolor_from_token(boost) if boost else None
         pos = str(cfg.get("position") or "center").lower()
         self._position = pos if pos in ("top", "center", "bottom") else "center"
-        self._player.setMedia(QMediaContent(QUrl.fromLocalFile(path)))
-        self._player.play()
+        if not path:
+            return
+        self._video_path = Path(path)
+        if not self._player.isAvailable():
+            self._show_poster()
+            return
+        self._player.setMedia(QMediaContent(QUrl.fromLocalFile(str(path))))
+        if self._player.mediaStatus() != QMediaPlayer.InvalidMedia:
+            self._player.play()
+
+    def _show_poster(self):
+        # 部分 Qt5 平台没有可用解码器，优先使用主题配套的静态遮罩。
+        if self._video_path is None:
+            return
+        poster = self._video_path.with_suffix(".png")
+        image = QImage(str(poster)) if poster.is_file() else QImage()
+        self._surface.frame = None if image.isNull() else image
+        if image.isNull():
+            self._boost = None
+        logger.warning(
+            "主题视频无法播放 {}，静态遮罩可用={} {}",
+            self._video_path.name,
+            not image.isNull(),
+            self._player.errorString(),
+        )
+        self.update()
 
     def stop_video(self) -> None:
+        self._video_path = None
         self._player.stop()
         self._player.setMedia(QMediaContent())
         self._surface.frame = None
@@ -160,7 +188,9 @@ class VideoOverlayLayer(QWidget):
 
     def _on_status(self, status):
         # Qt5 无 loop 属性；素材为正放+倒放无缝剪辑，回头重播无跳变
-        if status == QMediaPlayer.EndOfMedia:
+        if status == QMediaPlayer.InvalidMedia:
+            self._show_poster()
+        elif status == QMediaPlayer.EndOfMedia and self._video_path is not None:
             self._player.play()
 
     # ── 绘制 ─────────────────────────────────────────

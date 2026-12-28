@@ -11,6 +11,8 @@ reload_plugin_subsystems，而首拍组件的 rescan_plugin 已消费插件级 c
 不依赖真实 PluginManager / Qt 事件循环。
 """
 
+from pathlib import Path
+
 import pytest
 
 from plugins.extension_host.host import PluginHostService
@@ -23,7 +25,7 @@ def _make_host() -> PluginHostService:
 
 
 def _make_plugin(name: str, components: dict) -> PluginInfo:
-    return PluginInfo(name=name, manifest={"components": components}, path=None)
+    return PluginInfo(name=name, manifest={"components": components}, path=Path(__file__).parent / "fixtures" / name)
 
 
 class _FakePluginManager:

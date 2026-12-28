@@ -59,10 +59,41 @@ def _spawn(root, snapshot, reader, env):
     )
 
 
+class WasiLifetime:
+    """同一服务的所有代共用卸载信号。仅操作存活管道，不等待业务锁或进程退出。"""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._closed = False
+        self._pipes = set()
+
+    def attach(self, pipe):
+        with self._lock:
+            if self._closed:
+                pipe.close()
+                raise RuntimeError("服务已经卸载，拒绝启动客户机")
+            self._pipes.add(pipe)
+            pipe.write(b"1")
+
+    def release(self, pipe):
+        with self._lock:
+            if pipe in self._pipes:
+                self._pipes.remove(pipe)
+                pipe.close()
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            pipes, self._pipes = self._pipes, set()
+        for pipe in pipes:
+            pipe.close()
+
+
 class WasiProcess:
     """把子进程的双向管道接到原有套接字上，沿用请求超时与故障回退。"""
 
-    def __init__(self, channel, directory, ids, runtime):
+    def __init__(self, channel, directory, ids, runtime, *, lifetime=None):
+        self._lifetime = lifetime or WasiLifetime()
         self.pid = None
         self._threads = []
         self._channel = channel
@@ -92,7 +123,7 @@ class WasiProcess:
             os.close(reader)
         self.pid = self._process.pid
         # 子进程须读到启动字节后才可加载客户机，传递失败时拒绝运行。
-        self._lifeline.write(b"1")
+        self._lifetime.attach(self._lifeline)
         for direction in (self._send, self._receive):
             thread = threading.Thread(target=direction, name="service-wasi-pipe", daemon=True)
             thread.start()
@@ -136,7 +167,7 @@ class WasiProcess:
             self._process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             return
-        self._lifeline.close()
+        self._lifetime.release(self._lifeline)
         self._close_channel()
         for thread in self._threads:
             thread.join(timeout=timeout)

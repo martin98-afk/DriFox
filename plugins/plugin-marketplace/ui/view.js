@@ -426,14 +426,34 @@ confirmModal.setAttribute('aria-label', '安装前权限审查');
 document.body.append(confirmBackdrop, confirmModal);
 confirmBackdrop.addEventListener('click', () => closeInstallConfirm());
 
+const startPending = new Set();
+
 function startInstall(p, operation = "install") {
     if (!p || !p.name) return;
+    if (startPending.has(p.name)) return;
+    startPending.add(p.name);
+    markStarting(p.name, true);
     call(operation, { name: p.name }).then((res) => {
-        if (res && res.ok && res.review_required) {
+        startPending.delete(p.name);
+        markStarting(p.name, false);
+        if (!res) return;
+        // auto_installing：清单未知时后台静默核实，结果零能力会直接入队（由 state 推入进度），
+        // 核实后需要权限才发 install_review 弹窗，此处不弹「正在读取插件清单…」占位窗。
+        if (res.ok && res.review_required && !res.auto_installing) {
             openInstallConfirm(p.name, res.review || {}, !!res.review_pending);
         }
     });
 }
+
+function markStarting(name, on) {
+    const p = pluginMap.get(name);
+    if (!p || p._checking_install === on) return;
+    p._checking_install = on;
+    applyBrowse();
+    if (detailName === name) renderDrawer();
+}
+
+const pendingSilentReviews = [];
 
 function openInstallConfirm(name, review, pending) {
     installConfirm = { name: name, review: review || {}, pending: !!pending || !!(review && review.pending) };
@@ -454,6 +474,10 @@ function closeInstallConfirm() {
     confirmBackdrop.classList.remove('open');
     confirmModal.classList.remove('open');
     if (!detailName && !filterOpen) app.body.classList.remove('mk-locked');
+    if (pendingSilentReviews.length) {
+        const next = pendingSilentReviews.shift();
+        openInstallConfirm(next.name, next.review, false);
+    }
 }
 
 function appendUpdateChanges(body, review) {
@@ -786,10 +810,13 @@ function renderDrawer() {
             onClick: () => startInstall(p, 'update'),
         }));
     } else if (!installed) {
-        foot.appendChild(kit.button('安装', {
-            size: 'sm', variant: 'primary',
+        const b = kit.button(p._checking_install ? '正在核实…' : '安装', {
+            size: 'sm',
+            variant: p._checking_install ? undefined : 'primary',
+            disabled: !!p._checking_install,
             onClick: () => startInstall(p),
-        }));
+        });
+        foot.appendChild(b);
     }
     drawer.appendChild(foot);
     kit.fitAll(drawer);
@@ -1184,8 +1211,10 @@ function cardNode(p) {
         foot.appendChild(folder);
         card.appendChild(foot);
     } else {
-        const b = kit.button('安装', {
+        const checking = !!p._checking_install;
+        const b = kit.button(checking ? '核实中…' : '安装', {
             size: 'sm',
+            disabled: checking,
             onClick: (e) => {
                 stopProp(e);
                 startInstall(p);
@@ -1747,7 +1776,19 @@ drifox.on('detail', (pl) => {
     if (detailName && pl && pl.name === detailName) fetchDetail(detailName);
 });
 drifox.on('install_review', (pl) => {
-    if (!pl || !installConfirm || installConfirm.name !== pl.name) return;
+    if (!pl || !pl.review) return;
+    if (!installConfirm) {
+        if (pl.silent && pl.name && pl.review.operation === 'install') {
+            openInstallConfirm(pl.name, pl.review, false);
+        }
+        return;
+    }
+    if (pl.name !== installConfirm.name) {
+        if (pl.silent && pl.name && pl.review.operation === 'install') {
+            pendingSilentReviews.push({ name: pl.name, review: pl.review });
+        }
+        return;
+    }
     const review = pl.review || {};
     const batch = installConfirm.review.operation === 'update_all';
     if (batch && installConfirm.review.ticket !== review.ticket) return;

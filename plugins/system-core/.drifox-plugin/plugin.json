@@ -21,6 +21,12 @@
     "tools": true,
     "ui": true
   },
+  "tool_reload": "independent",
+  "tool_entry_capabilities": {
+    "file_tools": ["state.kv", "file.history"],
+    "task_tools": ["state.kv"],
+    "terminal_tools": ["process.start", "workdir.read"]
+  },
   "capabilities": [
     "file.history",
     "lsp.query",

@@ -82,6 +82,8 @@ def _make_diff_viewer(markdown_text: str):
 
     # 差量路径分支控制项
     v._streaming = True
+    v._is_history = False
+    v.__dict__.pop("_output_mode", None)
     v._needs_full_render = False
     v._stable_md_len = 0
     v._stable_html = ""

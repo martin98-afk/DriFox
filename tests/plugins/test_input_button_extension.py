@@ -21,6 +21,8 @@ def widget(qtbot):
 
     w = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     w._window_id = "test-window"
+    w.input_area = QWidget()
+    qtbot.addWidget(w.input_area)
     w._toolbar_capsule = QWidget()
     w._toolbar_capsule.setLayout(QHBoxLayout())
     w._plugin_input_buttons = []

@@ -101,3 +101,21 @@ def test_missing_video_stops_all_layers(host):
     layer = host._video_overlay_layers["chat_area"]
     host._apply_video_overlay({"target": "chat_area", "enabled": True})
     assert layer.isHidden()
+
+
+def test_bad_video_uses_matching_poster_and_clears_on_switch(host, tmp_path):
+    from PyQt5.QtGui import QImage
+    from PyQt5.QtMultimedia import QMediaPlayer
+
+    poster = QImage(10, 4, QImage.Format_RGB32)
+    poster.fill(0)
+    assert poster.save(str(tmp_path / "leaves.png"))
+    host._apply_video_overlay({"video": str(tmp_path / "leaves.mp4")})
+    layer = host._video_overlay_layers["chat_area"]
+    layer._on_status(QMediaPlayer.InvalidMedia)
+    assert layer._surface.frame.size() == poster.size()
+    host._apply_video_overlay({"video": str(tmp_path / "other.mp4")})
+    layer._on_status(QMediaPlayer.InvalidMedia)
+    assert layer._surface.frame is None
+    host._apply_video_overlay(None)
+    assert layer.isHidden()

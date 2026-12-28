@@ -652,7 +652,15 @@ class GatewayService:
             route = manager.get_session(data["session_id"])
             if route is None:
                 raise ValueError("平台会话已失效")
-            api, reply = resolve(pool, manager, route, text)
+            # /stop 会同步结束当前轮和排队轮，普通消息只需一条命令回执。
+            stopping = text.strip().lower().split(maxsplit=1)[:1] == ["/stop"]
+            if stopping:
+                self._stopping_route = route.session_id
+            try:
+                api, reply = resolve(pool, manager, route, text)
+            finally:
+                if stopping:
+                    self._stopping_route = None
             if reply is not None:
                 if not future.done():
                     future.set_result(reply)
@@ -679,7 +687,8 @@ class GatewayService:
                     if not event.get("dropped"):
                         post_to_main(lambda: self._clear_question_state(key))
                     if not future.done():
-                        future.set_result(event)
+                        stopped_here = kind == "run_stopped" and getattr(self, "_stopping_route", None) == route.session_id
+                        future.set_result("" if stopped_here else event)
 
             def content_builder(vision):
                 return build_user_content(text, media_urls, supports_vision=vision, kinds=media_types)

@@ -3641,19 +3641,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                     pass  # C++ 对象已销毁
             return
 
-        # Qt5 的 QMediaPlayer 只是壳，解码委托系统媒体栈：同一素材在不同机器上
-        # 能不能播取决于系统装了什么解码器（实测 MediaFoundation 注册缺失时报
-        # InvalidMedia 且 errorString 为空）。统一改用 animation.webp，视频层
-        # 保留给 Qt6 复活（QtMultimedia 自带 ffmpeg 后端）。
-        from PyQt5.QtCore import QT_VERSION_STR
-
-        if int(QT_VERSION_STR.split(".")[0]) < 6:
-            logger.info(
-                "[TabManagerWindow] 跳过视频 overlay：Qt5 无内置解码器，"
-                "请把素材转成 animation.webp（见 wallpaper-to-theme 技能）"
-            )
-            return
-
         target = str(overlay_cfg.get("target") or "chat_area").lower()
         if target not in self._OVERLAY_TARGETS:
             target = "chat_area"
@@ -6777,6 +6764,28 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             return
         self._windows[0]._create_new_session(close_history=True, force_in_place=True)
         self.tabCountChanged.emit(len(self._windows))
+
+    def notification_area(self) -> QRect:
+        """让通知留在当前内容区，避开会话导航、输入区和设置侧栏。"""
+        settings = getattr(self, "_settings_fullwindow_card", None)
+        pages = getattr(settings, "_pages_stack", None)
+        if pages is not None and pages.isVisibleTo(self):
+            return QRect(pages.mapTo(self, QPoint()), pages.size()).intersected(self.rect())
+
+        chat = self.get_current_window()
+        scroll = getattr(chat, "chat_scroll_area", None)
+        if scroll is not None and scroll.isVisibleTo(self):
+            area = QRect(scroll.mapTo(self, QPoint()), scroll.size()).intersected(self.rect())
+            # 最后一条消息的复制、分支等操作紧邻输入区。
+            session_bar = getattr(chat, "_session_bar", None)
+            if session_bar is not None and session_bar.isVisibleTo(self) and area.height() > 152:
+                area.adjust(0, 0, 0, -48)
+            return area
+
+        frame = getattr(self, "_chat_frame", None)
+        if frame is not None and frame.isVisibleTo(self):
+            return QRect(frame.mapTo(self, QPoint()), frame.size()).adjusted(0, 44, 0, -56)
+        return self.rect()
 
     def get_current_window(self):
         """获取唯一对话视图（单窗口化：不再按 tab index 从 _windows 取窗口）。"""

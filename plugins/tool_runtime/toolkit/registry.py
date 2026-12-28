@@ -98,6 +98,9 @@ class ToolRegistration:
     metadata: Dict[str, Any] = field(default_factory=dict)
     result_view: Optional[Callable] = None  # 工具完成框 v1，None 表示保持原行为
 
+    # 由加载器在发布前绑定，不接受插件 metadata 中的同名键，不参与 schema 或注册项比较。
+    _entry_binding = None
+
     def parameters_for_call(self, args: dict) -> dict:
         """只为实际传入的兼容字段生成校验副本。模型看到的始终是当前公开契约。"""
         params: dict = self.schema.get("function", {}).get("parameters") or {"type": "object"}
@@ -252,6 +255,7 @@ class ToolRegistry:
         keep_in_content: bool = False,
         trusted: bool = False,
         result_view: Optional[Callable] = None,
+        _entry_binding=None,
     ) -> bool:
         """注册工具。返回是否发生了变更（覆盖已存在视为变更）。
 
@@ -324,6 +328,7 @@ class ToolRegistry:
             keep_in_content=bool(keep_in_content),
             metadata=dict(metadata or {}),
         )
+        reg._entry_binding = _entry_binding
         with self._lock:
             self._tools[name] = reg
             self._version += 1

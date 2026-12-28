@@ -145,7 +145,7 @@ def test_filter_row_controls_are_enlarged():
 def test_project_header_shows_full_name():
     """折叠头显示完整项目名（不做省略 / 不设宽度上限）"""
     src = _read(_PAGE)
-    header = src[src.index("class _ProjectSelectorHeader") : src.index("def _active_history_manager")]
+    header = src[src.index("class _ProjectSelectorHeader") : src.index("def _history_api")]
     assert "_ElidedLabel" not in header
     assert "setMaximumWidth" not in header
     assert "self._name_label = QLabel(" in header
@@ -156,8 +156,8 @@ def test_new_session_switches_to_filtered_project():
     src = _read(_PAGE)
     body = src[src.index("def _on_new_session_clicked") : src.index("def _on_new_project_submitted")]
     assert "_PROJECT_ALL" in body and "_PROJECT_CURRENT" in body
-    assert 'self._call_window("_on_project_selected", target)' in body
-    assert 'self._call_window("_create_new_session")' in body
+    assert 'self._project_action("switch", target)' in body
+    assert 'self._session_action("new")' in body
 
 
 def test_project_row_click_is_filter_only():
@@ -308,7 +308,7 @@ def test_panel_release_clears_both_min_and_max():
 def test_project_header_is_visually_prominent():
     """折叠头视觉强化：左侧项目色条 + 展开态/收起态可辨 + 旋转箭头动画"""
     src = _read(_PAGE)
-    header = src[src.index("class _HeaderChevron") : src.index("def _active_history_manager")]
+    header = src[src.index("class _HeaderChevron") : src.index("def _history_api")]
     assert "border-left: 3px solid" in header  # 左侧项目色条
     assert "BORDER_ACCENT" in header  # 展开/hover 描边强调色
     assert "CARD_BG" in header or "HOVER_BG_STRONG" in header  # 更实的底色
@@ -430,27 +430,27 @@ def test_row_new_session_targets_row_project():
     assert "newSessionRequested = pyqtSignal(str)" in card
     assert "item.newSessionClicked" in card  # 信号在 _ensure_item_signals 里重连
     body = page[page.index("def _on_row_new_session") : page.index("def _on_new_project_submitted")]
-    assert '_call_window("_on_project_selected", project_name)' in body
-    assert '_call_window("_create_new_session")' in body
+    assert '_project_action("switch", project_name)' in body
+    assert '_session_action("new")' in body
     # 项目选择跟随窗口新项目（折叠头/列表/勾选与新项目一致）
     assert "self.follow_window_project()" in body
     # 新建会话 = 真切换：隐藏历史会话卡片（与卡片 × 关闭同一 registry 通道）
     assert "self.closed.emit()" in body
 
 
-def test_row_new_session_hides_history_card(qapp):
+def test_row_new_session_hides_history_card(qapp, monkeypatch):
     """实机：行内「新建会话」→ 切项目 + 项目选择跟随 + 历史卡让位隐藏"""
     mod = _load_page_module()
     page = mod.HistoryPage()
     try:
         calls = []
-        page._call_window = lambda name, *a: calls.append((name, a))
+        page._project_action = page._session_action = lambda name, *a: calls.append((name, a))
         hidden = []
         page.closed.connect(lambda: hidden.append(True))
 
         page._on_row_new_session("项目X")
         # 非当前项目（无活跃窗口 → current 为 None）→ 宿主切项目
-        assert ("_on_project_selected", ("项目X",)) in calls, calls
+        assert ("switch", ("项目X",)) in calls, calls
         assert hidden == [True], "新建会话后应隐藏历史会话卡片"
         # 项目选择跟随窗口项目（筛选记忆清为跟随）
         assert page._get_tab_filter() == mod._PROJECT_CURRENT
@@ -458,17 +458,13 @@ def test_row_new_session_hides_history_card(qapp):
         # 同项目分支：目标 == 窗口当前项目 → 直接新建（不再走宿主切项目）
         calls.clear()
         hidden.clear()
-        import types
-
-        orig_active = mod._active_window
-        mod._active_window = lambda: types.SimpleNamespace(_current_project="项目X")
-        try:
-            page._on_row_new_session("项目X")
-            assert ("_create_new_session", ()) in calls, calls
-            assert ("_on_project_selected", ("项目X",)) not in calls, calls
-            assert hidden == [True]
-        finally:
-            mod._active_window = orig_active
+        read = mod._caps
+        monkeypatch.setattr(
+            mod, "_caps", lambda key: {"current": lambda: "项目X"} if key == "project.read" else read(key)
+        )
+        page._on_row_new_session("项目X")
+        assert calls == [("new", ())]
+        assert hidden == [True]
     finally:
         page.hide()
         page.setParent(None)
@@ -481,12 +477,12 @@ def test_top_new_session_hides_history_card(qapp):
     page = mod.HistoryPage()
     try:
         calls = []
-        page._call_window = lambda name, *a: calls.append((name, a))
+        page._session_action = lambda name, *a: calls.append((name, a))
         hidden = []
         page.closed.connect(lambda: hidden.append(True))
 
         page._on_new_session_clicked()
-        assert ("_create_new_session", ()) in calls, calls
+        assert calls == [("new", ())]
         assert hidden == [True], "新建会话后应隐藏历史会话卡片"
     finally:
         page.hide()

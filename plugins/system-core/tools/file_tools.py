@@ -30,7 +30,7 @@ from itertools import accumulate, chain, islice, takewhile
 from pathlib import Path
 from typing import Dict, Optional
 
-from drifox_zero.sdk import ToolResult, check_restricted_write
+from drifox_zero.sdk import ToolResult
 
 def _edit_fields(item):
     """只折叠含义唯一的别名，冲突值和混用两种定位方式一律拒绝。"""
@@ -77,24 +77,48 @@ def _normalize_edits(raw):
 
 
 _V2_CACHE = {}
+_V2_LOCK = threading.RLock()
 
 
-def _load_v2(name):
-    """加载同目录 V2 私有模块（不写 sys.modules，避免 AST 守卫拒载）。"""
-    if name in _V2_CACHE:
-        return _V2_CACHE[name]
-    path = Path(__file__).resolve().parent / f"_{name}.py"
-    spec = importlib.util.spec_from_file_location(f"_system_core_{name}", path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"无法加载文件工具模块：{name}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    _V2_CACHE[name] = module
-    return module
+class _LazyEngine:
+    """冷启动只固定本代源码。延迟初始化时不能读到下一次保存的实现。"""
+
+    def __init__(self, name, target):
+        self.name = name
+        self.target = target
+        self.path = Path(__file__).resolve().with_name(f"_{name}.py")
+        if self.path.is_symlink() or not self.path.is_file():
+            raise ImportError(f"无法加载文件工具模块：{name}")
+        self.code = compile(self.path.read_bytes(), str(self.path), "exec", dont_inherit=True)
+
+    def load(self):
+        with _V2_LOCK:
+            if self.name not in _V2_CACHE:
+                spec = importlib.util.spec_from_file_location(f"_system_core_{self.name}", self.path)
+                if spec is None or spec.loader is None:
+                    raise ImportError(f"无法加载文件工具模块：{self.name}")
+                module = importlib.util.module_from_spec(spec)
+                exec(self.code, vars(module))
+                _V2_CACHE[self.name] = module
+                globals()[self.target] = module
+                del self.code
+            return _V2_CACHE[self.name]
+
+    def __getattr__(self, name):
+        return getattr(self.load(), name)
 
 
-_edit_engine = _load_v2("file_edit_v2")
-_read_engine = _load_v2("file_read_v2")
+_edit_engine = _LazyEngine("file_edit_v2", "_edit_engine")
+_read_engine = _LazyEngine("file_read_v2", "_read_engine")
+
+
+def __drifox_health__():
+    # 热更必须先验证两个候选，语法或初始化失败时保留仍在工作的入口。
+    for engine in (_edit_engine, _read_engine):
+        if isinstance(engine, _LazyEngine):
+            engine.load()
+    return True
+
 
 # ========== 共享路径工具（同目录 _path_utils.py，下划线前缀 → loader 跳过） ==========
 _path_utils_module = None
@@ -715,6 +739,8 @@ def _write_impl(tool_ctx, **kwargs):
     path = kwargs.get("path", "")
     content = kwargs.get("content")
     try:
+        from drifox_zero.sdk import check_restricted_write
+
         full_path = check_restricted_write(workdir, _resolve(workdir, path))
         # 校验、写入前比对及 diff 均使用锁内读取的同一版原文。
         if not isinstance(content, str) or "\0" in content:
@@ -775,7 +801,8 @@ def _legacy_parts(search, old, new, many=False):
                 if line_end is None:
                     first = _LINE_BREAK.search(current)
                     fallback = first[0] if first else "\n"
-            replacement = _edit_engine._local_endings(new, current[start:stop], fallback or line_end[0])
+            ending = fallback or (line_end[0] if line_end is not None else "\n")
+            replacement = _edit_engine._local_endings(new, current[start:stop], ending)
         yield start, stop, replacement
     if not found:
         raise ValueError("oldString 未找到，请 grep 查独特片段")
@@ -1053,6 +1080,8 @@ def _edit_impl(tool_ctx, **kwargs):
         old_string = kwargs.get("oldString", "")
         new_string = kwargs.get("newString", "")
         replace_all = kwargs.get("replaceAll", False)
+        from drifox_zero.sdk import check_restricted_write
+
         full_path = check_restricted_write(workdir, _resolve(workdir, path))
         if not full_path.exists():
             return ToolResult(False, error=f"File not found: {path}")
@@ -1179,6 +1208,8 @@ def _multi_edit_impl(tool_ctx, **kwargs):
             if "corrections" in kwargs:
                 return ToolResult(False, error="续改只传一组修正项")
             kwargs["corrections"] = kwargs.pop("edits")
+        from drifox_zero.sdk import check_restricted_write
+
         full_path = check_restricted_write(workdir, _resolve(workdir, path))
         if not full_path.exists():
             return ToolResult(False, error=f"File not found: {path}")
@@ -1954,7 +1985,7 @@ def _scan_repo_impl(tool_ctx, **kwargs):
         if not 0 <= depth_limit <= 32 or not 1 <= budget <= 1000:
             return ToolResult(False, error="max_depth 范围为 0–32，max_entries 范围为 1–1000")
         # 广度优先，先展示根层；限制整个扫描的返回量。
-        pending = deque([(target, 0, "")])
+        pending: deque[tuple[Path | str, int, str]] = deque([(target, 0, "")])
         lines = [f"# {display}"]
         while pending:
             folder, depth, prefix = pending.popleft()

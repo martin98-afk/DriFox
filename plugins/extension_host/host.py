@@ -44,6 +44,7 @@ class _ReloadBatch:
     deadline: float = 0.0
     preparing: bool = False
     prepared: str | None = None
+    tool_edit: str | None = None
 
     def __bool__(self) -> bool:
         return self.current is not None or bool(self.targets)
@@ -344,6 +345,14 @@ class PluginHostService:
 
                 from .dependencies import plugin_tool_loader, provider_registry
 
+                from .loaders.tool_preflight import prepare_startup
+
+                # 与服务启动重叠。只交付源码对应的编译产物，工具装载时仍复核实际来源和授权。
+                directories = tuple(p.path for p in pm.get_enabled_plugins() if not p.load_blocked)
+                threading.Thread(
+                    target=prepare_startup, args=(directories,), daemon=True, name="startup-tool-compiler"
+                ).start()
+
                 # IM 服务注入会读取默认模型。等注册表就绪再发布服务，避免主线程在
                 # ensure_loaded 的跨线程等待中停顿，也不向调用方暴露半份服务商表。
                 yield None
@@ -369,9 +378,9 @@ class PluginHostService:
                     except Exception:
                         logger.exception("[PluginHost] 上下文预热失败，保留原有按需加载路径")
 
-                # 在工具注册批次之间并行准备请求必需的上下文策略，避免 UI 挂载时等待。
-                threading.Thread(target=prepare_context, daemon=True, name="startup-context").start()
+                # 上下文模块导入会与工具声明争用导入锁，避免两轮初始化同时占用主解释器。
                 yield from tool_steps
+                threading.Thread(target=prepare_context, daemon=True, name="startup-context").start()
             else:
                 start_services(pm)
 
@@ -1814,6 +1823,8 @@ class PluginHostService:
                     self.emit_plugin_changed(self.reload_plugin_subsystems())
                     break
                 try:
+                    # _current_watch_targets 会消费监听来源。手动或依赖触发的刷新合并后也要完整执行。
+                    batch.tool_edit = name if (name, "tools") in self.__dict__.get("_pending_watch_roots", {}) else None
                     if not work and not self._current_watch_targets(name, group):
                         if time.perf_counter() >= batch.deadline:
                             break
@@ -2694,8 +2705,8 @@ class PluginHostService:
                 vanished.update(requested)
                 requested = [c for c in COMPONENT_ORDER if c in vanished]
             incremental_tools = (
-                batch is not None
-                and component == "tools"
+                component == "tools"
+                and getattr(batch, "tool_edit", None) == plugin_name
                 and not (is_new_plugin or switched or vanished or declared_prefixes or purged)
                 and removed_manifest == getattr(plugin, "manifest", None)
                 and (removed_manifest or {}).get("tool_reload") == "independent"

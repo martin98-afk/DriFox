@@ -113,7 +113,13 @@ def handler(records, gate, headers, limit, max_output=32768, messages_api=False,
                 gather = collect_messages if is_messages else collect
                 upstream_url = MESSAGES_URL if is_messages else URL
                 auth = headers
-                if is_messages:
+                if is_messages and command_code:
+                    from .messages_bridge import MessagesBridge
+
+                    rec["protocol"] = "messages"
+                    bridge = MessagesBridge(self.wfile)
+                    body = bridge.translate(body)
+                elif is_messages:
                     auth = {
                         "x-api-key": headers["Authorization"].split()[-1],
                         "x-opencode-session": headers["x-opencode-session"],
@@ -123,6 +129,7 @@ def handler(records, gate, headers, limit, max_output=32768, messages_api=False,
                 if path == "/v1/responses":
                     from .cross_bridge import Bridge
 
+                    rec["protocol"] = "responses"
                     bridge = Bridge(self.wfile)
                     body = bridge.translate(body)
                 rec["tools"] = len(body.get("tools") or [])
@@ -170,10 +177,13 @@ def handler(records, gate, headers, limit, max_output=32768, messages_api=False,
                     tick = time.monotonic()
                     for line in res.iter_lines():
                         if bridge and bridge.sequence and time.monotonic() - tick > 10:
-                            bridge.event(
-                                "response.in_progress",
-                                response=dict(id=bridge.rid, status="in_progress", model=MODEL, output=[]),
-                            )
+                            if is_messages:
+                                bridge.event("ping")
+                            else:
+                                bridge.event(
+                                    "response.in_progress",
+                                    response=dict(id=bridge.rid, status="in_progress", model=MODEL, output=[]),
+                                )
                             tick = time.monotonic()
                         if line.startswith("data:") and line[5:].strip().startswith("{"):
                             chunk = json.loads(line[5:])
@@ -199,8 +209,6 @@ def handler(records, gate, headers, limit, max_output=32768, messages_api=False,
 
 @contextmanager
 def meter(records, limit=28, *, max_output=32768, messages_api=False, command_code=False, client=None):
-    if messages_api and command_code:
-        raise ValueError("Command Code 复测仅使用 Chat Completions")
     var = "COMMAND_CODE_API_KEY" if command_code else "OPENCODE_API_KEY"
     key = os.environ.get(var)
     if not key:

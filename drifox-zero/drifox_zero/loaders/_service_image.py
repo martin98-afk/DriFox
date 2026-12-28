@@ -8,7 +8,7 @@ from pathlib import Path
 
 
 class ServiceImage:
-    def __init__(self, path, ids, timeout, sandbox, *, wasi_root=None):
+    def __init__(self, path, ids, timeout, sandbox, *, wasi_root=None, wasi_lifetime=None):
         from .process_service import _copy
 
         self.temp = tempfile.TemporaryDirectory(prefix="drifox-image-")
@@ -17,6 +17,7 @@ class ServiceImage:
         self.timeout = timeout
         self.sandbox = sandbox
         self.wasi_root = wasi_root
+        self.wasi_lifetime = wasi_lifetime
         self.generation = 0
         self.active = None
         self.checkpoint = None
@@ -27,7 +28,7 @@ class ServiceImage:
         self.stateful = False
         self.failures = []
         try:
-            _copy(path, self.path, "services")
+            _copy(path, self.path, "services", private=sandbox == "wasi")
             if not (self.path / "services/__init__.py").is_file():
                 raise ValueError("缺少服务入口")
         except BaseException:
@@ -48,7 +49,9 @@ class ServiceImage:
         if self.sandbox == "wasi":
             if self.wasi_root is None:
                 raise PermissionError("未配置 WASI 运行时")
-            worker = _Worker(self.path, self.ids, self.timeout, wasi_root=self.wasi_root)
+            worker = _Worker(
+                self.path, self.ids, self.timeout, wasi_root=self.wasi_root, wasi_lifetime=self.wasi_lifetime
+            )
         else:
             worker = _Worker(self.path, self.ids, self.timeout, entry=serve_restricted if self.sandbox else None)
         try:

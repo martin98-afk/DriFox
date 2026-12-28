@@ -430,3 +430,34 @@ def test_window_can_return_from_composer_without_closing(ui_app, qtbot, ui_captu
         assert window._completion_container._plugin_id is None
     finally:
         reg.unload_plugin(owner)
+
+
+def test_completion_session_bound_docked_then_trash(ui_app, qtbot):
+    from tests.widgets.test_floating_card_reopen_repro import _assert_deleted, _drag_grip_to, _hover, _trash_point
+
+    window, tm = ui_app["chat_window"], ui_app["tm"]
+    qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=30000)
+    window._create_new_session()
+    reg = UIPluginRegistry.get_instance()
+    owner, key = "test-draft-trash", "test-draft-trash:panel"
+    reg.register_floating_card(owner, key, _Panel, container="completion", title="草稿")
+    try:
+        window.input_area.setPlainText("原始输入")
+        reg.toggle_floating_card(key, window)
+        draft = reg.get_floating_card_widget(key, window)
+        draft.setPlainText("待清除的草稿")
+        assert reg.move_and_reveal_card(key, "left", window)
+        qtbot.waitUntil(lambda: draft.isVisible() and draft.width() > 80)
+        assert draft.toPlainText() == "待清除的草稿"
+        _hover(draft, 14)
+        grip = draft.findChild(CardDockHandle)
+        qtbot.waitUntil(grip.isVisible)
+        assert _drag_grip_to(grip, tm, _trash_point(tm)) == "destroy"
+        _assert_deleted(qtbot, draft)
+        assert reg.get_floating_card_widget(key, window) is None
+        reg.toggle_floating_card(key, window)
+        fresh = reg.get_floating_card_widget(key, window)
+        assert fresh is not draft and fresh.toPlainText() == "原始输入"
+    finally:
+        reg.unload_plugin(owner)
+        _reset_to_empty_session(window)

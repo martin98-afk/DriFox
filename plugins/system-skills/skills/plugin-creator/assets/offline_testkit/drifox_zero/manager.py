@@ -147,7 +147,8 @@ class PluginManager:
             if "service_process" in info:
                 from .loaders.process_service import snapshot_files
 
-                files = snapshot_files(path)
+                settings = info["service_process"]
+                files = snapshot_files(path, private=isinstance(settings, dict) and settings.get("sandbox") == "wasi")
             elif snapshot is not None and capture is not None:
                 capture[name] = snapshot
                 if snapshot.children:

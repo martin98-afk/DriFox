@@ -135,6 +135,7 @@ class _PluginRegistryProxy:
         root_tracker: Optional[dict] = None,
     ):
         self._registry = registry
+        self.binding = None
         self._plugin_name = plugin_name
         self._root = root
         self._root_kind = _roots_service.root_kind(root)
@@ -210,6 +211,7 @@ class _PluginRegistryProxy:
             keep_in_content=bool(meta.get("keep_in_content", False)),
             source=f"plugin:{self._plugin_name}",
             metadata=merged_metadata,
+            **({"_entry_binding": self.binding} if self.binding is not None else {}),
         )
         if ok:
             self.registered_names.add(name)
@@ -314,12 +316,12 @@ def _load_module(plugin_name: str, path: Path, root_kind: str = "", *, strict=Fa
     name = path.name
     if name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py":
         return None
-    from drifox_zero.loaders._ast_guard import guard_plugin_module_once
+    from drifox_zero.loaders._ast_guard import guard_plugin_source
     from ..dependencies import tool_preflight
 
     if trial is not None:
         trial.digests[path] = hashlib.sha256(source.encode()).digest()
-    code = tool_preflight.take_code(path, source)
+    code = tool_preflight.take_tool_code(path, source)
 
     # 声明式放行：与 ui loader（ui_plugin_registry）同口径——插件在 plugin.json
     # 声明的 module_prefixes 允许注册自有共享模块（如 assistant_hub_manager）。
@@ -336,7 +338,7 @@ def _load_module(plugin_name: str, path: Path, root_kind: str = "", *, strict=Fa
             raise
         logger.warning("[PluginToolLoader] 跳过 {}: {}", path, exc)
         return None
-    guard = guard_plugin_module_once(
+    guard, parsed = guard_plugin_source(
         source,
         path,
         require_register=True,
@@ -368,8 +370,14 @@ def _load_module(plugin_name: str, path: Path, root_kind: str = "", *, strict=Fa
     if code is None and trial is not None and trial.recent is not None:
         code = trial.recent.lookup(path, source)
     if code is None:
+        from types import CodeType
+
         code, _hit = code_cache.get_code(source, str(path))
+        if not isinstance(code, CodeType):
+            raise ImportError(f"工具编译产物无效: {path}")
         code_cache.schedule_flush()
+        if path.parent.name == "tools" and "__drifox_demand__" not in source:
+            code = tool_preflight.split_tool(parsed, code)
     if trial is not None and trial.compiled is not None:
         trial.compiled.remember(path, source, code)
     # 入口及延迟调用都绑定到这一代工具。试载线程拿到候选作用域，旧工具仍持有原作用域。
@@ -403,9 +411,23 @@ def _load_module(plugin_name: str, path: Path, root_kind: str = "", *, strict=Fa
         from ..dependencies import bind_imports
 
         bind_imports(module, directory)
+        if trial is None:
+            from ..dependencies import extensions_manager
+
+            manager = extensions_manager()
+            selected = manager.get_plugin(plugin_name) if manager.is_initialized() else None
+        from ._independent_tools import EntryBinding
+
+        binding = EntryBinding.create(selected, path, module, source, scope, trial is None)
         if trial is not None:
             trial.check_origin(directory)
+        if isinstance(code, tuple):
+            from ._deferred_tools import DeferredTools
+
+            code, payloads = code
+            vars(module)["__drifox_demand__"] = DeferredTools(vars(module), payloads)
         execute_entry(code, module)
+        vars(module)["__drifox_entry_binding__"] = binding
     except BaseException:
         with _module_lock:
             if sys.modules.get(mod_name) is module:
@@ -523,8 +545,11 @@ def _register_module(registry, plugin_name, module, root, root_tracker) -> Set[s
     if not callable(register_fn):
         return set()
     proxy = _PluginRegistryProxy(registry, plugin_name, root=root, root_tracker=root_tracker)
+    proxy.binding = vars(module).get("__drifox_entry_binding__")
     try:
         call_entry(register_fn, proxy)
+        if proxy.binding is not None and not proxy.rejected and proxy.attempted == len(proxy.registered_names):
+            proxy.binding.registered = frozenset(proxy.registered_names)
     except Exception:
         # 部分成功回滚：异常在第 N 个注册时抛出，此前已注册的工具需逐一注销，
         # 避免失败插件留下半套工具污染 registry（含覆盖的工具，proxy 已记录）
@@ -534,6 +559,8 @@ def _register_module(registry, plugin_name, module, root, root_tracker) -> Set[s
                 registry.unregister(name)
                 logger.warning(f"[PluginToolLoader] 回滚部分注册工具: {name} ({plugin_name})")
             _CROSS_ROOT_OVERRIDES.get(plugin_name, set()).discard(name)
+        if proxy.binding is not None:
+            proxy.binding.scope.close()
         raise  # 保持 load_plugin_tools 既有 warning 语义（loaded 不含该插件）
     new_tools = proxy.registered_names
     if new_tools:
@@ -672,6 +699,9 @@ def _dispose(entries, retained=()):
     def identity(fn):
         return (id(getattr(fn, "__self__", None)), id(getattr(fn, "__func__", fn)))
 
+    retained = tuple(retained)
+    entries = tuple(entries)
+    keep = {getattr(reg, "_entry_binding", None) for reg in retained}
     seen = {identity(reg.metadata.get("on_plugin_unload")) for reg in retained}
     for entry in entries:
         fn = entry.metadata.get("on_plugin_unload")
@@ -682,6 +712,9 @@ def _dispose(entries, retained=()):
             fn()
         except (Exception, SystemExit) as exc:
             logger.warning("回收工具 {} 资源失败: {}", entry.name, exc)
+    for binding in {getattr(entry, "_entry_binding", None) for entry in entries} - keep:
+        if binding is not None:
+            binding.scope.close()
 
 
 def unload_plugin_tools(
@@ -994,12 +1027,14 @@ class PluginToolWatcher:
                     prior = self._entry_indices.get(plugin_name)
                     reusable = {}
                     kept = {}
-                    if incremental and index and prior and not old_overrides:
+                    if incremental and index and prior is None and not old_overrides:
+                        prior = index.startup_index(before, owned)
+                    if incremental and index and prior and index.helpers == prior.helpers and not old_overrides:
                         reusable = prior.reusable(trial, old_modules, before, owned, _is_item_enabled)
                         trial.check_origin()
                     for root, path in trial.entries:
                         text = None
-                        if path in reusable:
+                        if index is not None and prior is not None and path in reusable:
                             from drifox_zero.loaders._source_file import read_entry_text
 
                             digest, module, records = reusable[path]
@@ -1008,6 +1043,10 @@ class PluginToolWatcher:
                                 if names.intersection(records):
                                     raise ValueError("独立入口不能重复注册同名工具")
                                 trial.digests[path] = digest
+                                if trial.recent is not None and trial.compiled is not None:
+                                    cached = trial.recent.lookup(path, text)
+                                    if cached is not None:
+                                        trial.compiled.remember(path, text, cached)
                                 key = module.__name__
                                 kept[key] = modules[key] = module
                                 staged._tools.update({name: before[name] for name in records})
@@ -1015,7 +1054,11 @@ class PluginToolWatcher:
                                 index.entries[path] = prior.entries[path]
                                 continue
                         module = _load_module(
-                            plugin_name, path, root_kind=_roots_service.root_kind(root), strict=True, trial=trial,
+                            plugin_name,
+                            path,
+                            root_kind=_roots_service.root_kind(root),
+                            strict=True,
+                            trial=trial,
                             source=text,
                         )
                         if module is None:
@@ -1023,6 +1066,7 @@ class PluginToolWatcher:
                         modules[module.__name__] = module
                         proxy = _PluginRegistryProxy(staged, plugin_name, root=root, root_tracker=roots)
                         proxy.overrides = overrides
+                        proxy.binding = vars(module).get("__drifox_entry_binding__")
                         call_entry(module.register, proxy)
                         if sys.modules.get(module.__name__) is not module:
                             raise ImportError(f"工具入口在注册期间被替换或卸载: {path.name}")
@@ -1042,6 +1086,7 @@ class PluginToolWatcher:
                 if index and (old_overrides or not index.complete(trial, filters, overrides)):
                     index = None
                 if kept and index is None:
+                    self._entry_indices.pop(plugin_name, None)
                     raise RuntimeError("入口不再独立，请整包重载")
                 if any(sys.modules.get(key) is not module for key, module in modules.items()):
                     raise ImportError("工具模块在试载期间被替换")
@@ -1091,7 +1136,9 @@ class PluginToolWatcher:
             disposable = tuple(
                 (key, module)
                 for key, module in old_modules.items()
-                if key not in kept and type(module) is ModuleType and vars(module).get("__drifox_release_globals__") is True
+                if key not in kept
+                and type(module) is ModuleType
+                and vars(module).get("__drifox_release_globals__") is True
             )
             cleanup.callback(
                 turns.retire_when_unused,

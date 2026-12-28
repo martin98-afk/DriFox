@@ -128,7 +128,9 @@ def _isolated(size, fn, *args):
     if (
         # 入口还要遍历语法树。中等大小的密集定义也会长时间占用主解释器。
         size < (16 * 1024 if fn is _entry_data else 32 * 1024)
-        or (getattr(sys, "frozen", False) and fn.__name__ != "_analyze_in_worker")
+        or (
+            getattr(sys, "frozen", False) and fn.__name__ not in {"_analyze_in_worker", "_entry_data", "_compile_bytes"}
+        )
         or getattr(_compiler, "disabled", False)
         or threading.current_thread() is threading.main_thread()
     ):
@@ -165,11 +167,14 @@ def _compile_child(raw: bytes, filename: str) -> CodeType:
     return compile(raw, filename, "exec", dont_inherit=True)
 
 
-def _entry_data(source, filename, ui, optimize, guard_path):
+def _entry_data(source, filename, ui, optimize, guard_path, *options):
     """两个解释器共用同一分析与编译路径，只返回语法事实，授权由宿主当场判定。"""
     import ast
 
-    if guard_path:
+    # 带默认参数的函数会让 Interpreter.call 回退到按模块导入，连带加载宿主和日志库。
+    split_path = options[0] if options else None
+
+    if guard_path and guard_path != ":bundled:":
         # 导入 app 会启动 Qt 线程守卫。只从已加载的宿主模块路径载入 AST 检查器。
         import importlib.util
         import sys
@@ -186,6 +191,7 @@ def _entry_data(source, filename, ui, optimize, guard_path):
     else:
         from drifox_zero.loaders import _ast_guard as guard
 
+    tree = None
     try:
         tree = ast.parse(source, filename=filename)
     except SyntaxError:
@@ -207,6 +213,27 @@ def _entry_data(source, filename, ui, optimize, guard_path):
             except SyntaxError:
                 # 顶层 return 等错误只能在编译时发现，留给加载器报告，后续保存仍可预编译。
                 pass
+    if code is not None and tree is not None and split_path and "__drifox_demand__" not in source:
+        try:
+            if split_path == ":bundled:":
+                from . import _tool_split as splitter
+            else:
+                import importlib.util
+                import sys
+
+                key = "_drifox_tool_split"
+                splitter = sys.modules.get(key)
+                if splitter is None:
+                    spec = importlib.util.spec_from_file_location(key, split_path)
+                    if spec is None or spec.loader is None:
+                        raise ImportError("工具声明分析器不可用")
+                    splitter = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(splitter)
+                    sys.modules[key] = splitter
+            code = splitter.split(tree, code)
+        except Exception:
+            # 静态拆分可选，原始源码已完整编译。不能丢掉声明或跳过授权。
+            pass
     if guard_path:
         import marshal
 
@@ -219,7 +246,7 @@ class _Prepared(NamedTuple):
     source: str
     entry: bool | None
     analysis: _ast_guard._SourceAnalysis
-    code: CodeType | None
+    code: CodeType | tuple[CodeType, dict[str, bytes]] | None
     expires: float
 
 
@@ -303,23 +330,31 @@ def _prepare(path: Path, *, ui: bool = False) -> None:
     stamp = path.lstat()
     # 只有专用批处理线程接收超大入口，保持普通监听的小文件限额。
     limit = _MAX_BATCH_BYTES if getattr(_compiler, "limit", _MAX_FILES) > _MAX_FILES else _MAX_BYTES
-    if not stat.S_ISREG(stamp.st_mode) or not 4096 <= stamp.st_size <= limit:
+    minimum = 1 if getattr(_compiler, "startup", False) else 4096
+    if not stat.S_ISREG(stamp.st_mode) or not minimum <= stamp.st_size <= limit:
         return
     raw = read_source(path, limit + 1)
     if len(raw) > limit or version_of(stamp) != version_of(path.stat()):
         return
     source = decode_entry(raw)
     filename = str(path)
-    prepared = _isolated(stamp.st_size, _entry_data, source, filename, ui, sys.flags.optimize, _ast_guard.__file__)
+    # 打包版由编译进程从归档导入检查器，__file__ 不保证存在于实际文件系统。
+    guard_path = ":bundled:" if getattr(sys, "frozen", False) else _ast_guard.__file__
+    split_path = None
+    if not ui and path.parent.name == "tools":
+        split_path = ":bundled:" if getattr(sys, "frozen", False) else str(Path(__file__).with_name("_tool_split.py"))
+    size = max(stamp.st_size, 16384) if getattr(_compiler, "startup", False) else stamp.st_size
+    prepared = _isolated(size, _entry_data, source, filename, ui, sys.flags.optimize, guard_path, split_path)
     if prepared is not None:
         entry, facts, code = prepared
         analysis = _ast_guard._SourceAnalysis.from_json(facts)
         if analysis is not None:
             _remember(path, _Prepared(version_of(stamp), source, entry, analysis, code, time.monotonic() + _MAX_AGE))
             return
-    local = _entry_data(source, filename, ui, sys.flags.optimize, None)
+    local = _entry_data(source, filename, ui, sys.flags.optimize, None, ":bundled:" if split_path else None)
     assert isinstance(local, tuple)
-    _remember(path, _Prepared(version_of(stamp), source, *local, time.monotonic() + _MAX_AGE))
+    entry, analysis, code = local
+    _remember(path, _Prepared(version_of(stamp), source, entry, analysis, code, time.monotonic() + _MAX_AGE))
 
 
 def _source_bytes(item: _Prepared | _PreparedChild) -> int:
@@ -415,6 +450,22 @@ def peek(path: Path, version: tuple[int, ...]) -> _Prepared | None:
         return None
 
 
+def take_tool_code(path: Path, source: str):
+    """仅工具加载器接收分离的实现。普通入口仍遵守 take_code 的返回类型。"""
+    with _lock:
+        item = _pending.get(path)
+        if isinstance(item, _Prepared) and isinstance(item.code, tuple):
+            _pending.pop(path)
+        else:
+            item = None
+    if item is None:
+        return take_code(path, source)
+    if item.expires < time.monotonic() or item.source != source:
+        return None
+    _ast_guard.remember_analysis(source, ("register",), item.analysis)
+    return item.code
+
+
 def take_code(path: Path, source: str) -> CodeType | None:
     """只交付一次。路径和源码须完全一致，最终放行仍由统一 AST 网关决定。"""
     with _lock:
@@ -425,4 +476,60 @@ def take_code(path: Path, source: str) -> CodeType | None:
         _ast_guard.remember_analysis(source, ("register_ui",), item.analysis, live=True)
     else:
         _ast_guard.remember_analysis(source, ("register",), item.analysis)
+    if isinstance(item.code, tuple):
+        return compile(source, str(path), "exec")
     return item.code
+
+
+def prepare_startup(directories):
+    """仅在启动后台线程处理普通工具文件。不导入插件，不等待使用方。"""
+    try:
+        _compiler.startup = True
+        with batch_window():
+            remaining = _MAX_PENDING_BYTES
+            count = 0
+            for directory in directories:
+                folder = directory / "tools"
+                if folder.is_symlink() or not folder.is_dir():
+                    continue
+                try:
+                    for path in folder.iterdir():
+                        if (
+                            path.suffix != ".py"
+                            or path.name.startswith(("_", "test_"))
+                            or path.name.endswith("_test.py")
+                        ):
+                            continue
+                        count += 1
+                        if count > _MAX_BATCH_FILES:
+                            return
+                        size = path.lstat().st_size
+                        if size > min(remaining, _MAX_BATCH_BYTES):
+                            continue
+                        remaining -= size
+                        try:
+                            _prepare(path)
+                        except Exception as exc:
+                            logger.debug("[PluginHost] 保留工具原始加载路径 {}: {}", path, exc)
+                except OSError:
+                    continue
+    finally:
+        _compiler.startup = False
+        close_compiler()
+
+
+def split_tool(parsed, code):
+    """同步加载优先使用守卫的 AST。大入口命中磁盘缓存后不在 UI 线程重新解析。"""
+    import ast
+
+    from ._tool_split import split
+
+    try:
+        if isinstance(parsed, str):
+            if len(parsed) >= 4096 and threading.current_thread() is threading.main_thread():
+                return code
+            parsed = ast.parse(parsed)
+        return split(parsed, code)
+    except Exception as exc:
+        logger.debug("[PluginHost] 保留原工具定义 {}: {}", code.co_filename, exc)
+        return code

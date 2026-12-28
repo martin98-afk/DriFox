@@ -11406,7 +11406,10 @@
       row4.classList.toggle("pi-touch-tools");
     };
     $("transcript").addEventListener("pointerup", touchTools);
-    const notice = (value) => {
+    let noticeTimeout;
+    const notice = (value, duration = 0) => {
+      clearTimeout(noticeTimeout);
+      if (value && duration) noticeTimeout = setTimeout(() => notice(""), duration);
       $("notice-text").textContent = value;
       $("notice").hidden = !value;
     };
@@ -11889,7 +11892,7 @@
       }
       if (type === "copy") {
         await window.driCopy(kind === "bot" ? item.sessions?.private || item.id : item.id);
-        notice("会话 ID 已复制。");
+        notice("会话 ID 已复制。", 1800);
         return;
       }
       if (type === "duplicate") {
@@ -13328,10 +13331,20 @@
       copy2.type = "button";
       copy2.setAttribute("role", "menuitem");
       copy2.append(icon("CopyIcon"), el("span", "复制", "bt-menu-label"));
+      let resetCopy;
       copy2.onclick = async () => {
         try {
           await window.driCopy(text);
-          notice("已复制");
+          // 在原按钮上反馈，避免常驻通知遮住紧接着打开的聊天查找。
+          clearTimeout(resetCopy);
+          copyAction.replaceChildren(actionIcon("CheckIcon"));
+          copyAction.title = "已复制";
+          copyAction.setAttribute("aria-label", "消息已复制");
+          resetCopy = setTimeout(() => {
+            copyAction.replaceChildren(actionIcon("CopyIcon"));
+            copyAction.title = "复制";
+            copyAction.setAttribute("aria-label", "复制消息");
+          }, 1600);
         } catch (error) {
           notice(error.message || String(error));
         }

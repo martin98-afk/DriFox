@@ -6,6 +6,7 @@
 """
 
 import importlib.util
+import os
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,8 @@ def _load_module():
         / "tools"
         / "evolution_log_query.py"
     )
+    if source := os.environ.get("DRIFOX_COMMUNITY_SOURCE"):
+        p = Path(source) / "plugins/self-evolver/tools/evolution_log_query.py"
     spec = importlib.util.spec_from_file_location("evolution_log_query", p)
     assert spec and spec.loader, f"无法加载 evolution_log_query: {p}"
     m = importlib.util.module_from_spec(spec)
