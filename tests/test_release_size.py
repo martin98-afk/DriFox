@@ -12,6 +12,13 @@ import build
 from tools import windows_servo_media as media
 
 
+def test_file_tree_video_bindings_are_bundled():
+    # 文件树只作为源码分发，不依赖其他插件间接导入播放器。
+    required = {"PyQt5.QtMultimedia", "PyQt5.QtMultimediaWidgets"}
+    assert required <= set(build._hidden_imports)
+    assert required.isdisjoint(build._exclude_modules)
+
+
 def test_qt_hook_filters_only_remote_webgl_platform(monkeypatch):
     qt = pytest.importorskip("PyInstaller.utils.hooks.qt")
     disabled = ["libqwebgl.dylib", "libqwebgl.so", "qwebgl.dll"]

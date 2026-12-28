@@ -148,6 +148,9 @@ _hidden_imports = [
     "quickjs",  # 本地 PTC 独立进程动态加载
     # 工作台终端插件动态加载 Qt 通道和平台 PTY。
     "PyQt5.QtWebChannel",
+    # 文件树以插件源码交付。Qt 原生框架不会自动带入视频输出的 Python 绑定。
+    "PyQt5.QtMultimedia",
+    "PyQt5.QtMultimediaWidgets",
     *(["winpty"] if platform.system() == "Windows" else ["pty", "termios"]),
     # system 插件引用的第三方包
     "html2text",
