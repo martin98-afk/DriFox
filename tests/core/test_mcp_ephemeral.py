@@ -585,11 +585,18 @@ async def test_auth_failure_during_call_never_replays_action(mgr, monkeypatch):
     assert notify.call_args.args[2].action == "oauth"
 
 
-def test_recovery_with_loopback_mcp_sdk(mgr, patch_pm, monkeypatch):
+def test_recovery_with_loopback_mcp_sdk(patch_pm, monkeypatch):
     """真实 SDK 与本机临时 HTTP 服务握手，第一次返回 503，第二次列出工具。"""
     import json
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from types import SimpleNamespace
+
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+
+    from plugins.extension_host.loaders import tool_preflight
+    from plugins.tool_runtime.loaders import plugin_tool_loader as loader
+    from plugins.assistant_hub.tools import tool_search_tools as search
 
     methods = []
 
@@ -610,6 +617,8 @@ def test_recovery_with_loopback_mcp_sdk(mgr, patch_pm, monkeypatch):
                           "serverInfo": {"name": "local-check", "version": "1.0"}}
             elif method == "tools/list":
                 result = {"tools": [{"name": "ping", "inputSchema": {"type": "object"}}]}
+            elif method == "tools/call" and data["params"]["name"] == "ping":
+                result = {"content": [{"type": "text", "text": "pong"}]}
             else:
                 self.send_error(400)
                 return
@@ -627,18 +636,50 @@ def test_recovery_with_loopback_mcp_sdk(mgr, patch_pm, monkeypatch):
     monkeypatch.setattr("plugins.foundation.utils.config.Settings.get_instance", lambda: settings)
     config = {"name":"demo", "enabled":False, "onDemand":True, "type":"http",
               "url":f"http://127.0.0.1:{server.server_port}/mcp", "timeout":4}
-    patch_pm([config])
-    mgr._configured_servers = lambda: [config]
+    monkeypatch.setattr(MCPClientManager, "_instance", None)
+    mgr = MCPClientManager.get_instance()
     try:
-        with asyncio.Runner() as runner:
-            mgr._loop = runner.get_loop()
-            mgr._run_async = lambda coro, timeout=None: runner.run(coro)
-            ok, tools = mgr.enable_ephemeral("demo")
-            assert ok, tools
-            assert tools[0]["function"]["name"] == "mcp__demo__ping"
-            assert methods == ["initialize","initialize","notifications/initialized","tools/list"]
-            assert mgr.disable_ephemeral("demo")[0]
+        # 走真实的按需模块、SDK、后台事件循环与 HTTP 回环，隔离配置来源与本地工具目录。
+        entry = Path(__file__).resolve().parents[2] / "plugins/system-interact/tools/interaction_tools.py"
+        # 与桌面冷启动一致。命中磁盘字节码时，大工具不能依赖主线程重新解析。
+        monkeypatch.setattr(tool_preflight, "_pending", {})
+        with ThreadPoolExecutor(1) as pool:
+            pool.submit(tool_preflight.prepare_startup, (entry.parent.parent,)).result(timeout=10)
+        module = loader._load_module("loopback-test", entry, strict=True)
+        assert module is not None
+        ctx = {"services": {"mcp": mgr}}
+        patch_pm([config])
+        registry = loader.ToolRegistry()
+        api = {"get": registry.get, "version": registry.version, "list": registry.list}
+        monkeypatch.setattr(search, "_tool_api", lambda kind: api)
+        manage = module._mcp_manage_impl
+        assert "demo" in manage(ctx, action="list").content
+        assert mgr.get_discovery_status()[0]["name"] == "demo"
+        offline = search._search_impl(ctx, mode="list")
+        assert offline.success and "demo" in offline.content and "enable" in offline.content
+        assert not methods and mgr._thread is None
+        module.__drifox_demand__.expire(float("inf"))
+        enabled = manage(ctx, action="enable", name="demo")
+        assert enabled.success, enabled.error
+        assert "mcp__demo__ping" in enabled.content
+        assert methods == ["initialize","initialize","notifications/initialized","tools/list"]
+        assert not mgr.get_tool_schemas() and mgr.ephemeral_names() == {"demo"}
+        module.__drifox_demand__.expire(float("inf"))
+        found = search._search_impl(ctx, tool_names=["mcp__demo__ping"])
+        assert found.success and "mcp__demo__ping" in found.content and '"type":"object"' in found.content
+        reply = mgr.call_tool_sync("mcp__demo__ping", {}, timeout=5)
+        assert reply.success and "pong" in reply.content
+        assert methods.count("tools/call") == 1
+        assert manage(ctx, action="disable", name="demo").success
+        assert not mgr.ephemeral_names() and not mgr.get_tool_schemas(include_ephemeral=True)
+        assert not config["enabled"] and mgr.get_discovery_status()[0]["search_terms"]
     finally:
+        mgr.shutdown()
+        if mgr._thread:
+            mgr._thread.join(timeout=3)
+        if mgr._loop and not mgr._loop.is_running():
+            mgr._loop.close()
+        loader._purge_tool_modules("loopback-test")
         server.shutdown()
         server.server_close()
         worker.join(timeout=3)

@@ -26,6 +26,7 @@ PREFIX = (
 )
 REVIEW = "\n这是最后一次交付机会。检查现有成果，重新核对每项要求和边界情况，修订必要的地方后保存完整交付。"
 SEED = 73
+SUPPLEMENT = ("witness", "stock")
 
 
 def sha(value: bytes) -> str:
@@ -247,6 +248,14 @@ def report(data: list[dict]) -> dict:
     for a in AGENTS:
         own = [d for d in data if d["client"] == a]
         result[a] = dict(
+            groups={
+                group: {"first": aggregate(batch, True), "final": aggregate(batch)}
+                for group, batch in [
+                    ("main", [d for d in own if d["case"] not in SUPPLEMENT]),
+                    ("supplement", [d for d in own if d["case"] in SUPPLEMENT]),
+                ]
+                if batch
+            },
             first=aggregate(own, True),
             final=aggregate(own),
             original_first=aggregate(own, True, True),

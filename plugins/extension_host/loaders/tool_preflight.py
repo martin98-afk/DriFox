@@ -326,7 +326,7 @@ def prepare_runtime(root: Path, components, group) -> None:
                 return
 
 
-def _prepare(path: Path, *, ui: bool = False) -> None:
+def _prepare(path: Path, *, ui: bool = False) -> str | None:
     stamp = path.lstat()
     # 只有专用批处理线程接收超大入口，保持普通监听的小文件限额。
     limit = _MAX_BATCH_BYTES if getattr(_compiler, "limit", _MAX_FILES) > _MAX_FILES else _MAX_BYTES
@@ -350,11 +350,13 @@ def _prepare(path: Path, *, ui: bool = False) -> None:
         analysis = _ast_guard._SourceAnalysis.from_json(facts)
         if analysis is not None:
             _remember(path, _Prepared(version_of(stamp), source, entry, analysis, code, time.monotonic() + _MAX_AGE))
-            return
+            return source
     local = _entry_data(source, filename, ui, sys.flags.optimize, None, ":bundled:" if split_path else None)
     assert isinstance(local, tuple)
     entry, analysis, code = local
     _remember(path, _Prepared(version_of(stamp), source, entry, analysis, code, time.monotonic() + _MAX_AGE))
+
+    return source
 
 
 def _source_bytes(item: _Prepared | _PreparedChild) -> int:
@@ -422,6 +424,8 @@ def prepare_changes(events, *, ui: bool = False, ui_root: Path | None = None) ->
                 child = path != ui_root / "__init__.py"
             elif path.name != "__init__.py" or path.parent.name != "ui":
                 continue
+        elif path.parent.name == "tools" and path.name.startswith("_") and not path.name.startswith("__"):
+            child = True
         elif (
             path.parent.name != "tools"
             or path.name.startswith(("_", "test_"))
@@ -431,8 +435,8 @@ def prepare_changes(events, *, ui: bool = False, ui_root: Path | None = None) ->
             continue
         seen.add(path)
         try:
-            if child and ui_root is not None:
-                _prepare_child(path, ui_root)
+            if child:
+                _prepare_child(path, ui_root if ui and ui_root is not None else path.parent)
             else:
                 _prepare(path, ui=ui)
         except Exception as exc:
@@ -493,7 +497,13 @@ def prepare_startup(directories):
                 if folder.is_symlink() or not folder.is_dir():
                     continue
                 try:
+                    helper_sources = []
+                    helpers = []
                     for path in folder.iterdir():
+                        if path.suffix == ".py" and path.name.startswith("_") and not path.name.startswith("__"):
+                            if len(helpers) < _MAX_BATCH_FILES:
+                                helpers.append(path)
+                            continue
                         if (
                             path.suffix != ".py"
                             or path.name.startswith(("_", "test_"))
@@ -508,9 +518,24 @@ def prepare_startup(directories):
                             continue
                         remaining -= size
                         try:
-                            _prepare(path)
+                            source = _prepare(path)
+                            if source and "source_to_code" in source:
+                                helper_sources.append(source)
                         except Exception as exc:
                             logger.debug("[PluginHost] 保留工具原始加载路径 {}: {}", path, exc)
+                    # 名称只用于猜测预编译目标，绝不据此执行或放行。加载器仍须复读本代完整字节。
+                    for child in helpers:
+                        if not any(child.stem[1:] in src for src in helper_sources):
+                            continue
+                        size = child.lstat().st_size
+                        if count >= _MAX_BATCH_FILES or size > min(remaining, _MAX_BYTES):
+                            continue
+                        remaining -= size
+                        count += 1
+                        try:
+                            _prepare_child(child, folder)
+                        except Exception as exc:
+                            logger.debug("[PluginHost] 保留工具子模块原始编译路径 {}: {}", child, exc)
                 except OSError:
                     continue
     finally:

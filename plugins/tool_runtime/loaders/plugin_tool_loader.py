@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
+import importlib.machinery
 import importlib.util
 import os
 import sys
@@ -225,6 +226,21 @@ class _PluginRegistryProxy:
         return ok
 
 
+class _ToolSourceLoader(importlib.machinery.SourceFileLoader):
+    """支持工具通过标准 source_to_code 接口复用当前目录内的辅助模块预编译结果。"""
+
+    def source_to_code(self, data, path, *, _optimize=-1):
+        if type(data) is bytes and type(path) is str and _optimize == -1:
+            child = Path(path)
+            if child.parent == Path(self.path).parent and child.name.startswith("_") and child.suffix == ".py":
+                from ..dependencies import tool_preflight
+
+                code = tool_preflight.take_child_code(child, data)
+                if code is not None:
+                    return code
+        return super().source_to_code(data, path, _optimize=_optimize)
+
+
 class _RecentCode:
     """只持有最近一次成功试载的纯编译产物。上限按源码计算，不缓存模块、回调或授权。"""
 
@@ -395,7 +411,8 @@ def _load_module(plugin_name: str, path: Path, root_kind: str = "", *, strict=Fa
             suffix += 1
             mod_name = f"{base}@{len(plugin_name)}.{suffix}"
             previous = sys.modules.get(mod_name)
-        spec = importlib.util.spec_from_file_location(mod_name, path)
+        loader = _ToolSourceLoader(mod_name, str(path)) if "source_to_code" in source else None
+        spec = importlib.util.spec_from_file_location(mod_name, path, loader=loader)
         if spec is None or spec.loader is None:
             if strict:
                 raise ImportError(str(path))

@@ -89,7 +89,13 @@ class _LazyEngine:
         self.path = Path(__file__).resolve().with_name(f"_{name}.py")
         if self.path.is_symlink() or not self.path.is_file():
             raise ImportError(f"无法加载文件工具模块：{name}")
-        self.code = compile(self.path.read_bytes(), str(self.path), "exec", dont_inherit=True)
+        raw = self.path.read_bytes()
+        compiler = getattr(globals().get("__loader__"), "source_to_code", None)
+        self.code = (
+            compiler(raw, str(self.path))
+            if compiler is not None
+            else compile(raw, str(self.path), "exec", dont_inherit=True)
+        )
 
     def load(self):
         with _V2_LOCK:

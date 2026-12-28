@@ -232,14 +232,17 @@ def drive(app, root):
                 metrics[name + "_ms"] = task.result()
         timer.stop()
         pulses.append(clock())
-        metrics["first_gap_ms"] = round(1000 * max(b-a for a,b in zip(pulses, pulses[1:])), 2)
+        metrics["first_gap_ms"] = round(1000 * max(b - a for a, b in zip(pulses, pulses[1:])), 2)
         metrics["mcp_after"] = "mcp" in sys.modules
         metrics["activated_modules"] = sum(d.module_state()[1] for d in modules)
         from plugins.tool_runtime.toolkit.capability_index import CapabilityIndex
+
         metrics["search_cache"] = CapabilityIndex.local.cache_info().currsize
     yield 2000
     memory("late")
     if metrics["scoped"]:
+        from plugins.tool_runtime.toolkit.capability_index import CapabilityIndex
+
         metrics["search_after_idle"] = CapabilityIndex.local.cache_info().currsize
         metrics["modules_after_idle"] = sum(d.module_state()[1] for d in modules)
         if modules:

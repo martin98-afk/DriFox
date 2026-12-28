@@ -110,6 +110,10 @@ class DeferredTools:
         with self._lock:
             if self._module is None:
                 self._module = module
+            if self._module is not None and "__drifox_tool_scope__" in self._namespace:
+                # 独立热更保留未改动的入口，但宿主会重绑其工具作用域。禁止沿用旧池。
+                vars(self._module)["__drifox_tool_scope__"] = self._namespace["__drifox_tool_scope__"]
+            first = not self._loaded
             fn = self._loaded.get(name)
             if fn is None:
                 # 不访问文件系统，旧回合只能展开注册时校验的函数体。
@@ -117,7 +121,8 @@ class DeferredTools:
                 fn = FunctionType(code, vars(self._module) if self._module is not None else self._namespace)
                 self._loaded[name] = fn
             self._deadline = time.monotonic() + _IDLE_SECONDS
-        _track(self)
+        if first or _timer is None:
+            _track(self)
         return fn
 
     def expire(self, now):

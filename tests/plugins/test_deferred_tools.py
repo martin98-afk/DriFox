@@ -220,3 +220,155 @@ def test_packaged_analyzer_delivers_inert_split_without_importing_plugin(entry):
     present, _, (code, parts) = marshal.loads(payload)
     assert present and isinstance(code, CodeType) and set(parts) == {"action"}
     assert "_plugin_tool_plain-tools_probe" not in sys.modules
+
+
+MODULE_SOURCE = """
+import json as codec
+import math
+from pathlib import Path
+
+def _shared():
+    return math.floor(1.7)
+
+def _format(values):
+    return [codec.dumps(value) for value in values]
+
+def preview(args):
+    return _shared()
+
+def action(tool_ctx, path: Path = Path("root")):
+    if tool_ctx:
+        tool_ctx[0].set()
+        tool_ctx[1].wait(4)
+    return _format([_shared(), str(path)]), codec.__name__
+
+def register(registry):
+    registry.register("probe", {}, impl=action, preview=preview, danger="safe")
+"""
+
+
+def test_private_module_shared_helpers_and_expiry_in_flight(entry):
+    write(entry, MODULE_SOURCE)
+    prepare(entry)
+    old = loader._load_module("plain-tools", entry, strict=True)
+    assert old is not None
+    demand = old.__drifox_demand__
+    assert demand.module_state() == (True, False)
+    assert not hasattr(old, "codec") and old.math and old.Path
+    assert old.preview({}) == 1 and demand.snapshot() == (2, 0)
+    assert inspect.signature(old.action, eval_str=True).parameters["path"].annotation is Path
+    write(entry, MODULE_SOURCE.replace('Path("root")', 'Path("new")'))
+    new = loader._load_module("plain-tools", entry, strict=True)
+    assert new is not None
+    start, stop = Event(), Event()
+    with ThreadPoolExecutor(4) as worker:
+        work = worker.submit(old.action, (start, stop))
+        try:
+            assert start.wait(2)
+            fn = demand("action")
+            assert fn.__globals__ is not vars(old)
+            assert fn.__globals__["codec"] is sys.modules["json"]
+            assert demand.expire(float("inf"))
+            assert demand.module_state() == (True, False)
+            assert new.action(None) == (["1", '"new"'], "json")
+        finally:
+            stop.set()
+        assert work.result() == (["1", '"root"'], "json")
+        assert old.action(None) == work.result()
+        assert demand("action") is not fn
+        assert demand("action").__globals__ is demand("_format").__globals__
+        assert not hasattr(old, "codec")
+        demand.expire(float("inf"))
+        results = list(worker.map(demand, ["action"] * 32))
+        assert all(item is results[0] for item in results)
+        # 仅兄弟入口改动，加载器保留本模块且重绑作用域。
+        replacement = object()
+        vars(old)["__drifox_tool_scope__"] = replacement
+        assert demand("action").__globals__["__drifox_tool_scope__"] is replacement
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "def dynamic(): return globals()",
+        "def update():\n    global value\n    value = 2",
+        "codec = None",
+        "class Holder: pass",
+        "if True: state = []",
+        "def hook(): return vars()",
+        "def inspect_module(): return action.__globals__",
+        "def also_uses_codec(): return _format([])",
+        "def decorated(): return 1\ndecorated = staticmethod(decorated)",
+    ],
+)
+def test_unknown_or_shared_module_uses_ordinary_namespace(extra):
+    tree = ast.parse(MODULE_SOURCE + extra)
+    _, parts = split(tree, compile(tree, "demo.py", "exec"))
+    assert "<module>" not in parts
+
+
+def test_prepared_private_helper_is_single_use_and_rechecked(entry, monkeypatch):
+    helper = entry.with_name("_helper.py")
+    write(helper, "value = 1\n" + "# padding\n" * 4000)
+    write(entry, SOURCE + "\ndef helper(): return __loader__.source_to_code, '_helper.py'")
+    prepare(entry)
+    module = loader._load_module("plain-tools", entry, strict=True)
+    assert module is not None
+    compiler, _ = module.helper()
+    prepared = prep._pending[helper].code
+    raw = helper.read_bytes()
+    assert compiler(raw, str(helper)) is prepared
+    assert helper not in prep._pending
+    prep.prepare_changes([(2, str(helper))])
+    changed = raw.replace(b"value = 1", b"value = 2")
+    code = compiler(changed, str(helper))
+    namespace = {}
+    exec(code, namespace)
+    assert namespace["value"] == 2 and helper not in prep._pending
+
+
+def test_idle_business_resource_in_use_and_invalidated_during_load(monkeypatch):
+    from plugins.tool_runtime.toolkit import capability_embeddings as vectors
+    from plugins.tool_runtime.toolkit.capability_index import CapabilityIndex
+
+    class Encoder:
+        def __init__(self, path):
+            self.buffer = bytearray(1024 * 1024)
+
+    monkeypatch.setattr(vectors, "_Encoder", Encoder)
+    vectors._load.cache_clear()
+    first = vectors._load("local")
+    ref = weakref.ref(first)
+    assert vectors._load("local") is first
+    assert not vectors._load.expire(time.monotonic())
+    assert vectors._load.expire(float("inf")) and ref() is first
+    assert vectors._load("local") is not first
+    vectors._load.cache_clear()
+    del first
+    assert ref() is None
+
+    for cache, args in ((CapabilityIndex.local, (tuple, 1)), (CapabilityIndex.dynamic, ((),))):
+        index = cache(*args)
+        assert cache(*args) is index
+        cache.expire(float("inf"))
+        assert cache.cache_info().currsize == 0
+        assert cache(*args) is not index
+        cache.cache_clear()
+
+    start, stop = Event(), Event()
+
+    @lazy.IdleCache
+    def load():
+        start.set()
+        stop.wait(3)
+        return object()
+
+    with ThreadPoolExecutor(1) as worker:
+        job = worker.submit(load)
+        try:
+            assert start.wait(2)
+            load.cache_clear()
+        finally:
+            stop.set()
+        assert job.result() is not load()
+    assert load.cache_info().currsize == 1

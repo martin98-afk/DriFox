@@ -15,7 +15,11 @@ _MAX_NOTES = 24
 
 
 def _scope(worker):
-    if not worker.session_id or getattr(worker, "runtime_isolated", False) or getattr(worker, "runtime_temporary", False):
+    if (
+        not worker.session_id
+        or getattr(worker, "runtime_isolated", False)
+        or getattr(worker, "runtime_temporary", False)
+    ):
         return None
     cfg = worker.llm_config or {}
     route = [cfg.get(k) for k in ("config_id", "模型名称", "model", "API_URL", "服务商", "provider_name", "transport")]

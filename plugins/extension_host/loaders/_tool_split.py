@@ -112,13 +112,14 @@ def _module_plan(tree, bodies, handlers):
             continue
         selected.add(name)
         pending.extend(x for x in refs[name] if x.startswith("_") and x in bodies)
-    # 共享辅助函数留在声明模块，迭代至依赖闭包稳定。
+    # 共享辅助函数留在声明模块。每个依赖只需访问一次。
     pending = list(bodies.keys() - selected)
+    pending.extend((eager & selected) - handlers)
     while pending:
-        eager.update(refs[pending.pop()])
-        shared = (eager & selected) - handlers
-        selected.difference_update(shared)
-        pending.extend(shared)
+        name = pending.pop()
+        selected.discard(name)
+        pending.extend((refs[name] - eager) & selected - handlers)
+        eager.update(refs[name])
     used = set().union(*(refs[name] for name in selected))
     moved = [node for node, names in imports.items() if names <= used and not names & eager]
     if moved and len(selected) <= 128:
@@ -131,7 +132,7 @@ def _pack(code):
 
 
 def split(tree, code):
-    """仅分离直接传给 register 的普通同步函数及其较大私有辅助函数。"""
+    """优先提取独立执行模块。无法证明导入仅供执行时，保留原命名空间，单独延迟函数体。"""
     if "__drifox_demand__" in code.co_names:
         return code
     functions = {}

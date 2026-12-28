@@ -201,8 +201,8 @@ def test_scoped_host_feedback_is_wire_stable_across_followups(settings, protocol
         return data
 
     before = send(original[:-1])
-    assert orjson.dumps(send(restored)[:len(before)]) == orjson.dumps(before)
-    assert send(history)[:len(before)] != before
+    assert orjson.dumps(send(restored)[: len(before)]) == orjson.dumps(before)
+    assert send(history)[: len(before)] != before
     assert feedback.restore_feedback(worker, restored) is restored
     assert "核对结果" not in str(history) and "核对结果" not in str(session.messages)
     assert "检查" not in str(feedback._recent)
@@ -216,7 +216,7 @@ def test_scoped_host_feedback_is_wire_stable_across_followups(settings, protocol
     from plugins.conversation_engine.core.context.request import _restore_steering, _split_steering
 
     stable, notes = _split_steering(restored)
-    clipped = stable[len(old):]
+    clipped = stable[len(old) :]
     assert _restore_steering(clipped, stable, notes) == clipped
 
 

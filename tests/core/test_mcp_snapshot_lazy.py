@@ -54,3 +54,37 @@ def test_catalog_rechecks_shared_connections_and_settings(owner, monkeypatch):
     assert _session_schemas([], bt, "connected") == [schema]
     assert _session_schemas([], bt, "disconnected") == []
     manager.acquire.assert_called_once()
+
+
+def test_first_async_operation_starts_one_loop_and_shutdown_is_final(monkeypatch):
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+
+    from plugins.tool_runtime.runtime import mcp_sdk_bootstrap
+
+    warmup = Mock()
+    monkeypatch.setattr(mcp_sdk_bootstrap, "ensure_warmup", warmup)
+    monkeypatch.setattr(MCPClientManager, "_instance", None)
+    manager = MCPClientManager.get_instance()
+    assert manager.get_tool_schemas() == [] and manager._thread is None
+    warmup.assert_not_called()
+
+    async def current():
+        return asyncio.get_running_loop()
+
+    try:
+        with ThreadPoolExecutor(6) as pool:
+            loops = list(pool.map(lambda _: manager._run_async(current(), timeout=3), range(12)))
+        assert all(loop is manager._loop for loop in loops)
+        warmup.assert_called_once()
+    finally:
+        manager.shutdown()
+        thread = manager._thread
+        if thread:
+            thread.join(3)
+            assert not thread.is_alive()
+        if manager._loop:
+            manager._loop.close()
+    with pytest.raises(RuntimeError, match="已关闭"):
+        manager._run_async(current(), timeout=1)
+    warmup.assert_called_once()

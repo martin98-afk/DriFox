@@ -7,7 +7,7 @@ from weakref import WeakKeyDictionary
 from PyQt5 import sip
 from PyQt5.QtCore import QEvent, QObject, QSize, Qt, QTimer, QVariantAnimation, pyqtBoundSignal, pyqtSignal
 from PyQt5.QtGui import QColor, QPainter, QPixmap
-from PyQt5.QtWidgets import QBoxLayout, QFrame, QHBoxLayout, QLabel, QScrollArea, QVBoxLayout, QWidget
+from PyQt5.QtWidgets import QApplication, QBoxLayout, QFrame, QHBoxLayout, QLabel, QScrollArea, QVBoxLayout, QWidget
 
 from ..utils.app_icon import AppIcon
 
@@ -293,6 +293,7 @@ class InfoBar(QFrame):
         self._horizontal = orient == Qt.Orientation.Horizontal
         self._action = None
         self._waiting = False
+        self._closable = isClosable
         self._measured_hint = None
         self.duration = duration
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
@@ -385,13 +386,32 @@ class InfoBar(QFrame):
             fixed = measure(0)
             detail = self.contentLabel.heightForWidth(max(1, width - 72 - self.closeButton.width()))
             height = measure(max(24, min(detail, available - fixed)))
+        # 普通反馈不接管下方控件的点击，包括嵌入式网页。可滚动、常驻或有按钮的通知保留交互。
+        passive = (
+            available is not None
+            and self.duration > 0
+            and self._action is None
+            and self.widgetLayout.count() == 2
+            and self._detail_scroll is None
+        )
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, passive)
+        self.closeButton.setVisible(self._closable and not passive)
         self._measured_hint = self.sizeHint()
         self.resize(width, height)
+
+    def eventFilter(self, watched, event):
+        if event.type() in (QEvent.MouseMove, QEvent.MouseButtonPress) and self.testAttribute(Qt.WA_TransparentForMouseEvents):
+            if self.isVisible() and self.rect().contains(self.mapFromGlobal(event.globalPos())):
+                self.close()
+        return super().eventFilter(watched, event)
 
     def _dismiss(self):
         self.close()
 
     def addWidget(self, widget):
+        if self.testAttribute(Qt.WA_TransparentForMouseEvents):
+            self.setAttribute(Qt.WA_TransparentForMouseEvents, False)
+            self.closeButton.setVisible(self._closable)
         if self._horizontal and hasattr(self.parentWidget(), "notification_area"):
             # 操作按钮单独占一列，正文可以在标题下方使用整行。
             self._action = widget
@@ -406,10 +426,13 @@ class InfoBar(QFrame):
             InfoBarManager.make(self.position).add(self)
         self.raise_()
         if self.duration > 0:
+            if self.testAttribute(Qt.WA_TransparentForMouseEvents):
+                QApplication.instance().installEventFilter(self)
             self._timer.start(self.duration)
 
     def hideEvent(self, a0):
         self._timer.stop()
+        QApplication.instance().removeEventFilter(self)
         if self.position != InfoBarPosition.NONE:
             InfoBarManager.make(self.position).remove(self)
         super().hideEvent(a0)

@@ -119,7 +119,8 @@ def test_folio_guards_invisible_spacing_and_archived_content(records):
 
 
 @pytest.mark.parametrize(
-    "case", ["settlement", "signals", "digest", "permissions", "shortlist", "hubs", "board", "waitlist"]
+    "case",
+    ["settlement", "signals", "digest", "permissions", "shortlist", "hubs", "board", "waitlist", "witness", "stock"],
 )
 def test_one_missing_value_cannot_pass_even_in_correctly_shaped_csv(records, case):
     task = bench.build(case, bench.SEED)
@@ -136,6 +137,12 @@ def test_all_clients_ran_identical_tasks_and_retries_are_visible(records):
     for client in bench.AGENTS:
         summary = result[client]
         assert summary["first"]["deliveries"] == len(bench.TASKS)
+        batches = summary["groups"]
+        assert batches["supplement"]["first"]["tasks"] == len(bench.SUPPLEMENT)
+        for stage in ("first", "final"):
+            for field in ("passed", "tasks", "requests", "main", "deliveries", "known_tokens"):
+                assert sum(batch[stage][field] for batch in batches.values()) == summary[stage][field]
+            assert 0 < summary[stage]["request_s"] <= summary[stage]["elapsed_s"]
         for key, subset in [("common_first", "paired_first"), ("common", "paired")]:
             assert summary[key]["tasks"] == summary[key]["passed"] == len(result[subset])
         assert summary["common_first"]["deliveries"] == len(result["paired_first"])

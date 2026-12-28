@@ -1284,6 +1284,128 @@ def exact_rows(prompt: str, inputs: Files, output: str, columns: list[str], expe
     return Problem(prompt, inputs, output, grade)
 
 
+def stock(rng: random.Random) -> Problem:
+    """非预知决策。以十的幂统一缩放概率与期望，避免浮点误判平手。"""
+    from functools import cache
+
+    days = 5
+    weather = "晴雨"
+    forecast = {}
+    conditions: list[list[str | int]] = [["日", "今天天气", "分支", "需求", "明天天气", "权重"]]
+    for day in range(1, days + 1):
+        for state in weather:
+            options = []
+            weights = rng.choice([(1, 3, 4, 2), (2, 2, 3, 3), (3, 3, 3, 1), (3, 2, 1, 4)])
+            for j, (demand, next_state) in enumerate([(1, "晴"), (3, "雨"), (4, "晴"), (6, "雨")]):
+                d = demand + rng.choice([-1, 0]) if demand < 4 else demand
+                options.append((d, next_state, weights[j]))
+                conditions.append([day, state, j + 1, d, next_state, weights[j]])
+            forecast[day, state] = options
+    starts: list[list[str | int]] = [["门店", "天气", "旧货", "到货", "常规余额", "昨日急调", "有预测券", "累计缺件"]]
+    for i in range(12):
+        starts.append(
+            [
+                f"K{i + 1:02}",
+                rng.choice(weather),
+                rng.randrange(4),
+                rng.randrange(3),
+                rng.randrange(5, 12),
+                int(i % 4 == 0),
+                int(i % 3 != 0),
+                i % 2,
+            ]
+        )
+    docs = {
+        "需求.csv": table(conditions),
+        "起点.csv": table(starts),
+        "流程.txt": (
+            "连续运营5日，第1天早晨状态见起点。各店各自独立，所有状态都可观测。金额以整数计。"
+            "每天早晨手里有只剩今天有效的旧货、刚到的新货（到货），昨日是否急调、常规余额、天气和此前累计缺件数已知。"
+            "每天按当天与天气选需求表的四行，概率均为该行权重除以10。只依赖当天与天气，当前分支决定当天需求和次日天气。\n"
+            "早晨先决定是否用预测券，每店至多一张。若用，当即扣7元并看到当天具体分支，之后才下单。"
+            "不用时必须先下单再得知当天分支。券只能看当天，用后消失，不用可留到以后，期末无价值。"
+            "每天只下单一次，包含急调量 x 和常规量 y，必须为非负整数。\n"
+            "急调当日立即作为新货到店，最多2件，昨天急调过则今天只能0。旧货、到货和急调之和不得超过6件。"
+            "急调每件7元。常规每件3元，只要 y 大于0再收2元固定费，每日最多3件，且不得超过剩余常规余额，"
+            "下单当日扣钱并消耗 y 个余额，次晨到货，第5天禁止常规订货。第1天的旧货和到货已付清，勿再扣。\n"
+            "尽量满足当天需求，先售旧货再售新货，每件售10元。未满足需求不顺延，计入累计缺件，每缺一件罚4元。"
+            "每天收摊时剩余旧货全部报废。新货留到次晨变旧货，若它们加次晨到货超过6，提前报废超出的旧货。"
+            "第5天收摊所有剩货全部报废。无论哪种报废均每件扣1元，且只计一次。"
+            "累计缺件只影响达标评估，不重扣以前的罚款。未达标也必须经营到第5天。"
+        ),
+        "评估.txt": (
+            "在所有允许按已知信息动态决策的策略中，首先最大化第5天收摊时累计缺件不超过1的概率，"
+            "再最大化五天期望净收益，最后最小化五天期望报废件数。后两项在所有分支上计算，不附带达标条件。"
+            "仍并列则当前优先不用预测券，其次按 x 小、再 y 小优先。若用券，每个已知分支分别按此优先级选。"
+            "必须先在可知信息下选动作，不能在未知当天分支时预选不同订单。"
+            "当日一旦知道分支（包括购券预知），可以针对这个分支规划后面的决策。"
+        ),
+    }
+    cols = ["门店", "达标概率", "期望净收益", "期望报废", "首日用券", "分支1", "分支2", "分支3", "分支4"]
+    prompt = (
+        "为12家独立门店制定五天最优备货策略。阅读流程.txt、评估.txt、需求.csv 和起点.csv。"
+        "交付 stock.csv，按起点行序。前三项数值必须是精确最简分数，分母为1时只写整数。"
+        "首日用券填是或否，分支列填首日订单，用 x/y 表示急调量和常规量（例如 0/0，不约分）。"
+        "首日不用券时四列填相同订单。只提交首日决策与完整五天策略的三项指标。表头为" + ",".join(cols) + "。"
+    )
+
+    @cache
+    def solve(day, sky, old, fresh, quota, blocked, ticket, miss):
+        scale = 10 ** (days - day)
+        actions = [
+            (x, y)
+            for x in range(1 if blocked else min(2, 6 - old - fresh) + 1)
+            for y in range(1 if day == days else min(quota, 3) + 1)
+        ]
+
+        def advance(x, y, event, use):
+            demand, tomorrow, _ = event
+            new = fresh + x
+            sold = min(demand, old + new)
+            lost = demand - sold
+            left_old = max(0, old - sold)
+            remaining = new - max(sold - old, 0)
+            carry = min(remaining, 6 - y) if day < days else 0
+            waste = left_old + remaining - carry
+            profit = 10 * sold - 4 * lost - waste - 7 * x - 3 * y - 2 * (y > 0) - 7 * use
+            loss = min(2, miss + lost)
+            if day == days:
+                p, c, w = int(loss <= 1), 0, 0
+            else:
+                (p, c, w), _, _ = solve(day + 1, tomorrow, carry, y, quota - y, x > 0, ticket and not use, loss)
+            return p, c + profit * scale, w - waste * scale
+
+        events = forecast[day, sky]
+
+        def combine(outcomes):
+            return tuple(sum(e[2] * v for e, v in zip(events, vs, strict=True)) for vs in zip(*outcomes, strict=True))
+
+        def blind(action):
+            x, y = action
+            return combine([advance(x, y, e, False) for e in events])
+
+        action = max(actions, key=blind)
+        base = blind(action)
+        if ticket:
+            # 购券动作在分支之外选择，订单在分支内选择。
+            informed = [
+                max([(advance(x, y, e, True), (x, y)) for x, y in actions], key=lambda pair: pair[0]) for e in events
+            ]
+            value = combine([v for v, _ in informed])
+            if value > base:
+                return value, "是", [a for _, a in informed]
+        return base, "否", [action] * 4
+
+    expected = []
+    for shop, *initial in starts[1:]:
+        (p, c, w), vote, orders = solve(1, *initial)
+        expected.append(
+            [str(shop), *[str(Fraction(v, 10**days)) for v in (p, c, -w)], vote, *[f"{x}/{y}" for x, y in orders]]
+        )
+    solve.cache_clear()
+    return exact_rows(prompt, docs, "stock.csv", cols, expected)
+
+
 TASKS = {
     f.__name__: f
     for f in (
@@ -1298,6 +1420,7 @@ TASKS = {
         board,
         waitlist,
         witness,
+        stock,
     )
 }
 

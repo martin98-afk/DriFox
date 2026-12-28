@@ -5209,6 +5209,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         from ....qt.info_bar import InfoBar, InfoBarPosition
 
         cur = os.path.dirname(os.path.abspath(__file__))
+        candidates = []
         for _ in range(8):
             cand = os.path.join(cur, "CHANGELOG.md")
             if os.path.isfile(cand):
