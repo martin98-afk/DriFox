@@ -350,6 +350,9 @@ class InfoBar(QFrame):
 
     def _fit(self, limit, available):
         self.setMaximumWidth(limit)
+        if available and not self._horizontal:
+            # 窄窗把图标列让给确认按钮，避免多换一行后盖住工作台开关。
+            self.iconWidget.setVisible(limit >= 320)
         if available and self._horizontal and self.widgetLayout.count() == 2:
             # 窄栏里标题与正文上下排列，避免标题被挤成逐字竖排。
             stacked = (self._action is not None or limit < 460) and self.titleLabel.text() and self.contentLabel.text()
@@ -400,10 +403,22 @@ class InfoBar(QFrame):
         self.resize(width, height)
 
     def eventFilter(self, watched, event):
-        if event.type() in (QEvent.MouseMove, QEvent.MouseButtonPress) and self.testAttribute(Qt.WA_TransparentForMouseEvents):
+        if event.type() in (QEvent.MouseMove, QEvent.MouseButtonPress) and self.testAttribute(
+            Qt.WA_TransparentForMouseEvents
+        ):
             if self.isVisible() and self.rect().contains(self.mapFromGlobal(event.globalPos())):
                 self.close()
         return super().eventFilter(watched, event)
+
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        if self._detail_scroll is not None and self.duration > 0:
+            self._timer.stop()
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        if self._detail_scroll is not None and self.duration > 0 and self.isVisible():
+            self._timer.start(self.duration)
 
     def _dismiss(self):
         self.close()

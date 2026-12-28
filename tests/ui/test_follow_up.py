@@ -259,27 +259,51 @@ def test_catch_up_restores_cached_prediction_and_remembers_escape(flow, suggesti
     assert not area._suggestion_text and len(calls) == 2
 
 
-def test_switch_cancels_pending_prediction_and_debounces_history(flow, suggestions, qtbot, monkeypatch):
+def test_switch_during_prediction_keeps_request_and_restores_cache(flow, suggestions, qtbot, monkeypatch):
+    import json
+
     from plugins.conversation_engine.contracts.request_control import current_request
 
     area, calls, release, _, reply = suggestions
     controls = []
+    counter = [0]
 
     def delayed(client, **kwargs):
+        calls.append(kwargs)
+        idx = counter[0]
+        counter[0] += 1
         controls.append(current_request())
         release.wait(timeout=4)
-        return '{"suggestion":"过期推荐"}' if len(controls) == 1 else '{"suggestion":"最新推荐"}'
+        is_main_ctx = "对比这两种方案" in str(kwargs["messages"])
+        text = "主会话A建议" if is_main_ctx else "其他会话建议"
+        return json.dumps({"suggestion": text}, ensure_ascii=False)
 
     monkeypatch.setattr("plugins.foundation.utils.http_client.chat_completion_text", delayed)
+    mw = flow["mw"]
+    sid_a = mw._current_session_id
     release.clear()
     reply()
     qtbot.waitUntil(lambda: len(controls) == 1)
-    _open_history(flow, "ui-predict-quick")
-    assert controls[0].cancelled()
-    _open_history(flow, "ui-predict-final")
+
+    # 生成途中切去另一会话：在途请求不能被取消。
+    _open_history(flow, "ui-predict-switch-b")
+    assert mw._current_session_id == "ui-predict-switch-b"
+    assert not controls[0].cancelled(), "生成途中切会话不得取消正在运行的预测请求"
+
+    # A 的结果回来后用户已经不在 A：绝不能在这条框里飘出 A 的建议。
     release.set()
-    qtbot.waitUntil(lambda: area._suggestion_text == "最新推荐")
-    assert len(controls) == 2
+    qtbot.waitUntil(lambda: len(calls) >= 2, timeout=4000)
+    qtbot.wait(300)
+    assert area._suggestion_text != "主会话A建议"
+
+    mw._switch_to_session_by_id(sid_a)
+    qtbot.waitUntil(lambda: mw._current_session_id == sid_a)
+    calls_before_back = len(calls)
+    qtbot.waitUntil(lambda: area._suggestion_text == "主会话A建议", timeout=3000)
+    # 命中缓存直接展示后不再额外起一次补算请求
+    qtbot.wait(200)
+    assert len(calls) == calls_before_back
+    assert not controls[0].cancelled()
 
 
 def test_history_prediction_opt_out_does_not_disable_live(flow, suggestions, qtbot):
@@ -307,3 +331,68 @@ def test_cached_recommendation_can_resume_under_restored_draft(flow, suggestions
     assert area.toPlainText() == "自己的草稿" and not area._suggestion_text
     area.clear()
     assert area._suggestion_text == "比较耗时" and len(calls) == 1
+
+
+def _follow_up_controller():
+    import sys
+
+    for mod in list(sys.modules.values()):
+        p = getattr(mod, "__file__", "") or ""
+        if p.replace("\\", "/").endswith("plugins/system-follow-up/ui/__init__.py"):
+            c = getattr(mod, "_controller", None)
+            if c is not None:
+                return c
+    raise AssertionError("未找到已加载的 system-follow-up 控制器")
+
+
+def test_background_session_finishes_while_user_in_another_session_prefetches_cache(flow, suggestions, qtbot, monkeypatch):
+    """后台会话完成回复时：悄悄预生成缓存，不动当前输入框；切过去秒显、不重调模型。"""
+    import json
+
+    from tests.ui.test_unified_session_flow import _seed_session
+
+    mw = flow["mw"]
+    area, _fixture_calls, _, _, _reply = suggestions
+    bg_sid = "ui-bg-session-prefetch"
+    bg_draft = "后台日志定位完成，是连接池未释放导致的持续堆积，重启后已恢复稳定，下一步建议做压测回归。"
+    bg_messages = [
+        {"role": "user", "content": "查一下后台日志异常根因"},
+        {"role": "assistant", "content": bg_draft},
+    ]
+    _seed_session(mw, bg_sid, "后台压测排查", bg_messages)
+    flow["seeded"].add(bg_sid)
+    controller = _follow_up_controller()
+    orig_read = controller._read_session_messages
+    controller._read_session_messages = lambda sid, wid: (
+        list(bg_messages) if sid == bg_sid else orig_read(sid, wid)
+    )
+    bg_text = "直接做一轮压测回归验证"
+    model_calls = []
+
+    def fake_http(client, **kw):
+        model_calls.append(kw)
+        return json.dumps({"suggestion": bg_text}, ensure_ascii=False)
+
+    monkeypatch.setattr("plugins.foundation.utils.http_client.chat_completion_text", fake_http)
+
+    try:
+        fg_sid = mw._current_session_id
+        controller._on_backend_session_event(
+            bg_sid, "stream_finished", mw._window_id, {"response": bg_draft}
+        )
+        qtbot.waitUntil(lambda: len(model_calls) >= 1, timeout=5000)
+        # 等后台生成结果写入本控制器缓存
+        qtbot.waitUntil(lambda: bool(controller._cache.get(bg_sid, (None, ""))[1]), timeout=3000)
+        assert mw._current_session_id == fg_sid
+        assert area._suggestion_text == "", "后台会话完成的影子推荐不能漂到别的会话输入框"
+        assert len(model_calls) == 1
+
+        # 切到该后台会话：预生成缓存的 key 与终态历史一致，应 0 次新发模型调用直接恢复展示。
+        calls_before_switch = len(model_calls)
+        mw._switch_to_session_by_id(bg_sid)
+        qtbot.waitUntil(lambda: mw._current_session_id == bg_sid, timeout=4000)
+        qtbot.waitUntil(lambda: area._suggestion_text == bg_text, timeout=2000)
+        qtbot.wait(300)
+        assert len(model_calls) == calls_before_switch
+    finally:
+        controller._read_session_messages = orig_read

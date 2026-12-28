@@ -3971,32 +3971,34 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
         restart.restart_application()
 
+    def _render_feedback(self, message: str) -> None:
+        """提示借用标题右边的空白，不会盖住网页按钮或改变页面高度。"""
+        if not hasattr(self, "_render_status"):
+            self._render_status = QLabel(self._page_title)
+            self._render_status.setAttribute(Qt.WA_TransparentForMouseEvents)
+            self._render_timer = QTimer(self._render_status)
+            self._render_timer.setSingleShot(True)
+            self._render_timer.timeout.connect(self._render_status.hide)
+        title = self._page_title
+        status = self._render_status
+        status.setStyleSheet(f"background: transparent; color: {Colors.TEXT_SECONDARY}; {font_size_css(13)}")
+        status.setText(message)
+        status.adjustSize()
+        status.move(title.fontMetrics().horizontalAdvance(title.text()) + 16, (title.height() - status.height()) // 2)
+        status.show()
+        self._render_timer.start(2500)
+
     def _copy_render_detail(self) -> None:
-        from ....qt.info_bar import InfoBar, InfoBarPosition
         from PyQt5.QtWidgets import QApplication
 
         QApplication.clipboard().setText(str(self._render_values().get("render_detail") or ""))
-        InfoBar.success(
-            title="已复制",
-            content="渲染参数已复制到剪贴板",
-            position=InfoBarPosition.BOTTOM,
-            duration=2500,
-            parent=self.window() or self,
-        )
+        self._render_feedback("参数已复制")
 
     def _reset_render_defaults(self) -> None:
-        from ....qt.info_bar import InfoBar, InfoBarPosition
-
         for item in self._render_items:
             self.cfg.set(item, item.defaultValue, save=True)
         self._refresh_render_pending()
-        InfoBar.success(
-            title="已恢复默认",
-            content="重启后生效",
-            position=InfoBarPosition.BOTTOM,
-            duration=2500,
-            parent=self.window() or self,
-        )
+        self._render_feedback("已恢复默认，重启后生效")
 
     def _build_security_page(self):
         """安全中心页：状态概览 + 执行限制 + 审批规则 + 备份恢复（Servo 渲染）"""
@@ -6356,6 +6358,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         if prev == cur:
             return
         self._styled_tab = cur
+        if "_render_status" in self.__dict__:
+            self._render_status.hide()
         if "_page_title" in self.__dict__ and cur in self._nav_buttons:
             self._page_title.setText(self._nav_buttons[cur].text())
         for tab_id in (prev, cur):

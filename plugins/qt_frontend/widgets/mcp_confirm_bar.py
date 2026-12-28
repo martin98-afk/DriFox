@@ -74,6 +74,8 @@ class _ConfirmBridge(QObject):
                 registry.reveal_floating_card("capability-manager")
                 page = registry.get_floating_card_widget("capability-manager")
                 if page is not None:
+                    if isinstance(parent, TabManagerWindow):
+                        parent.dismiss_settings_overlay()
                     page.open_mcp_server(name)
                     if recovery:
                         page.start_mcp_recovery(name, recovery)
@@ -116,8 +118,8 @@ class _ConfirmBridge(QObject):
                 return
             bar = InfoBar(
                 icon=InfoBarIcon.WARNING,
-                title=f"允许启动 MCP 服务器 {name}？",
-                content=f"来源：{source or '外部配置'}\n启动参数：{json.dumps(argv, ensure_ascii=False)}",
+                title="允许启动 MCP 服务？",
+                content=f"{name} · 来源：{source or '外部配置'}\n启动参数：{json.dumps(argv, ensure_ascii=False)}",
                 orient=Qt.Vertical, isClosable=False, duration=-1,
                 position=InfoBarPosition.BOTTOM, parent=parent,
             )

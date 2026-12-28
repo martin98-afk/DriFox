@@ -5411,6 +5411,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             pass
         return widget
 
+    def dismiss_settings_overlay(self) -> None:
+        """从通知进入其他页面时，避免全屏设置继续盖住目标。"""
+        if self._settings_card_is_visible():
+            self._settings_fullwindow_host.request_settings_back()
+
     def _settings_card_is_visible(self) -> bool:
         widget = self._top_card_widget("settings")
         if widget is None:

@@ -232,6 +232,7 @@ def test_delete_rechecks_record_after_confirmation(qtbot, tmp_path, monkeypatch)
     row._delete_btn.click()
     ui.InfoBar.error.assert_called_once()
     assert db.get_records() == rows
+    qtbot.waitUntil(lambda: card._all_records == rows)
     assert not (tmp_path / "records.deleted.json").exists()
 
 
@@ -266,8 +267,8 @@ def test_search_entire_share_history_and_clear_scope(qtbot, tmp_path, monkeypatc
     assert "502" in confirm.call_args.args[2]
     assert db.get_records()[0]["title"] == "同步的新记录"
     ui.InfoBar.error.assert_called_once()
-    card._refresh_btn.click()
     qtbot.waitUntil(lambda: card._clear_btn.isEnabled())
+    assert card._all_records[0]["title"] == "同步的新记录"
     card._clear_btn.click()
     assert db.get_records() == [] and not card._clear_btn.isEnabled()
     ui.InfoBar.success.assert_called_once()

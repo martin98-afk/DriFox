@@ -5248,14 +5248,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if not args:
             InfoBar.info(
                 "团队命令",
-                "  /team --join=<agent>        加入团队（如 --join=build）\n"
-                "  /team --join                弹出选择\n"
-                "  /team --leave               离开团队\n"
-                "  /team --save=<name>         保存当前窗口的 agent 列表为模板\n"
-                "  /team --load=<name>         加载模板（不指定名称时列出可用模板）\n"
-                "  /team --delete=<name>       删除模板（不指定名称时列出可用模板）\n"
-                "  /team --create=<描述>       创建团队模板（AI 自动生成 yaml 文件）\n"
-                "（消息发送请直接在 UI 中操作）",
+                "选角色  /team --join\n"
+                "加入  /team --join=build\n"
+                "离开  /team --leave\n"
+                "模板列表  /team --load\n"
+                "加载  /team --load=名称\n"
+                "保存  /team --save=名称\n"
+                "删除  /team --delete=名称\n"
+                "生成  /team --create=描述",
                 parent=TabManagerWindow.get_instance() or self.window(),
                 duration=6000,
                 position=InfoBarPosition.BOTTOM,
@@ -6734,7 +6734,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             src = t.get("source", tm.SOURCE_SYSTEM)
             groups.setdefault(src, []).append(t)
 
-        lines = [f"已保存模板 ({len(templates)} 个):"]
+        lines = ["加载  /team --load=名称"]
         for src_key in [tm.SOURCE_USER, tm.SOURCE_PLUGIN, tm.SOURCE_SYSTEM]:
             group = groups.get(src_key)
             if not group:
@@ -6746,7 +6746,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 agents = ", ".join(t.get("agent_names", []))
                 lines.append(f"    \u2022 {t['name']} \u2014 {t['agent_count']} 个角色 [{agents}]")
                 lines.append(f"      {desc}")
-        lines.append("\n保存: /team --save=<name>  |  删除: /team --delete=<name>")
+        lines.append("\n保存  /team --save=名称\n删除  /team --delete=名称")
         InfoBar.info(
             f"团队模板 ({len(templates)})",
             "\n".join(lines),
@@ -29195,21 +29195,18 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if not files:
             return
 
-        success_count = 0
-        for file_path in files:
-            if self._do_import_project_archive(file_path):
-                success_count += 1
-
-        if success_count > 0:
-            # 刷新项目列表和历史面板
+        summaries = [] if len(files) > 1 else None
+        success_count = sum(self._do_import_project_archive(path, summaries=summaries) for path in files)
+        if success_count:
             self._refresh_project_selector()
             self._notify_history_data_changed()
-            if len(files) == 1:
-                return  # 单个项目已在导入完成时反馈会话数
-            InfoBar.success(
-                title="",
-                content=f"已导入 {success_count} / {len(files)} 个项目",
-                duration=3000,
+        if summaries is not None:
+            notify = InfoBar.success if success_count == len(files) else InfoBar.warning
+            notify(
+                title=f"已导入 {success_count} / {len(files)} 个项目",
+                content="\n".join(summaries),
+                orient=Qt.Vertical,
+                duration=6500,
                 parent=TabManagerWindow.get_instance() or self.window(),
             )
 
@@ -29289,18 +29286,20 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 except OSError as exc:
                     logger.warning(f"清理项目下载缓存失败: {exc}")
 
-    def _do_import_project_archive(self, zip_path: str) -> bool:
+    def _do_import_project_archive(self, zip_path: str, *, summaries: list[str] | None = None) -> bool:
         """执行项目压缩包导入，含项目文件的自动恢复"""
+        # 批量导入只更新一条摘要，保留失败文件名与每个恢复路径。
+        def feedback(show, message, duration=5000):
+            if summaries is not None:
+                summaries.append(f"{Path(zip_path).name} · {message}")
+                return
+            show(title="", content=message, duration=duration, parent=TabManagerWindow.get_instance() or self.window())
+
         try:
             result = self.history_manager.import_project_archive(zip_path)
             if result and result.get("session_count", 0) > 0:
                 project_name = (result.get("project_name") or "导入项目")[:40]
-                InfoBar.success(
-                    title="",
-                    content=f"项目「{project_name}」导入成功（{result['session_count']} 个会话）",
-                    duration=3000,
-                    parent=TabManagerWindow.get_instance() or self.window(),
-                )
+                summary = f"项目「{project_name}」导入成功（{result['session_count']} 个会话）"
 
                 # ── 项目文件恢复 ──
                 extract_dir = result.get("extract_dir")
@@ -29319,16 +29318,21 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                                 # 提取到的文件列表
                                 items = list(extract_path.iterdir())
                                 if items:
+                                    # 重复导入或本机已有同名文件时，整包另存，保留原目录及本地修改。
+                                    conflict = any(os.path.lexists(Path(restore_path) / item.name) for item in items)
+                                    if conflict:
+                                        base = Path(self._resolve_restore_path(project_name, None))
+                                        base.parent.mkdir(parents=True, exist_ok=True)
+                                        restore_path = tempfile.mkdtemp(prefix=f"{base.name}-导入-", dir=base.parent)
                                     logger.info(f"[MainWidget] 开始恢复 {len(items)} 个项目文件到 {restore_path}")
                                     for item in items:
                                         dst = Path(restore_path) / item.name
                                         if item.is_dir():
-                                            if dst.exists():
-                                                logger.warning(f"[MainWidget] 目标目录已存在将被覆盖: {dst}")
-                                                shutil.rmtree(str(dst))
-                                            shutil.copytree(str(item), str(dst))
+                                            shutil.copytree(item, dst)
                                         elif item.is_file():
-                                            shutil.copy2(str(item), str(dst))
+                                            with item.open("rb") as src, dst.open("xb") as target:
+                                                shutil.copyfileobj(src, target)
+                                            shutil.copystat(item, dst)
                                     # ── 更新项目的根目录 ──
                                     # 仅当恢复路径就是原始 git 仓库路径时才更新：
                                     # 这样下次导出时 git 检测仍能正常工作。
@@ -29344,40 +29348,25 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                                             "[MainWidget] 恢复路径为默认路径（非 git 仓库），跳过更新项目根目录"
                                         )
 
-                                    InfoBar.success(
-                                        title="",
-                                        content=f"项目文件已恢复到: {restore_path}",
-                                        duration=5000,
-                                        parent=TabManagerWindow.get_instance() or self.window(),
+                                    summary += (
+                                        f"\n已保留原文件，导入副本位于 {restore_path}"
+                                        if conflict
+                                        else f"\n项目文件已恢复到 {restore_path}"
                                     )
                                 else:
                                     logger.info(f"[MainWidget] extract_dir 为空，无文件可恢复: {extract_dir}")
                     except Exception as e:
                         logger.error(f"[MainWidget] 恢复项目文件失败: {e}", exc_info=True)
-                        InfoBar.warning(
-                            title="",
-                            content=f"文件已暂存到: {extract_dir}，可手动复制到项目目录",
-                            duration=5000,
-                            parent=TabManagerWindow.get_instance() or self.window(),
-                        )
+                        feedback(InfoBar.warning, f"{summary}\n文件恢复失败，暂存位置为 {extract_dir}")
+                        return True
 
+                feedback(InfoBar.success, summary, 5000 if extract_dir else 3000)
                 return True
-            else:
-                InfoBar.warning(
-                    title="",
-                    content="导入失败：压缩包中无有效会话数据",
-                    duration=3000,
-                    parent=TabManagerWindow.get_instance() or self.window(),
-                )
-                return False
+            feedback(InfoBar.warning, "导入失败，压缩包中没有有效的会话数据", 3000)
+            return False
         except Exception as e:
             logger.error(f"[MainWidget] 导入项目异常: {e}", exc_info=True)
-            InfoBar.error(
-                title="",
-                content=f"导入失败: {e}",
-                duration=3000,
-                parent=TabManagerWindow.get_instance() or self.window(),
-            )
+            feedback(InfoBar.error, f"导入失败，{e}")
             return False
 
     def _resolve_restore_path(self, project_name: str, original_root: Optional[str]) -> Optional[str]:

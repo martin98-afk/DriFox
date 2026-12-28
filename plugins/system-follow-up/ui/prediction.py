@@ -43,13 +43,8 @@ def _is_user_anchor(msg: dict) -> bool:
     return bool(text) and not text.startswith("📨 **来自")
 
 
-def turn_key(sid: str, model: str, turns: list[dict]) -> tuple:
-    """按预测输入本身构造缓存与在途去重 key：相同对话与回复无论预取还是完成触发都命中同一 key。"""
-    return (sid, model, len(turns), hash(tuple((m["role"], m["content"]) for m in turns)))
-
-
 def draft_conversation(messages: list, draft: str = "") -> list[dict]:
-    """流式草稿预计算用的 history：以最后一条真实用户消息为锚，在其完整历史末尾接 draft。
+    """流式草稿预计算用的 history：复用 conversation 规则，把草稿当作当前回复拼接在末尾。
 
     终态消息完整落盘后（conversation(messages)）只要回复正文一致，产出的 history 逐字相同，
     使预取结果能直接命中终态缓存而无需二次请求。
@@ -64,17 +59,8 @@ def draft_conversation(messages: list, draft: str = "") -> list[dict]:
             break
     if last_user < 0:
         return []
-    base = conversation(messages[: last_user + 1])
-    if not base or base[-1]["role"] != "user":
-        return []
-    remaining = _MAX_CHARS - sum(len(m["content"]) for m in base)
-    limit = min(3200, remaining)
-    if limit < 64:
-        return []
-    if len(text) > limit:
-        head = limit // 3
-        text = text[:head] + "\n…\n" + text[-(limit - head - 3) :]
-    return [*base, {"role": "assistant", "content": text}]
+    synthetic = {"role": "assistant", "content": text}
+    return conversation(list(messages[: last_user + 1]) + [synthetic])
 
 
 def conversation(messages: list) -> list[dict]:

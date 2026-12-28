@@ -231,3 +231,35 @@ def test_narrow_notice_leaves_composer_clickable(ui_app, qtbot):
             bar.close()
         tm.resize(size)
         tm._splitter.setSizes(widths)
+
+
+def test_import_protects_local_archives_and_existing_files(ui_app, qtbot, tmp_path, monkeypatch):
+    from PyQt5.QtWidgets import QFileDialog
+
+    from plugins.qt_frontend.qt.info_bar import InfoBar
+
+    chat, tm = ui_app["chat_window"], ui_app["tm"]
+    qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
+    extracted = tmp_path / "extracted"
+    original = tmp_path / "original"
+    for folder, text in ((original, "本地改动"), (extracted, "导入内容")):
+        (folder / "src").mkdir(parents=True)
+        (folder / "src" / "note").write_bytes(text.encode())
+    files = [tmp_path / f"user-{i}.drifox_project" for i in range(2)]
+    for path in files:
+        path.write_bytes(b"keep")
+    monkeypatch.setattr(QFileDialog, "getOpenFileNames", lambda *args: ([str(p) for p in files], ""))
+    monkeypatch.setattr(chat, "_default_workspaces_dir", lambda: tmp_path / "workspace")
+    monkeypatch.setattr(
+        chat.history_manager,
+        "import_project_archive",
+        lambda path: dict(project_name="demo", session_count=2, extract_dir=str(extracted), original_root=str(original)),
+    )
+    chat._on_import_project_from_file()
+    assert all(p.read_bytes() == b"keep" for p in files)
+    assert (original / "src" / "note").read_text() == "本地改动"
+    assert [p.read_text() for p in tmp_path.glob("workspace/*/src/note")] == ["导入内容"] * 2
+    bars = [b for b in tm.findChildren(InfoBar) if b.isVisible() and "2 / 2" in b.titleLabel.text()]
+    assert len(bars) == 1
+    assert all(path.name in bars[0].contentLabel.text() for path in files)
+    bars[0].close()
