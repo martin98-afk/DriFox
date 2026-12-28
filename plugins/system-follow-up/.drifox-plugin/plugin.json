@@ -3,7 +3,7 @@
   "name": "system-follow-up",
   "display_name": {"zh": "追问推荐"},
   "description": "回复完成后，在空输入框中预测下一句话。按 Tab 采纳并编辑，可单独指定生成模型。",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": {"name": "DriFoxx Team"},
   "homepage": "https://github.com/martin98-afk/DriFox",
   "license": "GPL-3.0-or-later",
@@ -16,6 +16,8 @@
     "provider.list",
     "model.enumerate",
     "session.read",
+    "session.history",
+    "stream.subscribe",
     "ui.events",
     "input.suggest"
   ],
@@ -32,10 +34,10 @@
       },
       {
         "key": "follow_up_catch_up",
-        "label": "打开历史会话时补全推荐",
+        "label": "打开未生成推荐的历史会话时补齐",
         "type": "bool",
         "default": true,
-        "description": "先恢复已有推荐。没有缓存时，在会话停留片刻会额外调用一次生成模型。关闭后只复用已有推荐。"
+        "description": "后台回复完成时会提前生成并缓存推荐，切回该会话立即展示。只有打开没有缓存且未在生成的旧会话时，才会在停留片刻后补调一次模型。"
       }
     ]
   }

@@ -1071,11 +1071,12 @@ class ShareHistoryCard(QWidget):
                     parent=parent,
                 )
         else:
+            self._load_records()
             parent = self.window()
             if parent:
                 InfoBar.error(
                     title="",
-                    content="未删除记录，列表可能已变更。请刷新后重试。",
+                    content="未删除记录。正在刷新列表，请核对后重试。",
                     duration=2000,
                     parent=parent,
                 )
@@ -1153,10 +1154,11 @@ class ShareHistoryCard(QWidget):
                         parent=parent,
                     )
             else:
+                self._load_records()
                 if parent:
                     InfoBar.error(
                         title="",
-                        content="未清空记录，列表可能已变更。请刷新后重试。",
+                        content="未清空记录。正在刷新列表，请核对后重试。",
                         duration=2000,
                         parent=parent,
                     )

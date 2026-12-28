@@ -653,7 +653,8 @@ def test_recovery_with_loopback_mcp_sdk(patch_pm, monkeypatch):
         api = {"get": registry.get, "version": registry.version, "list": registry.list}
         monkeypatch.setattr(search, "_tool_api", lambda kind: api)
         manage = module._mcp_manage_impl
-        assert "demo" in manage(ctx, action="list").content
+        listed = manage(ctx, action="list").content
+        assert "demo" in listed and "连接后列出工具" in listed and "0 个工具" not in listed
         assert mgr.get_discovery_status()[0]["name"] == "demo"
         offline = search._search_impl(ctx, mode="list")
         assert offline.success and "demo" in offline.content and "enable" in offline.content

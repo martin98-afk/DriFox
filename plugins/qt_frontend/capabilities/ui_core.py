@@ -712,30 +712,55 @@ def _input_read(host: Any):
 
 
 def _input_suggest(host: Any, ctx: Any):
-    """为一次异步预测保留空输入框。返回只能展示建议的回调，失效后不可重用。"""
+    """为一次异步预测保留空输入框。返回只能展示建议的回调，失效后不可重用。
+
+    永远只操作 window_id 对应窗口自己的 input_area；会话切走或窗口销毁即失效，
+    避免跨窗口 / 跨会话串台。
+    """
     from drifox_zero.capabilities.injection import BoundResource
     from PyQt5 import sip
 
     def begin(*, window_id: str, session_id: str, on_close=None, allow_draft=False):
-        area = getattr(host, "input_area", None)
+        window_id = str(window_id or "")
+        session_id = str(session_id or "")
+        target_host = host
+        if not window_id:
+            return None
+        if str(getattr(host, "_window_id", "") or "") != window_id:
+            target_host = _resolve_window_by_id(window_id)
+            if target_host is None:
+                tm = _resolve_tab_window()
+                for w in ((getattr(tm, "_windows", None) or []) if tm is not None else ()):
+                    if getattr(w, "_window_id", None) == window_id:
+                        target_host = w
+                        break
+        if target_host is None or getattr(target_host, "_is_destroyed", False):
+            return None
+        area = getattr(target_host, "input_area", None)
 
         def eligible():
-            return (
-                area is not None
-                and not sip.isdeleted(area)
-                and not getattr(host, "_is_destroyed", False)
-                and area is getattr(host, "input_area", None)
-                and window_id == getattr(host, "_window_id", None)
-                and session_id == getattr(host, "_current_session_id", None)
-                and not getattr(host, "_attachments", None)
-            )
+            try:
+                return (
+                    area is not None
+                    and not sip.isdeleted(area)
+                    and not getattr(target_host, "_is_destroyed", False)
+                    and area is getattr(target_host, "input_area", None)
+                    and window_id == getattr(target_host, "_window_id", None)
+                    and session_id == getattr(target_host, "_current_session_id", None)
+                    and not getattr(target_host, "_attachments", None)
+                )
+            except RuntimeError:
+                return False
 
         # 默认只在空输入框发起。恢复已有推荐时可以先缓存，清空草稿后再展示。
-        if not window_id or not session_id or not eligible():
+        if not session_id or not eligible():
             return None
-        if not area.can_suggest() and not (allow_draft and area.can_suggest(allow_draft=True)):
+        try:
+            if not area.can_suggest() and not (allow_draft and area.can_suggest(allow_draft=True)):
+                return None
+        except RuntimeError:
             return None
-        backend = getattr(host, "backend", None)
+        backend = getattr(target_host, "backend", None)
         if backend is not None:
             snapshot = backend.session_snapshot(session_id)
             if any(snapshot.get(k) for k in ("running", "queued", "pending")):
@@ -747,16 +772,22 @@ def _input_suggest(host: Any, ctx: Any):
             if not sip.isdeleted(area) and area._suggestion_close is close:
                 area._suggestion_close = None
                 area.set_suggestion_text("")
-                area.destroyed.disconnect(close)
+                try:
+                    area.destroyed.disconnect(close)
+                except (TypeError, RuntimeError, ValueError):
+                    pass
 
             if on_close is not None:
-                on_close(rejected)
+                try:
+                    on_close(rejected)
+                except Exception as exc:
+                    logger.debug(f"[Capability] input.suggest on_close 处理异常: {exc}")
 
         dispose = BoundResource(ctx, "input.suggest", release).close
 
         def close(*_, dismissed=False):
             nonlocal rejected
-            rejected = dismissed
+            rejected = bool(dismissed)
             dispose()
 
         area._suggestion_close = close

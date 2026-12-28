@@ -20,6 +20,63 @@ _MAX_TURNS = 8
 _MAX_CHARS = 12000
 
 
+def _plain_text(content) -> str:
+    if isinstance(content, list):
+        content = "\n".join(
+            str(block.get("text") or "")
+            for block in content
+            if isinstance(block, dict) and block.get("type") == "text"
+        )
+    return _PRIVATE.sub(" ", content).strip() if isinstance(content, str) else ""
+
+
+def _is_user_anchor(msg: dict) -> bool:
+    if not isinstance(msg, dict) or msg.get("role") != "user":
+        return False
+    if msg.get("_hook_injected") or msg.get("_hook_event"):
+        return False
+    if msg.get("_subagent_mail") or msg.get("_compaction_summary") or msg.get("_turn_steering"):
+        return False
+    if msg.get("_interject_pending") or msg.get("_partial") or msg.get("error"):
+        return False
+    text = _plain_text(msg.get("content"))
+    return bool(text) and not text.startswith("📨 **来自")
+
+
+def turn_key(sid: str, model: str, turns: list[dict]) -> tuple:
+    """按预测输入本身构造缓存与在途去重 key：相同对话与回复无论预取还是完成触发都命中同一 key。"""
+    return (sid, model, len(turns), hash(tuple((m["role"], m["content"]) for m in turns)))
+
+
+def draft_conversation(messages: list, draft: str = "") -> list[dict]:
+    """流式草稿预计算用的 history：以最后一条真实用户消息为锚，在其完整历史末尾接 draft。
+
+    终态消息完整落盘后（conversation(messages)）只要回复正文一致，产出的 history 逐字相同，
+    使预取结果能直接命中终态缓存而无需二次请求。
+    """
+    text = _plain_text(draft) if isinstance(draft, str) else ""
+    if not text or not isinstance(messages, list):
+        return conversation(messages if isinstance(messages, list) else [])
+    last_user = -1
+    for i in range(len(messages) - 1, -1, -1):
+        if _is_user_anchor(messages[i]):
+            last_user = i
+            break
+    if last_user < 0:
+        return []
+    base = conversation(messages[: last_user + 1])
+    if not base or base[-1]["role"] != "user":
+        return []
+    remaining = _MAX_CHARS - sum(len(m["content"]) for m in base)
+    limit = min(3200, remaining)
+    if limit < 64:
+        return []
+    if len(text) > limit:
+        head = limit // 3
+        text = text[:head] + "\n…\n" + text[-(limit - head - 3) :]
+    return [*base, {"role": "assistant", "content": text}]
+
+
 def conversation(messages: list) -> list[dict]:
     """按轮从新到旧选取可见文本，保留角色、用户风格和长回复的首尾。"""
     rows = []

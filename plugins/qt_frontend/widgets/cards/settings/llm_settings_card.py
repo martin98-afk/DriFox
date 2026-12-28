@@ -5258,7 +5258,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             content=msg,
             position=InfoBarPosition.BOTTOM,
             duration=3000,
-            parent=self.parent() or self,
+            parent=self.window() or self,
         ).show()
 
     def _apply_appearance_to_page(self, tab_id: str):
