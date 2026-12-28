@@ -87,6 +87,15 @@ class _ClosureChanged(ValueError):
     """回调捕获的局部变量已经改变。"""
 
 
+class _StructureRejected(ValueError):
+    """模块结构与运行中版本不兼容，携带机读原因和行号，不暴露源码正文。"""
+
+    def __init__(self, message, detail="", line=None):
+        super().__init__(message)
+        self.detail = detail
+        self.line = line
+
+
 class ReloadTransaction(ExitStack):
     """默认逆序回滚。整批通过后才允许释放上一版资源。"""
 
@@ -157,6 +166,8 @@ class _Prepared:
     syntax: tuple | None = None
     # 代码可编译，但与运行中的模块结构不兼容。尚未导入的模块仍可正常惰性加载。
     rejection: str = ""
+    rejection_detail: str = ""
+    rejection_line: int | None = None
     entry_code: types.CodeType | None = None
     extension: bool = False
 
@@ -320,10 +331,18 @@ def _same(before, after):
 
 
 def _import_map(nodes):
-    # 保留 import、星号导入、future 语句及所有初始化逻辑。普通 from 导入按名字比较，
-    # 允许格式化工具把同一来源合并到一行或改为多行。
-    bindings, other = {}, []
+    # 普通 import 与 from 导入按绑定名比较，允许格式化工具合并或拆行。
+    # 星号导入、future 语句及所有初始化逻辑仍逐条保留在 other 中。
+    bindings, other, lines = {}, [], {}
     for node in nodes:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                # import a.b 绑定顶层包 a；带 as 时绑定完整模块路径。
+                target = alias.name if alias.asname else alias.name.split(".", 1)[0]
+                name = alias.asname or target
+                bindings.setdefault(name, []).append((-1, target, ""))
+                lines.setdefault(name, getattr(node, "lineno", None))
+            continue
         if (
             not isinstance(node, ast.ImportFrom)
             or node.module == "__future__"
@@ -334,29 +353,160 @@ def _import_map(nodes):
         for alias in node.names:
             name = alias.asname or alias.name
             bindings.setdefault(name, []).append((node.level, node.module or "", alias.name))
-    return bindings, other
+            lines.setdefault(name, getattr(node, "lineno", None))
+    return bindings, other, lines
+
+
+def _other_change(before, after):
+    """定位第一条变化的顶层初始化语句，区分导入与普通初始化。"""
+    for index in range(max(len(before), len(after))):
+        old = before[index] if index < len(before) else None
+        new = after[index] if index < len(after) else None
+        if old is not None and new is not None and ast.compare(old, new):
+            continue
+        node = new if new is not None else old
+        detail = "import_changed" if isinstance(node, (ast.Import, ast.ImportFrom)) else "initialization_changed"
+        return detail, getattr(node, "lineno", None)
+    return "initialization_changed", None
+
+
+def _argument_names(args):
+    names = {arg.arg for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs)}
+    if args.vararg is not None:
+        names.add(args.vararg.arg)
+    if args.kwarg is not None:
+        names.add(args.kwarg.arg)
+    return names
+
+
+def _scope_bindings(body, names=()):
+    """收集当前作用域绑定的名字，不进入嵌套函数 / 类 / 推导式作用域。"""
+    bound = set(names)
+    declared_global = set()
+    stack = list(body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.Global):
+            declared_global.update(node.names)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound.add(node.name)
+        elif isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            continue
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                bound.add(alias.asname or alias.name.split(".", 1)[0])
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name != "*":
+                    bound.add(alias.asname or alias.name)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            bound.add(node.id)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            bound.add(node.name)
+        stack.extend(ast.iter_child_nodes(node))
+    return bound - declared_global
+
+
+class _ModuleNameUse(ast.NodeVisitor):
+    """移除模块级导入时，检查剩余代码是否仍从模块作用域读取该名字。"""
+
+    def __init__(self, name):
+        self.name = name
+        self.found = False
+        self.scopes = []
+
+    def _shadowed(self):
+        return any(self.name in names for _, names in self.scopes)
+
+    def visit_Name(self, node):
+        if (
+            not self.found
+            and isinstance(node.ctx, ast.Load)
+            and node.id == self.name
+            and not self._shadowed()
+        ):
+            self.found = True
+
+    def _visit_outer_parts(self, parts):
+        for part in parts:
+            if part is not None:
+                self.visit(part)
+
+    def _visit_function(self, node):
+        defaults = (*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None))
+        annotations = [arg.annotation for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)]
+        if node.args.vararg is not None:
+            annotations.append(node.args.vararg.annotation)
+        if node.args.kwarg is not None:
+            annotations.append(node.args.kwarg.annotation)
+        annotations.append(node.returns)
+        self._visit_outer_parts((*node.decorator_list, *defaults, *annotations))
+        outer = self.scopes
+        # 类作用域不会成为方法的闭包；方法体内的名字只向上找函数作用域或模块。
+        self.scopes = [entry for entry in outer if entry[0] == "function"]
+        self.scopes.append(("function", _scope_bindings(node.body, _argument_names(node.args))))
+        for stmt in node.body:
+            self.visit(stmt)
+        self.scopes = outer
+
+    def visit_FunctionDef(self, node):
+        self._visit_function(node)
+
+    def visit_AsyncFunctionDef(self, node):
+        self._visit_function(node)
+
+    def visit_ClassDef(self, node):
+        self._visit_outer_parts((*node.decorator_list, *node.bases, *(kw.value for kw in node.keywords)))
+        self.scopes.append(("class", _scope_bindings(node.body)))
+        for stmt in node.body:
+            self.visit(stmt)
+        self.scopes.pop()
+
+    def visit_Lambda(self, node):
+        outer = self.scopes
+        self.scopes = [entry for entry in outer if entry[0] == "function"]
+        self.scopes.append(("function", _argument_names(node.args)))
+        self.visit(node.body)
+        self.scopes = outer
+
+
+def _references_module_name(name, statements):
+    finder = _ModuleNameUse(name)
+    for stmt in statements:
+        finder.visit(stmt)
+        if finder.found:
+            return True
+    return False
 
 
 def _import_changes(module_name, package, old_other, new_other, definitions):
-    old, before = _import_map(old_other)
-    new, after = _import_map(new_other)
+    old, before, old_lines = _import_map(old_other)
+    new, after, new_lines = _import_map(new_other)
     if not _same(before, after):
-        raise ValueError(f"{module_name} 的导入或初始化语句改变，需要重新加载插件")
+        detail, line = _other_change(before, after)
+        raise _StructureRejected(f"{module_name} 的导入或初始化语句改变，需要重新加载插件", detail, line)
     for name in sorted(old.keys() | new.keys()):
         if old.get(name) == new.get(name):
             continue
         candidates = old.get(name) or new[name]
         if name in definitions or name in old and name in new or len(candidates) != 1 or name.startswith("__"):
-            raise ValueError(f"不能在线覆盖已有的名称 {name}")
+            raise _StructureRejected(f"不能在线覆盖已有的名称 {name}", "name_conflict")
         level, source, member = candidates[0]
-        if level:
+        if level > 0:
             source = resolve_name("." * level + source, package)
         owner = ".".join(module_name.split(".")[:2])
         if (source == "plugins" or source.startswith("plugins.")) and not (
             source == owner or source.startswith(owner + ".")
         ):
-            raise ValueError("插件间必须通过已声明的服务协作")
-        node = ast.ImportFrom(module=source, names=[ast.alias(name=member, asname=name)], level=0)
+            raise _StructureRejected("插件间必须通过已声明的服务协作", "cross_plugin_import")
+        if level < 0:
+            # 普通 import 只接受已加载模块的引用，不在此执行新的导入。
+            node = ast.Import(names=[ast.alias(name=source, asname=None if name == source else name)])
+        else:
+            node = ast.ImportFrom(module=source, names=[ast.alias(name=member, asname=name)], level=0)
+        line = new_lines.get(name) if name in new else old_lines.get(name)
+        if line is not None:
+            node.lineno = line
         yield _Edit((), name, node if name in old else None, node if name in new else None)
 
 
@@ -383,8 +533,8 @@ def _install(item, value, undo):
 def _withdraw(item, undo):
     owner, name = item.owner, item.name
     added = _introduced.get(owner, {})
-    if isinstance(item.before, ast.ImportFrom) and name not in added:
-        # 原始 from 引用不拥有源对象。只有它仍精确指向已加载模块的原属性时才能撤销。
+    if isinstance(item.before, (ast.ImportFrom, ast.Import)) and name not in added:
+        # 原始导入引用不拥有源对象。只有它仍精确指向已加载模块的原属性时才能撤销。
         expected = _import_value(item.before)
         if name not in vars(owner) or vars(owner)[name] is not expected:
             raise ValueError(f"不能在线删除已重绑定的导入 {name}")
@@ -408,12 +558,86 @@ def _withdraw(item, undo):
 
 
 def _import_value(node):
+    # 不执行任何导入、模块级 __getattr__ 或延迟初始化代码。
+    if isinstance(node, ast.Import):
+        target = node.names[0].name
+        source = sys.modules.get(target)
+        if type(source) is not types.ModuleType:
+            raise ValueError(f"{target} 未就绪")
+        return source
     source = sys.modules.get(node.module)
     member = node.names[0].name
-    # 不执行任何导入、模块级 __getattr__ 或延迟初始化代码。
     if type(source) is not types.ModuleType or member not in vars(source):
         raise ValueError(f"{node.module}.{member} 未就绪")
     return vars(source)[member]
+
+
+def _ensure_local_import(node, directory, snapshots, undo, visiting):
+    """只从受管快照构造首次引用的同插件模块，不运行模块代码或导入钩子。"""
+    prefix = f"plugins.{directory.name}."
+    if isinstance(node, ast.Import):
+        target = node.names[0].name
+    else:
+        target = node.module
+        parent = sys.modules.get(target)
+        if type(parent) is types.ModuleType and "__path__" in vars(parent):
+            member = node.names[0].name
+            if member in vars(parent):
+                return
+            target += "." + member  # from . import helper
+    if not target.startswith(prefix) or target in sys.modules:
+        return
+    parts = target.removeprefix(prefix).split(".")
+    if not all(p.isidentifier() and not p.startswith("__") for p in parts):
+        raise ValueError("无效的插件模块名")
+    path = directory.joinpath(*parts).with_suffix(".py")
+    snapshot = snapshots.get(path) or _sources.get(path)
+    if snapshot is None or path.is_symlink() or path.resolve() != path:
+        raise ValueError(f"{target} 没有受管源码快照")
+    allowed = (*bundled()[directory.name].get("reload_paths", {}), "services")
+    if not any(path.is_relative_to(directory / base) for base in allowed):
+        raise ValueError(f"{target} 不在受管范围内")
+    package, _, short = target.rpartition(".")
+    parent = sys.modules.get(package)
+    if (type(parent) is not types.ModuleType or short in vars(parent)
+            or str(path.parent) not in vars(parent).get("__path__", ())):
+        raise ValueError(f"{package} 未就绪或模块名称已占用")
+    if target in visiting or len(visiting) >= 32:
+        raise ValueError("辅助模块存在循环或依赖过深")
+    # 复用已有的静态差分、跨插件检查及函数/常量构造。绝不 exec 模块体。
+    source = zlib.decompress(snapshot)
+    tree = ast.parse(source, str(path))
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ImportFrom) and stmt.module == "__future__":
+            if any(a.name != "annotations" for a in stmt.names):
+                raise ValueError("不支持该编译指令")
+    baseline = b"from __future__ import annotations\n" if any(
+        isinstance(n, ast.ImportFrom) and n.module == "__future__" for n in tree.body
+    ) else b""
+    plan = _analyze(path, target, None, source, baseline)
+    if plan.rejection:
+        raise ValueError(plan.rejection)
+    module = types.ModuleType(target)
+    module.__file__ = str(path)
+    module.__package__ = package
+    module.__spec__ = spec_from_file_location(target, path)
+    module.__loader__ = module.__spec__.loader
+    for edit in plan.edits:
+        stmt = edit.after
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            _ensure_local_import(stmt, directory, snapshots, undo, visiting | {target})
+        elif isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+            if isinstance(stmt.value, ast.Call):
+                raise ValueError("辅助模块不允许初始化调用")
+        elif not isinstance(stmt, _functions) and edit.name != "__doc__":
+            raise ValueError("辅助模块只接受声明")
+        _replace(edit.bind(module), plan.codes, undo)
+    if target in sys.modules or short in vars(parent):
+        raise ValueError("辅助模块已被并发加载")
+    sys.modules[target] = module
+    undo.callback(sys.modules.pop, target, None)
+    _set(undo, parent, short, module)
+    undo.metrics["modules_loaded"] += 1
 
 
 def _doc(nodes):
@@ -463,18 +687,22 @@ def _diff(module_name, package, before, after, parents=(), *, lines=None):
     new, new_other = _index(after)
     if not _same(old_other, new_other):
         if parents:
-            raise ValueError(f"{parents[-1]} 的初始化语句改变，需要重新加载插件")
+            detail, line = _other_change(old_other, new_other)
+            raise _StructureRejected(f"{parents[-1]} 的初始化语句改变，需要重新加载插件", detail, line)
         definitions = {key[0] for key in old.keys() | new.keys()}
         for change in _import_changes(module_name, package, old_other, new_other, definitions):
-            if change.after is None and any(
-                isinstance(node, ast.Name) and node.id == change.name for stmt in after for node in ast.walk(stmt)
-            ):
-                raise ValueError(f"移除的导入仍在使用 {change.name}")
+            if change.after is None and _references_module_name(change.name, after):
+                raise _StructureRejected(
+                    f"移除的导入仍在使用 {change.name}", "import_in_use", getattr(change.before, "lineno", None)
+                )
             yield change
     for key in old.keys() - new.keys():
         name, kind = key
         if (kind == "class" and parents) or any(k[0] == name for k in new):
-            raise ValueError(f"删除或更换原始定义需要重新加载插件 {name}")
+            node = old[key]
+            raise _StructureRejected(
+                f"删除或更换原始定义需要重新加载插件 {name}", "definition_changed", getattr(node, "lineno", None)
+            )
         yield _Edit(parents, name, old[key], None)
     for key, node in new.items():
         name, kind = key
@@ -496,7 +724,9 @@ def _diff(module_name, package, before, after, parents=(), *, lines=None):
                 or not _same(prev.keywords, node.keywords)
                 or not _same(prev.type_params, node.type_params)
             ):
-                raise ValueError(f"类的定义或继承关系变化，需重新创建 {name}")
+                raise _StructureRejected(
+                    f"类的定义或继承关系变化，需重新创建 {name}", "definition_changed", node.lineno
+                )
             yield from _diff(module_name, package, prev.body, node.body, (*parents, name), lines=lines)
         else:
             yield _Edit(parents, name, prev, node)
@@ -638,7 +868,7 @@ def _structural_edits(module, plan, options):
         return plan.edits
     namespace = vars(module).copy()
     for edit in plan.edits:
-        if isinstance(edit.after, ast.ImportFrom):
+        if isinstance(edit.after, (ast.ImportFrom, ast.Import)):
             try:
                 namespace[edit.name] = _import_value(edit.after)
             except ValueError:
@@ -756,7 +986,7 @@ def _replace(item: Change, codes, undo, *, previous_globals=None):
     if after is None:
         _withdraw(item, undo)
         return
-    if isinstance(after, ast.ImportFrom):
+    if isinstance(after, (ast.ImportFrom, ast.Import)):
         _install(item, _import_value(after), undo)
         return
     if isinstance(after, (ast.Assign, ast.AnnAssign)):
@@ -950,7 +1180,17 @@ def _analyze(path, module_name, previous, source, old, *, tree_cache=None):
         edits = tuple(_diff(module_name, package, before.body, tree.body, lines=lines))
     except ValueError as exc:
         # 仅缓存纯语法比较的结论，不缓存运行时归属检查。避免失败后主线程再次解析整份大模块。
-        return _Prepared(previous, source, zlib.compress(source, 1), (), {}, time.monotonic() + 10, rejection=str(exc))
+        return _Prepared(
+            previous,
+            source,
+            zlib.compress(source, 1),
+            (),
+            {},
+            time.monotonic() + 10,
+            rejection=str(exc),
+            rejection_detail=getattr(exc, "detail", ""),
+            rejection_line=getattr(exc, "line", None),
+        )
     # 只保留要替换的方法。嵌套函数已在父代码的 co_consts 中，避免把整份模块带回主线程。
     wanted = set()
     for edit in edits:
@@ -1132,6 +1372,10 @@ def _plan(name, directory, paths, record, checked):
             record["prepared"] += 1
         if plan.rejection:
             record.update(file=str(path.relative_to(directory)), reason="incompatible_structure")
+            if plan.rejection_detail:
+                record["reason_detail"] = plan.rejection_detail
+            if plan.rejection_line is not None:
+                record["line"] = plan.rejection_line
             raise ValueError(plan.rejection)
         snapshots[path] = plan.snapshot
         for edit in _structural_edits(module, plan, bundled()[name]["system_services"]):
@@ -1289,6 +1533,8 @@ def _apply_batch(name, directory, batch, reload, record, epoch, manual, checked)
             namespaces = protect_globals(changes, undo)
         for item, codes in changes:
             try:
+                if isinstance(item.after, (ast.ImportFrom, ast.Import)):
+                    _ensure_local_import(item.after, directory, snapshots, undo, set())
                 _replace(item, codes, undo, previous_globals=namespaces.get(item.module))
                 if isinstance(item.after, _functions) and item.before is not None:
                     undo.metrics["methods_replaced"] += 1
@@ -1301,7 +1547,7 @@ def _apply_batch(name, directory, batch, reload, record, epoch, manual, checked)
                     reason = "dataclass_field_changed"
                 elif isinstance(exc, _ClosureChanged):
                     reason = "closure_changed"
-                elif isinstance(node, ast.ImportFrom):
+                elif isinstance(node, (ast.ImportFrom, ast.Import)):
                     reason = "import_unavailable"
                 elif isinstance(getattr(node, "value", None), ast.Call):
                     reason = "unsupported_initializer"
@@ -1362,7 +1608,7 @@ def _apply_batch(name, directory, batch, reload, record, epoch, manual, checked)
             linecache.cache.pop(str(path), None)
         _sources.update(snapshots)
         undo.commit()
-        for key in ("methods_replaced", "fields_migrated", "instances_checked", "instances_rebuilt", "signals_connected"):
+        for key in ("modules_loaded", "methods_replaced", "fields_migrated", "instances_checked", "instances_rebuilt", "signals_connected"):
             record[key] = undo.metrics[key]
         record["validation"] = "passed" if record["instances_checked"] or record["instances_rebuilt"] else "not_applicable"
         logger.info("插件 %s 已更新 %d 份源码，替换 %d 项定义", name, len(snapshots), len(changes))

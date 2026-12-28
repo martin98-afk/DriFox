@@ -211,18 +211,6 @@ html, body { overflow: hidden; }
 #root .tree-body .more button { color: inherit; }
 .tree-body .label, .tree-body .empty { color: var(--text-secondary); font-size: .84em; padding-left: 6px; font-weight: 500; }
 .tree-body .empty-message { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); }
-#root .tree-body .new-in-project {
-    flex: 1;
-    min-width: 0;
-    padding: 0 6px;
-    gap: 5px;
-    color: var(--accent);
-    cursor: pointer;
-    border-radius: 6px;
-}
-#root .tree-body .new-in-project:hover, #root .tree-body .new-in-project:focus-visible {
-    background: var(--hover);
-}
 .tree-body .label:hover, .tree-body .empty:hover { background: transparent; }
 .tree-body .label:not(:first-child) { padding-top: 0; }
 /* 分组标题（置顶 / 最近 / 项目）可折叠：整行标题是按钮，CSS 箭头指示展开态 */
@@ -249,7 +237,7 @@ html, body { overflow: hidden; }
 #root .tree-body .label .section-toggle[aria-expanded="true"] .section-caret {
     transform: rotate(45deg);
 }
-/* 项目操作常显，其他分组动作在悬停或聚焦时显示。 */
+/* 分组操作仅在悬停或聚焦时显示。 */
 #root .tree-body .label .label-actions {
     flex: none;
     display: none;
@@ -265,7 +253,6 @@ html, body { overflow: hidden; }
     width: 20px;
     height: 20px;
 }
-#root .tree-body .label .project-actions,
 #root .tree-body .label:hover .label-actions,
 #root .tree-body .label.pointer-hover .label-actions,
 #root .tree-body .label:focus-within .label-actions {
@@ -293,6 +280,7 @@ html, body { overflow: hidden; }
     border-bottom: 0;
     border-radius: 2px 2px 0 0;
 }
+.empty-project .folder-glyph { opacity: .58; }
 .folder-glyph.open { transform: skewY(-5deg); }
 .folder-glyph.open::after {
     content: "";
@@ -302,6 +290,7 @@ html, body { overflow: hidden; }
     top: 2px;
     border-top: 1px solid var(--text-secondary);
 }
+.empty-project .folder-glyph.open::after { content: none; }
 #root .tree-body .project > .tool {
     /* hover 前不占位（opacity 隐藏仍占宽度，会挤压项目名）；
        项目名优先使用整行，移入后才显示项目工具。 */

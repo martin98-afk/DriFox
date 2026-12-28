@@ -950,14 +950,11 @@ function treeRows() {
 
 function pushProjectRows(result, project, rows, counts) {
     const folded = prefs.folded.includes(project);
-    result.push({id:project, kind:'project', folded, title:nameOf(project), pinned:prefs.pinned.includes(project),
+    // 置顶或移入分区的会话不在 rows 中，但仍有项目计数桶。
+    result.push({id:project, kind:'project', folded, empty:!counts, title:nameOf(project), pinned:prefs.pinned.includes(project),
         runCount: counts ? counts.running : 0, waitCount: counts ? counts.waiting : 0,
         errCount: counts ? counts.error : 0});
-    if (folded && !folds.has(projectKey(project))) return;
-    if (!rows.length) {
-        result.push({id:'empty:'+project, kind:'empty', project, title:'在此项目中新建会话'});
-        return;
-    }
+    if (!rows.length || (folded && !folds.has(projectKey(project)))) return;
     const limit = Math.max(4, expanded.get(project) || 4);
     const full = limit >= rows.length;
     const visible = rows.slice(0, limit);
@@ -1521,7 +1518,6 @@ function renderRow(node, item) {
                 node.append(reset);
             }
             const actions = el('div', 'label-actions');
-            if (prefs.layout !== 'merged') actions.classList.add('project-actions');
             actions.append(control('筛选与整理项目','sliders', e => settingsMenu(e.currentTarget)),
                 prefs.layout === 'merged'
                     ? control('新建会话','plus',() => act('new_session'))
@@ -1541,11 +1537,7 @@ function renderRow(node, item) {
             el('span','grow','新对话'), el('span','draft-note','草稿'));
         node.title = pin ? '发送首条消息后自动置顶，点击图钉可取消' : '发送首条消息后加入分区';
     } else if (item.kind === 'empty') {
-        if (item.project) {
-            node.append(control(item.title, 'plus', () => act('new_session', {project:item.project}), 'new-in-project'));
-        } else {
-            node.append(el('span','empty-message',item.title));
-        }
+        node.append(el('span','empty-message',item.title));
     } else if (item.kind === 'more') {
         const label = item.full ? '收起显示' : '展开更多 · 还剩 ' + item.remaining + ' 条';
         node.append(control(label, null, () => {
@@ -1561,7 +1553,11 @@ function renderRow(node, item) {
             toggleProjectFold(p);
         },'project-name');
         b.prepend(projectGlyph(item.folded));
-        const countsTitle = stateCountsTitle(item);
+        if (item.empty) {
+            b.classList.add('empty-project');
+            b.setAttribute('aria-description', '暂无会话');
+        }
+        const countsTitle = item.empty ? '暂无会话' : stateCountsTitle(item);
         b.title = countsTitle ? p + ' · ' + countsTitle : p;
         // 项目标题与会话标题同款：右侧渐隐 + hover 来回滑动（不截断加省略号）
         const caption = b.querySelector('.caption');
@@ -2433,12 +2429,12 @@ function projectMenu(anchor,p) {
         ...reads,
         ...(reads.length ? [] : ['-']),
         {label:state.finder?'在 Finder 中显示':'打开项目目录',icon:'folder',action:() => projectAction('open_folder',p)},'-',
-        {label:'归档聊天',icon:'archive',action:() => projectAction('archive_chats',p)},
         {label:'更多操作',icon:'more-horizontal',children:[
             {label:'复制项目路径',icon:'copy',action:() => copyProjectPath(p)},
-            {label:'导出项目包',icon:'external',action:() => projectAction('export_archive',p)},
+            {label:'导出项目包',icon:'external',action:() => projectAction('export_archive',p)},'-',
+            {label:'归档聊天',icon:'archive',action:() => projectAction('archive_chats',p)},
+            {label:'移除项目',icon:'close',danger:true,action:() => projectAction('delete_project',p)},
         ]},
-        {label:'移除项目',icon:'close',danger:true,action:() => projectAction('delete_project',p)},
     ]);
 }
 

@@ -2600,9 +2600,14 @@ class MessageCard(SimpleCardWidget):
         self._attachment_text = "".join(text for text, _ in self._attachment_segments)
         self._user_bubble.setHidden(not self._attachment_text)
         # 非视觉模型也可预览本地图片，不能因此改变模型收到的图片块。
-        previews = image_paths or [p for p in paths if os.path.splitext(p)[1].lower() in constants.IMAGE_EXTENSIONS]
+        from .attachment_media import is_video
+
+        previews = [p for p in image_paths or [] if not is_video(p)] or [
+            p for p in paths if os.path.splitext(p)[1].lower() in constants.IMAGE_EXTENSIONS
+        ]
         self._pending_previews = list(previews)
-        self.set_image_attachments(previews, fallback_content=content)
+        if previews:
+            self.set_image_attachments(previews, fallback_content=content)
         if self._image_strip is None:
             self._pending_previews.clear()
         for path in paths:

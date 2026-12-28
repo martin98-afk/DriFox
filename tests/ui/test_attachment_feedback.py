@@ -53,11 +53,12 @@ def test_bulk_paste_while_previews_pending(ui_app, qtbot, tmp_path, monkeypatch)
         assert edit.toPlainText() == "查看 " and window._attachments == []
         edit.redo()
         assert window._attachments == paths
-        assert window._build_user_text_with_attachments(edit.toPlainText()) == "查看 " + " ".join(paths)
+        assert edit.toPlainText() == "查看 "
+        assert window._prepare_attachments(edit.toPlainText().strip(), paths, True) == ("查看", paths)
         window._next_attachment_page()
         qtbot.wait(80)
         chips = window._attach_container.findChildren(AttachmentChip)
-        assert [chip.filepath for chip in chips] == paths[12:]
+        assert [chip.filepath for chip in chips] == paths[window._MAX_VISIBLE_CHIPS:2 * window._MAX_VISIBLE_CHIPS]
         assert all(chip._preview.pixmap() is None for chip in chips)
         before = geometry()
         release.set()

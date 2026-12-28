@@ -560,6 +560,117 @@ def __drifox_health__(): return False
         self.assertTrue(self.refresh())
         self.assertEqual(self.reloads, ["entry"])
 
+    def _helper_package(self):
+        package = types.ModuleType("plugins.example")
+        package.__path__ = [str(self.directory)]
+        self.enterContext(patch.dict(sys.modules, {package.__name__: package}))
+        self.info["reload_paths"].update({"helper.py": "services", "leaf.py": "services"})
+        return package
+
+    def test_new_helper_import_and_later_edits_follow_same_binding(self):
+        package = self._helper_package()
+        leaf = self.make_file("leaf.py", "def value(): return 3\n")
+        self.assertTrue(self.refresh(leaf))  # 编辑器先保存了被依赖模块
+        self.assertNotIn("plugins.example.leaf", sys.modules)
+        helper = self.make_file("helper.py", "from .leaf import value\ndef add(x=2): return x + value()\n")
+        self.make_file("view.py", "from .helper import add as run\nfrom . import helper\n" + SOURCE)
+        self.assertTrue(self.refresh(self.path, helper))
+        self.assertIs(package.helper, sys.modules["plugins.example.helper"])
+        self.assertIs(self.view.helper, package.helper)
+        self.assertEqual(self.view.run(), 5)
+        self.make_file("leaf.py", "def value(): return 9\n")
+        self.assertTrue(self.refresh(leaf))
+        self.assertEqual(self.view.run(), 11)
+
+    def test_new_helper_import_rolls_back_with_service_rejection(self):
+        package = self._helper_package()
+        helper = self.make_file("helper.py", "def read(): return 1\n")
+        self.make_file("view.py", "from .helper import read\n" + SOURCE)
+        self.make_file("services/__init__.py", "pass\n")
+        self.assertFalse(self.refresh(self.path, helper, self.entry, accepted=False))
+        self.assertNotIn("plugins.example.helper", sys.modules)
+        self.assertNotIn("helper", vars(package))
+        self.assertNotIn("read", vars(self.view))
+        self.assertTrue(self.refresh(self.path))
+        self.assertEqual(self.view.read(), 1)
+
+    def test_new_helper_rejects_side_effects_cycles_and_foreign_imports(self):
+        package = self._helper_package()
+        self.make_file("view.py", "from .helper import read\n" + SOURCE)
+        for statement in ("cache.append(3)", "from .helper import read", "from plugins.elsewhere import name",
+                          "import missing_unknown_module", "@cache.append(4)"):
+            helper = self.make_file("helper.py", "from .view import cache\n" + statement + "\ndef read(): return 1\n")
+            with self.assertRaises(ValueError):
+                self.refresh(helper, self.path)
+            self.assertNotIn("plugins.example.helper", sys.modules)
+            self.assertNotIn("helper", vars(package))
+            self.assertEqual(self.view.cache, [])
+
+    def test_plain_import_bindings_update_without_executing_imports(self):
+        self.assertFalse(hasattr(self.view, "sys"))
+        self.assertFalse(hasattr(self.view, "os_alias"))
+        self.make_file("view.py", "import sys\nimport os as os_alias\n" + SOURCE)
+        self.assertTrue(self.refresh(self.path))
+        self.assertIs(self.view.sys, sys)
+        self.assertIs(self.view.os_alias, os)
+        self.make_file("view.py", "import definitely_not_loaded_xyz\n" + SOURCE)
+        with self.assertRaises(ValueError):
+            self.refresh(self.path)
+        receipt = live_source.reload_status("example")
+        self.assertEqual(
+            (receipt["state"], receipt["reason"], receipt["file"], receipt["line"]),
+            ("retained", "import_unavailable", "view.py", 1),
+        )
+        self.assertEqual(receipt["symbol"], "definitely_not_loaded_xyz")
+        self.assertNotIn("未就绪", str(receipt))
+        self.make_file("view.py", SOURCE)
+        self.assertTrue(self.refresh(self.path))
+        self.assertFalse(hasattr(self.view, "sys"))
+        self.assertFalse(hasattr(self.view, "os_alias"))
+
+    def test_removing_module_import_ignores_locally_shadowed_uses(self):
+        uses_module = "import os\n" + SOURCE.replace(
+            "def label(self):", "def where(self):\n        return os.sep\n\n    def label(self):"
+        )
+        self.make_file("view.py", uses_module)
+        self.assertTrue(self.refresh(self.path))
+        self.assertIs(self.view.os, os)
+        local_import = SOURCE.replace(
+            "def label(self):", "def where(self):\n        import os\n        return os.sep\n\n    def label(self):"
+        )
+        self.make_file("view.py", local_import)
+        self.assertTrue(self.refresh(self.path))
+        self.assertFalse(hasattr(self.view, "os"))
+        self.assertEqual(self.view.View().where(), os.sep)
+        self.make_file("view.py", uses_module)
+        self.assertTrue(self.refresh(self.path))
+        unshadowed = SOURCE.replace(
+            "def label(self):", "def where(self):\n        return os.sep\n\n    def label(self):"
+        )
+        self.make_file("view.py", unshadowed)
+        with self.assertRaises(ValueError):
+            self.refresh(self.path)
+        self.assertEqual(live_source.reload_status("example")["reason_detail"], "import_in_use")
+
+    def test_structure_rejection_receipt_reports_reason_detail_and_line(self):
+        changed = SOURCE + "\nif True:\n    pass\n"
+        expected = changed.splitlines().index("if True:") + 1
+        self.make_file("view.py", changed)
+        with self.assertRaises(ValueError):
+            self.refresh(self.path)
+        receipt = live_source.reload_status("example")
+        self.assertEqual((receipt["state"], receipt["reason"]), ("retained", "incompatible_structure"))
+        self.assertEqual((receipt["reason_detail"], receipt["file"], receipt["line"]),
+                         ("initialization_changed", "view.py", expected))
+        self.assertNotIn("pass", str(receipt))
+        self.make_file("view.py", "from os import *\n" + SOURCE)
+        with self.assertRaises(ValueError):
+            self.refresh(self.path)
+        receipt = live_source.reload_status("example")
+        self.assertEqual((receipt["reason_detail"], receipt["line"]), ("import_changed", 1))
+        self.make_file("view.py", SOURCE)
+        self.assertTrue(self.refresh(self.path))
+
     def test_immutable_declarations_and_rejection_location(self):
         import re
 
@@ -1089,7 +1200,7 @@ def create():
     def test_incompatible_updates_never_reset_state_or_execute_module(self):
         view = self.view.View()
         for source in (
-            "import time\n" + SOURCE,
+            "import drifox_missing_module_for_test\n" + SOURCE,
             "cache.clear()\n" + SOURCE,
             SOURCE.replace("class View:", "class View(list):"),
             SOURCE.replace("cache = []", "cache = [1]"),

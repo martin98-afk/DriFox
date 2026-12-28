@@ -1,7 +1,7 @@
 from pathlib import Path
 
 import pytest
-from PyQt5.QtCore import QMimeData, QPoint, QPointF, Qt, QUrl
+from PyQt5.QtCore import QMimeData, QPointF, Qt, QUrl
 from PyQt5.QtGui import QColor, QImage, QTextCursor
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QWidget
@@ -26,22 +26,17 @@ def test_double_click_image_and_keep_normal_text_selection(qapp, tmp_path):
     qapp.processEvents()
     requests = []
     edit.imagePreviewRequested.connect(requests.append)
-    cursor = edit.document().find("\ufffc")
-    left = QTextCursor(cursor)
-    left.setPosition(cursor.selectionStart())
-    start, end = edit.cursorRect(left), edit.cursorRect(cursor)
-    for x in (start.x() + 3, end.x() - 3):
-        QTest.mouseDClick(edit.viewport(), Qt.LeftButton, pos=QPoint(x, end.center().y()))
-    assert requests == [path, path]
+    assert edit.toPlainText() == "before "
+    assert edit.document().find("\ufffc").isNull()
     QTest.mouseDClick(edit.viewport(), Qt.LeftButton, pos=edit.cursorRect(QTextCursor(edit.document())).center())
     assert edit.textCursor().selectedText() == "before"
-    assert len(requests) == 2
+    assert not requests
     chip = AttachmentChip(path)
     chip.imagePreviewRequested.connect(requests.append)
     QTest.mouseClick(chip, Qt.LeftButton)
-    assert requests == [path] * 3
+    assert requests == [path]
     QTest.mouseDClick(chip, Qt.LeftButton)
-    assert requests == [path] * 3  # 单击已打开预览，双击不再重复触发
+    assert requests == [path]  # 单击已打开预览，双击不再重复触发
     edit.close()
 
 
@@ -123,7 +118,7 @@ def test_apply_or_cancel_annotation_in_draft(qapp, qtbot, monkeypatch, tmp_path,
         assert annotated.pixelColor(600, 400) == QColor("#ff453a")
         assert annotated.pixelColor(40, 40).alpha() == 0
         text = host.input_area.toPlainText()
-        assert text == f"看这两张 [[{source.name}]] [[{Path(edited).name}]]  标出这里"
+        assert text == before == "看这两张  标出这里"
         sent = OpenAIChatToolWindow._build_user_text_with_attachments(host, text)
         assert edited in sent and first in sent and paths[1] not in sent
         host.input_area.undo()

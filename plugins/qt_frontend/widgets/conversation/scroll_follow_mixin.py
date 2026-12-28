@@ -253,7 +253,7 @@ class ScrollFollowMixin:
         except RuntimeError:
             # 析构窗口保守判贴底：不再触发任何 away 翻转 / 取消挂起置底
             return True
-        return landed - value <= tolerance
+        return abs(landed - value) <= tolerance
 
     @contextlib.contextmanager
     def _programmatic_scroll(self):

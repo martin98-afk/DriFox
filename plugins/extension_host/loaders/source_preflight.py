@@ -45,7 +45,9 @@ def _analyze_in_worker(engine, filename, module_name, source, old, optimize):
         # 只在此解释器内保留一份语法树。传回宿主的变更节点经序列化，与缓存对象完全分离。
         plan = live_source._analyze(Path(filename), module_name, b"", source, old, tree_cache=live_source._worker_trees)
         edits = [(item.parents, item.name, pack(item.before), pack(item.after)) for item in plan.edits]
-        return marshal.dumps((plan.snapshot, edits, plan.codes, plan.rejection))
+        return marshal.dumps(
+            (plan.snapshot, edits, plan.codes, plan.rejection, plan.rejection_detail, plan.rejection_line)
+        )
     except SyntaxError as exc:
         # 自定义编码可能仅宿主支持，交给原加载路径处理。其它错误只传位置。
         if exc.lineno and exc.lineno > 0 and exc.filename == filename:
@@ -93,7 +95,7 @@ def analyze(path, module_name, previous, source, old):
         return None
     if result[0] == "syntax":
         raise SyntaxError("源码语法错误", (str(path), result[1], result[2], None))
-    snapshot, edits, codes, rejection = result
+    snapshot, edits, codes, rejection, rejection_detail, rejection_line = result
 
     def statement(value):
         node = _unpack(value)
@@ -102,7 +104,17 @@ def analyze(path, module_name, previous, source, old):
         return node
 
     changes = tuple(live_source._Edit(parents, name, statement(a), statement(b)) for parents, name, a, b in edits)
-    return live_source._Prepared(previous, source, snapshot, changes, codes, time.monotonic() + 10, rejection=rejection)
+    return live_source._Prepared(
+        previous,
+        source,
+        snapshot,
+        changes,
+        codes,
+        time.monotonic() + 10,
+        rejection=rejection,
+        rejection_detail=rejection_detail,
+        rejection_line=rejection_line,
+    )
 
 
 def _service_in_worker(engine, source, filename, optimize):

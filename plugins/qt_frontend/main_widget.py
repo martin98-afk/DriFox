@@ -8074,7 +8074,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._file_mention_card.dismiss()
         self._card_manager.hide_card("file_mention", self._window_id)
 
-        # 移除输入框中的 @query 文本（不再插入 [[basename]]，附件栏是唯一真相源）
+        # 普通文件替换为胶囊，媒体只移除 @query。
         self.input_area.insert_file_mention(file_path)
 
         # 添加到附件列表（复用拖拽文件的 chip 机制）
@@ -11896,6 +11896,37 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         except (RuntimeError, AttributeError):
             return False
 
+    @staticmethod
+    def _reload_failure_detail(receipt: dict) -> str:
+        """把热重载回执的机读原因翻成可操作提示，不暴露源码或异常正文。"""
+        labels = {
+            "import_changed": "模块顶层导入改变",
+            "initialization_changed": "模块初始化语句改变",
+            "definition_changed": "删除或更换了原有定义",
+            "name_conflict": "新增名称与已有名称冲突",
+            "cross_plugin_import": "跨插件导入未通过已声明服务",
+            "import_in_use": "移除的导入仍被使用",
+            "import_unavailable": "导入的模块尚未就绪",
+            "definition_rejected": "定义无法在线替换",
+            "callback_signature_changed": "回调参数签名改变",
+            "dataclass_field_changed": "数据类字段改变",
+            "closure_changed": "回调捕获变量改变",
+            "unsupported_initializer": "模块初始化表达式不支持在线更新",
+            "migration_rejected": "实例迁移被拒绝",
+            "syntax_error": "源码语法错误",
+            "missing_service": "服务契约缺失",
+        }
+        parts = []
+        file = str(receipt.get("file") or "").strip()
+        if file:
+            line = receipt.get("line")
+            parts.append(f"{file}:{line}" if line else file)
+        reason = str(receipt.get("reason_detail") or "") or str(receipt.get("reason") or "")
+        label = labels.get(reason, "")
+        if label:
+            parts.append(label)
+        return " ".join(parts)
+
     def _show_reload_status(self, name):
         """同一插件只显示一次失败提示，恢复或卸载时自动清掉。"""
         from .dependencies import extensions_manager
@@ -11924,8 +11955,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             pending = receipt["pending"]
             files = pending[0] if len(pending) == 1 else f"{pending[0]} 等 {len(pending)} 份源码"
             text = f"{files} 仍使用旧版。修正后保存可重试。"
-        elif "retained" in states:
-            text = "正在使用旧版。修正代码后保存可重试。"
+        elif "retained" in states or receipt.get("state") == "retained" or receipt.get("error_type"):
+            detail = self._reload_failure_detail(receipt)
+            if detail:
+                text = f"{detail}，在线热重载已拒绝，正在使用旧版；修正后保存重试，或重启 DriFox。"
+            else:
+                text = "正在使用旧版。修正代码后保存可重试。"
         else:
             if existing is not None:
                 existing.close()
@@ -11935,7 +11970,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 return
             existing.close()
         bar = InfoBar.warning(
-            title, text, parent=parent, duration=6000, position=InfoBarPosition.TOP
+            title, text, parent=parent, duration=10000, position=InfoBarPosition.TOP
         )
         bar.setProperty("reloadPlugin", name)
 
@@ -21880,6 +21915,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self.input_area._suppress_slash_trigger = True
         self.input_area.setPlainText(text)
         self.input_area.convert_placeholders_to_mentions(valid_paths)
+        if valid_paths:
+            self._restore_inline_files(valid_paths)
         self.input_area._on_text_changed()
         cursor = self.input_area.textCursor()
         cursor.movePosition(QTextCursor.End)
@@ -22299,10 +22336,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         try:
             natural = int(container.sizeHint().height())
             viewport_h = int(self.chat_scroll_area.viewport().height())
-            # 恢复收缩前的总高：当前自然高 + 被收缩量（多次收缩累加在 minimumHeight 上）
-            base = max(natural, int(container.minimumHeight())) + int(over_px)
-            # 同时保证上界≥原 value（视图顶不动 = 阅读位置不动）
-            target_min = max(base, int(keep_value) + viewport_h + 2)
+            # 以「当前自然高 + 本次被收缩量」与「原阅读点所需最低高」取最大值。
+            # 基数是自然高而非 container.minimumHeight()：旧公式把上一轮已垫入的
+            # 最小高度当成基数再累加 over_px，多拍收缩回调会让 minimumHeight 自我
+            # 膨胀（实测 6 拍累加 775px+），在最后一条消息下方垫出大片死白。
+            target_min = int(max(natural + int(over_px), int(keep_value) + viewport_h + 2))
             container.setMinimumHeight(target_min)
             self._scroll_max_cache = None
             bar = self.chat_scroll_area.verticalScrollBar()
@@ -23433,13 +23471,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     # ==================== 附件管理 ====================
     #
-    # 设计原则：**附件栏是唯一真相源**。
-    # 附件不在正文里以 [[...]] 文本形式重复存在，因此不存在「两处状态需要对齐」的
-    # 问题。正文里若仍出现 [[...]]（历史记录恢复的文本、用户手动键入），
-    # 走 _on_attachments_removed_from_text 做反向同步兜底。
+    # _attachments 保存完整路径；普通文件以胶囊定位，媒体只在上方预览。
 
-    #: 附件栏最多渲染多少个 chip，超出折叠为一枚「+N」
-    _MAX_VISIBLE_CHIPS = 12
+    #: 媒体按页显示，限制多图时输入区的占用。
+    _MAX_VISIBLE_CHIPS = 6
 
     def _preview_input_image(self, path: str):
         from .widgets.image_gallery import PreviewRead
@@ -23488,8 +23523,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def inject_image_to_input(self, path: str):
         """把一张图片作为新附件加入输入框（预览「注入输入框」的统一入口）
 
-        附件栏与正文胶囊同时登记，与拖放/粘贴走同一条通道；
-        附件栏是唯一真相源，重重建芯片由 :meth:`_rebuild_attachment_chips` 负责。
+        图片与拖放/粘贴走同一条通道，不改变正文。
         """
         if not path or not os.path.exists(path):
             return
@@ -23497,7 +23531,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self.input_area.setFocus()
             return
         self._on_files_dropped([path])
-        self.input_area.insert_file_mention(path)
         self.input_area.setFocus()
 
     def _input_draft_key(self, session_id: str = "", session=None) -> str:
@@ -23605,7 +23638,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                         if hasattr(self, "_clear_attachment_chips"):
                             self._clear_attachment_chips()
                         self._rebuild_attachment_chips()
-                if target:
+                if target or target_atts:
                     # 历史恢复同口径：[[basename]] / @名字 依目标附件与提及提供者还原胶囊外观
                     input_area.convert_placeholders_to_mentions(target_atts)
             finally:
@@ -23937,22 +23970,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if attachments:
             _raw_input_text = user_text
             _input_attachments = list(attachments)
-            # 卡片按输入快照展示附件；模型、复制与历史原文仍保留完整路径。
-            # 用户决策 2026-09-17：图片路径必须保留在正文文本里（视觉模型下
-            # multimodal 图片块与路径文本并存，不得剔除路径）。
-            user_text = self._build_user_text_with_attachments(user_text, attachments)
-
-            if _supports_vision:
-                # 视觉模型：收集图片路径到 _image_paths，编码推迟
-                _image_paths = [p for p in attachments if os.path.splitext(p)[1].lower() in constants.IMAGE_EXTENSIONS]
-            else:
-                # 非视觉模型 → 图片路径已作为文本拼入 user_text
-                has_image = any(os.path.splitext(p)[1].lower() in constants.IMAGE_EXTENSIONS for p in attachments)
-                if has_image:
-                    logger.warning(
-                        f"[ImageAttach] 模型 {_model_name} 不支持视觉 (caps={_model_caps})，"
-                        f"图片附件仅作为文件路径文本发送，模型将调用 read 读取"
-                    )
+            user_text, _image_paths = self._prepare_attachments(user_text, attachments, _supports_vision)
 
         input_meta = (
             {"_input_attachments": _input_attachments, "_raw_input_text": _raw_input_text} if _input_attachments else {}
@@ -24477,7 +24495,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 # 只认发送器实际追加的完整后缀；内联引用或路径被改动时保留编辑原文。
                 paths = meta["_input_attachments"]
                 suffix = "\n" + "\n".join(paths)
-                if new_text.endswith(suffix) and "[[" not in meta["_raw_input_text"]:
+                if paths == entry.get("image_paths"):
+                    meta["_raw_input_text"] = new_text
+                elif new_text.endswith(suffix) and "[[" not in meta["_raw_input_text"]:
                     meta["_raw_input_text"] = new_text[:-len(suffix)]
                 else:
                     entry.pop("input_meta", None)
@@ -24505,6 +24525,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         user_text = str(entry.get("text", ""))
         image_paths = entry.get("image_paths") or []
         llm_config = self._get_session_model_config(str(getattr(self, "_current_session_id", "") or "")) or {}
+        if entry.get("input_meta", None) and entry["input_meta"].get("_input_attachments") and llm_config:
+            user_text, image_paths = self._queued_attachments(entry, llm_config)
         _user_content = None
         if image_paths:
             _user_content = self._encode_image_attachments_to_multimodal(
@@ -24870,6 +24892,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 model_config = dict(self._get_session_model_config(sid) or entry.get("model_config") or {})
             else:
                 model_config = dict(entry.get("model_config") or {})
+            if input_meta.get("_input_attachments") and model_config:
+                text, image_paths = self._queued_attachments(entry, model_config)
             user_content = None
             if image_paths:
                 user_content = self._encode_image_attachments_to_multimodal(
@@ -24923,6 +24947,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             llm_config = dict(self._get_session_model_config(_entry_sid) or entry.get("model_config") or {})
         else:
             llm_config = dict(entry.get("model_config") or self._get_session_model_config(_entry_sid) or {})
+        if entry.get("input_meta", None) and entry["input_meta"].get("_input_attachments") and llm_config:
+            user_text, image_paths = self._queued_attachments(entry, llm_config)
         _user_content = None
         if image_paths:
             _user_content = self._encode_image_attachments_to_multimodal(
@@ -30790,6 +30816,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # keep_dock 的兑底归位永不触发 → 工具区永久停在流式限高态。
             self._current_assistant_card.finish_streaming(force_dock_off=True)
 
+        # 手动停止没有像 _on_stream_finished 那样的显式消化置底：若停止前视口在
+        # 最新卡片尾部附近（如离底几十~几百 px，超出 24px 容差），后续工具折叠与
+        # 终渲染分拍收缩会让最后一段回复被挤到视口下方，且残留的收缩保位垫高会
+        # 在最后卡片下方垫出大片空白。这里按跟底/近底语义显式收敛，深翻历史不打扰。
+        self._settle_bottom_after_manual_stop()
+
         # 优先显示中止提示，让用户立即感知到操作已生效
         InfoBar.warning(
             title="已中止",
@@ -30809,6 +30841,63 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         if finalize_in_background:
             self._launch_background_finalize()
+
+    def _settle_bottom_after_manual_stop(self):
+        """手动终止后的底部置底收敛（不影响深翻历史阅读的用户）。
+
+        - 原本处于底部跟随态，或在最新回复尾部附近（距真实内容底不超过一屏，
+          且非刚用滚轮向上翻页的离开锁定）：释放尾部收缩保位垫高、清掉
+          会把视口拉回旧位的阅读锚点，启用 sticky 置底追平工具折叠与
+          延迟终渲染（含 700ms 终渲染高度自检）带来的多拍高度变化。
+          sticky 窗口内用户一旦向上滚或点其它位置，现有 _should_follow_bottom
+          守卫会立即终止程序置底，不跟用户争位置。
+        - 用户明确向上翻阅历史（距底超过一屏或主动上滚锁定）且原本就不在
+          跟底态：保持其阅读位置，不抢视口。
+        """
+        if getattr(self, "_is_destroyed", False):
+            return
+        try:
+            area = self.chat_scroll_area
+        except (AttributeError, RuntimeError):
+            return
+        if area is None:
+            return
+        try:
+            bar = area.verticalScrollBar()
+            viewport_h = int(area.viewport().height())
+            landed_val = self._landed_bottom_value()
+            value = int(bar.value())
+            wheel_up = bool(self.__dict__.get("_history_wheel_up"))
+            # 容器若带有收缩保位 minimumHeight 垫高，landed/bar.maximum 会被撑高，
+            # 使正看着卡片尾部的视口量出「假的超大离底距」。自然内容底则不含这份垫高，
+            # 用它同时评估一次「真实内容底」的离底距离，更准确反映用户视野位置。
+            container = area.widget()
+            natural_h = int(container.sizeHint().height()) if container is not None else 0
+            natural_max_value = max(bar.minimum(), natural_h - viewport_h)
+            near_span = max(viewport_h, 240)
+            # 下边界 = 目标底 value。value 越小离底越远（上方），越大越接近底。
+            near_by_landed = (landed_val - value) <= near_span and (value - landed_val) <= 48
+            near_by_natural = (natural_max_value - value) <= near_span and (value - natural_max_value) <= 48
+            near_bottom = (near_by_landed or near_by_natural) and not wheel_up
+        except (AttributeError, RuntimeError):
+            return
+        if self._is_jump_scroll_locked() or self.__dict__.get("_thumb_dragging"):
+            return
+        following = bool(self._should_follow_bottom())
+        if not following and not near_bottom:
+            return
+
+        # 需要停止前累计的阅读锚点随之失效，避免 _on_scroll_range_changed
+        # 把 newly-landed 的贴底重新覆写回 _restore_reading_offset。
+        if self.__dict__.get("_viewport_reading_anchor"):
+            self._forget_reading_offset()
+        self._history_wheel_up = False
+        self._user_intentionally_away_from_bottom = False
+        self._release_viewport_hold()
+        self._scroll_max_cache = None
+        # 覆盖 v2 立即收尾 (~0-100ms)、常规坞态 defer render (280ms) 与
+        # finish_measure 自检 (700ms + 后续 WM/字体回流)，2.6s 足够收敛。
+        self._scroll_to_bottom(sticky_ms=2600)
 
     def _launch_background_finalize(self):
         """主线程领取本轮已取消的 worker，后台等待并取回中断消息。"""
@@ -31036,7 +31125,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         recovered = self._filter_withdrawn_interjects(recovered)
         for item in recovered:
             text = str(item.get("_interject_text", "") or "")
-            if not text:
+            if not text and not item.get("_interject_image_paths"):
                 continue
             # 🛡️ 插话被回收 = 消息从未落库：删除 _interject_entry 创建的幽灵卡片，
             # 否则该卡片撤回/删除时因 session 无对应消息而静默失败

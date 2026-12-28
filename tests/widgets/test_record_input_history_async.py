@@ -138,6 +138,7 @@ class TestMergeCacheEquivalence:
                 ("hello", None),  # 非相邻重复：两侧都应保留
                 ("  spaced  ", None),  # 空白归一后入账
                 ("spaced", None),  # 与上一条（strip 后）相邻重复：跳过
+                ("", ["D:/photo.png"]),  # 纯媒体消息不需要合成文字
                 ("tail", []),
             ]
             mirror: list = []

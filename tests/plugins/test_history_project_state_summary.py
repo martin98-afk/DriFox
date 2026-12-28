@@ -18,6 +18,48 @@ def test_project_state_counts_wired_from_rows_to_project_item():
     assert "runCount: counts ? counts.running : 0" in js
 
 
+def test_empty_project_uses_icon_without_extra_row(qtbot, monkeypatch):
+    from importlib import import_module
+
+    import pytest
+    from plugins.qt_frontend.widgets.servo_view import servo_host_path
+    from tests.plugins.test_history_web_switcher import _reader
+
+    if servo_host_path() is None:
+        pytest.skip("需要本地 Servo 宿主")
+    web = import_module("plugins.history-manager.ui.history_web_page")
+    records = [{"session_id": "a", "project": "Beta", "title": "置顶会话", "pinned": True}]
+    caps = {
+        "project.read": {"list": lambda: ["Alpha", "Beta"]},
+        "session.history": {"list": lambda *a: list(records)},
+    }
+    monkeypatch.setattr(web, "_api", caps.get)
+    monkeypatch.setattr(web.HistoryPage, "_load_preferences", staticmethod(dict))
+    page = web.HistoryPage(context={"embedded": True})
+    qtbot.addWidget(page)
+    page.resize(260, 440)
+    page.show()
+    js = _reader(page, qtbot)
+    qtbot.waitUntil(lambda: page._ready and js("document.querySelectorAll('.project').length === 2"), timeout=10000)
+    assert js("list.items.filter(r => r.kind === 'empty').length") == 0
+    actions = "host.querySelector('[aria-label=筛选与整理项目]').parentElement"
+    assert js(f"getComputedStyle({actions}).display") == "none"
+    page.run_js(f"{actions}.closest('.label').classList.add('pointer-hover')")
+    assert js(f"getComputedStyle({actions}).display") == "flex"
+    page.run_js(f"{actions}.closest('.label').classList.remove('pointer-hover')")
+    assert js(f"getComputedStyle({actions}).display") == "none"
+    icons = "Array.from(host.querySelectorAll('.folder-glyph'), g => getComputedStyle(g).opacity < 1)"
+    assert js("getComputedStyle(host.querySelector('[data-project=Alpha] .folder-glyph')).borderTopStyle") == "solid"
+    assert js(icons) == [True, False]
+    assert js("!!host.querySelector('[data-project=Alpha] button[aria-label=新建会话]')")
+    page.run_js("prefs.folded = ['Alpha']; draw()")
+    qtbot.waitUntil(lambda: js("!!host.querySelector('[data-project=Alpha] .folder-glyph.folded')"))
+    assert js(icons) == [True, False]
+    records.append({"session_id": "b", "project": "Alpha", "title": "首条会话"})
+    page.emit("data", page._data())
+    qtbot.waitUntil(lambda: js(icons) == [False, False])
+
+
 def test_team_state_delta_counts_once_and_falls_back_to_leader(qtbot, monkeypatch):
     from importlib import import_module
 

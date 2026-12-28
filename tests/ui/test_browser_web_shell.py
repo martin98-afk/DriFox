@@ -192,7 +192,8 @@ def test_chat_context_and_picker(browser, ui_app, qtbot, tmp_path):
     qtbot.waitUntil(card._notice.isVisible)
     assert card._stack.geometry().contains(card._notice.geometry())
     draft = chat.input_area.toPlainText()
-    assert draft == "现有问题\n请解释"
+    assert draft.startswith("现有问题\n请解释[[选文")
+    assert chat.input_area.inline_file_paths() == chat._attachments
     expanded = chat._build_user_text_with_attachments(draft)
     assert "选中的一段文字" in expanded
     assert str(tmp_path / "screenshots") in expanded
@@ -230,11 +231,11 @@ def test_chat_context_and_picker(browser, ui_app, qtbot, tmp_path):
     assert "正在批注 · 1" in toolbar_text
     _run_js_sync(view, "document.querySelector('.drifox-annot-send').click()")
     qtbot.waitUntil(lambda: len(chat._attachments) == 2)
-    assert chat.input_area.toPlainText() == draft
-    first, second = (chat._attach_layout.itemAt(i).widget() for i in range(2))
-    assert first._label.text().startswith("选文")
-    assert second._label.text().startswith("页面批注")
-    expanded = chat._build_user_text_with_attachments(draft)
+    first, second = chat._attachments
+    assert chat.input_area.inline_file_paths() == [first, second]
+    assert Path(first).stem.startswith("选文") and Path(second).stem.startswith("页面批注")
+    assert chat._attach_container.isHidden()
+    expanded = chat._build_user_text_with_attachments(chat.input_area.toPlainText())
     assert "button#run" in expanded
     assert "测试按钮" in expanded
     assert "备注：按钮改大" in expanded
@@ -242,16 +243,16 @@ def test_chat_context_and_picker(browser, ui_app, qtbot, tmp_path):
     assert "done" not in _call("read")["text"]
     card.escape()
     assert not card._design_mode.is_active()
-    first._close_btn.click()
+    chat._remove_attachment(first)
     assert len(chat._attachments) == 1
     expanded = chat._build_user_text_with_attachments(draft)
     assert "选中的一段文字" not in expanded
     assert str(tmp_path / "screenshots") not in expanded
     assert "button#run" in expanded
-    chat._attach_layout.itemAt(0).widget()._close_btn.click()
+    chat._remove_attachment(second)
     assert chat._attachments == []
-    assert chat.input_area.toPlainText() == draft
-    assert chat._build_user_text_with_attachments(draft) == draft
+    assert chat.input_area.toPlainText() == "现有问题\n请解释"
+    assert chat._build_user_text_with_attachments(chat.input_area.toPlainText()) == "现有问题\n请解释"
     chat.input_area.clear()
 
 
@@ -277,17 +278,19 @@ def test_context_overflow_remove_and_restore(ui_app, qtbot, tmp_path):
         assert str(regular) in sent and "普通附件不应读取正文" not in sent
         assert "引用 12 [[raw]]" in sent
         assert len(set(chat._attachments)) == 14
-        page_one, more = chat._rendered_chips()
-        assert len(page_one) == 12
-        qtbot.mouseClick(more, Qt.LeftButton)
-        page_two, more = chat._rendered_chips()
-        assert page_two == chat._attachments[12:]
-        chat._attach_layout.itemAt(1).widget()._close_btn.click()
+        assert chat._rendered_chips() == ([], None)
+        assert area.inline_file_paths() == chat._attachments
+        # 同名引用按真实对象删除，不能错误移除第一份。
+        cursor = area.textCursor()
+        cursor.movePosition(cursor.End)
+        cursor.movePosition(cursor.Left, cursor.KeepAnchor, 2)
+        cursor.removeSelectedText()
+        assert len(chat._attachments) == 13
         sent = chat._build_user_text_with_attachments(draft)
         assert "引用 12 [[raw]]" not in sent and "引用 11 [[raw]]" in sent
         assert area._file_mention_at(0) == str(regular)
-        chat._attach_layout.itemAt(0).widget()._close_btn.click()
-        assert chat._rendered_chips() == (page_one, None)
+        chat._remove_attachment(chat._attachments[-1])
+        assert area.inline_file_paths() == chat._attachments
         paths = chat._attachments.copy()
         chat._clear_attachments()
         chat._on_history_attachments_restored(paths)

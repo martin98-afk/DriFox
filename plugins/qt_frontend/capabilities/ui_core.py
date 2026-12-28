@@ -923,13 +923,17 @@ def _input_write(host: Any):
             if not hasattr(area, "files_dropped") or not area.receivers(area.files_dropped):
                 raise RuntimeError("输入框不支持引用附件")
             path = create_context(context_title, context_text)
-            area.files_dropped.emit([path])
             if text:
                 # 插入纯文本，保留原有的 @ 提及、命令胶囊和撤销栈。
                 cursor = area.textCursor()
                 cursor.movePosition(cursor.End)
                 sep = "\n" if cursor.positionInBlock() else ""
                 cursor.insertText(sep + text, QTextCharFormat())
+            # 保持 /命令 在原位置；引用紧跟本次追加的内容，而不是覆盖用户选区。
+            cursor = area.textCursor()
+            cursor.movePosition(cursor.End)
+            area.setTextCursor(cursor)
+            area.files_dropped.emit([path])
         elif append:
             current = area.toPlainText()
             sep = "\n" if current.strip() and not current.endswith("\n") else ""

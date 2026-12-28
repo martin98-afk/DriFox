@@ -103,9 +103,13 @@ def test_plugin_creation_keeps_draft_and_removable_reference(ui_app, qtbot, dock
         expanded = chat._build_user_text_with_attachments(draft)
         assert 'container="completion"' in expanded and "一起做" in expanded
         assert str(page._track.folder) in expanded and "request.json" in expanded and "API.md" in expanded
-        chat._attach_layout.itemAt(0).widget()._close_btn.click()
-        assert chat._build_user_text_with_attachments(draft) == draft
-        assert chat.input_area.toPlainText() == draft
+        assert chat._attach_container.isHidden()
+        assert chat.input_area.inline_file_paths() == chat._attachments
+        chat._remove_attachment(chat._attachments[0])
+        plain = chat.input_area.toPlainText()
+        assert not chat._attachments and "[[" not in plain
+        assert chat._build_user_text_with_attachments(plain) == plain
+        assert plain.startswith("保留我的草稿\n/ui-plugin-studio")
     finally:
         chat._clear_attachments()
         chat.input_area.clear()

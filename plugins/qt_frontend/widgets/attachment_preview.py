@@ -3,8 +3,8 @@
 import os
 from typing import cast
 
-from PyQt5.QtCore import QObject, QRectF, Qt, QThreadPool, QVariantAnimation, pyqtBoundSignal, pyqtSignal, pyqtSlot
-from PyQt5.QtGui import QPainter, QPainterPath, QPixmap
+from PyQt5.QtCore import QObject, QPointF, QRectF, Qt, QThreadPool, QVariantAnimation, pyqtBoundSignal, pyqtSignal, pyqtSlot
+from PyQt5.QtGui import QColor, QImage, QPainter, QPainterPath, QPixmap
 from PyQt5.QtWidgets import QLabel
 
 from ..utils.app_icon import AppIcon
@@ -31,8 +31,12 @@ class _PreviewRead(QObject):
         _pool.start(self._run)
 
     def _run(self):
+        from .attachment_media import is_video, video_frames
         if not self.cancelled:
-            image = load_preview_image(self.path)
+            if is_video(self.path):
+                image = QImage.fromData(next(video_frames(self.path, poster_only=True), b""))
+            else:
+                image = load_preview_image(self.path)
             if not self.cancelled:
                 self.ready.emit(self, image)
 
@@ -44,7 +48,7 @@ class AttachmentPreview(QLabel):
 
     def __init__(self, path, size, radius, parent):
         super().__init__(parent)
-        self.setFixedSize(size, size)
+        self.setFixedSize(*(size if isinstance(size, tuple) else (size, size)))
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self._path = path
         self._radius = radius
@@ -107,11 +111,16 @@ class AttachmentPreview(QLabel):
         super().hideEvent(a0)
 
     def paintEvent(self, a0):
+        from .attachment_media import is_video
         painter = QPainter(self)
         pixmap = self.pixmap()
-        if pixmap is None or self._opacity < 1:
+        video = is_video(self._path)
+        if not video and (pixmap is None or self._opacity < 1):
             painter.setOpacity(1 if pixmap is None else 1 - self._opacity)
-            AppIcon.IMAGE_EXPORT.icon().paint(painter, self.rect().adjusted(3, 3, -3, -3))
+            icon = self.rect()
+            icon.setSize(icon.size().boundedTo(self.size() / 3))
+            icon.moveCenter(self.rect().center())
+            AppIcon.IMAGE_EXPORT.icon().paint(painter, icon)
         if pixmap is not None:
             painter.setOpacity(self._opacity)
             painter.setRenderHint(QPainter.Antialiasing)
@@ -119,7 +128,16 @@ class AttachmentPreview(QLabel):
             clip = QPainterPath()
             clip.addRoundedRect(QRectF(self.rect()), self._radius, self._radius)
             painter.setClipPath(clip)
-            # 直接裁取正方形源区，超宽截图也不产生巨大的中间缩放图。
             w, h = pixmap.width(), pixmap.height()
-            side = min(w, h)
-            painter.drawPixmap(QRectF(self.rect()), pixmap, QRectF((w - side) / 2, (h - side) / 2, side, side))
+            scale = min(w / self.width(), h / self.height())
+            sw, sh = self.width() * scale, self.height() * scale
+            painter.drawPixmap(QRectF(self.rect()), pixmap, QRectF((w - sw) / 2, (h - sh) / 2, sw, sh))
+        if video:
+            painter.setOpacity(1)
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.setPen(Qt.NoPen)
+            center = QRectF(self.rect()).center()
+            painter.setBrush(QColor(0, 0, 0, 145))
+            painter.drawEllipse(center, 13, 13)
+            painter.setBrush(Qt.white)
+            painter.drawPolygon(center + QPointF(-3, -6), center + QPointF(-3, 6), center + QPointF(6, 0))
