@@ -398,11 +398,34 @@ Windows 宿主使用 GUI 子系统，内置 Surfman 0.14.0 回移了上游 #427 
 
 同一聊天面板的本地消息卡共享一个 Servo 宿主，每张卡片有独立的页面编号。独立浏览器和远程网页保持各自的宿主。离屏卡片可暂停帧回读，可复用的页面进入有容量和空闲期限的池。销毁共享页面只关闭对应编号，最后一页关闭后退出宿主。暂停时宿主释放该页的共享帧映射与 GPU 读回缓冲，并缩小 surface；恢复前先重新设置视口和映射。帧映射按 RGBA 像素实际字节数分配，共享帧事件带变化行列范围以减少写入和 Qt 更新区域；视口大幅缩小时也会释放宿主保留的高水位读回容量。主程序在后台每 45 秒采样进程 RSS，开启内存诊断时为 3 秒。内存承压时优先回收空闲视图和远离视口的卡片，保留当前输出。切换会话保留有界的 Markdown 渲染缓存和 token 估算缓存。
 
-启用 WebGL 后，Servo 的 `mozangle` 依赖使用 bindgen 生成 shader 绑定。若构建机装有多套 LLVM，请把 `CLANG_PATH` 指向 clang 可执行文件，把 `LIBCLANG_PATH` 指向同一套 LLVM 的 libclang 动态库。Linux 发布任务在 Ubuntu 26.04 上使用 `clang-21` 和 `libclang-21-dev`。Windows 发布任务使用 LLVM 22.1.8，以满足 MSVC 14.52 标准库对 Clang 22 及以上版本的要求。
+启用 WebGL 后，Servo 的 `mozangle` 依赖使用 bindgen 生成 shader 绑定。若构建机装有多套 LLVM，请把 `CLANG_PATH` 指向 clang 可执行文件，把 `LIBCLANG_PATH` 指向同一套 LLVM 的 libclang 动态库。DriFox Linux 桌面发行打包固定 Ubuntu 24.04 运行基线，使用预构建 Servo 宿主；独立的 Servo 宿主编译环境需按其仓库要求安装 Clang。Windows 发布任务使用 LLVM 22.1.8，以满足 MSVC 14.52 标准库对 Clang 22 及以上版本的要求。
 
 Windows x64 媒体版在构建时读取 `GSTREAMER_1_0_ROOT_MSVC_X86_64`。将它设为 GStreamer MSVC x86_64 的 SDK 根目录（需同时具备 runtime 和 devel），再运行 `python build.py`。发行包在 `native/bin` 随 Servo 一起携带上游插件清单对应的 DLL、运行依赖和许可证。用户可以直接播放由这些编解码器支持的 HTML 音视频。未设置 SDK 路径时构建体积较小的基础版。Servo 0.8 的 MediaSource API 仍未实现，需要它的播放器可能只显示页面。
 
 Linux 发行构建检测到 GStreamer 开发库时会启用媒体后端。手动构建可在 Cargo 命令末尾加 `--features media-gstreamer`。Debian 12 编译环境需要 `pkg-config`、`libgstreamer1.0-dev`、`libgstreamer-plugins-base1.0-dev` 和 `libgstreamer-plugins-bad1.0-dev`。播放 H.264 MP4 需要运行环境提供 GStreamer 的 base、good、bad 插件与 libav 解码器。
+
+### Linux 发行包兼容性检查
+
+**复现：v0.8.0（2026-12-28 18:06 UTC 重发）**
+
+Linux x86_64 tar.gz 的 SHA-256 为 `1f2cf7a0bf34dd2b8b05bb1b527e3f00f78765e4583c86640d94c387d5a7fea9`。
+Debian 13 / glibc 2.41 中解压后启动时，包内 `libglib-2.0.so.0` 请求
+`GLIBC_2.43`，在导入 PyQt5.QtCore 前退出。该标签的安装资产曾被覆盖重发，复现请使用摘要而不是只记录版本号。
+
+```bash
+tar -xzf Drifox-Linux-v0.8.0.tar.gz
+python tools/check_linux_abi.py Drifox
+QT_QPA_PLATFORM=offscreen python tools/check_packaged_webview.py Drifox/Drifox
+```
+
+ABI 工具使用 binutils 的 `readelf` 检查目录内全部 ELF（包含 Python 扩展和 Servo 宿主），仅统计 ELF 的版本引用表；以 Ubuntu 24.04 的 glibc 2.39 为建议的最低兼容基线。原始安装包有六个超出项：libasound、libglib、libmp3lame、libmvec、libtinfo 与 Python 的 termios 扩展。高于基线的构建环境必须产出兼容的 ELF，不建议通过升级系统 libc 或随意从发行包删除依赖规避。
+
+**主窗口两阶段构造**
+
+主窗口在壳阶段即安装部分子控件的 event filter，而聊天 wrapper 在后续阶段才构造。过滤器须在 wrapper 尚不存在时正常委托给基类；不能把其它控件的 Resize/Wheel 当成聊天 wrapper 的事件。由 `tests/widgets/test_tab_manager_window.py` 中的壳期测试及已有滚轮转发用例覆盖。
+
+离屏验收使用隔离的数据目录和软件渲染；通过后仍需在真实 X11/Wayland 桌面和对应显卡上检查窗口、硬件合成、终端和模型网络请求。
+
 
 编辑工具运行框按调用分别统计已接收的操作行数。`write` 按正文行数计新增，`edit` 和 `multi_edit` 按新旧文本或行操作统计。替换和删除包含起止两行，省略结束行时按单行处理，插入只计新增。末尾换行不额外算一行。参数收齐后保留统计，执行完成后显示文件的实际差异。覆盖已有文件、替换包含未改动的上下文或匹配多处时，两次数值可能不同。
 
