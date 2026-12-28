@@ -175,7 +175,7 @@ def _distill_global_step(
         "   格式硬要求：只有 ## 分区名 可作标题（分区名逐字照抄清单），条目一律 - 开头，\n"
         "   分区块内禁止 # 小节，分区外的总述区禁止 - 条目。\n"
         "   写之前先 memory_write(scope=global, mode=replace, dry_run=true) 提交候选，\n"
-        "   校验不通过会返回结构化诊断（unknown_titles/header_in_block/preamble_bullets/skeleton），\n"
-        "   按诊断改完再提交；反复失败就直接照 skeleton 填。\n"
+        "   校验不通过会返回诊断、草稿 ID 和文件路径。用 edit 或 multi_edit 按诊断局部修正草稿，\n"
+        "   再调用 memory_write(id=草稿ID, dry_run=true) 复检，不要重传正文；格式反复失败可参考 skeleton。\n"
         "   校验通过后，确认写入时只传返回的 id：memory_write(id=预览ID)，不要重传正文或 base。全局整理未成功前不要打标。"
     )

@@ -16,7 +16,7 @@
 | 项目记忆 | 当前工程的约定、决策、验证条件 | `<工作目录>/.drifox/memory/<助手>/MEMORY.md` | `patch` 只修改唯一匹配的原文，修改前保存快照 |
 | 执行日志 | 一次实际运行的结论、证据及未决项 | 项目记忆目录下的 `YYYY-MM-DD.md` | 追加新证据，历史事实仍可回查。归档文件后缀为 `.distilled.md` |
 
-`memory_write` 未指定模式时默认追加。旧调用携带 `base`、`consolidate` 或 `dry_run` 时按整篇更新解释，建议显式传 `mode`。更新已有全文前应先按层读取并带回同一版本的 `base`。若返回分页提示，按 `page` 读完，版本变化后重新读取。全局 `replace` 支持 `dry_run=true` 检查结构、成本并列出预计变更，不写入记忆。确认后只传 `memory_write(id="返回的预览 ID")`，无需重传正文或 `base`。ID 绑定当前会话，10 分钟内可用一次；预览后记忆有变更时需重新预检。未走预览直接替换时，大量删除仍需 `confirm=true`。项目大幅缩减需 `consolidate=true`。
+`memory_write` 未指定模式时默认追加。旧调用携带 `base`、`consolidate` 或 `dry_run` 时按整篇更新解释，建议显式传 `mode`。更新已有全文前应先按层读取并带回同一版本的 `base`。若返回分页提示，按 `page` 读完，版本变化后重新读取。首次对全局 `replace` 传 `dry_run=true` 和正文，在会话工作目录的 `.drifox-memory-drafts/` 创建草稿，不写入正式记忆。无论校验通过或失败，均返回草稿 ID 和路径（前提是草稿已创建）。可用 `edit` / `multi_edit` 局部修改草稿，然后只传 `memory_write(id="草稿 ID", dry_run=true)` 复检。通过后只传 `memory_write(id="草稿 ID")` 确认。草稿绑定当前会话，创建后 10 分钟过期，提交成功或过期后自动清理。通过后改动草稿须复检；正式记忆若已变化，须基于最新版本重新创建草稿。未走预览直接替换时，大量删除仍需 `confirm=true`。项目大幅缩减需 `consolidate=true`。
 
 ### 写入与整理
 

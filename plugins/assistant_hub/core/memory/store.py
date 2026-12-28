@@ -561,6 +561,7 @@ def validate_global_sections(text: str, sections: List[Dict[str, str]]) -> Dict:
         unknown.append(
             {
                 "title": blk["name"],
+                "line_no": blk["start"],
                 "count": len(bullets),
                 "preview": [b[:80] for b in bullets[:5]],
             }
