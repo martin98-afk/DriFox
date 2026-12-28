@@ -483,6 +483,7 @@ class TraceCardWidget(QWidget):
 
     def hideEvent(self, event) -> None:  # noqa: N802
         self._tick_timer.stop()
+        self._aux_timer.stop()
         super().hideEvent(event)
         # 卡片不可见（用户关闭 / 切回聊天页 / 宿主窗口隐藏）→ 归还对话区宽度下限
         self._restore_chat_min_width()
@@ -568,18 +569,11 @@ class TraceCardWidget(QWidget):
         )
         if fp == getattr(self, "_theme_fp", None):
             return
-        self._theme_fp = fp
         colors = dict(self._ctx.get("colors") or {})
         is_dark = bool(self._ctx.get("is_dark", True))
         # ctx.font_size 是「已应用缩放的像素值」→ 必须 setPixelSize（勿当磅值用）
         self._fs = max(10, int(self._ctx.get("font_size") or 13))
         self._pal = ThemePalette.from_theme(colors, is_dark, font_px=self._fs)
-        # ⚠️ UI 字体一律取 ctx.font_family（系统字体），只有代码区用 mono_family
-        # 检查器使用平台界面字体，正文阅读字体可能是楷体或衬线体。
-        import sys
-        from PyQt5.QtGui import QFontDatabase
-
-        self._pal.font_family = "Microsoft YaHei UI" if sys.platform == "win32" else QFontDatabase.systemFont(QFontDatabase.GeneralFont).family()
 
         self._timeline.set_palette(self._pal)
         self._turn_list.set_palette(self._pal)
@@ -595,6 +589,7 @@ class TraceCardWidget(QWidget):
         self._timeline._apply_font(f)
         self._turn_list._apply_font(f)
         self._detail._apply_font(f)
+        self._theme_fp = fp
 
     def _style_bars(self) -> None:
         pal = self._pal
@@ -916,7 +911,7 @@ class TraceCardWidget(QWidget):
         每次都全量推送 timeline + stats（O(全部记录)），长会话下是持续卡顿源。
         """
         self._aux_dirty = True
-        if not self._aux_timer.isActive():
+        if self.isVisible() and not self._aux_timer.isActive():
             self._aux_timer.start()
 
     def _flush_aux_refresh(self) -> None:

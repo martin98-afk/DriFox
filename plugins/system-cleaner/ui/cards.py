@@ -277,6 +277,7 @@ class SystemCleanerCard(QWidget):
         self._scan_thread: Optional[QThread] = None
         self._scan_worker: Optional[_ScanWorker] = None
         self._is_scanning = False
+        self._scan_on_show = False
         self._scanned_root = None
         self._last_clean_time: Optional[str] = None
         self._last_mem_release_time: Optional[str] = None
@@ -821,7 +822,7 @@ class SystemCleanerCard(QWidget):
             win.installEventFilter(self)
             self.updateGeometry()
 
-        if not self._is_cleaning and not self._is_scanning and self._status_lb.text() == "扫描中…":
+        if self._scan_on_show and not self._is_cleaning:
             self._async_scan()
         if self._status_lb.text().endswith("…"):
             self._spinner.start()
@@ -830,7 +831,8 @@ class SystemCleanerCard(QWidget):
         win = self.window()
         if win:
             win.removeEventFilter(self)
-        if self.isHidden():
+        if self._is_scanning:
+            self._scan_on_show = True
             self._cleanup_scan()
         self._spinner.stop()
         super().hideEvent(event)
@@ -981,6 +983,7 @@ class SystemCleanerCard(QWidget):
     # ── 扫描 ──
 
     def _async_scan(self, force: bool = False):
+        self._scan_on_show = False
         drifox = _drifox_dir()
         if drifox is None:
             self._set_status("未找到数据目录")
@@ -1114,6 +1117,7 @@ class SystemCleanerCard(QWidget):
             self._refresh_memory()
         else:
             self._scanned_root = None
+            self._scan_on_show = True
             self._set_status("")
 
     def _on_clean_error(self, err: str):

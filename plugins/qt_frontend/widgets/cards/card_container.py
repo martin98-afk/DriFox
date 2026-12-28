@@ -239,7 +239,7 @@ class CardContainer(QWidget):
     def enable_dock_mode(self, splitter, *, host_animates: bool = False):
         """启用停靠模式：容器位于 QSplitter 中，占比可拖拽调整
 
-        host_animates 为 True 时，宿主负责过渡，容器立即完成自身显隐与尺寸交接。
+        host_animates 仅用于左侧栏，容器给出期望宽度，由宿主统一调整内外分隔条。
         协作协议（与 _do_expand / 折叠路径配合）：
         1. 展开动画结束 → 释放轴向 max、锁定停靠最小尺寸，宽/高交给 splitter；
         2. 用户拖拽 → splitterMoved 实时把当前尺寸记忆到可见卡片（per-card）；
@@ -249,16 +249,13 @@ class CardContainer(QWidget):
         """
         self._dock_splitter = splitter
         self._host_animates = host_animates
-        self._fit_timer = QTimer(self)
-        self._fit_timer.setSingleShot(True)
-        self._fit_timer.timeout.connect(self._ensure_splitter_fits)
-        # 用户拖拽把手时实时记忆到可见卡片（记忆时机不依赖折叠——折叠时
-        # 卡片已 hidden 拿不到归属；拖拽即记忆，重开按卡片恢复）
-        splitter.splitterMoved.connect(self._on_dock_splitter_moved)
-        # 监听宿主 splitter 自身几何变化（窗口缩放 / 对话区变化时 splitter
-        # 会重排，但 dock 容器自身尺寸可能不变 → 其 resizeEvent 不触发）。
-        # 用于窗口变大后把 dock 恢复到记忆尺寸（详见 _ensure_splitter_fits）。
-        splitter.installEventFilter(self)
+        if not host_animates:
+            self._fit_timer = QTimer(self)
+            self._fit_timer.setSingleShot(True)
+            self._fit_timer.timeout.connect(self._ensure_splitter_fits)
+            splitter.installEventFilter(self)
+            # 侧栏由宿主同时监听内外把手，其余容器直接记忆自己的 splitter。
+            splitter.splitterMoved.connect(self._on_dock_splitter_moved)
         # 停靠面板样式（四角圆角独立面板，与对话区边界更清晰）
         self._apply_background_style()
         # 折叠态直接隐藏：让 splitter handle 一并消失，避免 0 宽容器留下拖拽缝
@@ -594,7 +591,15 @@ class CardContainer(QWidget):
         """
         super().resizeEvent(event)
         if self._dock_splitter is not None and not self._overlay_mode:
-            # 延迟到 resize 传播链结束（self 尺寸已更新）再检查，避免重入
+            self._schedule_fit(event)
+
+    def _schedule_fit(self, event):
+        # 横向开合只改变底栏宽度，不影响纵向空间。隐藏容器没有需要恢复的槽位。
+        if self._host_animates or self.isHidden():
+            return
+        old, new = event.oldSize(), event.size()
+        changed = old.width() != new.width() if self._horizontal else old.height() != new.height()
+        if changed:
             self._fit_timer.start(0)
 
     def _ensure_splitter_fits(self):
@@ -716,7 +721,7 @@ class CardContainer(QWidget):
         # 延迟到当前 show 事件处理完成后再展开（此时布局已激活）
         # not isHidden()：容器自身隐藏期间被 setVisible(True) 的卡片
         # isVisible()/WA_WState_Visible 均为 False，但 isHidden() 能正确反映意图
-        if any(not w.isHidden() for w in self._cards.values()):
+        if not self._host_animates and any(not w.isHidden() for w in self._cards.values()):
             self._schedule_expand(source="resize")
 
     def _is_expanded(self) -> bool:
@@ -825,6 +830,23 @@ class CardContainer(QWidget):
                 return
         self._do_expand()
 
+    def _sync_sidebar_content(self, visible: bool):
+        """侧栏只上报内容宽度。两个 splitter 的尺寸和动画都由同一个宿主分配。"""
+        if not visible:
+            if not self.isHidden():
+                # 宽度只在用户拖动内外把手时记忆，窗口过窄或动画中途关闭不能覆盖它。
+                self.hide()
+                self.setMinimumWidth(0)
+                self.setMaximumWidth(0)
+            return
+        self.setMaximumWidth(self._EXPAND_MAX)
+        floor = max(self._dock_min(), self._visible_cards_min_axis())
+        self.setMinimumWidth(floor)
+        remembered = self._visible_dock_mem_size()
+        desired = remembered or max(self._DOCK_DEFAULT_W, self._axis_natural())
+        self._last_expand_target = max(floor, desired)
+        self.show()
+
     def _do_expand(self):
         """执行展开/折叠动画（200ms 缓动，OutCubic）
 
@@ -832,8 +854,10 @@ class CardContainer(QWidget):
         则跳过动画、直接 snap 到目标高度，避免容器高度在拖拽过程中滞后于卡片内容。
         """
         has_visible = any(not w.isHidden() for w in self._cards.values())
-        # 左侧栏已由宿主同步驱动两个 splitter。再做容器动画会让关闭先空等一轮。
-        skip_anim = self._host_animates or self._should_skip_animation()
+        if self._host_animates:
+            self._sync_sidebar_content(has_visible)
+            return
+        skip_anim = self._should_skip_animation()
         # 可见卡片是否要求高度严格跟随内容（dock 模式下按 sizeHint 收缩）
         follow_content = self._visible_cards_follow_content()
 
@@ -1224,7 +1248,7 @@ class CardContainer(QWidget):
             # 宿主 splitter 几何变化（窗口缩放 / 对话区变化）。容器自身尺寸可能未
             # 变（空间被对话区吸收）故其 resizeEvent 不触发；此处对齐驱动
             # _ensure_splitter_fits：溢出压缩 + 空间富余时恢复 dock 记忆尺寸。
-            self._fit_timer.start(0)
+            self._schedule_fit(event)
             return False
         if obj in getattr(self, "_cards", {}).values():
             if event.type() == QEvent.Hide:
@@ -1236,9 +1260,15 @@ class CardContainer(QWidget):
                 # 延迟到下一事件循环执行：hide 事件传播链中同步调用 _schedule_expand
                 # 可能在对象销毁阶段重入崩溃；延迟后由事件循环串行处理，
                 # 且 QTimer 随容器销毁自动失效，不会在析构后回调。
-                QTimer.singleShot(0, self._schedule_expand)
+                if self._host_animates:
+                    # 与 CardManager 的隐藏通知合并，直接隐藏控件时仍能独立收起。
+                    self._schedule_expand(source="resize")
+                else:
+                    QTimer.singleShot(0, self._schedule_expand)
                 return False
             if event.type() == QEvent.Resize:
+                if self._host_animates:
+                    return False  # 宿主已按终宽分配，子卡几何变化不是新的展开请求
                 # 动画运行时，卡片 Resize 是动画自身级联副作用（容器撑大 → 卡片撑大），
                 # 若触发 _schedule_expand → _do_expand 会取消进行中的动画并重启，
                 # 形成"动画→Resize→打断→重启→Resize→..."的自激循环，导致高度抖动。

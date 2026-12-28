@@ -201,6 +201,74 @@ def test_capability_card_reveals_stable_page_and_closes_without_second_animation
 
 
 @pytest.mark.ui
+def test_sidebar_owns_layout_and_only_remembers_manual_width(ui_app, qtbot, monkeypatch):
+    """单次开合只操作左栏，首次布局即终宽，临时挤压不覆盖拖拽记忆。"""
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.utils.design_tokens import Animations
+
+    tm, chat = ui_app["tm"], ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
+    reg = UIPluginRegistry.get_instance()
+    slot, container = tm._global_left_wrapper, tm._global_left_container
+    key = "test-sidebar-owner"
+    original = tm.size()
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    tm.set_workbench_visible(False, animate=False)
+    tm.resize(1430, 780)
+    qtbot.waitUntil(slot.isHidden)
+    widths, layouts = [], []
+
+    class Panel(_DockCard):
+        def resizeEvent(self, event):
+            widths.append(event.size().width())
+            super().resizeEvent(event)
+
+    def watch(dock, label):
+        expand = dock._do_expand
+
+        def record():
+            layouts.append(label)
+            expand()
+
+        monkeypatch.setattr(dock, "_do_expand", record)
+
+    def show():
+        reg.toggle_floating_card(key)
+        qtbot.waitUntil(lambda: slot.isVisible() and slot.width() > 0 and not slot._host_animating)
+
+    def hide():
+        reg.toggle_floating_card(key)
+        qtbot.waitUntil(slot.isHidden)
+
+    try:
+        reg.register_floating_card(key, key, Panel, "left", title="侧栏布局")
+        watch(container, "left")
+        watch(tm._global_bottom_container, "bottom")
+        show()
+        assert container._dock_splitter is tm._sidebar_splitter
+        assert layouts == ["left"]
+        assert widths and all(abs(w - widths[-1]) <= 4 for w in widths)
+        before = slot.width()
+        tm._on_splitter_manually_moved(tm._splitter.sizes()[0] + 90, 1)
+        tm._on_splitter_idle()
+        qtbot.waitUntil(lambda: slot.width() > before)
+        manual = slot.width()
+        hide()
+        assert layouts == ["left", "left"]
+        tm.resize(740, 780)
+        show()
+        assert slot.width() < manual
+        hide()
+        tm.resize(1430, 780)
+        show()
+        assert abs(slot.width() - manual) <= 4
+        hide()
+    finally:
+        reg.unload_plugin(key)
+        tm.resize(original)
+
+
+@pytest.mark.ui
 def test_reopen_left_card_before_exit_finishes(ui_app, qtbot, monkeypatch):
     from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
     from plugins.qt_frontend.utils.design_tokens import Animations
@@ -221,12 +289,14 @@ def test_reopen_left_card_before_exit_finishes(ui_app, qtbot, monkeypatch):
         qtbot.waitUntil(lambda: slot.width() > 100)
         qtbot.waitUntil(lambda: not tm._left_card_anim.state())
         expanded = slot.width()
+        full_duration = tm._left_card_anim.duration()
         reg.toggle_floating_card(card_id)
         qtbot.waitUntil(lambda: slot._pending_host_hide)
         tm._left_card_anim.setCurrentTime(60)
         assert 0 < slot.width() < expanded
         reg.toggle_floating_card(card_id)
         qtbot.waitUntil(lambda: not slot._pending_host_hide and not tm._left_card_anim.state())
+        assert tm._left_card_anim.duration() < full_duration
         assert tm._tab_panel._left_card_present and slot.isVisible()
         assert abs(slot.width() - expanded) <= 4
         reg.toggle_floating_card(card_id)

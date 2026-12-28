@@ -543,3 +543,114 @@ def test_input_suggest_targets_owning_window_input_only(qtbot, monkeypatch):
 
     # window_id 对应的当前会话与 session_id 不符时拒绝显示
     assert begin_on_a(window_id="win-B", session_id="sess-A") is None
+
+
+def test_suggestion_tab_hint_pill_reappears_after_accept_and_wraps_into_view(flow, suggestions, qtbot):
+    """像素级实拍：按过一次 Tab 采纳后新推荐仍画『按 Tab 采纳』胶囊；超长推荐胶囊换行且不被框底裁切。"""
+    from PyQt5.QtGui import QImage, QPainter
+    from PyQt5.QtWidgets import QApplication
+
+    area, _, _, _, reply = suggestions
+
+    def render_with_hint(enabled: bool):
+        area._suggestion_hint = enabled
+        area.repaint()
+        QApplication.processEvents()
+        img = QImage(area.viewport().size(), QImage.Format_ARGB32)
+        img.fill(0)
+        painter = QPainter(img)
+        area.viewport().render(painter)
+        painter.end()
+        return img
+
+    area.setFixedWidth(430)
+    area.show()
+
+    # 1) 第一次推荐：正常画胶囊，并按 Tab 采纳
+    reply("先检查缓存池的释放逻辑")
+    qtbot.waitUntil(lambda: bool(area._suggestion_text), timeout=3000)
+    qtbot.keyClick(area, Qt.Key_Tab)
+    qtbot.keyRelease(area, Qt.Key_Tab)
+    assert area.toPlainText() != ""
+
+    # 2) 再收到长推荐（超宽必折行）：开/关 hint 渲染差分像素必须大于 0 且在 viewport 范围内
+    long_reply = (
+        "考虑到目前数据库连接池在高并发写入下依然会出现锁竞争问题，建议先把空闲连接的保活心跳间隔缩短到十秒，"
+        "同时针对慢查询接口补一组完整的延迟基线压测，拿到对比数据后再决定兜底策略。"
+    )
+    area.clear()
+    reply(long_reply)
+    qtbot.waitUntil(lambda: area._suggestion_text == long_reply, timeout=3000)
+    box = area._suggestion_hint_box()
+    assert box is not None
+    _h, _f, r = box
+    QApplication.processEvents()
+    img_on = render_with_hint(True)
+    img_off = render_with_hint(False)
+    area._suggestion_hint = True
+
+    cols = []
+    rows = []
+    for y in range(img_on.height()):
+        for x in range(img_on.width()):
+            if img_on.pixel(x, y) != img_off.pixel(x, y):
+                cols.append(x)
+                rows.append(y)
+    assert len(cols) > 30, f"渲染开/关推荐胶囊像素差只有 {len(cols)} 个，胶囊没有真正画出来"
+    assert min(cols) >= int(r.x()) - 3 and max(cols) <= int(r.right()) + 3
+    assert min(rows) >= int(r.y()) - 3 and max(rows) <= int(r.bottom()) + 3
+    assert r.top() >= 0 and r.bottom() <= area.viewport().height(),         f"胶囊超出输入框底边: pill.bottom={r.bottom()}, viewport.height={area.viewport().height()}"
+
+
+def test_rebinding_same_session_restores_ghost(flow, suggestions, qtbot):
+    mw = flow["mw"]
+    area, calls, _, _, reply = suggestions
+    reply("把内存也列出来")
+    qtbot.waitUntil(lambda: area._suggestion_text == "把内存也列出来")
+    mw._display_current_session()
+    qtbot.waitUntil(lambda: area._suggestion_text == "把内存也列出来", timeout=1400)
+    assert len(calls) == 1
+
+
+def test_reopen_after_temporary_input_block(flow, suggestions, qtbot):
+    mw = flow["mw"]
+    sid = mw._current_session_id
+    area, calls, _, _, reply = suggestions
+    reply("再试一次")
+    qtbot.waitUntil(lambda: area._suggestion_text == "再试一次")
+    _open_history(flow, "ui-predict-temp-block")
+    mw._switch_to_session_by_id(sid)
+    area.setReadOnly(True)
+    qtbot.wait(180)
+    assert not area._suggestion_text
+    area.setReadOnly(False)
+    qtbot.waitUntil(lambda: area._suggestion_text == "再试一次", timeout=1400)
+    assert len(calls) == 1
+
+
+def test_restore_after_plugin_reload(flow, suggestions, qtbot):
+    area, calls, _, registry, reply = suggestions
+    reply("把这组数据也对比一下")
+    qtbot.waitUntil(lambda: area._suggestion_text == "把这组数据也对比一下")
+    assert registry.unload_plugin("system-follow-up")
+    assert not area._suggestion_text
+    assert registry.load_plugin("system-follow-up", Path(__file__).resolve().parents[2] / "plugins/system-follow-up")
+    qtbot.waitUntil(lambda: area._suggestion_text == "把这组数据也对比一下", timeout=1600)
+    assert len(calls) == 1
+
+
+def test_transient_failure_retries_without_switch(suggestions, monkeypatch, qtbot):
+    import httpx
+
+    area, calls, _, _, reply = suggestions
+
+    def flaky(client, **kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise httpx.ConnectError("SSL: UNEXPECTED_EOF_WHILE_READING")
+        return '{"suggestion":"再测峰值"}'
+
+    monkeypatch.setattr("plugins.foundation.utils.http_client.chat_completion_text", flaky)
+    reply()
+    qtbot.waitUntil(lambda: area._suggestion_text == "再测峰值", timeout=3000)
+    assert len(calls) == 2

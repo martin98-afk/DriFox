@@ -726,6 +726,7 @@ def _model_complete(host: Any):
         *,
         history: list[dict] | None = None,
         cancelled: Callable[[], bool] | None = None,
+        retry_transient: bool = False,
     ) -> str:
         """prompt 两种形态：
 
@@ -806,9 +807,10 @@ def _model_complete(host: Any):
             # 轻量补全不继承主对话的深度思考预算。保留普通 Chat 的 SDK 路径和多模态参数。
             cfg.update({"模型名称": model_name, "温度": temperature, "思考模式": False})
             target = completion_target(cfg)
+            attempts = 2 if retry_transient else 1
             if target is not None and target != "openai_chat":
                 with isolated_completion(
-                    cfg, session_id, is_cancelled, timeout=timeout, attempts=1, raise_on_failure=True, target=target
+                    cfg, session_id, is_cancelled, timeout=timeout, attempts=attempts, raise_on_failure=True, target=target
                 ) as generate:
                     return generate(SummaryRequest(messages, max_tokens))
 
@@ -818,14 +820,24 @@ def _model_complete(host: Any):
                 timeout=timeout,
                 extra_headers=resolve_extra_headers(cfg, session_id),
             )
+
+            def generate_chat():
+                return http_client.chat_completion_text(
+                    client,
+                    model=model_name,
+                    messages=messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                )
+
             try:
-                with RequestControl(is_cancelled, timeout, attempts=1).activate():
-                    return http_client.chat_completion_text(
-                        client,
-                        model=model_name,
-                        messages=messages,
-                        temperature=temperature,
-                        max_tokens=max_tokens,
+                with RequestControl(is_cancelled, timeout, attempts=attempts).activate():
+                    if not retry_transient:
+                        return generate_chat()
+                    from ..core.workers.error_handler.retry_helper import create_api_call_with_retry
+
+                    return create_api_call_with_retry(
+                        client, generate_chat, max_retries=attempts, retry_delay=0.5, cancel_check=is_cancelled
                     )
             finally:
                 # 每次代答都新建 client，不关就按调用次数泄连接池

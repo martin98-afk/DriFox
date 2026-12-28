@@ -15,8 +15,7 @@ class InspectorTabs(QTabBar):
         self.setElideMode(Qt.ElideNone)
         self.setUsesScrollButtons(True)
         self.setCursor(Qt.PointingHandCursor)
-        # 首次测量就用本机字体，避免先解析不存在的默认字体再换回系统字体。
-        self.set_palette(ThemePalette(font_family=self.font().family()))
+        self.set_palette(ThemePalette())
 
     def set_palette(self, pal):
         self._pal = pal

@@ -27,12 +27,13 @@
 from __future__ import annotations
 
 import re
+import sys
 import time
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Dict, Optional, Tuple
 
-from PyQt5.QtGui import QColor
+from PyQt5.QtGui import QColor, QFontDatabase, QGuiApplication
 
 _RGBA_RE = re.compile(r"rgba?\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)\s*(?:,\s*([0-9.]+)\s*)?\)", re.I)
 
@@ -165,6 +166,16 @@ def css(color: QColor, alpha: Optional[int] = None) -> str:
     return f"rgba({c.red()}, {c.green()}, {c.blue()}, {c.alpha() / 255:.3g})"
 
 
+def _system_family(*, fixed: bool = False) -> str:
+    # 字体族会被 QSS 当成单个名称。首帧避免让 Qt 为不存在的字体建立整张别名表。
+    if not fixed and sys.platform == "win32":
+        return "Microsoft YaHei UI"
+    if not isinstance(QGuiApplication.instance(), QGuiApplication):
+        return "monospace" if fixed else "sans-serif"
+    role = QFontDatabase.FixedFont if fixed else QFontDatabase.GeneralFont
+    return QFontDatabase.systemFont(role).family()
+
+
 @dataclass
 class ThemePalette:
     """统一主题色板 — 三个面板共用，保证「同一语义色处处一致」。
@@ -187,11 +198,9 @@ class ThemePalette:
     warning: QColor = field(default_factory=lambda: QColor("#E0AF68"))
     success: QColor = field(default_factory=lambda: QColor("#9ECE6A"))
     track: QColor = field(default_factory=lambda: QColor(255, 255, 255, 18))
-    # ⚠️ ui 字体族必须是**系统字体**（ctx.font_family），否则整个面板会掉回
-    # Qt 默认字体，跟主程序其它界面不是一套（用户反馈「全部字体都没应用系统字体」）。
-    font_family: str = "Segoe UI"
-    # 仅代码 / JSON / 数字列使用；逗号分隔 → Qt 按序回退
-    mono_family: str = "Cascadia Mono, Consolas, Courier New, monospace"
+    # 检查器使用平台界面字体，代码、JSON 和数字列使用等宽字体。
+    font_family: str = field(default_factory=_system_family)
+    mono_family: str = field(default_factory=lambda: _system_family(fixed=True))
     font_px: int = 13
 
     # ── 构造 ──

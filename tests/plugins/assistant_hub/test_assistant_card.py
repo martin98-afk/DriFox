@@ -91,6 +91,8 @@ def test_card_construct_and_bind(tmp_path, monkeypatch):
     assert card._active_aid == "build"
     assert card._name_label.text() == "DriFox"
 
+    refreshed = []
+    monkeypatch.setattr(card, "_refresh_memory", refreshed.append)
     # 新建第二个 → 切换
     b = mgr.create("二号")
     card._reload_all(select_aid=b.id)
@@ -102,6 +104,8 @@ def test_card_construct_and_bind(tmp_path, monkeypatch):
     card._reload_all(select_aid=b.id)
     assert card._active_aid == b.id
     assert mgr.has(b.id)
+    _APP.processEvents()
+    assert refreshed == [b.id]
 
 
 def test_card_persona_change(tmp_path):

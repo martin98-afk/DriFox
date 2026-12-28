@@ -3,7 +3,7 @@
   "name": "system-follow-up",
   "display_name": {"zh": "追问推荐"},
   "description": "回复完成后，在空输入框中预测下一句话。按 Tab 采纳并编辑，可单独指定生成模型。",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "author": {"name": "DriFoxx Team"},
   "homepage": "https://github.com/martin98-afk/DriFox",
   "license": "GPL-3.0-or-later",
@@ -17,6 +17,7 @@
     "model.enumerate",
     "session.read",
     "session.history",
+    "storage.data_dir",
     "stream.subscribe",
     "ui.events",
     "input.suggest"

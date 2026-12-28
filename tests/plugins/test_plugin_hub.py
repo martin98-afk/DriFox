@@ -134,6 +134,18 @@ def test_installed_entries_and_theme_refresh_via_ui_event_bus(hub, monkeypatch):
     theme.assert_called_once_with()
 
 
+def test_hidden_entry_changes_refresh_once_on_reopen(hub, monkeypatch):
+    page = hub.page
+    payload = Mock(wraps=page._payload)
+    monkeypatch.setattr(page, "_payload", payload)
+    page.hide()
+    for _ in range(10):
+        page._on_entries_changed({})
+    payload.assert_not_called()
+    page.show_card()
+    payload.assert_called_once_with()
+
+
 def test_context_menu_and_search_blur_outside_without_swallowing_click(hub, qtbot):
     js = hub.js
     hub.point(".hub-open .hub-title", Qt.MouseButton.RightButton)

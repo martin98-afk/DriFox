@@ -486,6 +486,9 @@ class SendableTextEdit(TextEdit):
             self._suggestion_close(dismissed=dismissed)
 
     def set_suggestion_text(self, text: str):
+        # 新收到一条推荐时一并恢复「按 Tab 采纳」胶囊提示（之前采纳过的标志不应泄漏给下一批）。
+        if text and text != self._suggestion_candidate:
+            self._suggestion_hint = True
         self._suggestion_candidate = text
         self._sync_suggestion_visibility()
 
@@ -495,18 +498,49 @@ class SendableTextEdit(TextEdit):
         if text and not self.can_suggest():
             text = ""
         if self._suggestion_text != text:
+            self._suggestion_hint = True
             self._suggestion_text = text
             self._fit_input_tip()
             self._adjust_height_to_content()
             self.viewport().update()
 
+    def _suggestion_wrap_width(self) -> int:
+        cursor = self.cursorRect()
+        margin = int(self.document().documentMargin())
+        width = self.viewport().width() - (cursor.right() + 1) - margin
+        if self.send_btn.parent() is self and self.send_btn.isVisible():
+            width = min(width, self.send_btn.x() - self.viewport().x() - (cursor.right() + 1) - 6)
+        return max(1, width)
+
+    def _suggestion_hint_box(self) -> tuple[str, QFont, QRectF] | None:
+        """计算「按 Tab 采纳」胶囊的位置与盒尺寸。长推荐放不下时移到文字下方另起一行，绝不静默丢弃。"""
+        layout = self._suggestion_layout
+        if not layout or not layout.lineCount() or not self._suggestion_text:
+            return None
+        font = self.font()
+        font.setPixelSize(max(10, self.fontMetrics().height() * 2 // 3))
+        hint = "按 Tab 采纳"
+        text_w = QFontMetrics(font).horizontalAdvance(hint)
+        width = text_w + 14
+        line = layout.lineAt(layout.lineCount() - 1)
+        margin = self.document().documentMargin()
+        wrap_width = self._suggestion_wrap_width()
+        left_in_row = line.naturalTextWidth() + 6
+        if left_in_row + width <= wrap_width:
+            box = QRectF(line.x() + left_in_row, line.y(), width, line.height())
+        else:
+            x = line.x()
+            if line.y() == layout.lineAt(0).y():
+                x = margin
+            y = layout.boundingRect().bottom() + 4.0
+            box = QRectF(x, y, width, line.height())
+        return hint, font, box
+
     def _layout_suggestion(self):
-        # 独立排版，不改文档、光标、撤销栈或草稿。窄窗口也能看全采纳的内容。
+        # 独立排版，不改文档、光标、撤销栈或草稿。窄窗口也能看全采纳的内容与胶囊提示。
         cursor = self.cursorRect()
         x = cursor.right() + 1
-        width = self.viewport().width() - x - int(self.document().documentMargin())
-        if self.send_btn.parent() is self and self.send_btn.isVisible():
-            width = min(width, self.send_btn.x() - self.viewport().x() - x - 6)
+        width = self._suggestion_wrap_width()
         layout = QTextLayout(self._suggestion_text, self.font())
         options = QTextOption()
         options.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
@@ -521,6 +555,23 @@ class SendableTextEdit(TextEdit):
         layout.endLayout()
         self._suggestion_layout = layout
 
+    def _paint_suggestion_hint(self, painter):
+        info = self._suggestion_hint_box()
+        if not info:
+            return
+        hint, font, box = info
+        painter.setRenderHint(QPainter.Antialiasing)
+        color = QColor(Colors.TEXT_MUTED)
+        text_color = QColor(Colors.INPUT_TEXT)
+        fill = QColor(text_color)
+        fill.setAlpha(22)
+        painter.setBrush(fill)
+        painter.setPen(QPen(QColor(text_color.red(), text_color.green(), text_color.blue(), 36), 1))
+        painter.drawRoundedRect(box, 6, 6)
+        painter.setBrush(Qt.NoBrush)
+        painter.setFont(font)
+        painter.drawText(box, Qt.AlignCenter, hint)
+
     def paintEvent(self, event):
         super().paintEvent(event)
         layout = self._suggestion_layout
@@ -530,25 +581,8 @@ class SendableTextEdit(TextEdit):
         color = QColor(Colors.TEXT_MUTED)
         painter.setPen(color)
         layout.draw(painter, QPointF())
-        line = layout.lineAt(layout.lineCount() - 1)
         if self._suggestion_hint:
-            hint = "按 Tab 采纳"
-            font = self.font()
-            font.setPixelSize(max(10, self.fontMetrics().height() * 2 // 3))
-            width = QFontMetrics(font).horizontalAdvance(hint) + 14
-            left = line.naturalTextWidth() + 6
-            if left + width <= line.width():
-                box = QRectF(line.x() + left, line.y(), width, line.height())
-                painter.setRenderHint(QPainter.Antialiasing)
-                fill = QColor(Colors.INPUT_TEXT)
-                fill.setAlpha(10)
-                painter.setBrush(fill)
-                painter.setPen(Qt.NoPen)
-                painter.drawRoundedRect(box, 7, 7)
-                color.setAlpha(175)
-                painter.setPen(color)
-                painter.setFont(font)
-                painter.drawText(box, Qt.AlignCenter, hint)
+            self._paint_suggestion_hint(painter)
         painter.end()
 
     def _fit_input_tip(self) -> None:
@@ -2365,6 +2399,10 @@ class SendableTextEdit(TextEdit):
             content_height = max(int(doc.size().height()) + 14, self.single_line_height())
         if self._suggestion_layout:
             last = self._suggestion_layout.boundingRect().bottom()
+            if self._suggestion_hint:
+                hint_info = self._suggestion_hint_box()
+                if hint_info is not None:
+                    last = max(last + self.cursorRect().y(), hint_info[2].bottom())
             content_height = max(content_height, math.ceil(last + doc.documentMargin()) + 14)
         new_height = max(44, min(300, content_height))
 
@@ -2666,7 +2704,6 @@ class SendableTextEdit(TextEdit):
             if event.key() in (Qt.Key_Tab, Qt.Key_Right, Qt.Key_Return, Qt.Key_Enter):
                 if not event.isAutoRepeat():
                     text = self._suggestion_text
-                    self._suggestion_hint = False
                     self._suggestion_enter_held = event.key() in (Qt.Key_Return, Qt.Key_Enter)
                     self.insertPlainText(text)
                 event.accept()
