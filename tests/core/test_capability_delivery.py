@@ -1,6 +1,7 @@
 """只替换模型传输，覆盖推荐、搜索、中转、执行、流式交付及落库。"""
 
 import json
+from copy import deepcopy
 from importlib import import_module
 from types import SimpleNamespace
 
@@ -43,9 +44,11 @@ def run(lab, monkeypatch, tmp_path, qapp):
         before = json.dumps(worker.tools)
         assert TARGET not in before
         requests, streamed, errors, final = [], [], [], []
+        last_request = []
 
         def model(messages, **kwargs):
             requests.append(str(messages))
+            last_request[:] = deepcopy(messages)
             item = sequence[len(requests) - 1]
             if isinstance(item, str):
                 worker._response_chunks.append(item)
@@ -77,6 +80,8 @@ def run(lab, monkeypatch, tmp_path, qapp):
         saved = [m.get("content") for m in session.messages if m.get("role") == "assistant"]
         return SimpleNamespace(
             requests=requests,
+            last_request=last_request,
+            history=session.get_context_messages(),
             answer=final[0],
             saved=str(saved),
             activity=activity,

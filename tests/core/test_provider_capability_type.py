@@ -149,3 +149,24 @@ def test_resolve_capability_type_declaration_wins_over_stale_disk_snapshot(monke
         "provider_name": "某视频服务商",
         "capability_type": "image_generation",
     }) == "video_generation"
+
+
+@pytest.mark.parametrize("new", [False, True])
+def test_collision_retry_never_changes_target_or_draft(new):
+    saved = {}
+    first = {"API_URL": "http://localhost/v1", "API_KEY": "first"}
+    second = {"API_URL": "http://localhost/v1", "API_KEY": "second"}
+    first_id = apply_provider_save(saved, first, "A", is_new=True)
+    second_id = apply_provider_save(saved, second, "B", is_new=True)
+    draft = dict(first, config_id=first_id if new else second_id, name="另一个连接")
+    before = draft.copy()
+    for _ in range(2):
+        with pytest.raises(ProviderConfigCollision):
+            apply_provider_save(saved, draft, "C", is_new=new)
+        assert draft == before
+        assert saved == {first_id: first, second_id: second}
+    draft["API_KEY"] = "changed"
+    corrected = apply_provider_save(saved, draft, "C", is_new=new)
+    assert saved[first_id] == first
+    assert (second_id in saved) == new
+    assert saved[corrected]["name"] == "另一个连接"

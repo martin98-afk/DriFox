@@ -257,6 +257,10 @@ def publish_store(caps, read, write):
 
 #### 服务依赖另一个服务
 
+同一轮同步通知中，多项服务由同一个上游派生时，宿主先按下游到上游的顺序清理旧资源，再合并本轮待启动的订阅。例如，一个面板将多个格式转换器声明为可选依赖，上游替换时，无须为每个转换器的短暂缺席重建面板。整批撤回且没有替代实现时，面板仍会按最终可用项进入降级状态。跨线程排队、分次保存和异步任务属于不同的执行时段，不保证合为一次回调。
+
+通过 `provide_many` 发布的同组服务共用授权与上游依赖检查。试载准备和正式提交各核对一次，每个服务 ID 仍单独检查归属。提交前撤销其中一项授权，整组候选都不能发布。
+
 中间插件 `renderer` 声明 `service.data-store:read` 和 `service.renderer:format`。在 `register_ui` 取得能力池后调用下面的函数。
 
 ```python
@@ -393,9 +397,11 @@ drifox_zero.capabilities.pool.CapabilityDenied:
 | `model.set` | **high** | 设置当前窗口的服务商与模型（只改窗口实例态，不写全局默认）；`window_id` 参数可定向到指定窗口 |
 | `provider.list` | low | 已配置服务商清单（id / 名称 / 模型数，**不含密钥与 URL**） |
 | `model.enumerate` | low | 指定服务商的可选模型列表（含视觉 / 思考能力标记） |
-| `model.complete` | medium | 用当前 / 指定模型做一次性补全（不带工具与历史上下文，消耗 token），返回完整文本；`prompt` 支持纯文本或 content blocks（多模态） |
+| `model.complete` | medium | 用当前 / 指定模型做一次性补全（不带工具，不自动读取历史，消耗 token），返回完整文本；`prompt` 支持纯文本或 content blocks（多模态） |
 
 > `model.complete` 是插件「要一段模型输出、不需要完整对话栈」的唯一正确入口：请求头由宿主 `resolve_extra_headers` 统一组装（OpenCode 的 `x-opencode-session`、服务商伪装头）。插件自建 client 会漏掉这层，OpenCode 网关直接 400 `MissingSessionID`。
+
+可选参数 `history` 接受由调用方提供的纯文本用户和助手消息，只保留 `role` 与 `content`，插入在系统提示和本次 `prompt` 之间。`cancelled` 接受线程安全的无参回调，返回真时中止请求。插件补全沿用目标模型的协议选择。普通 Chat 使用兼容接口，Anthropic Messages、Responses 等使用对应的隔离传输和动态认证头。轻量补全不主动开启深度思考，不改变会话的思考设置。指定追问生成模型时，按该模型自己的服务商和协议发送。
 
 ### 服务商
 
@@ -498,11 +504,21 @@ handle["close"]()
 | `input.read` | medium | 输入框文本与附件列表 |
 | `input.write` | medium | 写入输入框文本 |
 | `input.subscribe` | medium | 订阅当前输入框的编辑和补全事件 |
+| `input.suggest` | medium | 在空输入框显示可采纳的影子推荐 |
 
 - `read()` 保留 `text` 和 `attachments`。`read(with_scope=True)` 额外返回 `available`、`window_id` 和 `session_id`，异步写回前应重新读取，核对原会话和草稿。
-- `write(text, append=False, focus=True, preserve_mentions=True)` 把替换或追加合并为一次可撤销操作，保留原始附件引用。`write("", focus_only=True)` 只恢复焦点。两种写法都只操作绑定的输入框，缺失时抛出 `RuntimeError`。原有的普通写入行为保持不变。
+- `write(text, append=False, focus=True, preserve_mentions=True)` 把替换或追加合并为一次可撤销操作，保留原始附件引用。仅在附件栏的文件不会被额外插入正文，撤销后仍留在附件栏。`write("", focus_only=True)` 只恢复焦点。两种写法都只操作绑定的输入框，缺失时抛出 `RuntimeError`。原有的普通写入行为保持不变。
 - `sub = pool["input.subscribe"](changed=on_edit, completion=on_hint)` 的两个回调都不带参数。内容由单独的 `input.read` 获取。面板隐藏时调用 `sub.close()`，卸载或撤权时宿主也会解绑。
 - 工具栏按钮的左右键回调都能从 `ctx["capabilities"]` 取当前窗口的授权能力。没有上下文的 UI 命令可用 SDK `pool_for(plugin=PLUGIN_NAME, surface="ui", active=True)` 在调用时绑定当前对话窗口。没有可用窗口时返回 `None`。此选项不能与显式 `host` 同用。
+
+#### 追问推荐
+
+内置插件 `system-follow-up` 可在插件管理里单独停用。在「追问推荐 → 追问生成模型」中指定服务商和模型，留空跟随当前会话。每次预测独立调用一次 `model.complete`。通过 `session.read` 读取当前会话，选取最近最多 8 轮、合计不超过 12000 字符的用户和助手文字，保留角色和长消息首尾。不传系统提示、工具结果、附件块、内部投递和思考块。预测请求不使用工具，不写入原会话，超时 20 秒，输出上限 1536 token（包含服务端可能消耗的推理用量）。
+
+- **实时预测**。当前会话成功结束且无需续发时，Qt 在主线程发布 `session.reply_ready`，携带 `window_id`、`session_id` 和 `seq`。插件通过 `pool_for(surface="ui", active=True)` 获取当前窗口能力池，核对会话。目标不匹配、已有草稿或附件、正在组字、运行中或有排队请求时跳过生成。
+- **再次打开会话**。收到 `session_bound` 或 `tab_switched` 时优先查内存缓存，按会话、轮次、模型设置和对话内容判断能否复用。最多保留 64 个会话各自的最后一条结果。没有缓存时，停留约 650 毫秒后才补生成，快速切换时只处理最后一次。默认开启「打开历史会话时补全推荐」，关闭后仍可使用缓存和实时预测。未完成的回复、失败或停止的当前轮次不补生成。
+- **预测结果**。按用户语气预测一句最可能直接输入的短句。首选 `{"suggestion":"再测内存"}` 或 `{"suggestion":null}`，兼容仅返回单行文字的模型。无明确后续意图时留空，超时、异常或不合法结果不展示。明确返回空推荐或用户按 Esc 拒绝时，本轮在缓存有效期间不再提示。
+- **输入框交互**。`show = pool["input.suggest"](window_id=wid, session_id=sid, on_close=callback)` 返回主线程展示回调，不满足条件时返回 `None`。`show(text)` 展示一条纯文本，`show("")` 释放。可选的 `on_close(dismissed)` 在释放时通知调用方取消请求，仅用户按 Esc 拒绝时为真。恢复缓存时可传 `allow_draft=True`，有草稿时只保存候选。编辑或组字时暂时隐藏，清空、撤销采纳或取消组字后恢复，不重复请求。切换会话、添加附件、开始新一轮或卸载时旧回调失效。按 Tab、方向右键或回车采纳为可撤销的草稿，再按回车才发送。旧版 `<ask>` 只在渲染时隐藏，不改历史记录。
 
 ### 智能体
 

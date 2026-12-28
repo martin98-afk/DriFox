@@ -293,10 +293,18 @@ def prepare_swap(registry, retired, candidates):
         if registry._entries.get(key) is publication.batch.entries[key]
     }
     incoming = {}
+    publications = {}
+
+    def validate(publication, cid):
+        if not publication._live() or not publication._dependencies_live(publication.trial_entries):
+            raise RuntimeError(f"试载服务 {cid} 已失效")
+
     for scope in candidates:
         for key, publication in (scope.publications or {}).items():
-            if not publication._live() or not publication._dependencies_live(publication.trial_entries):
-                raise RuntimeError(f"试载服务 {key[0]} 已失效")
+            # 整组共享授权上限和依赖链。每阶段各查一次，归属冲突仍逐个 ID 核对。
+            if publication not in publications:
+                validate(publication, key[0])
+                publications[publication] = key[0]
             current = registry._entries.get(key)
             if key in incoming or (current is not None and current is not before.get(key)):
                 raise RuntimeError(f"服务 {key[0]} 已被占用")
@@ -304,8 +312,10 @@ def prepare_swap(registry, retired, candidates):
 
     def commit():
         # 组件注册表替换允许重入。若分支已被关闭或服务被第三方取代，不能复活已撤销的绑定。
-        for key, publication in incoming.items():
-            if not publication._live() or registry._entries.get(key) is not before.get(key):
+        for publication, cid in publications.items():
+            validate(publication, cid)
+        for key in incoming:
+            if registry._entries.get(key) is not before.get(key):
                 raise RuntimeError(f"试载服务 {key[0]} 已失效")
         changed = {}
         effects = {}
@@ -314,9 +324,10 @@ def prepare_swap(registry, retired, candidates):
                 del registry._entries[key]
                 changed.setdefault(key[1], set()).add(key[0])
                 effects.update(registry._effects.get(key, {}))
-        for key, publication in incoming.items():
+        for publication in publications:
             publication.trial_entries = None
             publication.scope.pending_setups.pop(publication._activate, None)
+        for key, publication in incoming.items():
             entry = publication.batch.entries[key]
             if key in before and turns.has_sessions():
                 old = before[key].publication()

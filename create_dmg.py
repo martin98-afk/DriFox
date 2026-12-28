@@ -30,7 +30,7 @@ def build_dmg():
 
     # DMG 配置
     settings = {
-        "format": "ULFO",
+        "format": "ULMO",
         "compression_level": 9,
         "files": [
             (app_path, "Drifox.app"),

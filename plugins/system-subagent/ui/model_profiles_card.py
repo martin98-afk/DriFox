@@ -15,12 +15,14 @@ import json
 import re
 from typing import Any, Dict, List, Optional
 
-from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor
-from PyQt5.QtWidgets import QHBoxLayout, QLabel, QLineEdit, QVBoxLayout, QWidget
+from PyQt5.QtWidgets import QHBoxLayout, QLabel, QLineEdit, QScrollArea, QVBoxLayout, QWidget
 from drifox_zero.sdk import (
     BodyLabel,
     CaptionLabel,
+    ConfirmDialog,
+    PrimaryPushButton,
     StrongBodyLabel,
     SwitchButton,
     TransparentPushButton,
@@ -36,7 +38,7 @@ _PLUGIN_NAME = "system-subagent"
 # 与 plugins.conversation_engine.contracts.subagent._PROFILE_ID_RE 同口径：小写字母开头，最长 48
 _ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,47}$")
 _FOLLOW_UNIFIED = "跟随统一模型"
-_MODEL_MIN_W = 320
+_MODEL_MIN_W = 140
 # 等级 → 色条色相：只用 13 个内置主题都提供的 token（tag_green 仅 true-black
 # 有，用它会退化成与 high 同色）。靠色相而非透明度区分，浅底/深底都能一眼分辨。
 _TIER_TAG = {
@@ -210,7 +212,8 @@ class _ProfileRow(QWidget):
         else:
             badge = QLabel(self._profile["id"], self)
             badge.setObjectName("subagentProfileId")
-            badge.setToolTip("档案 ID，派发工具参数里使用，创建后不可修改")
+            badge.setMaximumWidth(110)
+            badge.setToolTip(f"档案 ID 为 {self._profile['id']}，创建后不可修改")
             title_row.addWidget(badge)
 
         self._name = QLineEdit(self._profile.get("label", ""), self)
@@ -229,7 +232,10 @@ class _ProfileRow(QWidget):
         right = QHBoxLayout()
         right.setContentsMargins(0, 0, 0, 0)
         right.setSpacing(4)
-        layout.addLayout(right, 2)
+        if self._is_new:
+            text.addLayout(right)
+        else:
+            layout.addLayout(right, 2)
 
         self._model = ModelPickerRow(tree, follow_label=_FOLLOW_UNIFIED, parent=self)
         # 不固定宽度：固定值会把「服务商 + 模型名」截成半截，右列拉伸后能看全
@@ -238,26 +244,36 @@ class _ProfileRow(QWidget):
         right.addWidget(self._model, 1)
 
         if self._is_new:
-            confirm = TransparentToolButton(get_icon("check"), self)
-            confirm.setFixedSize(26, 26)
-            confirm.setToolTip("保存")
+            confirm = PrimaryPushButton("保存", self)
             confirm.clicked.connect(lambda: self.saved.emit(self._data()))
-            cancel = TransparentToolButton(get_icon("关闭"), self)
-            cancel.setFixedSize(26, 26)
-            cancel.setToolTip("取消")
+            cancel = TransparentPushButton("取消", self)
             cancel.clicked.connect(lambda: self.cancelled.emit())
-            right.addWidget(confirm)
             right.addWidget(cancel)
+            right.addWidget(confirm)
+            for box in (self._name, self._desc, self._id_edit):
+                box.returnPressed.connect(confirm.click)
         else:
             # 常驻可见：删除是高频动作，藏进 hover 等于只给鼠标留路径
             remove = TransparentToolButton(get_icon("删除"), self)
             remove.setFixedSize(26, 26)
             remove.setToolTip("删除该档案")
-            remove.clicked.connect(lambda: self.removed.emit(self._profile["id"]))
+            remove.clicked.connect(self._confirm_remove)
             right.addWidget(remove)
             self._name.editingFinished.connect(self._commit)
             self._desc.editingFinished.connect(self._commit)
             self._model.valueChanged.connect(lambda _value: self._commit())
+
+    def _confirm_remove(self):
+        name = self._name.text().strip() or self._profile["id"]
+        dialog = ConfirmDialog(
+            title="删除模型档案",
+            content=f"确定删除「{name}」吗？引用这个档案的任务可能需要重新选择模型。",
+            confirm_text="删除",
+            cancel_text="取消",
+            parent=self.window(),
+        )
+        dialog.confirmed.connect(lambda: self.removed.emit(self._profile["id"]))
+        dialog.exec_()
 
     def _qss(self, colors) -> str:
         tier = _tier_color(colors, self._profile["id"])
@@ -497,6 +513,8 @@ class ModelProfilesCard(QWidget):
                 widget.setParent(None)
                 widget.deleteLater()
         self._editor = None
+        self._error.hide()
+        self._add_button.show()
         for profile in self._profiles:
             row = _ProfileRow(profile, self._tree, parent=self._rows_host)
             row.changed.connect(self._on_row_changed)
@@ -528,11 +546,24 @@ class ModelProfilesCard(QWidget):
         self._editor.saved.connect(self._commit_new)
         self._editor.cancelled.connect(self._cancel_new)
         self._rows_layout.addWidget(self._editor)
+        self._add_button.hide()
+        self._editor._name.setFocus()
+        # 外层设置页会在下一次布局时重新计算滚动范围，等范围更新再显示编辑行。
+        QTimer.singleShot(50, self._reveal_editor)
+
+    def _reveal_editor(self):
+        if self._editor is None:
+            return
+        area = self.parentWidget()
+        while area and not isinstance(area, QScrollArea):
+            area = area.parentWidget()
+        if area:
+            area.ensureWidgetVisible(self._error if self._error.isVisible() else self._editor, 0, 24)
 
     def _commit_new(self, data: Dict[str, str]) -> None:
         profile_id = data["id"]
         if not _ID_RE.fullmatch(profile_id):
-            self._show_error("ID 需小写字母开头，只能含小写字母、数字、下划线和短横线")
+            self._show_error("档案 ID 最长 48 个字符，需用英文字母开头，可含数字、下划线和短横线。")
             return
         if any(p["id"] == profile_id for p in self._profiles):
             self._show_error(f"ID「{profile_id}」已存在")
@@ -548,6 +579,7 @@ class ModelProfilesCard(QWidget):
         self._editor.setParent(None)
         self._editor.deleteLater()
         self._editor = None
+        self._add_button.show()
         self._error.setVisible(False)
 
     def _remove_profile(self, profile_id: str) -> None:
@@ -563,6 +595,10 @@ class ModelProfilesCard(QWidget):
     def _show_error(self, message: str) -> None:
         self._error.setText(message)
         self._error.setVisible(True)
+        if self._editor is not None:
+            self._editor._id_edit.setFocus()
+            self._editor._id_edit.selectAll()
+            QTimer.singleShot(50, self._reveal_editor)
 
     # ── 主题 ────────────────────────────────────────────
 

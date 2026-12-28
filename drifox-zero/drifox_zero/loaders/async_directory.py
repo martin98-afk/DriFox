@@ -231,6 +231,36 @@ class Directory:
             raise RuntimeError(f"{info.name} 注册期间清单或源码已改变，放弃本次发布")
         return False
 
+    async def reload_process(self, worker, plugin):
+        """同清单换代也必须等到真实结果。健康检查期间再次保存或取消都不能迟到发布。"""
+        from .process_service import ServiceError
+
+        def validate():
+            current = self.manager._read(plugin.name)
+            if (
+                current is None
+                or current.revision != plugin.revision
+                or current._manifest_digest != plugin._manifest_digest
+            ):
+                raise RuntimeError("试载期间独立服务已变更或取消")
+
+        ticket = worker.request_reload(validate=validate)
+        try:
+            await asyncio.to_thread(worker._settled.wait)
+        except asyncio.CancelledError:
+            worker.cancel_reload(ticket)
+            raise
+        state = worker.snapshot()
+        if not state["ready"] or state["generation"] != ticket or state["error"]:
+            raise ServiceError(f"{plugin.name} 独立服务试载失败 {state['error']}")
+
+    def retire_process(self, worker):
+        worker.close()
+        self._on_loop(self._join_process, worker)
+
+    def _join_process(self, worker):
+        self.pending.add(self.loop.create_task(asyncio.to_thread(worker.join)))
+
     async def recheck(self):
         expected = self.expected
 

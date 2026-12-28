@@ -42,6 +42,11 @@ function call(method, args) {
 }
 
 function setView(fields) {
+    // 清除筛选、查看更多等操作会直接设置搜索词，取消仍在等待的旧输入。
+    if (fields && fields.query !== undefined && searchTimer) {
+        clearTimeout(searchTimer);
+        searchTimer = null;
+    }
     return call('set_view', fields || {});
 }
 
@@ -1258,12 +1263,22 @@ function renderBrowseContent() {
             || (state.active_tags || []).length
             || state.sources_filtered
             || (state.active_sources || []).length
-            || state.source_filter
-            || (state.sort && state.sort !== 'default'));
+            || state.source_filter);
         if (dirty) {
             browseContent.appendChild(emptyNode(
                 'inbox', '没有匹配的插件', '试试调整搜索词或筛选条件。',
                 '清除筛选', clearFilters,
+            ));
+        } else if (state.has_market_data && state.filter === 'updates') {
+            browseContent.appendChild(emptyNode(
+                'inbox', '暂无可用更新', '当前市场没有检测到新版本。',
+                '查看已安装插件', () => setView({ filter: 'installed' }),
+            ));
+        } else if (state.has_market_data && ['installed', 'uninstalled'].includes(state.filter)) {
+            const installed = state.filter === 'installed';
+            browseContent.appendChild(emptyNode(
+                'inbox', installed ? '还没有安装插件' : '当前列出的插件均已安装',
+                '可以在全部插件中查看详情。', '浏览全部插件', () => setView({ filter: 'all' }),
             ));
         } else {
             browseContent.appendChild(emptyNode(
@@ -1338,6 +1353,7 @@ function applyBrowse() {
     };
     for (const key of Object.keys(segNodes)) {
         segNodes[key].classList.toggle('on', key === f);
+        segNodes[key].setAttribute('aria-pressed', String(key === f));
     }
     for (const key of Object.keys(segCounts)) {
         const span = segCounts[key];
@@ -1644,6 +1660,11 @@ function onTabClick(key) {
 
 function onSearchInput(value) {
     if (searchTimer) clearTimeout(searchTimer);
+    if (!value) {
+        searchTimer = null;
+        setView({ query: '' });
+        return;
+    }
     searchTimer = setTimeout(() => {
         searchTimer = null;
         if (!state) return;

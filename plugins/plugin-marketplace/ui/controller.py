@@ -1015,6 +1015,17 @@ class MarketplaceController(QObject):
             matched.sort(key=lambda p: (p.get("name", "") or "").lower(), reverse=True)
         elif mode == "downloads":
             matched.sort(key=lambda p: p.get("downloads", 0) or 0, reverse=True)
+        elif query := self._query.strip().lower():
+            # 仅调整默认搜索顺序，同一优先级沿用市场顺序，保留简介和标签命中。
+            def relevance(plugin):
+                names = (plugin["name"].lower(), _display_name(plugin).lower())
+                if query in names:
+                    return 0
+                if any(name.startswith(query) for name in names):
+                    return 1
+                return 2 if any(query in name for name in names) else 3
+
+            matched.sort(key=relevance)
 
     def _rebuild_explore(self) -> None:
         """精选分组：随机 3 个分类，每组按下载量 Top N；无分类兜底「全部插件」"""
@@ -2334,6 +2345,8 @@ class MarketplaceController(QObject):
         ]
         if process["sandbox"] == "scoped":
             fields.append("受限计算（实验）")
+        elif process["sandbox"] == "wasi":
+            fields.append("WASI 只读沙箱")
         if process["error"]:
             fields.append(f"最近异常 {process['error']}")
         return " · ".join(fields)

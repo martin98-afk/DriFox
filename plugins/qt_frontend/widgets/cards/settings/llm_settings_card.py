@@ -220,40 +220,13 @@ def _theme_preview_source(entry: dict) -> tuple:
     return source, stamp
 
 
-def _theme_preview_cached(entry: dict) -> str | None:
-    """查缓存：命中返回 data URI（空串 = 无图），未命中返回 None。
-
-    切页首屏只查缓存不现解码：二十来张图同步解码 + 缩放 + 编码实测阻塞
-    主线程 500ms+（2026-12-22 watchdog 栈顶 image.save），改为分帧加载后
-    由 ``_theme_preview_load`` 补齐。
-    """
-    source, stamp = _theme_preview_source(entry)
-    if not source:
-        return ""
-    cached = _THEME_PREVIEW_CACHE.get(source)
-    if cached is not None and cached[0] == stamp:
-        return cached[1]
-    return None
-
-
-def _theme_preview_load(entry: dict) -> str:
-    """主题背景图 -> 内联 data URI（解码 + 缩放 + 编码并写缓存）。
-
-    Servo 无 qrc scheme，只能用 data URI。路径解析复用主题卡的
-    ``_resolve_theme_image_source``：qrc 路径直接用、相对路径按主题目录拼接，
-    否则 ``./img.png`` 这类引用整片取不到图。
-    """
+def _decode_theme_preview(source: str) -> str:
+    """工作线程只用 QImage 和局部缓冲区，不访问主题管理器、缓存或控件。"""
     import base64
 
     from PyQt5.QtCore import QBuffer, QIODevice, Qt
     from PyQt5.QtGui import QImage
 
-    source, stamp = _theme_preview_source(entry)
-    if not source:
-        return ""
-    cached = _THEME_PREVIEW_CACHE.get(source)
-    if cached is not None and cached[0] == stamp:
-        return cached[1]
     image = QImage(source)
     if image.isNull():
         return ""
@@ -266,17 +239,66 @@ def _theme_preview_load(entry: dict) -> str:
     fmt = "PNG" if image.hasAlphaChannel() else "JPEG"
     if not image.save(buffer, fmt, -1 if fmt == "PNG" else 82):
         return ""
-    uri = f"data:image/{fmt.lower()};base64," + base64.b64encode(bytes(buffer.data())).decode("ascii")
-    _THEME_PREVIEW_CACHE[source] = (stamp, uri)
-    return uri
+    return f"data:image/{fmt.lower()};base64," + base64.b64encode(bytes(buffer.data())).decode("ascii")
 
 
-def _theme_preview_uri(entry: dict) -> str:
-    """同步取主题预览图（缓存优先，未命中现解码；仅兼容旧调用点）。"""
-    cached = _theme_preview_cached(entry)
-    if cached is not None:
-        return cached
-    return _theme_preview_load(entry)
+class _ThemePreviews(QObject):
+    """每个外观页只在可见时派发一张图。切换模式时用新列表替换待办，旧结果按图源匹配。"""
+
+    decoded = pyqtSignal(object, str)
+
+    def __init__(self, page):
+        super().__init__(page)
+        self._page = page
+        self._pending = {}
+        self._busy = False
+        self.decoded.connect(self._receive, Qt.QueuedConnection)
+        page.installEventFilter(self)
+
+    def replace(self, pending):
+        self._pending = pending
+        self._start_next()
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Show:
+            self._start_next()
+        return False
+
+    def _start_next(self):
+        if self._busy or not self._pending or not self._page.isVisible():
+            return
+        import weakref
+
+        from PyQt5.QtCore import QThreadPool
+
+        key = next(iter(self._pending))
+        owner = weakref.ref(self)
+        self._busy = True
+
+        def decode():
+            try:
+                uri = _decode_theme_preview(key[0])
+            except Exception:
+                logger.exception("主题预览解码失败")
+                uri = ""
+            queue = owner()
+            if queue is not None:
+                try:
+                    queue.decoded.emit(key, uri)
+                except RuntimeError:
+                    pass  # 页面已销毁
+
+        QThreadPool.globalInstance().start(decode)
+
+    def _receive(self, key, uri):
+        self._busy = False
+        values = self._pending.pop(key, ())
+        if uri and values:
+            source, stamp = key
+            _THEME_PREVIEW_CACHE[source] = (stamp, uri)
+            for value in values:
+                self._page.set_swatch_image("theme_style", value, uri)
+        self._start_next()
 
 
 class _HookListBridge(QObject):
@@ -1742,15 +1764,17 @@ class CapabilityActions:
 
         event = hook.get("_event", "")
         command = hook_effective_command(hook)
-        content = "确定要删除此 Hook 吗？"
+        name = hook.get("statusMessage") or hook.get("name") or hook.get("description")
+        content = f"确定删除「{name}」吗？" if name else "确定删除这条自动操作吗？"
         if event:
-            content += f"\n触发事件: {HOOK_EVENT_DISPLAY_NAMES.get(event, event)}"
+            content += f"\n触发时机　{HOOK_EVENT_DISPLAY_NAMES.get(event, event)}"
         if command:
-            content += f"\n命令: {command[:60] + ('…' if len(command) > 60 else '')}"
+            kind = {"python": "Python 脚本", "prompt": "提示词", "http": "请求地址"}.get(hook.get("type"), "命令")
+            content += f"\n{kind}　{command[:60] + ('…' if len(command) > 60 else '')}"
 
         confirmed = [False]
         dialog = ConfirmDialog(
-            title="删除 Hook",
+            title="删除钩子",
             content=content,
             confirm_text="删除",
             cancel_text="取消",
@@ -3058,7 +3082,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                 {
                     # 页面标题已是「供应商」，区块不再重复一层标题
                     "title": "",
-                    "desc": "添加模型服务后，点击已配置的供应商即可设为默认。",
+                    "desc": "点击供应商可设为默认。要切换当前对话的模型，请点击输入框下方的模型名称。",
                     "rows": [
                         {
                             "type": "providers",
@@ -4525,6 +4549,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             writers=self._appearance_writers(),
             parent=self,
         )
+        self._theme_previews = _ThemePreviews(self.appearanceWebSection)
+        self._theme_previews.replace(self._pending_previews)
         appearance_layout.addWidget(self.appearanceWebSection)
         appearance_layout.addStretch(1)
 
@@ -4778,14 +4804,13 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
     def _theme_swatch_options(self) -> list:
         """当前深浅模式下的主题色块：在主题渐变底上叠加预览图
 
-        预览图只查缓存，未命中的条目入分帧队列异步解码（同步解码 20+ 张
-        阻塞切页 500ms+）；加载完成后由 ``_theme_preview_tick`` 推给页面。
+        首屏直接使用渐变色。相同图源只解码一次，完成后补齐所有引用它的主题。
         """
         from .theme_style_card import collect_theme_entries
 
         is_light = bool(self.cfg.ui_light_mode.value)
         options = []
-        pending = []
+        pending = {}
         for entry in collect_theme_entries(is_light):
             start = entry.get("grad_start") or entry.get("accent")
             end = entry.get("grad_end") or entry.get("accent")
@@ -4797,10 +4822,14 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                 badges.append("video")
             if entry.get("has_music"):
                 badges.append("music")
-            image = _theme_preview_cached(entry)
-            if image is None:
-                image = ""
-                pending.append((entry["id"], entry))
+            source, stamp = _theme_preview_source(entry)
+            image = ""
+            if source:
+                cached = _THEME_PREVIEW_CACHE.get(source)
+                if cached is not None and cached[0] == stamp:
+                    image = cached[1]
+                else:
+                    pending.setdefault((source, stamp), []).append(entry["id"])
             options.append(
                 {
                     "value": entry["id"],
@@ -4811,52 +4840,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                     "image": image,
                 }
             )
-        if pending:
-            self._queue_theme_previews(pending)
+        self._pending_previews = pending
         return options
-
-    def _queue_theme_previews(self, entries: list) -> None:
-        """未命中缓存的预览图入队，逐张分帧解码（每帧一张，让出事件循环）"""
-        try:
-            pending = self.__dict__.setdefault("_theme_preview_pending", [])
-            queued = self.__dict__.setdefault("_theme_preview_queued", set())
-            for value, entry in entries:
-                source, stamp = _theme_preview_source(entry)
-                if not source:
-                    continue
-                key = (source, stamp)
-                if key in queued:
-                    continue
-                queued.add(key)
-                pending.append((value, entry, key))
-            if pending and not self.__dict__.get("_theme_preview_ticking", False):
-                self.__dict__["_theme_preview_ticking"] = True
-                QTimer.singleShot(0, self._theme_preview_tick)
-        except RuntimeError:
-            pass
-
-    def _theme_preview_tick(self) -> None:
-        """逐张解码预览图并推给外观页（页面未建/未就绪时 schema 已同步更新）"""
-        try:
-            pending = self.__dict__.get("_theme_preview_pending") or []
-            if not pending:
-                self.__dict__["_theme_preview_ticking"] = False
-                return
-            value, entry, key = pending.pop(0)
-            self.__dict__.get("_theme_preview_queued", set()).discard(key)
-            uri = _theme_preview_load(entry)
-            page = self.__dict__.get("appearanceWebSection")
-            if uri and page is not None:
-                try:
-                    page.set_swatch_image("theme_style", value, uri)
-                except RuntimeError:
-                    pass
-            if pending:
-                QTimer.singleShot(0, self._theme_preview_tick)
-            else:
-                self.__dict__["_theme_preview_ticking"] = False
-        except RuntimeError:
-            self.__dict__["_theme_preview_ticking"] = False
 
     def _font_options(self) -> list:
         """系统字体列表；空值 = 跟随系统"""
@@ -5862,7 +5847,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             if options != self._agent_runtime_options:
                 self._agent_runtime_options = options
                 self.commonWebSection.set_options("agent_runtime", options)
-        if tab_id == "appearance":
+        # 首次进入由下方懒建页面时读取选项。只有已建好的页面才需要补齐插件变化。
+        if tab_id == "appearance" and "appearance" in self._page_ready:
             from ....startup_animation import animation_options
 
             options = animation_options()
@@ -6758,6 +6744,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             options=self._theme_swatch_options() if refresh_swatches else None,
             music=self._music_section(),
         )
+        if refresh_swatches and "_theme_previews" in self.__dict__:
+            self._theme_previews.replace(self._pending_previews)
 
     def _on_toggled(self, enabled: bool):
         """仅用户操作允许请求提权，取消时交给通用页恢复原值。"""

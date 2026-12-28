@@ -4868,3 +4868,31 @@ export QT_QPA_PLATFORM=offscreen DRIFOX_UI_VISIBLE=0 DRIFOX_DATA_DIR="$(mktemp -
 .venv/bin/python -m pytest -q -m ui tests/ui/test_rapid_session_render.py
 .venv/bin/python -m pytest -qs tests/perf/test_start_search_cost.py tests/perf/test_settings_options.py::test_palette_switch_with_long_names tests/perf/test_ui_feedback_costs.py::test_markdown_conversion
 ```
+
+### 2026-12-28 · 外观设置、长回复测高和密集搜索
+
+在 macOS、Python 3.14.6、Qt offscreen 和本地 Servo 上测量。局部对照各启动三个独立进程，取各轮结果的中位数，单位为 ms。
+
+| 操作 | 改动前 | 改动后 |
+| --- | ---: | ---: |
+| 12 张 3840 × 2160 PNG 预览加载期间，8 ms 主线程心跳的最大间隔 | 24.11 | 9.19 |
+| 切页至 12 项预览数据补齐 | 208.47 | 198.25 |
+| 4.8 万字符混排回复完成后，连续 24 次 reportHeight 的脚本耗时中位数 | 0.83 | 0.01 |
+| 5 万条含表情与英文的记录，构建首部、中部、尾部搜索选区，单轮各 13 次 | 4.06 / 4.24 / 4.20 | 2.02 / 2.42 / 1.98 |
+
+先修复外观页首次打开时读取未初始化选项的异常，再对照预览加载。图片在后台串行解码，相同图源共用结果，页面隐藏时暂停派发。外观选项的焦点与选中状态分开，方向键只移动焦点，回车或空格确认。主题切换支持中途反向，倒计时隐藏或结束后停止刷新，两者遵循减少动效设置。
+
+长回复复用内容统计，正文变更后重新计算，布局高度仍按当前尺寸测量。复制与保存共用一份代码数据，样本 HTML 从 401943 减至 379195 字节，正文长度 46308、高度 53083 px 保持相同。搜索按不重叠命中缩小定位范围，保留正则回退和 UTF-16 选区。脚本耗时不包含完整排版和显示。
+
+窄窗停靠工作台会自动收起历史侧栏。设置页覆盖窗口时，关闭工作台可能只恢复分隔条宽度，列表仍处于折叠状态。现已在恢复宽度时同步侧栏状态，并保留手动收起和左卡占位逻辑。按设置首开、切换主题、搜索设置、历史搜索和热重载的顺序复测，14 项通过。本机 MCP 测试通过独立 HTTP 客户端直连回环地址，避免系统代理造成超时。
+
+整窗回放 40 轮会话和 48000 字符本地模拟输出，覆盖启动输入、首绘、切换、导航、滚动、流式、调宽和历史。前后均未观测到 50 ms 以上的主线程心跳间隔，最大间隔 23.4 → 27.6 ms。历史页稳定时间中位数 262.9 → 262.1 ms。流式结束至高度稳定由 669.6 增至 770.0 ms，单独复测三次为 672.8、681.9、670.6 ms。探针约每 100 ms 采样一次。260 字输入每键 P95 为 0.93 → 0.77 ms。整窗测试期间有并行工作区改动和其他测试进程，无法据此确认端到端提速。未测试原生桌面合成、实体输入设备或在线模型。
+
+```bash
+export QT_QPA_PLATFORM=offscreen DRIFOX_UI_VISIBLE=0 DRIFOX_DATA_DIR="$(mktemp -d)"
+.venv/bin/python -m pytest -qs -m ui tests/ui/test_theme_preview_load.py
+.venv/bin/python -m pytest -qs tests/perf/test_code_reply_cost.py tests/perf/test_dense_log_search.py
+.venv/bin/python -m pytest -q tests/widgets/test_settings_visual_layout.py tests/widgets/test_theme_and_countdown_motion.py
+.venv/bin/python -u benchmarks/bench_scene_fluency.py --scenes startup_input,first_paint,switch,navigation,scroll,stream,layout,history --session-rounds 40 --stream-chars 48000 --rounds 2
+.venv/bin/python benchmarks/bench_typing.py --chars 260 --with-mention
+```

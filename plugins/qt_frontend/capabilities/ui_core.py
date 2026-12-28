@@ -711,6 +711,73 @@ def _input_read(host: Any):
     return read
 
 
+def _input_suggest(host: Any, ctx: Any):
+    """为一次异步预测保留空输入框。返回只能展示建议的回调，失效后不可重用。"""
+    from drifox_zero.capabilities.injection import BoundResource
+    from PyQt5 import sip
+
+    def begin(*, window_id: str, session_id: str, on_close=None, allow_draft=False):
+        area = getattr(host, "input_area", None)
+
+        def eligible():
+            return (
+                area is not None
+                and not sip.isdeleted(area)
+                and not getattr(host, "_is_destroyed", False)
+                and area is getattr(host, "input_area", None)
+                and window_id == getattr(host, "_window_id", None)
+                and session_id == getattr(host, "_current_session_id", None)
+                and not getattr(host, "_attachments", None)
+            )
+
+        # 默认只在空输入框发起。恢复已有推荐时可以先缓存，清空草稿后再展示。
+        if not window_id or not session_id or not eligible():
+            return None
+        if not area.can_suggest() and not (allow_draft and area.can_suggest(allow_draft=True)):
+            return None
+        backend = getattr(host, "backend", None)
+        if backend is not None:
+            snapshot = backend.session_snapshot(session_id)
+            if any(snapshot.get(k) for k in ("running", "queued", "pending")):
+                return None
+        area.dismiss_suggestion()
+        rejected = False
+
+        def release():
+            if not sip.isdeleted(area) and area._suggestion_close is close:
+                area._suggestion_close = None
+                area.set_suggestion_text("")
+                area.destroyed.disconnect(close)
+
+            if on_close is not None:
+                on_close(rejected)
+
+        dispose = BoundResource(ctx, "input.suggest", release).close
+
+        def close(*_, dismissed=False):
+            nonlocal rejected
+            rejected = dismissed
+            dispose()
+
+        area._suggestion_close = close
+        area.destroyed.connect(close)
+
+        def show(text: str) -> bool:
+            if not eligible() or area._suggestion_close is not close:
+                close()
+                return False
+            text = text.strip()
+            if not text or len(text) > 160 or not text.isprintable():
+                close()
+                return False
+            area.set_suggestion_text(text)
+            return True
+
+        return show
+
+    return begin
+
+
 def _input_write(host: Any):
     """写入输入框文本并聚焦（可选追加模式）。
 
@@ -1645,6 +1712,7 @@ def register(registry) -> None:
     registry.register("ui.session_preview", _ui_session_preview, surface="ui", owner="qt_frontend")
     registry.register("input.subscribe", _input_subscribe, surface="ui", owner="qt_frontend")
     registry.register("input.read", _input_read, surface="ui", owner="qt_frontend")
+    registry.register("input.suggest", _input_suggest, surface="ui", owner="qt_frontend")
     registry.register("input.write", _input_write, surface="ui", owner="qt_frontend")
     registry.register("ui.notify", _ui_notify, surface="ui", owner="qt_frontend")
     registry.register("ui.widgets.edge_navigator", _ui_edge_navigator, surface="ui", owner="qt_frontend")

@@ -97,6 +97,7 @@ _PERMISSION_TITLES = {
     "window.current": "获取当前窗口的会话、项目和工作目录等信息",
     "input.read": "读取输入框里的文字和附件列表",
     "input.write": "向输入框写入文字",
+    "input.suggest": "在空输入框中显示可采纳的推荐",
     "provider.list": "查看供应商和模型数量，不含密钥和网址",
     "model.enumerate": "查看可选模型和支持的功能",
     "model.config": "读取完整模型配置，包括明文 API 密钥",

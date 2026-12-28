@@ -353,7 +353,7 @@ def query_downloads(limit: int = 100) -> List[dict]:
         conn = _get_conn()
         rows = conn.execute(
             "SELECT id, url, path, state, bytes_received, bytes_total, created_at "
-            "FROM downloads ORDER BY created_at DESC LIMIT ?",
+            "FROM downloads ORDER BY created_at DESC, id DESC LIMIT ?",
             (limit,),
         ).fetchall()
         conn.close()

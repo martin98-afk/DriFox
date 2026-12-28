@@ -1,34 +1,18 @@
-"""追问（<ask>）收拢渲染回归测试。
-
-追问由模型分散输出，渲染时统一摘除、去重，在文末拼成「你可以继续问」区块。
-这里锁住该行为：只影响卡片渲染，不改消息本体。
-"""
-
-import re
+"""旧版追问只在渲染时隐藏，不生成卡片尾部推荐。"""
 
 from plugins.qt_frontend.widgets.message_card import _inject_context_links, _render_markdown_to_html_cached_impl
 
 
-def test_asks_moved_to_tail_block():
-    """正文里/末尾的 <ask> 全部摘除，只在文末保留一个区块。"""
+def test_legacy_asks_hidden_without_affecting_body():
     src = "先说结论。\n\n顺带一提，<ask>打包体积会涨吗</ask> 这点要注意。\n\n- <ask>行尾检查能关吗</ask>\n"
     out = _inject_context_links(src)
-    assert out.count('<div class="ask-suggest">') == 1
-    assert out.count('data-type="ask"') == 2
-    # 区块必须是最后一段
-    assert out.rstrip().endswith("</div>")
-    assert out.index('<div class="ask-suggest">') > out.index("先说结论")
-    # 正文里的标签与空列表项已清理
-    assert "<ask>" not in out
-    assert "这点要注意" in out
+    assert out.strip() == "先说结论。\n\n顺带一提， 这点要注意。"
+    assert "<ask>" in src
 
 
-def test_asks_dedup_keep_order():
-    """重复追问按内容去重，保留首次出现顺序。"""
-    src = "- <ask>怎么回滚</ask>\n- <ask>会影响性能吗</ask>\n- <ask>怎么回滚</ask>\n"
-    out = _inject_context_links(src)
-    assert out.count('data-type="ask"') == 2
-    assert out.index("怎么回滚") < out.index("会影响性能吗")
+def test_all_legacy_asks_hidden_without_dangling_bullets():
+    src = "正文。\n" + "\n".join(f"- <ask>第{i}问</ask>" for i in range(7))
+    assert _inject_context_links(src).strip() == "正文。"
 
 
 def test_empty_ask_tags_removed_without_block():
@@ -44,67 +28,13 @@ def test_ask_inside_code_block_untouched():
     src = "示例：\n\n```\n- <ask>代码里的假追问</ask>\n```\n\n- <ask>真追问</ask>\n"
     out = _inject_context_links(src)
     assert "代码里的假追问</ask>" in out  # 原样留在代码块里
-    assert out.count('data-type="ask"') == 1
-    assert "真追问" in out
+    assert 'data-type="ask"' not in out
+    assert "真追问" not in out
 
 
-def test_placeholder_ask_not_relocated_and_preserved():
-    """模型照抄提示词模板输出的「原话/追问」不产出胶囊，但**原文必须保留**。
-
-    旧行为是「删除且不展示」——正文里这两个词会凭空消失（用户可见丢字）。
-    新不变量：不展示就不许删（宁可残留字面量）。
-    """
+def test_legacy_placeholders_hidden():
     src = "- <ask>原话</ask>\n- <ask>追问</ask>\n- <ask>真的会变吗</ask>\n"
-    out = _inject_context_links(src)
-    assert 'data-type="ask"' in out
-    assert out.count('data-type="ask"') == 1
-    assert "真的会变吗" in out
-    # 占位词原文保留（不丢字），只是不变成胶囊
-    assert "原话" in out
-    assert "追问" in out
-
-
-def test_ask_count_capped():
-    """超量追问只收拢前 4 条，其余**留在原文**（删了不展示 = 丢字）。"""
-    src = "\n".join(f"- <ask>第{i}问</ask>" for i in range(1, 7))
-    out = _inject_context_links(src)
-    assert out.count('data-type="ask"') == 4
-    # 第 5/6 条不再被静默删除
-    assert "第5问" in out
-    assert "第6问" in out
-    assert "第1问" in out
-
-
-def test_never_delete_unshown_ask():
-    """不变量：凡从正文摘走的 <ask> 内容，必须出现在文末区块里。"""
-    src = (
-        "正文段落一。\n\n"
-        "- <ask>原话</ask>\n"
-        "- <ask>问题</ask>\n"
-        "- <ask>第一条真追问</ask>\n"
-        "- <ask>第二条真追问</ask>\n"
-        "- <ask>第三条真追问</ask>\n"
-        "- <ask>第四条真追问</ask>\n"
-        "- <ask>第五条真追问</ask>\n"
-        "\n尾部正文。\n"
-    )
-    out = _inject_context_links(src)
-    block = out[out.index('<div class="ask-suggest">') :]
-    body = out[: out.index('<div class="ask-suggest">')]
-    block_keys = set(re.findall(r'data-content="([^"]*)"', block))
-    # 正文里剩下的字面 <ask> 内容 + 区块内容 = 原文全部 ask 内容
-    body_keys = set(re.findall(r"<ask>(.*?)</ask>", body, re.DOTALL))
-    assert body_keys | block_keys == {
-        "原话",
-        "问题",
-        "第一条真追问",
-        "第二条真追问",
-        "第三条真追问",
-        "第四条真追问",
-        "第五条真追问",
-    }
-    # 正文里没有任何内容被「删掉后不出现在任何地方」
-    assert "尾部正文。" in body
+    assert not _inject_context_links(src).strip()
 
 
 def test_plain_text_unchanged():
@@ -113,12 +43,12 @@ def test_plain_text_unchanged():
     assert _inject_context_links(src) == src
 
 
-def test_block_survives_markdown_convert():
-    """区块 HTML 要能穿过 md.convert 与后续管线（块级 HTML 不被吞）。"""
-    src = "正文结束。\n\n- <ask>要改配置吗</ask>\n"
-    html = _render_markdown_to_html_cached_impl(src)
-    assert 'class="ask-suggest"' in html
-    assert 'class="context-tag" data-type="ask"' in html
+def test_no_legacy_recommendations_in_html():
+    html = _render_markdown_to_html_cached_impl("正文结束。\n\n- <ask>要改配置吗</ask>\n")
+    assert "正文结束。" in html
+    assert "要改配置吗" not in html
+    assert "ask-suggest" not in html
+    assert 'data-type="ask"' not in html
 
 
 # ===== 误匹配熔断：宁可残留字面量，也不能把正文当成"追问内容"摘走 =====
@@ -135,8 +65,8 @@ def test_stray_open_tag_does_not_swallow_body():
     assert "第一段正文" in out
     assert "第二段正文" in out
     assert "标签即可" in out
-    assert out.count('data-type="ask"') == 1
-    assert "要我继续吗" in out
+    assert 'data-type="ask"' not in out
+    assert "要我继续吗" not in out
 
 
 def test_ask_inside_think_block_untouched():
@@ -145,7 +75,7 @@ def test_ask_inside_think_block_untouched():
     out = _inject_context_links(src)
     assert "<think>记住用 <ask> 标签</think>" in out
     assert "正文。" in out
-    assert out.count('data-type="ask"') == 1
+    assert 'data-type="ask"' not in out
 
 
 def test_ask_inside_tool_block_untouched():
@@ -154,7 +84,7 @@ def test_ask_inside_tool_block_untouched():
     out = _inject_context_links(src)
     assert "result: 用 <ask> 标签" in out
     assert "正文。" in out
-    assert out.count('data-type="ask"') == 1
+    assert 'data-type="ask"' not in out
 
 
 def test_ask_inside_inline_code_untouched():
@@ -162,7 +92,7 @@ def test_ask_inside_inline_code_untouched():
     src = "用法：`<ask>问题</ask>` 这样写。\n\n<ask>继续吗</ask>\n"
     out = _inject_context_links(src)
     assert "`<ask>问题</ask>`" in out
-    assert out.count('data-type="ask"') == 1
+    assert 'data-type="ask"' not in out
 
 
 def test_malformed_close_tag_not_an_ask():
@@ -171,7 +101,7 @@ def test_malformed_close_tag_not_an_ask():
     out = _inject_context_links(src)
     assert "<ask>你的问题</ ask>" in out
     assert "正文。" in out
-    assert out.count('data-type="ask"') == 1
+    assert 'data-type="ask"' not in out
 
 
 # ===== 非正文区间保护：这些块里的 <ask> 是示例/卡片正文，摘走 = 丢字 =====
@@ -187,8 +117,8 @@ def test_ask_inside_indented_code_block_untouched():
     out = _inject_context_links(src)
     assert "<ask>问题</ask>" in out
     assert "正文。" in out
-    assert out.count('data-type="ask"') == 1
-    assert "继续吗" in out
+    assert 'data-type="ask"' not in out
+    assert "继续吗" not in out
 
 
 def test_ask_inside_indented_code_block_non_placeholder_untouched():
@@ -220,8 +150,8 @@ def test_ask_inside_system_reminder_untouched():
     src = "<system-reminder>\n格式：\n- <ask>追问内容</ask>\n</system-reminder>\n\n正文。\n\n<ask>继续吗</ask>\n"
     out = _inject_context_links(src)
     assert "<ask>追问内容</ask>" in out
-    assert out.count('data-type="ask"') == 1
-    assert "继续吗" in out
+    assert 'data-type="ask"' not in out
+    assert "继续吗" not in out
 
 
 def test_ask_inside_hook_block_untouched():
@@ -229,7 +159,7 @@ def test_ask_inside_hook_block_untouched():
     src = '<hook event="Stop">\n- <ask>原话</ask>\n</hook>\n\n正文。\n\n<ask>继续吗</ask>\n'
     out = _inject_context_links(src)
     assert "<ask>原话</ask>" in out
-    assert out.count('data-type="ask"') == 1
+    assert 'data-type="ask"' not in out
 
 
 def test_ask_inside_unclosed_fence_untouched():
@@ -240,8 +170,8 @@ def test_ask_inside_unclosed_fence_untouched():
     assert "ask-suggest" not in out
 
 
-def test_real_followups_still_collected_among_examples():
-    """混合场景：代码示例原样保留，真追问照常收拢到文末。"""
+def test_real_followups_hidden_among_examples():
+    """混合场景：代码示例原样保留，旧推荐不再渲染。"""
     src = (
         "格式说明：\n\n"
         "    <ask>示例内容</ask>\n\n"
@@ -252,18 +182,19 @@ def test_real_followups_still_collected_among_examples():
         "- <ask>真追问二</ask>\n"
     )
     out = _inject_context_links(src)
-    assert out.count('data-type="ask"') == 2
+    assert 'data-type="ask"' not in out
     assert "示例内容" in out
     assert "代码里的示例" in out
     assert "行内" in out
-    assert out.index("真追问一") < out.index("真追问二")
+    assert "真追问一" not in out and "真追问二" not in out
+
 
 def test_inline_tag_name_does_not_swallow_followups():
     """正文里写出来的标签名（行内代码里的 `` `<tool>` ``）不得当成未闭合协议块。
 
     回归：表格里出现 `` `<tool>` `` 时，协议块正则把它当成 `<tool>` 开标签、
     一路吞到文末，真正的追问落在「保护区」里被跳过 —— 表现为卡片底部原样
-    冒出 `- <ask>…</ask>` 字面量，收不到追问区块。
+    冒出 `- <ask>…</ask>` 字面量，没有被正确隐藏。
     """
     src = (
         "| 项 | 判定 |\n|---|---|\n"
@@ -273,8 +204,8 @@ def test_inline_tag_name_does_not_swallow_followups():
     )
     out = _inject_context_links(src)
     assert "<ask>" not in out, out
-    assert out.count('data-type="ask"') == 1
-    assert "这轮改动可以提交了吗？" in out
+    assert 'data-type="ask"' not in out
+    assert "这轮改动可以提交了吗？" not in out
 
 
 def test_plain_stream_skips_protocol_scans(monkeypatch):

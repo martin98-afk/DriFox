@@ -20,6 +20,8 @@ from tests.core.test_capability_automatic import direct as direct
 from tests.core.test_capability_delivery import run as run
 from tests.core.test_capability_hint import _worker
 from tests.core.test_capability_learning import lab as lab
+from tests.core.test_codex_context import wire
+from tests.core.test_message_log import store as store
 from tools.eol_guard import write_text_keep_eol as write
 
 
@@ -100,6 +102,7 @@ def test_partial_children_and_failed_write_are_independent(host):
     assert len(state.open) == 2
     record(state, "edit", {"write_verified": True}, source=core, args={"path": "a.txt"})
     assert len(state.open) == 1 and "部分" in state.summary()
+    assert not state.note  # 成功回读后不再重复插入更早的脚本提醒。
     assert "secret" not in repr(vars(state))
 
 
@@ -596,7 +599,7 @@ def test_script_attempt_never_appends_diagnostic_to_summary(host, lab, monkeypat
 
 
 @pytest.mark.parametrize("data", [{"child_failures": 1}, {"result_budget_exhausted": True}])
-def test_worker_script_attempt_preserves_stream_and_history(lab, run, data):
+def test_worker_script_attempt_preserves_stream_and_history(lab, run, data, store):
     name = "programmatic"
     proxy = _PluginRegistryProxy(lab.reg, "system-ptc")
     assert proxy.register(
@@ -610,6 +613,33 @@ def test_worker_script_attempt_preserves_stream_and_history(lab, run, data):
     assert result.answer == draft
     assert "programmatic：只完成了部分操作" not in result.saved + str(result.requests)
     assert result.activity == result.stored_activity == []
+
+    # 下一轮从会话重建。上一轮最后一次请求须完整保留，工具原文不写入诊断。
+    repo = store.session_repo
+    assert repo.save({"session_id": "script", "messages": result.history})
+    history = repo.get_full_messages("script")
+    assert next(m for m in history if m["role"] == "tool")["content"] == "执行结束"
+    followup = [*history, {"role": "user", "content": "继续"}]
+    anthropic = import_module("plugins.system-transports.transports.anthropic_messages")
+    for protocol in ("chat", "responses", "anthropic"):
+        previous = wire(result.last_request, protocol == "responses")[1]
+        current = wire(followup, protocol == "responses")[1]
+        if protocol == "anthropic":
+            previous = anthropic.build_anthropic_messages(previous)[1]
+            current = anthropic.build_anthropic_messages(current)[1]
+        assert json.dumps(previous) == json.dumps(current[: len(previous)])
+        assert str(previous).count("子调用失败或返回内容不完整") == 1
+
+
+def test_script_status_requires_a_paired_receipt_and_keeps_old_history_unchanged(host):
+    _, _, state = host
+    trace = {"child_failures": 1}
+    item = dict(role="tool", name="programmatic", tool_call_id="other", content="raw", success=True, ptc_trace=trace)
+    entry = SimpleNamespace(source="plugin:system-ptc", name="programmatic")
+    state.capture("expected", entry, {}, sdk.ToolResult(True, data=trace), "")
+    state.observe([item])
+    assert wire([item])[1][0]["content"] == "raw"
+    assert trace == {"child_failures": 1} and not state.open
 
 
 def test_script_uncertainty_does_not_mask_real_failed_receipt(host, lab):

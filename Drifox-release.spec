@@ -24,6 +24,7 @@ binaries.extend(native_binaries)
 a = Analysis(
     [str(root / "main.py")],
     pathex=_analysis_pathex(root),
+    hookspath=[str(root / "tools" / "pyinstaller_hooks")],
     binaries=binaries,
     datas=bundle_data,
     hiddenimports=hidden_imports(),
@@ -36,6 +37,8 @@ a.pure[:] = [item for item in a.pure if item[0].split(".", 1)[0] != "plugins"]
 a.datas[:] = [
     item for item in a.datas
     if not (Path(item[0]).parts[0] == "plugins" and "__pycache__" in Path(item[0]).parts)
+    # macOS 生成 Bundle 后，Frameworks 中的翻译目录只是一条指向 Resources 的链接。
+    and not Path(item[0]).is_relative_to("PyQt5/Qt5/translations")
 ]
 pyz = PYZ(a.pure)
 
@@ -43,7 +46,8 @@ icon = str(root / "icons" / "drifox.ico") if sys.platform in ("win32", "darwin")
 arch = os.environ.get("PYINSTALLER_ARCH") or platform.machine()
 options = dict(exclude_binaries=True, icon=icon, target_arch=arch if sys.platform == "darwin" else None)
 gui = EXE(pyz, a.scripts, [], name="Drifox", console=False, **options)
-coll = COLLECT(gui, a.binaries, a.datas, media_runtime, name="Drifox")
+# 只对 Linux ELF 使用 PyInstaller 的 strip，保留其对 .hmac/.chk 校验库的保护。
+coll = COLLECT(gui, a.binaries, a.datas, media_runtime, name="Drifox", strip=sys.platform.startswith("linux"))
 
 if sys.platform == "darwin":
     app = BUNDLE(gui, coll, name="Drifox.app", icon=icon)

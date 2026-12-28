@@ -210,6 +210,10 @@ Codex 的第五题在第二次尝试时中止，未列入总榜。主对话轮�
 
 2026-12-28 · Fox 通过 DriFox 无界面后端运行，使用内置工具和 Hook，未加载个人配置。各端保留自己的系统提示与工具。每个组合仅测一次，并发和网络会影响耗时。[逐题结果与测试方法](benchmarks/harness/LONG_RUNTIME.md) · [原始回执与交付文件](benchmarks/harness/long-deepseek-20261228.jsonl)
 
+**[Fox Runtime 最新复测](benchmarks/harness/FOX_GUIDANCE.md)**　保留编辑必填参数，仅优化同一批工具调用的回传。用 Command Code 的 DeepSeek V4.1 Flash 对照回退版，五题最终通过 **156/160 → 158/160**，整题全对均为 4/5。模型请求 109 → 83 次，累计 54 分 14 秒 → 43 分 44 秒，总 token 6,616,341 → 3,831,741。收益主要在回归设计题。另测九项通用任务均为 9/9，累计耗时增加 14 秒。线路与上方六端测量不同，不能直接并表排名。
+
+[上轮五版对照和回退依据](benchmarks/harness/FOX_DELIVERY.md)保留当时未提速的试验，以及三项文本编辑从 1/3 提升至 3/3 的独立测试。
+
 ## 从源码运行
 
 准备 Git、[uv](https://docs.astral.sh/uv/) 和 Python 3.14 或更高版本。首次运行时，用仓库里的脚本下载匹配的 Servo 宿主。

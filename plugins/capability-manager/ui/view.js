@@ -1836,18 +1836,19 @@ registerPage('capabilities', function (row) {
     }
     function applyImport(){
         if(!importState||importState.busy||!importState.token||!importState.checked.size)return;
+        const current=importState;
         const tabNow=importState.tab;
         const mode=tabNow==='skills'?importState.mode:'copy';
         const ids=Array.from(importState.checked);
         importState.busy=true;refreshImportFoot();
         bridge.invoke('import:apply:'+importState.token+':'+mode+':'+ids.join(','));
         bridge.detail('import','last',res=>{
-            if(!importState)return;
+            if(importState!==current)return;
             const result=read(res);
-            importState.busy=false;
-            importState.checked=new Set();
             bridge.detail('import',tabNow,rescanRaw=>{
-                if(!importState)return;
+                if(importState!==current)return;
+                importState.busy=false;
+                importState.checked=new Set();
                 const fresh=read(rescanRaw);
                 if(!fresh.error){
                     importState.token=fresh.token||importState.token;
@@ -1865,7 +1866,8 @@ registerPage('capabilities', function (row) {
         importHost.hidden=false;importHost.textContent='';
         const which=importState.tab;
         const head=el('div','ca-iphead');
-        head.append(el('h3','',which==='mcp'?'导入 MCP 服务器':'导入技能'),el('span','ca-note','只读本地配置文件；密钥只显示键名，导入只在你勾选后执行'));
+        const hint=which==='mcp'?'只扫描本机配置，仅显示密钥名称。勾选后才会导入。':'从本机发现技能，已存在的技能会自动跳过。';
+        head.append(el('h3','',which==='mcp'?'导入 MCP 服务器':'导入技能'),el('span','ca-note',hint));
         const x=button('',()=>closeImport(),'ca-close');
         x.setAttribute('aria-label','关闭导入面板');x.title='关闭导入面板';
         head.append(x);importHost.append(head);
@@ -1890,7 +1892,8 @@ registerPage('capabilities', function (row) {
                 mb.setAttribute('aria-pressed',String(importState.mode===val));
                 modeRow.append(mb);
             }
-            candSec.append(modeRow);
+            const help=importState.mode==='link'?'原文件更新后同步生效。移动或删除原目录会让链接失效。':'保存独立副本。以后修改原文件不会影响这里的技能。';
+            candSec.append(modeRow,el('p','ca-note',help));
         }
         for(const c of importState.candidates||[]){
             const lab=el('label','ca-ipcand'+(c.exists?' is-disabled':''));
@@ -1913,7 +1916,7 @@ registerPage('capabilities', function (row) {
         body.append(candSec);
         const foot=el('div','ca-ipfoot');
         foot.append(el('span','ca-ipcount','已选 '+importState.checked.size+' 项'));
-        foot.append(button('取消',()=>closeImport()));
+        foot.append(button(importState.result?.imported?'完成':'取消',()=>closeImport()));
         const applyBtn=button('导入所选',()=>applyImport(),'ca-btn primary');
         applyBtn.setAttribute('data-ip-apply','');
         applyBtn.disabled=importState.busy||importState.checked.size===0;

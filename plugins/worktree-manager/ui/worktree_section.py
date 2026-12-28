@@ -18,7 +18,7 @@ import sys
 
 from loguru import logger
 from PyQt5 import sip
-from PyQt5.QtCore import QObject, QRunnable, QThreadPool, Qt, pyqtSignal
+from PyQt5.QtCore import QObject, QRunnable, QSize, QThreadPool, Qt, pyqtSignal
 from PyQt5.QtGui import QPaintEvent
 from PyQt5.QtWidgets import (
     QDialog,
@@ -26,6 +26,7 @@ from PyQt5.QtWidgets import (
     QLabel,
     QPushButton,
     QSizePolicy,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -247,7 +248,7 @@ class _WorktreeTaskWorker(QRunnable):
 
     主线程只发起任务 + 显示进度，git 子进程在后台线程串行执行，
     完成后经 finished/failed 信号回主线程刷新列表，UI 不冻结。
-    顺序依赖（remove→prune→branch -D）由任务内的串行步骤保证。
+    工作树移除成功后再判断分支是否可以删除。
     """
 
     def __init__(self, fn, *args, **kwargs):
@@ -323,8 +324,7 @@ def _find_git_root_for(wt_path: str) -> str:
             r = _git(["rev-parse", "--git-common-dir"], wt_path, timeout=5)
             if r.returncode == 0:
                 common = (r.stdout or "").strip()
-                if "worktrees" in common:
-                    return os.path.dirname(os.path.dirname(common))
+                common = os.path.abspath(os.path.join(wt_path, common))
                 if os.path.isdir(common):
                     return os.path.dirname(common)
         except Exception:
@@ -333,23 +333,22 @@ def _find_git_root_for(wt_path: str) -> str:
 
 
 def _delete_worktree_job(wt_path: str, branch: str) -> bool:
-    """后台线程：串行执行 rev-parse → remove → prune → branch -D（顺序依赖硬约束）"""
+    """只移除干净的工作树，保留主仓库尚未合并的分支。"""
     cwd = _find_git_root_for(wt_path)
-    try:
-        r = _git(["worktree", "remove", wt_path], cwd, timeout=10)
-        if r.returncode != 0:
-            _git(["worktree", "remove", "--force", wt_path], cwd, timeout=10)
-    except Exception as e:
-        logger.warning(f"[Worktree] remove 失败: {e}")
-    try:
-        _git(["worktree", "prune"], cwd, timeout=10)
-    except Exception:
-        pass
+    result = _git(["worktree", "remove", "--", wt_path], cwd, timeout=15)
+    if result.returncode:
+        reason = (result.stderr or result.stdout).strip()
+        status = _git(["status", "--porcelain"], wt_path, timeout=5)
+        if not status.returncode and status.stdout.strip():
+            raise RuntimeError("有未提交的改动或未跟踪的文件。请先提交改动或备份并移走文件，再删除工作树。")
+        raise RuntimeError(f"请检查工作树是否已锁定。\n{reason}")
     if branch and branch != "(detached)":
         try:
-            _git(["branch", "-D", branch], cwd, timeout=10)
-        except Exception as e:
-            logger.info(f"[Worktree] 分支 {branch} 未删除（可能含未合并提交）: {e}")
+            merged = _git(["merge-base", "--is-ancestor", f"refs/heads/{branch}", "HEAD"], cwd)
+            if merged.returncode == 0:
+                _git(["branch", "-d", "--", branch], cwd)
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.info(f"[Worktree] 保留分支 {branch}: {exc}")
     return True
 
 
@@ -572,7 +571,7 @@ class _WorktreeRow(QWidget):
         super().__init__(parent)
         self._wt = wt
         self._is_current = is_current
-        self._del_btn: QLabel = None
+        self._del_btn: QToolButton = None
         self._delete_worker = None
         desc_text = str(getattr(wt, "description", "") or "")
         # 行高按「分支行 + 说明行 + 路径行」逐行累加（每行 17px，间距 1，上下 padding 8）
@@ -712,10 +711,15 @@ class _WorktreeRow(QWidget):
             switch_btn.mousePressEvent = lambda e: self.switched.emit(self._wt.path)
             op_row.addWidget(switch_btn)
 
-        self._del_btn = ThemeIconLabel("删除", 13, self)
+        self._del_btn = QToolButton(self)
+        self._del_btn.setAutoRaise(True)
+        self._del_btn.setFixedSize(26, 24)
+        self._del_btn.setIcon(get_icon("删除"))
+        self._del_btn.setIconSize(QSize(14, 14))
+        self._del_btn.setAccessibleName(f"删除工作树 {self._wt.branch}")
         self._del_btn.setCursor(Qt.PointingHandCursor)
         self._del_btn.setToolTip("删除工作树")
-        self._del_btn.mousePressEvent = lambda e: self._on_delete_click()
+        self._del_btn.clicked.connect(self._on_delete_click)
         op_row.addWidget(self._del_btn)
 
         ops.addLayout(op_row)
@@ -735,13 +739,13 @@ class _WorktreeRow(QWidget):
             content=(
                 f"确定要删除「{os.path.basename(self._wt.path)}」吗？\n"
                 f"{self._wt.path}\n\n"
-                "工作树目录将被一并删除；分支含未合并提交时仅删目录、分支保留。"
+                "有未提交的改动时会停止删除。未合并的分支会保留。"
             ),
             confirm_text="删除",
             cancel_text="取消",
             parent=self.window(),
         )
-        dialog.confirmed.connect(self._do_delete)
+        dialog.confirmed.connect(self._do_delete, Qt.QueuedConnection)
         dialog.exec_()
 
     def _do_delete(self):
@@ -771,8 +775,11 @@ class _WorktreeRow(QWidget):
 
     def _on_delete_failed(self, msg: str):
         logger.warning(f"[Worktree] 删除失败: {msg}")
+        from drifox_zero.sdk import InfoBar
+
         self._del_btn.setEnabled(True)
         self._del_btn.setToolTip("删除工作树")
+        InfoBar.warning("工作树未删除", msg, duration=6000, parent=self.window())
 
 
 class _AddWorktreeRow(QWidget):
@@ -807,35 +814,70 @@ class _AddWorktreeRow(QWidget):
         layout.addWidget(add_label)
 
     def _on_add(self):
-        from drifox_zero.sdk import SingleInputDialog
+        from drifox_zero.sdk import FormDialog, LineEdit
 
-        dialog = SingleInputDialog(
-            title="新建 Worktree",
-            hint=f"从 <b>{self._current_branch}</b> 创建新分支：",
-            default_text=f"{os.path.basename(self._repo_root)}/",
-            confirm_text="下一步",
-            cancel_text="取消",
-            parent=self.window(),
-        )
-        if not dialog.exec_():
-            return
-        branch = dialog.input.text().strip()
-        if not branch:
-            return
+        dialog = FormDialog(self.window())
+        dialog.widget.setFixedWidth(434)
+        dialog.viewLayout.setSpacing(10)
+        dialog.yesButton.setText("创建")
+        title = QLabel("新建工作树")
+        title.setStyleSheet(f"color: {Colors.TEXT_PRIMARY}; {font_size_css(16)} font-weight: 600;")
+        dialog.viewLayout.addWidget(title)
 
-        # 第二步：说明（人工创建可选填，留空即无说明）
-        desc_dialog = SingleInputDialog(
-            title="工作树说明",
-            hint="一句话说明这个工作树要做什么（可留空）：",
-            default_text="",
-            confirm_text="创建",
-            cancel_text="取消",
-            parent=self.window(),
-        )
-        description = ""
-        if desc_dialog.exec_():
-            description = desc_dialog.input.text().strip()[:DESCRIPTION_MAX_LEN]
-        self.createRequested.emit(branch, self._current_branch or "HEAD", description)
+        def field(label, hint):
+            caption = QLabel(label)
+            caption.setTextFormat(Qt.PlainText)
+            caption.setWordWrap(True)
+            caption.setStyleSheet(f"color: {Colors.TEXT_PRIMARY}; {font_size_css(12)}")
+            dialog.viewLayout.addWidget(caption)
+            box = LineEdit(dialog.widget)
+            box.setAccessibleName(label)
+            box.setPlaceholderText(hint)
+            box.setMinimumHeight(34)
+            dialog.viewLayout.addWidget(box)
+            return box
+
+        base = self._current_branch or "HEAD"
+        branch = field(f"分支名（已有分支直接使用，新分支从 {base} 创建）", "分支名，例如 feature/search")
+        description = field("用途（选填）", "例如，试做新的搜索功能")
+        description.setMaxLength(DESCRIPTION_MAX_LEN)
+        feedback = QLabel()
+        feedback.setWordWrap(True)
+        feedback.setTextFormat(Qt.PlainText)
+        feedback.setStyleSheet(f"color: {Colors.TEXT_MUTED}; {font_size_css(11)}")
+        dialog.viewLayout.addWidget(feedback)
+
+        def validate():
+            name = branch.text().strip()
+            parts = name.split("/")
+            valid = (
+                bool(name)
+                and not name.startswith("-")
+                and not name.endswith(".")
+                and name != "HEAD"
+                and ".." not in name
+                and "@{" not in name
+                and all(part and not part.startswith(".") and not part.endswith(".lock") for part in parts)
+                and not any(ord(ch) < 33 or ord(ch) == 127 or ch in "~^:?*[\\" for ch in name)
+            )
+            dialog.yesButton.setEnabled(valid)
+            if valid:
+                feedback.setText(f"创建后自动切换到 .worktrees/{name.replace('/', '-')}")
+            elif name:
+                feedback.setText("请使用有效的分支名，例如 feature/search，不能包含空格或以 / 结尾。")
+            else:
+                feedback.setText("创建后会自动切换到新的工作目录。")
+
+        branch.textChanged.connect(validate)
+        branch.returnPressed.connect(dialog.yesButton.click)
+        description.returnPressed.connect(dialog.yesButton.click)
+        validate()
+        branch.setFocus()
+        try:
+            if dialog.exec_() and dialog.yesButton.isEnabled():
+                self.createRequested.emit(branch.text().strip(), base, description.text().strip())
+        finally:
+            dialog.deleteLater()
 
 
 class WorktreeSectionWidget(QWidget):

@@ -122,8 +122,67 @@ class Strategy:
         self.keep_return = False
         self.lock = RLock()
         self.memo = {}
+        self.batches: dict[str, tuple[str, ...]] = {}
         self.initialized = False
         self.active = True
+
+    def record_parallel(self, calls):
+        """只记同一模型响应里的调用顺序。界面和存储仍保留逐项消息。"""
+        if not self.active or not calls or len(calls) < 2:
+            return
+        ids: tuple = tuple(c.get("id") for c in calls.values() if isinstance(c, dict))
+        if len(ids) == len(calls) and all(isinstance(k, str) and k for k in ids) and len(set(ids)) == len(ids):
+            self.batches[ids[0]] = ids
+
+    def request_messages(self, messages):
+        """在 Chat 发送副本还原原始的多调用消息。同批工具共享一次完整推理。"""
+        if not self.active or not self.batches or not messages:
+            return messages
+        # 重复 ID、裁剪、用户插话或中间有正文时不能推断配对关系。
+        positions = {}
+        for i, msg in enumerate(messages):
+            if msg.get("role") == "tool" and isinstance(cid := msg.get("tool_call_id"), str):
+                positions[cid] = i if cid not in positions else -1
+        groups = {}
+        for ids in self.batches.values():
+            start = positions.get(ids[0], -1) - 1
+            if start < 0 or any(positions.get(cid) != start + 2 * j + 1 for j, cid in enumerate(ids)):
+                continue
+            first = messages[start]
+            reasoning = first.get("reasoning_content")
+            if not isinstance(reasoning, str) or not reasoning:
+                continue
+            calls = []
+            for j, cid in enumerate(ids):
+                item = messages[start + 2 * j]
+                tools = item.get("tool_calls")
+                if (
+                    item.get("role") != "assistant"
+                    or item.keys() - {"role", "tool_calls", "reasoning_content", "content"}
+                    or (j and item.get("content"))
+                    or item.get("reasoning_content") != reasoning
+                    or not isinstance(tools, list)
+                    or len(tools) != 1
+                    or not isinstance(tools[0], dict)
+                    or tools[0].get("id") != cid
+                    or tools[0].get("type") != "function"
+                    or tools[0].keys() - {"id", "type", "function"}
+                ):
+                    break
+                calls.append(tools[0])
+            else:
+                groups[start] = calls
+        if not groups:
+            return messages
+        out = []
+        cursor = 0
+        for start, calls in sorted(groups.items()):
+            out.extend(messages[cursor:start])
+            out.append(dict(messages[start], tool_calls=calls))
+            cursor = start + 2 * len(calls)
+            out.extend(messages[start + 1 : cursor : 2])
+        out.extend(messages[cursor:])
+        return out
 
     def begin(self, worker, *, eligible):
         from ...dependencies import explicit_reads

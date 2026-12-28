@@ -1,5 +1,9 @@
 # benchmarks/harness — 跨 harness 同题跑分
 
+[Fox 并行工具与通用任务复测](FOX_GUIDANCE.md)包含两条独立线路的结果、所有交付和不完整回执，提供通用任务、离线重判和联网复测入口。
+
+[Fox 交付与编辑改前改后对照](FOX_DELIVERY.md)比较同一模型的验收得分、模型请求次数、端到端耗时和 token，并单列文本编辑及普通对话。
+
 [六端长推理与多轮交付实测](LONG_RUNTIME.md)加入 Pi、DSH、Claude Code，列出五题验收得分、各次交付的变化，以及六端都答对的四题用了多少轮。
 
 [Fox Runtime、HanaAgent 与 Codex 的 DeepSeek V4.1 Flash 实测](CROSS_RUNTIME.md)用五道多文件难题比较整题全对率、160 项隐藏验收、端到端耗时和逐请求 token，另附可离线复核的交付物。

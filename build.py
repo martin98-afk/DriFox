@@ -37,10 +37,8 @@ to_remove_linux = [
     "PyQt5/Qt5/lib/libQt5Nfc.so*",
     "PyQt5/Qt5/lib/libQt5RemoteObjects.so*",
     "PyQt5/Qt5/lib/libQt5Sensors.so*",
-    "PyQt5/Qt5/lib/libQt5SerialPort.so*",
     "PyQt5/Qt5/lib/libQt5Sql.so*",
     "PyQt5/Qt5/lib/libQt5Test.so*",
-    "PyQt5/Qt5/lib/libQt5WebSockets.so*",
     "PyQt5/Qt5/lib/libQt5XmlPatterns.so*",
     "PyQt5/Qt5/lib/libQt5Quick3D*.so*",
     "PyQt5/Qt5/lib/libQt5QuickParticles.so*",
@@ -48,7 +46,6 @@ to_remove_linux = [
     "PyQt5/Qt5/lib/libQt5QuickTemplates2.so*",
     "PyQt5/Qt5/lib/libQt5QuickShapes.so*",
     "PyQt5/Qt5/lib/libQt5Location.so*",
-    "PyQt5/Qt5/lib/libQt5Positioning.so*",
     "PyQt5/Qt5/qml/QtQuick",
     "PyQt5/Qt5/qml/QtQuick3D",
     "PyQt5/Qt5/qml/QtBluetooth",
@@ -67,9 +64,6 @@ to_remove_linux = [
 to_remove_windows = [
     "numpy",
     "PyQt5/Qt5/bin/Qt5XmlPatterns.dll",
-    # KaTeX 样式优先加载 WOFF2，KaTeX 的每个字形系列均随包提供该格式。
-    "plugins/qt_frontend/resources/web/vendor/katex/fonts/*.woff",
-    "plugins/qt_frontend/resources/web/vendor/katex/fonts/*.ttf",
     # 注意：libEGL.dll/libGLESv2.dll/d3dcompiler_47.dll 是 ANGLE 三件套，必须保留。
     # main.py 强制 AA_UseOpenGLES（ANGLE→D3D11），缺 libGLESv2 会导致启动即
     # "Failed to create OpenGL context" 崩溃（2026-09-08 v0.5.10b2 实测踩坑）。
@@ -104,9 +98,7 @@ to_remove_macos = [
     "PyQt5/Qt5/lib/QtRemoteObjects.framework",
     "PyQt5/Qt5/lib/QtSensors.framework",
     "PyQt5/Qt5/lib/QtTest.framework",
-    "PyQt5/Qt5/lib/QtWebSockets.framework",
     "PyQt5/Qt5/lib/QtNfc.framework",
-    "PyQt5/Qt5/lib/QtSerialPort.framework",
     "PyQt5/Qt5/lib/QtSql.framework",
     "PyQt5/Qt5/lib/QtXmlPatterns.framework",
     "PyQt5/Qt5/lib/QtQuick3D.framework",
@@ -139,10 +131,8 @@ to_remove_macos = [
     "QtRemoteObjects",
     "QtSensors",
     "QtTest",
-    "QtWebSockets",
     "QtNfc",
     "QtLocation",
-    "QtSerialPort",
     "QtSql",
     "QtXmlPatterns",
 ]
@@ -250,6 +240,9 @@ def hidden_imports():
 
 vendor_dir = "plugins/qt_frontend/resources/web/vendor"
 bundle_data = [
+    # WASI 客户机需要这两个只读辅助模块的源码，不能从 PYZ 提取本机字节码代用。
+    ("drifox-zero/drifox_zero/loaders/_service_worker.py", "drifox_zero/loaders"),
+    ("drifox-zero/drifox_zero/loaders/_entrypoint.py", "drifox_zero/loaders"),
     ("plugins/qt_frontend/resources/sounds", "plugins/qt_frontend/resources/sounds"),
     ("plugins/qt_frontend/resources/web/servo-scrollbars.js", "plugins/qt_frontend/resources/web"),
     ("plugins/qt_frontend/resources/web/servo-svg-motion.js", "plugins/qt_frontend/resources/web"),
@@ -297,6 +290,16 @@ def build_native_webviews(root: Path):
     return binaries, media_runtime
 
 
+def _match_macos_servo_arch(host: Path, libraries: list[Path]) -> None:
+    """按实际宿主架构裁剪打包副本，保留通用宿主需要的两套架构。"""
+    from PyInstaller.utils.osx import binary_to_target_arch, get_binary_architectures
+
+    universal, architectures = get_binary_architectures(str(host))
+    target_arch = "universal2" if universal else architectures[0]
+    for library in libraries:
+        binary_to_target_arch(str(library), target_arch)
+
+
 def install_macos_servo(dist_path: str, prebuilt: Path) -> Path:
     """在 PyInstaller 收集后按原布局复制，避免二次改写宿主和插件的加载路径。"""
     from tools.servo_macos_runtime import MANIFEST
@@ -315,13 +318,38 @@ def install_macos_servo(dist_path: str, prebuilt: Path) -> Path:
         (target / "lib").mkdir(exist_ok=True)
         for dylib in libraries:
             shutil.copy2(dylib, target / "lib" / dylib.name)
+        # 只裁剪一次，.app 直接复制 _internal 中的成品，源运行包保持不变。
+        if base.name == "_internal":
+            libraries = [target / "lib" / dylib.name for dylib in libraries]
+            _match_macos_servo_arch(host, libraries)
     return host
+
+
+def _strip_macos_bundle(frameworks: Path) -> None:
+    """只清理交付副本的本地符号，保留动态导出，之后统一重签。"""
+    targets = [
+        path
+        for pattern in ("libpython*.dylib", "PyQt5/*.so", "native/bin/lib/*.dylib")
+        for path in frameworks.glob(pattern)
+        if path.is_file() and not path.is_symlink()
+    ]
+    if targets:
+        subprocess.run(["/usr/bin/strip", "-x", *targets], check=True)
+
+
+def _trim_katex_fonts(plugins: Path) -> None:
+    """KaTeX 优先加载 WOFF2。缺少对应字形时保留后备格式。"""
+    fonts = plugins / "qt_frontend/resources/web/vendor/katex/fonts"
+    for font in fonts.glob("KaTeX_*.woff2"):
+        if font.is_file() and font.stat().st_size:
+            font.with_suffix(".woff").unlink(missing_ok=True)
+            font.with_suffix(".ttf").unlink(missing_ok=True)
 
 
 def _cleanup_targets(dist_path):
     """获取需要执行精简的目录列表
     
-    macOS: .app/Contents/Resources + _internal（两处都有冗余文件）
+    macOS: .app/Contents/Frameworks + _internal（插件资源另从 Resources 处理）
     Windows/Linux: _internal（或 dist_path 自身）
     """
     targets = []
@@ -521,6 +549,7 @@ def post_build_cleanup(dist_path):
 
         plugin_root = Path(t).parent / "Resources/plugins" if is_resources else Path(t) / "plugins"
         if plugin_root.is_dir() and not plugin_root.is_symlink():
+            _trim_katex_fonts(plugin_root)
             print(f"  [Compile] checked-hash cache: {precompile_host_plugins(plugin_root)}")
 
 
@@ -547,8 +576,13 @@ if __name__ == "__main__":
         # 顺序不可颠倒：先做体积精简（删文件），再注入 plist 并重签。
         # 若先重签再删文件，签名密封（CodeResources）会与实际内容不符而失效。
         post_build_cleanup(dist_final)
+        if sys.platform == "win32":
+            from tools.windows_servo_media import compact_windows_media
+
+            compact_windows_media(Path(dist_final) / "_internal")
         if sys.platform == "darwin":
             host = install_macos_servo(dist_final, Path(os.environ["DRIFOX_SERVO_HOST_PREBUILT"]).resolve())
+            _strip_macos_bundle(Path(dist_final + ".app") / "Contents/Frameworks")
             inject_macos_info_plist(dist_final)
             subprocess.run(
                 [sys.executable, str(Path(base_dir) / "tools/check_servo_render.py"), str(host)],

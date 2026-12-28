@@ -17,7 +17,8 @@ def panel(qtbot):
     owner.resize(500, 300)
     owner.show()
     widget.set_tabbed(True)
-    return widget
+    # qtbot 只持有弱引用，保留父窗口直到子控件的交互结束。
+    yield widget
 
 
 def _rows(layout):

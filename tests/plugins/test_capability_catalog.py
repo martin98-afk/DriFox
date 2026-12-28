@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """能力目录：全量定义完整性 / 命名空间 / 别名 / 通配展开 / 旧键映射。"""
+
 import re
 
 import pytest
@@ -8,18 +9,26 @@ import pytest
 def test_catalog_size_and_ids():
     from drifox_zero.capabilities import catalog
 
-    assert len(catalog.CATALOG) == 129
+    assert len(catalog.CATALOG) == 133
     assert catalog.CATALOG["ui.card.show"].surfaces == {"ui", "tool"}
     assert catalog.CATALOG["log.routes"].surfaces == {"tool"}
     for cid in (
-        "plugin.config.reset", "plugin.tools.manage", "platform.status", "project.roots",
-        "ui.post", "ui.tray.notify", "ui.welcome.refresh",
+        "plugin.config.reset",
+        "plugin.tools.manage",
+        "platform.status",
+        "project.roots",
+        "ui.post",
+        "ui.tray.notify",
+        "ui.welcome.refresh",
     ):
         assert catalog.CATALOG[cid].surfaces == {"ui"}
     assert catalog.CATALOG["team.member.open"].surfaces == {"ui"}
     assert catalog.CATALOG["team.member.open"].level.value == "medium"
     assert catalog.CATALOG["ui.session_preview"].surfaces == {"ui"}
-    assert catalog.CATALOG["session.active"].surfaces == {"ui"}
+    for cid in ("session.active", "session.approval", "plugin.preferences", "ui.panels"):
+        assert catalog.CATALOG[cid].surfaces == {"ui"}
+    assert catalog.CATALOG["input.suggest"].surfaces == {"ui"}
+    assert catalog.CATALOG["input.suggest"].level.value == "medium"
     assert catalog.CATALOG["session.library"].surfaces == {"ui"}
     # 插件自检是精确声明的服务，不能通过宿主能力通配符取得。
     assert "service.extension_host:inspect" not in catalog.expand(["*"])
@@ -64,6 +73,9 @@ def test_high_level_set_is_stable():
         "engine.session.resume",
         "session.background",
         "session.active",
+        "session.approval",
+        "plugin.preferences",
+        "ui.panels",
         "session.command",
         "session.state",
         "session.events",
@@ -160,7 +172,8 @@ def test_get_unknown_returns_none():
     from drifox_zero.capabilities import catalog
 
     assert catalog.get("nope.nope") is None
-    assert catalog.get("session.read").group == "session"
+    spec = catalog.get("session.read")
+    assert spec is not None and spec.group == "session"
 
 
 def test_unknown_declared_flags_typos_and_stale_ids():

@@ -20,8 +20,28 @@
 
 ## macOS 发布验证
 
-v0.9.11 的宿主会在可执行文件旁的 `lib/` 目录查找 GStreamer。单独下载宿主时，可在 macOS arm64 主仓运行 `python tools/fetch_servo_host.py`，脚本会根据 `native/servo-host/VERSION` 下载宿主，验证 GStreamer 1.22.3 universal 运行包的 SHA-256 并提取依赖。无需安装系统级框架。
+Servo 宿主会在可执行文件旁的 `lib/` 目录查找 GStreamer。单独下载宿主时，可在 macOS arm64 主仓运行 `python tools/fetch_servo_host.py`，脚本会根据 `plugins/qt_frontend/resources/servo/VERSION` 下载宿主，验证 GStreamer 1.22.3 universal 运行包的 SHA-256 并提取依赖。无需安装系统级框架。
 
 手动触发和标签触发的发布构建都使用固定版本的 Release 资产。macOS 使用系统自带的 `pkgutil --expand-full` 展开各组件的 Payload，不运行安装脚本。打包脚本在 PyInstaller 收集后将宿主及运行库放到 `Drifox.app/Contents/Frameworks/native/bin/`，重签后执行 `tools/check_servo_render.py`，验证离屏 HTML 页返回预期颜色的画面。手动构建时将 `DRIFOX_SERVO_HOST_PREBUILT` 指向已下载的宿主。
 
-升级 GStreamer 或 Servo 时，需要同步检查 `tools/servo_macos_runtime.py` 中的来源、校验值和 `native/servo-host/macos-runtime.txt` 清单。清单由 Servo 的 `common.rs.in`、`macos.rs.in` 插件列表以及宿主和插件的 Mach-O 非系统依赖递归生成。清单中的路径相对官方运行包的 `lib/`，打包时将插件与动态库放在同一层。
+升级 GStreamer 或 Servo 时，需要同步检查 `tools/servo_macos_runtime.py` 中的来源、校验值和 `plugins/qt_frontend/resources/servo/macos-runtime.txt` 清单。清单由 Servo 的 `common.rs.in`、`macos.rs.in` 插件列表以及宿主和插件的 Mach-O 非系统依赖递归生成。清单中的路径相对官方运行包的 `lib/`，打包时将插件与动态库放在同一层。
+
+## 桌面发行包体积检查
+
+三平台使用 `Drifox-release.spec`。QtGui 收集钩子在依赖分析前排除 Qt 远程显示平台 `qwebgl`，让 PyInstaller 按剩余组件的依赖决定是否收集 QtQuick 等库。Servo 网页的 WebGL 使用自己的渲染路径。保留 Windows ANGLE、Linux X11 和 Wayland、macOS Cocoa 以及测试使用的 offscreen。Qt 内置翻译在收集时排除，KaTeX 的每个字形系列有可用的 WOFF2 时才清理其 WOFF 和 TTF 副本。插件源码与带哈希的启动缓存继续随包分发。
+
+### Windows x86_64
+
+`build.py` 在 PyInstaller 收集后调用 `tools/windows_servo_media.py`，只清理 `_internal/win32/` 中与 `_internal/native/bin/` 同名且内容相同的 DLL。Servo 的运行库保留在宿主旁。优先从 `CLANG_PATH` 同目录查找 `llvm-strip.exe`，其次查 PATH。缺少工具时仍可去重，只跳过调试信息清理。
+
+对有 COFF 调试段的未签名媒体库使用 `llvm-strip --strip-all` 移除调试信息和 COFF 符号。替换前核对入口、映像基址、数据目录、运行段的地址、大小、属性和内容，跳过签名库。已在宿主构建时清理的 DLL 不会重复处理。Inno Setup 使用 LZMA2 ultra64 固实压缩。应在 Windows 上复测安装、覆盖升级、媒体播放和原生终端。减小目录的字节数不能直接推导安装包的压缩收益。
+
+### Linux x86_64
+
+PyInstaller 的 COLLECT 阶段对 ELF 使用 strip，保留其对附有校验文件的库的处理。保持现有 tar.gz 更新格式。QtPositioning 绑定需要定位库，串口定位插件还会加载 QtSerialPort。检查 `dist/Drifox/_internal` 中的 Qt 依赖和符号链接时要覆盖这两项。
+
+### macOS arm64
+
+在 `_internal` 的副本上按 Servo 实际架构裁剪媒体库，再复制到 `.app`。通用宿主仍使用通用库。交付副本中的 Python、PyQt5 扩展和媒体库在重签前使用 `strip -x` 清理本地符号，源运行包保持不变。DMG 使用 ULMO 压缩，安装复制较慢。
+
+执行 `python build.py` 后用 `codesign --verify --deep --strict dist/Drifox.app` 检查签名，用 `lipo -archs` 核对包内宿主和媒体库。用 `python create_dmg.py` 生成镜像，再用 `hdiutil verify` 验证。对比体积时只计算 DMG 中的应用，排除同级的 PyInstaller 中间目录和符号链接指向的重复文件。

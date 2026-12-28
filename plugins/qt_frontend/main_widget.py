@@ -23386,7 +23386,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
         if str(session_id or "") != str(getattr(self, "_current_session_id", "") or ""):
             return
-        if not self._is_streaming:
+        # 下一轮可能已建卡但尚未交给引擎。此时服务快照仍属于上一轮，
+        # 旧终态不能结束这次待发送的回复，否则定时提醒和后续输入都会被卡住。
+        if not self._is_streaming or self._deferred_send_pending:
             return
         request_id = str((event or {}).get("request_id") or "")
         try:
@@ -23568,6 +23570,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         input_area = self.__dict__.get("input_area")
         if not sid or input_area is None:
             return
+        if hasattr(input_area, "dismiss_suggestion"):
+            input_area.dismiss_suggestion()
         draft_key = self._input_draft_key(sid)
         drafts = self.__dict__.get("_input_draft_texts") or {}
         target = drafts.get(draft_key, "")
@@ -24818,7 +24822,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         except Exception as exc:
             logger.warning(f"[Notify] 会话完成通知失败: {exc}")
         self._drain_action_queue()
-        if self._session_is_running(sid) or not self._pending_entries_for(sid):
+        # 仅在成功回合的 UI 已落定且无需续发时通知，消息内容另走 session.read。
+        if not self._pending_entries_for(sid):
+            if sid == self._current_session_id and not self._is_streaming:
+                from .dependencies import event_bus
+
+                event_bus().publish("session.reply_ready", window_id=self._window_id, session_id=sid, seq=seq)
+            return
+        if self._session_is_running(sid):
             return
         if sid == self._current_session_id:
             self._continue_from_queue()

@@ -3752,6 +3752,10 @@ class OpenAIChatWorker(dispatch.Worker):
                     logger.exception(f"[Persist] ingest 失败, 保留原结果: {e}")
 
                 response_sequence = self._build_response_message_sequence(tool_results)
+                if not self._read_batch and interject_tool_results is None and (
+                    strategy := self.__dict__.get("_runtime_strategy")
+                ):
+                    strategy.record_parallel(self._current_tool_calls)
                 # 🔧 修复：消息序列构建完成后立即释放 _response_chunks
                 # 流式文本 chunk 已全部合并到 response_sequence 和 full_response 中，
                 # _response_chunks deque 不再需要，提前释放避免在整个工具执行期间
@@ -5197,11 +5201,16 @@ class OpenAIChatWorker(dispatch.Worker):
                 self._stream_saw_output = False
                 self._stream_idle_aborted = False
                 self._stream_last_chunk_ts = time.monotonic()
+                send_messages = api_messages
+                if getattr(active_transport, "id", "") == "openai_chat" and (
+                    strategy := self.__dict__.get("_runtime_strategy")
+                ):
+                    send_messages = strategy.request_messages(api_messages)
                 if audit := self._runtime_audit():
                     from . import runtime_audit
 
                     runtime_audit.project(
-                        audit, "send", source_messages, api_messages if api_messages is not None else messages,
+                        audit, "send", source_messages, send_messages if send_messages is not None else messages,
                         self.tools, policy="context.request" if project_request else "context.filter", attempt=attempt,
                     )
                 response = active_transport.create_stream(
@@ -5209,7 +5218,7 @@ class OpenAIChatWorker(dispatch.Worker):
                     messages,
                     tools=self.tools,
                     auth_headers=auth_headers,
-                    api_messages=api_messages,
+                    api_messages=send_messages,
                 )
                 if attempt > 0:
                     self.retry_resolved.emit()
@@ -5990,7 +5999,11 @@ class OpenAIChatWorker(dispatch.Worker):
 
     def _check_required_args(self, tool_name, arguments, tool_call_id, round_id):
         """检查必需参数，缺失则返回错误结果，否则返回 None"""
-        required_args = self.tool_executor._get_required_args(tool_name) or []
+        required_for_call: Callable[[str, dict], list] | None = getattr(self.tool_executor, "required_for_call", None)
+        required_args = (
+            required_for_call(tool_name, arguments) if callable(required_for_call)
+            else self.tool_executor._get_required_args(tool_name) or []
+        )
         missing_args = [p for p in required_args if p not in arguments]
         if missing_args:
             logger.warning(f"[ToolCall] ⚠️ 缺少必需参数: tool={tool_name}, missing={missing_args}")

@@ -198,7 +198,7 @@ class _RecordItem(QFrame):
         if rtype == "session":
             mc = extra.get("msg_count", 0)
             if mc:
-                info_parts.append(f"{mc} 轮对话")
+                info_parts.append(f"{mc} 条消息")
             proj = extra.get("project", "")
             if proj:
                 info_parts.append(proj)
@@ -267,7 +267,7 @@ class _RecordItem(QFrame):
         self._title_lb.setMinimumWidth(0)
         row1.addWidget(self._title_lb, 1)
 
-        badge_text = fmt.upper() if fmt else _TYPE_LABELS.get(rtype, "")
+        badge_text = "项目包" if fmt == "drifox_project" else (fmt or _TYPE_LABELS.get(rtype, "")).upper()
         if badge_text:
             self._badge = QLabel(badge_text)
             self._badge.setObjectName("recordRowBadge")
@@ -338,6 +338,7 @@ class _RecordItem(QFrame):
 
         if has_file:
             self._open_btn = QPushButton(AppIcon.FOLDER.icon(), "打开", self)
+            self._open_btn.setToolTip("在文件夹中显示")
             self._open_btn.setFixedHeight(26)
             self._open_btn.setCursor(Qt.PointingHandCursor)
             self._open_btn.clicked.connect(lambda: self._open_file(self._record.get("file_path", "")))
@@ -544,8 +545,7 @@ class _RecordItem(QFrame):
             if os.name == "nt":
                 subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
             elif sys.platform == "darwin":
-                folder = str(Path(path).parent)
-                subprocess.Popen(["open", folder])
+                subprocess.Popen(["open", "-R", path])
             else:
                 folder = str(Path(path).parent)
                 subprocess.Popen(["xdg-open", folder])
@@ -572,6 +572,16 @@ class _RecordItem(QFrame):
 
     def _on_import_clicked(self) -> None:
         """导入本地文件或先下载远端文件后导入。"""
+        project = self._record.get("type") == "project"
+        warning = "同一项目的文件和会话可能被替换。" if project else "如果原会话已存在，导入会替换原来的记录。"
+        if QMessageBox.question(
+            self.window(),
+            "导入项目包" if project else "导入会话",
+            f"确定导入「{self._record.get('title') or '未命名'}」吗？\n{warning}",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        ) != QMessageBox.Yes:
+            return
         file_path = str(self._record.get("file_path", "") or "")
         record_id = self._record.get("id")
         if file_path and Path(file_path).exists():
@@ -920,8 +930,8 @@ class ShareHistoryCard(QWidget):
         layout.addWidget(self._search_icon)
 
         self._search_input = QLineEdit(container)
-        self._search_input.setPlaceholderText("搜索标题、项目或日期")
-        self._search_input.setAccessibleName("搜索分享记录的标题、项目或日期")
+        self._search_input.setPlaceholderText("搜索标题、文件名、项目或日期")
+        self._search_input.setAccessibleName("搜索分享记录的标题、文件名、项目或日期")
         self._search_input.installEventFilter(self)
         self._search_input.setClearButtonEnabled(True)
         self._search_input.setMinimumHeight(32)
@@ -957,7 +967,10 @@ class ShareHistoryCard(QWidget):
         def matches(record):
             extra = record.get("extra_info")
             project = extra.get("project", "") if isinstance(extra, dict) else ""
-            fields = (record.get("title"), project, record.get("created_at"), record.get("format"))
+            name = Path(str(record.get("file_path") or "").replace("\\", "/")).name
+            fmt = record.get("format")
+            alias = {"md": "Markdown", "drifox_project": "项目包"}.get(fmt, "")
+            fields = (record.get("title"), project, record.get("created_at"), fmt, name, alias)
             index = " ".join(str(value) for value in fields if value).casefold()
             return all(word in index for word in words)
 

@@ -13,6 +13,8 @@ import httpx
 from .cross_clients import MODEL
 
 URL = "https://opencode.ai/zen/go/v1/chat/completions"
+COMMAND_URL = "https://api.commandcode.ai/provider/v1/chat/completions"
+COMMAND_MODEL = f"deepseek/{MODEL}"
 
 
 MESSAGES_URL = URL.removesuffix("chat/completions") + "messages"
@@ -63,7 +65,18 @@ def collect(rec, chunk):
         rec["error"] = "upstream"
 
 
-def handler(records, gate, headers, limit, max_output=32768, messages_api=False):
+def collect_command(rec, chunk):
+    """核对线路返回的完整模型名，保存原值，计量使用统一的模型 ID。"""
+    collect(rec, chunk)
+    if raw := chunk.get("model"):
+        rec["upstream_model"] = raw
+        if raw != COMMAND_MODEL:
+            rec["error"] = "UnexpectedModel"
+        else:
+            rec["model"] = MODEL
+
+
+def handler(records, gate, headers, limit, max_output=32768, messages_api=False, *, command_code=False, client=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             pass
@@ -129,7 +142,16 @@ def handler(records, gate, headers, limit, max_output=32768, messages_api=False)
                 rec["upstream_limit"] = body["max_tokens"]
                 if rec["stream"] and not is_messages:
                     body["stream_options"] = {"include_usage": True}
-                with httpx.stream("POST", upstream_url, headers=auth, json=body, timeout=100, trust_env=False) as res:
+                if command_code:
+                    body["model"] = COMMAND_MODEL
+                    upstream_url = COMMAND_URL
+                    gather = collect_command
+                request = (
+                    client.stream("POST", upstream_url, headers=auth, json=body)
+                    if client is not None
+                    else httpx.stream("POST", upstream_url, headers=auth, json=body, timeout=100, trust_env=False)
+                )
+                with request as res:
                     rec["http"] = res.status_code
                     if not res.is_success:
                         rec["rejected"] = True
@@ -176,13 +198,18 @@ def handler(records, gate, headers, limit, max_output=32768, messages_api=False)
 
 
 @contextmanager
-def meter(records, limit=28, *, max_output=32768, messages_api=False):
-    key = os.environ.get("OPENCODE_API_KEY")
+def meter(records, limit=28, *, max_output=32768, messages_api=False, command_code=False, client=None):
+    if messages_api and command_code:
+        raise ValueError("Command Code 复测仅使用 Chat Completions")
+    var = "COMMAND_CODE_API_KEY" if command_code else "OPENCODE_API_KEY"
+    key = os.environ.get(var)
     if not key:
-        raise RuntimeError("缺少 OPENCODE_API_KEY")
+        raise RuntimeError(f"缺少 {var}")
     headers = {"Authorization": "Bearer " + key, "x-opencode-session": secrets.token_hex(16)}
     gate = secrets.token_urlsafe(27)
-    request_handler = handler(records, gate, headers, limit, max_output, messages_api)
+    request_handler = handler(
+        records, gate, headers, limit, max_output, messages_api, command_code=command_code, client=client
+    )
     with ThreadingHTTPServer(("127.0.0.1", 0), request_handler) as srv:
         thread = threading.Thread(target=srv.serve_forever, args=(0.05,), daemon=True)
         thread.start()

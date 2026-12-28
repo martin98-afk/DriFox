@@ -271,7 +271,7 @@ kit.search = function (opts) {
     };
     input.addEventListener('input', () => { sync(); if (o.onInput) o.onInput(input.value); });
     input.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape' && input.value) {
+        if (e.key === 'Escape' && !e.isComposing && input.value) {
             e.stopPropagation();
             input.value = '';
             sync();

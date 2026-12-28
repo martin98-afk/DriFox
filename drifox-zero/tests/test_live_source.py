@@ -921,6 +921,28 @@ def __drifox_health__(): return False
         self.assertFalse(hasattr(self.view, "TAG") or hasattr(self.view, "describe"))
         self.assertEqual(view.label(), "a2")
 
+    def test_deleted_tracked_source_is_skipped_and_restored_file_updates_again(self):
+        self.extra.unlink()
+        self.make_file("view.py", SOURCE.replace('"a"', '"b"'))
+        self.assertTrue(self.refresh(self.path, self.extra))
+        self.assertEqual(self.view.CAPTION, "b")
+        self.assertFalse(live_source._retry)
+        # 重新出现时旧基线仍可比较，不能丢掉已发布版本。
+        self.make_file("other.py", "size = 2\n")
+        self.assertTrue(self.refresh(self.extra))
+        self.assertEqual(self.extra_module.size, 2)
+
+    def test_deleted_tracked_source_does_not_keep_failed_batch_pending(self):
+        self.extra.unlink()
+        self.make_file("view.py", "broken =\n")
+        with self.assertRaises(SyntaxError):
+            self.refresh(self.path, self.extra)
+        self.assertEqual(live_source._retry[self.directory], {self.path, self.extra})
+        self.make_file("view.py", SOURCE.replace('"a"', '"c"'))
+        self.assertTrue(self.refresh(self.path))
+        self.assertEqual(self.view.CAPTION, "c")
+        self.assertFalse(live_source._retry)
+
     def test_never_overwrite_an_existing_binding_or_remove_a_runtime_replacement(self):
         self.view.existing = "original"
         self.make_file("view.py", SOURCE + '\nexisting = "changed"\n')

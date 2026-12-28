@@ -2802,6 +2802,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             self._left_card_prev_collapsed = False
             return
         self._on_sidebar_toggled(False, animate=False, auto=True)
+        # 设置页覆盖窗口时，分隔条已恢复宽度，侧栏却可能收不到 resizeEvent。
+        # 同步恢复列表和历史入口，避免返回对话后仍显示紧凑栏。
+        panel.set_collapsed(False)
 
     def _apply_workbench_visible(self, visible: bool, animate: bool, *, preserve_sidebar: bool = False) -> None:
         """将显隐状态应用到共享窗格，布局调整仅调用此方法。"""

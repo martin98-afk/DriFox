@@ -22,7 +22,7 @@ description: plugin.json 字段定义、校验规则、E1 配置契约（config_
 
 安装版用 plugin_workspace 的 check 检查草稿结构。外部市场有单独的发布规范，仅发布时参考 publishing.md。
 
-源码版可执行 `python cli.py plugin check DIR --strict`。对可信的纯服务插件再执行 `python cli.py plugin test DIR --json`，可重复传 `--with-plugin 同级目录` 验证前置插件换代。仅显式启用的独立服务可在 `service_process` 中设置 `lazy`、`idle_timeout_ms` 和 `restart_limit`，默认均关闭。有状态服务休眠前须配齐 `dump_live` 和 `restore_live`。`sandbox` 的实验值 `scoped` 只支持 macOS 源码版纯计算，不能用于不可信代码。原生和 Web 卡片可在源码版使用 `python cli.py plugin preview DIR --out 输出目录` 检查两种宽度。
+源码版可执行 `python cli.py plugin check DIR --strict`。对可信的纯服务插件再执行 `python cli.py plugin test DIR --json`，可重复传 `--with-plugin 同级目录` 验证前置插件换代。仅显式启用的独立服务可在 `service_process` 中设置 `lazy`、`idle_timeout_ms` 和 `restart_limit`，默认均关闭。有状态服务休眠前须配齐 `dump_live` 和 `restore_live`。`sandbox` 的实验值 `scoped` 只支持 macOS 源码版纯计算。`wasi` 用于只读快照内的纯 Python 同步服务，需要宿主预先配置独立运行时 `DRIFOX_WASI_RUNTIME`，可用 `--template wasi` 创建，缺失时拒绝加载。不要假定整个安装流程或其他组件均受隔离。原生和 Web 卡片可在源码版使用 `python cli.py plugin preview DIR --out 输出目录` 检查两种宽度。
 
 ## 字段总表
 
@@ -255,6 +255,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `session.focus` | 激活指定窗口并切换到指定 `session_id` | ui |
 | `input.read` | 输入框文本与附件列表 | **ui** |
 | `input.subscribe` | 订阅输入框编辑和补全事件 | **ui** |
+| `input.suggest` | 在空输入框提供可采纳的续写建议 | **ui** |
 | `input.write` | 写入输入框文本 | **ui** |
 | `agent.read` | agent 列表/提示词/管理器 | ui, tool |
 | `subagent.run` | 派生子智能体 | tool |

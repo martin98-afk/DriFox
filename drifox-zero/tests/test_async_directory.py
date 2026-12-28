@@ -28,6 +28,81 @@ class DirectoryTests(unittest.IsolatedAsyncioTestCase):
         entry.write_bytes(source.encode())
         return entry
 
+    async def test_process_health_is_part_of_async_commit_and_shutdown(self):
+        from drifox_zero.loaders.process_service import ServiceError
+
+        source = 'def register_services(pool): pool.provide("service.worker:read", lambda: 1)'
+        entry = self.store("worker", source, service_process={"actions": ["read"]})
+        await self.manager.start_async()
+        scope = self.root.registry._service_scopes["worker"]
+        worker = getattr(scope, "worker")
+        self.assertTrue(worker.snapshot()["ready"])
+        read = self.root["worker:read"]
+        first = worker._current.process
+        previous = self.manager.get_plugin("worker")
+        entry.write_bytes((source + "\ndef __drifox_health__(): return False").encode())
+        with self.assertRaises(ServiceError):
+            await self.manager.reload_async("worker")
+        self.assertIs(self.manager.get_plugin("worker"), previous)
+        self.assertEqual(await read(), 1)
+        entry.write_bytes(source.replace("lambda: 1", "lambda: 3").encode())
+        await self.manager.reload_async("worker")
+        self.assertEqual(await read(), 3)
+        latest = worker._current.process
+        await self.manager.unload_async("worker")
+        self.assertFalse(first.is_alive())
+        self.assertFalse(latest.is_alive())
+
+    async def test_trial_consumer_can_await_candidate_process_before_commit(self):
+        source = 'def register_services(pool): pool.provide("service.worker:read", lambda: 7)'
+        self.store("worker", source, service_process={"actions": ["read"], "lazy": True})
+        self.store(
+            "client",
+            """inject = ["worker:read"]
+async def apply(ctx):
+    result = await ctx["worker:read"]()
+    ctx.provide("read", lambda: result)
+""",
+            "worker",
+        )
+        await self.manager.start_async()
+        self.assertEqual(self.root["client:read"](), 7)
+
+    async def test_cancelled_process_reload_cannot_publish_after_return(self):
+        import threading
+        from unittest.mock import patch
+
+        source = 'def register_services(pool): pool.provide("service.worker:read", lambda: 1)'
+        entry = self.store("worker", source, service_process={"actions": ["read"]})
+        await self.manager.start_async()
+        scope = self.root.registry._service_scopes["worker"]
+        worker = getattr(scope, "worker")
+        read = self.root["worker:read"]
+        entry.write_bytes(source.replace("lambda: 1", "lambda: 2").encode())
+        started, resume = asyncio.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+        start = worker._start_worker
+
+        def slow():
+            loop.call_soon_threadsafe(started.set)
+            assert resume.wait(3)
+            return start()
+
+        with patch.object(worker, "_start_worker", slow):
+            pending = asyncio.create_task(self.manager.reload_async("worker"))
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+                self.assertEqual(await read(), 1)
+                pending.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await pending
+            finally:
+                resume.set()
+            self.assertTrue(await asyncio.to_thread(worker._settled.wait, 4))
+        self.assertEqual(await read(), 1)
+        await self.manager.reload_async("worker")
+        self.assertEqual(await read(), 2)
+
     async def test_mixed_batch_and_rollback(self):
         stops = []
         self.root.provide("read", lambda: stops)
@@ -179,6 +254,7 @@ async def apply(ctx):
             remove = self.root.provide("read", lambda: log)
             await self.manager.settle()
             self.assertEqual(self.root["client:read"](), 2 * n + 1)
+            assert remove is not None
             remove()
             await self.manager.settle()
             self.assertIsNone(self.root.get("client:read"))
@@ -403,6 +479,60 @@ def apply(ctx):
         await self.manager.reload_changed_async(["sample"])
         self.assertEqual(self.root["sample:read"](), 3)
 
+    async def test_flat_children_read_twice_and_unused_changes_abort_publication(self):
+        import os
+        from collections import Counter
+        from unittest.mock import patch
+        from drifox_zero.loaders import _single_entry, service_loader
+        from drifox_zero.loaders._source_file import read_source
+
+        entry = self.store("sample", "from .helper import value\ndef apply(ctx): ctx.provide('read',lambda:value)")
+        helper = entry.with_name("helper.py")
+        unused = entry.with_name("Unused.py")
+        helper.write_bytes(b"value = 1")
+        unused.write_bytes(b"value = 3")
+        with (
+            patch.object(_single_entry, "read_source", wraps=read_source) as read,
+            patch.object(service_loader, "read_source", wraps=read_source) as extra,
+        ):
+            await self.manager.start_async()
+            self.assertEqual(
+                Counter(call.args[0].name for call in read.call_args_list),
+                {"plugin.json": 2, "__init__.py": 2, "helper.py": 2, "Unused.py": 2},
+            )
+            extra.assert_not_called()
+        self.assertIsNone(vars(self.root.registry._service_scopes["sample"])["_service_children"])
+        full, flat = self.manager._read("sample"), self.manager._read("sample", capture={})
+        assert full is not None and flat is not None
+        self.assertEqual(full.revision, flat.revision)
+        saved = self.root["sample:read"]
+        self.assertEqual(saved(), 1)
+        entered, gate = asyncio.Event(), asyncio.Event()
+        self.root.provide("read", lambda: (entered, gate))
+        self.store(
+            "sample",
+            """from .helper import value
+async def apply(ctx):
+    entered, gate = ctx['root:read']()
+    entered.set()
+    await gate.wait()
+    ctx.provide('read', lambda: value)
+""",
+            "root",
+        )
+        helper.write_bytes(b"value = 2")
+        change = asyncio.create_task(self.manager.reload_async("sample"))
+        await asyncio.wait_for(entered.wait(), 2)
+        stamp = unused.stat()
+        unused.write_bytes(b"value = 4")
+        os.utime(unused, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        gate.set()
+        with self.assertRaises(RuntimeError):
+            await change
+        self.assertEqual(saved(), 1)
+        await self.manager.reload_async("sample")
+        self.assertEqual(self.root["sample:read"](), 2)
+
     async def test_link_substitution_with_identical_source_rejects_candidate(self):
         self.store("sample", "def apply(ctx): ctx.provide('read',lambda:1)")
         root = await self.manager.start_async()
@@ -432,6 +562,36 @@ def apply(ctx):
         with self.assertRaises((OSError, ValueError, RuntimeError)):
             await change
         self.assertEqual(root["sample:read"](), 1)
+
+    async def test_flat_assets_keep_full_revision_and_reject_nested_source_during_registration(self):
+        from drifox_zero.loaders._single_entry import FlatSnapshot
+
+        entry = self.store("sample", "def apply(ctx): ctx.provide('read',lambda:1)")
+        folder = entry.parent.resolve()
+        cache = folder / "__pycache__"
+        cache.mkdir()
+        (cache / "helper.cpython-314.pyc").write_bytes(b"ignored")
+        (folder / "settings.json").write_bytes(b"{}")
+        snapshot = FlatSnapshot.capture(folder.parent, 100000)
+        assert snapshot is not None
+        self.assertIsNone(snapshot.children)
+        await self.manager.start_async()
+        active = self.root["sample:read"]
+        self.store(
+            "sample",
+            """from pathlib import Path
+async def apply(ctx):
+    ctx.provide('read',lambda:2)
+    (Path(__file__).parent / '__pycache__' / 'nested.py').write_bytes(b'value=1')
+""",
+        )
+        with self.assertRaisesRegex(RuntimeError, "注册期间"):
+            await self.manager.reload_async("sample")
+        self.assertEqual(active(), 1)
+        self.assertIsNone(FlatSnapshot.capture(folder.parent, 100000))
+        (cache / "nested.py").unlink()
+        (folder / "helper.so").touch()
+        self.assertIsNone(FlatSnapshot.capture(folder.parent, 100000))
 
     async def test_only_python_changes_in_service_folder_invalidate_revision(self):
         root = await self.manager.start_async()

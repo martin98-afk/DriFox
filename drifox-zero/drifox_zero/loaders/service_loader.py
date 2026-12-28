@@ -35,25 +35,40 @@ class _Source(importlib.machinery.SourceFileLoader):
     def _execute(self, module, snapshot):
         if self.scope.closed:
             raise ImportError("服务组件已卸载")
+        digest = None
         if snapshot is None:
             requested = Path(self.path)
-            path = requested.resolve(strict=True)
-            if requested.is_symlink() or not path.is_relative_to(self.plugin.path.resolve() / "services"):
-                raise ImportError("服务入口超出插件目录")
-            raw = read_source(path)
+            captured = getattr(self.scope, "_service_children", None)
+            if captured and requested in captured:
+                path = requested
+                raw, digest = captured[path]
+            else:
+                path = requested.resolve(strict=True)
+                if requested.is_symlink() or not path.is_relative_to(self.plugin.path.resolve() / "services"):
+                    raise ImportError("服务入口超出插件目录")
+                raw = read_source(path)
         else:
             if self.path != str(snapshot.entry):
                 raise ImportError("试载路径与发现时不一致")
             requested = path = snapshot.entry
-            raw = snapshot.source
+            raw, digest = snapshot.source, snapshot.digest
+            if snapshot.children:
+                from types import MappingProxyType
+
+                self.scope._service_children = MappingProxyType(snapshot.children)
         # 遵循 Python 源文件的编码声明，检查和编译共用同一份文本。
-        code = _service_code.checked_code(path, importlib.util.decode_source(raw), self.plugin)
+        # 无编码声明、BOM 与 CR 的常规 UTF-8 入口可直接解码。
+        if b"#" not in raw and b"\r" not in raw and not raw.startswith(b"\xef\xbb\xbf"):
+            text = raw.decode("utf-8")
+        else:
+            text = importlib.util.decode_source(raw)
+        code = _service_code.checked_code(path, text, self.plugin)
         if code is None:
             raise ImportError(f"服务源码未能生成代码对象 {path.name}")
         # 试载结束后不跟踪延迟导入，避免把整包源码挂在长寿命的作用域上。
         inputs = getattr(self.scope, "_service_inputs", None)
         if inputs is not None:
-            inputs[requested] = path, snapshot.digest if snapshot is not None else _service_code.revision(raw)
+            inputs[requested] = path, digest or _service_code.revision(raw)
         vars(module)["__drifox_runtime_scope__"] = self.scope
         if self.scope.closed:
             raise ImportError("服务组件已卸载")
@@ -74,7 +89,17 @@ class _Packages:
         if entry is None:
             return None
         plugin, scope, modules = entry
-        spec = importlib.machinery.PathFinder.find_spec(fullname, path)
+        spec = None
+        captured = getattr(scope, "_service_children", None)
+        if captured and fullname.count(".") == 1 and type(path) is list and len(path) == 1:
+            # 仅在未改动的私有包路径中复用完整的平面目录索引。其余导入按标准查找规则处理。
+            child = fullname.partition(".")[2]
+            if child.isidentifier() and path[0] == str(plugin.path / "services"):
+                candidate = plugin.path / "services" / (child + ".py")
+                if candidate in captured:
+                    spec = importlib.util.spec_from_file_location(fullname, candidate)
+        if spec is None:
+            spec = importlib.machinery.PathFinder.find_spec(fullname, path)
         if spec is not None:
             # 记录私有包下的每次导入，包括隐式命名空间和运行中才加载的子模块。
             # 保存实际加载规格，避免迟到的清理摘掉同名替换项。
@@ -95,7 +120,7 @@ class _Packages:
     @classmethod
     def stage(cls, plugin, scope, *, snapshot=None):
         key = f"_drifox_services_{scope.generation}"
-        path = plugin.path / "services" / "__init__.py"
+        path = snapshot.entry if snapshot is not None else plugin.path / "services" / "__init__.py"
         loader = _Source(key, path, plugin, scope)
         spec = importlib.util.spec_from_file_location(key, path, loader=loader)
         if spec is None:
@@ -154,7 +179,7 @@ def _stage(reg, plugin, scope, *, standalone, surface, runtime=None, snapshot=No
     if "service_process" in plugin.manifest:
         from .process_service import stage
 
-        stage(plugin, pool, scope)
+        stage(plugin, pool, scope, runtime=runtime)
         return
     module = _Packages.stage(plugin, scope) if snapshot is None else _Packages.stage(plugin, scope, snapshot=snapshot)
     if runtime is not None and runtime.stage(module, scope, pool, plugin):
@@ -214,6 +239,7 @@ def _batch_steps(reg, plugins, *, standalone=False, remove=(), owner=None, curre
     changing = set(remove) | {plugin.name for plugin in plugins}
     if current is not None and not all(current(plugin, "services") for plugin in plugins):
         raise RuntimeError("服务试载前插件或授权已改变")
+    reuse = None
     with reg._lock:
         generation = reg._bootstrap_token
         # 单插件更新只取目标的前代。多插件更新保留原始注册顺序，以便逆序释放。
@@ -238,8 +264,14 @@ def _batch_steps(reg, plugins, *, standalone=False, remove=(), owner=None, curre
                 and worker.manifest == plugin.manifest
             ):
                 # 相同授权和契约保留代理。导入期间消费者仍可调用原进程，不会触发依赖重绑。
-                worker.reload()
-                return True
+                reuse = worker
+    if reuse is not None:
+        if runtime is None:
+            reuse.reload()
+        else:
+            # 等待试载时不得持有注册表锁。失败会中止目录版本提交，保留原代理和旧服务。
+            yield lambda: runtime.reload_process(reuse, plugins[0])
+        return True
     try:
         for plugin in plugins:
             if plugin.name in candidates:
@@ -274,7 +306,13 @@ def _batch_steps(reg, plugins, *, standalone=False, remove=(), owner=None, curre
             inputs, scope._service_inputs = scope._service_inputs, None
             snapshot = snapshots.get(plugin.name)
             if snapshot is not None:
+                scope._service_children = None
                 snapshot.verify(plugin.name)
+                if snapshot.children:
+                    for child, (_, digest) in snapshot.children.items():
+                        seen = inputs.pop(child, None)
+                        if seen is not None and seen != (child, digest):
+                            raise RuntimeError(f"{plugin.name} 子模块快照已失效")
                 if inputs.pop(snapshot.entry, None) != (snapshot.entry, snapshot.digest):
                     raise RuntimeError(f"{plugin.name} 入口快照已失效")
             for requested, (path, digest) in inputs.items():
@@ -317,7 +355,7 @@ def _batch_steps(reg, plugins, *, standalone=False, remove=(), owner=None, curre
         with reg._lock:
             reg._runtime_scopes.difference_update(candidates.values())
         for scope in reversed(candidates.values()):
-            scope._service_inputs = None
+            scope._service_inputs = scope._service_children = None
             scope.close()
         raise
     try:

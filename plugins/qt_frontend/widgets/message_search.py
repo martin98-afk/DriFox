@@ -106,26 +106,33 @@ def collect_message_search_hits(batches: list, query: str):
     return hits.results()
 
 
-def _tail_match_start(text: str, query: str, first: int) -> tuple[int, int]:
-    """从末尾定位密集命中窗口，返回起始字符和跳过的匹配数。"""
-    if first <= 512:
-        return 0, 0
+def _literal_find_source(text: str, query: str) -> tuple[str, str] | None:
+    """只采用和 re.IGNORECASE 等价、且原文下标不会变化的字面量。"""
     if _LITERAL_QUERY.fullmatch(query):
-        source, needle = text, query
-    elif text.isascii() and query.isascii():
-        source, needle = text.lower(), query.lower()
-    else:
+        return text, query
+    if not query or not query.isascii():
+        return None
+    # İ 小写会扩成两个码位。ı、ſ 和 K 也参与正则的 ASCII 忽略大小写匹配。
+    if not text.isascii() and any(ch in text for ch in "İıſK"):
+        return None
+    return text.lower(), query.lower()
+
+
+def _match_start(source: str, needle: str, first: int) -> tuple[int, int]:
+    """按不重叠命中数二分缩小查找范围，最后一小段仍由原正则确定下标。"""
+    if first <= 512 or needle[0] in needle[1:]:
         return 0, 0
-    # 首字符在词内重复时可能有重叠匹配，例如 aaa 中的 aa，只能从左向右数。
-    if not needle or needle[0] in needle[1:]:
-        return 0, 0
-    remaining = source.count(needle) - first
-    if not 0 < remaining <= 512:
-        return 0, 0
-    start = len(source)
-    for _ in range(remaining):
-        start = source.rfind(needle, 0, start)
-    return start, first
+    left, right, skipped = 0, len(source), 0
+    # 每次丢掉的前缀只含完整命中。保留可能跨过切分点的尾部，避免漏掉多字词。
+    while first - skipped > 128 and right - left > max(512, 2 * len(needle)):
+        middle = (left + right) // 2
+        count = source.count(needle, left, middle)
+        if skipped + count > first:
+            right = middle
+        else:
+            left = middle - len(needle) + 1
+            skipped += count
+    return left, skipped
 
 
 @dataclass(slots=True)
@@ -149,7 +156,8 @@ class _UserMatchWindow:
         window = cls(document, document.revision(), query, max(0, index - 128), [], fmt)
         offset = last = 0
         wide = document.characterCount() - 1 != len(text)
-        start, base = _tail_match_start(text, query, window.first)
+        literal = _literal_find_source(text, query) if window.first > 512 else None
+        start, base = _match_start(*literal, window.first) if literal else (0, 0)
         if wide and start > len(text) // 2:
             # 从文档尾反推 UTF-16 偏移，避免把前面几十万字符再次编码。
             offset = document.characterCount() - 1 - len(text[start:].encode("utf-16-le")) // 2
@@ -174,10 +182,11 @@ class _UserMatchWindow:
             window.selections.append(selection)
             if len(window.selections) == 256:
                 # 窗口之外只要总数。从本次匹配的末尾继续，保证相邻命中不重叠。
-                if _LITERAL_QUERY.fullmatch(query):
-                    window.total += text.count(query, match.end())
-                elif text.isascii() and query.isascii():
-                    window.total += text[match.end() :].lower().count(query.lower())
+                if literal is None:
+                    literal = _literal_find_source(text, query)
+                if literal is not None:
+                    source, needle = literal
+                    window.total += source.count(needle, match.end())
                 else:
                     # 混合文字保留正则的忽略大小写规则和原文索引。
                     window.total += sum(1 for _ in matches)

@@ -217,8 +217,13 @@ class CapabilityRegistry:
             # 引导期需先发布就绪标志并释放引导锁，再允许回调重入。
             cleanup.callback(self._refresh_effects, effects)
 
-    @staticmethod
-    def _refresh_effects(effects) -> None:
+    def _refresh_effects(self, effects, *, immediate=False) -> None:
+        if not immediate and len(effects) > 1:
+            # 一批宿主能力也可能同时驱动多项派生服务，必须共用同一轮清理和启动队列。
+            from drifox_zero.capabilities.injection import refresh_services
+
+            refresh_services(self, effects, withdrawing=True)
+            return
         for effect in effects:
             try:
                 effect.refresh()
@@ -938,7 +943,8 @@ class CapabilityRegistry:
                 self._clear_specs()
                 self._entries_version += 1
         refresh_services(self, withdrawn, withdrawing=True)
-        self._refresh_effects(effects)
+        # 显式撤权仍须立即关闭现有订阅，即使当前线程正在推迟新组件的初始化。
+        self._refresh_effects(effects, immediate=True)
 
     # ── 订阅跟踪（stream.subscribe 等需要显式释放的连接） ──
 

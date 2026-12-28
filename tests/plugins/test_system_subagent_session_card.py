@@ -73,6 +73,15 @@ def test_long_assignment_only_opens_on_click(card):
     assert not card._brief.toolTip()
 
 
+def test_unbound_session_explains_how_to_open_a_task(card):
+    assert not card._no_task.isHidden() and "任务行" in card._no_task.text()
+    assert card._web_view is None
+    card.load("t1", "coder", [], {"status": "running"})
+    assert card._no_task.isHidden()
+    card.clear()
+    assert not card._no_task.isHidden()
+
+
 def test_card_loads_logs_and_summary(card):
     """迁移后的卡片能接收日志与摘要（closed 信号为浮卡契约必需件）。"""
     assert card.closed is not None

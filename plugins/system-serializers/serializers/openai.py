@@ -28,7 +28,13 @@ def _text(content: Any) -> str:
 def _tool_text(message: Dict[str, Any], content: Any) -> str:
     """入库时已由流水线定稿，仅对未标记的旧记录使用兼容裁剪。"""
     text = str(content or "")
-    return text if message.get("_context_ingested") else engine_messages.prune_tool_content_for_api(text)
+    if not message.get("_context_ingested"):
+        text = engine_messages.prune_tool_content_for_api(text)
+    # 只投影宿主配对过的状态，不把跟踪数据、工具参数或本轮控制指令带入历史。
+    trace = message.get("ptc_trace")
+    if message.get("name") == "programmatic" and isinstance(trace, dict) and trace.get("partial_attempt") is True:
+        return text + "\n[本次脚本有子调用失败或返回内容不完整，已生效的操作勿重复执行。]"
+    return text
 
 
 class OpenAIChatSerializer:

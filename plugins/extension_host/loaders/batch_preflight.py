@@ -11,10 +11,8 @@ from loguru import logger
 
 def needs_queue(groups):
     """监听按目录名遍历，提交按依赖排序。批次放不下时从首项起按提交顺序准备。"""
-    from .tool_preflight import _MAX_FILES
+    from .tool_preflight import _MAX_BYTES, _MAX_FILES
 
-    if len(groups) < 2:
-        return False
     count = 0
     for group in groups.values():
         for component, events in group.items():
@@ -26,15 +24,22 @@ def needs_queue(groups):
                     count += 1
                     if count > _MAX_FILES:
                         return True
+                    try:
+                        if Path(path).lstat().st_size > _MAX_BYTES:
+                            return True
+                    except OSError:
+                        continue
     return False
 
 
 def collect(root: Path, group, components):
     """每个目标只携带少量源码路径。目录和安装产物不进编译队列。"""
+    from .tool_preflight import _MAX_BATCH_FILES
+
     files = {}
     for component in components:
         events = group[component]
-        if len(events) > 16:
+        if len(events) > _MAX_BATCH_FILES:
             continue
         paths = set()
         for kind, filename in events:
@@ -94,27 +99,55 @@ def prepare_group(name, root, components, group):
     return False
 
 
-def prepare(name, root, files):
+def prepare(name, root, files, *, helper=None):
     """后台只读已筛选的目录，不持有宿主实例，也不依据合并过的提示跳过装载。"""
     from drifox_zero.distribution import bundled
 
+    from .tool_preflight import _MAX_BATCH_FILES, _MAX_PENDING_BYTES
+
     group = {}
-    for part, paths in files.items():
-        local = [p for p in map(Path, paths) if p.is_relative_to(root) and ".." not in p.parts and p.suffix == ".py"]
-        if local:
-            group[part] = [(2, str(p)) for p in sorted(local)[:16]]
+    remaining = _MAX_PENDING_BYTES
+    count = _MAX_BATCH_FILES
+    for part, paths in sorted(files.items()):
+        for p in sorted(map(Path, paths)):
+            if not count or not p.is_relative_to(root) or ".." in p.parts or p.suffix != ".py":
+                continue
+            try:
+                size = p.lstat().st_size
+            except OSError:
+                continue
+            if size > remaining:
+                continue
+            remaining -= size
+            count -= 1
+            group.setdefault(part, []).append((2, str(p)))
     if "services" in group and name not in bundled():
         from .source_preflight import prepare_service_files
 
         prepare_service_files(root.resolve() / "services", {Path(path) for _, path in group.pop("services")})
     if group:
-        prepare_group(name, root, set(group), group)
+        from .tool_preflight import batch_window
+
+        # 同一目标内只并行纯编译。按原预算筛过再拆分，不执行插件，也不改变提交顺序。
+        tools = group.get("tools", ())
+        finished = None
+        if helper is not None and len(tools) > 16:
+            finished = threading.Event()
+            helper.submit(name, root, {"tools": {p for _, p in tools[1::2]}}, finished.set)
+            group["tools"] = tools[::2]
+        try:
+            with batch_window():
+                prepare_group(name, root, set(group), group)
+        finally:
+            if finished is not None:
+                finished.wait()
 
 
 class BatchCompiler:
     """主线程一次只提交一个目标，避免提前编译的候选互相挤出缓存。"""
 
-    def __init__(self):
+    def __init__(self, *, parallel=True):
+        self._parallel = parallel
         self._lock = threading.Lock()
         self._jobs = None
 
@@ -136,6 +169,7 @@ class BatchCompiler:
     def _run(self, jobs):
         from .tool_preflight import close_compiler
 
+        helper = None
         try:
             while True:
                 try:
@@ -152,11 +186,18 @@ class BatchCompiler:
                     return
                 name, root, files, done = job
                 try:
-                    prepare(name, root, files)
+                    if self._parallel and len(files.get("tools", ())) > 16:
+                        if helper is None:
+                            helper = BatchCompiler(parallel=False)
+                        prepare(name, root, files, helper=helper)
+                    else:
+                        prepare(name, root, files)
                 except Exception:
                     logger.exception("[PluginHost] {} 预处理失败，回到常规加载", name)
                 finally:
                     done()
                 del job, done, files
         finally:
+            if helper is not None:
+                helper.close()
             close_compiler()

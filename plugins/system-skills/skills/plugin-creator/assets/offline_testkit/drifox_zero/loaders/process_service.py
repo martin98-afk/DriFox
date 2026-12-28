@@ -53,7 +53,7 @@ def _copy(root, target, component):
 
 
 class _Worker:
-    def __init__(self, path, ids, timeout, *, entry=None, component="services"):
+    def __init__(self, path, ids, timeout, *, entry=None, component="services", wasi_root=None):
         import multiprocessing
         import socket
 
@@ -63,13 +63,19 @@ class _Worker:
         self.timeout = timeout
         self.temp = tempfile.TemporaryDirectory(prefix="drifox-service-")
         self.channel, child = socket.socketpair()
-        self.process = multiprocessing.get_context("spawn").Process(
-            target=entry or serve, args=(child, self.temp.name, ids), daemon=True, name=f"{component}-{path.name}"
-        )
+        if wasi_root is not None:
+            from ._wasi_process import WasiProcess
+
+            self.process = WasiProcess(child, self.temp.name, ids, wasi_root)
+        else:
+            self.process = multiprocessing.get_context("spawn").Process(
+                target=entry or serve, args=(child, self.temp.name, ids), daemon=True, name=f"{component}-{path.name}"
+            )
         try:
             _copy(path, Path(self.temp.name), component)
             self.process.start()
-            child.close()
+            if wasi_root is None:
+                child.close()
             self.stateful = self._receive(time.monotonic() + timeout) is True
         except BaseException:
             child.close()
@@ -120,7 +126,16 @@ class Supervisor:
 
     def __init__(self, plugin):
         spec = plugin.manifest["service_process"]
-        keys = {"actions", "timeout_ms", "health_interval_ms", "lazy", "idle_timeout_ms", "restart_limit", "sandbox"}
+        keys = {
+            "actions",
+            "timeout_ms",
+            "health_interval_ms",
+            "lazy",
+            "idle_timeout_ms",
+            "restart_limit",
+            "sandbox",
+            "max_pending",
+        }
         if not isinstance(spec, dict) or set(spec) - keys:
             raise ValueError("service_process 格式错误")
         actions = spec.get("actions")
@@ -149,9 +164,14 @@ class Supervisor:
         if type(self.restart_limit) is not int or not 0 <= self.restart_limit <= 10:
             raise ValueError("每分钟允许重启 0 到 10 次")
         self.sandbox = spec.get("sandbox", "")
-        if self.sandbox not in ("", "scoped"):
+        self._wasi_root = None
+        if self.sandbox not in ("", "scoped", "wasi"):
             raise ValueError("未知的独立服务权限模式")
-        if self.sandbox:
+        if self.sandbox == "wasi":
+            from ._wasi_process import runtime_root
+
+            self._wasi_root = runtime_root()
+        elif self.sandbox == "scoped":
             import sys
 
             if sys.platform != "darwin" or getattr(sys, "frozen", False):
@@ -168,12 +188,15 @@ class Supervisor:
         self.ids = tuple(f"service.{plugin.name}:{name}" for name in actions)
         self._state = threading.Lock()
         self._calls = threading.Lock()
-        self._slots = threading.BoundedSemaphore(4)
+        limit = spec.get("max_pending", 4)
+        if type(limit) is not int or not 1 <= limit <= 4:
+            raise ValueError("独立服务同时接纳的请求数必须在 1 到 4 之间")
+        self._slots = threading.BoundedSemaphore(limit)
         self._ready = threading.Event()
         self._settled = threading.Event()
         self._closed = False
         self._runtime = getattr(plugin, "runtime", None)
-        self._requested = self._completed = self._generation = 0
+        self._requested = self._completed = self._generation = self._cancelled_ticket = 0
         self._error = ""
         self._current = self._previous = None
         self._stateful = False
@@ -186,6 +209,7 @@ class Supervisor:
             info = {}
             if self._images:
                 image = self._current
+                assert image is None or isinstance(image, ServiceImage)
                 info = dict(
                     dormant=image is not None and image.active is None,
                     starts=image.starts if image else 0,
@@ -201,6 +225,10 @@ class Supervisor:
             )
 
     def reload(self):
+        # 同步入口还会交给 pool.activate，返回值只能是清理函数或 None。
+        self.request_reload()
+
+    def request_reload(self, *, validate=None):
         if observer := getattr(self._runtime, "observe_process", None):
             observer(self)
         with self._state:
@@ -211,20 +239,30 @@ class Supervisor:
                 threading.Thread(target=self._monitor, name="service-health", daemon=True).start()
             self._settled.clear()
             self._requested += 1
+            self._validate = validate
             if start:
                 if self._current is None:
                     self._ready.clear()
-                threading.Thread(target=self._prepare, name="service-prepare", daemon=True).start()
+                self._preparer = threading.Thread(target=self._prepare, name="service-prepare", daemon=True)
+                self._preparer.start()
+            return self._requested
+
+    def cancel_reload(self, ticket):
+        # 与最终发布共用同一把锁，取消较早的请求不会误伤下一次保存。
+        with self._state:
+            if self._requested == ticket and self._generation < ticket:
+                self._cancelled_ticket = ticket
 
     def _start_worker(self):
         if self._images:
-            return ServiceImage(self.path, self.ids, self.timeout, self.sandbox)
+            return ServiceImage(self.path, self.ids, self.timeout, self.sandbox, wasi_root=self._wasi_root)
         return _Worker(self.path, self.ids, self.timeout)
 
     def _prepare(self):
         while True:
             with self._state:
                 ticket = self._requested
+                validate = self._validate
                 if self._closed:
                     return
             candidate = retired = None
@@ -233,7 +271,7 @@ class Supervisor:
                 candidate = self._start_worker()
                 # 首次只保留代码快照。热更新仍试载候选，不持有调用锁等待子进程启动。
                 cold = self.lazy and ticket == 1
-                if self._images and not cold:
+                if isinstance(candidate, ServiceImage) and not cold:
                     candidate.wake(probe=False)
                 with self._calls:
                     with self._state:
@@ -241,8 +279,12 @@ class Supervisor:
                             return
                         if ticket != self._requested:
                             continue
+                        if ticket == self._cancelled_ticket:
+                            raise ServiceError("独立服务换代已取消")
                     old = self._current
-                    if old is not None and not (old.available() if self._images else old.process.is_alive()):
+                    if old is not None and not (
+                        old.available() if isinstance(old, ServiceImage) else old.process.is_alive()
+                    ):
                         retired, old = old, None
                         self._current = None
                         with self._state:
@@ -257,10 +299,13 @@ class Supervisor:
                     try:
                         if not cold:
                             candidate.call("health")
-                        if self.lazy and old is not None and old.active is None:
+                        if self.lazy and isinstance(old, ServiceImage) and old.active is None:
+                            assert isinstance(candidate, ServiceImage)
                             candidate.sleep()
+                        if validate is not None:
+                            validate()
                         with self._state:
-                            if self._closed or ticket != self._requested:
+                            if self._closed or ticket != self._requested or ticket == self._cancelled_ticket:
                                 self._current = old
                             else:
                                 if self._versioned and old is not None and state is None:
@@ -271,7 +316,7 @@ class Supervisor:
                                 self._published = True
                                 self._stateful = state is not None
                                 candidate = None
-                        if self._images and self._current is not None and self._current.active is not None:
+                        if isinstance(self._current, ServiceImage) and self._current.active is not None:
                             self._watch_images()
                     except BaseException:
                         self._current = old
@@ -288,6 +333,7 @@ class Supervisor:
                 self._error = error
                 self._completed = ticket
                 if self._requested == ticket or self._closed:
+                    self._validate = None
                     self._settled.set()
                     self._ready.set()
                     return
@@ -407,7 +453,12 @@ class Supervisor:
             if not self._slots.acquire(False):
                 raise ServiceError("独立服务正在处理过多请求")
             # 取消调用方的 await 无法撤回已发送的业务操作。名额随真实工作结束释放。
-            task = asyncio.create_task(asyncio.to_thread(self._invoke, cid, args, kwargs))
+            cancelled = threading.Event()
+            try:
+                task = asyncio.create_task(asyncio.to_thread(self._invoke, cid, args, kwargs, cancelled=cancelled))
+            except BaseException:
+                self._slots.release()
+                raise
 
             def done(future):
                 self._slots.release()
@@ -415,12 +466,23 @@ class Supervisor:
                     future.exception()
 
             task.add_done_callback(done)
-            return await asyncio.shield(task)
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
 
         return invoke
 
-    def _invoke(self, cid, args, kwargs, *, generation=None):
+    def _invoke(self, cid, args, kwargs, *, generation=None, cancelled=None):
+        from ..capabilities.pool import check_dispatch
         from ._service_worker import encode
+
+        def authorize():
+            if cancelled is not None:
+                if cancelled.is_set():
+                    raise ServiceError("请求已取消，未发送")
+                check_dispatch()
 
         data = encode([cid, args, kwargs])
         if not self._ready.wait(self.timeout * 2):
@@ -433,19 +495,22 @@ class Supervisor:
                     raise ServiceError("独立服务不可用")
                 if generation is not None and generation != worker.generation:
                     raise ServiceError("目标进程已换代，丢弃上一版输入")
+                # 排队与冷启动期间均可能撤权。拒绝派发不能算作进程故障或消耗重启预算。
+                authorize()
+                if isinstance(worker, ServiceImage) and worker.active is None:
+                    try:
+                        worker.wake()
+                    except Exception as exc:
+                        if worker is self._current:
+                            self._interrupt(worker, exc)
+                        raise ServiceError("独立服务启动失败，未发送请求") from exc
+                    if self._closed:
+                        raise ServiceError("服务已关闭")
+                    self._watch_images()
+                    authorize()
                 try:
-                    if self._images and worker.active is None:
-                        try:
-                            worker.wake()
-                        except Exception as exc:
-                            if worker is self._current:
-                                self._interrupt(worker, exc)
-                            raise ServiceError("独立服务启动失败，未发送请求") from exc
-                        if self._closed:
-                            raise ServiceError("服务已关闭")
-                        self._watch_images()
                     value = worker.request(data)
-                    if self._images and worker is self._current and worker.failures:
+                    if isinstance(worker, ServiceImage) and worker is self._current and worker.failures:
                         with self._state:
                             if self._generation == self._completed:
                                 self._error = ""
@@ -464,6 +529,9 @@ class Supervisor:
                 if self._stateful and worker is self._current:
                     # 已成功写入的新版状态不能回退至迁移前的旧快照。
                     retired, self._previous = self._previous, None
+                # 业务操作已执行，先记账再决定是否仍能向原消费者交付结果。
+                if cancelled is not None:
+                    check_dispatch()
                 return value
         finally:
             if retired:
@@ -474,11 +542,19 @@ class Supervisor:
             if self._closed:
                 return
             self._closed = True
+            self._validate = None
             self._stop.set()
             self._settled.set()
             self._ready.set()
         # 不阻塞 Qt。进程退出前先收完已发布代，再交由 multiprocessing 清理其它子进程。
-        threading.Thread(target=self._dispose, name="service-retire", daemon=False).start()
+        self._retiring = threading.Thread(target=self._dispose, name="service-retire", daemon=False)
+        self._retiring.start()
+
+    def join(self):
+        """异步目录在执行器中等待清理，Qt 同步卸载仍立即返回。"""
+        for thread in (getattr(self, "_preparer", None), self._retiring):
+            if thread is not None:
+                thread.join()
 
     def _dispose(self):
         with self._calls:
@@ -492,8 +568,13 @@ class Supervisor:
                 worker.close()
 
 
-def stage(plugin, pool, scope):
+def stage(plugin, pool, scope, *, runtime=None):
     worker = scope.worker = Supervisor(plugin)
     pool.provide_many({cid: worker.action(cid) for cid in worker.ids})
-    pool.on_dispose(worker.close)
-    pool.activate(worker.reload)
+    if runtime is None:
+        pool.on_dispose(worker.close)
+        pool.activate(worker.reload)
+    else:
+        scope.async_directory = True
+        pool.on_dispose(lambda: runtime.retire_process(worker))
+        scope.pending_setups.async_setup = lambda: runtime.reload_process(worker, plugin)

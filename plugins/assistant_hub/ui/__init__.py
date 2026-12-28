@@ -309,29 +309,23 @@ def _on_welcome_select(content: str, ctx: dict) -> None:
 
 
 _NEW_ASSISTANT_PROMPT = (
-    "/assistant-creator{root_arg}\n"
-    "帮我新建一个助手。先问我 2~3 个问题把需求问清楚，再按技能流程落盘，不要自行假设。"
-    "创建完告诉我 id，并说明是否建议设为主助手。"
+    "/assistant-creator 帮我新建一个助手。先问我 2~3 个问题，了解我希望它做什么，再按技能流程创建。"
+    "创建后告诉我助手 ID，并说明是否建议设为主助手。{root_arg}"
 )
 
 
 def _on_welcome_new(content: str, ctx: dict) -> None:
     """新建助手：把 /assistant-creator 技能提示词填进输入框（不自动发送）。"""
-    mw = (ctx or {}).get("main_widget")
-    if mw is None or not hasattr(mw, "input_area"):
-        return
     try:
         # 落盘目录随提示词传给技能：打包版 bash 里的 python 可能 import 不到 app，
         # 技能自己算路径会算错；这里拿到的 root 恒为绝对路径。
         try:
-            root_arg = f" 落盘目录：{_with_manager().root}"
+            root_arg = f"\n落盘目录：{_with_manager().root}"
         except Exception:
             root_arg = ""
-        mw.input_area.setPlainText(_NEW_ASSISTANT_PROMPT.format(root_arg=root_arg))
-        try:
-            mw.input_area.setFocus()
-        except Exception:
-            pass
+        from .assistant_card import fill_prompt
+
+        fill_prompt(_NEW_ASSISTANT_PROMPT.format(root_arg=root_arg), window_id=(ctx or {}).get("window_id", ""))
     except Exception as e:
         logger.warning(f"[assistant_hub] 欢迎卡片填入新建助手提示词失败: {e}")
 
@@ -376,18 +370,11 @@ def _on_welcome_toggle(content: str, ctx: dict) -> None:
 def _on_welcome_organize(content: str, ctx: dict) -> None:
     """整理记忆/经验：把提示词写进输入框（不自动发送）。"""
     _aid, kind = _split_content(content)
-    mw = (ctx or {}).get("main_widget")
-    if mw is None or not hasattr(mw, "input_area"):
-        return
     try:
-        from .assistant_card import AssistantCardWidget
+        from .assistant_card import AssistantCardWidget, fill_prompt
 
         prompt = AssistantCardWidget._ORGANIZE_PROMPT if kind == "memory" else AssistantCardWidget._CONSOLIDATE_PROMPT
-        mw.input_area.setPlainText(prompt)
-        try:
-            mw.input_area.setFocus()
-        except Exception:
-            pass
+        fill_prompt(prompt, window_id=(ctx or {}).get("window_id", ""))
     except Exception as e:
         logger.warning(f"[assistant_hub] 欢迎卡片填入整理提示词失败: {e}")
 

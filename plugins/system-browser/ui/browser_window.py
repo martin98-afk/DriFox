@@ -884,7 +884,8 @@ class BrowserWindowCard(QWidget):
             if not self.private:
                 self._manage_data(action, value)
         else:
-            self.dismiss()
+            if action != "save" or self._panel != "downloads":
+                self.dismiss()
             self._browser_action(action, value)
 
     def _ready(self):

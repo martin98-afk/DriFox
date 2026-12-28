@@ -10,6 +10,8 @@ import json
 import markdown
 import os
 import subprocess
+import sys
+from pathlib import Path
 from datetime import datetime
 from functools import partial
 from typing import Any, Callable, Dict, List, Optional
@@ -29,7 +31,7 @@ from PyQt5.QtWidgets import (
 from ....qt.info_bar import InfoBar, InfoBarPosition
 from ....qt.controls import ScrollArea
 
-from ....dependencies import base_events, event_bus
+from ....dependencies import base_events, engine_messages, event_bus
 from ....dependencies import base_paths
 from ....utils.design_tokens import Colors, current_theme, font_size_css, get_unified_scrollbar_style, readable_text_on
 from ....utils.scroll_tuning import install_fast_wheel
@@ -83,8 +85,13 @@ def _ensure_content_blocks(content: Any) -> List[Dict]:
     return [{"type": "text", "text": str(content)}]
 
 
+def _readable(messages):
+    """与对话窗口使用同一隐藏规则，完整 JSON 归档仍保留原始记录。"""
+    return (msg for msg in messages if not engine_messages.is_hook_message(msg))
+
+
 def _get_session_title(messages: List[Dict]) -> str:
-    for msg in messages:
+    for msg in _readable(messages):
         if msg.get("role") == "user":
             text = _content_to_plain(msg.get("content", ""))
             if text:
@@ -122,7 +129,7 @@ def _markdown_sections(messages: List[Dict], record: Dict | None):
             meta_bits.append(f"共 {record['message_count']} 轮")
         lines.append("> " + "　".join(meta_bits))
     yield "\n\n".join(lines)
-    for msg in messages:
+    for msg in _readable(messages):
         role = msg.get("role", "unknown")
         ts = _format_timestamp(msg)
         content = _content_to_plain(msg.get("content", ""))
@@ -275,6 +282,7 @@ def _render_message_card(msg: Dict, index: int) -> str:
 
 def _export_html(messages: List[Dict], record: Dict = None) -> str:
     record = record or {}
+    messages = list(_readable(messages))
     title = _escape_html(record.get("title") or _get_session_title(messages))
 
     # ── 主题色（与 in-app 消息卡片一致）──
@@ -782,6 +790,7 @@ class ShareCardContent(QWidget):
         self._title.setWordWrap(True)
         self._meta = QLabel(self)
         self._meta.setTextFormat(Qt.PlainText)
+        self._meta.setWordWrap(True)
         heading.addWidget(self._title)
         heading.addWidget(self._meta)
         main_layout.addLayout(heading)
@@ -960,6 +969,13 @@ class ShareCardContent(QWidget):
     def _select_format(self, fmt_id: str):
         changed = self._selected_format != fmt_id
         self._selected_format = fmt_id
+        guide = {
+            "json": "完整备份，可重新导入。包含内部上下文，请谨慎分享。",
+            "markdown": "适合复制或编辑，已隐藏内部提示。工具结果可能包含个人信息。",
+            "html": "可在浏览器中阅读。发布网页前请检查对话和工具结果。",
+        }
+        project = self._record.get("project")
+        self._meta.setText("  ·  ".join(filter(None, (project, guide[fmt_id]))))
         if changed:
             self._preview_area.verticalScrollBar().setValue(0)
         button = self._format_btns[fmt_id]
@@ -983,7 +999,7 @@ class ShareCardContent(QWidget):
         fmt_id = self._selected_format
         try:
             if fmt_id == "html":
-                message = next((m for m in self._messages if m.get("role") == "user"), self._messages[0])
+                message = next(_readable(self._messages), {})
                 self._preview_content.setText(_message_snippet(message, limit=200))
             elif fmt_id == "markdown":
                 self._preview_content.setText(_preview_prefix(_markdown_sections(self._messages, self._record)))
@@ -1022,8 +1038,6 @@ class ShareCardContent(QWidget):
         self._record = record or {}
         self._messages = self._record.get("messages", []) or []
         self._title.setText(self._record.get("title") or title or _get_session_title(self._messages))
-        project = self._record.get("project") or ""
-        self._meta.setText("  ·  ".join(filter(None, (project, f"{len(self._messages)} 条消息"))))
         self._select_format(self._selected_format)
 
     def _on_copy(self):
@@ -1054,17 +1068,28 @@ class ShareCardContent(QWidget):
         path, _ = QFileDialog.getSaveFileName(self, "保存文件", default_path, filter_str)
         if not path:
             return
+        if not Path(path).suffix:
+            path += ext
+            if Path(path).exists():
+                from PyQt5.QtWidgets import QMessageBox
+
+                if QMessageBox.question(
+                    self, "替换文件", f"「{Path(path).name}」已存在，确定替换吗？",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+                ) != QMessageBox.Yes:
+                    return
         # 文件对话框打开期间流式输出可能继续。确认保存前重新读最新记录。
         self._refresh_record_for_export()
         if not self._messages:
             self._show_info("当前会话无消息", "warning")
             return
-        text = self._get_export_text()
+        text = self._get_export_text(fmt)
         if not text:
             self._show_info("内容为空", "warning")
             return
         title = (self._record.get("title") or _get_session_title(self._messages) or "对话分享").strip()
-        notify = _session_export_notice(self._record, len(self._messages), title, fmt)
+        count = len(self._messages) if fmt == "json" else sum(1 for _ in _readable(self._messages))
+        notify = _session_export_notice(self._record, count, title, fmt)
         try:
             with open(path, "w", encoding="utf-8") as f:
                 f.write(text)
@@ -1074,6 +1099,8 @@ class ShareCardContent(QWidget):
             try:
                 if os.name == "nt":
                     subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
+                elif sys.platform == "darwin":
+                    subprocess.Popen(["open", "-R", path])
                 else:
                     folder = os.path.dirname(path)
                     if folder:
@@ -1117,7 +1144,8 @@ class ShareCardContent(QWidget):
             self._show_info(f"保存分享文件失败: {e}", "error")
             return
 
-        notify = _session_export_notice(self._record, len(self._messages), title, fmt)
+        count = len(self._messages) if fmt == "json" else sum(1 for _ in _readable(self._messages))
+        notify = _session_export_notice(self._record, count, title, fmt)
         html = fmt == "html"
         if not html:
             notify(path=str(save_path), url="")

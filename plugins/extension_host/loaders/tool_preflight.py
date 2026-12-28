@@ -7,6 +7,7 @@ import stat
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from types import CodeType
 from typing import NamedTuple
@@ -18,6 +19,10 @@ from drifox_zero.loaders._source_file import read_source
 
 _MAX_FILES = 8
 _MAX_BYTES = 256 * 1024
+_MAX_EVENTS = _MAX_FILES * 2
+_MAX_BATCH_FILES = 64
+_MAX_BATCH_BYTES = 1024 * 1024
+_MAX_PENDING_BYTES = _MAX_BYTES * _MAX_FILES
 _MAX_AGE = 10.0
 _compiler = threading.local()
 
@@ -228,6 +233,17 @@ _pending: dict[Path, _Prepared | _PreparedChild] = {}
 _lock = threading.Lock()
 
 
+@contextmanager
+def batch_window():
+    """只为队首目标借用空余字节预算。普通监听及其它编译线程仍按原限额工作。"""
+    previous = getattr(_compiler, "limit", _MAX_FILES)
+    _compiler.limit = _MAX_BATCH_FILES
+    try:
+        yield
+    finally:
+        _compiler.limit = previous
+
+
 def version_of(stamp) -> tuple[int, ...]:
     return stamp.st_dev, stamp.st_ino, stamp.st_size, stamp.st_mtime_ns, stamp.st_ctime_ns
 
@@ -249,6 +265,10 @@ def decode_entry(raw: bytes) -> str:
     return raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
 
 
+def _event_limit():
+    return max(_MAX_EVENTS, getattr(_compiler, "limit", _MAX_FILES))
+
+
 def prepare_runtime(root: Path, components, group) -> None:
     """只准备当前目录下实际由运行时加载器扫描的一级入口，跨组件共享限额。"""
     from .runtime_component_loader import _LOADER_SPECS
@@ -256,8 +276,9 @@ def prepare_runtime(root: Path, components, group) -> None:
     targets = components.intersection(_LOADER_SPECS)
     if "providers" in components:
         targets.add("providers")
-    if not targets or sum(len(group[key]) for key in targets) > _MAX_FILES * 2:
+    if not targets or sum(len(group[key]) for key in targets) > _event_limit():
         return
+    limit = getattr(_compiler, "limit", _MAX_FILES)
     seen = set()
     for component in sorted(targets):
         directory = root / component
@@ -274,16 +295,18 @@ def prepare_runtime(root: Path, components, group) -> None:
                 _prepare(path)
             except Exception as exc:
                 logger.debug("[PluginHost] 运行时入口预编译失败，加载时重新检查 {}: {}", path, exc)
-            if len(seen) >= _MAX_FILES:
+            if len(seen) >= limit:
                 return
 
 
 def _prepare(path: Path, *, ui: bool = False) -> None:
     stamp = path.lstat()
-    if not stat.S_ISREG(stamp.st_mode) or not 4096 <= stamp.st_size <= _MAX_BYTES:
+    # 只有专用批处理线程接收超大入口，保持普通监听的小文件限额。
+    limit = _MAX_BATCH_BYTES if getattr(_compiler, "limit", _MAX_FILES) > _MAX_FILES else _MAX_BYTES
+    if not stat.S_ISREG(stamp.st_mode) or not 4096 <= stamp.st_size <= limit:
         return
-    raw = read_source(path, _MAX_BYTES + 1)
-    if len(raw) > _MAX_BYTES or version_of(stamp) != version_of(path.stat()):
+    raw = read_source(path, limit + 1)
+    if len(raw) > limit or version_of(stamp) != version_of(path.stat()):
         return
     source = decode_entry(raw)
     filename = str(path)
@@ -299,11 +322,18 @@ def _prepare(path: Path, *, ui: bool = False) -> None:
     _remember(path, _Prepared(version_of(stamp), source, *local, time.monotonic() + _MAX_AGE))
 
 
+def _source_bytes(item: _Prepared | _PreparedChild) -> int:
+    return item.version[2] if isinstance(item, _Prepared) else len(item.source)
+
+
 def _remember(path: Path, item: _Prepared | _PreparedChild) -> None:
+    limit = getattr(_compiler, "limit", _MAX_FILES)
     with _lock:
         _pending.pop(path, None)
-        if len(_pending) >= _MAX_FILES:
-            del _pending[next(iter(_pending))]
+        # 仅扩展同批小入口的数量，所有线程共享原有 2 MiB 源码上限。
+        used = sum(map(_source_bytes, _pending.values())) + _source_bytes(item)
+        while len(_pending) >= limit or used > _MAX_PENDING_BYTES:
+            used -= _source_bytes(_pending.pop(next(iter(_pending))))
         _pending[path] = item
 
 
@@ -341,8 +371,9 @@ def take_child_code(path: Path, source: bytes) -> CodeType | None:
 
 def prepare_changes(events, *, ui: bool = False, ui_root: Path | None = None) -> None:
     """批量安装、删除和不属于当前 UI 目录的辅助文件走常规加载。"""
-    if len(events) > _MAX_FILES * 2:
+    if len(events) > _event_limit():
         return
+    limit = getattr(_compiler, "limit", _MAX_FILES)
     seen = set()
     for kind, filename in events:
         path = Path(filename)
@@ -371,7 +402,7 @@ def prepare_changes(events, *, ui: bool = False, ui_root: Path | None = None) ->
                 _prepare(path, ui=ui)
         except Exception as exc:
             logger.debug("[PluginHost] 预编译失败，加载时重新检查 {}: {}", path, exc)
-        if len(seen) >= _MAX_FILES:
+        if len(seen) >= limit:
             break
 
 

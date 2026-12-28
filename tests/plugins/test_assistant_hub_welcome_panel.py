@@ -19,13 +19,12 @@ PLUGIN_DIR = Path(__file__).resolve().parents[2] / "plugins" / "assistant_hub"
 @pytest.fixture(scope="module")
 def hub():
     """按插件运行时的方式加载 assistant_hub_manager（固定模块名）。"""
-    spec = importlib.util.spec_from_file_location(
-        "assistant_hub_manager", PLUGIN_DIR / "assistant_manager.py"
-    )
+    spec = importlib.util.spec_from_file_location("assistant_hub_manager", PLUGIN_DIR / "assistant_manager.py")
     mod = importlib.util.module_from_spec(spec)
-    sys.modules["assistant_hub_manager"] = mod
-    spec.loader.exec_module(mod)
-    return mod
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(sys.modules, "assistant_hub_manager", mod)
+        spec.loader.exec_module(mod)
+        yield mod
 
 
 @pytest.fixture()

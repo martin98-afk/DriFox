@@ -272,20 +272,29 @@ def test_deadline_is_shared_by_fallback_and_retry():
 
 
 @pytest.mark.parametrize("protocol", PROTOCOLS)
-def test_cancel_before_headers_interrupts_socket_without_replay(protocols, monkeypatch, protocol):
+@pytest.mark.parametrize("caller", ("worker", "prediction"))
+def test_cancel_before_headers_interrupts_socket_without_replay(protocols, monkeypatch, protocol, caller):
     """真实本地连接收完整个 POST 再取消，等待响应头的客户端应先断开。"""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     monkeypatch.setenv("no_proxy", "127.0.0.1")
+    from types import SimpleNamespace
+
+    from plugins.conversation_engine.capabilities.ui_core import _model_complete
+
     closed = threading.Event()
+    cancelled = threading.Event()
     calls = []
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             self.connection.settimeout(4.0)
             calls.append(self.rfile.read(int(self.headers["Content-Length"])))
-            worker.cancel()
+            if caller == "prediction":
+                cancelled.set()
+            else:
+                worker.cancel()
             try:
                 if not self.rfile.read(1):
                     closed.set()
@@ -299,7 +308,13 @@ def test_cancel_before_headers_interrupts_socket_without_replay(protocols, monke
         thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
         thread.start()
         try:
-            assert worker._make_api_call(MESSAGES, use_cache=False) == (None, None)
+            if caller == "prediction":
+                host = SimpleNamespace(_get_current_model_config=lambda: cfg)
+                complete = _model_complete(host)
+                assert complete("预测", history=MESSAGES, cancelled=cancelled.is_set, timeout=5) == ""
+                assert complete("已取消", cancelled=cancelled.is_set) == ""
+            else:
+                assert worker._make_api_call(MESSAGES, use_cache=False) == (None, None)
             assert closed.wait(1.0)
             assert len(calls) == 1
         finally:
@@ -469,3 +484,79 @@ def test_transport_reload_with_previous_sdk_exports(monkeypatch):
         module = runpy.run_path(str(directory / (protocol + ".py")))
         module["register"](registry)
         assert registry.resolve(protocol).id == protocol
+
+
+def test_follow_up_uses_native_messages_with_session_auth(protocols, monkeypatch):
+    """主对话走 Messages 时，追问也必须使用同一协议、会话头和服务商动态鉴权。"""
+    from types import SimpleNamespace
+
+    from plugins.conversation_engine.capabilities.ui_core import _model_complete
+
+    cfg = {
+        "模型名称": "k3.2-flash",
+        "API_URL": "https://example.invalid/coding/v1",
+        "认证方式": "anthropic",
+        "API_KEY": "unused",
+        "思考模式": True,
+        "思考等级": "max",
+    }
+    sent = []
+
+    def send(_transport, request):
+        sent.append(request)
+        if request.url.path != "/coding/v1/messages":
+            return httpx.Response(401, json={"error": {"message": "Invalid Authentication"}})
+        data = (
+            'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"展开说说第二点"}}\n\n'
+            'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n'
+            'data: {"type":"message_stop"}\n\n'
+        )
+        return httpx.Response(200, text=data, headers={"content-type": "text/event-stream"})
+
+    def headers(config, sid):
+        return {"Authorization": "Bearer test-access", "x-api-key": "test-access", "x-session": sid}
+
+    monkeypatch.setattr("plugins.conversation_engine.core.modelmeta.provider_profile.resolve_extra_headers", headers)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    host = SimpleNamespace(_get_current_model_config=lambda: cfg)
+    out = _model_complete(host)("对话", system="下一句", max_tokens=256, temperature=0.2, session_id="s", timeout=5)
+    assert [r.url.path for r in sent] == ["/coding/v1/messages"]
+    assert out == "展开说说第二点"
+    request = sent[0]
+    body = json.loads(request.content)
+    assert body["model"] == "k3.2-flash" and body["max_tokens"] == 256 and body["temperature"] == 0.2
+    assert "thinking" not in body and "tools" not in body and cfg["思考模式"] is True
+    assert request.headers["authorization"] == "Bearer test-access"
+    assert request.headers["x-api-key"] == "test-access" and request.headers["x-session"] == "s"
+    assert max(request.extensions["timeout"].values()) <= 5
+
+
+def test_follow_up_explicit_responses_model_uses_its_own_endpoint(protocols, monkeypatch):
+    from types import SimpleNamespace
+
+    from plugins.conversation_engine.capabilities.ui_core import _model_complete
+
+    requests = []
+
+    def send(_transport, request):
+        requests.append(request)
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=(
+                b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"Compare both"}\n\n'
+                b'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed"}}\n\n'
+                b'data: [DONE]\n\n'
+            ),
+        )
+
+    def resolve(query, **options):
+        assert query == "independent:mini"
+        return {**config("openai_responses"), "模型名称": "mini", "API_URL": "https://independent.invalid/v1"}
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    host = SimpleNamespace(_resolve_model_config_by_query=resolve)
+    result = _model_complete(host)("next?", model_query="independent:mini", max_tokens=256)
+    assert result == "Compare both"
+    assert [str(r.url) for r in requests] == ["https://independent.invalid/v1/responses"]
+    assert json.loads(requests[0].content)["max_output_tokens"] == 256

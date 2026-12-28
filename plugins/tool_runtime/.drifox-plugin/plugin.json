@@ -306,7 +306,8 @@
       "tool": {}
     },
     "manifest_fields": {
-      "ptc_parallel": "bool"
+      "ptc_parallel": "bool",
+      "tool_reload": "str"
     },
     "stable": [
       "DANGER_SAFE",

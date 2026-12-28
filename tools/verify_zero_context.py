@@ -51,6 +51,11 @@ class ContextRun:
     def tool_request(self, handler, messages):
         body = json.dumps(messages, ensure_ascii=False)
         handler.chunks = 4
+        # 续写器也会携带原问题，不能让它的请求覆盖本轮工具结果的验证记录。
+        first = messages[0] if messages else {}
+        if first.get("role") == "system" and str(first.get("content")).startswith("你是输入框的续写器"):
+            handler.reply = "好的"
+            return None
         if "对话标题助手" in body or "根据对话生成标题" in body:
             handler.reply = "验证同一轮自动压缩"
         elif "只总结本段已有记录" in body:

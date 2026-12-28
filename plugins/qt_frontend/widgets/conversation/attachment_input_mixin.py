@@ -160,6 +160,8 @@ class AttachmentInputMixin:
         if self.__dict__.get("_restoring_input_draft", False):
             return
         input_area = self.__dict__.get("input_area")
+        if hasattr(input_area, "dismiss_suggestion"):
+            input_area.dismiss_suggestion()
         if input_area is not None and getattr(input_area, "_history_index", -1) >= 0:
             return
         sess = None

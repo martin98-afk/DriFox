@@ -87,7 +87,14 @@ def test_macos_fetch_uses_pinned_host_and_installs_runtime(tmp_path, monkeypatch
     assert destinations == [tmp_path / "lib"]
 
 
-def test_macos_bundle_contains_matching_host_and_libs(tmp_path):
+def test_macos_bundle_contains_matching_host_and_libs(tmp_path, monkeypatch):
+    def thin(host, libraries):
+        assert host == tmp_path / "Drifox/_internal/native/bin/drifox-servo-host"
+        for library in libraries:
+            assert library.parent == host.parent / "lib"
+            library.write_bytes(b"arm64")
+
+    monkeypatch.setattr(build, "_match_macos_servo_arch", thin)
     source = tmp_path / "input"
     lib = source / "lib"
     lib.mkdir(parents=True)
@@ -105,9 +112,24 @@ def test_macos_bundle_contains_matching_host_and_libs(tmp_path):
     for directory in [packaged.parent, tmp_path / "Drifox/_internal/native/bin"]:
         assert (directory / host.name).read_bytes() == b"servo"
         assert {item.name for item in (directory / "lib").iterdir()} == set(names)
+        assert all((directory / "lib" / name).read_bytes() == b"arm64" for name in names)
+    assert all((lib / name).read_bytes() == b"library" for name in names)
     (lib / "libgstplay-1.0.0.dylib").unlink()
     with pytest.raises(FileNotFoundError, match="libgstplay"):
         build.install_macos_servo(dist, host)
+
+
+@pytest.mark.parametrize(
+    ("arches", "expected"),
+    [(["arm64"], "arm64"), (["x86_64"], "x86_64"), (["x86_64", "arm64"], "universal2")],
+)
+def test_macos_runtime_follows_servo_architecture(monkeypatch, arches, expected):
+    osx = pytest.importorskip("PyInstaller.utils.osx")
+    calls = []
+    monkeypatch.setattr(osx, "get_binary_architectures", lambda path: (len(arches) > 1, arches))
+    monkeypatch.setattr(osx, "binary_to_target_arch", lambda path, arch: calls.append((path, arch)))
+    build._match_macos_servo_arch(Path("host"), [Path("a.dylib"), Path("b.dylib")])
+    assert calls == [("a.dylib", expected), ("b.dylib", expected)]
 
 
 def test_rejects_wrong_gstreamer_package_before_unpacking(tmp_path):

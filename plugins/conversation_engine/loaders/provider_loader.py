@@ -273,7 +273,7 @@ def _load_module(
     # 声明式放行：与 ui/tool/runtime loader 同口径——插件在 plugin.json 声明的
     # module_prefixes 允许注册自有共享模块；历史缺口：此处漏传 → 摘除（热重载
     # purge 按声明）与放行不对称，重载后共享模块进不了 sys.modules。
-    from drifox_zero.contracts.manifest_schema import read_manifest_module_prefixes
+    from drifox_zero.contracts.manifest_schema import host_module_prefixes
 
     # 候选只提供语法事实和代码。当前清单、已有模块归属仍须在执行前重新检查。
     code = None
@@ -281,14 +281,19 @@ def _load_module(
         from ..dependencies import tool_preflight
 
         code = tool_preflight.take_code(path, source)
+    try:
+        prefixes = host_module_prefixes(path.parent.parent, selected)
+    except PermissionError as exc:
+        if strict:
+            raise
+        logger.warning("[ProviderLoader] 跳过 {}: {}", path, exc)
+        return None
     guard, compile_input = guard_plugin_source(
         source,
         path,
         require_register=True,
         component="ProviderLoader",
-        allowed_sys_modules=(
-            selected.module_prefixes if selected is not None else read_manifest_module_prefixes(path.parent.parent)
-        ),
+        allowed_sys_modules=prefixes,
         plugin_dir=path.parent.parent,
     )
     if guard.syntax_error or guard.rejected_writes or not guard.has_register:

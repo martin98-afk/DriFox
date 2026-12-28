@@ -63,6 +63,12 @@ def refresh_services(registry, effects, *, withdrawing=False) -> None:
     state = registry._loading
     if (stack := getattr(state, "service_stack", None)) is not None:
         if withdrawing:
+            # 先沿栈向下清理，再在同层提供方全部处理完后重新绑定。否则可选依赖
+            # 逐个撤销时会反复启动，甚至读到仍在表中但上游已失效的派生服务。
+            pending = state.service_pending
+            for effect in effects:
+                if isinstance(effect, _Injection) and (len(effect.ids) > 1 or not effect.required):
+                    pending[effect] = None
             stack.extend(reversed(effects))
         else:
             # 同层多个提供者可能汇入同一个消费方。先等同层发布完成，再核对一次。
@@ -72,6 +78,12 @@ def refresh_services(registry, effects, *, withdrawing=False) -> None:
     pending = state.service_pending = {}
     visits = {}
     try:
+        if len(stack) > 1:
+            # 同时监听源及其派生服务的功能可能先于提供者登记。先清理它的旧资源，
+            # 本轮其它提供者处理完毕后再取值，避免短暂使用降级结果或混合代际。
+            for effect in effects:
+                if isinstance(effect, _Injection) and len(effect.ids) > 1 and effect.has_service_input:
+                    pending[effect] = None
         while stack or pending:
             if not stack:
                 stack.extend(reversed(pending))
@@ -222,6 +234,7 @@ class _Injection:
                     raise self.pool._denied(cid)
                 visible.append(cid)
             self.ids = tuple(visible)
+            self.has_service_input = any(cid.startswith("service.") for cid in visible)
             self.dispose = self.pool.on_dispose(self._close)
             if defer_activation(self):
                 pending = self.scope.pending_setups
@@ -257,6 +270,7 @@ class _Injection:
                 self.registry._effects.setdefault((cid, pool._surface), {})[self] = None
             self.pool, self.required = pool, required
             self.ids = tuple(visible)
+            self.has_service_input = any(cid.startswith("service.") for cid in visible)
             if self.bindings is not None and old == new:
                 by_id = dict(self.bindings)
                 self.bindings = tuple((cid, by_id[cid]) for cid in visible if cid in by_id)
@@ -390,6 +404,10 @@ class _Injection:
 
     def _update(self) -> bool | None:
         """返回 True 仅表示已将本次清理和后续核对移到服务通知栈。"""
+        pending = getattr(self.registry._loading, "service_pending", ())
+        if self.bindings is None and self in pending:
+            # 已清理或尚未启动。等本轮撤销结束再构造池，避免每撤一项都重建整张依赖表。
+            return
         with self.registry._lock:
             pool = self.pool
             allowed = pool._allowed()
@@ -422,7 +440,7 @@ class _Injection:
             withdraw()
             return True
         self._stop()
-        if desired is None or self.dirty or self.closed:
+        if desired is None or self.dirty or self.closed or self in pending:
             return
         # 上面已经预检全部必需项。逐项取值仍经过惰性构造和权限检查，
         # 在下面一次性核对整份依赖快照（含可选项），避免重复执行 require 的整批检查。

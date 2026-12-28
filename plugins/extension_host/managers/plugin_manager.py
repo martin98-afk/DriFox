@@ -361,6 +361,14 @@ class PluginInfo:
             from ..capabilities.permission_review import grant_issue
 
             self.grant_reason = grant_issue(self.path, self.name, self.manifest)
+        # 发现缓存和热扫描走同一门禁，不能因系统同名副本或自报 type 放行用户目录。
+        policy = os.environ.get("DRIFOX_REQUIRE_ISOLATED_SERVICES")
+        if not self.is_system and not self.grant_reason and policy in ("1", "wasi") and self.has_component("services"):
+            process = self.manifest.get("service_process")
+            if not isinstance(process, dict):
+                self.grant_reason = "严格模式要求第三方服务使用 service_process 独立进程"
+            elif policy == "wasi" and process.get("sandbox") != "wasi":
+                self.grant_reason = "严格模式要求第三方服务使用 WASI 隔离"
 
     @property
     def module_prefixes(self) -> tuple[str, ...]:

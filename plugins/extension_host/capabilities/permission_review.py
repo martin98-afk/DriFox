@@ -99,8 +99,8 @@ def footprint(manifest: dict) -> dict:
     scope = sorted({str(item).strip() for item in raw if str(item).strip()}) if isinstance(raw, list) else []
     isolation = [key for key in ("service_process", "ui_process", "ui_worker") if key in manifest]
     spec = manifest.get("service_process")
-    if isinstance(spec, dict) and spec.get("sandbox") == "scoped":
-        isolation.append("scoped")
+    if isinstance(spec, dict) and spec.get("sandbox") in ("scoped", "wasi"):
+        isolation.append(spec["sandbox"])
     return {
         "compatibility": "capabilities" not in manifest and not (isinstance(version, int) and version >= 2),
         "capabilities": scope,

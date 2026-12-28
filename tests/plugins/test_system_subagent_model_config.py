@@ -236,7 +236,22 @@ def test_model_profiles_card_writes_through_two_argument_capability(qapp, monkey
     # 新建：编辑行出现 → 填 ID/名称 → 保存，列表与配置同步
     card._start_add()
     assert card._editor is not None
-    card._commit_new({"id": "coding", "label": "编码", "description": "前端实现", "model": ""})
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtTest import QTest
+
+    card.resize(352, 850)
+    card.show()
+    qapp.processEvents()
+    assert card.width() <= 352 and card._editor._name.width() >= 100
+    card._editor._id_edit.setText("top")
+    card._editor._name.setText("编码")
+    card._editor._desc.setText("前端实现")
+    QTest.keyClick(card._editor._desc, Qt.Key_Return)
+    assert card._editor._id_edit.selectedText() == "top" and card._error.isVisible()
+    card._editor._id_edit.setText("coding")
+    QTest.keyClick(card._editor._id_edit, Qt.Key_Return)
+    assert card._editor is None and not card._error.isVisible()
+    card.hide()
     profiles = json.loads(values["model_profiles"])
     assert [p["id"] for p in profiles] == ["top", "high", "medium", "basic", "coding"]
     assert ("model_profiles", values["model_profiles"]) in writes

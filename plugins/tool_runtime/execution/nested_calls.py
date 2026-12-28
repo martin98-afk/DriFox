@@ -221,7 +221,7 @@ class NestedCalls:
         normalize = self.parent.metadata.get("normalize_nested_args")
         if normalize:
             normalize(name, args)
-        schema = fn.get("parameters") or {"type": "object"}
+        schema = entry.parameters_for_call(args) if entry else fn.get("parameters") or {"type": "object"}
         if entry and "properties" in schema and "additionalProperties" not in schema:
             schema = {**schema, "additionalProperties": False}
         # 不为第三方 schema 自动下载远程引用。

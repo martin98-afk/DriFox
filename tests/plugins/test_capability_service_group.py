@@ -208,3 +208,26 @@ def test_inflight_update_cannot_publish_after_plugin_is_reloaded(registry):
             pending.result(timeout=3)
     handle()
     assert pool(registry, "reader")[READ]() == 3
+
+
+def test_group_revalidates_once_per_phase_and_rejects_reentrant_revocation(registry, monkeypatch):
+    from drifox_zero.capabilities.services import _Publication
+
+    original = _Publication._live
+    checks = []
+
+    def count(owner):
+        checks.append(owner.plugin)
+        return original(owner)
+
+    actions = {f"service.store:item{i}": lambda: 1 for i in range(128)}
+    with ExitStack() as cleanup, registry.stage_reload("store", cleanup, surface="tool") as publish:
+        candidate = registry.build_pool(surface="tool", plugin="store", host=None, declared=actions.keys())
+        candidate.provide_many(actions)
+        candidate._scope.restrict(frozenset(actions))
+        monkeypatch.setattr(_Publication, "_live", count)
+        with pytest.raises(RuntimeError, match="已失效"), publish():
+            assert checks == ["store"]
+            candidate._scope.restrict(frozenset(actions) - {"service.store:item127"})
+        assert checks == ["store", "store"]
+    assert not registry.registered()

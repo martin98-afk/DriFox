@@ -672,14 +672,14 @@ class GlobalCardController:
 
         try:
             new_config_id = provider_profiles.apply_provider_save(saved_providers, provider_info, provider_name, is_new=is_new)
-        except provider_profiles.ProviderConfigCollision:
+        except provider_profiles.ProviderConfigCollision as exc:
             from ..common_dialogs import InfoDialog
 
+            existing = f"「{exc.existing_name}」" if exc.existing_name else "已有供应商"
             _dialog = InfoDialog(
-                title="配置冲突",
-                content="该 (API_URL, API_KEY) 组合已被其他配置占用，请修改后重试。\n\n"
-                "同名供应商可以使用不同 base_url 分别配置（如 coding plan / 普通 plan），\n"
-                "但 (URL, KEY) 必须唯一。",
+                title="这个连接已添加",
+                content=f"{existing}已使用相同的服务地址和 API Key。\n\n"
+                "要添加模型，请返回列表编辑已有供应商。要新建连接，请换用其他服务地址或 API Key。",
                 confirm_text="知道了",
                 parent=self._tab_manager,
             )

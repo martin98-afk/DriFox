@@ -348,8 +348,8 @@ def test_latest_servo_height_wins_before_qt_batch_flush(ui_app, qtbot):
 
 
 @pytest.mark.ui
-def test_follow_up_tail_has_no_blank_band_after_process_folds(ui_app, qtbot, compact_output_plugin):
-    """长回复折叠执行过程后，追问末行与页脚之间不应残留展开高度。"""
+def test_reply_tail_has_no_blank_band_after_process_folds(ui_app, qtbot, compact_output_plugin):
+    """长回复折叠执行过程后，正文末行与页脚之间不应残留展开高度。"""
     from tests.ui.test_history_first_paint import _reset_to_empty_session
 
     settings = compact_output_plugin.get_settings_cards()[0].widget_class()
@@ -365,7 +365,7 @@ def test_follow_up_tail_has_no_blank_band_after_process_folds(ui_app, qtbot, com
     card.append_text("当前结果说明。\n\n" * 80 + "下一步：给一份真实数据和要说的结论。", output_phase="final")
     card.append_text("这是一条执行步骤。\n\n" * 98, output_phase="process")
     card.append_text(
-        "\n\n<ask>能改成算 P99 吗？</ask>\n<ask>哪两种载体最划算？</ask>\n<ask>WebGL 能做什么效果？</ask>",
+        "\n\n[查看最终结果](view)\n\n<ask>能改成算 P99 吗？</ask>",
         output_phase="final",
     )
     card.finish_streaming()
@@ -373,7 +373,7 @@ def test_follow_up_tail_has_no_blank_band_after_process_folds(ui_app, qtbot, com
     bar = mw.chat_scroll_area.verticalScrollBar()
     js = view._run_js_sync
     qtbot.waitUntil(
-        lambda: bool(view._is_js_ready and js("document.querySelectorAll('.ask-suggest .context-tag').length === 3")),
+        lambda: bool(view._is_js_ready and js("document.querySelectorAll('.context-tag').length === 1")),
         timeout=12000,
     )
 
@@ -382,7 +382,7 @@ def test_follow_up_tail_has_no_blank_band_after_process_folds(ui_app, qtbot, com
         bar.setValue(bar.maximum())
         assert view._band_pending is None and view._image_y == view._paint_y > 0
         dims = js("""(() => {
-            const tail = document.querySelector('.ask-suggest .context-tag:last-child');
+            const tail = document.querySelector('.context-tag[data-type="view"]');
             const btn = document.querySelector('.dfx-group-button');
             return [btn.getAttribute('aria-expanded'), document.body.offsetHeight,
                     document.body.getBoundingClientRect().top, tail.getBoundingClientRect().bottom,
@@ -439,7 +439,7 @@ def test_follow_up_tail_has_no_blank_band_after_process_folds(ui_app, qtbot, com
     assert js("document.body.getBoundingClientRect().top === 0")
     qtbot.waitUntil(check_tail)
 
-    # 直接检查 Qt 实际画出的最后一条追问，防止坐标正确却仍显示旧图或空白。
+    # 直接检查 Qt 实际画出的最后一个操作链接，防止坐标正确却仍显示旧图或空白。
     def tail_painted():
         from PyQt5.QtCore import QRect
 

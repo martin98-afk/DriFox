@@ -579,8 +579,7 @@ class ConsoleMonitorPage(QObject):
             elif "context_lost" in msg:
                 self._handle_context_lost()
             elif "fence_prompt:" in msg:
-                # 插件 fence 的 sendPrompt 桥 → 复用 <ask> 追问管线
-                # （contextActionRequested + "ask"，与 <ask> 标签同一条链路）
+                # 插件代码块的 sendPrompt 桥保留既有的 "ask" 动作名。
                 try:
                     import base64 as _b64mod
 
@@ -4176,68 +4175,6 @@ class CodeWebViewer(ServoView):
                     opacity: 0.78;
                 }}
 
-                /* 追问区块：正文里的 <ask> 由 _inject_context_links 摘除去重后，
-                   统一渲染在文末。整行 hover 点亮 + 右侧「发送」提示，弱化原来
-                   高饱和红胶囊的存在感。 */
-                .ask-suggest {{
-                    margin: 16px 0 2px;
-                    padding-top: 12px;
-                    border-top: 1px solid var(--border);
-                }}
-                .ask-suggest-title {{
-                    display: flex;
-                    align-items: center;
-                    gap: 6px;
-                    margin-bottom: 8px;
-                    font-size: {small_font_size}px;
-                    font-weight: 600;
-                    color: var(--text-muted);
-                }}
-                .ask-suggest-dot {{
-                    width: 6px;
-                    height: 6px;
-                    border-radius: 50%;
-                    background: var(--accent);
-                    flex: none;
-                }}
-                .ask-suggest-list {{
-                    display: flex;
-                    flex-direction: column;
-                    gap: 2px;
-                }}
-                .ask-suggest .context-tag {{
-                    display: flex;
-                    align-items: center;
-                    justify-content: space-between;
-                    gap: 10px;
-                    padding: 6px 10px;
-                    margin: 0;
-                    border: 1px solid transparent;
-                    border-radius: 8px;
-                    background: transparent;
-                    color: var(--text-secondary);
-                    font-weight: 400;
-                    transition: 0.18s ease;
-                }}
-                .ask-suggest .context-tag::after {{
-                    content: "发送 ›";
-                    flex: none;
-                    font-size: {tiny_font_size}px;
-                    color: var(--accent-text);
-                    opacity: 0;
-                    transform: translateX(-4px);
-                    transition: 0.18s ease;
-                }}
-                .ask-suggest .context-tag:hover {{
-                    background: var(--accent-soft);
-                    border-color: var(--accent-border-weak);
-                    color: var(--accent-text);
-                }}
-                .ask-suggest .context-tag:hover::after {{
-                    opacity: 1;
-                    transform: translateX(0);
-                }}
-
                 /* session 历史会话标签样式（胶囊按内容宽度自然展开） */
                 .session-tag {{
                     background: var(--accent-soft);
@@ -4297,10 +4234,14 @@ class CodeWebViewer(ServoView):
                 .dfx-code-bar .ci-save {{ right: 56px; }}
                 @media (prefers-reduced-motion: no-preference) {{
                     .dfx-code-bar .code-btn {{
-                        transition: background-color {Animations.HOVER_MS}ms ease-out;
+                        transition: background-color {Animations.HOVER_MS if svg_motion_enabled else 0}ms ease-out,
+                            background-size {Animations.PRESS_MS if svg_motion_enabled else 0}ms ease-out;
                     }}
                 }}
-                .dfx-code-bar .code-btn:active {{ background-color: var(--accent-soft-strong) !important; }}
+                .dfx-code-bar .code-btn:active {{
+                    background-color: var(--accent-soft-strong) !important;
+                    background-size: 19px 19px;
+                }}
                 .dfx-code-bar .code-btn:focus-visible {{ outline: 2px solid var(--accent); }}
                 .dfx-code > .code-container {{ padding-top: 8px; }}
                 /* 优化后的代码块布局：行号固定，代码可横向滚动 */
@@ -8274,25 +8215,30 @@ class CodeWebViewer(ServoView):
                 // 保留上一轮已核验的正文长度和实体权重。只有同一个文本节点
                 // 的单次追加可以沿用，其余结构、属性、异步图表变化全部重算。
                 function contentSummary(root, selector, cap, weight) {{
-                    const enabled = window._dfxFrontier && window._streamingActive && window.MutationObserver;
+                    // 长历史在拖宽、折叠和滚动时会反复测高。只复用内容摘要，几何仍逐次实测。
+                    const streaming = window._dfxFrontier && window._streamingActive;
                     let observer = root._dfxObserver;
-                    if (!enabled && observer) {{
-                        observer.disconnect();
-                        delete root._dfxObserver;
-                        delete root._dfxSummary;
+                    if (observer) {{
+                        if (observer.takeRecords().length) root._dfxSummary = null;
+                        const prior = root._dfxSummary;
+                        if (prior && prior.selector === selector && prior.cap === cap && prior.weight === weight
+                            && (streaming || prior.length >= 4096)) return prior;
                     }}
-                    if (enabled) {{
+                    const value = root.textContent || '';
+                    const count = root.querySelectorAll(selector).length;
+                    const result = {{length:value.length + Math.min(count, cap) * weight,
+                        solid:!!count || /\\S/.test(value), selector, cap, weight}};
+                    if (window.MutationObserver && (streaming || result.length >= 4096)) {{
                         if (!observer) {{
                             observer = root._dfxObserver = new MutationObserver(() => {{ root._dfxSummary = null; }});
                             observer.observe(root, {{childList:true, characterData:true, attributes:true, subtree:true}});
                         }}
-                        if (observer.takeRecords().length) root._dfxSummary = null;
-                        if (root._dfxSummary) return root._dfxSummary;
+                        root._dfxSummary = result;
+                    }} else if (observer) {{
+                        observer.disconnect();
+                        delete root._dfxObserver;
+                        delete root._dfxSummary;
                     }}
-                    const value = root.textContent || '';
-                    const count = root.querySelectorAll(selector).length;
-                    const result = {{length:value.length + Math.min(count, cap) * weight, solid:!!count || /\\S/.test(value)}};
-                    if (enabled) root._dfxSummary = result;
                     return result;
                 }}
                 function appendMeasuredText(node, text) {{
@@ -8865,9 +8811,10 @@ class CodeWebViewer(ServoView):
                     const btn = e.target.closest('button[data-action]');
                     if (btn) {{
                         const act = btn.getAttribute('data-action');
-                        const b64 = btn.getAttribute('data-copy');
+                        // 工具和图表的复制按钮仍自带数据。代码栏的保存和复制共用一份原文。
+                        const b64 = btn.getAttribute('data-copy') ?? btn.closest('.dfx-code-bar')?.getAttribute('data-copy');
                         const lang = btn.getAttribute('data-lang') || '';
-                        if (act === 'copy') try {{ navigator.clipboard.writeText(atob(b64)); }} catch(e) {{}}
+                        // Qt 在解码 UTF-8 后统一写剪贴板，避免浏览器再写入 atob 的二进制字符串。
                         console.log('pywebview_action:' + act + ':' + b64 + ':' + lang);
                         return;
                     }}

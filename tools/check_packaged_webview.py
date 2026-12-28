@@ -13,7 +13,6 @@ import traceback
 
 def register_ui(registry):
     """此文件作为一次性 UI 插件运行在待验证的发行包内。"""
-    import ctypes
     from PyQt5.QtCore import QTimer, QUrl
 
     result = Path(os.environ["DRIFOX_WEBVIEW_CHECK_RESULT"])
@@ -96,11 +95,6 @@ def register_ui(registry):
             bin_dir = root / "native/bin"
             host = servo_host_path()
             assert host and host.parent.samefile(bin_dir), host
-            if sys.platform in ("win32", "darwin"):
-                name = "drifox_browser_webview2.dll" if sys.platform == "win32" else "libdrifox_browser_webview2.dylib"
-                bridge = ctypes.CDLL(str(bin_dir / name))
-                for symbol in ("player_create", "player_command", "player_events", "player_destroy", "player_free_string"):
-                    getattr(bridge, symbol)
             assert (root / "plugins/qt_frontend/resources/web/servo-scrollbars.js").is_file()
             assert not any(root.rglob("*Qt5WebEngineCore*"))
             assert not any(root.rglob("QtWebEngineCore.framework"))

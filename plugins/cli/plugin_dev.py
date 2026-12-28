@@ -38,7 +38,7 @@ def add_commands(subparsers):
         if action == "init":
             child.add_argument(
                 "--template",
-                choices=("service", "process", "scoped", "tool", "native", "web", "web-list"),
+                choices=("service", "process", "scoped", "wasi", "tool", "native", "web", "web-list"),
                 default="service",
             )
             child.add_argument("--title", help="UI 标题")
@@ -136,10 +136,10 @@ def _service_template(name, template):
         'def __drifox_health__():\n    return ping() == "pong"\n'
     )
     files = {"services/__init__.py": source}
-    if template in ("process", "scoped"):
+    if template in ("process", "scoped", "wasi"):
         process = {"actions": ["ping"], "lazy": True, "idle_timeout_ms": 30000, "restart_limit": 2}
-        if template == "scoped":
-            process["sandbox"] = "scoped"
+        if template in ("scoped", "wasi"):
+            process["sandbox"] = template
         manifest["service_process"] = process
     return manifest, files, cid
 

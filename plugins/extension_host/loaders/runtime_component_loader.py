@@ -664,13 +664,17 @@ class RuntimeComponentLoader:
         # 声明式放行：与 ui loader（ui_plugin_registry）同口径——插件在 plugin.json
         # 声明的 module_prefixes 允许注册自有共享模块；历史缺口：此处漏传 →
         # 摘除（热重载 purge 按声明）与放行不对称，重载后共享模块进不了 sys.modules。
-        from drifox_zero.contracts.manifest_schema import read_manifest_module_prefixes
+        from drifox_zero.contracts.manifest_schema import host_module_prefixes
 
         from ..managers.plugin_manager import PluginManager
 
         pm = PluginManager.get_instance()
         selected = pm.get_plugin(plugin_name) if self._module_journal is not None and pm.is_initialized() else None
-        prefixes = selected.module_prefixes if selected is not None else read_manifest_module_prefixes(py.parent.parent)
+        try:
+            prefixes = host_module_prefixes(py.parent.parent, selected)
+        except PermissionError as exc:
+            logger.warning("[RuntimeLoader] 跳过 {}: {}", py, exc)
+            return False
         prepared = tool_preflight.take_code(py, source)
         guard, compile_input = guard_plugin_source(
             source,

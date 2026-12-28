@@ -128,26 +128,21 @@ def _sweep_stale_tmp(path: Path) -> None:
     tmp（正常路径 os.replace/unlink 已覆盖）。这里按「pid 是否还活着」判断，
     只删确认已退出的，绝不猜。任何异常静默跳过——清理不能影响加载。
     """
-    import glob
-
-    for leftover in glob.glob(str(path.with_suffix(".*.tmp"))):
+    for leftover in path.parent.glob(f"{path.stem}.*.tmp"):
         try:
-            pid_part = leftover.rsplit(".", 2)[-2]
-            if not pid_part.isdigit():
+            token = leftover.name[len(path.stem) + 1 : -4]
+            if not token.isascii() or not token.isdecimal():
                 continue
-            pid = int(pid_part)
-            if pid == os.getpid():
+            pid = int(token)
+            if pid == os.getpid() or not 0 < pid <= 0x7FFFFFFF:
                 continue
-            try:
-                os.kill(pid, 0)  # 探测存活：不存在抛 ProcessLookupError
-                continue  # 还活着，不是残留
-            except ProcessLookupError:
-                os.unlink(leftover)
-            except PermissionError:
-                continue  # 长得像 pid 但不是我们权限内的进程，保守跳过
-        except OSError:
-            continue
+            # Windows 上 os.kill(pid, 0) 会终止目标进程。只查询，不向缓存文件指定的 PID 发信号。
+            from psutil import pid_exists
+
+            if not pid_exists(pid):
+                leftover.unlink()
         except Exception:
+            # 进程状态无法确认时保留文件，不能影响工具加载。
             continue
 
 

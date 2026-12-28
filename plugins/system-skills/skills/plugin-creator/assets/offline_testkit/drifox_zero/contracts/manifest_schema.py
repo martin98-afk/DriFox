@@ -143,8 +143,8 @@ _MANIFEST_DIRS = (
 )
 
 
-def read_manifest_data(plugin_dir) -> dict:
-    """读取插件 manifest JSON 对象；缺失/读失败/非对象 → 空 dict。"""
+def _manifest_data(plugin_dir, *, strict=False) -> dict:
+    """宿主入口必须区分无清单的老插件和存在但无法核实的清单。"""
     import json
 
     from drifox_zero.loaders._source_file import read_manifest_bytes
@@ -152,14 +152,41 @@ def read_manifest_data(plugin_dir) -> dict:
     base = Path(plugin_dir)
     for sub in _MANIFEST_DIRS:
         path = base / sub / "plugin.json"
-        if not path.exists():
-            continue
         try:
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                continue
             data = json.loads(read_manifest_bytes(path).decode("utf-8"))
-        except Exception:
+            if not isinstance(data, dict):
+                raise ValueError("清单必须是对象")
+            return data
+        except Exception as exc:
+            if strict:
+                raise PermissionError(f"无法核实宿主入口清单 {path}") from exc
             return {}
-        return data if isinstance(data, dict) else {}
     return {}
+
+
+def read_manifest_data(plugin_dir) -> dict:
+    """读取插件 manifest JSON 对象；缺失/读失败/非对象 → 空 dict。"""
+    return _manifest_data(plugin_dir)
+
+
+def host_module_prefixes(plugin_dir, selected=None):
+    """仅供进程内工具、服务商和运行时组件调用。隔离插件不能附带其它宿主入口。"""
+    isolated = {"service_process", "ui_process", "ui_worker"}
+    if selected is not None:
+        if isolated.intersection(getattr(selected, "manifest", {})):
+            raise PermissionError("独立进程插件不能加载宿主组件")
+        if getattr(selected, "_manifest_revision", None) is not None:
+            if not selected.manifest_matches_disk():
+                raise PermissionError("插件清单在装载期间改变")
+            return selected.module_prefixes
+    data = _manifest_data(plugin_dir, strict=True)
+    if isolated.intersection(data):
+        raise PermissionError("独立进程插件不能加载宿主组件")
+    return selected.module_prefixes if selected is not None else _module_prefixes(data)
 
 
 def read_manifest_module_prefixes(plugin_dir) -> List[str]:
@@ -169,7 +196,11 @@ def read_manifest_module_prefixes(plugin_dir) -> List[str]:
 
     读取失败 / 缺字段 / 类型不符 → 返回空表（未声明即不可写，最严口径）。
     """
-    raw = read_manifest_data(plugin_dir).get("module_prefixes")
+    return _module_prefixes(read_manifest_data(plugin_dir))
+
+
+def _module_prefixes(data) -> List[str]:
+    raw = data.get("module_prefixes")
     if not isinstance(raw, list):
         return []
     return [str(x) for x in raw if isinstance(x, str) and x.strip()]

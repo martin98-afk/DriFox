@@ -1071,6 +1071,12 @@ def _plan(name, directory, paths, record, checked):
         previous = _sources.get(path)
         if previous is None and not path.exists():
             continue
+        if not path.exists():
+            # 已跟踪的源码被删除（如临时副本）：不读磁盘、不中断整批，也不丢弃旧基线。
+            # 删除被提交后不再留在待重试路径里；文件重新出现时仍按旧基线正常比较更新。
+            with _prepare_lock:
+                _prepared.pop(path, None)
+            continue
         source = _read_source(path)
         if checked and source != checked.get(path):
             raise RuntimeError(f"分组后源码再次改变 {path.name}")

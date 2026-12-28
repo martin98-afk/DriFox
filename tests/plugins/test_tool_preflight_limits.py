@@ -196,3 +196,140 @@ def test_discovery_and_tool_loader_reject_non_regular_entries(entries, monkeypat
         assert _tool_status(path.parent) is None
         with pytest.raises(PermissionError):
             loader._load_module("invalid-entry", path, strict=True)
+
+
+def test_queue_window_keeps_original_byte_budget_and_releases_extra_slots(entries):
+    with prep.batch_window():
+        for path in entries:
+            write(path, ENTRY + "#" * (prep._MAX_BYTES - len(ENTRY)))
+        prep.prepare_changes([(2, str(path)) for path in entries])
+        assert list(prep._pending) == entries[-8:]
+        for path in entries:
+            write(path, ENTRY)
+        prep.prepare_changes([(2, str(path)) for path in entries])
+        assert list(prep._pending) == entries
+    prep.prepare_changes([(2, str(entries[0]))])
+    assert len(prep._pending) == 8
+
+
+@pytest.mark.parametrize("managed", [True, False])
+def test_release_only_after_last_pinned_tool_version(plugin_reload_host, managed):
+    import gc
+    from drifox_zero import turns
+
+    pm, _ = plugin_reload_host
+    root = pm._SYSTEM_PLUGIN_DIR / "tool-release"
+    manifest = root / ".drifox-plugin/plugin.json"
+    manifest.parent.mkdir(parents=True)
+    write(manifest, '{"name":"tool-release","capabilities":[]}')
+    entry = root / "tools/probe.py"
+    entry.parent.mkdir()
+
+    def save(version):
+        write(
+            entry,
+            f"__drifox_release_globals__ = {managed}\nvalue = {version}\n"
+            "def register(registry):\n"
+            "    registry.register('release_probe', {'description':'probe','parameters':"
+            "{'type':'object','properties':{}}}, impl=lambda: value, danger='safe')\n",
+        )
+
+    watcher = loader.PluginToolWatcher(loader.ToolRegistry(), roots=[pm._SYSTEM_PLUGIN_DIR])
+    try:
+        save(1)
+        assert pm.rescan_plugin(root.name)
+        assert watcher.reload_plugin(root.name)
+        first, second = turns.Version(), turns.Version()
+        get = watcher._registry.get
+        previous = get("release_probe")
+        assert previous is not None and previous.impl is not None
+        old = previous.impl
+        write(entry, "def register(registry): raise RuntimeError()")
+        assert not watcher.reload_plugin(root.name)
+        assert old() == 1
+        save(2)
+        assert watcher.reload_plugin(root.name)
+        current = get("release_probe")
+        assert current is not None and current.impl is not None and current.impl() == 2
+        assert first.run(get, "release_probe").impl() == 1
+        del first
+        gc.collect()
+        assert second.run(get, "release_probe").impl() == 1
+        del second
+        gc.collect()
+        if managed:
+            assert not old.__globals__
+        else:
+            assert old() == 1
+    finally:
+        watcher.unload_plugin(root.name)
+
+
+def test_recent_code_bounded_by_count_bytes_and_exact_source(tmp_path):
+    recent = loader._RecentCode()
+    for i in range(80):
+        recent.remember(tmp_path / f"{i}.py", ENTRY, i)
+    assert len(recent.items) == 64
+    assert recent.lookup(tmp_path / "2.py", ENTRY) == 2
+    assert recent.lookup(tmp_path / "2.py", ENTRY.replace("pass", "True")) is None
+    assert recent.lookup(tmp_path / "64.py", ENTRY) is None
+    recent = loader._RecentCode()
+    text = "#" + "界" * 400000
+    recent.remember("first", text, 1)
+    recent.remember("second", text, 2)
+    assert list(recent.items) == ["first"]
+
+
+def test_partial_save_reexecutes_unchanged_sources_and_rechecks_policy(plugin_reload_host, monkeypatch):
+    import os
+
+    pm, _ = plugin_reload_host
+    monkeypatch.delenv("PLUGIN_CODE_CACHE", raising=False)
+    root = pm._SYSTEM_PLUGIN_DIR / "recent-tool"
+    manifest = root / ".drifox-plugin/plugin.json"
+    manifest.parent.mkdir(parents=True)
+    spec = '{"name":"recent-tool","capabilities":[]}'
+    write(manifest, spec)
+    path = root / "tools/probe.py"
+    path.parent.mkdir()
+    source = (
+        "value = 1\nstate = []\n"
+        "def register(registry):\n"
+        "    registry.register('recent_probe', {'description':'probe','parameters':"
+        "{'type':'object','properties':{}}}, impl=lambda: (value, state), danger='safe')\n" + "# padding\n" * 500
+    )
+    write(path, source)
+    watcher = loader.PluginToolWatcher(loader.ToolRegistry(), roots=[pm._SYSTEM_PLUGIN_DIR])
+
+    def invoke():
+        reg = watcher._registry.get("recent_probe")
+        assert reg is not None and reg.impl is not None
+        return reg.impl()
+
+    try:
+        assert pm.rescan_plugin(root.name)
+        prep.prepare_changes([(2, str(path))])
+        assert watcher.reload_plugin(root.name)
+        cache = watcher._recent
+        assert cache is not None and cache.lookup(path, source) is not None
+        _, first = invoke()
+        first.append(7)
+        assert watcher.reload_plugin(root.name)
+        assert invoke() == (1, [])
+        good = watcher._recent
+        assert good is not None and good.lookup(path, source) is cache.lookup(path, source)
+        write(manifest, '{"name":"recent-tool","service_process":{"actions":["read"]}}')
+        assert not watcher.reload_plugin(root.name)
+        assert watcher._recent is good
+        write(manifest, spec)
+        stamp = path.stat()
+        write(path, source.replace("value = 1", "value = 2"))
+        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        assert watcher.reload_plugin(root.name)
+        assert invoke() == (2, [])
+        monkeypatch.setenv("PLUGIN_CODE_CACHE", "0")
+        assert watcher.reload_plugin(root.name)
+        assert watcher._recent is None
+    finally:
+        watcher.unload_plugin(root.name)
+    assert watcher._recent is None

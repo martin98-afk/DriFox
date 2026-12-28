@@ -322,11 +322,9 @@ def _list(scheduler, tool_ctx) -> ToolResult:
             )
             continue
         kind = "循环" if t["type"] == "loop" else "一次性"
-        when = (
-            f"下次 {t['next_fire_seconds'] / 60:.1f} 分钟后"
-            if t["type"] == "loop"
-            else f"还有 {t['next_fire_seconds']:.0f} 秒"
-        )
+        minutes, seconds = divmod(math.ceil(t["next_fire_seconds"]), 60)
+        remaining = (f"{minutes} 分钟" if minutes else "") + (f"{seconds} 秒" if seconds else "")
+        when = f"还有 {remaining}" if remaining else "即将触发"
         lines.append(f"- [{t['id']}] {kind}，{when}：{t['prompt'][:60]}")
     return ToolResult(True, content="\n".join(lines), data={"tasks": tasks})
 

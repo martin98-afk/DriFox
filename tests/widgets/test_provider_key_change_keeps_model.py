@@ -313,3 +313,19 @@ def test_load_model_configs_ambiguous_provider_falls_back():
     stub._load_model_configs()
 
     assert stub._current_provider_name == "first-id", "多匹配不明确时不得猜，回退首项"
+
+
+def test_duplicate_connection_names_existing_configuration_without_disclosing_key(cc, monkeypatch):
+    from unittest.mock import Mock
+
+    old = _entry(OLD_KEY)
+    old["name"] = "本机测试服务"
+    cc.cfg = _FakeCfg({old["config_id"]: old})
+    dialog = Mock()
+    monkeypatch.setattr("plugins.qt_frontend.widgets.common_dialogs.InfoDialog", dialog)
+    new = {"API_URL": API_URL, "API_KEY": OLD_KEY}
+    assert cc._persist_provider_edit("新服务", new, True) == (False, "")
+    message = dialog.call_args.kwargs["content"]
+    assert old["name"] in message and "编辑" in message
+    assert OLD_KEY not in message and API_URL not in message
+    assert not cc.cfg.writes

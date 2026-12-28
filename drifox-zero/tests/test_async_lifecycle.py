@@ -9,6 +9,62 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         self.root = Context()
         self.addAsyncCleanup(self.root.adispose)
 
+    async def test_release_waiters_and_disposal_share_one_cleanup(self):
+        started, finish = asyncio.Event(), asyncio.Event()
+        actions = []
+        handles = []
+
+        async def plugin(ctx):
+            async def close():
+                started.set()
+                await finish.wait()
+                actions.append("released")
+
+            ctx.on_dispose_async(lambda: actions.append("base"))
+            handles.append(ctx.on_dispose_async(close))
+
+        fork = await self.root.plugin_async(plugin)
+        release = handles.pop()
+        first = asyncio.create_task(release())
+        await started.wait()
+        second = asyncio.create_task(release())
+        first.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await first
+        closing = asyncio.create_task(fork.dispose())
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        try:
+            self.assertFalse(second.done())
+            self.assertFalse(closing.done())
+            self.assertEqual(actions, [])
+        finally:
+            finish.set()
+            await asyncio.gather(second, closing)
+        await release()
+        self.assertEqual(actions, ["released", "base"])
+
+    async def test_effect_finishing_after_unload_is_compensated(self):
+        started, finish = asyncio.Event(), asyncio.Event()
+        contexts, cleaned = [], []
+
+        async def setup():
+            started.set()
+            await finish.wait()
+            return lambda: cleaned.append(1)
+
+        fork = await self.root.plugin_async(lambda ctx: contexts.append(ctx), name="late")
+        ctx = contexts.pop()
+        pending = asyncio.create_task(ctx.effect_async(setup))
+        await started.wait()
+        await fork.dispose()
+        finish.set()
+        with self.assertRaises(RuntimeError):
+            await pending
+        with self.assertRaises(RuntimeError):
+            await ctx.effect_async(setup)
+        self.assertEqual(cleaned, [1])
+
     async def test_cancel_before_cleanup(self):
         events = []
 
@@ -58,6 +114,7 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         remove = self.root.provide("source", lambda: 1)
         await started.wait()
         self.assertIsNone(self.root.get("consumer:read"))
+        assert remove is not None
         remove()
         self.root.provide("source", lambda: 2)
         await fork.settle()
@@ -324,6 +381,7 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         fork = await self.root.plugin_async(plugin, 1, inject="root:source")
         task = asyncio.create_task(fork.update(2))
         await asyncio.wait_for(started.wait(), 1)
+        assert remove is not None
         remove()
         self.assertEqual(await asyncio.wait_for(task, 1), "waiting")
         self.root.provide("source", lambda: 2)

@@ -94,3 +94,54 @@ def test_new_format_starts_at_top_and_same_content_preserves_position(qapp, qtbo
     card._format_btns["markdown"].click()
     qapp.processEvents()
     assert bar.value() == 0 and bar.maximum() > 0
+
+
+def test_hidden_notifications_excluded_from_share_but_retained_in_backup(qtbot):
+    messages = [
+        {"role": "user", "content": "内部路径", "_hook_event": "SessionStart"},
+        {"role": "user", "content": "收到提醒", "_hook_event": "SessionSend", "_turn_id": "reminder"},
+        {"role": "user", "content": "内部指令", "_hook_injected": True, "_turn_id": "hidden"},
+        {"role": "assistant", "content": "确认收到"},
+    ]
+    card = ui.ShareCardContent()
+    qtbot.addWidget(card)
+    card.set_messages({"messages": messages})
+    assert card._title.text() == "收到提醒"
+    card._preview_toggle.setChecked(True)
+    for fmt in ("markdown", "html"):
+        card._select_format(fmt)
+        preview = card._preview_content.text()
+        text = card._get_export_text()
+        assert "收到提醒" in preview and "内部路径" not in preview
+        assert "内部路径" not in text and "内部指令" not in text
+        assert "收到提醒" in text and "确认收到" in text
+    card._select_format("json")
+    assert json.loads(card._get_export_text())["messages"] == messages
+
+
+def test_extension_added_before_replacement_confirmation(qtbot, monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    from PyQt5.QtWidgets import QMessageBox
+
+    card = ui.ShareCardContent()
+    qtbot.addWidget(card)
+    card.set_messages({"messages": [{"role": "user", "content": "示例"}]})
+    card._select_format("markdown")
+    dest = tmp_path / "对话"
+    monkeypatch.setattr(ui.QFileDialog, "getSaveFileName", lambda *_: (str(dest), ""))
+    monkeypatch.setenv("DRIFOX_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(ui, "_session_export_notice", Mock())
+    reveal = Mock()
+    monkeypatch.setattr(ui.subprocess, "Popen", reveal)
+    monkeypatch.setattr(ui.sys, "platform", "darwin")
+    card._on_save_file()
+    target = dest.with_suffix(".md")
+    assert "示例" in target.read_text()
+    reveal.assert_called_once_with(["open", "-R", str(target)])
+    cancel = Mock(return_value=QMessageBox.No)
+    monkeypatch.setattr(QMessageBox, "question", cancel)
+    card.set_messages({"messages": [{"role": "user", "content": "新对话"}]})
+    card._on_save_file()
+    cancel.assert_called_once()
+    assert "示例" in target.read_text() and not dest.exists()

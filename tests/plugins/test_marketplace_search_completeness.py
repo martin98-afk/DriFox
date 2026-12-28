@@ -105,3 +105,19 @@ def test_search_after_rebuild_not_overridden_by_reveal(monkeypatch):
     assert sorted(ctl.snapshot()["matched"]) == expected, "重建覆盖了过滤结果"
 
     ctl._cleanup_fetch_worker()
+
+
+def test_default_search_prioritizes_names_and_respects_explicit_sort(monkeypatch):
+    ctl = _new_ctl(monkeypatch)
+    plugins = _make_plugins(5)
+    for plugin, name in zip(plugins, ["downloader", "another-git", "git-panel", "git", "panel"]):
+        plugin.update(name=name, description="git clone")
+    plugins[-1]["display_name"] = {"zh": "Git 工具"}
+    ctl._render_plugins(plugins)
+    ctl.set_view({"query": "GIT"})
+    assert ctl.snapshot()["matched"] == ["git", "git-panel", "panel", "another-git", "downloader"]
+    ctl.set_view({"sort": "name_asc"})
+    assert ctl.snapshot()["matched"] == sorted(p["name"] for p in plugins)
+    ctl.set_view({"sort": "default", "query": ""})
+    assert ctl.snapshot()["matched"] == [p["name"] for p in plugins]
+    ctl._cleanup_fetch_worker()

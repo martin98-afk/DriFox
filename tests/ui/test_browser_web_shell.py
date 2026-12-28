@@ -516,3 +516,48 @@ def test_narrow_browser_and_keyboard_history(browser, qtbot, monkeypatch, ui_cap
     qtbot.waitUntil(lambda: opened == ["https://second.invalid/"])
     qtbot.waitUntil(lambda: not card._panel)
     assert not shell("document.getElementById('address').hasAttribute('aria-activedescendant')")
+
+
+def test_retry_download_after_not_found_preserves_existing_file(browser, tmp_path, qtbot, monkeypatch):
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from PyQt5.QtWidgets import QFileDialog
+
+    from ui_plugin_system_browser import data, downloads
+
+    card, shell = browser
+    target = tmp_path / "note.txt"
+    target.write_bytes(b"old")
+    payload = b"recovered" * 40000
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if not self.server.available:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(payload)
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    server.available = False
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_: (str(target), ""))
+        downloads.save_link(card, f"http://127.0.0.1:{server.server_port}/note.txt")
+        card.open_panel("downloads")
+        retry = """document.querySelector('[aria-label="重新下载 note.txt"]')"""
+        qtbot.waitUntil(lambda: shell("!!" + retry))
+        assert target.read_bytes() == b"old"
+        assert "404" in shell("document.body.innerText")
+        server.available = True
+        shell(retry + ".click()")
+        qtbot.waitUntil(lambda: target.read_bytes() == payload)
+        qtbot.waitUntil(lambda: shell("document.querySelector('.record').textContent.includes('完成')"))
+        assert [row["state"] for row in data.query_downloads()] == ["finished", "interrupted"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)

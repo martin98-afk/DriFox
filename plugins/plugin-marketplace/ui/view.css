@@ -45,9 +45,12 @@ html, body { overflow: hidden; }
     .mk-head-merged .search { min-width: 96px; }
 }
 @media (max-width: 620px) {
-    .app-head.mk-head-merged .app-slot:not(.end) { flex-basis: 100%; order: 4; }
+    .app-head.mk-head-merged { padding-left: 0; }
+    .mk-head-merged .app-title { margin-left: 26px; }
+    .mk-head-merged .app-nav { flex: 1 1 auto; min-width: 0; flex-wrap: wrap; }
+    .app-head.mk-head-merged .app-slot:not(.end) { flex: 1 1 42%; }
     .mk-head-merged .search { flex: 1; }
-    .mk-head-merged .app-nav { flex-wrap: wrap; }
+    .mk-head-merged .app-slot.end { gap: 4px; min-width: 0; }
 }
 
 /* ── 顶栏附加元素 ─────────────────────────────────── */
@@ -86,9 +89,10 @@ html, body { overflow: hidden; }
 
 /* ── 浏览页工具条 ─────────────────────────────────── */
 .mk-toolbar { flex: none; display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
-.mk-segs { display: inline-flex; align-items: center; gap: 2px; padding: 3px; border-radius: 9px; background: var(--sunken); }
+.mk-segs { display: inline-flex; max-width: 100%; flex-wrap: wrap; align-items: center; gap: 2px; padding: 3px; border-radius: 9px; background: var(--sunken); }
 .mk-seg {
     display: inline-flex;
+    flex: none;
     align-items: center;
     gap: 5px;
     border: 0;
@@ -110,6 +114,17 @@ html, body { overflow: hidden; }
     color: #1a1a1a;
     font-size: .78em;
     font-weight: var(--fw-bold);
+}
+/* 左侧栏和工作台同时展开时，数量移到名称下方，保留五个完整的点击区域。 */
+@media (max-width: 440px) {
+    .mk-segs { width: 100%; align-items: stretch; }
+    .mk-seg {
+        flex: 1 0 auto;
+        flex-direction: column;
+        justify-content: center;
+        gap: 2px;
+        padding: 5px 3px;
+    }
 }
 .mk-tools { margin-left: auto; display: flex; align-items: center; gap: 6px; }
 

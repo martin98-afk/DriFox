@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any, Dict
 
 from loguru import logger
@@ -703,7 +704,7 @@ def _model_config_for(host: Any):
 def _model_complete(host: Any):
     """model.complete：用当前/指定模型做一次性补全，返回完整文本。
 
-    不带工具与历史上下文，供插件做「要一段模型输出、不需要完整对话栈」的
+    不带工具，不自动读取历史。调用方可显式传入纯文本 history，供插件做「要一段模型输出、不需要完整对话栈」的
     轻量调用（超时代答 / 文本改写 / 看图问答），免去自己拼 client。
     ``prompt`` 支持纯文本与 OpenAI content blocks（多模态）两种形态。
 
@@ -722,6 +723,9 @@ def _model_complete(host: Any):
         max_tokens: int = 2000,
         timeout: float = 60.0,
         session_id: str = "",
+        *,
+        history: list[dict] | None = None,
+        cancelled: Callable[[], bool] | None = None,
     ) -> str:
         """prompt 两种形态：
 
@@ -729,7 +733,8 @@ def _model_complete(host: Any):
         - ``list``：OpenAI content blocks 原样透传（多模态：text + image_url）。
           图片由调用方自己转 data URL / 公网 URL，宿主不代转。
         """
-        if real is None:
+        is_cancelled = cancelled or (lambda: False)
+        if real is None or is_cancelled():
             return ""
         if isinstance(prompt, str):
             text = prompt.strip()
@@ -781,11 +786,31 @@ def _model_complete(host: Any):
         messages = []
         if system:
             messages.append({"role": "system", "content": str(system)})
+        for row in history or ():
+            if not isinstance(row, dict) or row.get("role") not in ("user", "assistant"):
+                return ""
+            content = row.get("content")
+            if not isinstance(content, str) or not content.strip():
+                return ""
+            messages.append({"role": row["role"], "content": content})
         messages.append({"role": "user", "content": user_content})
+        if is_cancelled():
+            return ""
         try:
+            from ..contracts.context_policy import SummaryRequest
             from ..contracts.request_control import RequestControl
+            from ..core.context.request import completion_target, isolated_completion
             from ..core.modelmeta.provider_profile import resolve_extra_headers
             from ..dependencies import http_client
+
+            # 轻量补全不继承主对话的深度思考预算。保留普通 Chat 的 SDK 路径和多模态参数。
+            cfg.update({"模型名称": model_name, "温度": temperature, "思考模式": False})
+            target = completion_target(cfg)
+            if target is not None and target != "openai_chat":
+                with isolated_completion(
+                    cfg, session_id, is_cancelled, timeout=timeout, attempts=1, raise_on_failure=True, target=target
+                ) as generate:
+                    return generate(SummaryRequest(messages, max_tokens))
 
             client = http_client.build_openai_client(
                 api_key=str(cfg.get("API_KEY", "") or ""),
@@ -794,7 +819,7 @@ def _model_complete(host: Any):
                 extra_headers=resolve_extra_headers(cfg, session_id),
             )
             try:
-                with RequestControl(lambda: False, timeout, attempts=1).activate():
+                with RequestControl(is_cancelled, timeout, attempts=1).activate():
                     return http_client.chat_completion_text(
                         client,
                         model=model_name,
@@ -809,7 +834,8 @@ def _model_complete(host: Any):
                 except Exception:  # noqa: BLE001 — 关闭失败不影响返回值
                     pass
         except Exception as e:  # noqa: BLE001 - 代答失败由调用方降级
-            logger.warning(f"[Capability] model.complete 调用失败（{model_name}）: {e}")
+            if not is_cancelled():
+                logger.warning(f"[Capability] model.complete 调用失败（{model_name}）: {e}")
             return ""
 
     return complete

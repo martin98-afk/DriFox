@@ -174,13 +174,20 @@ function renderMenu(){
 function recordButton(row,kind) {
   const download=kind==="downloads";
   const name=download?row.path.split(/[\\/]/).pop():row.title||host(row.url);
-  const b=button(name,download?"folder":"globe",()=>download?send("folder",row.id):navigate(row.url),"item record",true);
+  const failed=download && ["interrupted","cancelled"].includes(row.state);
+  const action=failed ? ()=>send("save",row.url) : download ? ()=>send("folder",row.id) : ()=>navigate(row.url);
+  const b=button(name,failed?"reload":download?"folder":"globe",action,"item record",true);
   const info=el("div");
   const status={finished:"完成",downloading:"下载中",interrupted:"中断",cancelled:"取消"};
-  const detail=download?(status[row.state]||row.state)+" · "+Math.ceil(row.bytes_received/1024)+" KB · "+row.path:row.url;
+  const detail=failed ? "未保存 · "+host(row.url) : download ?
+    (status[row.state]||row.state)+" · "+Math.ceil(row.bytes_received/1024)+" KB · "+row.path : row.url;
   info.append(el("div","ellipsis",name),el("div","note",detail));
   b.append(info);
-  b.title=detail;
+  if(failed){
+    b.append(el("span","","重新下载"));
+    b.setAttribute("aria-label","重新下载 "+name);
+  }
+  b.title=failed ? "重新下载 · "+row.url : detail;
   return b;
 }
 function renderRecords(kind){

@@ -806,14 +806,14 @@ body {
     cursor: pointer;
     white-space: nowrap;
     transition:
-        background .16s cubic-bezier(.33, 1, .68, 1),
-        color .16s cubic-bezier(.33, 1, .68, 1);
+        background var(--hover-ms) cubic-bezier(.33, 1, .68, 1),
+        color var(--hover-ms) cubic-bezier(.33, 1, .68, 1);
 }
 .segmented button:hover { color: var(--text); }
 .segmented button[aria-checked="true"] {
     background: var(--panel);
     color: var(--text);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, .22);
+    box-shadow: inset 0 -2px var(--accent), 0 1px 2px rgba(0, 0, 0, .12);
 }
 .segmented button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
@@ -840,8 +840,8 @@ body {
     text-align: left;
     cursor: pointer;
     transition:
-        border-color .18s cubic-bezier(.33, 1, .68, 1),
-        background .18s cubic-bezier(.33, 1, .68, 1);
+        border-color var(--hover-ms) cubic-bezier(.33, 1, .68, 1),
+        background var(--hover-ms) cubic-bezier(.33, 1, .68, 1);
 }
 .swatch:hover { border-color: var(--border-strong); background: var(--hover); }
 .swatch[aria-checked="true"] { border-color: var(--accent); background: var(--selected); }
@@ -859,7 +859,13 @@ body {
     background-size: cover;
     background-position: center;
 }
-.swatch-dot { position: relative; width: 9px; height: 9px; border-radius: 50%; }
+.swatch-dot {
+    position: relative;
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    box-shadow: 0 0 0 1px var(--surface);
+}
 .swatch-dot + .swatch-dot { margin-left: -3px; }
 .swatch-label { padding-left: 4px; font-size: .88em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* 背景图是主题预览的主信息，主题色由底部色条与色点补充。 */
@@ -871,9 +877,23 @@ body {
     object-fit: cover;
     opacity: 1;
 }
+/* 选中标记固定在预览区内，不挤动或截断标题。 */
+.swatch-preview::after {
+    content: "";
+    position: absolute;
+    bottom: 6px;
+    right: 6px;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: var(--surface) var(--df-icon-check) center/14px 14px no-repeat;
+    box-shadow: 0 0 0 1px var(--accent);
+    opacity: 0;
+    transform: scale(.75);
+    transition: opacity var(--press-ms), transform var(--hover-ms) cubic-bezier(.33, 1, .68, 1);
+}
+.swatch[aria-checked="true"] .swatch-preview::after { opacity: 1; transform: scale(1); }
 .swatch[aria-checked="true"] .swatch-label { font-weight: 600; }
-.swatch[aria-checked="true"] .swatch-label::before { content: ""; display: inline-block; vertical-align: middle;
-    width: 14px; height: 14px; margin-right: 4px; background: var(--df-icon-check) center/contain no-repeat; }
 /* 动态 / 音乐角标：黑底白图标，形状之外还能一眼读出含义 */
 .swatch-mark {
     position: absolute;
@@ -1466,6 +1486,66 @@ function makeSelect(row, value, labelId, actionButton = null) {
     return wrap;
 }
 
+// 大量选项只占一个 Tab 停靠点。方向键先浏览，确认才写配置，避免连按时重载多个主题。
+function bindChoiceKeys(group, items) {
+    if (!items.length) return;
+    const choices = new Map(items.map(item => [item.dataset.value, item]));
+    let selected = null, stop = null;
+    // 方向键只移动焦点。Tab 从当前位置离开整组，再次进入时回到已提交的选项。
+    function tabStop(item) {
+        if (stop === item) return;
+        if (stop) stop.tabIndex = -1;
+        stop = item;
+        stop.tabIndex = 0;
+    }
+    function sync(value) {
+        const next = choices.get(String(value));
+        if (selected === next) return;
+        if (selected) selected.setAttribute('aria-checked', 'false');
+        selected = next;
+        if (next) next.setAttribute('aria-checked', 'true');
+        tabStop(next || items[0]);
+    }
+    for (const it of items) it.tabIndex = -1;
+    group.__selectChoice = sync;
+    sync(state.values[group.dataset.key]);
+    group.addEventListener('focusout', e => {
+        if (!group.contains(e.relatedTarget)) tabStop(selected || items[0]);
+    });
+    group.addEventListener('keydown', e => {
+        if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+        const index = items.indexOf(e.target);
+        if (index < 0) return;
+        let target;
+        switch (e.key) {
+            case 'Home': target = 0; break;
+            case 'End': target = items.length - 1; break;
+            case 'ArrowLeft': target = index - 1; break;
+            case 'ArrowRight': target = index + 1; break;
+            case 'ArrowUp':
+            case 'ArrowDown': {
+                let step = 1;
+                if (group.classList.contains('swatch-grid')) {
+                    const top = items[0].offsetTop;
+                    while (step < items.length && items[step].offsetTop === top) step++;
+                }
+                target = index + (e.key === 'ArrowUp' ? -step : step);
+                break;
+            }
+            case ' ':
+            case 'Enter':
+                e.preventDefault();
+                if (!e.repeat) e.target.click();
+                return;
+            default: return;
+        }
+        e.preventDefault();
+        const item = items[Math.max(0, Math.min(target, items.length - 1))];
+        item.focus();
+        tabStop(item);
+    });
+}
+
 function makeRadioGroup(row, labelId) {
     const group = el('div', 'radio-group');
     group.dataset.key = row.key;
@@ -1475,10 +1555,9 @@ function makeRadioGroup(row, labelId) {
 
     const items = [];
     const select = (value) => {
+        if (value === state.values[row.key]) return;
         state.values[row.key] = value;
-        for (const it of items) {
-            it.setAttribute('aria-checked', it.dataset.value === value ? 'true' : 'false');
-        }
+        group.__selectChoice(value);
         reportHeight();
         bridge && bridge.setValue(row.key, value);
     };
@@ -1488,7 +1567,6 @@ function makeRadioGroup(row, labelId) {
         item.dataset.value = opt.value;
         item.setAttribute('role', 'radio');
         item.setAttribute('aria-checked', opt.value === current ? 'true' : 'false');
-        item.tabIndex = 0;
         item.appendChild(el('span', 'radio-dot'));
 
         const body = el('div', 'radio-body');
@@ -1525,15 +1603,10 @@ function makeRadioGroup(row, labelId) {
             if (e.target.closest('input, button')) return;
             if (opt.value !== state.values[row.key]) select(opt.value);
         });
-        item.addEventListener('keydown', (e) => {
-            if (e.key === ' ' || e.key === 'Enter') {
-                e.preventDefault();
-                if (opt.value !== state.values[row.key]) select(opt.value);
-            }
-        });
         items.push(item);
         group.appendChild(item);
     }
+    bindChoiceKeys(group, items);
     return group;
 }
 
@@ -1551,15 +1624,15 @@ function makeSegmented(row, labelId) {
         btn.setAttribute('role', 'radio');
         btn.setAttribute('aria-checked', opt.value === current ? 'true' : 'false');
         btn.addEventListener('click', () => {
+            if (opt.value === state.values[row.key]) return;
             state.values[row.key] = opt.value;
-            for (const it of items) {
-                it.setAttribute('aria-checked', it.dataset.value === opt.value ? 'true' : 'false');
-            }
+            box.__selectChoice(opt.value);
             bridge && bridge.setValue(row.key, opt.value);
         });
         items.push(btn);
         box.appendChild(btn);
     }
+    bindChoiceKeys(box, items);
     return box;
 }
 
@@ -1576,10 +1649,9 @@ function makeSwatchGroup(row, labelId) {
     const current = state.values[row.key];
     const items = [];
     const select = (value) => {
+        if (value === state.values[row.key]) return;
         state.values[row.key] = value;
-        for (const it of items) {
-            it.setAttribute('aria-checked', it.dataset.value === value ? 'true' : 'false');
-        }
+        grid.__selectChoice(value);
         bridge && bridge.setValue(row.key, value);
     };
     for (const opt of row.options || []) {
@@ -1619,6 +1691,7 @@ function makeSwatchGroup(row, labelId) {
         items.push(btn);
         grid.appendChild(btn);
     }
+    bindChoiceKeys(grid, items);
     return grid;
 }
 
@@ -1793,15 +1866,15 @@ function makeTicks(row, value, labelId) {
         }
         btn.appendChild(label);
         btn.addEventListener('click', () => {
+            if (String(state.values[row.key]) === String(v)) return;
             state.values[row.key] = String(v);
-            for (const it of items) {
-                it.setAttribute('aria-checked', it.dataset.value === String(v) ? 'true' : 'false');
-            }
+            box.__selectChoice(String(v));
             bridge && bridge.setValue(row.key, String(v));
         });
         items.push(btn);
         box.appendChild(btn);
     }
+    bindChoiceKeys(box, items);
     return box;
 }
 
@@ -1973,7 +2046,16 @@ function render() {
     reportHeight();
 }
 
+let searchTimer, searchRow = null;
+function clearSearchRow() {
+    clearTimeout(searchTimer);
+    searchRow?.classList.remove('search-target');
+    searchRow = null;
+}
+
 function insertSections(root, sections, before = null) {
+    // 整页或局部刷新后按配置键接续高亮，不延长原计时，也不再引用已移除的行。
+    let restore = searchRow && !searchRow.isConnected ? searchRow.dataset.setting : null;
     for (const section of sections) {
         const sec = el('section', 'section');
         if (section.hero || (section.rows || []).some(r => r.type === 'plugins')) sec.classList.add('section-hero');
@@ -1984,6 +2066,11 @@ function insertSections(root, sections, before = null) {
         for (const row of section.rows) {
             const node = makeRow(row);
             if (row.key) node.dataset.setting = row.key;
+            if (restore && row.key === restore) {
+                restore = null;
+                searchRow = node;
+                node.classList.add('search-target');
+            }
             const grouped = node.classList.contains('row') && !node.classList.contains('plain');
             if (grouped && previous) {
                 previous.classList.add('group-next');
@@ -2019,6 +2106,7 @@ function insertSections(root, sections, before = null) {
         sec.appendChild(body);
         root.insertBefore(sec, before);
     }
+    if (restore) clearSearchRow();
 }
 
 // 只替换变化的分区，保留其余控件、已解码的预览图和文档滚动位置。
@@ -2036,20 +2124,18 @@ window.__updateThemeSections = function (start, count, sections, values) {
 };
 
 // 普通页面由 Qt 外层滚动，超长页面由浏览器内滚。定位不改变输入焦点。
-let searchTimer;
 window.__revealSetting = function (key, inner) {
     const row = Array.from(document.querySelectorAll('[data-setting]')).find(n => n.dataset.setting === key);
     if (!row) return null;
-    const previous = document.querySelector('.search-target');
-    if (previous) previous.classList.remove('search-target');
+    clearSearchRow();
     if (row.parentElement.hidden) {
         // 展开会重新上报高度。让宿主在新布局生效后再次定位。
         row.closest('section').querySelector('.section-toggle').click();
         return null;
     }
     row.classList.add('search-target');
-    clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => row.classList.remove('search-target'), 2400);
+    searchRow = row;
+    searchTimer = setTimeout(clearSearchRow, 2400);
     const rect = row.getBoundingClientRect();
     const center = rect.top + rect.height / 2;
     if (inner) window.scrollBy(0, center - window.innerHeight / 2);
@@ -2158,8 +2244,7 @@ window.__setSwatchImage = function (key, value, image) {
         img.setAttribute('aria-hidden', 'true');
         preview.insertBefore(img, preview.firstChild);
     }
-    img.src = image;
-    reportHeight();
+    img.src = image;  // 预览图绝对定位且容器等高，不触发整页测量。
 };
 window.__setRowDesc = function (key, desc) {
     const node = document.querySelector('[data-row="' + key + '"] .row-desc');
@@ -2190,22 +2275,8 @@ window.__setValue = function (key, value, batch = false) {
         if (parent && parent.__refreshSummary) parent.__refreshSummary();
     } else if (node.classList.contains('dropdown')) {
         if (node.__setSelection) node.__setSelection(value);
-    } else if (node.classList.contains('radio-group')) {
-        for (const it of node.querySelectorAll('.radio')) {
-            it.setAttribute('aria-checked', it.dataset.value === value ? 'true' : 'false');
-        }
-    } else if (node.classList.contains('ticks')) {
-        for (const it of node.querySelectorAll('.tick')) {
-            it.setAttribute('aria-checked', it.dataset.value === String(value) ? 'true' : 'false');
-        }
-    } else if (node.classList.contains('segmented')) {
-        for (const it of node.querySelectorAll('button')) {
-            it.setAttribute('aria-checked', it.dataset.value === value ? 'true' : 'false');
-        }
-    } else if (node.classList.contains('swatch-grid')) {
-        for (const it of node.querySelectorAll('.swatch')) {
-            it.setAttribute('aria-checked', it.dataset.value === value ? 'true' : 'false');
-        }
+    } else if (node.__selectChoice) {
+        node.__selectChoice(value);
     } else if (node.tagName === 'INPUT' && node.type === 'number') {
         node.value = value;
     } else if (node.tagName === 'INPUT' && node.type === 'range') {

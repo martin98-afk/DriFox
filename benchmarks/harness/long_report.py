@@ -12,14 +12,15 @@ from .cross_runtime import MODEL, ORDERS, interrupted, prepare, score, summarize
 from .long_runtime import AGENTS, CONTINUE, MAX_REQUESTS, MAX_TURNS, OUTPUT
 
 
-def verify_run(run):
+def verify_run(run, *, endpoint=URL, allow_quota_stop=False):
     name, case = run["client"], run["case"]
     key = f"{case}/{name}"
     require(name in AGENTS and case in ORDERS, key)
     task, question, _, digest = prepare(case, run["seed"])
-    require(run["closed"] and run["rounds"], key + " 未完成")
+    quota_stop = allow_quota_stop and not run["closed"]
+    require((run["closed"] or quota_stop) and run["rounds"], key + " 未完成")
     require(run["model"] == MODEL and run["digest"] == digest, key + " 题面或模型有误")
-    require(run["endpoint"] == (MESSAGES_URL if name == "claude" else URL), key + " 渠道有误")
+    require(run["endpoint"] == (MESSAGES_URL if name == "claude" else endpoint), key + " 渠道有误")
     turn = 1
     retry = 0
     for i, r in enumerate(run["rounds"]):
@@ -48,7 +49,13 @@ def verify_run(run):
         again = interrupted(r) and not complete and retry < 2
         require((r["complete"], r["passed"], r["network_retry"]) == (complete, passed, again), label + " 终态无效")
         last = i == len(run["rounds"]) - 1
-        require(last == (not again and (passed or not r["intact"] or turn == MAX_TURNS)), label + " 停止条件有误")
+        if last and quota_stop:
+            require(
+                not complete and records[-1].get("http") == 429 and records[-1].get("rejected"),
+                label + " 缺少限额拒绝回执",
+            )
+        else:
+            require(last == (not again and (passed or not r["intact"] or turn == MAX_TURNS)), label + " 停止条件有误")
         if again:
             retry += 1
         else:

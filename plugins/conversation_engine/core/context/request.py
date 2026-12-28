@@ -201,6 +201,15 @@ def collect_summary(
         return ""
 
 
+def completion_target(config: dict):
+    """隔离请求也按主对话的协议入口、适配器和服务商认证方式选路。"""
+    from ..workers.protocol_dispatch import resolve_transport_target
+    from ...registries.model_adapter_registry import ModelAdapterRegistry
+
+    adapter = ModelAdapterRegistry.get_instance().resolve(config)
+    return resolve_transport_target(config, adapter.protocol_flags(config) if adapter else None)
+
+
 @contextmanager
 def isolated_completion(
     config: dict,
@@ -211,19 +220,18 @@ def isolated_completion(
     timeout: float = 120.0,
     attempts: int = 3,
     raise_on_failure: bool = False,
+    target: Any = None,
 ):
-    """摘要和只读选择子代理共用隔离传输。无工具，按目标配置独立建连及鉴权。"""
+    """摘要、只读选择和插件补全共用隔离传输。无工具，按目标配置独立建连及鉴权。"""
     from ..modelmeta.provider_profile import resolve_extra_headers
-    from ..workers.protocol_dispatch import resolve_transport_target
-    from ...registries.model_adapter_registry import ModelAdapterRegistry
     from ...registries.transport_registry import TransportRegistry
     from ...dependencies import http_client
 
     url = str(config.get("API_URL") or "").strip()
     if not url:
         raise ValueError("未配置独立模型地址")
-    adapter = ModelAdapterRegistry.get_instance().resolve(config)
-    target = resolve_transport_target(config, adapter.protocol_flags(config) if adapter else None)
+    if target is None:
+        target = completion_target(config)
     if target is None or isinstance(target, str):
         transport = TransportRegistry.get_instance().resolve(target)
         if transport is None or (target and transport.id != target):

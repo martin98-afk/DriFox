@@ -110,7 +110,7 @@ class ChangedBatchTests(unittest.TestCase):
         unrelated.write_bytes(b"{")
         with patch.object(self.manager, "_read", wraps=self.manager._read) as read:
             self.assertEqual(self.manager.reload_changed(["first", "first"]), ())
-            read.assert_called_once_with("first", capture=ANY)
+            read.assert_called_once_with("first", capture=ANY, remaining=2 * 1024 * 1024)
         first.write_bytes(first.read_bytes().replace(b"1", b"4"))
         os.utime(first, ns=(original.st_atime_ns, original.st_mtime_ns))
         second.write_bytes(b"def apply(ctx): raise RuntimeError('broken')")

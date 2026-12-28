@@ -412,3 +412,80 @@ def test_async_service_object_checks_again_when_await_starts(reg):
     remove()
     with pytest.raises(CapabilityDenied):
         asyncio.run(pending)
+
+
+@pytest.mark.parametrize("required", [False, True])
+def test_derived_siblings_rebind_once_after_cleanup_and_never_see_partial_versions(reg, required):
+    outputs = [f"service.worker-{i}:run" for i in range(32)]
+    events = []
+    data = view(reg, "data-store", READ)
+    group = data.provide_many({READ: lambda: 1})
+
+    def convert(ready, key):
+        ready.provide(key, ready[READ])
+        return lambda: events.append("worker closed")
+
+    for i, cid in enumerate(outputs):
+        view(reg, f"worker-{i}", READ, cid).inject(READ, lambda ready, key=cid: convert(ready, key))
+
+    def aggregate(ready):
+        events.append(tuple(fn() for fn in ready.values()))
+        ready.provide(FORMAT, lambda: len(ready))
+        return lambda: events.append("aggregate closed")
+
+    renderer = view(reg, "renderer", FORMAT, *outputs)
+    renderer.inject(outputs if required else [], aggregate, optional=outputs)
+    client = view(reg, "client", FORMAT)
+    client.inject(FORMAT, lambda ready: events.append(ready[FORMAT]()) or (lambda: events.append("client closed")))
+    old = client[FORMAT]
+    assert events == [(1,) * len(outputs), len(outputs)]
+    events.clear()
+    group.replace({READ: lambda: 2})
+    closed = ["client closed", "aggregate closed"] + ["worker closed"] * len(outputs)
+    assert events == closed + [(2,) * len(outputs), len(outputs)]
+    with pytest.raises(CapabilityDenied):
+        old()
+    events.clear()
+    group()
+    assert events == closed + ([] if required else [(), 0])
+
+
+@pytest.mark.parametrize("client_first", [False, True])
+def test_host_batch_and_direct_source_share_the_same_final_bindings(reg, client_first):
+    source = "session.read"
+    outputs = [f"service.worker-{i}:run" for i in range(4)]
+    client = view(reg, "client", source, *outputs)
+    seen = []
+
+    def watch(ready):
+        seen.append((ready[source], len(ready)))
+        assert all(ready[cid]() == ready[source] for cid in outputs if cid in ready)
+
+    if client_first:
+        client.inject(source, watch, optional=outputs)
+    for i, cid in enumerate(outputs):
+        worker = view(reg, f"worker-{i}", source, cid)
+        worker.inject(source, lambda ready, key=cid: ready.provide(key, lambda: ready[source]))
+    if not client_first:
+        client.inject(source, watch, optional=outputs)
+    reg.register(source, lambda _: 1, surface="tool")
+    with reg.registration_batch() as batch:
+        batch.register(source, lambda _: 2, surface="tool")
+    reg.unregister(source)
+    assert seen == [(1, 5), (2, 5)]
+
+
+def test_revoking_multiple_grants_does_not_wait_for_deferred_setups(reg, monkeypatch):
+    from drifox_zero.capabilities.injection import defer_injections
+
+    data = view(reg, "data-store", READ)
+    data.provide(READ, lambda: "current")
+    calls = []
+    client = view(reg, "client", READ)
+    for i in range(2):
+        client.inject(READ, lambda ready, i=i: lambda: calls.append(i))
+    monkeypatch.setattr(reg, "resolve_declared", lambda _: frozenset())
+    with defer_injections():
+        reg.invalidate_declared("client")
+        assert calls == [0, 1]
+    assert calls == [0, 1]

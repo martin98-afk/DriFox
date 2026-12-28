@@ -902,6 +902,7 @@ class TestEventTrigger:
         s._on_event("stream_finished", "w-x", "s1", {"response": "报告已生成"})
         assert len(rec.calls) == 1
         assert "🔔 事件触发" in rec.calls[0][1]
+        assert "回复结束" in rec.calls[0][1] and "stream_finished" not in rec.calls[0][1]
         assert "报告已生成" in rec.calls[0][1]
         assert s.list_tasks() == [], "一次性事件任务命中后应出表"
         assert task["id"]

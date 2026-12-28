@@ -430,3 +430,26 @@ def test_batch_retains_dirty_entries_on_failure_or_reload(isolated_cache, monkey
     cc._finish_batch()
     assert not cc._state["entries"]
     assert cc.get_code(*first)[1] and cc.get_code(*second)[1]
+
+
+def test_sweep_only_queries_pid_and_preserves_uncertain_writers(tmp_path, monkeypatch):
+    import psutil
+
+    path = tmp_path / cc._FILENAME
+    calls = []
+
+    def query(pid):
+        calls.append(pid)
+        if pid == 203:
+            raise PermissionError
+        return pid == 201
+
+    monkeypatch.setattr(cc.os, "getpid", lambda: 204)
+    monkeypatch.setattr(cc.os, "kill", lambda *_: pytest.fail("缓存清理不得发信号"))
+    monkeypatch.setattr(psutil, "pid_exists", query)
+    files = [path.with_suffix(f".{pid}.tmp") for pid in ("201", "202", "203", "204", "bad.202", "0")]
+    for item in files:
+        item.touch()
+    cc._sweep_stale_tmp(path)
+    assert sorted(calls) == [201, 202, 203]
+    assert [item.exists() for item in files] == [True, False, True, True, True, True]

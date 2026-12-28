@@ -34,6 +34,7 @@ class _ComponentWork:
     had_agents: bool
     is_new_plugin: bool = False
     source_paths: tuple[Path, ...] = ()
+    incremental_tools: bool = False
 
 
 @dataclass
@@ -1395,10 +1396,10 @@ class PluginHostService:
         # 只对实际改到 Python 源码的插件计数。随包源码和普通入口有独立的候选缓存，
         # 文档、资源或其它插件的大批安装不能让一次大模块编辑退回 Qt 线程编译。
         on_watcher = threading.current_thread() is self._plugin_watcher_thread
+        from .loaders.batch_preflight import collect, needs_queue, prepare_group
+
         queued = False
         if on_watcher:
-            from .loaders.batch_preflight import collect, needs_queue, prepare_group
-
             queued = stop is not None and isinstance(prefixes, reload_events.PathIndex) and needs_queue(groups)
         remaining = {True: 8, False: 8}
         for name, group in sorted(groups.items()):
@@ -1516,8 +1517,10 @@ class PluginHostService:
                     jobs = self.__dict__.setdefault("_pending_preflight", {})
                     old = jobs.get(name)
                     if old and old[0] == directory:
+                        from .loaders.tool_preflight import _MAX_BATCH_FILES
+
                         for part, paths in old[1].items():
-                            files[part] = set(sorted(paths | files.get(part, set()))[:16])
+                            files[part] = set(sorted(paths | files.get(part, set()))[:_MAX_BATCH_FILES])
                     jobs[name] = (directory, files)
                 self._watch_request = (key, root)
                 self._hot_reload_requested.emit(name, component)
@@ -1680,8 +1683,8 @@ class PluginHostService:
         # 尚未开始的插件可以就地合并。已经弹出的插件即使再次保存，也不得插到队首。
         batch = self.__dict__.get("_reload_batch")
         real_name = component if plugin_name == self._NEW_PLUGIN_SENTINEL else plugin_name
-        waiting = batch and real_name in batch.targets
-        targets = batch.targets[real_name] if waiting else self.__dict__.setdefault("_pending_reload_targets", set())
+        waiting = batch.targets.get(real_name) if batch is not None else None
+        targets = waiting if waiting is not None else self.__dict__.setdefault("_pending_reload_targets", set())
         key = (plugin_name, component)
         request = self.__dict__.get("_watch_request")
         if plugin_name and component == "__manifest__" and (not request or request[0] != key):
@@ -1693,7 +1696,7 @@ class PluginHostService:
         elif key not in targets or key in roots:
             roots[key] = request[1]
         targets.add(key)
-        if waiting or self.__dict__.get("_reload_pending"):
+        if waiting is not None or self.__dict__.get("_reload_pending"):
             return
         self._reload_pending = True
         self._arm_reload_timer(delay)
@@ -2260,7 +2263,7 @@ class PluginHostService:
                 result["hooks"] = True
                 result["commands"] = True
 
-        if runtime is not None and (plugin_dir is None or current.path == plugin_dir):
+        if runtime is not None and (plugin_dir is None or (current is not None and current.path == plugin_dir)):
             runtime.reset(errors)
         logger.info(
             f"[PluginHost] Plugin '{plugin_name}' cleanup done via kernel: { {k: result[k] for k in result_keys} }"
@@ -2297,8 +2300,8 @@ class PluginHostService:
         ctx = ReloadContext(plugin_name, None, component, False)
         reloaded = registry.reload(ctx)
         plugin = pm.get_plugin(plugin_name)
-        if getattr(plugin, "runtime", None) is not None:
-            plugin.runtime.retire(component, self._cleanup_error(ctx, reloaded))
+        if (runtime := getattr(plugin, "runtime", None)) is not None:
+            runtime.retire(component, self._cleanup_error(ctx, reloaded))
         # mcp 依赖 30s TTL 缓存失效懒生效；其余组件卸载即时
         pm.invalidate_mcp_cache()
         logger.info(f"[PluginHost] Plugin '{plugin_name}' component '{component}' disabled → unloaded={reloaded}")
@@ -2470,6 +2473,8 @@ class PluginHostService:
             enabled = work.plugin.has_component(comp) and pm.is_component_enabled(work.name, comp)
             target = work.plugin if enabled else None
             ctx = ReloadContext(work.name, target, comp, work.is_new_plugin)
+            if comp == "tools":
+                ctx.incremental = work.incremental_tools
             if comp == "services":
                 ctx.source_paths = work.source_paths
                 if enabled and not work.is_new_plugin and self._wait_for_service(work):
@@ -2688,6 +2693,13 @@ class PluginHostService:
             if vanished:
                 vanished.update(requested)
                 requested = [c for c in COMPONENT_ORDER if c in vanished]
+            incremental_tools = (
+                batch is not None
+                and component == "tools"
+                and not (is_new_plugin or switched or vanished or declared_prefixes or purged)
+                and removed_manifest == getattr(plugin, "manifest", None)
+                and (removed_manifest or {}).get("tool_reload") == "independent"
+            )
             # 清单权限变化、跨来源、共享模块清理和消失的入口不能暴露半完成状态。
             # 仅将同一来源、同一清单下的独立组件更新分片。手动装卸始终同步。
             if (
@@ -2713,6 +2725,7 @@ class PluginHostService:
             work = _ComponentWork(
                 plugin_name, plugin, [c for c in requested if c in _KC], result,
                 bool(removed_components.get("agents")), is_new_plugin, source_paths=source_paths,
+                incremental_tools=incremental_tools,
             )
             self._run_components(work, batch)
             if batch is not None and batch.current is work:
