@@ -77,16 +77,14 @@ class ContextPipeline:
             tier for tier in self._chain(STAGE_SEND)
             if getattr(tier, "required_filter", False) or (not projected and getattr(tier, "on_request", False))
         ]
-        from ..workers.runtime_audit import active_turn
-
         result = messages
         if chain:
             view = ContextView(messages=list(messages), llm_config=config, stage=STAGE_SEND)
             result = self.run(view, chain).messages
-        if audit := getattr(active_turn.get(), "audit", None):
+        if any(m.get("_tool_projection") for m in result):
             from ..workers.runtime_strategy import project
 
-            result = project(audit, result)
+            result = project(None, result)
         return messages if result == messages else result
 
     def project_for_send(

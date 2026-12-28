@@ -1000,7 +1000,7 @@ class PluginHostService:
                     recursive=True,
                     debounce=500,
                     # 文件通知在后台收齐，主线程只需合并跨线程送来的同批组件。
-                    step=10,
+                    step=5,
                     rust_timeout=500,
                     yield_on_timeout=True,
                     stop_event=stop,
@@ -1506,7 +1506,8 @@ class PluginHostService:
         # 普通编辑从收到文件批次时计时。预编译和排队已花掉的时间不再重复等待。
         # 安装和清单写入仍保留完整稳定窗口，普通更新至少让出一次事件循环。
         elapsed = max(0, int((time.monotonic() - started) * 1000)) if started is not None else 0
-        self._watch_batch_delay = 35 if structural else max(1, 5 - elapsed)
+        single_tool = started is not None and not preflight and len(requests) == 1 and requests[0][1] == "tools"
+        self._watch_batch_delay = 35 if structural else 1 if single_tool else max(1, 5 - elapsed)
         try:
             for name, component in requests:
                 if stop.is_set():

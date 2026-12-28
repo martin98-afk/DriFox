@@ -179,7 +179,20 @@ def verify(data: dict):
             require(row[key] == value, label + " " + key)
 
 
-def aggregate(data: list[dict], first=False, include_interrupted=False):
+def request_seconds(row: dict) -> float | None:
+    """每次交付单独合并重叠请求区间，限制在客户端计时范围内。"""
+    if any("end" not in q for q in row["records"]):
+        return None
+    covered = 0.0
+    until = 0.0
+    for q in sorted(row["records"], key=lambda item: item["start"]):
+        end = min(q["end"], row["elapsed_s"])
+        covered += max(0, end - max(until, q["start"]))
+        until = max(until, end)
+    return covered
+
+
+def aggregate(data: list[dict], first=False, include_interrupted=False) -> dict:
     selected = [r["rounds"][:1] if first else r["rounds"] for r in data]
     if include_interrupted:
         selected = [r.get("interrupted", []) + rounds for r, rounds in zip(data, selected, strict=True)]
@@ -187,14 +200,23 @@ def aggregate(data: list[dict], first=False, include_interrupted=False):
     all_rows = last if first else list(itertools.chain.from_iterable(selected))
     records = [q for row in all_rows for q in row["records"]]
     usage = summarize(records)
+    durations = [request_seconds(row) for row in all_rows]
+    # 只在完整交付后计一次成功。复核和中断的请求也占用各自统计口径下的预算。
+    counts = [
+        sum(len(r["records"]) for r in (group[:1] if first else group))
+        for group, row in zip(selected, last, strict=True)
+        if row["passed"]
+    ]
     return dict(
         tasks=len(last),
-        passed=sum(r["passed"] for r in last),
+        passed=len(counts),
+        passed_within={str(limit): sum(n <= limit for n in counts) for limit in (5, 10, 15, 20, 40, 80)},
         score_pct=round(100 * sum(r["earned"] / r["possible"] for r in last) / len(last), 2),
         deliveries=len(all_rows),
         main=sum(r["main"] for r in all_rows),
         requests=len(records),
         elapsed_s=round(sum(r["elapsed_s"] for r in all_rows), 4),
+        request_s=None if None in durations else round(sum(x for x in durations if x is not None), 4),
         tokens=usage["tokens"] if all(row["metered"] for row in all_rows) else None,
         known_tokens=sum(q["total"] for q in records if summarize([q])["metered"]),
         unknown_requests=sum(not summarize([q])["metered"] for q in records),
@@ -220,7 +242,8 @@ def report(data: list[dict]) -> dict:
         for c, s in itertools.product(TASKS, seeds)
         if all(matrix[c, a, s]["rounds"][-1]["passed"] for a in AGENTS)
     ]
-    result: dict = {"paired": paired}
+    paired_first = [(c, s) for c, s in paired if all(matrix[c, a, s]["rounds"][0]["passed"] for a in AGENTS)]
+    result: dict = {"paired": paired, "paired_first": paired_first}
     for a in AGENTS:
         own = [d for d in data if d["client"] == a]
         result[a] = dict(
@@ -228,6 +251,7 @@ def report(data: list[dict]) -> dict:
             final=aggregate(own),
             original_first=aggregate(own, True, True),
             all_attempts=aggregate(own, False, True),
+            common_first=aggregate([matrix[c, a, s] for c, s in paired_first], first=True) if paired_first else None,
             common=aggregate([matrix[c, a, s] for c, s in paired]) if paired else None,
             cases={
                 f"{c}/{s}": [

@@ -165,6 +165,7 @@ class TurnEvidence:
         self._refused = set()
         self._stalled = 0
         self.note = ""
+        self.test_feedback = False
         self.log = []
         self.overflow = False
 
@@ -227,6 +228,7 @@ class TurnEvidence:
             )
         ):
             self._stalled += 1
+            self.test_feedback = False
             self.note = self.feedback() + "整批请求与未决操作重复，已跳过。"
             if self._stalled >= 2:
                 self.repair = self.summary()
@@ -313,6 +315,8 @@ class TurnEvidence:
             else:
                 self.overflow = True
         if touched:
+            # 只允许固定测试状态随原工具组重建，不保留业务操作、重试或轮询指令。
+            self.test_feedback = not settled and all(r.target[1] == "test" for r in self.open.values())
             self.note = self.feedback()
             if retested:
                 self.note = "后续复测已覆盖先前未通过的测试目标并通过。仅按已核实的范围报告。" + self.note

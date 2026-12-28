@@ -521,15 +521,17 @@ class TerminalTools:
 
             # Shell 输出压缩（减少 token 消耗）— 压缩模块随工具插件走
             # （plugins/system/tools/_shell_compressor.py，bash 工具实现的一部分）
-            compress = _get_shell_compressor()
             # Git porcelain 的首列空格表示暂存区状态，保留机器可读格式。
             short_status = re.match(r"^\s*git(?:\.exe)?\s+status\b", command, re.I) and re.search(
                 r"(?:--short|--porcelain|-s)\b", command
             )
             if structured or short_status:
                 compressed = combined
+            elif len(combined.strip()) < 50:
+                # 与 _shell_compressor.compress 的短输出分支一致，避免首次执行加载全部规则。
+                compressed = combined.strip()
             else:
-                compressed = compress(command, combined) if combined else ""
+                compressed = _get_shell_compressor()(command, combined)
             content = "Exit code: 0" + (f"\n{compressed}" if compressed else "")
             return ToolResult(True, content=content, data=evidence)
 

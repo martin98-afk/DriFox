@@ -53,7 +53,7 @@ def test_ticket_completion_bound_to_provider_id_and_call(host):
     record(state, "submit", job("pending"))
     assert state.blocked("plugin:test", "submit", {})
     record(state, "query", job("pending"))
-    assert "停止轮询" in state.note
+    assert "停止轮询" in state.note and not state.test_feedback
     assert state.blocked("plugin:test", "query", {})
     record(state, "lookup", job("complete", "other"))
     record(state, "lookup", job("complete"), source="plugin:other")
@@ -83,11 +83,14 @@ def test_exit_zero_and_unrelated_success_do_not_prove_tests(host, status):
     cmd: dict = dict(source="plugin:system-core", args={"command": "pytest -q a.py"})
     passed = {"exit_code": 0, "test_summary": "passed"}
     record(state, "bash", dict(passed, test_summary=status), **cmd)
+    assert state.note and state.test_feedback
     record(state, "bash", passed, source="plugin:system-core", args={"command": "pytest -q b.py"})
     record(state, "bash", dict(passed, exit_code=1), **cmd)
     assert state.open
     record(state, "bash", passed, **cmd)
-    assert not state.open
+    assert not state.open and state.test_feedback
+    record(state, "submit", job("pending"))
+    assert not state.test_feedback
 
 
 def test_partial_children_and_failed_write_are_independent(host):
@@ -629,6 +632,23 @@ def test_worker_script_attempt_preserves_stream_and_history(lab, run, data, stor
             current = anthropic.build_anthropic_messages(current)[1]
         assert json.dumps(previous) == json.dumps(current[: len(previous)])
         assert str(previous).count("子调用失败或返回内容不完整") == 1
+
+
+def test_auxiliary_grep_failure_preserves_kimi_followup_prefix(direct, run, store, tmp_path):
+    direct.setting.value = True
+    (tmp_path / "source.py").write_bytes(b"sample = 1")
+    calls = [("grep", {"pattern": "sample", "path": path}) for path in ("source.py", "src")]
+    result = run([calls, ("read", {"path": "source.py"}), "已定位"], "排查当前窗口卡顿问题")
+    repo = store.session_repo
+    assert repo.save({"session_id": "parallel", "messages": result.history})
+    history = repo.get_full_messages("parallel")
+    failed = [m for m in history if m["role"] == "tool" and not m["success"]]
+    assert len(failed) == 1 and "Path not found" in failed[0]["content"]
+    anthropic = import_module("plugins.system-transports.transports.anthropic_messages")
+    previous = anthropic.build_anthropic_messages(wire(result.last_request)[1])[1]
+    current = anthropic.build_anthropic_messages(wire([*history, {"role": "user", "content": "继续"}])[1])[1]
+    assert "Path not found" in str(previous)
+    assert previous == current[: len(previous)]
 
 
 def test_script_status_requires_a_paired_receipt_and_keeps_old_history_unchanged(host):

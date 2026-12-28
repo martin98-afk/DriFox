@@ -12,6 +12,8 @@ def prepare(project, root):
     from tools.eol_guard import write_text_keep_eol as write
 
     shutil.copy2(Path(__file__), root / "tools/verify_zero_scenario.py")
+    (root / "tools/perf").mkdir(exist_ok=True)
+    shutil.copy2(project / "tools/perf/benchmark_core.py", root / "tools/perf/benchmark_core.py")
     desktop = root / "plugins/qt_frontend/desktop.py"
     source = desktop.read_text(encoding="utf-8")
     mark = '        _smark("first_chat_window", level="info")'
@@ -71,9 +73,16 @@ def drive(app, root):
     metrics["visible_ms"] = round((clock() - start) * 1000, 2)
     import psutil
 
+    from tools.perf.benchmark_core import footprint_mb
+
     proc = psutil.Process()
 
     def memory(stage):
+        if sys.platform == "darwin":
+            metrics[stage + "_footprint_mib"] = round(footprint_mb(), 2)
+            metrics[stage + "_child_footprint_mib"] = round(
+                sum(footprint_mb(child.pid) for child in proc.children(recursive=True)), 2
+            )
         metrics[stage + "_rss_mib"] = round(proc.memory_info().rss / 1048576, 2)
         metrics[stage + "_children_mib"] = round(
             sum(child.memory_info().rss for child in proc.children(recursive=True) if child.is_running()) / 1048576, 2
@@ -127,6 +136,9 @@ def drive(app, root):
     )
     metrics["deferred_modules"] = len(deferred)
     metrics["deferred_functions"] = sum(d.snapshot()[0] for d in deferred)
+    modules = [d for d in deferred if hasattr(d, "module_state") and d.module_state()[0]]
+    metrics["module_count"] = len(modules)
+    assert not any(d.module_state()[1] for d in modules)
     metrics["before_calls"] = sum(d.snapshot()[1] for d in deferred)
     with ThreadPoolExecutor(1) as worker:
         for label, tool, args in (
@@ -205,15 +217,35 @@ def drive(app, root):
         assert report.success, report.error
         metrics["active"] = sorted(row["entry"] for row in report.data["active_tool_entries"])
         assert metrics["active"] == ["file_tools", "task_tools"]
+        metrics["mcp_before"] = "mcp" in sys.modules
+        timer.start(2)
+        pulses[:] = [clock()]
         with ThreadPoolExecutor(1) as worker:
             for name, args in (
                 ("tool_search", {"queries": ["read"]}),
                 ("bash", {"command": "echo drifox-tool-probe"}),
+                ("plugin_workspace", {"action": "describe", "query": "settings.list"}),
             ):
                 task = worker.submit(invoke, name, **args)
                 while not task.done():
                     yield 2
                 metrics[name + "_ms"] = task.result()
+        timer.stop()
+        pulses.append(clock())
+        metrics["first_gap_ms"] = round(1000 * max(b-a for a,b in zip(pulses, pulses[1:])), 2)
+        metrics["mcp_after"] = "mcp" in sys.modules
+        metrics["activated_modules"] = sum(d.module_state()[1] for d in modules)
+        from plugins.tool_runtime.toolkit.capability_index import CapabilityIndex
+        metrics["search_cache"] = CapabilityIndex.local.cache_info().currsize
+    yield 2000
+    memory("late")
+    if metrics["scoped"]:
+        metrics["search_after_idle"] = CapabilityIndex.local.cache_info().currsize
+        metrics["modules_after_idle"] = sum(d.module_state()[1] for d in modules)
+        if modules:
+            assert metrics["activated_modules"] and not metrics["modules_after_idle"]
+            assert not metrics["search_after_idle"]
+
     # 在所有计时和内存采样结束后比较两次启动的可见工具契约，不把目录或用户数据写入报告。
     import hashlib
     import inspect

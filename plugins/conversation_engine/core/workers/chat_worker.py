@@ -3089,6 +3089,12 @@ class OpenAIChatWorker(dispatch.Worker):
             # 🔗 注入落点绑定：注入必须写进本轮真正送 API 的列表（responses 通道
             # 只用 messages 重新序列化，不读 chat 形态 api cache），而各注入调用点
             # 手里的列表各不相同，靠调用点自己传必漏。在此绑定一次，注入出口统一写。
+            from .prompt_feedback import remember_feedback, restore_feedback
+
+            try:
+                current_messages = restore_feedback(self, current_messages)
+            except Exception as exc:
+                logger.debug(f"[PromptCache] 跳过历史工具反馈: {type(exc).__name__}")
             self._live_messages = current_messages
             self._live_session_messages = current_session_messages
 
@@ -3239,6 +3245,7 @@ class OpenAIChatWorker(dispatch.Worker):
                     from .runtime_strategy import Strategy
 
                     strategy = self._runtime_strategy = Strategy(self._runtime_audit())
+                    strategy.restore_batches(current_messages)
                     eligible = (
                         not self._read_batch and self._loop_round_count == 1 and not self._stop_hook_active
                         and resolve_context_budget(self.llm_config) >= 16384
@@ -3752,10 +3759,9 @@ class OpenAIChatWorker(dispatch.Worker):
                     logger.exception(f"[Persist] ingest 失败, 保留原结果: {e}")
 
                 response_sequence = self._build_response_message_sequence(tool_results)
-                if not self._read_batch and interject_tool_results is None and (
-                    strategy := self.__dict__.get("_runtime_strategy")
-                ):
-                    strategy.record_parallel(self._current_tool_calls)
+                if strategy := self.__dict__.get("_runtime_strategy"):
+                    parallel = not self._read_batch and interject_tool_results is None
+                    strategy.record_response(response_sequence, self._current_tool_calls if parallel else None)
                 # 🔧 修复：消息序列构建完成后立即释放 _response_chunks
                 # 流式文本 chunk 已全部合并到 response_sequence 和 full_response 中，
                 # _response_chunks deque 不再需要，提前释放避免在整个工具执行期间
@@ -3849,11 +3855,12 @@ class OpenAIChatWorker(dispatch.Worker):
                         and current_messages[-1].get("role") == "tool"
                     ):
                         from ...dependencies import capability_delivery
-                        from ...session_events import context_messages
+                        from ...session_events import context_messages, fixed_feedback
 
                         if note := capability_delivery.tool_feedback(tool_results, self._read_batch):
                             # 仅追加在整批结果之后，不改变工具签名、会话历史、审批或插件回调。
-                            hints = context_messages("tool-feedback", note)
+                            successful = self._read_batch and all(r.get("success") is True for r in tool_results)
+                            hints = (fixed_feedback if successful else context_messages)("tool-feedback", note)
                             for hint in hints:
                                 hint["_turn_steering"] = True
                             current_messages.extend(hints)
@@ -3889,6 +3896,11 @@ class OpenAIChatWorker(dispatch.Worker):
                                   if m.get("role") == "user" and m.get("_turn_id")), ""),
                 )
             )
+            if not self._is_cancelled and self._session_events.allowed_tools is None:
+                try:
+                    remember_feedback(self, current_messages)
+                except Exception as exc:
+                    logger.debug(f"[PromptCache] 跳过本轮工具反馈记录: {type(exc).__name__}")
 
         except Exception as e:
             logger.exception("请求失败!")

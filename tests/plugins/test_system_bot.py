@@ -1079,6 +1079,12 @@ def test_settings_dropdown_inside_webview(bot, qtbot):
 
 
 def test_tool_file_snapshot_survives_between_calls(bot, qtbot, monkeypatch, tmp_path):
+    # 独立加载 Bot 不会走桌面启动的插件发现。文件工具仍需从真实清单取得版本库能力。
+    from plugins.extension_host.managers.plugin_manager import PluginManager
+
+    manager = PluginManager()
+    monkeypatch.setattr(PluginManager, "get_instance", classmethod(lambda cls: manager))
+    assert manager._discover_and_register("system-core") is not None
     c = bot.controller()
     b = c.current
     b.update(workDir=str(tmp_path), hostTools=["read", "edit"])
@@ -1707,6 +1713,10 @@ def test_web_message_actions(bot, qtbot, monkeypatch):
     js("""window.driCopy = async text => {window.copied = text};
         tools.querySelector('[aria-label=复制消息]').click();return true""")
     assert js("return window.copied") == "第二条回复"
+    assert js("""return root.getElementById('notice').hidden && !!tools.querySelector('[aria-label=消息已复制]')""")
+    js("""root.querySelector('[title=查找消息]').click();return true""")
+    assert js("""return !root.querySelector('.pi-chat-find').hidden && root.getElementById('notice').hidden""")
+    js("""root.querySelector('[title=关闭聊天查找]').click();return true""")
     assert js("""tools.querySelector('[aria-label=添加反应]').click();
         return inside(tools.querySelector('.bt-react-strip'))""")
     assert js("""tools.querySelector('[aria-label=更多消息操作]').click();

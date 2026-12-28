@@ -166,18 +166,11 @@ def _exact_local(api, names, denied, in_team, allow):
 
 def __getattr__(name):
     # 保留已有缓存诊断接口，工具枚举和精确名称查询无需加载语义索引。
-    if name == "_local_index":
+    if name in ("_local_index", "_dynamic_index"):
         from drifox_zero.sdk import CapabilityIndex
 
-        return CapabilityIndex.local
+        return CapabilityIndex.local if name == "_local_index" else CapabilityIndex.dynamic
     raise AttributeError(name)
-
-
-@lru_cache(maxsize=1)
-def _dynamic_index(rows):
-    from drifox_zero.sdk import CapabilityIndex
-
-    return CapabilityIndex(rows)
 
 
 def _search_sources(ctx, schemas, denied, in_team, discover):
@@ -285,7 +278,7 @@ def _search_sources(ctx, schemas, denied, in_team, discover):
                 add("service", name, metadata, "MCP 服务", "", route)
         except Exception as exc:
             logger.debug(f"[tool_search] 待连接服务目录暂不可用: {type(exc).__name__}")
-    return local, _dynamic_index(tuple(rows)), get, items
+    return local, CapabilityIndex.dynamic(tuple(rows)), get, items
 
 
 def _surface_alternative(ranked, relevance, learning, size, get, resolve, skip):

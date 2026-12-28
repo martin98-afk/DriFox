@@ -180,6 +180,39 @@ def test_context_uses_only_unmodified_visible_results():
     assert project(s.audit, [dict(messages[1], tool_call_id="prior")])[0]["content"] == content
 
 
+def test_followup_restores_only_intact_tool_projections_and_original_batches():
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from tests.core.test_codex_context import wire
+    from tests.plugins.test_fox_parallel import response
+
+    s = start()
+    s.audit.fast = True
+    content = "#File: note.txt#f312 [ref=Rfa12] (Lines 1-3 of 3) has_more=false\n" + "X" * 300
+    seq, calls = response("one", "two", "three")
+    for item in seq[1:4:2]:
+        item.update(name="read", content=content)
+        s.capture(item["tool_call_id"], "read", {"path": "note.txt"}, ToolResult(True, content=content))
+    seq[-1].update(name="edit", content="有多处", success=False)
+    s.capture("three", "edit", {"path": "note.txt"}, ToolResult(False, error="匹配多处"))
+    before = project(s.audit, seq)
+    s.record_parallel(calls)
+    expected = s.request_messages(wire(before)[1])
+    assert len(expected) == 4 and len(expected[2]["content"]) < 100 and "扩大匹配范围" in expected[3]["content"]
+    s.record_response(seq, calls)
+    session = ChatSession()
+    session.set_messages([{"role": "user", "content": "检查"}, *seq, {"role": "assistant", "content": "收到"}])
+    session.add_user_message("继续")
+    history = session.get_context_messages()
+    fresh = start()
+    fresh.restore_batches(history)
+    actual = fresh.request_messages(wire(project(None, history))[1])
+    assert actual[1:5] == expected
+    assert history[2]["content"] == history[4]["content"] == content
+    assert "X" * 300 in project(None, history[3:])[1]["content"]
+    edited = dict(history[6], content="用户修改后的正文")
+    assert project(None, [edited]) == [edited]
+
+
 def test_deterministic_failure_is_corrected_without_replaying_edit():
     s = start()
     args = {"path": "x.txt", "oldString": "a", "newString": "b"}

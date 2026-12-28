@@ -5,12 +5,20 @@ import threading
 import time
 import weakref
 import zlib
-from types import FunctionType, MappingProxyType
+from functools import lru_cache, update_wrapper
+from types import FunctionType, MappingProxyType, ModuleType
 
 _IDLE_SECONDS = 60.0
 _lock = threading.Lock()
 _pending = weakref.WeakSet()
 _timer = None
+
+
+def _track(item):
+    with _lock:
+        _pending.add(item)
+        if _timer is None:
+            _schedule(_IDLE_SECONDS)
 
 
 def _schedule(delay):
@@ -23,21 +31,60 @@ def _schedule(delay):
     except RuntimeError:
         # 解释器关闭或无法再创建线程时，回收任务不能中断工具调用。
         _timer = None
-        for item in tuple(_pending):
-            item.expire(float("inf"))
+        # 下一次使用时重试，不能在全局锁内析构业务资源。
         _pending.clear()
 
 
 def _sweep():
     global _timer
+    # 先摘下本批。并发访问可以续期，释放模型等耗时操作不持有调度锁。
     with _lock:
-        now = time.monotonic()
+        batch = tuple(_pending)
+        _pending.clear()
+    now = time.monotonic()
+    keep = [item for item in batch if not item.expire(now)]
+    with _lock:
         _timer = None
-        for item in tuple(_pending):
-            if item.expire(now):
-                _pending.discard(item)
+        _pending.update(keep)
         if _pending:
-            _schedule(_IDLE_SECONDS)
+            _schedule(max(0.01, min(x._deadline for x in _pending) - time.monotonic()))
+
+
+class IdleCache:
+    """单版本资源缓存。空闲时切换到空缓存，已有查询和后台构建继续持有旧资源。"""
+
+    def __init__(self, factory):
+        self._factory = factory
+        self._cached = lru_cache(maxsize=1)(factory)
+        self._lock = threading.Lock()
+        self._deadline = 0.0
+        update_wrapper(self, factory)
+
+    def __call__(self, *args, **kwargs):
+        with self._lock:
+            cache = self._cached
+        result = cache(*args, **kwargs)
+        with self._lock:
+            if cache is self._cached:
+                self._deadline = time.monotonic() + _IDLE_SECONDS
+        _track(self)
+        return result
+
+    def cache_info(self):
+        return self._cached.cache_info()
+
+    def cache_clear(self):
+        self.expire(float("inf"))
+
+    def expire(self, now):
+        with self._lock:
+            if self._deadline > now:
+                return False
+            old = self._cached
+            self._cached = lru_cache(maxsize=1)(self._factory)
+            self._deadline = 0.0
+        del old
+        return True
 
 
 class DeferredTools:
@@ -45,26 +92,32 @@ class DeferredTools:
 
     def __init__(self, namespace, payloads):
         self._namespace = namespace
-        self._payloads = MappingProxyType(payloads.copy())
+        parts = payloads.copy()
+        self._imports = parts.pop("<module>", None)
+        self._module = None
+        self._payloads = MappingProxyType(parts)
         self._loaded = {}
         self._lock = threading.Lock()
         self._deadline = 0.0
 
     def __call__(self, name):
+        # 导入期间不持锁。仅执行宿主从同一份已校验源码提取的静态标准库导入。
+        module = self._module
+        if self._imports is not None and module is None:
+            module = ModuleType(self._namespace.get("__name__", "tool"))
+            vars(module).update(self._namespace)
+            exec(marshal.loads(zlib.decompress(self._imports)), vars(module))
         with self._lock:
-            first = not self._loaded
+            if self._module is None:
+                self._module = module
             fn = self._loaded.get(name)
             if fn is None:
                 # 不访问文件系统，旧回合只能展开注册时校验的函数体。
                 code = marshal.loads(zlib.decompress(self._payloads[name]))
-                fn = FunctionType(code, self._namespace)
+                fn = FunctionType(code, vars(self._module) if self._module is not None else self._namespace)
                 self._loaded[name] = fn
             self._deadline = time.monotonic() + _IDLE_SECONDS
-        if first:
-            with _lock:
-                _pending.add(self)
-                if _timer is None:
-                    _schedule(_IDLE_SECONDS)
+        _track(self)
         return fn
 
     def expire(self, now):
@@ -72,7 +125,12 @@ class DeferredTools:
             if self._deadline > now:
                 return False
             self._loaded.clear()
+            self._module = None
             return True
+
+    def module_state(self):
+        with self._lock:
+            return self._imports is not None, self._module is not None
 
     def snapshot(self):
         with self._lock:

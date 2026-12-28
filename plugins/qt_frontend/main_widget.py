@@ -460,34 +460,27 @@ class _ProjectUrlImportThread(QThread):
     def __init__(self, url: str):
         super().__init__()
         self._url = url
+        self.download_path = None
 
     def run(self):
-        import tempfile
-
         try:
             import requests
 
             resp = requests.get(self._url, timeout=60)
             if resp.status_code != 200:
-                self.finished.emit("", f"下载失败 (HTTP {resp.status_code})")
+                self.finished.emit("", f"服务器返回 HTTP {resp.status_code}")
                 return
 
-            tmp = tempfile.NamedTemporaryFile(
-                suffix=".drifox_project",
-                prefix="drifox_import_",
-                delete=False,
-            )
-            tmp.write(resp.content)
-            tmp_path = tmp.name
-            tmp.close()
-
-            self.finished.emit(tmp_path, "")
+            with tempfile.NamedTemporaryFile(suffix=".drifox_project", prefix="drifox_import_", delete=False) as tmp:
+                self.download_path = Path(tmp.name)
+                tmp.write(resp.content)
+            self.finished.emit(tmp.name, "")
         except requests.exceptions.Timeout:
             self.finished.emit("", "下载超时 (60s)")
         except requests.exceptions.ConnectionError:
             self.finished.emit("", "网络连接失败")
         except Exception as e:
-            self.finished.emit("", f"下载失败: {e}")
+            self.finished.emit("", str(e))
 
 
 class _ProjectExportThread(QThread):
@@ -21980,7 +21973,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     return
             except Exception as e:
                 logger.debug(f"[MainWidget] 插件接管打开失败，回退系统程序: {e}")
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(target))):
+                raise OSError(f"系统未能打开 {target.name}，请检查是否已安装对应的应用。")
         except Exception as e:
             logger.error(f"[MainWidget] 打开工具卡路径失败: {raw} -> {e}")
             InfoBar.error(
@@ -29210,9 +29204,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 刷新项目列表和历史面板
             self._refresh_project_selector()
             self._notify_history_data_changed()
+            if len(files) == 1:
+                return  # 单个项目已在导入完成时反馈会话数
             InfoBar.success(
                 title="",
-                content=f"成功导入 {success_count} 个项目",
+                content=f"已导入 {success_count} / {len(files)} 个项目",
                 duration=3000,
                 parent=TabManagerWindow.get_instance() or self.window(),
             )
@@ -29245,34 +29241,53 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if not (url.startswith("http://") or url.startswith("https://")):
             url = "https://" + url
 
-        # 启动后台下载线程
-        self._url_import_thread = _ProjectUrlImportThread(url)
-        self._url_import_thread.finished.connect(self._on_project_url_import_result)
-        self._url_import_thread.finished.connect(self._url_import_thread.deleteLater)
-        self._url_import_thread.start()
+        # 每次下载独立持有进度和临时文件，重复提交不能覆盖仍在运行的线程。
+        jobs = self.__dict__.setdefault("_project_downloads", {})
+        if any(job._url == url for job in jobs):
+            return
+        thread = _ProjectUrlImportThread(url)
+        jobs[thread] = None
+        thread.finished.connect(self._on_project_url_import_result)
+        thread.finished.connect(thread.deleteLater)
 
-        InfoBar.info(
-            title="",
-            content="正在下载项目压缩包...",
-            duration=5000,
-            parent=TabManagerWindow.get_instance() or self.window(),
-        )
+        def show_progress():
+            if thread in jobs and self._qt_widget_alive(self):
+                jobs[thread] = InfoBar.info(
+                    title="",
+                    content="正在下载项目压缩包…",
+                    duration=-1,
+                    parent=TabManagerWindow.get_instance() or self.window(),
+                )
+
+        QTimer.singleShot(350, show_progress)
+        thread.start()
 
     @pyqtSlot(str, str)
     def _on_project_url_import_result(self, file_path: str, error: str):
         """后台下载完成后的回调（主线程执行）"""
-        if error:
-            InfoBar.error(
-                title="",
-                content=f"下载失败: {error}",
-                duration=3000,
-                parent=TabManagerWindow.get_instance() or self.window(),
-            )
-            return
-
-        if self._do_import_project_archive(file_path):
-            self._refresh_project_selector()
-            self._notify_history_data_changed()
+        thread = self.sender()
+        progress = self.__dict__.get("_project_downloads", {}).pop(thread, None)
+        if self._qt_widget_alive(progress):
+            progress.close()
+        try:
+            if error:
+                InfoBar.error(
+                    title="下载失败",
+                    content=error,
+                    duration=4000,
+                    parent=TabManagerWindow.get_instance() or self.window(),
+                )
+                return
+            if self._do_import_project_archive(file_path):
+                self._refresh_project_selector()
+                self._notify_history_data_changed()
+        finally:
+            # 仅清理本次下载实际创建的文件，不按用户选择或拖入的压缩包路径推断归属。
+            if isinstance(thread, _ProjectUrlImportThread) and thread.download_path is not None:
+                try:
+                    thread.download_path.unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.warning(f"清理项目下载缓存失败: {exc}")
 
     def _do_import_project_archive(self, zip_path: str) -> bool:
         """执行项目压缩包导入，含项目文件的自动恢复"""
@@ -29345,13 +29360,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                             duration=5000,
                             parent=TabManagerWindow.get_instance() or self.window(),
                         )
-
-                # 清理临时文件
-                try:
-                    if zip_path.startswith(tempfile.gettempdir()):
-                        os.unlink(zip_path)
-                except Exception:
-                    pass
 
                 return True
             else:

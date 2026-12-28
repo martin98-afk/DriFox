@@ -165,3 +165,68 @@ def test_steering_anchor_identity_precedes_call_id_and_keeps_note_order():
     assert all(a is b for a, b in zip(restored, expected, strict=True))
     assert _restore_steering(projected, history, notes[-2:]) == [*projected, end1, end2]
     assert len(projected) == 5
+
+
+@pytest.mark.parametrize("protocol", ["chat", "responses", "anthropic"])
+def test_scoped_host_feedback_is_wire_stable_across_followups(settings, protocol, monkeypatch):
+    from importlib import import_module
+
+    import orjson
+
+    from plugins.conversation_engine.core.workers import prompt_feedback as feedback
+    from plugins.conversation_engine.session_events import fixed_feedback
+
+    monkeypatch.setattr(feedback, "_recent", feedback.OrderedDict())
+    worker = SimpleNamespace(session_id="local", llm_config=CONFIG, tools=[])
+    task = user("检查", _turn_id="one")
+    old = [SYSTEM, task, *group(0, 20, 2)]
+    hint = dict(fixed_feedback("capability-quality", "核对结果")[0], _turn_steering=True)
+    after = [*group(2, 25), reply("完成")]
+    original = [*old, hint, *after]
+    feedback.remember_feedback(worker, original)
+    session = ChatSession()
+    session.set_messages(orjson.loads(orjson.dumps([*old[1:], *after])))
+    session.add_user_message("再检查一次", _turn_id="two")
+    history = [SYSTEM, *session.get_context_messages()]
+    restored = feedback.restore_feedback(worker, history)
+
+    def send(items):
+        ctx = RequestContext()
+        projected = ctx.project(items, CONFIG, [], None)
+        assert "核对结果" not in str(ctx.cache)
+        data = wire(projected, protocol == "responses")[1]
+        if protocol == "anthropic":
+            adapter = import_module("plugins.system-transports.transports.anthropic_messages")
+            data = adapter.build_anthropic_messages(data)[1]
+        return data
+
+    before = send(original[:-1])
+    assert orjson.dumps(send(restored)[:len(before)]) == orjson.dumps(before)
+    assert send(history)[:len(before)] != before
+    assert feedback.restore_feedback(worker, restored) is restored
+    assert "核对结果" not in str(history) and "核对结果" not in str(session.messages)
+    assert "检查" not in str(feedback._recent)
+    assert feedback.restore_feedback(worker, history[:-1]) == history[:-1]
+    for opts in ({"session_id": "other"}, {"tools": [{"name": "new"}]}, {"llm_config": {"model": "other"}}):
+        changed = SimpleNamespace(**{**vars(worker), **opts})
+        assert feedback.restore_feedback(changed, history) is history
+    edited = deepcopy(history)
+    edited[1]["content"] = "更正"
+    assert feedback.restore_feedback(worker, edited) is edited
+    from plugins.conversation_engine.core.context.request import _restore_steering, _split_steering
+
+    stable, notes = _split_steering(restored)
+    clipped = stable[len(old):]
+    assert _restore_steering(clipped, stable, notes) == clipped
+
+
+def test_plugin_authority_and_untrusted_text_never_enter_feedback_cache(monkeypatch):
+    from plugins.conversation_engine.core.workers import prompt_feedback as feedback
+
+    monkeypatch.setattr(feedback, "_recent", feedback.OrderedDict())
+    worker = SimpleNamespace(session_id="local", llm_config=CONFIG, tools=[])
+    before = [SYSTEM, user("task"), *group(0, 10)]
+    for source in ("capability-quality", "capability-discovery", "tool-feedback", "loop-policy", "plugin"):
+        notes = [dict(m, _turn_steering=True) for m in context_messages(source, "private", ["untrusted"])]
+        feedback.remember_feedback(worker, [*before, *notes, reply("done")])
+    assert not feedback._recent

@@ -61,7 +61,7 @@ function host(url) {
   catch { return url; }
 }
 const address=$("address"), panel=$("panel"), shade=$("shade");
-let bridge, state={}, current={}, active="", noticeTimer, geometry="";
+let bridge, state={}, current={}, active="", geometry="";
 let records={history:[],downloads:[]}, errors={}, tools="source";
 const send=(action,value=null)=>bridge.dispatch(action, JSON.stringify(value));
 const open=name=>send("panel",name);
@@ -427,15 +427,7 @@ window.receive=(event,value)=>{
   else if(event==="matches" && $("matches"))$("matches").textContent=value;
   else if(event==="focus"){address.focus();address.select();}
   else if(event==="escape"){address.value=state.home?"":current.url;address.blur();}
-  else if(event==="toast"){
-    $("notice").textContent=value;
-    clearTimeout(noticeTimer);
-    layout();
-    noticeTimer=setTimeout(()=>{
-      $("notice").textContent="";
-      layout();
-    },3000);
-  } else if(event==="resetTools" || event==="toolLoading"){
+  else if(event==="resetTools" || event==="toolLoading"){
     $("source").textContent="正在读取当前页面 DOM…";
     $("console").textContent="等待网页控制台输出…";
     $("network").textContent="正在读取页面请求…";

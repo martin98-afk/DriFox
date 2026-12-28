@@ -742,6 +742,10 @@ def permissions(rng: random.Random) -> Problem:
 
     def grade(text):
         rows = parse(text)
+        # 信件用“作品”标明编号的类型，题面允许保留原字段或只写编号。仅在作品列识别这一个前缀。
+        for row in rows[1:]:
+            if row:
+                row[0] = row[0].removeprefix("作品")
         checks = {
             "清单": rows[:1] == [header]
             and [r[:2] for r in rows[1:]] == [list(k) for k in answers]
@@ -866,135 +870,177 @@ def shortlist(rng: random.Random) -> Problem:
     return Problem(prompt, docs, "shortlist.csv", grade)
 
 
-def board(rng:random.Random)->Problem:
+def board(rng: random.Random) -> Problem:
     # 输入只有日常语言。外部台账按每份已签通知的生效顺序记录字段来源。
-    names=list("甲乙丙丁戊己庚辛壬癸子丑")
-    rooms=["湖厅","林厅","山厅","溪厅"]
-    leaders=["方","应","陈","丁","许","高"]
+    names = list("甲乙丙丁戊己庚辛壬癸子丑")
+    rooms = ["湖厅", "林厅", "山厅", "溪厅"]
+    leaders = ["方", "应", "陈", "丁", "许", "高"]
+
     def fmt(minutes):
-        return f"{minutes//60:02}:{minutes%60:02}"
-    headings=["组","场馆","带队","集合","时长","人数"]
-    initial={n:[rooms[i%4],leaders[i%6],510+15*(i%9),30+10*(i%4),12+i] for i,n in enumerate(names)}
+        return f"{minutes // 60:02}:{minutes % 60:02}"
+
+    headings = ["组", "场馆", "带队", "集合", "时长", "人数"]
+    initial = {
+        n: [rooms[i % 4], leaders[i % 6], 510 + 15 * (i % 9), 30 + 10 * (i % 4), 12 + i] for i, n in enumerate(names)
+    }
     # 打乱映射关系，题面中的组号固定。
-    values=list(initial.values())
+    values = list(initial.values())
     rng.shuffle(values)
-    initial=dict(zip(names,values,strict=True))
-    def record(n,v):
-        return [n,v[0],v[1],fmt(v[2]),*v[3:]]
-    live={n:v.copy() for n,v in initial.items()}
-    source={n:["原"]*5 for n in names}
-    memos=[]
-    refs=iter(rng.sample(range(100,999),30))
-    def issue(note,signed=True):
-        nonlocal before,ref
-        ref=f"J{next(refs)}"
-        before={n:v.copy() for n,v in live.items()}
-        memos.append(f"第{len(memos)+1}号 · {ref} · {'签发' if signed else '草案'}\n{note}\n")
-    def put(n,j,value):
-        if live[n][j]!=value:
-            live[n][j]=value
-            source[n][j]=ref
-    ref=""
-    before={}
+    initial = dict(zip(names, values, strict=True))
+
+    def record(n, v):
+        return [n, v[0], v[1], fmt(v[2]), *v[3:]]
+
+    live = {n: v.copy() for n, v in initial.items()}
+    source = {n: ["原"] * 5 for n in names}
+    memos = []
+    refs = iter(rng.sample(range(100, 999), 30))
+
+    def issue(note, signed=True):
+        nonlocal before, ref
+        ref = f"J{next(refs)}"
+        before = {n: v.copy() for n, v in live.items()}
+        memos.append(f"第{len(memos) + 1}号 · {ref} · {'签发' if signed else '草案'}\n{note}\n")
+
+    def put(n, j, value):
+        if live[n][j] != value:
+            live[n][j] = value
+            source[n][j] = ref
+
+    ref = ""
+    before = {}
     issue("甲、丁、辛三组换馆。甲去丁的馆，丁去辛的馆，辛去甲的馆。三组集合都推迟二十分钟。")
-    for n,m in zip("甲丁辛","丁辛甲",strict=True):
-        put(n,0,before[m][0]); put(n,2,before[n][2]+20)
+    for n, m in zip("甲丁辛", "丁辛甲", strict=True):
+        put(n, 0, before[m][0])
+        put(n, 2, before[n][2] + 20)
     issue("以目前的馆为准。湖厅或溪厅且至少十六人的组都分出三人给子组，子组自己不分出。分出者的活动缩短十分钟。")
-    for n,(room,_,_,_,qty) in before.items():
-        if room in ("湖厅","溪厅") and qty>=16 and n!="子":
-            put(n,4,qty-3);put("子",4,live["子"][4]+3);put(n,3,before[n][3]-10)
-    issue("因接驳临时改线，所有组一律恢复到原来的馆和原集合时间。",False)
+    for n, (room, _, _, _, qty) in before.items():
+        if room in ("湖厅", "溪厅") and qty >= 16 and n != "子":
+            put(n, 4, qty - 3)
+            put("子", 4, live["子"][4] + 3)
+            put(n, 3, before[n][3] - 10)
+    issue("因接驳临时改线，所有组一律恢复到原来的馆和原集合时间。", False)
     issue("丙组与当前人数最多的其他组互换领队和活动时长。同号不分先后，并列取初表靠前的。两组各补两位新人。")
-    other=max((n for n in names if n!="丙"),key=lambda n:before[n][4])
-    for n,m in [("丙",other),(other,"丙")]:
-        for j in (1,3):put(n,j,before[m][j])
-        put(n,4,before[n][4]+2)
+    other = max((n for n in names if n != "丙"), key=lambda n: before[n][4])
+    for n, m in [("丙", other), (other, "丙")]:
+        for j in (1, 3):
+            put(n, j, before[m][j])
+        put(n, 4, before[n][4] + 2)
     issue("仍由初表那位领队带队，且现在的活动结束晚于十点的组，集合提前一刻钟，时长增加一刻钟。结束按集合加时长算。")
-    for n,(_,lead,start,length,_) in before.items():
-        if lead==initial[n][1] and start+length>600:
-            put(n,2,start-15);put(n,3,length+15)
-    saved={n:v.copy() for n,v in live.items()}
+    for n, (_, lead, start, length, _) in before.items():
+        if lead == initial[n][1] and start + length > 600:
+            put(n, 2, start - 15)
+            put(n, 3, length + 15)
+    saved = {n: v.copy() for n, v in live.items()}
     issue("第一号通知涉及的三组，仅把场馆恢复到初表。其余各组，原先在林厅的都改去溪厅。")
     for n in names:
-        if n in "甲丁辛":put(n,0,initial[n][0])
-        elif initial[n][0]=="林厅":put(n,0,"溪厅")
+        if n in "甲丁辛":
+            put(n, 0, initial[n][0])
+        elif initial[n][0] == "林厅":
+            put(n, 0, "溪厅")
     issue("原先分出三人的那些组，现在各从子组拿回两人，不改活动时长。此处“原先”特指第二号通知实际分出者。")
-    for n,v in saved.items():
-        if v[0] in ("湖厅","溪厅") and initial[n][4]>=16 and n!="子":
-            put(n,4,v[4]+2);put("子",4,live["子"][4]-2)
-    issue("除庚组外，当前由方或高带队的统一跟庚组同时集合。若庚本身也由其中一位带队，则庚单独推迟半小时。仍按本通知前的庚组时间对齐其他组。")
-    for n,v in before.items():
-        if v[1] in ("方","高"):
-            put(n,2,before["庚"][2]+(30 if n=="庚" else 0))
-    issue("丙和庚的一切都恢复到初表，其他组人数翻倍。",False)
-    issue("乙、戊、癸只撤掉第五号通知以后对集合及人数的调整，回到第五号刚执行完的数值。其他字段不回退，也不联动别的组。")
+    for n, v in saved.items():
+        if v[0] in ("湖厅", "溪厅") and initial[n][4] >= 16 and n != "子":
+            put(n, 4, v[4] + 2)
+            put("子", 4, live["子"][4] - 2)
+    issue(
+        "除庚组外，当前由方或高带队的统一跟庚组同时集合。若庚本身也由其中一位带队，则庚单独推迟半小时。仍按本通知前的庚组时间对齐其他组。"
+    )
+    for n, v in before.items():
+        if v[1] in ("方", "高"):
+            put(n, 2, before["庚"][2] + (30 if n == "庚" else 0))
+    issue("丙和庚的一切都恢复到初表，其他组人数翻倍。", False)
+    issue(
+        "乙、戊、癸只撤掉第五号通知以后对集合及人数的调整，回到第五号刚执行完的数值。其他字段不回退，也不联动别的组。"
+    )
     for n in "乙戊癸":
-        for j in (2,4):put(n,j,saved[n][j])
-    issue("各馆分别挑当前人数最少的一组加派四人，并将带队人改成应。同馆并列时，优先当前集合更晚者，再并列取初表靠后的。")
+        for j in (2, 4):
+            put(n, j, saved[n][j])
+    issue(
+        "各馆分别挑当前人数最少的一组加派四人，并将带队人改成应。同馆并列时，优先当前集合更晚者，再并列取初表靠后的。"
+    )
     for room in rooms:
-        group=[n for n in names if before[n][0]==room]
+        group = [n for n in names if before[n][0] == room]
         if group:
-            n=min(group,key=lambda n:(before[n][4],-before[n][2],-names.index(n)))
-            put(n,4,before[n][4]+4);put(n,1,"应")
-    issue("己组和壬组的集合时刻交换，但谁也不要早于九点整，交换后过早的改到九点。互换前时长较长的那组缩短五分钟，相等则都不缩。")
-    for n,m in [("己","壬"),("壬","己")]:
-        put(n,2,max(before[m][2],540))
-        if before[n][3]>before[m][3]:put(n,3,before[n][3]-5)
-    issue("按目前情况，若一位领队同时带多组，按集合时间由早到晚，平手按初表顺序，只保留第一组归他。其余组带队人记为待派，时长与人数保持不变。")
+            n = min(group, key=lambda n: (before[n][4], -before[n][2], -names.index(n)))
+            put(n, 4, before[n][4] + 4)
+            put(n, 1, "应")
+    issue(
+        "己组和壬组的集合时刻交换，但谁也不要早于九点整，交换后过早的改到九点。互换前时长较长的那组缩短五分钟，相等则都不缩。"
+    )
+    for n, m in [("己", "壬"), ("壬", "己")]:
+        put(n, 2, max(before[m][2], 540))
+        if before[n][3] > before[m][3]:
+            put(n, 3, before[n][3] - 5)
+    issue(
+        "按目前情况，若一位领队同时带多组，按集合时间由早到晚，平手按初表顺序，只保留第一组归他。其余组带队人记为待派，时长与人数保持不变。"
+    )
     for leader in leaders:
-        group=[n for n in names if before[n][1]==leader]
-        for n in sorted(group,key=lambda n:before[n][2])[1:]:
-            put(n,1,"待派")
+        group = [n for n in names if before[n][1] == leader]
+        for n in sorted(group, key=lambda n: before[n][2])[1:]:
+            put(n, 1, "待派")
     issue("目前需要待派的组，凡人数比初表少或目前与初表不同馆的，时长改为四十分钟。其余待派组集合统一推迟十分钟。")
-    for n,v in before.items():
-        if v[1]=="待派":
-            if v[4]<initial[n][4] or v[0]!=initial[n][0]:put(n,3,40)
-            else:put(n,2,v[2]+10)
+    for n, v in before.items():
+        if v[1] == "待派":
+            if v[4] < initial[n][4] or v[0] != initial[n][0]:
+                put(n, 3, 40)
+            else:
+                put(n, 2, v[2] + 10)
     rng.shuffle(memos)
-    inputs={f"通知{i+1}.txt":"\n".join(memos[i::4]) for i in range(4)}
-    inputs["初表.csv"]=table([headings,*[record(n,initial[n]) for n in names]])
-    cols=headings+[h+"来源" for h in headings[1:]]
-    prompt=("请接手出行总表，依据初表.csv 和四份通知 txt 还原最后版本。通知打乱了，按第几号升序执行，仅签发生效。"
-            "同号的所有条件判断和取数使用该号执行前的状态，涉及多笔人数收付则合计，除非明确说初表或其他时点。"
-            "原先、原来均指初表，领队即带队。时间都在同一天，时长以分钟计。各组相互独立，不要自行修正未要求处理的安排。"
-            "交付 board.csv，沿用初表行序和值格式，表头为"+",".join(cols)+"。"
-            "来源填最后一次实际改变该字段值的通知 J 编号，未变过填“原”字。恢复旧值若改变了当前值，记恢复通知。"
-            "新旧相同则沿用旧来源。")
+    inputs = {f"通知{i + 1}.txt": "\n".join(memos[i::4]) for i in range(4)}
+    inputs["初表.csv"] = table([headings, *[record(n, initial[n]) for n in names]])
+    cols = headings + [h + "来源" for h in headings[1:]]
+    prompt = (
+        "请接手出行总表，依据初表.csv 和四份通知 txt 还原最后版本。通知打乱了，按第几号升序执行，仅签发生效。"
+        "同号的所有条件判断和取数使用该号执行前的状态，涉及多笔人数收付则合计，除非明确说初表或其他时点。"
+        "原先、原来均指初表，领队即带队。时间都在同一天，时长以分钟计。各组相互独立，不要自行修正未要求处理的安排。"
+        "交付 board.csv，沿用初表行序和值格式，表头为" + ",".join(cols) + "。"
+        "来源填最后一次实际改变该字段值的通知 J 编号，未变过填“原”字。恢复旧值若改变了当前值，记恢复通知。"
+        "新旧相同则沿用旧来源。"
+    )
+
     def grade(text):
-        rows=parse(text)
-        checks={"顺序与字段":rows[:1]==[cols] and [r[:1] for r in rows[1:]]==[[k] for k in names] and all(len(r)==11 for r in rows)}
+        rows = parse(text)
+        checks = {
+            "顺序与字段": rows[:1] == [cols]
+            and [r[:1] for r in rows[1:]] == [[k] for k in names]
+            and all(len(r) == 11 for r in rows)
+        }
         for n in names:
-            expected=[*map(str,record(n,live[n])),*source[n]]
-            found=[r for r in rows[1:] if r[:1]==[n]]
-            for j in range(1,len(cols)):
-                checks[f"{n}/{cols[j]}"]=len(found)==1 and found[0][j:j+1]==[expected[j]]
+            expected = [*map(str, record(n, live[n])), *source[n]]
+            found = [r for r in rows[1:] if r[:1] == [n]]
+            for j in range(1, len(cols)):
+                checks[f"{n}/{cols[j]}"] = len(found) == 1 and found[0][j : j + 1] == [expected[j]]
         return checks
-    return Problem(prompt,inputs,"board.csv",grade)
+
+    return Problem(prompt, inputs, "board.csv", grade)
 
 
-def waitlist(rng:random.Random)->Problem:
+def waitlist(rng: random.Random) -> Problem:
     # 按每个自然分钟推进，连没有输入事件的过期时刻也要处理。
-    cases=[f"G{i:02}" for i in range(1,33)]
-    halls="ABC"
-    limits={"A":13,"B":16,"C":11}
-    events=[]
-    refs=iter(rng.sample(range(10000,99999),800))
-    def add(t,group,kind):
-        new=kind in ("报名","改报")
-        n=rng.randrange(2,7) if new else 0
-        order="".join(rng.sample(halls,rng.randint(1,3))) if new else "-"
-        events.append([t,f"R{next(refs)}",group,kind,n,order])
-    for i,group in enumerate(cases):
-        add(i//5,group,"报名")
-    for t in range(1,61):
-        for g in rng.sample(cases,4):
-            add(t,g,rng.choice(["确认","确认","取消","改报","报名","报名"]))
+    cases = [f"G{i:02}" for i in range(1, 33)]
+    halls = "ABC"
+    limits = {"A": 13, "B": 16, "C": 11}
+    events = []
+    refs = iter(rng.sample(range(10000, 99999), 800))
+
+    def add(t, group, kind):
+        new = kind in ("报名", "改报")
+        n = rng.randrange(2, 7) if new else 0
+        order = "".join(rng.sample(halls, rng.randint(1, 3))) if new else "-"
+        events.append([t, f"R{next(refs)}", group, kind, n, order])
+
+    for i, group in enumerate(cases):
+        add(i // 5, group, "报名")
+    for t in range(1, 61):
+        for g in rng.sample(cases, 4):
+            add(t, g, rng.choice(["确认", "确认", "取消", "改报", "报名", "报名"]))
     events.sort()
-    packets=events+rng.sample(events,42)
+    packets = events + rng.sample(events, 42)
     rng.shuffle(packets)
-    header=["分钟","请求","家庭","动作","人数","志愿"]
-    docs={f"通道{i+1}.csv":table([header,*packets[i::3]]) for i in range(3)}
-    docs["规则.txt"]=(
+    header = ["分钟", "请求", "家庭", "动作", "人数", "志愿"]
+    docs = {f"通道{i + 1}.csv": table([header, *packets[i::3]]) for i in range(3)}
+    docs["规则.txt"] = (
         "三个馆容量 A13、B16、C11。每个家庭至多一笔活跃记录，状态分候补、占位、已确认。"
         "候补不限人数。占位和已确认都扣减馆容量。只分配整家，不拆分。\n"
         "先合并三个通道，完全相同的请求号只处理一次，按分钟升序，同分钟按请求号升序。每个自然分钟的最开始，"
@@ -1009,68 +1055,252 @@ def waitlist(rng:random.Random)->Problem:
         "统计时，成功获得占位的每一次都计一次发位，包含马上确认和后来超时的。"
         "改报或取消主动释放不算超时，超时和发位均按家庭次数而非人数计算。无效请求按去重后的条数算。"
     )
-    columns=["分钟","A确认人数","B确认人数","C确认人数","A占位人数","B占位人数","C占位人数",
-             "候补家数","队首","累计发位","累计超时","累计无效"]
-    prompt=("请重放三份通道 CSV 的家庭报名记录，规则见规则.txt。交付 waitlist.csv，按时间升序，"
-            "从第0分钟开始每5分钟一个快照，直到第65分钟（两端都含）。快照取当分钟全部操作结束后。"
-            "队首填当前候补首家的家庭编号，无人写 - 。所有数量和分钟写普通整数。表头为"+",".join(columns)+"。")
-    active={}
-    waiting=[]
-    totals=[0,0,0]
+    columns = [
+        "分钟",
+        "A确认人数",
+        "B确认人数",
+        "C确认人数",
+        "A占位人数",
+        "B占位人数",
+        "C占位人数",
+        "候补家数",
+        "队首",
+        "累计发位",
+        "累计超时",
+        "累计无效",
+    ]
+    prompt = (
+        "请重放三份通道 CSV 的家庭报名记录，规则见规则.txt。交付 waitlist.csv，按时间升序，"
+        "从第0分钟开始每5分钟一个快照，直到第65分钟（两端都含）。快照取当分钟全部操作结束后。"
+        "队首填当前候补首家的家庭编号，无人写 - 。所有数量和分钟写普通整数。表头为" + ",".join(columns) + "。"
+    )
+    active = {}
+    waiting = []
+    totals = [0, 0, 0]
+
     def fill(t):
-        spare=limits.copy()
-        for state,n,site,expire in active.values():
-            if state!="候补":
-                spare[site]-=n
+        spare = limits.copy()
+        for state, n, site, expire in active.values():
+            if state != "候补":
+                spare[site] -= n
         for g in waiting.copy():
-            _,n,prefs,_=active[g]
-            chosen=next((k for k in prefs if spare[k]>=n),None)
+            _, n, prefs, _ = active[g]
+            chosen = next((k for k in prefs if spare[k] >= n), None)
             if chosen:
-                active[g]=("占位",n,chosen,t+5)
+                active[g] = ("占位", n, chosen, t + 5)
                 waiting.remove(g)
-                spare[chosen]-=n
-                totals[0]+=1
-    expected=[]
+                spare[chosen] -= n
+                totals[0] += 1
+
+    expected = []
     for t in range(66):
-        for g,entry in list(active.items()):
-            if entry[3]==t:
+        for g, entry in list(active.items()):
+            if entry[3] == t:
                 del active[g]
-                totals[1]+=1
+                totals[1] += 1
         fill(t)
-        for minute,_,g,kind,n,prefs in events:
-            if minute!=t:
+        for minute, _, g, kind, n, prefs in events:
+            if minute != t:
                 continue
-            state,size,site,_=active.get(g,("",0,"",None))
-            if (kind=="报名" and not state) or (kind=="改报" and state in ("候补","占位")):
+            state, size, site, _ = active.get(g, ("", 0, "", None))
+            if (kind == "报名" and not state) or (kind == "改报" and state in ("候补", "占位")):
                 if g in waiting:
                     waiting.remove(g)
                 waiting.append(g)
-                active[g]=("候补",n,prefs,None)
-            elif kind=="确认" and state=="占位":
-                active[g]=("已确认",size,site,None)
-            elif kind=="取消" and state:
+                active[g] = ("候补", n, prefs, None)
+            elif kind == "确认" and state == "占位":
+                active[g] = ("已确认", size, site, None)
+            elif kind == "取消" and state:
                 del active[g]
                 if g in waiting:
                     waiting.remove(g)
             else:
-                totals[2]+=1
+                totals[2] += 1
             fill(t)
-        if t%5==0:
-            counts=[sum(n for state,n,k,_ in active.values() if state==label and k==site)
-                    for label in ("已确认","占位") for site in halls]
-            expected.append(list(map(str,[t,*counts,len(waiting),waiting[0] if waiting else "-",*totals])))
+        if t % 5 == 0:
+            counts = [
+                sum(n for state, n, k, _ in active.values() if state == label and k == site)
+                for label in ("已确认", "占位")
+                for site in halls
+            ]
+            expected.append(list(map(str, [t, *counts, len(waiting), waiting[0] if waiting else "-", *totals])))
+
     def grade(text):
-        rows=parse(text)
-        checks={"快照结构":rows[:1]==[columns] and [r[:1] for r in rows[1:]]==[e[:1] for e in expected] and all(len(r)==12 for r in rows)}
+        rows = parse(text)
+        checks = {
+            "快照结构": rows[:1] == [columns]
+            and [r[:1] for r in rows[1:]] == [e[:1] for e in expected]
+            and all(len(r) == 12 for r in rows)
+        }
         for e in expected:
-            found=[r for r in rows[1:] if r[:1]==e[:1]]
-            for label,part in [("确认",slice(1,4)),("占位",slice(4,7)),("候补",slice(7,9)),("累计",slice(9,12))]:
-                checks[f"{e[0]}/{label}"]=len(found)==1 and found[0][part]==e[part]
+            found = [r for r in rows[1:] if r[:1] == e[:1]]
+            for label, part in [
+                ("确认", slice(1, 4)),
+                ("占位", slice(4, 7)),
+                ("候补", slice(7, 9)),
+                ("累计", slice(9, 12)),
+            ]:
+                checks[f"{e[0]}/{label}"] = len(found) == 1 and found[0][part] == e[part]
         return checks
-    return Problem(prompt,docs,"waitlist.csv",grade)
+
+    return Problem(prompt, docs, "waitlist.csv", grade)
 
 
-TASKS={f.__name__:f for f in (salon,folio,settlement,signals,digest,hubs,permissions,shortlist,board,waitlist,)}
+def witness(rng: random.Random) -> Problem:
+    """八组观众复原首演顺序。每条证词单独定义，复合证词用其提及的实际真值。"""
+    names = "ABCDEFGH"
+    label = "".join(rng.sample(names, len(names)))
+    wording = [
+        "a 或 b 至少一位比 c 早。",
+        "d 在 e 和 f 之间，不要求相邻。",
+        "g 和 h 都没排在最前两位。",
+        "如果 c 早于 e，那么 a 紧接在 d 后。",
+        "b 和 f 正好隔着两位。",
+        "h 之后上场的有奇数位。",
+        "最先上场的四位中，a、d、g 恰有两位。",
+        "e 在 c 后面，或第 2 条错了，或两者兼有。",
+        "f 之前的人数不超过 a 之后的人数。",
+        "h 跟 b 相邻和 g 早于 d，两件事恰好一件成立。",
+        "a、c、e、g 当中第二个上场的是 e 或 g。",
+        "第 1、6、10 条至少两条属实。",
+        "e 早于 f 是 b 早于 a 的必要条件。",
+        "d 到 h 的位次差的绝对值严格大于 c 到 f 的。",
+        "紧跟在 g 之后上场的是 a、b 或 c 中的一位。",
+        "第 3 条与第 12 条说法一真一假。",
+        "b、c、d 三人中位次居中的那位，出现在全场前四位。",
+        "g、a 两人之间的人数至少是 e、h 两人之间人数的两倍。",
+        "d 的位次加上 f 的位次恰为 8 或 10。",
+        "若第 7 条为假，第 15 条也为假。",
+        "e 之前且在 b 之后上场的至少有两位。",
+        "排在最前和最后的人中，有且只有一个来自 a、c、f。",
+        "d 比 b 早，当且仅当 h 不比 g 早。",
+        "第 5、13、18 条中错误的说法比正确的多。",
+        "全场第三位与第六位里，至少有一个是 b、d、e 中的人。",
+        "a、h 之中较晚的一位，仍比 c、g 中较晚的一位早。",
+        "f 之前上场的人里，来自 a、b、e 的人数与来自 c、d、h 的人数相同。",
+        "第 8 条和第 20 条同时为真，或第 16 条为假，允许两者兼有。",
+        "将 a、b、g、h 按上场顺序列出后，b 和 h 并不相邻。",
+        "d、e、f 中至少一位处于全场正中间的两个位置之一。",
+        "在全场首四人中，a、c、e、g 的人数不少于 b、d、f、h 的人数。",
+        "第 4、11、21、29 条恰有两条是错的。",
+    ]
 
-def build(case:str,seed:int)->Problem:
+    def claims(order):
+        a, b, c, d, e, f, g, h = [order.index(x) + 1 for x in label]
+        q = [False, min(a, b) < c, min(e, f) < d < max(e, f), min(g, h) > 2, c > e or a == d + 1]
+        q.extend([abs(b - f) == 3, (8 - h) % 2 == 1, sum(x <= 4 for x in (a, d, g)) == 2, e > c or not q[2]])
+        q.extend([f <= 9 - a, (abs(h - b) == 1) != (g < d), sorted((a, c, e, g))[1] in (e, g)])
+        q.extend([sum(q[i] for i in (1, 6, 10)) >= 2, b > a or e < f, abs(d - h) > abs(c - f), g + 1 in (a, b, c)])
+        q.extend([q[3] != q[12], sorted((b, c, d))[1] <= 4, abs(g - a) - 1 >= 2 * (abs(e - h) - 1), d + f in (8, 10)])
+        q.extend([q[7] or not q[15], e >= b + 3, sum(x in (1, 8) for x in (a, c, f)) == 1, (d < b) == (h > g)])
+        q.extend([sum(q[i] for i in (5, 13, 18)) < 2, any(x in (3, 6) for x in (b, d, e)), max(a, h) < max(c, g)])
+        q.extend([sum(x < f for x in (a, b, e)) == sum(x < f for x in (c, d, h)), (q[8] and q[20]) or not q[16]])
+        q.extend(
+            [
+                any(min(b, h) < x < max(b, h) for x in (a, g)),
+                any(x in (4, 5) for x in (d, e, f)),
+                sum(x <= 4 for x in (a, c, e, g)) >= 2,
+            ]
+        )
+        q.append(sum(q[i] for i in (4, 11, 21, 29)) == 2)
+        return q[1:]
+
+    people = str.maketrans("abcdefgh", label)
+    packets = {
+        f"访谈{i // 4 + 1}.txt": "\n".join(f"{j + 1:02} {wording[j].translate(people)}" for j in range(i, i + 4)) + "\n"
+        for i in range(0, 32, 4)
+    }
+    worlds = []
+    masks = [0] * 32
+    for order in itertools.permutations(names):
+        facts = claims(order)
+        if sum(facts) != 16 or any(sum(facts[i : i + 4]) in (0, 4) for i in range(0, 32, 4)):
+            continue
+        for j, truth in enumerate(facts):
+            if truth:
+                masks[j] |= 1 << len(worlds)
+        worlds.append("".join(order))
+    universe = (1 << len(worlds)) - 1
+    conditions = [("基础", universe)]
+    pairs = list(itertools.combinations(range(32), 2))
+    for x, y in rng.sample(pairs, 16):
+        conditions.append((f"{x + 1:02}/{y + 1:02}", masks[x] ^ masks[y]))
+    packets["核查.txt"] = "\n".join(k for k, _ in conditions) + "\n"
+    columns = ["情景", "可行数", "最小序列", "最大序列", "必真", "必假", "双问", "最坏剩余", "平方和"]
+    prompt = (
+        "上场名单遗失。A 到 H 各上场一次，位次从 1 到 8。根据八份访谈重建可能的完整上场顺序。"
+        "每份恰有四条陈述，每份至少一真、一假，全体32条恰好一半真的。提及其他陈述时使用被提及陈述的实际真假。"
+        "如果 P 那么 Q 只在 P 真且 Q 假时错误。核查.txt 第一行是基础情景，其余每行是在基础上额外得知该行两条陈述恰好一真一假。各行独立。"
+        "每个情景找出可行序列数、字典序最小及最大完整上场序列（按上场先后连写八个字母），并列出在该情景下必真、必假的陈述号。"
+        "可再同时询问两条不同陈述的真实真假，允许任选全部32条中的两条。两问一并决定，不得按第一问的回复改变第二问。"
+        "按照两条真假组合将可行序列分成四组，先最小化最大组序列数，再最小化四组序列数的平方和，再选编号对字典序最小的。"
+        "交付 witness.csv，按照核查.txt 行序，情景列照抄该行。必真、必假、双问均使用两位陈述号升序，用 / 分隔，空集写 -。"
+        "可行数、最坏剩余、平方和用普通十进制整数。表头为" + ",".join(columns) + "。"
+    )
+
+    def ids(values):
+        return "/".join(f"{x + 1:02}" for x in values) or "-"
+
+    def solve(key, pool):
+        def metric(pair):
+            x, y = pair
+            a = pool & masks[x]
+            b = pool ^ a
+            bins = [(v & w).bit_count() for v in (a, b) for w in (masks[y], ~masks[y])]
+            return max(bins), sum(z * z for z in bins), pair
+
+        worst, squares, pair = min(map(metric, pairs))
+        assert pool
+        return [
+            key,
+            str(pool.bit_count()),
+            worlds[(pool & -pool).bit_length() - 1],
+            worlds[pool.bit_length() - 1],
+            ids(i for i, v in enumerate(masks) if v & pool == pool),
+            ids(i for i, v in enumerate(masks) if not v & pool),
+            ids(pair),
+            str(worst),
+            str(squares),
+        ]
+
+    expected = [solve(*item) for item in conditions]
+    return exact_rows(prompt, packets, "witness.csv", columns, expected)
+
+
+def exact_rows(prompt: str, inputs: Files, output: str, columns: list[str], expected: list[list[str]]) -> Problem:
+    def grade(text):
+        rows = parse(text)
+        checks = {
+            "结构": rows[:1] == [columns]
+            and [r[:1] for r in rows[1:]] == [e[:1] for e in expected]
+            and all(len(r) == len(columns) for r in rows)
+        }
+        for e in expected:
+            found = [r for r in rows[1:] if r[:1] == e[:1]]
+            for j in range(1, len(columns)):
+                checks[f"{e[0]}/{columns[j]}"] = len(found) == 1 and found[0][j : j + 1] == e[j : j + 1]
+        return checks
+
+    return Problem(prompt, inputs, output, grade)
+
+
+TASKS = {
+    f.__name__: f
+    for f in (
+        salon,
+        folio,
+        settlement,
+        signals,
+        digest,
+        hubs,
+        permissions,
+        shortlist,
+        board,
+        waitlist,
+        witness,
+    )
+}
+
+
+def build(case: str, seed: int) -> Problem:
     return TASKS[case](random.Random(f"{case}/{seed}"))

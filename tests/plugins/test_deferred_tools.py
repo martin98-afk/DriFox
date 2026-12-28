@@ -214,7 +214,7 @@ def test_cache_reload_rejects_old_code_and_preserves_no_manifest_mode(entry):
 
 
 def test_packaged_analyzer_delivers_inert_split_without_importing_plugin(entry):
-    source = "raise RuntimeError('must not execute during preparation')\n" + SOURCE
+    source = "if globals(): raise RuntimeError('must not execute during preparation')\n" + SOURCE
     payload = prep._entry_data(source, str(entry), False, 0, ":bundled:", ":bundled:")
     assert isinstance(payload, bytes)
     present, _, (code, parts) = marshal.loads(payload)

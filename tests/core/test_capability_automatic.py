@@ -207,6 +207,15 @@ def test_explicit_goal_is_distinct_from_tool_arguments(direct, path, value, reas
     assert direct.deliver()["check"] == reason
 
 
+def test_auxiliary_command_exit_keeps_failure_without_redundant_turn_note(direct):
+    direct.start("修改现有文件")
+    result = direct.invoke("bash", command="exit 2", description="检查环境")
+    assert not result.success and result.data["exit_code"] == 2
+    sample = direct.latest_sample()
+    assert sample["auxiliary"] and sample["criterion"] == "exit" and sample["check"] == "error"
+    assert direct.events._direct_run.unresolved and not direct.notes
+
+
 def test_repeated_failing_tools_bound_correction_context(direct):
     direct.start("读取不存在的文件")
     for _ in range(20):
@@ -272,6 +281,14 @@ def test_worker_repairs_pinned_plugin_without_search_or_checks(direct, monkeypat
     assert not errors
     assert len(requests) == 3 and "按原样给出" in str(requests[-1])
     assert "capability-quality" not in str(session.messages)
+    # 新 worker 只拿到规范化的会话。已完成工具组的宿主反馈仍应在原位置，不能写成新用户任务。
+    from plugins.conversation_engine.core.workers.prompt_feedback import restore_feedback
+
+    session.add_user_message("再核对一次", _turn_id="next")
+    history = session.get_context_messages()
+    replayed = restore_feedback(worker, history)
+    assert [m["content"] for m in replayed if m.get("_turn_steering")] == requests[-1]
+    assert replayed[-1] == history[-1] and "capability-quality" not in str(history)
     sample = direct.latest_sample()
     assert sample["delivered"] and sample["complete"] and sample["answer"] == "included"
 

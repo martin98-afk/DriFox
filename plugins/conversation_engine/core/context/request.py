@@ -122,6 +122,14 @@ def _restore_steering(projected: list[dict], history: list[dict], notes: list[tu
                 if isinstance(call, dict) and call.get("id") in calls:
                     index = calls[call["id"]]
                     break
+        if note.get("_historical") and (
+            not index
+            or not offset
+            or projected[index - 1] != history[offset - 1]
+            or projected[index] != anchor
+        ):
+            # 已压缩或替换的工具组不能把旧提示带到别的调用前。
+            continue
         if index is not None and projected[index].get("role") != "tool":
             restored.insert(index, note)
     return restored

@@ -18,6 +18,7 @@ class Prefix:
     sent: float
     thinking: int | None = None
     breakpoints: int | None = None
+    kinds: tuple[str, ...] = ()
 
 
 _lock = threading.Lock()
@@ -57,6 +58,32 @@ def _anthropic_inputs(tools, system, messages):
                 item = {**item, "content": clean}
         history.append(_fingerprint(item))
     return tools, system, tuple(history), count
+
+
+def _kind(item):
+    """差异点只暴露固定结构类别。兼容协议可把工具结果和提示合在同一 user 块。"""
+    if not isinstance(item, dict):
+        return "other"
+    role = item.get("role")
+    if item.get("type") == "function_call_output" or role == "tool":
+        return "tool_result"
+    if item.get("type") == "function_call" or item.get("tool_calls"):
+        return "tool_call"
+    if item.get("type") == "reasoning":
+        return "reasoning"
+    content = item.get("content")
+    label = role if role in ("assistant", "user", "system", "developer") else "other"
+    if isinstance(content, list):
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") in ("tool_result", "tool_use"):
+                label = "tool_result" if block["type"] == "tool_result" else "tool_call"
+            if role == "user" and isinstance(text := block.get("text"), str) and text.startswith("<internal_context "):
+                return "context_tag"
+    elif role == "user" and isinstance(content, str) and content.startswith("<internal_context "):
+        return "context_tag"
+    return label
 
 
 def snapshot(protocol: str, config: dict, body: dict) -> Prefix:
@@ -100,6 +127,7 @@ def snapshot(protocol: str, config: dict, body: dict) -> Prefix:
         time.monotonic(),
         thinking,
         breakpoints,
+        tuple(_kind(item) for item in sample),
     )
 
 
@@ -114,7 +142,7 @@ def compare_and_store(session_id: str, current: Prefix) -> dict:
         _recent.move_to_end(key)
         if len(_recent) > _MAX_SESSIONS:
             _recent.popitem(last=False)
-    details = {"breakpoints": current.breakpoints} if current.breakpoints is not None else {}
+    details: dict = {"breakpoints": current.breakpoints} if current.breakpoints is not None else {}
     if previous is None:
         return {"change": "first", **details}
 
@@ -128,6 +156,11 @@ def compare_and_store(session_id: str, current: Prefix) -> dict:
         changes.append("thinking")
     if shared < min(previous.length, _MAX_ITEMS) or current.length < previous.length:
         changes.append("history")
+        for key_name, sample in (("old_kind", previous), ("new_kind", current)):
+            if shared < len(sample.kinds):
+                details[key_name] = sample.kinds[shared]
+            elif shared == sample.length:
+                details[key_name] = "end"
     elif previous.length > _MAX_ITEMS:
         changes.append("partial")
     return {
