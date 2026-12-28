@@ -177,5 +177,5 @@ def _distill_global_step(
         "   写之前先 memory_write(scope=global, mode=replace, dry_run=true) 提交候选，\n"
         "   校验不通过会返回结构化诊断（unknown_titles/header_in_block/preamble_bullets/skeleton），\n"
         "   按诊断改完再提交；反复失败就直接照 skeleton 填。\n"
-        "   校验通过后去掉 dry_run 真写。全局整理未成功前不要打标。"
+        "   校验通过后，确认写入时只传返回的 id：memory_write(id=预览ID)，不要重传正文或 base。全局整理未成功前不要打标。"
     )

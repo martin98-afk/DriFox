@@ -26,6 +26,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, List, Optional
+from uuid import uuid4
 
 from drifox_zero.sdk import ToolResult
 
@@ -489,6 +490,18 @@ def _counts_text(diag: dict) -> str:
 # ── memory_write ─────────────────────────────────────────
 
 
+_PREVIEW_PREFIX = "dryrun_"
+_PREVIEW_TTL = 600
+_PREVIEW_LIMIT = 128
+_previews: dict = {}
+_preview_lock = threading.Lock()
+
+
+def _prune_previews(now):
+    for key in [key for key, (expires, _, _) in _previews.items() if expires <= now]:
+        del _previews[key]
+
+
 def _write_impl(tool_ctx, **kw) -> ToolResult:
     mgr = _get_manager()
     if mgr is None:
@@ -499,6 +512,18 @@ def _write_impl(tool_ctx, **kw) -> ToolResult:
     a = mgr.get(aid)
     if not _enabled_or_reload(mgr, aid, a):
         return _paused()
+
+    owner = (mgr, aid, str((tool_ctx or {}).get("session_id") or ""), _workdir(tool_ctx))
+    draft_id = str(kw.get("id") or "").strip()
+    if draft_id.startswith(_PREVIEW_PREFIX):
+        if set(kw) != {"id"}:
+            return ToolResult(False, error="确认 dry_run 预览时只传 id，不要重传正文或其他参数。")
+        with _preview_lock:
+            _prune_previews(time.monotonic())
+            draft = _previews.get(draft_id)
+            if draft is None or draft[1] != owner:
+                return ToolResult(False, error="预览 ID 无效、已过期或已使用，请在当前会话重新 dry_run。")
+            kw = _previews.pop(draft_id)[2]
 
     scope = str(kw.get("scope") or "").strip().lower()
     content = str(kw.get("content") or "").strip()
@@ -639,8 +664,14 @@ def _write_impl(tool_ctx, **kw) -> ToolResult:
                     content=f"已删除「{del_section}」第 {del_index} 条（{r.get('id')}）：{r.get('removed')}。",
                 )
             # 全局记忆分区：schema 非空时强制归属（空 = 自由格式，全部跳过）
+            dry_run = bool(kw.get("dry_run"))
+            base = str(kw.get("base") or "").strip()
+            if dry_run:
+                current_base = mgr.memory_fingerprint(aid, "global")
+                if base and base != current_base:
+                    return ToolResult(False, error="版本冲突：请先 memory_read(scope=global)，基于最新版本重新 dry_run。")
+                base = current_base
             sections = mgr.memory_sections(aid) if scope == "global" else []
-            dry_run = bool(kw.get("dry_run")) and scope == "global" and mode == "replace"
             counts = "自由格式"
             if sections:
                 names = [str(s.get("name") or "") for s in sections]
@@ -729,10 +760,31 @@ def _write_impl(tool_ctx, **kw) -> ToolResult:
                     ),
                 )
             if dry_run:
+                impact = ""
+                if hasattr(mgr, "preview_global_memory_replace"):
+                    review = mgr.preview_global_memory_replace(aid, content, base)
+                    if not review.get("ok"):
+                        if review.get("error") == "conflict":
+                            return ToolResult(False, error="版本冲突：请基于最新版本重新 dry_run。")
+                        return ToolResult(False, error=f"预览失败：{review.get('error')}")
+                    impact = f"预计新增 {review['added']} 条、修改 {review['updated']} 条、删除 {review['deleted']} 条。"
+                draft_id = _PREVIEW_PREFIX + uuid4().hex
+                commit = dict(scope="global", mode="replace", content=content, base=base, confirm=True)
+                if kw.get("consolidate"):
+                    commit["consolidate"] = True
+                with _preview_lock:
+                    now = time.monotonic()
+                    _prune_previews(now)
+                    if len(_previews) >= _PREVIEW_LIMIT:
+                        del _previews[next(iter(_previews))]
+                    _previews[draft_id] = (now + _PREVIEW_TTL, owner, commit)
                 return ToolResult(
-                    True, content=f"分区校验通过（dry_run，未落盘）。{counts}，预计 {projected}/{lim} 字。"
+                    True,
+                    content=(f"分区校验通过（dry_run，未落盘）。{counts}，预计 {projected}/{lim} 字。{impact}"
+                             f'确认写入（含上述删除）时调用 memory_write(id="{draft_id}")，只传 id。'
+                             "ID 在当前会话内有效 10 分钟，仅可使用一次。"),
+                    data={"id": draft_id},
                 )
-            base = str(kw.get("base") or "").strip()
             consolidate = bool(kw.get("consolidate"))
             if scope == "global" and hasattr(mgr, "replace_global_memory"):
                 r = _retry(
@@ -947,7 +999,7 @@ _WRITE_SCHEMA = {
             "properties": {
                 "scope": {
                     "type": "string",
-                    "description": "daily/project/global",
+                    "description": "daily/project/global；只有按预览 id 确认时省略 scope",
                 },
                 "content": {
                     "type": "string",
@@ -1013,7 +1065,7 @@ _WRITE_SCHEMA = {
                 },
                 "dry_run": {
                     "type": "boolean",
-                    "description": "global replace 仅校验分区",
+                    "description": "global replace 预检、不落盘；通过后返回一次性 ID。确认写入时只传 id。",
                 },
                 "base": {
                     "type": "string",
@@ -1037,7 +1089,7 @@ _WRITE_SCHEMA = {
                 },
                 "id": {
                     "type": "string",
-                    "description": "全局 ID，项目 L行号，日志反馈 YYYY-MM-DD#序号",
+                    "description": "确认 dry_run 时只传返回的预览 id；其余操作用全局条目 ID、项目 L行号或日志 YYYY-MM-DD#序号。",
                 },
                 "ids": {
                     "type": "array",
@@ -1058,7 +1110,6 @@ _WRITE_SCHEMA = {
                     "description": "global 批量 update/delete/move/pin；各带 id 及 content/无/section/pinned",
                 },
             },
-            "required": ["scope"],
         },
     },
 }

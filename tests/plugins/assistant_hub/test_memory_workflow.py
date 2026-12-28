@@ -83,6 +83,45 @@ def test_freeform_dry_run_and_replacement(memory):
     assert not mgr.read_daily(aid, ctx["workdir"])
 
 
+def test_dry_run_id_confirms_only_the_previewed_replacement(memory):
+    mgr, aid, ctx = memory
+    mgr.append_memory_entry(aid, "工具与环境", "原始条目")
+    write = memory_tools._write_impl
+    preview = write(ctx, scope="global", dry_run=True, content="## 工具与环境\n- 新条目")
+    assert preview.success, preview.error
+    draft_id = preview.data["id"]
+    assert draft_id in preview.content and "删除 1 条" in preview.content
+    assert "原始条目" in mgr.read_global_memory(aid)
+    assert not mgr.memory_snapshots(aid, "global")
+    assert not write(dict(ctx, session_id="s2"), id=draft_id).success
+    assert not write(ctx, id=draft_id, content="偷换正文").success
+    result = write(ctx, id=draft_id)
+    assert result.success, result.error
+    assert "新条目" in mgr.read_global_memory(aid)
+    assert "原始条目" not in mgr.read_global_memory(aid)
+    assert not write(ctx, id=draft_id).success
+
+
+def test_dry_run_id_rejects_stale_base_and_expiry(memory, monkeypatch):
+    mgr, aid, ctx = memory
+    write = memory_tools._write_impl
+    args = dict(scope="global", dry_run=True, content="## 工具与环境\n- 预览条目")
+    mgr.append_memory_entry(aid, "工具与环境", "原始条目")
+    old_base = base(ctx, "global")
+    draft_id = write(ctx, **args, base=old_base).data["id"]
+    mgr.append_memory_entry(aid, "工具与环境", "并发写入")
+    assert not write(ctx, **args, base=old_base).success
+    stale = write(ctx, id=draft_id)
+    assert not stale.success and "版本冲突" in stale.error
+    expired_id = write(ctx, **args).data["id"]
+    now = memory_tools.time.monotonic()
+    monkeypatch.setattr(memory_tools.time, "monotonic", lambda: now + 601)
+    expired = write(ctx, id=expired_id)
+    assert not expired.success and "过期" in expired.error
+    assert "并发写入" in mgr.read_global_memory(aid)
+    assert "预览条目" not in mgr.read_global_memory(aid)
+
+
 def test_global_budget_and_invalid_writes_are_atomic(memory):
     mgr, aid, ctx = memory
     mgr.get(aid).global_memory_max_chars = 50
