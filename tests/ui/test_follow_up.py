@@ -396,3 +396,150 @@ def test_background_session_finishes_while_user_in_another_session_prefetches_ca
         assert len(model_calls) == calls_before_switch
     finally:
         controller._read_session_messages = orig_read
+
+
+def test_bus_turn_ended_triggers_background_prefetch_and_stream_started_cancels_stale(flow, suggestions, qtbot, monkeypatch):
+    """真实 UI 总线的 session:turn_ended 触发后台预生成落缓存；同会话新轮 stream_started 取消陈旧在途。"""
+
+    import json
+
+    from plugins.foundation.infra.ui_event_bus import UIEventBus
+    from tests.ui.test_unified_session_flow import _seed_session
+
+    mw = flow["mw"]
+    area, calls, release, _, reply = suggestions
+    controller = _follow_up_controller()
+
+    # 1) 用户在会话内开始新一轮：作废旧在途预测，迟到结果不许抢新建议位置。
+    release.clear()
+    reply()
+    qtbot.waitUntil(lambda: len(calls) == 1, timeout=5000)
+    assert controller._inflight, "回复后应有正在计算的推荐任务"
+    controller._on_backend_session_event(mw._current_session_id, "stream_started", mw._window_id, {})
+    assert list(controller._inflight) == [], "同会话新轮 stream_started 必须作废旧在途预测"
+    release.set()
+    mw._is_streaming = False
+    area.toggle_send_button(True)
+    area.clear()
+
+    # 2) 在非当前会话上发布真实 session:turn_ended 成功事件：后台必须触发一次预生成并写入该 sid 缓存。
+    bg_sid = "ui-bg-bus-event-prefetch"
+    bg_draft = "分页接口的游标越界已经修好，补上了回归测试，准备合并到主分支。"
+    bg_messages = [
+        {"role": "user", "content": "修复游标分页越界"},
+        {"role": "assistant", "content": bg_draft},
+    ]
+    _seed_session(mw, bg_sid, "游标修复", bg_messages)
+    flow["seeded"].add(bg_sid)
+    orig_read = controller._read_session_messages
+    controller._read_session_messages = lambda s, w: list(bg_messages) if s == bg_sid else orig_read(s, w)
+
+    extra_model_calls = []
+
+    def fake_http(client, **kw):
+        extra_model_calls.append(kw)
+        return json.dumps({"suggestion": "合并这个分支并推送到远端"}, ensure_ascii=False)
+
+    monkeypatch.setattr("plugins.foundation.utils.http_client.chat_completion_text", fake_http)
+    try:
+        fg_sid = mw._current_session_id
+        UIEventBus.get_instance().publish(
+            "session:turn_ended",
+            session_id=bg_sid,
+            turn_id="t-bg-bus",
+            reason="completed",
+            ok=True,
+            window_id="",
+        )
+        qtbot.waitUntil(lambda: bool(controller._cache.get(bg_sid, (None, ""))[1]), timeout=4000)
+        assert len(extra_model_calls) == 1
+        # 前台停留在原会话，后台预生成绝不能把 input.suggest 画到前台输入框上
+        assert mw._current_session_id == fg_sid
+        assert area._suggestion_text == ""
+    finally:
+        controller._read_session_messages = orig_read
+
+
+def test_input_suggest_targets_owning_window_input_only(qtbot, monkeypatch):
+    """input.suggest 按 window_id 定位输入框：池绑定在另一个窗口时，也只操作目标窗口自己的输入框。"""
+    from PyQt5.QtWidgets import QTextEdit, QWidget
+    from unittest import mock
+
+    import plugins.qt_frontend.capabilities.ui_core as ui_core_mod
+    from plugins.qt_frontend.capabilities.ui_core import _input_suggest
+
+    class TextAreaWidget(QTextEdit):
+        def __init__(self):
+            super().__init__()
+            self._suggestion_close = None
+            self._suggestion_candidate = ""
+            self._suggestion_text = ""
+
+        def can_suggest(self, allow_draft=False):
+            return allow_draft or self.document().isEmpty()
+
+        def dismiss_suggestion(self):
+            pass
+
+        def set_suggestion_text(self, text):
+            self._suggestion_candidate = text
+            self._suggestion_text = text
+
+    class Win(QWidget):
+        def __init__(self, wid, sid):
+            super().__init__()
+            self._window_id = wid
+            self._current_session_id = sid
+            self._is_destroyed = False
+            self._attachments = []
+            self.backend = None
+            self.input_area = TextAreaWidget()
+
+        def closeEvent(self, event):
+            event.accept()
+
+    class DummyBound:
+        def __init__(self, _ctx, _cap, cleanup):
+            self._cleanup = cleanup
+
+        def _run(self):
+            if self._cleanup is not None:
+                fn, self._cleanup = self._cleanup, None
+                fn()
+
+        @property
+        def close(self):
+            return self._run
+
+    class Ctx:
+        registry = object()
+        plugin = "test-isolation"
+        surface = "ui"
+        scope = None
+        check_access = None
+
+    win_a, win_b = Win("win-A", "sess-A"), Win("win-B", "sess-B")
+    qtbot.addWidget(win_a)
+    qtbot.addWidget(win_b)
+    win_a.resize(300, 200)
+    win_b.resize(300, 200)
+    win_a.show()
+    win_b.show()
+    qtbot.wait(30)
+    area_a, area_b = win_a.input_area, win_b.input_area
+
+    monkeypatch.setattr(ui_core_mod, "_resolve_window_by_id", lambda wid: {"win-A": win_a, "win-B": win_b}.get(wid))
+    # BoundResource 在被测函数里是延迟 import，因此替换注入模块上的名字即可
+    import drifox_zero.capabilities.injection as inj_mod
+
+    monkeypatch.setattr(inj_mod, "BoundResource", DummyBound)
+    begin_on_a = _input_suggest(win_a, Ctx())
+
+    show_b = begin_on_a(window_id="win-B", session_id="sess-B")
+    assert show_b is not None
+    assert show_b("会话B推荐")
+    assert area_b._suggestion_text == "会话B推荐"
+    assert area_a._suggestion_text == "", "挂在 win-A 的能力池绝不把推荐写进 win-A 的输入框"
+
+    # window_id 对应的当前会话与 session_id 不符时拒绝显示
+    assert begin_on_a(window_id="win-B", session_id="sess-A") is None

@@ -112,3 +112,22 @@ def test_history_preserves_recent_user_goals_and_limits_payload():
 def test_unfinished_history_never_predicts_from_previous_turn(meta):
     rows = [{"role": "user", "content": "问题"}, {"role": "assistant", "content": "结果"}]
     assert not generator.conversation([*rows, rows[0], {**rows[1], **meta}])
+
+def test_draft_conversation_matches_final_conversation_key():
+    import importlib
+
+    pred = importlib.import_module("plugins.system-follow-up.ui.prediction")
+    base = [
+        {"role": "user", "content": "第一轮目标"},
+        {"role": "assistant", "content": "第一轮回复"},
+        {"role": "user", "content": "帮我修这个内存泄漏"},
+    ]
+    answer = "定位到了：是缓存池持有了引用，清掉 after 回调即可。"
+    final_messages = base + [{"role": "assistant", "content": answer}]
+    partial_messages = base + [{"role": "assistant", "content": answer, "_partial": True}]
+    prefix_only = list(base)
+
+    t_final = pred.conversation(final_messages)
+    assert t_final == pred.draft_conversation(final_messages, answer)
+    assert t_final == pred.draft_conversation(partial_messages, answer)
+    assert t_final == pred.draft_conversation(prefix_only, answer)

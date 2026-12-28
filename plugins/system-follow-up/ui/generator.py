@@ -317,8 +317,10 @@ class Controller(QObject):
             self._run_sids.pop(sid, None)
             self._drafts.pop(sid, None)
             self._cache.pop(sid, None)
+            self._prefetch_hits.pop(sid, None)
             self._remember(sid, None, "")
-            for key in [k for k, i in self._inflight.items() if k.session_id == sid and i.get("provisional")]:
+            # 失败/取消轮次的所有在途预测一并取消以免浪费 token 或在失败后弹出推荐。
+            for key in [k for k in self._inflight if k.session_id == sid]:
                 self._inflight[key]["cancelled"].set()
                 self._inflight.pop(key, None)
             return
@@ -406,6 +408,7 @@ class Controller(QObject):
             sid,
             turns=turns,
             allow_draft_cache=bool(catch_up or (self._cache.get(sid) and self._cache[sid][1])),
+            catch_up=catch_up,
         )
 
     # ── 历史与轮次构造 ──
@@ -502,6 +505,7 @@ class Controller(QObject):
         turns: list = None,
         draft: Optional[str] = None,
         allow_draft_cache: bool = False,
+        catch_up: bool = False,
     ):
         if self._closed or not sid:
             return
@@ -526,6 +530,9 @@ class Controller(QObject):
             self._prefetch_hits.pop(sid, None)
             self._remember(sid, key, cached_pf[1])
         prev_key, has_prev, prev_text = self._peek_cache(sid)
+        # 取消/失败的轮次明确记为 (None, "")：仅对打开时的补齐(catch_up)保持沉默（实时新回复完成仍会正常预生成）。
+        if catch_up and has_prev and prev_key is None:
+            return
         if has_prev and prev_key == key and prev_key is not None:
             if prev_text and self._is_session_visible(window_id, sid) and (
                 allow_draft_cache or not self._draft_guard_blocks_input(window_id, sid)
@@ -691,10 +698,12 @@ class Controller(QObject):
         slot = (wid, sid)
         area = getattr(win, "input_area", None)
         if area is not None and getattr(area, "_suggestion_close", None) is not None:
-            # 若同一个 key 已经显示在 area 上（例如草稿删光后由 input_area 自身 show 恢复），不重新占租约也不要误拒。
-            if area._suggestion_candidate != text or (slot not in self._leases and area._suggestion_text):
-                if area._suggestion_candidate == text:
-                    return
+            # 同一段缓存已在该输入框展示（含删光草稿后由 input_area 自己恢复）时复用现有租约、不闪烁；
+            # 其余情况先关闭旧租约再挂新的，on_close(dismissed=False) 不会误记为“用户拒绝”。
+            if area._suggestion_candidate == text and area._suggestion_text == text:
+                if slot in self._leases:
+                    self._leases[slot] = {**self._leases[slot], "key": key}
+                return
             self._safe_dismiss_area(win)
 
         # 清除本控制器在该窗口残留的其他会话旧引用。
@@ -755,15 +764,19 @@ class Controller(QObject):
             return
 
         if name == "stream_started":
-            # 只清除没有结果、只针对旧轮次的在途临时任务；已经在算终态预测的任务保留不取消？
-            # stream_started 只会开启一个新用户/agent 的 utterance：旧缓存作废，在途若属于旧 key 会自然在 latest 判断中失效而不抢屏。
-            # 注意：这里不 set targeting cancel 给终态请求，以支持父任务/外部触发正在算的同时大厅其它会话开跑也不停。
+            # 用户在会话里发了新内容或引擎拉起新轮：上一段回复的推荐已过时。
+            # 这与“切去别的会话”不同：切会话没有 stream_started，预测会保留并在后台落缓存；
+            # 同一 sid 开启新轮则必须作废旧预测，避免迟到的旧建议在数秒后抢占新轮输入框。
             self._run_sids[sid] = wid
             self._drafts[sid] = ""
+            self._prefetch_hits.pop(sid, None)
+            self._latest_keys.pop(sid, None)
             self._cache.pop(sid, None)
             self._cancel_prefetch_timer(sid)
+            for key in [k for k in self._inflight if k.session_id == sid]:
+                self._inflight[key]["cancelled"].set()
+                self._inflight.pop(key, None)
             return
-
         if name == "messages_updated":
             if sid in self._run_sids:
                 self._schedule_prefetch(wid, sid, delay_ms=_QUIET_PREFETCH_MS)
@@ -771,6 +784,7 @@ class Controller(QObject):
 
         if name == "error_occurred":
             self._cancel_prefetch_timer(sid)
+            self._prefetch_hits.pop(sid, None)
             self._run_sids.pop(sid, None)
             self._drafts.pop(sid, None)
             for key in [k for k in self._inflight if k.session_id == sid]:
@@ -837,12 +851,6 @@ class Controller(QObject):
         pool = self._pool(wid)
         if pool is None or "model.complete" not in pool:
             return
-        try:
-            config = pool["plugin.config.read"] if "plugin.config.read" in pool else None
-            if callable(config) and not config("follow_up_prefetch", True):
-                return
-        except Exception:
-            pass
 
         draft = self._drafts.get(sid, "")
         messages = self._read_session_messages(sid, wid)
