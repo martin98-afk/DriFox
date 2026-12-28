@@ -47,7 +47,7 @@ class _ProjectChip(QPushButton):
     （BranchChip）本就由托盘与标题栏共用，所以托盘、标题栏两处的项目/分支
     观感一致。
 
-    点击 = 展开/收起项目选择面板。
+    点击 = 向下弹出项目菜单（与新建会话页项目入口同一浮层）。
     """
 
     _MAX_TEXT_W = 220
@@ -454,7 +454,7 @@ class TitleBarModule(UIModule):
 
         # host 弱耦合回调/属性（主程序路径解析为真实方法，测试 stub 缺失则兜底）
         _current_project = getattr(host, "_current_project", "")
-        on_project_toggle = getattr(host, "_toggle_project_selector_panel", None)
+        on_project_toggle = getattr(host, "_toggle_project_menu", None)
         refresh_branch_widget_style = getattr(host, "_refresh_branch_widget_style", lambda: None)
         refresh_project_branch_style = getattr(host, "_refresh_project_branch_style", lambda: None)
         is_duplicate_window = getattr(host, "_is_duplicate_window", False)

@@ -354,3 +354,32 @@ def test_search_refreshes_text_and_patches_offscreen_rows(qtbot, monkeypatch):
     page.emit("state", {"rows": {"s159": "question"}})
     qtbot.waitUntil(lambda: js("list.items[158].state === 'question'"))
     assert js("host.querySelector('.key-active')._item.id") == "s1"
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
+def test_search_button_toggles_embedded_search(qtbot, monkeypatch):
+    """侧栏搜索按钮：一次点击打开，再点关闭；/ 打开后按钮同样按当前态收起。"""
+    web = import_module("plugins.history-manager.ui.history_web_page")
+    records = [{"session_id": "s0", "title": "会话 0", "preview": "摘要"}]
+    monkeypatch.setattr(web, "_api", {"session.history": {"list": lambda *args: records}}.get)
+    monkeypatch.setattr(web.HistoryPage, "_snapshot", staticmethod(dict))
+    monkeypatch.setattr(web.HistoryPage, "_load_preferences", staticmethod(lambda: {"layout": "merged"}))
+    page = web.HistoryPage(context={"embedded": True})
+    qtbot.addWidget(page)
+    page.resize(300, 440)
+    page.show()
+    js = _reader(page, qtbot)
+    qtbot.waitUntil(lambda: page._ready and js("!!host.querySelector('.history')"), timeout=10000)
+    assert js("[searchTop === null, head.style.display]") == [True, "none"]
+
+    page.open_search()
+    qtbot.waitUntil(lambda: js("searchTop !== null && head.style.display === ''"))
+
+    page.open_search()
+    qtbot.waitUntil(lambda: js("searchTop === null && head.style.display === 'none'"))
+
+    # `/` 直接打开搜索后，再触发侧栏按钮（open-search）应按当前态收起。
+    js("document.dispatchEvent(new KeyboardEvent('keydown', {key:'/'}))")
+    qtbot.waitUntil(lambda: js("searchTop !== null && head.style.display === ''"))
+    page.open_search()
+    qtbot.waitUntil(lambda: js("searchTop === null && head.style.display === 'none'"))

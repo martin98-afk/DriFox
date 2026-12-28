@@ -589,7 +589,7 @@ class HistoryPage(WebUIPage):
             pass
 
     def open_search(self) -> None:
-        """侧栏更多菜单唤起搜索，键盘输入直接交给历史页。"""
+        """侧栏搜索按钮：切换搜索栏显隐（点击打开、再点收起），键盘输入交给历史页。"""
         if self.isVisible() and self.view is not None:
             self.view.setFocus()
             self.emit("open-search", True)

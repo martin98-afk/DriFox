@@ -4936,3 +4936,18 @@ export QT_QPA_PLATFORM=offscreen DRIFOX_UI_VISIBLE=0 DRIFOX_DATA_DIR="$(mktemp -
 .venv/bin/python -u benchmarks/bench_scene_fluency.py --scenes startup_input,first_paint,switch,navigation,scroll,stream,layout,history --session-rounds 40 --stream-chars 48000 --rounds 2
 .venv/bin/python benchmarks/bench_typing.py --chars 260 --with-mention
 ```
+
+## 2026-12-29 会话切换与启动首页
+
+- 启动绑定默认助手可能同步创建首页。清理旧会话前重新确认当前布局和消息，保留独占布局的原生首页。确需销毁的欢迎卡在清理时先移出缓存，防止同一事件中重新挂载即将被 Qt 删除的卡片。
+- 新建会话时可复用已摘下、页签仍有效的原生首页。插件正文继续按会话重建。空白页再次点击新建会取消未完成的历史读取，保留当前草稿。
+- 标题、输入区与首页留白按依赖顺序同步布局，视口尺寸变化时同步更新遮罩，避免拉伸旧图。首屏补建不再额外等待 200 ms。短会话需满足无占位、所有卡片已落地、首尾边界正确且连续两次采样稳定，才可提前揭示。
+
+Windows 上以 Qt offscreen、1430 × 820 窗口和隔离存储交替运行旧版与修改版各两次，旧版采用 `7710922ef` 的会话相关实现。使用 1、2、3、35 轮合成会话，排除主动中断的两次切换。历史耗时从调用 `_bind_session` 到遮罩及淡出结束，新建耗时从调用 `enter_new_chat` 到首页就绪。比较调用返回时与就绪 250 ms 后的视口、输入区和工具栏几何。结果包含 Qt 事件调度，未测原生桌面合成帧率。
+
+| 场景 | 每版样本 | 优化前中位耗时 | 优化后中位耗时 | 前后几何不一致次数 |
+| --- | ---: | ---: | ---: | ---: |
+| 历史切换 | 14 | 521.3 ms | 362.7 ms | 6 → 0 |
+| 新建会话 | 8 | 11.5 ms | 7.0 ms | 8 → 0 |
+
+回归覆盖见 `tests/ui/test_session_transition_frames.py`、`tests/ui/test_kept_session_scroll_restore.py` 与 `tests/widgets/test_chat_transition_paint.py`。

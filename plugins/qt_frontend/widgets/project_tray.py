@@ -106,11 +106,15 @@ class TrayMenu(QWidget):
     WA_NoMouseReplay）由 show 期间的 app 级事件过滤器实现，Esc 关闭在 keyPressEvent。
     """
 
-    def __init__(self, tray, *, noun="项目", width=284):
+    def __init__(self, tray, *, noun="项目", width=284, anchor=None, parent=None):
         self._menu_width = width
+        # 锚点默认沿用托盘入口 handle；标题栏项目胶囊复用同一菜单时显式传入胶囊。
+        self._anchor_widget = anchor
         # NoDropShadowWindowHint：禁掉 Windows 对无边框顶层窗的系统直角投影
         # （会在透明边距外露出套层直角框），圆角表面由子面板独立绘制。
-        super().__init__(tray, Qt.Tool | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
+        super().__init__(
+            parent if parent is not None else tray, Qt.Tool | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint
+        )
         self.setObjectName("projectMenuPopup")
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_DeleteOnClose)
@@ -188,8 +192,9 @@ class TrayMenu(QWidget):
         self._position()
 
     def _position(self):
+        anchor = self._anchor_widget if self._anchor_widget is not None else self.tray.handle
         position_tray_menu(
-            self, self.tray.handle, self.projects, self._row_height, self._menu_width, getattr(self.tray, "_host", None)
+            self, anchor, self.projects, self._row_height, self._menu_width, getattr(self.tray, "_host", None)
         )
 
     def _choose(self, item):
@@ -277,14 +282,20 @@ class _ProjectChevron(QWidget):
 
 
 class _ProjectMenu(TrayMenu):
+    def _set_chevron(self, opened):
+        # 标题栏项目胶囊没有展开箭头，只有欢迎页托盘入口才带动画箭头。
+        chevron = getattr(self.tray, "_chevron", None)
+        if chevron is not None and not sip.isdeleted(chevron):
+            chevron.set_open(opened)
+
     def showEvent(self, event):
         super().showEvent(event)
-        self.tray._chevron.set_open(True)
+        self._set_chevron(True)
 
     def hideEvent(self, event):
         super().hideEvent(event)
-        if not sip.isdeleted(self.tray) and not sip.isdeleted(self.tray._chevron):
-            self.tray._chevron.set_open(False)
+        if not sip.isdeleted(self.tray):
+            self._set_chevron(False)
 
     def _populate(self, panel, layout):
         tray = self.tray
@@ -620,6 +631,10 @@ class ProjectTray(QFrame):
 
     def _open_menu(self):
         _ProjectMenu(self).open_above()
+
+    def _open_menu_at(self, anchor):
+        """在指定锚点弹出同一项目菜单（标题栏项目胶囊复用数据、样式与动作）。"""
+        _ProjectMenu(self, anchor=anchor, parent=anchor).open_above()
 
     def hideEvent(self, event):
         super().hideEvent(event)

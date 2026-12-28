@@ -721,8 +721,8 @@ def _drive_sidebar(root, tm, chat, report):
     target = directory / "widgets/tab_panel.py"
     source = target.read_text(encoding="utf-8")
     panel = tm._tab_panel
-    row, title, button = panel._new_chat_row, panel._new_chat_label, panel._new_more_btn
-    slot = type(panel)._show_new_chat_menu
+    row, title, button = panel._new_chat_row, panel._new_chat_label, panel._history_search_btn
+    slot = type(panel)._open_history_search
     old_code = slot.__code__
     tooltip = get_hover_filter(row)
     states = report["sidebar"] = []
@@ -733,7 +733,7 @@ def _drive_sidebar(root, tm, chat, report):
         assert title is panel._new_chat_label and button is panel._new_more_btn
         assert title.isVisible() and button.isVisible() and button.isEnabled()
         assert tooltip is not None and tooltip is get_hover_filter(row)
-        assert slot is type(panel)._show_new_chat_menu
+        assert slot is type(panel)._open_history_search
         assert chat.input_area.toPlainText() == "drifox-zero 草稿。"
         assert tm.grab().save(str(root / f"stage-sidebar-{name}.png"))
         states.append(
@@ -758,7 +758,7 @@ def _drive_sidebar(root, tm, chat, report):
 
     capture("original")
     assert title._full_text == row.toolTip() == "新建对话"
-    signature = "    def _show_new_chat_menu(self):\n"
+    signature = "    def _open_history_search(self):\n"
     updated = (
         source.replace('_ElidedLabel("新建对话", self._new_chat_row)', '_ElidedLabel("发起新聊天", self._new_chat_row)')
         .replace(
@@ -791,7 +791,7 @@ def _drive_sidebar(root, tm, chat, report):
     broken = (
         updated.replace("发起新聊天", "应当撤销")
         .replace("#6a45de", "#ee0044")
-        .replace("self._new_more_btn.setFixedSize(24, 24)", 'self._new_more_btn.setFixedSize("无效尺寸", 24)')
+        .replace("self._history_search_btn.setFixedSize(26, 26)", 'self._history_search_btn.setFixedSize("无效尺寸", 26)')
         .replace("or 0) + 1", "or 0) + 5")
     )
     assert broken.count("无效尺寸") == 1

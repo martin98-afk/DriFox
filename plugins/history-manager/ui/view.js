@@ -148,7 +148,11 @@ function closeSearch() {
     if (top !== null) host.scrollTop = top;
 }
 
-drifox.on('open-search', openSearch);
+// 侧栏搜索按钮切换：未打开则打开，已打开则收起（/、Esc 等路径改过状态后仍以当前态为准）。
+drifox.on('open-search', () => {
+    if (searchTop === null) openSearch();
+    else closeSearch();
+});
 search.input.addEventListener('keydown', e => {
     if (e.isComposing || e.keyCode === 229) {
         if (e.key === 'Escape') e.stopImmediatePropagation();

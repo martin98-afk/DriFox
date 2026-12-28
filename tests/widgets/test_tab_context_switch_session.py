@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
-"""TabPanel 标签页右键菜单「切换会话」回归守卫
+"""TabPanel 侧栏右键菜单与「切换会话」处理回归守卫
 
 覆盖两段契约：
-1. ``TabPanel.contextMenuEvent`` —— 菜单项存在、索引回退、信号发射、插件项保留；
+1. 侧栏原生右键菜单已移除：``TabPanel.contextMenuEvent`` 不再调用
+   ``show_member_menu``；``show_member_menu``（团队抽屉成员复用）保留菜单项
+   与信号发射；
 2. ``TabManagerWindow._on_tab_switch_session_requested`` —— 跳转标签页 +
    **非 toggle** 地展开历史会话卡 + 按新活跃窗口重刷。
 
@@ -14,6 +16,7 @@
 from unittest.mock import MagicMock, patch
 
 import pytest
+from PyQt5.QtCore import QPoint
 from PyQt5.QtWidgets import QMenu
 
 from plugins.qt_frontend.widgets.tab_panel import TabPanel
@@ -66,8 +69,8 @@ class _FakeMenu:
         return None
 
 
-def _trigger_context_menu(panel, pick: str):
-    """模拟在标签页 0 上右键并选中 pick 项，返回发出的信号记录"""
+def _trigger_member_menu(panel, pick: str, index: int = 0):
+    """直接调用 ``show_member_menu``（团队抽屉成员复用）并选中 pick 项"""
     emitted: list = []
     panel.tabSwitchSessionRequested.connect(lambda i: emitted.append(("switch", i)))
     panel.newTabRequested.connect(lambda: emitted.append(("new", None)))
@@ -75,25 +78,36 @@ def _trigger_context_menu(panel, pick: str):
     panel.tabBranchRequested.connect(lambda i: emitted.append(("branch", i)))
 
     fake = _FakeMenu(pick)
-
-    class _Ev:
-        def globalPos(self):
-            from PyQt5.QtCore import QPoint
-
-            return QPoint(5, 5)
-
-    with patch("plugins.qt_frontend.widgets.tab_panel.QMenu", return_value=fake), patch.object(
-        panel, "_active_list_container", return_value=panel._list_layout.parentWidget() or panel
-    ), patch.object(panel, "childAt", return_value=None):
-        panel.contextMenuEvent(_Ev())
+    with patch("plugins.qt_frontend.widgets.tab_panel.QMenu", return_value=fake):
+        panel.show_member_menu(index, QPoint(5, 5))
     return emitted, fake
 
 
-def test_switch_session_item_present_when_tab_clicked(panel):
-    """点击到标签页时菜单含「切换会话」且置顶（首个可选项）"""
+def test_native_sidebar_context_menu_removed(panel):
+    """侧栏空白/会话区域右键不再弹原生菜单（不回退 show_member_menu）"""
     panel.add_tab("会话A")
     panel.add_tab("会话B")
-    _, fake = _trigger_context_menu(panel, "切换会话")
+
+    class _Ev:
+        def globalPos(self):
+            return QPoint(5, 5)
+
+        def accept(self):
+            pass
+
+    with patch.object(panel, "show_member_menu") as member_menu, patch(
+        "plugins.qt_frontend.widgets.tab_panel.QMenu"
+    ) as menu_cls:
+        panel.contextMenuEvent(_Ev())
+    member_menu.assert_not_called()
+    menu_cls.assert_not_called()
+
+
+def test_switch_session_item_present_when_tab_clicked(panel):
+    """成员菜单含「切换会话」且置顶（首个可选项），保留新建标签页入口"""
+    panel.add_tab("会话A")
+    panel.add_tab("会话B")
+    _, fake = _trigger_member_menu(panel, "切换会话")
     labels = [a.text() for a in fake.actions]
     assert "切换会话" in labels
     assert labels[0] == "切换会话", "「切换会话」应为主操作置顶"
@@ -101,18 +115,16 @@ def test_switch_session_item_present_when_tab_clicked(panel):
 
 
 def test_switch_session_emits_clicked_index(panel):
-    """选中「切换会话」→ 发 tabSwitchSessionRequested(被右键的索引)"""
+    """选中「切换会话」→ 发 tabSwitchSessionRequested(成员对应索引)"""
     panel.add_tab("会话A")
     panel.add_tab("会话B")
-    panel.set_active_index(1)
-    # childAt 返回 None → 索引回退到 _active_index
-    emitted, _ = _trigger_context_menu(panel, "切换会话")
+    emitted, _ = _trigger_member_menu(panel, "切换会话", index=1)
     assert emitted == [("switch", 1)], emitted
 
 
 def test_no_switch_session_item_on_blank_area(panel):
-    """空白区右键（无标签页）：不出现「切换会话」"""
-    _, fake = _trigger_context_menu(panel, "切换会话")
+    """无目标成员（index=-1）：不出现「切换会话」"""
+    _, fake = _trigger_member_menu(panel, "切换会话", index=-1)
     labels = [a.text() for a in fake.actions]
     assert "切换会话" not in labels
 
@@ -120,8 +132,8 @@ def test_no_switch_session_item_on_blank_area(panel):
 def test_other_items_still_work(panel):
     """原有三项行为不被新项破坏"""
     panel.add_tab("会话A")
-    emitted, _ = _trigger_context_menu(panel, "关闭标签页")
-    assert emitted == [("close", -1)] or emitted == [("close", 0)], emitted
+    emitted, _ = _trigger_member_menu(panel, "关闭标签页")
+    assert emitted == [("close", 0)], emitted
 
 
 # ── TabManagerWindow 处理器契约（不实例化真窗口，直接驱动方法） ──

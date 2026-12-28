@@ -13982,7 +13982,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self.input_area.setFocus()
 
     def _select_welcome_temporary(self) -> None:
-        # 唯一新建页草稿：点「临时会话」把当前草稿切到临时态（不再新开标签页）
+        # 唯一新建页草稿：点「临时会话」把当前草稿切到临时态（不再新开标签页）。
+        # 正式会话内从标题栏项目菜单点「临时会话」= 新建临时对话页，不能把当前会话转临时态
+        # （那会把它指向 tmp 工作目录并让项目/分支胶囊消失）。
+        if not self._is_temp_scope and not getattr(self, "_welcome_layout_active", False):
+            tm = TabManagerWindow.get_instance()
+            if tm is not None:
+                tm.enter_new_chat(temp_scope=True)
+                return
         if not self._is_temp_scope:
             self.set_temp_scope(True)
         self.input_area.setFocus()
@@ -28286,16 +28293,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             fallback=title_source[:_TITLE_FALLBACK_MAX_CHARS],
         )
 
-    def _toggle_project_selector_panel(self):
-        """项目卡可见时再点 = 收起并关整卡；不可见时打开并展开项目选择。"""
-        svc = self._history_service()
-        page = svc.page if svc is not None else None
-        if page is not None and page.isVisible():
-            if svc is not None and hasattr(svc, "collapse_project_selector"):
-                svc.collapse_project_selector()
-            self._close_history_panel()
+    def _toggle_project_menu(self):
+        """标题栏项目胶囊：向下弹出项目菜单（与新建会话页同一浮层，不弹历史面板）。"""
+        tray = self.__dict__.get("_project_tray")
+        chip = self.__dict__.get("_project_avatar")
+        if tray is None or chip is None:
             return
-        self._open_project_selector_panel()
+        tray.refresh(self._current_project, self._is_temp_scope)
+        tray._open_menu_at(chip)
 
     def _refresh_branch_widget_style(self, *, notify_entries=True):
         """刷新分支标签的样式（兼容 _BranchChip 与传统 PushButton）。
@@ -28445,18 +28450,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             workdir = self.backend.tool_executor.get_workdir()
         return str(workdir) if workdir else None
 
-    def _toggle_project_selector_panel(self):
-        svc = self._history_service()
-        page = svc.page if svc is not None else None
-        # 历史列表和项目管理共用一张卡，只有已经展开项目管理时才关闭。
-        if page is not None and page.isVisible() and getattr(page, "_project_panel_open", False):
-            svc.collapse_project_selector()
-            self._close_history_panel()
-        else:
-            self._open_project_selector_panel()
-
     def _open_project_selector_panel(self):
-        """打开历史会话插件卡并展开项目选择面板（标题栏项目 icon / 命令入口）
+        """打开历史会话插件卡并展开项目选择面板（命令入口）
 
         项目选择卡片已迁入 history-manager 插件：宿主只负责「确保卡片可见」，
         面板数据装配与展开由插件服务 ``open_project_selector`` 完成。
