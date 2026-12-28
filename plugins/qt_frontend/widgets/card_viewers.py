@@ -5198,6 +5198,7 @@ class CodeWebViewer(ServoView):
                 /* ===== Mermaid 图表容器 ===== */
                 .mermaid-block {{
                     position: relative;
+                    box-sizing: border-box;
                     width: 100%;
                     margin: 12px 0;
                     padding: 12px 10px;
@@ -13525,6 +13526,16 @@ class CodeWebViewer(ServoView):
         while parent:
             if hasattr(parent, "_theme") and isinstance(parent._theme, dict) and "bg" in parent._theme:
                 bg = parent._theme["bg"]
+                # 开放式回复没有自身底色，导出取实际绘制的聊天区实底。
+                if bg == "transparent":
+                    surface = parent.parent()
+                    while surface:
+                        if surface.autoFillBackground():
+                            color = surface.palette().color(surface.backgroundRole())
+                            if color.alpha() == 255:
+                                return color
+                        surface = surface.parent()
+                    return QColor(Colors.CONTENT_BG)
                 # 1. 先试标准颜色字符串（#hex、named color 等）
                 color = QColor(bg)
                 if color.isValid():

@@ -82,6 +82,7 @@ class CardContainer(QWidget):
         self._window_id: Optional[str] = None  # 多窗口隔离
         self._expand_timer: Optional[QTimer] = None  # 防抖展开定时器
         self._expand_animation: Optional[QPropertyAnimation] = None  # 展开/折叠动画
+        self._host_animates = False
         self._expand_retry_count = 0  # 实例变量：防止 _do_expand 无限重试（每个容器独立计数）
         # 最近一次展开算出的目标轴向尺寸（已含首次最小占比）。
         # 停靠模式下 splitter 按 sizeHint 分配空间（可能远小于目标），
@@ -235,9 +236,10 @@ class CardContainer(QWidget):
 
     # ── 停靠模式（QSplitter 协作协议） ──
 
-    def enable_dock_mode(self, splitter):
+    def enable_dock_mode(self, splitter, *, host_animates: bool = False):
         """启用停靠模式：容器位于 QSplitter 中，占比可拖拽调整
 
+        host_animates 为 True 时，宿主负责过渡，容器立即完成自身显隐与尺寸交接。
         协作协议（与 _do_expand / 折叠路径配合）：
         1. 展开动画结束 → 释放轴向 max、锁定停靠最小尺寸，宽/高交给 splitter；
         2. 用户拖拽 → splitterMoved 实时把当前尺寸记忆到可见卡片（per-card）；
@@ -246,6 +248,7 @@ class CardContainer(QWidget):
         4. 重新展开 → show() 后动画展开，完成时按当前可见卡片的记忆恢复占比。
         """
         self._dock_splitter = splitter
+        self._host_animates = host_animates
         self._fit_timer = QTimer(self)
         self._fit_timer.setSingleShot(True)
         self._fit_timer.timeout.connect(self._ensure_splitter_fits)
@@ -829,7 +832,8 @@ class CardContainer(QWidget):
         则跳过动画、直接 snap 到目标高度，避免容器高度在拖拽过程中滞后于卡片内容。
         """
         has_visible = any(not w.isHidden() for w in self._cards.values())
-        skip_anim = self._should_skip_animation()
+        # 左侧栏已由宿主同步驱动两个 splitter。再做容器动画会让关闭先空等一轮。
+        skip_anim = self._host_animates or self._should_skip_animation()
         # 可见卡片是否要求高度严格跟随内容（dock 模式下按 sizeHint 收缩）
         follow_content = self._visible_cards_follow_content()
 

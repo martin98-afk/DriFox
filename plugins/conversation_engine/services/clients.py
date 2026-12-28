@@ -277,6 +277,8 @@ def _worker_state(backend, session_id="", *, details="round"):
     worker = get_worker() if callable(get_worker) else None
     if worker is None:
         return None
+    if details == "retry":
+        return worker.__dict__.get("_retry_snapshot")
     if details == "approval":
         return getattr(worker, "_approval_context", None)
     if details == "cache":

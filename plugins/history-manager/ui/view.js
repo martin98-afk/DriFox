@@ -31,6 +31,8 @@ let archivingTimer = 0;
 // 每个分区和项目都有自己的进度。相反方向从已显示的进度开始，所有行共享一拍。
 const folds = new Map();
 let foldFrame = 0;
+// 「已归档 / 全部聊天」切换后下一轮 draw 对整个列表做一次高度裁切展开。
+let pendingTabExpand = false;
 let movingRows = [];
 let query = '';
 let contentHits = new Map();
@@ -549,10 +551,17 @@ function apply(data) {
     // 同 rev（重复刷新/回显）与更旧 rev（rpc 直接返回与 bridge 事件乱序时迟到）
     // 都整轮跳过——旧快照会把列表顺序/选中态冲回去（新建会话时偶发跳回旧序）。
     if (data && data.rev != null && state.rev != null && data.rev <= state.rev && state.rows) return;
+    const tabChanged = state.rev != null && data.tab != null && state.tab !== data.tab;
     if (state.tab !== data.tab || state.windowId !== data.windowId || state.filter !== data.filter) {
         resetListContext(data.embedded);
     }
     Object.assign(state, data);
+    if (tabChanged) {
+        // 换源时旧分组折叠动画不再适用于新列表，下一轮 draw 统一做整表展开。
+        folds.clear();
+        cancelTabCurtain();
+        pendingTabExpand = true;
+    }
     host.classList.toggle('motion', !!state.motion);
     searchInfo.classList.toggle('motion', !!state.motion);
     if (!state.motion && slidingRow) stopCaptionSlide(slidingRow);
@@ -1092,6 +1101,10 @@ function draw(more = null, resetTop = false) {
     // 更新搜索栏后再归顶，让滚动定位和虚拟列表共用这次布局。
     if (resetTop) host.scrollTop = 0;
     list.update(shown, height);
+    if (pendingTabExpand) {
+        pendingTabExpand = false;
+        startTabExpand(shown, height);
+    }
     if (more) animateMore(more, shown, prevByKey);
     if (previewRow && !previewRow.isConnected) clearSessionPreview();
     if (folds.size || movingRows.length) syncFoldRows();
@@ -1626,6 +1639,58 @@ function pageMotion(item) {
     return motion?.keys.has(rowKey(item)) ? motion : null;
 }
 
+// 切换「已归档 / 全部聊天」整份列表换源：只裁切可见窗口内的行数，让展开动画的
+// 时长全部落在看得见的顶部，避免被列表总行数摊薄成一瞬。不做透明度淡入。
+// 虚拟列表行按固定 index 定位，不能改行高，改为对列表视口整体做向下揭示。
+let tabCurtainFrame = 0;
+let tabCurtainView = null;
+
+function cancelTabCurtain() {
+    if (tabCurtainFrame) cancelAnimationFrame(tabCurtainFrame);
+    tabCurtainFrame = 0;
+    if (tabCurtainView) {
+        tabCurtainView.style.height = '';
+        tabCurtainView.style.overflow = '';
+        tabCurtainView = null;
+    }
+}
+
+function startTabExpand(shown, height) {
+    if (!state.motion || document.hidden || !shown.length) return;
+    if (list.isVirtual()) {
+        cancelTabCurtain();
+        const viewport = host.querySelector('.viewport');
+        if (!viewport || !viewport.firstElementChild) return;
+        const target = Math.max(1, Math.min(host.clientHeight, shown.length * height));
+        const duration = 180;
+        const started = performance.now();
+        tabCurtainView = viewport;
+        viewport.style.overflow = 'hidden';
+        viewport.style.height = '0px';
+        beginRunStateAnimate();
+        const step = now => {
+            const t = Math.max(0, Math.min(1, (now - started) / duration));
+            if (t >= 1 || !state.motion || document.hidden || !viewport.isConnected) {
+                if (tabCurtainView === viewport) cancelTabCurtain();
+                return;
+            }
+            viewport.style.height = Math.round(target * (1 - (1 - t) ** 2)) + 'px';
+            tabCurtainFrame = requestAnimationFrame(step);
+        };
+        tabCurtainFrame = requestAnimationFrame(step);
+        return;
+    }
+    const count = Math.max(1, Math.ceil(host.clientHeight / Math.max(1, height)) + 1);
+    const keys = new Set(shown.slice(0, count).map(rowKey));
+    folds.set('tab', {keys, from:0, to:1, value:0, start:performance.now(), duration:200});
+    if (!foldFrame) foldFrame = requestAnimationFrame(stepFolds);
+}
+
+function tabMotion(item) {
+    const motion = folds.get('tab');
+    return motion?.keys.has(rowKey(item)) ? motion : null;
+}
+
 // 按整组可见行数从上往下分配，只裁切边界行，不把每行都压扁。
 function clipFoldRows(level) {
     const remaining = new Map();
@@ -1649,6 +1714,7 @@ function paintFoldRows() {
     clipFoldRows('page');
     clipFoldRows('project');
     clipFoldRows('section');
+    clipFoldRows('tab');
     for (const {node, units} of movingRows) {
         node.style.setProperty('--fold-height', (rowHeightPx * units) + 'px');
     }
@@ -1667,9 +1733,10 @@ function syncFoldRows() {
         const section = folds.get('section:' + item.sectionId);
         const project = folds.get(item.foldProject);
         const page = pageMotion(item);
-        if (!section && !project && !page) continue;
+        const tab = tabMotion(item);
+        if (!section && !project && !page && !tab) continue;
         node.setAttribute('data-folding', '');
-        movingRows.push({node, section, project, page});
+        movingRows.push({node, section, project, page, tab});
     }
     paintFoldRows();
 }

@@ -5,11 +5,42 @@ from threading import Event, get_ident
 import pytest
 from PyQt5.QtCore import QPoint, Qt, QTimer
 from PyQt5.QtGui import QContextMenuEvent, QImage
-from PyQt5.QtWidgets import QApplication, QFileDialog, QMenu
+from PyQt5.QtWidgets import QApplication, QFileDialog, QMenu, QWidget
 
+from plugins.qt_frontend.utils.design_tokens import Colors, make_scroll_content_opaque, opaque_surface_color
 from plugins.qt_frontend.widgets import card_viewers, message_png_export
 
 pytestmark = pytest.mark.ui
+
+
+def test_mermaid_right_border_visible_in_card_and_png(qtbot, monkeypatch, tmp_path):
+    view = card_viewers.CodeWebViewer()
+    qtbot.addWidget(view)
+    view.resize(740, 330)
+    view.move(-2400, 0)
+    view.show()
+    js = view._run_js_sync
+    qtbot.waitUntil(lambda: view._is_js_ready, timeout=5000)
+    js("""
+        document.documentElement.classList.add('dfx-full-card');
+        document.getElementById('content-placeholder').innerHTML =
+            '<div class="mermaid-block" style="border-color:#ff00ff">' +
+            '<svg width="300" height="80"></svg></div>';
+    """)
+    right, y, viewport, scale = js("""(() => {
+        const rect = document.querySelector('.mermaid-block').getBoundingClientRect();
+        return [rect.right, (rect.top + rect.bottom) / 2, innerWidth, devicePixelRatio];
+    })()""")
+    assert right < viewport
+
+    results = []
+    monkeypatch.setattr(card_viewers, "_show_export_info_bar", lambda _, ok, title, msg: results.append((ok, msg)))
+    path = tmp_path / "mermaid.png"
+    view._export_as_image(str(path))
+    qtbot.waitUntil(lambda: bool(results), timeout=6000)
+    assert results == [(True, str(path))]
+    image = QImage(str(path))
+    assert image.pixelColor(round(right * scale) - 1, round(y * scale)).name() == "#ff00ff"
 
 
 @pytest.mark.parametrize(("bands", "zoom"), [(1, 1.25), (27, 1.25), (825, 1.25), (29, 1.33)])
@@ -17,11 +48,18 @@ def test_message_png_export(qtbot, monkeypatch, tmp_path, bands, zoom):
     # 用固定色带标出每段的头尾，真实 WebEngine 完成布局、滚动和绘制。
 
     monkeypatch.setattr(card_viewers.CodeWebViewer, "_load_skeleton", lambda self: None)
-    view = card_viewers.CodeWebViewer()
-    qtbot.addWidget(view)
+    chat = QWidget()
+    qtbot.addWidget(chat)
+    foreground, backdrop = Colors.CARD_BG.format(alpha=255), "#eef3ff"
+    make_scroll_content_opaque(chat, foreground, 150, backdrop)
+    card = QWidget(chat)
+    card._theme = {"bg": "transparent"}
+    view = card_viewers.CodeWebViewer(card)
     view.resize(400, 1000 if bands > 27 else 240)
     view.setZoomFactor(zoom)
-    view.move(-2400, 0)
+    chat.move(-2400, 0)
+    chat.show()
+    card.show()
     view.show()
     colors = [f"#{(0x2468AC + i * 0x10107) & 0xFFFFFF:06x}" for i in range(bands)]
     rows = "".join(f'<div style="height:40px;width:80px;background:{color}"></div>' for color in colors)
@@ -119,6 +157,7 @@ def test_message_png_export(qtbot, monkeypatch, tmp_path, bands, zoom):
     image = QImage(str(path))
     assert image.width() == round(view.width() * view.devicePixelRatioF())
     assert image.height() == round(height * scale)
+    assert image.pixelColor(round(100 * scale), 0) == opaque_surface_color(foreground, 150, backdrop)
     for (top, bottom), color in zip(row_rects, colors, strict=True):
         for y in (top + 1, bottom - 2):
             assert image.pixelColor(round(78 * scale), round(y * scale)).name() == color

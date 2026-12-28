@@ -139,6 +139,68 @@ def test_session_switch_during_left_card_exit_keeps_sidebar_width(ui_app, qtbot,
 
 
 @pytest.mark.ui
+def test_capability_card_reveals_stable_page_and_closes_without_second_animation(ui_app, qtbot, monkeypatch):
+    """能力管理按展开宽度排版，收起时左栏直接接管，不先播放空容器动画。"""
+    from pathlib import Path
+
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.utils.design_tokens import Animations
+    from plugins.qt_frontend.widgets.servo_view import servo_host_path
+
+    if servo_host_path() is None:
+        pytest.skip("需要 Servo 宿主")
+    tm, chat = ui_app["tm"], ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
+    reg = UIPluginRegistry.get_instance()
+    key = "capability-manager"
+    loaded = reg.is_loaded(key)
+    slot, container = tm._global_left_wrapper, tm._global_left_container
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    try:
+        assert reg.ensure_plugin_loaded(key, Path(__file__).resolve().parents[2] / "plugins" / key)
+        tm._tab_panel._on_ui_plugin_clicked(key)
+        page = reg.get_floating_card_widget(key, chat)
+        qtbot.waitUntil(lambda: slot.isVisible() and slot.width() > 100)
+        qtbot.waitUntil(lambda: not tm._left_card_anim.state() and not page._waiting_for_content, timeout=15000)
+        width = page.width()
+        assert width > 100
+
+        page.changed()
+        assert page._reload.isActive()
+        page.run_action("capability:close")
+        assert not page._reload.isActive()
+        qtbot.waitUntil(
+            lambda: container.isHidden() or bool(container._expand_animation and container._expand_animation.state())
+        )
+        assert container.isHidden()
+        qtbot.waitUntil(slot.isHidden)
+
+        tm._tab_panel._on_ui_plugin_clicked(key)
+        qtbot.waitUntil(lambda: slot.isVisible() and bool(tm._left_card_anim.state()))
+        anim = tm._left_card_anim
+        for pct in (15, 35, 65):
+            anim.setCurrentTime(anim.duration() * pct // 100)
+            assert 0 < slot.width() < width
+            assert abs(page.width() - width) <= 4
+        qtbot.waitUntil(lambda: not anim.state())
+        assert abs(page.width() - width) <= 4
+        assert container.minimumWidth() < width
+        tm._tab_panel._on_ui_plugin_clicked(key)
+        qtbot.waitUntil(slot.isHidden)
+
+        monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+        tm._tab_panel._on_ui_plugin_clicked(key)
+        qtbot.waitUntil(lambda: page.isVisible() and page.width() > 100)
+        assert not anim.state() and abs(page.width() - width) <= 4
+        tm._tab_panel._on_ui_plugin_clicked(key)
+        qtbot.waitUntil(slot.isHidden)
+    finally:
+        reg.hide_floating_card_globally(key)
+        if not loaded:
+            reg.unload_plugin(key)
+
+
+@pytest.mark.ui
 def test_reopen_left_card_before_exit_finishes(ui_app, qtbot, monkeypatch):
     from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
     from plugins.qt_frontend.utils.design_tokens import Animations
@@ -293,7 +355,6 @@ def test_left_card_width_animates(ui_app, qtbot, monkeypatch):
     assert all(b <= a + 4 for a, b in zip(panels, panels[1:])), f"TabPanel 宽度出现反向弹跳：{panels}"
 
     # ── 关闭方向：同样逐帧回退，且内层几何始终自洽（TabPanel 不被撑到超过恢复宽）──
-    # 卡片隐藏经 CardManager/容器防抖，实测有 ~100ms 前摇，采样窗口需留足。
     # 先把恢复宽压到 250：默认恢复宽可能顶到 400 上限，「被多出空间拉宽」就测不出来。
     tm._saved_panel_frame_width = 250
     closes = []
@@ -323,8 +384,7 @@ def test_left_card_width_animates(ui_app, qtbot, monkeypatch):
     # 恢复宽是渐变上去的（250−4=246），不是瞬切到满宽
     assert back_panels[-1] >= 240, f"TabPanel 未恢复到恢复宽：{back_panels}"
     # 卡片区槽位一路收到 0（中途不得反弹回大值）
-    moving = backs[len(backs) // 3 :]
-    assert all(b <= a + 8 for a, b in zip(moving, moving[1:])), f"卡片区槽位出现反弹：{backs}"
+    assert all(b <= a + 8 for a, b in zip(backs, backs[1:])), f"卡片区槽位出现反弹：{backs}"
     assert backs[-1] <= 8, f"卡片区槽位未收到 0：{backs[-1]}"
 
 

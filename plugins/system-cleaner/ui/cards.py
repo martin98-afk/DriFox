@@ -252,6 +252,18 @@ _MEM_VALUE_QSS = "color: {ink}; background: transparent; font-size: 23px; font-w
 # ══════════════════════════════════════════════════════════
 
 
+# 卡片隐藏或卸载时不能等磁盘 I/O。线程退出前保留两个对象，避免跨线程析构。
+_jobs: dict[QThread, _ScanWorker | _CleanWorker] = {}
+
+
+def _start_job(thread: QThread, worker: _ScanWorker | _CleanWorker) -> None:
+    _jobs[thread] = worker
+    thread.finished.connect(worker.deleteLater)
+    thread.finished.connect(lambda: _jobs.pop(thread, None), Qt.QueuedConnection)
+    thread.finished.connect(thread.deleteLater)
+    thread.start()
+
+
 class SystemCleanerCard(QWidget):
     """系统清理浮动卡片"""
 
@@ -264,8 +276,6 @@ class SystemCleanerCard(QWidget):
         self._context_provider: Optional[Callable[[], dict]] = None
         self._scan_thread: Optional[QThread] = None
         self._scan_worker: Optional[_ScanWorker] = None
-        self._clean_thread: Optional[QThread] = None
-        self._clean_worker: Optional[_CleanWorker] = None
         self._is_scanning = False
         self._scanned_root = None
         self._last_clean_time: Optional[str] = None
@@ -302,7 +312,8 @@ class SystemCleanerCard(QWidget):
 
     def show_card(self):
         self.refresh_style()
-        self._async_scan()
+        if not self._is_cleaning:
+            self._async_scan()
         self._refresh_memory()  # 内存值到达后水位环经 set_ratio 缓动到实际水位
         self.setVisible(True)
 
@@ -334,6 +345,10 @@ class SystemCleanerCard(QWidget):
     def _apply_latest_theme(self):
         ctx = self._get_context()
         if ctx is None:
+            return
+        # 同一主题重开无需重新应用每一行的样式。复制颜色表，兼容宿主原地更新。
+        theme = (_ctx_font(ctx), dict(_ctx_colors(ctx)), ctx.get("is_dark", True), isDarkTheme())
+        if theme == getattr(self, "_applied_theme", None):
             return
         self._ctx_font_family, self._ctx_font_size = _ctx_font(ctx)
         ff = self._ctx_font_family
@@ -452,6 +467,8 @@ class SystemCleanerCard(QWidget):
                 )
         except RuntimeError:
             pass
+
+        self._applied_theme = theme
 
     # ── 按钮样式工厂 ──
 
@@ -804,6 +821,20 @@ class SystemCleanerCard(QWidget):
             win.installEventFilter(self)
             self.updateGeometry()
 
+        if not self._is_cleaning and not self._is_scanning and self._status_lb.text() == "扫描中…":
+            self._async_scan()
+        if self._status_lb.text().endswith("…"):
+            self._spinner.start()
+
+    def hideEvent(self, event):
+        win = self.window()
+        if win:
+            win.removeEventFilter(self)
+        if self.isHidden():
+            self._cleanup_scan()
+        self._spinner.stop()
+        super().hideEvent(event)
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
         # 停靠区可拖到 300px 左右，hero 单行摆不下时按钮换行
@@ -820,8 +851,7 @@ class SystemCleanerCard(QWidget):
     # ── 事件 ──
 
     def _on_close(self):
-        self._cleanup_scan()
-        self._cleanup_clean()
+        # 与侧栏收起同路。已确认的清理继续在后台完成。
         self.setVisible(False)
         self.closed.emit()
 
@@ -958,7 +988,6 @@ class SystemCleanerCard(QWidget):
 
         # 去抖：扫描未完成时不重复启动（show_card 每次都调）；
         # force=True（手动刷新/清理后重扫）则取消旧扫描立即重扫。
-        # 旧扫描取消等待实测 <50ms（目录边界生效），不卡 UI。
         if self._is_scanning and not force:
             return
 
@@ -975,17 +1004,15 @@ class SystemCleanerCard(QWidget):
         w.error.connect(self._on_scan_error)
         w.finished.connect(t.quit)
         w.error.connect(t.quit)
-        # worker 销毁挂线程退出信号：正常完成与取消返回两条路径都会走 t.finished，
-        # 避免被取消的 worker 无人 deleteLater → 跨线程析构崩溃
-        t.finished.connect(w.deleteLater)
-        t.finished.connect(t.deleteLater)
         self._scan_worker, self._scan_thread = w, t
         self._is_scanning = True
         self._clean_cache_btn.setEnabled(False)
         self._clean_cache_btn.setText("扫描中…")
-        t.start()
+        _start_job(t, w)
 
     def _on_scan_done(self, sizes: Dict[str, int]):
+        if self._scan_worker is None or self.sender() is not self._scan_worker:
+            return  # 旧扫描已取消，但信号可能已在主线程排队
         self._is_scanning = False
         self._refresh_btn.setEnabled(True)
 
@@ -995,6 +1022,8 @@ class SystemCleanerCard(QWidget):
         self._set_status("")
 
     def _on_scan_error(self, err: str):
+        if self._scan_worker is None or self.sender() is not self._scan_worker:
+            return
         self._is_scanning = False
         self._refresh_btn.setEnabled(True)
         self._scanned_root = None
@@ -1052,7 +1081,6 @@ class SystemCleanerCard(QWidget):
         self._set_status("清理缓存中…")
         self._refresh_btn.setEnabled(False)
 
-        self._cleanup_clean()
         w = _CleanWorker(drifox, selected)
         t = QThread()  # 无 parent：同 _async_scan
         w.moveToThread(t)
@@ -1062,13 +1090,9 @@ class SystemCleanerCard(QWidget):
         w.error.connect(self._on_clean_error)
         w.finished.connect(t.quit)
         w.error.connect(t.quit)
-        t.finished.connect(w.deleteLater)
-        t.finished.connect(t.deleteLater)
-        self._clean_worker, self._clean_thread = w, t
-        t.start()
-
         self._clean_selected_count = len(selected)
         self._clean_total_size = total_size
+        _start_job(t, w)
 
     def _on_clean_progress(self, label: str):
         self._set_status(f"清理 {label}…")
@@ -1085,8 +1109,12 @@ class SystemCleanerCard(QWidget):
         self._last_clean_lb.setText(f"{result} · 已释放 {_format_size(total_freed)}")
         self._last_clean_lb.setToolTip(f"{now}  {self._last_clean_lb.text()}")
 
-        self._async_scan(force=True)
-        self._refresh_memory()
+        if self.isVisible():
+            self._async_scan(force=True)
+            self._refresh_memory()
+        else:
+            self._scanned_root = None
+            self._set_status("")
 
     def _on_clean_error(self, err: str):
         self._is_cleaning = False
@@ -1117,7 +1145,7 @@ class SystemCleanerCard(QWidget):
         try:
             self._status_lb.setText(text)
             # 进行中的任务都以「…」结尾，此时转 spinner；错误/提示类停转
-            if text.endswith("…"):
+            if self.isVisible() and text.endswith("…"):
                 self._spinner.start()
             else:
                 self._spinner.stop()
@@ -1127,9 +1155,6 @@ class SystemCleanerCard(QWidget):
     # ── 清理 ──
 
     def _cleanup_scan(self):
-        # 协作式取消后旧 worker 在下一个目录边界快速退出；
-        # 必须等线程真正结束才能丢引用——提前丢会让 GC 从主线程
-        # 析构仍属于工作线程的 worker（跨线程析构 → 0xC0000005 崩溃）。
         if self._scan_worker is not None:
             try:
                 self._scan_worker.cancel()
@@ -1138,31 +1163,12 @@ class SystemCleanerCard(QWidget):
         if self._scan_thread is not None:
             try:
                 self._scan_thread.quit()
-                self._scan_thread.wait(1000)
             except RuntimeError:
                 pass
         self._scan_thread = None
         self._scan_worker = None
         self._is_scanning = False
 
-    def _cleanup_clean(self):
-        # 清理 worker 不可中断（删一半会留垃圾）。同 _cleanup_scan：
-        # 等线程真正结束再丢引用，避免跨线程析构；清理通常秒级完成，
-        # wait 超时只发生在超大缓存清理中关卡片时，此时放弃等待但引用
-        # 语义仍不安全——因此仅在 wait 成功后才清 worker 引用。
-        if self._clean_thread is not None:
-            try:
-                self._clean_thread.quit()
-                finished = self._clean_thread.wait(3000)
-            except RuntimeError:
-                finished = True
-            if finished:
-                self._clean_thread = None
-                self._clean_worker = None
-        else:
-            self._clean_worker = None
-
     def deleteLater(self):
         self._cleanup_scan()
-        self._cleanup_clean()
         super().deleteLater()

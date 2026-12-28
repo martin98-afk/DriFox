@@ -506,6 +506,18 @@ def _update_tab_icon(tab_idx: int, project: str):
 
 
 
+class _DockRevealLayout(QVBoxLayout):
+    """侧栏按目标宽度排版，外框逐帧裁剪，普通卡和堆叠卡都不必跟着反复换行。"""
+
+    reveal_width = 0
+
+    def setGeometry(self, rect):
+        if rect.width() < self.reveal_width:
+            rect = QRect(rect)
+            rect.setWidth(self.reveal_width)
+        super().setGeometry(rect)
+
+
 class _DockSideWrapper(QWidget):
     """LEFT/RIGHT 停靠区侧 wrapper：子控件 visibility 联动 wrapper 与 splitter 大小
 
@@ -560,7 +572,7 @@ class _DockSideWrapper(QWidget):
         self._syncing = False
         # 重入期又有显隐请求（置脏）→ 当前轮跑完后补跑一轮，保证状态收敛
         self._sync_dirty = False
-        lay = QVBoxLayout(self)
+        lay = self._dock_layout = _DockRevealLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
         lay.addWidget(primary)
@@ -576,6 +588,12 @@ class _DockSideWrapper(QWidget):
         self._host_animating = False
         self._pending_host_hide = False
         self.hide()  # 默认收起
+
+    def set_reveal_width(self, width: int) -> None:
+        if self._dock_layout.reveal_width != width:
+            self._dock_layout.reveal_width = width
+            self._dock_layout.invalidate()
+            self._dock_layout.activate()
 
     def set_partner_pane(self, pane: QWidget, collapsed_size: int = 0) -> None:
         """指定伙伴窗格（嵌入侧边栏模式）：卡片打开时收窄它、关闭时恢复
@@ -4279,7 +4297,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         chat_frame_layout.addWidget(self._dock_splitter, 1)
 
         # 全局容器启用停靠模式
-        self._global_left_container.enable_dock_mode(self._dock_splitter)
+        self._global_left_container.enable_dock_mode(self._dock_splitter, host_animates=True)
         # TOP 容器处于覆盖层模式，不启用 dock mode
         self._global_bottom_container.enable_dock_mode(self._chat_vsplitter)
 
@@ -4559,6 +4577,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if wrapper is not None:
             wrapper.set_min_hint_disabled(True)
             wrapper._host_animating = True
+            reveal_width = max(0, target - panel_to - _FRAME_PADDING_X - _CARD_SLOT_CHROME_EXTRA)
+            wrapper.set_reveal_width(reveal_width)
         if panel is not None:
             panel.set_animating(True)
         # 避免旧时间轴在更改时长时同步触发一次错误的 splitter 重排。
@@ -4618,6 +4638,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             panel.set_animating(False)
         wrapper = getattr(self, "_global_left_wrapper", None)
         if wrapper is not None:
+            wrapper.set_reveal_width(0)
             wrapper.set_min_hint_disabled(False)
             wrapper._host_animating = False
             # 关闭方向：wrapper 延到动画结束才 hide（动画期间它要占住内层窗格，

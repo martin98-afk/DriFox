@@ -2516,6 +2516,7 @@ class OpenAIChatWorker(dispatch.Worker):
         # 🛡️ 恢复备份：协议错误重试清空过 _response_content_blocks
         self._restore_partial_content_backup()
         # 通知 UI：重试状态结束，收掉重试动画（续轮开始后自行重新进入流式态）
+        self._retry_snapshot = None
         try:
             self.retry_resolved.emit()
         except Exception as exc:  # noqa: BLE001
@@ -5017,6 +5018,8 @@ class OpenAIChatWorker(dispatch.Worker):
                     return None, None
                 control.remaining()
                 raise
+            finally:
+                self._retry_snapshot = None
 
     def _request_with_retries(self, messages: List[Dict], use_cache: bool, control: RequestControl):
         """
@@ -5233,6 +5236,7 @@ class OpenAIChatWorker(dispatch.Worker):
                     api_messages=send_messages,
                 )
                 if attempt > 0:
+                    self._retry_snapshot = None
                     self.retry_resolved.emit()
                 # 🛡️ 流式响应处理移入重试循环，流式协议错误可完整重试
                 try:
@@ -5545,7 +5549,8 @@ class OpenAIChatWorker(dispatch.Worker):
                         f"retrying in {wait_time}s (attempt {attempt + 1}/{max_retries})"
                     )
                     # 通知 UI 重试状态
-                    self.retry_status.emit(retry_reason, attempt + 1, max_retries, wait_time)
+                    self._retry_snapshot = (retry_reason, attempt + 1, max_retries, wait_time)
+                    self.retry_status.emit(*self._retry_snapshot)
                     # 可取消的睡眠：每0.5秒检查一次取消标志
                     elapsed = 0.0
                     step = 0.5

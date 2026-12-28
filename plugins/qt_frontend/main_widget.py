@@ -23112,6 +23112,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             with contextlib.suppress(Exception):
                 card.start_streaming_anim()
             self._resume_card_footer_tracking(card, worker)
+            # 后台会话不会收到界面重试通知；切回时以该会话 worker 的实时状态为准。
+            retry = self.backend.worker_state(session_id, details="retry")
+            if retry:
+                self._on_retry_status(*retry)
+            elif getattr(card, "_retrying", False) is True:
+                card.stop_retry_anim()
         self._restore_pending_interaction_ui(session_id)
         return True
 

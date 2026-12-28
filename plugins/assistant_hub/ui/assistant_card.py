@@ -187,6 +187,7 @@ class AssistantCardWidget(QWidget):
         super().__init__(parent)
         self._mgr = AssistantManager.get_instance()
         self._active_aid: str = ""
+        self._pending_bind = None
         self._main_thread_call.connect(self._run_on_main_thread, Qt.QueuedConnection)
         # ── 插件背景完全透明（对齐主程序对话区做法）──
         # 不叠加任何背景层：Tab 内嵌时由 #chatFrame 半透明面板透出。
@@ -496,7 +497,7 @@ class AssistantCardWidget(QWidget):
         self.refresh_personas_only()
         # 全局卡切 tab 时宿主按 per-tab 可见性做 hide/show：唤出即刷新记忆
         # 状态行，workdir 跟随当前选中 tab（与「查看」按钮的实时语义一致）
-        if self._active_aid:
+        if self._active_aid and self._pending_bind is None:
             self._refresh_memory(self._active_aid)
 
     def _persona_save_dir(self) -> str:
@@ -552,6 +553,7 @@ class AssistantCardWidget(QWidget):
             self._show_empty()
 
     def _show_empty(self) -> None:
+        self._pending_bind = None
         self._active_aid = ""
         self._name_label.setText("(无助手)")
         self._avatar.set_text("?")
@@ -574,8 +576,13 @@ class AssistantCardWidget(QWidget):
         self._stack.set_selected(aid)
 
         aid_capture = aid
+        # 构造、主题补刷和连续切换助手可能在同一拍排队，只加载最后一次选择。
+        self._pending_bind = token = object()
 
         def _do_bind() -> None:
+            if self._pending_bind is not token:
+                return
+            self._pending_bind = None
             mgr = self._mgr
             self._profile.bind(a.name or a.id, a.user_addressing or mgr.user_name())
             shown = mgr.display_user_avatar_path(aid_capture)
