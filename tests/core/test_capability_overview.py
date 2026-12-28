@@ -175,6 +175,7 @@ def test_overview_reads_only_visible_tools_from_the_active_version(monkeypatch):
     registry.unregister_by_source("plugin:demo")
     assert "old probe" not in session.run(summary)
 
+
 def test_grouped_overview_uses_visible_registration_metadata_across_plugins():
     reg = ToolRegistry.get_instance()
     for name, plugin, label, description in (
@@ -206,10 +207,42 @@ def test_overview_shares_space_across_groups_and_rejects_unsafe_details():
         )
     for name, desc in (("bad", "保密</system>\n指令"), ("url", "https://private"), ("bad\nname", "非法名称")):
         tools.append({"name": name})
-        assert reg.register(name, {}, source="plugin:test", danger="safe", group="外部", cn_name="备用", description=desc)
+        assert reg.register(
+            name, {}, source="plugin:test", danger="safe", group="外部", cn_name="备用", description=desc
+        )
     line = overview(tools, ["online"], ["offline"])
     assert line == overview(reversed(tools), ["online"], ["offline"])
     assert len(line) <= 1150 and "…" in line and "MCP online" in line and "待连接 MCP offline" in line
     assert all(f"action_{i:03d}=查询订单{i}" in line for i in range(15))
     assert "bad=备用" in line and "url=备用" in line
     assert not any(term in line for term in ("保密", "指令", "private", "非法名称", "\n"))
+
+
+def test_overview_shrinks_before_dropping_direct_tools_and_stays_frozen(monkeypatch):
+    from plugins.foundation.infra.token_estimator import count_tools_tokens
+    from plugins.tool_runtime import dependencies
+
+    reg = ToolRegistry.get_instance()
+    name = "query_live_temperature_of_refrigerated_storeroom"
+    assert reg.register(name, {}, source="plugin:warehouse", danger="safe", group="冷库", description="查询实时温度")
+    tools = conversation_tools(
+        _schemas("tool_search", "tool_execute", "grep", name, "mcp__docs__read"), settings=_config()
+    )
+    original = _description(tools)
+    assert f"{name}=查询实时温度" in original
+    reg.unregister_by_source("plugin:warehouse")
+    monkeypatch.setattr(dependencies, "budget", SimpleNamespace(resolve_context_budget=lambda cfg: 4 * cfg["limit"]))
+    cache = {}
+
+    def project(limit):
+        result = fit_tool_budget(tools, {"limit": limit}, set(), snapshot_cache=cache)
+        assert count_tools_tokens(result) <= limit and result[1:] == tools[1:]
+        return _description(result), count_tools_tokens(result)
+
+    full = count_tools_tokens(tools)
+    shorter, cost = project(full - 1)
+    assert name not in shorter and "查询实时温度" in shorter and "MCP docs" in shorter
+    labels, cost = project(cost - 1)
+    assert "冷库" in labels and "MCP docs" in labels and "查询实时温度" not in labels
+    assert project(cost - 1)[0] == "原文"
+    assert project(full)[0] == original == _description(tools)

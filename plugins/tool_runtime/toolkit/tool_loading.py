@@ -190,11 +190,14 @@ def _fit_tools(tools: list[dict], pins: set[str], model: str, budget: int) -> li
         return [updated if s is base else s for s in items]
 
     # 只有概览过大时先降级展示，不因此挤掉本来放得下的直调工具。
-    if len(variants) > 1 and base_tokens.count_tools_tokens(list(by_name.values()), model) <= budget:
-        for shorter in variants[1:]:
-            candidate = with_preview(by_name.values(), shorter)
-            if base_tokens.count_tools_tokens(candidate, model) <= budget:
-                return candidate
+    if len(variants) > 1:
+        direct = list(by_name.values())
+        if base_tokens.count_tools_tokens(direct, model) <= budget:
+            for shorter in variants[1:]:
+                candidate = with_preview(direct, shorter)
+                if base_tokens.count_tools_tokens(candidate, model) <= budget:
+                    return candidate
+            return direct
 
     required = [s for name, s in by_name.items() if name in keep]
     # 给延后加载的提示留空间。若必要项已超预算，交由请求层做最终检查。
