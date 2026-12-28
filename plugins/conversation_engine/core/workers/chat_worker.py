@@ -234,6 +234,12 @@ def _is_payload_too_large_error(error_text: str) -> bool:
     )
 
 
+def _proxy_failure_label(error: Exception) -> str:
+    """仅展示代理 CONNECT 返回的状态码，避免将原始代理地址或凭据带到界面。"""
+    match = re.match(r"^([45]\d{2})\b", str(error))
+    return f"代理连接失败（{match[1]}）" if match else "代理连接失败"
+
+
 def _accepts_per_request_client(fn) -> bool:
     """transport.create_stream 是否接受 client / cap_max_tokens 逐请求入参。
 
@@ -596,6 +602,7 @@ class OpenAIChatWorker(dispatch.Worker):
         self._http_client_key: Optional[str] = None
         self._http_client_base_url: Optional[str] = None
         self._http_client_native = False
+        self._http_client_proxy: int | None = None
         self._cached_api_config: Optional[Dict[str, Any]] = None  # 缓存的 API 配置
         self._max_param_retry_count = 10  # 最多重试10次（每收到一个 chunk 重试一次）
         self._cache_tracker = CacheHitRateTracker()  # 缓存命中率追踪器
@@ -2723,8 +2730,12 @@ class OpenAIChatWorker(dispatch.Worker):
         # （~0.3s），仅本函数与异常路径使用，函数内按需加载
         import httpx
 
+        from ...contracts.request_control import proxy_fingerprint
+
         api_key = str(self.llm_config.get("API_KEY", "") or "")
         base_url = str(self.llm_config.get("API_URL", "") or "")
+        # httpx 只在构造时读取系统代理，工具执行期间用户也可能切换代理。
+        proxy = proxy_fingerprint()
         # 凭据/端点变更（401 自愈换 token、插件改配置）必须换 client：
         # Authorization 与 base_url 都在构造时固化，沿用旧 client 等于拿旧配置重试。
         # _http_client_key is None = client 非本方法创建（测试/外部注入），不校验直接复用。
@@ -2735,6 +2746,7 @@ class OpenAIChatWorker(dispatch.Worker):
                 self._http_client_key != api_key
                 or self._http_client_base_url != base_url
                 or self._http_client_native != native
+                or getattr(self, "_http_client_proxy", None) != proxy
             )
         ):
             self._close_http_client()
@@ -2757,6 +2769,7 @@ class OpenAIChatWorker(dispatch.Worker):
                     timeout=httpx.Timeout(600.0, connect=60.0),
                 )
             self._http_client_native = native
+            self._http_client_proxy = proxy
             self._http_client_key = api_key
             self._http_client_base_url = base_url
         return self._http_client
@@ -5187,6 +5200,7 @@ class OpenAIChatWorker(dispatch.Worker):
         )
 
         retry_delay = 5
+        retries = 0
 
         # 401 自愈只做一次：刷新后仍 401 说明凭据本身不可用，继续重试无意义
         auth_retried = False
@@ -5523,7 +5537,10 @@ class OpenAIChatWorker(dispatch.Worker):
                     if wait_time >= control.remaining():
                         self._restore_partial_content_backup()
                         raise
-                    if is_rate_limit:
+                    cause = network_cause(e)
+                    if isinstance(cause, httpx.ProxyError):
+                        retry_reason = _proxy_failure_label(cause)
+                    elif is_rate_limit:
                         retry_reason = "RateLimit"
                     elif is_server_overload:
                         retry_reason = "ServerOverload"
@@ -5532,13 +5549,13 @@ class OpenAIChatWorker(dispatch.Worker):
                     elif is_internal_server_error:
                         retry_reason = "InternalServerError"
                     elif is_retryable_timeout:
-                        # 空闲超时也归 Timeout：UI 直接显示该标识（无中文映射层），
-                        # 新造标识会露出不友好的英文串，且语义上它确实是读超时
                         retry_reason = "Timeout"
                     elif is_retryable_protocol:
                         retry_reason = "ProtocolError"
                     else:
                         retry_reason = "ConnectionError"
+                    retry_limit = retries + control.remaining_retries(e, max_retries - attempt - 1)
+                    retries += 1
                     _cause = repr(getattr(e, "__cause__", None))
                     _base_url = str((self.llm_config or {}).get("API_URL") or "") or "<empty>"
                     _client = self.__dict__.get("_http_client")
@@ -5546,11 +5563,18 @@ class OpenAIChatWorker(dispatch.Worker):
                         f"[API] {retry_reason} ({error_type}): {error_str[:120]}, "
                         f"cause={_cause[:200]}, base_url={_base_url}, "
                         f"client={'none' if _client is None else id(_client)}, "
-                        f"retrying in {wait_time}s (attempt {attempt + 1}/{max_retries})"
+                        f"retrying in {wait_time}s (retry {retries}/{retry_limit})"
                     )
-                    # 通知 UI 重试状态
-                    self._retry_snapshot = (retry_reason, attempt + 1, max_retries, wait_time)
-                    self.retry_status.emit(*self._retry_snapshot)
+                    # 同端口换节点也可能留下旧隧道。只释放 worker 自建的连接池，退避结束后再读代理。
+                    control.reconnecting = (
+                        is_conn_error or is_retryable_network or is_retryable_protocol or is_retryable_timeout
+                    )
+                    if control.reconnecting and self._http_client_key is not None:
+                        self._close_http_client()
+                    # 后台会话切回时按同一截止点恢复，不能重新等待整个退避周期。
+                    status_args = (retry_reason, retries, retry_limit, wait_time)
+                    self._retry_snapshot = (*status_args, time.monotonic() + wait_time)
+                    self.retry_status.emit(*status_args)
                     # 可取消的睡眠：每0.5秒检查一次取消标志
                     elapsed = 0.0
                     step = 0.5
@@ -6806,7 +6830,7 @@ class OpenAIChatWorker(dispatch.Worker):
         elif isinstance(error, (_OE["timeout"], httpx.TimeoutException)):
             message = "[超时] 请求超时，请检查网络或模型负载。"
         elif isinstance(cause, httpx.ProxyError):
-            message = "[代理连接失败] 无法通过代理连接 API 服务器，请检查代理配置。"
+            message = f"[{_proxy_failure_label(cause)}] 代理未能建立到模型服务的连接，请检查节点或切换线路后重试。"
         elif isinstance(cause, (httpx.NetworkError, httpx.ProtocolError)):
             message = "[连接中断] 无法建立或维持模型连接，请检查网络或代理。"
         elif status in (401, 403):

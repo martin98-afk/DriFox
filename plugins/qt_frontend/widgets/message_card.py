@@ -640,12 +640,7 @@ class MessageCard(SimpleCardWidget):
         self._inline_panel_host = None
         self._reply_panels = None
         self._inline_panel_height_cache: Dict[str, int] = {}
-        self._retry_error_type = ""  # 重试错误类型
-        self._retry_attempt = 0  # 当前重试次数
-        self._retry_max = 15  # 最大重试次数
         self._retry_wait_time = 0.0  # 等待时间
-        # 重试状态栏刷新累加器（ms）：按真实经过时间累积，与动画节拍解耦。
-        # 原实现按「固定拍数」判定，节拍一变间隔就漂移。
         self._round_index: Optional[int] = None  # 用于卡片差异功能
         self._message_index: Optional[int] = None  # 用于卡片差异和撤销功能：消息在 session.messages 中的索引
         # 底部元信息栏（助手卡片）
@@ -3065,25 +3060,27 @@ class MessageCard(SimpleCardWidget):
     def start_retry_anim(self, error_type: str, attempt: int, max_retries: int, wait_time: float):
         """显示重试进度，并在可见期间更新时间提示。"""
         self._retrying = True
-        self._retry_error_type = error_type
-        self._retry_attempt = attempt
-        self._retry_max = max_retries
-        self._retry_wait_time = wait_time
         self._streaming = True
-        self._retry_clock.start()
+        self.update_retry_status(error_type, attempt, max_retries, wait_time)
+        self._retry_status_widget.setVisible(True)
         if self.isVisible():
             self._anim_timer.start()
-        # 更新状态栏
-        self._update_retry_status_bar()
-        self._retry_status_widget.setVisible(True)
-        self.update()
 
     def update_retry_status(self, error_type: str, attempt: int, max_retries: int, wait_time: float):
-        """更新重试状态信息"""
-        self._retry_error_type = error_type
-        self._retry_attempt = attempt
-        self._retry_max = max_retries
+        """每次重试重新计时。切回后台会话时 wait_time 可能已为负数。"""
+        self._ensure_retry_status_bar()
         self._retry_wait_time = wait_time
+        self._retry_clock.start()
+        labels = {
+            "ConnectionError": "连接失败",
+            "Timeout": "请求超时",
+            "ProtocolError": "连接中断",
+            "RateLimit": "请求限流",
+            "ServerOverload": "服务繁忙",
+            "InternalServerError": "服务端错误",
+        }
+        self._retry_type_label.setText(labels.get(error_type, error_type))
+        self._retry_attempt_label.setText(f"第 {attempt}/{max_retries} 次重试")
         self._update_retry_status_bar()
         self.update()
 
@@ -3103,53 +3100,15 @@ class MessageCard(SimpleCardWidget):
 
     def _update_retry_status_bar(self):
         """更新重试状态栏的文本内容"""
-        self._ensure_retry_status_bar()
-        # 重试时恢复标准重试样式
-        self._retry_status_widget.setStyleSheet(
-            """
-            QWidget {
-                background: rgba(255, 40, 40, 0.08);
-                border-top: 1px solid rgba(255, 60, 60, 0.2);
-                border-radius: 0px;
-            }
-            """
-        )
-        # 旋转图标动画
-        spin_chars = ["◜", "◝", "◞", "◟"]
-        elapsed = self._retry_clock.elapsed() if self._retry_clock.isValid() else 0
-        idx = (elapsed // 200) % len(spin_chars) if Animations.motion_enabled() else 0
-        self._retry_spinner.setText(spin_chars[idx])
-        # 错误类型
-        self._retry_type_label.setStyleSheet(
-            f"""
-            QLabel {{
-                color: #ff6b6b;
-                font-size: {scale_font_size(12)}px;
-                font-weight: 600;
-            }}
-            """
-        )
-        self._retry_type_label.setText(self._retry_error_type)
-        # 重试次数
-        self._retry_attempt_label.setStyleSheet(
-            f"""
-            QLabel {{
-                color: #ffaa44;
-                font-size: {scale_font_size(12)}px;
-            }}
-            """
-        )
-        self._retry_attempt_label.setText(f"第 {self._retry_attempt}/{self._retry_max} 次重试")
-        # 等待时间
-        self._retry_wait_label.setStyleSheet(
-            f"""
-            QLabel {{
-                color: #888;
-                font-size: {scale_font_size(11)}px;
-            }}
-            """
-        )
-        self._retry_wait_label.setText(f"等待 {self._retry_wait_time:.0f}s")
+        elapsed = self._retry_clock.elapsed()
+        idx = (elapsed // 200) % 4 if Animations.motion_enabled() else 0
+        self._retry_spinner.setText("◜◝◞◟"[idx])
+        remaining = self._retry_wait_time - elapsed / 1000
+        if remaining > 0:
+            text = f"等待 {math.ceil(remaining)}s"
+        else:
+            text = f"重试中 · 已用 {int(-remaining)}s"
+        self._retry_wait_label.setText(text)
 
     def _on_preview_image(self, image_url: str):
         """正文图片点击 → 内置预览（可滚轮缩放）。
@@ -4646,6 +4605,7 @@ class MessageCard(SimpleCardWidget):
         """
         super().showEvent(event)
         if self._retrying:
+            self._update_retry_status_bar()
             self._anim_timer.start()
         # 修 #2：用户气泡 viewer 懒加载——若已暂存待显示文本且 viewer 尚未创建，补建
         if self.role == "user" and self.viewer is None and getattr(self, "_viewer_pending_text", None):

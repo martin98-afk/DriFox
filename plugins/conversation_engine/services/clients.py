@@ -278,7 +278,14 @@ def _worker_state(backend, session_id="", *, details="round"):
     if worker is None:
         return None
     if details == "retry":
-        return worker.__dict__.get("_retry_snapshot")
+        import time
+
+        snapshot = worker.__dict__.get("_retry_snapshot")
+        if not snapshot or len(snapshot) == 4:  # 热更新前已在退避的请求
+            return snapshot
+        reason, attempt, limit, _, deadline = snapshot
+        # 负数表示退避已结束，绝对值为本次重试已用秒数。
+        return reason, attempt, limit, deadline - time.monotonic()
     if details == "approval":
         return getattr(worker, "_approval_context", None)
     if details == "cache":

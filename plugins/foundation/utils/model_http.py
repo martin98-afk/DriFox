@@ -38,7 +38,11 @@ def _prepare_request(request: httpx.Request) -> None:
     if control:
         remaining = control.remaining()
         for name, value in request.extensions.get("timeout", {}).items():
-            request.extensions["timeout"][name] = min(value, remaining) if value is not None else remaining
+            # 断线后的 TCP / TLS 建连尽快失败，首轮连接、上传和模型思考时间不变。
+            limit = remaining
+            if name == "connect" and getattr(control, "reconnecting", False):
+                limit = min(limit, 10.0)
+            request.extensions["timeout"][name] = min(value, limit) if value is not None else limit
     if isinstance(request.stream, httpx.ByteStream) and len(request.content) > _BLOCK_SIZE:
         request.stream = _Upload(request.content)
 

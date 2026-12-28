@@ -98,6 +98,8 @@ def test_worker_snapshot_tracks_retry_until_connection_recovers(monkeypatch):
         "other": SimpleNamespace(get_current_worker=lambda: SimpleNamespace(messages=[])),
     }.get
     snapshots = []
+    now = [100.0]
+    monkeypatch.setattr("time.monotonic", lambda: now[0])
 
     def capture(*_):
         snapshots.append((
@@ -105,10 +107,22 @@ def test_worker_snapshot_tracks_retry_until_connection_recovers(monkeypatch):
             _worker_state(backend, "other", details="retry"),
         ))
 
-    worker.retry_status.emit = capture
+    def on_retry(*_):
+        capture()
+        now[0] += 3
+        capture()
+        now[0] += 4
+        capture()
+
+    worker.retry_status.emit = on_retry
     worker.retry_resolved.emit = capture
     assert worker._make_api_call([{"role": "user", "content": "hi"}]) == (True, True)
-    assert snapshots == [(('ServerOverload', 1, 3, 5), None), (None, None)]
+    assert snapshots == [
+        (("ServerOverload", 1, 2, 5), None),
+        (("ServerOverload", 1, 2, 2), None),
+        (("ServerOverload", 1, 2, -2), None),
+        (None, None),
+    ]
 
 
 def test_does_not_retry_non_retryable_stream_error(monkeypatch):
