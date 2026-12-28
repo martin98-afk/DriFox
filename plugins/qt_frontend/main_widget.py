@@ -22299,10 +22299,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         try:
             natural = int(container.sizeHint().height())
             viewport_h = int(self.chat_scroll_area.viewport().height())
-            # 恢复收缩前的总高：当前自然高 + 被收缩量（多次收缩累加在 minimumHeight 上）
-            base = max(natural, int(container.minimumHeight())) + int(over_px)
-            # 同时保证上界≥原 value（视图顶不动 = 阅读位置不动）
-            target_min = max(base, int(keep_value) + viewport_h + 2)
+            # 以「当前自然高 + 本次被收缩量」与「原阅读点所需最低高」取最大值。
+            # 基数是自然高而非 container.minimumHeight()：旧公式把上一轮已垫入的
+            # 最小高度当成基数再累加 over_px，多拍收缩回调会让 minimumHeight 自我
+            # 膨胀（实测 6 拍累加 775px+），在最后一条消息下方垫出大片死白。
+            target_min = int(max(natural + int(over_px), int(keep_value) + viewport_h + 2))
             container.setMinimumHeight(target_min)
             self._scroll_max_cache = None
             bar = self.chat_scroll_area.verticalScrollBar()
@@ -30790,6 +30791,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # keep_dock 的兑底归位永不触发 → 工具区永久停在流式限高态。
             self._current_assistant_card.finish_streaming(force_dock_off=True)
 
+        # 手动停止没有像 _on_stream_finished 那样的显式消化置底：若停止前视口在
+        # 最新卡片尾部附近（如离底几十~几百 px，超出 24px 容差），后续工具折叠与
+        # 终渲染分拍收缩会让最后一段回复被挤到视口下方，且残留的收缩保位垫高会
+        # 在最后卡片下方垫出大片空白。这里按跟底/近底语义显式收敛，深翻历史不打扰。
+        self._settle_bottom_after_manual_stop()
+
         # 优先显示中止提示，让用户立即感知到操作已生效
         InfoBar.warning(
             title="已中止",
@@ -30809,6 +30816,63 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         if finalize_in_background:
             self._launch_background_finalize()
+
+    def _settle_bottom_after_manual_stop(self):
+        """手动终止后的底部置底收敛（不影响深翻历史阅读的用户）。
+
+        - 原本处于底部跟随态，或在最新回复尾部附近（距真实内容底不超过一屏，
+          且非刚用滚轮向上翻页的离开锁定）：释放尾部收缩保位垫高、清掉
+          会把视口拉回旧位的阅读锚点，启用 sticky 置底追平工具折叠与
+          延迟终渲染（含 700ms 终渲染高度自检）带来的多拍高度变化。
+          sticky 窗口内用户一旦向上滚或点其它位置，现有 _should_follow_bottom
+          守卫会立即终止程序置底，不跟用户争位置。
+        - 用户明确向上翻阅历史（距底超过一屏或主动上滚锁定）且原本就不在
+          跟底态：保持其阅读位置，不抢视口。
+        """
+        if getattr(self, "_is_destroyed", False):
+            return
+        try:
+            area = self.chat_scroll_area
+        except (AttributeError, RuntimeError):
+            return
+        if area is None:
+            return
+        try:
+            bar = area.verticalScrollBar()
+            viewport_h = int(area.viewport().height())
+            landed_val = self._landed_bottom_value()
+            value = int(bar.value())
+            wheel_up = bool(self.__dict__.get("_history_wheel_up"))
+            # 容器若带有收缩保位 minimumHeight 垫高，landed/bar.maximum 会被撑高，
+            # 使正看着卡片尾部的视口量出「假的超大离底距」。自然内容底则不含这份垫高，
+            # 用它同时评估一次「真实内容底」的离底距离，更准确反映用户视野位置。
+            container = area.widget()
+            natural_h = int(container.sizeHint().height()) if container is not None else 0
+            natural_max_value = max(bar.minimum(), natural_h - viewport_h)
+            near_span = max(viewport_h, 240)
+            # 下边界 = 目标底 value。value 越小离底越远（上方），越大越接近底。
+            near_by_landed = (landed_val - value) <= near_span and (value - landed_val) <= 48
+            near_by_natural = (natural_max_value - value) <= near_span and (value - natural_max_value) <= 48
+            near_bottom = (near_by_landed or near_by_natural) and not wheel_up
+        except (AttributeError, RuntimeError):
+            return
+        if self._is_jump_scroll_locked() or self.__dict__.get("_thumb_dragging"):
+            return
+        following = bool(self._should_follow_bottom())
+        if not following and not near_bottom:
+            return
+
+        # 需要停止前累计的阅读锚点随之失效，避免 _on_scroll_range_changed
+        # 把 newly-landed 的贴底重新覆写回 _restore_reading_offset。
+        if self.__dict__.get("_viewport_reading_anchor"):
+            self._forget_reading_offset()
+        self._history_wheel_up = False
+        self._user_intentionally_away_from_bottom = False
+        self._release_viewport_hold()
+        self._scroll_max_cache = None
+        # 覆盖 v2 立即收尾 (~0-100ms)、常规坞态 defer render (280ms) 与
+        # finish_measure 自检 (700ms + 后续 WM/字体回流)，2.6s 足够收敛。
+        self._scroll_to_bottom(sticky_ms=2600)
 
     def _launch_background_finalize(self):
         """主线程领取本轮已取消的 worker，后台等待并取回中断消息。"""

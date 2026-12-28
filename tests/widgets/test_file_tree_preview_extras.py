@@ -576,6 +576,61 @@ class TestMediaAndRichKinds:
             page.deleteLater()
             QApplication.processEvents()
 
+    def test_gif_animates_in_image_view_and_releases_on_switch(self, tmp_path):
+        from PyQt5.QtGui import QMovie
+        from PyQt5.QtTest import QSignalSpy
+
+        # 两帧循环 GIF，无需 Pillow 或 Servo。
+        path = tmp_path / "动图 #1.GIF"
+        path.write_bytes(
+            bytes.fromhex(
+                "4749463839610200020081000012ab3400000000000000000021ff0b4e45545343415045322e300301000000"
+                "21f904000c0000002c000000000200020000080600010804101000"
+                "21f904010c0001002c000000000200020081be41760000000000000000000806000108041010003b"
+            )
+        )
+        page = self._page()
+        try:
+            assert page.load(str(path))
+            view = page._image_view
+            assert page._content.currentWidget() is view and page._md_web is None
+            movie = view._movie
+            assert movie.cacheMode() == QMovie.CacheNone
+            assert movie.state() == QMovie.Paused
+            page.show()
+            view.zoom_in()
+            first = view._pixmap.toImage().pixelColor(0, 0)
+            assert QSignalSpy(movie.frameChanged).wait(1500)
+            assert view._pixmap.toImage().pixelColor(0, 0) != first
+            assert view.zoom == 1.25
+            page.hide()
+            assert movie.state() == QMovie.Paused
+            page.show()
+            assert movie.state() == QMovie.Running
+            static = tmp_path / "frame.png"
+            assert view._pixmap.save(str(static))
+            assert page.load(str(static))
+            assert movie.state() == QMovie.NotRunning
+            assert view._movie is None and view.has_image()
+        finally:
+            page.close()
+            page.deleteLater()
+
+    def test_bad_or_oversized_gif_shows_error(self, tmp_path, monkeypatch):
+        path = tmp_path / "bad.gif"
+        path.write_bytes(b"invalid")
+        page = self._page()
+        try:
+            assert not page.load(str(path))
+            assert page._content.currentWidget().isAncestorOf(page._msg_label)
+            assert page._image_view._movie is None
+            monkeypatch.setattr(preview_mod, "IMAGE_MAX_BYTES", 1)
+            assert not page.load(str(path))
+            assert "图片过大" in page._msg_label.text()
+            assert page._image_view._movie is None
+        finally:
+            page.deleteLater()
+
     def test_video_and_audio_use_qt_player(self, tmp_path):
         video = tmp_path / "clip.mp4"
         video.write_bytes(b"\x00" * 64)

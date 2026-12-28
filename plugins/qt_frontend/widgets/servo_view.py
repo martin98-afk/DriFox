@@ -927,6 +927,38 @@ class _ChatServoProcess(_ServoProcess):
                 view._fail(f"Servo 渲染协议错误（{exc}）")
 
 
+class _SelectPopupFilter(QObject):
+    """非模态单选下拉的关闭守卫（外部点击、Esc、切换另一下拉时关闭并回执取消）。
+
+    macOS 上 ``QDialog.open()`` 会把 ``Qt.Popup`` 转成窗口 Sheet 导致锁死在父窗口居中；
+    改用非模态 ``dialog.show()`` 保持 ``Qt.Popup | Qt.FramelessWindowHint`` 后，需要补齐关闭回执，
+    以清除 Servo 网页端 ``select:open`` 状态并归还键盘焦点。除 Esc 外不吞正常鼠标事件，
+    让点击自然地落到下层控件（例如直接点击另一个下拉即可打开新下拉）。
+    """
+
+    def __init__(self, dialog, owner: "ServoView"):
+        super().__init__(dialog)
+        self._dialog = dialog
+        self._owner = owner
+
+    def detach(self) -> None:
+        QCoreApplication.instance().removeEventFilter(self)
+
+    def eventFilter(self, obj, ev) -> bool:
+        t = ev.type()
+        d = self._dialog
+        if t == QEvent.MouseButtonPress:
+            if not d.frameGeometry().contains(ev.globalPos()):
+                if d.isVisible() and not sip.isdeleted(d):
+                    d.reject()
+            return False
+        if t == QEvent.KeyPress and ev.key() == Qt.Key_Escape and not ev.isAutoRepeat():
+            if d.isVisible() and not sip.isdeleted(d):
+                d.reject()
+            return True
+        return False
+
+
 class ServoView(QWidget):
     _manage_hidden_frame_pause = True
     _preview_splitter_resize = True
@@ -1607,23 +1639,63 @@ class ServoView(QWidget):
             x, y, width, height = event["rect"]
             scale = self.devicePixelRatioF()
             event = dict(event, anchor=[x / scale, self._paint_y + y / scale, width / scale, height / scale])
+        is_single_select_popup = (
+            event["kind"] == "select" and bool(event.get("anchor")) and not event.get("multiple", False)
+        )
+        if is_single_select_popup:
+            # Keep at most one anchored single-select popup alive on this view.
+            # Identify the exact triggering point so an old popup rejected by this click retires its reply
+            # without claiming the new call, and prevent stale closed popups from reporting results.
+            for old_d in list(self._dialogs.values()):
+                if old_d.property("_servo_select_popup") and old_d.isVisible():
+                    self._retire_popup_dialog(old_d, key=None)
+                    old_d.reject()
+
         from .servo_controls import page_dialog
+
+        is_select_popup = (
+            event["kind"] == "select" and bool(event.get("anchor")) and not event.get("multiple", False)
+        )
+        if is_select_popup:
+            # Anchored single-select menus are singletons: replace any existing open select popup before showing the new one.
+            for old_key, old_d in list(self._dialogs.items()):
+                if old_d.property("_servo_select_popup") and not sip.isdeleted(old_d):
+                    old_d.reject()
 
         dialog, read = page_dialog(self, event)
         self._dialogs[key] = dialog
+        pop_filter = None
 
         def finished(result):
-            if self._dialogs.pop(key, None) is dialog:
-                self._send("control_reply", key=key, value=read() if result else None)
+            nonlocal pop_filter
+            if pop_filter is not None:
+                pop_filter.detach()
+                pop_filter.deleteLater()
+                pop_filter = None
+            if self._dialogs.get(key) is dialog:
+                self._dialogs.pop(key, None)
+                # For single-select popups, always report current selection on close (even cancel)
+                # because Rust drops null replies without resetting <select>'s :open state.
+                value = read() if result or is_select_popup else None
+                self._send("control_reply", key=key, value=value)
                 if not self._dialogs:
                     self._send("focus", focused=self.hasFocus())
             dialog.deleteLater()
 
         dialog.finished.connect(finished)
-        dialog.open()
         popup_pos = getattr(dialog, "_servo_popup_pos", None)
-        if popup_pos is not None:
-            dialog.move(*popup_pos)
+        if is_select_popup:
+            dialog.setWindowModality(Qt.NonModal)
+            pop_filter = _SelectPopupFilter(dialog, self)
+            QCoreApplication.instance().installEventFilter(pop_filter)
+            dialog.show()
+            dialog.raise_()
+            if popup_pos is not None:
+                dialog.move(*popup_pos)
+        else:
+            dialog.open()
+            if popup_pos is not None:
+                dialog.move(*popup_pos)
 
     def _hide_control(self, key):
         if self._ime and self._ime["id"] == key:
@@ -1632,8 +1704,12 @@ class ServoView(QWidget):
             if not getattr(self, "_hold_input_method", False):
                 self.setAttribute(Qt.WA_InputMethodEnabled, False)
             QGuiApplication.inputMethod().update(Qt.ImQueryAll)
-        dialog = self._dialogs.pop(key, None)
+        dialog = self._dialogs.get(key)
         if dialog is not None:
+            if dialog.property("_servo_select_popup"):
+                self._dialogs.pop(key, None)
+            else:
+                self._dialogs.pop(key, None)
             dialog.reject()
 
     def _locate(self, key, watch):

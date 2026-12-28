@@ -50,6 +50,7 @@ from PyQt5.QtGui import (
     QIcon,
     QImageReader,
     QKeySequence,
+    QMovie,
     QPainter,
     QPalette,
     QPixmap,
@@ -166,9 +167,9 @@ _MINDMAP_EXTS = {".mm", ".opml", ".xmind"}
 _MD_CYCLE = {"render": "source_hl", "source_hl": "source_plain", "source_plain": "render"}
 # 渲染态走插件 WebView 的类型；媒体只读渲染类型；文本类（可读/可编辑）类型
 _RICH_KINDS = ("markdown", "html", "svg", "csv", "json")
-_MEDIA_KINDS = ("video", "audio", "model", "mindmap", "gif")
+_IMAGE_KINDS = ("image", "gif")
 _PLAYER_KINDS = ("video", "audio")  # QtMultimedia 播放（Servo 无媒体后端）
-_WEB_MEDIA_KINDS = ("model", "mindmap", "gif")  # WebView 渲染的媒体类型
+_WEB_MEDIA_KINDS = ("model", "mindmap")  # WebView 渲染的媒体类型
 _TEXT_KINDS = ("text", "markdown", "html", "svg", "csv", "json")
 
 # 预览页 _content 页索引
@@ -199,7 +200,6 @@ def _image_exts() -> frozenset:
 
 
 _IMAGE_EXTS = _image_exts()
-# GIF 走 WebView 保动画（QImage 只出首帧）
 _GIF_EXTS = {".gif"}
 
 
@@ -215,7 +215,7 @@ def detect_kind(path: str) -> str:
     # SVG 优先于图片：Qt 图片渲染不支持完整 SVG（滤镜/文字/脚本），走 WebView
     if ext in _SVG_EXTS:
         return "svg"
-    # GIF 走 WebView：QImage 只能出首帧，WebView 保留多帧动画
+    # GIF 先于通用图片识别，交给 QMovie 按帧解码。
     if ext in _GIF_EXTS:
         return "gif"
     if ext in _IMAGE_EXTS:
@@ -315,8 +315,8 @@ def read_text(path: str) -> Tuple[str, str]:
     return text, hint
 
 
-def read_image(path: str) -> Tuple[QPixmap, str]:
-    """读图片，返回 (pixmap, 缩放提示)。超限或解码失败抛 ``ValueError``。"""
+def _image_reader(path: str) -> Tuple[QImageReader, str]:
+    """静图和动图共用文件大小限制和缩放策略。"""
     size = os.path.getsize(path)
     if size > IMAGE_MAX_BYTES:
         raise ValueError(f"图片过大（{size / 1024 / 1024:.1f} MB），请用默认程序打开")
@@ -331,6 +331,12 @@ def read_image(path: str) -> Tuple[QPixmap, str]:
             scale = IMAGE_MAX_SIDE / float(max(w, h))
             reader.setScaledSize(QSize(max(1, int(w * scale)), max(1, int(h * scale))))
             hint = f"图片尺寸 {w}×{h}，已缩小载入"
+    return reader, hint
+
+
+def read_image(path: str) -> Tuple[QPixmap, str]:
+    """读图片，返回 (pixmap, 缩放提示)。超限或解码失败抛 ``ValueError``。"""
+    reader, hint = _image_reader(path)
     image = reader.read()
     if image.isNull():
         raise ValueError(reader.errorString() or "无法读取该图片")
@@ -959,6 +965,7 @@ class _ImageView(QWidget):
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self._pixmap = QPixmap()
+        self._movie: Optional[QMovie] = None
         self._zoom = 1.0
         self._offset = QPointF(0.0, 0.0)
         self._drag_origin: Optional[QPoint] = None
@@ -973,7 +980,46 @@ class _ImageView(QWidget):
 
     # ── 状态 ──
 
+    def set_gif(self, path: str) -> str:
+        reader, hint = _image_reader(path)
+        movie = QMovie(path, b"gif", self)
+        # 逐帧读取，避免长动图的全部解码帧常驻内存。
+        movie.setCacheMode(QMovie.CacheNone)
+        if reader.scaledSize().isValid():
+            movie.setScaledSize(reader.scaledSize())
+        movie.start()
+        first = movie.currentPixmap()
+        if first.isNull():
+            movie.deleteLater()
+            raise ValueError(movie.lastErrorString() or "无法读取该 GIF")
+        self.set_pixmap(first)
+        self._movie = movie
+        movie.frameChanged.connect(self._on_gif_frame)
+        if not self.isVisible():
+            movie.setPaused(True)
+        return hint
+
+    def _on_gif_frame(self, _frame: int) -> None:
+        if self._movie is not None:
+            # 换帧保留用户的缩放和平移。
+            self._pixmap = self._movie.currentPixmap()
+            self.update()
+
+    def hideEvent(self, event):  # noqa: N802
+        if self._movie is not None and self._movie.state() == QMovie.Running:
+            self._movie.setPaused(True)
+        super().hideEvent(event)
+
+    def showEvent(self, event):  # noqa: N802
+        super().showEvent(event)
+        if self._movie is not None and self._movie.state() == QMovie.Paused:
+            self._movie.setPaused(False)
+
     def set_pixmap(self, pixmap: QPixmap) -> None:
+        if self._movie is not None:
+            self._movie.stop()
+            self._movie.deleteLater()
+            self._movie = None
         self._pixmap = pixmap
         self._zoom = 1.0
         self._offset = QPointF(0.0, 0.0)
@@ -2856,7 +2902,7 @@ class FilePreviewPage(QWidget):
         self._md_skipped = ""
         self._md_source_loaded = False
         # 切到不需要 WebView 的文件：释放旧 WebView（关闭共享 Servo 视图，释放页面内存）
-        if self._kind not in _RICH_KINDS and self._kind not in _MEDIA_KINDS:
+        if self._kind not in _RICH_KINDS and self._kind not in _WEB_MEDIA_KINDS:
             self._release_md_web()
             self._md_web_released = False
         # 新文件：旧差异一律作废（差异属于上一个文件），由调用方随后投递
@@ -2867,7 +2913,7 @@ class FilePreviewPage(QWidget):
         self._name_label.setText(name)
         self._name_label.setToolTip(path)
         self._set_hint("")
-        self._set_zoom_visible(self._kind == "image")
+        self._set_zoom_visible(self._kind in _IMAGE_KINDS)
         self._set_text_controls_visible(text_like)
         # 诊断：右上角按钮消失问题取证（定位后移除）
         logger.info(
@@ -2879,19 +2925,19 @@ class FilePreviewPage(QWidget):
         QTimer.singleShot(0, lambda p=path: self._refresh_opener_icon(p))
 
         if self._kind in _PLAYER_KINDS:
-            # 视频/音频：QtMultimedia 播放（Servo 无媒体后端）
-            self._release_md_web()
-            self._md_web_released = False
             self._media_view.load(path, self._kind)
             self._content.setCurrentIndex(_PAGE_PLAYER)
             return True
-        if self._kind == "image":
+        if self._kind in _IMAGE_KINDS:
             try:
-                pixmap, hint = read_image(path)
+                if self._kind == "gif":
+                    hint = self._image_view.set_gif(path)
+                else:
+                    pixmap, hint = read_image(path)
+                    self._image_view.set_pixmap(pixmap)
             except Exception as e:  # noqa: BLE001 — 磁盘/解码异常统一转提示
                 self._show_message(f"⚠️ {e}")
                 return False
-            self._image_view.set_pixmap(pixmap)
             self._content.setCurrentIndex(0)
             self._set_hint(hint)
             return True
@@ -2964,7 +3010,7 @@ class FilePreviewPage(QWidget):
     def set_zoom_label_visible(self, enabled: bool) -> None:
         """百分比标签开关：全局面板开（宽裕），卡片内页关（窄栏优先留给文件名）"""
         self._zoom_label_enabled = bool(enabled)
-        self._zoom_label.setVisible(self._zoom_label_enabled and self._kind == "image")
+        self._zoom_label.setVisible(self._zoom_label_enabled and self._kind in _IMAGE_KINDS)
 
     # ── 缩放（顶栏 / 键盘 / 全局面板共用） ──
 
@@ -3853,9 +3899,6 @@ class FilePreviewPage(QWidget):
             return
         web = self._ensure_md_web()
         if web is None:
-            if self._kind == "gif":
-                self._render_gif_static()
-                return
             self._show_message("⚠️ 该文件需要 Servo 渲染（当前环境不可用），请用默认程序打开")
             return
         self._md_stack.setCurrentWidget(web)
@@ -3863,18 +3906,6 @@ class FilePreviewPage(QWidget):
         self._md_web_released = False
         self._md_render_key = self._theme_key()
         web.setHtml(html, QUrl.fromLocalFile(os.path.dirname(path) + os.sep))
-
-    def _render_gif_static(self) -> None:
-        """GIF 兑底：Servo 不可用/渲染失败时用 QImage 显示静态首帧"""
-        try:
-            pixmap, hint = read_image(self._path)
-        except Exception as e:  # noqa: BLE001
-            self._show_message(f"⚠️ {e}")
-            return
-        self._image_view.set_pixmap(pixmap)
-        self._content.setCurrentIndex(0)
-        self._set_zoom_visible(True)
-        self._set_hint(hint)
 
     def _theme_key(self) -> Tuple:
         """影响渲染产出外观的主题要素（判断是否需要重渲染）"""
@@ -3919,9 +3950,6 @@ class FilePreviewPage(QWidget):
             return
         self._md_web_ok = False
         self._md_web_disabled = True
-        if self._kind == "gif":
-            self._render_gif_static()
-            return
         if self._kind in _WEB_MEDIA_KINDS:
             self._show_message("⚠️ 当前环境无法用 Servo 渲染该文件，请用默认程序打开")
             return
