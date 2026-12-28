@@ -898,6 +898,8 @@ class MessageCard(SimpleCardWidget):
             self._footer_bar.setMinimumHeight(self._assistant_action_btns.sizeHint().height() + 6)
         if self._error_card is not None:
             self._error_card.refresh_theme()
+        if self._retry_status_widget is not None:
+            self._refresh_retry_status_style()
         # 更新头像
         if hasattr(self, "_av_label"):
             set_style_sheet_if_changed(self._av_label, self._build_avatar_style())
@@ -2871,70 +2873,53 @@ class MessageCard(SimpleCardWidget):
     def _ensure_retry_status_bar(self):
         if self._retry_status_widget is not None:
             return
-        self._retry_status_widget = QWidget(self)
-        self._retry_status_widget.setVisible(False)
+        self._retry_status_widget = QFrame(self)
+        self._retry_status_widget.setObjectName("retryStatus")
+        self._retry_status_widget.setAttribute(Qt.WA_StyledBackground, True)
+        self._retry_status_widget.hide()
         retry_layout = QHBoxLayout(self._retry_status_widget)
-        retry_layout.setContentsMargins(12, 6, 12, 6)
+        retry_layout.setContentsMargins(12, 8, 12, 8)
         retry_layout.setSpacing(8)
-        self._retry_status_widget.setStyleSheet(
-            """
-            QWidget {
-                background: rgba(255, 40, 40, 0.08);
-                border-top: 1px solid rgba(255, 60, 60, 0.2);
-                border-radius: 0px;
-            }
-            """
-        )
-        # 旋转图标（CSS动画模拟）
-        self._retry_spinner = QLabel("⟳", self)
-        self._retry_spinner.setStyleSheet(
-            f"""
-            QLabel {{
-                color: rgba(255, 80, 80, 0.8);
-                font-size: {scale_font_size(14)}px;
-                font-weight: bold;
-            }}
-            """
-        )
+        self._retry_spinner = QLabel("⟳", self._retry_status_widget)
+        self._retry_spinner.setObjectName("retryStatusIcon")
         retry_layout.addWidget(self._retry_spinner)
-        # 错误类型
-        self._retry_type_label = QLabel("", self)
-        self._retry_type_label.setStyleSheet(
-            f"""
-            QLabel {{
-                color: #ff6b6b;
-                font-size: {scale_font_size(12)}px;
-                font-weight: 600;
-            }}
-            """
-        )
+        self._retry_type_label = QLabel(self._retry_status_widget)
+        self._retry_type_label.setObjectName("retryStatusTitle")
         retry_layout.addWidget(self._retry_type_label)
-        # 重试次数
-        self._retry_attempt_label = QLabel("", self)
-        self._retry_attempt_label.setStyleSheet(
-            f"""
-            QLabel {{
-                color: #ffaa44;
-                font-size: {scale_font_size(12)}px;
-            }}
-            """
-        )
+        self._retry_attempt_label = QLabel(self._retry_status_widget)
         retry_layout.addWidget(self._retry_attempt_label)
         retry_layout.addStretch()
-        # 等待倒计时
-        self._retry_wait_label = QLabel("", self)
-        self._retry_wait_label.setStyleSheet(
-            f"""
-            QLabel {{
-                color: #888;
-                font-size: {scale_font_size(11)}px;
-            }}
-            """
-        )
+        self._retry_wait_label = QLabel(self._retry_status_widget)
         retry_layout.addWidget(self._retry_wait_label)
+        self._refresh_retry_status_style()
         main = self.layout()
         anchor = self.__dict__.get("options_widget") or self.__dict__.get("resize_placeholder") or self._details_anchor
         main.insertWidget(main.indexOf(anchor) + 1, self._retry_status_widget)
+
+    def _refresh_retry_status_style(self):
+        from .error_card import error_notice_colors
+
+        colors = error_notice_colors()
+        self._retry_status_widget.setStyleSheet(
+            f"""
+            QFrame#retryStatus {{
+                background-color: {colors.bg};
+                border: 1px solid {colors.border};
+                border-radius: 8px;
+            }}
+            QFrame#retryStatus QLabel {{
+                background: transparent;
+                border: none;
+                color: {colors.summary};
+                font-size: {scale_font_size(12)}px;
+                {get_font_family_css()}
+            }}
+            QFrame#retryStatus QLabel#retryStatusIcon {{
+                color: {colors.accent}; font-size: {scale_font_size(14)}px;
+            }}
+            QFrame#retryStatus QLabel#retryStatusTitle {{ color: {colors.title}; font-weight: 600; }}
+            """
+        )
 
     def start_streaming_anim(self):
         if self._streaming:
@@ -3000,8 +2985,8 @@ class MessageCard(SimpleCardWidget):
                 bubble.set_bubble_color(bg or self._base_bg)
                 bubble.set_border_color(Colors.BORDER)
             return
-        if self.role in ("assistant", "welcome") and not self.error:
-            # 常规回复直接铺在会话背景上，保留原容器承载工具、内嵌面板和恢复提示。
+        if self.role == "assistant" or (self.role == "welcome" and not self.error):
+            # 助手正文始终开放式，网络错误由正文下方的独立卡片展示。
             self.setStyleSheet(
                 """
                 CardWidget {
@@ -3302,6 +3287,8 @@ class MessageCard(SimpleCardWidget):
             self._dismiss_waiting_indicator()
             self._retrying = False
             self._stop_existing_timer("_anim_timer")
+            if self._retry_status_widget is not None:
+                self._retry_status_widget.hide()
             self._show_error_card(error_message)
             # 检测深浅色模式，选择合适背景
             try:
@@ -3318,7 +3305,10 @@ class MessageCard(SimpleCardWidget):
             if self._retry_status_widget is not None:
                 self._retry_status_widget.hide()
             bd, bg = self._base_border, self._base_bg
-        self._apply_card_style(border=bd, bg=bg)
+        if self.role == "assistant":
+            self._apply_card_style()
+        else:
+            self._apply_card_style(border=bd, bg=bg)
 
     def _ensure_error_card(self):
         """懒创建独立错误卡片（正文之后、页脚之前，与重试状态栏同位）。"""
