@@ -20,6 +20,7 @@ CONTAINER_LABELS = {
     "top": "上方",
     "full": "聊天区",
     "completion": "输入框上方",
+    "window": "独立窗口",
 }
 
 # UI 扩展点槽位 → 界面位置显示名

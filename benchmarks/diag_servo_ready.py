@@ -24,43 +24,6 @@ def log(msg):
     print(f"[diag] {msg}", file=sys.stderr, flush=True)
 
 
-_EXPERIMENT_DONE = {"done": False}
-
-
-def patch_windows_experiments(receiver, c):
-    """首帧时用真实 DXGI 句柄试多组 pbuffer 属性，定位 eglCreatePbufferFromClientBuffer 失败原因。"""
-    orig = receiver._receive_windows
-
-    def experimental(width, height, event):
-        handle = int(event.get("handle", 0))
-        if handle and not _EXPERIMENT_DONE["done"]:
-            _EXPERIMENT_DONE["done"] = True
-            egl = receiver._egl
-            display = receiver._display
-            config = receiver._config
-            egl.eglCreatePbufferFromClientBuffer.restype = c.c_void_p
-            egl.eglCreatePbufferFromClientBuffer.argtypes = [
-                c.c_void_p, c.c_uint, c.c_void_p, c.c_void_p, c.POINTER(c.c_int),
-            ]
-            egl.eglGetError.restype = c.c_uint
-            egl.eglDestroySurface.argtypes = [c.c_void_p, c.c_void_p]
-            egl.eglDestroySurface.restype = c.c_uint
-            log(f"  raw event keys={sorted(event.keys())} handle=0x{handle:X} ({handle})")
-            attrs = (c.c_int * 9)(0x3057, width, 0x3056, height, 0x3080, 0x305E, 0x3081, 0x305F, 0x3038)
-            for buftype in (0x33A0, 0x33A1, 0x33A2, 0x33A3, 0x33A8, 0x3400, 0x3500, 0x30001):
-                egl.eglGetError()
-                surf = egl.eglCreatePbufferFromClientBuffer(
-                    display, buftype, c.c_void_p(handle), config, attrs,
-                )
-                err = egl.eglGetError()
-                log(f"  buftype=0x{buftype:X}: surf={surf} err=0x{err:04X}")
-                if surf:
-                    egl.eglDestroySurface(display, surf)
-        return orig(width, height, event)
-
-    receiver._receive_windows = experimental
-
-
 def worker(name):
     import ctypes as c
     from PyQt5.QtCore import QCoreApplication, QEventLoop, QTimer, Qt
@@ -122,8 +85,8 @@ def worker(name):
                 orig_init(self, *a, **k)
                 receiver_trace.append("ok")
                 log("SurfaceReceiver.__init__ ok")
-                if getattr(self, "_kind", "") == "win32":
-                    patch_windows_experiments(self, c)
+                # buftype 实验访问旧 _config 属性，重构后已失效；直接走真实路径，
+                # 真实错误由 loguru WARNING（_import_windows 的 OSError）捕获。
             except Exception as exc:
                 receiver_trace.append(f"{type(exc).__name__}: {exc}")
                 log(f"SurfaceReceiver.__init__ failed: {exc}")

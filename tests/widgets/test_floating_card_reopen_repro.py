@@ -489,23 +489,41 @@ def test_dock_drag_threshold_cancel_and_release(qtbot):
     start = grip.mapToGlobal(grip.rect().center())
     assert tm.childAt(tm.mapFromGlobal(start)) is grip
     right = tm.mapToGlobal(QPoint(tm.width() - 50, tm.height() // 2))
-    outside = tm.mapToGlobal(QPoint(-10, 30))
+    outside = tm.frameGeometry().topLeft() + QPoint(-30, 100)
     _drag_event(grip, QEvent.Type.MouseButtonPress, start)
     _drag_event(grip, QEvent.Type.MouseMove, start + QPoint(1, 0))
     assert grip._preview is None
-    _drag_event(grip, QEvent.Type.MouseMove, right)
-    assert grip._preview is not None and grip._preview.target == "right"
+    _drag_event(grip, QEvent.Type.MouseMove, outside)
+    assert grip._preview is not None and grip._preview.target == "window"
     qtbot.keyClick(card.editor, Qt.Key.Key_Escape)
     assert grip._preview is None
-    _drag_event(grip, QEvent.Type.MouseButtonRelease, right)
-    assert reg.get_floating_cards()[cid].container == "left"
+    _drag_event(grip, QEvent.Type.MouseButtonRelease, outside)
+    assert reg.card_placement(cid) == "left"
+    assert not reg.get_open_windows()
 
-    for target in (outside, right):
-        _drag_event(grip, QEvent.Type.MouseButtonPress, start)
-        _drag_event(grip, QEvent.Type.MouseMove, right)
-        _drag_event(grip, QEvent.Type.MouseButtonRelease, target)
-        assert grip._preview is None
-        assert reg.get_floating_cards()[cid].container == ("left" if target == outside else "right")
+    _drag_event(grip, QEvent.Type.MouseButtonPress, start)
+    _drag_event(grip, QEvent.Type.MouseMove, right)
+    assert grip._preview is not None and grip._preview.target == "right"
+    _drag_event(grip, QEvent.Type.MouseButtonRelease, outside)
+    assert grip._preview is None
+    key = reg._dock_key(card)
+    win = reg.get_open_windows()[key]
+    qtbot.waitUntil(lambda: win.isVisible() and card.isVisible())
+    assert win.isWindow() and win is not tm and card.window() is win
+    assert reg.card_placement(cid) == "window"
+    assert not tm._left_card_container.isAncestorOf(card)
+    assert reg.get_floating_card_widget(cid) is card
+    assert card.editor.text() == "草稿" and card.opens == 1
+    reg.reveal_floating_card(cid)
+    assert reg.get_open_windows()[key] is win
+
+    start = grip.mapToGlobal(grip.rect().center())
+    _drag_event(grip, QEvent.Type.MouseButtonPress, start)
+    _drag_event(grip, QEvent.Type.MouseMove, right)
+    _drag_event(grip, QEvent.Type.MouseButtonRelease, right)
+    assert grip._preview is None
+    assert key not in reg.get_open_windows()
+    assert reg.get_floating_cards()[cid].container == "right"
     qtbot.waitUntil(lambda: tm.workbench_panel.has_card_tab(cid) and grip.isVisible())
     qtbot.keyClick(grip, Qt.Key.Key_Down)
     qtbot.waitUntil(lambda: card.isVisible() and card.width() > 80)
@@ -886,6 +904,32 @@ def test_unopened_window_entry_docks_without_showing_shell(qtbot, monkeypatch):
     assert reg.close_window("viewer")
     assert reg.open_window("viewer", main_widget=chat) is not None
     assert reg.close_window("viewer")
+    tm.set_workbench_visible(False)
+
+
+def test_detached_workbench_tab_keeps_close_confirmation_and_scope(qtbot):
+    tm, reg = _make_env("left", "unused")
+    card = _EditorCard()
+    decisions = [False, True]
+    assert reg.open_workbench_plugin_tab("test-plugin", "draft", "草稿", card, on_close=lambda: decisions.pop(0))
+    key = reg._plugin_tab_key("test-plugin", "draft")
+    qtbot.waitUntil(lambda: card.isVisible() and card.width() > 80)
+    card.editor.setText("未保存")
+    grip = card.findChild(CardDockHandle)
+    assert grip is not None
+    qtbot.keyClick(grip, Qt.Key.Key_Return)
+    win = reg.get_open_windows()[key]
+    assert not tm.workbench_panel.has_card_tab(key)
+    assert card.window() is win and card.editor.text() == "未保存"
+    reg.sync_floating_cards_to_tab("winB")
+    reg.sync_floating_cards_to_tab("winA")
+    assert card.window() is win and not tm.workbench_panel.has_card_tab(key)
+    assert not win.close() and win.isVisible()
+    assert win.close()
+    assert key not in reg.get_open_windows()
+    assert key not in reg._plugin_tabs
+    _assert_deleted(qtbot, card)
+    _assert_deleted(qtbot, win)
     tm.set_workbench_visible(False)
 
 

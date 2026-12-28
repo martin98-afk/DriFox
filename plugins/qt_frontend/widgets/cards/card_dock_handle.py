@@ -64,11 +64,12 @@ class _DockPreview(QWidget):
         "modify": "修改",
     }
 
-    def __init__(self, window, home="", *, allow_modify=False, allow_move=True):
+    def __init__(self, window, home="", *, allow_modify=False, allow_move=True, allow_detach=False):
         super().__init__(window)
         self._home = home
         self._allow_modify = allow_modify
         self._allow_move = allow_move
+        self._allow_detach = allow_move and allow_detach
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.setGeometry(window.rect())
         self.target = ""
@@ -123,18 +124,24 @@ class _DockPreview(QWidget):
 
     def _set_lift(self, value):
         self._lift = value
-        if self.target:
+        if self.target in self._areas:
             center = self._areas[self.target].center()
             self.update(center.x() - 115, center.y() - 26, 230, 52)
 
+    def outside_window(self, global_pos: QPoint) -> bool:
+        # 原生窗口边框内的空白仍是取消区，不算拖出窗口。
+        return self._allow_detach and not self.window().frameGeometry().contains(global_pos)
+
     def point_at(self, global_pos: QPoint) -> str:
         pos = self.mapFromGlobal(global_pos)
-        target = next((name for name, rect in self._areas.items() if rect.contains(pos)), "")
+        target = "window" if self.outside_window(global_pos) else next(
+            (name for name, rect in self._areas.items() if rect.contains(pos)), ""
+        )
         if target != self.target:
             # 立即命中，只有旧/新落点重绘。动画只更新提示块，不重刷整窗 Web 内容。
             dirty = QRegion()
             for name in (self.target, target):
-                if name:
+                if name in self._areas:
                     dirty |= QRegion(self._areas[name])
             self.target = target
             self._feedback.stop()
@@ -428,7 +435,7 @@ class _DragCard(QWidget):
 class PluginEntryDrag(QObject):
     """长按起拖后，由宿主接管落点，不依赖原按钮继续可见。"""
 
-    def __init__(self, host, start, title, on_drop, *, home="", allow_move=True):
+    def __init__(self, host, start, title, on_drop, *, home="", allow_move=True, on_detach=None):
         previous = getattr(host, "_plugin_entry_drag", None)
         if previous is not None:
             previous.cancel()
@@ -436,7 +443,10 @@ class PluginEntryDrag(QObject):
         self._host = host
         self._start = QPoint(start)
         self._on_drop = on_drop
-        self._preview = _DockPreview(host, home, allow_modify=True, allow_move=allow_move)
+        self._on_detach = on_detach
+        self._preview = _DockPreview(
+            host, home, allow_modify=True, allow_move=allow_move, allow_detach=on_detach is not None
+        )
         self._thumbnail = _DragCard(host, None, title)
         self._follow(start)
         host._plugin_entry_drag = self
@@ -462,12 +472,16 @@ class PluginEntryDrag(QObject):
             else:
                 self.cancel()
         elif kind == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
-            target = self._preview.point_at(event.globalPos())
-            moved = (event.globalPos() - self._start).manhattanLength() >= QApplication.startDragDistance()
-            on_drop = self._on_drop
+            point = event.globalPos()
+            target = self._preview.point_at(point)
+            moved = (point - self._start).manhattanLength() >= QApplication.startDragDistance()
+            if self._preview.outside_window(point):
+                on_drop, value = self._on_detach, point
+            else:
+                on_drop, value = self._on_drop, target
             self.cancel()
-            if target and moved:
-                QTimer.singleShot(0, lambda: on_drop(target))
+            if target and moved and on_drop is not None:
+                QTimer.singleShot(0, lambda: on_drop(value))
             # 原按钮仍须收到 release，尤其是 Servo 内部的 pointer 状态。
         return False
 
@@ -486,6 +500,7 @@ class CardDockHandle(QWidget):
     """只占卡片顶边的一小段，不劫持 Web 文本拖选、滚动或工作台标签排序。"""
 
     moveRequested = pyqtSignal(str)
+    detachRequested = pyqtSignal(QPoint)
     destroyRequested = pyqtSignal()
     modifyRequested = pyqtSignal()
 
@@ -511,7 +526,8 @@ class CardDockHandle(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.setAccessibleName("移动插件")
         self.setToolTip(
-            "拖动切换位置，按 Esc 取消\n方向键可移到左侧、右侧、下方，↑ 移到聊天区\nDelete 关闭当前页面（销毁实例）"
+            "拖动切换位置，拖出主窗口后松开可弹出，按 Esc 取消\n"
+            "方向键可移到左侧、右侧、下方，↑ 移到聊天区\nEnter 弹出独立窗口，Delete 关闭当前页面"
         )
         if home:
             self.setToolTip(self.toolTip() + "\n按 Home 返回" + _DockPreview._labels[home])
@@ -630,6 +646,9 @@ class CardDockHandle(QWidget):
         ):
             self.destroyRequested.emit()
             return
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter) and event.modifiers() == Qt.NoModifier:
+            self.detachRequested.emit(self.mapToGlobal(self.rect().center()))
+            return
         targets: dict[int, str] = {
             Qt.Key.Key_Left: "left",
             Qt.Key.Key_Right: "right",
@@ -676,7 +695,7 @@ class CardDockHandle(QWidget):
             if host is None or card is None:
                 self._cancel()
                 return
-            self._preview = _DockPreview(host, self._home, allow_modify=self._allow_modify)
+            self._preview = _DockPreview(host, self._home, allow_modify=self._allow_modify, allow_detach=True)
             self._thumbnail = _DragCard(host, card, self.title)
         self._preview.point_at(event.globalPos())
         if self._thumbnail is not None:
@@ -687,9 +706,13 @@ class CardDockHandle(QWidget):
             return
         event = a0
         if event.button() == Qt.MouseButton.LeftButton:
-            target = self._preview.point_at(event.globalPos()) if self._preview else ""
-            self._cancel()
-            if target == "destroy":
+            point = event.globalPos()
+            target = self._preview.point_at(point) if self._preview else ""
+            outside = self._preview is not None and self._preview.outside_window(point)
+            self._cancel(land=not outside)
+            if outside:
+                self.detachRequested.emit(point)
+            elif target == "destroy":
                 self.destroyRequested.emit()
             elif target == "modify":
                 self.modifyRequested.emit()
@@ -703,7 +726,7 @@ class CardDockHandle(QWidget):
         self._opacity = 0.0
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
 
-    def _cancel(self):
+    def _cancel(self, *, land=True):
         if self._start is None:
             return
         self._start = None
@@ -715,7 +738,11 @@ class CardDockHandle(QWidget):
             self._preview.deleteLater()
             self._preview = None
         if self._thumbnail is not None:
-            self._thumbnail.land()
+            if land:
+                self._thumbnail.land()
+            else:
+                self._thumbnail.hide()
+                self._thumbnail.deleteLater()
             self._thumbnail = None
         self.setCursor(Qt.CursorShape.OpenHandCursor)
         self._sync_grip()
