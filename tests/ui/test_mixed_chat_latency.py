@@ -1,5 +1,6 @@
 """离屏主窗口混合压力测试。用假引擎和合成插件复现流式输出期间的重载与页签开关。"""
 
+import gc
 from collections import defaultdict
 from pathlib import Path
 from statistics import median, quantiles
@@ -53,11 +54,24 @@ def test_mixed_chat_latency(flow, tmp_path, monkeypatch):
     samples = defaultdict(list)
     names = [f"perf-mix-{i}" for i in range(48)]
     added = []
+    gc_start = gc_ms = 0.0
+    reloads = []
+
+    def track_gc(phase, info):
+        nonlocal gc_start, gc_ms
+        if phase == "start":
+            gc_start = perf_counter()
+        elif gc_start:
+            gc_ms += (perf_counter() - gc_start) * 1000
+            gc_start = 0.0
 
     def timed(key, fn, *args):
-        start = perf_counter()
+        start, before = perf_counter(), gc_ms
         result = fn(*args)
-        samples[key].append((perf_counter() - start) * 1000)
+        elapsed = (perf_counter() - start) * 1000
+        samples[key].append(elapsed)
+        if key == "reload-large":
+            reloads.append((elapsed, gc_ms - before))
         return result
 
     def beat():
@@ -72,6 +86,7 @@ def test_mixed_chat_latency(flow, tmp_path, monkeypatch):
     timer = QTimer()
     timer.setTimerType(Qt.TimerType.PreciseTimer)
     timer.timeout.connect(beat)
+    gc.callbacks.append(track_gc)
     try:
         tm.resize(1500, 800)
         session.messages = _make_messages(24, True)
@@ -132,10 +147,18 @@ def test_mixed_chat_latency(flow, tmp_path, monkeypatch):
             assert not mw._is_streaming
             assert tm.workbench_panel._tab_order == initial_tabs
         timer.stop()
+        slowest, gc_time = max(reloads)
+        print(f"mixed-slowest-reload total_ms={slowest:.2f} gc_ms={gc_time:.2f}")
         for key, times in samples.items():
             p95 = quantiles(times, n=100, method="inclusive")[94]
-            print(f"mixed-{key} n={len(times)} median_ms={median(times):.2f} p95_ms={p95:.2f} max_ms={max(times):.2f}")
+            # 各操作每轮次数固定，比较最初和最后三轮。心跳按样本数取首尾四分之一。
+            count = len(times) // 4
+            print(
+                f"mixed-{key} n={len(times)} median_ms={median(times):.2f} p95_ms={p95:.2f} max_ms={max(times):.2f} "
+                f"first_median_ms={median(times[:count]):.2f} last_median_ms={median(times[-count:]):.2f}"
+            )
     finally:
+        gc.callbacks.remove(track_gc)
         timer.stop()
         for name in reversed(added):
             reg.unload_plugin(name)

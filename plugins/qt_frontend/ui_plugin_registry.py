@@ -6074,9 +6074,9 @@ class UIPluginRegistry:
         if previous or self.is_loaded(plugin_name):
             self.unload_plugin(plugin_name)
 
-        try:
-            import sys
+        import sys
 
+        try:
             importlib.invalidate_caches()
             module = importlib.util.module_from_spec(spec)
             self._plugin_paths[plugin_name] = str(plugin_path)
