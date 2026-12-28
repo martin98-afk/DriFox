@@ -7996,6 +7996,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             if self._new_chat_is_noop(
                 view, project=project, worktree_path=worktree_path, temp_scope=temp_scope
             ):
+                # 空白页也是一次明确选择，撤销尚未完成的历史读取，避免稍后又跳走。
+                view._pending_history_load = None
+                view._loading_session_id = ""
+                view.__dict__.pop("_pending_history_message_id", None)
                 # 普通新建复用空白页时取消旧的置顶意图，置顶入口会在新建成功后重新设置。
                 draft = view.session_manager.get_current_session()
                 if getattr(draft, "pin_on_first_save", False) or getattr(draft, "sidebar_section_draft", ""):

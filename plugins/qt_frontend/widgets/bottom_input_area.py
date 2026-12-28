@@ -197,8 +197,8 @@ _COMMAND_MENTION_NAME_PROP = QTextFormat.UserProperty + 4
 def _mention_basename(path: str) -> str:
     """兼容跨平台恢复的 Windows 路径，保留本机文件名中的合法反斜线。"""
     if path.startswith("\\\\") or (len(path) > 2 and path[1:3] == ":\\"):
-        return ntpath.basename(path)
-    return os.path.basename(path)
+        return ntpath.basename(path.rstrip("\\/"))
+    return os.path.basename(path.rstrip(os.sep))
 
 
 # ======== 输入框 placeholder 定时轮播 tips ========
@@ -4116,8 +4116,8 @@ class FileMentionObject(QObject, QTextObjectInterface):
     _GAP = 4
     _HEIGHT = 20
     _RADIUS = 6
-    #: 文件名最大像素宽度，超出中间省略（保证胶囊不会宽到撑坏换行）
-    _MAX_TEXT_WIDTH = 96
+    #: 文件名最大像素宽度；None 表示按完整文件名/文件夹名绘制，不做省略
+    _MAX_TEXT_WIDTH: int | None = None
 
     # AppIcon → QIcon 缓存（构造 QIcon 涉及 SVG 解析，绘制期反复调用太贵）
     _icon_cache: dict[str, object] = {}
@@ -4127,10 +4127,15 @@ class FileMentionObject(QObject, QTextObjectInterface):
         if max_text_width is not None:
             self._MAX_TEXT_WIDTH = int(max_text_width)
 
+    def _display_name(self, name: str, fm: QFontMetrics) -> str:
+        if self._MAX_TEXT_WIDTH is None:
+            return name
+        return fm.elidedText(name, Qt.ElideMiddle, self._MAX_TEXT_WIDTH)
+
     def intrinsicSize(self, doc, posInDocument, format) -> QSizeF:  # noqa: A002
         """胶囊尺寸（由文档布局在排版时查询）"""
         name, fm = self._name_and_metrics(doc, format)
-        text_w = fm.horizontalAdvance(fm.elidedText(name, Qt.ElideMiddle, self._MAX_TEXT_WIDTH))
+        text_w = fm.horizontalAdvance(self._display_name(name, fm))
         width = self._PAD_LEFT + self._ICON_SIZE + self._GAP + text_w + self._PAD_RIGHT
         return QSizeF(width, self._HEIGHT)
 
@@ -4163,8 +4168,8 @@ class FileMentionObject(QObject, QTextObjectInterface):
                     painter.drawPixmap(int(x), int(top + (h - self._ICON_SIZE) / 2), pm)
             x += self._ICON_SIZE + self._GAP
 
-            # 文件名（中间省略）
-            text = fm.elidedText(name, Qt.ElideMiddle, self._MAX_TEXT_WIDTH)
+            # 文件名（输入框默认完整显示，指定上限时按中间省略）
+            text = self._display_name(name, fm)
             text_rect = QRectF(x, pill.top(), max(0.0, pill.right() - self._PAD_RIGHT - x), h)
             painter.setFont(doc.defaultFont() if doc else QFont())
             painter.setPen(QPen(qcolor_from_token(Colors.INPUT_TEXT)))

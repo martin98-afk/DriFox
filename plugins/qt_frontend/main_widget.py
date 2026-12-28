@@ -13167,9 +13167,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         self._pending_history_load = None
         self._loading_session_id = ""
-        # 原生首页只有狐狸和问候语，插件上下文由窗口实时提供。插件正文仍须按新会话重建。
+        self.__dict__.pop("_pending_history_message_id", None)
+        # 原生首页只含狐狸和问候语。切回时可重新挂载，插件正文仍按新会话重建。
         keep_home = project_switch and self._can_keep_project_home()
-        if not keep_home:
+        if not keep_home and not self._can_restore_native_home():
             self._invalidate_welcome_card()
 
         # 独占模式拦截已移除（用户决策 2026-08-21）：autoloop 运行卡（full 覆盖层）
@@ -13336,8 +13337,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._sync_dialog_title()
         if keep_home and is_session_empty(session):
             self._cancel_pending_welcome_render()
-        elif project_switch and self.isVisible():
-            # 从已有对话切入新项目时，首绘前补上首页，避免先画出一帧空视口。
+        elif (project_switch or self.__dict__.get("_welcome_rendered_once")) and self.isVisible():
+            # 单窗口内新建必须在返回前补齐首页，不能走启动期去抖或多窗口错峰。
             self._show_initial_welcome()
         else:
             # 并发建窗仍错峰渲染，避免同一批创建多个网页。
@@ -13932,6 +13933,17 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._project_tray.setVisible(active and not getattr(self, "_system_cards_open", False))
         if active:
             self._project_tray.refresh(self._current_project, self._is_temp_scope)
+        if self.isVisible():
+            # 项目行与标题同时换高。先让输入区提交新的尺寸，再用实际高度计算首页留白。
+            # 只激活这一条布局链，不泵全局事件，避免切会话中途重入。
+            self._composer_tray.layout().activate()
+            self._bottom_input_layout.activate()
+            if isinstance(session_bar, SessionBar):
+                session_bar.layout().activate()
+            self.layout().activate()
+            if active:
+                self._welcome_footer.layout().activate()
+                self.layout().activate()
 
     def _select_welcome_project(self, project: str) -> None:
         if self._is_temp_scope:
@@ -14117,6 +14129,19 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     self.chat_layout.removeWidget(widget)
                     widget.hide()
 
+    def _can_restore_native_home(self) -> bool:
+        """只复用已从消息列表摘下的原生首页。插件或页签设置变动后重新建卡。"""
+        card = self.__dict__.get("_welcome_card_cache", {}).get(self._window_id)
+        return bool(
+            card is not None
+            and not self._first_run_enabled
+            and not self._welcome_card_tabs_stale()
+            and card.isHidden()
+            and card._welcome_home
+            and not base_state.get("welcome_plugin_tab", "")
+            and base_settings().welcome_mode.value == "sessions"
+        )
+
     def _can_keep_project_home(self) -> bool:
         """只保留独占聊天布局的原生首页，不复用旧项目的插件正文或消息。"""
         footer = self.__dict__.get("_welcome_footer")
@@ -14212,7 +14237,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """显式失效欢迎卡片缓存（pop + delete widget）
 
         _welcome_card_cache 仅按 _window_id 缓存。插件正文可能依赖项目、智能体和会话，
-        切换时须主动失效。仅原生首页在切项目时可原地保留。
+        切换时须主动失效。原生首页可原地保留或从缓存重新挂载。
 
         性能：失效后下次显示会重建 QWebEngineView（~100-500ms 主线程占用）。
         同窗口内无变化的重复调用仍走缓存命中路径，性能优化保留。
@@ -18729,7 +18754,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 self._pending_lazy_cards.append(widget)
             if not self._lazy_batch_timer_active:
                 self._lazy_batch_timer_active = True
-                if self._loading_session:
+                gate = self.__dict__.get("_history_first_paint_controller")
+                if self._loading_session or (gate is not None and gate.is_waiting):
+                    # 尾批出队后首屏可能还没填满。视口内占位补建也不能走普通追加的 200ms 延时。
                     # 零延时回调会和切换会话的同步建卡挤在同一次事件分发中。
                     # 让已排队的输入与绘制先有机会执行，再渲染第一批正文。
                     delay = 1

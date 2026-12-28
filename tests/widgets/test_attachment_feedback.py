@@ -169,7 +169,13 @@ def test_compact_file_mention_opens_without_tooltip(qtbot, qapp, tmp_path):
     obj.setCharFormat(fmt)
     left = edit.cursorRect(QTextCursor(edit.document()))
     right = edit.cursorRect(obj)
-    assert 29 < right.x() - left.x() <= 96 + 29
+    from PyQt5.QtGui import QFontMetrics
+
+    pill = edit._file_mention_object
+    assert pill._MAX_TEXT_WIDTH is None
+    full = QFontMetrics(edit.document().defaultFont()).horizontalAdvance(name)
+    expected = full + pill._PAD_LEFT + pill._ICON_SIZE + pill._GAP + pill._PAD_RIGHT
+    assert abs((right.x() - left.x()) - expected) <= 1
     view = edit.viewport()
     for x in (left.x() + 3, right.x() - 3):
         point = QPoint(x, left.center().y())
@@ -186,6 +192,29 @@ def test_compact_file_mention_opens_without_tooltip(qtbot, qapp, tmp_path):
     qtbot.keyClick(edit, Qt.Key_O, Qt.ControlModifier)
     assert opened == [path] * 3
     assert edit.toPlainText() == f"[[{name}]] 正文"
+
+
+def test_inline_file_mention_shows_full_folder_name(qtbot, qapp, tmp_path):
+    import os
+
+    from PyQt5.QtGui import QFontMetrics
+
+    edit = SendableTextEdit()
+    qtbot.addWidget(edit)
+    edit.resize(540, 110)
+    edit.show()
+    qapp.processEvents()
+    folder = tmp_path / "非常长的项目资料归档文件夹名称"
+    folder.mkdir()
+    edit.insert_file_mention(str(folder) + os.sep)
+    assert edit.toPlainText() == f"[[{folder.name}]] "
+    obj = edit.document().find(chr(65532))
+    pill = edit._file_mention_object
+    fm = QFontMetrics(edit.document().defaultFont())
+    expected = fm.horizontalAdvance(folder.name) + pill._PAD_LEFT + pill._ICON_SIZE + pill._GAP + pill._PAD_RIGHT
+    left = edit.cursorRect(QTextCursor(edit.document()))
+    right = edit.cursorRect(obj)
+    assert abs((right.x() - left.x()) - expected) <= 1
 
 
 def test_existing_media_tooltips_retire_only_on_live_commit(qtbot, qapp, tmp_path):

@@ -14713,7 +14713,7 @@ class PlainTextViewer(QWidget):
         # 用户消息卡片最大高度：超出后由 QTextEdit 内部滚动条处理滚动
         self.setMaximumHeight(self.MAX_HEIGHT)
 
-    #: 气泡里胶囊文件名的最大像素宽度（输入框 148px 太短，气泡宽度更宽裕）
+    #: 气泡里胶囊文件名的最大像素宽度（输入框完整显示，气泡仍限制宽度避免顶开排版）
     MENTION_MAX_TEXT_WIDTH = 300
 
     def _ensure_mention_object(self):

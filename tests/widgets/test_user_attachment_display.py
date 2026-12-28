@@ -113,8 +113,9 @@ def test_inline_attachment_renders_as_pill(qtbot, tmp_path):
             it += 1
         block = block.next()
     assert pills == [path]
-    # 气泡里胶囊文件名最大宽度放宽（输入框 148px）
-    assert card.viewer._mention_object._MAX_TEXT_WIDTH > FileMentionObject._MAX_TEXT_WIDTH
+    # 输入框默认完整显示文件名（不设上限），气泡仍限制宽度避免顶开排版
+    assert FileMentionObject()._MAX_TEXT_WIDTH is None
+    assert card.viewer._mention_object._MAX_TEXT_WIDTH == PlainTextViewer.MENTION_MAX_TEXT_WIDTH
     # 选中复制：胶囊展开为文件名，不留 U+FFFC
     cursor = card.viewer.text_edit.textCursor()
     cursor.select(QTextCursor.Document)
