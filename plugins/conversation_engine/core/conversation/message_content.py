@@ -1527,7 +1527,7 @@ def _check_hook_content(content: Any, include_team_mail: bool = False) -> Option
         或 None（不匹配 hook 格式）
     """
     if isinstance(content, str):
-        m = _HOOK_CONTENT_PATTERN.search(content) if "<" in content else None
+        m = _HOOK_CONTENT_PATTERN.search(content) if "<system-reminder>" in content else None
         if m:
             tag = m.group(1)  # e.g., "pre-user-message-hook"
             return tag
@@ -1538,7 +1538,7 @@ def _check_hook_content(content: Any, include_team_mail: bool = False) -> Option
         for block in content:
             if isinstance(block, dict) and block.get("type") == "text":
                 text = str(block.get("text", ""))
-                m = _HOOK_CONTENT_PATTERN.search(text) if "<" in text else None
+                m = _HOOK_CONTENT_PATTERN.search(text) if "<system-reminder>" in text else None
                 if m:
                     tag = m.group(1)  # e.g., "pre-user-message-hook"
                     return tag

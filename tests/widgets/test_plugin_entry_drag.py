@@ -49,6 +49,18 @@ def test_entry_drop_creates_plugin_only_at_the_destination(qtbot, monkeypatch):
     qtbot.waitUntil(lambda: reveal.called)
     assert registry.get_floating_cards()["example"].container == "right"
 
+    detach = Mock(return_value=True)
+    monkeypatch.setattr(registry, "_detach_floating_card", detach)
+    assert registry.begin_entry_drag(host, "card", "example", start)
+    outside = host.mapFromGlobal(host.frameGeometry().topLeft() - QPoint(30, 0))
+    drag = getattr(host, "_plugin_entry_drag")
+    drag._follow(host.mapToGlobal(outside))
+    assert drag._preview.target == "window"
+    detach.assert_not_called()
+    release(outside)
+    qtbot.waitUntil(lambda: detach.called)
+    detach.assert_called_once_with("example", None, position=host.mapToGlobal(outside))
+
 
 def test_sidebar_short_click_and_hold_are_exclusive(qtbot, monkeypatch):
     monkeypatch.setattr(dock, "PLUGIN_HOLD_MS", 30)
