@@ -801,7 +801,7 @@
         {
             "name": "system-follow-up",
             "description": "回复完成后，在空输入框中预测下一句话。按 Tab 采纳并编辑，可单独指定生成模型。",
-            "version": "1.2.0",
+            "version": "1.2.1",
             "author": "DriFoxx Team",
             "license": "GPL-3.0-or-later",
             "categories": [
