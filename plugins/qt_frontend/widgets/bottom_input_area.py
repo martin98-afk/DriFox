@@ -440,6 +440,10 @@ class SendableTextEdit(TextEdit):
         undo.callback(self._agent_combo.setStyleSheet, self._agent_combo.styleSheet())
         self.refresh_style()
         self._apply_send_btn_style()
+        # 旧草稿的行内对象尺寸由 QTextDocument 缓存，重新排版不改正文或撤销栈。
+        doc = self.document()
+        if self._last_placeholder_names:
+            doc.markContentsDirty(0, doc.characterCount())
 
     def _apply_send_btn_style(self):
         """发送和停止共用自绘控件，颜色由 SendStopButton.paintEvent 按当前主题读取。"""
@@ -1131,13 +1135,6 @@ class SendableTextEdit(TextEdit):
         fmt = QTextCharFormat()
         fmt.setObjectType(_FILE_MENTION_TYPE)
         fmt.setProperty(_FILE_MENTION_PATH_PROP, file_path)
-        fmt.setToolTip(file_path)
-        if file_path.endswith('.md'):
-            from html import escape
-            from ..utils.input_context import read_context
-
-            if preview := read_context(file_path):
-                fmt.setToolTip(escape(preview[:420]).replace('\n', '<br>'))
         return fmt
 
     def inline_file_paths(self):
@@ -2627,6 +2624,16 @@ class SendableTextEdit(TextEdit):
         super().keyReleaseEvent(event)
 
     def keyPressEvent(self, event: QKeyEvent):
+        if event.matches(QKeySequence.Open):
+            cursor = self.textCursor()
+            path = self._file_mention_at(cursor.selectionStart())
+            if not path and not cursor.hasSelection():
+                path = self._file_mention_at(cursor.position() - 1)
+            if path and cursor.selectionEnd() - cursor.selectionStart() <= 1:
+                event.accept()
+                if not event.isAutoRepeat():
+                    self._open_file_mention(path)
+                return
         if event.key() in (Qt.Key_Return, Qt.Key_Enter) and self._suggestion_enter_held:
             if event.isAutoRepeat():
                 event.accept()
@@ -3324,13 +3331,61 @@ class SendableTextEdit(TextEdit):
                     return
         super().mouseDoubleClickEvent(event)
 
+    def _file_at_point(self, point):
+        # ExactHit 不把行尾空白吸附到最近的胶囊，两侧都能命中同一对象。
+        pos = QPointF(point) + QPointF(self.horizontalScrollBar().value(), self.verticalScrollBar().value())
+        index = self.document().documentLayout().hitTest(pos, Qt.ExactHit)
+        return self._file_mention_at(index)
+
+    def _open_file_mention(self, path):
+        # 使用当前输入框所属的宿主，与工具卡片共用工作台预览、系统回退与错误提示。
+        owner = self.parentWidget()
+        while owner is not None:
+            open_file = getattr(owner, "_on_open_file_requested", None)
+            if callable(open_file):
+                open_file(os.path.abspath(path))
+                return
+            owner = owner.parentWidget()
+
+    def viewportEvent(self, event):
+        from PyQt5.QtCore import QEvent
+
+        # 旧草稿及撤销栈中的字符格式可能仍带 tooltip，不改写文档以免破坏撤销。
+        if event.type() == QEvent.ToolTip and self._file_at_point(event.pos()):
+            event.accept()
+            return True
+        return super().viewportEvent(event)
+
+    def mouseMoveEvent(self, event):
+        super().mouseMoveEvent(event)
+        if event.buttons() == Qt.NoButton:
+            hand = bool(self._file_at_point(event.pos()))
+            shape = Qt.PointingHandCursor if hand else Qt.IBeamCursor
+            if self.viewport().cursor().shape() != shape:
+                self.viewport().setCursor(shape)
+        elif press := self.__dict__.get("_file_press"):
+            if (event.pos() - press[0]).manhattanLength() >= QApplication.startDragDistance():
+                self._file_press = None
+
     def mousePressEvent(self, event):
+        self._file_press = None
+        if event.button() == Qt.LeftButton and not event.modifiers():
+            if path := self._file_at_point(event.pos()):
+                self._file_press = (event.pos(), path)
         # 点击时退出历史浏览模式
         # 注意：点击输入框内不主动 dismiss 命令卡片 —— 卡片跟随输入框失焦关闭
         # （见 focusOutEvent），这样点击卡片项或在输入框内继续编辑时卡片仍可见。
         if self._history_index >= 0:
             self._reset_history_mode()
         super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        press = self.__dict__.pop("_file_press", None)
+        super().mouseReleaseEvent(event)
+        if (press and event.button() == Qt.LeftButton and not event.modifiers()
+                and (event.pos() - press[0]).manhattanLength() < QApplication.startDragDistance()
+                and not self.textCursor().hasSelection() and self._file_at_point(event.pos()) == press[1]):
+            self._open_file_mention(press[1])
 
     def wheelEvent(self, event):
         # 输入框内滚轮不主动 dismiss 命令卡片 —— 同 mousePressEvent
@@ -3860,10 +3915,7 @@ class AttachmentChip(QFrame):
         layout.setSpacing(5)
 
         self._preview = None
-        if self._readonly_name is not None or not is_media(self.filepath):
-            self._icon_widget = IconWidget(self)
-            self._icon_widget.setIcon(AppIcon.LINK if context else self._get_file_icon(self.filepath))
-            self._icon_widget.setFixedSize(14, 14)
+        self._icon_widget = self._file_icon_widget(context)
         layout.addWidget(self._icon_widget, 0, Qt.AlignVCenter)
 
         # 按最终字体和可用宽度省略。引用保留元素序号，普通附件保留扩展名。
@@ -3916,8 +3968,22 @@ class AttachmentChip(QFrame):
         self._close_btn.setAccessibleName("移除 " + name)
         self._update_tooltip()
 
+    def _file_icon_widget(self, context):
+        icon = IconWidget(self)
+        icon.setIcon(AppIcon.LINK if context else self._get_file_icon(self.filepath))
+        icon.setFixedSize(14, 14)
+        return icon
+
     def set_width_limit(self, width: int):
         limit = min(self._MAX_CHIP_WIDTH, width)
+        if self._is_context and self._readonly_name is not None:
+            # 窄栏优先保留引用序号，避免「元素 10」和「元素 1」混淆。
+            prefix, sep, _ = self.accessibleName().partition(" · ")
+            if sep:
+                layout = self.layout()
+                inset = layout.contentsMargins().left() + layout.contentsMargins().right() + 2 * self.frameWidth()
+                needed = self._label.fontMetrics().horizontalAdvance(prefix + "…")
+                self._icon_widget.setHidden(needed + self._icon_widget.width() + layout.spacing() + inset > limit)
         if self.maximumWidth() != limit:
             self.setMaximumWidth(limit)
 
@@ -4051,7 +4117,7 @@ class FileMentionObject(QObject, QTextObjectInterface):
     _HEIGHT = 20
     _RADIUS = 6
     #: 文件名最大像素宽度，超出中间省略（保证胶囊不会宽到撑坏换行）
-    _MAX_TEXT_WIDTH = 148
+    _MAX_TEXT_WIDTH = 96
 
     # AppIcon → QIcon 缓存（构造 QIcon 涉及 SVG 解析，绘制期反复调用太贵）
     _icon_cache: dict[str, object] = {}

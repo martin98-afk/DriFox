@@ -100,6 +100,16 @@ def test_choose_files_preserves_draft_and_undo(ui_app, qtbot, tmp_path, monkeypa
         window._build_plugin_input_buttons()
         qtbot.mouseClick(button, Qt.LeftButton)
         assert window._attachments == paths and edit.toPlainText() == draft
+        from PyQt5.QtCore import QPoint
+        from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+
+        opened = []
+        monkeypatch.setattr(UIPluginRegistry.get_instance(), "try_open_local_file",
+                            lambda target, meta: opened.append(target) or True)
+        last = edit.document().find(chr(65532), edit.document().find(chr(65532)))
+        rect = edit.cursorRect(last)
+        qtbot.mouseClick(edit.viewport(), Qt.LeftButton, pos=QPoint(rect.x() - 4, rect.center().y()))
+        assert opened == paths[1:] and edit.toPlainText() == draft and window._attachments == paths
         ui_capture(ui_app["tm"], "choose-attachments")
         edit.undo()
         assert edit.toPlainText() == "请比较" and not window._attachments
