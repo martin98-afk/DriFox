@@ -38,9 +38,9 @@
 - token 用量追踪与 UI 插件创作体验增强 (`6a37e825`)。
 - 扩充测试覆盖与基准测试 (`17d45155` · `407e1206` · `7163877d` · `6452fc49` · `fece8421` · `83dbfc58` · `07d7b438` · `b928b389` · `a3f8ac97` · `e7b2151d` · `9420e6c0` · `c905c35f` · `775624ec`): 新增 capability learning、deferred task queue、handoff、file search、插件 reload、图片与 widget 交互、滚动与主题等回归测试及性能基准；统一插件 UI 风格 (`17d1f93f`)。
 
-## [v0.8.0] - 2026-12-25 (重新发布 #5)
+## [v0.8.0] - 2026-12-25 (重新发布 #6)
 
-自 v0.8.0b3 以来的变更（累计） | 提交数：359 · 文件变更：5900 · +436158/-123105 | 贡献者：dingma, drifox-bot, mading, martin98-afk
+自 v0.8.0b3 以来的变更（累计） | 提交数：376 · 文件变更：6029 · +443601/-124480 | 贡献者：dingma, drifox-bot, mading, martin98-afk
 
 ### ✨ 新功能 (New Features)
 - **fox-runtime 运行时** (`fox-runtime/`): 新增独立运行时包——会话引擎与事件处理、审批（approval）、能力租约（capabilities）、证据（evidence）、hooks、host、plugins、上下文审计与 transcript，以及 Drifox 工具适配器（`adapters/drifox_tools.py`）。
@@ -191,6 +191,26 @@
 ### ✨ 新功能 (New Features) · 重新发布 #5 追加
 - **网络错误代理处理与重试** (`plugins/foundation/utils/model_http.py` · `plugins/conversation_engine/services/clients.py` · `plugins/conversation_engine/core/workers/chat_worker.py` · `subagent_worker.py` · `8a4c4f43c`): 对话引擎与子代理网络错误新增代理处理与重试逻辑，同步更新请求控制契约与运行时引擎文档，补齐模型请求控制与流中断重试测试。
 - **错误卡片与重试状态提示** (`plugins/qt_frontend/widgets/error_card.py` · `plugins/qt_frontend/widgets/message_card.py` · `21e43f2f4`): 错误提示新增配色，错误卡片功能改进并加入重试状态组件，补齐错误卡片与消息卡片懒加载控件测试。
+
+### ✨ 新功能 (New Features) · 重新发布 #6 追加
+- **插件 UI 位置管理** (`plugins/qt_frontend/plugin_places.py` · `ui_plugin_registry.py` · `widgets/tab_panel.py` · `plugins/plugin-hub/ui/` · `plugins/desktop-studio/ui/__init__.py` · `drifox-zero/drifox_zero/capabilities/pool.py` · `context.py` · `c2bc79642`): 新增 `plugin_places.py` 按插件聚合全部 UI 扩展点与布局（含无独立侧栏入口的插件）；`UIPluginRegistry` 支持布局挂载点注册；标签面板显示含无标准入口在内的插件总数；服务调用上下文记录调用方插件；补齐 `test_plugin_places` / `test_plugin_hub` 与 capabilities/desktop-studio 文档。
+- **插件批量注册与重载错误详情** (`plugins/qt_frontend/ui_plugin_registry.py` · `widgets/workbench_panel.py` · `widgets/cards/settings/plugin_runtime_monitor.py` · `drifox-zero/drifox_zero/loaders/live_source.py` · `e46777e2c` · `ba9e77750`): 工作台标签页支持批量注册以提升多次注册性能；插件运行时监控反馈部分更新（成功/待定项）；已删除定义报错回链旧源码行号；live source 重载失败给出具体原因与行号并补测试。
+- **项目托盘与标签面板交互** (`plugins/qt_frontend/widgets/project_tray.py` · `widgets/tab_panel.py` · `widgets/modules/title_bar_module.py` · `4846f00a2`): `TrayMenu` 支持锚点定位，`ProjectTray` 按锚点打开菜单，`_ProjectMenu` 箭头状态优化；新建对话行「更多」按钮替换为搜索按钮；右键菜单适配会话切换。
+- **卡片预览拖拽** (`plugins/qt_frontend/widgets/cards/card_dock_handle.py` · `widgets/tab_panel.py` · `01b28baef`): 卡片预览拖拽交互与界面响应优化。
+- **文件提及与非模态选择弹层** (`plugins/qt_frontend/widgets/bottom_input_area.py` · `widgets/servo_select_popup.py` · `widgets/servo_view.py` · `widgets/card_viewers.py` · `dab23cb40` · `22305d9cb`): 非模态选择弹层新增过滤；文件提及交互与聊天工具布局响应优化。
+- **附件处理与媒体支持** (`plugins/qt_frontend/widgets/attachment_preview.py` · `conversation/attachment_input_mixin.py` · `widgets/bottom_input_area.py` · `e663d55c2`): 重构附件处理并改进行内文件恢复，输入刷新时恢复缺失文件提及与附件展示。
+- **会话悬停预览** (`plugins/history-manager/ui/` · `plugins/qt_frontend/widgets/tab_hover_card.py` · `widgets/tab_panel.py` · `plugins/tool_runtime/toolkit/tool_loading.py` · `ca3c46175`): 会话悬停预览新增摘要与用户触发时间，相关组件一致性调整。
+- **插件市场本地任务排队** (`plugins/plugin-marketplace/ui/controller.py` · `view.js` · `48b4bdecc`): 本地任务处理采用独立通道与排队系统。
+- **记忆写入 dry-run 预览与校验** (`plugins/assistant_hub/core/memory/store.py` · `prompts.py` · `tools/memory_tools.py` · `assistant_manager.py` · `544986000` · `136938e70`): 记忆写入支持 dry-run 预览与校验，改进记忆草稿 dry-run 处理，同步文档与测试。
+- **Hook 内容检查精确化** (`plugins/conversation_engine/core/conversation/message_content.py` · `dbc0d9099`): hook 内容检查改为仅匹配 `<system-reminder>` 标签，新增 hook 迁移测试。
+
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #6 追加
+- **UI 插件加载 `sys` 导入时机** (`plugins/qt_frontend/ui_plugin_registry.py` · `tests/ui/test_mixed_chat_latency.py` · `79d6069a3`): `import sys` 移到加载 try 块之前，回滚路径访问 `sys.modules` 始终有绑定；混合聊天延迟测试增加首尾四分之一中位数输出。
+
+### 🔄 其他变更 · 重新发布 #6 追加
+- **消息卡 footer 与标签管理** (`plugins/qt_frontend/widgets/message_card.py` · `widgets/tab_manager_window.py` · `widgets/workbench_panel.py` · `b21509578`): 消息卡 footer 统计改用弱引用防内存泄漏，footer 插件动作注册与派发修复；会话切换时批量更新工作台标签页。
+- **附件与媒体处理重构** (`plugins/qt_frontend/widgets/attachment_media.py` · `attachment_preview.py` · `widgets/message_card.py` · `plugins/session_storage/store/input_history_repo.py` · `ca3d86f5a`): 空文本与空附件同时为空才跳过提交；消息卡正确展示视频附件并避免多余图片预览；输入历史允许纯媒体消息；媒体布局调整不影响草稿。
+- **滚动与弹层行为重构** (`plugins/qt_frontend/widgets/conversation/scroll_follow_mixin.py` · `widgets/servo_controls.py` · `widgets/servo_view.py` · `1899b2224`): 手动停止后底部停靠与最小高度处理优化，贴底判定改用绝对距离；服务控件管理非模态选择弹层定位与关闭；补滚动收敛与收缩保持测试。
 
 ## [v0.8.0b3] - 2026-12-21
 
