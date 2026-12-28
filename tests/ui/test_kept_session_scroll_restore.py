@@ -289,8 +289,11 @@ def test_visible_questions_load_without_scrolling(flow, monkeypatch, stage):
     if switch_away:
         # 分别在仍是占位、已建卡但正文尚未渲染时切走。
         if stage == "queued":
-            qtbot.waitUntil(lambda: bool(mw._batch_cards[1]))
-            assert mw._batch_cards[1][0] in mw._pending_lazy_cards
+            # 尾批的定时器已经启动。暂停下一批的唤醒，避免在 waitUntil 两次采样之间渲染完。
+            with monkeypatch.context() as patch:
+                patch.setattr(mw._lazy_batch_timer, "start", lambda delay: None)
+                qtbot.waitUntil(lambda: bool(mw._batch_cards[1]))
+                assert mw._batch_cards[1][0] in mw._pending_lazy_cards
         session = mw.session_manager.get_current_session()
         engine, _ = _start_running_session(flow, session, sid)
         mw._switch_to_session_by_id("ui-questions-b")

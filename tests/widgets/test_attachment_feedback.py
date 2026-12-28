@@ -173,8 +173,10 @@ def test_compact_file_mention_opens_without_tooltip(qtbot, qapp, tmp_path):
 
     pill = edit._file_mention_object
     assert pill._MAX_TEXT_WIDTH is None
-    full = QFontMetrics(edit.document().defaultFont()).horizontalAdvance(name)
-    expected = full + pill._PAD_LEFT + pill._ICON_SIZE + pill._GAP + pill._PAD_RIGHT
+    fm = QFontMetrics(edit.document().defaultFont())
+    full = fm.horizontalAdvance(name)
+    icon = pill._icon_size_for(pill._pill_height(fm))
+    expected = full + pill._PAD_LEFT + icon + pill._GAP + pill._PAD_RIGHT
     assert abs((right.x() - left.x()) - expected) <= 1
     view = edit.viewport()
     for x in (left.x() + 3, right.x() - 3):
@@ -211,7 +213,8 @@ def test_inline_file_mention_shows_full_folder_name(qtbot, qapp, tmp_path):
     obj = edit.document().find(chr(65532))
     pill = edit._file_mention_object
     fm = QFontMetrics(edit.document().defaultFont())
-    expected = fm.horizontalAdvance(folder.name) + pill._PAD_LEFT + pill._ICON_SIZE + pill._GAP + pill._PAD_RIGHT
+    icon = pill._icon_size_for(pill._pill_height(fm))
+    expected = fm.horizontalAdvance(folder.name) + pill._PAD_LEFT + icon + pill._GAP + pill._PAD_RIGHT
     left = edit.cursorRect(QTextCursor(edit.document()))
     right = edit.cursorRect(obj)
     assert abs((right.x() - left.x()) - expected) <= 1

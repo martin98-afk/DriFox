@@ -149,6 +149,7 @@ def _footer_avg_throughput(ctx) -> dict | None:
 # 只用于「投影落后于会话切换」这一种情况，防止每张卡片构建都触发全量投影。
 _REPROJECT_GUARD: "Dict[tuple, float]" = {}
 _REPROJECT_GUARD_WINDOW_S = 5.0
+_FOOTER_GENERATION = object()
 
 
 def _aggregate_records(ctx):
@@ -226,16 +227,28 @@ def _aggregate_records(ctx):
             return None
         # 对齐成功：清掉守卫，避免同窗口后续真实切换被残留时间戳挡住。
         _REPROJECT_GUARD.pop(guard_key, None)
+    # 一个窗口中的多张历史卡会在同一拍补刷。旧版常驻采集器没有失效逻辑，仍逐次计算。
+    cached = getattr(collector, "_footer_totals", None)
+    if cached is not None and cached[0] is _FOOTER_GENERATION:
+        return cached[1]
+    result = _sum_throughput(collector.records, EntryKind.ASSISTANT)
+    if hasattr(collector, "_footer_totals"):
+        collector._footer_totals = (_FOOTER_GENERATION, result)
+    return result
+
+
+def _sum_throughput(records, assistant_kind):
     total_tokens = 0
     total_gen_s = 0.0
     rounds = 0
-    for rec in collector.records:
-        if rec.kind != EntryKind.ASSISTANT or rec.is_pending:
+    for rec in records:
+        if rec.kind != assistant_kind or rec.is_pending:
             continue
         tokens = rec.tokens
         if tokens <= 0:
             continue
-        total_ms = rec.duration_ms if rec.duration_ms > 0 else int(rec.meta.get("elapsed_ms") or 0)
+        duration = rec.duration_ms
+        total_ms = duration if duration > 0 else int(rec.meta.get("elapsed_ms") or 0)
         ttft = rec.meta.get("ttft_ms")
         if not (isinstance(ttft, (int, float)) and ttft > 0):
             # 缺 TTFT：elapsed 含首 token 前的 prefill/排队，不能当生成时间（见函数注释）。

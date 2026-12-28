@@ -28,6 +28,7 @@ import re
 import sys
 import threading
 import urllib.parse
+import weakref
 from collections import OrderedDict
 from datetime import datetime
 from functools import cached_property, lru_cache
@@ -654,12 +655,10 @@ class MessageCard(SimpleCardWidget):
         self._footer_left_items: List[Tuple[Optional[QLabel], Optional[QLabel]]] = []
         # 插件注册的页脚信息项（footer_stat 槽位）：{stat_id: QLabel}
         self._footer_stat_labels: Dict[str, QLabel | None] = {}
-        # footer_stat provider 映射缓存：200ms 节拍下仅插件注册变更时重建
-        # （见 _refresh_footer_stats，按 stat_id 序列 tuple 作 key 比对）
-        self._footer_stats_key: Optional[tuple] = None
-        self._footer_stats_info: Dict[str, Any] = {}
+        # 只用弱引用识别同 ID 的新注册，历史卡片不应延长旧插件及其闭包的寿命。
+        self._footer_stats_info: Dict[str, weakref.ReferenceType] = {}
         # N8 footer provider 健康跟踪：EMA 最近耗时 / 连续慢拍计数 / 拉黑集合
-        # （连续 3 拍 EMA>50ms 拉黑，本会话不再调用；清零点：stat_key 变化与 cleanup）
+        # （连续 3 拍 EMA>50ms 拉黑，更换该项注册或 cleanup 时清零）
         self._footer_provider_cost_ema: Dict[str, float] = {}
         self._footer_provider_slow_streak: Dict[str, int] = {}
         self._footer_provider_blocked: set = set()
@@ -1169,7 +1168,8 @@ class MessageCard(SimpleCardWidget):
                     is_light = False
                 path = info.icon_light_path if (is_light and info.icon_light_path) else info.icon_path
                 b = actions.add_button(QIcon(str(path)) if path else QIcon(), info.tooltip)
-                b.clicked.connect(lambda _c=False, _info=info: self._on_footer_plugin_action(_info))
+                key = (info.plugin_name, info.action_id)
+                b.clicked.connect(lambda _c=False, key=key: self._on_footer_plugin_action(key))
             except Exception as e:
                 logger.warning(f"[MessageCard] 页脚插件按钮 {getattr(info, 'action_id', '?')} 构建失败: {e}")
         bar.setMinimumHeight(actions.sizeHint().height() + 6)
@@ -1568,28 +1568,22 @@ class MessageCard(SimpleCardWidget):
         try:
             from ..ui_plugin_registry import UIPluginRegistry
 
-            stat_list = UIPluginRegistry.get_instance().get_footer_stats()
+            registry = UIPluginRegistry.get_instance()
         except Exception:
             return
-        # 注册列表仅插件装载/卸载时变化；按 stat_id 序列 tuple 比对命中则
-        # 复用上次映射，避免 200ms 节拍每拍重建 dict
-        stat_key = tuple(i.stat_id for i in stat_list)
-        if stat_key != self._footer_stats_key:
-            self._footer_stats_key = stat_key
-            self._footer_stats_info = {i.stat_id: i for i in stat_list}
-            # N8 插件重载/注册变更：健康状态（EMA/连拍/拉黑）从头观察，
-            # 避免重载后的新 provider 实现被旧耗时记录误杀。
-            self._footer_provider_cost_ema.clear()
-            self._footer_provider_slow_streak.clear()
-            self._footer_provider_blocked.clear()
-        infos = self._footer_stats_info
         ctx = self._footer_stat_context(streaming=streaming, elapsed=elapsed, token_usage=token_usage)
         for index, (stat_id, label) in enumerate(self._footer_stat_labels.items(), start=2):
             try:
+                info = registry.get_footer_stat(stat_id)
+                previous = self._footer_stats_info.get(stat_id)
+                if info is not None and (previous is None or previous() is not info):
+                    self._footer_stats_info[stat_id] = weakref.ref(info)
+                    self._footer_provider_cost_ema.pop(stat_id, None)
+                    self._footer_provider_slow_streak.pop(stat_id, None)
+                    self._footer_provider_blocked.discard(stat_id)
                 if stat_id in self._footer_provider_blocked:
                     # N8 已拉黑：本会话不再调用该 provider，label 维持空隐藏
                     continue
-                info = infos.get(stat_id)
                 text = ""
                 if info is not None:
                     val = None
@@ -1651,8 +1645,19 @@ class MessageCard(SimpleCardWidget):
                 continue
         self._refresh_footer_separators()
 
-    def _on_footer_plugin_action(self, info):
+    def _current_footer_action(self, key):
+        """历史按钮仅保存所属插件与动作名，卸载或角色变更后不再派发旧动作。"""
+        from ..ui_plugin_registry import UIPluginRegistry
+
+        plugin, action_id = key
+        info = UIPluginRegistry.get_instance().get_footer_action(action_id)
+        if info is not None and info.plugin_name == plugin and info.role in (self.role, "both"):
+            return info
+        return None
+
+    def _on_footer_plugin_action(self, key):
         """页脚插件按钮点击 → 派发 on_click(context)"""
+        info = self._current_footer_action(key)
         cb = getattr(info, "on_click", None)
         if cb is None:
             return
@@ -2498,7 +2503,7 @@ class MessageCard(SimpleCardWidget):
             from ..ui_plugin_registry import UIPluginRegistry
 
             plugin_actions = [
-                a
+                (a.plugin_name, a.action_id)
                 for a in UIPluginRegistry.get_instance().get_footer_actions()
                 if getattr(a, "role", "assistant") in ("user", "both")
             ]
@@ -2519,7 +2524,10 @@ class MessageCard(SimpleCardWidget):
         footer.addStretch()
         btns = UserFooterActions(self._footer_wrap)
         self._user_action_btns = btns
-        for info in self._user_footer_actions:
+        for key in self._user_footer_actions:
+            info = self._current_footer_action(key)
+            if info is None:
+                continue
             try:
                 from PyQt5.QtGui import QIcon
 
@@ -2533,7 +2541,7 @@ class MessageCard(SimpleCardWidget):
                     info.icon_light_path if (is_light and info.icon_light_path) else info.icon_path
                 )
                 b = btns.add_button(QIcon(str(path)) if path else QIcon(), info.tooltip or "")
-                b.clicked.connect(lambda _c=False, _info=info: self._on_footer_plugin_action(_info))
+                b.clicked.connect(lambda _c=False, key=key: self._on_footer_plugin_action(key))
             except Exception as e:
                 logger.warning(
                     f"[MessageCard] 用户按钮栏插件按钮 {getattr(info, 'action_id', '?')} 构建失败: {e}"

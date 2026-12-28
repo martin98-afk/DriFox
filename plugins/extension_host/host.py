@@ -2048,11 +2048,13 @@ class PluginHostService:
         root = None
         if plugin_dir:
             try:
-                from pathlib import Path
-
                 root = Path(plugin_dir).resolve()
             except (OSError, ValueError, TypeError, RuntimeError):
                 return []
+
+        # 同名 SDK 可能有上千个模块。只在本轮复用父目录的归属判断，
+        # 目录外的普通文件无需逐个 resolve。文件链接仍以最终目标为准。
+        outside: dict[str, bool] = {}
 
         def _owned(module) -> bool:
             if root is None:
@@ -2061,10 +2063,13 @@ class PluginHostService:
             if not file:
                 return False
             try:
-                from pathlib import Path
-
+                parent, leaf = os.path.split(file)
+                if parent not in outside:
+                    outside[parent] = not Path(parent).resolve().is_relative_to(root)
+                if outside[parent] and leaf not in ("", ".", "..") and not os.path.islink(file):
+                    return False
                 return Path(file).resolve().is_relative_to(root)
-            except (OSError, ValueError):
+            except OSError, ValueError, TypeError, RuntimeError:
                 return False
 
         # 只遍历一次模块表；归属核验后再确认对象未在其它线程被替换。

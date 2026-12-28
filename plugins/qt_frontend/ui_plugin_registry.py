@@ -13,7 +13,7 @@ import re
 import threading
 import weakref
 from dataclasses import dataclass, field
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
@@ -2946,6 +2946,9 @@ class UIPluginRegistry:
             return
         self._footer_stats[stat_id] = info
 
+    def get_footer_stat(self, stat_id: str) -> Optional[FooterStatInfo]:
+        return self._footer_stats.get(stat_id)
+
     def get_footer_stats(self) -> List[FooterStatInfo]:
         """获取全部页脚信息项（priority 降序 → 注册序）"""
         items = sorted(self._footer_stats.values(), key=lambda i: -i.priority)
@@ -2987,6 +2990,9 @@ class UIPluginRegistry:
         if existing is not None and existing.priority > priority:
             return
         self._footer_actions[action_id] = info
+
+    def get_footer_action(self, action_id: str) -> Optional[FooterActionInfo]:
+        return self._footer_actions.get(action_id)
 
     def get_footer_actions(self) -> List[FooterActionInfo]:
         """获取全部页脚插件按钮（priority 降序 → 注册序）"""
@@ -5385,6 +5391,18 @@ class UIPluginRegistry:
             prev_id = panel._tab_id_at(panel.current_tab())
         except Exception:
             prev_id = None
+        with getattr(panel, "batch_tab_updates", nullcontext)():
+            self._project_workbench_tabs(scope, panel, target)
+        # 还原摘除前所在页签（若摘除的正是当前卡片页，则保持 Qt 选定的邻近页）
+        if prev_id is not None:
+            try:
+                restore_idx = panel._tab_id_index(prev_id)
+                if restore_idx is not None and panel.current_tab() != restore_idx:
+                    panel.set_current_tab(restore_idx)
+            except Exception:
+                pass
+
+    def _project_workbench_tabs(self, scope: str, panel, target: set) -> None:
         # 关：当前挂载但不属于目标标签页的卡片 tab。
         # ★ 只摘 tab 不清 scopes 集合——这是「临时隐藏」（其他标签页仍保留打开记录），
         #   走 _close_workbench_card_tab 会把用户关闭语义混进来误清其他标签页的集合。
@@ -5412,14 +5430,6 @@ class UIPluginRegistry:
             self._sync_workbench_plugin_tabs_to(scope, panel)
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[UIPluginRegistry] 同步动态页签投影失败: {e}")
-        # 还原摘除前所在页签（若摘除的正是当前卡片页，则保持 Qt 选定的邻近页）
-        if prev_id is not None:
-            try:
-                restore_idx = panel._tab_id_index(prev_id)
-                if restore_idx is not None and panel.current_tab() != restore_idx:
-                    panel.set_current_tab(restore_idx)
-            except Exception:
-                pass
 
     # ── 插件动态工作台页签（window.workbench.open_tab / close_tab / update_tab） ──
 
@@ -5727,8 +5737,13 @@ class UIPluginRegistry:
 
     def close_plugin_tabs_for_plugin(self, plugin_name: str) -> None:
         """插件卸载：关闭并清理其名下全部动态页签"""
-        for key in list(self._plugin_tab_owners.get(plugin_name, ())):
-            self._close_plugin_tab_now(key, user=False)
+        keys = list(self._plugin_tab_owners.get(plugin_name, ()))
+        if not keys:
+            return
+        panel = self._workbench_panel()
+        with getattr(panel, "batch_tab_updates", nullcontext)():
+            for key in keys:
+                self._close_plugin_tab_now(key, user=False)
 
     def _sync_workbench_plugin_tabs_to(self, scope: str, panel: Any) -> None:
         """切换对话标签页：按目标作用域摘挂动态插件页签（widget 保留，切回恢复）"""

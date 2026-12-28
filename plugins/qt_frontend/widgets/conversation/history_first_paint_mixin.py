@@ -240,13 +240,22 @@ class HistoryFirstPaintMixin:
             and batches
             and batches[-1]
             and signature[-1][0] == id(batches[-1][-1])
-            and viewport_top > 0
             and viewport_top == bar.maximum() == layout_height - viewport_height
         ):
             gap = max(0, layout.spacing())
             _, last_height, last_top = signature[-1]
+            # 短会话也可以两拍揭示。首尾均在屏内、没有占位且所有卡片已提交时，
+            # 列表顶部的空白来自底对齐，无需再等屏外卡片的静默窗口。
+            complete = (
+                viewport_top == 0
+                and not offscreen_pending
+                and not self.__dict__.get("_batch_placeholders")
+                and bool(batches[0])
+                and signature[0][0] == id(batches[0][0])
+                and len(signature) == layout.count()
+            )
             fills_bottom = (
-                signature[0][2] <= gap
+                (signature[0][2] <= gap if viewport_top > 0 else complete)
                 and last_top + last_height == viewport_height - layout.contentsMargins().bottom()
                 and all(
                     top == prev_top + prev_height + gap

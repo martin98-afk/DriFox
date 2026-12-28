@@ -159,3 +159,44 @@ def test_wave_is_seamless_and_keeps_screen_reader_status(qtbot, registry, monkey
     card.stop_streaming_anim()
     assert actions._phase == pytest.approx(0.42)
     assert actions.accessibleName() == "回复操作"
+
+
+def test_footer_releases_reloaded_callbacks_and_resets_slow_provider(qtbot, registry):
+    import weakref
+
+    from PyQt5.QtWidgets import QToolButton
+
+    calls = []
+
+    def register(version):
+        registry.register_footer_stat("demo", "speed", lambda ctx: {"text": version})
+        registry.register_footer_action(
+            "demo", "action", tooltip="插件", role="both", on_click=lambda ctx: calls.append(version)
+        )
+
+    register("old")
+    old_stat = weakref.ref(registry.get_footer_stat("speed"))
+    old_action = weakref.ref(registry.get_footer_action("action"))
+    card = _card(qtbot)
+    user = MessageCard("user")
+    qtbot.addWidget(user)
+    card._refresh_footer_stats()
+    card._footer_provider_blocked.add("speed")
+    (button,) = [b for b in card.findChildren(QToolButton) if b.toolTip() == "插件"]
+    register("new")
+    assert old_stat() is None and old_action() is None
+    card._refresh_footer_stats()
+    label = card._footer_stat_labels["speed"]
+    assert label is not None and label.text() == "new"
+    button.click()
+    user._ensure_user_actions()
+    (user_button,) = [b for b in user.findChildren(QToolButton) if b.toolTip() == "插件"]
+    user_button.click()
+    assert calls == ["new", "new"]
+    registry.unload_plugin("demo")
+    card._refresh_footer_stats()
+    assert label.isHidden()
+    registry.register_footer_action("other", "action", role="both", on_click=lambda ctx: calls.append("wrong"))
+    button.click()
+    user_button.click()
+    assert calls == ["new", "new"]

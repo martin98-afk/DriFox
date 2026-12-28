@@ -4132,12 +4132,24 @@ class FileMentionObject(QObject, QTextObjectInterface):
             return name
         return fm.elidedText(name, Qt.ElideMiddle, self._MAX_TEXT_WIDTH)
 
+    def _pill_height(self, fm: QFontMetrics) -> int:
+        """胶囊高度跟随文档字体度量；默认字号下仍为 20px。"""
+        return max(self._HEIGHT, math.ceil(fm.height()), math.ceil(fm.ascent() + fm.descent()))
+
+    def _icon_size_for(self, pill_h: float) -> int:
+        return max(1, round(self._ICON_SIZE * pill_h / self._HEIGHT))
+
+    def _radius_for(self, pill_h: float) -> float:
+        return self._RADIUS * pill_h / self._HEIGHT
+
     def intrinsicSize(self, doc, posInDocument, format) -> QSizeF:  # noqa: A002
         """胶囊尺寸（由文档布局在排版时查询）"""
         name, fm = self._name_and_metrics(doc, format)
+        height = self._pill_height(fm)
+        icon_size = self._icon_size_for(height)
         text_w = fm.horizontalAdvance(self._display_name(name, fm))
-        width = self._PAD_LEFT + self._ICON_SIZE + self._GAP + text_w + self._PAD_RIGHT
-        return QSizeF(width, self._HEIGHT)
+        width = self._PAD_LEFT + icon_size + self._GAP + text_w + self._PAD_RIGHT
+        return QSizeF(width, height)
 
     def drawObject(self, painter, rect, doc, posInDocument, format):  # noqa: A002
         """绘制胶囊（由文档布局在重绘时调用）"""
@@ -4151,22 +4163,24 @@ class FileMentionObject(QObject, QTextObjectInterface):
             painter.setRenderHint(QPainter.TextAntialiasing, True)
 
             # 胶囊背景：在 rect 内垂直居中（rect 高度 = 行高，通常大于胶囊高度）
-            h = min(self._HEIGHT, rect.height())
+            h = min(self._pill_height(fm), rect.height())
             top = rect.top() + (rect.height() - h) / 2
             pill = QRectF(rect.left(), top, rect.width(), h)
+            radius = self._radius_for(h)
+            icon_size = self._icon_size_for(h)
 
             painter.setPen(QPen(qcolor_from_token(Colors.BORDER), 1))
             painter.setBrush(QBrush(qcolor_from_token(Colors.TOOLBAR_BG)))
-            painter.drawRoundedRect(pill, self._RADIUS, self._RADIUS)
+            painter.drawRoundedRect(pill, radius, radius)
 
             # 文件类型图标
             x = pill.left() + self._PAD_LEFT
             icon = self._icon_for(path)
             if icon is not None:
-                pm = icon.pixmap(QSize(self._ICON_SIZE, self._ICON_SIZE))
+                pm = icon.pixmap(QSize(icon_size, icon_size))
                 if not pm.isNull():
-                    painter.drawPixmap(int(x), int(top + (h - self._ICON_SIZE) / 2), pm)
-            x += self._ICON_SIZE + self._GAP
+                    painter.drawPixmap(int(x), int(top + (h - icon_size) / 2), pm)
+            x += icon_size + self._GAP
 
             # 文件名（输入框默认完整显示，指定上限时按中间省略）
             text = self._display_name(name, fm)
@@ -4231,7 +4245,10 @@ class AssistantMentionObject(QObject, QTextObjectInterface):
         name, fm = self._name_and_metrics(doc, format)
         text_w = fm.horizontalAdvance(fm.elidedText(name, Qt.ElideRight, self._MAX_TEXT_WIDTH))
         width = self._PAD_LEFT + text_w + self._PAD_RIGHT
-        return QSizeF(width, self._HEIGHT)
+        return QSizeF(width, self._pill_height(fm))
+
+    def _pill_height(self, fm: QFontMetrics) -> int:
+        return max(self._HEIGHT, math.ceil(fm.height()), math.ceil(fm.ascent() + fm.descent()))
 
     def drawObject(self, painter, rect, doc, posInDocument, format):  # noqa: A002
         """绘制胶囊（助手主色描边 + 淡色底 + 纯文字名字）"""
@@ -4243,16 +4260,17 @@ class AssistantMentionObject(QObject, QTextObjectInterface):
             painter.setRenderHint(QPainter.Antialiasing, True)
             painter.setRenderHint(QPainter.TextAntialiasing, True)
 
-            h = min(self._HEIGHT, rect.height())
+            h = min(self._pill_height(fm), rect.height())
             top = rect.top() + (rect.height() - h) / 2
             pill = QRectF(rect.left(), top, rect.width(), h)
+            radius = self._RADIUS * h / self._HEIGHT
 
             border = QColor(color)
             bg = QColor(color)
             bg.setAlpha(28)
             painter.setPen(QPen(border, 1))
             painter.setBrush(QBrush(bg))
-            painter.drawRoundedRect(pill, self._RADIUS, self._RADIUS)
+            painter.drawRoundedRect(pill, radius, radius)
 
             x = pill.left() + self._PAD_LEFT
             painter.setFont(doc.defaultFont() if doc else QFont())
@@ -4292,28 +4310,32 @@ class CommandMentionObject(QObject, QTextObjectInterface):
     def intrinsicSize(self, doc, posInDocument, format) -> QSizeF:  # noqa: A002
         name, fm = self._name_and_metrics(doc, format)
         width = self._PAD_LEFT + fm.horizontalAdvance(name) + self._PAD_RIGHT
-        return QSizeF(width, self._HEIGHT)
+        return QSizeF(width, self._pill_height(fm))
+
+    def _pill_height(self, fm: QFontMetrics) -> int:
+        return max(self._HEIGHT, math.ceil(fm.height()), math.ceil(fm.ascent() + fm.descent()))
 
     def drawObject(self, painter, rect, doc, posInDocument, format):  # noqa: A002
         """绘制胶囊（淡黄描边 + 低透明黄底 + 命令名，不限宽不省略）"""
         Colors.refresh()
-        name = self._name_and_metrics(doc, format)[0]
+        name, fm = self._name_and_metrics(doc, format)
 
         painter.save()
         try:
             painter.setRenderHint(QPainter.Antialiasing, True)
             painter.setRenderHint(QPainter.TextAntialiasing, True)
 
-            h = min(self._HEIGHT, rect.height())
+            h = min(self._pill_height(fm), rect.height())
             top = rect.top() + (rect.height() - h) / 2
             pill = QRectF(rect.left(), top, rect.width(), h)
+            radius = self._RADIUS * h / self._HEIGHT
 
             border = qcolor_from_token(Colors.WARNING)
             bg = QColor(border)
             bg.setAlpha(26)
             painter.setPen(QPen(border, 1))
             painter.setBrush(QBrush(bg))
-            painter.drawRoundedRect(pill, self._RADIUS, self._RADIUS)
+            painter.drawRoundedRect(pill, radius, radius)
 
             x = pill.left() + self._PAD_LEFT
             painter.setFont(doc.defaultFont() if doc else QFont())

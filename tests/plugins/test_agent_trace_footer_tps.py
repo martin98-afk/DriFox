@@ -317,3 +317,40 @@ def test_footer_speed_uses_theme_color(ui_mod, monkeypatch, tokens, speed):
     assert result["text"] == f"{speed} tok/s"
     assert "color" not in result
     assert "会话" in result["tooltip"]
+
+
+def test_footer_reuses_one_projection_and_invalidates_before_signal(ui_mod, monkeypatch):
+    from types import SimpleNamespace
+
+    collector_cls = importlib.import_module(f"{ui_mod.__name__}.trace_collector").TraceCollector
+    collector = collector_cls()
+    collector._bound_backend = _FakeBackend("a")
+    monkeypatch.setattr(ui_mod, "_FOOTER_HUB", SimpleNamespace(collector_for=lambda mw: collector))
+    host = _Host("a")
+    ctx = _ctx(main_widget=host)
+    records = [_asst_rec(ui_mod, 100, 3000, 1000)]
+    monkeypatch.setattr(collector, "_project", lambda *args, **kwargs: list(records))
+    hits = []
+    aggregate = ui_mod._sum_throughput
+
+    def counted(*args):
+        hits.append(1)
+        return aggregate(*args)
+
+    monkeypatch.setattr(ui_mod, "_sum_throughput", counted)
+    collector.refresh()
+    for _ in range(8):
+        assert ui_mod._aggregate_records(ctx) == (100, 2.0, 1)
+    assert len(hits) == 1
+    seen = []
+    collector.recordsUpdated.connect(lambda *_: seen.append(ui_mod._aggregate_records(ctx)))
+    records[0] = _asst_rec(ui_mod, 400, 3000, 1000)
+    collector.refresh()
+    assert seen == [(400, 2.0, 1)]
+    records.append(_asst_rec(ui_mod, 200, 3000, 1000))
+    collector.refresh()
+    assert ui_mod._aggregate_records(ctx) == (600, 4.0, 2)
+    records.clear()
+    collector.reset()
+    assert ui_mod._aggregate_records(ctx) is None
+    assert len(hits) == 4

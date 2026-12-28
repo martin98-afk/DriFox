@@ -186,8 +186,6 @@ def test_value_selection_replaces_partial_input(editor):
 
 def test_long_command_name_not_elided(editor):
     """长命令名胶囊不限宽：intrinsicSize 按全名宽度，不截断省略"""
-    from PyQt5.QtCore import QSizeF
-
     from plugins.qt_frontend.widgets.bottom_input_area import CommandMentionObject
 
     long_name = "super-long-command-name-with-many-words"
@@ -199,7 +197,33 @@ def test_long_command_name_not_elided(editor):
 
     fm = QFontMetrics(editor.document().defaultFont())
     expected = pill._PAD_LEFT + fm.horizontalAdvance(long_name) + pill._PAD_RIGHT
-    assert size == QSizeF(expected, pill._HEIGHT)
+    assert size.width() == expected
+    assert size.height() >= max(pill._HEIGHT, fm.height(), fm.ascent() + fm.descent())
+
+
+def test_mention_pill_height_follows_large_font(qapp):
+    """字号放大后胶囊高度跟随字体度量，不能固定 20px 裁掉文字下半部分。"""
+    from PyQt5.QtGui import QFontMetrics
+
+    from plugins.qt_frontend.widgets.bottom_input_area import (
+        AssistantMentionObject,
+        CommandMentionObject,
+        FileMentionObject,
+    )
+
+    editor = SendableTextEdit()
+    doc = editor.document()
+    font = doc.defaultFont()
+    font.setPixelSize(22)
+    doc.setDefaultFont(font)
+    fm = QFontMetrics(font)
+    needed = max(fm.height(), fm.ascent() + fm.descent())
+    assert needed > 20
+
+    fmt = editor._make_mention_format("a/b/c.py")
+    for pill in (FileMentionObject(), AssistantMentionObject(), CommandMentionObject()):
+        size = pill.intrinsicSize(doc, 0, fmt)
+        assert size.height() >= needed, type(pill).__name__
 
 
 def test_all_mention_objects_draw_without_error(editor):

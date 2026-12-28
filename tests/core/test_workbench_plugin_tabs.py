@@ -184,3 +184,40 @@ def test_update_tab_icon_shows_in_panel(qapp):
         host.deleteLater()
         panel.deleteLater()
         reg.reset()
+
+
+def test_switch_and_unload_sync_tab_bar_once(qtbot, monkeypatch):
+    reg = UIPluginRegistry()
+    monkeypatch.setattr(UIPluginRegistry, "_instance", reg)
+    host = _Host()
+    qtbot.addWidget(host)
+    panel = WorkbenchPanel(host)
+    monkeypatch.setattr(host, "workbench_panel", panel)
+    _setup(reg, panel)
+    pages = [QWidget() for _ in range(8)]
+    for i, page in enumerate(pages):
+        assert reg.open_workbench_plugin_tab("demo", str(i), str(i), page)
+    keep = QWidget()
+    panel.open_card_tab("keep", "保留", keep)
+    before = panel._tab_buttons[-1]
+    scans, changes = [], []
+    panel.current_tab_changed.connect(changes.append)
+    specs = panel._tab_specs
+
+    def counted():
+        scans.append(1)
+        return specs()
+
+    monkeypatch.setattr(panel, "_tab_specs", counted)
+    reg.sync_workbench_cards_to_tab("scope-b")
+    assert panel._tab_ids == ["keep"] and panel._tab_buttons == [before]
+    assert len(scans) == 1
+    reg.sync_workbench_cards_to_tab("scope-a")
+    assert len(scans) == 2 and panel.current_tab_id() == "keep"
+    assert panel._stack.currentWidget() is keep
+    for i, page in enumerate(pages):
+        assert panel._card_tabs[f"plugin-tab:demo:{i}"]["widget"] is page
+    reg.close_plugin_tabs_for_plugin("demo")
+    assert len(scans) == 3 and panel._tab_ids == ["keep"]
+    assert panel._tab_buttons == [before] and panel._stack.currentWidget() is keep
+    assert not changes and not reg._plugin_tabs

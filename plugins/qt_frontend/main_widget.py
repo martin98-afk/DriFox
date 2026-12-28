@@ -4397,9 +4397,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _build_plugin_input_buttons(self):
         """重建输入区插件按钮（Phase D + E 扩展点，幂等）
 
-        先清空本方法构建的按钮，再按 UIPluginRegistry.get_input_buttons()
-        重新构建；未注册任何按钮时不渲染任何东西（行为零变化）。
-        热重载/卸载经 _on_plugin_hot_reload 触发重建。
+        每次按当前注册表重新排布锚点。只有注册对象未变的按钮才可复用，
+        同 ID 重新注册必须换掉旧图标和绑定的插件回调。
 
         Phase E：按 info.position 决定插入位置：
         - "start"        插入 capsule_layout 首位
@@ -4410,34 +4409,48 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """
         if not hasattr(self, "_toolbar_capsule"):
             return
-        # 幂等：清空旧的插件按钮/分隔线
-        for w in getattr(self, "_plugin_input_buttons", []):
-            try:
-                w.setParent(None)
-                w.deleteLater()
-            except RuntimeError:
-                pass
-        self._plugin_input_buttons = []
         try:
             from .ui_plugin_registry import UIPluginRegistry
 
             buttons = UIPluginRegistry.get_instance().get_input_buttons()
         except Exception:
             return
-        if not buttons:
-            return
         capsule_layout = self._toolbar_capsule.layout()
-        if capsule_layout is None:
+        current = {info.button_id: info for info in buttons}
+        reusable = {}
+        for w in getattr(self, "_plugin_input_buttons", []):
+            try:
+                info = getattr(w, "_plugin_input_info", None)
+                if (
+                    capsule_layout is not None
+                    and info is not None
+                    and current.get(info.button_id) is info
+                    and w.parentWidget() is self._toolbar_capsule
+                ):
+                    # 先摘掉所有插件锚点，避免插入时匹配到尚未排到的旧按钮。
+                    capsule_layout.removeWidget(w)
+                    reusable[info.button_id] = w
+                else:
+                    w.setParent(None)
+                    w.deleteLater()
+            except RuntimeError:
+                pass
+        self._plugin_input_buttons = []
+        if not buttons or capsule_layout is None:
             return
+        has_recipient = bool(getattr(self.__dict__.get("input_area"), "_team_recipient", ""))
 
         def _make_btn(info):
+            if (btn := reusable.get(info.button_id)) is not None:
+                btn.sync_plugin_caption(has_recipient)
+                return btn
             btn = ComposerButton(self._toolbar_capsule)
             btn.setIcon(self._resolve_input_button_icon(info))
             btn.setToolTip(info.tooltip or info.button_id)
             btn.setAccessibleName(info.tooltip or info.button_id)
             btn.setObjectName(info.button_id)  # 供其他插件锚点匹配
             btn._plugin_input_info = info  # 供主题切换时刷新图标
-            btn.sync_plugin_caption(bool(getattr(self.input_area, "_team_recipient", "")))
+            btn.sync_plugin_caption(has_recipient)
             btn.clicked.connect(lambda checked=False, i=info: self._on_plugin_input_button_clicked(i))
             if getattr(info, "on_right_click", None) is not None:
                 from PyQt5.QtCore import Qt
@@ -13169,7 +13182,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._loading_session_id = ""
         self.__dict__.pop("_pending_history_message_id", None)
         # 原生首页只含狐狸和问候语。切回时可重新挂载，插件正文仍按新会话重建。
-        keep_home = project_switch and self._can_keep_project_home()
+        keep_home = (project_switch or defer_session_start_hook) and self._can_keep_project_home()
         if not keep_home and not self._can_restore_native_home():
             self._invalidate_welcome_card()
 
@@ -13304,8 +13317,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if _wt_svc is not None and not keep_worktree:
             _wt_svc.on_session_loaded(self, {})
         self._history_preview_messages = None
-        # SessionStart 或恢复默认助手可能已经替换了首页。
-        keep_home = keep_home and self._can_keep_project_home()
+        # 首次绑定助手可能同步创建首页。按此刻的布局判断，不能把刚装上的狐狸排入销毁队列。
+        keep_home = self._can_keep_project_home() and is_session_empty(session)
         self._clear_chat_area(keep_home=keep_home)
         self._set_welcome_layout(True)
         self.title_edit.setText("新对话")
@@ -13335,7 +13348,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         # 同步对话框窗口标题（新会话默认名称如"对话 07-25 14:19"）
         self._sync_dialog_title()
-        if keep_home and is_session_empty(session):
+        if keep_home:
             self._cancel_pending_welcome_render()
         elif (project_switch or self.__dict__.get("_welcome_rendered_once")) and self.isVisible():
             # 单窗口内新建必须在返回前补齐首页，不能走启动期去抖或多窗口错峰。
@@ -13463,6 +13476,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             m.get("role") in ("user", "assistant") and not engine_messages.is_hook_message(m) for m in session.messages
         ):
             self._hide_welcome_cards()
+        elif not self._welcome_layout_active:
+            # 历史间切换仍可能恢复不同高度的草稿或附件。先取得真实视口再恢复阅读位置。
+            self._sync_session_layout()
 
         if self.__dict__.get("_displayed_session_id") != session.session_id:
             self._save_session_reading_position()
@@ -13933,17 +13949,29 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._project_tray.setVisible(active and not getattr(self, "_system_cards_open", False))
         if active:
             self._project_tray.refresh(self._current_project, self._is_temp_scope)
-        if self.isVisible():
-            # 项目行与标题同时换高。先让输入区提交新的尺寸，再用实际高度计算首页留白。
-            # 只激活这一条布局链，不泵全局事件，避免切会话中途重入。
-            self._composer_tray.layout().activate()
-            self._bottom_input_layout.activate()
-            if isinstance(session_bar, SessionBar):
-                session_bar.layout().activate()
-            self.layout().activate()
-            if active:
-                self._welcome_footer.layout().activate()
-                self.layout().activate()
+        self._sync_session_layout()
+
+    def _sync_session_layout(self) -> None:
+        """自下而上提交草稿、项目行和标题的高度，不泵全局事件，避免换绑中途重入。"""
+        if self.__dict__.get("_composer_tray") is None or not self.isVisible():
+            return
+        session_bar = self.__dict__.get("_session_bar")
+        root = self.layout()
+        for layout in (
+            self._input_card.layout(),
+            self._input_card_wrapper.layout(),
+            self._composer_tray.layout(),
+            self._bottom_input_layout,
+            session_bar.layout() if session_bar is not None else None,
+            root,
+        ):
+            if layout is not None:
+                layout.activate()
+        if self._welcome_layout_active and root is not None:
+            # 首页留白依赖输入区实际高度。
+            if (footer := self._welcome_footer.layout()) is not None:
+                footer.activate()
+                root.activate()
 
     def _select_welcome_project(self, project: str) -> None:
         if self._is_temp_scope:
@@ -14137,6 +14165,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             and not self._first_run_enabled
             and not self._welcome_card_tabs_stale()
             and card.isHidden()
+            and self.chat_layout.indexOf(card) < 0
             and card._welcome_home
             and not base_state.get("welcome_plugin_tab", "")
             and base_settings().welcome_mode.value == "sessions"
@@ -16475,6 +16504,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         deferred_destroy: list = []
         for widget in widgets:
             if delete_widgets:
+                # 清场和重新挂载可能发生在同一个事件里。先摘缓存，不能复用等待 deleteLater 的首页。
+                if getattr(widget, "_is_welcome", False) and self._welcome_card_cache.get(self._window_id) is widget:
+                    self._welcome_card_cache.pop(self._window_id)
                 # cleanup 释放 WebEngine renderer（viewer.cleanup → setHtml("")）；
                 # removeWidget + 解除父引用后 deleteLater 才能让 renderer 自然退出
                 # 🛡️ 必须先 hide() 再 setParent(None)：可见卡片（含 QWebEngineView

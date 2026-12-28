@@ -8000,6 +8000,13 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 view._pending_history_load = None
                 view._loading_session_id = ""
                 view.__dict__.pop("_pending_history_message_id", None)
+                # 旧版本延迟删除或插件卸载可能只留下输入区。保留草稿，补回缺失的首页。
+                if (
+                    view.__dict__.get("_welcome_layout_active")
+                    and not view._first_run_enabled
+                    and view.chat_layout.count() == 0
+                ):
+                    view._show_initial_welcome()
                 # 普通新建复用空白页时取消旧的置顶意图，置顶入口会在新建成功后重新设置。
                 draft = view.session_manager.get_current_session()
                 if getattr(draft, "pin_on_first_save", False) or getattr(draft, "sidebar_section_draft", ""):

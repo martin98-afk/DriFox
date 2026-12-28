@@ -28,6 +28,7 @@ refresh_workbench 时调用），页面自行实现可选协议 ``refresh_data()
 import base64
 import mimetypes
 from bisect import bisect_left, bisect_right
+from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
@@ -363,6 +364,8 @@ class WorkbenchPanel(QWidget):
         # 页签顺序（tab_id 列表）= QStackedWidget 里 widget 的顺序：
         # 开始页 start-N / 插件页 page_id / 卡片页 card_id 共用同一命名空间
         self._tab_order: List[str] = []
+        self._batching_tabs = False
+        self._pending_tab_rebuild: Optional[bool] = None
         # 只在创建时绑定来源。切换、重排、更新标题都不能改写这层关系。
         self._tab_openers: Dict[str, str] = {}
         # per-对话标签页（window_id）独立的页签集合：
@@ -595,6 +598,24 @@ class WorkbenchPanel(QWidget):
             # wrapper 已被并发析构：Qt 侧条目自清，只走上方簿记收尾
             pass
 
+    @contextmanager
+    def batch_tab_updates(self):
+        """切会话或卸载时即时维护页面栈和选中索引，整批结束后只同步一次页签条。"""
+        if self._batching_tabs:
+            yield
+            return
+        self._batching_tabs = True
+        try:
+            yield
+        finally:
+            self._batching_tabs = False
+            force = self._pending_tab_rebuild
+            self._pending_tab_rebuild = None
+            if force is not None:
+                self._rebuild_tab_bar(force=force)
+                if self._tab_order:
+                    self.set_current_tab(max(0, min(self._logical_index, len(self._tab_order) - 1)))
+
     def _finalize_tab_removal(self, removed_id: str, removed_idx: int, *, user: bool = False) -> None:
         """关闭当前页优先回到来源。后台关闭只修正索引，不改变选中页。"""
         self._slide.finish_now()
@@ -607,7 +628,7 @@ class WorkbenchPanel(QWidget):
                 else:
                     self._tab_openers[child] = opener
         if not self._tab_order:
-            self.open_start_tab(activate=True)
+            self.open_start_tab(activate=user or not self._batching_tabs)
             if user:
                 self.tabs_exhausted.emit()
             return
@@ -626,6 +647,8 @@ class WorkbenchPanel(QWidget):
         was_current = removed_idx == old_cur
         self._logical_index = target
         self._rebuild_tab_bar()
+        if self._batching_tabs and not user:
+            return
         self.set_current_tab(target, user=user and was_current)
         if user and not any(tid not in self._start_tabs for tid in self._tab_order):
             self.tabs_exhausted.emit()
@@ -717,7 +740,8 @@ class WorkbenchPanel(QWidget):
             # 新对话标签页：不保留右侧边栏打开过的 tab，只有一个开始页
             state = {"plugins": [], "has_start": True}
             self._scope_tabs[scope] = state
-        self._apply_scope_state(state)
+        with self.batch_tab_updates():
+            self._apply_scope_state(state)
         # 卡片随后由 registry 逐个挂回；开始页重建后会获得新的 tab_id。
         self._tab_openers = dict(state.get("openers", {}))
         previous_start = state.get("start_id")
@@ -787,12 +811,6 @@ class WorkbenchPanel(QWidget):
         if not want_start:
             for sid in [tid for tid in list(self._tab_order) if tid in self._start_tabs]:
                 self._close_start_tab(sid, user=False)
-
-        if self._tab_order:
-            cur_idx = self._logical_index
-            if cur_idx < 0 or cur_idx >= len(self._tab_order):
-                cur_idx = 0
-            self.set_current_tab(cur_idx)
 
     def _start_page_entries(self) -> List[Dict[str, Any]]:
         """开始页的插件清单：常驻右侧（workbench tab）+ 在工作台打开的右侧容器卡片。
@@ -1254,6 +1272,9 @@ class WorkbenchPanel(QWidget):
         历史页等高频路径若每次都销毁重建，按钮上的 hover/动画状态全丢，
         且延迟删除的旧按钮在事件循环繁忙期间可能留下残影（用户实测 hover
         混乱残留的主因）。"""
+        if self._batching_tabs:
+            self._pending_tab_rebuild = force or bool(self._pending_tab_rebuild)
+            return
         # 有开始页时「+」直接隐藏（开始页至多一个，无需再建）
         self._new_tab_button.setVisible(self.start_tab_id() is None)
         specs = self._tab_specs()
@@ -1947,8 +1968,8 @@ class WorkbenchPanel(QWidget):
         self.tab_double_clicked.emit()
 
     def _tab_id_index(self, tab_id: str) -> Optional[int]:
-        # 注意：tab 顺序与 _tab_buttons 一致；与 _stack 顺序也一致（同步添加）
-        for i, t in enumerate(self._tab_ids):
+        # 批量摘挂时按钮尚未同步，查询以页面栈为准。
+        for i, t in enumerate(self._tab_order if self._batching_tabs else self._tab_ids):
             if t == tab_id:
                 return i
         return None
@@ -1971,8 +1992,9 @@ class WorkbenchPanel(QWidget):
 
     def _tab_id_at(self, index: int) -> Optional[str]:
         """按当前页签顺序取 index 对应的 tab_id（越界返回 None）"""
-        if 0 <= index < len(self._tab_ids):
-            return self._tab_ids[index]
+        ids = self._tab_order if self._batching_tabs else self._tab_ids
+        if 0 <= index < len(ids):
+            return ids[index]
         return None
 
     # ── 插件页签 reconcile（宿主在 refresh_workbench 时调用） ──

@@ -66,3 +66,33 @@ def test_purge_with_plugin_dir_spares_same_name_host_package(tmp_path, monkeypat
 
     assert purge(["shared_mod"], plugin_dir=str(plug_root)) == ["shared_mod"]
     assert "shared_mod" not in sys.modules
+
+
+def test_purge_resolves_unrelated_package_once_and_checks_links(tmp_path, monkeypatch):
+    """目录归属只在本轮复用。链接指向插件内或插件外都按最终路径判定。"""
+    import os
+    from pathlib import Path
+
+    root, package = tmp_path / "plugin", tmp_path / "sdk"
+    root.mkdir()
+    package.mkdir()
+    links = {package / "in.py": root / "owned.py", root / "out.py": package / "host.py"}
+    paths = [package / f"part{i}.py" for i in range(10)] + list(links)
+    for i, path in enumerate(paths):
+        module = types.ModuleType(f"prefix_probe_{i}")
+        module.__file__ = str(path)
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    calls = []
+    original = Path.resolve
+
+    def resolve_path(path, *args, **kwargs):
+        calls.append(path)
+        return original(links.get(path, path), *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve_path)
+    monkeypatch.setattr(os.path, "islink", lambda path: Path(path) in links)
+    assert purge(["prefix_probe_"], root) == ["prefix_probe_10"]
+    assert calls.count(package) == 1
+    assert package / "part0.py" not in calls
+    assert purge(["prefix_probe_"], root) == []
+    assert calls.count(package) == 2

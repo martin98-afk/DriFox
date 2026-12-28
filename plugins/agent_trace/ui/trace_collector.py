@@ -130,6 +130,8 @@ class TraceCollector(QObject):
     def __init__(self, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
         self._records: List[TraceRecord] = []
+        # 同一份落盘投影供所有消息卡共享吞吐量。只保存汇总值，不保留旧消息。
+        self._footer_totals: tuple | None = None
         self._tail: List[TraceRecord] = []
         # 上次 emit 时的 tail 签名快照。⚠️ 不能拿「当前 self._tail 的签名」当基准：
         # tail 里的 TraceRecord 会被**就地修改**（_finish_tool_tail 停表、
@@ -513,6 +515,7 @@ class TraceCollector(QObject):
         清完立即从 messages 重新投影并 emit recordsReset。
         """
         self._records = []
+        self._footer_totals = None
         self._tail = []
         self._timing.clear()
         self._streams.clear()
@@ -576,6 +579,8 @@ class TraceCollector(QObject):
         except Exception:
             pass
         new_records = self._project(messages, sys_prompt, session_id=sid)
+        # 追加、等长回填和切会话都会换投影，必须在发信号前失效。
+        self._footer_totals = None
 
         if emit_reset or not self._records:
             self._records = new_records
@@ -655,6 +660,7 @@ class TraceCollector(QObject):
 
     def _clear_all(self) -> None:
         self._records = []
+        self._footer_totals = None
         # ⚠️ 必须经 _set_tail 走一遍：清空时 UI 那边可能还挂着尾巴行，只有它
         # 会 emit tailChanged 让列表收敛。直接赋值 + 重置快照会吞掉这次信号，
         # 留下永不消失的幽灵行。
