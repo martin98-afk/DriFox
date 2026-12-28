@@ -1,12 +1,16 @@
 """提前预测用户下一句话：完成即备好、后台会话预生成、切走也能落缓存。"""
 
+import hashlib
+import json
 import threading
+import time
 from collections import OrderedDict
 from typing import NamedTuple, Optional
 
 from loguru import logger
 from PyQt5.QtCore import QObject, Qt, QTimer, pyqtSignal
 
+from .history_cache import HistoryCache
 from .prediction import PROMPT, SYSTEM, conversation, draft_conversation, prediction
 
 _PLUGIN = "system-follow-up"
@@ -23,14 +27,13 @@ _MIN_PREFETCH_CHARS = 24
 class _Turn(NamedTuple):
     session_id: str
     model: str
-    turn_id: str
-    fingerprint: int
+    fingerprint: str
 
 
 def _turn_key(sid: str, model: str, history: list[dict]) -> _Turn:
-    users = sum(1 for row in history if row["role"] == "user")
-    fingerprint = hash((len(history), tuple((m["role"], m["content"]) for m in history)))
-    return _Turn(sid, model, str(users), fingerprint)
+    # Python hash 跨进程不稳定。只保存摘要，恢复时重新核对模型与可见对话。
+    payload = json.dumps(history, ensure_ascii=False, separators=(",", ":")).encode()
+    return _Turn(sid, model, hashlib.blake2b(payload, digest_size=16).hexdigest())
 
 
 class _EventBridge(QObject):
@@ -54,6 +57,9 @@ class Controller(QObject):
     def __init__(self):
         super().__init__()
         self._closed = False
+        self._saved = None
+        self._empty_until = {}
+        self._deferred = {}
         self.ready.connect(self._on_collected, Qt.QueuedConnection)
         self.ended.connect(self._turn_ended, Qt.QueuedConnection)
         self._bridge = None
@@ -62,7 +68,7 @@ class Controller(QObject):
         self._cache = OrderedDict()
         self._prefetch_hits = {}
         self._leases = {}  # (window_id, session_id) -> dict(key, show)
-        self._inflight = {}  # _Turn -> dict(cancelled, provisional, windows)
+        self._inflight = {}  # _Turn -> dict(cancelled, provisional)
         self._latest_keys = {}  # session_id -> _Turn
         self._run_sids = {}  # session_id -> window_id（正在流式/运行中的会话）
         self._drafts = {}  # session_id -> 已追踪的流式文本
@@ -91,6 +97,9 @@ class Controller(QObject):
         self._window_subs = {}
 
         pool = _pool_for()
+        self._saved = HistoryCache(self, pool, _CACHE_SIZE)
+        for sid, (model, fingerprint, text) in self._saved.entries.items():
+            self._cache[sid] = (_Turn(sid, model, fingerprint), text)
         if pool is not None and "ui.events" in pool:
             subscribe = pool["ui.events"]()["subscribe"]
             subscribe("session.reply_ready", self.request)
@@ -99,16 +108,21 @@ class Controller(QObject):
             subscribe("session:turn_ended", self.ended.emit)
             subscribe("session_removed", self._removed)
 
-        from PyQt5.QtCore import Qt
-
         self._bridge = _EventBridge()
         self._bridge.session_event.connect(self._on_backend_session_event, Qt.QueuedConnection)
         self._bridge.chunk.connect(self._on_stream_chunk, Qt.QueuedConnection)
         self._bridge.tool.connect(self._on_tool_signal, Qt.QueuedConnection)
         self._refresh_window_watches()
+        # 启动或热重载可能晚于 session_bound，补查已经显示的窗口。
+        for wid, win in self._owned_windows().items():
+            sid = getattr(win, "_current_session_id", "")
+            if sid and sid in self._cache:
+                self._schedule({"window_id": wid, "session_id": sid})
 
     def stop(self):
         self._closed = True
+        if self._saved and self._saved.timer.isActive():
+            self._saved.flush()
         for info in list(self._inflight.values()):
             info["cancelled"].set()
         self._inflight.clear()
@@ -135,6 +149,8 @@ class Controller(QObject):
         self._run_sids.clear()
         self._latest_keys.clear()
 
+        for wid in list(self._deferred):
+            self._clear_deferred(wid)
         for wid in list(self._window_subs):
             self._disconnect_window(wid)
         if self._bridge is not None:
@@ -282,19 +298,33 @@ class Controller(QObject):
             pass
 
     # ── 缓存维护 ──
-    def _remember(self, sid, key, text):
+    def _remember(self, sid, key, text, *, rejected=False):
         if self._closed or not sid:
             return
         self._cache[sid] = (key, text)
         self._cache.move_to_end(sid)
+        self._empty_until.pop(sid, None)
+        if self._saved:
+            if key and (text or rejected):
+                self._saved.remember(key, text, self._pool())
+            else:
+                self._saved.forget(sid)
+        if key and not text and not rejected:
+            # 模型暂时没有合适的下文。允许日后再次打开时补算，不能与用户 Esc 混为一谈。
+            self._empty_until[sid] = time.monotonic() + 120
         if len(self._cache) > _CACHE_SIZE:
-            self._cache.popitem(last=False)
+            old_sid, _ = self._cache.popitem(last=False)
+            self._empty_until.pop(old_sid, None)
+            self._latest_keys.pop(old_sid, None)
 
     def _removed(self, event):
         sid = str((event or {}).get("session_id") or "") if isinstance(event, dict) else ""
         if not sid:
             return
         self._cache.pop(sid, None)
+        self._empty_until.pop(sid, None)
+        if self._saved:
+            self._saved.forget(sid)
         self._prefetch_hits.pop(sid, None)
         self._drafts.pop(sid, None)
         self._run_sids.pop(sid, None)
@@ -326,7 +356,10 @@ class Controller(QObject):
             return
         # turn_ended 成功结束：为会话补一份终态缓存（后台会话常常在这里才被看到）。已经在途的同 key 会直接复用。
         wid = str(event.get("window_id") or self._run_sids.get(sid, "")) or self._window_for_session(sid)
+        self._run_sids.pop(sid, None)
+        self._cancel_prefetch_timer(sid)
         turns = self._final_turns(sid, wid, draft=None)
+        self._drafts.pop(sid, None)
         if turns:
             self._ensure_turn_prediction(wid, sid, turns=turns)
 
@@ -340,13 +373,15 @@ class Controller(QObject):
             self._refresh_window_watches()
             return
         self._ensure_window_watches(wid)
+        if wid in self._deferred and sid and self._deferred[wid][0] != sid:
+            self._clear_deferred(wid)
         pending = {"window_id": wid, "session_id": sid}
         self._catch_up_window[wid] = pending
         if wid in self._win_timers:
             old, _ = self._win_timers.pop(wid)
             old.stop()
             old.deleteLater()
-        delay = 0 if (sid and self._cache.get(sid, (None, ""))[1]) else _CATCH_UP_MS
+        delay = 0 if (sid or self._ui_session_of_window(wid)) in self._cache else _CATCH_UP_MS
         timer = QTimer(self)
         timer.setSingleShot(True)
         timer.timeout.connect(lambda w=wid: self._on_catch_up_timer(w))
@@ -388,17 +423,15 @@ class Controller(QObject):
             return
 
         cur_sid = self._ui_session_of_window(wid)
-        if (catch_up or not sid) and cur_sid and cur_sid != sid:
-            if catch_up:
-                return
+        if catch_up and cur_sid and cur_sid != sid:
+            return
 
         if catch_up:
-            has_follow_up_cfg = "plugin.config.read" in pool
-            config = pool["plugin.config.read"] if has_follow_up_cfg else None
-            if callable(config) and not config("follow_up_catch_up", True):
-                cache_entry = self._cache.get(sid)
-                if not cache_entry or not cache_entry[1]:
-                    return
+            if sid in self._empty_until and self._empty_until[sid] <= time.monotonic():
+                self._empty_until.pop(sid, None)
+                self._cache.pop(sid, None)
+            if sid not in self._cache and not pool["plugin.config.read"]("follow_up_catch_up", True):
+                return
 
         turns = self._final_turns(sid, wid)
         if not turns:
@@ -407,7 +440,6 @@ class Controller(QObject):
             wid,
             sid,
             turns=turns,
-            allow_draft_cache=bool(catch_up or (self._cache.get(sid) and self._cache[sid][1])),
             catch_up=catch_up,
         )
 
@@ -456,7 +488,6 @@ class Controller(QObject):
         messages = self._read_session_messages(sid, wid)
         base = conversation(messages)
         if draft is None:
-
             # 把 draft 情况下未合并的尾部正文留作请求历史兜底。
             if base:
                 return base
@@ -487,9 +518,34 @@ class Controller(QObject):
         if area is not None:
             try:
                 return bool(area.toPlainText().strip())
-            except (RuntimeError, AttributeError):
+            except RuntimeError, AttributeError:
                 return True
         return False
+
+    def _clear_deferred(self, wid):
+        item = self._deferred.pop(wid, None)
+        if item:
+            item[1].close()
+
+    def _wait_for_empty(self, pool, wid, sid, catch_up):
+        # 回复结束前已经有草稿。清空后再读取当时的会话，避免错过唯一一次完成信号。
+        if wid in self._deferred or "input.subscribe" not in pool:
+            return
+
+        def changed():
+            win = self._owned_windows().get(wid)
+            if not win or not win.input_area.document().isEmpty():
+                return
+            self._clear_deferred(wid)
+            QTimer.singleShot(0, resume)
+
+        def resume():
+            if self._closed or not self._is_session_visible(wid, sid) or sid in self._run_sids:
+                return
+            if not self._draft_guard_blocks_input(wid, sid):
+                self.request({"window_id": wid, "session_id": sid}, catch_up=catch_up)
+
+        self._deferred[wid] = (sid, pool["input.subscribe"](changed=changed))
 
     def _is_session_visible(self, wid: str, sid: str) -> bool:
         win = self._owned_windows().get(str(wid or ""))
@@ -504,7 +560,6 @@ class Controller(QObject):
         *,
         turns: list = None,
         draft: Optional[str] = None,
-        allow_draft_cache: bool = False,
         catch_up: bool = False,
     ):
         if self._closed or not sid:
@@ -520,9 +575,15 @@ class Controller(QObject):
         model = self._model_name(pool)
         key = _turn_key(sid, model, turns)
 
-        sid_running = sid in self._run_sids
-        if not sid_running:
-            self._latest_keys[sid] = key
+        # 实时终态、后台终态和重新打开会话均以当前轮为准。旧请求不能挡住最新结果。
+        if catch_up and sid in self._run_sids:
+            win = self._owned_windows().get(window_id)
+            if win is None or getattr(win, "_is_streaming", False) or win.backend.session_snapshot(sid).get("running"):
+                return
+        self._run_sids.pop(sid, None)
+        self._latest_keys[sid] = key
+        for old in [k for k in self._inflight if k.session_id == sid and k != key]:
+            self._inflight.pop(old)["cancelled"].set()
 
         cached_pf = self._prefetch_hits.get(sid)
         if cached_pf is not None and cached_pf[0] == key:
@@ -534,36 +595,24 @@ class Controller(QObject):
         if catch_up and has_prev and prev_key is None:
             return
         if has_prev and prev_key == key and prev_key is not None:
-            if prev_text and self._is_session_visible(window_id, sid) and (
-                allow_draft_cache or not self._draft_guard_blocks_input(window_id, sid)
-            ):
-                self._present(window_id, sid, allow_draft=allow_draft_cache)
+            if prev_text and self._is_session_visible(window_id, sid):
+                self._present(window_id, sid, allow_draft=True)
             return
-
-        is_visible = self._is_session_visible(window_id, sid)
-        if (
-            is_visible
-            and not allow_draft_cache
-            and self._draft_guard_blocks_input(window_id, sid)
-        ):
-            # 用户正在该会话输入框敲草稿/贴了附件：像原先一样不打断也不预填。
-            return
-
-        wants = set()
-        owner_wid = self._window_for_session(sid, window_id)
-        if owner_wid and not self._draft_guard_blocks_input(owner_wid, sid) and not sid_running:
-            wants.add(owner_wid)
 
         if key in self._inflight:
-            self._inflight[key]["windows"].update(wants)
             self._inflight[key]["provisional"] = False
+            return
+
+        if catch_up and not pool["plugin.config.read"]("follow_up_catch_up", True):
+            return
+        if self._draft_guard_blocks_input(window_id, sid):
+            self._wait_for_empty(pool, window_id, sid, catch_up)
             return
 
         cancelled = threading.Event()
         self._inflight[key] = {
             "cancelled": cancelled,
             "provisional": False,
-            "windows": wants,
         }
         complete = pool["model.complete"]
         try:
@@ -595,6 +644,7 @@ class Controller(QObject):
                     model_query=key.model,
                     session_id=key.session_id,
                     cancelled=cancelled.is_set,
+                    retry_transient=True,
                     temperature=0.2,
                     max_tokens=1536,
                     timeout=20,
@@ -605,53 +655,31 @@ class Controller(QObject):
             self.ready.emit(key, cancelled, raw or "")
 
     def _on_collected(self, key: _Turn, cancelled, raw: str):
-        info = self._inflight.pop(key, None)
-        if self._closed or cancelled.is_set():
+        info = self._inflight.get(key)
+        if self._closed or cancelled.is_set() or not info or info["cancelled"] is not cancelled:
             return
-        if not isinstance(key, _Turn):
-            return
+        self._inflight.pop(key)
         sid = key.session_id
         text = prediction(raw) if raw else ""
-        entry_cache = self._cache.get(sid)
-        # 只让与当前会话最新终态一致的预测更新 _cache（预计算结果也会先传进同一份内存）。
-        if raw:
-            latest_key = self._latest_keys.get(sid)
-            is_latest = latest_key == key and not self._is_busy_other_latest(sid, key)
-            if is_latest or (entry_cache is not None and entry_cache[0] == key):
-                # 与终态一致或它刚补来的同 key：转正进正式缓存。
-                self._remember(sid, key, text)
-            elif not (info and info.get("provisional")) and (entry_cache is None or entry_cache[0] is None):
-                self._remember(sid, key, text)
-            elif info and info.get("provisional"):
-                # 纯预计算结果先暂存到独立旁路：只有终态键与之一字不差时才被提取转正，绝不污染已确立的推荐。
-                self._prefetch_hits[sid] = (key, text)
-                return
-            else:
-                return
-
-        # 模型一路跑完时用户可能仍停在该会话或早已切回：只要此刻任何窗口正在看 sid 且该结果对得上缓存，就亮出来。
-        # 若用户在等待期间已敲了草稿：用 allow_draft=True 把推荐存进候选但不显示文字，清掉草稿即刻可见（保留下沉恢复）。
+        if not raw:
+            logger.debug(f"[{_PLUGIN}] 请求未返回内容 sid={sid[:8]}")
+            return
         if not text:
+            logger.debug(f"[{_PLUGIN}] 模型未给出可用推荐 sid={sid[:8]}")
+        if info["provisional"]:
+            # 预取未命中不应阻止完整回复再生成。不同内容的预取绝不覆盖终态。
+            if text:
+                self._prefetch_hits[sid] = (key, text)
             return
-        if self._cache.get(sid, (None, ""))[0] != key:
+        if self._latest_keys.get(sid) != key:
             return
-        for wid in self._owned_windows():
-            if sid not in self._run_sids and self._is_session_visible(wid, sid):
-                has_draft = self._draft_guard_blocks_input(wid, sid)
-                self._present(wid, sid, allow_draft=has_draft)
+        self._remember(sid, key, text)
+        if text and sid not in self._run_sids:
+            for wid in self._owned_windows():
+                if self._is_session_visible(wid, sid):
+                    self._present(wid, sid, allow_draft=True)
 
-    def _is_busy_other_latest(self, sid: str, key: _Turn) -> bool:
-        # 没有另外一个同 session 的非预取 key 正在在途竞争
-        for other_key, info in self._inflight.items():
-            if (
-                other_key != key
-                and other_key.session_id == sid
-                and not info.get("provisional")
-            ):
-                return True
-        return False
-
-    # ── UI 展示租约 ─���
+    # ── UI 展示租约 ──
     def _safe_dismiss_area(self, win):
         if win is None:
             return
@@ -713,7 +741,10 @@ class Controller(QObject):
         def on_close(rejected=False, _slot=slot, _sid=sid, _key=key):
             self._leases.pop(_slot, None)
             if rejected and not self._closed:
-                self._remember(_sid, _key, "")
+                self._remember(_sid, _key, "", rejected=True)
+            elif not self._closed and self._is_session_visible(wid, _sid) and _sid not in self._run_sids:
+                # 同一会话被重新绑定时，草稿恢复会关闭展示回调，不一定再次发布 session_bound。
+                self._arm_show_retry(wid, _sid, True)
 
         try:
             show = pool["input.suggest"](
@@ -726,15 +757,24 @@ class Controller(QObject):
             logger.debug(f"[{_PLUGIN}] input.suggest 异常: {exc}")
             return
         if show is None:
+            if not getattr(win, "_attachments", None):
+                self._arm_show_retry(wid, sid, True)
             return
         self._leases[slot] = {"key": key, "show": show}
-        show(text)
+        if show(text):
+            self._show_retries.pop(slot, None)
+            timer = self._show_timers.pop(slot, None)
+            if timer:
+                timer.stop()
+                timer.deleteLater()
+            logger.debug(f"[{_PLUGIN}] 已挂载推荐 sid={sid[:8]}")
 
     def _arm_show_retry(self, wid: str, sid: str, allow_draft: bool):
         slot = (wid, sid)
         tries = self._show_retries.get(slot, 0)
         if tries >= _SHOW_RETRY_LIMIT:
             self._show_retries.pop(slot, None)
+            logger.debug(f"[{_PLUGIN}] 输入框仍不可用 sid={sid[:8]}")
             return
         self._show_retries[slot] = tries + 1
         timer = self._show_timers.get(slot)
@@ -746,8 +786,11 @@ class Controller(QObject):
         timer.start(_SHOW_RETRY_MS)
 
     def _tick_show_retry(self, wid: str, sid: str, allow_draft: bool):
+        timer = self._show_timers.pop((wid, sid), None)
+        if timer:
+            timer.deleteLater()
         entry = self._cache.get(sid)
-        if self._closed or not entry or not entry[1]:
+        if self._closed or not entry or not entry[1] or not self._is_session_visible(wid, sid):
             self._show_retries.pop((wid, sid), None)
             return
         self._present(wid, sid, allow_draft=allow_draft)
@@ -767,11 +810,16 @@ class Controller(QObject):
             # 用户在会话里发了新内容或引擎拉起新轮：上一段回复的推荐已过时。
             # 这与“切去别的会话”不同：切会话没有 stream_started，预测会保留并在后台落缓存；
             # 同一 sid 开启新轮则必须作废旧预测，避免迟到的旧建议在数秒后抢占新轮输入框。
+            if wid in self._deferred and self._deferred[wid][0] == sid:
+                self._clear_deferred(wid)
             self._run_sids[sid] = wid
             self._drafts[sid] = ""
             self._prefetch_hits.pop(sid, None)
             self._latest_keys.pop(sid, None)
             self._cache.pop(sid, None)
+            self._empty_until.pop(sid, None)
+            if self._saved:
+                self._saved.forget(sid)
             self._cancel_prefetch_timer(sid)
             for key in [k for k in self._inflight if k.session_id == sid]:
                 self._inflight[key]["cancelled"].set()
@@ -806,14 +854,14 @@ class Controller(QObject):
                 target_wid,
                 sid,
                 turns=turns,
-                allow_draft_cache=False,
             )
 
     def _on_stream_chunk(self, sid, piece):
         if self._closed or not sid or not piece:
             return
         if sid not in self._run_sids:
-            self._run_sids[sid] = self._window_for_session(sid)
+            # 收尾后才投递的最后几个分片不能让会话再次进入运行态。
+            return
         self._drafts[sid] = (self._drafts.get(sid, "") + str(piece))[-16000:]
         self._schedule_prefetch(self._run_sids.get(sid, ""), sid, delay_ms=_QUIET_PREFETCH_MS)
 
@@ -875,7 +923,7 @@ class Controller(QObject):
             return
 
         cancelled = threading.Event()
-        self._inflight[key] = {"cancelled": cancelled, "provisional": True, "windows": set()}
+        self._inflight[key] = {"cancelled": cancelled, "provisional": True}
         try:
             threading.Thread(
                 target=self._generate,
@@ -886,6 +934,3 @@ class Controller(QObject):
         except Exception as exc:
             self._inflight.pop(key, None)
             logger.debug(f"[{_PLUGIN}] 预计算启动异常 {type(exc).__name__}")
-
-
-

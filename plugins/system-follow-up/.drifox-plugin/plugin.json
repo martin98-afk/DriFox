@@ -20,6 +20,7 @@
     "storage.data_dir",
     "stream.subscribe",
     "ui.events",
+    "input.subscribe",
     "input.suggest"
   ],
   "components": {"ui": true},
@@ -38,7 +39,7 @@
         "label": "打开未生成推荐的历史会话时补齐",
         "type": "bool",
         "default": true,
-        "description": "后台回复完成时会提前生成并缓存推荐，切回该会话立即展示。只有打开没有缓存且未在生成的旧会话时，才会在停留片刻后补调一次模型。"
+        "description": "已保存的会话会在本机缓存最近一条推荐，最多 64 个会话。切回时优先恢复，开启后会为没有推荐的历史会话补调模型。"
       }
     ]
   }

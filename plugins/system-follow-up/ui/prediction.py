@@ -25,9 +25,7 @@ _MAX_CHARS = 12000
 def _plain_text(content) -> str:
     if isinstance(content, list):
         content = "\n".join(
-            str(block.get("text") or "")
-            for block in content
-            if isinstance(block, dict) and block.get("type") == "text"
+            str(block.get("text") or "") for block in content if isinstance(block, dict) and block.get("type") == "text"
         )
     return _PRIVATE.sub(" ", content).strip() if isinstance(content, str) else ""
 

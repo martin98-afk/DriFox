@@ -131,3 +131,24 @@ def test_draft_conversation_matches_final_conversation_key():
     assert t_final == pred.draft_conversation(final_messages, answer)
     assert t_final == pred.draft_conversation(partial_messages, answer)
     assert t_final == pred.draft_conversation(prefix_only, answer)
+
+
+def test_only_saved_sessions_use_disk_cache(qtbot, tmp_path):
+    from PyQt5.QtCore import QObject
+
+    cache_module = import_module("plugins.system-follow-up.ui.history_cache")
+    pool = {"storage.data_dir": tmp_path, "session.history": {"find_index": lambda sid: 0 if sid == "saved" else None}}
+    owner = QObject()
+    cache = cache_module.HistoryCache(owner, pool, limit=2)
+    history = [{"role": "user", "content": "敏感的上下文"}, {"role": "assistant", "content": "回复原文"}]
+    key = generator._turn_key("saved", "mini", history)
+    cache.remember(key, "再比较内存", pool)
+    cache.remember(generator._turn_key("temporary", "", history), "不该写入", pool)
+    cache.flush()
+    raw = cache.path.read_text()
+    assert "敏感的上下文" not in raw and "回复原文" not in raw and "不该写入" not in raw
+    restored = cache_module.HistoryCache(owner, pool, limit=2)
+    assert restored.entries == {"saved": ("mini", key.fingerprint, "再比较内存")}
+    restored.forget("saved")
+    restored.flush()
+    assert not cache_module.HistoryCache(owner, pool, limit=2).entries

@@ -628,7 +628,7 @@ def test_reopen_after_temporary_input_block(flow, suggestions, qtbot):
     assert len(calls) == 1
 
 
-def test_restore_after_plugin_reload(flow, suggestions, qtbot):
+def test_restore_after_plugin_reload(flow, suggestions, qtbot, ui_capture):
     area, calls, _, registry, reply = suggestions
     reply("把这组数据也对比一下")
     qtbot.waitUntil(lambda: area._suggestion_text == "把这组数据也对比一下")
@@ -636,6 +636,7 @@ def test_restore_after_plugin_reload(flow, suggestions, qtbot):
     assert not area._suggestion_text
     assert registry.load_plugin("system-follow-up", Path(__file__).resolve().parents[2] / "plugins/system-follow-up")
     qtbot.waitUntil(lambda: area._suggestion_text == "把这组数据也对比一下", timeout=1600)
+    ui_capture(flow["mw"]._input_card, "reload-restored")
     assert len(calls) == 1
 
 
@@ -654,3 +655,39 @@ def test_transient_failure_retries_without_switch(suggestions, monkeypatch, qtbo
     reply()
     qtbot.waitUntil(lambda: area._suggestion_text == "再测峰值", timeout=3000)
     assert len(calls) == 2
+
+
+def test_draft_predates_reply_and_is_deleted_later(suggestions, qtbot):
+    area, calls, _, _, reply = suggestions
+    area.insertPlainText("回复还没结束时开始的草稿")
+    reply("再看下峰值内存")
+    qtbot.wait(130)
+    assert not calls and not area._suggestion_candidate
+    area.clear()
+    qtbot.waitUntil(lambda: area._suggestion_text == "再看下峰值内存", timeout=1600)
+    assert len(calls) == 1
+
+
+def test_rejected_suggestion_stays_closed_after_reload(flow, suggestions, qtbot):
+    area, calls, _, registry, reply = suggestions
+    reply("再对比执行耗时")
+    qtbot.waitUntil(lambda: bool(area._suggestion_text))
+    qtbot.keyClick(area, Qt.Key_Escape)
+    assert registry.unload_plugin("system-follow-up")
+    assert registry.load_plugin("system-follow-up", Path(__file__).resolve().parents[2] / "plugins/system-follow-up")
+    sid = flow["mw"]._current_session_id
+    qtbot.waitUntil(lambda: sid in _follow_up_controller()._cache)
+    assert _follow_up_controller()._cache[sid][1] == ""
+    assert len(calls) == 1 and not area._suggestion_text
+
+
+def test_late_chunk_cannot_hide_complete_result(flow, suggestions, qtbot):
+    mw = flow["mw"]
+    area, calls, release, _, reply = suggestions
+    release.clear()
+    reply("再看下峰值内存")
+    qtbot.waitUntil(lambda: len(calls) == 1)
+    _follow_up_controller()._on_stream_chunk(mw._current_session_id, "迟到的正文")
+    release.set()
+    qtbot.waitUntil(lambda: area._suggestion_text == "再看下峰值内存", timeout=1800)
+    assert len(calls) == 1

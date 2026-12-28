@@ -560,3 +560,25 @@ def test_follow_up_explicit_responses_model_uses_its_own_endpoint(protocols, mon
     assert result == "Compare both"
     assert [str(r.url) for r in requests] == ["https://independent.invalid/v1/responses"]
     assert json.loads(requests[0].content)["max_output_tokens"] == 256
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+@pytest.mark.parametrize("failure", ("connect", "auth"))
+def test_prediction_retries_only_transient_connection_errors(protocols, monkeypatch, protocol, failure):
+    from types import SimpleNamespace
+
+    from plugins.conversation_engine.capabilities.ui_core import _model_complete
+
+    requests = []
+
+    def send(_transport, request):
+        requests.append(request)
+        if failure == "connect":
+            raise httpx.ConnectError("SSL: UNEXPECTED_EOF_WHILE_READING", request=request)
+        return httpx.Response(401, json={"error": {"message": "Invalid Authentication"}})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    host = SimpleNamespace(_get_current_model_config=lambda: config(protocol))
+    assert _model_complete(host)("next?", retry_transient=True, timeout=6) == ""
+    assert len(requests) == (2 if failure == "connect" else 1)
