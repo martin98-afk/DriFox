@@ -110,7 +110,7 @@ def test_prompt_hook_create_edit_disable_and_reload(env, monkeypatch):
     monkeypatch.setattr("plugins.conversation_engine.core.conversation.backend.ChatBackend.active_instances", lambda: (backend,))
     assert invoke(env, "save", "hook", "tests", body="完成后运行测试").success
     assert invoke(env, "save", "hook", "tests", event="PostToolUse", matcher="Edit", body="检查变更").success
-    hooks = json.loads(path.read_text())["hooks"]
+    hooks = json.loads(path.read_text(encoding="utf-8"))["hooks"]
     assert hooks["SessionStart"] == []
     assert hooks["PostToolUse"][0]["hooks"][0]["prompt"] == "检查变更"
     assert hm.get_all_hooks_grouped()["user"]["PostToolUse"][0]["command"] == "检查变更"
@@ -132,7 +132,7 @@ def test_executable_and_user_hook_is_review_only(env, monkeypatch, kind):
     assert invoke(env, "save", "hook", "mine", body="原文").success
     service.manual_override(env[0], "hook", "ai-mine")
     assert "草稿" in invoke(env, "save", "hook", "mine", body="修改").content
-    assert "原文" in pm.get_global_hooks_file().read_text()
+    assert "原文" in pm.get_global_hooks_file().read_text(encoding="utf-8")
 
 
 def test_corrupt_config_is_never_overwritten(env):
@@ -141,7 +141,7 @@ def test_corrupt_config_is_never_overwritten(env):
     path = env[2].get_global_hooks_file()
     write_text_keep_eol(path, "{invalid")
     assert not invoke(env, "save", "hook", "check", body="检查").success
-    assert path.read_text() == "{invalid"
+    assert path.read_text(encoding="utf-8") == "{invalid"
 
 
 def test_switch_removes_registration_search_alias_and_forwarding(monkeypatch, qapp):
@@ -227,7 +227,7 @@ def test_manual_hook_edit_on_disk_revokes_ownership(env, monkeypatch):
 
     assert invoke(env, "save", "hook", "tests", body="原始指令").success
     path = env[2].get_global_hooks_file()
-    write_text_keep_eol(path, path.read_text().replace("原始指令", "个人指令"))
+    write_text_keep_eol(path, path.read_text(encoding="utf-8").replace("原始指令", "个人指令"))
     before = path.read_bytes()
     assert "个人指令" not in invoke(env, "list").content
     assert not invoke(env, "remove", "hook", "tests").success

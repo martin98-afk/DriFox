@@ -1005,6 +1005,7 @@ function showSessionPreview() {
     if (bottom <= top) return clearSessionPreview();
     previewTimer = null;
     const row = {id:item.id, title:item.title, project:item.project, state:item.state,
+        desc:item.desc || '', time:item.meta || '',
         role:item.kind === 'member' ? '团队成员' : item.team ? '团队' : item.kind === 'archived' ? '已归档' : ''};
     drifox.rpc('session_preview', {row, top, bottom}).catch(report);
 }
@@ -1447,7 +1448,7 @@ function renderRow(node, item) {
     if (node === previewRow && prev) {
         if (rowKey(prev) !== rowKey(item)) clearSessionPreview();
         else if (previewTimer === null && (prev.state !== item.state || prev.title !== item.title ||
-            prev.project !== item.project)) {
+            prev.project !== item.project || prev.desc !== item.desc || prev.meta !== item.meta)) {
             // kit.list 在 render 返回后才换绑 _item。
             window.queueMicrotask(showSessionPreview);
         }

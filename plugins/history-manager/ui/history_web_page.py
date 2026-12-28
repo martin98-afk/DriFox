@@ -58,6 +58,11 @@ def _api(capability: str):
         return None
 
 
+def _trigger_ts(record: dict) -> str:
+    """会话最近用户触发时间：优先 last_user_ts，存量缺列回退 last_time。"""
+    return str(record.get("last_user_ts") or record.get("last_time") or "")
+
+
 def _known_session_ids(page) -> set[str]:
     """当前行缓存里出现的所有会话 id（行 + 团队成员）。"""
     return page.__dict__.get("_known_ids", set())
@@ -688,7 +693,7 @@ class HistoryPage(WebUIPage):
                 str(item.get("session_id") or ""),
                 str(item.get("title") or ""),
                 str(item.get("preview") or ""),
-                str(item.get("last_time") or ""),
+                _trigger_ts(item),
             )
             for item in temp_records
         )
@@ -722,7 +727,7 @@ class HistoryPage(WebUIPage):
                 self._rows_cache_records = list(records)
                 for index, record in edits.items():
                     row = rows[index]
-                    times[index] = str(record.get("last_time") or "")
+                    times[index] = _trigger_ts(record)
                     fields = {
                         "title": str(record.get("title") or record.get("team_name") or "未命名会话"),
                         "desc": str(record.get("preview") or ""),
@@ -758,7 +763,7 @@ class HistoryPage(WebUIPage):
             sid = str(item.get("session_id") or "")
             if not sid:
                 continue
-            last_time = str(item.get("last_time") or "")
+            last_time = _trigger_ts(item)
             row_sids.append(sid)
             member_sids.append([])
             times.append(last_time)
@@ -819,7 +824,7 @@ class HistoryPage(WebUIPage):
                 row_index[row_sid] = len(rows)
             row_sids.append(row_sid)
             member_sids.append(sids)
-            last_time = str(record.get("last_time") or "")
+            last_time = _trigger_ts(record)
             times.append(last_time)
             rows.append(
                 {
@@ -880,6 +885,7 @@ class HistoryPage(WebUIPage):
             messages = data.get("messages") or []
             meta = {
                 "title": str(data.get("title") or ""),
+                "last_user_ts": str(data.get("last_user_ts") or ""),
                 "last_time": str(data.get("last_time") or data.get("saved_at") or ""),
                 "preview": str(get_message_preview(messages) or "") if messages else "",
             }
@@ -904,12 +910,14 @@ class HistoryPage(WebUIPage):
             path = str(record.get("path") or "")
             title = str(record.get("title") or "已归档会话")
             preview = ""
+            last_user_ts = str(record.get("last_user_ts") or "")
             last_time = str(record.get("last_time") or "")
             # .jsonl.zst 的标题已由历史服务从压缩头读取，不能再按旧版纯文本 JSON 整包读取。
             if path and not path.endswith(".jsonl.zst"):
                 meta = self._archive_meta(path)
                 if meta:
                     title = str(meta.get("title") or title)
+                    last_user_ts = str(meta.get("last_user_ts") or last_user_ts)
                     last_time = str(meta.get("last_time") or last_time)
                     preview = str(meta.get("preview") or "")
             rows.append(
@@ -925,7 +933,7 @@ class HistoryPage(WebUIPage):
                     "selected": False,
                     "pinned": False,
                     "state": "",
-                    "meta": self._relative_time(last_time),
+                    "meta": self._relative_time(last_user_ts or last_time),
                 }
             )
         return rows
@@ -1035,6 +1043,8 @@ class HistoryPage(WebUIPage):
             "project": project,
             "state": "streaming" if row.get("state") == "thinking" else row.get("state"),
             "role": str(row.get("role") or ""),
+            "desc": str(row.get("desc") or ""),
+            "time": str(row.get("time") or ""),
         }
         if key in _known_session_ids(self):
             try:

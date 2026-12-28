@@ -250,6 +250,26 @@ def test_archive_meta_cached_by_mtime(tmp_path, monkeypatch):
     assert len(calls) == 1
 
 
+def test_row_time_uses_last_user_trigger_and_ignores_last_time_only_change(monkeypatch):
+    web = _web()
+    records = _records()
+    records[0]["last_user_ts"] = "2026-12-20 03:00:00"
+    records[0]["last_time"] = "2026-12-20 03:05:00"
+    page = _make_page(web)
+    page.context = {}
+    page._project_names = lambda: []
+    page._data = lambda: web.HistoryPage._data(page)
+    page.refresh = lambda: web.HistoryPage.refresh(page)
+    monkeypatch.setattr(web, "_api", _api_for(records))
+    page._relative_time = lambda t: f"t:{t}"
+    page.refresh()
+    assert page._rows_cache[0][0]["meta"] == "t:2026-12-20 03:00:00"
+    records[0] = dict(records[0], last_time="2026-12-20 03:10:00")
+    page.refresh()
+    assert page._rows_cache[0][0]["meta"] == "t:2026-12-20 03:00:00"
+    assert len(page.emitted) == 1
+
+
 def test_relative_time_cached_per_minute(monkeypatch):
     web = _web()
     web._RELATIVE_TIME_CACHE.clear()
