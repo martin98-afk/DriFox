@@ -2,7 +2,8 @@
 
 import re
 import unicodedata
-from collections import Counter
+from collections import Counter, defaultdict
+from heapq import nsmallest
 from itertools import batched
 
 from .registry import GROUP_DEFAULT_DANGEROUS, GROUP_DEFAULT_SAFE, ToolRegistry
@@ -16,6 +17,9 @@ OVERVIEW_PREFIX = "按需能力概览"
 _LABEL = re.compile(r"[\w.+\-\u00b7 ]{1,32}")
 _SENTENCE_END = re.compile(r"[\n。，,;；:：!?！？(（]")
 _NUMBER = re.compile(r"\s*\d+\s*")
+_TOOL_NAME = re.compile(r"[\w.-]{1,64}")
+_BRIEF = re.compile(r"[\w.+\-\u00b7 /、，,（）()]{1,32}")
+_LOCAL_CHARS = 960
 _NAME_DELIMITER = re.compile(r"[_\-.]")
 
 
@@ -54,10 +58,65 @@ def _topic(entry, name, description, group_labels):
     return _label(_NAME_DELIMITER.split(name, maxsplit=1)[0])
 
 
+def _brief(entry):
+    """限于注册时的短用途或显示名。不要把参数、检索词或详细调用说明带入快照。"""
+    if isinstance(entry.description, str):
+        phrase = entry.description[:64].partition("。")[0].strip()
+        if _BRIEF.fullmatch(phrase) and not phrase.isdecimal():
+            return phrase
+    return _label(entry.cn_name) if entry.cn_name != entry.name else ""
+
+
+def _local_part(groups, members):
+    # 先保留分组名，再轮流给各组补充一个完整的工具用途，避免单个大插件挤占其它组。
+    shown = []
+    remaining = 144
+    for label in sorted(groups, key=lambda g: (-groups[g], g)):
+        if len(label) + 1 <= remaining:
+            shown.append(label)
+            remaining -= len(label) + 1
+
+    details = {}
+    for label in shown:
+        tools = members.get(label)
+        if tools:
+            details[label] = [
+                f"{name}={brief}" for name in nsmallest(32, tools) if (brief := _brief(tools[name]))
+            ]
+
+    # 每组预留括号、一个省略号和分隔符。插件文字不能含有格式中的【】和等号。
+    remaining = _LOCAL_CHARS - sum(len(g) + 1 for g in shown) - 3 * len(details)
+    used = Counter()
+    for i in range(max(map(len, details.values()), default=0)):
+        for label, rows in details.items():
+            if i < len(rows) and used[label] == i and len(rows[i]) + 1 <= remaining:
+                remaining -= len(rows[i]) + 1
+                used[label] += 1
+
+    parts = []
+    for label in shown:
+        if count := used[label]:
+            tail = "…" if count < len(members[label]) else ""
+            label += "【" + "、".join(details[label][:count]) + tail + "】"
+        parts.append(label)
+    return "、".join(parts) + ("…" if len(shown) < len(groups) else "")
+
+
+def overview_variants(line: str) -> tuple[str, ...]:
+    """只缩短已冻结的单行概览。保留 MCP 部分，切换模型时不重新读取注册表。"""
+    if "【" not in line:
+        return (line,)
+    purposes = re.sub(r"[\w.-]+=", "", line)
+    purposes = re.sub(r"（[^（）【】]*）", "", purposes)
+    labels = re.sub(r"【[^】]*】", "", line).replace("（快照，仅作检索线索）", "")
+    return line, purposes, labels
+
+
 def overview(local, connected, servers):
     """输入仅含本会话授权且延后的工具。不扫描完整注册表，不连接服务。"""
     registry = ToolRegistry.get_instance()
     groups = Counter()
+    members = defaultdict(dict)
     group_labels = {}
     # 不在注册表锁内迭代调用方的生成器、规范化标签或运行正则。
     for batch in batched(local, 256):
@@ -67,6 +126,8 @@ def overview(local, connected, servers):
             label = _topic(entry, name, fn.get("description"), group_labels)
             if label:
                 groups[label] += 1
+                if entry and (entry.description or entry.cn_name) and _TOOL_NAME.fullmatch(name):
+                    members[label][name] = entry
 
     def labels(values):
         return {label for v in values if (label := _label(v))}
@@ -75,9 +136,8 @@ def overview(local, connected, servers):
     pending = sorted(labels(servers) - active)
 
     # 每类独立限额，避免大插件的一批同类能力挤掉其他服务。
-    parts = []
+    parts = [_local_part(groups, members)] if groups else []
     for prefix, values, limit, budget in (
-        ("", sorted(groups, key=lambda g: (-groups[g], g)), 12, 144),
         ("MCP ", sorted(active), 6, 72),
         ("待连接 MCP ", pending, 4, 48),
     ):
