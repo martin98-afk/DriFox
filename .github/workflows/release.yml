@@ -326,7 +326,8 @@ jobs:
   build-linux:
     name: Linux (${{ matrix.variant.id }})
     needs: [check]
-    runs-on: ubuntu-latest
+    # 保持 glibc 2.39 运行基线，避免 ubuntu-latest 滚动升级污染发行包。
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
@@ -359,12 +360,12 @@ jobs:
             libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 \
             libxcb-shape0 libxcb-xfixes0 libxcb-xkb1 \
             libxkbcommon-x11-0 libegl1 libgl1-mesa-dri xvfb xauth \
-            clang-21 libclang-21-dev cmake ninja-build pkg-config libfontconfig1-dev libudev-dev \
+            binutils cmake ninja-build pkg-config libfontconfig1-dev libudev-dev \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev \
             python3-gi gir1.2-webkit2-4.1 gstreamer1.0-libav gstreamer1.0-plugins-good
 
       - name: Sync dependencies
-        run: uv sync --locked --group linux-build
+        run: uv sync --python 3.14 --locked --group linux-build
 
       # ── 解析版本号（后缀与 ref 由 matrix 给出）──
       - name: Resolve version
@@ -399,11 +400,16 @@ jobs:
       # ── PyInstaller ──
       - name: PyInstaller build
         env:
-          # bindgen 从 clang 获取内置头文件路径，再用 libclang 解析。
-          CLANG_PATH: /usr/lib/llvm-21/bin/clang
-          LIBCLANG_PATH: /usr/lib/llvm-21/lib/libclang.so
+          # Linux 宿主已预构建，无需在此安装新版 LLVM。
           DRIFOX_SERVO_HOST_PREBUILT: native/bin/drifox-servo-host
         run: uv run --no-sync python build.py
+
+      - name: Verify Linux ABI and packaged browser
+        env:
+          EGL_PLATFORM: surfaceless
+        run: |
+          uv run --no-sync python tools/check_linux_abi.py dist/Drifox
+          uv run --no-sync python tools/check_packaged_webview.py dist/Drifox/Drifox
 
       # ── 打包 tar.gz ──
       - name: Package as tar.gz
