@@ -38,9 +38,9 @@
 - token 用量追踪与 UI 插件创作体验增强 (`6a37e825`)。
 - 扩充测试覆盖与基准测试 (`17d45155` · `407e1206` · `7163877d` · `6452fc49` · `fece8421` · `83dbfc58` · `07d7b438` · `b928b389` · `a3f8ac97` · `e7b2151d` · `9420e6c0` · `c905c35f` · `775624ec`): 新增 capability learning、deferred task queue、handoff、file search、插件 reload、图片与 widget 交互、滚动与主题等回归测试及性能基准；统一插件 UI 风格 (`17d1f93f`)。
 
-## [v0.8.0] - 2026-12-25 (重新发布 #4)
+## [v0.8.0] - 2026-12-25 (重新发布 #5)
 
-自 v0.8.0b3 以来的变更（累计） | 提交数：357 · 文件变更：5887 · +435706/-122918 | 贡献者：dingma, drifox-bot, mading, martin98-afk
+自 v0.8.0b3 以来的变更（累计） | 提交数：359 · 文件变更：5900 · +436158/-123105 | 贡献者：dingma, drifox-bot, mading, martin98-afk
 
 ### ✨ 新功能 (New Features)
 - **fox-runtime 运行时** (`fox-runtime/`): 新增独立运行时包——会话引擎与事件处理、审批（approval）、能力租约（capabilities）、证据（evidence）、hooks、host、plugins、上下文审计与 transcript，以及 Drifox 工具适配器（`adapters/drifox_tools.py`）。
@@ -187,6 +187,10 @@
 - **插件市场清单自动同步** (`marketplace.json` · `ecff16959` · `48fbde498` · `ff357d545`): 由 GitHub Actions 按 `plugin.json` 自动重生成。
 - **基准数据与文档** (`benchmarks/harness/` · `docs/plugins/` · `c75617621` · `a270a4062`): 新增 fox 场景、frontier 与 zero-module 基准数据及 harness 脚本，更新插件与工作区文档。
 - **版本号**：`pyproject.toml`、`plugins/foundation/utils/config.py`、`dist/installer.iss` 保持 `v0.8.0`，重新发布无需改动；README 无版本号徽章。
+
+### ✨ 新功能 (New Features) · 重新发布 #5 追加
+- **网络错误代理处理与重试** (`plugins/foundation/utils/model_http.py` · `plugins/conversation_engine/services/clients.py` · `plugins/conversation_engine/core/workers/chat_worker.py` · `subagent_worker.py` · `8a4c4f43c`): 对话引擎与子代理网络错误新增代理处理与重试逻辑，同步更新请求控制契约与运行时引擎文档，补齐模型请求控制与流中断重试测试。
+- **错误卡片与重试状态提示** (`plugins/qt_frontend/widgets/error_card.py` · `plugins/qt_frontend/widgets/message_card.py` · `21e43f2f4`): 错误提示新增配色，错误卡片功能改进并加入重试状态组件，补齐错误卡片与消息卡片懒加载控件测试。
 
 ## [v0.8.0b3] - 2026-12-21
 
