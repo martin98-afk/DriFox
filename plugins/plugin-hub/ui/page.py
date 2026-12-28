@@ -38,6 +38,7 @@ class PluginHubPage(WebUIPage):
         self._events = None
         self._watching = False
         self._studio_draft = None
+        self._icons: dict[str, tuple[str, str]] = {}
         self._restored_projects = False
         self._track: PreviewTrack | None = None
         self._projects: dict[str, PreviewTrack] = {}
@@ -142,15 +143,75 @@ class PluginHubPage(WebUIPage):
         except OSError, ValueError, TypeError:
             return ""
 
+    def _icon_for(self, api: dict, plugin: str) -> str:
+        """按插件图标路径取 data URL；路径或 mtime 变化才重读文件。"""
+        resolver = api.get("icon_path")
+        if not callable(resolver) or not plugin:
+            return ""
+        try:
+            path = Path(str(resolver(plugin) or ""))
+        except (OSError, ValueError, TypeError):
+            return ""
+        if not str(path):
+            return ""
+        cache = self._icons
+        try:
+            stamp = str(path.stat().st_mtime_ns) if path.is_file() and not path.is_symlink() else ""
+        except OSError:
+            stamp = ""
+        key = str(path)
+        hit = cache.get(key)
+        if hit is not None and hit[0] == stamp:
+            return hit[1]
+        data = self._icon_data({"plugin_name": plugin}, api)
+        cache[key] = (stamp, data)
+        return data
+
+    def _catalog(self, api: dict) -> list[dict]:
+        """全部已安装插件及其界面位置（能力池 plugin.entries.catalog）。"""
+        catalog = api.get("catalog")
+        if not callable(catalog):
+            return []
+        try:
+            data = catalog()
+        except Exception:
+            return []
+        plugins = data.get("plugins") if isinstance(data, dict) else None
+        if not isinstance(plugins, list):
+            return []
+        return [item for item in plugins if isinstance(item, dict) and item.get("name")]
+
+    @staticmethod
+    def _place_labels(item: dict) -> list[str]:
+        labels: list[str] = []
+        for place in item.get("places") or ():
+            if isinstance(place, dict):
+                label = str(place.get("label") or place.get("kind") or "").strip()
+            else:
+                label = str(place or "").strip()
+            if label and label not in labels:
+                labels.append(label)
+        return labels
+
     def _payload(self) -> dict:
         api = self._api()
+        catalog = self._catalog(api)
+        places_by_plugin: dict[str, list[str]] = {}
+        for item in catalog:
+            name = str(item.get("name") or "")
+            if name:
+                places_by_plugin[name] = self._place_labels(item)
         rows = []
+        covered: set[str] = set()
         for entry in self._entries(api):
             key = str(entry.get("key") or "")
             if not key or key == _CARD_ID:
                 continue
             kind = str(entry.get("kind") or "")
             badge = entry.get("badge")
+            plugin_name = str(entry.get("plugin_name") or "")
+            if plugin_name:
+                covered.add(plugin_name)
             rows.append(
                 {
                     "id": f"{kind}:{key}",
@@ -158,11 +219,48 @@ class PluginHubPage(WebUIPage):
                     "kind": kind,
                     "container": entry.get("container") or "",
                     "launcher": bool(entry.get("launcher")),
-                    "plugin": str(entry.get("plugin_name") or ""),
+                    "plugin": plugin_name,
                     "title": str(entry.get("title") or key),
                     "badge": "•" if getattr(badge, "dot", False) else str(getattr(badge, "text", badge) or ""),
                     "pinned": bool(entry.get("pinned")),
-                    "icon": self._icon_data(entry, api),
+                    "icon": self._icon_for(api, plugin_name),
+                    "places": places_by_plugin.get(plugin_name, []),
+                }
+            )
+        # 没有标准入口的界面插件：系统插件仍只以固定入口出现，这里只补用户插件。
+        # 经布局服务直接改界面（含声明布局服务）的归为 layout 类（可点击执行其 UI 命令），
+        # 其余只读展示插件与位置。
+        for item in catalog:
+            name = str(item.get("name") or "")
+            if not name or name in covered or item.get("system"):
+                continue
+            badge_text = "被拦截" if item.get("blocked") else ("" if item.get("enabled") else "已停用")
+            places = item.get("places") or ()
+            layout = bool(item.get("direct_ui")) or any(
+                isinstance(place, dict) and place.get("kind") == "layout" for place in places
+            )
+            command = next(
+                (
+                    str(place.get("key") or "")
+                    for place in places
+                    if isinstance(place, dict) and place.get("kind") == "command"
+                ),
+                "",
+            )
+            kind = "layout" if layout else "plugin"
+            rows.append(
+                {
+                    "id": f"{kind}:{name}",
+                    "key": command if layout else name,
+                    "kind": kind,
+                    "container": "",
+                    "launcher": False,
+                    "plugin": name,
+                    "title": str(item.get("title") or name),
+                    "badge": badge_text,
+                    "pinned": False,
+                    "icon": self._icon_for(api, name),
+                    "places": places_by_plugin.get(name, []),
                 }
             )
         targets = self._targets(api)
@@ -510,8 +608,15 @@ class PluginHubPage(WebUIPage):
 
     def _open_entry(self, action: str, key: str, kind: str, *args: str) -> dict:
         api = self._api()
-        entry = self._find_entry(api, key, kind)
         dispatch = api.get(action)
+        if kind == "layout":
+            # 直接改界面类：key 是插件的显式 UI 命令名，由能力池执行对应动作。
+            if action != "activate" or not key or not callable(dispatch):
+                return {"ok": False}
+            if not dispatch("layout", key):
+                return {"ok": False}
+            return self.rpc_close()
+        entry = self._find_entry(api, key, kind)
         if not entry or not callable(dispatch):
             return {"ok": False}
         if action == "popout" and entry["kind"] not in ("card", "window"):

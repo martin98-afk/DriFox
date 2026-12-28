@@ -28,6 +28,7 @@ def _capabilities():
         "host_alive",
         "note_host",
         "pool_for",
+        "service_caller",
         "session_listener_grants",
         caller_target="_caller_target",
         plugin_hosts="_plugin_hosts",

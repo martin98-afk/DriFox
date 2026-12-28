@@ -452,7 +452,8 @@ class Context:
                 if child._pool is not None and child._scope.pending_setups is not None:
                     child._absent = tuple(cid for cid, binding in bindings if binding is None)
                 child._bound = {
-                    cid: _guard_call(ready[cid], check, published=True)
+                    # 显式带上本上下文插件身份；不依赖内层服务包装器已注入的调用者。
+                    cid: _guard_call(ready[cid], check, published=True, caller=scope.plugin)
                     for cid, binding in bindings
                     if binding is not None and binding.publication is not None
                 }

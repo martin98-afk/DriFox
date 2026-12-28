@@ -90,7 +90,8 @@
       "html_escape": "public.html_escape",
       "plugin_display_name": "plugin_display.plugin_display_name",
       "plugin_roots": "roots.plugin_roots",
-      "pool_for": "capabilities.pool_for"
+      "pool_for": "capabilities.pool_for",
+      "service_caller": "capabilities.service_caller"
     },
     "stable": [
       "caps_for",

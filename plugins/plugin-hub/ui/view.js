@@ -48,8 +48,9 @@ const list = kit.list(grid, {
 });
 
 function sameTile(a, b) {
-    return Boolean(a && b && a.id === b.id && a.title === b.title && a.plugin === b.plugin &&
-        a.kind === b.kind && a.launcher === b.launcher && a.editable === b.editable && a.container === b.container && a.badge === b.badge && a.icon === b.icon);
+    return Boolean(a && b && a.id === b.id && a.key === b.key && a.title === b.title && a.plugin === b.plugin &&
+        a.kind === b.kind && a.launcher === b.launcher && a.editable === b.editable && a.container === b.container && a.badge === b.badge && a.icon === b.icon &&
+        (a.places || []).join('|') === (b.places || []).join('|'));
 }
 function sameRow(a, b) {
     return Boolean(a && b && a.tiles.length === b.tiles.length &&
@@ -58,7 +59,7 @@ function sameRow(a, b) {
 function tiles() {
     const words = query.split(/\s+/);
     const visible = !query ? entries : entries.filter(item => {
-        const text = [item.title, item.plugin, item.kind].join(' ').toLowerCase();
+        const text = [item.title, item.plugin, item.kind, ...(item.places || [])].join(' ').toLowerCase();
         return words.every(word => text.includes(word));
     });
     return [{id:'create-plugin', create:true, title:'创建插件'}, ...visible];
@@ -112,6 +113,8 @@ const positions = [
     ['bottom', '下方'], ['left', '左侧'], ['right', '右侧'], ['full', '替换聊天区'],
 ];
 function placement(tile) {
+    if (tile.kind === 'layout') return '直接改界面';
+    if (tile.kind === 'plugin') return (tile.places || []).join(' · ') || '无界面入口';
     if (tile.launcher) return '新标签页';
     if (tile.kind === 'window' && !tile.container) return '独立窗口';
     if (tile.kind === 'sidebar' && !tile.container) return '点击执行';
@@ -128,6 +131,7 @@ function canAnnotate(tile) {
 }
 function entryActions(tile) {
     const {key, kind} = tile;
+    if (kind === 'plugin' || kind === 'layout') return [];
     const actions = [];
     if (kind === 'card' || kind === 'window' || (kind === 'sidebar' && tile.container)) {
         for (const [container, label] of positions) {
@@ -178,9 +182,18 @@ const PLACE_TINTS = Object.freeze({
     '点击执行':  '#64748b',  // 点击执行 · 石板灰（区别于一切页面容器色）
     '新标签页':  '#d946ef',  // 新标签页 · 洋红
     '选择位置':  '#64748b',  // 兜底中性色
+    '聊天区浮层': '#06b6d4', // 聊天区浮层 · 青
+    '聊天区覆盖': '#06b6d4', // 聊天区覆盖 · 青
+    '桌面覆盖':   '#8b5cf6', // 桌面覆盖 · 紫
+    '桌面浮层':   '#8b5cf6', // 桌面浮层 · 紫
+    '桌面':       '#64748b',
+    '界面布局':   '#64748b',
+    '无界面入口': '#64748b',
+    '直接改界面': '#6366f1', // 直接改界面 · 靛蓝
 });
 function tileTint(tile) {
-    return PLACE_TINTS[placement(tile)] || PLACE_TINTS['左侧'];
+    const place = placement(tile);
+    return PLACE_TINTS[place] || PLACE_TINTS[place.split(' · ')[0]] || PLACE_TINTS['左侧'];
 }
 
 // 位置入口停留后可直接选，点击则立即展开并保持。指针经过其他卡片时不弹菜单。
@@ -392,11 +405,14 @@ function renderTile(tile) {
     if (tile.create) return createTile();
     const card = el('div', 'hub-card');
     card.style.setProperty('--tint', tileTint(tile));
-    card.dataset.place = placement(tile);
+    const place = placement(tile);
+    card.dataset.place = place;
     const open = el('button', 'hub-open');
     open.type = 'button';
     open.title = tile.title;
-    if (tile.launcher) open.title += ' · 拖动新建标签页，移动已有网页请拖页面顶部的抓手';
+    if (tile.kind === 'plugin') open.title += ' · ' + (place === '无界面入口' ? '没有独立界面入口' : place + '（仅展示，无独立入口）');
+    else if (tile.kind === 'layout') open.title += ' · 直接改界面' + (tile.places && tile.places.length ? ' · ' + tile.places.join(' · ') : '') + (tile.key ? ' · 点击打开' : '');
+    else if (tile.launcher) open.title += ' · 拖动新建标签页，移动已有网页请拖页面顶部的抓手';
     else if (tile.kind === 'sidebar' && !tile.container) open.title += ' · 仅执行操作，没有可移动的页面';
     open.setAttribute('aria-label', tile.title);
     let holdTimer = 0;
@@ -406,7 +422,7 @@ function renderTile(tile) {
     const cancelHold = () => { clearTimeout(holdTimer); holdTimer = 0; };
     function beginDrag() {
         cancelHold();
-        if (!open.isConnected || held) return;
+        if (!open.isConnected || held || tile.kind === 'plugin' || tile.kind === 'layout') return;
         held = true;
         call('begin_drag', {key:tile.key, kind:tile.kind});
     }
@@ -430,6 +446,7 @@ function renderTile(tile) {
     open.onmouseup = open.onmouseleave = open.onblur = open.onwheel = cancelHold;
     open.onclick = event => {
         if (held && event.detail !== 0) return;
+        if (tile.kind === 'plugin' || (tile.kind === 'layout' && !tile.key)) return;
         call('activate', {key:tile.key, kind:tile.kind});
     };
     const image = el('span', 'hub-icon');
@@ -448,10 +465,9 @@ function renderTile(tile) {
     name.append(title);
     if (tile.badge) name.append(el('span', 'hub-badge', tile.badge));
     label.append(name);
-    const place = placement(tile);
     if (place) {
         const subtitle = el('span', 'hub-place', place);
-        subtitle.title = place;
+        subtitle.title = tile.kind === 'layout' && tile.places && tile.places.length ? tile.places.join(' · ') : place;
         label.append(subtitle);
     }
     open.append(image, label);

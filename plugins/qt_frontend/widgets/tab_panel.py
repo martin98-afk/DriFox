@@ -3206,7 +3206,14 @@ class TabPanel(QWidget):
         self._custom_plugin_entries = [
             (kind, key, title, plugin_name, kind == "card") for kind, key, title, plugin_name, _priority in hub_infos
         ]
-        self._custom_plugin_badge.setText(str(len(hub_infos)))
+        # 徽标与插件扩展面板实际展示的行数一致：标准入口 + 无入口界面插件补行（系统插件只按固定入口）。
+        try:
+            from ..plugin_places import extra_hub_plugins
+
+            extra_count = len(extra_hub_plugins({item[3] for item in hub_infos}, pm))
+        except Exception:  # noqa: BLE001
+            extra_count = 0
+        self._custom_plugin_badge.setText(str(len(hub_infos) + extra_count))
         self._apply_plugin_badges(badges)
         self._apply_plugin_bar_visibility()
         # 条目快照已变：通知自行渲染插件入口的消费方（能力池 plugin.entries）

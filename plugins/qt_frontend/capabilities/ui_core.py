@@ -1518,8 +1518,43 @@ def _plugin_entries(host: Any):
             snap = collect_sidebar_entries()
             return {"system": snap["system"], "custom": snap["custom"]}
 
+        def catalog() -> dict:
+            """界面插件及其界面位置清单（带界面入口或声明布局服务的插件）。
+
+            「位置」聚合全部 UI 扩展点、布局服务挂载（如聊天区浮层/桌面覆盖）
+            与显式 UI 命令。插件扩展用它补全没有标准入口的界面改造/UI 插件。
+            """
+            from ..dependencies import extensions_manager
+            from ..plugin_places import collect_catalog
+
+            try:
+                pm = extensions_manager()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[plugin.entries] 插件清单不可用：{exc}")
+                pm = None
+            return collect_catalog(pm)
+
+        def _run_ui_command(name: str) -> bool:
+            """执行插件显式登记的 UI 命令（如 /orion），用于无独立入口的界面改造插件。"""
+            if not name:
+                return False
+            try:
+                from ..ui_plugin_registry import UIPluginRegistry
+
+                spec = UIPluginRegistry.get_instance().get_ui_commands().get(name)
+                handler = spec[1] if isinstance(spec, tuple) and len(spec) > 1 else None
+                if not callable(handler):
+                    return False
+                handler("")
+                return True
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[plugin.entries] 执行 UI 命令 {name} 失败：{exc}")
+                return False
+
         def activate(kind: str, key: str, context: Any = None) -> bool:
-            """按条目类型激活（sidebar 回调 / window 开关 / card 开关）"""
+            """按条目类型激活（sidebar 回调 / window 开关 / card 开关 / layout 界面动作）"""
+            if kind == "layout":
+                return _run_ui_command(str(key or ""))
             base = {
                 "window_id": getattr(host, "_window_id", None),
                 "main_widget": host,
@@ -1600,6 +1635,7 @@ def _plugin_entries(host: Any):
         return {
             "entries": entries,
             "grouped": grouped,
+            "catalog": catalog,
             "activate": activate,
             "move": move,
             "begin_drag": begin_drag,

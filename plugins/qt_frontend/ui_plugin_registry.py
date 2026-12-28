@@ -1098,6 +1098,9 @@ class UIPluginRegistry:
         # 「可打开界面」语义的 UI 扩展点（浮动卡 / 工作台页 / 工作区页），
         # 避免「只有浮动卡被重放、其余槽位命令被清空后永久消失」。
         self._ui_commands: Dict[str, tuple] = {}
+        # 布局服务（desktop-studio）挂载产生的界面位置：{mount_id: {plugin_name, places}}
+        # 由 Studio.mount 按调用插件登记，注销时移除；供插件位置清单聚合。
+        self._layout_mounts: Dict[str, Dict[str, Any]] = {}
         # 账本中「确已写入 CommandManager」的命令名。区别于 _ui_commands：
         # 浮动卡遇到外部同名命令时会主动让位（只登记不接管），这类名字不在本
         # 集合中，卸载时也不得去删外部命令（保持「不误删他人同名命令」语义）。
@@ -3702,6 +3705,33 @@ class UIPluginRegistry:
     def get_ui_commands(self) -> Dict[str, tuple]:
         """返回账本快照（诊断/测试用）"""
         return dict(self._ui_commands)
+
+    # ── 布局服务挂载位置（desktop-studio）──
+
+    def note_layout_mount(self, mount_id: str, plugin_name: str, places: list) -> None:
+        """登记插件经布局服务产生的界面位置，供全量插件位置清单使用。"""
+        key = str(mount_id or "").strip()
+        if not key or not plugin_name:
+            return
+        # 旧实例在热重载后不会重跑 __init__；按需建表，避免卸载清理报 AttributeError。
+        table = getattr(self, "_layout_mounts", None)
+        if table is None:
+            table = self._layout_mounts = {}
+        table[key] = {
+            "plugin_name": str(plugin_name),
+            "places": [dict(p) for p in places or () if isinstance(p, dict)],
+        }
+
+    def remove_layout_mount(self, mount_id: str) -> None:
+        """撤掉一条布局挂载位置登记（挂载层卸载/工坊关闭时）。"""
+        table = getattr(self, "_layout_mounts", None)
+        if table is not None:
+            table.pop(str(mount_id or ""), None)
+
+    def get_layout_mounts(self) -> List[Dict[str, Any]]:
+        """当前存活的布局挂载位置清单（副本）。"""
+        table = getattr(self, "_layout_mounts", None) or {}
+        return [{"mount_id": key, **value} for key, value in table.items()]
 
     def _register_command_for_card(self, card_info: FloatingCardInfo) -> None:
         """为浮动卡片自动注册对应 FUNCTION 命令"""

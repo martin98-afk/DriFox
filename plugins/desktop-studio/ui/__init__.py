@@ -24,6 +24,32 @@ _controller = None
 class Studio(QObject):
     posted = pyqtSignal(object)
 
+    @staticmethod
+    def _caller_plugin() -> str:
+        """当前正在调用布局服务的插件名；取不到时为空串。"""
+        try:
+            from drifox_zero.sdk import service_caller
+
+            return str(service_caller() or "")
+        except Exception:  # noqa: BLE001
+            return ""
+
+    @staticmethod
+    def _mount_steps(steps) -> list:
+        """从布局步骤提取可展示的位置摘要（只收 add 步骤的 target/place/id）。"""
+        places, seen = [], set()
+        for step in steps or ():
+            if not isinstance(step, dict) or step.get("op") != "add":
+                continue
+            target = str(step.get("target") or "").strip().lower() or "desktop"
+            mode = str(step.get("place") or "").strip().lower() or "inside"
+            key = (target, mode)
+            if key in seen:
+                continue
+            seen.add(key)
+            places.append({"target": target, "place": mode, "title": str(step.get("id") or "")})
+        return places
+
     def __init__(self, registry, pool):
         super().__init__()
         self.registry = registry
@@ -36,6 +62,7 @@ class Studio(QObject):
         self.timer.timeout.connect(self.start)
         self.layers: list[Scene] = []
         self.last_fault = ""
+        self._mount_seq = 0
         self.timer.start(250)
 
     def start(self):
@@ -126,7 +153,10 @@ class Studio(QObject):
         """每次注入独占一份可撤销布局，不写入用户手工保存的方案。"""
         self._check_thread()
         scene = self.ensure()
+        owner = self._caller_plugin()
         layer = Scene(scene.desktop, self.current, self.registry)
+        self._mount_seq += 1
+        mount_id = f"{id(layer)}:{self._mount_seq}"
         for key, factory in (widgets or {}).items():
             if not isinstance(key, str) or not key.isidentifier() or key in layer.factories or not callable(factory):
                 raise ValueError("请提供不与内置组件重名的控件工厂")
@@ -158,6 +188,10 @@ class Studio(QObject):
                 layer.clear()
                 layer.back.clear()
                 scene.revision += 1
+            try:
+                self.registry.remove_layout_mount(mount_id)
+            except Exception:  # noqa: BLE001
+                pass
 
         layer.on_exit = unmount
         try:
@@ -170,6 +204,16 @@ class Studio(QObject):
             timer.timeout.connect(observe)
             timer.start()
         scene.revision += 1
+        try:
+            layer._mount_id = mount_id
+        except Exception:  # noqa: BLE001
+            pass
+        summary = self._mount_steps(steps)
+        if owner and summary:
+            try:
+                self.registry.note_layout_mount(mount_id, owner, summary)
+            except Exception:  # noqa: BLE001
+                pass
         return unmount
 
     def submit(self, window, session, action, **args):
@@ -236,6 +280,12 @@ class Studio(QObject):
         while self.layers:
             layer = self.layers.pop()
             layer.on_exit = None
+            mount_id = getattr(layer, "_mount_id", "")
+            if mount_id:
+                try:
+                    self.registry.remove_layout_mount(mount_id)
+                except Exception:  # noqa: BLE001
+                    pass
             layer.clear()
         if self.scene is not None and not sip.isdeleted(self.scene.desktop):
             self.scene.desktop.activeTabChanged.disconnect(self.follow)

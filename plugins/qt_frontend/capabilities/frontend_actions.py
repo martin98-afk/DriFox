@@ -10,7 +10,7 @@ _METHODS = {
     "project.read": "current list meta root_dirs",
     "project.write": "create rename open_folder pick_folder edit",
     "conversation.activity": "sessions states",
-    "plugin.entries": "entries grouped pinned set_pinned activate popout move",
+    "plugin.entries": "entries grouped catalog pinned set_pinned activate popout move",
     "ui.dialog": "confirm prompt pick_file pick_dir save_file",
 }
 _DIRECT = {

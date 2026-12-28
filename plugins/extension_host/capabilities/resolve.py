@@ -373,6 +373,18 @@ def capability_help(query: str, *, limit: int = 8) -> list[dict]:
     return [item] if item else search(query, limit=limit)
 
 
+def service_caller() -> str:
+    """当前正在执行的插件服务调用方插件名（最内层消费方）；不在服务调用中时返回空串。
+
+    服务实现据此把产生的界面位置（例如布局挂载）归属到调用插件，
+    无需插件在调用参数里自报身份，也不依赖调用栈推断。服务调用期间派生的
+    后台任务/协程可能继承该上下文，实现内不应长期缓存返回值。
+    """
+    from drifox_zero.capabilities.pool import current_service_caller
+
+    return current_service_caller()
+
+
 def session_listener_grants(plugin: str) -> FrozenSet[str]:
     """会话引擎按已注册工具的来源核验监听权限，不代表该插件取池。"""
     declared = _registry().resolve_declared(plugin)

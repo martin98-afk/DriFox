@@ -14,7 +14,7 @@ import inspect
 import logging
 from collections.abc import Iterable
 from collections.abc import Set as AbstractSet
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial, update_wrapper
@@ -148,6 +148,31 @@ def _factory_result(value, check):
 # 异步服务可以经注入代理、会话路由和其它服务转发。只传递复核函数，不给插件增加保留参数。
 _dispatch_checks: ContextVar[tuple[Callable, ...]] = ContextVar("service_dispatch_checks", default=())
 
+# 服务调用者的插件名栈。调用方池在真正进入插件服务前压入自身身份，服务实现（例如
+# 界面工坊的挂载）据此把产生的位置归属到对应插件，不需要插件在调用参数里自报身份。
+_service_callers: ContextVar[tuple[str, ...]] = ContextVar("service_callers", default=())
+
+
+def current_service_caller() -> str:
+    """当前正在执行的插件服务调用方插件名（最内层消费方）；不在服务调用中时返回空串。
+
+    在服务调用期间派生的后台任务/协程会继承该上下文，服务实现内应只在当前
+    调用栈内读取，不应长期缓存返回值。
+    """
+    callers = _service_callers.get()
+    return callers[-1] if callers else ""
+
+
+@contextmanager
+def _service_caller_scope(caller: str):
+    """在作用域内把 caller 压入服务调用方栈；空串不改变上下文。"""
+    token = _service_callers.set((*_service_callers.get(), caller)) if caller else None
+    try:
+        yield
+    finally:
+        if token is not None:
+            _service_callers.reset(token)
+
 
 def check_dispatch() -> None:
     """在真正发送跨进程请求前重新核对调用链上的消费方、授权和依赖。"""
@@ -156,12 +181,16 @@ def check_dispatch() -> None:
 
 
 class _DeferredCall:
-    """同步包装器已经创建了协程。外层 Task 若在首拍前取消，也要关闭尚未交付的内层协程。"""
+    """同步包装器已经创建了协程。外层 Task 若在首拍前取消，也要关闭尚未交付的内层协程。
 
-    __slots__ = ("pending",)
+    ``caller`` 只在 ``published`` 路径（服务调用）生效，与调用方池压栈的语义一致。
+    """
 
-    def __init__(self, pending):
+    __slots__ = ("pending", "caller")
+
+    def __init__(self, pending, caller: str = ""):
         self.pending = pending
+        self.caller = caller
 
     def __del__(self):
         if self.pending is not None:
@@ -182,16 +211,19 @@ class _DeferredCall:
         if published:
             token = _dispatch_checks.set((*_dispatch_checks.get(), check))
             try:
-                result = await pending
-                check(deferred=True)
-                return result
+                with _service_caller_scope(self.caller):
+                    result = await pending
+                    check(deferred=True)
+                    return result
             finally:
                 _dispatch_checks.reset(token)
         result = await pending
         return _factory_result(result, check) if factory else result
 
 
-def _guard_call(fn, check: Callable[..., None], *, factory: bool = False, published: bool = False, resolve=None):
+def _guard_call(
+    fn, check: Callable[..., None], *, factory: bool = False, published: bool = False, resolve=None, caller: str = ""
+):
     """同步命令、异步命令及返回协程的同步包装器共用同一代授权。"""
     if published:
         asynchronous = bool(fn.__code__.co_flags & inspect.CO_COROUTINE)
@@ -210,10 +242,11 @@ def _guard_call(fn, check: Callable[..., None], *, factory: bool = False, publis
             if published:
                 token = _dispatch_checks.set((*_dispatch_checks.get(), check))
                 try:
-                    result = await fn(*args, **kwargs)
-                    # 从执行器返回到事件循环之间也可能撤权。只丢弃结果，不重试操作。
-                    check(deferred=True)
-                    return result
+                    with _service_caller_scope(caller):
+                        result = await fn(*args, **kwargs)
+                        # 从执行器返回到事件循环之间也可能撤权。只丢弃结果，不重试操作。
+                        check(deferred=True)
+                        return result
                 finally:
                     _dispatch_checks.reset(token)
             result = await fn(*args, **kwargs)
@@ -226,10 +259,11 @@ def _guard_call(fn, check: Callable[..., None], *, factory: bool = False, publis
         # 同步服务直接解析本代操作，省去第二层可变参数转发。解析器只弱引用发布者，
         # 每次仍在锁内检查代际、授权、依赖和回合版本，释放锁后再执行用户代码。
         action = resolve() if resolve is not None else fn
-        result = action(*args, **kwargs) if kwargs else action(*args)
+        with _service_caller_scope(caller):
+            result = action(*args, **kwargs) if kwargs else action(*args)
         if isinstance(result, CoroutineType) and inspect.getcoroutinestate(result) == inspect.CORO_CREATED:
             # 只接管尚未执行的原生协程。外部 Task/Future 的调度和取消仍由原调用方管理。
-            return _DeferredCall(result).run(check, factory, published)
+            return _DeferredCall(result, caller).run(check, factory, published)
         return _factory_result(result, check) if factory else result
 
     return invoke if published else update_wrapper(invoke, fn)
@@ -329,7 +363,7 @@ class CapabilityPool(Mapping):
                 assert check is not None
                 # runtime 额外包有会话版本路由，保留其完整调用路径。
                 resolve = getattr(binding, "resolve_service", None) if self._surface != "runtime" else None
-                value = _guard_call(value, check, published=True, resolve=resolve)
+                value = _guard_call(value, check, published=True, resolve=resolve, caller=self._plugin)
             elif _function(value):
                 check = check or self._access_check(legacy, cap_id, binding)
                 value = _guard_call(value, check, factory=cap_id in _GUARDED_FACTORIES)

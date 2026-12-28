@@ -213,6 +213,7 @@
 - `require_stream_finish`
 - `resolve_transport_target`
 - `rgba_to_qcolor`
+- `service_caller`
 - `settings_document`
 - `show_diff_viewer`
 - `smart_decode`

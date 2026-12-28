@@ -461,6 +461,84 @@ def test_hub_search_combines_plugin_id_and_title(hub, qtbot):
     qtbot.waitUntil(lambda: len(js(titles)) == 3)
 
 
+def test_catalog_layout_plugin_is_clickable_and_plain_ui_plugin_readonly(hub, qtbot):
+    hub.api["catalog"] = lambda: {
+        "plugins": [
+            {
+                "name": "event-deck",
+                "title": "星际观测站",
+                "version": "1.2.0",
+                "description": "在飞船驾驶台里向当前会话发送消息。",
+                "system": False,
+                "enabled": True,
+                "blocked": False,
+                "components": ["ui"],
+                "direct_ui": True,
+                "places": [{"kind": "command", "key": "orion", "label": "命令 /orion"}],
+            },
+            {
+                "name": "settings-plugin",
+                "title": "设置插件",
+                "version": "1.0.0",
+                "description": "",
+                "system": False,
+                "enabled": False,
+                "blocked": False,
+                "components": ["ui"],
+                "direct_ui": False,
+                "places": [{"kind": "sidebar", "label": "左侧栏"}],
+            },
+            {
+                "name": "terminal",
+                "title": "终端",
+                "version": "1.0.0",
+                "description": "",
+                "system": True,
+                "enabled": True,
+                "blocked": False,
+                "components": ["ui", "tools"],
+                "direct_ui": False,
+                "places": [{"kind": "sidebar", "label": "左侧栏"}],
+            },
+        ],
+        "total": 3,
+    }
+    hub.api["activate"] = Mock(return_value=True)
+    hub.page.refresh()
+    js = hub.js
+    qtbot.waitUntil(lambda: js("entries.some(e => e.plugin === 'event-deck')") is True)
+    row = js("JSON.stringify(entries.find(e => e.plugin === 'event-deck'))")
+    info = json.loads(row)
+    assert info["kind"] == "layout" and info["key"] == "orion"
+    assert js("entries.some(e => e.plugin === 'terminal')") is False
+    card = (
+        "(() => {const c = [...document.querySelectorAll('.hub-card')]"
+        ".find(n => n.querySelector('.hub-title')?.textContent === '星际观测站');"
+        "return c ? [c.querySelector('.hub-place')?.textContent || '', c.querySelector('.hub-badge')?.textContent || '', c.dataset.place || ''] : null})()"
+    )
+    assert js(card) == ["直接改界面", "", "直接改界面"]
+    plain = (
+        "(() => {const c = [...document.querySelectorAll('.hub-card')]"
+        ".find(n => n.querySelector('.hub-title')?.textContent === '设置插件');"
+        "return c ? [c.querySelector('.hub-place')?.textContent || '', c.querySelector('.hub-badge')?.textContent || ''] : null})()"
+    )
+    assert js(plain) == ["左侧栏", "已停用"]
+    assert js("document.querySelectorAll('.hub-open').length") == 5
+    click_plain = (
+        "([...document.querySelectorAll('.hub-card')]"
+        ".find(n => n.querySelector('.hub-title')?.textContent === '设置插件')).querySelector('.hub-open').click()"
+    )
+    js(click_plain)
+    assert not hub.api["activate"].called
+    click_deck = (
+        "([...document.querySelectorAll('.hub-card')]"
+        ".find(n => n.querySelector('.hub-title')?.textContent === '星际观测站')).querySelector('.hub-open').click()"
+    )
+    js(click_deck)
+    qtbot.waitUntil(lambda: hub.api["activate"].called)
+    hub.api["activate"].assert_called_once_with("layout", "orion")
+
+
 def test_pin_and_unpin_in_place_including_after_reopening(hub, qtbot, monkeypatch):
     from plugins.foundation.utils import app_state
 
