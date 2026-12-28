@@ -54,6 +54,9 @@ _CANCELLED_MARK = "\x00cancelled\x00"
 _DOWNLOADS_LIVE_QUERY_ENABLED = False
 
 _MAX_CONCURRENT_TASKS = 3
+# 本地操作（卸载/启用/禁用）走独立通道：不占下载槽位，不被批量更新堵住
+_MAX_CONCURRENT_LOCAL_TASKS = 2
+_LOCAL_TASK_KINDS = ("enable", "disable", "uninstall")
 
 _DEV_PLUGINS_DIR = Path(__file__).resolve().parent.parent.parent.parent / "plugins"
 
@@ -1197,9 +1200,16 @@ class MarketplaceController(QObject):
             return True
         return any(t.get("name") == name for t in self._task_queue)
 
+    def _is_queued(self, task: Optional[dict]) -> bool:
+        """任务是否仍在排队（未开始执行）。按对象身份比较，避免同内容 dict 误判。"""
+        return task is not None and any(t is task for t in self._task_queue)
+
     def _is_cancellable(self, task: Optional[dict]) -> bool:
         if not task:
             return False
+        if self._is_queued(task):
+            # 排队中直接出队即可，任何类型（含卸载）都能取消
+            return True
         token = task.get("token")
         if token is None or not task.get("cancellable"):
             return False
@@ -1218,6 +1228,7 @@ class MarketplaceController(QObject):
         keep_disabled: bool = False,
         reload_ui: bool = False,
         manages_restore: bool = False,
+        batch: bool = False,
     ) -> None:
         task = {
             "manages_restore": manages_restore,
@@ -1230,6 +1241,7 @@ class MarketplaceController(QObject):
             "meta": meta,
             "keep_disabled": keep_disabled,
             "reload_ui": reload_ui,
+            "batch": bool(batch),
             "token": _cancel.CancelToken() if kind in ("install", "update") else None,
             "cancellable": False,
             "progress": None,
@@ -1239,21 +1251,36 @@ class MarketplaceController(QObject):
         self._try_start_next()
         self.changed.emit()
 
+    @staticmethod
+    def _task_bucket(task: dict) -> str:
+        """调度优先级分桶：本地操作 > 手动下载 > 批量更新。"""
+        if task.get("kind") in _LOCAL_TASK_KINDS:
+            return "local"
+        return "batch" if task.get("batch") else "manual"
+
+    def _pick_next_task(self) -> Optional[int]:
+        """按桶优先级取下一个可启动任务的下标；返回 None 表示没有可启动的。"""
+        active_local = sum(1 for t in self._active_tasks.values() if t.get("kind") in _LOCAL_TASK_KINDS)
+        active_download = len(self._active_tasks) - active_local
+        for bucket in ("local", "manual", "batch"):
+            if bucket == "local" and active_local >= _MAX_CONCURRENT_LOCAL_TASKS:
+                continue
+            if bucket != "local" and active_download >= _MAX_CONCURRENT_TASKS:
+                continue
+            for i, task in enumerate(self._task_queue):
+                if self._task_bucket(task) != bucket:
+                    continue
+                if task.get("name", "") in self._active_tasks:
+                    continue
+                return i
+        return None
+
     def _try_start_next(self) -> None:
         while self._task_queue:
-            started = False
-            for i, task in enumerate(self._task_queue):
-                tname = task.get("name", "")
-                if tname in self._active_tasks:
-                    continue
-                if len(self._active_tasks) >= _MAX_CONCURRENT_TASKS:
-                    break
-                self._task_queue.pop(i)
-                self._start_task(task)
-                started = True
+            idx = self._pick_next_task()
+            if idx is None:
                 break
-            if not started:
-                break
+            self._start_task(self._task_queue.pop(idx))
         self._task_active = bool(self._active_tasks)
         self._active_task = next(iter(self._active_tasks.values()), None)
 
@@ -1262,6 +1289,8 @@ class MarketplaceController(QObject):
         self._task_active = True
         self._active_task = task
         self._active_tasks[name] = task
+        # 出队即进行中：推一帧让前端从「排队中…」切回实际阶段文案
+        self.progress.emit(self._task_progress_payload(task))
 
         def _work():
             token = task.get("token")
@@ -1290,6 +1319,7 @@ class MarketplaceController(QObject):
             "progress_text": task.get("progress_text", ""),
             "busy_text": task.get("busy_text", ""),
             "cancellable": self._is_cancellable(task),
+            "queued": self._is_queued(task),
         }
 
     def _on_task_progress(self, task: dict, fraction, text: str) -> None:
@@ -1362,11 +1392,12 @@ class MarketplaceController(QObject):
                 self._active_tasks.pop(name, None)
                 self._active_task = next(iter(self._active_tasks.values()), None)
                 self._task_active = bool(self._active_tasks)
-            if kind == "update":
+            if kind == "update" and not task.get("superseded"):
                 was_disabled = task.get("keep_disabled", False)
                 if not was_disabled:
                     self._reload_plugin_ui_on_gui(name)
-            self.toast.emit({"text": f"{name} 已取消", "tone": "warn"})
+            if not task.get("superseded"):
+                self.toast.emit({"text": f"{name} 已取消", "tone": "warn"})
             self._try_start_next()
             self.changed.emit()
             return
@@ -1840,7 +1871,7 @@ class MarketplaceController(QObject):
         self._async_update(deepcopy(meta))
         return {"ok": True}
 
-    def _async_update(self, plugin_meta: dict, *, review=None) -> None:
+    def _async_update(self, plugin_meta: dict, *, review=None, batch: bool = False) -> None:
         name = plugin_meta.get("name", "")
         was_disabled = (self._status_map or {}).get(name) in ("disabled", "builtin_disabled")
 
@@ -1863,6 +1894,7 @@ class MarketplaceController(QObject):
             status_color="#FFA726",
             meta=plugin_meta,
             keep_disabled=was_disabled,
+            batch=batch,
         )
         self._mark_cancellable(name)
 
@@ -1910,8 +1942,33 @@ class MarketplaceController(QObject):
         meta = self._find_plugin(name)
         if meta is None:
             return {"ok": False, "message": "插件不存在"}
+        # 同插件还在下载/更新：能取消就先取消（随后卸载立刻接上）；已封盘落位的等它自行结束
+        self._cancel_download_for_uninstall(name)
         self._async_uninstall(meta)
         return {"ok": True}
+
+    def _cancel_download_for_uninstall(self, name: str) -> None:
+        """卸载前清掉同插件的下载/更新任务：排队中的直接出队，运行中的置取消位。"""
+        for i in range(len(self._task_queue) - 1, -1, -1):
+            task = self._task_queue[i]
+            if task.get("name") == name and task.get("kind") in ("install", "update"):
+                self._task_queue.pop(i)
+                token = task.get("token")
+                if token is not None:
+                    token.cancel()
+        task = self._active_tasks.get(name)
+        if task is None or task.get("kind") not in ("install", "update"):
+            return
+        token = task.get("token")
+        if token is None or token.is_sealed:
+            return
+        # 取消是被卸载取代的：取消回调不再把旧版 UI 重新加载回来
+        task["superseded"] = True
+        if token.cancel():
+            task["cancellable"] = False
+            task["busy_text"] = "取消中…"
+            task["progress_text"] = ""
+            self.progress.emit(self._task_progress_payload(task))
 
     def _reload_plugin_ui_on_gui(self, name: str) -> None:
         try:
@@ -1939,12 +1996,18 @@ class MarketplaceController(QObject):
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[Marketplace] 全组件补载失败 ({name}, enabled={enabled}): {e}")
 
-    def _unload_plugin_ui_on_gui(self, name: str) -> None:
-        try:
-            if ui_registry is not None:
-                ui_registry.unload_plugin(name)
-        except Exception as e:  # noqa: BLE001
-            logger.debug(f"[Marketplace] unload_plugin UI({name}) 失败（忽略）: {e}")
+    def _unload_plugin_ui_on_start(self, name: str) -> None:
+        """任务真正开始执行时再在主线程卸载插件 UI（排队期间界面保持不动）。
+
+        旧实现提交任务时就在 GUI 线程同步卸载：任务排在下载队列后面时用户会看到
+        插件界面先消失、卡片长时间停在「卸载中…」但目录还在。改为 worker 开始时
+        经 plugin.control.unload_ui 投递主线程卸载（与安装/更新同一通道）。
+        主线程未确认卸载完成时中止，避免目录删除后旧 QWidget 悬空。
+        """
+        from .installer import plugin_control
+
+        if not plugin_control()["unload_ui"](name, timeout=10.0):
+            raise RuntimeError(f"{name} 界面未完成卸载，操作已中止")
 
     def _async_enable(self, plugin_meta: dict) -> None:
         name = plugin_meta.get("name", "")
@@ -1961,12 +2024,16 @@ class MarketplaceController(QObject):
 
     def _async_disable(self, plugin_meta: dict) -> None:
         name = plugin_meta.get("name", "")
-        self._unload_plugin_ui_on_gui(name)
         was_builtin = (self._status_map or {}).get(name) == "builtin_enabled"
+
+        def disable():
+            self._unload_plugin_ui_on_start(name)
+            return get_installer().disable(name)
+
         self._submit_task(
             kind="disable",
             name=name,
-            fn=lambda n=name: get_installer().disable(n),
+            fn=disable,
             busy_text="禁用中…",
             status_text="禁用中…",
             status_color="#FF9800",
@@ -1975,11 +2042,15 @@ class MarketplaceController(QObject):
 
     def _async_uninstall(self, plugin_meta: dict) -> None:
         name = plugin_meta.get("name", "")
-        self._unload_plugin_ui_on_gui(name)
+
+        def uninstall():
+            self._unload_plugin_ui_on_start(name)
+            return get_installer().uninstall(name)
+
         self._submit_task(
             kind="uninstall",
             name=name,
-            fn=lambda n=name: get_installer().uninstall(n),
+            fn=uninstall,
             busy_text="卸载中…",
             status_text="卸载中…",
             status_color="#F44336",
@@ -2076,7 +2147,7 @@ class MarketplaceController(QObject):
                     or self._review_key(candidates[name]) != self._review_key(batch.targets[name])):
                 return expired
         for name, check in batch.checks.items():
-            self._async_update(batch.targets[name], review=check)
+            self._async_update(batch.targets[name], review=check, batch=True)
         return {"ok": True, "message": f"已加入更新队列：{len(batch.checks)} 个插件"}
 
     def cancel(self, name: str) -> dict:
@@ -2708,6 +2779,7 @@ class MarketplaceController(QObject):
         downloads = downloads if isinstance(downloads, int) and downloads >= 0 else None
         task = self._task_for(name)
         busy = task is not None
+        queued = self._is_queued(task) if task is not None else False
         busy_text = (task.get("progress_text") or task.get("busy_text") or "") if task else ""
         cancellable = self._is_cancellable(task) if task else False
         progress = task.get("progress") if task else None
@@ -2743,6 +2815,7 @@ class MarketplaceController(QObject):
             "local_version": str(local_ver or ""),
             "status": str(status or ""),
             "busy": bool(busy),
+            "queued": bool(queued),
             "busy_text": busy_text,
             "cancellable": bool(cancellable),
             "progress": progress,
