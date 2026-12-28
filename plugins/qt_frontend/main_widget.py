@@ -11916,6 +11916,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             "import_changed": "模块顶层导入改变",
             "initialization_changed": "模块初始化语句改变",
             "definition_changed": "删除或更换了原有定义",
+            "definition_removed": "删除了运行中的定义",
             "name_conflict": "新增名称与已有名称冲突",
             "cross_plugin_import": "跨插件导入未通过已声明服务",
             "import_in_use": "移除的导入仍被使用",
@@ -11931,13 +11932,18 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         }
         parts = []
         file = str(receipt.get("file") or "").strip()
+        reason = str(receipt.get("reason_detail") or "") or str(receipt.get("reason") or "")
         if file:
             line = receipt.get("line")
-            parts.append(f"{file}:{line}" if line else file)
-        reason = str(receipt.get("reason_detail") or "") or str(receipt.get("reason") or "")
+            if line and reason == "definition_removed":
+                parts.append(f"{file}（旧版第 {line} 行）")
+            else:
+                parts.append(f"{file}:{line}" if line else file)
         label = labels.get(reason, "")
         if label:
             parts.append(label)
+        if reason == "definition_removed" and receipt.get("symbol"):
+            parts.append(receipt["symbol"])
         return " ".join(parts)
 
     def _show_reload_status(self, name):
@@ -11965,13 +11971,18 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             text = "组件未能加载。请在插件设置中查看详情。"
         elif receipt.get("state") == "partial" and receipt.get("pending"):
             title = f"{name} 部分更新已生效"
-            pending = receipt["pending"]
-            files = pending[0] if len(pending) == 1 else f"{pending[0]} 等 {len(pending)} 份源码"
-            text = f"{files} 仍使用旧版。修正后保存可重试。"
+
+            def files(paths):
+                first = paths[0].rsplit("/", 1)[-1]
+                return first if len(paths) == 1 else f"{first} 等 {len(paths)} 个文件"
+
+            text = f"已更新 {files(receipt['applied'])}。{files(receipt['pending'])} 仍用旧版。"
         elif "retained" in states or receipt.get("state") == "retained" or receipt.get("error_type"):
             detail = self._reload_failure_detail(receipt)
-            if detail:
-                text = f"{detail}，在线热重载已拒绝，正在使用旧版；修正后保存重试，或重启 DriFox。"
+            if receipt.get("reason") == "definition_removed":
+                text = f"{detail}。重启 DriFox 后删除才会生效，或恢复原定义后保存重试。"
+            elif detail:
+                text = f"{detail}，正在使用旧版。修正后保存重试，或重启 DriFox。"
             else:
                 text = "正在使用旧版。修正代码后保存可重试。"
         else:
@@ -11979,7 +11990,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 existing.close()
             return
         if existing is not None:
-            if existing.contentLabel.text() == text:
+            if existing.titleLabel.text() == title and existing.contentLabel.text() == text:
                 return
             existing.close()
         bar = InfoBar.warning(

@@ -28,8 +28,17 @@ logger = logging.getLogger(__name__)
 _lock = RLock()
 _sources: dict[Path, bytes] = {}
 _epoch = object()
-# 某个文件编译失败后保留整批路径，修好其中一个文件即可再次试载此前未提交的同批改动。
-_retry: dict[Path, set[Path]] = {}
+
+
+class _Pending(set[Path]):
+    """按路径查询待重试状态，同时保留每个失败事务的边界。只整批替换，不原地修改。"""
+
+    def __init__(self, groups):
+        self.batches = tuple(frozenset(group) for group in groups)
+        super().__init__(path for group in self.batches for path in group)
+
+
+_retry: dict[Path, _Pending] = {}
 _functions = (ast.FunctionDef, ast.AsyncFunctionDef)
 # 只允许撤回本轮在线引入的名字，不能删除应用启动时已有的导出。
 _introduced = WeakKeyDictionary()
@@ -147,9 +156,9 @@ class _Edit:
                 or owner.__qualname__ != ".".join(self.parents[:depth])
             ):
                 raise ValueError(f"运行时类已改变 {part}")
-        if self.after is None and not isinstance(self.before, (ast.Expr, ast.ImportFrom)):
+        if self.after is None and not isinstance(self.before, (ast.Expr, ast.Import, ast.ImportFrom)):
             if self.name not in _introduced.get(owner, {}):
-                raise ValueError(f"删除原始定义需要重新加载插件 {self.name}")
+                raise _StructureRejected(f"删除原始定义需要重新加载插件 {self.name}", "definition_removed")
         previous = vars(owner).get(self.name) if isinstance(self.before, ast.ClassDef) else None
         return Change(module, owner, self.name, self.before, self.after, previous)
 
@@ -306,14 +315,35 @@ def _key(node):
     return None
 
 
-def _index(nodes):
-    result, other = {}, []
-    for stmt in nodes:
+def _shadowed_method(nodes, start, end):
+    """后一个同名方法覆盖前一个时，只有确认类体未使用前者才能略过它。"""
+    first = nodes[start]
+    if not isinstance(first, _functions) or first.decorator_list or first.type_params:
+        return False
+    if first.args.defaults or any(value is not None for value in first.args.kw_defaults):
+        return False
+    # 不穿过赋值、调用等类体语句。方法体不会在建类时执行，但装饰器和默认值会。
+    for stmt in nodes[start + 1 : end + 1]:
+        if not isinstance(stmt, _functions):
+            return False
+        for decorator in stmt.decorator_list:
+            if not isinstance(decorator, ast.Name) or decorator.id not in {"staticmethod", "classmethod", "property"}:
+                return False
+        for value in (*stmt.args.defaults, *stmt.args.kw_defaults):
+            if value is not None and not isinstance(value, ast.Constant):
+                return False
+    return True
+
+
+def _index(nodes, *, in_class=False):
+    result, other, positions = {}, [], {}
+    for index, stmt in enumerate(nodes):
         key = _key(stmt)
         if key is not None:
-            if key in result:
+            if key in result and not (in_class and _shadowed_method(nodes, positions[key], index)):
                 other.append(result[key])
             result[key] = stmt
+            positions[key] = index
         else:
             other.append(stmt)
     return result, other
@@ -683,8 +713,8 @@ def _diff(module_name, package, before, after, parents=(), *, lines=None):
         or previous_doc and next_doc and previous_doc.value.value != next_doc.value.value
     ):
         yield _Edit(parents, "__doc__", previous_doc, next_doc)
-    old, old_other = _index(before)
-    new, new_other = _index(after)
+    old, old_other = _index(before, in_class=bool(parents))
+    new, new_other = _index(after, in_class=bool(parents))
     if not _same(old_other, new_other):
         if parents:
             detail, line = _other_change(old_other, new_other)
@@ -696,7 +726,9 @@ def _diff(module_name, package, before, after, parents=(), *, lines=None):
                     f"移除的导入仍在使用 {change.name}", "import_in_use", getattr(change.before, "lineno", None)
                 )
             yield change
-    for key in old.keys() - new.keys():
+    for key in old:
+        if key in new:
+            continue
         name, kind = key
         if (kind == "class" and parents) or any(k[0] == name for k in new):
             node = old[key]
@@ -1222,7 +1254,10 @@ def prepare_changes(name, directory, paths, *, analyze=None) -> bool:
     retry = _retry.get(directory)
     pending = list(paths)
     if retry and len(retry) <= _MAX_EVENTS:
-        pending.extend(sorted(retry.difference(paths))[: _MAX_EVENTS - len(pending)])
+        from ._reload_groups import deferred_batches
+
+        held = deferred_batches(directory, paths, retry, bundled()[name], _sources)
+        pending.extend(sorted(retry.difference(paths, *held))[: _MAX_EVENTS - len(pending)])
     if len(pending) > _MAX_FILES:
         # 批量保存经常夹带未改动的小文件。优先比较上次快照较大的模块，不为排序增加磁盘访问。
         changed = set(paths)
@@ -1379,7 +1414,17 @@ def _plan(name, directory, paths, record, checked):
             raise ValueError(plan.rejection)
         snapshots[path] = plan.snapshot
         for edit in _structural_edits(module, plan, bundled()[name]["system_services"]):
-            changes.append((edit.bind(module), plan.codes))
+            try:
+                bound = edit.bind(module)
+            except ValueError as exc:
+                record.update(
+                    file=str(path.relative_to(directory)),
+                    line=getattr(edit.after or edit.before, "lineno", None),
+                    symbol=".".join((*edit.parents, edit.name))[:128],
+                    reason=getattr(exc, "detail", "") or "definition_rejected",
+                )
+                raise
+            changes.append((bound, plan.codes))
     # 整批检查通过后再消费计划。后续插件回调能接触 AST，故一旦交给回调就不可复用。
     # 期间保存的新版本由下次提交处理。
     if used:
@@ -1449,16 +1494,19 @@ def refresh(name: str, directory: Path, paths, reload=None):
         fresh = set(paths or (path for path in _sources if path.is_relative_to(directory)))
         if any(not path.resolve().is_relative_to(directory) for path in fresh):
             raise PermissionError(f"源码路径超出插件目录 {directory}")
-        pending = fresh | _retry.get(directory, set())
+        retry = _retry.get(directory)
+        pending = fresh.union(retry or ())
         groups, checked = [pending], {}
         if not manual and 1 < len(pending) <= _MAX_EVENTS:
-            from ._reload_groups import partition
+            from ._reload_groups import deferred_batches, partition
 
+            manifest = bundled()[name]
+            held = deferred_batches(directory, fresh, retry, manifest, _sources)
             groups, checked = partition(
-                directory, pending, bundled()[name].get("reload_groups"), _sources, _BATCH_BYTES
+                directory, pending, manifest.get("reload_groups"), _sources, _BATCH_BYTES, deferred=held
             )
         if not manual:
-            _retry[directory] = pending
+            _retry[directory] = _Pending(groups)
         generation = _receipts.get(name, {}).get("generation", 0)
         _refreshing.add(name)
         applied = set()
@@ -1488,7 +1536,7 @@ def refresh(name: str, directory: Path, paths, reload=None):
                 applied.update(group)
                 pending = pending - group
                 if pending:
-                    _retry[directory] = pending
+                    _retry[directory] = _Pending(g for g in groups if g.isdisjoint(applied))
                 else:
                     _retry.pop(directory, None)
             if error is not None:

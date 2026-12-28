@@ -1036,6 +1036,7 @@ class UIPluginRegistry:
         self._services: Dict[str, tuple] = {}  # name -> (plugin_name, instance)
         # 右侧工作台页签槽位：{page_id: WorkbenchTabInfo}
         self._workbench_tabs: Dict[str, WorkbenchTabInfo] = {}
+        self._pending_workbench_registration: Optional[bool] = None
         # right 容器卡片的工作区 tab 登记簿：{card_id: host_window_id}
         # ★ right 容器卡片不再挂对话区右侧停靠区，改挂工作台（WorkbenchPanel）
         #   动态 tab 页。此类卡片不走 CardManager（无互斥/堆叠需求，关闭即摘 tab），
@@ -2421,11 +2422,31 @@ class UIPluginRegistry:
         self._workbench_tabs[page_id] = info
         # 联动命令：与浮动卡一致，页面注册即获得直达命令
         self._register_command_for_workbench_tab(info)
-        # 通知工作台面板 reconcile（热加载新插件页时无需重启即可见；
-        # 启动期面板尚未创建，publish 无人订阅，装配时自会 sync）
+        if getattr(self, "_pending_workbench_registration", None) is None:
+            self._notify_workbench_tabs()
+        else:
+            self._pending_workbench_registration = True
+
+    @staticmethod
+    def _notify_workbench_tabs() -> None:
         from .dependencies import base_events, event_bus
 
         event_bus().publish(base_events.EV_WORKBENCH_TABS_CHANGED)
+
+    @contextmanager
+    def _batch_workbench_registration(self):
+        """同一入口可连续注册多页。查询和命令立即可用，成功后再同步一次面板。"""
+        if getattr(self, "_pending_workbench_registration", None) is not None:
+            yield
+            return
+        self._pending_workbench_registration = False
+        try:
+            yield
+            changed = self._pending_workbench_registration
+        finally:
+            self._pending_workbench_registration = None
+        if changed:
+            self._notify_workbench_tabs()
 
     def unregister_workbench_tabs(self, plugin_name: str) -> None:
         """注销某插件的全部工作台页签（插件卸载时调用）"""
@@ -2436,9 +2457,8 @@ class UIPluginRegistry:
             if cmd_name is not None:
                 self.unregister_ui_command(cmd_name)
         if removed:
-            from .dependencies import base_events, event_bus
-
-            event_bus().publish(base_events.EV_WORKBENCH_TABS_CHANGED)
+            # 卸载仍要同步摘掉旧页，避免旧组件在下一代注册时继续处理事件。
+            self._notify_workbench_tabs()
 
     def get_workbench_tabs(self) -> List[WorkbenchTabInfo]:
         """获取全部工作台页签（按注册序返回）"""
@@ -6075,9 +6095,10 @@ class UIPluginRegistry:
             before_tabs = {k for k, v in self._welcome_tabs.items() if v.plugin_name == plugin_name}
             if views:
                 self._native_views[plugin_name] = views.activate()
-            call_entry(register_func, views or self)
-            if sys.modules.get(module_name) is not module:
-                raise RuntimeError("UI 入口在注册期间被替换或卸载")
+            with self._batch_workbench_registration():
+                call_entry(register_func, views or self)
+                if sys.modules.get(module_name) is not module:
+                    raise RuntimeError("UI 入口在注册期间被替换或卸载")
             self._loaded_plugins.add(plugin_name)
             if any(info.plugin_name == plugin_name for info in self._titlebar_widgets.values()):
                 self._sync_titlebar_widgets()
@@ -6118,9 +6139,10 @@ class UIPluginRegistry:
                         raise RuntimeError("旧 UI 入口不可用")
                     if previous_views:
                         self._native_views[plugin_name] = previous_views.activate()
-                    call_entry(reg, previous_views or self)
-                    if sys.modules.get(module_name) is not old_module:
-                        raise RuntimeError("旧 UI 入口在回滚期间被替换或卸载")
+                    with self._batch_workbench_registration():
+                        call_entry(reg, previous_views or self)
+                        if sys.modules.get(module_name) is not old_module:
+                            raise RuntimeError("旧 UI 入口在回滚期间被替换或卸载")
                     self._loaded_plugins.add(plugin_name)
                     self._sync_titlebar_widgets()
                     logger.warning(f"[UIPluginRegistry] 已回滚 {plugin_name} 至上一版本 UI 注册")

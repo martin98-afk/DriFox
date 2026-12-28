@@ -17,6 +17,8 @@ from loguru import logger
 from drifox_zero.loaders import _ast_guard
 from drifox_zero.loaders._source_file import read_source
 
+_MIN_ENTRY_BYTES = 4096
+_ISOLATED_CHILD_BYTES = 32 * 1024
 _MAX_FILES = 8
 _MAX_BYTES = 256 * 1024
 _MAX_EVENTS = _MAX_FILES * 2
@@ -69,6 +71,7 @@ class _FrozenCompiler:
 
         context = multiprocessing.get_context("spawn")
         self.pipe, child = context.Pipe()
+        self._ready = False
         self.process = context.Process(target=_analyzer, args=(child,), name="source-analysis", daemon=True)
         try:
             self.process.start()
@@ -81,6 +84,17 @@ class _FrozenCompiler:
     def call(self, fn, *args):
         if _compiler_handlers().get(fn.__name__) is not fn:
             raise ValueError("未知的预处理入口")
+        # 大于管道缓冲的源码会阻塞 send_bytes，进程启动失败时连后面的 poll 都走不到。
+        if not self._ready:
+            deadline = time.monotonic() + 5
+            while not self.pipe.poll(0.05):
+                if not self.process.is_alive() or time.monotonic() >= deadline:
+                    raise RuntimeError("预编译进程启动失败或超时")
+            if self.pipe.recv_bytes(16) != b"ready":
+                raise RuntimeError("预编译进程未就绪")
+            self._ready = True
+        if not self.process.is_alive():
+            raise RuntimeError("预编译进程已退出")
         self.pipe.send_bytes(marshal.dumps((fn.__name__, args)))
         if not self.pipe.poll(5):
             raise TimeoutError("预处理超时")
@@ -115,6 +129,7 @@ def _analyzer(pipe):
     handlers = _compiler_handlers()
     with pipe:
         try:
+            pipe.send_bytes(b"ready")
             while pipe.poll(15):
                 name, args = marshal.loads(pipe.recv_bytes(5 * 1024 * 1024))
                 pipe.send_bytes(handlers[name](*args) or b"")
@@ -127,7 +142,7 @@ def _isolated(size, fn, *args):
     """大文件的 AST 和编译共用同一个编译器，只接收当前编译器现场生成的结果。"""
     if (
         # 入口还要遍历语法树。中等大小的密集定义也会长时间占用主解释器。
-        size < (16 * 1024 if fn is _entry_data else 32 * 1024)
+        size < (16 * 1024 if fn is _entry_data else _ISOLATED_CHILD_BYTES)
         or (
             getattr(sys, "frozen", False) and fn.__name__ not in {"_analyze_in_worker", "_entry_data", "_compile_bytes"}
         )
@@ -330,7 +345,7 @@ def _prepare(path: Path, *, ui: bool = False) -> str | None:
     stamp = path.lstat()
     # 只有专用批处理线程接收超大入口，保持普通监听的小文件限额。
     limit = _MAX_BATCH_BYTES if getattr(_compiler, "limit", _MAX_FILES) > _MAX_FILES else _MAX_BYTES
-    minimum = 1 if getattr(_compiler, "startup", False) else 4096
+    minimum = 1 if getattr(_compiler, "startup", False) else _MIN_ENTRY_BYTES
     if not stat.S_ISREG(stamp.st_mode) or not minimum <= stamp.st_size <= limit:
         return
     raw = read_source(path, limit + 1)
@@ -483,6 +498,50 @@ def take_code(path: Path, source: str) -> CodeType | None:
     if isinstance(item.code, tuple):
         return compile(source, str(path), "exec")
     return item.code
+
+
+def prepare_ui_startup(directories) -> None:
+    """启动线程优先准备 UI 入口，再用剩余预算编译同级大模块，不执行插件代码。"""
+    remaining = _MAX_PENDING_BYTES
+    slots = _MAX_BATCH_FILES
+    folders = []
+    with batch_window():
+        for directory in directories:
+            folder = directory / "ui"
+            entry = folder / "__init__.py"
+            try:
+                if folder.is_symlink() or folder.is_junction() or not entry.is_file() or entry.is_symlink():
+                    continue
+                folders.append(folder)
+                size = entry.lstat().st_size
+                if _MIN_ENTRY_BYTES <= size <= min(remaining, _MAX_BYTES):
+                    prepare_changes([(1, str(entry))], ui=True, ui_root=folder)
+                    remaining -= size
+                    slots -= 1
+                    if not slots:
+                        return
+            except OSError:
+                continue
+
+        # 只选达到独立编译门槛的普通源文件，避免大量小文件与 Qt 争用解释器。
+        for folder in folders:
+            if remaining < _ISOLATED_CHILD_BYTES:
+                return
+            try:
+                for path in folder.iterdir():
+                    if path.suffix != ".py" or path.name == "__init__.py" or not path.stem.isidentifier():
+                        continue
+                    stamp = path.lstat()
+                    if not stat.S_ISREG(stamp.st_mode):
+                        continue
+                    if _ISOLATED_CHILD_BYTES <= stamp.st_size <= min(remaining, _MAX_BYTES):
+                        prepare_changes([(1, str(path))], ui=True, ui_root=folder)
+                        remaining -= stamp.st_size
+                        slots -= 1
+                        if not slots or remaining < _ISOLATED_CHILD_BYTES:
+                            return
+            except OSError:
+                continue
 
 
 def prepare_startup(directories):

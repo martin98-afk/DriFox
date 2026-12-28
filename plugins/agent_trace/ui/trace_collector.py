@@ -153,7 +153,8 @@ class TraceCollector(QObject):
         # (消息序号, 文本长度) → token 数
         self._token_cache: Dict[tuple, int] = {}
         # ── 增量投影状态（见 _try_incremental）──
-        self._proj_msgs: List[Any] = []  # 上次投影用的**消息对象引用**（身份比对用）
+        self._proj_count = 0
+        self._changed_tools: set[str] = set()
         self.latest_input: Optional[tuple[str, float, dict]] = None
         self._last_sync_at = 0.0
         self._proj_sys: str = ""  # 上次投影时的 system_prompt
@@ -516,6 +517,7 @@ class TraceCollector(QObject):
         """
         self._records = []
         self._footer_totals = None
+        self._changed_tools.clear()
         self._tail = []
         self._timing.clear()
         self._streams.clear()
@@ -670,7 +672,8 @@ class TraceCollector(QObject):
         self._stream_base = 0
         self._active_session_id = ""
         self._token_cache.clear()
-        self._proj_msgs = []
+        self._proj_count = 0
+        self._changed_tools.clear()
         self.latest_input = None
         self.inputCaptured.emit()
 
@@ -735,8 +738,8 @@ class TraceCollector(QObject):
         records = self._try_incremental(messages, system_prompt, session_id=session_id)
         if records is None:
             records = self._project_messages(messages, system_prompt=system_prompt, session_id=session_id)
-        # 记下本次投影的输入，供下次做身份比对
-        self._proj_msgs = list(messages)
+        self._proj_count = len(messages)
+        self._changed_tools.clear()
         self._proj_sys = system_prompt
         return records
 
@@ -746,10 +749,9 @@ class TraceCollector(QObject):
         """前缀复用：只重投影尾部 K 条。返回 None = 不适用（调用方回退全量）。
 
         走增量的前提（**全部**满足）：
-        - 上次投影过（``_proj_msgs`` 非空）且 ``_records`` 非空；
+        - 上次投影过且 ``_records`` 非空；
         - 消息只增不减 —— 截断 / 压缩会让长度变小 → 回退全量；
-        - 前缀的**消息对象身份**逐个相同 —— 原地改写、列表重建、会话重载
-          都会导致身份不符 → 自动回退全量（正确性由「身份比对」兜底）；
+        - 前缀逐条等于上次深拷贝的快照，且没有迟到的工具计时；
         - ``system_prompt`` 未变（变了要重新合成 SYSTEM 行）。
 
         尾部固定重投影 ``_KEEP_TAIL`` 条：流式 assistant 正文增长、
@@ -758,10 +760,9 @@ class TraceCollector(QObject):
 
         任何异常 / 形状不符都回退全量，绝不因优化破坏数据正确性。
         """
-        prev = self._proj_msgs
-        if not prev or not self._records:
+        n_prev = self._proj_count
+        if not n_prev or not self._records:
             return None
-        n_prev = len(prev)
         if len(messages) < n_prev or system_prompt != self._proj_sys:
             return None
         # SYSTEM 是合成行（不在 messages 里）→ records 比 messages 多 1
@@ -771,11 +772,20 @@ class TraceCollector(QObject):
         cut_msg = max(0, n_prev - _KEEP_TAIL)
         while cut_msg > 0 and messages[cut_msg - 1].get("_hook_event") and not is_real_user_message(messages[cut_msg - 1]):
             cut_msg -= 1
+        # set_messages 会重新规范化每个字典。用独立快照比较，兼容等值副本和嵌套字段原地改写。
         for j in range(cut_msg):
-            if messages[j] is not prev[j] or messages[j] != self._records[j + offset].message:
+            msg = messages[j]
+            if msg != self._records[j + offset].message:
+                return None
+            if self._changed_tools and msg.get("role") == "tool" and msg.get("tool_call_id") in self._changed_tools:
                 return None
         try:
             cut_rec = cut_msg + offset
+            # 首条消息决定合成 SYSTEM 行的起点。真实 system 行增删时也须重新判断是否合成。
+            if not cut_msg and offset and messages[0] != self._records[offset].message:
+                return None
+            if any(r.kind == EntryKind.SYSTEM for r in self._records[cut_rec:]):
+                return None
             prefix = self._records[:cut_rec]
             # 轮次号必须接着前缀继续数，否则新消息全变成 Turn 0。
             # ⚠️ 不能用 ``prefix[-1].turn_no``：前置 hook 现在归属**其后**那一轮
@@ -793,6 +803,19 @@ class TraceCollector(QObject):
                 synthesize_system=False,
                 session_id=session_id,
             )
+            if any(r.kind == EntryKind.SYSTEM for r in tail):
+                return None
+            if session_id:
+                # 相同的尾部工具沿用上次的外存探测结果，只给新记录补读参数。
+                for rec, old in zip(tail, self._records[cut_rec:]):
+                    if rec.kind != EntryKind.TOOL or rec.meta.get("arguments"):
+                        continue
+                    if "_extras_args_probed" in old.meta and rec.message == old.message:
+                        rec.meta["_extras_args_probed"] = old.meta["_extras_args_probed"]
+                        if args := old.meta.get("arguments"):
+                            rec.meta["arguments"] = args
+                            rec.preview = old.preview
+                self._backfill_offloaded_tool_args(tail, session_id)
             records = prefix + tail
             if len(records) != len(messages) + offset:  # 形状校验（防御）
                 return None
@@ -835,8 +858,9 @@ class TraceCollector(QObject):
                     calls[call["id"]] = call["function"]
 
         if start_index and any(m.get("role") == "tool" and m.get("arguments") is None for m in messages):
-            for previous in self._proj_msgs[:start_index]:
-                remember_calls(previous)
+            offset = int(self._records[0].source == "session.system_prompt")
+            for previous in self._records[offset : offset + start_index]:
+                remember_calls(previous.message or {})
         # ── 轮次归属（口径对齐主程序 ``get_user_round_ranges``）──
         # ⚠️ hook 消息（PreUserMessage 等）注入在真实 user **之前**。若按
         # 「遇到 user 才 +1」的顺序计数，这些 hook 会落到**上一轮** →
@@ -1291,6 +1315,7 @@ class TraceCollector(QObject):
         placeholder = _is_placeholder_args(arguments)
         args_text = _dump_arguments(arguments)
 
+        self._changed_tools.add(tool_call_id)
         existing = self._timing.get(tool_call_id)
         if existing is not None:
             # 第二次到达：参数已解析完整 → 覆盖占位并重起计时（真实执行起点）
@@ -1346,6 +1371,7 @@ class TraceCollector(QObject):
         从 result 里探测（:meth:`_result_success`）。
         """
         success = self._result_success(result)
+        self._changed_tools.add(tool_call_id)
         now = time.time()
         t = self._timing.get(tool_call_id)
         if t is not None:
@@ -1588,6 +1614,9 @@ class TraceCollectorHub(QObject):
             # 绑定到旧实例上（property 不实例化、静态绑定覆盖），让旧实例立即运行新代码。
             import types as _types
 
+            # 常驻对象可能来自尚未记录投影条数和工具变更的旧版。
+            c._proj_count = 0
+            c._changed_tools = set()
             for mname, member in vars(TraceCollector).items():
                 if isinstance(member, (pyqtSignal, property, staticmethod, classmethod)):
                     continue

@@ -167,3 +167,127 @@ def test_switch_with_plugin_tabs(qapp, qtbot, monkeypatch):
             assert len(panel._tab_buttons) == (43 if scope == "scope-a" else 3)
     _report("detach-40", for_scope["scope-b"])
     _report("restore-40", for_scope["scope-a"])
+
+
+def test_trace_after_worker_snapshot(qapp):
+    from plugins.agent_trace.ui.trace_collector import TraceCollector
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+
+    session = ChatSession(name="trace-perf")
+    history = []
+    for i in range(500):
+        call = {"id": f"call-{i}", "type": "function", "function": {"name": "read", "arguments": '{"n": 1}'}}
+        history.extend(
+            [
+                {"role": "user", "content": f"第 {i} 轮"},
+                {"role": "assistant", "content": "", "tool_calls": [call]},
+                {"role": "tool", "content": f"结果 {i}" + "合成内容。" * 40, "tool_call_id": call["id"]},
+                {"role": "assistant", "content": f"回复 {i}", "token_usage": {"output": 100}},
+            ]
+        )
+    session.set_messages(history)
+    collector = TraceCollector()
+    collector._bound_backend = SimpleNamespace(get_current_session=lambda: session)
+    collector.refresh()
+    samples = []
+    for i in range(18):
+        previous = session.messages[0]
+        history.append({"role": "assistant", "content": f"新回复 {i}"})
+        session.set_messages(history)
+        assert previous == session.messages[0] and previous is not session.messages[0]
+        start = perf_counter()
+        collector.refresh()
+        samples.append(1000 * (perf_counter() - start))
+        assert collector.records[-1].raw == f"新回复 {i}"
+    _report("trace-snapshot-2000", samples)
+
+
+def test_reload_with_workbench_pages(qapp, qtbot, monkeypatch, tmp_path):
+    from plugins.qt_frontend import dependencies
+    from tests.widgets.test_workbench_tab_drag import _make_panel
+
+    registry = UIPluginRegistry()
+    monkeypatch.setattr(UIPluginRegistry, "_instance", registry)
+    name = "perf-workbench"
+    host, panel, _ = _make_panel()
+    qtbot.addWidget(host)
+    path = Path(__file__).resolve().parents[2] / "plugins/file-tree/icon.svg"
+    plugin = SimpleNamespace(icon_config={"light": str(path)})
+    manager = SimpleNamespace(get_plugin=lambda key: None if key == name else plugin)
+    monkeypatch.setattr(dependencies, "extensions_manager", lambda: manager)
+    host.show()
+    entry = tmp_path / "ui/__init__.py"
+    entry.parent.mkdir()
+    write_text_keep_eol(
+        entry,
+        "from PyQt5.QtWidgets import QWidget\n"
+        "def register_ui(reg):\n"
+        "    for i in range(12):\n"
+        "        reg.register_workbench_tab('perf-workbench', f'page-{i}', f'页面 {i}', QWidget)\n",
+    )
+    for i in range(40):
+        key = f"other-{i}"
+        panel.open_card_tab(key, key, QWidget(), plugin_name=key)
+    panel.open_start_tab(activate=False)
+    samples = []
+    try:
+        assert registry.load_plugin(name, tmp_path)
+        for _ in range(14):
+            for i in range(12):
+                assert panel.open_plugin_page(f"page-{i}", activate=False)
+            qapp.processEvents()
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            start = perf_counter()
+            assert registry.reload_plugin(name, tmp_path)
+            samples.append(1000 * (perf_counter() - start))
+            assert set(panel._plugin_infos) == {f"page-{i}" for i in range(12)}
+            assert panel.current_tab_id() == "other-39"
+        _report("reload-12-pages-40-tabs", samples)
+    finally:
+        registry.unload_plugin(name)
+
+
+def test_ui_child_startup(qapp, tmp_path, monkeypatch):
+    """同一插件使用独立模块名模拟冷启动。分别记录后台准备和主线程实际装载。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from plugins.extension_host.loaders import tool_preflight as prep
+
+    monkeypatch.setattr(prep, "_pending", {})
+    registry = UIPluginRegistry()
+    ui = tmp_path / "ui"
+    ui.mkdir()
+    source = "".join(f"def value{i}(x): return (x + {i}) * 2\n" for i in range(1500))
+    for i in range(4):
+        write_text_keep_eol(ui / f"part{i}.py", source)
+    entry = ui / "__init__.py"
+    samples = {"cold": [], "prepared": [], "background": []}
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        try:
+            for n in range(12):
+                for mode in ("cold", "prepared"):
+                    name = f"startup-{mode}-{n}"
+                    write_text_keep_eol(
+                        entry,
+                        "from . import part0, part1, part2, part3\n"
+                        "def register_ui(reg):\n"
+                        f"    reg.register_input_button('{name}', 'item', tooltip=str(part3.value1(2)))\n",
+                    )
+                    if mode == "prepared":
+                        start = perf_counter()
+                        executor.submit(prep.prepare_ui_startup, [tmp_path]).result(timeout=10)
+                        samples["background"].append(1000 * (perf_counter() - start))
+                        assert len(prep._pending) == 4
+                    try:
+                        start = perf_counter()
+                        assert registry.load_plugin(name, tmp_path)
+                        samples[mode].append(1000 * (perf_counter() - start))
+                        assert registry.get_input_buttons()[0].tooltip == "6"
+                        assert not prep._pending
+                    finally:
+                        registry.unload_plugin(name)
+                    qapp.processEvents()
+        finally:
+            executor.submit(prep.close_compiler).result(timeout=5)
+    for mode, times in samples.items():
+        _report("ui-startup-" + mode, times)

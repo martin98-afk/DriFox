@@ -2036,8 +2036,10 @@ class WorkbenchPanel(QWidget):
 
         # 1) 注销：关闭仍在打开的已注销插件页（_finalize 会重建页签条/修正选中）
         removed = [pid for pid in list(self._tab_order) if pid in self._plugin_widgets and pid not in infos]
-        for pid in removed:
-            self._close_plugin_tab(pid, user=False)
+        if removed:
+            with self.batch_tab_updates():
+                for pid in removed:
+                    self._close_plugin_tab(pid, user=False)
 
         # 2) 强制重建 / 残缺 context 自愈（只作用于已打开的插件页）
         rebuild: List[str] = []
@@ -2067,7 +2069,9 @@ class WorkbenchPanel(QWidget):
         # 3) 页签条标签 / 开始页清单同步
         if sig != prev_sig or removed:
             self._refresh_start_pages()
-        self._rebuild_tab_bar()
+        # 批量摘页结束时已用最新的 infos 同步页签条。
+        if not removed or rebuild:
+            self._rebuild_tab_bar()
 
         # 4) 选中对齐：当前页仍存在则保持；已被移除时按原位置收敛邻居
         if not self._tab_order:

@@ -159,6 +159,74 @@ class SourceTests(unittest.TestCase):
         self.assertNotIn(self.directory, live_source._retry)
         self.assertEqual(live_source.reload_status("example")["state"], "committed")
 
+    def test_standalone_save_can_retry_without_replaying_a_failed_consumer(self):
+        self.info["reload_groups"] = {"panel": ["view.py"]}
+        self.info["reload_independent_saves"] = ["panel"]
+        self.make_file("other.py", "from .view import View\nsize = object()\n")
+        with self.assertRaises(ValueError):
+            self.refresh(self.extra)
+        self.make_file("view.py", "bad(\n")
+        with self.assertRaises(SyntaxError):
+            self.refresh(self.path)
+        self.assertEqual(live_source.reload_status("example")["file"], "view.py")
+        self.make_file("view.py", SOURCE.replace('"a"', '"b"'))
+        with patch.object(live_source, "_analyze", wraps=live_source._analyze) as analyze:
+            live_source.prepare_changes("example", self.directory, [self.path])
+            self.assertTrue(self.refresh(self.path))
+            self.assertEqual([c.args[0] for c in analyze.call_args_list], [self.path])
+        self.assertEqual(self.view.View().label(), "b2")
+        report = live_source.reload_status("example")
+        self.assertEqual(
+            (report["state"], report["applied"], report["pending"]), ("partial", ["view.py"], ["other.py"])
+        )
+        self.assertEqual(live_source.source_revision("example", "other.py")["state"], "pending")
+        with self.assertRaises(ValueError):
+            self.refresh()
+        self.make_file("other.py", "size = 2\n")
+        self.assertTrue(self.refresh(self.extra))
+        self.assertEqual(self.extra_module.size, 2)
+        self.assertFalse(live_source._retry)
+
+    def test_standalone_save_preserves_failed_batch_and_dependency_boundaries(self):
+        self.info["reload_groups"] = {"panel": ["view.py"]}
+        self.info["reload_independent_saves"] = ["panel"]
+        self.make_file("other.py", "size = object()\n")
+        with self.assertRaises(ValueError):
+            self.refresh(self.extra)
+        # 新保存的控件读取待处理模块，不能越过它。即使随后移除导入，也要一起重试。
+        self.make_file("view.py", "from .other import size\n" + SOURCE.replace('"a"', '"b"'))
+        with self.assertRaises(ValueError):
+            self.refresh(self.path)
+        self.make_file("view.py", SOURCE.replace('"a"', '"b"'))
+        with self.assertRaises(ValueError):
+            self.refresh(self.path)
+        self.assertEqual(self.view.CAPTION, "a")
+        self.make_file("other.py", "size = 2\n")
+        self.assertTrue(self.refresh(self.extra))
+        self.assertEqual((self.view.CAPTION, self.extra_module.size), ("b", 2))
+
+    def test_standalone_save_keeps_simultaneous_saves_services_and_manifest_atomic(self):
+        self.info["reload_groups"] = {"panel": ["view.py"]}
+        self.info["reload_independent_saves"] = ["panel"]
+        self.make_file("other.py", "size = object()\n")
+        self.make_file("view.py", SOURCE.replace('"a"', '"b"'))
+        with self.assertRaises(ValueError):
+            self.refresh(self.path, self.extra)
+        with self.assertRaises(ValueError):
+            self.refresh(self.path)
+        self.assertEqual(self.view.CAPTION, "a")
+        self.make_file("view.py", SOURCE)
+        self.make_file("other.py", "size = 2\n")
+        self.assertTrue(self.refresh(self.extra))
+        for path in (self.entry, self.directory / ".drifox-plugin/plugin.json"):
+            self.make_file("services/__init__.py", "# saved\n")
+            self.assertFalse(self.refresh(path, accepted=False))
+            self.make_file("view.py", SOURCE.replace('"a"', '"b"'))
+            self.assertFalse(self.refresh(self.path, accepted=False))
+            self.assertEqual(self.view.CAPTION, "a")
+            self.make_file("view.py", SOURCE)
+            self.assertTrue(self.refresh(path))
+
     def test_groups_commit_independent_changes_on_same_save_and_rollback_siblings(self):
         self.info["reload_groups"] = {"panel": ["view.py"], "loader": ["other.py"]}
         self.info["system_services"]["refresh"] = "update"
@@ -628,6 +696,20 @@ def __drifox_health__(): return False
         self.assertFalse(hasattr(self.view, "sys"))
         self.assertFalse(hasattr(self.view, "os_alias"))
 
+    def test_original_plain_import_can_be_removed_only_if_binding_is_unchanged(self):
+        self.make_file("view.py", "import sys as runtime\n" + SOURCE)
+        live_source.clear()
+        live_source.track("example", self.directory)
+        module = self.load(self.path)
+        self.make_file("view.py", SOURCE)
+        vars(module)["runtime"] = os
+        with self.assertRaises(ValueError):
+            self.refresh(self.path)
+        self.assertIs(module.runtime, os)
+        vars(module)["runtime"] = sys
+        self.assertTrue(self.refresh(self.path))
+        self.assertFalse(hasattr(module, "runtime"))
+
     def test_removing_module_import_ignores_locally_shadowed_uses(self):
         uses_module = "import os\n" + SOURCE.replace(
             "def label(self):", "def where(self):\n        return os.sep\n\n    def label(self):"
@@ -651,6 +733,35 @@ def __drifox_health__(): return False
         with self.assertRaises(ValueError):
             self.refresh(self.path)
         self.assertEqual(live_source.reload_status("example")["reason_detail"], "import_in_use")
+
+    def test_shadowed_plain_method_can_be_cleaned_up_without_replacing_bound_callback(self):
+        duplicate = "    def label(self): return 'hidden'\n"
+        old = SOURCE.replace("    @staticmethod", duplicate + "    @staticmethod")
+        self.make_file("view.py", old)
+        live_source.clear()
+        live_source.track("example", self.directory)
+        callback = self.load(self.path).View().label
+        # 两个同名方法一起删除时，指出原来生效的最后一个方法和旧行号。
+        self.make_file("view.py", SOURCE.replace("def label(", "def renamed("))
+        with self.assertRaises(ValueError):
+            self.refresh(self.path)
+        receipt = live_source.reload_status("example")
+        self.assertEqual((receipt["reason"], receipt["symbol"]), ("definition_removed", "View.label"))
+        self.assertEqual(receipt["line"], old.splitlines().index("    def label(self):") + 1)
+        self.make_file("view.py", SOURCE.replace('"a"', '"b"'))
+        self.assertTrue(self.refresh(self.path))
+        self.assertEqual(callback(), "b2")
+
+    def test_shadowed_method_with_side_effects_or_alias_still_blocks_reload(self):
+        for first in (
+            "    def label(self, value=cache.clear()): pass\n",
+            "    @staticmethod\n    def label(): pass\n",
+            "    def label(self): pass\n    old = label\n",
+        ):
+            self.make_file("view.py", SOURCE.replace("    def label", first + "    def label"))
+            with self.assertRaises(ValueError):
+                self.refresh(self.path)
+            self.assertEqual(self.view.View().label(), "a2")
 
     def test_structure_rejection_receipt_reports_reason_detail_and_line(self):
         changed = SOURCE + "\nif True:\n    pass\n"

@@ -898,8 +898,10 @@
     "isolated_views": ["loaders/isolated_ui.py", "loaders/_view_frame.py"],
     "context_usage": ["widgets/context_usage_ring.py", "widgets/context_usage_tooltip.py", "widgets/usage_feedback.py", "widgets/coding_plan_ring.py", "widgets/balance_display.py"],
     "composer": ["widgets/bottom_input_area.py", "widgets/stop_button.py", "widgets/composer_buttons.py", "widgets/modules/bottom_toolbar_module.py"],
-    "sidebar": ["widgets/tab_panel.py"]
+    "sidebar": ["widgets/tab_panel.py"],
+    "docking": ["widgets/cards/card_dock_handle.py"]
   },
+  "reload_independent_saves": ["docking", "isolated_views", "context_usage", "composer", "sidebar"],
   "reload_paths": {
     "capabilities": [
       "services"

@@ -435,3 +435,31 @@ def test_incremental_registration_requires_only_watcher_requests(plugin_reload_h
     assert len(timers) == 1
     timers.pop()()
     assert calls == [order == "watch"]
+
+
+def test_ui_startup_prefers_entries_and_bounds_children(tmp_path, monkeypatch):
+    monkeypatch.setattr(prep, "_pending", {})
+    monkeypatch.setattr(prep, "_MAX_PENDING_BYTES", 50000)
+    roots = [tmp_path / name for name in ("first", "second")]
+    marker = tmp_path / "executed"
+    source = f"open({str(marker)!r}, 'x').close()\nvalue = 1\n#" + "x" * 33000
+    entry = "def register_ui(reg): pass\n#" + "x" * 4500
+    for root in roots:
+        ui = root / "ui"
+        (ui / "nested").mkdir(parents=True)
+        write(ui / "__init__.py", entry)
+        write(ui / "panel.py", source)
+        write(ui / "small.py", "value = 1")
+        write(ui / "oversized.py", "#" * (prep._MAX_BYTES + 1))
+        write(ui / "nested/panel.py", source)
+    prep.prepare_ui_startup(iter(roots))
+    first = roots[0] / "ui/panel.py"
+    assert set(prep._pending) == {first, *(root / "ui/__init__.py" for root in roots)}
+    assert not marker.exists()
+    for root in roots:
+        assert prep.take_code(root / "ui/__init__.py", entry)
+    old = first.read_bytes()
+    write(first, source.replace("value = 1", "value = 2"))
+    assert prep.take_child_code(first, first.read_bytes()) is None
+    assert prep.take_child_code(first, old) is None
+    assert not prep._pending

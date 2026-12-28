@@ -460,14 +460,18 @@ class PluginHostService:
 
         # 界面可以先于延迟监听队列就绪。先在后台保留可刷新插件的源码，不提前注册重载器。
         def preload():
-            from .loaders.tool_preflight import close_compiler, prepare_changes
+            from .loaders.tool_preflight import close_compiler, prepare_ui_startup
 
-            # 先预编译较大的 UI 入口，启动期只在主线程复核源码并注册 Qt 对象。
+            # 按界面装载顺序预编译，实际导入仍由主线程复核当下的源码和授权。
             try:
-                for plugin in pm.list_plugins():
-                    if (plugin.has_component("ui") and "ui_process" not in plugin.manifest
-                            and not plugin_inactive(plugin) and pm.is_component_enabled(plugin.name, "ui")):
-                        prepare_changes([(1, str(plugin.path / "ui/__init__.py"))], ui=True)
+                prepare_ui_startup(
+                    plugin.path
+                    for plugin in pm.iter_load_order()
+                    if plugin.has_component("ui")
+                    and "ui_process" not in plugin.manifest
+                    and not plugin_inactive(plugin)
+                    and pm.is_component_enabled(plugin.name, "ui")
+                )
             except Exception:
                 logger.debug("[PluginHost] 跳过启动期 UI 预编译", exc_info=True)
             finally:

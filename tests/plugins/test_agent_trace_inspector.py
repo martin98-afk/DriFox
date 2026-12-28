@@ -162,6 +162,76 @@ def test_visible_list_detail_and_filters_follow_same_length_edit(qapp, qtbot):
     assert card._input_view._text.toPlainText() == "submitted"
 
 
+def test_snapshot_reuses_equal_prefix_and_rechecks_edits(qapp, monkeypatch):
+    from copy import deepcopy
+
+    messages = [
+        {"role": "user", "content": "提问"},
+        {"role": "assistant", "tool_calls": [{"id": "a", "function": {"name": "read", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "a", "content": "完成"},
+        *[{"role": "assistant", "content": str(i)} for i in range(12)],
+    ]
+    backend = Backend(messages)
+    collector = TraceCollector()
+    collector._bound_backend = backend
+    collector.refresh()
+    projected = []
+    original = collector._project_messages
+
+    def record(batch, *args, **kwargs):
+        projected.append(len(batch))
+        return original(batch, *args, **kwargs)
+
+    monkeypatch.setattr(collector, "_project_messages", record)
+    snapshot = backend.session.messages = deepcopy(messages)
+    snapshot.append({"role": "tool", "tool_call_id": "a", "content": "追加结果"})
+    # 旧列表仍可能被调用方改写。尾部工具应匹配本次快照的调用信息。
+    messages[1]["tool_calls"][0]["function"]["name"] = "stale"
+    collector.refresh()
+    assert projected[-1] < len(snapshot)
+    assert collector.records[-1].label == "read"
+    assert collector.records == original(snapshot)
+
+    snapshot[1]["tool_calls"][0]["function"]["name"] = "edit"
+    collector.refresh()
+    assert projected[-1] == len(snapshot)
+    assert collector.records[3].label == collector.records[-1].label == "edit"
+
+    collector._on_tool_result_received("a", "edit", {}, {"success": False})
+    assert collector.records[3].is_error
+    assert collector.records == original(snapshot)
+
+
+def test_snapshot_tail_keeps_offloaded_args_and_handles_system_changes(qapp):
+    reads = []
+
+    def extras(indices):
+        reads.append(indices)
+        return {i: {"arguments": {"n": i}} for i in indices}
+
+    history: list[dict] = [{"role": "user", "content": str(i)} for i in range(10)]
+    history.append({"role": "tool", "content": "结果", "tool_call_id": "a", "_x_idx": 10})
+    backend = Backend(history)
+    collector = TraceCollector()
+    collector._bound_backend = backend
+    collector._caps = {"session.read": lambda session_id: {"session_id": session_id, "extras": extras}}
+    collector.refresh()
+    old = collector.records[-1]
+    backend.session.messages = [dict(m) for m in history]
+    backend.session.messages.append({"role": "tool", "content": "结果", "tool_call_id": "b", "_x_idx": 11})
+    collector.refresh()
+    assert collector.records[-2] is old and json.loads(old.meta["arguments"]) == {"n": 10}
+    assert json.loads(collector.records[-1].meta["arguments"]) == {"n": 11}
+    assert reads == [[10], [11]]
+
+    backend.session.messages.append({"role": "system", "content": "提示词"})
+    collector.refresh()
+    assert collector.records[0].source != "session.system_prompt"
+    backend.session.messages[-1] = {"role": "assistant", "content": "结束"}
+    collector.refresh()
+    assert collector.records[0].source == "session.system_prompt"
+
+
 def test_historical_tool_call_pairing_and_missing_args():
     collector = TraceCollector()
     messages = [
