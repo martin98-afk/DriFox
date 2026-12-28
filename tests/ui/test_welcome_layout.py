@@ -449,9 +449,8 @@ def test_guide_precedes_home_and_plugin_round_trip(ui_app, qtbot, monkeypatch, u
         assert card._welcome_tab_host.isVisible()
         ui_capture(ui_app["tm"], "home")
         window.input_area.setPlainText("已有草稿")
-        attachment = str(Path(__file__).resolve())
-        window._add_attachment(attachment)
-        window._rebuild_attachment_chips()
+        attachment = str(Path(__file__).resolve().parents[2] / "tests/fixtures/webview-h264.mp4")
+        window._on_files_dropped([attachment])
         qtbot.waitUntil(window._attach_container.isVisible)
         qtbot.waitUntil(lambda: window._welcome_footer.height() == window._welcome_footer.sizeHint().height())
         composer = window._bottom_input_container
@@ -700,8 +699,9 @@ def test_first_send_goes_straight_to_provider_setup(ui_app, qtbot, monkeypatch, 
     editor.setPlainText("请总结这份文件")
     attachment = str(Path(__file__).resolve())
     window._on_files_dropped([attachment])
+    draft = editor.toPlainText()
     try:
-        qtbot.waitUntil(window._attach_container.isVisible)
+        assert editor.inline_file_paths() == [attachment] and window._attach_container.isHidden()
         QTest.mouseClick(editor.send_btn, Qt.LeftButton)
         warning = window._missing_model_warning
         action = next(b for b in warning.findChildren(QPushButton) if b.text() == "添加供应商")
@@ -716,7 +716,7 @@ def test_first_send_goes_straight_to_provider_setup(ui_app, qtbot, monkeypatch, 
         ui_capture(tm, "setup-wall", delay=800)
         card._nav_back_btn.click()
         qtbot.waitUntil(tm._settings_fullwindow_host.isHidden)
-        assert editor.toPlainText() == "请总结这份文件" and window._attachments == [attachment]
+        assert editor.toPlainText() == draft and "请总结这份文件" in draft and window._attachments == [attachment]
         assert editor.send_btn._send_enabled and not editor.send_btn.is_stop_mode()
     finally:
         window._clear_input_area()

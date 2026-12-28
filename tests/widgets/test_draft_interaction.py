@@ -77,16 +77,16 @@ def test_attachment_pager_keeps_focus_and_reverses(qtbot, qapp, monkeypatch):
     qtbot.addWidget(host)
     host.resize(450, 90)
     tray._attach_layout = FlowLayout(host)
-    tray._attachments = ["a", "b", "c", "d", "e"]
+    tray._attachments = ["a.png", "b.png", "c.png", "d.png", "e.png"]
     tray._rebuild_attachment_chips()
     qapp.processEvents()
     paths, more = tray._rendered_chips()
-    assert paths == ["a", "b"]
+    assert paths == ["a.png", "b.png"]
     first = tray._attach_layout.itemAt(0).widget()
-    tray._attachments.remove("b")
+    tray._attachments.remove("b.png")
     tray._rebuild_attachment_chips()
     assert tray._attach_layout.itemAt(0).widget() is first
-    assert tray._rendered_chips() == (["a", "c"], more)
+    assert tray._rendered_chips() == (["a.png", "c.png"], more)
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     more._hover.set_hovered(False, animate=False)
     before = more.grab().toImage()
@@ -97,7 +97,7 @@ def test_attachment_pager_keeps_focus_and_reverses(qtbot, qapp, monkeypatch):
     qapp.sendEvent(more, QEvent(QEvent.Leave))
     assert more._hover.startValue() == level
     more.setFocus()
-    for key, expected in ((Qt.Key_Space, ["d", "e"]), (Qt.Key_Return, ["a", "c"])):
+    for key, expected in ((Qt.Key_Space, ["d.png", "e.png"]), (Qt.Key_Return, ["a.png", "c.png"])):
         qtbot.keyClick(more, key)
         qapp.processEvents()
         assert tray._rendered_chips() == (expected, more)

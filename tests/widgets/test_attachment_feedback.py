@@ -134,10 +134,10 @@ def test_preview_does_not_block_reflow_or_load_twice(qtbot, tmp_path, monkeypatc
         release.set()
     qtbot.waitUntil(lambda: preview.pixmap() is not None and preview._opacity == 1)
     assert chip.sizeHint() == size and preview.geometry() == bounds
-    hover = get_hover_filter(chip)
+    assert not chip.toolTip() and not chip._close_btn.toolTip()
+    assert get_hover_filter(chip) is None
     for _ in range(3):
         preview.refresh()
-        assert hover._image_loader().cacheKey() == preview.pixmap().cacheKey()
     assert len(threads) == 1
     assert preview.pixmap().width() == 220
     assert preview.grab().toImage().pixelColor(bounds.width() // 2, bounds.height() // 2).red() > 200
@@ -163,7 +163,7 @@ def test_preview_missing_saved_and_hidden_mid_read(qtbot, tmp_path, monkeypatch)
     assert images[0].save(path)
     try:
         chip.refresh_thumbnail()
-        assert not chip._missing
+        assert not chip._missing and not chip.toolTip()
         qtbot.waitUntil(started.is_set)
         old = preview._job
         chip.hide()

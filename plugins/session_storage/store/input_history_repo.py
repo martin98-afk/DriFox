@@ -49,7 +49,7 @@ class InputHistoryRepository:
             content: 用户输入的文本
             attachments: 附件文件路径列表（可选）
         """
-        if not content or not content.strip():
+        if not isinstance(content, str) or (not content.strip() and not attachments):
             return False
         # 相邻去重：最新一条完全相同则跳过
         latest = self._get_latest()

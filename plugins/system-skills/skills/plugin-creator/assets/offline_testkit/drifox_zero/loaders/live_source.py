@@ -572,6 +572,74 @@ def _import_value(node):
     return vars(source)[member]
 
 
+def _ensure_local_import(node, directory, snapshots, undo, visiting):
+    """只从受管快照构造首次引用的同插件模块，不运行模块代码或导入钩子。"""
+    prefix = f"plugins.{directory.name}."
+    if isinstance(node, ast.Import):
+        target = node.names[0].name
+    else:
+        target = node.module
+        parent = sys.modules.get(target)
+        if type(parent) is types.ModuleType and "__path__" in vars(parent):
+            member = node.names[0].name
+            if member in vars(parent):
+                return
+            target += "." + member  # from . import helper
+    if not target.startswith(prefix) or target in sys.modules:
+        return
+    parts = target.removeprefix(prefix).split(".")
+    if not all(p.isidentifier() and not p.startswith("__") for p in parts):
+        raise ValueError("无效的插件模块名")
+    path = directory.joinpath(*parts).with_suffix(".py")
+    snapshot = snapshots.get(path) or _sources.get(path)
+    if snapshot is None or path.is_symlink() or path.resolve() != path:
+        raise ValueError(f"{target} 没有受管源码快照")
+    allowed = (*bundled()[directory.name].get("reload_paths", {}), "services")
+    if not any(path.is_relative_to(directory / base) for base in allowed):
+        raise ValueError(f"{target} 不在受管范围内")
+    package, _, short = target.rpartition(".")
+    parent = sys.modules.get(package)
+    if (type(parent) is not types.ModuleType or short in vars(parent)
+            or str(path.parent) not in vars(parent).get("__path__", ())):
+        raise ValueError(f"{package} 未就绪或模块名称已占用")
+    if target in visiting or len(visiting) >= 32:
+        raise ValueError("辅助模块存在循环或依赖过深")
+    # 复用已有的静态差分、跨插件检查及函数/常量构造。绝不 exec 模块体。
+    source = zlib.decompress(snapshot)
+    tree = ast.parse(source, str(path))
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ImportFrom) and stmt.module == "__future__":
+            if any(a.name != "annotations" for a in stmt.names):
+                raise ValueError("不支持该编译指令")
+    baseline = b"from __future__ import annotations\n" if any(
+        isinstance(n, ast.ImportFrom) and n.module == "__future__" for n in tree.body
+    ) else b""
+    plan = _analyze(path, target, None, source, baseline)
+    if plan.rejection:
+        raise ValueError(plan.rejection)
+    module = types.ModuleType(target)
+    module.__file__ = str(path)
+    module.__package__ = package
+    module.__spec__ = spec_from_file_location(target, path)
+    module.__loader__ = module.__spec__.loader
+    for edit in plan.edits:
+        stmt = edit.after
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            _ensure_local_import(stmt, directory, snapshots, undo, visiting | {target})
+        elif isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+            if isinstance(stmt.value, ast.Call):
+                raise ValueError("辅助模块不允许初始化调用")
+        elif not isinstance(stmt, _functions) and edit.name != "__doc__":
+            raise ValueError("辅助模块只接受声明")
+        _replace(edit.bind(module), plan.codes, undo)
+    if target in sys.modules or short in vars(parent):
+        raise ValueError("辅助模块已被并发加载")
+    sys.modules[target] = module
+    undo.callback(sys.modules.pop, target, None)
+    _set(undo, parent, short, module)
+    undo.metrics["modules_loaded"] += 1
+
+
 def _doc(nodes):
     # 只有第一条字符串语句是文档。其它表达式仍按初始化代码检查。
     if nodes and isinstance(nodes[0], ast.Expr):
@@ -1465,6 +1533,8 @@ def _apply_batch(name, directory, batch, reload, record, epoch, manual, checked)
             namespaces = protect_globals(changes, undo)
         for item, codes in changes:
             try:
+                if isinstance(item.after, (ast.ImportFrom, ast.Import)):
+                    _ensure_local_import(item.after, directory, snapshots, undo, set())
                 _replace(item, codes, undo, previous_globals=namespaces.get(item.module))
                 if isinstance(item.after, _functions) and item.before is not None:
                     undo.metrics["methods_replaced"] += 1
@@ -1538,7 +1608,7 @@ def _apply_batch(name, directory, batch, reload, record, epoch, manual, checked)
             linecache.cache.pop(str(path), None)
         _sources.update(snapshots)
         undo.commit()
-        for key in ("methods_replaced", "fields_migrated", "instances_checked", "instances_rebuilt", "signals_connected"):
+        for key in ("modules_loaded", "methods_replaced", "fields_migrated", "instances_checked", "instances_rebuilt", "signals_connected"):
             record[key] = undo.metrics[key]
         record["validation"] = "passed" if record["instances_checked"] or record["instances_rebuilt"] else "not_applicable"
         logger.info("插件 %s 已更新 %d 份源码，替换 %d 项定义", name, len(snapshots), len(changes))

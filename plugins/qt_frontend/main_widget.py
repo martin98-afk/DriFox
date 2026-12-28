@@ -8074,7 +8074,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._file_mention_card.dismiss()
         self._card_manager.hide_card("file_mention", self._window_id)
 
-        # 移除输入框中的 @query 文本（不再插入 [[basename]]，附件栏是唯一真相源）
+        # 普通文件替换为胶囊，媒体只移除 @query。
         self.input_area.insert_file_mention(file_path)
 
         # 添加到附件列表（复用拖拽文件的 chip 机制）
@@ -21915,6 +21915,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self.input_area._suppress_slash_trigger = True
         self.input_area.setPlainText(text)
         self.input_area.convert_placeholders_to_mentions(valid_paths)
+        if valid_paths:
+            self._restore_missing_file_mentions(valid_paths)
         self.input_area._on_text_changed()
         cursor = self.input_area.textCursor()
         cursor.movePosition(QTextCursor.End)
@@ -23468,13 +23470,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     # ==================== 附件管理 ====================
     #
-    # 设计原则：**附件栏是唯一真相源**。
-    # 附件不在正文里以 [[...]] 文本形式重复存在，因此不存在「两处状态需要对齐」的
-    # 问题。正文里若仍出现 [[...]]（历史记录恢复的文本、用户手动键入），
-    # 走 _on_attachments_removed_from_text 做反向同步兜底。
+    # _attachments 保存完整路径；普通文件以胶囊定位，媒体只在上方预览。
 
-    #: 附件栏最多渲染多少个 chip，超出折叠为一枚「+N」
-    _MAX_VISIBLE_CHIPS = 12
+    #: 媒体按页显示，限制多图时输入区的占用。
+    _MAX_VISIBLE_CHIPS = 6
 
     def _preview_input_image(self, path: str):
         from .widgets.image_gallery import PreviewRead
@@ -23523,8 +23522,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def inject_image_to_input(self, path: str):
         """把一张图片作为新附件加入输入框（预览「注入输入框」的统一入口）
 
-        附件栏与正文胶囊同时登记，与拖放/粘贴走同一条通道；
-        附件栏是唯一真相源，重重建芯片由 :meth:`_rebuild_attachment_chips` 负责。
+        图片与拖放/粘贴走同一条通道，不改变正文。
         """
         if not path or not os.path.exists(path):
             return
@@ -23532,7 +23530,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self.input_area.setFocus()
             return
         self._on_files_dropped([path])
-        self.input_area.insert_file_mention(path)
         self.input_area.setFocus()
 
     def _input_draft_key(self, session_id: str = "", session=None) -> str:
@@ -23640,7 +23637,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                         if hasattr(self, "_clear_attachment_chips"):
                             self._clear_attachment_chips()
                         self._rebuild_attachment_chips()
-                if target:
+                if target or target_atts:
                     # 历史恢复同口径：[[basename]] / @名字 依目标附件与提及提供者还原胶囊外观
                     input_area.convert_placeholders_to_mentions(target_atts)
             finally:
@@ -23972,22 +23969,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if attachments:
             _raw_input_text = user_text
             _input_attachments = list(attachments)
-            # 卡片按输入快照展示附件；模型、复制与历史原文仍保留完整路径。
-            # 用户决策 2026-09-17：图片路径必须保留在正文文本里（视觉模型下
-            # multimodal 图片块与路径文本并存，不得剔除路径）。
-            user_text = self._build_user_text_with_attachments(user_text, attachments)
-
-            if _supports_vision:
-                # 视觉模型：收集图片路径到 _image_paths，编码推迟
-                _image_paths = [p for p in attachments if os.path.splitext(p)[1].lower() in constants.IMAGE_EXTENSIONS]
-            else:
-                # 非视觉模型 → 图片路径已作为文本拼入 user_text
-                has_image = any(os.path.splitext(p)[1].lower() in constants.IMAGE_EXTENSIONS for p in attachments)
-                if has_image:
-                    logger.warning(
-                        f"[ImageAttach] 模型 {_model_name} 不支持视觉 (caps={_model_caps})，"
-                        f"图片附件仅作为文件路径文本发送，模型将调用 read 读取"
-                    )
+            user_text, _image_paths = self._prepare_attachments(user_text, attachments, _supports_vision)
 
         input_meta = (
             {"_input_attachments": _input_attachments, "_raw_input_text": _raw_input_text} if _input_attachments else {}
@@ -24512,7 +24494,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 # 只认发送器实际追加的完整后缀；内联引用或路径被改动时保留编辑原文。
                 paths = meta["_input_attachments"]
                 suffix = "\n" + "\n".join(paths)
-                if new_text.endswith(suffix) and "[[" not in meta["_raw_input_text"]:
+                if paths == entry.get("image_paths"):
+                    meta["_raw_input_text"] = new_text
+                elif new_text.endswith(suffix) and "[[" not in meta["_raw_input_text"]:
                     meta["_raw_input_text"] = new_text[:-len(suffix)]
                 else:
                     entry.pop("input_meta", None)
@@ -24540,6 +24524,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         user_text = str(entry.get("text", ""))
         image_paths = entry.get("image_paths") or []
         llm_config = self._get_session_model_config(str(getattr(self, "_current_session_id", "") or "")) or {}
+        if entry.get("input_meta", None) and entry["input_meta"].get("_input_attachments") and llm_config:
+            user_text, image_paths = self._queued_attachments(entry, llm_config)
         _user_content = None
         if image_paths:
             _user_content = self._encode_image_attachments_to_multimodal(
@@ -24905,6 +24891,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 model_config = dict(self._get_session_model_config(sid) or entry.get("model_config") or {})
             else:
                 model_config = dict(entry.get("model_config") or {})
+            if input_meta.get("_input_attachments") and model_config:
+                text, image_paths = self._queued_attachments(entry, model_config)
             user_content = None
             if image_paths:
                 user_content = self._encode_image_attachments_to_multimodal(
@@ -24958,6 +24946,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             llm_config = dict(self._get_session_model_config(_entry_sid) or entry.get("model_config") or {})
         else:
             llm_config = dict(entry.get("model_config") or self._get_session_model_config(_entry_sid) or {})
+        if entry.get("input_meta", None) and entry["input_meta"].get("_input_attachments") and llm_config:
+            user_text, image_paths = self._queued_attachments(entry, llm_config)
         _user_content = None
         if image_paths:
             _user_content = self._encode_image_attachments_to_multimodal(
@@ -31071,7 +31061,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         recovered = self._filter_withdrawn_interjects(recovered)
         for item in recovered:
             text = str(item.get("_interject_text", "") or "")
-            if not text:
+            if not text and not item.get("_interject_image_paths"):
                 continue
             # 🛡️ 插话被回收 = 消息从未落库：删除 _interject_entry 创建的幽灵卡片，
             # 否则该卡片撤回/删除时因 session 无对应消息而静默失败

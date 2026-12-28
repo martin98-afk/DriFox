@@ -28,6 +28,10 @@ class InputCardModule(UIModule):
 
     module_id = "input_card"
 
+    def refresh_live(self, host, *, undo):
+        """已挂载的输入卡也应用新的媒体布局；回滚时不触碰草稿。"""
+        undo.after_commit(host._refresh_attachment_presentation)
+
     def build(self, host) -> None:
         from PyQt5.QtCore import Qt
         from PyQt5.QtWidgets import QSizePolicy, QVBoxLayout, QWidget
@@ -82,7 +86,7 @@ class InputCardModule(UIModule):
         host._input_card.setParent(host._input_card_wrapper)
         wrapper_layout.addWidget(host._input_card)
 
-        # 附件预览行（拖拽/粘贴文件时显示 AttachmentChip）
+        # 仅图片和视频使用预览行，普通附件使用行内胶囊。
         # ⚠️ 必须用 FlowLayout，不能用 QHBoxLayout：
         #    QHBoxLayout.minimumWidth() 是所有 chip 宽度之和，会随附件数量线性增长，
         #    并沿 _input_card → wrapper → bottom_container → MainWidget → _chat_frame

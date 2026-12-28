@@ -560,6 +560,52 @@ def __drifox_health__(): return False
         self.assertTrue(self.refresh())
         self.assertEqual(self.reloads, ["entry"])
 
+    def _helper_package(self):
+        package = types.ModuleType("plugins.example")
+        package.__path__ = [str(self.directory)]
+        self.enterContext(patch.dict(sys.modules, {package.__name__: package}))
+        self.info["reload_paths"].update({"helper.py": "services", "leaf.py": "services"})
+        return package
+
+    def test_new_helper_import_and_later_edits_follow_same_binding(self):
+        package = self._helper_package()
+        leaf = self.make_file("leaf.py", "def value(): return 3\n")
+        self.assertTrue(self.refresh(leaf))  # 编辑器先保存了被依赖模块
+        self.assertNotIn("plugins.example.leaf", sys.modules)
+        helper = self.make_file("helper.py", "from .leaf import value\ndef add(x=2): return x + value()\n")
+        self.make_file("view.py", "from .helper import add as run\nfrom . import helper\n" + SOURCE)
+        self.assertTrue(self.refresh(self.path, helper))
+        self.assertIs(package.helper, sys.modules["plugins.example.helper"])
+        self.assertIs(self.view.helper, package.helper)
+        self.assertEqual(self.view.run(), 5)
+        self.make_file("leaf.py", "def value(): return 9\n")
+        self.assertTrue(self.refresh(leaf))
+        self.assertEqual(self.view.run(), 11)
+
+    def test_new_helper_import_rolls_back_with_service_rejection(self):
+        package = self._helper_package()
+        helper = self.make_file("helper.py", "def read(): return 1\n")
+        self.make_file("view.py", "from .helper import read\n" + SOURCE)
+        self.make_file("services/__init__.py", "pass\n")
+        self.assertFalse(self.refresh(self.path, helper, self.entry, accepted=False))
+        self.assertNotIn("plugins.example.helper", sys.modules)
+        self.assertNotIn("helper", vars(package))
+        self.assertNotIn("read", vars(self.view))
+        self.assertTrue(self.refresh(self.path))
+        self.assertEqual(self.view.read(), 1)
+
+    def test_new_helper_rejects_side_effects_cycles_and_foreign_imports(self):
+        package = self._helper_package()
+        self.make_file("view.py", "from .helper import read\n" + SOURCE)
+        for statement in ("cache.append(3)", "from .helper import read", "from plugins.elsewhere import name",
+                          "import missing_unknown_module", "@cache.append(4)"):
+            helper = self.make_file("helper.py", "from .view import cache\n" + statement + "\ndef read(): return 1\n")
+            with self.assertRaises(ValueError):
+                self.refresh(helper, self.path)
+            self.assertNotIn("plugins.example.helper", sys.modules)
+            self.assertNotIn("helper", vars(package))
+            self.assertEqual(self.view.cache, [])
+
     def test_plain_import_bindings_update_without_executing_imports(self):
         self.assertFalse(hasattr(self.view, "sys"))
         self.assertFalse(hasattr(self.view, "os_alias"))
