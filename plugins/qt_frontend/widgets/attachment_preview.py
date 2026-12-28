@@ -9,7 +9,6 @@ from PyQt5.QtWidgets import QLabel
 
 from ..utils.app_icon import AppIcon
 from ..utils.motion import Animations, retarget
-from .attachment_media import is_video, video_frames
 from .simple_hover_tooltip import load_preview_image
 
 _pool: QThreadPool | None = None
@@ -32,6 +31,7 @@ class _PreviewRead(QObject):
         _pool.start(self._run)
 
     def _run(self):
+        from .attachment_media import is_video, video_frames
         if not self.cancelled:
             if is_video(self.path):
                 image = QImage.fromData(next(video_frames(self.path, poster_only=True), b""))
@@ -111,6 +111,7 @@ class AttachmentPreview(QLabel):
         super().hideEvent(a0)
 
     def paintEvent(self, a0):
+        from .attachment_media import is_video
         painter = QPainter(self)
         pixmap = self.pixmap()
         video = is_video(self._path)

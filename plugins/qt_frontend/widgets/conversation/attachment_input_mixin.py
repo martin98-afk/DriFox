@@ -16,7 +16,6 @@ import orjson as json
 from loguru import logger
 from PyQt5.QtCore import QTimer, Qt
 
-from ..attachment_media import is_media
 from ..bottom_input_area import (
     AttachmentChip,
     AttachmentOverflowChip,
@@ -156,6 +155,7 @@ class AttachmentInputMixin:
 
     def _refresh_attachment_presentation(self):
         """在线升级时，保留原输入控件与正文，只迁移旧附件的表现形式。"""
+        from ..attachment_media import is_media
         edit = self.input_area
         for path in self._attachments:
             if is_media(path):
@@ -164,10 +164,14 @@ class AttachmentInputMixin:
         self._rebuild_attachment_chips()
         self._restore_missing_file_mentions()
 
-    def _restore_missing_file_mentions(self, paths=None):
+    def _restore_missing_file_mentions(self):
+        """当前草稿和输入历史沿用原回调签名。"""
+        self._restore_inline_files(self._attachments)
+
+    def _restore_inline_files(self, paths):
+        from ..attachment_media import is_media
         edit = self.input_area
         present = set(edit.inline_file_paths())
-        paths = self._attachments if paths is None else paths
         missing = [p for p in paths if not is_media(p) and p not in present]
         if missing:
             from PyQt5.QtGui import QTextCursor
@@ -177,6 +181,7 @@ class AttachmentInputMixin:
 
     def _on_media_restored(self, old, paths):
         """按媒体顺序回放撤销，普通胶囊由文档自己的撤销链路同步。"""
+        from ..attachment_media import is_media
         if old == paths:
             return
         self._attachments[:] = [p for p in self._attachments if not is_media(p)] + paths
@@ -310,6 +315,7 @@ class AttachmentInputMixin:
         return paths, overflow_chip
 
     def _next_attachment_page(self):
+        from ..attachment_media import is_media
         size = self._MAX_VISIBLE_CHIPS
         pages = max(1, (sum(map(is_media, self._attachments)) + size - 1) // size)
         self._attachment_page = (self._attachment_page + 1) % pages
@@ -317,6 +323,7 @@ class AttachmentInputMixin:
 
     def _rebuild_attachment_chips(self):
         """每页最多显示 12 项。分页只改变展示，发送顺序仍由 _attachments 决定。"""
+        from ..attachment_media import is_media
         media = [p for p in self._attachments if is_media(p)]
         edit = self.__dict__.get("input_area")
         if edit is not None:
@@ -366,6 +373,7 @@ class AttachmentInputMixin:
 
     def _remove_attachment(self, path: str):
         """移除指定附件（点 chip 的 × 触发）"""
+        from ..attachment_media import is_media
         if path not in self._attachments:
             return
         if is_media(path):
@@ -386,6 +394,7 @@ class AttachmentInputMixin:
         与 :meth:`_remove_attachment` 互为反向，共同构成双向同步：
         删附件 → 删正文引用；删正文引用 → 删附件。
         """
+        from ..attachment_media import is_media
         if not self._attachments:
             return
         # 同名文件和同标题上下文要保留仍在文档中的那一份。
@@ -416,6 +425,7 @@ class AttachmentInputMixin:
 
     def _queued_attachments(self, entry, config):
         """排队期间可能切模型；只在视觉能力变化时用原始快照重新分流。"""
+        from ..attachment_media import is_media
         from ...dependencies import model_metadata
 
         text = str(entry.get("text") or "")
@@ -430,6 +440,7 @@ class AttachmentInputMixin:
 
     def _prepare_attachments(self, text, paths, supports_vision):
         """正文只展开需要按路径读取的文件，媒体原路径仅保留在本地元数据。"""
+        from ..attachment_media import is_media
         media = [p for p in paths if is_media(p)] if supports_vision else []
         if not media:
             return self._build_user_text_with_attachments(text, paths), []

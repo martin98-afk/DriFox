@@ -66,7 +66,6 @@ from ..utils.app_icon import AppIcon
 from ..utils.motion import HoverMotion, retarget
 from ..utils.scroll_tuning import install_fast_wheel
 
-from .attachment_media import is_media, is_video
 from .composer_surface import update_outline
 from .stop_button import SendStopButton
 
@@ -1200,6 +1199,7 @@ class SendableTextEdit(TextEdit):
 
     def insert_attachments(self, paths, *, notify=True):
         """同一批媒体与普通文件共用一次撤销；纯媒体不覆盖选区。"""
+        from .attachment_media import is_media
         paths = list(dict.fromkeys(paths))
         files = [p for p in paths if not is_media(p)]
         media = list(dict.fromkeys([*self._media_paths, *(p for p in paths if is_media(p))]))
@@ -1228,6 +1228,7 @@ class SendableTextEdit(TextEdit):
         与拖放/粘贴走同一个通道（见 insertFromMimeData），因此 @ 选中的文件
         在正文里的呈现也是圆角胶囊，而非字面 ``[[basename]]``。
         """
+        from .attachment_media import is_media
         cursor = self.textCursor()
         cursor_pos = cursor.position()
         trigger_pos = self._at_trigger_pos
@@ -1271,6 +1272,7 @@ class SendableTextEdit(TextEdit):
 
         at_pos / cursor_pos 均为文档域位置（胶囊占 1 字符）。
         """
+        from .attachment_media import is_media
         if self._collapsing_mention or at_pos < 0:
             return False
         root_dir = self._mention_root_dir()
@@ -2198,6 +2200,7 @@ class SendableTextEdit(TextEdit):
 
     def replace_image_reference(self, old: str, new: str, attachments: list[str]):
         """标注只替换对应预览；正文、同名的其它媒体和光标都不变。"""
+        from .attachment_media import is_media
         media = [p for p in attachments if is_media(p)]
         if old in media:
             for path in media:
@@ -2270,6 +2273,7 @@ class SendableTextEdit(TextEdit):
         且转换后 toPlainText() 重新展开为同样的 [[basename]] / @名字，
         快照不变。
         """
+        from .attachment_media import is_media
         raw = super().toPlainText()
         name_colors = self._collect_assistant_name_colors() if "@" in raw else {}
         if not attachments and not name_colors:
@@ -3760,6 +3764,7 @@ class AttachmentChip(QFrame):
         self.refresh_theme()
 
     def _open_media(self):
+        from .attachment_media import is_video
         if is_video(self.filepath):
             from PyQt5.QtCore import QUrl
             from PyQt5.QtGui import QDesktopServices
@@ -3838,6 +3843,7 @@ class AttachmentChip(QFrame):
         return ""
 
     def _setup_ui(self):
+        from .attachment_media import is_media
         from html import escape
 
         from ..utils.input_context import context_file, read_context
@@ -3980,6 +3986,26 @@ class AttachmentChip(QFrame):
             }}
             """
         )
+
+    def refresh_live(self, *, undo):
+        """已挂载的媒体不会重跑构造器；提交成功后再撤销旧版悬停提示。"""
+        self.refresh_theme()
+        if self._media:
+            undo.after_commit(self._clear_media_tooltips)
+
+    def _clear_media_tooltips(self):
+        from PyQt5 import sip
+        from .simple_hover_tooltip import get_hover_filter
+
+        if sip.isdeleted(self):
+            return
+        for widget in (self, self._close_btn):
+            widget.setToolTip("")
+            hover = get_hover_filter(widget)
+            if hover is not None:
+                widget.removeEventFilter(hover)
+                hover._cleanup()
+                hover.deleteLater()
 
     def refresh_theme(self):
         """主题切换后刷新配色（由 main_widget 统一调用）"""

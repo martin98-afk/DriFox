@@ -21916,7 +21916,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self.input_area.setPlainText(text)
         self.input_area.convert_placeholders_to_mentions(valid_paths)
         if valid_paths:
-            self._restore_missing_file_mentions(valid_paths)
+            self._restore_inline_files(valid_paths)
         self.input_area._on_text_changed()
         cursor = self.input_area.textCursor()
         cursor.movePosition(QTextCursor.End)

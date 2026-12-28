@@ -143,6 +143,92 @@ def test_preview_does_not_block_reflow_or_load_twice(qtbot, tmp_path, monkeypatc
     assert preview.grab().toImage().pixelColor(bounds.width() // 2, bounds.height() // 2).red() > 200
 
 
+def test_existing_media_tooltips_retire_only_on_live_commit(qtbot, qapp, tmp_path):
+    from drifox_zero.loaders.live_source import ReloadTransaction
+    from PyQt5.QtCore import QEvent
+    from plugins.qt_frontend.widgets.simple_hover_tooltip import install_hover_tooltip
+
+    chip = AttachmentChip(str(tmp_path / "原图.png"))
+    qtbot.addWidget(chip)
+    chip.show()
+    targets = (chip, chip._close_btn)
+    for target in targets:
+        install_hover_tooltip(target, "旧版提示")
+        target.setToolTip("旧版提示")
+    hover = get_hover_filter(chip)
+    hover.set_image_loader(chip._preview.pixmap)
+    hover._ensure_timer().start()
+    with ReloadTransaction() as undo:
+        chip.refresh_live(undo=undo)
+    assert all(t.toolTip() == "旧版提示" for t in targets)
+    assert get_hover_filter(chip) is hover
+    with ReloadTransaction() as undo:
+        chip.refresh_live(undo=undo)
+        undo.commit()
+    assert not hover._timer.isActive() and hover._image_loader is None
+    qapp.sendEvent(chip, QEvent(QEvent.Enter))
+    assert chip._close_btn.isVisible()
+    assert all(not t.toolTip() and get_hover_filter(t) is None for t in targets)
+    with qtbot.waitSignal(chip.removed) as event:
+        qtbot.mouseClick(chip._close_btn, Qt.LeftButton)
+    assert event.args == [chip.filepath]
+    qapp.sendEvent(chip, QEvent(QEvent.Leave))
+    assert chip._close_btn.isHidden()
+
+
+def test_media_only_send_and_history_no_object_characters(qtbot):
+    edit = SendableTextEdit()
+    qtbot.addWidget(edit)
+    edit.insert_attachments(["图.PNG", "片段.mp4"])
+    assert edit.document().isEmpty() and not edit.toPlainText()
+    with qtbot.waitSignal(edit.sendMessageRequested):
+        edit._on_enter_send()
+    with qtbot.waitSignal(edit.sendMessageRequested):
+        edit._on_send_click()
+    edit.setPlainText("看看 [[图.PNG]] 和 [[表格.txt]]")
+    edit.convert_placeholders_to_mentions(["图.PNG", "表格.txt"])
+    assert edit.inline_file_paths() == ["表格.txt"]
+    assert "图.PNG" not in edit.toPlainText()
+
+
+def test_vision_paths_follow_model_switch_and_preserve_file_content(tmp_path, monkeypatch):
+    from plugins.qt_frontend.dependencies import model_metadata
+    from plugins.qt_frontend.utils.input_context import create_context
+
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
+    host = AttachmentInputMixin()
+    file = str(tmp_path / "表格.txt")
+    media = [str(tmp_path / "图.PNG"), str(tmp_path / "样片.mp4")]
+    paths = [file, *media, create_context("引用", "原始内容 [[不替换]]")]
+    raw = "参考 [[表格.txt]] [[图.PNG]] [[样片.mp4]] [[引用.md]]"
+    vision, blocks = host._prepare_attachments(raw, paths, True)
+    plain, empty = host._prepare_attachments(raw, paths, False)
+    assert blocks == media and not empty
+    assert all(p not in vision and p in plain for p in media)
+    assert all(file in t and "原始内容 [[不替换]]" in t for t in (plain, vision))
+    entry = {"input_meta": {"_raw_input_text": raw, "_input_attachments": paths}}
+    monkeypatch.setattr(model_metadata, "resolve_model_capabilities", lambda config: config)
+    assert host._queued_attachments(dict(entry, text=plain), {"supports_vision": True}) == (vision, media)
+    assert host._queued_attachments(dict(entry, text=vision, image_paths=media), {"supports_vision": False}) == (plain, [])
+
+
+def test_local_video_uses_sample_frames_without_paths(qapp, tmp_path, monkeypatch):
+    import shutil
+    from pathlib import Path
+    from plugins.qt_frontend.widgets.attachment_media import video_frames
+
+    if not shutil.which("ffmpeg"):
+        pytest.skip("未安装 FFmpeg")
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
+    clip = str(Path(__file__).resolve().parents[1] / "fixtures/webview-h264.mp4")
+    assert not QImage.fromData(next(video_frames(clip, poster_only=True))).isNull()
+    host = AttachmentInputMixin()
+    content = host._encode_image_attachments_to_multimodal("看看", [clip], "vision")
+    assert content[0] == {"type": "text", "text": "看看"}
+    assert any(block["type"] in ("image_url", "image_ref") for block in content)
+    assert all(clip not in block.get("text", "") for block in content)
+
+
 def test_preview_missing_saved_and_hidden_mid_read(qtbot, tmp_path, monkeypatch):
     path = str(tmp_path / "待保存.png")
     chip = AttachmentChip(path)
