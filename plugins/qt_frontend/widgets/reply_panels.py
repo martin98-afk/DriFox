@@ -115,12 +115,6 @@ class _Tab(QPushButton):
         painter.setBrush(accent)
         rect = QRectF(self.rect()).adjusted(0.5, 3.5, -0.5, -3.5)
         painter.drawRoundedRect(rect, 7, 7)
-        if self._selection:
-            accent.setAlpha(round(220 * self._selection))
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(accent)
-            half = min(9, rect.width() / 4) * self._selection
-            painter.drawRoundedRect(QRectF(rect.center().x() - half, rect.bottom() - 2, 2 * half, 2), 1, 1)
 
     def restyle(self):
         # 字重固定，选中时不重新测量标题或重建图标。

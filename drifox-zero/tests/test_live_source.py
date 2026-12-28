@@ -560,6 +560,71 @@ def __drifox_health__(): return False
         self.assertTrue(self.refresh())
         self.assertEqual(self.reloads, ["entry"])
 
+    def test_plain_import_bindings_update_without_executing_imports(self):
+        self.assertFalse(hasattr(self.view, "sys"))
+        self.assertFalse(hasattr(self.view, "os_alias"))
+        self.make_file("view.py", "import sys\nimport os as os_alias\n" + SOURCE)
+        self.assertTrue(self.refresh(self.path))
+        self.assertIs(self.view.sys, sys)
+        self.assertIs(self.view.os_alias, os)
+        self.make_file("view.py", "import definitely_not_loaded_xyz\n" + SOURCE)
+        with self.assertRaises(ValueError):
+            self.refresh(self.path)
+        receipt = live_source.reload_status("example")
+        self.assertEqual(
+            (receipt["state"], receipt["reason"], receipt["file"], receipt["line"]),
+            ("retained", "import_unavailable", "view.py", 1),
+        )
+        self.assertEqual(receipt["symbol"], "definitely_not_loaded_xyz")
+        self.assertNotIn("未就绪", str(receipt))
+        self.make_file("view.py", SOURCE)
+        self.assertTrue(self.refresh(self.path))
+        self.assertFalse(hasattr(self.view, "sys"))
+        self.assertFalse(hasattr(self.view, "os_alias"))
+
+    def test_removing_module_import_ignores_locally_shadowed_uses(self):
+        uses_module = "import os\n" + SOURCE.replace(
+            "def label(self):", "def where(self):\n        return os.sep\n\n    def label(self):"
+        )
+        self.make_file("view.py", uses_module)
+        self.assertTrue(self.refresh(self.path))
+        self.assertIs(self.view.os, os)
+        local_import = SOURCE.replace(
+            "def label(self):", "def where(self):\n        import os\n        return os.sep\n\n    def label(self):"
+        )
+        self.make_file("view.py", local_import)
+        self.assertTrue(self.refresh(self.path))
+        self.assertFalse(hasattr(self.view, "os"))
+        self.assertEqual(self.view.View().where(), os.sep)
+        self.make_file("view.py", uses_module)
+        self.assertTrue(self.refresh(self.path))
+        unshadowed = SOURCE.replace(
+            "def label(self):", "def where(self):\n        return os.sep\n\n    def label(self):"
+        )
+        self.make_file("view.py", unshadowed)
+        with self.assertRaises(ValueError):
+            self.refresh(self.path)
+        self.assertEqual(live_source.reload_status("example")["reason_detail"], "import_in_use")
+
+    def test_structure_rejection_receipt_reports_reason_detail_and_line(self):
+        changed = SOURCE + "\nif True:\n    pass\n"
+        expected = changed.splitlines().index("if True:") + 1
+        self.make_file("view.py", changed)
+        with self.assertRaises(ValueError):
+            self.refresh(self.path)
+        receipt = live_source.reload_status("example")
+        self.assertEqual((receipt["state"], receipt["reason"]), ("retained", "incompatible_structure"))
+        self.assertEqual((receipt["reason_detail"], receipt["file"], receipt["line"]),
+                         ("initialization_changed", "view.py", expected))
+        self.assertNotIn("pass", str(receipt))
+        self.make_file("view.py", "from os import *\n" + SOURCE)
+        with self.assertRaises(ValueError):
+            self.refresh(self.path)
+        receipt = live_source.reload_status("example")
+        self.assertEqual((receipt["reason_detail"], receipt["line"]), ("import_changed", 1))
+        self.make_file("view.py", SOURCE)
+        self.assertTrue(self.refresh(self.path))
+
     def test_immutable_declarations_and_rejection_location(self):
         import re
 
@@ -1089,7 +1154,7 @@ def create():
     def test_incompatible_updates_never_reset_state_or_execute_module(self):
         view = self.view.View()
         for source in (
-            "import time\n" + SOURCE,
+            "import drifox_missing_module_for_test\n" + SOURCE,
             "cache.clear()\n" + SOURCE,
             SOURCE.replace("class View:", "class View(list):"),
             SOURCE.replace("cache = []", "cache = [1]"),

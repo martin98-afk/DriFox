@@ -1443,10 +1443,10 @@ class TabItem(_SidebarRow):
                 self._hover_card = None
 
     def _hover_payload(self) -> dict:
-        """信息卡数据：标题 / 状态 / 项目 / 分支 / 工作树
+        """信息卡数据：标题 / 摘要 / 触发时间 / 状态 / 项目 / 分支 / 工作树
 
-        标题与状态取行内既有字段（与 icon tooltip 同源）；项目/分支/工作树
-        从宿主窗口实例现取——用户中途切项目/切工作树后 hover 立即反映最新值。
+        标题与状态取行内既有字段（与 icon tooltip 同源）；摘要与时间来自
+        会话轻量记录，项目/分支/工作树与展开历史列表共用同一口径。
         """
         title = self._unified_title or self._title
         if self._stream_error:
@@ -1462,6 +1462,11 @@ class TabItem(_SidebarRow):
         workdir = ""
         worktree = ""
         branch = ""
+        branch_label = ""
+        desc = ""
+        time_text = ""
+        sid = ""
+        record: dict = {}
         panel = self._panel
         if panel is not None:
             try:
@@ -1492,13 +1497,41 @@ class TabItem(_SidebarRow):
                     win = windows[idx]
                 elif len(windows) == 1:
                     win = windows[0]  # 单窗口多会话：共享唯一视图
+            if not sid and idx >= 0:
+                try:
+                    sid = panel._opened_session_id(idx)
+                except Exception:
+                    sid = ""
+            if sid:
+                try:
+                    from ..dependencies import shared_history
+
+                    history = shared_history()
+                    if history is not None:
+                        record = history.peek_session_record(sid) or {}
+                except Exception:
+                    record = {}
+            if record:
+                if not project:
+                    project = str(record.get("project") or "").strip()
+                workdir = str(record.get("worktree_path") or "").strip()
+                desc = str(record.get("preview") or "").strip()
+                trigger = str(record.get("last_user_ts") or record.get("last_time") or "")
+                if trigger:
+                    try:
+                        from ..dependencies import session_preview
+
+                        time_text = str(session_preview.format_relative_time(trigger) or "")
+                    except Exception:
+                        time_text = ""
             if win is not None:
                 if not project:
                     project = (getattr(win, "_current_project", "") or "").strip()
-                try:
-                    workdir = (getattr(win, "_current_workdir", {}) or {}).get(project, "") or ""
-                except Exception:
-                    workdir = ""
+                if not workdir:
+                    try:
+                        workdir = (getattr(win, "_current_workdir", {}) or {}).get(project, "") or ""
+                    except Exception:
+                        workdir = ""
                 if not workdir and project:
                     try:
                         workdir = win.backend.memory_manager.get_working_directory(project) or ""
@@ -1509,23 +1542,23 @@ class TabItem(_SidebarRow):
                         workdir = win._get_current_workdir() or ""
                     except Exception:
                         workdir = ""
-                if workdir:
-                    try:
-                        from ..dependencies import git_worktree
+            if workdir:
+                try:
+                    from .tab_hover_card import TabHoverCard
 
-                        if git_worktree.GitWorktreeDetector.detect_git(workdir):
-                            branch = git_worktree.GitWorktreeDetector.get_current_branch(workdir) or ""
-                            if git_worktree.GitWorktreeDetector.is_worktree(workdir):
-                                worktree = os.path.basename(str(workdir).rstrip("/\\")) or ""
-                    except Exception:
-                        branch = ""
+                    branch, worktree, branch_label = TabHoverCard.git_labels(workdir, project)
+                except Exception:
+                    branch = ""
 
         return {
             "title": title,
             "state": state,
             "project": project,
             "branch": branch,
+            "branch_label": branch_label,
             "worktree": worktree,
+            "desc": desc,
+            "time": time_text,
             "role": self._role_text if self._team_mode else "",
             "initials": self._project_initials,
             "color": self._project_color,

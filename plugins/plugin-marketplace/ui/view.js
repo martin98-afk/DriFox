@@ -69,6 +69,7 @@ function formatExact(n) {
 
 function busyLabel(p) {
     if (!p) return '处理中…';
+    if (p.queued) return '排队中…';
     let text = p.progress_text || p.busy_text || '处理中…';
     if (p.progress != null && text.indexOf('%') < 0) {
         text += ' ' + Math.round(clamp01(p.progress) * 100) + '%';
@@ -103,7 +104,10 @@ function progressBlock(p) {
         const cur = np || p;
         text.textContent = busyLabel(cur);
         cancelBtn.hidden = !cur.cancellable;
-        if (cur.progress != null) {
+        if (cur.queued) {
+            bar.className = '';
+            bar.style.transform = 'scaleX(0)';
+        } else if (cur.progress != null) {
             bar.className = '';
             bar.style.transform = 'scaleX(' + clamp01(cur.progress) + ')';
         } else {
@@ -1168,7 +1172,9 @@ function cardNode(p) {
 
         const progWrap = el('div', 'mk-prog');
         const progBar = el('i');
-        if (p.progress != null) progBar.style.transform = 'scaleX(' + clamp01(p.progress) + ')';
+        if (p.queued) {
+            progBar.style.transform = 'scaleX(0)';
+        } else if (p.progress != null) progBar.style.transform = 'scaleX(' + clamp01(p.progress) + ')';
         else progBar.className = 'indet';
         progWrap.appendChild(progBar);
         card.appendChild(progWrap);
@@ -1177,11 +1183,15 @@ function cardNode(p) {
             if (busyNode) busyNode.textContent = busyLabel(np);
             if (cancelBtn) cancelBtn.style.display = np && np.cancellable ? '' : 'none';
             if (progBar) {
-                if (np && np.progress != null) {
+                if (np && np.queued) {
+                    progBar.className = '';
+                    progBar.style.transform = 'scaleX(0)';
+                } else if (np && np.progress != null) {
                     progBar.className = '';
                     progBar.style.transform = 'scaleX(' + clamp01(np.progress) + ')';
                 } else {
                     progBar.className = 'indet';
+                    progBar.style.transform = '';
                 }
             }
         };
@@ -1722,6 +1732,7 @@ function applyProgress(pl) {
         if (pl.busy_text) p.busy_text = pl.busy_text;
         if (pl.progress_text) p.progress_text = pl.progress_text;
         p.cancellable = !!pl.cancellable;
+        p.queued = !!pl.queued;
     }
     const card = cardMap.get(pl.name);
     if (card && card._syncProgress) card._syncProgress(p || pl);

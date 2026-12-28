@@ -1,6 +1,8 @@
 """真实助手、工具和磁盘间的跨轮记忆契约，全程使用临时数据目录。"""
 
 from concurrent.futures import ThreadPoolExecutor
+from importlib import import_module
+from pathlib import Path
 
 import pytest
 
@@ -17,7 +19,9 @@ def memory(tmp_path, monkeypatch):
     mgr = AssistantManager.get_instance(root_dir=str(tmp_path / "hub"))
     for module in (memory_tools, inject_assistant):
         monkeypatch.setattr(module, "_get_manager", lambda: mgr)
-    ctx = {"session_id": "s1", "workdir": str(tmp_path / "project")}
+    workdir = tmp_path / "project"
+    workdir.mkdir()
+    ctx = {"session_id": "s1", "workdir": str(workdir)}
     return mgr, mgr.active_id(), ctx
 
 
@@ -81,6 +85,80 @@ def test_freeform_dry_run_and_replacement(memory):
     assert "## 约定" in mgr.read_global_memory(aid)
     assert not write(ctx, scope="daily", content="勿写", dry_run=True).success
     assert not mgr.read_daily(aid, ctx["workdir"])
+
+
+def test_dry_run_id_confirms_only_the_previewed_replacement(memory):
+    mgr, aid, ctx = memory
+    mgr.append_memory_entry(aid, "工具与环境", "原始条目")
+    write = memory_tools._write_impl
+    preview = write(ctx, scope="global", dry_run=True, content="## 工具与环境\n- 新条目")
+    assert preview.success, preview.error
+    draft_id = preview.data["id"]
+    assert draft_id in preview.content and "删除 1 条" in preview.content
+    assert "原始条目" in mgr.read_global_memory(aid)
+    assert not mgr.memory_snapshots(aid, "global")
+    assert not write(dict(ctx, session_id="s2"), id=draft_id).success
+    assert not write(ctx, id=draft_id, content="偷换正文").success
+    result = write(ctx, id=draft_id)
+    assert result.success, result.error
+    assert "新条目" in mgr.read_global_memory(aid)
+    assert "原始条目" not in mgr.read_global_memory(aid)
+    assert not write(ctx, id=draft_id).success
+
+
+def test_dry_run_id_rejects_stale_base_and_expiry(memory, monkeypatch):
+    mgr, aid, ctx = memory
+    write = memory_tools._write_impl
+    args = dict(scope="global", dry_run=True, content="## 工具与环境\n- 预览条目")
+    mgr.append_memory_entry(aid, "工具与环境", "原始条目")
+    old_base = base(ctx, "global")
+    draft_id = write(ctx, **args, base=old_base).data["id"]
+    mgr.append_memory_entry(aid, "工具与环境", "并发写入")
+    assert not write(ctx, **args, base=old_base).success
+    stale = write(ctx, id=draft_id)
+    assert not stale.success and "版本冲突" in stale.error
+    expired_id = write(ctx, **args).data["id"]
+    now = memory_tools.time.monotonic()
+    monkeypatch.setattr(memory_tools.time, "monotonic", lambda: now + 601)
+    expired = write(ctx, id=expired_id)
+    assert not expired.success and "过期" in expired.error
+    assert not (Path(ctx["workdir"]) / ".drifox-memory-drafts" / f"{expired_id}.md").exists()
+    assert "并发写入" in mgr.read_global_memory(aid)
+    assert "预览条目" not in mgr.read_global_memory(aid)
+
+
+def test_invalid_draft_can_be_edited_and_revalidated_without_resending(memory):
+    mgr, aid, ctx = memory
+    write = memory_tools._write_impl
+    failed = write(ctx, scope="global", dry_run=True, content="## 错误分区\n- 保留正文")
+    assert not failed.success and "第 1 行" in failed.error and "错误分区" in failed.error
+    draft_id = failed.data["id"]
+    path = Path(failed.data["path"])
+    assert path.is_relative_to(Path(ctx["workdir"])) and path.is_file()
+    assert not write(ctx, id=draft_id).success
+    assert write(ctx, id=draft_id, dry_run=True).data == failed.data
+    edit = import_module("plugins.system-core.tools.file_tools")._edit_impl
+    result = edit(ctx, path=str(path), oldString="## 错误分区", newString="## 工具与环境")
+    assert result.success, result.error
+    preview = write(ctx, id=draft_id, dry_run=True)
+    assert preview.success and preview.data == failed.data
+    path.write_text("## 工具与环境\n- 再改一行", encoding="utf-8")
+    assert not write(ctx, id=draft_id).success
+    assert "再改一行" not in mgr.read_global_memory(aid)
+    assert not write(ctx, id=draft_id).success
+    assert write(ctx, id=draft_id, dry_run=True).success
+    assert write(ctx, id=draft_id).success
+    assert "再改一行" in mgr.read_global_memory(aid)
+    assert not path.exists()
+
+
+def test_draft_does_not_save_initial_credentials(memory):
+    _, _, ctx = memory
+    result = memory_tools._write_impl(
+        ctx, scope="global", dry_run=True, content="## 工具与环境\n- password=exampleSecret12345"
+    )
+    assert not result.success and not result.data
+    assert not list(Path(ctx["workdir"]).rglob("*.md"))
 
 
 def test_global_budget_and_invalid_writes_are_atomic(memory):

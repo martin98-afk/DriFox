@@ -67,6 +67,7 @@ def test_isolated_preflight_does_not_run_module_and_rechecks_at_commit(tmp_path,
                     commit()
             receipt = live_source.reload_status("sample")
             assert receipt["reason"] == "incompatible_structure" and receipt["file"] == "panel.py"
+            assert receipt["reason_detail"] == "definition_changed"
             assert receipt["prepared"] == 1 and instance.title == "改版"
             write_text_keep_eol(file, source + "\nif (")
             worker.submit(prepare).result()

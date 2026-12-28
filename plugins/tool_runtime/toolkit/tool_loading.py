@@ -13,6 +13,7 @@ _DIRECT = _DISCOVERY | {
     "write",
     "edit",
     "bash",
+    "show_artifacts",
     "programmatic",
     "question",
     "skill",

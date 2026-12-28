@@ -1883,7 +1883,7 @@ class AssistantManager:
 
     @_memory_transaction
     def replace_global_memory(
-        self, aid: str, content: str, confirm: bool = False, base: str = "", *, require_base: bool = False
+        self, aid: str, content: str, confirm: bool = False, base: str = "", *, require_base: bool = False, dry_run: bool = False
     ) -> Dict[str, Any]:
         """整篇替换：解析为条目 diff，默认拒绝大量删除。"""
         self._ensure_migrated(aid)
@@ -1903,6 +1903,8 @@ class AssistantManager:
         projected = view_mod.parsed_cost(plan["kept"] + plan["updated"] + plan["added"])
         if error := self._check_global_change(aid, view_mod.state_cost(state), projected):
             return error
+        if dry_run:
+            return {"ok": True, "added": len(plan["added"]), "updated": len(plan["updated"]), "deleted": len(plan["removed"])}
         total = len(mod.active_entries(state)) or 1
         deleted = len(plan["removed"])
         if not confirm and deleted / total > 0.3:
@@ -1936,6 +1938,9 @@ class AssistantManager:
             "added": len(plan["added"]),
             "deleted": len(plan["removed"]),
         }
+
+    def preview_global_memory_replace(self, aid: str, content: str, base: str) -> Dict[str, Any]:
+        return self.replace_global_memory(aid, content, base=base, require_base=True, dry_run=True)
 
     def read_global_section(self, aid: str, name: str) -> str:
         """取全局记忆里某个分区的块（UI 点卡片查看用）；无此分区返回空串。"""

@@ -11896,6 +11896,37 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         except (RuntimeError, AttributeError):
             return False
 
+    @staticmethod
+    def _reload_failure_detail(receipt: dict) -> str:
+        """把热重载回执的机读原因翻成可操作提示，不暴露源码或异常正文。"""
+        labels = {
+            "import_changed": "模块顶层导入改变",
+            "initialization_changed": "模块初始化语句改变",
+            "definition_changed": "删除或更换了原有定义",
+            "name_conflict": "新增名称与已有名称冲突",
+            "cross_plugin_import": "跨插件导入未通过已声明服务",
+            "import_in_use": "移除的导入仍被使用",
+            "import_unavailable": "导入的模块尚未就绪",
+            "definition_rejected": "定义无法在线替换",
+            "callback_signature_changed": "回调参数签名改变",
+            "dataclass_field_changed": "数据类字段改变",
+            "closure_changed": "回调捕获变量改变",
+            "unsupported_initializer": "模块初始化表达式不支持在线更新",
+            "migration_rejected": "实例迁移被拒绝",
+            "syntax_error": "源码语法错误",
+            "missing_service": "服务契约缺失",
+        }
+        parts = []
+        file = str(receipt.get("file") or "").strip()
+        if file:
+            line = receipt.get("line")
+            parts.append(f"{file}:{line}" if line else file)
+        reason = str(receipt.get("reason_detail") or "") or str(receipt.get("reason") or "")
+        label = labels.get(reason, "")
+        if label:
+            parts.append(label)
+        return " ".join(parts)
+
     def _show_reload_status(self, name):
         """同一插件只显示一次失败提示，恢复或卸载时自动清掉。"""
         from .dependencies import extensions_manager
@@ -11924,8 +11955,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             pending = receipt["pending"]
             files = pending[0] if len(pending) == 1 else f"{pending[0]} 等 {len(pending)} 份源码"
             text = f"{files} 仍使用旧版。修正后保存可重试。"
-        elif "retained" in states:
-            text = "正在使用旧版。修正代码后保存可重试。"
+        elif "retained" in states or receipt.get("state") == "retained" or receipt.get("error_type"):
+            detail = self._reload_failure_detail(receipt)
+            if detail:
+                text = f"{detail}，在线热重载已拒绝，正在使用旧版；修正后保存重试，或重启 DriFox。"
+            else:
+                text = "正在使用旧版。修正代码后保存可重试。"
         else:
             if existing is not None:
                 existing.close()
@@ -11935,7 +11970,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 return
             existing.close()
         bar = InfoBar.warning(
-            title, text, parent=parent, duration=6000, position=InfoBarPosition.TOP
+            title, text, parent=parent, duration=10000, position=InfoBarPosition.TOP
         )
         bar.setProperty("reloadPlugin", name)
 
