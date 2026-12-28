@@ -18,8 +18,17 @@ pytestmark = pytest.mark.skipif(servo_host_path() is None, reason="需要构建 
 
 
 @pytest.fixture
-def page(qtbot):
-    widget = WebView()
+def page(qtbot, request, monkeypatch):
+    # 宿主只在启动时读取环境变量，必须在创建页面之前开启用例所需的可选能力。
+    mode = getattr(request, "param", "")
+    if mode == "webgpu":
+        monkeypatch.setenv("DRIFOX_SERVO_PREFS", '{"dom_webgpu_enabled":true,"layout_threads":2}')
+    if mode == "debugger":
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            port = reservation.getsockname()[1]
+        monkeypatch.setenv("DRIFOX_SERVO_DEVTOOLS_PORT", str(port))
+    widget = WebView(isolated=bool(mode))
     qtbot.addWidget(widget)
     widget.resize(360, 180)
     widget.show()
@@ -119,6 +128,7 @@ def test_form_control_roundtrip(page, qtbot, tmp_path, kind):
     qtbot.waitUntil(lambda: evaluate(page, qtbot, script) == expected)
 
 
+@pytest.mark.parametrize("page", ["webgpu"], indirect=True, ids=["webgpu"])
 def test_graphics_crypto_and_frame_transport(page, qtbot):
     view = page._view
     qtbot.waitUntil(lambda: not view._image.isNull())
@@ -151,6 +161,7 @@ def test_graphics_crypto_and_frame_transport(page, qtbot):
     qtbot.waitUntil(lambda: evaluate(page, qtbot, "window.digest") == 32)
 
 
+@pytest.mark.parametrize("page", ["webgpu"], indirect=True, ids=["webgpu"])
 def test_webgpu_adapter_and_device(page, qtbot):
     evaluate(
         page,
@@ -259,11 +270,11 @@ def test_site_data_and_location_denial(page, qtbot, local_site):
     assert not view._location_sources
 
 
-def test_native_debugger_asks_before_connecting(page, qtbot, local_site, monkeypatch):
-    with socket.socket() as reservation:
-        reservation.bind(("127.0.0.1", 0))
-        port = reservation.getsockname()[1]
-    monkeypatch.setenv("DRIFOX_SERVO_DEVTOOLS_PORT", str(port))
+@pytest.mark.parametrize("page", ["debugger"], indirect=True, ids=["debugger"])
+def test_native_debugger_asks_before_connecting(page, qtbot, local_site):
+    import os
+
+    port = int(os.environ["DRIFOX_SERVO_DEVTOOLS_PORT"])
     with qtbot.waitSignal(page.loadFinished, timeout=8000):
         page.setUrl(local_site)
     with socket.create_connection(("127.0.0.1", port), timeout=3) as client:

@@ -638,7 +638,9 @@ def render_welcome_panel(ctx: Optional[dict] = None) -> str:
     picker, promote = _render_picker(mgr, assistants, sel)
     edit = _button("编辑助手", ACTION_OPEN, sel.id)
     chat = _button("用此助手对话 ›", ACTION_INSERT, sel.name or sel.id, cls="ah2-b ah2-go")
-    create = _button("＋ 新建助手", ACTION_NEW, "", cls="ah2-b ah2-link")
+    create = _button(
+        "＋ 新建助手", ACTION_NEW, "", cls="ah2-b ah2-link", tip="填入创建请求，发送后由助手引导你完成设置"
+    )
     manage = _button("助手中心 ›", ACTION_OPEN, sel.id, cls="ah2-b ah2-link")
     return (
         f'<div class="ah2" style="--ah-fs:{fs}px;--ah-fss:{fss}px;--ah-fsn:{fsn}px;'

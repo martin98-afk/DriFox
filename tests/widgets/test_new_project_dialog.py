@@ -38,6 +38,23 @@ class TestNewProjectDialog:
         finally:
             dlg.close()
 
+    def test_default_folder_requires_one_name_even_on_return(self):
+        dlg = _dialog()
+        created = []
+        dlg.created.connect(lambda name, paths: created.append((name, paths)))
+        try:
+            for name in (".", "..", "组/手册", r"组\手册"):
+                dlg._name_edit.setText(name)
+                assert not dlg._create_btn.isEnabled()
+                dlg._name_edit.returnPressed.emit()
+                assert not created and "添加文件夹" in dlg._error_label.text()
+            dlg.add_workspaces(["/tmp/docs"])
+            assert dlg._create_btn.isEnabled()
+            dlg._remove_workspace(0)
+            assert not dlg._create_btn.isEnabled()
+        finally:
+            dlg.close()
+
     def test_duplicate_name_blocks_create(self):
         dlg = _dialog(existing=["DriFox"])
         try:

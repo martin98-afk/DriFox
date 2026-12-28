@@ -201,6 +201,21 @@ def test_overflow_batch_prepares_only_its_own_files(service, monkeypatch):
     assert pool[_CID]() == 8
 
 
+def test_large_service_components_share_bounded_cache(service, monkeypatch):
+    pm, _, _, child, _ = service
+    root = child.parent
+    paths = [root / f"part{i}.py" for i in range(32)]
+    for path in paths:
+        write(path, _PADDING)
+    write(child, _PADDING * 10)
+    paths.append(child)
+    source_preflight.prepare_services(pm.get_plugin(_NAME), [(2, str(p)) for p in paths])
+    assert set(paths) <= _service_code._cache.keys()
+    monkeypatch.setattr(_service_code, "analyze", lambda *args: pytest.fail("不应在主线程编译"))
+    for path in paths:
+        assert _service_code.checked_code(path, path.read_text(), pm.get_plugin(_NAME)) is not None
+
+
 def test_normalized_unicode_module_name_still_checked(service):
     pm, _, _, child, _ = service
     plugin = pm.get_plugin(_NAME)

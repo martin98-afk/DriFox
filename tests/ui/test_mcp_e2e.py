@@ -22,6 +22,8 @@ import pytest
 pytestmark = [pytest.mark.ui]
 
 _BASE = ""
+# 测试服务只监听本机随机端口，避免系统代理转发本地测试请求和截图。
+_LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def _rpc(method: str, params: dict | None = None, msg_id: int = 1, timeout: float = 15.0) -> dict:
@@ -34,7 +36,7 @@ def _rpc(method: str, params: dict | None = None, msg_id: int = 1, timeout: floa
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _LOCAL.open(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -150,4 +152,5 @@ def test_mcp_e2e_full_chain(dev_instance, tmp_path):
     assert png.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
 
     # 8) shutdown（fixture 收尾再做一次也无妨，幂等）
-    urllib.request.urlopen(_BASE + "/shutdown", data=b"", timeout=10)
+    with _LOCAL.open(_BASE + "/shutdown", data=b"", timeout=10):
+        pass

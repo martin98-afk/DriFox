@@ -361,3 +361,25 @@ def test_codex_adapter_forces_responses_protocol():
     assert by_url is not None and by_url.id == "codex-oauth-family"
     # 其他配置不匹配
     assert mod.CodexOAuthFamilyAdapter().matches({"API_URL": "https://api.openai.com/v1"}) == 0
+
+
+def test_callback_page_distinguishes_denial_and_pending_exchange():
+    from importlib import import_module
+
+    import httpx
+
+    client = import_module("plugins.system-providers.providers._oauth_client")
+    for query, title in (
+        ("error=access_denied", "未授予访问权限"),
+        ("error=server_error", "登录未完成"),
+        ("code=test-code", "已收到授权码"),
+        ("", "登录未完成"),
+    ):
+        server = client.CallbackServer(redirect_host="127.0.0.1")
+        try:
+            response = httpx.get(f"{server.redirect_uri}?{query}", trust_env=False)
+            assert title in response.text and "登录已完成" not in response.text
+            assert "test-code" not in response.text
+            assert response.headers["cache-control"] == "no-store"
+        finally:
+            server.close()

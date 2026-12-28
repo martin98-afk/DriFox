@@ -1311,3 +1311,25 @@ def test_restored_old_config_does_not_erase_cloud(qtbot, monkeypatch, tmp_path):
         assert cfg.llm_model_overrides.value == models
     finally:
         svc.disable()
+
+
+def test_conflicts_keep_each_local_version_in_same_second(tmp_path, monkeypatch):
+    from plugins.integrations.sync import repository
+
+    monkeypatch.setattr(repository.time, "strftime", lambda *_: "20261228-110100-")
+    for value in ("warm", "neutral"):
+        repository._archive_conflicts(tmp_path / "device", [("General.Theme", value)])
+    copies = (tmp_path / "conflicts").glob("*-local.json")
+    assert sorted(json.loads(p.read_bytes())["General.Theme"] for p in copies) == ["neutral", "warm"]
+
+
+def test_conflict_backup_failure_stops_merge(tmp_path):
+    base = tmp_path / "base"
+    base.write_bytes(encode({"General": {"Theme": "light"}}))
+    (tmp_path / "conflicts").touch()
+    repo = Mock()
+    repo.read.return_value = (encode({"General": {"Theme": "dark"}}), "rev")
+    with pytest.raises(SyncError, match="无法保存冲突备份"):
+        transfer(repo, {"General": {"Theme": "warm"}}, base)
+    repo.write.assert_not_called()
+    assert json.loads(base.read_bytes())["General"]["Theme"] == "light"

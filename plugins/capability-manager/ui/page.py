@@ -134,7 +134,15 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
             self.refresh_style()
             self.refresh()
 
+    def _on_initial_frame(self) -> None:
+        super()._on_initial_frame()
+        # Servo 先发空文档帧。利用加载间隙读技能，避免首个总览请求集中扫完六个分类。
+        if self._loading and self.isVisible() and self._current_tab in ("overview", "skills"):
+            self._ensure_skills()
+
     def hideEvent(self, event):
+        self._reload.stop()
+        self._skills_cache = None
         if self.mcpListCard:
             self.mcpListCard._status_timer.stop()
         super().hideEvent(event)
@@ -147,7 +155,8 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
 
     def refresh(self):
         self._skills_cache = None
-        self.call_js("refreshCapabilities")
+        if self.isVisible():
+            self.call_js("refreshCapabilities")
 
     def set_schema(self, schema):
         # 旧桥在编辑或重连后回推单页；只刷新数据，不重载整个文档。

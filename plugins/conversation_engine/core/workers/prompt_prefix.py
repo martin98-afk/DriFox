@@ -60,6 +60,8 @@ def _anthropic_inputs(tools, system, messages):
 
 
 def snapshot(protocol: str, config: dict, body: dict) -> Prefix:
+    from .prompt_shape import History
+
     extra = body.get("extra_body") or {}
 
     def value(key):
@@ -95,7 +97,7 @@ def snapshot(protocol: str, config: dict, body: dict) -> Prefix:
         _fingerprint(route),
         _fingerprint((tools, value("tool_choice"))),
         _fingerprint((system, value("instructions"), items[:first])),
-        history,
+        History(history, sample),
         len(items) - first,
         time.monotonic(),
         thinking,
@@ -114,7 +116,7 @@ def compare_and_store(session_id: str, current: Prefix) -> dict:
         _recent.move_to_end(key)
         if len(_recent) > _MAX_SESSIONS:
             _recent.popitem(last=False)
-    details = {"breakpoints": current.breakpoints} if current.breakpoints is not None else {}
+    details: dict = {"breakpoints": current.breakpoints} if current.breakpoints is not None else {}
     if previous is None:
         return {"change": "first", **details}
 
@@ -128,6 +130,12 @@ def compare_and_store(session_id: str, current: Prefix) -> dict:
         changes.append("thinking")
     if shared < min(previous.length, _MAX_ITEMS) or current.length < previous.length:
         changes.append("history")
+        for key_name, sample in (("old_kind", previous), ("new_kind", current)):
+            kinds = getattr(sample.history, "kinds", ())
+            if shared < len(kinds):
+                details[key_name] = kinds[shared]
+            elif shared == sample.length:
+                details[key_name] = "end"
     elif previous.length > _MAX_ITEMS:
         changes.append("partial")
     return {

@@ -492,3 +492,12 @@ def test_timer_rejects_invalid_supplied_delay_even_with_valid_interval(monkeypat
             result = mod._timer_impl(_CTX, action="create", prompt="test", delay_seconds=value, **other)
             assert not result.success
     assert not fake.added
+
+
+def test_list_loop_shows_seconds_instead_of_zero_minutes(monkeypatch):
+    mod = _load_tool()
+    fake = _FakeScheduler()
+    fake.tasks = [{"id": "t1", "session_id": "s1", "prompt": "提醒", "type": "loop", "next_fire_seconds": 1.8}]
+    monkeypatch.setattr(mod, "_resolve_scheduler", lambda: fake)
+    result = mod._timer_impl(_CTX, action="list")
+    assert result.success and "还有 2 秒" in result.content

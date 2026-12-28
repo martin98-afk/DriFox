@@ -551,6 +551,7 @@ class MarketplaceController(QObject):
         self._review_operations: dict[str, str] = {}
         self._review_plans: dict[str, list[dict]] = {}
         self._pending_reviews: dict[str, set[str]] = {}
+        self._auto_installs: dict[str, str] = {}
         self._update_batch: _UpdateBatch | None = None
         self._local_reviews: dict[str, tuple[Path, dict]] = {}
         # 权限审查用的远端清单缓存（key = name@version）/ 拉取中 / 拉取失败
@@ -1015,6 +1016,17 @@ class MarketplaceController(QObject):
             matched.sort(key=lambda p: (p.get("name", "") or "").lower(), reverse=True)
         elif mode == "downloads":
             matched.sort(key=lambda p: p.get("downloads", 0) or 0, reverse=True)
+        elif query := self._query.strip().lower():
+            # 仅调整默认搜索顺序，同一优先级沿用市场顺序，保留简介和标签命中。
+            def relevance(plugin):
+                names = (plugin["name"].lower(), _display_name(plugin).lower())
+                if query in names:
+                    return 0
+                if any(name.startswith(query) for name in names):
+                    return 1
+                return 2 if any(query in name for name in names) else 3
+
+            matched.sort(key=relevance)
 
     def _rebuild_explore(self) -> None:
         """精选分组：随机 3 个分类，每组按下载量 Top N；无分类兜底「全部插件」"""
@@ -1470,6 +1482,7 @@ class MarketplaceController(QObject):
         self._local_reviews[name] = selected
         self._review_targets.pop(name, None)
         self._pending_reviews.pop(name, None)
+        self._auto_installs.pop(name, None)
         self._review_operations[name] = "local"
         self._review_plans[name] = []
         review = grants.summarize(manifest)
@@ -1477,13 +1490,27 @@ class MarketplaceController(QObject):
         return {"ok": True, "review_required": True, "review": self._build_review(name, review)}
 
     def install(self, name: str) -> dict:
+        if self._is_plugin_task_active(name):
+            return {"ok": False, "message": "该插件正在安装或更新中"}
         return self._request_review(name, "install")
 
     def _request_review(self, name, operation):
         meta = self._find_plugin(name)
         if meta is None:
             return {"ok": False, "message": "插件不存在"}
-        self._pending_reviews.pop(name, None)
+        if self._pending_reviews.get(name):
+            if (
+                self._auto_installs.get(name) == self._review_key(meta)
+                and self._review_targets.get(name) == self._review_key(meta)
+            ):
+                return {"ok": True, "auto_installing": True}
+            self._auto_installs.pop(name, None)
+            return {
+                "ok": True,
+                "review_required": True,
+                "review_pending": True,
+                "review": {**_pending_permission_review(), "operation": operation},
+            }
         # 市场条目自报的 type 不能证明它是宿主内置插件。
         self._permission_reviews.pop(name, None)
         self._local_reviews.pop(name, None)
@@ -1496,7 +1523,33 @@ class MarketplaceController(QObject):
             if missing:
                 return {"ok": False, "message": "找不到前置插件 " + "、".join(missing)}
             self._review_plans[name] = deepcopy(plan)
-        # 旧索引可能只给出前置插件名称。等所有可取得的清单齐备后再允许确认。
+        if operation == "install":
+            items = [meta, *self._review_plans[name]]
+            # 目标与全部待装前置均已明确零能力 → 不拉取、不弹窗，直接入队安装。
+            if all(self._can_skip_review(item) for item in items):
+                return self._auto_install_now(name)
+            # 目标自身已知要请求权限 → 直接弹确认窗（前置清单仍在其中继续加载）。
+            # 否则（目标零能力或清单尚未知）先静默核实后台清单：全部到齐且零能力就直接装，
+            # 届时才确认需要权限再发 install_review 弹窗，避免先弹「正在读取插件清单…」白走一趟。
+            target_needs_review = self._preview_manifest(meta) is not None and not self._can_skip_review(meta)
+            pending = set()
+            for item in items:
+                if self._preview_manifest(item) is None and self._start_review_manifest_fetch(item["name"], item):
+                    pending.add(self._review_key(item))
+            if pending:
+                self._pending_reviews[name] = pending
+                silent = not target_needs_review
+                if silent:
+                    self._auto_installs[name] = self._review_key(meta)
+                else:
+                    self._auto_installs.pop(name, None)
+                return {
+                    "ok": True,
+                    "review_required": not silent,
+                    "review_pending": True,
+                    "review": {**_pending_permission_review(), "operation": operation},
+                }
+        # 旧索引可能只给出前置插件名称，或后台拉不到 → 弹窗展示已知信息。
         pending = set()
         for item in [meta, *self._review_plans[name]]:
             if self._preview_manifest(item) is None and self._start_review_manifest_fetch(item["name"], item):
@@ -1509,7 +1562,35 @@ class MarketplaceController(QObject):
                 "review_pending": True,
                 "review": {**_pending_permission_review(), "operation": operation},
             }
+        self._auto_installs.pop(name, None)
         return {"ok": True, "review_required": True, "review": self._build_review(name, self._preview(meta))}
+
+    def _can_skip_review(self, meta: dict) -> bool:
+        """索引已知清单且明确无能力请求（或 api_version>=2 省略字段，运行时同样按空清单处理）。"""
+        manifest = self._preview_manifest(meta)
+        if not isinstance(manifest, dict):
+            return False
+        caps = manifest.get("capabilities")
+        if isinstance(caps, list):
+            return len(caps) == 0
+        version = manifest.get("api_version")
+        return isinstance(version, int) and version >= 2
+
+    def _auto_install_now(self, name: str) -> dict:
+        meta = self._find_plugin(name)
+        if meta is None:
+            return {"ok": False, "message": "插件不存在"}
+        target_key = self._review_key(meta)
+        if self._review_targets.get(name) != target_key:
+            return {"ok": False, "message": "权限审查已过期，请重新发起安装"}
+        # 用与弹窗确认完全相同的下载前/落位前上限校验入队，但不保留可确认的票据。
+        review = self._build_review(name, self._preview(meta))
+        self._permission_reviews.pop(name, None)
+        self._review_operations.pop(name, None)
+        plan = self._review_plans.pop(name, [])
+        self._review_targets.pop(name, None)
+        self._async_install(deepcopy(meta), review=review, plan=plan)
+        return {"ok": True}
 
     def _preview_manifest(self, meta):
         manifest = meta.get("manifest") if isinstance(meta.get("manifest"), dict) else meta
@@ -1591,11 +1672,26 @@ class MarketplaceController(QObject):
             if pending:
                 continue
             self._pending_reviews.pop(owner)
+            auto_key = self._auto_installs.pop(owner, None)
             meta = self._find_plugin(owner)
             if meta is None or self._review_key(meta) != self._review_targets.get(owner):
+                self._permission_reviews.pop(owner, None)
+                self._review_targets.pop(owner, None)
+                self._review_plans.pop(owner, None)
+                self._review_operations.pop(owner, None)
+                continue
+            if (
+                auto_key is not None
+                and auto_key == self._review_key(meta)
+                and all(self._can_skip_review(m) for m in [meta, *self._review_plans.get(owner, [])])
+            ):
+                self._auto_install_now(owner)
                 continue
             review = self._build_review(owner, self._preview(meta))
-            self.install_review.emit({"name": owner, "review": review})
+            payload = {"name": owner, "review": review}
+            if auto_key is not None:
+                payload["silent"] = True
+            self.install_review.emit(payload)
 
     def confirm_install(self, name: str, ticket: str | None = None) -> dict:
         """用户确认权限审查后才进入实际安装队列。"""
@@ -2131,7 +2227,7 @@ class MarketplaceController(QObject):
         if not meta:
             return {"ok": False, "message": "缺少插件元数据，无法重试"}
         if rec.get("action") == "install":
-            # 记录中的包和权限可能早已变化。按当前市场源重建确认页。
+            # 记录中的包和权限可能早已变化；无能力请求会直接入队，需授权时才返回 review_required。
             name = rec.get("name") or meta.get("name", "")
             return {"name": name, **self.install(name)}
         name = rec.get("name") or meta.get("name", "")
@@ -2334,6 +2430,8 @@ class MarketplaceController(QObject):
         ]
         if process["sandbox"] == "scoped":
             fields.append("受限计算（实验）")
+        elif process["sandbox"] == "wasi":
+            fields.append("WASI 只读沙箱")
         if process["error"]:
             fields.append(f"最近异常 {process['error']}")
         return " · ".join(fields)

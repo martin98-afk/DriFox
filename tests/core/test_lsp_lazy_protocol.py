@@ -23,3 +23,25 @@ assert 'lsprotocol.types' not in sys.modules
 assert 'pygls.client' not in sys.modules
 """
     subprocess.run([sys.executable, '-c', code], cwd=Path(__file__).resolve().parents[2], check=True, timeout=30)
+
+
+async def test_hover_returns_documentation_for_structured_and_plain_responses(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from plugins.tool_runtime.lsp import lsp_client
+    from plugins.tool_runtime.lsp.lsp_config import LspServerConfig
+
+    request = AsyncMock()
+    client = lsp_client.LspClient(LspServerConfig(name="demo", command="demo"), str(tmp_path))
+    client._client = SimpleNamespace(protocol=SimpleNamespace(send_request_async=request))
+    monkeypatch.setattr(lsp_client.LspClient, "is_running", property(lambda _: True))
+    doc = SimpleNamespace(kind="plaintext", value="def twice(count: int) -> int")
+    for contents, expected in [
+        (doc, doc.value),
+        ("说明", "说明"),
+        ({"value": "说明"}, "说明"),
+        ([doc, {"value": "说明"}], doc.value + "\n\n说明"),
+    ]:
+        request.return_value = {"contents": contents}
+        assert await client.hover(str(tmp_path / "demo.py"), 1, 1) == expected

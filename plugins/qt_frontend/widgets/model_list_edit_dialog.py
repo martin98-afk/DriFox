@@ -1126,7 +1126,10 @@ class ModelListEditorWidget(QWidget):
         self.addBtn.setAutoDefault(False)
         self.addBtn.setObjectName("modelAdd")
         self.addBtn.setCursor(Qt.PointingHandCursor)
-        self.addBtn.clicked.connect(self._on_search_return)
+        self.addBtn.setEnabled(False)
+        self.addBtn.setToolTip("将输入内容作为模型名添加，可用逗号分隔多个名称")
+        self.addBtn.clicked.connect(self._add_search_input)
+        self.searchEdit.setToolTip("回车选中匹配的模型。没有匹配项时，回车可添加新模型。")
         # 只看启用：关闭的行直接隐藏（与搜索关键词叠加）
         self.onlyEnabledBox = CheckBox("只看启用")
         self.onlyEnabledBox.setChecked(False)
@@ -1371,7 +1374,8 @@ class ModelListEditorWidget(QWidget):
 
     def _apply_filter(self):
         """按搜索关键词 + 只看启用隐藏主列表项（仅视觉过滤，不删数据）；重算高度"""
-        kw = self.searchEdit.text().strip().lower()
+        entered = self.searchEdit.text().strip()
+        kw = entered.lower()
         only_enabled = self._only_enabled
         # 同一轮连续输入直接复用名称。排序只移动 item，不改变它对应的名称。
         if self._filter_rows is None or len(self._filter_rows) != self.listWidget.count():
@@ -1382,11 +1386,15 @@ class ModelListEditorWidget(QWidget):
                 rows.append((item, name, name.lower()))
             self._filter_rows = rows
         visible = 0
+        can_add = bool(entered)
         for item, name, lower in self._filter_rows:
+            if name == entered:
+                can_add = False
             hidden = kw not in lower or (only_enabled and name in self._disabled)
             visible += not hidden
             if item.isHidden() != hidden:
                 item.setHidden(hidden)
+        self.addBtn.setEnabled(can_add)
         self._update_list_height(visible)
         self._prioritize_pending_rows()
 
@@ -1403,7 +1411,29 @@ class ModelListEditorWidget(QWidget):
         self._apply_filter()
 
     def _on_search_return(self):
-        """搜索框回车：把框内文本（可多行/逗号分隔）作为新模型批量加入"""
+        """搜索时优先定位命中项，避免把输入了一半的名称存成模型。"""
+        tokens = _split_model_input(self.searchEdit.text())
+        if len(tokens) == 1:
+            query = tokens[0].lower()
+            match = None
+            for index in range(self.listWidget.count()):
+                item = self.listWidget.item(index)
+                name = str(item.data(Qt.UserRole) or "").lower()
+                if query == name:
+                    match = item
+                    break
+                if match is None and query in name and not item.isHidden():
+                    match = item
+            if match is not None:
+                if match.isHidden():
+                    self.onlyEnabledBox.setChecked(False)
+                self.listWidget.setCurrentItem(match)
+                self.listWidget.setFocus()
+                return
+        self._add_search_input()
+
+    def _add_search_input(self):
+        """点击添加或批量粘贴时始终按完整模型名处理。"""
         tokens = _split_model_input(self.searchEdit.text())
         self.searchEdit.clear()
         if not tokens:

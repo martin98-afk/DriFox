@@ -83,12 +83,16 @@ def _disable_component(plugin: str, component: str) -> None:
     # InfoBar 告知用户（无 QApplication 时降级为纯日志，不抛）
     try:
         from ..qt import info_bar
+        from ..widgets.tab_manager_window import TabManagerWindow
 
+        parent = TabManagerWindow.get_instance()
+        if parent is None:
+            return
         info_bar.InfoBar.warning(
             title="UI 组件已自动停用",
             content=f"{key} 回调连续超时，已停用；修复插件后重新加载即可恢复",
             duration=8000,
-            parent=None,
+            parent=parent,
         )
     except Exception:
         pass

@@ -146,3 +146,17 @@ def test_moving_anthropic_marker_is_append_but_tool_input_changes_count():
     tool["input"]["cache_control"] = "changed"
     assert record("s", body, "anthropic_messages")["change"] == "history"
     assert record("s", body, "anthropic_messages", {"provider_name": "other"})["change"] == "route"
+
+
+def test_first_difference_identifies_merged_feedback_without_saving_text():
+    tool = {"type": "tool_result", "tool_use_id": "private-call", "content": "private-result"}
+    note = {"type": "text", "text": '<internal_context source="private-plugin">private</internal_context>'}
+
+    def send(blocks):
+        return record("s", {"messages": [{"role": "user", "content": blocks}]}, "anthropic_messages")
+
+    send([tool, note])
+    diff = send([tool])
+    assert diff["change"] == "history" and diff["shared"] == 0
+    assert (diff["old_kind"], diff["new_kind"]) == ("context_tag", "tool_result")
+    assert "private" not in repr(prompt_prefix._recent) + repr(diff)

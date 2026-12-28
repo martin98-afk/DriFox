@@ -25,7 +25,7 @@ from PyQt5.QtWidgets import (
 )
 from ....qt.controls import BodyLabel, PushButton, SwitchButton, ToolButton
 from ....qt.cards import CardWidget
-from ....qt.info_bar import InfoBar, InfoBarPosition
+from ....qt.info_bar import InfoBar
 from ....qt.config import isDarkTheme
 from ....utils.app_icon import AppIcon
 
@@ -242,6 +242,13 @@ class MCPEditCard(QWidget):
 
         # ── QStackedWidget：表单页(0) / JSON页(1) ──
         self._stack = QStackedWidget()
+        # 固定一行提示，校验失败时不挤压表单或覆盖 JSON 光标。
+        self._error = QLabel()
+        self._error.setMinimumHeight(self._error.fontMetrics().height() + 4)
+        self._error.setTextFormat(Qt.PlainText)
+        self._error.setStyleSheet(f"color: {Colors.ERROR}; background: transparent;")
+        self._error.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        main_layout.addWidget(self._error)
         main_layout.addWidget(self._stack, 1)
 
         # ── 表单页 ──
@@ -272,7 +279,7 @@ class MCPEditCard(QWidget):
         self.commandEdit = QLineEdit()
         self.commandEdit.setPlaceholderText("例如: npx")
         self.commandEdit.setText(self._server_data.get("command", ""))
-        self._cmd_row, self._cmd_label = _make_row("Command:", self.commandEdit)
+        self._cmd_row, self._cmd_label = _make_row("命令:", self.commandEdit)
         form_layout.addLayout(self._cmd_row)
 
         # ── Args（stdio） ──
@@ -281,7 +288,7 @@ class MCPEditCard(QWidget):
         saved_args = self._server_data.get("args", [])
         if isinstance(saved_args, list):
             self.argsEdit.setText(" ".join(saved_args))
-        self._args_row, self._args_label = _make_row("Args:", self.argsEdit)
+        self._args_row, self._args_label = _make_row("参数:", self.argsEdit)
         form_layout.addLayout(self._args_row)
 
         # ── URL（sse/http） ──
@@ -300,7 +307,7 @@ class MCPEditCard(QWidget):
         saved_headers = self._server_data.get("headers")
         if saved_headers and isinstance(saved_headers, dict):
             self.headersEdit.setPlainText(json.dumps(saved_headers, indent=2, ensure_ascii=False))
-        self._headers_row, self._headers_label = _make_row("Headers:", self.headersEdit)
+        self._headers_row, self._headers_label = _make_row("请求头:", self.headersEdit)
         form_layout.addLayout(self._headers_row)
 
         # ── 环境变量（stdio） ──
@@ -359,8 +366,26 @@ class MCPEditCard(QWidget):
         self._stack.setCurrentIndex(1 if self._is_edit else 0)
         self._on_type_changed(self.typeCombo.currentText())
 
+        for field in (self.nameEdit, self.commandEdit, self.urlEdit, self.jsonEdit, self.envEdit, self.headersEdit):
+            field.textChanged.connect(self._error.clear)
+        self.typeCombo.currentTextChanged.connect(self._error.clear)
+
+    def _show_error(self, field, error):
+        field.setFocus()
+        if isinstance(error, json.JSONDecodeError):
+            # QTextCursor 按 UTF-16 计数，保留前导空白和非 BMP 字符的偏移。
+            cursor = field.textCursor()
+            cursor.setPosition(len(error.doc[:error.pos].encode("utf-16-le")) // 2)
+            field.setTextCursor(cursor)
+            field.ensureCursorVisible()
+            message = f"第 {error.lineno} 行第 {error.colno} 列 · JSON 格式有误"
+        else:
+            message = str(error)
+        self._error.setText(message)
+
     def _toggle_mode(self):
         """切换表单/JSON 编辑模式"""
+        self._error.clear()
         # 切到 JSON 模式
         if not self._json_mode:
             self._json_mode = True
@@ -372,22 +397,14 @@ class MCPEditCard(QWidget):
             self._stack.setCurrentIndex(1)
         # 切回表单模式
         else:
-            json_text = self.jsonEdit.toPlainText().strip()
-            if json_text:
+            json_text = self.jsonEdit.toPlainText()
+            if json_text.strip():
                 try:
                     parsed = json.loads(json_text)
                     parsed = self._parse_mcp_json(parsed)
                     self._apply_json_to_form(parsed)
                 except (json.JSONDecodeError, ValueError, KeyError, TypeError) as e:
-                    from ...tab_manager_window import TabManagerWindow
-
-                    InfoBar.warning(
-                        "提示",
-                        f"JSON 解析失败: {e}，无法切换回表单模式",
-                        parent=TabManagerWindow.get_instance() or self.window(),
-                        duration=3000,
-                        position=InfoBarPosition.BOTTOM,
-                    )
+                    self._show_error(self.jsonEdit, e)
                     self._json_mode = True  # 保持 JSON 模式
                     self._stack.setCurrentIndex(1)
                     return
@@ -416,8 +433,8 @@ class MCPEditCard(QWidget):
             data["command"] = cmd
             args_text = self.argsEdit.text().strip()
             data["args"] = args_text.split() if args_text else []
-            env_text = self.envEdit.toPlainText().strip()
-            if env_text:
+            env_text = self.envEdit.toPlainText()
+            if env_text.strip():
                 try:
                     data["env"] = json.loads(env_text)
                 except json.JSONDecodeError:
@@ -427,8 +444,8 @@ class MCPEditCard(QWidget):
             if not url:
                 return None
             data["url"] = url
-            headers_text = self.headersEdit.toPlainText().strip()
-            if headers_text:
+            headers_text = self.headersEdit.toPlainText()
+            if headers_text.strip():
                 try:
                     data["headers"] = json.loads(headers_text)
                 except json.JSONDecodeError:
@@ -548,23 +565,16 @@ class MCPEditCard(QWidget):
             self.headersEdit.setSizePolicy(QSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred))
 
     def _on_save(self):
-        from ...tab_manager_window import TabManagerWindow
-
-        _parent = TabManagerWindow.get_instance() or self.window()
         if self._json_mode:
             # JSON 模式：支持标准 mcpServers 格式和简化格式
-            json_text = self.jsonEdit.toPlainText().strip()
-            if not json_text:
-                InfoBar.warning(
-                    "提示", "请输入 JSON 配置", parent=_parent, duration=2000, position=InfoBarPosition.BOTTOM
-                )
+            json_text = self.jsonEdit.toPlainText()
+            if not json_text.strip():
+                self._show_error(self.jsonEdit, "请输入 JSON 配置")
                 return
             try:
                 parsed = json.loads(json_text)
             except json.JSONDecodeError as e:
-                InfoBar.warning(
-                    "提示", f"JSON 格式错误: {e}", parent=_parent, duration=3000, position=InfoBarPosition.BOTTOM
-                )
+                self._show_error(self.jsonEdit, e)
                 return
             try:
                 server_data = self._parse_mcp_json(parsed)
@@ -580,9 +590,7 @@ class MCPEditCard(QWidget):
                     if isinstance(_val, dict) and _val and not server_data.get(_key):
                         server_data[_key] = _val
             except (ValueError, KeyError, TypeError) as e:
-                InfoBar.warning(
-                    "提示", f"配置解析失败: {e}", parent=_parent, duration=3000, position=InfoBarPosition.BOTTOM
-                )
+                self._show_error(self.jsonEdit, e)
                 return
             self.saved.emit(server_data)
             return
@@ -590,7 +598,7 @@ class MCPEditCard(QWidget):
         # 表单模式
         name = self.nameEdit.text().strip()
         if not name:
-            InfoBar.warning("提示", "请输入服务器名称", parent=_parent, duration=2000, position=InfoBarPosition.BOTTOM)
+            self._show_error(self.nameEdit, "请输入服务器名称")
             return
 
         server_type = self.typeCombo.currentText()
@@ -603,45 +611,31 @@ class MCPEditCard(QWidget):
         if server_type == "stdio":
             cmd = self.commandEdit.text().strip()
             if not cmd:
-                InfoBar.warning(
-                    "提示", "请输入 Command", parent=_parent, duration=2000, position=InfoBarPosition.BOTTOM
-                )
+                self._show_error(self.commandEdit, "请输入启动命令")
                 return
             server_data["command"] = cmd
             args_text = self.argsEdit.text().strip()
             server_data["args"] = args_text.split() if args_text else []
 
-            env_text = self.envEdit.toPlainText().strip()
-            if env_text:
+            env_text = self.envEdit.toPlainText()
+            if env_text.strip():
                 try:
                     server_data["env"] = json.loads(env_text)
                 except json.JSONDecodeError as e:
-                    InfoBar.warning(
-                        "提示",
-                        f"环境变量 JSON 格式错误: {e}",
-                        parent=_parent,
-                        duration=3000,
-                        position=InfoBarPosition.BOTTOM,
-                    )
+                    self._show_error(self.envEdit, e)
                     return
         else:
             url = self.urlEdit.text().strip()
             if not url:
-                InfoBar.warning("提示", "请输入 URL", parent=_parent, duration=2000, position=InfoBarPosition.BOTTOM)
+                self._show_error(self.urlEdit, "请输入服务器地址")
                 return
             server_data["url"] = url
-            headers_text = self.headersEdit.toPlainText().strip()
-            if headers_text:
+            headers_text = self.headersEdit.toPlainText()
+            if headers_text.strip():
                 try:
                     server_data["headers"] = json.loads(headers_text)
                 except json.JSONDecodeError as e:
-                    InfoBar.warning(
-                        "提示",
-                        f"Headers JSON 格式错误: {e}",
-                        parent=_parent,
-                        duration=3000,
-                        position=InfoBarPosition.BOTTOM,
-                    )
+                    self._show_error(self.headersEdit, e)
                     return
             else:
                 server_data["headers"] = {}
@@ -1056,10 +1050,11 @@ class MCPServerRow(CardWidget):
         import webbrowser
 
         try:
-            webbrowser.open(url)
+            if not webbrowser.open(url):
+                raise OSError("无法打开浏览器，请检查默认浏览器设置。")
         except Exception as e:
             logger.warning(f"[MCP] 打开申请页失败 {url}: {e}")
-            InfoBar.warning(title="打开失败", content=str(e), parent=self)
+            InfoBar.warning(title="打开失败", content=str(e), parent=self.window())
 
     def _on_save_credential(self):
         """保存 Key 并触发热重连（无保存按钮，输入框失焦或回车时自动调用）。
@@ -1080,7 +1075,7 @@ class MCPServerRow(CardWidget):
             self._cred_saved_value = value
             self.credentialSaved.emit(self._name)
         else:
-            InfoBar.error(title="保存失败", content="写入插件配置时出错，详见日志", parent=self)
+            InfoBar.error(title="保存失败", content="写入插件配置时出错，详见日志", parent=self.window())
 
     def set_token_count(self, count):
         """更新本行 token 占用显示（None/缺失 → 清空，未连接时不展示）"""

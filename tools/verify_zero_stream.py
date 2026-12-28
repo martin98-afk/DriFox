@@ -58,10 +58,18 @@ def loopback(
         interval = 0.01 if subagent or context else 4.0 / chunks_count
 
         def tool_request(self, request):
+            # 追问推荐会带上原对话，不能让它触发团队操作或覆盖压缩验证的工具回执。
+            messages = request.get("messages", [])
+            if any(
+                m.get("role") == "system" and "预测用户最可能输入的下一句话" in str(m.get("content")) for m in messages
+            ):
+                self.reply = "NONE"
+                self.chunks = 1
+                return None
             if team:
                 return delegate.tool_request(self, request)
             if delegate is not None:
-                return delegate.tool_request(self, request.get("messages", []))
+                return delegate.tool_request(self, messages)
             return None
 
         def do_POST(self):

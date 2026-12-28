@@ -27,13 +27,14 @@ _TICK_MS = 1000
 
 # 可订阅的对话流事件（与 ChatBackend._TRACE_SIGNAL_ARITY 的真实转发集对齐）。
 # 注意 message_received 是死信号（全仓无 emit 点），不能作为事件源。
-EVENT_NAMES = (
-    "stream_finished",
-    "stream_started",
-    "messages_updated",
-    "error_occurred",
-    "session_changed",
-)
+_EVENT_LABELS = {
+    "stream_finished": "回复结束",
+    "stream_started": "开始回复",
+    "messages_updated": "消息更新",
+    "error_occurred": "发生错误",
+    "session_changed": "会话切换",
+}
+EVENT_NAMES = tuple(_EVENT_LABELS)
 
 
 class TimerScheduler:
@@ -441,7 +442,8 @@ class TimerScheduler:
         for key, value in mapping.items():
             text = text.replace(key, value)
         label = snapshot.get("watch_label") or "当前会话"
-        return f"🔔 事件触发（{label} · {snapshot.get('event')}）：{text}"
+        event = mapping["{event}"]
+        return f"🔔 事件触发（{label} · {_EVENT_LABELS.get(event, event)}） {text}"
 
     def _status(self, session_id: str, window_id: str) -> dict:
         lifecycle = self._lifecycle()

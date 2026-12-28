@@ -65,8 +65,11 @@ def _new_ctl(monkeypatch, *, http_get=None, local_manifests=None):
         def get_manifest_map(self):
             return dict(local_manifests or {})
 
-    monkeypatch.setattr(ctl_mod, "get_installer", lambda: _FakeInstaller())
-    return ctl_mod.MarketplaceController()
+    fake_inst = _FakeInstaller()
+    monkeypatch.setattr(ctl_mod, "get_installer", lambda: fake_inst)
+    ctl = ctl_mod.MarketplaceController()
+    ctl._installer = fake_inst
+    return ctl
 
 
 def test_manifest_urls_for_git_subdir():
@@ -350,8 +353,9 @@ def test_update_all_one_ticket_separate_download_checks(tmp_path, monkeypatch):
     ctl, instance, queue, unloads = _local_market(tmp_path, monkeypatch, packages)
     ctl._all_plugins = list(first.values())
     for name in first:
-        ticket = ctl.install(name)["review"]["ticket"]
-        assert ctl.confirm_install(name, ticket)["ok"] and queue.pop()()
+        # capabilities: [] 无需弹窗确认，直接入队安装并写入收据。
+        assert ctl.install(name) == {"ok": True}
+        assert queue.pop()()
     ctl._version_map = instance.get_installed_map()
     ctl._installed_set = set(ctl._version_map)
     for name, caps in zip(first, (["session.read"], ["session.write"], [])):
@@ -603,3 +607,129 @@ def test_process_details_distinguish_proxy_sleep_and_failure():
     assert "已休眠" in label({**data, "starts": 1, "sleeps": 1})
     assert "运行中" in label({**data, "dormant": False})
     assert "不可用" in label({**data, "ready": False, "error": "ServiceError"})
+
+
+def test_zero_capability_installs_without_review_or_ticket(tmp_path, monkeypatch):
+    """显式声明空能力 → 不弹窗直接安装；下载的真实清单若越权则在落位前被拦截。"""
+    import json
+
+    from tools.eol_guard import write_text_keep_eol as write
+
+    clean = {**_meta(), "capabilities": []}
+    dirty = {**clean, "capabilities": ["session.write"]}
+    packages = {"demo": clean}
+    ctl, instance, queue, _ = _local_market(tmp_path, monkeypatch, packages)
+    ctl._all_plugins = [clean]
+
+    res = ctl.install("demo")
+    assert res == {"ok": True} and "review_required" not in res
+    assert "demo" not in ctl._permission_reviews
+    assert ctl.confirm_install("demo")["ok"] is False
+    assert len(queue) == 1 and queue.pop()() is True
+
+    # 下载的 plugin.json 比索引多出能力请求 → 安装器落位前拒绝，原包不受影响
+    other = {**_meta("other"), "capabilities": []}
+    ctl._all_plugins = [other]
+
+    def fetch(name, url, subpath, ref, cache, **kw):
+        path = cache / ".drifox-plugin/plugin.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write(path, json.dumps({**dirty, "name": name}))
+        return cache
+
+    monkeypatch.setattr(instance, "_fetch_into_cache", fetch)
+    assert ctl.install("other") == {"ok": True} and len(queue) == 1
+    assert queue.pop(0)() is False
+    assert "能力范围" in instance.last_error
+    assert not (tmp_path / "plugins" / "other").exists()
+
+
+def test_api_v2_omitted_capabilities_and_legacy_index_handling(monkeypatch):
+    # api_version>=2 的索引写 capabilities:null：运行时按空清单处理 → 直接装，不弹兼容警告窗
+    v2_missing = _meta()
+    v2_missing["api_version"] = 2
+    v2_missing["capabilities"] = None
+    ctl = _new_ctl(monkeypatch)
+    ctl._all_plugins = [v2_missing]
+    jobs = []
+    monkeypatch.setattr(ctl, "_async_install", lambda meta, **kw: jobs.append(meta["name"]))
+    assert ctl.install("demo") == {"ok": True} and jobs == ["demo"]
+
+    # 旧版插件（api_version<2）索引写 capabilities:null：兼容模式注入宿主能力 → 立即弹兼容提示
+    legacy = _meta()
+    legacy["capabilities"] = None
+    ctl_legacy = _new_ctl(monkeypatch)
+    ctl_legacy._all_plugins = [legacy]
+    monkeypatch.setattr(
+        ctl_legacy,
+        "_async_install",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("兼容模式不应免弹窗")),
+    )
+    res = ctl_legacy.install("demo")
+    assert res["review_required"] is True and not res.get("review_pending")
+    assert res["review"]["compatibility_mode"] is True
+
+    # 旧索引缺 capabilities 键且远端拉不到 → 静默核实后字符串事件回填未知/兼容提示，不静默安装
+    meta_unknown = _meta()
+    meta_unknown.pop("capabilities", None)
+    ctl_unknown = _new_ctl(monkeypatch, http_get=None)
+    ctl_unknown._all_plugins = [meta_unknown]
+    events = []
+    ctl_unknown.install_review.connect(events.append)
+    jobs_unknown = []
+    monkeypatch.setattr(ctl_unknown, "_async_install", lambda *a, **k: jobs_unknown.append(1))
+    res_u = ctl_unknown.install("demo")
+    assert res_u["review_required"] is False and res_u["review_pending"] is True
+    assert _wait_until(lambda: len(events) == 1)
+    assert jobs_unknown == [] and events[0].get("silent") is True
+    assert any("未能读取插件清单" in s for s in events[0]["review"]["summary"])
+
+
+def test_silent_manifest_fetch_decides_install_or_review(monkeypatch):
+    """旧索引不带 capabilities → 静默拉清单：空清单直接入队不发事件；有权限才发事件弹窗。"""
+    ctl = _new_ctl(monkeypatch)
+    meta = _meta()
+    ctl._all_plugins = [meta]
+    monkeypatch.setattr(ctl, "_start_review_manifest_fetch", lambda name, m: True)
+    queued = []
+    monkeypatch.setattr(ctl, "_async_install", lambda meta, **kw: queued.append(kw["review"]))
+    events = []
+    ctl.install_review.connect(events.append)
+
+    res = ctl.install("demo")
+    assert res["review_required"] is False and res["review_pending"] is True
+    key = ctl._review_key(meta)
+    # 远端声明空能力 → 直接入队
+    ctl._on_review_fetched(key, "demo", {"name": "demo", "capabilities": []}, "")
+    assert len(queued) == 1 and queued[0]["required"] == [] and events == []
+
+    # 远端声明权限 → 发带 silent=True 的事件，不自动入队
+    meta2 = _meta("demo2")
+    meta2["name"] = "demo2"
+    ctl._all_plugins = [meta2]
+    ctl.install("demo2")
+    key2 = ctl._review_key(meta2)
+    ctl._on_review_fetched(key2, "demo2", {"name": "demo2", "capabilities": ["session.read"]}, "")
+    assert len(queued) == 1 and len(events) == 1 and events[0].get("silent") is True
+    assert ctl.confirm_install("demo2", events[0]["review"]["ticket"])["ok"]
+    assert len(queued) == 2
+
+
+def test_zero_capability_with_capable_dependency_prompts(monkeypatch):
+    dep = {**_meta("base"), "capabilities": ["tool.read"]}
+    app = {**_meta(), "capabilities": [], "dependencies": {"plugins": {"base": "*"}}}
+    ctl = _new_ctl(monkeypatch)
+    ctl._installer.resolve_plugin_deps = lambda meta, **kw: ([dep], []) if meta["name"] == "demo" else ([], [])
+    ctl._all_plugins = [dep, app]
+    res = ctl.install("demo")
+    assert res["review_required"] is True
+    assert res["review"]["required"] == [] and res["review"]["dependencies"][0]["tokens"] == ["tool.read"]
+
+    base0 = {**_meta("base"), "capabilities": []}
+    ctl_ok = _new_ctl(monkeypatch)
+    ctl_ok._installer.resolve_plugin_deps = lambda meta, **kw: ([base0], []) if meta["name"] == "demo" else ([], [])
+    ctl_ok._all_plugins = [base0, app]
+    queued = []
+    monkeypatch.setattr(ctl_ok, "_async_install", lambda meta, **kw: queued.append(kw["plan"]))
+    assert ctl_ok.install("demo") == {"ok": True}
+    assert [p["name"] for p in queued[0]] == ["base"]

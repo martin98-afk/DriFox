@@ -1,8 +1,7 @@
 """后台自测的宿主边界。正常单测不启动真实 Qt 子进程。"""
 
 import json
-import runpy
-import threading
+from importlib import import_module
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -88,25 +87,31 @@ def test_report_requires_valid_evidence():
     assert json.loads((job.folder / "report.json").read_text(encoding="utf-8")) == result
 
 
-def test_registered_tool(monkeypatch):
-    register = runpy.run_path(str(service.ROOT / "plugins/system-core/tools/selftest_tools.py"))["register"]
-    registry = Mock()
-    register(registry)
-    assert registry.register.call_args.args[0] == "ui_selftest"
-    kwargs = registry.register.call_args.kwargs
-    assert kwargs["danger"] == "dangerous"
-    request = Mock(return_value={"status": "passed", "report": "report.html", "summary": "完成"})
+def test_registered_command(monkeypatch):
+    commands = import_module("plugins.system-core.ui.command_handler")
+    handlers = {}
+    monkeypatch.setattr(commands.FunctionCommandHandlers, "register", handlers.__setitem__)
+    monkeypatch.setattr(commands, "_active_window", lambda: None)
+    monkeypatch.setattr(commands, "_show_result", Mock())
+    monkeypatch.setattr(commands, "_notify", Mock())
+    request = Mock(return_value={"status": "passed", "summary": "完成"})
     monkeypatch.setattr(service, "request", request)
-    tool = kwargs["impl"]
-    tool({}, case="history")
+    registry = Mock()
+    commands.register_commands(None, registry)
+    assert registry.register_ui_command.call_args.args[0] == "selftest"
+    assert registry.register_ui_command.call_args.kwargs["owner"] == "system-core"
+    command = registry.register_ui_command.call_args.args[2]
+    command("history")
     request.assert_called_once_with("start", "history")
-    results = []
-    worker = threading.Thread(target=lambda: results.append(tool({})))
-    worker.start()
-    worker.join(2)
-    request.assert_called_with("run", "all")
-    assert results[0].artifacts[0]["path"] == "report.html"
-    assert json.loads(results[0].content)["status"] == "passed"
+    command("")
+    request.assert_called_with("start", "all")
+    command("status")
+    request.assert_called_with("status")
+    command("stop")
+    request.assert_called_with("stop")
     monkeypatch.setenv("DRIFOX_SELFTEST_OUTPUT", "child")
-    register(registry)
-    registry.register.assert_called_once()
+    commands.register_commands(None, registry)
+    registry.register_ui_command.assert_called_once()
+    command("history")
+    assert request.call_count == 4
+    commands._notify.assert_called_once()

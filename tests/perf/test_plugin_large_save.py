@@ -12,15 +12,17 @@ from tools.eol_guard import write_text_keep_eol
 
 
 @pytest.mark.perf
-def test_large_tool_save(plugin_reload_host, monkeypatch, qtbot):
+@pytest.mark.parametrize("entries", [1, 32])
+def test_large_tool_save(plugin_reload_host, monkeypatch, qtbot, entries):
     pm, svc = plugin_reload_host
     root = pm._SYSTEM_PLUGIN_DIR / "large"
     manifest = root / ".drifox-plugin" / "plugin.json"
     manifest.parent.mkdir(parents=True)
-    write_text_keep_eol(manifest, '{"name":"large","capabilities":[]}')
+    option = ',"tool_reload":"independent"' if entries > 1 else ""
+    write_text_keep_eol(manifest, '{"name":"large","capabilities":[]' + option + "}")
     source = root / "tools" / "entry.py"
     source.parent.mkdir()
-    body = "".join(f"def helper_{i}(x):\n    return (x + {i}) * 7 - 1\n" for i in range(1500))
+    body = "".join(f"def helper_{i}(x):\n    return (x + {i}) * 7 - 1\n" for i in range(1500 if entries == 1 else 550))
     body += (
         "def register(registry):\n"
         "    registry.register('large_probe', {'description':'probe','parameters':"
@@ -33,7 +35,11 @@ def test_large_tool_save(plugin_reload_host, monkeypatch, qtbot):
     loop = QEventLoop()
     monkeypatch.setattr(svc, "emit_plugin_changed", lambda *args: loop.quit())
     write_text_keep_eol(source, body + "VERSION = 0\n")
+    for i in range(1, entries):
+        sibling = source.with_name(f"peer_{i}.py")
+        write_text_keep_eol(sibling, body.replace("large_probe", f"peer_{i}") + f"VERSION = {i}\n")
     assert svc._do_single_reload("large", "tools")["tools"]
+    peers = {f"peer_{i}": registry.get(f"peer_{i}") for i in range(1, entries)}
     reload = svc._do_single_reload
     costs, delays, gaps, finished = [], [], [], []
     ticks = []
@@ -88,6 +94,11 @@ def test_large_tool_save(plugin_reload_host, monkeypatch, qtbot):
             ticks.append(perf_counter())
             gaps.append(max(b - a for a, b in zip(ticks, ticks[1:])) * 1000)
         assert len(costs) == len(delays)
+        for name, peer in peers.items():
+            assert peer is not None and peer.impl is not None
+            assert registry.get(name) is peer
+            assert peer.impl() == int(name.split("_")[1]) * 7 - 1
+        print(f"watch-entries={entries}")
         for key, values in (("dispatch", costs), ("delivery", delays), ("qt_gap", gaps)):
             p95 = quantiles(values, n=100, method="inclusive")[94]
             print(f"large-{key} p50_ms={median(values):.2f} p95_ms={p95:.2f} max_ms={max(values):.2f}")

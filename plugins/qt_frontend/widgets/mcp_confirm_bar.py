@@ -8,9 +8,10 @@ from concurrent.futures import Future, InvalidStateError
 from loguru import logger
 from PyQt5 import sip
 from PyQt5.QtCore import QObject, Qt, QThread, pyqtSignal, pyqtSlot
-from PyQt5.QtWidgets import QApplication, QHBoxLayout, QWidget
+from PyQt5.QtWidgets import QApplication, QWidget
 from ..qt.info_bar import InfoBar, InfoBarIcon, InfoBarPosition
 from ..qt.controls import PushButton
+from .flow_layout import FlowLayout
 
 
 class _ConfirmBridge(QObject):
@@ -73,6 +74,8 @@ class _ConfirmBridge(QObject):
                 registry.reveal_floating_card("capability-manager")
                 page = registry.get_floating_card_widget("capability-manager")
                 if page is not None:
+                    if isinstance(parent, TabManagerWindow):
+                        parent.dismiss_settings_overlay()
                     page.open_mcp_server(name)
                     if recovery:
                         page.start_mcp_recovery(name, recovery)
@@ -115,8 +118,8 @@ class _ConfirmBridge(QObject):
                 return
             bar = InfoBar(
                 icon=InfoBarIcon.WARNING,
-                title=f"允许启动 MCP 服务器 {name}？",
-                content=f"来源：{source or '外部配置'}\n启动参数：{json.dumps(argv, ensure_ascii=False)}",
+                title="允许启动 MCP 服务？",
+                content=f"{name} · 来源：{source or '外部配置'}\n启动参数：{json.dumps(argv, ensure_ascii=False)}",
                 orient=Qt.Vertical, isClosable=False, duration=-1,
                 position=InfoBarPosition.BOTTOM, parent=parent,
             )
@@ -127,13 +130,13 @@ class _ConfirmBridge(QObject):
             bar.closedSignal.connect(self._retire_bar)
             bar.destroyed.connect(self._retire_bar)
             buttons = QWidget(bar)
-            layout = QHBoxLayout(buttons)
-            layout.setContentsMargins(0, 0, 0, 0)
+            layout = FlowLayout(buttons, alignment=Qt.AlignRight)
             for label, decision in (("本次拒绝", "deny"), ("仅允许这次", "once"), ("始终允许此命令和参数", "always")):
                 button = PushButton(label, buttons)
                 button.clicked.connect(lambda _, choice=decision: answer(choice))
+                button.setMinimumWidth(button.sizeHint().width())
                 layout.addWidget(button)
-            bar.widgetLayout.addWidget(buttons, 0, Qt.AlignRight)
+            bar.widgetLayout.addWidget(buttons)
             bar.show()
         except Exception as exc:
             logger.warning(f"[MCP] 无法显示 {name} 的启动确认：{exc}")

@@ -59,7 +59,7 @@ def apply_provider_save(
     发生冲突时抛出 ProviderConfigCollision。
     """
     new_config_id = compute_provider_config_id(provider_info)
-    old_config_id = provider_info.get("config_id", "")
+    old_config_id = "" if is_new else provider_info.get("config_id", "")
 
     # ---- 兜底：编辑模式 + 老数据（无 config_id 字段）按 (URL, KEY) 反查 ----
     # 新建模式不走此兜底（正常情况新建表单不带 config_id）
@@ -77,10 +77,6 @@ def apply_provider_save(
             for dup in duplicates[1:]:
                 saved_providers.pop(dup, None)
 
-    # ---- 写入 hash 到 provider_info ----
-    provider_info["config_id"] = new_config_id
-    provider_info["provider_name"] = provider_name
-
     # ---- 撞 id 冲突检测 ----
     # new_config_id 已经是别人家的 key 了 → 拒绝保存，抛出异常
     if new_config_id != old_config_id and new_config_id in saved_providers:
@@ -92,13 +88,13 @@ def apply_provider_save(
         )
         raise ProviderConfigCollision(new_config_id, existing_name)
 
+    # 冲突时编辑器会保留同一个草稿。通过检查后才能改 ID，否则再次保存会覆盖冲突项。
+    provider_info["config_id"] = new_config_id
+    provider_info["provider_name"] = provider_name
+
     # ---- 写入 saved_providers ----
     # merge 而非整体赋值：provider_info 显式含某键（含空串）→ 覆盖；未含 → 保留
     # 既有未知键（插件新增元数据不会因用户编辑一次就丢）
-    if is_new and old_config_id == new_config_id:
-        saved_providers[new_config_id] = {**saved_providers.get(new_config_id, {}), **provider_info}
-        return new_config_id
-
     if is_new or not old_config_id:
         saved_providers[new_config_id] = {**saved_providers.get(new_config_id, {}), **provider_info}
         return new_config_id

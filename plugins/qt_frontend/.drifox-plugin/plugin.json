@@ -325,6 +325,16 @@
           "guard"
         ]
       },
+      "input.suggest": {
+        "level": "medium",
+        "summary": "在空输入框显示可采纳的影子推荐，不直接写入或发送",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
       "input.write": {
         "level": "medium",
         "summary": "写入输入框文本",

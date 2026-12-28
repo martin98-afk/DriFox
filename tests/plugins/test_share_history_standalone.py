@@ -105,7 +105,11 @@ def test_session_export_with_and_without_history(tmp_path, monkeypatch, fresh_re
     destination = tmp_path / "session.md"
     monkeypatch.setattr(share_card.QFileDialog, "getSaveFileName", lambda *_: (str(destination), ""))
     monkeypatch.setattr(share_card.subprocess, "Popen", Mock())
-    card = Mock(_messages=["message"], _record={"title": "Example", "session_id": "a"}, _selected_format="markdown")
+    card = Mock(
+        _messages=[{"role": "user", "content": "message"}],
+        _record={"title": "Example", "session_id": "a"},
+        _selected_format="markdown",
+    )
     card._get_export_text.return_value = "before"
     share_card.ShareCardContent._on_save_file(card)
     assert destination.read_text() == "before"

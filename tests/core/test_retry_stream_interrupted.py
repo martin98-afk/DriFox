@@ -83,6 +83,48 @@ def test_retries_transient_stream_error(monkeypatch):
         f"重试原因应为 ServerOverload，实际 {retry_statuses}"
     )
 
+def test_worker_snapshot_tracks_retry_until_connection_recovers(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from plugins.conversation_engine.services.clients import _worker_state
+
+    transport = _InterruptingTransport(StreamInterruptedError("temporary error", retryable=True))
+    worker = _make_worker(transport, monkeypatch)
+    backend = Mock()
+    backend.get_current_session.return_value = None
+    backend._engine_for_session.side_effect = {
+        "retrying": SimpleNamespace(get_current_worker=lambda: worker),
+        "other": SimpleNamespace(get_current_worker=lambda: SimpleNamespace(messages=[])),
+    }.get
+    snapshots = []
+    now = [100.0]
+    monkeypatch.setattr("time.monotonic", lambda: now[0])
+
+    def capture(*_):
+        snapshots.append((
+            _worker_state(backend, "retrying", details="retry"),
+            _worker_state(backend, "other", details="retry"),
+        ))
+
+    def on_retry(*_):
+        capture()
+        now[0] += 3
+        capture()
+        now[0] += 4
+        capture()
+
+    worker.retry_status.emit = on_retry
+    worker.retry_resolved.emit = capture
+    assert worker._make_api_call([{"role": "user", "content": "hi"}]) == (True, True)
+    assert snapshots == [
+        (("ServerOverload", 1, 2, 5), None),
+        (("ServerOverload", 1, 2, 2), None),
+        (("ServerOverload", 1, 2, -2), None),
+        (None, None),
+    ]
+
+
 def test_does_not_retry_non_retryable_stream_error(monkeypatch):
     """截断/过滤等 retryable=False 的流中断 → 不重试，原样抛出。"""
     transport = _InterruptingTransport(

@@ -18,7 +18,7 @@ from loguru import logger
 
 # [PERF] 以下重依赖导入全部延迟到实例化/调用点，避免 import plugins.tool_runtime.toolkit 时拉起
 # mcp(247ms)/lsprotocol(255ms)/plugin_tool_loader(262ms) 三条重链：
-# - get_lsp_manager / LspToolsIntegration → BuiltinTools._register_tools() 内导入
+# - get_lsp_manager / LspToolsIntegration → 首次访问 LSP 桥接器时导入
 # - MCPClientManager → BuiltinTools.__init__() 内导入
 from .registry import ToolRegistry, _copy_schema
 from .result import ToolResult
@@ -52,9 +52,9 @@ class BuiltinTools:
                 self._workdir = Path.cwd()
         self._tool_executor = None
 
-        # Initialize all tool instances
+        # 平台工具按需创建
         self._tools: Dict[str, Any] = {}
-        self._register_tools()
+        self._integration_lock = RLock()
 
         # MCP 客户端管理器（全局单例，多窗口共享连接）
         # [PERF #36] 惰性加载：mcp SDK 冷导入实测 ~550ms/569 模块，未配置 MCP
@@ -74,17 +74,15 @@ class BuiltinTools:
 
         logger.info(f"[BuiltinTools] Workdir: {self.workdir}, loaded {len(self._tools)} tool modules")
 
-    def _register_tools(self):
-        """Register all tool modules - add new tools here"""
-        # 工具插件化：工具实现（含 task/team 服务）已全部迁插件，
-        # 此处仅保留主程序平台服务：LSP 集成（lsp 工具 impl 经 services 调用）。
-        # [PERF] 延迟导入：lsprotocol/pygls 链仅在实际注册 LSP 工具时加载
-        from ..lsp.lsp_manager import get_lsp_manager
-        from ..lsp.lsp_tools import LspToolsIntegration
+    @property
+    def _lsp_tools(self):
+        # 每个执行器只创建一个桥接器，未调用 LSP 的窗口不持有 owner 引用环。
+        with self._integration_lock:
+            if "lsp" not in self._tools:
+                from ..lsp.lsp_tools import LspToolsIntegration
 
-        # LSP 工具集成
-        self._lsp_tools = LspToolsIntegration(get_lsp_manager(), owner=self)
-        self._tools["lsp"] = self._lsp_tools
+                self._tools["lsp"] = LspToolsIntegration(owner=self)
+            return self._tools["lsp"]
 
     @property
     def mcp_manager(self):
@@ -154,8 +152,12 @@ class BuiltinTools:
         If a method isn't found on this class, it searches all
         registered tool modules and dispatches to the first match.
         """
-        # Search all tool modules for the method
-        for tool in self._tools.values():
+        # 保持原动态转发契约。查询其它缺失属性不能触发 LSP 初始化。
+        from ..lsp.lsp_tools import LspToolsIntegration
+
+        if name in vars(LspToolsIntegration) or name in {"_manager", "_owner"}:
+            return getattr(self._lsp_tools, name)
+        for tool in tuple(self._tools.values()):
             if hasattr(tool, name):
                 method = getattr(tool, name)
                 return method

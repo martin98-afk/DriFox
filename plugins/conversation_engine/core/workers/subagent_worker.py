@@ -1564,6 +1564,7 @@ class SubAgentExecutor(dispatch.Worker):
         # 忽略 api_messages、从内部格式 messages 重新序列化，同样只认 image_url ——
         # 因此两路统一改传物化副本（data URI 只在本请求作用域存在，已回收的原
         # current_messages 不被二次污染，副本随请求结束 GC）。
+        from ...contracts.request_control import network_cause, proxy_fingerprint
         from .error_handler import create_api_call_with_retry
         from .protocol_dispatch import resolve_transport_target
         from ...registries.transport_registry import TransportRegistry
@@ -1592,22 +1593,34 @@ class SubAgentExecutor(dispatch.Worker):
         # 任务结束由 run() finally 在本 worker 线程内 close（对齐 chat_worker
         # _close_http_client 惯例：client 留给主线程 gc 析构会卡主线程 695ms）
         native = getattr(transport, "native_http_client", False) is True
-        if self._api_client is not None and native != getattr(self, "_api_client_native", False):
-            self._api_client.close()
-            self._api_client = None
-        if self._api_client is None:
-            if native:
-                from ...dependencies import model_http
 
-                self._api_client = model_http.build_model_http_client()
-            else:
-                self._api_client = http_client.build_openai_client(
-                    api_key=api_key,
-                    base_url=base_url,
-                    timeout=httpx.Timeout(600.0, connect=60.0),
-                )
-            self._api_client_native = native
-        client = self._api_client
+        def get_client(reconnect=False):
+            proxy = proxy_fingerprint()
+            if self._api_client is not None and (
+                reconnect
+                or native != getattr(self, "_api_client_native", False)
+                or proxy != getattr(self, "_api_client_proxy", None)
+            ):
+                old, self._api_client = self._api_client, None
+                try:
+                    old.close()
+                except Exception as exc:
+                    logger.debug(f"[SubAgentExecutor] 关闭旧连接池失败: {exc}")
+            if self._api_client is None:
+                if native:
+                    from ...dependencies import model_http
+
+                    self._api_client = model_http.build_model_http_client()
+                else:
+                    self._api_client = http_client.build_openai_client(
+                        api_key=api_key,
+                        base_url=base_url,
+                        timeout=httpx.Timeout(600.0, connect=60.0),
+                    )
+                self._api_client_native = native
+                self._api_client_proxy = proxy
+            return self._api_client
+
         # 会话标识缺失时以 task_id 兜底：OpenCode Zen/Go 网关对无 x-opencode-session
         # 的请求直接 400 MissingSessionID，而派发方（斜杠命令/第三方插件经
         # subagent.run 能力）不保证传 session_id；任务 id 在同一任务内稳定，满足
@@ -1632,7 +1645,7 @@ class SubAgentExecutor(dispatch.Worker):
                     lambda: self._is_cancelled,
                     raise_on_failure=True,
                     auth_headers=auth_headers or None,
-                    client=client,
+                    client=get_client(),
                     cap_max_tokens=lambda m, v: self._cap_max_output_tokens(m, v, config),
                 )
 
@@ -1671,7 +1684,7 @@ class SubAgentExecutor(dispatch.Worker):
                 tools=tools,
                 auth_headers=auth_headers or None,
                 api_messages=materialized,
-                client=client,
+                client=get_client(control.reconnecting),
                 cap_max_tokens=lambda m, v: self._cap_max_output_tokens(m, v, config),
             )
             try:
@@ -1685,14 +1698,20 @@ class SubAgentExecutor(dispatch.Worker):
                     except Exception:
                         pass
 
+        def on_retry(err, attempt, limit, wait_time):
+            cause = network_cause(err)
+            control.reconnecting = isinstance(cause, (httpx.TransportError, ConnectionError))
+            remaining = control.remaining_retries(err, limit - attempt)
+            self._notify_api_retry(err, attempt, attempt - 1 + remaining, wait_time)
+
         with RequestControl(lambda: self._is_cancelled).activate() as control:
             return create_api_call_with_retry(
-                client,
+                self._api_client,
                 create_and_consume,
                 max_retries=MAX_SENDS,
                 retry_delay=5.0,
                 cancel_check=control.cancelled,
-                on_retry=self._notify_api_retry,
+                on_retry=on_retry,
             )
 
     def _notify_api_retry(self, err: Exception, attempt: int, max_retries: int, wait_time: float) -> None:

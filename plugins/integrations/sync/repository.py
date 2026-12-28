@@ -7,6 +7,7 @@ import os
 import re
 import secrets
 import sys
+import tempfile
 import time
 import webbrowser
 from dataclasses import asdict, dataclass, field
@@ -532,16 +533,19 @@ def _archive_conflicts(path, conflicts):
     try:
         root = path.parent / "conflicts"
         root.mkdir(parents=True, exist_ok=True)
-        dest = root / f"{time.strftime('%Y%m%d-%H%M%S')}-local.json"
-        dest.write_text(
-            json.dumps(dict(conflicts), ensure_ascii=False, sort_keys=True, default=str),
-            encoding="utf-8",
-        )
+        # 多个设备或账号可能同秒冲突，独占创建以保留每次的本地版本。
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=root, prefix=time.strftime("%Y%m%d-%H%M%S-"),
+            suffix="-local.json", delete=False,
+        ) as archive:
+            dest = Path(archive.name)
+            json.dump(dict(conflicts), archive, ensure_ascii=False, sort_keys=True, default=str)
         logger.warning(
             f"[Sync] {len(conflicts)} 个配置项两端都改过，已采用云端值，本地值留档到 {dest}"
         )
-    except OSError:
-        logger.warning(f"[Sync] {len(conflicts)} 个配置项两端都改过，本地值留档失败")
+    except OSError as exc:
+        raise SyncError("无法保存冲突备份，本次同步已停止。请检查磁盘空间和目录写入权限。") from exc
+
 
 def transfer(repo, local, path, vault=None, *, expected_base=None):
     from .lww import COLLECTION_KEYS, MISSING, merge_collection_values

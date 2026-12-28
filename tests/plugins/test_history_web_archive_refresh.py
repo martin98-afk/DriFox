@@ -41,7 +41,8 @@ def _make_archive_env(web, monkeypatch):
                 "section_draft": lambda: {},
             }
         if cap == "session.history.write":
-            def restore(path):
+            def restore(path, *, notify=True):
+                assert not notify, "页面自行反馈，不能再弹出宿主底栏"
                 hit = next((r for r in archived if r["path"] == path), None)
                 if hit is None:
                     return False
@@ -168,3 +169,10 @@ def test_delete_in_archived_tab_refreshes_list(monkeypatch):
     _apply(state, web.HistoryPage.rpc_data(page))
 
     assert [r["id"] for r in state["rows"]] == ["/tmp/a2.json"]
+
+
+def test_failed_restore_returns_false_without_success_refresh(monkeypatch):
+    web = _web()
+    page = _make_archive_env(web, monkeypatch)
+    assert not web.HistoryPage.rpc_restore(page, path="/tmp/no-such-session.json")["ok"]
+    assert not page.emitted

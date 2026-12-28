@@ -24,10 +24,34 @@ def cli(base):
     return str(Path(os.environ["CROSS_CLI_ROOT"]) / "node_modules" / base)
 
 
-def pi(root, work, url, gate, prompt, timeout):
+def pi_result(output: str, rc: int, chain: dict) -> dict:
+    """仅读取最终消息、会话标识与工具状态，不归档推理。"""
+    answer = ""
+    session = None
+    stopped = False
+    tools = []
+    for line in output.split("\n"):
+        if not line.strip():
+            continue
+        event = json.loads(line)
+        if event["type"] == "session":
+            session = event["id"]
+        elif event["type"] == "tool_execution_end":
+            tools.append((event["toolName"], not event["isError"]))
+        elif event["type"] == "message_end" and event["message"]["role"] == "assistant":
+            msg = event["message"]
+            answer = "".join(item["text"] for item in msg["content"] if item["type"] == "text")
+            stopped = msg["stopReason"] == "stop"
+    if not session or chain.setdefault("session", session) != session:
+        raise RuntimeError("未恢复 Pi 原会话")
+    done = rc == 0 and stopped
+    return dict(done=done, status="completed" if done else f"exit_{rc}", answer=answer, tools=tools)
+
+
+def pi(root, work, url, gate, prompt, timeout, *, chain=None):
     env = home_env(root)
     agent = root / "pi"
-    agent.mkdir()
+    agent.mkdir(exist_ok=True)
     env.update(LOCAL_RELAY=gate, PI_SKIP_VERSION_CHECK="1", PI_CODING_AGENT_DIR=str(agent))
     config = dict(
         providers=dict(
@@ -47,7 +71,7 @@ def pi(root, work, url, gate, prompt, timeout):
         "-p",
         "--mode",
         "json",
-        "--no-session",
+        *(["--no-session"] if chain is None else ["--continue"] if chain else []),
         "--provider",
         "bench",
         "--model",
@@ -55,6 +79,19 @@ def pi(root, work, url, gate, prompt, timeout):
         "--thinking",
         "medium",
     ]
+    if chain is not None:
+        with process(
+            restricted(root, cmd),
+            env,
+            work,
+            text=True,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        ) as proc:
+            output, _ = proc.communicate(prompt, timeout=timeout)
+            end = time.monotonic()
+            return dict(end=end, **pi_result(output, proc.returncode, chain))
     return invoke(restricted(root, cmd), work, env, prompt, timeout)
 
 

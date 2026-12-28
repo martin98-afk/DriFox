@@ -40,7 +40,7 @@ class PluginInfo:
         return component == "services" and self.manifest.get("components", {}).get(component, True)
 
 
-# 每批最多保留 2 MiB 的清单和单文件源码，提交后不跨事务复用。
+# 每批最多保留 2 MiB 的清单和服务源码，提交后不跨事务复用。
 _BATCH_SOURCE_LIMIT = 2 * 1024 * 1024
 
 
@@ -106,7 +106,7 @@ class PluginManager:
         for name in topo_order(self._plugins, deps):
             yield self._plugins[name]
 
-    def _read(self, name: str, *, capture=None):
+    def _read(self, name: str, *, capture=None, remaining=_BATCH_SOURCE_LIMIT):
         if self.ctx.closed:
             raise RuntimeError("管理器已关闭")
         if self.directory is None:
@@ -116,9 +116,9 @@ class PluginManager:
         path = self.directory / name
         snapshot = None
         if capture is not None:
-            from .loaders._single_entry import SingleEntry
+            from .loaders._single_entry import FlatSnapshot
 
-            snapshot = SingleEntry.capture(path)
+            snapshot = FlatSnapshot.capture(path, remaining)
         if snapshot is None:
             manifest = path / ".drifox-plugin/plugin.json"
             if not path.is_dir() or not manifest.is_file() or not (path / "services/__init__.py").is_file():
@@ -147,10 +147,17 @@ class PluginManager:
             if "service_process" in info:
                 from .loaders.process_service import snapshot_files
 
-                files = snapshot_files(path)
+                settings = info["service_process"]
+                files = snapshot_files(path, private=isinstance(settings, dict) and settings.get("sandbox") == "wasi")
             elif snapshot is not None and capture is not None:
                 capture[name] = snapshot
-                yield "services/__init__.py", snapshot.digest
+                if snapshot.children:
+                    revisions = {file: digest for file, (_, digest) in snapshot.children.items()}
+                    revisions[snapshot.entry] = snapshot.digest
+                    for file in sorted(revisions):
+                        yield "services/" + file.name, revisions[file]
+                else:
+                    yield "services/__init__.py", snapshot.digest
                 return
             else:
                 files = ((file, read_source(file)) for file in self._service_files(path))
@@ -278,16 +285,14 @@ class PluginManager:
         return tuple(updates)
 
     def _read_batch(self, names, snapshots):
-        """发现和试载共享已检查的入口。大包、多文件包仍独立读取，发布前均要复核。"""
+        """发现和试载共享已检查的平面包。大包和嵌套包仍独立读取，发布前均要复核。"""
         remaining = _BATCH_SOURCE_LIMIT
         for name in names:
             if not isinstance(name, str):
                 raise TypeError("插件名必须为字符串")
-            info = self._read(name, capture=snapshots if remaining > 0 else None)
+            info = self._read(name, capture=snapshots if remaining > 0 else None, remaining=remaining)
             if snapshot := snapshots.get(name):
-                remaining -= len(snapshot.raw) + len(snapshot.source)
-                if remaining < 0:
-                    del snapshots[name]
+                remaining -= snapshot.size
             yield name, info
 
     def _scan(self, snapshots=None):

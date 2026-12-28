@@ -32,6 +32,20 @@ def test_error_uses_independent_card_and_retry_uses_status_bar(card):
     assert error_card.isHidden()
 
 
+def test_retry_countdown_becomes_elapsed_time_and_restarts_each_attempt(card, qtbot):
+    card.show()
+    card.start_retry_anim("ConnectionError", 1, 2, 1)
+    assert card._retry_wait_label.text() == "等待 1s"
+    qtbot.waitUntil(lambda: card._retry_wait_label.text() == "重试中 · 已用 1s", timeout=3500)
+    card.update_retry_status("Timeout", 2, 2, 2)
+    assert card._retry_attempt_label.text() == "第 2/2 次重试"
+    assert card._retry_wait_label.text() == "等待 2s"
+    qtbot.waitUntil(lambda: card._retry_wait_label.text() == "等待 1s", timeout=1800)
+    card.stop_retry_anim()
+    assert card._retry_status_widget.isHidden()
+    assert not card._anim_timer.isActive()
+
+
 def test_stream_animation_tracks_visibility(card):
     card.start_streaming_anim()
     assert not card._anim_timer.isActive()

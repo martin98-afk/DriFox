@@ -617,6 +617,12 @@ def test_scoped_lookup_rechecks_session_and_visibility(ready, reason):
 
 @pytest.mark.parametrize("outcome", ["fixed", "already_called", "ignored", "denied", "blocked"])
 def test_prefetched_edit_checks_acknowledgement_once(ready, tmp_path, monkeypatch, outcome):
+    # 独立 worker 不经过桌面发现。按真实清单提供编辑工具所需的文件版本库能力。
+    from plugins.extension_host.managers.plugin_manager import PluginManager
+
+    manager = PluginManager()
+    monkeypatch.setattr(PluginManager, "get_instance", classmethod(lambda cls: manager))
+    assert manager._discover_and_register("system-core") is not None
     w = ready
     w.messages[-1]["content"] = "修复 a.py 中 hello 函数，让它返回 42。完成后只回复 OK。"
     calls, requests, errors, saved, streamed = [], [], [], [], []

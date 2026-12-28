@@ -165,6 +165,7 @@ class TurnEvidence:
         self._refused = set()
         self._stalled = 0
         self.note = ""
+        self.test_feedback = False
         self.log = []
         self.overflow = False
 
@@ -227,6 +228,7 @@ class TurnEvidence:
             )
         ):
             self._stalled += 1
+            self.test_feedback = False
             self.note = self.feedback() + "整批请求与未决操作重复，已跳过。"
             if self._stalled >= 2:
                 self.repair = self.summary()
@@ -246,6 +248,10 @@ class TurnEvidence:
             state = "ok" if success else "error"
             if receipt and receipt.action[1] == name:
                 state = receipt.state
+                if receipt.target[1] == "attempt":
+                    # 仅在回执配对后标记本次脚本。发送时随工具结果重建，避免临时提示在追问时消失。
+                    trace = item.get("ptc_trace")
+                    item["ptc_trace"] = {**(trace if isinstance(trace, dict) else {}), "partial_attempt": True}
                 prior = self.open.get(receipt.target)
                 if state == "complete" and success:
                     if prior and receipt.target[1] == "operation":
@@ -309,6 +315,8 @@ class TurnEvidence:
             else:
                 self.overflow = True
         if touched:
+            # 只允许固定测试状态随原工具组重建，不保留业务操作、重试或轮询指令。
+            self.test_feedback = not settled and all(r.target[1] == "test" for r in self.open.values())
             self.note = self.feedback()
             if retested:
                 self.note = "后续复测已覆盖先前未通过的测试目标并通过。仅按已核实的范围报告。" + self.note
@@ -324,10 +332,8 @@ class TurnEvidence:
         states = {r.state for r in self.open.values()}
         note = self.outcome_summary()
         if not note:
-            return (
-                "脚本中有子调用失败或返回内容不完整。不要重复执行已生效的操作。"
-                "结合后续结果逐项核对用户目标，仅说明实际缺项。不要把执行过程的诊断信息附在总结后。"
-            )
+            # 仅剩脚本尝试时，后续无关的成功回执也不应重复追加提醒。
+            return ""
         if all(r.target[1] == "test" for r in self.open.values()):
             return note + "这是当前测试结果。若正在修复，请在修复后复测原目标，保留其余已完成的工作。"
         follow = "若已获授权可按原编号原参数再试一次。" if "retry" in states else "不得重复提交。"

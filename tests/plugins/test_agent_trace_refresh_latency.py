@@ -290,11 +290,13 @@ def test_hidden_card_keeps_aux_dirty(qapp):
         card.hide()
         qapp.processEvents()
         card._schedule_aux_refresh()
+        assert not card._tick_timer.isActive() and not card._aux_timer.isActive()
         card._flush_aux_refresh()  # 模拟防抖定时器到点
         assert card._aux_dirty, "不可见时消费了 dirty 标志 → showEvent 补刷失效"
 
         card.show()
         qapp.processEvents()
+        assert card._tick_timer.isActive()
         assert not card._aux_dirty, "showEvent 应补刷并清 dirty"
     finally:
         card.close()

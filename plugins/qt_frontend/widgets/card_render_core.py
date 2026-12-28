@@ -181,42 +181,25 @@ _render_tls = threading.local()
 # ======== 预编译的正则表达式（提升到模块级别，避免重复编译）=======
 _CODE_BLOCK_PATTERN = re.compile(r"```(\w*)\n(.*?)```", re.DOTALL)
 _CODE_BLOCK_WITH_LANG_PATTERN = re.compile(r"<pre><code(?:\s+class=\"([^\"]*)\")?>(.*?)</code></pre>", re.DOTALL)
-# [内容](ask) 旧格式已废弃，请改用 <ask>内容</ask>；
 # 仅保留 jump/create/generate/view/session 的旧 markdown 链接兼容。
 _CONTEXT_LINK_PATTERN = re.compile(r"\[([^\]]+)\]\((jump|create|generate|view|session)(?:\|([^)]*))?\)")
-# 追问新格式：<ask>内容</ask>，直接生成胶囊（空内容丢弃整段标签，避免 [](ask) 残留）
+# 旧消息中的 <ask> 推荐不再展示，保留代码与协议块里的字面示例。
 # 内容段两条硬约束（防误匹配吞正文，详见 _is_ask_content_valid）：
 #   1. 禁止再出现 <ask>（防嵌套标签把两段之间的正文一起吃掉）
 #   2. 长度封顶 _ASK_MAX_CONTENT_LEN（追问是一句话，跨段落的超长"内容"必是误匹配）
 _ASK_MAX_CONTENT_LEN = 120
 _ASK_CONTENT_BODY = rf"(?:(?!<ask>).){{0,{_ASK_MAX_CONTENT_LEN}}}?"
-_ASK_TAG_PATTERN = re.compile(rf"<ask>({_ASK_CONTENT_BODY})</ask>", re.DOTALL)
-# 追问收拢：摘除正文里的 ask 标签（连带行内多余空白），改由末尾区块统一渲染
-_ASK_STRIP_PATTERN = re.compile(rf"[ \t]*<ask>({_ASK_CONTENT_BODY})</ask>[ \t]*", re.DOTALL)
-# 协议块（think / tool / hook / system-reminder / plan / mood / 插件注册 tag）：
-# 这是「非正文」区间，块内的 <ask> 字面量一律不参与收拢 ——
-#   - think / tool：否则会一路吃到文末真追问，把块尾与正文一起摘走；
-#   - hook / system-reminder：块内 <ask> 是**提示词模板示例**，收拢后会变成
-#     用户可见的假追问胶囊（该块本身由 _inject_hook_blocks 整段丢弃）；
-#   - plan / mood 等卡片块：块内 <ask> 属卡片正文，摘走 = 卡片掉字。
-# 区间正则见 _ask_proto_block_pattern()（插件注册 tag 动态并入）。
+_ASK_STRIP_PATTERN = re.compile(
+    rf"(?:^[ \t]*[-*+][ \t]+)?[ \t]*<ask>({_ASK_CONTENT_BODY})</ask>[ \t]*", re.MULTILINE | re.DOTALL
+)
+# 保护协议块中的标签示例与插件正文，动态标签由 _ask_proto_block_pattern 补充。
 _ASK_STATIC_PROTO_TAGS = ("hook", "system-reminder", "plan", "mood")
-# 缩进代码块（4 空格 / Tab）：markdown 的另一种代码块形态，``` 围栏正则
-# （_CODE_BLOCK_PATTERN）覆盖不到 → 文档示例里的 <ask> 会被当追问摘走：
-# 占位词形态还会走「删除且不展示」分支 = 纯丢字。
 _ASK_INDENTED_CODE_PATTERN = re.compile(r"^(?: {4,}|\t)[^\n]*$", re.MULTILINE)
-# 补充保护区间：~~~ 围栏与行内代码（``` 围栏由 _CODE_BLOCK_PATTERN 覆盖）
-_ASK_TILDE_FENCE_PATTERN = re.compile(r"~~~[^\n]*\n.*?~~~", re.DOTALL)
+# 流式片段可能尚未闭合围栏，保护到文本末尾。
+_ASK_FENCE_PATTERN = re.compile(r"^ {0,3}(```|~~~)[^\n]*\n.*?(?:^ {0,3}\1|\Z)", re.MULTILINE | re.DOTALL)
 _ASK_INLINE_CODE_PATTERN = re.compile(r"`[^`\n]{1,80}`")
 # 协议块正则缓存：(标签名元组, 编译结果)。注册 tag 随插件热重载变化，元组变了才重编译。
 _ASK_PROTO_CACHE = None
-# 摘除后可能残留的空列表项（"-" 后无内容）
-_ASK_EMPTY_BULLET_PATTERN = re.compile(r"^[ \t]*[-*+][ \t]*$", re.MULTILINE)
-# 追问区块最多展示条数（模型通常给 1~3 条，超量截断避免卡片尾部过长）
-_ASK_MAX_ITEMS = 4
-# 追问模板占位词：stop 追问预测 hook 的提示词里出现过「<ask>原话</ask>」这类示例，
-# 模型偶尔照抄字面输出成一个假追问项。渲染阶段兜底丢弃，历史消息同样受益。
-_ASK_PLACEHOLDER_TEXTS = frozenset({"原话", "追问", "问题", "xxx", "某问题"})
 _CODE_BLOCK_FINAL_PATTERN = re.compile(r"```")
 # 预编译常用正则
 _LINK_DETECTION_PATTERN = re.compile(r"\[[^\[\]]+\]\([^)\s]+\)")
@@ -1106,10 +1089,10 @@ def _wrap_code_blocks_with_copy_button_web(
         label_class = "dfx-code-lang" if lang else "dfx-code-plain"
         return (
             f'<div class="dfx-code" style="font-size:{_font_size}px">'
-            f'<div class="dfx-code-bar"><span class="{label_class}">{label}</span>'
+            f'<div class="dfx-code-bar" data-copy="{b64_copy}"><span class="{label_class}">{label}</span>'
             f'<button type="button" class="code-btn ci-save" data-action="save_file" data-lang="{escape(lang)}" '
-            f'data-copy="{b64_copy}" data-tooltip="保存本地文件" aria-label="保存本地文件"></button>'
-            f'<button type="button" class="code-btn ci-copy" data-action="copy" data-copy="{b64_copy}" '
+            'data-tooltip="保存本地文件" aria-label="保存本地文件"></button>'
+            '<button type="button" class="code-btn ci-copy" data-action="copy" '
             'data-tooltip="复制代码" aria-label="复制代码"></button></div>'
             f'<div class="code-container"><div class="line-numbers">{line_numbers_text}</div>'
             f'<div class="code-content"><pre>{inner_code_html}</pre></div></div></div>'
@@ -4277,7 +4260,9 @@ _SKELETON_CACHE_MAX = 48
 # v177：单层列表追加时保留已显示的完整条目。
 # v178：多段思考摘要的收起和展开样式。
 # v179：消息分组按需测高，手动折叠遵循桌面减少动效设置。
-_SKELETON_CACHE_VERSION = 179
+# v180：不再缓存旧版追问区块。
+# v181：代码栏共用复制数据，长回复重复测高复用正文摘要。
+_SKELETON_CACHE_VERSION = 181
 
 
 def _js_literal(value) -> str:
@@ -6029,7 +6014,7 @@ def _is_ask_content_valid(content: str) -> bool:
     """判断一段 <ask> 内容是否像真追问（一句话）。
 
     模型偶尔在正文里字面写出 `<ask>` 却把 `</ask>` 留到文末（或写错闭合标签），
-    非贪婪匹配会把两标签之间的整段正文当成"追问内容"摘走并塞进胶囊 —— 表现为
+    非贪婪匹配会把两标签之间的整段正文当成旧版追问隐藏 —— 表现为
     「正文已经渲染出来，最后却整段消失」。这里做结构熔断：超长、跨空行、夹带协议
     标签的一律判为误匹配，保留原文不摘除。
     空内容（<ask></ask>、<ask>   </ask>）仍算合法标签：要摘除，但不产出条目。
@@ -6045,32 +6030,21 @@ def _is_ask_content_valid(content: str) -> bool:
     return not any(t in low for t in ("<ask>", "<think>", "</think>", "<tool>", "</tool>"))
 
 
-def _collect_and_strip_asks(md_text: str) -> tuple[str, list[str]]:
-    """摘出正文里所有 <ask> 内容并移除标签，返回（去 ask 后的文本, 去重后的追问列表）。
-
-    追问由模型分散输出（多数在末尾，也可能夹在段落中）。渲染时全部摘除、按内容
-    去重（保序、忽略空白差异），交给 _build_ask_suggest_block 在文末集中渲染。
-    strip 后空内容（如 <ask></ask>、<ask>   </ask>）直接丢弃。
-
-    ⚠ 两条硬不变量：
-    1. **只摘「像追问」的标签**（判据见 _is_ask_content_valid），宁可残留字面量也不能吞正文；
-    2. **删掉的必须展示出来**——摘除集合 ≡ 文末区块的展示集合。凡是「删了但不上区块」
-       的形态（占位词 / 超出条数上限）一律原样保留，否则就是纯粹的正文丢字。
-    """
+def _strip_legacy_asks(md_text: str) -> str:
+    """隐藏旧版推荐，不改会话原文，也不改代码和插件卡片。"""
     # 流式片段通常没有完整追问，跳过全文围栏、行内代码和协议块扫描。
     if "<ask>" not in md_text or "</ask>" not in md_text:
-        return md_text, []
+        return md_text
 
     # 受保护区间：这些位置里的 <ask> 是示例 / 非正文文本，一律不摘（摘了等于删内容）
-    #   - ``` 围栏（_CODE_BLOCK_PATTERN）与 ~~~ 围栏：代码块内容原样展示
+    #   - 反引号与波浪线围栏，包括尚未闭合的流式片段
     #   - 缩进代码块（4 空格 / Tab）：markdown 的另一种代码块形态
     #   - 行内代码：同理
     #   - 协议块（think/tool/hook/system-reminder/plan/mood/注册 tag）：块内不是正文
     code_spans = [
         (m.start(), m.end())
         for p in (
-            _CODE_BLOCK_PATTERN,
-            _ASK_TILDE_FENCE_PATTERN,
+            _ASK_FENCE_PATTERN,
             _ASK_INDENTED_CODE_PATTERN,
             _ASK_INLINE_CODE_PATTERN,
         )
@@ -6091,81 +6065,18 @@ def _collect_and_strip_asks(md_text: str) -> tuple[str, list[str]]:
     def _in_protected(pos: int) -> bool:
         return any(s <= pos < e for s, e in protected)
 
-    def _ask_key(content: str) -> str:
-        return _MULTIPLE_SPACES_PATTERN.sub(" ", content)
-
-    def _is_placeholder(key: str) -> bool:
-        # 占位词（模型照抄提示词模板）不是真追问：不产出条目。
-        # 但**不删正文**（删了不展示 = 丢字），交给下方 _strip 原样保留。
-        return key.lower() in _ASK_PLACEHOLDER_TEXTS or key.strip("？?。. ") in _ASK_PLACEHOLDER_TEXTS
-
-    items: list[str] = []
-    seen: set[str] = set()
-    found = False
-    for m in _ASK_TAG_PATTERN.finditer(md_text):
-        if _in_protected(m.start()):
-            continue
-        found = True
-        content = m.group(1).strip()
-        if not content:
-            continue
-        # 形态不像追问（超长 / 跨段 / 夹协议标签）→ 疑似误匹配，不收拢也不摘除
-        if not _is_ask_content_valid(content):
-            continue
-        key = _ask_key(content)
-        if _is_placeholder(key):
-            continue
-        if key in seen:
-            continue
-        seen.add(key)
-        items.append(content)
-    # 一个 ask 标签都没有 → 原文返回；有标签但内容全空 → 仍要摘除，避免字面残留
-    if not found:
-        return md_text, []
-
-    # 实际会上文末区块的条目（去重后截断）——只有它们的原文 span 允许被摘除
-    shown_keys = {_ask_key(it) for it in items[:_ASK_MAX_ITEMS]}
-    source = md_text
-
     def _strip(m: re.Match) -> str:
-        # 受保护区间 / 不像追问的匹配：原样保留（宁可残留字面量，也不能吞掉正文）
-        if _in_protected(m.start()) or not _is_ask_content_valid(m.group(1)):
+        if _in_protected(m.start(1)) or not _is_ask_content_valid(m.group(1)):
             return m.group(0)
-        content = m.group(1).strip()
-        # 非空内容但不会上文末区块（占位词 / 超上限）→ 保留原文，杜绝「删除且不展示」
-        if content and _ask_key(content) not in shown_keys:
-            return m.group(0)
-        before = source[m.start() - 1] if m.start() > 0 else ""
-        after = source[m.end()] if m.end() < len(source) else ""
-        # 标签夹在文字中间时留一个空格，避免两个词被直接粘连
+        before = md_text[m.start() - 1] if m.start() else ""
+        after = md_text[m.end()] if m.end() < len(md_text) else ""
         return " " if before.strip() and after.strip() else ""
 
-    md_text = _ASK_STRIP_PATTERN.sub(_strip, md_text)
-    md_text = _ASK_EMPTY_BULLET_PATTERN.sub("", md_text)
-    md_text = re.sub(r"\n{3,}", "\n\n", md_text)
-    return md_text, items[:_ASK_MAX_ITEMS]
-
-
-def _build_ask_suggest_block(items: list[str]) -> str:
-    """把去重后的追问渲染成文末「你可以继续问」区块（点击仍走 context-tag 链路）。"""
-    chips = "".join(
-        f'<span class="context-tag" data-type="ask" data-content="{escape(it)}" data-action="ask">{escape(it)}</span>'
-        for it in items
-    )
-    return (
-        '<div class="ask-suggest">'
-        '<div class="ask-suggest-title"><span class="ask-suggest-dot"></span>你可以继续问</div>'
-        f'<div class="ask-suggest-list">{chips}</div>'
-        "</div>"
-    )
+    return _ASK_STRIP_PATTERN.sub(_strip, md_text)
 
 
 def _inject_context_links(md_text: str) -> str:
-    """将 <ask>文本</ask> 或 [文本](jump/create/generate/view/session) 转换为胶囊样式的追问标签
-
-    注：[文本](ask) 旧格式已废弃，不再识别（残留会渲染成空 markdown 链接）。
-
-    <ask> 不就地渲染：先全文摘除去重，再统一拼到文末的追问区块（只影响卡片渲染）。
+    """将 [文本](jump/create/generate/view/session) 转换为操作胶囊。
 
     session 类型格式：[文本](session|session_id|last_time)
     last_time 如果为空则不显示
@@ -6198,11 +6109,7 @@ def _inject_context_links(md_text: str) -> str:
     if "](" in md_text:
         md_text = _CONTEXT_LINK_PATTERN.sub(replacer, md_text)
 
-    # 追问统一收拢到文末：正文里的 <ask> 全部摘除（去重）后集中渲染成一个区块。
-    md_text, ask_items = _collect_and_strip_asks(md_text)
-    if ask_items:
-        md_text = md_text.rstrip() + "\n\n" + _build_ask_suggest_block(ask_items)
-    return md_text
+    return _strip_legacy_asks(md_text)
 
 
 # ===== _resolve_image_src 模块级常量（避免每次渲染重编译正则+重算路径） =====

@@ -22,7 +22,7 @@ description: plugin.json 字段定义、校验规则、E1 配置契约（config_
 
 安装版用 plugin_workspace 的 check 检查草稿结构。外部市场有单独的发布规范，仅发布时参考 publishing.md。
 
-源码版可执行 `python cli.py plugin check DIR --strict`。对可信的纯服务插件再执行 `python cli.py plugin test DIR --json`，可重复传 `--with-plugin 同级目录` 验证前置插件换代。仅显式启用的独立服务可在 `service_process` 中设置 `lazy`、`idle_timeout_ms` 和 `restart_limit`，默认均关闭。有状态服务休眠前须配齐 `dump_live` 和 `restore_live`。`sandbox` 的实验值 `scoped` 只支持 macOS 源码版纯计算，不能用于不可信代码。原生和 Web 卡片可在源码版使用 `python cli.py plugin preview DIR --out 输出目录` 检查两种宽度。
+源码版可执行 `python cli.py plugin check DIR --strict`。对可信的纯服务插件再执行 `python cli.py plugin test DIR --json`，可重复传 `--with-plugin 同级目录` 验证前置插件换代。仅显式启用的独立服务可在 `service_process` 中设置 `lazy`、`idle_timeout_ms` 和 `restart_limit`，默认均关闭。有状态服务休眠前须配齐 `dump_live` 和 `restore_live`。`sandbox` 的实验值 `scoped` 只支持 macOS 源码版纯计算。`wasi` 用于只读快照内的纯 Python 同步服务，需要宿主预先配置独立运行时 `DRIFOX_WASI_RUNTIME`，可用 `--template wasi` 创建，缺失时拒绝加载。不要假定整个安装流程或其他组件均受隔离。原生和 Web 卡片可在源码版使用 `python cli.py plugin preview DIR --out 输出目录` 检查两种宽度。
 
 ## 字段总表
 
@@ -59,7 +59,11 @@ description: plugin.json 字段定义、校验规则、E1 配置契约（config_
 | `ptc_parallel` | bool | 未声明 | 宿主识别此清单字段，但当前加载器未自动继承。仅对可并行的安全工具显式传 `metadata={"ptc_parallel": True}`，以实际注册结果为准。 |
 | `module_prefixes` | string[] | 无（默认用目录名） | 热重载/卸载时要摘除的模块前缀。插件自己往 `sys.modules` 塞过与目录名不同名的一级包时才需声明 |
 | `reload_paths` | object | 无 | 把插件根下共享 Python 源码的相对路径映射到需重载的组件列表，例如 `{"shared": ["ui", "tools"]}`。按最长路径匹配，不能包含通配符、上级目录或覆盖标准组件路由 |
+| `tool_reload` | string | 完整注册 | 2 到 64 个平铺工具入口各自独立注册和释放时可设为 `"independent"`。需显式声明 `capabilities` 数组并配置下方入口表，或使用无配置的 `capabilities: []` 模式。监听保存可保留未改动的注册项，手动重载仍完整注册 |
+| `tool_entry_capabilities` | object | 插件级池 | 按工具文件名去掉后缀逐个列出能力 ID 数组，如 `{"task_tools":["state.kv"]}`。必须覆盖全部入口，公开能力也要列出。仅收窄宿主注入的能力，不扩大插件授权。可独立于 `tool_reload` 使用 |
 | `independent_providers` | bool | false | 仅当各服务商入口互不依赖时开启。只改独立入口可保留其它服务商实例。清单、辅助文件或文件集合变化时完整重载本插件的服务商 |
+
+**工具按需加载无需额外声明。** 保持普通 `register(registry)`，直接将同模块的同步函数传给 `registry.register(..., impl=handler, danger=...)`。仅执行时需要的大型依赖可放在函数内导入。宿主按可识别的定义自动拆分和回收实现。无需为了按需加载而填写 `tool_reload` 或 `tool_entry_capabilities`，原有授权和危险等级要求保持不变。
 
 ### `components` 子字段
 
@@ -255,6 +259,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `session.focus` | 激活指定窗口并切换到指定 `session_id` | ui |
 | `input.read` | 输入框文本与附件列表 | **ui** |
 | `input.subscribe` | 订阅输入框编辑和补全事件 | **ui** |
+| `input.suggest` | 在空输入框提供可采纳的续写建议 | **ui** |
 | `input.write` | 写入输入框文本 | **ui** |
 | `agent.read` | agent 列表/提示词/管理器 | ui, tool |
 | `subagent.run` | 派生子智能体 | tool |

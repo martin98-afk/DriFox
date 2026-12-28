@@ -90,7 +90,22 @@ def test_first_hover_prepares_hidden_settings_and_model_popup(ui_app, qtbot):
     qtbot.waitUntil(popup.isHidden)
 
 
-def test_settings_with_workbench_preview_dock_and_drag(ui_app, qtbot):
+@pytest.fixture
+def restore_workbench_layout(ui_app):
+    tm = ui_app["tm"]
+    old_size, was_docked = tm.size(), tm.is_workbench_visible()
+    try:
+        yield
+    finally:
+        # 先还原可用宽度，避免在测试用的窄窗里重新停靠工作台，误折叠后续用例的历史侧栏。
+        restore_sidebar = not was_docked and getattr(tm, "_sidebar_auto_collapsed_by_workbench", False)
+        tm.resize(old_size)
+        tm.set_workbench_visible(was_docked, animate=False, persist=False, auto=False)
+        if restore_sidebar:
+            assert not tm._tab_panel._collapsed, "关闭工作台后应恢复被自动收起的历史侧栏"
+
+
+def test_settings_with_workbench_preview_dock_and_drag(ui_app, qtbot, restore_workbench_layout):
     from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt
     from PyQt5.QtGui import QMouseEvent
 
@@ -143,7 +158,7 @@ def test_settings_with_workbench_preview_dock_and_drag(ui_app, qtbot):
 
 
 @pytest.mark.parametrize("docked", [True, False])
-def test_settings_reveal_paints_exposed_scroll_surfaces(ui_app, qtbot, monkeypatch, docked):
+def test_settings_reveal_paints_exposed_scroll_surfaces(ui_app, qtbot, monkeypatch, docked, restore_workbench_layout):
     """直接读取已合成的帧。控件 grab 会补画漏掉的内容，掩盖旧对话和阴影残留。"""
     from PyQt5.QtCore import QRect
     from PyQt5.QtGui import QImage
@@ -154,7 +169,6 @@ def test_settings_reveal_paints_exposed_scroll_surfaces(ui_app, qtbot, monkeypat
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     tm, app = ui_app["tm"], ui_app["app"]
     qtbot.waitUntil(lambda: not ui_app["chat_window"]._initialization_in_progress, timeout=30000)
-    old_size, was_docked = tm.size(), tm.is_workbench_visible()
     tm.resize(1100, 800)
     tm.set_workbench_visible(docked, animate=False, persist=False, auto=False)
     host = tm._settings_fullwindow_host
@@ -223,5 +237,3 @@ def test_settings_reveal_paints_exposed_scroll_surfaces(ui_app, qtbot, monkeypat
                 tm._settings_fullwindow_card._on_close()
         marker.hide()
         marker.deleteLater()
-        tm.set_workbench_visible(was_docked, animate=False, persist=False, auto=False)
-        tm.resize(old_size)

@@ -99,6 +99,54 @@ def _schedule(loop, coroutine, *, eager=True):
     return task
 
 
+class _Cleanup:
+    """提前释放由作用域托管。取消任一等待者，都不会取消实际清理。"""
+
+    __slots__ = ("owner", "callback", "running", "waiter")
+
+    def __init__(self, owner, callback):
+        self.owner = owner
+        self.callback = callback
+        self.running = False
+        self.waiter = None
+
+    async def __call__(self):
+        if self.owner is None:
+            return
+        if not self.running:
+            run = self.owner
+            # 从逆序栈移入任务表。卸载会等待这些任务，不会强行取消清理器。
+            options: dict[str, Any] = {"eager_start": False}
+            task = asyncio.create_task(self.drain(), **options)
+            self.running = task
+            if not run.signal.is_set():
+                run.stack.pop(self)
+                run.tasks[task] = False
+                task.add_done_callback(run._done)
+            self.waiter = task
+        elif self.running is asyncio.current_task():
+            return
+        elif self.waiter is None:
+            # 卸载正在原地清理时，只有并发等待者才需要额外的 Future。
+            self.waiter = asyncio.get_running_loop().create_future()
+        await asyncio.shield(self.waiter)
+
+    async def drain(self):
+        self.running = asyncio.current_task()
+        try:
+            await invoke(self.callback)
+        except BaseException as exc:
+            if self.waiter is not None and self.waiter is not self.running:
+                self.waiter.set_exception(exc)
+                self.waiter.exception()
+            raise
+        else:
+            if self.waiter is not None and self.waiter is not self.running:
+                self.waiter.set_result(None)
+        finally:
+            self.callback = self.owner = self.running = self.waiter = None
+
+
 class Execution:
     """一次激活拥有独立的取消信号、任务和异步清理栈。"""
 
@@ -106,7 +154,7 @@ class Execution:
         self.ctx = ctx
         self.signal = asyncio.Event()
         self.tasks = {}
-        self.stack = []
+        self.stack: dict[_Cleanup, None] = {}
         self.batch: Any = None
         self.errors = []
         self.dependencies = set()
@@ -147,16 +195,9 @@ class Execution:
             raise RuntimeError("插件已卸载")
         if not callable(cleanup):
             raise TypeError("异步资源需要可调用的清理函数")
-        action = cleanup
-
-        async def release():
-            nonlocal action
-            if action is not None:
-                cb, action = action, None
-                await invoke(cb)
-
-        self.stack.append(release)
-        return release
+        release = _Cleanup(self, cleanup)
+        self.stack[release] = None
+        return release.__call__
 
     async def close(self):
         self.signal.set()
@@ -183,7 +224,11 @@ class Execution:
             failures = []
             while self.stack:
                 try:
-                    await self.stack.pop()()
+                    item = self.stack.popitem()[0]
+                    if item.running:
+                        await item()
+                    elif item.owner is not None:
+                        await item.drain()
                 except asyncio.CancelledError as exc:
                     error = RuntimeError("插件清理被取消")
                     error.__cause__ = exc

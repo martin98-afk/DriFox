@@ -157,6 +157,8 @@ def test_fetch_button_tracks_current_connection(qtbot, monkeypatch):
     assert not card._fetch_running
     events = [event for event in card._section.events if event[0] == "__setActionState"]
     assert [args[1] for _, args in events] == [True, False]
+    card._on_fetch_success(["example-model"])
+    assert ("__setStatus", ("pe:fetch_result", "获取到 1 个模型，列表中已有全部模型。")) in card._section.events
     card._set_fetch_running(True)
     card._write_value("pe:field:api_url", "http://127.0.0.1:8080")
     assert not card._fetch_running

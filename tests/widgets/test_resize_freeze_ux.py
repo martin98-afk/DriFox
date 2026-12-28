@@ -50,15 +50,16 @@ def test_skeleton_has_css_rules_and_version_bump():
 
 # ── card_viewers：挂接顺序 / 复位 / 幂等 / 静默 ────────────────
 
-def test_resize_event_hooks_before_streaming_early_return():
+def test_width_resize_freezes_and_remeasures_during_streaming():
     src = _read(_VIEWERS)
     m = re.search(r"def resizeEvent\(self, event\):.*?(?=\n    def )", src, re.S)
     assert m, "resizeEvent 找不到"
     body = m.group(0)
     hook = body.find("self._set_doc_resizing(True)")
     assert hook >= 0, "resizeEvent 未挂冻结态"
-    early = body.find("if self._streaming:")
-    assert early > hook >= 0, "冻结挂接必须先于 _streaming 早退（流式期拖窗同样要冻结）"
+    measure = body.find("self.sync_body_max_height()")
+    assert measure > hook >= 0, "调宽时应先冻结再复测"
+    assert "if self._streaming:" not in body[:measure], "流式期拖窗也要冻结和复测"
     assert "self._doc_resize_quiet_timer.start()" in body, "静默定时器未随 resize 重启"
 
 

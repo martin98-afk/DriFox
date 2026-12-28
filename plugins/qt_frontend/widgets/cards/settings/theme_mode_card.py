@@ -18,39 +18,17 @@
 from __future__ import annotations
 
 import math
-import re
 import weakref
 
-from PyQt5.QtCore import QEasingCurve, QPointF, QRectF, QSize, Qt, QVariantAnimation, pyqtSignal
+from PyQt5.QtCore import QPointF, QRectF, QSize, Qt, QVariantAnimation, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
 from PyQt5.QtWidgets import QWidget
 from ....qt.cards import SettingCard
 
 from ....utils import theme_mode
-from ....utils.design_tokens import Colors, scale_font_size
+from ....utils.design_tokens import Animations, Colors, qcolor_from_token, scale_font_size
+from ....utils.motion import retarget
 from ....utils.appearance import get_icon
-
-
-def _color(spec: str, fallback: str = "#ffffff") -> QColor:
-    """Colors token（hex / rgba()）→ QColor；非法值回退，绝不返回无效色"""
-    text = str(spec or "").strip()
-    match = re.match(r"rgba?\(([^)]+)\)", text)
-    if match:
-        parts = [part.strip() for part in match.group(1).split(",")]
-        try:
-            alpha = float(parts[3]) if len(parts) > 3 else 1.0
-            if alpha > 1.0:  # 0~255 写法
-                alpha /= 255.0
-            return QColor(
-                int(float(parts[0])),
-                int(float(parts[1])),
-                int(float(parts[2])),
-                int(max(0.0, min(1.0, alpha)) * 255),
-            )
-        except Exception:
-            return QColor(fallback)
-    parsed = QColor(text)
-    return parsed if parsed.isValid() else QColor(fallback)
 
 
 def _with_alpha(color: QColor, alpha: float) -> QColor:
@@ -106,20 +84,9 @@ class ThemeModeSelector(QWidget):
         self._mode = theme_mode.MODE_AUTO
         self._hover_index = -1
         self._indicator_rect = QRectF()
-        self._seg_widths: list = []
         self._anim = QVariantAnimation(self)
-        self._anim.setDuration(240)
-        self._anim.setEasingCurve(QEasingCurve.OutCubic)
         self._anim.valueChanged.connect(self._on_anim_value)
-        # 颜色过渡：切走段淡出、新段淡入（与指示器滑动同拍，避免"硬跳"）
-        self._fade = QVariantAnimation(self)
-        self._fade.setDuration(200)
-        self._fade.setEasingCurve(QEasingCurve.OutCubic)
-        self._fade.setStartValue(0.0)
-        self._fade.setEndValue(1.0)
-        self._fade.valueChanged.connect(self._on_fade_value)
-        self._fade_progress = 1.0
-        self._fade_index = -1
+        self._weights = (1.0, 0.0, 0.0)
         self.setMouseTracking(True)
         self.setCursor(Qt.PointingHandCursor)
         self.setFocusPolicy(Qt.StrongFocus)
@@ -144,21 +111,11 @@ class ThemeModeSelector(QWidget):
         if mode not in [key for key, _ in self._SEGMENTS]:
             return
         changed = mode != self._mode
-        previous_index = self._active_index()
         self._mode = mode
         # ★ 只有真的换段才重定位：点击后配置回写会再调一次 set_mode(同值)，
         # 若无条件 _move_indicator(animate=False) 会把刚起步的滑动动画瞬杀
         if changed or not self._indicator_rect.isValid():
             self._move_indicator(animate=animate and changed)
-            if changed and animate:
-                self._fade_index = previous_index
-                self._fade_progress = 0.0
-                self._fade.stop()
-                self._fade.start()
-            else:
-                self._fade_index = -1
-                self._fade_progress = 1.0
-        self.update()
         if changed and emit:
             self.modeChanged.emit(mode)
 
@@ -208,7 +165,6 @@ class ThemeModeSelector(QWidget):
         self.setFixedHeight(scale_font_size(26 if self._compact else 28))
         self._ideal_width = ideal
         self._min_width = self.minimumWidth()
-        self._seg_widths = [self.width() / float(count)] * count
         self.updateGeometry()
 
     def sizeHint(self):
@@ -227,8 +183,6 @@ class ThemeModeSelector(QWidget):
 
     def resizeEvent(self, event):
         # 父布局压缩/拉伸后重新均分，并钉住指示器（尺寸变化不播动画，避免抖动）
-        count = len(self._SEGMENTS)
-        self._seg_widths = [max(1.0, (self.width() - 4.0) / count)] * count
         self._move_indicator(animate=False)
         super().resizeEvent(event)
 
@@ -252,9 +206,9 @@ class ThemeModeSelector(QWidget):
 
         radius = self.height() / 2.0
         outer = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        border = _color(Colors.BORDER, "#3d3d3d")
+        border = qcolor_from_token(Colors.BORDER)
         painter.setPen(QPen(_with_alpha(border, 0.65), 1))
-        painter.setBrush(_color(Colors.HOVER_BG, "rgba(255,255,255,0.08)"))
+        painter.setBrush(qcolor_from_token(Colors.HOVER_BG))
         painter.drawRoundedRect(outer, radius, radius)
 
         rects = self._segment_rects()
@@ -263,15 +217,15 @@ class ThemeModeSelector(QWidget):
         # hover 段：只给未选中段，选中段靠指示器表达
         if 0 <= self._hover_index < len(rects) and self._hover_index != active:
             painter.setPen(Qt.NoPen)
-            painter.setBrush(_with_alpha(_color(Colors.HOVER_BG, "rgba(255,255,255,0.08)"), 0.9))
+            painter.setBrush(qcolor_from_token(Colors.HOVER_BG))
             painter.drawRoundedRect(
                 rects[self._hover_index].adjusted(2, 2, -2, -2), radius - 2, radius - 2
             )
 
         # 滑动指示器
         if self._indicator_rect.isValid() and not self._indicator_rect.isEmpty():
-            fill = _color(Colors.SELECTED_BG, "rgba(255,255,255,0.18)")
-            edge = _with_alpha(_color(Colors.TEXT_PRIMARY, "#ffffff"), 0.22)
+            fill = qcolor_from_token(Colors.SELECTED_BG)
+            edge = _with_alpha(qcolor_from_token(Colors.TEXT_ACCENT), 0.55)
             painter.setPen(QPen(edge, 1))
             painter.setBrush(fill)
             painter.drawRoundedRect(
@@ -281,24 +235,16 @@ class ThemeModeSelector(QWidget):
             )
 
         # 各段图标 + 文字
-        font = self._text_font()
-        metrics = QFontMetrics(font)
+        if not self._compact:
+            font = self._text_font()
+            painter.setFont(font)
+            metrics = QFontMetrics(font)
+            gap = float(scale_font_size(3))
         icon_size = float(scale_font_size(11 if self._compact else 10))
-        gap = float(scale_font_size(3))
+        base = qcolor_from_token(Colors.TEXT_PRIMARY)
         for index, ((key, label), rect) in enumerate(zip(self._SEGMENTS, rects)):
-            selected = index == active
-            # 未选中态用 TEXT_PRIMARY 降透明度派生：部分主题的 text_secondary
-            # 只有 0.5~0.6 alpha，叠在同样偏暗的轨道上，细线图标（太阳）几乎
-            # 看不见（真机截图只剩两个图标）。
-            base = _color(Colors.TEXT_PRIMARY, "#ffffff")
-            if selected:
-                color = _with_alpha(base, 0.78 + 0.22 * self._fade_progress)
-            elif index == self._fade_index:
-                color = _with_alpha(base, 1.0 - 0.22 * self._fade_progress)
-            elif index == self._hover_index:
-                color = _with_alpha(base, 0.95)
-            else:
-                color = _with_alpha(base, 0.78)
+            opacity = 0.78 + 0.22 * self._weights[index]
+            color = _with_alpha(base, max(0.95, opacity) if index == self._hover_index else opacity)
 
             if self._compact:
                 icon_rect = QRectF(
@@ -316,7 +262,6 @@ class ThemeModeSelector(QWidget):
             icon_rect = QRectF(start_x, rect.center().y() - icon_size / 2.0, icon_size, icon_size)
             self._draw_icon(painter, key, icon_rect, color)
 
-            painter.setFont(font)
             painter.setPen(color)
             painter.drawText(
                 QRectF(start_x + icon_size + gap, rect.top(), text_width + 2.0, rect.height()),
@@ -325,7 +270,7 @@ class ThemeModeSelector(QWidget):
             )
 
         if self.hasFocus():
-            painter.setPen(QPen(_with_alpha(_color(Colors.TEXT_ACCENT, "#f59e0b"), 0.8), 1))
+            painter.setPen(QPen(_with_alpha(qcolor_from_token(Colors.TEXT_ACCENT), 0.8), 1))
             painter.setBrush(Qt.NoBrush)
             painter.drawRoundedRect(outer.adjusted(1.0, 1.0, -1.0, -1.0), radius - 1, radius - 1)
 
@@ -392,28 +337,32 @@ class ThemeModeSelector(QWidget):
     # ── 交互 ──────────────────────────────────────────────
 
     def _on_anim_value(self, value) -> None:
-        self._indicator_rect = QRectF(value)
-        self.update()
-
-    def _on_fade_value(self, value) -> None:
-        self._fade_progress = float(value)
+        # 位移和三个图标的明暗共用一个进度，连点换向时从屏幕上的当前帧续接。
+        self._indicator_rect.moveLeft(self._start_x + (self._end_x - self._start_x) * value)
+        self._weights = tuple(
+            start + (end - start) * value for start, end in zip(self._start_weights, self._end_weights)
+        )
         self.update()
 
     def _move_indicator(self, *, animate: bool) -> None:
-        rects = self._segment_rects()
-        if not rects:
-            return
-        index = min(self._active_index(), len(rects) - 1)
-        target = rects[index].adjusted(2.5, 2.5, -2.5, -2.5)
-        if not animate or not self._indicator_rect.isValid() or self._indicator_rect.isEmpty():
-            self._anim.stop()
-            self._indicator_rect = target
-            self.update()
-            return
+        index = self._active_index()
+        target = self._segment_rects()[index].adjusted(2.5, 2.5, -2.5, -2.5)
+        self._end_weights = tuple(float(i == index) for i in range(len(self._SEGMENTS)))
+        if animate and self.isVisible() and self._indicator_rect.size() == target.size():
+            self._start_weights = self._weights
+            self._start_x = self._indicator_rect.x()
+            self._end_x = target.x()
+            if retarget(self._anim, 0.0, 1.0, duration=Animations.EXPAND_MS, epsilon=1 / 255):
+                return
         self._anim.stop()
-        self._anim.setStartValue(self._indicator_rect)
-        self._anim.setEndValue(target)
-        self._anim.start()
+        self._indicator_rect = target
+        self._weights = self._end_weights
+        self.update()
+
+    def hideEvent(self, event):
+        self._hover_index = -1
+        self._move_indicator(animate=False)
+        super().hideEvent(event)
 
     def _activate(self, index: int) -> None:
         if not 0 <= index < len(self._SEGMENTS):

@@ -102,6 +102,11 @@ def test_revisit_checks_both_contents_and_theme(tmp_path, monkeypatch):
     for path, state in zip((target, backup), states):
         write_text_keep_eol(path, "alt")
         os.utime(path, ns=(state[1], state[1]))
+        # 排队中的旧请求必须失效，重新选择文件时会获取新快照。
+        if file_undo_review._file_state(path) != state:
+            with pytest.raises(OSError):
+                visit()
+        states = [file_undo_review._file_state(p) for p in (target, backup)]
         visit()
     assert len(cache) == 3 and calls[-2:] == [("alt", "old", True), ("alt", "alt", True)]
     write_text_keep_eol(backup, "changed")

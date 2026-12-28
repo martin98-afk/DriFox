@@ -58,7 +58,17 @@ def save_link(owner, address):
             output.cancelWriting()
         active = False
         update_download_state(download_id, state, written, written if state == "finished" else -1)
-        owner._set_status("下载完成" if state == "finished" else "下载失败")
+        if state == "finished":
+            owner._set_status("下载完成")
+        else:
+            code = reply.attribute(QNetworkRequest.HttpStatusCodeAttribute)
+            if code and code >= 400:
+                reason = "找不到文件（404）" if code == 404 else f"服务器返回 {code}"
+            elif reply.error() != QNetworkReply.NoError:
+                reason = reply.errorString()
+            else:
+                reason = output.errorString()
+            owner._set_status(f"下载失败，{reason}")
         owner._refresh_download_panel()
         reply.deleteLater()
 

@@ -55,13 +55,21 @@ def needs_tool_projection(message: Dict[str, Any]) -> bool:
 
 def prefix_digest(messages: list[dict], count: int) -> str:
     """校验摘要覆盖的原文。忽略时间、头像、耗时等 UI 后补字段，编辑正文或工具调用必失效。"""
+    return prefix_digests(messages, {count})[count]
+
+
+def prefix_digests(messages: list[dict], offsets: set[int]) -> dict[int, str]:
+    """一次遍历校验多个历史位置，避免每个工具组重新扫描长会话。"""
+    results = {}
     # 与落库和发送使用同一规范化规则，流式工具调用可能带有空签名、缩进 JSON 或字典参数。
     from ..core.conversation import message_content as engine_messages
 
     # 一次校验共用编码器，仍按消息逐条处理，保持旧检查点字节格式和内存上限。
     encode = json.JSONEncoder(ensure_ascii=False, sort_keys=True, default=str).encode
     digest = hashlib.sha256()
-    for i in range(count):
+    if 0 in offsets:
+        results[0] = digest.hexdigest()
+    for i in range(max(offsets, default=0)):
         msg = messages[i]
         role = msg.get("role")
         raw_calls = msg.get("tool_calls")
@@ -82,7 +90,9 @@ def prefix_digest(messages: list[dict], count: int) -> str:
         if role == "user" and isinstance(params, dict) and params:
             fields += (list(params.items()),)
         digest.update(encode(fields).encode("utf-8"))
-    return digest.hexdigest()
+        if i + 1 in offsets:
+            results[i + 1] = digest.hexdigest()
+    return results
 
 
 def checkpoint_matches(messages: list[dict], cache: dict) -> bool:

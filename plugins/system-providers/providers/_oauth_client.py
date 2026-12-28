@@ -213,13 +213,25 @@ class CallbackServer:
                 outer._params = {
                     k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()
                 }
+                # 此时只收到回调，账号是否可用还取决于后续校验与换取凭据。
+                if outer._params.get("error") == "access_denied":
+                    title, detail = "未授予访问权限", "此次登录未完成。可以关闭此页，回到 DriFox 重新授权。"
+                elif outer._params.get("error") or not outer._params.get("code"):
+                    title, detail = "登录未完成", "未收到有效授权码。请回到 DriFox 查看原因并重试。"
+                else:
+                    title, detail = "已收到授权码", "请回到 DriFox 查看登录结果。此页面可以关闭。"
                 body = (
-                    "<html><body style='font-family:sans-serif'>"
-                    "<h3>DriFox 登录已完成</h3><p>可以关闭此窗口并回到 DriFox。</p>"
-                    "</body></html>"
+                    '<!doctype html><html lang="zh-CN"><meta charset="utf-8">'
+                    '<meta name="viewport" content="width=device-width, initial-scale=1">'
+                    f'<title>DriFox · {title}</title><style>'
+                    ':root{color-scheme:light dark}body{margin:0;display:grid;place-items:center;min-height:100vh;'
+                    'font:16px/1.6 system-ui,sans-serif}main{padding:32px;max-width:28em}'
+                    'strong{color:#e36b29}h1{font-size:24px;margin:12px 0}p{margin:0}</style>'
+                    f'<main><strong>DriFox</strong><h1>{title}</h1><p>{detail}</p></main></html>'
                 ).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)

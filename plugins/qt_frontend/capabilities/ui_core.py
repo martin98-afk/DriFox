@@ -711,6 +711,104 @@ def _input_read(host: Any):
     return read
 
 
+def _input_suggest(host: Any, ctx: Any):
+    """为一次异步预测保留空输入框。返回只能展示建议的回调，失效后不可重用。
+
+    永远只操作 window_id 对应窗口自己的 input_area；会话切走或窗口销毁即失效，
+    避免跨窗口 / 跨会话串台。
+    """
+    from drifox_zero.capabilities.injection import BoundResource
+    from PyQt5 import sip
+
+    def begin(*, window_id: str, session_id: str, on_close=None, allow_draft=False):
+        window_id = str(window_id or "")
+        session_id = str(session_id or "")
+        target_host = host
+        if not window_id:
+            return None
+        if str(getattr(host, "_window_id", "") or "") != window_id:
+            target_host = _resolve_window_by_id(window_id)
+            if target_host is None:
+                tm = _resolve_tab_window()
+                for w in ((getattr(tm, "_windows", None) or []) if tm is not None else ()):
+                    if getattr(w, "_window_id", None) == window_id:
+                        target_host = w
+                        break
+        if target_host is None or getattr(target_host, "_is_destroyed", False):
+            return None
+        area = getattr(target_host, "input_area", None)
+
+        def eligible():
+            try:
+                return (
+                    area is not None
+                    and not sip.isdeleted(area)
+                    and not getattr(target_host, "_is_destroyed", False)
+                    and area is getattr(target_host, "input_area", None)
+                    and window_id == getattr(target_host, "_window_id", None)
+                    and session_id == getattr(target_host, "_current_session_id", None)
+                    and not getattr(target_host, "_attachments", None)
+                )
+            except RuntimeError:
+                return False
+
+        # 默认只在空输入框发起。恢复已有推荐时可以先缓存，清空草稿后再展示。
+        if not session_id or not eligible():
+            return None
+        try:
+            if not area.can_suggest() and not (allow_draft and area.can_suggest(allow_draft=True)):
+                return None
+        except RuntimeError:
+            return None
+        backend = getattr(target_host, "backend", None)
+        if backend is not None:
+            snapshot = backend.session_snapshot(session_id)
+            if any(snapshot.get(k) for k in ("running", "queued", "pending")):
+                return None
+        area.dismiss_suggestion()
+        rejected = False
+
+        def release():
+            if not sip.isdeleted(area) and area._suggestion_close is close:
+                area._suggestion_close = None
+                area.set_suggestion_text("")
+                try:
+                    area.destroyed.disconnect(close)
+                except (TypeError, RuntimeError, ValueError):
+                    pass
+
+            if on_close is not None:
+                try:
+                    on_close(rejected)
+                except Exception as exc:
+                    logger.debug(f"[Capability] input.suggest on_close 处理异常: {exc}")
+
+        dispose = BoundResource(ctx, "input.suggest", release).close
+
+        def close(*_, dismissed=False):
+            nonlocal rejected
+            rejected = bool(dismissed)
+            dispose()
+
+        area._suggestion_close = close
+        area.destroyed.connect(close)
+
+        def show(text: str) -> bool:
+            if not eligible() or area._suggestion_close is not close:
+                close()
+                return False
+            text = text.strip()
+            if not text or len(text) > 160 or not text.isprintable():
+                close()
+                return False
+            area.set_suggestion_text(text)
+            return True
+
+        return show
+
+    return begin
+
+
 def _input_write(host: Any):
     """写入输入框文本并聚焦（可选追加模式）。
 
@@ -1645,6 +1743,7 @@ def register(registry) -> None:
     registry.register("ui.session_preview", _ui_session_preview, surface="ui", owner="qt_frontend")
     registry.register("input.subscribe", _input_subscribe, surface="ui", owner="qt_frontend")
     registry.register("input.read", _input_read, surface="ui", owner="qt_frontend")
+    registry.register("input.suggest", _input_suggest, surface="ui", owner="qt_frontend")
     registry.register("input.write", _input_write, surface="ui", owner="qt_frontend")
     registry.register("ui.notify", _ui_notify, surface="ui", owner="qt_frontend")
     registry.register("ui.widgets.edge_navigator", _ui_edge_navigator, surface="ui", owner="qt_frontend")

@@ -1,0 +1,46 @@
+{
+  "icon": {"light": "icon.svg", "dark": "icon_dark.svg"},
+  "name": "system-follow-up",
+  "display_name": {"zh": "追问推荐"},
+  "description": "回复完成后，在空输入框中预测下一句话。按 Tab 采纳并编辑，可单独指定生成模型。",
+  "version": "1.2.1",
+  "author": {"name": "DriFoxx Team"},
+  "homepage": "https://github.com/martin98-afk/DriFox",
+  "license": "GPL-3.0-or-later",
+  "type": "system",
+  "api_version": 2,
+  "min_host_version": "0.7.2",
+  "capabilities": [
+    "plugin.config.read",
+    "model.complete",
+    "provider.list",
+    "model.enumerate",
+    "session.read",
+    "session.history",
+    "storage.data_dir",
+    "stream.subscribe",
+    "ui.events",
+    "input.subscribe",
+    "input.suggest"
+  ],
+  "components": {"ui": true},
+  "config_schema": {
+    "title": "追问推荐设置",
+    "fields": [
+      {
+        "key": "follow_up_model",
+        "label": "追问生成模型",
+        "type": "model",
+        "default": "",
+        "description": "留空跟随当前会话模型。预测时会将最近最多 8 轮对话的可见文字发送给所选模型，不含附件和工具结果。"
+      },
+      {
+        "key": "follow_up_catch_up",
+        "label": "打开未生成推荐的历史会话时补齐",
+        "type": "bool",
+        "default": true,
+        "description": "已保存的会话会在本机缓存最近一条推荐，最多 64 个会话。切回时优先恢复，开启后会为没有推荐的历史会话补调模型。"
+      }
+    ]
+  }
+}

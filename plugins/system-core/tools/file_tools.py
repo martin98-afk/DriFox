@@ -30,7 +30,7 @@ from itertools import accumulate, chain, islice, takewhile
 from pathlib import Path
 from typing import Dict, Optional
 
-from drifox_zero.sdk import ToolResult, check_restricted_write
+from drifox_zero.sdk import ToolResult
 
 def _edit_fields(item):
     """只折叠含义唯一的别名，冲突值和混用两种定位方式一律拒绝。"""
@@ -77,24 +77,54 @@ def _normalize_edits(raw):
 
 
 _V2_CACHE = {}
+_V2_LOCK = threading.RLock()
 
 
-def _load_v2(name):
-    """加载同目录 V2 私有模块（不写 sys.modules，避免 AST 守卫拒载）。"""
-    if name in _V2_CACHE:
-        return _V2_CACHE[name]
-    path = Path(__file__).resolve().parent / f"_{name}.py"
-    spec = importlib.util.spec_from_file_location(f"_system_core_{name}", path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"无法加载文件工具模块：{name}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    _V2_CACHE[name] = module
-    return module
+class _LazyEngine:
+    """冷启动只固定本代源码。延迟初始化时不能读到下一次保存的实现。"""
+
+    def __init__(self, name, target):
+        self.name = name
+        self.target = target
+        self.path = Path(__file__).resolve().with_name(f"_{name}.py")
+        if self.path.is_symlink() or not self.path.is_file():
+            raise ImportError(f"无法加载文件工具模块：{name}")
+        raw = self.path.read_bytes()
+        compiler = getattr(globals().get("__loader__"), "source_to_code", None)
+        self.code = (
+            compiler(raw, str(self.path))
+            if compiler is not None
+            else compile(raw, str(self.path), "exec", dont_inherit=True)
+        )
+
+    def load(self):
+        with _V2_LOCK:
+            if self.name not in _V2_CACHE:
+                spec = importlib.util.spec_from_file_location(f"_system_core_{self.name}", self.path)
+                if spec is None or spec.loader is None:
+                    raise ImportError(f"无法加载文件工具模块：{self.name}")
+                module = importlib.util.module_from_spec(spec)
+                exec(self.code, vars(module))
+                _V2_CACHE[self.name] = module
+                globals()[self.target] = module
+                del self.code
+            return _V2_CACHE[self.name]
+
+    def __getattr__(self, name):
+        return getattr(self.load(), name)
 
 
-_edit_engine = _load_v2("file_edit_v2")
-_read_engine = _load_v2("file_read_v2")
+_edit_engine = _LazyEngine("file_edit_v2", "_edit_engine")
+_read_engine = _LazyEngine("file_read_v2", "_read_engine")
+
+
+def __drifox_health__():
+    # 热更必须先验证两个候选，语法或初始化失败时保留仍在工作的入口。
+    for engine in (_edit_engine, _read_engine):
+        if isinstance(engine, _LazyEngine):
+            engine.load()
+    return True
+
 
 # ========== 共享路径工具（同目录 _path_utils.py，下划线前缀 → loader 跳过） ==========
 _path_utils_module = None
@@ -715,6 +745,8 @@ def _write_impl(tool_ctx, **kwargs):
     path = kwargs.get("path", "")
     content = kwargs.get("content")
     try:
+        from drifox_zero.sdk import check_restricted_write
+
         full_path = check_restricted_write(workdir, _resolve(workdir, path))
         # 校验、写入前比对及 diff 均使用锁内读取的同一版原文。
         if not isinstance(content, str) or "\0" in content:
@@ -775,7 +807,8 @@ def _legacy_parts(search, old, new, many=False):
                 if line_end is None:
                     first = _LINE_BREAK.search(current)
                     fallback = first[0] if first else "\n"
-            replacement = _edit_engine._local_endings(new, current[start:stop], fallback or line_end[0])
+            ending = fallback or (line_end[0] if line_end is not None else "\n")
+            replacement = _edit_engine._local_endings(new, current[start:stop], ending)
         yield start, stop, replacement
     if not found:
         raise ValueError("oldString 未找到，请 grep 查独特片段")
@@ -853,8 +886,8 @@ def _unified_diff_fast(a, b, fromfile: str, tofile: str, lineterm: str = "", n: 
     return lines
 
 _SHORT_FIELDS = {
-    "oldString": {"type": "string", "description": "可见范围内唯一的原文"},
-    "newString": {"type": "string", "description": "替换文本，空串删除"},
+    "oldString": {"type": "string", "minLength": 1, "description": "可见范围内唯一的原文"},
+    "newString": {"type": "string", "minLength": 0, "description": "替换文本，空串删除"},
     "replaceAll": {"type": "boolean", "description": "仅替换 ref 可见范围内全部匹配"},
     "identifier": {"type": "boolean", "description": "仅匹配 Python 标识符，排除注释和字符串"},
 }
@@ -1008,6 +1041,7 @@ def _reference_edit(ctx, path, ref, kwargs):
                     f'未提交。保留 path 和 description，加 "resume":"{token}",'
                     f'"corrections":[{{"id":{number},"oldString":"正确原文"}}]。只改原片段，勿扩大到注释等上下文。若扩大须同时传完整 newString'
                 )
+        hint += "。可用 multi_edit 续改，将 corrections 数组作为 edits 传入"
         return ToolResult(False, content=hint, error=f"{note}\n{hint}",
                           data={"transaction": token, "failed_edits": failed, "suggested_corrections": suggested})
     diff, new_ref, count = (entry[1] for entry in details)
@@ -1017,29 +1051,30 @@ def _reference_edit(ctx, path, ref, kwargs):
     return _write_result(ctx, content, diff, ref=new_ref, path=str(path), count=count)
 
 
+# 直调只公开完整的单次替换。批量与按行修改由 multi_edit 接受。
+# 保留旧会话、程序化调用和已安装插件的入参，所有路径仍走同一事务校验。
 _EDIT_SCHEMA = {
     "type": "function",
     "function": {
         "name": "edit",
-        "description": (
-            "改现有文件。用 read 或 grep 已见的唯一原文 oldString + newString，同文件多处合并为一次 edits。省略 ref 合并已读范围，连续改无需重读。"
-        ),
+        "description": "用已读的唯一原文精确替换。删除传空字符串。多处、按行或失败续改可用 multi_edit。",
         "parameters": {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "文件路径"},
                 "ref": {"type": "string", "description": "可选，工具头 ref 限定范围"},
                 **_SHORT_FIELDS,
-                "edits": {"type": "array", "items": {"type": "object"},
-                          "description": "每项用 oldString+newString 或整行 start_line+text，可加 end_line 或原文 anchor。action 默认 replace，删除 delete，insert_before/insert_after 用 line+text"},
-                "resume": {"type": "string", "description": "失败事务号"},
-                "corrections": {"type": "array", "items": {"type": "object"},
-                                "description": "单次替换补读后仅传 id，纠错加 oldString；其他项传 id 和完整修正"},
                 **_desc_param("修复空列表崩溃"),
             },
-            "required": _desc_required(["path"]),
+            "required": _desc_required(["path", "oldString", "newString"]),
         },
     },
+}
+
+
+_EDIT_COMPAT = {
+    "oldString": (("edits",), ("resume", "corrections"), ("old_string",), ("oldstring",), ("oldText",)),
+    "newString": (("edits",), ("resume", "corrections"), ("new_string",), ("newstring",), ("newText",)),
 }
 
 
@@ -1051,6 +1086,8 @@ def _edit_impl(tool_ctx, **kwargs):
         old_string = kwargs.get("oldString", "")
         new_string = kwargs.get("newString", "")
         replace_all = kwargs.get("replaceAll", False)
+        from drifox_zero.sdk import check_restricted_write
+
         full_path = check_restricted_write(workdir, _resolve(workdir, path))
         if not full_path.exists():
             return ToolResult(False, error=f"File not found: {path}")
@@ -1109,7 +1146,7 @@ _MULTI_EDIT_SCHEMA = {
     "function": {
         "name": "multi_edit",
         "description": (
-            "同文件多处修改传 edits。按原文定位，不可重叠，全部成功才写入。省略 ref 合并已读范围。"
+            "同文件批量或按行修改，全部成功才写入。续改带 resume，edits 只传修正项及原序号 id。"
         ),
         "parameters": {
             "type": "object",
@@ -1117,15 +1154,15 @@ _MULTI_EDIT_SCHEMA = {
                 "path": {"type": "string", "description": "文件路径"},
                 "ref": {"type": "string", "description": "可选，工具头 ref 限定范围"},
                 "resume": {"type": "string", "description": "失败事务号"},
-                "corrections": {"type": "array", "items": {"type": "object"},
-                                "description": "单次替换补读后仅传 id，纠错加 oldString；其他项传 id 和完整修正"},
                 "edits": {
                     "type": "array",
+                    "minItems": 1,
                     "description": "短串 oldString+newString 或单行 start_line+text，多行加 end_line",
                     "items": {
                         "type": "object",
                         "properties": {
                             **_SHORT_FIELDS,
+                            "id": {"type": "integer", "minimum": 1, "description": "仅续改时填写原操作序号"},
                             "action": {"type": "string", "enum": ["replace", "insert_before", "insert_after", "delete"]},
                             "start_line": {"type": "integer", "description": "替换/删除起始行"},
                             "end_line": {"type": "integer", "description": "替换/删除末行"},
@@ -1137,9 +1174,20 @@ _MULTI_EDIT_SCHEMA = {
                 },
                 **_desc_param("把 token 估算抽成独立函数并加缓存"),
             },
-            "required": _desc_required(["path"]),
+            "required": _desc_required(["path", "edits"]),
         },
     },
+}
+
+
+# 旧调度器和已保存的 programmatic 脚本仍能提交历史参数。关闭额外字段的嵌套校验也走这一声明。
+_CORRECTIONS = {"type": "array", "minItems": 1, "items": {"type": "object"}}
+_LEGACY_EDIT = {
+    "edits": {"type": "array", "minItems": 1, "items": {"type": "object"}},
+    "resume": {"type": "string", "minLength": 1},
+    "corrections": _CORRECTIONS,
+    **{key: _SHORT_FIELDS["oldString"] for key in ("old_string", "oldstring", "oldText")},
+    **{key: _SHORT_FIELDS["newString"] for key in ("new_string", "newstring", "newText")},
 }
 
 
@@ -1162,6 +1210,12 @@ def _multi_edit_impl(tool_ctx, **kwargs):
     path = kwargs.get("path", "")
     try:
         kwargs = _edit_fields(kwargs)
+        if kwargs.get("resume") and "edits" in kwargs:
+            if "corrections" in kwargs:
+                return ToolResult(False, error="续改只传一组修正项")
+            kwargs["corrections"] = kwargs.pop("edits")
+        from drifox_zero.sdk import check_restricted_write
+
         full_path = check_restricted_write(workdir, _resolve(workdir, path))
         if not full_path.exists():
             return ToolResult(False, error=f"File not found: {path}")
@@ -1937,7 +1991,7 @@ def _scan_repo_impl(tool_ctx, **kwargs):
         if not 0 <= depth_limit <= 32 or not 1 <= budget <= 1000:
             return ToolResult(False, error="max_depth 范围为 0–32，max_entries 范围为 1–1000")
         # 广度优先，先展示根层；限制整个扫描的返回量。
-        pending = deque([(target, 0, "")])
+        pending: deque[tuple[Path | str, int, str]] = deque([(target, 0, "")])
         lines = [f"# {display}"]
         while pending:
             folder, depth, prefix = pending.popleft()
@@ -2180,7 +2234,7 @@ def register(registry):
         summarize=_make_file_summarize("edit"),
         # reconstruct_diff：历史消息 diff 缺失时，渲染层按 operations 参数重建伪 diff
         # （仅 edit 的 operations/anchor/lines 结构支持重建）
-        metadata={"legacy_services": ("window_state",), "permission_arg": "filePath", "reconstruct_diff": True, "discovery_intent": "file_patch", "line_preview": _LinePreview.create, "versioned_write": True},
+        metadata={"legacy_services": ("window_state",), "permission_arg": "filePath", "reconstruct_diff": True, "discovery_intent": "file_patch", "required_alternatives": _EDIT_COMPAT, "legacy_parameters": _LEGACY_EDIT, "line_preview": _LinePreview.create, "versioned_write": True},
     )
     registry.register(
         "multi_edit", _MULTI_EDIT_SCHEMA, impl=_multi_edit_impl,
@@ -2191,7 +2245,7 @@ def register(registry):
         keep_in_content=True,
         preview=_desc_preview(_make_file_preview("multi_edit"), _file_path_tail),
         summarize=_make_file_summarize("multi_edit"),
-        metadata={"legacy_services": ("window_state",), "permission_arg": "filePath", "discovery_intent": "file_batch", "line_preview": _LinePreview.create, "versioned_write": True},
+        metadata={"legacy_services": ("window_state",), "permission_arg": "filePath", "discovery_intent": "file_batch", "required_alternatives": {"edits": (("resume", "corrections"),)}, "legacy_parameters": {"corrections": _CORRECTIONS}, "line_preview": _LinePreview.create, "versioned_write": True},
     )
     registry.register(
         "grep", _GREP_SCHEMA, impl=_grep_impl,

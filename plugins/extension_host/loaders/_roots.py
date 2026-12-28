@@ -131,6 +131,10 @@ def _is_plugin_load_blocked(plugin_name: str, *, log_tag: str) -> bool:
         plugin = pm.get_plugin(plugin_name)
         if plugin is None:
             return False
+        # 三类宿主入口共用此门禁。切换为独立进程时也要撤销先前进程内的注册。
+        manifest = getattr(plugin, "manifest", None)
+        if isinstance(manifest, dict) and {"service_process", "ui_worker", "ui_process"}.intersection(manifest):
+            return True
         return bool(getattr(plugin, "load_blocked", False))
     except Exception as e:
         logger.warning(f"{log_tag} 门禁检查失败，默认放行 {plugin_name}: {e}")

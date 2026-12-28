@@ -493,14 +493,15 @@ mark.hl { background: var(--highlight); color: #fff; border-radius: 3px; padding
     display: flex;
     align-items: center;
     gap: var(--sp-2);
-    max-width: 380px;
+    max-width: min(380px, calc(100vw - 24px));
+    overflow-wrap: anywhere;
     padding: 9px 14px;
     border: 1px solid var(--border);
     border-radius: var(--r-md);
     background: var(--surface);
     box-shadow: var(--shadow-md);
     font-size: .92em;
-    pointer-events: auto;
+    pointer-events: none;
     animation: kit-rise var(--dur-enter) var(--ease-enter);
 }
 .toast[data-tone="ok"] { border-color: color-mix(in srgb, var(--ok) 45%, transparent); }

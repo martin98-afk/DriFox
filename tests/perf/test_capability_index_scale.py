@@ -191,3 +191,48 @@ def test_exact_lookup_filters_only_matching_tools(monkeypatch):
         assert search._alias_index.cache_info().misses == 1
     finally:
         search._alias_index.cache_clear()
+
+
+@pytest.mark.perf
+def test_idle_index_memory(monkeypatch):
+    """单独运行比较 5 万条元数据的空闲留存。RSS 仅记录，断言使用对象生存期。"""
+    import time
+    import weakref
+    from types import SimpleNamespace
+
+    import psutil
+
+    from plugins.tool_runtime.loaders import _deferred_tools as lazy
+    from plugins.tool_runtime.toolkit.capability_index import CapabilityIndex
+
+    monkeypatch.delenv("DRIFOX_CAPABILITY_ENCODER", raising=False)
+    monkeypatch.setattr(lazy, "_IDLE_SECONDS", 0.3)
+    process = psutil.Process()
+
+    def rows():
+        for i in range(50_000):
+            yield SimpleNamespace(
+                name=f"ticket_{i:06}", description="查询工单状态", schema={}, aliases=(), cn_name="", group="support"
+            )
+
+    cache = CapabilityIndex.local
+    cache.cache_clear()
+    try:
+        before = process.memory_info().rss
+        index = cache(rows, 1)
+        assert len(index.keys) == 50_000 and cache(rows, 1) is index
+        used = process.memory_info().rss
+        ref = weakref.ref(index)
+        del index
+        # 其他用例可能已经排了 60 秒的定时器。仅本用例加速时钟后模拟相同的过期检查。
+        time.sleep(0.6)
+        if ref() is not None and hasattr(cache, "expire"):
+            cache.expire(time.monotonic())
+        idle = process.memory_info().rss
+        print("RSS MiB before / used / idle", [round(n / 1048576, 2) for n in (before, used, idle)])
+        if hasattr(cache, "expire"):
+            assert ref() is None and not cache.cache_info().currsize
+        else:
+            assert ref() is not None  # 对照版本
+    finally:
+        cache.cache_clear()

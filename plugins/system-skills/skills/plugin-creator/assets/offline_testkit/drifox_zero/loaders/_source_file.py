@@ -5,7 +5,11 @@ import stat
 from pathlib import Path
 
 
-def read_source(path: Path, limit: int = -1, *, confined: bool = False) -> bytes:
+_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+def read_source(path: Path, limit: int = -1, *, confined: bool = False, private: bool = False) -> bytes:
     """拒绝链接和设备。保存期间若路径被替换，不把前后两份文件当作同一版。"""
     no_links = getattr(os, "O_NOFOLLOW_ANY", 0) if confined else 0
     if confined and not no_links and path.resolve(strict=True) != path:
@@ -13,17 +17,13 @@ def read_source(path: Path, limit: int = -1, *, confined: bool = False) -> bytes
     before = path.lstat()
     if not stat.S_ISREG(before.st_mode):
         raise PermissionError(f"只能加载普通源码文件 {path.name}")
-    flags = (
-        os.O_RDONLY
-        | (no_links or getattr(os, "O_NOFOLLOW", 0))
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_BINARY", 0)
-    )
-    fd = os.open(path, flags)
+    fd = os.open(path, _OPEN_FLAGS | (no_links or _NOFOLLOW))
     try:
         opened = os.fstat(fd)
         if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(before, opened):
             raise PermissionError(f"读取时源码位置已改变 {path.name}")
+        if private and opened.st_nlink != 1:
+            raise PermissionError(f"隔离服务文件不能有其它硬链接 {path.name}")
         if limit >= 0 and min(limit, opened.st_size) <= 256 * 1024 + 1:
             # 清单、入口和预检共用小文件路径。按实际大小多探一个字节，避免为每个入口分配整包预算。
             size = min(limit, opened.st_size)
@@ -39,11 +39,12 @@ def read_source(path: Path, limit: int = -1, *, confined: bool = False) -> bytes
             with os.fdopen(fd, "rb", closefd=False) as stream:
                 source = stream.read(limit)
         after = path.lstat()
-        # Windows 路径 stat 的 st_ctime 是创建时间，fstat 的才是变更时间，跨来源比较永远
-        # 不相等；改在同一句柄上取第二次 fstat 比对（POSIX 同一 inode 语义不变）。
-        current = os.fstat(fd)
+        # POSIX 的 lstat 已包含同一 inode 的变更时间。Windows 的路径时间与句柄
+        # 时间语义不同，必须从同一句柄再次查询。两条路径均检查读后路径身份。
+        current = after if os.name == "posix" else os.fstat(fd)
         if (
-            not os.path.samestat(opened, after)
+            (private and current.st_nlink != 1)
+            or not os.path.samestat(opened, after)
             or opened.st_mtime_ns != after.st_mtime_ns
             or opened.st_size != after.st_size
             or opened.st_ctime_ns != current.st_ctime_ns

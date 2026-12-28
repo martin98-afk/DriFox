@@ -1930,10 +1930,18 @@ def _seatbelt_profile_text(workdir: Path, allow_network: bool, read_only: bool =
     """
     workdir_raw = str(workdir)
     workdir_real = str(workdir.resolve())
-    write_paths = [workdir_raw, workdir_real, "/tmp", "/private/tmp", "/var/folders", "/private/var/folders", "/dev"]
-    if read_only:
-        write_paths = ["/dev/null"]
-    write_rule = " ".join(f"(subpath {json.dumps(p, ensure_ascii=False)})" for p in dict.fromkeys(write_paths))
+    write_paths = ["/dev/null"] if read_only else [workdir_raw, workdir_real, "/dev"]
+    rules = [f"(subpath {json.dumps(p, ensure_ascii=False)})" for p in dict.fromkeys(write_paths)]
+    if not read_only:
+        # 隔离配置的 HOME 可能也在临时区，只有明确授权的工作区可在其中写入。
+        home = Path.home().resolve()
+        for temp in ("/tmp", "/private/tmp", "/var/folders", "/private/var/folders"):
+            rule = f'(subpath "{temp}")'
+            if home.is_relative_to(Path(temp).resolve()):
+                protected = json.dumps(str(home), ensure_ascii=False)
+                rule = f"(require-all {rule} (require-not (subpath {protected})))"
+            rules.append(rule)
+    write_rule = " ".join(rules)
     lines = [
         "(version 1)",
         "(deny default)",

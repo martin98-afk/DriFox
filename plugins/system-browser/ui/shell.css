@@ -24,8 +24,6 @@ svg { width:16px; height:16px; flex-shrink:0; pointer-events:none }
 input { flex:1; min-width:0; padding:0 4px; outline:none }
 .line { display:flex; align-items:center; min-width:0 }
 .ellipsis,.note { text-overflow:ellipsis; overflow:hidden; white-space:nowrap; min-width:0 }
-#notice { background:var(--ink); color:var(--surface); position:absolute; z-index:5; top:4px; left:8px; max-width:calc(100% - 16px); padding:6px 12px; border-radius:8px; pointer-events:none; overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
-#notice:empty { display:none }
 .nav { padding:4px 8px 7px; height:45px; gap:2px; background:var(--surface); border-bottom:1px solid var(--border) }
 .nav>button { padding:0 6px; min-height:30px; border-radius:8px }
 #omnibox { height:33px; min-width:0; margin:0 5px; padding:0 1px 0 10px; flex:1; background:var(--wash); border-radius:16px; border:1px solid transparent; font-size:.95em }

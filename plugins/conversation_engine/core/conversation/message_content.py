@@ -1069,6 +1069,13 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
         normalized["success"] = bool(message.get("success", True))
         if message.get("_context_ingested"):
             normalized["_context_ingested"] = True
+        # 仅保留工具组 ID 和投影类别/指纹，不保存发送副本或临时指令。
+        ids = message.get("_parallel_ids")
+        if isinstance(ids, list) and len(ids) >= 2 and all(isinstance(v, str) and v for v in ids):
+            normalized["_parallel_ids"] = list(ids)
+        choice = message.get("_tool_projection")
+        if isinstance(choice, list) and len(choice) == 3 and all(isinstance(v, str) and len(v) <= 64 for v in choice):
+            normalized["_tool_projection"] = list(choice)
         if message.get("round_id"):
             normalized["round_id"] = str(message.get("round_id"))
         if message.get("diff"):

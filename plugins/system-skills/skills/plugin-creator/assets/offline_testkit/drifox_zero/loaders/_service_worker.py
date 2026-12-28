@@ -89,10 +89,34 @@ def serve_restricted(channel, directory, ids):
     serve(channel, directory, ids)
 
 
+def serve_wasi():
+    """仅在客户机内运行。插件的普通打印不能写入宿主协议流。"""
+    from io import BufferedReader
+    from typing import cast
+
+    reader, writer = cast(BufferedReader, sys.stdin.buffer), sys.stdout.buffer
+
+    class Channel:
+        def recv_into(self, view):
+            return reader.readinto(view)
+
+        def sendall(self, data):
+            view = memoryview(data)
+            while view:
+                written = writer.write(view)
+                if not written:
+                    raise EOFError
+                view = view[written:]
+
+    sys.stdout = sys.stderr
+    serve(Channel(), ".", json.loads(Path("_engine/actions.json").read_bytes()))
+
+
 def serve(channel, directory, ids):
     from ._entrypoint import call_entry
 
-    os.chdir(directory)
+    if sys.platform != "wasi":
+        os.chdir(directory)
     sys.dont_write_bytecode = True
     services = Path(directory) / "services"
     spec = importlib.util.spec_from_file_location("_isolated_services", services / "__init__.py")

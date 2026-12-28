@@ -944,7 +944,7 @@ class ProviderEditCard(QWidget):
             parent = TabManagerWindow.get_instance() or self.window()
             InfoBar.success(
                 "已获取",
-                f"{len(self._fetched_models)} 个模型已加入列表（新增 {added} 个，已置顶）",
+                f"新增 {added} 个模型，已置顶" if added else "列表中已有全部模型",
                 parent=parent,
                 duration=3000,
                 position=InfoBarPosition.BOTTOM,

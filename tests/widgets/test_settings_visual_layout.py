@@ -182,3 +182,37 @@ def test_font_menu_scroll_and_external_update(settings_dom, qtbot):
     assert js("document.activeElement.dataset.value==='Font 4' && !menu.scrollTop")
     js("render()")
     assert js("!__activeDropdownCloser && !__menuOpenRepositioners.size")
+
+
+def test_choice_focus_commit_and_rollback(settings_dom, qtbot):
+    view, js = settings_dom
+    view.resize(600, 620)
+    qtbot.waitUntil(lambda: js("window.innerWidth") == 600)
+    assert js("""(() => {
+        const keys = (node,key) => node.dispatchEvent(new KeyboardEvent('keydown', {key, bubbles:true}));
+        const items = document.querySelectorAll('.swatch');
+        items[1].focus();
+        keys(items[1], 'ArrowDown');
+        if (document.activeElement !== items[4] || state.values.theme !== '1') return false;
+        if (items[4].tabIndex !== 0 || items[1].tabIndex !== -1) return false;
+        items[4].blur();
+        if (items[1].tabIndex !== 0 || items[4].tabIndex !== -1) return false;
+        items[1].focus();
+        keys(items[1], 'ArrowDown');
+        keys(items[4], 'Enter');
+        if (state.values.theme !== '4' || items[4].tabIndex !== 0 || items[1].tabIndex !== -1) return false;
+        window.__setValue('theme','2');
+        return items[2].tabIndex === 0 && items[4].tabIndex === -1
+            && items[2].getAttribute('aria-checked') === 'true'
+            && document.querySelectorAll('.swatch[tabindex="0"]').length === 1;
+    })()""")
+    assert js("""(() => {
+        const key = e => new KeyboardEvent('keydown', {key:e,bubbles:true,cancelable:true});
+        const list = makeRadioGroup({key:'opt',options:[{value:'a',input:{key:'text'}},{value:'b'}]},'');
+        document.body.append(list);
+        list.firstChild.click();
+        const field = list.querySelector('input');
+        field.focus();
+        return field.dispatchEvent(key(' ')) && field.dispatchEvent(key('ArrowRight'))
+            && document.activeElement === field && state.values.opt === 'a';
+    })()""")

@@ -24,8 +24,6 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from drifox_zero.sdk import classify_command, needs_shell, run_safe, run_with_shell
-from drifox_zero.sdk import prepare_windows_encoding as _prepare_windows_encoding, smart_decode as _smart_decode, create_quota_job
 from drifox_zero.sdk import ToolResult
 
 # ============================================================
@@ -403,6 +401,8 @@ class TerminalTools:
         tmp_script = None
         job = None
         try:
+            from drifox_zero.sdk import classify_command, needs_shell, run_safe, run_with_shell
+            from drifox_zero.sdk import create_quota_job, prepare_windows_encoding, smart_decode
 
             # 安全分类
             classification = classify_command(command)
@@ -428,7 +428,7 @@ class TerminalTools:
 
             if use_shell:
                 # Path B: 需要 shell 特性（管道、重定向等）
-                cmd = _prepare_windows_encoding(command, self.workdir)
+                cmd = prepare_windows_encoding(command, self.workdir)
                 process = run_with_shell(
                     cmd,
                     start_new_session=own_group,
@@ -494,8 +494,8 @@ class TerminalTools:
                 return ToolResult(False, error=f"Execution error: {comm_error}")
 
             # 智能解码（自动选择 UTF-8 或 GBK）
-            stdout = _smart_decode(stdout_bytes, command).rstrip("\r\n")
-            stderr = _smart_decode(stderr_bytes, command).rstrip("\r\n")
+            stdout = smart_decode(stdout_bytes, command).rstrip("\r\n")
+            stderr = smart_decode(stderr_bytes, command).rstrip("\r\n")
 
             combined = "\n".join(filter(None, [stdout, stderr]))
 
@@ -521,15 +521,17 @@ class TerminalTools:
 
             # Shell 输出压缩（减少 token 消耗）— 压缩模块随工具插件走
             # （plugins/system/tools/_shell_compressor.py，bash 工具实现的一部分）
-            compress = _get_shell_compressor()
             # Git porcelain 的首列空格表示暂存区状态，保留机器可读格式。
             short_status = re.match(r"^\s*git(?:\.exe)?\s+status\b", command, re.I) and re.search(
                 r"(?:--short|--porcelain|-s)\b", command
             )
             if structured or short_status:
                 compressed = combined
+            elif len(combined.strip()) < 50:
+                # 与 _shell_compressor.compress 的短输出分支一致，避免首次执行加载全部规则。
+                compressed = combined.strip()
             else:
-                compressed = compress(command, combined) if combined else ""
+                compressed = _get_shell_compressor()(command, combined)
             content = "Exit code: 0" + (f"\n{compressed}" if compressed else "")
             return ToolResult(True, content=content, data=evidence)
 

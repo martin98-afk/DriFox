@@ -133,3 +133,27 @@ def test_stdio_with_url_stays_stdio_in_form():
     # 显隐也应符合 stdio：command 可见、url 隐藏
     assert card.commandEdit.testAttribute(Qt.WA_WState_Hidden) is False
     assert card.urlEdit.testAttribute(Qt.WA_WState_Hidden) is True
+
+
+def test_json_error_focus_and_layout_are_stable(qtbot):
+    from plugins.qt_frontend.widgets.cards.settings.mcp_setting_card import MCPEditCard
+
+    card = MCPEditCard()
+    qtbot.addWidget(card)
+    card.resize(460, 420)
+    card.show()
+    card._toggle_mode()
+    card.jsonEdit.setPlainText('  {\n "😀": }')
+    before = card._stack.geometry()
+    card._toggle_mode()
+    QApplication.processEvents()
+    assert card._json_mode and card._stack.geometry() == before
+    assert "第 2 行" in card._error.text()
+    assert card.jsonEdit.textCursor().position() == len('  {\n "😀": '.encode("utf-16-le")) // 2
+    card.jsonEdit.setPlainText('{"name":"demo","command":"example"}')
+    assert not card._error.text()
+    card._toggle_mode()
+    assert not card._json_mode and card.nameEdit.text() == "demo"
+    card.commandEdit.clear()
+    card._on_save()
+    assert card.focusWidget() is card.commandEdit

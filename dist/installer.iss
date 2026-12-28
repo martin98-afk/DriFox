@@ -37,7 +37,7 @@ DefaultDirName={autopf}\{#MyAppName}
   #define OutputBaseFilename "Drifox-Windows-Setup-{#MyAppVersion}"
 #endif
 OutputBaseFilename={#OutputBaseFilename}
-Compression=lzma2
+Compression=lzma2/ultra64
 SolidCompression=yes
 SetupIconFile=drifox.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}

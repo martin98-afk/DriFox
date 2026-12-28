@@ -53,6 +53,7 @@ def _reset_card_orchestration(tm):
 def test_initial_collapsed_state(qtbot):
     """初始态（无卡片显示）：wrapper 保持收起、sidebar splitter 不给卡片区分宽"""
     tm = TabManagerWindow.create_instance()
+    tm.complete_construction()
     _reset_card_orchestration(tm)
     for _ in range(3):
         QApplication.processEvents()
@@ -67,10 +68,12 @@ def test_initial_collapsed_state(qtbot):
 def test_left_dock_expands_when_window_shown(qtbot):
     """窗口已 show：toggle 左卡片后 wrapper 展开、splitter 分配宽度、卡片可见"""
     tm = TabManagerWindow.create_instance()
+    tm.complete_construction()
     tm.show()
     qtbot.wait(50)
     wrapper, splitter = _toggle_left_card(tm, "tp-left-shown")
     idx = splitter.indexOf(wrapper)
+    qtbot.waitUntil(lambda: splitter.sizes()[idx] > 0, timeout=1800)
     sizes = splitter.sizes()
     card = next(iter(UIPluginRegistry.get_instance()._card_widget_instances.values()))["tp-left-shown"]
     assert not wrapper.isHidden(), "wrapper 应展开（show）"
@@ -81,8 +84,12 @@ def test_left_dock_expands_when_window_shown(qtbot):
 def test_left_dock_expands_before_window_shown(qtbot):
     """启动时序：窗口未 show 时 toggle，wrapper 仍应记录展开意图（不因祖先隐藏死锁）"""
     tm = TabManagerWindow.create_instance()
+    tm.complete_construction()
+    tm.hide()
+    _reset_card_orchestration(tm)
     wrapper, splitter = _toggle_left_card(tm, "tp-left-noshow")
     idx = splitter.indexOf(wrapper)
+    qtbot.waitUntil(lambda: splitter.sizes()[idx] > 0, timeout=1800)
     sizes = splitter.sizes()
     assert not wrapper.isHidden(), "wrapper 应有展开意图（显式 show 过）"
     assert sizes[idx] > 0, f"splitter 应给左侧 dock 分配宽度，实际 sizes={sizes}"

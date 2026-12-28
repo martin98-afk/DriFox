@@ -331,6 +331,14 @@ class SubAgentSessionCard(BaseSettingsCard):
         self._header_layout.setSpacing(8)
         self.title_label.setMinimumWidth(1)
         self.content_layout.setAlignment(Qt.AlignTop)
+        self._no_task = QLabel(
+            "还没有选中子代理任务\n\n在对话中请助手派发子任务，再点击回复下方的任务行，就能查看进度和会话记录。",
+            self.content_widget,
+        )
+        self._no_task.setWordWrap(True)
+        self._no_task.setAlignment(Qt.AlignCenter)
+        self._no_task.setMinimumWidth(1)
+        self.content_layout.addWidget(self._no_task)
         self._summary_bar = self._build_summary_bar()
         self.layout().insertWidget(self.layout().indexOf(self.scroll_area), self._summary_bar)
         self._assignment = QFrame(self.content_widget)
@@ -717,6 +725,7 @@ class SubAgentSessionCard(BaseSettingsCard):
         # 重置状态（卡片复用：可能切换到另一个任务）
         self._stop_polling()
         self._task_id = task_id
+        self._no_task.hide()
         self._read_task.setChecked(False)
         facade, self._bound_session_id = _current_facade()
         store = getattr(facade, "thread_store", None)
@@ -777,6 +786,7 @@ class SubAgentSessionCard(BaseSettingsCard):
         """清除内容，停止轮询，释放 WebEngine 页面与临时文件"""
         self._stop_polling()
         self._task_id = ""
+        self._no_task.show()
         self._thread_controls.hide()
         self._thread_feedback.hide()
         self._logs = []
@@ -1074,6 +1084,9 @@ class SubAgentSessionCard(BaseSettingsCard):
                          font-size: {scale_font_size(13)}px; }}
         """)
         self._thread_feedback.setStyleSheet(f"{secondary} padding: 4px;")
+        self._no_task.setStyleSheet(
+            f"color: {Colors.REALTIME_TEXT_SECONDARY}; font-size: {scale_font_size(13)}px; padding: 32px 16px;"
+        )
 
     def refresh_style(self):
         super().refresh_style()

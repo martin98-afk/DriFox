@@ -57,6 +57,8 @@ class ReloadContext:
     error: str = ""
     # 只有由文件监听触发的局部更新携带源码路径。空元组表示按组件完整加载。
     source_paths: tuple[Path, ...] = ()
+    # 仅单组件文件编辑可请求增量执行，显式重载始终重新运行所有入口。
+    incremental: bool = False
 
 
 class ComponentReloaderRegistry:

@@ -11,6 +11,46 @@
 
 ## 一、实施台账（2026-11-19 性能批）
 
+### 2026-12-28 · 能力管理与侧栏插件开合
+
+macOS arm64，Python 3.14.6，Qt offscreen 与本地 Servo。测试使用隔离数据目录、完整主窗口和 60 个已发现插件，窗口为 1430 × 820。通过 UI 注册表连续开合能力管理，开启动画。每 4 ms 采样一次左侧卡槽宽度，同时记录能力页的 Qt Resize 事件。下表每版取一次首开、四次重开及五次关闭，重复项取中位数。时间从请求切换开始，含采样误差。
+
+| 观测 | 修改前 | 修改后 |
+| --- | ---: | ---: |
+| 关闭到卡槽开始变窄 | 197.4 ms | 27.4 ms |
+| 关闭到卡槽归零 | 342.4 ms | 169.6 ms |
+| 首开到卡槽达到最终宽度 | 233.7 ms | 232.2 ms |
+| 重开到卡槽达到最终宽度 | 205.5 ms | 212.0 ms |
+| 重开中能力页收到的尺寸变化 | 26 次 | 2 次 |
+
+原先页面隐藏后，空容器先收缩一次，主窗口才开始收起侧栏。现在由主窗口一次完成过渡。普通卡和多页卡展开期间按目标宽度排版，由外框逐帧裁剪，收尾后恢复正常布局。能力管理在文档加载间隙预读技能，隐藏时取消排队的刷新。这一轮未调整开启动画时长，未测得打开总耗时缩短。
+
+随后在同一条件下加入容器调用计数，分别复测第一轮改动、侧栏统一分配尺寸、再按剩余距离调整时长三个版本。每版重复次数与上表相同。
+
+| 能力管理 | 第一轮复测 | 统一布局 | 统一布局并按距离调整时长 |
+| --- | ---: | ---: | ---: |
+| 重开到卡槽达到最终宽度 | 220.0 ms | 219.0 ms | 155.5 ms |
+| 关闭到卡槽归零 | 173.7 ms | 165.6 ms | 137.8 ms |
+| 重开时页面收到的宽度 | 32 → 352 px | 352 px | 352 px |
+| 左侧 / 底部容器执行展开或收起 | 3 / 1 次 | 1 / 0 次 | 1 / 0 次 |
+| 左侧 / 底部尝试恢复记忆尺寸 | 13 / 12 次 | 0 / 0 次 | 0 / 0 次 |
+
+左侧容器此前仍监听旧对话区分隔条，注册表也会同时调度左侧和底部容器。现在容器只上报期望宽度，侧栏在首次显示前按该宽度排版，独立负责内外分隔条。底栏无关的宽度变化不再触发纵向尺寸恢复。总耗时下降主要来自按剩余行程调整动画时长，统一布局主要减少重复工作。宽度记忆由用户拖动更新，避免窄窗口或切换会话时记住临时尺寸。离屏窗口宽度按 740、1024、1430 px 依次重开，卡槽宽度由 240、240、240 px 变为 240、360、360 px。
+
+另用同一离屏主窗口配置，分别在各插件改动前后做定点采样。耗时项各测一次同步回调，不含随后动画。系统清理使用真实工作线程和模拟的 280 ms 慢任务，未删除用户缓存。
+
+| 场景 | 修改前 | 修改后 |
+| --- | ---: | ---: |
+| 扫描 / 清理进行时关闭系统清理 | 283.8 / 282.9 ms | 0.8 / 0.4 ms |
+| 轨迹首次打开 | 127.7 ms | 18.1 ms |
+| 插件扩展隐藏后收到 10 次变更时构建列表 | 10 次 | 0 次 |
+| 助手首次打开刷新记忆 | 3 次 | 1 次 |
+| 多页卡样例重开时收到尺寸变化 | 25 次 | 2 次 |
+
+系统清理隐藏时取消扫描，已确认的清理继续在后台运行。旧扫描结果不能覆盖新结果。轨迹使用平台字体，跳过重复主题刷新，隐藏时暂停定时器。插件扩展再次显示时读取最新列表。助手只处理同一轮事件中最后一次选中项。
+
+数据来自临时采样脚本，未测物理屏幕合成和帧率。行为回归见 `tests/ui/test_left_card_toggle.py`、`tests/ui/test_dock_stack_flow.py` 和 `tests/plugins/` 下的 `test_system_cleaner_scan_lifecycle.py`、`test_agent_trace_refresh_latency.py`、`test_plugin_hub.py`、`assistant_hub/test_assistant_card.py`。
+
 <a id="component-and-tool-output-20261228"></a>
 
 ### 2026-12-28 · 插件细项、工具结果入库和消息卡展开
@@ -4867,4 +4907,32 @@ export QT_QPA_PLATFORM=offscreen DRIFOX_UI_VISIBLE=0 DRIFOX_DATA_DIR="$(mktemp -
 .venv/bin/python -m pytest -q tests/widgets/test_search_windowing.py tests/widgets/test_render_plain_nodes.py
 .venv/bin/python -m pytest -q -m ui tests/ui/test_rapid_session_render.py
 .venv/bin/python -m pytest -qs tests/perf/test_start_search_cost.py tests/perf/test_settings_options.py::test_palette_switch_with_long_names tests/perf/test_ui_feedback_costs.py::test_markdown_conversion
+```
+
+### 2026-12-28 · 外观设置、长回复测高和密集搜索
+
+在 macOS、Python 3.14.6、Qt offscreen 和本地 Servo 上测量。局部对照各启动三个独立进程，取各轮结果的中位数，单位为 ms。
+
+| 操作 | 改动前 | 改动后 |
+| --- | ---: | ---: |
+| 12 张 3840 × 2160 PNG 预览加载期间，8 ms 主线程心跳的最大间隔 | 24.11 | 9.19 |
+| 切页至 12 项预览数据补齐 | 208.47 | 198.25 |
+| 4.8 万字符混排回复完成后，连续 24 次 reportHeight 的脚本耗时中位数 | 0.83 | 0.01 |
+| 5 万条含表情与英文的记录，构建首部、中部、尾部搜索选区，单轮各 13 次 | 4.06 / 4.24 / 4.20 | 2.02 / 2.42 / 1.98 |
+
+先修复外观页首次打开时读取未初始化选项的异常，再对照预览加载。图片在后台串行解码，相同图源共用结果，页面隐藏时暂停派发。外观选项的焦点与选中状态分开，方向键只移动焦点，回车或空格确认。主题切换支持中途反向，倒计时隐藏或结束后停止刷新，两者遵循减少动效设置。
+
+长回复复用内容统计，正文变更后重新计算，布局高度仍按当前尺寸测量。复制与保存共用一份代码数据，样本 HTML 从 401943 减至 379195 字节，正文长度 46308、高度 53083 px 保持相同。搜索按不重叠命中缩小定位范围，保留正则回退和 UTF-16 选区。脚本耗时不包含完整排版和显示。
+
+窄窗停靠工作台会自动收起历史侧栏。设置页覆盖窗口时，关闭工作台可能只恢复分隔条宽度，列表仍处于折叠状态。现已在恢复宽度时同步侧栏状态，并保留手动收起和左卡占位逻辑。按设置首开、切换主题、搜索设置、历史搜索和热重载的顺序复测，14 项通过。本机 MCP 测试通过独立 HTTP 客户端直连回环地址，避免系统代理造成超时。
+
+整窗回放 40 轮会话和 48000 字符本地模拟输出，覆盖启动输入、首绘、切换、导航、滚动、流式、调宽和历史。前后均未观测到 50 ms 以上的主线程心跳间隔，最大间隔 23.4 → 27.6 ms。历史页稳定时间中位数 262.9 → 262.1 ms。流式结束至高度稳定由 669.6 增至 770.0 ms，单独复测三次为 672.8、681.9、670.6 ms。探针约每 100 ms 采样一次。260 字输入每键 P95 为 0.93 → 0.77 ms。整窗测试期间有并行工作区改动和其他测试进程，无法据此确认端到端提速。未测试原生桌面合成、实体输入设备或在线模型。
+
+```bash
+export QT_QPA_PLATFORM=offscreen DRIFOX_UI_VISIBLE=0 DRIFOX_DATA_DIR="$(mktemp -d)"
+.venv/bin/python -m pytest -qs -m ui tests/ui/test_theme_preview_load.py
+.venv/bin/python -m pytest -qs tests/perf/test_code_reply_cost.py tests/perf/test_dense_log_search.py
+.venv/bin/python -m pytest -q tests/widgets/test_settings_visual_layout.py tests/widgets/test_theme_and_countdown_motion.py
+.venv/bin/python -u benchmarks/bench_scene_fluency.py --scenes startup_input,first_paint,switch,navigation,scroll,stream,layout,history --session-rounds 40 --stream-chars 48000 --rounds 2
+.venv/bin/python benchmarks/bench_typing.py --chars 260 --with-mention
 ```

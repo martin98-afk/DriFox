@@ -305,6 +305,35 @@ def test_steering_removal_reuses_the_user_prefix(transport, monkeypatch):
     assert all(call["raw"].count(b'"cache_control"') == 4 and b"_turn_steering" not in call["raw"] for call in calls)
 
 
+@pytest.mark.parametrize("official", [False, True])
+def test_followup_with_same_feedback_anchors_only_the_current_turn(transport, monkeypatch, official):
+    from plugins.conversation_engine.core.workers import prompt_prefix
+    from plugins.conversation_engine.session_events import fixed_feedback
+    from tests.core.test_codex_context import group, reply, wire
+
+    note = dict(fixed_feedback("capability-quality", "核对结果")[0], _turn_steering=True)
+    prior = [*_CACHE_MESSAGES, *group(0, 10)]
+    first = [*prior, note]
+    second = [
+        *prior,
+        dict(note, _historical=True),
+        reply("完成"),
+        {"role": "user", "content": "继续"},
+        *group(1, 10),
+        note,
+    ]
+    cfg = _CACHE_CFG if official else {**_CACHE_CFG, "模型名称": "k3.2-flash", "API_URL": "https://relay.example"}
+    calls = _capture_post(monkeypatch, [_FakeResp(), _FakeResp()])
+    for items in (first, second):
+        transport.create_stream(cfg, items, tools=_CACHE_TOOLS, api_messages=wire(items)[1]).close()
+    a, b = [prompt_prefix.snapshot("anthropic_messages", cfg, call["json"]) for call in calls]
+    assert b.history[: a.length] == a.history
+    assert a.breakpoints == b.breakpoints == (4 if official else 2)
+    last = calls[1]["json"]["messages"][-1]["content"]
+    assert last[-2]["type"] == "tool_result" and ("cache_control" in last[-2]) == official
+    assert "cache_control" in last[-1] and b"_historical" not in calls[1]["raw"]
+
+
 def test_large_append_keeps_previous_tool_result_breakpoint(transport, monkeypatch):
     calls = _capture_post(monkeypatch, [_FakeResp(), _FakeResp()])
     call = {"id": "call", "function": {"name": "read_file", "arguments": "{}"}}

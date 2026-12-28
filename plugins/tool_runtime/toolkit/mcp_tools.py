@@ -905,11 +905,14 @@ class MCPClientManager:
 
     _instance = None
     _ref_count = 0
+    _instance_lock = threading.Lock()
 
     @classmethod
     def get_instance(cls) -> "MCPClientManager":
         if cls._instance is None:
-            cls._instance = MCPClientManager()
+            with cls._instance_lock:
+                if cls._instance is None:
+                    cls._instance = MCPClientManager()
         return cls._instance
 
     def __init__(self):
@@ -953,6 +956,22 @@ class MCPClientManager:
         # 专用后台线程 + 持久事件循环
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
+        # 读取目录、权限和离线索引不需要导入 SDK 或占用事件循环。
+        self._startup_lock = threading.Lock()
+        self._shutdown = threading.Event()
+
+    def _ensure_loop(self):
+        with self._startup_lock:
+            if self._shutdown.is_set():
+                raise RuntimeError("MCP 已关闭")
+            if self._thread is None:
+                self._start_loop()
+            loop = self._loop
+            if loop is None or loop.is_closed() or self._shutdown.is_set():
+                raise RuntimeError("MCP 事件循环未运行")
+            return loop
+
+    def _start_loop(self):
         # 后台事件循环线程启动前先完成 mcp 首次导入：否则它会与插件加载
         # （bili-scroll 导入期 import mcp.server.fastmcp）并发首导，触发
         # _ModuleLock('mcp.server') 死锁。见 services/mcp_sdk_bootstrap。
@@ -962,17 +981,16 @@ class MCPClientManager:
             ensure_warmup(timeout=8.0)
         except Exception:
             pass
-        self._start_loop()
-
-    def _start_loop(self):
-        """启动后台线程的持久事件循环"""
+        if self._shutdown.is_set():
+            raise RuntimeError("MCP 已关闭")
         self._loop_ready = threading.Event()
 
         def _run():
             self._loop = asyncio.new_event_loop()
             asyncio.set_event_loop(self._loop)
             self._loop_ready.set()
-            self._loop.run_forever()
+            if not self._shutdown.is_set():
+                self._loop.run_forever()
 
         self._thread = threading.Thread(target=_run, name="mcp-eventloop", daemon=True)
         self._thread.start()
@@ -995,9 +1013,11 @@ class MCPClientManager:
             TimeoutError: 执行超时
             RuntimeError: 事件循环未运行
         """
-        if not self._loop or self._loop.is_closed():
-            raise RuntimeError("MCP 事件循环未运行")
-        future = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        try:
+            future = asyncio.run_coroutine_threadsafe(coro, self._ensure_loop())
+        except BaseException:
+            coro.close()
+            raise
         try:
             return future.result(timeout=timeout)
         except asyncio.TimeoutError:
@@ -2445,6 +2465,7 @@ class MCPClientManager:
         """彻底关闭后台事件循环（进程退出时调用）"""
         if self._connected:
             self.disconnect_all_sync(keep_record=False)
+        self._shutdown.set()
         if self._loop and not self._loop.is_closed():
             self._loop.call_soon_threadsafe(self._loop.stop)
 

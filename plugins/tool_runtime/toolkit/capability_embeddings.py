@@ -5,11 +5,12 @@ from __future__ import annotations
 import os
 import threading
 import weakref
-from functools import lru_cache
 from importlib import import_module
 from pathlib import Path
 
 from loguru import logger
+
+from ..loaders._deferred_tools import IdleCache
 
 _BUILD = threading.BoundedSemaphore(2)
 _BATCH = 32
@@ -49,7 +50,7 @@ class _Encoder:
         return vectors / np.linalg.norm(vectors, axis=1, keepdims=True).clip(min=1e-8)
 
 
-@lru_cache(maxsize=1)
+@IdleCache
 def _load(path):
     try:
         return _Encoder(Path(path))

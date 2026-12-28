@@ -506,6 +506,18 @@ def _update_tab_icon(tab_idx: int, project: str):
 
 
 
+class _DockRevealLayout(QVBoxLayout):
+    """侧栏按目标宽度排版，外框逐帧裁剪，普通卡和堆叠卡都不必跟着反复换行。"""
+
+    reveal_width = 0
+
+    def setGeometry(self, rect):
+        if rect.width() < self.reveal_width:
+            rect = QRect(rect)
+            rect.setWidth(self.reveal_width)
+        super().setGeometry(rect)
+
+
 class _DockSideWrapper(QWidget):
     """LEFT/RIGHT 停靠区侧 wrapper：子控件 visibility 联动 wrapper 与 splitter 大小
 
@@ -560,7 +572,10 @@ class _DockSideWrapper(QWidget):
         self._syncing = False
         # 重入期又有显隐请求（置脏）→ 当前轮跑完后补跑一轮，保证状态收敛
         self._sync_dirty = False
-        lay = QVBoxLayout(self)
+        self._sync_timer = QTimer(self)
+        self._sync_timer.setSingleShot(True)
+        self._sync_timer.timeout.connect(self._sync)
+        lay = self._dock_layout = _DockRevealLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
         lay.addWidget(primary)
@@ -576,6 +591,12 @@ class _DockSideWrapper(QWidget):
         self._host_animating = False
         self._pending_host_hide = False
         self.hide()  # 默认收起
+
+    def set_reveal_width(self, width: int) -> None:
+        if self._dock_layout.reveal_width != width:
+            self._dock_layout.reveal_width = width
+            self._dock_layout.invalidate()
+            self._dock_layout.activate()
 
     def set_partner_pane(self, pane: QWidget, collapsed_size: int = 0) -> None:
         """指定伙伴窗格（嵌入侧边栏模式）：卡片打开时收窄它、关闭时恢复
@@ -633,7 +654,8 @@ class _DockSideWrapper(QWidget):
         if ev.type() in ev_types:
             # singleShot 0 延迟到事件循环下轮，避免 setSizes 与正在进行的
             # 容器动画/尺寸变更相互覆盖（动画中 show/hide 频繁触发）
-            QTimer.singleShot(0, self._sync)
+            if not self._sync_timer.isActive():
+                self._sync_timer.start(0)
         return super().eventFilter(obj, ev)
 
     def _sync(self) -> None:
@@ -666,6 +688,14 @@ class _DockSideWrapper(QWidget):
             self._sync_dirty = False
             self._sync()
 
+    def preferred_width(self) -> int:
+        """普通卡优先采用自身的目标宽度，堆叠区沿用外框记忆。"""
+        if self._child_visible_intent(self._primary):
+            target = getattr(self._primary, "_last_expand_target", 0)
+            if target > 0:
+                return target
+        return self._expanded_width or self.DEFAULT_EXPANDED_WIDTH
+
     def _on_expand(self, sizes: List[int], idx: int) -> None:
         """卡片可见：展开自身；伙伴窗格（若指定）同步收窄让位
 
@@ -680,22 +710,11 @@ class _DockSideWrapper(QWidget):
         reopening = self._pending_host_hide
         if self.isHidden() or reopening:
             self._pending_host_hide = False
+            expand_w = self.preferred_width()
+            # 在 Qt 给子卡发送首次 Resize/Show 之前确定内容宽，避免先排版成窄条。
+            if self._partner_pane is not None:
+                self.set_reveal_width(expand_w)
             self.show()
-            # 预置展开宽度：
-            # - primary（CardContainer）有可见卡片：用容器 dock 协议已算好
-            #   的展开目标（_last_expand_target，按插件独立记忆），wrapper
-            #   单值记忆会覆盖 per-card 记忆造成二次弹跳；splitter 对
-            #   hidden 子项的 setSizes 无效，容器展开时的预置可能被
-            #   wrapper 随后 show 冲掉，此处 show 后统一归位。
-            # - 仅 stack 侧可见：用 wrapper 自身记忆/默认宽。
-            primary_active = self._child_visible_intent(self._primary)
-            if primary_active:
-                target = getattr(self._primary, "_last_expand_target", 0)
-                expand_w = target if target > 0 else (self._expanded_width or self.DEFAULT_EXPANDED_WIDTH)
-            else:
-                if self._expanded_width == 0:
-                    self._expanded_width = self.DEFAULT_EXPANDED_WIDTH
-                expand_w = self._expanded_width
             if idx < len(sizes) and (reopening or sizes[idx] == 0):
                 self.expandedChanged.emit(True)  # 宿主先备 TabPanel 收起态
                 if self._host_animating:
@@ -710,9 +729,9 @@ class _DockSideWrapper(QWidget):
                 sp = self._splitter
                 if sp is not None:
                     sp.setSizes(sizes)
+            self.set_reveal_width(0)
         else:
-            # 已展开（互斥切卡）：槽位可能与新卡片记忆不符，交由容器
-            # _apply_visible_card_dock_size 处理；此处只保证伙伴已收窄
+            # 同一轮互斥切卡时保持已展开的槽位，只保证伙伴已收窄。
             self._pending_host_hide = False
             if self._host_animating:
                 return
@@ -734,7 +753,8 @@ class _DockSideWrapper(QWidget):
             return
         sp = self._splitter
         if idx < len(sizes) and sp is not None:
-            self._expanded_width = sizes[idx] if sizes[idx] > 0 else self._expanded_width or self.DEFAULT_EXPANDED_WIDTH
+            if self._partner_pane is None and sizes[idx] > 0:
+                self._expanded_width = sizes[idx]
             self.expandedChanged.emit(False)  # 宿主先恢复卡片打开前的侧栏状态
             if self._host_animating:
                 # 宿主动画接管：延后 hide（要占住内层窗格，否则卡片区让出的
@@ -2802,6 +2822,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             self._left_card_prev_collapsed = False
             return
         self._on_sidebar_toggled(False, animate=False, auto=True)
+        # 设置页覆盖窗口时，分隔条已恢复宽度，侧栏却可能收不到 resizeEvent。
+        # 同步恢复列表和历史入口，避免返回对话后仍显示紧凑栏。
+        panel.set_collapsed(False)
 
     def _apply_workbench_visible(self, visible: bool, animate: bool, *, preserve_sidebar: bool = False) -> None:
         """将显隐状态应用到共享窗格，布局调整仅调用此方法。"""
@@ -3638,19 +3661,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                     pass  # C++ 对象已销毁
             return
 
-        # Qt5 的 QMediaPlayer 只是壳，解码委托系统媒体栈：同一素材在不同机器上
-        # 能不能播取决于系统装了什么解码器（实测 MediaFoundation 注册缺失时报
-        # InvalidMedia 且 errorString 为空）。统一改用 animation.webp，视频层
-        # 保留给 Qt6 复活（QtMultimedia 自带 ffmpeg 后端）。
-        from PyQt5.QtCore import QT_VERSION_STR
-
-        if int(QT_VERSION_STR.split(".")[0]) < 6:
-            logger.info(
-                "[TabManagerWindow] 跳过视频 overlay：Qt5 无内置解码器，"
-                "请把素材转成 animation.webp（见 wallpaper-to-theme 技能）"
-            )
-            return
-
         target = str(overlay_cfg.get("target") or "chat_area").lower()
         if target not in self._OVERLAY_TARGETS:
             target = "chat_area"
@@ -4252,6 +4262,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # wrapper 关联 splitter：联动 setSizes 维持收起态 + 伙伴窗格让位
         _sidebar_idx = self._sidebar_splitter.indexOf(self._global_left_wrapper)
         self._global_left_wrapper.attach_to_splitter(self._sidebar_splitter, _sidebar_idx)
+        self._sidebar_splitter.splitterMoved.connect(self._remember_left_card_width)
         # 卡片显隐 → 宿主编排（tabFrame 加宽/缩回、对话区让位、TabPanel 收起态）
         self._global_left_wrapper.expandedChanged.connect(self._on_left_card_area_toggled)
 
@@ -4289,7 +4300,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         chat_frame_layout.addWidget(self._dock_splitter, 1)
 
         # 全局容器启用停靠模式
-        self._global_left_container.enable_dock_mode(self._dock_splitter)
+        self._global_left_container.enable_dock_mode(self._sidebar_splitter, host_animates=True)
         # TOP 容器处于覆盖层模式，不启用 dock mode
         self._global_bottom_container.enable_dock_mode(self._chat_vsplitter)
 
@@ -4354,6 +4365,15 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._sync_chat_wrapper_width()
 
     # ── 侧边栏内 left 卡片区：宿主编排（frame 加宽 / TabPanel 折叠态 / 对话区让位） ──
+
+    def _remember_left_card_width(self) -> None:
+        """只采纳用户拖动内外把手的宽度，不把挤压或切会话时的中间帧写入记忆。"""
+        wrapper = self._global_left_wrapper
+        if wrapper._host_animating:
+            return
+        if self._global_left_stack.isVisible() and wrapper.width() > 0:
+            wrapper._expanded_width = wrapper.width()
+        self._global_left_container._on_dock_splitter_moved()
 
     def _left_card_area_active(self) -> bool:
         """left 卡片区当前是否已展开（wrapper 有可见意图）"""
@@ -4429,18 +4449,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             panel._collapsed_by_squeeze = False  # 卡片让位属程序行为，非挤压
             panel._left_card_present = True  # 占位期禁用面板宽度自治（防坍缩）
             panel.sync_collapsed_ui()
-            # 2) frame 目标宽 = TabPanel 收起宽 + 卡片区当前槽位（首帧 0 时用记忆/默认）
-            #    ★ 槽位此刻是旧 frame 总宽下的钳制值（内层尚未加宽），不能直接
-            #      采信：容器无记忆首开 target=_DOCK_DEFAULT_W(360)，若按钳后
-            #      槽位(~300 兜底)编排 frame，容器意图永远落不了位（实测 360
-            #      被钳到 292，表现为"默认宽度没变"）。取容器意图 _last_expand_target
-            #      （与 wrapper._on_expand 落位同源）参与 max。
-            card_w = self._left_card_frame_extra()
-            if card_w <= 0:
-                card_w = _DockSideWrapper.DEFAULT_EXPANDED_WIDTH
-            _cont = getattr(self._global_left_wrapper, "_primary", None)
-            _intent_w = int(getattr(_cont, "_last_expand_target", 0) or 0)
-            card_w = max(card_w, _intent_w)
+            # 与首帧排版共用目标宽度。此时 splitter 仍受旧 frame 限制，不读临时槽宽。
+            card_w = wrapper.preferred_width() if wrapper is not None else _DockSideWrapper.DEFAULT_EXPANDED_WIDTH
             # ★ 空间不足让位（规则 2 同源）：窗口放不下「TabPanel 收起宽 +
             #   卡片宽 + 聊天区最小宽」时，先瞬切收起工作台腾空间（打
             #   _wb_collapsed_by_squeeze 标记，卡片关闭空间回收后自动重开）。
@@ -4554,7 +4564,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             anim.finished.connect(self._on_left_card_anim_finished)
             self._left_card_anim = anim
         anim.stop()
-        expanding = target > start_w
+        # 侧栏原先很宽时，展开卡片也可能让外框变窄。方向和行程都看卡片槽位。
+        slot_from = max(0, start_w - panel_from - _FRAME_PADDING_X - _CARD_SLOT_CHROME_EXTRA)
+        slot_to = max(0, target - panel_to - _FRAME_PADDING_X - _CARD_SLOT_CHROME_EXTRA)
+        expanding = slot_to > 0
         # 瞬时路径（系统「减少动态效果」/ 两端几乎重合）：完全交回 wrapper 自行
         # 落位（与改动前一致），只做主窗口几何 + 收尾。
         if not Animations.motion_enabled() or (
@@ -4569,11 +4582,16 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if wrapper is not None:
             wrapper.set_min_hint_disabled(True)
             wrapper._host_animating = True
+            wrapper.set_reveal_width(slot_to)
         if panel is not None:
             panel.set_animating(True)
         # 避免旧时间轴在更改时长时同步触发一次错误的 splitter 重排。
         with QSignalBlocker(anim):
-            anim.setDuration(Animations.ENTER_MS if expanding else Animations.EXIT_MS)
+            # 行程达到两张标准卡宽才使用完整时长，窄卡和中途反向按剩余距离缩短。
+            distance = max(abs(slot_to - slot_from), abs(start_w - target), abs(panel_from - panel_to))
+            fraction = min(1.0, distance / (2 * _DockSideWrapper.DEFAULT_EXPANDED_WIDTH))
+            limit = Animations.ENTER_MS if expanding else Animations.EXIT_MS
+            anim.setDuration(round(Animations.PRESS_MS + fraction * (limit - Animations.PRESS_MS)))
             anim.setEasingCurve(QEasingCurve(Animations.EASE_ENTER if expanding else Animations.EASE_EXIT))
             anim.setStartValue(0.0)
             anim.setEndValue(1.0)
@@ -4628,6 +4646,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             panel.set_animating(False)
         wrapper = getattr(self, "_global_left_wrapper", None)
         if wrapper is not None:
+            wrapper.set_reveal_width(0)
             wrapper.set_min_hint_disabled(False)
             wrapper._host_animating = False
             # 关闭方向：wrapper 延到动画结束才 hide（动画期间它要占住内层窗格，
@@ -5420,6 +5439,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         except Exception:
             pass
         return widget
+
+    def dismiss_settings_overlay(self) -> None:
+        """从通知进入其他页面时，避免全屏设置继续盖住目标。"""
+        if self._settings_card_is_visible():
+            self._settings_fullwindow_host.request_settings_back()
 
     def _settings_card_is_visible(self) -> bool:
         widget = self._top_card_widget("settings")
@@ -6340,6 +6364,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                     sp.setSizes(new_sizes)
                 if abs(self._splitter.sizes()[0] - frame_target) > 1:
                     self._splitter.setSizes(self._splitter_sizes_with_left(frame_target))
+                # 外把手移动时内层只收到编程式 setSizes，不会发出 splitterMoved。
+                self._remember_left_card_width()
             self._finish_splitter_idle()
             return
         # ── 1+2. 拖拽落定：先解除抑制再判定，复用 _on_sidebar_toggled 的动画路径 ──
@@ -6774,6 +6800,28 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             return
         self._windows[0]._create_new_session(close_history=True, force_in_place=True)
         self.tabCountChanged.emit(len(self._windows))
+
+    def notification_area(self) -> QRect:
+        """让通知留在当前内容区，避开会话导航、输入区和设置侧栏。"""
+        settings = getattr(self, "_settings_fullwindow_card", None)
+        pages = getattr(settings, "_pages_stack", None)
+        if pages is not None and pages.isVisibleTo(self):
+            return QRect(pages.mapTo(self, QPoint()), pages.size()).intersected(self.rect())
+
+        chat = self.get_current_window()
+        scroll = getattr(chat, "chat_scroll_area", None)
+        if scroll is not None and scroll.isVisibleTo(self):
+            area = QRect(scroll.mapTo(self, QPoint()), scroll.size()).intersected(self.rect())
+            # 最后一条消息的复制、分支等操作紧邻输入区。
+            session_bar = getattr(chat, "_session_bar", None)
+            if session_bar is not None and session_bar.isVisibleTo(self) and area.height() > 152:
+                area.adjust(0, 0, 0, -48)
+            return area
+
+        frame = getattr(self, "_chat_frame", None)
+        if frame is not None and frame.isVisibleTo(self):
+            return QRect(frame.mapTo(self, QPoint()), frame.size()).adjusted(0, 44, 0, -56)
+        return self.rect()
 
     def get_current_window(self):
         """获取唯一对话视图（单窗口化：不再按 tab index 从 _windows 取窗口）。"""

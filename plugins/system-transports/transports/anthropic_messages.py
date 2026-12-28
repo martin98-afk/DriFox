@@ -401,23 +401,27 @@ def mark_last_message_cacheable(messages: List[Dict[str, Any]]) -> bool:
 def _mark_history_cacheable(merged: list[dict], original: list[dict]) -> bool:
     """在本轮临时提示之前再写一个断点，否则保留上一轮 user（含工具结果）的末块。"""
     # 序列化会丢弃 _turn_steering、过滤空消息，同角色还会并入同一条消息。
-    # 用宿主标记定位第一条临时提示，只在实际发送的 user 文本块中匹配。
-    note = next(
-        (
-            m.get("content")
-            for m in original or ()
-            if isinstance(m, dict) and m.get("role") == "user" and m.get("_turn_steering") is True
-        ),
-        None,
-    )
-    if isinstance(note, str) and note:
+    # 历史固定反馈已经是可重建的前缀。只为本轮第一个临时提示预留断点，
+    # 同一模板跨轮出现时跳过此前同文的 user 块。
+    users = [m for m in original or () if isinstance(m, dict) and m.get("role") == "user"]
+    for i, item in enumerate(users):
+        if item.get("_turn_steering") is not True or item.get("_historical"):
+            continue
+        note = item.get("content")
+        if not isinstance(note, str) or not note:
+            continue
+        skip = sum(prior.get("content") == note for prior in users[:i])
         previous = None
         for message in merged:
             for block in message["content"]:
-                if message["role"] == "user" and block.get("text") == note and previous is not None:
-                    previous["cache_control"] = dict(CACHE_CONTROL_MARKER)
-                    return True
+                if message["role"] == "user" and block.get("text") == note:
+                    if skip:
+                        skip -= 1
+                    elif previous is not None:
+                        previous["cache_control"] = dict(CACHE_CONTROL_MARKER)
+                        return True
                 previous = block
+        break
 
     # 一次追加 ≥20 个位置时，仅靠末块回看已够不到上次写入的断点。
     for message in reversed(merged):

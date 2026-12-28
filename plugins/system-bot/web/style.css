@@ -922,3 +922,6 @@ button.bt-token>.bt-mark{flex:none}
 .pi-image-expand svg{width:16px;height:16px}
 
 .question-card .bt-q-opt[aria-pressed=true]{background:var(--bt-hover)}
+/* 查找栏随会话展开。错误信息可滚动，关闭按钮保留点击区域。 */
+.pi-bot-app:has(.pi-chat-find:not([hidden])) .notice { top: 110px; }
+.pi-bot-app .notice span { overflow-wrap: anywhere; max-height: 25vh; overflow-y: auto; }

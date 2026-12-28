@@ -272,3 +272,84 @@ def test_notification_burst_does_not_push_newest_outside_host(qtbot, monkeypatch
             assert all(not a.geometry().intersects(b.geometry()) for a, b in zip(bars, bars[1:]))
         for bar in bars:
             bar.close()
+
+
+def test_notice_follows_content_and_preserves_pending_actions(qtbot):
+    from PyQt5.QtCore import QRect, Qt
+    from PyQt5.QtWidgets import QPushButton
+
+    host = _host(qtbot)
+    area = QRect(300, 50, 340, 218)
+    host.notification_area = lambda: area
+    first = InfoBar.info("模型列表", "换行说明\n" * 24, parent=host, duration=-1)
+    qtbot.waitUntil(lambda: area.contains(first.geometry()))
+    assert first._detail_scroll.verticalScrollBar().maximum() > 0
+    second = InfoBar.warning("等待确认", "请选择模型", parent=host, duration=-1, position=InfoBarPosition.TOP_RIGHT)
+    choose = QPushButton("选择模型", second)
+    second.addWidget(choose)
+    qtbot.waitUntil(lambda: second.visibleRegion().isEmpty())
+    assert not choose.isEnabled()
+    qtbot.mouseClick(first.closeButton, Qt.LeftButton)
+    qtbot.waitUntil(lambda: area.contains(second.geometry()) and choose.isEnabled())
+    area = QRect(360, 40, 260, 200)
+    qtbot.waitUntil(lambda: area.contains(second.geometry()))
+    assert host.childAt(choose.mapTo(host, choose.rect().center())) is choose
+    with qtbot.waitSignal(choose.clicked):
+        qtbot.mouseClick(choose, Qt.LeftButton)
+
+
+def test_same_transient_notice_restarts_only_its_own_timer(qtbot):
+    host = _host(qtbot)
+    host.notification_area = host.rect
+    saved = InfoBar.success("已保存", parent=host)
+    assert InfoBar.success("已保存", parent=host) is saved
+    assert InfoBar.warning("已保存", parent=host) is not saved
+    assert InfoBar.success("已保存", parent=host, duration=-1) is not saved
+
+
+def test_passive_notice_preserves_underlying_target_and_layout(qtbot):
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtWidgets import QPushButton
+
+    host = _host(qtbot)
+    host.notification_area = host.rect
+    button = QPushButton("恢复默认", host)
+    button.setGeometry(host.rect())
+    button.show()
+    before = button.geometry()
+    bar = InfoBar.success("已复制", "参数已复制", parent=host)
+    point = bar.geometry().center()
+    assert button.geometry() == before and host.childAt(point) is button
+    with qtbot.waitSignal(button.clicked), qtbot.waitSignal(bar.closedSignal):
+        qtbot.mouseClick(host.childAt(point), Qt.LeftButton, pos=point)
+    assert button.geometry() == before
+
+
+def test_timed_notice_with_action_stays_clickable(qtbot):
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtWidgets import QPushButton
+
+    host = _host(qtbot)
+    host.notification_area = host.rect
+    bar = InfoBar.warning("消息未发送", "请先选择模型", parent=host)
+    action = QPushButton("选择模型", bar)
+    bar.addWidget(action)
+    qtbot.waitUntil(lambda: host.childAt(action.mapTo(host, action.rect().center())) is action)
+    with qtbot.waitSignal(action.clicked):
+        qtbot.mouseClick(action, Qt.LeftButton)
+    assert bar.isVisible()
+
+
+def test_scrollable_notice_waits_while_reading(qtbot):
+    from PyQt5.QtCore import QEvent
+    from PyQt5.QtWidgets import QApplication
+
+    host = _host(qtbot)
+    host.notification_area = host.rect
+    bar = InfoBar.info("团队模板", "可滚动说明\n" * 50, parent=host, duration=1000)
+    assert bar._detail_scroll is not None
+    QApplication.sendEvent(bar, QEvent(QEvent.Enter))
+    assert not bar._timer.isActive()
+    QApplication.sendEvent(bar, QEvent(QEvent.Leave))
+    assert bar._timer.isActive()
+    bar.close()

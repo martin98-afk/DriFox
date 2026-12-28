@@ -23,3 +23,20 @@ def test_old_manifest_is_compatible_but_warns():
     assert result["compatibility_mode"] is True
     assert result["requires_confirmation"] is True
     assert "未声明能力清单" in result["summary"][0]
+
+
+def test_wasi_grant_requires_review_before_weakening_isolation(tmp_path):
+    import json
+
+    from plugins.extension_host.capabilities.permission_review import footprint, grant_issue
+    from tools.eol_guard import write_text_keep_eol as write
+
+    plugin = tmp_path / "plugins/sample"
+    receipt = tmp_path / "plugin_grants/sample.json"
+    receipt.parent.mkdir()
+    manifest = {"capabilities": [], "service_process": {"actions": ["ping"], "sandbox": "wasi"}}
+    write(receipt, json.dumps({"schema": 1, "name": "sample", "scope": footprint(manifest)}))
+    assert grant_issue(plugin, "sample", manifest) == ""
+    for mode in ("scoped", ""):
+        manifest["service_process"]["sandbox"] = mode
+        assert "隔离" in grant_issue(plugin, "sample", manifest)

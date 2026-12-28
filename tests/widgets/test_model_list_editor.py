@@ -261,6 +261,32 @@ class TestEditorConstruction:
 
 
 class TestEditorSearch:
+    def test_return_locates_partial_match_and_button_adds_explicitly(self, qtbot, editor):
+        original = editor.get_models()
+        editor.searchEdit.setText("model-")
+        qtbot.keyClick(editor.searchEdit, Qt.Key_Return)
+        assert editor.get_models() == original
+        assert editor.listWidget.currentItem().data(Qt.UserRole).startswith("model-")
+        assert editor.searchEdit.text() == "model-"
+        editor.addBtn.click()
+        assert "model-" in editor.get_models()
+
+    def test_enter_adds_new_and_batch_names(self, qtbot, editor):
+        for text in ("demo-new", "other-a，other-b"):
+            editor.searchEdit.setText(text)
+            qtbot.keyClick(editor.searchEdit, Qt.Key_Return)
+        assert {"demo-new", "other-a", "other-b"} <= set(editor.get_models())
+
+    def test_exact_disabled_match_can_be_found(self, qtbot, editor):
+        editor.set_disabled_models(["model-a"])
+        editor.onlyEnabledBox.setChecked(True)
+        editor.searchEdit.setText("model-a")
+        assert not editor.addBtn.isEnabled()
+        qtbot.keyClick(editor.searchEdit, Qt.Key_Return)
+        assert not editor.onlyEnabledBox.isChecked()
+        assert editor.listWidget.currentItem().data(Qt.UserRole) == "model-a"
+        assert "model-a" in editor.get_disabled_models()
+
     def test_filter_hides_non_matching(self, editor):
         editor.searchEdit.setText("model-a")
         assert not editor.listWidget.item(0).isHidden()

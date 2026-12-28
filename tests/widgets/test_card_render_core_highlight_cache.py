@@ -127,7 +127,7 @@ def test_repeated_code_blocks_share_toolbar_styles():
     html = _wrap_code_blocks_with_copy_button_web('<pre><code class="language-python">a &lt; b</code></pre>' * 20)
     assert html.count('data-action="copy"') == html.count('data-action="save_file"') == 20
     assert html.count('data-lang="python"') == 20
-    assert html.count(base64.b64encode(b"a < b").decode()) >= 20
+    assert html.count(base64.b64encode(b"a < b").decode()) == 20
     assert html.count('class="line-numbers">1<') == 20
     assert "box-shadow:" not in html and "justify-content:" not in html
 

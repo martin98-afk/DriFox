@@ -10,8 +10,10 @@ from pathlib import Path
 
 from . import _ast_guard
 
-MAX_BYTES = 256 * 1024
+MAX_BYTES = 1024 * 1024
 _MAX_FILES = 16
+MAX_BATCH_FILES = 64
+_MAX_CHARS = 4 * 1024 * 1024
 _TTL = 10.0
 _cache = {}
 _lock = threading.Lock()
@@ -56,8 +58,11 @@ def prepare(path: Path, source: str, *, compiler=None):
     if cacheable:
         with _lock:
             _cache.pop(path, None)
-            if len(_cache) >= _MAX_FILES:
-                del _cache[next(iter(_cache))]
+            # 预编译可容纳更多小模块，源码总字符数维持原 16 × 256 Ki 上限。
+            limit = MAX_BATCH_FILES if compiler is not None else _MAX_FILES
+            size = len(source) + sum(len(text) for text, _, _ in _cache.values())
+            while len(_cache) >= limit or size > _MAX_CHARS:
+                size -= len(_cache.pop(next(iter(_cache)))[0])
             _cache[path] = source, result, time.monotonic() + _TTL
     return result
 

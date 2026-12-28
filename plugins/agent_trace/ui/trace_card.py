@@ -393,7 +393,6 @@ class TraceCardWidget(QWidget):
         self._tick_timer = QTimer(self)
         self._tick_timer.setInterval(1000)
         self._tick_timer.timeout.connect(self._on_tick)
-        self._tick_timer.start()
         # 统计/时间线数据刷新防抖（100ms 合并窗口）：流式期间 recordsUpdated /
         # tailChanged / context_updated 高频到达，而 timeline.set_records /
         # _sync_bounds / _refresh_stats 都是 O(全部记录) 遍历 —— 长会话下逐次
@@ -475,6 +474,7 @@ class TraceCardWidget(QWidget):
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
+        self._tick_timer.start()
         if self._ctx_provider is not None:
             self._refresh_context()
         # 隐藏期间积压的统计/时间线刷新（_flush_aux_refresh 不可见时会跳过）
@@ -482,6 +482,8 @@ class TraceCardWidget(QWidget):
             self._flush_aux_refresh()
 
     def hideEvent(self, event) -> None:  # noqa: N802
+        self._tick_timer.stop()
+        self._aux_timer.stop()
         super().hideEvent(event)
         # 卡片不可见（用户关闭 / 切回聊天页 / 宿主窗口隐藏）→ 归还对话区宽度下限
         self._restore_chat_min_width()
@@ -543,6 +545,20 @@ class TraceCardWidget(QWidget):
         if not ctx:
             return
         self._ctx = dict(ctx)
+        self._apply_latest_theme()
+        main_widget = self._ctx.get("main_widget")
+        if main_widget is not None:
+            self._switch_collector(main_widget)
+
+    def refresh_style(self) -> None:
+        # 隐藏期切换主题后，先从宿主读取新值。首次显示已有相同配色时不重复应用。
+        if self._ctx_provider is not None:
+            self._refresh_context()
+        else:
+            self._apply_latest_theme()
+
+    def _apply_latest_theme(self) -> None:
+        ctx = self._ctx
         # 🚀 主题/字体指纹未变时跳过全量样式重刷：QSS 重设会触发全面板重绘，
         # 切标签/重复 showEvent 的高频路径纯冗余；主题切换时指纹变化才真刷。
         fp = (
@@ -551,28 +567,13 @@ class TraceCardWidget(QWidget):
             int(ctx.get("font_size") or 13),
             str(ctx.get("font_family") or ""),
         )
-        theme_changed = fp != getattr(self, "_theme_fp", None)
-        self._theme_fp = fp
-        if theme_changed:
-            self._apply_latest_theme()
-        main_widget = self._ctx.get("main_widget")
-        if main_widget is not None:
-            self._switch_collector(main_widget)
-
-    # ──────────────────── 主题 ────────────────────
-
-    def _apply_latest_theme(self) -> None:
+        if fp == getattr(self, "_theme_fp", None):
+            return
         colors = dict(self._ctx.get("colors") or {})
         is_dark = bool(self._ctx.get("is_dark", True))
         # ctx.font_size 是「已应用缩放的像素值」→ 必须 setPixelSize（勿当磅值用）
         self._fs = max(10, int(self._ctx.get("font_size") or 13))
         self._pal = ThemePalette.from_theme(colors, is_dark, font_px=self._fs)
-        # ⚠️ UI 字体一律取 ctx.font_family（系统字体），只有代码区用 mono_family
-        # 检查器使用平台界面字体，正文阅读字体可能是楷体或衬线体。
-        import sys
-        from PyQt5.QtGui import QFontDatabase
-
-        self._pal.font_family = "Microsoft YaHei UI" if sys.platform == "win32" else QFontDatabase.systemFont(QFontDatabase.GeneralFont).family()
 
         self._timeline.set_palette(self._pal)
         self._turn_list.set_palette(self._pal)
@@ -588,6 +589,7 @@ class TraceCardWidget(QWidget):
         self._timeline._apply_font(f)
         self._turn_list._apply_font(f)
         self._detail._apply_font(f)
+        self._theme_fp = fp
 
     def _style_bars(self) -> None:
         pal = self._pal
@@ -909,7 +911,7 @@ class TraceCardWidget(QWidget):
         每次都全量推送 timeline + stats（O(全部记录)），长会话下是持续卡顿源。
         """
         self._aux_dirty = True
-        if not self._aux_timer.isActive():
+        if self.isVisible() and not self._aux_timer.isActive():
             self._aux_timer.start()
 
     def _flush_aux_refresh(self) -> None:

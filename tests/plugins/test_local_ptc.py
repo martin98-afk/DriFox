@@ -240,6 +240,56 @@ def load_tools(plugin, filename):
     assert _run_register(reg, plugin, root / plugin / "tools" / f"{filename}.py", root, {})
 
 
+def test_edit_parameters_are_required_before_dispatch_and_empty_means_delete(worker, tmp_path):
+    expose(worker, "edit", "multi_edit")
+    native = ToolRegistry.get_instance().get("edit")
+    batch = ToolRegistry.get_instance().get("multi_edit")
+    assert native and batch
+    short = native.schema["function"]["parameters"]
+    assert set(short["required"]) == {"path", "oldString", "newString", "description"}
+    assert "edits" not in short["properties"]
+    assert set(batch.schema["function"]["parameters"]["required"]) == {"path", "edits", "description"}
+    args = {"path": "b.py", "description": "修订"}
+    result = worker._check_required_args("edit", args, "test", "test-round")
+    assert result and "oldString" in result["content"] and "newString" in result["content"]
+    assert worker._check_required_args("edit", dict(args, oldString="42", newString=""), "t", "r") is None
+    output = invoke(
+        worker,
+        """
+        const args = {path:'b.py', description:'修订'};
+        tools.read({path:args.path});
+        const invalid = tools.call('edit',{...args,oldString:'42'});
+        const empty = tools.call('multi_edit',{...args,edits:[]});
+        const deletion = tools.call('edit',{...args,oldString:'2',newString:''});
+        return [invalid.ok,invalid.error.includes('newString'),empty.ok,deletion.ok];
+        """,
+    )
+    assert json.loads(output) == [False, True, False, True]
+    assert (tmp_path / "b.py").read_bytes() == b"x = 4\n"
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_multiedit_and_previous_transaction_formats(worker, tmp_path, legacy):
+    expose(worker, "edit", "multi_edit")
+    output = invoke(
+        worker,
+        """
+        const args = {path:'b.py', description:'修订'};
+        const tool = LEGACY ? 'edit' : 'multi_edit';
+        tools.read({path:args.path});
+        const batch = tools.call(tool,{...args,edits:[{start_line:1,text:'x = 5'}]});
+        const error = tools.call('edit',{...args,oldString:'77',newString:'6'});
+        const corrections = [{id:1,oldString:'5',newString:'6'}];
+        const resumed = tools.call(tool,{...args,resume:error.data.transaction,
+            ...(LEGACY ? {corrections} : {edits:corrections})});
+        const alias = tools.call('edit',{...args,old_string:'6',new_string:'7'});
+        return [batch.ok||batch.error,error.ok,resumed.ok||resumed.error,alias.ok||alias.error];
+        """.replace("LEGACY", "true" if legacy else "false"),
+    )
+    assert json.loads(output) == [True, False, True, True], output
+    assert (tmp_path / "b.py").read_bytes() == b"x = 7\n"
+
+
 def test_dynamic_write_edit_read(worker, tmp_path):
     expose(worker, "write", "edit")
     seen = []

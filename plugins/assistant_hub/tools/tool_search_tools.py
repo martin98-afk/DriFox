@@ -20,7 +20,7 @@ from typing import Any
 
 from loguru import logger
 
-from drifox_zero.sdk import CapabilityIndex, ToolResult, normalize_tool_name, tool_registry_api
+from drifox_zero.sdk import ToolResult, normalize_tool_name, tool_registry_api
 
 GROUP_TOOL_SEARCH = "工具搜索"
 
@@ -164,21 +164,24 @@ def _exact_local(api, names, denied, in_team, allow):
     return found
 
 
-_local_index = CapabilityIndex.local
+def __getattr__(name):
+    # 保留已有缓存诊断接口，工具枚举和精确名称查询无需加载语义索引。
+    if name in ("_local_index", "_dynamic_index"):
+        from drifox_zero.sdk import CapabilityIndex
 
-
-@lru_cache(maxsize=1)
-def _dynamic_index(rows):
-    return CapabilityIndex(rows)
+        return CapabilityIndex.local if name == "_local_index" else CapabilityIndex.dynamic
+    raise AttributeError(name)
 
 
 def _search_sources(ctx, schemas, denied, in_team, discover):
+    from drifox_zero.sdk import CapabilityIndex
+
     api = _tool_api("read")
     read = api["list"] if api else lambda: []
     version = api["version"] if api and "version" in api else None
     get = api["get"] if api and "get" in api else None
     if callable(version) and get:
-        local = _local_index(read, version())
+        local = CapabilityIndex.local(read, version())
     else:
         entries = {entry.name: entry for entry in read()}
         get = entries.get
@@ -275,7 +278,7 @@ def _search_sources(ctx, schemas, denied, in_team, discover):
                 add("service", name, metadata, "MCP 服务", "", route)
         except Exception as exc:
             logger.debug(f"[tool_search] 待连接服务目录暂不可用: {type(exc).__name__}")
-    return local, _dynamic_index(tuple(rows)), get, items
+    return local, CapabilityIndex.dynamic(tuple(rows)), get, items
 
 
 def _surface_alternative(ranked, relevance, learning, size, get, resolve, skip):
@@ -834,6 +837,8 @@ def _search_impl(tool_ctx=None, **kw):
     more = False
     caution = ""
     if queries:
+        from drifox_zero.sdk import CapabilityIndex
+
         search_ctx = dict(tool_ctx or {})
         leaders = set() if not discover and page == 1 and len(queries) > 1 else None
         steps = CapabilityIndex.intents(queries) if discover else queries

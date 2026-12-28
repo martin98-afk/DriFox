@@ -53,6 +53,21 @@ def _make_widget(monkeypatch):
     return w
 
 
+def test_previous_terminal_event_cannot_finish_next_deferred_turn(monkeypatch):
+    w = _make_widget(monkeypatch)
+    w._current_session_id = "same"
+    w.backend.session_snapshot = lambda sid: {"running": False, "request_id": "previous"}
+    w.backend.session_runner = lambda sid: None
+    finished = []
+    w._on_stream_finished = finished.append
+    for kind in ("run_finished", "error", "run_stopped"):
+        w._finish_resumed_session_stream("same", kind, {"request_id": "previous"})
+    assert not finished and w._is_streaming and w._deferred_send_pending == 1
+    w._deferred_send_pending = 0
+    w._finish_resumed_session_stream("same", "run_finished", {"request_id": "previous"})
+    assert finished == [""]
+
+
 def _call(w, assistant_card, user_card, ephemeral=False):
     OpenAIChatToolWindow._finish_deferred_send(
         w,

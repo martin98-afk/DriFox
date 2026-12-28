@@ -19,7 +19,7 @@ def _src() -> str:
 
 def _rule_body(src: str, selector: str) -> str:
     """取 f-string 模板里某条规则的声明体（源码中花括号是 {{ }} 双写）。"""
-    m = re.search(re.escape(selector) + r" \{\{(.*?)\}\}", src, re.S)
+    m = re.search(r"^[ \t]*" + re.escape(selector) + r" \{\{(.*?)\}\}", src, re.S | re.M)
     assert m, f"骨架 CSS 里找不到规则 {selector}"
     return m.group(1)
 

@@ -9,9 +9,9 @@ from array import array
 from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Iterable
-from functools import lru_cache
 from heapq import nlargest
 
+from ..loaders._deferred_tools import IdleCache
 from .capability_embeddings import DenseIndex, neighbors
 from .capability_semantics import IntentIndex, coding_intent, encode
 
@@ -254,10 +254,15 @@ class CapabilityIndex:
             yield "tool", entry.name, aliases, entry.group or "", description[:512]
 
     @staticmethod
-    @lru_cache(maxsize=1)
+    @IdleCache
     def local(read, version):
         """版本由注册表提供。只保留最新一代索引，不缓存角色、调用参数或查询结果。"""
         return CapabilityIndex.from_entries(read())
+
+    @staticmethod
+    @IdleCache
+    def dynamic(rows):
+        return CapabilityIndex(rows)
 
     @staticmethod
     def from_entries(entries):

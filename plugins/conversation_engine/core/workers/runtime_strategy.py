@@ -122,8 +122,95 @@ class Strategy:
         self.keep_return = False
         self.lock = RLock()
         self.memo = {}
+        self.batches: dict[str, tuple[str, ...]] = {}
         self.initialized = False
         self.active = True
+
+    def record_parallel(self, calls):
+        """只记同一模型响应里的调用顺序。界面和存储仍保留逐项消息。"""
+        if not self.active or not calls or len(calls) < 2:
+            return
+        ids: tuple = tuple(c.get("id") for c in calls.values() if isinstance(c, dict))
+        if len(ids) == len(calls) and all(isinstance(k, str) and k for k in ids) and len(set(ids)) == len(ids):
+            self.batches[ids[0]] = ids
+            return ids
+
+    def record_response(self, sequence, calls):
+        """在响应落库前固定发送决策。调用 ID 只在本次响应内可信。"""
+        if not self.active:
+            return
+        ids = self.record_parallel(calls)
+        for msg in sequence:
+            if msg.get("role") != "tool":
+                continue
+            cid = msg.get("tool_call_id")
+            if ids and ids[0] == cid:
+                msg["_parallel_ids"] = list(ids)
+            if choice := _decision(self.audit, msg):
+                msg["_tool_projection"] = choice
+
+    def restore_batches(self, messages):
+        for msg in messages:
+            ids = msg.get("_parallel_ids")
+            if (
+                msg.get("role") == "tool"
+                and isinstance(ids, list)
+                and len(ids) >= 2
+                and ids[0] == msg.get("tool_call_id")
+                and all(isinstance(cid, str) and cid for cid in ids)
+                and len(set(ids)) == len(ids)
+            ):
+                self.batches[ids[0]] = tuple(ids)
+
+    def request_messages(self, messages):
+        """在 Chat 发送副本还原原始的多调用消息。同批工具共享一次完整推理。"""
+        if not self.active or not self.batches or not messages:
+            return messages
+        # 重复 ID、裁剪、用户插话或中间有正文时不能推断配对关系。
+        positions = {}
+        for i, msg in enumerate(messages):
+            if msg.get("role") == "tool" and isinstance(cid := msg.get("tool_call_id"), str):
+                positions[cid] = i if cid not in positions else -1
+        groups = {}
+        for ids in self.batches.values():
+            start = positions.get(ids[0], -1) - 1
+            if start < 0 or any(positions.get(cid) != start + 2 * j + 1 for j, cid in enumerate(ids)):
+                continue
+            first = messages[start]
+            reasoning = first.get("reasoning_content")
+            if not isinstance(reasoning, str) or not reasoning:
+                continue
+            calls = []
+            for j, cid in enumerate(ids):
+                item = messages[start + 2 * j]
+                tools = item.get("tool_calls")
+                if (
+                    item.get("role") != "assistant"
+                    or item.keys() - {"role", "tool_calls", "reasoning_content", "content"}
+                    or (j and item.get("content"))
+                    or item.get("reasoning_content") != reasoning
+                    or not isinstance(tools, list)
+                    or len(tools) != 1
+                    or not isinstance(tools[0], dict)
+                    or tools[0].get("id") != cid
+                    or tools[0].get("type") != "function"
+                    or tools[0].keys() - {"id", "type", "function"}
+                ):
+                    break
+                calls.append(tools[0])
+            else:
+                groups[start] = calls
+        if not groups:
+            return messages
+        out = []
+        cursor = 0
+        for start, calls in sorted(groups.items()):
+            out.extend(messages[cursor:start])
+            out.append(dict(messages[start], tool_calls=calls))
+            cursor = start + 2 * len(calls)
+            out.extend(messages[start + 1 : cursor : 2])
+        out.extend(messages[cursor:])
+        return out
 
     def begin(self, worker, *, eligible):
         from ...dependencies import explicit_reads
@@ -316,23 +403,48 @@ class Strategy:
         self.audit.observe(cid, kind, target, _signature(name, args) if failure else "", ok, verified, failure)
 
 
+def _decision(audit, msg):
+    cid = msg.get("tool_call_id")
+    text = msg.get("content")
+    if not isinstance(text, str) or cid not in getattr(audit, "facts", {}) or audit.interrupted:
+        return None
+    kind, target, ok, *_ = audit.facts[cid]
+    mode = audit.transform(cid, compact=True)
+    if kind == "read" and ok:
+        mode = mode or "read"
+    if mode not in ("read", "file", "receipt") and mode not in _HINTS:
+        return None
+    return [mode, target if kind == "read" else "", fingerprint(text)]
+
+
 def project(audit, messages):
-    """仅处理仍在发送副本中、与本轮回执对应的工具结果。正文和历史不变。"""
-    if not getattr(audit, "facts", None) or audit.interrupted:
-        return messages
+    """生产请求只使用原响应定稿的类别，禁止按本轮同名调用改写历史。"""
     out = None
     seen = set()
     for i, msg in enumerate(messages):
         if msg.get("role") != "tool":
+            if msg.get("role") == "user" and not msg.get("_turn_steering") and not msg.get("_hook_event"):
+                seen.clear()
             continue
-        cid = msg.get("tool_call_id")
+        choice = msg.get("_tool_projection") or (audit and _decision(audit, msg))
+        if not isinstance(choice, list) or len(choice) != 3 or not all(isinstance(v, str) for v in choice):
+            continue
+        mode, target, digest = choice
         text = msg.get("content")
-        if not isinstance(text, str) or cid not in audit.facts or "[已遮蔽]" in text or "<persisted-output>" in text:
+        if (
+            not isinstance(text, str)
+            or "[已遮蔽]" in text
+            or "<persisted-output>" in text
+            or fingerprint(text) != digest
+        ):
             continue
-        kind, target, *_ = audit.facts[cid]
-        key = (kind, target, text)
-        mode = audit.transform(cid, duplicate=len(text) > 128 and key in seen, compact=True)
-        seen.add(key)
+        if mode in ("read", "file"):
+            key = (target, text)
+            if target and len(text) > 128 and key in seen:
+                mode = "reuse"
+            seen.add(key)
+        elif mode not in _HINTS and mode != "receipt":
+            continue
         new = text
         if mode == "reuse":
             new = "同一文件内容与上方完全相同。"

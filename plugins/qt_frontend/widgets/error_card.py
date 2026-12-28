@@ -6,12 +6,13 @@
 """
 
 import re
+from typing import NamedTuple
 
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
 
-from ..utils.design_tokens import Colors, scale_font_size
 from ..utils.appearance import get_font_family_css
+from ..utils.design_tokens import scale_font_size
 
 _ERROR_TAG_RE = re.compile(r"^\s*\[([^\]\n]{1,24})\]\s*(.*)$", re.S)
 _DETAIL_SEPS = (
@@ -49,6 +50,53 @@ def parse_error_message(error_message: str) -> tuple[str, str, str]:
     return title, rest, detail
 
 
+class ErrorNoticeColors(NamedTuple):
+    bg: str
+    border: str
+    accent: str
+    title: str
+    summary: str
+    detail_bg: str
+    button: str
+    button_hover: str
+    retry_bg: str
+    retry_hover: str
+
+
+def error_notice_colors() -> ErrorNoticeColors:
+    try:
+        from ..utils.theme_manager import theme_manager
+
+        is_light = theme_manager.is_light_theme()
+    except Exception:
+        is_light = False
+    if is_light:
+        bg = "#FAF8F8"
+        border = "#E8DBDB"
+        accent = "#AD3A3A"
+        title_color = "#302B2B"
+        summary_color = "#554B4B"
+        detail_bg = "#F1ECEC"
+        btn_color = "#645858"
+        btn_hover = "#EDE6E6"
+        retry_bg = "#F3E4E4"
+        retry_hover = "#EED9D9"
+    else:
+        bg = "rgba(239, 68, 68, 0.04)"
+        border = "rgba(223, 148, 148, 0.22)"
+        accent = "#F2A5A5"
+        title_color = "#F1EAEA"
+        summary_color = "#CEC4C4"
+        detail_bg = "rgba(0, 0, 0, 0.20)"
+        btn_color = "#C2B5B5"
+        btn_hover = "rgba(255, 255, 255, 0.08)"
+        retry_bg = "rgba(242, 165, 165, 0.13)"
+        retry_hover = "rgba(242, 165, 165, 0.22)"
+    return ErrorNoticeColors(
+        bg, border, accent, title_color, summary_color, detail_bg, btn_color, btn_hover, retry_bg, retry_hover
+    )
+
+
 class ErrorCard(QFrame):
     """独立报错卡片：标题行（图标 + 类型 + 按钮）+ 摘要 + 可折叠详情。"""
 
@@ -59,7 +107,7 @@ class ErrorCard(QFrame):
         super().__init__(parent)
         self.setObjectName("errorCard")
         self.setAttribute(Qt.WA_StyledBackground, True)
-        self._details_open = True
+        self._details_open = False
         self._detail_text = ""
         self._raw_text = ""
         self._build_ui()
@@ -84,7 +132,7 @@ class ErrorCard(QFrame):
 
         head.addStretch(1)
 
-        self._toggle_btn = QPushButton("隐藏详情", self)
+        self._toggle_btn = QPushButton("查看详情", self)
         self._toggle_btn.setObjectName("errorCardToggle")
         self._toggle_btn.setCursor(Qt.PointingHandCursor)
         self._toggle_btn.clicked.connect(self._toggle_details)
@@ -126,41 +174,20 @@ class ErrorCard(QFrame):
         self._detail.setText(detail)
         self._detail.setVisible(bool(detail) and self._details_open)
         self._toggle_btn.setVisible(bool(detail))
-        self._toggle_btn.setText("隐藏详情" if self._details_open else "显示详情")
+        self._toggle_btn.setText("隐藏详情" if self._details_open else "查看详情")
 
     def _toggle_details(self):
         self._details_open = not self._details_open
         self._detail.setVisible(self._details_open and bool(self._detail_text))
-        self._toggle_btn.setText("隐藏详情" if self._details_open else "显示详情")
+        self._toggle_btn.setText("隐藏详情" if self._details_open else "查看详情")
 
     def _copy_details(self):
         self.copyRequested.emit(self._raw_text)
 
     def refresh_theme(self):
-        try:
-            from ..utils.theme_manager import theme_manager
-
-            is_light = theme_manager.is_light_theme()
-        except Exception:
-            is_light = False
-        if is_light:
-            bg = "#FEF2F2"
-            border = "#FCA5A5"
-            title_color = "#DC2626"
-            summary_color = "#B91C1C"
-            detail_bg = "#FEE2E2"
-            detail_color = "#7F1D1D"
-            btn_color = "#B91C1C"
-            btn_hover = "rgba(185, 28, 28, 0.08)"
-        else:
-            bg = "rgba(239, 68, 68, 0.08)"
-            border = "rgba(239, 68, 68, 0.28)"
-            title_color = "#ff6b6b"
-            summary_color = "#ff9999"
-            detail_bg = "rgba(0, 0, 0, 0.25)"
-            detail_color = "#e5c5c5"
-            btn_color = "#ff8a8a"
-            btn_hover = "rgba(239, 68, 68, 0.16)"
+        bg, border, accent, title_color, summary_color, detail_bg, btn_color, btn_hover, retry_bg, retry_hover = (
+            error_notice_colors()
+        )
         font_css = get_font_family_css()
         self.setStyleSheet(
             f"""
@@ -170,7 +197,7 @@ class ErrorCard(QFrame):
                 border-radius: 8px;
             }}
             QLabel#errorCardIcon {{
-                color: {title_color};
+                color: {accent};
                 font-size: {scale_font_size(14)}px;
                 background: transparent;
                 border: none;
@@ -191,7 +218,7 @@ class ErrorCard(QFrame):
                 {font_css}
             }}
             QLabel#errorCardDetail {{
-                color: {detail_color};
+                color: {summary_color};
                 background-color: {detail_bg};
                 border: none;
                 border-radius: 6px;
@@ -212,8 +239,8 @@ class ErrorCard(QFrame):
                 background-color: {btn_hover};
             }}
             QPushButton#errorCardRetry {{
-                color: #ffffff;
-                background-color: {Colors.SEND_BTN_START};
+                color: {accent};
+                background-color: {retry_bg};
                 border: none;
                 border-radius: 6px;
                 padding: 4px 14px;
@@ -222,7 +249,7 @@ class ErrorCard(QFrame):
                 {font_css}
             }}
             QPushButton#errorCardRetry:hover {{
-                background-color: {Colors.SEND_BTN_HOVER_START};
+                background-color: {retry_hover};
             }}
         """
         )

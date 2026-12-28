@@ -167,9 +167,9 @@ class TestModelTableHeaderTheme:
         assert editor.headerWidget.objectName() == "modelTableHeader"
 
     def test_header_labels_get_theme_color(self, _qapp):
-        """objectName 设好后，QSS 规则命中 → 表头文字取 TEXT_MUTED（非系统默认黑）"""
+        """可点击列标题跟随主题，排序列用强调色。"""
         from PyQt5.QtGui import QPalette
-        from PyQt5.QtWidgets import QLabel
+        from PyQt5.QtWidgets import QPushButton
 
         from plugins.qt_frontend.utils.design_tokens import Colors
         from plugins.qt_frontend.widgets.model_list_edit_dialog import ModelListEditorWidget
@@ -180,11 +180,13 @@ class TestModelTableHeaderTheme:
         _qapp.processEvents()
 
         try:
-            labels = editor.headerWidget.findChildren(QLabel)
-            assert labels, "表头应有列标签"
-            for lb in labels:
-                got = lb.palette().color(QPalette.WindowText).name()
-                assert got == Colors.TEXT_MUTED, f"表头 {lb.text()!r} 未取主题色: {got}"
+            buttons = editor.headerWidget.findChildren(QPushButton)
+            assert buttons, "表头应有可排序的列标题"
+            for button in buttons:
+                assert button.palette().color(QPalette.ButtonText).name() == Colors.TEXT_MUTED
+            buttons[0].click()
+            _qapp.processEvents()
+            assert buttons[0].palette().color(QPalette.ButtonText).name() == Colors.TEXT_ACCENT
         finally:
             editor.hide()
 

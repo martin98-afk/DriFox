@@ -29,7 +29,10 @@ html, body { overflow: hidden; }
 .tree-head, .tree-foot { display: flex; align-items: center; flex: none; }
 .tree-head { gap: 6px; padding: 6px 0 4px; }
 .tree-foot { height: 1.8em; min-height: 24px; }
+.toasts { bottom: calc(2em + 14px); }
 .archive-link { flex: 1; font-weight: 500; }
+#root .archive-link.destination { color: var(--accent); background: var(--selected); }
+#root .archive-link.destination.failed { color: var(--danger); }
 #root .tree-foot .caption { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .tree-foot svg { width: 15px; height: 15px; }
 @media (max-width: 220px) {

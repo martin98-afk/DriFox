@@ -21,6 +21,7 @@ const root=new Context(), samples=[], retired=[]
 const disk=process.argv[1]==="disk"
 const dir=mkdtempSync(join(tmpdir(),"cordis-reload-"))
 const file=join(dir,"entry.mjs")
+if(process.argv[4]==="1")writeFileSync(join(dir,"settings.json"),"{}")
 const apply=async(ctx,n)=>{
     ctx.provide("read",()=>n)
     const signal=ctx.fiber.signal
@@ -29,7 +30,7 @@ const apply=async(ctx,n)=>{
         retired.push(n)
     })
 }
-const resident=Number(process.argv[2])
+const resident=Number(process.argv[2]), modules=Number(process.argv[3])
 const saved=[]
 let fork,previous
 try{
@@ -40,7 +41,17 @@ try{
         saved.push(root.get("peer"+i))
     }
     for(let n=0;n<=120;n++){
-        if(disk)writeFileSync(file,"export default {async apply(ctx){await Promise.resolve();ctx.provide('read',()=>"+n+")}}")
+        let imports="", value=String(n)
+        if(modules){
+            const values=[]
+            for(let i=0;i<modules;i++){
+                writeFileSync(join(dir,"part"+i+".mjs"),"export const v"+i+"="+(n+i))
+                imports+="import {v"+i+"} from './part"+i+".mjs?v="+n+"';"
+                values.push("v"+i)
+            }
+            value=values.join("+")
+        }
+        if(disk)writeFileSync(file,imports+"export default {async apply(ctx){await Promise.resolve();ctx.provide('read',()=>"+value+")}}")
         const start=performance.now()
         if(disk){
             const entry=(await import(pathToFileURL(file).href+"?v="+n)).default
@@ -51,7 +62,7 @@ try{
         else await fork.update(n)
         await fork
         const elapsed=performance.now()-start
-        assert.equal(root.get("read")(),n)
+        assert.equal(root.get("read")(),modules ? n*modules+modules*(modules-1)/2 : n)
         if(!disk)assert.equal(retired.length,n)
         if(n>20)samples.push(elapsed)
     }
@@ -97,7 +108,7 @@ async def restart():
     return samples
 
 
-async def directory(resident=0):
+async def directory(resident=0, modules=0, asset=False):
     from drifox_zero import PluginManager
 
     samples = []
@@ -108,6 +119,8 @@ async def directory(resident=0):
         manifest.parent.mkdir(parents=True)
         entry.parent.mkdir()
         manifest.write_bytes(b'{"name":"sample","capabilities":["service.sample:read"]}')
+        if asset:
+            entry.with_name("settings.json").write_bytes(b"{}")
         for i in range(resident):
             peer = Path(d) / f"peer{i}"
             (peer / ".drifox-plugin").mkdir(parents=True)
@@ -122,8 +135,16 @@ async def directory(resident=0):
         saved = []
         try:
             for n in range(121):
+                imports = ""
+                for i in range(modules):
+                    entry.with_name(f"part{i}.py").write_bytes(f"v{i}={n + i}".encode())
+                    imports += f"from .part{i} import v{i}\n"
+                value = "+".join(f"v{i}" for i in range(modules)) if modules else str(n)
                 entry.write_bytes(
-                    f"import asyncio\nasync def apply(ctx):\n    await asyncio.sleep(0)\n    ctx.provide('read',lambda:{n})".encode()
+                    (
+                        imports + "import asyncio\nasync def apply(ctx):\n    await asyncio.sleep(0)\n"
+                        f"    ctx.provide('read',lambda:{value})"
+                    ).encode()
                 )
                 start = perf_counter_ns()
                 if n:
@@ -132,7 +153,7 @@ async def directory(resident=0):
                     await manager.start_async()
                     saved = [manager.ctx[f"peer{i}:read"] for i in range(resident)]
                 elapsed = (perf_counter_ns() - start) / 1e6
-                assert manager.ctx["sample:read"]() == n
+                assert manager.ctx["sample:read"]() == (n * modules + modules * (modules - 1) // 2 if modules else n)
                 if n > 20:
                     samples.append(elapsed)
             for i, read in enumerate(saved):
@@ -142,10 +163,10 @@ async def directory(resident=0):
     return samples
 
 
-def measure(name, project, *, disk, runner, resident=0):
+def measure(name, project, *, disk, runner, resident=0, modules=0, asset=False):
     mode = "disk" if disk else "restart"
     if name == "cordis":
-        command = ["node", "--input-type=module", "-e", NODE, mode, str(resident)]
+        command = ["node", "--input-type=module", "-e", NODE, mode, str(resident), str(modules), str(int(asset))]
     else:
         script = """import sys,json
 sys.path.insert(0,"drifox-zero")
@@ -154,7 +175,7 @@ from bench_zero_restart import restart,directory
 from asyncio import run
 if sys.argv[2]=="runner":
     from drifox_zero import run
-print(json.dumps(run(directory(int(sys.argv[4])) if sys.argv[3]=="disk" else restart())))"""
+print(json.dumps(run(directory(int(sys.argv[4]), int(sys.argv[5]), bool(int(sys.argv[6]))) if sys.argv[3]=="disk" else restart())))"""
         command = [
             sys.executable,
             "-I",
@@ -166,6 +187,8 @@ print(json.dumps(run(directory(int(sys.argv[4])) if sys.argv[3]=="disk" else res
             "runner" if runner and name == "zero" else "default",
             mode,
             str(resident),
+            str(modules),
+            str(int(asset)),
         ]
     return [json.loads(subprocess.check_output(command, cwd=project, text=True, timeout=60))]
 
@@ -274,7 +297,13 @@ if __name__ == "__main__":
     parser.add_argument("--runner", action="store_true", help="使用独立宿主默认入口")
     parser.add_argument("--stress", action="store_true", help="连续替换一千次，每十次拒绝一个版本")
     parser.add_argument("--resident", type=int, default=0, help="额外常驻的真实目录插件数量，配合 --disk")
+    parser.add_argument("--modules", type=int, default=0, help="每轮改写并导入的同包子模块数，配合 --disk")
+    parser.add_argument("--asset", action="store_true", help="服务目录另带静态 JSON 配置文件")
     args = parser.parse_args()
+    if args.asset and (not args.disk or args.stress):
+        parser.error("--asset 需配合 --disk 使用")
+    if args.modules < 0 or (args.modules and (not args.disk or args.stress)):
+        parser.error("--modules 需配合 --disk 使用，数量必须非负")
     if args.resident < 0 or (args.resident and (not args.disk or args.stress)):
         parser.error("--resident 需配合 --disk 使用，数量必须非负")
     if args.stress:
@@ -289,4 +318,14 @@ if __name__ == "__main__":
     label = "disk" if args.disk else "restart"
     if args.resident:
         label += f"/{args.resident}"
-    compare(partial(measure, disk=args.disk, runner=args.runner, resident=args.resident), (label,), args)
+    if args.modules:
+        label += f"+{args.modules}modules"
+    if args.asset:
+        label += "+asset"
+    compare(
+        partial(
+            measure, disk=args.disk, runner=args.runner, resident=args.resident, modules=args.modules, asset=args.asset
+        ),
+        (label,),
+        args,
+    )

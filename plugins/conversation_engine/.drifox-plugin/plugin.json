@@ -215,7 +215,7 @@
       },
       "model.complete": {
         "level": "medium",
-        "summary": "用当前/指定模型做一次性补全（不带工具与历史上下文，消耗 token），返回完整文本",
+        "summary": "用当前或指定模型做一次性补全，可显式传入纯文本历史，不带工具，消耗 token",
         "surfaces": [
           "tool",
           "ui"

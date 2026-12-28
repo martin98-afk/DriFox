@@ -141,6 +141,39 @@ def test_ai_actions_and_takeover(browser, qtbot):
     qtbot.waitUntil(lambda: "请完成登录" in (shell("document.getElementById('panel').innerText") or ""))
 
 
+def test_browser_status_floats_without_resizing_or_blocking_page(browser, qtbot):
+    from PyQt5.QtCore import QEvent, QPointF
+    from PyQt5.QtGui import QMouseEvent
+    from PyQt5.QtWidgets import QApplication
+
+    from ui_plugin_system_browser.control_server import _run_js_sync
+
+    card, _ = browser
+    view = card._current_view()
+    before = card._stack.geometry()
+    _run_js_sync(view, "window.resizes=0;addEventListener('resize',()=>window.resizes++);true")
+    card._set_status("已添加引用，可在输入框上方移除")
+    qtbot.waitUntil(card._notice.isVisible)
+    assert before.contains(card._notice.geometry())
+    assert card._notice.testAttribute(Qt.WA_TransparentForMouseEvents)
+    target = card.childAt(card._notice.geometry().center())
+    assert target is view or view.isAncestorOf(target)
+    point = card._notice.mapToGlobal(card._notice.rect().center())
+    move = QMouseEvent(
+        QEvent.MouseMove, QPointF(target.mapFromGlobal(point)), QPointF(point), Qt.NoButton, Qt.NoButton, Qt.NoModifier
+    )
+    QApplication.sendEvent(target, move)
+    assert card._notice.isHidden()
+    card._set_status("缩放 110%")
+    qtbot.wait(150)
+    assert card._notice.text() == "缩放 110%"
+    assert before == card._stack.geometry()
+    card._notice.timer.start(40)
+    qtbot.waitUntil(card._notice.isHidden)
+    assert card._stack.geometry() == before
+    assert _run_js_sync(view, "window.resizes") == 0
+
+
 def test_chat_context_and_picker(browser, ui_app, qtbot, tmp_path):
     from ui_plugin_system_browser.control_server import _run_js_sync
 
@@ -156,6 +189,8 @@ def test_chat_context_and_picker(browser, ui_app, qtbot, tmp_path):
         document.querySelector('#panel input').checked=true;
         document.querySelector('#panel .primary').click()""")
     qtbot.waitUntil(lambda: len(chat._attachments) == 1)
+    qtbot.waitUntil(card._notice.isVisible)
+    assert card._stack.geometry().contains(card._notice.geometry())
     draft = chat.input_area.toPlainText()
     assert draft == "现有问题\n请解释"
     expanded = chat._build_user_text_with_attachments(draft)
@@ -516,3 +551,48 @@ def test_narrow_browser_and_keyboard_history(browser, qtbot, monkeypatch, ui_cap
     qtbot.waitUntil(lambda: opened == ["https://second.invalid/"])
     qtbot.waitUntil(lambda: not card._panel)
     assert not shell("document.getElementById('address').hasAttribute('aria-activedescendant')")
+
+
+def test_retry_download_after_not_found_preserves_existing_file(browser, tmp_path, qtbot, monkeypatch):
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from PyQt5.QtWidgets import QFileDialog
+
+    from ui_plugin_system_browser import data, downloads
+
+    card, shell = browser
+    target = tmp_path / "note.txt"
+    target.write_bytes(b"old")
+    payload = b"recovered" * 40000
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if not self.server.available:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(payload)
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    server.available = False
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_: (str(target), ""))
+        downloads.save_link(card, f"http://127.0.0.1:{server.server_port}/note.txt")
+        card.open_panel("downloads")
+        retry = """document.querySelector('[aria-label="重新下载 note.txt"]')"""
+        qtbot.waitUntil(lambda: shell("!!" + retry))
+        assert target.read_bytes() == b"old"
+        qtbot.waitUntil(lambda: card._notice.isVisible() and "404" in card._notice.text())
+        server.available = True
+        shell(retry + ".click()")
+        qtbot.waitUntil(lambda: target.read_bytes() == payload)
+        qtbot.waitUntil(lambda: shell("document.querySelector('.record').textContent.includes('完成')"))
+        assert [row["state"] for row in data.query_downloads()] == ["finished", "interrupted"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)

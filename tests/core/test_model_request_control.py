@@ -65,12 +65,15 @@ def test_write_timeouts_share_one_budget(protocols, monkeypatch, protocol, calle
     if caller == "main":
         worker = worker_for(cfg)
         ui = []
+        retries = []
+        worker.retry_status.connect(lambda *args: retries.append(args[1:3]))
         worker.error_occurred.connect(ui.append)
         try:
             with pytest.raises((UploadTimeout, openai.APITimeoutError)) as caught:
                 worker._make_api_call(MESSAGES, use_cache=False)
             worker._handle_error(caught.value)
             assert len(ui) == 1 and "上传超时" in ui[0]
+            assert retries == [(1, 1)]
         finally:
             worker._close_http_client()
     elif caller == "subagent":
@@ -272,20 +275,29 @@ def test_deadline_is_shared_by_fallback_and_retry():
 
 
 @pytest.mark.parametrize("protocol", PROTOCOLS)
-def test_cancel_before_headers_interrupts_socket_without_replay(protocols, monkeypatch, protocol):
+@pytest.mark.parametrize("caller", ("worker", "prediction"))
+def test_cancel_before_headers_interrupts_socket_without_replay(protocols, monkeypatch, protocol, caller):
     """真实本地连接收完整个 POST 再取消，等待响应头的客户端应先断开。"""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     monkeypatch.setenv("no_proxy", "127.0.0.1")
+    from types import SimpleNamespace
+
+    from plugins.conversation_engine.capabilities.ui_core import _model_complete
+
     closed = threading.Event()
+    cancelled = threading.Event()
     calls = []
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             self.connection.settimeout(4.0)
             calls.append(self.rfile.read(int(self.headers["Content-Length"])))
-            worker.cancel()
+            if caller == "prediction":
+                cancelled.set()
+            else:
+                worker.cancel()
             try:
                 if not self.rfile.read(1):
                     closed.set()
@@ -299,7 +311,13 @@ def test_cancel_before_headers_interrupts_socket_without_replay(protocols, monke
         thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
         thread.start()
         try:
-            assert worker._make_api_call(MESSAGES, use_cache=False) == (None, None)
+            if caller == "prediction":
+                host = SimpleNamespace(_get_current_model_config=lambda: cfg)
+                complete = _model_complete(host)
+                assert complete("预测", history=MESSAGES, cancelled=cancelled.is_set, timeout=5) == ""
+                assert complete("已取消", cancelled=cancelled.is_set) == ""
+            else:
+                assert worker._make_api_call(MESSAGES, use_cache=False) == (None, None)
             assert closed.wait(1.0)
             assert len(calls) == 1
         finally:
@@ -469,3 +487,230 @@ def test_transport_reload_with_previous_sdk_exports(monkeypatch):
         module = runpy.run_path(str(directory / (protocol + ".py")))
         module["register"](registry)
         assert registry.resolve(protocol).id == protocol
+
+
+def test_follow_up_uses_native_messages_with_session_auth(protocols, monkeypatch):
+    """主对话走 Messages 时，追问也必须使用同一协议、会话头和服务商动态鉴权。"""
+    from types import SimpleNamespace
+
+    from plugins.conversation_engine.capabilities.ui_core import _model_complete
+
+    cfg = {
+        "模型名称": "k3.2-flash",
+        "API_URL": "https://example.invalid/coding/v1",
+        "认证方式": "anthropic",
+        "API_KEY": "unused",
+        "思考模式": True,
+        "思考等级": "max",
+    }
+    sent = []
+
+    def send(_transport, request):
+        sent.append(request)
+        if request.url.path != "/coding/v1/messages":
+            return httpx.Response(401, json={"error": {"message": "Invalid Authentication"}})
+        data = (
+            'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"展开说说第二点"}}\n\n'
+            'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n'
+            'data: {"type":"message_stop"}\n\n'
+        )
+        return httpx.Response(200, text=data, headers={"content-type": "text/event-stream"})
+
+    def headers(config, sid):
+        return {"Authorization": "Bearer test-access", "x-api-key": "test-access", "x-session": sid}
+
+    monkeypatch.setattr("plugins.conversation_engine.core.modelmeta.provider_profile.resolve_extra_headers", headers)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    host = SimpleNamespace(_get_current_model_config=lambda: cfg)
+    out = _model_complete(host)("对话", system="下一句", max_tokens=256, temperature=0.2, session_id="s", timeout=5)
+    assert [r.url.path for r in sent] == ["/coding/v1/messages"]
+    assert out == "展开说说第二点"
+    request = sent[0]
+    body = json.loads(request.content)
+    assert body["model"] == "k3.2-flash" and body["max_tokens"] == 256 and body["temperature"] == 0.2
+    assert "thinking" not in body and "tools" not in body and cfg["思考模式"] is True
+    assert request.headers["authorization"] == "Bearer test-access"
+    assert request.headers["x-api-key"] == "test-access" and request.headers["x-session"] == "s"
+    assert max(request.extensions["timeout"].values()) <= 5
+
+
+def test_follow_up_explicit_responses_model_uses_its_own_endpoint(protocols, monkeypatch):
+    from types import SimpleNamespace
+
+    from plugins.conversation_engine.capabilities.ui_core import _model_complete
+
+    requests = []
+
+    def send(_transport, request):
+        requests.append(request)
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=(
+                b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"Compare both"}\n\n'
+                b'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed"}}\n\n'
+                b'data: [DONE]\n\n'
+            ),
+        )
+
+    def resolve(query, **options):
+        assert query == "independent:mini"
+        return {**config("openai_responses"), "模型名称": "mini", "API_URL": "https://independent.invalid/v1"}
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    host = SimpleNamespace(_resolve_model_config_by_query=resolve)
+    result = _model_complete(host)("next?", model_query="independent:mini", max_tokens=256)
+    assert result == "Compare both"
+    assert [str(r.url) for r in requests] == ["https://independent.invalid/v1/responses"]
+    assert json.loads(requests[0].content)["max_output_tokens"] == 256
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+@pytest.mark.parametrize("failure", ("connect", "auth"))
+def test_prediction_retries_only_transient_connection_errors(protocols, monkeypatch, protocol, failure):
+    from types import SimpleNamespace
+
+    from plugins.conversation_engine.capabilities.ui_core import _model_complete
+
+    requests = []
+
+    def send(_transport, request):
+        requests.append(request)
+        if failure == "connect":
+            raise httpx.ConnectError("SSL: UNEXPECTED_EOF_WHILE_READING", request=request)
+        return httpx.Response(401, json={"error": {"message": "Invalid Authentication"}})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    host = SimpleNamespace(_get_current_model_config=lambda: config(protocol))
+    assert _model_complete(host)("next?", retry_transient=True, timeout=6) == ""
+    assert len(requests) == (2 if failure == "connect" else 1)
+
+
+@pytest.mark.parametrize("caller", ["main", "subagent"])
+@pytest.mark.parametrize("protocol", ["openai_chat", "anthropic_messages"])
+def test_proxy_switch_during_backoff_routes_next_post_to_new_proxy(protocols, monkeypatch, protocol, caller):
+    """两个回环 HTTP 代理。旧代理断连，切换后新代理直接返回完整 SSE，不访问外网。"""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    cfg = config(protocol)
+    cfg["API_URL"] = "http://model.invalid/v1"
+    visits = []
+    data = {
+        "openai_chat": (
+            'data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+        ),
+        "anthropic_messages": (
+            'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}\n\n'
+            'data: {"type":"message_stop"}\n\n'
+        ),
+    }[protocol].encode()
+
+    class Proxy(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            visits.append((self.server.server_port, self.path))
+            if self.server is old:
+                self.close_connection = True
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    def switch_proxy(*args):
+        monkeypatch.setenv("http_proxy", f"http://127.0.0.1:{new.server_port}")
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as old, ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as new:
+        for name in ("NO_PROXY", "no_proxy", "HTTP_PROXY", "ALL_PROXY", "all_proxy"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("http_proxy", f"http://127.0.0.1:{old.server_port}")
+        monkeypatch.setattr(time, "sleep", lambda _: None)
+        worker = (
+            worker_for(cfg)
+            if caller == "main"
+            else SubAgentExecutor(
+                task_id="s", agent_name="build", task_description="test", llm_config=cfg, agent_manager=None
+            )
+        )
+        worker.retry_status.connect(switch_proxy)
+        for server in (old, new):
+            threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
+        try:
+            if caller == "main":
+                worker._make_api_call(MESSAGES, use_cache=False)
+                assert "".join(worker._response_chunks) == "ok"
+            else:
+                assert worker._make_api_call(MESSAGES)[0] == "ok"
+            assert [port for port, _ in visits] == [old.server_port, new.server_port]
+            assert all(path.startswith(cfg["API_URL"]) for _, path in visits)
+        finally:
+            old.shutdown()
+            new.shutdown()
+            if caller == "main":
+                worker._close_http_client()
+            elif worker._api_client:
+                worker._api_client.close()
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+def test_network_retry_rebuilds_pool_even_when_proxy_port_unchanged(protocols, monkeypatch, protocol):
+    worker = worker_for(config(protocol))
+    attempts = []
+
+    def send(transport, request):
+        attempts.append((transport, request.extensions["timeout"].copy()))
+        raise httpx.ConnectTimeout("TLS handshake timeout", request=request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    try:
+        with pytest.raises((httpx.ConnectTimeout, openai.APITimeoutError)):
+            worker._make_api_call(MESSAGES, use_cache=False)
+        assert len(attempts) == 3
+        assert len({transport for transport, _ in attempts}) == 3
+        first, second, last = (limits for _, limits in attempts)
+        assert first["connect"] > second["connect"] == last["connect"] == 10
+        assert first["read"] == second["read"] == last["read"]
+    finally:
+        worker._close_http_client()
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+def test_proxy_503_is_not_a_model_service_error(protocols, monkeypatch, protocol):
+    worker = worker_for(config(protocol))
+    retries, errors = [], []
+    worker.retry_status.connect(lambda *args: retries.append(args[:3]))
+    worker.error_occurred.connect(errors.append)
+
+    def send(_transport, request):
+        raise httpx.ProxyError("503 Service Unavailable", request=request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    try:
+        with pytest.raises((httpx.ProxyError, openai.APIConnectionError)) as caught:
+            worker._make_api_call(MESSAGES, use_cache=False)
+        worker._handle_error(caught.value)
+        assert retries == [("代理连接失败（503）", 1, 2), ("代理连接失败（503）", 2, 2)]
+        assert len(errors) == 1 and errors[0].startswith("[代理连接失败（503）]")
+        assert worker._retry_snapshot is None
+    finally:
+        worker._close_http_client()
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_proxy_change_between_tool_turns_replaces_healthy_pool(qapp, monkeypatch, native):
+    worker = worker_for(config("anthropic_messages" if native else "openai_chat"))
+    monkeypatch.setenv("https_proxy", "http://127.0.0.1:10101")
+    try:
+        old = worker._get_http_client(native=native)
+        assert worker._get_http_client(native=native) is old
+        monkeypatch.setenv("https_proxy", "http://127.0.0.1:10102")
+        new = worker._get_http_client(native=native)
+        assert old is not new
+        assert old.is_closed if native else old.is_closed()
+        assert worker._get_http_client(native=native) is new
+    finally:
+        worker._close_http_client()

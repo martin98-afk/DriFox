@@ -46,6 +46,7 @@ from PyQt5.QtGui import (
     QTextFormat,
     QTextLayout,
     QTextObjectInterface,
+    QTextOption,
 )
 from PyQt5.QtWidgets import (
     QApplication,
@@ -242,6 +243,13 @@ def _halo_pen(rgb: int, alpha: int) -> QPen:
 
 
 class SendableTextEdit(TextEdit):
+    _suggestion_candidate = ""
+    _suggestion_text = ""
+    _suggestion_layout = None
+    _suggestion_close = None
+    _suggestion_hint = True
+    _suggestion_enter_held = False
+
     # 默认文案属于控件类。只保存轮播选择，热重载时现有控件也能读到新文案。
     _DEFAULT_INPUT_TIP = "输入消息，按 @ 引用项目文件"
     sendMessageRequested = pyqtSignal()
@@ -358,6 +366,8 @@ class SendableTextEdit(TextEdit):
         # 草稿缓存复用 _on_text_changed 已取的 toPlainText 快照，避免每键多次全文拷贝
         self.textChanged.connect(self._on_slash_trigger_check)
         self.textChanged.connect(self._on_at_trigger_check)
+        # 先让历史、命令和 @ 卡片处理本次编辑，再决定能否恢复影子。
+        self.textChanged.connect(self._sync_suggestion_visibility)
 
         self._setup_keyboard_shortcuts()
 
@@ -442,6 +452,7 @@ class SendableTextEdit(TextEdit):
         """成员输入框固定显示收件人，离队时恢复随机提示。"""
         if name == self._team_recipient:
             return
+        self.dismiss_suggestion()
         self._team_recipient = name
         if name:
             self._placeholder_tip_timer.stop()
@@ -458,7 +469,128 @@ class SendableTextEdit(TextEdit):
             self._input_tip = random.choice(PLACEHOLDER_TIPS)
             self._fit_input_tip()
 
+    def can_suggest(self, *, allow_draft=False) -> bool:
+        return (
+            (allow_draft or self.document().isEmpty())
+            and self.isEnabled()
+            and not self.isReadOnly()
+            and not getattr(self, "_is_stop_mode", False)
+            and not self._ime_composing
+            and not self._team_recipient
+            and self._history_index < 0
+            and not any(card and card.is_card_visible for card in (self._get_card(), self._get_file_mention_card()))
+        )
+
+    def dismiss_suggestion(self, *, dismissed=False):
+        if self._suggestion_close is not None:
+            self._suggestion_close(dismissed=dismissed)
+
+    def set_suggestion_text(self, text: str):
+        # 新收到一条推荐时一并恢复「按 Tab 采纳」胶囊提示（之前采纳过的标志不应泄漏给下一批）。
+        if text and text != self._suggestion_candidate:
+            self._suggestion_hint = True
+        self._suggestion_candidate = text
+        self._sync_suggestion_visibility()
+
+    def _sync_suggestion_visibility(self):
+        # 推荐归属当前轮次，输入、采纳和撤销只改变可见性，不修改候选或草稿。
+        text = self._suggestion_candidate
+        if text and not self.can_suggest():
+            text = ""
+        if self._suggestion_text != text:
+            self._suggestion_hint = True
+            self._suggestion_text = text
+            self._fit_input_tip()
+            self._adjust_height_to_content()
+            self.viewport().update()
+
+    def _suggestion_wrap_width(self) -> int:
+        cursor = self.cursorRect()
+        margin = int(self.document().documentMargin())
+        width = self.viewport().width() - (cursor.right() + 1) - margin
+        if self.send_btn.parent() is self and self.send_btn.isVisible():
+            width = min(width, self.send_btn.x() - self.viewport().x() - (cursor.right() + 1) - 6)
+        return max(1, width)
+
+    def _suggestion_hint_box(self) -> tuple[str, QFont, QRectF] | None:
+        """计算「按 Tab 采纳」胶囊的位置与盒尺寸。长推荐放不下时移到文字下方另起一行，绝不静默丢弃。"""
+        layout = self._suggestion_layout
+        if not layout or not layout.lineCount() or not self._suggestion_text:
+            return None
+        font = self.font()
+        font.setPixelSize(max(10, self.fontMetrics().height() * 2 // 3))
+        hint = "按 Tab 采纳"
+        text_w = QFontMetrics(font).horizontalAdvance(hint)
+        width = text_w + 14
+        line = layout.lineAt(layout.lineCount() - 1)
+        margin = self.document().documentMargin()
+        wrap_width = self._suggestion_wrap_width()
+        left_in_row = line.naturalTextWidth() + 6
+        if left_in_row + width <= wrap_width:
+            box = QRectF(line.x() + left_in_row, line.y(), width, line.height())
+        else:
+            x = line.x()
+            if line.y() == layout.lineAt(0).y():
+                x = margin
+            y = layout.boundingRect().bottom() + 4.0
+            box = QRectF(x, y, width, line.height())
+        return hint, font, box
+
+    def _layout_suggestion(self):
+        # 独立排版，不改文档、光标、撤销栈或草稿。窄窗口也能看全采纳的内容与胶囊提示。
+        cursor = self.cursorRect()
+        x = cursor.right() + 1
+        width = self._suggestion_wrap_width()
+        layout = QTextLayout(self._suggestion_text, self.font())
+        options = QTextOption()
+        options.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+        layout.setTextOption(options)
+        layout.setCacheEnabled(True)
+        layout.beginLayout()
+        y = cursor.y()
+        while (line := layout.createLine()).isValid():
+            line.setLineWidth(max(1, width))
+            line.setPosition(QPointF(x, y))
+            y += line.height()
+        layout.endLayout()
+        self._suggestion_layout = layout
+
+    def _paint_suggestion_hint(self, painter):
+        info = self._suggestion_hint_box()
+        if not info:
+            return
+        hint, font, box = info
+        painter.setRenderHint(QPainter.Antialiasing)
+        color = QColor(Colors.TEXT_MUTED)
+        text_color = QColor(Colors.INPUT_TEXT)
+        fill = QColor(text_color)
+        fill.setAlpha(22)
+        painter.setBrush(fill)
+        painter.setPen(QPen(QColor(text_color.red(), text_color.green(), text_color.blue(), 36), 1))
+        painter.drawRoundedRect(box, 6, 6)
+        painter.setBrush(Qt.NoBrush)
+        painter.setFont(font)
+        painter.drawText(box, Qt.AlignCenter, hint)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        layout = self._suggestion_layout
+        if not layout or not layout.lineCount() or not self.document().isEmpty():
+            return
+        painter = QPainter(self.viewport())
+        color = QColor(Colors.TEXT_MUTED)
+        painter.setPen(color)
+        layout.draw(painter, QPointF())
+        if self._suggestion_hint:
+            self._paint_suggestion_hint(painter)
+        painter.end()
+
     def _fit_input_tip(self) -> None:
+        if self._suggestion_text:
+            self.setPlaceholderText("")
+            self._layout_suggestion()
+            return
+        self._suggestion_layout = None
         metrics = self.fontMetrics()
         available = max(0, self.viewport().width() - int(2 * self.document().documentMargin()) - 2)
         if self._team_recipient:
@@ -546,8 +678,12 @@ class SendableTextEdit(TextEdit):
             # 命令只在首段有效。光标已跨段时无需逐块换算偏移；文件和助手
             # 胶囊也不会展开成 / 命令，不再为它们重复展开整份草稿。
             cursor = self.textCursor()
-            possible = cursor.blockNumber() == 0 and (
-                first == "/" or (first == _OBJECT_REPLACEMENT and self._command_mention_at(0) is not None)
+            # 回填草稿时 Qt 先把光标放在 / 前面。此时没有键入查询，
+            # 不应打开全量命令列表，让回车误选第一项。
+            possible = (
+                cursor.position() > 0
+                and cursor.blockNumber() == 0
+                and (first == "/" or (first == _OBJECT_REPLACEMENT and self._command_mention_at(0) is not None))
             )
             text = self.toPlainText() if possible else ""
             if not text.startswith("/"):
@@ -2261,6 +2397,13 @@ class SendableTextEdit(TextEdit):
             # 空文档按主字体排版，中文回退字体可能更高。用中英文混排行高
             # 作为下限，避免提示文字被裁切，或输入第一个汉字时才增高。
             content_height = max(int(doc.size().height()) + 14, self.single_line_height())
+        if self._suggestion_layout:
+            last = self._suggestion_layout.boundingRect().bottom()
+            if self._suggestion_hint:
+                hint_info = self._suggestion_hint_box()
+                if hint_info is not None:
+                    last = max(last + self.cursorRect().y(), hint_info[2].bottom())
+            content_height = max(content_height, math.ceil(last + doc.documentMargin()) + 14)
         new_height = max(44, min(300, content_height))
 
         if self.height() != new_height:
@@ -2287,6 +2430,7 @@ class SendableTextEdit(TextEdit):
             # 切换项目时目标草稿尚未恢复，刷新按钮不能触发 draftTextChanged。
             self.send_btn.set_send_enabled(bool(self.toPlainText().strip()))
         else:
+            self.dismiss_suggestion()
             self._is_stop_mode = True
             self.send_btn.set_stop_mode()
             self.send_btn.setToolTip("停止")
@@ -2394,7 +2538,17 @@ class SendableTextEdit(TextEdit):
             self._at_throttle_timer.stop()
             self._on_at_throttle_timeout()
 
+    def keyReleaseEvent(self, event: QKeyEvent):
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter) and not event.isAutoRepeat():
+            self._suggestion_enter_held = False
+        super().keyReleaseEvent(event)
+
     def keyPressEvent(self, event: QKeyEvent):
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter) and self._suggestion_enter_held:
+            if event.isAutoRepeat():
+                event.accept()
+                return
+            self._suggestion_enter_held = False
         # 强制 / 键直接输入 /，不受中文输入法影响（防止变成、）
         # 仅在光标在输入框第一个字符位置时生效，中间位置仍交给输入法处理
         if event.key() == Qt.Key_Slash and not event.modifiers():
@@ -2541,6 +2695,20 @@ class SendableTextEdit(TextEdit):
                 event.accept()
                 return
 
+        # 补全卡片优先。推荐只在空编辑器里接管无修饰按键，采纳不触发发送。
+        if self._suggestion_text and not event.modifiers() and self.can_suggest():
+            if event.key() == Qt.Key_Escape:
+                self.dismiss_suggestion(dismissed=True)
+                event.accept()
+                return
+            if event.key() in (Qt.Key_Tab, Qt.Key_Right, Qt.Key_Return, Qt.Key_Enter):
+                if not event.isAutoRepeat():
+                    text = self._suggestion_text
+                    self._suggestion_enter_held = event.key() in (Qt.Key_Return, Qt.Key_Enter)
+                    self.insertPlainText(text)
+                event.accept()
+                return
+
         # Tab 键：开头有 / 时触发补全（detail 模式不触发）
         if event.key() == Qt.Key_Tab:
             # 命令已折叠（确认过）→ 不再重新触发补全：否则 slashTriggered →
@@ -2610,16 +2778,15 @@ class SendableTextEdit(TextEdit):
         # 追踪 IME 组合状态。判据保持「preedit 非空即组字中」：不用「空事件
         # 保持旧状态」的写法，因为输入法取消组字（Esc）发的同样是一枚全空
         # 事件，那样会让 _ime_composing 永久卡在 True，高度从此不再更新。
-        if event.preeditString():
-            self._ime_composing = True
-        else:
-            self._ime_composing = False
+        self._ime_composing = bool(event.preeditString())
 
         if self.textCursor().position() == 0 and event.commitString() == "、":
             cursor = self.textCursor()
             cursor.insertText("/")
             return  # 不调用 super，阻止 IME 提交 、
         super().inputMethodEvent(event)
+        # 仅开始或取消组字时，Qt 不一定发出 textChanged。
+        self._sync_suggestion_visibility()
 
     def canInsertFromMimeData(self, source: QMimeData) -> bool:
         """允许拖放/粘贴图片和文件"""
@@ -3022,6 +3189,7 @@ class SendableTextEdit(TextEdit):
             self._placeholder_tip_timer.stop()
             self._animate_glow(25, 180, 250)
             self._ime_composing = False  # 重新获得焦点时重置 IME 组合状态
+            self._sync_suggestion_visibility()
             QTimer.singleShot(0, self._ensure_cursor_visible)
         except Exception:
             pass

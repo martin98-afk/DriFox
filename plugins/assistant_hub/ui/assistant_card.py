@@ -83,7 +83,7 @@ def _open_dialog(dlg) -> int:
     return dlg.exec_()
 
 
-def _confirm_dialog(parent, title: str, text: str) -> bool:
+def _confirm_dialog(parent, title: str, text: str, *, accept: str = "确定") -> bool:
     """统一 Mask 风格确认弹窗（替代 QMessageBox，系统字体+主题色）。parent 传 _host_window()。"""
     from PyQt5.QtGui import QColor
 
@@ -121,7 +121,7 @@ def _confirm_dialog(parent, title: str, text: str) -> bool:
             row.addStretch()
             cancel = _dialog_btn("取消")
             cancel.clicked.connect(self.reject)
-            ok = _dialog_btn("确定", primary=True)
+            ok = _dialog_btn(accept, primary=True)
             ok.clicked.connect(self._yes_accept)
             row.addWidget(cancel)
             row.addWidget(ok)
@@ -143,6 +143,36 @@ def _confirm_dialog(parent, title: str, text: str) -> bool:
     return dlg._yes
 
 
+def fill_prompt(prompt: str, *, window_id: str = "", from_card: bool = False) -> bool:
+    """已有草稿时才询问。对话框期间可能切换会话或收到其他插件的输入。"""
+    read = _caps("input.read")
+    write = _caps("input.write")
+    if read is None or write is None:
+        raise RuntimeError("暂时无法访问对话输入框")
+    draft = read(with_scope=True)
+    if not draft["available"] or (window_id and draft["window_id"] != window_id):
+        return False
+    if draft["text"] != prompt and (draft["text"].strip() or draft["attachments"]):
+        if not _confirm_dialog(
+            _host_window(),
+            "替换当前草稿？",
+            "替换后可以撤销。附件会保留，消息不会自动发送。",
+            accept="替换草稿",
+        ):
+            return False
+        if read(with_scope=True) != draft:
+            return False
+    if from_card:
+        from . import _hide_assistant_card
+
+        _hide_assistant_card()
+    if draft["text"] == prompt:
+        write("", focus_only=True)
+    else:
+        write(prompt, preserve_mentions=True)
+    return True
+
+
 class AssistantCardWidget(QWidget):
     """助手中心主卡片（单列滚动页）。"""
 
@@ -157,6 +187,7 @@ class AssistantCardWidget(QWidget):
         super().__init__(parent)
         self._mgr = AssistantManager.get_instance()
         self._active_aid: str = ""
+        self._pending_bind = None
         self._main_thread_call.connect(self._run_on_main_thread, Qt.QueuedConnection)
         # ── 插件背景完全透明（对齐主程序对话区做法）──
         # 不叠加任何背景层：Tab 内嵌时由 #chatFrame 半透明面板透出。
@@ -365,7 +396,7 @@ class AssistantCardWidget(QWidget):
         content.setAutoFillBackground(False)
         scroll.setStyleSheet("background: transparent; border: none;")
 
-        # ── 子代理页（与助手页同卡互斥，外层自带滚动）──
+        # ── 子代理页（与助手页同卡互斥，仅列表区域滚动）──
         try:
             from .subagent_page import SubAgentPage
 
@@ -381,8 +412,7 @@ class AssistantCardWidget(QWidget):
             sub_iv.setContentsMargins(0, 0, 0, 0)
             sub_iv.setSpacing(0)
             self._subagent_page = SubAgentPage()
-            sub_iv.addWidget(self._subagent_page)
-            sub_iv.addStretch(1)
+            sub_iv.addWidget(self._subagent_page, 1)
 
             sub_center = QHBoxLayout()
             sub_center.addWidget(sub_inner, 1)
@@ -397,6 +427,7 @@ class AssistantCardWidget(QWidget):
 
     def _switch_page(self, key: str) -> None:
         """页签切换：助手(0) / 子代理(1)。"""
+        self._pivot.setCurrentItem(key)
         if key == "subagents" and self._page_stack.count() > 1:
             self._page_stack.setCurrentIndex(1)
             page = getattr(self, "_subagent_page", None)
@@ -466,7 +497,7 @@ class AssistantCardWidget(QWidget):
         self.refresh_personas_only()
         # 全局卡切 tab 时宿主按 per-tab 可见性做 hide/show：唤出即刷新记忆
         # 状态行，workdir 跟随当前选中 tab（与「查看」按钮的实时语义一致）
-        if self._active_aid:
+        if self._active_aid and self._pending_bind is None:
             self._refresh_memory(self._active_aid)
 
     def _persona_save_dir(self) -> str:
@@ -485,20 +516,14 @@ class AssistantCardWidget(QWidget):
         而这里拿到的 user_dir 恒为绝对路径。
         """
         target = self._persona_save_dir()
-        try:
-            from . import _hide_assistant_card
+        prompt = f"/persona-creator 落盘目录：{target}" if target else "/persona-creator"
+        self._offer_prompt(prompt)
 
-            _hide_assistant_card()
-        except Exception as e:
-            logger.warning(f"[assistant_hub] 关闭助手中心失败: {e}")
+    def _offer_prompt(self, prompt: str) -> None:
         try:
-            writer = _caps("input.write")
-            if writer is None:
-                raise RuntimeError("无 input.write 能力")
-            prompt = f"/persona-creator 落盘目录：{target}" if target else "/persona-creator"
-            writer(prompt)
+            fill_prompt(prompt, from_card=True)
         except Exception as e:
-            self._notify_error(f"无法跳转对话：{e}")
+            self._notify_error(f"无法填入提示词：{e}")
 
     def _reload_all(self, select_aid: str = "") -> None:
         # 助手可能由技能直接写盘创建：先按根目录 mtime 增量重载
@@ -528,6 +553,7 @@ class AssistantCardWidget(QWidget):
             self._show_empty()
 
     def _show_empty(self) -> None:
+        self._pending_bind = None
         self._active_aid = ""
         self._name_label.setText("(无助手)")
         self._avatar.set_text("?")
@@ -550,8 +576,13 @@ class AssistantCardWidget(QWidget):
         self._stack.set_selected(aid)
 
         aid_capture = aid
+        # 构造、主题补刷和连续切换助手可能在同一拍排队，只加载最后一次选择。
+        self._pending_bind = token = object()
 
         def _do_bind() -> None:
+            if self._pending_bind is not token:
+                return
+            self._pending_bind = None
             mgr = self._mgr
             self._profile.bind(a.name or a.id, a.user_addressing or mgr.user_name())
             shown = mgr.display_user_avatar_path(aid_capture)
@@ -761,7 +792,9 @@ class AssistantCardWidget(QWidget):
         ap = self._mgr.assistant_avatar_path(a.id)
         self._avatar.set_image(str(ap) if ap else None)
         self._stack.set_avatar(a.id, str(ap) if ap else "")
-        self._notify(f"人格已切换：{'无（纯净助手）' if pid == 'none' else pid}")
+        persona = self._mgr.persona_registry().get(pid)
+        name = "纯净助手" if pid == "none" else (persona.name if persona else pid)
+        self._notify(f"已切换为「{name}」")
 
     # ══════════════════════════════════════════════════
     #  记忆
@@ -895,22 +928,8 @@ class AssistantCardWidget(QWidget):
     )
 
     def _on_memory_organize(self) -> None:
-        """整理记忆：关闭助手中心 → 把整理提示词写进对话输入框。"""
-        if not self._active_aid:
-            return
-        try:
-            from . import _hide_assistant_card
-
-            _hide_assistant_card()
-        except Exception as e:
-            logger.warning(f"[assistant_hub] 关闭助手中心失败: {e}")
-        try:
-            writer = _caps("input.write")
-            if writer is None:
-                raise RuntimeError("无 input.write 能力")
-            writer(self._ORGANIZE_PROMPT)
-        except Exception as e:
-            self._notify_error(f"无法填入提示词：{e}")
+        if self._active_aid:
+            self._offer_prompt(self._ORGANIZE_PROMPT)
 
     def _reload_pinned(self, aid: str) -> None:
         """写盘后回刷置顶列表：UI 永远以盘上数据为准（增删改即时可见）。"""
@@ -1121,22 +1140,8 @@ class AssistantCardWidget(QWidget):
         self._notify("经验分类已刷新")
 
     def _on_experience_consolidate(self) -> None:
-        """压缩整理：关闭助手中心 → 把整理提示词写进对话输入框。"""
-        if not self._active_aid:
-            return
-        try:
-            from . import _hide_assistant_card
-
-            _hide_assistant_card()
-        except Exception as e:
-            logger.warning(f"[assistant_hub] 关闭助手中心失败: {e}")
-        try:
-            writer = _caps("input.write")
-            if writer is None:
-                raise RuntimeError("无 input.write 能力")
-            writer(self._CONSOLIDATE_PROMPT)
-        except Exception as e:
-            self._notify_error(f"无法填入提示词：{e}")
+        if self._active_aid:
+            self._offer_prompt(self._CONSOLIDATE_PROMPT)
 
     # ══════════════════════════════════════════════════
     #  通知 / 宿主契约

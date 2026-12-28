@@ -8,7 +8,7 @@ from pathlib import Path
 
 
 class ServiceImage:
-    def __init__(self, path, ids, timeout, sandbox):
+    def __init__(self, path, ids, timeout, sandbox, *, wasi_root=None, wasi_lifetime=None):
         from .process_service import _copy
 
         self.temp = tempfile.TemporaryDirectory(prefix="drifox-image-")
@@ -16,6 +16,8 @@ class ServiceImage:
         self.ids = ids
         self.timeout = timeout
         self.sandbox = sandbox
+        self.wasi_root = wasi_root
+        self.wasi_lifetime = wasi_lifetime
         self.generation = 0
         self.active = None
         self.checkpoint = None
@@ -26,7 +28,7 @@ class ServiceImage:
         self.stateful = False
         self.failures = []
         try:
-            _copy(path, self.path, "services")
+            _copy(path, self.path, "services", private=sandbox == "wasi")
             if not (self.path / "services/__init__.py").is_file():
                 raise ValueError("缺少服务入口")
         except BaseException:
@@ -44,7 +46,14 @@ class ServiceImage:
             raise RuntimeError("服务已撤销")
         if self.active is not None:
             return
-        worker = _Worker(self.path, self.ids, self.timeout, entry=serve_restricted if self.sandbox else None)
+        if self.sandbox == "wasi":
+            if self.wasi_root is None:
+                raise PermissionError("未配置 WASI 运行时")
+            worker = _Worker(
+                self.path, self.ids, self.timeout, wasi_root=self.wasi_root, wasi_lifetime=self.wasi_lifetime
+            )
+        else:
+            worker = _Worker(self.path, self.ids, self.timeout, entry=serve_restricted if self.sandbox else None)
         try:
             if self.checkpoint is not None:
                 worker.call("restore", *self.checkpoint)
@@ -76,9 +85,13 @@ class ServiceImage:
         if self.active is None and operation == "health":
             self.wake()
             return
+        if self.active is None:
+            raise RuntimeError("服务尚未唤醒")
         return self.active.call(operation, *args)
 
     def request(self, data):
+        if self.active is None:
+            raise RuntimeError("服务尚未唤醒")
         try:
             return self.active.request(data)
         finally:

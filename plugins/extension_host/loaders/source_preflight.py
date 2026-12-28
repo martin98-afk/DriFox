@@ -94,7 +94,14 @@ def analyze(path, module_name, previous, source, old):
     if result[0] == "syntax":
         raise SyntaxError("源码语法错误", (str(path), result[1], result[2], None))
     snapshot, edits, codes, rejection = result
-    changes = tuple(live_source._Edit(parents, name, _unpack(a), _unpack(b)) for parents, name, a, b in edits)
+
+    def statement(value):
+        node = _unpack(value)
+        if node is not None and not isinstance(node, ast.stmt):
+            raise ValueError("无效的语法变更")
+        return node
+
+    changes = tuple(live_source._Edit(parents, name, statement(a), statement(b)) for parents, name, a, b in edits)
     return live_source._Prepared(previous, source, snapshot, changes, codes, time.monotonic() + 10, rejection=rejection)
 
 
@@ -138,15 +145,18 @@ def prepare_service_files(root, changed, active=None):
 
         pending.extend(islice((path for path in active if path not in changed), 8 - len(pending)))
     identical = set()
-    for path in pending[:8]:
+    remaining = 2 * 1024 * 1024
+    for path in pending[: _service_code.MAX_BATCH_FILES]:
         if path.suffix != ".py" or not path.is_relative_to(root) or ".." in path.parts:
             continue
         try:
-            if path.is_symlink() or path.resolve() != path or path.stat().st_size > _service_code.MAX_BYTES:
+            limit = min(remaining, _service_code.MAX_BYTES)
+            if path.is_symlink() or path.resolve() != path or path.stat().st_size > limit:
                 continue
-            raw = read_source(path, _service_code.MAX_BYTES + 1)
-            if len(raw) > _service_code.MAX_BYTES:
+            raw = read_source(path, limit + 1)
+            if len(raw) > limit:
                 continue
+            remaining -= len(raw)
             if active and active.get(path) == _service_code.revision(raw):
                 identical.add(path)
             if len(raw) >= 4096:
@@ -159,9 +169,9 @@ def prepare_service_files(root, changed, active=None):
 
 def prepare_services(plugin, events) -> bool:
     """只在已发布文件原样保存、无重试且清单仍有效时允许消重。"""
-    from drifox_zero.loaders import service_loader
+    from drifox_zero.loaders import _service_code, service_loader
 
-    if plugin is None or "service_process" in plugin.manifest or len(events) > 16:
+    if plugin is None or "service_process" in plugin.manifest or len(events) > _service_code.MAX_BATCH_FILES:
         return False
     active = service_loader.active_sources(plugin)
     changed = {Path(filename) for kind, filename in events if kind != 3}

@@ -122,7 +122,7 @@ def _row(info, status, scopes, services, bindings, samples):
     }
 
 
-def _detail(row, status, info, plugins, graph, services, bindings, samples, tasks, page, limit):
+def _detail(row, status, info, plugins, graph, services, bindings, samples, tasks, page, limit, scopes):
     provided = {(s["surface"], s["id"]) for s in services}
     consumers = {
         b["plugin"]
@@ -131,6 +131,11 @@ def _detail(row, status, info, plugins, graph, services, bindings, samples, task
     }
     # 清单前置关系与当前实际注入是两件事。输出只包含固定字段，不拷贝清单和配置。
     sections = {
+        "active_tool_entries": [
+            {"entry": s["tool_entry"], "generation": s["generation"], "resources": s["resources"]}
+            for s in sorted(scopes, key=lambda item: item["generation"])
+            if s.get("tool_entry")
+        ],
         "dependencies": [
             {"name": d.name, "version": d.constraint, "optional": d.optional}
             for d in sorted(declared_of(info).values(), key=lambda d: d.name)
@@ -201,7 +206,18 @@ def inspect_plugins(action="overview", *, plugin="", query="", surface="", issue
         row = _row(info, status, scopes[name], services[name], bindings[name], samples)
         if action == "detail":
             return _detail(
-                row, status, info, plugins, graph, services[name], bindings[name], samples, tasks, page, limit
+                row,
+                status,
+                info,
+                plugins,
+                graph,
+                services[name],
+                bindings[name],
+                samples,
+                tasks,
+                page,
+                limit,
+                scopes[name],
             )
         rows.append(row)
     summary = {

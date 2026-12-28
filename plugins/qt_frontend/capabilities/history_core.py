@@ -207,17 +207,17 @@ def _session_history_write(host: Any):
             return False
         return True
 
-    def restore(file_path: str) -> bool:
-        """从归档文件恢复会话到历史（宿主负责删归档文件 + 提示 + 通知）。"""
+    def restore(file_path: str, *, notify: bool = True) -> bool:
+        """恢复到历史。自行提供操作反馈的界面可关闭宿主提示。"""
         fn = getattr(host, "_on_archived_session_restored", None)
         if not callable(fn) or not file_path:
             return False
         try:
-            fn(file_path)
+            result = fn(file_path) if notify else fn(file_path, notify=False)
+            return result is not False  # 兼容没有返回值的旧宿主
         except Exception as e:
             logger.warning(f"[Capability] 恢复归档会话失败: {e}")
             return False
-        return True
 
     def delete_archived(file_path: str) -> bool:
         """彻底删除归档会话（宿主内含确认对话框）。"""

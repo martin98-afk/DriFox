@@ -166,7 +166,7 @@ class TestThemeSwitchSync:
 
 
 class TestThemeSwatchImages:
-    """主题预览图异步加载：切页只查缓存，未命中分帧解码后推给页面。"""
+    """主题预览图异步加载：切页只查缓存，未命中后台解码后推给页面。"""
 
     def _png(self, tmp_path, name):
         from PyQt5.QtGui import QColor, QImage
@@ -190,13 +190,22 @@ class TestThemeSwatchImages:
             "plugins.qt_frontend.widgets.cards.settings.theme_style_card._resolve_theme_image_source",
             lambda entry: entry.get("image"),
         )
-        mod._THEME_PREVIEW_CACHE.clear()
-        ticks = []
-        monkeypatch.setattr(mod.QTimer, "singleShot", lambda _ms, fn: ticks.append(fn))
+        from threading import current_thread, main_thread
 
+        from PyQt5.QtWidgets import QWidget
+
+        monkeypatch.setattr(mod, "_THEME_PREVIEW_CACHE", {})
+        decoded = []
+        decode = mod._decode_theme_preview
+
+        def track(source):
+            decoded.append((source, current_thread() is main_thread()))
+            return decode(source)
+
+        monkeypatch.setattr(mod, "_decode_theme_preview", track)
         pushed = []
 
-        class _FakePage:
+        class _FakePage(QWidget):
             def set_swatch_image(self, key, value, image):
                 pushed.append((key, value, bool(image)))
 
@@ -204,15 +213,18 @@ class TestThemeSwatchImages:
         cfg = MagicMock()
         cfg.ui_light_mode.value = False
         card.cfg = cfg
-        card.__dict__["appearanceWebSection"] = _FakePage()
+        page = _FakePage()
+        qtbot.addWidget(page)
+        queue = mod._ThemePreviews(page)
 
         options = card._theme_swatch_options()
         assert [o["value"] for o in options] == ["t1", "t2"]
         assert all(o["image"] == "" for o in options)  # 首屏不现解码
-        assert ticks  # 未命中缓存 → 入队调度分帧
-
-        while ticks:
-            ticks.pop(0)()
+        queue.replace(card._pending_previews)
+        assert not queue._busy  # 隐藏的预热页不抢解码
+        page.show()
+        qtbot.waitUntil(lambda: len(pushed) == 2)
+        assert decoded == [(e["image"], False) for e in entries]
         assert [v for _k, v, _ok in pushed] == ["t1", "t2"]
         assert all(key == "theme_style" and ok for key, _v, ok in pushed)
         assert len(mod._THEME_PREVIEW_CACHE) == 2
@@ -220,7 +232,16 @@ class TestThemeSwatchImages:
         # 二次构建直接命中缓存，不再入队
         again = card._theme_swatch_options()
         assert all(o["image"].startswith("data:image/") for o in again)
-        assert not ticks
+        assert not card._pending_previews
+
+        # 仅读取新图源的订阅者。换页后同一张图的多个主题都应补图。
+        pushed.clear()
+        key = (entries[0]["image"], 0)
+        queue.replace({key: ["old"]})
+        queue.replace({key: ["light", "shared"]})
+        qtbot.waitUntil(lambda: not queue._busy)
+        assert pushed == [("theme_style", "light", True), ("theme_style", "shared", True)]
+        assert len(decoded) == 3
 
     def test_set_swatch_image_updates_schema_and_pushes(self):
         from plugins.qt_frontend.widgets.cards.settings.web_settings_page import SettingsWebPage

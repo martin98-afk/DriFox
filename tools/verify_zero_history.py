@@ -109,11 +109,14 @@ def drive_history(app, root):
     assert loaded in _sources
     loaded.rename(moved)
     try:
+        # 删除已跟踪的文件会保留旧模块，单独改名不再构成不兼容迁移。
+        # 同路径放入改变模块初始化的有效源码，验证拒绝更新后旧界面仍能切换。
+        write(loaded, moved.read_text().replace("import copy\n", "import copy\nimport decimal\n", 1))
         write(manifest, json.dumps(changed, ensure_ascii=False))
         yield from wait(lambda: store in _retry, "没有捕获不兼容迁移")
         yield from click("zero-first", "migration")
     finally:
-        moved.rename(loaded)
+        moved.replace(loaded)
         write(manifest, old)
     yield from wait(lambda: store not in _retry, "恢复服务清单")
     yield from click("zero-second", "recovered")

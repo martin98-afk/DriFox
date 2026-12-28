@@ -15,6 +15,7 @@ import logging
 from collections.abc import Iterable
 from collections.abc import Set as AbstractSet
 from contextlib import AbstractContextManager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial, update_wrapper
 from types import CoroutineType, FunctionType, MethodType
@@ -144,6 +145,16 @@ def _factory_result(value, check):
     return value
 
 
+# 异步服务可以经注入代理、会话路由和其它服务转发。只传递复核函数，不给插件增加保留参数。
+_dispatch_checks: ContextVar[tuple[Callable, ...]] = ContextVar("service_dispatch_checks", default=())
+
+
+def check_dispatch() -> None:
+    """在真正发送跨进程请求前重新核对调用链上的消费方、授权和依赖。"""
+    for check in _dispatch_checks.get():
+        check(deferred=True)
+
+
 class _DeferredCall:
     """同步包装器已经创建了协程。外层 Task 若在首拍前取消，也要关闭尚未交付的内层协程。"""
 
@@ -168,11 +179,19 @@ class _DeferredCall:
         except BaseException:
             pending.close()
             raise
+        if published:
+            token = _dispatch_checks.set((*_dispatch_checks.get(), check))
+            try:
+                result = await pending
+                check(deferred=True)
+                return result
+            finally:
+                _dispatch_checks.reset(token)
         result = await pending
         return _factory_result(result, check) if factory else result
 
 
-def _guard_call(fn, check: Callable[[], None], *, factory: bool = False, published: bool = False, resolve=None):
+def _guard_call(fn, check: Callable[..., None], *, factory: bool = False, published: bool = False, resolve=None):
     """同步命令、异步命令及返回协程的同步包装器共用同一代授权。"""
     if published:
         asynchronous = bool(fn.__code__.co_flags & inspect.CO_COROUTINE)
@@ -188,6 +207,15 @@ def _guard_call(fn, check: Callable[[], None], *, factory: bool = False, publish
 
         async def invoke_async(*args, **kwargs):
             check()
+            if published:
+                token = _dispatch_checks.set((*_dispatch_checks.get(), check))
+                try:
+                    result = await fn(*args, **kwargs)
+                    # 从执行器返回到事件循环之间也可能撤权。只丢弃结果，不重试操作。
+                    check(deferred=True)
+                    return result
+                finally:
+                    _dispatch_checks.reset(token)
             result = await fn(*args, **kwargs)
             return _factory_result(result, check) if factory else result
 
@@ -333,7 +361,14 @@ class CapabilityPool(Mapping):
             if not deferred and generation == registry._surface_versions.get(surface, 0):
                 return
             with registry._lock:
-                entry = registry._entries.get((cap_id, surface))
+                entries = registry._entries
+                source = None
+                if deferred:
+                    # 已绑定的候选服务在提交前只对本批试载可见。回滚或提交后立即回到正式表。
+                    source = binding.publication()
+                    if source is not None and source.trial_entries is not None:
+                        entries = source.trial_entries
+                entry = entries.get((cap_id, surface))
                 current = registry._legacy_entries.get((legacy, surface)) if legacy else entry
                 if scope.closed:
                     raise CapabilityDenied(plugin, cap_id, set(), reason="disposed")
@@ -345,9 +380,8 @@ class CapabilityPool(Mapping):
                 if current is not binding:
                     raise CapabilityDenied(plugin, cap_id, set(), reason="replaced")
                 if deferred:
-                    # 同步服务返回的协程首次执行前，上游可能已换代而消费方仍在等待通知。
-                    source = binding.publication()
-                    if source is None or not source._live() or not source._dependencies_live():
+                    # 延后执行和进程派发时，上游可能已换代而消费方仍在等待通知。
+                    if source is None or not source._live() or not source._dependencies_live(entries):
                         raise CapabilityDenied(plugin, cap_id, set(), reason="disposed")
                 generation = registry._surface_versions.get(surface, 0)
 

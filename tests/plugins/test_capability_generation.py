@@ -90,6 +90,7 @@ def register(registry):
 
     def observe(*args, **kwargs):
         module = original(*args, **kwargs)
+        assert module is not None
         candidates.append(module.probe)
         with ThreadPoolExecutor(1) as worker:
             assert worker.submit(old).result(timeout=2) == ("tool", None, ["session.read"])
@@ -309,7 +310,9 @@ def test_alignment_switches_root_even_when_plugin_and_tool_names_match(bound, mo
     user = root.parent.parent / "data/plugins"
     selected = root.parent
     monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: user.parent)
-    monkeypatch.setattr("plugins.extension_host.loaders._roots._is_selected_plugin_dir", lambda path: path.parent == selected)
+    monkeypatch.setattr(
+        "plugins.extension_host.loaders._roots._is_selected_plugin_dir", lambda path: path.parent == selected
+    )
     watcher._roots.append(user)
 
     for folder, value in [(root.parent, "system"), (user, "user")]:
@@ -430,3 +433,104 @@ def test_tool_trial_requesting_ui_cannot_publish_early_or_leak(bound):
     assert not old and calls == [(1, False), (-1, False), (3, False)]
     watcher.unload_plugin(_NAME)
     assert calls[-1] == (-3, False) and not reg._effects
+
+
+@pytest.mark.parametrize("change", ["rewrite", "add", "remove", "manifest", "unreadable", "disabled"])
+def test_tool_trial_rejects_changes_during_registration(bound, monkeypatch, change):
+    import os
+
+    root, svc, _, watcher, _ = bound
+    entry = root / "tools/probe.py"
+    entry.parent.mkdir()
+    manifest = root / ".drifox-plugin/plugin.json"
+    code = (
+        "def register(registry):\n"
+        "    registry.register('trial_probe', {'description':'probe','parameters':"
+        "{'type':'object','properties':{}}}, impl=lambda: VERSION, danger='safe')\n"
+    )
+    write(entry, code + "VERSION = 1\n")
+    assert svc._do_single_reload(_NAME, "tools")["tools"]
+    previous = watcher._registry.get("trial_probe")
+    write(entry, code + "VERSION = 2\n")
+    call = tools.call_entry
+    listing = os.listdir
+
+    def unreadable(path):
+        if path == entry.parent:
+            raise PermissionError("cannot list tools")
+        return listing(path)
+
+    def intercept(*args, **kwargs):
+        result = call(*args, **kwargs)
+        if change == "rewrite":
+            stamp = entry.stat()
+            write(entry, code + "VERSION = 3\n")
+            os.utime(entry, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        elif change == "add":
+            write(entry.with_name("second.py"), "def register(registry): pass\n")
+        elif change == "remove":
+            entry.unlink()
+        elif change == "manifest":
+            write(manifest, '{"name":"generation-probe","api_version":2,"capabilities":[]}')
+        elif change == "unreadable":
+            patch.setattr(os, "listdir", unreadable)
+        else:
+            patch.setattr(tools, "_is_item_enabled", lambda *args: False)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tools, "call_entry", intercept)
+        assert not watcher.reload_plugin(_NAME)
+    assert watcher._registry.get("trial_probe") is previous and previous.impl() == 1
+    write(entry, code + "VERSION = 4\n")
+    assert svc._do_single_reload(_NAME, "tools")["tools"]
+    assert watcher._registry.get("trial_probe").impl() == 4
+
+
+def test_tool_trial_rechecks_manifest_before_exec(bound, monkeypatch):
+    root, svc, _, watcher, _ = bound
+    entry = root / "tools/probe.py"
+    entry.parent.mkdir()
+    write(entry, "def register(registry): pass\n")
+    assert svc._do_single_reload(_NAME, "tools")["tools"]
+    executed = []
+    from plugins.extension_host.loaders import tool_preflight
+
+    def replace_manifest(*args):
+        write(root / ".drifox-plugin/plugin.json", '{"name":"generation-probe","capabilities":[]}')
+        return None
+
+    monkeypatch.setattr(tool_preflight, "take_code", replace_manifest)
+    monkeypatch.setattr(tools, "execute_entry", lambda *args: executed.append(True))
+    assert not watcher.reload_plugin(_NAME)
+    assert not executed
+
+
+@pytest.mark.parametrize(
+    "check",
+    [
+        "def __drifox_health__(): return False",
+        "def __drifox_health__(): raise SystemExit(1)",
+        "async def __drifox_health__(): return True",
+    ],
+)
+def test_tool_health_check_rolls_back_every_entry(bound, check):
+    root, svc, _, watcher, _ = bound
+    entry = root / "tools/first.py"
+    entry.parent.mkdir()
+    source = (
+        "def register(registry):\n"
+        "    registry.register('health_probe', {'description':'probe','parameters':"
+        "{'type':'object','properties':{}}}, impl=lambda: VERSION, danger='safe')\n"
+    )
+    write(entry, source + "VERSION = 1\n")
+    assert svc._do_single_reload(_NAME, "tools")["tools"]
+    previous = watcher._registry.get("health_probe")
+    write(entry, source + "VERSION = 2\n")
+    other = entry.with_name("second.py")
+    write(other, "def register(registry): pass\n" + check)
+    assert not watcher.reload_plugin(_NAME)
+    assert watcher._registry.get("health_probe") is previous and previous.impl() == 1
+    write(other, "def register(registry): pass\ndef __drifox_health__(): return True\n")
+    assert watcher.reload_plugin(_NAME)
+    assert watcher._registry.get("health_probe").impl() == 2

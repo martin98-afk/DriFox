@@ -100,6 +100,7 @@ class PluginHubPage(WebUIPage):
     def showEvent(self, event):  # noqa: N802
         super().showEvent(event)
         self._check_previews()
+        self.refresh()
 
     def hideEvent(self, event):  # noqa: N802
         self._dismiss_interaction()
@@ -447,12 +448,16 @@ class PluginHubPage(WebUIPage):
             self.emit("studio-draft", self._studio_draft)
 
     def refresh(self) -> None:
-        self.emit("entries", self._payload())
+        # 首次握手由 build 发送，隐藏时的目录变更合并到下次显示。
+        if self._ready and self.isVisible():
+            self.emit("entries", self._payload())
 
     def show_card(self) -> None:
         self._restore_projects()
-        self.setVisible(True)
-        self.refresh()
+        if self.isVisible():
+            self.refresh()
+        else:
+            self.setVisible(True)
 
     def refresh_style(self) -> None:
         super().refresh_style()

@@ -5,9 +5,12 @@ from PyQt5.QtWidgets import QLabel
 
 
 @pytest.mark.ui
-def test_sidebar_pages_follow_active_session_and_unload(ui_app, qtbot):
+def test_sidebar_pages_follow_active_session_and_unload(ui_app, qtbot, monkeypatch):
     from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.utils.design_tokens import Animations
     from plugins.qt_frontend.widgets.cards.card_manager import ContainerType
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
 
     class Panel(QLabel):
         def __init__(self, parent=None):
@@ -21,12 +24,26 @@ def test_sidebar_pages_follow_active_session_and_unload(ui_app, qtbot):
     stack = tm._global_left_stack
     try:
         reg.sync_floating_cards_to_tab("dock-session-a")
+        # 等上一张卡完全收起，原宽处直接换卡时宿主无需播放展开动画。
+        wrapper = tm._global_left_wrapper
+        qtbot.waitUntil(wrapper.isHidden)
         for key in ("dock-a", "dock-b"):
             reg.register_floating_card(key, key, Panel, "left", title=key, metadata={"stack": True})
             reg.toggle_floating_card(key)
         qtbot.waitUntil(lambda: stack.isVisible() and stack.width() > 0 and stack._pivot.isVisible())
         a, b = [reg.get_floating_card_widget(k) for k in ("dock-a", "dock-b")]
         assert b.isVisible() and a.isHidden()
+        # 多页卡与普通卡一样按终宽排版，只改变外框的可见宽度。
+        anim = tm._left_card_anim
+        anim.setCurrentTime(anim.duration() // 4)
+        width = b.width()
+        assert 0 < wrapper.width() < width
+        # 展开中途切走再回来，不能把尚未展开的临时宽度记成用户拖出的宽度。
+        reg.sync_floating_cards_to_tab("dock-session-b")
+        qtbot.waitUntil(wrapper.isHidden)
+        reg.sync_floating_cards_to_tab("dock-session-a")
+        qtbot.waitUntil(lambda: stack.isVisible() and not anim.state())
+        assert abs(stack.width() - width) <= 4
         stack._pivot.items["dock-a"].click()
         assert a.isVisible() and b.isHidden()
         stack._pivot.items["dock-b"].click()

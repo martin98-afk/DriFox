@@ -1502,7 +1502,7 @@ class HistoryPage(WebUIPage):
 
     def rpc_restore(self, path: str = "") -> dict:
         api = _api("session.history.write")
-        ok = bool(api and api["restore"](path))
+        ok = bool(api and api["restore"](path, notify=False))
         if ok:
             _mark_rows_changed(self)
             self.refresh()

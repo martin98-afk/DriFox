@@ -460,34 +460,27 @@ class _ProjectUrlImportThread(QThread):
     def __init__(self, url: str):
         super().__init__()
         self._url = url
+        self.download_path = None
 
     def run(self):
-        import tempfile
-
         try:
             import requests
 
             resp = requests.get(self._url, timeout=60)
             if resp.status_code != 200:
-                self.finished.emit("", f"下载失败 (HTTP {resp.status_code})")
+                self.finished.emit("", f"服务器返回 HTTP {resp.status_code}")
                 return
 
-            tmp = tempfile.NamedTemporaryFile(
-                suffix=".drifox_project",
-                prefix="drifox_import_",
-                delete=False,
-            )
-            tmp.write(resp.content)
-            tmp_path = tmp.name
-            tmp.close()
-
-            self.finished.emit(tmp_path, "")
+            with tempfile.NamedTemporaryFile(suffix=".drifox_project", prefix="drifox_import_", delete=False) as tmp:
+                self.download_path = Path(tmp.name)
+                tmp.write(resp.content)
+            self.finished.emit(tmp.name, "")
         except requests.exceptions.Timeout:
             self.finished.emit("", "下载超时 (60s)")
         except requests.exceptions.ConnectionError:
             self.finished.emit("", "网络连接失败")
         except Exception as e:
-            self.finished.emit("", f"下载失败: {e}")
+            self.finished.emit("", str(e))
 
 
 class _ProjectExportThread(QThread):
@@ -5255,14 +5248,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if not args:
             InfoBar.info(
                 "团队命令",
-                "  /team --join=<agent>        加入团队（如 --join=build）\n"
-                "  /team --join                弹出选择\n"
-                "  /team --leave               离开团队\n"
-                "  /team --save=<name>         保存当前窗口的 agent 列表为模板\n"
-                "  /team --load=<name>         加载模板（不指定名称时列出可用模板）\n"
-                "  /team --delete=<name>       删除模板（不指定名称时列出可用模板）\n"
-                "  /team --create=<描述>       创建团队模板（AI 自动生成 yaml 文件）\n"
-                "（消息发送请直接在 UI 中操作）",
+                "选角色  /team --join\n"
+                "加入  /team --join=build\n"
+                "离开  /team --leave\n"
+                "模板列表  /team --load\n"
+                "加载  /team --load=名称\n"
+                "保存  /team --save=名称\n"
+                "删除  /team --delete=名称\n"
+                "生成  /team --create=描述",
                 parent=TabManagerWindow.get_instance() or self.window(),
                 duration=6000,
                 position=InfoBarPosition.BOTTOM,
@@ -5482,7 +5475,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         InfoBar.success(
             "已加入团队",
-            f"角色: {agent_name}\n队友可通过 UI 消息界面向你派发任务",
+            f"你现在是 {agent_name}，可以接收队友派发的任务。",
             parent=TabManagerWindow.get_instance() or self.window(),
             duration=4000,
             position=InfoBarPosition.BOTTOM,
@@ -6741,7 +6734,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             src = t.get("source", tm.SOURCE_SYSTEM)
             groups.setdefault(src, []).append(t)
 
-        lines = [f"已保存模板 ({len(templates)} 个):"]
+        lines = ["加载  /team --load=名称"]
         for src_key in [tm.SOURCE_USER, tm.SOURCE_PLUGIN, tm.SOURCE_SYSTEM]:
             group = groups.get(src_key)
             if not group:
@@ -6753,7 +6746,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 agents = ", ".join(t.get("agent_names", []))
                 lines.append(f"    \u2022 {t['name']} \u2014 {t['agent_count']} 个角色 [{agents}]")
                 lines.append(f"      {desc}")
-        lines.append("\n保存: /team --save=<name>  |  删除: /team --delete=<name>")
+        lines.append("\n保存  /team --save=名称\n删除  /team --delete=名称")
         InfoBar.info(
             f"团队模板 ({len(templates)})",
             "\n".join(lines),
@@ -11863,7 +11856,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             bar = InfoBar(
                 InfoBarIcon.INFORMATION,
                 "工具已更新",
-                "当前任务仍用旧版，新对话可用新版。",
+                "新对话启用新版。",
                 position=InfoBarPosition.TOP,
                 duration=8000,
                 parent=parent,
@@ -11942,7 +11935,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 return
             existing.close()
         bar = InfoBar.warning(
-            title, text, parent=parent, duration=6000, position=InfoBarPosition.BOTTOM
+            title, text, parent=parent, duration=6000, position=InfoBarPosition.TOP
         )
         bar.setProperty("reloadPlugin", name)
 
@@ -18997,10 +18990,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             )
             logger.warning(f"[导入会话] 失败: {file_path}")
 
-    def _on_archived_session_restored(self, file_path: str):
+    def _on_archived_session_restored(self, file_path: str, *, notify: bool = True) -> bool:
         """恢复归档会话到历史会话"""
         if not self.history_manager:
-            return
+            return False
 
         # 导入归档的会话
         imported_session = self.history_manager.import_from_json(file_path)
@@ -19020,22 +19013,26 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 历史列表）+ 失效欢迎卡片（recent_sessions 变化）+ 跨窗口广播
             self._notify_history_data_changed()
 
-            InfoBar.success(
-                title="恢复成功",
-                content=f"已恢复会话：{imported_session.get('title', '新对话')}",
-                position=InfoBarPosition.BOTTOM,
-                duration=3000,
-                parent=TabManagerWindow.get_instance() or self.window(),
-            )
+            # Web 历史页会就地更新返回按钮，避免再弹一条遮挡导航的通知。
+            if notify:
+                InfoBar.success(
+                    title="恢复成功",
+                    content=f"已恢复会话：{imported_session.get('title', '新对话')}",
+                    position=InfoBarPosition.TOP,
+                    duration=3000,
+                    parent=TabManagerWindow.get_instance() or self.window(),
+                )
             logger.info(f"[恢复会话] 成功: {file_path}")
-        else:
+            return True
+        if notify:
             InfoBar.error(
                 title="恢复失败",
                 content="无法恢复该会话，文件可能已损坏",
-                position=InfoBarPosition.BOTTOM,
+                position=InfoBarPosition.TOP,
                 duration=3000,
                 parent=TabManagerWindow.get_instance() or self.window(),
             )
+        return False
 
     def _on_archived_session_deleted(self, file_path: str):
         """彻底删除归档会话"""
@@ -19855,7 +19852,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             title="消息尚未写入磁盘",
             content="保存失败，正在自动重试。请检查磁盘空间和写入权限。",
             duration=10000,
-            parent=self,
+            parent=self.window(),
         )
 
     def _persist_internal_delivery(self, session) -> bool:
@@ -21976,7 +21973,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     return
             except Exception as e:
                 logger.debug(f"[MainWidget] 插件接管打开失败，回退系统程序: {e}")
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(target))):
+                raise OSError(f"系统未能打开 {target.name}，请检查是否已安装对应的应用。")
         except Exception as e:
             logger.error(f"[MainWidget] 打开工具卡路径失败: {raw} -> {e}")
             InfoBar.error(
@@ -23114,6 +23112,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             with contextlib.suppress(Exception):
                 card.start_streaming_anim()
             self._resume_card_footer_tracking(card, worker)
+            # 后台会话不会收到界面重试通知；切回时以该会话 worker 的实时状态为准。
+            retry = self.backend.worker_state(session_id, details="retry")
+            if retry:
+                self._on_retry_status(*retry)
+            elif getattr(card, "_retrying", False) is True:
+                card.stop_retry_anim()
         self._restore_pending_interaction_ui(session_id)
         return True
 
@@ -23386,7 +23390,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
         if str(session_id or "") != str(getattr(self, "_current_session_id", "") or ""):
             return
-        if not self._is_streaming:
+        # 下一轮可能已建卡但尚未交给引擎。此时服务快照仍属于上一轮，
+        # 旧终态不能结束这次待发送的回复，否则定时提醒和后续输入都会被卡住。
+        if not self._is_streaming or self._deferred_send_pending:
             return
         request_id = str((event or {}).get("request_id") or "")
         try:
@@ -23467,7 +23473,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._preview_input_image(path)
             return
         if image.isNull():
-            InfoBar.warning(title="无法预览图片", content=job.error or "图片解码失败", parent=self)
+            InfoBar.warning(title="无法预览图片", content=job.error or "图片解码失败", parent=self.window())
             return
         edited = _show_image_preview(
             QPixmap.fromImage(image),
@@ -23568,6 +23574,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         input_area = self.__dict__.get("input_area")
         if not sid or input_area is None:
             return
+        if hasattr(input_area, "dismiss_suggestion"):
+            input_area.dismiss_suggestion()
         draft_key = self._input_draft_key(sid)
         drafts = self.__dict__.get("_input_draft_texts") or {}
         target = drafts.get(draft_key, "")
@@ -24818,7 +24826,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         except Exception as exc:
             logger.warning(f"[Notify] 会话完成通知失败: {exc}")
         self._drain_action_queue()
-        if self._session_is_running(sid) or not self._pending_entries_for(sid):
+        # 仅在成功回合的 UI 已落定且无需续发时通知，消息内容另走 session.read。
+        if not self._pending_entries_for(sid):
+            if sid == self._current_session_id and not self._is_streaming:
+                from .dependencies import event_bus
+
+                event_bus().publish("session.reply_ready", window_id=self._window_id, session_id=sid, seq=seq)
+            return
+        if self._session_is_running(sid):
             return
         if sid == self._current_session_id:
             self._continue_from_queue()
@@ -29186,19 +29201,18 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if not files:
             return
 
-        success_count = 0
-        for file_path in files:
-            if self._do_import_project_archive(file_path):
-                success_count += 1
-
-        if success_count > 0:
-            # 刷新项目列表和历史面板
+        summaries = [] if len(files) > 1 else None
+        success_count = sum(self._do_import_project_archive(path, summaries=summaries) for path in files)
+        if success_count:
             self._refresh_project_selector()
             self._notify_history_data_changed()
-            InfoBar.success(
-                title="",
-                content=f"成功导入 {success_count} 个项目",
-                duration=3000,
+        if summaries is not None:
+            notify = InfoBar.success if success_count == len(files) else InfoBar.warning
+            notify(
+                title=f"已导入 {success_count} / {len(files)} 个项目",
+                content="\n".join(summaries),
+                orient=Qt.Vertical,
+                duration=6500,
                 parent=TabManagerWindow.get_instance() or self.window(),
             )
 
@@ -29230,47 +29244,68 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if not (url.startswith("http://") or url.startswith("https://")):
             url = "https://" + url
 
-        # 启动后台下载线程
-        self._url_import_thread = _ProjectUrlImportThread(url)
-        self._url_import_thread.finished.connect(self._on_project_url_import_result)
-        self._url_import_thread.finished.connect(self._url_import_thread.deleteLater)
-        self._url_import_thread.start()
+        # 每次下载独立持有进度和临时文件，重复提交不能覆盖仍在运行的线程。
+        jobs = self.__dict__.setdefault("_project_downloads", {})
+        if any(job._url == url for job in jobs):
+            return
+        thread = _ProjectUrlImportThread(url)
+        jobs[thread] = None
+        thread.finished.connect(self._on_project_url_import_result)
+        thread.finished.connect(thread.deleteLater)
 
-        InfoBar.info(
-            title="",
-            content="正在下载项目压缩包...",
-            duration=5000,
-            parent=TabManagerWindow.get_instance() or self.window(),
-        )
+        def show_progress():
+            if thread in jobs and self._qt_widget_alive(self):
+                jobs[thread] = InfoBar.info(
+                    title="",
+                    content="正在下载项目压缩包…",
+                    duration=-1,
+                    parent=TabManagerWindow.get_instance() or self.window(),
+                )
+
+        QTimer.singleShot(350, show_progress)
+        thread.start()
 
     @pyqtSlot(str, str)
     def _on_project_url_import_result(self, file_path: str, error: str):
         """后台下载完成后的回调（主线程执行）"""
-        if error:
-            InfoBar.error(
-                title="",
-                content=f"下载失败: {error}",
-                duration=3000,
-                parent=TabManagerWindow.get_instance() or self.window(),
-            )
-            return
+        thread = self.sender()
+        progress = self.__dict__.get("_project_downloads", {}).pop(thread, None)
+        if self._qt_widget_alive(progress):
+            progress.close()
+        try:
+            if error:
+                InfoBar.error(
+                    title="下载失败",
+                    content=error,
+                    duration=4000,
+                    parent=TabManagerWindow.get_instance() or self.window(),
+                )
+                return
+            if self._do_import_project_archive(file_path):
+                self._refresh_project_selector()
+                self._notify_history_data_changed()
+        finally:
+            # 仅清理本次下载实际创建的文件，不按用户选择或拖入的压缩包路径推断归属。
+            if isinstance(thread, _ProjectUrlImportThread) and thread.download_path is not None:
+                try:
+                    thread.download_path.unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.warning(f"清理项目下载缓存失败: {exc}")
 
-        if self._do_import_project_archive(file_path):
-            self._refresh_project_selector()
-            self._notify_history_data_changed()
-
-    def _do_import_project_archive(self, zip_path: str) -> bool:
+    def _do_import_project_archive(self, zip_path: str, *, summaries: list[str] | None = None) -> bool:
         """执行项目压缩包导入，含项目文件的自动恢复"""
+        # 批量导入只更新一条摘要，保留失败文件名与每个恢复路径。
+        def feedback(show, message, duration=5000):
+            if summaries is not None:
+                summaries.append(f"{Path(zip_path).name} · {message}")
+                return
+            show(title="", content=message, duration=duration, parent=TabManagerWindow.get_instance() or self.window())
+
         try:
             result = self.history_manager.import_project_archive(zip_path)
             if result and result.get("session_count", 0) > 0:
                 project_name = (result.get("project_name") or "导入项目")[:40]
-                InfoBar.success(
-                    title="",
-                    content=f"项目「{project_name}」导入成功（{result['session_count']} 个会话）",
-                    duration=3000,
-                    parent=TabManagerWindow.get_instance() or self.window(),
-                )
+                summary = f"项目「{project_name}」导入成功（{result['session_count']} 个会话）"
 
                 # ── 项目文件恢复 ──
                 extract_dir = result.get("extract_dir")
@@ -29289,16 +29324,21 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                                 # 提取到的文件列表
                                 items = list(extract_path.iterdir())
                                 if items:
+                                    # 重复导入或本机已有同名文件时，整包另存，保留原目录及本地修改。
+                                    conflict = any(os.path.lexists(Path(restore_path) / item.name) for item in items)
+                                    if conflict:
+                                        base = Path(self._resolve_restore_path(project_name, None))
+                                        base.parent.mkdir(parents=True, exist_ok=True)
+                                        restore_path = tempfile.mkdtemp(prefix=f"{base.name}-导入-", dir=base.parent)
                                     logger.info(f"[MainWidget] 开始恢复 {len(items)} 个项目文件到 {restore_path}")
                                     for item in items:
                                         dst = Path(restore_path) / item.name
                                         if item.is_dir():
-                                            if dst.exists():
-                                                logger.warning(f"[MainWidget] 目标目录已存在将被覆盖: {dst}")
-                                                shutil.rmtree(str(dst))
-                                            shutil.copytree(str(item), str(dst))
+                                            shutil.copytree(item, dst)
                                         elif item.is_file():
-                                            shutil.copy2(str(item), str(dst))
+                                            with item.open("rb") as src, dst.open("xb") as target:
+                                                shutil.copyfileobj(src, target)
+                                            shutil.copystat(item, dst)
                                     # ── 更新项目的根目录 ──
                                     # 仅当恢复路径就是原始 git 仓库路径时才更新：
                                     # 这样下次导出时 git 检测仍能正常工作。
@@ -29314,47 +29354,25 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                                             "[MainWidget] 恢复路径为默认路径（非 git 仓库），跳过更新项目根目录"
                                         )
 
-                                    InfoBar.success(
-                                        title="",
-                                        content=f"项目文件已恢复到: {restore_path}",
-                                        duration=5000,
-                                        parent=TabManagerWindow.get_instance() or self.window(),
+                                    summary += (
+                                        f"\n已保留原文件，导入副本位于 {restore_path}"
+                                        if conflict
+                                        else f"\n项目文件已恢复到 {restore_path}"
                                     )
                                 else:
                                     logger.info(f"[MainWidget] extract_dir 为空，无文件可恢复: {extract_dir}")
                     except Exception as e:
                         logger.error(f"[MainWidget] 恢复项目文件失败: {e}", exc_info=True)
-                        InfoBar.warning(
-                            title="",
-                            content=f"文件已暂存到: {extract_dir}，可手动复制到项目目录",
-                            duration=5000,
-                            parent=TabManagerWindow.get_instance() or self.window(),
-                        )
+                        feedback(InfoBar.warning, f"{summary}\n文件恢复失败，暂存位置为 {extract_dir}")
+                        return True
 
-                # 清理临时文件
-                try:
-                    if zip_path.startswith(tempfile.gettempdir()):
-                        os.unlink(zip_path)
-                except Exception:
-                    pass
-
+                feedback(InfoBar.success, summary, 5000 if extract_dir else 3000)
                 return True
-            else:
-                InfoBar.warning(
-                    title="",
-                    content="导入失败：压缩包中无有效会话数据",
-                    duration=3000,
-                    parent=TabManagerWindow.get_instance() or self.window(),
-                )
-                return False
+            feedback(InfoBar.warning, "导入失败，压缩包中没有有效的会话数据", 3000)
+            return False
         except Exception as e:
             logger.error(f"[MainWidget] 导入项目异常: {e}", exc_info=True)
-            InfoBar.error(
-                title="",
-                content=f"导入失败: {e}",
-                duration=3000,
-                parent=TabManagerWindow.get_instance() or self.window(),
-            )
+            feedback(InfoBar.error, f"导入失败，{e}")
             return False
 
     def _resolve_restore_path(self, project_name: str, original_root: Optional[str]) -> Optional[str]:
@@ -29379,7 +29397,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 与自动创建工作区使用同一根目录（含用户自定义默认项目目录），
         # 包括显式隔离的测试实例。
         safe_name = re.sub(r'[<>:"/\\|?*]', "_", (project_name or "imported_project")[:40]).strip()
-        if not safe_name:
+        if safe_name in {"", ".", ".."}:
             safe_name = "imported_project"
         default_dir = self._default_workspaces_dir() / safe_name
         logger.info(f"[MainWidget] 使用默认路径恢复: {default_dir}")
@@ -29844,7 +29862,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         指定 DRIFOX_DATA_DIR 时随该实例隔离。
         """
         try:
-            temp_dir = str(self._default_workspaces_dir() / project)
+            base = self._default_workspaces_dir()
+            directory = base / project
+            if (
+                not project
+                or directory.parent != base
+                or project in {".", ".."}
+                or directory.resolve().parent != base.resolve()
+            ):
+                raise ValueError("请使用有效的项目目录名，或选择工作区")
+            temp_dir = str(directory)
             os.makedirs(temp_dir, exist_ok=True)
             self._current_workdir[project] = temp_dir
 

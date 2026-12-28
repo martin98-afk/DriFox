@@ -57,6 +57,7 @@ def _make_fake_window():
     inst._bottom_card_container = MagicMock()
     inst._restore_after_system_close = lambda: None
     inst.cfg = MagicMock()
+    inst._set_session_runtime = lambda *a, **k: None
     inst._on_model_selected_from_popup = lambda *a, **k: None
     inst._on_add_provider_from_card = lambda: None
     inst._on_configure_providers_from_card = lambda: None

@@ -234,6 +234,12 @@ def _is_payload_too_large_error(error_text: str) -> bool:
     )
 
 
+def _proxy_failure_label(error: Exception) -> str:
+    """仅展示代理 CONNECT 返回的状态码，避免将原始代理地址或凭据带到界面。"""
+    match = re.match(r"^([45]\d{2})\b", str(error))
+    return f"代理连接失败（{match[1]}）" if match else "代理连接失败"
+
+
 def _accepts_per_request_client(fn) -> bool:
     """transport.create_stream 是否接受 client / cap_max_tokens 逐请求入参。
 
@@ -596,6 +602,7 @@ class OpenAIChatWorker(dispatch.Worker):
         self._http_client_key: Optional[str] = None
         self._http_client_base_url: Optional[str] = None
         self._http_client_native = False
+        self._http_client_proxy: int | None = None
         self._cached_api_config: Optional[Dict[str, Any]] = None  # 缓存的 API 配置
         self._max_param_retry_count = 10  # 最多重试10次（每收到一个 chunk 重试一次）
         self._cache_tracker = CacheHitRateTracker()  # 缓存命中率追踪器
@@ -2516,6 +2523,7 @@ class OpenAIChatWorker(dispatch.Worker):
         # 🛡️ 恢复备份：协议错误重试清空过 _response_content_blocks
         self._restore_partial_content_backup()
         # 通知 UI：重试状态结束，收掉重试动画（续轮开始后自行重新进入流式态）
+        self._retry_snapshot = None
         try:
             self.retry_resolved.emit()
         except Exception as exc:  # noqa: BLE001
@@ -2722,8 +2730,12 @@ class OpenAIChatWorker(dispatch.Worker):
         # （~0.3s），仅本函数与异常路径使用，函数内按需加载
         import httpx
 
+        from ...contracts.request_control import proxy_fingerprint
+
         api_key = str(self.llm_config.get("API_KEY", "") or "")
         base_url = str(self.llm_config.get("API_URL", "") or "")
+        # httpx 只在构造时读取系统代理，工具执行期间用户也可能切换代理。
+        proxy = proxy_fingerprint()
         # 凭据/端点变更（401 自愈换 token、插件改配置）必须换 client：
         # Authorization 与 base_url 都在构造时固化，沿用旧 client 等于拿旧配置重试。
         # _http_client_key is None = client 非本方法创建（测试/外部注入），不校验直接复用。
@@ -2734,6 +2746,7 @@ class OpenAIChatWorker(dispatch.Worker):
                 self._http_client_key != api_key
                 or self._http_client_base_url != base_url
                 or self._http_client_native != native
+                or getattr(self, "_http_client_proxy", None) != proxy
             )
         ):
             self._close_http_client()
@@ -2756,6 +2769,7 @@ class OpenAIChatWorker(dispatch.Worker):
                     timeout=httpx.Timeout(600.0, connect=60.0),
                 )
             self._http_client_native = native
+            self._http_client_proxy = proxy
             self._http_client_key = api_key
             self._http_client_base_url = base_url
         return self._http_client
@@ -3089,6 +3103,12 @@ class OpenAIChatWorker(dispatch.Worker):
             # 🔗 注入落点绑定：注入必须写进本轮真正送 API 的列表（responses 通道
             # 只用 messages 重新序列化，不读 chat 形态 api cache），而各注入调用点
             # 手里的列表各不相同，靠调用点自己传必漏。在此绑定一次，注入出口统一写。
+            from .prompt_feedback import remember_feedback, restore_feedback
+
+            try:
+                current_messages = restore_feedback(self, current_messages)
+            except Exception as exc:
+                logger.debug(f"[PromptCache] 跳过历史工具反馈: {type(exc).__name__}")
             self._live_messages = current_messages
             self._live_session_messages = current_session_messages
 
@@ -3239,6 +3259,7 @@ class OpenAIChatWorker(dispatch.Worker):
                     from .runtime_strategy import Strategy
 
                     strategy = self._runtime_strategy = Strategy(self._runtime_audit())
+                    strategy.restore_batches(current_messages)
                     eligible = (
                         not self._read_batch and self._loop_round_count == 1 and not self._stop_hook_active
                         and resolve_context_budget(self.llm_config) >= 16384
@@ -3752,6 +3773,9 @@ class OpenAIChatWorker(dispatch.Worker):
                     logger.exception(f"[Persist] ingest 失败, 保留原结果: {e}")
 
                 response_sequence = self._build_response_message_sequence(tool_results)
+                if strategy := self.__dict__.get("_runtime_strategy"):
+                    parallel = not self._read_batch and interject_tool_results is None
+                    strategy.record_response(response_sequence, self._current_tool_calls if parallel else None)
                 # 🔧 修复：消息序列构建完成后立即释放 _response_chunks
                 # 流式文本 chunk 已全部合并到 response_sequence 和 full_response 中，
                 # _response_chunks deque 不再需要，提前释放避免在整个工具执行期间
@@ -3845,11 +3869,12 @@ class OpenAIChatWorker(dispatch.Worker):
                         and current_messages[-1].get("role") == "tool"
                     ):
                         from ...dependencies import capability_delivery
-                        from ...session_events import context_messages
+                        from ...session_events import context_messages, fixed_feedback
 
                         if note := capability_delivery.tool_feedback(tool_results, self._read_batch):
                             # 仅追加在整批结果之后，不改变工具签名、会话历史、审批或插件回调。
-                            hints = context_messages("tool-feedback", note)
+                            successful = self._read_batch and all(r.get("success") is True for r in tool_results)
+                            hints = (fixed_feedback if successful else context_messages)("tool-feedback", note)
                             for hint in hints:
                                 hint["_turn_steering"] = True
                             current_messages.extend(hints)
@@ -3885,6 +3910,11 @@ class OpenAIChatWorker(dispatch.Worker):
                                   if m.get("role") == "user" and m.get("_turn_id")), ""),
                 )
             )
+            if not self._is_cancelled and self._session_events.allowed_tools is None:
+                try:
+                    remember_feedback(self, current_messages)
+                except Exception as exc:
+                    logger.debug(f"[PromptCache] 跳过本轮工具反馈记录: {type(exc).__name__}")
 
         except Exception as e:
             logger.exception("请求失败!")
@@ -5001,6 +5031,8 @@ class OpenAIChatWorker(dispatch.Worker):
                     return None, None
                 control.remaining()
                 raise
+            finally:
+                self._retry_snapshot = None
 
     def _request_with_retries(self, messages: List[Dict], use_cache: bool, control: RequestControl):
         """
@@ -5168,6 +5200,7 @@ class OpenAIChatWorker(dispatch.Worker):
         )
 
         retry_delay = 5
+        retries = 0
 
         # 401 自愈只做一次：刷新后仍 401 说明凭据本身不可用，继续重试无意义
         auth_retried = False
@@ -5197,11 +5230,16 @@ class OpenAIChatWorker(dispatch.Worker):
                 self._stream_saw_output = False
                 self._stream_idle_aborted = False
                 self._stream_last_chunk_ts = time.monotonic()
+                send_messages = api_messages
+                if getattr(active_transport, "id", "") == "openai_chat" and (
+                    strategy := self.__dict__.get("_runtime_strategy")
+                ):
+                    send_messages = strategy.request_messages(api_messages)
                 if audit := self._runtime_audit():
                     from . import runtime_audit
 
                     runtime_audit.project(
-                        audit, "send", source_messages, api_messages if api_messages is not None else messages,
+                        audit, "send", source_messages, send_messages if send_messages is not None else messages,
                         self.tools, policy="context.request" if project_request else "context.filter", attempt=attempt,
                     )
                 response = active_transport.create_stream(
@@ -5209,9 +5247,10 @@ class OpenAIChatWorker(dispatch.Worker):
                     messages,
                     tools=self.tools,
                     auth_headers=auth_headers,
-                    api_messages=api_messages,
+                    api_messages=send_messages,
                 )
                 if attempt > 0:
+                    self._retry_snapshot = None
                     self.retry_resolved.emit()
                 # 🛡️ 流式响应处理移入重试循环，流式协议错误可完整重试
                 try:
@@ -5498,7 +5537,10 @@ class OpenAIChatWorker(dispatch.Worker):
                     if wait_time >= control.remaining():
                         self._restore_partial_content_backup()
                         raise
-                    if is_rate_limit:
+                    cause = network_cause(e)
+                    if isinstance(cause, httpx.ProxyError):
+                        retry_reason = _proxy_failure_label(cause)
+                    elif is_rate_limit:
                         retry_reason = "RateLimit"
                     elif is_server_overload:
                         retry_reason = "ServerOverload"
@@ -5507,13 +5549,13 @@ class OpenAIChatWorker(dispatch.Worker):
                     elif is_internal_server_error:
                         retry_reason = "InternalServerError"
                     elif is_retryable_timeout:
-                        # 空闲超时也归 Timeout：UI 直接显示该标识（无中文映射层），
-                        # 新造标识会露出不友好的英文串，且语义上它确实是读超时
                         retry_reason = "Timeout"
                     elif is_retryable_protocol:
                         retry_reason = "ProtocolError"
                     else:
                         retry_reason = "ConnectionError"
+                    retry_limit = retries + control.remaining_retries(e, max_retries - attempt - 1)
+                    retries += 1
                     _cause = repr(getattr(e, "__cause__", None))
                     _base_url = str((self.llm_config or {}).get("API_URL") or "") or "<empty>"
                     _client = self.__dict__.get("_http_client")
@@ -5521,10 +5563,18 @@ class OpenAIChatWorker(dispatch.Worker):
                         f"[API] {retry_reason} ({error_type}): {error_str[:120]}, "
                         f"cause={_cause[:200]}, base_url={_base_url}, "
                         f"client={'none' if _client is None else id(_client)}, "
-                        f"retrying in {wait_time}s (attempt {attempt + 1}/{max_retries})"
+                        f"retrying in {wait_time}s (retry {retries}/{retry_limit})"
                     )
-                    # 通知 UI 重试状态
-                    self.retry_status.emit(retry_reason, attempt + 1, max_retries, wait_time)
+                    # 同端口换节点也可能留下旧隧道。只释放 worker 自建的连接池，退避结束后再读代理。
+                    control.reconnecting = (
+                        is_conn_error or is_retryable_network or is_retryable_protocol or is_retryable_timeout
+                    )
+                    if control.reconnecting and self._http_client_key is not None:
+                        self._close_http_client()
+                    # 后台会话切回时按同一截止点恢复，不能重新等待整个退避周期。
+                    status_args = (retry_reason, retries, retry_limit, wait_time)
+                    self._retry_snapshot = (*status_args, time.monotonic() + wait_time)
+                    self.retry_status.emit(*status_args)
                     # 可取消的睡眠：每0.5秒检查一次取消标志
                     elapsed = 0.0
                     step = 0.5
@@ -5990,7 +6040,11 @@ class OpenAIChatWorker(dispatch.Worker):
 
     def _check_required_args(self, tool_name, arguments, tool_call_id, round_id):
         """检查必需参数，缺失则返回错误结果，否则返回 None"""
-        required_args = self.tool_executor._get_required_args(tool_name) or []
+        required_for_call: Callable[[str, dict], list] | None = getattr(self.tool_executor, "required_for_call", None)
+        required_args = (
+            required_for_call(tool_name, arguments) if callable(required_for_call)
+            else self.tool_executor._get_required_args(tool_name) or []
+        )
         missing_args = [p for p in required_args if p not in arguments]
         if missing_args:
             logger.warning(f"[ToolCall] ⚠️ 缺少必需参数: tool={tool_name}, missing={missing_args}")
@@ -6776,7 +6830,7 @@ class OpenAIChatWorker(dispatch.Worker):
         elif isinstance(error, (_OE["timeout"], httpx.TimeoutException)):
             message = "[超时] 请求超时，请检查网络或模型负载。"
         elif isinstance(cause, httpx.ProxyError):
-            message = "[代理连接失败] 无法通过代理连接 API 服务器，请检查代理配置。"
+            message = f"[{_proxy_failure_label(cause)}] 代理未能建立到模型服务的连接，请检查节点或切换线路后重试。"
         elif isinstance(cause, (httpx.NetworkError, httpx.ProtocolError)):
             message = "[连接中断] 无法建立或维持模型连接，请检查网络或代理。"
         elif status in (401, 403):

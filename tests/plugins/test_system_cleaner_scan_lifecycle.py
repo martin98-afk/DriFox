@@ -2,8 +2,7 @@
 """system-cleaner 扫描线程生命周期回归测试
 
 锁定的修复（2026-09）：
-1. _cleanup_scan 原 wait(500)：扫描未完成时每次 show/刷新卡死主线程 500ms；
-   改为协作式取消（目录边界生效）+ 等线程真正退出后再丢引用。
+1. 关闭和重扫走协作式取消，主线程不等待磁盘操作，线程退出时才释放引用。
 2. 被 cancel 的 worker 不发 finished：worker 销毁挂 t.finished，
    且引用在线程结束前不可丢——否则 GC 跨线程析构 QObject（0xC0000005）。
 3. _walk_dir_size 改 scandir 实现，结果须与文件实际大小一致。
@@ -104,26 +103,93 @@ def test_scan_worker_run_emits_sizes(qapp, tmp_path, monkeypatch):
 # ── cards 层：线程生命周期 ──
 
 
-def test_cleanup_scan_joins_thread_before_dropping_refs(qapp):
-    """cleanup 后线程必须真正结束（isFinished），引用才可丢
+@pytest.mark.parametrize("cleaning", [False, True])
+def test_close_does_not_wait_for_busy_worker(qtbot, tmp_path, monkeypatch, cleaning):
+    """关闭不能卡在磁盘操作上，取消扫描但不打断已经确认的清理。"""
+    from threading import Event
 
-    锁定跨线程析构崩溃：wait(0) + 丢引用 → GC 析构工作线程所属 worker。
-    """
+    _, _, cards = _load_mods()
+    started, release, done = Event(), Event(), Event()
+
+    def blocked(worker):
+        started.set()
+        release.wait(2)
+        done.set()
+        if not getattr(worker, "_cancelled", False):
+            worker.finished.emit({})
+
+    monkeypatch.setattr(cards, "_drifox_dir", lambda: tmp_path)
+    monkeypatch.setattr(cards._CleanWorker if cleaning else cards._ScanWorker, "run", blocked)
+    card = cards.SystemCleanerCard()
+    qtbot.addWidget(card)
+    card.show()
+    if cleaning:
+        card._scanned_root = tmp_path
+        card._start_cache_clean([], 0)
+    else:
+        card._async_scan()
+    try:
+        assert started.wait(1)
+        thread, worker = next(iter(cards._jobs.items()))
+        card._on_close()
+        assert card.isHidden() and not done.is_set()
+        assert not card._spinner._timer.isActive()
+        assert cards._jobs[thread] is worker
+        if cleaning:
+            card.show_card()
+            assert card._is_cleaning and not card._is_scanning
+            card.hide()
+        else:
+            assert worker._cancelled and not card._is_scanning
+    finally:
+        release.set()
+        qtbot.waitUntil(lambda: not cards._jobs)
+    assert done.is_set() and not card._is_cleaning and not card._is_scanning
+    card.show_card()
+    qtbot.waitUntil(lambda: not card._is_scanning and not cards._jobs)
+    assert card._refresh_btn.isEnabled()
+
+
+def test_superseded_scan_cannot_publish_queued_result(qtbot, tmp_path, monkeypatch):
+    from threading import Event
+
+    _, _, cards = _load_mods()
+    sent = Event()
+
+    def scan(worker):
+        worker.finished.emit({"logs": 99 if sent.is_set() else 111})
+        sent.set()
+
+    monkeypatch.setattr(cards, "_drifox_dir", lambda: tmp_path)
+    monkeypatch.setattr(cards._ScanWorker, "run", scan)
+    card = cards.SystemCleanerCard()
+    qtbot.addWidget(card)
+    updates = []
+    monkeypatch.setattr(card._cache_rows["logs"], "set_size", updates.append)
+    card._async_scan()
+    assert sent.wait(1)
+    card._async_scan(force=True)
+    qtbot.waitUntil(lambda: not cards._jobs)
+    assert updates == [99]
+
+
+def test_cleanup_scan_keeps_worker_until_thread_finished(qtbot):
+    """取消时从卡片摘除，线程完成后再清除保活引用。"""
     _scanner, _cleaner, cards = _load_mods()
     card = cards.SystemCleanerCard()
     try:
         card.show_card()  # 启动后台扫描
-        assert card._scan_thread is not None
+        thread = card._scan_thread
+        assert thread is not None and cards._jobs[thread] is card._scan_worker
         card._cleanup_scan()
         assert card._scan_thread is None
         assert card._scan_worker is None
-        # 取消语义下等待有界；此处线程应已退出或极快退出
-        _drain_events(2000)
+        qtbot.waitUntil(lambda: thread not in cards._jobs)
     finally:
         card.deleteLater()
 
 
-def test_async_scan_force_restarts(qapp, tmp_path, monkeypatch):
+def test_async_scan_force_restarts(qtbot, tmp_path, monkeypatch):
     """扫描中途 force 重扫：旧线程被取消（不发结果）、新线程启动"""
     scanner, _cleaner, cards = _load_mods()
     monkeypatch.setattr(cards, "_drifox_dir", lambda: tmp_path)
@@ -139,12 +205,12 @@ def test_async_scan_force_restarts(qapp, tmp_path, monkeypatch):
         assert t2 is not None and t2 is not t1
         # 收尾：等全部线程退出，避免测试进程带线程析构
         card._cleanup_scan()
-        _drain_events(2000)
+        qtbot.waitUntil(lambda: not cards._jobs)
     finally:
         card.deleteLater()
 
 
-def test_async_scan_debounce_skips(qapp, tmp_path, monkeypatch):
+def test_async_scan_debounce_skips(qtbot, tmp_path, monkeypatch):
     """默认去抖：扫描中再次调用不启动新线程"""
     scanner, _cleaner, cards = _load_mods()
     monkeypatch.setattr(cards, "_drifox_dir", lambda: tmp_path)
@@ -156,7 +222,7 @@ def test_async_scan_debounce_skips(qapp, tmp_path, monkeypatch):
         card._async_scan()
         assert card._scan_thread is t1
         card._cleanup_scan()
-        _drain_events(2000)
+        qtbot.waitUntil(lambda: not cards._jobs)
     finally:
         card.deleteLater()
 

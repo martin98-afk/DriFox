@@ -19,7 +19,7 @@ from .design_mode import DesignMode
 from .devtools import Inspector
 from .downloads import open_folder, save_link
 from .redirect_config import DEFAULT_CONFIG, get_config
-from .shell import BrowserShell
+from .shell import BrowserNotice, BrowserShell
 from .shortcuts import install_shortcuts
 from .theme import theme_colors
 from .url_bar import is_blank_page, normalize_url
@@ -183,6 +183,8 @@ class BrowserWindowCard(QWidget):
         self.setMinimumSize(320, 320)
         self._stack = QStackedWidget(self)
         self._shell = BrowserShell(self)
+        # 外框和网页是分别合成的两个 WebView。提示单独浮在两者上方，不参与高度计算。
+        self._notice = BrowserNotice(self, theme_colors(self))
         self._inspector = Inspector(self._shell)
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
@@ -212,7 +214,9 @@ class BrowserWindowCard(QWidget):
         self.refresh_records()
 
     def refresh_theme(self):
-        self._shell.send("theme", theme_colors(self))
+        palette = theme_colors(self)
+        self._shell.send("theme", palette)
+        self._notice.apply_theme(palette)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -226,6 +230,7 @@ class BrowserWindowCard(QWidget):
             self._shell.raise_()
         else:
             self._stack.raise_()
+        self._notice.reposition()
         player = getattr(self._current_view(), "_view", None)
         if hasattr(player, "clip_popups"):
             player.clip_popups([self._shell] if self._panel else [])
@@ -678,7 +683,7 @@ class BrowserWindowCard(QWidget):
         self._shell.send("focus")
 
     def _set_status(self, text):
-        self._shell.send("toast", text)
+        self._notice.show_message(text)
 
     def dismiss(self):
         for prompt_id in tuple(self._pending_passwords):
@@ -884,7 +889,8 @@ class BrowserWindowCard(QWidget):
             if not self.private:
                 self._manage_data(action, value)
         else:
-            self.dismiss()
+            if action != "save" or self._panel != "downloads":
+                self.dismiss()
             self._browser_action(action, value)
 
     def _ready(self):

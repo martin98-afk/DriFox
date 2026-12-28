@@ -173,3 +173,30 @@ def test_parent_deletion_cancels_pending_prompt(qapp, monkeypatch):
         assert not bridge._bars
     finally:
         bridge.deleteLater()
+
+
+def test_launch_in_narrow_panel_keeps_workbench_accessible(qapp, qtbot, monkeypatch):
+    from concurrent.futures import Future
+
+    from PyQt5.QtCore import QRect, Qt
+
+    parent = QWidget()
+    parent.resize(600, 450)
+    area = QRect(319, 25, 270, 169)
+    parent.notification_area = lambda: area
+    parent.show()
+    bridge = mcp_confirm_bar._ConfirmBridge(qapp)
+    qtbot.addWidget(parent)
+    monkeypatch.setattr(TabManagerWindow, "get_instance", lambda: parent)
+    reply = Future()
+    bridge._show("本机验证" * 10, ["example", "--help"], "本地", reply)
+    bar = bridge._bars[reply]
+    qtbot.waitUntil(lambda: area.contains(bar.geometry()))
+    buttons = bar.findChildren(PushButton)
+    assert len(buttons) == 3
+    for button in buttons:
+        assert parent.childAt(button.mapTo(parent, button.rect().center())) is button
+    qtbot.mouseClick(next(b for b in buttons if b.text() == "本次拒绝"), Qt.LeftButton)
+    assert reply.result(timeout=1) == "deny"
+    bridge._close(reply)
+    bridge.deleteLater()

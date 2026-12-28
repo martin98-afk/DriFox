@@ -379,6 +379,7 @@ class ProviderEditWebCard(QWidget):
                         ],
                         "buttons": [{"label": "获取模型列表", "action": "pe:fetch"}],
                     },
+                    {"type": "status", "key": "pe:fetch_result", "hideWhenEmpty": True},
                     {
                         "type": "models",
                         "key": "pe_models",
@@ -506,6 +507,7 @@ class ProviderEditWebCard(QWidget):
             if field in ("api_key", "api_url", "capability") and self._form.get(field) != value:
                 self._fetch_generation += 1
                 self._set_fetch_running(False)
+                self._section.call_js("__setStatus", "pe:fetch_result", "")
                 self._fetch_meta = {}
             self._form[field] = value
             return
@@ -672,12 +674,9 @@ class ProviderEditWebCard(QWidget):
             self._section.call_js("__setActionState", "pe:fetch", busy, "正在获取…" if busy else "获取模型列表")
 
     def _on_fetch_models(self) -> None:
-        from ....qt.info_bar import InfoBar, InfoBarPosition
-        from ...tab_manager_window import TabManagerWindow
-
         if self._disposed or self._fetch_running:
             return
-        parent = TabManagerWindow.get_instance() or self.window()
+        self._section.call_js("__setStatus", "pe:fetch_result", "")
         api_url = str(self._form["api_url"] or "").strip()
         api_key = str(self._form["api_key"] or "").strip()
         provider_name = self._provider_type
@@ -701,10 +700,8 @@ class ProviderEditWebCard(QWidget):
 
         fetch_auth = self._auth_type()
         if not api_url or (not api_key and fetch_auth.lower() != "none"):
-            InfoBar.warning(
-                "无法获取模型", "请填写 API URL" if not api_url else "请填写 API Key", parent=parent, duration=3000,
-                position=InfoBarPosition.BOTTOM,
-            )
+            missing = "API URL" if not api_url else "API Key"
+            self._section.call_js("__setStatus", "pe:fetch_result", f"请先填写 {missing}，再获取模型列表。")
             return
 
         self._set_fetch_running(True)
@@ -750,17 +747,8 @@ class ProviderEditWebCard(QWidget):
         self._fetch_meta = {"ts": model_discovery.now_ts_str(), "status": model_discovery.STATUS_OK}
         added = len(self._prepend_models(self._fetched_models))
         self._refresh_models_js()
-        from ....qt.info_bar import InfoBar, InfoBarPosition
-        from ...tab_manager_window import TabManagerWindow
-
-        parent = TabManagerWindow.get_instance() or self.window()
-        InfoBar.success(
-            "已获取",
-            f"{len(self._fetched_models)} 个模型已加入列表（新增 {added} 个，已置顶）",
-            parent=parent,
-            duration=3000,
-            position=InfoBarPosition.BOTTOM,
-        )
+        detail = f"新增 {added} 个，已置顶" if added else "列表中已有全部模型"
+        self._section.call_js("__setStatus", "pe:fetch_result", f"获取到 {len(self._fetched_models)} 个模型，{detail}。")
 
     def _on_fetch_failed(self, reason: str = "") -> None:
         if self._disposed:
@@ -768,17 +756,8 @@ class ProviderEditWebCard(QWidget):
         from ....dependencies import model_discovery
 
         self._fetch_meta = {"ts": model_discovery.now_ts_str(), "status": model_discovery.STATUS_UNREACHABLE}
-        from ....qt.info_bar import InfoBar, InfoBarPosition
-        from ...tab_manager_window import TabManagerWindow
-
-        parent = TabManagerWindow.get_instance() or self.window()
-        InfoBar.error(
-            "失败",
-            reason[:150] if reason else "获取模型列表失败，请检查配置",
-            parent=parent,
-            duration=5000,
-            position=InfoBarPosition.BOTTOM,
-        )
+        detail = reason[:150] if reason else "请检查供应商配置后重试"
+        self._section.call_js("__setStatus", "pe:fetch_result", f"获取失败，{detail}")
 
     # ── 登录（OAuth 类）─────────────────────────────
 

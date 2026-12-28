@@ -324,15 +324,9 @@ class LspClient:
             )
             contents = _get(result, "contents")
             if contents:
-                if isinstance(contents, dict):
-                    return _get(contents, "value", str(contents))
-                elif isinstance(contents, list):
-                    parts = []
-                    for c in contents:
-                        parts.append(_get(c, "value", str(c)))
-                    return " ".join(parts)
-                else:
-                    return str(contents)
+                # pygls 也可能返回带 value 属性的对象，避免把协议对象的 repr 显示给用户。
+                parts = contents if isinstance(contents, list) else [contents]
+                return "\n\n".join(str(_get(part, "value", part)) for part in parts)
             return None
         except Exception as e:
             logger.error(f"[LspClient:{self.config.name}] hover 失败: {e}")

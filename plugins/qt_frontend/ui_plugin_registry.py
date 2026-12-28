@@ -4876,21 +4876,14 @@ class UIPluginRegistry:
         #   full 卡页时打开侧边栏卡，对话区先滑回对话，随后覆层容器因对话区
         #   被挤窄重发 overlayStateChanged 又滑回去，表现为来回切换。（回归：
         #   tools/debug/probe_left_card_switch.py）
-        # _schedule_expand 仍对两者执行：隐藏页期间容器展开会被 natural_h<=0
-        # 重试放弃，每次显示都踢一次是幂等兜底。
-        if card_info.container in ("left", "bottom") and host is not None:
+        # 仅在底栏确实从隐藏页切回时补测尺寸。正常显隐已由 CardManager 通知对应容器。
+        if card_info.container == "bottom" and host is not None:
             stack = getattr(host, "_content_stack", None)
-            if (
-                card_info.container == "bottom"
-                and stack is not None
-                and callable(getattr(stack, "currentIndex", None))
-                and stack.currentIndex() != 0
-            ):
+            if stack is not None and callable(getattr(stack, "currentIndex", None)) and stack.currentIndex() != 0:
                 stack.setCurrentIndex(0, direction=-1)
-            for _dock_attr in ("_left_card_container", "_bottom_card_container"):
-                _cont = getattr(host, _dock_attr, None)
-                if _cont is not None and callable(getattr(_cont, "_schedule_expand", None)):
-                    _cont._schedule_expand()
+                bottom = getattr(host, "_bottom_card_container", None)
+                if callable(getattr(bottom, "_schedule_expand", None)):
+                    bottom._schedule_expand()
 
         # 显示补刷：本次 toggle 若让卡片变可见（且此前隐藏期已置脏），
         # 补刷到当前外观纪元。主题切换时隐藏卡只置脏不刷（省一次整树

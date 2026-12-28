@@ -22,6 +22,11 @@
         "ui": true,
         "services": true
     },
+    "tool_reload": "independent",
+    "tool_entry_capabilities": {
+        "session_tools": ["session.thread"],
+        "subagent_tools": ["subagent.run"]
+    },
     "capabilities": [
         "service.system-subagent:subagent_session",
         "ui.icons",

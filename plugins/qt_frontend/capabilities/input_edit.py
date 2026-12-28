@@ -1,6 +1,4 @@
 """输入框可撤销写入，保留当前附件和提及胶囊。"""
-import ntpath
-import os
 import re
 from collections import Counter
 from typing import Callable
@@ -22,14 +20,8 @@ def write_input(ia, new_text: str, attachments: list[str], append: bool = False)
     def tokens(text):
         return Counter(re.findall(r"\[\[([^\[\]\n]+)\]\]", text))
 
-    def basename(path):
-        path = str(path)
-        if path.startswith("\\\\") or path[1:3] == ":\\":
-            return ntpath.basename(path)
-        return os.path.basename(path)
-
-    required = tokens(current) | Counter(basename(p) for p in attachments)
-    missing = required - tokens(final)
+    # 拖到附件栏的文件可能从未在正文出现。强加引用会让撤销误删该附件。
+    missing = tokens(current) - tokens(final)
     if missing:
         final += "\n" + " ".join(f"[[{name}]]" for name in missing.elements())
 

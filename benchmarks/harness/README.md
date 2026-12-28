@@ -1,5 +1,13 @@
 # benchmarks/harness — 跨 harness 同题跑分
 
+[六端通用难题实测](FRONTIER.md)比较 Fox Runtime、HanaAgent、Codex、Pi、DSH、Claude Code 使用 DeepSeek V4.1 Flash 完成 12 道非编程难题的表现。分别列出首次交付、一次复核、相同请求次数内全对的题数，以及包含中断和重测的成本。[逐请求回执和交付文件](frontier-six-20261228.jsonl) · [离线复核与实测入口](frontier.py)
+
+[Fox 与 Pi 的通用助理实测](GENERAL_SCENARIOS.md)覆盖 20 种非编程场景，按整题正确率、用户轮数、模型请求数、累计耗时和 token 比较，另列双方都正确的样本及各请求次数内完成的题数。
+
+[Fox 并行工具与通用任务复测](FOX_GUIDANCE.md)包含两条独立线路的结果、所有交付和不完整回执，提供通用任务、离线重判和联网复测入口。
+
+[Fox 交付与编辑改前改后对照](FOX_DELIVERY.md)比较同一模型的验收得分、模型请求次数、端到端耗时和 token，并单列文本编辑及普通对话。
+
 [六端长推理与多轮交付实测](LONG_RUNTIME.md)加入 Pi、DSH、Claude Code，列出五题验收得分、各次交付的变化，以及六端都答对的四题用了多少轮。
 
 [Fox Runtime、HanaAgent 与 Codex 的 DeepSeek V4.1 Flash 实测](CROSS_RUNTIME.md)用五道多文件难题比较整题全对率、160 项隐藏验收、端到端耗时和逐请求 token，另附可离线复核的交付物。

@@ -180,3 +180,35 @@ def test_workdir_actions_follow_directory_and_git_probe(page_mod, qtbot, tmp_pat
     assert "复制失败" in feedback.call_args.args[1]
     card.set_workdir("")
     assert card._git_tag.isHidden() and card._copy_dir.isHidden()
+
+
+def test_delete_protects_local_changes_and_unmerged_commits(section_mod, tmp_path):
+    import shutil
+    import subprocess
+
+    if not shutil.which("git"):
+        pytest.skip("需要本地 Git")
+    repo = tmp_path / "worktrees" / "repo"
+    repo.mkdir(parents=True)
+    child = repo / ".worktrees" / "trial"
+
+    def git(directory, *args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+             "-c", "commit.gpgsign=false", *args], cwd=directory, text=True,
+        ).strip()
+
+    git(repo, "init", "-b", "main")
+    git(repo, "commit", "--allow-empty", "-m", "initial")
+    section_mod._create_worktree_job(str(repo), "trial", str(child), "main")
+    (child / "note").write_bytes(b"keep")
+    with pytest.raises(RuntimeError, match="未提交"):
+        section_mod._delete_worktree_job(str(child), "trial")
+    assert (child / "note").read_bytes() == b"keep"
+    git(child, "add", "note")
+    git(child, "commit", "-m", "pending")
+    assert section_mod._delete_worktree_job(str(child), "trial")
+    assert not child.exists() and git(repo, "show", "trial:note") == "keep"
+    section_mod._create_worktree_job(str(repo), "merged", str(child), "main")
+    assert section_mod._delete_worktree_job(str(child), "merged")
+    assert git(repo, "branch", "--list", "merged") == ""

@@ -54,6 +54,13 @@ def context_messages(source, text, untrusted=None):
     return messages
 
 
+def fixed_feedback(source, text):
+    """仅供无用户数据、无授权语义的宿主固定模板使用，作用域从首次发送起就明确。"""
+    notes = context_messages(source, "仅适用于本轮工具结果，后续用户提问不再适用。\n" + text)
+    notes[0]["_fixed_feedback"] = True
+    return notes
+
+
 class TurnEvents:
     def __init__(self, sid, child=False, ticket=None):
         from uuid import uuid4
@@ -163,9 +170,10 @@ class TurnEvents:
             from .dependencies import capability_quality
 
             if note := capability_quality.take_correction(self):
-                self.steering.extend(context_messages("capability-quality", note))
+                self.steering.extend(fixed_feedback("capability-quality", note))
         if self.evidence and self.evidence.note:
-            self.steering.extend(context_messages("delivery-evidence", self.evidence.note))
+            build = fixed_feedback if getattr(self.evidence, "test_feedback", False) is True else context_messages
+            self.steering.extend(build("delivery-evidence", self.evidence.note))
             self.evidence.note = ""
         if self.steering:
             # 仅本轮发送的提示不能成为新用户轮次，也不能写入长期压缩检查点。

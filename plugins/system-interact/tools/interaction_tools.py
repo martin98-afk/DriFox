@@ -346,7 +346,12 @@ def _mcp_render_list(status: list, page=1) -> str:
         tools = item.get("tools") or []
         if tag == "按需" and state == "已关闭":
             state = "待连接"
-        line = f"- {name}（{tag}·{state}，{len(tools)} 个工具）"
+        # 未连接的按需服务尚无当前工具定义，避免把未知数量误报为零。
+        pending = tag == "按需" and not item.get("connected")
+        if pending:
+            tools = []
+        inventory = "连接后列出工具" if pending else f"{len(tools)} 个工具"
+        line = f"- {name}（{tag}·{state}，{inventory}）"
         if tag == "按需" and item.get("state") not in ("failed", "auth_expired", "connecting"):
             line += f" → 可临时开启：action=\"enable\", name=\"{name}\""
         elif item.get("ephemeral"):

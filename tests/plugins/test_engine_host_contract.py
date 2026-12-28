@@ -46,11 +46,9 @@ def test_conversation_stack_service_satisfies_contract():
     """services["conversation_stack"]() 产出满足 ConversationStackFactory 的对象"""
     from plugins.conversation_engine.contracts.conversation_stack import ConversationStackFactory
 
-    class _StackImpl:
-        def create_core(self, get_model_config, agent_manager=None, backend=None, session_manager=None): ...
-        def create_executor(self, core, config=None, tool_executor=None, agent_manager=None): ...
+    from plugins.conversation_engine.core.conversation.stack_factory import ConversationStackImpl
 
-    assert isinstance(_StackImpl(), ConversationStackFactory)
+    assert isinstance(ConversationStackImpl(), ConversationStackFactory)
 
 
 def test_engine_host_contract_declares_conversation_stack():

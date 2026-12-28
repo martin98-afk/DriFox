@@ -43,3 +43,28 @@ def test_gemini_declaration_is_transport_readable():
     provider = _load_provider_def()
     raw = provider.capabilities["unsupported_params"]
     assert all(isinstance(item, str) for item in raw)
+
+
+def test_paginated_chat_models_stop_on_repeated_token(monkeypatch):
+    from importlib import import_module
+
+    import requests
+
+    pages = []
+
+    def get(url, params, timeout):
+        assert url == "http://localhost/v1beta/models"
+        pages.append(params.get("pageToken"))
+        assert len(pages) <= 2
+        models = [{"name": "models/first"}, {"name": "models/embed", "supportedGenerationMethods": ["embedContent"]}]
+        if pages[-1]:
+            models.append({"name": "models/second"})
+        from types import SimpleNamespace
+
+        return SimpleNamespace(status_code=200, json=lambda: {"models": models, "nextPageToken": "more"})
+
+    monkeypatch.setattr(requests, "get", get)
+    gemini = import_module("plugins.system-providers.providers.gemini")
+    config = {"API_KEY": "test", "API_URL": "http://localhost/v1beta/openai"}
+    assert gemini._fetch_models(config) == ["first", "second"]
+    assert pages == [None, "more"]

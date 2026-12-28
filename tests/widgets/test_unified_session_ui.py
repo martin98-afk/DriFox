@@ -37,8 +37,10 @@ def _make_stub(session_messages):
     runner.busy = True
     from plugins.conversation_engine.core.conversation.projection import current_round
 
-    def snapshot(*_):
+    def snapshot(*_, details="round"):
         worker = runner.engine.get_current_worker()
+        if details == "retry":
+            return worker.__dict__.get("_retry_snapshot") if worker is not None else None
         return {"messages": current_round(worker, session)} if worker is not None else None
 
     inst.backend.worker_state.side_effect = snapshot
@@ -78,6 +80,26 @@ def test_resume_stream_creates_placeholder_card_when_tail_is_user():
     inst._append_assistant_message.assert_called_once()
     assert inst._current_assistant_card is placeholder
     placeholder.start_streaming_anim.assert_called_once()
+
+
+@pytest.mark.parametrize("retry", [None, ("ConnectionError", 1, 3, 5)])
+def test_resume_stream_reconciles_retry_banner_with_selected_worker(retry):
+    inst, _runner = _make_stub([{"role": "user", "content": "hi"}])
+    card = MagicMock()
+    card._retrying = True
+    inst._append_assistant_message.return_value = card
+    inst.backend.worker_state.side_effect = lambda sid, *, details="round": retry if details == "retry" else None
+
+    assert inst._resume_session_stream_ui("sess-retry")
+    inst.backend.worker_state.assert_any_call("sess-retry", details="retry")
+    if retry is None:
+        card.stop_retry_anim.assert_called_once_with()
+        card.update_retry_status.assert_not_called()
+        inst._set_ai_state.assert_called_with("streaming")
+    else:
+        card.stop_retry_anim.assert_not_called()
+        card.update_retry_status.assert_called_once_with(*retry)
+        inst._set_ai_state.assert_called_with("error")
 
 
 def test_resume_stream_returns_false_when_runner_idle():

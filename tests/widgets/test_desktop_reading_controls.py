@@ -40,7 +40,16 @@ def test_short_bubble_defers_accessories_and_settles_once(qtbot, monkeypatch):
 
 @pytest.mark.parametrize(
     ("unit", "query"),
-    [("🦊 结论 ", "结论"), ("FiLe ", "file"), ("aaa", "Aa"), ("İıI", "i"), ("💡；", "；")],
+    [
+        ("🦊 结论 ", "结论"),
+        ("FiLe ", "file"),
+        ("aaa", "Aa"),
+        ("İıI", "i"),
+        ("💡；", "；"),
+        ("🦊 LoG 渲染 log ", "log"),
+        ("标记 ſSKk", "s"),
+        ("🦊 很长的关键字 ", "很长的关键字"),
+    ],
 )
 def test_reverse_search_window_matches_forward_offsets(qapp, unit, query):
     text = unit * 1801

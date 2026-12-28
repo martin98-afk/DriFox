@@ -209,13 +209,23 @@ class Context:
         return self._run().task(work, cancel=cancel)
 
     def on_dispose_async(self, callback: Callable):
-        return self._run().register(callback)
+        run = self._run()
+        if run.signal.is_set():
+            raise RuntimeError("插件正在卸载")
+        return run.register(callback)
 
     async def effect_async(self, setup: Callable):
         from .async_lifecycle import invoke
 
         run = self._run()
-        return run.register(await invoke(setup))
+        if self.closed or run.signal.is_set():
+            raise RuntimeError("插件已卸载")
+        cleanup = await invoke(setup)
+        if self.closed or run.signal.is_set():
+            if callable(cleanup):
+                await invoke(cleanup)
+            raise RuntimeError("插件正在卸载")
+        return run.register(cleanup)
 
     def _child(self, name: str) -> Context:
         if self.closed:

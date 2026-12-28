@@ -44,6 +44,14 @@ def current_request() -> RequestControl | None:
     return _active.get()
 
 
+def proxy_fingerprint() -> int:
+    """与 httpx 一样读取进程环境和系统代理。仅比较变化，不保存或记录代理凭据。"""
+    from urllib.request import getproxies
+
+    proxies = getproxies()
+    return hash(tuple(proxies.get(key) for key in ("http", "https", "all", "no")))
+
+
 def network_cause(error: BaseException) -> BaseException:
     """OpenAI SDK 把写入、连接、读取超时都包装为同一种异常，保留具体阶段。"""
     import httpx
@@ -61,6 +69,7 @@ class RequestControl:
             self.deadline = min(self.deadline, parent.deadline)
         self.limit = min(MAX_SENDS, attempts)
         self.sent = 0
+        self.reconnecting = False
         # 本请求已经明确被拒的可选字段。重建请求体时保留降级结果。
         self.unsupported: set[str] = set()
         self.response_started = False
@@ -109,6 +118,16 @@ class RequestControl:
         if isinstance(cause, httpx.ReadTimeout) and (cause is not error or self.response_started):
             return False
         return not (self.response_started and isinstance(cause, (httpx.ReadError, httpx.RemoteProtocolError)))
+
+    def remaining_retries(self, error: Exception, attempts_left: int) -> int:
+        """通过 can_retry 后，按剩余循环次数和实际发送预算计算界面上的重试上限。"""
+        import httpx
+
+        # 参数降级和鉴权重发也会占用次数。写入超时只允许补发一次。
+        remaining = min(attempts_left, self.limit - self.sent)
+        if isinstance(network_cause(error), (UploadTimeout, httpx.WriteTimeout)):
+            return min(remaining, 1)
+        return remaining
 
     @contextmanager
     def blocking_io(self, sock: socket.socket | None, timeout: float | None) -> Iterator[float]:

@@ -490,7 +490,13 @@ class Attempt:
         # 派发成功只能说明代理接受了任务，不能当作后台任务已完成。
         if reason := quality.negative(event):
             run.unresolved = True
-            quality.request_correction(events, run.trace, self.step, reason)
+            # 工具结果已给出辅助检索错误或命令退出码。额外的当轮提示会在追问时
+            # 改写 Anthropic 合并后的 tool_result 消息，还会覆盖同批待处理的验收提醒。
+            data = getattr(result, "data", None)
+            code = data.get("exit_code") if isinstance(data, dict) else None
+            reported_error = criterion == "page" or (criterion == "exit" and type(code) is int and code != 0)
+            if not (self.auxiliary and not declared and reason == "error" and reported_error):
+                quality.request_correction(events, run.trace, self.step, reason)
             # 允许模型修正参数后复核一次。只恢复观察资格，宿主不重放调用。
             if (
                 self.serial

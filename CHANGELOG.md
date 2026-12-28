@@ -38,9 +38,9 @@
 - token 用量追踪与 UI 插件创作体验增强 (`6a37e825`)。
 - 扩充测试覆盖与基准测试 (`17d45155` · `407e1206` · `7163877d` · `6452fc49` · `fece8421` · `83dbfc58` · `07d7b438` · `b928b389` · `a3f8ac97` · `e7b2151d` · `9420e6c0` · `c905c35f` · `775624ec`): 新增 capability learning、deferred task queue、handoff、file search、插件 reload、图片与 widget 交互、滚动与主题等回归测试及性能基准；统一插件 UI 风格 (`17d1f93f`)。
 
-## [v0.8.0] - 2026-12-25 (重新发布 #3)
+## [v0.8.0] - 2026-12-25 (重新发布 #5)
 
-自 v0.8.0b3 以来的变更（累计） | 提交数：343 · 文件变更：5389 · +414823/-120123 | 贡献者：dingma, drifox-bot, mading, martin98-afk
+自 v0.8.0b3 以来的变更（累计） | 提交数：359 · 文件变更：5900 · +436158/-123105 | 贡献者：dingma, drifox-bot, mading, martin98-afk
 
 ### ✨ 新功能 (New Features)
 - **fox-runtime 运行时** (`fox-runtime/`): 新增独立运行时包——会话引擎与事件处理、审批（approval）、能力租约（capabilities）、证据（evidence）、hooks、host、plugins、上下文审计与 transcript，以及 Drifox 工具适配器（`adapters/drifox_tools.py`）。
@@ -167,6 +167,30 @@
 - **CI Release 工作流适配新目录结构**: 修复 `.github/workflows/release.yml` 对已删除 `app/` 目录的残留引用，`ruff check` 指定迁移后的核心包目录、导入校验改为 `drifox_zero`，`build_variant` 注入路径改为 `plugins/foundation/utils/config.py`，避免 check 阶段必败跳过三端构建。
 - **插件市场清单自动同步** (`marketplace.json` · `7183102c3` · `34886adf5` · `024140e20` · `4d931fe67` · `a47b357b3` · `cf538c7d` · `73bd7f69`): 由 GitHub Actions 按各插件 `plugin.json` 自动重生成。
 - **大规模测试扩充与导入路径迁移**: 覆盖 `drifox-zero` 内核、`fox-runtime`、团队协作、live widget 迁移、插件热重载、契约检查及桌面/Web 组件的离线与 UI 回归测试（`6c64a62b1` · `2400346c6` · `22c5b24bd` · `2352b163c` · `89014749a` · `07d7b4386`）。
+
+### ✨ 新功能 (New Features) · 重新发布 #4 追加
+- **追问预测重试、取消与历史缓存** (`plugins/system-follow-up/ui/` · `3b5e171e6` · `68628982e` · `9cd314737` · `c89a02276`): 追问预测对瞬时错误增加重试与缓存机制，完善预测取消与预取处理，新增 `history_cache.py` 并补齐追问 UI/插件回归测试。
+- **能力与会话管理交互增强** (`plugins/capability-manager/` · `plugins/history-manager/ui/view.js` · `plugins/conversation_engine/core/workers/chat_worker.py` · `4ac4941e8`): 能力管理页、历史管理器分节折叠、插件页与消息卡片导出/显示改进，会话重试与流中断处理补齐测试。
+- **工具与设置卡片增强** (`plugins/qt_frontend/widgets/cards/settings/` · `plugins/extension_host/loaders/` · `plugins/system-transports/transports/anthropic_messages.py` · `a0443038a` · `c75617621`): LLM/MCP 设置卡片、工具预检与流分割、Anthropic 传输层调整；新增 zero-module 规模/需求基准数据，更新插件热加载文档与 `system-browser` shell。
+- **上下文、能力学习与证据投递** (`plugins/tool_runtime/runtime/` · `plugins/conversation_engine/core/workers/` · `8d8c3eaac`): 延迟工具空闲缓存、能力索引与嵌入、能力学习与投递证据机制增强，上下文管线与 `prompt_prefix` / `runtime_strategy` 同步调整。
+
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #4 追加
+- **重试与流中断边界** (`plugins/conversation_engine/services/clients.py` · `tests/core/test_retry_stream_interrupted.py` · `3b5e171e6` · `4ac4941e8`): 瞬时错误重试与流中断场景行为修正并补回归测试。
+- **界面交互细节** (`plugins/qt_frontend/widgets/` · `plugins/agent_trace/ui/` · `plugins/system-cleaner/ui/cards.py` · `68628982e` · `c89a02276`): 修复底部输入区、卡片容器、标签页窗口、左右卡片开关、MCP 确认条与信息栏等处交互问题。
+
+### ♻️ 代码重构 (Refactoring) · 重新发布 #4 追加
+- **终端工具输出压缩** (`plugins/system-core/tools/terminal_tools.py` · `8d8c3eaac`): 重构终端工具输出压缩逻辑并与上下文策略对齐。
+- **PyInstaller 打包路径分析** (`build.py` · `Drifox-release.spec` · `256aa7e4c`): 增强打包路径分析，修正构建脚本与 release spec 中的路径处理。
+- **组件与测试结构整理** (`plugins/qt_frontend/` · `plugins/agent_trace/` · `c89a02276` · `a270a4062` · `04a4b67a9`): 重构多个随包插件 UI 与前端组件，大量测试结构与基准 harness 整理扩充。
+
+### 🔧 其他 (Chores & Build) · 重新发布 #4 追加
+- **插件市场清单自动同步** (`marketplace.json` · `ecff16959` · `48fbde498` · `ff357d545`): 由 GitHub Actions 按 `plugin.json` 自动重生成。
+- **基准数据与文档** (`benchmarks/harness/` · `docs/plugins/` · `c75617621` · `a270a4062`): 新增 fox 场景、frontier 与 zero-module 基准数据及 harness 脚本，更新插件与工作区文档。
+- **版本号**：`pyproject.toml`、`plugins/foundation/utils/config.py`、`dist/installer.iss` 保持 `v0.8.0`，重新发布无需改动；README 无版本号徽章。
+
+### ✨ 新功能 (New Features) · 重新发布 #5 追加
+- **网络错误代理处理与重试** (`plugins/foundation/utils/model_http.py` · `plugins/conversation_engine/services/clients.py` · `plugins/conversation_engine/core/workers/chat_worker.py` · `subagent_worker.py` · `8a4c4f43c`): 对话引擎与子代理网络错误新增代理处理与重试逻辑，同步更新请求控制契约与运行时引擎文档，补齐模型请求控制与流中断重试测试。
+- **错误卡片与重试状态提示** (`plugins/qt_frontend/widgets/error_card.py` · `plugins/qt_frontend/widgets/message_card.py` · `21e43f2f4`): 错误提示新增配色，错误卡片功能改进并加入重试状态组件，补齐错误卡片与消息卡片懒加载控件测试。
 
 ## [v0.8.0b3] - 2026-12-21
 

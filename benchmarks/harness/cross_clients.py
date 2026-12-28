@@ -57,7 +57,7 @@ def _fox_child():
         oneshot=request["prompt"],
         output_schema=None,
         output=io.StringIO(),
-        resume=None,
+        resume=request.get("resume"),
         fork=None,
         json=False,
         jsonl=True,
@@ -78,6 +78,12 @@ def _fox_child():
                 end=end,
                 done=rc == 0 and runs[0][1] == "completed",
                 steps=runs[0][2],
+                **({"session": runs[0][0]} if "resume" in request else {}),
+                **(
+                    {"answer": next((x.get("content") for x in events if x["type"] == "turn.completed"), None)}
+                    if request.get("capture_reply")
+                    else {}
+                ),
                 status=runs[0][1],
                 tools=[(e["name"], e["success"]) for e in events if e["type"] == "tool.finished"],
             )
@@ -136,12 +142,13 @@ def restricted(root, command):
       (subpath "/dev/fd") (subpath "/private/var/folders") (subpath "/dev/tty"))
     (deny file-read* (subpath {json.dumps(str(ROOT / ".drifox"))}) (subpath {json.dumps(str(Path.home() / ".codex"))})
       (subpath {json.dumps(str(ROOT / "tests"))}) (subpath {json.dumps(str(ROOT / ".git"))})
-      (regex #"/benchmarks/harness/(challenge|mode_box|__pycache__/challenge)"))
+      (regex #"/benchmarks/harness/(challenge|mode_box|__pycache__/challenge)")
+      (regex #"/benchmarks/harness/(__pycache__/)?(general_scenarios|general_hard|fox_scenarios|fox-scenarios|GENERAL_SCENARIOS|frontier|FRONTIER)"))
     """
     return ["/usr/bin/sandbox-exec", "-p", profile, *command]
 
 
-def fox(root, work, url, gate, prompt, timeout):
+def fox(root, work, url, gate, prompt, timeout, *, chain=None, capture_reply=False):
     env = home_env(root)
     source = Path(os.environ.get("CROSS_FOX_ROOT", ROOT))
     env.update(
@@ -151,7 +158,12 @@ def fox(root, work, url, gate, prompt, timeout):
         PYTHONPATH=os.pathsep.join(str(source / sub) for sub in ("fox-runtime/src", "drifox-zero")),
     )
     cmd = restricted(root, [sys.executable, "-m", "benchmarks.harness.cross_clients"])
-    payload = json.dumps(dict(work=str(work), url=url, gate=gate, prompt=prompt))
+    request: dict = dict(work=str(work), url=url, gate=gate, prompt=prompt)
+    if capture_reply:
+        request["capture_reply"] = True
+    if chain is not None:
+        request["resume"] = chain.get("session")
+    payload = json.dumps(request)
     with process(
         cmd, env, source, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
     ) as proc:
@@ -159,7 +171,12 @@ def fox(root, work, url, gate, prompt, timeout):
         if proc.returncode:
             print("Fox exit", proc.returncode, flush=True)
             return dict(done=False, status="child_error", end=time.monotonic(), tools=[])
-        return json.loads(out.strip().splitlines()[-1])
+        result = json.loads(out.strip().splitlines()[-1])
+        if chain is not None:
+            session = result.pop("session")
+            if not session or chain.setdefault("session", session) != session:
+                raise RuntimeError("未恢复原会话")
+        return result
 
 
 def codex(root, work, url, gate, prompt, timeout):

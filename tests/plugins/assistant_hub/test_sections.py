@@ -267,7 +267,7 @@ def test_subagent_editor_round_trips_external_profile(tmp_path, monkeypatch):
     from plugins.conversation_engine.registries.subagent_executor_registry import SubAgentExecutorRegistry
 
     page = _load("subagent_page", "subagent_page.py")
-    monkeypatch.setattr(page, "_persona_choices", lambda: ["none"])
+    monkeypatch.setattr(page, "_persona_choices", lambda: {"none": "纯净助手"})
     registry = SubAgentExecutorRegistry()
     registry.register("acp", lambda **kw: None, "demo")
     monkeypatch.setattr(SubAgentExecutorRegistry, "get_instance", lambda: registry)
@@ -285,6 +285,10 @@ def test_subagent_editor_round_trips_external_profile(tmp_path, monkeypatch):
     dialog._save()
     assert store.get(original.id) == original
     dialog.ed_options.setText('{"provider":"demo"}')
+    dialog.cb_executor.setCurrentIndex(dialog.cb_executor.findData("builtin"))
+    dialog.cb_executor.setCurrentIndex(dialog.cb_executor.findData("acp"))
+    assert dialog.ed_options.text() == '{"provider":"demo"}'
+    assert dialog.cb_persona.currentData() == "legacy"
     dialog.ed_steps.setText("8")
     dialog._save()
     edited = store.get(original.id)

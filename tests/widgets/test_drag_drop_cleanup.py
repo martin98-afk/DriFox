@@ -66,13 +66,16 @@ def test_project_selector_card_close_event_disables_all_drops(qapp):
     assert content._scroll_area.acceptDrops() is False
 
 
-def test_model_list_editor_close_event_disables_internal_move(qapp):
+def test_model_list_editor_does_not_register_drop_target(qapp):
     from PyQt5.QtWidgets import QListWidget
 
     from plugins.qt_frontend.widgets.model_list_edit_dialog import ModelListEditorWidget
 
     editor = ModelListEditorWidget(["m1", "m2"])
-    assert editor.listWidget.dragDropMode() == QListWidget.InternalMove, "前置：允许内部拖拽排序"
+    # 现行列表用多选批量编辑，整个生命周期都不应注册拖放目标。
+    assert editor.listWidget.selectionMode() == QListWidget.ExtendedSelection
+    assert editor.listWidget.dragDropMode() == QListWidget.NoDragDrop
+    assert not editor.listWidget.viewport().acceptDrops()
     editor.closeEvent(_close_event())
     assert editor.listWidget.dragDropMode() == QListWidget.NoDragDrop
 
