@@ -730,7 +730,7 @@ def _drive_sidebar(root, tm, chat, report):
 
     def capture(name):
         assert tm._tab_panel is panel and row is panel._new_chat_row
-        assert title is panel._new_chat_label and button is panel._new_more_btn
+        assert title is panel._new_chat_label and button is panel._history_search_btn
         assert title.isVisible() and button.isVisible() and button.isEnabled()
         assert tooltip is not None and tooltip is get_hover_filter(row)
         assert slot is type(panel)._open_history_search

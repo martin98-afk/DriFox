@@ -243,7 +243,9 @@ def test_regular_plugin_drag_to_composer_and_back(ui_app, qtbot, ui_capture):
         qtbot.wait(350)
         _send_drag(grip, QEvent.MouseButtonPress, grip.mapToGlobal(grip.rect().center()))
         _send_drag(grip, QEvent.MouseMove, tm.mapToGlobal(tm.rect().center()))
-        assert not grip._thumbnail.geometry().contains(grip._preview._areas["completion"].center())
+        assert not grip._thumbnail.geometry().contains(
+            grip._preview.mapToGlobal(grip._preview._areas["completion"].center())
+        )
         ui_capture(tm, "plugin-drag-overview")
         target = tm.mapToGlobal(grip._preview._areas["completion"].center())
         _send_drag(grip, QEvent.MouseMove, target)
@@ -412,13 +414,16 @@ def test_window_can_return_from_composer_without_closing(ui_app, qtbot, ui_captu
             if target == "window":
                 _send_drag(grip, QEvent.MouseMove, tm.mapToGlobal(grip._preview._areas["left"].center()))
                 assert grip._preview.target == "left"
-                assert grip._preview._areas["left"].contains(grip._thumbnail.geometry().center())
+                assert grip._preview._areas["left"].contains(
+                    grip._preview.mapFromGlobal(grip._thumbnail.geometry().center())
+                )
                 ui_capture(tm, "plugin-drag-sidebar")
             point = tm.mapToGlobal(grip._preview._areas[target].center())
             _send_drag(grip, QEvent.MouseMove, point)
             assert grip._preview.target == target
             if target == "window":
-                assert grip._preview._areas["window"].bottom() < grip._thumbnail.y() < 80
+                local = grip._preview.mapFromGlobal(grip._thumbnail.pos())
+                assert grip._preview._areas["window"].bottom() < local.y() < 80
                 ui_capture(tm, "plugin-drag-window")
             _send_drag(grip, QEvent.MouseButtonRelease, point)
             if target == "completion":

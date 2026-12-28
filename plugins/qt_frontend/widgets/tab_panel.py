@@ -78,7 +78,7 @@ from ..utils.appearance import get_font_family_css, get_icon, get_unified_font
 from .cards.settings.personal_account_row import PersonalAccountRow
 from .elided_label import _ElidedLabel
 from .grid_menu import GridEntry, GridMenu
-from .rounded_menu import ActionMenu, RoundedMenu
+from .rounded_menu import ActionMenu
 from .simple_hover_tooltip import install_hover_tooltip
 from .workspace_tree import (
     _SCROLLBAR_RESERVE,
