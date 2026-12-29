@@ -271,6 +271,24 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
 
             monkeypatch.setattr(HistoryCardCover, "dismiss", compare)
 
+        def apply_viewport_mask(image, rect):
+            # 全高消息列伸到标题栏和输入框后方，渐隐按整个视口的坐标插值。
+            # 用完整尺寸合成后再裁剪，避免在小图上重算渐变导致边缘舍入差异。
+            effect = viewport.graphicsEffect()
+            if effect is None or not effect.isEnabled():
+                return image
+            ratio = viewport.devicePixelRatioF()
+            surface = QImage(viewport.size() * ratio, QImage.Format_ARGB32_Premultiplied)
+            surface.setDevicePixelRatio(ratio)
+            surface.fill(0)
+            image.setDevicePixelRatio(ratio)
+            painter = QPainter(surface)
+            painter.drawImage(rect.topLeft(), image)
+            painter.setCompositionMode(QPainter.CompositionMode_DestinationIn)
+            painter.fillRect(viewport.rect(), effect.opacityMask())
+            painter.end()
+            return surface.copy(QRect(rect.topLeft() * ratio, rect.size() * ratio))
+
         def blank(widget):
             nonlocal samples, empty, waiting_pixels
             rect = QRect(widget.mapTo(viewport, QPoint()), widget.size()).intersected(viewport.rect())
@@ -279,7 +297,11 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
             # 采集实际视口内的中部，排除卡片边框。合成语料均为纯正文。
             rect.adjust(32, 4, -32, -4)
             rect.setWidth(rect.width() // 4 * 4)
-            pixmap = viewport.grab(rect)
+            # 先看消息列本身是否画出文字。遮罩处理后低对比度的边缘还要与真实视口逐像素核对。
+            pixmap = body.grab(rect.translated(-body.pos()))
+            if probe == "all" and viewport.graphicsEffect() is not None and viewport.graphicsEffect().isEnabled():
+                actual = viewport.grab(rect).toImage().convertToFormat(QImage.Format_ARGB32_Premultiplied)
+                assert actual == apply_viewport_mask(pixmap.toImage(), rect)
             # 离屏平台的聊天区域可能透明。先合成背景，否则深色文字和透明黑无法区分。
             surface = QImage(pixmap.size(), QImage.Format_RGB32)
             surface.setDevicePixelRatio(pixmap.devicePixelRatioF())
@@ -398,7 +420,8 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
                         original = item.body.decode(item.rect.size() * item.ratio, ratio=item.ratio)
                         part = QRect((clip.topLeft() - top) * item.ratio, clip.size() * item.ratio)
                         expected = original.copy(part).convertToFormat(actual.format())
-                        session_checks[index] = actual == expected
+                        raw = body.grab(clip.translated(-body.pos())).toImage().convertToFormat(actual.format())
+                        session_checks[index] = raw == expected and actual == apply_viewport_mask(expected, clip)
                         if not session_checks[index] and len(session_checks) < 3:
                             print("会话像素不同", index, actual.size(), expected.size(), hex(actual.pixel(0, 0)),
                                   hex(expected.pixel(0, 0)), flush=True)

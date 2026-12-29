@@ -11624,6 +11624,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         scope = LLMSettingsCard._last_change_type
         LLMSettingsCard._last_change_type = None
+        # 合并期间新打开的面板会直接读取中间配色。即使随后切回原主题，
+        # 这批窗口控件也需要按最终配色刷新一次。重复选择同一主题仍可跳过。
+        previous_color = self.__dict__.get("_last_color_key")
+        if scope in (None, "theme") and previous_color and previous_color[0] != theme_manager.get_current_theme_id():
+            self._last_color_key = None
 
         # 合并 scope：同一批次（30ms debounce 窗口）出现多种变更类型时合并为
         # 全量（哨兵 _BATCH_SCOPE_FULL）。不得折叠为 "theme"——

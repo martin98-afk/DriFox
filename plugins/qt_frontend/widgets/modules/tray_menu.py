@@ -1,4 +1,4 @@
-"""托盘菜单。QAction 由 Qt 直接桥接至系统菜单，提示文本使用快捷键列。"""
+"""托盘菜单。QAction 由 Qt 直接桥接至系统菜单。"""
 
 import sys
 from typing import Callable
@@ -86,11 +86,11 @@ class TrayContextMenu(QMenu):
         hint: str,
         callback: Callable[[], None],
     ) -> Action:
-        """添加右侧带提示文本的菜单项（如「检查更新        v0.6.1」）"""
-        action = Action(icon, text, self)
+        """添加带提示文本的菜单项（如「检查更新（v0.6.1）」）"""
+        # macOS 原生托盘菜单会把制表符后的文本解析为快捷键。
+        action = Action(icon, f"{text}（{hint}）" if hint else text, self)
         action.setProperty(SOURCE_ICON_PROPERTY, icon)
         action.setProperty(HINT_PROPERTY, hint)
-        action.setText(f"{text}\t{hint}")
         action.triggered.connect(callback)
         self.addAction(action)
         return action
