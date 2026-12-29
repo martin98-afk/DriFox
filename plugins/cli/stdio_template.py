@@ -1,4 +1,4 @@
-"""JavaScript 和 TypeScript 共用同一套 stdio 独立服务。业务文件只导出函数，通信与错误处理由入口统一完成。"""
+"""跨语言独立服务。业务只需实现操作函数，通信与错误处理由入口统一完成。"""
 
 _JS_RESERVED = frozenset(
     (
@@ -124,3 +124,62 @@ def node_template(
     source = (_SUMMARIZE if data else _PING).replace("{signature}", action + signature, 1)
     files = {"services/main.mjs": _MAIN.replace("actions.mjs", module), f"services/{module}": source}
     return manifest, files, cid
+
+
+_SWIFT = """import Foundation
+
+// args 为位置参数，返回 JSON 兼容值，nil 表示拒绝本次调用。
+func handle(_ args: [Any]) -> Any? {
+    guard args.isEmpty else { return nil }
+    return "pong"
+}
+
+func send(_ id: Int, _ ok: Bool, _ result: Any) {
+    guard var data = try? JSONSerialization.data(withJSONObject: [id, ok, result]),
+          data.count <= 4 * 1024 * 1024 else { exit(1) }
+    data.append(10)
+    FileHandle.standardOutput.write(data)
+}
+
+send(0, true, ["__ACTION__"])
+while let line = readLine() {
+    guard line.utf8.count <= 4 * 1024 * 1024,
+          let parts = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [Any],
+          parts.count == 4, let id = parts[0] as? Int, let op = parts[1] as? String,
+          let args = parts[2] as? [Any], let kwargs = parts[3] as? [String: Any] else { exit(1) }
+    if !kwargs.isEmpty {
+        send(id, false, "InvalidArguments")
+    } else if op == "@health" && args.isEmpty {
+        send(id, true, true)
+    } else if op == "__ACTION__", let result = handle(args) {
+        send(id, true, result)
+    } else {
+        send(id, false, "InvalidArguments")
+    }
+}
+"""
+
+
+def swift_template(name, action):
+    from drifox_zero.capabilities.catalog import service_owner
+
+    cid = f"service.{name}:{action}"
+    if service_owner(cid) != name:
+        raise ValueError("无效的 Swift 服务操作名")
+    manifest = {
+        "name": name,
+        "version": "0.1.0",
+        "type": "user",
+        "api_version": 2,
+        "components": {"services": True},
+        "capabilities": [cid],
+        "service_contracts": {cid: {"summary": "检查服务是否可用", "version": 1, "signature": "()"}},
+        "service_process": {
+            "actions": [action],
+            "stdio": {"runtime": "swift", "entry": "main.swift"},
+            "timeout_ms": 15000,
+            "idle_timeout_ms": 30000,
+            "restart_limit": 2,
+        },
+    }
+    return manifest, {"services/main.swift": _SWIFT.replace("__ACTION__", action)}, cid

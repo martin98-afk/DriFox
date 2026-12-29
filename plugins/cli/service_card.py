@@ -1,4 +1,4 @@
-"""生成独立服务的原生 Qt 消费端。只通过公开 SDK 和卡片上下文取能力。"""
+"""生成同步或异步服务的原生 Qt 消费端。只通过公开 SDK 和卡片上下文取能力。"""
 
 
 def service_card_template(name, cid, *, data=False):
@@ -9,7 +9,7 @@ def service_card_template(name, cid, *, data=False):
     if not PLUGIN_NAME_RE.fullmatch(name) or ".." in name:
         raise ValueError("卡片目录名无效")
     if not owner or ".." in owner or owner == name:
-        raise ValueError("卡片需要其他插件的无参异步服务 --service service.<插件名>:<操作>")
+        raise ValueError("卡片需要其他插件的无参服务 --service service.<插件名>:<操作>")
     manifest = {
         "name": name,
         "type": "user",
@@ -25,6 +25,7 @@ def service_card_template(name, cid, *, data=False):
 
 
 _CARD = r"""import asyncio
+import inspect
 import json
 
 from PyQt5.QtCore import Qt, pyqtSignal
@@ -40,7 +41,7 @@ DATA = {data}
 def fetch(action, raw):
     # 接口调用与格式化均在后台执行。只把有限长度的纯文本交给 Qt。
     if raw is None:
-        value = asyncio.run(action())
+        value = action()
     else:
         import math
 
@@ -52,7 +53,9 @@ def fetch(action, raw):
                 return None
         except (ValueError, OverflowError, RecursionError):
             return None
-        value = asyncio.run(action(values))
+        value = action(values)
+    if inspect.isawaitable(value):
+        value = asyncio.run(value)
     parts, remaining = [], 8192
     for part in json.JSONEncoder(ensure_ascii=False, indent=2).iterencode(value):
         parts.append(part[:remaining])

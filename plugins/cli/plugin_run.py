@@ -10,10 +10,92 @@ from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 
 
+def add_dependencies(parser, *, execute=True):
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--with-plugin",
+        type=Path,
+        action="append",
+        default=[],
+        metavar="DIR",
+        help="按依赖顺序加入同级可信服务，可重复指定",
+    )
+    group.add_argument(
+        "--with-deps",
+        action="store_true",
+        help="递归加入清单中必需的同级服务，仅对可信项目使用",
+    )
+    if execute:
+        parser.add_argument(
+            "--runtime-for",
+            action="append",
+            default=[],
+            metavar="NAME=PATH",
+            help="为指定前置插件授权本次调用的运行时绝对路径，可重复指定",
+        )
+
+
+def dependency_paths(path, args):
+    from drifox_zero.project import service_dependencies
+
+    if getattr(args, "with_deps", False):
+        return service_dependencies(path)
+    return [item.expanduser().resolve() for item in getattr(args, "with_plugin", ())]
+
+
+def service_runtimes(path, dependencies, args):
+    """先验证所有授权再运行任何入口。显式授权只交给这一次试载的管理器。"""
+    from drifox_zero.loaders._stdio_service import StdioSpec
+    from drifox_zero.manager import _uses_stdio
+    from drifox_zero.plugin_deps import normalize_declared
+    from drifox_zero.project import ServiceDependencyError
+
+    from .plugin_contracts import read_manifest
+
+    names = {p.name for p in dependencies}
+    overrides = {}
+    for pair in getattr(args, "runtime_for", ()):
+        name, _, executable = pair.partition("=")
+        if name not in names or name in overrides or not executable:
+            raise ServiceDependencyError("--runtime-for 需要已选择且不重复的前置插件名和绝对路径 NAME=PATH")
+        overrides[name] = executable
+    if getattr(args, "runtime", None) is not None:
+        overrides[path.name] = args.runtime
+    grants = {}
+    missing = []
+    for directory in [path, *dependencies]:
+        manifest = read_manifest(directory)
+        name = directory.name
+        required = normalize_declared(manifest, name)
+        for dep in required.values():
+            if not dep.optional and dep.name not in names:
+                raise ServiceDependencyError(
+                    f"{name} 需要 {dep.name}，请用 --with-plugin DIR 或在可信项目用 --with-deps"
+                )
+        if not _uses_stdio(manifest):
+            if name in overrides:
+                raise ServiceDependencyError(f"{name} 没有声明 service_process.stdio，不能指定 --runtime")
+            continue
+        spec = StdioSpec.parse(manifest["service_process"]["stdio"])
+        if name in overrides:
+            spec = StdioSpec.parse(
+                manifest["service_process"]["stdio"], runtimes={(directory, spec.runtime): overrides[name]}
+            )
+        try:
+            grants[name, spec.runtime] = spec.executable(directory)
+        except ValueError, OSError, RuntimeError:
+            flag = "--runtime " if directory == path else f"--runtime-for {name}="
+            missing.append(f"{name} 需要 {flag}<{spec.runtime} 绝对路径>")
+    if missing:
+        raise ServiceDependencyError("，".join(missing))
+    return grants if overrides else None
+
+
 def add_run_command(actions):
     parser = actions.add_parser("run", help="执行可信插件发布的服务，支持逐行处理 JSON 参数数组")
     parser.add_argument("path", type=Path, help="插件目录")
     parser.add_argument("operation", help="本插件导出的操作名，例如 ping")
+    add_dependencies(parser)
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--args", default="[]", help="位置参数的 JSON 数组，例如 '[[1,2,3]]'")
     inputs.add_argument("--jsonl", action="store_true", help="从标准输入逐行读取位置参数数组，逐行输出 JSON")
@@ -108,6 +190,7 @@ def run(args) -> int:
     import asyncio
 
     from drifox_zero.loaders._service_worker import _LIMIT
+    from drifox_zero.project import ServiceDependencyError
     from drifox_zero.testing import PluginTestRuntime
 
     from .plugin_contracts import capability_index, check_plugin
@@ -115,42 +198,47 @@ def run(args) -> int:
     output = sys.stdout
     machine = args.json or args.jsonl
     position = {}
+    runtime = None
     stage = "check"
     try:
         with redirect_stdout(sys.stderr):
             path = args.path.expanduser().resolve(strict=True)
-            if not check_plugin(path, capability_index())["ok"]:
-                raise ValueError("插件静态检查未通过")
+            dependencies = dependency_paths(path, args)
+            index = capability_index()
+            for directory in [path, *dependencies]:
+                if not check_plugin(directory, index)["ok"]:
+                    raise ServiceDependencyError(f"{directory.name} 未通过静态检查，请运行 plugin check DIR --strict")
             cid = f"service.{path.name}:{args.operation}"
             stage = "runtime"
-            with runtime_override(path, args.runtime):
-                stage = "load"
-                with PluginTestRuntime(path) as runtime, asyncio.Runner() as runner:
-                    if cid not in runtime.services:
-                        raise LookupError("目标插件没有发布该服务")
-                    runtime.probe_process()
-                    line = 0
-                    while True:
-                        stage = "input"
-                        if args.jsonl:
-                            line += 1
-                            position = {"line": line}
-                            # 保留 CRLF 的两字节空间，超长行在反序列化前拒绝。
-                            raw = sys.stdin.buffer.readline(_LIMIT + 2)
-                            if not raw:
-                                break
-                            raw = raw.removesuffix(b"\n").removesuffix(b"\r")
-                        else:
-                            raw = args.args.encode("utf-8")
-                        values = _arguments(raw)
-                        stage = "invoke"
-                        result = runner.run(_call(runtime[cid], values))
-                        stage = "output"
-                        _emit(output, {"ok": True, **position, "result": result}, machine)
-                        if not args.jsonl:
+            grants = service_runtimes(path, dependencies, args)
+            stage = "load"
+            runtime = PluginTestRuntime(path, dependencies=dependencies, runtimes=grants)
+            with runtime, asyncio.Runner() as runner:
+                if cid not in runtime.services:
+                    raise LookupError("目标插件没有发布该服务")
+                runtime.probe_process()
+                line = 0
+                while True:
+                    stage = "input"
+                    if args.jsonl:
+                        line += 1
+                        position = {"line": line}
+                        # 保留 CRLF 的两字节空间，超长行在反序列化前拒绝。
+                        raw = sys.stdin.buffer.readline(_LIMIT + 2)
+                        if not raw:
                             break
-                    stage = "dispose"
-                    position = {}
+                        raw = raw.removesuffix(b"\n").removesuffix(b"\r")
+                    else:
+                        raw = args.args.encode("utf-8")
+                    values = _arguments(raw)
+                    stage = "invoke"
+                    result = runner.run(_call(runtime[cid], values))
+                    stage = "output"
+                    _emit(output, {"ok": True, **position, "result": result}, machine)
+                    if not args.jsonl:
+                        break
+                stage = "dispose"
+                position = {}
     except (Exception, SystemExit, asyncio.CancelledError) as exc:
         # 插件异常、JSON 解析异常均可能携带业务数据，只返回阶段和类型。
         hint = {
@@ -160,6 +248,11 @@ def run(args) -> int:
             "input": "每次输入一个 JSON 位置参数数组，单行最多 4 MiB",
         }.get(stage)
         report = {"ok": False, **position, "stage": stage, "error": type(exc).__name__}
+        if stage in ("check", "runtime") and isinstance(exc, ServiceDependencyError):
+            hint = str(exc)
+        if stage == "load" and runtime and runtime.failed_dependency:
+            report["dependency"] = runtime.failed_dependency
+            hint = f"请单独运行 plugin test 检查前置插件 {runtime.failed_dependency} 的入口和健康检查"
         if hint:
             report["hint"] = hint
         _emit(output, report, machine)

@@ -319,6 +319,15 @@ def test_provider_edit_card_embedded_into_same_web_page(qapp, monkeypatch):
     card.dispose()
 
 
+def test_fetch_prunes_legacy_models_across_both_lists(qapp, monkeypatch):
+    card, _fake = _provider_card(monkeypatch)
+    card._models = ["gpt-4", "gpt-5", "team/gpt-4"]
+    card._on_fetch_success(["gpt-4", "gpt-6", "gpt-6.1"])
+    assert card._models == ["gpt-6.1", "gpt-6", "team/gpt-4"]
+    assert "gpt-4" not in card._fetched_models
+    card.dispose()
+
+
 def test_fetch_success_merges_to_model_list(qapp, monkeypatch):
     import plugins.qt_frontend.qt as desktop_ui
 

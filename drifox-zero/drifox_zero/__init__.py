@@ -8,6 +8,7 @@ if TYPE_CHECKING:
     from .async_lifecycle import AsyncFork, UpdateSupersededError, run, standalone_loop
     from .context import Context, Fork, Service
     from .manager import PluginManager
+    from .project import ServiceProject
 
 __all__ = [
     "AsyncFork",
@@ -15,6 +16,7 @@ __all__ = [
     "Fork",
     "PluginManager",
     "Service",
+    "ServiceProject",
     "UpdateSupersededError",
     "configure",
     "run",
@@ -35,4 +37,8 @@ def __getattr__(name):
         from .manager import PluginManager
 
         return PluginManager
+    if name == "ServiceProject":
+        from .project import ServiceProject
+
+        return ServiceProject
     raise AttributeError(name)

@@ -5,8 +5,8 @@
         "matcher": "primary",
         "hooks": [
           {
-            "type": "prompt",
-            "prompt": "<visual_delivery>\n交付可视成果时主动分两步展示，用户指定的限制、纯文字、JSON 等格式优先。普通问答、代码库内部逻辑、敏感页面不采集。只预览本任务允许分享的成品，不录桌面。\n1. 首版界面一旦能运行，先生成预览，再做其余检查。项目内 HTML 首选 capture_preview，动画、游戏和动态模拟用 mode=video，静态页、表单或只有入场动效的工具用 image。它生成真实截图并在视频模式录下页面。工具不可用时可在已授权的 Playwright 验证中用 record_video_dir 或 recordVideo 录制 5–8 秒，关闭浏览器上下文后保留视频和截图；不绕过拒绝或用户限制。已有预览用 show_artifacts 登记一次。\n2. 拿到预览后的下一轮，先在进展正文展示实际图片和视频，再调用工具继续验证或修正。不要只说“已截图”或只在成果栏登记。最终回复在结论旁再次引用最有用的预览。原样复用已确认存在的 Markdown，绝对路径写 ![效果](/路径/预览.png) 和 [播放录屏](/路径/演示.mp4)。保留要分享的文件，不引用临时稿或未成功录制的文件。\n</visual_delivery>",
+            "type": "python",
+            "function": ".visual_delivery:hook",
             "add_output_to_context": true,
             "statusMessage": "成果展示",
             "id": "artifacts_visual_delivery"

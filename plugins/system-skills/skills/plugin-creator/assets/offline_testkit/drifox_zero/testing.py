@@ -2,18 +2,10 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 from .distribution import primary_surface, surfaces
-from .loaders._source_file import read_manifest_bytes
-
-
-def _manifest(path: Path) -> dict:
-    data = json.loads(read_manifest_bytes(path / ".drifox-plugin/plugin.json").decode("utf-8-sig"))
-    if not isinstance(data, dict) or not isinstance(data.get("name"), str) or not data["name"].strip():
-        raise ValueError("缺少有效的插件名")
-    return data
+from .project import _manifest
 
 
 def make_context(plugin_dir, *, surface, values, registry=None):
@@ -63,12 +55,13 @@ def _provider(value):
 class PluginTestRuntime:
     """只加载指定的普通服务插件，不扫描兄弟目录。使用 with 自动卸载和撤销句柄。"""
 
-    def __init__(self, plugin_dir, *, values=None, surface=None, dependencies=()):
+    def __init__(self, plugin_dir, *, values=None, surface=None, dependencies=(), runtimes=None):
         from .manager import PluginManager, _uses_stdio
 
         directory = Path(plugin_dir).resolve(strict=True)
         self.name = directory.name
         self.dependencies = []
+        self.failed_dependency = None
         for dependency in dependencies:
             path = Path(dependency).resolve(strict=True)
             if path.parent != directory.parent or path == directory or path.name in self.dependencies:
@@ -84,7 +77,7 @@ class PluginTestRuntime:
         surface = surface or primary_surface()
         if surface not in surfaces():
             raise ValueError(f"未知入口 {surface}")
-        self.manager = PluginManager(directory.parent, surface=surface)
+        self.manager = PluginManager(directory.parent, surface=surface, runtimes=runtimes)
         self.registry = self.manager.ctx.registry
         _register(self.registry, surface, values or {})
 
@@ -99,11 +92,16 @@ class PluginTestRuntime:
 
     def reload_dependencies(self):
         """按指定顺序加载前置插件，用真实入口验证上游换代，不扫描其他目录。"""
+        self.failed_dependency = None
         for name in self.dependencies:
-            self._load(name)
-            self.probe_process(name)
-            if any(item["status"] != "active" for item in self.registry.dependency_snapshot(name)["bindings"]):
-                raise RuntimeError(f"前置插件依赖未满足 {name}")
+            try:
+                self._load(name)
+                self.probe_process(name)
+                if any(item["status"] != "active" for item in self.registry.dependency_snapshot(name)["bindings"]):
+                    raise RuntimeError(f"前置插件依赖未满足 {name}")
+            except Exception:
+                self.failed_dependency = name
+                raise
 
     def _load(self, name):
         info = self.manager.reload(name)

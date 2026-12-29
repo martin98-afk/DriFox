@@ -696,6 +696,7 @@ UI 和工具入口共享同一插件的额度，多个插件按轮次调度。�
 |---|---|---|
 | `ui.notify` | low | 弹 InfoBar 通知 |
 | `ui.card.show` | low | 切换浮动卡，可指定只展开自己的卡 |
+| `ui.provider.connect_local` | high | 仅同步调用插件自己注册的回环服务商的聊天模型，不返回凭据 |
 | `ui.settings.open` | low | 打开本插件独立设置页或插件详情页签 |
 | `ui.settings.close` | low | 关闭正在显示本插件的设置页 |
 | `ui.clipboard.write` | medium | 在 UI 线程写入剪贴板纯文本，无读取接口 |
@@ -710,6 +711,8 @@ UI 和工具入口共享同一插件的额度，多个插件按轮次调度。�
 
 
 **打开插件自己的设置**
+
+本机网关可声明 `ui.provider.connect_local`。在用户打开插件并完成本机模型发现后，在 UI 主线程调用 `connect_local(provider_name, models)`。服务商必须属于调用插件、使用 IPv4 回环端口且配置固定的 API 地址。只支持免密本地服务，不能传入账号密钥。只创建插件专属配置或更新其模型列表，已有手动设置返回 `manual`，非空新建、更新和无变化分别返回 `created`、`updated`、`unchanged`。不替换其他连接，不改变已有模型选择。反馈由插件在发起卡显示。
 
 在清单中声明 `ui.settings.open`。返回浮动卡时如需关闭设置，再声明 `ui.settings.close` 和 `ui.card.show`。下面是互相独立的调用示例。
 

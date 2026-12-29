@@ -139,6 +139,15 @@ def test_models_hook_success_populates_main_list(card_with_hook):
         assert card.modelListEditor.get_models().count(model) == 1
 
 
+def test_refresh_replaces_obsolete_entries_and_keeps_switches(card_with_hook):
+    card = card_with_hook(lambda config: [])
+    card.modelListEditor.set_models(["glm-4", "glm-5", "custom"])
+    card.modelListEditor.set_disabled_models(["custom"])
+    card._on_fetch_success(["glm-4", "glm-5.3", "glm-5.4"])
+    assert card.modelListEditor.get_models() == ["glm-5.3", "glm-5.4", "custom"]
+    assert card.modelListEditor.get_disabled_models() == ["custom"]
+
+
 def test_on_fetch_failed_shows_reason(monkeypatch):
     """失败提示应带插件给出的原因（不再是一句笼统文案）"""
     from plugins.qt_frontend.widgets.cards.settings import provider_edit_card as mod

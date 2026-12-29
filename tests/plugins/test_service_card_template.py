@@ -56,6 +56,19 @@ def page(qtbot, tmp_path):
         reg.clear()
 
 
+def test_sync_service_called_off_ui_thread(page, qtbot):
+    card, _, backend = page
+
+    def sync():
+        assert threading.current_thread() is not threading.main_thread()
+        return "pong"
+
+    backend.provide(CID, sync)
+    card.button.click()
+    qtbot.waitUntil(card.button.isEnabled)
+    assert json.loads(card.output.toPlainText()) == "pong"
+
+
 def test_card_refresh_failure_recovery_and_bounded_result(page, qtbot):
     card, _, backend = page
     assert card.minimumSizeHint().width() <= 300

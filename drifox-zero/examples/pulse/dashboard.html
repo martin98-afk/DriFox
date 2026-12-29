@@ -1,0 +1,309 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pulse · 请求回放台</title>
+<style>
+:root {--ink:#172e31;--sub:#627578;--muted:#779091;--rule:#dfe7e5;--green:#00796b;--coral:#c04c28;
+  --mono:"SFMono-Regular",Consolas,"Liberation Mono",monospace}
+* {box-sizing:border-box}
+body {margin:0;background:#f3f6f5;color:var(--ink);font:14px/1.5 "Helvetica Neue","PingFang SC","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+button,select {font:inherit;cursor:pointer;color:inherit;background:white;border:1px solid #ced9d7;border-radius:8px;
+  padding:8px 14px;transition:background .16s}
+button:hover,select:hover {background:#f1f8f6}
+:focus-visible {outline:3px solid #30ac99;outline-offset:2px}
+header {background:#113739;color:#fff}
+.wrap {width:min(1360px,93%);margin:auto}
+nav,.flex,.bar,.legend,.top,.split {display:flex;align-items:center;gap:14px}
+nav {height:66px}
+nav strong {letter-spacing:-.7px;font-size:23px;margin-left:-6px}
+nav .tag {border-left:1px solid #537374;color:#c5dcd7;padding-left:16px;font-size:13px}
+.right {margin-left:auto}
+#export {display:inline-flex;align-items:center;gap:8px;border-color:#587575;background:transparent;padding:7px 14px;color:#fff;font-size:13px}
+#export:hover {background:#285052}
+#origin {color:#b6dfd5;font-size:13px}
+.top {justify-content:space-between;margin:28px 0 20px;align-items:flex-end;flex-wrap:wrap}
+h1,h2,p {margin:0}
+h1 {font-size:29px;font-weight:650;letter-spacing:-1px}
+h2 {font-size:16px;font-weight:650}
+p,small {color:var(--sub)}
+small {font-size:12px}
+#period {margin-top:5px;font:13px/1.6 var(--mono);letter-spacing:-.25px}
+select {max-width:62vw;min-width:190px;background-color:white;font-weight:500}
+.panel {background:white;border:1px solid var(--rule);border-radius:14px;box-shadow:0 2px 3px #18383603;min-width:0}
+.summary {display:grid;grid-template-columns:repeat(4,1fr);padding:22px 0}
+.stat {padding:0 26px;border-left:1px solid var(--rule)}
+.stat:first-child {border:none}
+.stat b {display:block;font-size:34px;letter-spacing:-1.3px;font-weight:550;line-height:1.55}
+.unit {font:500 16px "Helvetica Neue",sans-serif;letter-spacing:0;color:var(--sub);margin-left:5px}
+.warn {color:var(--coral)}
+.split {display:grid;grid-template-columns:minmax(0,1fr) 328px;align-items:stretch;gap:16px;margin:16px 0}
+.panelHead {padding:20px 24px 0;display:flex;align-items:center;justify-content:space-between;gap:8px}
+.bar {gap:3px;padding:3px;background:#edf2f1;border-radius:9px}
+.bar button {background:none;border:none;color:var(--sub);font-size:13px;padding:5px 13px;border-radius:6px}
+.bar button[aria-pressed=true] {background:white;color:var(--green);box-shadow:0 1px 3px #12382c1e;font-weight:600}
+.legend {padding:12px 24px 0;font-size:12px;color:var(--sub);gap:20px;min-height:34px;flex-wrap:wrap}
+.legend i {display:inline-block;width:17px;border-top:3px solid var(--green);vertical-align:middle;margin-right:6px}
+.legend i.second {border-color:#87b6ae}
+.legend i.target {border-top:2px dashed #d67e4d}
+#graph {height:258px;position:relative;margin:8px 16px 12px 8px;cursor:crosshair;touch-action:pan-y}
+svg {display:block}
+#graph svg {overflow:visible}
+#tip {position:absolute;pointer-events:none;background:#113739ed;color:white;box-shadow:0 4px 12px #11292224;
+  padding:10px 14px;border-radius:8px;font-size:12px;line-height:1.8;width:153px;z-index:2}
+#tip b {float:right;font-family:var(--mono)}
+#tip time {color:#96e6cf;font-family:var(--mono)}
+#events {max-height:300px;overflow:auto;padding:0 14px 12px;margin:12px 0 0}
+.event {display:block;width:100%;text-align:left;border:none;border-top:1px solid #e8eeed;padding:13px 10px;border-radius:0}
+.event:first-child {border:none}
+.event.active,.event:hover {background:#f1f7f5;border-radius:8px}
+.event .flex {gap:8px;justify-content:space-between;margin-bottom:5px}
+.event strong {font-weight:550;font-size:14px}
+.event time {font:12px var(--mono);color:var(--sub)}
+.event small {display:block}
+.event .line {height:4px;background:#eef2f1;margin-top:10px;border-radius:2px}
+.line div {height:4px;background:#e57846;border-radius:2px}
+.count {padding:2px 9px;border-radius:6px;font:600 14px/1.6 var(--mono);color:#ab4b24;background:#fff0e7}
+#empty {border-top:1px solid var(--rule);margin:18px 10px;padding-top:22px;color:var(--sub)}
+#reset {color:var(--green);padding:3px 8px;font-size:13px}
+.scroll {overflow:auto;padding:0 24px 10px}
+table {border-collapse:collapse;width:100%;white-space:nowrap;min-width:680px;margin-top:10px}
+th,td {text-align:right;padding:10px 8px;border-bottom:1px solid #e9efee}
+th {font-size:12px;font-weight:500;color:var(--sub)}
+td {font:13px var(--mono)}
+th:first-child,td:first-child {text-align:left;padding-left:0}
+tr:last-child td {border:none}
+td button {background:none;color:var(--green);font:600 13px var(--mono);border:none;padding:6px 8px}
+tr.selected {background:#edf8f4}
+td:last-child {width:23%}
+td svg {margin-left:auto}
+footer {padding:20px 4px 32px;color:var(--sub);font-size:12px;line-height:1.8;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px}
+@media(max-width:980px) {
+  .split {grid-template-columns:1fr}
+  .stat {padding:0 18px}
+  #events {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(255px,100%),1fr));gap:4px}
+  .event {border-top:none}
+}
+@media(max-width:660px) {
+  .top {margin:18px 0 14px;gap:10px}
+  nav .tag {display:none}
+  nav {gap:12px;height:58px}
+  #export {padding:6px 10px}
+  .summary {grid-template-columns:1fr 1fr;padding:16px 0;row-gap:16px}
+  .stat {padding:0 14px}
+  .stat:nth-child(odd) {border:none}
+  .stat b {font-size:26px}
+  .stat small {font-size:11px}
+  .panelHead {padding:14px 14px 0}
+  .legend {padding:12px 14px 0;gap:12px}
+  .bar button {padding:5px 8px}
+  .scroll {padding:0 14px 7px}
+  #graph {height:220px}
+  #period {font-size:12px}
+  h1 {font-size:24px}
+}
+</style>
+<header><nav class="wrap">
+<svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" fill="#99eed0" rx="9"/>
+<path d="M5 17 H10 L13 9 L18 24 L22 14 L24 17 H27" fill="none" stroke="#113739" stroke-linejoin="round" stroke-width="2.6"/></svg>
+<strong>Pulse</strong><span class="tag">DriFox Zero</span>
+<span id="origin" class="right"></span>
+<button id="export"><svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true">
+<path d="M8 1V11M4 7L8 11L12 7M2 11V14H14V11" stroke="currentColor" fill="none" stroke-width="1.5"/></svg>导出 JSON</button>
+</nav></header>
+<main class="wrap">
+<div class="top">
+<div><h1>请求回放台</h1><p id="period"></p></div>
+<label class="flex">查看范围<select id="scope"></select></label>
+</div>
+<section class="panel summary" id="summary" aria-live="polite"></section>
+<div class="split">
+<section class="panel">
+<div class="panelHead"><h2>时间趋势</h2><div class="bar">
+<button id="latency" aria-pressed="true">延迟</button><button id="failure" aria-pressed="false">失败率</button>
+</div></div>
+<div class="legend" id="legend"></div>
+<div id="graph" tabindex="0" role="group" aria-label="时间趋势图，左右方向键逐窗查看">
+<svg width="100%" height="100%" id="plot"></svg><div id="tip" hidden aria-live="polite"></div></div>
+</section>
+<section class="panel"><div class="panelHead"><h2>异常时段</h2><span class="count" id="count"></span></div>
+<div id="events"></div></section>
+</div>
+<section class="panel"><div class="panelHead"><h2>接口明细</h2><button id="reset">查看全部接口</button></div>
+<div class="scroll"><table>
+<thead><tr><th>接口</th><th>请求数</th><th>失败率</th><th>P50 (ms)</th><th>P95 (ms)</th><th>P99 (ms)</th><th>异常段数</th><th>P95 趋势</th></tr></thead>
+<tbody id="routes"></tbody></table></div></section>
+<footer><span id="quality"></span><span id="rules"></span></footer>
+</main>
+<script id="data" type="application/json">__PULSE_DATA__</script>
+<script>
+"use strict"
+const $ = id => document.getElementById(id)
+const data = JSON.parse($("data").textContent)
+const {series, quality, windows, limits, width} = data
+const num = n => n.toLocaleString("en-US")
+const rate = p => p.errors * 100 / p.count
+const stamp = i => new Date((data.start + width * i + 28800) * 1000).toISOString()
+const across = stamp(0).slice(0,10) !== stamp(windows).slice(0,10)
+const time = i => stamp(i).slice(across ? 5 : 11,16).replace("T"," ")
+const pct = n => n.toFixed(2) + "%"
+const latency = n => num(n) + " ms"
+const graph = $("graph")
+let selected = series[0], metric = "latency", active = -1, pointer = -1
+let locate = () => {}, indexAt = () => 0
+$("origin").textContent = data.demo ? "模拟数据" : "本地数据"
+$("period").textContent = stamp(0).slice(0,10) + "   " + time(0) + " – " + time(windows) + " · UTC+8 · " + width/60 + " 分钟 / 窗"
+$("quality").textContent = "共读入 " + num(quality.input) + " 条 · 去重 " + quality.duplicates + " 条 · 无效 " + quality.invalid + " 条"
+$("rules").textContent = "失败含 429 和 5xx · 异常条件为 P95 > " + limits.p95 + " ms 或失败率 > " + limits.error_pct + "%"
+series.forEach((s,i) => $("scope").add(new Option(s.route || "全部接口", i)))
+function summary() {
+  const {total:t, incidents, points} = selected
+  const stats = [
+    ["有效请求",num(t.count),"","有数据的时间窗 " + points.length + " / " + windows],
+    ["P95 延迟",num(t.p95),"ms","P50 为 " + latency(t.p50), t.p95 > limits.p95],
+    ["失败率",rate(t).toFixed(2),"%",num(t.errors) + " 次失败", rate(t) > limits.error_pct],
+    ["异常时段",incidents.length,"段","累计 " + incidents.reduce((a,e)=>a+e.end-e.begin+1,0) * width/60 + " 分钟"]
+  ]
+  $("summary").innerHTML = stats.map(([title,value,unit,note,warn]) =>
+    `<div class="stat"><p>${title}</p><b class="${warn?'warn':''}">${value}<span class="unit">${unit}</span></b><small>${note}</small></div>`).join("")
+  $("count").textContent = incidents.length
+  $("events").innerHTML = incidents.map((e,i) => {
+    const title = e.reasons.length === 2 ? "延迟与失败率升高" : e.reasons[0] === "errors" ? "失败率升高" : "延迟升高"
+    return `<button class="event" data-event="${i}"><span class="flex"><strong>${title}</strong><time>${time(e.begin)} – ${time(e.end+1)}</time></span>
+    <small>P95 峰值 ${latency(e.peak)} · ${e.errors} 次失败</small>
+    <div class="line"><div style="width:${100*(e.end-e.begin+1)/windows}%;margin-left:${100*e.begin/windows}%"></div></div></button>`
+  }).join("") || '<p id="empty">这段时间内，所有有数据的时间窗均未超出阈值。</p>'
+}
+function draw() {
+  const {points,incidents} = selected
+  const ms = metric === "latency", limit = ms ? limits.p95 : limits.error_pct
+  const value = p => ms ? p.p95 : rate(p)
+  const w = graph.clientWidth, bottom = graph.clientHeight-29, left = 54, right = w-20
+  const step = (right-left)/windows, x = i => left + (i+.5)*step
+  const peak = Math.max(...points.map(value),limit,1)
+  const tick = 10 ** Math.floor(Math.log10(peak/4))
+  const max = Math.ceil(peak / (4*tick)) * 4*tick
+  const y = n => bottom - (bottom-16)*n/max
+  const line = (x1,y1,x2,y2,c,dash="") => `<path d="M${x1} ${y1}L${x2} ${y2}" stroke="${c}" stroke-dasharray="${dash}" />`
+  const label = (x,y,t,align="end") => `<text x="${x}" y="${y}" text-anchor="${align}" fill="#687f80" font-size="11" font-family="monospace">${t}</text>`
+  $("latency").setAttribute("aria-pressed", ms)
+  $("failure").setAttribute("aria-pressed", !ms)
+  $("legend").innerHTML = (ms ? '<span><i></i>P95</span><span><i class="second"></i>P50</span>' : '<span><i></i>失败率</span>') +
+    '<span><i class="target"></i>阈值 ' + limit + (ms ? ' ms' : '%') + '</span>'
+  let svg = '<defs><linearGradient id="wash" x1="0" x2="0" y1="0" y2="1"><stop stop-color="#35b69c" stop-opacity=".35"/><stop offset="1" stop-color="#35b69c" stop-opacity=".04"/></linearGradient></defs>'
+  for (let i=0;i<=4;i++) {
+    const n=max*i/4
+    svg += line(left,y(n),right,y(n),"#e4ecea") + label(left-9,y(n)+4,num(n)+(ms?"":"%"))
+  }
+  const stride = Math.max(1,Math.ceil(windows*(across?115:70)/(right-left)))
+  for (let i=0;i<windows;i+=stride) {
+    if (i===0 || x(i)<w-(across?45:18)) svg += label(x(i),bottom+22,time(i),"middle")
+  }
+  incidents.forEach((e,i)=>{
+    const start=x(e.begin)-step/2, span=(e.end-e.begin+1)*step
+    svg+=`<rect x="${start}" y="12" width="${span}" height="${bottom-12}" fill="#e97942" opacity="${active===i?.16:.045}"/>
+    <rect x="${start}" y="7" width="${span}" height="3" rx="1.5" fill="#e68350"/>`
+  })
+  const runs = []
+  for (const point of points) {
+    if (!runs.length || runs.at(-1).at(-1).index+1 !== point.index) runs.push([])
+    runs.at(-1).push(point)
+  }
+  for(const run of runs){
+    const path = f => run.map((p,i)=>(i?"L":"M")+x(p.index)+" "+y(f(p))).join(" ")
+    const d = path(value)
+    svg += `<path d="${d} L${x(run.at(-1).index)} ${bottom} L${x(run[0].index)} ${bottom}Z" fill="url(#wash)"/>
+      <path d="${d}" stroke="#00796b" stroke-width="2.6" stroke-linejoin="round" fill="none"/>`
+    if(ms) svg+=`<path d="${path(p=>p.p50)}" fill="none" stroke="#87b6ae" stroke-width="1.8"/>`
+    for (const p of run) if (run.length===1 || value(p)>limit)
+      svg+=`<circle cx="${x(p.index)}" cy="${y(value(p))}" r="3" fill="${value(p)>limit?"#d95d29":"#00796b"}" stroke="white"/>`
+  }
+  svg += line(left,y(limit),right,y(limit),"#d67e4d","5 4")+'<g id="cursor"></g>'
+  $("plot").innerHTML=svg
+  indexAt = px => Math.max(0, Math.min(windows-1, Math.floor((px-left)/step)))
+  locate = i => {
+    pointer = i
+    const tip=$("tip")
+    tip.hidden=i<0
+    if(i<0){ $("cursor").innerHTML=""; return }
+    const p=points.find(p=>p.index===i)
+    $("cursor").innerHTML=line(x(i),10,x(i),bottom,"#607e7a","4 3")+
+      (p?`<circle cx="${x(i)}" cy="${y(value(p))}" r="5" fill="#00796b" stroke="white" stroke-width="2"/>`:"")
+    tip.style.left = Math.max(0,x(i)+(x(i)+173>w?-163:10))+"px"
+    tip.style.top="23px"
+    tip.innerHTML="<time>"+time(i)+"</time><br>"+(p?
+      `请求数<b>${num(p.count)}</b><br>P50<b>${latency(p.p50)}</b><br>P95<b>${latency(p.p95)}</b><br>失败率<b>${pct(rate(p))}</b>`:"无数据")
+  }
+  locate(pointer)
+}
+function table() {
+  const scale = Math.max(1,...series.flatMap(s=>s.points.map(p=>p.p95)))
+  $("routes").replaceChildren()
+  series.slice(1).forEach((s,i)=>{
+    const tr=$("routes").insertRow(), t=s.total
+    tr.classList.toggle("selected",selected===s)
+    const button=document.createElement("button")
+    button.textContent=s.route
+    button.onclick=()=>choose(i+1)
+    tr.insertCell().append(button)
+    for (const [v,alarm] of [[num(t.count)],[pct(rate(t)),rate(t)>limits.error_pct],[num(t.p50)],[num(t.p95),t.p95>limits.p95],[num(t.p99)],[s.incidents.length]]) {
+      const cell=tr.insertCell()
+      cell.textContent=v
+      if (alarm) cell.className="warn"
+    }
+    const bars = s.points.map(p=>{
+      const h=Math.max(1,27*p.p95/scale)
+      return `<rect x="${180*p.index/windows}" y="${28-h}" width="${Math.max(1,180/windows-1)}" height="${h}" fill="${p.p95>limits.p95?"#d97745":"#50a998"}"/>`
+    })
+    tr.insertCell().innerHTML='<svg width="180" height="28" aria-hidden="true">'+bars.join("")+'</svg>'
+  })
+}
+function choose(index){
+  selected=series[index]
+  $("scope").value=index
+  active=pointer=-1
+  summary(); draw(); table()
+}
+function switchMetric(m) {
+  metric=m
+  draw()
+}
+$("events").onclick=e=>{
+  const button=e.target.closest("button")
+  if (!button) return
+  const id=Number(button.dataset.event)
+  active=active===id?-1:id
+  document.querySelectorAll(".event").forEach((b,i)=>b.classList.toggle("active",i===active))
+  pointer=-1
+  if(active>=0) {
+    const period=selected.incidents[active]
+    metric=period.reasons.includes("latency")?"latency":"failure"
+    const rows=selected.points.filter(p=>p.index>=period.begin && p.index<=period.end)
+    const val=metric==="latency"?p=>p.p95:rate
+    pointer=rows.reduce((a,b)=>val(a)>=val(b)?a:b).index
+  }
+  draw()
+}
+$("scope").onchange=e=>choose(Number(e.target.value))
+$("reset").onclick=()=>choose(0)
+$("latency").onclick=()=>switchMetric("latency")
+$("failure").onclick=()=>switchMetric("failure")
+graph.onpointermove=e=>locate(indexAt(e.clientX-graph.getBoundingClientRect().left))
+graph.onpointerleave=()=>locate(-1)
+graph.onkeydown=e=>{
+  if(e.key==="Escape") locate(-1)
+  if(!["ArrowLeft","ArrowRight"].includes(e.key)) return
+  e.preventDefault()
+  locate(Math.max(0,Math.min(windows-1,pointer+(e.key==="ArrowLeft"?-1:1))))
+}
+$("export").onclick=()=>{
+  const a=document.createElement("a")
+  a.href=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:"application/json"}))
+  a.download="pulse-report.json"
+  a.click()
+  setTimeout(()=>URL.revokeObjectURL(a.href),1000)
+}
+choose(0)
+new ResizeObserver(draw).observe(graph)
+</script>
+</html>

@@ -109,6 +109,7 @@ def test_primary_visual_delivery_guide(monkeypatch):
     import json
 
     from plugins.conversation_engine.core.hooks.hook_manager import HookManager
+    from plugins.foundation.utils.config import Settings
 
     root = _REPO_ROOT / "plugins/artifacts-manager"
     manifest = json.loads((root / ".drifox-plugin/plugin.json").read_text(encoding="utf-8"))
@@ -122,17 +123,20 @@ def test_primary_visual_delivery_guide(monkeypatch):
         results = manager.trigger_event("BuildSystemPrompt", context={"current_role": role}, trigger_async=False)
         return "".join(r.output for r in results if r.success and r.add_to_context)
 
+    preference = Settings.get_instance().llm_visual_preference
+    monkeypatch.setattr(preference, "value", True)
     guide = prompt("primary")
     assert all(word in guide for word in ("主动", "进展", "最终", "真实截图", "敏感", "纯文字", "JSON"))
     assert "绝对路径" in guide and "![" in guide and ".mp4" in guide and "show_artifacts" in guide
     assert not prompt("subagent")
 
-    def delivered(session, tool="Read", native="read", content="验收通过，成品已保存到 out/board.webp"):
+    def delivered(session, tool="Read", native="read", content="验收通过，成品已保存到 out/board.webp", file=""):
         context = {
             "current_role": "primary",
             "session_id": session,
             "tool_name": tool,
             "tool_name_native": native,
+            "file": file,
             "tool_result": {"success": True, "content": content},
         }
         results = manager.trigger_event("PostToolUse", context=context, current_message="汇报进度", trigger_async=False)
@@ -149,6 +153,17 @@ def test_primary_visual_delivery_guide(monkeypatch):
         assert not delivered(alias)
     manager.trigger_event("PreUserMessage", context={"session_id": "first"}, trigger_async=False)
     assert delivered("first") == hint
+    preference.value = False
+    quiet = prompt("primary")
+    assert "优先使用简洁文字" in quiet and "照常完成并展示" in quiet and "capture_preview" not in quiet
+    assert not prompt("subagent")
+    assert not delivered("quiet")
+    assert not delivered("quiet", "Write", "write", "ok", "index.html")
+    assert not delivered("quiet", "Capture_preview", "capture_preview", "![预览](/demo.png)")
+    preference.value = True
+    assert prompt("primary") == guide
+    assert "capture_preview" in delivered("quiet", "Write", "write", "ok", "index.html")
+    assert delivered("quiet") == hint
     manager.unregister_skill_hooks(manifest["name"])
     assert not prompt("primary")
     assert not delivered("third")

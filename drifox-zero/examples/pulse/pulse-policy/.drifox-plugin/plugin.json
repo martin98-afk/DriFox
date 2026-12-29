@@ -1,0 +1,25 @@
+{
+  "name": "pulse-policy",
+  "version": "0.1.0",
+  "type": "user",
+  "api_version": 2,
+  "components": {
+    "services": true
+  },
+  "capabilities": [
+    "service.pulse-stats:aggregate",
+    "service.pulse-policy:evaluate"
+  ],
+  "service_contracts": {
+    "service.pulse-policy:evaluate": {
+      "summary": "对每个时间窗应用延迟与错误率阈值，合并连续异常",
+      "version": 1,
+      "signature": "(events, limits)"
+    }
+  },
+  "dependencies": {
+    "plugins": {
+      "pulse-stats": "^0.1.0"
+    }
+  }
+}

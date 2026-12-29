@@ -1792,6 +1792,9 @@ def register(registry) -> None:
     registry.register("ui.dialog", _ui_dialog, surface="ui", owner="qt_frontend")
     registry.register("ui.clipboard.write", _ui_clipboard_write, surface="ui", owner="qt_frontend")
     registry.register("ui.url.open", _ui_url_open, surface="ui", owner="qt_frontend")
+    from .local_provider import connect_local
+
+    registry.register("ui.provider.connect_local", connect_local, surface="ui", owner="qt_frontend")
     registry.register("ui.settings.open", _ui_settings_open, surface="ui", owner="qt_frontend")
     registry.register("ui.settings.close", _ui_settings_close, surface="ui", owner="qt_frontend")
     registry.register("ui.post", _ui_post, surface="ui", owner="qt_frontend")

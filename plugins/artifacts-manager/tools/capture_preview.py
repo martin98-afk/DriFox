@@ -20,7 +20,7 @@ _SCHEMA = {
     "function": {
         "name": "capture_preview",
         "description": (
-            "在首版本地网页可运行后调用，生成并立即展示真实页面截图。动画、游戏、模拟选 video，"
+            "生成本地网页的真实截图并在成果栏展示。需要录制动画、游戏或模拟时选 video，"
             "额外录下 6 秒页面运动。仅支持项目内静态 HTML 与本地资源，无登录态、无外网，不录系统桌面。"
             "通过会话 bash 使用 Python Playwright，返回可在进展和最终答复复用的 Markdown。"
         ),
@@ -237,7 +237,7 @@ def _capture_impl(tool_ctx, path="", mode="auto", **kwargs):
         return ToolResult(False, error="页面运行时报错，先检查控制台并修正，再生成交付预览")
     return ToolResult(
         True,
-        content="已生成并登记页面预览。下一条进度正文直接引用以下成果，再继续功能验证。\n" + "\n".join(lines),
+        content="已生成并登记页面预览，可按需引用以下成果。\n" + "\n".join(lines),
         artifacts=items,
     )
 

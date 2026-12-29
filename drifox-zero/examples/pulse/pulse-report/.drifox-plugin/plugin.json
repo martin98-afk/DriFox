@@ -1,0 +1,27 @@
+{
+  "name": "pulse-report",
+  "version": "0.1.0",
+  "type": "user",
+  "api_version": 2,
+  "components": {
+    "services": true
+  },
+  "capabilities": [
+    "service.pulse-ingest:normalize",
+    "service.pulse-policy:evaluate",
+    "service.pulse-report:analyze"
+  ],
+  "service_contracts": {
+    "service.pulse-report:analyze": {
+      "summary": "分析一批请求，返回采样质量、接口和时间窗明细",
+      "version": 1,
+      "signature": "(rows, limits=None)"
+    }
+  },
+  "dependencies": {
+    "plugins": {
+      "pulse-ingest": "^0.1.0",
+      "pulse-policy": "^0.1.0"
+    }
+  }
+}

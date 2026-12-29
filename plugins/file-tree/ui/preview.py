@@ -481,7 +481,7 @@ class _ElidedLabel(QLabel):
         self._update_elide()
 
     def _update_elide(self):
-        avail = max(0, self.width() - 2)
+        avail = max(0, self.contentsRect().width() - 2)
         elided = self.fontMetrics().elidedText(self._full_text, self.elide_mode, avail)
         super().setText(elided)
 
@@ -1279,38 +1279,41 @@ class _ImageView(QWidget):
 
 
 class _FindBar(QFrame):
-    """预览页查找栏：输入框 + 匹配计数 + 上一个/下一个 + 关闭
+    """文件树和预览页共用查找栏：输入框 + 匹配计数 + 上一个/下一个 + 关闭
 
-    Enter / ↓ = 下一个，Shift+Enter / ↑ = 上一个，Esc = 关闭。
+    ↑↓ 循环切换，Esc 关闭。文件树允许回车确认当前项。
     """
 
     query_changed = pyqtSignal(str)
     step_requested = pyqtSignal(int)  # +1 下一个 / -1 上一个
     closed = pyqtSignal()
 
-    def __init__(self, parent: Optional[QWidget] = None):
+    def __init__(self, parent: Optional[QWidget] = None, *, placeholder="在文件中查找", confirm=False):
         super().__init__(parent)
         self.setObjectName("file-preview-findbar")
         lay = QHBoxLayout(self)
         lay.setContentsMargins(8, 4, 6, 4)
-        lay.setSpacing(4)
+        lay.setSpacing(2)
 
-        self._edit = ChoiceSearch("在文件中查找", self)
+        self._confirm = confirm
+        self._edit = ChoiceSearch(placeholder, self)
         self._edit.setObjectName("file-preview-find-input")
-        self._edit.setToolTip("Enter 查找下一个，Shift+Enter 查找上一个，Esc 关闭")
+        self._edit.setToolTip(
+            "↑↓ 切换匹配项，回车查看，Esc 关闭" if confirm else "Enter 查找下一个，Shift+Enter 查找上一个，Esc 关闭"
+        )
         self._edit.textChanged.connect(self.query_changed.emit)
         self._edit.installEventFilter(self)
 
         self._prev_btn = TransparentToolButton(self)
         self._prev_btn.setFixedSize(24, 24)
         self._prev_btn.setAccessibleName("上一个匹配项")
-        self._prev_btn.setToolTip("上一个（Shift+Enter）")
+        self._prev_btn.setToolTip("上一个（↑ / Shift+Enter）")
         self._prev_btn.clicked.connect(lambda *_: self.step_requested.emit(-1))
 
         self._next_btn = TransparentToolButton(self)
         self._next_btn.setFixedSize(24, 24)
         self._next_btn.setAccessibleName("下一个匹配项")
-        self._next_btn.setToolTip("下一个（Enter）")
+        self._next_btn.setToolTip("下一个（↓）" if confirm else "下一个（↓ / Enter）")
         self._next_btn.clicked.connect(lambda *_: self.step_requested.emit(1))
 
         self._close_btn = TransparentToolButton(self)
@@ -1319,6 +1322,8 @@ class _FindBar(QFrame):
         self._close_btn.setToolTip("关闭查找（Esc）")
         self._close_btn.clicked.connect(self._on_close_clicked)
 
+        for button in (self._prev_btn, self._next_btn, self._close_btn):
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         lay.addWidget(self._edit, 1)
         lay.addWidget(self._prev_btn)
         lay.addWidget(self._next_btn)
@@ -1333,17 +1338,20 @@ class _FindBar(QFrame):
     def query(self) -> str:
         return self._edit.text()
 
-    def set_count(self, current: int, total: int, truncated: bool = False) -> None:
+    def set_count(self, current: int, total: int, truncated: bool = False, *, pending=False, description="") -> None:
         label = "0" if self.query() else ""
-        description = "未找到匹配项" if label else ""
+        status = "未找到匹配项" if label else ""
         if total:
             label = f"{current + 1}/{total}" + ("+" if truncated else "")
-            description = f"第 {current + 1} 项，" + (f"仅显示前 {total} 项" if truncated else f"共 {total} 项")
+            status = f"第 {current + 1} 项，" + (f"仅显示前 {total} 项" if truncated else f"共 {total} 项")
         # 同一轮匹配内数字区宽度固定，窄面板也给短计数留位置。
         digits = 2 * len(str(total)) + 1 + int(truncated)
-        self._edit.set_feedback(label, description, digits=digits)
-        self._prev_btn.setEnabled(bool(total))
-        self._next_btn.setEnabled(bool(total))
+        if pending:
+            label = label + "…" if total else "…"
+            digits += 1
+        self._edit.set_feedback(label, description or status, digits=digits)
+        self._prev_btn.setEnabled(total > 1 or pending)
+        self._next_btn.setEnabled(total > 1 or pending)
 
     def open_bar(self) -> None:
         self.show()
@@ -1351,13 +1359,16 @@ class _FindBar(QFrame):
         self._edit.selectAll()
 
     def eventFilter(self, obj, event):  # noqa: N802
-        if obj is self._edit and event.type() == QEvent.KeyPress:
+        if obj is self._edit and event.type() == QEvent.Type.KeyPress:
             key = event.key()
-            if key in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Up, Qt.Key_Down):
-                back = key == Qt.Key_Up or (key != Qt.Key_Down and event.modifiers() & Qt.ShiftModifier)
+            shift = event.modifiers() & Qt.KeyboardModifier.ShiftModifier
+            if self._confirm and key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not shift:
+                return False  # QLineEdit.returnPressed 确认当前文件
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Up, Qt.Key.Key_Down):
+                back = key == Qt.Key.Key_Up or (key != Qt.Key.Key_Down and shift)
                 self.step_requested.emit(-1 if back else 1)
                 return True
-            if key == Qt.Key_Escape:
+            if key == Qt.Key.Key_Escape:
                 self.closed.emit()
                 return True
         return super().eventFilter(obj, event)
@@ -1376,7 +1387,7 @@ class _FindBar(QFrame):
             f"#file-preview-findbar {{ background: transparent;"
             f"  border-bottom: 1px solid {border_css}; }}"
             f"#file-preview-find-input {{ background: transparent; color: {text_color.name()};"
-            f"  border: none; padding: 4px; font-family: '{family}'; font-size: {font_size}px; }}"
+            f"  border: none; padding: 4px 0; font-family: '{family}'; font-size: {font_size}px; }}"
             f"#file-preview-findbar QToolButton {{ color: {secondary.name()}; background: transparent;"
             f"  border: none; }}"
         )

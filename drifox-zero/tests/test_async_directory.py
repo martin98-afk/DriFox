@@ -28,6 +28,38 @@ class DirectoryTests(unittest.IsolatedAsyncioTestCase):
         entry.write_bytes(source.encode())
         return entry
 
+    async def test_service_project_loads_transitive_services_and_awaits_the_current_operation(self):
+        from drifox_zero import ServiceProject
+
+        def consumer(name, upstream):
+            self.store(
+                name,
+                f"""inject = ["{upstream}:read"]
+async def apply(ctx):
+    read = ctx["{upstream}:read"]
+    async def twice():
+        return 2 * await read()
+    ctx.provide("read", twice)
+""",
+                upstream,
+                dependencies={"plugins": {upstream: "*"}},
+            )
+
+        def publish(value):
+            self.store("source", f"async def read(): return {value}\ndef apply(ctx): ctx.provide('read', read)")
+
+        publish(3)
+        consumer("middle", "source")
+        consumer("target", "middle")
+        self.store("ignored", "raise AssertionError()")
+        async with ServiceProject(self.path / "target") as project:
+            self.assertEqual(project.changed, ("source", "middle", "target"))
+            self.assertEqual(await project.call("read"), 12)
+            publish(4)
+            self.assertEqual(await project.reload(), ("source",))
+            self.assertEqual(await project.call("read"), 16)
+        self.assertTrue(project.manager.ctx.closed)
+
     async def test_revocation_before_delivery_discards_result_even_after_regrant(self):
         from unittest.mock import patch
 

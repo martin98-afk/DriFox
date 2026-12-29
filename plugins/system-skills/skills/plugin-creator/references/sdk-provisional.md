@@ -79,6 +79,7 @@
 - `Member`
 - `MessageCard`
 - `ModelPickerRow`
+- `OAuthCache`
 - `PasswordLineEdit`
 - `PluginChangedEvent`
 - `PluginConfigForm`

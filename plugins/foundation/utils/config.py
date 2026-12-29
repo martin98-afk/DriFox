@@ -1043,6 +1043,8 @@ class Settings(config_items.QConfig):
     # 主智能体选择（单选，通过 inject_agent_identity hook 注入系统提示词）
     llm_primary_agent = config_items.ConfigItem("LLM", "PrimaryAgent", "")
     llm_agent_runtime = config_items.ConfigItem("LLM", "AgentRuntime", "fox-runtime")
+    # 控制主助手主动制作和展示视觉成果的偏好，不限制用户明确请求的工具。
+    llm_visual_preference = config_items.ConfigItem("LLM", "VisualPreference", True, config_items.BoolValidator())
     # 智能体完成通知
     llm_notify_enabled = config_items.ConfigItem("LLM", "NotifyEnabled", True, config_items.BoolValidator())
     # 窗口在焦点时不触发通知（关闭后窗口在前台也通知）

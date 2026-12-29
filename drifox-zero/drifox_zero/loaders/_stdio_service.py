@@ -11,7 +11,8 @@ import signal
 import subprocess
 import tempfile
 import threading
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from queue import Empty, SimpleQueue
 
@@ -26,9 +27,10 @@ RUNTIME_ENV = "DRIFOX_SERVICE_RUNTIMES"
 class StdioSpec:
     runtime: str
     entry: str
+    _runtimes: Mapping[tuple[Path, str], str] | None = field(default=None, repr=False, compare=False)
 
     @classmethod
-    def parse(cls, value):
+    def parse(cls, value, *, runtimes=None):
         if not isinstance(value, dict) or set(value) != {"runtime", "entry"}:
             raise ValueError("stdio 需要且仅允许 runtime 和 entry")
         runtime, entry = value["runtime"], value["entry"]
@@ -41,15 +43,20 @@ class StdioSpec:
             or (os.name == "nt" and os.path.isreserved(entry))
         ):
             raise ValueError("stdio.entry 必须是组件目录内的单个普通文件名")
-        return cls(runtime, entry)
+        return cls(runtime, entry, runtimes)
 
     def executable(self, directory):
         # 绑定到完整插件目录。另一个来源的同名插件不能继承授权。
         root = directory.resolve(strict=True)
-        try:
-            configured = json.loads(os.environ.get(RUNTIME_ENV, "{}"))[str(root)][self.runtime]
-        except (ValueError, KeyError, TypeError, RecursionError) as exc:
-            raise PermissionError(f"请在 {RUNTIME_ENV} 为该插件配置 {self.runtime} 的绝对路径") from exc
+        if self._runtimes is not None:
+            configured = self._runtimes.get((root, self.runtime))
+            if configured is None:
+                raise PermissionError(f"未为 {root.name} 授权 {self.runtime}")
+        else:
+            try:
+                configured = json.loads(os.environ.get(RUNTIME_ENV, "{}"))[str(root)][self.runtime]
+            except (ValueError, KeyError, TypeError, RecursionError) as exc:
+                raise PermissionError(f"请在 {RUNTIME_ENV} 为该插件配置 {self.runtime} 的绝对路径") from exc
         if not isinstance(configured, str) or not Path(configured).is_absolute():
             raise PermissionError("运行时需要宿主指定绝对路径")
         executable = Path(configured).resolve(strict=True)

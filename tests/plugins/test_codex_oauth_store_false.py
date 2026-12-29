@@ -146,7 +146,7 @@ def test_provider_default_models_are_retired_free(codex_provider):
 
     codex_provider.register(_Reg())
     p = captured[0]
-    assert p.default_model == "gpt-6.1-sol"
-    assert "gpt-6.1-sol" in p.models
+    assert p.default_model == "gpt-6.2-sol"
+    assert p.models == ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"]
     for legacy in ("gpt-5.3-codex", "gpt-5.2", "gpt-5.4", "gpt-5.5"):
         assert legacy not in p.models

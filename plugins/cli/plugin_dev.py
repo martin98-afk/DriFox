@@ -12,8 +12,7 @@ from .stdio_view_template import TEMPLATES as _VIEW_TEMPLATES
 _TYPESCRIPT_TEMPLATES = ("typescript", "typescript-data")
 _NODE_TEMPLATES = ("node", "data", *_TYPESCRIPT_TEMPLATES)
 _DATA_TEMPLATES = ("data", "typescript-data")
-_CARD_SERVICES = ("process", "scoped", "wasi", *_NODE_TEMPLATES)
-_SERVICE_TEMPLATES = ("service", *_CARD_SERVICES)
+_SERVICE_TEMPLATES = ("service", "process", "scoped", "wasi", "swift", *_NODE_TEMPLATES)
 
 
 def add_commands(subparsers):
@@ -25,7 +24,7 @@ def add_commands(subparsers):
         child.add_argument("--json", action="store_true", help="输出机器可读结果")
         return child
 
-    from .plugin_run import add_run_command
+    from .plugin_run import add_dependencies, add_run_command
 
     add_run_command(actions)
     listing = command("capabilities", "查询所有随包入口的能力和已记录的服务契约")
@@ -68,9 +67,7 @@ def add_commands(subparsers):
                 "--action", dest="service_action", help="服务操作名，例如 read_weather。自动生成声明、函数和配套调用"
             )
             child.add_argument("--with-card", action="store_true", help="同时在同级目录生成调用此服务的 Qt 卡片")
-            child.add_argument(
-                "--service", help="tool 或 service-card 模板调用的无参异步服务，如 service.echo-demo:ping"
-            )
+            child.add_argument("--service", help="service-card 或工具要调用的无参服务。tool 省略时生成本地工具")
             child.add_argument(
                 "--position", default="right", choices=("left", "right", "bottom", "full", "completion", "window")
             )
@@ -81,15 +78,8 @@ def add_commands(subparsers):
             child.add_argument("--entry", default="", help="多入口卡片或窗口 ID")
         if action == "test":
             child.add_argument("--runtime", help="仅本次试载使用的可信外部解释器绝对路径")
-            child.add_argument(
-                "--with-plugin",
-                type=Path,
-                action="append",
-                default=[],
-                metavar="DIR",
-                help="加入同级可信服务插件，按依赖顺序重复指定并验证上游热更新",
-            )
         if action in ("check", "test"):
+            add_dependencies(child, execute=action == "test")
             child.add_argument("--strict", action="store_true", help="警告也返回非零退出码")
 
 
@@ -102,10 +92,40 @@ def _user_root():
 def _tool_template(name, cid):
     from drifox_zero.capabilities.catalog import service_owner
 
-    owner = service_owner(cid or "")
-    if not owner or owner == name:
-        raise ValueError("tool 模板需要指定其他插件的无参异步服务 --service service.<插件名>:<操作>")
     tool = name.replace("-", "_").replace(".", "_")
+    if cid is None:
+        manifest = {
+            "name": name,
+            "api_version": 2,
+            "version": "0.1.0",
+            "type": "user",
+            "components": {"tools": True},
+            "capabilities": [],
+        }
+        source = f'''from drifox_zero.sdk import ToolResult
+
+
+def invoke(tool_ctx, text):
+    return ToolResult(True, content=str(len(text)))
+
+
+def register(registry):
+    description = "统计文本的字符数"
+    registry.register(
+        "{tool}",
+        {{"type": "function", "function": {{
+            "name": "{tool}", "description": description,
+            "parameters": {{"type": "object", "properties": {{"text": {{"type": "string"}}}},
+                           "required": ["text"], "additionalProperties": False}},
+        }}}},
+        impl=invoke, danger="safe", cn_name="{name}", description=description,
+        metadata={{"legacy_services": ()}},
+    )
+'''
+        return manifest, {"tools/entry.py": source}, tool
+    owner = service_owner(cid)
+    if not owner or owner == name:
+        raise ValueError("请指定其他插件的无参服务 --service service.<插件名>:<操作>")
     manifest = {
         "name": name,
         "api_version": 2,
@@ -116,6 +136,7 @@ def _tool_template(name, cid):
         "dependencies": {"plugins": {owner: "*"}},
     }
     source = f'''import asyncio
+import inspect
 import json
 
 from drifox_zero.sdk import ToolResult, pool_for
@@ -131,7 +152,9 @@ def register(registry):
         if pool is None or service not in pool:
             return ToolResult(False, error="当前服务不可用或尚未授权")
         try:
-            value = asyncio.run(pool[service]())
+            value = pool[service]()
+            if inspect.isawaitable(value):
+                value = asyncio.run(value)
         except Exception as exc:
             return ToolResult(False, error=f"独立服务调用失败（{{type(exc).__name__}}）")
         return ToolResult(True, content=json.dumps(value, ensure_ascii=False))
@@ -188,14 +211,18 @@ def _mcp_typescript_template(name):
         "components": {"mcp": True},
         "capabilities": [],
     }
-    config = {"mcpServers": {name: {
-        "type": "stdio",
-        "command": "node",
-        "args": ["${CLAUDE_PLUGIN_ROOT}/server.mts"],
-        "enabled": False,
-    }}}
+    config = {
+        "mcpServers": {
+            name: {
+                "type": "stdio",
+                "command": "node",
+                "args": ["${CLAUDE_PLUGIN_ROOT}/server.mts"],
+                "enabled": False,
+            }
+        }
+    }
     # Node 24 原生类型擦除；这是无需依赖的小型协议示例，复杂服务建议使用 MCP SDK。
-    source = r'''import { createInterface } from "node:readline";
+    source = r"""import { createInterface } from "node:readline";
 
 type Request = { id?: number | string; method: string; params?: { protocolVersion?: string; name?: string } };
 const send = (payload: unknown) => process.stdout.write(JSON.stringify(payload) + "\n");
@@ -222,7 +249,7 @@ for await (const line of createInterface({ input: process.stdin, terminal: false
     default: send({ jsonrpc: "2.0", id: request.id, error: { code: -32601, message: "Method not found" } });
   }
 }
-'''.replace("__SERVER_NAME__", json.dumps(name))
+""".replace("__SERVER_NAME__", json.dumps(name))
     return manifest, {".mcp.json": json.dumps(config, indent=2) + "\n", "server.mts": source}
 
 
@@ -245,6 +272,11 @@ def _create(path, template="service", service=None, *, action=None, data_card=Fa
         manifest, files, source = view_template(name, template, title)
         ViewSpec.parse(manifest)
         result = {"card": name, "entry": str(path / source)}
+    elif template == "swift":
+        from .stdio_template import swift_template
+
+        manifest, files, cid = swift_template(name, action or "ping")
+        result = {"service": cid, "entry": str(path / "services/main.swift")}
     elif template in _NODE_TEMPLATES:
         from .stdio_template import node_template
 
@@ -260,7 +292,9 @@ def _create(path, template="service", service=None, *, action=None, data_card=Fa
         result = {"card": card, "service": service}
     elif template == "tool":
         manifest, files, tool = _tool_template(name, service)
-        result = {"tool": tool, "service": service}
+        result = {"tool": tool, "entry": str(path / "tools/entry.py")}
+        if service:
+            result["service"] = service
     elif template == "mcp-typescript":
         manifest, files = _mcp_typescript_template(name)
         result = {"mcp": name}
@@ -300,7 +334,7 @@ def _link(path: Path, *, remove: bool):
     return {"ok": True, "linked": not remove, "link": str(link), "source": str(path)}
 
 
-def _smoke_test(path, dependencies=()):
+def _smoke_test(path, dependencies=(), *, runtimes=None):
     from drifox_zero.capabilities.pool import CapabilityDenied
     from drifox_zero.testing import PluginTestRuntime
 
@@ -312,8 +346,10 @@ def _smoke_test(path, dependencies=()):
     if "system_services" in manifest or not (_uses_stdio(manifest) or (path / "services/__init__.py").is_file()):
         return {"ok": False, "error": "独立试载需要 services/__init__.py 或跨语言服务，请用 check 检查其他组件"}
     stage = "load"
+    runtime = None
     try:
-        with PluginTestRuntime(path, dependencies=[p.expanduser() for p in dependencies]) as runtime:
+        runtime = PluginTestRuntime(path, dependencies=dependencies, runtimes=runtimes)
+        with runtime:
             initial = runtime.services
             runtime.probe_process()
             bindings = runtime.bindings
@@ -347,6 +383,8 @@ def _smoke_test(path, dependencies=()):
     except Exception as exc:
         # 异常可能含有凭据，不输出正文或调用参数。
         report = {"ok": False, "stage": stage, "error": type(exc).__name__}
+        if runtime and runtime.failed_dependency:
+            report["dependency"] = runtime.failed_dependency
         if isinstance(exc, CapabilityDenied):
             report.update(capability=exc.cap_id, reason=exc.reason)
         trace = exc.__traceback__
@@ -419,8 +457,8 @@ def _execute(args):
         if action is not None and args.template not in _SERVICE_TEMPLATES:
             raise ValueError("--action 仅适用于服务模板 " + "、".join(_SERVICE_TEMPLATES))
         if getattr(args, "with_card", False):
-            if args.template not in _CARD_SERVICES:
-                raise ValueError("--with-card 适用于独立服务模板 " + "、".join(_CARD_SERVICES))
+            if args.template not in _SERVICE_TEMPLATES:
+                raise ValueError("--with-card 适用于服务模板 " + "、".join(_SERVICE_TEMPLATES))
             from .service_card import service_card_template
 
             card = path.with_name(path.name + "-card")
@@ -466,13 +504,19 @@ def _execute(args):
     if args.action == "unlink":
         return _link(path, remove=True)
     index = capability_index()
-    dependencies = [item.expanduser().resolve() for item in getattr(args, "with_plugin", ())]
-    for directory in [path, *dependencies]:
+    from .plugin_run import dependency_paths, runtime_override, service_runtimes
+
+    dependencies = dependency_paths(path, args)
+    for directory in [*dependencies, path]:
         report = check_plugin(directory, index)
         if getattr(args, "strict", False) and report["warnings"]:
             report["ok"] = False
-        if not report["ok"] or args.action == "check":
+        if not report["ok"]:
             return report
+    if args.action == "check":
+        if dependencies:
+            report["checked_dependencies"] = [directory.name for directory in dependencies]
+        return report
     if args.action == "link":
         from drifox_zero.manager import _uses_stdio
 
@@ -484,26 +528,27 @@ def _execute(args):
         if _uses_stdio(manifest) or uses_stdio_ui(manifest):
             raise ValueError("跨语言服务要求真实目录。请在用户插件目录创建或复制插件并为实际目录配置运行时")
         return _link(path, remove=False)
-    from .plugin_run import runtime_override
-
     from drifox_zero.loaders.stdio_ui import uses_stdio_ui
 
     from .plugin_contracts import read_manifest
 
     manifest = read_manifest(path)
-    with runtime_override(path, getattr(args, "runtime", None)):
-        if uses_stdio_ui(manifest):
-            from .stdio_view_template import probe
+    if uses_stdio_ui(manifest):
+        from .stdio_view_template import probe
 
-            if dependencies:
-                raise ValueError("stdio 界面单独试载，不接收 --with-plugin")
+        if dependencies or getattr(args, "runtime_for", ()):
+            raise ValueError("stdio 界面单独试载，不接收前置插件或其运行时")
+        with runtime_override(path, getattr(args, "runtime", None)):
             return probe(path, manifest)
-        return _smoke_test(path, dependencies)
+    grants = service_runtimes(path, dependencies, args)
+    return _smoke_test(path, dependencies, runtimes=grants)
 
 
 def _display(action, report):
     if "error" in report:
         print(f"{report.get('stage', action)} 失败  {report['error']}")
+        if "dependency" in report:
+            print(f"前置插件  {report['dependency']}")
         if "location" in report:
             print(f"位置  {report['location']}")
         if "capability" in report:
@@ -543,6 +588,7 @@ def _display(action, report):
             "tool": "工具",
             "bindings": "依赖",
             "dependencies": "已试载的前置插件",
+            "checked_dependencies": "已检查的前置插件",
             "process": "进程状态",
             "screenshots": "预览截图",
             "entry": "业务入口" if action == "init" else "预览入口",
@@ -579,6 +625,11 @@ def _show_first_call(args, report):
         else:
             print("确认本机 Node.js 可信后，可用以下命令调用一次")
         line += " --runtime " + node
+    elif args.template == "swift":
+        print("确认本机 Swift 解释器可信后，可用以下命令调用一次")
+        line += " --runtime " + (
+            "(Get-Command swift.exe).Source" if sys.platform == "win32" else '"$(command -v swift)"'
+        )
     else:
         print("试运行")
     print(line)

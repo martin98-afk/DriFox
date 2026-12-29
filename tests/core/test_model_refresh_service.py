@@ -750,6 +750,26 @@ class TestSyncRegistration:
 
 
 class TestSettleSemantics:
+    def test_auto_refresh_keeps_current_and_drops_other_legacy_models(self, service):
+        info = {"provider_name": "P", KEY_AUTO_REFRESH: True, "模型名称": "gpt-4", KEY_MODELS: ["gpt-4"]}
+        service.sync_from_config({"c1": info})
+        service._on_refresh_result("c1", STATUS_OK, STATUS_OK, ["gpt-4", "gpt-5", "gpt-6", "gpt-6.1"])
+        assert service._store["providers"]["c1"][KEY_MODELS] == ["gpt-4", "gpt-6", "gpt-6.1"]
+
+    def test_auto_refresh_keeps_private_deployments_missing_from_api(self, service):
+        info = {
+            "provider_name": "P",
+            KEY_AUTO_REFRESH: True,
+            "模型名称": "gpt-6",
+            KEY_MODELS: ["gpt-4", "gpt-6", "team/gpt-4", "gpt-3-private", "internal-chat"],
+            "模型关闭列表": ["gpt-3-private"],
+        }
+        service.sync_from_config({"c1": info})
+        service._on_refresh_result("c1", STATUS_OK, STATUS_OK, ["gpt-6", "gpt-6.1", "team/gpt-4"])
+        entry = service._store["providers"]["c1"]
+        assert entry[KEY_MODELS] == ["gpt-6", "gpt-6.1", "team/gpt-4", "gpt-3-private", "internal-chat"]
+        assert entry["模型关闭列表"] == ["gpt-3-private"]
+
     def test_auto_refresh_merges_models(self, service):
         """自动刷新 + 默认模型仍在 → 静默合并模型列表 + 写状态与时间戳"""
         info = {

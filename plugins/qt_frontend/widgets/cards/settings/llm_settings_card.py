@@ -2690,6 +2690,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             "auto_start": ("启动与运行", "开机自启", "开机启动 开机自动启动"),
             "single_instance": ("启动与运行", "单实例限制", ""),
             "message_identity": ("消息与输入", "消息身份行", ""),
+            "visual_preference": ("消息与输入", "可视化倾向", "截图 录屏 图片 视频 预览 成果 文字汇报"),
             "qt_renderer": ("消息与输入", "纯 Qt 消息渲染（实验）", "纯 Qt 消息渲染"),
             "agent_runtime": ("消息与输入", "主智能体运行时", "Agent Runtime Fox 内置 引擎"),
             "busy_enter": ("消息与输入", "繁忙时 Enter 键行为", "回车发送 发送方式 换行 插话发送 排队发送 消息队列"),
@@ -3591,6 +3592,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         "auto_start": "auto_start",
         "single_instance": "enable_single_instance",
         "message_identity": "ui_message_identity",
+        "visual_preference": "llm_visual_preference",
         "qt_renderer": "qt_message_renderer",
         "agent_runtime": "llm_agent_runtime",
         "busy_enter": "busy_enter_behavior",
@@ -3688,6 +3690,12 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                                 "key": "message_identity",
                                 "title": "消息身份行",
                                 "desc": "每条消息显示发送者头像与名称",
+                            },
+                            {
+                                "type": "switch",
+                                "key": "visual_preference",
+                                "title": "可视化倾向",
+                                "desc": "主动用图片和录屏展示进度与成果。关闭后优先使用文字，仍可按需展示",
                             },
                             {
                                 "type": "switch",
@@ -3845,6 +3853,13 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             from ....main_widget import OpenAIChatToolWindow
 
             OpenAIChatToolWindow.trigger_auto_archive_check()
+        elif key == "visual_preference":
+            # 既有对话会复用主助手提示，切换后下次构建请求时重新读取偏好。
+            from drifox_zero.sdk import caps_for
+
+            invalidate = caps_for("session.invalidate", surface="ui")
+            if callable(invalidate):
+                invalidate()
         elif key == "notify_sound" and value == "none":
             self._preview_notify_sound()  # 取消仍在加载或播放的试听
 

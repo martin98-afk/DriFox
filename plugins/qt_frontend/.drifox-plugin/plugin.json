@@ -17,6 +17,7 @@
   "capabilities": [
     "model.enumerate",
     "provider.list",
+    "session.invalidate",
     "service.conversation_engine:action_queue",
     "service.conversation_engine:activity",
     "service.conversation_engine:activity_feed",
@@ -400,6 +401,16 @@
       "ui.url.open": {
         "level": "medium",
         "summary": "使用系统浏览器打开 HTTP 或 HTTPS 链接",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "ui.provider.connect_local": {
+        "level": "high",
+        "summary": "为插件自身注册的本机服务商同步聊天模型，不覆盖手动连接或切换已有选择",
         "surfaces": [
           "ui"
         ],

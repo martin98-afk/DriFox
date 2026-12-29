@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import cache, wraps
 from pathlib import Path
 from threading import Lock
+from types import MappingProxyType
 
 from .capabilities.catalog import service_owner
 from .context import Context, _same_config
@@ -27,6 +28,7 @@ class PluginInfo:
     blocked_reason: str = ""
     revision: bytes = b""
     _manifest_digest: bytes = field(default=b"", repr=False, compare=False)
+    _runtimes: Mapping[tuple[Path, str], str] | None = field(default=None, repr=False, compare=False)
 
     @property
     def load_blocked(self):
@@ -83,8 +85,25 @@ def _exclusive_update(method):
 class PluginManager:
     """发现并加载 <root>/<name>/services 下的 Python 或独立服务，支持精确更新和幂等释放。"""
 
-    def __init__(self, directory: str | Path | None = None, *, surface: str = "default"):
+    def __init__(
+        self,
+        directory: str | Path | None = None,
+        *,
+        surface: str = "default",
+        runtimes: Mapping[tuple[str, str], str | Path] | None = None,
+    ):
+        """runtimes 按 (插件名, 运行时标识) 授权本实例。传入时不继承进程环境中的授权。"""
         self.directory = Path(directory).resolve() if directory is not None else None
+        self._runtimes = None
+        if runtimes is not None:
+            if self.directory is None:
+                raise ValueError("指定运行时需要插件根目录")
+            grants = {}
+            for (name, runtime), executable in runtimes.items():
+                if not name or service_owner(f"service.{name}:check") != name:
+                    raise ValueError("运行时授权需要有效的插件名")
+                grants[self.directory / name, runtime] = str(executable)
+            self._runtimes = MappingProxyType(grants)
         self.ctx = Context(surface=surface)
         self._updating = Lock()
         self._directory_runtime = None
@@ -181,6 +200,7 @@ class PluginManager:
             disabled_by_user=name in self._disabled,
             revision=_source_revision(sources()),
             _manifest_digest=hashlib.blake2b(raw, digest_size=16).digest(),
+            _runtimes=self._runtimes,
         )
 
     @staticmethod

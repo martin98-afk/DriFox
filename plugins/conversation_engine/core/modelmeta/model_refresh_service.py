@@ -33,7 +33,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple, Tuple
 
 from loguru import logger
 from ...dependencies import dispatch
-from .model_catalog import recent_models
+from .model_catalog import recent_models, refreshed_models
 
 # 刷新周期（秒）与 tick 粒度（毫秒）
 REFRESH_INTERVAL_S = 24 * 3600
@@ -567,7 +567,9 @@ class ModelRefreshService:
             if status_models:  # 本轮拉了列表：更新列表计时 + 按需合并
                 entry[KEY_LAST_REFRESH] = now_ts_str()
                 if models and self._should_merge(current, models):
-                    entry[KEY_MODELS] = recent_models(models, entry.get("模型名称"), entry.get("模型关闭列表"))
+                    entry[KEY_MODELS] = refreshed_models(
+                        models, entry.get(KEY_MODELS), entry.get("模型名称"), entry.get("模型关闭列表")
+                    )
                     logger.info(f"[ModelRefresh] 静默合并模型列表 config_id={config_id}（{len(entry[KEY_MODELS])} 个）")
             if status_final:  # 本轮有探测结果：更新状态两键 + 健康计时
                 entry[KEY_REFRESH_STATUS] = status_final

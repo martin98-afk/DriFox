@@ -1203,6 +1203,16 @@
           "ui"
         ]
       },
+      "ui.provider.connect_local": {
+        "flags": [
+          "guard"
+        ],
+        "level": "high",
+        "summary": "为插件自身注册的本机服务商同步聊天模型，不覆盖手动连接或切换已有选择",
+        "surfaces": [
+          "ui"
+        ]
+      },
       "ui.session_preview": {
         "level": "low",
         "summary": "创建随页面销毁、可锚定到列表行的会话预览卡",

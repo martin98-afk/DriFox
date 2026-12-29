@@ -210,7 +210,7 @@ class Supervisor:
 
             if "sandbox" in spec:
                 raise PermissionError("外部运行时不能声明 Python 沙箱")
-            self.stdio = StdioSpec.parse(spec["stdio"])
+            self.stdio = StdioSpec.parse(spec["stdio"], runtimes=getattr(plugin, "_runtimes", None))
             self._stdio_lifetime = StdioLifetime()
         self._images = bool(self.lazy or idle or self.restart_limit or self.sandbox or self.stdio)
         self._watching = False

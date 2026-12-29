@@ -147,9 +147,10 @@ def build_name_index(root: str, *, max_entries: int = 200000, is_cancelled=None)
 
     os.walk 不跟随目录符号链接、用 _should_show 剪枝隐藏目录；只存
     ``(小写文件名, 完整路径)`` 轻量元组，不建树对象（大仓库内存可控）。
-    返回 ``{"items": [...], "root": normpath(root), "truncated": bool}``。
+    另存目录路径引用，供命中项按树的显示顺序导航。
     """
     items: List[tuple] = []
+    folders: set[str] = set()
     truncated = False
     root_norm = os.path.normpath(root) if root else ""
     if not root_norm or not os.path.isdir(root_norm):
@@ -163,7 +164,9 @@ def build_name_index(root: str, *, max_entries: int = 200000, is_cancelled=None)
                 if len(items) >= max_entries:
                     truncated = True
                     break
-                items.append((d.lower(), os.path.join(dirpath, d)))
+                path = os.path.join(dirpath, d)
+                items.append((d.lower(), path))
+                folders.add(path)
             if truncated:
                 break
             for f in filenames:
@@ -177,29 +180,65 @@ def build_name_index(root: str, *, max_entries: int = 200000, is_cancelled=None)
                 break
     except OSError:
         pass
-    return {"items": items, "root": root_norm, "truncated": truncated}
+    return {"items": items, "folders": folders, "root": root_norm, "truncated": truncated}
+
+
+class NameQuery:
+    """即时结果和磁盘索引共用规则。路径限定父目录，单个词只匹配名称。"""
+
+    def __init__(self, root: str, text: str):
+        root = os.path.normpath(root) if root else ""
+        prefix = root.replace("\\", "/").rstrip("/") + "/"
+        self.offset = len(prefix) if root else 0
+        query = text.strip().replace("\\", "/").lower()
+        self.anchored = query.startswith(("./", prefix.lower()))
+        if query.startswith(prefix.lower()):
+            query = query[len(prefix) :]
+        query = query.removeprefix("./").strip("/")
+        self.text = query
+        self.parent, _, self.leaf = query.rpartition("/")
+        self.terms = self.leaf.split()
+        self.simple = not self.anchored and not self.parent and len(self.terms) == 1
+
+    def matches(self, name: str, path: str) -> bool:
+        """name 已转小写。空格分词时至少一个词命中名称，避免整棵子树被选入。"""
+        if self.simple:
+            return self.leaf in name
+        if not self.terms:
+            return False
+        if self.anchored or self.parent:
+            if not name.startswith(self.leaf):
+                return False
+            parent = path[self.offset :].rpartition(os.sep)[0].replace(os.sep, "/").lower()
+            return parent == self.parent or (not self.anchored and parent.endswith("/" + self.parent))
+        relative = path[self.offset :].lower()
+        for term in self.terms:
+            if term not in relative:
+                return False
+        return any(term in name for term in self.terms)
 
 
 def match_name_index(index: dict, needle: str, *, max_matches: int = 2000) -> dict:
-    """在已建索引里做文件名子串匹配（纯内存，不碰磁盘）
-
-    返回 ``{"matches": [...], "dirs": [...], "truncated": bool}``；命中超过
-    max_matches 提前截断（继续输入缩窄即可）。
-    """
-    needle_l = (needle or "").strip().lower()
-    result = {"matches": [], "dirs": [], "truncated": bool(index.get("truncated"))}
-    if not needle_l:
-        return result
-    root_norm = index.get("root") or ""
-    matches: List[str] = []
-    dirs: set = set()
-    for name_l, path in index.get("items") or ():
-        if needle_l in name_l:
+    """只读内存。匹配名称和路径，收集命中项的所有祖先。"""
+    root = index.get("root") or ""
+    query = NameQuery(root, needle)
+    matches: list[str] = []
+    dirs: set[str] = set()
+    truncated = bool(index.get("truncated"))
+    if query.text:
+        items = index.get("items") or ()
+        if query.simple:
+            term = query.leaf
+            found = (path for name, path in items if term in name)
+        elif query.parent or query.anchored:
+            term = query.leaf
+            found = (path for name, path in items if name.startswith(term) and query.matches(name, path))
+        else:
+            found = (path for name, path in items if query.matches(name, path))
+        for path in found:
             matches.append(path)
-            _collect_ancestors(path, root_norm, dirs)
+            _collect_ancestors(path, root, dirs)
             if len(matches) >= max_matches:
-                result["truncated"] = True
+                truncated = True
                 break
-    result["matches"] = matches
-    result["dirs"] = sorted(dirs)
-    return result
+    return {"matches": matches, "dirs": sorted(dirs), "truncated": truncated}

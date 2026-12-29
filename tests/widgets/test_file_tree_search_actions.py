@@ -51,10 +51,19 @@ def test_keyboard_preview(tree, tmp_path, qtbot, monkeypatch):
     assert tree._search_hint.isVisible() and "回车" in tree._search_hint.text()
     opened = []
     monkeypatch.setattr(tree, "_open_preview_tab", lambda path: opened.append(path) or True)
-    qtbot.keyClick(edit, Qt.Key_Down)
-    qtbot.keyClick(edit, Qt.Key_Down)
-    qtbot.keyClick(edit, Qt.Key_Up)
-    qtbot.keyClick(edit, Qt.Key_Return)
+    # 默认选中首项。两个按钮、带 KeypadModifier 的方向键和普通方向键共用同一游标。
+    bar = tree._search_bar
+    assert edit._count == "1/2" and tree._tree_view.currentIndex().data() == "alpha.txt"
+    qtbot.mouseClick(bar._next_btn, Qt.MouseButton.LeftButton)
+    assert edit._count == "2/2" and tree._tree_view.currentIndex().data() == "beta.txt"
+    assert edit.hasFocus()
+    qtbot.mouseClick(bar._prev_btn, Qt.MouseButton.LeftButton)
+    assert edit._count == "1/2" and tree._tree_view.currentIndex().data() == "alpha.txt"
+    qtbot.keyClick(edit, Qt.Key.Key_Up, Qt.KeyboardModifier.KeypadModifier)
+    assert edit._count == "2/2" and tree._tree_view.currentIndex().data() == "beta.txt"
+    qtbot.keyClick(edit, Qt.Key.Key_Down)
+    assert edit._count == "1/2" and tree._tree_view.currentIndex().data() == "alpha.txt"
+    qtbot.keyClick(edit, Qt.Key.Key_Return)
     assert opened == [str(folder / "alpha.txt")]
     assert edit.text() == "txt"
     qtbot.keyClick(edit, Qt.Key_Escape)
@@ -308,3 +317,192 @@ def test_index_delivery_keeps_manual_collapse(tree, tmp_path):
     tree._accept_name_index(scanner.build_name_index(root))
     assert not tree._tree_view.isExpanded(index)
     assert tree._search_edit.accessibleDescription() == "匹配 1 项"
+
+
+def test_search_buttons_cross_unloaded_branches_and_restore_tree(tree, tmp_path, qtbot, monkeypatch):
+    for name in ("alpha", "beta", "gamma", "other"):
+        folder = tmp_path / name
+        folder.mkdir()
+        (folder / "main.py").touch()
+    root = str(tmp_path)
+    tree._apply_root_entries(root, scanner.scan_directory(root))
+    view = tree._tree_view
+    view.setAnimated(False)
+    original = str(tmp_path / "other")
+    tree._source_model.populate_children(original, scanner.scan_directory(original))
+    tree._expand_immediately(tree._proxy_model.index(3, 0))
+    view.setCurrentIndex(tree._proxy_model.index(3, 0))
+    # 模拟结果远超自动展开上限，按上一项仍须能访问最后一条。
+    monkeypatch.setattr(cards, "_SEARCH_AUTO_DIRS", 1)
+    tree._open_search()
+    edit = tree._search_edit
+    edit.setText("main.py")
+    qtbot.waitUntil(lambda: edit._count == "1/4")
+    qtbot.mouseClick(tree._search_bar._prev_btn, Qt.MouseButton.LeftButton)
+    assert edit._count == "4/4"
+    qtbot.mouseClick(tree._search_bar._prev_btn, Qt.MouseButton.LeftButton)
+    target = str(tmp_path / "gamma" / "main.py")
+    qtbot.waitUntil(lambda: tree._selected_tree_path()[0] == target)
+    assert edit._count == "3/4"
+    assert "gamma" in tree._search_hint.full_text()
+    assert view.viewport().rect().intersects(view.visualRect(view.currentIndex()))
+    qtbot.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=view.visualRect(view.currentIndex()).center())
+    qtbot.keyClick(view, Qt.Key.Key_Down)
+    assert edit._count == "4/4"
+    qtbot.keyClick(view, Qt.Key.Key_Escape)
+    assert tree._search_bar.isHidden()
+    assert tree._selected_tree_path()[0] == original
+    assert tree._expanded_source_paths() == [original]
+    assert tree._live_expanded == {original}
+
+
+@pytest.mark.parametrize("cancel", ["", "close", "replace"])
+def test_open_while_indexing_only_uses_current_request(tree, tmp_path, qtbot, monkeypatch, cancel):
+    root = str(tmp_path)
+    folder = tmp_path / "src"
+    folder.mkdir()
+    for name in ("a.py", "b.py"):
+        (folder / name).touch()
+    tree._apply_root_entries(root, scanner.scan_directory(root))
+    index = scanner.build_name_index(root)
+    opened = []
+    monkeypatch.setattr(tree, "_start_name_index_build", lambda: None)
+    monkeypatch.setattr(tree, "_open_preview_tab", lambda path: opened.append(path) or True)
+    tree._open_search()
+    edit = tree._search_edit
+    edit.setText(".py")
+    qtbot.mouseClick(tree._search_bar._next_btn, Qt.MouseButton.LeftButton)
+    qtbot.keyClick(edit, Qt.Key.Key_Return)
+    assert not opened
+    if cancel == "close":
+        qtbot.mouseClick(tree._search_bar._close_btn, Qt.MouseButton.LeftButton)
+    elif cancel == "replace":
+        edit.setText("a.py")
+    tree._accept_name_index(index)
+    qtbot.waitUntil(lambda: not tree._search_dirs and tree._worker_thread is None)
+    if cancel:
+        assert not opened
+    else:
+        assert opened == [str(folder / "b.py")]
+        assert edit._count == "2/2"
+
+
+def test_search_path_matches_are_identical_before_and_after_loading(tree, tmp_path, qtbot):
+    target = tmp_path / "插件" / "ui" / "Preview.py"
+    for path in (target, tmp_path / "插件" / "ui" / "global_preview.py", tmp_path / "gui" / target.name):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    root = str(tmp_path)
+    tree._apply_root_entries(root, scanner.scan_directory(root))
+    tree._open_search()
+    edit = tree._search_edit
+    edit.setText("插件/ui/prev")
+    qtbot.waitUntil(lambda: tree._selected_tree_path()[0] == str(target))
+    for query in ("UI/preview", r"插件\ui\preview", str(target)):
+        edit.setText(query)
+        assert tree._selected_tree_path()[0] == str(target)
+        assert tree._search_hits == tree._quick_loaded_matches(query)[0] == [str(target)]
+    edit.setText("插件 preview.py")
+    assert edit._count.endswith("/2")
+    edit.setText("gui/Preview.py")
+    qtbot.waitUntil(lambda: tree._selected_tree_path()[0] == str(tmp_path / "gui" / target.name))
+    assert edit._count == "1/1"
+    assert not tree._search_bar._next_btn.isEnabled()
+
+
+def test_find_shortcut_is_local_and_close_button_restores_scroll(tree, tmp_path, qtbot):
+    from PyQt5.QtGui import QKeySequence
+    from PyQt5.QtWidgets import QShortcut
+
+    root = str(tmp_path)
+    for i in range(80):
+        (tmp_path / f"notes-{i:02}.txt").touch()
+    tree._apply_root_entries(root, scanner.scan_directory(root))
+    view = tree._tree_view
+    view.setFocus()
+    # 宿主的消息搜索也绑定同一快捷键。
+    other = QShortcut(QKeySequence.Find, tree)
+    other.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+    triggered = []
+    other.activated.connect(lambda: triggered.append(True))
+    qtbot.waitUntil(lambda: view.verticalScrollBar().maximum() > 200)
+    view.setCurrentIndex(tree._proxy_model.index(18, 0))
+    view.verticalScrollBar().setValue(200)
+    qtbot.keyClick(view, Qt.Key.Key_F, Qt.KeyboardModifier.ControlModifier)
+    edit = tree._search_edit
+    assert edit.hasFocus() and tree._search_bar.isVisible()
+    edit.setText("notes-00")
+    qtbot.waitUntil(lambda: edit._count == "1/1")
+    assert view.currentIndex().data() == "notes-00.txt"
+    qtbot.mouseClick(tree._search_bar._close_btn, Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(lambda: view.verticalScrollBar().value() == 200)
+    assert view.currentIndex().data() == "notes-18.txt"
+    assert view.hasFocus() and not triggered
+
+
+def test_late_expansion_keeps_last_match_visible(tree, tmp_path, qtbot):
+    for i in range(24):
+        folder = tmp_path / f"part-{i:02}" / "code"
+        folder.mkdir(parents=True)
+        (folder / "main.py").touch()
+    root = str(tmp_path)
+    tree._apply_root_entries(root, scanner.scan_directory(root))
+    tree._open_search()
+    tree._search_edit.setText("main.py")
+    qtbot.mouseClick(tree._search_bar._prev_btn, Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(lambda: len(tree._live_expanded) == 48 and not tree._search_dirs)
+    view = tree._tree_view
+    assert tree._search_edit._count == "24/24"
+    assert tree._selected_tree_path()[0] == str(tmp_path / "part-23" / "code" / "main.py")
+    assert view.viewport().rect().intersects(view.visualRect(view.currentIndex()))
+
+
+def test_queued_next_and_enter_do_not_open_the_only_loaded_hit(tree, tmp_path, qtbot, monkeypatch):
+    (tmp_path / "top.txt").touch()
+    folder = tmp_path / "nested"
+    folder.mkdir()
+    (folder / "other.txt").touch()
+    root = str(tmp_path)
+    tree._apply_root_entries(root, scanner.scan_directory(root))
+    opened = []
+    monkeypatch.setattr(tree, "_start_name_index_build", lambda: None)
+    monkeypatch.setattr(tree, "_open_preview_tab", lambda path: opened.append(path) or True)
+    tree._open_search()
+    tree._search_edit.setText(".txt")
+    assert tree._tree_view.currentIndex().data() == "top.txt"
+    qtbot.keyClick(tree._search_edit, Qt.Key.Key_Down)
+    qtbot.keyClick(tree._search_edit, Qt.Key.Key_Return)
+    assert not opened
+    tree._accept_name_index(scanner.build_name_index(root))
+    qtbot.waitUntil(lambda: bool(opened))
+    assert opened == [str(folder / "other.txt")]
+
+
+def test_switch_workspace_cancels_pending_open_and_old_directory_watches(tree, qtbot, tmp_path, monkeypatch):
+    folder = tmp_path / "old"
+    folder.mkdir()
+    other = tmp_path / "new"
+    other.mkdir()
+    (other / "target.txt").touch()
+    root = str(tmp_path)
+    tree._apply_root_entries(root, scanner.scan_directory(root))
+    tree._source_model.populate_children(str(folder), [])
+    tree._expand_immediately(tree._proxy_model.index(1, 0))
+    assert str(folder) in tree._watcher._paths
+    opened = []
+    monkeypatch.setattr(tree, "_open_preview_tab", lambda path: opened.append(path) or True)
+    tree._open_search()
+    tree._search_edit.setText("target")
+    with monkeypatch.context() as pending:
+        pending.setattr(tree, "_start_name_index_build", lambda: None)
+        qtbot.keyClick(tree._search_edit, Qt.Key.Key_Return)
+    assert tree._search_pending_open
+    tree._set_tree_root(str(other))
+    tree._apply_root_entries(str(other), scanner.scan_directory(str(other)))
+    tree._accept_name_index(scanner.build_name_index(root))
+    assert str(folder) not in tree._watcher._paths
+    assert tree._search_bar.isHidden() and not tree._search_pending_open
+    tree._open_search()
+    tree._search_edit.setText("target")
+    qtbot.waitUntil(lambda: tree._search_edit._count == "1/1")
+    assert not opened

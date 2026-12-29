@@ -296,6 +296,30 @@ def test_unsupported_options_and_cancel_are_not_saved(cfg, monkeypatch):
     assert cfg.auto_start.value and json.loads(cfg.file.read_bytes())["General"]["AutoStart"]
 
 
+def test_visual_preference_persists_and_refreshes_open_sessions(cfg, monkeypatch):
+    from plugins.conversation_engine.core.conversation.backend import ChatBackend
+
+    sessions = {key: SimpleNamespace(system_prompt="old", _system_prompt_agent="build") for key in ("a", "b")}
+    backend = SimpleNamespace(session_manager=SimpleNamespace(sessions=sessions))
+    monkeypatch.setattr(ChatBackend, "active_instances", lambda: (backend,))
+    card = LLMSettingsCard.__new__(LLMSettingsCard)
+    card.cfg = cfg
+    card.commonWebSection = Mock()
+    item = cfg.llm_visual_preference
+    assert item.defaultValue is True and card._common_values()["visual_preference"] is True
+    card._write_common_value("visual_preference", "false")
+    assert item.value is False and json.loads(cfg.file.read_bytes())["LLM"]["VisualPreference"] is False
+    assert all(not s.system_prompt and not s._system_prompt_agent for s in sessions.values())
+    item.value = True
+    cfg.load()
+    assert card._common_values()["visual_preference"] is False
+    sessions["a"].system_prompt = "text"
+    card._write_common_value("visual_preference", "false")
+    assert sessions["a"].system_prompt == "text"
+    card._write_common_value("visual_preference", "true")
+    assert item.value is True and not sessions["a"].system_prompt
+
+
 def test_existing_cards_follow_switch_without_viewer_replacement(cfg, qtbot):
     from plugins.qt_frontend.widgets.message_card import MessageCard
 
@@ -340,7 +364,9 @@ def test_servo_common_settings_write_preview_and_reopen(qtbot, cfg, monkeypatch)
         qtbot.waitUntil(lambda: bool(results), timeout=5000)
         return results[0]
 
-    assert js("return document.querySelectorAll('button.switch').length") == 8
+    visual_checked = """return document.querySelector('[data-key="visual_preference"]').getAttribute('aria-checked')"""
+    assert js(visual_checked) == "true"
+    assert js("return document.querySelectorAll('button.switch').length") == 9
     if sys.platform != "win32":
         assert js("return document.querySelectorAll('button.switch:disabled').length") == 2
     for key in (
@@ -349,6 +375,7 @@ def test_servo_common_settings_write_preview_and_reopen(qtbot, cfg, monkeypatch)
         "crash_notify",
         "single_instance",
         "message_identity",
+        "visual_preference",
         "qt_renderer",
     ):
         item = getattr(cfg, card._COMMON_ITEMS[key])
@@ -377,10 +404,14 @@ def test_servo_common_settings_write_preview_and_reopen(qtbot, cfg, monkeypatch)
     for attr in card._COMMON_ITEMS.values():
         item = getattr(cfg, attr)
         assert on_disk[item.group][item.name] == item.value
+    assert js(visual_checked) == "false"
+    cfg.llm_visual_preference.value = True
+    qtbot.waitUntil(lambda: js(visual_checked) == "true")
     cfg.llm_agent_runtime.value = "builtin"
     cfg.llm_notify_sound.value = "none"
     qtbot.waitUntil(lambda: js("""return document.querySelector('[data-action="preview_notify_sound"]').disabled"""))
     cfg.load()
+    qtbot.waitUntil(lambda: js(visual_checked) == "false")
     qtbot.waitUntil(
         lambda: js("""return document.querySelector('[data-key="notify_sound"] .select').textContent""") == "木敲"
     )
