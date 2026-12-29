@@ -52,6 +52,33 @@ class _ReloadBatch:
         return self.current is not None or bool(self.targets)
 
 
+def _discover_with_tool_preparation(pm, app_data_dir):
+    """扫描期间只启动编译器，插件通过启用和加载门禁后再提交目录。"""
+    from .loaders.tool_preflight import prepare_startup, warm_frozen_compiler
+
+    discovered = threading.Event()
+    ready = threading.Event()
+    directories = ()
+
+    def prepare():
+        warm_frozen_compiler(startup=True)
+        # 只在工作线程等扫描结果。取消启动时交付空目录，照常回收编译器。
+        discovered.wait()
+        prepare_startup(directories, ready)
+
+    try:
+        threading.Thread(target=prepare, daemon=True, name="startup-tool-compiler").start()
+    except RuntimeError:
+        ready.set()
+        logger.debug("[PluginHost] 预编译线程不可用，沿用同步工具加载", exc_info=True)
+    try:
+        yield from pm.initialize_steps(app_data_dir, background=True)
+        directories = tuple(p.path for p in pm.get_enabled_plugins() if not p.load_blocked)
+    finally:
+        discovered.set()
+    return ready
+
+
 def _yield_for_tool_compiler(ready: threading.Event):
     """Qt 每轮继续处理输入与绘制，不在界面线程 join 或重新编译仍在处理的工具。"""
     deadline = time.monotonic() + 0.25
@@ -369,31 +396,18 @@ class PluginHostService:
             was_initialized = pm.is_initialized()
             _scan_t0 = time.perf_counter()
             if desktop:
-                yield from pm.initialize_steps(app_data_dir, background=True)
+                tools_ready = yield from _discover_with_tool_preparation(pm, app_data_dir)
             else:
+                tools_ready = None
                 pm.initialize(app_data_dir)
             logger.debug(f"[StartupMark] plugin_scan 耗时 {(time.perf_counter() - _scan_t0) * 1000:.0f}ms")
 
             from drifox_zero.loaders.service_loader import start_services
 
-            if desktop:
+            if tools_ready is not None:
                 from drifox_zero.loaders.service_loader import service_startup_steps
 
                 from .dependencies import plugin_tool_loader, provider_registry
-
-                from .loaders.tool_preflight import prepare_startup
-
-                # 与服务启动重叠。只交付源码对应的编译产物，工具装载时仍复核实际来源和授权。
-                directories = tuple(p.path for p in pm.get_enabled_plugins() if not p.load_blocked)
-                tools_ready = threading.Event()
-                compiler = threading.Thread(
-                    target=prepare_startup, args=(directories, tools_ready), daemon=True, name="startup-tool-compiler"
-                )
-                try:
-                    compiler.start()
-                except RuntimeError:
-                    tools_ready.set()
-                    logger.debug("[PluginHost] 预编译线程不可用，沿用同步工具加载", exc_info=True)
 
                 # 后台先保留热更新基线，UI 预编译与服务启动重叠。注册和授权时序不变。
                 if not was_initialized:

@@ -533,9 +533,8 @@ class AgentManager:
             # （运行时 toggle 靠卸载生效，这里兜住重启后的场景）
             if not pm.is_component_enabled(plugin.name, "agents"):
                 return
-            agent_dir = plugin.path / "agents"
-            if agent_dir.exists():
-                self._load_agents_from_dir(agent_dir, source_plugin=plugin.name)
+            # _load_agents_from_dir 已负责检查目录是否存在。
+            self._load_agents_from_dir(plugin.path / "agents", source_plugin=plugin.name)
         except (ImportError, Exception):
             pass
 
@@ -548,7 +547,7 @@ class AgentManager:
             if not pm.is_component_enabled(plugin.name, "hooks"):
                 return
             hooks_dir = plugin.path / "hooks"
-            if not hooks_dir.exists() or not hooks_dir.is_dir():
+            if not hooks_dir.is_dir():
                 return
             # 使用插件名作为 skill_name，确保每个插件的 hooks 独立可寻址
             # is_system_plugin 用于标记系统内置插件的 hook，在 UI 上禁止删除
@@ -762,13 +761,18 @@ class AgentManager:
             from ...dependencies import extensions_manager
 
             pm = extensions_manager()
-            if pm.is_initialized():
+            manager = self._hook_manager
+            if manager is not None and pm.is_initialized():
+                has_source = getattr(manager, "_has_hook_source", None)
                 for plugin in pm.get_enabled_plugins():
                     hooks_dir = plugin.path / "hooks"
-                    hooks_file = hooks_dir / "hooks.json"
-                    if hooks_dir.exists() and hooks_dir.is_dir():
-                        self._hook_manager._clear_config_watcher(str(hooks_file))
-                        self._hook_manager.unregister_skill_hooks(plugin.name)
+                    hooks_file = str(hooks_dir / "hooks.json")
+                    # 两项注销均为空操作时无需访问磁盘。兼容旧版管理器仍按目录判断。
+                    if has_source is not None and not has_source(plugin.name, hooks_file):
+                        continue
+                    if hooks_dir.is_dir():
+                        manager._clear_config_watcher(hooks_file)
+                        manager.unregister_skill_hooks(plugin.name)
         except (ImportError, Exception):
             pass
 

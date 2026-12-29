@@ -83,3 +83,37 @@ def test_card_poll(store, card):
         samples.append((perf_counter() - t0) * 1000)
         assert result == expected
     print(f"with_task_store_ms={median(samples):.3f}")
+
+
+@pytest.mark.perf
+@pytest.mark.parametrize("count", [200, pytest.param(4800, marks=pytest.mark.perf_long)])
+def test_card_render_preparation(card, monkeypatch, count):
+    """隔离页面准备耗时。调用同一个 MessageCard 块转换器，排除异步布局和绘制波动。"""
+    card._agent_name = "agent"
+    card._summary = {"status": "running"}
+    card._logs = [{"type": "ai_response", "content": str(i) + "正文" * 250} for i in range(count)]
+    outputs = []
+    monkeypatch.setattr(card, "_sync_message_card", lambda: outputs.append(card._logs_to_message_blocks()))
+    peaks = {}
+    for mode in ("html", "card"):
+        # 旧版 WebView 声明 setHtml 时仍然生成原样页面。
+        received = []
+        card._web_view = (
+            SimpleNamespace(setHtml=lambda html: received.append(len(html))) if mode == "html" else object()
+        )
+        samples = []
+        for _ in range(3):
+            t0 = perf_counter()
+            card._render_logs()
+            samples.append((perf_counter() - t0) * 1000)
+        tracemalloc.start()
+        try:
+            card._render_logs()
+            peaks[mode] = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert bool(received) == (mode == "html")
+        print(f"{mode} rows={count} prepare_ms={median(samples):.3f} peak_bytes={peaks[mode]}")
+    assert len(outputs) == 8 and len(outputs[0]) == count
+    assert all(rows == outputs[0] for rows in outputs)
+    assert peaks["card"] * 5 < peaks["html"]

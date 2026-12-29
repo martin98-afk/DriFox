@@ -26,7 +26,6 @@ import time
 from collections import deque
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
-from itertools import islice
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any, Dict, List, Tuple
@@ -96,40 +95,30 @@ def is_command_failure(result: Dict[str, Any]) -> bool:
 
 
 # 与 str.splitlines() 同口径，包括 CRLF、独立 CR 和 Unicode 分隔符。
-_LINE_BREAK = re.compile(r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
-_ERROR_START = re.compile(r"E\s+|FAILED\b|ERROR\b|Traceback\b", re.I)
-_ERROR_DETAIL = re.compile(r"\b(?:AssertionError|error CS\d+|error\[E\d+\])", re.I)
-
-
-def _line_ranges(content: str) -> Iterator[tuple[int, int]]:
-    start = 0
-    for match in _LINE_BREAK.finditer(content):
-        yield start, match.start()
-        start = match.end()
-    if start < len(content):
-        yield start, len(content)
+_LINE_SEPARATORS = r"\n\r\v\f\x1c-\x1e\x85\u2028\u2029"
+_LINE_BREAK = re.compile(rf"\r\n|[{_LINE_SEPARATORS}]")
+# 一次搜索整段日志，避免逐行创建字符串和执行正则。E 后的空白不能跨行。
+_DIAGNOSTIC = re.compile(
+    rf"(?=[aeft])(?:(?<=[{_LINE_SEPARATORS}])(?:E[^\S{_LINE_SEPARATORS}]|FAILED\b|ERROR\b|Traceback\b)"
+    r"|\b(?:AssertionError|error CS\d+|error\[E\d+\]))",
+    re.I,
+)
 
 
 def _command_failure_preview(content: str, file_path: str) -> str:
-    # 只定位首个错误附近的行。单行也可能有数百万字符，不能先拆开全部输出。
-    lines = _line_ranges(content)
-    first = next(lines, (0, 0))
-    recent: deque[tuple[int, int]] = deque(maxlen=2)
+    first = _LINE_BREAK.search(content)
+    header = content[: first.start()] if first else content
     middle = ""
-    for start, end in lines:
-        # 行内诊断都含有 Error。极长的无关行先用字符串搜索排除，避免逐字符跑正则。
-        if _ERROR_START.match(content, start, end) or (
-            (end - start < 1024 or any(content.find(rr, start, end) >= 0 for rr in ("rr", "rR", "Rr", "RR")))
-            and _ERROR_DETAIL.search(content, start, end)
-        ):
-            selected = (*recent, (start, end), *islice(lines, 6))
-            middle = "\n".join(content[a : min(b, a + 1100)] for a, b in selected)[:1100]
-            break
-        recent.append((start, end))
-    # 合并 CRLF 最多把长度减半，额外留一个分隔符以覆盖末尾换行。
+    if first and (error := _DIAGNOSTIC.search(content, first.end())):
+        # 从出错行前两行起，保留到出错行后六行；不重复第一行的命令状态。
+        recent = deque(_LINE_BREAK.finditer(content, 0, error.start()), maxlen=3)
+        start = recent[0].end()
+        # 合并 CRLF 最多把长度减半，只在有边界的片段上拆行。
+        rows = content[start : start + 2202].splitlines()
+        middle = "\n".join(rows[: len(recent) + 6])[:1100]
     tail = "\n".join(content[-2002:].splitlines()[-12:])[-1000:]
     excerpt = "\n".join(part for part in (middle if middle not in tail else "", tail) if part)
-    return f"<persisted-output>\n{content[: first[1]]}\n完整日志（用 read 分段读取）：{file_path}\n{excerpt}\n</persisted-output>"
+    return f"<persisted-output>\n{header}\n完整日志（用 read 分段读取）：{file_path}\n{excerpt}\n</persisted-output>"
 
 
 _WRAP_WIDTH = 100

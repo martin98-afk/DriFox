@@ -1,6 +1,7 @@
 """长草稿先显示文末。全文始终保存在原 QTextDocument，随后分批排版上方段落。"""
 
 from collections.abc import Callable
+from time import perf_counter
 from typing import cast
 
 from PyQt5.QtCore import QPoint, Qt, QTimer
@@ -9,7 +10,9 @@ from PyQt5.QtWidgets import QTextEdit
 
 # 只在完整段落的边界分批。Qt 的字符位置使用 UTF-16 单位。
 _CHUNK = 10240
-_FIRST_ROWS = 64
+# 输入区最高 300px，首帧给文末留足一屏及数行滚动余量。
+_FIRST_ROWS = 24
+_INITIAL_ROWS = 128
 
 
 class DraftLayout(QTimer):
@@ -22,7 +25,8 @@ class DraftLayout(QTimer):
         self.timeout.connect(self._step)
         self.tail_row = 0
         self._hidden_start = self._tail_start = 0
-        self._loading = False
+        self.loading_text: str | None = None
+        self._rows = _INITIAL_ROWS
         self._mention_rows = 0
         doc = edit.document()
         assert doc is not None
@@ -39,11 +43,12 @@ class DraftLayout(QTimer):
     def replace(self, insert: Callable[[str], None], text: str) -> None:
         self.stop()
         self._hidden_start = self.tail_row = 0
-        self._loading = True
+        self.loading_text = text
+        self._rows = _INITIAL_ROWS
         try:
             insert(text)
         finally:
-            self._loading = False
+            self.loading_text = None
         if self.tail_row and self._edit.isVisible():
             self.start()
 
@@ -56,7 +61,7 @@ class DraftLayout(QTimer):
             self._mention_rows = 0
 
     def _changed(self, position: int, removed: int, added: int) -> None:
-        if self._loading and added:
+        if self.loading_text is not None and added:
             # 在 Qt 的首次布局之前折起离屏段落。首批同时限制段数和字符量。
             doc = self._edit.document()
             assert doc is not None
@@ -92,14 +97,14 @@ class DraftLayout(QTimer):
 
     def _slider_moved(self, value: int) -> None:
         # 用户主动拖到顶端时优先给出文首，不移动编辑光标。布局自身的范围变化不触发此信号。
-        if value == 0 and self.tail_row and not self._hidden_start and not self._loading:
+        if value == 0 and self.tail_row and not self._hidden_start and self.loading_text is None:
             self._reveal(0, forward=True)
             bar = self._edit.verticalScrollBar()
             assert bar is not None
             bar.setValue(0)
 
     def _check_cursor(self) -> None:
-        if not self.tail_row or self._loading or self._mention_rows:
+        if not self.tail_row or self.loading_text is not None or self._mention_rows:
             return
         edit = self._edit
         cursor = edit.textCursor()
@@ -115,7 +120,7 @@ class DraftLayout(QTimer):
             start = self._hidden_start
             block = doc.findBlock(start)
             limit = min(self._tail_start, doc.findBlockByNumber(row).position() + _CHUNK)
-            last = min(self.tail_row, row + _FIRST_ROWS, max(row + 1, doc.findBlock(limit).blockNumber()))
+            last = min(self.tail_row, row + 64, max(row + 1, doc.findBlock(limit).blockNumber()))
             end = self._hidden_start = doc.findBlockByNumber(last).position()
         else:
             block = doc.findBlockByNumber(row)
@@ -138,6 +143,7 @@ class DraftLayout(QTimer):
         doc = edit.document()
         bar = edit.verticalScrollBar()
         assert doc is not None and bar is not None
+        started = perf_counter()
         top = bar.value()
         gap = bar.maximum() - top
         # 同时限制段数和字符量，避免日志里偶尔出现的长行拖慢一拍。
@@ -148,9 +154,16 @@ class DraftLayout(QTimer):
             self._reveal(doc.findBlock(self._hidden_start).blockNumber(), forward=True)
         else:
             first = doc.findBlock(max(self._hidden_start, self._tail_start - _CHUNK))
-            self._reveal(max(self.tail_row - 192, first.blockNumber()), forward=False)
+            self._reveal(max(self.tail_row - self._rows, first.blockNumber()), forward=False)
         layout = doc.documentLayout()
         assert layout is not None
         layout.blockBoundingRect(doc.lastBlock())
         # 增量可能发生在当前视口的任一侧，保持用户最近一次手动滚动后的阅读位置。
         bar.setValue(top if at_head else bar.maximum() - gap)
+        # 文末向上补排时，慢批减量，轻载逐步恢复。每次重排有固定开销，避免切得过碎。
+        if not at_head:
+            elapsed = perf_counter() - started
+            if elapsed > 0.008:
+                self._rows = max(64, self._rows // 2)
+            elif elapsed < 0.005:
+                self._rows = min(192, self._rows + 32)

@@ -67,3 +67,31 @@ def test_history_message_preparation(style):
         f"{style} {size} 轮，规范化 {median(normalize[2:]):.3f} ms，"
         f"分批 {median(group[2:]):.3f} ms，提问预览 {median(question[2:]):.3f} ms"
     )
+
+
+@pytest.mark.perf
+def test_restored_question_jump(qapp):
+    """相同的提问、批次与定位键，交替测量逐条查找和预建索引查找。"""
+    from types import SimpleNamespace
+
+    from plugins.qt_frontend.widgets.question_edge_navigator import QuestionBatchIndex, locate_question_batch
+    from plugins.qt_frontend.widgets.ui_helpers import prepare_history_display
+
+    messages = []
+    for i in range(4000):
+        messages.append({"role": "user", "content": f"第 {i} 个问题" + "这是一段粘贴的说明。" * 115})
+        messages.append({"role": "assistant", "content": f"回复 {i}"})
+    prepared = prepare_history_display(SimpleNamespace(messages=messages, _messages_version=1), consolidated=True)
+    batches = prepared.batches
+    key = prepared.previews[-1].key
+    indexes = (QuestionBatchIndex(batches), prepared.batch_index)
+    samples = ([], [])
+    for run in range(12):
+        for mode in (0, 1) if run % 2 else (1, 0):
+            start = perf_counter_ns()
+            result = locate_question_batch(batches, key, batch_index=indexes[mode])
+            elapsed = (perf_counter_ns() - start) / 1e6
+            assert result == len(batches) - 2
+            if run >= 2:
+                samples[mode].append(elapsed)
+    print(f"4000 轮旧会话末问定位，普通索引 {median(samples[0]):.3f} ms，恢复索引 {median(samples[1]):.3f} ms")

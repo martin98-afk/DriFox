@@ -10,6 +10,7 @@ import hashlib
 from collections import OrderedDict
 from compression import zstd
 from datetime import datetime
+from math import copysign
 from pathlib import Path
 from sys import getsizeof
 from threading import RLock, Thread
@@ -46,7 +47,6 @@ _EXTRAS_BASELINE_SESSIONS = 32
 _BASELINE_DIGEST_LIMIT = 65536
 _SNAPSHOT_ITEMS = 128
 _PACK_AS_BYTES = object()
-_SNAPSHOT_ATOMS = frozenset((str, int, float, bool, type(None)))
 # 剥离哨兵：轻量消息携带的绝对索引（int）。渲染/轨迹懒读据此定位 extras 行；
 # 老消息与保活窗内消息无哨兵 → 字段本就在消息里，无需查表。
 OFFLOAD_IDX_FIELD = "_x_idx"
@@ -785,6 +785,27 @@ def extract_last_user_ts_from_log(conn, session_id: str, head: int) -> str:
     return ""
 
 
+class _SnapshotNumber:
+    """字典快照用 JSON 数字语义比较，区分 True、1、1.0 和正负零。"""
+
+    __slots__ = ("value",)
+
+    def __init__(self, value):
+        self.value = value
+
+    def __eq__(self, other):
+        value = self.value
+        if value is other:
+            return True
+        if type(value) is not type(other) or value != other:
+            return False
+        return type(value) is not float or value != 0.0 or copysign(1, value) == copysign(1, other)
+
+
+_SNAPSHOT_TRUE = _SnapshotNumber(True)
+_SNAPSHOT_FALSE = _SnapshotNumber(False)
+
+
 class _PackedSnapshot(NamedTuple):
     """大对象快照。轻量正文与完整消息分开判等，预算仍按原始 JSON 字节计算。"""
 
@@ -821,7 +842,14 @@ def _clone_snapshot(value: Any, room: list[int]) -> Any:
         return _PACK_AS_BYTES
     result = value.copy()
     for key, item in (value.items() if kind is dict else enumerate(value)):
-        if type(item) not in _SNAPSHOT_ATOMS:
+        child = type(item)
+        if child is str or item is None:
+            continue
+        if child is bool:
+            result[key] = _SNAPSHOT_TRUE if item else _SNAPSHOT_FALSE
+        elif child is int or child is float:
+            result[key] = _SnapshotNumber(item)
+        else:
             cloned = _clone_snapshot(item, room)
             if cloned is _PACK_AS_BYTES:
                 return _PACK_AS_BYTES
@@ -843,6 +871,7 @@ class SessionRepository:
         self._db = db_manager
         # 已提交版本和对象引用。事务内核对版本，重启和淘汰后可由日志重建。
         self._content_hash_cache: OrderedDict[str, tuple] = OrderedDict()
+        self._baseline_version: tuple | None = None
         # 完整消息存独立副本或 _PackedSnapshot，轻量消息只存已核对的正文 bytes，None 为未缓存。
         # 两类快照不可互相命中，否则去掉引用的普通消息可能重新带上旧扩展字段。
         self._digest_snapshot: OrderedDict[str, tuple[list, list[bytes], list[int]]] = OrderedDict()
@@ -1001,7 +1030,20 @@ class SessionRepository:
         conn = self._db._conn
         reused: dict[int, bytes | None] = {}
         old, digests, _ = self._digest_snapshot.get(session_id, ([], [], []))
-        for key, body in message_log.light_bodies(conn, session_id, list(pending), len(messages)):
+        # 同一批轻量消息再次提交时，只需确认引用仍然存在，避免从 SQLite 取回全部正文。
+        if (
+            len(pending) >= 32
+            and len(messages) <= 4 * len(pending)
+            and all(
+                (i := indices[0]) < len(old) and digests[i] == key and _light_snapshot(old[i])
+                for key, indices in pending.items()
+            )
+            and message_log.light_keys_present(conn, session_id, pending)
+        ):
+            rows = ((key, None) for key in list(pending))
+        else:
+            rows = message_log.light_bodies(conn, session_id, list(pending), len(messages))
+        for key, body in rows:
             # 查询仍须确认对象存在。相同摘要的正文不可变，复用已校验的字节可省去反复解压。
             indices = pending.pop(key)
             first = indices[0]
@@ -1179,6 +1221,9 @@ class SessionRepository:
             old = rows[0] if rows else {}
             raw = old.get("messages")
             head = message_log.revision(raw)
+            # 日志归并会重用版本号。其它写入方可能在两次保存之间换掉整段历史。
+            if self._content_hash_cache and self._baseline_version != message_log.session_change_token(conn):
+                self._content_hash_cache.clear()
             cached = self._content_hash_cache.get(session_id)
             if head and cached and cached[0] == head:
                 previous = cached[1]
@@ -1257,6 +1302,9 @@ class SessionRepository:
             if pending is not None:
                 for part in pending["parts"]:
                     message_log.append_part(conn, session_id, *part)
+            # 在事务结束前取版本，避免把紧随其后的外部写入当成本次提交。
+            version = message_log.session_change_token(conn)
+        self._baseline_version = version
         self._content_hash_cache[session_id] = (head, current)
         self._content_hash_cache.move_to_end(session_id)
         total = sum(len(keys) for _, keys in self._content_hash_cache.values())

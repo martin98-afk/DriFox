@@ -5,6 +5,7 @@ import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
+from typing import cast
 
 import orjson
 
@@ -33,7 +34,7 @@ class _Baseline:
     tools: int
     system: int
     history: bytes
-    kinds: bytes
+    kinds: bytes | tuple[str, ...]
     length: int
     sent: float
     thinking: int | None
@@ -43,7 +44,12 @@ def _compact(sample: Prefix) -> _Baseline:
     history = sample.history
     # hash() 的结果为有符号 Py_ssize_t，保留全部位。类别不参与前缀比较。
     hashes = struct.pack(f"={len(history)}q", *history)
-    kinds = bytes(map(_KIND_ID.__getitem__, getattr(history, "kinds", ())))
+    labels = getattr(history, "kinds", ())
+    try:
+        kinds = bytes(map(_KIND_ID.__getitem__, labels))
+    except KeyError:
+        # 分步热更新时，消息分类器可能比当前编码表多一种类别。仍报告原类别。
+        kinds = tuple(labels)
     return _Baseline(
         sample.route, sample.tools, sample.system, hashes, kinds, sample.length, sample.sent, sample.thinking
     )
@@ -162,8 +168,9 @@ def compare_and_store(session_id: str, current: Prefix) -> dict:
         return {"change": "first", **details}
 
     # 热更新时兼容尚未替换的旧基线。
-    if isinstance(previous, Prefix):
-        previous = _compact(previous)
+    if isinstance(previous, Prefix) or not isinstance(previous.history, bytes):
+        # 旧模块构造的 Prefix 不一定与当前类同一身份。
+        previous = _compact(cast(Prefix, previous))
     shared = _shared_items(previous.history, baseline.history)
     changes = [name for name in ("route", "tools", "system") if getattr(previous, name) != getattr(current, name)]
     if previous.thinking is not None and current.thinking is not None and previous.thinking != current.thinking:
@@ -172,7 +179,8 @@ def compare_and_store(session_id: str, current: Prefix) -> dict:
         changes.append("history")
         for key_name, sample in (("old_kind", previous), ("new_kind", baseline)):
             if shared < len(sample.kinds):
-                details[key_name] = _KINDS[sample.kinds[shared]]
+                kind = sample.kinds[shared]
+                details[key_name] = _KINDS[kind] if isinstance(kind, int) else kind
             elif shared == sample.length:
                 details[key_name] = "end"
     elif previous.length > _MAX_ITEMS:

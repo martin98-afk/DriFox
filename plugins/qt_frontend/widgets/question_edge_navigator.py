@@ -71,8 +71,9 @@ def question_identity(msg):
 class QuestionBatchIndex:
     """一次遍历同时建立批次到轮号的前缀表和提问到批次的反向索引。"""
 
-    def __init__(self, batches):
+    def __init__(self, batches, *, legacy_keys: dict[int, str | None] | None = None):
         self.batch_id = id(batches)
+        self.legacy: dict[str, int] = {}
         self.size = len(batches)
         prefix = [0]
         count = 0
@@ -87,8 +88,11 @@ class QuestionBatchIndex:
                     # 带轮次 ID 的用户消息只有繁忙态注入不展示，与 _is_hook_message 一致。
                     if msg.get("_hook_injected") is not True:
                         turns[uid] = None if uid in turns else i
+                elif legacy_keys and (key := legacy_keys.get(id(msg))):
+                    # 后台恢复时，批次与预览引用同一份规范消息。复用已算好的书签键，不按行号猜测。
+                    self.legacy[key] = i
                 elif stamp := msg.get("ts_ms") or msg.get("timestamp"):
-                    # 旧会话只登记时间戳，不在建表时哈希整段正文。相同时间戳回退到原匹配逻辑。
+                    # 单独重建批次时只登记时间戳，不在建表时哈希整段正文。
                     stamp = str(stamp)
                     stamps[stamp] = None if stamp in stamps else i
             prefix.append(count)
@@ -126,13 +130,15 @@ def locate_question_batch(batches, key, *, batch_index: QuestionBatchIndex | Non
         return found
     target, _, ordinal = key.rpartition("/")
     stamp = target.rpartition("/")[0]
-    if batch_index and ordinal == "1":
-        index = batch_index.stamps.get(stamp)
+    if batch_index:
+        index = batch_index.legacy.get(key)
+        if index is None and ordinal == "1":
+            index = batch_index.stamps.get(stamp)
         if index is not None and (batch := batches[index]):
             msg = batch[0]
             if msg.get("role") == "user" and not user_turn_id(msg) and not is_hook(msg):
                 identity, _ = question_identity(msg)
-                if f"{identity}/1" == key:
+                if identity == target:
                     return index
     # 同秒连发或没有时间戳的旧记录，仅统计目标指纹，不保存沿途所有提问。
     occurrence = 0
@@ -153,7 +159,7 @@ def locate_question_batch(batches, key, *, batch_index: QuestionBatchIndex | Non
     return None
 
 
-def question_previews(messages):
+def question_previews(messages, *, legacy_keys: dict[int, str | None] | None = None):
     rows = []
     occurrences = {}
     current = None
@@ -180,6 +186,10 @@ def question_previews(messages):
                 occurrence = occurrences.get(identity, 0) + 1
                 occurrences[identity] = occurrence
                 key = f"{identity}/{occurrence}"
+                if legacy_keys is not None:
+                    # 同一个字典被多次引用时不能唯一定位，保留逐条核验路径。
+                    marker = id(msg)
+                    legacy_keys[marker] = None if marker in legacy_keys else key
             # 纯文本沿用消息中的字符串；多模态转换出的临时长文本只保留标题所需前缀。
             source = text if isinstance(content, str) else text[:181]
             current = QuestionPreview(source, key, format_title=True)

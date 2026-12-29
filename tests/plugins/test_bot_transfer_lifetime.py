@@ -31,6 +31,7 @@ def test_partial_attachment_cancel_retry_and_shutdown(bot):
         key = send(dict(action="begin", size=5))["id"]
         send(dict(first, id=key))
     assert len(c.api.uploads) == 2
+    assert c.api.invoke("team.extensions", {"action": "pruneImages"}) == {"files": 1, "bytes": 5}
     send(dict(action="cancel", id=key))
     assert len(c.api.uploads) == 1
     c.shutdown()
@@ -78,11 +79,31 @@ def test_restore_offsets_surrogate_boundaries_and_authorizations(bot):
     assert not pending["bots"][0]["hostTools"] and pending["secrets"] == c.data["secrets"]
     assert c.api.restore_upload is None
     backup(dict(action="begin"))
+    assert c.api.restore_upload is not None
     handle = c.api.restore_upload[1]
     backup(dict(action="begin"))
     assert handle.closed
     backup(dict(action="cancel"))
     assert c.api.restore_upload is None
+
+
+def test_backup_partial_write_failure_closes_stream(bot, monkeypatch):
+    c = bot.controller()
+    backup = c.api.backup
+    key = backup(dict(action="begin"))["id"]
+    stream = c.api.restore_upload[1]
+    write = stream.write
+
+    def fail(data):
+        write(data[:2])
+        raise OSError("写入失败")
+
+    monkeypatch.setattr(stream, "write", fail)
+    with pytest.raises(OSError, match="写入失败"):
+        backup(dict(action="chunk", id=key, offset=0, chunk="备份"))
+    assert stream.closed and c.api.restore_upload is None
+    with pytest.raises(ValueError, match="无效"):
+        backup(dict(action="preview", id=key))
 
 
 def test_web_state_keeps_private_rows_and_python_snapshot_independent(bot):
@@ -111,3 +132,26 @@ def test_history_ties_remain_stable_across_batches_and_archives(bot):
     rows = c.api.invoke("team.history.search", {"query": "STRASSE"})["results"]
     assert [r["lineId"] for r in rows] == ["new"] + [str(i) for i in range(199)]
     assert c.api.invoke("team.history.search", {"id": "old"})["results"] == rows[:1]
+
+
+def test_extension_search_keeps_order_and_filters_all_terms(bot):
+    c = bot.controller()
+    c.current["name"] = ""
+    c.current["chat"] = [dict(who=i, text="Straße 中文", at=1) for i in range(3000)]
+    c.data["rooms"].append(
+        dict(name="", log=[dict(who="群主", text="中文 STRASSE", at="2"), dict(text="中文", at="3")])
+    )
+    query = dict(action="search", query=" STRASSE   中文")
+    rows = c.api.invoke("team.extensions", query)["results"]
+    assert rows[0] == dict(name="群聊", who="群主", text="中文 STRASSE", at="2", sessionId=None)
+    assert rows[1] == dict(name="Bot", who="", text="Straße 中文", at=1, sessionId=None)
+    assert [r["who"] for r in rows[2:]] == list(range(1, 199))
+    assert c.api.invoke("team.extensions", dict(action="search", query=" ")) == {"results": []}
+
+
+def test_extension_search_does_not_limit_search_to_preview_or_prefix(bot):
+    c = bot.controller()
+    text = "a" * 125 + "Straße" + "b" * 2200 + "末尾"
+    c.current["chat"] = [dict(text=text[:-1]), dict(text=text)]
+    result = c.api.invoke("team.extensions", dict(action="search", query="STRASSE 末尾"))
+    assert [row["text"] for row in result["results"]] == [text[:2000]]

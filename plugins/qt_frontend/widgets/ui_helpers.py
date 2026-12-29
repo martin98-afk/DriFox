@@ -19,7 +19,7 @@ import re
 import time
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Callable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple
 
 from loguru import logger
 from PyQt5.QtCore import QEvent, QRect, Qt, QTimer, QVariantAnimation, pyqtSignal
@@ -32,6 +32,9 @@ from ..utils.motion import retarget
 from ..utils.appearance import get_icon
 from . import MessageCard
 from .elided_label import _ElidedLabel
+
+if TYPE_CHECKING:
+    from .question_edge_navigator import QuestionBatchIndex
 
 __all__ = [
     # 代码保存辅助
@@ -578,6 +581,7 @@ class PreparedHistory:
     message_count: int
     batches: list
     previews: list
+    batch_index: "QuestionBatchIndex"
 
     def matches(self, session):
         return (
@@ -588,15 +592,30 @@ class PreparedHistory:
 
 
 def is_short_cached_history(record):
-    """仅短会话在主线程直接恢复。冷记录即使只有一轮也可能需要解压长回复。"""
+    """冷记录、长会话和需要计算大段书签摘要的旧记录交给后台准备。"""
     messages = record.get("messages") if record else None
-    return bool(messages) and len(messages) < 200
+    if not messages or len(messages) >= 200:
+        return False
+    # 无轮次 ID 的提问用全文生成书签键。只读字符串长度，避免在点击回调里编码或拼接正文。
+    remaining = 256 * 1024
+    for message in messages:
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        turn_id = message.get("_turn_id")
+        if isinstance(turn_id, str) and turn_id:
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            remaining -= len(content)
+            if remaining < 0:
+                return False
+    return True
 
 
 def prepare_history_display(session, *, consolidated=False, scan_tool_args=True):
     """从同一规范快照构建历史回复批次和提问预览。"""
     from ..dependencies import engine_messages
-    from .question_edge_navigator import question_previews
+    from .question_edge_navigator import QuestionBatchIndex, question_previews
 
     # 刚从记录恢复的会话由 ChatSession.from_dict 完成规范化，此时尚未发布给窗口。
     messages = session.messages if consolidated else engine_messages.consolidate_messages(session.messages, owner=session)
@@ -610,9 +629,10 @@ def prepare_history_display(session, *, consolidated=False, scan_tool_args=True)
     # 同步切换不遍历所有工具参数。未预检的批次仍在真正建卡时独立深拷贝。
     if scan_tool_args and isinstance(batches, RestoredHistoryBatches):
         batches.prepare_tool_copies(i for i, batch in enumerate(batches) if batch[0]["role"] != "user")
-    return PreparedHistory(
-        session, session._messages_version, len(session.messages), batches, question_previews(messages)
-    )
+    legacy_keys: dict[int, str | None] = {}
+    previews = question_previews(messages, legacy_keys=legacy_keys)
+    index = QuestionBatchIndex(batches, legacy_keys=legacy_keys)
+    return PreparedHistory(session, session._messages_version, len(session.messages), batches, previews, index)
 
 
 def collect_tool_call_ids(messages: list, start_idx: int, end_idx: int) -> list:

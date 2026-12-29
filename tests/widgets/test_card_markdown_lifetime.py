@@ -49,6 +49,7 @@ def test_inline_markup_matches_standard_parser_on_stream_boundaries(wrapper):
         "![图](https://example.org/img.png)",
         "![图](https://example.org/a_b/c_d.png?size=2&v=2)",
         "[示例](https://example.org/_强调_?x=1&amp;y=2)",
+        "[标题](https://example.org/aa___强调___c_)",
         "![](/path/file.png)",
         "!![图](file:///D:/media/movie.mp4)",
         "![嵌套 **标题**](foo(bar).png)",

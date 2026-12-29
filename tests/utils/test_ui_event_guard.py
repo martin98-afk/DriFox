@@ -53,11 +53,11 @@ def test_observers_stop_and_destroy_while_dispatching(qapp):
     calls = []
 
     class Listener(QObject):
-        def eventFilter(self, obj, event):
+        def eventFilter(self, a0, a1):
             calls.append(self.objectName())
             if self.objectName() == "second":
                 remove_first()
-                return event.type() == QEvent.User
+                return a1 is not None and a1.type() == QEvent.Type.User
             return False
 
     target = QObject()
@@ -65,16 +65,48 @@ def test_observers_stop_and_destroy_while_dispatching(qapp):
     first.setObjectName("first")
     second.setObjectName("second")
     base.setObjectName("guard")
-    kinds = (QEvent.User, QEvent.User + 1)
-    install_event_guard(target, QEvent.User, base)
+    kinds = (QEvent.Type.User, QEvent.Type(QEvent.Type.User + 1))
+    install_event_guard(target, QEvent.Type.User, base)
     remove_first = observe_events(target, kinds, first)
     remove_second = observe_events(target, kinds, second)
-    QCoreApplication.sendEvent(target, QEvent(QEvent.User + 1))
-    QCoreApplication.sendEvent(target, QEvent(QEvent.User))
+    QCoreApplication.sendEvent(target, QEvent(QEvent.Type(QEvent.Type.User + 1)))
+    QCoreApplication.sendEvent(target, QEvent(QEvent.Type.User))
     assert calls == ["second", "second"]
     sip.delete(second)
     remove_second()
     remove_first()
-    QCoreApplication.sendEvent(target, QEvent(QEvent.User))
+    QCoreApplication.sendEvent(target, QEvent(QEvent.Type.User))
     assert calls == ["second", "second", "guard"]
-    assert not target._drifox_event_guards.observers
+    assert not target.__dict__["_drifox_event_guards"].observers
+
+
+def test_observer_upgrades_pre_reload_router(qapp):
+    from plugins.qt_frontend.utils.ui_event_guard import observe_events
+
+    calls = []
+    kind = QEvent.Type.User
+
+    class Legacy(QObject):
+        def eventFilter(self, a0, a1):
+            if a1 is not None and a1.type() == kind:
+                calls.append("legacy")
+            return False
+
+    class Listener(QObject):
+        def eventFilter(self, a0, a1):
+            calls.append(self.objectName())
+            return False
+
+    target = QObject()
+    legacy = Legacy(target)
+    base, observer = Listener(), Listener()
+    base.setObjectName("base")
+    observer.setObjectName("observer")
+    legacy.__dict__["handlers"] = {kind: base.eventFilter}
+    target.__dict__["_drifox_event_guards"] = legacy
+    target.installEventFilter(legacy)
+    stop = observe_events(target, (kind,), observer)
+    QCoreApplication.sendEvent(target, QEvent(kind))
+    stop()
+    QCoreApplication.sendEvent(target, QEvent(kind))
+    assert calls == ["observer", "base", "base"]

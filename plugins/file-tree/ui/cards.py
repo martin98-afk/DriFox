@@ -39,7 +39,7 @@ from PyQt5.QtCore import (
     QTimer,
     pyqtSignal,
 )
-from PyQt5.QtGui import QColor, QCursor, QFont, QIcon, QKeySequence
+from PyQt5.QtGui import QColor, QCursor, QFont, QIcon, QKeySequence, QTextDocument
 from PyQt5.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -1029,6 +1029,7 @@ class FileTreeCard(QWidget):
             self._set_search_visible(True)
         if index != _PAGE_PREVIEW and self._preview_page is not None:
             self._preview_page.release_image()
+            self._preview_page.release_readonly()
         panel = getattr(self, "_quick_panel", None)
         if panel is None:
             return
@@ -3253,10 +3254,10 @@ class FileTreeCard(QWidget):
             self._close_preview()
             self._open_file(path)
 
-    def _render_preview(self, path: str) -> bool:
-        """把文件渲染进预览页并切到预览态；返回是否成功（不含任何降级动作）"""
+    def _prepare_preview(self) -> Optional[FilePreviewPage]:
+        """文件与只读文档共用同一页；未保存确认取消时不替换内容。"""
         if self._preview_page is not None and not self._preview_page.confirm_switch():
-            return True  # 未保存确认里取消：保持当前内容，不算失败
+            return None
         if self._preview_page is None:
             self._preview_page = FilePreviewPage(self)
             self._preview_page.back_requested.connect(self._close_preview)
@@ -3275,10 +3276,29 @@ class FileTreeCard(QWidget):
                 font_size=self._colors.get("font_size", 0),
                 scrollbar_qss=self._scrollbar_qss,
             )
-        if not self._preview_page.load(path):
+        return self._preview_page
+
+    def _render_preview(self, path: str) -> bool:
+        """把文件渲染进预览页并切到预览态；返回是否成功（不含任何降级动作）"""
+        page = self._prepare_preview()
+        if page is None:
+            return True  # 用户取消，不降级到系统打开
+        if not page.load(path):
             return False
         self._stack.setCurrentIndex(_PAGE_PREVIEW)
-        self._preview_page.focus_content()
+        page.focus_content()
+        return True
+
+    def preview_readonly(
+        self, title: str, document: QTextDocument, *, status: str, action_text: str, on_action: Optional[Callable],
+    ) -> bool:
+        """接管一份内存文档，投递方可异步填充。切换/返回时文档随页释放，取消则不接管。"""
+        page = self._prepare_preview()
+        if page is None:
+            return False
+        page.load_readonly(title, document, status, action_text, on_action)
+        self._stack.setCurrentIndex(_PAGE_PREVIEW)
+        page.focus_content()
         return True
 
     def _close_preview(self) -> None:

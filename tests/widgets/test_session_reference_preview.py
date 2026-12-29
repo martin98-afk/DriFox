@@ -1,13 +1,16 @@
 """会话引用：原生点击、按 ID 的摘录、预发送和回看，全部使用隔离数据。"""
 
+from importlib import import_module
 from pathlib import Path
+from threading import Event, current_thread, main_thread
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from PyQt5 import sip
 from PyQt5.QtCore import QPoint, Qt
 from PyQt5.QtGui import QTextCursor
-from PyQt5.QtWidgets import QApplication, QWidget
+from PyQt5.QtWidgets import QApplication, QDialog, QMessageBox, QWidget
 
 from plugins.conversation_engine.core.context.session_reference import reference_ids
 from plugins.conversation_engine.core.conversation import backend
@@ -17,9 +20,12 @@ from plugins.conversation_engine.core.engines.ui.engine import _PreSendWorker
 from plugins.conversation_engine.core.hooks.hook_manager import HookManager
 from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 from plugins.qt_frontend.main_widget import OpenAIChatToolWindow as Window
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry, WorkbenchTabInfo
 from plugins.qt_frontend.widgets.bottom_input_area import FileMentionObject, SendableTextEdit, SessionLink
 from plugins.qt_frontend.widgets.message_card import MessageCard
-from plugins.qt_frontend.widgets.session_preview import SessionPreview, _snapshot
+from plugins.qt_frontend.widgets.session_preview import _snapshot, show_reference
+from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
+from plugins.qt_frontend.widgets.workbench_panel import WorkbenchPanel
 
 
 @pytest.fixture
@@ -79,9 +85,24 @@ def _editor(qtbot):
     return host, edit
 
 
-def test_select_click_reopen_keyboard_and_delete(qtbot, records):
+def _workbench(host, monkeypatch):
+    host.resize(1200, 500)
+    panel = WorkbenchPanel(host)
+    panel.setGeometry(700, 0, 500, 500)
+    panel.show()
+    ui = import_module("plugins.file-tree.ui")
+    info = WorkbenchTabInfo("file-tree", "file-tree", "文件树", ui._create_page)
+    registry = UIPluginRegistry.get_instance()
+    monkeypatch.setattr(registry, "get_workbench_tabs", lambda: [info])
+    manager = SimpleNamespace(workbench_panel=panel, open_workbench_tab=panel.open_plugin_page)
+    monkeypatch.setattr(TabManagerWindow, "get_instance", lambda: manager)
+    return panel
+
+
+def test_select_click_reopen_keyboard_and_delete(qtbot, records, monkeypatch):
     data, storage = records
     host, edit = _editor(qtbot)
+    panel = _workbench(host, monkeypatch)
     host.input_area = edit
     host._file_mention_card = Mock()
     host._card_manager = Mock()
@@ -94,19 +115,26 @@ def test_select_click_reopen_keyboard_and_delete(qtbot, records):
     point = _point(edit)
     assert edit._file_mention_object.path_at(edit, point, hover=True) == SessionLink("b", "同名")
     qtbot.mouseClick(edit.viewport(), Qt.LeftButton, pos=point)
-    dialog = host.findChild(SessionPreview)
-    qtbot.waitUntil(lambda: "第二份" in dialog.body.toPlainText())
-    assert dialog.body.isReadOnly() and "第一份" not in dialog.body.toPlainText()
+    assert not host.findChildren(QDialog, "sessionReferencePreview")
+    tree = panel.get_plugin_page("file-tree")
+    page = tree._preview_page
+    body = page._md_view
+    qtbot.waitUntil(lambda: "第二份" in body.toPlainText())
+    assert panel.current_tab_id() == "file-tree" and tree._stack.currentWidget() is page
+    assert body.isReadOnly() and "第一份" not in body.toPlainText()
+    assert page._name_label.full_text() == "同名" and page._readonly_status.text() == "当前摘录"
+    assert not page.current_path() and not page._enter_edit() and not page.save_current()
+    assert all(w.isHidden() for w in (page._edit_btn, page._save_btn, page._reload_btn, page._open_with_btn))
     host.handle_recommended_question.assert_not_called()
-    qtbot.mouseClick(dialog.source, Qt.LeftButton)
+    qtbot.mouseClick(page._source_btn, Qt.LeftButton)
     host.handle_recommended_question.assert_called_once_with("b", "session")
-    qtbot.waitUntil(lambda: not host.findChildren(SessionPreview))
     data["b"]["messages"][1]["content"] = "更新内容"
     edit.moveCursor(QTextCursor.Start)
     qtbot.keyClick(edit, Qt.Key_O, Qt.ControlModifier)
-    dialog = host.findChild(SessionPreview)
-    qtbot.waitUntil(lambda: "更新内容" in dialog.body.toPlainText())
-    dialog.close()
+    qtbot.waitUntil(lambda: "更新内容" in body.toPlainText())
+    assert tree._preview_page is page
+    qtbot.mouseClick(page._back_btn, Qt.LeftButton)
+    assert tree._stack.currentWidget() is not page and not body.toPlainText()
     qtbot.keyClick(edit, Qt.Key_Delete)
     assert not edit.session_references(edit.toPlainText())
     edit.undo()
@@ -188,14 +216,151 @@ def test_actual_hook_save_reload_and_source_removed(qtbot, hooks, records, tmp_p
     card.resize(590, 150)
     card.show()
     QApplication.processEvents()
+    panel = _workbench(host, monkeypatch)
     field = card.viewer.text_edit
     assert FileMentionObject.target_at(field.document(), 2) == SessionLink("b", "同名")
     qtbot.mouseClick(field.viewport(), Qt.LeftButton, pos=_point(field, 2))
-    dialog = host.findChild(SessionPreview)
-    assert dialog.body.toPlainText() == snapshots["b"]
+    tree = panel.get_plugin_page("file-tree")
+    page = tree._preview_page
+    assert page._md_view.toPlainText() == snapshots["b"]
     assert storage.get.call_count == 2
-    assert dialog.status.text() == "发送时快照"
-    dialog.close()
+    assert page._readonly_status.text() == "发送时快照"
+    panel.open_start_tab()
+    panel.open_plugin_page("file-tree")
+    tree._on_refresh()
+    qtbot.waitUntil(page._md_view.isVisible)
+    assert page._md_view.toPlainText() == snapshots["b"] and storage.get.call_count == 2
+    assert not host.handle_recommended_question.called
+    qtbot.mouseClick(page._source_btn, Qt.LeftButton)
+    host.handle_recommended_question.assert_called_once_with("b", "session")
+
+
+def test_readonly_search_and_switch_back_to_file(qtbot, monkeypatch, tmp_path, records):
+    data, storage = records
+    host, edit = _editor(qtbot)
+    panel = _workbench(host, monkeypatch)
+    tree = UIPluginRegistry.get_instance().open_workbench_page("file-tree")
+    path = tmp_path / "sample.txt"
+    path.write_bytes(b"original text")
+    assert tree.preview_path(str(path))
+    page = tree._preview_page
+    assert page._enter_edit()
+    page._code_view.insertPlainText("draft")
+    page.prompt_unsaved = Mock(return_value=QMessageBox.Cancel)
+    link = SessionLink("b", "<b>标题</b>")
+    show_reference(edit, link)
+    page.prompt_unsaved.assert_called_once()
+    assert not storage.get.called and page.has_unsaved_changes()
+    assert "draft" in page._code_view.toPlainText()
+    page.prompt_unsaved.return_value = QMessageBox.No
+    data["b"]["messages"][1]["content"] = "🦊 <img src='no.png'> [链接](file:///a) " + "关键词 " * 160
+    show_reference(edit, link)
+    body = page._md_view
+    qtbot.waitUntil(lambda: "关键词" in body.toPlainText())
+    assert "<img src='no.png'>" in body.toPlainText() and page._name_label.textFormat() == Qt.PlainText
+    assert panel.get_plugin_page("file-tree")._preview_page is page
+    assert page.current_kind() == "readonly" and not page.has_unsaved_changes()
+    body.setFocus()
+    qtbot.keyClick(body, Qt.Key_F, Qt.ControlModifier)
+    assert page._find_bar.isVisible()
+    page._find_bar._edit.setText("关键词")
+    assert len(page._find_ranges) == 160 and len(body.extraSelections()) == 160
+    assert body.textCursor().selectedText() == "关键词" and body.isVisible()
+    qtbot.keyClick(page._find_bar._edit, Qt.Key_Return)
+    assert page._find_index == 1
+    qtbot.keyClick(page._find_bar._edit, Qt.Key_Escape)
+    assert page._find_bar.isHidden() and not body.extraSelections()
+    old = body.document()
+    assert tree.preview_path(str(path))
+    qtbot.waitUntil(lambda: sip.isdeleted(old))
+    assert tree._preview_page is page and page.current_path() == str(path)
+    assert page._code_view.toPlainText() == "original text" and path.read_bytes() == b"original text"
+    assert page._source_btn.isHidden() and page._readonly_status.isHidden()
+    assert page._open_with_btn.isVisible() and page._reload_btn.isVisible() and page._edit_btn.isVisible()
+    assert page._enter_edit()
+
+
+def test_late_excerpt_cannot_replace_next_preview(qtbot, monkeypatch, tmp_path):
+    from drifox_zero import sdk
+
+    host, edit = _editor(qtbot)
+    panel = _workbench(host, monkeypatch)
+    release = Event()
+    started = Event()
+    readers = []
+
+    def read(ids):
+        if ids == ["a"]:
+            readers.append(current_thread())
+            started.set()
+            release.wait(5)
+        return SimpleNamespace(snapshots={"a": "迟到的结果", "b": "新的内容"})
+
+    monkeypatch.setattr(sdk, "build_referenced_context", read)
+    for next_is_file in (False, True):
+        release.clear()
+        started.clear()
+        try:
+            show_reference(edit, SessionLink("a", "同名"))
+            qtbot.waitUntil(started.is_set)
+            assert readers[-1] is not main_thread()
+            tree = panel.get_plugin_page("file-tree")
+            page = tree._preview_page
+            old = page._md_view.document()
+            if next_is_file:
+                path = tmp_path / "next.txt"
+                path.write_bytes(b"next")
+                assert tree.preview_path(str(path))
+            else:
+                show_reference(edit, SessionLink("b", "同名"))
+                qtbot.waitUntil(lambda: page._md_view.toPlainText() == "新的内容")
+            qtbot.waitUntil(lambda: sip.isdeleted(old))
+        finally:
+            release.set()
+        qtbot.waitUntil(lambda: not readers[-1].is_alive())
+        if next_is_file:
+            assert page._code_view.toPlainText() == "next" and not page._md_view.toPlainText()
+        else:
+            assert page._md_view.toPlainText() == "新的内容"
+            page._source_btn.click()
+            host.handle_recommended_question.assert_called_once_with("b", "session")
+
+
+def test_pending_snapshot_and_missing_snapshot_never_read_current(qtbot, monkeypatch, records):
+    _, storage = records
+    host, _ = _editor(qtbot)
+    panel = _workbench(host, monkeypatch)
+    card = QWidget(host)
+    card.role, card._session_refs, card._parent = "user", [], host
+    card._turn_id, card._reference_owner_id = "turn", "owner"
+    field = QWidget(card)
+    session = SimpleNamespace(session_id="owner", messages=[])
+    host.session_manager = SimpleNamespace(get_current_session=lambda: session)
+    link = SessionLink("b", "同名")
+    show_reference(field, link)
+    page = panel.get_plugin_page("file-tree")._preview_page
+    assert "等待" in page._md_view.toPlainText()
+    page.open_find()
+    page._find_bar._edit.setText("快照")
+    session.messages.append({"role": "user", "_turn_id": "turn", "_session_snapshots": {"b": "已写入快照"}})
+    qtbot.waitUntil(lambda: page._md_view.toPlainText() == "已写入快照")
+    assert page._md_view.textCursor().selectedText() == "快照"
+    session.session_id = "other"
+    show_reference(field, link)
+    assert "没有可用" in page._md_view.toPlainText() and not storage.get.called
+
+
+def test_missing_preview_plugin_is_not_a_dialog_or_a_read(qtbot, monkeypatch, records):
+    from plugins.qt_frontend.qt.info_bar import InfoBar
+
+    host, edit = _editor(qtbot)
+    _, storage = records
+    warning = Mock()
+    monkeypatch.setattr(InfoBar, "warning", warning)
+    monkeypatch.setattr(UIPluginRegistry.get_instance(), "open_workbench_page", Mock(return_value=QWidget(host)))
+    show_reference(edit, SessionLink("a", "同名"))
+    warning.assert_called_once()
+    assert not storage.get.called and not host.findChildren(QDialog, "sessionReferencePreview")
 
 
 def test_interject_snapshot_updates_prewritten_turn(qapp, records, hooks):

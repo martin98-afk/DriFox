@@ -95,11 +95,13 @@ def _stack_summary(frame, limit: int) -> traceback.StackSummary:
     """同文件只读一次，保留命中的行。普通大模块不进入进程级 linecache。"""
     positions = []
     wanted: dict[str, set[int]] = {}
+    namespaces = {}
     for current, number in islice(traceback.walk_stack(frame), limit):
         code = current.f_code
         positions.append((code.co_filename, number, code.co_name))
         if number is not None:
             wanted.setdefault(code.co_filename, set()).add(number)
+            namespaces.setdefault(code.co_filename, current.f_globals)
 
     lines = {}
     for filename, numbers in wanted.items():
@@ -116,9 +118,10 @@ def _stack_summary(frame, limit: int) -> traceback.StackSummary:
                 continue
             except OSError, UnicodeError, SyntaxError, ValueError:
                 pass
+        # 打包模块和自定义加载器可能只通过 get_source 提供源码。
         linecache.checkcache(filename)
         for number in numbers:
-            lines[filename, number] = linecache.getline(filename, number).rstrip()
+            lines[filename, number] = linecache.getline(filename, number, namespaces[filename]).rstrip()
 
     stack = traceback.StackSummary()
     for filename, number, name in reversed(positions):

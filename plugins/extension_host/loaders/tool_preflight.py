@@ -7,6 +7,7 @@ import stat
 import sys
 import threading
 import time
+import zlib
 from contextlib import contextmanager
 from pathlib import Path
 from types import CodeType
@@ -26,6 +27,8 @@ _MAX_BATCH_FILES = 64
 _MAX_BATCH_BYTES = 1024 * 1024
 _MAX_PENDING_BYTES = _MAX_BYTES * _MAX_FILES
 _MAX_AGE = 10.0
+_MAX_PANEL_BYTES = 512 * 1024
+_PANEL_AGE = 90.0
 _compiler = threading.local()
 
 
@@ -109,10 +112,10 @@ class _FrozenCompiler:
             self.process.join(1)
 
 
-def warm_frozen_compiler():
-    """随包服务入口首次编辑时预启编译器，复用同一监听线程的空闲回收机制。"""
+def warm_frozen_compiler(*, startup: bool = False):
+    """首窗与随包服务编辑复用原编译进程。源码版仅在启动本就需要独立进程的平台预启。"""
     if (
-        not getattr(sys, "frozen", False)
+        not (getattr(sys, "frozen", False) or (startup and _use_process()))
         or threading.current_thread() is threading.main_thread()
         or getattr(_compiler, "instance", None) is not None
     ):
@@ -266,14 +269,21 @@ class _Prepared(NamedTuple):
     batch: threading.Event | None = None
 
 
+class _PanelCode(NamedTuple):
+    source_size: int
+    payload: bytes
+
+
 class _PreparedChild(NamedTuple):
     source: bytes
-    code: CodeType | bytes | SyntaxError
+    code: CodeType | bytes | SyntaxError | _PanelCode
     expires: float
     batch: threading.Event | None = None
 
 
 _pending: dict[Path, _Prepared | _PreparedChild] = {}
+# 启动编译器的短期结果不占用热更新队列，按路径一次性取出。
+_panels: dict[Path, tuple[float, _PanelCode]] = {}
 _lock = threading.Lock()
 
 
@@ -289,12 +299,24 @@ def startup_compiler(batch: threading.Event):
 
 
 def finish_startup(batch: threading.Event) -> None:
-    """只回收首窗未用到的产物，保留同时到达的热更新和其它批次。"""
+    """释放启动队列，仅短暂保留已在后台压缩的子模块，不保留插件或窗口。"""
     batch.set()
+    now = time.monotonic()
     with _lock:
+        candidates = []
         for path, item in tuple(_pending.items()):
             if item.batch is batch:
                 del _pending[path]
+                if isinstance(item.code, _PanelCode) and item.expires >= now:
+                    candidates.append((path, item.code))
+        if candidates:
+            _panels.clear()
+            remaining = _MAX_PANEL_BYTES
+            for path, code in sorted(candidates, key=lambda pair: len(pair[1].payload)):
+                remaining -= len(code.payload)
+                if remaining < 0:
+                    break
+                _panels[path] = (now + _PANEL_AGE, code)
 
 
 @contextmanager
@@ -317,11 +339,14 @@ def expire_pending() -> None:
     if getattr(_compiler, "instance", None) is not None and time.monotonic() >= _compiler.expires:
         close_compiler()
     with _lock:
-        if _pending:
+        if _pending or _panels:
             now = time.monotonic()
             for path, item in tuple(_pending.items()):
                 if item.expires < now:
                     del _pending[path]
+            for path, (expires, _) in tuple(_panels.items()):
+                if expires < now:
+                    del _panels[path]
 
 
 def decode_entry(raw: bytes) -> str:
@@ -409,6 +434,7 @@ def _remember(path: Path, item: _Prepared | _PreparedChild) -> None:
             if batch.is_set() or (current is not None and current.batch is not batch):
                 return
             item = item._replace(batch=batch)
+        _panels.pop(path, None)
         _pending.pop(path, None)
         # 仅扩展同批小入口的数量，所有线程共享原有 2 MiB 源码上限。
         used = sum(map(_source_bytes, _pending.values())) + _source_bytes(item)
@@ -432,6 +458,9 @@ def _prepare_child(path: Path, root: Path, *, packed: bool = False) -> None:
         return
     try:
         code = _compile_child(raw, str(path), packed=packed)
+        if isinstance(code, bytes) and getattr(_compiler, "batch", None) is not None:
+            # 只在启动线程压缩。随包保存源码长度，防止前缀相同的短文件误用旧结果。
+            code = _PanelCode(len(raw), zlib.compress(raw + code, 1))
     except SyntaxError as exc:
         # 保留原异常类型、源码行和定位信息，不持有监听线程的异常栈。
         code = type(exc)(*exc.args)
@@ -456,21 +485,37 @@ def take_child_code(path: Path, source: bytes) -> CodeType | None:
     """加载器复读源码，避免同尺寸快速改写或恢复时间戳时执行旧代码。"""
     with _lock:
         item = _pending.get(path)
-        if not isinstance(item, _PreparedChild):
+        panel = _panels.pop(path, None)
+        if isinstance(item, _PreparedChild):
+            del _pending[path]
+        elif item is not None or panel is None:
             return None
-        del _pending[path]
-    if item.expires < time.monotonic() or item.source != source:
+    if isinstance(item, _PreparedChild):
+        if item.expires < time.monotonic() or item.source != source:
+            return None
+        if isinstance(item.code, SyntaxError):
+            raise item.code
+        if isinstance(item.code, CodeType):
+            return item.code
+        saved = item.code
+    else:
+        if panel is None or panel[0] < time.monotonic():
+            return None
+        saved = panel[1]
+    # 仅接受本进程启动的编译器产物。不读磁盘字节码，锁外逐字节核对源码后再反序列化。
+    try:
+        if isinstance(saved, _PanelCode):
+            if saved.source_size != len(source):
+                return None
+            raw = zlib.decompress(saved.payload)
+            if not raw.startswith(source):
+                return None
+            code = marshal.loads(memoryview(raw)[saved.source_size :])
+        else:
+            code = marshal.loads(saved)
+    except EOFError, TypeError, ValueError, zlib.error:
         return None
-    if isinstance(item.code, SyntaxError):
-        raise item.code
-    # 只有独立编译器在本次进程内返回的字节码能进入这里。源码已完整复核，展开不占用队列锁。
-    if isinstance(item.code, bytes):
-        try:
-            code = marshal.loads(item.code)
-        except EOFError, TypeError, ValueError:
-            return None
-        return code if isinstance(code, CodeType) else None
-    return item.code
+    return code if isinstance(code, CodeType) else None
 
 
 def prepare_changes(events, *, ui: bool = False, ui_root: Path | None = None, packed_children: bool = False) -> None:

@@ -1712,6 +1712,10 @@ class HookManager:
             rebuilt.extend(others[previous_count:])
             self._hooks[event_name] = rebuilt
 
+    def _has_hook_source(self, skill_name: str, config_file: str) -> bool:
+        """空配置可能只留有监听记录，动态规则也可能只记录来源。"""
+        return skill_name in self._skill_to_hooks or config_file in self._config_watchers
+
     def _clear_config_watcher(self, config_file: str):
         """清除配置去重缓存，允许同一文件用不同 skill_name 重新注册
 
@@ -3173,9 +3177,7 @@ class HookManager:
             is_system_plugin: 是否来自系统内置插件（plugins/ 内置 system 族插件），标记的 hook 在 UI 上禁止删除
         """
         count = 0
-        if not dir_path.exists() or not dir_path.is_dir():
-            return count
-
+        # 文件存在已包含父目录检查，缺失目录或父路径是普通文件时同样跳过。
         hooks_file = dir_path / "hooks.json"
         if not hooks_file.exists():
             return count

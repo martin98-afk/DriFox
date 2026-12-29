@@ -169,6 +169,7 @@ from .card_render_core import (
     _wrap_code_blocks_with_copy_button_web,
     get_markdown_instance,
     get_random_greeting,
+    prewarm_lexer,
     prewarm_markdown_block_viewer,
     set_pygments_style,
 )
@@ -1464,6 +1465,10 @@ class MessageCard(SimpleCardWidget):
                     st["fence_inside"] = True
                     st["fence_marker"] = mo.group(1)
                     pending_lang = mo.group(2)
+                    # 复用跨包拼好的开栏行，同一包内已经闭合的代码也能提前准备。
+                    if len(stripped) <= 32:
+                        # 图表的语言匹配不含 #，高亮要保留 C# 的完整别名。
+                        st.setdefault("code_language", stripped[len(mo.group(1)) :].strip().removeprefix("."))
                 elif marker := _FENCE_MARKER_RE.match(stripped):
                     st["fence_inside"] = True
                     st["fence_marker"] = marker.group()
@@ -4323,20 +4328,18 @@ class MessageCard(SimpleCardWidget):
         self._last_synced_width = target_width
 
         if self.role == "user" and not self._user_quote:
-            # 简洁气泡：释放最小宽，只设上限，
-            # 实际宽度由 PlainTextViewer 按内容最长行自适应收缩
-            self.setMinimumWidth(60)
-            self.setMaximumWidth(target_width)
+            # 先算出最终下限，避免每次滚动和拖动都先缩到 60 再撑回页脚宽度。
+            if self.maximumWidth() != target_width:
+                self.setMaximumWidth(target_width)
             # 🛡️ 卡片宽度下限抬到 footer 需求宽（时间戳 + hover 按钮）：
             # 否则窄气泡（如「你好」）的卡片会比 footer 窄，Qt 压缩布局时
             # 按钮会盖到时间戳上（2026-09-16 用户截图反馈）。
             # 气泡自身仍按内容收缩（_user_bubble 右对齐 + Maximum 策略），
             # 卡片多出的部分是透明留白，不影响气泡视觉宽度。
             footer = getattr(self, "_footer_wrap", None)
-            if footer is not None:
-                need = max(footer.minimumWidth(), footer.minimumSizeHint().width())
-                if need > 60:
-                    self.setMinimumWidth(need)
+            need = max(60, footer.minimumWidth(), footer.minimumSizeHint().width()) if footer is not None else 60
+            if self.minimumWidth() != need:
+                self.setMinimumWidth(need)
             # 上限同步给 viewer（卡内边距 4*2 + viewer 布局边距 8*2），
             # cap 未变化时 set_width_cap 内部为 no-op。
             # 🐛 不受 _resize_preview_mode 拦截：preview 守卫是为 CodeWebViewer
@@ -4508,9 +4511,7 @@ class MessageCard(SimpleCardWidget):
         if header is None:
             return
         try:
-            # 先解绑固定宽，才能拿到「不被压缩时」的真实内容宽
-            header.setMinimumWidth(0)
-            header.setMaximumWidth(16777215)
+            # 身份行使用 QWidget 的布局建议宽度，测量时无需解除再恢复固定宽度。
             need = header.sizeHint().width()
             bubble = getattr(self, "_user_bubble", None)
             target = need
@@ -4518,7 +4519,8 @@ class MessageCard(SimpleCardWidget):
                 target = max(need, bubble.width())
             elif self.width() > 0:
                 target = max(need, self.width() - 8)
-            header.setFixedWidth(target)
+            if header.minimumWidth() != target or header.maximumWidth() != target:
+                header.setFixedWidth(target)
         except RuntimeError:
             pass
 
@@ -5536,6 +5538,7 @@ class MessageCard(SimpleCardWidget):
             # （下批以 carry 续扫，think 未闭合期间漏建会把劈开标记判成已闭合）。
             if getattr(self, "_proto_state", None) is None:
                 self._proto_state_reset()
+            assert self._proto_state is not None
             # [E6] 写入只 append 到块内 "_pend" 片段（O(1)），不逐 chunk 拼
             # block["text"]；读权威方经 _solidify_text_blocks 固化（幂等）。
             if (
@@ -5575,6 +5578,10 @@ class MessageCard(SimpleCardWidget):
             _think_unclosed, _tag_unclosed, _tool_unclosed, _fence_unclosed = self._proto_scan_chunk(
                 self._proto_state, chunk
             )
+            language = self._proto_state.pop("code_language", None)
+            if language and self._streaming and getattr(self.viewer, "_render_v2", False):
+                if (job := prewarm_lexer(language)) is not None:
+                    self.viewer._stream_lexer_job = job
             # 思考（含闭合片段）、工具和未闭合插件内容交给对应渲染器，避免闪入正文。
             # v1 的即时纯文本写入绕过 Markdown，遇到 SVG 后让完整块渲染接管。
             if getattr(self.viewer, "_render_v2", True) is False and (
@@ -5757,13 +5764,15 @@ class MessageCard(SimpleCardWidget):
         # 同步已完成工具集合给 viewer，供 restore 逻辑判断运行框是否可复活
         if self.viewer:
             self.viewer._restore_finished_ids = self._finished_streaming_ids
-        # [PERF] 預計算並緩存此工具塊的 markdown，後續增量渲染直接拼接
-        # 避免 content_to_markdown 遍歷全部 _content_data 做 _sanitize_result + 排序
+        # 块级渲染直接消费原始结果，展开时只需转换目标块。旧通道和原生 Qt
+        # 仍用 Markdown 拼接，保留预计算以免每次追加都重新处理长结果。
         if tool_call_id and self.viewer:
-            single_md = content_to_markdown([block])
             cache = getattr(self.viewer, "_tool_md_cache", None)
             if cache is not None:
-                cache[tool_call_id] = single_md
+                if getattr(self.viewer, "_render_v2", False) and callable(getattr(self.viewer, "_v2_blocks", None)):
+                    cache.pop(tool_call_id, None)
+                else:
+                    cache[tool_call_id] = content_to_markdown([block])
         # 协议段指纹登记（2026-10-25）：工具完成后，模型正文照抄的未闭合协议段
         # （同名同参）在流式渲染中被抑制，防「接收中」占位与真实完成块重复并存
         try:

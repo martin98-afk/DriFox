@@ -79,3 +79,47 @@ def test_oversized_diff_can_be_rebuilt_after_cache_miss(monkeypatch):
     card = _card(blocks, cache)
     assert message_card.MessageCard._build_incremental_md(card) == expected
     assert not cache
+
+
+def test_lazy_tool_body_uses_newer_message_when_previous_frame_is_visible(monkeypatch):
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
+
+    cache = caches._BoundedToolMdCache()
+    monkeypatch.setattr(caches, "_MAX_TOOL_MD_BYTES", 512)
+    blocks = [{"type": "tool_result", "name": "bash", "tool_call_id": "large", "result": "内容🦊" * 100}]
+    fresh = message_card.content_to_markdown(blocks)
+    cache["large"] = fresh
+    assert not cache
+    previous = "仍在显示上一帧"
+    stub = SimpleNamespace(
+        _tool_md_cache=cache, _render_v2=False, _markdown_text=previous, _lazy_markdown_cb=lambda: fresh
+    )
+    viewer = cast(CodeWebViewer, stub)
+    assert CodeWebViewer._find_tool_body_segment(viewer, "large") == fresh.strip()
+    # 尚未按新快照完成渲染，不改写上一帧的差量基线。
+    assert stub._markdown_text == previous
+
+
+def test_block_renderer_defers_conversion_until_requested(qapp, monkeypatch):
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
+    from tests.widgets.test_v2_tool_streaming_block import _make_card
+
+    card = _make_card()
+    cache = caches._BoundedToolMdCache()
+    cache["large"] = "过时的工具结果"
+    monkeypatch.setattr(card.viewer, "_tool_md_cache", cache, raising=False)
+    monkeypatch.setattr(card.viewer, "_v2_blocks", lambda: card._content_data, raising=False)
+    original = message_card.content_to_markdown
+    calls = []
+
+    def tracked(blocks):
+        calls.append(blocks)
+        return original(blocks)
+
+    monkeypatch.setattr(message_card, "content_to_markdown", tracked)
+    card.append_tool_result("bash", {"path": "foo.py"}, "完整结果🦊" * 2000, True, "large")
+    assert not calls and not cache
+    expected = original(card._content_data)
+    assert CodeWebViewer._find_tool_body_segment(card.viewer, "large") == expected.strip()
+    assert card._build_incremental_md() == expected
+    assert cache["large"] == expected

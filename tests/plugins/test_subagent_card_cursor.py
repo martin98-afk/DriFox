@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from PyQt5.QtCore import QCoreApplication, QEvent, QTimer
 
 from tests.plugins.test_subagent_threads import AgentThreadStore, start, store  # noqa: F401
-from tests.plugins.test_system_subagent_session_card import card  # noqa: F401
+from tests.plugins.test_system_subagent_session_card import _session_card_mod, card  # noqa: F401
 
 
 def _poll(card, store, logs=(), *, session="session"):
@@ -124,3 +124,57 @@ def test_repeated_polling_does_not_accumulate_stopped_qtimers(card):
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     assert card._poll_timer is None
     assert len(card.findChildren(QTimer)) == count
+
+
+def test_message_card_only_prepares_visible_blocks(card, monkeypatch):
+    def unused(*args, **kwargs):
+        raise AssertionError("当前消息卡不消费独立 HTML")
+
+    monkeypatch.setattr(card, "_build_html", unused)
+    monkeypatch.setattr(card, "_build_empty_html", unused)
+    blocks = []
+    card._ensure_web_view()
+    monkeypatch.setattr(card._message_card, "set_content", blocks.append)
+    card.load("t1", "explore", [], {"status": "running"})
+    assert card._empty_page and blocks[-1] == [{"type": "text", "text": "暂无会话日志"}]
+    card.load("t1", "explore", [{"type": "ai_response", "content": "正文"}], {"status": "finished"})
+    assert not card._empty_page and blocks[-1] == [{"type": "text", "text": "正文"}]
+    assert len(blocks) == 2
+
+
+def test_event_limit_counts_control_events_and_never_rereads_full_pages(card, store, monkeypatch):
+    start(store)
+    card._task_id = "first"
+    store.execute_many(
+        [(f"INSERT INTO {store.events} (turn_id,kind,payload) VALUES (?,?,?)", ("first", "status", '"running"'))]
+        * 9998  # 派发时已有一条 running 状态事件
+    )
+    store.event("first", "progress", {"type": "progress", "content": "最后一条"})
+    store.event("first", "progress", {"type": "progress", "content": "超出原上限"})
+    rows = _poll(card, store)
+    assert [row["content"] for row in rows if row["type"] == "progress"] == ["最后一条"]
+
+    def unexpected(*args):
+        raise AssertionError("超过原有窗口上限后无需再读事件")
+
+    monkeypatch.setattr(store, "log_page", unexpected)
+    store.event("first", "progress", {"type": "progress", "content": "继续写入"})
+    assert _poll(card, store) == rows
+
+
+def test_reopen_renders_exactly_once_even_when_updates_arrived_hidden(card, monkeypatch):
+    monkeypatch.setattr(_session_card_mod, "_current_facade", lambda: (SimpleNamespace(), "s"))
+    data = {"found": True, "logs": [], "status": "running"}
+    card.load("t1", "explore", [], {"status": "running"}, lambda: data)
+    renders = []
+    monkeypatch.setattr(card, "_sync_message_card", lambda: renders.append(card._logs_to_message_blocks()))
+    for index, content in enumerate(["初次", "初次", "续写"], 1):
+        card.hideEvent(None)
+        data["logs"] = [{"type": "ai_response", "content": content}]
+        card._recover_for_current_session()
+        assert len(renders) == index
+        assert renders[-1] == [{"type": "text", "text": content}]
+    card.hideEvent(None)
+    data["found"] = False
+    card._recover_for_current_session()
+    assert len(renders) == 4 and renders[-1] == renders[-2]

@@ -65,5 +65,5 @@ def test_failed_factory_removes_only_the_interrupted_widget(qtbot):
 
     with pytest.raises(RuntimeError, match="interrupted"):
         _create_floating_card(factory, parent)
-    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     assert parent.children() == [old, *created]

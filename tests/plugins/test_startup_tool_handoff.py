@@ -29,3 +29,42 @@ def test_handoff_does_not_wait_for_compiler_process_teardown(monkeypatch):
     monkeypatch.setattr(tool_preflight, "close_compiler", lambda: on_close.append(ready.is_set()))
     tool_preflight.prepare_startup((), ready)
     assert on_close == [True]
+
+
+def test_discovery_only_publishes_enabled_unblocked_paths_after_scan(monkeypatch, tmp_path):
+    started = threading.Event()
+    finished = threading.Event()
+    prepared = []
+
+    def scan(path, *, background):
+        assert background and path == tmp_path
+        yield 4
+
+    def prepare(directories, ready):
+        prepared.extend(directories)
+        ready.set()
+        finished.set()
+
+    def plugins():
+        return [
+            SimpleNamespace(path=tmp_path / "x", load_blocked=True),
+            SimpleNamespace(path=tmp_path / "y", load_blocked=False),
+        ]
+
+    pm = SimpleNamespace(initialize_steps=scan, get_enabled_plugins=plugins)
+    monkeypatch.setattr(tool_preflight, "warm_frozen_compiler", lambda *, startup: started.set() if startup else None)
+    monkeypatch.setattr(tool_preflight, "prepare_startup", prepare)
+    for cancel in (True, False):
+        started.clear()
+        finished.clear()
+        steps = host._discover_with_tool_preparation(pm, tmp_path)
+        assert next(steps) == 4
+        try:
+            assert started.wait(5)
+            assert not finished.is_set()
+            if not cancel:
+                assert list(steps) == []
+        finally:
+            steps.close()
+        assert finished.wait(5)
+        assert prepared == ([] if cancel else [tmp_path / "y"])

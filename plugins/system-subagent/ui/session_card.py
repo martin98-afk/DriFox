@@ -689,14 +689,13 @@ class SubAgentSessionCard(BaseSettingsCard):
         self._log_cursor = (ref(store), (session_id, thread_id), bounds, after, count, by_turn)
         return headers, by_turn.copy()
 
-    def _read_log_pages(self, store, session_id, thread_id):
+    def _read_log_pages(self, store: Any, session_id: str, thread_id: str):
         history = store.history
         headers = {}
         by_turn = {}
-        read_headers = getattr(store, "turn_headers", None)
-        if callable(read_headers):
+        if callable(getattr(store, "turn_headers", None)):
             try:
-                headers = {row["turn_id"]: row for row in read_headers(session_id, thread_id)}
+                headers = {row["turn_id"]: row for row in store.turn_headers(session_id, thread_id)}
                 by_turn = {key: [] for key in headers}
             except (TypeError, ValueError, RuntimeError) as exc:
                 logger.debug(f"[system-subagent] 读取轮次标题失败: {exc}")
@@ -966,9 +965,8 @@ class SubAgentSessionCard(BaseSettingsCard):
             # （摘要栏在、日志区空）。_logs/_summary 内存态仍在，全量重灌即可。
             if self._web_view is None:
                 self._ensure_web_view()
-                if self._logs_provider is not None:
-                    self._poll_update()
-                self._render_logs()
+                if self._logs_provider is None or not self._poll_update():
+                    self._render_logs()
             return
         try:
             data = facade.latest_task()
@@ -1006,16 +1004,16 @@ class SubAgentSessionCard(BaseSettingsCard):
     # 轮询实时更新
     # ───────────────────────────────────────────────────────────
 
-    def _poll_update(self):
-        """轮询最新日志并增量更新右侧内容"""
+    def _poll_update(self) -> bool:
+        """返回本次是否已经渲染正文，避免重新打开卡片时重复排版。"""
         if self._logs_provider is None:
             self._stop_polling()
-            return
+            return False
 
         try:
             data = self._logs_provider()
             if not data or not data.get("found"):
-                return
+                return False
 
             logs = data.get("logs", [])
             summary = dict(data.get("summary") or {})
@@ -1039,7 +1037,8 @@ class SubAgentSessionCard(BaseSettingsCard):
                         self._stop_polling()
                     else:
                         self._auto_scroll_latest()
-                return
+                    return True
+                return False
 
             # 流式片段可能原位增长，终态也可能只更新结果和轮次标题。
             if logs == self._logs and all(
@@ -1049,15 +1048,17 @@ class SubAgentSessionCard(BaseSettingsCard):
                 self._update_summary_bar()
                 if status not in _ACTIVE_STATUSES and not self._has_active_turn():
                     self._stop_polling()
-                return
+                return False
 
             # ── 有更新 → 检查用户是否在底部（自动滚动） ──
             self._check_and_update(logs, summary, status)
+            return bool(logs) and self._message_card is not None
 
         except Exception as e:
             import logging
 
             logging.warning(f"[SubAgentSessionCard] 轮询更新失败: {e}")
+            return False
 
     def _check_and_update(self, logs, summary, status):
         """检查用户滚动位置后执行更新。"""
@@ -1218,20 +1219,16 @@ class SubAgentSessionCard(BaseSettingsCard):
 
     def _render_logs(self):
         """以 MessageCard 同款样式渲染日志"""
-        if not self._logs:
-            self._empty_page = True
-            status = self._summary.get("status", "")
-            if status == "finished":
-                # 已完成但日志为空 — DB 可能无数据，显示友好提示
-                self._load_html(self._build_empty_html(msg="该任务已完成，但日志记录为空（可能是旧数据）。"))
+        self._empty_page = not self._logs
+        # MessageCard 不消费独立页面。仅旧版 WebView 或覆写了加载入口的接收方需要这份 HTML。
+        load = self._load_html
+        if hasattr(self._web_view, "setHtml") or getattr(load, "__func__", None) is not SubAgentSessionCard._load_html:
+            if self._logs:
+                load(self._build_html())
+            elif self._summary.get("status") == "finished":
+                load(self._build_empty_html(msg="该任务已完成，但日志记录为空（可能是旧数据）。"))
             else:
-                self._load_html(self._build_empty_html())
-            self._sync_message_card()
-            return
-
-        self._empty_page = False
-        # 保留 HTML 生成入口供旧调试探针读取，但实际页面只使用 MessageCard。
-        self._load_html(self._build_html())
+                load(self._build_empty_html())
         self._sync_message_card()
 
     def _load_html(self, html: str):

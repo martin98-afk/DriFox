@@ -50,6 +50,21 @@ def test_packet_burst_resumes_in_order_with_fragment_and_new_arrival(receiver, q
     qtbot.waitUntil(lambda: events == list(range(5)))
 
 
+def test_partial_packet_waits_for_data_without_scheduling_a_timer(receiver, monkeypatch):
+    view, pending, receive, _ = receiver
+    events = []
+    monkeypatch.setattr(view, "_dispatch", lambda event: events.append(event["n"]))
+    last = _wire(view, b'{"n":1}')
+    pending.append(_wire(view, b'{"n":0}') + last[:-1])
+    receive()
+    assert events == [0]
+    owner = view._process if view._view_id else view
+    assert "_packet_timer" not in owner.__dict__
+    pending.append(last[-1:])
+    receive()
+    assert events == [0, 1]
+
+
 def test_finish_drains_queued_packets_before_failure(receiver, monkeypatch):
     view, pending, receive, finish = receiver
     events = []

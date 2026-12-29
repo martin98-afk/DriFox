@@ -133,7 +133,7 @@ def test_inline_groups_kinds_aligned_with_rendered_blocks(monkeypatch):
     assert len(v._v2_last.content) == len(blocks)
 
 
-def test_code_block_stays_in_live_tail(monkeypatch):
+def test_code_block_stays_in_live_tail(monkeypatch, qtbot):
     """含未闭合代码块的活动块仍走 live 尾态：上方正文不得整块重建。
 
     回归：``_v2_live_active`` 原对 compact 模式下的 ``` / ~~~ 一律 return None，
@@ -145,7 +145,18 @@ def test_code_block_stays_in_live_tail(monkeypatch):
     prose = _prose(60)  # 越过 _LIVE_MIN_CHARS
     blocks = [{"type": "text", "text": prose + "\n\n```python\ndef f(x):\n    return x\n"}]
     v = _make_viewer(monkeypatch, blocks)
-    assert v._perform_update_v2() is True
+    # 桩没有真实窗口构造时的定时器连接。首次 Python 高亮可能异步预热，等首帧落地后再送增量。
+    v._render_timer.setSingleShot(True)
+
+    def retry():
+        v._perform_update_v2()
+
+    v._render_timer.timeout.connect(retry)
+    try:
+        assert v._perform_update_v2() is True
+        qtbot.waitUntil(lambda: v._v2_last is not None, timeout=5000)
+    finally:
+        v._render_timer.timeout.disconnect(retry)
     v._page.js_calls.clear()
     v._needs_full_render = False
     blocks[0]["text"] += "\ndef g(y):\n    return y\n"

@@ -111,7 +111,10 @@ def test_failure_preview_matches_full_splitlines():
     endings = ["\n", "\r\n", "\r", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"]
     errors = ["E\tinfo", "FAILED case", "error", "Traceback start", "x ASSERTIONERROR", "x error CS105", "error[E41]"]
     for i in range(120):
-        rows = ["Command exited with code 1"] + rng.choices(["", "a", "日志🦊", "x" * 4096], k=rng.randrange(1, 60))
+        rows = ["Command exited with code 1"] + rng.choices(
+            ["", "a", "日志🦊", "x" * 4096, "E", "FAILEDx", "aError CS12", "Error[E3", " ERROR", "error中"],
+            k=rng.randrange(1, 60),
+        )
         if i % 4:
             rows.insert(rng.randrange(1, len(rows)), rng.choice(errors))
         text = "".join(line + rng.choice(endings) for line in rows) + ("end" if i % 2 else "")

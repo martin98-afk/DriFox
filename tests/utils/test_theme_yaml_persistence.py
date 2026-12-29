@@ -8,6 +8,7 @@
 import hashlib
 import pickle
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -71,6 +72,7 @@ def test_first_run_without_cache_parses_normally(cache_env):
     parsed = ThemeManager._parse_yaml_cached(str(p), st.st_mtime_ns, st.st_size)
     assert parsed.get("id") == "__cache_probe__"
     sig = ThemeManager._yaml_cache_sig(str(p), st.st_mtime_ns, st.st_size)
+    assert ThemeManager._yaml_agg_cache is not None
     assert sig in ThemeManager._yaml_agg_cache, "解析产物必须进聚合内存表"
 
 
@@ -241,7 +243,8 @@ def test_reload_preserves_user_priority_and_only_refreshes_active_theme(monkeypa
     monkeypatch.setattr(ThemeRefreshCoordinator, "on_theme_changed", refreshed.append)
 
     assert manager.list_themes() == {"shared": "用户", "standalone": "单文件"}
-    assert manager.get_theme("shared")["_is_builtin"] is False
+    active = manager.get_theme("shared")
+    assert active is not None and active["_is_builtin"] is False
     manager.reload()
     assert not reloaded
     manager.reload(force=True)
@@ -249,10 +252,12 @@ def test_reload_preserves_user_priority_and_only_refreshes_active_theme(monkeypa
     assert not refreshed
     write_text_keep_eol(override, "id: shared\nname: 新用户主题\n")
     manager.reload(force=True)
-    assert manager.get_theme("shared")["name"] == "新用户主题"
+    active = manager.get_theme("shared")
+    assert active is not None and active["name"] == "新用户主题"
     override.unlink()
     manager.reload(force=True)
     active = manager.get_theme("shared")
+    assert active is not None
     assert (active["name"], active["_is_builtin"], active["_dir"]) == ("内置", True, str(folder))
     assert refreshed == ["shared", "dispatch"] * 2
 
@@ -272,6 +277,67 @@ def test_legacy_and_new_theme_cache_entries_stay_bounded(monkeypatch, cache_env)
     assert ThemeManager._yaml_agg_dirty <= {"16", "17", "18", "19"}
     ThemeManager._flush_yaml_agg()
     assert list(pickle.loads(path.read_bytes())["entries"]) == ["16", "17", "18", "19"]
+
+
+@pytest.mark.parametrize("scenario", ["cold", "newer", "retry"])
+def test_startup_catalog_keeps_qt_responsive_and_publishes_once(qapp, monkeypatch, cache_env, scenario):
+    from PyQt5.QtCore import QEventLoop, QTimer
+
+    from plugins.qt_frontend.utils import preheat, theme_manager
+
+    monkeypatch.setenv("DRIFOX_EPHEMERAL_THEME_CACHE", "1")
+    monkeypatch.setattr(ThemeManager, "_instance", None)
+    manager = ThemeManager()
+    monkeypatch.setattr(theme_manager, "theme_manager", manager)
+    monkeypatch.setattr(manager, "_theme_source_dirs", lambda: [cache_env])
+    path = cache_env / "probe.yaml"
+    write_text_keep_eol(path, "id: probe\nname: 初始主题\n")
+    main = threading.get_ident()
+    loop = QEventLoop()
+    waiting = threading.Event()
+    release = threading.Event()
+    threads, beats, result = [], [], []
+    original = manager._read_catalog
+
+    def slow_read(*args, **kwargs):
+        value = original(*args, **kwargs)
+        threads.append(threading.get_ident())
+        if threading.get_ident() != main:
+            waiting.set()
+            assert release.wait(5)
+            if scenario == "retry":
+                raise OSError("模拟预读异常")
+        return value
+
+    def on_tick():
+        if waiting.is_set() and not release.is_set():
+            beats.append(manager._themes_loaded)
+            if len(beats) == 4:
+                if scenario == "newer":
+                    write_text_keep_eol(path, "id: probe\nname: 预读期间已更新\n")
+                    manager.list_themes()
+                release.set()
+
+    def ready():
+        result.append((threading.get_ident(), manager._themes_loaded, manager.list_themes()))
+        loop.quit()
+
+    monkeypatch.setattr(manager, "_read_catalog", slow_read)
+    timer = QTimer(loop)
+    timer.timeout.connect(on_tick)
+    timer.start(5)
+    QTimer.singleShot(7000, loop.quit)
+    try:
+        preheat.prepare_appearance_async(loop, ready)
+        loop.exec_()
+    finally:
+        timer.stop()
+        release.set()
+    assert beats == [False] * 4
+    assert threads[0] != main
+    assert threads[1:] == ([] if scenario == "cold" else [main])
+    expected = "预读期间已更新" if scenario == "newer" else "初始主题"
+    assert result == [(main, scenario != "retry", {"probe": expected})]
 
 
 if __name__ == "__main__":

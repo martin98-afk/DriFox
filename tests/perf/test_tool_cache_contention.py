@@ -43,12 +43,13 @@ def test_cached_tool_during_compile(monkeypatch):
 
 @pytest.mark.perf
 def test_decode_peak(monkeypatch):
-    state = dict(loaded=True, enabled=True, dirty=False, scheduled=False, entries={})
+    entries: dict[str, str] = {}
+    state = dict(loaded=True, enabled=True, dirty=False, scheduled=False, entries=entries)
     monkeypatch.setattr(_code_cache, "_state", state)
     source, name = "PAYLOAD = " + repr("x" * 4_000_000), "payload.py"
     expected, hit = _code_cache.get_code(source, name)
     assert not hit
-    raw = state["entries"][_code_cache._key(source, name)]
+    raw = entries[_code_cache._key(source, name)]
 
     def peak(decode):
         tracemalloc.start()

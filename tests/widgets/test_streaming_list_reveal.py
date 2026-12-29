@@ -88,6 +88,8 @@ def test_height_report_only_marks_an_active_reveal(qtbot, stream_card):  # noqa:
                 }
             })()
         """)
+        # JS 结果与 console 通知分开投递。等两份高度报告到齐再检查同一帧内的状态转换。
+        qtbot.waitUntil(lambda: sum("pywebview_height:" in m for m in messages) >= 2, timeout=2000)
         reports = [m.split("pywebview_height:")[1].split("|") for m in messages if "pywebview_height:" in m]
         assert any(len(row) == 9 and row[8] == "1" and int(row[4]) < 200 for row in reports), reports
         assert any(len(row) == 8 and int(row[4]) >= 300 for row in reports), reports

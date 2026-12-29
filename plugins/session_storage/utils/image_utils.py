@@ -7,7 +7,6 @@
 
 import base64
 import binascii
-import binascii
 import hashlib
 from collections import OrderedDict
 from io import BytesIO

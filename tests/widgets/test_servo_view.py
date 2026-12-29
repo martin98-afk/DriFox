@@ -198,6 +198,32 @@ def test_local_and_remote_navigation_are_separate(qapp, tmp_path):
         local.setUrl(QUrl("https://example.org/"))
 
 
+def test_shared_navigation_only_probes_executable_on_start(qtbot, monkeypatch, tmp_path):
+    from PyQt5.QtWidgets import QWidget
+
+    from plugins.qt_frontend.widgets import servo_view
+
+    owner = QWidget()
+    qtbot.addWidget(owner)
+    view = ServoView(owner, transparent=True, chat_owner=owner)
+    probes, commands = [], []
+    url = QUrl.fromLocalFile(str(tmp_path / "page.html"))
+    monkeypatch.setattr(servo_view, "servo_host_path", lambda: probes.append("probe"))
+    monkeypatch.setattr(view, "_open_shared_page", lambda: commands.append("create"))
+    monkeypatch.setattr(view, "_send", lambda command, **kwargs: commands.append(command))
+    monkeypatch.setattr(view._process, "state", lambda: QProcess.ProcessState.Starting)
+    view.setUrl(url)
+    assert not probes and not commands
+    monkeypatch.setattr(view._process, "state", lambda: QProcess.ProcessState.Running)
+    view.setUrl(url)
+    view._page_created = view._ready = True
+    view.setUrl(url)
+    assert not probes and commands == ["create", "load"]
+    monkeypatch.setattr(view._process, "state", lambda: QProcess.ProcessState.NotRunning)
+    view.setUrl(url)
+    assert probes == ["probe"] and "drifox-servo-host" in view._error
+
+
 def test_frame_buffer_capacity_matches_pixel_bytes():
     assert _frame_buffer_capacity(1280 * 720 * 4, 128 * 1024 * 1024) == 1280 * 720 * 4
     assert _frame_buffer_capacity(0, 128 * 1024 * 1024) == 0

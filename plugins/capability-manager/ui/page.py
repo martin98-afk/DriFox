@@ -4,7 +4,7 @@ import json
 from collections import defaultdict
 from pathlib import Path
 
-from drifox_zero.sdk import MODES, CapabilityActions, SettingsWebPage, get_app_data_dir, plugin_display_name, use
+from drifox_zero.sdk import CapabilityActions, SettingsWebPage, get_app_data_dir, plugin_display_name, use
 from drifox_zero.sdk import HookListBridge as _HookListBridge
 from drifox_zero.sdk import McpListBridge as _McpListBridge
 from drifox_zero.sdk import settings_document as _document
@@ -189,6 +189,8 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
                 capability_management.set_management_enabled(self.cfg, raw == "true")
                 self._reload.start()
         elif key in ("tool_selection", "tool_selection_model"):
+            from drifox_zero.sdk import MODES
+
             if key == "tool_selection" and raw in MODES:
                 self.cfg.set(self.cfg.tool_selection, raw, save=True)
             elif key == "tool_selection_model" and (raw == "" or raw in tool_selection.model_choices(self.cfg)):

@@ -61,3 +61,61 @@ def test_restore_formatted_log(qapp, qtbot, space):
         assert edit.textCursor().atEnd() and edit.cursorRect().intersects(edit.viewport().rect())
         edit.hide()
     print(f"5000 行草稿 {space!r} 首帧中位 {median(times):.2f} ms，最慢 {max(times):.2f} ms")
+
+
+def test_chat_resize_work(qapp, qtbot, monkeypatch):
+    """每轮调宽包含全量宽度同步和恢复收尾，只计每段回调占用的时间。"""
+    from PyQt5.QtCore import QTimer
+    from PyQt5.QtWidgets import QScrollArea, QWidget
+
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow, ResizeOrchestrator
+    from plugins.qt_frontend.widgets.message_card import user_bubble_target_width
+    from plugins.qt_frontend.widgets.modules.chat_area_module import ChatMessageLayout
+
+    win = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
+    win._is_destroyed = False
+    win._restore_epoch = 0
+    win._height_batch = None
+    win._ensure_height_batch = lambda: None
+    monkeypatch.setattr(ResizeOrchestrator.get_instance(), "is_current", lambda _: True)
+    area = win.chat_scroll_area = QScrollArea()
+    qtbot.addWidget(area)
+    area.setWidgetResizable(True)
+    container = win.chat_container = QWidget()
+    layout = win.chat_layout = ChatMessageLayout(container, area)
+    area.setWidget(container)
+    names = [f"日志{i:03}.txt" for i in range(10)]
+    raw = "对比 " + " ".join(f"[[{name}]]" for name in names)
+    cards = []
+    for _ in range(18):
+        card = MessageCard("user", parent=container, animate_entry=False)
+        card.set_input_attachments(raw, [f"src/{name}" for name in names], [], raw)
+        card.finish_streaming()
+        layout.addWidget(card)
+        cards.append(card)
+    area.resize(820, 650)
+    area.show()
+    qapp.processEvents()
+    peak, totals, counts = [], [], []
+    for width in [700, 820] * 6:
+        area.resize(width, 650)
+        qapp.processEvents()
+        callbacks = [win._sync_all_cards_width]
+        periods = []
+        with monkeypatch.context() as scoped:
+            scoped.setattr(QTimer, "singleShot", staticmethod(lambda ms, fn: callbacks.append(fn)))
+            while callbacks:
+                fn = callbacks.pop(0)
+                start = perf_counter()
+                fn()
+                periods.append((perf_counter() - start) * 1000)
+        expected = user_bubble_target_width(area.viewport().width()) & ~3
+        assert all(card._last_synced_width == expected for card in cards)
+        assert not win._restore_queue and not win._sync_width_queue
+        peak.append(max(periods))
+        totals.append(sum(periods))
+        counts.append(len(periods))
+    print(
+        f"18 张消息调宽，最慢回调中位 {median(peak[2:]):.2f} ms，"
+        f"总计中位 {median(totals[2:]):.2f} ms，回调数中位 {median(counts[2:])}"
+    )

@@ -124,6 +124,26 @@ def scroll_wheel_to(area: QAbstractScrollArea, event) -> bool:
     return True
 
 
+def set_anchored_value(area: QAbstractScrollArea, value: int) -> None:
+    """补偿阅读位置时同步平移滚轮目标。跳转、拖动等主动定位仍由普通 setValue 接管。"""
+    bar = area.verticalScrollBar()
+    if bar is None:
+        return
+    flt = getattr(area, _INSTALLED_ATTR, None)
+    if isinstance(flt, _FastWheelFilter) and flt._anim_bar is bar:
+        # valueChanged 会同步触发下一次布局，先更新坐标，避免重入时把补偿当成外部接管。
+        value = max(bar.minimum(), min(value, bar.maximum()))
+        flt._shift_anchor(bar, value)
+    bar.setValue(value)
+
+
+def cancel_wheel_animation(area: QAbstractScrollArea | None) -> None:
+    """切会话或跳转时即使新旧滚动值相同，也要撤销旧页面未走完的滚轮步长。"""
+    flt = getattr(area, _INSTALLED_ATTR, None)
+    if isinstance(flt, _FastWheelFilter) and flt._anim_bar is not None:
+        flt._stop_animation()
+
+
 def set_wheel_input_hook(area: QAbstractScrollArea, hook, *, with_event: bool = False) -> None:
     """登记「滚轮输入到达」回调（幂等，与 install_fast_wheel 顺序无关）。
 
@@ -177,7 +197,7 @@ class _FastWheelFilter(QObject):
         self._anim_target: int | None = None
         self._elastic = None
         self._line_remainder = 0
-        self._steps: deque[tuple[int, int]] = deque()
+        self._steps: deque[tuple[int, float]] = deque()
         self._last_set: int | None = None
         # 在位移上取整，避免绝对坐标向下取整造成正反滚动偏移。
         self._frac = 0.0
@@ -408,6 +428,24 @@ class _FastWheelFilter(QObject):
                 self._steps.append((self._elapsed.elapsed(), distance))
             if self._immediate_frame:
                 self._tick()
+
+    def _shift_anchor(self, bar, value: int) -> None:
+        target = self._anim_target
+        current = bar.value()
+        if target is None or current != self._last_set or bar.isSliderDown():
+            self._stop_animation()
+            return
+        remaining = target - current
+        adjusted = max(bar.minimum(), min(value + remaining, bar.maximum()))
+        if adjusted == value:
+            self._stop_animation()
+            return
+        if adjusted != value + remaining:
+            # 靠近边界时同步压缩每格的余量，保留各自的起始时间，下一拍不会反向跳动。
+            ratio = (adjusted - value) / remaining
+            self._steps = deque((start, distance * ratio) for start, distance in self._steps)
+        self._last_set = value
+        self._anim_target = adjusted
 
     def _tick(self) -> None:
         bar = self._anim_bar

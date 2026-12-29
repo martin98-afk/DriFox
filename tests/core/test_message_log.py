@@ -337,7 +337,9 @@ def test_partial_replay_keeps_first_metadata_and_exact_channel_order(store, lega
     conn = store._db._conn
     conn.execute("PRAGMA reverse_unordered_selects=ON")
     conn.execute("INSERT INTO session_message_events VALUES ('s',1,0,0,X'')")
-    insert = "INSERT INTO session_stream_parts(session_id,revision,field,piece,stamp,model,config) VALUES(?,?,?,?,?,?,?)"
+    insert = (
+        "INSERT INTO session_stream_parts(session_id,revision,field,piece,stamp,model,config) VALUES(?,?,?,?,?,?,?)"
+    )
     conn.execute(insert, ("s", 2, "content", "另一版本", "x", None, None))
     conn.execute(insert, ("t", 1, "content", "另一会话", "x", None, None))
     conn.execute(insert, ("s", 1, "reasoning_content", "首", "2026-01-02 12:34:56.123", "first", "a"))

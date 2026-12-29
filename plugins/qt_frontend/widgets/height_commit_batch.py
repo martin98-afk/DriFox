@@ -41,6 +41,8 @@ from typing import TYPE_CHECKING, Callable, Optional
 from PyQt5.QtCore import QEvent, QPoint, QTimer
 from PyQt5.QtWidgets import QApplication, QWidget
 
+from ..utils.scroll_tuning import set_anchored_value
+
 if TYPE_CHECKING:  # pragma: no cover - 仅类型检查
     from .message_card import MessageCard
 
@@ -154,10 +156,8 @@ class HeightCommitBatch:
             follow = bool(self._follow_bottom())
             # submit 到 flush 之间也可能滚动，锚定本拍修改布局前的阅读位置。
             anchor = None if follow else self._capture_anchor()
-            # 冻结绘制：期间 N 次布局只会在解冻后 paint 一次，避免逐张闪跳
-            was_enabled = self._sa.updatesEnabled()
-            if was_enabled:
-                self._sa.setUpdatesEnabled(False)
+            # 本轮只同步传播布局，不泵绘制事件。让 Qt 合并脏区；关闭再开启整区更新
+            # 会使屏外卡片的一次高度回报也触发整个视口和所有可见子控件重绘。
             try:
                 for key in keys:
                     entry = self._pending.pop(key, None)
@@ -216,9 +216,7 @@ class HeightCommitBatch:
                         widget, offset = anchor
                         with contextlib.suppress(RuntimeError):
                             if widget.parentWidget() is self._container:
-                                sb.setValue(max(0, widget.y() - offset))
-                if was_enabled:
-                    self._sa.setUpdatesEnabled(True)
+                                set_anchored_value(self._sa, max(0, widget.y() - offset))
 
     # ── 内部 ────────────────────────────────────────────────────────
 

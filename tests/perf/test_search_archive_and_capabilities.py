@@ -16,6 +16,7 @@ from drifox_zero.capabilities.registry import CapabilityRegistry
 from plugins.foundation.utils.utils import serialize_for_json
 from plugins.qt_frontend.utils import preheat
 from plugins.qt_frontend.widgets.message_search import MessageSearchIndex, searchable_message_text
+from plugins.session_storage.store.archive_codec import read_session_archive
 from tools.eol_guard import write_text_keep_eol
 
 pytestmark = pytest.mark.perf
@@ -115,3 +116,28 @@ def test_cold_widget_bytecode(tmp_path, monkeypatch):
         f"get_code median cold={median(cold):.2f}ms warm={median(warm):.2f}ms "
         f"separate compiler={median(background):.2f}ms"
     )
+
+
+def test_large_archive_rows(tmp_path):
+    from compression import zstd
+
+    path = tmp_path / "large.jsonl.zst"
+    row = {"role": "tool", "content": "result" * 1_000_000}
+    with zstd.open(path, "wb") as stream:
+        stream.write(b"{}\n")
+        for _ in range(3):
+            stream.write(orjson.dumps(row, option=orjson.OPT_APPEND_NEWLINE))
+
+    def strip_lines():
+        with zstd.open(path, "rb") as stream:
+            header = orjson.loads(stream.readline())
+            messages = []
+            for line in stream:
+                line = line.strip()
+                messages.append(orjson.loads(line))
+            header["messages"] = messages
+            return header
+
+    expected = {"messages": [row] * 3}
+    assert _measure("strip lines", strip_lines) == expected
+    assert _measure("read archive", lambda: read_session_archive(path)) == expected

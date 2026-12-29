@@ -69,21 +69,19 @@ _CHECKPOINT_CHUNK = 16 * 1024
 _CHECKPOINT_DEPTH = 6
 
 
-def _has_long_text(value: Any, depth: int = 0) -> bool:
+def _has_long_text(value: Any, parents: tuple[int, ...] = ()) -> bool:
     """短消息保持整条走 C 编码器。只探测分段编码器能处理的标准容器和深度。"""
     if type(value) is str:
         return len(value) > _CHECKPOINT_CHUNK
-    if depth >= _CHECKPOINT_DEPTH:
+    # 从消息字段（深度 1）开始。循环引用直接交回 JSON 编码器报错，避免展开重复分支。
+    if type(value) not in (dict, tuple, list) or len(parents) + 1 >= _CHECKPOINT_DEPTH or id(value) in parents:
         return False
-    if type(value) is dict:
-        value = value.values()
-    elif type(value) not in (tuple, list):
-        return False
-    for part in value:
+    parents += (id(value),)
+    for part in value.values() if type(value) is dict else value:
         if type(part) is str:
             if len(part) > _CHECKPOINT_CHUNK:
                 return True
-        elif _has_long_text(part, depth + 1):
+        elif _has_long_text(part, parents):
             return True
     return False
 
@@ -161,10 +159,10 @@ def prefix_digests(messages: list[dict], offsets: set[int]) -> dict[int, str]:
         content = fields[1]
         reasoning = fields[6]
         if (
-            _has_long_text(content, 1)
-            or _has_long_text(reasoning, 1)
+            _has_long_text(content)
+            or _has_long_text(reasoning)
             or (calls and any(call and len(call["function"]["arguments"]) > _CHECKPOINT_CHUNK for call in calls))
-            or (ordered_params and _has_long_text(ordered_params, 1))
+            or (ordered_params and _has_long_text(ordered_params))
         ):
             _update_large_field(digest.update, encode, fields)
         else:

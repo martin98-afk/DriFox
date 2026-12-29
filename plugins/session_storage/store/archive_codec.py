@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from itertools import chain
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -78,11 +79,10 @@ def write_session_archive(
     compressor = zstd.ZstdCompressor(level=DEFAULT_COMPRESSION_LEVEL)
     with open(path, "wb") as f:
         # zstd 通常会积攒多条消息才输出一块数据。
-        if chunk := compressor.compress(orjson.dumps(header, option=_ORJSON_OPTIONS)):
-            f.write(chunk)
-        for msg in messages:
-            if chunk := compressor.compress(orjson.dumps(msg, option=_ORJSON_OPTIONS)):
+        for row in chain((header,), messages):
+            if chunk := compressor.compress(orjson.dumps(row, option=_ORJSON_OPTIONS)):
                 f.write(chunk)
+                del chunk  # 下一条大消息编码时不再持有前一块压缩数据。
         f.write(compressor.flush())
 
 
@@ -132,6 +132,8 @@ def read_session_archive(path: Path) -> Dict[str, Any]:
             except Exception as e:  # noqa: BLE001 - 坏行跳过，不毁整份归档
                 logger.warning(f"[ArchiveCodec] 跳过坏行 {path}: {e}")
                 continue
+            finally:
+                del line  # 在解压下一行前先释放本行字节串。
             if header is None:
                 if not isinstance(obj, dict):
                     raise ValueError(f"归档 header 不是 JSON 对象: {path}")

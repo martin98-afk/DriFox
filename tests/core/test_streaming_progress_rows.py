@@ -39,6 +39,21 @@ def test_each_preview_matches_fresh_diff(name, ascii_only):
     assert counter._progress is None
 
 
+def test_reading_does_not_duplicate_text_or_drop_an_unpaired_surrogate():
+    counter = StreamingLineCounter("edit")
+    counter.feed(r'{"oldString":"a","newString":"\ud83e')
+    assert counter._string_value() == ""
+    counter.feed(r"\udd8a" + "正文" * 2048)
+    body = counter._string_value()
+    assert body == "🦊" + "正文" * 2048
+    assert counter._string_value() is body
+    counter.feed(r"\ud800")
+    assert counter._string_value() == body
+    counter.feed('"}')
+    assert counter._item["newString"] == body + "\ud800"
+    assert not counter._prefix
+
+
 def test_partial_row_cache_released_between_items():
     counter = StreamingLineCounter("multi_edit")
     counter.feed('{"edits":[{"oldString":"first","newString":"updated')

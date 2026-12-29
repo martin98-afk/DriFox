@@ -248,26 +248,50 @@ _unescape_html = unescape  # 别名，保持语义清晰
 # 只预热内置语言。Pygments 首次构造会在类上编译正则，同一语言的别名共用一把初始化锁。
 _LEXER_GUARDS: dict[str, threading.Lock] = {}
 for _aliases in (
-    "python py python3 py3", "javascript js", "typescript ts", "json", "bash sh", "rust rs", "go", "cpp c++"
+    "python py python3 py3",
+    "javascript js",
+    "typescript ts",
+    "json",
+    "bash sh shell zsh",
+    "rust rs",
+    "go golang",
+    "cpp c++",
+    "c",
+    "csharp c# cs",
+    "java",
+    "sql",
+    "powershell pwsh ps1",
+    "css",
+    "yaml",
+    "php",
+    "ruby rb",
 ):
     _LEXER_GUARDS.update(dict.fromkeys(_aliases.split(), threading.Lock()))
 _lexer_warmup: concurrent.futures.Future | None = None
+_lexer_warmup_guard: threading.Lock | None = None
 
 
 def prewarm_history_lexer(text: str) -> None:
     """懒渲染前只看正文开头的第一个代码围栏。线程池只接收语言名，不持有消息或卡片。"""
-    global _lexer_warmup
-    if _lexer_warmup is not None and not _lexer_warmup.done():
-        return
     start = text.find("```", 0, 2048)
     if start < 0:
         return
     end = text.find("\n", start + 3, start + 24)
     if end < 0:
         return
-    language = text[start + 3 : end].strip()
-    if language not in _LEXER_GUARDS or language in _LEXER_CACHE:
-        return
+    prewarm_lexer(text[start + 3 : end].strip())
+
+
+def prewarm_lexer(language: str) -> concurrent.futures.Future | None:
+    """历史和流式共用一个预热任务。只交给后台已知的内置语言。"""
+    global _lexer_warmup, _lexer_warmup_guard
+    language = language.lower()
+    guard = _LEXER_GUARDS.get(language)
+    if guard is None or language in _LEXER_CACHE:
+        return None
+    if _lexer_warmup is not None and not _lexer_warmup.done():
+        # 只有同一语言（含别名）才需要等这次初始化，其他会话不能跟着延迟。
+        return _lexer_warmup if guard is _lexer_warmup_guard else None
     # 首次 submit 可能在切换会话的主线程里等 Python 工作线程启动。
     # 预热只借空闲的 Qt 线程，繁忙时不排队，也不占用 Markdown 正文渲染池。
     pending = concurrent.futures.Future()
@@ -281,15 +305,19 @@ def prewarm_history_lexer(text: str) -> None:
     try:
         pool = QThreadPool.globalInstance()
         if pool is not None and pool.tryStart(warm):
+            _lexer_warmup_guard = guard
             _lexer_warmup = pending
+            return pending
     except RuntimeError:
         pass  # 退出中，正式绘制仍能按需构造。
+    return None
 
 
 def _get_lexer_cached(lang: str):
     """缓存命中直接返回。尚未开始的预热任务不阻塞当前绘制。"""
     if not lang:
         return _TEXT_LEXER
+    lang = lang.lower()
     if (lexer := _LEXER_CACHE.get(lang)) is not None:
         return lexer
     guard = _LEXER_GUARDS.get(lang)
@@ -366,7 +394,9 @@ def _highlight_block_cached(code_text: str, lang: str, formatter) -> str:
     供 _wrap_code_blocks_with_copy_button_web 的 replacer 调用；异常直接上抛，
     由调用侧 try/except 兜底（不缓存失败结果）。
     """
-    lexer = _get_lexer_cached(lang)
+    # 流式语言名还没收全时，Markdown 补齐围栏只产生一个换行。此时没有可
+    # 着色的内容，按残缺语言名查找会同步触发 Pygments 的外部插件扫描。
+    lexer = _TEXT_LEXER if code_text == "\n" else _get_lexer_cached(lang)
     highlighted = highlight(code_text, lexer, formatter)
     pre_match = _PRE_CONTENT_PATTERN.search(highlighted)
     if pre_match:
@@ -4366,7 +4396,8 @@ _SKELETON_CACHE_MAX = 48
 # v185：正文高度报告区分逐字显示和内容丢失。
 # v186：已显示的正文在完成时平滑接续末包，并遵循应用的动效偏好。
 # v187：慢帧下分摊单次长回复的揭示额度，避免首包或末包跳字。
-_SKELETON_CACHE_VERSION = 187
+# v188：慢帧下留出末包的补帧时间，页面挂起后仍及时追上正文。
+_SKELETON_CACHE_VERSION = 188
 
 
 def _js_literal(value) -> str:

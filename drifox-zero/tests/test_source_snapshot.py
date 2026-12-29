@@ -1,9 +1,11 @@
 """新旧快照都必须逐字节还原，不能把同长度的编辑当作未修改。"""
 
+import gc
 import random
 import unittest
 import zlib
 from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
 from unittest.mock import patch
 
 from drifox_zero.loaders._source_snapshot import SnapshotStore, matches_source, pack_source, unpack_source
@@ -43,6 +45,23 @@ class SourceSnapshotTest(unittest.TestCase):
             self.assertIs(store.store(large), large)
             self.assertIs(store.store(large), large)
             factory.assert_called_once()
+
+    def test_short_write_preserves_previous_snapshot_and_releases_handle(self):
+        store = SnapshotStore()
+        stream = BytesIO()
+        raw = random.Random(31).randbytes(8192)
+        packed = pack_source(raw)
+        with patch("drifox_zero.loaders._source_snapshot.TemporaryFile", return_value=stream):
+            saved = store.store(packed)
+            with patch.object(stream, "write", return_value=len(packed) - 1):
+                self.assertIs(store.store(packed), packed)
+            self.assertIs(store.store(packed), packed)
+        del store
+        self.assertFalse(stream.closed)
+        self.assertEqual(unpack_source(saved), raw)
+        del saved
+        gc.collect()
+        self.assertTrue(stream.closed)
 
     def test_corruption_rejected_before_decompression(self):
         store = SnapshotStore()

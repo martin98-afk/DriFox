@@ -75,6 +75,12 @@ def initialize_message_log(db) -> None:
         )
 
 
+def session_change_token(conn: Connection) -> tuple:
+    """本连接跟踪会话行写入，跨连接提交由 SQLite 检测。"""
+    row = conn.execute("SELECT data_version,history_epoch() FROM pragma_data_version").fetchone()
+    return (id(conn), *row)
+
+
 def revision(value) -> int:
     if isinstance(value, bytes) and value.startswith(PREFIX.encode()):
         value = value.decode("ascii")
@@ -322,6 +328,16 @@ def _object_rows(conn: Connection, sid: str, batch: list[bytes], *, dense: bool,
             FROM session_message_objects WHERE session_id=? AND digest IN ({placeholders})""",
         (sid, *batch),
     )
+
+
+def light_keys_present(conn: Connection, sid: str, keys: dict[bytes, list[int]]) -> bool:
+    """按主键顺序核对密集引用，只读摘要和扩展存在性。旧版本太多时交回分批查找。"""
+    rows = conn.execute(
+        "SELECT digest,extra IS NOT NULL FROM session_message_objects WHERE session_id=? LIMIT ?",
+        (sid, 2 * len(keys)),
+    )
+    # 主键保证摘要在本会话内唯一。
+    return sum(1 for key, present in rows if present and key in keys) == len(keys)
 
 
 def light_bodies(conn: Connection, sid: str, keys: list[bytes], message_count: int):

@@ -1,6 +1,7 @@
 """对照 SQLite 中的消息版本，检查快照压紧、淘汰与失败重试。"""
 
 import sqlite3
+from contextlib import closing
 
 import orjson
 import pytest
@@ -184,3 +185,70 @@ def test_prefix_reuse_checks_mutations_before_edit_append_and_truncate(repo):
     verify()
     messages.extend([{"role": "user", "content": "新对话"}])
     verify()
+
+
+@pytest.mark.parametrize("old,new", [(True, 1), (1, True), (1.0, 1), (1, 1.0), (0.0, -0.0), (0, False)])
+def test_small_snapshot_preserves_json_number_types(repo, old, new):
+    item = {"role": "assistant", "content": "结果", "meta": {"values": [old]}}
+    batch = {"session_id": "number", "messages": [item, {"role": "user", "content": "继续"}]}
+    assert repo.save(batch)
+    item["meta"]["values"][0] = new
+    assert repo.save(batch)
+    assert repo.save(batch)
+    assert _events(repo, "number") == 2
+    assert message_log.digest(repo.get_full_messages("number")[0]) == message_log.digest(item)
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_compaction_reusing_head_invalidates_cached_baseline(store_fixture, external):
+    repo = store_fixture.session_repo
+    sid = "shared"
+    first = {"role": "user", "content": "先前版本"}
+    changed = {"role": "user", "content": "另一写入方"}
+    assert repo.save({"session_id": sid, "messages": [first]})
+
+    def replace_and_compact(conn):
+        head = message_log.append_change(
+            conn, sid, 1, [message_log.digest(first)], [message_log.digest(changed)], [changed], ()
+        )
+        message_log.compact_session(conn, sid, head, keep=1)
+
+    if external:
+        with closing(sqlite3.connect(store_fixture._db_path)) as writer, writer:
+            replace_and_compact(writer)
+    else:
+        with repo._db.atomic_write() as writer:
+            replace_and_compact(writer)
+
+    # 两次看到的日志版本号都是 1。撤销到旧正文并追加时，不能只写尾部的差量。
+    assert _events(repo, sid) == 1
+    expected = [first, {"role": "assistant", "content": "继续"}]
+    assert repo.save({"session_id": sid, "messages": expected})
+    assert repo.get_full_messages(sid) == expected
+    assert _events(repo, sid) == 2
+
+
+def test_repeated_dense_save_validates_extras_without_reading_bodies(repo, monkeypatch):
+    sid = "validated"
+    original = [{"role": "assistant", "content": str(i), "diff": f"补丁{i}"} for i in range(90)]
+    original[4] = original[3]
+    assert repo.save({"session_id": sid, "messages": original})
+    light = repo.get(sid)["messages"]
+    assert repo.save({"session_id": sid, "messages": light})
+    # 已缓存的重复引用分开检查，修改其中一项只读回对应的扩展字段。
+    light[4]["content"] = "新内容"
+    with monkeypatch.context() as patch:
+        patch.setattr(message_log, "light_bodies", lambda *_: pytest.fail("不应重新取回全部正文"))
+        assert repo.save({"session_id": sid, "messages": light})
+    assert repo.get_full_messages(sid)[3:5] == [
+        {**original[3], "_x_idx": 3},
+        {**original[4], "_x_idx": 4, "content": "新内容"},
+    ]
+    assert repo.save({"session_id": sid, "messages": light})
+    with repo._db.atomic_write() as conn:
+        conn.execute(
+            "UPDATE session_message_objects SET extra=NULL WHERE session_id=? AND digest=?",
+            (sid, bytes.fromhex(light[8]["_x_ref"])),
+        )
+    assert not repo.save({"session_id": sid, "messages": light})
+    assert _events(repo, sid) == 2

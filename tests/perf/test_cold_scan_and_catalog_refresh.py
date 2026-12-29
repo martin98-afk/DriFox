@@ -18,6 +18,7 @@ pytestmark = pytest.mark.perf
 
 def test_cold_discovery_caller_time(tmp_path, monkeypatch):
     results = {False: [], True: []}
+    gaps = {False: [], True: []}
     for run in range(3):
         for background, samples in results.items():
             # 每轮换路径，避免复用工具入口的进程内版本缓存。
@@ -31,20 +32,31 @@ def test_cold_discovery_caller_time(tmp_path, monkeypatch):
             steps = pm._desktop_candidates(background)
             longest = 0.0
             started = time.perf_counter()
+            previous = started
+            longest_gap = 0.0
             while True:
                 begin = time.perf_counter()
                 try:
                     delay = next(steps)
                 except StopIteration as stop:
-                    longest = max(longest, time.perf_counter() - begin)
-                    assert len(stop.value) == 6 and all(item.has_component("tools") for item in stop.value)
+                    plugins = stop.value
+                    delay = None
+                else:
+                    plugins = None
+                end = time.perf_counter()
+                longest = max(longest, end - begin)
+                longest_gap = max(longest_gap, end - previous)
+                previous = end
+                if plugins is not None:
+                    assert len(plugins) == 6 and all(item.has_component("tools") for item in plugins)
                     break
-                longest = max(longest, time.perf_counter() - begin)
                 if delay:
                     time.sleep(delay / 1000)
                 assert time.perf_counter() - started < 30
             samples.append(longest * 1000)
+            gaps[background].append(longest_gap * 1000)
     print(f"6 plugins, median longest next() {median(results[False]):.2f} -> {median(results[True]):.2f} ms")
+    print(f"including timer and thread waits {median(gaps[False]):.2f} -> {median(gaps[True]):.2f} ms")
 
 
 def test_stale_catalog_residency(tmp_path):

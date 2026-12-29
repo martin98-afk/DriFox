@@ -139,9 +139,11 @@ def test_removed_preview_can_be_injected_again(monkeypatch):
     card.finish_tool_streaming(TOOL_ID, "read", {"path": "a"})
     card.remove_tool_streaming(TOOL_ID)
     assert not card._tool_streaming_preview_cache
-    calls = len(card.viewer._page.calls)
+    viewer = getattr(card, "viewer", None)
+    assert isinstance(viewer, _ViewerStub)
+    calls = len(viewer.page().calls)
     card.update_tool_streaming(TOOL_ID, "read", {"path": "a"})
-    assert len(card.viewer._page.calls) == calls + 1
+    assert len(viewer.page().calls) == calls + 1
     card.update_tool_streaming("other", "read", {"path": "b"})
     card.append_tool_result(tool_name="read", result="ok", tool_call_id=TOOL_ID)
     assert set(card._tool_streaming_preview_cache) == {("other", False)}

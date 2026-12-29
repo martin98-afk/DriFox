@@ -957,10 +957,6 @@ class _ChatServoProcess(_ServoProcess):
         deadline = time.perf_counter_ns() + _PACKET_BUDGET_NS
         first = True
         while len(self.buffer) >= self._header.size:
-            if not first and not finishing and time.perf_counter_ns() >= deadline:
-                _defer_packets(self, self._route_packets)
-                return
-            first = False
             view_id, length, width, height = self._header.unpack_from(self.buffer)
             if length > ServoView._max_bytes or ((width or height) and
                     (not width or not height or width * height * 4 != length)):
@@ -970,6 +966,10 @@ class _ChatServoProcess(_ServoProcess):
             end = self._header.size + length
             if len(self.buffer) < end:
                 return
+            if not first and not finishing and time.perf_counter_ns() >= deadline:
+                _defer_packets(self, self._route_packets)
+                return
+            first = False
             weak_view = self.views.get(view_id)
             view = weak_view() if weak_view else None
             if view is None or sip.isdeleted(view) or view._closed:
@@ -1190,14 +1190,16 @@ class ServoView(QWidget):
             self._document = None
         self._url = encoded
         self._error = ""
-        executable = self._executable or servo_host_path()
         if not self._profile.isValid():
             self._fail("无法创建 Servo 临时存储目录：" + self._profile.errorString())
             return
-        if executable is None:
-            self._fail("缺少 drifox-servo-host，请先构建 native/servo-host。")
-            return
-        if self._process.state() == QProcess.NotRunning:
+        state = self._process.state()
+        if state == QProcess.ProcessState.NotRunning:
+            # 滚动建卡共享同一进程，只在启动或重启时查找宿主，避免逐页同步访问磁盘。
+            executable = self._executable or servo_host_path()
+            if executable is None:
+                self._fail("缺少 drifox-servo-host，请先构建 native/servo-host。")
+                return
             self._ready = False
             self._early_ready = False
             self._buffer.clear()
@@ -1208,9 +1210,9 @@ class ServoView(QWidget):
             if self._transparent:
                 arguments.append("--transparent")
             self._process.start(str(executable), arguments)
-        elif self._view_id and not self._page_created and self._process.state() == QProcess.Running:
+        elif self._view_id and not self._page_created and state == QProcess.ProcessState.Running:
             self._open_shared_page()
-        elif self._ready and self._process.state() == QProcess.Running:
+        elif self._ready and state == QProcess.ProcessState.Running:
             self._send("load", url=self._url, zoom=self._page_zoom)
 
     def url(self) -> QUrl:
@@ -1480,10 +1482,6 @@ class ServoView(QWidget):
         deadline = time.perf_counter_ns() + _PACKET_BUDGET_NS
         first = True
         while len(self._buffer) >= self._header.size:
-            if not first and not finishing and time.perf_counter_ns() >= deadline:
-                _defer_packets(self, self._read)
-                return
-            first = False
             length, width, height = self._header.unpack_from(self._buffer)
             if length > self._max_bytes or ((width or height) and
                     (not width or not height or width * height * 4 != length)):
@@ -1493,6 +1491,10 @@ class ServoView(QWidget):
             end = self._header.size + length
             if len(self._buffer) < end:
                 return
+            if not first and not finishing and time.perf_counter_ns() >= deadline:
+                _defer_packets(self, self._read)
+                return
+            first = False
             payload, self._buffer = _take_packet(self._buffer, self._header.size, end, bool(width))
             self._consume_packet(payload, width, height)
 

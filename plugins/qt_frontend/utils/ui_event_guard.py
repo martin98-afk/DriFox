@@ -27,8 +27,14 @@ class _EventGuards(QObject):
 
 def _router(app: QObject) -> _EventGuards:
     router = getattr(app, "_drifox_event_guards", None)
-    if router is None:
+    if router is None or "observers" not in router.__dict__:
+        previous = router
         router = _EventGuards(app)
+        if previous is not None:
+            # 热更新前的路由只调用 handlers，给旧对象添加属性无法让它转发新订阅。
+            router.handlers = previous.handlers
+            app.removeEventFilter(previous)
+            previous.deleteLater()
         app.__dict__["_drifox_event_guards"] = router
         app.installEventFilter(router)
     return router
@@ -41,8 +47,8 @@ def install_event_guard(app: QObject, kind: int, guard: QObject) -> None:
 
 def observe_events(app: QObject, kinds: Iterable[int], observer: QObject) -> Callable[[], None]:
     """复用应用级过滤器。弱引用不延长窗口寿命，显式停止与 Qt 析构均可注销。"""
-    # 热更新前创建的路由也可能仍在使用。回调只持有订阅表，不保活窗口和路由。
-    observers = _router(app).__dict__.setdefault("observers", {})
+    # 回调只持有订阅表，不保活窗口和路由。
+    observers = _router(app).observers
     target = ref(observer)
     events = frozenset(kinds)
     active = True

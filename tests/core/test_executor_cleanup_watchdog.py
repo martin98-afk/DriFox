@@ -3,6 +3,7 @@
 import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
+from weakref import ref
 
 import pytest
 
@@ -59,7 +60,7 @@ def _worker():
 
 
 def test_interactive_cleanup_returns_before_exit_and_retires_timer(clock):
-    run = executor.ConversationExecutor(None, ConversationConfig(PermissionStrategy.INTERACTIVE), None, None)
+    run = executor.ConversationExecutor(Mock(), ConversationConfig(PermissionStrategy.INTERACTIVE), None, None)
     worker = run._current_worker = _worker()
     run.cleanup()
     worker.wait.assert_not_called()
@@ -78,7 +79,7 @@ def test_interactive_cleanup_returns_before_exit_and_retires_timer(clock):
 
 
 def test_watchdog_rearms_interrupts_once_and_reaps_silent_exit(clock):
-    run = executor.ConversationExecutor(None, None, None, None)
+    run = executor.ConversationExecutor(Mock(), ConversationConfig(), None, None)
     busy, silent = _worker(), _worker()
     for worker in (busy, busy, silent):
         run._schedule_deferred_cleanup(worker)
@@ -100,7 +101,7 @@ def test_watchdog_rearms_interrupts_once_and_reaps_silent_exit(clock):
 
 
 def test_cancelled_timer_cannot_steal_next_worker(clock):
-    run = executor.ConversationExecutor(None, None, None, None)
+    run = executor.ConversationExecutor(Mock(), ConversationConfig(), None, None)
     old, new = _worker(), _worker()
     run._schedule_deferred_cleanup(old)
     old.isRunning.return_value = False
@@ -114,7 +115,7 @@ def test_cancelled_timer_cannot_steal_next_worker(clock):
 
 
 def test_noninteractive_cleanup_preserves_wait_budget(clock):
-    run = executor.ConversationExecutor(None, ConversationConfig(), None, None)
+    run = executor.ConversationExecutor(Mock(), ConversationConfig(), None, None)
     worker = run._current_worker = _worker()
 
     def exit_after_wait(timeout):
@@ -126,3 +127,52 @@ def test_noninteractive_cleanup_preserves_wait_budget(clock):
     worker.wait.assert_called_once_with(1500)
     worker.cleanup.assert_called_once()
     assert not clock.timers
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_queued_signals_do_not_retain_finished_worker(clock, deferred):
+    """模拟排队中的通知仍然持有回调。收尾后它们不应保留工作线程或污染下一轮。"""
+    from plugins.foundation.infra.dispatch import Event
+
+    class Worker:
+        finished = Event()
+        context_checkpoint = Event()
+
+        def __init__(self, **kwargs):
+            self.running = False
+
+        def start(self):
+            self.running = True
+
+        def isRunning(self):
+            return self.running
+
+        def cleanup(self):
+            assert not self.running
+
+    core = Mock()
+    session = core.session_manager.get_current_session.return_value
+    run = executor.ConversationExecutor(core, ConversationConfig(), None, None, worker_factory=Worker)
+    assert run.execute([], {}, [])
+    worker = run.get_current_worker()
+    assert worker is not None
+    finished = worker.finished
+    checkpoint = worker.context_checkpoint
+    checkpoint.emit("有效")
+    if deferred:
+        run._schedule_deferred_cleanup(worker)
+    worker.running = False
+    finished.emit()
+    assert worker._executor_cleaned and run.get_current_worker() is None
+    prior = ref(worker)
+    del worker
+    assert prior() is None
+    checkpoint.emit("迟到")
+    session.install_context_checkpoint.assert_called_once_with("有效")
+    assert run.execute([], {}, [])
+    current = run.get_current_worker()
+    assert current is not None
+    finished.emit()
+    assert run.get_current_worker() is current
+    current.running = False
+    current.finished.emit()

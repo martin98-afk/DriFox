@@ -182,7 +182,8 @@ class MessageSearchIndex:
                             first_slice = False
                             deadline = time.perf_counter() + 0.004
                 else:
-                    count = 0
+                    # 同步入口会过滤空查询，直接调用索引时保留原来的字符串计数规则。
+                    count = 0 if self._query else searchable_message_text(message).casefold().count("")
                 if count:
                     is_tool = message.get("role") == "tool"
                     self._ranges.append((start + row, message_index, 0 if is_tool else offset))

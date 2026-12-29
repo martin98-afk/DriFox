@@ -135,7 +135,7 @@ class SplitterCornerController(QObject):
         if self._app is not None:
             from ..utils.ui_event_guard import observe_events
 
-            events = _CORNER_EVENTS | _GEOMETRY_EVENTS | {QEvent.UngrabMouse, QEvent.WindowDeactivate}
+            events = _CORNER_EVENTS | _GEOMETRY_EVENTS | {QEvent.Type.UngrabMouse, QEvent.Type.WindowDeactivate}
             self._unsubscribe = observe_events(self._app, events, self)
 
     # ── 生命周期 ──

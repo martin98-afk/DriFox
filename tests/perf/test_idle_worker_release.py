@@ -53,9 +53,10 @@ def test_long_session_finish_metadata():
     from plugins.conversation_engine.core.conversation import message_content as content
 
     session = ChatSession()
-    messages = session.messages
+    messages: list[dict] = session.messages
     messages.extend({"role": "assistant", "content": f"历史记录 {i} 🦊"} for i in range(10_000))
     previous = content.consolidate_messages(messages, owner=session)
+    result = previous
     times = []
     try:
         for index in range(11):

@@ -1413,6 +1413,71 @@ def test_small_wheel_up_survives_delayed_layout_at_bottom(qtbot):
     assert win._should_follow_bottom()
 
 
+@pytest.mark.parametrize("shift", [130, -110])
+def test_wheel_keeps_remaining_distance_when_earlier_reply_reflows(qtbot, monkeypatch, shift):
+    """滚轮走到一半时，上方回复的高度回报只能移动坐标原点，不能吞掉余下半格。"""
+    from PyQt5.QtWidgets import QScrollArea, QWidget
+
+    from plugins.qt_frontend.utils.motion import Animations
+    from plugins.qt_frontend.utils.scroll_tuning import install_fast_wheel
+
+    monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: True))
+    win, container, layout = _make_placeholder_window()
+    area = win.chat_scroll_area = QScrollArea()
+    qtbot.addWidget(area)
+    area.setWidgetResizable(True)
+    area.resize(400, 320)
+    above, card = QWidget(container), QWidget(container)
+    above.setFixedHeight(600)
+    card.setFixedHeight(2200)
+    layout.addWidget(above)
+    layout.addWidget(card)
+    area.setWidget(container)
+    area.show()
+    install_fast_wheel(area, native_scrollbar=False, smooth_ms=160)
+    wheel = area._drifox_fast_wheel_filter
+    wheel._elapsed = MagicMock()
+    bar = area.verticalScrollBar()
+    bar.setValue(card.y() + 300)
+    wheel._elapsed.elapsed.return_value = 0
+    wheel._scroll_by(bar, -120)
+    wheel._elapsed.elapsed.return_value = 80
+    wheel._tick()
+    assert bar.value() == card.y() + 240
+    win._viewport_reading_anchor = (card, -240)
+    above.setFixedHeight(600 + shift)
+    layout.activate()
+    win._restore_reading_offset()
+    assert bar.value() == card.y() + 240
+    wheel._elapsed.elapsed.return_value = 160
+    wheel._tick()
+    assert bar.value() == card.y() + 180
+    assert not wheel._timer.isActive()
+
+
+@pytest.mark.parametrize("operation", ["_reset_bottom_follow", "_lock_scroll_after_jump"])
+def test_explicit_navigation_cancels_wheel_at_same_position(qtbot, monkeypatch, operation):
+    from PyQt5.QtWidgets import QScrollArea
+
+    from plugins.qt_frontend.utils.motion import Animations
+    from plugins.qt_frontend.utils.scroll_tuning import install_fast_wheel
+
+    monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: True))
+    area = QScrollArea()
+    qtbot.addWidget(area)
+    win = _make_window(chat_scroll_area=area, _scroll_bottom_timer=MagicMock(), _release_viewport_hold=MagicMock())
+    install_fast_wheel(area, native_scrollbar=False, smooth_ms=160)
+    bar = area.verticalScrollBar()
+    bar.setRange(0, 2000)
+    bar.setValue(800)
+    wheel = area._drifox_fast_wheel_filter
+    wheel._scroll_by(bar, -120)
+    assert wheel._timer.isActive()
+    getattr(win, operation)()
+    assert not wheel._timer.isActive() and wheel._anim_bar is None
+    assert bar.value() == 800
+
+
 def test_reading_offset_stays_in_reply_after_estimated_height_shrinks(qtbot):
     from PyQt5.QtWidgets import QScrollArea, QWidget
 

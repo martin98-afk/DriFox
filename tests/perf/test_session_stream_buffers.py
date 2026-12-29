@@ -31,6 +31,7 @@ def test_live_buffer():
     finally:
         tracemalloc.stop()
     read = []
+    snapshot = {}
     for _ in range(21):
         start = perf_counter()
         snapshot = stream.snapshot()

@@ -116,7 +116,7 @@ def test_chunked_image_read_matches_whole_file(tmp_path, extra):
 
 def test_short_reads_and_disguised_image(tmp_path):
     class ShortReads(io.BytesIO):
-        def read(self, size=-1):
+        def read(self, size: int | None = -1):
             return super().read(5 if size is None or size < 0 else min(5, size))
 
     raw = b"BM" + bytes(range(255))

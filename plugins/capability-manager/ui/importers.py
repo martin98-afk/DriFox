@@ -25,7 +25,6 @@ import os
 import re
 import shutil
 import sys
-import tomllib
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
@@ -186,6 +185,8 @@ def _extract_raw_entries(fmt: str, text: str) -> Tuple[Optional[List[Tuple[str, 
             return [], None
         return [(str(k), v) for k, v in servers.items()], None
     if fmt == "codex":
+        import tomllib
+
         try:
             data = tomllib.loads(text)
         except Exception as e:  # noqa: BLE001

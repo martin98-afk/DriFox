@@ -738,7 +738,7 @@ def main(*, runtime, instance="Drifox"):
     # [T24 R2] 锁就绪 → 立即接上 show 请求入口，覆盖后续 import 窗口期
     _guard.show_requested.connect(_on_show_requested)
 
-    from .utils.preheat import warm_chat_bytecode
+    from .utils.preheat import run_startup_steps, warm_chat_bytecode
 
     chat_bytecode = warm_chat_bytecode()
     bytecode_deadline = time.monotonic() + 3.0
@@ -927,20 +927,7 @@ def main(*, runtime, instance="Drifox"):
             worker.start()
         except RuntimeError:
             logger.debug("无法预热渲染模块，沿用同步导入", exc_info=True)
-        steps = _prepare_shell_modules(worker)
-
-        def advance():
-            if not tm._opening_database:
-                steps.close()
-                return
-            deadline = _sm_time.monotonic() + 0.006
-            for delay in steps:
-                if delay or _sm_time.monotonic() >= deadline:
-                    QTimer.singleShot(delay or 1, advance)
-                    return
-            QTimer.singleShot(1, lambda: _complete_shell(tm))
-
-        QTimer.singleShot(1, advance)
+        run_startup_steps(tm, _prepare_shell_modules(worker), lambda: _complete_shell(tm))
 
     def _prepare_shell_modules(worker):
         yield from runtime.steps()
@@ -987,7 +974,26 @@ def main(*, runtime, instance="Drifox"):
 
         preheat_process_level()
         _smark("preheat_process")
-        QTimer.singleShot(1, lambda: _import_chat(tm))
+        run_startup_steps(tm, _prepare_chat_widgets(), lambda: _import_chat(tm))
+
+    def _prepare_chat_widgets():
+        # 首窗必经的控件按原导入顺序分批加载，类定义和后续构造都留在 GUI 线程。
+        from .widgets import bottom_input_area  # noqa: F401
+
+        yield None
+        from .widgets import chat_viewport, question_edge_navigator  # noqa: F401
+
+        yield None
+        from .widgets.cards.settings import base_settings_card  # noqa: F401
+
+        yield None
+        from .widgets.conversation import history_first_paint_mixin  # noqa: F401
+
+        yield None
+        from .widgets.conversation import attachment_input_mixin  # noqa: F401
+
+        yield None
+        from .widgets.cards.floating import undo_delete_store  # noqa: F401
 
     def _import_chat(tm):
         if not tm._opening_database:
@@ -1001,7 +1007,27 @@ def main(*, runtime, instance="Drifox"):
         from .main_widget import OpenAIChatToolWindow
 
         _smark("import_main_widget", level="info")
-        QTimer.singleShot(0, lambda: _create_chat(tm, OpenAIChatToolWindow))
+        run_startup_steps(tm, _prepare_layout_modules(), lambda: _create_chat(tm, OpenAIChatToolWindow))
+
+    def _prepare_layout_modules():
+        # 这里只加载内置布局的定义。模块注册、覆盖选择和控件装配仍由原服务负责。
+        try:
+            from .widgets.modules import bottom_toolbar_module, chat_area_module  # noqa: F401
+
+            yield None
+            from .widgets.modules import input_card_module, system_cards_module, title_bar_module  # noqa: F401
+
+            yield None
+            from .widgets import ui_composition  # noqa: F401
+
+            yield None
+            from .widgets.cards.floating import queue_message_card  # noqa: F401
+
+            yield None
+            from .widgets import live_row  # noqa: F401
+        except Exception:
+            # 插件可以覆盖默认布局。可选模块异常时仍由实际装配路径决定是否需要它。
+            logger.debug("[Preheat] 内置布局预热失败，沿用窗口装配路径", exc_info=True)
 
     def _create_chat(tm, window_class):
         if not tm._opening_database:
@@ -1129,7 +1155,9 @@ def main(*, runtime, instance="Drifox"):
     app.aboutToQuit.connect(_teardown_model_refresh)
 
     # 调度：主窗口先创建 → 再弹窗 → 最后执行延迟启动
-    QTimer.singleShot(0, _prepare_appearance)
+    from .utils.preheat import prepare_appearance_async
+
+    QTimer.singleShot(0, lambda: prepare_appearance_async(app, _prepare_appearance))
 
     # 启动期常驻对象移入永久代（gc.freeze）：全代 GC 的成本与扫描对象数
     # 成正比，本仓启动后 13 万对象全代 10.8ms，用户长时间使用后对象图上

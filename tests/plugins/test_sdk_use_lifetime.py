@@ -119,6 +119,8 @@ def test_ui_module_identity_and_explicit_restore(env, monkeypatch):
 
 
 def test_batch_validates_once_per_call_and_scopes_every_link(env, monkeypatch):
+    from drifox_zero.loaders._source_file import read_source
+
     reg, manifest, load = env
     other = "service.backend:list"
     reg.register(other, lambda _: lambda: 2, surface="runtime")
@@ -126,11 +128,10 @@ def test_batch_validates_once_per_call_and_scopes_every_link(env, monkeypatch):
     module = load(__drifox_service_origin__=(NAME, "ui"))
     exec(compile("def batch(*ids): return use(*ids)", module.__file__, "exec"), vars(module))
     reads = []
-    original = application.read_source
 
     def counted(path, *args):
         reads.append(path)
-        return original(path, *args)
+        return read_source(path, *args)
 
     monkeypatch.setattr(application, "read_source", counted)
     first, second = module.batch(other, CID)

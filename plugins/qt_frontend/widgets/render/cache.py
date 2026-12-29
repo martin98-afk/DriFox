@@ -49,6 +49,7 @@ class BlockCache:
     # 类默认值也覆盖热更新前已创建的缓存。
     prefix: SegmentPrefix | None = None
     _written_bytes = 0
+    _large_positions: tuple[tuple[int, int], ...] = ()
     _recent: tuple[tuple[str, ...], tuple[BlockRender, ...]] | None = None
 
     def __init__(self, max_entries: int = _MAX_ENTRIES) -> None:
@@ -101,12 +102,22 @@ class BlockCache:
 
     def trim_stream(self, rendered: Sequence[BlockRender]) -> None:
         """只淘汰已经退出画面的版本，长正文、工具和插件块仍能原样复用。"""
-        if self._written_bytes >= _SWEEP_BYTES:
-            self.retain_rendered(rendered)
+        if self._written_bytes < _SWEEP_BYTES and rendered:
+            # 大块刚触发过清理，随后可能被几个字替换。只核对其位置，无需逐帧重扫全文。
+            large = self._large_positions
+            if not large or all(i < len(rendered) and id(rendered[i]) == ident for ident, i in large):
+                return
+        self.retain_rendered(rendered)
+        big = {id(item) for item in self._items.values() if getsizeof(item.html) >= _SWEEP_BYTES}
+        if big:
+            # 重复段落只记录一个位置。仅存整数，不延长淘汰块的生命期。
+            positions = {id(item): i for i, item in enumerate(rendered) if id(item) in big}
+            self._large_positions = tuple(positions.items())
 
     def retain_rendered(self, rendered: Sequence[BlockRender]) -> None:
         """只保留本次仍在用的块。流式分段、编辑前的 HTML 无需随整张卡常驻。"""
         self._written_bytes = 0
+        self._large_positions = ()
         self._recent = None
         if not self._items or (
             len(self._items) == len(rendered) == 1 and next(iter(self._items.values())) is rendered[0]
@@ -130,6 +141,7 @@ class BlockCache:
         self.prefix = None
         self._recent = None
         self._written_bytes = 0
+        self._large_positions = ()
         self._items.clear()
         self.hits = 0
         self.misses = 0

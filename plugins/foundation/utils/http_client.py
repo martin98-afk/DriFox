@@ -104,6 +104,8 @@ def preload_openai_resources() -> None:
             return
         import importlib
 
+        # SDK 本身不可用时保留重试机会，避免对每个端点重复尝试失败的根模块导入。
+        importlib.import_module("openai")
         for module_name in _OPENAI_RESOURCES_MODULES:
             try:
                 importlib.import_module(module_name)

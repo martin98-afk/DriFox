@@ -48,6 +48,7 @@ def test_watchdog_stack_cost(tmp_path):
         frozen = []
         for method in (_stack_summary, traceback.extract_stack):
             samples = []
+            stack = []
             for _ in range(5):
                 linecache.cache.pop(str(path), None)
                 start = perf_counter()

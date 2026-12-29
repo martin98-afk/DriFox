@@ -86,3 +86,10 @@ def test_equal_projection_reuses_arrays_until_first_change():
     assert copy._per_msg_tokens is not original._per_msg_tokens
     assert copy.used_tokens == count_messages_tokens(copy.messages) > total
     assert original.used_tokens == count_messages_tokens(original.messages) == total
+
+
+def test_recursive_content_still_reports_json_error():
+    blocks = []
+    blocks.extend([{"text": blocks}] * 20)
+    with pytest.raises(ValueError, match="Circular reference"):
+        policy.prefix_digest([{"role": "user", "content": blocks}], 1)

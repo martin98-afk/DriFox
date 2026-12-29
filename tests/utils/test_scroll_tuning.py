@@ -367,6 +367,32 @@ def test_burst_before_first_frame_keeps_moving(smooth):
     assert not smooth._timer.isActive()
 
 
+@pytest.mark.parametrize(("angle", "anchor", "edge"), [(120, 10, 0), (-120, 4990, 5000)])
+def test_anchor_shift_clips_outstanding_wheel_without_reversing(smooth, angle, anchor, edge):
+    area = smooth._area
+    area._drifox_fast_wheel_filter = smooth
+    assert smooth.handle_wheel(_wheel(angle=angle))
+    _advance(smooth, 20)
+    assert smooth.handle_wheel(_wheel(angle=angle))
+    _advance(smooth, 40)
+    scroll_tuning.set_anchored_value(area, anchor)
+    positions = [area.vbar.value(), *(_advance(smooth, ms) for ms in range(40, 121, 10))]
+    assert positions[0] == anchor and positions[-1] == edge
+    assert positions == sorted(positions, reverse=angle > 0)
+    assert not smooth._timer.isActive()
+
+
+def test_manual_position_before_layout_preempts_wheel(smooth):
+    area = smooth._area
+    area._drifox_fast_wheel_filter = smooth
+    assert smooth.handle_wheel(_wheel(angle=120))
+    _advance(smooth, 20)
+    area.vbar.setValue(1900)
+    scroll_tuning.set_anchored_value(area, 1960)
+    assert _advance(smooth, 100) == 1960
+    assert not smooth._timer.isActive()
+
+
 def test_reversal_at_edge_cancels_pending_step(smooth):
     smooth._area.vbar.setValue(0)
     assert smooth.handle_wheel(_wheel(angle=-120))

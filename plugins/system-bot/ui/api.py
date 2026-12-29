@@ -10,7 +10,7 @@ from drifox_zero.sdk import use
 
 from . import hosttools, memory, model, presets, skills
 from .recovery import ISSUES, receipt, resume_plan, segment
-from .services import Services
+from .services import Services, latest_matches
 from .store import line, lines, normalize, now, uid, write_json
 from .teamwork import direct_members
 from .turn import Turn
@@ -317,20 +317,16 @@ class Api(Services):
             )
         return self.management(ch, p)
 
-    def _search_history(self, query, target_id):
-        # 每批只留最新的 200 条。已有命中排在新批前面，稳定排序保留同时间戳的遍历顺序。
-        matches = []
+    def _history_matches(self, query, target_id):
         for target in chain(self.c.store.targets, self.data["archives"]):
             if target_id and target["id"] != target_id:
                 continue
             for row in target["lines"] if "lines" in target else lines(target):
-                if query and query not in row["text"].casefold():
-                    continue
-                matches.append((target, row))
-                if len(matches) == 1024:
-                    matches.sort(key=lambda pair: pair[1].get("at", ""), reverse=True)
-                    del matches[200:]
-        matches.sort(key=lambda pair: pair[1].get("at", ""), reverse=True)
+                if not query or query in row["text"].casefold():
+                    yield target, row
+
+    def _search_history(self, query, target_id):
+        matches = latest_matches(self._history_matches(query, target_id), key=lambda pair: pair[1].get("at", ""))
         return dict(
             results=[
                 dict(
@@ -343,7 +339,7 @@ class Api(Services):
                     who=row["who"],
                     at=row.get("at", ""),
                 )
-                for target, row in matches[:200]
+                for target, row in matches
             ]
         )
 
@@ -700,9 +696,9 @@ class Api(Services):
     restore_upload = None
 
     def close_restore(self):
-        if self.restore_upload is not None:
-            self.restore_upload[1].close()
-            self.restore_upload = None
+        upload, self.restore_upload = self.restore_upload, None
+        if upload is not None:
+            upload[1].close()
 
     def _restore_chunk(self, p):
         if not self.restore_upload or self.restore_upload[0] != p["id"]:
@@ -714,7 +710,12 @@ class Api(Services):
         chunk = p["chunk"]
         if self._restore_length + len(chunk) > 32 * 1024**2:
             raise ValueError("备份文件无效")
-        stream.write(chunk.encode("utf-16-le", "surrogatepass"))
+        try:
+            stream.write(chunk.encode("utf-16-le", "surrogatepass"))
+        except OSError:
+            # 写盘失败可能已写入一部分，旧偏移不能再安全重试。
+            self.close_restore()
+            raise
         self._restore_length += len(chunk)
         return True
 

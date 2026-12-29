@@ -31,7 +31,7 @@ time = _TimeProxy()
 from loguru import logger
 from PyQt5.QtCore import QMetaObject, QTimer, Qt, pyqtSlot
 
-from ...utils.scroll_tuning import set_wheel_input_hook
+from ...utils.scroll_tuning import cancel_wheel_animation, set_anchored_value, set_wheel_input_hook
 from ..chat_viewport import restored_offset
 from .constants import (
     AT_BOTTOM_TOLERANCE,
@@ -498,6 +498,7 @@ class ScrollFollowMixin:
         在跳转期间持续续期；跳转结束后自然过期。这样压制窗口与实际工作量
         成正比，不再假设「3 秒一定够」。
         """
+        cancel_wheel_animation(self.__dict__.get("chat_scroll_area"))
         self._unlock_scroll_after_jump()
         self._jump_token = object()
         self._bottom_recheck = None
@@ -540,6 +541,7 @@ class ScrollFollowMixin:
         同时解除跳转置底压制：这些都是「主动要求看最新」的语义，与跳转后
         停留阅读位置的意图相反。跳转锁只该拦「跳转后自发触发的自动置底」。
         """
+        cancel_wheel_animation(self.__dict__.get("chat_scroll_area"))
         self._bottom_recheck = None
         self.__dict__.pop("_stream_scroll_position", None)
         self._user_scroll_input_until = 0.0
@@ -891,7 +893,7 @@ class ScrollFollowMixin:
                     hold = not keep_gap and 0 < over <= max(600, viewport_h) and not follow
                     if keep_gap:
                         with self._programmatic_scroll():
-                            bar_now.setValue(_mx - gap)
+                            set_anchored_value(self.chat_scroll_area, _mx - gap)
                     elif hold:
                         self._hold_viewport_on_shrink(over, value)
                     elif (

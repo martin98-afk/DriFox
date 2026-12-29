@@ -80,7 +80,9 @@ class Managers:
         if parent is None:
             return None
         first = self.module is None
-        module = load_manager_module() if first else self.module
+        module = self.module
+        if module is None:
+            module = load_manager_module()
         manager = module.create_manager(caps=self.pool, parent=parent)
         db = self.pool["storage.db"]
         store = module.SubAgentTaskStore(db)

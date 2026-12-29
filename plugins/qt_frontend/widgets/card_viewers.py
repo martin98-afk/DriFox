@@ -15,6 +15,7 @@ import secrets
 import time
 import urllib.parse
 import weakref
+from concurrent.futures import Future
 from dataclasses import dataclass
 from functools import lru_cache
 from html import escape
@@ -933,6 +934,7 @@ class CodeWebViewer(ServoView):
         self.toolBodyDone.connect(self._on_tool_body_done)
         self._tool_body_pending = {}
         self._markdown_text = ""
+        self._stream_lexer_job: Future | None = None
         self._streaming = True
         self._is_history = False  # 历史会话标志（非流式加载的历史消息）
         # 历史卡工具区折叠是否已应用于当前骨架 DOM。幂等标记（与
@@ -1359,14 +1361,18 @@ class CodeWebViewer(ServoView):
                 for block in self._v2_blocks() or ():
                     if block.get("type") == "tool_result" and block.get("tool_call_id") == tid:
                         return content_to_markdown([block]).strip()
-            _md = self._markdown_text or ""
-            if not _md and self._lazy_markdown_cb:
-                try:
-                    _md = self._lazy_markdown_cb() or ""
-                    self._markdown_text = _md
-                except Exception:
-                    _md = ""
-            return find_tool_segment_by_call_id(_md, tid) or ""
+            previous = self._markdown_text or ""
+            segment = find_tool_segment_by_call_id(previous, tid)
+            if segment or not self._lazy_markdown_cb:
+                return segment or ""
+            # 大结果可能没进缓存，编辑工具的完成框也可能比整页快一帧。
+            # 即使已有旧快照也要查最新内容，但不能提前覆盖差量渲染的基线。
+            current = self._lazy_markdown_cb()
+            if not isinstance(current, str) or not current:
+                return ""
+            if not previous:
+                self._markdown_text = current
+            return find_tool_segment_by_call_id(current, tid) or ""
         except Exception as e:
             logger.warning(f"[tool-body] 反查工具块失败 {tid}: {e}")
             return ""
@@ -2448,6 +2454,7 @@ class CodeWebViewer(ServoView):
         self._paint_y = self._image_y = 0
         # 先作废旧卡，避免清空 DOM 和复位控件高度的回报落到下一张卡。
         self._pending_stream_patch = None
+        self._stream_lexer_job = None
         self._geom_cycle = None
         self._geometry_epoch = self.__dict__.get("_geometry_epoch", 0) + 1
         self._image = QImage()
@@ -7542,8 +7549,8 @@ class CodeWebViewer(ServoView):
                         st.raf = requestAnimationFrame(window._v2LiveStep);
                         return;
                     }}
-                    // 慢帧可能一拍就攒下半段正文的额度。余额留给后续帧，超出一个动效周期后解除限制。
-                    if (st.frameLimit && now < st.drainBy + {Animations.HOVER_MS}) n = Math.min(n, st.frameLimit);
+                    // 慢帧可能一拍就攒下半段正文的额度。余额留给后续帧，页面长时间挂起后不补播。
+                    if (st.frameLimit && now < st.drainBy + 3 * {Animations.HOVER_MS}) n = Math.min(n, st.frameLimit);
                     // 不把 UTF-16 代理对的两半分到相邻两帧。
                     if (n < st.buf.length && st.buf.charCodeAt(n) >= 0xdc00 && st.buf.charCodeAt(n) <= 0xdfff) n++;
                     st.credit = Math.max(0, st.credit - n);
@@ -11616,26 +11623,30 @@ class CodeWebViewer(ServoView):
         """混排历史一次派发各段普通 Markdown。工具、思考及插件仍在原位置、原线程渲染。"""
         from .render.block_render import block_key
 
-        # 流式收尾只需结算末段，前面的块已经定型。短消息不做额外的围栏扫描。
+        # 流式收尾只结算末段，前面的块已经定型。
         candidates = [
             block
             for block in (blocks if self._is_history else blocks[-1:])
             if block.get("type") == "text" and isinstance(block.get("text"), str)
         ]
-        if sum(len(block["text"]) for block in candidates) < 12000:
-            return False
+        # 短代码也可能等待首次词法分析器初始化。普通短句仍同步直出，避免每条消息都排队。
+        long_body = sum(len(block["text"]) for block in candidates) >= 12000
         snapshots = {}
         # 固定预排范围，防止超长会话在工作线程和 LRU 之间反复淘汰、重新派发。
         for block in candidates[: self._block_cache.capacity]:
+            text = block["text"]
+            if not long_body and not (
+                "```" in text or "~~~" in text or (len(text) >= 4096 and CodeWebViewer._has_prose_markup(text))
+            ):
+                continue
             _, key = block_key(block, ctx, True)
             if key in snapshots or self._block_cache.get(key) is not None:
                 continue
-            text = block["text"]
             # 扩展渲染器可能访问 Qt。协议段还依赖前面思考块的编号，不能独立转换。
             if ("<" in text and _text_has_protocol_tag(text)) or _contains_render_fence(text):
                 continue
             snapshots[key] = text
-        if sum(map(len, snapshots.values())) < 12000:
+        if not snapshots:
             return False
         # 收尾紧接着清流式缓存，沿用独立的负序号，复用卡片或再次发送才作废。
         seq = self._render_seq if self._is_history else self._final_render_seq
@@ -11655,7 +11666,7 @@ class CodeWebViewer(ServoView):
             timer.timeout.connect(self._perform_update)
         if self.__dict__.get("_history_text_scheduled") != stamp:
             self._history_text_scheduled = stamp
-            timer.start(0 if self._is_history and len(blocks) > 1 else 12)
+            timer.start(0 if not long_body or (self._is_history and len(blocks) > 1) else 12)
             return True
         if timer.isActive():
             return True
@@ -11723,6 +11734,13 @@ class CodeWebViewer(ServoView):
         if not self._is_js_ready or not self.isVisible():
             self._render_deferred = True
             return True
+        if (warmup := self.__dict__.get("_stream_lexer_job")) is not None:
+            if self._streaming and not warmup.done():
+                # 不在主线程等待 Pygments 编译正则。复用本卡的单次刷新定时器，
+                # 保留懒回调和定型请求，下一拍提交最新文本。
+                self._render_timer.start(12)
+                return True
+            self._stream_lexer_job = None
         # [T33] 坞态先于内容（与旧路径同语义，幂等）
         if self._streaming and not self._light_skeleton and not self._dock_sync_requested:
             self._sync_streaming_dock(True)
@@ -12996,6 +13014,7 @@ class CodeWebViewer(ServoView):
         """
         self._streaming = False
         self._pending_stream_patch = None
+        self._stream_lexer_job = None
         if self.__dict__.pop("_stream_rows", None):
             self._resize_page()
         self.__dict__.pop("_chart_prefix", None)
@@ -14607,6 +14626,7 @@ class CodeWebViewer(ServoView):
 
         # 不再接收绘制带回执或重测已解绑的页面。
         self._pending_stream_patch = None
+        self._stream_lexer_job = None
         self._geom_cycle = None
         self._band_pending = None
         self._band_input.clear()

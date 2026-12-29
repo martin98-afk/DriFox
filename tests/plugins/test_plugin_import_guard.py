@@ -143,7 +143,7 @@ def test_services_must_be_declared_even_when_lookup_is_aliased(tmp_path):
         'bind("service.foo:one", "service.foo:eight")\n'
         'sdk.use("service.foo:one", "service.foo:nine")\n'
         'three = use("service.foo:three")\n'
-        'from drifox_zero.sdk import caps_for as get\n'
+        "from drifox_zero.sdk import caps_for as get\n"
         'get("service.foo:four", surface="ui")\n'
         'registry.get_service("service.foo:five")\n'
         'registry.publish_service("service.demo:six", pool, obj)\n'

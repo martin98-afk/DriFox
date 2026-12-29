@@ -70,9 +70,24 @@ def test_bot_history_costs(bot):
 
     from PyQt5.QtCore import QObject
 
-    pane = QObject()
-    pane.c = c
+    class Pane(QObject):
+        def __init__(self, controller):
+            super().__init__()
+            self.c = controller
+
+    pane = Pane(c)
     bridge = bot.webview.Bridge(pane)
     request = json.dumps({"channel": "team.state"})
     body = _measure("web state", lambda: bridge.invoke(request))
     assert json.loads(body) == dict(ok=True, data=c.api.invoke("team.state", {}))
+
+
+def test_extension_search_costs(bot):
+    c = bot.controller()
+    raw = "Straße 测试" + "正文" * 1300
+    c.current["chat"] = [dict(who=str(i), text=raw, at=f"{i:06}") for i in range(10_000)]
+    reply = _measure(
+        "extension search", lambda: c.api.invoke("team.extensions", dict(action="search", query="STRASSE 测试"))
+    )
+    assert [r["who"] for r in reply["results"]] == [str(i) for i in range(9999, 9799, -1)]
+    assert all(r["text"] == raw[:2000] for r in reply["results"])

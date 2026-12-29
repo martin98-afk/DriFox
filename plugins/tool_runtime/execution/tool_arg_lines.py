@@ -171,6 +171,7 @@ class StreamingLineCounter:
         self._tail = ""
         self._written = 0
         self._progress: _ProgressRows | None = None
+        self._prefix = ""
         self._has_surrogates = False
 
     @staticmethod
@@ -274,13 +275,23 @@ class StreamingLineCounter:
                 self._written = 0
 
     def _string_value(self) -> str:
-        value = self._value.getvalue()
-        if self._has_surrogates and value:
-            # 与 json.loads 一样合并 \\uD83D\\uDE00，切片刚好落在代理对中间时等下一段。
-            if self._in_string and 0xD800 <= ord(value[-1]) <= 0xDBFF:
-                value = value[:-1]
-            return value.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "surrogatepass")
-        return value
+        # 每次推送只读出新增缓冲。重复查询同一帧直接复用上次的字符串。
+        if not self._value.tell():
+            return self._prefix
+        suffix = self._value.getvalue()
+        self._value.close()
+        if self._in_string:
+            self._value = io.StringIO()
+        if self._has_surrogates:
+            # 只合并本批的代理对。未闭合字符串的末尾高代理留在缓冲区等待下一段。
+            self._has_surrogates = False
+            if self._in_string and 0xD800 <= ord(suffix[-1]) <= 0xDBFF:
+                self._value.write(suffix[-1])
+                self._has_surrogates = True
+                suffix = suffix[:-1]
+            suffix = suffix.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "surrogatepass")
+        self._prefix += suffix
+        return self._prefix
 
     def _read_string(self, data: str, i: int) -> int:
         """消费一个完整文本段、转义或结束引号，返回下一个读取位置。"""
@@ -300,6 +311,7 @@ class StreamingLineCounter:
                 self._combined = None
             elif field and field != "write":
                 self._item[field] = self._string_value()
+            self._prefix = ""
         elif field:
             if part.startswith("\\"):
                 part = chr(int(part[2:], 16)) if part[1] == "u" else _ESCAPES.get(part[1], part[1])

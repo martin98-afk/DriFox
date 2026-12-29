@@ -86,7 +86,7 @@ def test_release_during_computation_does_not_restore_cache(monkeypatch, stage):
 @pytest.mark.parametrize("change", ["finish", "filtered", "shorten", "invalidate", "ownerless"])
 def test_finish_then_append_matches_fresh_normalization(change):
     session = ChatSession()
-    messages = session.messages
+    messages: list[dict] = session.messages
     messages.extend({"role": "assistant", "content": f"第 {i} 条"} for i in range(64))
     if change == "filtered":
         messages[8]["role"] = "invalid"
@@ -110,3 +110,27 @@ def test_finish_then_append_matches_fresh_normalization(change):
             assert after[0] is before[0]
     finally:
         content.invalidate_consolidate_cache(messages, release=True)
+
+
+@pytest.mark.parametrize("estimated", [False, True])
+def test_release_drops_last_reference_after_unlock(estimated):
+    messages = [{"role": "user", "content": "长历史"}]
+    observed = []
+
+    class Marker:
+        pass
+
+    def observe():
+        observed.append((content._invalidate_lock.locked(), tokens._token_lock.locked()))
+
+    view = content.consolidate_messages(messages)
+    marker = Marker()
+    weakref.finalize(marker, observe)
+    view[0]["marker"] = marker
+    if estimated:
+        tokens.count_messages_tokens(view)
+    del view, marker
+    assert not observed
+    content.invalidate_consolidate_cache(messages, release=True)
+    gc.collect()
+    assert observed == [(False, False)]

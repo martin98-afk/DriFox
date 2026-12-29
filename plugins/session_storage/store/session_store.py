@@ -1031,8 +1031,9 @@ class SessionStore:
             conn = self._db._conn
             if conn is None:
                 return None
-            row = conn.execute("SELECT data_version,history_epoch() FROM pragma_data_version").fetchone()
-            return (id(conn), *row)
+            from . import message_log
+
+            return message_log.session_change_token(conn)
 
     def search_session_content(self, query: str, **kwargs) -> list[dict] | None:
         from .session_search import search_database

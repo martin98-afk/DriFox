@@ -14,6 +14,7 @@ def store(thread_store):
 def test_first_bind_schema_uses_one_commit(store):
     task = runtime.SubAgentTaskStore(store.db)
     conn = DatabaseManager()._conn
+    assert conn is not None
     sql = []
     conn.set_trace_callback(sql.append)
     try:

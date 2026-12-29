@@ -48,6 +48,7 @@ from PyQt5.QtGui import (
     QSyntaxHighlighter,
     QTextCharFormat,
     QTextCursor,
+    QTextDocument,
     QTextFormat,
     QTextLayout,
     QTextObjectInterface,
@@ -451,7 +452,11 @@ class SendableTextEdit(TextEdit):
         self._redo_available = False
         self._restored_span = None
         self.redoAvailable.connect(self._on_redo_available)
-        self.document().contentsChange.connect(self._track_plain_edit)
+        # 空文档先不挂语法高亮器，否则回填普通日志时 Qt 也会逐行回调 Python。
+        self._placeholder_highlighter = None
+        doc = self.document()
+        assert doc is not None
+        doc.contentsChange.connect(self._track_plain_edit)
         self.textChanged.connect(self._on_text_changed)
         # 草稿缓存复用 _on_text_changed 已取的 toPlainText 快照，避免每键多次全文拷贝
         self.textChanged.connect(self._on_slash_trigger_check)
@@ -460,9 +465,6 @@ class SendableTextEdit(TextEdit):
         self.textChanged.connect(self._sync_suggestion_visibility)
 
         self._setup_keyboard_shortcuts()
-
-        # [[filename]] 占位符高亮（仅对纯文本残留的 [[...]] 生效，胶囊不走这里）
-        self._placeholder_highlighter = PlaceholderHighlighter(self.document())
 
         # inline 文件引用胶囊：注册自定义对象处理器
         # ⚠️ 必须持有强引用（self._file_mention_object），否则被 GC 后
@@ -1083,13 +1085,22 @@ class SendableTextEdit(TextEdit):
 
     def _restore_long_text(self, text: str, show_tail: bool) -> None:
         """逐段排版长草稿。历史和会话恢复后立即跳到文末，避免 Qt 一次重排全部段落。"""
-        # 只沿硬换行分段，保留 CRLF、字符格式和撤销语义。超长单行仍走原生路径，
-        # 避免主动测量本来可以延迟布局的超长段落。
+        # 软换行和不换行空格在纯文本快照里会被规范化。可以按 Qt 段号分批显示，
+        # 但不能用快照复用这些段落，否则再切到普通空格的草稿会带入旧格式。
+        simple = not any(c in text for c in ("\ufdd0", "\ufdd1", _OBJECT_REPLACEMENT))
+        plain = simple and "\u2028" not in text and "\xa0" not in text
+        progressive = (
+            show_tail and simple and not self._ime_composing and len(text) >= 65536 and text.count("\n") >= 256
+        )
         ends = []
         start = 0
         while len(text) - start > 8192:
             newline = text.find("\n", start + 4096, start + 8192)
             if newline < 0:
+                if progressive:
+                    # 混有长行的日志无法按固定字符窗口切开，整篇交给按段号排版的路径。
+                    ends.clear()
+                    break
                 super().setPlainText(text)
                 return
             start = newline + 1
@@ -1102,8 +1113,6 @@ class SendableTextEdit(TextEdit):
         had_redo = doc.isRedoAvailable()
         # 历史翻页时长提示常共用完整前缀。只复用上次纯文本回填后未经编辑的段落，
         # 避免把用户新插的胶囊、字符格式或输入法预编辑串带到另一份草稿。
-        # 快照会规范化软换行、空格和对象。原文含特殊符号时不得依据快照推断块位置。
-        plain = not any(c in text for c in ("\u2028", "\xa0", "\ufdd0", "\ufdd1", _OBJECT_REPLACEMENT))
         keep = 0
         replacement = None
         snapshot = self._plain_snapshot
@@ -1125,21 +1134,13 @@ class SendableTextEdit(TextEdit):
         if draft_layout and draft_layout.tail_row and (not show_tail or text.count("\n", 0, keep) < draft_layout.tail_row):
             keep = 0
             replacement = None
-        if (
-            show_tail
-            and plain
-            and not keep
-            and replacement is None
-            and not self._ime_composing
-            and len(text) >= 65536
-            and text.count("\n") >= 256
-        ):
+        if progressive and not keep and replacement is None:
             if draft_layout is None:
                 from .draft_layout import DraftLayout
 
                 draft_layout = self._draft_layout = DraftLayout(self)
             draft_layout.replace(super().setPlainText, text)
-            self._long_restore_revision = doc.revision()
+            self._long_restore_revision = doc.revision() if plain else None
             return
         # 不替换 document，保留高亮器和胶囊处理器。输入监听器只收到完整草稿。
         with QSignalBlocker(self):
@@ -1222,20 +1223,59 @@ class SendableTextEdit(TextEdit):
     def _on_redo_available(self, available: bool):
         self._redo_available = available
 
+    def _check_placeholder_start(self, doc: QTextDocument, pos: int, added: int, source: str | None) -> None:
+        """只查变化区及两侧，覆盖删除中间字符、粘贴及撤销拼出 [[ 的情况。"""
+        end = doc.characterCount() - 1
+        if end < 2:
+            return
+        if added == 1 and doc.characterAt(pos) != "[":
+            return
+        if not added and (not pos or pos >= end or doc.characterAt(pos - 1) != "["):
+            return
+        if source is None:
+            span = QTextCursor(doc)
+            span.setPosition(max(0, pos - 1))
+            span.setPosition(min(end, pos + added + 1), QTextCursor.KeepAnchor)
+            source = span.selectedText()
+        if "[[" in source:
+            # rehighlight 自身也会发 textChanged，保留外层真实编辑的那一次。
+            with QSignalBlocker(self):
+                self._placeholder_highlighter = PlaceholderHighlighter(doc)
+
     def _track_plain_edit(self, pos: int, removed: int, added: int):
         """长草稿的小幅编辑只取变化段，无法安全映射的编辑由下一次读取重建。"""
+        current = self.document()
+        assert current is not None
+        source = None
+        if not pos and not removed and added > 1 and added == current.characterCount():
+            layout = self.__dict__.get("_draft_layout")
+            if layout:
+                source = layout.loading_text
+        if self._placeholder_highlighter is None:
+            self._check_placeholder_start(current, pos, added, source)
+        elif not pos and not added and current.isEmpty():
+            # setPlainText 先清空再写入。此时解绑无需遍历旧段落。
+            highlighter, self._placeholder_highlighter = self._placeholder_highlighter, None
+            with QSignalBlocker(self):
+                highlighter.setDocument(None)
+            highlighter.deleteLater()
         # Qt 在撤销/重做的内容变化之后更新 redoAvailable 信号。最后一次重做
         # 此刻 isRedoAvailable() 已是 False，仍可从上一次信号辨别。
-        restoring = added and (self._redo_available or self.document().isRedoAvailable())
+        restoring = added and (self._redo_available or current.isRedoAvailable())
         self._restored_span = (pos, pos + added) if restoring else None
         snapshot = self._plain_snapshot
         checked = self._checked_placeholder_text
         self._plain_snapshot = self._checked_placeholder_text = None
+        # 仅复用整篇纯文本回填。分隔符和空格可能被 Qt 规范化，仍按文档原样回读。
+        if source is not None and not any(ch in source for ch in ("\r", "\u2028", "\u2029", "\xa0")):
+            self._session_refs = []
+            self._plain_snapshot = (current, current.revision(), added - 1, source, None)
+            return
         if snapshot is None or (removed and added) or not 0 < removed + added <= 256:
             return
         # 无胶囊时为 None，有胶囊时记录最后一个胶囊之后的纯文本字符数。
         doc, revision, end, text, plain_tail = snapshot
-        if doc is not self.document() or doc.revision() != revision + 1:
+        if doc is not current or doc.revision() != revision + 1:
             return
         new_end = end - removed + added
         if doc.characterCount() != new_end + 1 or pos + removed > end:
@@ -4730,15 +4770,20 @@ class FileMentionObject(QObject, QTextObjectInterface):
         margin = doc.documentMargin() if doc is not None else 0
         key = (font, self._MAX_TEXT_WIDTH, wrap, margin)
         if self._size_key != key:
+            font_changed = self._size_key is None or self._size_key[0] != font
             self._size_key = key
-            self._sizes = _BoundedLRUCache(512)
-            self._fm = QFontMetricsF(font)
-            self._height = self._pill_height(self._fm)
-            self._inset = self._PAD_LEFT + self._icon_size_for(self._height) + self._GAP + self._PAD_RIGHT
-            self._available = self._MAX_TEXT_WIDTH
+            if font_changed:
+                self._fm = QFontMetricsF(font)
+                self._height = self._pill_height(self._fm)
+                self._inset = self._PAD_LEFT + self._icon_size_for(self._height) + self._GAP + self._PAD_RIGHT
+            available = self._MAX_TEXT_WIDTH
             if wrap > 0:
                 width = max(0, math.floor(wrap - 2 * margin) - self._inset)
-                self._available = width if self._available is None else min(width, self._available)
+                available = width if available is None else min(width, available)
+            # 显示和测量文档交替询问尺寸。只要文件名可用宽度相同，就沿用量字和省略结果。
+            if font_changed or self._available != available:
+                self._sizes = _BoundedLRUCache(512)
+                self._available = available
         cached = self._sizes.get(path)
         if cached is None:
             name = path.title if isinstance(path, SessionLink) else _mention_basename(path) or path or "?"

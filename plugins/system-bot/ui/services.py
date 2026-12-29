@@ -31,6 +31,34 @@ mcp_clients = use("service.tool_runtime:mcp_clients")
 PLUGIN_NAME = "system-bot"
 
 
+def latest_matches(rows, *, key):
+    """两个搜索入口各用原有的时间键，保留时间相同时的遍历顺序。"""
+    batch = []
+    for row in rows:
+        batch.append(row)
+        if len(batch) == 1024:
+            batch.sort(key=key, reverse=True)
+            del batch[200:]
+    batch.sort(key=key, reverse=True)
+    return batch[:200]
+
+
+def _extension_matches(data, terms):
+    for group, field, fallback in (("bots", "chat", "Bot"), ("rooms", "log", "群聊")):
+        for target in data[group]:
+            for line in target.get(field) or ():
+                text = str(line.get("text") or "")
+                # 长正文的关键词可能集中在开头。前缀全命中即可返回，未命中仍检查全文及跨界词。
+                if len(text) > 2048:
+                    prefix = text[:128].casefold()
+                    if all(term in prefix for term in terms):
+                        yield target.get("name") or fallback, line, text
+                        continue
+                folded = text.casefold()
+                if all(term in folded for term in terms):
+                    yield target.get("name") or fallback, line, text
+
+
 class Services:
     def __init__(self, c):
         self.c = c
@@ -1295,8 +1323,10 @@ class Services:
             files = 0
             total = 0
             if root.is_dir():
+                # 未完成的分块上传还不属于用户附件。
+                pending = {Path(u["file"].name) for u in self.uploads.values() if u["file"] is not None}
                 for item in root.iterdir():
-                    if item.is_file():
+                    if item not in pending and item.is_file():
                         files += 1
                         try:
                             total += item.stat().st_size
@@ -1316,36 +1346,21 @@ class Services:
             return {"index": dict(self.usage_index)}
         if action == "search":
             terms = [term.casefold() for term in str(payload.get("query") or "").split() if term.strip()]
-            results: list[dict[str, Any]] = []
-            if terms:
-                for bot in self.data["bots"]:
-                    for line in bot.get("chat") or []:
-                        text = str(line.get("text") or "")
-                        if all(term in text.casefold() for term in terms):
-                            results.append(
-                                {
-                                    "name": bot.get("name") or "Bot",
-                                    "who": line.get("who") or "",
-                                    "at": line.get("at") or "",
-                                    "text": text[:2000],
-                                    "sessionId": None,
-                                }
-                            )
-                for room in self.data["rooms"]:
-                    for line in room.get("log") or []:
-                        text = str(line.get("text") or "")
-                        if all(term in text.casefold() for term in terms):
-                            results.append(
-                                {
-                                    "name": room.get("name") or "群聊",
-                                    "who": line.get("who") or "",
-                                    "at": line.get("at") or "",
-                                    "text": text[:2000],
-                                    "sessionId": None,
-                                }
-                            )
-            results.sort(key=lambda row: str(row.get("at") or ""), reverse=True)
-            return {"results": results[:200]}
+            if not terms:
+                return {"results": []}
+            rows = latest_matches(_extension_matches(self.data, terms), key=lambda row: str(row[1].get("at") or ""))
+            return {
+                "results": [
+                    {
+                        "name": name,
+                        "who": line.get("who") or "",
+                        "at": line.get("at") or "",
+                        "text": text[:2000],
+                        "sessionId": None,
+                    }
+                    for name, line, text in rows
+                ]
+            }
         if action == "apiToken":
             ext = self._extensions_config_locked()
             token = uuid.uuid4().hex

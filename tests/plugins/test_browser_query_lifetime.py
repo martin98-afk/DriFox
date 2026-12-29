@@ -4,12 +4,13 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from PyQt5.QtCore import QObject
 
 from tests.plugins.test_ui_package_ownership import ui  # noqa: F401
 
 
-def test_browser_query_burst_and_retirement(ui):
+def test_browser_query_burst_and_retirement(ui, monkeypatch):
     reg, _ = ui
     root = Path(__file__).resolve().parents[2] / "plugins" / "system-browser"
     assert reg.load_plugin("system-browser", root)
@@ -49,6 +50,23 @@ def test_browser_query_burst_and_retirement(ui):
     calls[-1][1]([{"title": "卸载后返回的结果"}])
     assert len(messages) == 3
     browser._OPEN_CARDS.append(panel)
-    browser._CURRENT_CARD = panel
+    monkeypatch.setattr(browser, "_CURRENT_CARD", panel)
     browser._forget_open_card(panel)
     assert panel not in browser._OPEN_CARDS and browser._CURRENT_CARD is None
+
+
+def test_browser_query_submission_error_frees_callback(ui, monkeypatch):
+    reg, _ = ui
+    root = Path(__file__).resolve().parents[2] / "plugins" / "system-browser"
+    assert reg.load_plugin("system-browser", root)
+    data = sys.modules["ui_plugin_system_browser.data"]
+    loader = data.AsyncDataLoader()
+
+    def fail(_job):
+        raise RuntimeError("pool unavailable")
+
+    monkeypatch.setattr(data, "QThreadPool", SimpleNamespace(globalInstance=lambda: SimpleNamespace(start=fail)))
+    with pytest.raises(RuntimeError, match="pool unavailable"):
+        loader.load("history", lambda *_: pytest.fail("不应投递"))
+    assert not loader._pending
+    loader.cleanup()

@@ -117,8 +117,11 @@ def _iter_provider_modules(plugin_root: Path, only: str = ""):
     else:
         aliases = {p.path: p.name for p in pm.list_plugins() if p.path.name != p.name} if pm.is_initialized() else {}
         candidates = ((d, aliases.get(d, d.name)) for d in _roots_service.ordered_plugin_dirs(plugin_root))
+    selected_dir = _roots_service.is_selected_plugin_dir
     for plugin_dir, plugin_name in candidates:
-        if not plugin_dir.is_dir() or not _roots_service.is_selected_plugin_dir(plugin_dir):
+        # 定向重载可能拿到上次发现的 Path，只有本轮 iterdir 返回的目录项可复用。
+        is_dir = plugin_dir.is_dir() if only else plugin_dir.info.is_dir()
+        if not is_dir or not selected_dir(plugin_dir):
             continue
         providers_dir = plugin_dir / "providers"
         if providers_dir.is_dir():

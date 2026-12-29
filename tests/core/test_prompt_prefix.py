@@ -189,3 +189,14 @@ def test_prefix_storage_is_bounded_and_reports_late_kind_changes():
     messages[-1] = {"role": "assistant", "content": "different"}
     diff = record("32", {"messages": messages})
     assert (diff["shared"], diff["old_kind"], diff["new_kind"]) == (4095, "user", "assistant")
+
+
+def test_prefix_accepts_snapshot_from_previous_module_with_unknown_kind():
+    from dataclasses import fields
+
+    sample = prompt_prefix.snapshot("openai_chat", {}, {"messages": [{"role": "assistant", "content": "first"}]})
+    old = SimpleNamespace(**{field.name: getattr(sample, field.name) for field in fields(sample)})
+    old.history.kinds = ("legacy_tool",)
+    prompt_prefix._recent[hash("s")] = old
+    diff = record("s", {"messages": [{"role": "user", "content": "second"}]})
+    assert (diff["shared"], diff["old_kind"], diff["new_kind"]) == (0, "legacy_tool", "user")

@@ -501,9 +501,18 @@ class AsyncDataLoader(QObject):
             "search_history": search_history,
         }[query_name]
         self._next_id += 1
-        self._pending[self._next_id] = (on_done, on_error)
-        job = _ReadQuery(self._next_id, partial(query, *args, **kwargs), self._result, self._retired)
-        QThreadPool.globalInstance().start(job)
+        request_id = self._next_id
+        job = _ReadQuery(request_id, partial(query, *args, **kwargs), self._result, self._retired)
+        pool = QThreadPool.globalInstance()
+        if pool is None:
+            raise RuntimeError("浏览器查询线程池不可用")
+        self._pending[request_id] = (on_done, on_error)
+        try:
+            pool.start(job)
+        except Exception:
+            # 未入队的任务不会触发结果信号，不应一直保留卡片和回调。
+            self._pending.pop(request_id, None)
+            raise
 
     def _deliver(self, request_id, value, error):
         callbacks = self._pending.pop(request_id, None)

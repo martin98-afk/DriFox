@@ -84,11 +84,14 @@ def invalidate_consolidate_cache(messages: list, *, release: bool = False) -> No
             entries = cache["_entries"]
             for cache_key in entries:
                 sources.setdefault(cache_key[0], []).append((entries, cache_key))
+        # 临时保留退役的列表，直到所有索引都摘除。避免长历史在锁内析构或地址提前复用。
+        retired = []
         stale = {key}
         pending = [key]
         while pending:
             for entries, cache_key in sources.pop(pending.pop(), ()):
-                projected = id(entries.pop(cache_key)[2])
+                retired.append(entries.pop(cache_key)[2])
+                projected = id(retired[-1])
                 if projected not in stale:
                     stale.add(projected)
                     pending.append(projected)
@@ -264,7 +267,10 @@ def _lookup_render_mode(name: str) -> str:
         registry = tools_registry()
         if not isinstance(name, str) or len(name) > 256:
             return registry.get_render_mode(name)
-        key = (id(registry), registry.version)
+        # 实际注册表用 version()，兼容直接提供版本号的服务。缓存绑定方法
+        # 既看不到热更新后的版本变化，还会让已替换的注册表一直存活。
+        version = registry.version
+        key = (id(registry), version() if callable(version) else version)
         generation, modes = _render_mode_memo
         if key != generation:
             # 整体更换，旧查询即使稍后完成也只会写入旧字典。
@@ -1263,12 +1269,15 @@ def _purge_invalidated(cache: dict) -> None:
                 break
             stale.add(key)
         cache["version"] = version
+        retired = []
         if reset:
+            retired.extend(entries.values())
             entries.clear()
         else:
             for cache_key in tuple(entries):
                 if cache_key[0] in stale:
-                    stale.add(id(entries.pop(cache_key)[2]))
+                    retired.append(entries.pop(cache_key))
+                    stale.add(id(retired[-1][2]))
     if reset:
         base_tokens.clear_session_token_caches(keep_text_estimates=True)
     else:

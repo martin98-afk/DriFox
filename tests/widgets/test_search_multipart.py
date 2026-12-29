@@ -7,7 +7,7 @@ from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 from plugins.qt_frontend.widgets import message_search as search
 
 
-@pytest.mark.parametrize("query", ["🦊", "aaa", "aba", "ss", "日志", "i\u0307", "a\na", "ß\n\n日", "\n\n", "\n"])
+@pytest.mark.parametrize("query", ["", "🦊", "aaa", "aba", "ss", "日志", "i\u0307", "a\na", "ß\n\n日", "\n\n", "\n"])
 def test_split_matches_whole_document(monkeypatch, query):
     monkeypatch.setattr(search, "_SEARCH_BLOCK_CHARS", 7)
     for n in range(10):

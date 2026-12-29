@@ -130,6 +130,40 @@ def test_member_and_context_switch_share_delayed_read(ui_app, qtbot, monkeypatch
         history.delete_history_by_id(target, missing_ok=True)
 
 
+def test_cached_large_legacy_questions_are_prepared_off_thread(ui_app, qtbot, monkeypatch):
+    from plugins.qt_frontend.widgets import question_edge_navigator as nav
+
+    chat = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
+    _reset_to_empty_session(chat)
+    original = chat._current_session_id
+    messages = _make_messages(20, False)
+    messages[0]["content"] = "长提问" * 100000
+    target = _seed_history(chat, messages, "bulk-legacy-question")
+    chat.history_manager.peek_session_record(target)["messages"] = messages
+    main = get_ident()
+    calls = []
+    identify = nav.question_identity
+
+    def track(message):
+        if len(message["content"]) >= 300000:
+            calls.append(get_ident())
+        return identify(message)
+
+    monkeypatch.setattr(nav, "question_identity", track)
+    try:
+        assert _session_manage(chat)["request_select"](target)
+        assert chat._current_session_id == original
+        qtbot.waitUntil(lambda: chat._displayed_session_id == target, timeout=10000)
+        assert len(calls) == 1 and main not in calls
+        assert chat._question_batch_index is chat._prepared_history.batch_index
+        assert len(chat._question_edge.rows) == 20
+        assert chat._user_prefix_cache[-1] == 20
+    finally:
+        _reset_to_empty_session(chat)
+        chat.history_manager.delete_history_by_id(target, missing_ok=True)
+
+
 def test_sync_select_reuses_restored_history(ui_app, qtbot):
     chat = ui_app["chat_window"]
     qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)

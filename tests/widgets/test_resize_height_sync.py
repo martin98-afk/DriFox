@@ -214,6 +214,34 @@ class TestL1HeightCommitBatch:
         assert card.viewer.height() == 140
         assert card._last_applied_viewer_height == 140
 
+    def test_unchanged_offscreen_height_does_not_repaint_visible_cards(self, harness, qapp, qtbot):
+        from PyQt5.QtCore import QEvent, QObject
+
+        h = harness([200] * 8, viewport_height=340)
+        qtbot.addWidget(h.scroll_area)
+        h.flush(qapp)
+        paints = []
+
+        class Counter(QObject):
+            def eventFilter(self, obj, event):
+                if event.type() == QEvent.Type.Paint:
+                    paints.append(obj)
+                return False
+
+        counter = Counter()
+        top = h.cards[0]
+        top.installEventFilter(counter)
+        batch = h.batch()
+        batch.begin()
+        batch.submit(h.cards[-1], 200)
+        batch.flush()
+        h.flush(qapp)
+        assert not paints
+        assert h.cards[-1].emitted == [200]
+        top.update()
+        h.flush(qapp)
+        assert paints
+
     def test_batch_applies_all_cards(self, harness, qapp):
         """N 张卡一次 flush 全部生效，且 per-card delta 被清零"""
         h = harness([100, 100, 100, 100])

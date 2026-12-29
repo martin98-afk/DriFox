@@ -365,10 +365,13 @@ def _run_chat(args):
 class _PreloadOpenAI:
     """只加载模块，客户端仍由请求线程按最终模型、代理和凭据创建。"""
 
-    def run(self):
-        from .dependencies import http_client
+    def run(self) -> None:
+        try:
+            from .dependencies import http_client
 
-        http_client.preload_openai_resources()
+            http_client.preload_openai_resources()
+        except Exception:
+            logger.debug("[CLI] 模型 SDK 预加载失败，首次请求时重试")
 
 
 def _init_headless_backend(

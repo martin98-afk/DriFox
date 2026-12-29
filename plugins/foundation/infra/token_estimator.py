@@ -409,6 +409,8 @@ def _get_prefix_cursors() -> dict:
 def discard_message_tokens(message_ids: set[int], *, all_threads: bool = False) -> None:
     """普通逐出只操作当前线程。显式释放会话时同步摘除空闲线程的引用。"""
     global _release_version
+    # 不在共享锁内析构长消息表和游标。无关线程也无需重新分配整张缓存。
+    retired = []
     with _token_lock:
         if all_threads:
             _release_version += 1
@@ -418,10 +420,12 @@ def discard_message_tokens(message_ids: set[int], *, all_threads: bool = False) 
             states = (local,) if local is not None else ()
         for state in states:
             cache = state.cache
-            cache[:] = [entry for entry in cache if id(entry[0]) not in message_ids]
+            for index in range(len(cache) - 1, -1, -1):
+                if id(cache[index][0]) in message_ids:
+                    retired.append(cache.pop(index))
             for key in tuple(state.cursors):
                 if key[0] in message_ids:
-                    del state.cursors[key]
+                    retired.append(state.cursors.pop(key))
 
 
 def clear_session_token_caches(*, keep_text_estimates: bool = False) -> None:

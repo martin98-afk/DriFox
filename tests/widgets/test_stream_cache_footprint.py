@@ -34,6 +34,22 @@ def test_stream_sweep_preserves_output_and_only_discards_stale_html(monkeypatch,
     assert not cache
 
 
+def test_big_block_replaced_by_short_text_does_not_wait_for_another_half_mib():
+    cache = BlockCache()
+    big = BlockRender(KIND_TEXT, "long", "a" * 1024**2)
+    small = BlockRender(KIND_TEXT, "short", "b")
+    cache.put("long", big)
+    cache.trim_stream([big, big])
+    cache.trim_stream([big])
+    assert cache.get("long") is big
+    cache.put("short", small)
+    cache.trim_stream([small])
+    assert cache.get("long") is None
+    assert cache.get("short") is small
+    cache.trim_stream([])
+    assert not cache
+
+
 def test_resume_copies_list_and_respects_replacement_eviction_and_clear():
     cache = BlockCache(max_entries=2)
     a = BlockRender(KIND_TEXT, "a", "正文")

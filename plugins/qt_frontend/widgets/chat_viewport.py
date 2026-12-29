@@ -2,8 +2,8 @@
 
 from weakref import ref
 
-from PyQt5.QtCore import QEvent, Qt
-from PyQt5.QtGui import QBrush, QColor, QLinearGradient, QPainter
+from PyQt5.QtCore import QEvent, QPoint, QRect, Qt
+from PyQt5.QtGui import QBrush, QColor, QLinearGradient, QPainter, QPaintEvent, QPixmap, QRegion
 from PyQt5.QtWidgets import QApplication, QGraphicsOpacityEffect, QWidget, QWidgetItem
 
 
@@ -24,6 +24,92 @@ def restored_offset(host, offset, height):
         return offset
     _, bottom = reading_bounds(host)
     return min(top, bottom - height)
+
+
+class _ViewportFade(QGraphicsOpacityEffect):
+    """透明视口局部刷新时，避免 Qt 为小块渐隐重绘整列可见消息。"""
+
+    def __init__(self, area):
+        super().__init__(area.viewport())
+        self._dirty = None
+        self._mask_key = None
+        self._opaque_rows = (0, 0)
+        area.installEventFilter(self)
+
+    def set_gradient(self, gradient, top_end, bottom_start):
+        self._opaque_rows = (top_end, bottom_start)
+        self.setOpacityMask(QBrush(gradient))
+
+    def eventFilter(self, a0, a1):
+        # 效果画笔不公开系统裁剪区。透明视口的父滚动区先收到本轮绘制范围。
+        if isinstance(a1, QPaintEvent):
+            viewport = self.parent()
+            self._dirty = (
+                a1.rect().translated(-viewport.pos()) if self.isEnabled() and isinstance(viewport, QWidget) else None
+            )
+        return False
+
+    def draw(self, painter):
+        # 范围仅供紧随其后的这次绘制使用。直接抓取视口时沿用 Qt 合成。
+        dirty, self._dirty = self._dirty, None
+        viewport = self.parent()
+        if painter is None or dirty is None or not isinstance(viewport, QWidget):
+            super().draw(painter)
+            return
+        bounds = viewport.rect()
+        ratio = viewport.devicePixelRatioF()
+        step = ratio.as_integer_ratio()[1]
+        rect = dirty.intersected(bounds)
+        # 非常规缩放若要向左上扩展过多才能对齐，就保留原生绘制。
+        if rect.isEmpty() or step > 16:
+            super().draw(painter)
+            return
+
+        # 分数缩放时原点对齐物理像素，保持文字与整屏绘制的栅格一致。
+        if step > 1:
+            # 视口相对整窗也可能偏半个像素，给系统裁剪边界留一圈余量。
+            rect.adjust(-1, -1, 1, 1)
+            rect.adjust(-(rect.x() % step), -(rect.y() % step), 0, 0)
+            rect = rect.intersected(bounds)
+        surface = QPixmap(rect.size() * ratio)
+        if surface.isNull():
+            super().draw(painter)
+            return
+        surface.setDevicePixelRatio(ratio)
+        surface.fill(Qt.GlobalColor.transparent)
+        layer = QPainter(surface)
+        viewport.render(layer, QPoint(), QRegion(rect), QWidget.RenderFlag.DrawChildren)
+        # 整屏滚动只混合上下两条渐变。中间完全不透明，文字和图片不用再过一次遮罩。
+        top, bottom = self._opaque_rows
+        if rect.top() < top or rect.bottom() >= bottom:
+            layer.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+            if bottom > top and rect.top() < bottom and rect.bottom() >= top:
+                middle = QRegion(0, top - rect.y(), rect.width(), bottom - top)
+                layer.setClipRegion(QRegion(0, 0, rect.width(), rect.height()) - middle)
+            if rect.top() == 0:
+                layer.fillRect(bounds, self.opacityMask())
+            else:
+                layer.scale(1 / ratio, 1 / ratio)
+                source = QRect(0, round(rect.y() * ratio), 1, surface.height())
+                layer.drawPixmap(surface.rect(), self._mask_column(bounds, ratio), source)
+        layer.end()
+        painter.drawPixmap(rect.topLeft(), surface)
+
+    def _mask_column(self, bounds, ratio):
+        # 纵向渐变从视口顶端栅格化一列，避免从局部起点插值产生舍入色差。
+        gradient = self.opacityMask()
+        key = (bounds.height(), ratio, gradient)
+        if self._mask_key == key:
+            return self._column
+        mask = QPixmap(1, (bounds.size() * ratio).height())
+        mask.fill(Qt.GlobalColor.transparent)
+        brush = QPainter(mask)
+        brush.scale(ratio, ratio)
+        brush.fillRect(bounds, gradient)
+        brush.end()
+        self._mask_key = key
+        self._column = mask
+        return mask
 
 
 class _SurfaceFade(QWidget):
@@ -66,7 +152,7 @@ class ChatViewport(QWidgetItem):
         self.top = self.bottom = self.search_gap = 0
         # 遮罩只挂在视口上，不能挂在可能长达数十万像素的历史消息列上。
         viewport = area.viewport()
-        self._fade = QGraphicsOpacityEffect(viewport)
+        self._fade = _ViewportFade(area)
         self._fade.setOpacity(1.0)
         self._fade.setEnabled(False)
         viewport.setGraphicsEffect(self._fade)
@@ -159,7 +245,7 @@ class ChatViewport(QWidgetItem):
             stop(bottom_start + (height - bottom_start) * 0.75, 26)
             stop(height, 15)
         if color is None:
-            self._fade.setOpacityMask(QBrush(gradient))
+            self._fade.set_gradient(gradient, top_end, bottom_start)
         else:
             self._solid_fade.set_gradient(gradient, top_end, bottom_start)
 

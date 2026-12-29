@@ -104,6 +104,27 @@ class TestBus:
             invoke(lambda: 1)
         assert is_armed() is False
 
+    def test_worker_first_invoke_keeps_main_thread_affinity(self, qtbot, armed, monkeypatch):
+        """即使驱动没有在主线程预热，第一位调用者及后续线程也只能由主线程执行。"""
+        from tools.ui_driver import bus
+
+        monkeypatch.setattr(bus, "_caller", None)
+        receiver = threading.get_ident()
+        replies: list[object] = []
+
+        def send():
+            try:
+                replies.append(bus.invoke(threading.get_ident, timeout_ms=3000))
+            except Exception as exc:
+                replies.append(exc)
+
+        for _ in range(2):
+            thread = threading.Thread(target=send)
+            thread.start()
+            qtbot.waitUntil(lambda: not thread.is_alive(), timeout=5000)
+            thread.join()
+            assert replies[-1] == receiver
+
     def test_invoke_main_thread_execution(self, qtbot, armed):
         from tools.ui_driver import find
         from tools.ui_driver.bus import invoke
@@ -116,6 +137,7 @@ class TestBus:
             try:
                 # 工作线程里摸控件：经 invoke 投递主线程改文本并回读（必修 1/2 覆盖）
                 def _do():
+                    assert threading.current_thread() is threading.main_thread()
                     edit.setText("via-bus")
                     return edit.text()
 

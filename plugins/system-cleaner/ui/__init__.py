@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """system-cleaner UI 组件入口"""
 
-
 from loguru import logger
 
 

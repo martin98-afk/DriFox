@@ -2,12 +2,22 @@
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
+from weakref import ref
 
 from loguru import logger
 
 from .agent import PermissionResolver
 from .config import ConversationConfig, PermissionStrategy
 from .core import ConversationCore
+
+
+def _worker_reference(worker):
+    # 当前任务、停止快照或延迟队列负责保活。排队中的通知不应再反向持有工作线程。
+    try:
+        return ref(worker)
+    except TypeError:
+        # 自定义工厂可能返回没有 __weakref__ 的槽类，保留原来的强引用语义。
+        return lambda: worker
 
 
 def _default_worker():
@@ -149,18 +159,18 @@ class ConversationExecutor:
             worker.runtime_isolated = bool(getattr(self._config, "isolated_runtime", False))
             worker.runtime_temporary = worker.runtime_isolated or bool(getattr(session, "is_temp", False))
         self._current_worker = worker
+        owner = _worker_reference(worker)
         if session_ticket:
-            self._current_worker._session_ticket = session_ticket
+            worker._session_ticket = session_ticket
 
         # 始终绑定启动时捕获的会话。后台标签页结束时不能改写当前选中的会话。
         install = getattr(session, "install_context_checkpoint", None)
         if callable(install):
-            owner = self._current_worker
             checkpoint_callback = callbacks.get("context_checkpoint")
 
             def install_if_current(checkpoint):
                 # 取消订阅时，已排入主线程队列的回调可能仍会执行。
-                if self._current_worker is owner:
+                if (active := owner()) is not None and self._current_worker is active:
                     install(checkpoint)
                     if checkpoint_callback is not None:
                         checkpoint_callback(checkpoint)
@@ -170,14 +180,15 @@ class ConversationExecutor:
 
         # Worker 完成后重置流式状态（start 前连接，避免竞态）
         # 传入 worker 引用用于身份检查，防止旧 worker 的 finished 信号擦除新 worker
-        current_worker = self._current_worker
-        current_worker.finished.connect(
-            lambda w=current_worker: self._on_worker_finished(w)
-        )
+        def on_finished():
+            if (finished := owner()) is not None:
+                self._on_worker_finished(finished)
+
+        worker.finished.connect(on_finished)
 
         # 启动
         self._is_streaming = True
-        self._current_worker.start()
+        worker.start()
 
         # 通知 stream 开始
         cb = callbacks.get("stream_started")
@@ -237,10 +248,14 @@ class ConversationExecutor:
                 if w is worker:
                     return
             self._pending_cleanup_workers.append((worker, time.monotonic()))
+        owner = _worker_reference(worker)
+
+        def on_finished():
+            if (finished := owner()) is not None:
+                self._on_deferred_worker_finished(finished)
+
         try:
-            worker.finished.connect(
-                lambda w=worker: self._on_deferred_worker_finished(w)
-            )
+            worker.finished.connect(on_finished)
         except (TypeError, RuntimeError):
             pass
         # 竞态兜底：连接 finished 时线程恰好已退出（信号已发出不会再触发），

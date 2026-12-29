@@ -3018,6 +3018,7 @@ class FilePreviewPage(QWidget):
         super().__init__(parent)
         self._path = ""
         self._kind = ""
+        self._readonly_action = None
         self._md_mode = "render"  # markdown 三态：render / source_hl / source_plain
         self._md_text = ""
         self._md_skipped = ""
@@ -3077,7 +3078,9 @@ class FilePreviewPage(QWidget):
 
     def focus_content(self) -> None:
         """把键盘焦点交给当前内容视图，让 ⌘F/⌘E/⌘S 立即可用（快捷预览不调用，保住树上的方向键导航）"""
-        if self._kind in _RICH_KINDS and self._content.currentIndex() == _PAGE_MD:
+        if self._kind == "readonly":
+            self._md_view.setFocus()
+        elif self._kind in _RICH_KINDS and self._content.currentIndex() == _PAGE_MD:
             if self._md_web_ok and self._md_web is not None:
                 self._md_web.setFocus()
             else:
@@ -3140,15 +3143,15 @@ class FilePreviewPage(QWidget):
         btn.setIcon(icons.DIFF.icon(color=self._accent_color if on else self._secondary_color))
         btn.setToolTip("差异视图：开（点击回源码）" if on else "差异视图：关（点击看差异）")
 
-    def load(self, path: str) -> bool:
-        """载入文件并进入对应视图；返回是否载入成功（失败时显示错误提示页）"""
+    def _begin_load(self, path: str, kind: str) -> None:
         self.release_image()
+        self.release_readonly()
         self._reset_edit_state()
         self.close_find(focus=False)
         self._media_view.stop()
         self._text_meta = {}
         self._path = path
-        self._kind = detect_kind(path)
+        self._kind = kind
         self._md_mode = "render"
         self._md_text = ""
         self._md_skipped = ""
@@ -3160,13 +3163,52 @@ class FilePreviewPage(QWidget):
         # 新文件：旧差异一律作废（差异属于上一个文件），由调用方随后投递
         self._code_view.reset_source()
         self._sync_diff_button()
-        text_like = self._kind in _TEXT_KINDS
+        self._set_hint("")
+        self._set_zoom_visible(self._kind in _IMAGE_KINDS)
+        self._set_text_controls_visible(self._kind in _TEXT_KINDS)
+        self._reload_btn.setVisible(bool(path))
+        self._open_with_btn.setVisible(bool(path))
+
+    def load_readonly(self, title, document, status, action_text, on_action) -> None:
+        """使用现有只读文本视图，不参与文件探测、外部打开、源码渲染或保存。"""
+        self._begin_load("", "readonly")
+        self._name_label.setText(title)
+        self._name_label.setToolTip(f"<qt>{_html_escape(title)}</qt>")
+        self._readonly_status.setText(status)
+        self._readonly_status.show()
+        self._readonly_action = on_action
+        self._source_btn.setText(action_text)
+        self._source_btn.setVisible(on_action is not None)
+        document.setParent(self._md_view)
+        document.setDefaultFont(self._md_view.font())
+        document.setDocumentMargin(18)
+        document.setUndoRedoEnabled(False)
+        self._replace_md_document(document)
+        document.contentsChanged.connect(self._refresh_find)
+        self._md_stack.setCurrentWidget(self._md_view)
+        self._content.setCurrentIndex(_PAGE_MD)
+
+    def release_readonly(self) -> None:
+        if self._kind != "readonly":
+            return
+        self.close_find(focus=False)
+        self._readonly_action = None
+        self._source_btn.hide()
+        self._readonly_status.hide()
+        self._name_label.setText("")
+        self._replace_md_document(QTextDocument(self._md_view))
+        self._kind = ""
+
+    def _open_source(self) -> None:
+        if self._readonly_action is not None:
+            self._readonly_action()
+
+    def load(self, path: str) -> bool:
+        """载入文件并进入对应视图；返回是否载入成功（失败时显示错误提示页）"""
+        self._begin_load(path, detect_kind(path))
         name = os.path.basename(path) or path
         self._name_label.setText(name)
         self._name_label.setToolTip(path)
-        self._set_hint("")
-        self._set_zoom_visible(self._kind in _IMAGE_KINDS)
-        self._set_text_controls_visible(text_like)
         # 诊断：右上角按钮消失问题取证（定位后移除）
         logger.info(
             f"[FilePreview] load {name!r} kind={self._kind} header_w={self._header.width()} "
@@ -3317,6 +3359,8 @@ class FilePreviewPage(QWidget):
 
     def reload_current(self) -> bool:
         """文件被外部修改后重读（卡片刷新按钮在预览态走这里）"""
+        if self._kind == "readonly":
+            return True  # 内存文档没有磁盘版本，刷新不能改变内容或退出预览
         if not self._path or not os.path.isfile(self._path):
             return False
         if not self.confirm_switch():
@@ -3548,15 +3592,18 @@ class FilePreviewPage(QWidget):
         else:
             self.close_find()
 
+    def _find_view(self):
+        return self._md_view if self._kind == "readonly" else self._code_view
+
     def open_find(self) -> None:
-        if self._kind not in _TEXT_KINDS:
+        if self._kind != "readonly" and self._kind not in _TEXT_KINDS:
             return
         if self._content.currentIndex() == 2:
             return  # 错误提示页
         if self._kind in _RICH_KINDS and self._md_mode == "render":
             self._md_mode = "source_hl"
             self._apply_md_mode()
-        if self._content.currentIndex() != _PAGE_TEXT:
+        if self._kind != "readonly" and self._content.currentIndex() != _PAGE_TEXT:
             self._content.setCurrentIndex(_PAGE_TEXT)
         self._find_bar.open_bar()
         self._refresh_find()
@@ -3566,9 +3613,9 @@ class FilePreviewPage(QWidget):
         self._find_bar.hide()
         self._find_ranges = []
         self._find_index = -1
-        self._code_view.setExtraSelections([])
+        self._find_view().setExtraSelections([])
         if focus:
-            self._code_view.setFocus()
+            self._find_view().setFocus()
 
     def keyPressEvent(self, event):  # noqa: N802 (Qt 命名)
         """查找栏打开时，焦点在内容区按 Esc 也能关闭（否则事件继续冒泡）"""
@@ -3595,7 +3642,7 @@ class FilePreviewPage(QWidget):
 
     def _find_cursor(self, index: int) -> QTextCursor:
         start, end = self._find_ranges[index]
-        cursor = QTextCursor(self._code_view.document())
+        cursor = QTextCursor(self._find_view().document())
         cursor.setPosition(start)
         cursor.setPosition(end, QTextCursor.KeepAnchor)
         return cursor
@@ -3642,12 +3689,12 @@ class FilePreviewPage(QWidget):
 
     def _show_find_highlights(self, *, force: bool = False) -> None:
         hits = self._find_ranges
-        view = self._code_view
+        view = self._find_view()
         # 编辑后到防抖重算前，旧坐标可能已经在文档之外。
         if self._find_timer.isActive() or (hits and hits[-1][1] >= view.document().characterCount()):
             return
         indices = range(len(hits))
-        if len(hits) > 128:
+        if view is self._code_view and len(hits) > 128:
             lo, hi = self._find_visible_span()
             if not view.wrap_enabled() and hi - lo > 128:
                 self._find_window = (0, 0)
@@ -3671,7 +3718,7 @@ class FilePreviewPage(QWidget):
             return
         self._find_timer.stop()
         query = self._find_bar.query()
-        doc = self._code_view.document()
+        doc = self._find_view().document()
         self._find_truncated = False
         ranges = []
         if query and doc is not None:
@@ -3702,10 +3749,10 @@ class FilePreviewPage(QWidget):
         total = len(self._find_ranges)
         self._find_bar.set_count(self._find_index, total, self._find_truncated)
         if not total:
-            self._code_view.setExtraSelections([])
+            self._find_view().setExtraSelections([])
             return
-        self._code_view.setTextCursor(self._find_cursor(self._find_index))
-        self._code_view.ensureCursorVisible()
+        self._find_view().setTextCursor(self._find_cursor(self._find_index))
+        self._find_view().ensureCursorVisible()
         self._show_find_highlights(force=True)
 
     # ── 打开方式（默认程序图标 + 下拉） ──
@@ -3805,6 +3852,16 @@ class FilePreviewPage(QWidget):
             f"color: {text_color.name()}; background: transparent;"
             f"  font-family: '{family}'; font-size: {self._font_size}px;"
         )
+        self._readonly_status.setStyleSheet(
+            f"color: {secondary.name()}; background: transparent; padding-right: 6px;"
+            f"font-family: '{family}'; font-size: {max(11, self._font_size - 2)}px;"
+        )
+        self._source_btn.setStyleSheet(
+            f"QToolButton {{ color: {accent.name()}; background: transparent; border: none;"
+            f" padding: 4px 6px; border-radius: 4px; font-family: '{family}';"
+            f" font-size: {max(12, self._font_size - 1)}px; }}"
+            f"QToolButton:hover, QToolButton:focus {{ background: {gutter_bg.name(QColor.HexArgb)}; }}"
+        )
         self._zoom_label.setStyleSheet(
             f"color: {secondary.name()}; background: transparent;"
             f"  font-family: '{family}'; font-size: {max(11, self._font_size - 3)}px;"
@@ -3845,7 +3902,7 @@ class FilePreviewPage(QWidget):
         self._md_view.setPalette(md_palette)
         md_font = QFont(family, self._font_size)
         self._md_view.setFont(md_font)
-        self._md_view.document().setDefaultFont(md_font)
+        self._md_view.document().setDefaultFont(self._md_view.font() if self._kind == "readonly" else md_font)
         # 只有主题/字体真的变了才重渲染：打开新预览时 set_colors 也会走这里，
         # 不加这道判据会把上一个文件白渲染一遍（实测 240ms）
         if self._kind in _RICH_KINDS and self._md_text and self._md_render_key != self._theme_key():
@@ -3859,6 +3916,7 @@ class FilePreviewPage(QWidget):
         """顶栏按钮图标按主题着色；开关类按钮用强调色表示「已开启」"""
         accent = self._accent_color
         inactive = self._secondary_color
+        self._back_btn.setIcon(icons.LEFT_ARROW.icon(color=inactive))
         try:
             wrapping = self._code_view.wrap_enabled()
             self._wrap_btn.setIcon(icons.WRAP_TEXT.icon(color=accent if wrapping else inactive))
@@ -3920,6 +3978,15 @@ class FilePreviewPage(QWidget):
 
         self._name_label = _ElidedLabel("", self._header)
         self._name_label.setMinimumWidth(36)
+        self._name_label.setTextFormat(Qt.PlainText)
+        self._readonly_status = QLabel(self._header)
+        self._readonly_status.setTextFormat(Qt.PlainText)
+        self._readonly_status.hide()
+        self._source_btn = QToolButton(self._header)
+        self._source_btn.setCursor(Qt.PointingHandCursor)
+        self._source_btn.setFocusPolicy(Qt.StrongFocus)
+        self._source_btn.clicked.connect(self._open_source)
+        self._source_btn.hide()
 
         self._zoom_out_btn = TransparentToolButton(icons.ZOOM_OUT, self._header)
         self._zoom_out_btn.setFixedSize(26, 26)
@@ -3988,6 +4055,8 @@ class FilePreviewPage(QWidget):
 
         head.addWidget(self._back_btn)
         head.addWidget(self._name_label, 1)
+        head.addWidget(self._readonly_status)
+        head.addWidget(self._source_btn)
         head.addWidget(self._zoom_label)
         head.addWidget(self._wrap_btn)
         head.addWidget(self._highlight_btn)

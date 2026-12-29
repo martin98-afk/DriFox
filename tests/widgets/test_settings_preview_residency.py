@@ -2,6 +2,7 @@
 
 import json
 import sys
+from types import SimpleNamespace
 
 from PyQt5.QtQml import QJSEngine
 
@@ -51,3 +52,14 @@ def test_removed_providers_and_servers_cannot_fill_icon_cache():
     assert len(cache) == 128 and ("499", True) in cache and ("0", False) not in cache
     settings._remember_icon(cache, ("large", False), "x" * 70000)
     assert ("large", False) not in cache
+
+
+def test_legacy_page_receives_every_swatch(monkeypatch):
+    received = []
+    pending = {("shared", 1): ["left", "right"]}
+    monkeypatch.setattr(settings, "_THEME_PREVIEW_CACHE", {})
+    page = SimpleNamespace(set_swatch_image=lambda *args: received.append(args))
+    queue = settings._ThemePreviews.__new__(settings._ThemePreviews)
+    queue.__dict__.update(_page=page, _pending=pending, _start_next=lambda: None)
+    queue._receive(("shared", 1), "image")
+    assert received == [("theme_style", "left", "image"), ("theme_style", "right", "image")]

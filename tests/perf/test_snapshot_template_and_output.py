@@ -112,10 +112,12 @@ def test_large_outputs(tmp_path):
     norm._norm_memo.clear()
     text = "Command failed\nTraceback\n" + "中文行 12345678\n" * 110000
     assert "Traceback" in _timed("含报错日志", lambda: _command_failure_preview(text, "out"))
+    text = "first\n" + "normal item 1234567\n" * 110000
+    assert "first\n" in _timed("无报错日志", lambda: _command_failure_preview(text, "out"), 5)
     store = ToolResultPersister("new", app_data_root=tmp_path)
     output = "🦊xyz你好" * 440000
     path, _, peak = _memory(lambda: store._persist({"tool_call_id": "job"}, output))
-    expected = store._try_format_content(output).encode()
+    expected, _, full_peak = _memory(lambda: store._try_format_content(output).encode())
     assert Path(path).read_bytes() == expected
-    print(f"大段工具输出 {len(expected)} B，写入峰值 {peak} B")
+    print(f"大段工具输出 {len(expected)} B，整段格式化峰值 {full_peak} B，分块写入峰值 {peak} B")
     assert peak < len(expected) // 2

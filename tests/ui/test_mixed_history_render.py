@@ -1,6 +1,7 @@
 """真实网页检查混排消息的渲染顺序和线程边界。"""
 
-from threading import current_thread, main_thread
+from base64 import b64decode
+from threading import Event, current_thread, main_thread
 
 import pytest
 
@@ -52,4 +53,59 @@ def test_history_renders_text_together_around_reasoning(ui_app, qtbot, monkeypat
         assert threads == [("text", False), ("text", False)]
         assert not viewer.__dict__.get("_history_text_failed")
     finally:
+        _reset_to_empty_session(chat)
+
+
+@pytest.mark.ui
+@pytest.mark.parametrize("history", [True, False], ids=["history", "finish"])
+def test_short_code_leaves_event_loop_free(ui_app, qtbot, monkeypatch, history):
+    """后台高亮故意等待一次 Qt 事件，回执之后核对代码、复制数据和最后一段。"""
+    from PyQt5.QtCore import QTimer
+
+    chat = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
+    _reset_to_empty_session(chat)
+    started, release = Event(), Event()
+    render = card_viewers.render_block
+    code = "for i in range(3):\n    print(i < 2, '结果')"
+    text = f"```python\n{code}\n```\n\n**代码已完成**"
+
+    def wait_for_event(block, *args, **kwargs):
+        if "代码已完成" in block.get("text", "") and current_thread() is not main_thread():
+            started.set()
+            assert release.wait(5)
+        return render(block, *args, **kwargs)
+
+    monkeypatch.setattr(card_viewers, "render_block", wait_for_event)
+    try:
+        if history:
+            messages = _make_messages(1, False)
+            messages[1]["content"] = text
+            chat._switch_to_session_by_id(_seed_history(chat, messages, "short-code"))
+        else:
+            card = chat._append_assistant_message()
+            card.start_streaming_anim()
+            card.append_text("即将给出代码。\n\n")
+            qtbot.waitUntil(lambda: bool(card.viewer and card.viewer._is_js_ready and card.viewer._v2_last))
+            card.append_text(text)
+            card.finish_streaming()
+        qtbot.waitUntil(started.is_set, timeout=15000)
+        if history:
+            card = chat._batch_cards[-1][-1]
+        viewer = card.viewer
+        assert viewer.__dict__.get("_history_text_job")
+        QTimer.singleShot(0, release.set)
+        qtbot.waitUntil(lambda: release.is_set() and not viewer.__dict__.get("_history_text_job"))
+        assert not viewer.__dict__.get("_history_text_failed")
+        js = viewer._run_js_sync
+        qtbot.waitUntil(
+            lambda: bool(
+                js("""document.querySelector('.dfx-code-bar') &&
+                   document.querySelector('strong')?.textContent === '代码已完成'""")
+            ),
+            timeout=10000,
+        )
+        assert b64decode(js("document.querySelector('.dfx-code-bar').dataset.copy")).decode().rstrip("\n") == code
+    finally:
+        release.set()
         _reset_to_empty_session(chat)

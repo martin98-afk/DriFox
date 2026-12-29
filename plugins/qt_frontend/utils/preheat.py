@@ -23,7 +23,7 @@
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from pathlib import Path
 
 from loguru import logger
@@ -108,6 +108,39 @@ def warm_chat_bytecode() -> threading.Thread | None:
     return thread
 
 
+def prepare_appearance_async(parent, ready: Callable[[], None]) -> None:
+    """在主线程获取主题来源，后台读取文件和系统版本，首次应用配色仍在主线程。"""
+    from .theme_manager import theme_manager
+
+    try:
+        roots = None if theme_manager._themes_loaded else theme_manager._theme_source_dirs()
+    except Exception:
+        logger.debug("[Preheat] 主题来源尚未就绪，沿用首次访问加载", exc_info=True)
+        roots = None
+    catalog = None
+
+    def read():
+        nonlocal catalog
+        if sys.platform == "win32":
+            # qframelesswindow 首窗会调用 platform()。先在后台填充标准库缓存，避免 UI 线程等 WMI。
+            import platform
+
+            try:
+                platform.platform()
+            except Exception:
+                logger.debug("[Preheat] 系统版本预读不可用", exc_info=True)
+        if roots is not None:
+            catalog = theme_manager._read_catalog(roots, force=True)
+
+    def publish():
+        # 若预读期间已有同步访问或显式刷新，不能用早先的快照覆盖。
+        if catalog is not None and not theme_manager._themes_loaded:
+            theme_manager._apply_catalog(catalog)
+        ready()
+
+    run_startup_io(parent, read, publish, ready, name="startup-appearance")
+
+
 def warm_render_imports() -> None:
     """只导入解析器和语法高亮模块。不构建窗口、不实例化线程私有的 Markdown 解析器。"""
     try:
@@ -116,6 +149,29 @@ def warm_render_imports() -> None:
     except Exception:
         # 正常渲染路径会重新导入，保留原始异常定位。
         logger.debug("[Preheat] 解析模块预热失败", exc_info=True)
+
+
+def run_startup_steps(parent, steps: Generator[int | None, None, None], on_ready: Callable[[], None]) -> None:
+    """在主线程分批导入和初始化。窗口中途关闭时也要释放正在等待的发现任务。"""
+    from PyQt5 import sip
+    from PyQt5.QtCore import QTimer
+
+    def advance():
+        if sip.isdeleted(parent) or not parent._opening_database:
+            steps.close()
+            return
+        deadline = time.monotonic() + 0.006
+        for delay in steps:
+            if delay or time.monotonic() >= deadline:
+                QTimer.singleShot(delay or 1, advance)
+                return
+        QTimer.singleShot(1, finish)
+
+    def finish():
+        if not sip.isdeleted(parent) and parent._opening_database:
+            on_ready()
+
+    QTimer.singleShot(1, advance)
 
 
 def _preheat_session_store():

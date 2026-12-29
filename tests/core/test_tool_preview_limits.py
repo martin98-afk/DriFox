@@ -32,3 +32,24 @@ def test_modes_survive_unknown_names_and_reload(monkeypatch):
     assert messages._lookup_render_mode("0") == "expand"
     assert messages._lookup_render_mode("x" * 10000) == "expand"
     assert set(messages._render_mode_memo[1]) == {"0"}
+
+
+def test_render_mode_follows_live_registry_without_retaining_it(monkeypatch):
+    import gc
+    import weakref
+
+    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+
+    registry = ToolRegistry()
+    ref = weakref.ref(registry)
+    monkeypatch.setattr(messages, "_render_mode_memo", (None, {}))
+    monkeypatch.setattr(dependencies, "tools_registry", ref)
+    block = {"type": "tool_result", "name": "sample", "result": "正文", "tool_call_id": "id"}
+    assert "正文" in messages.content_to_markdown([block])
+    assert registry.register("sample", schema={}, render_mode="inline", source="plugin:test", danger="safe")
+    assert "正文" not in messages.content_to_markdown([block])
+    assert registry.unregister("sample")
+    assert "正文" in messages.content_to_markdown([block])
+    del registry
+    gc.collect()
+    assert ref() is None

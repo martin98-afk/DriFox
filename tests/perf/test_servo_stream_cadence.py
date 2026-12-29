@@ -188,15 +188,17 @@ def test_single_batch_and_finish_in_same_turn(qtbot, stream_card):
     assert not js("window._v2tw.buf.length")
 
 
-def test_late_frames_preserve_long_final_reply_steps(stream_card):
-    """以 16 Hz 推进实际排版页。慢帧不能把完成信号后的大段剩余正文挤成两次跳变。"""
+@pytest.mark.parametrize("frame_ms", [62.5, 125])
+def test_late_frames_preserve_long_final_reply_steps(stream_card, frame_ms):
+    """以 16 Hz 和 8 Hz 推进实际排版页。慢帧不能把完成信号后的大段剩余正文挤成两次跳变。"""
     _, js = stream_card
     if js(
         "document.documentElement.hasAttribute('data-reduce-motion') || "
         "matchMedia('(prefers-reduced-motion: reduce)').matches"
     ):
         pytest.skip("当前设置关闭动效")
-    frames = js("""(() => {
+    frames = js(
+        """((frameMs) => {
         const node = document.createElement('p');
         document.getElementById('content-placeholder').appendChild(node);
         node.setAttribute('data-block-wrapper', '');
@@ -207,12 +209,15 @@ def test_late_frames_preserve_long_final_reply_steps(stream_card):
         const st = window._v2tw, start = st.last, samples = [];
         for (let i = 1; i <= 8 && st.buf.length; i++) {
             cancelAnimationFrame(st.raf);
-            window._v2LiveStep(start + i * 62.5);
+            window._v2LiveStep(start + i * frameMs);
             samples.push(node.textContent);
         }
         node.remove();
         return samples;
-    })()""")
+    })("""
+        + str(frame_ms)
+        + ")"
+    )
     expected = "已经可见" + "今天🌱" * 60
     assert len(set(frames)) >= 4
     assert all(expected.startswith(text) for text in frames)

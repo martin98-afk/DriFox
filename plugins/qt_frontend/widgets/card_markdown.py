@@ -24,8 +24,8 @@ _SIMPLE_INLINE = re.compile(
 
 # 仅匹配尚未写完的普通标签或地址。可能含行内语法、转义或括号嵌套时仍走完整解析。
 _PARTIAL_LINK = re.compile(r"\[[^\\\x02\x03\[\]\x60*_<&\n]*(?:\](?:\([^\\\x02\x03\[\]\x60*<;\n()]*)?)?")
-# 普通查询串的 & 不构成实体（上面已排除分号），单词内部的下划线也不能开启强调。
-_POSSIBLE_EMPHASIS = re.compile(r"(?<!\w)_")
+# 普通查询串的 & 不构成实体（上面已排除分号），仅放行单词内部的单个下划线。
+_POSSIBLE_EMPHASIS = re.compile(r"(?<!\w)_|_(?!\w)|__")
 
 
 def _simple_paragraph(text: str, rules, has_references: bool) -> Element | None:
@@ -218,7 +218,12 @@ class _CardMarkdown(Markdown):
 
 
 def new_card_markdown() -> Markdown:
-    parser = _CardMarkdown(extensions=["fenced_code", "nl2br", "tables"], output_format="html")
+    # 卡片语法固定。直接实例化内置扩展，避免首次回复在界面线程枚举所有已安装包。
+    from markdown.extensions.fenced_code import FencedCodeExtension
+    from markdown.extensions.nl2br import Nl2BrExtension
+    from markdown.extensions.tables import TableExtension
+
+    parser = _CardMarkdown(extensions=[FencedCodeExtension(), Nl2BrExtension(), TableExtension()], output_format="html")
     parser.treeprocessors.register(_PlainTextNodes(parser), "drifox_plain_text", 21)
     parser.treeprocessors.register(_CardInline(parser), "inline", 20)
     parser.treeprocessors.register(_LocalMedia(parser), "drifox_local_media", -1)

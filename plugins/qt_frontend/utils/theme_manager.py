@@ -18,7 +18,7 @@ import time
 import weakref
 from functools import lru_cache
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, NamedTuple, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +54,13 @@ _ANIM_FPS_CAP = 15
 _YAML_CACHE_LIMIT = 256
 
 
+class _ThemeCatalog(NamedTuple):
+    fingerprint: str
+    signature: tuple
+    checked_at: float
+    themes: dict[str, dict] | None
+
+
 class ThemeManager:
     """主题管理器 - 单例，纯文件驱动"""
 
@@ -78,29 +85,36 @@ class ThemeManager:
         # ~26ms、单次 stat ~6ms，旧实现两轮 rglob 全树扫（17 个主题 yaml）要
         # 550~1050ms 主线程阻塞。改为「根目录 mtime 预检 + 单层 scandir」：
         # 根目录未变且全量扫描窗口未过期时直接复用上次指纹（仅 6 次 stat）。
-        self._fingerprint_value: Optional[str] = None
         self._fingerprint_root_sig: Optional[tuple] = None
         self._fingerprint_full_checked_at: float = 0.0
 
     # ── 扫描加载 ──────────────────────────────────────────
 
-    def _load_themes(self, files):
-        """按插件优先级加载，独立用户主题最后覆盖。复用本轮指纹扫描的文件信息。"""
-        from ..dependencies import base_paths
+    def _read_catalog(self, roots, *, force: bool) -> _ThemeCatalog:
+        """扫描和解析只产生临时表，不向界面暴露构建中的主题。"""
+        fp, files, signature, checked_at = self._scan_themes(roots, force=force)
+        themes = None
+        if force or fp != self._themes_fingerprint:
+            from ..dependencies import base_paths
 
-        user_dir = base_paths.get_app_data_dir() / "themes"
-        for base, path, theme_dir, stamp in files:
-            self._load_yaml(path, theme_dir, is_builtin=base != user_dir, stamp=stamp)
-        if not self._themes:
-            logger.warning("[ThemeManager] 未加载到任何主题")
+            user_dir = base_paths.get_app_data_dir() / "themes"
+            themes = {}
+            for base, path, theme_dir, stamp in files:
+                self._load_yaml(path, theme_dir, is_builtin=base != user_dir, stamp=stamp, target=themes)
+            if not themes:
+                logger.warning("[ThemeManager] 未加载到任何主题")
+        return _ThemeCatalog(fp, signature, checked_at, themes)
+
+    def _apply_catalog(self, catalog: _ThemeCatalog) -> None:
+        self._themes_fingerprint, self._fingerprint_root_sig, self._fingerprint_full_checked_at, themes = catalog
+        if themes is not None:
+            self._themes = themes
+            self._themes_loaded = True
 
     def _ensure_loaded(self):
-        """确保主题数据已加载（惰性加载守卫）"""
-        if self._themes_loaded:
-            return
-        self._themes_loaded = True
-        self._themes_fingerprint, files = self._scan_themes(force=True)
-        self._load_themes(files)
+        """未走桌面预读的入口仍可同步获取完整主题。"""
+        if not self._themes_loaded:
+            self._apply_catalog(self._read_catalog(self._theme_source_dirs(), force=True))
 
     @staticmethod
     @lru_cache(maxsize=8)
@@ -245,7 +259,7 @@ class ThemeManager:
         except Exception:
             pass  # 缓存写失败静默（不占启动路径、不崩溃）
 
-    def _load_yaml(self, yaml_path: Path, theme_dir: Optional[Path], is_builtin: bool, *, stamp=None):
+    def _load_yaml(self, yaml_path: Path, theme_dir: Optional[Path], is_builtin: bool, *, stamp=None, target=None):
         """加载单个主题 YAML（带 mtime 缓存，同文件未变化不重复解析）"""
         try:
             st = stamp if stamp is not None else yaml_path.stat()
@@ -259,8 +273,9 @@ class ThemeManager:
             theme_id = data["id"]
 
             # 用户主题优先级高：如果已是用户主题，跳过内置覆盖
-            if theme_id in self._themes:
-                existing = self._themes[theme_id]
+            themes = self._themes if target is None else target
+            if theme_id in themes:
+                existing = themes[theme_id]
                 # builtin=False 表示用户主题，允许覆盖
                 # builtin=True 但已有用户主题，跳过
                 if is_builtin and not existing.get("_is_builtin"):
@@ -270,7 +285,7 @@ class ThemeManager:
             data["_dir"] = str(theme_dir) if theme_dir else ""
             data["_is_builtin"] = is_builtin
             data["_source"] = str(yaml_path.parent)
-            self._themes[theme_id] = data
+            themes[theme_id] = data
             logger.debug(f"[ThemeManager] 加载主题: {theme_id} <- {yaml_path}")
 
         except Exception as e:
@@ -771,18 +786,17 @@ class ThemeManager:
         首次加载（_themes 为空）不短路，保证数据就绪。
         """
         # 指纹未变化且已有主题数据 → 直接复用，跳过重扫与 UI 刷新
-        fp, files = self._scan_themes(force=force or not self._themes)
-        if not force and self._themes and fp == self._themes_fingerprint:
+        catalog = self._read_catalog(self._theme_source_dirs(), force=force or not self._themes)
+        if catalog.themes is None:
+            self._apply_catalog(catalog)
             logger.debug("[ThemeManager] reload: 主题指纹未变化，跳过重扫与 UI 刷新")
             return
 
         # 重载前：保存当前主题的快照，用于后续比对
         old_id = self.get_current_theme_id()
-        old_data = self.get_theme(old_id)
+        old_data = self._themes.get(old_id) if self._themes_loaded else catalog.themes.get(old_id)
 
-        self._themes.clear()
-        self._load_themes(files)
-        self._themes_fingerprint = fp
+        self._apply_catalog(catalog)
         # 清除浅色检测缓存
         self._cached_light_check = (None, None)
 
@@ -815,9 +829,8 @@ class ThemeManager:
 
         return list(dict.fromkeys([*ui_sources.theme_paths(), base_paths.get_app_data_dir() / "themes"]))
 
-    def _scan_themes(self, *, force: bool) -> tuple[str, list]:
+    def _scan_themes(self, theme_dirs, *, force: bool) -> tuple[str, list, tuple, float]:
         """目录指纹和加载列表来自同一轮枚举，避免在 Qt 线程反复扫描插件目录。"""
-        theme_dirs = self._theme_source_dirs()
 
         # ── 快路径：根目录 mtime 预检 ──
         root_sig_parts = []
@@ -832,12 +845,11 @@ class ThemeManager:
         now = time.monotonic()
         if (
             not force
-            and self._fingerprint_value is not None
-            and self._fingerprint_value == self._themes_fingerprint
+            and self._themes_fingerprint is not None
             and root_sig == self._fingerprint_root_sig
             and now - self._fingerprint_full_checked_at < _FINGERPRINT_FULL_WINDOW_S
         ):
-            return self._fingerprint_value, []
+            return self._themes_fingerprint, [], root_sig, self._fingerprint_full_checked_at
 
         # 与原加载器按 Path 排序的优先级一致，包括 Windows 上的大小写规则。
         files = []
@@ -869,11 +881,7 @@ class ThemeManager:
                 except OSError:
                     continue  # 文件被并发删除等竞态 → 跳过，重扫兜底
 
-        value = h.hexdigest()
-        self._fingerprint_value = value
-        self._fingerprint_root_sig = root_sig
-        self._fingerprint_full_checked_at = now
-        return value, files
+        return h.hexdigest(), files, root_sig, now
 
 
 # 全局单例

@@ -100,8 +100,10 @@ def _iter_tool_modules(plugin_root: Path, only: str = ""):
         return
     aliases = {p.path: p.name for p in pm.list_plugins() if p.path.name != p.name} if pm.is_initialized() else {}
     candidates = ((d, aliases.get(d, d.name)) for d in _roots_service.ordered_plugin_dirs(plugin_root))
+    # 有序列表来自本轮 iterdir，直接复用目录项信息。定向重载仍独立检查磁盘。
+    selected_dir = _roots_service.is_selected_plugin_dir
     for plugin_dir, plugin_name in candidates:
-        if not plugin_dir.is_dir() or not _roots_service.is_selected_plugin_dir(plugin_dir):
+        if not plugin_dir.info.is_dir() or not selected_dir(plugin_dir):
             continue
         tools_dir = plugin_dir / "tools"
         if tools_dir.is_dir():

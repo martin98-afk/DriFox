@@ -16,8 +16,7 @@ def test_same_stack_without_resident_source(tmp_path):
     source = (
         "# coding: utf-8\n"
         "def outer():\n    return inner()\n"
-        "def inner():\n    yield '等待'\n"
-        + "# 大模块中的其它行\n" * 20000
+        "def inner():\n    yield '等待'\n" + "# 大模块中的其它行\n" * 20000
     )
     write_text_keep_eol(path, source)
     namespace = {}
@@ -34,6 +33,27 @@ def test_same_stack_without_resident_source(tmp_path):
         assert linecache.cache[str(path)] is entry
     finally:
         linecache.cache.pop(str(path), None)
+        gen.close()
+
+
+def test_virtual_source_from_plugin_loader(tmp_path):
+    filename = str(tmp_path / "plugin.py")
+    source = "def pause():\n    yield '插件源码'\n"
+
+    class Loader:
+        def get_source(self, name):
+            assert name == "virtual_plugin"
+            return source
+
+    namespace = {"__name__": "virtual_plugin", "__loader__": Loader()}
+    exec(compile(source, filename, "exec"), namespace)
+    gen = namespace["pause"]()
+    next(gen)
+    try:
+        actual = watchdog._stack_summary(gen.gi_frame, 1).format()
+        assert "插件源码" in actual[-1]
+    finally:
+        linecache.cache.pop(filename, None)
         gen.close()
 
 
