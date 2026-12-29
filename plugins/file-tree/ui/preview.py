@@ -2715,6 +2715,13 @@ class _MediaPlayerView(QWidget):
         self._slider.setValue(0)
         self._duration = 0
         self._time_label.setText("00:00 / 00:00")
+        try:
+            if os.path.getsize(path) == 0:
+                self._show_error("文件为空（0 字节），请等待写入完成后刷新预览，或重新生成文件")
+                return
+        except OSError as exc:
+            self._show_error(f"无法读取媒体文件：{exc}")
+            return
         player = self._ensure_player()
         if player is None or (video_mode and self._video is None):
             self._show_error("当前环境不支持媒体播放，请用默认程序打开")

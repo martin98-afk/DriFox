@@ -630,6 +630,21 @@ class TestMediaAndRichKinds:
         finally:
             page.deleteLater()
 
+    def test_empty_webm_skips_decoder(self, tmp_path):
+        video = tmp_path / "empty.webm"
+        video.touch()
+        page = self._page()
+        try:
+            assert page.load(str(video))
+            view = page._media_view
+            assert view._player is None
+            assert "0 字节" in view._error_label.text()
+            assert not view._error_label.isHidden()
+            assert view._controls.isHidden()
+        finally:
+            page.deleteLater()
+            QApplication.processEvents()
+
     def test_video_and_audio_use_qt_player(self, tmp_path):
         video = tmp_path / "clip.mp4"
         video.write_bytes(b"\x00" * 64)
@@ -692,7 +707,7 @@ class TestMediaAndRichKinds:
             a = tmp_path / "sample.wav"
             v = tmp_path / f"sample.{extension}"
             for path in (a, v):
-                path.touch()
+                path.write_bytes(b"mock media")
             for path in (a, v, a):
                 assert page.load(str(path))
                 QApplication.processEvents()
