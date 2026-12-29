@@ -4,6 +4,7 @@ from collections.abc import Callable
 from typing import cast
 
 from PyQt5.QtCore import QPoint, Qt, QTimer
+from PyQt5.QtGui import QTextCursor
 from PyQt5.QtWidgets import QTextEdit
 
 # 只在完整段落的边界分批。Qt 的字符位置使用 UTF-16 单位。
@@ -22,6 +23,7 @@ class DraftLayout(QTimer):
         self.tail_row = 0
         self._hidden_start = self._tail_start = 0
         self._loading = False
+        self._mention_rows = 0
         doc = edit.document()
         assert doc is not None
         doc.contentsChange.connect(self._changed)
@@ -45,6 +47,14 @@ class DraftLayout(QTimer):
         if self.tail_row and self._edit.isVisible():
             self.start()
 
+    def commit_mentions(self, cursor: QTextCursor, rows: int) -> None:
+        """回填时整批还原行内引用。Qt 在 endEditBlock 时才合并通知坐标变化。"""
+        self._mention_rows = rows
+        try:
+            cursor.endEditBlock()
+        finally:
+            self._mention_rows = 0
+
     def _changed(self, position: int, removed: int, added: int) -> None:
         if self._loading and added:
             # 在 Qt 的首次布局之前折起离屏段落。首批同时限制段数和字符量。
@@ -60,7 +70,10 @@ class DraftLayout(QTimer):
         elif self.tail_row and position < self._tail_start:
             doc = self._edit.document()
             assert doc is not None
-            if position + removed < self._hidden_start:
+            if not self._hidden_start and self._mention_rows == doc.blockCount():
+                # 同一轮回填只改变行内长度，即使首尾都有引用，隐藏段落的块号仍然有效。
+                self._tail_start = doc.findBlockByNumber(self.tail_row).position()
+            elif position + removed < self._hidden_start:
                 # 跳至开头后继续输入，两个边界按 Qt 的 UTF-16 长度一起移动。
                 self._hidden_start += added - removed
                 self._tail_start += added - removed
@@ -86,7 +99,7 @@ class DraftLayout(QTimer):
             bar.setValue(0)
 
     def _check_cursor(self) -> None:
-        if not self.tail_row or self._loading:
+        if not self.tail_row or self._loading or self._mention_rows:
             return
         edit = self._edit
         cursor = edit.textCursor()

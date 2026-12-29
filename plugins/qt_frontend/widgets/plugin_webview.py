@@ -239,6 +239,7 @@ class WebView(QWidget):
             user_zoom=True,
         )
         if not remote:
+            view._local_ui_wheel = True
             install_web_title_bar(view)
         view._select_style_source = self._select_style_source
         view.setPageZoom(self._zoom)

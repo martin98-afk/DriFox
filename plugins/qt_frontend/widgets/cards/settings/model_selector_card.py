@@ -2,6 +2,7 @@
 
 import json
 
+from PyQt5 import sip
 from PyQt5.QtCore import (
     QEasingCurve, QElapsedTimer, QEvent, QObject, QPoint, Qt, QTimer, QVariantAnimation, pyqtSignal, pyqtSlot,
 )
@@ -38,17 +39,26 @@ def _format_cost_number(value) -> str:
     return str(value)
 
 
-def _model_row(model, provider, selected, index, resolve=None):
+def _model_row(model, provider, selected, index, resolve=None, previous=None):
     caps = (resolve or model_metadata.resolve_capabilities_for_model)(model, provider)
     cost = caps.get("cost") or {}
-    prices = [_format_cost_number(cost.get(k)) or "—" for k in ("input", "output", "cache_read")]
     note = (caps.get("note") or "").strip()
+    # 私有网关的长目录常只有名称。仍逐项查询最新能力，但跳过空提示和价格格式化。
+    if not (cost or note or caps.get("supports_thinking") or caps.get("reasoning_effort_values")
+            or caps.get("supports_vision")):
+        if previous is not None and previous["tip"] == model and previous["name"] == model and previous["id"] == index:
+            return previous if previous["selected"] == selected else previous | {"selected": selected}
+        return {
+            "id": index, "name": model, "selected": selected, "prices": ["—"] * 3,
+            "flags": [False] * 3, "note": False, "tip": model,
+        }
+    prices = [_format_cost_number(cost.get(k)) or "—" for k in ("input", "output", "cache_read")]
     details = [model, build_capability_tooltip(caps)]
     if cost:
         details.append("输入 / 输出 / 缓存读：" + " / ".join(prices) + " 美元 / 百万 Token")
         if cost.get("cache_write") is not None:
             details.append(f"缓存写：{_format_cost_number(cost['cache_write'])} 美元 / 百万 Token")
-    return {
+    row = {
         "id": index,
         "name": model,
         "selected": selected,
@@ -57,6 +67,8 @@ def _model_row(model, provider, selected, index, resolve=None):
         "note": bool(note),
         "tip": "\n".join(filter(None, [*details, note])),
     }
+    return previous if previous == row else row
+
 
 # 与 ModelConfigCard 同源的分组顺序：二级页由同一份 schema 驱动，
 # 两边字段顺序不一致会让人以为配置丢了。
@@ -305,8 +317,7 @@ class ModelSelectorCardContent(QWidget):
             self._groups, self._choices = groups, choices
             self._push(reset=False)
 
-    @staticmethod
-    def _build_catalog(provider_models, current_provider, current_model, display_to_provider_name, resolve):
+    def _build_catalog(self, provider_models, current_provider, current_model, display_to_provider_name, resolve):
         names = display_to_provider_name or {}
         current_key = current_model.strip().casefold() if current_model else ""
         groups, choices, icons = [], [], []
@@ -316,13 +327,15 @@ class ModelSelectorCardContent(QWidget):
                 empty_provider = display
             provider = names.get(display, display)
             rows, seen = [], set()
+            old = self._groups[len(groups)]["models"] if len(groups) < len(self._groups) else ()
             for model in models:
                 key = model.strip().casefold()
                 if not key or key in seen:
                     continue
                 seen.add(key)
                 selected = display == current_provider and key == current_key
-                rows.append(_model_row(model, provider, selected, len(choices), resolve))
+                previous = old[len(rows)] if len(rows) < len(old) else None
+                rows.append(_model_row(model, provider, selected, len(choices), resolve, previous))
                 choices.append((display, model))
             if rows:
                 groups.append({"name": display, "icon": _provider_icon_uri(provider), "models": rows})
@@ -482,6 +495,8 @@ class ModelSelectorPopup(QWidget):
     MIN_HEIGHT = 160
     MAX_HEIGHT = 760
     _loading_hint: QLabel | None = None
+    _opens_below = False
+    _geo_top = 0
 
     def __init__(self, anchor=None, parent=None):
         super().__init__(parent, Qt.Tool | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
@@ -610,7 +625,8 @@ class ModelSelectorPopup(QWidget):
 
     def show_at(self, anchor=None):
         """锚定到按钮并展开。关闭动画中途再来一次会从当前进度续回全开。"""
-        if anchor is not None:
+        if anchor is not None and anchor is not self._anchor:
+            self._sync_anchor(0.0)
             self._anchor = anchor
         self._dismissing = False
         was_visible = self.isVisible()
@@ -695,15 +711,17 @@ class ModelSelectorPopup(QWidget):
         width = min(self.WIDTH, max(320, bounds.width() - 24))
         height = min(self._content_height or 380, max(self.MIN_HEIGHT, bounds.height() - 80)) + 2
         x = min(max(point.x(), bounds.left() + 8), bounds.right() - width + 1)
-        y = point.y() - height - 8
-        if y < bounds.top() + 8:
-            # 上方放不下（按钮贴顶）→ 改到按钮下方
-            base = point.y() + (self._anchor.height() if self._anchor is not None else 0)
-            y = base + 8
+        above = point.y() - height - 8
+        below = point.y() + (self._anchor.height() if self._anchor is not None else 0) + 8
+        # 搜索缩短列表时保持当前展开方向，避免浮层从按钮的一侧跳到另一侧。
+        keep_below = self.isVisible() and self._opens_below and below + height <= bounds.bottom() + 1
+        y = below if above < bounds.top() + 8 or keep_below else above
         y = min(max(y, bounds.top() + 8), bounds.bottom() - height + 1)
         self.setFixedWidth(width)
         self._geo_x = x
         self._geo_bottom = y + height
+        self._geo_top = y
+        self._opens_below = y >= below and self._anchor is not None and self._anchor.isVisible()
         # 仅对已展开后的内容变化做过渡，首次测量时直接定高。
         if self._full_height <= 0 or not self.isVisible() or self._dismissing or self._reveal_progress <= 0.01:
             self._full_anim.stop()
@@ -719,6 +737,7 @@ class ModelSelectorPopup(QWidget):
             ):
                 self._full_height = height
         else:
+            self._full_anim.stop()
             self._full_height = height
         self._place_surface()
 
@@ -729,7 +748,8 @@ class ModelSelectorPopup(QWidget):
     def _place_surface(self):
         # 顶层窗只在排版时定位。分数缩放下逐帧改 y 和高度会导致底边跳 1px。
         full = round(self._full_height)
-        self.setGeometry(self._geo_x, self._geo_bottom - full, self.width(), full)
+        y = self._geo_top if self._opens_below else self._geo_bottom - full
+        self.setGeometry(self._geo_x, y, self.width(), full)
         self.surface.setGeometry(self.rect())
         if self._loading_hint is not None:
             self._place_loading_hint()
@@ -744,12 +764,20 @@ class ModelSelectorPopup(QWidget):
             if self.isVisible():
                 self._sync_geometry()
 
+    def _sync_anchor(self, progress):
+        if self._anchor is not None and not sip.isdeleted(self._anchor):
+            update = getattr(self._anchor, "set_popup_progress", None)
+            if update is not None:
+                update(progress)
+
     def _apply_reveal(self):
-        """只向上揭开 surface。空 mask 等于取消裁剪，零进度时把裁剪区放在底边外。"""
+        """从靠近入口的一侧揭开。零进度的裁剪区放在窗外，空 mask 代表完全展开。"""
+        self._sync_anchor(self._reveal_progress)
         full = self.surface.height()
         height = round(full * self._reveal_progress)
         if height < full:
-            self.surface.setMask(QRegion(0, full - height, self.width(), max(1, height)))
+            top = 0 if self._opens_below and height else full - height
+            self.surface.setMask(QRegion(0, top, self.width(), max(1, height)))
         else:
             self.surface.clearMask()
 
@@ -766,11 +794,14 @@ class ModelSelectorPopup(QWidget):
     def _animate_reveal(self, target):
         self._frame_timer.stop()
         rising = target > self._reveal_progress
+        duration = Animations.ENTER_MS if rising else Animations.EXIT_MS
+        # 连点反向只走剩余距离，避免几像素的收尾继续占住整个退出时长。
+        duration = round(duration * max(1 / 3, abs(target - self._reveal_progress)))
         started = retarget(
             self._reveal,
             self._reveal_progress,
             target,
-            duration=Animations.ENTER_MS if rising else Animations.EXIT_MS,
+            duration=duration,
             curve=QEasingCurve.InOutSine,
             epsilon=0.001,
             on_finished=self._on_reveal_finished if target <= 0.0 else None,
@@ -829,6 +860,8 @@ class ModelSelectorPopup(QWidget):
         self._height_timer.stop()
         self._frame_timer.stop()
         self._reveal.stop()
+        self._reveal_progress = 0.0
+        self._sync_anchor(0.0)
         self._full_anim.stop()
         self._pending_full = False
         super().hideEvent(event)

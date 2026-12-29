@@ -157,3 +157,25 @@ def test_no_stretch_when_disabled_or_using_custom_controls(area, qtbot, monkeypa
     zoom.show()
     wheel(zoom.viewport(), -32)
     assert zoom.received == 1 and zoom.verticalScrollBar().value() == 0
+
+
+def test_close_table_while_pulled(qapp, qtbot):
+    """表头位置稳定，行号与内容对齐，关闭时不能访问已销毁的滚动区。"""
+    from PyQt5 import sip
+    from PyQt5.QtWidgets import QTableWidget
+
+    table = QTableWidget(200, 1)
+    table.resize(360, 240)
+    table.show()
+    qtbot.wait(30)
+    header = table.verticalHeader().viewport()
+    view = table.viewport()
+    initial = view.y(), header.y(), table.horizontalHeader().y()
+    bar = table.verticalScrollBar()
+    bar.setValue(bar.maximum())
+    wheel(view, -75)
+    qtbot.wait(35)
+    assert view.y() - initial[0] == header.y() - initial[1] < 0
+    assert table.horizontalHeader().y() == initial[2]
+    sip.delete(table)
+    qapp.processEvents()

@@ -273,3 +273,33 @@ def test_replacing_content_then_changing_theme_uses_new_offsets(page, tmp_path, 
     page._step_find(1)
     assert view.textCursor().selectionStart() == 3
     assert len(view.extraSelections()) == 1
+
+
+def test_wide_log_paints_only_visible_text_and_preserves_selection(page, qtbot, tmp_path, monkeypatch):
+    from PyQt5.QtWidgets import QPlainTextEdit
+
+    path = tmp_path / "long.log"
+    text = "🦊 log abc 中文 " * 1600
+    path.write_bytes(text.encode())
+    view = page._code_view
+    view.set_wrap(False)
+    assert page.load(str(path))
+    page.open_find()
+    page._find_bar._edit.setText("abc")
+    qtbot.keyClick(page._find_bar._edit, Qt.Key_Up)
+    assert view.textCursor().selectionStart() == 999 * 14 + 7
+    assert view.viewport().rect().intersects(view.cursorRect())
+    assert view.toPlainText() == text
+    # 与原生绘制对照，检查滚动后文字起点、表情宽度、当前选区和相邻的查找标记。
+    original_paint = QPlainTextEdit.paintEvent
+    with monkeypatch.context() as native:
+        native.setattr(preview._CodeView, "paintEvent", lambda w, e: original_paint(w, e))
+        reference = view.viewport().grab().toImage()
+    calls = []
+    monkeypatch.setattr(QPlainTextEdit, "paintEvent", lambda w, e: (calls.append(w), original_paint(w, e))[1])
+    frame = view.viewport().grab().toImage()
+    assert not calls
+    assert frame == reference
+    view.set_editable(True)
+    view.viewport().grab()
+    assert calls == [view]

@@ -258,7 +258,7 @@ def test_model_batch_actions_refresh_candidates_only_when_membership_changes(qtb
     monkeypatch.setattr(card, "_caps_for", lambda name: {})
     card._dispatch('pe:model:batch:disable:["keep","missing"]')
     assert "keep" in card._disabled and "missing" not in card._disabled
-    assert card._section.events[-1][1][1] is None
+    assert card._section.events[-1] == ("__setModelStates", (["keep"], False))
     card._dispatch('pe:model:batch:delete:["old","keep"]')
     assert card._models == ["old"]
     assert "keep" not in card._disabled
@@ -615,7 +615,7 @@ def test_provider_page_frontend_contracts():
         assert token in mjs
     # 整行可点即切换勾选（非互斥），Shift 范围勾选
     assert "selectModelRow" in mjs
-    assert "setSelected(line, !selection.has(line))" in mjs
+    assert "setSelected(item, !selection.has(item))" in mjs
     assert "const multi = !!" not in mjs
     assert "rows) r.dataset.selected = 'false';" not in mjs
     assert "e.shiftKey" in mjs
@@ -646,6 +646,7 @@ function makeStub(tag) {
     node.classList = {
         add(c) { if (!node.cls.split(' ').includes(c)) node.cls = (node.cls + ' ' + c).trim(); },
         contains(c) { return node.cls.split(' ').includes(c); },
+        toggle(c, add) { if (add) this.add(c); else node.cls = node.cls.split(' ').filter(x => x !== c).join(' '); },
     };
     Object.defineProperty(node, 'innerHTML', { get: () => '', set: () => {} });
     Object.defineProperties(node, {
@@ -716,6 +717,8 @@ function makeStub(tag) {
 }
 
 global.window = global;
+global.addEventListener = () => {};
+global.ResizeObserver = class { observe() {} };
 global.document = { createElement: makeStub, querySelector: () => null, addEventListener() {}, removeEventListener() {} };
 global.SEARCH_ICON = '';
 const bridge = { calls: [], invoke(a) { this.calls.push(a); }, setValue() {} };

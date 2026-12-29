@@ -31,6 +31,7 @@ from ..utils.motion import retarget
 from ..utils.appearance import get_icon
 from .choice_list import draw_search_track
 from .composer_buttons import ComposerButton
+from .long_message import LongMessageEdit
 
 
 def searchable_message_text(message: dict[str, Any]) -> str:
@@ -220,20 +221,21 @@ class _UserMatchWindow:
     active: int = -1
 
     @classmethod
-    def build(cls, document, query, index):
+    def build(cls, document, query, index, reader: LongMessageEdit | None = None):
         # 只保留当前位置附近的 256 个选区。Qt 下标以 UTF-16 编码单元计数。
-        text = document.toPlainText()
+        text = reader.source if reader is not None else document.toPlainText()
+        units = document.characterCount() - 1 - (len(reader.breaks) if reader is not None else 0)
         fmt = QTextCharFormat()
         fmt.setBackground(QColor("#ffe08a"))
         fmt.setForeground(QColor("#1f2937"))
         window = cls(document, document.revision(), query, max(0, index - 128), [], fmt)
         offset = last = 0
-        wide = document.characterCount() - 1 != len(text)
+        wide = units != len(text)
         literal = _literal_find_source(text, query) if window.first > 512 else None
         start, base = _match_start(*literal, window.first) if literal else (0, 0)
         if wide and start > len(text) // 2:
             # 从文档尾反推 UTF-16 偏移，避免把前面几十万字符再次编码。
-            offset = document.characterCount() - 1 - len(text[start:].encode("utf-16-le")) // 2
+            offset = units - len(text[start:].encode("utf-16-le")) // 2
             last = start
         matches = re.compile(re.escape(query), re.IGNORECASE).finditer(text, start)
         for i, match in enumerate(matches, base):
@@ -247,8 +249,11 @@ class _UserMatchWindow:
             else:
                 offset, length = match.start(), len(query)
             cursor = QTextCursor(document)
-            cursor.setPosition(offset)
-            cursor.setPosition(offset + length, QTextCursor.KeepAnchor)
+            left, right = offset, offset + length
+            if reader is not None:
+                left, right = reader.display_range(left, right)
+            cursor.setPosition(left)
+            cursor.setPosition(right, QTextCursor.KeepAnchor)
             selection = QTextEdit.ExtraSelection()
             selection.cursor = cursor
             selection.format = fmt
@@ -300,7 +305,7 @@ def highlight_user_text(edit, query: str, index: int) -> int:
         return 0
     document = edit.document()
     if window is None or not window.contains(document, query, index):
-        window = _UserMatchWindow.build(document, query, index)
+        window = _UserMatchWindow.build(document, query, index, edit if isinstance(edit, LongMessageEdit) else None)
     window.show(edit, index)
     edit._dfx_find_matches = window if window.total else None
     return window.total

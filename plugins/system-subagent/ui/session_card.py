@@ -329,7 +329,8 @@ class SubAgentSessionCard(BaseSettingsCard):
         # 短日志也从顶部开始排列。
         self.scroll_area.setAlignment(Qt.AlignTop)
 
-        self.layout().setContentsMargins(10, 8, 10, 7)
+        # 主会话下沿留白为面板 6px 加输入区 10px，工作台外框已经留出 3px。
+        self.layout().setContentsMargins(10, 8, 10, 13)
         self._header_layout.setContentsMargins(5, 0, 0, 0)
         self._header_layout.setSpacing(8)
         self.title_label.setMinimumWidth(1)

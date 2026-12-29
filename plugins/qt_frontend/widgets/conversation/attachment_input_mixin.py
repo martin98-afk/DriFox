@@ -176,13 +176,10 @@ class AttachmentInputMixin:
         self._history_working_attachments = self._attachments.copy()
 
     def _on_history_attachments_restored(self, paths: list):
-        """历史浏览模式切换条目 — 恢复对应的附件芯片
-
-        在历史模式中切换条目时，清理当前所有附件芯片，
-        然后根据历史条目保存的路径列表重建 AttachmentChip。
-        """
-        self._clear_attachments()
-        self._add_attachments([p for p in paths or [] if os.path.exists(p)])
+        """回看时直接切换到目标附件，避免先清空再显示的闪动和重复解码。"""
+        self._attachments[:] = [p for p in dict.fromkeys(paths or []) if p and os.path.exists(p)]
+        self._attachment_page = 0
+        self._sync_input_draft_attachments()
         self._rebuild_attachment_chips()
         if self.input_area._history_index >= 0:
             self._restore_missing_file_mentions()
@@ -227,9 +224,12 @@ class AttachmentInputMixin:
     def _restore_inline_files(self, paths):
         from ..attachment_media import is_media
 
+        files = [p for p in paths if not is_media(p)]
+        if not files:
+            return
         edit = self.input_area
         present = set(edit.inline_file_paths())
-        missing = [p for p in paths if not is_media(p) and p not in present]
+        missing = [p for p in files if p not in present]
         if missing:
             from PyQt5.QtGui import QTextCursor
 

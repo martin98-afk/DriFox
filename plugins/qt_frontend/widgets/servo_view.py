@@ -50,8 +50,9 @@ from ..dependencies import base_paths
 
 
 @cache
-def _scrollbar_script():
-    return (Path(__file__).resolve().parents[1] / "resources/web/servo-scrollbars.js").read_text(encoding="utf-8")
+def _scrollbar_script(local_ui=False):
+    script = (Path(__file__).resolve().parents[1] / "resources/web/servo-scrollbars.js").read_text(encoding="utf-8")
+    return script.replace("/*DRIFOX_WHEEL*/false", "true") if local_ui else script
 
 
 def _servo_proxy_environment() -> dict[str, str]:
@@ -1495,7 +1496,14 @@ class ServoView(QWidget):
                 ):
                     if event["ok"]:
                         self._commit_url(event["url"])
-                        self.runJavaScript(_scrollbar_script())
+                        if self.__dict__.get("_local_ui_wheel"):
+                            from ..utils.scroll_elasticity import WebScrollElasticity
+
+                            if self.__dict__.get("_wheel_spring") is None:
+                                self._wheel_spring = WebScrollElasticity(self)
+                            else:
+                                self._wheel_spring.cancel()
+                        self.runJavaScript(_scrollbar_script(self.__dict__.get("_local_ui_wheel", False)))
                     self.loadFinished.emit(event["ok"])
             case "surface_frame":
                 self._receive_surface(event)
@@ -1570,6 +1578,9 @@ class ServoView(QWidget):
             case "hide_control":
                 self._hide_control(event["id"])
             case "console":
+                if (spring := self.__dict__.get("_wheel_spring")) is not None and event["text"].startswith("drifox-scroll-edge:"):
+                    spring.receive(event["text"].partition(":")[2])
+                    return
                 self.consoleMessage.emit(event["text"])
             case "console_events":
                 self.consoleEvents.emit(event)
@@ -2438,6 +2449,8 @@ class ServoView(QWidget):
         elif not self._image.isNull():
             if self._resize_preview is not None:
                 self._draw_resize_preview(painter, self._resize_preview)
+            elif (spring := self.__dict__.get("_wheel_spring")) is not None and spring.shift:
+                spring.paint(painter, self._image, QPoint(0, self._frame_draw_y()))
             else:
                 painter.drawImage(QPoint(0, self._frame_draw_y()), self._image)
         painter.end()
@@ -2624,7 +2637,14 @@ class ServoView(QWidget):
                 return
         delta = event.pixelDelta()
         if delta.isNull():
-            delta = event.angleDelta() / 3
+            delta = event.angleDelta()
+        if (spring := self.__dict__.get("_wheel_spring")) is not None:
+            delta = spring.wheel(event, delta)
+            if delta is None:
+                event.accept()
+                return
+        if event.pixelDelta().isNull():
+            delta = delta / 3
         scale = self.devicePixelRatioF()
         self._send_pointer("wheel", event.posF(), dx=delta.x() * scale, dy=delta.y() * scale)
         event.accept()
@@ -2654,6 +2674,8 @@ class ServoView(QWidget):
             Qt.Key_Right: "ArrowRight",
             Qt.Key_Up: "ArrowUp",
             Qt.Key_Down: "ArrowDown",
+            Qt.Key_Home: "Home",
+            Qt.Key_End: "End",
             Qt.Key_PageUp: "PageUp",
             Qt.Key_PageDown: "PageDown",
             Qt.Key_Control: "Control",

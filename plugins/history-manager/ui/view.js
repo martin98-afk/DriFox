@@ -304,6 +304,19 @@ const list = kit.list(host, {
         if (marked.size) paintSelection();
     },
 });
+// 回弹不会改变 scrollTop。让覆盖层在整段位移中跟随行内状态点，回位后再测坐标。
+let pulling = false;
+host.addEventListener('drifox-elastic-start', () => {
+    pulling = true;
+    clearSessionPreview();
+    clearPress();
+    if (slidingRow) stopCaptionSlide(slidingRow);
+    beginRunStateScroll();
+});
+host.addEventListener('drifox-elastic-end', () => {
+    pulling = false;
+    endRunStateScroll();
+});
 host.addEventListener('scroll', () => {
     clearSessionPreview();
     clearPress();
@@ -593,6 +606,7 @@ function apply(data) {
         cancelTabCurtain();
         pendingTabExpand = true;
     }
+    host.dataset.drifoxElastic = state.motion ? 'on' : 'off';
     host.classList.toggle('motion', !!state.motion);
     searchInfo.classList.toggle('motion', !!state.motion);
     search.classList.toggle('motion', !!state.motion);
@@ -1136,6 +1150,7 @@ function indexProjected(shown) {
 
 function draw(more = null, restoreTop = null) {
     if (!prefs.hidden) return;
+    if (pulling) document.dispatchEvent(new Event('drifox-elastic-cancel'));
     const archive = state.tab === 'archived';
     const filtered = state.filter !== state.filterAll;
     const searching = searchTop !== null;
@@ -1327,7 +1342,7 @@ function beginRunStateScroll() {
     }, 160);
 }
 function endRunStateScroll() {
-    if (!host.classList.contains('run-state-scrolling')) return;
+    if (pulling || !host.classList.contains('run-state-scrolling')) return;
     if (host.classList.contains('run-state-animating')) {
         // 高度过渡中坐标是中间帧：撤掉滚动标记即可（静态点样式仍由 animating 接管），
         // 由 beginRunStateAnimate 的结束定时器重新上报

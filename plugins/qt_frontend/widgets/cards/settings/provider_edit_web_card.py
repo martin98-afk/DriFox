@@ -407,6 +407,13 @@ class ProviderEditWebCard(QWidget):
         return {"sections": sections}
 
     def _model_items(self) -> list:
+        from ....dependencies import model_metadata
+
+        # 一轮建表共享服务商档案和能力目录，逐项保留模型声明与价格。
+        with model_metadata.model_display_batch():
+            return self._build_model_rows()
+
+    def _build_model_rows(self) -> list:
         items = []
         for name in self._models:
             caps = self._caps_for(name)
@@ -629,11 +636,18 @@ class ProviderEditWebCard(QWidget):
             return
         if not op or not names:
             return
-        if op == "enable":
-            self._disabled.difference_update(names)
-        elif op == "disable":
-            self._disabled.update(set(names).intersection(self._models))
-        elif op == "delete":
+        if op in ("enable", "disable"):
+            enabled = op == "enable"
+            known = set(self._models)
+            targets = [name for name in dict.fromkeys(names) if name in known]
+            if enabled:
+                self._disabled.difference_update(targets)
+            else:
+                self._disabled.update(targets)
+            # 状态切换不影响价格、能力和候选区，无须重传整份目录。
+            self._section.call_js("__setModelStates", targets, enabled)
+            return
+        if op == "delete":
             # 旧配置可能有同名行，仍按勾选次数删除。
             from collections import Counter
 
@@ -648,7 +662,7 @@ class ProviderEditWebCard(QWidget):
             self._disabled.difference_update(names)
         else:
             return
-        self._refresh_models_js(update_candidates=op == "delete")
+        self._refresh_models_js()
 
     def _edit_caps(self, name: str) -> None:
         """能力声明编辑：沿用 Qt 弹窗，保存后只刷新该行 meta"""

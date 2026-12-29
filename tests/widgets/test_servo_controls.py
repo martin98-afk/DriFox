@@ -149,6 +149,74 @@ def test_outside_click_dismisses_select_popup_and_clears_open_state(qtbot):
     assert sent[0][1]["value"] == [0]
 
 
+def test_anchored_multi_select_never_blocks_the_window(qtbot):
+    view, sent = _bare_servo_view(qtbot)
+    event = _select_event(["甲", "乙"], multiple=True, selected=[0])
+    view._show_control(dict(event, id=1, anchor=[10, 10, 120, 24]))
+    dialog = view._dialogs[1]
+    assert QApplication.activeModalWidget() is None
+    assert QApplication.activePopupWidget() is dialog
+    choices = dialog.findChild(QListWidget)
+    choices.item(1).setSelected(True)
+    qtbot.mouseClick(dialog.findChild(QPushButton, "servoSelectAccept"), Qt.LeftButton)
+    assert sent[0] == ("control_reply", {"key": 1, "value": [0, 1]})
+
+
+def test_select_replacement_does_not_leave_an_old_popup_or_double_reply(qtbot):
+    view, sent = _bare_servo_view(qtbot)
+    event = dict(_select_event(["甲", "乙"]), id=1, anchor=[10, 10, 120, 24])
+    view._show_control(event)
+    first = view._dialogs[1]
+    view._show_control(dict(event, id=2))
+    assert not first.isVisible()
+    assert sent[0] == ("control_reply", {"key": 1, "value": [0]})
+    second = view._dialogs[2]
+    view._show_control(dict(event, id=2))
+    assert not second.isVisible()
+    view._dialogs[2].reject()
+    assert [data["key"] for cmd, data in sent if cmd == "control_reply"] == [1, 2]
+    assert QApplication.activePopupWidget() is None
+
+
+def test_reloading_document_releases_only_its_dialog_and_restores_window_clicks(qtbot):
+    from PyQt5.QtTest import QTest
+
+    from plugins.qt_frontend.widgets.servo_view import ServoView
+
+    window = QWidget()
+    qtbot.addWidget(window)
+    window.resize(640, 400)
+    view = ServoView(window)
+    view.setGeometry(160, 0, 480, 300)
+    sidebar = QPushButton("侧栏", window)
+    sidebar.move(10, 10)
+    window.show()
+    qtbot.waitUntil(view.isVisible)
+    clicks = []
+    sidebar.clicked.connect(lambda: clicks.append(True))
+
+    # 无锚点的选择框仍是合法的模态对话框。文档换代后，旧框不能继续阻塞窗口。
+    view._show_control(dict(_select_event(["甲", "乙"], multiple=True), id=1))
+    assert QApplication.activeModalWidget() is view._dialogs[1]
+    pos = sidebar.mapTo(window, sidebar.rect().center())
+    QTest.mouseClick(window.windowHandle(), Qt.LeftButton, pos=pos)
+    assert not clicks
+    other = ServoView(window)
+    other._dispatch({"event": "load_started"})
+    assert QApplication.activeModalWidget() is view._dialogs[1]
+    view._dispatch({"event": "load_started"})
+    assert not view._dialogs and QApplication.activeModalWidget() is None
+    QTest.mouseClick(window.windowHandle(), Qt.LeftButton, pos=pos)
+    assert clicks == [True]
+
+    view._show_control(dict(_select_event(["甲", "乙"]), id=2, anchor=[15, 20, 100, 24]))
+    assert QApplication.activePopupWidget() is view._dialogs[2]
+    view.hide()
+    assert not view._dialogs and QApplication.activePopupWidget() is None
+    QTest.mouseClick(window.windowHandle(), Qt.LeftButton, pos=pos)
+    assert clicks == [True, True]
+
+
 def test_long_select_dialog_caps_list_and_keeps_scrolling(qtbot):
     options = [(f"选项 {index:03}", index) for index in range(100)]
     dialog, _ = page_dialog(None, _select_event(options))

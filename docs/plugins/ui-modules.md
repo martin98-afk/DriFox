@@ -66,6 +66,12 @@ class UIModule:
 - 长提问在气泡内滚动，到达边界后继续同向滚动会交给消息列表。输入框两侧的空白也可滚动对话。列表滑块平时淡出，滚动或悬停时显示，拖动范围延伸至输入框右侧。
 - 回归用例在 `tests/ui/test_session_bar_solid_layout.py`，颜色检查从整窗取样，以便包含父级绘制的真实背景。
 
+### 纵向滚动与边界回弹
+
+- 普通 Qt 列表、文本框和滚动面板按需接入统一滚轮处理。插件可用 `drifox_zero.sdk.install_fast_wheel` 显式接入。嵌套区域优先滚动内容，向同一方向到达边界后交给外层。滚动条的数值和范围只反映真实内容位置，越界位移在松手后复原。
+- 本地插件 WebView 使用共享的 `servo-scrollbars.js`，由 Servo 处理正常滚动。到达边界后页面上报列表的可见矩形，Qt 裁切并平移最新画面。拖动和回位都由 `utils/scroll_elasticity.py` 驱动，回弹期间无需逐帧重排网页。远程网页、已有变换和裁剪的控件保留自己的行为。
+- WebUI 的滚动节点可设置 `data-drifox-elastic="off"` 关闭回弹。历史列表在 `drifox-elastic-start` 和 `drifox-elastic-end` 之间让状态点跟着行移动，回位后才刷新覆盖层坐标。搜索和重排前通过 `document` 派发 `drifox-elastic-cancel` 清除位移。
+
 ---
 
 ## 4. UIComposition.compose

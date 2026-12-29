@@ -468,3 +468,78 @@ def test_search_button_toggles_embedded_search(qtbot, monkeypatch):
     qtbot.waitUntil(lambda: js("searchTop !== null && head.style.display === ''"))
     page.open_search()
     qtbot.waitUntil(lambda: js("searchTop === null && head.style.display === 'none'"))
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
+def test_history_web_elastic_edges(qapp, qtbot, monkeypatch):
+    """在真实 WebView 上滚动，虚拟列表、搜索栏和归档入口各自保持原来的坐标。"""
+    from PyQt5.QtCore import QPoint, Qt
+    from PyQt5.QtGui import QWheelEvent
+
+    from plugins.qt_frontend.utils.motion import Animations
+
+    monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: True))
+    web = import_module("plugins.history-manager.ui.history_web_page")
+    records = [{"session_id": f"s{i}", "project": "示例", "title": f"会话 {i}"} for i in range(500)]
+    monkeypatch.setattr(web, "_api", {"session.history": {"list": lambda *a: list(records)}}.get)
+    monkeypatch.setattr(web.HistoryPage, "_load_preferences", staticmethod(lambda: {"layout": "merged"}))
+    page = web.HistoryPage(context={"embedded": True})
+    qtbot.addWidget(page)
+    page.resize(300, 540)
+    page.show()
+    js = _reader(page, qtbot)
+    qtbot.waitUntil(lambda: page._ready and js("list.isVirtual() && !!host.querySelector('.history')"), timeout=10000)
+    view = page.view.focusProxy()
+    pos = view.rect().center()
+
+    def wheel(dy, phase=Qt.ScrollUpdate, *, mouse=False):
+        pixel, angle = (QPoint(), QPoint(0, dy)) if mouse else (QPoint(0, dy), QPoint())
+        event = QWheelEvent(pos, view.mapToGlobal(pos), pixel, angle, Qt.NoButton, Qt.NoModifier, phase, False)
+        qapp.sendEvent(view, event)
+
+    def geometry():
+        return js(
+            "[host.scrollTop, host.scrollHeight, head.getBoundingClientRect().top, foot.getBoundingClientRect().top]"
+        )
+
+    def top():
+        return view._wheel_spring.shift
+
+    js("openSearch(); host.scrollTop=0")
+    qtbot.waitUntil(lambda: js("head.getBoundingClientRect().height > 0 && host.scrollHeight > 5000"))
+    qtbot.wait(180)
+    start, origin = geometry(), top()
+    fixed = js("host.getBoundingClientRect().top")
+    wheel(60)
+    qtbot.waitUntil(lambda: top() > origin)
+    assert geometry() == start
+    assert js("host.getBoundingClientRect().top") == fixed
+    assert view._wheel_spring.rect.top() == round(fixed)
+    assert view._wheel_spring.rect.bottom() < start[-1]
+    wheel(0, Qt.ScrollEnd)
+    qtbot.waitUntil(lambda: top() == origin)
+    wheel(-60)
+    qtbot.waitUntil(lambda: js("host.scrollTop") == 60)
+    js("host.scrollTop=host.scrollHeight")
+    qtbot.wait(200)
+    end = geometry()
+    assert js("host.scrollTop + host.clientHeight >= host.scrollHeight - 1")
+    wheel(-64)
+    qtbot.waitUntil(lambda: top() < origin)
+    assert geometry() == end
+    assert js("host.classList.contains('run-state-scrolling')")
+    pulled = top()
+    wheel(6)
+    qtbot.waitUntil(lambda: top() == pulled + 6)
+    assert geometry() == end
+    wheel(0, Qt.ScrollEnd)
+    qtbot.waitUntil(lambda: top() == origin and js("!host.classList.contains('run-state-scrolling')"))
+    assert top() == origin and geometry() == end
+    wheel(-120, Qt.NoScrollPhase, mouse=True)
+    qtbot.waitUntil(lambda: top() < origin)
+    qtbot.waitUntil(lambda: top() == origin)
+    assert geometry() == end
+    wheel(-50)
+    qtbot.waitUntil(lambda: top() < origin)
+    js("closeSearch()")
+    qtbot.waitUntil(lambda: top() == origin and view._wheel_spring.rect.isEmpty())

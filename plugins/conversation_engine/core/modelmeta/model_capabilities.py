@@ -406,6 +406,7 @@ class _DisplayBatch:
 
     def __init__(self):
         self.profiles = {}
+        self.defaults = {}
         self.partitions = {}
         self.providers = {}
 
@@ -907,6 +908,17 @@ def resolve_model_capabilities(
     model = str(cfg.get("模型名称", "") or "")
     provider = str(provider_name or cfg.get("provider_name", "") or "").strip()
 
+    caps = get_model_capabilities(model, provider) if model else {}
+    # 仅本轮展示目录内，未命中模型表、没有声明的行共享服务商默认值。
+    # 每行仍查模型表。来源追踪、匿名服务商和任何额外配置均走完整解析。
+    batch = _display_batch.get() if provider else None
+    use_defaults = (
+        batch is not None and not caps and sources is None
+        and len(cfg) == 2 and "模型名称" in cfg and "provider_name" in cfg
+    )
+    if use_defaults and provider in batch.defaults:
+        return batch.defaults[provider].copy()
+
     fields = list(DECLARED_CAPABILITY_KEYS.values())
     out: Dict[str, Any] = {}
     src = sources if sources is not None else None
@@ -927,9 +939,6 @@ def resolve_model_capabilities(
         src[field] = "declared"
 
     # L1：模型能力（动态 models.dev > 硬编码，已在 get_model_capabilities 内归并）
-    caps: Dict[str, Any] = {}
-    if model:
-        caps = get_model_capabilities(model, provider)
     for field in fields:
         if field in out:
             continue
@@ -950,7 +959,6 @@ def resolve_model_capabilities(
     # L3：family 能力（providers 插件按 family 聚合声明）
     if any(src.get(f) is None for f in fields):
         # 未指定服务商时按模型配置推断，不能在不同模型之间共用档案。
-        batch = _display_batch.get() if provider else None
         if batch is not None and provider in batch.profiles:
             profile = batch.profiles[provider]
         else:
@@ -989,6 +997,8 @@ def resolve_model_capabilities(
         # 生效层跟随档位来源：归一由档位声明触发，弹窗来源列与档位一致
         src["thinking_param"] = src.get("reasoning_effort_values") or "declared"
 
+    if use_defaults and provider in batch.profiles:
+        batch.defaults[provider] = out.copy()
     return out
 
 

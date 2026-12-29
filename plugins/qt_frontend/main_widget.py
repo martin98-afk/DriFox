@@ -3817,6 +3817,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 输入框草稿按会话隔离：每次文本变更同步记入当前会话的草稿缓存
         if getattr(self, "input_area", None) is not None:
             self.input_area.draftTextChanged.connect(self._on_input_draft_text_changed)
+            if hasattr(self.input_area, "historyPositionChanged"):
+                self.input_area.historyPositionChanged.connect(self._on_input_history_position)
 
         # ── 底部工具栏（Phase F 模块化：装配代码已迁 plugins/qt_frontend/widgets/modules/bottom_toolbar_module.py）──
         from .widgets.ui_composition import compose
@@ -23724,6 +23726,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 pass
         return sid
 
+    def _on_input_history_position(self, position: int, total: int) -> None:
+        # 从只读回看进入编辑时，原地沿用的附件不会再触发增删信号。
+        if not position:
+            self._sync_input_draft_attachments()
+
     def _on_input_draft_text_changed(self, text: str = ""):
         """输入框文本变化 → 记入当前会话/项目草稿页的草稿缓存（供切换时恢复）
 
@@ -23731,6 +23738,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         避免每键再多一次 O(n) 全文拷贝；无参调用时回退自取。
         """
         if self.__dict__.get("_restoring_input_draft", False):
+            return
+        # 仅回看时和附件缓存保持一致，避免换回会话后把历史正文配到原草稿的图片上。
+        if getattr(self.__dict__.get("input_area"), "_history_index", -1) >= 0:
             return
         key = self._input_draft_key()
         if not key:
@@ -23765,7 +23775,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         target_atts = list(draft_atts.get(draft_key) or [])
         current_atts = list(self.__dict__.get("_attachments") or [])
         try:
-            if input_area.toPlainText() == target and current_atts == target_atts:
+            if (
+                getattr(input_area, "_history_index", -1) < 0
+                and input_area.toPlainText() == target
+                and current_atts == target_atts
+            ):
                 return
         except Exception:
             return
@@ -23783,9 +23797,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     self._attachments = list(target_atts)
                     self._attachment_page = 0
                     if hasattr(self, "_rebuild_attachment_chips"):
-                        # 增量重建假设只追加；切会话是新列表，先清空再全量重建
-                        if hasattr(self, "_clear_attachment_chips"):
-                            self._clear_attachment_chips()
+                        # 复用相同路径的缩略图，差异项由附件栏统一移除。
                         self._rebuild_attachment_chips()
                 if target or target_atts:
                     # 历史恢复同口径：[[basename]] / @名字 依目标附件与提及提供者还原胶囊外观

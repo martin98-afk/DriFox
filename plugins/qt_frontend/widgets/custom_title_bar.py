@@ -374,7 +374,10 @@ class CustomTabButton(QWidget):
             if self._press_fade is not None:
                 self._press_fade.stop()
             self._set_press(1.0)
+            # QWidget 默认忽略按下并继续冒泡。父级标题栏会把页签排序误判为拖动整窗。
+            event.accept()
             self.clicked.emit(self.tab_id)
+            return
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:
@@ -1211,7 +1214,7 @@ class _TopRowDragFilter(QObject):
             return False
         widget = obj
         while widget is not None:
-            if any(widget is b for b in buttons):
+            if isinstance(widget, CustomTabButton) and widget in buttons:
                 return True
             widget = widget.parentWidget()
         return False

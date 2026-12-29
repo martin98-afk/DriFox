@@ -93,3 +93,22 @@ def test_catalog_is_consistent_across_partition_and_fallback(monkeypatch):
             assert caps._lower_chain_caps("flat", "展示供应商")["price"] == version
         assert len(calls) == version
     assert caps._get_dynamic_model_capabilities("flat") == {"price": 3}
+
+
+def test_model_defaults_do_not_mask_per_model_changes(monkeypatch):
+    metadata = {}
+    monkeypatch.setattr(caps, "get_model_capabilities", lambda model, provider: metadata.get(model, {}))
+    monkeypatch.setattr(caps, "get_provider_profile", lambda cfg: {"context_limit": 12000})
+    with caps.model_display_batch() as resolve:
+        first = resolve("one", "示例")
+        first["context_limit"] = 1
+        assert resolve("two", "示例")["context_limit"] == 12000
+        metadata["two"] = {"context_limit": 4096, "cost": {"input": 1.5}}
+        assert resolve("two", "示例")["context_limit"] == 4096
+        assert resolve("two", "示例")["cost"]["input"] == 1.5
+        sources = {}
+        assert resolve("three", "示例", sources)["context_limit"] == 12000
+        assert sources["context_limit"] == "family"
+        assert caps.resolve_model_capabilities(
+            {"模型名称": "three", "声明_上下文长度": 32768}, "示例"
+        )["context_limit"] == 32768

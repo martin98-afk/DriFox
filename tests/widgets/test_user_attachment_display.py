@@ -133,7 +133,9 @@ def test_mixed_images_decode_failure_and_wrap(qtbot, tmp_path):
     card = _card(qtbot, "看下", paths, "看下\n" + "\n".join(paths), paths[:2])
     qtbot.waitUntil(lambda: not card._thumbnail_jobs, timeout=5000)
     assert card.viewer.get_plain_text() == "看下"
-    assert card._image_strip_lay.count() == 2
+    # 流式布局只包含图片，损坏的图片仍走下方文件标签。
+    assert card._image_strip_lay.count() == 1
+    assert card._image_strip_lay.itemAt(0).widget().toolTip() == paths[0]
     assert {c.toolTip() for c in card._file_chips} == set(paths[1:])
     card.resize(285, 360)
     qtbot.wait(30)

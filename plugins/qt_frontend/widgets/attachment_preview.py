@@ -190,21 +190,25 @@ class AttachmentPreview(QLabel):
             painter.drawEllipse(center, 13, 13)
             painter.setBrush(Qt.GlobalColor.white)
             painter.drawPolygon(center + QPointF(-3, -6), center + QPointF(-3, 6), center + QPointF(6, 0))
-        # 图片内容明暗不定，衬线保证键盘焦点在同色图片上也可见。只绘制，不改变命中区。
         parent = self.parentWidget()
         progress = 1.0 if parent is not None and parent.hasFocus() else self._hover.progress
-        if progress:
-            painter.setRenderHint(QPainter.Antialiasing)
-            painter.setOpacity(progress)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            bounds = QRectF(self.rect()).adjusted(2, 2, -2, -2)
-            radius = self._radius - 2
-            outline = qcolor_from_token(readable_text_on(Colors.INPUT_FOCUS_BORDER))
-            outline.setAlpha(190)
-            painter.setPen(QPen(outline, 3))
-            painter.drawRoundedRect(bounds, radius, radius)
-            painter.setPen(QPen(qcolor_from_token(Colors.INPUT_FOCUS_BORDER), 1.5))
-            painter.drawRoundedRect(bounds, radius, radius)
+        paint_preview_focus(painter, self.rect(), self._radius, progress)
+
+
+def paint_preview_focus(painter, rect, radius, progress):
+    """输入区和已发送图片共用双层轮廓，焦点在同色图片上也可见。"""
+    if progress:
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setOpacity(progress)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        bounds = QRectF(rect).adjusted(2, 2, -2, -2)
+        radius -= 2
+        outline = qcolor_from_token(readable_text_on(Colors.INPUT_FOCUS_BORDER))
+        outline.setAlpha(190)
+        painter.setPen(QPen(outline, 3))
+        painter.drawRoundedRect(bounds, radius, radius)
+        painter.setPen(QPen(qcolor_from_token(Colors.INPUT_FOCUS_BORDER), 1.5))
+        painter.drawRoundedRect(bounds, radius, radius)
 
 
 class AttachmentPageTurn(QWidget):

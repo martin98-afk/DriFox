@@ -6892,6 +6892,17 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                             if bottom - area.top() >= 120:
                                 area.setBottom(min(area.bottom(), bottom))
                                 return area
+            # 全高消息视口延伸到标题和输入框背后。通知只占实际阅读区，
+            # 多行草稿、附件托盘和上下卡片改变高度时跟随同一套边界。
+            if not getattr(chat, "_welcome_layout_active", False):
+                from .chat_viewport import reading_bounds
+
+                top, bottom = reading_bounds(chat)
+                viewport = scroll.viewport()
+                origin = viewport.mapTo(self, QPoint()).y()
+                if bottom > top:
+                    area.setTop(max(area.top(), origin + top))
+                    area.setBottom(min(area.bottom(), origin + bottom - 1))
             # 最后一条消息的复制、分支等操作紧邻输入区。
             session_bar = getattr(chat, "_session_bar", None)
             if session_bar is not None and session_bar.isVisibleTo(self) and area.height() > 152:

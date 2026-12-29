@@ -256,3 +256,57 @@ def test_large_candidate_pages_filter_restore_and_refresh(model_list):
     assert js("buttons[1].click(); __setModels([], choices.slice(0,49)); chips()[0].textContent") == "model-48"
     assert js("__setModels([], choices.slice(0,3)); pager.hidden && chips().length===3")
     assert js("headButton.click(); __setModels([], choices); pager.hidden && !chips().length")
+
+
+def test_catalog_window_tracks_scroll_selection_and_filter(model_list, qtbot):
+    js = model_list
+    js("""
+        window.models = Array.from({length:1200}, (_,i) => ({
+            name:'model-' + String(i).padStart(4,'0'), enabled:i % 3 !== 0, meta:'128K'
+        }));
+        __setModels(models);
+        window.listBox = document.querySelector('.models-list');
+        window.startHeight = listBox.offsetHeight;
+        window.checkedCount = () => document.querySelector('.models-batch-count').textContent;
+    """)
+    assert js("rows().length < 60 && rows()[0].dataset.model === 'model-0000'")
+    js("rows()[2].click(); window.scrollTo(0, document.body.scrollHeight)")
+    qtbot.waitUntil(lambda: js("rows().at(-1).dataset.model === 'model-1199'"))
+    assert js("listBox.offsetHeight === startHeight && rows().length < 60")
+    assert js("rows().at(-1).getBoundingClientRect().bottom <= innerHeight + 1")
+    js("rows().at(-1).dispatchEvent(new MouseEvent('click',{bubbles:true,shiftKey:true}))")
+    assert js("checkedCount()") == "已选 1198 项"
+    js("window.scrollTo(0, 0)")
+    qtbot.waitUntil(lambda: js("rows()[0].dataset.model === 'model-0000'"))
+    assert js("rows()[2].dataset.selected === 'true' && rows()[0].dataset.selected === 'false'")
+    js("document.querySelector('.model-head-check').click()")
+    assert js("checkedCount()") == "已选 1200 项"
+    js("search.value='1199'; search.dispatchEvent(new Event('input'))")
+    qtbot.waitUntil(lambda: js("names()") == "model-1199")
+    assert js("!checkedCount() && listBox.offsetHeight < 150 && !!rows()[0].querySelector('mark')")
+    js("document.querySelector('.plugins-clear').click();toggle.click()")
+    assert js("rows()[0].dataset.model==='model-0001' && rows().length < 60")
+    js("document.querySelector('.model-head-check').click()")
+    assert js("checkedCount()") == "已选 800 项"
+    js("rows()[0].querySelector('.switch').click()")
+    assert js("checkedCount()") == "已选 799 项"
+
+
+def test_catalog_search_keys_do_not_toggle_models(model_list, qtbot):
+    js = model_list
+    js("""
+        window.key = (target,key) => target.dispatchEvent(new KeyboardEvent(
+            'keydown', {key, bubbles:true, cancelable:true}));
+        search.focus();
+        search.value = 'a';
+        search.dispatchEvent(new Event('input'));
+        key(search, 'ArrowDown');
+    """)
+    assert js("document.activeElement === rows()[0].querySelector('.model-check')")
+    js("key(document.activeElement,'ArrowDown')")
+    assert js("document.activeElement === rows()[1].querySelector('.model-check')")
+    js("key(document.activeElement, 'Escape')")
+    assert js("document.activeElement === search && search.value === 'a'")
+    js("key(search,'Escape')")
+    assert js("!search.value && !document.querySelector('.model-row[data-selected=true]')")
+    assert js("!document.querySelector('.switch[aria-checked=false]')")

@@ -43,7 +43,6 @@ from pygments import highlight
 from pygments.formatters import HtmlFormatter
 from pygments.lexers import TextLexer, get_lexer_by_name
 from PyQt5.QtCore import (
-    QByteArray,
     QEasingCurve,
     QElapsedTimer,
     QEvent,
@@ -57,11 +56,13 @@ from PyQt5.QtCore import (
     QUrl,
     QVariantAnimation,
     pyqtSignal,
+    pyqtSlot,
 )
 from PyQt5.QtGui import (
     QColor,
     QFont,
     QFontMetrics,
+    QImage,
     QPainter,
     QPixmap,
     QTextDocument,
@@ -243,7 +244,6 @@ from .card_viewers import (
     PlainTextViewer,
     _HEIGHT_CACHE_MAX,
     _PHYSICAL_TEXTURE_LIMIT,
-    _decode_image_url_to_pixmap,
     _download_and_preview,
     _fence_assets_for_skeleton,
     _logical_height_cap,
@@ -447,6 +447,8 @@ class _SentAttachmentStrip(QWidget):
         return result
 
     def _reflow(self):
+        if not self._flow.count():
+            return  # 异步解码期间保留图片栏预设高度。
         available = max(1, self.width() - 2 * self._MARGIN)
         half = (available - self._GAP) // 2
         # 窄栏在仍能读清序号和标题时保留两列。
@@ -2666,13 +2668,11 @@ class MessageCard(SimpleCardWidget):
         from .attachment_thumbnails import AttachmentThumbnails
 
         if self._image_strip is None:
-            self._image_strip = QWidget(self)
-            self._image_strip_lay = QHBoxLayout(self._image_strip)
+            self._image_strip = _SentAttachmentStrip(self)
+            self._image_strip_lay = self._image_strip.layout()
             self._image_strip_lay.setContentsMargins(2, 4, 2, 2)
-            self._image_strip_lay.setSpacing(6)
-            self._image_strip_lay.addStretch()
             main = self.layout()
-            main.insertWidget(main.indexOf(self._footer_wrap), self._image_strip, 0, Qt.AlignRight)
+            main.insertWidget(main.indexOf(self._footer_wrap), self._image_strip, 0, Qt.AlignTop)
         self._image_strip.setMinimumHeight(self.IMAGE_STRIP_MIN_HEIGHT)  # 预留图片与布局边距，解码完成时不推移消息
         self._image_strip.show()
         job = AttachmentThumbnails(paths, fallback_content, self._image_strip.devicePixelRatioF() or 1.0)
@@ -2690,7 +2690,7 @@ class MessageCard(SimpleCardWidget):
                 if path in self._attachment_names:
                     self._add_file_chip(path)
             self._pending_previews.clear()
-        if not self._thumbnail_jobs and self._image_strip_lay.count() == 1:
+        if not self._thumbnail_jobs and not self._image_strip_lay.count():
             self._image_strip.hide()
 
     def _append_thumbnail(self, image, source, data_uri, path):
@@ -2698,32 +2698,46 @@ class MessageCard(SimpleCardWidget):
             return
         if path in self._pending_previews:
             self._pending_previews.remove(path)
-        thumb = QLabel(self._image_strip)
-        thumb.setPixmap(QPixmap.fromImage(image))
-        thumb.setFixedHeight(80)
-        thumb.setToolTip(path if self._attachment_text is not None else os.path.basename(path))
-        thumb.setCursor(Qt.PointingHandCursor)
-        # [方案 2] 闭包只捕获 (source, data_uri) 源引用，点击时现解码全尺寸图——
-        # 原始 pixmap 随本函数返回出作用域释放，不再被闭包长期持有
-        # （3840×2160 解码后 ≈33MB RGBA/张，多张图片会话即数百 MB 常驻）。
-        thumb.mousePressEvent = lambda e, src=source, uri=data_uri: self._show_image_dialog(src, uri)
+        from .attachment_thumbnails import SentThumbnail
+
+        label = path if self._attachment_text is not None else os.path.basename(path)
+        thumb = SentThumbnail(self._image_strip, image, source, data_uri, label)
+        thumb.opened.connect(self._show_image_dialog)
         self._image_strip_lay.addWidget(thumb)
 
-    def _show_image_dialog(self, source, data_uri):
-        """点击缩略图放大查看（Mask 遮罩弹窗，完整等比显示、无滚动、点遮罩关闭）
+    def _show_image_dialog(self, source, data_uri, *, url=None):
+        """同一卡片只解码一张原图。快速换图时保留最后一次点击，跨卡片也只弹一次。"""
+        from .image_gallery import PreviewRead
 
-        Args:
-            source: 图片本地路径（可能已失效，None/空串跳过）。
-            data_uri: base64 data URI（source 无效时的兜底来源）。
-        """
-        pixmap = QPixmap()
-        if source:
-            pixmap.load(source)
-        elif data_uri:
-            pixmap.loadFromData(QByteArray.fromBase64(data_uri.split("base64,", 1)[-1].encode("ascii")))
-        if pixmap.isNull():
+        token = object()
+        self.window()._message_preview_token = token
+        self._preview_target = (token, source, data_uri, url)
+        if self.__dict__.get("_preview_read") is None:
+            self._preview_read = PreviewRead(source, data_uri)
+            self._preview_read.start(self._preview_ready)
+
+    @pyqtSlot(QImage)
+    def _preview_ready(self, image):
+        job = self.__dict__.pop("_preview_read", None)
+        target = self.__dict__.pop("_preview_target", None)
+        if not job or not target or not self.isVisible():
             return
-        _show_image_preview(pixmap, parent=self.window(), gallery_source=source or data_uri)
+        token, source, data_uri, url = target
+        owner = self.window()
+        if getattr(owner, "_message_preview_token", None) is not token:
+            return
+        if (job.path, job.data_uri) != (source, data_uri):
+            self._show_image_dialog(source, data_uri, url=url)
+            return
+        if image.isNull():
+            if url:
+                self._open_url_external(url)
+            else:
+                from ..qt.info_bar import InfoBar
+
+                InfoBar.warning(title="无法预览图片", content=job.error or "图片解码失败", parent=owner)
+            return
+        _show_image_preview(QPixmap.fromImage(image), parent=owner, gallery_source=url or source or data_uri)
 
     def _ensure_user_viewer(self) -> None:
         """懒创建用户气泡 PlainTextViewer（修 #2）。
@@ -3121,24 +3135,15 @@ class MessageCard(SimpleCardWidget):
         self._retry_wait_label.setText(text)
 
     def _on_preview_image(self, image_url: str):
-        """正文图片点击 → 内置预览（可滚轮缩放）。
-
-        原先直接 QDesktopServices.openUrl 交给系统默认程序：跳出应用、体验割裂，
-        且 data:/qrc: 的 src 交给 openUrl 后实际无响应。改为：
-          file:// / 绝对本地路径 / data:image → 同步解码后立即预览
-          http(s)://                          → 异步下载后预览（P1 已启用磁盘
-                                                HTTP 缓存，命中即几乎无等待）
-          qrc:/ 等                            → 回退原行为
-        任一步失败都回退 openUrl，保证不比改动前差。
-        """
-        if not image_url or image_url.startswith("qrc:/"):
-            self._open_url_external(image_url)
+        """本地图片和内嵌原图共用附件的后台解码，远程地址走原有下载路径。"""
+        if image_url and image_url.startswith("data:image"):
+            self._show_image_dialog(None, image_url, url=image_url)
             return
-        pixmap = _decode_image_url_to_pixmap(image_url)
-        if pixmap is not None and not pixmap.isNull():
-            _show_image_preview(pixmap, parent=self.window(), gallery_source=image_url)
+        if image_url and (image_url.startswith("file://") or os.path.isabs(image_url)):
+            path = QUrl(image_url).toLocalFile() if image_url.startswith("file://") else image_url
+            self._show_image_dialog(path, None, url=image_url)
             return
-        if image_url.startswith(("http://", "https://")):
+        if image_url and image_url.startswith(("http://", "https://")):
             _download_and_preview(image_url, self.window())
             return
         self._open_url_external(image_url)
@@ -4560,6 +4565,7 @@ class MessageCard(SimpleCardWidget):
         super().enterEvent(event)
 
     def hideEvent(self, event):
+        self.__dict__.pop("_preview_target", None)
         self._stop_existing_timer("_anim_timer")
         if self.role == "user" and self._user_action_btns is not None:
             self._user_action_btns.hide()
@@ -7454,6 +7460,7 @@ class MessageCard(SimpleCardWidget):
         清理 MessageCard 持有的资源，防止内存泄漏。
         应该在删除卡片前调用，或者在 closeEvent 中自动调用。
         """
+        self.__dict__.pop("_preview_target", None)
         # N8：footer provider 健康状态随会话结束/卡片销毁清零
         if hasattr(self, "_view_entries"):
             self._view_entries.clear()

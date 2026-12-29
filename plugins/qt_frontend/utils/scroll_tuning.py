@@ -27,8 +27,15 @@ import time
 from collections import deque
 
 from PyQt5.QtCore import QElapsedTimer, QEvent, QObject, Qt, QTimer
+from PyQt5.QtGui import QMoveEvent
 from PyQt5.QtWidgets import (
-    QAbstractItemView, QAbstractScrollArea, QApplication, QHeaderView, QPlainTextEdit, QScrollArea, QTextEdit,
+    QAbstractItemView,
+    QAbstractScrollArea,
+    QApplication,
+    QHeaderView,
+    QPlainTextEdit,
+    QScrollArea,
+    QTextEdit,
 )
 
 _DEFAULT_STEP_RATIO = 1.5
@@ -87,12 +94,18 @@ def ensure_wheel_filter(area):
     flt = getattr(area, _INSTALLED_ATTR, None)
     if flt is not None:
         return flt
-    if not isinstance(area, (QScrollArea, QAbstractItemView, QTextEdit, QPlainTextEdit)) or isinstance(area, QHeaderView):
+    if not isinstance(area, (QScrollArea, QAbstractItemView, QTextEdit, QPlainTextEdit)) or isinstance(
+        area, QHeaderView
+    ):
         return None
     bar = area.verticalScrollBar()
     if bar is None or bar.maximum() <= bar.minimum() or hasattr(type(area).wheelEvent, "__code__"):
         return None
+    at_bottom = bar.value() == bar.maximum()
     install_fast_wheel(area, native_scrollbar=False)
+    # 原生列表第一次由逐行切换到逐像素时，最后一行可能只有部分可见。
+    if at_bottom and isinstance(area, QAbstractItemView):
+        bar.setValue(bar.maximum())
     return getattr(area, _INSTALLED_ATTR, None)
 
 
@@ -179,8 +192,11 @@ class _FastWheelFilter(QObject):
             kind = a1.type()
             if kind == QEvent.Type.Wheel:
                 return self.handle_wheel(a1)
-            if kind in (QEvent.Type.Hide, QEvent.Type.Resize) and self._elastic is not None:
-                self._elastic.cancel()
+            if self._elastic is not None:
+                if kind in (QEvent.Type.Hide, QEvent.Type.Resize):
+                    self._elastic.cancel()
+                elif kind == QEvent.Type.Move and isinstance(a1, QMoveEvent):
+                    self._elastic.viewport_moved(a1.pos().y())
             if kind == QEvent.Type.Hide:
                 self._frac = 0.0
                 if self._anim_bar is not None:

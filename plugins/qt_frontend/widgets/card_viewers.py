@@ -68,6 +68,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from .long_message import LONG_MESSAGE_CHARS, LongMessageEdit, ReadingScrollBar
 from .rounded_menu import ActionMenu
 from ..qt.controls import (
     TransparentToolButton,
@@ -7615,7 +7616,7 @@ class CodeWebViewer(ServoView):
                     st.live = st.node = null;
                 }};
                 // Python 侧入口：增量进缓冲，由 _v2LiveStep 按帧揭示
-                window._v2LiveAppend = function (containerId, key, text, reasoning) {{
+                window._v2LiveAppend = function (containerId, key, text, reasoning, settling = false) {{
                     var st = window._v2tw;
                     if (!st || !text) return false;
                     // 换块（正式化推进 / 首帧）：旧缓冲属于上一个节点，先落地
@@ -7627,7 +7628,8 @@ class CodeWebViewer(ServoView):
                     }}
                     st.reasoning = !!reasoning;
                     st.buf += text;
-                    if ((window._dfxMotion || matchMedia('(prefers-reduced-motion: reduce)')).matches) {{
+                    if (document.documentElement.hasAttribute('data-reduce-motion') ||
+                        (window._dfxMotion || matchMedia('(prefers-reduced-motion: reduce)')).matches) {{
                         window._v2LiveFlush();
                         reportHeightDebounced();
                         return true;
@@ -7644,7 +7646,12 @@ class CodeWebViewer(ServoView):
                     st.arrival = now;
                     // 对孤立突发和连续小包使用不同的时钟。持续到达时根据积压
                     // 自适应赶上输入，单个大段则保留可辨认的前几步。
-                    if (!st.raf) {{
+                    if (settling) {{
+                        // 终态替换节点会清空 arrival。正文已经可见时接续当前进度，
+                        // 不再让剩余几行经历首包起步和第二次长达 480ms 的追赶。
+                        st.rampUntil = 0;
+                        st.drainBy = now + Math.min({Animations.HOVER_MS}, st.buf.length * 3);
+                    }} else if (!st.raf) {{
                         const burst = st.buf.length >= 48 && (gap > 250 || st.last === 0);
                         st.rampUntil = burst ? now + 85 : 0;
                         st.drainBy = burst ? now + Math.min(480, 160 + Math.sqrt(st.buf.length) * 17) : 0;
@@ -7724,7 +7731,7 @@ class CodeWebViewer(ServoView):
                     return live?.textContent.length || 0;
                 }}
                 // 消费旧尾段已显示的字数；格式节点保存原位，组件子树完整交给各自的初始化器。
-                function revealProse(root, shown, containerId, key, first = root.firstChild) {{
+                function revealProse(root, shown, containerId, key, first = root.firstChild, settling = false) {{
                     const allowed = 'p,strong,b,em,i,a,code,br,del,h1,h2,h3,h4,h5,h6,ul,ol,li,blockquote';
                     const targets = [];
                     const pending = [];
@@ -7751,7 +7758,7 @@ class CodeWebViewer(ServoView):
                     if (pending.length) {{
                         const st = window._v2tw;
                         st.richTargets = targets.reverse().concat(st.richTargets);
-                        window._v2LiveAppend(containerId, key, pending.join(''), false);
+                        window._v2LiveAppend(containerId, key, pending.join(''), false, settling);
                     }}
                     return shown;
                 }}
@@ -12154,11 +12161,12 @@ class CodeWebViewer(ServoView):
             js.append(f"reportHeight(true,true,{tail_band});" if tail_band else "reportHeight(true,true);")
         if (finishing_key or fresh_prose) and target:
             final_key = json.dumps(target.key).decode("utf-8")
+            settling = "false" if self._streaming else "_shownAtFinish > 0"
             js.append(
                 f"var _finished=window._v2LiveNode('content-placeholder',{final_key});"
                 "if (_finished && _shownAtFinish !== undefined && _finished.textContent.length > _shownAtFinish) {"
                 f"beginTailReveal('content-placeholder',{final_key},_finished);"
-                f"revealProse(_finished,_shownAtFinish,'content-placeholder',{final_key});"
+                f"revealProse(_finished,_shownAtFinish,'content-placeholder',{final_key},undefined,{settling});"
                 "}"
             )
         if self.__dict__.get("_retained_handoff") and self._streaming:
@@ -14778,7 +14786,20 @@ class PlainTextViewer(QWidget):
         layout.setContentsMargins(8, 6, 8, 2)
         layout.setSpacing(0)
 
-        self.text_edit = QTextEdit(self)
+        self._create_editor(long_text=False)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setMinimumHeight(40)
+        self.setMaximumHeight(self.MAX_HEIGHT)
+
+    def _create_editor(self, *, long_text):
+        old = getattr(self, "text_edit", None)
+        layout = self.layout()
+        if old is not None:
+            layout.removeWidget(old)
+            old.hide()
+            old.deleteLater()
+            self._mention_object = None
+        self.text_edit = LongMessageEdit(self) if long_text else QTextEdit(self)
         self.text_edit.setReadOnly(True)
         # [P0] 追加路径防 undo 栈膨胀：流式每 chunk 一次 insertText 会逐条入栈，
         # 只读展示卡永不撤销，关闭后 QTextDocument 不再保留 undo step
@@ -14791,7 +14812,7 @@ class PlainTextViewer(QWidget):
         self.text_edit.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         # 气泡内禁横向滚动：超宽行强制软换行（达上限自动折行，不出横向滚动条）
         self.text_edit.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.text_edit.setLineWrapMode(QTextEdit.WidgetWidth)
+        self.text_edit.setLineWrapMode(self.text_edit.WidgetWidth)
         self._scrollbar_styled = False
         self._apply_text_style()
         # step_ratio 1.0 = Qt 原生速度（20px×3 行×1.0 = 60px/格，约 5 格翻一屏）；
@@ -14799,11 +14820,6 @@ class PlainTextViewer(QWidget):
         # 气泡滚到边界后由统一滚轮处理器续滚消息列表。
         install_fast_wheel(self.text_edit, step_ratio=1.0, native_scrollbar=False)
         layout.addWidget(self.text_edit)
-
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.setMinimumHeight(40)
-        # 用户消息卡片最大高度：超出后由 QTextEdit 内部滚动条处理滚动
-        self.setMaximumHeight(self.MAX_HEIGHT)
 
     #: 气泡里行内文件名的最大像素宽度（输入框完整显示，气泡仍限制宽度避免顶开排版）
     MENTION_MAX_TEXT_WIDTH = 300
@@ -14858,7 +14874,7 @@ class PlainTextViewer(QWidget):
         font_css = chat_font_css()
         text_color = Colors.USER_CARD_TEXT
         self.text_edit.setStyleSheet(f"""
-            QTextEdit {{
+            QTextEdit, QPlainTextEdit {{
                 background: transparent;
                 border: none;
                 {font_css}
@@ -14878,6 +14894,9 @@ class PlainTextViewer(QWidget):
     def _style_scrollbar(self):
         if self.text_edit is None or (bar := self.text_edit.verticalScrollBar()) is None:
             return
+        if not isinstance(bar, ReadingScrollBar):
+            bar = ReadingScrollBar(self.text_edit)
+            self.text_edit.setVerticalScrollBar(bar)
         bar.setAutoFillBackground(False)
         style = get_unified_scrollbar_style(6)
         if bar.styleSheet() != style:
@@ -14897,6 +14916,10 @@ class PlainTextViewer(QWidget):
         self._stream_base_w = None  # 字体变化 → 折行/宽度结论失效，增量基线作废
 
     def append_chunk(self, text: str):
+        # 用户卡一般只追加一次完整的提问，超长纯文本和历史恢复共用同一排版路径。
+        if not self._segments and len(self._text) + len(text) >= LONG_MESSAGE_CHARS:
+            self.set_text(self._text + text)
+            return
         # [P0] 增量插入：只把新 suffix 追加到文档末尾（O(新增)），替代旧版
         # setPlainText 全量替换（O(全文) 重建文档 + 重排版）。
         # ⚠️ 历史背景：此路线曾因 offscreen 段错误搁置（11620 旧注），本轮带
@@ -15005,6 +15028,13 @@ class PlainTextViewer(QWidget):
         # [PERF] 文本被整体替换（可能变短）→ “超高”结论不再必然成立，失效单调缓存
         self._tall_cap = 0
         self._stream_base_w = None  # 宽度自适应语义随文本重置，待全量重定基线
+        long_text = not segments and len(text) >= LONG_MESSAGE_CHARS
+        if isinstance(self.text_edit, LongMessageEdit) != long_text:
+            self._create_editor(long_text=long_text)
+        if isinstance(self.text_edit, LongMessageEdit):
+            self._schedule_update_height(immediate=True)
+            self.text_edit.set_source(text)
+            return
         self._fill_document(self.text_edit.document())
         # 设置文档宽度以确保正确计算换行
         vp_width = self.text_edit.viewport().width()
@@ -15365,6 +15395,9 @@ class PlainTextViewer(QWidget):
 
         clipboard = QApplication.clipboard()
         if copy_selection:
+            if isinstance(self.text_edit, LongMessageEdit) and self.text_edit.textCursor().hasSelection():
+                clipboard.setText(self.text_edit.selected_source())
+                return
             cursor = self.text_edit.textCursor()
             selected = cursor.selectedText()
             if selected:

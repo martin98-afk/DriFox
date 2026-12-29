@@ -167,6 +167,18 @@ class InfoBarManager(QObject):
         self._follow = QTimer(self)
         self._follow.setInterval(80)
         self._follow.timeout.connect(self._follow_content)
+        from ..utils.theme_manager import theme_manager
+
+        # 生命周期与位置管理器一致。短时间发布大量通知也只登记一个主题回调。
+        theme_manager.register_refresh_target(self)
+
+    def refresh_theme(self):
+        for parent, group in tuple(self.infoBars.items()):
+            if sip.isdeleted(parent):
+                continue
+            for bar in tuple(group):
+                if not sip.isdeleted(bar):
+                    bar.refresh_theme()
 
     def _follow_content(self):
         for parent, group in list(self.infoBars.items()):
@@ -234,8 +246,12 @@ class InfoBarManager(QObject):
                 offset = 8
         previous = None
         limit = max(120, area.width() - (16 if group.area else 28))
+        # 侧栏或工作台仅平移内容区时无需再次测量所有通知的文字。
+        size_changed = previous_area != group.area and (
+            previous_area is None or group.area is None or previous_area.size() != group.area.size()
+        )
         for bar in group:
-            if bar is entering or bar is changed or limit != bar.maximumWidth() or previous_area != group.area:
+            if bar is entering or bar is changed or limit != bar.maximumWidth() or size_changed:
                 bar._fit(limit, max(80, area.height() - 16) if group.area else None)
         # 常驻确认按请求顺序展示，其余优先展示最近的反馈，避免上下两端同时挤出内容区。
         visible = set(group)
@@ -323,8 +339,6 @@ class InfoBar(QFrame):
         parent=None,
     ):
         super().__init__(parent)
-        from ..utils.design_tokens import CardStyles, Colors, font_size_css
-
         # 主窗口的上下提示共享同一内容区，分开堆叠在窄窗口里会相互遮住。
         if position != InfoBarPosition.NONE and hasattr(parent, "notification_area"):
             position = InfoBarPosition.BOTTOM
@@ -339,28 +353,11 @@ class InfoBar(QFrame):
         self.duration = duration
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setObjectName("drifoxNotification")
-        edge = {
-            InfoBarIcon.ERROR: Colors.ERROR,
-            InfoBarIcon.WARNING: Colors.WARNING,
-            InfoBarIcon.SUCCESS: Colors.SUCCESS,
-        }.get(icon, Colors.SYSTEM_ACCENT)
-        self.setStyleSheet(
-            CardStyles.floating("#drifoxNotification", alpha=255)
-            + f"""
-            #drifoxNotification QLabel {{
-                color: {Colors.TEXT_PRIMARY};
-                background: transparent;
-                {font_size_css(13)}
-            }}
-            #drifoxNotification QLabel#notificationDetail {{ color: {Colors.TEXT_SECONDARY}; }}
-        """
-        )
         row = QHBoxLayout(self)
         row.setContentsMargins(12, 10, 10, 10)
         row.setSpacing(10)
         self.iconWidget = InfoIconWidget(icon, self)
-        if isinstance(icon, InfoBarIcon):
-            self.iconWidget.set_tone(edge)
+        self.refresh_theme()
         alignment = Qt.AlignmentFlag.AlignTop if orient == Qt.Orientation.Vertical else Qt.AlignmentFlag.AlignVCenter
         row.addWidget(self.iconWidget, 0, alignment)
         self.widgetLayout = QVBoxLayout() if orient == Qt.Orientation.Vertical else QHBoxLayout()
@@ -389,6 +386,31 @@ class InfoBar(QFrame):
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self._dismiss)
 
+    def refresh_theme(self):
+        from ..utils.design_tokens import CardStyles, Colors, font_size_css, set_style_sheet_if_changed
+
+        icon = self._notice_icon
+        edge = {
+            InfoBarIcon.ERROR: Colors.ERROR,
+            InfoBarIcon.WARNING: Colors.WARNING,
+            InfoBarIcon.SUCCESS: Colors.SUCCESS,
+        }.get(icon, Colors.SYSTEM_ACCENT)
+        set_style_sheet_if_changed(
+            self,
+            CardStyles.floating("#drifoxNotification", alpha=255)
+            + f"""
+            #drifoxNotification QLabel {{
+                color: {Colors.TEXT_PRIMARY};
+                background: transparent;
+                {font_size_css(13)}
+            }}
+            #drifoxNotification QLabel#notificationDetail {{ color: {Colors.TEXT_SECONDARY}; }}
+        """
+        )
+        if isinstance(icon, InfoBarIcon):
+            self.iconWidget.set_tone(edge)
+            self.iconWidget.update()
+
     def _fit(self, limit, available):
         self.setMaximumWidth(limit)
         if available and not self._horizontal:
@@ -396,7 +418,16 @@ class InfoBar(QFrame):
             self.iconWidget.setVisible(limit >= 320)
         if available and self._horizontal and self.widgetLayout.count() == 2:
             # 窄栏里标题与正文上下排列，避免标题被挤成逐字竖排。
-            stacked = (self._action is not None or limit < 460) and self.titleLabel.text() and self.contentLabel.text()
+            fixed = 64 + (34 if self._closable and self.duration <= 0 else 0)
+            stacked = (
+                self.titleLabel.text()
+                and self.contentLabel.text()
+                and (
+                    self._action is not None
+                    or limit < 460
+                    or self.titleLabel.sizeHint().width() + self.contentLabel.sizeHint().width() + fixed > limit
+                )
+            )
             self.widgetLayout.setDirection(QBoxLayout.TopToBottom if stacked else QBoxLayout.LeftToRight)
             self.widgetLayout.setSpacing(4 if stacked else 8)
         preferred = self.sizeHint()

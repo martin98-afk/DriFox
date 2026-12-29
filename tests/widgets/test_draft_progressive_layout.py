@@ -131,3 +131,41 @@ def test_hidden_draft_resumes_without_moving_first_frame(editor, qtbot):
     assert not before.isNull() and edit.textCursor().atEnd()
     qtbot.waitUntil(lambda: doc.begin().isVisible(), timeout=5000)
     assert frame() == before and doc.toPlainText() == text
+
+
+@pytest.mark.parametrize(
+    ("head", "paths", "objects"),
+    [("dev@example.org [[0]]", [], 0), ("🦊 [[资料.txt]]", ["/tmp/资料.txt"], 1), ("@助手 任务", [], 1)],
+)
+def test_history_with_inline_content_keeps_first_paint_small(editor, qtbot, monkeypatch, head, paths, objects):
+    edit = editor.input_area
+    monkeypatch.setattr(edit, "_collect_assistant_name_colors", lambda: {"助手": "#356ac9"})
+    text = head + "\n" + _log("甲") + "\n" + head + " 末尾"
+    edit.load_history([dict(text=text, attachments=paths * 2)])
+    qtbot.keyClick(edit, Qt.Key.Key_Up)
+    doc = edit.document()
+    assert not doc.begin().isVisible() and doc.lastBlock().isVisible()
+    assert doc.toRawText().count("\ufffc") == objects * 2
+    assert edit.textCursor().atEnd() and edit.cursorRect().intersects(edit.viewport().rect())
+    assert edit.toPlainText() == text
+    edit.insertPlainText("！")
+    edit.undo()
+    assert edit.toPlainText() == text
+    edit.moveCursor(QTextCursor.Start)
+    assert doc.begin().isVisible() and edit.cursorRect().intersects(edit.viewport().rect())
+    assert not doc.findBlockByNumber(1200).isVisible()
+    qtbot.waitUntil(lambda: doc.findBlockByNumber(1200).isVisible(), timeout=5000)
+    assert edit.toPlainText() == text and doc.toRawText().count("\ufffc") == objects * 2
+
+
+def test_switch_away_during_inline_draft_restore(editor, qtbot):
+    edit = editor.input_area
+    editor._input_draft_texts = {"sid-a": "[[example]]\n" + _log("甲"), "sid-b": "别的草稿"}
+    for session in ("sid-a", "sid-b", "sid-a"):
+        editor._current_session_id = session
+        editor._restore_input_draft_for_session(session)
+        assert edit.document().begin().isVisible() == (session == "sid-b")
+        assert edit.toPlainText() == editor._input_draft_texts[session]
+        assert edit.textCursor().atEnd()
+    qtbot.waitUntil(lambda: edit.document().begin().isVisible(), timeout=5000)
+    assert edit.cursorRect().intersects(edit.viewport().rect())

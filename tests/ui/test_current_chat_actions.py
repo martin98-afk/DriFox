@@ -77,11 +77,13 @@ def test_session_title_and_menu_follow_workbench_toggle(ui_session, ui_app, qtbo
         assert title.isVisible()
         title_rect = QRect(title.mapToGlobal(QPoint()), title.size())
         viewport = chat.chat_scroll_area.viewport()
+        # 全高视口延伸到标题背后。校验首条消息的实际布局起点，避免正文被顶行遮挡。
+        inset = chat.chat_layout.contentsMargins().top()
+        assert inset == chat._session_bar.message_overlap > chat._session_bar.height()
+        assert viewport.mapToGlobal(QPoint(0, inset)).y() > title_rect.bottom()
         if tm.titleBar._is_mac:
             assert chat._session_bar.isAncestorOf(title)
             assert chat._session_bar.title_row.parentWidget() is chat._session_bar
-            assert chat._session_bar.message_overlap == 0
-            assert viewport.mapToGlobal(QPoint()).y() > title_rect.bottom()
             for control in (toggle, button, tm.titleBar._sidebar_btn):
                 for point in (control.rect().center(), control.rect().topLeft() + QPoint(2, 2)):
                     assert tm.childAt(control.mapTo(tm, point)) is control
@@ -90,8 +92,6 @@ def test_session_title_and_menu_follow_workbench_toggle(ui_session, ui_app, qtbo
             header = chat._session_bar
             assert header.isAncestorOf(title)
             assert header.rect().contains(header.mapFromGlobal(title_rect.center()))
-            assert title_rect.bottom() < viewport.mapToGlobal(QPoint()).y()
-            assert chat._session_bar.message_overlap == 0
             assert tm._chat_frame.rect().contains(tm._chat_frame.mapFromGlobal(title_rect.center()))
         assert button.parentWidget() is chat.title_edit
         menu_right = button.mapToGlobal(button.rect().topRight()).x()

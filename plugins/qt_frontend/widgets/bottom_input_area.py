@@ -293,6 +293,7 @@ class SendableTextEdit(TextEdit):
     imageReferenceReplaced = pyqtSignal(str, str)
     files_dropped = pyqtSignal(list)  # list[str] 拖入/粘贴的文件路径
     paste_image_saved = pyqtSignal(str)  # 粘贴图片后台落盘完成（跨线程刷新附件芯片用）
+    historyPositionChanged = pyqtSignal(int, int)  # 回看位置（1 为最近一条，0 为退出）、总数
     enteringHistoryMode = pyqtSignal()  # 即将进入历史浏览模式（main_widget 需保存当前附件）
     historyAttachmentsRestored = pyqtSignal(list)  # 恢复附件路径列表
     historyModeExited = pyqtSignal()  # 退出历史浏览模式（main_widget 从备份恢复附件）
@@ -1067,8 +1068,6 @@ class SendableTextEdit(TextEdit):
             and not self._ime_composing
             and len(text) >= 65536
             and text.count("\n") >= 256
-            and "[[" not in text
-            and "@" not in text
         ):
             if draft_layout is None:
                 from .draft_layout import DraftLayout
@@ -2133,7 +2132,7 @@ class SendableTextEdit(TextEdit):
                 # 兼容旧数据：纯字符串转为 dict
                 processed.append({"text": str(item), "attachments": []})
         self._history_list = processed
-        self._history_index = -1
+        self._reset_history_mode()
 
     def _enter_history_mode(self):
         """进入历史浏览模式：保存当前文本和附件，加载最新一条"""
@@ -2165,11 +2164,7 @@ class SendableTextEdit(TextEdit):
                 self._suppress_slash_trigger = self._history_working_line.strip().startswith("/")
                 self.setPlainText(self._history_working_line)
                 self.historyModeExited.emit()
-                cursor = self.textCursor()
-                cursor.movePosition(QTextCursor.End)
-                self.setTextCursor(cursor)
-                return
-            if self._history_index < len(self._history_list):
+            elif self._history_index < len(self._history_list):
                 entry = self._history_list[self._history_index]
                 text = entry["text"]
                 self._suppress_slash_trigger = text.strip().startswith("/")
@@ -2177,15 +2172,17 @@ class SendableTextEdit(TextEdit):
                 # [[basename]] 字面占位符转回 inline 胶囊（依条目附件路径还原）
                 self.convert_placeholders_to_mentions(entry.get("attachments", []))
                 self.historyAttachmentsRestored.emit(entry.get("attachments", []))
-                # 光标置尾（追加编辑模式）：旧实现全选是为了「直接打字替换整条」，
-                # 但代价是用户在恢复内容上键入第一个字符（如 @）即静默清空全部
-                # 正文（2026-09-16 回溯发送乱码根因之一），置尾更符合「找回历史
-                # 消息继续改」的真实意图
-                cursor = self.textCursor()
-                cursor.movePosition(QTextCursor.End)
-                self.setTextCursor(cursor)
+            # 回看和退出都在末尾继续编辑，不能全选后让首个按键清空正文。
+            self.moveCursor(QTextCursor.End)
         finally:
             self._setting_history_text = False
+        self.historyPositionChanged.emit(self._history_index + 1, len(self._history_list))
+
+    def return_from_history(self):
+        """键盘和工具栏共用，恢复进入回看之前的正文和附件。"""
+        if self._history_index >= 0:
+            self._history_index = -1
+            self._set_history_text()
 
     def _navigate_history(self, direction: int):
         """方向导航：1 = 更旧（Up），-1 = 更新（Down）"""
@@ -2206,8 +2203,7 @@ class SendableTextEdit(TextEdit):
 
         if new_index < 0:
             # 超过最新条目 → 退出浏览模式，恢复 working line
-            self._history_index = -1
-            self._set_history_text()
+            self.return_from_history()
             return
 
         self._history_index = new_index
@@ -2222,7 +2218,9 @@ class SendableTextEdit(TextEdit):
                                编辑文本时不清（chip 转为工作附件保持可见），
                                仅外部主动清空时传 True。
         """
-        self._history_index = -1
+        if self._history_index >= 0:
+            self._history_index = -1
+            self.historyPositionChanged.emit(0, len(self._history_list))
         if clear_attachments:
             self.historyAttachmentsRestored.emit([])
 
@@ -2441,7 +2439,12 @@ class SendableTextEdit(TextEdit):
         快照不变。
         """
         from .attachment_media import is_media
-        raw = super().toPlainText()
+        # 刚写入的纯文本快照已按 Qt 规则规范化。含对象时仍需原始坐标。
+        snapshot = self._plain_snapshot
+        if snapshot and snapshot[0] is self.document() and snapshot[1] == snapshot[0].revision() and snapshot[4] is None:
+            raw = snapshot[3]
+        else:
+            raw = super().toPlainText()
         name_colors = self._collect_assistant_name_colors() if "@" in raw else {}
         if not attachments and not name_colors:
             return
@@ -2470,6 +2473,8 @@ class SendableTextEdit(TextEdit):
         cursor = QTextCursor(self.document())
         syncing = self._syncing_attachments
         self._syncing_attachments = True
+        layout = self.__dict__.get("_draft_layout")
+        rows = self.document().blockCount() if layout and layout.tail_row else 0
         cursor.beginEditBlock()
         try:
             for start, end, fmt in reversed(list(_qt_spans(raw, spans))):
@@ -2480,7 +2485,10 @@ class SendableTextEdit(TextEdit):
                 else:
                     cursor.insertText(_OBJECT_REPLACEMENT, fmt)
         finally:
-            cursor.endEditBlock()
+            if rows:
+                layout.commit_mentions(cursor, rows)
+            else:
+                cursor.endEditBlock()
             self._syncing_attachments = syncing
 
     def _collect_assistant_name_colors(self) -> dict[str, str]:
@@ -2858,8 +2866,7 @@ class SendableTextEdit(TextEdit):
         in_history_mode = self._history_index >= 0
         if in_history_mode and event.key() == Qt.Key_Escape and not event.modifiers():
             # 无论回看了多少条，都能一步回到进入历史前的正文和附件。
-            self._history_index = -1
-            self._set_history_text()
+            self.return_from_history()
             event.accept()
             return
 
@@ -3605,6 +3612,8 @@ class SendableTextEdit(TextEdit):
         # （见 focusOutEvent），这样点击卡片项或在输入框内继续编辑时卡片仍可见。
         if self._history_index >= 0:
             self._reset_history_mode()
+            # 点击采用这条历史时正文没变，Qt 不会再发 textChanged。
+            self.draftTextChanged.emit(self.toPlainText())
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event):

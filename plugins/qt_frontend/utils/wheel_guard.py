@@ -32,7 +32,7 @@ from .ui_event_guard import install_event_guard
 
 
 class _SpinBoxWheelGuard(QObject):
-    """应用级事件过滤器：SpinBox 的滚轮转给外层滚动区。"""
+    """应用级滚轮入口，保留数字框防误改行为。"""
 
     def eventFilter(self, a0, a1):  # noqa: N802 - Qt 回调
         obj, event = a0, a1
