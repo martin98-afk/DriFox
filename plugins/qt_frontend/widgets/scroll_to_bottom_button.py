@@ -224,7 +224,9 @@ class ScrollToBottomButton(QPushButton):
     def paintEvent(self, a0):
         super().paintEvent(a0)
         progress = self._hover.progress
-        if not self._position and progress <= 0 and not self.isDown():
+        # 全高会话在悬停时展示阅读进度，静置时保留简洁的向下箭头。
+        floating = getattr(self.parentWidget(), "_chat_viewport", None) is not None
+        if (floating or not self._position) and progress <= 0 and not self.isDown():
             return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
@@ -261,9 +263,9 @@ class ScrollToBottomButton(QPushButton):
             return
         try:
             geo = anchor.geometry()
-            x = geo.right() - self.width() - _MARGIN_RIGHT
             view = getattr(self.parentWidget(), "_chat_viewport", None)
-            y = geo.bottom() - getattr(view, "bottom", 0) - self.height() - _MARGIN_BOTTOM
+            x = geo.right() - self.width() - (11 if view else _MARGIN_RIGHT)
+            y = geo.bottom() - getattr(view, "bottom", 0) - self.height() - (9 if view else _MARGIN_BOTTOM)
             self.move(max(0, x), max(0, y))
             self.raise_()
         except RuntimeError:

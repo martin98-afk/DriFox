@@ -537,8 +537,8 @@ def test_welcome_motion_interruption_and_first_send(ui_app, qtbot, monkeypatch):
         qtbot.waitUntil(lambda: footer.height() == footer.sizeHint().height())
         home = composer.geometry()
         assert composer.layout().contentsMargins().bottom() == 4
-        assert not window._chat_viewport._top_fade.isVisible()
-        assert not window._chat_viewport._bottom_fade.isVisible()
+        assert not window.chat_scroll_area.viewport().graphicsEffect().isEnabled()
+        assert not window._chat_viewport._solid_fade.isVisible()
         card.set_welcome_mode("motion-demo")
         assert footer._outgoing is not None
         footer._motion.pause()

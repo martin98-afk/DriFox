@@ -54,6 +54,8 @@ SELF_WRITE_GUARD_S = 0.08
 
 def write_viewer_height(card: "MessageCard", height: int) -> None:
     """在控件真正落高时解除占位并记账，供同步提交和批量提交共用。"""
+    if card.viewer is None:
+        return
     unpin = getattr(card, "_unpin_layout_height", None)
     if callable(unpin):
         unpin()
@@ -82,6 +84,7 @@ class HeightCommitBatch:
         follow_bottom_fn: Callable[[], bool],
         programmatic_scroll_fn: Optional[Callable[[], contextlib.AbstractContextManager]] = None,
         reading_card_fn: Callable[[], QWidget | None] | None = None,
+        reading_bounds_fn: Callable[[int], tuple[int, int]] | None = None,
     ):
         self._sa = scroll_area
         self._container = container
@@ -89,6 +92,7 @@ class HeightCommitBatch:
         # T9 away-set 死锁修复：程序滚动豁免上下文工厂（None 兼容测试桩）
         self._prog_ctx = programmatic_scroll_fn
         self._reading_card = reading_card_fn
+        self._reading_bounds = reading_bounds_fn
         self._pending: dict[int, tuple["MessageCard", QWidget | None, int]] = {}
         self._scheduled = False
         self._active = False
@@ -200,7 +204,7 @@ class HeightCommitBatch:
                     if layout is not None:
                         layout.activate()
                         alignment = layout.alignment()
-                        QApplication.sendEvent(self._sa, QEvent(QEvent.LayoutRequest))
+                        QApplication.sendEvent(self._sa, QEvent(QEvent.Type.LayoutRequest))
                         # 卡片或面板收回一屏时 rangeChanged 会把顶对齐切回底对齐。
                         # 同帧按新对齐重排，避免页脚先随滚动条归零、下一帧才归位。
                         if layout.alignment() != alignment:
@@ -231,11 +235,16 @@ class HeightCommitBatch:
         等价于浏览器原生的 scroll anchoring。
         """
         try:
-            top = self._sa.verticalScrollBar().value()
+            origin = self._sa.verticalScrollBar().value()
+            # 标题和输入栏下方仍会绘制消息，但被遮住的卡片不应覆盖真实阅读锚点。
+            if self._reading_bounds:
+                top, bottom = self._reading_bounds(origin)
+            else:
+                top, bottom = origin, origin + self._sa.viewport().height()
             if self._reading_card and (card := self._reading_card()) is not None:
                 # 使用当拍实际偏移，避免顶部估高卡覆盖滚动期间的真实阅读点。
-                if card.y() + card.height() > top and card.y() < top + self._sa.viewport().height():
-                    return card, card.y() - top
+                if card.y() + card.height() > top and card.y() < bottom:
+                    return card, card.y() - origin
             layout = self._container.layout()
             if layout is None:
                 return
@@ -245,8 +254,8 @@ class HeightCommitBatch:
                 if widget is None:
                     continue
                 y = widget.mapTo(self._container, QPoint(0, 0)).y()
-                if y + widget.height() > top:
-                    return widget, y - top
+                if y + widget.height() > top and y < bottom:
+                    return widget, y - origin
         except RuntimeError:
             pass
         return None

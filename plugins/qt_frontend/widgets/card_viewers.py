@@ -14793,8 +14793,8 @@ class PlainTextViewer(QWidget):
         self._apply_text_style()
         # step_ratio 1.0 = Qt 原生速度（20px×3 行×1.0 = 60px/格，约 5 格翻一屏）；
         # 曾用 0.4 压缩重绘，代价是每格 24px、翻一屏要 12 格，与输入框同病。
-        # 到顶/到底放行语义保留：边界冒泡仍靠外层 MessageCard.wheelEvent 接管；
-        # CodeWebViewer 的 Chromium 内部滚动是引擎边界（事件被子进程拦截），维持原状。
+        # Qt 逆序调用事件过滤器。先让气泡消耗可滚动的距离，到边界后再转交消息列表。
+        self.text_edit.viewport().installEventFilter(self)
         install_fast_wheel(self.text_edit, step_ratio=1.0, native_scrollbar=False)
         layout.addWidget(self.text_edit)
 
@@ -14802,6 +14802,19 @@ class PlainTextViewer(QWidget):
         self.setMinimumHeight(40)
         # 用户消息卡片最大高度：超出后由 QTextEdit 内部滚动条处理滚动
         self.setMaximumHeight(self.MAX_HEIGHT)
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.Wheel and obj is self.text_edit.viewport():
+            delta = event.pixelDelta() if not event.pixelDelta().isNull() else event.angleDelta()
+            bar = self.text_edit.verticalScrollBar()
+            if (delta.y() < 0 and bar.value() >= bar.maximum()) or (delta.y() > 0 and bar.value() <= bar.minimum()):
+                # QTextEdit 在触控板手势中途可能继续收到事件，不能依赖 Qt 自动冒泡。
+                node = self.parentWidget()
+                while node is not None and not isinstance(node, QAbstractScrollArea):
+                    node = node.parentWidget()
+                if node is not None and scroll_wheel_to(node, event):
+                    return True
+        return super().eventFilter(obj, event)
 
     #: 气泡里行内文件名的最大像素宽度（输入框完整显示，气泡仍限制宽度避免顶开排版）
     MENTION_MAX_TEXT_WIDTH = 300

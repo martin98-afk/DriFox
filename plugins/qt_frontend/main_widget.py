@@ -3195,6 +3195,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # ── 真实滚动输入标记 ──
         # away 状态机只认滚轮、拖滑块和点击页槽等真实输入。
         if etype == QEvent.Wheel and (event.pixelDelta().y() or event.angleDelta().y()):
+            if (
+                obj is self.__dict__.get("_bottom_input_container")
+                and not self._welcome_layout_active
+                and self.__dict__.get("_chat_viewport") is not None
+                and not obj.contentsRect().marginsRemoved(obj.layout().contentsMargins()).contains(event.pos())
+            ):
+                from .utils.scroll_tuning import scroll_wheel_to
+
+                if scroll_wheel_to(self.chat_scroll_area, event):
+                    return True
             self._mark_user_scroll_input_if_scroll_bar(obj)
         elif etype == QEvent.MouseButtonPress:
             if obj is self.__dict__.get("_branch_widget") and event.button() == Qt.LeftButton:
@@ -4237,9 +4247,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 回复已经露出时保留当前视口，等正文返回位置再决定是否滚动。
         # 同一卡片连续定位也不必重新挂载跳转定时器。
         if role == "user" or target is not self.__dict__.get("_jump_reading_card"):
-            top, bottom = reading_bounds(self)
-            offset = top + 60
+            offset = getattr(self.__dict__.get("_chat_viewport"), "top", 0) + 60
             if role == "assistant" and isinstance(target, MessageCard) and target.isVisible():
+                top, bottom = reading_bounds(self)
                 current = target.y() - self.chat_scroll_area.verticalScrollBar().value()
                 if top + 54 - target.height() < current < bottom:
                     offset = current
@@ -11001,6 +11011,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._should_follow_bottom,
             programmatic_scroll_fn=self._programmatic_scroll,
             reading_card_fn=self._mixed_height_anchor,
+            reading_bounds_fn=lambda origin: reading_bounds(self, origin),
         )
         self._height_batch = batch
         return batch
@@ -13990,10 +14001,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if self._welcome_layout_active == active:
             return
         self._welcome_layout_active = active
-        if self.__dict__.get("_chat_viewport") is not None:
-            # 外层面板另有 6px 留白。首页仍使用原来的居中宽度和工具栏位置。
-            margins = (10, 3, 10, 4) if active else (20, 3, 20, 10)
-            self._bottom_input_layout.setContentsMargins(*margins)
+        if (view := self.__dict__.get("_chat_viewport")) is not None:
+            view.set_welcome_layout(active)
         if active:
             self._welcome_footer.prepare(home=self._initial_welcome_mode() == "sessions")
         else:

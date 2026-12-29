@@ -57,6 +57,15 @@ class UIModule:
 > ⚠️ 覆盖 `input_card` 插件时 `input_area` 必须保持 `SendableTextEdit` 兼容接口
 > （`sendMessageRequested`/`stopMessageRequested` 信号等），宿主其余代码依赖它。
 
+### 会话页的全高消息视口
+
+内置 `title_bar`、`chat_area`、`input_card` 和 `bottom_toolbar` 装配完成后，主窗用 `ChatViewport` 将消息视口延伸到标题和输入框背后。插件替换上述任一模块时保留其布局。欢迎页沿用原有排版。
+
+- 标题、上下卡片、补全和输入区继续由 Qt 布局。可读区随它们的实际高度变化，用于翻页、搜索、提问跳转和阅读锚点。贴底时展开草稿会带着末条消息上移，回看历史时保留当前位置。
+- 实色背景沿用消息列底色在上下边缘绘制渐变。透明背景只衰减视口内容的透明度，保留面板和壁纸颜色。消息不足一屏时关闭渐变。
+- 长提问在气泡内滚动，到达边界后继续同向滚动会交给消息列表。输入框两侧的空白也可滚动对话。列表滑块平时淡出，滚动或悬停时显示，拖动范围延伸至输入框右侧。
+- 回归用例在 `tests/ui/test_session_bar_solid_layout.py`，颜色检查从整窗取样，以便包含父级绘制的真实背景。
+
 ---
 
 ## 4. UIComposition.compose

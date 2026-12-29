@@ -262,6 +262,25 @@ class TestL1HeightCommitBatch:
         offset_after = anchor.mapTo(h.container, QPoint(0, 0)).y() - sb.value()
         assert abs(offset_after - offset_before) <= 2
 
+    def test_height_change_behind_header_keeps_first_readable_card_in_place(self, harness):
+        """拖动落在标题下沿时，上一张卡变高不能再把落点向下推。"""
+        h = harness([200, 84, 400], viewport_height=300, scroll_to=166)
+        previous, reading = h.cards[:2]
+        previous.heightChanged.connect(previous.setFixedHeight)
+        batch = HeightCommitBatch(
+            h.scroll_area,
+            h.container,
+            lambda: False,
+            reading_bounds_fn=lambda origin: (origin + 34, origin + 210),
+        )
+        bar = h.scroll_area.verticalScrollBar()
+        assert reading.y() - bar.value() == 34
+        batch.begin()
+        batch.submit(previous, 254)
+        batch.flush()
+        assert previous.height() == 254
+        assert reading.y() - bar.value() == 34
+
     def test_mixed_anchor_survives_estimate_expansion(self, harness):
         """上沿回复从估高落到正文真实高度，已经显示的下一条回复应留在原位。"""
         h = harness([295, 238, 400], viewport_height=300, scroll_to=210)

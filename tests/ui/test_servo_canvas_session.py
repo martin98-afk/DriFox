@@ -351,6 +351,8 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
                             print("锚点漂移", len(gaps) + 1, index, old[2], y, height, bar.value(), bar.maximum(),
                                   chat._viewport_batch_range(), flush=True)
             gaps.append((time.perf_counter() - before) * 1000)
+            if (active_scene := body.__dict__.get("_session_scene")) and (rows := active_scene.cache):
+                assert rows.used <= rows.budget <= rows._limit
             y, limit = bar.value(), bar.maximum()
             if y != previous_y:
                 phase = direction
@@ -510,8 +512,10 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
             cache = scene.cache
             scroll["rows"] = dict(hits=cache.hits, misses=cache.misses, peak=cache.peak, retained=cache.used,
                                   image_hits=cache.image_hits, bypasses=cache.bypasses)
-            assert not cache.images
-            assert not cache.used and cache.peak <= cache.budget
+            # 滚动时预算按需增长，停稳时 clear() 已还原初始预算，峰值保留。
+            assert not cache.images and not cache.rows and not cache.used
+            assert cache.budget == cache._initial
+            assert cache.peak <= cache._limit
         users = scene.store.users
         scroll["resources"] = dict(
             references=sum(users.values()), unique=len(users),

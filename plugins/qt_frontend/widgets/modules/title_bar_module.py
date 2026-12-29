@@ -256,7 +256,7 @@ class SessionBar(QWidget):
         else:
             self._base_color = None
         if self.viewport_item is not None:
-            self.viewport_item.refresh_theme()
+            self.viewport_item.sync_fade()
         self.update()
 
     def paintEvent(self, event):

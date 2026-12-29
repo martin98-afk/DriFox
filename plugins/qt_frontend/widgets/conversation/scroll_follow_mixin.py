@@ -779,6 +779,8 @@ class ScrollFollowMixin:
         gate = self.__dict__.get("_history_first_paint_controller")
         if gate is not None:
             gate.cancel()
+        if self.__dict__.get("_chat_viewport") is not None:
+            self.chat_scroll_area.verticalScrollBar().reveal_thumb()
         self._user_scroll_input_until = time.monotonic() + hold_ms / 1000.0
 
     def _has_recent_user_scroll_input(self) -> bool:

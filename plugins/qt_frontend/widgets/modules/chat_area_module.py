@@ -21,8 +21,9 @@ PR3 扩展（多区域主题插件基础设施）：
 
 import os
 
-from PyQt5.QtCore import QEvent, Qt
-from PyQt5.QtWidgets import QApplication, QScrollBar, QVBoxLayout
+from PyQt5.QtCore import QEvent, QRectF, Qt, QTimer, QVariantAnimation
+from PyQt5.QtGui import QPainter
+from PyQt5.QtWidgets import QApplication, QScrollBar, QStyle, QStyleOptionSlider, QVBoxLayout
 
 from ...contracts.ui_module import UIModule
 from ...utils.scroll_tuning import install_fast_wheel
@@ -136,11 +137,45 @@ class _ChatScrollBar(QScrollBar):
     """单屏时留下透明的滚动条位置，避免首个溢出帧压窄正文和重画图表。"""
 
     _reading_height = 0
+    _floating = False
+    _opacity = 0.0
 
-    def set_reading_height(self, height):
+    def __init__(self, orientation, parent):
+        super().__init__(orientation, parent)
+        self._idle = QTimer(self)
+        self._idle.setSingleShot(True)
+        self._idle.setInterval(650)
+        self._idle.timeout.connect(self._fade_out)
+        self._motion = QVariantAnimation(self)
+        self._motion.valueChanged.connect(self._set_opacity)
+
+    def set_reading_height(self, height, *, floating):
+        if self._floating != floating:
+            self._floating = floating
+            self._idle.stop()
+            self._motion.stop()
+            self._set_opacity(0.0)
         if self._reading_height != height:
             self._reading_height = height
             self.setPageStep(height)
+
+    def reveal_thumb(self):
+        if self._floating and self.maximum() > self.minimum():
+            self._motion.stop()
+            if self._opacity != 1.0:
+                self._set_opacity(1.0)
+            self._idle.start()
+
+    def _set_opacity(self, opacity):
+        self._opacity = opacity
+        self.update()
+
+    def _fade_out(self):
+        from ...utils.design_tokens import Animations
+        from ...utils.motion import retarget
+
+        if not retarget(self._motion, self._opacity, 0.0, duration=Animations.EXIT_MS):
+            self._set_opacity(0.0)
 
     def sliderChange(self, change):
         # QScrollArea 每次重算滚动范围时都会写入完整视口高度。翻页只跨过可读区，
@@ -150,9 +185,35 @@ class _ChatScrollBar(QScrollBar):
             return
         super().sliderChange(change)
 
-    def paintEvent(self, event):
-        if self.maximum() > self.minimum():
-            super().paintEvent(event)
+    def paintEvent(self, a0):
+        if self.maximum() <= self.minimum():
+            return
+        if not self._floating or self.underMouse() or self.isSliderDown():
+            super().paintEvent(a0)
+            return
+        if not self._opacity:
+            return
+        # 只收窄可见滑块，不改变原生拖动命中区、滚动范围及握点。
+        from ...utils.design_tokens import Colors, qcolor_from_token
+
+        option = QStyleOptionSlider()
+        self.initStyleOption(option)
+        style = self.style()
+        if style is None:
+            return
+        rect = style.subControlRect(
+            QStyle.ComplexControl.CC_ScrollBar, option, QStyle.SubControl.SC_ScrollBarSlider, self
+        )
+        thumb = QRectF(rect)
+        thumb.setWidth(min(4, rect.width()))
+        thumb.moveCenter(QRectF(rect).center())
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setOpacity(self._opacity)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(qcolor_from_token(Colors.SCROLLBAR_HANDLE_BG))
+        painter.drawRoundedRect(thumb, 2, 2)
+        painter.end()
 
 
 def install_chat_scrolling(area):
