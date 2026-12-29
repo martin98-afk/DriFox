@@ -906,8 +906,9 @@ def find_turn_index(messages, turn_id: str) -> int | None:
 
 # 只对字段已知的普通文本跳过工具、轨迹、附件等扩展字段检查。新增字段自动回到完整路径。
 _PLAIN_TEXT_FIELDS = frozenset(
-    {"role", "content", "timestamp", "ts_ms", "_turn_id", "params", "model_name", "provider_name"}
+    {"role", "content", "timestamp", "ts_ms", "_turn_id", "params", "model_name", "provider_name", "_output_phase"}
 )
+_OUTPUT_PHASES = ("process", "final", "stop_continuation")
 
 
 def _restore_legacy_hook(message: dict, normalized: dict, *, include_team_mail: bool) -> None:
@@ -966,6 +967,7 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
         type(message) is dict
         and role in ("user", "assistant")
         and type(raw_content) is str
+        and len(message) <= len(_PLAIN_TEXT_FIELDS)
         and _PLAIN_TEXT_FIELDS.issuperset(message)
     ):
         if role == "assistant" and not raw_content:
@@ -974,6 +976,8 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
         if role == "user":
             params = message.get("params")
             normalized["params"] = dict(params) if isinstance(params, dict) else {}
+        elif message.get("_output_phase") in _OUTPUT_PHASES:
+            normalized["_output_phase"] = message["_output_phase"]
         if message.get("model_name"):
             normalized["model_name"] = str(message["model_name"])
         if role == "assistant" and message.get("provider_name"):
@@ -1029,7 +1033,7 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
             events = [event for item in message["_context_activity"][-8:] if (event := clean_activity(item))]
             if events:
                 normalized["_context_activity"] = events
-        if message.get("_output_phase") in ("process", "final", "stop_continuation"):
+        if message.get("_output_phase") in _OUTPUT_PHASES:
             normalized["_output_phase"] = message["_output_phase"]
         # DeepSeek V4 thinking mode: 保留 reasoning_content
         reasoning = message.get("reasoning_content")
