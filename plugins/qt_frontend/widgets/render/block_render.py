@@ -266,11 +266,22 @@ def _plain_block_html(source: str) -> str | None:
 
 def _convert(md_text: str, ctx: RenderCtx) -> str:
     """markdown 串 → HTML（含代码块包装与图片路径解析）。"""
-    if len(md_text) < 12000 and (plain := _plain_block_html(md_text)) is not None:
+    if (plain := _plain_block_html(md_text)) is not None:
         return plain
     md = _thread_markdown()
     md.reset()
-    html = md.convert(md_text)
+    try:
+        html = md.convert(md_text)
+    finally:
+        # 线程池会长期复用解析器。下一条可能一直走纯文本路径，及时释放上一条的树和源码。
+        md.lines = []
+        md.parser.root = None
+        md.htmlStash.reset()
+        md.references.clear()
+        inline = md.treeprocessors["inline"]
+        if hasattr(inline, "parent_map"):
+            inline.parent_map.clear()
+            inline.stashed_nodes.clear()
     if len(md_text) >= 12000 and threading.current_thread() is not threading.main_thread():
         # 长文解析和代码块包装都是 CPU 密集步骤，在两者之间给 Qt 一次获取 GIL 的机会。
         time.sleep(0.001)

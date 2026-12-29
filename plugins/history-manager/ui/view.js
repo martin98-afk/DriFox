@@ -2637,6 +2637,24 @@ function applyDelta(delta) {
         drifox.rpc('data').then(apply).catch(report);
         return;
     }
+    if (delta.fronts) {
+        // 在副本上依次回放同一拍的续聊和新建。文档已换过列表时直接取权威快照。
+        const rows = state.rows.slice();
+        for (const {remove, drop, row} of delta.fronts) {
+            if (drop ? rows[remove]?.id !== drop : remove !== rows.length) {
+                drifox.rpc('data').then(apply).catch(report);
+                return;
+            }
+            if (drop) rows.splice(remove, 1);
+            rows.unshift(row);
+        }
+        for (const row of rows) {
+            row.selected = !!delta.id && row.id === delta.id;
+            if (delta.edits && Object.hasOwn(delta.edits, row.id)) Object.assign(row, delta.edits[row.id]);
+        }
+        apply({...state, rows, rev:delta.rev, windowId:delta.windowId});
+        return;
+    }
     let regroup = false;
     for (const [id, fields] of Object.entries(delta.edits || {})) {
         const row = stateRowById.get(id);

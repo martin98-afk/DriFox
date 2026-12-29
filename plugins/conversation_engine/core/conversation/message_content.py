@@ -199,12 +199,12 @@ VALID_MESSAGE_ROLES = {"system", "user", "assistant", "tool"}
 # empty alternative，re.sub 在每个字符位置都能匹配成功并执行一次替换，
 # 实测 185KB 普通文本从 1.2ms 涨到 40.6ms（33x），而 make_tool_result_block
 # 在主线程对每条工具结果调用它 → 大输出工具（bash/read）每次完成都卡一拍。
-_SENSITIVE_MARKERS = [
+_SENSITIVE_TAGS = (
     "</think>",
     "</tool>",
     "<tool>",
-    "```",
-]
+)
+_SENSITIVE_MARKERS = (*_SENSITIVE_TAGS, "```")
 
 # 性能优化：预编译正则表达式用于一次性替换所有敏感标记
 _SANITIZE_PATTERN = re.compile('|'.join(re.escape(marker) for marker in _SENSITIVE_MARKERS))
@@ -246,8 +246,10 @@ def _sanitize_rendering_string(text: str) -> str:
     if not text or not isinstance(text, str):
         return str(text) if text is not None else ""
 
-    if "<" not in text and "```" not in text:
-        return text
+    # 源码和 HTML 经常含有普通尖括号。没有完整标签时只需一次字面替换。
+    # 混合标记仍需同时匹配，避免分步删除拼出新标记。
+    if "<" not in text or (len(text) >= 1024 and not any(tag in text for tag in _SENSITIVE_TAGS)):
+        return text.replace("```", "")
     return _SANITIZE_PATTERN.sub("", text)
 
 

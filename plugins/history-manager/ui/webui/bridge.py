@@ -73,11 +73,19 @@ class WebUIBridge(QObject):
             self._queue.pop("delta", None)
         elif event == "delta":
             previous = self._queue.get("delta", {})
-            if previous.get("edits"):
-                merged = dict(previous["edits"])
+            if previous.get("edits") or previous.get("fronts"):
+                payload = dict(payload)
+                merged = dict(previous.get("edits", {}))
+                for change in payload.get("fronts", ()):
+                    # 新插入的是完整行，旧标题补丁不能盖回去。
+                    merged.pop(change["row"]["id"], None)
+                    merged.pop(change["drop"], None)
                 for sid, fields in payload.get("edits", {}).items():
                     merged[sid] = {**merged.get(sid, {}), **fields}
-                payload = {**payload, "edits": merged}
+                if merged:
+                    payload["edits"] = merged
+                if previous.get("fronts"):
+                    payload["fronts"] = previous["fronts"] + payload.get("fronts", [])
                 if "base" in previous:
                     payload["base"] = previous["base"]
         if event == "state" and isinstance(payload, dict):

@@ -1180,6 +1180,41 @@ _BARE_HASH_HEADER_PATTERN = re.compile(
 _HTML_RAW_BLOCK_TAG_RE = re.compile(r"<(style|script)\b", re.IGNORECASE)
 
 
+_MARKDOWN_SPECIAL = re.compile(r"[#<`~]")
+
+
+def _markdown_scan_lines(text: str):
+    """只产出围栏外的候选行和未闭合的开栏标记。闭栏只能顶格出现，整段代码无需拆行。"""
+    start = 0
+    while special := _MARKDOWN_SPECIAL.search(text, start):
+        start = text.rfind("\n", 0, special.start()) + 1
+        end = text.find("\n", special.start())
+        if end < 0:
+            end = len(text)
+        line = text[start:end]
+        opening = _FENCE_MARKER_RE.match(line.lstrip())
+        if not opening:
+            yield start, line, ""
+            start = end + 1
+            continue
+
+        marker = opening.group()
+        prefix = "\n" + marker
+        pos = text.find(prefix, end)
+        while pos >= 0:
+            tail = pos + len(prefix)
+            end = text.find("\n", tail)
+            if end < 0:
+                end = len(text)
+            if end == tail or text[tail:end].isspace():
+                break
+            pos = text.find(prefix, end)
+        if pos < 0:
+            yield start, line, marker
+            return
+        start = end + 1
+
+
 def _escape_bare_hash_headers(md_text: str) -> str:
     """把「裸井号编号」转义成字面 `#`，避免被当成 ATX 标题。
 
@@ -1190,36 +1225,31 @@ def _escape_bare_hash_headers(md_text: str) -> str:
     """
     if "#" not in md_text:
         return md_text
-    out: list = []
-    fence_marker = ""
-    raw_tag = ""  # 非空 = 正处于 <style>/<script> 原样块内
-    for line in md_text.split("\n"):
-        stripped = line.strip()
-        if fence_marker:
-            if line.rstrip() == fence_marker:
-                fence_marker = ""
-            out.append(line)
-            continue
-        if opening := _FENCE_MARKER_RE.match(stripped):
-            fence_marker = opening.group()
-            out.append(line)
-            continue
+    # 无围栏和原样 HTML 时，用多行匹配直接处理密集编号列表。
+    if "<" not in md_text and "```" not in md_text and "~~~" not in md_text:
+        return _BARE_HASH_HEADER_PATTERN.sub(lambda m: m["pre"] + "\\" + m["hashes"], md_text)
+    out = []
+    offset = 0
+    raw_tag = ""
+    for start, line, marker in _markdown_scan_lines(md_text):
+        if marker:
+            break
         if raw_tag:
-            out.append(line)
             if f"</{raw_tag}" in line.lower():
                 raw_tag = ""
             continue
-        _raw_m = _HTML_RAW_BLOCK_TAG_RE.search(line)
-        if _raw_m and f"</{_raw_m.group(1).lower()}" not in line.lower():
-            raw_tag = _raw_m.group(1).lower()
-            out.append(line)
-            continue
-        out.append(
-            _BARE_HASH_HEADER_PATTERN.sub(
-                lambda m: m.group("pre") + "\\" + m.group("hashes"), line
-            )
-        )
-    return "\n".join(out)
+        if "<" in line and (raw := _HTML_RAW_BLOCK_TAG_RE.search(line)):
+            if f"</{raw.group(1).lower()}" not in line.lower():
+                raw_tag = raw.group(1).lower()
+                continue
+        if "#" in line and (match := _BARE_HASH_HEADER_PATTERN.match(line)):
+            cut = start + match.start("hashes")
+            out.extend((md_text[offset:cut], "\\"))
+            offset = cut
+    if not out:
+        return md_text
+    out.append(md_text[offset:])
+    return "".join(out)
 
 
 def _sanitize_incomplete_markdown(md_text: str, *, final: bool = False) -> str:
@@ -1241,17 +1271,9 @@ def _sanitize_incomplete_markdown(md_text: str, *, final: bool = False) -> str:
     # 与 _last_para_break_outside_fence 同语义）。旧 count("```")%2 看不见 ~~~
     # 围栏：未闭合 ~~~ 图表 fence 既不补闭合也不改标 → 开栏行以裸 <p> 显示、
     # 半截 HTML 直接透传（<style> 污染主文档 DOM）。
-    fence_marker = ""
-    fence_open_line = -1
-    for _li, _line in enumerate(md_text.split("\n")):
-        stripped = _line.strip()
-        if fence_marker:
-            if _line.rstrip() == fence_marker:
-                fence_marker = ""
-        elif opening := _FENCE_MARKER_RE.match(stripped):
-            fence_marker = opening.group()
-            fence_open_line = _li
-    if fence_marker:
+    for start, line, fence_marker in _markdown_scan_lines(md_text):
+        if not fence_marker:
+            continue
         # 流式中间态：末尾未闭合 fence 若是图表语言，改语言标记降级为骨架占位。
         # mermaid：半截源码必然 parse 失败，mermaid 10 失败时会向 body 追加 error
         #   bomb SVG（innerHTML 全量重建清不掉，且占位 id 随内容 hash 变化无法去重，
@@ -1263,16 +1285,12 @@ def _sanitize_incomplete_markdown(md_text: str, *, final: bool = False) -> str:
         # 产出等高骨架；fence 闭合后语言标记复原，自动切换为真实图表。
         # html 同样需要骨架：半截 HTML 透传会因标签未闭合破坏页面结构。
         # 插件注册的 fence 也要改标（否则半截源码会被当成品渲染）。
-        lines = md_text.split("\n")
-        stripped = lines[fence_open_line].strip()
-        opening = _CHART_FENCE_OPEN_RE.match(stripped)
+        opening = _CHART_FENCE_OPEN_RE.match(line.strip())
         if opening and _is_render_fence_lang(opening.group(2)):
             lang_token = opening.group(2)
-            lines[fence_open_line] = lines[fence_open_line].replace(
-                lang_token, f"{lang_token}-{'incomplete' if final else 'streaming'}", 1
-            )
-            md_text = "\n".join(lines)
-        md_text += "\n" + fence_marker
+            replacement = line.replace(lang_token, f"{lang_token}-{'incomplete' if final else 'streaming'}", 1)
+            md_text = md_text[:start] + replacement + md_text[start + len(line) :]
+        return md_text + "\n" + fence_marker
     return md_text
 
 

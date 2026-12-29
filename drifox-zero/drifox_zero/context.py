@@ -68,6 +68,58 @@ class _Registration(TrialSetups):
         refresh_services(registry, effects, withdrawing=True)
 
 
+class _EventListener:
+    """每个订阅只保存一份状态，退订和旧快照共享同一个失效标记。"""
+
+    __slots__ = ("lock", "listeners", "scope", "event", "callback", "prepend", "remove_once", "removed")
+
+    def __init__(self, registry, scope, event, callback, prepend):
+        self.lock = registry._lock
+        self.listeners = registry._listeners
+        self.scope = scope
+        self.event = event
+        self.callback = callback
+        self.prepend = prepend
+        self.remove_once: Callable | None = None
+        self.removed = False
+
+    def subscribe(self):
+        with self.lock:
+            if self.scope.closed or self.removed:
+                return
+            listeners = self.listeners
+            handlers = listeners.get(self.event)
+            if self.prepend:
+                if not isinstance(handlers, OrderedDict):
+                    handlers = listeners[self.event] = OrderedDict(handlers or {})
+                handlers[self] = self
+                handlers.move_to_end(self, last=False)
+            else:
+                if handlers is None:
+                    handlers = listeners[self.event] = {}
+                handlers[self] = self
+
+    def unsubscribe(self):
+        with self.lock:
+            self.removed = True
+            listeners = self.listeners
+            if handlers := listeners.get(self.event):
+                handlers.pop(self, None)
+                if not handlers:
+                    listeners.pop(self.event, None)
+
+    def take(self):
+        with self.lock:
+            return self.claim()
+
+    def claim(self):
+        if self.scope.closed or self.removed:
+            return None
+        if self.remove_once is not None:
+            self.remove_once()
+        return self.callback
+
+
 class Context:
     """独立根拥有自己的注册表。磁盘插件使用受清单约束的子上下文。"""
 
@@ -512,59 +564,17 @@ class Context:
     def on(self, event: str, callback: Callable, *, once: bool = False, prepend: bool = False) -> Callable:
         if not callable(callback):
             raise TypeError("事件监听器必须可调用")
-        listeners = self.registry._listeners
-        lock = self.registry._lock
-        scope = self._scope
-        token = object()
-
-        def subscribe():
-            with lock:
-                if self.closed or removed:
-                    return
-                handlers = listeners.get(event)
-                # 普通事件仍用 dict。只在首次前插时升级，后续前插与退订均无需复制整表。
-                if prepend:
-                    if not isinstance(handlers, OrderedDict):
-                        handlers = listeners[event] = OrderedDict(handlers or {})
-                    handlers[token] = take
-                    handlers.move_to_end(token, last=False)
-                else:
-                    if handlers is None:
-                        handlers = listeners[event] = {}
-                    handlers[token] = take
-
-        def unsubscribe():
-            nonlocal removed
-            with lock:
-                removed = True
-                if handlers := listeners.get(event):
-                    handlers.pop(token, None)
-                    if not handlers:
-                        listeners.pop(event, None)
-
-        def claim():
-            # take 只通过已提交的监听表发布。退订在同一把锁下标记失效，旧快照也能观察到。
-            if scope.closed or removed:
-                return None
+        listener = _EventListener(self.registry, self._scope, event, callback, prepend)
+        with self.registry._lock:
+            remove = self.on_dispose(listener.unsubscribe)
             if once:
-                remove()
-            return callback
-
-        def take(locked=False):
-            if locked:
-                return claim()
-            with lock:
-                return claim()
-
-        with lock:
-            removed = False
-            remove = self.on_dispose(unsubscribe)
+                listener.remove_once = remove
             # 试载和嵌套挂载期间，旧实例仍是唯一可以接收事件的一代。
             pending = self._scope.pending_setups
             if pending is None:
-                subscribe()
+                listener.subscribe()
             else:
-                pending[subscribe] = None
+                pending[listener.subscribe] = None
         return remove
 
     def once(self, event: str, callback: Callable, *, prepend: bool = False) -> Callable:
@@ -586,8 +596,7 @@ class Context:
             if not handlers:
                 return []
             if len(handlers) == 1:
-                take = next(iter(handlers.values()))
-                fn = take(True)  # 已持有注册表锁
+                fn = next(iter(handlers.values())).claim()  # 已持有注册表锁
                 pending = None
             else:
                 pending = tuple(handlers.values())
@@ -597,28 +606,30 @@ class Context:
             return [fn(*args, **kwargs) if kwargs else fn(*args)]
         # 前一个回调可以移除后一个，因此不能提前认领整批。
         if kwargs:
-            return [fn(*args, **kwargs) if (fn := take()) is not None else None for take in pending]
-        return [fn(*args) if (fn := take()) is not None else None for take in pending]
+            return [fn(*args, **kwargs) if (fn := listener.take()) is not None else None for listener in pending]
+        return [fn(*args) if (fn := listener.take()) is not None else None for listener in pending]
 
     async def emit_async(self, event: str, *args, **kwargs) -> list:
         """并发执行全部监听器。收齐所有结果后按登记顺序返回，失败时统一报告。"""
         import asyncio
 
-        async def dispatch(take):
-            fn = take()
+        async def dispatch(listener):
+            fn = listener.take()
             value = fn(*args, **kwargs) if fn is not None else None
             # 使用单元素元组区分正常返回的异常对象与实际抛出的异常。
             return (await value if inspect.isawaitable(value) else value,)
 
-        outcomes = await asyncio.gather(*(dispatch(take) for take in self._listeners(event)), return_exceptions=True)
+        outcomes = await asyncio.gather(
+            *(dispatch(listener) for listener in self._listeners(event)), return_exceptions=True
+        )
         if errors := [result for result in outcomes if isinstance(result, BaseException)]:
             raise BaseExceptionGroup(f"事件 {event} 分发失败", errors)
         return [result[0] for result in outcomes if isinstance(result, tuple)]
 
     def bail(self, event: str, *args, **kwargs):
         """按顺序查询，首个非 None 值即为结果，包括 False 和 0。"""
-        for take in self._listeners(event):
-            if (fn := take()) is not None:
+        for listener in self._listeners(event):
+            if (fn := listener.take()) is not None:
                 result = fn(*args, **kwargs)
                 if inspect.isawaitable(result):
                     if inspect.iscoroutine(result):
@@ -628,8 +639,8 @@ class Context:
                     return result
 
     async def bail_async(self, event: str, *args, **kwargs):
-        for take in self._listeners(event):
-            if (fn := take()) is not None:
+        for listener in self._listeners(event):
+            if (fn := listener.take()) is not None:
                 result = fn(*args, **kwargs)
                 if inspect.isawaitable(result):
                     result = await result
@@ -653,8 +664,8 @@ class Context:
                 called = True
                 return dispatch()
 
-            for take in handlers:
-                if (fn := take()) is not None:
+            for listener in handlers:
+                if (fn := listener.take()) is not None:
                     return fn(*params, proceed)
             return finish()
 

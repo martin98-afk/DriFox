@@ -453,9 +453,7 @@ def guard_plugin_module(
             return False
         writes, has_register = _scan_module_tree(tree, set(names), source)
         analysis = _SourceAnalysis(writes, has_register, [], False)
-        if len(_guard_cache) >= _GUARD_CACHE_MAX:
-            _guard_cache.clear()
-        _guard_cache[key] = analysis
+        _store_analysis(key, analysis)
     return _evaluate_analysis(
         analysis,
         path,
@@ -493,6 +491,21 @@ _GUARD_CACHE_MAX = 512
 # ★ 存 _SourceAnalysis（纯源码派生），不是 GuardResult（含 ok 放行结论）。
 # 命中时必须现场重跑 _evaluate_analysis 合成判定，理由见上方注释块。
 _guard_cache: Dict[tuple, "_SourceAnalysis"] = {}
+
+
+_cache_lock = threading.Lock()
+
+
+def _trim_oldest(entries: dict) -> None:
+    """只淘汰溢出的旧版本，避免热更新触发全量重解析。调用方持锁。"""
+    while len(entries) > _GUARD_CACHE_MAX:
+        entries.pop(next(iter(entries)))
+
+
+def _store_analysis(key: tuple, analysis: "_SourceAnalysis") -> None:
+    with _cache_lock:
+        _guard_cache[key] = analysis
+        _trim_oldest(_guard_cache)
 
 
 def _guard_cache_key(source: str, names_key: str) -> tuple:
@@ -636,10 +649,11 @@ def _disk_cache_store(key: str, analysis: "_SourceAnalysis") -> None:
     """写入内存并标脏（真正的落盘在 flush_disk_cache，由调用方择机执行）。"""
     st = _disk_cache_state
     entries = _disk_cache_load()
-    if len(entries) >= _GUARD_CACHE_MAX:
-        entries.clear()
-    entries[key] = analysis.to_json()
-    st["dirty"] = True
+    value = analysis.to_json()
+    with _cache_lock:
+        entries[key] = value
+        _trim_oldest(entries)
+        st["dirty"] = True
 
 
 def flush_disk_cache() -> None:
@@ -654,12 +668,15 @@ def flush_disk_cache() -> None:
     tmp = path.with_suffix(".tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"version": _SCHEMA_VERSION, "entries": st["entries"]}
+        # 定时落盘期间允许后台预编译继续写入，下批更新保留脏标记。
+        with _cache_lock:
+            payload = {"version": _SCHEMA_VERSION, "entries": st["entries"].copy()}
+            st["dirty"] = False
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False)
         os.replace(tmp, path)
-        st["dirty"] = False
     except Exception as e:
+        st["dirty"] = True
         import logging
 
         logger = logging.getLogger(__name__)
@@ -686,10 +703,8 @@ def remember_analysis(
     source: str, entry_names: tuple[str, ...], analysis: _SourceAnalysis, *, live: bool = False
 ) -> None:
     """仅缓存源码分析，仍按当前清单和 sys.modules 做最终判断。"""
-    if len(_guard_cache) >= _GUARD_CACHE_MAX:
-        _guard_cache.clear()
     key = _guard_cache_key(source, ",".join(sorted(set(entry_names))))
-    _guard_cache[("live", *key) if live else key] = analysis
+    _store_analysis(("live", *key) if live else key, analysis)
 
 
 def _analyze_source(source: str, entry_names: Iterable[str]) -> Tuple[str | ast.Module, "_SourceAnalysis"]:
@@ -783,14 +798,7 @@ def guard_plugin_source(
         # 纯源码分析（writes/has_register/dangerous/syntax_error）可跨进程复用。
         compile_input, analysis = _analyze_source(source, entry_names)
         if not analysis.syntax_error:
-            if len(_guard_cache) >= _GUARD_CACHE_MAX:
-                # 键里已无 path（k[0] 是 sha256），无法再「只淘汰本文件的旧键」。
-                # 改回全清在这里可接受：上层有磁盘缓存兜底，清空后下一次查询
-                # 走 _analyze_source 命中磁盘（实测 ~0.05ms/模块），不再付完整
-                # ast.parse。若沿用旧的 k[0] == str(path) 筛选，条件永远为
-                # False → 淘汰静默失效 → 缓存只增不减。
-                _guard_cache.clear()
-            _guard_cache[cache_key] = analysis
+            _store_analysis(cache_key, analysis)
 
     # 放行判定必须每次现场跑（缓存命中也一样），见 _evaluate_analysis 的说明。
     result = _evaluate_analysis(

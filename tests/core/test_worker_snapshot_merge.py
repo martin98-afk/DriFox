@@ -61,3 +61,13 @@ def test_only_newer_partial_survives_without_reply(tail, keep):
     current = [dict(partial, ts_ms=7), partial]
     expected = [*incoming, partial] if keep else incoming
     assert merge.merge_worker_messages(incoming, current) == expected
+
+
+def test_reordered_duplicate_slots_keep_first_unconsumed_metadata():
+    repeat = {"role": "assistant", "content": "重复"}
+    other = {"role": "assistant", "content": "提前匹配"}
+    incoming = [repeat.copy() for _ in range(3)] + [other, repeat]
+    current = [other, *(dict(repeat, elapsed=i) for i in range(4))]
+    result = merge.merge_worker_messages(incoming, current)
+    assert [msg.get("elapsed") for msg in result] == [0, 1, 2, None, 3]
+    assert all("elapsed" not in msg for msg in incoming)

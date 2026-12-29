@@ -207,6 +207,92 @@ def _text_edits(page, records: list[dict]) -> dict[int, dict] | None:
     return edits
 
 
+def _history_row(page, record, sid, project, run_id, members, selected, state, stamp):
+    return {
+        "id": f"{run_id}:{project}" if run_id else sid,
+        "session_id": sid,
+        "title": str(record.get("title") or record.get("team_name") or "未命名会话"),
+        "desc": str(record.get("preview") or ""),
+        "project": project,
+        "branch": page._branch(str(record.get("worktree_path") or "")),
+        "team": run_id,
+        "members": members,
+        "selected": selected,
+        "pinned": bool(record.get("pinned", False)),
+        "state": state,
+        "unread": False,
+        "meta": page._relative_time(stamp),
+    }
+
+
+def _prepend_history(page, records, current_id, states) -> bool:
+    """续聊或新建一条普通会话。只有余下记录逐条相同才可复用原投影。"""
+    before = page._rows_cache_records
+    if not before or len(records) not in (len(before), len(before) + 1):
+        return False
+    record = records[0]
+    sid = record.get("session_id")
+    stamp = _trigger_ts(record)
+    if (
+        not isinstance(sid, str)
+        or not sid
+        or sid == before[0].get("session_id")
+        or record.get("team_run_id")
+        or record.get("members")
+        or not stamp
+        or stamp < _trigger_ts(before[0])
+    ):
+        return False
+    rows, ids, members, times = page._rows_cache
+    # 到达历史上限时新会话会挤出末行。其他淘汰位置、团队拆合一律回退。
+    remove = page._row_index.get(sid, len(records) - 1)
+    if (
+        len(rows) != len(before)
+        or (remove < len(rows) and (rows[remove]["team"] or members[remove]))
+        or before[:remove] != records[1 : remove + 1]
+        or before[remove + 1 :] != records[remove + 1 :]
+    ):
+        return False
+
+    rows = rows.copy()  # 发往旧文档的快照仍保留原顺序
+    dropped = ""
+    if remove < len(rows):
+        dropped = ids.pop(remove)
+        rows.pop(remove)
+        members.pop(remove)
+        times.pop(remove)
+        page._preview_dirs.pop(dropped, None)
+        page._row_index.pop(dropped, None)
+        page._known_ids.discard(dropped)
+    project = str(record.get("project") or "默认项目")
+    row = _history_row(page, record, sid, project, "", [], sid == current_id, states.get(sid, ""), stamp)
+    row["unread"] = sid in page._unread
+    if directory := record.get("worktree_path"):
+        page._preview_dirs[sid] = str(directory)
+    rows.insert(0, row)
+    ids.insert(0, sid)
+    members.insert(0, [])
+    times.insert(0, stamp)
+    page._known_ids.add(sid)
+    for i in range(remove + 1):
+        if ids[i]:
+            page._row_index[ids[i]] = i
+        for member in members[i]:
+            if member:
+                page._row_index[member] = i
+    if dropped and before[remove].get("project") != project:
+        page._row_projects = {item["project"] for item in rows}
+    else:
+        page._row_projects.add(project)
+    selected = page._row_index.get(current_id)
+    page._selected_row = rows[selected]["id"] if selected is not None else ""
+    page._rows_cache = (rows, ids, members, times)
+    page._rows_cache_records = list(records)
+    page._ui_rev = page.__dict__.get("_ui_rev", 0) + 1
+    page.__dict__.setdefault("_pending_fronts", []).append({"remove": remove, "drop": dropped, "row": row})
+    return True
+
+
 def _current_rev(
     page, projects: list[str], window_id: str, finder: bool, embedded: bool, motion: bool, structure_extra=None
 ) -> int:
@@ -242,6 +328,7 @@ def _history_update(page, data: dict, previous: int | None) -> tuple[str, dict] 
     box = page.__dict__
     box["_last_emitted_rev"] = rev
     edits = box.pop("_pending_edits", None)
+    fronts = box.pop("_pending_fronts", None)
     if (
         page._tab == "history"
         and box.get("_rows_cache_key") is not None
@@ -253,9 +340,12 @@ def _history_update(page, data: dict, previous: int | None) -> tuple[str, dict] 
         if previous == rev:
             return None
         delta = {"id": box["_selected_row"], "windowId": data["windowId"], "rev": rev, "base": box["_structure_rev"]}
+        if fronts:
+            delta["fronts"] = fronts
         if edits:
             delta["edits"] = edits
-            # 文字补丁只留一轮，持有更早版本的调用方须取新快照。
+        if edits or fronts:
+            # 补丁只留一轮，持有更早版本的调用方须取新快照。
             box["_structure_rev"] = rev
         return "delta", delta
     if rev is not None and previous == rev:
@@ -705,6 +795,9 @@ class HistoryPage(WebUIPage):
         edits = None
         if cached is not None and self._rows_cache_key is not None and self._rows_cache_key[1] == temp_sig:
             edits = _text_edits(self, records)
+            if edits is None and not temp_sig and _prepend_history(self, records, current_id, states):
+                cached = self._rows_cache
+                edits = {}
         if edits is not None:
             rows, row_sids, member_sids, times = cached
             previous = self._rows_cache_key[0]
@@ -826,23 +919,7 @@ class HistoryPage(WebUIPage):
             member_sids.append(sids)
             last_time = _trigger_ts(record)
             times.append(last_time)
-            rows.append(
-                {
-                    "id": f"{run_id}:{project}" if run_id else row_sid,
-                    "session_id": row_sid,
-                    "title": str(record.get("title") or record.get("team_name") or "未命名会话"),
-                    "desc": str(record.get("preview") or ""),
-                    "project": project,
-                    "branch": self._branch(str(record.get("worktree_path") or "")),
-                    "team": run_id,
-                    "members": members,
-                    "selected": selected,
-                    "pinned": bool(record.get("pinned", False)),
-                    "state": row_state,
-                    "unread": False,
-                    "meta": self._relative_time(last_time),
-                }
-            )
+            rows.append(_history_row(self, record, row_sid, project, run_id, members, selected, row_state, last_time))
         self._row_index = row_index
         self._known_ids = set(row_index)
         self._selected_row = rows[row_index[current_id]]["id"] if current_id in row_index else ""
@@ -1072,7 +1149,8 @@ class HistoryPage(WebUIPage):
         data = self._data()
         # JS 侧立即 apply 这份快照，同样记作已下发，避免随后的 refresh 重复推送
         self.__dict__["_last_emitted_rev"] = data.get("rev")
-        if self.__dict__.pop("_pending_edits", None):
+        fronts = self.__dict__.pop("_pending_fronts", None)
+        if self.__dict__.pop("_pending_edits", None) or fronts:
             self._structure_rev = data["rev"]
         _mark_pushed_state(self)
         # 队列里可能还排着更早入队的 data（refresh 的 0ms flush 尚未执行）：
