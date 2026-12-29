@@ -4,18 +4,20 @@ from __future__ import annotations
 
 import ast
 import json
-from difflib import get_close_matches
 from pathlib import Path
 
 from drifox_zero.capabilities import catalog
-from drifox_zero.contracts.manifest_schema import validate_manifest
+from drifox_zero.capabilities.metadata import (
+    _manifests,
+    read_manifest,
+)
+from drifox_zero.capabilities.metadata import (
+    capability_index as capability_index,
+)
+from drifox_zero.dev import validation
+from drifox_zero.dev.validation import suggest as suggest
 from drifox_zero.distribution import installed, root
 from drifox_zero.loaders._source_file import read_source
-from drifox_zero.capabilities.metadata import (
-    _manifests, _service_entry, capability_index as capability_index, read_manifest,
-)
-from drifox_zero.plugin_deps import PLUGIN_NAME_RE
-from drifox_zero.version_gate import check_api_version, check_host_version
 
 
 def declarations(cid: str, user_root: Path) -> list[dict]:
@@ -32,11 +34,6 @@ def declarations(cid: str, user_root: Path) -> list[dict]:
     return callers
 
 
-def suggest(token: str, index: dict) -> str:
-    closest = get_close_matches(token, index, n=1, cutoff=0.65)
-    return f"，是否想写 {closest[0]}？" if closest else ""
-
-
 def _sdk():
     symbols = {"LiveObject", "sdk_stability", "use"}
     stable = set()
@@ -48,44 +45,11 @@ def _sdk():
 
 
 def generate_types(index: dict, language: str) -> str:
-    """按分发包当前版本生成可导入的静态类型，避免手写能力 ID 与操作名。"""
-    _, stable = _sdk()
-    groups = {"CapabilityId": list(index), "StableSdkSymbol": sorted(stable)}
-    for cid, entry in index.items():
-        for key in ("actions", "queries"):
-            if values := entry["contract"].get(key):
-                prefix = "".join(word.title() for word in cid.split("."))
-                groups[prefix + ("Action" if key == "actions" else "Query")] = values
-    lines = ["from typing import Literal\n"] if language == "python" else []
-    for name, values in groups.items():
-        literals = [json.dumps(value) for value in values]
-        if language == "python":
-            lines.append(f"{name} = Literal[\n    " + ",\n    ".join(literals) + ",\n]")
-        else:
-            lines.append(f"export type {name} =\n  | " + "\n  | ".join(literals) + ";")
-    return "\n".join(lines)
+    return validation.generate_types(index, language, stable=_sdk()[1])
 
 
-def _check_file(path, directory, entrypoints, symbols, errors):
-    relative = path.relative_to(directory).as_posix()
-    try:
-        source = read_source(path)
-        tree = ast.parse(source, filename=relative)
-        # 语法树分析不能发现函数外的 return 等编译阶段错误。
-        compile(tree, relative, "exec", dont_inherit=True)
-    except SyntaxError as exc:
-        errors.append(f"{relative}:{exc.lineno or 1} 语法错误 {exc.msg}")
-        return
-    except (OSError, ValueError, RecursionError) as exc:
-        errors.append(f"{relative} 无法检查 {type(exc).__name__}")
-        return
-    if entrypoints:
-        names = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)}
-        names.update(
-            alias.asname or alias.name for node in tree.body if isinstance(node, ast.ImportFrom) for alias in node.names
-        )
-        if not names.intersection(entrypoints):
-            errors.append(f"{relative} 缺少同步入口 {' 或 '.join(entrypoints)}")
+def _check_imports(tree, relative, errors):
+    symbols, _ = _sdk()
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and not node.level:
             imports = [node.module or ""]
@@ -130,8 +94,7 @@ def _check_mcp(directory, enabled, errors):
         errors.append(".mcp.json mcpServers 必须是对象")
         return
     if isinstance(servers.get("Servers"), list):
-        entries = [(item.get("name"), item) if isinstance(item, dict) else (None, item)
-                   for item in servers["Servers"]]
+        entries = [(item.get("name"), item) if isinstance(item, dict) else (None, item) for item in servers["Servers"]]
     else:
         entries = servers.items()
     for name, cfg in entries:
@@ -167,48 +130,35 @@ def _check_mcp(directory, enabled, errors):
                 errors.append(f"{label}.{key} 必须是对象")
 
 
+def host_checker():
+    index = capability_index()
+    return lambda directory: check_plugin(directory, index)
+
+
 def check_plugin(directory: Path, index: dict) -> dict:
-    raw = read_manifest(directory)
-    data, warnings = validate_manifest(raw, fallback_name=directory.name)
-    name = data.get("name")
-    errors = []
-    if not isinstance(raw.get("name"), str) or not raw["name"].strip():
-        errors.append("请在 plugin.json 中声明插件名称 name")
-    elif not isinstance(name, str) or not PLUGIN_NAME_RE.fullmatch(name) or ".." in name:
-        errors.append("插件名无效")
-    elif name != directory.name:
-        errors.append(f"清单名称 {name} 与目录名 {directory.name} 不一致")
-    if "system_services" in data and directory.parent != root() / "plugins":
-        errors.append("用户插件不能声明 system_services")
-    for gate in (check_api_version, check_host_version):
-        valid, reason = gate(data)
-        if not valid:
-            errors.append(reason)
-    caps = data.get("capabilities", [])
-    if "capabilities" in raw and not isinstance(raw["capabilities"], list):
-        errors.append("capabilities 必须是数组")
-    if "capabilities" not in data:
-        warnings.append("建议显式列出 capabilities，未申请能力时填写 []")
-    if any(not isinstance(item, str) or not item.strip() for item in caps):
-        errors.append("capabilities 项必须为非空字符串")
-        caps = [item for item in caps if isinstance(item, str) and item.strip()]
-    for bad in catalog.unknown_declared(caps):
-        errors.append(f"未知能力 {bad}{suggest(bad, index)}")
-    contracts = data.get("service_contracts", {})
-    if not isinstance(contracts, dict):
-        errors.append("service_contracts 必须是对象")
-    else:
-        for cid, spec in contracts.items():
-            if catalog.service_owner(cid) != name or cid not in caps:
-                errors.append(f"服务契约需要本插件的精确授权 {cid}")
-            elif _service_entry(name, cid, spec, caps, "user") is None:
-                errors.append(f"服务契约格式无效 {cid}")
-    components = data.get("components", {})
-    if not isinstance(components, dict):
-        errors.append("components 必须是对象")
-        components = {}
-    _check_mcp(directory, components.get("mcp") is True, errors)
     from drifox_zero.loaders.stdio_ui import ViewSpec, uses_stdio_ui
+
+    data = read_manifest(directory)
+    known = set()
+    for info in installed().values():
+        known.update(info["system_services"].get("components", {}))
+    # 数据目录可包含供用户另行执行的脚本，不作为宿主入口检查。
+    assets = {"agents", "commands", "hooks", "themes", "skills", "mcp", "lsp", "team_templates"}
+    entries: dict[str, tuple[str, ...] | None] = {name: None if name in assets else () for name in known - {"services"}}
+    entries["ui"] = () if uses_stdio_ui(data) else ("register_ui",)
+    result = validation.check_plugin(
+        directory,
+        index,
+        components_policy=entries,
+        check_imports=_check_imports,
+        allow_system=directory.parent == root() / "plugins",
+    )
+    errors = result["errors"]
+    components = data.get("components")
+    if not isinstance(components, dict):
+        components = {}
+    caps = data.get("capabilities", [])
+    _check_mcp(directory, components.get("mcp") is True, errors)
 
     if uses_stdio_ui(data):
         if components != {"ui": True} or caps:
@@ -220,60 +170,5 @@ def check_plugin(directory: Path, index: dict) -> dict:
                 errors.append("需要普通的界面入口 ui/" + view.stdio.entry)
         except (ValueError, OSError) as exc:
             errors.append(str(exc))
-    if "service_process" in data:
-        from types import SimpleNamespace
-        from drifox_zero.loaders.process_service import Supervisor
-
-        if {c for c, enabled in components.items() if enabled} != {"services"}:
-            errors.append("独立服务只能声明 services 组件")
-        if "ui_process" in data or "ui_worker" in data:
-            errors.append("独立服务不能混用 UI 进程模式")
-        try:
-            supervisor = Supervisor(SimpleNamespace(name=name, path=directory, manifest=data))
-            if supervisor.stdio is not None:
-                entry_path = directory / "services" / supervisor.stdio.entry
-                if not entry_path.is_file() or entry_path.is_symlink() or entry_path.stat().st_nlink != 1:
-                    errors.append("需要普通的跨语言入口 services/" + supervisor.stdio.entry)
-            if missing := sorted(set(supervisor.ids) - set(caps)):
-                errors.append("独立服务缺少授权 " + ", ".join(missing))
-        except (ValueError, PermissionError) as exc:
-            errors.append(str(exc))
-    symbols, _ = _sdk()
-    entries = {"ui": ("register_ui",), "services": ("apply", "register_services")}
-    if "service_process" in data:
-        entries["services"] = ("register_services",)
-    if isinstance(data.get("service_process"), dict) and "stdio" in data["service_process"]:
-        entries["services"] = ()
-    if uses_stdio_ui(data):
-        entries["ui"] = ()
-    if "system_services" in data:
-        entries["services"] = ("register_system",)
-    known = {"services"}
-    for info in installed().values():
-        known.update(info["system_services"].get("components", {}))
-    for component, enabled in components.items():
-        if component not in known:
-            warnings.append(f"未知组件 {component}")
-        if type(enabled) is not bool:
-            errors.append(f"components.{component} 必须是布尔值")
-    checked = 0
-    # 技能、命令、主题等数据目录可包含供用户另行执行的脚本，不作为宿主入口检查。
-    code = known - {"agents", "commands", "hooks", "themes", "skills", "mcp", "lsp", "team_templates"}
-    for component in sorted(code):
-        entrypoints = entries.get(component, ())
-        folder = directory / component
-        entry = folder / "__init__.py"
-        if folder.is_symlink():
-            errors.append(f"{component} 目录不能是符号链接")
-            continue
-        if (
-            entrypoints
-            and components.get(component) is True
-            and not entry.is_file()
-            and f"{component}_process" not in data
-        ):
-            errors.append(f"缺少 {component}/__init__.py")
-        for path in sorted(folder.rglob("*.py")):
-            _check_file(path, directory, entrypoints if path == entry else (), symbols, errors)
-            checked += 1
-    return {"ok": not errors, "name": name, "files": checked, "errors": errors, "warnings": warnings}
+    result["ok"] = not errors
+    return result
