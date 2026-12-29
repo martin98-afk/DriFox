@@ -111,6 +111,26 @@ def test_shortcut_filter_preserves_rows_and_matches_displayed_text(qtbot, monkey
     assert not first.isHidden() and not second.isHidden()
 
 
+def test_shortcut_search_uses_sidebar_words_and_exact_modifiers(qtbot, monkeypatch):
+    cards = _load_cards()
+    card = cards.ShortcutManagerCard(embedded=True)
+    qtbot.addWidget(card)
+    monkeypatch.setattr(card, "_get_customized_names", lambda: set())
+    monkeypatch.setattr(cards, "_display_keys", lambda value: {"Ctrl+N": "⌘N", "Ctrl+Shift+N": "⇧⌘N"}[value])
+    card._all_commands = [
+        {"name": "new", "description": "新建会话", "shortcut": "Ctrl+Shift+N"},
+        {"name": "new-window", "description": "新建窗口", "shortcut": "Ctrl+N"},
+    ]
+    card._render_list()
+    new, window = card._rows
+    for query in ("新建对话", "新建 聊天", "Command + Shift + N", "⇧⌘N", "shift+ctrl+n"):
+        card._search.setText(query)
+        assert not new.isHidden() and window.isHidden()
+    for query in ("Cmd+N", "Command + N", "⌘N", "Ctrl+N"):
+        card._search.setText(query)
+        assert new.isHidden() and not window.isHidden()
+
+
 def test_shortcut_search_edits_only_unique_match_and_escape_cancels(qtbot, monkeypatch):
     from PyQt5.QtCore import QPoint, QRect, Qt
 

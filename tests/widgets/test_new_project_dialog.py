@@ -27,6 +27,26 @@ def _dialog(existing=(), **kwargs):
 
 
 class TestNewProjectDialog:
+    def test_replace_workspace_preserves_order_and_rejects_duplicate(self, tmp_path):
+        paths = [str(tmp_path / name) for name in ("主目录", "参考", "新目录")]
+        dlg = _dialog(project_name="示例", workspaces=paths[:2])
+        try:
+            dlg.edit_workspaces_only()
+            with patch.object(dlg, "_pick_directory", side_effect=["", paths[0], paths[2], paths[1]]):
+                for _ in range(2):
+                    dlg._row_at(1).replace.click()
+                    assert dlg.workspaces == paths[:2]
+                    assert not dlg._create_btn.isEnabled()
+                assert "已在工作区列表" in dlg._error_label.text()
+                dlg._row_at(1).replace.click()
+                assert dlg.workspaces == [paths[0], paths[2]]
+                assert dlg._create_btn.isEnabled()
+                assert dlg.project_name == "示例"
+                dlg._row_at(1).replace.click()
+                assert not dlg._create_btn.isEnabled()
+        finally:
+            dlg.close()
+
     def test_create_disabled_until_name_entered(self):
         dlg = _dialog()
         try:

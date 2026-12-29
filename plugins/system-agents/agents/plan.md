@@ -1,4 +1,5 @@
 ---
+display_name: 制定计划
 description: 面向代码库分析和实现规划的只读智能体。负责理解项目、收集约束、给出明确实施路径，不直接改文件。
 mode: all
 steps: 50

@@ -66,6 +66,7 @@ class _WorkspaceRow(QWidget):
     _level = 0.0
     _motion = None
     promote: QPushButton
+    replace: QPushButton
     remove: QPushButton
 
     def set_primary(self, primary, *, animate=True):
@@ -126,6 +127,7 @@ class NewProjectDialog(MaskDialogBase):
     def __init__(self, parent=None, existing_projects=(), *, project_name="", workspaces=()):
         super().__init__(parent)
         self._original_name = project_name
+        self._workspaces_only = False
         self._submitted: tuple[str, tuple[str, ...]] | None = None
         self._auto_name = None
         original_key = str(project_name).strip().casefold()
@@ -133,6 +135,7 @@ class NewProjectDialog(MaskDialogBase):
             key for key in (str(name).strip().casefold() for name in existing_projects) if key and key != original_key
         }
         self._paths = base_paths.normalize_workspace_paths(list(workspaces))
+        self._initial_paths = self._paths.copy()
         self._build_ui()
         self._name_edit.setText(project_name)
         self._render_workspaces()
@@ -202,7 +205,7 @@ class NewProjectDialog(MaskDialogBase):
     def _build_title_row(self):
         row = QHBoxLayout()
         row.setContentsMargins(2, 0, 0, 0)
-        title = QLabel("编辑项目" if self._original_name else "创建项目", self.widget)
+        title = self._title = QLabel("编辑项目" if self._original_name else "创建项目", self.widget)
         title.setStyleSheet(
             f"color: {Colors.TEXT_PRIMARY}; background: transparent; "
             f"{get_font_family_css()} {font_size_css(16)}; font-weight: bold;"
@@ -331,7 +334,8 @@ class NewProjectDialog(MaskDialogBase):
     def _connect_tab_order(self, index, row):
         previous = self._row_at(index - 1).remove if index else self._add_btn
         QWidget.setTabOrder(previous, row.promote)
-        QWidget.setTabOrder(row.promote, row.remove)
+        QWidget.setTabOrder(row.promote, row.replace)
+        QWidget.setTabOrder(row.replace, row.remove)
 
     def _reveal_added(self):
         path, self._show_added = self._show_added, None
@@ -372,6 +376,14 @@ class NewProjectDialog(MaskDialogBase):
         promote.clicked.connect(lambda: self._make_primary(self._rows.indexOf(item)))
         row.addWidget(promote)
         item.set_primary(index == 0, animate=False)
+        replace = item.replace = QPushButton("更换")
+        replace.setAccessibleName(f"更换工作区 {path}")
+        replace.setToolTip("选择另一个文件夹，保留原文件和工作区顺序")
+        replace.setAutoDefault(False)
+        replace.setCursor(Qt.CursorShape.PointingHandCursor)
+        replace.setStyleSheet(promote.styleSheet())
+        replace.clicked.connect(lambda: self._replace_workspace(item))
+        row.addWidget(replace)
         remove = item.remove = QPushButton()
         remove.setAccessibleName(f"移除工作区 {path}")
         remove.setAutoDefault(False)
@@ -454,6 +466,15 @@ class NewProjectDialog(MaskDialogBase):
 
     # ── 状态 ──────────────────────────────────────────────
 
+    def edit_workspaces_only(self):
+        """文件树入口保留项目名，选择工作区后再保存。"""
+        self._workspaces_only = True
+        self._title.setText("设置工作区")
+        self._name_edit.setReadOnly(True)
+        self._name_edit.setClearButtonEnabled(False)
+        self._empty_state.setText("点击选择文件夹，或直接拖入（可多个）")
+        self._refresh_create_state()
+
     def _refresh_create_state(self):
         name = self._name_edit.text().strip()
         if name and name.casefold() in self._existing:
@@ -469,18 +490,48 @@ class NewProjectDialog(MaskDialogBase):
                 f"color: {Colors.ERROR if error else Colors.TEXT_MUTED}; background: transparent; "
                 f"{get_font_family_css()} {font_size_css(11)}"
             )
-        self._create_btn.setEnabled(bool(name) and not error)
+        changed = not self._workspaces_only or (bool(self._paths) and self._paths != self._initial_paths)
+        self._create_btn.setEnabled(bool(name) and not error and changed)
 
-    def _choose_folder(self):
-        start = os.path.dirname(self._paths[-1]) if self._paths else os.path.expanduser("~")
-        path = QFileDialog.getExistingDirectory(
+    def _pick_directory(self, current: str) -> str:
+        start = os.path.dirname(current) if current else os.path.expanduser("~")
+        return QFileDialog.getExistingDirectory(
             self,
             "选择工作区",
             start,
             QFileDialog.ShowDirsOnly | QFileDialog.DontResolveSymlinks,
         )
-        if path:
+
+    def _choose_folder(self):
+        if path := self._pick_directory(self._paths[-1] if self._paths else ""):
             self.add_workspaces([path])
+
+    def _replace_workspace(self, row: _WorkspaceRow):
+        index = self._rows.indexOf(row)
+        if index < 0:
+            return
+        path = self._pick_directory(self._paths[index])
+        if not path or self._rows.indexOf(row) != index:
+            return
+        paths = self._paths.copy()
+        paths[index] = path
+        updated = base_paths.normalize_workspace_paths(paths)
+        if len(updated) != len(paths):
+            self._error_label.setText("这个文件夹已在工作区列表中，请选择其他文件夹。")
+            return
+        self._paths = updated
+        if index == 0:
+            self._sync_folder_name()
+        self._rows.takeAt(index)
+        row.hide()
+        row.deleteLater()
+        new_row = self._workspace_row(index, updated[index])
+        self._rows.insertWidget(index, new_row)
+        self._connect_tab_order(index, new_row)
+        if index + 1 < self._rows.count():
+            self._connect_tab_order(index + 1, self._row_at(index + 1))
+        self._refresh_create_state()
+        new_row.replace.setFocus()
 
     @staticmethod
     def _dropped_folders(event) -> list[str]:
@@ -593,7 +644,10 @@ class NewProjectDialog(MaskDialogBase):
             self._submitted = None
             self.widget.setEnabled(True)
         super().showEvent(a0)
-        self._name_edit.setFocus()
+        if self._workspaces_only:
+            (self._row_at(0).replace if self._paths else self._empty_state).setFocus()
+        else:
+            self._name_edit.setFocus()
         if self._rows.count() < len(self._paths):
             self._more_rows.start(8)
 

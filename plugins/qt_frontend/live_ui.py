@@ -346,63 +346,154 @@ def _refresh_modules(widget, affected, undo, layout_plans=None):
         widget.update()
 
 
+def _restore_content_input(shell):
+    """同步刷新三栏共同父控件的显隐，保留主窗、焦点和草稿，不重放点击。"""
+    from PyQt5.QtWidgets import QLineEdit
+
+    focus = QApplication.focusWidget()
+    selection = None
+    if isinstance(focus, QLineEdit) and focus.hasSelectedText():
+        # QLineEdit 失焦会取消选区，同时保留反向选择的光标位置。
+        start, end = focus.selectionStart(), focus.selectionEnd()
+        selection = (end, start - end) if focus.cursorPosition() == start else (start, end - start)
+    shell.hide()
+    if sip.isdeleted(shell):
+        return
+    shell.show()
+    if focus is not None and not sip.isdeleted(focus) and shell.isAncestorOf(focus) and focus.isVisible():
+        focus.setFocus(Qt.OtherFocusReason)
+        if selection:
+            focus.setSelection(*selection)
+
+
 def _watch_input_delivery(window):
-    """核对窗口事件实际到达的控件。仅观察本窗口，不监听系统输入或记录坐标。"""
+    """仅在重载后跟踪当前窗口的投递，不截取或重放事件。"""
+    from time import monotonic
+
     from PyQt5.QtCore import QEvent, QObject
 
     handle = window.windowHandle()
-    if handle is None:
+    shell = getattr(window, "_shell_content", None)
+    if handle is None or shell is None or sip.isdeleted(shell):
         return
-    probe = getattr(handle, "_reload_probe", None)
-    if probe is not None:
-        probe.seen.clear()
-        return
+    old = getattr(handle, "_reload_probe", None)
+    if old is not None:
+        handle.removeEventFilter(old)
+        if old.target is not None and not sip.isdeleted(old.target):
+            old.target.removeEventFilter(old)
+        old.deleteLater()
 
     class Delivery(QObject):
         def __init__(self):
             super().__init__(handle)
-            self.seen = set()
             self.target = None
-            self.kind = None
+            self.missed = None
+            self.seen = set()
+
+        def ready(self):
+            return (
+                not sip.isdeleted(window)
+                and not sip.isdeleted(shell)
+                and getattr(window, "_shell_content", None) is shell
+                and shell.isVisible()
+                and shell.isEnabled()
+                and window.updatesEnabled()
+                and QApplication.activeModalWidget() is None
+                and QApplication.activePopupWidget() is None
+                and QWidget.mouseGrabber() is None
+            )
 
         def eventFilter(self, obj, event):
             kind = event.type()
-            if kind not in (QEvent.MouseButtonPress, QEvent.Wheel):
+            if obj is self.target:
+                if kind == self.kind:
+                    self.finish(True)
                 return False
-            if obj is self.target and kind == self.kind:
-                self.finish(True)
-            elif obj is handle and self.target is None and not sip.isdeleted(window):
-                target = window.childAt(event.pos())
-                if target is None or QApplication.activePopupWidget() or QWidget.mouseGrabber():
-                    return False
-                shell = getattr(window, "_shell_content", None)
-                inside = shell is not None and (target is shell or shell.isAncestorOf(target))
-                tag = ("content" if inside else "overlay", type(target).__name__, int(kind))
-                if kind == QEvent.Wheel and tag in self.seen:
-                    return False
-                self.tag = tag
-                self.target = target
-                self.kind = kind
-                target.installEventFilter(self)
-                QTimer.singleShot(0, self.finish)
+            if obj is not handle:
+                return False
+            if kind in (QEvent.Hide, QEvent.WindowDeactivate):
+                self.missed = None
+                self.cancel()
+            elif kind == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+                self.cancel()
+                self.observe(event)
+            elif kind == QEvent.Wheel and self.target is None:
+                self.observe(event)
+            elif self.target is not None and self.kind == QEvent.MouseButtonPress:
+                if (
+                    kind == QEvent.MouseMove
+                    and (event.pos() - self.origin).manhattanLength() >= QApplication.startDragDistance()
+                ):
+                    self.cancel()
+                elif kind == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
+                    # 仅计入在同一控件上按下和松开的点击，排除拖动、弹窗及布局移动。
+                    if self.ready() and window.childAt(event.pos()) is self.target:
+                        self.finish(False)
+                    else:
+                        self.cancel()
             return False
 
-        def finish(self, delivered=False):
-            target = self.target
-            if target is None:
+        def observe(self, event):
+            if not self.ready():
                 return
+            target = window.childAt(event.pos())
+            if target is None or not target.isEnabled() or not shell.isAncestorOf(target):
+                return
+            kind = event.type()
+            tag = (type(target).__name__, "wheel" if kind == QEvent.Wheel else "press")
+            if kind == QEvent.Wheel and tag in self.seen:
+                return
+            self.tag, self.kind, self.target = tag, kind, target
+            self.origin = event.pos()
+            target.installEventFilter(self)
+            if kind == QEvent.Wheel:
+                QTimer.singleShot(0, self.cancel_wheel)
+
+        def cancel(self):
+            if self.target is not None and not sip.isdeleted(self.target):
+                self.target.removeEventFilter(self)
             self.target = None
-            if not sip.isdeleted(target):
-                target.removeEventFilter(self)
-                if self.tag not in self.seen or not delivered or not target.isEnabled():
-                    logger.debug(
-                        "[ReloadInput] pid={} area={} type={} event={} enabled={} delivered={}",
-                        os.getpid(), *self.tag, target.isEnabled(), delivered,
-                    )
+            self.origin = None
+
+        def cancel_wheel(self):
+            if self.target is not None and self.kind == QEvent.Wheel:
+                self.finish(False)
+
+        def finish(self, delivered):
+            target = self.target
+            self.cancel()
+            if self.tag not in self.seen or not delivered:
+                logger.debug("[ReloadInput] pid={} type={} event={} delivered={}", os.getpid(), *self.tag, delivered)
                 self.seen.add(self.tag)
+            if delivered:
+                self.missed = None
+            elif self.kind == QEvent.MouseButtonPress and not sip.isdeleted(target):
+                now = monotonic()
+                address = int(sip.unwrapinstance(target))
+                if self.missed and self.missed[0] != address and now - self.missed[1] < 5:
+                    QTimer.singleShot(0, self.recover)
+                self.missed = address, now
+
+        def recover(self):
+            if not self.missed or not self.ready() or QApplication.mouseButtons():
+                return
+            if getattr(handle, "_reload_probe", None) is not self:
+                return
+            self.stop()
+            logger.warning("[ReloadInput] pid={} 不同内容控件连续未收到按下事件，恢复内容区", os.getpid())
+            _restore_content_input(shell)
+
+        def stop(self):
+            if not sip.isdeleted(handle) and getattr(handle, "_reload_probe", None) is self:
+                self.cancel()
+                handle.removeEventFilter(self)
+                del handle._reload_probe
+                self.deleteLater()
 
     handle._reload_probe = Delivery()
     handle.installEventFilter(handle._reload_probe)
+    # 一次重载最多尝试一次恢复，超过两分钟后不再干预普通交互。
+    QTimer.singleShot(120_000, handle._reload_probe.stop)
 
 
 def schedule_input_check(window, plugin):
@@ -440,13 +531,18 @@ def trace_window_input(window, stage):
     def state(widget):
         if widget is None or sip.isdeleted(widget):
             return "-"
-        return "".join((
-            "V" if widget.isVisible() else "-",
-            "E" if widget.isEnabled() else "-",
-            "U" if widget.updatesEnabled() else "-",
-            "T" if widget.testAttribute(Qt.WA_TransparentForMouseEvents) else "-",
-            "N" if widget.windowHandle() is not None else "-",
-        ))
+        flags = []
+        if not widget.isVisible():
+            flags.append("hidden")
+        if not widget.isEnabled():
+            flags.append("disabled")
+        if not widget.updatesEnabled():
+            flags.append("updates-off")
+        if widget.testAttribute(Qt.WA_TransparentForMouseEvents):
+            flags.append("transparent")
+        if widget.windowHandle() is not None:
+            flags.append("native")
+        return ",".join(flags) or "ready"
 
     def hit(widget):
         if widget is None or sip.isdeleted(widget) or not widget.isVisible() or widget.window() is not window:

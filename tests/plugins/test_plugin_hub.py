@@ -461,6 +461,62 @@ def test_hub_search_combines_plugin_id_and_title(hub, qtbot):
     qtbot.waitUntil(lambda: len(js(titles)) == 3)
 
 
+def test_hub_search_by_task_rank_and_empty_actions(hub, qtbot):
+    hub.api["catalog"] = lambda: {
+        "plugins": [
+            {"name": "test-card", "description": "用窗口预览图纸"},
+            {"name": "test-window", "description": "专门解析 CAD 文件"},
+        ]
+    }
+    hub.page.refresh()
+    js = hub.js
+    qtbot.waitUntil(lambda: js("entries.some(e => e.description === '用窗口预览图纸')") is True)
+
+    def query(text):
+        js(f"search.set({json.dumps(text)}); search.input.dispatchEvent(new Event('input'))")
+        return js("Array.from(grid.querySelectorAll('.hub-open .hub-title'), n => n.textContent)")
+
+    assert query("窗口") == ["B 窗口", "A 卡片"]
+    assert query("cad 窗口") == ["B 窗口"]
+    assert query("预览 图纸") == ["A 卡片"]
+    assert not query("找不到的插件")
+    assert js("document.querySelector('.hub-market').hidden")
+    hub.point(".hub-reset", Qt.LeftButton)
+    qtbot.waitUntil(lambda: js("!search.input.value && document.activeElement === search.input"))
+    assert js("grid.querySelectorAll('.hub-open').length") == 3
+    view = hub.page.view.focusProxy()
+    for title in ("A 卡片", "B 窗口", "C 回调"):
+        qtbot.keyClick(view, Qt.Key_Down)
+        qtbot.waitUntil(lambda: js("document.activeElement.getAttribute('aria-label')") == title)
+    qtbot.keyClick(view, Qt.Key_Up)
+    qtbot.waitUntil(lambda: js("document.activeElement.getAttribute('aria-label')") == "B 窗口")
+    qtbot.keyClick(view, Qt.Key_Escape)
+    qtbot.waitUntil(lambda: js("document.activeElement === search.input"))
+    hub.reg.toggle_floating_card.assert_not_called()
+
+
+@pytest.mark.parametrize("group", ["custom", "system"])
+def test_hub_task_aliases_and_market_dispatch(hub, qtbot, group):
+    grouped = {"custom": [], "system": []}
+    for name, title in (("system-cleaner", "系统清理"), ("plugin-marketplace", "插件市场"), ("system-browser", "浏览器")):
+        target = group if name == "plugin-marketplace" else "custom"
+        grouped[target].append({"key": name, "kind": "card", "plugin_name": name, "title": title})
+    hub.api["grouped"] = lambda: grouped
+    hub.api["activate"] = Mock(return_value=True)
+    hub.page.refresh()
+    js = hub.js
+    qtbot.waitUntil(lambda: js("entries.some(e => e.title === '插件市场')") is True)
+    assert js("grid.querySelectorAll('.hub-open').length") == len(grouped["custom"])
+    assert hub.page.rpc_entries()["count"] == len(grouped["custom"])
+    for term, title in [("清缓存", "系统清理"), ("插件商店", "插件市场"), ("上网", "浏览器"), ("未安装", None)]:
+        js(f"search.set({json.dumps(term)}); search.input.dispatchEvent(new Event('input'))")
+        assert js("grid.querySelector('.hub-open .hub-title')?.textContent || null") == title
+    hub.api["activate"].assert_not_called()
+    hub.point(".hub-market", Qt.LeftButton)
+    qtbot.waitUntil(hub.page.isHidden)
+    hub.api["activate"].assert_called_once_with("card", "plugin-marketplace")
+
+
 def test_catalog_layout_plugin_is_clickable_and_plain_ui_plugin_readonly(hub, qtbot):
     hub.api["catalog"] = lambda: {
         "plugins": [

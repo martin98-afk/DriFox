@@ -117,12 +117,25 @@ class PluginHubPage(WebUIPage):
         except Exception:
             return {}
 
-    def _entries(self, api: dict) -> list[dict]:
+    def _entries(self, api: dict, *, include_market: bool = False) -> list[dict]:
         grouped = api.get("grouped")
         if not callable(grouped):
             return []
         try:
-            return hub_entries(grouped())
+            snapshot = grouped()
+            entries = hub_entries(snapshot)
+            if include_market:
+                # 市场也可能在常驻区。只提供搜索和打开，不改变原有分组与固定状态。
+                for entry in snapshot.get("system") or ():
+                    if (
+                        entry.get("plugin_name") == "plugin-marketplace"
+                        and entry.get("kind") == "card"
+                        and entry.get("key") == "plugin-marketplace"
+                        and not entry.get("pinned")
+                    ):
+                        entries.append({**entry, "search_only": True})
+                        break
+            return entries
         except Exception:
             return []
 
@@ -196,14 +209,16 @@ class PluginHubPage(WebUIPage):
     def _payload(self) -> dict:
         api = self._api()
         catalog = self._catalog(api)
+        descriptions: dict[str, str] = {}
         places_by_plugin: dict[str, list[str]] = {}
         for item in catalog:
             name = str(item.get("name") or "")
             if name:
                 places_by_plugin[name] = self._place_labels(item)
+                descriptions[name] = str(item.get("description") or "")
         rows = []
         covered: set[str] = set()
-        for entry in self._entries(api):
+        for entry in self._entries(api, include_market=True):
             key = str(entry.get("key") or "")
             if not key or key == _CARD_ID:
                 continue
@@ -224,6 +239,8 @@ class PluginHubPage(WebUIPage):
                     "badge": "•" if getattr(badge, "dot", False) else str(getattr(badge, "text", badge) or ""),
                     "pinned": bool(entry.get("pinned")),
                     "icon": self._icon_for(api, plugin_name),
+                    "searchOnly": bool(entry.get("search_only")),
+                    "description": descriptions.get(plugin_name, ""),
                     "places": places_by_plugin.get(plugin_name, []),
                 }
             )
@@ -260,13 +277,14 @@ class PluginHubPage(WebUIPage):
                     "badge": badge_text,
                     "pinned": False,
                     "icon": self._icon_for(api, name),
+                    "description": descriptions.get(name, ""),
                     "places": places_by_plugin.get(name, []),
                 }
             )
         targets = self._targets(api)
         return {
             "entries": rows,
-            "count": len(rows),
+            "count": sum(not row.get("searchOnly") for row in rows),
             "targets": targets,
             "track": self._track.status() if self._track else None,
         }
@@ -594,12 +612,16 @@ class PluginHubPage(WebUIPage):
     def _on_theme_changed(self, _payload) -> None:
         self.refresh_style()
 
-    def _find_entry(self, api: dict, key: str, kind: str) -> dict | None:
+    def _find_entry(self, api: dict, key: str, kind: str, *, include_market: bool = False) -> dict | None:
         # 菜单打开期间可能热重载或被移到常驻区。只操作仍在列表里的同类条目。
         if not key or key == _CARD_ID:
             return None
         return next(
-            (e for e in self._entries(api) if e.get("key") == key and (not kind or e.get("kind") == kind)),
+            (
+                e
+                for e in self._entries(api, include_market=include_market)
+                if e.get("key") == key and (not kind or e.get("kind") == kind)
+            ),
             None,
         )
 
@@ -616,7 +638,7 @@ class PluginHubPage(WebUIPage):
             if not dispatch("layout", key):
                 return {"ok": False}
             return self.rpc_close()
-        entry = self._find_entry(api, key, kind)
+        entry = self._find_entry(api, key, kind, include_market=action == "activate")
         if not entry or not callable(dispatch):
             return {"ok": False}
         if action == "popout" and entry["kind"] not in ("card", "window"):

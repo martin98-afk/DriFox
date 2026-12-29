@@ -1,4 +1,5 @@
 ---
+display_name: 执行任务
 description: 统一任务执行引擎，严格按照收到的提示词规范执行各类命令任务
 mode: subagent
 permission:

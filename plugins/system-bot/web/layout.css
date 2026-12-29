@@ -244,6 +244,12 @@
   border-radius:18px;padding:10px 12px!important;gap:6px!important;box-shadow:0 3px 14px #00000008
 }
 [data-dri=chat] #send[data-composer-card]:focus-within{border-color:var(--bt-accent)!important;box-shadow:0 0 0 3px var(--dri-tint)}
+[data-dri=chat] .dri-model-setup:not([hidden]){
+  order:-5;display:flex;align-items:center;flex-wrap:wrap;gap:4px;flex:0 0 100%;min-width:0;
+  box-sizing:border-box;padding:4px 8px;border-radius:10px;background:var(--dri-tint);font-size:13px;
+}
+[data-dri=chat] .dri-model-setup span{overflow-wrap:anywhere;flex:1 1 155px}
+[data-dri=chat] #send .dri-model-setup button{color:var(--bt-accent);font-weight:600}
 [data-dri=chat] #send #content{order:-4;flex:0 0 100%;width:100%;box-sizing:border-box;padding:2px 4px;font-size:15px;color:var(--dri-input-ink)}
 [data-dri=chat] #send #content::placeholder{color:var(--bt-ink-2)}
 [data-dri=chat] #send #plus{background:var(--bt-hover);border:0;box-shadow:none}

@@ -1111,6 +1111,7 @@ let pointerHoverRow = null;
 function clearPointerHover() {
     if (!pointerHoverRow) return;
     if (pointerHoverRow.classList.contains('project')) syncToolbarLayout();
+    else if (pointerHoverRow.querySelector('.chat-side')) scheduleResizeColumns(0);
     pointerHoverRow.classList.remove('pointer-hover');
     pointerHoverRow = null;
 }
@@ -1125,6 +1126,7 @@ function syncPointerHover() {
     if (!target) return;
     pointerHoverRow = target;
     target.classList.add('pointer-hover');
+    if (target.querySelector('.chat-side')) scheduleResizeColumns(0);
 }
 
 document.addEventListener('pointermove', e => {
@@ -1235,7 +1237,10 @@ function scheduleResizeColumns(delay = 64) {
             '.chat-side, .label-actions, .label > .tool, .reset-filter, .project > .tool, .project-state-counts, .draft-note'
         )) {
             const r = part.getBoundingClientRect();
-            if (!r.width || r.bottom <= view.top || r.top >= view.bottom) continue;
+            // 未悬停的普通会话没有按钮，右栏宽度为零。仍要保留行尾的空白和选中背景，
+            // 否则整个列表没有状态点时，拖动分栏会把标题当作普通网页整体拉伸。
+            if (!r.height || r.bottom <= view.top || r.top >= view.bottom) continue;
+            if (!r.width && !part.classList.contains('chat-side')) continue;
             const row = part.parentElement;
             edges.set(row, Math.min(edges.get(row) ?? Infinity, r.left));
         }
@@ -1384,7 +1389,7 @@ function syncRunStateOverlay() {
     }).catch(() => { runStateOverlaySig = ''; });
 }
 window.addEventListener('resize', scheduleRunStateOverlay);
-// 会话行的操作和时间共用同一列，状态点固定。只在项目或分组的工具栏显隐时重新量列宽。
+// 操作出现后标题会让位。只在切换行时重测分界，行内移动不重复测量。
 let hoveredToolbarRow = null;
 function trackHoveredToolbar(row) {
     if (row === hoveredToolbarRow) return;
@@ -1394,7 +1399,7 @@ function trackHoveredToolbar(row) {
 host.addEventListener('pointerover', e => {
     scheduleSessionPreview(e.buttons || e.target.closest?.('.chat-actions') ? null :
         e.target.closest?.('.list-item.history, .list-item.member, .list-item.archived'));
-    trackHoveredToolbar(e.target.closest?.('.list-item.project, .list-item.label') || null);
+    trackHoveredToolbar(e.target.closest?.('.list-item.project, .list-item.label, .list-item.history, .list-item.archived') || null);
 }, {passive:true});
 host.addEventListener('pointerleave', () => {
     clearSessionPreview();

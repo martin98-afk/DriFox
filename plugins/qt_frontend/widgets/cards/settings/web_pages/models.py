@@ -145,6 +145,9 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
 .models [tabindex]:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .model-head .sortable:hover { color: var(--text-secondary); }
 .model-head .sortable[data-sort-active="true"] { color: var(--accent); }
+.models .plugins-empty { overflow-wrap: anywhere; }
+.models .models-add-row:not([hidden]) ~ .plugins-empty .model-add-suggestion { display: none; }
+.models .plugins-empty .action { display: block; margin: 10px auto 0; color: var(--accent); }
 .models-add-row { display: flex; align-items: center; gap: 8px; }
 .models-add-row[hidden] { display: none; }
 .models-add-input { flex: 1; min-width: 180px; height: 32px; }
@@ -602,7 +605,7 @@ function syncModelWindows() {
 window.addEventListener('scroll', syncModelWindows, {passive: true});
 window.addEventListener('resize', syncModelWindows);
 
-function makeModels(row) {
+function makeModels(row, onAvailability) {
     const box = el('div', 'models');
     box.dataset.key = row.key;
 
@@ -659,12 +662,14 @@ function makeModels(row) {
     status.appendChild(summary);
     toolbar.insertBefore(status, only);
     let addRow = null;
+    let pendingAdd = null;
     if (row.add_action) {
         const addToggle = el('button', 'action small', '+ 添加');
         addToggle.type = 'button';
         addToggle.addEventListener('click', () => {
             if (!addRow) return;
             addRow.hidden = !addRow.hidden;
+            addRow.syncPending();
             if (!addRow.hidden) {
                 revealStart();
                 addRow.querySelector('input').focus();
@@ -693,10 +698,35 @@ function makeModels(row) {
             const value = addInput.value.trim();
             if (!value) return;
             addInput.value = '';
+            addRow.syncPending();
+            if (addInput.__syncHint) addInput.__syncHint();
+            if (keyword && !matchesQuery(value)) box.__search('');
             bridge && bridge.invoke(row.add_action + ':' + value);
         };
+        // 仅提交用户实际输入的名称，搜不到时自动带入的关键词不算新增。
+        let edited = false;
+        addRow.syncPending = () => {
+            if (!addInput.value) edited = false;
+            const next = edited && !addRow.hidden && addInput.value.trim() ? doAdd : null;
+            if (pendingAdd === next) return;
+            pendingAdd = next;
+            updateSummary();
+        };
+        addInput.addEventListener('input', () => {
+            edited = true;
+            addRow.syncPending();
+        });
         addInput.addEventListener('keydown', (e) => {
-            if (e.key !== 'Enter') return;
+            if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229) {
+                e.preventDefault();
+                e.stopPropagation();
+                addRow.hidden = true;
+                addRow.syncPending();
+                input.focus();
+                reportHeight();
+                return;
+            }
+            if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229 || e.repeat) return;
             e.preventDefault();
             doAdd();
         });
@@ -898,12 +928,19 @@ function makeModels(row) {
     candidates.appendChild(candBody);
     box.appendChild(candidates);
 
-    const matches = (text, q) => (text || '').toLowerCase().includes(q);
+    const searchTerms = () => keyword.trim().toLowerCase().split(/\s+/);
+    const matchesQuery = (name, terms = searchTerms()) => {
+        const lower = name.toLowerCase();
+        return terms.every(term => lower.includes(term));
+    };
+    const matchingModels = () => {
+        if (!keyword.trim()) return items;
+        const terms = searchTerms();
+        return items.filter(it => matchesQuery(it.name, terms));
+    };
 
     const visible = () => {
-        const q = keyword.trim().toLowerCase();
-        let out = items;
-        if (q) out = out.filter(it => matches(it.name, q));
+        let out = matchingModels();
         if (onlyEnabled) out = out.filter(it => it.enabled);
         if (sortKey) {
             const value = (it) => {
@@ -949,6 +986,7 @@ function makeModels(row) {
 
     const updateSummary = () => {
         const off = items.filter(it => !it.enabled).length;
+        if (onAvailability) onAvailability(items.length - off, items.length, pendingAdd);
         summary.textContent =
             (row.total_text_prefix || '共 ') +
             items.length +
@@ -1035,9 +1073,30 @@ function makeModels(row) {
         }
         empty.hidden = rows.length !== 0;
         if (!rows.length) {
-            empty.textContent = keyword.trim()
-                ? '未找到匹配「' + keyword.trim() + '」的模型'
-                : onlyEnabled && items.length ? '没有启用的模型，关闭「仅启用」可查看全部' : row.empty || '暂无模型';
+            const hidden = onlyEnabled && matchingModels().length;
+            empty.textContent = hidden ? '符合条件的模型尚未启用。' : keyword.trim()
+                ? '未找到匹配「' + keyword.trim() + '」的模型' : row.empty || '暂无模型';
+            if (hidden || addRow) {
+                const action = el('button', 'action small', hidden ? '显示停用的模型' : '手动添加模型');
+                action.type = 'button';
+                if (!hidden) action.classList.add('model-add-suggestion');
+                action.addEventListener('click', () => {
+                    if (hidden) {
+                        only.click();
+                        input.focus();
+                        return;
+                    }
+                    const field = addRow.querySelector('input');
+                    if (!field.value) field.value = keyword.trim();
+                    if (field.__syncHint) field.__syncHint();
+                    addRow.hidden = false;
+                    addRow.syncPending();
+                    field.focus();
+                    field.select();
+                    reportHeight();
+                });
+                empty.appendChild(action);
+            }
         }
         updateSummary();
         fitAll(list);
@@ -1265,12 +1324,11 @@ function makeModels(row) {
         if (timer) clearTimeout(timer);
         timer = setTimeout(applySearch, 16);
     });
-    const reset = () => {
+    box.__search = query => {
         if (timer) clearTimeout(timer);
-        timer = null;
-        input.value = '';
+        input.value = query;
         if (input.__syncHint) input.__syncHint();
-        clear.hidden = true;
+        clear.hidden = !query;
         applySearch();
     };
     input.addEventListener('keydown', (e) => {
@@ -1285,17 +1343,21 @@ function makeModels(row) {
         } else if (e.key === 'Escape' && input.value) {
             e.preventDefault();
             e.stopPropagation();
-            reset();
+            box.__search('');
         }
     });
     clear.addEventListener('click', () => {
-        reset();
+        box.__search('');
         input.focus();
     });
 
     render();
     return box;
 }
+
+window.__filterProviderModels = function (query) {
+    document.querySelector('.models[data-key="pe_models"]')?.__search(query);
+};
 
 window.__setModelStates = function (names, enabled) {
     const box = document.querySelector('.models[data-key="pe_models"]');

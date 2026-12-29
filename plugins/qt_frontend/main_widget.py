@@ -8284,40 +8284,60 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 已保存的供应商在启动期间可能还没有进入可用列表。
         return not self._valid_configs and not self.cfg.llm_saved_providers.value
 
-    def _show_missing_model_warning(self) -> None:
+    def _show_missing_model_warning(self, *, setup_id: str = "") -> None:
         from .qt.controls import PrimaryPushButton
         from .qt.info_bar import InfoBarIcon
 
         draft = self._input_draft_key()
         first = self._needs_first_provider()
+        if first:
+            message, action = "先添加模型供应商，草稿会保留。", "添加供应商"
+        elif setup_id:
+            message, action = "这家供应商还没有启用模型，草稿会保留。", "去启用模型"
+        else:
+            message, action = "请先选择聊天模型，草稿会保留。", "选择模型"
         warning = getattr(self, "_missing_model_warning", None)
         if self._qt_widget_alive(warning) and warning.isVisible():
-            if warning.property("draftKey") == draft and warning.property("firstProvider") == first:
+            if (
+                warning.property("draftKey") == draft
+                and warning.property("firstProvider") == first
+                and warning.property("setupId") == setup_id
+            ):
                 return
             warning.close()
 
         warning = self._missing_model_warning = InfoBar(
             InfoBarIcon.WARNING,
             "消息未发送",
-            "先添加模型供应商，草稿会保留。" if first else "请先选择聊天模型，草稿会保留。",
+            message,
             parent=TabManagerWindow.get_instance() or self.window(),
             duration=7000,
             position=InfoBarPosition.TOP,
         )
         warning.setProperty("draftKey", draft)
         warning.setProperty("firstProvider", first)
-        choose = PrimaryPushButton("添加供应商" if first else "选择模型", warning)
+        warning.setProperty("setupId", setup_id)
+        choose = PrimaryPushButton(action, warning)
         warning.addWidget(choose)
         choose.clicked.connect(warning.close)
-        choose.clicked.connect(lambda: self._open_model_selector_for_draft(draft))
+        choose.clicked.connect(lambda: self._open_model_selector_for_draft(draft, setup_id))
         warning.show()
 
-    def _open_model_selector_for_draft(self, draft: str) -> None:
+    def _open_model_selector_for_draft(self, draft: str, setup_id: str = "") -> None:
         # 通知挂在主窗口。切换项目、会话或进入设置后不再替旧草稿打开选模框。
         if not self.current_model_btn.isVisible() or self._input_draft_key() != draft:
             return
         if self._needs_first_provider():
             self._on_add_provider_from_card()
+        elif setup_id:
+            # 绑定原配置，避免同名供应商、切换模型或删除配置后打开另一份密钥。
+            config = self._get_session_model_config(self._current_session_id)
+            if config and config.get("config_id") == setup_id and setup_id in self._valid_configs:
+                from .widgets.cards.global_card_controller import get_global_card_controller
+
+                controller = get_global_card_controller()
+                if controller is not None:
+                    controller.open_provider_workspace("edit", setup_id, self._valid_configs[setup_id])
         elif not self._model_selector_visible():
             self.current_model_btn.click()
 
@@ -24102,16 +24122,21 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # ---- 技能替换结束 ----
 
         # ---- 检查模型配置（用于后续判断图片支持）----
-        # 仅拦截"完全无模型配置"；有配置但无 API key 直接放行：
-        # - 本地免认证端点（auth=none，如 Ollama）无需 key
-        # - 云端端点无 key 时请求发出后服务端返回 401，走现有错误处理
-        llm_config = self._get_session_model_config(str(getattr(self, "_current_session_id", "") or ""))
-        if not llm_config:
-            self._show_missing_model_warning()
+        # 只保存了连接或已关闭全部模型时，不能把空模型交给传输层套用默认值。
+        # 本地免认证端点仍可正常发消息，旧配置只填模型名也可用。
+        llm_config = self._get_session_model_config(str(getattr(self, "_current_session_id", "") or "")) or {}
+        _model_name = str(llm_config.get("模型名称") or "").strip()
+        if not _model_name:
+            setup_id = str(llm_config.get("config_id") or "")
+            models = llm_config.get("模型列表")
+            disabled = set(llm_config.get("模型关闭列表") or [])
+            if setup_id and setup_id in self._valid_configs and isinstance(models, list) and disabled.issuperset(models):
+                self._show_missing_model_warning(setup_id=setup_id)
+            else:
+                self._show_missing_model_warning()
             return
 
         # 检查当前模型是否支持视觉（effective：声明_支持图像非空时以声明为准，P1-9 批 d）
-        _model_name = str(llm_config.get("模型名称", "") or "")
         _model_caps = model_metadata.resolve_model_capabilities(llm_config)
         _supports_vision = bool(_model_caps.get("supports_vision"))
 
@@ -29670,6 +29695,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if not workspaces:
             self._on_new_project_created(project_name)
             return
+        if self.backend.memory_manager is None:
+            self.backend.prepare_memory()
         memory = self.backend.memory_manager
         if not memory or not memory.set_project_workspaces(project_name, workspaces):
             InfoBar.error(title="创建失败", content="无法保存项目工作区", parent=self.window())
@@ -29682,12 +29709,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             parent=self.window(),
         )
 
-    def _on_edit_project(self, project: str) -> str | None:
+    def _on_edit_project(self, project: str, *, workspaces_only: bool = False) -> str | None:
         """返回保存后的名称，取消返回原名，失败返回 None。"""
         from .widgets.new_project_dialog import NewProjectDialog
 
-        memory = self.backend.memory_manager
         try:
+            if self.backend.memory_manager is None:
+                self.backend.prepare_memory()
+            memory = self.backend.memory_manager
+            if memory is None:
+                raise RuntimeError("工作区存储暂不可用，请稍后重试")
             original = memory.get_project_workspaces(project)
             dialog = NewProjectDialog(
                 parent=self.window(),
@@ -29695,8 +29726,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 project_name=project,
                 workspaces=original,
             )
+            if workspaces_only:
+                dialog.edit_workspaces_only()
             accepted = dialog.exec_()
-            name, paths = dialog.project_name, dialog.workspaces
+            name = project if workspaces_only else dialog.project_name
+            paths = dialog.workspaces
             dialog.deleteLater()
             if not accepted or (name == project and paths == original):
                 return project

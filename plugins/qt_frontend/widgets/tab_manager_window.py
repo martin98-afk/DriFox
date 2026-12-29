@@ -8679,6 +8679,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         toggle_right = tb.MAC_TRAFFIC_LIGHT_PAD + tb._sidebar_btn.width() + 8
         tb.setGeometry(0, 0, max(left_width, toggle_right), tb.height())
         self._sync_mac_sidebar_toggle_visibility()
+        # 侧栏接近收起时对话区可能只平移，标题行不会收到 resizeEvent。
+        # 等分隔条与开关都落位，再按本帧的真实坐标修正项目按钮留白。
+        header = getattr(tb, "session_backdrop", None)
+        if header is not None and header.isVisible():
+            header._sync_top_pad()
 
     def _sync_window_controls_geometry(self) -> None:
         """按实际占位同步标题栏和右上角按钮。"""

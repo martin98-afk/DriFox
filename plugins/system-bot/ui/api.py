@@ -12,6 +12,7 @@ from .services import Services
 from .store import line, lines, normalize, now, uid, write_json
 from .turn import Turn
 
+global_cards = use("service.qt_frontend:global_card_controller")
 ui_registry = use("service.qt_frontend:registry")
 
 
@@ -92,6 +93,32 @@ class Api(Services):
         c = self.c
         if c.closed or c.fault:
             raise ValueError(c.fault or "Bot 已关闭")
+        if ch == "drifox.modelSetup":
+            target = c.store.get(p["id"])
+            group = "members" in target and not p.get("aside")
+            if "members" in target:
+                members = c.members(target)
+                if not members:
+                    return None
+                if p.get("aside"):
+                    target = next((b for b in members if b["id"] == target.get("adminId")), members[0])
+                elif any(b.get("modelKey") for b in members):
+                    # 不同成员可单独指定模型，按原有分派和部分失败规则处理。
+                    return None
+                else:
+                    target = members[0]
+            try:
+                model.resolve(target)
+            except ValueError:
+                # 不将供应商配置或凭据传给页面。
+                return {"botId": target["id"], "canChoose": not group and bool(self.models())}
+            return None
+        if ch == "drifox.openProviders":
+            controller = global_cards.get_global_card_controller()
+            if controller is None:
+                raise ValueError("请在 DriFox 设置中打开「供应商」。")
+            controller.open_provider_workspace("list" if model.capability("provider.list")() else "wall")
+            return True
         if ch == "drifox.select":
             t = c.store.get(p["id"])
             if c.current is not t:

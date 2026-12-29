@@ -24,6 +24,7 @@
         "file.open",
         "task.background",
         "window.workbench",
+        "project.workspace_dialog",
         "window.host",
         "input.read",
         "input.write",

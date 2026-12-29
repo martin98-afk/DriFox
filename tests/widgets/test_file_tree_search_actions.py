@@ -23,6 +23,56 @@ def tree(qtbot, tmp_path):
     card._cleanup_worker()
 
 
+def test_macos_menu_background_does_not_make_workbench_native(qtbot, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from PyQt5.QtWidgets import QApplication, QMenu, QSplitter, QWidget
+
+    # 只替换平台判断和 Objective-C 调用，保留 Qt 真实的 Show 事件和原生句柄创建行为。
+    class CocoaApplication(QApplication):
+        @staticmethod
+        def platformName():
+            return "cocoa"
+
+    lib = Mock()
+    lib.objc_getClass.return_value = 1
+    set_background = Mock()
+    monkeypatch.setattr(cards, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(cards, "QApplication", CocoaApplication)
+    monkeypatch.setattr(cards, "_objc_bridge", lambda: (lib, Mock(return_value=1), set_background))
+
+    (tmp_path / "note.txt").touch()
+    host = QWidget()
+    qtbot.addWidget(host)
+    splitter = QSplitter(host)
+    chat = QWidget(splitter)
+    root = str(tmp_path)
+    card = cards.FileTreeCard(splitter, context={"project_root": root, "workspace_paths": [root]})
+    try:
+        host.show()
+        qtbot.waitUntil(card._tree_view.isVisible)
+        card._open_search()
+        assert card._search_edit.isVisible()
+        host.hide()
+        host.show()
+        set_background.assert_not_called()
+        assert all(w.windowHandle() is None for w in (splitter, chat, card._tree_view, card._search_edit))
+
+        menu = QMenu(card)
+        card._style_menu(menu)
+        menu.addAction("测试")
+        assert menu.windowHandle() is None
+        menu.popup(card.mapToGlobal(card.rect().center()))
+        qtbot.waitUntil(menu.isVisible)
+        menu.close()
+        set_background.assert_called_once()
+        assert QApplication.activePopupWidget() is None
+        assert splitter.windowHandle() is None and chat.windowHandle() is None
+    finally:
+        card._cleanup_worker()
+
+
 def test_create_actions_follow_panel_theme_without_explicit_colors(tree, qtbot):
     from PyQt5.QtGui import QPalette
 

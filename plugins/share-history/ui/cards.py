@@ -4,7 +4,7 @@
 功能：
 - 浏览历史分享记录（会话分享 + 项目导出）
 - 按时间倒序排列
-- 打开本地文件 / 复制上传链接
+- 定位本地文件 / 复制路径或分享链接
 - 搜索筛选 / 单条删除 / 清空全部
 
 设计约束（闭包）：
@@ -139,6 +139,29 @@ class _LoadWorker(QObject):
 # ════════════════════════════════════════════════════════════
 
 
+class _FileName(QLabel):
+    """窄栏保留文件名首尾和扩展名，悬停可看完整路径。"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setTextFormat(Qt.PlainText)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self._name = ""
+
+    def set_path(self, path: str):
+        self._name = Path(path.replace("\\", "/")).name if path else "尚未下载"
+        self.setToolTip(path)
+        self.setAccessibleName(self._name)
+        self._fit()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit()
+
+    def _fit(self):
+        self.setText(self.fontMetrics().elidedText(self._name, Qt.ElideMiddle, self.width()))
+
+
 class _RecordItem(QFrame):
     """单条分享记录展示行"""
 
@@ -221,7 +244,7 @@ class _RecordItem(QFrame):
         if bool(self._copy_btn) != bool(record.get("upload_url")):
             return False
         path = record.get("file_path")
-        if bool(self._open_btn) != bool(path and Path(path).exists()):
+        if bool(self._open_btn) != bool(path and Path(path).is_file()):
             return False
         info = self._info_text(record)
         if bool(self._info_lb) != bool(info):
@@ -230,6 +253,7 @@ class _RecordItem(QFrame):
         self._record = record
         self._title_lb.setText(record.get("title", "未命名"))
         self._time_lb.setText(record.get("created_at", ""))
+        self._sync_path()
         self._delete_btn.setAccessibleName("删除分享记录 " + self._title_lb.text())
         if self._info_lb:
             self._info_lb.setText(info)
@@ -297,16 +321,47 @@ class _RecordItem(QFrame):
         row2.addStretch()
         layout.addLayout(row2)
 
-        # ── 第三行：操作按钮（可重建）──
+        # 同标题的导出按文件名区分。未下载的记录预留相同行高，完成时不改变滚动锚点。
+        self._filename = _FileName(self)
+        self._path_btn = QPushButton("复制路径", self)
+        self._path_btn.setFlat(True)
+        self._path_btn.setCursor(Qt.PointingHandCursor)
+        self._path_btn.clicked.connect(self._copy_path)
+        path_row = QHBoxLayout()
+        path_row.setSpacing(6)
+        path_row.addWidget(self._filename, 1)
+        path_row.addWidget(self._path_btn)
+        layout.addLayout(path_row)
+
+        # ── 操作按钮（可重建）──
         self._build_action_row()
 
         # 最后用主题色装饰全部
         self._apply_theme()
 
-    def _build_action_row(self):
-        """构建/重建第三行操作按钮
+    def _sync_path(self):
+        path = str(self._record.get("file_path") or "")
+        self._filename.set_path(path)
+        self._filename.setVisible(bool(path or self._record.get("upload_url")))
+        self._path_btn.setVisible(self._open_btn is not None)
+        self._path_btn.setAccessibleName(f"复制路径 {self._filename.accessibleName()}")
+        self._path_btn.setToolTip(path)
+        if self._open_btn:
+            self._open_btn.setToolTip(f"在文件夹中显示\n{path}")
+            self._open_btn.setAccessibleName(f"在文件夹中显示 {self._filename.accessibleName()}")
 
-        下载完成后行内重建（file_path 变真 → 「下载」换成「打开」），
+    def _copy_path(self):
+        path = str(self._record.get("file_path") or "")
+        if not path or not Path(path).is_file():
+            self._show_missing_file()
+            return
+        QApplication.clipboard().setText(path)
+        InfoBar.success(title="", content="已复制文件路径", duration=2000, parent=self.window())
+
+    def _build_action_row(self):
+        """构建/重建操作按钮
+
+        下载完成后行内重建（file_path 变真 → 「下载」换成「定位」），
         不再通知父卡片全量重载列表——全量重载会清空滚动区，滚动位置归零。
         """
         # 旧行清理：先摘布局再 deleteLater 子控件，引用置空防悬垂 C++ 对象
@@ -332,13 +387,12 @@ class _RecordItem(QFrame):
         row.setSpacing(6)
         row.addStretch()
 
-        has_file = bool(file_path) and Path(file_path).exists()
+        has_file = bool(file_path) and Path(file_path).is_file()
         has_url = bool(upload_url)
         importable = self._is_importable()
 
         if has_file:
-            self._open_btn = QPushButton(AppIcon.FOLDER.icon(), "打开", self)
-            self._open_btn.setToolTip("在文件夹中显示")
+            self._open_btn = QPushButton(AppIcon.FOLDER.icon(), "定位", self)
             self._open_btn.setFixedHeight(26)
             self._open_btn.setCursor(Qt.PointingHandCursor)
             self._open_btn.clicked.connect(lambda: self._open_file(self._record.get("file_path", "")))
@@ -482,6 +536,22 @@ class _RecordItem(QFrame):
                 f"background: transparent; font-size: {max(fs - 1, 12)}px; color: {t['tcs']}; font-family: '{ff}';"
             )
 
+        path_size = max(fs - 2, 12)
+        self._filename.setFixedHeight(max(22, path_size + 8))
+        self._filename.setStyleSheet(
+            f"background: transparent; font-size: {path_size}px; color: {t['tcs']}; font-family: '{ff}';"
+        )
+        self._path_btn.setFixedHeight(self._filename.height())
+        self._path_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: transparent; border: 1px solid transparent; border-radius: 4px;
+                padding: 0 4px; color: {self._badge_color}; font: {path_size}px '{ff}';
+            }}
+            QPushButton:hover {{ background: {t["hover_bg"]}; }}
+            QPushButton:focus {{ border-color: {self._badge_color}; }}
+        """)
+        self._sync_path()
+
         # 格式徽章
         if self._badge:
             self._badge.setStyleSheet(f"""
@@ -546,7 +616,7 @@ class _RecordItem(QFrame):
         InfoBar.warning(title="找不到本地文件", content=hint, duration=3500, parent=self.window())
 
     def _open_file(self, path: str):
-        if not path or not Path(path).exists():
+        if not path or not Path(path).is_file():
             self._show_missing_file()
             return
         try:
@@ -680,7 +750,7 @@ class _RecordItem(QFrame):
                 parent=parent,
             )
 
-        # 行内刷新：本行 has_file 变真，「下载」就地换成「打开」
+        # 行内刷新：本行 has_file 变真，「下载」就地换成「定位」
         self._build_action_row()
         self._apply_theme()
 
@@ -961,8 +1031,9 @@ class ShareHistoryCard(QWidget):
         layout.addWidget(self._search_icon)
 
         self._search_input = QLineEdit(container)
-        self._search_input.setPlaceholderText("搜索标题、文件名、项目或日期")
-        self._search_input.setAccessibleName("搜索分享记录的标题、文件名、项目或日期")
+        self._search_input.setPlaceholderText("搜索标题、文件名、项目或链接")
+        self._search_input.setAccessibleName("搜索分享记录的标题、文件名、项目、日期或链接")
+        self._search_input.setToolTip("可粘贴分享链接，或用空格组合关键词，例如「项目包 2026-12」")
         self._search_input.installEventFilter(self)
         self._search_input.setClearButtonEnabled(True)
         self._search_input.setMinimumHeight(32)
@@ -1001,7 +1072,10 @@ class ShareHistoryCard(QWidget):
             name = Path(str(record.get("file_path") or "").replace("\\", "/")).name
             fmt = record.get("format")
             alias = {"md": "Markdown", "drifox_project": "项目包"}.get(fmt, "")
-            fields = (record.get("title"), project, record.get("created_at"), fmt, name, alias)
+            url = record.get("upload_url")
+            fields = (record.get("title"), project, record.get("created_at"), fmt, name, alias, url)
+            if url:
+                fields += ("有链接",)
             index = " ".join(str(value) for value in fields if value).casefold()
             return all(word in index for word in words)
 

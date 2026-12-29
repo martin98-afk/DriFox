@@ -108,6 +108,30 @@ def test_card_construct_and_bind(tmp_path, monkeypatch):
     assert refreshed == [b.id]
 
 
+def test_narrow_assistant_profile_keeps_actions_in_view(tmp_path, monkeypatch, qtbot):
+    from PyQt5.QtCore import QPoint, Qt
+
+    manager_type = card_mod.AssistantManager
+    monkeypatch.setattr(manager_type, "_instance", None)
+    mgr = manager_type.get_instance(root_dir=str(tmp_path / "hub"))
+    name = "项目文件和数据分析助手" * 6
+    mgr.create(name)
+    card = card_mod.AssistantCardWidget()
+    qtbot.addWidget(card)
+    card.resize(520, 610)
+    card.show()
+    qtbot.waitUntil(lambda: card._pending_bind is None)
+    target = next(item for item in card._stack._cards if item.name == name)
+    qtbot.mouseClick(target, Qt.LeftButton)
+    qtbot.waitUntil(lambda: card._profile._name.text() == name)
+    assert card._name_label.toolTip() == name
+    assert card._name_label.text().endswith("…")
+    for action in (card._set_primary_btn, card._delete_btn, card._profile._name, card._profile._addressing):
+        assert action.isVisible()
+        assert action.mapTo(card, QPoint(action.width(), 0)).x() <= card.width()
+        assert action.visibleRegion().contains(action.rect().center())
+
+
 def test_profile_saved_before_switch_and_close(tmp_path, monkeypatch, qtbot):
     from PyQt5.QtCore import Qt
 

@@ -2578,7 +2578,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         "appearance": "排版",
         "render": "Servo 网页内核 桌面图形 完整参数 手动重启",
         "security": "备份 快照 清理",
-        "update": "版本 发版日志 手动检查更新",
+        "update": "版本 软件升级",
     }
 
     # 导航过滤和页内跳转共用同一组关键词，不用为了搜索提前创建 WebView。
@@ -2596,13 +2596,13 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             "apply": ("", "应用更改", "应用草稿"),
         },
         "provider": {
-            "add_provider": ("", "添加供应商", "新增供应商"),
+            "add_provider": ("", "添加供应商", "新增供应商 配置模型 接入模型 添加服务商"),
             "catalog_refresh": ("", "刷新模型缓存", "模型目录"),
             "provider_search": ("", "搜索供应商 / 模型", "查找模型"),
             "add_custom": ("添加供应商", "自定义供应商", "自定义接入"),
             "pe:field:provider_type": (_PROVIDER_CONNECTION, "供应商类型", ""),
             "pe:field:config_name": (_PROVIDER_CONNECTION, "配置名称", ""),
-            "pe:field:api_url": (_PROVIDER_CONNECTION, "API URL", "接口地址 API地址 Base URL"),
+            "pe:field:api_url": (_PROVIDER_CONNECTION, "API URL", "接口地址 API地址 Base URL 模型地址 服务器地址"),
             "pe:field:api_key": (_PROVIDER_CONNECTION, "API Key", "密钥"),
             "pe:field:capability": (_PROVIDER_CONNECTION, "能力类型", ""),
             "pe:field:auto_refresh": (_PROVIDER_MODELS, "自动刷新模型", "模型管理"),
@@ -2619,8 +2619,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             "cloud_sync": ("", "账户云同步", "账号 登录 Gitee GitHub OAuth 手动同步"),
         },
         "appearance": {
-            "theme_mode": ("", "外观模式", "深色 暗色 夜间模式 浅色 亮色 跟随系统"),
-            "theme_style": ("", "主题风格", "皮肤 配色"),
+            "theme_mode": ("", "外观模式", "深色模式 暗色模式 黑暗模式 夜间模式 浅色模式 亮色模式 跟随系统"),
+            "theme_style": ("", "主题风格", "皮肤 配色 切换主题 更换主题"),
             "ui_font": ("排版", "界面字体", ""),
             "llm_font": ("排版", "对话字体", "聊天字体"),
             "font_size": ("排版", "界面字号", "字体大小 文字大小"),
@@ -2632,7 +2632,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             "music_tracks": ("主题音乐", "曲目", "歌单"),
         },
         "common": {
-            "workspaces_dir": ("项目与工作区", "默认项目目录", "工作目录 工作区 项目路径"),
+            "workspaces_dir": ("项目与工作区", "默认项目目录", "工作目录 工作区 项目路径 项目文件夹 默认文件夹"),
             "lock_screen_remote": ("启动与运行", "锁屏远程", ""),
             "auto_start": ("启动与运行", "开机自启", "开机启动 开机自动启动"),
             "single_instance": ("启动与运行", "单实例限制", ""),
@@ -2640,10 +2640,10 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             "visual_preference": ("消息与输入", "可视化倾向", "截图 录屏 图片 视频 预览 成果 文字汇报"),
             "qt_renderer": ("消息与输入", "纯 Qt 消息渲染（实验）", "纯 Qt 消息渲染"),
             "agent_runtime": ("消息与输入", "主智能体运行时", "Agent Runtime Fox 内置 引擎"),
-            "busy_enter": ("消息与输入", "繁忙时 Enter 键行为", "回车发送 发送方式 换行 插话发送 排队发送 消息队列"),
+            "busy_enter": ("消息与输入", "繁忙时 Enter 键行为", "回车发送 发送方式 回车换行 插话发送 排队发送 消息队列"),
             "notify_enabled": ("系统通知", "智能体完成通知", "系统通知  消息提醒"),
             "notify_skip_focused": ("系统通知", "窗口在焦点时不通知", ""),
-            "notify_sound": ("系统通知", "通知提示音", "试听 音效"),
+            "notify_sound": ("系统通知", "通知提示音", "试听 音效 通知声音 提醒声音 消息声音 静音"),
             "crash_notify": ("系统通知", "崩溃通知", ""),
             "session_auto_archive_days": ("会话与归档", "闲置会话自动归档", ""),
         },
@@ -2667,7 +2667,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             "delete_exempt": ("备份与恢复", "删除豁免路径", ""),
             "open_backup_dir": ("备份与恢复", "原文件备份", "备份文件夹"),
             "clean_backups": ("备份与恢复", "清理备份文件", ""),
-            "open_snapshot_dir": ("备份与恢复", "删除类备份（垃圾箱）", "快照目录"),
+            "open_snapshot_dir": ("备份与恢复", "删除类备份（垃圾箱）", "快照目录 回收站 垃圾桶目录"),
             "clear_snapshots": ("备份与恢复", "清空快照", ""),
             **(
                 {
@@ -2689,10 +2689,11 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             **({"render_backend": ("", "Windows 图形后端", "图形驱动")} if sys.platform == "win32" else {}),
         },
         "update": {
-            "auto_check_update": ("", "自动检查更新", ""),
+            "auto_check_update": ("", "自动更新检查", "自动检查更新 检查新版本"),
             "allow_beta_update": ("", "接收 Beta 版更新", "预览版"),
-            "update_proxy_mode": ("下载代理", "代理方式", "下载代理  直连 跟随系统 加速前缀 手动代理"),
-            "check_update": ("", "手动检查更新", ""),
+            "update_proxy_mode": ("下载代理", "代理方式", "下载代理 网络代理 系统代理 直连 跟随系统 加速前缀 手动代理"),
+            "check_update": ("", "检查更新", "手动检查更新 软件更新"),
+            "open_changelog": ("", "更新日志", "发版日志 版本说明 更新内容"),
         },
     }
 
@@ -3093,6 +3094,10 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                     enabled.append(current)
             enabled_names = set(enabled)
             dot, dot_title = self._provider_dot(info)
+            if isinstance(models, list) and not enabled and provider_profiles.resolve_capability_type(info) == "chat":
+                desc = "尚未启用模型，点「编辑」打开模型开关" if names else "尚未添加模型，点「编辑」获取或手动添加"
+                if info.get("模型刷新状态") == "ok":
+                    dot, dot_title = "", ""
             return {
                 "key": f"provider:{config_id}",
                 "id": config_id,
@@ -3141,7 +3146,6 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                 {
                     # 页面标题已是「供应商」，区块不再重复一层标题
                     "title": "",
-                    "desc": "点击供应商可设为默认。要切换当前对话的模型，请点击输入框下方的模型名称。",
                     "rows": [
                         {
                             "type": "providers",
@@ -3371,6 +3375,20 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                 move(payload)
         elif action.startswith("provider:wall_pick:"):
             bridge.presetPicked.emit(action[len("provider:wall_pick:"):])
+        elif action.startswith("provider:models:"):
+            try:
+                target = json.loads(action.split(":", 2)[2])
+            except ValueError:
+                return
+            if not isinstance(target, list) or len(target) != 2 or not all(isinstance(v, str) and v for v in target):
+                return
+            config_id, query = target
+            bridge._show_edit_dialog(config_id)
+            form = self.__dict__.get("_active_provider_form")
+            web = self.provider_web_page()
+            if web is not None and form is not None and form.provider_info.get("config_id") == config_id:
+                web.call_js("__filterProviderModels", query)
+                web.reveal_setting("pe:model:search")
         elif action.startswith("provider:edit:"):
             bridge._show_edit_dialog(action.split(":", 2)[2])
         elif action.startswith("provider:delete:"):
@@ -3654,7 +3672,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                                 "type": "select",
                                 "key": "busy_enter",
                                 "title": "繁忙时 Enter 键行为",
-                                "desc": "仅在智能体运行时生效，Ctrl+Enter 使用另一行为",
+                                "desc": "回复中按 Enter 可插话或排队，Ctrl+Enter 使用另一种方式。按 Shift+Enter 换行。",
                                 "options": [
                                     {"value": "interject", "label": "插话发送"},
                                     {"value": "queue", "label": "排队发送"},
@@ -5038,26 +5056,20 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         update_layout = self._page_layouts["update"]
         update_layout.setSpacing(0)
 
-        version = str(self.cfg.current_version or "").lstrip("v")
-        # 保留原有分页结构：开关（switch）、代理单选（radio labels）、测试按钮与
-        # 输入框都走既有 schema 渲染和 writers/actions，不换自定义控件。
-        # 只在顶部加一条「产品介绍 / 当前版本」横幅，并在开关组下方补发版日志入口。
         self.updateWebSection = SettingsWebPage(
             {
                 "sections": [
                     {
                         "title": "",
-                        "desc": "检查与安装新版本",
                         "rows": [
                             {
                                 "type": "update_hero",
-                                "eyebrow": "SOFTWARE UPDATE",
+                                "eyebrow": "当前版本",
                                 "title": f"DriFox {self.cfg.current_version}",
-                                "desc": "保持 DriFox 为最新版本，以获取修复与新功能。",
-                                "meta": f"当前版本 {version} · protocol {HOST_PLUGIN_API_VERSION}",
+                                "meta": f"插件接口版本 {HOST_PLUGIN_API_VERSION}",
                                 "actions": [
                                     {
-                                        "label": "发版日志",
+                                        "label": "更新日志",
                                         "action": "open_changelog",
                                     },
                                     {
@@ -5070,7 +5082,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                             {
                                 "type": "switch",
                                 "key": "auto_check_update",
-                                "title": "自动检查更新",
+                                "title": "自动更新检查",
                                 "desc": "启动时自动检测新版本",
                             },
                             {
@@ -5078,13 +5090,6 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                                 "key": "allow_beta_update",
                                 "title": "接收 Beta 版更新",
                                 "desc": "检查更新时包含 Beta 预览版",
-                            },
-                            {
-                                "type": "button",
-                                "action": "check_update",
-                                "title": "手动检查更新",
-                                "desc": "点击按钮检查是否有新版本",
-                                "label": "检查更新",
                             },
                         ],
                     },

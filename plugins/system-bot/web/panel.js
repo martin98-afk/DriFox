@@ -3696,7 +3696,7 @@
         eye.disabled = false;
       }
     };
-    const note = el("p", "兼容 POST /v1/audio/speech，返回 MP3 音频。密钥加密保存在本机。云端更自然的音色通常按文字量计费，并非免费；也可填写本机兼容服务。系统音色由 Windows 已安装的语音决定。", "feature-note");
+    const note = el("p", "兼容 POST /v1/audio/speech，返回 MP3 音频。密钥加密保存在本机。云端更自然的音色通常按文字量计费，并非免费；也可填写本机兼容服务。可用的系统音色取决于本机安装的语音。", "feature-note");
     panel.append(note);
     const sync = () => {
       for (const n of [url, ttsModel, voice, secret, ref]) n.parentElement.hidden = output.value !== "custom";
@@ -4420,7 +4420,7 @@
       target.onchange = safe(() => secrets(target.value));
       const id = target.value, view = await call("team.secrets", { botId: id });
       if (!target.isConnected) return;
-      info("密钥仅供此 Bot 的 MCP 环境变量引用，模型工具不会返回明文。保存在 Windows 当前用户加密的独立密钥库中，重装插件后仍可使用。");
+      info("密钥仅供此 Bot 的 MCP 环境变量引用，模型工具不会返回明文。由 DriFox 的密钥库保存。");
       if (view.error) info(view.error);
       for (const r of view.requests.filter((r2) => r2.status === "pending")) info("待填写：" + r.name + (r.reason ? " · " + r.reason : ""));
       for (const e of view.entries) {
@@ -4481,7 +4481,7 @@
           throw error;
         }
         await secrets(id);
-        notice("密钥已导入，并用当前电脑的 Windows 账号重新加密。");
+        notice("密钥已导入本机的 DriFox 密钥库。");
       })));
     }
     async function mcp(botId, editing) {
@@ -5391,7 +5391,7 @@
     async function secrets(options = {}) {
       const token = show2("密钥", { page: "secrets" }), bots2 = getState().bots, view = await call("team.secrets", {});
       if (!isCurrent(token)) return;
-      const entries = view.entries.map((e) => ({ ...e, bot: bots2.find((b) => b.id === e.botId) || { id: e.botId, name: e.botId === "@apps" ? "应用连接配置" : e.botId === "@speech" ? "共享语音密钥" : "已移除的 Bot" } })), text = el("p", "Bot 请求过的密钥。模型不会收到密钥明文；密钥由 Windows 当前用户加密保存，供已授权的 MCP 与命令工具使用。", "bt-secret-about"), list = section("密钥 · " + entries.length), card2 = list.querySelector(".bt-set-card");
+      const entries = view.entries.map((e) => ({ ...e, bot: bots2.find((b) => b.id === e.botId) || { id: e.botId, name: e.botId === "@apps" ? "应用连接配置" : e.botId === "@speech" ? "共享语音密钥" : "已移除的 Bot" } })), text = el("p", "Bot 请求过的密钥。密钥由 DriFox 的密钥库保存，供已授权的 MCP 与命令工具使用。", "bt-secret-about"), list = section("密钥 · " + entries.length), card2 = list.querySelector(".bt-set-card");
       if (!entries.length) card2.append(row("还没有密钥。Bot 需要时，会在对话里弹出一张卡片。", ""));
       for (const item of entries) {
         const purpose = textInput(item.name + " 用途备注", "例如：用于读取项目资料");
@@ -11741,6 +11741,7 @@
       return wrap;
     }
     function select2(kind, id, lineId) {
+      setupHint.hidden = true;
       if (!window.driSide) newChat.close();
       messageAttachments.close();
       textQuote.close();
@@ -13848,12 +13849,44 @@
         if (!event.repeat) $("send").requestSubmit();
       }
     };
+    const setupHint = el("div", "", "dri-model-setup");
+    setupHint.hidden = true;
+    setupHint.setAttribute("role", "status");
+    $("send").prepend(setupHint);
+    function showModelSetup(missing) {
+      const member = bot(missing.botId);
+      const choose = member && missing.canChoose;
+      const message = choose ? "请为 " + member.name + " 选择聊天模型" : "请先配置聊天模型";
+      const provider = el("button", "配置供应商", "dri-action");
+      provider.type = "button";
+      provider.onclick = async () => {
+        try {
+          await call("drifox.openProviders");
+          setupHint.hidden = true;
+        } catch { /* call 已显示操作提示 */ }
+      };
+      setupHint.replaceChildren(el("span", "未发送，" + message + "。"));
+      if (choose) {
+        const pick = el("button", "选择模型", "dri-action");
+        pick.type = "button";
+        pick.onclick = async () => {
+          setupHint.hidden = true;
+          await editBot(member);
+          const trigger = $("bot-model").nextElementSibling;
+          if (draft?.id === member.id && trigger?.offsetWidth) trigger.click();
+        };
+        setupHint.append(pick);
+      }
+      setupHint.append(provider);
+      setupHint.hidden = false;
+    }
     $("send").onsubmit = async (event) => {
       event.preventDefault();
       if (answerSending || attachmentComposer.busy || conversationWorking()) return;
       if (!selected2 || !current() || composing || !$("content").value.trim() && !attachmentsDraft.length) return;
       const target2 = { ...selected2 }, content = $("content").value.trim() ? $("content").value : "请查看附件。", attachments = attachmentsDraft, references = referencesDraft;
-      const question = /^\/(?:btw|side)(?:\s|$)/i.test(content) ? null : chatQuestions().find((q) => q.status === "pending");
+      const aside = /^\/(?:btw|side)(?:\s|$)/i.test(content);
+      const question = aside ? null : chatQuestions().find((q) => q.status === "pending");
       if (question && !attachments.length && !references.length) {
         answerSending = true;
         try {
@@ -13869,6 +13902,25 @@
         }
         return;
       }
+      // 提交前只读检查。等待期间切换会话或修改草稿，都不能让旧的回调清空新输入。
+      const input = $("content").value, files = attachments.slice(), refs = references.slice();
+      answerSending = true;
+      try {
+        const missing = await call("drifox.modelSetup", { id: target2.id, aside });
+        const unchanged = (now, before) => now.length === before.length && now.every((item, i) => item === before[i]);
+        if (closed || selectionKey(selected2) !== selectionKey(target2) || $("content").value !== input ||
+            !unchanged(attachmentsDraft, files) || !unchanged(referencesDraft, refs) ||
+            composing || attachmentComposer.busy || conversationWorking()) return;
+        if (missing) {
+          showModelSetup(missing);
+          return;
+        }
+      } catch {
+        return;
+      } finally {
+        answerSending = false;
+      }
+      setupHint.hidden = true;
       $("content").value = "";
       $("content").style.height = "28px";
       attachmentsDraft = [];

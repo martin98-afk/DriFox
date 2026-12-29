@@ -41,6 +41,15 @@ def test_search_reveals_setting_in_short_window(ui_app, qtbot, ui_capture):
     check("预算策略", "context", "resolver")
     check("工具结果入库", "context", "stage:ingest")
     check("发送前", "context", "stage:send")
+    check("深色模式", "appearance", "theme_mode")
+    check("通知声音", "common", "notify_sound")
+    check("回车换行", "common", "busy_enter")
+    check("项目文件夹", "common", "workspaces_dir")
+    check("回收站", "security", "open_snapshot_dir")
+    check("自动更新", "update", "auto_check_update")
+    check("网络代理", "update", "update_proxy_mode")
+    check("更新日志", "update", "open_changelog")
+    check("手动检查更新", "update", "check_update")
 
 
 def _assert_visible_setting(card, tab, key, qtbot):

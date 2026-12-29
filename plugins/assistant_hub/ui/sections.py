@@ -962,17 +962,16 @@ class ProfileSection(_Section):
         super().__init__("基本信息", parent)
         self._suspend_autosave = True  # bind() 期间不触发自动保存
 
-        # 表单整体固定宽度、居中（不占满整行；两行 label 左缘对齐）
-        FORM_W = 520
+        # 不让固定表单宽度撑大整个资料页，窄窗内仍能点到右侧操作。
         form_holder = QWidget()
-        form_holder.setFixedWidth(FORM_W)
+        form_holder.setMaximumWidth(520)
         form = QVBoxLayout(form_holder)
         form.setContentsMargins(0, 0, 0, 0)
         form.setSpacing(6)
 
         row1 = QHBoxLayout()
-        lbl1 = _title_label("对他/她的称呼", 11)
-        lbl1.setFixedWidth(118)  # 与下行 label 同宽 → 控件左缘对齐（须容纳"对他/她的称呼"7 字符）
+        lbl1 = _title_label("助手名称", 11)
+        lbl1.setFixedWidth(108)
         row1.addWidget(lbl1)
         self._name = QLineEdit()
         self._name.setStyleSheet(_input_style())
@@ -981,8 +980,8 @@ class ProfileSection(_Section):
         form.addLayout(row1)
 
         row_addr = QHBoxLayout()
-        lbl_addr = _title_label("对你的称呼", 11)
-        lbl_addr.setFixedWidth(118)
+        lbl_addr = _title_label("怎么称呼你", 11)
+        lbl_addr.setFixedWidth(108)
         row_addr.addWidget(lbl_addr)
         self._addressing = QLineEdit()
         self._addressing.setStyleSheet(_input_style())
@@ -994,7 +993,7 @@ class ProfileSection(_Section):
         # 用户头像：预览 + 选择按钮（选中的头像注入消息身份行，显示在用户消息旁）
         row3 = QHBoxLayout()
         lbl3 = _title_label("你的头像", 11)
-        lbl3.setFixedWidth(118)
+        lbl3.setFixedWidth(108)
         row3.addWidget(lbl3)
         self._user_avatar = RoundAvatar(size=40, text="?", color="#7C3AED")
         row3.addWidget(self._user_avatar)
@@ -1009,13 +1008,12 @@ class ProfileSection(_Section):
 
         wrap = QHBoxLayout()
         wrap.addStretch()
-        wrap.addWidget(form_holder)
+        wrap.addWidget(form_holder, 1)
         wrap.addStretch()
         self.body().addLayout(wrap)
         self.body().addWidget(
             _hint(
-                "对话模型跟随系统配置（助手不单独设置）。"
-                "用户头像显示在消息列表中你的消息旁，每个助手独立设置。改动自动保存。"
+                "改动自动保存。每个助手可以使用不同的称呼和用户头像，对话模型跟随系统设置。"
             )
         )
 

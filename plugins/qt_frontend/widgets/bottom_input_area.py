@@ -2184,7 +2184,7 @@ class SendableTextEdit(TextEdit):
         self.historyPositionChanged.emit(self._history_index + 1, len(self._history_list))
 
     def return_from_history(self):
-        """键盘和工具栏共用，恢复进入回看之前的正文和附件。"""
+        """恢复进入回看之前的正文和附件。"""
         if self._history_index >= 0:
             self._history_index = -1
             self._set_history_text()

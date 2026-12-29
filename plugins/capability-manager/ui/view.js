@@ -1797,7 +1797,13 @@ registerPage('capabilities', function (row) {
         const targetTop=listPosBag[tab]||0;
         const mainTopPrev=main.scrollTop;
         ++docRequest;main.textContent='';main.classList.toggle('panes',!!data?.groups);if(!data)return;
-        if(data.error){main.textContent=data.error;return}
+        if(data.error){
+            const notice=el('div','ca-empty-text');
+            notice.setAttribute('role','status');
+            notice.append(el('p','ca-note',tabs[tab]+'暂时无法加载'),button('重新加载',()=>load(tab,true)));
+            main.append(notice);
+            return;
+        }
         const keyword=q.value.trim().toLowerCase();
         if(tab!=='overview')filters();
         if(tab==='overview'){

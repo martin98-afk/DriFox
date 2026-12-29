@@ -193,6 +193,13 @@ def test_mac_sidebar_button_reverses_in_place(ui_app, qtbot, monkeypatch):
         assert not panel._animating and not panel._collapsed
 
         qtbot.mouseClick(button, Qt.LeftButton)
+        # 末段对话页可能仅移动而不再缩放。模拟连续几帧，不给异步重排补救的机会。
+        anim = tm._sidebar_anim
+        for fraction in (0.75, 0.79, 0.83, 0.90, 0.95, 0.99):
+            anim.setCurrentTime(round(anim.duration() * fraction))
+            project_left = mw._project_avatar.mapTo(tm, QPoint()).x()
+            sidebar_right = button.mapTo(tm, QPoint(button.width(), 0)).x()
+            assert project_left >= sidebar_right, (fraction, project_left, sidebar_right)
         qtbot.waitUntil(lambda: not panel._animating)
         assert tm._splitter.sizes()[0] == compact_width and not bar._titlebar_brand.isVisible()
         assert button.isVisible() and button.mapTo(tm, button.rect().center()).y() == center.y()

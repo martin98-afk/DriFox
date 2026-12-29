@@ -587,6 +587,7 @@ def _provider_catalog():
         "names",
         "capability_types",
         "has_balance_support",
+        "ensure_loaded",
         "is_ready",
         "add_ready_listener",
         all="all_providers",

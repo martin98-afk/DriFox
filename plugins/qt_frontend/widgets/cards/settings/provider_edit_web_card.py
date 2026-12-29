@@ -938,6 +938,10 @@ class ProviderEditWebCard(QWidget):
         """保存：取值/判空/组字典交给 provider_save_plan（与原卡同一链路）"""
         from ....dependencies import provider_save_plan
 
+        if self._fetch_running:
+            self._section.call_js("__setStatus", "pe:fetch_result", "正在获取模型列表，请等列表更新后再保存。")
+            return
+
         if self._login_running:
             self._set_login_result("尚未收到授权结果，未保存。请等待授权成功，或点击「中止」。")
             return

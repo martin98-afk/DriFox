@@ -1,4 +1,5 @@
 ---
+display_name: 编写代码
 description: 面向实际编码实现的构建智能体。负责读取代码、修改文件、运行验证并收敛结果。
 mode: all
 steps: 1000

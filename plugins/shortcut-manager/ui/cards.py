@@ -224,12 +224,29 @@ def _display_keys(shortcut: str) -> str:
     return (QKeySequence(shortcut).toString(QKeySequence.NativeText) or shortcut).replace("+", " + ")
 
 
+def _search_text(text: str) -> str:
+    # 侧栏用「对话」，命令说明里也有「聊天」和「会话」。
+    return "".join(text.casefold().split()).replace("对话", "会话").replace("聊天", "会话")
+
+
+def _key_chord(text: str) -> str:
+    """按整组键匹配，避免搜索 ⌘N 同时命中 ⇧⌘N。保留单个修饰键的文本搜索。"""
+    text = text.translate(str.maketrans({"⇧": "shift+", "⌘": "cmd+", "⌥": "alt+", "⌃": "ctrl+"}))
+    parts = text.casefold().split("+")
+    if len(parts) < 2 or not parts[-1]:
+        return ""
+    aliases = {"command": "cmd", "option": "alt", "control": "ctrl"}
+    mods = sorted(aliases.get(key, key) for key in parts[:-1])
+    if not all(key in {"cmd", "ctrl", "alt", "shift", "meta"} for key in mods):
+        return ""
+    return "+".join([*mods, parts[-1]])
+
+
 def _search_index(cmd: dict) -> str:
     shortcut = cmd.get("shortcut") or ""
     native = _display_keys(shortcut)
     aliases = native.replace("⇧", "Shift+").replace("⌘", "Cmd+").replace("⌥", "Option+").replace("⌃", "Ctrl+")
-    terms = f"/{cmd['name']} {cmd.get('description', '')} {_portable_keys(shortcut)} {native} {aliases}"
-    return "".join(terms.casefold().split())
+    return _search_text(f"/{cmd['name']} {cmd.get('description', '')} {_portable_keys(shortcut)} {native} {aliases}")
 
 
 def _find_conflicts(shortcut: str, all_commands: list, exclude_cmd: str = "") -> list:
@@ -931,7 +948,8 @@ class ShortcutManagerCard(QWidget):
 
     def _on_search(self, text: str, *, reorder=False):
         # 搜索覆盖完整索引，优先构建命中项。已经生成的行仅切换可见性。
-        query = "".join(text.casefold().split())
+        query = _search_text(text)
+        chord = _key_chord(query)
         matches = 0
         prepared = 0
         first_page = 16
@@ -940,7 +958,7 @@ class ShortcutManagerCard(QWidget):
         self._fill_timer.stop()
         self._pending_rows.clear()
         for row in self._rows:
-            match = query in row.search_index
+            match = chord in row.key_chords if chord else query in row.search_index
             matches += match
             if not row.ready and (match or len(self._rows) <= first_page):
                 if prepared < first_page:
@@ -1026,6 +1044,10 @@ class ShortcutManagerCard(QWidget):
                 row = _CommandRow(data, self._content)
                 row.setMinimumHeight(self._row_heights[bool(data.description)])
                 row.search_index = _search_index(cmd)
+                row.key_chords = {
+                    _key_chord(_search_text(_display_keys(data.shortcut))),
+                    _key_chord(_search_text(_portable_keys(data.shortcut))),
+                }
                 if data.conflict:
                     row.search_index += "冲突·" + "".join(_display_keys(data.shortcut).casefold().split())
                 if data.customized:

@@ -105,6 +105,49 @@ def test_recycled_row_stops_motion_and_retheme(history, monkeypatch, qapp):
     assert row._hover == 1 and not motion.state()
 
 
+def test_find_and_copy_local_file_after_reuse(history, monkeypatch, qtbot, qapp, tmp_path):
+    clipboard = Mock()
+    monkeypatch.setattr(ui.QApplication, "clipboard", lambda: clipboard)
+    monkeypatch.setattr(ui.InfoBar, "success", Mock())
+    monkeypatch.setattr(ui.InfoBar, "warning", Mock())
+    paths = [tmp_path / (("同名访谈笔记" * 7) + suffix + ".json") for suffix in ("初稿", "终稿")]
+    records = _records(2)
+    for record, path in zip(records, paths, strict=True):
+        write_text_keep_eol(path, "{}")
+        record.update(title="同一场访谈", file_path=str(path))
+    history.resize(320, 584)
+    history._on_records_loaded(records)
+    qapp.processEvents()
+    first, last = _visible(history)
+    for row, path in zip((first, last), paths, strict=True):
+        assert row._filename.text().endswith(".json") and row._filename.text() != path.name
+        assert row._filename.toolTip() == str(path)
+        assert row._filename.geometry().right() < row._path_btn.x()
+        assert row._delete_btn.geometry().right() < row.width()
+        assert row._open_btn.text() == "定位"
+    history._search_input.setText("终稿 " + records[1]["upload_url"])
+    qapp.processEvents()
+    assert _visible(history) == [last] and history._status_lb.text() == "1 / 2"
+    qtbot.mouseClick(last._path_btn, Qt.LeftButton)
+    clipboard.setText.assert_called_once_with(str(paths[1]))
+
+    # 复用后复制新记录的路径。文件在页面显示期间移走时不可把旧路径写入剪贴板。
+    item = ui._RecordItem(records[0])
+    qtbot.addWidget(item)
+    assert item.try_reuse(records[1])
+    item.show()
+    assert item._filename.accessibleName() == paths[1].name
+    assert paths[1].name in item._open_btn.accessibleName()
+    clipboard.reset_mock()
+    qtbot.mouseClick(item._path_btn, Qt.LeftButton)
+    clipboard.setText.assert_called_once_with(str(paths[1]))
+    paths[1].rename(tmp_path / "已移动.json")
+    qtbot.mouseClick(item._path_btn, Qt.LeftButton)
+    clipboard.setText.assert_called_once()
+    qtbot.waitUntil(lambda: item._path_btn.isHidden() and item._download_btn.isVisible())
+    ui.InfoBar.warning.assert_called_once()
+
+
 def test_download_survives_filter_and_refresh(history, monkeypatch, qtbot, tmp_path):
     card = history
     original = _visible(card)[0]

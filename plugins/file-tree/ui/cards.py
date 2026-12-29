@@ -178,7 +178,12 @@ def _file_tree_context(ctx: dict) -> dict:
     paths = WorkspaceSelector.roots(
         ctx.get("project_name"), ctx.get("project_root"), ctx.get("backend"), ctx.get("main_widget")
     )
-    return {**{k: ctx[k] for k in fields if k in ctx}, "backend": bool(ctx.get("backend")), "workspace_paths": paths}
+    return {
+        **{k: ctx[k] for k in fields if k in ctx},
+        "backend": bool(ctx.get("backend")),
+        "workspace_paths": paths,
+        "can_edit_workspace": "project.workspace_dialog" in (ctx.get("capabilities") or ()),
+    }
 
 
 def _ctx_text_color(ctx: dict, secondary: bool = False) -> str:
@@ -286,7 +291,7 @@ def _objc_bridge():
         _OBJC_BRIDGE = (lib, msg, msg1)
     return _OBJC_BRIDGE
 
-def _mac_clear_window_bg(widget) -> None:
+def _mac_clear_window_bg(widget: QMenu) -> None:
     """mac：把菜单窗口的 NSWindow.backgroundColor 设为 clearColor
 
     ★ WA_TranslucentBackground 只把窗口标记为非 opaque，
@@ -301,10 +306,17 @@ def _mac_clear_window_bg(widget) -> None:
     """
     if sys.platform != "darwin" or QApplication.platformName() != "cocoa":
         return
+    if not widget.isWindow() or not widget.isVisible():
+        return
+    # 只读已显示菜单的窗口。对子控件调用 QWidget.winId() 会把工作台的祖先和兄弟也变成原生视图。
+    handle = widget.windowHandle()
+    if handle is None:
+        return
     try:
         import ctypes
+
         lib, msg, msg1 = _objc_bridge()
-        view = ctypes.c_void_p(int(widget.winId()))
+        view = ctypes.c_void_p(int(handle.winId()))
         window = ctypes.c_void_p(msg(view, lib.sel_registerName(b"window")))
         nscolor = ctypes.c_void_p(lib.objc_getClass(b"NSColor"))
         clear = ctypes.c_void_p(msg(nscolor, lib.sel_registerName(b"clearColor")))
@@ -866,8 +878,13 @@ class FileTreeCard(QWidget):
         self._placeholder.setWordWrap(True)
         self._ph_page = QWidget()
         _ph_layout = QVBoxLayout(self._ph_page)
-        _ph_layout.setAlignment(Qt.AlignCenter)
+        _ph_layout.setAlignment(Qt.AlignVCenter)
         _ph_layout.addWidget(self._placeholder)
+        self._setup_workspace = TransparentPushButton(icons.FOLDER, "设置工作区", self._ph_page)
+        self._setup_workspace.setCursor(Qt.PointingHandCursor)
+        self._setup_workspace.clicked.connect(self._open_workspace_dialog)
+        self._setup_workspace.hide()
+        _ph_layout.addWidget(self._setup_workspace, 0, Qt.AlignCenter)
         self._new_file = TransparentPushButton(icons.DOCUMENT, "新建文件", self._ph_page)
         self._new_file.clicked.connect(lambda: self._create_new_file(self._project_root))
         self._new_file.hide()
@@ -1725,7 +1742,8 @@ class FileTreeCard(QWidget):
                 self._show_placeholder("正在加载文件树...")
                 self._stack.setCurrentIndex(1)
         self._project_root = root
-        self._create_btn.setEnabled(bool(root))
+        if not root:
+            self._set_root_actions(False)
         self._root_label.setText(root)
         self._tree_view.project_root = root
         self._watcher.set_root(root)
@@ -1874,6 +1892,11 @@ class FileTreeCard(QWidget):
             f"QAbstractButton:pressed {{ background: {accent_tint}; }}"
             f"QAbstractButton:focus {{ border-color: {accent.name()}; }}"
         )
+        self._setup_workspace.setStyleSheet(
+            create_style + f"QAbstractButton {{ color: {tc_hex}; background: {accent_tint}; padding: 7px 15px; }}"
+            f"QAbstractButton:hover {{ border-color: {accent.name()}; }}"
+        )
+        self._setup_workspace.setIcon(icons.FOLDER.icon(color=self._colors["text"]))
         for button, icon in ((self._new_file, icons.DOCUMENT), (self._new_folder, icons.FOLDER_ADD)):
             button.setStyleSheet(create_style)
             button.setIcon(icon.icon(color=self._colors["text"]))
@@ -1912,12 +1935,12 @@ class FileTreeCard(QWidget):
     def _async_load_tree(self, target_dir: Optional[str] = None):
         scan_dir = target_dir or self._project_root
         if not scan_dir or not os.path.isdir(scan_dir):
-            if not target_dir:
-                self._reset_scan_queue()
-            self._show_error("项目目录不存在，请先设置工作目录")
+            if not target_dir or _same_path(scan_dir, self._project_root):
+                self._show_missing_workspace()
             return
 
         if _same_path(scan_dir, self._project_root):
+            self._set_root_actions(True)
             self._request_scan(scan_dir, self._on_root_scan_done, urgent=True)
         else:
             self._request_scan(scan_dir, lambda entries, _d=scan_dir: self._on_child_scan_done(entries, _d))
@@ -2027,7 +2050,10 @@ class FileTreeCard(QWidget):
             self._source_model.mark_failed(scan_dir)  # 熔断：不再自动重试
             logger.error(f"[FileTree] 扫描失败: {error_msg}")
             if _same_path(scan_dir, self._project_root):
-                self._show_error("扫描目录时出错")  # 仅根目录失败才报错（子目录失败不空整树）
+                if os.path.isdir(scan_dir):
+                    self._show_error("无法读取工作区，请检查文件夹访问权限后刷新")
+                else:
+                    self._show_missing_workspace()
         if self._worker_thread is not None:
             self._worker_thread.quit()
 
@@ -2087,6 +2113,7 @@ class FileTreeCard(QWidget):
         ★ 初装（model_root 为空）没有旧根，天然落入「不属于旧根」分支，不必再
         单独判 ``is_initial_load``。
         """
+        self._set_root_actions(True)
         model_root = self._source_model.project_root()
         if _same_path(scan_dir, model_root):
             self._source_model.refresh_root(entries)
@@ -2116,8 +2143,45 @@ class FileTreeCard(QWidget):
             self._show_placeholder("项目目录为空", allow_create=True)
         self._flush_pending_reveal()
 
-    def _show_placeholder(self, message: str, *, allow_create: bool = False) -> None:
+    def _set_root_actions(self, enabled: bool) -> None:
+        for button in (self._create_btn, self._search_btn, self._quick_btn, self._folder_btn):
+            button.setEnabled(enabled)
+
+    def _show_missing_workspace(self) -> None:
+        self._reset_scan_queue()
+        self._set_root_actions(False)
+        self._search_edit.clear()
+        self._set_search_visible(False)
+        self._quick_btn.setChecked(False)
+        self._watcher.clear()
+        if self._source_model.project_root():
+            self._source_model.set_project("", [])
+        message = "工作区文件夹不可用" if self._project_root else "还没有为项目选择文件夹"
+        self._show_placeholder(message, setup=True)
+        if self._stack.currentIndex() != _PAGE_PREVIEW:
+            self._stack.setCurrentIndex(_PAGE_PLACEHOLDER)
+
+    def _open_workspace_dialog(self) -> None:
+        # 工作台跨会话复用。点击时重新获取当前窗口能力，不能缓存旧窗口的闭包。
+        try:
+            ctx = self._host_context_provider() if self._host_context_provider else {}
+            pool = ctx.get("capabilities")
+            if pool is not None and "project.workspace_dialog" in pool:
+                if pool["project.workspace_dialog"](self._workspace.project):
+                    self.refresh_data()
+                    return
+        except (KeyError, PermissionError, RuntimeError) as exc:
+            logger.warning(f"[FileTree] 打开工作区设置失败: {exc}")
+        self._notify("请切回项目对话，再设置工作区。", title="工作区设置不可用")
+
+    def _show_placeholder(self, message: str, *, allow_create: bool = False, setup: bool = False) -> None:
+        editable = bool(
+            self._workspace.project and self._host_context_provider and self._context.get("can_edit_workspace")
+        )
+        if setup and not editable:
+            message += "\n请在项目菜单中选择「编辑项目」"
         self._placeholder.setText(message)
+        self._setup_workspace.setVisible(editable and (setup or allow_create))
         self._new_file.setVisible(allow_create and bool(self._project_root))
         self._new_folder.setVisible(allow_create and bool(self._project_root))
 
@@ -2907,12 +2971,14 @@ class FileTreeCard(QWidget):
         """左半：用系统默认程序（资源管理器）打开项目根目录"""
         if self._project_root and os.path.isdir(self._project_root):
             self._open_in_explorer(self._project_root)
+        else:
+            self._show_missing_workspace()
 
     def _show_root_open_with_menu(self):
         """右半：根目录的候选程序列表"""
         root = self._project_root
         if not root or not os.path.isdir(root):
-            self._show_error("项目目录不存在，请先设置工作目录")
+            self._show_missing_workspace()
             return
         self._show_open_with_menu(root, self._root_open_anchor())
 
@@ -3567,7 +3633,7 @@ class FileTreeCard(QWidget):
                 return True
         if obj is self.window() and event.type() == QEvent.Resize:
             self.updateGeometry()
-        elif event.type() == QEvent.Show:
-            # 菜单原生窗口此刻已由 Qt 按 popup 路径正常创建，设底色不干扰其生命周期
+        elif event.type() == QEvent.Show and isinstance(obj, QMenu):
+            # 树、搜索框和宿主窗口也共用这个过滤器，只有菜单需要调整原生窗口底色。
             _mac_clear_window_bg(obj)
         return super().eventFilter(obj, event)

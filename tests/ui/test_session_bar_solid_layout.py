@@ -215,16 +215,25 @@ def test_overlay_tracks_drafts_and_history(ui_app, qtbot, ui_capture):
         qtbot.waitUntil(lambda: button.isVisible() and 0 < bar.value() < bar.maximum())
         assert button.geometry().bottom() < composer.y()
         qtbot.wait(150)
-        # 上方历史占位替换为实卡时，总高度与滚动值会同步修正。
-        # 逐像素比较阅读区首条消息及其相对视口的位置。
-        position = chat._viewport_reading_position()
-        assert position is not None
+        # 上沿的半张估高卡可能被实卡替换并缩短。跟踪阅读区内完整显示的第一条
+        # 提问，用同一个气泡在视口里的实际坐标检查补偿，避免把估高差算成位移。
+        def visible_question():
+            for widget in chat.chat_layout.message_widgets():
+                if getattr(widget, "role", None) == "user" and widget.isVisible():
+                    y = widget.mapTo(viewport, QPoint()).y()
+                    if view.top <= y and y + widget.height() <= viewport.height() - view.bottom:
+                        return widget
+            return None
+
+        qtbot.waitUntil(lambda: visible_question() is not None)
+        question = visible_question()
+        position = question.mapTo(viewport, QPoint()).y()
         ui_capture(chat, "session-reading", delay=1)
         editor.setPlainText("再补上一行草稿。\n" * 5)
         qtbot.waitUntil(lambda: composer.height() > initial + 50)
         qtbot.wait(100)
         assert viewport.geometry() == original
-        assert chat._viewport_reading_position() == position
+        assert question.isVisible() and question.mapTo(viewport, QPoint()).y() == position
         assert button.geometry().bottom() < composer.y()
         assert viewport.graphicsEffect().isEnabled() or view._solid_fade.isVisible()
         ui_capture(chat, "session-draft", delay=1)

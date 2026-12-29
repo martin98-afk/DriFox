@@ -27,6 +27,8 @@ component_items = use("service.extension_host:component_items")
 global_card_controller = use("service.qt_frontend:global_card_controller")
 hook_events = use("service.conversation_engine:hook_events")
 host_service = use("service.extension_host:host_service")
+mcp_sources = use("service.extension_host:mcp_sources")
+plugin_catalog = use("service.extension_host:ui_catalog")
 schemas = use("service.tool_runtime:schemas")
 tool_loading = use("service.tool_runtime:tool_loading")
 tool_selection = use("service.tool_runtime:tool_selection")
@@ -198,9 +200,9 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
             self._reload.start()
         elif key.startswith(("comp:", "item:")):
             parts = key.split(":", 3)
-            if len(parts) < 3 or parts[2] not in ("tools", "agents"):
+            if len(parts) != (4 if parts[0] == "item" else 3) or parts[2] not in ("tools", "agents"):
                 return
-            pm = self._plugin_manager()
+            pm = plugin_catalog
             if not pm.is_enabled(parts[1]) or (parts[0] == "item" and not pm.is_component_enabled(*parts[1:3])):
                 self._reload.start()
                 return
@@ -252,9 +254,8 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
         if name == "mcp":
             existing = set()
             try:
-                pm = self._plugin_manager()
-                if pm is not None and pm.is_initialized():
-                    existing = {str(s.get("name", "")) for s in (pm.get_mcp_servers() or []) if s.get("name")}
+                if mcp_sources.is_initialized():
+                    existing = {str(s["name"]) for s in (mcp_sources.get_mcp_servers() or []) if s.get("name")}
             except Exception as e:  # noqa: BLE001
                 logger.warning(f"[CapabilityPage] 读取现有 MCP 服务器失败: {e}")
             scanned = scan_mcp_sources(existing_names=existing)
@@ -294,7 +295,7 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
             return
         try:
             if entry["tab"] == "mcp":
-                result = import_mcp_candidates(entry["candidates"], ids, self._plugin_manager())
+                result = import_mcp_candidates(entry["candidates"], ids, mcp_sources)
             else:
                 result = import_skill_candidates(
                     entry["candidates"], ids, mode=mode if mode in ("copy", "link") else "copy"
@@ -574,7 +575,7 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
         return self.hookListCard
 
     def _components(self, tab, overview=False):
-        pm = self._plugin_manager()
+        pm = plugin_catalog
         live = defaultdict(list)
         if tab == "tools":
 
@@ -599,7 +600,9 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
                 "selectorModel": self.cfg.tool_selection_model.value,
                 "selectorModels": tool_selection.model_choices(self.cfg),
                 "managed": bool(self.cfg.ai_capability_management.value),
-                "managerAvailable": pm.is_item_enabled("capability-manager", "tools", "manage_capabilities"),
+                "managerAvailable": self._component_switches().is_item_enabled(
+                    "capability-manager", "tools", "manage_capabilities"
+                ),
             }
         groups = []
         for plugin in sorted(pm.list_plugins(), key=lambda p: (not p.is_system, p.name)):
@@ -665,8 +668,7 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
             }
         if tab == "mcp":
             if overview:
-                pm = self._plugin_manager()
-                servers = pm.get_mcp_servers() if pm.is_initialized() else []
+                servers = mcp_sources.get_mcp_servers() if mcp_sources.is_initialized() else []
                 return {
                     "groups": [
                         {

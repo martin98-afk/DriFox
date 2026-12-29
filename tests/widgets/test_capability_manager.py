@@ -55,7 +55,8 @@ def test_group_keeps_item_preferences(qapp, tmp_path, tab, folder):
     with (
         patch.object(page.CapabilityPage, "_create_view"),
         patch.object(page.CapabilityPage, "load"),
-        patch.object(page.CapabilityPage, "_plugin_manager", return_value=pm),
+        patch.object(page, "plugin_catalog", pm),
+        patch.object(page.CapabilityPage, "_component_switches", return_value=pm),
         patch("plugins.extension_host.host.PluginHostService.get_instance"),
         patch("plugins.tool_runtime.toolkit._ensure_plugin_tools_loaded"),
     ):
@@ -69,6 +70,8 @@ def test_group_keeps_item_preferences(qapp, tmp_path, tab, folder):
         assert not entries[pm.disabled_items.return_value[0]]["checked"]
         if tab == "agents":
             assert entries["build"]["help"]
+            assert entries["build"]["label"] == "编写代码"
+            assert entries["build"]["key"] == "item:system-agents:agents:build"
         else:
             assert entries["websearch"]["params"]
         panel.write_value(group["items"][0]["key"], "true")
@@ -274,7 +277,9 @@ def test_loading_and_pin_preferences_do_not_enable_plugins(monkeypatch):
         ai_capability_state=SimpleNamespace(value={}),
         set=lambda item, value, save: setattr(item, "value", value),
     )
-    panel = SimpleNamespace(cfg=cfg, _reload=MagicMock(), _plugin_manager=MagicMock())
+    panel = SimpleNamespace(cfg=cfg, _reload=MagicMock())
+    catalog = MagicMock()
+    monkeypatch.setattr(page, "plugin_catalog", catalog)
     registry = SimpleNamespace(has=lambda name: name == "wiki")
     monkeypatch.setattr("plugins.tool_runtime.toolkit.registry.ToolRegistry.get_instance", lambda: registry)
     update = page.CapabilityPage.write_value
@@ -286,7 +291,7 @@ def test_loading_and_pin_preferences_do_not_enable_plugins(monkeypatch):
     assert cfg.tool_loading.value == "auto" and cfg.pinned_tools.value == ["wiki"]
     update(panel, "pin_tool:wiki", "false")
     assert cfg.pinned_tools.value == []
-    panel._plugin_manager.assert_not_called()
+    assert not catalog.mock_calls
 
 
 def test_mcp_deep_link_waits_for_document():
@@ -311,7 +316,10 @@ def test_hide_runtime_plugins_without_tools(tmp_path, monkeypatch):
     monkeypatch.setattr("plugins.tool_runtime.toolkit.registry.ToolRegistry.get_instance", MagicMock())
     from plugins.foundation.utils.config import Settings
 
-    panel = SimpleNamespace(cfg=Settings.get_instance(), _plugin_manager=lambda: pm, catalog=page.ToolCatalog(tmp_path))
+    monkeypatch.setattr(page, "plugin_catalog", pm)
+    panel = SimpleNamespace(
+        cfg=Settings.get_instance(), _component_switches=lambda: pm, catalog=page.ToolCatalog(tmp_path)
+    )
     result = page.CapabilityPage._components(panel, "tools")
     assert [g["id"] for g in result["groups"]] == ["real"]
     assert result["groups"][0]["items"][0]["checked"] is False

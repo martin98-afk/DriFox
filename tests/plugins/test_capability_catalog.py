@@ -9,7 +9,9 @@ import pytest
 def test_catalog_size_and_ids():
     from drifox_zero.capabilities import catalog
 
-    assert len(catalog.CATALOG) == 134
+    assert len(catalog.CATALOG) == 135
+    assert catalog.CATALOG["project.workspace_dialog"].surfaces == {"ui"}
+    assert catalog.CATALOG["project.workspace_dialog"].level.value == "medium"
     assert catalog.CATALOG["ui.card.show"].surfaces == {"ui", "tool"}
     assert catalog.CATALOG["log.routes"].surfaces == {"tool"}
     for cid in (

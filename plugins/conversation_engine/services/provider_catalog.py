@@ -27,6 +27,11 @@ def has_balance_support(name):
     return _current().has_balance_support(name)
 
 
+def ensure_loaded():
+    """复用当前注册表的线程安全预热，不向界面暴露注册表实例。"""
+    _current().ensure_loaded()
+
+
 def is_ready():
     return _current().is_ready()
 

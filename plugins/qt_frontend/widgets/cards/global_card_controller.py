@@ -53,6 +53,7 @@ class GlobalCardController:
 
         # ── 懒构建的全局卡片实例 ──
         self._settings_popup = None
+        self._settings_origin: tuple[str, str] | None = None
         # 构建中标志：LLMSettingsCard 构造链（Hook/MCP 子卡刷新）含
         # QCoreApplication.processEvents()，事件重入可能再次进入 ensure_settings_popup。
         # 若不加保护，会在 _settings_popup 赋值前递归构建多张设置卡（P024：重叠显示）。
@@ -267,6 +268,7 @@ class GlobalCardController:
             self._settings_popup.setVisible(False)
             self._connect_settings_page()
             self._settings_popup.closed.connect(lambda: self._card_manager.hide_card("settings", GLOBAL_WINDOW_ID))
+            self._settings_popup.closed.connect(self._return_to_settings_origin)
             # 注册到 CardManager 与全局容器（system_card=True 仅做全局互斥，不隐藏输入区）
             mgr = self._card_manager
             mgr.register_card(GLOBAL_WINDOW_ID, ContainerType.TOP, "settings", self._settings_popup, system_card=True)
@@ -335,6 +337,30 @@ class GlobalCardController:
         if action is not None:
             action()
 
+    def _remember_settings_origin(self):
+        # 设置与插件页互斥。切换设置子页时保留最初的来源，显式返回才恢复。
+        tm = self._tab_manager
+        tab_id = getattr(getattr(tm, "_tab_panel", None), "active_titlebar_list_id", None)
+        self._settings_origin = (tm._current_scope_key(), tab_id) if tab_id else None
+
+    def _return_to_settings_origin(self):
+        origin, self._settings_origin = self._settings_origin, None
+        if not origin:
+            return
+        scope, tab_id = origin
+        tm, card = self._tab_manager, self._settings_popup
+
+        def resume():
+            from PyQt5 import sip
+
+            if sip.isdeleted(tm) or card is not self._settings_popup or not card.isHidden():
+                return
+            if tm._current_scope_key() == scope and not tm._tab_panel.active_titlebar_list_id:
+                tm.activate_registered_titlebar_tab(tab_id)
+
+        # 等关闭动画和整窗设置的显示状态都已交接。
+        QTimer.singleShot(0, resume)
+
     def toggle_settings(self):
         """切换设置卡片的显示"""
         if self._defer_settings_request(self.toggle_settings):
@@ -343,6 +369,8 @@ class GlobalCardController:
         if host is not None and host.isVisible() and self._card_manager.is_card_visible("settings", GLOBAL_WINDOW_ID):
             host.animate(opening=host.closing)
             return
+        if self._settings_popup is None or self._settings_popup.isHidden():
+            self._remember_settings_origin()
         # 首建已同步插件导航，关闭也不需要刷新列表。
         if self._settings_popup is None:
             self.ensure_settings_popup()
@@ -363,6 +391,8 @@ class GlobalCardController:
         if self._defer_settings_request(lambda: self.open_settings(initial_tab)):
             return
         self.ensure_settings_popup()
+        if self._settings_popup.isHidden():
+            self._remember_settings_origin()
         # 先切页再显示：已打开时切 tab 不闪；show_card 只开不关（原 toggle_card 语义
         # 会在「设置卡已打开」时把跳转点击吞成关闭，用户被迫点两次）
         if initial_tab:
