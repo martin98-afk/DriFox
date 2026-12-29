@@ -172,6 +172,12 @@ class PluginManager:
 
         # 同秒等长保存也需要重载。独立服务同时追踪原生扩展和随包数据。
         def sources():
+            if "frontend" in info:
+                from .frontend import Frontend
+
+                view = Frontend(path, info["frontend"])
+                for key, digest in view.digests.items():
+                    yield "frontend/" + key, digest
             if "service_process" in info:
                 from .loaders.process_service import snapshot_files
 

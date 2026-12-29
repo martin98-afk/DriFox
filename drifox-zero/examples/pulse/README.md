@@ -13,6 +13,14 @@ python drifox-zero/examples/pulse/replay.py \
   --out pulse.html
 ```
 
+只检查或运行单个请求时，可在安装后进入本目录，使用 Zero CLI。下列命令只为本次执行使用可信 PATH 中的 Node.js 和 Swift。
+
+```bash
+zero inspect pulse-report --with-deps --json
+zero test pulse-report --with-deps --use-path --strict
+zero run pulse-report analyze --with-deps --use-path --args '[[{"id":"a","route":"/chat","at":100,"ms":1200,"status":429}]]' --json
+```
+
 用浏览器打开 `pulse.html`。默认使用固定种子的模拟数据，7,019 条输入有 19 条重复、3 条无效。6,997 条有效请求中有 157 次失败，全局 P95 为 1,097 ms，按阈值识别出三段异常。页面按 UTC+8 展示时间。
 
 加上 `--watch` 后，程序每 0.8 秒核对已选择的服务源码、清单、报告模板和输入文件，成功后替换输出文件。刷新浏览器即可看到结果。试载失败时保留上次报告。要增加或移除必需服务，核对清单后重启。修改宿主脚本本身也需要重启。

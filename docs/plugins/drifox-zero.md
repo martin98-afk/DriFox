@@ -2,7 +2,9 @@
 
 ## 从哪里开始
 
-只使用引擎时，可以直接用 [ServiceProject 和 Pulse](../../drifox-zero/README.md#从一个入口运行多语言项目) 加载一组可信服务。下文的 `python cli.py plugin` 属于 DriFox 的 `plugins/cli`，只随应用提供。
+独立开发从 [Zero 命令行](../../drifox-zero/README.md#用-zero-开发一个产品) 开始。安装 `drifox-zero` 后即可创建 Python、JavaScript、TypeScript、Swift 和网页前端插件。入口、依赖和前端可以分开替换。运行示例见 [ServiceProject 和 Pulse](../../drifox-zero/README.md#从一个入口运行多语言项目)。
+
+`python cli.py plugin` 属于 DriFox 的 `plugins/cli`。服务模板、组合、检查、试载、回归用例、类型生成和调用均复用 `drifox_zero.dev`。DriFox 提供分发能力、SDK 导入约束、用户目录保护、Qt、工具、MCP 和安装链接。独立的 `zero inspect DIR` 查询项目服务，DriFox 的 `plugin inspect ID` 查询分发能力。`frontend` 提供标准网页资源和服务请求，DriFox 原生卡片仍使用 UI 扩展点。
 
 跨语言界面可以从 [TypeScript、JavaScript 与 Swift 原生界面示例](managed-extensions.md#用目标语言直接开发界面) 开始。独立引擎负责 stdio 协议，宿主前端负责控件和可信原生视图的生命周期。
 

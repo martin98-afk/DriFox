@@ -1,5 +1,21 @@
 # 插件权限、独立服务与开发验证
 
+## 在两个入口之间校对项目
+
+只开发服务时可单独安装 Zero。下面的两个入口共用同一份插件、运行时授权逻辑和 JSON 回归用例。命令在仓库根目录执行，使用可信 Node.js 24+ 和空的临时目录。
+
+```bash
+work="$(mktemp -d)"
+python -m drifox_zero init "$work/stats" --template typescript-data
+python cli.py plugin init "$work/report" --use stats:summarize
+python -m drifox_zero init "$work/panel" --template frontend --use report:run
+printf '%s\n' '[{"operation":"request","args":[[2,3]],"expect":{"count":2,"sum":5,"min":2,"max":3}}]' > "$work/cases.json"
+python cli.py plugin test "$work/panel" --with-deps --use-path --strict --cases "$work/cases.json" --json
+python -m drifox_zero run "$work/panel" --with-deps --use-path --args '[[2,3]]' --json
+```
+
+`--use-path` 仅为选中的服务临时采用本机 Node.js 和 Swift。生产宿主应按插件目录显式配置可信路径。普通服务和独立前端插件通过能力池协作。以下原生 UI、预览、卡片和用户目录命令由 DriFox 适配。
+
 ## 用目标语言直接开发界面
 
 选一种方式即可。三种模板都在侧栏注册卡片，插件目录只有清单和目标语言源码。插件业务通过标准输入输出收发 JSON，不传图片。需要调用宿主服务时，沿用下文的独立服务与能力池，不能通过 UI 协议直接调用宿主。

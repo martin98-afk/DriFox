@@ -118,6 +118,15 @@ def check_plugin(
     if not isinstance(components, dict):
         errors.append("components 必须是对象")
         components = {}
+    if "frontend" in data:
+        from ..frontend import Frontend
+
+        try:
+            Frontend(directory.resolve(strict=True), data["frontend"])
+        except (ValueError, OSError) as exc:
+            errors.append(f"frontend 资源无效 {exc}")
+        if "service_process" in data:
+            errors.append("前端资源由进程内服务发布")
     if components_policy is None:
         if components.get("services", True) is not True:
             errors.append("请启用 services 组件")
@@ -210,6 +219,7 @@ def inspect_project(path: Path, dependencies=()) -> dict:
                 "name": directory.name,
                 "version": data.get("version", "0.0.0"),
                 "runtime": stdio.get("runtime", "python"),
+                **({"frontend": data["frontend"]} if "frontend" in data else {}),
                 "dependencies": [
                     dep.name for dep in normalize_declared(data, directory.name).values() if not dep.optional
                 ],

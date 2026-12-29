@@ -78,6 +78,7 @@
       "httpcore",
       "openai",
       "pydantic",
+      "typing_extensions",
       "anyio",
       "h11"
     ],

@@ -332,6 +332,8 @@ def _execute(args):
         if action is not None and args.template not in _SERVICE_TEMPLATES:
             raise ValueError("--action 仅适用于服务模板 " + "、".join(_SERVICE_TEMPLATES))
         if getattr(args, "with_card", False):
+            if args.template == "frontend":
+                raise ValueError("frontend 已包含独立界面，不能同时生成服务卡片")
             if args.template not in _SERVICE_TEMPLATES:
                 raise ValueError("--with-card 适用于服务模板 " + "、".join(_SERVICE_TEMPLATES))
             from .service_card import service_card_template

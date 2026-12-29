@@ -180,3 +180,22 @@ def test_handle_error_uses_lazy_registry(monkeypatch):
 
     worker._handle_error(_make_bad_request("Error code: 400 - invalid api key"))
     assert worker.error_occurred.emitted, "BadRequestError 文案应经字典分派发出"
+
+
+def test_sdk_initialization_failure_still_notifies_session(monkeypatch):
+    """SDK 连异常类也无法导入时，独立会话必须收到一次结束通知。"""
+    from plugins.conversation_engine.core.workers import chat_worker
+
+    def broken_sdk():
+        raise ValueError("private diagnostic")
+
+    worker, _ = _make_worker(_FakeClient([]), monkeypatch)
+    monkeypatch.setattr(chat_worker, "_get_openai_errors", broken_sdk)
+    notices = []
+    worker._emit_with_callback = lambda name, signal, message: notices.append((name, message))
+    worker._handle_error(ValueError("private diagnostic"))
+    assert len(notices) == 1
+    name, message = notices[0]
+    assert name == "error_occurred"
+    assert "模型客户端初始化失败" in message
+    assert "private diagnostic" not in message

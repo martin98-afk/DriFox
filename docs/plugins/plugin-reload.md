@@ -460,6 +460,8 @@ DRIFOX_TEST_CARD_ROOT=/path/to/isolated/plugins QT_QPA_PLATFORM=offscreen \
 
 ## UI 包和市场缓存的归属
 
+宿主通过 `extension_host` 的 `shared_packages` 共享 `typing_extensions`。插件带有同名模块时，加载器优先使用宿主副本。这样市场更新插件后，Pydantic 仍能识别延迟加载的模型 SDK 使用的 `TypedDict`。模型客户端初始化失败时，对话线程会通知调用方结束本轮。已出现这种类型冲突的旧进程需要完整退出并重新打开 DriFox，单独刷新工作页无法释放旧类型。
+
 UI 加载器管理每次导入的包和子模块。内置插件注册时无需遍历 `sys.modules`，不得根据插件名拼出前缀后删除整组模块。连字符和下划线可能映射到相同的旧包名。测试直接导入多个插件时也要使用各自的完整包名。
 
 市场移动用户插件前只清理启用目录和停用目录内属于目标插件的纯 Python 模块。先按完整目录段筛选，再核对真实路径与模块对象身份。跳过原生扩展和指向外部的目录链接。正常缓存清理不触发全进程垃圾回收。相关回归见[市场缓存归属](../../tests/plugins/test_marketplace_cache_ownership.py)。

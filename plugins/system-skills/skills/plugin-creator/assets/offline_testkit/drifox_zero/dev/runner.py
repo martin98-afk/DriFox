@@ -98,7 +98,7 @@ def service_runtimes(path, dependencies, args):
             missing.append(f"{name} 需要 {flag}<{spec.runtime} 绝对路径>{hint}")
     if missing:
         raise ServiceDependencyError("，".join(missing))
-    return grants if overrides else None
+    return grants
 
 
 def add_run_command(actions):
@@ -275,7 +275,7 @@ def smoke_test(path, dependencies=(), *, runtimes=None, cases=()):
         if process:
             report["process"] = process
         return report
-    except Exception as exc:
+    except (Exception, SystemExit) as exc:
         # 异常可能含有凭据，不输出正文或调用参数。
         report = {"ok": False, "stage": stage, "error": type(exc).__name__}
         if runtime and runtime.failed_dependency:

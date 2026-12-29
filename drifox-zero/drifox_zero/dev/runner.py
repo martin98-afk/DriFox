@@ -98,13 +98,14 @@ def service_runtimes(path, dependencies, args):
             missing.append(f"{name} 需要 {flag}<{spec.runtime} 绝对路径>{hint}")
     if missing:
         raise ServiceDependencyError("，".join(missing))
-    return grants if overrides else None
+    return grants
 
 
 def add_run_command(actions):
     parser = actions.add_parser("run", help="执行可信插件发布的服务，支持逐行处理 JSON 参数数组")
     parser.add_argument("path", type=Path, nargs="?", default=Path("."), help="插件目录，默认当前目录")
     parser.add_argument("operation", nargs="?", help="操作名，只有一个声明时可省略")
+    parser.add_argument("--node-bindings", action="store_true", help="随 --jsonl 输出 Node 宿主的绑定与撤销控制帧")
     add_dependencies(parser)
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--args", default="[]", help="位置参数的 JSON 数组，例如 '[[1,2,3]]'")
@@ -181,6 +182,12 @@ def run(args, *, checker=None, command="zero") -> int:
                 if cid not in runtime.services:
                     raise LookupError("目标插件没有发布该服务")
                 runtime.probe_process()
+                if getattr(args, "node_bindings", False):
+                    from ..node import announce
+
+                    if not args.jsonl:
+                        raise ValueError("--node-bindings 需要 --jsonl")
+                    announce(runtime, cid, output)
                 line = 0
                 while True:
                     stage = "input"
@@ -275,7 +282,7 @@ def smoke_test(path, dependencies=(), *, runtimes=None, cases=()):
         if process:
             report["process"] = process
         return report
-    except Exception as exc:
+    except (Exception, SystemExit) as exc:
         # 异常可能含有凭据，不输出正文或调用参数。
         report = {"ok": False, "stage": stage, "error": type(exc).__name__}
         if runtime and runtime.failed_dependency:

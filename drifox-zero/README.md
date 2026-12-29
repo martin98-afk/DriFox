@@ -11,6 +11,58 @@
 uv pip install ./drifox-zero
 ```
 
+## 用 Zero 开发一个产品
+
+安装后可使用 `zero` 或 `python -m drifox_zero`。不需要应用仓库、Qt 或用户插件目录。以下命令从空目录创建 TypeScript 数据服务、Python 组合入口和网页前端插件。先确认本机 Node.js 24+、PATH 和待执行的代码可信。
+
+```bash
+zero init stats --template typescript-data
+zero add report --use stats:summarize
+zero add panel --template frontend --use report:run
+zero inspect panel --with-deps --json
+zero check panel --with-deps --strict
+zero run panel --with-deps --use-path --args '[[1,2,3]]' --json
+zero types panel --with-deps --lang typescript > services.d.ts
+```
+
+一次调用应返回 `{"ok":true,"result":{"count":3,"sum":6,"min":1,"max":3}}`。每个插件都可以独立检查和替换。将下面的 JSON 保存为 `cases.json`。
+
+```json
+[{"operation":"request","args":[[1,2,3]],"expect":{"count":3,"sum":6,"min":1,"max":3}}]
+```
+
+```bash
+zero test panel --with-deps --use-path --cases cases.json --json
+zero dev panel request --with-deps --use-path --args '[[1,2,3]]' --json
+```
+
+`test` 会真实加载、核对注入、重载前置插件和入口、验证用例、关闭服务并检查残留。用例按顺序执行在同一实例上，失败报告给出操作和从 1 开始的编号。测试文件限 4 MiB。`dev` 使用同一个服务项目监视源码变化，按 Ctrl+C 退出。只在显式写出操作名时重放，勿重放有破坏性或外部副作用的请求。必需插件集合变化时请核对并重启。
+
+### 给 AI 开发助手的约定
+
+1. 先选择产品入口，再按可替换的职责划分服务。普通业务用 `zero init NAME --lang python|javascript|typescript|swift --action OP`。更多模板见 `zero init --help`。命令只新建目录，成功后会指出该编辑的文件。
+2. 重复 `--use NAME:OP` 会生成 Python 顺序调用代码，首项接收全部参数，之后每项接收上一步的单个返回值。并行、分支、状态或多参数映射可直接编辑组合插件的 `services/__init__.py`。保留精确授权、声明依赖和 `inject`，同时更新清单中的签名与示例。跨插件通过服务调用，避免直接导入。
+3. 用 `inspect DIR --with-deps --json` 获取所选服务的依赖和声明。用 `check DIR --strict` 先检查清单、能力和 Python 语法。两者不执行插件。JS、TS、Swift 实现的可运行性要用 `test` 和实际用例验证，类型检查仍由各语言工具完成。
+4. 将正常输入、边界输入和已修复的问题保存为回归用例。调用 `run DIR OP --args '[]' --json` 读取结果。只有一个精确导出时可省略 OP。`run --jsonl` 从标准输入逐行读取位置参数数组，保留实例和行号，一行最多 4 MiB。首个失败会结束进程。应用层可自行约定可恢复错误的返回结构。
+5. 读取退出码与 `ok`。先修复清单或授权，再看加载、调用、输出阶段。声明、实际发布、业务结果、真实宿主交互是四项不同的验证。试载不隔离操作系统权限，插件自身的 stderr 可能含业务信息。
+
+默认不运行同级目录里的其他插件。仅在可信项目使用 `--with-deps`，或通过 `--with-plugin DIR` 按顺序选择。没有默认的 PATH 查找授权。`--use-path` 只在本次执行中解析 Node.js 和 Swift。指定绝对路径可用 `--runtime` 或 `--runtime-for stats=/absolute/path/to/node`。解释器绑定到插件和运行时标识，不能指向插件自身。
+
+### 前端也由插件提供
+
+`--template frontend` 生成 `frontend/`、清单及 `request` 服务。可不绑定服务，或用单个 `--use` 绑定业务入口。`drifox_zero.frontend.mount` 在插件作用域里发布它。宿主负责创建窗口、原生权限、页面隔离和资源协议。引擎不导入 Electron 或任何图形库。
+
+| request 的位置参数 | 结果 |
+| --- | --- |
+| `[]` 或 `["@view"]` | 入口 HTML 和声明资源的内容摘要 |
+| `["@asset","style.css"]` | 声明文件的 MIME 与 Base64，适合映射到宿主的受限资源协议 |
+| `["@call", ...args]` | 向绑定的业务入口传参，省略 args 可调用无参服务 |
+| 其他参数 | 原样转发到同一精确服务，页面不能指定任意服务 ID |
+
+资源清单只允许 `frontend/` 下的单层普通文件名，拒绝链接、重复文件名和未声明资源。每个文件最多 2 MiB，合计最多 8 MiB，最多 128 项，视频等大文件应走宿主媒体通道。每次装载保存快照，资源改变参与版本计算。无法读取新资源时旧服务仍然可用。宿主可先验证新的页面和脚本再切换，关闭旧作用域会撤销服务句柄。
+
+开发工具也可以直接导入 `drifox_zero.dev` 的 `create_service`、`check_plugin`、`check_project`、`inspect_project`、`service_index`、`generate_types` 和 `smoke_test`。API 复用同一套模板和校验规则。
+
 ## 从一个入口运行多语言项目
 
 [Pulse 请求回放台](examples/pulse/README.md) 提供可运行的四插件示例。TypeScript 清洗请求，Swift 计算分位数，两个 Python 服务负责判定异常和组合数据。运行示例需要本机 Node 和 Swift。独立引擎本身仍只需要 Python 标准库。

@@ -6788,11 +6788,21 @@ class OpenAIChatWorker(dispatch.Worker):
             )
 
     def _handle_error(self, error):
+        # SDK 本身可能在构建类型时失败。此时不能依赖它分派异常，否则独立会话会等到超时。
+        try:
+            _OE = _get_openai_errors()
+        except Exception as exc:
+            logger.warning(f"[ChatWorker] 模型客户端异常类型加载失败: {type(exc).__name__}")
+            self._emit_with_callback(
+                "error_occurred",
+                self.error_occurred,
+                "模型客户端初始化失败，请完整退出并重新打开 DriFox 后重试。",
+            )
+            return
+
         fail_status = self._classify_error_for_health(error)
         if fail_status:
             self._report_health(fail_status)
-
-        _OE = _get_openai_errors()
 
         error_msg = str(error)
 

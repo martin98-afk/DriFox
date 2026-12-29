@@ -71,6 +71,8 @@ def _display(args, report):
     elif "plugins" in report:
         for plugin in report["plugins"]:
             print(f"{plugin['name']}  {plugin['version']}  {plugin['runtime']}")
+            if view := plugin.get("frontend"):
+                print(f"  前端 {view['entry']}  ·  {len(view['files'])} 个资源")
             for item in plugin["services"]:
                 print(f"  {item['id']}{item['contract'].get('signature', '')}  {item['summary']}")
             if plugin["uses"]:

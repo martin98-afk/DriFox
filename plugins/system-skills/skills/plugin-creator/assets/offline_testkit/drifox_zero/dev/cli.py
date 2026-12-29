@@ -48,7 +48,8 @@ def parser():
 def _execute(args):
     path = args.path.expanduser().absolute()
     if args.action in ("init", "add"):
-        args.template = templates.LANGUAGES.get(args.lang, args.template)
+        if args.lang:
+            args.template = templates.LANGUAGES[args.lang]
         return templates.create_service(path, args.template, action=args.service_action, use=args.use)
     path = path.resolve(strict=True)
     dependencies = runner.dependency_paths(path, args)
@@ -70,6 +71,8 @@ def _display(args, report):
     elif "plugins" in report:
         for plugin in report["plugins"]:
             print(f"{plugin['name']}  {plugin['version']}  {plugin['runtime']}")
+            if view := plugin.get("frontend"):
+                print(f"  前端 {view['entry']}  ·  {len(view['files'])} 个资源")
             for item in plugin["services"]:
                 print(f"  {item['id']}{item['contract'].get('signature', '')}  {item['summary']}")
             if plugin["uses"]:

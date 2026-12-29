@@ -8,7 +8,7 @@ from pathlib import Path
 TYPESCRIPT_TEMPLATES = ("typescript", "typescript-data")
 NODE_TEMPLATES = ("node", "data", *TYPESCRIPT_TEMPLATES)
 DATA_TEMPLATES = ("data", "typescript-data")
-SERVICE_TEMPLATES = ("service", "process", "scoped", "wasi", "swift", *NODE_TEMPLATES)
+SERVICE_TEMPLATES = ("frontend", "service", "process", "scoped", "wasi", "swift", *NODE_TEMPLATES)
 
 
 _JS_RESERVED = frozenset(
@@ -271,7 +271,7 @@ def add_template_options(parser, *, extra=()):
         action="append",
         default=[],
         metavar="PLUGIN:ACTION",
-        help="生成 Python 组合服务，按顺序调用指定服务，可重复",
+        help="生成 Python 组合服务，按顺序调用指定服务。frontend 模板只绑定一个入口",
     )
 
 
@@ -338,6 +338,11 @@ def create_service(directory: str | Path, template="service", *, action=None, us
     name = path.name
     if action is not None and not service_owner(f"service.{name}:{action}"):
         raise ValueError("--action 需以小写字母开头，限小写字母、数字和下划线，最长 64 位")
+    if template == "frontend":
+        if action not in (None, "request"):
+            raise ValueError("前端使用固定的 request 操作")
+        manifest, files, cid = _frontend_template(name, use)
+        return write_plugin(path, manifest, files, {"service": cid, "entry": str(path / "frontend/index.html")})
     if use and template != "service":
         raise ValueError("--use 仅适用于进程内 Python 服务，其他语言可供它调用")
     if template == "swift":
@@ -356,3 +361,43 @@ def create_service(directory: str | Path, template="service", *, action=None, us
     else:
         raise ValueError(f"未知服务模板 {template}")
     return write_plugin(path, manifest, files, {"service": cid, "entry": str(path / entry)})
+
+
+def _frontend_template(name, use):
+    from ..capabilities.catalog import service_owner
+
+    if len(use) > 1:
+        raise ValueError("前端只绑定一个业务入口，多服务请先生成组合入口")
+    manifest, _, cid = _service_template(name, "service", "request")
+    manifest["service_contracts"][cid].update(summary="提供前端页面、声明资源和业务调用", signature="(*args)")
+    manifest["frontend"] = {"entry": "index.html", "files": ["index.html", "style.css", "app.js"]}
+    if use:
+        service = "service." + use[0]
+        owner = service_owner(service)
+        if not owner or owner == name:
+            raise ValueError("请用 --use PLUGIN:ACTION 指定其他插件的业务入口")
+        manifest["dependencies"] = {"plugins": {owner: "*"}}
+        manifest["capabilities"].append(service)
+    files = {
+        "services/__init__.py": f"""from drifox_zero.frontend import mount
+
+inject = {json.dumps(manifest["capabilities"][1:])}
+
+
+def apply(ctx):
+    mount(ctx, __file__, *inject)
+""",
+        "frontend/index.html": f"""<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>{name}</title>
+<link rel="stylesheet" href="style.css">
+<h1>{name}</h1>
+<p id="status"></p>
+<script src="app.js"></script>
+</html>
+""",
+        "frontend/style.css": "body { color-scheme: light dark; margin: 3rem; font: 16px system-ui; }\n",
+        "frontend/app.js": 'document.getElementById("status").textContent = "Zero 前端插件已就绪"\n',
+    }
+    return manifest, files, cid
