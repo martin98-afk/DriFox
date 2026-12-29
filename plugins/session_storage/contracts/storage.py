@@ -30,6 +30,13 @@ class SessionStorageEngine(Protocol):
 
 
 @runtime_checkable
+class SessionBranchSaveCapability(Protocol):
+    """后台准备分支首写，在创建分支的同步调用范围内使用结果。"""
+
+    def prepare_branch_save(self, messages: list) -> Any: ...
+
+
+@runtime_checkable
 class SessionHeaderCapability(Protocol):
     """单条会话的项目、工作树、模型和导航信息，不读取消息和压缩快照。"""
 

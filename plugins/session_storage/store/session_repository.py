@@ -9,6 +9,8 @@ import copy
 import hashlib
 from collections import OrderedDict
 from compression import zstd
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from datetime import datetime
 from math import copysign
 from pathlib import Path
@@ -882,6 +884,7 @@ class SessionRepository:
         """
         self._db = db_manager
         self._schedule_index = schedule_index
+        self._branch_write = ContextVar("branch_write", default=None)
         # 已提交版本和对象引用。事务内核对版本，重启和淘汰后可由日志重建。
         self._content_hash_cache: OrderedDict[str, tuple] = OrderedDict()
         self._baseline_version: tuple | None = None
@@ -1139,6 +1142,37 @@ class SessionRepository:
             if any(msg.get(f) for f in OFFLOAD_FIELDS):
                 msg.pop(OFFLOAD_IDX_FIELD)
 
+    def prepare_branch_save(self, messages: list):
+        """在后台预压缩分支快照。只在调用者指定的创建范围内复用，绝不在后台写库。"""
+        snapshots, keys, sizes = [], [], []
+        packed = {}
+        remaining = _DIGEST_SNAPSHOT_BYTES
+        for msg in messages:
+            # 图片持久化和轻量引用解析依赖目标会话，保留原路径。
+            if OFFLOAD_IDX_FIELD in msg or isinstance(msg.get("content"), list):
+                return nullcontext()
+            snapshot = _clone_snapshot(msg, [_SNAPSHOT_ITEMS])
+            if snapshot is _PACK_AS_BYTES:
+                return nullcontext()
+            raw = message_log.canonical_bytes(msg)
+            key = hashlib.sha256(raw).digest()
+            if key not in packed:
+                body, extra = message_log.pack_object(msg, OFFLOAD_FIELDS)
+                remaining -= len(body) + len(extra or b"")
+                if remaining < 0:
+                    return nullcontext()
+                packed[key] = body, extra
+            snapshots.append(snapshot)
+            keys.append(key)
+            sizes.append(len(raw))
+
+        @contextmanager
+        def use_prepared():
+            with self._branch_write.set((snapshots, keys, sizes, packed)):
+                yield
+
+        return use_prepared()
+
     def _compute_digests(self, session_id: str, messages: list, reused: dict[int, bytes | None]) -> list[bytes]:
         """有界的独立快照用于检测嵌套编辑，不能直接保存调用方的可变对象。"""
         old, digests, sizes = self._digest_snapshot.get(session_id, ([], [], []))
@@ -1253,7 +1287,14 @@ class SessionRepository:
                 prior = message_log.replay(conn, session_id, base)
                 head = message_log.append_change(conn, session_id, base, prior, previous, legacy, OFFLOAD_FIELDS)
             messages, refs = self._prepare_messages(session["messages"], session_id)
-            current = self._compute_digests(session_id, messages, refs)
+            prepared = self._branch_write.get() if not head and not refs else None
+            # 以最终规范化结果逐项核对，源会话或钩子引起的任何差异都回退到普通写入。
+            if prepared is not None and prepared[0] == messages:
+                old_messages, current, sizes, packed = prepared
+                self._digest_snapshot.pop(session_id, None)
+            else:
+                current = self._compute_digests(session_id, messages, refs)
+                packed = None
             changed = not head or previous != current
             # 只推迟大批量首写的派生索引。后续追加、编辑仍随正文提交，不能漏掉后台游标之前的新对象。
             defer_index = (
@@ -1265,7 +1306,8 @@ class SessionRepository:
             )
             if changed:
                 head = message_log.append_change(
-                    conn, session_id, head, previous, current, messages, OFFLOAD_FIELDS, defer_index=defer_index
+                    conn, session_id, head, previous, current, messages, OFFLOAD_FIELDS,
+                    defer_index=defer_index, packed=packed,
                 )
                 if head > _AUTO_COMPACT_EVENTS:
                     message_log.compact_session(conn, session_id, head, keep=_AUTO_COMPACT_KEEP)

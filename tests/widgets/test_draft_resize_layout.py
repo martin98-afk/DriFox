@@ -31,14 +31,22 @@ def _open(edit, qtbot):
     return text
 
 
-def test_few_long_paragraphs_restore_and_resize(editor, qtbot):
+@pytest.mark.parametrize("history", [True, False], ids=["history", "replace"])
+def test_few_long_paragraphs_restore_and_resize(editor, qtbot, history):
     text = ("记录🦊 0123456789 abcdefghijklmnopqrstuvwxyz " * 120 + "\n") * 40 + "末行"
-    editor.load_history([text])
-    qtbot.keyClick(editor, Qt.Key.Key_Up)
     doc = editor.document()
-    assert not doc.begin().isVisible() and doc.toPlainText() == text
+    if history:
+        editor.load_history([text])
+        qtbot.keyClick(editor, Qt.Key.Key_Up)
+        assert not doc.begin().isVisible()
+    else:
+        editor.setPlainText(text)
+        assert editor.textCursor().atStart() and doc.begin().isVisible()
+        editor.moveCursor(QTextCursor.MoveOperation.End)
+    assert not doc.findBlockByNumber(20).isVisible() and doc.toPlainText() == text
     assert editor.textCursor().atEnd() and editor.cursorRect().intersects(editor.viewport().rect())
     _settle(editor, qtbot)
+    assert editor.cursorRect().intersects(editor.viewport().rect())
     revision = doc.revision()
     drafts = []
     editor.draftTextChanged.connect(drafts.append)

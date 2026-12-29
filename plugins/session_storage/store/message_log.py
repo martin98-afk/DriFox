@@ -223,6 +223,12 @@ def prune_stream_parts(conn: Connection, sid: str, head: int) -> int:
     return max(0, cursor.rowcount)
 
 
+def pack_object(msg: dict, fields: tuple[str, ...]) -> tuple[bytes, bytes | None]:
+    extra = {f: msg[f] for f in fields if msg.get(f)}
+    body = {k: v for k, v in msg.items() if k not in extra} if extra else msg
+    return serialize(body), serialize(extra) if extra else None
+
+
 def append_change(
     conn: Connection,
     sid: str,
@@ -233,6 +239,7 @@ def append_change(
     fields: tuple[str, ...],
     *,
     defer_index: bool = False,
+    packed: dict[bytes, tuple[bytes, bytes | None]] | None = None,
 ) -> int:
     """按最长公共前后缀定位变化。中部删改、重复消息和撤销不重写后缀正文。"""
     # 纯追加和末尾撤销都在 C 层核对公共前缀。
@@ -271,12 +278,11 @@ def append_change(
             continue
         seen.add(key)
         msg = messages[i]
-        extra = {f: msg[f] for f in fields if msg.get(f)}
-        body = {k: v for k, v in msg.items() if k not in extra} if extra else msg
+        body, extra = packed[key] if packed and key in packed else pack_object(msg, fields)
         inserted = conn.execute(
             """INSERT INTO session_message_objects(session_id,digest,body,extra)
                VALUES(?,?,?,?) ON CONFLICT(session_id,digest) DO NOTHING""",
-            (sid, key, serialize(body), serialize(extra) if extra else None),
+            (sid, key, body, extra),
         )
         if indexed and inserted.rowcount:
             _fts_put(conn, sid, key, msg)

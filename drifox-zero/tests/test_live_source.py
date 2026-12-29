@@ -1268,6 +1268,25 @@ def __drifox_health__(): return False
         self.assertTrue(self.refresh(*paths))
         self.assertEqual(live_source.reload_status("example")["files"], len(paths))
 
+    def test_resave_during_single_large_analysis_checks_latest_bytes_once(self):
+        text = SOURCE + "# padding\n" * 15000
+        self.make_file("view.py", text.replace('"a"', '"b"'))
+        stamp = self.path.stat()
+        calls = []
+
+        def save_during_analysis(*args):
+            calls.append(args[3])
+            if len(calls) == 1:
+                self.make_file("view.py", text.replace('"a"', '"c"'))
+                os.utime(self.path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            return live_source._analyze(*args)
+
+        live_source.prepare_changes("example", self.directory, [self.path], analyze=save_during_analysis)
+        self.assertEqual(len(calls), 2)
+        with patch.object(live_source, "_analyze", side_effect=AssertionError("主线程重复解析新版本")):
+            self.assertTrue(self.refresh(self.path))
+        self.assertEqual(self.view.CAPTION, "c")
+
     def test_prepare_held_batch_only_when_imports_require_joint_retry(self):
         self.info.update(reload_independent_modules=True, reload_groups={})
         self.make_file("other.py", "size =\n")

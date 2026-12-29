@@ -17,7 +17,7 @@ _INITIAL_ROWS = 128
 
 
 class DraftLayout(QTimer):
-    """隐藏区间用左闭右开的段号表示。回填时仅有前缀，调宽时视口两边都可能需要补排。"""
+    """待排版区间用左闭右开的段号表示。视口与编辑光标可以处于不同位置。"""
 
     def __init__(self, edit: QTextEdit) -> None:
         super().__init__(edit)
@@ -69,8 +69,6 @@ class DraftLayout(QTimer):
 
     @staticmethod
     def _visible(doc: QTextDocument, start: int, end: int, show: bool) -> None:
-        if start >= end:
-            return
         block = doc.findBlockByNumber(start)
         for _ in range(start, end):
             block.setVisible(show)
@@ -232,8 +230,7 @@ class DraftLayout(QTimer):
         # 优先补排靠近阅读位置的区间。每批同时限制段数和字符量，长行至少推进一段。
         index = min(range(len(self._hidden)), key=lambda i: min(abs(row - edge) for edge in self._hidden[i]))
         start, end = self._hidden[index]
-        below = row < start
-        if below:
+        if row < start:
             pos = doc.findBlockByNumber(start).position()
             limit = doc.findBlock(min(doc.characterCount() - 1, pos + _CHUNK)).blockNumber()
             self._reveal(index, start, min(end, start + self._rows, max(start + 1, limit)))

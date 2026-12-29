@@ -1519,6 +1519,15 @@ def _preparation_paths(directory, paths, retry, manifest, scan_imports):
         changed = set(paths)
         pending.sort(key=lambda path: (path not in changed, -len(_sources.get(path, b"")), path))
     yield from pending
+    if not retry and len(pending) == 1:
+        # 独立编译大文件可能跨过下一次保存。用剩余预算再核对一次完整字节，
+        # 同秒等长改写也能在后台补编译。命中原计划只读不编译，连续写入不循环等待。
+        path = pending[0]
+        with _prepare_lock:
+            plan = _prepared.get(path)
+        if plan and len(plan.source) >= 128 * 1024:
+            yield path
+        return
     # 监听线程预热分组所需的导入名。仅复用本轮已读字节，正式提交仍重新核对文件和事务边界。
     if (retry or len(paths) > 1) and (held or manifest.get("reload_groups")):
         from ._reload_groups import partition
@@ -1565,6 +1574,8 @@ def prepare_changes(name, directory, paths, *, analyze=None, scan_imports=None) 
             path = path.resolve(strict=True)
             if not path.is_relative_to(directory):
                 continue
+            # 同一路径复核时，只有最后一次成功读到的内容可用于消重。
+            identical.pop(path, None)
             previous = _sources.get(path)
             limit = min(_MAX_BYTES, read_budget)
             if previous is None or not path.is_file() or path.stat().st_size > limit:

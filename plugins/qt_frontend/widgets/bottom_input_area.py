@@ -199,6 +199,7 @@ def _qt_spans(text, spans):
 # 短短几行误钉到 300 高度（气泡下方大片空白）——宁可偏大。
 _TALL_BLOCK_THRESHOLD = 20
 _TALL_CHAR_THRESHOLD = 15000
+_DRAFT_PROGRESSIVE_CHARS = 65536
 
 # 粘贴纯文本超过该字符数 → 自动转为文本附件（input-context 引用）加入附件栏，
 # 避免大段文本撑爆输入框、拖慢编辑与布局。按字符数而非字节数：中英文同尺度。
@@ -1098,7 +1099,7 @@ class SendableTextEdit(TextEdit):
         simple = not any(c in text for c in ("\ufdd0", "\ufdd1", _OBJECT_REPLACEMENT))
         plain = simple and "\u2028" not in text and "\xa0" not in text
         # 少数很长的段落同样会让 Qt 一次换行数千次。首屏和后续批次都按字符量限流。
-        progressive = simple and not self._ime_composing and len(text) >= 65536
+        progressive = simple and not self._ime_composing and len(text) >= _DRAFT_PROGRESSIVE_CHARS
         ends = []
         start = 0
         while len(text) - start > 8192:
@@ -1144,7 +1145,7 @@ class SendableTextEdit(TextEdit):
                 replacement = None
             elif replacement is None and text.count("\n", 0, keep) < draft_layout.tail_row:
                 keep = 0
-        if progressive and replacement is None and len(text) - keep >= 65536:
+        if progressive and replacement is None and len(text) - keep >= _DRAFT_PROGRESSIVE_CHARS:
             self._ensure_draft_layout().replace(super().setPlainText, text, show_tail=show_tail)
             self._long_restore_revision = doc.revision() if plain else None
             return

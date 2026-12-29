@@ -38,6 +38,7 @@ from ..store.archive_codec import (
 )
 from ..store.session_repository import extract_last_user_ts
 from ..contracts.storage import (
+    SessionBranchSaveCapability,
     SessionBulkGetCapability,
     SessionChangeCapability,
     SessionFullReadCapability,
@@ -2643,6 +2644,14 @@ class HistoryManager:
                 # 流式期间库内片段比内存索引新，禁止快速打开路径返回上一次完整快照。
                 return {**record, "messages": []}
             return record
+
+    def prepare_branch_save(self, messages: list):
+        from contextlib import nullcontext
+
+        store = self._session_store
+        if isinstance(store, SessionBranchSaveCapability):
+            return store.prepare_branch_save(merge_session_messages(messages))
+        return nullcontext()
 
     def get_session_header(self, session_id: str, *, allow_full_read: bool = True) -> dict | None:
         """优先使用内存中的变更。交互导航探测索引外会话时不得回退到整篇读取。"""
