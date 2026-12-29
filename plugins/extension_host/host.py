@@ -2517,7 +2517,7 @@ class PluginHostService:
                     # 0 个智能体是成功的空集；广播附带的 hooks/commands 位并非加载回执。
                     ok = outcome is not False and outcome is not None
                     retained = not ok and self._component_registered(work.name, comp) is True
-                    runtime.finish(comp, token, ok, error=ctx.error, retained=retained)
+                    runtime.finish(comp, token, ok, error=ctx.error, retained=retained, diagnostic=ctx.diagnostic)
                 else:
                     runtime.retire(comp, self._cleanup_error(ctx, outcome))
             work.result[comp] = (outcome or 0) if comp == "agents" else bool(outcome)

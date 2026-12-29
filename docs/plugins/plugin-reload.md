@@ -367,6 +367,12 @@ DRIFOX_TEST_CARD_ROOT=/path/to/isolated/plugins QT_QPA_PLATFORM=offscreen \
 
 随包服务插件的 `detail.reload` 记录最近一次源码更新事务，空对象表示尚无回执。`generation` 是本进程成功提交的次数，不是清单版本。`retained` 表示本次未提交；`stage` 区分源码检查、定义替换、视图刷新和服务发布，`error_type` 不含异常正文。`views` 和 `services` 仅表示相应步骤已执行成功，最终结果以 `state` 为准。手动重试即使同时发现其它源码变化，也会重新试载服务入口。已有控件的结构变化由 `refresh_live(undo=...)` 迁移，回滚时还原原布局，不能假定替换构造方法会重建实例。
 
+普通及随包插件的 `plugin_inspect(action="detail", plugin="名称")` 另外返回 `receipts`，按组件记录本进程最近一次精确装卸分派。开发者可直接轮询这个只读投影，而非依据窗口刷新广播判断成功。每个组件包括 `attempt`（本插件实例内单调递增的尝试号）、`active_attempt`（已记录的上次仍有效的成功分派，无法核实则为 null）、`stage="dispatch"`、`state`、完成后的 `elapsed_ms`。失败包含固定 `reason`，若加载器传播了异常且位置属于插件目录，则包含 `error_type`、插件内相对 `file`、`line`、可用时的 `column`。不复制异常正文、源码内容、绝对路径或 traceback，不为失败新增读取其它目录的权限。
+- `loading` / `retained` / `failed` / `active` 是分派回执，不是清单版本或独立进程已完成健康检查的证明；实际装卸、进程健康仍以 `components` 和 `process` 为准。
+- 重入后的迟到旧回执不能覆盖新尝试；已停用、撤权或清理的组件不继续把旧回执伪装成有效。
+- 对已在加载器内处理的异常，也可能只有 `loader_rejected`，没有具体位置，不根据日志猜测行号；随包源码的事务阶段依然以独立 `reload` 回执为准。
+
+
 在 `detail.reload` 中，`elapsed_ms` 是进入源码事务后在提交线程花费的时间，不含监听等待、后台预处理和进入事务前的排队。按实际经过的阶段分别报告 `source_ms`、`definitions_ms`、`views_ms`、`services_ms` 和 `commit_ms`。失败回滚计入最后进入的阶段。可以结合 `prepared` 命中数，区分主线程重新解析和视图刷新造成的停顿。运行 `.venv/bin/python -m benchmarks.bench_zero_source` 可对照有无预处理时，500 个方法中仅替换一个方法的准备和提交耗时。参见[桌面重载与能力池对照](../perf/perf-ledger.md#zero-reload-check)。
 
 ### 清单、设置和实际可用性

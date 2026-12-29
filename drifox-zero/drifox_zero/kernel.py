@@ -59,6 +59,45 @@ class ReloadContext:
     source_paths: tuple[Path, ...] = ()
     # 仅单组件文件编辑可请求增量执行，显式重载始终重新运行所有入口。
     incremental: bool = False
+    # 结构化诊断只保留插件内相对位置、类别，不保留异常、正文、环境或绝对路径。
+    diagnostic: dict[str, Any] | None = None
+
+
+def reload_error_location(plugin, error: BaseException) -> dict:
+    """提取可供编辑器定位的插件内文件，拒绝外部路径和虚拟代码位置。"""
+    try:
+        directory = Path(plugin.path).resolve()
+    except (AttributeError, OSError, TypeError, ValueError, RuntimeError):
+        return {}
+
+    def locate(filename, line, column=None):
+        if not isinstance(filename, str) or not filename or filename.startswith("<") or type(line) is not int or line < 1:
+            return {}
+        try:
+            path = Path(filename)
+            # 相对 co_filename 的解释取决于加载器，不能把未知位置假定为插件内。
+            if not path.is_absolute():
+                return {}
+            relative = path.resolve().relative_to(directory).as_posix()
+        except (OSError, ValueError, RuntimeError):
+            return {}
+        if relative == ".":
+            return {}
+        result = {"file": relative, "line": line}
+        if type(column) is int and column > 0:
+            result["column"] = column
+        return result
+
+    if isinstance(error, SyntaxError):
+        return locate(error.filename, error.lineno, error.offset)
+    # 保留最内层实际属于该插件的栈帧。其它插件或宿主异常不泄漏路径。
+    traceback = error.__traceback__
+    found = {}
+    while traceback is not None:
+        if location := locate(traceback.tb_frame.f_code.co_filename, traceback.tb_lineno):
+            found = location
+        traceback = traceback.tb_next
+    return found
 
 
 class ComponentReloaderRegistry:
@@ -78,10 +117,12 @@ class ComponentReloaderRegistry:
     def reload(self, ctx: ReloadContext) -> Any:
         """按组件名分派重载；未注册返回 False（调用方记入 result 跳过）"""
         ctx.error = ""
+        ctx.diagnostic = None
         with self._lock:
             reloader = self._reloaders.get(ctx.component)
         if reloader is None:
             ctx.error = "未注册组件加载器"
+            ctx.diagnostic = {"reason": "unregistered"}
             return False
         from drifox_zero.capabilities.metrics import record
 
@@ -89,12 +130,18 @@ class ComponentReloaderRegistry:
         state = "ok"
         try:
             result = reloader(ctx)
-            if result is False:
+            if result is False or result is None:
                 state = "error"
+                if ctx.diagnostic is None:
+                    ctx.diagnostic = {"reason": "loader_rejected"}
             return result
         except (Exception, SystemExit) as e:
             ctx.error = type(e).__name__
             state = "error"
+            ctx.diagnostic = {
+                "reason": "syntax" if isinstance(e, SyntaxError) else "exception",
+                **reload_error_location(ctx.plugin, e),
+            }
             logger.error(f"[kernel] reloader '{ctx.component}' 执行失败 ({ctx.plugin_name}): {e}")
             return False
         finally:
