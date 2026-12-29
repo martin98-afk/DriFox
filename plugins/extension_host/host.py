@@ -610,7 +610,8 @@ class PluginHostService:
         """
         try:
             from .dependencies import http_client
-            build_openai_client = http_client.build_openai_client  # noqa: F401
+
+            _ = http_client.build_openai_client
         except Exception as e:
             logger.warning(f"[PluginHost] HTTP 栈预热失败（不影响功能）: {e}")
 

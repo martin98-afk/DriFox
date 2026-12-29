@@ -2613,7 +2613,6 @@ class HookManager:
         # 都写两行；合并成一条，信息量不减。
         logger.trace(f"[HookManager] No script in command, fallback cwd: {fallback_cwd}")
         return fallback_cwd
-        return fallback_cwd
 
     def _maybe_sweep_cwd_cache(self, now: float) -> None:
         """低频清扫过期的 cwd 解析缓存条目（类级共享字典，所有实例共用）。

@@ -720,7 +720,6 @@ def _run_chat_tasks(ba, at: str, uid: str, nickname: str, tasks: dict, done: dic
     from loguru import logger
 
     acted: list = []
-    ms = int(time.time() * 1000)
 
     def chat_and_report(
         expert_id: str = "",

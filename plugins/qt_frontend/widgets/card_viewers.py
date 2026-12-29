@@ -10,45 +10,35 @@ import contextlib
 import hashlib
 import math
 import os
-import time
 import re
 import secrets
+import time
 import urllib.parse
 import weakref
-from datetime import datetime
 from functools import lru_cache
-from html import escape, unescape
+from html import escape
 from typing import Any, Dict, Generator, List, Optional
+
 import orjson as json
 import sip
 from loguru import logger
 from PyQt5.QtCore import (
-    QByteArray,
-    QEasingCurve,
-    QElapsedTimer,
     QEvent,
     QObject,
     QPoint,
     QPointF,
-    QRect,
     QSize,
-    QThread,
     Qt,
     QTimer,
     QUrl,
-    QVariantAnimation,
     pyqtSignal,
 )
 from PyQt5.QtGui import (
-    QBrush,
     QColor,
     QFontMetrics,
     QImage,
-    QLinearGradient,
     QKeySequence,
     QPainter,
-    QPainterPath,
-    QPen,
     QPixmap,
     QRegion,
     QTextCharFormat,
@@ -60,32 +50,24 @@ from PyQt5.QtGui import (
 from PyQt5.QtWidgets import (
     QAbstractScrollArea,
     QApplication,
-    QFrame,
-    QHBoxLayout,
-    QLabel,
     QSizePolicy,
     QTextEdit,
     QVBoxLayout,
     QWidget,
 )
+
 from .long_message import LONG_MESSAGE_CHARS, LongMessageEdit, ReadingScrollBar
 from .rounded_menu import ActionMenu
-from ..qt.controls import (
-    TransparentToolButton,
-)
 from ..dependencies import perf_jsonl as _perf_jsonl_service
 from .servo_view import ServoView, chat_servo_owner
 from .message_png_export import CaptureStep
 from ..utils.design_tokens import (
     Animations,
-    BorderRadius,
     Colors,
     _get_global_font,
     chat_font_css,
     chat_font_family,
     current_theme,
-    fade_in_widget,
-    font_size_css,
     get_unified_scrollbar_style,
     readable_text_on,
     scale_font_size,
@@ -96,7 +78,6 @@ from ..utils.appearance import get_font_family_css, get_icon
 from ..dependencies import startup_probe
 from .chart_svg import CHART_SVG_SCRIPT, svg_motion_script
 from .render import (
-    HOME_CONTENT,
     KIND_REASONING,
     KIND_TEXT,
     BlockCache,
@@ -124,7 +105,6 @@ from .card_render_core import (
     DOCK_COLLAPSE_SETTLE_MS,
     FINISH_TIMING_ENABLED,
     INCREMENTAL_FINALIZE_ENABLED,
-    RenderCrashQueue,
     TOOL_SECTION_REPORT_MS,
     _BODY_HEIGHT_CAP_JS,
     _QWIDGETSIZE_MAX,
@@ -199,8 +179,6 @@ from .card_render_core import (
     _wrap_code_blocks_with_copy_button_web,
     clear_global_render_cache,
     current_icon_prefix,
-    get_font_family_css,
-    get_icon,
     get_markdown_instance,
     get_pygments_css,
     set_pygments_style,
@@ -3620,7 +3598,6 @@ class CodeWebViewer(ServoView):
         tag_font_size = scale_font_size(12)
         small_font_size = scale_font_size(11)
         tiny_font_size = scale_font_size(10)
-        intro_font_size = scale_font_size(20)
 
         theme_fp = json.dumps({k: theme[k] for k in sorted(theme)}, option=json.OPT_SORT_KEYS).decode("utf-8")
         # mermaid vendor URL 进 key：热替换 vendor 文件后能让旧骨架缓存失效
@@ -13664,8 +13641,6 @@ class CodeWebViewer(ServoView):
         Returns:
             填充实心卡片背景 + 绘制 source 的合成 pixmap
         """
-        from PyQt5.QtGui import QImage, QPainter, QPixmap
-
         if width <= 0 or height <= 0:
             return source
         dpr = max(1.0, float(dpr))

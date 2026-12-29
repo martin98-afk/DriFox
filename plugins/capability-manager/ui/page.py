@@ -84,7 +84,6 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
         self.cfg.ai_capability_state.valueChanged.connect(self.changed)
         self.cfg.ai_capability_management.valueChanged.connect(self.changed)
 
-
         host_service().plugin_changed.connect(self.changed)
         for signal, name in (
             (self.showAddCard, "_show_mcp_add_card"),
@@ -103,8 +102,6 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
             getattr(controller, action)(*args)
 
     def reveal(self):
-
-
         ui_registry().reveal_floating_card("capability-manager")
 
     def document(self):
@@ -313,7 +310,7 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
         self._import_cache.pop(token, None)
         self.changed()
 
-    # ── Hook 内嵌网页编辑器（Qt HookEditCard 已在 9c5545ce8 被移除） ──
+    # ── Hook 内嵌网页编辑器 ──
 
     def open_hook_editor(self, hook_id: str = "", hook_data: dict | None = None) -> None:
         """拉起能力管理并进入 Hooks 页的内嵌编辑表单（供全局控制器/菜单统一调用）"""
@@ -366,7 +363,6 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
     def _hook_matcher_tools() -> list[str]:
         """匹配条件多选候选：与 hook 上下文 tool_name 一致的 Claude 风格工具名（跳过 MCP 工具）"""
         try:
-
             from drifox_zero.sdk import ToolNameMapper
 
             names = set()
@@ -563,11 +559,9 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
             rules.append({"matcher": matcher or "", "hooks": [hook_entry]})
         config_file.write_text(json.dumps(wrapped, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    def _ensure_hook_bridge(self):
+    def _ensure_hook_bridge(self, manager=None):
         if not self.hookListCard:
-
-
-            self.hookListCard = _HookListBridge(self, self._hook_manager_of() or hook_events.HookManager())
+            self.hookListCard = _HookListBridge(self, manager or hook_events.HookManager())
             self.hookListCard.showAddHookCard.connect(self.showAddHookCard)
             self.hookListCard.showEditHookCard.connect(self.showEditHookCard)
             self.hookListCard.hooksChanged.connect(self.hooksChanged)
@@ -687,17 +681,9 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
             return {"rows": self._mcp_schema()["sections"][0]["rows"], "values": self._mcp_values()}
         if tab == "hooks":
             if not self.hookListCard:
-
-
                 controller = global_card_controller.get_global_card_controller()
                 backend = getattr(getattr(controller, "_tab_manager", None), "backend", None)
-                self.hookListCard = _HookListBridge(
-                    self, getattr(backend, "hook_manager", None) or hook_events.HookManager()
-                )
-                self.hookListCard.showAddHookCard.connect(self.showAddHookCard)
-                self.hookListCard.showEditHookCard.connect(self.showEditHookCard)
-                self.hookListCard.hooksChanged.connect(self.hooksChanged)
-                self.hookListCard.hookToggled.connect(self.hookToggled)
+                self._ensure_hook_bridge(getattr(backend, "hook_manager", None))
             from drifox_zero.sdk import hook_effective_command
 
             row = self._hooks_schema()["sections"][0]["rows"][0]

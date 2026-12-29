@@ -129,6 +129,13 @@ class MaskDialogBase(QDialog):
         self._set_opacity(start)
 
     def showEvent(self, a0):
+        # exec_ / open 会在显示前设置窗口模态。原生兄弟控件会让遮罩也获得 QWindow，
+        # 此时 Qt 会阻断宿主和遮罩内的点击。内嵌弹窗由整窗遮罩拦截背景，仍由 exec_ 等待结果。
+        if not self.isWindow() and self.isModal():
+            self.setWindowModality(Qt.WindowModality.NonModal)
+            # 保留表单指定的输入焦点。纯确认框也要接收 Esc，不能把按键发给遮罩后的编辑器。
+            if self.focusWidget() is None:
+                self.setFocus(Qt.FocusReason.PopupFocusReason)
         self._deadline.stop()
         self._closing_result = None
         self._drag_offset = None

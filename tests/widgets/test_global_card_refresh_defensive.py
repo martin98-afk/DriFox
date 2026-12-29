@@ -37,20 +37,21 @@ class _LiveCard:
 
 def _make_controller(cards):
     ctl = GlobalCardController.__new__(GlobalCardController)
-    ctl._settings_popup = cards[0]
-    ctl._provider_edit_card = cards[1]
-    ctl._provider_picker_card = cards[2]
-    ctl._hook_edit_card = cards[3]
-    ctl._mcp_edit_card = cards[4]
-    ctl._diff_viewer_card = cards[5]
-    ctl._chart_viewer_card = cards[6]
+    (
+        ctl._settings_popup,
+        ctl._provider_edit_card,
+        ctl._provider_picker_card,
+        ctl._mcp_edit_card,
+        ctl._diff_viewer_card,
+        ctl._chart_viewer_card,
+    ) = cards
     return ctl
 
 
 def test_runtime_error_card_does_not_block_rest():
     """序列 [健康, 已销毁, 健康]：中间卡抛 RuntimeError，后续卡仍被刷新。"""
     live_before, dead, live_after = _LiveCard(), _DeadCard(), _LiveCard()
-    ctl = _make_controller([live_before, dead, live_after, None, None, None, None])
+    ctl = _make_controller([live_before, dead, live_after, None, None, None])
     ctl.refresh_theme_styles()
     assert live_before.refreshed == 1
     assert live_after.refreshed == 1, "已销毁卡抛 RuntimeError 后，序列后续健康卡必须仍被刷新"
@@ -58,5 +59,5 @@ def test_runtime_error_card_does_not_block_rest():
 
 def test_all_dead_cards_no_crash():
     """全已销毁序列：整体静默跳过，不向调用方抛错。"""
-    ctl = _make_controller([_DeadCard() for _ in range(7)])
+    ctl = _make_controller([_DeadCard() for _ in range(6)])
     ctl.refresh_theme_styles()  # 不抛即通过

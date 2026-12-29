@@ -13,7 +13,9 @@ from .model import ToolFailure
 
 _schemas_service = use("service.tool_runtime:schemas")
 base_settings = use("service.foundation:settings")
+command_safety = use("service.tool_runtime:command_safety")
 executors = use("service.tool_runtime:executors")
+sandbox = use("service.tool_runtime:sandbox")
 tool_permission_controller = use("service.tool_runtime:tool_permission_controller")
 tools_registry = use("service.tool_runtime:registry")
 
@@ -63,6 +65,25 @@ def read_scope(name, args, folder, host):
         return None
 
 
+def terminal_policy(args, cwd):
+    """allow 只表示可由用户本轮授权。终端不是只读工具，也不受起始目录限制。"""
+    command = args.get("command")
+    if not isinstance(command, str) or not command.strip():
+        return "deny"
+    verdict = sandbox.sandbox_check_tool("bash", args, workdir=cwd)
+    risk = command_safety.classify_command(command)
+    if verdict == "deny" or risk == "block" or not permitted("bash"):
+        return "deny"
+    if (
+        verdict != "allow"
+        or risk != "safe"
+        or sandbox.is_delete_command(command)
+        or (base_settings().tool_toggles.value or {}).get("bash", True) is False
+    ):
+        return "confirm"
+    return "allow"
+
+
 def available(session: str):
     """单独的 Bot 会话也使用宿主过滤后的 schema，不能直接把整个注册表喂给模型。"""
     schemas = _schemas_service.get_builtin_tools_schema(session_id=session)
@@ -102,6 +123,7 @@ class Session:
     def __init__(self):
         self.executor = None
         self.cwd = None
+        self.terminal_mode = "ask"
 
     def __enter__(self):
         return self
@@ -110,9 +132,31 @@ class Session:
         if self.executor:
             self.executor.cleanup()
 
+    def _approve_terminal(self, args, cwd, detail, ask):
+        disabled = "用户本轮已停用终端，请使用其他已启用的工具或根据已有结果回答"
+        if self.terminal_mode == "off":
+            return ToolFailure(disabled)
+        policy = terminal_policy(args, cwd)
+        if policy == "deny":
+            return ToolFailure("命令无效或已被安全策略拦截")
+        if policy == "allow" and self.terminal_mode == "granted":
+            return None
+        decision = ask("bash", detail, terminal=policy)
+        if decision == "terminal-off":
+            self.terminal_mode = "off"
+            return ToolFailure(disabled)
+        if decision is True:
+            if terminal_policy(args, cwd) == "deny":
+                return ToolFailure("命令已被安全策略拦截")
+            return None
+        if decision == "terminal-task" and policy == "allow":
+            if terminal_policy(args, cwd) != "allow":
+                return ToolFailure("终端权限已变更，请重新申请")
+            self.terminal_mode = "granted"
+            return None
+        return ToolFailure("用户已拒绝")
+
     def execute(self, name, args, folder, session, call_id, entry, ask, token, skill_folders=None):
-
-
         cwd = Path(folder).expanduser().resolve(strict=True)
         if not cwd.is_dir():
             raise ValueError("工作目录不存在，请检查 Bot 设置")
@@ -121,7 +165,10 @@ class Session:
             detail = f"工作目录  {cwd}\n目标路径  {args.get('path') or '.'}"
         else:
             detail = f"工作目录  {cwd}\n" + json.dumps(args, ensure_ascii=False)
-        if not ask(name, detail):
+        if name == "bash":
+            if failure := self._approve_terminal(args, cwd, detail, ask):
+                return failure
+        elif ask(name, detail) is not True:
             return ToolFailure("用户已拒绝")
         token.check()
         current = available(session).get(name)
@@ -135,16 +182,12 @@ class Session:
             self.cwd = cwd
             self.executor = executors.ToolExecutor(workdir=str(cwd))
         token.check()
-        result = self.executor.execute(
-            name,
-            args,
-            call_id=call_id,
-            hook_context={
-                "session_id": session,
-                "_expected_entry": entry,
-                "_cancelled": token.stopped.is_set,
-            },
-        )
+        context = {"session_id": session, "_expected_entry": entry, "_cancelled": token.stopped.is_set}
+        if name == "bash":
+            # 预执行钩子不得将已经检查的命令替换为其他命令。
+            approved = args.copy()
+            context["_runtime_target"] = lambda tool, params: tool == "bash" and params == approved
+        result = self.executor.execute(name, args, call_id=call_id, hook_context=context)
         token.check()
         if not result.success:
             return ToolFailure(f"工具无法执行：{result.error or result.content}")

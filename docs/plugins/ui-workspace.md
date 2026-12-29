@@ -518,6 +518,8 @@ UI 插件可通过 SDK 的 `WorkspaceSelector.roots(project, root, backend, host
 
 ### 能力与工作台
 
+- 在「能力管理」的 Hooks 页内新增和编辑钩子。列表预览通过 SDK 的 `hook_effective_command` 读取脚本函数、请求地址或提示词，旧配置仍可从 `command` 读取。
+
 - 源码版支持在输入框运行 `/selftest all`。用 `/selftest status` 看进度，`/selftest stop` 停止，`/selftest report` 查看最近的报告。
 - 视频光影使用本机媒体后端。若解码失败，优先使用视频旁同名的 PNG 遮罩，例如 `leaves.mp4` 对应 `leaves.png`。切换区域或关闭主题后停止旧视频并清除画面。
 

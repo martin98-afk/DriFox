@@ -2,7 +2,7 @@
 """
 GlobalCardController — Tab 级全局卡片控制器（单例）
 
-负责系统配置卡片 / 服务商编辑 / Hook 编辑 / MCP 编辑四张全局卡片的
+负责系统配置、服务商与 MCP 编辑等全局卡片的
 创建、注册、显隐与保存逻辑。这些卡片不再绑定单个对话窗口，统一托管在
 TabManagerWindow 的全局卡片容器（GLOBAL_WINDOW_ID 作用域）中：
 
@@ -57,7 +57,7 @@ class GlobalCardController:
         # ── 懒构建的全局卡片实例 ──
         self._settings_popup = None
         self._settings_origin: tuple[str, str] | None = None
-        # 构建中标志：LLMSettingsCard 构造链（Hook/MCP 子卡刷新）含
+        # 构建中标志：LLMSettingsCard 构造链含
         # QCoreApplication.processEvents()，事件重入可能再次进入 ensure_settings_popup。
         # 若不加保护，会在 _settings_popup 赋值前递归构建多张设置卡（P024：重叠显示）。
         self._settings_popup_building = False
@@ -77,22 +77,12 @@ class GlobalCardController:
         self._provider_origin: str = "picker"
         # 面包屑当前项文本（「添加: xxx」/「编辑: xxx」）
         self._provider_form_title: str = "添加供应商"
-        # ── 服务商卡导航状态（卡内面包屑，单卡双视图）──
-        # "picker" = 卡片墙；"edit" = 编辑表单。同一张卡（card_id="provider_picker"）
-        # 内切换，全流程只占 1 个标题栏 tab。
-        self._provider_view: str = "picker"
-        # 进入编辑视图的来源，决定面包屑祖先项的回退目标：
-        # "picker"   → 卡内切回卡片墙
-        # "settings" → 关卡片 + open_settings("provider")
-        self._provider_origin: str = "picker"
-        self._hook_edit_card = None
         self._mcp_edit_card = None
         self._provider_edit_popup = None
         # 供应商页内编辑态（设置页一页式流程；与全局 provider_picker 卡互不影响）
         self._inline_provider_mode = ""
         self._inline_provider_is_new = False
         self._inline_provider_origin = ""
-        self._hook_edit_popup = None
         self._mcp_edit_popup = None
         self._diff_viewer_card = None
         self._chart_viewer_card = None
@@ -125,7 +115,6 @@ class GlobalCardController:
             self._settings_popup,
             self._provider_edit_card,
             self._provider_picker_card,
-            self._hook_edit_card,
             self._mcp_edit_card,
             self._diff_viewer_card,
             self._chart_viewer_card,
@@ -195,7 +184,7 @@ class GlobalCardController:
 
         卡片内部关闭（关闭按钮/保存后）语义 = 真正关闭编辑卡，必须同步移除 tab。
         仅 hide_card 时，TabManagerWindow 的 120ms 去抖会因 settings 卡片可见
-        而把「关闭」误判为「互斥切换」，导致 tab 残留（hook/provider/mcp 编辑卡）。
+        而把「关闭」误判为「互斥切换」，导致 tab 残留。
         """
         tm = self._tab_manager
         if tm is not None:
@@ -206,7 +195,7 @@ class GlobalCardController:
         self._card_manager.hide_card(card_id, GLOBAL_WINDOW_ID)
         if card_id in ("provider_picker", "provider_edit"):
             self._release_provider_edit_form()
-        if card_id in ("mcp_edit", "hook_edit") and getattr(self, "_ability_page", None):
+        if card_id == "mcp_edit" and getattr(self, "_ability_page", None):
             owner = self._ability_owner()
             if owner is not None and owner is not self._settings_popup:
                 owner.reveal()
@@ -511,7 +500,7 @@ class GlobalCardController:
         self._provider_picker_card.setVisible(False)
         # 关闭按钮（SystemCardFrame 自带 ×）直接 setVisible(False) 会绕过
         # CardManager → 显隐事件不发布 → 标题栏 tab 残留。接 closed 走统一
-        # 关闭链（与 provider_edit/hook_edit 对称）。
+        # 关闭链（与 provider_edit 对称）。
         self._provider_picker_card.closed.connect(self._on_provider_picker_card_closed)
         mgr = self._card_manager
         mgr.register_card(
@@ -908,11 +897,11 @@ class GlobalCardController:
         self._close_edit_card("provider_edit")
 
     # ───────────────────────────────────────────────────────────
-    # Hook 编辑卡片
+    # 能力管理页的 Hook 编辑入口
     # ───────────────────────────────────────────────────────────
 
     def _open_capability_hook_editor(self, hook_id: str = "", hook_data: dict | None = None) -> bool:
-        """Hook 新增/编辑统一走能力管理页的网页内嵌表单（Qt HookEditCard 已在 9c5545ce8 移除）"""
+        """Hook 新增/编辑统一走能力管理页的网页内嵌表单"""
         owner = None
         bound = self._ability_owner()
         if bound is not None and hasattr(bound, "open_hook_editor"):
@@ -962,71 +951,6 @@ class GlobalCardController:
     def _show_hook_edit_card(self, hook_id: str, hook_data: dict):
         """显示编辑 Hook 编辑器（跳转到能力管理页内嵌表单）"""
         self._open_capability_hook_editor(hook_id, hook_data or {})
-
-    def _on_hook_edit_saved(self, values: dict):
-        """Hook 保存回调（全局生效 + 广播所有窗口后端重载）"""
-        self._close_edit_card("hook_edit")
-
-        if self._ability_owner() is None:
-            return
-        hook_card = getattr(self._ability_owner(), "hookListCard", None)
-        if hook_card is None:
-            # [懒态守卫 #39b] hooks 页未进入 → 编辑卡无从打开 → 残留回调安全早退
-            self._close_edit_card("hook_edit")
-            return
-        if self._hook_edit_popup is None or not hasattr(self._hook_edit_popup, "get_original_data"):
-            return
-        original = self._hook_edit_popup.get_original_data()
-        hook_id = original.get("id", "") if original else ""
-        hm = hook_card._hook_manager
-
-        # ── inject_agent_identity hook：同步下拉框选择到 Settings.llm_primary_agent ──
-        if hook_id == "builtin_inject_agent_identity" and "agent" in values:
-            try:
-                selected_agent = values["agent"]
-                self.cfg.llm_primary_agent.value = selected_agent
-                for win in self._all_windows():
-                    try:
-                        if win.backend and win.backend.engine_state:
-                            win.backend.invalidate_prompt()
-                    except Exception:
-                        pass
-                logger.info(f"[GlobalCard] llm_primary_agent = {selected_agent}, session cache invalidated")
-            except Exception as e:
-                logger.warning(f"[GlobalCard] Failed to sync llm_primary_agent: {e}")
-
-        if hook_id and hm:
-            hm.edit_hook_by_id(hook_id, values)
-            hm.reload_global_hooks(str(hook_card._hooks_config_file))
-            hook_card._refresh(reload=True)
-        elif hm:
-            add_kwargs = dict(
-                event=values["event"],
-                command=values["command"],
-                matcher=values["matcher"],
-                hook_type=values["type"],
-                enabled=values["enabled"],
-            )
-            if "commandWindows" in values:
-                add_kwargs["commandWindows"] = values["commandWindows"]
-            hook_card._add_hook(**add_kwargs)
-
-        # 广播给所有窗口后端重载 Hook（全局配置已落盘）
-        hooks_file = str(hook_card._hooks_config_file)
-        for win in self._all_windows():
-            try:
-                if win.backend and win.backend.hook_manager:
-                    win.backend.hook_manager.reload_global_hooks(hooks_file)
-            except Exception:
-                pass
-
-    def _on_hook_edit_closed(self):
-        """Hook 编辑关闭回调"""
-        self._close_edit_card("hook_edit")
-
-    def _on_hook_edit_card_closed(self):
-        """Hook 编辑卡片（SystemCardFrame）关闭回调 → 回到设置面板"""
-        self._close_edit_card("hook_edit")
 
     # ───────────────────────────────────────────────────────────
     # MCP 编辑卡片
@@ -1305,7 +1229,7 @@ class GlobalCardController:
     # ───────────────────────────────────────────────────────────
     def hide_all_global_cards(self):
         """隐藏所有全局卡片（供 per-window 系统卡片互斥时调用）"""
-        for cid in ("settings", "provider_edit", "hook_edit", "mcp_edit", "diff_viewer", "sub_agent_session"):
+        for cid in ("settings", "provider_edit", "mcp_edit", "diff_viewer", "sub_agent_session"):
             self._card_manager.hide_card(cid, GLOBAL_WINDOW_ID)
 
     def invalidate_settings_popup(self):

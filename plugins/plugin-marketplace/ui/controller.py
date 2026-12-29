@@ -25,7 +25,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Callable, Optional
 from urllib.parse import urlparse
 
 from drifox_zero.deps_loader import check_host_compat, check_platform, host_version_string
@@ -2274,7 +2274,6 @@ class MarketplaceController(QObject):
 
     def _records_payload(self) -> list:
         out = []
-        now = time.time()
         for rec in get_records().get(limit=50):
             meta = rec.get("meta") or {}
             ts = rec.get("time", 0) or 0
@@ -2651,7 +2650,6 @@ class MarketplaceController(QObject):
     def _kickoff_icons(self, plugins: list) -> None:
         """为缺少本地/缓存图标的可见插件后台拉取远程图标（按主题）"""
         from . import _squircle_avatar as avatar_mod
-        from ._squircle_avatar import _ICON_CACHE_EXTS
 
         dark = _is_dark()
         theme = "dark" if dark else "light"

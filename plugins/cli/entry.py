@@ -650,9 +650,9 @@ def _run_status():
             print(f"Base URL:  {cfg.get('API_URL', '未设置')}")
             print(f"API Key:   {'已设置' if cfg.get('API_KEY') else '未设置'}")
         else:
-            print(f"当前模型:  {settings.llm_selected_model.value or '未设置'}")
-            print(f"Base URL:  {"" or '未设置'}")
-            print(f"API Key:   {'已设置' if "" else '未设置'}")
+            print(f"当前模型:  {selected or '未设置'}")
+            print("Base URL:  未设置")
+            print("API Key:   未设置")
     except Exception as e:
         print(f"配置读取失败: {e}")
 

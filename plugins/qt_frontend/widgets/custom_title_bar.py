@@ -41,7 +41,6 @@ from PyQt5.QtWidgets import (
     QLineEdit,
     QPushButton,
     QSizePolicy,
-    QSpacerItem,
     QVBoxLayout,
     QWidget,
     QWidgetAction,
@@ -1693,14 +1692,6 @@ class CustomTitleBar(TitleBarBase):
             (self._workbench_btn, self._emit_workbench_hover),
         ):
             emit(button.isVisible() and button.rect().contains(button.mapFromGlobal(cursor)))
-
-    def mouseMoveEvent(self, event) -> None:
-        self._sync_action_hover()
-        super().mouseMoveEvent(event)
-
-    def leaveEvent(self, event) -> None:
-        self._sync_action_hover()
-        super().leaveEvent(event)
 
     def eventFilter(self, obj, event) -> bool:
         """拦截侧栏/工作台按钮的 HoverEnter/Leave，转为信号发出

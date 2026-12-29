@@ -395,7 +395,7 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
       directory.title = workspace;
       directory.className = "dri-directory";
       const scope = document.createElement("p");
-      scope.textContent = "在对话底部确认调用。可为本次任务允许工作目录内的常用只读操作。宿主文件工具和终端可访问目录外的路径，受系统权限限制。";
+      scope.textContent = "在对话底部可为当前成员本轮允许常用只读操作，也可单独允许或停用终端。终端可联网、执行脚本和读写目录外的文件。";
       dlg.querySelector("header").append(scope);
       const options = dlg.querySelector(".dri-options");
       function category(title) {

@@ -1967,6 +1967,180 @@ def test_composer_drag_selection(bot, qtbot):
     qtbot.waitUntil(lambda: js("return t.value") == "一二三四五六七八x文字测试")
 
 
+def test_terminal_grant_per_member_and_turn(bot, qtbot, monkeypatch, tmp_path):
+    c = bot.controller()
+    a, b = c.current, bot.store.new_bot("B")
+    c.data["bots"].append(b)
+    for member in (a, b):
+        member.update(workDir=str(tmp_path), hostTools=["bash", "list"])
+    group = dict(id="g", name="G", log=[], members=[a["id"], b["id"]], adminId=a["id"], replyMode="everyone")
+    c.data["rooms"].append(group)
+    calls = {"Chief": ["list"] + ["bash"] * 5, "B": ["bash"]}
+    results = {}
+
+    def stream(config, messages, *rest):
+        name = config["模型名称"]
+        outputs = [m["content"] for m in messages if m["role"] == "tool"]
+        i = len(outputs)
+        if i == len(calls[name]):
+            results[name] = outputs
+            yield StreamEvent("content_delta", text="完成")
+            return
+        tool = calls[name][i]
+        args = dict(path=".") if tool == "list" else dict(command=f"echo probe-{i}", description="检查环境")
+        yield StreamEvent("tool_call_done", tool_call_id=str(i), name=tool, arguments=json.dumps(args))
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    assert c.start(group, "查找资料")
+    prompts = []
+    while c.active:
+        qtbot.waitUntil(lambda: bool(c.pending.get("g")) or not c.active)
+        if c.active:
+            req = c.pending["g"][0]
+            prompts.append((req["bot"], req["name"]))
+            c.answer("g", req, "terminal-task" if req["name"] == "bash" else "read-task")
+    assert sorted(prompts) == [("B", "bash"), ("Chief", "bash"), ("Chief", "list")]
+    assert "probe-0" in results["B"][0]
+    assert all(f"probe-{i}" in results["Chief"][i] for i in range(1, 6))
+    assert c.start(group, "@B 继续")
+    qtbot.waitUntil(lambda: bool(c.pending.get("g")) or not c.active)
+    assert c.pending["g"][0]["name"] == "bash"
+    c.stop("g")
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_terminal_buttons_and_disabled_batch(bot, qtbot, monkeypatch, tmp_path):
+    c = bot.controller()
+    b = c.current
+    b.update(workDir=str(tmp_path), hostTools=["bash", "list"])
+    marker = tmp_path / "keep.txt"
+    marker.write_bytes(b"keep")
+    results = []
+
+    def stream(config, messages, tools, *rest):
+        if messages[-1]["role"] == "user":
+            for i, command in enumerate(("echo first", "echo second", "rm keep.txt", "echo last")):
+                args = dict(command=command, description="测试终端审批")
+                yield StreamEvent(
+                    "tool_call_done", tool_call_id=str(i), index=i, name="bash", arguments=json.dumps(args)
+                )
+        elif messages[-1]["tool_call_id"] == "3":
+            results.extend(m["content"] for m in messages if m["role"] == "tool")
+            assert {s["function"]["name"] for s in tools} == {"list"}
+            yield StreamEvent("tool_call_done", tool_call_id="4", name="list", arguments='{"path":"."}')
+        else:
+            results.append(messages[-1]["content"])
+            yield StreamEvent("content_delta", text="改用文件工具完成")
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    chat = bot.webview.Chat()
+    qtbot.addWidget(chat)
+    chat.resize(480, 540)
+    chat.show()
+    wait_web(qtbot, chat)
+    assert c.start(b, "测试终端授权")
+    qtbot.waitUntil(lambda: chat.approval is not None)
+    panel = chat.approval
+    assert panel.terminal.isVisible() and panel.read.isHidden()
+    assert panel.terminal_off.isVisible() and panel.once.isVisible()
+    assert chat.width() == 480
+    chat.sync_approval()
+    assert chat.approval is panel
+    with pytest.raises(ValueError):
+        c.api.invoke("team.question.answer", dict(id=panel.request["id"], text="terminal-task"))
+    panel.terminal.click()
+    qtbot.waitUntil(lambda: chat.approval is not None)
+    panel = chat.approval
+    assert "rm keep.txt" in panel.detail.toPlainText()
+    assert panel.terminal.isHidden() and panel.terminal_off.isVisible()
+    panel.decide("terminal-task")
+    assert chat.approval is panel
+    panel.terminal_off.click()
+    qtbot.waitUntil(lambda: chat.approval is not None)
+    panel = chat.approval
+    assert panel.request["name"] == "list" and panel.read.isVisible()
+    assert panel.terminal.isHidden() and panel.terminal_off.isHidden()
+    panel.read.click()
+    qtbot.waitUntil(lambda: not c.active)
+    assert "first" in results[0] and "second" in results[1]
+    assert all("停用终端" in text for text in results[2:4])
+    assert marker.name in results[4] and marker.read_bytes() == b"keep"
+    assert b["chat"][-1]["text"] == "改用文件工具完成"
+
+
+def test_terminal_policy_rechecked_for_each_command(bot, qtbot, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    ht = bot.api.hosttools
+    c = bot.controller()
+    b = c.current
+    b.update(workDir=str(tmp_path), hostTools=["bash"])
+    toggles = {}
+    settings = SimpleNamespace(
+        tool_toggles=SimpleNamespace(value=toggles),
+        tool_permission_policy=SimpleNamespace(value={}),
+        tool_off_behavior=SimpleNamespace(value="ask"),
+    )
+    monkeypatch.setattr(ht, "base_settings", lambda: settings)
+    verdict = "allow"
+
+    def check(name, args, *, workdir):
+        assert name == "bash" and workdir == tmp_path.resolve()
+        return verdict
+
+    monkeypatch.setattr(ht, "sandbox", SimpleNamespace(sandbox_check_tool=check, is_delete_command=lambda cmd: False))
+    outputs = []
+
+    def stream(config, messages, *rest):
+        nonlocal verdict
+        if messages[-1]["role"] == "tool":
+            outputs.append(messages[-1]["content"])
+        i = len(outputs)
+        if i == 4:
+            yield StreamEvent("content_delta", text="结束")
+            return
+        verdict = ["allow", "confirm", "deny", "allow"][i]
+        toggles["bash"] = i != 3
+        args = dict(command=f"echo probe-{i}", description="测试")
+        yield StreamEvent("tool_call_done", tool_call_id=str(i), name="bash", arguments=json.dumps(args))
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    key = b["id"]
+    assert c.start(b, "检查授权")
+    for index, policy in [(0, "allow"), (1, "confirm"), (3, "confirm")]:
+        qtbot.waitUntil(lambda: bool(c.pending.get(key)) or not c.active)
+        req = c.pending[key][0]
+        assert f"probe-{index}" in req["detail"] and req["terminal"] == policy
+        c.answer(key, req, "terminal-task" if index == 0 else False)
+    qtbot.waitUntil(lambda: not c.active)
+    assert "probe-0" in outputs[0] and "拒绝" in outputs[1] and "拦截" in outputs[2] and "拒绝" in outputs[3]
+
+
+def test_terminal_denial_survives_new_description_and_grant(bot, qtbot, monkeypatch, tmp_path):
+    c = bot.controller()
+    b = c.current
+    b.update(workDir=str(tmp_path), hostTools=["bash"])
+
+    def stream(config, messages, *rest):
+        if messages[-1]["role"] == "user":
+            for i, command in enumerate(("echo denied", "echo allowed", "echo denied")):
+                args = dict(command=command, description=f"说明 {i}")
+                yield StreamEvent(
+                    "tool_call_done", tool_call_id=str(i), index=i, name="bash", arguments=json.dumps(args)
+                )
+        else:
+            yield StreamEvent("content_delta", text=messages[-1]["content"])
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    key = b["id"]
+    assert c.start(b, "检查拒绝记录")
+    for decision in (False, "terminal-task"):
+        qtbot.waitUntil(lambda: bool(c.pending.get(key)))
+        c.answer(key, c.pending[key][0], decision)
+    qtbot.waitUntil(lambda: not c.active)
+    assert "已跳过重复请求" in b["chat"][-1]["text"]
+
+
 def test_read_grant_bounds(bot, tmp_path, monkeypatch):
     from types import SimpleNamespace
 

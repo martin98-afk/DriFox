@@ -9,9 +9,6 @@ import plugins.tool_runtime.toolkit.mcp_tools（mcp SDK 全家桶 cum 598.9ms）
   mcp SDK 与 mcp-eventloop 常驻线程
 
 断言用子进程口径（sys.modules 全局态不受 pytest 同进程其他测试污染）。
-已知例外：hooks 卡构造链（hook_setting_card.py:44 顶层 import mcp_setting_card）
-在主卡构造期拉起 mcp_setting_card/mcp_tools——hook_setting_card 在本任务授权
-范围外，另案处理；本套断言只锁 import 期（构造前）与 MCP 页两段。
 """
 
 import ast
@@ -35,8 +32,7 @@ import time
 t0 = time.perf_counter()
 from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard  # noqa: E401,F401
 
-# 快照 1：import 后立即（此刻 sys.modules 才反映 import 期真实状态；
-# 主卡构造期 hooks 卡会拉 mcp_setting_card，不能在构造后再判定）
+# 快照 1：仅导入主卡，尚未构造实例
 at_import = {
     "mcp_tools": "plugins.tool_runtime.toolkit.mcp_tools" in sys.modules,
     "personal_info_page": "plugins.qt_frontend.widgets.cards.settings.personal_info_page" in sys.modules,
@@ -138,6 +134,16 @@ def test_entering_mcp_page_pulls_sdk_and_registers():
     assert state["after_page_mcp_tools"] is True, "进 MCP 页必须拉起 mcp SDK（功能可用）"
     assert state["after_page_card_built"] is True, "进页后 mcpListCard 必须构建"
     assert state["after_page_in_list_cards"] is False, "MCP 页已网页化，不再加入手风琴列表"
+
+
+def test_widget_exports_are_resolvable(qapp):
+    """两个包声明的组件应当都能按需加载，避免已下线的卡片留在导出表中。"""
+    from plugins.qt_frontend import widgets
+    from plugins.qt_frontend.widgets.cards import settings
+
+    for package in (widgets, settings):
+        for name in package.__all__:
+            assert getattr(package, name) is not None, name
 
 
 def test_capabilities_are_not_system_settings():

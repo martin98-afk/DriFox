@@ -145,8 +145,6 @@ def test_hook_editor_routes_to_inline_form_without_qt_hook_edit_card(monkeypatch
 
     owner = FakeOwner()
     ctrl = GlobalCardController.__new__(GlobalCardController)
-    ctrl._hook_edit_card = None
-    ctrl._hook_edit_popup = None
     monkeypatch.setattr(ctrl, "_ability_owner", lambda: owner)
 
     ctrl._show_hook_edit_card("h_1", {"id": "h_1"})
@@ -189,11 +187,9 @@ def test_hook_form_save_and_reopen_roundtrip(qapp, tmp_path, monkeypatch):
 
     hm = HookManager()
     hm.reload_global_hooks(str(hm_file))
-    pm = import_module("plugins.capability-manager.ui.page")
 
     fake_ctrl = MagicMock()
-    fake_ctrl._all_windows.return_value = []
-    fake_ctrl._tab_manager = None
+    fake_ctrl._tab_manager.backend.hook_manager = hm
 
     with (
         patch.object(page.CapabilityPage, "_create_view"),
@@ -203,9 +199,10 @@ def test_hook_form_save_and_reopen_roundtrip(qapp, tmp_path, monkeypatch):
         patch("plugins.qt_frontend.widgets.cards.global_card_controller.get_global_card_controller", return_value=fake_ctrl),
     ):
         panel = page.CapabilityPage()
-        bridge = pm._HookListBridge(panel, hm)
+        panel.payload("hooks")
+        bridge = panel.hookListCard
+        assert bridge._hook_manager is hm
         bridge._hooks_config_file = hm_file
-        panel.hookListCard = bridge
 
         raw_before = panel._hook_form(json.dumps({"mode": "load", "id": "hk_unit_1"}))
         assert raw_before["body"] == "echo initial-val"
@@ -247,6 +244,9 @@ def test_hook_form_save_and_reopen_roundtrip(qapp, tmp_path, monkeypatch):
         loaded_new = panel._hook_form(json.dumps({"mode": "load", "id": created["id"]}))
         assert loaded_new["type"] == "prompt"
         assert loaded_new["body"] == "提示词正文 <custom_tag>"
+        assert panel.hookListCard is bridge
+        bridge.showAddHookCard.emit()
+        fake_ctrl._show_hook_add_card.assert_called_once_with()
 
         panel._reload.stop()
         panel.deleteLater()

@@ -793,7 +793,6 @@ def run_auto_update_check(progress=None, execute: bool = True) -> Dict[str, Any]
     all_plugins, _markets, _errors = mgr.fetch_all(force=True)
 
     inst = get_installer()
-    inst_map = inst.get_installed_map()
     pending = []
     _report("check", f"比对 {len(all_plugins)} 个插件版本")
     for meta in all_plugins:

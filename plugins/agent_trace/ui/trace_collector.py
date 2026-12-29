@@ -33,7 +33,7 @@ import inspect
 import json
 import time
 import traceback
-from typing import Any, Callable, Dict, List, Optional, Tuple, Tuple
+from typing import Any, Callable, Dict, List, Optional
 
 from loguru import logger
 from PyQt5.QtCore import QObject, QTimer, pyqtSignal
@@ -1174,7 +1174,6 @@ class TraceCollector(QObject):
                 by_int[int(k)] = v
             except Exception:
                 continue
-        changed = False
         for rec, x_idx in missing:
             rec.meta["_extras_args_probed"] = x_idx
             row = by_int.get(x_idx) or {}

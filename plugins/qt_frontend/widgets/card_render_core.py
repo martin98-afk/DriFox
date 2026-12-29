@@ -18,60 +18,25 @@ from functools import lru_cache
 from html import escape, unescape
 from typing import TYPE_CHECKING, Any, List, Optional
 
-if TYPE_CHECKING:
-    from .render.web_skeleton import WebSkeleton
 import orjson as json
 from loguru import logger
 from pygments import highlight
 from pygments.formatters import HtmlFormatter
 from pygments.lexers import TextLexer, get_lexer_by_name
-from PyQt5.QtCore import (
-    QByteArray,
-    QEasingCurve,
-    QElapsedTimer,
-    QObject,
-    QRect,
-    QSize,
-    QThread,
-    QThreadPool,
-    QTimer,
-    QTimerEvent,
-    QUrl,
-    QVariantAnimation,
-    pyqtSignal,
-)
-from PyQt5.QtGui import (
-    QBrush,
-    QFontMetrics,
-    QLinearGradient,
-    QPainterPath,
-    QPen,
-    QTextDocument,
-    QWheelEvent,
-)
-from ..utils.design_tokens import (
-    Animations,
-    BorderRadius,
-    Colors,
-    _get_global_font,
-    current_theme,
-    fade_in_widget,
-    font_size_css,
-    get_unified_scrollbar_style,
-    scale_font_size,
-    scale_icon_size,
-)
+from PyQt5.QtCore import QThreadPool, QUrl
 
+from ..utils.appearance import get_font_family_css
+from ..utils.design_tokens import Animations, BorderRadius, scale_font_size, scale_icon_size
+from ..utils.render_cache import render_cache
+from .card_markdown import new_card_markdown
+
+if TYPE_CHECKING:
+    from .render.web_skeleton import WebSkeleton
 
 # 正文 HTML 的圆角变量串：与 design_tokens.BorderRadius 同源，
 # 保证 Web 侧（消息正文）与 Qt 侧（控件）使用同一套圆角节奏。
 _BORDER_RADIUS_CSS_VARS = BorderRadius.CSS_VARS
-from ..utils.render_cache import render_cache
-from ..utils.appearance import get_font_family_css, get_icon
-from .card_markdown import new_card_markdown
-from .custom_title_bar import CustomTabButton, TabHoverSyncHost, TabIndicatorController
-from .flow_layout import FlowLayout
-from .modules.message_bubble import MessageBubble, ensure_bubble_contrast
+
 
 # 懒渲染占位 QSS（welcome / assistant 两条路径共用，T35 去重）：
 # [PERF L1] 惰性化：原模块级 f-string 在 import 期求值，级联触发 scale_font_size /
@@ -154,10 +119,6 @@ from .render_helpers import (
     get_tool_qrc_prefix,
     render_tool_block,
 )
-from .render_crash_queue import RenderCrashQueue
-from ..dependencies import session_preview
-format_relative_time = session_preview.format_relative_time
-from .simple_hover_tooltip import install_hover_tooltip
 
 # ======== Markdown 实例 ========
 _md_instance = None

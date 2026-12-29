@@ -90,7 +90,6 @@ def _branch_refresh(host: Any):
             pass
 
         # 2) 让宿主窗口重新检测并上屏
-        backend = getattr(host, "backend", None)
         fn = getattr(host, "_update_branch", None)
         if callable(fn):
             try:

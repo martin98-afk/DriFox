@@ -89,7 +89,7 @@ def tool_context(tools, host, workspace):
     notes = [
         f"当前运行于用户的本机 DriFox，操作系统为 {platform.system()}。本轮工具：{', '.join(names)}。",
         "以本轮工具为准，忽略旧对话对权限的推测。需要本机信息时先用已启用的只读操作核实。",
-        "应用管理本机、联网和 MCP 操作的授权。本轮只读授权可复用，其余操作逐次确认。不得绕过拒绝或在结果返回前声称完成。",
+        "应用管理工具授权。只读与终端授权互相独立。不得绕过拒绝或在结果返回前声称完成。",
         "清理空间时先统计占用，列出候选路径、大小和风险。删除或覆盖须另获用户明确确认。",
     ]
     if host.keys() & {"list", "read", "glob", "grep", "scan_repo", "write", "edit", "multi_edit", "bash"}:
@@ -99,7 +99,7 @@ def tool_context(tools, host, workspace):
         if host.keys() & {"list", "read", "glob", "grep", "write", "edit", "multi_edit"}:
             notes.append("宿主文件工具可按参数使用绝对路径。")
         if "bash" in host:
-            notes.append("终端可访问其他目录。")
+            notes.append("终端可访问其他目录。查找和阅读文件优先使用可用的文件工具，避免连续调用终端反复探查。")
     if "list_files" in names:
         notes.append(f"额外工具 list_files、read_file、create_file 仅支持 {workspace} 内的相对路径。")
     return "\n" + "\n".join(notes)
@@ -154,7 +154,7 @@ class Turn:
         code = getattr(exc, "status_code", "")
         return f"请求失败（{type(exc).__name__} {code}），请检查模型、网络及工具配置。"
 
-    def ask(self, bot, name, detail, scope=None, label=None):
+    def ask(self, bot, name, detail, scope=None, label=None, terminal=None):
         done = Event()
         request = dict(
             id=uid(),
@@ -164,6 +164,7 @@ class Turn:
             detail=detail,
             done=done,
             readScope=scope,
+            terminal=terminal,
             label=label,
         )
         self.send("ask", request)
@@ -177,8 +178,6 @@ class Turn:
             return self._complete(bot, history, task, kind, runtime)
 
     def _complete(self, bot, history, task, kind, runtime):
-
-
         config = self.configs[bot["id"]]
         if isinstance(config, Exception):
             raise config
@@ -312,17 +311,20 @@ class Turn:
                     if not isinstance(args, dict):
                         raise ValueError("工具参数必须为对象")
 
-                    signature = (func["name"], json.dumps(args, sort_keys=True, ensure_ascii=False))
+                    name = func["name"]
+                    # 改写用途说明或超时不能重新申请已拒绝的同一条命令。
+                    identity = args.get("command") if name == "bash" and name in host else args
+                    signature = (name, json.dumps(identity, sort_keys=True, ensure_ascii=False))
                     if signature in refused:
                         raise ValueError("用户本轮已拒绝此操作，已跳过重复请求")
 
-                    def ask(name, detail):
+                    def ask(name, detail, *, terminal=None):
                         nonlocal granted_root
                         scope = hosttools.read_scope(name, args, workspace, host)
                         if scope is not None and scope == granted_root:
                             return True
                         label = host[name][1].display_cn_name if name in host else name
-                        decision = self.ask(bot, name, detail, scope, label)
+                        decision = self.ask(bot, name, detail, scope, label, terminal)
                         if decision is False:
                             refused.add(signature)
                         if scope is not None and decision == "read-task":
@@ -330,7 +332,6 @@ class Turn:
                             return True
                         return decision
 
-                    name = func["name"]
                     if name in host:
                         output = runtime.execute(
                             name,
@@ -362,6 +363,8 @@ class Turn:
                 if not failed and ingested and isinstance(preview := ingested[0].get("content"), str):
                     record["preview"] = preview
                 self.send("tool_end", rid, record)
+            if runtime.terminal_mode == "off":
+                tools = [tool for tool in tools if tool["function"]["name"] != "bash"]
             if not succeeded and failures and failures <= last_failures:
                 closing = "相同工具请求连续失败，已停止重试"
             elif round_index + 1 == MAX_TOOL_ROUNDS:

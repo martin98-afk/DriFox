@@ -206,7 +206,6 @@ class _CacheItemRow(QWidget):
     def _update_styles(self):
         ff = self._font_family
         fs = self._font_size
-        checked = self._checkbox.isChecked()
         opacity = 1.0 if self._checkbox.isEnabled() else 0.45
 
         if not hasattr(self, "_is_dark"):

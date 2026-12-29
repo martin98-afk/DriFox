@@ -41,9 +41,11 @@
     "service.foundation:settings",
     "service.qt_frontend:global_card_controller",
     "service.qt_frontend:registry",
+    "service.tool_runtime:command_safety",
     "service.tool_runtime:executors",
     "service.tool_runtime:mcp_clients",
     "service.tool_runtime:registry",
+    "service.tool_runtime:sandbox",
     "service.tool_runtime:schemas",
     "service.tool_runtime:tool_permission_controller"
   ]

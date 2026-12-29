@@ -14,13 +14,8 @@
 
     因此容器永远可以被压缩到「一行放一个子项」的宽度，绝不撑爆父布局。
 
-本类由 plugins/qt_frontend/widgets/cards/settings/hook_setting_card.py 的 _FlowLayout 提炼而来，
-并修正了原实现的两处缺陷：
-
-1. ``sizeHint()`` 原样返回 ``minimumSize()``，父布局永远拿不到真实的多行高度。
-   现记录上一次布局宽度，返回与之对应的 ``heightForWidth``。
-2. 换行判定直接用 ``item.sizeHint()``，而子项在布局尚未激活时该值为 (0, 0)，
-   会导致所有子项挤进第一行。现统一走 :meth:`_item_hint` 用 ``minimumSize`` 兜底。
+布局时记录可用宽度，供 sizeHint() 计算多行高度。子项尚未激活时，
+_item_hint() 用 minimumSize() 兜底，避免宽度为零时全部挤在第一行。
 
 用法::
 
@@ -30,7 +25,7 @@
 """
 
 from PyQt5.QtCore import QPoint, QRect, QSize, Qt
-from PyQt5.QtWidgets import QLayout, QLayoutItem, QSizePolicy
+from PyQt5.QtWidgets import QLayout, QLayoutItem
 
 
 class FlowLayout(QLayout):

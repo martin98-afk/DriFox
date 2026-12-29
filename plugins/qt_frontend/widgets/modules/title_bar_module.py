@@ -34,7 +34,7 @@ from PyQt5.QtWidgets import QApplication, QFrame, QHBoxLayout, QMenu, QPushButto
 
 from ...contracts.ui_module import UIModule
 from ...utils.app_icon import AppIcon
-from ...utils.design_tokens import Colors, font_size_css, opaque_surface_color
+from ...utils.design_tokens import Colors, font_size_css
 from ...utils.scroll_tuning import scroll_wheel_to
 from ...utils.appearance import get_font_family_css, get_icon, get_unified_font
 
@@ -434,9 +434,6 @@ class TitleBarModule(UIModule):
     module_id = "title_bar"
 
     def build(self, host) -> None:
-        from PyQt5.QtCore import Qt
-        from PyQt5.QtWidgets import QFrame, QHBoxLayout
-        from ...utils.appearance import get_font_family_css
         from ..ui_helpers import TitleEditWidget, font_size_css
         from ..balance_display import BalanceDisplay
         from ..coding_plan_ring import CodingPlanRing
@@ -445,7 +442,6 @@ class TitleBarModule(UIModule):
         # host 弱耦合回调/属性（主程序路径解析为真实方法，测试 stub 缺失则兜底）
         _current_project = getattr(host, "_current_project", "")
         on_project_toggle = getattr(host, "_toggle_project_menu", None)
-        refresh_branch_widget_style = getattr(host, "_refresh_branch_widget_style", lambda: None)
         refresh_project_branch_style = getattr(host, "_refresh_project_branch_style", lambda: None)
         is_duplicate_window = getattr(host, "_is_duplicate_window", False)
         source_window = getattr(host, "_source_window", None)

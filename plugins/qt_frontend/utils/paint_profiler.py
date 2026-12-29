@@ -150,7 +150,7 @@ def _tick() -> None:
 def report(force: bool = False) -> None:
     """打印聚合报告。
 
-    **默认静默**：总频率正常（低于 ``_ALERT_CPS``）时只输出一行 DEBUG，
+    **默认静默**：总频率正常（低于 ``_ALERT_CPS``）时只输出一行 TRACE，
     不打扰正常使用的日志。总频率异常（主进程不操作仍持续重绘）时升级为
     WARNING，并在 DEBUG 里给出完整 Top 榜，便于事后取证。
 
@@ -165,7 +165,6 @@ def report(force: bool = False) -> None:
     if not force and cps < _ALERT_CPS:
         # 正常态每 30s 一行，长跑下来纯噪音；需要基线时 DRIFOX_LOG_LEVEL=TRACE。
         _log(f"[PAINT-PROF] {elapsed:.0f}s {cps:.1f} 次/秒（正常）", level="TRACE")
-        return
         return
 
     # 异常：一行 WARNING 摘要（便于 grep），完整榜走 DEBUG（不刷用户日志）

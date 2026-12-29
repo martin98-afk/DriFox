@@ -63,7 +63,6 @@ from drifox_zero.sdk import (
     ScrollArea,
     TransparentPushButton,
     TransparentToolButton,
-    isDarkTheme,
 )
 from drifox_zero.sdk import AppIcon, ThemeIcon
 from drifox_zero.sdk import WorkspaceSelector, caps_for, pool_for
@@ -165,12 +164,6 @@ def _on_solid(bg: str) -> str:
     return readable_text_on(bg, "#ffffff")
 
 
-def _text_color(secondary: bool = False) -> str:
-    if isDarkTheme():
-        return "rgba(255,255,255,0.55)" if secondary else "rgba(255,255,255,0.9)"
-    return "rgba(0,0,0,0.45)" if secondary else "rgba(0,0,0,0.85)"
-
-
 def _file_tree_context(ctx: dict) -> dict:
     # 工作台页可能比会话窗口长寿。仅保留绘制和目录定位用到的值，
     # backend 只作 WorkbenchPanel 的就绪标志，不持有后端实例。
@@ -185,13 +178,6 @@ def _file_tree_context(ctx: dict) -> dict:
         "is_temp_scope": bool(ctx.get("is_temp_scope")),
         "can_edit_workspace": "project.workspace_dialog" in (ctx.get("capabilities") or ()),
     }
-
-
-def _ctx_text_color(ctx: dict, secondary: bool = False) -> str:
-    colors = ctx.get("colors", {})
-    key = "text_secondary" if secondary else "text_primary"
-    val = colors.get(key, "")
-    return val if val else _text_color(secondary)
 
 
 def _parse_theme_color(color_str: str) -> QColor:
@@ -1767,7 +1753,6 @@ class FileTreeCard(QWidget):
         self._root_label.setVisible(len(paths) <= 1)
         self._set_tree_root(self._workspace.set_paths(ctx.get("project_name", ""), paths))
 
-        tc = _ctx_text_color(ctx)
         font_family = self._colors["font_family"]
         font_size = ctx.get("font_size", 14)
 

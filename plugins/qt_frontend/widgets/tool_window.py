@@ -80,7 +80,6 @@ class ToolWindowTitleBar(QWidget):
         from ..utils.design_tokens import Colors
 
         Colors.refresh()
-        Colors.refresh()
         title_color = Colors.TEXT_PRIMARY
         btn_hover = Colors.HOVER_BG
         border_color = Colors.BORDER

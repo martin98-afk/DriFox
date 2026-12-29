@@ -29,7 +29,7 @@ import threading
 import time
 from copy import deepcopy
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Set, Tuple, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from loguru import logger
 from ...dependencies import dispatch
@@ -432,8 +432,6 @@ class ModelRefreshService:
 
     def _probe_rest(self, api_url: str, api_key: str, auth: str, probe_models: List[str]) -> str:
         """逐个候选模型打聊天端点：ok 即停，auth_failed 亦停。"""
-        import requests
-
         headers: Dict[str, str] = {}
         if auth == "bearer":
             headers["Authorization"] = f"Bearer {api_key}"

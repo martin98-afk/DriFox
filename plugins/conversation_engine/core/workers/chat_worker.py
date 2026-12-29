@@ -3078,7 +3078,6 @@ class OpenAIChatWorker(dispatch.Worker):
                     break
                 if msg.get("_handoff_received") and msg.get("_hook_event") == "SessionStart":
                     event = {"kind": "handoff"}
-                    event = {"kind": "handoff"}
                     handoff_content = handoff_content_from_message(msg)
                     if handoff_content:
                         event["content"] = handoff_content

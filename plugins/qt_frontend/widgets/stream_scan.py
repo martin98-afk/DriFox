@@ -175,11 +175,11 @@ class StreamScan:
         )
         if line_pos < size:
             # 尾行（还没换行）：从快照重放一次，只用于输出态，不提交。
-            _, out_marker, out_open, out_chart, out_lang = _advance_fences(
+            _, out_marker, out_open, out_chart, _ = _advance_fences(
                 text, line_pos, marker, open_pos, chart_pos, lang, include_partial=True
             )
         else:
-            out_marker, out_open, out_chart, out_lang = marker, open_pos, chart_pos, lang
+            out_marker, out_open, out_chart = marker, open_pos, chart_pos
 
         # ② 标签状态机：注册表变化时整表重建（罕见，一次性 O(n)）。
         states = self.tag_states

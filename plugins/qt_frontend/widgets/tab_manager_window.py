@@ -18,7 +18,6 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 from PyQt5 import sip as _sip
 
 from loguru import logger
-from .. import window_registry
 from PyQt5.QtCore import (
     QEasingCurve,
     QEvent,
@@ -39,6 +38,7 @@ from PyQt5.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QScrollArea,
+    QSplitter,
     QVBoxLayout,
     QWidget,
 )
@@ -387,10 +387,6 @@ class EmptyStateWidget(QWidget):
         """
         Colors.refresh()
         self._text_label.setFont(get_unified_font(14))
-        self._text_label.setStyleSheet(
-            f"color: {Colors.TEXT_MUTED}; background: transparent;"
-            f" {get_font_family_css()} {font_size_css(14)}"
-        )
         self._text_label.setStyleSheet(
             f"color: {Colors.TEXT_MUTED}; background: transparent; {get_font_family_css()} {font_size_css(14)}"
         )
@@ -8179,9 +8175,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if getattr(self, "_boot_placeholder", None) is not None:
             return
         from ..qt.controls import IndeterminateProgressRing
-
-        from ..utils.design_tokens import Colors, font_size_css
-        from ..utils.appearance import get_font_family_css, get_unified_font
 
         ph = QWidget(self)
         ph.setObjectName("bootPlaceholder")

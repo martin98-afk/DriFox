@@ -111,9 +111,6 @@ def _infer_ui_type(key, value):
     return "line"
 
 def _param_field(key, value, meta, provider, model_name):
-    from ....dependencies import constants
-    PARAM_SCHEMA = constants.PARAM_SCHEMA
-
     ui_type = meta.get("ui_type") or _infer_ui_type(key, value)
     label = meta.get("display_name", key)
     if ui_type == "slider":

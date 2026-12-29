@@ -21,7 +21,7 @@ from PyQt5.QtCore import (
     pyqtSignal,
     pyqtSlot,
 )
-from PyQt5.QtGui import QBrush, QColor, QFont, QIcon, QPainter, QPen
+from PyQt5.QtGui import QIcon, QPainter, QPen
 from PyQt5.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -33,16 +33,12 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from ....qt.cards import ExpandSettingCard, OptionsSettingCard, SettingCard, SwitchSettingCard
+from ....qt.cards import ExpandSettingCard, SettingCard
 from ....qt.controls import SearchLineEdit
 from ....utils.app_icon import AppIcon
 
 from ....dependencies import base_settings
 from ....utils.design_tokens import (
-    FONT_SIZE_OPTIONS,
-    _DEFAULT_FONT_SIZE_KEY,
-    _get_global_font,
-    _LEGACY_FONT_SIZE_KEYS,
     Animations,
     Colors,
     apply_font_size_to_widget,
@@ -347,7 +343,7 @@ class _HookListBridge(QObject):
 
     Hooks 列表已迁 Servo 网页，能力管理页把本桥挂在 ``hookListCard`` 属性上；
     全局卡控制器按原接口调用（_hook_manager / _hooks_config_file / _refresh /
-    _add_hook / update_toggle_state）并连接四条信号，本桥把这些调用转给网页区块。
+    update_toggle_state）并连接四条信号，本桥把这些调用转给网页区块。
     """
 
     showAddHookCard = pyqtSignal()
@@ -397,9 +393,6 @@ class _HookListBridge(QObject):
         section = self._card.__dict__.get("hooksWebSection")
         if section is not None:
             section.push_values({f"hook:{hook_id}": bool(enabled)})
-
-    def _add_hook(self, **kwargs) -> None:
-        self._card._hook_add(**kwargs)
 
 
 class _McpListBridge(QObject):
@@ -1106,8 +1099,6 @@ class _McpListBridge(QObject):
 
     @staticmethod
     def _token_worker_loop() -> None:
-        import queue
-
         from PyQt5 import sip
 
         q = _McpListBridge._token_calc_queue
@@ -1836,63 +1827,6 @@ class CapabilityActions:
         bridge = self.__dict__.get("hookListCard")
         if bridge is not None:
             bridge._refresh(reload=True)
-
-    def _hook_add(
-        self,
-        event: str,
-        command: str,
-        matcher: str = "",
-        hook_type: str = "command",
-        enabled: bool = True,
-        commandWindows: str = "",
-        statusMessage: str = "",
-    ) -> None:
-        """添加新 hook（写入 user-custom hooks 文件；编辑卡保存路径复用）"""
-        import json
-        from uuid import uuid4
-
-        hook_id = uuid4().hex
-        hook_entry = {
-            "id": hook_id,
-            "type": hook_type,
-            "command": command,
-            "matcher": matcher or "",
-            "enabled": enabled,
-        }
-        if commandWindows:
-            hook_entry["commandWindows"] = commandWindows
-        if statusMessage:
-            hook_entry["statusMessage"] = statusMessage
-        if hook_type == "python":
-            hook_entry["function"] = command
-        elif hook_type == "http":
-            hook_entry["url"] = command
-        elif hook_type == "prompt":
-            hook_entry["prompt"] = command
-
-        bridge = self.__dict__.get("hookListCard")
-        config_file = getattr(bridge, "_hooks_config_file", None)
-        if config_file is None:
-            return
-        config_file.parent.mkdir(parents=True, exist_ok=True)
-        if config_file.exists():
-            try:
-                with open(config_file, "r", encoding="utf-8") as f:
-                    config = json.load(f)
-            except Exception:  # noqa: BLE001 - 损坏配置按空重建
-                config = {}
-        else:
-            config = {"hooks": {}}
-        raw_hooks = config.get("hooks", config)
-        raw_hooks.setdefault(event, []).append({"matcher": matcher or "", "hooks": [hook_entry]})
-        with open(config_file, "w", encoding="utf-8") as f:
-            json.dump(config, f, indent=2, ensure_ascii=False)
-
-        hm = self._hook_manager_of()
-        if hm is not None:
-            hm.reload_global_hooks(str(config_file))
-        self._refresh_hooks_page()
-        self.hooksChanged.emit()
 
     def _lsp_items(self) -> list:
         from ....dependencies import lsp_settings
@@ -4973,8 +4907,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
     def _appearance_values(self) -> dict:
         """外观页的配置快照"""
         from ....utils import theme_mode
-        from ....utils.design_tokens import _LEGACY_FONT_SIZE_KEYS
-        from ....utils.design_tokens import _DEFAULT_FONT_SIZE_KEY, FONT_SIZE_OPTIONS
+        from ....utils.design_tokens import FONT_SIZE_OPTIONS, _DEFAULT_FONT_SIZE_KEY, _LEGACY_FONT_SIZE_KEYS
 
         mode = str(self.cfg.ui_theme_mode.value or theme_mode.MODE_AUTO)
         if mode not in theme_mode.MODES:

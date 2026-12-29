@@ -15,7 +15,6 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 import orjson as json
@@ -25,7 +24,12 @@ from ...dependencies import dispatch
 from . import events as ev
 
 if TYPE_CHECKING:
-    from .chat_session import ChatSession
+    from .. import ToolExecutor
+    from ..engines.ui import ChatEngine
+    from ..hooks.hook_manager import HookManager
+    from .agent import AgentManager
+    from .chat_session import ChatSession, SessionManager
+    from .memory_manager import MemoryManagerCore
 
 # Auto-compact 防重复触发冷却（秒）
 _AUTO_COMPACT_COOLDOWN = 30.0
@@ -63,8 +67,6 @@ def get_session_storage():
     from ...dependencies import active_storage
 
     return active_storage()
-
-
 
 
 def reload_global_hooks(path: str) -> None:
@@ -1259,7 +1261,8 @@ class ChatBackend:
             except Exception:
                 pass
             from ...dependencies import lsp_manager
-            get_lsp_manager = lsp_manager.get_lsp_manager  # noqa: F401
+
+            _ = lsp_manager.get_lsp_manager
         except Exception as e:
             logger.warning(f"[ChatBackend] LSP import 预热失败（非致命）: {e}")
 
@@ -2500,8 +2503,6 @@ class ChatBackend:
         ``session_id`` 非空时事件归属该会话（每会话 runner 引擎）；空时沿用窗口
         当前流的 ``_service_session``（旧每窗口引擎兼容路径）。
         """
-        from .service import ConversationService
-
         svc = self._service_instance()
         if svc is None:
             return

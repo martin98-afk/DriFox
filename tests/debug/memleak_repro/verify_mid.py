@@ -224,7 +224,7 @@ def verify_M5_timer_parent(app, rounds: int) -> Dict[str, Any]:
     result = {"timer_count_start": timer_count_start, "timer_count_end": timer_count_end,
               "parent_cleanup_works": timer_count_end <= timer_count_start + 1,
               "leak_when_parent_alive": "持续轮询但无对象累积（每3s一次回调）"}
-    snaps.append(_snap(f"M5:end"))
+    snaps.append(_snap("M5:end"))
     return {"snaps": snaps, "result": result}
 
 

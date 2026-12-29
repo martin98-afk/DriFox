@@ -3,7 +3,7 @@
 MessageCard - 消息卡片组件
 
 负责渲染和显示对话消息，支持：
-- Markdown 内容渲染（使用 WebEngineView）
+- Markdown 内容渲染
 - 代码高亮（使用 Pygments）
 - 工具调用结果显示
 - 流式内容追加
@@ -17,31 +17,19 @@ MessageCard - 消息卡片组件
 """
 
 import base64
-import concurrent.futures
-import contextlib
-import hashlib
 import math
 import os
-import random
-import time
 import re
-import sys
-import threading
-import urllib.parse
+import time
 import weakref
-from collections import OrderedDict
 from datetime import datetime
-from functools import cached_property, lru_cache
-from html import escape, unescape
+from functools import cached_property
+from html import escape
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import orjson as json
 import sip
 from loguru import logger
-from markdown import Markdown
-from pygments import highlight
-from pygments.formatters import HtmlFormatter
-from pygments.lexers import TextLexer, get_lexer_by_name
 from PyQt5.QtCore import (
     QEasingCurve,
     QElapsedTimer,
@@ -49,10 +37,8 @@ from PyQt5.QtCore import (
     QObject,
     QPointF,
     QSize,
-    QThread,
     Qt,
     QTimer,
-    QTimerEvent,
     QUrl,
     QVariantAnimation,
     pyqtSignal,
@@ -61,54 +47,37 @@ from PyQt5.QtCore import (
 from PyQt5.QtGui import (
     QColor,
     QFont,
-    QFontMetrics,
     QImage,
     QPainter,
     QPixmap,
-    QTextDocument,
     QWheelEvent,
 )
-from PyQt5.QtSvg import QSvgRenderer
-# [T11] 顶层三类 WebEngine import 已删除：全文件零代码使用（仅注释提及），
-# QtWebEngineWidgets 由 main.py QApp 创建前强制加载 + card_viewers 类继承链维持
 from PyQt5.QtWidgets import (
     QApplication,
     QFrame,
     QHBoxLayout,
     QLabel,
-    QMenu,
     QSizePolicy,
     QToolButton,
     QVBoxLayout,
     QWidget,
 )
-from ..qt.dialogs import (
-    MaskDialogBase,
-)
-from ..qt.cards import (
-    CardSeparator,
-    SimpleCardWidget,
-)
 
-from ..dependencies import engine_messages
+from ..dependencies import engine_messages, session_preview, tool_arg_lines
 from ..messages import content_to_markdown
-from ..dependencies import tool_arg_lines
+from ..qt.cards import CardSeparator, SimpleCardWidget
+from ..utils.appearance import get_font_family_css, get_icon
 from ..utils.design_tokens import (
     Animations,
-    BorderRadius,
     Colors,
     _get_global_font,
-    current_theme,
     fade_in_widget,
     font_size_css,
-    get_unified_scrollbar_style,
     readable_text_on,
     scale_font_size,
-    scale_icon_size,
     set_style_sheet_if_changed,
 )
-
-from ..utils.appearance import get_font_family_css, get_icon
+from ..utils.scroll_tuning import is_scroll_active, scroll_wheel_to
 from .custom_title_bar import CustomTabButton, TabHoverSyncHost, TabIndicatorController
 from .elided_label import _ElidedLabel
 from .flow_layout import FlowLayout
@@ -118,38 +87,13 @@ from .inline_disclosure import DisclosureMotion, InlinePanelSection
 from .message_footer import FooterActions, UserFooterActions, UserFooterSlot, footer_font_size
 from .modules.identity_header import _qcolor
 from .modules.message_bubble import MessageBubble, ensure_bubble_contrast
-from .render_helpers import (
-    _format_natural_preview,
-    _get_tool_cn_name,
-    _get_tool_icon,
-    _get_tool_icon_html,
-    _reg_metadata_flag,
-    get_tool_qrc_prefix,
-    render_tool_block,
-)
-from ..dependencies import session_preview
-format_relative_time = session_preview.format_relative_time
-from ..utils.scroll_tuning import is_scroll_active, scroll_wheel_to
+from .render_helpers import _format_natural_preview, render_tool_block
 from .simple_hover_tooltip import install_hover_tooltip, show_immediate_tooltip
 from .waiting_dots import DOTS_WIDTH, PERIOD_MS, paint_waiting_dots
-
-# [T-010] 高度提交合并开关：1 = 流式/落高期走 HeightCommitBatch 帧级合并
-# （同帧多次上报收敛为每帧最多一次 setFixedHeight）；**默认 0（关闭）**，
-# 因为端到端收益未证实：单卡流式上报间隔通常 > 1 帧，合并不减少次数，
-# 反而多一帧延迟。开启后可显式验证「同帧多卡上报」场景的收益。
-def _height_commit_batch_enabled() -> bool:
-    import os
-
-    try:
-        return str(os.environ.get("DRIFOX_HEIGHT_COMMIT_BATCH", "0")).strip() == "1"
-    except Exception:  # noqa: BLE001
-        return False
-
 
 # 渲染管线与查看器已拆分至独立模块；此处 re-export 保持既有 import 路径兼容。
 from .card_render_core import (
     AUTO_SCROLL_THRESHOLD,
-    CustomTabButton,
     DOCK_COLLAPSE_TRACK_WINDOW_S,
     FINISH_HEIGHT_ANIM_ENABLED,
     FINISH_HEIGHT_ANIM_MAX_USES,
@@ -157,10 +101,6 @@ from .card_render_core import (
     FINISH_HEIGHT_ANIM_MS,
     FINISH_HEIGHT_ANIM_WINDOW_S,
     FINISH_HEIGHT_TRACK_FACTOR,
-    FlowLayout,
-    MessageBubble,
-    TabHoverSyncHost,
-    TabIndicatorController,
     _FILE_EDIT_TOOLS_FALLBACK_TEXT,
     _MAX_CHART_PAYLOAD_B64,
     _placeholder_qss,
@@ -185,7 +125,6 @@ from .card_render_core import (
     _extract_fenced_code,
     _extract_formulas,
     _format_elapsed,
-    _format_natural_preview,
     _format_tool_progress_badge,
     _get_formatter_cached,
     _get_lexer_cached,
@@ -227,15 +166,9 @@ from .card_render_core import (
     _unwrap_code_blocks_with_context_links,
     _update_icon_prefix,
     _wrap_code_blocks_with_copy_button_web,
-    ensure_bubble_contrast,
-    format_relative_time,
-    get_font_family_css,
-    get_icon,
     get_markdown_instance,
     get_random_greeting,
-    install_hover_tooltip,
     prewarm_markdown_block_viewer,
-    render_tool_block,
     set_pygments_style,
 )
 from .servo_view import chat_servo_owner
@@ -253,6 +186,20 @@ from .card_viewers import (
     extract_image_data_uris,
     plan_image_attachment_sources,
 )
+
+format_relative_time = session_preview.format_relative_time
+
+
+# [T-010] 高度提交合并开关：1 = 流式/落高期走 HeightCommitBatch 帧级合并
+# （同帧多次上报收敛为每帧最多一次 setFixedHeight）；**默认 0（关闭）**，
+# 因为端到端收益未证实：单卡流式上报间隔通常 > 1 帧，合并不减少次数，
+# 反而多一帧延迟。开启后可显式验证「同帧多卡上报」场景的收益。
+def _height_commit_batch_enabled() -> bool:
+    try:
+        return str(os.environ.get("DRIFOX_HEIGHT_COMMIT_BATCH", "0")).strip() == "1"
+    except Exception:  # noqa: BLE001
+        return False
+
 
 # 工具完成块 HTML 解析正则（append_tool_result 每次工具完成都会跑，预编译避免重复 compile）
 _TOOL_BLOCK_INNER_RE = re.compile(r"^<div[^>]*>(.*)</div>$", re.DOTALL)

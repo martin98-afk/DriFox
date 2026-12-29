@@ -1252,12 +1252,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         "model_config",
         "memory",
         "history",
-        # 以下四张全局卡片已迁移到 TabManagerWindow 的 GLOBAL_WINDOW_ID 作用域，
-        # 不再属于 per-window 系统卡片，故不在此列表（它们不再隐藏对话输入区）。
-        # "settings",
-        # "provider_edit",
-        # "mcp_edit",
-        # "hook_edit",
         "tool_control",
         "share",
     )
@@ -2178,8 +2172,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         # 项目选择卡片已迁入 history-manager 插件（左侧停靠区历史卡内可折叠面板），
         # 宿主不再注册 TOP 容器卡片；项目数据/切换方法仍由本窗口实现。
-        # 注：mcp_edit/provider_edit/hook_edit 三张编辑卡片已改为懒创建，
-        # 注册/入容器在 _ensure_xxx_card() 中按需执行，避免 setup_ui 关键路径上构建。
 
         # ===== BottomCardContainer (chatscroll 下方) =====
         # Question: 强制覆盖所有其他卡片（批1 懒创建：注册/入容器移入
@@ -3641,9 +3633,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 内置 7 项已上提类级 _BUILTIN_COMMAND_HANDLER_NAMES，实例 dict 只存动态注册
         # （系统卡片 toggle 方法、UI 插件命令等）。
         self._function_command_handlers: Dict[str, Callable] = {}
-
-        # 注：mcp_edit/hook_edit/provider_edit 三张编辑卡片已改为懒创建，
-        # 在 _ensure_xxx_card() 中按需添加至容器，此处跳过避免访问 None。
 
         # ── 对话区装配（Phase F：已迁移到 ChatAreaModule，由 compose 驱动）──
         from .widgets.modules.chat_area_module import (
@@ -8987,13 +8976,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if not hasattr(self, "current_model_btn"):
             return
         self._update_first_run_progress()
-        # 当前服务商的显示名 + provider_name（用于找 icon）
         display = self._current_provider_name
-        pname = self._current_provider_name
         if self._current_provider_name in self._valid_configs:
             config = self._valid_configs[self._current_provider_name]
             display = config.get("display_name", self._current_provider_name)
-            pname = config.get("provider_name", display)
         # 设置图标（按 provider_name 查插件图标注册表，不按 UUID 查；
         # 含自定义服务商回退 + 主题感知重设，见 _refresh_provider_icon_pixmap）
         self._refresh_provider_icon_pixmap()
@@ -9484,6 +9470,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 cc.open_provider_workspace("wall")
             else:
                 cc._show_provider_picker_card()
+
     def _show_hook_add_card(self):
         """（委托全局卡片控制器 GlobalCardController）"""
         from .widgets.cards.global_card_controller import get_global_card_controller
@@ -9499,22 +9486,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         cc = get_global_card_controller()
         if cc is not None:
             cc._show_hook_edit_card(hook_id, hook_data)
-
-    def _on_hook_edit_saved(self, values: dict):
-        """（委托全局卡片控制器 GlobalCardController）"""
-        from .widgets.cards.global_card_controller import get_global_card_controller
-
-        cc = get_global_card_controller()
-        if cc is not None:
-            cc._on_hook_edit_saved(values)
-
-    def _on_hook_edit_closed(self):
-        """（委托全局卡片控制器 GlobalCardController）"""
-        from .widgets.cards.global_card_controller import get_global_card_controller
-
-        cc = get_global_card_controller()
-        if cc is not None:
-            cc._on_hook_edit_closed()
 
     def _show_provider_edit_card(self, config_id: str, provider_info: dict):
         """打开设置 › 供应商 › 该供应商编辑页（统一 Web 页）"""
@@ -9589,14 +9560,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         cc = get_global_card_controller()
         if cc is not None:
             cc._on_mcp_edit_closed()
-
-    def _on_hook_edit_card_closed(self):
-        """（委托全局卡片控制器 GlobalCardController）"""
-        from .widgets.cards.global_card_controller import get_global_card_controller
-
-        cc = get_global_card_controller()
-        if cc is not None:
-            cc._on_hook_edit_card_closed()
 
     def _on_provider_edit_card_closed(self):
         """（委托全局卡片控制器 GlobalCardController）"""
@@ -9863,14 +9826,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     @property
     def _provider_edit_popup(self):
         return self._global_card_attr("_provider_edit_popup")
-
-    @property
-    def _hook_edit_card(self):
-        return self._global_card_attr("_hook_edit_card")
-
-    @property
-    def _hook_edit_popup(self):
-        return self._global_card_attr("_hook_edit_popup")
 
     @property
     def _mcp_edit_card(self):
@@ -24789,7 +24744,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             except Exception:
                 logger.exception("[Interject] 用户消息预写入会话失败，拒绝进入 worker 队列")
                 return
-        from .dependencies import session_hooks
 
         if not self.backend.queue_hook(msg):
             # 插话被标记为受保护消息，正常情况下即使队列满也会接收。
@@ -27350,10 +27304,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if self.history_manager:
             self._save_current_session_to_history()
 
-        current_title = self.title_edit.text() if self.title_edit else "对话"
         self._refresh_cache_stats()
-        self._update_node_preview()
-
         self._update_node_preview()
 
     def _on_retry_status(self, error_type: str, attempt: int, max_retries: int, wait_time: float):
@@ -27464,7 +27415,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             "settings",
             "memory",
             "provider_edit",
-            "hook_edit",
             "undo_delete",
             "message_queue",
             "permission",
@@ -27806,7 +27756,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if not self._question_tool_call_id:
             return
 
-        tool_call_id = self._question_tool_call_id
         self._question_tool_call_id = None
 
         if self.backend.engine_state:
@@ -31398,7 +31347,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         磁盘 API_KEY 为密文/空串，插件直读 app.config 会拿到不可用的 key。
         本方法只做 LEGACY_MAP 投影（get_provider_config 旧键已随兼容层退役删除）。
         """
-        from drifox_zero.capabilities.registry import CapabilityRegistry
         from .ui_plugin_registry import project_services
 
         try:
