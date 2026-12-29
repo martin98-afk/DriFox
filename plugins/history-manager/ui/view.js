@@ -1394,10 +1394,8 @@ window.__drifoxResyncRunState = function () {
     if (!host.classList.contains('run-state-scrolling')) scheduleRunStateOverlay();
 };
 
-const formatMeta = meta => (meta || '').replace('分钟前','分').replace('小时前','时').replace('天前','天');
-
 // 行结构键：这些字段变化会改变 DOM 结构（图标/按钮/类名），需整行重建；
-// 其余字段（title/meta/state/selected/opened/members 数量）走增量更新。
+// 其余字段（title/state/selected/opened/members 数量）走增量更新。
 function rowShape(item) {
     if (item.kind === 'member') return ['member', item.id, item.project || '', item.name || ''].join('|');
     return ['chat', item.kind, item.id, item.team || '', item.path || '', item.flat ? 1 : 0,
@@ -1408,13 +1406,12 @@ function setUnread(b, parts, item) {
     const want = !!item.unread;
     if (parts.unread === want) return;
     parts.unread = want;
-    if (parts.side) parts.side.classList.toggle('has-unread', want);
     if (parts.unreadDot) { parts.unreadDot.remove(); parts.unreadDot = null; }
     if (!want) return;
     const dot = el('span', 'unread-dot');
     dot.title = '未读';
     dot.setAttribute('aria-hidden', 'true');
-    if (parts.side) parts.side.insertBefore(dot, parts.time);
+    if (parts.side) parts.side.append(dot);
     else if (parts.caption) b.insertBefore(dot, parts.caption);
     else b.append(dot);
     parts.unreadDot = dot;
@@ -1427,11 +1424,10 @@ function setRowState(node, b, parts, item) {
         if (parts.stateBadge) { parts.stateBadge.remove(); parts.stateBadge = null; }
         const badge = stateBadge(item.state);
         if (badge) {
-            if (parts.side) parts.side.insertBefore(badge, parts.time);
+            if (parts.side) parts.side.append(badge);
             else b.insertBefore(badge, parts.caption);
             parts.stateBadge = badge;
         }
-        // 运行中（有状态徽标）不显示右侧时间
         if (parts.side) {
             parts.side.classList.toggle('has-state', !!badge);
             parts.side.classList.toggle('state-error', item.state === 'error');
@@ -1489,8 +1485,6 @@ function updateRow(node, item) {
         if (node._slide) stopCaptionSlide(node);
     }
     if (node._item.desc !== item.desc) b.setAttribute('aria-description', item.desc || '');
-    const meta = formatMeta(item.meta);
-    if (parts.time.textContent !== meta) parts.time.textContent = meta;
     setRowState(node, b, parts, item);
     if (item.team) {
         const opened = String(!!item.opened);
@@ -1960,17 +1954,15 @@ function renderChat(node,item) {
     }
     const side = el('div', 'chat-side');
     const runState = stateBadge(item.state);
-    const time = el('span', 'time', formatMeta(item.meta));
     if (runState) {
         side.append(runState);
         side.classList.add('has-state');
         if (item.state === 'error') side.classList.add('state-error');
     }
-    side.append(time);
     if (!member) side.append(chatActions(item, current));
     node.append(b, side);
     node._parts = {kind:'chat', b, caption, captionText, detail, side, stateBadge: runState, state: item.state,
-        time, title: item.title, selected: !!item.selected, memberCount, unread: false, unreadDot: null};
+        title: item.title, selected: !!item.selected, memberCount, unread: false, unreadDot: null};
     setUnread(b, node._parts, item);
     node.onmouseenter = () => startCaptionSlide(node);
     node.onmouseleave = () => stopCaptionSlide(node);

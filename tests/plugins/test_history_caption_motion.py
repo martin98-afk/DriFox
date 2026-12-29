@@ -73,3 +73,33 @@ def test_branch_suffix_stays_outside_clipped_title(qtbot, monkeypatch):
     js("updateRow(forkRow, {...forkRow._item, title:'已重命名'})")
     assert js("forkButton.classList.contains('branch-caption')") is False
     assert js("forkButton.querySelector('.caption-text').textContent") == "已重命名"
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
+def test_history_title_reserves_space_only_while_hovered(qtbot, monkeypatch):
+    web = import_module("plugins.history-manager.ui.history_web_page")
+    title = "检查侧栏长会话标题是否延伸到右边缘，悬停才给操作按钮让位"
+    records = [{"session_id": "s1", "project": "示例", "title": title}]
+    monkeypatch.setattr(web, "_api", {"session.history": {"list": lambda *args: records}}.get)
+    monkeypatch.setattr(web.HistoryPage, "_load_preferences", staticmethod(lambda: {"layout": "merged"}))
+    page = web.HistoryPage(context={"embedded": True})
+    qtbot.addWidget(page)
+    page.resize(300, 360)
+    page.show()
+    js = _reader(page, qtbot)
+    qtbot.waitUntil(lambda: page._ready and js("!!host.querySelector('.history .caption-text')") is True, timeout=10000)
+    js("""
+        window.titleRow = host.querySelector('.history');
+        window.titleBox = titleRow.querySelector('.caption');
+        window.actionBox = titleRow.querySelector('.chat-actions');
+    """)
+    assert js("titleRow.querySelector('.time') === null") is True
+    assert js("titleRow.querySelector('.caption-text').textContent") == title
+    assert js("getComputedStyle(titleBox, '::before').backgroundImage.includes('linear-gradient')") is True
+    assert js("actionBox.getBoundingClientRect().width") == 0
+    full_width = js("titleBox.clientWidth")
+    js("titleRow.classList.add('pointer-hover')")
+    assert js("actionBox.getBoundingClientRect().width") > 0
+    assert js("titleBox.clientWidth") < full_width
+    js("titleRow.classList.remove('pointer-hover')")
+    assert js("titleBox.clientWidth") == full_width
