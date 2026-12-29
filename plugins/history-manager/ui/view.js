@@ -161,7 +161,7 @@ drifox.on('open-search', () => {
     else closeSearch();
 });
 search.input.addEventListener('keydown', e => {
-    if (e.isComposing || e.keyCode === 229) {
+    if (e.isComposing || e.keyCode === 229 || search.classList.contains('composing')) {
         if (e.key === 'Escape') e.stopImmediatePropagation();
         return;
     }
@@ -595,6 +595,7 @@ function apply(data) {
     }
     host.classList.toggle('motion', !!state.motion);
     searchInfo.classList.toggle('motion', !!state.motion);
+    search.classList.toggle('motion', !!state.motion);
     if (!state.motion && slidingRow) stopCaptionSlide(slidingRow);
     if (archiving.size) {
         const present = new Set((state.rows || []).map(row => row.id));

@@ -5681,7 +5681,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         self._nav_match = None
         self._nav_search.installEventFilter(self)
         self._nav_search.setToolTip("↑ ↓ 选择，PgUp / PgDn 翻页，回车打开，Esc 清空")
-        self._nav_search.textChanged.connect(self._dismiss_search_notice)
+        self._nav_search.textChanged.connect(self._cancel_search_feedback)
         outer.addWidget(self._nav_search)
 
         # 分组数变多后高度可能超过卡片可视区，导航自身可滚动（内容与分页共用滚动条样式）
@@ -5885,7 +5885,9 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                 def after_show():
                     from PyQt5 import sip
 
-                    if sip.isdeleted(panel) or self._current_tab != item.tab or self._last_search_item != item:
+                    if sip.isdeleted(self) or sip.isdeleted(panel):
+                        return
+                    if self._current_tab != item.tab or self._last_search_item != item:
                         return
                     if not reveal_custom(panel, item):
                         self._unavailable_setting(item)
@@ -5895,6 +5897,11 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                 self._unavailable_setting(item)
         else:
             self._reveal_row(item.tab, item.key)
+
+    def _cancel_search_feedback(self):
+        # 独立设置页可能仍在等待 showEvent 完成，换词或关闭后忽略上一轮的延迟定位。
+        self._last_search_item = None
+        self._dismiss_search_notice()
 
     def _dismiss_search_notice(self):
         from PyQt5 import sip
@@ -7134,7 +7141,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                 self.end_provider_inline(refresh=False)
 
     def hideEvent(self, event):  # noqa: N802 - Qt 回调
-        self._dismiss_search_notice()
+        self._cancel_search_feedback()
         # WA_WState_Hidden=True 仅在自己或祖先被显式 hide 时置位：
         #   - 关闭设置卡 / 互斥切卡（CardManager 直接 hide 本卡）→ True
         #   - 工作台撑满只 hide 宿主 _settings_fullwindow_host（本卡被动隐藏）

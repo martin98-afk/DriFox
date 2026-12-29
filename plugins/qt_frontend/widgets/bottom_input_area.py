@@ -1054,9 +1054,9 @@ class SendableTextEdit(TextEdit):
                 keep = end
             if plain and "\r" not in text and "\u2029" not in text:
                 replacement = self._shared_draft_suffix(doc, previous, text, keep, ends)
-        pending = self.__dict__.get("_draft_layout")
+        draft_layout = self.__dict__.get("_draft_layout")
         # 只在更新落于已排版区域时复用当前进度。字符下标不能直接与段号比较。
-        if pending and pending.pending and (not show_tail or text.count("\n", 0, keep) < pending.pending):
+        if draft_layout and draft_layout.tail_row and (not show_tail or text.count("\n", 0, keep) < draft_layout.tail_row):
             keep = 0
             replacement = None
         if (
@@ -1070,11 +1070,11 @@ class SendableTextEdit(TextEdit):
             and "[[" not in text
             and "@" not in text
         ):
-            if pending is None:
+            if draft_layout is None:
                 from .draft_layout import DraftLayout
 
-                pending = self._draft_layout = DraftLayout(self)
-            pending.replace(super().setPlainText, text)
+                draft_layout = self._draft_layout = DraftLayout(self)
+            draft_layout.replace(super().setPlainText, text)
             self._long_restore_revision = doc.revision()
             return
         # 不替换 document，保留高亮器和胶囊处理器。输入监听器只收到完整草稿。
@@ -1113,7 +1113,7 @@ class SendableTextEdit(TextEdit):
             self.undoAvailable.emit(False)
         if had_redo:
             self.redoAvailable.emit(False)
-        if pending and pending.pending:
+        if draft_layout and draft_layout.tail_row:
             self.moveCursor(QTextCursor.End)
         else:
             self.cursorPositionChanged.emit()
@@ -2757,9 +2757,9 @@ class SendableTextEdit(TextEdit):
     def showEvent(self, event):
         super().showEvent(event)
         self._fit_input_tip()
-        pending = self.__dict__.get("_draft_layout")
-        if pending and pending.pending:
-            pending.start()
+        draft_layout = self.__dict__.get("_draft_layout")
+        if draft_layout and draft_layout.tail_row:
+            draft_layout.start()
         # 首次显示时字体和视口宽度已确定，按实际行高排版，避免首字输入时撑高卡片。
         self._adjust_height_to_content(initial=True)
         if not self._team_recipient and not self.hasFocus():

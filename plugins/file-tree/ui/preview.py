@@ -863,7 +863,9 @@ class _CodeView(QPlainTextEdit):
         self._applied_blocks = set()  # setPlainText 抹掉全部块格式
         # 只改显示，不插入换行符。用户手动切换后，同一预览面板始终沿用其选择。
         if not self._manual_wrap:
-            long_line = len(text) >= _AUTO_WRAP_CHARS and any(len(line) >= _AUTO_WRAP_CHARS for line in text.splitlines())
+            long_line = len(text) >= _AUTO_WRAP_CHARS and any(
+                len(line) >= _AUTO_WRAP_CHARS for line in text.splitlines()
+            )
             if long_line != self.wrap_enabled():
                 self.setLineWrapMode(QPlainTextEdit.WidgetWidth if long_line else QPlainTextEdit.NoWrap)
         self.setPlainText(text)
@@ -3434,19 +3436,45 @@ class FilePreviewPage(QWidget):
         # 左边界可能落在某个命中内部。
         return max(0, bisect_left(hits, (left,)) - 1), bisect_left(hits, (right + 1,))
 
+    def _visible_columns(self):
+        # 多行横向滚动时，各行可见的命中并不连续。用每行实际布局定位左右边界。
+        view = self._code_view
+        hits = self._find_ranges
+        viewport = view.viewport().rect()
+        offset = view.contentOffset()
+        block = view.firstVisibleBlock()
+        while block.isValid() and block.position() < hits[-1][1]:
+            rect = view.blockBoundingGeometry(block).translated(offset)
+            if rect.top() > viewport.bottom():
+                break
+            y = int(rect.center().y())
+            left = view.cursorForPosition(QPoint(0, y)).position()
+            right = view.cursorForPosition(QPoint(viewport.right(), y)).position()
+            left, right = sorted((left, right))
+            lo = max(bisect_left(hits, (block.position(),)), bisect_left(hits, (left,)) - 1)
+            yield from range(lo, bisect_left(hits, (right + 1,)))
+            block = block.next()
+
     def _show_find_highlights(self, *, force: bool = False) -> None:
         hits = self._find_ranges
         view = self._code_view
-        start, stop = 0, len(hits)
-        if stop > 128:
+        # 编辑后到防抖重算前，旧坐标可能已经在文档之外。
+        if self._find_timer.isActive() or (hits and hits[-1][1] >= view.document().characterCount()):
+            return
+        indices = range(len(hits))
+        if len(hits) > 128:
             lo, hi = self._find_visible_span()
-            if not force and self._find_window[0] <= lo and hi <= self._find_window[1]:
-                return
-            start, stop = max(0, lo - 8), min(stop, hi + 8)
-        self._find_window = (start, stop)
+            if not view.wrap_enabled() and hi - lo > 128:
+                self._find_window = (0, 0)
+                indices = self._visible_columns()
+            else:
+                if not force and self._find_window[0] <= lo and hi <= self._find_window[1]:
+                    return
+                self._find_window = max(0, lo - 8), min(len(hits), hi + 8)
+                indices = range(*self._find_window)
         current, normal = self._find_tint(True), self._find_tint(False)
         selections = []
-        for i in range(start, stop):
+        for i in indices:
             selection = QTextEdit.ExtraSelection()
             selection.cursor = self._find_cursor(i)
             selection.format.setBackground(current if i == self._find_index else normal)

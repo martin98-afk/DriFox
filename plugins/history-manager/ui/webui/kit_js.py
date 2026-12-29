@@ -346,16 +346,46 @@ kit.search = function (opts) {
         hint.hidden = !!input.value;
         clear.hidden = !input.value;
     };
-    input.addEventListener('input', () => { sync(); if (o.onInput) o.onInput(input.value); });
+    // 候选阶段只更新输入框。取消组字时保留搜索结果、键盘目标和正文请求。
+    let initial = null;
+    let justFinished = null;
+    const finish = () => {
+        initial = null;
+        justFinished = null;
+        node.classList.remove('composing');
+    };
+    input.addEventListener('compositionstart', () => {
+        initial = input.value;
+        node.classList.add('composing');
+    });
+    input.addEventListener('compositionend', () => {
+        if (initial === null) return;
+        const changed = initial !== input.value;
+        finish();
+        justFinished = input.value;
+        sync();
+        if (changed && o.onInput) o.onInput(input.value);
+    });
+    input.addEventListener('input', e => {
+        sync();
+        if (initial !== null || e.isComposing) return;
+        // 有些宿主会在取消组字后再发一次空 input，不能因此重置键盘位置。
+        const duplicate = justFinished === input.value;
+        justFinished = null;
+        if (!duplicate && o.onInput) o.onInput(input.value);
+    });
     input.addEventListener('keydown', (e) => {
+        if (initial !== null || e.isComposing || e.keyCode === 229) return;
         if (e.key === 'Escape' && input.value) {
             e.stopPropagation();
+            finish();
             input.value = '';
             sync();
             if (o.onInput) o.onInput('');
         }
     });
     clear.addEventListener('click', () => {
+        finish();
         input.value = '';
         sync();
         input.focus();
@@ -364,7 +394,7 @@ kit.search = function (opts) {
     if (o.value) { input.value = o.value; sync(); }
     node.focus = () => input.focus();
     node.input = input;
-    node.set = (value) => { input.value = value || ''; sync(); };
+    node.set = (value) => { finish(); input.value = value || ''; sync(); };
     return node;
 };
 

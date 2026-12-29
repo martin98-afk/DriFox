@@ -433,6 +433,33 @@ def _keep_token_rules(css: str, scope: str) -> list[str]:
     return keep
 
 
+def _readable_token_colors(css: str, style: str) -> str:
+    """只校正内置配色的低对比度前景。每种配色生成时处理一次，同色令牌共享结果。"""
+    from PyQt5.QtGui import QColor
+
+    from ..utils.design_tokens import _contrast_ratio
+
+    if style not in ("friendly", "dracula"):
+        return css
+    light = style == "friendly"
+    # 代码区会透出卡片底色。用稍深的浅底、稍亮的深底为常见主题留余量。
+    background = QColor("#eff1f5" if light else "#282a36")
+
+    @lru_cache(maxsize=64)
+    def readable(ink: str) -> str:
+        color = QColor(ink)
+        if _contrast_ratio(color, background) >= 4.5:
+            return ink
+        for _ in range(12):
+            color = color.darker(110) if light else color.lighter(110)
+            if _contrast_ratio(color, background) >= 4.5:
+                break
+        return color.name()
+
+    # 不改 background-color、边框或字体样式。
+    return re.sub(r"(?<=\scolor: )(#[0-9a-fA-F]{3,6})\b", lambda m: readable(m[1]), css)
+
+
 def get_pygments_css(style_name: str | None = None) -> str:
     """生成当前（或指定）Pygments 风格的 CSS 规则块
 
@@ -452,7 +479,7 @@ def get_pygments_css(style_name: str | None = None) -> str:
             formatter = HtmlFormatter(style=style)
             rules = _keep_token_rules(formatter.get_style_defs(_PYGMENTS_CSS_SCOPE), _PYGMENTS_CSS_SCOPE)
             rules += _keep_token_rules(formatter.get_style_defs(".line-code"), ".line-code")
-            css = "\n".join(rules)
+            css = _readable_token_colors("\n".join(rules), style)
         except Exception as e:  # 风格名拼错 → 降级为空块（代码块退化为无色，不崩）
             logger.warning(f"[pygments] 生成主题 CSS 失败 style={style}: {e}")
             css = ""

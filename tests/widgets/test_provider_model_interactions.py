@@ -233,7 +233,8 @@ def test_large_candidate_pages_filter_restore_and_refresh(model_list):
     assert js("filterChoices('MODEL-3999'); chips().length") == 1
     assert js("chips()[0].textContent") == "model-3999"
     assert js("buttons[0].disabled && buttons[1].disabled")
-    assert js("""(() => {
+    assert (
+        js("""(() => {
         const original = bridge;
         let action;
         try {
@@ -243,7 +244,9 @@ def test_large_candidate_pages_filter_restore_and_refresh(model_list):
             chips()[0].click();
         } finally { bridge = original; }
         return action;
-    })()""") == "pe:model:restore:model-3999"
+    })()""")
+        == "pe:model:restore:model-3999"
+    )
     assert js("__setModels([], choices.slice(0,-1)); chips().length") == 0
     assert js("pager.textContent.includes('未找到')")
     assert js("""

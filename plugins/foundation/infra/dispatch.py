@@ -131,6 +131,13 @@ class MainLoop:
     def alive(self, owner):
         return self._adapter is None or self._adapter.alive(owner)
 
+    def watch_destroyed(self, owner, callback):
+        bind = getattr(self._adapter, "watch_destroyed", None)
+        if bind is not None:
+            bind(owner, callback)
+        else:
+            owner.destroyed.connect(callback)
+
 
 main_loop = MainLoop()
 post = main_loop.post
@@ -138,6 +145,7 @@ call_later = main_loop.later
 wait_for = main_loop.wait
 attach = main_loop.attach
 alive = main_loop.alive
+watch_destroyed = main_loop.watch_destroyed
 
 
 class Event:

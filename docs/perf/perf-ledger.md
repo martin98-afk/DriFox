@@ -5339,3 +5339,56 @@ macOS arm64、Qt 离屏、本地 Servo。起始与集成副本在低负载时按
 首次载入长草稿仍需完整排版。文件候选往返 48 行含两次抓图，CPU 中位数 6.016 → 5.331 ms，墙钟中位数 6.085 → 6.849 ms。整窗六场景最后两轮，8 ms 定时器心跳 P95 落在 9.0–12.3 ms，滚动有一次 52.9 ms 间隔，同期 UI 线程 CPU 4.1 ms。系统负载波动明显，不能由此推出整窗提速或原生帧率。
 
 复测用例见 `tests/perf/test_picker_key_repeat.py`、`tests/perf/test_mention_navigation.py`、`tests/widgets/test_draft_prefix_restore.py`、`tests/widgets/test_workbench_tab_continuity.py`、`tests/widgets/test_chart_fence_scan_cost.py`、`tests/widgets/test_group_interrupt_motion.py`、`tests/plugins/test_history_content_completion.py` 和 `tests/ui/test_reading_growth_overlap.py`。
+
+### 2026-12-29 设置连续浏览、长草稿中段、模型目录与代码配色
+
+macOS arm64，Python 3.14，Qt offscreen 和本地 Servo。基线来自开始时冻结的工作区。设置按新、旧、旧、新运行，其余表中操作按旧、新、新、旧运行。集成版本含同期 UI 改动。每格为两轮数据，单位 ms。草稿测按键至抓到文末画面的墙钟时间，其余各项为主线程 CPU 时间。
+
+| 操作 | 起始副本 | 集成副本 |
+| --- | ---: | ---: |
+| 5000 行约 44.5 万字符，首次按 ↑ 加载 | 234.54 / 211.16 | 36.02 / 34.07 |
+| 第 1751 行改写 1–3 行后按 ↑，9 次中位数 | 148.24 / 137.06 | 8.05 / 8.07 |
+| 设置 6000 条，向下 2400 次，最后 400 步合计 | 465.49 / 437.42 | 215.24 / 225.67 |
+| 同一段最慢单步，含事件处理 | 30.25 / 29.35 | 2.64 / 2.52 |
+| 已加载服务商，6000 项模型目录刷新，16 次中位数 | 31.60 / 28.68 | 16.74 / 16.19 |
+| 80 个代码块交替深浅主题重复渲染，8 次中位数 | 45.38 / 40.21 | 3.23 / 3.31 |
+
+- 长文中段改写保留两端完整段落，按 Qt 块号处理多字节字符和 emoji。首帧受同期分批排版改动影响，早一组集成测量中首次抓图后约 266 / 315 ms 才补齐上方段落，下一次翻页前先等待补排完成。
+- 设置检索按可见行翻页，位置数字立即变化，细线跟随相邻移动，减少动效时直接到位。维持首个可见像素和回车目标，最后挂载行数从 2448 降至 48。换词、离页或关闭后移除本次定位提示，保留无关通知。
+- 同一轮同步构建模型目录时复用服务商、配置与动态模型目录。下一轮重新读取。计时不含网络、页面加载和首绘。
+- 流式及历史消息使用同一份高亮样式表，主题切换保留代码节点。另在整窗里把同一条回复切换为深、浅、深，代码高度始终为 113 px。内置配色在参考底色 #eff1f5 和 #282a36 上校正低对比度前景。耗时表测重复构建代码 HTML，与点击主题按钮到屏幕显示的时间分开。
+- Qt 整窗 8 ms 心跳回放覆盖启动输入、首绘、会话切换、滚动、流式、历史、布局和导航。起始 P95 为 9.0–13.0 ms，后两次为 9.0–11.8 和 9.0–9.1 ms。三次均未记录 50 ms 以上间隔。该数据无法推断原生合成帧率。
+- 4.8 万字混合回复在浅色 / 深色下原有 2632 / 4136 个 span。初次改用 CSS 后增加至 5076 个。普通标识符、空白和标点继承正文色后均为 2444 个，HTML 从 319411 / 379195 字节降到 273915 字节，代码工具栏复制和保存的内容保持一致。
+- 4 个 600 轮会话、180 次滚轮、240 次输入、4.8 万字流式回复与连续缩放。按操作至处理完当轮事件的墙钟耗时统计，基线两轮滚轮 P95 为 2.37 / 2.75 ms，最后两轮为 2.33 / 2.57 ms，均回到底部，误差为 0 px。宽高同时缩放 P95 从 3.42 / 3.43 ms 变为 6.23 / 3.39 ms，有一轮变慢，未证实缩放提速。整窗回放在最后一次精简代码节点前完成，精简后另跑了上述混合负载与主题截图。
+
+复测用例使用 QT_QPA_PLATFORM=offscreen。合成数据与本地回复覆盖交互，未使用线上模型响应测速。
+
+```bash
+.venv/bin/python -m pytest -q -s tests/perf/test_ui_revisit.py tests/perf/test_project_settings_interactions.py tests/perf/test_code_reply_cost.py
+.venv/bin/python -m pytest -q tests/ui/test_settings_search_keyboard.py tests/ui/test_settings_search_reveal.py tests/ui/test_theme_mode_switch.py
+DRIFOX_INTERACTION_LOAD=1 .venv/bin/python -m pytest -q -s tests/ui/test_interaction_load.py
+.venv/bin/python benchmarks/bench_scene_fluency.py --scenes startup_input,first_paint,switch,scroll,stream,history,layout,navigation --session-rounds 60 --stream-chars 96000 --rounds 3
+```
+
+## 2026-12-29 文件查找、候选模型与标签页销毁
+
+macOS arm64、PyQt5 offscreen、本地 Servo。以改动前保存的相关模块和相同测试脚本分进程采样，下表为操作中位数（ms）。
+
+| 负载与操作 | 改动前 | 改动后 |
+| --- | ---: | ---: |
+| 12,000 个平铺文件连续筛选两次，含绘制 | 25.775 | 18.036 |
+| 4,800 行日志连续两次查找 / 下一项 | 4.842 / 0.291 | 3.158 / 0.485 |
+| 62,400 字符单行日志连续两次查找 / 下一项，默认显示 | 637.201 / 301.642 | 9.961 / 0.863 |
+| 同一日志，固定不换行 | 636.231 / 312.013 | 53.272 / 48.729 |
+| 展开 4,000 个候选模型，含布局 | 27.53 | 0.73 |
+
+- 单行达到 16,384 个字符时默认软换行，手动切换优先。按 UTF-16 坐标记录命中并裁剪屏外高亮。手动关闭换行后，极长单行的 Qt 绘制仍有明显耗时。文件树与文件预览复用消息查找的进度线，支持中途改向和关闭动效。
+- 候选模型超过 48 项时分页，筛选仍覆盖全部候选。设置页每个视图只用一个销毁槽撤销设置订阅。
+- 终端测试之后打开设置并切换主题，曾在延迟删除上一项测试的聊天页时原生崩溃。插件窗口登记现在通过调度服务使用 Qt 子对象槽，在旧页销毁时保留新页的绑定。修复后原组合连续 5 轮通过，每轮 24 项通过，3 项因平台跳过。
+- 本轮分组和补跑按 113 个 UI 文件的收集清单去重，440 项通过、12 项平台或离屏限制跳过。首绘、切页、导航、滚动、流式、历史、布局的主线程心跳间隔 P95 为 9.0–9.7 ms，前后均未采到 50 ms 以上的间隔。该数据无法衡量原生桌面合成。
+
+```bash
+export QT_QPA_PLATFORM=offscreen DRIFOX_UI_VISIBLE=0 DRIFOX_DATA_DIR="$(mktemp -d)"
+.venv/bin/python -m pytest -q -s tests/perf/test_dense_file_navigation.py tests/perf/test_candidate_navigation.py
+.venv/bin/python -m pytest -q tests/ui/test_{team_member_tray,team_session_flow,terminal_workbench,theme_mode_switch,theme_preview_load,title_bar_control_alignment}.py
+```

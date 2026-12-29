@@ -92,8 +92,10 @@ def test_setting_results_long_navigation(qtbot, qapp):
         qapp.processEvents()
         samples.append((thread_time_ns() - start) / 1e6)
         assert item == items[row] and view.currentIndex().data() == " › ".join(item.path)
+    model = view.model()
+    assert model is not None
     print(
         f"设置连续浏览 2400 项，最后 400 步 CPU 合计 {sum(samples[-400:]):.2f} ms，"
-        f"最大 {max(samples[-400:]):.2f} ms，挂载 {view.model().rowCount()} 行"
+        f"最大 {max(samples[-400:]):.2f} ms，挂载 {model.rowCount()} 行"
     )
-    assert view.model().rowCount() <= 192
+    assert model.rowCount() <= 192

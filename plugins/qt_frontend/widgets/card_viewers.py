@@ -11718,19 +11718,12 @@ class CodeWebViewer(ServoView):
             return True
 
         ctx = self._v2_render_ctx()
-        # 不在 block key 里的 ctx 维度（lazy_body / heavy_caps / 主题 / 字体）变化时：
-        # 已落地 DOM 是旧 ctx 产物，必须清缓存 + 全量重落地。
+        # 只在影响块 HTML 的上下文变化时清缓存并重建。主题色和图标由页面 CSS
+        # 统一切换，保留原节点、横向滚动位置和用户展开的工具。
         # ⚠️ tool_fingerprints 刻意**不在**此列：它只影响含 <tool> 的 text 块，
         # 已折进该块 key（block_render.block_key），由 diff 定点替换。放这里会让
         # 流式中每完成一个工具就整页重建 → 用户展开的折叠框被销毁重来。
-        sig = (
-            ctx.compact,
-            ctx.lazy_body,
-            ctx.heavy_caps,
-            ctx.pygments_style,
-            ctx.icon_prefix,
-            ctx.code_font_size,
-        )
+        sig = (ctx.compact, ctx.lazy_body, ctx.heavy_caps, ctx.code_font_size)
         first_render = self._v2_last is None and self._v2_ctx_sig is None
         if sig != self._v2_ctx_sig:
             self._v2_ctx_sig = sig

@@ -104,6 +104,7 @@ def test_draft_restore_first_unrelated_and_changed_question(qtbot, qapp):
 def test_middle_change_keeps_both_sides_and_caret(qtbot, qapp, undo):
     edit = _editor(qtbot, qapp)
     doc = edit.document()
+    assert doc is not None
     doc.setUndoRedoEnabled(undo)
     first = _LOG + "旧问题\n" + _LOG + "尾"
     second = _LOG + "改成 🦊\n再加一行\n" + _LOG + "尾"

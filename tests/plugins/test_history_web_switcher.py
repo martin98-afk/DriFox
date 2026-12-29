@@ -67,6 +67,21 @@ def test_history_switcher(qtbot, monkeypatch):
         press('PageUp');
         return activePosition === before && document.activeElement === search.input;
     })()""")
+    # 部分宿主只派发组字起止事件，方向键和 Esc 不一定带 isComposing。
+    assert js("""(() => {
+        const field = search.input, seq = contentSearchSeq, key = activeKey;
+        field.dispatchEvent(new Event('compositionstart'));
+        field.value = 'hui';
+        field.dispatchEvent(new Event('input'));
+        for (const k of ['ArrowDown', 'Enter', 'Escape'])
+            field.dispatchEvent(new KeyboardEvent('keydown', {key:k, bubbles:true}));
+        if (field.value !== 'hui' || !search.classList.contains('composing')) return false;
+        field.value = '';
+        field.dispatchEvent(new Event('compositionend'));
+        field.dispatchEvent(new Event('input'));
+        return query === '' && key === activeKey && contentSearchSeq === seq
+            && !search.classList.contains('composing') && document.activeElement === field;
+    })()""")
     from PyQt5.QtCore import Qt
 
     # 从 Qt 键盘入口穿过 Servo 宿主，不只验证 JS 分发的合成事件。
@@ -393,6 +408,37 @@ def test_search_refreshes_text_and_patches_offscreen_rows(qtbot, monkeypatch):
     page.emit("state", {"rows": {"s159": "question"}})
     qtbot.waitUntil(lambda: js("list.items[158].state === 'question'"))
     assert js("host.querySelector('.key-active')._item.id") == "s1"
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
+def test_search_composition_keeps_results_until_commit(qtbot, monkeypatch):
+    from PyQt5.QtGui import QInputMethodEvent
+    from PyQt5.QtWidgets import QApplication
+
+    web = import_module("plugins.history-manager.ui.history_web_page")
+    records = [{"session_id": f"s{i}", "title": title} for i, title in enumerate(("周报", "文档", "周末安排"))]
+    monkeypatch.setattr(web, "_api", {"session.history": {"list": lambda *args: records}}.get)
+    monkeypatch.setattr(web.HistoryPage, "_snapshot", staticmethod(dict))
+    monkeypatch.setattr(web.HistoryPage, "_load_preferences", staticmethod(lambda: {"layout": "merged"}))
+    page = web.HistoryPage(context={"embedded": True})
+    qtbot.addWidget(page)
+    page.resize(300, 440)
+    page.show()
+    js = _reader(page, qtbot)
+    qtbot.waitUntil(lambda: page._ready and js("!!host.querySelector('.history')"), timeout=10000)
+    page.open_search()
+    qtbot.waitUntil(lambda: js("document.activeElement === search.input && list.items.length === 3"))
+    js("window.current = host.querySelector('.key-active'); window.seq = contentSearchSeq")
+    target = page.view.focusProxy() or page.view
+    for term in ("zh", "zhou"):
+        QApplication.sendEvent(target, QInputMethodEvent(term, []))
+        qtbot.waitUntil(lambda: js(f"search.input.value === '{term}'"))
+        assert js("query === '' && current.isConnected && seq === contentSearchSeq && list.items.length === 3")
+    event = QInputMethodEvent()
+    event.setCommitString("周")
+    QApplication.sendEvent(target, event)
+    qtbot.waitUntil(lambda: js("query === '周' && list.items.length === 2"))
+    assert js("!search.classList.contains('composing') && contentSearchSeq === seq + 1")
 
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")

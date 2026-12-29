@@ -17,7 +17,7 @@ def test_locate_from_empty_results_and_collapsed_group(page, qtbot):  # noqa: F8
         const r = byId('locate').getBoundingClientRect();
         return [r.left + r.width / 2, r.top + r.height / 2];
     })()""")
-    qtbot.mouseClick(card._view, Qt.LeftButton, pos=QPoint(round(x), round(y)))
+    qtbot.mouseClick(card._view, Qt.MouseButton.LeftButton, pos=QPoint(round(x), round(y)))
     qtbot.waitUntil(lambda: js("active === selected && selected.node?.isConnected && input.value === ''") is True)
     assert js("""(() => {
         const r = selected.node.getBoundingClientRect(), box = list.getBoundingClientRect();

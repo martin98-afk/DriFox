@@ -29,7 +29,7 @@ def test_history_tail_edit_and_reading_position(editor, qtbot):
     drafts = []
     edit.draftTextChanged.connect(drafts.append)
     edit.load_history([text])
-    qtbot.keyClick(edit, Qt.Key_Up)
+    qtbot.keyClick(edit, Qt.Key.Key_Up)
     assert edit.textCursor().atEnd() and edit.cursorRect().intersects(edit.viewport().rect())
     assert doc.toPlainText() == text and not doc.isModified() and not doc.isUndoAvailable()
     assert not doc.begin().isVisible() and doc.lastBlock().isVisible()
@@ -60,9 +60,9 @@ def test_session_and_history_replacement_while_busy(editor, qtbot):
     edit.clear()
     edit.load_history([a, a + "修改", b])
     for text in (a, a + "修改", b):
-        qtbot.keyClick(edit, Qt.Key_Up)
+        qtbot.keyClick(edit, Qt.Key.Key_Up)
         assert edit.toPlainText() == text and edit.textCursor().atEnd()
-    qtbot.keyClick(edit, Qt.Key_Escape)
+    qtbot.keyClick(edit, Qt.Key.Key_Escape)
     edit.insertPlainText("新消息")
     qtbot.wait(50)
     assert edit.document().begin().isVisible() and edit.toPlainText() == "新消息"
@@ -73,7 +73,7 @@ def test_history_jump_select_all_and_undo(editor, qtbot):
     edit = editor.input_area
     text = _log("甲")
     edit.load_history([text])
-    qtbot.keyClick(edit, Qt.Key_Up)
+    qtbot.keyClick(edit, Qt.Key.Key_Up)
     doc = edit.document()
     assert not doc.begin().isVisible()
     edit.moveCursor(QTextCursor.Start)
@@ -86,10 +86,48 @@ def test_history_jump_select_all_and_undo(editor, qtbot):
     qtbot.waitUntil(lambda: doc.findBlockByNumber(1200).isVisible(), timeout=5000)
     assert edit.verticalScrollBar().value() == 0
     edit.clear()
-    qtbot.keyClick(edit, Qt.Key_Up)
+    qtbot.keyClick(edit, Qt.Key.Key_Up)
     edit.selectAll()
     assert edit.textCursor().selectionStart() == 0
     edit.insertPlainText("替换")
     assert edit.toPlainText() == "替换" and doc.begin().isVisible()
     edit.undo()
     assert doc.toPlainText() == text and doc.begin().isVisible() and doc.lastBlock().isVisible()
+
+
+def test_immediate_scrollbar_jump_to_top_keeps_caret(editor, qtbot):
+    edit = editor.input_area
+    edit.load_history([_log("甲") + "尾行"])
+    qtbot.keyClick(edit, Qt.Key.Key_Up)
+    doc = edit.document()
+    bar = edit.verticalScrollBar()
+    assert not doc.begin().isVisible() and bar.value() > 0
+    bar.setSliderDown(True)
+    bar.setSliderPosition(0)
+    bar.setSliderDown(False)
+    assert doc.begin().isVisible() and not doc.findBlockByNumber(1200).isVisible()
+    qtbot.waitUntil(lambda: doc.findBlockByNumber(1200).isVisible(), timeout=5000)
+    assert bar.value() == 0 and edit.textCursor().atEnd()
+
+
+def test_hidden_draft_resumes_without_moving_first_frame(editor, qtbot):
+    edit = editor.input_area
+    edit.hide()
+    text = _log("甲") + "可以直接继续编辑"
+    edit.load_history([text])
+    qtbot.keyClick(edit, Qt.Key.Key_Up)
+    doc = edit.document()
+    qtbot.wait(30)
+    assert not doc.begin().isVisible()
+    edit.show()
+    edit.clearFocus()
+
+    def frame():
+        view = edit.viewport()
+        # 只比较文字区域，排除滚动条的滑块与闪烁光标。
+        return view.grab(view.rect().adjusted(0, 0, -20, 0)).toImage()
+
+    before = frame()
+    assert not before.isNull() and edit.textCursor().atEnd()
+    qtbot.waitUntil(lambda: doc.begin().isVisible(), timeout=5000)
+    assert frame() == before and doc.toPlainText() == text

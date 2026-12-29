@@ -4,7 +4,7 @@ from statistics import median
 from time import perf_counter_ns, thread_time_ns
 
 import pytest
-from PyQt5.QtCore import QCoreApplication, QEvent, Qt
+from PyQt5.QtCore import QCoreApplication, QEvent, QEventLoop, Qt, QTimer
 from PyQt5.QtGui import QTextCursor
 from PyQt5.QtTest import QTest
 
@@ -215,3 +215,41 @@ def test_history_draft_restore_phases(qapp, qtbot):
         assert edit.textCursor().atEnd() and edit.cursorRect().intersects(edit.viewport().rect())
         assert not edit.document().isModified() and not edit.document().isUndoAvailable()
         print(f"5000 行 ↑ 恢复 {label}，主线程 CPU {cpu / 1e6:.2f} ms，耗时 {wall / 1e6:.2f} ms", flush=True)
+
+
+def test_history_draft_layout_completion(qapp, qtbot):
+    """单独等待排版收尾，同时记录首帧和事件循环响应间隔，避免只统计按键返回时间。"""
+    edit = SendableTextEdit()
+    qtbot.addWidget(edit)
+    edit.resize(640, 50)
+    edit.show()
+    qapp.processEvents()
+    text = ("中文日志🥕 0123456789 abcdefghijklmnopqrstuvwxyz" * 2 + "\n") * 5000 + "分析"
+    edit.load_history([text])
+    doc = edit.document()
+    loop = QEventLoop()
+    pulse = QTimer()
+    pulse.setTimerType(Qt.TimerType.PreciseTimer)
+    ticks = []
+
+    def sample():
+        ticks.append(perf_counter_ns())
+        if doc.begin().isVisible() or ticks[-1] - ticks[0] > 5_000_000_000:
+            loop.quit()
+
+    pulse.timeout.connect(sample)
+    start = perf_counter_ns()
+    QTest.keyClick(edit, Qt.Key_Up)
+    assert not edit.viewport().grab().isNull()
+    ticks.append(perf_counter_ns())
+    if not doc.begin().isVisible():
+        pulse.start(1)
+        loop.exec_()
+        pulse.stop()
+    assert doc.begin().isVisible() and doc.toPlainText() == text
+    assert edit.textCursor().atEnd() and edit.cursorRect().intersects(edit.viewport().rect())
+    longest = max((b - a for a, b in zip(ticks, ticks[1:])), default=0)
+    print(
+        f"5000 行 ↑ 首帧 {(ticks[0] - start) / 1e6:.2f} ms，"
+        f"排版完成 {(ticks[-1] - start) / 1e6:.2f} ms，首帧后最大采样间隔 {longest / 1e6:.2f} ms"
+    )

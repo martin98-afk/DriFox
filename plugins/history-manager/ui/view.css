@@ -153,6 +153,8 @@ html, body { overflow: hidden; }
 #root .tree-head .search { flex: 1; min-width: 0; margin: 0; }
 #root .tree-head .search input { height: 28px; padding-block: 2px; border-radius: 7px; }
 #root .search .clear { height: 20px; padding: 0; }
+#root .tree-head .search.motion > svg { transition: stroke var(--dur-hover) var(--ease-hover); }
+#root .tree-head .search.composing > svg { stroke: var(--accent); }
 /* 滚动条贴面板右缘（10px）：内容留 12px（间隙 2px）让位；淡色滑块、无轨道背景 */
 .tree-body {
     min-height: 0;

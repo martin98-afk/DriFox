@@ -25,6 +25,8 @@ import time
 from typing import Any, Dict, List, Sequence
 
 from markdown.treeprocessors import Treeprocessor
+from pygments.formatters import HtmlFormatter
+from pygments.token import Name, Punctuation, Text, Whitespace
 
 from ..card_markdown import new_card_markdown
 from ..card_render_core import (
@@ -221,24 +223,20 @@ def _thread_markdown():
     return md
 
 
-def _thread_formatter(style: str, font_size: int):
-    """线程局部 Pygments formatter（style / 字号变化时重建）。"""
-    key = (style, font_size)
-    if getattr(_tls, "fmt_key", None) != key:
-        from pygments.formatters import HtmlFormatter
+class _BlockFormatter(HtmlFormatter):
+    """普通标识符、标点与空白继承正文色，减少长回复重排时需要遍历的节点。"""
 
-        pre_color = "#D4D4D4" if style == "dracula" else "#1a1a1a"
-        _tls.fmt = HtmlFormatter(
-            style=style,
-            linenos=False,
-            noclasses=True,
-            cssclass="code-block",
-            prestyles=(
-                "margin:0; padding:0; background:transparent; "
-                f"font-family: Consolas, monospace; font-size:{font_size}px; color:{pre_color};"
-            ),
-        )
-        _tls.fmt_key = key
+    def format_unencoded(self, tokensource, outfile):
+        # 仅匹配基础类型，保留 Name.Function、Name.Class 等带专门颜色的子类型。
+        plain = (Name, Punctuation, Whitespace)
+        tokens = ((Text if kind in plain else kind, value) for kind, value in tokensource)
+        super().format_unencoded(tokens, outfile)
+
+
+def _thread_formatter():
+    """令牌只输出类名，字号和深浅配色由代码容器与页面的 #hl-css 控制。"""
+    if not hasattr(_tls, "fmt"):
+        _tls.fmt = _BlockFormatter(noclasses=False)
     return _tls.fmt
 
 
@@ -280,7 +278,7 @@ def _convert(md_text: str, ctx: RenderCtx) -> str:
         html,
         icon_prefix=ctx.icon_prefix or None,
         font_size=ctx.code_font_size,
-        formatter=_thread_formatter(ctx.pygments_style, ctx.code_font_size),
+        formatter=_thread_formatter(),
     )
     return number_ordered_lists(_resolve_image_src(html))
 

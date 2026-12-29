@@ -33,6 +33,31 @@ def test_history_search_input(qtbot, monkeypatch):
     qtbot.waitUntil(lambda: page._ready and js("!!host.querySelector('.history')"), timeout=10000)
     page.open_search()
     qtbot.waitUntil(lambda: js("!!host.querySelector('.key-active')"))
+    # 在已有搜索结果中组字，候选阶段不能清空列表或启动正文请求。
+    samples = []
+    for _ in range(9):
+        elapsed, changes, submitted, size = js("""(() => {
+            const field = search.input;
+            const update = text => {
+                field.value = text;
+                field.dispatchEvent(new Event('input'));
+            };
+            update('99');
+            const before = contentSearchSeq, start = performance.now();
+            field.dispatchEvent(new Event('compositionstart'));
+            for (const value of ['h', 'hu', 'hui', 'huih', 'huihu', 'huihua']) update(value);
+            const changes = contentSearchSeq - before;
+            field.value = '会话';
+            field.dispatchEvent(new Event('compositionend'));
+            update('会话');
+            fitAll(host);
+            void host.scrollHeight;
+            return [performance.now() - start, changes, contentSearchSeq - before, list.items.length];
+        })()""")
+        samples.append(elapsed)
+    print(f"5000 行，拼音六次预编辑再上屏，中位 {median(samples):.2f} ms，预编辑刷新 {changes} 次，合计 {submitted} 次")
+    assert (changes, submitted, size) == (0, 1, 5000)
+
     for term, count in (("会话", 5000), ("en", 5000), ("99", 95), ("", 5000)):
         samples = []
         for _ in range(9):

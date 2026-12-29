@@ -11,7 +11,7 @@ import sys
 from functools import lru_cache
 from typing import Optional
 
-from PyQt5.QtCore import QEasingCurve, QPropertyAnimation, QSize, pyqtSlot
+from PyQt5.QtCore import QEasingCurve, QEvent, QPropertyAnimation, QSize, pyqtSlot
 from PyQt5.QtGui import QColor
 
 
@@ -1437,13 +1437,29 @@ def get_unified_scrollbar_style(width: int = 6) -> str:
 
 
 
+def _entry_fits(widget) -> bool:
+    # Qt 为整个控件生成透明位图，即便聊天视口中只露出一小段。单张 RGBA 图最多 16 MiB。
+    return widget.width() * widget.height() * widget.devicePixelRatioF() ** 2 <= 4 * 1024 * 1024
+
+
 class _EntryFade(QPropertyAnimation):
     """让 Qt 管理完成回调的生命周期，避免闭包跨卡片回收持有 widget。"""
+
+    def eventFilter(self, widget, event) -> bool:
+        # 新回复先按占位高度入场，Servo 可能在淡入中途才上报几万像素的实际高度。
+        if event.type() == QEvent.Type.Resize and not _entry_fits(widget):
+            self.stop()
+            self.drop_effect()
+        return False
 
     @pyqtSlot()
     def drop_effect(self) -> None:
         widget = self.parent()
-        if widget is None or getattr(widget, "_fade_anim", None) is not self:
+        if widget is None:
+            return
+        widget.removeEventFilter(self)
+        if getattr(widget, "_fade_anim", None) is not self:
+            self.deleteLater()
             return
         # 动画结束立即摘除 effect：带 effect 的 widget 走 Qt 离屏合成路径，
         # macOS 上后台标签页期间积累的绘制欠账在重新可见时不被补画
@@ -1459,8 +1475,8 @@ class _EntryFade(QPropertyAnimation):
 
 def fade_in_widget(widget, duration: int = Animations.NORMAL_MS):
     """为 widget 添加淡入动画（透明度 0→1），简洁克制"""
-    if not Animations.motion_enabled():
-        return  # reduced-motion：跳过淡入（控件默认 opacity 即 1）
+    if not Animations.motion_enabled() or not _entry_fits(widget):
+        return
     from PyQt5.QtWidgets import QGraphicsOpacityEffect
 
     effect = QGraphicsOpacityEffect(widget)
@@ -1473,6 +1489,9 @@ def fade_in_widget(widget, duration: int = Animations.NORMAL_MS):
 
     widget._fade_effect = effect
     widget._fade_anim = anim
+    widget.installEventFilter(anim)
+    # 插件中途替换效果会停止动画，此时 Qt 不再派发 finished，随原效果一起撤销尺寸监听。
+    effect.destroyed.connect(anim.deleteLater)
     anim.finished.connect(anim.drop_effect)
     anim.start()
 

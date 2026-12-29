@@ -182,10 +182,10 @@ def test_window_shift_keeps_partial_top_row_and_keyboard_choice(results, qapp):
     point = QPoint(8, 0)
     bar.setValue(view.visualRect(model.index(163, 0)).top() + 13)
     first = view.indexAt(point)
-    assert first.data(Qt.UserRole) == items[163] and view.visualRect(first).top() == -13
+    assert first.data(Qt.ItemDataRole.UserRole) == items[163] and view.visualRect(first).top() == -13
     qapp.processEvents()
     assert model.rowCount() < 100
-    assert view.indexAt(point).data(Qt.UserRole) == items[163]
+    assert view.indexAt(point).data(Qt.ItemDataRole.UserRole) == items[163]
     assert view.visualRect(view.indexAt(point)).top() == -13
     assert view.current_item() == items[0]
     view.move_result(1)

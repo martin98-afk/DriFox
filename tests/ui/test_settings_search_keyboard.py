@@ -63,11 +63,14 @@ def test_setting_page_keys_and_expired_notices(ui_app, qtbot, ui_capture):
     search.setText("模型")
     qtbot.waitUntil(lambda: card._search_results is not None and card._search_results.isVisible())
     view = card._search_results
+    assert view is not None
+    viewport = view.viewport()
+    assert viewport is not None
     original = card._current_tab
-    qtbot.keyClick(search, Qt.Key_PageDown)
+    qtbot.keyClick(search, Qt.Key.Key_PageDown)
     assert view.currentIndex().row() > 1 and card._current_tab == original
-    assert view.viewport().rect().contains(view.visualRect(view.currentIndex()))
-    qtbot.keyClick(search, Qt.Key_PageUp)
+    assert viewport.rect().contains(view.visualRect(view.currentIndex()))
+    qtbot.keyClick(search, Qt.Key.Key_PageUp)
     assert view.currentIndex().row() == 0
     unrelated = InfoBar.info("正在同步", "测试", parent=card, duration=-1)
     card._unavailable_setting(view.current_item())
@@ -75,6 +78,6 @@ def test_setting_page_keys_and_expired_notices(ui_app, qtbot, ui_capture):
     assert notice.isVisible()
     search.setText("外观")
     assert sip.isdeleted(notice) or not notice.isVisible()
-    qtbot.keyClick(search, Qt.Key_Return)
+    qtbot.keyClick(search, Qt.Key.Key_Return)
     assert card._current_tab == "appearance" and unrelated.isVisible()
     unrelated.close()

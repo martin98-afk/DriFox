@@ -323,8 +323,22 @@ def _veh_minidump():
 def _dispatch():
     from ..infra import dispatch
 
-    return exports(dispatch, "Event", "Timer", "Worker", "TaskPool", "tasks", "post", "wait_for", "call_later",
-                   "is_owner_thread", "attach", "alive", "frontend_attached")
+    return exports(
+        dispatch,
+        "Event",
+        "Timer",
+        "Worker",
+        "TaskPool",
+        "tasks",
+        "post",
+        "wait_for",
+        "call_later",
+        "is_owner_thread",
+        "attach",
+        "alive",
+        "watch_destroyed",
+        "frontend_attached",
+    )
 
 
 def _config_items():

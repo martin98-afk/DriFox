@@ -75,3 +75,21 @@ def test_provider_def_and_override_reads_expire_after_display(monkeypatch):
     assert calls == ["网关", "本地"] * 2 and config.reads == 2
     config.overrides = {}
     assert caps.resolve_capabilities_for_model("demo", "网关")["context_limit"] == 4096
+
+
+def test_catalog_is_consistent_across_partition_and_fallback(monkeypatch):
+    calls = []
+
+    def read_catalog():
+        calls.append(1)
+        n = len(calls)
+        return models_dev_sync.DynamicModelsResult({}, {"flat": {"price": n}}, {"demo": {"local": {"price": n * 2}}})
+
+    monkeypatch.setattr(models_dev_sync, "get_dynamic_models", read_catalog)
+    monkeypatch.setattr(caps, "_get_models_dev_map", lambda: {"展示供应商": "demo"})
+    for version in (1, 2):
+        with caps.model_display_batch():
+            assert caps._lower_chain_caps("local", "展示供应商")["price"] == version * 2
+            assert caps._lower_chain_caps("flat", "展示供应商")["price"] == version
+        assert len(calls) == version
+    assert caps._get_dynamic_model_capabilities("flat") == {"price": 3}

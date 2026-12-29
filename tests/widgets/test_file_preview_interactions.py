@@ -156,8 +156,9 @@ def test_dense_line_tracks_visible_text_and_wraps_around(page, qtbot, tmp_path, 
     assert view.textCursor() in [s.cursor for s in view.extraSelections()]
     scroll = view.verticalScrollBar() if wrap else view.horizontalScrollBar()
     scroll.setValue(scroll.maximum() // 3)
-    qtbot.waitUntil(lambda: any(view.viewport().rect().intersects(view.cursorRect(s.cursor))
-                               for s in view.extraSelections()))
+    qtbot.waitUntil(
+        lambda: any(view.viewport().rect().intersects(view.cursorRect(s.cursor)) for s in view.extraSelections())
+    )
     assert len(view.extraSelections()) < 128
     qtbot.keyClick(edit, Qt.Key_Down)
     assert page._find_index == 0 and view.textCursor().selectionStart() == 3
@@ -228,3 +229,47 @@ def test_find_position_retargets_and_respects_reduced_motion(page, tmp_path, qtb
     edit.setText("one")
     page.close_find()
     assert not edit._slide.state()
+
+
+def test_multi_line_unwrapped_search_skips_offscreen_columns(page, tmp_path, qtbot):
+    path = tmp_path / "long.log"
+    path.write_bytes((b"record " * 300 + b"\n") * 6)
+    assert page.load(str(path))
+    view = page._code_view
+    view.set_wrap(False)
+    page.open_find()
+    page._find_bar._edit.setText("record")
+    assert len(view.extraSelections()) < 128
+
+    def first_rows_highlighted():
+        rect = view.viewport().rect()
+        visible = {s.cursor.blockNumber() for s in view.extraSelections() if rect.intersects(view.cursorRect(s.cursor))}
+        return {0, 1, 2}.issubset(visible)
+
+    for fraction in (0.25, 0.75, 0):
+        scroll = view.horizontalScrollBar()
+        scroll.setValue(int(scroll.maximum() * fraction))
+        qtbot.waitUntil(first_rows_highlighted)
+        assert len(view.extraSelections()) < 128
+
+
+def test_replacing_content_then_changing_theme_uses_new_offsets(page, tmp_path, monkeypatch):
+    path = tmp_path / "edit.txt"
+    path.write_bytes(b"abc\n" * 1500)
+    assert page.load(str(path)) and page._enter_edit()
+    page.open_find()
+    page._find_bar._edit.setText("abc")
+    view = page._code_view
+    original = page._find_cursor
+
+    def checked_cursor(index):
+        assert page._find_ranges[index][1] < view.document().characterCount()
+        return original(index)
+
+    monkeypatch.setattr(page, "_find_cursor", checked_cursor)
+    view.selectAll()
+    view.insertPlainText("🦊 abc")
+    page.set_colors({"accent": QColor("#d05030")})
+    page._step_find(1)
+    assert view.textCursor().selectionStart() == 3
+    assert len(view.extraSelections()) == 1

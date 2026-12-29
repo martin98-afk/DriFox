@@ -416,6 +416,13 @@ class _DisplayBatch:
         return base_configuration.Settings.llm_model_overrides.value or {}
 
     @cached_property
+    def catalog(self):
+        # 同一轮同步构建共用一份目录，避免每行分别为服务商分区和全局表获取锁。
+        from .models_dev_sync import get_dynamic_models
+
+        return get_dynamic_models()
+
+    @cached_property
     def provider_ids(self):
         return _get_models_dev_map()
 
@@ -443,12 +450,19 @@ def model_display_batch():
         _display_batch.reset(token)
 
 
+def _display_catalog():
+    batch = _display_batch.get()
+    if batch is not None:
+        return batch.catalog
+    from .models_dev_sync import get_dynamic_models
+
+    return get_dynamic_models()
+
+
 def _get_dynamic_model_capabilities(model_name: str) -> Optional[Dict[str, Any]]:
     """从 models.dev 动态缓存中查询模型能力，失败返回 None。"""
     try:
-        from .models_dev_sync import get_dynamic_models
-
-        dynamic = get_dynamic_models()
+        dynamic = _display_catalog()
         return dynamic.model_capabilities.get(model_name) or dynamic.model_capabilities.get(model_name.lower())
     except Exception:
         return None
@@ -472,9 +486,7 @@ def _get_partitioned_model_capabilities(model_name: str, provider: str) -> Optio
     （精确 → 小写，与扁平索引同款宽松度）。分区缺失（老缓存）或未命中 → None。
     """
     try:
-        from .models_dev_sync import get_dynamic_models
-
-        dynamic = get_dynamic_models()
+        dynamic = _display_catalog()
         partitioned = getattr(dynamic, "model_capabilities_partitioned", None) or {}
         if not partitioned:
             return None

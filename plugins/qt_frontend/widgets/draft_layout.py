@@ -1,108 +1,143 @@
 """长草稿先显示文末。全文始终保存在原 QTextDocument，随后分批排版上方段落。"""
 
-from PyQt5.QtCore import QPoint, QTimer, Qt
+from collections.abc import Callable
+from typing import cast
+
+from PyQt5.QtCore import QPoint, Qt, QTimer
+from PyQt5.QtWidgets import QTextEdit
+
+# 只在完整段落的边界分批。Qt 的字符位置使用 UTF-16 单位。
+_CHUNK = 10240
+_FIRST_ROWS = 64
 
 
 class DraftLayout(QTimer):
     """仅在恢复长草稿时创建。前缀排版不产生编辑、撤销或草稿保存事件。"""
 
-    def __init__(self, edit):
+    def __init__(self, edit: QTextEdit) -> None:
         super().__init__(edit)
-        self.setTimerType(Qt.PreciseTimer)
+        self.setTimerType(Qt.TimerType.PreciseTimer)
         self.setInterval(1)
         self.timeout.connect(self._step)
-        self.pending = 0
-        self._begin = self._position = 0
+        self.tail_row = 0
+        self._hidden_start = self._tail_start = 0
         self._loading = False
-        edit.document().contentsChange.connect(self._changed)
+        doc = edit.document()
+        assert doc is not None
+        doc.contentsChange.connect(self._changed)
         edit.cursorPositionChanged.connect(self._check_cursor)
+        bar = edit.verticalScrollBar()
+        assert bar is not None
+        bar.sliderMoved.connect(self._slider_moved)
 
-    def replace(self, insert, text):
+    @property
+    def _edit(self) -> QTextEdit:
+        return cast(QTextEdit, self.parent())
+
+    def replace(self, insert: Callable[[str], None], text: str) -> None:
         self.stop()
-        self._begin = self.pending = 0
+        self._hidden_start = self.tail_row = 0
         self._loading = True
         try:
             insert(text)
         finally:
             self._loading = False
-        if self.pending and self.parent().isVisible():
+        if self.tail_row and self._edit.isVisible():
             self.start()
 
-    def _changed(self, position, removed, added):
+    def _changed(self, position: int, removed: int, added: int) -> None:
         if self._loading and added:
-            # 在 Qt 的首次布局之前折起离屏段落。至少保留三屏，普通上滚无需等待。
-            doc = self.parent().document()
-            self.pending = max(0, doc.blockCount() - 64)
+            # 在 Qt 的首次布局之前折起离屏段落。首批同时限制段数和字符量。
+            doc = self._edit.document()
+            assert doc is not None
+            first = doc.findBlock(max(0, doc.characterCount() - _CHUNK))
+            self.tail_row = max(first.blockNumber(), doc.blockCount() - _FIRST_ROWS)
             block = doc.begin()
-            for _ in range(self.pending):
+            for _ in range(self.tail_row):
                 block.setVisible(False)
                 block = block.next()
-            self._position = block.position()
-        elif self.pending and position < self._position:
-            doc = self.parent().document()
-            if position + removed < self._begin:
+            self._tail_start = block.position()
+        elif self.tail_row and position < self._tail_start:
+            doc = self._edit.document()
+            assert doc is not None
+            if position + removed < self._hidden_start:
                 # 跳至开头后继续输入，两个边界按 Qt 的 UTF-16 长度一起移动。
-                self._begin += added - removed
-                self._position += added - removed
-                self.pending = doc.findBlock(self._position).blockNumber()
+                self._hidden_start += added - removed
+                self._tail_start += added - removed
+                self.tail_row = doc.findBlock(self._tail_start).blockNumber()
             else:
                 # 全选覆盖、清空或跨边界编辑后，旧块号已失效。
                 self.stop()
-                self.pending = 0
-                start = min(self._begin, position)
-                end = min(doc.characterCount(), self._position + added - removed)
+                self.tail_row = 0
+                start = min(self._hidden_start, position)
+                end = min(doc.characterCount(), self._tail_start + added - removed)
                 block = doc.findBlock(start)
                 while block.isValid() and block.position() < end:
                     block.setVisible(True)
                     block = block.next()
                 doc.markContentsDirty(start, max(0, end - start))
 
-    def _check_cursor(self):
-        if not self.pending or self._loading:
+    def _slider_moved(self, value: int) -> None:
+        # 用户主动拖到顶端时优先给出文首，不移动编辑光标。布局自身的范围变化不触发此信号。
+        if value == 0 and self.tail_row and not self._hidden_start and not self._loading:
+            self._reveal(0, forward=True)
+            bar = self._edit.verticalScrollBar()
+            assert bar is not None
+            bar.setValue(0)
+
+    def _check_cursor(self) -> None:
+        if not self.tail_row or self._loading:
             return
-        edit = self.parent()
+        edit = self._edit
         cursor = edit.textCursor()
-        if self._begin <= cursor.position() < self._position:
+        if self._hidden_start <= cursor.position() < self._tail_start:
             # Home 后先排前几屏，继续留出处理按键的时间。
             self._reveal(cursor.blockNumber(), forward=True)
             edit.ensureCursorVisible()
 
-    def _reveal(self, row, *, forward):
-        doc = self.parent().document()
+    def _reveal(self, row: int, *, forward: bool) -> None:
+        doc = self._edit.document()
+        assert doc is not None
         if forward:
-            start = self._begin
+            start = self._hidden_start
             block = doc.findBlock(start)
-            last = min(self.pending, row + 64)
-            end = self._begin = doc.findBlockByNumber(last).position()
+            limit = min(self._tail_start, doc.findBlockByNumber(row).position() + _CHUNK)
+            last = min(self.tail_row, row + _FIRST_ROWS, max(row + 1, doc.findBlock(limit).blockNumber()))
+            end = self._hidden_start = doc.findBlockByNumber(last).position()
         else:
             block = doc.findBlockByNumber(row)
-            end = self._position
-            start = self._position = block.position()
-            self.pending = row
-        if self._begin == self._position:
-            self.pending = 0
+            end = self._tail_start
+            start = self._tail_start = block.position()
+            self.tail_row = row
+        if self._hidden_start == self._tail_start:
+            self.tail_row = 0
             self.stop()
         while block.isValid() and block.position() < end:
             block.setVisible(True)
             block = block.next()
         doc.markContentsDirty(start, end - start)
 
-    def _step(self):
-        edit = self.parent()
-        if not self.pending or not edit.isVisible():
+    def _step(self) -> None:
+        edit = self._edit
+        if not self.tail_row or not edit.isVisible():
             self.stop()
             return
         doc = edit.document()
         bar = edit.verticalScrollBar()
-        gap = bar.maximum() - bar.value()
+        assert doc is not None and bar is not None
+        top = bar.value()
+        gap = bar.maximum() - top
         # 同时限制段数和字符量，避免日志里偶尔出现的长行拖慢一拍。
-        at_head = self._begin and (not bar.value() or edit.cursorForPosition(QPoint(4, 8)).position() < self._begin)
+        at_head = self._hidden_start and (
+            not top or edit.cursorForPosition(QPoint(4, 8)).position() < self._hidden_start
+        )
         if at_head:
-            self._reveal(doc.findBlock(self._begin).blockNumber(), forward=True)
+            self._reveal(doc.findBlock(self._hidden_start).blockNumber(), forward=True)
         else:
-            first = doc.findBlock(max(self._begin, self._position - 8192))
-            self._reveal(max(self.pending - 192, first.blockNumber()), forward=False)
-        doc.documentLayout().blockBoundingRect(doc.lastBlock())
-        if not at_head:
-            # 增量发生在阅读位置之前，保留用户最近一次手动滚动后的距离。
-            bar.setValue(bar.maximum() - gap)
+            first = doc.findBlock(max(self._hidden_start, self._tail_start - _CHUNK))
+            self._reveal(max(self.tail_row - 192, first.blockNumber()), forward=False)
+        layout = doc.documentLayout()
+        assert layout is not None
+        layout.blockBoundingRect(doc.lastBlock())
+        # 增量可能发生在当前视口的任一侧，保持用户最近一次手动滚动后的阅读位置。
+        bar.setValue(top if at_head else bar.maximum() - gap)

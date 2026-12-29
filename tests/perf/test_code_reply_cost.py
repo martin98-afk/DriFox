@@ -67,3 +67,34 @@ def test_code_toolbar_and_summary_refresh(qtbot, stream_card):  # noqa: F811
         root.textContent = '';
         return !read().solid && !root._dfxObserver;
     })()""")
+
+
+def test_code_theme_changes_in_place(qtbot, stream_card):  # noqa: F811
+    """切换高亮配色时复用当前节点并保留代码块的横向阅读位置。"""
+    from plugins.qt_frontend.widgets import card_render_core as core
+
+    card, js = stream_card
+    code = "def score(x):\n    return x + " + "1 + " * 80 + "1\n"
+    card.append_text("```python\n" + code + "```\n")
+    card.finish_streaming()
+    qtbot.waitUntil(lambda: js("!!document.querySelector('.dfx-code pre')"), timeout=10000)
+    qtbot.wait(300)
+    original_style = core._current_pygments_style
+    try:
+        assert js("""(() => {
+            const pre = document.querySelector('.dfx-code pre');
+            window.testKeyword = [...pre.querySelectorAll('span')].find(el => el.textContent === 'def');
+            pre.parentElement.scrollLeft = 64;
+            return !!window.testKeyword && pre.parentElement.scrollLeft === 64;
+        })()""")
+        colors = []
+        for light in (False, True, False):
+            js(card.viewer._theme_css_js(light))
+            colors.append(js("getComputedStyle(window.testKeyword).color"))
+            assert js("window.testKeyword.isConnected")
+            assert js("document.querySelector('.dfx-code .code-content').scrollLeft") == 64
+            assert js("document.querySelector('.dfx-code pre').textContent") == code
+        assert colors[0] == colors[2] != colors[1], colors
+    finally:
+        core.set_pygments_style(original_style)
+        js("delete window.testKeyword")

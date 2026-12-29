@@ -88,7 +88,7 @@ header { display:grid; align-items:center; height:2.6em; border-bottom:1px solid
 #locate svg { transition:transform var(--hover-ms) ease-out }
 #locate:active svg { transform:scale(.82) }
 #locate svg path { stroke:var(--blue) }
-#locate.icon-only span, #locate.no-space { display:none }
+#locate.icon-only span, .short-title #locate { display:none }
 #unit { margin-left:auto; padding-right:6px; font-size:.78em; color:var(--muted); white-space:nowrap }
 #list { min-height:0; flex:0 0 auto; max-height:368px; overflow-y:auto; overflow-x:hidden; padding:0 }
 .group,#pinned { gap:6px; font-weight:600; min-height:2.3em; padding:2px var(--pad) }
@@ -135,10 +135,12 @@ header { display:grid; align-items:center; height:2.6em; border-bottom:1px solid
 .model[aria-selected=true] .price,.model[aria-selected=true] .badge { color:var(--blue) }
 .name { padding-right:6px; font-size:1em; overflow:hidden; white-space:nowrap }
 .name .text { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
-.tight .model[aria-selected=true] .name { font-weight:normal }
+.short-title .model[aria-selected=true] .name { font-weight:normal }
 .tick,.info,#clear,#close { justify-content:center; flex:none; color:var(--muted) }
 .tick { width:var(--indent); color:var(--blue) }
 .tick svg path { stroke:var(--blue) }
+.model.pointed[aria-selected=true] .tick { animation:locate-check var(--hover-ms) ease-out }
+@keyframes locate-check { from { opacity:.4; transform:scale(.7) } to { opacity:1; transform:none } }
 .price { flex:none; width:var(--cost); text-align:right; font-variant-numeric:tabular-nums;
   color:var(--muted); overflow-wrap:anywhere; font-size:.875em; padding-left:2px }
 .caps { flex:none; width:var(--features); padding:0 6px; color:var(--muted); gap:6px; justify-content:flex-end }
@@ -446,7 +448,7 @@ function layout(measure = true) {
   const width = document.body.clientWidth;
   // 宽度不足时先收起文字，再收起按钮，给模型计数和价格单位留足空间。
   const font = parseFloat(getComputedStyle(document.body).fontSize);
-  locate.classList.toggle('no-space', width < 318 + 15 * font);
+  document.body.classList.toggle('short-title', width < 318 + 15 * font);
   locate.classList.toggle('icon-only', width < 318 + 17 * font);
   // 按像素判定：em 会随字号漂移，16px 时曾把 482 宽误判成窄档，价格列被压掉。
   document.body.classList.toggle('tight', width < 478);
@@ -489,7 +491,7 @@ function measureRows(scrollTop) {
     const pad = Math.max(5, Math.ceil(area.height / (2 * step)));
     sections.push({g, top:box.top - area.top + scrollTop, step, pad});
   }
-  return {height:area.height, sections, slack:sections.length ? 3 * sections[0].step : 0};
+  return {height:area.height, sections, slack:sections.length ? 3.5 * sections[0].step : 0};
 }
 function rowRanges(fromTop) {
   const ranges = [];
@@ -508,7 +510,7 @@ function rowRanges(fromTop) {
   }
   const scrollTop = list.scrollTop;
   if (!rowLayout) rowLayout = measureRows(scrollTop);
-  // 虚拟行等高，最少缓冲五行。按上次实际挂载位置计算累计位移，余下两行防止露白。
+  // 虚拟行等高，最少缓冲五行。累计移动不到四行就复用，留出至少一行防止露白。
   // 组边界附近也可整批复用，不逐组拆装刚进出缓冲区的行。
   if (rowLayout.mountedAt != null && Math.abs(scrollTop - rowLayout.mountedAt) <= rowLayout.slack) return ranges;
   rowLayout.mountedAt = scrollTop;

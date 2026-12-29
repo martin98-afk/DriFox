@@ -6,6 +6,19 @@ from PyQt5.QtCore import QCoreApplication, QEventLoop, QObject, Qt, QTimer, pyqt
 from .dependencies import dispatch
 
 
+class _OwnerCleanup(QObject):
+    """销毁通知由子对象的 Qt 槽接收，避免延迟删除时调用游离的 Python 槽代理。"""
+
+    def __init__(self, owner, callback):
+        super().__init__(owner)
+        self._callback = callback
+        owner.destroyed.connect(self.run)
+
+    @pyqtSlot()
+    def run(self):
+        self._callback()
+
+
 class QtDispatcher(QObject):
     posted = pyqtSignal(object)
     scheduled = pyqtSignal(int, object)
@@ -19,6 +32,16 @@ class QtDispatcher(QObject):
     @staticmethod
     def alive(owner):
         return not isinstance(owner, QObject) or not sip.isdeleted(owner)
+
+    def watch_destroyed(self, owner, callback):
+        if not isinstance(owner, QObject):
+            owner.destroyed.connect(callback)
+        elif not dispatch.is_owner_thread():
+            self.post(lambda: self.watch_destroyed(owner, callback))
+        elif self.alive(owner):
+            _OwnerCleanup(owner, callback)
+        else:
+            callback()
 
     def post(self, callback):
         self.posted.emit(callback)
@@ -71,6 +94,21 @@ class QtDispatcher(QObject):
             self.delivered.disconnect(check)
 
 
+class _SettingSubscriptions(QObject):
+    """每个视图只连接一个销毁槽，在 Qt 释放子对象之前批量解绑。"""
+
+    def __init__(self, owner):
+        super().__init__(owner)
+        self.tokens = []
+        owner.destroyed.connect(self.clear)
+
+    @pyqtSlot()
+    def clear(self):
+        for channel, token in self.tokens:
+            channel.disconnect(token)
+        self.tokens.clear()
+
+
 def watch_setting(item, callback):
     """显式传递变更源，适配无界面的设置事件。销毁视图时撤销订阅。"""
     from weakref import WeakMethod
@@ -83,8 +121,11 @@ def watch_setting(item, callback):
         if slot is not None and not sip.isdeleted(slot.__self__):
             slot(item)
 
-    token = channel.connect(changed)
-    callback.__self__.destroyed.connect(lambda: channel.disconnect(token))
+    owner = callback.__self__
+    subscriptions = getattr(owner, "_drifox_setting_subscriptions", None)
+    if subscriptions is None:
+        subscriptions = owner._drifox_setting_subscriptions = _SettingSubscriptions(owner)
+    subscriptions.tokens.append((channel, channel.connect(changed)))
 
 
 def install_dispatcher():

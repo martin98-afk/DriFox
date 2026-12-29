@@ -308,7 +308,45 @@ def test_composer_hover_reverses_without_reset_frame(qtbot, monkeypatch):
     assert hover.progress == 0 and not hover.state()
 
 
+def test_large_card_settles_before_first_oversized_paint(qtbot, monkeypatch):
+    from PyQt5.QtWidgets import QGraphicsOpacityEffect, QWidget
+
+    from plugins.qt_frontend.utils.design_tokens import fade_in_widget
+
+    monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: True))
+    viewport = QWidget()
+    qtbot.addWidget(viewport)
+    viewport.resize(860, 400)
+    card = QWidget(viewport)
+    card.resize(800, 200)
+    viewport.show()
+    fade_in_widget(card)
+    initial = card.graphicsEffect()
+    card.resize(800, 320)
+    assert initial is not None and card.graphicsEffect() is initial
+    # Servo 返回真实正文高度时，不能为整个长页面合成离屏透明图。
+    card.resize(800, 30000)
+    assert card.graphicsEffect() is None and card._fade_anim is None
+    assert not viewport.grab().isNull()
+    fade_in_widget(card)
+    assert card.graphicsEffect() is None
+
+    # 相同的逻辑尺寸在高分屏上需要更多像素。
+    card.resize(800, 1800)
+    monkeypatch.setattr(card, "devicePixelRatioF", lambda: 2.0)
+    fade_in_widget(card)
+    assert card.graphicsEffect() is None
+
+    card.resize(800, 200)
+    fade_in_widget(card)
+    replacement = QGraphicsOpacityEffect(card)
+    card.setGraphicsEffect(replacement)
+    card.resize(800, 30000)
+    assert card.graphicsEffect() is replacement
+
+
 def test_entry_fade_releases_effect_without_removing_replacement(qtbot, monkeypatch):
+    from PyQt5 import sip
     from PyQt5.QtWidgets import QGraphicsOpacityEffect, QWidget
 
     from plugins.qt_frontend.utils.design_tokens import Animations, fade_in_widget
@@ -319,10 +357,11 @@ def test_entry_fade_releases_effect_without_removing_replacement(qtbot, monkeypa
     fade_in_widget(widget, 30)
     qtbot.waitUntil(lambda: widget.graphicsEffect() is None)
     fade_in_widget(widget, 60)
+    previous = widget._fade_anim
     effect = QGraphicsOpacityEffect(widget)
     widget.setGraphicsEffect(effect)
     qtbot.wait(100)
-    assert widget.graphicsEffect() is effect
+    assert widget.graphicsEffect() is effect and sip.isdeleted(previous)
 
 
 @pytest.mark.parametrize("enabled", [True, False])
