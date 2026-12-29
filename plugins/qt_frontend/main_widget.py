@@ -23785,7 +23785,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if self.__dict__.get("_restoring_input_draft", False):
             return
         # 仅回看时和附件缓存保持一致，避免换回会话后把历史正文配到原草稿的图片上。
-        if getattr(self.__dict__.get("input_area"), "_history_index", -1) >= 0:
+        area = self.__dict__.get("input_area")
+        if getattr(area, "_history_index", -1) >= 0:
             return
         key = self._input_draft_key()
         if not key:
@@ -23796,9 +23797,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             except Exception:
                 return
         drafts = self.__dict__.setdefault("_input_draft_texts", {})
-        area = self.__dict__.get("input_area")
         links = self.__dict__.setdefault("_input_draft_refs", {})
-        if text and getattr(area, "_session_refs", None):
+        if text and area is not None and getattr(area, "_session_refs", None):
             links[key] = area.session_references(text)
         else:
             links.pop(key, None)

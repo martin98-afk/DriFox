@@ -104,4 +104,9 @@ class StartupFreezeTimer(QTimer):
         app.removeEventFilter(self)
         self._restore_gc()
         self.deleteLater()
+        # 打开历史不会启动新回合。此时全量回收会打断首屏绘制，紧接着的 freeze
+        # 还会让消息卡的循环引用无法随切页回收。保留正常 GC，跳过这次可选冻结。
+        window = self._current_window()
+        if getattr(window, "_loading_session_id", "") or getattr(window, "_message_batch", None):
+            return
         self._callback()

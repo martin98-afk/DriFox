@@ -58,7 +58,7 @@ def _targets(source, package):
     tree = ast.parse(source)
     try:
         names = frozenset(name for name in _imports(tree, package) if name.startswith(prefix))
-    except (ValueError, ImportError):
+    except ValueError, ImportError:
         # 间接或动态导入必须整批提交。记住这个结论，避免主线程重复解析监听线程刚检查过的源码。
         _remember_targets(key, _UNRESOLVED)
         raise

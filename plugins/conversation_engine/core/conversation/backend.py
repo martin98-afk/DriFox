@@ -1156,7 +1156,8 @@ class ChatBackend:
             _hm = self._history_manager
             _sm = self._session_manager
             if _hm is not None and _sm is not None and hasattr(_hm, "release_messages_except"):
-                _sm.set_history_release(_hm.release_messages_except)
+                # 热更新后仍从当前的历史管理器取得释放函数，避免保留旧版绑定方法。
+                _sm.set_history_release(lambda active: _hm.release_messages_except(active))
         except Exception as e:
             logger.warning(f"[ChatBackend] 注入 evict 释放回调失败（跳过）: {e}")
 

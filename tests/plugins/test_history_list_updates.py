@@ -146,10 +146,14 @@ def test_servo_mixed_snapshot_and_coalesced_updates(qtbot, monkeypatch):
     def verify():
         assert json.loads(js("JSON.stringify(state.rows)")) == page._rows_cache[0]
         assert js("stateRowById.size") == len(records)
+        assert js("state.rows.every(row => stateRowById.get(row.id) === row)")
+        assert js("stateMemberById.size === 1 && memberOwners.size === 1")
+        assert js("memberOwners.get('agent').members[0] === stateMemberById.get('agent')")
         assert js("state.rev") == page._ui_rev
         assert js("selectedRow?.id") == page._selected_row
 
     verify()
+    js("window.savedRows = stateRowById; window.savedMembers = stateMemberById; true")
     records[10] = dict(records[10], title="需要覆盖")
     records[11] = dict(records[11], title="保留改名")
     page.refresh()
@@ -169,6 +173,20 @@ def test_servo_mixed_snapshot_and_coalesced_updates(qtbot, monkeypatch):
     verify()
     assert js("state.rows[1].title") == "续聊后"
     assert js("stateRowById.get('s8').unread") is True
+    assert js("!stateRowById.has('s304')")
+    # 同一拍里来回移动选中行。前插期间应保留团队索引及其活动状态。
+    for position in (1, 5, 1):
+        moved = records.pop(position)
+        records.insert(0, dict(moved, last_user_ts="2026-12-21 09:00:00"))
+        current["session_id"] = moved["session_id"]
+        active["agent"] = "streaming"
+        page.refresh()
+    assert len(page._bridge._queue["delta"]["fronts"]) == 3
+    page._bridge._flush_events()
+    qtbot.waitUntil(lambda: js("state.rev") == page._ui_rev)
+    verify()
+    assert js("stateMemberById.get('agent').state") == "streaming"
+    assert js("window.savedRows === stateRowById && window.savedMembers === stateMemberById")
     # 移除位置不符应丢弃整个补丁，通过 RPC 重新取得权威快照。
     records.insert(0, dict(records.pop(54), last_user_ts="2026-12-22 08:00:00"))
     page.refresh()

@@ -37,9 +37,21 @@
 
 [Windows 离屏回放和 Cordis 4 对照](../../benchmarks/qt-live-reload-windows.md)记录了测试范围和复测命令。
 
+### 修改正在使用的 Qt 窗口
+
+升级包含监听器、插件清单或导入器的版本后，先重新启动一次桌面，让已加载的入口建立依赖记录。之后可以打开一个对话，保留输入框里的草稿，在源码中修改按钮文字并保存。用「设置 → 插件 → 运行监控」确认发布结果，再点击原按钮检查回调。
+
+- 构建方法支持 `_build_ui`、`build_ui`、`_build_base_ui`、`_setup_content` 和 `_build_toolbar` 等常见入口。带类型标注的赋值也能用于定位控件。
+- 在可定位的水平或垂直布局里，`layout.addWidget(QLabel("标题"))` 和没有显式父控件的局部按钮可以原位改字。类型和旧文字必须唯一匹配。文字已由业务更新或存在多个匹配时会跳过。动态新增控件再次单独改字时保留同一实例和已有连接，失败后恢复原标题。
+- 只有一个目标控件类型时，由 Qt 在各窗口的对象树中筛选。父类和子类同批更新时每个实例只处理一次。复杂的自定义布局、业务副作用和原生组件需要相应的刷新或迁移协议。
+
 ## 保存和安装时的文件要求
 
 清单、工具入口、UI 入口和受管 UI 子模块使用普通文件。请把真实文件放到插件目录内，避免把这些文件、清单目录、工具入口目录或 UI 包内的父目录做成符号链接。清单上限为 256 KiB。读取时会核对打开的文件与路径是否仍然一致，保存过程中被替换的文件需等下一批重新核查。恢复原文件后再次保存即可重试。以上检查不能隔离插件在进程内执行的任意 Python 代码。
+
+同一组件短时间收到重复通知时，宿主同时比较文件元数据与内容摘要。等长覆盖或还原原时间戳仍会识别为新内容。单批超过 128 条事件、单文件超过 2 MiB、总计超过 4 MiB、删除或读取不稳定时，放行到正常加载检查。去重记录只保存路径、元数据与摘要。
+
+Windows 上的受限源码读取用 [GetFinalPathNameByHandleW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfinalpathnamebyhandlew) 从已打开的句柄核对常规盘符路径，减少一次路径解析。读取前后仍复核文件身份和大小，超长路径及其他命名空间保留完整的路径规范化。
 
 只改随包清单仍会重新核对声明并发布服务。监听器保留同批和待重试的源码变化，手动整包重载的范围不会被后来的单文件保存缩小。随包共享源码预处理最多接收 128 个路径，每轮最多准备 8 份候选，单份上限 2 MiB，候选合计上限 4 MiB，预读预算 16 MiB。未准备的文件在正式重载时继续核查。
 
@@ -456,6 +468,10 @@ DRIFOX_TEST_CARD_ROOT=/path/to/isolated/plugins QT_QPA_PLATFORM=offscreen \
 
 ## 共享 Python 源码
 
+已安装到用户插件目录的扩展，通过宿主导入器加载同目录下的 Python 辅助包或单文件时，宿主会记录实际导入它的组件。支持普通绝对导入、`importlib.import_module` 的绝对模块名和插件内的 `spec_from_file_location`。例如 UI 通过中间包引用 `taskboard_core/config.py` 时，保存配置会刷新 UI 及中间包，无需重载没有使用该配置的工具。多个组件共用同一模块时只替换一次。手动整包重载也会重新加载这些依赖。
+
+宿主按包跟踪，模块对象使用弱引用。关闭或停用插件时只移除仍指向原对象的模块缓存。辅助源码按当前字节编译，避免同秒等长保存误用旧的字节码。预编译捕获语法错误后，先复核原文，再拒绝本轮更新，运行监控会显示组件、文件和行号。修复后再次保存即可重试。没有实际执行过的导入、自定义加载器及跨进程依赖仍建议显式声明。
+
 插件根目录下的共享代码可以在 `.drifox-plugin/plugin.json` 中声明影响哪些组件。例如，同一插件的工具和界面都依赖 `core`，其中 `core/views` 仅影响界面。
 
 ```json
@@ -473,7 +489,7 @@ DRIFOX_TEST_CARD_ROOT=/path/to/isolated/plugins QT_QPA_PLATFORM=offscreen \
 
 - 以插件根目录为起点，按路径段匹配最长一条规则。修改 `core/views/dialog.py` 只通知 UI，修改 `core2/api.py` 不命中。多个事件取并集，清单变更优先。
 - 共享 `.py` 文件按目标组件分派。清单明确声明的共享 `.qss`、`.css`、`.js`、`.mjs`、`.html`、`.htm`、`.svg`、`.png`、`.webp` 和 `.ico` 只通知已启用的 `ui` 组件。共享 `.json` 必须写出完整相对文件名，避免写入缓存或配置时重复触发刷新。UI 的加载逻辑负责重新读取资源。
-- 标准组件目录、根入口和清单保留原路由。宿主忽略绝对路径、上跳路径、通配符、控制事件和未知组件。声明不会创建、启用组件或授予能力。
+- 显式声明覆盖同路径的自动识别结果。标准组件目录、根入口和清单保留原路由。根配置文件和同名源码目录分开处理，例如 `.lsp.json` 仍通知 LSP，而 `tool_runtime/lsp/*.py` 依照清单更新服务。宿主忽略绝对路径、上跳路径、通配符、控制事件和未知组件。声明不会创建、启用组件或授予能力。
 - 使用自定义导入器的插件仍需管理自己的模块缓存。需要宿主清理的共享模块应按原有约定声明 `module_prefixes`。参见 `assistant_hub`、`system-im` 和 `system-subagent` 的清单。
 
 共享包应使用插件专属名称。以终端为例，工具和 UI 共享 `drifox_terminal.tasks` 的任务表，导入结束时只移除各自临时加入的插件目录。若把插件根目录长期放在 `sys.path` 前端，其他插件的顶层 `ui` 导入可能指向终端页面。回归见 `tests/plugins/test_terminal_document.py`。
@@ -591,6 +607,29 @@ UI 事件总线按每次登记识别回调。如果较早的回调卸载了其�
 `task.background` 在所属作用域关闭时请求取消，丢弃失效的主线程回调。运行中的任务需要检查 `handle.cancelled()`。删除或禁用插件时先取走其进程记录快照，后台只等待这些进程退出，避免波及同名重装的新进程。插件和宿主仍共享 Python 进程，能力检查不能隔离任意第三方 Python 代码。
 
 ## 本地验证记录
+
+### Windows 上的共享包、控件与文件读取
+
+`tests/plugins/test_reload_shared_paths.py` 遍历随包服务插件中的 Python 源文件，跳过根包标记、测试、依赖和字节码目录，逐一核对服务路由。这项检查只核对事件分派。实际发布另由 Qt 离屏用例和社区插件临时副本验证。社区验收需要提供含 `taskboard` 的插件目录，测试不会写入原插件。
+
+```powershell
+$env:QT_QPA_PLATFORM = "offscreen"
+$env:DRIFOX_TEST_PLUGINS = (Resolve-Path ../drifox-plugins2/plugins).Path
+python -m pytest -q tests/plugins/test_installed_sdk.py tests/plugins/test_reload_shared_paths.py
+python -m pytest -q tests/widgets/test_live_layout.py tests/widgets/test_zero_live_ui.py
+python -m pytest -q -m ui tests/ui/test_zero_live_reload.py
+python -m tools.verify_zero_reload --stress
+```
+
+本机 Windows、CPython 3.14.2、Node 24.14.0、Cordis 4.0.0-rc.16，用 `benchmarks.bench_zero_restart` 默认入口加 `--baseline` 和 `--rounds 5` 交替启动独立进程，每组预热 20 次、计时 100 次。下表给出各组中位数和 P95 的中位数，单位为 ms。磁盘换代从保存后计到服务可调用，不含文件监听和 Qt 绘制。两个引擎的清单、授权、试载检查范围不同。
+
+| 场景 | 原路径核查 | 句柄核查 | Cordis 同轮对照 |
+| --- | ---: | ---: | ---: |
+| 配置重启 | 0.049 / 0.102 | 0.051 / 0.090 | 0.050 / 0.164 |
+| 磁盘换代 | 1.907 / 2.537 | 1.683 / 2.356 | 0.843 / 1.110 |
+| 磁盘换代并改写 8 个子模块 | 12.999 / 17.423 | 11.463 / 16.352 | 4.646 / 5.615 |
+
+同机一次离屏压力测试中，输入框连续保存 20 次，端到端中位数 168 ms、P95 207 ms，提交中位数 5.73 ms、P95 12.66 ms。工具栏 50 次修改、50 次单击、10 次故障回滚，每 10 次采样一次，5 次均为 287 个控件、0 个被检测到的旧按钮、225.4 MiB 驻留内存。短时采样不能推断长期内存上限。更多对照见 [Qt 热更新和服务换代](../../benchmarks/qt-live-reload-windows.md)。
 
 ### 2026-12-27 单项能力更新与无关插件数
 

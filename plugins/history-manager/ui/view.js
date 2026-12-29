@@ -589,7 +589,42 @@ function resetListContext(embedded) {
     callbacks = [];
 }
 
-function apply(data) {
+function selectHistoryRow(id) {
+    if (selectedRow) selectedRow.selected = false;
+    selectedRow = stateRowById.get(id) || null;
+    if (selectedRow) selectedRow.selected = true;
+}
+
+function indexHistoryRows(delta) {
+    if (delta?.fronts) {
+        // 前插只涉及普通行。沿用团队成员索引，避免为每次续聊重建整张表。
+        for (const {drop, row} of delta.fronts) {
+            if (drop && drop !== row.id) stateRowById.delete(drop);
+            row.selected = false;
+            stateRowById.set(row.id, row);
+        }
+        for (const [id, fields] of Object.entries(delta.edits || {})) {
+            const row = stateRowById.get(id);
+            if (row) Object.assign(row, fields);
+        }
+        selectHistoryRow(delta.id);
+        return;
+    }
+    stateRowById = new Map();
+    stateMemberById = new Map();
+    selectedRow = null;
+    memberOwners.clear();
+    for (const row of state.rows || []) {
+        stateRowById.set(row.id, row);
+        if (row.selected) selectedRow = row;
+        for (const member of row.members || []) {
+            stateMemberById.set(member.id, member);
+            memberOwners.set(member.id, row);
+        }
+    }
+}
+
+function apply(data, delta = null) {
     // Python 侧按 rev 标记可见数据变化；同一文档生命周期内 rev 单调递增。
     // 同 rev（重复刷新/回显）与更旧 rev（rpc 直接返回与 bridge 事件乱序时迟到）
     // 都整轮跳过——旧快照会把列表顺序/选中态冲回去（新建会话时偶发跳回旧序）。
@@ -626,18 +661,7 @@ function apply(data) {
             if (!present.has(id)) archiving.delete(id);
         }
     }
-    stateRowById = new Map();
-    stateMemberById = new Map();
-    selectedRow = null;
-    memberOwners.clear();
-    for (const row of state.rows || []) {
-        stateRowById.set(row.id, row);
-        if (row.selected) selectedRow = row;
-        for (const member of row.members || []) {
-            stateMemberById.set(member.id, member);
-            memberOwners.set(member.id, row);
-        }
-    }
+    indexHistoryRows(delta);
     readPreferences();
     const embedded = !!state.embedded;
     if (lastEmbedded !== embedded) {
@@ -2650,18 +2674,17 @@ function applyDelta(delta) {
         // 在副本上依次回放同一拍的续聊和新建。文档已换过列表时直接取权威快照。
         const rows = state.rows.slice();
         for (const {remove, drop, row} of delta.fronts) {
-            if (drop ? rows[remove]?.id !== drop : remove !== rows.length) {
+            const old = drop && rows[remove];
+            const mismatch = drop ? old?.id !== drop : remove !== rows.length;
+            if (mismatch || old?.team || old?.members?.length || row.team || row.members?.length
+                || (drop !== row.id && stateRowById.has(row.id)) || stateRowById.size !== state.rows.length) {
                 drifox.rpc('data').then(apply).catch(report);
                 return;
             }
             if (drop) rows.splice(remove, 1);
             rows.unshift(row);
         }
-        for (const row of rows) {
-            row.selected = !!delta.id && row.id === delta.id;
-            if (delta.edits && Object.hasOwn(delta.edits, row.id)) Object.assign(row, delta.edits[row.id]);
-        }
-        apply({...state, rows, rev:delta.rev, windowId:delta.windowId});
+        apply({...state, rows, rev:delta.rev, windowId:delta.windowId}, delta);
         return;
     }
     let regroup = false;
@@ -2677,9 +2700,7 @@ function applyDelta(delta) {
         if (!regroup) patchProjected('history', id, fields);
     }
     const previous = selectedRow;
-    selectedRow = stateRowById.get(delta.id) || null;
-    if (previous) previous.selected = false;
-    if (selectedRow) selectedRow.selected = true;
+    selectHistoryRow(delta.id);
     state.rev = delta.rev;
     if (state.windowId !== delta.windowId) {
         // 与切换窗口的完整快照保持相同的搜索、拖拽和滚动语义。

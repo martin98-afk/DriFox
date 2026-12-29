@@ -49,7 +49,7 @@ def test_digest_snapshot_residency(kind):
     if kind == "light":
         messages = [{"role": "assistant", "content": f"答复{i}", "_turn_id": str(i)} for i in range(4096)]
         expected = [message_log.digest({**m, "diff": "补丁"}) for m in messages]
-        reused = dict(enumerate(expected))
+        reused: dict[int, bytes | None] = dict(enumerate(expected))
     else:
         messages = [
             {
@@ -76,15 +76,19 @@ def test_digest_snapshot_residency(kind):
         assert first == expected and second == [*expected, message_log.digest(tail)]
     repo = SessionRepository(None)
     gc.collect()
-    tracemalloc.start()
+    own_trace = not tracemalloc.is_tracing()
+    if own_trace:
+        tracemalloc.start()
     try:
+        before, _ = tracemalloc.get_traced_memory()
         assert repo._compute_digests("bench", messages, reused) == expected
-        retained, peak = tracemalloc.get_traced_memory()
+        retained = tracemalloc.get_traced_memory()[0] - before
     finally:
-        tracemalloc.stop()
+        if own_trace:
+            tracemalloc.stop()
     print(
         f"{kind} cold_ms={median(cold[1:]):.3f} append_ms={median(append[1:]):.3f} "
-        f"retained_mib={retained / _MIB:.3f} peak_mib={peak / _MIB:.3f}"
+        f"retained_mib={retained / _MIB:.3f}"
     )
     # 不能以关闭缓存换取低常驻值。旧版在本机两组均保留了 16 MiB 以上的分配。
     assert all(item is not None for item in repo._digest_snapshot["bench"][0])

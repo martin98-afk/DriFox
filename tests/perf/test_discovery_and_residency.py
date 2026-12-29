@@ -9,6 +9,7 @@ import pytest
 
 from plugins.conversation_engine.core.conversation.chat_session import ChatSession, SessionManager
 from plugins.qt_frontend.widgets.render import BlockCache, RenderCtx, render_message
+from plugins.session_storage.utils.history_manager import HistoryManager
 from tests.plugins.test_plugin_discovery_cache import _Env, _make_plugin, _make_pm
 
 pytestmark = pytest.mark.perf
@@ -85,3 +86,33 @@ def test_pinned_session_access():
     assert len(manager.sessions) == 512
     samples = repeat(manager.get_current_session, number=100, repeat=9)
     print(f"512 pinned sessions, current session lookup {median(samples) * 10000:.3f} us")
+
+
+def test_bulk_session_release(monkeypatch):
+    history = HistoryManager.__new__(HistoryManager)
+    monkeypatch.setattr(history, "_ensure_history_loaded", lambda: None)
+    history._pending_save_session_id = None
+    archived = [{"session_id": str(i), "messages": []} for i in range(10_000)]
+    results = {False: [], True: []}
+    for _ in range(7):
+        for batch, samples in results.items():
+            manager = SessionManager(max_cached=32)
+            manager.sessions = [ChatSession() for _ in range(64)]
+            manager.current_index = 20
+            manager._last_access = {s.session_id: float(i) for i, s in enumerate(manager.sessions)}
+            active = [{"session_id": s.session_id, "messages": ["消息"], "preview": "消息"} for s in manager.sessions]
+            history._history_sessions = active + archived
+            if batch:
+                manager.set_history_release(history.release_messages_except)
+            else:
+
+                def release_one(_sid, sm=manager) -> None:
+                    history.release_messages_except({s.session_id for s in sm.sessions})
+
+                manager.set_on_evict(release_one)
+            start = perf_counter()
+            manager._evict_if_needed()
+            samples.append((perf_counter() - start) * 1000)
+            assert len(manager.sessions) == 32
+            assert {row["session_id"] for row in active if row["messages"]} == {s.session_id for s in manager.sessions}
+    print(f"32 evictions, 10k history rows, median {median(results[False]):.3f} -> {median(results[True]):.3f} ms")

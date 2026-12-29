@@ -98,6 +98,8 @@ def test_first_short_frame_stays_visible_until_complete_canvas(rows, pending):
     draw_y = CodeWebViewer._frame_draw_y.__get__(view)
     top = draw_y()
     assert visible.intersects(QRect(0, top, 512, rows))
+    if rows < visible.height():
+        assert top + rows == visible.bottom() + 1
     assert view._image_y == 0
     view._exporting_image = True
     assert draw_y() == 0

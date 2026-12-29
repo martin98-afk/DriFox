@@ -2127,6 +2127,10 @@ class CodeWebViewer(ServoView):
         visible = self.visibleRegion().boundingRect()
         if visible.isEmpty():
             return self._image_y
+        # 首行比视口还短时，贴上沿会被悬浮标题遮住。跟随底部的流式页脚，
+        # 仅调整这段过渡的绘制位置，不改变带坐标或输入映射。
+        if height < visible.height() and self._image_y + height <= visible.top():
+            return visible.bottom() + 1 - height
         return min(visible.top(), max(self._image_y, visible.bottom() + 1 - height))
 
     def _release_reflow_frame(self) -> None:
@@ -2137,7 +2141,7 @@ class CodeWebViewer(ServoView):
             self.update()
 
     def _paint_during_reflow(self, frame: tuple[QImage, int, int]) -> bool:
-        """正文变宽时，等新高度和对应的绘制带一起到位后再换图。"""
+        """正文变宽或首次切带时，等新高度和对应的绘制带一起到位后再换图。"""
         visible = self.visibleRegion().boundingRect()
         target = self.__dict__.get("_last_reported_target")
         if (
@@ -2155,7 +2159,10 @@ class CodeWebViewer(ServoView):
         rows = round(image.height() / image.devicePixelRatioF())
         if top + rows == old_height:
             top = self.height() - rows
-        top = min(visible.top(), max(top, visible.bottom() + 1 - rows))
+        if rows < visible.height() and top + rows == self.height():
+            top = visible.bottom() + 1 - rows
+        else:
+            top = min(visible.top(), max(top, visible.bottom() + 1 - rows))
         painter = QPainter(self)
         painter.drawImage(QPoint(0, top), image)
         painter.end()
@@ -11347,9 +11354,16 @@ class CodeWebViewer(ServoView):
                     charts, tail, pending = result
                     self._svg_progress(pending)
                     if charts:
+                        self._band_has_svg = True
+                        if not self.__dict__.get("_composite_band"):
+                            self.__dict__.pop("_chart_prefix", None)
                         return self._chart_parts(blocks, index, charts, tail, True)
-                    if not pending:
-                        return blocks, active
+                    if pending:
+                        blocks = list(blocks)
+                        blocks[index] = {**blocks[index], "text": tail}
+                    else:
+                        self.__dict__.pop("_chart_prefix", None)
+                    return blocks, active
                 self.__dict__.pop("_chart_prefix", None)
         # 普通 Markdown 长回复仅检查新增内容。保留两个字符识别分包的 s|vg / sv|g，
         # 原文回退、改写、出现标签或半截围栏时仍由完整配对逻辑决定可以显示的长度。
@@ -11371,13 +11385,19 @@ class CodeWebViewer(ServoView):
             return blocks, active  # 结束时仍由正式渲染器处理不完整的图表。
         if ends:
             self._band_has_svg = True
-        if ends and not _text_has_protocol_tag(visible) and not blocks[index].get("_output_phase"):
+        waiting = live and ends is not None and len(visible) < len(source)
+        if (ends or waiting) and not _text_has_protocol_tag(visible) and not blocks[index].get("_output_phase"):
             # 不修改消息数据和工具锚点。关闭图表时只追加这张图，
             # 后续短正文沿用逐帧队列，避免每包都替换已有的 SVG。
-            charts = [visible[start:end] for start, end in zip([0, *ends[:-1]], ends)]
-            if live and self.__dict__.get("_composite_band"):
-                self._chart_prefix = ChartPrefix(charts)
-            return self._chart_parts(blocks, index, charts, visible[ends[-1]:], live)
+            charts = [visible[start:end] for start, end in zip([0, *ends[:-1]], ends)] if ends else []
+            if live and (not charts or self.__dict__.get("_composite_band")):
+                cache = ChartPrefix(charts)
+                if waiting:
+                    waiting = cache.remember_svg(source, len(visible))
+                if charts or waiting:
+                    self._chart_prefix = cache
+            if ends:
+                return self._chart_parts(blocks, index, charts, visible[ends[-1] :], live)
         if visible is not source:
             blocks = list(blocks)
             blocks[index] = {**blocks[index], "text": visible}
@@ -14246,9 +14266,21 @@ class CodeWebViewer(ServoView):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        # 内容落高只改变视口高度；文档的宽度没有变化，无需冻结或再排一次复测。
-        if event.oldSize().width() == event.size().width():
-            return
+        width_changed = event.oldSize().width() != event.size().width()
+        if not width_changed:
+            # 长回复首次落高时，新画布有时只画了顶部的首行，末带还在路上。
+            # 复用已显示的小图直到末带到达，避免把空白的画布底部贴到视口。
+            if (
+                not self._streaming
+                or not self._full_card_height
+                or self._reflow_frame is not None
+                or not 0 < event.oldSize().height() <= 40
+                or self._image.isNull()
+                or self.__dict__.get("_exporting_image")
+                or self.height() <= self._surface_height()
+            ):
+                return
+            self._reflow_frame = QImage(self._image), self._image_y, event.oldSize().height()
         # 右栏收起后，Servo 会先按新宽度换行，再异步回报变矮的正文高度。
         # 此时仍按旧高度取到的下半屏可能已全空。只保留正在阅读的这一张卡，
         # QImage 隐式共享原像素，后续合成和切带照常进行，不阻塞渲染进程。
@@ -14264,12 +14296,15 @@ class CodeWebViewer(ServoView):
         if self._reflow_frame is not None:
             # 高度回报已校验页面代次和宽度。连续调宽时只认最新一次，不能拿
             # 150ms 防抖解锁当作排版完成。仅在网页失去响应时才超时释放。
-            self.__dict__.pop("_last_reported_target", None)
+            if width_changed:
+                self.__dict__.pop("_last_reported_target", None)
             if "_reflow_guard" not in self.__dict__:
                 self._reflow_guard = QTimer(self)
                 self._reflow_guard.setSingleShot(True)
                 self._reflow_guard.timeout.connect(self._release_reflow_frame)
             self._reflow_guard.start(2000)
+        if not width_changed:
+            return
         self._set_doc_resizing(True)
         self._doc_resize_quiet_timer.start()
         self.sync_body_max_height()

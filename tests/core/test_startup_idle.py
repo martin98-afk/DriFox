@@ -186,3 +186,19 @@ def test_startup_gc_respects_shutdown_and_other_settings(qtbot, startup_gc, orig
     assert state[-1] == expected
     if original[2] != 10:
         assert len(state) == 1
+
+
+@pytest.mark.parametrize("name,value", [("_loading_session_id", "history"), ("_message_batch", [[{"role": "user"}]])])
+def test_history_avoids_freeze_and_restores_gc(qtbot, monkeypatch, startup_gc, name, value):
+    window, state = startup_gc
+    callback = Mock()
+    timer = StartupFreezeTimer(window, callback)
+    timer.stop()
+    monkeypatch.setattr(StartupFreezeTimer, "QUIET_MS", 0)
+    timer._check()
+    timer.stop()
+    setattr(window, name, value)
+    with qtbot.waitSignal(timer.destroyed):
+        timer._check()
+    assert state[-1] == (2000, 10, 10)
+    callback.assert_not_called()

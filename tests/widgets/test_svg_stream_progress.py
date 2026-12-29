@@ -33,16 +33,16 @@ def test_all_boundaries_match_full_scan(source):
 
 
 def test_confirmed_svg_and_long_comment_only_consume_new_text(monkeypatch):
-    pattern = scan._SVG_TAG_START
+    pattern = core._SVG_TAG_START
     reads = []
 
     class RecordSearch:
-        def search(self, text, pos):
-            hit = pattern.search(text, pos)
-            reads.append((hit.end() if hit else len(text)) - pos)
+        def search(self, text, pos, size):
+            hit = pattern.search(text, pos, size)
+            reads.append((hit.end() if hit else size) - pos)
             return hit
 
-    monkeypatch.setattr(scan, "_SVG_TAG_START", RecordSearch())
+    monkeypatch.setattr(core, "_SVG_TAG_START", RecordSearch())
     state = scan.StreamScan.initial()
     text = "前文\n<svg>\n"
     for chunk in ["<svg><path/></svg>\n" * 4] * 200 + ["<!--"] + ["</svg>" * 16] * 200 + ["-->", "</svg>"]:
@@ -79,3 +79,96 @@ def test_one_line_code_keeps_its_partial_closer():
         state = state.advance(text)
         assert state.svg_cut == len(core._svg_stream_prefix(text))
     assert state.svg_cut == len(text) - len("<svg>")
+
+
+def _chart_viewer(shared_canvas=True):
+    from types import SimpleNamespace
+    from typing import cast
+
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
+
+    viewer = SimpleNamespace(
+        _composite_band=shared_canvas,
+        _streaming=True,
+        _stream_scan_applicable=lambda _: None,
+        _chart_parts=CodeWebViewer._chart_parts,
+    )
+    viewer._svg_progress = lambda pending: setattr(viewer, "_svg_pending", pending)
+    return cast(CodeWebViewer, viewer)
+
+
+@pytest.mark.parametrize("shared_canvas", [True, False])
+@pytest.mark.parametrize("earlier", ["", "第一张图\n<svg><svg/></svg>"])
+def test_visible_chart_blocks_reuse_unfinished_drawing(monkeypatch, shared_canvas, earlier):
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
+
+    viewer = _chart_viewer(shared_canvas)
+    scanned = []
+    original = core._svg_block_end
+
+    def trace(text, start):
+        scanned.append(len(text) - start)
+        return original(text, start)
+
+    monkeypatch.setattr(core, "_svg_block_end", trace)
+    prefix = earlier + "\n\n下一张图\n"
+    text = prefix + "<svg>\n"
+    for _ in range(120):
+        text += '<svg title=">"><path/></svg>\n<!-- </svg> -->\n'
+        blocks = [{"type": "text", "text": text}]
+        rendered, _ = CodeWebViewer._v2_chart_blocks(viewer, blocks, 0)
+        assert blocks[0]["text"] == text
+        assert "".join(b["text"] for b in rendered) == (earlier + "下一张图\n" if earlier else prefix)
+        assert viewer._svg_pending == len(text) - len(prefix)
+    if shared_canvas or not earlier:
+        assert sum(scanned) < len(text)
+    text += "</svg>\n\n后续正文"
+    blocks = [{"type": "text", "text": text}]
+    rendered, active = CodeWebViewer._v2_chart_blocks(viewer, blocks, 0)
+    assert rendered[-1]["text"] == "后续正文" and active == len(rendered) - 1
+    assert rendered[-2]["text"].endswith("</svg>")
+    assert viewer._svg_pending == 0
+    viewer._streaming = False
+    CodeWebViewer._v2_chart_blocks(viewer, blocks, None)
+    assert "_chart_prefix" not in viewer.__dict__
+
+
+def test_pending_svg_rechecks_rewrites_earlier_quotes_and_registered_tags(monkeypatch):
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
+
+    viewer = _chart_viewer()
+    tags = []
+    monkeypatch.setattr(core, "_registered_tag_names_safe", lambda: list(tags))
+
+    def check(text):
+        blocks = [{"type": "text", "text": text, "extra": "保留"}]
+        rendered, _ = CodeWebViewer._v2_chart_blocks(viewer, blocks, 0)
+        assert rendered == [{**blocks[0], "text": core._svg_stream_prefix(text)}]
+
+    check("文字\n<svg>\n<svg/>")
+    check("改写\n<svg>\n<svg/>")
+    tags.append("custom")
+    check("改写\n<svg>\n<svg/>\n<svg/>")
+    check("已经截短")
+    # 前一个标签的跨行属性可能在下一包才闭合，不能把后一个 SVG 当作固定起点。
+    text = "<svg x='><svg/>x\n<svg>\n"
+    check(text)
+    check(text + "'>")
+    assert viewer._svg_pending == len(text) + 2
+
+
+def test_markdown_wrap_scans_nested_svg_only_once(monkeypatch):
+    scanned = []
+    original = core._svg_block_end
+
+    def trace(text, start):
+        scanned.append(len(text) - start)
+        return original(text, start)
+
+    monkeypatch.setattr(core, "_svg_block_end", trace)
+    nested = '<svg title=">"><path/></svg>\n<!-- </svg> -->\n' * 800
+    diagram = "<svg>\n" + nested + "</svg>"
+    source = "前言\n" + diagram + "\n尾部"
+    assert core._protect_inline_svg_blocks(source) == f"前言\n\n<div>\n{diagram}\n</div>\n\n尾部"
+    assert sum(scanned) < 2 * len(source)
+    assert core._protect_inline_svg_blocks("前言\n<svg>\n" + nested) == "前言\n\nSVG 图表未完整接收。\n"

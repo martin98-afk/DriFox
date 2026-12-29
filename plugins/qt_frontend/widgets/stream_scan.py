@@ -401,50 +401,6 @@ def _safe_tag_upto(text: str, pos: int, size: int, pairs: tuple) -> int:
 # `svg_pending = (kind, start, meta, search_from)`，下帧从 search_from 续扫该结构。
 
 _SVG_STYLE_CLOSE_RE = re.compile(r"</style\s*>", re.I)
-_SVG_TAG_START = re.compile(r"<!--|</?svg(?=[\s/>])", re.I)
-
-
-def _advance_svg_body(text: str, state: tuple, pos: int) -> tuple[int | None, tuple, int]:
-    """保留嵌套深度、未闭合注释及待定标签起点，属性引号仍由全量渲染规则处理。"""
-    core = _core()
-    depth, in_comment, tag_start = state
-    size = len(text)
-    while True:
-        if in_comment:
-            end = text.find("-->", pos)
-            if end < 0:
-                return None, (depth, True, -1), max(pos, size - 2)
-            pos = end + 3
-            in_comment = False
-        if tag_start < 0:
-            match = _SVG_TAG_START.search(text, pos)
-            if match is None:
-                # 最长的待定前缀是 </svg，下一包的首字符决定它是否为标签。
-                return None, (depth, False, -1), max(pos, size - 5)
-            pos = match.start()
-            if text.startswith("<!--", pos):
-                in_comment = True
-                pos += 4
-                continue
-            tag_start = pos
-        # 属性可能跨越很多分块。只有又出现 > 时才需要解析整个标签。
-        if text.find(">", pos) < 0:
-            return None, (depth, False, tag_start), size
-        tag = core._SVG_TAG.match(text, tag_start)
-        if tag is None:
-            if text.find("<", tag_start + 1) < 0:
-                return None, (depth, False, tag_start), size
-            # 未闭合的引号可能使后续标记变成属性内容。整帧回退，保留开头供追加后复核。
-            return None, (), tag_start
-        if text.startswith("</", tag_start):
-            depth -= 1
-        elif not text.startswith("/>", tag.end() - 2):
-            depth += 1
-        pos = tag.end()
-        if depth == 0:
-            return pos, (), pos
-        tag_start = -1
-
 
 # 已匹配的半截标签由 pending 保留。尚未匹配的围栏最多有 3 个缩进空格和 2 个标记。
 _SVG_OVERLAP = 5
@@ -486,7 +442,7 @@ def _advance_svg(text: str, pending: tuple, anchor: int) -> tuple:
                     return size, (), start
                 pos = end
         elif kind == "svg":
-            end, meta, resume = _advance_svg_body(text, meta, search_from)
+            end, meta, resume = core._advance_svg_body(text, meta, search_from)
             if end is None:
                 if not meta:
                     return len(core._svg_stream_prefix(text)), (), start
@@ -532,7 +488,7 @@ def _advance_svg(text: str, pending: tuple, anchor: int) -> tuple:
                 return start, ("style", start, None, resume), anchor
             pos = end
         elif token == "<svg":
-            end, meta, resume = _advance_svg_body(text, (0, False, -1), start)
+            end, meta, resume = core._advance_svg_body(text, core._SVG_BODY_INITIAL, start)
             if end is None:
                 if not meta:
                     return len(core._svg_stream_prefix(text)), (), start

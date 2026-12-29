@@ -220,7 +220,8 @@ def test_bundled_python_sources_are_routed_to_services(plugin_reload_host, monke
         plugin = SimpleNamespace(name=name, path=folder, manifest=data, components={"services": True})
         monkeypatch.setattr(pm, "get_plugin", lambda key, current=plugin: current)
         paths = [
-            file for file in folder.rglob("*.py")
+            file
+            for file in folder.rglob("*.py")
             if file != folder / "__init__.py"
             and not set(file.relative_to(folder).parts) & {"tests", "deps", "__pycache__"}
         ]

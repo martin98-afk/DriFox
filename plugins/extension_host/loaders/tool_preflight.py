@@ -436,7 +436,7 @@ def take_child_code(path: Path, source: bytes) -> CodeType | None:
     if isinstance(item.code, bytes):
         try:
             code = marshal.loads(item.code)
-        except (EOFError, TypeError, ValueError):
+        except EOFError, TypeError, ValueError:
             return None
         return code if isinstance(code, CodeType) else None
     return item.code

@@ -261,3 +261,27 @@ def test_anonymous_layout_caption_does_not_guess_at_runtime_labels(qtbot):
         live_ui.refresh([build(before, before.replace("same", "one").replace("old", "new"))], undo)
         undo.commit()
     assert [w.text() for w in panel.findChildren(QLabel)] == ["same", "same", "dynamic"]
+
+
+def test_retitle_live_controls_keeps_dynamic_connections_and_rolls_back(qtbot):
+    panel = Panel()
+    qtbot.addWidget(panel)
+    with ReloadTransaction() as undo:
+        live_ui.refresh([build("", ADDED)], undo)
+        undo.commit()
+    action = getattr(panel, "run")
+    label = panel.findChild(QLabel)
+    assert label is not None
+    clicks = []
+    action.clicked.connect(lambda: clicks.append(True))
+    new = ADDED.replace("Run", "Execute").replace("caption", "title")
+    for commit in (False, True):
+        with ReloadTransaction() as undo:
+            live_ui.refresh([build(ADDED, new)], undo)
+            assert getattr(panel, "run") is action and panel.findChild(QLabel) is label
+            assert action.text() == "Execute" and label.text() == "title"
+            if commit:
+                undo.commit()
+        assert (action.text(), label.text()) == (("Execute", "title") if commit else ("Run", "caption"))
+    action.click()
+    assert clicks == [True] and panel.calls == 1

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import builtins
 import importlib.util
+import os
 import sys
 from importlib.machinery import PathFinder, SourceFileLoader
 from pathlib import Path
@@ -166,10 +167,15 @@ def _local_importlib(directory, consumer):
                 spec.loader = _HelperLoader(name, spec.origin, directory)
         return spec
 
+    def import_module(name, package=None):
+        if isinstance(name, str) and not name.startswith("."):
+            _helpers.observe_import(directory, name, consumer)
+        return importlib.import_module(name, package)
+
     util = ModuleType("importlib.util")
     vars(util).update(vars(importlib.util), spec_from_file_location=spec_from_file_location)
     lib = ModuleType("importlib")
-    vars(lib).update(vars(importlib), util=util)
+    vars(lib).update(vars(importlib), util=util, import_module=import_module)
     return lib
 
 
@@ -190,10 +196,7 @@ def _importer(directory, original, consumer):
                 raise ModuleNotFoundError(name, name=name)
             return module
         if not level and isinstance(name, str) and _helpers.packages:
-            package = name.partition(".")[0]
-            if directory in _helpers.packages.get(package, ()):
-                # 首次导入语法错误时也保留路由，修好辅助包即可重试入口。
-                _helpers.observe(directory, package, consumer)
+            _helpers.observe_import(directory, name, consumer)
         imported = original(name, globals, locals, fromlist, level)
         if not level and name in ("importlib", "importlib.util"):
             nonlocal local_lib
@@ -243,6 +246,21 @@ class _Helpers:
         self.members = {}
         self.dirty = {}
         self.candidates = {}
+
+    def observe_import(self, directory, name, consumer):
+        package = name.partition(".")[0]
+        owners = self.packages.get(package)
+        if not owners or not (source := owners.get(directory)):
+            return
+        loaded = sys.modules.get(package)
+        with self.lock:
+            if loaded is not None:
+                # 宿主或其它插件已占用同名顶层模块时，不能把它认领为本地依赖。
+                reference = self.members.get(directory, {}).get(source.lower(), {}).get(package)
+                if reference is None or reference() is not loaded:
+                    return
+            # 首次导入语法错误时也保留路由，修好辅助包即可重试入口。
+            self.observe(directory, source, consumer)
 
     def observe(self, directory, source, consumer):
         source = source.lower()
@@ -314,6 +332,9 @@ class _Helpers:
                 continue
 
     def refresh(self, directory, component):
+        if directory in _tracked:
+            # 入口可能刚引用了运行中新增的文件。只枚举当前插件的根目录，不递归扫描依赖。
+            self.add(directory)
         # 只检查本组件收到的保存。一个辅助包有错时，独立组件仍可发布。
         with self.lock:
             dirty = self.dirty.get(directory)
@@ -378,11 +399,27 @@ class _Helpers:
         return None
 
     def add(self, directory):
-        for folder in directory.iterdir():
-            if folder.name in KNOWN_COMPONENTS or folder.name in {"deps", "tests"} or folder.is_symlink():
-                continue
-            if folder.name.isidentifier() and not folder.name.startswith("_") and (folder / "__init__.py").is_file():
-                self.packages[folder.name] = self.packages.get(folder.name, frozenset()) | {directory}
+        local = {}
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                name = entry.name.removesuffix(".py")
+                if (
+                    not name.isidentifier()
+                    or name.startswith("__")
+                    or name in KNOWN_COMPONENTS
+                    or name in {"deps", "tests"}
+                    or entry.is_symlink()
+                    or entry.is_junction()
+                ):
+                    continue
+                if name != entry.name and entry.is_file(follow_symlinks=False):
+                    local.setdefault(name, entry.name)
+                elif entry.is_dir(follow_symlinks=False) and (directory / entry.name / "__init__.py").is_file():
+                    local[name] = entry.name
+        for name, source in local.items():
+            owners = self.packages.get(name, {})
+            if owners.get(directory) != source:
+                self.packages[name] = {**owners, directory: source}
         if self.packages and self not in sys.meta_path and PathFinder in sys.meta_path:
             sys.meta_path.insert(sys.meta_path.index(PathFinder), self)
 
@@ -392,7 +429,7 @@ class _Helpers:
                 if directory.name == owner:
                     self.invalidate(directory, release=True)
         for name, directories in tuple(self.packages.items()):
-            remaining = frozenset(d for d in directories if d.name != owner)
+            remaining = {d: source for d, source in directories.items() if d.name != owner}
             if remaining:
                 self.packages[name] = remaining
             else:

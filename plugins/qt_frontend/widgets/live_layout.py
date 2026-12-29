@@ -254,25 +254,27 @@ def _insert(host, place, layout, widget, undo):
 
 
 def _caption_changes(before, after):
-    """无实例字段的行内标签和无 parent 构造的局部按钮，只识别同一布局中单独修改的字面文案。"""
+    """仅回放文案变化。保留布局、构造参数、初始化动作和信号连接。"""
     from ..live_ui import _LOCAL_LABELS
 
     if before.keys() != after.keys():
         return
     for key, old in before.items():
         new = after[key]
-        if old.field or old.layout is None or old.layout != new.layout or old.index != new.index:
+        if old.layout is None or old.layout != new.layout or old.index != new.index:
             continue
         kind = _LOCAL_LABELS.get(old.ctor.func.id)
         if kind is None or old.ctor.func.id != new.ctor.func.id:
             continue
-        if not old.ctor.args or not new.ctor.args or (not key.startswith("inline:") and len(old.ctor.args) != 1):
+        if not old.ctor.args or not new.ctor.args:
             continue
         left, right = old.ctor.args[0], new.ctor.args[0]
         if not (isinstance(left, ast.Constant) and isinstance(right, ast.Constant)):
             continue
         if isinstance(left.value, str) and left.value and isinstance(right.value, str) and left.value != right.value:
-            yield old.layout, kind, left.value, right.value
+            original = ast.Call(new.ctor.func, [left, *new.ctor.args[1:]], new.ctor.keywords)
+            if ast.compare(old.ctor, original) and old.signature()[2:] == new.signature()[2:]:
+                yield key, (old.layout, kind, left.value, right.value)
 
 
 def _update_captions(host, captions, undo):
@@ -294,7 +296,7 @@ def _update_captions(host, captions, undo):
         for index in range(layout.count()):
             item = layout.itemAt(index)
             child = item.widget() if item is not None else None
-            if not isinstance(child, labels) or not _text_label(child):
+            if child is None or not isinstance(child, labels) or not _text_label(child):
                 continue
             key = type(child), child.text()
             if key in changes:
@@ -313,13 +315,21 @@ def sync_layout(host, change, receiver, undo, plans=None):
     if key not in plans:
         before = _placements(change.before, receiver)
         after = _placements(change.after, receiver, before)
-        plans[key] = before, after, tuple(_caption_changes(before, after))
+        plans[key] = before, after, dict(_caption_changes(before, after))
     before, after, captions = plans[key]
-    if captions:
-        _update_captions(host, captions, undo)
     if not before and not after:
         return
     owned = vars(host).get("_live_insertions", {})
+    if captions:
+        # 字段和有明确父控件的局部变量走属性回放。已接管的新增控件下方按实例直接更新。
+        anonymous = (
+            delta
+            for key, delta in captions.items()
+            if not before[key].field
+            and (key.startswith("inline:") or len(before[key].ctor.args) == 1)
+            and (change.owner, change.name, key) not in owned
+        )
+        _update_captions(host, anonymous, undo)
     updated = owned.copy()
     for key in dict.fromkeys((*after, *before)):
         token = (change.owner, change.name, key)
@@ -334,6 +344,12 @@ def sync_layout(host, change, receiver, undo, plans=None):
             idx = layout.indexOf(widget)
             if idx < 0 or old.field and vars(host).get(old.field) is not widget:
                 raise ValueError("动态控件已由其他布局或宿主接管")
+            if key in captions and type(widget) is captions[key][1]:
+                from ..live_ui import _apply
+
+                _, _, previous, text = captions[key]
+                _apply(widget, (), "setText", (previous,), (text,), None, undo)
+                continue
             if type(widget) in _EDITORS:
                 # 不销毁正在输入的文档，原对象保留输入法、选区、撤销栈和已有信号。
                 if (
@@ -363,7 +379,7 @@ def sync_layout(host, change, receiver, undo, plans=None):
             undo.callback(layout.insertWidget, idx, widget, layout.stretch(idx))
             layout.removeWidget(widget)
             # 本轮也可能撤回控件类。让后续实例迁移跳过这个待释放控件，回滚时恢复原状态。
-            fields = vars(widget)
+            fields = widget.__dict__
             if "_live_retired" in fields:
                 undo.callback(fields.__setitem__, "_live_retired", fields["_live_retired"])
             else:

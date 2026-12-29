@@ -42,6 +42,7 @@ def verify(
     backend_python: str = "",
     scenario=None,
     scenario_timeout: int = 65,
+    scenario_servo: bool = False,
     application_root: Path | None = None,
 ):
     if zero_preview and (not scenario or zero_desktop):
@@ -136,7 +137,7 @@ def verify(
             "PYTHONUNBUFFERED": "1",
             "PYTHONUTF8": "1",
         }
-        if history and sys.platform == "win32" and not (root / "native/bin").exists():
+        if (history or mailbox or scenario_servo) and sys.platform == "win32" and not (root / "native/bin").exists():
             # 未开开发者模式时不能创建目录符号链接。沿用本仓库的 Servo，数据仍写测试目录。
             servo = project / "native/bin/drifox-servo-host.exe"
             if servo.is_file():

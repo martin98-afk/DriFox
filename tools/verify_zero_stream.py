@@ -32,7 +32,7 @@ def _is_follow_up(request):
 @contextmanager
 def loopback(
     project, root, *, handoff=False, subagent=False, mailbox=False, team_mail=False, team=False,
-    context=False, chunks_count=_CHUNKS
+    context=False, chunks_count=_CHUNKS, handler_class=_Handler
 ):
     """在临时数据目录安装一个普通下游平台。仅监听本机随机端口。"""
     if team or team_mail:
@@ -68,7 +68,7 @@ def loopback(
         delegate = Delegation(project, root)
         shutil.copy2(project / "tools/verify_zero_subagent.py", root / "tools")
 
-    class LocalModel(_Handler):
+    class LocalModel(handler_class):
         chunks = chunks_count
         interval = 0.01 if subagent or context else 4.0 / chunks_count
 
@@ -91,7 +91,7 @@ def loopback(
                 return delegate.tool_request(self, request)
             if delegate is not None:
                 return delegate.tool_request(self, messages)
-            return None
+            return super().tool_request(request)
 
         def do_POST(self):
             if team and (root / "team-model-failure").exists():

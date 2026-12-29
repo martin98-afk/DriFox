@@ -1316,6 +1316,52 @@ _PARTIAL_SVG_FENCE_RE = re.compile(r" {0,3}(?:`{3,}+|~{3,}+)[^\S\n]*+(?:sv?[^\S\
 _SVG_TAG = re.compile(r"""<!--.*?(?:-->|\Z)|</?svg(?=[\s/>])(?:[^>"']|"[^"]*"|'[^']*')*>""", re.I | re.S)
 
 
+_SVG_TAG_START = re.compile(r"<!--|</?svg(?=[\s/>])", re.I)
+_SVG_BODY_INITIAL = (0, False, -1)
+
+
+def _advance_svg_body(text: str, state: tuple, pos: int, size: int | None = None) -> tuple[int | None, tuple, int]:
+    """保留嵌套深度、未闭合注释及待定标签起点，属性引号仍由全量渲染规则处理。"""
+    depth, in_comment, tag_start = state
+    if size is None:
+        size = len(text)
+    while True:
+        if in_comment:
+            end = text.find("-->", pos, size)
+            if end < 0:
+                return None, (depth, True, -1), max(pos, size - 2)
+            pos = end + 3
+            in_comment = False
+        if tag_start < 0:
+            match = _SVG_TAG_START.search(text, pos, size)
+            if match is None:
+                # 最长的待定前缀是 </svg，下一包的首字符决定它是否为标签。
+                return None, (depth, False, -1), max(pos, size - 5)
+            pos = match.start()
+            if text.startswith("<!--", pos):
+                in_comment = True
+                pos += 4
+                continue
+            tag_start = pos
+        # 属性可能跨越很多分块。只有又出现 > 时才需要解析整个标签。
+        if text.find(">", pos, size) < 0:
+            return None, (depth, False, tag_start), size
+        tag = _SVG_TAG.match(text, tag_start, size)
+        if tag is None:
+            if text.find("<", tag_start + 1, size) < 0:
+                return None, (depth, False, tag_start), size
+            # 未闭合的引号可能使后续标记变成属性内容。整帧回退，保留开头供追加后复核。
+            return None, (), tag_start
+        if text.startswith("</", tag_start):
+            depth -= 1
+        elif not text.startswith("/>", tag.end() - 2):
+            depth += 1
+        pos = tag.end()
+        if depth == 0:
+            return pos, (), pos
+        tag_start = -1
+
+
 def _svg_block_end(text: str, start: int) -> int | None:
     depth = 0
     for tag in _SVG_TAG.finditer(text, start):
@@ -1374,11 +1420,28 @@ def _svg_stream_prefix(text: str, state=None, *, chart_ends=None) -> str:
 
 
 class ChartPrefix:
-    """只为正在输出的最后一个文字块保留已闭合图表，复用切分后的字符串。"""
+    """正在输出的文字块保留已完成的图表，以及未闭合 SVG 的扫描位置。"""
 
     def __init__(self, parts=()):
         self.parts = list(parts)
         self.tags = tuple(_registered_tag_names_safe())
+        self._waiting: tuple[str, int, tuple, int] | None = None
+
+    def remember_svg(self, text: str, cut: int) -> bool:
+        """只保留已确认的 SVG 开头。包尾的 <svg 仍可能变成其他标签。"""
+        if os.environ.get("DRIFOX_STREAM_SCAN", "1").strip().lower() in ("0", "false", "no"):
+            return False
+        # 已切分图表后的正文若还含标签，前一条未闭合属性可能吞入当前标签，交给全量路径。
+        if text.find("<", sum(map(len, self.parts)), cut) >= 0:
+            return False
+        mark = _SVG_STREAM_MARK.match(text, cut)
+        if mark is None or mark.end() == len(text) or mark.group().lstrip().lower() != "<svg":
+            return False
+        _, state, pos = _advance_svg_body(text, _SVG_BODY_INITIAL, cut)
+        if not state:
+            return False
+        self._waiting = (text, cut, state, pos)
+        return True
 
     def split(self, text: str):
         # 闭合围栏可能被下一批追加的字符重新打开。仅当后接换行或仍在末尾时复用。
@@ -1387,13 +1450,25 @@ class ChartPrefix:
         if self.tags != tags:
             self.parts.clear()
             self.tags = tags
+            self._waiting = None
         for part in self.parts:
             end = start + len(part)
             if not text.startswith(part, start) or (end < len(text) and text[end] != "\n"):
                 self.parts.clear()
+                self._waiting = None
                 start = 0
                 break
             start = end
+
+        if self._waiting is not None:
+            previous, cut, state, pos = self._waiting
+            self._waiting = None
+            if text.startswith(previous):
+                _, state, pos = _advance_svg_body(text, state, pos)
+                if state:
+                    # 图表仍未结束，之前的正文和图表边界均未改变。
+                    self._waiting = (text, cut, state, pos)
+                    return self.parts, text[start:cut], len(text) - cut
 
         tail = text[start:]
         ends = []
@@ -1406,6 +1481,8 @@ class ChartPrefix:
         for end in ends:
             self.parts.append(visible[cursor:end])
             cursor = end
+        if len(visible) < len(tail):
+            self.remember_svg(text, start + len(visible))
         return self.parts, visible[cursor:], len(tail) - len(visible)
 
 
@@ -1428,12 +1505,16 @@ def _protect_inline_svg_blocks(md_text: str) -> str:
 
     lines = md_text.split("\n")
     out_lines = []
-    buf: list = []
-    in_svg = False
+    svg_line = -1
+    svg_start = scan_pos = 0
+    state = _SVG_BODY_INITIAL
+    offset = 0
     fence_marker = ""
-    for line in lines:
+    for index, line in enumerate(lines):
+        line_start = offset
+        offset += len(line) + 1
         stripped = line.strip()
-        if not in_svg:
+        if svg_line < 0:
             if fence_marker:
                 if line.rstrip() == fence_marker:
                     fence_marker = ""
@@ -1444,22 +1525,27 @@ def _protect_inline_svg_blocks(md_text: str) -> str:
                 out_lines.append(line)
                 continue
             if re.match(r"<svg(?=[\s/>]|$)", stripped, re.I) and _svg_block_end(stripped, 0) is None:
-                in_svg = True
-                buf = [line]
+                svg_line = index
+                svg_start = scan_pos = line_start
+                state = _SVG_BODY_INITIAL
                 continue
             out_lines.append(line)
-        else:
-            buf.append(line)
-            if "</svg" in stripped.lower() and _svg_block_end("\n".join(buf), 0) is not None:
-                in_svg = False
-                out_lines.append("")
-                out_lines.append("<div>")
-                out_lines.extend(buf)
-                out_lines.append("</div>")
-                out_lines.append("")
-                buf = []
-                continue
-    if in_svg and buf:
+        elif "</svg" in stripped.lower():
+            # 只读到当前候选行末，保留原先对跨行属性、残缺标签和注释的处理。
+            end, state, scan_pos = _advance_svg_body(md_text, state, scan_pos, offset - 1)
+            if end is None:
+                if state:
+                    continue
+                # 引号有歧义时必须复核已经出现的内容。
+                end = _svg_block_end(md_text[svg_start : offset - 1], 0)
+                if end is None:
+                    state, scan_pos = _SVG_BODY_INITIAL, svg_start
+                    continue
+            out_lines.extend(("", "<div>"))
+            out_lines.extend(lines[svg_line : index + 1])
+            out_lines.extend(("</div>", ""))
+            svg_line = -1
+    if svg_line >= 0:
         out_lines.extend(("", "SVG 图表未完整接收。", ""))
     return "\n".join(out_lines)
 

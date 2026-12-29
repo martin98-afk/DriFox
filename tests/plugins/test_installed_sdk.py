@@ -66,7 +66,7 @@ def register_ui(registry):
     try:
         assert registry.load_plugin(installed.name, installed)
         assert "example" in registry.get_welcome_tabs()
-        assert set(legacy_sdk._helpers.packages) == {"example_core"}
+        assert set(legacy_sdk._helpers.packages) == {"example_core", "runtime"}
         assert sys.modules["example_core"].ToolResult is sdk.ToolResult
         assert builtins.__import__ is imports
         assert importlib.util.spec_from_file_location is utility
@@ -138,6 +138,59 @@ def test_legacy_log_routes_are_read_only_and_local(installed):
         exec("from app.core.infra.logging_setup import setup_logging", vars(module))
 
 
+def test_new_helper_added_after_first_load_is_tracked(installed, monkeypatch):
+    monkeypatch.syspath_prepend(str(installed))
+    module = ModuleType("test_installed")
+    module.__file__ = str(installed / "ui/__init__.py")
+    legacy_sdk.bind_imports(module, installed)
+    path = installed / "late_example.py"
+    write(path, "value = 1")
+    try:
+        # 运行中给已有的 UI 入口新增一个本地依赖。首次导入后的保存也要能触达入口。
+        helpers = legacy_sdk._helpers
+        helpers.refresh(installed, "ui")
+        exec("import late_example", vars(module))
+        assert helpers.routes(installed) == {path.name: {"ui"}}
+        assert module.late_example.value == 1
+    finally:
+        legacy_sdk.release(installed.name)
+        sys.modules.pop("late_example", None)
+
+
+def test_flat_shared_module_reloads_once_across_tool_and_dynamic_ui_import(installed, monkeypatch):
+    path = installed / "_example_state.py"
+    write(path, "value = 1")
+    monkeypatch.syspath_prepend(str(installed))
+    consumers = {}
+    for component in ("tools", "ui"):
+        module = ModuleType(component)
+        module.__file__ = str(installed / component / "__init__.py")
+        legacy_sdk.bind_imports(module, installed)
+        consumers[component] = module
+    tools = "import _example_state as state"
+    ui = "from importlib import import_module\nstate = import_module('_example_state')"
+    try:
+        exec(tools, vars(consumers["tools"]))
+        exec(ui, vars(consumers["ui"]))
+        old = consumers["tools"].state
+        assert old is consumers["ui"].state
+        helpers = legacy_sdk._helpers
+        assert helpers.routes(installed) == {path.name: {"tools", "ui"}}
+        write(path, "value = 2")
+        events = [(2, str(path))]
+        group = dict.fromkeys(("tools", "ui"), events)
+        helpers.mark(installed, group, set(group))
+        assert helpers.refresh(installed, "tools")
+        exec(tools, vars(consumers["tools"]))
+        helpers.refresh(installed, "ui")
+        exec(ui, vars(consumers["ui"]))
+        assert consumers["tools"].state is consumers["ui"].state
+        assert old.value == 1 and consumers["tools"].state.value == 2
+    finally:
+        legacy_sdk.release(installed.name)
+        sys.modules.pop("_example_state", None)
+
+
 def test_installed_package_edit_reaches_only_consumers_and_survives_bad_save(
     installed, plugin_reload_host, monkeypatch
 ):
@@ -165,6 +218,7 @@ def test_installed_package_edit_reaches_only_consumers_and_survives_bad_save(
         "from example_facade import version\ndef register_ui(registry): registry.versions.append(version)",
     )
     monkeypatch.syspath_prepend(str(installed))
+
     class Registry(UIPluginRegistry):
         versions: list[int] = []
 

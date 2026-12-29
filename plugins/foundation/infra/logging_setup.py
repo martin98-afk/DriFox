@@ -375,7 +375,13 @@ def setup_logging(log_dir: Path, mem_diag_enabled: bool = False) -> None:
     _skipped: list[str] = []
     # Windows 的 SimpleQueue.put 会在调用线程同步 pickle、写管道、等待写线程。
     # 保留其它平台 fork 后父子进程共用文件队列的语义。
-    file_context = _windows_file_context() if sys.platform == "win32" else None
+    file_context = None
+    if sys.platform == "win32":
+        from inspect import signature
+
+        # 旧版 Loguru 会把未知参数转交给 open，保留其默认队列。
+        if "context" in signature(logger.add).parameters:
+            file_context = _windows_file_context()
 
     def _add_sink(name: str, allow_sync: bool = True, **kwargs: Any) -> None:
         kwargs["diagnose"] = False  # 保留调用栈，不展开可能含凭据的局部变量。

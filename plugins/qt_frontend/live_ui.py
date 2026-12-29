@@ -49,8 +49,19 @@ _READERS = {
 }
 _LOCAL_LABELS = {"QLabel": QLabel, "QPushButton": QPushButton, "QRadioButton": QRadioButton, "QCheckBox": QCheckBox}
 _BUILDERS = {
-    "__init__", "setup_ui", "setupUi", "init_ui", "initUI", "_init_ui", "_setup_ui", "build",
-    "build_ui", "_build_ui", "_build_base_ui", "_setup_content", "_build_toolbar",
+    "__init__",
+    "setup_ui",
+    "setupUi",
+    "init_ui",
+    "initUI",
+    "_init_ui",
+    "_setup_ui",
+    "build",
+    "build_ui",
+    "_build_ui",
+    "_build_base_ui",
+    "_setup_content",
+    "_build_toolbar",
 }
 _REFRESH = {
     "refresh_theme",
@@ -300,11 +311,11 @@ def _property_target(widget, path, previous, args):
                 kind = _LOCAL_LABELS[part[1]]
                 matches = [
                     child
-                    for child in target.findChildren(kind, options=Qt.FindDirectChildrenOnly)
+                    for child in target.findChildren(kind, options=Qt.FindChildOption.FindDirectChildrenOnly)
                     if type(child) is kind and _text_label(child) and child.text() == previous[0]
                 ]
             else:
-                matches = target.findChildren(QWidget, part[1], Qt.FindDirectChildrenOnly)
+                matches = target.findChildren(QWidget, part[1], Qt.FindChildOption.FindDirectChildrenOnly)
             if len(matches) != 1:
                 return
             target = matches[0]
@@ -332,7 +343,8 @@ def _apply_properties(widget, properties, undo):
     if local:
         for target, change in local.items():
             if change:
-                _apply(target, (), "setText", *change, undo)
+                previous, args, token = change
+                _apply(target, (), "setText", previous, args, token, undo)
 
 
 def _apply(widget, path, setter, previous, args, token, undo):
@@ -350,9 +362,12 @@ def _apply(widget, path, setter, previous, args, token, undo):
         return
     if previous and setter in {"setWindowTitle", "setToolTip", "setText"} and current != previous[0]:
         return
-    size = setter.startswith(("setFixed", "setMinimum", "setMaximum")) and isinstance(target, QWidget)
-    restore = _restore_size if size else _restore_property
-    old = (target.minimumSize(), target.maximumSize(), target.size()) if size else (setter, current)
+    if isinstance(target, QWidget) and setter.startswith(("setFixed", "setMinimum", "setMaximum")):
+        restore = _restore_size
+        old = (target.minimumSize(), target.maximumSize(), target.size())
+    else:
+        restore = _restore_property
+        old = (setter, current)
     # 还原在线新增又被撤销的语句。只存 Qt 值，不保存指向宿主或其他窗口的引用。
     defaults = vars(target).get("_live_ui_defaults", {})
     if args is None and token not in defaults:
@@ -364,7 +379,7 @@ def _apply(widget, path, setter, previous, args, token, undo):
         restore(target, *original)
     else:
         if previous is None and token not in defaults:
-            vars(target).setdefault("_live_ui_defaults", defaults)
+            target.__dict__.setdefault("_live_ui_defaults", defaults)
             defaults[token] = old
             undo.callback(defaults.pop, token, None)
         write(*args)
