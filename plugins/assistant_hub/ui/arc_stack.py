@@ -6,7 +6,7 @@ from __future__ import annotations
 import math
 from typing import List, Optional
 
-from PyQt5.QtCore import QRectF, Qt, QVariantAnimation, pyqtSignal
+from PyQt5.QtCore import QRectF, Qt, QVariantAnimation, pyqtSignal, pyqtSlot
 from PyQt5.QtGui import QColor, QPainter, QPen
 from PyQt5.QtWidgets import QAbstractButton, QFrame, QLabel, QScrollArea, QWidget
 
@@ -119,6 +119,7 @@ class _AgentCard(_PickerButton):
 
     # ── 动画（QVariantAnimation 回调式：valueChanged 同步 avatar 子控件几何，
     #    避免 paintEvent 的 translate/scale 只作用于自绘部分、头像掉队）──
+    @pyqtSlot("QVariant")
     def _apply_scale(self, v: float) -> None:
         self._scale = v
         # 围绕圆心缩放头像，与 paintEvent 的 scale 变换保持一致。
@@ -137,6 +138,7 @@ class _AgentCard(_PickerButton):
         self._update_badge_geom()
         self.update()
 
+    @pyqtSlot("QVariant")
     def _apply_lift(self, v: float) -> None:
         self._lift = v
         offset = PAD + (CARD_SIZE - self._avatar.width()) // 2
@@ -154,26 +156,29 @@ class _AgentCard(_PickerButton):
         anim = getattr(self, key, None)
         if anim is None:
             anim = QVariantAnimation(self)
-            anim.valueChanged.connect(lambda v: apply_cb(float(v)))
+            # 直接绑定 Qt 槽，卡片销毁时自动断开，不让闭包持有旧头像。
+            anim.valueChanged.connect(apply_cb)
             setattr(self, key, anim)
         return anim
 
     def _animate_scale(self, target: float) -> None:
-        if not Animations.motion_enabled() or not retarget(
+        # 缩放是比例，按像素的默认阈值会让 1.06 倍直接跳到终点。
+        if not retarget(
             self._scaled_anim("scale", self._apply_scale),
             self._scale,
             target,
-            duration=Animations.HOVER_MS,
+            duration=Animations.HOVER_MS if self.isVisible() and Animations.motion_enabled() else 0,
+            epsilon=0.001,
             curve=Animations.EASE_HOVER,
         ):
             self._apply_scale(target)
 
     def _animate_lift(self, target: float) -> None:
-        if not Animations.motion_enabled() or not retarget(
+        if not retarget(
             self._scaled_anim("lift", self._apply_lift),
             self._lift,
             target,
-            duration=Animations.HOVER_MS,
+            duration=Animations.HOVER_MS if self.isVisible() and Animations.motion_enabled() else 0,
             curve=Animations.EASE_HOVER,
         ):
             self._apply_lift(target)
@@ -294,7 +299,9 @@ class ArcCardStack(QScrollArea):
             card.deleteLater()
         self._cards.clear()
         for item in items:
-            card = _AgentCard(item["id"], item["name"], item.get("color", "#7C3AED"), item.get("avatar_path", ""), self._grid)
+            card = _AgentCard(
+                item["id"], item["name"], item.get("color", "#7C3AED"), item.get("avatar_path", ""), self._grid
+            )
             card.clicked.connect(lambda checked=False, aid=card.aid: self._on_card_clicked(aid))
             card.show()
             self._cards.append(card)
@@ -351,7 +358,8 @@ class ArcCardStack(QScrollArea):
         cards = [*self._cards, self._add_card]
 
         def capacity(w):
-            return max(1, 1 + (w - SIDE_MARGIN * 2 - CARD_W) // SPREAD_STEP)
+            # 卡片内部已为光环留白。优先收紧列间距，避免只为新建按钮多占整行。
+            return max(1, (w - SIDE_MARGIN * 2) // CARD_W)
 
         columns = capacity(width)
         if len(cards) > columns * 2:
@@ -363,8 +371,10 @@ class ArcCardStack(QScrollArea):
         for index, card in enumerate(cards):
             row, col = divmod(index, columns)
             count = min(columns, len(cards) - row * columns)
-            start = (width - CARD_W - (count - 1) * SPREAD_STEP) // 2
-            card.move(start + col * SPREAD_STEP, SIDE_MARGIN + row * CARD_H)
+            available = width - SIDE_MARGIN * 2 - CARD_W
+            step = min(SPREAD_STEP, available // max(1, count - 1))
+            start = (width - CARD_W - (count - 1) * step) // 2
+            card.move(start + col * step, SIDE_MARGIN + row * CARD_H)
         self._reveal_selected()
 
     def resizeEvent(self, event):  # noqa: N802

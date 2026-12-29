@@ -182,6 +182,7 @@ def _file_tree_context(ctx: dict) -> dict:
         **{k: ctx[k] for k in fields if k in ctx},
         "backend": bool(ctx.get("backend")),
         "workspace_paths": paths,
+        "is_temp_scope": bool(ctx.get("is_temp_scope")),
         "can_edit_workspace": "project.workspace_dialog" in (ctx.get("capabilities") or ()),
     }
 
@@ -2165,7 +2166,7 @@ class FileTreeCard(QWidget):
         # 工作台跨会话复用。点击时重新获取当前窗口能力，不能缓存旧窗口的闭包。
         try:
             ctx = self._host_context_provider() if self._host_context_provider else {}
-            pool = ctx.get("capabilities")
+            pool = ctx.get("capabilities") if isinstance(ctx, dict) else None
             if pool is not None and "project.workspace_dialog" in pool:
                 if pool["project.workspace_dialog"](self._workspace.project):
                     self.refresh_data()
@@ -2176,10 +2177,16 @@ class FileTreeCard(QWidget):
 
     def _show_placeholder(self, message: str, *, allow_create: bool = False, setup: bool = False) -> None:
         editable = bool(
-            self._workspace.project and self._host_context_provider and self._context.get("can_edit_workspace")
+            self._workspace.project
+            and self._host_context_provider
+            and self._context.get("can_edit_workspace")
+            and not self._context.get("is_temp_scope")
         )
         if setup and not editable:
-            message += "\n请在项目菜单中选择「编辑项目」"
+            if self._context.get("is_temp_scope") or not self._workspace.project:
+                message = "请先切换到项目对话，再设置工作区"
+            else:
+                message += "\n请在项目菜单中选择「编辑项目」"
         self._placeholder.setText(message)
         self._setup_workspace.setVisible(editable and (setup or allow_create))
         self._new_file.setVisible(allow_create and bool(self._project_root))

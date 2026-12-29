@@ -266,6 +266,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `workdir.read` / `workdir.write` | 工作目录读 / 切换 | ui（read 含 tool） |
 | `project.read` / `project.write` | 项目读（当前/清单/元数据/根目录）/ 写（切换·新建·归档·导入导出·拖拽） | ui |
 | `project.roots` | 读取已打开窗口的项目根路径，优先当前窗口 | ui |
+| `project.workspace_dialog` | 打开当前项目的工作区设置，由用户选择并确认路径。临时对话和非当前项目不可用 | ui |
 | `project.workdir` | **写库式**切换项目工作目录（关键文档登记 + 持久化 + 根目录标记恢复）；与 `workdir.write`（会话内）互补 | ui |
 | `branch.refresh` | 失效分支检测缓存并刷新标题栏分支标签 | ui |
 | `theme.read` | 主题 id/名称/配色/字体/字号 | ui |

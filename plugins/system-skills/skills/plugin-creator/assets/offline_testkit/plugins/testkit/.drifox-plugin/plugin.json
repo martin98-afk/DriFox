@@ -508,6 +508,13 @@
           "ui"
         ]
       },
+      "project.workspace_dialog": {
+        "level": "medium",
+        "summary": "弹出当前项目的工作区设置，由用户选择并确认文件夹，不允许插件指定路径或更改项目名",
+        "surfaces": [
+          "ui"
+        ]
+      },
       "project.write": {
         "level": "high",
         "summary": "切换/新建/归档/导入导出项目与根目录绑定（破坏性，含团队广播）",

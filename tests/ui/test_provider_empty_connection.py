@@ -7,8 +7,14 @@ from PyQt5.QtWidgets import QPushButton
 pytestmark = pytest.mark.ui
 
 
-@pytest.mark.parametrize("models", [[], ["local-chat"]], ids=["empty", "disabled"])
-def test_empty_provider_keeps_draft_and_opens_exact_config(ui_app, qtbot, monkeypatch, tmp_path, ui_capture, models):
+@pytest.mark.parametrize(
+    ("models", "current"),
+    [([], ""), (["local-chat"], ""), (["local-chat"], "local-chat")],
+    ids=["empty", "disabled", "history-disabled"],
+)
+def test_empty_provider_keeps_draft_and_opens_exact_config(
+    ui_app, qtbot, monkeypatch, tmp_path, ui_capture, models, current
+):
     from plugins.qt_frontend.widgets.cards.settings.provider_edit_web_card import _CUSTOM_PROVIDER
 
     window, tm = ui_app["chat_window"], ui_app["tm"]
@@ -19,7 +25,7 @@ def test_empty_provider_keeps_draft_and_opens_exact_config(ui_app, qtbot, monkey
         "name": "本地服务",
         "provider_name": _CUSTOM_PROVIDER,
         "API_URL": "http://127.0.0.1:1/v1",
-        "模型名称": "",
+        "模型名称": current,
         "模型列表": models,
         "模型关闭列表": list(models),
         "认证方式": "none",
@@ -41,6 +47,11 @@ def test_empty_provider_keeps_draft_and_opens_exact_config(ui_app, qtbot, monkey
         qtbot.mouseClick(editor.send_btn, Qt.LeftButton)
         assert window._missing_model_warning is warning
         ui_capture(tm, "blocked-no-model")
+        # 同一份配置已补齐时，仍挂在窗口上的旧提示不能把用户带回设置。
+        with monkeypatch.context() as patched:
+            patched.setattr(window, "_get_session_model_config", lambda *_: {**cfg, "模型名称": "new-model"})
+            window._open_model_selector_for_draft(window._input_draft_key(), "local-b")
+            assert not tm._settings_fullwindow_active
         button = next(b for b in warning.findChildren(QPushButton) if b.text() == "去启用模型")
         qtbot.mouseClick(button, Qt.LeftButton)
         qtbot.waitUntil(lambda: tm._settings_fullwindow_active)
@@ -116,7 +127,9 @@ def test_manual_model_saves_without_extra_add_click(ui_app, qtbot, monkeypatch, 
         qtbot.waitUntil(lambda: read(label) == "仅保存配置")
         click(".models-toolbar input")
         qtbot.keyClicks(view, "partial")
-        qtbot.waitUntil(lambda: read("document.querySelector('.models .plugins-empty').textContent.includes('partial')"))
+        qtbot.waitUntil(
+            lambda: read("document.querySelector('.models .plugins-empty').textContent.includes('partial')")
+        )
         click(".model-add-suggestion")
         qtbot.waitUntil(lambda: read("document.activeElement.classList.contains('models-add-input')"))
         assert read(label) == "仅保存配置"

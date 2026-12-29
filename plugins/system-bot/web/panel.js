@@ -5898,7 +5898,17 @@
       prompt.placeholder = "具体任务、输入、输出和验收要求";
       prompt.value = editing?.prompt || "";
       prompt.rows = 4;
-      name.required = prompt.required = true;
+      prompt.required = true;
+      name.required = !!editing?.id;
+      const suggestedName = () => Array.from(prompt.value.trim().split(/[\r\n]/, 1)[0].trim()).slice(0, 40).join("");
+      if (!editing?.id) {
+        const preview = () => {
+          const title = suggestedName();
+          name.placeholder = title ? "自动取名 · " + title : "留空时使用任务内容的第一行";
+        };
+        prompt.addEventListener("input", preview);
+        preview();
+      }
       const target = select(choices,
         editing?.id ? editing.targetKind + ":" + editing.targetId :
         destination ? destination.kind + ":" + destination.id : botId ? "bot:" + botId : choices[0]?.[0]);
@@ -5957,7 +5967,8 @@
       const cancel = button3("取消", () => fromDraft ? dialog.close() : schedules(null, botId, destination));
       const actions = el("div", "", "dri-schedule-actions");
       actions.append(cancel, save);
-      form.append(label4("名称", name), label4("发送给", target), label4("任务内容", prompt), label4("何时执行", kind), when, errorText, actions);
+      form.append(label4(editing?.id ? "名称" : "名称（选填）", name), label4("发送给", target),
+        label4("任务内容", prompt), label4("何时执行", kind), when, errorText, actions);
       form.noValidate = true;
       const clearError = () => {
         errorText.textContent = "";
@@ -5977,7 +5988,7 @@
         event.preventDefault();
         if (save.disabled) return;
         clearError();
-        if (!name.value.trim()) return invalid(name, "请填写任务名称。");
+        if (editing?.id && !name.value.trim()) return invalid(name, "请填写任务名称。");
         if (!recipients.has(target.value)) return invalid(target, "请选择接收任务的智能体或群聊。");
         if (!prompt.value.trim()) return invalid(prompt, "请填写任务内容。");
         const once = kind.value === "at";
@@ -6003,7 +6014,7 @@
         try {
           const [targetKind, targetId] = target.value.split(":");
           await call("team.schedule.save", {
-            id: editing?.id, title: name.value, prompt: prompt.value, targetKind, targetId,
+            id: editing?.id, title: name.value.trim() || suggestedName(), prompt: prompt.value, targetKind, targetId,
             when: { kind: kind.value, at: scheduled?.toISOString() || null, time: time.value,
               minutes: interval, timeZone: zone.value.trim(), weekdays }
           });
@@ -7564,10 +7575,23 @@
     document.addEventListener("pointerdown", outside);
     document.addEventListener("keydown", escape, true);
     app.addEventListener("scroll", scroll, true);
+    function chooseModel(button, models, select) {
+      if (trigger === button) return close();
+      const menu = show2(button, "选择聊天模型");
+      let group = "";
+      for (const item of models) {
+        if (group !== item.providerName) {
+          group = item.providerName;
+          menu.append(el("div", group, "bt-model-group"));
+        }
+        choice(menu, item.alias || item.label || item.key, false, () => select(item.key));
+      }
+      menu.querySelector("button")?.focus();
+    }
     return { update() {
       updateModel();
       updateFolders();
-    }, close, dispose() {
+    }, chooseModel, close, dispose() {
       close();
       document.removeEventListener("pointerdown", outside);
       document.removeEventListener("keydown", escape, true);
@@ -11741,6 +11765,7 @@
       return wrap;
     }
     function select2(kind, id, lineId) {
+      if (!setupHint.hidden) pickers.close();
       setupHint.hidden = true;
       if (!window.driSide) newChat.close();
       messageAttachments.close();
@@ -13582,7 +13607,7 @@
       const prompt = $("content").value.trim();
       const fromDraft = prompt && !/^\/(?:btw|side)(?:\s|$)/i.test(prompt) &&
         !attachmentsDraft.length && !referencesDraft.length;
-      const task = fromDraft ? {prompt, title:prompt.split(/\r?\n/)[0].slice(0,40)} : null;
+      const task = fromDraft ? {prompt} : null;
       features.schedules(task, void 0, selected2).catch(error => notice(error.message));
     };
     function renderDraft() {
@@ -13855,7 +13880,7 @@
     $("send").prepend(setupHint);
     function showModelSetup(missing) {
       const member = bot(missing.botId);
-      const choose = member && missing.canChoose;
+      const choose = member && missing.models.length;
       const message = choose ? "请为 " + member.name + " 选择聊天模型" : "请先配置聊天模型";
       const provider = el("button", "配置供应商", "dri-action");
       provider.type = "button";
@@ -13869,12 +13894,22 @@
       if (choose) {
         const pick = el("button", "选择模型", "dri-action");
         pick.type = "button";
-        pick.onclick = async () => {
-          setupHint.hidden = true;
-          await editBot(member);
-          const trigger = $("bot-model").nextElementSibling;
-          if (draft?.id === member.id && trigger?.offsetWidth) trigger.click();
-        };
+        pick.setAttribute("aria-haspopup", "menu");
+        pick.onclick = () => pickers.chooseModel(pick, missing.models, async (modelKey) => {
+          if (setupHint.hidden || !setupHint.contains(pick)) return;
+          pick.disabled = true;
+          try {
+            const patch = { modelKey, thinkingLevel: "off" };
+            state = appearanceSaver.overlay(await call("team.bot.patch", { id: member.id, patch }));
+            render();
+            if (!setupHint.hidden && setupHint.contains(pick)) {
+              setupHint.hidden = true;
+              $("content").focus();
+            }
+          } catch {
+            pick.disabled = false;
+          }
+        });
         setupHint.append(pick);
       }
       setupHint.append(provider);

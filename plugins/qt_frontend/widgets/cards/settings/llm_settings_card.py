@@ -2572,9 +2572,9 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
     # 搜索常用设置词无需提前构造各页的卡片。
     _NAV_KEYWORDS = {
         "personal": "个人 昵称 账户 云同步 账号 Gitee GitHub 登录 OAuth 头像 手动同步 API Key 加密方式 密钥",
-        "provider": "模型 API Key API 密钥 供应商 服务商 刷新模型缓存 模型目录 添加供应商",
+        "provider": "模型 API Key 密钥 供应商 服务商 刷新模型缓存 模型目录 添加供应商 默认模型 切换模型 大模型",
         "context": "预算 截断 压缩 落盘 Token 上下文长度",
-        "plugins": "plugin 配置 权限",
+        "plugins": "plugin 配置 权限 插件管理",
         "appearance": "排版",
         "render": "Servo 网页内核 桌面图形 完整参数 手动重启",
         "security": "备份 快照 清理",
@@ -2603,7 +2603,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             "pe:field:provider_type": (_PROVIDER_CONNECTION, "供应商类型", ""),
             "pe:field:config_name": (_PROVIDER_CONNECTION, "配置名称", ""),
             "pe:field:api_url": (_PROVIDER_CONNECTION, "API URL", "接口地址 API地址 Base URL 模型地址 服务器地址"),
-            "pe:field:api_key": (_PROVIDER_CONNECTION, "API Key", "密钥"),
+            "pe:field:api_key": (_PROVIDER_CONNECTION, "API Key", "密钥 API密钥 模型密钥"),
             "pe:field:capability": (_PROVIDER_CONNECTION, "能力类型", ""),
             "pe:field:auto_refresh": (_PROVIDER_MODELS, "自动刷新模型", "模型管理"),
             "pe:field:health_check": (_PROVIDER_MODELS, "健康检查", ""),
@@ -2613,13 +2613,17 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         },
         "personal": {
             "personal_name": ("", "本机昵称", "编辑昵称 用户名"),
-            "usage": ("", "Token 用量", "用量统计"),
+            "usage": ("", "Token 用量", "用量统计 查看用量 使用量"),
             "auto_sync": ("", "自动同步", "配置同步"),
             "secret_mode": ("", "API Key 加密方式", "保存方式 密钥 系统钥匙串 密码加密"),
-            "cloud_sync": ("", "账户云同步", "账号 登录 Gitee GitHub OAuth 手动同步"),
+            "cloud_sync": ("", "账户云同步", "账号 登录 账号登录 账户登录 Gitee GitHub OAuth 手动同步"),
         },
         "appearance": {
-            "theme_mode": ("", "外观模式", "深色模式 暗色模式 黑暗模式 夜间模式 浅色模式 亮色模式 跟随系统"),
+            "theme_mode": (
+                "",
+                "外观模式",
+                "深色模式 暗色模式 黑暗模式 夜间模式 浅色模式 亮色模式 跟随系统 深色主题 浅色主题 系统主题",
+            ),
             "theme_style": ("", "主题风格", "皮肤 配色 切换主题 更换主题"),
             "ui_font": ("排版", "界面字体", ""),
             "llm_font": ("排版", "对话字体", "聊天字体"),
@@ -2632,7 +2636,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             "music_tracks": ("主题音乐", "曲目", "歌单"),
         },
         "common": {
-            "workspaces_dir": ("项目与工作区", "默认项目目录", "工作目录 工作区 项目路径 项目文件夹 默认文件夹"),
+            "workspaces_dir": ("项目与工作区", "默认项目目录", "工作目录 工作区路径 项目路径 项目文件夹 默认文件夹"),
             "lock_screen_remote": ("启动与运行", "锁屏远程", ""),
             "auto_start": ("启动与运行", "开机自启", "开机启动 开机自动启动"),
             "single_instance": ("启动与运行", "单实例限制", ""),
@@ -2640,8 +2644,12 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             "visual_preference": ("消息与输入", "可视化倾向", "截图 录屏 图片 视频 预览 成果 文字汇报"),
             "qt_renderer": ("消息与输入", "纯 Qt 消息渲染（实验）", "纯 Qt 消息渲染"),
             "agent_runtime": ("消息与输入", "主智能体运行时", "Agent Runtime Fox 内置 引擎"),
-            "busy_enter": ("消息与输入", "繁忙时 Enter 键行为", "回车发送 发送方式 回车换行 插话发送 排队发送 消息队列"),
-            "notify_enabled": ("系统通知", "智能体完成通知", "系统通知  消息提醒"),
+            "busy_enter": (
+                "消息与输入",
+                "繁忙时 Enter 键行为",
+                "回车发送 发送方式 回车换行 插话发送 排队发送 消息队列",
+            ),
+            "notify_enabled": ("系统通知", "智能体完成通知", "系统通知 消息提醒 消息通知 桌面通知"),
             "notify_skip_focused": ("系统通知", "窗口在焦点时不通知", ""),
             "notify_sound": ("系统通知", "通知提示音", "试听 音效 通知声音 提醒声音 消息声音 静音"),
             "crash_notify": ("系统通知", "崩溃通知", ""),
@@ -2649,7 +2657,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         },
         "security": {
             "sandbox_state": ("", "执行前检查状态", ""),
-            "approval_mode": ("审批策略", "处理方法", "审批策略 人工审批 AI 审批"),
+            "approval_mode": ("审批策略", "处理方法", "审批策略 人工审批 AI 审批 操作审批 工具审批"),
             "approval_model": ("审批策略", "审核模型", ""),
             "approval_timeout": ("审批策略", "超时时间", "审批"),
             "approval_action": ("审批策略", "超时处理", ""),
@@ -2689,9 +2697,14 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             **({"render_backend": ("", "Windows 图形后端", "图形驱动")} if sys.platform == "win32" else {}),
         },
         "update": {
+            "version_info": ("", "当前版本", "版本号 软件版本 关于 DriFox 插件接口版本"),
             "auto_check_update": ("", "自动更新检查", "自动检查更新 检查新版本"),
             "allow_beta_update": ("", "接收 Beta 版更新", "预览版"),
-            "update_proxy_mode": ("下载代理", "代理方式", "下载代理 网络代理 系统代理 直连 跟随系统 加速前缀 手动代理"),
+            "update_proxy_mode": (
+                "下载代理",
+                "代理方式",
+                "下载代理 网络代理 系统代理 直连 跟随系统 加速前缀 手动代理 设置代理",
+            ),
             "check_update": ("", "检查更新", "手动检查更新 软件更新"),
             "open_changelog": ("", "更新日志", "发版日志 版本说明 更新内容"),
         },
@@ -2981,6 +2994,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         """把供应商编辑表单渲染进同一个 Web 页（不创建独立 WebView/Qt 页）。"""
         self.close_provider_form()
         self._active_provider_form = form
+        self.providerWebSection.set_viewport_scroll(True)
         self._provider_view_request = "form"
         self._provider_inline_active = True
         try:
@@ -2994,6 +3008,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         self._active_provider_form = None
         if form is None:
             return
+        self.providerWebSection.set_viewport_scroll(False)
         dispose = getattr(form, "dispose", None)
         if callable(dispose):
             try:
@@ -5064,6 +5079,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                         "rows": [
                             {
                                 "type": "update_hero",
+                                "key": "version_info",
                                 "eyebrow": "当前版本",
                                 "title": f"DriFox {self.cfg.current_version}",
                                 "meta": f"插件接口版本 {HOST_PLUGIN_API_VERSION}",
@@ -6545,7 +6561,35 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         layout = self._page_layouts.get(tab_key)
         if info is None or layout is None:
             return
-        widget = info.widget_class(parent=self)
+        if tab_key in self._plugin_tab_pages:
+            return
+        try:
+            widget = info.widget_class(parent=self)
+        except Exception:
+            # 预热、切页和手动重试可能反复失败，复用同一提示，错误细节只记日志。
+            if not layout.count():
+                from ....qt.controls import BodyLabel, CaptionLabel, PushButton
+
+                panel = QWidget()
+                box = QVBoxLayout(panel)
+                box.setContentsMargins(16, 36, 16, 16)
+                box.setSpacing(10)
+                box.addWidget(BodyLabel("插件设置暂时无法打开"), 0, Qt.AlignHCenter)
+                detail = CaptionLabel("请重试。如果仍无法打开，请在「插件设置」中查看插件的运行状态。")
+                detail.setWordWrap(True)
+                detail.setAlignment(Qt.AlignCenter)
+                box.addWidget(detail)
+                retry = PushButton("重新加载")
+                retry.clicked.connect(lambda: self._ensure_page_ready(tab_key))
+                box.addWidget(retry, 0, Qt.AlignHCenter)
+                box.addStretch(1)
+                layout.addWidget(panel)
+            raise
+        # 此布局在首次构造成功前只可能包含上次失败留下的提示。
+        if layout.count():
+            panel = layout.takeAt(0).widget()
+            panel.hide()
+            panel.deleteLater()
         self._plugin_tab_pages[tab_key] = widget
         # 编辑器等自行管理滚动的页面可占满高度，普通表单仍贴顶。
         if info.metadata.get("fill_height"):

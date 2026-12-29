@@ -215,6 +215,7 @@ def test_overlay_tracks_drafts_and_history(ui_app, qtbot, ui_capture):
         qtbot.waitUntil(lambda: button.isVisible() and 0 < bar.value() < bar.maximum())
         assert button.geometry().bottom() < composer.y()
         qtbot.wait(150)
+
         # 上沿的半张估高卡可能被实卡替换并缩短。跟踪阅读区内完整显示的第一条
         # 提问，用同一个气泡在视口里的实际坐标检查补偿，避免把估高差算成位移。
         def visible_question():

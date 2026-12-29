@@ -268,6 +268,37 @@ def test_filter_pending(env, qapp):
     assert visible == ["voice-reply"]
 
 
+def test_optional_empty_settings_are_not_missing_and_status_words_are_searchable(env, qtbot, monkeypatch):
+    original = page_mod.evaluate_config_status
+
+    def status(name, schema=None):
+        return ("unconfigured", []) if name == "git-panel" else original(name, schema)
+
+    monkeypatch.setattr(page_mod, "evaluate_config_status", status)
+    page = page_mod.PluginSettingsPage()
+    qtbot.addWidget(page)
+    page.resize(980, 600)
+    page.show()
+    page.reload(force=True)
+    qtbot.waitUntil(lambda: len(page._rows) == 3)
+    rows = {r._entry.info.name: r for r in page._rows}
+    normal, missing = rows["git-panel"], rows["voice-reply"]
+    assert normal._dot.isHidden() and missing._dot.isVisible()
+    assert "待配置" not in normal.toolTip() and "在线 Key" in missing.toolTip()
+    assert normal._icon.x() == missing._icon.x()
+    assert page._status_combo.itemText(page._status_combo.findData("todo")) == "待配置 1"
+    for query, plugin in [("待配置", "voice-reply"), ("未填写", "git-panel")]:
+        page._search.setText(query)
+        page._apply_filter()
+        assert page._visible_names == {plugin}
+    normal._entry.runtime = {"state": "blocked", "reason": "缺少运行时"}
+    normal.update_entry("unconfigured", [])
+    page._search.setText("运行异常")
+    page._apply_filter()
+    assert page._visible_names == {"git-panel"}
+    assert normal._dot.isVisible() and "已拦截" in normal.toolTip()
+
+
 def test_filter_model_users(env, qapp):
     """「涉及模型」档按 manifest capabilities 推断：只认模型取用能力，读元数据不算"""
     page = page_mod.PluginSettingsPage()
@@ -1201,6 +1232,10 @@ def test_settings_capability_routes_bound_plugin(env, qapp, monkeypatch, tmp_pat
     top = TopCardContainer()
     top.setParent(shell)
     controller = controllers.GlobalCardController(shell, top)
+    # 控制器归属当前主窗口，测试外壳也必须是当前实例，才能走真实的跳转检查。
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
+
+    monkeypatch.setattr(TabManagerWindow, "get_instance", staticmethod(lambda: shell))
     monkeypatch.setattr(controllers, "_controller", controller)
     settings = LLMSettingsCard()
     controller._settings_popup = settings

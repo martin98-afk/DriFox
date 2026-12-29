@@ -570,3 +570,51 @@ def test_toggle_settings_while_returning_keeps_current_progress(tm_with_settings
     qtbot.waitUntil(lambda: anim.state() == anim.Stopped)
     assert tm._settings_fullwindow_active and card.isVisible()
     assert card.mask().isEmpty() and not tm._content_area.isVisible()
+
+
+def test_plugin_page_retries_without_blank_or_duplicate_widgets(qtbot, monkeypatch):
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtWidgets import QLabel, QPushButton
+
+    from plugins.qt_frontend.ui_plugin_registry import SettingsTabInfo, UIPluginRegistry
+
+    class TestPage(QWidget):
+        broken = True
+
+        def __init__(self, parent):
+            if self.broken:
+                raise FileNotFoundError("/private/path/missing.json")
+            super().__init__(parent)
+
+    key = "tab:trial:workshop"
+    tabs = [SettingsTabInfo("trial", "workshop", "测试工坊", TestPage)]
+    monkeypatch.setattr(UIPluginRegistry.get_instance(), "get_settings_tabs", lambda: tabs)
+    card = LLMSettingsCard()
+    qtbot.addWidget(card)
+    card.resize(980, 650)
+    card.show()
+    card._sync_plugin_tabs()
+    card._set_active_page(key)
+    layout = card._page_layouts[key]
+    qtbot.waitUntil(lambda: layout.count() > 0, timeout=1500)
+
+    def retry():
+        assert key not in card._page_ready and key not in card._plugin_tab_pages
+        assert layout.count() == 1
+        panel = layout.itemAt(0).widget()
+        assert all("/private/" not in label.text() for label in panel.findChildren(QLabel))
+        button = panel.findChild(QPushButton)
+        qtbot.waitUntil(button.isVisible)
+        assert button.text() == "重新加载"
+        qtbot.mouseClick(button, Qt.LeftButton)
+
+    retry()
+    TestPage.broken = False
+    retry()
+    assert key in card._page_ready
+    assert isinstance(card._plugin_tab_pages[key], TestPage)
+    assert layout.itemAt(0).widget() is card._plugin_tab_pages[key]
+    assert layout.count() == 2  # 页面和底部伸缩空间
+    tabs.clear()
+    card._sync_plugin_tabs()
+    assert key not in card._page_layouts and key not in card._plugin_tab_pages

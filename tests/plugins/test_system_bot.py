@@ -276,6 +276,35 @@ def test_selection_and_cancel(bot, qtbot, monkeypatch):
     assert "迟到" not in c.store.path.read_text()
 
 
+def test_missing_group_models_keep_partial_replies_and_aside_target(bot, monkeypatch):
+    c = bot.controller()
+    first, admin = c.current, bot.store.new_bot("B")
+    c.data["bots"] = [first, admin]
+    c.data["rooms"].append(dict(id="g", members=[first["id"], admin["id"]], adminId=admin["id"]))
+    checks = []
+
+    def resolve(member):
+        checks.append(member["id"])
+        if member.get("modelKey") != "working":
+            raise ValueError("缺少模型")
+        return {"模型名称": "working"}
+
+    monkeypatch.setattr(bot.model, "resolve", resolve)
+    monkeypatch.setattr(c.api, "models", lambda: [{"key": "working"}])
+    query = "drifox.modelSetup"
+    assert c.api.invoke(query, {"id": "g"}) == {"botId": first["id"], "models": []}
+    assert checks == [first["id"]]
+    admin["modelKey"] = "removed"
+    assert not c.api.invoke(query, {"id": "g"})["models"]
+    first["modelKey"] = "working"
+    assert c.api.invoke(query, {"id": "g"}) is None
+    assert c.api.invoke(query, {"id": "g", "aside": True}) == {
+        "botId": admin["id"],
+        "models": [{"key": "working"}],
+    }
+    assert not c.data["jobs"]
+
+
 @pytest.mark.parametrize("mode", ["parallel", "serial"])
 def test_group_replies(bot, qtbot, monkeypatch, mode):
     c = bot.controller()
@@ -1598,6 +1627,38 @@ def test_file_wait_uses_selected_bot_and_shows_its_workspace(bot, qtbot, tmp_pat
 
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+@pytest.mark.parametrize("custom", ["", "  周末出行  "])
+def test_new_schedule_title_preview_and_override(bot, qtbot, custom):
+    c = bot.controller()
+    chat = bot.webview.Chat()
+    qtbot.addWidget(chat)
+    chat.resize(730, 640)
+    chat.show()
+    wait_web(qtbot, chat)
+
+    def js(code):
+        return evaluate(qtbot, chat, "const form=root.querySelector('.dri-schedule-editor form');" + code)
+
+    js("root.getElementById('dri-schedule').click();return true")
+    qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('.dri-schedule-header button')")))
+    js("root.querySelector('.dri-schedule-header button').click();return true")
+    qtbot.waitUntil(lambda: bool(js("return !!form")))
+    assert js("return !form.querySelector('input').required")
+    js(f"form.querySelector('input').value={json.dumps(custom)};return true")
+    js("""const prompt=form.querySelector('textarea');
+        prompt.value='  \\n  整理展馆开放时间  \\n按距离排序';
+        prompt.dispatchEvent(new Event('input',{bubbles:true}));
+        form.querySelector('.dri-schedule-times button').click();return true""")
+    assert js("return form.querySelector('input').placeholder") == "自动取名 · 整理展馆开放时间"
+    assert js("return form.querySelector('input').value") == custom
+    js("form.querySelector('button[type=submit]').click();return true")
+    qtbot.waitUntil(lambda: bool(c.data["schedules"]))
+    task = c.data["schedules"][0]
+    assert task["title"] == (custom.strip() or "整理展馆开放时间")
+    assert task["prompt"].endswith("按距离排序")
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 def test_schedule_from_group_draft(bot, qtbot):
     c = bot.controller()
     c.api.invoke("team.bot.save", dict(name="编辑"))
@@ -1648,6 +1709,7 @@ def test_schedule_from_group_draft(bot, qtbot):
         form.querySelector('button[type=submit]').click();return true""")
     qtbot.waitUntil(lambda: bool(c.data["schedules"]))
     task = c.data["schedules"][0]
+    assert task["title"] == "整理周报"
     assert task["targetId"] == room["id"] and task["prompt"] == "整理周报" and task["when"]["kind"] == "every"
     qtbot.waitUntil(lambda: bool(js("""return Array.from(root.querySelectorAll('.feature-card')).some(
         card => card.textContent.includes('发送给 群聊 · 评审') && card.textContent.includes('下次执行')

@@ -70,6 +70,13 @@ def test_usage_retry_and_account_actions(ui_app, qtbot, monkeypatch, ui_capture)
     assert read("document.querySelector('.pi-adv-in').textContent") == "100K · 83%"
     assert read("document.querySelector('.pi-cache-write').textContent") == "12.5K"
     ui_capture(page, "personal-usage")
+    page._on_usage_ready(None)
+    qtbot.waitUntil(lambda: read(f"!{retry}.hidden"))
+    assert read("document.querySelector('.pi-foot-total').textContent") == "120K"
+    assert read("!document.querySelector('.pi-adv').hidden")
+    ui_capture(page, "personal-retry")
+    click(".pi-retry")
+    qtbot.waitUntil(lambda: len(calls) == 3 and read(f"{retry}.hidden"))
     profile = page.snapshot()["values"]["profile"]
     page.call_js("updatePersonal", dict(profile, authorizing=True))
     qtbot.waitUntil(lambda: read(actions) == ["cancel"])

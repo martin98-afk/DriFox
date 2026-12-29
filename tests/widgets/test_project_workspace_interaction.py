@@ -111,6 +111,8 @@ def test_primary_tint_reverses_and_respects_motion(host, qtbot, monkeypatch, qap
     assert not motion.state() and second._level == 1 and first._level == 0
     dialog._add_btn.setFocus()
     qtbot.keyClick(dialog._add_btn, Qt.Key_Tab)
+    assert second.replace.hasFocus()
+    qtbot.keyClick(second.replace, Qt.Key_Tab)
     assert second.remove.hasFocus()
     qtbot.keyClick(second.remove, Qt.Key_Tab)
     assert first.promote.hasFocus()

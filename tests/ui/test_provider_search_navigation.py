@@ -66,7 +66,14 @@ def test_provider_search_navigation(ui_app, qtbot, monkeypatch, ui_capture):
         assert not selected
         assert read("document.querySelector('.model-row').dataset.enabled") == "false"
         assert read("document.querySelector('.pr-guide').hidden")
-        qtbot.waitUntil(lambda: read("document.querySelector('.pr-form-save').getBoundingClientRect().top") >= 0)
+
+        def save_visible():
+            viewport = page._outer_area().viewport()
+            offset = view.mapTo(viewport, QPoint()).y()
+            top = read("document.querySelector('.pr-form-save').getBoundingClientRect().top")
+            return 0 <= top + offset <= viewport.height() - 30
+
+        qtbot.waitUntil(save_visible)
         ui_capture(tm, "model-direct")
         click(".models-toggle")
         qtbot.waitUntil(
@@ -76,13 +83,22 @@ def test_provider_search_navigation(ui_app, qtbot, monkeypatch, ui_capture):
         qtbot.waitUntil(lambda: read("document.querySelectorAll('.model-row').length") == 1)
         assert read(query) == "gamma-pro"
         qtbot.keyClick(view, Qt.Key_Escape)
-        qtbot.keyClicks(view, "missing-model")
-        qtbot.waitUntil(
-            lambda: read("document.querySelector('.models .plugins-empty button')?.textContent") == "手动添加模型"
-        )
-        click(".models .plugins-empty button")
-        qtbot.waitUntil(lambda: read("document.activeElement.value") == "missing-model")
-        assert read("document.activeElement.classList.contains('models-add-input')")
+
+        def suggest(name):
+            qtbot.keyClicks(view, name)
+            # 空提示节点会被复用，等本次搜索的可见结果，避免点中上一轮的隐藏按钮。
+            empty = "document.querySelector('.models .plugins-empty:not([hidden])')"
+            qtbot.waitUntil(lambda: name in (read(f"{empty}?.textContent") or ""))
+            assert read(f"{empty}.querySelector('button').textContent") == "手动添加模型"
+            click(".model-add-suggestion")
+            qtbot.waitUntil(lambda: read("document.querySelector('.models-add-input:focus')?.value") == name)
+
+        suggest("unused-query")
+        qtbot.keyClick(view, Qt.Key_Escape)
+        qtbot.waitUntil(lambda: read("document.querySelector('.models-add-row').hidden"))
+        qtbot.keyClick(view, Qt.Key_Escape)
+        qtbot.waitUntil(lambda: read(query) == "")
+        suggest("missing-model")
         assert "missing-model" not in card._active_provider_form._models
         assert read("document.querySelector('.model-add-suggestion').offsetHeight") == 0
         ui_capture(tm, "model-manual")
@@ -128,3 +144,40 @@ def test_provider_search_navigation(ui_app, qtbot, monkeypatch, ui_capture):
         card._nav_back_btn.click()
         qtbot.waitUntil(tm._settings_fullwindow_host.isHidden)
         tm.resize(original)
+
+
+@pytest.mark.ui
+def test_history_disabled_model_offers_other_enabled_choices(ui_app, qtbot, monkeypatch, ui_capture):
+    """历史模型已关闭，但原供应商仍有其他模型，用户应能直接选模。"""
+    from PyQt5.QtWidgets import QPushButton
+
+    window = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=30000)
+    window._create_new_session()
+    cfg = {
+        "provider_name": "Demo",
+        "API_URL": "http://127.0.0.1:1/v1",
+        "模型名称": "active-chat",
+        "模型列表": ["old-chat", "active-chat"],
+        "模型关闭列表": ["old-chat"],
+    }
+    monkeypatch.setattr(window, "_valid_configs", {"local-demo": cfg})
+    monkeypatch.setattr(window, "_current_provider_name", "local-demo")
+    monkeypatch.setattr(window, "_current_model_name", "active-chat")
+    session = window.backend.session_by_id(window._current_session_id)
+    monkeypatch.setitem(session.metadata, "model", {"config_id": "local-demo", "model_name": "old-chat"})
+    assert window._get_session_model_config(window._current_session_id)["模型名称"] == "old-chat"
+    editor = window.input_area
+    editor.setPlainText("请保留这条草稿")
+    try:
+        qtbot.keyClick(editor, Qt.Key_Return)
+        warning = window._missing_model_warning
+        assert warning.isVisible() and not editor.send_btn.is_stop_mode()
+        assert editor.toPlainText() == "请保留这条草稿"
+        assert not warning.property("setupId")
+        assert "原模型已停用" in warning.contentLabel.text()
+        assert any(button.text() == "选择模型" for button in warning.findChildren(QPushButton))
+        ui_capture(ui_app["tm"], "history-model-disabled")
+        warning.close()
+    finally:
+        window._clear_input_area()

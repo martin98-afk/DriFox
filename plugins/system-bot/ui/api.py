@@ -95,24 +95,25 @@ class Api(Services):
             raise ValueError(c.fault or "Bot 已关闭")
         if ch == "drifox.modelSetup":
             target = c.store.get(p["id"])
-            group = "members" in target and not p.get("aside")
-            if "members" in target:
-                members = c.members(target)
-                if not members:
+            members = c.members(target) if "members" in target else [target]
+            if not members:
+                return None
+            if p.get("aside"):
+                members = [next((b for b in members if b["id"] == target.get("adminId")), members[0])]
+            # 同一模型只检查一次。有人能回答时，仍按原有分派和部分失败规则处理。
+            checked = set()
+            for member in members:
+                key = member.get("modelKey") or ""
+                if key in checked:
+                    continue
+                checked.add(key)
+                try:
+                    model.resolve(member)
                     return None
-                if p.get("aside"):
-                    target = next((b for b in members if b["id"] == target.get("adminId")), members[0])
-                elif any(b.get("modelKey") for b in members):
-                    # 不同成员可单独指定模型，按原有分派和部分失败规则处理。
-                    return None
-                else:
-                    target = members[0]
-            try:
-                model.resolve(target)
-            except ValueError:
-                # 不将供应商配置或凭据传给页面。
-                return {"botId": target["id"], "canChoose": not group and bool(self.models())}
-            return None
+                except ValueError:
+                    continue
+            # 只返回操作所需的标识，不向页面暴露供应商配置。群聊不替用户指定某个成员。
+            return {"botId": members[0]["id"], "models": self.models() if len(members) == 1 else []}
         if ch == "drifox.openProviders":
             controller = global_cards.get_global_card_controller()
             if controller is None:

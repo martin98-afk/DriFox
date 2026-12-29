@@ -81,6 +81,22 @@ def test_group_keeps_item_preferences(qapp, tmp_path, tab, folder):
         panel.deleteLater()
 
 
+def test_overview_reads_declared_host_services(qtbot, monkeypatch):
+    from plugins.extension_host.managers.plugin_manager import PluginManager
+
+    monkeypatch.setattr(PluginManager, "is_initialized", lambda self: True)
+    monkeypatch.setattr(PluginManager, "get_mcp_servers", lambda self: [{"name": "demo"}])
+    monkeypatch.setattr(page.CapabilityPage, "_create_view", lambda self: setattr(self, "_view", None))
+    monkeypatch.setattr(page.CapabilityPage, "load", lambda self: None)
+    with patch("plugins.tool_runtime.toolkit._ensure_plugin_tools_loaded"):
+        panel = page.CapabilityPage()
+        qtbot.addWidget(panel)
+        overview = panel.payload("overview")
+    for tab in ("agents", "tools", "mcp"):
+        assert "items" in overview[tab], overview[tab]
+    assert [item["label"] for item in overview["mcp"]["items"]] == ["demo"]
+
+
 def test_close_and_reload(qtbot, monkeypatch, tmp_path):
     from PyQt5.QtCore import QObject, pyqtSignal
 

@@ -66,6 +66,35 @@ def _make_controller(monkeypatch, fake_llm_cls):
     return ctrl, mgr, container
 
 
+def test_global_controller_tracks_recreated_window(qtbot, monkeypatch):
+    from PyQt5 import sip
+    from PyQt5.QtWidgets import QWidget
+
+    from plugins.qt_frontend.widgets.cards import global_card_controller as gcc
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
+
+    class Window(QWidget):
+        def __init__(self):
+            super().__init__()
+            self._global_card_container = _FakeContainer()
+
+    first = Window()
+    second = Window()
+    qtbot.addWidget(second)
+    monkeypatch.setattr(TabManagerWindow, "_instance", first)
+    old = gcc.get_global_card_controller()
+    assert old is not None and gcc.get_global_card_controller() is old
+    sip.delete(first)
+    monkeypatch.setattr(TabManagerWindow, "_instance", second)
+    current = gcc.get_global_card_controller()
+    assert current is not None and current is not old
+    assert current._tab_manager is second and current._global_card_container is second._global_card_container
+    monkeypatch.setattr(TabManagerWindow, "_instance", first)
+    assert gcc.get_global_card_controller() is None
+    monkeypatch.setattr(TabManagerWindow, "_instance", None)
+    assert gcc.get_global_card_controller() is None
+
+
 def test_ensure_settings_popup_no_duplicate_on_reentry(qtbot, monkeypatch):
     """重入（构造期间再次调用 ensure_settings_popup）只构建一张卡"""
     _ensure_qapp()

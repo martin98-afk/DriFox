@@ -707,6 +707,11 @@ function makeModels(row, onAvailability) {
         let edited = false;
         addRow.syncPending = () => {
             if (!addInput.value) edited = false;
+            // 收起时舍弃自动带入的旧搜索词，保留用户手动编辑的草稿。
+            if (addRow.hidden && !edited && addInput.value) {
+                addInput.value = '';
+                if (addInput.__syncHint) addInput.__syncHint();
+            }
             const next = edited && !addRow.hidden && addInput.value.trim() ? doAdd : null;
             if (pendingAdd === next) return;
             pendingAdd = next;

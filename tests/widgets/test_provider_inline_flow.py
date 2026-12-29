@@ -360,6 +360,10 @@ class _FakeWeb:
         self._suspended = False
         self.events = []
         self._form_payloads = []
+        self.viewport_scroll = False
+
+    def set_viewport_scroll(self, enabled):
+        self.viewport_scroll = enabled
 
     def call_js(self, fn, *args):
         self.events.append((fn, args))
@@ -425,6 +429,7 @@ def test_settings_card_web_views_switch_in_same_document(qapp):
     host.open_provider_form(form)
     assert form.activated == 1
     assert host.is_provider_inline_active() is True
+    assert host.providerWebSection.viewport_scroll
 
     host.providerWebSection.events.clear()
     host.providerWebSection._form_payloads.clear()
@@ -436,6 +441,7 @@ def test_settings_card_web_views_switch_in_same_document(qapp):
 
     host.show_provider_wall()
     assert form.disposed == 1
+    assert not host.providerWebSection.viewport_scroll
     assert host._active_provider_form is None
     assert host._provider_view_request == "wall"
     assert ("__setProviderView", ("wall",)) in host.providerWebSection.events

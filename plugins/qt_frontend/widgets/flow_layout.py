@@ -36,10 +36,11 @@ from PyQt5.QtWidgets import QLayout, QLayoutItem, QSizePolicy
 class FlowLayout(QLayout):
     """流式布局：子控件按可用宽度自动换行排列，支持左/中/右对齐"""
 
-    def __init__(self, parent=None, spacing: int = 6, alignment=Qt.AlignLeft, margins=0):
+    def __init__(self, parent=None, spacing: int = 6, alignment=Qt.AlignLeft, margins=0, *, balance_rows=False):
         super().__init__(parent)
         self._spacing = int(spacing)
         self._alignment = alignment
+        self._balance_rows = balance_rows
         self._items: list[QLayoutItem] = []
         # 上一次实际布局的宽度，用于 sizeHint 返回真实的多行高度
         self._last_width = 0
@@ -143,6 +144,19 @@ class FlowLayout(QLayout):
                 cur_width = projected
         if cur_row:
             rows.append(cur_row)
+        if self._balance_rows and len(rows) > 1:
+            # 从末行向前调整相邻两行。只有能缩短较宽一行时才移动分界，保持原顺序和总行数。
+            for index in range(len(rows) - 1, 0, -1):
+                upper, lower = rows[index - 1], rows[index]
+                gap = sum(h.width() + self._spacing for _, h in upper) - sum(
+                    h.width() + self._spacing for _, h in lower
+                )
+                while len(upper) > 1:
+                    step = upper[-1][1].width() + self._spacing
+                    if step >= gap:
+                        break
+                    lower.insert(0, upper.pop())
+                    gap -= 2 * step
         return rows
 
     def _do_layout(self, rect: QRect, test_only: bool) -> int:
@@ -176,5 +190,3 @@ class FlowLayout(QLayout):
             y -= self._spacing
         content_h = max(0, y - top)
         return content_h + m.top() + m.bottom()
-
-

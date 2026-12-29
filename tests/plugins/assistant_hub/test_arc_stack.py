@@ -132,3 +132,33 @@ def test_new_assistant_rejects_empty_name_and_submits_once(qtbot):
     qtbot.keyClick(dlg._input, Qt.Key_Return)
     qtbot.waitUntil(dlg.isHidden)
     assert names == ["翻译官"]
+
+
+def test_stack_avoids_wrapping_only_the_add_button(qtbot):
+    stack = m.ArcCardStack()
+    qtbot.addWidget(stack)
+    stack.resize(510, m.CONTAINER_H)
+    stack.set_assistants([{"id": str(i), "name": f"助手{i}"} for i in range(5)])
+    stack.show()
+    qtbot.waitUntil(lambda: stack.isVisible())
+    assert stack.height() == m.CONTAINER_H
+    assert stack._add_card.y() == stack._cards[0].y()
+    assert stack._cards[-1].geometry().right() < stack._add_card.x()
+    assert stack._add_card.geometry().right() < stack.viewport().width()
+
+
+def test_reduced_motion_interrupts_avatar_animation(qtbot, monkeypatch):
+    from PyQt5.QtCore import QAbstractAnimation
+
+    card = m._AgentCard("test", "测试", "#123456", "")
+    qtbot.addWidget(card)
+    card.show()
+    monkeypatch.setattr(m.Animations, "motion_enabled", lambda: True)
+    card.set_selected(True)
+    card.set_hover_lift(True)
+    assert card.scale_anim.state() == card.lift_anim.state() == QAbstractAnimation.Running
+    monkeypatch.setattr(m.Animations, "motion_enabled", lambda: False)
+    card.set_selected(False)
+    card.set_hover_lift(False)
+    assert card.scale_anim.state() == card.lift_anim.state() == QAbstractAnimation.Stopped
+    assert (card._scale, card._lift) == (1.0, 0)

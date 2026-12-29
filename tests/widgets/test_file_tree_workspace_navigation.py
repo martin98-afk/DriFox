@@ -23,6 +23,31 @@ def tree(qtbot, tmp_path):
     card._cleanup_worker()
 
 
+def test_unbound_workspace_follows_active_session_and_current_capabilities(tree, qtbot):
+    opened = []
+    context = {
+        "project_name": "草稿",
+        "project_root": "",
+        "capabilities": {"project.workspace_dialog": lambda _: pytest.fail("不应调用上一会话的入口")},
+    }
+    tree.set_context({**context, "context_provider": lambda: context})
+    assert tree._setup_workspace.isVisible()
+    assert not tree._search_btn.isEnabled() and not tree._folder_btn.isEnabled()
+    assert not tree._new_file.isVisible() and not tree._new_folder.isVisible()
+    assert "选择文件夹" in tree._placeholder.text()
+    context["capabilities"] = {"project.workspace_dialog": lambda project: opened.append(project) is None}
+    qtbot.mouseClick(tree._setup_workspace, Qt.LeftButton)
+    assert opened == ["草稿"]
+    context["is_temp_scope"] = True
+    tree.refresh_data()
+    assert not tree._setup_workspace.isVisible()
+    assert "切换到项目对话" in tree._placeholder.text()
+    context.update(is_temp_scope=False, capabilities={})
+    tree.refresh_data()
+    assert not tree._setup_workspace.isVisible()
+    assert "编辑项目" in tree._placeholder.text()
+
+
 def _entries(root, count, directory=False):
     return [cards._DirEntry(f"item{i:05}", str(root / f"item{i:05}"), directory) for i in range(count)]
 

@@ -42,12 +42,18 @@ def test_search_reveals_setting_in_short_window(ui_app, qtbot, ui_capture):
     check("工具结果入库", "context", "stage:ingest")
     check("发送前", "context", "stage:send")
     check("深色模式", "appearance", "theme_mode")
+    check("消息通知", "common", "notify_enabled")
     check("通知声音", "common", "notify_sound")
+    check("工作区路径", "common", "workspaces_dir")
+    check("操作审批", "security", "approval_mode")
+    check("账户登录", "personal", "cloud_sync")
+    check("查看用量", "personal", "usage")
     check("回车换行", "common", "busy_enter")
     check("项目文件夹", "common", "workspaces_dir")
     check("回收站", "security", "open_snapshot_dir")
     check("自动更新", "update", "auto_check_update")
     check("网络代理", "update", "update_proxy_mode")
+    check("版本号", "update", "version_info")
     check("更新日志", "update", "open_changelog")
     check("手动检查更新", "update", "check_update")
 
@@ -117,6 +123,13 @@ def test_search_provider_subform_reuses_draft_and_expands_add_model(ui_app, qtbo
         qtbot.keyClick(search, Qt.Key_Return)
         _assert_visible_setting(card, "provider", "pe:field:api_url", qtbot)
         form = card._active_provider_form
+        search.setText("API密钥")
+        qtbot.keyClick(search, Qt.Key_Return)
+        _assert_visible_setting(card, "provider", "pe:field:api_key", qtbot)
+        search.setText("模型地址")
+        qtbot.keyClick(search, Qt.Key_Return)
+        _assert_visible_setting(card, "provider", "pe:field:api_url", qtbot)
+        assert card._active_provider_form is form
         search.setText("对话字体")
         qtbot.keyClick(search, Qt.Key_Return)
         assert card._current_tab == "appearance"

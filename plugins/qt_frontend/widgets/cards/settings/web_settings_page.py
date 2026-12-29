@@ -330,6 +330,7 @@ class SettingsWebPage(QWidget):
     _CHANNEL_OBJECT = "settings"
     _CONNECT_FUNCTION = "connectSettings"
     _VIEW_RETENTION_MS = 8000
+    _viewport_scroll = False
 
     def __init__(
         self,
@@ -943,6 +944,12 @@ class SettingsWebPage(QWidget):
         except Exception:  # noqa: BLE001 - 取不到上限时给个保守值
             return 12000
 
+    def set_viewport_scroll(self, enabled: bool) -> None:
+        """需要吸顶操作栏的表单超过一屏就启用页内滚动，短表单仍贴合内容。"""
+        if self._viewport_scroll != enabled:
+            self._viewport_scroll = enabled
+            self._apply_height()
+
     def _apply_height(self) -> None:
         if self._content_height <= 0 or self._applying_height:
             return
@@ -957,9 +964,8 @@ class SettingsWebPage(QWidget):
         # 测量可能触发延迟导入和旧设置卡回收，入口时存活不代表此时仍存活。
         if sip.isdeleted(self):
             return
-        inner = self._content_height > cap
         viewport = 0
-        if inner:
+        if self._content_height > cap or self._viewport_scroll:
             area = self._outer_area()
             if area is not None:
                 # 扣掉网页区块在页内的顶部偏移（页标题/边距）：让区块正好填满
@@ -969,6 +975,8 @@ class SettingsWebPage(QWidget):
                 viewport = max(320, area.viewport().height() - max(0, top))
             else:
                 viewport = 640
+            if self._viewport_scroll:
+                cap = min(cap, max(320, viewport - 4))
         target, inner = _committed_height_for(self._content_height, cap, viewport)
         self._inner_scroll = inner
         if self._wheel_forwarder is not None:

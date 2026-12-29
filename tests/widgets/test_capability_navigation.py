@@ -28,6 +28,57 @@ def test_overview_omits_token_estimation(monkeypatch):
 
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要 Servo 宿主")
+def test_retry_keeps_search_and_recovers_list(qtbot, monkeypatch):
+    item = dict(key="agent:plan", id="plan", label="制定计划", checked=True, detail="规划")
+    replies = iter([{"error": "读取失败"}, {"groups": [dict(label="开发", items=[item])]}])
+
+    def payload(self, tab):
+        if tab == "overview":
+            return {"agents": {"error": "读取失败"}}
+        assert tab == "agents"
+        return next(replies)
+
+    monkeypatch.setattr(page.CapabilityPage, "payload", payload)
+    monkeypatch.setattr(
+        page.CapabilityPage,
+        "snapshot",
+        lambda self: {"sections": [{"rows": [{"type": "capabilities", "tab": "overview"}]}], "values": {}},
+    )
+    panel = page.CapabilityPage()
+    qtbot.addWidget(panel)
+    panel.resize(800, 450)
+    panel.show()
+
+    def run(script):
+        out = []
+        panel._view.runJavaScript("(()=>{" + script + "})()", out.append)
+        qtbot.waitUntil(lambda: bool(out), timeout=5000)
+        return out[0]
+
+    qtbot.waitUntil(lambda: not panel._loading, timeout=15000)
+    qtbot.waitUntil(lambda: run("return !!document.querySelector('.ca-tile')"))
+    assert run("""
+        const tile=Array.from(document.querySelectorAll('.ca-tile')).find(t=>t.textContent.includes('点击重试'));
+        if(!tile)return false;
+        tile.click();
+        return tile.textContent.includes('智能体');
+    """)
+    qtbot.waitUntil(lambda: run("return !!document.querySelector('.ca-empty-text button')"))
+    assert run("""
+        const q=document.querySelector('.ca-query');
+        q.value='plan';q.oninput();
+        const retry=document.querySelector('.ca-empty-text button');
+        retry.click();
+        return retry.textContent==='重新加载';
+    """)
+    qtbot.waitUntil(lambda: run("return document.querySelector('.ca-name')?.offsetHeight>0"))
+    assert run("""
+        return document.querySelector('.ca-query').value==='plan' &&
+            document.querySelector('.ca-name').textContent.includes('制定计划');
+    """)
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要 Servo 宿主")
 def test_filter_and_keyboard_return(qtbot, monkeypatch):
     items = [
         dict(key=f"agent:{i}", label=name, checked=i % 3 != 1, detail=detail)

@@ -78,7 +78,7 @@ _MODEL_USE_CAPS = frozenset(
 )
 # 类型下拉最多直接可见的档位数，超出滚动（默认 -1 会按屏幕高度撑满）
 _TYPE_COMBO_MAX_VISIBLE_ITEMS = 10
-_STATE_RANK = {"missing": 0, "unconfigured": 1, "ok": 2, "none": 3}
+_STATE_RANK = {"missing": 0, "unconfigured": 1, "ok": 1, "none": 3}
 _LEVEL_CN = {"low": "低", "medium": "中", "high": "高", "none": "无"}
 
 
@@ -158,6 +158,24 @@ class PluginEntry:
         return f"{intent} · {_RUNTIME_TEXT[state]}"
 
     @property
+    def needs_config(self) -> bool:
+        # 旧插件的文本字段全空只能说明尚未填写，不能据此判定缺少必填项。
+        return self.state == "missing"
+
+    @property
+    def list_status(self) -> str:
+        status = self.status_text
+        if self.runtime_problem:
+            status += " · 运行异常"
+        if self.needs_config:
+            status += " · 待配置"
+            if self.missing:
+                status += "（缺少" + "、".join(self.missing) + "）"
+        elif self.state == "unconfigured":
+            status += " · 文本项未填写"
+        return status
+
+    @property
     def has_config(self) -> bool:
         return self.has_schema or bool(self.custom_cards)
 
@@ -177,7 +195,7 @@ class PluginEntry:
         if self._search_text is None:
             self._search_text = self._build_search_text()
         index = self._search_text
-        status = self.status_text.casefold()
+        status = self.list_status.casefold()
         return all(word in index or word in status for word in keyword.split())
 
     def _build_search_text(self) -> str:
@@ -202,7 +220,7 @@ class PluginEntry:
 class _PluginListRow(QWidget):
     """插件列表行：状态点 + 图标 + 名称（单行，参考服务商列表）；点击切换右侧详情。
 
-    状态只靠圆点颜色表达：红=待配置、灰=已停用、绿=正常；版本/组件数进详情页看。
+    红点提示缺少必填项或运行异常，灰点表示停用。悬停或使用读屏可查看具体原因。
     """
 
     clicked = pyqtSignal(str)  # plugin_name
@@ -226,6 +244,9 @@ class _PluginListRow(QWidget):
 
         self._dot = QLabel(self)
         self._dot.setFixedSize(8, 8)
+        policy = self._dot.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        self._dot.setSizePolicy(policy)
         layout.addWidget(self._dot, 0, Qt.AlignVCenter)
 
         self._icon = QLabel(self)
@@ -275,13 +296,9 @@ class _PluginListRow(QWidget):
         style = f"background: {_state_color(self._entry)}; border-radius: 4px;"
         if self._dot.styleSheet() != style:
             self._dot.setStyleSheet(style)
-        self._dot.setVisible(
-            state in ("missing", "unconfigured") or not self._entry.enabled or self._entry.runtime_problem
-        )
+        self._dot.setVisible(self._entry.needs_config or not self._entry.enabled or self._entry.runtime_problem)
 
-        status = self._entry.status_text
-        if state in ("missing", "unconfigured"):
-            status += " · 待配置"
+        status = self._entry.list_status
         self.setAccessibleDescription(status)
         self.setToolTip(f"{self._name.text()} · {status}")
 
@@ -473,7 +490,7 @@ def _plugin_icon(info: Any, size: int) -> Optional[QPixmap]:
 
 
 def _state_color(entry: PluginEntry) -> str:
-    if entry.runtime_problem or entry.state in ("missing", "unconfigured"):
+    if entry.runtime_problem or entry.needs_config:
         return Colors.ERROR
     if not entry.enabled:
         return Colors.TEXT_MUTED
@@ -919,7 +936,7 @@ class PluginSettingsPage(QWidget):
         self._header_widgets: tuple = ()
         self._search = SearchLineEdit(self._sidebar)
         self._search.setPlaceholderText("搜索插件")
-        self._search.setToolTip("搜索插件、配置字段或能力名称")
+        self._search.setToolTip("搜索插件、配置字段、能力或状态，如「待配置」「未填写」「运行异常」")
         self._search.setClearButtonEnabled(True)
         self._search.setMinimumHeight(32)
         self._search_timer = QTimer(self)
@@ -1436,7 +1453,7 @@ class PluginSettingsPage(QWidget):
         if self._filter == "none":
             return not entry.has_config
         if self._filter == "todo":
-            return entry.state in ("missing", "unconfigured")
+            return entry.needs_config
         if self._filter == "runtime":
             return entry.runtime_problem
         if self._filter == "model":
@@ -1450,7 +1467,7 @@ class PluginSettingsPage(QWidget):
 
     def _update_counts(self) -> None:
         total = len(self._entries)
-        todo = sum(1 for e in self._entries if e.state in ("missing", "unconfigured"))
+        todo = sum(1 for e in self._entries if e.needs_config)
         configured = sum(1 for e in self._entries if e.has_config)
         counts = {
             "configured": configured,

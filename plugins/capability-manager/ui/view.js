@@ -641,7 +641,7 @@ registerPage('capabilities', function (row) {
             title.append(el('strong','',tabs[name]),el('div','ca-note',preview));
             const summary=keyword&&found.length?found.length+' 项匹配':!items.length?'暂无':(name==='lsp'?'运行中 ':'已启用 ')+count;
             const countText=name==='skills'?summary.replace('已启用','常用'):summary;
-            tile.append(title,el('span','ca-number',page.error||countText),el('span','ca-arrow'));
+            tile.append(title,el('span','ca-number',page.error?'加载失败，点击重试':countText),el('span','ca-arrow'));
             if(page.unknown)tile.title=page.unknown+' 组暂无明细，未计入数量';
             wall.append(tile);
         }

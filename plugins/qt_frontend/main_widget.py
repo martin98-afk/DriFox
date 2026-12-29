@@ -4792,6 +4792,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             dict 包含以下字段：
             - project_root: 当前工作目录（git 工作树根）
             - project_name: 当前项目名
+            - is_temp_scope: 临时对话不提供项目工作区设置
             - session_id:   当前会话 ID
             - window_id:    当前窗口 ID
             - theme_id:     当前主题 ID
@@ -4875,6 +4876,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         return {
             "project_root": workdir,
             "project_name": getattr(self, "_current_project", ""),
+            "is_temp_scope": bool(self.__dict__.get("_is_temp_scope", False)),
             "session_id": getattr(self, "_current_session_id", ""),
             "window_id": getattr(self, "_window_id", ""),
             "theme_id": theme_id,
@@ -8284,7 +8286,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 已保存的供应商在启动期间可能还没有进入可用列表。
         return not self._valid_configs and not self.cfg.llm_saved_providers.value
 
-    def _show_missing_model_warning(self, *, setup_id: str = "") -> None:
+    def _show_missing_model_warning(self, *, setup_id: str = "", disabled: bool = False) -> None:
         from .qt.controls import PrimaryPushButton
         from .qt.info_bar import InfoBarIcon
 
@@ -8294,6 +8296,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             message, action = "先添加模型供应商，草稿会保留。", "添加供应商"
         elif setup_id:
             message, action = "这家供应商还没有启用模型，草稿会保留。", "去启用模型"
+        elif disabled:
+            message, action = "原模型已停用，请重新选择。草稿已保留。", "选择模型"
         else:
             message, action = "请先选择聊天模型，草稿会保留。", "选择模型"
         warning = getattr(self, "_missing_model_warning", None)
@@ -8302,6 +8306,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 warning.property("draftKey") == draft
                 and warning.property("firstProvider") == first
                 and warning.property("setupId") == setup_id
+                and warning.contentLabel.text() == message
             ):
                 return
             warning.close()
@@ -8327,17 +8332,22 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 通知挂在主窗口。切换项目、会话或进入设置后不再替旧草稿打开选模框。
         if not self.current_model_btn.isVisible() or self._input_draft_key() != draft:
             return
-        if self._needs_first_provider():
-            self._on_add_provider_from_card()
-        elif setup_id:
-            # 绑定原配置，避免同名供应商、切换模型或删除配置后打开另一份密钥。
-            config = self._get_session_model_config(self._current_session_id)
-            if config and config.get("config_id") == setup_id and setup_id in self._valid_configs:
-                from .widgets.cards.global_card_controller import get_global_card_controller
+        if setup_id:
+            from .dependencies import provider_save_plan
+            from .widgets.cards.global_card_controller import get_global_card_controller
 
-                controller = get_global_card_controller()
-                if controller is not None:
-                    controller.open_provider_workspace("edit", setup_id, self._valid_configs[setup_id])
+            # 绑定原配置。提示尚未消失时，用户也可能已经删除配置或在原供应商选好了模型。
+            config = self._get_session_model_config(self._current_session_id) or {}
+            if config.get("config_id") != setup_id or setup_id not in self._valid_configs:
+                return
+            current = str(config.get("模型名称") or "").strip()
+            if current and not provider_save_plan.is_model_disabled(current, config):
+                return
+            controller = get_global_card_controller()
+            if controller is not None:
+                controller.open_provider_workspace("edit", setup_id, self._valid_configs[setup_id])
+        elif self._needs_first_provider():
+            self._on_add_provider_from_card()
         elif not self._model_selector_visible():
             self.current_model_btn.click()
 
@@ -24122,16 +24132,25 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # ---- 技能替换结束 ----
 
         # ---- 检查模型配置（用于后续判断图片支持）----
-        # 只保存了连接或已关闭全部模型时，不能把空模型交给传输层套用默认值。
-        # 本地免认证端点仍可正常发消息，旧配置只填模型名也可用。
+        # 历史会话仍可能携带已停用的模型名。和模型选择器共用停用规则，保留原草稿和附件。
+        from .dependencies import provider_save_plan
+
         llm_config = self._get_session_model_config(str(getattr(self, "_current_session_id", "") or "")) or {}
         _model_name = str(llm_config.get("模型名称") or "").strip()
-        if not _model_name:
+        if not _model_name or provider_save_plan.is_model_disabled(_model_name, llm_config):
             setup_id = str(llm_config.get("config_id") or "")
             models = llm_config.get("模型列表")
-            disabled = set(llm_config.get("模型关闭列表") or [])
-            if setup_id and setup_id in self._valid_configs and isinstance(models, list) and disabled.issuperset(models):
+            if (
+                setup_id
+                and setup_id in self._valid_configs
+                and isinstance(models, list)
+                and not provider_save_plan.filter_disabled_models(
+                    [name for name in models if isinstance(name, str) and name], llm_config
+                )
+            ):
                 self._show_missing_model_warning(setup_id=setup_id)
+            elif _model_name:
+                self._show_missing_model_warning(disabled=True)
             else:
                 self._show_missing_model_warning()
             return

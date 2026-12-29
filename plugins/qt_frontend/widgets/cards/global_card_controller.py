@@ -31,13 +31,16 @@ _controller: Optional["GlobalCardController"] = None
 
 def get_global_card_controller() -> Optional["GlobalCardController"]:
     """获取全局卡片控制器单例（依赖 TabManagerWindow 已创建）"""
-    global _controller
-    if _controller is None:
-        from ..tab_manager_window import TabManagerWindow
+    from PyQt5 import sip
 
-        tm = TabManagerWindow.get_instance()
-        if tm is None:
-            return None
+    from ..tab_manager_window import TabManagerWindow
+
+    global _controller
+    # 主窗口重建后旧设置卡和定时器都属于原窗口，不能把跳转请求交给它们。
+    tm = TabManagerWindow.get_instance()
+    if tm is None or sip.isdeleted(tm):
+        _controller = None
+    elif _controller is None or _controller._tab_manager is not tm:
         _controller = GlobalCardController(tm, tm._global_card_container)
     return _controller
 
@@ -348,18 +351,10 @@ class GlobalCardController:
         if not origin:
             return
         scope, tab_id = origin
-        tm, card = self._tab_manager, self._settings_popup
-
-        def resume():
-            from PyQt5 import sip
-
-            if sip.isdeleted(tm) or card is not self._settings_popup or not card.isHidden():
-                return
-            if tm._current_scope_key() == scope and not tm._tab_panel.active_titlebar_list_id:
-                tm.activate_registered_titlebar_tab(tab_id)
-
-        # 等关闭动画和整窗设置的显示状态都已交接。
-        QTimer.singleShot(0, resume)
+        # 在整窗设置交还布局前恢复来源，让主窗口一次完成覆盖层切页与宽度计算。
+        tm = self._tab_manager
+        if tm._current_scope_key() == scope and not tm._tab_panel.active_titlebar_list_id:
+            tm.activate_registered_titlebar_tab(tab_id)
 
     def toggle_settings(self):
         """切换设置卡片的显示"""
@@ -393,6 +388,8 @@ class GlobalCardController:
         self.ensure_settings_popup()
         if self._settings_popup.isHidden():
             self._remember_settings_origin()
+            # 整窗接管推迟到下一帧。先结束旧表单，避免接管时取消本次指定的模板或编辑页。
+            self._settings_popup._reset_inline_on_reopen()
         # 先切页再显示：已打开时切 tab 不闪；show_card 只开不关（原 toggle_card 语义
         # 会在「设置卡已打开」时把跳转点击吞成关闭，用户被迫点两次）
         if initial_tab:

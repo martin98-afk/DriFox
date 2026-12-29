@@ -11,8 +11,11 @@ from unittest.mock import patch
 import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-PLUGIN_DIR = _REPO_ROOT / ".drifox" / "plugins" / "gateway-feishu" / "gateways"
-_ADAPTER_FILE = PLUGIN_DIR / "feishu.py"
+_PLUGIN = _REPO_ROOT / ".drifox" / "plugins" / "gateway-feishu"
+# 新版 IM 适配器使用 services 入口，保留对旧版 gateways 目录的验证。
+_ADAPTER_FILE = _PLUGIN / "services" / "feishu.py"
+if not _ADAPTER_FILE.is_file():
+    _ADAPTER_FILE = _PLUGIN / "gateways" / "feishu.py"
 
 
 def _plugin_has_cardkit() -> bool:
@@ -37,7 +40,7 @@ def load_adapter_cls():
     # 已安装插件的旧 SDK 由扩展宿主按目录绑定，不污染解释器的全局导入。
     spec = importlib.util.spec_from_file_location("feishu_mod", _ADAPTER_FILE)
     mod = importlib.util.module_from_spec(spec)
-    folder = PLUGIN_DIR.parent
+    folder = _PLUGIN
     with patch.object(app_paths, "get_app_data_dir", return_value=str(folder.parent.parent)):
         legacy_sdk.bind_imports(mod, folder)
         try:

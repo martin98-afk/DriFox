@@ -104,3 +104,26 @@ def test_wrapping_still_grows_height(_qapp):
     expected = 8 + 3 * 26 + 2 * 6 + 2  # 3 行 + 2 个行间距 + 上下 margins
     assert hint.height() == expected, f"6 个 chip 在 460 宽下应排 3 行，实际 {hint.height()} != {expected}"
     container.close()
+
+
+@pytest.mark.parametrize("balance, first_row", [(False, 7), (True, 4)])
+def test_wrap_welcome_tabs_without_reordering_or_moving_attachment_chips(qtbot, balance, first_row):
+    host = QWidget()
+    qtbot.addWidget(host)
+    flow = FlowLayout(host, spacing=6, balance_rows=balance)
+    tabs = []
+    for width in (55, 55, 55, 55, 87, 87, 55, 55):
+        tab = QWidget(host)
+        tab.setFixedSize(width, 28)
+        flow.addWidget(tab)
+        tabs.append(tab)
+    host.resize(510, 100)
+    host.show()
+    qtbot.waitUntil(lambda: tabs[-1].y() > tabs[0].y())
+    assert [t.y() for t in tabs] == [0] * first_row + [34] * (len(tabs) - first_row)
+    assert tabs == sorted(tabs, key=lambda t: (t.y(), t.x()))
+    assert all(t.geometry().right() < host.width() for t in tabs)
+    assert flow.heightForWidth(host.width()) == 62
+    host.resize(720, 100)
+    qtbot.waitUntil(lambda: all(t.y() == 0 for t in tabs))
+    assert flow.heightForWidth(host.width()) == 28

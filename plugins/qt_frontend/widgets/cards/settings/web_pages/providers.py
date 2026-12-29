@@ -224,6 +224,16 @@ STYLE = """/* 供应商统一页：列表 / 供应商墙 / 表单共用同一搜
 /* 表单视图：头 + 分区，全部随外层页面滚动 */
 .pr-form { display: flex; flex-direction: column; gap: 12px; }
 .pr-form-head { display: flex; align-items: center; gap: 9px; }
+/* 跳到模型后仍能直接保存或返回。表单与长清单各留一行，避免两个工具栏重叠。 */
+@media (min-height: 400px) {
+    .pr-form { --form-head-h: max(42px, 2.8em); }
+    .pr-form-head {
+        position: sticky; top: 0; z-index: 4; min-height: var(--form-head-h);
+        background: var(--surface); border-bottom: 1px solid var(--border);
+    }
+    .pr-form .models-toolbar.pinned { top: var(--form-head-h); }
+    .pr-form .models, .pr-form .pe-field, .pr-form .model-row { scroll-margin-top: var(--form-head-h); }
+}
 .pr-form-title {
     flex: 1; min-width: 0; margin: 0;
     font-size: 1.18em; font-weight: 650; color: var(--text);
@@ -781,6 +791,14 @@ function makeProviders(row) {
         back.addEventListener('click', () => { if (bridge) bridge.invoke('provider:inline_back'); });
         const save = el('button', 'action small pr-primary pr-form-save', '保存');
         save.type = 'button';
+        save.title = '保存当前配置 (Ctrl / ⌘ + S)';
+        save.setAttribute('aria-keyshortcuts', 'Control+S Meta+S');
+        form.addEventListener('keydown', e => {
+            if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || e.isComposing || e.keyCode === 229) return;
+            if (e.key?.toLowerCase() !== 's') return;
+            e.preventDefault();
+            if (!e.repeat) save.click();
+        });
         let addBeforeSave = null;
         save.addEventListener('click', () => {
             if (!bridge) return;
