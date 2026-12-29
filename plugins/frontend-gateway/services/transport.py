@@ -56,6 +56,14 @@ class _LocalServer(ThreadingHTTPServer):
 class _Handler(BaseHTTPRequestHandler):
     timeout = 10
 
+    def handle(self):
+        # 浏览器刷新或断网会提前关闭长轮询连接；退出请求线程并归还并发槽。
+        # 这不是会话执行失败，不能把正常断连当成服务端错误输出堆栈。
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+
     def log_message(self, format, *args):
         # 不把消息、凭据或请求路径输出到日志。
         pass
