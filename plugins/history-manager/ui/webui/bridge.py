@@ -24,12 +24,15 @@ from PyQt5.QtCore import QObject, QTimer, pyqtSlot
 from loguru import logger
 
 CHANNEL_OBJECT = "webui"
-_HISTORY_FIELDS = frozenset(
-    {
-        "id", "session_id", "title", "desc", "project", "branch", "team",
-        "members", "selected", "pinned", "state", "unread", "meta",
-    }
-)
+_HISTORY_FIELD_COUNT = 13
+
+
+def _fast_json(value):
+    """自定义对象仍交给原来的 default=str，避免更改日期或数据类的显示。"""
+    import orjson
+
+    options = orjson.OPT_PASSTHROUGH_DATACLASS | orjson.OPT_PASSTHROUGH_DATETIME | orjson.OPT_PASSTHROUGH_SUBCLASS
+    return orjson.dumps(value, option=options).decode()
 
 
 def _event_payload(name, data):
@@ -44,21 +47,25 @@ def _event_payload(name, data):
         # 自定义数组会与紧凑行的表示冲突，原样传整个快照。
         if type(row) is not dict:
             return data
-        if (
-            row.keys() == _HISTORY_FIELDS
-            and row["team"] == ""
-            and type(row["members"]) is list
-            and not row["members"]
-            and row["branch"] == ""
-            and row["selected"] is False
-            and row["pinned"] is False
-            and row["state"] == ""
-            and row["unread"] is False
-            and row["session_id"] == row["id"]
-        ):
-            packed.append((row["id"], row["title"], row["desc"], row["project"], row["meta"]))
-        else:
-            packed.append(row)
+        # 下方完整读取 13 个键。长度相等且全部命中就没有扩展字段，无需为每行比较键集合。
+        try:
+            if (
+                len(row) == _HISTORY_FIELD_COUNT
+                and row["team"] == ""
+                and type(row["members"]) is list
+                and not row["members"]
+                and row["branch"] == ""
+                and row["selected"] is False
+                and row["pinned"] is False
+                and row["state"] == ""
+                and row["unread"] is False
+                and row["session_id"] == row["id"]
+            ):
+                packed.append((row["id"], row["title"], row["desc"], row["project"], row["meta"]))
+                continue
+        except KeyError:
+            pass
+        packed.append(row)
     return {**data, "rows": packed, "packed": True}
 
 
@@ -85,11 +92,22 @@ class WebUIBridge(QObject):
             if not isinstance(payload, dict):
                 raise TypeError("RPC 参数必须是对象")
             value = self._page.rpc(method, payload)
-            if method == "data":
-                value = _event_payload("data", value)
+            compact = False
+            if method in ("data", "switch_tab", "filter_project"):
+                snapshot = _event_payload("data", value)
+                compact = snapshot is not value
+                value = snapshot
             elif method == "select" and isinstance(value, dict) and "data" in value:
-                value = {**value, "data": _event_payload("data", value["data"])}
-            return json.dumps({"ok": True, "value": value}, ensure_ascii=False, default=str)
+                snapshot = _event_payload("data", value["data"])
+                compact = snapshot is not value["data"]
+                value = {**value, "data": snapshot}
+            reply = {"ok": True, "value": value}
+            if compact:
+                try:
+                    return _fast_json(reply)
+                except (ImportError, TypeError):
+                    pass
+            return json.dumps(reply, ensure_ascii=False, default=str)
         except Exception as e:  # noqa: BLE001 - 任何失败都要回到 JS，否则 Promise 悬空
             logger.warning(f"[WebUI] RPC {method} 失败: {e}")
             return json.dumps({"ok": False, "error": str(e) or type(e).__name__}, ensure_ascii=False)
@@ -165,10 +183,8 @@ class WebUIBridge(QObject):
         self._queue.clear()
         # Servo 解析字符串再 JSON.parse 比大对象字面量快。保留中文原文，转义 JS 行分隔符。
         try:
-            import orjson
-
             # 外层是单个长字符串，标准库转义避免为最坏情况预留数倍输出缓冲。
-            quoted = json.dumps(orjson.dumps(batch).decode(), ensure_ascii=False)
+            quoted = json.dumps(_fast_json(batch), ensure_ascii=False)
             quoted = quoted.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
         except (ImportError, TypeError):
             # 历史数据中可能有孤立代理项、超大整数，沿用兼容编码。

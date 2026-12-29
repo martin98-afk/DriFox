@@ -2715,11 +2715,9 @@ class MessageCard(SimpleCardWidget):
         """
         if self.viewer is not None:
             return
-        width = self.__dict__.pop("_history_width", 0)
-        if width and width == self._last_synced_width:
-            self.viewer = PlainTextViewer(self._viewer_container, initial_cap=width - 24)
-        else:
-            self.viewer = PlainTextViewer(self._viewer_container)
+        # 沿用 sync_width 的量化结果。独立卡片尚无视口宽度时仍按原始内容测量。
+        width = self._last_synced_width
+        self.viewer = PlainTextViewer(self._viewer_container, initial_cap=width - 24 if width else None)
         self.viewer.contentHeightChanged.connect(self._update_height)
         self._viewer_layout.addWidget(self.viewer)
         if getattr(self, "_viewer_pending_text", None):
@@ -4360,7 +4358,7 @@ class MessageCard(SimpleCardWidget):
             self.blockSignals(False)
 
         # 宽度同步后触发 viewer 高度重算（CodeWebViewer 内容重排）
-        if not self._resize_preview_mode and hasattr(self.viewer, "update_height"):
+        if not self._resize_preview_mode and self.viewer is not None and hasattr(self.viewer, "update_height"):
             self.viewer.update_height()
 
     def set_resize_preview_mode(self, enabled: bool):

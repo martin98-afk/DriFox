@@ -445,12 +445,15 @@ def test_reply_tail_has_no_blank_band_after_process_folds(ui_app, qtbot, compact
 
         strip = view.grab(QRect(0, view.height() - 36, min(240, view.width()), 34)).toImage()
         assert not strip.isNull()
-        bg = strip.pixelColor(0, 0).lightness()
-        assert any(
-            abs(strip.pixelColor(x, y).lightness() - bg) > 30
-            for y in range(0, strip.height(), 2)
-            for x in range(0, strip.width(), 2)
-        )
+        # 离屏抓图可能保留透明背景。深色字形与透明黑的亮度接近，覆盖率仍明显不同。
+        bg = strip.pixelColor(0, 0)
+        ink = 0
+        for y in range(0, strip.height(), 2):
+            for x in range(0, strip.width(), 2):
+                pixel = strip.pixelColor(x, y)
+                if abs(pixel.alpha() - bg.alpha()) > 128 or abs(pixel.lightness() - bg.lightness()) > 30:
+                    ink += 1
+        assert ink >= 8, (ink, bg.getRgb())
 
     qtbot.waitUntil(tail_painted)
 

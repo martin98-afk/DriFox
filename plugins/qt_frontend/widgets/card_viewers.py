@@ -11352,7 +11352,7 @@ class CodeWebViewer(ServoView):
             self._svg_progress(0)
         if not live and (self._streaming or blocks[-1].get("type") != "text"):
             return blocks, active
-        index = active if live else len(blocks) - 1
+        index = active if live and active is not None else len(blocks) - 1
         source = blocks[index].get("text") or ""
         if live and index == len(blocks) - 1 and not blocks[index].get("_output_phase"):
             cache = self.__dict__.get("_chart_prefix")
@@ -11629,15 +11629,17 @@ class CodeWebViewer(ServoView):
             for block in (blocks if self._is_history else blocks[-1:])
             if block.get("type") == "text" and isinstance(block.get("text"), str)
         ]
+
         # 短代码也可能等待首次词法分析器初始化。普通短句仍同步直出，避免每条消息都排队。
+        def needs_worker(text: str) -> bool:
+            return "```" in text or "~~~" in text or (len(text) >= 4096 and CodeWebViewer._has_prose_markup(text))
+
         long_body = sum(len(block["text"]) for block in candidates) >= 12000
         snapshots = {}
         # 固定预排范围，防止超长会话在工作线程和 LRU 之间反复淘汰、重新派发。
         for block in candidates[: self._block_cache.capacity]:
             text = block["text"]
-            if not long_body and not (
-                "```" in text or "~~~" in text or (len(text) >= 4096 and CodeWebViewer._has_prose_markup(text))
-            ):
+            if not long_body and not needs_worker(text):
                 continue
             _, key = block_key(block, ctx, True)
             if key in snapshots or self._block_cache.get(key) is not None:
@@ -11648,6 +11650,11 @@ class CodeWebViewer(ServoView):
             snapshots[key] = text
         if not snapshots:
             return False
+        # 排除缓存命中与扩展块后，剩下的可能只是短句，此时不必等待工作线程。
+        if long_body and sum(map(len, snapshots.values())) < 12000:
+            long_body = False
+            if not any(map(needs_worker, snapshots.values())):
+                return False
         # 收尾紧接着清流式缓存，沿用独立的负序号，复用卡片或再次发送才作废。
         seq = self._render_seq if self._is_history else self._final_render_seq
         stamp = (seq, ctx, tuple(snapshots))
@@ -15058,12 +15065,13 @@ class PlainTextViewer(QWidget):
             self.text_edit.setTextCursor(home)
         except RuntimeError:
             pass
-        # [PERF P0] 文档排版宽无条件同步（原版行为，保留）：hide/滚动条翻转期间
-        # QTextEdit 不自动刷新排版宽，停留旧值会让增量高度读到错位排版
-        # （fuzz seed60/61 复现 h=216 vs need=101）。
-        vp_width = self.text_edit.viewport().width()
-        if vp_width > 0:
-            self.text_edit.document().setTextWidth(vp_width)
+        # 初次入列前 viewport 还只有 Qt 默认宽度。此时高度由独立文档按气泡限宽测量，
+        # 显示文档交给 QTextEdit 首次显示时排版，避免为临时窄宽排一遍全文。
+        # 已定型的气泡即使暂时隐藏也要同步，防止滚动条翻转后增量高度使用旧宽度。
+        if self._stream_base_w is not None or self.isVisible() or self._width_cap >= 100000:
+            vp_width = self.text_edit.viewport().width()
+            if vp_width > 0:
+                self.text_edit.document().setTextWidth(vp_width)
         self._schedule_update_height(incremental=True)
 
     def finish_streaming(self, keep_dock: bool = False, immediate: bool = True):
@@ -15145,11 +15153,14 @@ class PlainTextViewer(QWidget):
             self.text_edit.set_source(text)
             self._schedule_update_height(immediate=True)
             return
-        self._fill_document(self.text_edit.document())
+        assert self.text_edit is not None
+        doc = self.text_edit.document()
+        assert doc is not None
+        self._fill_document(doc)
         # 设置文档宽度以确保正确计算换行
-        vp_width = self.text_edit.viewport().width()
-        if vp_width > 0:
-            self.text_edit.document().setTextWidth(vp_width)
+        viewport = self.text_edit.viewport()
+        if viewport is not None and (vp_width := viewport.width()) > 0:
+            doc.setTextWidth(vp_width)
         # [P0-②裁决] set_text 是定型路径：同步落地高度（不走流式合并窗）
         self._schedule_update_height(immediate=True)
 
@@ -15258,6 +15269,8 @@ class PlainTextViewer(QWidget):
 
     def _update_height(self, incremental: bool = False):
         """宽度自适应 + 高度重算：气泡按未换行理想宽度收缩，不占满整行"""
+        if self.text_edit is None:
+            return
         # [PERF P0] 流式增量快速路径：append_chunk 后只更新高度（显示文档真实排版
         # 高度已增量就绪），跳过独立文档全量测量。失败自动落到下方全量主体。
         if incremental and self._try_incremental_height():

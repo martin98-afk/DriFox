@@ -7,7 +7,7 @@
 所有卡片宽度，实测 30 张卡冻结主线程 44~132ms（约 1.4ms/张），
 表现为「动画放完后界面顿一下」。
 修复：拆为 分帧宽度同步（``_process_sync_width_batch``，每批
-``_SYNC_WIDTH_BATCH`` 张、批间 singleShot(0) 让出主线程）→
+至多 ``_SYNC_WIDTH_BATCH`` 张，或耗时达到预算后让出主线程）→
 ``_begin_restore_chain``（原第二阶段恢复链，epoch 令牌约束不变）。
 
 本文件验证分帧链的调度行为与竞态语义（不依赖真实 WebEngine）。
@@ -62,7 +62,10 @@ def _make_window(n_cards: int) -> tuple:
 
 
 def _capture_singleshoot(monkeypatch):
-    """捕获 QTimer.singleShot 调用，返回 (records, trigger_all)。"""
+    """模拟轻量卡片，固定计时以单独验证张数上限和调度顺序。"""
+    timer = MagicMock()
+    timer.elapsed.return_value = 1
+    monkeypatch.setattr("plugins.qt_frontend.main_widget.QElapsedTimer", lambda: timer)
     records: list[tuple[int, object]] = []
 
     def fake_single_shot(msec, callback):
@@ -95,7 +98,7 @@ def test_sync_all_dispatches_in_batches(qapp, monkeypatch):
         cb()
     assert win._sync_width_idx == 0
     assert win._sync_width_queue == []
-    win._begin_restore_chain.assert_called_once_with(6)
+    win._begin_restore_chain.assert_called_once_with(6, defer=False)
 
 
 def test_batch_size_bounded(qapp, monkeypatch):

@@ -6,11 +6,12 @@ from unittest.mock import Mock
 import pytest
 from PyQt5.QtCore import QSignalBlocker
 from PyQt5.QtGui import QTextCursor
-from PyQt5.QtWidgets import QWidget
+from PyQt5.QtWidgets import QScrollArea, QVBoxLayout, QWidget
 
 from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 from plugins.qt_frontend.widgets import bottom_input_area as composer
 from plugins.qt_frontend.widgets import draft_layout
+from plugins.qt_frontend.widgets.card_viewers import PlainTextViewer
 
 
 def test_replay_does_not_probe_or_overwrite_project(qtbot):
@@ -42,6 +43,50 @@ def test_replay_does_not_probe_or_overwrite_project(qtbot):
     host._get_current_worktree_path.assert_called_once_with()
     host._get_current_workdir.assert_called_once_with()
     assert session.metadata == {"project": "当前", "worktree_path": "/new", "workdir": "/new/sub"}
+
+
+@pytest.mark.parametrize("index", [None, 0])
+def test_user_bubble_measures_at_viewport_width(qtbot, qapp, monkeypatch, index):
+    area = QScrollArea()
+    qtbot.addWidget(area)
+    body = QWidget()
+    layout = QVBoxLayout(body)
+    area.setWidgetResizable(True)
+    area.setWidget(body)
+    area.resize(800, 640)
+    area.show()
+    qapp.processEvents()
+    host = Mock(chat_scroll_area=area, chat_container=body)
+    host.session_manager.get_current_session.return_value = None
+    host._get_current_user_round_index.return_value = 0
+
+    def sync(card):
+        OpenAIChatToolWindow._sync_single_card_width(host, card)
+
+    def add(card, insert_index=None):
+        layout.addWidget(card)
+        card.show()
+        sync(card)
+
+    host._sync_single_card_width = sync
+    host._add_chat_widget = add
+    widths = []
+    measure = PlainTextViewer._measure_document
+
+    def track(viewer):
+        widths.append(viewer._width_cap)
+        return measure(viewer)
+
+    monkeypatch.setattr(PlainTextViewer, "_measure_document", track)
+    text = "这是一段需要自动换行的长提问 🦊 0123456789 " * 120
+    card = OpenAIChatToolWindow._append_user_message(host, text, user_round_index=index, scroll=False)
+    viewer = card.viewer
+    assert widths == [viewer._width_cap] and 0 < widths[0] < area.width()
+    qapp.processEvents()
+    edit = viewer.text_edit
+    assert edit.toPlainText() == text
+    assert edit.document().textWidth() == edit.viewport().width()
+    assert edit.verticalScrollBar().value() == 0 < edit.verticalScrollBar().maximum()
 
 
 @pytest.fixture

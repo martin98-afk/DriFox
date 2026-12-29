@@ -49,6 +49,8 @@ def canonical(payloads):
 
 
 class CaptureTrial(Trial):
+    payloads: list[dict]
+
     def reply(self, body):
         self.payloads.append(body)
         return super().reply(body)
@@ -191,7 +193,8 @@ def compare(base, repeats, long_steps, faults):
                     )
             else:
                 require(not calls, "内置路径调用了 Fox")
-            require(output.first_text is not None, "缺失流式文本")
+            if output.first_text is None:
+                raise AssertionError("缺失流式文本")
             row = dict(
                 runtime=key, elapsed_ms=elapsed / 1e6, cpu_ms=cpu / 1e6, first_text_ms=(output.first_text - start) / 1e6
             )

@@ -6,6 +6,7 @@ from time import perf_counter
 import pytest
 from PyQt5.QtCore import QObject, Qt, pyqtSignal
 
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 from plugins.qt_frontend.widgets.render.block_render import render_blocks
 from plugins.qt_frontend.widgets.render.blocks import RenderCtx
@@ -33,7 +34,14 @@ class _Reply(QObject):
         self._block_cache = BlockCache()
         self.slices = []
         self.result = None
-        self.historyTextDone.connect(self._on_history_text_done, Qt.ConnectionType.QueuedConnection)
+        # PyQt5 自带的存根漏掉了 connect 的第二个参数。保持和生产环境相同的队列连接。
+        self.historyTextDone.connect(self._receive, Qt.ConnectionType.QueuedConnection)  # pyright: ignore[reportCallIssue]
+
+    def _receive(self, future):
+        start = perf_counter()
+        self._on_history_text_done(future)
+        self.returned = perf_counter()
+        self.slices.append(1000 * (self.returned - start))
 
     def _v2_render_ctx(self):
         return RenderCtx()
@@ -50,6 +58,8 @@ class _Reply(QObject):
 @pytest.mark.parametrize("history", [True, False], ids=["history", "finish"])
 @pytest.mark.parametrize("kind", ["code", "formatted"])
 def test_reply_main_thread_slices(qtbot, history, kind):
+    # 主窗口加载时已创建插件注册表。此处只计卡片的工作，保留首次高亮开销。
+    UIPluginRegistry.get_instance()
     peaks, totals = [], []
     for n in range(0 if history else 10, 9 if history else 19):
         if kind == "code":

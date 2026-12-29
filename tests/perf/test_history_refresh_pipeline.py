@@ -64,6 +64,37 @@ def _pipeline(monkeypatch, tmp_path):
     return web, manager, page, scripts, refresh
 
 
+def test_history_snapshot_rpc(monkeypatch, tmp_path):
+    """完整 RPC 从已预热的历史索引到返回字符串。项目筛选、重取和从归档返回共用它。"""
+    import json
+
+    bridge = import_module("plugins.history-manager.ui.webui.bridge").WebUIBridge
+    web, _manager, page = _sidebar(monkeypatch, tmp_path)
+    page.rpc = lambda method, args: getattr(web.HistoryPage, "rpc_" + method)(page, **args)
+    stub = SimpleNamespace(_page=page)
+    page._data()
+    for method in ("filter_project", "switch_tab", "data"):
+        times = []
+        for i in range(13):
+            if method == "switch_tab":
+                page._tab = "archived"
+            args = json.dumps({"value": f"项目{i}"} if method == "filter_project" else {})
+            start = perf_counter()
+            reply = bridge.call(stub, method, args)
+            times.append((perf_counter() - start) * 1000)
+            envelope = json.loads(reply)
+            assert envelope["ok"]
+            snapshot = envelope["value"]
+            assert snapshot["rev"] == page._ui_rev and snapshot["tab"] == "history"
+            if method == "filter_project":
+                assert snapshot["filter"] == f"项目{i}"
+            rows = snapshot["rows"]
+            assert len(rows) == 5000
+            assert rows[0]["id"] == "s0" and rows[0]["selected"]
+            assert (rows[-1][0] if isinstance(rows[-1], list) else rows[-1]["id"]) == "s4999"
+        print(f"rpc {method} median_ms={median(times[2:]):.3f} bytes={len(reply.encode())}")
+
+
 def test_history_refresh_pipeline(monkeypatch, tmp_path):
     web, manager, page, scripts, refresh = _pipeline(monkeypatch, tmp_path)
     tick = time()

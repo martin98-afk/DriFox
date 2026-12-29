@@ -125,6 +125,32 @@ def test_ended_ids_kept_only_while_window_still_stale(monkeypatch):
     assert not ended
 
 
+def test_compact_rpc_preserves_fields_and_unknown_types(monkeypatch):
+    from datetime import datetime
+
+    bridge = import_module("plugins.history-manager.ui.webui.bridge").WebUIBridge
+    row = _fixture(monkeypatch, _records())._rows_cache[0][1]
+    # 每次删一个字段，再用扩展字段补齐原长度，不能误入紧凑路径。
+    custom = [dict({k: v for k, v in row.items() if k != key}, custom=key) for key in row]
+    data = {"tab": "history", "rows": [row] * 200 + custom}
+    stub = SimpleNamespace(_page=SimpleNamespace(rpc=lambda method, _: {"data": data} if method == "select" else data))
+    for key in ("data", "filter_project", "switch_tab", "select"):
+        reply = json.loads(bridge.call(stub, key, "{}"))
+        assert reply["ok"]
+        value = reply["value"]["data"] if key == "select" else reply["value"]
+        assert value["packed"] and value["rows"][0][0] == "s1"
+        assert value["rows"][200:] == custom
+    # 原有的 default=str 扩展类型和超大整数仍按兼容路径发送。
+    data["rows"].append(dict(row, stamp=datetime(2026, 12, 12, 12), number=2**90))
+    assert json.loads(bridge.call(stub, "data", "{}"))["value"]["rows"][-1] == {
+        **row,
+        "stamp": "2026-12-12 12:00:00",
+        "number": 2**90,
+    }
+    data["tab"] = "archived"
+    assert "packed" not in json.loads(bridge.call(stub, "switch_tab", "{}"))["value"]
+
+
 def test_bridge_bounds_suspended_queue_and_preserves_extension_fields(monkeypatch):
     bridge = import_module("plugins.history-manager.ui.webui.bridge")
     stub = SimpleNamespace(_ready=False, _queue={})
@@ -219,4 +245,14 @@ def test_servo_mixed_snapshot_and_coalesced_updates(qtbot, monkeypatch):
     page._bridge._queue["delta"]["fronts"][0]["drop"] = "wrong"
     page._bridge._flush_events()
     qtbot.waitUntil(lambda: js("state.rev") == page._ui_rev)
+    verify()
+    # 筛选项目和从归档返回也会直接获得整表，实际经过桥接层再检查完整模型。
+    js("filterProject('项目 P'); true")
+    qtbot.waitUntil(lambda: js("state.filter === '项目 P'"))
+    verify()
+    monkeypatch.setattr(web.HistoryPage, "_archived_rows", lambda self: [])
+    js("switchTab('archived'); true")
+    qtbot.waitUntil(lambda: js("state.tab === 'archived' && state.rows.length === 0"))
+    js("switchTab('history'); true")
+    qtbot.waitUntil(lambda: js("state.tab === 'history' && state.rows.length === 305"))
     verify()

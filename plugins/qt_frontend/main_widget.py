@@ -10966,7 +10966,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 幂等：只在第一越过边界时启动一次；收尾时若尚未越过（全离屏等极端分布）则补启动。
         if not self._restore_chain_started and self._sync_width_idx >= self._sync_visible_boundary:
             self._restore_chain_started = True
-            self._begin_restore_chain(epoch)
+            # 宽度同步已用完时间时，避免在同一回调里继续唤醒复杂卡片。
+            self._begin_restore_chain(epoch, defer=timer.elapsed() >= _RESIZE_WORK_MS)
         if end < len(queue):
             # 慢批次等一次事件循环处理输入和绘制，快批次仍可立即续上。
             delay = 1 if timer.elapsed() >= _RESIZE_WORK_MS else 0
@@ -10979,7 +10980,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._restore_chain_started = True
             self._begin_restore_chain(epoch)
 
-    def _begin_restore_chain(self, epoch: int):
+    def _begin_restore_chain(self, epoch: int | None, *, defer: bool = False):
         """第二阶段：恢复**视口内**卡片 viewer（触发 GPU 分配故需摊平）。
 
         🐛 竞态修复（窗口拖拽时部分卡片永久空白的根因）：
@@ -11029,11 +11030,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._restore_batch_idx = 0
         self._restore_visible_count = len(visible_cards)
         self._restore_batch_size = _RESTORE_BATCH_INIT
-        if self._restore_queue:
-            self._process_restore_batch(epoch)
-        else:
+        if not visible_cards:
             # 刚检查过当前布局，期间没有分帧或回调，无需再次扫描。
             self._end_resize_cycle(check_leftovers=False)
+        elif defer:
+            QTimer.singleShot(1, lambda: self._process_restore_batch(epoch))
+        else:
+            self._process_restore_batch(epoch)
 
     def _ensure_height_batch(self) -> "HeightCommitBatch | None":
         """惰性创建高度批量提交器（需要 chat_scroll_area 已构建）。"""
@@ -17905,19 +17908,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._reload_ctx_sid = sid
             return
         ring = self.__dict__.get("context_usage_ring")
-        if self.__dict__.get("_reload_ctx_inflight_sid") == sid and (
-            not ring or self.__dict__.get("_ctx_usage_inflight")
-        ):
+        inflight = self.__dict__.get("_ctx_usage_inflight", False)
+        if self.__dict__.get("_reload_ctx_inflight_sid") == sid and (not ring or inflight):
             return
         self._reload_ctx_gen = self.__dict__.get("_reload_ctx_gen", 0) + 1
         gen = self._reload_ctx_gen
         self._reload_ctx_inflight_sid = sid
         if ring:
             # 首屏建卡通常先于圆环刷新。已有同一版本的任务时只登记回填，不触发强制重算。
-            if (
-                not self.__dict__.get("_ctx_usage_inflight")
-                or self._ctx_usage_revision != self._context_usage_revision(session)
-            ):
+            if not inflight or self._ctx_usage_revision != self._context_usage_revision(session):
                 self._refresh_context_usage_indicator(force=True)
             return
 
@@ -19943,10 +19942,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         card._round_index = user_round_index
         if live:
             card._question_live_round = user_round_index
-        elif self.chat_container.__dict__.get("_session_rows") and isinstance(content, str) and not image_attachments:
-            # 先按真实视口同步卡片，懒建气泡时直接使用同一宽度。插入后仍按原路径校正。
+        if isinstance(content, str) and not image_attachments and not card._user_quote:
+            # 新提问和回放都先按视口限宽，避免先按无限宽排版再折行。入列后仍按实况校正。
             self._sync_single_card_width(card)
-            card._history_width = card._last_synced_width
         # 图片附件预览：正文下方缩略图条（恢复会话时 content 为 multimodal list，
         # 传入作路径失效兑底；发送当下 content 是纯文本，路径必然有效）
         # 不再以 image_attachments 非空为前提：修复前落库的历史消息（插话等）

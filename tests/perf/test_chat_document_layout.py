@@ -5,7 +5,6 @@ from time import perf_counter
 
 import pytest
 from PyQt5.QtCore import QCoreApplication, QEvent, Qt
-from PyQt5.QtTest import QTest
 
 from plugins.qt_frontend.widgets.bottom_input_area import SendableTextEdit
 from plugins.qt_frontend.widgets.message_card import MessageCard
@@ -14,7 +13,7 @@ pytestmark = pytest.mark.perf
 
 
 @pytest.mark.parametrize("count", [12, 80])
-def test_inline_attachments(qapp, qtbot, count):
+def test_inline_attachments(qapp, count):
     names = [f"日志{i:03}.txt" for i in range(count)]
     paths = [f"src/{name}" for name in names]
     raw = "对比 " + " ".join(f"[[{name}]]" for name in names)
@@ -25,6 +24,7 @@ def test_inline_attachments(qapp, qtbot, count):
         card.set_input_attachments(raw, paths, [], "对比 " + " ".join(paths))
         card.finish_streaming()
         viewer = card.viewer
+        assert viewer is not None
         viewer.set_width_cap(640)
         card.show()
         qapp.processEvents()
@@ -33,7 +33,9 @@ def test_inline_attachments(qapp, qtbot, count):
             viewer.set_width_cap(width)
         end = perf_counter()
         timings.append(((built - start) * 1000, (end - built) * 100))
-        assert viewer.text_edit.document().toRawText().count("\ufffc") == count
+        assert viewer.text_edit is not None
+        doc = viewer.text_edit.document()
+        assert doc is not None and doc.toRawText().count("\ufffc") == count
         assert viewer.get_plain_text() == "对比 " + " ".join(names)
         card.close()
         card.deleteLater()
@@ -53,12 +55,15 @@ def test_restore_formatted_log(qapp, qtbot, space):
         qapp.processEvents()
         text = (f"第{i}轮{space}中文日志🥕 0123456789 abcdefghijklmnopqrstuvwxyz\n" * 5000) + "汇总"
         edit.load_history([text])
+        viewport = edit.viewport()
+        assert viewport is not None
         start = perf_counter()
-        QTest.keyClick(edit, Qt.Key.Key_Up)
-        assert not edit.viewport().grab().isNull()
+        qtbot.keyClick(edit, Qt.Key.Key_Up)
+        assert not viewport.grab().isNull()
         times.append((perf_counter() - start) * 1000)
-        assert edit.document().toRawText().replace("\u2029", "\n") == text
-        assert edit.textCursor().atEnd() and edit.cursorRect().intersects(edit.viewport().rect())
+        doc = edit.document()
+        assert doc is not None and doc.toRawText().replace("\u2029", "\n") == text
+        assert edit.textCursor().atEnd() and edit.cursorRect().intersects(viewport.rect())
         edit.hide()
     print(f"5000 行草稿 {space!r} 首帧中位 {median(times):.2f} ms，最慢 {max(times):.2f} ms")
 
@@ -109,7 +114,9 @@ def test_chat_resize_work(qapp, qtbot, monkeypatch):
                 start = perf_counter()
                 fn()
                 periods.append((perf_counter() - start) * 1000)
-        expected = user_bubble_target_width(area.viewport().width()) & ~3
+        viewport = area.viewport()
+        assert viewport is not None
+        expected = user_bubble_target_width(viewport.width()) & ~3
         assert all(card._last_synced_width == expected for card in cards)
         assert not win._restore_queue and not win._sync_width_queue
         peak.append(max(periods))

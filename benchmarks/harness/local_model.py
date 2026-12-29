@@ -178,9 +178,11 @@ def isolated_backend(work, server):
     backend = _init_headless_backend(
         str(work), model_override="local-test", api_base_override=server.url, api_key_override="local-test"
     )
-    require(backend is not None, "启动失败")
-    storage = backend.get_session_storage()
+    if backend is None:
+        raise AssertionError("启动失败")
+    storage = None
     try:
+        storage = backend.get_session_storage()
         yield backend
     finally:
         try:

@@ -1153,7 +1153,7 @@ def main() -> int:
 
     render_settings = apply_render_env(default_config_path())
 
-    from PyQt5.QtCore import QCoreApplication, Qt
+    from PyQt5.QtCore import QCoreApplication, QEvent, Qt
     from PyQt5.QtWidgets import QApplication, QWidget
 
     if render_settings.get("use_open_gles", True):
@@ -1351,6 +1351,11 @@ def main() -> int:
             tm.cleanup()
         except Exception:  # noqa: BLE001 — 清理失败不掩盖测量结果
             traceback.print_exc()
+        finally:
+            # 探针只运行局部事件循环。像桌面退出一样，在 Qt 运行时仍存活时销毁窗口和渲染视图。
+            tm.deleteLater()
+            page.deleteLater()
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
     set_result_tag(args.tag or None)
     if args.instrument_layout:

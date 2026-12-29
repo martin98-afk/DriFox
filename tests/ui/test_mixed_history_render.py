@@ -82,6 +82,8 @@ def test_short_code_leaves_event_loop_free(ui_app, qtbot, monkeypatch, history):
             messages = _make_messages(1, False)
             messages[1]["content"] = text
             chat._switch_to_session_by_id(_seed_history(chat, messages, "short-code"))
+            qtbot.waitUntil(started.is_set, timeout=15000)
+            card = chat._batch_cards[-1][-1]
         else:
             card = chat._append_assistant_message()
             card.start_streaming_anim()
@@ -89,9 +91,7 @@ def test_short_code_leaves_event_loop_free(ui_app, qtbot, monkeypatch, history):
             qtbot.waitUntil(lambda: bool(card.viewer and card.viewer._is_js_ready and card.viewer._v2_last))
             card.append_text(text)
             card.finish_streaming()
-        qtbot.waitUntil(started.is_set, timeout=15000)
-        if history:
-            card = chat._batch_cards[-1][-1]
+            qtbot.waitUntil(started.is_set, timeout=15000)
         viewer = card.viewer
         assert viewer.__dict__.get("_history_text_job")
         QTimer.singleShot(0, release.set)

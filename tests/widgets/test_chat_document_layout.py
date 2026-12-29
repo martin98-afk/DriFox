@@ -19,7 +19,9 @@ def test_inline_replacement_is_one_edit_and_one_measurement(qapp, qtbot, monkeyp
     qtbot.addWidget(viewer)
     viewer.show()
     qapp.processEvents()
+    assert viewer.text_edit is not None
     doc = viewer.text_edit.document()
+    assert doc is not None
     changes = []
     doc.contentsChanged.connect(lambda: changes.append(doc.toRawText()))
     measure = Mock(wraps=viewer._measure_document)
@@ -51,7 +53,8 @@ def test_long_user_bubble_with_separate_attachment_uses_viewport(qtbot):
     assert viewer.text_edit.selected_source() == text
     viewer.set_text("查看 data.md", segments=[("查看 ", None), ("data.md", "src/data.md")])
     assert not isinstance(viewer.text_edit, LongMessageEdit)
-    assert viewer.text_edit.document().toRawText() == "查看 \ufffc"
+    doc = viewer.text_edit.document()
+    assert doc is not None and doc.toRawText() == "查看 \ufffc"
 
 
 def test_file_pill_reuses_effective_width_only(qapp):
@@ -83,11 +86,13 @@ def test_log_recovery_does_not_reuse_normalized_text(qapp, qtbot, separator):
     normalized = text.replace("\xa0", " ").replace("\u2028", "\n")
     edit.load_history([text, normalized + "，已检查"])
     doc = edit.document()
+    viewport = edit.viewport()
+    assert doc is not None and viewport is not None
     for expected in [text, normalized + "，已检查"]:
         qtbot.keyClick(edit, Qt.Key.Key_Up)
         assert not doc.begin().isVisible() and doc.lastBlock().isVisible()
         assert doc.toRawText().replace("\u2029", "\n") == expected
-        assert edit.textCursor().atEnd() and edit.cursorRect().intersects(edit.viewport().rect())
+        assert edit.textCursor().atEnd() and edit.cursorRect().intersects(viewport.rect())
         assert not doc.isModified() and not doc.isUndoAvailable()
     qtbot.waitUntil(lambda: doc.begin().isVisible(), timeout=5000)
     assert edit.toPlainText() == normalized + "，已检查"
@@ -111,12 +116,14 @@ def test_resize_stops_after_expensive_card_and_resumes_once(qapp, monkeypatch):
     for _ in range(20):
         if not queue:
             break
-        before = sum(len(c.preview_calls) for c in cards)
+        before = sum(c.sync_width.call_count + len(c.preview_calls) for c in cards)
         queue.pop(0)()
-        assert sum(len(c.preview_calls) for c in cards) - before <= 1
+        # 最后一张宽度同步用完时间后，首张占位卡也要让到下次回调。
+        assert sum(c.sync_width.call_count + len(c.preview_calls) for c in cards) - before <= 1
     assert not queue
     assert all(c.sync_width.call_count == 1 for c in cards)
     assert [c.preview_calls for c in cards] == [[False], [], [False], [False], [False], [False]]
+    assert isinstance(win._end_resize_cycle, Mock)
     win._end_resize_cycle.assert_called_once()
 
 
@@ -134,14 +141,15 @@ def test_reentering_viewport_preserves_user_width_constraints(qapp, qtbot, monke
     header = card._identity_header
     assert header is not None
     original = header.width()
+    setters = []
     for widget in (card, header):
         for method in ("setMinimumWidth", "setMaximumWidth", "setFixedWidth"):
-            monkeypatch.setattr(widget, method, Mock(wraps=getattr(widget, method)))
+            setter = Mock(wraps=getattr(widget, method))
+            setters.append(setter)
+            monkeypatch.setattr(widget, method, setter)
     card.sync_width(force=True, target_width=720)
-    for widget in (card, header):
-        widget.setMinimumWidth.assert_not_called()
-        widget.setMaximumWidth.assert_not_called()
-        widget.setFixedWidth.assert_not_called()
+    for setter in setters:
+        setter.assert_not_called()
     header._name_label.setText("很长的用户名称" * 6)
     qapp.processEvents()
     card.sync_width(force=True, target_width=720)

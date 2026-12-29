@@ -87,8 +87,7 @@ def test_digest_snapshot_residency(kind):
         if own_trace:
             tracemalloc.stop()
     print(
-        f"{kind} cold_ms={median(cold[1:]):.3f} append_ms={median(append[1:]):.3f} "
-        f"retained_mib={retained / _MIB:.3f}"
+        f"{kind} cold_ms={median(cold[1:]):.3f} append_ms={median(append[1:]):.3f} retained_mib={retained / _MIB:.3f}"
     )
     # 不能以关闭缓存换取低常驻值。旧版在本机两组均保留了 16 MiB 以上的分配。
     assert all(item is not None for item in repo._digest_snapshot["bench"][0])

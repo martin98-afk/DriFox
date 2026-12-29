@@ -84,6 +84,26 @@ def test_card_poll(store, card):
         assert result == expected
     print(f"with_task_store_ms={median(samples):.3f}")
 
+    # 连续轮询保留最后一次页面快照，包含任务表反序列化和全线程合并。
+    def refresh():
+        nonlocal tail
+        tail = task.get(first)["logs"]
+        card._logs = poll(facade)
+        assert card._logs == expected
+
+    tracemalloc.start()
+    try:
+        for _ in range(10):
+            refresh()
+        warmed = tracemalloc.get_traced_memory()[0]
+        for _ in range(1000):
+            refresh()
+        growth = tracemalloc.get_traced_memory()[0] - warmed
+    finally:
+        tracemalloc.stop()
+    print(f"polls=1000 retained_delta_bytes={growth}")
+    assert growth < peaks["full"] // 10
+
 
 @pytest.mark.perf
 @pytest.mark.parametrize("count", [200, pytest.param(4800, marks=pytest.mark.perf_long)])
