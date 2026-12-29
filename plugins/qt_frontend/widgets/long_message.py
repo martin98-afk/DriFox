@@ -52,12 +52,12 @@ def _wrap_paragraph(line: str, offset: int, breaks: list[int]) -> str:
     """优先在可换行处拆段，连续长串退到字素边界。Qt 的位置单位是 UTF-16。"""
     if len(line) <= _BLOCK_UNITS:
         return line
-    raw = line.encode("utf-16-le")
+    raw = None if line.isascii() else line.encode("utf-16-le")
     words = QTextBoundaryFinder(QTextBoundaryFinder.Line, line)
-    clusters = QTextBoundaryFinder(QTextBoundaryFinder.Grapheme, line)
+    clusters = None
     parts = []
     pos = next_word = 0
-    size = len(raw) // 2
+    size = len(line) if raw is None else len(raw) // 2
     while size - pos > _BLOCK_UNITS:
         limit = pos + _BLOCK_UNITS
         end = -1
@@ -68,7 +68,12 @@ def _wrap_paragraph(line: str, offset: int, breaks: list[int]) -> str:
                 # 超长连续标识符中避免每个分块都从限位一路倒查到开头。
                 words.setPosition(limit)
                 next_word = words.toNextBoundary()
-        if end < limit - 128:
+        # 换行已归一化并拆开，纯 ASCII 段内每个字符都是独立字素。
+        if end < limit - 128 and raw is None:
+            end = limit
+        elif end < limit - 128:
+            if clusters is None:
+                clusters = QTextBoundaryFinder(QTextBoundaryFinder.Grapheme, line)
             clusters.setPosition(limit)
             end = limit if clusters.isAtBoundary() else clusters.toPreviousBoundary()
             if end <= pos:
@@ -76,11 +81,11 @@ def _wrap_paragraph(line: str, offset: int, breaks: list[int]) -> str:
                 end = clusters.toNextBoundary()
         if not pos < end < size:
             break
-        parts.append(raw[2 * pos : 2 * end])
+        parts.append(line[pos:end] if raw is None else raw[2 * pos : 2 * end].decode("utf-16-le"))
         breaks.append(offset + end)
         pos = end
-    parts.append(raw[2 * pos :])
-    return b"\n\x00".join(parts).decode("utf-16-le")
+    parts.append(line[pos:] if raw is None else raw[2 * pos :].decode("utf-16-le"))
+    return "\n".join(parts)
 
 
 class LongMessageEdit(QPlainTextEdit):
@@ -107,15 +112,34 @@ class LongMessageEdit(QPlainTextEdit):
         return text.replace("\r\n", "\n").replace("\r", "\n").replace("\u2029", "\n")
 
     def _display(self, text: str, offset: int) -> str:
-        lines = text.split("\n")
-        if not any(len(line) > _BLOCK_UNITS for line in lines):
-            return text
+        # 一次跳过整个窗口内的完整短行，只为确实需要拆段的行计算 Qt 坐标。
         first = len(self.breaks)
-        for i, line in enumerate(lines):
-            lines[i] = _wrap_paragraph(line, offset, self.breaks)
-            offset += len(line.encode("utf-16-le")) // 2 + 1
+        parts = []
+        start = copied = 0
+        while len(text) - start > _BLOCK_UNITS:
+            newline = text.rfind("\n", start, start + _BLOCK_UNITS + 1)
+            if newline >= 0:
+                start = newline + 1
+                continue
+            end = text.find("\n", start + _BLOCK_UNITS + 1)
+            if end < 0:
+                end = len(text)
+            prefix = text[copied:start]
+            parts.append(prefix)
+            offset += len(prefix) if prefix.isascii() else len(prefix.encode("utf-16-le")) // 2
+            line = text[start:end]
+            parts.append(_wrap_paragraph(line, offset, self.breaks))
+            if end == len(text):
+                copied = end
+                break
+            offset += len(line) if line.isascii() else len(line.encode("utf-16-le")) // 2
+            copied = end
+            start = end + 1
+        if not parts:
+            return text
         self.display_breaks.extend(start + i for i, start in enumerate(self.breaks[first:], first))
-        return "\n".join(lines)
+        parts.append(text[copied:])
+        return "".join(parts)
 
     def set_source(self, text: str):
         self.source = self._normalize(text)

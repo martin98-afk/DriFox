@@ -1,6 +1,5 @@
 """聊天视口左侧的提问刻度和单轮预览。"""
 
-from collections import Counter
 from hashlib import blake2s
 from typing import cast
 
@@ -14,14 +13,27 @@ from .edge_navigator import EdgeNavigator
 
 
 class QuestionPreview:
-    __slots__ = ("_excerpt", "_format_title", "_title", "key", "replies")
+    __slots__ = ("_excerpt", "_format_title", "_title", "key", "_replies")
 
     def __init__(self, title, key, replies=None, *, format_title=False):
         self._title = title
         self._format_title = format_title
         self.key = key
-        self.replies = [] if replies is None else replies
+        self._replies = replies
         self._excerpt = None
+
+    @property
+    def replies(self):
+        # 多数提问只有一段纯文本回复，浏览或追加第二段时再创建可变列表。
+        if self._replies is None:
+            self._replies = []
+        elif type(self._replies) is str:
+            self._replies = [self._replies]
+        return self._replies
+
+    @replies.setter
+    def replies(self, value):
+        self._replies = value
 
     @property
     def title(self):
@@ -118,26 +130,32 @@ def locate_question_batch(batches, key, *, batch_index: QuestionBatchIndex | Non
                 identity, _ = question_identity(msg)
                 if f"{identity}/1" == key:
                     return index
-    occurrences = Counter()
+    # 同秒连发或没有时间戳的旧记录，仅统计目标指纹，不保存沿途所有提问。
+    target, _, ordinal = key.rpartition("/")
+    stamp = target.rpartition("/")[0]
+    occurrence = 0
+    user_turn_id = engine_messages.user_turn_id
+    is_hook = engine_messages.is_hook_message
     for index, batch in enumerate(batches):
         if not batch or batch[0].get("role") != "user":
             continue
         message = batch[0]
         # 先按时间戳排除，避免为整段历史检查内容标签和重算哈希。
-        if not key.startswith(f"{message.get('ts_ms') or message.get('timestamp', '')}/"):
+        if str(message.get("ts_ms") or message.get("timestamp", "")) != stamp:
             continue
-        if engine_messages.user_turn_id(message) or engine_messages.is_hook_message(message):
+        if user_turn_id(message) or is_hook(message):
             continue
         identity, _ = question_identity(message)
-        occurrences[identity] += 1
-        if f"{identity}/{occurrences[identity]}" == key:
-            return index
+        if identity == target:
+            occurrence += 1
+            if str(occurrence) == ordinal:
+                return index
     return None
 
 
 def question_previews(messages):
     rows = []
-    occurrences = Counter()
+    occurrences = {}
     orphan = False
     # 一次快照只解析一次服务成员，下次刷新仍从能力池取最新实现。
     is_hook = engine_messages.is_hook_message
@@ -160,13 +178,18 @@ def question_previews(messages):
                 key = f"turn:{turn_id}"
             else:
                 identity, text = question_identity(msg)
-                occurrences[identity] += 1
-                key = f"{identity}/{occurrences[identity]}"
+                occurrence = occurrences.get(identity, 0) + 1
+                occurrences[identity] = occurrence
+                key = f"{identity}/{occurrence}"
             # 纯文本沿用消息中的字符串；多模态转换出的临时长文本只保留标题所需前缀。
             source = text if isinstance(content, str) else text[:181]
             rows.append(QuestionPreview(source, key, format_title=True))
-        elif role == "assistant" and rows and not orphan and msg.get("content"):
-            rows[-1].replies.append(msg["content"])
+        elif role == "assistant" and rows and not orphan and (reply := msg.get("content")):
+            row = rows[-1]
+            if row._replies is None and type(reply) is str:
+                row._replies = reply
+            else:
+                row.replies.append(reply)
     return rows
 
 

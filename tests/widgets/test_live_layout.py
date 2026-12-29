@@ -138,3 +138,41 @@ layout.addWidget(self.run)"""
         live_ui.refresh([build(code, "")], undo)
         undo.commit()
     assert not panel._live_insertions and not hasattr(panel, "run") and panel.layout().count() == 1
+
+
+def test_existing_local_and_inline_captions_keep_identity_and_roll_back(qtbot):
+    panel = Panel()
+    qtbot.addWidget(panel)
+    action = QPushButton("Run", panel)
+    action.clicked.connect(panel.on_click)
+    caption = QLabel("Caption", panel)
+    panel.layout().insertWidget(0, action)
+    panel.layout().insertWidget(1, caption)
+    before = """action = QPushButton("Run", self)
+action.clicked.connect(self.on_click)
+layout.addWidget(action)
+layout.addWidget(QLabel("Caption", self))"""
+    after = before.replace("Run", "Go").replace("Caption", "Title")
+    for commit in (False, True):
+        with ReloadTransaction() as undo:
+            live_ui.refresh([build(before, after)], undo)
+            assert (action.text(), caption.text()) == ("Go", "Title")
+            assert panel.layout().itemAt(0).widget() is action
+            if commit:
+                undo.commit()
+        assert (action.text(), caption.text()) == (("Go", "Title") if commit else ("Run", "Caption"))
+    action.click()
+    assert panel.calls == 1
+    assert panel.edit.isUndoAvailable() and panel.edit.text() == "draft"
+
+
+def test_anonymous_layout_caption_does_not_guess_at_runtime_labels(qtbot):
+    panel = Panel()
+    qtbot.addWidget(panel)
+    for value in ("same", "same", "dynamic"):
+        panel.layout().addWidget(QLabel(value, panel))
+    before = 'layout.addWidget(QLabel("same", self))\nlayout.addWidget(QLabel("old", self))'
+    with ReloadTransaction() as undo:
+        live_ui.refresh([build(before, before.replace("same", "one").replace("old", "new"))], undo)
+        undo.commit()
+    assert [w.text() for w in panel.findChildren(QLabel)] == ["same", "same", "dynamic"]

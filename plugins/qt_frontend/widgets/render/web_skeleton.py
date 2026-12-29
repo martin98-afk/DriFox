@@ -1,5 +1,6 @@
 """WebView 公用页面脚本，生命周期随模板缓存和使用它的页面。"""
 
+import sys
 from html import escape
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -37,6 +38,11 @@ class WebSkeleton:
         self._fallback_script = script
 
     @property
+    def payload_bytes(self) -> int:
+        """只统计模板持有的页面和回退脚本，包含宽字符存储开销。"""
+        return sys.getsizeof(self.page_html) + sys.getsizeof(self._fallback_script)
+
+    @property
     def inline_html(self) -> str:
         # 网页正常使用外部脚本；仅在浏览器加载失败时重建完整的内联模板。
         if self._fallback_script is None:
@@ -49,3 +55,15 @@ class WebSkeleton:
                 self.page_html[self._tag_end :],
             )
         )
+
+
+def cache_skeleton(cache, key: tuple, document: WebSkeleton, limit: int, budget: int = 8 * 1024 * 1024) -> None:
+    """只在模板新建时计量，淘汰不影响在途页面持有的模板和脚本。"""
+    cache.pop(key, None)
+    if document.payload_bytes > budget:
+        return
+    cache[key] = document
+    size = sum(item.payload_bytes for item in cache.values())
+    while len(cache) > limit or size > budget:
+        _, oldest = cache.popitem(last=False)
+        size -= oldest.payload_bytes

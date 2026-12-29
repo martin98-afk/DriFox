@@ -961,14 +961,25 @@ class HookWorker:
         except Exception as e:
             return f"HTTP request failed: {str(e)}", False
 
-    # 相对模块函数缓存：{(config_file, mtime_ns, function_path): Callable}
-    # 键含模块 mtime_ns：文件直接编辑后旧函数对象自动失效（不再驻留旧代码）。
-    _relative_func_cache: Dict[str, Callable] = {}
+    # 每个入口仅保留当前版本，避免历史函数经 __globals__ 持有整个模块。
+    _relative_func_cache: dict[tuple[str, str], tuple[int, Callable]] = {}
+    _relative_cache_lock = threading.RLock()
+    _relative_generation = 0
 
     @classmethod
-    def _clear_relative_func_cache(cls):
-        """清除相对模块函数缓存（热重载时调用）"""
-        cls._relative_func_cache.clear()
+    def _clear_relative_func_cache(cls, configs: set[str] | None = None) -> int:
+        """卸载时阻止尚在加载的旧函数回填缓存。"""
+        with cls._relative_cache_lock:
+            cls._relative_generation += 1
+            cache = cls._relative_func_cache
+            before = len(cache)
+            if configs is None:
+                cache.clear()
+            else:
+                for key in tuple(cache):
+                    if key[0] in configs:
+                        del cache[key]
+            return before - len(cache)
 
     @staticmethod
     def _is_linked_file(path: Path) -> bool:
@@ -1024,10 +1035,12 @@ class HookWorker:
             module_mtime_ns = abs_path.stat().st_mtime_ns
         except OSError:
             module_mtime_ns = 0  # 文件不存在/不可 stat：下方 exists 检查会拦截
-        cache_key = f"{config_file}::{module_mtime_ns}::{function_path}"
-        cached = HookWorker._relative_func_cache.get(cache_key)
-        if cached is not None:
-            return cached
+        cache_key = (config_file, function_path)
+        with HookWorker._relative_cache_lock:
+            generation = HookWorker._relative_generation
+            cached = HookWorker._relative_func_cache.get(cache_key)
+            if cached is not None and cached[0] == module_mtime_ns:
+                return cached[1]
 
         # ── 相对路径导入范围限制（EU-G18）──
         # 相对路径只允许加载本插件 hooks.json 同目录下的函数。标准路径单独审核外部模块。
@@ -1076,7 +1089,11 @@ class HookWorker:
             exec(code, module.__dict__)
             func = getattr(module, func_name, None)
             if callable(func):
-                HookWorker._relative_func_cache[cache_key] = func
+                # 文件读取和插件执行均在锁外，并发加载不能覆盖已更新的条目。
+                with HookWorker._relative_cache_lock:
+                    cache = HookWorker._relative_func_cache
+                    if generation == HookWorker._relative_generation and cache.get(cache_key) is cached:
+                        cache[cache_key] = (module_mtime_ns, func)
                 return func
             return None
         except Exception as e:
@@ -1166,10 +1183,8 @@ class HookManager:
     # 跨窗口共享的 hook 开关状态（类级共享，避免多实例各自快照互相覆盖）
     _shared_hook_states: Dict[str, bool] = {}
     _shared_hook_overrides: Dict[str, Dict[str, Any]] = {}
-    # 热重载顺序快照：{skill_name: {event_name: [(hook_id, owner_skill), ...]}}
-    # unregister 前记录事件内完整 rule 顺序（用首个 hook.id 标识 rule），
-    # 重新注册时按快照归并重建，精确恢复交错顺序（不依赖脆弱的索引计算）。
-    _shared_restore_snapshots: Dict[str, Dict[str, List[tuple]]] = {}
+    # 每个事件仅记录其他规则总数和本技能各入口之前的其他规则数，避免持有其他插件的 ID。
+    _shared_restore_snapshots: dict[str, dict[str, tuple[int, list[tuple[int, str]]]]] = {}
 
     def __init__(self, thread_pool: Optional[dispatch.TaskPool] = None):
         # hooks 注册数据指向类级别的共享字典（所有窗口共用）
@@ -1609,51 +1624,35 @@ class HookManager:
         if skill_name not in self._skill_to_hooks:
             return
 
-        # 记录事件内顺序快照（供热重载恢复）：
-        # {event_name: [(rule 首个 hook.id, owner_skill), ...]}
-        snapshot: Dict[str, List[tuple]] = {}
-        for event_name, rules in self._hooks.items():
-            snapshot[event_name] = [
-                (rule.hooks[0].id if rule.hooks else "", getattr(rule, "skill_name", "")) for rule in rules
-            ]
-        HookManager._shared_restore_snapshots[skill_name] = snapshot
-
-        # 按归属过滤删除本 skill 的 rule（不依赖索引，索引错位也不误删）
+        snapshot = {}
         empty_events: List[str] = []
         stale_config_files: set = set()
         for event_name, rules in self._hooks.items():
-            for r in rules:
-                if getattr(r, "skill_name", "") == skill_name:
-                    for h in r.hooks:
-                        cf = getattr(h, "config_file", "") or ""
-                        if cf:
-                            stale_config_files.add(cf)
-            kept = [r for r in rules if getattr(r, "skill_name", "") != skill_name]
+            kept = []
+            positions = []
+            for rule in rules:
+                if getattr(rule, "skill_name", "") != skill_name:
+                    kept.append(rule)
+                    continue
+                positions.append((len(kept), rule.hooks[0].id if rule.hooks else ""))
+                for hook in rule.hooks:
+                    if config := getattr(hook, "config_file", ""):
+                        stale_config_files.add(config)
+            # 未命中的事件也要保留数量，以恢复热重载时新增入口与其他新规则的先后顺序。
+            snapshot[event_name] = (len(kept), positions)
             if kept:
                 self._hooks[event_name] = kept
             else:
                 empty_events.append(event_name)
+        HookManager._shared_restore_snapshots[skill_name] = snapshot
         # 删除空事件（在遍历结束后统一删，避免迭代中修改字典）
         for event_name in empty_events:
             del self._hooks[event_name]
 
-        # 🛡️ 清理本 skill 的 Python hook 函数缓存：_relative_func_cache 按
-        # (config_file, mtime_ns, function) 缓存 exec_module 后的函数对象，
-        # 插件热重载（unregister → register）若不清除，执行时命中的仍是旧
-        # 代码的函数——表现为「hook 重载成功但行为不变」（模块级状态/逻辑
-        # 停留旧版本）。键前缀 config_file 与新键格式兼容。
         if stale_config_files:
-            stale_keys = [
-                k for k in HookWorker._relative_func_cache
-                if any(k.startswith(cf + "::") for cf in stale_config_files)
-            ]
-            for k in stale_keys:
-                HookWorker._relative_func_cache.pop(k, None)
-            if stale_keys:
-                logger.debug(
-                    f"[HookManager] Cleared {len(stale_keys)} relative func cache "
-                    f"entries for skill {skill_name}"
-                )
+            removed = HookWorker._clear_relative_func_cache(stale_config_files)
+            if removed:
+                logger.debug(f"[HookManager] Cleared {removed} relative func cache entries for skill {skill_name}")
 
         # 全量重建索引（pop 后其他 skill 的索引位移由重建统一修正）
         del self._skill_to_hooks[skill_name]
@@ -1675,33 +1674,29 @@ class HookManager:
         self._skill_to_hooks.clear()
         self._skill_to_hooks.update(new_index)
 
-    def _restore_rule_order(self, skill_name: str, snapshot: Dict[str, List[tuple]]):
-        """按 unregister 时的事件内顺序快照重建 rule 顺序（精确恢复交错）
-
-        用 rule 首个 hook.id 匹配归属（id 由 _persist_hook_ids_to_file 持久化，
-        热重载后不变）。非本 skill 的 rule 保持相对顺序。
-        """
-        for event_name, order in snapshot.items():
+    def _restore_rule_order(self, skill_name: str, snapshot: dict[str, tuple[int, list[tuple[int, str]]]]):
+        """按首个 hook.id 恢复交错顺序。其他插件的规则始终保持当前相对顺序。"""
+        for event_name, (previous_count, positions) in snapshot.items():
             rules = self._hooks.get(event_name)
             if not rules:
                 continue
-            mine: List = []
-            others: List = []
-            for r in rules:
-                (mine if getattr(r, "skill_name", "") == skill_name else others).append(r)
-            mine_by_id = {r.hooks[0].id: r for r in mine if r.hooks}
-            rebuilt: List = []
-            for hook_id, owner in order:
-                if owner == skill_name:
-                    r = mine_by_id.pop(hook_id, None)
-                    if r is not None:
-                        rebuilt.append(r)
-                    # id 不匹配（文件被外部改动）：跳过该位置，其余继续按序补位
-                elif others:
-                    rebuilt.append(others.pop(0))
-            # 残余（新文件新增的 rule / 快照外新增的 rule）追加到末尾
+            mine_by_id = {}
+            others = []
+            for rule in rules:
+                if getattr(rule, "skill_name", "") != skill_name:
+                    others.append(rule)
+                elif rule.hooks:
+                    mine_by_id[rule.hooks[0].id] = rule
+            rebuilt = []
+            start = 0
+            for offset, hook_id in positions:
+                if (rule := mine_by_id.pop(hook_id, None)) is not None:
+                    rebuilt.extend(others[start:offset])
+                    rebuilt.append(rule)
+                    start = offset
+            rebuilt.extend(others[start:previous_count])
             rebuilt.extend(mine_by_id.values())
-            rebuilt.extend(others)
+            rebuilt.extend(others[previous_count:])
             self._hooks[event_name] = rebuilt
 
     def _clear_config_watcher(self, config_file: str):

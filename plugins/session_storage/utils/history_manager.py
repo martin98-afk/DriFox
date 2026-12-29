@@ -3357,10 +3357,17 @@ class HistoryManager:
                     self._streaming_ids.discard(sid)
                 self._refresh_db_signature()
             pieces = self._failed_parts.get(sid)
-            while pieces:
-                if not self._session_store.append_stream_part(sid, *pieces[0]):
-                    raise OSError("流式片段未提交")
-                pieces.pop(0)
+            if pieces:
+                # 成功时整队释放，部分失败只移除已确认的前缀，避免逐片搬移队列。
+                committed = 0
+                try:
+                    for part in pieces:
+                        if not self._session_store.append_stream_part(sid, *part):
+                            raise OSError("流式片段未提交")
+                        committed += 1
+                finally:
+                    if committed < len(pieces):
+                        del pieces[:committed]
             self._failed_parts.pop(sid, None)
             return True
         except Exception as exc:

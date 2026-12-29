@@ -34,21 +34,27 @@ _HISTORY_FIELDS = frozenset(
 
 def _event_payload(name, data):
     """大列表的普通行只传可变字段。特殊行及未知结构保持原样。"""
-    if name != "data" or not isinstance(data, dict) or data.get("tab") != "history" or len(data.get("rows", ())) < 200:
+    if name != "data" or not isinstance(data, dict) or data.get("tab") != "history":
+        return data
+    rows = data.get("rows")
+    if type(rows) is not list or len(rows) < 200 or "packed" in data:
         return data
     packed = []
-    for row in data["rows"]:
+    for row in rows:
+        # 自定义数组会与紧凑行的表示冲突，原样传整个快照。
+        if type(row) is not dict:
+            return data
         if (
-            type(row) is dict
-            and row.keys() == _HISTORY_FIELDS
-            and not row.get("team")
-            and not row.get("members")
-            and not row.get("branch")
-            and not row.get("selected")
-            and not row.get("pinned")
-            and not row.get("state")
-            and not row.get("unread")
-            and row.get("session_id") == row.get("id")
+            row.keys() == _HISTORY_FIELDS
+            and row["team"] == ""
+            and type(row["members"]) is list
+            and not row["members"]
+            and row["branch"] == ""
+            and row["selected"] is False
+            and row["pinned"] is False
+            and row["state"] == ""
+            and row["unread"] is False
+            and row["session_id"] == row["id"]
         ):
             packed.append((row["id"], row["title"], row["desc"], row["project"], row["meta"]))
         else:

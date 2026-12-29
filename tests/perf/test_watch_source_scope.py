@@ -8,6 +8,7 @@ from time import perf_counter
 from types import ModuleType, SimpleNamespace
 
 import pytest
+from PyQt5.QtCore import QEventLoop, QTimer
 
 from drifox_zero import distribution
 from drifox_zero.loaders import live_source, service_loader
@@ -52,7 +53,11 @@ def test_watcher_source_scope(plugin_reload_host, monkeypatch, kind):
         return live_source.refresh(name, plugin.path, source_paths, lambda: published.append(name) or True)
 
     monkeypatch.setattr(service_loader, "reload_services", reload)
-    monkeypatch.setattr(host, "emit_plugin_changed", lambda *args: None)
+    loop = QEventLoop()
+    timeout = QTimer()
+    timeout.setSingleShot(True)
+    timeout.timeout.connect(loop.quit)
+    monkeypatch.setattr(host, "emit_plugin_changed", lambda *args: loop.quit())
     monkeypatch.setattr(host, "_arm_reload_timer", lambda delay: None)
     host._plugin_watcher_stop = threading.Event()
     host._plugin_watcher_started = True
@@ -84,6 +89,12 @@ def test_watcher_source_scope(plugin_reload_host, monkeypatch, kind):
                 ready = perf_counter()
                 host._deliver_watcher_batch(*batches.pop())
                 host._do_debounced_reload()
+                # 多文件预编译会异步投递到 Qt，收齐本轮提交后才能读取回执。
+                if host._reload_pending:
+                    timeout.start(15000)
+                    loop.exec_()
+                    assert timeout.isActive() and not host._reload_pending
+                    timeout.stop()
                 end = perf_counter()
                 receipt = live_source.reload_status(folder.name)
                 assert receipt["state"] == "committed"
@@ -96,6 +107,8 @@ def test_watcher_source_scope(plugin_reload_host, monkeypatch, kind):
                     totals.append((end - start) * 1000)
                     hits.append(receipt["prepared"])
         finally:
+            if compiler := host.__dict__.get("_batch_compiler"):
+                compiler.close()
             worker.submit(tool_preflight.close_compiler).result()
     print(
         f"{kind} commit_p50_ms={median(costs):.3f} max_ms={max(costs):.3f} "

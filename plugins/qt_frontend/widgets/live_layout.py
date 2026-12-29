@@ -64,8 +64,10 @@ def _placements(method, receiver):
     aliases = {receiver: ()}
     calls, setup, entries, counts = {}, {}, [], Counter()
     for stmt in method.body:
-        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
-            var = stmt.targets[0]
+        if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1) or (
+            isinstance(stmt, ast.AnnAssign) and stmt.value is not None
+        ):
+            var = stmt.target if isinstance(stmt, ast.AnnAssign) else stmt.targets[0]
             key = ast.unparse(var)
             if isinstance(var, ast.Name):
                 aliases[var.id] = _target(stmt.value, aliases)
@@ -213,14 +215,63 @@ def _insert(host, place, layout, widget, undo):
     undo.callback(layout.removeWidget, widget)
 
 
+def _caption_changes(before, after):
+    """无实例字段的行内标签和无 parent 构造的局部按钮，只识别同一布局中单独修改的字面文案。"""
+    from ..live_ui import _LOCAL_LABELS
+
+    if before.keys() != after.keys():
+        return
+    for key, old in before.items():
+        new = after[key]
+        if old.field or old.layout is None or old.layout != new.layout or old.index != new.index:
+            continue
+        kind = _LOCAL_LABELS.get(old.ctor.func.id)
+        if kind is None or old.ctor.func.id != new.ctor.func.id:
+            continue
+        if not old.ctor.args or not new.ctor.args or (not key.startswith("inline:") and len(old.ctor.args) != 1):
+            continue
+        left, right = old.ctor.args[0], new.ctor.args[0]
+        if not (isinstance(left, ast.Constant) and isinstance(right, ast.Constant)):
+            continue
+        if isinstance(left.value, str) and left.value and isinstance(right.value, str) and left.value != right.value:
+            yield old.layout, kind, left.value, right.value
+
+
+def _update_captions(host, captions, undo):
+    from ..live_ui import _apply, _text_label
+
+    # 同一轮可能交换两个标题。先按旧版确定所有目标，重复、已删除或被业务改写的文案跳过。
+    targets = {}
+    for path, kind, previous, text in captions:
+        try:
+            layout = _layout(host, path)
+        except ValueError:
+            continue
+        matches = [
+            child
+            for index in range(layout.count())
+            if type(child := layout.itemAt(index).widget()) is kind and _text_label(child) and child.text() == previous
+        ]
+        if len(matches) == 1:
+            child = matches[0]
+            targets[child] = (previous, text) if child not in targets else None
+    for child, values in targets.items():
+        if values:
+            previous, text = values
+            _apply(child, (), "setText", (previous,), (text,), None, undo)
+
+
 def sync_layout(host, change, receiver, undo, plans=None):
     """只接管本轮新增或之前已由本协议创建的控件。旧对象的销毁延迟到整组提交。"""
     if plans is None:
         plans = {}
     key = (change.before, change.after, receiver)
     if key not in plans:
-        plans[key] = _placements(change.before, receiver), _placements(change.after, receiver)
-    before, after = plans[key]
+        before, after = _placements(change.before, receiver), _placements(change.after, receiver)
+        plans[key] = before, after, tuple(_caption_changes(before, after))
+    before, after, captions = plans[key]
+    if captions:
+        _update_captions(host, captions, undo)
     if not before and not after:
         return
     owned = vars(host).get("_live_insertions", {})

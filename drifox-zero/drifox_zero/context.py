@@ -105,11 +105,17 @@ class _EventListener:
     def unsubscribe(self):
         with self.lock:
             self.removed = True
+            # 试载期间还未发布，及时放掉排队的绑定方法和回调引用。
+            if (pending := self.scope.pending_setups) is not None:
+                pending.pop(self.subscribe, None)
             listeners = self.listeners
             if handlers := listeners.get(self.event):
                 handlers.pop(self, None)
                 if not handlers:
                     listeners.pop(self.event, None)
+        # 旧分发快照可能跨越异步等待，退订后不再让它持有插件回调。
+        self.callback = None
+        self.remove_once = None
 
     def take(self):
         with self.lock:
@@ -118,9 +124,28 @@ class _EventListener:
     def claim(self):
         if self.scope.closed or self.removed:
             return None
+        callback = self.callback
         if self.remove_once is not None:
             self.remove_once()
-        return self.callback
+        return callback
+
+
+def _dispatch_cascade(handlers, params, finish):
+    # 模块级递归避免闭包自引用，让事件参数在链结束时即可释放。
+    for listener in handlers:
+        if (fn := listener.take()) is None:
+            continue
+        called = False
+
+        def proceed():
+            nonlocal called
+            if called:
+                raise RuntimeError("不能重复调用下一层")
+            called = True
+            return _dispatch_cascade(handlers, params, finish)
+
+        return fn(*params, proceed)
+    return finish()
 
 
 class Context:
@@ -587,7 +612,8 @@ class Context:
         if self.closed:
             raise RuntimeError("所属插件已卸载")
         with self.registry._lock:
-            return tuple(self.registry._listeners.get(event, {}).values())
+            handlers = self.registry._listeners.get(event)
+            return tuple(handlers.values()) if handlers else ()
 
     def emit(self, event: str, *args, **kwargs) -> list:
         # 只有一个订阅时，快照和认领只需一次加锁。回调仍在锁外运行，允许重入和卸载。
@@ -614,6 +640,8 @@ class Context:
 
     async def emit_async(self, event: str, *args, **kwargs) -> list:
         """并发执行全部监听器。收齐所有结果后按登记顺序返回，失败时统一报告。"""
+        if not (listeners := self._listeners(event)):
+            return []
         import asyncio
 
         async def dispatch(listener):
@@ -623,7 +651,7 @@ class Context:
             return (await value if inspect.isawaitable(value) else value,)
 
         outcomes = await asyncio.gather(
-            *(dispatch(listener) for listener in self._listeners(event)), return_exceptions=True
+            *(dispatch(listener) for listener in listeners), return_exceptions=True
         )
         if errors := [result for result in outcomes if isinstance(result, BaseException)]:
             raise BaseExceptionGroup(f"事件 {event} 分发失败", errors)
@@ -654,25 +682,10 @@ class Context:
         """最后一个参数是终点函数，每个监听器可以决定是否继续。异步链由调用方 await。"""
         if not args or not callable(args[-1]):
             raise TypeError("cascade 需要终点函数")
-        params, finish = args[:-1], args[-1]
-        handlers = iter(self._listeners(event))
-
-        def dispatch():
-            called = False
-
-            def proceed():
-                nonlocal called
-                if called:
-                    raise RuntimeError("不能重复调用下一层")
-                called = True
-                return dispatch()
-
-            for listener in handlers:
-                if (fn := listener.take()) is not None:
-                    return fn(*params, proceed)
-            return finish()
-
-        return dispatch()
+        listeners = self._listeners(event)
+        if not listeners:
+            return args[-1]()
+        return _dispatch_cascade(iter(listeners), args[:-1], args[-1])
 
     def plugin(self, plugin, config=_UNSET, *, name: str | None = None, inject=None, optional=()) -> Fork:
         """挂载函数或具有 apply 方法的对象。返回只控制这一挂载实例的句柄。"""

@@ -453,3 +453,21 @@ def test_sweep_only_queries_pid_and_preserves_uncertain_writers(tmp_path, monkey
     cc._sweep_stale_tmp(path)
     assert sorted(calls) == [201, 202, 203]
     assert [item.exists() for item in files] == [True, False, True, True, True, True]
+
+
+def test_full_cache_keeps_recent_hits_and_limits_payload(isolated_cache, monkeypatch):
+    monkeypatch.setattr(cc, "_MAX_ENTRIES", 2)
+    for name in ("a", "b"):
+        assert not cc.get_code("x = 1", name)[1]
+    assert cc.get_code("x = 1", "a")[1]
+    assert not cc.get_code("x = 1", "c")[1]
+    assert cc.get_code("x = 1", "a")[1]
+    assert cc.get_code("x = 1", "c")[1]
+    cap = max(map(len, cc._state["entries"].values()))
+    monkeypatch.setattr(cc, "_MAX_ENCODED_BYTES", cap)
+    cc._finish_batch()
+    assert cc.get_code("x = 1", "c")[1]
+    assert len(cc._state["entries"]) == 1
+    code, hit = cc.get_code("x = " + repr("y" * 10000), "big")
+    assert not hit and _exec_value(code)["x"] == "y" * 10000
+    assert cc.get_code("x = 1", "c")[1]

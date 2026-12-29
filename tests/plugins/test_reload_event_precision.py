@@ -2,6 +2,7 @@
 
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -49,3 +50,29 @@ def test_link_target_cannot_supply_a_version_for_a_batch(tmp_path):
     assert not duplicate(mixed)
     assert not duplicate(mixed)
     assert not duplicate(events)
+
+
+def test_equal_stat_rewrites_are_delivered_even_during_install_window(tmp_path, monkeypatch):
+    path = tmp_path / "entry.py"
+    write_text_keep_eol(path, "value = 1")
+    stamp = path.stat()
+    # Windows 的创建时间不会随写入变化，编辑器或同步软件也可能保留修改时间。
+    monkeypatch.setattr(reload_events, "os", SimpleNamespace(lstat=lambda p: stamp))
+    recent = reload_events.RecentChanges()
+    installed = time.time() + 0.001
+    monkeypatch.setattr(reload_events, "time", SimpleNamespace(time=lambda: installed + 1))
+
+    def duplicate():
+        return recent.duplicate(("demo", "ui"), reload_events.file_revision([(2, path)]), installed)
+
+    assert duplicate() and duplicate()
+    for value in (2, 1):
+        write_text_keep_eol(path, f"value = {value}")
+        assert not duplicate()
+        assert duplicate()
+
+
+def test_revision_budget_never_suppresses_unverified_content(tmp_path):
+    path = tmp_path / "large.py"
+    write_text_keep_eol(path, "#" * (2 * 1024 * 1024 + 1))
+    assert reload_events.file_revision([(2, path)]) is None

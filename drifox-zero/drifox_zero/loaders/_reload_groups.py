@@ -2,7 +2,9 @@
 
 import ast
 import zlib
+from hashlib import sha256
 from importlib.util import resolve_name
+from threading import Lock
 
 from ._source_file import read_source
 
@@ -29,6 +31,27 @@ def _imports(tree, package):
             "eval",
         }:
             raise ValueError("无法确认动态加载的边界")
+
+
+# 只存静态导入名，不保留源码、语法树、模块或异常。候选与基线都按完整内容和包名区分。
+_dependencies = {}
+_guard = Lock()
+
+
+def _targets(source, package):
+    key = package, sha256(source).digest()
+    with _guard:
+        cached = _dependencies.get(key)
+    if cached is not None:
+        return cached
+    prefix = ".".join(package.split(".")[:2]) + "."
+    names = frozenset(name for name in _imports(ast.parse(source), package) if name.startswith(prefix))
+    if len(names) <= 256 and sum(map(len, names)) <= 8192:
+        with _guard:
+            if len(_dependencies) >= 128:
+                _dependencies.pop(next(iter(_dependencies)))
+            _dependencies[key] = names
+    return names
 
 
 def _module_name(directory, path):
@@ -71,7 +94,14 @@ def deferred_batches(directory, fresh, retry, manifest, snapshots):
         _, _, named = _declared_groups(directory, declarations)
         members = next((group for key, group in named.items() if key in names and group.issuperset(fresh)), None)
         if not members:
-            return ()
+            # 显式选择后，未分组模块的单独保存也可推迟其它失败批次。已分组的仍遵循组声明。
+            if manifest.get("reload_independent_modules") is not True or len(fresh) != 1:
+                return ()
+            path = next(iter(fresh))
+            if path not in snapshots or any(path in group for group in named.values()):
+                return ()
+            _module_name(directory, path)
+            members = {path}
         held = []
         for group in getattr(retry, "batches", (retry,)):
             if group.isdisjoint(members):
@@ -89,7 +119,7 @@ def deferred_batches(directory, fresh, retry, manifest, snapshots):
         return ()
 
 
-def partition(directory, batch, declarations, snapshots, limit, *, deferred=()):
+def partition(directory, batch, declarations, snapshots, limit, *, deferred=(), prepared=None):
     """顺着已声明成员的旧版与候选导入闭包合并事务，包括本次没有编辑的中间文件。"""
     if not isinstance(declarations, dict) or len(batch) < 2:
         return [batch], {}
@@ -97,6 +127,9 @@ def partition(directory, batch, declarations, snapshots, limit, *, deferred=()):
         linked, modules, _ = _declared_groups(directory, declarations)
         held = set().union(*deferred)
         active = batch - held
+        if held and len(active) == 1 and (single := next(iter(active))) not in linked:
+            linked[single] = {single}
+            modules[_module_name(directory, single)] = single
         if not active.issubset(linked) or (not held and batch.issubset(linked[next(iter(batch))])):
             return [batch], {}
         for path in held:
@@ -112,19 +145,25 @@ def partition(directory, batch, declarations, snapshots, limit, *, deferred=()):
             previous = zlib.decompress(snapshots[path])
             current = previous
             if path in batch:
-                current = candidates[path] = read_source(path, limit + 1, confined=True)
+                if prepared is None:
+                    current = read_source(path, limit + 1, confined=True)
+                elif path in prepared:
+                    current = prepared[path].source
+                else:
+                    return [batch], {}
+                candidates[path] = current
             limit -= max(len(previous), len(current))
             if limit < 0:
                 return [batch], {}
-            trees = [ast.parse(previous)]
+            dependencies = [_targets(previous, packages[path])]
             if current != previous:
                 try:
-                    trees.append(ast.parse(current))
+                    dependencies.append(_targets(current, packages[path]))
                 except SyntaxError:
                     # 此版本不可能执行，保留其已发布版的所有依赖。修复后重新核验。
                     pass
-            for tree in trees:
-                for target in _imports(tree, packages[path]):
+            for targets in dependencies:
+                for target in targets:
                     other = modules.get(target)
                     if other is None:
                         continue

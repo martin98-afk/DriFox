@@ -66,6 +66,7 @@ from loguru import logger
 _SCHEMA = 2
 _FILENAME = "plugin_tool_code_cache.json"
 _MAX_ENTRIES = 256
+_MAX_ENCODED_BYTES = 8 * 1024 * 1024
 _FLUSH_DELAY = 2.0
 
 _state: Dict[str, Any] = {
@@ -87,6 +88,17 @@ def _cache_path() -> Optional[Path]:
         return Path(base_paths.get_app_data_dir()) / "cache" / _FILENAME
     except Exception:
         return None
+
+
+def _trim_entries(entries: dict[str, str]) -> None:
+    """按序逐出旧版本，避免热更新越过上限时所有插件同时冷编译。"""
+    size = sum(map(len, entries.values()))
+    if len(entries) <= _MAX_ENTRIES and size <= _MAX_ENCODED_BYTES:
+        return
+    for key in tuple(entries):
+        size -= len(entries.pop(key))
+        if len(entries) <= _MAX_ENTRIES and size <= _MAX_ENCODED_BYTES:
+            break
 
 
 def _load() -> Dict[str, Any]:
@@ -112,6 +124,8 @@ def _load() -> Dict[str, Any]:
             return st["entries"]
         entries = payload.get("entries")
         if isinstance(entries, dict):
+            entries = {key: value for key, value in entries.items() if isinstance(value, str)}
+            _trim_entries(entries)
             st["entries"] = entries
     except FileNotFoundError:
         pass
@@ -186,15 +200,20 @@ def _get_or_compile(source: str, filename: str, k: str) -> Tuple[Any, bool]:
     raw = entries.get(k)
     if raw is not None:
         try:
-            return marshal.loads(base64.b64decode(raw)), True
+            code = marshal.loads(base64.b64decode(raw))
+            # 将本批次命中的模块移到末尾。单纯命中无需触发写盘。
+            entries[k] = entries.pop(k)
+            return code, True
         except Exception:
             # 条目损坏：丢弃后重建，绝不放行可疑对象
             entries.pop(k, None)
     code = compile(source, filename, "exec")
     try:
-        if len(entries) >= _MAX_ENTRIES:
-            entries.clear()
-        entries[k] = base64.b64encode(marshal.dumps(code)).decode("ascii")
+        encoded = base64.b64encode(marshal.dumps(code)).decode("ascii")
+        if len(encoded) > _MAX_ENCODED_BYTES:
+            return code, False
+        entries[k] = encoded
+        _trim_entries(entries)
         st["dirty"] = True
     except Exception:
         pass

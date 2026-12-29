@@ -1,12 +1,29 @@
 """通过公开上下文验证插件释放和中断边界。"""
 
 import asyncio
+import gc
 import unittest
+import weakref
 
 from drifox_zero import Context
 
 
 class ScopeCleanupTests(unittest.TestCase):
+    def test_used_handle_releases_scope_even_if_cleanup_raises(self):
+        def fail():
+            raise ValueError("cleanup")
+
+        root = Context()
+        scope = weakref.ref(root._scope)
+        stop = root.on_dispose(fail)
+        with self.assertRaises(ValueError):
+            stop()
+        root.dispose()
+        del root
+        gc.collect()
+        self.assertIsNone(scope())
+        stop()
+
     def test_falsey_effect_cleanup_runs_once_even_on_reentrant_unload(self):
         class Cleanup(list):
             def __call__(self):

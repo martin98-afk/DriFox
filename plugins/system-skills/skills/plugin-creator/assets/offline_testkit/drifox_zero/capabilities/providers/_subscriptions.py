@@ -6,6 +6,27 @@ from typing import Any
 from drifox_zero.capabilities.injection import BoundResource
 
 
+class _Delivery:
+    """排队的投递可以晚于退订。回调和授权检查同取同放，避免队列留住旧插件。"""
+
+    __slots__ = ("target", "__weakref__")
+
+    def __init__(self, callback: Callable, check: Callable | None):
+        self.target: tuple[Callable, Callable | None] | None = (callback, check)
+
+    def __call__(self, /, *args, **kwargs):
+        target = self.target
+        if target is None:
+            return
+        callback, check = target
+        if check:
+            try:
+                check()
+            except PermissionError:
+                return
+        return callback(*args, **kwargs) if kwargs else callback(*args)
+
+
 def listen(
     ctx: Any,
     cap_id: str,
@@ -18,26 +39,13 @@ def listen(
     if check:
         check()
 
-    recipient: Callable | None = callback
-
-    def deliver(*args, **kwargs):
-        current = recipient
-        if current is None:
-            return
-        if check:
-            try:
-                check()
-            except PermissionError:
-                return
-        return current(*args, **kwargs)
-
+    deliver = _Delivery(callback, check)
     disconnect = connect(deliver)
     if disconnect is None:
         return None
 
     def stop():
-        nonlocal recipient
-        recipient = None
+        deliver.target = None
         disconnect()
 
     try:

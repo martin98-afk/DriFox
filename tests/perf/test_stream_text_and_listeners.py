@@ -70,3 +70,34 @@ def test_listener_turnover():
             assert all(ref() is None for ref in refs)
     finally:
         ctx.dispose()
+
+
+def test_listener_handles():
+    ctx = Context()
+    tracemalloc.start()
+    try:
+        stops = [ctx.on("tick", str) for _ in range(4096)]
+        print(f"4096 listeners with handles retained_bytes={tracemalloc.get_traced_memory()[0]}")
+        for stop in stops:
+            stop()
+        assert not ctx.registry._listeners
+        assert not ctx._scope._callbacks
+    finally:
+        tracemalloc.stop()
+        ctx.dispose()
+
+
+def test_diff_summary(qapp):
+    from types import SimpleNamespace
+
+    from PyQt5.QtWidgets import QLabel
+
+    from plugins.conversation_engine.core.conversation.activity_feed import tool_summary
+    from plugins.qt_frontend.widgets.markdown_block_viewer import ToolCardWidget
+
+    block = {"diff": "--- a/file\n+++ b/file\n" + "+new line\n-old line\n context\n" * 8000}
+    args = (None, None, {}, block)
+    card = SimpleNamespace(_block=block, _diff_stats_label=QLabel())
+    _measure("activity", lambda: tool_summary("tool_finished", "edit", args), "edit 已返回  +8000 −8000")
+    _measure("tool card", lambda: ToolCardWidget._update_diff_stats(card), None)
+    assert "+8000" in card._diff_stats_label.text() and "-8000" in card._diff_stats_label.text()

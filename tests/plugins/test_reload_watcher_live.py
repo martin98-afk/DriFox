@@ -302,3 +302,63 @@ def test_exit_waits_for_compiler_cleanup_outside_gui_thread(plugin_reload_host):
         release.set()
         if joins and joins[0][0] is not threading.current_thread():
             joins[0][0].join(timeout=2)
+
+
+def test_watcher_recovers_after_native_failure_and_checks_gap(plugin_reload_host, monkeypatch, qtbot):
+    from drifox_zero.loaders import live_source
+
+    pm, svc = plugin_reload_host
+    root = pm._SYSTEM_PLUGIN_DIR / "events"
+    root.mkdir(parents=True, exist_ok=True)
+    file = root / "ui/view.py"
+    previous = root / "tools/probe.py"
+    started = threading.Event()
+    calls, scans, deliveries = [], [], []
+
+    def interrupted(*roots, stop_event, **kwargs):
+        calls.append(roots)
+        assert started.wait(3)
+        if len(calls) == 1:
+            yield {(2, str(previous))}
+            raise OSError("模拟原生监听句柄失效")
+        yield set()
+        yield {(2, str(previous))}
+        stop_event.wait(5)
+
+    def changes():
+        scans.append(1)
+        return set() if len(scans) == 1 else {file}
+
+    monkeypatch.setattr(watchfiles, "watch", interrupted)
+    monkeypatch.setattr(live_source, "track_sources", lambda: None)
+    monkeypatch.setattr(live_source, "missed_changes", changes)
+    monkeypatch.setattr(svc, "_dispatch_watcher_changes", lambda events, _: deliveries.append(set(events)))
+    svc._start_plugin_watcher()
+    try:
+        svc._watcher_baseline_until = 0
+        started.set()
+        qtbot.waitUntil(lambda: len(deliveries) == 3, timeout=5000)
+        assert deliveries == [{(2, str(path))} for path in (previous, file, previous)]
+        assert len(scans) == len(calls) == 2 and calls[0] == calls[1]
+    finally:
+        svc._stop_plugin_watcher()
+
+
+def test_watcher_repeated_open_failure_backs_off_until_cancelled():
+    from plugins.extension_host.host import _watch_batches
+
+    delays = []
+
+    class Stop:
+        def is_set(self):
+            return False
+
+        def wait(self, delay):
+            delays.append(delay)
+            return len(delays) == 8
+
+    def broken(*args, **kwargs):
+        raise OSError("暂时无法访问目录")
+
+    assert list(_watch_batches(broken, (), None, Stop())) == []
+    assert delays == [0.1, 0.2, 0.4, 0.8, 1.6, 3.2, 5.0, 5.0]

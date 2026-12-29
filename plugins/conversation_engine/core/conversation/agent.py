@@ -655,6 +655,8 @@ class AgentManager:
         agent_dir = plugin.path / "agents"
         if agent_dir.exists():
             self._load_agents_from_dir(agent_dir, source_plugin=plugin_name)
+        else:
+            _agent_file_cache.pop(plugin_name, None)
 
         count = len(self._plugin_agents.get(plugin_name, set()))
         logger.info(
@@ -820,6 +822,7 @@ class AgentManager:
         # 缓存 key：插件名（增量重载）或目录路径（后备目录加载）
         cache_key = source_plugin or str(agents_dir)
         file_cache = _agent_file_cache.setdefault(cache_key, {})
+        stale = set(file_cache)
 
         # 逐条 Loaded DEBUG 在冷启动首扫可达 50+ 条，每条一次管道写入（10 个
         # enqueue sink 串行 put），管道满时阻塞主线程（2026-11-06 实测 500ms）。
@@ -829,6 +832,7 @@ class AgentManager:
         for md_file in agents_dir.glob("*.md"):
             try:
                 fpath = str(md_file)
+                stale.discard(fpath)
                 try:
                     mtime = md_file.stat().st_mtime
                 except OSError:
@@ -872,6 +876,7 @@ class AgentManager:
         for yaml_file in agents_dir.glob("*.yaml"):
             try:
                 fpath = str(yaml_file)
+                stale.discard(fpath)
                 try:
                     mtime = yaml_file.stat().st_mtime
                 except OSError:
@@ -901,6 +906,10 @@ class AgentManager:
                     target_dict[agent.name] = agent
             except Exception as e:
                 logger.error(f"[AgentManager] Failed to load {yaml_file}: {e}")
+
+        # 两类文件都扫描完再释放已删除或改名的旧条目，保留仍在目录中的停用项。
+        for path in stale:
+            file_cache.pop(path, None)
 
     def _parse_markdown_agent(self, file_path: Path) -> Optional[Agent]:
         content = file_path.read_text(encoding="utf-8")

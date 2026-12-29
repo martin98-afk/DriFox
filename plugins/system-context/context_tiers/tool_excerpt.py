@@ -1,6 +1,9 @@
 """日志和搜索结果以原文行号摘录，先存原文再生成引用。"""
 
 import re
+from array import array
+from bisect import bisect_left
+from itertools import chain
 
 from drifox_zero.sdk import (
     CACHE_NONE,
@@ -19,6 +22,7 @@ tool_result_persister = use("service.tool_runtime:tool_result_persister")
 _ERROR = re.compile(r"\b(?:error|exception|failed|fatal|traceback|panic|failure)\b|错误|失败|异常", re.I)
 _WARN = re.compile(r"\bwarn(?:ing)?\b|警告", re.I)
 _PATH = re.compile(r"(?:^|\s)[^\s:]+\.\w+[:(]\d+")
+_NUMBER = re.compile(r"^\d+:")
 _LOG = re.compile(r"\b(?:INFO|DEBUG|TRACE|PASS|ERROR|WARN(?:ING)?|FAILED|FATAL)\b")
 
 
@@ -26,50 +30,52 @@ def excerpt(text, name, limit):
     if text.lstrip().startswith(("{", "[{", "<persisted-output>")):
         return ""
     lines = text.splitlines()
-    if len(lines) <= limit:
+    if limit <= 0 or len(lines) <= limit:
         return ""
-    errors, warnings, paths = [], [], []
+    errors, warnings, paths = array("Q"), array("Q"), array("Q")
+    # 只索引文件头。文件头自身和首个文件之前的行仍按无归属处理。
+    headers = array("Q")
+
+    def owner(index):
+        pos = bisect_left(headers, index)
+        if not pos or (pos < len(headers) and headers[pos] == index):
+            return None
+        return headers[pos - 1]
+
+    known = name.lower() in {"grep", "search", "rg", "bash", "shell", "run_tests", "powershell", "search_code"}
     logs = 0
-    files = {}
-    current_file = None
     for index, line in enumerate(lines):
         if name == "grep" and line.startswith("匹配文件: "):
-            current_file = index
+            headers.append(index)
             continue
-        if current_file is not None:
-            files[index] = current_file
         if _ERROR.search(line):
             errors.append(index)
         elif _WARN.search(line):
             warnings.append(index)
-        elif (current_file is not None and re.match(r"^\d+:", line)) or _PATH.search(line):
+        elif (headers and _NUMBER.match(line)) or _PATH.search(line):
             paths.append(index)
-        if _LOG.search(line):
+        if not known and logs < 2 and _LOG.search(line):
             logs += 1
-    if (
-        name.lower() not in {"grep", "search", "rg", "bash", "shell", "run_tests", "powershell", "search_code"}
-        and logs < 2
-    ):
-        return ""
-    hits = errors + warnings + paths
-    if not hits:
+    if not known and logs < 2:
         return ""
     chosen = set()
-    for index in hits:
-        needed = {index, files.get(index, index)}
-        if len(chosen | needed) <= limit:
-            chosen.update(needed)
+    for index in chain(errors, warnings, paths):
+        header = owner(index)
+        if header is not None and header not in chosen:
+            if len(chosen) + 2 > limit:
+                continue
+            chosen.add(header)
+        chosen.add(index)
         if len(chosen) >= limit:
             break
-    for index in hits:
+    for index in chain(errors, warnings, paths):
         if len(chosen) >= limit:
             break
         if index not in chosen:
             continue
+        header = owner(index)
         for neighbor in (index - 1, index + 1):
-            if files.get(neighbor) != files.get(index):
-                continue
-            if 0 <= neighbor < len(lines) and len(chosen) < limit:
+            if 0 <= neighbor < len(lines) and len(chosen) < limit and owner(neighbor) == header:
                 chosen.add(neighbor)
     return "\n".join(f"{i + 1} │ {lines[i]}" for i in sorted(chosen))
 

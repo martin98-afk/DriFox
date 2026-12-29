@@ -363,7 +363,7 @@ def _lookup_token_cache(messages: list, model: str, tools_sig: int, ratio: float
 # ========== [B4] 前缀游标增量估算（无 usage 供应商场景）==========
 # 现状（T3-C）：chat_worker 每轮 extend 后 content_sig 必 MISS → 每轮 O(全部
 # 消息) 重分词，已算前缀无增量复用（MiniMax 类不返 usage 的供应商每轮付出）。
-# 方案（T4f）：按「已计前缀 id 元组 + raw 累计」记游标，新请求前缀一致时仅对
+# 方案（T4f）：按「已计前缀 id 列表 + raw 累计」记游标，新请求前缀一致时仅对
 # 新增段增量分词；缩短/前缀位变化/末条被原地改写（id 不变内容变——流式更新
 # 场景，用「末条重算对比游标值」检测）一律全量重算兜底。
 # 等价性红线：游标存 ratio 应用前、tools 之外的 raw 前缀和——与全量路径同一
@@ -377,7 +377,7 @@ _PREFIX_CURSOR_MAX_ENTRIES = 4  # 活跃 messages 列表数少，与 is 缓存�
 
 
 def _get_prefix_cursors() -> dict:
-    """thread-local 游标表：键 (id(messages), model, tools_sig) → (ids 元组, raw 前缀和, 末条 raw)"""
+    """thread-local 游标表：键 (id(messages), model, tools_sig) → (ids 列表, raw 前缀和, 末条 raw)"""
     c = getattr(_prefix_cursor_cache_local, "cursors", None)
     if c is None:
         c = {}
@@ -409,7 +409,7 @@ def _prefix_cursor_store(messages: list, model: str, tools_sig: int, raw_total: 
     """全量重算后建/刷新游标（FIFO 有界，与 is 缓存同法）。"""
     cursors = _get_prefix_cursors()
     cursors[(id(messages), model, tools_sig)] = (
-        tuple(map(id, messages)),
+        list(map(id, messages)),
         raw_total,
         last_raw,
     )
@@ -459,9 +459,10 @@ def _prefix_cursor_lookup(
     if tools:
         total_raw += count_tools_tokens(tools, model, ratio)
     result = max(0, int(total_raw * ratio))
-    # 游标推进（新增段拼接 + raw 累计；无新增时末条未变，last_raw 保持）
+    # 游标推进（只在计数成功后追加新增段 + raw 累计；无新增时末条未变，last_raw 保持）
     if added_ids:
-        cursors[key] = (ids + tuple(added_ids), raw_total, last_raw)
+        ids.extend(added_ids)
+        cursors[key] = (ids, raw_total, last_raw)
         _set_token_cache(messages, model, tools_sig, result, last_raw=last_raw, ratio=ratio)
     return result
 

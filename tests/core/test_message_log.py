@@ -769,3 +769,25 @@ def test_locked_database_recovers_pending_sessions_and_fragments_once(store, mon
     reopened = SessionStore(str(tmp_path))
     assert reopened.get_full_messages("last")[-1]["content"] == "开头结尾新内容"
     assert [m["content"] for m in reopened.get_full_messages("new")] == ["新会话", "新回复"]
+
+
+@pytest.mark.parametrize("raises", [True, False])
+def test_retry_retains_only_unconfirmed_suffix(store, monkeypatch, tmp_path, raises):
+    hm = history(store, monkeypatch, tmp_path)
+    seen = []
+
+    def write(sid, field, text, model, config):
+        if text == "2" and len(seen) == 2:
+            seen.append("failed")
+            if raises:
+                raise OSError("busy")
+            return False
+        seen.append(text)
+        return True
+
+    monkeypatch.setattr(store, "append_stream_part", write)
+    hm._failed_parts["retry"] = [("content", str(i), "", "") for i in range(5)]
+    assert not hm._commit_pending("retry", schedule_retry=False)
+    assert hm._commit_pending("retry", schedule_retry=False)
+    assert seen == ["0", "1", "failed", "2", "3", "4"]
+    assert not hm._failed_parts

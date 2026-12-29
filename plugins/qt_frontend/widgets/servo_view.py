@@ -710,11 +710,14 @@ class _ChatServoProcess(_ServoProcess):
     # 插件网页常开开关关：最后一个视图卸下后留一段复用窗口，避免每次重开都
     # 重启宿主进程（实测启动 100~500ms）。聊天宿主仍即时关闭。
     _IDLE_CLOSE_MS = 5000
+    # 连续复用数千次后，宿主的脚本和绘制内存高水位仍会上涨。只在全部归还时轮换。
+    _MAX_POOLED_RETURNS = 4096
 
     def __init__(self, profile, remote=False):
         super().__init__(profile, remote)
         self.views = {}
         self.next_id = 0
+        self._pooled_returns = 0
         self.buffer = bytearray()
         self.stderr = ""
         self._idle_close = QTimer(self)
@@ -769,6 +772,27 @@ class _ChatServoProcess(_ServoProcess):
             self.write(json.dumps({"command": "close_view", "view_id": view_id}).encode() + b"\n")
         if not self.views:
             self._idle_close.start(self._IDLE_CLOSE_MS)
+
+    def retire_if_all_pooled(self, pool_host) -> bool:
+        """高频复用后仅在所有聊天页归还时退出，保留活动页及滚动中的同帧交接。"""
+        self._pooled_returns += 1
+        if self._pooled_returns < self._MAX_POOLED_RETURNS or self.remote or self.retiring or not self.views:
+            return False
+        if not isinstance(self.profile, QTemporaryDir):
+            return False
+        for ref_view in self.views.values():
+            view = ref_view()
+            if (
+                view is None
+                or sip.isdeleted(view)
+                or not view.__dict__.get("_pool_idle_since")
+                or view.parent() is not pool_host
+                or view.__dict__.get("_history_transfer")
+                or view.__dict__.get("_transfer_in_pool")
+            ):
+                return False
+        self.close_view()
+        return True
 
     def _live_views(self):
         for weak_view in list(self.views.values()):

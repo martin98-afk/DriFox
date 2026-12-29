@@ -487,3 +487,41 @@ def test_declared_builder_and_child_styles_restore_together_on_failed_callback(q
     assert host.input.placeholderText() == "搜索设置"
     assert host.input.text() == "通用" and host.input.isUndoAvailable()
     assert not host.external.styleSheet() and not host.input.styleSheet()
+
+
+def test_build_ui_replays_typed_fields_and_undo_without_retaining_defaults(qtbot):
+    class Window(QWidget):
+        pass
+
+    host = Window()
+    qtbot.addWidget(host)
+    host.title = QLabel("旧标题", host)
+    initial = 'text: str = "旧标题"\nself.title: QLabel = QLabel(text, self)'
+    with ReloadTransaction() as undo:
+        live_ui.refresh((_change(Window, "_build_ui", initial, initial.replace("旧", "新")),), undo)
+        assert host.title.text() == "新标题"
+        assert "_live_ui_defaults" not in vars(host.title)
+    assert host.title.text() == "旧标题"
+
+
+def test_sparse_refresh_visits_each_widget_once_across_nested_windows(qtbot):
+    from PyQt5.QtCore import Qt
+
+    hits = []
+
+    class Target(QWidget):
+        def refresh_live(self, *, undo):
+            hits.append(self)
+
+    class Derived(Target):
+        pass
+
+    root = Target()
+    qtbot.addWidget(root)
+    child = Derived(root)
+    dialog = Derived(root, Qt.Window)
+    leaf = Derived(dialog)
+    with ReloadTransaction() as undo:
+        live_ui.refresh((_change(Target, "refresh_live"), _change(Derived, "paintEvent")), undo)
+        undo.commit()
+    assert len(hits) == 4 and set(hits) == {root, child, dialog, leaf}

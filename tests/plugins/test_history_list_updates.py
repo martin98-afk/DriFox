@@ -109,6 +109,12 @@ def test_bridge_bounds_suspended_queue_and_preserves_extension_fields(monkeypatc
     packed = bridge._event_payload("data", data)
     assert packed["packed"] and len(packed["rows"][0]) == 5
     assert packed["rows"][-1] is extra and data["rows"][0] is row
+    assert bridge._event_payload("data", packed) is packed
+    for other in (None, data["rows"] + [["extension"]]):
+        foreign = dict(data, rows=other)
+        assert bridge._event_payload("data", foreign) is foreign
+    unusual = [dict(row, members=None), dict(row, state=None), dict(row, pinned=0)]
+    assert bridge._event_payload("data", dict(data, rows=data["rows"] + unusual))["rows"][-3:] == unusual
     for rev in range(1, 200):
         patch = {"rev": rev, "base": rev - 1, "fronts": [{"drop": "", "row": row, "remove": rev}]}
         bridge.WebUIBridge.emit(stub, "delta", patch)

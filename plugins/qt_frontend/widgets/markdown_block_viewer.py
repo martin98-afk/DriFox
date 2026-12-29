@@ -24,7 +24,7 @@ import sys
 import time
 from collections import OrderedDict
 from collections.abc import MutableMapping
-from typing import Any, Dict, List, Literal, Optional, Tuple, overload
+from typing import Any, Dict, List, Literal, NamedTuple, Optional, Tuple, overload
 
 from PyQt5.QtCore import QEvent, QFile, QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRectF, QSize, Qt, QTimer, QVariantAnimation, pyqtSignal
 
@@ -559,20 +559,18 @@ def _last_top_block_opens_mergeable(prefix: str) -> bool:
     2. 末块自身是缩进块（缩进代码 / 懒 continuation）时也要判可合并：后续
        列表标记行会被 python-markdown 归到同一次块解析里。
     """
-    body = prefix.rstrip("\n")
-    if not body.strip():
-        return False
-    # 反复剥离尾部纯空白块：每轮取最后一个顶层块，若它是空白就砍掉它继续看上一层
+    # 用下标跳过尾部空白段，避免每段都复制此前的整篇回复。
+    end = len(prefix)
+    while end and prefix[end - 1] == "\n":
+        end -= 1
     while True:
-        cut = body.rfind("\n\n")
-        last = body[cut + 2 :] if cut != -1 else body
-        if last.strip():
+        cut = prefix.rfind("\n\n", 0, end)
+        last = prefix[cut + 2 if cut != -1 else 0 : end]
+        if last and not last.isspace():
             break
         if cut == -1:
-            return False  # 全是空白
-        body = body[:cut]
-        if not body.strip():
             return False
+        end = cut
     for line in last.split("\n"):
         if not line.strip():
             continue
@@ -758,19 +756,12 @@ def _is_edit_tool_name(name: str) -> bool:
         return False
 
 
-def _tool_desc_from_block(block: Dict[str, Any]) -> str:
-    """取模型填在参数里的 description（意图说明）；无/非法 JSON 时返回空串。
-    有说明时折叠头用它当标题，工具名让位（对齐 WebEngine 版）。
-    """
-    args = _tool_args_from_block(block)
-    return str(args.get("description") or "").strip() if args else ""
-
-
 def _tool_path_from_block(block: Dict[str, Any], max_len: int = 56) -> str:
-    """取参数里的文件路径（描述进标题后，右侧继续显示它）
-    超长路径做首尾缩短：保留开头目录与末尾文件名，与 WebEngine 版一致。
-    """
-    args = _tool_args_from_block(block)
+    return _tool_path_from_args(_tool_args_from_block(block), max_len)
+
+
+def _tool_path_from_args(args: Dict[str, Any], max_len: int = 56) -> str:
+    """超长路径保留开头目录与末尾文件名。"""
     if not args:
         return ""
     path = str(args.get("path") or args.get("file_path") or "").strip()
@@ -955,6 +946,43 @@ def _parse_blocks_incremental(md, prev_md, prev_top_segs):
     return out, merged
 
 
+class _FencePrefix(NamedTuple):
+    end: int
+    style: str
+    blocks: list[dict]
+
+
+def _parse_viewer_blocks(md, prev_md, state):
+    """纯正文按已换行的闭栏复用。含标签时仍由外层 think/tool 解析器决定切分。"""
+    if prev_md is None or not md.startswith(prev_md):
+        state = None
+    if "<" in md or "```" not in md:
+        if state and not isinstance(state, _FencePrefix):
+            return _parse_blocks_incremental(md, prev_md, state)
+        return parse_blocks(md, with_spans=True)
+
+    style = _config_fingerprint()
+    # 保留闭栏后的换行作为下一段开头，与整段切分时传给 Markdown 的原文一致。
+    if not isinstance(state, _FencePrefix) or state.style != style:
+        state = _FencePrefix(0, style, [])
+    start = state.end
+    blocks = state.blocks.copy()
+    spans = []
+    stable = end = 0
+    for i, (kind, body, lang, closed) in enumerate(_split_code_fences(md[start:], spans)):
+        if kind == "text":
+            blocks.extend(_plain_text_blocks(body))
+        else:
+            blocks.append({"type": "code", "lang": lang, "code": body, "closed": closed})
+            # 文末的三反引号还可能收到非空白字符，导致闭栏失效。
+            if closed and start + spans[i][1] < len(md):
+                end = start + spans[i][1]
+                stable = len(blocks)
+    if stable:
+        state = _FencePrefix(end, style, blocks[:stable])
+    return blocks, state
+
+
 def _split_plugin_tags(text: str) -> List[Dict[str, Any]]:
     """文本段按插件注册的内联标签切分（如 assistant_hub 的 <mood>）。
 
@@ -1030,18 +1058,17 @@ def _md_to_html_incremental(text: str) -> str:
     tail = text[cut + 2 :]
     # ── 等价性守卫：任一命中即整段转换（正确性优先于耗时收益）───────────
     try:
-        # d. 空 prefix：没有可缓存的稳定前缀，切分无意义
-        if not prefix.strip():
-            return _md_to_html(text)
         # c. 空 tail：尾部无内容，直接整段转换（也免了补 \n 的边界判断）
         if not tail.strip():
             return _md_to_html(text)
-        # a. prefix 内 ``` 计数为奇 → 有未闭合围栏，tail 仍在围栏内
-        if len(_FENCE_RE_CACHE.findall(prefix)) % 2:
+        # 只有通过围栏、裸 HTML 和空白检查的前缀才会入缓存。新尾部仍逐次检查。
+        pkey = _text_block_cache_key(prefix)
+        pre_html = _HTML_PREFIX_CACHE.get(pkey)
+        if pre_html is None and (
+            prefix.isspace() or len(_FENCE_RE_CACHE.findall(prefix)) % 2 or _LEADING_HTML_LINE_RE.search(prefix)
+        ):
             return _md_to_html(text)
-        # 裸 HTML：htmlStash 占位符可跨行，切分必然错位（详见正则定义处
-        # 800×2 组 fuzz 对比数据，路线 A 全 0%）
-        if _LEADING_HTML_LINE_RE.search(prefix) or _LEADING_HTML_LINE_RE.search(tail):
+        if _LEADING_HTML_LINE_RE.search(tail):
             return _md_to_html(text)
         for line in tail.split("\n"):
             if not line.strip():
@@ -1057,15 +1084,12 @@ def _md_to_html_incremental(text: str) -> str:
         return _md_to_html(text)
 
     try:
-        # prefix 缓存也带配置指纹：其 HTML 同样内嵌主题色与字号
-        pkey = _text_block_cache_key(prefix)
-        pre_html = _HTML_PREFIX_CACHE.get(pkey)
         if pre_html is None:
             pre_html = _md_to_html(prefix)
             _HTML_PREFIX_CACHE[pkey] = pre_html
         if tail.endswith("\n\n"):
             return pre_html + _md_to_html(tail)
-        return pre_html + "\n" + _md_to_html(tail)
+        return "".join((pre_html, "\n", _md_to_html(tail)))
     except Exception:
         return _md_to_html(text)
 
@@ -1899,15 +1923,12 @@ class DiffViewWidget(QTextEdit):
     def update_diff(self, diff_text: str) -> None:
         """原位刷新 diff 内容（流式增量注入复用，不重建控件）。
 
-        perf: (#28) 入口签名短路：整串 sha256 与上次相同直接跳过全量重建
-        （splitlines + 逐行 escape + setHtml 整个 diff），流式重复刷新 O(n)→O(1)。
-        非采样消除假阴性；主题切换走整卡重建（refresh_theme → _reconcile），
-        新实例签名重置，不吞主题配色刷新。
+        共享工具块已有的不可变字符串，重复刷新无需编码或计算摘要。
+        等长替换仍逐字比较，主题切换由整卡重建刷新。
         """
-        sig = hashlib.sha256(diff_text.encode("utf-8", "replace")).hexdigest()
-        if sig == getattr(self, "_diff_sig", None):
+        if diff_text == getattr(self, "_diff_sig", None):
             return
-        self._diff_sig = sig
+        self._diff_sig = diff_text
         light = _is_light_theme()
         rows = []
         for line in diff_text.splitlines():
@@ -1927,7 +1948,7 @@ class DiffViewWidget(QTextEdit):
         self.setHtml(
             f"<div style=\"white-space:pre-wrap; font-family:'Consolas',monospace; line-height:1.5;\">{''.join(rows)}</div>"
         )
-        line_count = len(diff_text.splitlines())
+        line_count = len(rows)
         if line_count > self.AUTO_COLLAPSE_LINES:
             self.setFixedHeight(self.MAX_HEIGHT)
         else:
@@ -2349,7 +2370,7 @@ class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
 
         self._apply_status()
 
-    def _build_body(self, block: Dict[str, Any]) -> None:
+    def _build_body(self, block: Dict[str, Any], table_html: Optional[str] = None) -> None:
         """构建展开区内容（__init__ 与 update_content 共用）。"""
         bw = self._body_lay
         while bw.count():
@@ -2362,7 +2383,8 @@ class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
         muted = Colors.ASSISTANT_CARD_MUTED
         diff_text = block.get("diff") or ""
         result_text = (block.get("result") or "").strip()
-        table_html = "" if diff_text else _unified_table_html(block)
+        if table_html is None:
+            table_html = "" if diff_text else _unified_table_html(block)
         if diff_text:
             diff_view = DiffViewWidget(diff_text, self._body_wrap)
             bw.addWidget(diff_view)
@@ -2415,26 +2437,23 @@ class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
         from ..dependencies import tools_registry
 
         name = block.get("name") or ""
-        target = (
-            tools_registry().preview_target(
-                name, _tool_args_from_block(block), block.get("result")
-            )
-            or ""
-        )
+        # 预览插件可修改嵌套参数，单独解析它的入参，标题与路径共享另一份。
+        target = tools_registry().preview_target(name, _tool_args_from_block(block), block.get("result")) or ""
         self._preview_target = target
-        title = _tool_desc_from_block(block) or block.get("cn_name") or name or "工具调用"
+        args = _tool_args_from_block(block)
+        desc = str(args.get("description") or "").strip()
+        title = desc or block.get("cn_name") or name or "工具调用"
         self._name_label.setTextFormat(Qt.PlainText)
         self._name_label.setText(title)
-        desc = _tool_desc_from_block(block)
         if desc:
             # 不截断：宁可右侧路径被挤掉，也要把左侧意图说明完整摆出来
             self._preview_label.setVisible(True)
-            self._set_preview(_tool_path_from_block(block), target)
+            self._set_preview(_tool_path_from_args(args), target)
             return
         self._preview_label.setVisible(True)
         from .render_helpers import _format_natural_preview
 
-        natural = _format_natural_preview(name, _tool_args_from_block(block))
+        natural = _format_natural_preview(name, args)
         preview = natural.removeprefix(title).lstrip() if natural else ""
         self._set_preview(
             preview or _format_args_preview_safe(block.get("args_raw") or ""), target
@@ -2478,9 +2497,11 @@ class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
             self._apply_status()
             return
         new_kind = "diff" if (b.get("diff") or "") else ""
+        table_html = ""
         if not new_kind:
             has_result = bool((b.get("result") or "").strip())
-            if _unified_table_html(b):
+            table_html = _unified_table_html(b)
+            if table_html:
                 new_kind = "table"
             elif (b.get("args_raw") or "") and not has_result:
                 new_kind = "args"
@@ -2496,14 +2517,14 @@ class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
             elif new_kind == "diff":
                 ref.update_diff(b.get("diff") or "")
             elif new_kind == "table":
-                ref.setText(_unified_table_html(b))
+                ref.setText(table_html)
             elif new_kind == "result":
                 ref.setText(_html_mod.escape((b.get("result") or "").strip()))
             else:
                 ref.setText(self._pretty_args(b.get("args_raw") or ""))
         else:
             # 分支迁移（如 args → table/result）：重建 body 子树
-            self._build_body(b)
+            self._build_body(b, table_html)
         self._apply_status()
 
     def _update_diff_stats(self) -> None:
@@ -2512,8 +2533,9 @@ class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
         if not diff_text:
             self._diff_stats_label.hide()
             return
-        added = sum(1 for ln in diff_text.splitlines() if ln.startswith("+") and not ln.startswith("+++"))
-        deleted = sum(1 for ln in diff_text.splitlines() if ln.startswith("-") and not ln.startswith("---"))
+        from .render_helpers import _diff_counts, _normalize_diff_lines
+
+        added, deleted = _diff_counts(_normalize_diff_lines(diff_text, counts_only=True))
         if not added and not deleted:
             self._diff_stats_label.hide()
             return
@@ -2665,11 +2687,11 @@ def reconcile_widgets(
       导致展开态复位、折叠动画中断、视觉闪烁。
     - slot 序列分歧 → 只重建分歧点之后的控件。
     """
-    new_pairs = [(slot, _block_key(b), b) for slot, b in items]
     common = 0
-    while common < len(new_pairs) and common < len(keys):
+    while common < len(items) and common < len(keys):
         old_slot, old_fp = keys[common]
-        new_slot, new_fp, b_new = new_pairs[common]
+        new_slot, b_new = items[common]
+        new_fp = b_new.get("_fp") or _block_key(b_new)
         if old_slot != new_slot:
             break  # 结构分歧：从此处开始重建
         if old_fp != new_fp:
@@ -2688,7 +2710,8 @@ def reconcile_widgets(
             keys[common] = (new_slot, new_fp)
         common += 1
     progress = {}
-    surviving = {slot for slot, _, b in new_pairs[common:] if b["type"] == "tool_streaming"}
+    tail = items[common:]
+    surviving = {slot for slot, b in tail if b["type"] == "tool_streaming"}
     while len(widgets) > common:
         slot = keys[len(widgets) - 1][0]
         w = widgets.pop()
@@ -2699,7 +2722,8 @@ def reconcile_widgets(
             w.hide()
             w.deleteLater()
     del keys[common:]
-    for slot, fp, b in new_pairs[common:]:
+    for slot, b in tail:
+        fp = b.get("_fp") or _block_key(b)
         w = progress.pop(slot, None)
         if w is None:
             w = builder(b)
@@ -2711,7 +2735,9 @@ def reconcile_widgets(
         keys.append((slot, fp))
     # 统一校正流式态标记：复用控件的内容指纹不变但闭合状态可能已翻转
     # （think/tool 在流式期间闭合且内容不再变化时，需原地恢复正常态）
-    for i, (_, _, b) in enumerate(new_pairs[: len(widgets)]):
+    for i, (_, b) in enumerate(items):
+        if b["type"] not in ("think", "tool_streaming", "tool"):
+            continue
         w = widgets[i]
         if isinstance(w, ThinkCard):
             w.apply_streaming(streaming and not b.get("completed", True))
@@ -3227,8 +3253,15 @@ class MarkdownBlockViewer(QWidget):
         for code in self.findChildren(CodeBlockWidget):
             code.refresh_theme()
 
-    def cleanup(self) -> None:  # 兼容 MessageCard 调用签名
-        pass
+    def cleanup(self) -> None:
+        # deleteLater 前仍可能收到下一拍。取消建块并释放捕获消息卡的延迟回调。
+        self._render_timer.stop()
+        if (timer := getattr(self, "_incr_timer", None)) is not None:
+            timer.stop()
+        self._cancel_paged_body()
+        self._lazy_markdown_cb = None
+        self._parse_cache = (None, None)
+        self._tool_md_cache.clear()
 
     # ── MessageCard 灰度兼容层（duck-typing CodeWebViewer 调用面） ──
     def resizeEvent(self, event) -> None:  # noqa: N802
@@ -3451,14 +3484,7 @@ class MarkdownBlockViewer(QWidget):
         if runs:
             md = runs[0][0].strip()
         prev_md, prev_segs = self._parse_cache
-        if prev_md is None or not md.startswith(prev_md):
-            # 内容替换 / 首帧：全量解析（同时产顶层段元数据供后续增量）
-            blocks, segs = parse_blocks(md, with_spans=True)
-        else:
-            # [P0] 单调追加：复用已闭合顶层段，仅重解析尾部（等价性论证见
-            # _parse_blocks_incremental docstring）。force 且 md==prev_md 时
-            # 增量路径自然退化为全复用+空尾，正确。
-            blocks, segs = _parse_blocks_incremental(md, prev_md, prev_segs)
+        blocks, segs = _parse_viewer_blocks(md, prev_md, prev_segs)
         self._parse_cache = (md, segs)
         if runs:
             for i, (segment, preview) in enumerate(runs):
@@ -3540,6 +3566,7 @@ class MarkdownBlockViewer(QWidget):
 
     def _cancel_paged_body(self) -> None:
         self._page_items = None
+        self._page_md = ""
         if self._page_timer.isActive():
             self._page_timer.stop()
 
@@ -3558,7 +3585,7 @@ class MarkdownBlockViewer(QWidget):
         """
         items = self._page_items
         if items is None or self._page_md != self._md:
-            self._page_items = None
+            self._cancel_paged_body()
             return
         t0 = time.perf_counter()
         widgets, keys, lay = self._widgets, self._keys, self._body_lay
@@ -3576,7 +3603,7 @@ class MarkdownBlockViewer(QWidget):
         if cursor < len(items):
             self._page_timer.start(0)
         else:
-            self._page_items = None
+            self._cancel_paged_body()
 
 
     def _planned_items(self, source):

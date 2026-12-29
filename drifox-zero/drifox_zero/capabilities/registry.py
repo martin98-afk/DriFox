@@ -104,6 +104,31 @@ class _ProviderBatch:
             self.entries[cap_id, surface] = _Entry(provider, owner, experimental)
 
 
+class _Subscriptions:
+    """按登记顺序逆向卸载。首次单独退订时才建立身份索引，允许同一连接重复登记。"""
+
+    __slots__ = ("ordered", "_index")
+
+    def __init__(self):
+        self.ordered: dict[int, tuple[Any, Any]] = {}
+        self._index: dict[tuple[int, int], list[int]] | None = None
+
+    def add(self, signal, slot):
+        pair = (signal, slot)
+        token = id(pair)
+        self.ordered[token] = pair
+        if self._index is not None:
+            self._index.setdefault((id(signal), id(slot)), []).append(token)
+
+    def forget(self, signal, slot):
+        if self._index is None:
+            self._index = {}
+            for token, (s, cb) in self.ordered.items():
+                self._index.setdefault((id(s), id(cb)), []).append(token)
+        for token in self._index.pop((id(signal), id(slot)), ()):
+            del self.ordered[token]
+
+
 class CapabilityRegistry:
     """能力注册表单例。"""
 
@@ -143,7 +168,7 @@ class CapabilityRegistry:
         # 反向索引只存键。重定向时旧实现不被索引持有，撤销和按声明建池无需扫过无关别名。
         self._aliases_by_id: dict[str, set[tuple[str, str]]] = {}
         self._declared_cache: Dict[str, tuple] = {}
-        self._plugin_subs: Dict[str, List[Tuple[Any, Any]]] = {}
+        self._plugin_subs: Dict[str, _Subscriptions] = {}
         # host 无关的瞬时池缓存：(plugin, surface, declared 签名) -> pool。
         # 无宿主的调用点每次现建池，若不缓存则重建的池 _audited 恒空
         # → 审计日志每次调用都刷一行（实测 example.read 满屏）。
@@ -977,7 +1002,11 @@ class CapabilityRegistry:
     def track_subscription(self, plugin: str, signal: Any, slot: Any) -> None:
         with self._lock:
             self._ensure_open()
-            self._plugin_subs.setdefault(plugin or "", []).append((signal, slot))
+            key = plugin or ""
+            group = self._plugin_subs.get(key)
+            if group is None:
+                group = self._plugin_subs[key] = _Subscriptions()
+            group.add(signal, slot)
 
     def forget_subscription(self, plugin: str, signal: Any, slot: Any) -> None:
         """已在宿主退订，只移除该连接的卸载登记。"""
@@ -986,8 +1015,8 @@ class CapabilityRegistry:
             pairs = self._plugin_subs.get(key)
             if pairs is None:
                 return
-            pairs[:] = [(s, cb) for s, cb in pairs if s is not signal or cb is not slot]
-            if not pairs:
+            pairs.forget(signal, slot)
+            if not pairs.ordered:
                 del self._plugin_subs[key]
 
     def release_plugin(self, plugin: str, *, surface: str | None = None, cleanup: ExitStack | None = None) -> int:
@@ -1016,7 +1045,8 @@ class CapabilityRegistry:
                 if surface is None or sig[1] == surface:
                     self._evict_spec(sig)
             self._declared_cache.pop(plugin, None)
-            pairs = self._plugin_subs.pop(plugin or "", []) if surface in (None, primary_surface()) else []
+            group = self._plugin_subs.pop(plugin or "", None) if surface in (None, primary_surface()) else None
+            pairs = group.ordered.values() if group is not None else ()
             # 组件锁可能延迟清理。先原子撤掉服务表，防止订阅者看到已关闭的残缺版本。
             notify = None
             if any(scope.publications for scope in scopes):

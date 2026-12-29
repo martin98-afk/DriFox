@@ -116,6 +116,7 @@ def _public_index():
             ]
         ).casefold()
         rows.append((cid, item["surfaces"], text))
+    rows.sort(key=lambda row: row[0])
     return index, rows
 
 
@@ -140,16 +141,31 @@ def search(query: str, *, surface: str = "", limit: int = 12) -> list[dict]:
     terms = set(re.findall(r"[a-z0-9_]+", query))
     for part in re.findall(r"[一-龥]+", query):
         terms.update(part[i : i + 2] for i in range(len(part) - 1))
-    found = []
+    # ID 已升序，同分只保留前 limit 项。大范围匹配不再创建逐行排序元组。
+    buckets: dict[int, list[str]] = {}
     index, rows = _public_index()
+    single = terms == {query}
     for cid, surfaces, text in rows:
         if surface and surfaces and surface not in surfaces:
             continue
-        hits = 0
-        for term in terms:
-            hits += term in text
         contains = query in text
-        if hits or contains or cid.startswith(query):
-            score = 1000 * (cid == query) + 100 * cid.startswith(query) + 30 * contains + hits
-            found.append((-score, cid))
-    return [deepcopy(index[cid]) for _, cid in sorted(found)[:limit]]
+        if single:
+            hits = contains
+        else:
+            hits = 0
+            for term in terms:
+                hits += term in text
+        if not hits and not contains:
+            continue
+        score = 1000 * (cid == query) + 100 * cid.startswith(query) + 30 * contains + hits
+        bucket = buckets.get(score)
+        if bucket is None:
+            buckets[score] = [cid]
+        elif len(bucket) < limit:
+            bucket.append(cid)
+    result = []
+    for score in sorted(buckets, reverse=True):
+        result.extend(deepcopy(index[cid]) for cid in buckets[score][: limit - len(result)])
+        if len(result) == limit:
+            break
+    return result

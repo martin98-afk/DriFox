@@ -18,7 +18,7 @@ from contextlib import AbstractContextManager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial, update_wrapper
-from types import CoroutineType, FunctionType, MethodType
+from types import CoroutineType, FunctionType, MappingProxyType, MethodType
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Set
 
 from drifox_zero.capabilities import catalog
@@ -305,7 +305,8 @@ class CapabilityPool(Mapping):
         self._ceiling = None
         self._surface_version = registry._surface_versions.get(surface, 0) if registry is not None else 0
         self._values: Dict[str, Any] = {}
-        self._audited: Set[str] = set()
+        # 有注册表时审计已跨池去重，仅独立构造的池需要自己的集合。
+        self._audited: set[str] | None = set() if registry is None else None
 
     # ── Mapping 协议 ──
 
@@ -722,20 +723,24 @@ class CapabilityPool(Mapping):
             if key in reg._audited:
                 return
             reg._audited.add(key)
-            self._audited.add(cap_id)
-        elif cap_id in self._audited:
-            return
         else:
+            assert self._audited is not None
+            if cap_id in self._audited:
+                return
             self._audited.add(cap_id)
+        if self._surface == "runtime":
+            return  # 进程组装在日志初始化前发生。权限审计保留在 registry._audited。
         spec = catalog.get(cap_id)
         level = spec.level.value if spec else "unknown"
         msg = f"[CapabilityAudit] plugin={self._plugin or '(builtin)'} cap={cap_id} level={level}"
-        if self._surface == "runtime":
-            return  # 进程组装在日志初始化前发生。权限审计保留在 registry._audited。
         if spec is not None and spec.level is CapabilityLevel.HIGH:
             logger.warning(msg)
         else:
             logger.info(msg)
+
+
+_NO_IDS: frozenset[str] = frozenset()
+_NO_ALIASES: Mapping[str, Any] = MappingProxyType({})
 
 
 class _ServiceView(CapabilityPool):
@@ -746,15 +751,21 @@ class _ServiceView(CapabilityPool):
         registry._ensure_open()
         scope.has_service_grants = True
         surface = scope.surface
+        declared = frozenset(ids)
+        providers = {cid: entry for cid in ids if (entry := registry._entries.get((cid, surface))) is not None}
+        # 表在锁内新建且只属于当前视图。全部可用时直接复用声明集合，缺项仍须保留以便后续热加载。
+        allowed = declared if len(providers) == len(declared) else frozenset(providers) if providers else _NO_IDS
         return cls(
             plugin=scope.plugin,
             surface=surface,
             host=None,
             registry=registry,
             scope=scope,
-            declared=frozenset(ids),
-            ungated=frozenset(),
-            providers={cid: entry for cid in ids if (entry := registry._entries.get((cid, surface))) is not None},
+            declared=declared,
+            ungated=_NO_IDS,
+            providers=providers,
+            allowed=allowed,
+            legacy_providers=_NO_ALIASES,
         )
 
     def _refresh(self, reg, scope) -> None:

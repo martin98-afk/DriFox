@@ -5,9 +5,11 @@ from __future__ import annotations
 import os
 import stat
 import time
+from hashlib import blake2b
 from pathlib import Path
 
 from drifox_zero.kernel import KNOWN_COMPONENTS, ROOT_FILE_COMPONENTS
+from drifox_zero.loaders._source_file import read_source
 
 
 def normalize_path(path) -> str:
@@ -109,6 +111,7 @@ def file_revision(events):
     if len(events) > 128:
         return None
     files = {}
+    remaining = 4 * 1024 * 1024
     for kind, path in events:
         # 删除后可能已经出现同名替代文件，仍要让宿主重新确认组件和来源。
         if kind == 3:
@@ -120,9 +123,20 @@ def file_revision(events):
         except OSError:
             return None
         # 目录时间戳不反映子文件原地改写，也不能借用符号链接目标的版本。
-        if not stat.S_ISREG(info.st_mode):
+        size = info.st_size
+        if not stat.S_ISREG(info.st_mode) or size > min(remaining, 2 * 1024 * 1024):
             return None
-        files[path] = (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        # 同秒等长写入、还原时间戳的同步和原地保存不能被视为重复通知。
+        # 只留摘要。超过预算或读到保存中间态时，交给组件自己的正式加载检查。
+        try:
+            data = read_source(Path(path), size + 1)
+        except OSError:
+            return None
+        if len(data) != size:
+            return None
+        remaining -= size
+        digest = blake2b(data, digest_size=16).digest()
+        files[path] = (info.st_ino, size, info.st_mtime_ns, info.st_ctime_ns, digest)
     return files
 
 
@@ -142,11 +156,17 @@ class RecentChanges:
         # 不缩小原记录，也不因重复通知不断续期。新路径、改写、删除均放行。
         if previous and 0 <= now - previous[0] < 10 and revision.items() <= previous[1].items():
             return True
-        if len(self.revisions) >= 1024 and key not in self.revisions:
-            self.revisions.pop(next(iter(self.revisions)))
+        # 按最后一次实际派发顺序淘汰。久未编辑的组件不再永久占有整批文件名。
+        self.revisions.pop(key, None)
+        while self.revisions:
+            oldest = next(iter(self.revisions))
+            if len(self.revisions) < 1024 and 0 <= now - self.revisions[oldest][0] < 10:
+                break
+            self.revisions.pop(oldest)
         self.revisions[key] = (now, revision)
         return bool(
             installed_at
             and 0 <= now - installed_at < 10
-            and all(max(val[2:]) < installed_at * 1_000_000_000 for val in revision.values())
+            and (not previous or previous[0] < installed_at)
+            and all(max(val[2:4]) < installed_at * 1_000_000_000 for val in revision.values())
         )

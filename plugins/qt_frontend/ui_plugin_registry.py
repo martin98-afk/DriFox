@@ -10,6 +10,7 @@ import inspect
 import json
 import os
 import re
+import stat
 import threading
 import weakref
 from dataclasses import dataclass, field
@@ -1510,7 +1511,11 @@ class UIPluginRegistry:
 
         任一条不满足就静默丢弃该条目（插件的一部分能力失效，但不影响卡片其余渲染）。
         """
-        out: Dict[str, str] = {}
+        return {key: path for key, (path, _) in self.fence_asset_metadata(plugin_name, assets).items()}
+
+    def fence_asset_metadata(self, plugin_name: str, assets: Dict[str, str]) -> Dict[str, tuple[str, int]]:
+        """一次 stat 同时校验文件类型、大小并取得骨架缓存所需的修改时间。"""
+        out: Dict[str, tuple[str, int]] = {}
         root = self._plugin_paths.get(str(plugin_name))
         if not root or not assets:
             return out
@@ -1525,14 +1530,12 @@ class UIPluginRegistry:
                 continue
             if not path.startswith(prefix):
                 continue
-            if not os.path.isfile(path):
-                continue
             try:
-                if os.path.getsize(path) > self.FENCE_ASSET_MAX_BYTES:
-                    continue
-            except OSError:
+                info = os.stat(path)
+            except OSError, ValueError:
                 continue
-            out[key] = path
+            if stat.S_ISREG(info.st_mode) and info.st_size <= self.FENCE_ASSET_MAX_BYTES:
+                out[key] = (path, int(info.st_mtime))
         return out
 
     def get_tag_renderer(self, tag_name: str) -> Optional[TagRendererInfo]:

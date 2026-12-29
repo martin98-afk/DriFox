@@ -177,3 +177,15 @@ def test_full_estimation_counts_each_message_once_and_keeps_tail_check(monkeypat
     visits.clear()
     assert te.count_messages_tokens(messages, ratio=1.0) == expected
     assert visits == [messages[-1]]
+
+
+def test_append_reuses_prefix_storage():
+    messages = [_base_msg(i) for i in range(100)]
+    te.count_messages_tokens(messages)
+    key = (id(messages), "gpt-4", 0)
+    ids = te._get_prefix_cursors()[key][0]
+    for i in range(20):
+        messages.append(_reply_msg(i))
+        assert te.count_messages_tokens(messages) == sum(te.per_message_tokens(m) for m in messages)
+        assert te._get_prefix_cursors()[key][0] is ids
+    assert ids == list(map(id, messages))

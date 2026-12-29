@@ -526,6 +526,8 @@ class _Injection:
 class BoundResource:
     """宿主已创建的资源随授权或实现失效而关闭，不会自行重建。"""
 
+    __slots__ = ("plugin", "_registry", "_key", "_check", "_cleanup", "_scope", "close", "__weakref__")
+
     def __init__(self, ctx, cap_id: str, cleanup: Cleanup):
         self.plugin = ctx.plugin
         self._registry = ctx.registry

@@ -11,7 +11,16 @@ from contextlib import ExitStack
 from loguru import logger
 from PyQt5 import sip
 from PyQt5.QtCore import Qt, QThread, QTimer
-from PyQt5.QtWidgets import QAbstractButton, QApplication, QLabel, QLayout, QWidget
+from PyQt5.QtWidgets import (
+    QAbstractButton,
+    QApplication,
+    QCheckBox,
+    QLabel,
+    QLayout,
+    QPushButton,
+    QRadioButton,
+    QWidget,
+)
 
 # 仅回放纯展示属性。绝不重跑构造函数、连接信号、清空输入、打开文件或触发点击。
 _READERS = {
@@ -37,7 +46,11 @@ _READERS = {
     "setFixedWidth": "width",
     "setFixedHeight": "height",
 }
-_BUILDERS = {"__init__", "setup_ui", "setupUi", "init_ui", "initUI", "_init_ui", "_setup_ui", "build"}
+_LOCAL_LABELS = {"QLabel": QLabel, "QPushButton": QPushButton, "QRadioButton": QRadioButton, "QCheckBox": QCheckBox}
+_BUILDERS = {
+    "__init__", "setup_ui", "setupUi", "init_ui", "initUI", "_init_ui", "_setup_ui", "build",
+    "build_ui", "_build_ui", "_build_base_ui", "_setup_content", "_build_toolbar",
+}
 _REFRESH = {
     "refresh_theme",
     "_refresh_theme",
@@ -136,8 +149,10 @@ def _properties(method, receiver):
                 path, setter, args = _target(call.func.value, aliases), call.func.attr, call.args
             else:
                 continue
-        elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
-            target = stmt.targets[0]
+        elif (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1) or (
+            isinstance(stmt, ast.AnnAssign) and stmt.value is not None
+        ):
+            target = stmt.target if isinstance(stmt, ast.AnnAssign) else stmt.targets[0]
             if isinstance(target, ast.Name):
                 if writes[target.id] == 1 and (literal := _value(stmt.value)) is not None:
                     literals[target.id] = literal
@@ -150,6 +165,20 @@ def _properties(method, receiver):
                         parent = _target(stmt.value.args[-1], aliases)
                         if parent is not None:
                             parents[target.id] = parent
+                            # 没有 objectName 的局部标签也可以按明确的父控件、原文字和实际类型定位。
+                            call = stmt.value
+                            if (
+                                writes[target.id] == 1
+                                and isinstance(call.func, ast.Name)
+                                and call.func.id in _LOCAL_LABELS
+                                and len(call.args) == 2
+                                and not call.keywords
+                            ):
+                                arg = call.args[0]
+                                text = literals.get(arg.id) if isinstance(arg, ast.Name) else _value(arg)
+                                if isinstance(text, str) and text:
+                                    path = parent + (("local", call.func.id, target.id),)
+                                    yield (path, "setText", 1), (text,)
                 else:
                     aliases[target.id] = binding
                 continue
@@ -264,7 +293,17 @@ def _apply(widget, path, setter, previous, args, token, undo):
         if isinstance(part, tuple):
             if not isinstance(target, QWidget):
                 return
-            matches = target.findChildren(QWidget, part[1], Qt.FindDirectChildrenOnly)
+            if part[0] == "local":
+                if not previous or not args:
+                    return
+                kind = _LOCAL_LABELS[part[1]]
+                matches = [
+                    child
+                    for child in target.findChildren(kind, options=Qt.FindDirectChildrenOnly)
+                    if type(child) is kind and _text_label(child) and child.text() == previous[0]
+                ]
+            else:
+                matches = target.findChildren(QWidget, part[1], Qt.FindDirectChildrenOnly)
             if len(matches) != 1:
                 return
             target = matches[0]
@@ -291,7 +330,7 @@ def _apply(widget, path, setter, previous, args, token, undo):
     restore = _restore_size if size else _restore_property
     old = (target.minimumSize(), target.maximumSize(), target.size()) if size else (setter, current)
     # 还原在线新增又被撤销的语句。只存 Qt 值，不保存指向宿主或其他窗口的引用。
-    defaults = vars(target).setdefault("_live_ui_defaults", {})
+    defaults = vars(target).get("_live_ui_defaults", {})
     if args is None and token not in defaults:
         return
     undo.callback(restore, target, *old)
@@ -301,6 +340,7 @@ def _apply(widget, path, setter, previous, args, token, undo):
         restore(target, *original)
     else:
         if previous is None and token not in defaults:
+            vars(target).setdefault("_live_ui_defaults", defaults)
             defaults[token] = old
             undo.callback(defaults.pop, token, None)
         write(*args)
@@ -598,6 +638,24 @@ def suspend_customization(undo):
                 undo.after_commit(resume)
 
 
+def _matching_widgets(app, targets):
+    """单类更新让 Qt 在原生对象树里筛选，只把命中的控件带回 Python。"""
+    if len(targets) != 1:
+        # PyQt 的元组重载对父类和子类各返回一次匹配。同一实例不能重复迁移。
+        for widget in app.allWidgets():
+            if not targets or isinstance(widget, targets):
+                yield widget
+        return
+    query = targets[0]
+    for root in app.topLevelWidgets():
+        # 有父窗口的对话框也会出现在 topLevelWidgets 里，随所属窗口遍历一次。
+        if sip.isdeleted(root) or QWidget.parentWidget(root) is not None:
+            continue
+        if isinstance(root, targets):
+            yield root
+        yield from QWidget.findChildren(root, query)
+
+
 def refresh(changes, undo):
     """源码更新后按实际类型刷新所有存活实例。控件可实现 refresh_live 处理结构性变化。"""
     app = QApplication.instance()
@@ -608,7 +666,6 @@ def refresh(changes, undo):
     from drifox_zero.live_instances import check_fields, count
     from .widgets.live_component import instance_plan, migrate, seed_fields, validate_widget
 
-    suspend_customization(undo)
     affected = defaultdict(list)
     global_style = False
     for item in changes:
@@ -617,10 +674,14 @@ def refresh(changes, undo):
             affected[previous].append(item)
         elif isinstance(item.owner, type):
             affected[item.owner].append(item)
-        elif item.owner is item.module:
+        elif item.owner is item.module and item.module.__name__.startswith(f"{__package__}.widgets.modules."):
             affected[item.module.__name__].append(item)
         if item.module.__name__.endswith((".design_tokens", ".theme_style", ".theme_mode", ".appearance")):
             global_style = True
+    # 普通模块函数已原位发布，不影响挂载行或全局主题时无需遍历整棵控件树。
+    if not affected and not global_style:
+        return
+    suspend_customization(undo)
     # 只有 ui_composition.mount 登记的模块需要按宿主查询。普通控件改动无需读取所有窗口的实例字典。
     widget_only = not global_style and all(
         isinstance(owner, type)
@@ -630,9 +691,7 @@ def refresh(changes, undo):
     )
     targets = tuple(affected) if widget_only else ()
     by_type = defaultdict(list)
-    for widget in app.allWidgets():
-        if widget_only and not isinstance(widget, targets):
-            continue
+    for widget in _matching_widgets(app, targets):
         if sip.isdeleted(widget) or vars(widget).get("_live_retired"):
             continue
         by_type[type(widget)].append(widget)

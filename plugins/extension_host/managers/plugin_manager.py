@@ -616,24 +616,34 @@ class PluginManager:
     # ============================================================
 
     def initialize(self, app_data_dir: Optional[Path] = None):
-        """初始化插件管理器，扫描并加载所有插件
+        """同步入口供命令行、重扫和测试使用。"""
+        for _ in self.initialize_steps(app_data_dir, desktop=False):
+            pass
 
-        Args:
-            app_data_dir: 应用数据目录（如 .drifox/），用于定位用户插件
-        """
+    def initialize_steps(self, app_data_dir: Optional[Path] = None, *, desktop: bool = True):
+        """桌面冷启动在每个候选目录后让出控制权，由启动壳统一控制时间片。"""
         if self._initialized:
             return
 
         self._app_data_dir = app_data_dir
         # 0. 一次性迁移：system 单体插件拆分为 system-* 系列后的旧状态键改写
         self._migrate_split_system_states()
+        yield None
 
         # 安全模式：只扫系统插件，跳过发现缓存与 Claude/用户插件目录。
         # 缓存不能读也不能写：缓存 key 只含磁盘目录签名，与加载范围无关，
         # 读写会让正常启动命中「仅 system」的缓存并丢掉用户插件。
         if self._safe_mode:
             logger.warning("[PluginManager] 安全模式：仅加载系统插件（跳过 Claude/用户插件）")
-            self._discover_system_plugins()
+            if desktop:
+                system = []
+                for plugin in self._iter_plugin_dirs(self._SYSTEM_PLUGIN_DIR, "system"):
+                    if plugin is not None:
+                        system.append(plugin)
+                    yield None
+                self._activate_system_plugins(system)
+            else:
+                self._discover_system_plugins()
             # 安全模式同样要过前置门禁：约定上 system-* 之间不互相声明依赖，
             # 但一旦约定被打破，缺前置的插件不该在安全模式下静默加载。
             self._apply_plugin_deps_gate(self._plugins)
@@ -676,7 +686,18 @@ class PluginManager:
             self._last_scan_signature = self._rescan_signature(cache_key[3])
         except Exception:
             self._last_scan_signature = None
-        selected, _ = self._scan_selected_plugins()
+        yield None
+        if desktop:
+            # 候选项只保留在当前生成器中。窗口中途关闭时不暴露半份插件表或配置卡。
+            groups = {"system": {}, "claude": {}, "user": {}}
+            for kind, directory in self._discovery_roots():
+                for plugin in self._iter_plugin_dirs(directory, kind):
+                    if plugin is not None:
+                        groups[kind][plugin.name] = plugin
+                    yield None
+            selected, _ = self._select_discovered(groups)
+        else:
+            selected, _ = self._scan_selected_plugins()
         self._plugins.update(selected)
         self.watch_path_epoch = object()
         self._apply_deps_conflict_gate(self._plugins)
@@ -1225,6 +1246,9 @@ class PluginManager:
                     old.runtime.issue("manifest", "清单暂不可用，保留上次有效清单")
                     retained.add(name)
                     logger.warning(f"[PluginManager] {name} 的清单暂不可用，保留上次成功加载的版本")
+        return self._select_discovered(groups)
+
+    def _select_discovered(self, groups):
         self._discovery_candidates = groups
         return self._merge_discovered(groups["system"], groups["claude"], groups["user"], self._allow_user_override())
 
@@ -2168,7 +2192,9 @@ class PluginManager:
 
         每个子目录如果包含 .drifox-plugin/plugin.json，即视为一个插件。
         """
-        discovered = []
+        return [plugin for plugin in self._iter_plugin_dirs(base_dir, plugin_type) if plugin is not None]
+
+    def _iter_plugin_dirs(self, base_dir: Path, plugin_type: str):
         if base_dir.is_dir():
             # 显式排序：_plugins 插入序决定 iter_load_order 的同层顺序，
             # 依赖 iterdir 的返回序（NTFS 恰好字典序，其他 FS 不保证）会让
@@ -2180,10 +2206,7 @@ class PluginManager:
             for directory in entries:
                 if directory.name.startswith((".", "_")):
                     continue
-                plugin = self._scan_one_plugin_dir(directory, plugin_type, activate=False)
-                if plugin is not None:
-                    discovered.append(plugin)
-        return discovered
+                yield self._scan_one_plugin_dir(directory, plugin_type, activate=False)
 
     def _scan_one_plugin_dir(self, plugin_dir: Path, plugin_type: str, *, activate: bool = True) -> Optional[PluginInfo]:
         """扫描单个插件目录，返回 PluginInfo
@@ -2456,7 +2479,9 @@ class PluginManager:
 
     def _discover_system_plugins(self):
         """扫描系统插件目录 drifox-zero/drifox_zero/"""
-        plugins = self._scan_plugins(self._SYSTEM_PLUGIN_DIR, "system")
+        self._activate_system_plugins(self._scan_plugins(self._SYSTEM_PLUGIN_DIR, "system"))
+
+    def _activate_system_plugins(self, plugins):
         for p in plugins:
             self._index_plugin(p)
             self._activate_discovery(p)

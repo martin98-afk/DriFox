@@ -217,3 +217,27 @@ def test_prompt_actions_reverse_without_relayout_or_hidden_clicks(qtbot, qapp, m
     card.leaveEvent(QEvent(QEvent.Leave))
     assert actions.isHidden() and actions.action_opacity == 0
     assert card.sizeHint() == before
+
+
+def test_lazy_card_order_and_release():
+    import weakref
+
+    from plugins.qt_frontend.main_widget import _LazyCardQueue
+
+    class Card:
+        __hash__ = None
+
+        def __eq__(self, other):
+            return True
+
+    first, second = Card(), Card()
+    queue = _LazyCardQueue([first, second])
+    queue.extend([second, first])
+    assert len(queue) == 2 and Card() not in queue
+    assert queue.popleft() is first
+    queue.append(first)
+    assert queue.popleft() is second
+    ref = weakref.ref(first)
+    del first
+    queue.clear()
+    assert ref() is None

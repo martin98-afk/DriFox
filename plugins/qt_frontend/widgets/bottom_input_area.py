@@ -156,14 +156,31 @@ def strip_placeholders(text: str) -> str:
     return "".join(pieces)
 
 
+def _qt_span_length(text: str, start: int, end: int) -> int:
+    """按 Python 字符边界分段，限制长中文草稿转码的临时内存。"""
+    units = 0
+    while end - start > 16384:
+        units += len(text[start : start + 16384].encode("utf-16-le", "surrogatepass")) // 2
+        start += 16384
+    return units + len(text[start:end].encode("utf-16-le", "surrogatepass")) // 2
+
+
 def _qt_spans(text, spans):
     """顺序把不重叠的 Python 区间换成 Qt UTF-16 坐标，表情符号占两格。"""
+    # ASCII 的 Python 和 Qt 坐标相同，长草稿无需切片和转码。
+    if text.isascii():
+        prev = 0
+        for span in spans:
+            if span[0] >= prev:
+                yield span
+                prev = span[1]
+        return
     prev = offset = 0
     for start, end, value in spans:
         if start < prev:
             continue
-        offset += len(text[prev:start].encode("utf-16-le", "surrogatepass")) // 2
-        stop = offset + len(text[start:end].encode("utf-16-le", "surrogatepass")) // 2
+        offset += _qt_span_length(text, prev, start)
+        stop = offset + _qt_span_length(text, start, end)
         yield offset, stop, value
         prev, offset = end, stop
 
@@ -2482,7 +2499,7 @@ class SendableTextEdit(TextEdit):
             return
         # basename → 待消耗路径队列（同名文件按占位符出现顺序逐个消耗）
         queues: dict[str, list[str]] = {}
-        for p in attachments:
+        for p in reversed(attachments):
             queues.setdefault(_mention_basename(p), []).append(p)
 
         # 此刻文档内无胶囊对象，super().toPlainText() 与重写版等价且更省事；
@@ -2494,7 +2511,7 @@ class SendableTextEdit(TextEdit):
             queue = queues.get(m.group(1))
             if queue:
                 # 正序消耗：正文第 N 个同名占位符 ↔ 附件列表第 N 个同名路径
-                path = queue.pop(0)
+                path = queue.pop()
                 fmt = None if is_media(path) else self._make_mention_format(path)
                 spans.append((m.start(), m.end(), fmt))
         for start, end, fmt in self._find_assistant_mention_spans(raw, name_colors):

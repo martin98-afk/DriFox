@@ -126,3 +126,17 @@ def test_scroll_feedback_reverses_without_resizing(qtbot, monkeypatch):
     QApplication.sendEvent(bar, QEvent(QEvent.Type.Enter))
     assert not bar.motion.state() and bar.motion.progress == 1
     assert viewport.width() == width and bar.orientation() == Qt.Orientation.Vertical
+
+
+def test_sparse_long_lines_preserve_utf16_offsets(qtbot):
+    edit = LongMessageEdit()
+    qtbot.addWidget(edit)
+    prefix = ("🐾中文\n" * 1000) + "a" * 2048 + "\n"
+    middle = "\n🐾\n\n"
+    text = prefix + "b" * 2049 + middle + "c" * 4100
+    edit.set_source(text)
+    first = len(prefix.encode("utf-16-le")) // 2
+    second = first + 2049 + len(middle.encode("utf-16-le")) // 2
+    assert edit.breaks == [first + 2048, second + 2048, second + 4096]
+    assert edit.display_breaks == [pos + i for i, pos in enumerate(edit.breaks)]
+    assert edit.toPlainText() == text

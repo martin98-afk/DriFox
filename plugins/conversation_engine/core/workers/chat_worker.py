@@ -4,6 +4,7 @@ Chat Worker - OpenAI 对话执行器
 """
 
 from collections import Counter
+from functools import lru_cache
 
 import concurrent.futures
 import gc
@@ -366,13 +367,6 @@ def _build_deny_message(reason: str) -> str:
     return msg
 
 
-# [PERF] tool_call args 规范化 memo（候选 6）：循环检测路径对同一 args 串
-# 反复 loads+dumps（大 JSON 10KB 级有感）。规范化是确定性纯函数，按
-# args 原串 memo 安全。上限 256 条，超限整表清空（防大串膨胀，放弃精细淘汰）。
-_TOOL_ARGS_NORM_CACHE: Dict[str, str] = {}
-_TOOL_ARGS_NORM_CACHE_MAX = 256
-
-
 def _normalize_json_whitespace(s: str) -> str:
     """标准化 tool_call arguments 的装饰性空白（模块级私有辅助）。
 
@@ -385,6 +379,13 @@ def _normalize_json_whitespace(s: str) -> str:
     except Exception:
         # 退化：去掉所有空白（包括换行/制表）
         return re.sub(r"\s+", "", s)
+
+
+@lru_cache(maxsize=256)
+def _cached_tool_part(name: str, args: str, single: bool) -> str:
+    # 单调用只缓存最终签名，多调用仍需按完整字符串排序。
+    part = f"{name}|{_normalize_json_whitespace(args)}"
+    return hashlib.sha256(part.encode("utf-8")).hexdigest() if single else part
 
 
 def _build_token_usage(last_usage: Dict[str, Any], cache_stats=None) -> Dict[str, Any]:
@@ -2570,22 +2571,13 @@ class OpenAIChatWorker(dispatch.Worker):
         if len(recent_assistants) < threshold:
             return None
 
-        # 计算每个 assistant 消息的签名：sorted([(name, normalized_args)]) 的 sha256
-        signatures = []
-        for msg in recent_assistants:
-            sig = OpenAIChatWorker._compute_tool_call_signature(msg.get("tool_calls") or [])
-            signatures.append(sig)
-
-        # 检查最近 threshold 轮是否完全一致
-        if len(set(signatures)) == 1:
-            tool_calls = recent_assistants[0].get("tool_calls") or []
-            return {
-                "rounds": threshold,
-                "signature": signatures[0],
-                "tool_calls": tool_calls,
-            }
-
-        return None
+        # 保留轮数不足时零计算的路径，出现不同签名即可排除循环。
+        tool_calls = recent_assistants[0]["tool_calls"]
+        signature = OpenAIChatWorker._compute_tool_call_signature(tool_calls)
+        for msg in recent_assistants[1:]:
+            if OpenAIChatWorker._compute_tool_call_signature(msg["tool_calls"]) != signature:
+                return None
+        return {"rounds": threshold, "signature": signature, "tool_calls": tool_calls}
 
     @staticmethod
     def _compute_tool_call_signature(tool_calls: List[Dict]) -> str:
@@ -2597,26 +2589,30 @@ class OpenAIChatWorker(dispatch.Worker):
         - 去除 JSON token（`{}` `,` `:` `"`）周围的装饰性空格
         - 但保留字符串 value 内部的空格（如 "hello world"）
 
-        [PERF] 规范化走模块级 memo（候选 6）：同一 args 串重复签名计算
-        直接复用缓存，json.loads+dumps 仅首次执行。
+        短参数按最近使用顺序淘汰，长参数不进入全局缓存。
         """
         parts = []
+        single = len(tool_calls) == 1
         for tc in tool_calls:
             func = tc.get("function") or {}
             name = (func.get("name") or "").strip()
             raw = func.get("arguments") or ""
             args = raw.strip() if isinstance(raw, str) else stdjson.dumps(raw, sort_keys=True, default=str)
-            cached = _TOOL_ARGS_NORM_CACHE.get(args)
-            if cached is None:
-                cached = _normalize_json_whitespace(args)
-                if len(args) <= 8192:
-                    if len(_TOOL_ARGS_NORM_CACHE) >= _TOOL_ARGS_NORM_CACHE_MAX:
-                        _TOOL_ARGS_NORM_CACHE.clear()
-                    _TOOL_ARGS_NORM_CACHE[args] = cached
-            parts.append(f"{name}|{cached}")
+            if len(args) <= 8192 and len(name) <= 256:
+                part = _cached_tool_part(name, args, single)
+                if single:
+                    return part
+            else:
+                part = f"{name}|{_normalize_json_whitespace(args)}"
+            parts.append(part)
         parts.sort()
-        canonical = "\n".join(parts)
-        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        # 逐项编码，避免同时持有整批拼接文本及其 UTF-8 副本。
+        digest = hashlib.sha256()
+        for i, part in enumerate(parts):
+            if i:
+                digest.update(b"\n")
+            digest.update(part.encode("utf-8"))
+        return digest.hexdigest()
 
     # [A34] _truncate_repetitive_tool_calls 已拆除：用户裁决「主程序不对上下文
     # 做任何操作」，重复轮次自动裁剪（含插入终止提示）随静默清理路径一并退场；

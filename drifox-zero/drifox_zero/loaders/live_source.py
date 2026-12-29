@@ -6,13 +6,14 @@ import ast
 import inspect
 import linecache
 import logging
+import operator
 import re
 import sys
 import time
 import types
 import zlib
 from collections import Counter
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 from enum import EnumType
 from dataclasses import dataclass
 from importlib.machinery import PathFinder, SourceFileLoader
@@ -40,7 +41,7 @@ class _Pending(set[Path]):
 
 _retry: dict[Path, _Pending] = {}
 _functions = (ast.FunctionDef, ast.AsyncFunctionDef)
-# 只允许撤回本轮在线引入的名字，不能删除应用启动时已有的导出。
+# 记录在线新增的绑定。启动时已有的私有声明另行检查源码引用和运行时归属。
 _introduced = WeakKeyDictionary()
 _receipts: dict[str, dict] = {}
 # 视图和入口提交会调用插件。同一线程持有 RLock 时也不能再次提交同一插件。
@@ -157,7 +158,9 @@ class _Edit:
             ):
                 raise ValueError(f"运行时类已改变 {part}")
         if self.after is None and not isinstance(self.before, (ast.Expr, ast.Import, ast.ImportFrom)):
-            if self.name not in _introduced.get(owner, {}):
+            if self.name not in _introduced.get(owner, {}) and not _private_declaration(
+                self.name, self.before, member=bool(self.parents)
+            ):
                 raise _StructureRejected(f"删除原始定义需要重新加载插件 {self.name}", "definition_removed")
         previous = vars(owner).get(self.name) if isinstance(self.before, ast.ClassDef) else None
         return Change(module, owner, self.name, self.before, self.after, previous)
@@ -270,6 +273,18 @@ def track_sources(*, refresh_only: bool = False) -> None:
             track(name, root() / "plugins" / name, epoch=epoch)
 
 
+def _source_changed(path: Path, previous: bytes) -> bool:
+    # read_source 已核验普通文件、链接和读取前后身份。仅异常时再区分删除与临时不可读。
+    try:
+        current = _read_source(path)
+    except OSError:
+        if not path.is_file() or path.is_symlink():
+            return True
+        raise
+    # 通常两版等长。限制初始分配，避免新文件突然变大时为旧快照预留同等空间。
+    return current != zlib.decompress(previous, bufsize=min(len(current), _MAX_BYTES))
+
+
 def missed_changes() -> set[Path]:
     """文件监听器接管后补齐之前保存的源码。按内容比较，兼容同秒等长保存。"""
     with _lock:
@@ -277,7 +292,7 @@ def missed_changes() -> set[Path]:
     changed = set()
     for path, previous in initial:
         try:
-            if not path.is_file() or path.is_symlink() or _read_source(path) != zlib.decompress(previous):
+            if _source_changed(path, previous):
                 changed.add(path)
         except FileNotFoundError:
             changed.add(path)
@@ -557,7 +572,35 @@ def _install(item, value, undo):
     if type(value) in (classmethod, staticmethod) and isinstance(item.after, _functions):
         added[name] = (type(value), ref(value.__func__))
     else:
-        added[name] = ref(value) if isinstance(value, types.FunctionType) else value
+        added[name] = ref(value) if isinstance(value, (types.FunctionType, type)) else value
+
+
+def _private_declaration(name, node, *, member):
+    if not name.startswith("_") or name.startswith("__"):
+        return False
+    if isinstance(node, (ast.Assign, ast.AnnAssign)):
+        return name.isupper() and node.value is not None
+    return not member and isinstance(node, _functions) and not node.decorator_list and not node.type_params
+
+
+def _original_binding(item):
+    """仅撤销仍与旧声明一致的私有值或同模块普通函数，不触发用户相等性判断。"""
+    owner, name = item.owner, item.name
+    if name not in vars(owner):
+        return False
+    current = vars(owner)[name]
+    if isinstance(item.before, _functions):
+        if type(current) is not types.FunctionType or current.__globals__ is not vars(owner):
+            return False
+        code = getattr(current, "__drifox_dispatch__", current).__code__
+        return code.co_qualname == name and Path(code.co_filename) == Path(item.module.__file__)
+    node = item.before.value
+    if isinstance(node, ast.Dict) and not node.keys:
+        return name.endswith("_CACHE") and type(current) is dict and not current
+    if type(current) not in (int, float, str, bool, bytes, complex, type(None), re.Pattern):
+        return False
+    expected = _declaration(item.module, node, name)
+    return type(expected) is type(current) and current == expected
 
 
 def _withdraw(item, undo):
@@ -569,6 +612,12 @@ def _withdraw(item, undo):
         if name not in vars(owner) or vars(owner)[name] is not expected:
             raise ValueError(f"不能在线删除已重绑定的导入 {name}")
         undo.callback(setattr, owner, name, expected)
+        delattr(owner, name)
+        return
+    if name not in added and _private_declaration(name, item.before, member=owner is not item.module):
+        if not _original_binding(item):
+            raise ValueError(f"不能在线删除已改变的私有声明 {name}")
+        undo.callback(setattr, owner, name, vars(owner)[name])
         delattr(owner, name)
         return
     expected = added.get(name)
@@ -726,6 +775,23 @@ def _diff(module_name, package, before, after, parents=(), *, lines=None):
                     f"移除的导入仍在使用 {change.name}", "import_in_use", getattr(change.before, "lineno", None)
                 )
             yield change
+    # 一次扫描核对所有撤回的私有声明。类属性还可能通过 self、cls 或类名读取。
+    removed = {
+        key[0] for key in old.keys() - new.keys() if _private_declaration(key[0], old[key], member=bool(parents))
+    }
+    if removed:
+        for stmt in after:
+            for ref_node in ast.walk(stmt):
+                if isinstance(ref_node, ast.Name):
+                    used = ref_node.id
+                elif isinstance(ref_node, ast.Attribute):
+                    used = ref_node.attr
+                elif isinstance(ref_node, ast.Constant) and type(ref_node.value) is str:
+                    used = ref_node.value
+                else:
+                    continue
+                if used in removed:
+                    raise _StructureRejected(f"移除的私有声明仍在使用 {used}", "definition_in_use", ref_node.lineno)
     for key in old:
         if key in new:
             continue
@@ -772,8 +838,28 @@ def _set(undo: ExitStack, owner, name, value):
     setattr(owner, name, value)
 
 
+_ARITHMETIC = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+}
+
+
 def _literal(value):
     """允许声明值更新，禁止把可变的运行时缓存重置成初始状态。"""
+    if isinstance(value, ast.BinOp) and (operation := _ARITHMETIC.get(type(value.op))):
+        # 只接受有界的内置数值，不能借重载运算符调用插件代码或构造大字符串。
+        left, right = _literal(value.left), _literal(value.right)
+        if all(type(v) is float or type(v) is int and v.bit_length() <= 256 for v in (left, right)):
+            try:
+                result = operation(left, right)
+            except ArithmeticError as exc:
+                raise ValueError("无效的数值常量") from exc
+            if type(result) is float or result.bit_length() <= 256:
+                return result
+        raise ValueError("不支持该常量运算")
     result = ast.literal_eval(value)
     if not isinstance(result, (str, bytes, int, float, complex, bool, tuple, type(None))):
         raise ValueError("有状态对象的初始化不能在线重复执行")
@@ -799,6 +885,26 @@ def _signature(code, *, extra_keywords=0):
     )
 
 
+def _default(module, node):
+    """默认参数可以引用本模块已经导入的枚举，不能访问任意属性或创建可变对象。"""
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+        enum = vars(module).get(node.value.id)
+        if type(enum) is EnumType and node.attr in vars(enum)["_member_map_"]:
+            return vars(enum)["_member_map_"][node.attr]
+        raise ValueError("未确认枚举成员")
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Attribute) and isinstance(node.value.value, ast.Name):
+        # 部分原生枚举把值存放在外层类型的字典里。仅查清单登记的类型，不执行 getattr。
+        options = bundled()[module.__name__.split(".")[1]]["system_services"]
+        owner = vars(module).get(node.value.value.id)
+        if _registered(owner, options.get("live_enum_owners", ())) and not node.attr.startswith("_"):
+            members = type.__getattribute__(owner, "__dict__")
+            kind = members.get(node.value.attr)
+            if isinstance(kind, type) and node.attr in members and type(members[node.attr]) is kind:
+                return members[node.attr]
+        raise ValueError("未确认嵌套枚举成员")
+    return _literal(node)
+
+
 def _constant(module, node):
     if isinstance(node, ast.Dict) and node.keys:
         # 不接纳空缓存、解包、列表、集合或运行期工厂。
@@ -807,12 +913,7 @@ def _constant(module, node):
         return {_literal(k): _constant(module, v) for k, v in zip(node.keys, node.values)}
     if isinstance(node, ast.Tuple):
         return tuple(_constant(module, value) for value in node.elts)
-    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-        enum = vars(module).get(node.value.id)
-        if type(enum) is EnumType and node.attr in vars(enum)["_member_map_"]:
-            return vars(enum)["_member_map_"][node.attr]
-        raise ValueError("未确认枚举成员")
-    return _literal(node)
+    return _default(module, node)
 
 
 def _declaration(module, node, name=""):
@@ -827,7 +928,7 @@ def _declaration(module, node, name=""):
             if not node.args:
                 return frozenset()
             if len(node.args) == 1 and isinstance(node.args[0], (ast.Set, ast.Tuple, ast.List)):
-                return frozenset(_literal(v) for v in node.args[0].elts)
+                return frozenset(_default(module, v) for v in node.args[0].elts)
     if (
         isinstance(target, ast.Attribute) and target.attr == "compile" and isinstance(target.value, ast.Name)
         and vars(module).get(target.value.id) is re and not node.keywords and len(node.args) in (1, 2)
@@ -898,6 +999,11 @@ def _structural_edits(module, plan, options):
     specs = options.get("live_descriptors")
     if not specs or not options.get("refresh"):
         return plan.edits
+    if not any(
+        len(e.parents) == 1 and any(isinstance(getattr(n, "value", None), ast.Call) for n in (e.before, e.after))
+        for e in plan.edits
+    ):
+        return plan.edits
     namespace = vars(module).copy()
     for edit in plan.edits:
         if isinstance(edit.after, (ast.ImportFrom, ast.Import)):
@@ -927,17 +1033,19 @@ def _structural_edits(module, plan, options):
 
 
 def _new_type(item, codes, undo):
-    """仅接纳以清单指定的已加载类型为唯一基类的简单声明。禁用类体副作用和装饰器。"""
+    """支持无基类的普通辅助类和清单登记的直接基类。禁止任意装饰器和类体调用。"""
     module, node = item.module, item.after
     name = module.__name__.split(".")[1]
     options = bundled()[name]["system_services"]
     allowed = options.get("live_type_bases", ())
-    if (not allowed or node.decorator_list or node.keywords or node.type_params or len(node.bases) != 1
-            or not isinstance(node.bases[0], ast.Name) or node.name.startswith("__")
+    plain = not node.bases and item.before is None
+    if (node.decorator_list or node.keywords or node.type_params
+            or not plain and (len(node.bases) != 1 or not isinstance(node.bases[0], ast.Name))
+            or node.name.startswith("__")
             or (item.before is None and node.name in vars(module))):
         raise ValueError(f"不能在线创建该类型 {node.name}")
-    base = vars(module).get(node.bases[0].id)
-    if not _registered(base, allowed):
+    base = object if plain else vars(module).get(node.bases[0].id)
+    if not plain and not _registered(base, allowed):
         raise ValueError(f"新类型的基类未登记 {node.name}")
     if item.before is not None:
         previous = item.previous_type
@@ -950,16 +1058,28 @@ def _new_type(item, codes, undo):
     for stmt in _doc(node.body)[1]:
         if isinstance(stmt, ast.Pass):
             continue
-        if descriptors and isinstance(stmt, ast.Assign) and _key(stmt):
+        if isinstance(stmt, ast.Assign) and _key(stmt):
             field = _key(stmt)[0]
             call = stmt.value
+            if plain and field == "__slots__" and field not in reserved:
+                slots = _literal(call)
+                if type(slots) is not tuple or any(
+                    type(s) is not str or not s.isidentifier() or s.startswith("__") for s in slots
+                ):
+                    raise ValueError("辅助类只允许普通字段名组成的槽位元组")
+                reserved.add(field)
+                continue
             if field.startswith("__") or field in reserved:
                 raise ValueError("类体声明遮蔽已有名称")
-            if _descriptor(call, vars(module), descriptors):
+            if not plain and _descriptor(call, vars(module), descriptors):
                 if call.keywords or any(not isinstance(arg, ast.Name) or arg.id in vars(module)
-                                        or arg.id in reserved or arg.id not in ("str", "int", "float", "bool", "object", "bytes")
+                                        or arg.id in reserved or arg.id not in ("str", "int", "float", "bool", "object", "bytes", "list", "dict", "tuple")
                                         for arg in call.args) or call.func.id in reserved:
                     raise ValueError("描述符仅支持未遮蔽的内置类型参数")
+            elif not plain and isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "frozenset":
+                if any(isinstance(n, ast.Name) and n.id in reserved for n in ast.walk(call)):
+                    raise ValueError("类体声明遮蔽已有名称")
+                _declaration(module, call, field)
             else:
                 _literal(call)
             reserved.add(field)
@@ -967,7 +1087,9 @@ def _new_type(item, codes, undo):
         if not isinstance(stmt, ast.FunctionDef) or stmt.decorator_list or stmt.type_params or stmt.name in reserved:
             raise ValueError("新增类型只支持普通方法及已登记的声明")
         reserved.add(stmt.name)
-        if stmt.name.startswith("__") and stmt.name != "__init__":
+        if stmt.name.startswith("__") and stmt.name != "__init__" and not (
+            plain and stmt.name in {"__len__", "__iter__", "__contains__", "__getitem__", "__bool__"}
+        ):
             raise ValueError("新增类型不支持特殊方法")
         for value in (*stmt.args.defaults, *stmt.args.kw_defaults):
             if value is not None:
@@ -1060,10 +1182,17 @@ def _replace(item: Change, codes, undo, *, previous_globals=None):
     code = codes[qualname, first]
     if before is None:
         wrapper = None
-        if len(after.decorator_list) == 1 and isinstance(owner, type):
-            decorator = after.decorator_list[0]
-            if isinstance(decorator, ast.Name) and decorator.id not in vars(owner) and decorator.id not in vars(item.module):
+        if len(after.decorator_list) == 1 and isinstance(decorator := after.decorator_list[0], ast.Name):
+            local = vars(item.module)
+            if isinstance(owner, type) and decorator.id not in vars(owner) and decorator.id not in local:
                 wrapper = {"classmethod": classmethod, "staticmethod": staticmethod}.get(decorator.id)
+            elif owner is item.module or decorator.id not in vars(owner):
+                # 只接受标准库原函数。包装器持有原生成器，后续保存仍由 unwrap 原位更新。
+                factory = local.get(decorator.id)
+                if factory is contextmanager and code.co_flags & inspect.CO_GENERATOR:
+                    wrapper = contextmanager
+                elif factory is asynccontextmanager and code.co_flags & inspect.CO_ASYNC_GENERATOR:
+                    wrapper = asynccontextmanager
         if (after.decorator_list and wrapper is None) or code.co_freevars not in ((), ("__class__",)):
             raise ValueError(f"不能在线创建带装饰器或闭包的方法 {qualname}")
         closure = (types.CellType(owner),) if code.co_freevars else None
@@ -1105,9 +1234,9 @@ def _replace(item: Change, codes, undo, *, previous_globals=None):
         # 保持函数身份。宿主已保存的回调和已连接的绑定方法无需重新订阅。
         _set(undo, fn, "__code__", code)
     if before is None or not ast.compare(before.args, after.args):
-        _set(undo, fn, "__defaults__", tuple(map(_literal, after.args.defaults)) or None)
+        _set(undo, fn, "__defaults__", tuple(_default(item.module, v) for v in after.args.defaults) or None)
         kw = {
-            param.arg: _literal(value)
+            param.arg: _default(item.module, value)
             for param, value in zip(after.args.kwonlyargs, after.args.kw_defaults)
             if value is not None
         }
@@ -1316,6 +1445,18 @@ def prepare_changes(name, directory, paths, *, analyze=None) -> bool:
         except Exception:
             # 未导入模块不需要符合在线替换规则，语法错误和路径异常由正式事务统一报告。
             logger.debug("跳过源码预处理 %s", path, exc_info=True)
+    # 监听线程预热分组所需的导入名。仅复用本轮已读字节，正式提交仍重新核对文件和事务边界。
+    if (retry or len(paths) > 1) and (declarations := bundled()[name].get("reload_groups")):
+        from ._reload_groups import partition
+
+        batch = set(paths).union(retry or ())
+        if 1 < len(batch) <= _MAX_EVENTS:
+            with _prepare_lock:
+                prepared = _prepared.copy()
+            partition(
+                directory, batch, declarations, _sources.copy(), _BATCH_BYTES,
+                deferred=held if retry and len(retry) <= _MAX_EVENTS else (), prepared=prepared,
+            )
     # 回退到旧内容可能是用户在修复失败的批次。事务忙、待重试、基线换代均保留通知。
     if retry or len(identical) != len(paths) or not _lock.acquire(blocking=False):
         return False
@@ -1432,7 +1573,35 @@ def _plan(name, directory, paths, record, checked):
             for path, plan in used.items():
                 if _prepared.get(path) is plan:
                     del _prepared[path]
-    return changes, snapshots, reload_entry, candidate
+    return _order_imports(changes), snapshots, reload_entry, candidate
+
+
+def _order_imports(changes):
+    """同批新增或更新的导出须先于 from 导入安装，保留其余定义及模块内的原顺序。"""
+    if len(changes) < 2 or not any(isinstance(item.after, ast.ImportFrom) for item, _ in changes):
+        return changes
+    from graphlib import CycleError, TopologicalSorter
+
+    modules, exports = {}, set()
+    for change in changes:
+        item = change[0]
+        module = item.module.__name__
+        modules.setdefault(module, []).append(change)
+        if item.owner is item.module and item.after is not None:
+            exports.add((module, item.name))
+    if len(modules) < 2:
+        return changes
+    order = TopologicalSorter()
+    for module, edits in modules.items():
+        order.add(module)
+        for item, _ in edits:
+            node = item.after
+            if isinstance(node, ast.ImportFrom) and (node.module, node.names[0].name) in exports:
+                order.add(module, node.module)
+    try:
+        return [change for module in order.static_order() for change in modules[module]]
+    except CycleError as exc:
+        raise _StructureRejected("本批新增导入存在循环依赖", "import_cycle") from exc
 
 
 def _finish_stage(record, stage=None):

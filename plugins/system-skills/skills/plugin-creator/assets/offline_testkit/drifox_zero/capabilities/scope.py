@@ -69,13 +69,7 @@ class CleanupStack:
                 raise RuntimeError(f"插件 {self.plugin} 已卸载，不能继续登记清理动作")
             self._callbacks[token] = callback
 
-        def dispose() -> None:
-            with self._lock:
-                action = self._callbacks.pop(token, None)
-            if action is not None:
-                _run_cleanup(action)
-
-        return dispose
+        return _DisposeHandle(self, token)
 
     def close(self) -> None:
         with self._lock:
@@ -86,6 +80,27 @@ class CleanupStack:
                 _run_cleanup(action)
             except Exception:
                 logger.exception(f"[Capability] 插件 {self.plugin} 释放资源失败，继续清理")
+
+
+class _DisposeHandle:
+    """句柄只保存栈和令牌，避免每个常驻订阅都持有函数和闭包单元。"""
+
+    __slots__ = ("_stack", "_token", "__weakref__")
+
+    def __init__(self, stack: CleanupStack, token: object) -> None:
+        self._stack: CleanupStack | None = stack
+        self._token = token
+
+    def __call__(self) -> None:
+        stack = self._stack
+        if stack is None:
+            return
+        with stack._lock:
+            action = stack._callbacks.pop(self._token, None)
+            # 调用方可能长期保存退订句柄，不再通过它持有插件作用域。
+            self._stack = None
+        if action is not None:
+            _run_cleanup(action)
 
 
 class TrialSetups(dict):

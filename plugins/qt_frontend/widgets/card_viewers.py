@@ -90,7 +90,7 @@ from .render import (
 )
 from .render.group_dom import GROUP_CSS, GROUP_JS
 from .render.live_rows import completes_list_marker, render_rows
-from .render.web_skeleton import WebSkeleton
+from .render.web_skeleton import WebSkeleton, cache_skeleton
 from ..contracts.message_layout import ORIGINAL, describe_group, layout_items
 from .render_crash_queue import RenderCrashQueue
 from .card_render_core import (
@@ -3591,7 +3591,7 @@ class CodeWebViewer(ServoView):
         )
 
         # ── 骨架全局缓存：多张卡片共享同一份 HTML 模板 ──
-        # 缓存键由主题色 + 字体 + light 模式组成，最多 ~8 条 × 54KB ≈ 432KB
+        # 模板缓存同时限制条目数与页面、脚本的总字节数。
         theme = current_theme()
         body_font_size = scale_font_size(14)
         code_font_size = scale_font_size(13)
@@ -3599,7 +3599,7 @@ class CodeWebViewer(ServoView):
         small_font_size = scale_font_size(11)
         tiny_font_size = scale_font_size(10)
 
-        theme_fp = json.dumps({k: theme[k] for k in sorted(theme)}, option=json.OPT_SORT_KEYS).decode("utf-8")
+        theme_fp = json.dumps(theme, option=json.OPT_SORT_KEYS)
         # mermaid vendor URL 进 key：热替换 vendor 文件后能让旧骨架缓存失效
         _mmd_metrics_url, _mmd_lib_url = _get_mermaid_vendor_urls()
         # KaTeX vendor URL 进 key：与 mermaid 同策略，热替换后骨架缓存失效
@@ -3610,7 +3610,6 @@ class CodeWebViewer(ServoView):
         # 插件 fence 渲染器的 assets 表（file:// URL + 权限）内联进骨架；
         # 签名（路径 + mtime）进 key，插件 assets 热替换后旧骨架自动失效。
         _fence_assets_js, _fence_perms_js, _fence_assets_sig = _fence_assets_for_skeleton()
-        _widget_grants_js = _js_literal({_p: True for _p in _BUILTIN_FENCE_PERMS.get("widget", [])})
         # mermaid 主题联动：取 Colors 而非硬编码，避免浅色主题下白叠白
         # （MEMORY.md 记录的反复出现的缺陷模式）。Colors 大写属性由主题 YAML 自动填充。
         mmd_text_color = Colors.TEXT_PRIMARY
@@ -3662,6 +3661,7 @@ class CodeWebViewer(ServoView):
             self._show_skeleton(cached)
             return
 
+        _widget_grants_js = _js_literal({_p: True for _p in _BUILTIN_FENCE_PERMS.get("widget", [])})
         tag_css = []
         for act, col in ACTION_COLOR_MAP.items():
             tag_css.append(
@@ -9619,10 +9619,7 @@ class CodeWebViewer(ServoView):
         """
         # 存入全局骨架缓存，避免后续卡片重复构造同一 HTML 模板
         document = WebSkeleton(html)
-        _skeleton_cache[cache_key] = document
-        _skeleton_cache.move_to_end(cache_key)
-        if len(_skeleton_cache) > _SKELETON_CACHE_MAX:
-            _skeleton_cache.popitem(last=False)  # LRU：淘汰最久未用
+        cache_skeleton(_skeleton_cache, cache_key, document, _SKELETON_CACHE_MAX)
         # 以项目根目录为基础 URL，使相对路径图片（如 images/xxx.png）可正确解析
         # [MEM] 离屏冻结过的页先恢复 Active，否则导航会被挂起
         self._thaw_page_if_frozen()
@@ -15677,16 +15674,15 @@ def _fence_assets_for_skeleton() -> tuple:
     def _builtin_only() -> tuple:
         return ("{}", _js_literal(_BUILTIN_FENCE_PERMS), ())
 
-    empty = _builtin_only()
     try:
         from ..ui_plugin_registry import UIPluginRegistry
 
         reg = UIPluginRegistry.get_instance()
         renderers = reg.get_all_fence_renderers()
     except Exception:
-        return empty
+        return _builtin_only()
     if not renderers:
-        return empty
+        return _builtin_only()
 
     assets: dict = {}
     perms: dict = {_lang: list(_ps) for _lang, _ps in _BUILTIN_FENCE_PERMS.items()}
@@ -15694,21 +15690,18 @@ def _fence_assets_for_skeleton() -> tuple:
     for lang in sorted(renderers):
         info = renderers[lang]
         try:
-            resolved = reg.resolve_fence_assets(info.plugin_name, info.assets)
+            resolved = reg.fence_asset_metadata(info.plugin_name, info.assets)
         except Exception:
             resolved = {}
         entry: dict = {}
         for key in sorted(resolved):
-            path = resolved[key]
+            path, mtime = resolved[key]
             try:
                 url = QUrl.fromLocalFile(path).toString()
             except Exception:
                 continue
             entry[key] = url
-            try:
-                sig.append((lang, key, path, int(os.path.getmtime(path))))
-            except OSError:
-                sig.append((lang, key, path, 0))
+            sig.append((lang, key, path, mtime))
         if entry:
             assets[lang] = entry
         if info.bridge_permissions:

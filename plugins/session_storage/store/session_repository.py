@@ -10,6 +10,7 @@ import hashlib
 from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
+from sys import getsizeof
 from threading import RLock, Thread
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -417,6 +418,7 @@ def _has_inline_data_image_blocks(messages: List[Any]) -> bool:
 # 上限 ≈20MB，防长会话多图常驻。
 _REVIVE_CACHE: "OrderedDict[tuple, str]" = OrderedDict()
 _REVIVE_CACHE_MAX = 4
+_REVIVE_CACHE_BYTES = 20 * 1024 * 1024
 _REVIVE_CACHE_LOCK = RLock()
 # 发送前图片总量预算（data URI 字符数）：多图长会话 revive 后 base64 膨胀
 # 可把请求体推过服务商字节上限（OpenCode Go 64 MiB → 413）。48 MiB 给文本/
@@ -453,10 +455,11 @@ def revive_vision_image_refs(messages: List[Any], root_dir=None, max_total_bytes
     base_dir = Path(root_dir) / "screenshots" / "persisted"
     # 同一次 revive 调用内按 (session_id, file, mime) 复用编码结果；失败/空
     # 结果分支不缓存保持逐块重试语义；同一 ref 的编码结果确定性，重复编码纯浪费。
-    encode_cache: Dict[tuple, str] = {}
+    # 剩余预算只会减少。已超预算的引用仅记 None，避免整批被省略的图片驻留至发送准备结束。
+    encode_cache: dict[tuple, str | None] = {}
 
-    def _revive_ref(block: Dict[str, Any]) -> Tuple[str, str]:
-        """单个 image_ref 块 → (data_uri, 文件名)；失败/缺失返回 ("", 文件名)。"""
+    def _revive_ref(block: Dict[str, Any], remaining: int | None = None) -> tuple[str | None, str]:
+        """返回 data URI 与文件名。空串表示失效，None 表示超预算。"""
         ref = block.get("image_ref") or {}
         fname = str(ref.get("file") or "")
         sid = str(ref.get("session_id") or "")
@@ -464,37 +467,40 @@ def revive_vision_image_refs(messages: List[Any], root_dir=None, max_total_bytes
         try:
             cache_key = (sid, fname, str(ref.get("meta") or "image/png").split(";")[0])
             if cache_key in encode_cache:
-                data_uri = encode_cache.get(cache_key) or ""
+                data_uri = encode_cache[cache_key]
             else:
                 fpath = base_dir / sid / fname
-                if fname and fpath.exists():
-                    # 跨调用缓存：mtime+size 变了自动 miss（文件被替换即重编）
-                    try:
-                        _st = fpath.stat()
-                        rkey = (sid, fname, _st.st_mtime_ns, _st.st_size)
-                    except OSError:
-                        rkey = None
-                    if rkey is not None:
-                        with _REVIVE_CACHE_LOCK:
-                            cached = _REVIVE_CACHE.get(rkey)
-                            if cached is not None:
-                                _REVIVE_CACHE.move_to_end(rkey)
-                                data_uri = cached
+                if fname:
+                    # 一次 stat 同时检查存在性和版本，隔离不同目录与 MIME。
+                    stat = fpath.stat()
+                    rkey = (str(fpath.absolute()), cache_key[2], stat.st_mtime_ns, stat.st_size)
+                    with _REVIVE_CACHE_LOCK:
+                        cached = _REVIVE_CACHE.get(rkey)
+                        if cached is not None:
+                            _REVIVE_CACHE.move_to_end(rkey)
+                            data_uri = cached
                     if not data_uri:
-                        raw = fpath.read_bytes()
                         mime = cache_key[2]
-                        b64 = _base64.b64encode(raw).decode("ascii")
+                        b64 = _base64.b64encode(fpath.read_bytes()).decode("ascii")
                         data_uri = f"data:{mime};base64,{b64}"
+                        del b64
                         from ..utils import image_utils
 
                         data_uri = image_utils.compress_data_uri(data_uri)
-                        if rkey is not None:
+                        # 超大图仍完整返回，压缩失败时也不让原图长期占满缓存。
+                        if getsizeof(data_uri) <= _REVIVE_CACHE_BYTES:
                             with _REVIVE_CACHE_LOCK:
                                 _REVIVE_CACHE[rkey] = data_uri
-                                while len(_REVIVE_CACHE) > _REVIVE_CACHE_MAX:
+                                _REVIVE_CACHE.move_to_end(rkey)
+                                while (
+                                    len(_REVIVE_CACHE) > _REVIVE_CACHE_MAX
+                                    or sum(map(getsizeof, _REVIVE_CACHE.values())) > _REVIVE_CACHE_BYTES
+                                ):
                                     _REVIVE_CACHE.popitem(last=False)
-                if data_uri:
-                    encode_cache[cache_key] = data_uri
+            if data_uri:
+                if remaining is not None and len(data_uri) > remaining:
+                    data_uri = None
+                encode_cache[cache_key] = data_uri
         except OSError:
             data_uri = ""
         except Exception:  # noqa: BLE001 — 解码失败降级占位
@@ -541,15 +547,15 @@ def revive_vision_image_refs(messages: List[Any], root_dir=None, max_total_bytes
                 if kept_any and total >= max_total_bytes:
                     content[bi] = {"type": "text", "text": _omitted_image_placeholder(fname)}
                     continue
-                data_uri, fname = _revive_ref(block)
+                data_uri, fname = _revive_ref(block, max_total_bytes - total if kept_any else None)
+                if data_uri is None:
+                    content[bi] = {"type": "text", "text": _omitted_image_placeholder(fname)}
+                    continue
                 if not data_uri:
                     content[bi] = {
                         "type": "text",
                         "text": f"[图片已失效：{_ref_basename(fname or 'unknown')}]",
                     }
-                    continue
-                if kept_any and total + len(data_uri) > max_total_bytes:
-                    content[bi] = {"type": "text", "text": _omitted_image_placeholder(fname)}
                     continue
                 total += len(data_uri)
                 kept_any = True

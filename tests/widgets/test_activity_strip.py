@@ -214,6 +214,21 @@ def test_index_mapping_stays_correct_after_removal():
     assert strip.index_of("s2") == 0
 
 
+def test_strip_index_after_sparse_removals_and_reinsert():
+    strip, panel, _ = _strip()
+    for sid in "abcdef":
+        strip.apply(sid, _row(sid, ActivityState.RUNNING, sid))
+    for sid in "db":
+        strip.discard(sid)
+    strip.apply("b", _row("b", ActivityState.RUNNING, "b"))
+    assert strip.index_of("d") == -1
+    assert strip.index_of("b") == 4
+    assert [strip.index_of(sid) for sid in "acefb"] == list(range(5))
+    assert [tab["title"] for tab in panel.tabs] == list("acefb")
+    strip.sync([])
+    assert not strip._positions
+
+
 def test_activate_index_returns_session_and_calls_callback():
     strip, panel, activated = _strip()
     strip.apply("s1", _row("s1", ActivityState.RUNNING))

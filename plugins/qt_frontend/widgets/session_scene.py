@@ -40,7 +40,15 @@ class SceneStore:
         self.drop(key)
         if item.cost + sum(len(resource.data) for resource in set(item.resources())) > self.budget:
             return
-        item.slot = ref(slot, lambda _: self.drop(key))
+        # active 也会保留这个回调，不能由它延长旧会话整池资源的生命周期。
+        owner = ref(self)
+
+        def discard(handle):
+            store = owner()
+            if store is not None and (current := store.items.get(key)) is not None and current.slot is handle:
+                store.drop(key)
+
+        item.slot = ref(slot, discard)
         self.items[key] = item
         self.used += item.cost
         for resource in item.resources():

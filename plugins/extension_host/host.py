@@ -171,6 +171,38 @@ def run_on_main_thread(fn: Callable[[], Any], wait: bool = False, timeout: float
         raise box["error"]
     return True
 
+
+def _watch_batches(watch, paths, watch_filter, stop):
+    """原生监听失败时重建订阅，重新核对基线。退避等待可由关窗立即打断。"""
+    delay = 0.1
+    while not stop.is_set():
+        first = True
+        try:
+            for changes in watch(
+                *paths,
+                recursive=True,
+                debounce=500,
+                step=5,
+                rust_timeout=500,
+                yield_on_timeout=True,
+                stop_event=stop,
+                watch_filter=watch_filter,
+            ):
+                if stop.is_set():
+                    return
+                yield first, changes
+                first = False
+                delay = 0.1
+            if stop.is_set():
+                return
+            logger.warning("[PluginHost] 文件监听提前结束，将重新订阅")
+        except Exception:
+            logger.exception("[PluginHost] 文件监听中断，{} 秒后重新订阅", delay)
+        if stop.wait(delay):
+            return
+        delay = min(delay * 2, 5.0)
+
+
 class PluginHostService:
     """插件宿主服务（应用级单例，主线程创建）"""
 
@@ -323,7 +355,10 @@ class PluginHostService:
             # 记录初始化前的状态，用于判断是否为首次初始化
             was_initialized = pm.is_initialized()
             _scan_t0 = time.perf_counter()
-            pm.initialize(app_data_dir)
+            if desktop:
+                yield from pm.initialize_steps(app_data_dir)
+            else:
+                pm.initialize(app_data_dir)
             logger.debug(f"[StartupMark] plugin_scan 耗时 {(time.perf_counter() - _scan_t0) * 1000:.0f}ms")
 
             from drifox_zero.loaders.service_loader import start_services
@@ -945,23 +980,11 @@ class PluginHostService:
                 if stop.is_set():
                     return
                 track_sources()
-                first_batch = True
-                for changes in watch(
-                    *watch_paths,
-                    recursive=True,
-                    debounce=500,
-                    # 文件通知在后台收齐，主线程只需合并跨线程送来的同批组件。
-                    step=5,
-                    rust_timeout=500,
-                    yield_on_timeout=True,
-                    stop_event=stop,
-                    watch_filter=watch_filter,
-                ):
+                for first_batch, changes in _watch_batches(watch, watch_paths, watch_filter, stop):
                     if stop.is_set():
                         return
                     if first_batch:
                         # watch() 已注册文件事件，即使此时没有新事件也要核对启动期间的变更。
-                        first_batch = False
                         # 源码基线由进程共享，重启监听或切换分发目录后只补本次监听根内的修改。
                         changes = set(changes) | {
                             (2, str(path))

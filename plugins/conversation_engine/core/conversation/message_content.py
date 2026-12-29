@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
+import codecs
 import collections
 import re
 import threading
 import weakref
+from itertools import islice
 from typing import Any, Dict, List, Optional
 
 import orjson as json
@@ -214,23 +216,31 @@ _SANITIZE_PATTERN = re.compile('|'.join(re.escape(marker) for marker in _SENSITI
 # 按 name 直取缓存（省掉每 block 一次 import 查找 + registry 锁读）。
 # 失效钩子=版本号键：register/unregister/clear 自增 _version → key 不匹配整表
 # 重建；含 id(registry) 防 reset_instance 后 version 归零的陈旧命中。
-# 表容量=工具数，天然有界。
-_render_mode_memo: dict = {}
+# 历史消息也可能携带未注册的工具名，不能按当前注册的工具数量估算上限。
+_RENDER_MODE_LIMIT = 512
+_render_mode_memo: tuple = (None, {})
+
 
 def _lookup_render_mode(name: str) -> str:
+    global _render_mode_memo
     try:
         from ...dependencies import tools_registry
 
         registry = tools_registry()
+        if not isinstance(name, str) or len(name) > 256:
+            return registry.get_render_mode(name)
         key = (id(registry), registry.version)
-        if _render_mode_memo.get("key") != key:
-            _render_mode_memo.clear()
-            _render_mode_memo["key"] = key
-            _render_mode_memo["modes"] = {}
-        modes = _render_mode_memo["modes"]
-        if name not in modes:
-            modes[name] = registry.get_render_mode(name)
-        return modes[name]
+        generation, modes = _render_mode_memo
+        if key != generation:
+            # 整体更换，旧查询即使稍后完成也只会写入旧字典。
+            modes = {}
+            _render_mode_memo = (key, modes)
+        if name in modes:
+            return modes[name]
+        mode = registry.get_render_mode(name)
+        if len(modes) < _RENDER_MODE_LIMIT:
+            modes[name] = mode
+        return mode
     except Exception:
         return ""
 
@@ -343,7 +353,28 @@ def _clean_multimodal_blocks(blocks: List[Dict]) -> List[Dict]:
     return cleaned
 
 
-def _safe_truncate_json_array_or_object(serialized: str, max_len: int = 50000) -> str:
+_TOOL_JSON_LIMIT = 50000
+
+
+def _tool_argument_json(value: Any) -> str:
+    """只解码截断判断所需的前缀，额外一个字符区分刚好装满和超限。"""
+    try:
+        encoded = json.dumps(value)
+    except (AttributeError, TypeError):
+        serialized = str(value)
+    else:
+        # UTF-8 每个字符最多四字节。末尾不完整的字符留给解码器，不进入预览。
+        budget = 4 * (_TOOL_JSON_LIMIT + 1)
+        if len(encoded) > budget:
+            serialized, _ = codecs.utf_8_decode(memoryview(encoded)[:budget], "strict", False)
+        else:
+            serialized = encoded.decode("utf-8")
+    if len(serialized) > _TOOL_JSON_LIMIT:
+        return _safe_truncate_json_array_or_object(serialized)
+    return serialized
+
+
+def _safe_truncate_json_array_or_object(serialized: str, max_len: int = _TOOL_JSON_LIMIT) -> str:
     """安全截断 JSON 数组/对象，保持 JSON 合法性。
 
     当序列化后的 JSON 超过 max_len 时，截断到最后一个完整元素后补闭合括号。
@@ -727,13 +758,7 @@ def content_to_markdown(content: Any, *, render_custom=None) -> str:
                         # 原因：截断会产生非法 JSON，导致 _render_tool_block_content
                         # 解析失败，参数预览信息（如"更新待办（3项）"的计数）丢失。
                         # 仅在极端异常大时（>50KB）做安全截断。
-                        try:
-                            serialized = json.dumps(v).decode('utf-8')
-                        except (AttributeError, TypeError):
-                            serialized = str(v)
-                        if len(serialized) > 50000:
-                            # 极端情况：截断但保持 JSON 合法（截断到最后一个完整元素）
-                            serialized = _safe_truncate_json_array_or_object(serialized)
+                        serialized = _tool_argument_json(v)
                         args_parts.append(f'"{k}": {_sanitize_result(serialized)}')
                 args_json = "{" + ", ".join(args_parts) + "}"
             else:
@@ -860,7 +885,7 @@ def normalize_artifact_items(raw: Any) -> List[Dict[str, Any]]:
         meta = item.get("meta")
         if isinstance(meta, dict):
             clean_meta: Dict[str, Any] = {}
-            for k, v in list(meta.items())[:_ARTIFACT_META_LIMIT]:
+            for k, v in islice(meta.items(), _ARTIFACT_META_LIMIT):
                 if not isinstance(k, str):
                     continue
                 if isinstance(v, str):
@@ -1297,32 +1322,35 @@ def truncate_messages_at(messages: List[Dict[str, Any]], index: int) -> List[Dic
     cut = messages[: index + 1]
 
     # 截断结果里已有的 tool_call 声明 / 结果
-    declared: Dict[str, int] = {}  # tool_call_id → 声明它的 assistant 在 cut 中的下标
-    answered = set()  # tool_call_id → 已有结果
-    for i, msg in enumerate(cut):
+    declared = set()
+    answered = set()
+    malformed = False
+    for msg in cut:
         role = msg.get("role")
         if role == "assistant":
-            for tc in msg.get("tool_calls") or []:
+            for tc in msg.get("tool_calls") or ():
                 if isinstance(tc, dict) and tc.get("id"):
-                    declared[str(tc["id"])] = i
+                    declared.add(str(tc["id"]))
+                else:
+                    malformed = True
         elif role == "tool":
             tid = str(msg.get("tool_call_id") or "")
             if tid:
                 answered.add(tid)
 
-    # ① 丢弃找不到声明者的孤立 tool 消息
-    kept: List[Dict[str, Any]] = []
+    # 已配对的前缀直接返回独立切片。缺失 ID 的声明仍需走清理逻辑。
+    if not malformed and declared == answered:
+        return cut
+
+    # 同一遍过滤孤立结果和悬空声明，只复制需要修改的消息。
+    out: List[Dict[str, Any]] = []
     for msg in cut:
-        if msg.get("role") == "tool":
+        role = msg.get("role")
+        if role == "tool":
             tid = str(msg.get("tool_call_id") or "")
             if tid and tid not in declared:
                 continue
-        kept.append(msg)
-
-    # ② 剥掉悬空声明（结果在截断点之后）→ 按 id 重建 tool_calls
-    out: List[Dict[str, Any]] = []
-    for msg in kept:
-        if msg.get("role") != "assistant" or not msg.get("tool_calls"):
+        if role != "assistant" or not msg.get("tool_calls"):
             out.append(msg)
             continue
         kept_calls = [tc for tc in msg["tool_calls"] if isinstance(tc, dict) and str(tc.get("id") or "") in answered]
@@ -1365,36 +1393,24 @@ def get_user_round_ranges(
     # TeamMail 分两种形态：流式 hook 注入的邮件只渲染引用、不占 round（口径与
     # 渲染 batch 一致，否则撤回/删除按 round_index 定位会错删）；非流式的
     # 普通任务邮件是真实用户消息，照常占 round。判据见 _is_hook_message。
-    user_indices = [
-        idx for idx, msg in enumerate(canonical_messages)
-        if msg.get("role") == "user" and not _is_hook_message(msg)
-    ]
-
-    # 第一遍：计算每个 round 的 start
-    round_starts: List[int] = []
-    for pos, start_idx in enumerate(user_indices):
-        # 向前回溯起点：上一个 user 之后，或会话开头
-        prev_boundary = user_indices[pos - 1] + 1 if pos > 0 else 0
-        round_start = start_idx
-        for j in range(start_idx - 1, prev_boundary - 1, -1):
-            msg = canonical_messages[j]
-            hook_event = msg.get("_hook_event")
-            if hook_event:
-                if hook_event != "SessionStart":
-                    round_start = j  # 扩展起点到本 hook
-                # SessionStart: 会话级，跳过不扩展，继续向前
-                continue
-            if msg.get("role") == "user":
-                break  # 遇到上一个真实 user（无 _hook_event），停止
-            # 非 hook 非 user 消息，停止向前回溯
-            break
-        round_starts.append(round_start)
-
-    # 第二遍：end = 下一个 round 的 start（最后一个 round 则是消息总数）
+    # 连续 hook 中第一个非 SessionStart 消息可能属于下一个用户轮次。
+    # 真正遇到该轮时才能确定上一轮的终点，不另外保存两份索引。
     ranges: List[tuple[int, int]] = []
-    for i, start in enumerate(round_starts):
-        end = round_starts[i + 1] if i + 1 < len(round_starts) else len(canonical_messages)
-        ranges.append((start, end))
+    previous = pending = None
+    for idx, msg in enumerate(canonical_messages):
+        if msg.get("role") == "user" and not _is_hook_message(msg):
+            start = idx if pending is None else pending
+            if previous is not None:
+                ranges.append((previous, start))
+            previous = start
+            pending = None
+        elif event := msg.get("_hook_event"):
+            if pending is None and event != "SessionStart":
+                pending = idx
+        else:
+            pending = None
+    if previous is not None:
+        ranges.append((previous, len(canonical_messages)))
     return ranges
 
 

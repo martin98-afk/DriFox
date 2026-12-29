@@ -15,6 +15,30 @@ def reg():
     r.clear()
 
 
+def test_subscription_identity_order_and_release(reg):
+    from weakref import ref
+
+    class Slot:
+        __hash__ = None
+
+        def __eq__(self, other):
+            return True
+
+    disconnected = []
+    signal = SimpleNamespace(disconnect=lambda cb: disconnected.append(id(cb)))
+    first, second, third = Slot(), Slot(), Slot()
+    old = ref(first)
+    for slot in (first, second, first, third):
+        reg.track_subscription("demo", signal, slot)
+    reg.forget_subscription("demo", signal, first)
+    del first
+    assert old() is None
+    reg.track_subscription("demo", signal, second)
+    assert reg.release_plugin("demo") == 3
+    assert disconnected == [id(second), id(third), id(second)]
+    assert not reg._plugin_subs
+
+
 def test_register_unknown_requires_experimental(reg):
     with pytest.raises(KeyError) as ei:
         reg.register("nope.thing", lambda h: 1)

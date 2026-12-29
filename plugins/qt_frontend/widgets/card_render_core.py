@@ -1104,6 +1104,10 @@ def _looks_like_table_separator(line: str) -> bool:
 _FENCE_MARKER_RE = re.compile(r"`{3,}|~{3,}")
 
 
+# 分隔行必有前置表头。先按换行定位候选，避免为含管道符和选项的长脚本拆行。
+_TABLE_DIVIDER_LINE = re.compile(r"\n[^\S\n]*+[|:-][|:\t -]*+[^\S\n]*+(?=\n|\Z)")
+
+
 def _normalize_table_blocks(md_text: str) -> str:
     """给缺失空行的 markdown 表格补前后空行。
 
@@ -1124,6 +1128,8 @@ def _normalize_table_blocks(md_text: str) -> str:
     幂等：已经有空行的输入不产生任何改动。
     """
     if "|" not in md_text or "-" not in md_text:
+        return md_text
+    if len(md_text) >= 4096 and not _TABLE_DIVIDER_LINE.search(md_text):
         return md_text
     lines = md_text.split("\n")
     out: list = []
@@ -1157,7 +1163,7 @@ def _normalize_table_blocks(md_text: str) -> str:
             continue
         out.append(line)
         i += 1
-    return "\n".join(out)
+    return md_text if len(out) == n else "\n".join(out)
 
 
 # 「裸井号」编号：行首（含列表/引用标记之后）1-6 个 `#` 紧跟非空白字符。
@@ -1183,6 +1189,21 @@ _HTML_RAW_BLOCK_TAG_RE = re.compile(r"<(style|script)\b", re.IGNORECASE)
 _MARKDOWN_SPECIAL = re.compile(r"[#<`~]")
 
 
+def _fence_close_end(text: str, end: int, marker: str) -> int:
+    """返回顶格、同长度闭栏的行末下标，未闭合返回 -1。"""
+    prefix = "\n" + marker
+    pos = text.find(prefix, end)
+    while pos >= 0:
+        tail = pos + len(prefix)
+        end = text.find("\n", tail)
+        if end < 0:
+            end = len(text)
+        if end == tail or text[tail:end].isspace():
+            return end
+        pos = text.find(prefix, end)
+    return -1
+
+
 def _markdown_scan_lines(text: str):
     """只产出围栏外的候选行和未闭合的开栏标记。闭栏只能顶格出现，整段代码无需拆行。"""
     start = 0
@@ -1199,17 +1220,8 @@ def _markdown_scan_lines(text: str):
             continue
 
         marker = opening.group()
-        prefix = "\n" + marker
-        pos = text.find(prefix, end)
-        while pos >= 0:
-            tail = pos + len(prefix)
-            end = text.find("\n", tail)
-            if end < 0:
-                end = len(text)
-            if end == tail or text[tail:end].isspace():
-                break
-            pos = text.find(prefix, end)
-        if pos < 0:
+        end = _fence_close_end(text, end, marker)
+        if end < 0:
             yield start, line, marker
             return
         start = end + 1
@@ -2079,11 +2091,37 @@ def _is_render_fence_lang(lang: str) -> bool:
 # 开关：环境变量 DRIFOX_RENDER_CHANNEL_AUTO=1 显式启用；未设置 / 其它值一律关闭。
 _RENDER_CHANNEL_AUTO_ENV = "DRIFOX_RENDER_CHANNEL_AUTO"
 
-# 行内/块级 LaTeX：先匹配块级 $$...$$（允许换行），再匹配行内 $...$（不跨行）
-_LATEX_DOLLAR_RE = re.compile(r"\$\$[^\s$][\s\S]*?\$\$|\$\$[\s\S]*?[^\s$][\s\S]*?\$\$|(?<!\$)\$[^\s$]+?\$")
-_LATEX_BRACKET_RE = re.compile(r"\\\[[\s\S]*?\\\]")
-# markdown 图片语法 ![alt](url)
-_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+_LATEX_BODY_RE = re.compile(r"[^\s$]")
+_LATEX_INLINE_RE = re.compile(r"(?<!\$)\$[^\s$]+\$")
+
+
+def _has_latex(text: str) -> bool:
+    """只判断有无公式。未闭合时不对正文中的每一个字符重新尝试匹配闭符。"""
+    bracket = text.find("\\[")
+    if bracket >= 0 and text.find("\\]", bracket + 2) >= 0:
+        return True
+    if "$" not in text:
+        return False
+    # 块公式允许跨行和内部美元符。首尾双美元符之间有非空白、非美元字符即存在一组。
+    first = text.find("$$")
+    if first >= 0:
+        last = text.rfind("$$")
+        if first + 2 < last and _LATEX_BODY_RE.search(text, first + 2, last):
+            return True
+    return _LATEX_INLINE_RE.search(text) is not None
+
+
+def _has_markdown_image(text: str) -> bool:
+    """同一右方括号前的所有图片起点共享一次判定。"""
+    start = text.find("![")
+    while start >= 0:
+        end = text.find("]", start + 2)
+        if end < 0:
+            return False
+        if text.startswith("](", end):
+            return text.find(")", end + 2) >= 0
+        start = text.find("![", end + 1)
+    return False
 
 
 def _registered_fence_langs() -> Optional[frozenset]:
@@ -2213,12 +2251,12 @@ def _content_needs_webengine(content: Any) -> bool:
             return True
 
     # LaTeX 公式
-    if _LATEX_DOLLAR_RE.search(text) or _LATEX_BRACKET_RE.search(text):
+    if _has_latex(text):
         _log_render_reason("latex")
         return True
 
     # markdown 正文图片
-    if _MD_IMAGE_RE.search(text):
+    if _has_markdown_image(text):
         _log_render_reason("image")
         return True
 
@@ -2352,22 +2390,31 @@ def _matches_fence_indent(text: str, opening: int, line_start: int, start: int) 
     return text[indent:opening] == text[line_start:start]
 
 
+def _fence_line_marks(text: str, offset: int = 0):
+    """逐行返回行首、首个围栏候选和换行位置。分别保留两种标记的下标，避免反复搜索长尾。"""
+    ticks = text.find("```", offset)
+    waves = text.find("~~~", offset)
+    while ticks >= 0 or waves >= 0:
+        pos = ticks if waves < 0 or 0 <= ticks < waves else waves
+        end = text.find("\n", pos)
+        yield text.rfind("\n", 0, pos) + 1, pos, end
+        if end < 0:
+            return
+        if 0 <= ticks < end:
+            ticks = text.find("```", end + 1)
+        if 0 <= waves < end:
+            waves = text.find("~~~", end + 1)
+
+
 def _scan_chart_fences(text: str) -> tuple[int, bool]:
     """返回未闭合渲染围栏的起点，以及是否仍在任意围栏内。"""
     marker = ""
     open_pos = -1
     lang = ""
-    consumed = 0
-    for match in _CHART_FENCE_MARK_RE.finditer(text):
-        start = match.start()
-        if start < consumed:
-            continue  # 一行只处理首个围栏标记。
-        line_start = text.rfind("\n", 0, start) + 1
-        end = text.find("\n", start)
-        consumed = end if end >= 0 else len(text)
+    for line_start, start, end in _fence_line_marks(text):
         if line_start != start and not text[line_start:start].isspace():
             continue
-        stripped = text[start:consumed].strip()
+        stripped = text[start : end if end >= 0 else None].strip()
         if not marker:
             open_pos = start
             opening = _CHART_FENCE_OPEN_RE.match(stripped)
@@ -3494,146 +3541,96 @@ def _extract_formulas(md_text: str) -> str:
     if "$" not in md_text and "\\(" not in md_text and "\\[" not in md_text:
         return md_text
 
-    segments: list[tuple[bool, str]] = []  # (is_fence, text)
-    buf: list[str] = []
-    in_fence = False
-    fence_marker = ""
-    for line in md_text.split("\n"):
-        stripped = line.strip()
-        if in_fence:
-            buf.append(line)
-            if line.rstrip() == fence_marker:
-                segments.append((True, "\n".join(buf)))
-                buf, in_fence, fence_marker = [], False, ""
-        else:
-            m = _FENCE_MARKER_RE.match(stripped)
-            if m:
-                if buf:
-                    segments.append((False, "\n".join(buf)))
-                buf, in_fence, fence_marker = [line], True, m.group()
-            else:
-                buf.append(line)
-    # 流式半截 fence 到结尾：整段视为 fence，不提取
-    segments.append((in_fence, "\n".join(buf)))
+    if "```" not in md_text and "~~~" not in md_text:
+        return _extract_formulas_in_plain(md_text)
+    parts = []
+    cursor = copied = 0
 
-    return "\n".join(seg if is_fence else _extract_formulas_in_plain(seg) for is_fence, seg in segments)
+    def replace_plain(end: int):
+        nonlocal copied
+        plain = md_text[cursor:end]
+        rendered = _extract_formulas_in_plain(plain)
+        if rendered != plain:
+            parts.extend((md_text[copied:cursor], rendered))
+            copied = end
+
+    for start, end in _fence_spans(md_text, protect_protocol=False):
+        if start > cursor:
+            replace_plain(start - 1)
+        if end < 0:
+            break
+        cursor = end + 1
+    else:
+        if cursor > len(md_text):
+            # 保留旧版闭栏恰在文末时拼入的空尾段。
+            return "".join((*parts, md_text[copied:], "\n"))
+        replace_plain(len(md_text))
+    if not parts:
+        return md_text
+    parts.append(md_text[copied:])
+    return "".join(parts)
 
 
-def _line_tag_pending(line: str, tag: str, pending: bool) -> bool:
-    """单行内按出现顺序推进某注册标签的「未闭合」状态。
+_FENCE_CANDIDATE = re.compile(r"```|~~~")
 
-    等价于 ``_has_unclosed_registered_tag`` 的 rfind 语义（即「全文前缀里该标签
-    最后一个事件是否为 open」）。**不能用 open/close 计数比较**：``</mood><mood>``
-    两者计数相等但 rfind 判为未闭合。
-    """
-    open_tag = f"<{tag}>"
-    close_tag = f"</{tag}>"
-    i = 0
-    while True:
-        o = line.find(open_tag, i)
-        c = line.find(close_tag, i)
-        if o == -1 and c == -1:
-            return pending
-        if o != -1 and (c == -1 or o < c):
-            pending = True
-            i = o + len(open_tag)
-        else:
-            pending = False
-            i = c + len(close_tag)
+
+def _fence_spans(text: str, *, protect_protocol: bool):
+    """按原文下标扫描开闭栏。代码正文无需拆行，未闭合的最后一段以 -1 标记。"""
+    tags = _registered_tag_names_safe() if protect_protocol else ()
+    pending = set()
+    think = tool = checked = cursor = 0
+    while candidate := _FENCE_CANDIDATE.search(text, cursor):
+        pos = candidate.start()
+        start = text.rfind("\n", 0, pos) + 1
+        end = text.find("\n", pos)
+        if end < 0:
+            end = len(text)
+        cursor = end + 1
+        if start != pos and not text[start:pos].isspace():
+            continue
+        if protect_protocol:
+            # 前缀包含此前围栏内的标签。只推进上次检查以后新增的区间。
+            if text.find("<", checked, start) >= 0:
+                think += text.count("<think>", checked, start) - text.count("</think>", checked, start)
+                tool += text.count("<tool>", checked, start) - text.count("</tool>", checked, start)
+                for tag in tags:
+                    opened = text.rfind(f"<{tag}>", checked, start)
+                    closed = text.rfind(f"</{tag}>", checked, start)
+                    if opened > closed:
+                        pending.add(tag)
+                    elif closed >= 0:
+                        pending.discard(tag)
+            checked = start
+            if think > 0 or tool > 0 or pending or _PARTIAL_TAG_TAIL_RE.search(
+                text[max(0, start - _PARTIAL_TAG_TAIL_WINDOW) : start]
+            ):
+                continue
+        marker = _FENCE_MARKER_RE.match(text, pos).group()
+        close = _fence_close_end(text, end, marker)
+        yield start, close
+        if close < 0:
+            return
+        cursor = close + 1
 
 
 def _extract_fenced_code(md_text: str) -> tuple[list[str], str]:
-    """提取完整 fenced code 块为 \x00F<i>\x00 哨兵（inject 免疫保护）。
-
-    背景：_inject_think_cards/_inject_tool_blocks/_inject_tag_cards 全文扫描
-    <think>/<tool>/<tag> 协议标签，不感知 fence——代码示例内容里含协议标签
-    （讨论插件协议、展示调用格式时极常见）会被抽出渲染成假思考卡/工具框，
-    经差量 append 滞留正文底部。fence 跨空行整块产出修复后暴露（旧版尾段
-    产出丢内容反而掩盖了它）；全量渲染管线同样受影响。
-
-    提取后 inject 只作用于 fence 外文本；_restore_fenced_code 在 md.convert
-    前放回原文，fenced_code 正常渲染代码内容（协议标签转义为字面文本）。
-    fence 状态机与 _extract_formulas 同款语义；未闭合 fence（流式中间态，
-    _sanitize_incomplete_markdown 已补闭合，此处兜底）原样放回不提取。
-
-    [PERF] 单遍增量判定：原实现对每个 fence 开栏各调一次
-    ``_has_unclosed_think_or_tool(md_text[:offset])``，内含 4 次全文 str.count
-    + 每注册标签一次全文 rfind + 一次前缀切片拷贝 → O(fences × n) 二次复杂度。
-    实测 1.5MB 文本：60 fence 13ms、200 fence 86ms；而工具块展开
-    （_serve_tool_body → find_tool_segment_by_call_id）每次都要重跑一遍。
-    现改为随行扫描增量维护协议块状态，单次判定降为 O(1)，总复杂度 O(n)。
-
-    状态语义与 ``_has_unclosed_think_or_tool`` 逐项对齐：
-    - think/tool：原实现用 count 比较 → 净计数差分等价；
-    - 注册标签：原实现用 rfind（「最后一个事件是 open」）→ 布尔 pending 等价；
-    - 半截标签：原实现只看前缀尾 _PARTIAL_TAG_TAIL_WINDOW 字符 → 直接切窗口，
-      O(1)，不必构造前缀。
-    状态按「含 fence 内文本的原文前缀」推进（原实现的前缀就是 md_text[:offset]，
-    同样不跳过已提取的 fence），故 fence 内的协议标签也计入。
-    """
+    """以哨兵保护完整代码块，协议块内部及未闭合围栏保持原文。"""
     if "```" not in md_text and "~~~" not in md_text:
         return [], md_text
-
-    tag_names = _registered_tag_names_safe()
-    tag_pending: dict[str, bool] = dict.fromkeys(tag_names, False)
-    tag_open_count = 0
-    think_net = 0
-    tool_net = 0
-
     fences: list[str] = []
-    out_lines: list[str] = []
-    buf: list[str] | None = None
-    fence_marker = ""
-    offset = 0  # 当前行之前累计的字符数（协议块状态取样用）
-    for line in md_text.split("\n"):
-        stripped = line.strip()
-        if buf is None:
-            m = _FENCE_MARKER_RE.match(stripped)
-            # 🐛 孤儿 fence 熔断（2026-10-12 消息卡内容截断根因）：
-            # 开栏时若处于未闭合协议块（<think>/<tool>/注册 tag）内部，
-            # 这是协议块内容里的字面 fence（典型：模型思考里贴代码忘写闭合）。
-            # 此类 fence 绝不能提取：提取的哨兵落在协议块内部，会被后续
-            # _inject_think_cards/_inject_tool_blocks 的协议块替换一并吞掉，
-            # _restore_fenced_code 找不回哨兵 → 从 fence 到文末的全部内容
-            # 永久丢失（历史会话重开同样丢失，"偶尔内容显示不全"根因）。
-            # 放行后 fence 原文留在协议块内，由 think/tool 卡自身处理。
-            if m and not (
-                think_net > 0
-                or tool_net > 0
-                or tag_open_count > 0
-                or _PARTIAL_TAG_TAIL_RE.search(md_text[max(0, offset - _PARTIAL_TAG_TAIL_WINDOW) : offset])
-            ):
-                fence_marker = m.group()
-                buf = [line]
-            else:
-                out_lines.append(line)
-        else:
-            buf.append(line)
-            if line.rstrip() == fence_marker:
-                fences.append("\n".join(buf))
-                out_lines.append(f"\x00F{len(fences) - 1}\x00")
-                buf = None
-
-        # 协议块状态推进（放在 fence 判定之后：原实现取样的是「不含当前行」的
-        # 前缀 md_text[:offset]，与上面判定用的状态口径必须一致）
-        if "<" in line:
-            if "<think>" in line or "</think>" in line:
-                think_net += line.count("<think>") - line.count("</think>")
-            if "<tool>" in line or "</tool>" in line:
-                tool_net += line.count("<tool>") - line.count("</tool>")
-            for tag in tag_names:
-                if f"<{tag}>" in line or f"</{tag}>" in line:
-                    was = tag_pending[tag]
-                    now = _line_tag_pending(line, tag, was)
-                    if now != was:
-                        tag_pending[tag] = now
-                        tag_open_count += 1 if now else -1
-
-        offset += len(line) + 1
-    if buf is not None:
-        # 未闭合 fence：原样放回（流式中间态兜底，语义与 _extract_formulas 一致）
-        out_lines.extend(buf)
-    return fences, "\n".join(out_lines)
+    parts: list[str] = []
+    cursor = 0
+    for start, end in _fence_spans(md_text, protect_protocol=True):
+        if end < 0:
+            break
+        parts.append(md_text[cursor:start])
+        parts.append(f"\x00F{len(fences)}\x00")
+        fences.append(md_text[start:end])
+        cursor = end
+    if not fences:
+        return [], md_text
+    parts.append(md_text[cursor:])
+    return fences, "".join(parts)
 
 
 _FENCED_SENTINEL_RE = re.compile("\\x00F(\\d+)\\x00")
@@ -4584,13 +4581,13 @@ def _extract_closed_segments(md: str, *, start: int = 0):
         # 也计数，与行首状态机口径漂移。
         was_open = fence_open
         if "`" in seg or "~" in seg:
-            for line in seg.split("\n"):
-                stripped = line.strip()
+            for line_start, _, end in _fence_line_marks(seg):
+                line = seg[line_start : end if end >= 0 else None]
                 if fence_open:
                     if line.rstrip() == fence_marker:
                         fence_open = False
                         fence_marker = ""
-                elif opening := _FENCE_MARKER_RE.match(stripped):
+                elif opening := _FENCE_MARKER_RE.match(line.lstrip()):
                     fence_open = True
                     fence_marker = opening.group()
                     fence_start = i
@@ -4696,18 +4693,17 @@ def _render_stable_segment(md_seg: str, compact: bool = False, lazy_body: bool =
 # O(n²)。超过本阈值退回素色，结束后由全量渲染补齐。
 _TAIL_CODE_WRAP_MAX_CHARS = 4000
 
-_TAIL_MD_SYNTAX_RE = re.compile(
-    r"[`*_~\[\]#<>|\\$]"  # 行内/块级 markdown 标记（$ 为公式定界符，一并保守排除）
-    r"|!\["  # 图片
-    r"|https?://"  # 自动链接
-    r"|^\s{0,3}(?:[-+*]|\d+[.)])\s"  # 列表项
-    r"|^\s{0,3}>"  # 引用
-    r"|^\s{0,3}#{1,6}\s"  # 标题
-    r"|^\s{0,3}```"  # 代码围栏
-    r"|^\s{0,3}\|.*\|"  # 表格行
-    r"|^\s{0,3}(?:---+|\*\*\*+)$",  # 分隔线
-    re.MULTILINE,
-)
+# 单字符已经覆盖图片、引用、标题、围栏和表格。行首规则只在有候选标点时扫描。
+_TAIL_MARKER_RE = re.compile(r"[`*_~\[\]#<>|\\$]")
+_TAIL_LINE_RE = re.compile(r"^\s{0,3}(?:(?:[-+]|\d+[.)])\s|---+$)", re.MULTILINE)
+
+
+def _has_tail_markup(text: str) -> bool:
+    if _TAIL_MARKER_RE.search(text) or "http://" in text or "https://" in text:
+        return True
+    if "-" in text or "+" in text or "." in text or ")" in text:
+        return _TAIL_LINE_RE.search(text) is not None
+    return False
 
 
 def _render_plain_tail(text: str) -> str:
@@ -4724,30 +4720,10 @@ def _render_plain_tail(text: str) -> str:
     return "".join(parts)
 
 
-# [P0-候选7] 单槽结果缓存：同输入（len + 首尾 16 字节抽样 + compact）同输出，
-# 纯函数结果缓存天然等价。命中场景：resize 重渲 / 同拍多处调用 / tail 未变的
-# 重复渲染。流式每帧 tail 增长 → 天然 miss，正常转换不受影响。
-# ⚠️ 完整「行内块边界增量缓存」与 _md_to_html_incremental 同族复杂度（需
-# 数百组 fuzz 等价论证），建议二期；现调用侧已有 _TAIL_INLINE_MIN_DELTA(512)
-# + 1.5s 旁路降载（card_viewers），本 memo 补齐重复输入路径。
-_INLINE_TAIL_MEMO: dict = {'key': None, 'out': ''}
-
-
+# 仅保留一帧，以完整文本判等。输入和 HTML 共同计费，避免超长尾帧常驻。
+@render_cache(maxsize=1, max_bytes=512 * 1024)
 def _render_inline_tail(md_text: str, compact: bool = False) -> str:
-    # [审计建议4] 键用全文 sha256：len+首尾抽样对「同长度同首尾、中间不同」
-    # 的输入会结构性假命中（渲染旧内容），hash 后键唯一。O(len) C 级，
-    # 相对 tail convert（markdown 全管线）成本可忽略。
-    key = (
-        compact,
-        hashlib.sha256(md_text.encode('utf-8')).hexdigest() if md_text else '',
-    )
-    memo = _INLINE_TAIL_MEMO
-    if memo['key'] == key:
-        return memo['out']
-    out = _render_inline_tail_uncached(md_text, compact)
-    memo['key'] = key
-    memo['out'] = out
-    return out
+    return _render_inline_tail_uncached(md_text, compact)
 
 
 def _render_inline_tail_uncached(md_text: str, compact: bool = False) -> str:
@@ -4784,7 +4760,7 @@ def _render_inline_tail_uncached(md_text: str, compact: bool = False) -> str:
     # [PERF] 纯文本快路径：无任何 markdown / 公式 / 扩展语法时直接 escape 输出，
     # 跳过下方十余道 O(tail) 扫描与一次完整 markdown 转换。中文正文命中率极高
     # （实测长段落流式下这是主线程最大的单项开销）。
-    if not _TAIL_MD_SYNTAX_RE.search(md_text):
+    if not _has_tail_markup(md_text):
         return _render_plain_tail(md_text)
     safe_md = _sanitize_incomplete_markdown(md_text)
     safe_md = _extract_formulas(safe_md)  # KaTeX 公式提取
@@ -5994,7 +5970,7 @@ def clear_global_render_cache():
     _render_markdown_to_html_cached_impl.cache_clear()
     _render_tool_block_content.cache_clear()
     _highlight_block_cached.cache_clear()
-    _INLINE_TAIL_MEMO.update(key=None, out="")
+    _render_inline_tail.cache_clear()
     _skeleton_cache.clear()
 
 

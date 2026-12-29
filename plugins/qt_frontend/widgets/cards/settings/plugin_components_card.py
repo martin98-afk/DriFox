@@ -137,18 +137,58 @@ def invalidate_token_cache() -> None:
     _tokens_cache.clear()
 
 
-def _estimate_tools_tokens(plugin_name: str) -> tuple:
-    """按默认主对话估算工具定义大小，同时保留管理页需要的注册数量。"""
+def _tool_counts(plugin_names: set[str]) -> dict[str, tuple[int, int, int]]:
+    """同一批统计共享注册表和投影，只保存计数，不持有工具对象或 schema。"""
     from ....dependencies import schemas as _schemas_service
     from ....dependencies import tools_registry
 
     _schemas_service.ensure_plugin_tools_loaded()
     entries = tools_registry().list()
-    names = {entry.name for entry in entries if entry.source == f"plugin:{plugin_name}"}
+    names_by_source = {f"plugin:{name}": set() for name in plugin_names}
+    for entry in entries:
+        names = names_by_source.get(entry.source)
+        if names is not None:
+            names.add(entry.name)
     schemas = _schemas_service.compact_tool_schemas([entry.schema for entry in entries])
-    visible = [schema for schema in schemas if schema["function"]["name"] in names]
-    tokens = sum(base_tokens.estimate_tokens(json.dumps(schema, ensure_ascii=False, sort_keys=True)) for schema in visible)
-    return tokens, len(names), len(visible)
+    wanted = set().union(*names_by_source.values())
+    counts = {}
+    for schema in schemas:
+        name = schema["function"]["name"]
+        if name in wanted:
+            tokens, visible = counts.get(name, (0, 0))
+            size = base_tokens.estimate_tokens(json.dumps(schema, ensure_ascii=False, sort_keys=True))
+            counts[name] = tokens + size, visible + 1
+    results = {}
+    for plugin in plugin_names:
+        names = names_by_source[f"plugin:{plugin}"]
+        tokens = visible = 0
+        for name in names:
+            size, count = counts.get(name, (0, 0))
+            tokens += size
+            visible += count
+        results[plugin] = tokens, len(names), visible
+    return results
+
+
+def _estimate_tools_tokens(plugin_name: str) -> tuple:
+    return _tool_counts({plugin_name})[plugin_name]
+
+
+def _prime_tool_counts(entries, enabled):
+    missing = {
+        name
+        for name, _, _, comps in entries
+        if "tools" in comps and (name, "tools") not in _tokens_cache and enabled(name)
+    }
+    if len(missing) < 2:
+        return
+    try:
+        results = _tool_counts(missing)
+    except Exception:
+        # 单个异常 schema 仍由原有逐插件路径隔离和记录。
+        return
+    for name, result in results.items():
+        _tokens_cache[(name, "tools")] = result
 
 
 def estimate_component_tokens(plugin_name: str, component: str) -> tuple:
@@ -1113,6 +1153,7 @@ class PluginComponentsCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
             total = 0
             component_off = 0
             tokens = 0
+            _prime_tool_counts(self._entries, lambda name: f"{name}:tools" not in keys)
             for name, _is_system, _desc, comps in self._entries:
                 for comp in comps:
                     total += 1
@@ -1260,6 +1301,7 @@ class PluginComponentsCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         try:
             pm = self._pm()
             total = 0
+            _prime_tool_counts(self._entries, lambda name: pm.is_component_enabled(name, "tools"))
             for name, _is_system, _desc, comps in self._entries:
                 for comp in comps:
                     if not pm.is_component_enabled(name, comp):

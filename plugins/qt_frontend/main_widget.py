@@ -374,6 +374,37 @@ def _schedule_lazy_batch(host, delay: int) -> None:
         timer.start(delay)
 
 
+class _LazyCardQueue:
+    """按对象身份去重，队首出队和重复入队均无需扫描历史卡片。"""
+
+    __slots__ = ("_cards",)
+
+    def __init__(self, cards=()):
+        self._cards = collections.OrderedDict((id(card), card) for card in cards)
+
+    def __len__(self):
+        return len(self._cards)
+
+    def __iter__(self):
+        return iter(self._cards.values())
+
+    def __contains__(self, card):
+        return id(card) in self._cards
+
+    def append(self, card):
+        self._cards[id(card)] = card
+
+    def extend(self, cards):
+        for card in cards:
+            self.append(card)
+
+    def popleft(self):
+        return self._cards.popitem(last=False)[1]
+
+    def clear(self):
+        self._cards.clear()
+
+
 def _clear_lazy_queue(host) -> None:
     """清空、驻留、切会话和关窗都同步取消旧队列的唤醒与预取。"""
     timer = host.__dict__.get("_lazy_batch_timer")
@@ -1867,7 +1898,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 这里用带过期时间的显式锁压住所有「滚到最下面」请求，用户一旦真实
         # 滚动（非程序滚动）立即释放（见 `_on_scroll_changed`）。
         self._jump_scroll_lock_until = 0.0
-        self._pending_lazy_cards: List[MessageCard] = []  # 待处理的懒渲染卡片队列
+        self._pending_lazy_cards = _LazyCardQueue()  # 待处理的懒渲染卡片队列
         self._lazy_batch_timer_active = False  # 包括正在执行的回调，避免建卡期间重入
         self._lazy_batch_timer = QTimer(self)
         self._lazy_batch_timer.setSingleShot(True)
@@ -15480,9 +15511,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
             # 从懒渲染队列中移除已回收的卡片，避免对已销毁的 widget 调用 ensure_rendered
             if recycled_card_ids:
-                self._pending_lazy_cards = [
+                self._pending_lazy_cards = type(self._pending_lazy_cards)(
                     c for c in self._pending_lazy_cards if id(c) not in recycled_card_ids and self._is_widget_alive(c)
-                ]
+                )
                 self._last_visible_card_ids -= recycled_card_ids
             if more:
                 self._schedule_restore_continuation()
@@ -18237,8 +18268,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         pending_lazy_cards = fresh
         if fresh:
-            others = [c for c in self._pending_lazy_cards if id(c) not in fresh_ids]
-            self._pending_lazy_cards = fresh + others
+            queue = type(self._pending_lazy_cards)(fresh)
+            queue.extend(c for c in self._pending_lazy_cards if id(c) not in fresh_ids)
+            self._pending_lazy_cards = queue
 
         # 批量触发懒渲染，使用延迟加载减少卡顿
         if pending_lazy_cards and not self._lazy_batch_timer_active:
@@ -18459,7 +18491,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         processed_this_tick = 0
         retry_history = False
         while self._pending_lazy_cards and processed_this_tick < pending_this_tick:
-            card = self._pending_lazy_cards.pop(0)
+            queue = self._pending_lazy_cards
+            card = queue.popleft() if isinstance(queue, _LazyCardQueue) else queue.pop(0)
             processed_this_tick += 1
             if self._is_widget_alive(card) and not getattr(card, "_lazy_rendered", False):
                 attempted = True
@@ -18865,8 +18898,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         # [PERF] 非懒渲染卡片加入懒渲染队列（如欢迎卡片 P0 优化后走此路径）
         if isinstance(widget, MessageCard) and not getattr(widget, "_lazy_rendered", True):
-            existing_ids = {id(c) for c in self._pending_lazy_cards}
-            if id(widget) not in existing_ids:
+            if widget not in self._pending_lazy_cards:
                 self._pending_lazy_cards.append(widget)
             if not self._lazy_batch_timer_active:
                 self._lazy_batch_timer_active = True
