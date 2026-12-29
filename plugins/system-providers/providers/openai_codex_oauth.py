@@ -20,6 +20,7 @@ API Key 字段存长效 refresh_token，聊天请求自动换取短效 access_to
 
 import threading
 import time
+import weakref
 from pathlib import Path
 
 from drifox_zero.sdk import ProviderDef
@@ -365,6 +366,7 @@ _TIBO_SEEN_MAX = 200
 _tibo_lock = threading.Lock()
 _tibo_seen = None  # set[str] | None，None = 尚未从磁盘加载
 _tibo_watcher_started = False
+_tibo_stop = threading.Event()
 
 
 def _notify_desktop(title: str, message: str, *, duration: int = 0) -> bool:
@@ -468,7 +470,7 @@ def _check_tibo_reset() -> None:
 
     无状态文件（首次）只播种现有公告不补弹历史；发送失败不记 seen 下轮重试。
     """
-    if not _tibo_acquire_check_slot():
+    if _tibo_stop.is_set() or not _tibo_acquire_check_slot():
         return
 
     # 公告无需登录，复用现有 JSON 客户端，避免空载轮询引入额外的 requests 依赖树。
@@ -480,7 +482,7 @@ def _check_tibo_reset() -> None:
     except RuntimeError:
         # 自定义代理、证书等环境保留原请求路径。
         status, data = _usage().http_json(_TIBO_FEED_URL, headers=headers)
-    if status != 200 or not isinstance(data, dict):
+    if _tibo_stop.is_set() or status != 200 or not isinstance(data, dict):
         return
     tweets = data.get("tweets")
     if not isinstance(tweets, list):
@@ -522,29 +524,37 @@ def _check_tibo_reset() -> None:
 
 
 def _start_tibo_watcher() -> None:
-    """启动后台守护线程检查 Tibo 重置公告：不依赖当前选中的 provider。
-
-    仅在桌面前端接入后启动。
-    """
+    """仅桌面启用，每次注册的后台轮询随入口卸载或回滚结束。"""
     global _tibo_watcher_started
-    if _tibo_watcher_started:
+    if _tibo_watcher_started or _tibo_stop.is_set():
         return
-    from drifox_zero.sdk import frontend_attached
+    from drifox_zero.sdk import frontend_attached, pool_for
 
     if not frontend_attached():
         return
-    _tibo_watcher_started = True
+    pool = pool_for(surface="ui")
+    if pool is None:
+        return
 
     def _loop():
-        time.sleep(10)
-        while True:
+        delay = 10.0
+        while not _tibo_stop.wait(delay):
             try:
                 _check_tibo_reset()
             except Exception:
                 pass
-            time.sleep(_TIBO_FEED_INTERVAL_S)
+            delay = _TIBO_FEED_INTERVAL_S
 
-    threading.Thread(target=_loop, daemon=True, name="codex-tibo-reset-watch").start()
+    with _tibo_lock:
+        if _tibo_watcher_started or _tibo_stop.is_set():
+            return
+        try:
+            pool.on_dispose(_tibo_stop.set)
+            threading.Thread(target=_loop, daemon=True, name="codex-tibo-reset-watch").start()
+        except RuntimeError:
+            # 入口已退役或解释器正在关闭，不影响服务商注册及手动查询。
+            return
+        _tibo_watcher_started = True
 
 
 def _fetch_usage(config):
@@ -581,10 +591,17 @@ def _usage():
     return _USAGE_MOD
 
 
+def _register_and_watch(registry, provider):
+    if registry.register(provider) is not False:
+        # 临时注册表也可能直接被丢弃。终结器仅持有退出信号，不反向持有定义或模块。
+        weakref.finalize(provider, _tibo_stop.set)
+        _start_tibo_watcher()
+
+
 def register(registry):
     """注册 OpenAI Codex (OAuth) 服务商定义"""
-    _start_tibo_watcher()
-    registry.register(
+    _register_and_watch(
+        registry,
         ProviderDef(
             name="OpenAI Codex (OAuth)",
             icon="openai-codex",
@@ -620,5 +637,5 @@ def register(registry):
                 "login_hint": "在浏览器粘贴设备码并授权。回到此页，等 DriFox 确认授权成功后再保存。",
             },
             coding_plan_fetcher=_fetch_usage,
-        )
+        ),
     )

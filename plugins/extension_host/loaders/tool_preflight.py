@@ -61,9 +61,10 @@ def close_compiler() -> None:
 
 
 def _compiler_handlers():
-    from .source_preflight import _analyze_in_worker, _service_in_worker
+    from .source_preflight import _analyze_in_worker, _imports_in_worker, _service_in_worker
 
-    return {fn.__name__: fn for fn in (_analyze_in_worker, _service_in_worker, _compile_bytes, _entry_data)}
+    handlers = (_analyze_in_worker, _imports_in_worker, _service_in_worker, _compile_bytes, _entry_data)
+    return {fn.__name__: fn for fn in handlers}
 
 
 class _FrozenCompiler:
@@ -147,7 +148,8 @@ def _isolated(size, fn, *args, packed=False):
         # 入口还要遍历语法树。中等大小的密集定义也会长时间占用主解释器。
         size < (16 * 1024 if fn is _entry_data else _ISOLATED_CHILD_BYTES)
         or (
-            getattr(sys, "frozen", False) and fn.__name__ not in {"_analyze_in_worker", "_entry_data", "_compile_bytes"}
+            getattr(sys, "frozen", False)
+            and fn.__name__ not in {"_analyze_in_worker", "_imports_in_worker", "_entry_data", "_compile_bytes"}
         )
         or getattr(_compiler, "disabled", False)
         or threading.current_thread() is threading.main_thread()

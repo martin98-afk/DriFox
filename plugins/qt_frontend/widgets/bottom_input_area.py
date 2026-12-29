@@ -1083,15 +1083,22 @@ class SendableTextEdit(TextEdit):
                     return first.position() - 1, text[keep:split]
         return None
 
+    def _ensure_draft_layout(self):
+        layout = self.__dict__.get("_draft_layout")
+        if layout is None:
+            from .draft_layout import DraftLayout
+
+            layout = self._draft_layout = DraftLayout(self)
+        return layout
+
     def _restore_long_text(self, text: str, show_tail: bool) -> None:
         """逐段排版长草稿。历史和会话恢复后立即跳到文末，避免 Qt 一次重排全部段落。"""
         # 软换行和不换行空格在纯文本快照里会被规范化。可以按 Qt 段号分批显示，
         # 但不能用快照复用这些段落，否则再切到普通空格的草稿会带入旧格式。
         simple = not any(c in text for c in ("\ufdd0", "\ufdd1", _OBJECT_REPLACEMENT))
         plain = simple and "\u2028" not in text and "\xa0" not in text
-        progressive = (
-            show_tail and simple and not self._ime_composing and len(text) >= 65536 and text.count("\n") >= 256
-        )
+        # 少数很长的段落同样会让 Qt 一次换行数千次。首屏和后续批次都按字符量限流。
+        progressive = simple and not self._ime_composing and len(text) >= 65536
         ends = []
         start = 0
         while len(text) - start > 8192:
@@ -1130,16 +1137,15 @@ class SendableTextEdit(TextEdit):
             if plain and "\r" not in text and "\u2029" not in text:
                 replacement = self._shared_draft_suffix(doc, previous, text, keep, ends)
         draft_layout = self.__dict__.get("_draft_layout")
-        # 只在更新落于已排版区域时复用当前进度。字符下标不能直接与段号比较。
-        if draft_layout and draft_layout.tail_row and (not show_tail or text.count("\n", 0, keep) < draft_layout.tail_row):
-            keep = 0
-            replacement = None
-        if progressive and not keep and replacement is None:
-            if draft_layout is None:
-                from .draft_layout import DraftLayout
-
-                draft_layout = self._draft_layout = DraftLayout(self)
-            draft_layout.replace(super().setPlainText, text)
+        # 局部改写可以保留两侧的段落。整段重写尾部时，从已排版区开始才沿用旧进度。
+        if draft_layout and draft_layout.tail_row:
+            if not show_tail and not doc.begin().isVisible():
+                keep = 0
+                replacement = None
+            elif replacement is None and text.count("\n", 0, keep) < draft_layout.tail_row:
+                keep = 0
+        if progressive and replacement is None and len(text) - keep >= 65536:
+            self._ensure_draft_layout().replace(super().setPlainText, text, show_tail=show_tail)
             self._long_restore_revision = doc.revision() if plain else None
             return
         # 不替换 document，保留高亮器和胶囊处理器。输入监听器只收到完整草稿。
@@ -1178,7 +1184,7 @@ class SendableTextEdit(TextEdit):
             self.undoAvailable.emit(False)
         if had_redo:
             self.redoAvailable.emit(False)
-        if draft_layout and draft_layout.tail_row:
+        if show_tail and draft_layout and draft_layout.tail_row:
             self.moveCursor(QTextCursor.End)
         else:
             self.cursorPositionChanged.emit()
@@ -1275,7 +1281,7 @@ class SendableTextEdit(TextEdit):
             return
         # 无胶囊时为 None，有胶囊时记录最后一个胶囊之后的纯文本字符数。
         doc, revision, end, text, plain_tail = snapshot
-        if doc is not current or doc.revision() != revision + 1:
+        if doc is None or doc is not current or doc.revision() != revision + 1:
             return
         new_end = end - removed + added
         if doc.characterCount() != new_end + 1 or pos + removed > end:
@@ -2929,9 +2935,18 @@ class SendableTextEdit(TextEdit):
             self.sendMessageRequested.emit()
 
     def resizeEvent(self, event):
+        changed = event.size().width() != event.oldSize().width()
+        anchor = None
+        # QTextEdit 在 resizeEvent 里同步换行。先留下视口和光标附近的段落，避免每个拖动事件重排全文。
+        if changed and event.oldSize().width() > 0 and not getattr(self, "_ime_composing", False):
+            doc = self.document()
+            if doc is not None and doc.blockCount() > 1 and (doc.blockCount() >= 256 or doc.characterCount() >= 32768):
+                anchor = self._ensure_draft_layout().before_resize()
         super().resizeEvent(event)
+        if anchor is not None:
+            self._draft_layout.after_resize(*anchor)
         self._position_send_button()
-        if event.size().width() != event.oldSize().width():
+        if changed:
             self._fit_input_tip()
         # 窗口 resize → 宽度变化 → 文本换行量变化 → 文档高度变化
         # 必须触发高度重算，否则滚动条会在远未达到 maxHeight 时出现

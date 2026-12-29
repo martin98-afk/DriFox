@@ -78,6 +78,9 @@ class SqliteStorageEngine:
         """message_extras 懒读（UI 渲染 / agent_trace Thinking 回看）。"""
         return self._store.load_msg_extras(session_id, idxs)
 
+    def get_session_header(self, session_id: str) -> dict | None:
+        return self._store.get_session_header(session_id)
+
     def get_full_session(self, session_id: str) -> dict | None:
         return self._repo.get_full_session(session_id) if self._repo is not None else None
 

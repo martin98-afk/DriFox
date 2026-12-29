@@ -1328,10 +1328,12 @@ def save_or_archive_session(
         op = getattr(session, "originating_project", "") or ""
         if op:
             resolved_project = op
-    target_session_id = current_session_id or (session.session_id if session else None)
+    # 项目归属与下方写入必须使用同一会话，窗口缓存可能尚未跟上。
+    source_session_id = getattr(session, "session_id", None) if session is not None else None
+    target_session_id = source_session_id or current_session_id
     if resolved_project is None and target_session_id and history_manager:
         try:
-            existing = history_manager.get_session_by_session_id(target_session_id)
+            existing = history_manager.get_session_header(target_session_id)
             if existing:
                 existing_project = existing.get("project")
                 # 仅当字段确实非空才采用（避免空字符串污染）
@@ -1346,13 +1348,11 @@ def save_or_archive_session(
     # 🛡️ 会话 ID 以 session 本体为权威：current_session_id 只是调用方缓存，
     # 后台 finalize / 多标签页并发下可能滞后。旧实现优先用它定位记录，
     # 一旦两者不一致，A 会话的消息会被写进 B 会话（标题保留、内容串台）。
-    source_session_id = getattr(session, "session_id", None) if session is not None else None
     if current_session_id and source_session_id and current_session_id != source_session_id:
         logger.warning(
             f"[SessionSave] session_id 不一致，以会话本体为准: cached={current_session_id[:8]} "
             f"session={source_session_id[:8]}"
         )
-    target_session_id = source_session_id or current_session_id
 
     save_kwargs = dict(compaction_info)
     if resolved_project is not None:

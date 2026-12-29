@@ -6722,7 +6722,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             model_sel = None
             runtime = ""
             try:
-                rec = self.history_manager.get_session_by_session_id(mid) if self.history_manager else None
+                rec = self.history_manager.get_session_header(mid) if self.history_manager else None
                 md = (rec or {}).get("metadata") if isinstance(rec, dict) else None
                 if isinstance(md, dict) and isinstance(md.get("agent_runtime"), str):
                     runtime = md["agent_runtime"]
@@ -26344,7 +26344,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 worktree_path = str(meta.get("worktree_path") or "")
         if (not project or not workdir or not worktree_path) and self.history_manager is not None:
             try:
-                record = self.history_manager.get_session_by_session_id(source_sid, cache_messages=False)
+                record = self.history_manager.get_session_header(source_sid)
             except Exception:
                 record = None
             if isinstance(record, dict):
@@ -26841,7 +26841,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if not session_id or not self.history_manager:
             return current_project
         try:
-            existing = self.history_manager.get_session_by_session_id(session_id)
+            existing = self.history_manager.get_session_header(session_id)
             if existing:
                 existing_project = existing.get("project")
                 if existing_project:

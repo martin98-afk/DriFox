@@ -80,6 +80,31 @@ def test_sweep_removes_stale_view_and_chat_profiles_only(qapp, monkeypatch, tmp_
     assert stray_file.is_file()
 
 
+def test_deferred_sweep_keeps_original_root_and_cutoff(monkeypatch, tmp_path):
+    """延后清理时保留首次调度的目录和过期边界，期间更新过的目录不能删除。"""
+    _isolate(monkeypatch, tmp_path)
+    old = tmp_path / "view-old"
+    old.mkdir()
+    _age(old, 7200)
+    updated = tmp_path / "chat-updated"
+    updated.mkdir()
+    _age(updated, 7200)
+
+    class DeferredTimer(sv.Timer):
+        def start(self):
+            pass  # 等模拟目录更新后再执行
+
+    monkeypatch.setattr(sv, "Timer", DeferredTimer)
+    worker = sv._sweep_stale_profiles_once()
+    assert isinstance(worker, DeferredTimer) and worker.interval > 0
+    assert old.is_dir() and updated.is_dir()
+    monkeypatch.setattr(sv, "_profile_root", lambda: tmp_path / "another")
+    os.utime(updated, None)
+    worker.function(*worker.args, **worker.kwargs)
+    assert not old.exists()
+    assert updated.is_dir()
+
+
 def test_sweep_runs_once_per_process(monkeypatch, tmp_path):
     old = tmp_path / "view-old"
     old.mkdir()

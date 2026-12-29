@@ -931,6 +931,47 @@ def test_single_line_row_structure(env, qapp):
     assert row._dot.x() < row._icon.x() < row._name.x(), "圆点应在图标前、图标在名称前"
 
 
+def test_row_reuses_icon_until_source_or_plugin_changes(env, qapp, qtbot, monkeypatch, tmp_path):
+    from PyQt5.QtGui import QColor, QPixmap
+
+    paths = {"light": "day.svg", "dark": "night.svg"}
+    info = _info(tmp_path, "day-night", icon=paths)
+    info.path.mkdir()
+    for filename in paths.values():
+        (info.path / filename).touch()
+    env._plugins.append(info)
+    calls = []
+    dark = False
+
+    def load(info, size):
+        if info.name != "day-night" or size != 24:
+            return None
+        calls.append(dark)
+        pix = QPixmap(size, size)
+        pix.fill(QColor("#7799aa" if dark else "#112233"))
+        return pix
+
+    monkeypatch.setattr(page_mod, "_plugin_icon", load)
+    monkeypatch.setattr(page_mod, "isDarkTheme", lambda: dark)
+    page = page_mod.PluginSettingsPage()
+    qtbot.addWidget(page)
+    page.reload()
+    _pump(qapp)
+    row = next(r for r in page._rows if r._entry.info is info)
+    assert calls == [False]
+    page.refresh_style()
+    assert calls == [False]
+    dark = True
+    page.refresh_style()
+    assert calls == [False, True]
+    pix = row._icon.pixmap()
+    assert pix is not None and pix.toImage().pixelColor(0, 0).name() == "#7799aa"
+    # 强制刷新即使路径未变也要重读，保留原行和焦点。
+    page.reload(force=True)
+    _pump(qapp)
+    assert row in page._rows and calls == [False, True, True]
+
+
 def test_icons_refresh_on_theme_toggle(env, qapp, monkeypatch):
     """主题深浅切换后列表行与详情页图标按对应侧重解码"""
     from PyQt5.QtGui import QColor, QPixmap

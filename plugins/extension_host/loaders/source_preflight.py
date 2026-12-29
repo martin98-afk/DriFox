@@ -61,6 +61,45 @@ def _analyze_in_worker(engine, filename, module_name, source, old, optimize):
             gc.collect()
 
 
+def _imports_in_worker(engine, source, package):
+    """分组也要解析完整源码，放在独立解释器中避免监听线程持有宿主 GIL。"""
+    import marshal
+    import sys
+
+    if getattr(sys, "frozen", False):
+        from drifox_zero.loaders import _reload_groups
+    else:
+        sys.path.insert(0, engine)
+        try:
+            from drifox_zero.loaders import _reload_groups
+        finally:
+            sys.path.pop(0)
+    try:
+        return marshal.dumps(_reload_groups.scan_imports(source, package))
+    except ValueError, ImportError:
+        # 无法证明边界时，宿主仍按整批原子提交。语法异常留给宿主核对编码。
+        return marshal.dumps(False)
+    except SyntaxError, RecursionError:
+        return None
+
+
+def scan_imports(source, package):
+    from drifox_zero.loaders import _reload_groups
+
+    names = _isolated(
+        len(source),
+        _imports_in_worker,
+        str(Path(live_source.__file__).resolve().parents[2]),
+        source,
+        package,
+    )
+    if names is None:
+        return _reload_groups.scan_imports(source, package)
+    if names is False:
+        raise ValueError("无法确认导入的边界")
+    return names
+
+
 def _unpack(value):
     if isinstance(value, tuple):
         name, fields = value

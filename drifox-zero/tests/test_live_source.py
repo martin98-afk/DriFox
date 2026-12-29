@@ -1268,6 +1268,26 @@ def __drifox_health__(): return False
         self.assertTrue(self.refresh(*paths))
         self.assertEqual(live_source.reload_status("example")["files"], len(paths))
 
+    def test_prepare_held_batch_only_when_imports_require_joint_retry(self):
+        self.info.update(reload_independent_modules=True, reload_groups={})
+        self.make_file("other.py", "size =\n")
+        with self.assertRaises(SyntaxError):
+            self.refresh(self.extra)
+        self.make_file("other.py", "size = 2\n")
+        self.make_file("view.py", SOURCE.replace('"a"', '"b"'))
+        live_source.prepare_changes("example", self.directory, [self.path])
+        self.assertEqual(set(live_source._prepared), {self.path})
+        self.assertTrue(self.refresh(self.path))
+        self.assertEqual(self.extra_module.size, 1)
+        # 原本独立的窗口新增动态加载。导入边界无法确认，提交时必须一起重试。
+        self.make_file("view.py", SOURCE.replace("return CAPTION", 'return __import__("sys").platform + CAPTION'))
+        live_source.prepare_changes("example", self.directory, [self.path])
+        with patch.object(live_source, "_analyze", side_effect=AssertionError("主线程重复解析待修复文件")):
+            self.assertTrue(self.refresh(self.path))
+        self.assertEqual(self.extra_module.size, 2)
+        self.assertEqual(live_source.reload_status("example")["prepared"], 2)
+        self.assertFalse(live_source._retry)
+
     def test_repair_reuses_prior_analysis_and_prepares_expired_siblings(self):
         for expired in (False, True):
             with self.subTest(expired=expired), patch.object(live_source, "_prepared", {}):

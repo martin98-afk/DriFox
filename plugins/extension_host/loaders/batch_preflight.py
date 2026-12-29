@@ -95,11 +95,11 @@ def prepare_group(name, root, components, group):
 
         try:
             if name in bundled():
-                from .source_preflight import analyze
+                from .source_preflight import analyze, scan_imports
 
                 paths = {Path(path) for _, path in group["services"]}
                 unchanged = live_source.prepare_changes(
-                    name, distribution_root() / "plugins" / name, paths, analyze=analyze
+                    name, distribution_root() / "plugins" / name, paths, analyze=analyze, scan_imports=scan_imports
                 )
             else:
                 from ..managers.plugin_manager import PluginManager
@@ -138,16 +138,20 @@ def prepare(name, root, files, *, helper=None):
     remaining = _MAX_PENDING_BYTES
     count = _MAX_BATCH_FILES
     for part, paths in sorted(files.items()):
+        # 随包源码由 live_source 单独核对路径、快照和批次预算。若先扣工具缓存额度，
+        # 一起保存主窗口与消息视图时，第二个大模块会被迫在 Qt 线程重新解析。
+        bundled_source = part == "services" and name in bundled()
         for p in sorted(map(Path, paths)):
             if not count or not p.is_relative_to(root) or ".." in p.parts or p.suffix != ".py":
                 continue
-            try:
-                size = p.lstat().st_size
-            except OSError:
-                continue
-            if size > remaining:
-                continue
-            remaining -= size
+            if not bundled_source:
+                try:
+                    size = p.lstat().st_size
+                except OSError:
+                    continue
+                if size > remaining:
+                    continue
+                remaining -= size
             count -= 1
             group.setdefault(part, []).append((2, str(p)))
     if "services" in group and name not in bundled():

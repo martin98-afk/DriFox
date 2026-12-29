@@ -130,6 +130,60 @@ def test_member_and_context_switch_share_delayed_read(ui_app, qtbot, monkeypatch
         history.delete_history_by_id(target, missing_ok=True)
 
 
+@pytest.mark.parametrize("action", ["select", "branch", "cancel_branch"])
+def test_navigation_outside_recent_list(ui_app, qtbot, monkeypatch, action):
+    chat, tm = ui_app["chat_window"], ui_app["tm"]
+    qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
+    _reset_to_empty_session(chat)
+    original = chat._current_session_id
+    target = _seed_history(chat, _make_messages(120, False), "outside-" + action)
+    history = chat.history_manager
+    with history._history_lock:
+        history._history_sessions = [r for r in history._history_sessions if r["session_id"] != target]
+    assert history.peek_session_record(target) is None
+
+    read = history.get_session_by_session_id
+    entered, release = Event(), Event()
+    main = get_ident()
+    calls, branches = [], []
+
+    def delayed(sid, **kwargs):
+        if sid == target:
+            calls.append(get_ident())
+            if calls[-1] != main:
+                entered.set()
+                assert release.wait(10)
+        return read(sid, **kwargs)
+
+    def branch(view, *, branch):
+        assert branch and view is chat
+        branches.append(view._displayed_session_id)
+
+    monkeypatch.setattr(history, "get_session_by_session_id", delayed)
+    monkeypatch.setattr(tm._activity_strip, "session_at", lambda index: target)
+    monkeypatch.setattr(tm, "spawn_tab", branch)
+    request = _session_manage(chat)["request_select"]
+    try:
+        assert chat._resolve_session_project_fallback(target, "其它") == "UI测试项目"
+        if action == "select":
+            assert request(target)
+        else:
+            tm._on_tab_branch_requested(0)
+        qtbot.waitUntil(entered.is_set)
+        assert chat._current_session_id == original and not branches
+        if action == "cancel_branch":
+            assert request(original)
+        with qtbot.waitSignal(chat._history_load_ready, timeout=8000):
+            release.set()
+        assert len(calls) == 1 and main not in calls
+        assert chat._current_session_id == (original if action == "cancel_branch" else target)
+        assert branches == ([target] if action == "branch" else [])
+    finally:
+        release.set()
+        _reset_to_empty_session(chat)
+        history.delete_history_by_id(target, missing_ok=True)
+
+
 def test_cached_large_legacy_questions_are_prepared_off_thread(ui_app, qtbot, monkeypatch):
     from plugins.qt_frontend.widgets import question_edge_navigator as nav
 

@@ -25,3 +25,22 @@ def test_keyboard_and_mouse_stay_in_test_process(qapp, qtbot):
         visible = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID)
         assert all(window["kCGWindowOwnerPID"] != os.getpid() for window in visible)
         assert NSWorkspace.sharedWorkspace().frontmostApplication().processIdentifier() != os.getpid()
+
+
+def test_offscreen_message_box_preserves_explicit_choice(qapp, qtbot):
+    from PyQt5.QtWidgets import QMessageBox
+
+    assert qapp.platformName() == "offscreen"
+    box = QMessageBox(QMessageBox.Question, "离屏测试", "继续？", QMessageBox.Ok | QMessageBox.Cancel)
+    qtbot.addWidget(box)
+    box.setDefaultButton(QMessageBox.Cancel)
+    results = []
+    box.finished.connect(results.append)
+    box.open()
+    assert box.isVisible() and not results
+    cancel = box.button(QMessageBox.Cancel)
+    assert cancel is not None and box.defaultButton() == cancel
+    cancel.click()
+    assert results == [QMessageBox.Cancel]
+    assert box.clickedButton() == cancel
+    assert not box.isVisible()

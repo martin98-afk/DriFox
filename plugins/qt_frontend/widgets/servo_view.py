@@ -13,7 +13,7 @@ from pathlib import Path
 import struct
 import sys
 import tempfile
-from threading import Thread
+from threading import Thread, Timer
 import time
 from typing import cast
 from weakref import WeakSet, ref
@@ -482,10 +482,10 @@ def _sweep_stale_profiles_once() -> Thread | None:
         return None
     try:
         # 固定清理边界，后台任务绝不接触窗口、QTemporaryDir 或新建的 profile。
-        worker = Thread(
-            target=_sweep_stale_profiles, args=(_profile_root(), time.time() - 3600),
-            name="servo-profile-sweep", daemon=True,
-        )
+        # 即便在后台，进程枚举也会与首张卡片加载样式争用 GIL。让首屏先完成排版。
+        worker = Timer(0.5, _sweep_stale_profiles, args=(_profile_root(), time.time() - 3600))
+        worker.name = "servo-profile-sweep"
+        worker.daemon = True
         worker.start()
         return worker
     except (OSError, RuntimeError):

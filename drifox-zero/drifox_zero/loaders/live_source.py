@@ -1504,7 +1504,46 @@ def _analyze(path, module_name, previous, source, old, *, tree_cache=None):
     return _Prepared(previous, source, pack_source(source), edits, codes, time.monotonic() + 10)
 
 
-def prepare_changes(name, directory, paths, *, analyze=None) -> bool:
+def _preparation_paths(directory, paths, retry, manifest, scan_imports):
+    # 修复其中一个文件会重试整个事务，旧批次的其它文件也要在后台准备。
+    # _retry 按批整体替换。先处理新通知，历史路径只能使用剩余预算。
+    held = ()
+    pending = list(paths)
+    if retry and len(retry) <= _MAX_EVENTS:
+        from ._reload_groups import deferred_batches
+
+        held = deferred_batches(directory, paths, retry, manifest, _sources)
+        pending.extend(sorted(retry.difference(paths, *held))[: _MAX_EVENTS - len(pending)])
+    if len(pending) > _MAX_FILES:
+        # 批量保存经常夹带未改动的小文件。优先比较上次快照较大的模块，不为排序增加磁盘访问。
+        changed = set(paths)
+        pending.sort(key=lambda path: (path not in changed, -len(_sources.get(path, b"")), path))
+    yield from pending
+    # 监听线程预热分组所需的导入名。仅复用本轮已读字节，正式提交仍重新核对文件和事务边界。
+    if (retry or len(paths) > 1) and (held or manifest.get("reload_groups")):
+        from ._reload_groups import partition
+
+        batch = set(paths).union(retry or ())
+        if 1 < len(batch) <= _MAX_EVENTS:
+            with _prepare_lock:
+                prepared = _prepared.copy()
+            groups, _ = partition(
+                directory,
+                batch,
+                manifest.get("reload_groups", {}),
+                _sources,
+                _BATCH_BYTES,
+                deferred=held,
+                prepared=prepared,
+                scan=scan_imports,
+            )
+            if held and len(groups) == 1:
+                # 新版导入可能使原先独立的事务重新合并。只在此时补齐待修复文件，
+                # 与首轮共用读取、编译和缓存限额，避免在提交线程补解析整批旧文件。
+                yield from sorted(set().union(*held), key=lambda path: (-len(_sources.get(path, b"")), path))
+
+
+def prepare_changes(name, directory, paths, *, analyze=None, scan_imports=None) -> bool:
     """在监听线程比较并预编译。仅整批共享源码与已提交版本完全相同时返回 True。"""
     if not paths or len(paths) > _MAX_EVENTS:
         return False
@@ -1514,25 +1553,12 @@ def prepare_changes(name, directory, paths, *, analyze=None) -> bool:
     epoch = _epoch
     identical = {}
     remaining = _BATCH_BYTES
-    # 修复其中一个文件会重试整个事务，旧批次的其它文件也要在后台准备。
-    # _retry 按批整体替换。先处理新通知，历史路径只能使用剩余预算。
     retry = _retry.get(directory)
-    held = ()
-    pending = list(paths)
-    if retry and len(retry) <= _MAX_EVENTS:
-        from ._reload_groups import deferred_batches
-
-        held = deferred_batches(directory, paths, retry, bundled()[name], _sources)
-        pending.extend(sorted(retry.difference(paths, *held))[: _MAX_EVENTS - len(pending)])
-    if len(pending) > _MAX_FILES:
-        # 批量保存经常夹带未改动的小文件。优先比较上次快照较大的模块，不为排序增加磁盘访问。
-        changed = set(paths)
-        pending.sort(key=lambda path: (path not in changed, -len(_sources.get(path, b"")), path))
     read_budget = _MAX_FILES * _MAX_BYTES
     slots = _MAX_FILES
-    for path in pending:
+    for path in _preparation_paths(directory, paths, retry, bundled()[name], scan_imports):
         if not slots or not read_budget:
-            break
+            continue  # 仍要走完分组检查，避免主线程重复解析导入。
         try:
             if path.suffix != ".py" or path.is_symlink():
                 continue
@@ -1582,23 +1608,6 @@ def prepare_changes(name, directory, paths, *, analyze=None) -> bool:
         except Exception:
             # 未导入模块不需要符合在线替换规则，语法错误和路径异常由正式事务统一报告。
             logger.debug("跳过源码预处理 %s", path, exc_info=True)
-    # 监听线程预热分组所需的导入名。仅复用本轮已读字节，正式提交仍重新核对文件和事务边界。
-    if (retry or len(paths) > 1) and (held or bundled()[name].get("reload_groups")):
-        from ._reload_groups import partition
-
-        batch = set(paths).union(retry or ())
-        if 1 < len(batch) <= _MAX_EVENTS:
-            with _prepare_lock:
-                prepared = _prepared.copy()
-            partition(
-                directory,
-                batch,
-                bundled()[name].get("reload_groups", {}),
-                _sources,
-                _BATCH_BYTES,
-                deferred=held,
-                prepared=prepared,
-            )
     # 回退到旧内容可能是用户在修复失败的批次。事务忙、待重试、基线换代均保留通知。
     if retry or len(identical) != len(paths) or not _lock.acquire(blocking=False):
         return False

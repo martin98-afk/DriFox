@@ -49,7 +49,7 @@ from drifox_zero.capabilities.catalog import expand, get as capability_spec
 from ....dependencies import plugin_display
 from drifox_zero.kernel import COMPONENT_ORDER
 from ....dependencies import config_schemas
-from ....utils.design_tokens import Colors
+from ....utils.design_tokens import Colors, set_style_sheet_if_changed
 from ....utils.scroll_tuning import install_fast_wheel, scroll_wheel_to
 from .plugin_config_form import PluginConfigForm, evaluate_config_status
 from .plugin_components_card import _component_display_name
@@ -251,9 +251,7 @@ class _PluginListRow(QWidget):
 
         self._icon = QLabel(self)
         self._icon.setFixedSize(24, 24)
-        pix = _plugin_icon(entry.info, 24)
-        if pix is not None:
-            self._icon.setPixmap(pix)
+        self.refresh_icon()
         layout.addWidget(self._icon, 0, Qt.AlignVCenter)
 
         self._name = BodyLabel(plugin_display.plugin_display_name(entry.info.manifest), self)
@@ -266,7 +264,8 @@ class _PluginListRow(QWidget):
 
     def _apply_style(self) -> None:
         # 选中底色由列表共用的主题指示器绘制，切换时不再刷新子控件样式。
-        self.setStyleSheet(
+        set_style_sheet_if_changed(
+            self,
             "#pluginListRow { background: transparent; border: 1px solid transparent;"
             " border-radius: 10px; }"
             f"#pluginListRow:hover {{ background: {Colors.HOVER_BG}; }}"
@@ -275,7 +274,13 @@ class _PluginListRow(QWidget):
 
     def refresh_icon(self) -> None:
         """主题深浅切换后按对应侧重解码图标（构造时烧死的 pixmap 不跟主题）"""
+        # 配色或字号变化时，同一图标沿用标签中的像素。重载或换屏后重新解码。
+        path = _plugin_icon_path(self._entry.info)
+        key = (path, self._icon.devicePixelRatioF())
+        if path and self.__dict__.get("_icon_source") == key:
+            return
         pix = _plugin_icon(self._entry.info, 24)
+        self._icon_source = key if pix is not None else None
         if pix is not None:
             self._icon.setPixmap(pix)
         else:
@@ -283,6 +288,7 @@ class _PluginListRow(QWidget):
 
     def bind_entry(self, entry: PluginEntry) -> None:
         self._entry = entry
+        self._icon_source = None  # 热更新可能原地替换同名图标
         title = plugin_display.plugin_display_name(entry.info.manifest)
         if self._name.text() != title:
             self._name.setText(title)
@@ -397,7 +403,11 @@ def _font_px(widget: QWidget, delta: int) -> None:
         from ....utils.design_tokens import get_ui_font_size, scale_font_size
 
         px = scale_font_size(max(9, get_ui_font_size() + delta))
-        widget.setStyleSheet(f"font-size: {px}px;")
+        # 颜色与字号一次写入，避免主题刷新中先清空文字色、随后再逐行补色。
+        role = _PAINT_RULES.get(widget.objectName())
+        color = Colors.TEXT_PRIMARY if role == "primary" else Colors.TEXT_SECONDARY if role == "secondary" else ""
+        prefix = f"color: {color};" if color else ""
+        set_style_sheet_if_changed(widget, f"{prefix}font-size: {px}px;")
     except Exception:
         pass
 
@@ -410,7 +420,7 @@ def _refresh_hint_fonts(root: QWidget) -> None:
         px = scale_font_size(max(11, get_ui_font_size() - 3))
         for label in root.findChildren(QLabel):
             if label.objectName() == "configHint":
-                label.setStyleSheet(f"color: {Colors.TEXT_SECONDARY}; font-size: {px}px;")
+                set_style_sheet_if_changed(label, f"color: {Colors.TEXT_SECONDARY}; font-size: {px}px;")
     except Exception:
         pass
 
@@ -462,25 +472,30 @@ def _paint_theme_colors(root: QWidget) -> None:
         for label in root.findChildren(QLabel):
             if label.objectName() == "permBadge":
                 color = getattr(Colors, label.property("colorToken"))
-                label.setStyleSheet(f"color: {color}; border: 1px solid {color}; border-radius: 4px;")
+                set_style_sheet_if_changed(label, f"color: {color}; border: 1px solid {color}; border-radius: 4px;")
                 continue
             role = _PAINT_RULES.get(label.objectName())
             if not role:
                 continue
             # 只换颜色，保留样式表里已有的字号（说明文字 base-3、分组标题 12px）
             css = re.sub(r"color:\s*[^;]+;", "", label.styleSheet() or "")
-            label.setStyleSheet(f"color: {palette[role]};" + css)
+            set_style_sheet_if_changed(label, f"color: {palette[role]};" + css)
     except Exception:
         pass
+
+
+def _plugin_icon_path(info):
+    try:
+        cfg = getattr(info, "icon_config", None)
+        return cfg.get("dark" if isDarkTheme() else "light") if cfg else None
+    except Exception:
+        return None
 
 
 def _plugin_icon(info: Any, size: int) -> Optional[QPixmap]:
     """插件图标 → 指定尺寸 pixmap；缺失/解析失败返回 None（不留空图标框）"""
     try:
-        cfg = getattr(info, "icon_config", None)
-        if not cfg:
-            return None
-        path = cfg.get("dark" if isDarkTheme() else "light")
+        path = _plugin_icon_path(info)
         if not path:
             return None
         pix = QIcon(str(path)).pixmap(size, size)
@@ -1602,7 +1617,7 @@ class PluginSettingsPage(QWidget):
         _font_px(self._detail._title, 3)
         _font_px(self._detail._meta, -1)
         _refresh_hint_fonts(self._detail)
-        self._detail_frame.setStyleSheet(_detail_frame_css())
+        set_style_sheet_if_changed(self._detail_frame, _detail_frame_css())
         if self._monitor is not None:
             self._monitor.refresh_style()
             self._monitor.refresh()

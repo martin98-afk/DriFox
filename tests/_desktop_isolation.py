@@ -13,6 +13,15 @@ def _ignore_native_call(*args, **kwargs):
     return False
 
 
+def _show_message_box_offscreen(box, event):
+    """Qt 5 的 Windows 消息框会查询原生系统菜单，离屏后端没有可用的窗口句柄。"""
+    from PyQt5.QtWidgets import QDialog, QMessageBox
+
+    if not box.buttons():
+        box.addButton(QMessageBox.Ok)
+    QDialog.showEvent(box, event)
+
+
 def isolate_desktop(*, gui: bool = False) -> None:
     """测试进程的离屏 Qt 引导。
 
@@ -40,6 +49,12 @@ def isolate_desktop(*, gui: bool = False) -> None:
     app = QApplication.instance()
     if app is not None and QApplication.platformName() != "offscreen":
         raise RuntimeError("测试进程必须在创建 QApplication 之前启用离屏隔离")
+
+    if not gui and sys.platform == "win32":
+        # 只隔离显示事件，不替换消息框、选择按钮或伪造完成信号。
+        from PyQt5.QtWidgets import QMessageBox
+
+        setattr(QMessageBox, "showEvent", _show_message_box_offscreen)
 
     # OAuth、链接和文件预览用例可以用自己的替身断言打开请求。
     QDesktopServices.openUrl = staticmethod(_ignore_native_call)

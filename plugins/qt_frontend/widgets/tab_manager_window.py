@@ -7059,7 +7059,13 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if self._current_view_session_id() == session_id or session_id in view.__dict__.get("_temp_sessions", {}):
             return False
         history = view.history_manager
-        record = history.peek_session_record(session_id) if history else None
+        if not history:
+            return False
+        record = history.peek_session_record(session_id)
+        # 旧会话可能已被挤出最近列表。只查导航信息，正文仍由后台读取。
+        outside_index = record is None
+        if outside_index:
+            record = history.get_session_header(session_id, allow_full_read=False)
         if not record:
             return False
         from .ui_helpers import is_short_cached_history
@@ -7079,6 +7085,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             if _sip.isdeleted(self) or self._single_view() is not view:
                 return
             latest = history.peek_session_record(session_id)
+            if latest is None and outside_index:
+                latest = history.get_session_header(session_id, allow_full_read=False)
             if not latest or history.is_archiving(session_id):
                 return
             # 读取期间发生重命名、项目移动或新消息落盘，按最新索引重取。
@@ -7758,9 +7766,16 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         sid = strip.session_at(index)
         if not sid or self._is_temp_session(sid):
             return
-        if self._current_view_session_id() != sid and self._bind_session(sid) is None:
+
+        def branch():
+            if self._current_view_session_id() == sid:
+                self.spawn_tab(view, branch=True)
+
+        # 连点其它会话会撤销待执行的分支，避免对新选中的会话执行旧操作。
+        if self.defer_session_activation(sid, after_bind=branch):
             return
-        self.spawn_tab(view, branch=True)
+        if self._current_view_session_id() == sid or self._bind_session(sid) is not None:
+            branch()
 
     def _on_tab_switch_session_requested(self, index: int):
         """活动条右键「切换会话」：绑定该会话并展开左侧历史会话卡。"""

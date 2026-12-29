@@ -41,6 +41,7 @@ from ..contracts.storage import (
     SessionBulkGetCapability,
     SessionChangeCapability,
     SessionFullReadCapability,
+    SessionHeaderCapability,
     SessionSearchCapability,
     SessionStreamCapability,
     SessionWindowCapability,
@@ -756,10 +757,7 @@ class HistoryManager:
         # 首次打开历史面板又用数据库快照覆盖内存记录，导致延迟保存找不到目标。
         self._ensure_history_loaded()
 
-        # perf: 会话查询合并——原 team/pinned/usage/partial-hint 四分支各自调
-        # get_session_by_session_id，每轮保存最多重复 3~4 次全量扫描/SQLite 读。
-        # 四个查询点之间无任何写库动作，同一保存事务窗口内会话状态不变，
-        # 首次查询结果贯穿复用即可；None（无现有记录）语义在各分支照旧。
+        # 保留旧的团队、置顶、用量和模型等字段只需查询一次会话信息，不应为此重新解压消息。
         _existing_shared = None
         _existing_queried = False
         if session_id and (
@@ -774,7 +772,7 @@ class HistoryManager:
             or token_calibration is None
             or token_calibration_model is None
         ):
-            _existing_shared = self.get_session_by_session_id(session_id)
+            _existing_shared = self.get_session_header(session_id)
             _existing_queried = True
 
         # 🛡️ None→保留现值：与 update_session 语义对齐，避免 save 分支
@@ -813,7 +811,7 @@ class HistoryManager:
             existing_for_metadata = None
             if session_id:
                 existing_for_metadata = (
-                    _existing_shared if _existing_queried else self.get_session_by_session_id(session_id)
+                    _existing_shared if _existing_queried else self.get_session_header(session_id)
                 )
             metadata = dict((existing_for_metadata or {}).get("metadata") or {})
 
@@ -840,8 +838,7 @@ class HistoryManager:
             # perf: 复用合并查询；仅当开头判据未覆盖（全显式保存 + partial 尾巴）
             # 才补查一次（原实现此处独立查询，查询次数不变）
             if not _existing_queried:
-                _existing_shared = self.get_session_by_session_id(session_id)
-                _existing_queried = True
+                _existing_shared = self.get_session_header(session_id)
             if _existing_shared:
                 _ctx_hint = _existing_shared.get("context_usage", 0)
         session_record = self._build_session_record(
@@ -2646,6 +2643,26 @@ class HistoryManager:
                 # 流式期间库内片段比内存索引新，禁止快速打开路径返回上一次完整快照。
                 return {**record, "messages": []}
             return record
+
+    def get_session_header(self, session_id: str, *, allow_full_read: bool = True) -> dict | None:
+        """优先使用内存中的变更。交互导航探测索引外会话时不得回退到整篇读取。"""
+        if not session_id:
+            return None
+        record = self.peek_session_record(session_id)
+        if record is None:
+            store = self._session_store
+            if isinstance(store, SessionHeaderCapability):
+                return store.get_session_header(session_id)
+            if not allow_full_read:
+                return None
+            record = self.get_session_by_session_id(session_id, cache_messages=False)
+        if record is None:
+            return None
+        fields = (
+            "session_id", "title", "name", "project", "message_count", "last_time", "worktree_path", "metadata",
+            "team_run_id", "team_name", "agent_name", "team_members", "pinned", "context_usage", *_API_USAGE_FIELDS,
+        )
+        return {key: record[key] for key in fields if key in record}
 
     def peek_session_messages(self, session_id: str) -> Optional[List[Dict]]:
         """仅查当前内存记录，未命中交由聊天窗口的后台读取路径处理。"""

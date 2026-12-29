@@ -33,6 +33,46 @@ from ..dependencies import base_paths
 from ..utils.db_manager import DatabaseManager
 
 
+class _SearchBackfill:
+    """每个库最多一个临时回填线程。队列仅保存会话 ID，退出后由库内的待办恢复。"""
+
+    def __init__(self, path: str, stop: threading.Event):
+        self._path = path
+        self._stop = stop
+        self._lock = threading.Lock()
+        self._pending: set[str] = set()
+        self._running = False
+
+    def schedule(self, sid: str) -> None:
+        with self._lock:
+            if self._stop.is_set():
+                return
+            self._pending.add(sid)
+            if not self._running:
+                threading.Thread(target=self._run, name="SessionStore-search", daemon=True).start()
+                self._running = True
+
+    def _run(self) -> None:
+        from contextlib import closing
+
+        from .message_log import backfill_session
+
+        while True:
+            with self._lock:
+                if not self._pending or self._stop.is_set():
+                    self._running = False
+                    return
+                sid = self._pending.pop()
+            try:
+                uri = Path(self._path).resolve().as_uri() + "?mode=rw"
+                with closing(sqlite3.connect(uri, uri=True)) as conn:
+                    conn.set_progress_handler(lambda: int(self._stop.is_set()), 10000)
+                    backfill_session(conn, sid, self._stop)
+            except Exception as exc:
+                if not self._stop.is_set():
+                    logger.warning(f"[SessionStore] 索引回填失败，保留原文搜索: {exc}")
+
+
 class SessionStore:
     """SQLite 会话存储层，提供原子性持久化（单例模式）"""
 
@@ -687,7 +727,8 @@ class SessionStore:
                 except Exception:
                     pass
                 # 初始化子模块
-                self._session_repo = SessionRepository(self._db)
+                search = _SearchBackfill(self._db_path, self._maintenance_stop)
+                self._session_repo = SessionRepository(self._db, schedule_index=search.schedule)
                 self._recover_pending()
                 self._file_op_repo = FileOperationRepository(self._db)
                 self._subagent_log_repo = SubAgentLogRepository(self._db)
@@ -937,6 +978,9 @@ class SessionStore:
         if self._session_repo:
             return self._session_repo.save(session)
         return False
+
+    def get_session_header(self, session_id: str) -> dict | None:
+        return self._session_repo.get_session_header(session_id) if self._session_repo else None
 
     def get_session(self, session_id: str) -> Optional[Dict]:
         """获取会话"""

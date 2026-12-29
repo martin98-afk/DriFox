@@ -46,7 +46,14 @@ def _remember_targets(key, value):
         _dependencies[key] = value
 
 
-def _targets(source, package):
+def scan_imports(source, package):
+    """只提取同一插件的依赖，不导入目标模块。"""
+    prefix = ".".join(package.split(".")[:2]) + "."
+    tree = ast.parse(source)
+    return frozenset(name for name in _imports(tree, package) if name.startswith(prefix))
+
+
+def _targets(source, package, scan=None):
     key = package, sha256(source).digest()
     with _guard:
         cached = _dependencies.get(key)
@@ -55,9 +62,8 @@ def _targets(source, package):
     prefix = ".".join(package.split(".")[:2]) + "."
     if cached is not None:
         return frozenset(prefix + short for short in cached)
-    tree = ast.parse(source)
     try:
-        names = frozenset(name for name in _imports(tree, package) if name.startswith(prefix))
+        names = (scan or scan_imports)(source, package)
     except ValueError, ImportError:
         # 间接或动态导入必须整批提交。记住这个结论，避免主线程重复解析监听线程刚检查过的源码。
         _remember_targets(key, _UNRESOLVED)
@@ -133,7 +139,7 @@ def deferred_batches(directory, fresh, retry, manifest, snapshots):
         return ()
 
 
-def partition(directory, batch, declarations, snapshots, limit, *, deferred=(), prepared=None):
+def partition(directory, batch, declarations, snapshots, limit, *, deferred=(), prepared=None, scan=None):
     """顺着已声明成员的旧版与候选导入闭包合并事务，包括本次没有编辑的中间文件。"""
     if not isinstance(declarations, dict) or len(batch) < 2:
         return [batch], {}
@@ -170,10 +176,10 @@ def partition(directory, batch, declarations, snapshots, limit, *, deferred=(), 
             limit -= max(len(previous), len(current))
             if limit < 0:
                 return [batch], {}
-            dependencies = [_targets(previous, packages[path])]
+            dependencies = [_targets(previous, packages[path], scan)]
             if current != previous:
                 try:
-                    dependencies.append(_targets(current, packages[path]))
+                    dependencies.append(_targets(current, packages[path], scan))
                 except SyntaxError:
                     # 此版本不可能执行，保留其已发布版的所有依赖。修复后重新核验。
                     pass

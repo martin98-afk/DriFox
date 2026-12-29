@@ -5852,51 +5852,31 @@ class CodeWebViewer(ServoView):
                 // 上报会把 viewer setFixedHeight 打成锯齿（流式抖动主因之二），
                 // 因此 debounced 通道整体抑制，只留「过渡期间按拍节流直报 +
                 // transitionend（260ms 兜底）终值单报」两条出口。
-                // _finishToolSectionTransition 带 guard：先到者生效，后到者 no-op
-                // （同时修复旧 _toggleToolSection transitionend+setTimeout 双报告）。
-                var _tsTransitionDone = false;
-                var _tsTransitionToken = 0;
-                // 过渡期间中间高度上报的节拍句柄（见 _beginToolSectionTransition）
-                var _tsTransitionMidTimer = 0;
-                function _finishToolSectionTransition(userToggle) {{
-                    if (_tsTransitionDone) return;
-                    _tsTransitionDone = true;
-                    if (_tsTransitionMidTimer) {{ clearInterval(_tsTransitionMidTimer); _tsTransitionMidTimer = 0; }}
-                    reportHeight(userToggle); // 终值直报（不经 debounced，且此时抑制已可释放）
-                    toolSectionTransitionActive = false;
-                }}
+                // 定时器和监听器只属于这一轮过渡。归还池时撤销，不向下一张卡发送终值。
                 function _beginToolSectionTransition(userToggle) {{
-                    toolSectionTransitionActive = true;   // 抑制 ResizeObserver + reportHeightDebounced
-                    _tsTransitionDone = false;
-                    var token = ++_tsTransitionToken;     // 轮次令牌：连续切换时旧 timer 失效
-                    var _tcEl = document.getElementById('tool-content');
-                    // 过渡期间按固定节拍上报中间高度（≈Qt 追踪拍 50ms）：
-                    // 完全抑制上报时内容一路收、卡片高度原地不动，底部露出空白，
-                    // 等过渡结束才一次性上报。节流上报让 Qt 侧按拍逼近，卡片底边
-                    // 与工具区同步收起（抑制 debounced 仍保留：单帧内不重复报）。
-                    if (_tsTransitionMidTimer) {{ clearInterval(_tsTransitionMidTimer); _tsTransitionMidTimer = 0; }}
-                    _tsTransitionMidTimer = setInterval(function() {{
-                        if (token !== _tsTransitionToken) {{
-                            clearInterval(_tsTransitionMidTimer);
-                            _tsTransitionMidTimer = 0;
-                            return;
-                        }}
+                    window._dfxCancelToolTransition?.();
+                    const section = document.getElementById('tool-section');
+                    const content = document.getElementById('tool-content');
+                    if (!section || section.style.display === 'none' || !content) return;
+                    toolSectionTransitionActive = true;
+                    function cancel() {{
+                        clearInterval(_tsTransitionMidTimer);
+                        clearTimeout(fallback);
+                        content.removeEventListener('transitionend', finish);
+                        toolSectionTransitionActive = false;
+                        window._dfxCancelToolTransition = null;
+                    }}
+                    function finish(ev) {{
+                        if (ev && (ev.target !== content || ev.propertyName !== 'max-height')) return;
+                        if (window._dfxCancelToolTransition !== cancel) return;
+                        cancel();
                         reportHeight(userToggle);
-                    }}, {TOOL_SECTION_REPORT_MS});
-                    var _onTsEnd = function(ev) {{
-                        // 只认 max-height 过渡结束（同元素 opacity 过渡会额外触发一次）
-                        if (ev && ev.propertyName && ev.propertyName !== 'max-height') return;
-                        if (token !== _tsTransitionToken) return;
-                        if (_tcEl) _tcEl.removeEventListener('transitionend', _onTsEnd);
-                        _finishToolSectionTransition(userToggle);
-                    }};
-                    if (_tcEl) _tcEl.addEventListener('transitionend', _onTsEnd);
-                    // 兜底：display:none 等场景 transitionend 不触发
-                    setTimeout(function() {{
-                        if (token !== _tsTransitionToken) return;
-                        if (_tcEl) _tcEl.removeEventListener('transitionend', _onTsEnd);
-                        _finishToolSectionTransition(userToggle);
-                    }}, 260);
+                    }}
+                    // 按固定节拍跟随真实的折叠高度，避免每帧重排。隐藏后可能不触发 transitionend。
+                    const _tsTransitionMidTimer = setInterval(() => reportHeight(userToggle), {TOOL_SECTION_REPORT_MS});
+                    const fallback = setTimeout(finish, 260);
+                    window._dfxCancelToolTransition = cancel;
+                    content.addEventListener('transitionend', finish);
                 }}
 
                 // ===== 差量渲染的作用域查询 =====
@@ -13208,12 +13188,10 @@ class CodeWebViewer(ServoView):
             page = self.page()
             if page is None:
                 return
-            # 空工具区没有可过渡的高度，不为每次历史交接启动定时器及事件监听。
-            transition = "_ts.style.display!=='none'&&" if self.__dict__.get("_frame_budget") else ""
             page.runJavaScript(
                 "var _ts=document.getElementById('tool-section');"
                 "var _sep=document.getElementById('tool-separator');"
-                "if(_ts){if(" + transition + "typeof _beginToolSectionTransition==='function')_beginToolSectionTransition();"
+                "if(_ts){if(typeof _beginToolSectionTransition==='function')_beginToolSectionTransition();"
                 "_ts.setAttribute('data-collapsed','true');}"
                 "if(_sep)_sep.setAttribute('aria-expanded','false');"
             )

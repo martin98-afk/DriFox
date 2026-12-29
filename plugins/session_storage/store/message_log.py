@@ -231,6 +231,8 @@ def append_change(
     current: list[bytes],
     messages: list,
     fields: tuple[str, ...],
+    *,
+    defer_index: bool = False,
 ) -> int:
     """按最长公共前后缀定位变化。中部删改、重复消息和撤销不重写后缀正文。"""
     # 纯追加和末尾撤销都在 C 层核对公共前缀。
@@ -259,6 +261,10 @@ def append_change(
     else:
         seen = set(previous)
     indexed = end > start and conn.execute("SELECT 1 FROM sqlite_master WHERE name='session_search_keys'").fetchone()
+    if indexed and defer_index:
+        # 正文与待办同一事务提交。回填完成前，搜索通过 session_search_pending 直接核对原文。
+        conn.execute("INSERT OR IGNORE INTO session_search_pending(session_id) VALUES(?)", (sid,))
+        indexed = False
     for i in range(start, end):
         key = current[i]
         if key in seen:
@@ -783,8 +789,10 @@ def _backfill_legacy(conn: Connection, sid: str, raw, stop: Event) -> None:
                 return
 
 
-def _backfill_batches(conn: Connection, sid: str, stop: Event) -> None:
-    """对象按主键有序续读。新写入对象已在保存事务内建索引。"""
+def backfill_session(conn: Connection, sid: str, stop: Event) -> None:
+    """对象按主键有序续读。后续追加的对象仍在保存事务内建索引。"""
+    from time import perf_counter
+
     row = conn.execute("SELECT messages FROM sessions WHERE session_id=?", (sid,)).fetchone()
     if row and not revision(row[0]):
         _backfill_legacy(conn, sid, row[0], stop)
@@ -801,22 +809,24 @@ def _backfill_batches(conn: Connection, sid: str, stop: Event) -> None:
                 return
             if not revision(row[0]):
                 return
-            count = 0
-            total = 0
+            deadline = perf_counter() + 0.004
             for key, body in conn.execute(
                 """SELECT digest,body FROM session_message_objects
                    WHERE session_id=? AND digest>? ORDER BY digest LIMIT 128""",
                 (sid, after),
             ):
                 _fts_put(conn, sid, key, deserialize(body))
-                count += 1
-                total += len(body)
                 after = key
-                if total >= 512 * 1024:
+                if stop.is_set() or perf_counter() >= deadline:
                     break
-            if count < 128 and total < 512 * 1024:
-                conn.execute("DELETE FROM session_search_pending WHERE session_id=?", (sid,))
-                return
+            else:
+                if not conn.execute(
+                    "SELECT 1 FROM session_message_objects WHERE session_id=? AND digest>? LIMIT 1", (sid, after)
+                ).fetchone():
+                    conn.execute("DELETE FROM session_search_pending WHERE session_id=?", (sid,))
+                    return
+        # 事务之间给前台保存和流式片段写入留出时间，避免连续抢占写锁。
+        stop.wait(0.002)
 
 
 def drain_pending_search(conn: Connection, stop: Event | None = None) -> None:
@@ -829,7 +839,7 @@ def drain_pending_search(conn: Connection, stop: Event | None = None) -> None:
         if stop.is_set():
             return
         try:
-            _backfill_batches(conn, sid, stop)
+            backfill_session(conn, sid, stop)
         except Exception as exc:
             logger.warning(f"会话 {sid} 索引回填失败，保留分页查询: {exc}")
 

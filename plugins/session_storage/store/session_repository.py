@@ -13,7 +13,7 @@ from datetime import datetime
 from math import copysign
 from pathlib import Path
 from sys import getsizeof
-from threading import RLock, Thread
+from threading import RLock, Thread, current_thread, main_thread
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 import orjson
@@ -857,18 +857,31 @@ def _clone_snapshot(value: Any, room: list[int]) -> Any:
     return result
 
 
+def _large_search_input(messages: list) -> bool:
+    """只看正文长度，避免在界面线程提前拼接、转换或编码整份输入。"""
+    remaining = 256 * 1024
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, str):
+            remaining -= len(content)
+            if remaining <= 0:
+                return True
+    return False
+
+
 class SessionRepository:
     """会话数据仓储，处理会话的 CRUD 操作"""
 
     TABLE_NAME = "sessions"
     DB_FILENAME = "sessions.db"
 
-    def __init__(self, db_manager):
+    def __init__(self, db_manager, *, schedule_index=None):
         """
         Args:
             db_manager: DatabaseManager 实例
         """
         self._db = db_manager
+        self._schedule_index = schedule_index
         # 已提交版本和对象引用。事务内核对版本，重启和淘汰后可由日志重建。
         self._content_hash_cache: OrderedDict[str, tuple] = OrderedDict()
         self._baseline_version: tuple | None = None
@@ -1242,8 +1255,18 @@ class SessionRepository:
             messages, refs = self._prepare_messages(session["messages"], session_id)
             current = self._compute_digests(session_id, messages, refs)
             changed = not head or previous != current
+            # 只推迟大批量首写的派生索引。后续追加、编辑仍随正文提交，不能漏掉后台游标之前的新对象。
+            defer_index = (
+                not head
+                and self._schedule_index is not None
+                and current_thread() is main_thread()
+                and _large_search_input(messages)
+                and conn.execute("SELECT 1 FROM sqlite_master WHERE name='session_search_keys'").fetchone() is not None
+            )
             if changed:
-                head = message_log.append_change(conn, session_id, head, previous, current, messages, OFFLOAD_FIELDS)
+                head = message_log.append_change(
+                    conn, session_id, head, previous, current, messages, OFFLOAD_FIELDS, defer_index=defer_index
+                )
                 if head > _AUTO_COMPACT_EVENTS:
                     message_log.compact_session(conn, session_id, head, keep=_AUTO_COMPACT_KEEP)
                     head = _AUTO_COMPACT_KEEP
@@ -1304,6 +1327,12 @@ class SessionRepository:
                     message_log.append_part(conn, session_id, *part)
             # 在事务结束前取版本，避免把紧随其后的外部写入当成本次提交。
             version = message_log.session_change_token(conn)
+        if defer_index:
+            try:
+                self._schedule_index(session_id)
+            except Exception as exc:
+                # 消息已提交，待办会在下次启动时恢复，不能误报保存失败。
+                logger.warning(f"[SessionRepository] 全文索引延后回填: {exc}")
         self._baseline_version = version
         self._content_hash_cache[session_id] = (head, current)
         self._content_hash_cache.move_to_end(session_id)
@@ -1824,6 +1853,30 @@ class SessionRepository:
         except Exception as e:
             logger.error(f"[SessionRepository] get_all_lightweight 异常: {e}")
             return None
+
+    def get_session_header(self, session_id: str) -> dict | None:
+        """只查切换和保存所需的字段，不载入正文，也不失效消息摘要缓存。"""
+        if not self.is_initialized or not session_id:
+            return None
+        ok, rows = self._execute(
+            "SELECT session_id, title, project, message_count, updated_at, worktree_path, metadata, "
+            "team_run_id, team_name, agent_name, team_members, pinned, context_usage, "
+            "last_api_prompt_tokens, last_api_message_count, last_api_prompt_from_usage, "
+            "token_calibration, token_calibration_model "
+            f"FROM {self.TABLE_NAME} WHERE session_id = ?",
+            (session_id,),
+        )
+        if not ok:
+            logger.warning(f"[SessionRepository] 会话信息读取失败: {rows}")
+            return None
+        if not rows:
+            return None
+        header = dict(rows[0])
+        header["last_time"] = header.pop("updated_at")
+        header["name"] = header["title"]
+        header["metadata"] = _parse_session_metadata(header["metadata"])
+        header["pinned"] = bool(header["pinned"])
+        return header
 
     def get_system_prompt(self, session_id: str) -> str:
         """单列取 system_prompt（轻量列表不再 SELECT 该列后的按需回查入口）。

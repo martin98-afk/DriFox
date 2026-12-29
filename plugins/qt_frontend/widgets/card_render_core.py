@@ -5090,6 +5090,13 @@ _RESET_CONTENT_FOR_REUSE_JS = """
                         });
                         window.__chartVault.clear();
                     }
+                    window._dfxCancelToolTransition?.();
+                    // 队列中的折叠操作属于上一张卡，不能在新正文开始显示后再启动。
+                    if (window._animQ) {
+                        clearTimeout(window._animQ.timer);
+                        window._animQ.items.length = 0;
+                        window._animQ.running = false;
+                    }
                     // 打字机缓冲（页面仍存活，若上一张卡有未揭示文本必须丢弃）
                     if (typeof window._twReset === 'function') window._twReset();
                 })();
@@ -5524,7 +5531,7 @@ _FLIP_JS = """
                     q.running = true;
                     try { it.fn(); } catch (e) {}
                     if (it.dur > 0) {
-                        setTimeout(window._animNext, it.dur);
+                        q.timer = setTimeout(window._animNext, it.dur);
                     } else {
                         window._animNext();
                     }
