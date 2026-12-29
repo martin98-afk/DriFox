@@ -109,6 +109,7 @@ def test_model_defaults_do_not_mask_per_model_changes(monkeypatch):
         sources = {}
         assert resolve("three", "示例", sources)["context_limit"] == 12000
         assert sources["context_limit"] == "family"
-        assert caps.resolve_model_capabilities(
-            {"模型名称": "three", "声明_上下文长度": 32768}, "示例"
-        )["context_limit"] == 32768
+        assert (
+            caps.resolve_model_capabilities({"模型名称": "three", "声明_上下文长度": 32768}, "示例")["context_limit"]
+            == 32768
+        )

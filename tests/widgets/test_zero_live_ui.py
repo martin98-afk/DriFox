@@ -22,6 +22,52 @@ def _change(owner, name, before="pass", after="pass"):
     return Change(sys.modules[__name__], owner, name, parse(before), parse(after))
 
 
+def test_reload_releases_only_hidden_mouse_grab_in_its_own_window(qtbot, qapp):
+    from PyQt5.QtWidgets import QDialog
+
+    window = QWidget()
+    window.get_current_window = lambda: None
+    other = QWidget()
+    child = QWidget(window)
+    foreign = QWidget(other)
+    for root in (window, other):
+        qtbot.addWidget(root)
+        root.show()
+
+    def check():
+        live_ui.schedule_input_check(window, "qt_frontend")
+        qtbot.waitUntil(lambda: not window._reload_input_pending)
+
+    try:
+        # 正在拖动、暂时换父后重新显示的控件都保留鼠标。
+        child.grabMouse()
+        check()
+        assert QWidget.mouseGrabber() is child
+        child.hide()
+        live_ui.schedule_input_check(window, "qt_frontend")
+        child.show()
+        check()
+        assert QWidget.mouseGrabber() is child
+        child.hide()
+        check()
+        assert QWidget.mouseGrabber() is None
+
+        foreign.grabMouse()
+        foreign.hide()
+        check()
+        assert QWidget.mouseGrabber() is foreign
+        foreign.releaseMouse()
+
+        dialog = QDialog(window)
+        dialog.open()
+        check()
+        assert qapp.activeModalWidget() is dialog
+        dialog.reject()
+    finally:
+        if grab := QWidget.mouseGrabber():
+            grab.releaseMouse()
+
+
 def test_cached_button_repaints_on_code_change_and_restores_after_rollback(qtbot, monkeypatch):
     from PyQt5.QtGui import QColor
 

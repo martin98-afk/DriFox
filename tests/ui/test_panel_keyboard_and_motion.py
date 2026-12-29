@@ -4,7 +4,7 @@ from importlib import import_module
 
 import pytest
 from PyQt5.QtCore import Qt
-from PyQt5.QtWidgets import QScrollArea
+from PyQt5.QtWidgets import QLabel, QScrollArea
 
 from plugins.qt_frontend.utils.design_tokens import Animations
 
@@ -38,6 +38,20 @@ def test_tool_disclosure(ui_app, qtbot, ui_capture, monkeypatch):
         arrow = group.header.disclosure
         assert group.expanded and group.body.isVisible() and arrow._progress == 1
         ui_capture(frame, "tool-panel")
+        from plugins.qt_frontend.utils import theme_mode
+        from plugins.qt_frontend.utils.theme_manager import theme_manager
+
+        initial_mode = theme_mode.current_mode()
+        initial_style = card.styleSheet()
+        try:
+            # 自动模式也可能已经在显示深色，需要相对实际配色做一次切换。
+            theme_mode.set_mode("dark" if theme_manager.is_light_theme() else "light", save=False)
+            qtbot.waitUntil(lambda: card.styleSheet() != initial_style)
+            assert card._groups["操作回归"] is group
+            ui_capture(frame, "tool-alternate")
+        finally:
+            theme_mode.set_mode(initial_mode, save=False)
+            qtbot.waitUntil(lambda: card.styleSheet() == initial_style)
         original = group.body.height()
         toggles = frame.get_toggles()
         monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
@@ -61,6 +75,32 @@ def test_tool_disclosure(ui_app, qtbot, ui_capture, monkeypatch):
         ui_capture(frame, "tool-folded")
         qtbot.keyClick(arrow, Qt.Key.Key_Return)
         assert group.body.isVisible() and not motion.state() and arrow._progress == 1
+        # 原地换组应沿用未改动的控件。改名且提升为危险操作时必须更新提示。
+        original_switch = card._toggle_widgets[names[-1]]
+
+        def replace_last(danger):
+            registry.unregister(names[-1])
+            registry.register(
+                names[-1],
+                schema={"type": "object"},
+                impl=lambda: None,
+                source="plugin:test-panel",
+                group="操作回归目标",
+                danger=danger,
+                cn_name="示例操作 3" if danger == "safe" else "更新后的操作",
+            )
+            card.show_content()
+
+        replace_last("safe")
+        target = card._groups["操作回归目标"]
+        assert not target.expanded and target.names == names[-1:]
+        assert card._toggle_widgets[names[-1]] is original_switch
+        assert original_switch.parentWidget().parentWidget() is target.body
+        replace_last("dangerous")
+        changed = card._toggle_widgets[names[-1]]
+        assert target.expanded and changed is not original_switch
+        assert changed.parentWidget().findChild(QLabel, "dangerousTool").text() == "⚠ 更新后的操作"
+        assert group.names == names[:-1]
     finally:
         chat._toggle_tool_control_card()
         registry.unregister_by_source("plugin:test-panel")
@@ -110,3 +150,44 @@ def test_keyboard_filter_and_conflict_refresh(ui_app, qtbot, ui_capture, monkeyp
     assert host.focusWidget() is field and field.text() == "new"
     qtbot.keyClick(field, Qt.Key.Key_Escape)
     assert all(row.isVisible() for row in card._rows)
+
+
+def test_shortcuts_jump_during_load(ui_app, qtbot, monkeypatch):
+    cards = import_module("plugins.shortcut-manager.ui.cards")
+    monkeypatch.setattr(cards, "_caps", lambda *_: None)
+    page = cards.ShortcutManagerPage()
+    card = page._card
+    monkeypatch.setattr(card, "_get_customized_names", lambda: set())
+    card._all_commands = [{"name": f"command-{i:03}", "description": f"描述 {i}"} for i in range(160)]
+    host = QScrollArea()
+    qtbot.addWidget(host)
+    host.setWidgetResizable(True)
+    host.setWidget(page)
+    host.resize(640, 420)
+    host.show()
+    card._render_list()
+    assert card._rows[0].ready and not card._rows[-1].ready
+    card._search.setText("command-142")
+    assert card._edit_hint.isVisible() and card._rows[142].ready
+    qtbot.keyClick(card._search, Qt.Key.Key_Down)
+    assert host.focusWidget() is card._rows[142].edit_btn
+    card._search.clear()
+    assert page.reveal_setting("/command-099").ready
+    host.hide()
+    assert not card._fill_timer.isActive()
+    card._all_commands.pop(98)
+    card._render_list()
+    assert not card._fill_timer.isActive()
+    host.show()
+    bar = host.verticalScrollBar()
+    assert bar is not None
+    qtbot.waitUntil(lambda: bar.maximum() > 2000)
+    bar.setValue(bar.maximum())
+    assert card._rows[-1].ready
+    qtbot.waitUntil(lambda: not card._pending_rows)
+    assert all(row.ready for row in card._rows)
+    assert card._rows[98]._cmd_name == "command-099"
+    assert card._rows[-1].edit_btn.isVisible()
+    card._search.setFocus()
+    qtbot.keyClick(card._search, Qt.Key.Key_Up)
+    assert host.focusWidget() is card._rows[-1].edit_btn

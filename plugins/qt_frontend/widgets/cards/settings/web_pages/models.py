@@ -100,7 +100,28 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
 .models { display: flex; flex-direction: column; gap: 10px; }
 .models-toolbar { display: flex; align-items: center; gap: 8px; }
 .models-toolbar .plugins-search { min-width: 0; }
+@media (min-height: 320px) {
+    .models-toolbar.pinned {
+        position: sticky;
+        top: 0;
+        z-index: 3;
+        padding-block: 6px;
+        background: var(--surface);
+        border-bottom: 1px solid var(--border);
+    }
+}
 .models-toolbar > .action { flex: 0 0 auto; }
+.models-toolbar .models-top[hidden] { display: none; }
+.models-toolbar .models-top:not([hidden]) {
+    display: flex; align-items: center; justify-content: center;
+    width: 28px; height: 28px; padding: 0;
+    animation: model-batch var(--hover-ms) ease-out;
+}
+.models-top::before {
+    content: ""; width: 8px; height: 8px;
+    border-left: 1.6px solid currentColor; border-top: 1.6px solid currentColor;
+    transform: translateY(2px) rotate(45deg);
+}
 .models-status { display: flex; align-items: center; min-width: 0; min-height: 28px; }
 .models-status .plugins-summary { display: block; color: var(--text-secondary); }
 .models-status .plugins-summary[hidden] { display: none; }
@@ -599,6 +620,11 @@ function makeModels(row) {
     let selectStamp = 0;
 
     const toolbar = el('div', 'models-toolbar');
+    // 搜索和添加都从清单开头操作。直接勾选、改开关时保持原阅读位置。
+    function revealStart() {
+        if (items.length > windowLimit && box.getBoundingClientRect().top < 0)
+            box.scrollIntoView({block:'start'});
+    }
     const search = el('div', 'plugins-search');
     const input = el('input', 'input');
     input.type = 'text';
@@ -622,6 +648,7 @@ function makeModels(row) {
         onlyEnabled = !onlyEnabled;
         only.dataset.active = onlyEnabled ? 'true' : 'false';
         only.setAttribute('aria-pressed', only.dataset.active);
+        revealStart();
         render();
     });
     toolbar.appendChild(only);
@@ -638,11 +665,21 @@ function makeModels(row) {
         addToggle.addEventListener('click', () => {
             if (!addRow) return;
             addRow.hidden = !addRow.hidden;
-            if (!addRow.hidden) addRow.querySelector('input').focus();
+            if (!addRow.hidden) {
+                revealStart();
+                addRow.querySelector('input').focus();
+            }
             reportHeight();
         });
         toolbar.appendChild(addToggle);
     }
+    const toTop = el('button', 'action small models-top');
+    toTop.type = 'button';
+    toTop.title = '回到表单顶部';
+    toTop.setAttribute('aria-label', toTop.title);
+    toTop.hidden = true;
+    toTop.addEventListener('click', () => window.scrollTo(0, 0));
+    toolbar.appendChild(toTop);
     box.appendChild(toolbar);
 
     if (row.add_action) {
@@ -698,9 +735,12 @@ function makeModels(row) {
     };
     const clearSel = el('button', 'action small', '清除');
     clearSel.type = 'button';
-    clearSel.addEventListener('click', () => {
+    const clearSelection = () => {
         for (const item of selection) setSelected(item, false);
         anchorModel = null;
+    };
+    clearSel.addEventListener('click', () => {
+        clearSelection();
         updateBatchBar();
     });
     batchBar.appendChild(clearSel);
@@ -735,7 +775,8 @@ function makeModels(row) {
             const index = results.indexOf(e.target.parentNode.modelItem);
             const next = {ArrowDown: index + 1, ArrowUp: index - 1, Home: 0, End: results.length - 1};
             if (e.key === 'PageDown' || e.key === 'PageUp') {
-                const page = Math.max(1, Math.floor(window.innerHeight / e.target.parentNode.offsetHeight) - 1);
+                const height = window.innerHeight - (items.length > windowLimit ? toolbar.offsetHeight : 0);
+                const page = Math.max(1, Math.floor(height / e.target.parentNode.offsetHeight) - 1);
                 next[e.key] = index + (e.key === 'PageDown' ? page : -page);
             }
             if (Object.hasOwn(next, e.key)) {
@@ -923,8 +964,7 @@ function makeModels(row) {
         results = visible();
         const rows = results;
         if (!keepSelection) {
-            anchorModel = null;
-            for (const item of selection) setSelected(item, false);
+            clearSelection();
         } else if (onlyEnabled) {
             for (const item of selection) if (!item.enabled) setSelected(item, false);
             if (!anchorModel?.enabled) anchorModel = null;
@@ -984,6 +1024,7 @@ function makeModels(row) {
             if (active) cell.dataset.order = sortDesc ? 'desc' : 'asc';
             else if (cell.dataset.order) delete cell.dataset.order;
         }
+        toolbar.classList.toggle('pinned', items.length > windowLimit);
         list.classList.toggle('windowed', rows.length > windowLimit);
         const changed = mountRows(true);
         // 小列表排序无需重复测宽。长列表的窗口里可能出现从未绘制过的模型。
@@ -1026,6 +1067,8 @@ function makeModels(row) {
             step = stride;
             list.style.setProperty('--row-step', step + 'px');
         }
+        // 跨屏定位后可一步回到保存区，首屏不额外占用搜索栏宽度。
+        toTop.hidden = start === 0;
         first = start;
         if (head) head.style.marginBottom = start ? (start * step) + 'px' : '';
         list.style.paddingBottom = end < results.length ? ((results.length - end) * step) + 'px' : '';
@@ -1162,6 +1205,10 @@ function makeModels(row) {
         const line = rowCache.get(results[pos]).line;
         line.firstElementChild.focus();
         line.scrollIntoView({block:'nearest'});
+        if (items.length > windowLimit) {
+            const overlap = toolbar.getBoundingClientRect().bottom - line.getBoundingClientRect().top;
+            if (overlap > 0) window.scrollBy(0, -overlap);
+        }
     }
 
     function updateEnabled(item, enabled) {
@@ -1173,10 +1220,17 @@ function makeModels(row) {
         cached.line.dataset.enabled = String(enabled);
         cached.control.setAttribute('aria-checked', String(enabled));
     }
+    function refreshStates() {
+        // 仅开关改变且不影响可见顺序时，沿用已排版的文字与当前焦点。
+        if (onlyEnabled || sortKey === 'enabled') return render();
+        clearSelection();
+        updateSummary();
+        updateBatchBar();
+    }
     box.__setStates = (names, enabled) => {
         const targets = new Set(names);
         for (const item of items) if (targets.has(item.name)) updateEnabled(item, enabled);
-        render();
+        refreshStates();
     };
     box.__setItems = (next, nextChoices) => {
         // 仅开关变化时原位更新。价格、能力或操作变化仍重建对应行。
@@ -1186,6 +1240,7 @@ function makeModels(row) {
             if (!previous.has(item.name)) previous.set(item.name, []);
             previous.get(item.name).push(item);
         }
+        const before = items;
         items = (next || []).map(item => {
             const old = previous.get(item.name)?.pop();
             // 开关由页面修改，不能让调用方复用的数组提前改掉上次的值。
@@ -1193,18 +1248,22 @@ function makeModels(row) {
             updateEnabled(old, item.enabled);
             return old;
         });
+        if (!nextChoices && items.length === before.length && items.every((item, i) => item === before[i]))
+            return refreshStates();
         if (nextChoices) updateChoices(nextChoices);
         render();
     };
 
+    const applySearch = () => {
+        timer = null;
+        keyword = input.value;
+        revealStart();
+        render();
+    };
     input.addEventListener('input', () => {
         clear.hidden = !input.value;
         if (timer) clearTimeout(timer);
-        timer = setTimeout(() => {
-            timer = null;
-            keyword = input.value;
-            render();
-        }, 16);
+        timer = setTimeout(applySearch, 16);
     });
     const reset = () => {
         if (timer) clearTimeout(timer);
@@ -1212,17 +1271,14 @@ function makeModels(row) {
         input.value = '';
         if (input.__syncHint) input.__syncHint();
         clear.hidden = true;
-        keyword = '';
-        render();
+        applySearch();
     };
     input.addEventListener('keydown', (e) => {
         if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
         if (e.key === 'ArrowDown' || e.key === 'Enter') {
             if (timer) {
                 clearTimeout(timer);
-                timer = null;
-                keyword = input.value;
-                render();
+                applySearch();
             }
             e.preventDefault();
             focusRow(0);

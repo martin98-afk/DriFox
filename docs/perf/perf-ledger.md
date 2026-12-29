@@ -11,6 +11,45 @@
 
 ## 一、实施台账（2026-11-19 性能批）
 
+### 2026-12-29 · 输入历史、附件复用与工作台大目录
+
+macOS Qt 离屏，使用本机 Servo。交替启动独立进程，替换 `bottom_input_area.py`、`draft_layout.py`、`conversation/attachment_input_mixin.py`、`workbench_start_page.py` 四个模块。原版文件与 `b113b89cd` 核对一致。表内每组取三次运行结果的中位数，单位为 ms。
+
+| 操作 | 改前 | 改后 |
+| --- | ---: | ---: |
+| 5,000 行含邮箱的输入历史，按 ↑ 到首次绘制 | 249.84 | 23.62 |
+| 5,000 行含文件和助手引用的输入历史，按 ↑ 到首次绘制 | 258.07 | 26.56 |
+| 同一条带引用的历史，按 ↑ 到所有段落均可见 | 259.16 | 410.85 |
+| 连续回看同组六张图片，含附件栏抓图 | 2.325 | 0.536 |
+| 工作台 600 项，刷新插件清单 | 16.35 | 6.22 |
+| 工作台 600 项，六次拼音预编辑至确认，含同步排版 | 8.18 | 4.59 |
+| 管理页第一次打开 / 再打开 / 返回首页 | 57.01 / 25.36 / 14.83 | 7.82 / 2.70 / 4.31 |
+
+长草稿先显示可编辑的末尾，引用回填按段落号保留隐藏区间。全文排版的耗时增加。带文件和助手的样本另用 1 ms 心跳连续测四次，首帧之后最长间隔 9.58 ms。加大批次可缩短总耗时，但最长间隔增至 15.11 ms，保留原批次。测试中的长草稿有硬换行，不能外推至超长单行。工作台只为视口附近的行创建内容，保留原有滚动范围和 Tab 顺序。滚过的行会复用，滚遍全部条目后仍可能持有整份目录的控件。
+
+整窗八场景使用 60 轮对话、96,000 字符流式输入、三次循环，8 ms 心跳的 P95 在 9.0–9.5 ms，最长 23.1 ms。另用相同的 Servo 宿主交替运行原版和共享工作区的 4 × 600 轮混合负载。每版各两次，180 步滚轮往返偏差均为 0 px。含事件处理的滚轮 P95 原版为 3.48、3.89 ms，工作区为 3.08、4.53 ms。宽高同时缩放 P95 原版为 6.08、8.69 ms，工作区为 4.90、7.22 ms。整窗包含同期其他改动，波动明显，无法据此认定整体提速或推断桌面合成帧率。
+
+```bash
+export QT_QPA_PLATFORM=offscreen DRIFOX_UI_VISIBLE=0 DRIFOX_DATA_DIR="$(mktemp -d)"
+.venv/bin/python -m pytest -q -s tests/perf/test_{composer_history_restore,workbench_input}.py
+.venv/bin/python -m pytest -q tests/widgets/test_{draft_progressive_layout,workbench_composition,workbench_start_navigation,start_page_result_reuse}.py
+.venv/bin/python -m pytest -q -m ui tests/ui/test_{composer_history_controls,attachment_feedback,composer_focus_frames}.py
+DRIFOX_INTERACTION_LOAD=1 .venv/bin/python -m pytest -q -s tests/ui/test_interaction_load.py
+.venv/bin/python benchmarks/bench_scene_fluency.py --scenes startup_input,first_paint,switch,scroll,stream,layout,history,navigation --session-rounds 60 --stream-chars 96000 --rounds 3
+```
+
+### 2026-12-29 · 工具控制、快捷键和主题加载
+
+工具面板按展示数据更新，保留分组与开关，展开箭头和高度使用同一段可反向动效。快捷键首屏优先创建，支持加载中搜索、方向键定位及修改后保留焦点。页签按下不再冒泡触发整窗拖动。未命中缓存的主题配置优先用 PyYAML 安全 C 加载器。
+
+macOS Qt 离屏，同一工作区副本仅替换工具面板、快捷键和主题管理模块，改前取自 `b113b89cd`。五轮独立进程的中位数，160 条快捷键首次事件处理 63.21 → 18.35 ms，准备全部按钮 63.22 → 75.84 ms，修改一条 61.72 → 0.62 ms。96 个工具首次打开 114.87 → 33.05 ms，替换单项 86.20 → 1.75 ms。13 个主题无缓存解析 25.53 → 2.94 ms。复测见 `tests/perf/test_settings_panel_refresh.py` 和 `tests/ui/test_panel_keyboard_and_motion.py`。
+
+### 2026-12-29 · 长日志查找、切换模型和停止回复
+
+只读超长行关闭折行时按可见列绘制，保留原始选区。选模目录复用内容未变的展示行，服务商默认能力仅在单次构建中共享。选择浮层从按钮一侧展开，支持中途反向。普通按钮释放反馈使用 80 ms 的主题动效。多行草稿上方的通知跟随实际阅读区与主题，分屏优先保留任务标题。停止前一批文字撑高数屏时沿用最近的滑块落点，主动上滚与停留阅读仍优先。
+
+macOS Qt 离屏，交替启动独立进程，仅在 `b113b89cd` 与工作区间替换预览、选模和模型能力三个模块。各三轮取中位数。不折行日志连续查找两次从 50.76 降到 7.20 ms，定位下一项从 47.47 降到 2.98 ms，含界面事件处理。6,000 项模拟目录切换选中项从 17.01 降到 8.26 ms，仅计构建展示数据的主线程 CPU。复测见 `tests/perf/test_dense_file_navigation.py`、`tests/perf/test_ui_revisit.py::test_model_catalog_reselection`、`tests/ui/test_stop_scroll_convergence.py` 和 `tests/ui/test_notification_position.py`。
+
 ### 2026-12-29 · 长回复定位、行内文件与看图交互
 
 长回复查找直接定位到命中，迟到的结果不会覆盖手动滚动。全屏插件回到聊天后再聚焦编辑器。设置搜索等待展开高度同步，文件树收到截断的索引时保留已加载的选择。重复通知提前查重，首页为欢迎内容留出空间。图片缩放与附件悬停复用现有动效，滚轮、拖动直接接管。聊天卡片开合首帧迟到时只补一帧中间高度，保留原来的结束时间基准。

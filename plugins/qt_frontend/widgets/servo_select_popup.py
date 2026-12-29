@@ -1,4 +1,4 @@
-"""Servo 单选下拉框的 Qt 事件守卫，仅创建弹窗时加载。"""
+"""Servo 下拉框的 Qt 事件守卫，仅创建弹窗时加载。"""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 
 
 class _SelectPopupFilter(QObject):
-    """非模态单选下拉的关闭守卫（外部点击、Esc、切换另一下拉时关闭并回执取消）。
+    """非模态下拉的关闭守卫（外部点击、Esc、切换另一下拉时关闭并回执取消）。
 
     macOS 上 ``QDialog.open()`` 会把 ``Qt.Popup`` 转成窗口 Sheet 导致锁死在父窗口居中；
     改用非模态 ``dialog.show()`` 保持 ``Qt.Popup | Qt.FramelessWindowHint`` 后，需要补齐关闭回执，
@@ -31,13 +31,13 @@ class _SelectPopupFilter(QObject):
     def eventFilter(self, obj, ev) -> bool:
         t = ev.type()
         d = self._dialog
+        if t not in (QEvent.MouseButtonPress, QEvent.KeyPress) or sip.isdeleted(d) or not d.isVisible():
+            return False
         if t == QEvent.MouseButtonPress:
             if not d.frameGeometry().contains(ev.globalPos()):
-                if d.isVisible() and not sip.isdeleted(d):
-                    d.reject()
-            return False
-        if t == QEvent.KeyPress and ev.key() == Qt.Key_Escape and not ev.isAutoRepeat():
-            if d.isVisible() and not sip.isdeleted(d):
                 d.reject()
+            return False
+        if ev.key() == Qt.Key_Escape and not ev.isAutoRepeat():
+            d.reject()
             return True
         return False

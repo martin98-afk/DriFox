@@ -29,8 +29,12 @@ def test_visible_text_cost(qapp, qtbot, separator):
 
         load = frame(viewer.set_text, text)
         resize = [frame(viewer.set_width_cap, w) for w in (535, 555, 575, 590, 610, 645, 660)]
-        jump = frame(highlight_user_text, viewer.text_edit, "工作区", 2999)
-        assert viewer.text_edit.cursorRect().intersects(viewer.text_edit.viewport().rect())
+        edit = viewer.text_edit
+        assert edit is not None
+        viewport = edit.viewport()
+        assert viewport is not None
+        jump = frame(highlight_user_text, edit, "工作区", 2999)
+        assert edit.cursorRect().intersects(viewport.rect())
         assert viewer.get_plain_text() == text
         costs.append((load, median(resize), jump))
         viewer.close()

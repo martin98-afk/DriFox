@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import ast
 import inspect
+import os
 from collections import Counter, defaultdict
 from contextlib import ExitStack
 
+from loguru import logger
 from PyQt5 import sip
-from PyQt5.QtCore import Qt, QThread
+from PyQt5.QtCore import Qt, QThread, QTimer
 from PyQt5.QtWidgets import QAbstractButton, QApplication, QLabel, QLayout, QWidget
 
 # 仅回放纯展示属性。绝不重跑构造函数、连接信号、清空输入、打开文件或触发点击。
@@ -342,6 +344,58 @@ def _refresh_modules(widget, affected, undo, layout_plans=None):
             refresh_live(widget, undo=undo)
         widget.updateGeometry()
         widget.update()
+
+
+def schedule_input_check(window, plugin):
+    """合并同一轮广播。等布局迁移或回滚结束再检查，不打断临时换父的拖动。"""
+    if window is None or sip.isdeleted(window) or not window.isVisible():
+        return
+    if vars(window).get("_reload_input_pending"):
+        return
+    window._reload_input_pending = True
+
+    def check():
+        if sip.isdeleted(window):
+            return
+        window._reload_input_pending = False
+        if not window.isVisible():
+            return
+        grab = QWidget.mouseGrabber()
+        if grab is not None and grab.window() is window and not grab.isVisible():
+            grab.releaseMouse()
+            logger.warning(
+                "[ReloadInput] pid={} {} 已释放隐藏控件的鼠标抓取 {}", os.getpid(), plugin, type(grab).__name__
+            )
+        trace_window_input(window, plugin)
+
+    QTimer.singleShot(0, check)
+
+
+def trace_window_input(window, stage):
+    """仅记录类型和状态，区分模态、弹出菜单、鼠标抓取以及窗口内的遮罩。"""
+
+    def kind(widget):
+        return type(widget).__name__ if widget is not None else "-"
+
+    def hit(widget):
+        if widget is None or sip.isdeleted(widget) or not widget.isVisible() or widget.window() is not window:
+            return "-"
+        return kind(window.childAt(widget.mapTo(window, widget.rect().center())))
+
+    panel = getattr(window, "_tab_panel", None)
+    chat = window.get_current_window()
+    logger.debug(
+        "[ReloadInput] pid={} stage={} enabled={} updates={} modal={} popup={} grab={} sidebar={} input={}",
+        os.getpid(),
+        stage,
+        window.isEnabled(),
+        window.updatesEnabled(),
+        kind(QApplication.activeModalWidget()),
+        kind(QApplication.activePopupWidget()),
+        kind(QWidget.mouseGrabber()),
+        hit(getattr(panel, "_history_search_btn", None)),
+        hit(getattr(chat, "input_area", None)),
+    )
 
 
 def suspend_customization(undo):

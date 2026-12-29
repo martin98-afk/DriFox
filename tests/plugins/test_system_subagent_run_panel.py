@@ -1112,3 +1112,26 @@ def test_task_columns_and_compact_retry(panel, qapp):
     assert a.model_label.isVisible() and a.status_label.isVisible()
     assert a.time_label.geometry().right() == b.time_label.geometry().right()
     assert a._stop_btn.x() == b._stop_btn.x()
+
+
+def test_inline_task_stays_readable_beside_workbench(qtbot, qapp):
+    row = _run_panel_mod.AgentTaskRow(
+        "build", "build", "实现音效引擎并写入代码文件", "deepseek-v4.1-flash", inline=True
+    )
+    qtbot.addWidget(row)
+    row.set_status_hint("正在输出")
+    row.resize(438, 36)
+    row.show()
+    unit = row.desc_label.fontMetrics().horizontalAdvance("字")
+    assert row.desc_label.width() >= 7 * unit
+    assert row.model_name in row._header_widget.accessibleDescription()
+    assert row.time_label.isVisible() and row._stop_btn.isVisible()
+    row.set_context_info("123.4k / 256k tokens")
+    row.set_status_hint("模型请求失败，正在重试")
+    for width in range(438, 821, 12):
+        row.resize(width, 36)
+        qapp.processEvents()
+        assert row.desc_label.width() >= 4 * unit and row.status_label.isVisible(), width
+    assert row.model_label.isVisible()
+    assert row.desc_label.width() >= 8 * unit
+    assert row.model_label.geometry().right() < row.status_label.x()

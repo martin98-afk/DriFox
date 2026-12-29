@@ -90,26 +90,17 @@ def _bare_servo_view(qtbot):
     return view, view.sent
 
 
-def test_anchored_select_opens_nonmodal_menu_and_reports_pick(qtbot):
+def test_anchored_select_opens_nonmodal_menu_and_reports_pick(qtbot, monkeypatch):
     view, sent = _bare_servo_view(qtbot)
 
-    opened_modally = []
-    orig_dialog_open = QDialog.open
-
     def guard_open(self):
-        opened_modally.append(self)
-        return orig_dialog_open(self)
+        raise AssertionError("有锚点的下拉框不能调用 QDialog.open()，macOS 会转为模态 Sheet")
 
-    QDialog.open = guard_open
-    try:
-        event = _select_event([("自动选择", 0), ("内置预算计算", 1)], selected=[0])
-        event["id"] = 7
-        event["rect"] = [20, 40, 200, 30]
-        view._show_control(event)
-    finally:
-        QDialog.open = orig_dialog_open
-
-    assert opened_modally == [], "anchored single-select must NOT call QDialog.open() (turns into Sheet on macOS)"
+    monkeypatch.setattr(QDialog, "open", guard_open)
+    event = _select_event([("自动选择", 0), ("内置预算计算", 1)], selected=[0])
+    event["id"] = 7
+    event["rect"] = [20, 40, 200, 30]
+    view._show_control(event)
     assert list(view._dialogs) == [7]
     dialog = view._dialogs[7]
     assert int(dialog.windowFlags()) & Qt.Popup

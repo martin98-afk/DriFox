@@ -42,7 +42,7 @@ MAX_TEMPLATE_VISIBLE_ITEMS = 8
 # 右上角下拉占位项：各工具关闭策略不一致时显示，仅作展示、不可选中
 MIXED_OPTION = ("__mixed__", "未统一")
 
-# 工具来源标签样式（参考 hook 配置卡片的 sourceLabel 色块风格）
+# 保留来源格式化函数的颜色返回值，面板中的标签按当前主题统一着色。
 # - builtin（内置）：灰色 #888
 # - system（系统插件）：红色 #e74c3c
 # - user（用户插件）：绿色 #2ecc71
@@ -535,7 +535,7 @@ class ToolControlCardContent(QWidget):
         else:
             name_label.setToolTip(f"{display_name}（安全操作）")
 
-        # 来源标签（与 hook 配置卡片 sourceLabel 一致：彩色小色块 + 文字）
+        # 来源标签保留完整插件名提示，避免多个系统插件都只显示相同前缀。
         # 布局顺序：来源 tag → 工具名 → 描述
         _, source_text = _format_source_label(source, plugin_root_kind)
         if plugin_root_kind == "system" and source.startswith("plugin:system-"):
@@ -806,11 +806,7 @@ class ToolControlCardFrame(SystemCardFrame):
     def refresh_style(self):
         """主题/字体变更时刷新卡片样式
 
-        super().refresh_style() 内部 _refresh_content_children 已递归刷新
-        _content_layout 子控件（含 _card.refresh_style），**不再显式调用
-        _card.refresh_style()**——原实现每次主题刷新固定双 _rebuild（plan
-        定位的直接根因）。_card.refresh_style 自身带隐藏延迟策略（可见才
-        全量重建），此处只补 frame 级样式。
+        内容区由父类递归刷新，隐藏时会延迟到下一次打开。这里只补充标题区的样式。
         """
         super().refresh_style()
         _fit_policy_combo(self._behavior_combo, "直接拒绝")

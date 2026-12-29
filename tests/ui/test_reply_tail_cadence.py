@@ -20,10 +20,11 @@ def test_visible_reply_does_not_restart_first_packet_on_finish(ui_app, qtbot, re
     qtbot.waitUntil(lambda: bool(card.viewer and card.viewer._is_js_ready))
     js = card.viewer._run_js_sync
     root = "document.getElementById('content-placeholder')"
+    had_reduced = js("document.documentElement.hasAttribute('data-reduce-motion')")
     try:
         qtbot.waitUntil(lambda: prefix in (js(f"{root}.textContent") or ""))
         qtbot.wait(320)  # 末包跨过普通流式包的间隔门限。
-        if reduced:
+        if reduced and not had_reduced:
             js("document.documentElement.setAttribute('data-reduce-motion', '')")
         js("""(() => {
             const root = document.getElementById('content-placeholder');
@@ -44,7 +45,7 @@ def test_visible_reply_does_not_restart_first_packet_on_finish(ui_app, qtbot, re
         assert not samples[-1][1]
         assert all((prefix + tail).startswith(row[0]) for row in samples)
         assert all(b[0].startswith(a[0]) for a, b in zip(samples, samples[1:]))
-        if reduced:
+        if reduced or had_reduced:
             assert all(not row[1] for row in samples)
         elif not js("matchMedia('(prefers-reduced-motion: reduce)').matches") and Animations.motion_enabled():
             queued = [row for row in samples if row[1]]
@@ -52,6 +53,6 @@ def test_visible_reply_does_not_restart_first_packet_on_finish(ui_app, qtbot, re
             assert 0 < queued[0][3] <= Animations.HOVER_MS + 1
     finally:
         js("window.finishProbe?.disconnect(); delete window.finishProbe; delete window.finishSamples;")
-        if reduced:
+        if reduced and not had_reduced:
             js("document.documentElement.removeAttribute('data-reduce-motion')")
         _reset_to_empty_session(chat)

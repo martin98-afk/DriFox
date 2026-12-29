@@ -799,29 +799,41 @@ class _CodeView(QPlainTextEdit):
         cr = self.contentsRect()
         self._gutter.setGeometry(QRect(cr.left(), cr.top(), self.line_number_area_width(), cr.height()))
 
-    def paintEvent(self, event):  # noqa: N802
+    def paintEvent(self, e):  # noqa: N802
         # Qt5 在未折行时，即使只移动一次选区也会绘制整行的所有字形。
         # 只读长日志复用原文档的定位和选区，只把可见列及两侧余量交给绘制器。
-        if (
-            self.isReadOnly()
-            and not self.wrap_enabled()
-            and self.blockCount() == 1
-            and self.document().characterCount() > _AUTO_WRAP_CHARS
-            and self._paint_wide_line()
-        ):
+        if self.isReadOnly() and not self.wrap_enabled() and self.blockCount() <= 2 and self._paint_wide_line():
             return
-        super().paintEvent(event)
+        super().paintEvent(e)
 
     def _paint_wide_line(self) -> bool:
-        import unicodedata
-
         doc = self.document()
+        if doc is None or doc.characterCount() <= _AUTO_WRAP_CHARS:
+            return False
+        viewport = self.viewport()
         block = doc.begin()
+        # 允许日志末尾带一个换行。跨行选择、第二行有内容或底纹时交回原生绘制。
+        if doc.blockCount() == 2:
+            tail = block.next()
+            if (
+                tail.length() != 1
+                or tail.blockFormat().background().style() != Qt.BrushStyle.NoBrush
+                or self.textCursor().selectionEnd() >= tail.position()
+            ):
+                return False
         layout = block.layout()
-        if layout.lineCount() != 1 or block.blockFormat().background().style() != Qt.NoBrush or layout.formats():
+        if (
+            viewport is None
+            or layout is None
+            or layout.lineCount() != 1
+            or block.blockFormat().background().style() != Qt.BrushStyle.NoBrush
+            or layout.formats()
+        ):
             return False
         # 制表位、双向文字、语法着色和差异底纹使用完整排版，避免切片改变字形位置。
         if getattr(self, "_wide_revision", None) != doc.revision():
+            import unicodedata
+
             self._wide_revision = doc.revision()
             chars = set(block.text())
             self._wide_plain = "\t" not in chars and not any(
@@ -833,14 +845,14 @@ class _CodeView(QPlainTextEdit):
         line = layout.lineAt(0)
         origin = self.blockBoundingGeometry(block).translated(self.contentOffset()).topLeft()
         left = line.xToCursor(-origin.x() - 64)
-        right = line.xToCursor(self.viewport().width() - origin.x() + 64)
+        right = line.xToCursor(viewport.width() - origin.x() + 64)
         if right <= left:
             return False
         cursor = QTextCursor(doc)
         cursor.setPosition(left)
         cursor.setPosition(right, QTextCursor.KeepAnchor)
         # 位置均为 Qt 的 UTF-16 偏移，避免 emoji 后光标与搜索高亮错位。
-        part = QTextLayout(cursor.selectedText(), doc.defaultFont(), self.viewport())
+        part = QTextLayout(cursor.selectedText(), doc.defaultFont(), viewport)
         part.setTextOption(layout.textOption())
         part.beginLayout()
         visible = part.createLine()
@@ -858,7 +870,7 @@ class _CodeView(QPlainTextEdit):
                 region = QTextLayout.FormatRange()
                 region.start, region.length, region.format = a - left, b - a, selection.format
                 highlights.append(region)
-        painter = QPainter(self.viewport())
+        painter = QPainter(viewport)
         painter.setPen(ctx.palette.text().color())
         part.draw(painter, origin + QPointF(start, line.y() + line.ascent() - visible.ascent()), highlights)
         return True

@@ -215,12 +215,16 @@ def test_overlay_tracks_drafts_and_history(ui_app, qtbot, ui_capture):
         qtbot.waitUntil(lambda: button.isVisible() and 0 < bar.value() < bar.maximum())
         assert button.geometry().bottom() < composer.y()
         qtbot.wait(150)
-        position = bar.value()
+        # 上方历史占位替换为实卡时，总高度与滚动值会同步修正。
+        # 逐像素比较阅读区首条消息及其相对视口的位置。
+        position = chat._viewport_reading_position()
+        assert position is not None
         ui_capture(chat, "session-reading", delay=1)
         editor.setPlainText("再补上一行草稿。\n" * 5)
         qtbot.waitUntil(lambda: composer.height() > initial + 50)
         qtbot.wait(100)
-        assert viewport.geometry() == original and bar.value() == position
+        assert viewport.geometry() == original
+        assert chat._viewport_reading_position() == position
         assert button.geometry().bottom() < composer.y()
         assert viewport.graphicsEffect().isEnabled() or view._solid_fade.isVisible()
         ui_capture(chat, "session-draft", delay=1)

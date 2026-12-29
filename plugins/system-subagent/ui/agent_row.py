@@ -288,12 +288,20 @@ class AgentTaskRow(QFrame):
         unit = max(10, self.agent_label.fontMetrics().horizontalAdvance("字"))
         self.desc_label.setVisible(not self._inline or bool(self.task_desc))
         self.agent_label.setVisible(not self._inline or not self.task_desc or self.width() >= 22 * unit)
-        self.model_label.setVisible(bool(self.model_name) and self.width() >= (22 if self._inline else 28) * unit)
+        # 工作台分屏时，优先保留任务描述、重试提示和停止按钮。
+        # 模型和上下文的全文仍由 accessibleDescription 和会话详情提供。
+        compact = self._inline and bool(self.task_desc)
+        model_units = 44 if compact else (22 if self._inline else 28)
+        show_model = bool(self.model_name) and self.width() >= model_units * unit
+        self.model_label.setVisible(show_model)
+        self._text_layout.setStretch(0, 2 if compact and show_model else 1)
+        self._text_layout.setStretch(1, 1 if compact and show_model else 0)
+        self.metrics_label.setMaximumWidth(self.width() // 6 if compact else self.width())
         show_status = not self._inline or bool(self._status_text)
         self.status_label.setVisible((show_status and self.width() >= 30 * unit) or self._warning)
         self.status_label.setMaximumWidth(max(50, self.width() // 4))
         self.time_label.setVisible(self.width() >= (25 if self._warning else 18) * unit)
-        self.agent_label.setMaximumWidth(max(46, self.width() // 3))
+        self.agent_label.setMaximumWidth(max(46, self.width() // (6 if compact else 3)))
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

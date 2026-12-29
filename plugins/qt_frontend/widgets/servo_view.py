@@ -1470,6 +1470,9 @@ class ServoView(QWidget):
                 self._send("load", url=self._url, zoom=self._page_zoom)
             case "load_started":
                 self._release_pointer()
+                # 热替换文档会复用视图，旧页的窗口模态框不能等到渲染进程退出才关闭。
+                for key in list(self._dialogs):
+                    self._hide_control(key)
                 self.loadStarted.emit()
             case "pointer_lock":
                 if event["value"] and self._remote and self.hasFocus() and self.isVisible():
@@ -1633,30 +1636,19 @@ class ServoView(QWidget):
             x, y, width, height = event["rect"]
             scale = self.devicePixelRatioF()
             event = dict(event, anchor=[x / scale, self._paint_y + y / scale, width / scale, height / scale])
-        is_single_select_popup = (
-            event["kind"] == "select" and bool(event.get("anchor")) and not event.get("multiple", False)
-        )
-        if is_single_select_popup:
-            # Keep at most one anchored single-select popup alive on this view.
-            # Identify the exact triggering point so an old popup rejected by this click retires its reply
-            # without claiming the new call, and prevent stale closed popups from reporting results.
-            for old_d in list(self._dialogs.values()):
-                if old_d.property("_servo_select_popup") and old_d.isVisible():
-                    self._retire_popup_dialog(old_d, key=None)
-                    old_d.reject()
-
         from .servo_controls import page_dialog
 
-        is_select_popup = (
-            event["kind"] == "select" and bool(event.get("anchor")) and not event.get("multiple", False)
-        )
-        if is_select_popup:
-            # Anchored single-select menus are singletons: replace any existing open select popup before showing the new one.
-            for old_key, old_d in list(self._dialogs.items()):
-                if old_d.property("_servo_select_popup") and not sip.isdeleted(old_d):
-                    old_d.reject()
-
+        # 相同请求 id 被复用时，旧窗口不得向新请求发送回执。
+        if key in self._dialogs:
+            self._hide_control(key)
         dialog, read = page_dialog(self, event)
+        is_select_popup = bool(dialog.property("_servo_select_popup"))
+        if is_select_popup:
+            # 每个页面只保留一个下拉。通过 finished 同步撤掉旧的应用级事件过滤器。
+            for old in list(self._dialogs.values()):
+                if not sip.isdeleted(old) and old.property("_servo_select_popup"):
+                    old.reject()
+
         self._dialogs[key] = dialog
         pop_filter = None
 
@@ -1668,9 +1660,8 @@ class ServoView(QWidget):
                 pop_filter = None
             if self._dialogs.get(key) is dialog:
                 self._dialogs.pop(key, None)
-                # For single-select popups, always report current selection on close (even cancel)
-                # because Rust drops null replies without resetting <select>'s :open state.
-                value = read() if result or is_select_popup else None
+                # 单选取消也需回传当前项，让 Servo 清掉 :open。多选只在确认时提交。
+                value = read() if result or (is_select_popup and not event["multiple"]) else None
                 self._send("control_reply", key=key, value=value)
                 if not self._dialogs:
                     self._send("focus", focused=self.hasFocus())
@@ -1700,12 +1691,8 @@ class ServoView(QWidget):
             if not getattr(self, "_hold_input_method", False):
                 self.setAttribute(Qt.WA_InputMethodEnabled, False)
             QGuiApplication.inputMethod().update(Qt.ImQueryAll)
-        dialog = self._dialogs.get(key)
-        if dialog is not None:
-            if dialog.property("_servo_select_popup"):
-                self._dialogs.pop(key, None)
-            else:
-                self._dialogs.pop(key, None)
+        dialog = self._dialogs.pop(key, None)
+        if dialog is not None and not sip.isdeleted(dialog):
             dialog.reject()
 
     def _locate(self, key, watch):
@@ -2210,6 +2197,10 @@ class ServoView(QWidget):
         if self._lock_anchor is not None:
             self._send("focus", focused=False)
         self._release_pointer()
+        # Qt 的下拉是独立顶层窗口，页面被热替换或切走时不会跟随父控件隐藏。
+        for dialog in list(self._dialogs.values()):
+            if not sip.isdeleted(dialog) and dialog.objectName() == "servoSelectDialog":
+                dialog.reject()
         super().hideEvent(event)
         self._disconnect_display()
         if self._manage_hidden_frame_pause:

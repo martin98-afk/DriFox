@@ -275,18 +275,19 @@ def test_replacing_content_then_changing_theme_uses_new_offsets(page, tmp_path, 
     assert len(view.extraSelections()) == 1
 
 
-def test_wide_log_paints_only_visible_text_and_preserves_selection(page, qtbot, tmp_path, monkeypatch):
+@pytest.mark.parametrize("line_end", ["", "\n"])
+def test_wide_log_paints_only_visible_text_and_preserves_selection(page, qtbot, tmp_path, monkeypatch, line_end):
     from PyQt5.QtWidgets import QPlainTextEdit
 
     path = tmp_path / "long.log"
-    text = "🦊 log abc 中文 " * 1600
+    text = "🦊 log abc 中文 " * 1600 + line_end
     path.write_bytes(text.encode())
     view = page._code_view
     view.set_wrap(False)
     assert page.load(str(path))
     page.open_find()
     page._find_bar._edit.setText("abc")
-    qtbot.keyClick(page._find_bar._edit, Qt.Key_Up)
+    qtbot.keyClick(page._find_bar._edit, Qt.Key.Key_Up)
     assert view.textCursor().selectionStart() == 999 * 14 + 7
     assert view.viewport().rect().intersects(view.cursorRect())
     assert view.toPlainText() == text
@@ -296,10 +297,34 @@ def test_wide_log_paints_only_visible_text_and_preserves_selection(page, qtbot, 
         native.setattr(preview._CodeView, "paintEvent", lambda w, e: original_paint(w, e))
         reference = view.viewport().grab().toImage()
     calls = []
-    monkeypatch.setattr(QPlainTextEdit, "paintEvent", lambda w, e: (calls.append(w), original_paint(w, e))[1])
+
+    def record_native(widget, event):
+        calls.append(widget)
+        original_paint(widget, event)
+
+    monkeypatch.setattr(QPlainTextEdit, "paintEvent", record_native)
     frame = view.viewport().grab().toImage()
     assert not calls
     assert frame == reference
     view.set_editable(True)
+    view.viewport().grab()
+    assert calls == [view]
+
+
+@pytest.mark.parametrize("suffix", ["\tend", "أهلا", "\nnext", "\n\n"])
+def test_wide_log_uses_native_paint_for_complex_layout(page, monkeypatch, suffix):
+    from PyQt5.QtWidgets import QPlainTextEdit
+
+    view = page._code_view
+    view.set_wrap(False)
+    view.setPlainText("x" * 17000 + suffix)
+    calls = []
+    original = QPlainTextEdit.paintEvent
+
+    def record_native(widget, event):
+        calls.append(widget)
+        original(widget, event)
+
+    monkeypatch.setattr(QPlainTextEdit, "paintEvent", record_native)
     view.viewport().grab()
     assert calls == [view]

@@ -282,10 +282,14 @@ button{font-family:inherit}
 .start.managing .manager{display:flex}
 
 .search-wrap{position:relative;flex:0 0 auto}
-.search-box{display:flex;align-items:center;gap:10px;height:46px;padding:0 12px 0 14px;
+.search-box{position:relative;display:flex;align-items:center;gap:10px;height:46px;padding:0 12px 0 14px;
   background:var(--surface);border:1px solid var(--divider);border-radius:12px;
   transition:border-color var(--feedback,120ms) ease-out,box-shadow var(--feedback,120ms) ease-out}
 .search-box:focus-within{border-color:var(--accent);box-shadow:0 0 0 3px var(--hover)}
+.search-box::after{content:'';position:absolute;left:40px;bottom:5px;width:24px;height:2px;border-radius:1px;
+  pointer-events:none;background:var(--accent);transform-origin:left;transform:scaleX(0);
+  transition:transform var(--feedback,120ms) ease-out}
+.search-box.composing::after{transform:scaleX(1)}
 .search-box .s-ic{display:inline-flex;color:var(--text-2);flex:0 0 auto}
 .search-box:focus-within .s-ic{color:var(--accent)}
 .search-box input{flex:1;min-width:0;border:0;outline:0;background:transparent;
@@ -306,7 +310,11 @@ button{font-family:inherit}
 @keyframes open-results{from{opacity:.78}to{opacity:1}}
 .result-track{position:relative}
 .result-track .pop-item{position:absolute;left:0}
-#hitCount{margin-left:6px;color:var(--text-2);font-variant-numeric:tabular-nums}
+#hitMeter{display:inline-block;position:relative;margin-left:6px;color:var(--text-2);font-variant-numeric:tabular-nums}
+#hitPosition{color:var(--accent)}
+#hitMeter::after{content:'';position:absolute;bottom:-2px;left:0;right:0;height:2px;border-radius:1px;
+  background:var(--accent);transform-origin:left;transform:scaleX(var(--progress,0));
+  transition:transform var(--feedback,120ms) ease-out}
 @media (max-height:260px){
   .pop.searching>.pop-label,.pop.searching #pluginHits>.pop-label{display:none}
 }
@@ -341,7 +349,7 @@ button{font-family:inherit}
 .ghost-btn{appearance:none;border:0;background:transparent;color:var(--text-3);font-size:var(--fs-12);
   cursor:pointer;border-radius:6px;padding:3px 7px;display:inline-flex;align-items:center;gap:5px}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(168px,1fr));gap:8px}
-.pcard{appearance:none;font-family:inherit;display:flex;flex-direction:row;align-items:center;
+.pcard{height:max(54px,calc(var(--fs-14) * 1.5 + 22px));appearance:none;font-family:inherit;display:flex;flex-direction:row;align-items:center;
   justify-content:flex-start;gap:10px;padding:10px 12px;border:1px solid var(--divider);
   border-radius:12px;background:var(--surface);color:var(--text);cursor:pointer;text-align:left;
   transition:border-color var(--feedback,120ms) ease-out,transform var(--feedback,120ms) ease-out}
@@ -369,7 +377,7 @@ html[data-theme="dark"] img.ic.d.invert{filter:brightness(0) invert(1);opacity:.
 .mgr-hint{font-size:var(--fs-11);color:var(--text-3);margin:2px 0 9px}
 .mgr-list{position:relative;list-style:none;margin:0;padding:2px 2px 2px 0;flex:1;min-height:0;overflow:auto;
   display:flex;flex-direction:column;gap:6px}
-.mrow{display:flex;align-items:center;gap:8px;padding:7px 8px;border:1px solid var(--divider);
+.mrow{height:max(42px,calc(1.5em + 16px));display:flex;align-items:center;gap:8px;padding:7px 8px;border:1px solid var(--divider);
   border-radius:9px;background:var(--surface);font-size:var(--fs-12-5);cursor:grab;
   user-select:none;-webkit-user-select:none;touch-action:none;
   flex:0 0 auto;transition:border-color var(--feedback,120ms) ease-out}
@@ -407,7 +415,8 @@ _START_JS = r"""
 (function () {
   'use strict';
 
-  var entries = [];
+  var entries = [], entriesByKey = new Map();
+  var deferAbove = 128;
   var recentPlugins = [], recentPages = [];
   var popRequested = false;
   var query = '';
@@ -431,10 +440,7 @@ _START_JS = r"""
   }
 
   function findEntry(key) {
-    for (var i = 0; i < entries.length; i++) {
-      if (entries[i].key === key) return entries[i];
-    }
-    return null;
+    return entriesByKey.get(key) || null;
   }
 
   // ── 与宿主握手（plugin_webview.setHtml 注入的传输通道）──
@@ -454,6 +460,8 @@ _START_JS = r"""
     } catch (e) {
       entries = [];
     }
+    entriesByKey.clear();
+    entries.forEach(function (e) { entriesByKey.set(e.key, e); });
     searchRows.clear();
     changedTiles.clear();
     managerDirty = gridDirty = true;
@@ -473,6 +481,7 @@ _START_JS = r"""
     var style = $('theme');
     if (style) style.textContent = css;
     document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+    fillCatalogView();
     if (popRequested) {
       if ($('popResults')) $('popResults').style.maxHeight = '';
       renderPop();
@@ -501,11 +510,44 @@ _START_JS = r"""
            '<img class="ic d' + inv + '" src="' + esc(e.dark || '') + '" alt="">';
   }
 
-  function tileHtml(e) {
-    return '<button type="button" class="pcard" data-key="' + esc(e.key) + '" title="打开 ' + esc(e.title) + '">' +
-      '<span class="pic">' + iconHtml(e) + '</span>' +
-      '<span class="pname">' + esc(e.title) + '</span>' +
-    '</button>';
+  function tileContent(e) {
+    return '<span class="pic">' + iconHtml(e) + '</span><span class="pname">' + esc(e.title) + '</span>';
+  }
+
+  function tileHtml(e, defer) {
+    var title = esc(e.title);
+    return '<button type="button" class="pcard" data-key="' + esc(e.key) + '" title="打开 ' + title +
+      '" aria-label="' + title + '">' + (defer ? '' : tileContent(e)) + '</button>';
+  }
+
+  // 两个视图保留完整的滚动范围和 Tab 顺序。点击、拖动期间都按稳定键取内容。
+  function fillEntry(node, managing) {
+    if (!node || node.firstElementChild) return;
+    var entry = findEntry(node.getAttribute('data-key'));
+    if (!entry) return;
+    node.innerHTML = managing ? managerContent(entry) : tileContent(entry);
+    if (managing) {
+      node.removeAttribute('tabindex');
+      node.removeAttribute('aria-label');
+    }
+  }
+
+  function fillCatalogView() {
+    if (entries.length <= deferAbove) return;
+    var managing = $('app').classList.contains('managing');
+    var list = $(managing ? 'mgrList' : 'grid');
+    var first = list.firstElementChild;
+    if (!first) return;
+    var rect = first.getBoundingClientRect();
+    if (!rect.height || !rect.width) return;
+    // 工作台随宽度换列，大字号时两种卡片都可能长高。一次测量后批量填入。
+    var step = rect.height + (managing ? 6 : 8);
+    var columns = managing ? 1 : Math.max(1, Math.round((list.clientWidth + 8) / (rect.width + 8)));
+    var top = managing ? list.scrollTop : -rect.top;
+    var bottom = top + (managing ? list.clientHeight : window.innerHeight);
+    var start = Math.max(0, Math.floor(top / step) - 5) * columns;
+    var end = Math.min(list.children.length, (Math.ceil(bottom / step) + 5) * columns);
+    for (var i = start; i < end; i++) fillEntry(list.children[i], managing);
   }
 
   // 宿主替换清单时一次性重建。管理页内的隐藏、恢复和排序只改动对应的卡片。
@@ -520,14 +562,18 @@ _START_JS = r"""
   function renderGrid() {
     if (!gridDirty) {
       if (changedTiles.size) syncTiles();
+      fillCatalogView();
       return;
     }
     gridDirty = false;
     var grid = $('grid'), items = entries.filter(function (e) { return !e.hidden; });
-    grid.innerHTML = items.map(tileHtml).join('');
+    // 窄屏 auto-fill 最多三列，较宽时为两列。首屏不依赖同步布局读数。
+    var initial = entries.length <= deferAbove ? items.length : (Math.ceil(window.innerHeight / 62) + 5) * 3;
+    grid.innerHTML = items.map(function (e, i) { return tileHtml(e, i >= initial); }).join('');
     tiles.clear();
     items.forEach(function (entry, i) { tiles.set(entry, grid.children[i]); });
     updateEmpty(items.length);
+    if (items.length > initial && $('view').scrollTop) fillCatalogView();
   }
 
   // 管理期间只更新可见列表和偏好。返回时逆序合并同一项的多次改动，
@@ -562,22 +608,31 @@ _START_JS = r"""
 
   function eyeLabel(e) { return (e.hidden ? '显示' : '隐藏') + '「' + e.title + '」'; }
 
+  // 拖动排序依赖真实兄弟节点。长目录保留每行的高度、顺序和 Tab 停靠点，
+  // 只在接近视口时解析图标和操作按钮，已显示的行继续复用。
+  function managerContent(e) {
+    var label = esc(eyeLabel(e));
+    return '<span class="grip">' + window.WebDragSort.gripHtml + '</span>' +
+      '<span class="mpic">' + iconHtml(e) + '</span>' +
+      '<span class="mname">' + esc(e.title) + '</span>' +
+      '<button type="button" class="eye" aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown" data-eye="' +
+        esc(e.key) + '" title="' + label + '" aria-label="' + label + '">' +
+        (e.hidden ? ICON_EYE_OFF : ICON_EYE) + '</button>';
+  }
+
   function renderManager() {
-    if (!managerDirty) return;
+    if (!managerDirty) { fillCatalogView(); return; }
     managerDirty = false;
     updateCount();
     if (mgrSort && mgrSort.isDragging()) mgrSort.cancel();
     var list = $('mgrList');
-    list.innerHTML = entries.map(function (e) {
-      return '<li class="mrow' + (e.hidden ? ' off' : '') + '" data-key="' + esc(e.key) + '">' +
-        '<span class="grip">' + ((window.WebDragSort && window.WebDragSort.gripHtml) || '<span class="wds-grip"></span>') + '</span>' +
-        '<span class="mpic">' + iconHtml(e) + '</span>' +
-        '<span class="mname">' + esc(e.title) + '</span>' +
-        '<button type="button" class="eye" aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown" data-eye="' + esc(e.key) + '" title="' +
-          esc(eyeLabel(e)) + '" aria-label="' + esc(eyeLabel(e)) + '">' +
-          (e.hidden ? ICON_EYE_OFF : ICON_EYE) + '</button>' +
-      '</li>';
+    var initial = entries.length <= deferAbove ? entries.length : Math.ceil(window.innerHeight / 48) + 5;
+    list.innerHTML = entries.map(function (e, i) {
+      var start = '<li class="mrow' + (e.hidden ? ' off' : '') + '" data-key="' + esc(e.key) + '"';
+      if (i >= initial) return start + ' tabindex="0" aria-label="' + esc(eyeLabel(e)) + '"></li>';
+      return start + '>' + managerContent(e) + '</li>';
     }).join('');
+    if (entries.length > initial && list.scrollTop) fillCatalogView();
   }
 
   function matchEntries() {
@@ -686,7 +741,7 @@ _START_JS = r"""
   function renderSearch(pop, q) {
     if (!pop.classList.contains('searching')) {
       pop.className = 'pop open searching';
-      pop.innerHTML = '<div id="pluginHits"><div class="pop-label">插件<span id="hitCount"></span></div>' +
+      pop.innerHTML = '<div id="pluginHits"><div class="pop-label">插件<span id="hitMeter"><span id="hitPosition"></span><span id="hitCount"></span></span></div>' +
         '<div class="pop-results" id="popResults"></div><div class="pop-divider"></div></div>' +
         '<div class="pop-label">网页</div>' +
         '<button type="button" class="pop-item" role="option" tabindex="-1">' +
@@ -701,6 +756,8 @@ _START_JS = r"""
       web.setAttribute('aria-setsize', hits.length + 1);
       $('pluginHits').hidden = !hits.length;
       $('hitCount').textContent = hits.length;
+      $('hitPosition').textContent = '';
+      $('hitMeter').style.removeProperty('--progress');
       // 结果区最高 360 px，每行至少 28 px。长列表且宽度足够时再展示翻页提示。
       pop.classList.toggle('paged', hits.length > 12);
     }
@@ -813,6 +870,11 @@ _START_JS = r"""
       row.setAttribute('aria-selected', 'true');
     }
     sel = index;
+    if (hits.length > 1 && $('hitPosition')) {
+      var position = index < hits.length ? (index + 1) + ' / ' : '';
+      if ($('hitPosition').textContent !== position) $('hitPosition').textContent = position;
+      $('hitMeter').style.setProperty('--progress', position ? (index + 1) / hits.length : 0);
+    }
     var input = $('q');
     if (input.getAttribute('aria-activedescendant') !== row.id) input.setAttribute('aria-activedescendant', row.id);
     // 先提交选中样式再复位滚动，避免首行反馈多排版一轮。
@@ -886,7 +948,13 @@ _START_JS = r"""
       popRequested = true;
       renderPop();
     }
-    input.addEventListener('input', function () {
+    var composing = false;
+    function setComposing(value) {
+      composing = value;
+      input.parentNode.classList.toggle('composing', value);
+    }
+    function applyQuery() {
+      if (query === input.value && popRequested) return;
       setQuery(input.value);
       sel = 0;
       hits = [];
@@ -895,6 +963,15 @@ _START_JS = r"""
         popRequested = true;
         renderPop();
       }
+    }
+    // 部分输入法的方向键和 Enter 未标记 isComposing。候选确认前保留结果与滚动位置。
+    input.addEventListener('compositionstart', function () { setComposing(true); });
+    input.addEventListener('compositionend', function () {
+      setComposing(false);
+      if (query !== input.value) applyQuery();
+    });
+    input.addEventListener('input', function (ev) {
+      if (!composing && !ev.isComposing) applyQuery();
     });
     $('clearSearch').addEventListener('mousedown', function (ev) { ev.preventDefault(); });
     $('clearSearch').addEventListener('click', function () {
@@ -904,15 +981,19 @@ _START_JS = r"""
     });
     input.addEventListener('focus', requestPop);
     input.addEventListener('click', requestPop);
-    input.addEventListener('blur', function () { hidePop(); });
+    input.addEventListener('blur', function () {
+      if (composing) setComposing(false);
+      hidePop();
+    });
     window.addEventListener('blur', function () { hidePop(); });
     window.addEventListener('resize', function () {
+      fillCatalogView();
       if (!$('pop').classList.contains('open')) return;
       fitPopup();
       selectHit(sel);
     });
     input.addEventListener('keydown', function (ev) {
-      if (ev.isComposing || ev.keyCode === 229) return;
+      if (composing || ev.isComposing || ev.keyCode === 229) return;
       if (ev.key === 'Escape') {
         ev.preventDefault(); closePop(); return;
       }
@@ -949,6 +1030,8 @@ _START_JS = r"""
     });
 
     var grid = $('grid');
+    $('view').addEventListener('scroll', fillCatalogView, {passive:true});
+    grid.addEventListener('focus', function (ev) { fillEntry(ev.target, false); }, true);
     var press = null, holdTimer = 0, dragged = null;
     function cancelHold() {
       clearTimeout(holdTimer);
@@ -1023,6 +1106,14 @@ _START_JS = r"""
     });
 
     var managerList = $('mgrList');
+    managerList.addEventListener('scroll', fillCatalogView, {passive:true});
+    managerList.addEventListener('focus', function (ev) {
+      var row = ev.target;
+      if (row.parentNode !== managerList || row.tabIndex !== 0) return;
+      fillEntry(row, true);
+      var eye = row.querySelector('.eye');
+      if (eye) eye.focus();
+    }, true);
     function moved(row, from, to) {
       var entry = entries.splice(from, 1)[0];
       entries.splice(to, 0, entry);
@@ -1069,6 +1160,7 @@ _START_JS = r"""
         }
         return;
       }
+      if (composing || ev.isComposing || ev.keyCode === 229) return;
       if ((ev.ctrlKey || ev.metaKey) && String(ev.key || '').toLowerCase() === 'k') {
         ev.preventDefault();
         input.focus();

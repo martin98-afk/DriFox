@@ -13,9 +13,11 @@ def test_picker_reveal_tracks_edge_and_reverses(qtbot, monkeypatch, below):
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     anchor = ComposerButton(None, model=True)
     qtbot.addWidget(anchor)
-    anchor.setFocusPolicy(Qt.NoFocus)
+    anchor.setFocusPolicy(Qt.FocusPolicy.NoFocus)
     anchor.resize(124, 28)
-    screen = anchor.screen().availableGeometry()
+    display = anchor.screen()
+    assert display is not None
+    screen = display.availableGeometry()
     anchor.move(screen.center().x() - 112, screen.top() + 24 if below else screen.bottom() - 72)
     anchor.show()
     popup = ModelSelectorPopup(anchor)

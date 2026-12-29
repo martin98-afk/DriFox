@@ -123,10 +123,25 @@ def _button_ink(bg, hover, preferred):
     return fg, readable_text_on(hover, fg)
 
 
+class _ReleaseTint(QVariantAnimation):
+    """只为实际点击过的按钮保留一条短过渡，隐藏或禁用时立即收尾。"""
+
+    def __init__(self, button):
+        super().__init__(button)
+        self.valueChanged.connect(button.update)
+        button.installEventFilter(self)
+
+    def eventFilter(self, a0, a1):
+        if a1 is not None and a1.type() in (QEvent.Type.Hide, QEvent.Type.EnabledChange):
+            self.stop()
+        return False
+
+
 class _ButtonStyle(_Styled, _ButtonBase):
     primary = False
     transparent = False
     _tint_motion: "HoverMotion | None" = None
+    _release_motion: _ReleaseTint | None = None
 
     def _style(self, c):
         from ..utils.design_tokens import ControlMetrics
@@ -160,15 +175,28 @@ class _ButtonStyle(_Styled, _ButtonBase):
             self._tint_motion.set_hovered(True)
         super().enterEvent(a0)
 
+    def nextCheckState(self):
+        # 鼠标、空格和快捷键确认后才有反馈，拖出取消不闪烁。切换按钮由选中态接管。
+        if not self.isCheckable() and self.isVisible() and self.styleSheet() == self._default_sheet:
+            from ..utils.motion import Animations, retarget
+
+            if Animations.motion_enabled():
+                if self._release_motion is None:
+                    self._release_motion = _ReleaseTint(self)
+                retarget(self._release_motion, 1.0, 0.0, duration=Animations.PRESS_MS, epsilon=1 / 255)
+        super().nextCheckState()
+
     def paintEvent(self, e):
         progress = self._tint_motion.progress if self._tint_motion is not None else 0
-        if self.transparent and progress:
-            self._paint_tint(progress)
+        motion = self._release_motion
+        release = motion.currentValue() if motion is not None and motion.state() else 0
+        if self.transparent and (progress or release):
+            self._paint_tint(progress, release)
         super().paintEvent(e)
-        if not self.transparent and (progress or (self.primary and self.hasFocus())):
-            self._paint_tint(progress)
+        if not self.transparent and (progress or release or (self.primary and self.hasFocus())):
+            self._paint_tint(progress, release)
 
-    def _paint_tint(self, progress):
+    def _paint_tint(self, progress, release):
         if not self.isEnabled() or self.isDown() or self.isChecked() or self.styleSheet() != self._default_sheet:
             return
         from ..utils.design_tokens import Colors, ControlMetrics, qcolor_from_token
@@ -179,18 +207,23 @@ class _ButtonStyle(_Styled, _ButtonBase):
         rect = QRectF(self.rect())
         radius = min(ControlMetrics.RADIUS, rect.height() / 2, rect.width() / 2)
         if self.transparent:
-            painter.setOpacity(progress)
+            painter.setOpacity(progress * (1 - release))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(qcolor_from_token(Colors.HOVER_BG))
             painter.drawRoundedRect(rect, radius, radius)
+            if release:
+                painter.setOpacity(release)
+                painter.setBrush(qcolor_from_token(Colors.SELECTED_BG))
+                painter.drawRoundedRect(rect, radius, radius)
         else:
             if self.primary:
                 color = self.palette().buttonText().color()
-                color.setAlpha(190 if self.hasFocus() else round(104 * progress))
+                baseline = 190 if self.hasFocus() else 104 * progress
+                color.setAlpha(round(baseline + (255 - baseline) * release))
                 inset = 2.5
             else:
                 color = qcolor_from_token(Colors.BORDER_ACCENT)
-                color.setAlpha(round(160 * progress))
+                color.setAlpha(round(160 * progress * (1 - release) + 255 * release))
                 inset = 0.5
             painter.setPen(QPen(color, 1))
             radius = max(0, radius - inset)

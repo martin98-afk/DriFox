@@ -73,7 +73,7 @@ def test_first_run_without_cache_parses_normally(cache_env):
 
 
 def test_second_run_hits_pickle_and_skips_yaml(monkeypatch, cache_env):
-    """二次冷启动（模拟新进程）：聚合文件命中 → 不触 yaml.safe_load"""
+    """二次冷启动（模拟新进程）：聚合文件命中时不再解析 YAML。"""
     p = _write_yaml(cache_env, _YAML_BODY)
     st = p.stat()
     ThemeManager._parse_yaml_cached(str(p), st.st_mtime_ns, st.st_size)
@@ -85,17 +85,35 @@ def test_second_run_hits_pickle_and_skips_yaml(monkeypatch, cache_env):
     with ThemeManager._yaml_agg_lock:
         ThemeManager._yaml_agg_cache = None
         ThemeManager._yaml_agg_loaded = False
-    calls = []
-    orig = yaml.safe_load
-
-    def _count(*a, **k):
-        calls.append(1)
-        return orig(*a, **k)
-
-    monkeypatch.setattr(yaml, "safe_load", _count)
+    ThemeManager._parse_yaml_cached.cache_clear()
+    monkeypatch.setattr(yaml, "load", lambda *a, **k: pytest.fail("缓存命中后不应重复解析主题"))
     parsed2 = ThemeManager._parse_yaml_cached(str(p), st.st_mtime_ns, st.st_size)
     assert parsed2.get("id") == "__cache_probe__"
-    assert not calls, "聚合命中时不得触 yaml.safe_load（磁盘 IO + 解析应全免）"
+
+
+@pytest.mark.parametrize("pure_python", [False, True])
+def test_builtin_theme_data_matches_safe_load(monkeypatch, cache_env, pure_python):
+    if pure_python:
+        monkeypatch.delattr(yaml, "CSafeLoader", raising=False)
+    monkeypatch.setenv("DRIFOX_EPHEMERAL_THEME_CACHE", "1")
+    ThemeManager._parse_yaml_cached.cache_clear()
+    paths = sorted((Path(__file__).parents[2] / "plugins/system-themes/themes").rglob("*.yaml"))
+    assert paths
+    for path in paths:
+        st = path.stat()
+        expected = yaml.safe_load(path.read_text(encoding="utf-8"))
+        assert ThemeManager._parse_yaml_cached(str(path), st.st_mtime_ns, st.st_size) == expected
+    ThemeManager._parse_yaml_cached.cache_clear()
+
+
+def test_theme_loader_retries_compatible_syntax(monkeypatch, cache_env):
+    def reject(*args, **kwargs):
+        raise yaml.YAMLError("模拟本机加载器不支持的语法")
+
+    monkeypatch.setattr(yaml, "CSafeLoader", reject, raising=False)
+    path = _write_yaml(cache_env, _YAML_BODY)
+    st = path.stat()
+    assert ThemeManager._parse_yaml_cached(str(path), st.st_mtime_ns, st.st_size) == yaml.safe_load(_YAML_BODY)
 
 
 def test_modified_yaml_invalidates_and_reparses(cache_env):

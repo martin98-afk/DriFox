@@ -405,7 +405,7 @@ class InfoBar(QFrame):
                 {font_size_css(13)}
             }}
             #drifoxNotification QLabel#notificationDetail {{ color: {Colors.TEXT_SECONDARY}; }}
-        """
+        """,
         )
         if isinstance(icon, InfoBarIcon):
             self.iconWidget.set_tone(edge)

@@ -9485,6 +9485,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 self._opening_database = False
                 QApplication.quit()
             return
+        if "_reload_input_pending" in vars(self):
+            # 隐藏会收起浮层并改变鼠标归属，先留下可与热重载后比对的现场。
+            from ..live_ui import trace_window_input
+
+            trace_window_input(self, "before_close")
         self._trace_mac_titlebar_state("main.close_event")
         event.accept()
 

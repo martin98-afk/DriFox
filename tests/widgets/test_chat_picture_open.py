@@ -23,11 +23,14 @@ def pictures(qtbot, tmp_path, monkeypatch):
     card.sync_width(target_width=340)
     qtbot.waitUntil(lambda: not card._thumbnail_jobs)
     qtbot.wait(50)
+    assert card._image_strip is not None
     thumbnails = card._image_strip.findChildren(QLabel)
     assert len(thumbnails) == len(paths)
     shown, pending = [], []
     monkeypatch.setattr(image_gallery.PreviewRead, "start", lambda job, slot: pending.append((job, slot)))
-    monkeypatch.setattr(message_card, "_show_image_preview", lambda pix, parent, gallery_source: shown.append(gallery_source))
+    monkeypatch.setattr(
+        message_card, "_show_image_preview", lambda pix, parent, gallery_source: shown.append(gallery_source)
+    )
     return card, thumbnails, paths, image, shown, pending
 
 

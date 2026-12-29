@@ -38,7 +38,15 @@ class _HistoryButton(ComposerButton):
             painter.drawPolyline(QPolygonF([QPointF(-5, 2), QPointF(0, -3), QPointF(5, 2)]))
         else:
             painter.setFont(self.parent().caption_font())
-            painter.drawText(self.rect(), Qt.AlignCenter, "Esc")
+            key_width = self.parent()._key_width
+            key = QRectF(self.width() - key_width + 2.5, 4.5, key_width - 5, 19)
+            painter.setOpacity(0.35 + hover * 0.35)
+            painter.setPen(QPen(color, 1))
+            painter.drawRoundedRect(key, 5, 5)
+            painter.setOpacity(1)
+            painter.drawText(key, Qt.AlignCenter, "Esc")
+            if self.width() > key_width:
+                painter.drawText(QRectF(0, 0, self.width() - key_width, 28), Qt.AlignCenter, "返回")
 
 
 class HistoryControls(QWidget):
@@ -70,7 +78,9 @@ class HistoryControls(QWidget):
         if self._motion is None:
             return
         self.older.setEnabled(position < total)
-        self.newer.setEnabled(position > 1)
+        title = "返回原草稿（↓）" if position == 1 else "更新一条（↓）"
+        self.newer.setToolTip(title)
+        self.newer.setAccessibleName(title)
         self.setAccessibleName(f"输入历史，第 {position} 条，共 {total} 条" if position else "")
         self._place()
         target = position / total if position else 0.0
@@ -90,7 +100,10 @@ class HistoryControls(QWidget):
         count = metrics.horizontalAdvance(f"{digits} / {digits}") + 12
         full = count + metrics.horizontalAdvance("历史  ")
         right = self.width() - 3
-        back = max(34, metrics.horizontalAdvance("Esc") + 12)
+        back = self._key_width = max(34, metrics.horizontalAdvance("Esc") + 14)
+        label = metrics.horizontalAdvance("返回") + 8
+        if right >= full + 56 + back + label + 3:
+            back += label
         self.back.setFixedWidth(back)
         self.back.move(right - back, 0)
         self.back.setVisible(bool(self._position and right >= back))

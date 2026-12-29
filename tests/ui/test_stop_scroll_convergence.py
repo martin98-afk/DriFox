@@ -224,3 +224,35 @@ def test_stop_near_bottom_settles_but_yields_to_immediate_user_wheel_up(flow, co
     assert bar.value() <= pos_after_yank + 40, (
         f"用户上滚阅读位置后程序仍在往回抢视口：pos_after_yank={pos_after_yank}, now={bar.value()}, max={bar.maximum()}"
     )
+
+
+@pytest.mark.parametrize("action", ["stop", "scroll_up", "read"])
+def test_stop_during_last_height_report(flow, compact_output_plugin, monkeypatch, action):
+    """松开滚动条到点击停止之间，最后一批文字可能让同一条回复突然增长几屏。"""
+    qt = flow["qtbot"]
+    chat, card = _start_reply(flow, monkeypatch)
+    area = chat.chat_scroll_area
+    bar = area.verticalScrollBar()
+    card.append_text("已读取目录并核对文件。\n\n" * 70)
+    qt.waitUntil(lambda: bar.maximum() > 900 and card.is_layout_height_settled(), timeout=8000)
+    chat._mark_user_scroll_input()
+    bar.setValue(bar.maximum() - 260)
+    position = bar.value()
+    card.append_text("最后一批检查结果。\n\n" * 80)
+    qt.waitUntil(lambda: bar.maximum() - position > 2 * area.viewport().height())
+    assert bar.value() == position
+    if action == "read":
+        qt.waitUntil(lambda: not chat._has_recent_user_scroll_input())
+    elif action == "scroll_up":
+        from tests.ui.test_scroll_stability import _wheel
+
+        _wheel(chat, 170)
+        qt.waitUntil(lambda: bar.value() < position)
+        position = bar.value()
+    qt.mouseClick(chat.input_area.send_btn, Qt.MouseButton.LeftButton)
+    qt.waitUntil(lambda: not card.viewer._final_render_pending and card.viewer._band_pending is None)
+    if action != "stop":
+        qt.wait(160)
+        assert bar.value() == position
+    else:
+        qt.waitUntil(lambda: abs(_scroll_gap_to_bottom(chat)) <= STOP_BOTTOM_SLACK_PX, timeout=1800)

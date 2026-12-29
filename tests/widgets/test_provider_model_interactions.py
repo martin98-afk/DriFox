@@ -310,3 +310,26 @@ def test_catalog_search_keys_do_not_toggle_models(model_list, qtbot):
     js("key(search,'Escape')")
     assert js("!search.value && !document.querySelector('.model-row[data-selected=true]')")
     assert js("!document.querySelector('.switch[aria-checked=false]')")
+
+
+def test_model_state_update_skips_refit_but_respects_filter_and_sort(model_list):
+    js = model_list
+    js("""
+        beta.click();
+        window.control = beta.querySelector('.switch');
+        control.focus();
+        window.fitCount = 0;
+        window.fit = fitAll;
+        fitAll = (...args) => { ++fitCount; return fit(...args); };
+        __setModels([{name:'beta',enabled:false},{name:'alpha',enabled:true},{name:'gamma',enabled:true}]);
+        __setModelStates(['alpha'], false);
+        fitAll = fit;
+    """)
+    assert js("fitCount") == 0
+    assert js("document.activeElement === control && beta.dataset.selected === 'false'")
+    assert js("document.querySelector('.models-batch-bar').hidden && beta.dataset.enabled === 'false'")
+    assert js("document.querySelector('.plugins-summary').textContent.includes('停用 2 个')")
+    assert js("toggle.click(); __setModelStates(['beta'], true); names()") == "beta,gamma"
+    js("toggle.click(); document.querySelector('.model-head-tail').click()")
+    assert js("names()") == "alpha,beta,gamma"
+    assert js("__setModelStates(['gamma'], false); names()") == "alpha,gamma,beta"

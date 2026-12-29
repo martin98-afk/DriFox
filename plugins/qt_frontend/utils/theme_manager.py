@@ -144,8 +144,16 @@ class ThemeManager:
         cached = agg.get(sig)
         if cached is not None:
             return cached
-        with open(path_str, "r", encoding="utf-8") as f:
-            parsed = yaml.safe_load(f)
+        # 首次打开时会连续解析全部主题。优先使用 PyYAML 自带的安全 C 加载器。
+        text = Path(path_str).read_text(encoding="utf-8")
+        loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+        try:
+            parsed = yaml.load(text, Loader=loader)
+        except yaml.YAMLError:
+            if loader is yaml.SafeLoader:
+                raise
+            # 兼容纯 Python 解析器原本接受的用户主题语法。
+            parsed = yaml.safe_load(text)
         if isinstance(parsed, dict):
             ThemeManager._store_yaml_agg_entry(sig, parsed)
         return parsed

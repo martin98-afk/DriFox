@@ -1335,6 +1335,10 @@ class SendableTextEdit(TextEdit):
         # 使用根框架的格式属性加入 Qt 原生编辑块。既不插入字符，也不占用光标位置。
         if paths == self._media_paths:
             return
+        if self._history_index >= 0 and not self._setting_history_text:
+            # 只改附件也表示采用了这条历史，正文可能和回看时完全一致。
+            self._reset_history_mode()
+            self.draftTextChanged.emit(self.toPlainText())
         if self._media_base is None:
             self._media_base = self._media_paths
         self._media_paths = list(paths)

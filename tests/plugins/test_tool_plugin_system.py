@@ -876,6 +876,7 @@ class TestSourceLabelRender:
         card.show_content()
 
         # 每个工具均有可见来源文字，省略公共前缀的标签仍可通过提示查看完整插件名。
+        assert card._toggle_widgets
         for name, switch in card._toggle_widgets.items():
             source = reg.get(name).source
             label = switch.parentWidget().findChild(QLabel, "toolSource")

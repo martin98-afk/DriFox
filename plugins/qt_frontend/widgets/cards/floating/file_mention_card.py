@@ -33,10 +33,8 @@ if TYPE_CHECKING:
 from ....qt.controls import ScrollArea
 from ....utils.design_tokens import (
     Animations,
-    CardStyles,
     Colors,
     font_size_css,
-    get_unified_scrollbar_style,
     qcolor_from_token,
     set_style_sheet_if_changed,
 )
@@ -44,6 +42,7 @@ from ....utils.motion import HoverMotion, LoopTimer
 from ....utils.scroll_tuning import install_fast_wheel
 from ....utils.appearance import get_font_family_css, get_icon
 from ..._bounded_caches import _BoundedLRUCache
+from .completion_panel import CompletionPanel
 from .completion_row import CompletionKey, CompletionRow
 from ...elided_label import _ElidedLabel
 from ...waiting_dots import DOTS_WIDTH, PERIOD_MS, paint_waiting_dots
@@ -485,13 +484,16 @@ class FileMentionItemWidget(CompletionRow):
 
     def refresh_theme(self):
         """主题变更时更新文字、命中标记和当前选中态。"""
-        self._desc_label.setStyleSheet(f"""
+        set_style_sheet_if_changed(
+            self._desc_label,
+            f"""
             QLabel {{
                 color: {Colors.TEXT_SECONDARY};
                 {get_font_family_css()} {font_size_css(12)};
                 background: transparent;
             }}
-        """)
+        """,
+        )
         self._icon_key = None
         # 重跑显示更新：有 query 时按当前主题色重设搜索高亮
         self._update_display()
@@ -622,7 +624,7 @@ class FileMentionItemWidget(CompletionRow):
         return self._data
 
 
-class FileMentionCard(QWidget):
+class FileMentionCard(CompletionPanel):
     """文件提及卡片 — 输入 @ 时展开显示当前目录文件"""
 
     fileSelected = pyqtSignal(str)  # file path
@@ -749,13 +751,7 @@ class FileMentionCard(QWidget):
 
     def _setup_ui(self):
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        # 自定义 QWidget 子类不设 WA_StyledBackground 时，QSS 写的背景/边框/圆角
-        # 一行都不会绘制（见 CardStyles.floating 说明）。
-        self.setAttribute(Qt.WA_StyledBackground, True)
-
         Colors.refresh()
-        style = CardStyles.floating("FileMentionCard", alpha=255, border="rgba(128,128,128,0.32)")
-        self.setStyleSheet(style + "FileMentionCard {border-radius: 16px;}")
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -782,14 +778,8 @@ class FileMentionCard(QWidget):
         self._scroll_area.setFrameShape(ScrollArea.NoFrame)
         self._scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        self._scroll_area.setStyleSheet(f"""
-            QScrollArea, QScrollArea * {{
-                background: transparent;
-                border: none;
-                padding: 0;
-                margin: 0;
-            }}
-            {get_unified_scrollbar_style(8)}
+        self._scroll_area.setStyleSheet("""
+            QScrollArea, QScrollArea * { background: transparent; border: none; padding: 0; margin: 0; }
         """)
 
         self._scroll_content = QWidget()
@@ -814,34 +804,8 @@ class FileMentionCard(QWidget):
         self._indicator.setVisible(loading)
 
     def refresh_style(self):
-        """响应主题切换：重烘焙卡片表面 + 滚动区 QSS + 已渲染条目
-
-        卡片表面走 CardStyles.floating（CARD_BG/BORDER 主题源色），只在
-        __init__ 烘焙一次会停留构造时主题（浅色构建 → 切深色后白底停留）。
-        滚动条色取自 Colors.SCROLLBAR_HANDLE_BG（主题源属性），随主题重建并
-        强制 unpolish/polish 即时生效。已渲染条目的文字/高亮色同理，逐个
-        refresh_theme（懒加载下通常仅几十个，成本可忽略）。
-        """
-        Colors.refresh()
-        style = CardStyles.floating("FileMentionCard", alpha=255, border="rgba(128,128,128,0.32)")
-        self.setStyleSheet(style + "FileMentionCard {border-radius: 16px;}")
-        if hasattr(self, "_scroll_area") and self._scroll_area is not None:
-            self._scroll_area.setStyleSheet(f"""
-                QScrollArea, QScrollArea * {{
-                    background: transparent;
-                    border: none;
-                    padding: 0;
-                    margin: 0;
-                }}
-                {get_unified_scrollbar_style(8)}
-            """)
-            self._scroll_area.viewport().setStyleSheet("background: transparent; border: none; padding: 0; margin: 0;")
-            for sb in (self._scroll_area.verticalScrollBar(), self._scroll_area.horizontalScrollBar()):
-                if sb is not None:
-                    sb_style = sb.style()
-                    if sb_style is not None:
-                        sb_style.unpolish(sb)
-                        sb_style.polish(sb)
+        """同步浮层颜色、已显示及待复用条目、路径导航。"""
+        self._refresh_surface(self._scroll_area)
         # 已渲染条目：文字色/高亮色随主题
         for w in (*self._item_widgets, *self._spare_rows):
             try:

@@ -1,7 +1,10 @@
 """真实整窗回看输入时不挤动两侧按钮，键鼠退出都恢复原先的附件。"""
 
+import os
+
 import pytest
 from PyQt5.QtCore import QPoint, Qt
+from PyQt5.QtGui import QImage
 
 from plugins.qt_frontend.utils.design_tokens import Animations
 from plugins.qt_frontend.widgets.composer_history import HistoryControls
@@ -41,7 +44,16 @@ def test_history_navigation_and_focus(ui_app, qtbot, monkeypatch, tmp_path, ui_c
         qtbot.keyClick(edit, Qt.Key.Key_Down)
         assert controls._level == progress and motion.endValue() == 1 / 3
         qtbot.keyClick(edit, Qt.Key.Key_Up)
-        ui_capture(ui_app["tm"], "history-controls")
+        if os.environ.get("DRIFOX_SELFTEST_OUTPUT"):
+            from plugins.qt_frontend.utils import theme_mode
+
+            original_mode = theme_mode.current_mode()
+            try:
+                for mode in ("light", "dark"):
+                    theme_mode.set_mode(mode, save=False)
+                    ui_capture(ui_app["tm"], f"history-controls-{mode}")
+            finally:
+                theme_mode.set_mode(original_mode, save=False)
         assert edit.window().focusWidget() is edit and start == geometry()
         qtbot.mouseClick(controls.back, Qt.MouseButton.LeftButton)
         assert not motion.state() and controls.back.isHidden() and edit.toPlainText() == ""
@@ -53,6 +65,17 @@ def test_history_navigation_and_focus(ui_app, qtbot, monkeypatch, tmp_path, ui_c
         edit._enter_history_mode()
         qtbot.keyClick(edit, Qt.Key.Key_Up)
         assert not motion.state() and controls._level == 2 / 3
+        # 空白区被收窄后只显示返回键，展开时恢复位置与按钮，不打断编辑。
+        original_width = controls.maximumWidth()
+        try:
+            controls.setMaximumWidth(controls._key_width + 5)
+            qtbot.waitUntil(lambda: controls.older.isHidden())
+            assert controls._caption.isEmpty() and controls.back.isVisible()
+            assert controls.rect().contains(controls.back.geometry())
+        finally:
+            controls.setMaximumWidth(original_width)
+        qtbot.waitUntil(controls.newer.isVisible)
+        assert start == geometry() and controls._level == 2 / 3
         qtbot.mouseClick(controls.newer, Qt.MouseButton.LeftButton)
         qtbot.keyClick(edit, Qt.Key.Key_Escape)
         assert edit.toPlainText() == before and edit.inline_file_paths() == [str(path)]
@@ -93,6 +116,13 @@ def test_preview_does_not_replace_unsent_draft_on_switch(ui_app, qtbot, tmp_path
         switch(ids[0])
         assert (edit.toPlainText(), host._attachments) == ("", paths[:1])
         qtbot.keyClick(edit, Qt.Key.Key_Up)
+        host._remove_attachment(paths[1])
+        assert edit._history_index == -1 and not host._attachments
+        switch(ids[1])
+        switch(ids[0])
+        assert (edit.toPlainText(), host._attachments) == ("上次的提问", [])
+        edit.clear()
+        qtbot.keyClick(edit, Qt.Key.Key_Up)
         edit.insertPlainText("，补充")
         switch(ids[1])
         switch(ids[0])
@@ -101,3 +131,43 @@ def test_preview_does_not_replace_unsent_draft_on_switch(ui_app, qtbot, tmp_path
         host._clear_input_area()
         host._clear_attachments()
         _reset_to_empty_session(host)
+
+
+def test_reused_history_images_follow_file_changes(ui_app, qtbot, tmp_path, monkeypatch):
+    from tests.ui.test_attachment_feedback import _color_cards
+
+    host = ui_app["chat_window"]
+    edit = host.input_area
+    qtbot.waitUntil(lambda: not host._initialization_in_progress, timeout=30000)
+    monkeypatch.setattr(edit, "_history_list", [])
+    paths, _ = _color_cards(tmp_path, 2)
+    original, attachments = edit.toPlainText(), host._attachments.copy()
+    try:
+        edit.clear()
+        edit.load_history([dict(text=f"回看 {i}", attachments=paths) for i in range(3)])
+        qtbot.keyClick(edit, Qt.Key.Key_Up)
+        chip = host._attach_layout.itemAt(0).widget()
+        preview = chip._preview
+
+        def color():
+            pixmap = preview.pixmap()
+            return pixmap.toImage().pixelColor(8, 8).name() if pixmap else None
+
+        qtbot.waitUntil(lambda: color() == "#367988")
+        assert QImage(paths[1]).save(paths[0])
+        qtbot.keyClick(edit, Qt.Key.Key_Up)
+        assert host._attach_layout.itemAt(0).widget() is chip
+        qtbot.waitUntil(lambda: color() == "#4263a5")
+        os.remove(paths[0])
+        qtbot.keyClick(edit, Qt.Key.Key_Up)
+        assert host._attachments == paths[1:] and host._rendered_chips()[0] == paths[1:]
+        qtbot.keyClick(edit, Qt.Key.Key_Down)
+        qtbot.keyClick(edit, Qt.Key.Key_Down)
+        controls = host._bottom_toolbar_strip.findChild(HistoryControls)
+        assert controls.newer.isEnabled() and "返回" in controls.newer.toolTip()
+        qtbot.mouseClick(controls.newer, Qt.MouseButton.LeftButton)
+        assert edit._history_index == -1 and not controls._position
+    finally:
+        edit.clear()
+        edit.setPlainText(original)
+        host._on_history_attachments_restored(attachments)

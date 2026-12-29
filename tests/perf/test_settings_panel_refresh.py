@@ -1,12 +1,13 @@
 """快捷键与工具面板刷新，计入一次事件处理和上一批控件的销毁。"""
 
 from importlib import import_module
+from pathlib import Path
 from statistics import median
 from time import perf_counter
 
 import pytest
 from PyQt5.QtCore import QCoreApplication, QEvent
-from PyQt5.QtWidgets import QScrollArea
+from PyQt5.QtWidgets import QLabel, QScrollArea
 
 pytestmark = pytest.mark.perf
 
@@ -36,6 +37,27 @@ def test_shortcuts_refresh(qtbot, monkeypatch):
     host.resize(740, 520)
     host.show()
     card.refresh_style()
+    QCoreApplication.processEvents()
+    start = perf_counter()
+    card._refresh()
+    sync = (perf_counter() - start) * 1000
+    QCoreApplication.processEvents()
+    count = sum(hasattr(row, "edit_btn") for row in card._rows)
+    first = (perf_counter() - start) * 1000
+    assert len(card._rows) == len(commands)
+    assert all(hasattr(row, "edit_btn") for row in card._rows[:12])
+    previous = perf_counter()
+    max_gap = 0.0
+    while not all(hasattr(row, "edit_btn") for row in card._rows):
+        qtbot.wait(1)
+        now = perf_counter()
+        max_gap = max(max_gap, now - previous)
+        previous = now
+        assert now - start < 5
+    print(
+        f"160 commands initial={first:.3f} ms complete={(perf_counter() - start) * 1000:.3f} ms "
+        f"sync={sync:.3f} ms first_rows={count} fill_gap={max_gap * 1000:.3f} ms"
+    )
     _measure("160 commands refresh", lambda i: card._refresh())
 
     def change(i):
@@ -51,6 +73,8 @@ def test_shortcuts_refresh(qtbot, monkeypatch):
         nonlocal size
         size = 14 + i % 2
         card.refresh_style()
+        label = card._rows[0].findChild(QLabel, "cmdRowName")
+        assert label.font().pixelSize() == size + 1
 
     size = 14
     _measure("160 commands change font", resize_font)
@@ -117,3 +141,23 @@ def test_tool_refresh(qtbot, monkeypatch):
         _measure("96 tools change text color", recolor)
     finally:
         controller.close()
+
+
+def test_theme_parsing_without_cache(monkeypatch):
+    from plugins.qt_frontend.utils.theme_manager import ThemeManager
+
+    paths = sorted((Path(__file__).parents[2] / "plugins/system-themes/themes").rglob("*.yaml"))
+    assert paths
+    monkeypatch.setattr(ThemeManager, "_load_yaml_agg", staticmethod(dict))
+    monkeypatch.setattr(ThemeManager, "_store_yaml_agg_entry", staticmethod(lambda *_: None))
+
+    def parse(i):
+        ThemeManager._parse_yaml_cached.cache_clear()
+        for path in paths:
+            stat = path.stat()
+            assert ThemeManager._parse_yaml_cached(str(path), stat.st_mtime_ns, stat.st_size)["id"]
+
+    try:
+        _measure(f"{len(paths)} uncached themes", parse)
+    finally:
+        ThemeManager._parse_yaml_cached.cache_clear()

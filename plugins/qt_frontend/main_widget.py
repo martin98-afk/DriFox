@@ -12066,6 +12066,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """
         if not hasattr(self, "backend") or not self.backend:
             return
+
+        def check_input():
+            if result.get("ui") or result.get("_plugin_name") == "qt_frontend":
+                from .live_ui import schedule_input_check
+
+                schedule_input_check(TabManagerWindow.get_instance(), result.get("_plugin_name") or "ui")
+
         # 窗口级去重：plugin_changed 广播到全部 backend 实例（多窗口各一个 backend），
         # 同一事件每个窗口各执行一遍。类级指纹 + 10s 短窗抑制：只让首个窗口
         # 执行完整刷新链路（其内部遍历 _instances 覆盖所有窗口），其余窗口直接跳过。
@@ -12075,6 +12082,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             _fingerprint == window_registry.last_hot_reload_fingerprint
             and _now - OpenAIChatToolWindow._last_hot_reload_at < 10.0
         ):
+            # 相同组件连续保存也要检查，不能受十秒刷新去重影响。
+            check_input()
             return
         window_registry.last_hot_reload_fingerprint = _fingerprint
         OpenAIChatToolWindow._last_hot_reload_at = _now
@@ -12174,8 +12183,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 其余插件页原样保留，不丢滚动位置/展开项/输入草稿。插件名缺失
             # （全量/合并重载）时退化为 force=True 全量重建。
             try:
-                from .widgets.tab_manager_window import TabManagerWindow
-
                 _tmw = TabManagerWindow.get_instance()
                 if _tmw is not None:
                     _kw = {"force_plugin": _ui_plugin_name} if _ui_plugin_name else {"force": True}
@@ -12267,6 +12274,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 logger.exception("[HotReload] 刷新共享 Launcher 异常")
             logger.debug("[HotReload] UI 插件列表已刷新")
 
+        # 放在工作台等延迟重建任务之后入队，避免读到旧布局。
+        check_input()
         # 热重载性能分段汇总（主线程占用；只记 >=30ms，避免刷日志）
         _t_end = time.perf_counter()
         _total_ms = (_t_end - _t0) * 1000
@@ -31033,7 +31042,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 下边界 = 目标底 value。value 越小离底越远（上方），越大越接近底。
             near_by_landed = (landed_val - value) <= near_span and (value - landed_val) <= 48
             near_by_natural = (natural_max_value - value) <= near_span and (value - natural_max_value) <= 48
-            near_bottom = (near_by_landed or near_by_natural) and not wheel_up
+            # 松开滑块后立即停止，按用户落点判断距离。只在本次输入窗口内、
+            # 滚动值未再变化时采用旧距离，上滚、跳转和拖动仍由各自的守卫拦截。
+            last_scroll = self.__dict__.pop("_stream_scroll_position", None)
+            near_before_reflow = (
+                last_scroll is not None
+                and value == last_scroll[0]
+                and 0 <= last_scroll[1] <= near_span
+                and self._has_recent_user_scroll_input()
+            )
+            near_bottom = (near_by_landed or near_by_natural or near_before_reflow) and not wheel_up
         except (AttributeError, RuntimeError):
             return
         if self._is_jump_scroll_locked() or self.__dict__.get("_thumb_dragging"):

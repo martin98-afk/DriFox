@@ -44,13 +44,23 @@ def _model_row(model, provider, selected, index, resolve=None, previous=None):
     cost = caps.get("cost") or {}
     note = (caps.get("note") or "").strip()
     # 私有网关的长目录常只有名称。仍逐项查询最新能力，但跳过空提示和价格格式化。
-    if not (cost or note or caps.get("supports_thinking") or caps.get("reasoning_effort_values")
-            or caps.get("supports_vision")):
+    if not (
+        cost
+        or note
+        or caps.get("supports_thinking")
+        or caps.get("reasoning_effort_values")
+        or caps.get("supports_vision")
+    ):
         if previous is not None and previous["tip"] == model and previous["name"] == model and previous["id"] == index:
             return previous if previous["selected"] == selected else previous | {"selected": selected}
         return {
-            "id": index, "name": model, "selected": selected, "prices": ["—"] * 3,
-            "flags": [False] * 3, "note": False, "tip": model,
+            "id": index,
+            "name": model,
+            "selected": selected,
+            "prices": ["—"] * 3,
+            "flags": [False] * 3,
+            "note": False,
+            "tip": model,
         }
     prices = [_format_cost_number(cost.get(k)) or "—" for k in ("input", "output", "cache_read")]
     details = [model, build_capability_tooltip(caps)]

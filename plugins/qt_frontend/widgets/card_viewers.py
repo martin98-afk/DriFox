@@ -14794,6 +14794,7 @@ class PlainTextViewer(QWidget):
     def _create_editor(self, *, long_text):
         old = getattr(self, "text_edit", None)
         layout = self.layout()
+        assert isinstance(layout, QVBoxLayout)
         if old is not None:
             layout.removeWidget(old)
             old.hide()
@@ -14888,6 +14889,11 @@ class PlainTextViewer(QWidget):
         # （CardWidget 透明背景）存在时，text_edit 样式表里的 QScrollBar 规则
         # 不生效（实测退回 19px 原生滚动条）。占位过宽 → 文档在残留视口宽下
         # 折行 → 溢出 → 滚动条自锁，气泡高度按无滚动条算却显示滚动条、文字被裁。
+        if isinstance(self.text_edit, LongMessageEdit):
+            layout = self.layout()
+            assert layout is not None
+            margins = layout.contentsMargins()
+            self.text_edit.fit_rows(self.MAX_HEIGHT - margins.top() - margins.bottom())
         if self._scrollbar_styled:
             self._style_scrollbar()
 
@@ -14916,6 +14922,13 @@ class PlainTextViewer(QWidget):
         self._stream_base_w = None  # 字体变化 → 折行/宽度结论失效，增量基线作废
 
     def append_chunk(self, text: str):
+        if isinstance(self.text_edit, LongMessageEdit):
+            if self._text.endswith("\r") and text.startswith("\n"):
+                self.text_edit.append_source(text[1:])
+            else:
+                self.text_edit.append_source(text)
+            self._text += text
+            return
         # 用户卡一般只追加一次完整的提问，超长纯文本和历史恢复共用同一排版路径。
         if not self._segments and len(self._text) + len(text) >= LONG_MESSAGE_CHARS:
             self.set_text(self._text + text)
@@ -15032,8 +15045,8 @@ class PlainTextViewer(QWidget):
         if isinstance(self.text_edit, LongMessageEdit) != long_text:
             self._create_editor(long_text=long_text)
         if isinstance(self.text_edit, LongMessageEdit):
-            self._schedule_update_height(immediate=True)
             self.text_edit.set_source(text)
+            self._schedule_update_height(immediate=True)
             return
         self._fill_document(self.text_edit.document())
         # 设置文档宽度以确保正确计算换行
@@ -15166,7 +15179,11 @@ class PlainTextViewer(QWidget):
             self._natural_measure = None
         if cap < 100000:  # 排除 16777215 初始未限宽态（几何不代表真实窗口）
             tall_cached = bool(self._tall_cap) and cap <= self._tall_cap
-            if tall_cached or len(self._text) >= self._definitely_tall_chars():
+            if (
+                tall_cached
+                or isinstance(self.text_edit, LongMessageEdit)
+                or len(self._text) >= self._definitely_tall_chars()
+            ):
                 if cap > self._tall_cap:
                     self._tall_cap = cap
                 if self.maximumWidth() != cap:
@@ -15176,7 +15193,7 @@ class PlainTextViewer(QWidget):
                     self.contentHeightChanged.emit(self.MAX_HEIGHT)
                 self._sync_scrollbar_policy(self.MAX_HEIGHT)
                 return
-        elif len(self._text) >= self._definitely_tall_chars():
+        elif isinstance(self.text_edit, LongMessageEdit) or len(self._text) >= self._definitely_tall_chars():
             # [PERF] 宽度上限尚未注入（cap=初始未限宽态）时的超长文本快速路径。
             # 真机链路里 MessageCard.update_content → finish_streaming 发生在
             # _add_chat_widget → _sync_single_card_width 之前，此时 cap 仍是
@@ -15394,6 +15411,8 @@ class PlainTextViewer(QWidget):
         from PyQt5.QtWidgets import QApplication
 
         clipboard = QApplication.clipboard()
+        if clipboard is None or self.text_edit is None:
+            return
         if copy_selection:
             if isinstance(self.text_edit, LongMessageEdit) and self.text_edit.textCursor().hasSelection():
                 clipboard.setText(self.text_edit.selected_source())
@@ -15602,35 +15621,6 @@ def iter_fallback_image_sources(content) -> list:
             ref_path = _resolve_ref_path(ref)
             out.append((None, ref_path))
     return out
-
-
-def _decode_image_url_to_pixmap(url_str: str):
-    """file:// / 绝对本地路径 / data:image → QPixmap（同步，失败返回 None）。
-
-    只处理能同步拿到字节的来源；http(s) 走 _download_and_preview 异步路径。
-    """
-    from PyQt5.QtCore import QByteArray, QUrl
-    from PyQt5.QtGui import QPixmap
-
-    try:
-        if url_str.startswith("data:"):
-            b64 = url_str.split(",", 1)[1] if "," in url_str else ""
-            if not b64:
-                return None
-            pix = QPixmap()
-            return pix if pix.loadFromData(QByteArray.fromBase64(b64.encode("ascii"))) else None
-        if url_str.startswith("file://"):
-            path = QUrl(url_str).toLocalFile()
-        elif os.path.isabs(url_str):
-            path = url_str
-        else:
-            return None
-        if not path or not os.path.isfile(path):
-            return None
-        pix = QPixmap(path)
-        return pix if not pix.isNull() else None
-    except Exception:
-        return None
 
 
 _image_nam = None

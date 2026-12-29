@@ -3,14 +3,24 @@
 from typing import cast
 
 from loguru import logger
-from PyQt5.QtCore import QBuffer, QByteArray, QIODevice, QObject, QRectF, QSize, Qt, QThreadPool, pyqtBoundSignal, pyqtSignal
+from PyQt5.QtCore import (
+    QBuffer,
+    QByteArray,
+    QIODevice,
+    QObject,
+    QRectF,
+    QSize,
+    Qt,
+    QThreadPool,
+    pyqtBoundSignal,
+    pyqtSignal,
+)
 from PyQt5.QtGui import QImage, QImageReader, QPainter, QPainterPath, QPixmap
 from PyQt5.QtWidgets import QLabel
 
 from ..utils.design_tokens import ControlMetrics
 from ..utils.motion import HoverMotion
 from .attachment_preview import paint_preview_focus
-
 from .card_viewers import iter_image_attachment_sources
 
 _pool: QThreadPool | None = None
@@ -23,7 +33,7 @@ def _read_thumbnail(source, data_uri, dpr: float) -> QImage:
         encoded = data_uri.split("base64,", 1)[-1]
         buffer = QBuffer()
         buffer.setData(QByteArray.fromBase64(encoded.encode("ascii")))
-        buffer.open(QIODevice.ReadOnly)
+        buffer.open(QIODevice.OpenModeFlag.ReadOnly)
         reader = QImageReader(buffer)
     height = max(1, int(80 * dpr))
     size = reader.size()
@@ -31,7 +41,7 @@ def _read_thumbnail(source, data_uri, dpr: float) -> QImage:
         reader.setScaledSize(QSize(max(1, round(size.width() * height / size.height())), height))
     image = reader.read()
     if not image.isNull() and image.height() != height:
-        image = image.scaledToHeight(height, Qt.SmoothTransformation)
+        image = image.scaledToHeight(height, Qt.TransformationMode.SmoothTransformation)
     image.setDevicePixelRatio(dpr)
     return image
 
@@ -52,6 +62,7 @@ class SentThumbnail(QLabel):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._hover = HoverMotion(self)
+        self._pressed = False
 
     def sizeHint(self):
         return QSize(max(40, min(180, super().sizeHint().width())), 80)
@@ -63,12 +74,21 @@ class SentThumbnail(QLabel):
         if self.maximumWidth() != width:
             self.setMaximumWidth(width)
 
-    def mouseReleaseEvent(self, ev):
-        if ev is not None and ev.button() == Qt.MouseButton.LeftButton and self.rect().contains(ev.pos()):
+    def mousePressEvent(self, ev):
+        if ev is not None and ev.button() == Qt.MouseButton.LeftButton:
+            self._pressed = True
             ev.accept()
-            cast(pyqtBoundSignal, self.opened).emit(self._source, self._data_uri)
-        else:
-            super().mouseReleaseEvent(ev)
+            return
+        super().mousePressEvent(ev)
+
+    def mouseReleaseEvent(self, ev):
+        if self._pressed and ev is not None and ev.button() == Qt.MouseButton.LeftButton:
+            self._pressed = False
+            ev.accept()
+            if self.rect().contains(ev.pos()):
+                cast(pyqtBoundSignal, self.opened).emit(self._source, self._data_uri)
+            return
+        super().mouseReleaseEvent(ev)
 
     def keyPressEvent(self, ev):
         if ev is not None and ev.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
@@ -132,7 +152,7 @@ class AttachmentThumbnails(QObject):
                     break
                 try:
                     image = _read_thumbnail(source, uri, self._dpr)
-                except (ValueError, OSError):
+                except ValueError, OSError:
                     continue
                 if not self.cancelled and not image.isNull():
                     self.loaded.emit(image, source, uri, path)

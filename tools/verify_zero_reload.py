@@ -726,6 +726,10 @@ def _stress_toolbar(app, chat, source_file, source, live_button, report):
 
 def _drive_sidebar(root, tm, chat, report):
     """原位更新侧栏已有的标签、悬停提示和已连接的普通 Python 槽。"""
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtTest import QTest
+    from PyQt5.QtWidgets import QWidget
+
     from drifox_zero.loaders.live_source import _retry
 
     from plugins.qt_frontend.widgets.simple_hover_tooltip import get_hover_filter
@@ -741,6 +745,16 @@ def _drive_sidebar(root, tm, chat, report):
     tooltip = get_hover_filter(row)
     states = report["sidebar"] = []
     original_style = title.styleSheet()
+
+    def click_window():
+        # 从离屏顶层窗口分派，直接 button.click() 会绕过整窗遮罩、模态和鼠标抓取。
+        box = chat.input_area
+        box.clearFocus()
+        for target in (button, box.viewport()):
+            pos = target.mapTo(tm, target.rect().center())
+            assert tm.childAt(pos) is target
+            QTest.mouseClick(tm.windowHandle(), Qt.LeftButton, pos=pos)
+        assert box.hasFocus()
 
     def capture(name):
         assert tm._tab_panel is panel and row is panel._new_chat_row
@@ -779,6 +793,8 @@ def _drive_sidebar(root, tm, chat, report):
             'install_hover_tooltip(self._new_chat_row, "新建对话")',
             'install_hover_tooltip(self._new_chat_row, "打开新聊天")',
         )
+        # 从窗口投递的点击还会触发悬停离开，离开时恢复的提示与初值一起改。
+        .replace('self._new_chat_row.setToolTip("新建对话")', 'self._new_chat_row.setToolTip("打开新聊天")')
         .replace(
             "new_row_layout.addWidget(self._new_chat_label, 1)",
             "new_row_layout.addWidget(self._new_chat_label, 1)\n"
@@ -794,10 +810,17 @@ def _drive_sidebar(root, tm, chat, report):
         )
     )
     assert updated.count("zeroSidebarClicks") == 2
+    # 模拟插件在重建时隐藏了仍持有鼠标的旧控件，直到下一轮事件循环仍未销毁。
+    old = QWidget(tm)
+    old.show()
+    old.grabMouse()
+    old.hide()
     write_text_keep_eol(target, updated)
     yield from wait(lambda: row.minimumHeight() == 46)
     assert slot.__code__ is not old_code and "zeroSidebarClicks" in slot.__code__.co_consts
-    button.click()
+    click_window()
+    assert QWidget.mouseGrabber() is not old
+    old.deleteLater()
     capture("live")
     assert states[-1]["text"] == "发起新聊天" and states[-1]["tip"] == "打开新聊天", states
     assert row.layout().spacing() == 16 and states[-1]["styled"] and states[-1]["clicks"] == 1
@@ -811,7 +834,7 @@ def _drive_sidebar(root, tm, chat, report):
     assert broken.count("无效尺寸") == 1
     write_text_keep_eol(target, broken)
     yield from wait(lambda: directory in _retry)
-    button.click()
+    click_window()
     capture("error")
     assert states[-1] == dict(states[-2], name="error", clicks=2)
     write_text_keep_eol(target, source)

@@ -141,6 +141,9 @@ class ScrollFollowMixin:
             ):
                 self._release_viewport_hold()
         elif self._programmatic_scroll_depth <= 0 and recent:
+            # 记录流式期间的实际滚动落点。停止前一批文字可能在原地把底部推远几屏。
+            if self.__dict__.get("_is_streaming"):
+                self._stream_scroll_position = (value, scroll_bar.maximum() - value)
             # 只有「真实用户输入导致的离底」才算用户意图。
             # - 程序置底 / 补偿落点落后：由 `_programmatic_scroll` 豁免；
             # - Qt 自发的 value 变化（切回标签页重算上界、分栏 / 宽度重排、
@@ -538,6 +541,7 @@ class ScrollFollowMixin:
         停留阅读位置的意图相反。跳转锁只该拦「跳转后自发触发的自动置底」。
         """
         self._bottom_recheck = None
+        self.__dict__.pop("_stream_scroll_position", None)
         self._user_scroll_input_until = 0.0
         self._history_wheel_up = False
         self._user_intentionally_away_from_bottom = False

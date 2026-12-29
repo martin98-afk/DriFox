@@ -421,6 +421,15 @@ class AttachmentInputMixin:
         page = self._attachment_page = min(getattr(self, "_attachment_page", 0), pages - 1)
         visible = media[page * size : (page + 1) * size]
         rendered, overflow_chip = self._rendered_chips()
+        # 同一路径可能已被新文件覆盖。只在回填时核对当前页的文件版本，
+        # 正常打字、附件增删和翻页不增加 stat 调用。
+        if rendered and (
+            self.__dict__.get("_restoring_input_draft") or getattr(edit, "_setting_history_text", False)
+        ):
+            for i in range(self._attach_layout.count()):
+                chip = self._attach_layout.itemAt(i).widget()
+                if isinstance(chip, AttachmentChip) and chip.filepath in visible and chip._preview is not None:
+                    chip._preview.refresh()
         if rendered != visible or (overflow_chip and pages == 1):
             if turn := self.__dict__.get("_attachment_turn"):
                 turn.hide()

@@ -38,9 +38,12 @@ def test_provider_window_in_settings(ui_app, qtbot, ui_capture):
         window.table = document.querySelector('.models-list');
         window.shownRows = () => [...table.querySelectorAll('.model-row')];
         window.check = table.querySelector('.model-head-check');
+        window.toolbar = document.querySelector('.models-toolbar');
         window.jump = () => window.scrollTo(0, document.body.scrollHeight);
         window.inView = line => line.getBoundingClientRect().top >= 0 &&
             line.getBoundingClientRect().bottom <= innerHeight + 1;
+        window.clearOfToolbar = line =>
+            inView(line) && line.getBoundingClientRect().top >= toolbar.getBoundingClientRect().bottom - 1;
         window.middle = () => window.scrollTo(0,table.offsetHeight/2);
         window.filled = () => shownRows().some(line => {
             const rect = line.getBoundingClientRect();
@@ -62,8 +65,10 @@ def test_provider_window_in_settings(ui_app, qtbot, ui_capture):
     qtbot.keyClick(view, Qt.Key.Key_Space)
     qtbot.keyClick(view, Qt.Key.Key_Home)
     qtbot.waitUntil(lambda: js("document.activeElement.parentNode.dataset.model") == form._models[0])
+    qtbot.waitUntil(lambda: js("clearOfToolbar(shownRows()[0])"))
     qtbot.keyClick(view, Qt.Key.Key_Space, modifier=Qt.KeyboardModifier.ShiftModifier)
     qtbot.waitUntil(lambda: js("check.getAttribute('aria-checked')") == "true")
+    ui_capture(card, "models-selection", delay=180)
     js("document.querySelector('.models-batch-bar button:nth-child(3)').click()")
     qtbot.waitUntil(lambda: len(form._disabled) == len(names))
     qtbot.waitUntil(lambda: js("shownRows()[0].dataset.enabled") == "false")
@@ -74,10 +79,21 @@ def test_provider_window_in_settings(ui_app, qtbot, ui_capture):
         qtbot.waitUntil(lambda: js("filled()"))
         ui_capture(card, f"models-mid-{width}", delay=120)
         assert js("document.body.scrollWidth <= innerWidth && shownRows().length < 60")
+        assert js("inView(toolbar)")
         js("jump()")
         qtbot.waitUntil(lambda: js("shownRows().at(-1).dataset.model") == form._models[-1])
         qtbot.waitUntil(lambda: js("inView(shownRows().at(-1))"))
         assert js("shownRows().at(-1).querySelector('.switch').getAttribute('aria-checked')") == "false"
         ui_capture(card, f"models-tail-{width}")
+    js("document.querySelector('.models-top').click()")
+    qtbot.waitUntil(lambda: js("scrollY < 1 && inView(document.querySelector('.pr-form-save'))"))
+    js("middle()")
+    qtbot.waitUntil(lambda: js("filled()"))
+    js("""
+        window.query = document.querySelector('.models-toolbar input');
+        query.value = 'example-0';
+        query.dispatchEvent(new Event('input'));
+    """)
+    qtbot.waitUntil(lambda: js("shownRows()[0].dataset.model === 'example-0000' && clearOfToolbar(shownRows()[0])"))
     card.show_provider_list()
     qtbot.waitUntil(lambda: not page._inner_scroll)

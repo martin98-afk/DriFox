@@ -559,7 +559,9 @@ class MessageSearchBar(QFrame):
         option = QStyleOption()
         option.initFrom(self)
         painter = QPainter(self)
-        self.style().drawPrimitive(QStyle.PE_Widget, option, painter, self)
+        style = self.style()
+        if style is not None:
+            style.drawPrimitive(QStyle.PrimitiveElement.PE_Widget, option, painter, self)
         painter.end()
         # 计数放不下时，方向键下方仍保留当前位置。与常规布局共用一条进度。
         if self.result_label.isHidden():

@@ -2669,10 +2669,11 @@ class MessageCard(SimpleCardWidget):
 
         if self._image_strip is None:
             self._image_strip = _SentAttachmentStrip(self)
-            self._image_strip_lay = self._image_strip.layout()
+            self._image_strip_lay = self._image_strip._flow
             self._image_strip_lay.setContentsMargins(2, 4, 2, 2)
             main = self.layout()
-            main.insertWidget(main.indexOf(self._footer_wrap), self._image_strip, 0, Qt.AlignTop)
+            assert isinstance(main, QVBoxLayout)
+            main.insertWidget(main.indexOf(self._footer_wrap), self._image_strip, 0, Qt.AlignmentFlag.AlignTop)
         self._image_strip.setMinimumHeight(self.IMAGE_STRIP_MIN_HEIGHT)  # 预留图片与布局边距，解码完成时不推移消息
         self._image_strip.show()
         job = AttachmentThumbnails(paths, fallback_content, self._image_strip.devicePixelRatioF() or 1.0)
@@ -2709,8 +2710,11 @@ class MessageCard(SimpleCardWidget):
         """同一卡片只解码一张原图。快速换图时保留最后一次点击，跨卡片也只弹一次。"""
         from .image_gallery import PreviewRead
 
+        owner = self.window()
+        if owner is None:
+            return
         token = object()
-        self.window()._message_preview_token = token
+        owner.__dict__["_message_preview_token"] = token
         self._preview_target = (token, source, data_uri, url)
         if self.__dict__.get("_preview_read") is None:
             self._preview_read = PreviewRead(source, data_uri)
@@ -2730,7 +2734,7 @@ class MessageCard(SimpleCardWidget):
             self._show_image_dialog(source, data_uri, url=url)
             return
         if image.isNull():
-            if url:
+            if url and not data_uri:
                 self._open_url_external(url)
             else:
                 from ..qt.info_bar import InfoBar
@@ -5416,7 +5420,7 @@ class MessageCard(SimpleCardWidget):
             elif bt == "image_ref":
                 # [A2] 落盘引用块：解析 persist 文件路径拼 file:/// 绝对 URL。
                 # 拼接与加载口径对齐既有 file:// 预览路径（card_viewers
-                # _decode_image_url_to_pixmap: file:// → toLocalFile；卡片
+                # _on_preview_image 将 file:// 还原成本地路径；卡片
                 # 页面 file:// 白名单直载），缺 file 字段回退占位。
                 ref = block.get("image_ref", {}) or {}
                 fname = str(ref.get("file", "") or "")
