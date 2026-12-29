@@ -28,6 +28,8 @@ from pathlib import Path
 def verify(
     artifacts: Path | None = None,
     *,
+    zero_desktop: bool = False,
+    zero_preview: bool = False,
     stream: bool = False,
     stress: bool = False,
     history: bool = False,
@@ -41,6 +43,8 @@ def verify(
     scenario=None,
     scenario_timeout: int = 65,
 ):
+    if zero_preview and (not scenario or zero_desktop):
+        raise ValueError("隔离预览仅用于独立的空配置验收")
     if sum((stream, stress, history, handoff, subagent, mailbox, team_mail, team, context, scenario is not None)) > 1:
         raise ValueError("不同场景需要分别验证")
     stream = stream or handoff or subagent or mailbox or team_mail or team or context
@@ -89,7 +93,7 @@ def verify(
             root / "observer/sitecustomize.py",
             (
                 "import os, sys\n"
-                'if os.path.basename(sys.argv[0]) == "main.py" and len(sys.argv) == 1:\n'
+                'if os.path.basename(sys.argv[0]) == "main.py" and sys.argv[1:] in ([], ["--zero-desktop"], ["--zero-preview"]):\n'
                 "    from tools.verify_zero_reload import _observe\n"
                 f"    _observe(stream={stream!r}, stress={stress!r}, history={history!r}, "
                 f"scenario={scenario is not None!r}, timeout={scenario_timeout!r})\n"
@@ -128,8 +132,13 @@ def verify(
             "PYTHONPATH": os.pathsep.join((str(root / "observer"), str(root))),
             "PYTHONUNBUFFERED": "1",
         }
+        command = [sys.executable, "main.py"]
+        if zero_preview:
+            command.append("--zero-preview")
+        elif zero_desktop:
+            command.append("--zero-desktop")
         run = subprocess.run(
-            [sys.executable, "main.py"],
+            command,
             env=env,
             cwd=root,
             stdout=subprocess.PIPE,
@@ -148,7 +157,7 @@ def verify(
             else:
                 result.rename(root / "mailbox-first.json")
             run = subprocess.run(
-                [sys.executable, "main.py"], env=env, cwd=root, stdout=subprocess.PIPE,
+                command, env=env, cwd=root, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, text=True, errors="replace", timeout=85,
             )
         if artifacts:
@@ -905,6 +914,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--artifacts", type=Path)
+    parser.add_argument("--zero-desktop", action="store_true", help="通过 Zero 桌面入口验证同一场景")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--stress", action="store_true", help="连续更新工具栏并检查旧控件回收和信号次数")
     mode.add_argument("--stream", action="store_true", help="发送消息，在收到回复期间修改输入区，同时验证本机 IM")

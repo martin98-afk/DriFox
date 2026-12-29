@@ -14,10 +14,14 @@ from plugins.conversation_engine.capabilities import model_meta
 
 
 @pytest.fixture(autouse=True)
-def _fresh():
+def _fresh(monkeypatch):
     from drifox_zero.capabilities import bootstrap
     from drifox_zero.capabilities.registry import CapabilityRegistry
 
+    from plugins.foundation.utils.config import Settings
+
+    # 无窗口时从当前配置快照取值，显式隔离其他测试留下的服务商。
+    monkeypatch.setattr(Settings.get_instance().llm_saved_providers, "value", {})
     CapabilityRegistry.reset_instance()
     bootstrap.reset_bootstrap()
     yield

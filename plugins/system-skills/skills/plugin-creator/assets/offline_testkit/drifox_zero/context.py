@@ -10,7 +10,7 @@ from types import FunctionType
 from typing import TYPE_CHECKING, Any, cast
 
 from .capabilities import catalog
-from .capabilities.pool import CapabilityDenied, CapabilityPool, _ServiceView, _guard_call
+from .capabilities.pool import CapabilityDenied, CapabilityPool, _guard_call, _ServiceView
 from .capabilities.registry import CapabilityRegistry
 from .capabilities.scope import PluginScope, TrialSetups
 
@@ -315,33 +315,29 @@ class Context:
     def _view(self, ids: Iterable[str], *, lookup: bool = False) -> CapabilityPool:
         if self._pool is not None:
             return self._pool
-        with self.registry._lock:
-            # 独立引擎的短依赖链按需取值。长清单、应用开放能力和受限分支沿用共享索引。
-            if (
-                isinstance(ids, tuple)
-                and 0 < len(ids) <= 4
-                and not self.registry.UNGATED
-                and all(cid.startswith("service.") for cid in ids)
-            ):
-                # 单项查找只保留最近的服务视图，不缓存原始实现。清单入口走上面的受限池。
-                if lookup and len(ids) == 1 and self.surface != "runtime":
+        registry, scope = self.registry, self._scope
+        with registry._lock:
+            # 单项查找复用最近的受限视图。已命中的服务 ID 无需再枚举或判定前缀。
+            if isinstance(ids, tuple) and not registry.UNGATED and 0 < len(ids) <= 4:
+                if lookup and len(ids) == 1 and scope.surface != "runtime":
                     cid = ids[0]
                     recent = self._last_service
                     if recent is not None and recent[0] == cid:
                         cached = recent[1]
-                        if (
-                            cached._grant is self._scope.grant
-                            and cached._surface_version == self.registry._surface_versions.get(self.surface, 0)
+                        if cached._grant is scope.grant and cached._surface_version == registry._surface_versions.get(
+                            scope.surface, 0
                         ):
-                            self.registry._ensure_open()
+                            registry._ensure_open()
                             return cached
-                    pool = _ServiceView.from_services(self.registry, self._scope, ids)
-                    entry = pool._providers.get(cid)
-                    if entry is not None and entry.publication is not None:
-                        self._last_service = (cid, pool)
-                    return pool
-                return _ServiceView.from_services(self.registry, self._scope, ids)
-            return self.registry._build_pool_locked(self.surface, None, self.name, ids, False, self._scope)
+                    if cid.startswith("service."):
+                        pool = _ServiceView.from_services(registry, scope, ids)
+                        entry = pool._providers.get(cid)
+                        if entry is not None and entry.publication is not None:
+                            self._last_service = (cid, pool)
+                        return pool
+                elif all(cid.startswith("service.") for cid in ids):
+                    return _ServiceView.from_services(registry, scope, ids)
+            return registry._build_pool_locked(self.surface, None, self.name, ids, False, scope)
 
     def get(self, key: str, default: Any = None) -> Any:
         cid = self._id(key)
@@ -451,12 +447,19 @@ class Context:
 
                 if child._pool is not None and child._scope.pending_setups is not None:
                     child._absent = tuple(cid for cid, binding in bindings if binding is None)
-                child._bound = {
-                    # 显式带上本上下文插件身份；不依赖内层服务包装器已注入的调用者。
-                    cid: _guard_call(ready[cid], check, published=True, caller=scope.plugin)
-                    for cid, binding in bindings
-                    if binding is not None and binding.publication is not None
-                }
+                bound = {}
+                for cid, binding in bindings:
+                    if binding is None or binding.publication is None:
+                        continue
+                    action = ready[cid]
+                    guarded = _guard_call(action, check, published=True, caller=scope.plugin)
+                    if binding.direct:
+                        from .capabilities.direct import inject as inject_direct
+
+                        with self.registry._lock:
+                            guarded = inject_direct(action, guarded, scope)
+                    bound[cid] = guarded
+                child._bound = bound
             child._ready = ready if self._pool is not None else None
             try:
                 with child._registration() as batch:

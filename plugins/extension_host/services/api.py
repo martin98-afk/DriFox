@@ -139,6 +139,26 @@ def _roots():
     )
 
 
+def _desktop_runtime():
+    from . import desktop_runtime
+
+    return exports(desktop_runtime, "steps", "reload_idle_ms", "prepare_indexes")
+
+
+def _ui_sources():
+    from . import ui_sources
+
+    return exports(
+        ui_sources, "animation_options", "resolve_animation", "validate_trial", "bundled_exists", "studio_resource"
+    )
+
+
+def _ui_startup():
+    from . import ui_startup
+
+    return exports(ui_startup, "plan", "load", "hold", "preview")
+
+
 def _tool_preflight():
     from ..loaders import tool_preflight
 
@@ -170,3 +190,6 @@ def register(services):
     services.interface("public", _public)
     services.interface("roots", _roots)
     services.interface("tool_preflight", _tool_preflight)
+    services.interface("desktop_runtime", _desktop_runtime)
+    services.interface("ui_startup", _ui_startup)
+    services.interface("ui_sources", _ui_sources)

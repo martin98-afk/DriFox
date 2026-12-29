@@ -118,6 +118,13 @@ def check_plugin(
     if not isinstance(components, dict):
         errors.append("components 必须是对象")
         components = {}
+    if "node_local" in data:
+        from ..node import validate_modules
+
+        try:
+            validate_modules(data)
+        except ValueError as exc:
+            errors.append(str(exc))
     if "frontend" in data:
         from ..frontend import Frontend
 

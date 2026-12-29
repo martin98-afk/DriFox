@@ -181,7 +181,13 @@ def _nested_calls():
 def _plugin_tool_loader():
     from ..loaders import plugin_tool_loader
 
-    return exports(plugin_tool_loader, "ensure_plugin_tool_watcher", "startup_steps")
+    return exports(plugin_tool_loader, "startup_steps", "registered_plugins", "align_enabled", "change_plugin")
+
+
+def _subscribe_reloads(callback):
+    from ..loaders.plugin_tool_loader import subscribe_reloads
+
+    return subscribe_reloads(callback)
 
 
 def _process_job():
@@ -361,6 +367,7 @@ def register(services):
     services.provide("sandbox_config", _sandbox_config)
     services.provide("teams", _teams)
     services.provide("templates", _templates)
+    services.provide("subscribe_reloads", _subscribe_reloads)
     services.interface("capability_delivery", _capability_delivery)
     services.interface("capability_embeddings", _capability_embeddings)
     services.interface("capability_experience", _capability_experience)

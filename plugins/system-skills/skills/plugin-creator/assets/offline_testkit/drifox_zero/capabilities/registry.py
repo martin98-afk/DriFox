@@ -50,7 +50,7 @@ class _TrialState(local):
 
 
 class _Entry:
-    __slots__ = ("provider", "owner", "experimental", "publication", "resolve_service")
+    __slots__ = ("provider", "owner", "experimental", "publication", "resolve_service", "direct")
 
     def __init__(self, provider: CapabilityProvider, owner: str, experimental: bool):
         self.provider = provider
@@ -58,6 +58,7 @@ class _Entry:
         self.experimental = experimental
         self.publication: ReferenceType | None = None
         self.resolve_service: Callable | None = None
+        self.direct = False
 
 
 class _ProviderBatch:
@@ -152,6 +153,7 @@ class CapabilityRegistry:
         self._audited: Set[Tuple[str, str, str]] = set()
         # 版本戳通知已发出的池按需刷新。缓存只淘汰能看见变更的规格。
         self._effects: dict[tuple[str, str], dict[Any, None]] = {}
+        self._direct_calls: WeakValueDictionary[tuple[str, str], WeakSet] | None = None
         self._entries_version: int = 0
         self._surface_versions: dict[str, int] = {}
         self._pool_specs: OrderedDict[tuple, PoolSpec] = OrderedDict()
@@ -359,6 +361,16 @@ class CapabilityRegistry:
 
     def _providers_changed(self, changed: dict[str, set[str]], full: set[str]) -> None:
         """一次提交只失效一次。旧键重定向同时通知原能力和新能力的使用者。"""
+        if self._direct_calls:
+            from .direct import revoke
+
+            for surface, ids in changed.items():
+                for cid in ids:
+                    revoke(self._direct_calls.pop((cid, surface), None))
+            if full:
+                for key in tuple(self._direct_calls):
+                    if key[1] in full:
+                        revoke(self._direct_calls.pop(key, None))
         self._entries_version += 1
         for surface, ids in changed.items():
             if not ids.isdisjoint(self.UNGATED):

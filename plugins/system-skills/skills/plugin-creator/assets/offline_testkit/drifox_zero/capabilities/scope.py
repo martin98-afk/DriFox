@@ -29,6 +29,7 @@ class Grant:
     """同一批池和已取出的函数共享上限。旧许可只收窄，闲置期间也不能漏掉一次撤权。"""
 
     ceiling: frozenset[str] | None = None
+    _direct_calls = None
 
 
 _generations = count(1)
@@ -37,13 +38,26 @@ _generations = count(1)
 class CleanupStack:
     """一次绑定只需清理动作，不分配整套插件授权、发布表和代号。"""
 
-    __slots__ = ("_callbacks", "_lock", "closed", "plugin")
+    __slots__ = ("_callbacks", "_lock", "_closed", "plugin", "_direct_calls")
 
     def __init__(self, plugin: str) -> None:
         self.plugin = plugin
-        self.closed = False
+        self._closed = False
+        self._direct_calls = None
         self._lock = threading.Lock()
         self._callbacks: dict[object, Callable[[], object]] = {}
+
+    @property
+    def closed(self):
+        return self._closed
+
+    @closed.setter
+    def closed(self, value):
+        self._closed = value
+        if value and self._direct_calls:
+            from .direct import revoke
+
+            revoke(self._direct_calls)
 
     def on_dispose(self, callback: Callable[[], object]) -> Callable[[], None]:
         """返回可提前执行的清理函数。手动释放与卸载并发时，只有一个调用方能取到动作。"""
@@ -179,6 +193,10 @@ class PluginScope(CleanupStack):
         self._previous.add(self.grant)
         for grant in self._previous:
             grant.ceiling = declared if grant.ceiling is None else grant.ceiling & declared
+            if grant._direct_calls:
+                from .direct import revoke
+
+                revoke(grant._direct_calls)
         self.grant = Grant()
 
     def close(self) -> None:
@@ -209,13 +227,9 @@ class BranchScope(PluginScope):
         self.source_bindings = parent.source_bindings
         self.dispose = parent.on_dispose(self.close)
 
-    @property
+    @CleanupStack.closed.getter
     def closed(self):
         return self._closed or self.parent.closed
-
-    @closed.setter
-    def closed(self, value):
-        self._closed = value
 
     @property
     def pending_setups(self):

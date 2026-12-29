@@ -64,6 +64,7 @@
     "service.tool_runtime:tool_names"
   ],
   "system_services": {
+    "implements": {"desktop.runtime": "desktop_runtime"},
     "root_files": {
       ".claude-plugin": "__manifest__",
       ".mcp.json": "mcp",
@@ -130,6 +131,7 @@
     "capabilities": [
       "services"
     ],
+    "component_probe.py": ["services"],
     "component_items.py": [
       "services"
     ],

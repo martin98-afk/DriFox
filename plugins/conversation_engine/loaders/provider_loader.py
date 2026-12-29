@@ -551,6 +551,9 @@ class ProviderWatcher:
         self._scanned_once = False
         self._last_py_files: set = set()
 
+    def registered_plugins(self) -> set[str]:
+        return _registered_sources(self._registry)
+
     def _py_files(self) -> set:
         """磁盘 providers/*.py 三元组集：(root_kind, plugin_name, py.name)。
 
@@ -871,6 +874,34 @@ class ProviderWatcher:
 
 _provider_watcher: Optional[ProviderWatcher] = None
 _provider_watcher_lock = threading.Lock()
+
+
+def registered_plugins() -> set[str] | None:
+    watcher = ensure_provider_watcher()
+    return watcher.registered_plugins() if watcher is not None else None
+
+
+def align_enabled() -> set[str]:
+    registry = ProviderRegistry.get_instance()
+    registry.ensure_loaded()
+    watcher = ensure_provider_watcher()
+    if watcher is not None:
+        watcher.scan_now()
+    return _registered_sources(registry)
+
+
+def _registered_sources(registry) -> set[str]:
+    return {s.removeprefix("plugin:") for s in registry.provider_sources() if s.startswith("plugin:")}
+
+
+def change_plugin(name: str, enabled: bool) -> bool:
+    watcher = ensure_provider_watcher()
+    if watcher is None:
+        return False
+    if enabled:
+        return watcher.reload_plugin(name) is not False
+    watcher.unload_plugin(name)
+    return True
 
 
 def ensure_provider_watcher() -> Optional[ProviderWatcher]:

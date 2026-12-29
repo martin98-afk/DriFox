@@ -322,34 +322,9 @@ class PluginHostService:
 
             # 记录初始化前的状态，用于判断是否为首次初始化
             was_initialized = pm.is_initialized()
-            # perf: 插件启动段子打点——拆黑盒 app_services_start 为
-            # plugin_scan / dir_signature / reload_agents 三段（纯打点零行为），
-            # 供 S2 裁决；dir_signature 段用运行时包装计时（实现体在
-            # plugin_manager.py，所有权在 #31，此处不改其文件）
             _scan_t0 = time.perf_counter()
-            _sig_total_ms = 0.0
-            _orig_sig = getattr(pm, "_plugins_dir_signature", None)
-            if _orig_sig is not None:
-
-                def _timed_dir_signature(*args, **kwargs):
-                    nonlocal _sig_total_ms
-                    _t0 = time.perf_counter()
-                    try:
-                        return _orig_sig(*args, **kwargs)
-                    finally:
-                        _sig_total_ms += (time.perf_counter() - _t0) * 1000
-
-                pm._plugins_dir_signature = _timed_dir_signature
-            try:
-                pm.initialize(app_data_dir)
-            finally:
-                if _orig_sig is not None:
-                    try:
-                        pm._plugins_dir_signature = _orig_sig
-                    except Exception:
-                        pass
+            pm.initialize(app_data_dir)
             logger.debug(f"[StartupMark] plugin_scan 耗时 {(time.perf_counter() - _scan_t0) * 1000:.0f}ms")
-            logger.debug(f"[StartupMark] dir_signature 耗时 {_sig_total_ms:.0f}ms")
 
             from drifox_zero.loaders.service_loader import start_services
 
@@ -397,7 +372,8 @@ class PluginHostService:
             else:
                 start_services(pm)
 
-            # 首个会话即可解析角色并执行 SessionStart 的技能配置。
+            # 首个会话开始前必须注册 hooks。只在同步加载失败时安排一次重试。
+            self._retry_agents = False
             if self._agent_manager is not None:
                 try:
                     _t_am = time.perf_counter()
@@ -407,10 +383,9 @@ class PluginHostService:
                         f"{(time.perf_counter() - _t_am) * 1000:.0f}ms"
                     )
                 except Exception as e:
+                    self._retry_agents = True
                     logger.error(f"[PluginHost] 同步段加载 agents/hooks 失败: {e}")
 
-            # 首次初始化时才需要全量重载智能体
-            # 后续窗口复用已有的 PluginManager/AgentManager 单例数据
             if eager:
                 from .loaders.runtime_component_loader import warmup_host_components
 
@@ -421,15 +396,6 @@ class PluginHostService:
                 self.finish_watcher_baseline()
                 self._notify_runtime_ready()
             elif not was_initialized:
-                # perf: [S1-B] reload_agents 延迟化（#36）：原同步段实测 172ms
-                # （#35 归因：首 agent 解析隐式触发插件工具全量冷加载，C 步已归位）。
-                # 挪入 deferred 队列（idle, 2s）后启动直减；消费方（欢迎页/命令
-                # 面板 agent 列表）由「计划一次」重载链与单例读时兜底补刷
-                # （先例 ：1452 主线程重载改计划一次）
-                self._reload_agents_deferred = True
-
-                # ── 非关键路径：延迟到窗口就绪后执行 ──
-                # 主题刷新、插件热更新监听、LSP 初始化不需要阻塞首帧显示
                 self._defer_non_critical_plugin_init(pm)
             else:
                 # ── 窗口重开场景：补启动插件热更新监听 ──
@@ -496,65 +462,40 @@ class PluginHostService:
         self._pm_for_deferred = pm
         queue = deferred_task_queue.DeferredTaskQueue()
         self._deferred_queue = queue
-        queue.register("reloader", self._deferred_register_reloaders, delay_ms=2000)
-        # perf: [S1-B] reload_agents 延迟任务（#36）：agents/hooks 全量重载挪出启动段；
-        # 放在 reloader 之后执行无强依赖（bind_runtime 只绑实例不读注册表），
-        # 但排在其后可保证重载器注册表先就绪（热更新链一致）
-        queue.register("reload_agents", self._deferred_reload_agents, delay_ms=2000)
-        queue.add_order_constraint("reloader", "reload_agents")
-        queue.register("themes", self._deferred_reload_themes, delay_ms=2000)
-        queue.register("watcher", self._deferred_start_watcher, delay_ms=2000)
-        queue.register("plugin_tools_rescan", self._deferred_rescan_plugin_tools, delay_ms=2000)
-        # register_async：服务商模块 import（openai 等重依赖）+ AST 审计实测
-        # 1.1s，同步跑会占主线程一个整段；与 runtime_components 同模式挪后台。
-        # 消费方经 ProviderRegistry.ensure_loaded 的加载中等待语义兜底，
-        # 不会读到半成品注册表。
-        queue.register_async("provider_warmup", self._deferred_warmup_providers, delay_ms=2000)
-        # runtime_components：11 组件全量扫描实测 7.4s（transports/openai_chat.py
-        # 单文件就 2.5s，其中 httpx 首次导入连带 click/pygments/urllib.request 1.6s）。
-        # 同步执行时整段无 yield，主线程硬冻结——改后台线程，主线程只投递。
-        queue.register_async("runtime_components", self._deferred_warmup_runtime_components, delay_ms=2000)
-        # 网络栈预热：与 warmup 无依赖，越早越好；httpx 首次导入从同步段挤出来
-        queue.register_async("net_preheat", self._deferred_preheat_http, delay_ms=0)
-        queue.register("runtime_ready", self._notify_runtime_ready, delay_ms=2000)
-        queue.register("lsp_init", self._deferred_init_lsp, delay_ms=2000)
-        queue.register("mcp_discover", self._deferred_discover_mcp, delay_ms=2000)
-        queue.register("mcp_connect", self._deferred_connect_mcp, delay_ms=2000)
+        self._schedule_deferred(queue)
+        queue.start()
 
-        # 保序约束（T14 代码证据）：
-        # 1) reloader → watcher：watcher 首轮扫描会触发热重载分类，需要 reloader
-        #    注册表已就绪（否则新插件识别路径缺 builtin 重载器）。
-        # 2) 运行时组件提交后再通知插件。
-        # 3) mcp_discover → mcp_connect：连接前必须先完成发现（发现结果决定连接目标）。
+    def _schedule_deferred(self, queue):
+        """在提交前计时，不读取或改写队列内部任务。"""
+        def schedule(name, callback, *, background=False, delay_ms=2000):
+            def timed():
+                start = time.perf_counter()
+                try:
+                    return callback()
+                finally:
+                    logger.debug(f"[PluginHost-Deferred] {name} 耗时 {(time.perf_counter() - start) * 1000:.0f}ms")
+
+            submit = queue.register_async if background else queue.register
+            submit(name, timed, delay_ms=delay_ms)
+
+        schedule("reloader", self._deferred_register_reloaders)
+        if getattr(self, "_retry_agents", False):
+            schedule("reload_agents", self._deferred_reload_agents)
+            queue.add_order_constraint("reloader", "reload_agents")
+        schedule("themes", self._deferred_reload_themes)
+        schedule("watcher", self._deferred_start_watcher)
+        schedule("plugin_tools_rescan", self._deferred_rescan_plugin_tools)
+        # 导入和审计在后台运行。消费者由 ensure_loaded 阻止读取半份注册表。
+        schedule("provider_warmup", self._deferred_warmup_providers, background=True)
+        schedule("runtime_components", self._deferred_warmup_runtime_components, background=True)
+        schedule("net_preheat", self._deferred_preheat_http, background=True, delay_ms=0)
+        schedule("runtime_ready", self._notify_runtime_ready)
+        schedule("lsp_init", self._deferred_init_lsp)
+        schedule("mcp_discover", self._deferred_discover_mcp)
+        schedule("mcp_connect", self._deferred_connect_mcp)
         queue.add_order_constraint("reloader", "watcher")
         queue.add_order_constraint("runtime_components", "runtime_ready")
         queue.add_order_constraint("mcp_discover", "mcp_connect")
-
-        # 逐项计时：定位队列内慢项（每项 yield 后单测耗时才有意义）
-        self._wrap_deferred_timings(queue)
-
-        logger.debug(f"[PluginHost-Deferred] 队列已注册 {len(queue._tasks)} 项（idle, delay=2000ms）")
-        queue.start()
-
-    def _wrap_deferred_timings(self, queue) -> None:
-        """给队列内每个任务包一层耗时计时（T31 改动3）。
-
-        包在 ``fn`` 外层而非改写各私有方法：计时是横切关注点，且队列任务名
-        与实际方法一一对应，日志可直接对号入座。
-        """
-        for task in queue._tasks.values():
-            inner = task.fn
-
-            def timed(_inner=inner, _name=task.name):
-                t0 = time.perf_counter()
-                try:
-                    _inner()
-                finally:
-                    logger.debug(f"[PluginHost-Deferred] {_name} 耗时 {(time.perf_counter() - t0) * 1000:.0f}ms")
-
-            task.fn = timed
-
-    # ── 延迟任务项（原 _do_deferred 内 10 个 try 块，逐块提取） ──
 
     def _deferred_register_reloaders(self):
         """内置组件 reloader 注册（幂等，进程一次 — 顶层注册表可能在
@@ -578,10 +519,7 @@ class PluginHostService:
         return registry
 
     def _deferred_reload_agents(self):
-        """[S1-B] 延迟执行 agents/hooks 全量重载（原 _init_plugin_system 同步段）。
-
-        幂等性：reload_agents 全量刷新（clear + 重装），mtime 缓存命中时 ~1ms。
-        """
+        """同步加载失败后重试一次。"""
         try:
             if self._agent_manager:
                 t0 = time.perf_counter()
@@ -627,12 +565,9 @@ class PluginHostService:
         try:
             from .dependencies import plugin_tool_loader
 
-            watcher = plugin_tool_loader.ensure_plugin_tool_watcher()
-            if watcher is not None:
-                # 启动对齐场景：注册集无差异时走快路径跳过（force=False），
-                # 避免与热更新 scan_now(force=True) 语义混用
-                watcher.scan_now(force=False)
-                self._observe_warmup({"tools": {name for name, items in watcher._loaded.items() if items}})
+            loaded = plugin_tool_loader.align_enabled()
+            if loaded is not None:
+                self._observe_warmup({"tools": loaded})
         except Exception as e:
             logger.error(f"[PluginHost] 插件工具启用状态对齐重扫失败: {e}")
 
@@ -641,15 +576,8 @@ class PluginHostService:
         （与工具插件并列；服务商核心数据在 UI 初始化前就绪）"""
         try:
             from .dependencies import provider_loader
-            from .dependencies import provider_registry
 
-            providers = provider_registry.ProviderRegistry.get_instance()
-            providers.ensure_loaded()
-            pwatcher = provider_loader.ensure_provider_watcher()
-            if pwatcher is not None:
-                pwatcher.scan_now()
-            sources = {s.removeprefix("plugin:") for s in providers.provider_sources() if s.startswith("plugin:")}
-            self._observe_warmup({"providers": sources})
+            self._observe_warmup({"providers": provider_loader.align_enabled()})
         except Exception as e:
             logger.error(f"[PluginHost] 服务商插件初始化失败: {e}")
 
@@ -3123,71 +3051,37 @@ class PluginHostService:
     # ------------------------------------------------------------------
 
     def _detect_unloaded_components(self, pm) -> Dict[str, List[str]]:
-        """扫描 manifest 声明 vs 运行时已注册，返回漏载组件 {插件名: [组件名]}
+        """启用列表和组件开关各取一次，跳过禁用、受阻和无法确定状态的组件。"""
+        from .component_probe import find_missing
 
-        只探测可轻量判定的精准型组件（tools/providers/ui）：
-        - runtime 系 7 类（storages/serializers/gateways/engines/model_adapters/
-          loop_policies/hook_policies）自带 5s 轮询自愈，无需重复探测；
-        - agents/hooks/commands 等全量/懒生效组件变更通常伴随插件级 changed，
-          走上方精准路径即可。
-        禁用插件跳过（其组件本就不该加载）。
-        """
-        missed: Dict[str, List[str]] = {}
-        try:
-            from .dependencies import base_settings
-
-            disabled_components = set(base_settings().disabled_plugin_components.value or [])
-        except Exception:
-            disabled_components = set()
-        for plugin in pm.list_plugins():
-            if not pm.is_enabled(plugin.name) or getattr(plugin, "load_blocked", False) is True:
-                continue
-            declared = {c for c, v in (plugin.components or {}).items() if v}
-            if not declared:
-                continue
-            # 组件级禁用（D9）不算漏载：加载链本就跳过它们，补载会被
-            # 再次跳过，白耗 rescan + reload（实测启动期 3 个禁用插件
-            # 被误补载一遍）。
-            declared = {c for c in declared if f"{plugin.name}:{c}" not in disabled_components}
-            if not declared:
-                continue
-            lack = [c for c in sorted(declared) if self._component_registered(plugin.name, c) is False]
-            if lack:
-                missed[plugin.name] = lack
-        return missed
+        return find_missing(pm.get_enabled_plugins(), pm.disabled_keys(), self._registration_probe())
 
     def _component_registered(self, plugin_name: str, comp: str) -> Optional[bool]:
-        """单组件运行时注册探测。True=已注册 False=未注册 None=无法判定（不补载）"""
-        try:
+        # 单插件重载失败后必须查实际保留的注册，不能复用之前的批量快照。
+        return self._registration_probe()(plugin_name, comp)
+
+    @staticmethod
+    def _registration_probe():
+        from .component_probe import make_probe
+        from .dependencies import frontend_plugins, plugin_tool_loader, provider_loader
+
+        def sources(comp):
+            loader = plugin_tool_loader if comp == "tools" else provider_loader
+            return loader.registered_plugins()
+
+        def single(name, comp):
             if comp == "services":
                 from drifox_zero.loaders.service_loader import is_loaded
 
-                return is_loaded(plugin_name)
-            if comp == "tools":
-                from .dependencies import plugin_tool_loader
-
-                watcher = plugin_tool_loader.ensure_plugin_tool_watcher()
-                if watcher is None:
-                    return None
-                if watcher._loaded.get(plugin_name):
-                    return True
-                # 兑底：_loaded 记忆失真时以注册表实际内容为准（对齐 unload_plugin 防御）
-                return any(reg.source == f"plugin:{plugin_name}" for reg in watcher._registry.list())
-            if comp == "providers":
-                from .dependencies import provider_loader
-
-                watcher = provider_loader.ensure_provider_watcher()
-                if watcher is None:
-                    return None
-                # ProviderWatcher 无自身记忆，以注册表实际内容为准（对齐 scan_now 语义）
-                return f"plugin:{plugin_name}" in watcher._registry.provider_sources()
+                return is_loaded(name)
             if comp == "ui":
-                from .dependencies import frontend_plugins
+                return bool(frontend_plugins and frontend_plugins.loaded(name))
+            return None
 
-                return bool(frontend_plugins and frontend_plugins.loaded(plugin_name))
-        except Exception as e:
-            logger.debug(f"[PluginHost] 组件注册探测失败: {plugin_name}/{comp}: {e}")
-        return None
+        def on_error(key, exc):
+            logger.debug(f"[PluginHost] 组件注册探测失败: {key}: {exc}")
+
+        return make_probe(sources, single, on_error)
 
     def _reload_all_subsystems(self, pm, result: dict, result_keys: tuple) -> dict:
         """全量重载所有子系统（设置面板「重载插件」显式语义，force_full=True）"""

@@ -383,7 +383,7 @@ def _protocol_dispatch():
 def _provider_loader():
     from ..loaders import provider_loader
 
-    return exports(provider_loader, "ensure_provider_watcher")
+    return exports(provider_loader, "registered_plugins", "align_enabled", "change_plugin")
 
 
 def _provider_profiles():

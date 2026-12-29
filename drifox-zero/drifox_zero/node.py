@@ -54,6 +54,7 @@ def _module_hash(worker, filename):
 
 def forward_local(service: str):
     """该入口对下游明确发布的普通操作作透明转发。保留 @ 开头的宿主请求。"""
+
     def mark(action):
         action.__zero_forward__ = service
         return action
@@ -84,8 +85,13 @@ def _binding(runtime, cid, parent=None):
     if parent is not None and not any(dep == cid and item is entry for dep, item in parent.dependencies):
         return None
     source = entry.publication()
-    if (source is None or source.plugin != service_owner(cid) or source.trial_entries is not None
-            or not source._live() or not source._dependencies_live()):
+    if (
+        source is None
+        or source.plugin != service_owner(cid)
+        or source.trial_entries is not None
+        or not source._live()
+        or not source._dependencies_live()
+    ):
         return None
     return source
 
@@ -120,9 +126,11 @@ def _routes(runtime, entry):
             filename = modules[export]
             if not isinstance(filename, str) or not _MODULE.fullmatch(filename):
                 continue
-            yield {
-                "operation": operation, "chain": [*chain, target], "file": filename, "outcome": outcome
-            }, [*scopes, leaf.scope], worker
+            yield (
+                {"operation": operation, "chain": [*chain, target], "file": filename, "outcome": outcome},
+                [*scopes, leaf.scope],
+                worker,
+            )
         return
 
 
@@ -141,7 +149,7 @@ def announce(runtime, entry, output):
             revoked = True
             try:
                 send({"zero": "revoke"})
-            except (BrokenPipeError, ValueError):
+            except BrokenPipeError, ValueError:
                 pass  # 宿主已经关闭管道
 
     with runtime.registry._lock:

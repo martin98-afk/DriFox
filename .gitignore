@@ -39,6 +39,7 @@ docs/perf/*
 !docs/perf/session-storage.md
 docs/plugins/*
 !docs/plugins/drifox-zero.md
+!docs/plugins/zero-desktop.md
 !docs/plugins/desktop-studio.md
 !docs/plugins/managed-extensions.md
 !docs/plugins/frontend.md

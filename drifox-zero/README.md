@@ -87,6 +87,112 @@ async def analyze(rows, node, swift):
 - `ServiceProject` 和 `PluginManager` 都接受 `runtimes`。键是插件名与清单运行时标识组成的元组，值是插件目录之外的可信可执行文件绝对路径。传入时按实例复制并绑定到该根目录，空字典拒绝所有外部运行时。省略时继续按 `DRIFOX_SERVICE_RUNTIMES` 逐目录检查。运行时授权不隔离插件对操作系统的访问。
 - DriFox 应用另有 [宿主开发命令](../docs/plugins/managed-extensions.md#不安装插件也能验证)。独立包不包含应用的 CLI、Qt 或示例目录。
 
+### 高频调用
+
+在 Python 插件激活时用 `fn = ctx["source:read"]` 保存本次注入的操作。独立宿主用 `fn = project.bind("read")`。同步服务可以直接 `fn(value)`，异步服务用 `await fn(value)`。绑定只省去反复查名，仍检查调用方、权限、服务代际和依赖。旧句柄在服务被替换或释放后失效。重载后重新绑定，或者始终用 `await project.call("read", value)` 跟随当前代。
+
+安装本地包后，运行 `python examples/bench_calls.py` 比较相同函数直接执行、持有句柄和按名称查找三条路径。每种输入预热后，交替测量 7 组各 20,000 次，输出每组平均耗时的中位数，单位为微秒。极短函数的权限检查可能超过计算本身。可在业务允许时用一次调用处理一组数据。
+
+### 可撤销的直接绑定
+
+Python 插件可用同一接口发布同步计算函数、通过 ctypes 取得的原生函数，以及内嵌 JavaScript 等运行时提供的可调用对象。引擎只依赖标准库。外部运行时和动态库由宿主或可信插件选择、加载和管理。固定参数、无需获知调用者身份且不会返回协程的同步服务适合 `direct`。
+
+```python
+from drifox_zero import Context, direct
+
+ctx = Context(name="prices")
+
+def empty():
+    pass
+
+def total(price, count):
+    return price * count
+
+stop = ctx.provide("total", direct(total))
+ctx.provide("ping", empty)
+calculate = ctx["prices:total"]
+assert calculate(50, 3) == 150
+stop()
+# 此后 calculate(50, 3) 抛出 PermissionError
+ctx.dispose()
+```
+
+普通的无参 Python 函数如果没有使用外部名字、闭包、嵌套代码或附加元数据，Zero 会自动为它选择直接绑定。带业务参数的服务由发布者显式声明。Python 函数保留固定形参和关键字调用，带默认值、可变参数、仅限关键字参数、异步函数和需要 `current_service_caller()` 的服务继续使用普通 `provide`。通过 `direct` 声明的函数在快速路径上不切换调用方上下文。不要用它进行基于调用方身份的授权，或返回需要延后复核的协程。
+
+以下示例需要宿主额外安装 `quickjs-ng`。函数在创建它的线程上同步执行。
+
+```python
+import quickjs
+from drifox_zero import Context, direct
+
+ctx = Context(name="math")
+runtime = quickjs.Context()
+multiply = runtime.eval("(a, b) => a * b")
+ctx.provide("multiply", direct(multiply, arity=2))
+assert ctx["math:multiply"](6, 7) == 42
+ctx.dispose()
+```
+
+其他运行时提供的可调用对象需要声明 0 到 64 个位置参数。原生库先按实际 ABI 配置参数和返回类型，再调用 `direct(library.total, arity=2)`。同进程代码共享宿主权限、线程和对象，适合可信模块。独立 Node、Swift 等 stdio 插件继续使用原有通信和进程管理流程，普通运行时授权不会自动变成进程内执行授权。
+
+绑定时核对权限、发布代际和传递依赖，调用时通过可撤销的函数引用执行原始实现。没有缓存业务结果。权限收窄、上游变化或作用域关闭时，已发出的引用切回普通校验路径，不能指向下一代。试载、运行时会话路由、绑定时存在回合快照或禁用了 GIL 时保留逐次检查。长循环应在本轮激活时取一次句柄，按名称查找、启动、跨进程往返及异步等待的时间单独计算。
+
+```bash
+python examples/bench_direct.py --check
+python examples/bench_direct.py --native --javascript --stdio --check
+```
+
+第二条命令需要 Unix 系统 C 编译器、`quickjs-ng` 和 Node。每项交替测量原始函数与通过 `ctx.inject` 获得的句柄，默认 31 组，每组 10 万次。中位数和 P95 均按各组平均耗时计算。`--check` 检查两项耗时比是否都不超过 2。单独输出未声明直接绑定的上下文服务和独立 Node 进程的往返耗时，这两项不计入同进程门槛。`--ordinary` 可以在没有 `direct` 接口的旧版本上复测同一套输入。
+
+### 在 Node 宿主执行已授权的纯函数
+
+此模式适用于可信、同步、无状态、耗时短的单文件函数。只能接收一个普通 JSON 值，不修改输入，不依赖进程环境、模块状态、文件或宿主 API。宿主和调用方共享引用，省去序列化和进程往返。模块会在宿主权限下运行，纯函数约定由开发者审核，**没有沙箱、独立超时或自动复制**。涉及鉴权、转换、日志、状态或其他副作用的中间步骤不得声明透明转发。需要这些语义的服务继续经 stdio 调用。
+
+1. 叶子插件照常声明 `service_process.stdio.runtime` 为 `node` 并发布操作。在清单顶层增加 `"node_local": {"double": "actions.mjs"}`。在 `services/actions.mjs` 中导出 `export function double(n) { return 2 * n }`。可用 Node 支持直接擦除类型的 `.mts`，上限 2 MiB。模块通过 data URL 加载，不使用相对导入。
+2. Python 入口须实际注入该服务。对于以下实现，授权操作是 `compute`。中间服务仅透传操作时使用 `@forward_local("service.client:run")`。引擎的 `frontend.mount` 已为绑定的业务入口声明转发，`@` 开头的宿主请求始终经原入口处理。
+
+```python
+from drifox_zero.node import local_action
+
+inject = ["service.math:double"]
+
+def apply(ctx):
+    double = ctx[inject[0]]
+
+    @local_action("compute", inject[0])
+    async def run(op, payload):
+        if op != "compute":
+            raise ValueError(op)
+        return await double(payload)
+
+    ctx.provide("run", run)
+```
+
+3. 使用 `zero run plugins/client --with-deps --runtime-for math=/absolute/path/to/node --jsonl --node-bindings` 启动专用子进程。用安装该包的 Python 执行 `from drifox_zero.node import BRIDGE` 取得随 wheel 分发的适配器路径。宿主自行保存审核后的完整链、文件名和 SHA-256。不要用启动时读取的文件自动给自身授权。
+
+```js
+const { connect } = require(bridgePath)
+const graph = connect(child, {
+  root: pluginsDirectory,
+  grants: {
+    compute: {
+      chain: ['service.client:run', 'service.math:double'],
+      file: 'actions.mjs', sha256: reviewedHash,
+    },
+  },
+})
+try {
+  const value = await graph.call('compute', 21)
+  console.log(value, graph.localRoutes())
+} finally {
+  graph.end()
+}
+```
+
+默认直接返回函数结果，执行失败时拒绝 Promise。如果分派器约定返回 `{success: true, value}` 或 `{success: false, error: 'ServiceError'}`，装饰器与授权须分别声明 `outcome=True`、`outcome: true`。本地执行失败不会重试。
+
+每个会话只绑定启动时的一代。引擎核对已发布的依赖和通过试载的代码快照，宿主另行核对审核摘要与实际加载字节。首条请求、尚有排队请求、未授权或版本不一致时沿用 JSONL。普通 `--jsonl` 不发送控制帧。会话关闭、进程退出或收到撤销通知时清空本地表。宿主主动撤权先调用 `graph.revoke()`，之后的请求仍通过原服务。更换插件或权限时建立新会话，关闭旧会话。需要逐次跨进程复核的服务请保留默认路径。
+
 ## 让两个插件通过服务协作
 
 ```python

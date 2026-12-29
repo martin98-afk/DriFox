@@ -15,61 +15,21 @@ _FLAG = "--drifox-startup-animation"
 _MAX_DURATION_MS = 6000
 
 
-def _eligible(plugin) -> bool:
-    from drifox_zero.plugin_deps import declared_of
-
-    # 动画先于运行时，不可依赖其他插件、第三方 deps 或宿主服务。
-    return (
-        plugin.plugin_type in ("system", "user")
-        and plugin.has_component(_COMPONENT)
-        and plugin.name == plugin.path.name
-        and not plugin.load_blocked
-        and not declared_of(plugin)
-        and not (plugin.path / "deps").exists()
-    )
-
-
 def animation_options() -> list[dict[str, str]]:
-    from .dependencies import plugin_display
-    from .dependencies import extensions_manager
+    from .dependencies import ui_sources
 
-    pm = extensions_manager()
-    options = [{"value": "off", "label": "关闭"}]
-    for plugin in pm.get_enabled_plugins():
-        if _eligible(plugin) and pm.is_component_enabled(plugin.name, _COMPONENT):
-            options.append(
-                {
-                    "value": f"{plugin.plugin_type}/{plugin.name}",
-                    "label": plugin_display.plugin_display_name(plugin.manifest) or plugin.name,
-                }
-            )
-    return options
+    return ui_sources.animation_options()
 
 
 def resolve_animation(settings) -> Path | None:
-    from .dependencies import extensions_manager
-    from drifox_zero.plugin_deps import PLUGIN_NAME_RE
-    from .dependencies import base_paths
-    from .dependencies import safe_mode
+    from .dependencies import ui_sources
 
-    kind, _, name = str(settings.ui_startup_animation.value).partition("/")
-    if safe_mode.is_safe_mode() or kind not in ("system", "user") or not PLUGIN_NAME_RE.fullmatch(name):
-        return None
-    if name in (settings.disabled_plugins.value or []) or f"{name}:{_COMPONENT}" in (
-        settings.disabled_plugin_components.value or []
-    ):
-        return None
-    # 系统默认项首次运行还没有 enabled 记录。用户插件必须已启用且明确选中。
-    if kind == "user" and name not in (settings.enabled_plugins.value or []):
-        return None
-    pm = extensions_manager()
-    root = pm._SYSTEM_PLUGIN_DIR if kind == "system" else base_paths.get_app_data_dir() / pm._USER_PLUGIN_DIR_NAME
-    directory = root / name
-    entry = directory / _COMPONENT / "__init__.py"
-    if not entry.is_file() or not entry.resolve().is_relative_to(root.resolve()):
-        return None
-    plugin = pm._scan_one_plugin_dir(directory, kind, activate=False)
-    return entry.resolve() if plugin and _eligible(plugin) else None
+    return ui_sources.resolve_animation(
+        settings.ui_startup_animation.value,
+        settings.disabled_plugins.value,
+        settings.disabled_plugin_components.value,
+        settings.enabled_plugins.value,
+    )
 
 
 class StartupAnimation:

@@ -6,6 +6,7 @@ from .distribution import configure
 
 if TYPE_CHECKING:
     from .async_lifecycle import AsyncFork, UpdateSupersededError, run, standalone_loop
+    from .capabilities.direct import direct
     from .context import Context, Fork, Service
     from .manager import PluginManager
     from .project import ServiceProject
@@ -19,12 +20,17 @@ __all__ = [
     "ServiceProject",
     "UpdateSupersededError",
     "configure",
+    "direct",
     "run",
     "standalone_loop",
 ]
 
 
 def __getattr__(name):
+    if name == "direct":
+        from .capabilities.direct import direct
+
+        return direct
     if name in {"AsyncFork", "UpdateSupersededError", "run", "standalone_loop"}:
         from . import async_lifecycle
 

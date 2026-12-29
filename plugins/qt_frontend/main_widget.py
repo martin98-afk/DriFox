@@ -1376,8 +1376,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self.destroyed.connect(self._disconnect_singleton_connections)
         # 批4：窗口销毁 → 队列停止（未执行 critical 丢弃 + warning）
         self.destroyed.connect(self._deferred_queue.stop)
-        # 需要在 super().__init__() 之前初始化所有依赖项
-        self.homepage = homepage  # 必须在 super() 之前设置，供 backend.initialize 使用
         self.cfg = base_settings()
         # 多窗口隔离：窗口创建时刻的模型选择快照。
         # 回退链只能用这份快照，不能读实时全局 —— llm_selected_model 的语义是
@@ -4654,13 +4652,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 不能假设本方法返回即就绪。
         """
         from .ui_plugin_registry import UIPluginRegistry
-        from .dependencies import extensions_manager
+        from .dependencies import ui_startup
 
-        pm = extensions_manager()
-        if not pm.is_initialized():
-            if on_done:
-                on_done()
-            return
         registry = UIPluginRegistry.get_instance()
 
         # 🛡️ 多窗口隔离：如果注册表中已有插件（被其他窗口加载），跳过重复加载。
@@ -4674,18 +4667,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 on_done()
             return
 
-        plugin_dirs = []
-        enabled_names = {p.name for p in pm.get_enabled_plugins()}
-        for plugin in pm.iter_load_order():
-            if plugin.name not in enabled_names:
-                continue
-            if plugin.load_blocked or plugin.disabled_by_user:
-                continue
-            # D9：ui 组件被整类停用的插件不挂载其界面扩展
-            if not pm.is_component_enabled(plugin.name, "ui"):
-                continue
-            if plugin.has_component("ui"):
-                plugin_dirs.append((plugin.name, plugin.path))
+        plugin_dirs = ui_startup.plan()
         logger.info(f"[MainWidget] Found {len(plugin_dirs)} UI-enabled plugins: {[p[0] for p in plugin_dirs]}")
         # 欢迎卡挂起：分帧装载期每个带 welcome_tab 的插件都会 invalidate+reschedule，
         # 实测启动期欢迎卡整卡重建 6 次（每次 _clear_chat_area+WebView 重建）。
@@ -4696,51 +4678,22 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._load_ui_plugins_step(plugin_dirs, 0, 0, on_done)
 
     def _hold_deferred_for_plugin_load(self) -> None:
-        """UI 插件装载期暂停插件宿主的延迟队列。
+        """窗口中途关闭时也要释放后台预热。"""
+        from .dependencies import ui_startup
 
-        两边都要 import 插件模块，而 Python 的 import 锁是进程级的：后台
-        runtime_components warmup 导入模块时，主线程的 load_plugin 会整段
-        阻塞——实测让帧后等 3.3s，且恢复时刻精确等于 warmup 结束，把并行
-        变成了串行 + 额外等待。错峰后装载独占主线程，warmup 在装载完成后
-        接着跑（那时界面已可用，后台慢几秒无感）。
-        """
         try:
-            from .dependencies import host_service
-
-            svc = host_service()
-            # 上下文策略（context_tiers / budget_resolvers）是对话主链路依赖，
-            # 必须早于任何一轮请求就绪；暂停队列会连它们一起推后，实测装载期
-            # 首次请求因此降级为「全量发送」。
-            # perf: (#6b) 预热线程（heavy-import-preload）已提前预热这两组件，
-            # 此处 wait_done=True 等扫描完成：后台已完成则秒回；预热线程未跑成
-            # （stamp 未命中）则本线程同步自扫（兜底，与旧同步语义等价）；
-            # 最坏等 2s（后台被拖慢时）后继续，registry 随后台完成自动就绪。
-            try:
-                from .dependencies import extensions_components
-
-                extensions_components.warmup_component("context_tiers", wait_done=True, timeout=2.0)
-                extensions_components.warmup_component("budget_resolvers", wait_done=True, timeout=2.0)
-            except Exception as e:
-                logger.warning(f"[MainWidget] 上下文策略预注册失败（继续装载）: {e}")
-            # provider_warmup 一并挂起：它在后台 import 服务商模块，与装载链
-            # 争 Python import 锁（同 runtime_components 当初的 3.3s 事故）
-            svc.pause_deferred(
-                "ui_plugin_load", only=["runtime_components", "net_preheat", "provider_warmup"]
-            )
-            # 步进链是单发定时器：窗口销毁后收口分支不会再跑，必须另有释放路径，
-            # 否则应用级队列被永久暂停（其它窗口的启动任务全部卡死）
-            self.destroyed.connect(lambda *_: svc.resume_deferred("window_destroyed"))
-        except Exception as e:
-            logger.warning(f"[MainWidget] 暂停延迟队列失败（不影响装载）: {e}")
+            release = ui_startup.hold()
+            self._release_ui_load = release
+            self.destroyed.connect(lambda *_: release())
+        except Exception as exc:
+            self._release_deferred_after_plugin_load()
+            logger.warning(f"[MainWidget] 暂停延迟队列失败（继续装载）: {exc}")
 
     def _release_deferred_after_plugin_load(self) -> None:
-        """装载收口：恢复被 _hold_deferred_for_plugin_load 挂起的队列（幂等）"""
-        try:
-            from .dependencies import host_service
-
-            host_service().resume_deferred("ui_plugin_load_done")
-        except Exception as e:
-            logger.warning(f"[MainWidget] 恢复延迟队列失败: {e}")
+        release = getattr(self, "_release_ui_load", None)
+        self._release_ui_load = None
+        if release:
+            release()
 
     def _load_ui_plugins_step(
         self, plugin_dirs, idx: int, loaded: int, on_done=None, frame_spent: float = 0.0, yield_at: float = 0.0
@@ -4775,9 +4728,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         t0 = time.perf_counter()
         ok = False
         try:
-            from .dependencies import extensions_manager
+            from .dependencies import ui_startup
 
-            ok = extensions_manager().load_ui_if_current(name, path)
+            ok = ui_startup.load(name, path)
         except Exception as e:
             logger.error(f"[MainWidget] UI 插件 {name} 装载失败: {e}")
         cost_ms = (time.perf_counter() - t0) * 1000
@@ -11891,17 +11844,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
         OpenAIChatToolWindow._tool_reload_notice_registered = True
         try:
-            from .dependencies import plugin_tool_loader
+            from .dependencies import subscribe_tool_reloads
 
-            watcher = plugin_tool_loader.ensure_plugin_tool_watcher()
-            if watcher is None:
-                # watcher 未就绪（watchfiles 未安装等）→ 解除注册，下次窗口再试
-                OpenAIChatToolWindow._tool_reload_notice_registered = False
-                return
             if tool_window._tool_reload_notice_bridge is None:
                 tool_window._tool_reload_notice_bridge = _ToolReloadNoticeBridge()
                 tool_window._tool_reload_notice_bridge.notified.connect(OpenAIChatToolWindow._on_tool_reload_notice)
-            watcher.on_tools_reloaded(tool_window._tool_reload_notice_bridge.reloaded.emit)
+            if not subscribe_tool_reloads(tool_window._tool_reload_notice_bridge.reloaded.emit):
+                OpenAIChatToolWindow._tool_reload_notice_registered = False
+                return
             logger.debug("[ToolReloadNotice] 工具热重载风险通知监听已注册")
         except Exception as e:
             logger.warning(f"[ToolReloadNotice] 注册热重载监听失败: {e}")
@@ -25676,8 +25626,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if skip_focused is not None and not bool(skip_focused.value):
             # 配置关闭「窗口在焦点时不通知」：不再看焦点/前台，直接通知
             return True
-        # 独立应用启动时 homepage 是从未显示的 FakePage。聊天页已挂到标签管理器，
-        # 应检查它实际所属的顶层窗口，否则前台也会被误判为隐藏。
+        # 以聊天页实际所属的顶层窗口判断焦点。
         window = self.window()
         if window is None or not window.isVisible() or window.isMinimized():
             return True

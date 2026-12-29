@@ -1,0 +1,39 @@
+# 在原生 Qt 桌面运行 Zero 装配入口
+
+三个命令都从 DriFox 仓库根目录执行。Windows 请使用对应虚拟环境的 Python。
+
+| 启动命令 | 用途 | 数据与单实例 |
+| --- | --- | --- |
+| `.venv/bin/python main.py` | 默认原生桌面 | 沿用原有配置和窗口 |
+| `.venv/bin/python main.py --zero-preview` | 单独开一个原生窗口试用 | 预览数据在 `~/.drifox-zero-preview`，单实例名为 `DrifoxZeroPreview` |
+| `.venv/bin/python main.py --zero-desktop` | 用原配置运行新装配入口 | 复用默认数据路径、用户插件和 `Drifox` 单实例名 |
+
+两个入口都使用原版 PyQt5 的标签管理器、历史侧栏、工作台、消息卡、输入区和设置页。预览不迁移原配置、历史、密钥或用户插件，第一次启动会看到欢迎页。预览只隔离 DriFox 的应用数据路径和单实例名，文件系统、外部工具、系统凭据和操作系统权限仍由当前用户共享。不要把它当作执行不可信插件的沙箱。
+
+需要用原有历史时，先正常退出原桌面，再从相同目录以 `--zero-desktop` 启动。原应用开启单实例时，同名实例会转交给已有窗口。若关闭了单实例，仍需避免用两个实例同时操作同一个数据库或 IM 网关。恢复默认入口只需退出后不带参数启动。
+
+## 装配和所有权
+
+1. `main.py` 在第一次插件发现之前选定分发模式。`--zero-preview` 和 `--zero-desktop` 共用 `zero-desktop` 模式。引擎用 `system_services.entries` 找到 `zero_desktop`。
+2. 装配插件仅在 `system_services.uses` 声明 `frontend.desktop`、`desktop.runtime`。它不导入 Qt、模型、存储或宿主单例。任一契约没有实现都会在构造窗口前报错。原入口和新入口共用同一套实现，原入口继续由 Qt 启动。
+3. `qt_frontend` 实现 `frontend.desktop`，持有事件循环、真实主窗口、分帧调度和回收。首个会话直接绑定标签管理器。工具重载提醒只需 `service.tool_runtime:subscribe_reloads`。
+4. `extension_host` 实现 `desktop.runtime`，只提供分步启动、重载空闲时长和索引准备。首个会话需要的智能体和钩子同步加载，失败才入队重试。服务商及上下文策略在宿主预热，Qt 不再发起第二套扫描。
+5. `service.extension_host:ui_startup` 负责启动计划、加载前复核、错开后台导入和作用域预览。挂载结束与窗口销毁共用幂等释放函数。`ui_sources` 管理动画来源、草稿校验和内置制作资源。插件市场的启停通过 `apply_component_state` 在宿主完成清理和广播。
+6. 工具和模型插件各自持有 watcher。宿主只取来源集合、对齐结果和装卸结果。每轮组件差异探测只读取一次启用集合、禁用键和对应注册来源，不跨轮缓存。探测异常按未知处理。工具等待按当前回合所见的注册项判断是否取消，不会因其他会话仍持有旧版本而一直占用订阅。
+7. 技能的命名空间按启用的技能源解析，指定来源不可用时不回退到同名的其他插件。存储退出只调用历史模块的提交和未写入数据接口，保留失败重试与下次启动恢复。
+
+## 复验
+
+```bash
+QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/plugins/test_zero_desktop.py tests/core/test_plugin_host_component_diff.py
+QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q drifox-zero/tests -rs
+.venv/bin/python tools/verify_zero_desktop.py
+.venv/bin/python tools/verify_zero_reload.py --zero-desktop --stress --artifacts .perf_out/zero-desktop/stress
+.venv/bin/python tools/verify_zero_reload.py --zero-desktop --stream --artifacts .perf_out/zero-desktop/stream
+```
+
+`verify_zero_desktop.py` 在临时分发副本中启动三个隔离的离屏 Qt 进程，按标识比较已发现和启用的插件、工具、服务商、界面命令、设置卡、工作台和已发布服务。它检查实际数据目录和主要控件位置，并比较 1220 × 800 首屏与 820 × 640 草稿页截图。原始记录和图片默认输出到 `.perf_out/zero-desktop/parity/`。差异探测计时为启动完成后的 50 次采样，不代表整机启动时间。
+
+`verify_zero_reload.py` 每次只运行一个场景。不加场景参数检查界面更新、错误回滚、服务绑定与状态恢复。还可分别传入 `--history`、`--context`、`--team`、`--team-mail`、`--subagent`、`--mailbox` 和 `--handoff`。启动的是真实应用和本地测试服务，使用临时会话、模拟模型响应与本机 IM，测试不操作用户现有窗口。WASI 场景需要[单独配置运行时](managed-extensions.md)。
+
+空配置下，`system-team` 和 `capability-manager` 的工具分别受团队开关和 AI 接管开关约束。差异探测会把清单声明但未注册的工具列在 `probe.missing` 中。该字段是补载候选列表，不能直接用来统计功能丢失。不得为了消除提示强行启用这些工具。

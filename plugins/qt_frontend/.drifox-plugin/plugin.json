@@ -62,11 +62,13 @@
     "service.extension_host:builtin_reloaders",
     "service.extension_host:capabilities",
     "service.extension_host:component_items",
-    "service.extension_host:components",
+    "service.extension_host:desktop_runtime",
     "service.extension_host:host",
     "service.extension_host:host_service",
     "service.extension_host:inspect",
     "service.extension_host:manager",
+    "service.extension_host:ui_sources",
+    "service.extension_host:ui_startup",
     "service.extension_host:plugin_config_registry",
     "service.extension_host:plugin_config_store",
     "service.extension_host:plugin_display",
@@ -133,7 +135,7 @@
     "service.tool_runtime:mcp_clients",
     "service.tool_runtime:mcp_lsp_safety",
     "service.tool_runtime:mcp_recovery",
-    "service.tool_runtime:plugin_tool_loader",
+    "service.tool_runtime:subscribe_reloads",
     "service.tool_runtime:registry",
     "service.tool_runtime:results",
     "service.tool_runtime:sandbox",
@@ -154,7 +156,7 @@
     "session.title.commit"
   ],
   "system_services": {
-    "modes": ["desktop", "ui-preview"],
+    "modes": ["desktop", "ui-preview", "zero-desktop"],
     "entries": {
       "desktop": "launch",
       "ui-preview": "preview"
@@ -889,6 +891,7 @@
       "PyQt5.QtWidgets:QToolButton", "PyQt5.QtWidgets:QCheckBox", "PyQt5.QtWidgets:QFrame"
     ],
     "implements": {
+      "frontend.desktop": "run_desktop",
       "frontend.plugins": "frontend_plugins",
       "frontend.appearance": "frontend_appearance",
       "frontend.identity": "identity",

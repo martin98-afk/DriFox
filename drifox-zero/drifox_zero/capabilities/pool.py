@@ -369,6 +369,10 @@ class CapabilityPool(Mapping):
             current = self._legacy_providers.get(legacy) if legacy else self._providers.get(cap_id)
             if current is not binding:
                 raise CapabilityDenied(self._plugin, cap_id, self._declared, reason="replaced")
+            if not legacy and self._registry is not None and getattr(binding, "direct", False) and check is not None:
+                from .direct import bind
+
+                value = bind(self, cap_id, binding, value, check)
             return self._values.setdefault(key, value)
 
     def _access_check(self, legacy: str, cap_id: str, binding) -> Callable[[], None]:
@@ -596,8 +600,9 @@ class CapabilityPool(Mapping):
     def search(self, query: str, *, limit: int = 12) -> list[dict]:
         from .metadata import search
 
-        return [{**item, "status": self.status(item["id"])}
-                for item in search(query, surface=self._surface, limit=limit)]
+        return [
+            {**item, "status": self.status(item["id"])} for item in search(query, surface=self._surface, limit=limit)
+        ]
 
     def example(self, cap_id: str, operation: str = "") -> str:
         contract = self.describe(cap_id).get("contract", {})

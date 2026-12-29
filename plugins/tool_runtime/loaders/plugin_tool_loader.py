@@ -621,6 +621,43 @@ def load_plugin_tools(
     return loaded
 
 
+def subscribe_reloads(callback) -> bool:
+    watcher = ensure_plugin_tool_watcher()
+    if watcher is None:
+        return False
+    watcher.on_tools_reloaded(callback)
+    return True
+
+
+def registered_plugins() -> set[str] | None:
+    watcher = ensure_plugin_tool_watcher()
+    return watcher.registered_plugins() if watcher is not None else None
+
+
+def align_enabled() -> set[str] | None:
+    watcher = ensure_plugin_tool_watcher()
+    if watcher is None:
+        return None
+    watcher.scan_now(force=False)
+    return watcher.loaded_plugins()
+
+
+def change_plugin(name: str, enabled: bool, *, incremental=False, notify=False) -> bool:
+    """重载、注销和通知归属同一个工具加载器，调用方不持有 watcher。"""
+    watcher = ensure_plugin_tool_watcher()
+    if watcher is None:
+        return False
+    if not enabled:
+        watcher.unload_plugin(name)
+        return True
+    options = {"incremental": True} if incremental else {}
+    if watcher.reload_plugin(name, **options) is False:
+        return False
+    if notify:
+        watcher._notify_reloaded()
+    return True
+
+
 def startup_steps():
     from ..toolkit import startup_tool_steps
 
@@ -813,6 +850,18 @@ class PluginToolWatcher:
         # 用途：UI 弹风险通知等。仅 watcher 轮询路径触发，
         # 显式 scan_now()（启动对齐 / 插件启停）不触发——那些场景用户已知情。
         self._reload_listeners: List[Callable[[], None]] = []
+
+    def loaded_plugins(self) -> set[str]:
+        """只报告已实际注册工具的插件，供启动回执使用。"""
+        return {name for name, items in self._loaded.copy().items() if items}
+
+    def registered_plugins(self) -> set[str]:
+        """按工具来源补齐其他路径直接写入注册表的条目。"""
+        names = self.loaded_plugins()
+        for tool in self._registry.list():
+            if isinstance(tool.source, str) and tool.source.startswith("plugin:"):
+                names.add(tool.source.removeprefix("plugin:"))
+        return names
 
     def _align_enabled(self, cleanup: ExitStack) -> None:
         """启动对齐只处理来源差异。保留导入时已经注册的工具、能力池与过滤器。"""

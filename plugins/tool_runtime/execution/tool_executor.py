@@ -1376,9 +1376,21 @@ class ToolExecutor:
         events = (hook_context or {}).get("_session_events")
         if events and events.sid == session_id and plugin_name in events.state:
             ctx["turn_local"] = events.state[plugin_name][1]
-        # 排队中的工具在获得共享资源后仍须检查本轮是否已取消。
-        if getattr(reg, "metadata", {}).get("cancellable") and (cancelled := (hook_context or {}).get("_cancelled")):
-            ctx["is_cancelled"] = lambda: cancelled() or not self.is_valid()
+        if getattr(reg, "metadata", {}).get("cancellable"):
+            from ..toolkit.registry import ToolRegistry
+
+            # 另一会话可能仍持有旧入口，不能等整份旧能力池销毁才结束本次等待。
+            # get 按当前回合读取，固定旧版本的会话和未改动的入口不受新版本影响。
+            cancel_request = ctx.get("is_cancelled") or (hook_context or {}).get("_cancelled")
+
+            def should_cancel():
+                return (
+                    (callable(cancel_request) and cancel_request())
+                    or not self.is_valid()
+                    or ToolRegistry.get_instance().get(reg.name) is not reg
+                )
+
+            ctx["is_cancelled"] = should_cancel
             if events and events.sid and events.sid != session_id:
                 return lambda: ToolResult(False, error="工具调用会话上下文不一致，操作已取消")
 

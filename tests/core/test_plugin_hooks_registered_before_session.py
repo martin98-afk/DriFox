@@ -14,7 +14,7 @@ agents+hooks 全量 reload 原先排在 PluginHostService 的 idle 延迟队列�
    AgentManager，于是表现为「有技能列表但没有智能体清单」。
 
 修复：_init_plugin_system 在 PluginManager 扫描后同步 reload_agents（冷 243ms），
-idle 队列那条保留（幂等热跑 10ms）。本文件锁定「同步段确实调用了 reload_agents」
+idle 队列仅在同步加载失败时重试。本文件锁定「同步段确实调用了 reload_agents」
 以及「调用后两个清单的数据源都已就绪」。
 """
 
@@ -176,6 +176,7 @@ def test_plugin_host_reloads_agents_in_sync_phase(monkeypatch):
     host._start_plugin_watcher = lambda: None
     host._init_plugin_system()
     assert calls == ["reload_agents"]
+    assert host._retry_agents is False
 
 
 def test_plugin_host_survives_reload_failure(monkeypatch):
@@ -214,3 +215,4 @@ def test_plugin_host_survives_reload_failure(monkeypatch):
     host._defer_non_critical_plugin_init = lambda _pm: deferred_calls.append("deferred")
     host._init_plugin_system()
     assert deferred_calls == ["deferred"]
+    assert host._retry_agents is True

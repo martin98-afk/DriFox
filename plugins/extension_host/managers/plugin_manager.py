@@ -947,6 +947,9 @@ class PluginManager:
         一轮遍历同时取得目录与清单元数据。原子保存可能保留长度和修改时间，
         还需核对文件身份和状态变更时间。定向重扫始终重读清单。
         """
+        from time import perf_counter
+
+        start = perf_counter()
         roots = [self._SYSTEM_PLUGIN_DIR]
         if self._app_data_dir:
             roots.append(self._app_data_dir / self._USER_PLUGIN_DIR_NAME)
@@ -983,6 +986,7 @@ class PluginManager:
         if not include_mtime:
             # 设置同步可能只改变禁用集合或同名覆盖规则。持久化发现缓存会重放门禁，无需随设置作废。
             sig.append((self._allow_user_override(), frozenset(self._get_disabled_set())))
+        logger.debug(f"[StartupMark] dir_signature 耗时 {(perf_counter() - start) * 1000:.0f}ms")
         return (*sig, tuple(manifests))
 
     # ============================================================
@@ -1936,12 +1940,7 @@ class PluginManager:
         try:
             from ..dependencies import plugin_tool_loader
 
-            watcher = plugin_tool_loader.ensure_plugin_tool_watcher()
-            if watcher is not None:
-                if enabled:
-                    watcher.reload_plugin(name)
-                else:
-                    watcher.unload_plugin(name)
+            plugin_tool_loader.change_plugin(name, enabled)
         except Exception as e:
             logger.warning(f"[PluginManager] 插件工具重扫失败: {e}")
 

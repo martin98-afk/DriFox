@@ -8,7 +8,7 @@
 
 跨语言界面可以从 [TypeScript、JavaScript 与 Swift 原生界面示例](managed-extensions.md#用目标语言直接开发界面) 开始。独立引擎负责 stdio 协议，宿主前端负责控件和可信原生视图的生命周期。
 
-`main.py` 与 `cli.py` 负责指定分发根和选择入口。桌面进程在加载插件前还处理 macOS 分配器、日志隐私设置和多进程引导。`drifox_zero.application.launch` 从清单里找到对应的服务入口，调用 `desktop`、`cli` 或 `ui-preview`。运行时只依赖标准库的引擎可以单独安装，见[独立运行示例](../../drifox-zero/README.md)。
+`main.py` 与 `cli.py` 负责指定分发根和选择入口。桌面进程在加载插件前还处理 macOS 分配器、日志隐私设置和多进程引导。`drifox_zero.application.launch` 从清单里找到对应的服务入口，调用 `desktop`、`zero-desktop`、`cli` 或 `ui-preview`。运行时只依赖标准库的引擎可以单独安装，见[独立运行示例](../../drifox-zero/README.md)。
 
 | 位置 | 负责的工作 |
 | --- | --- |
@@ -23,6 +23,8 @@
 | `plugins/cli/` | 命令行入口、单次执行和无窗口服务进程 |
 | `plugins/frontend-gateway/` | 会话协议的标准输入输出和本机 HTTP 传输、客户端库 |
 | `plugins/system-im/` | 取用会话能力，管理网关实例，向具体平台插件提供服务 |
+
+高频 Python 操作可在插件激活时取出受保护的服务句柄。独立宿主支持 `ServiceProject.bind`。对不需要调用者身份的可信同步服务，见 [可撤销的直接绑定](../../drifox-zero/README.md#可撤销的直接绑定)。Node 宿主若要让受信的纯函数和宿主同进程运行，须单独授权具体调用链与源码版本。见 [高频调用](../../drifox-zero/README.md#高频调用)。DriFox 默认的跨语言授权只适用于独立进程。
 
 ### 谁可以调用什么
 
@@ -76,7 +78,7 @@
 
 ### 替换前端
 
-入口在首次发现插件前调用 `configure(root, mode=...)`。Qt 插件的 `system_services.modes` 只包含 `desktop` 和 `ui-preview`。命令行以 `cli` 模式启动，即使分发目录保留了 Qt 源码，也不加载该前端。服务声明中的 `ui` 表示能力池的调用范围，后台运行时也可以访问其中的会话和事件服务。
+入口在首次发现插件前调用 `configure(root, mode=...)`。Qt 插件的 `system_services.modes` 包含 `desktop`、`zero-desktop` 和 `ui-preview`。`zero-desktop` 通过两个 Zero 契约装配原生 Qt 与扩展宿主，见[独立预览与验证](zero-desktop.md)。命令行以 `cli` 模式启动，即使分发目录保留了 Qt 源码，也不加载该前端。服务声明中的 `ui` 表示能力池的调用范围，后台运行时也可以访问其中的会话和事件服务。
 
 `foundation` 提供线程、定时器及事件派发。Qt 入口负责安装事件循环适配器，由 `qt_frontend/session_client.py` 将会话事件转为 Qt 信号。无窗口入口依靠同一调度接口等待任务。需要更换客户端时，先看[前端协议和可选角色](frontend.md)。只处理会话的客户端通过 `session.command`、`session.state` 和 `session.events` 即可接入。
 

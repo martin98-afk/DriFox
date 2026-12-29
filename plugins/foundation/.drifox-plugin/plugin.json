@@ -24,6 +24,7 @@
     "service.extension_host:host",
     "service.extension_host:host_service",
     "service.extension_host:manager",
+    "service.extension_host:apply_component_state",
     "service.extension_host:plugin_config_store",
     "service.extension_host:task_limits",
     "service.integrations:gateway_platform_registry",

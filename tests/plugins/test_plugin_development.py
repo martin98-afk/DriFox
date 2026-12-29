@@ -180,7 +180,7 @@ def test_contract_matches_provider_and_types_do_not_treat_declarations_as_regist
     assert declared["contract"]["version"] == protocol["version"]
     assert declared["contract"]["actions"] == protocol["commands"]
     desktop = cli(tmp_path, "capabilities", "window.list", "--surface", "ui")
-    assert desktop["items"][0]["modes"] == ["desktop", "ui-preview"]
+    assert desktop["items"][0]["modes"] == ["desktop", "ui-preview", "zero-desktop"]
     python = run(tmp_path, "cli.py", "plugin", "types").stdout
     compile(python, "generated.py", "exec")
     typescript = run(tmp_path, "cli.py", "plugin", "types", "--lang", "typescript").stdout

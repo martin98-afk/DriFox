@@ -89,12 +89,11 @@ class SessionStore:
     @classmethod
     def mark_clean_shutdown(cls) -> bool:
         """退出标记只在最后一次提交成功后写入。不能依靠退出时已不再运行的定时器。"""
-        from ..utils.history_manager import HistoryManager
+        from ..utils.history_manager import flush_history_for_exit, pending_history_for_exit
 
         instance = cls._instance
-        history = HistoryManager._instance
         if instance is None or not instance.is_initialized:
-            return history is None or history.flush_for_exit()
+            return flush_history_for_exit()
         instance._maintenance_stop.set()
         # 最后一次提交有自己的重试间隔，不能再为每条待写记录叠加 5s busy_timeout。
         with instance._db._write_lock:
@@ -102,19 +101,19 @@ class SessionStore:
             timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
             conn.execute("PRAGMA busy_timeout=0")
         try:
-            return instance._finish_session_writes(history)
+            return instance._finish_session_writes(flush_history_for_exit, pending_history_for_exit)
         finally:
             with instance._db._write_lock:
                 conn.execute(f"PRAGMA busy_timeout={timeout}")
 
-    def _finish_session_writes(self, history) -> bool:
+    def _finish_session_writes(self, flush_history, pending_history) -> bool:
         import time
 
         for delay in (0, 0.05, 0.15):
             if delay:
                 time.sleep(delay)
             try:
-                if history is not None and not history.flush_for_exit():
+                if not flush_history():
                     continue
                 if self._db.flush():
                     break
@@ -122,8 +121,8 @@ class SessionStore:
                 logger.exception("[SessionStore] 退出时保存会话失败")
         else:
             logger.error("[SessionStore] 会话仍未提交，保留下次启动的完整性检查")
-            if history is not None:
-                self._backup_pending(history.pending_for_exit(self))
+            if pending := pending_history(self):
+                self._backup_pending(pending)
             return False
 
         try:

@@ -439,6 +439,17 @@ def shared_history() -> "HistoryManager":
     return HistoryManager.get_instance()
 
 
+def flush_history_for_exit() -> bool:
+    """只提交已有的历史队列，退出期间不能为了检查而打开数据库。"""
+    history = HistoryManager._instance
+    return history is None or history.flush_for_exit()
+
+
+def pending_history_for_exit(store) -> dict:
+    history = HistoryManager._instance
+    return {} if history is None else history.pending_for_exit(store)
+
+
 class HistoryManager:
     """
     会话历史管理器（全局单例，跨窗口共享）

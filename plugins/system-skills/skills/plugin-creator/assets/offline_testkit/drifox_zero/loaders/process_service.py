@@ -7,6 +7,8 @@ import tempfile
 import threading
 import time
 from contextlib import contextmanager
+from contextvars import copy_context
+from functools import partial
 from pathlib import Path
 
 from .. import turns
@@ -337,7 +339,15 @@ class Supervisor:
         try:
             if waiting:
                 candidate.verify_stdio(self.path)
-            candidate.revisions = None
+            # 仅保留宿主可能绑定的模块版本，供单代 Node 会话核对实际发布的源码。
+            modules = self.manifest.get("node_local")
+            if isinstance(modules, dict) and candidate.revisions:
+                names = {name for name in modules.values() if isinstance(name, str)}
+                candidate.revisions = {
+                    p: v for p, v in candidate.revisions.items() if p.name in names and len(p.parts) == 2
+                }
+            else:
+                candidate.revisions = None
             yield
         finally:
             self._calls.release()
@@ -547,7 +557,9 @@ class Supervisor:
             # 取消调用方的 await 无法撤回已发送的业务操作。名额随真实工作结束释放。
             cancelled = threading.Event()
             try:
-                task = asyncio.create_task(asyncio.to_thread(self._invoke, cid, args, kwargs, cancelled=cancelled))
+                # 直接提交给执行器，保留整条调用链的权限与回合上下文，省去额外的 Task 调度。
+                invoke_in_worker = partial(self._invoke, cid, args, kwargs, cancelled=cancelled)
+                task = asyncio.get_running_loop().run_in_executor(None, copy_context().run, invoke_in_worker)
             except BaseException:
                 self._slots.release()
                 raise

@@ -167,17 +167,12 @@ def _reload_tools(ctx: ReloadContext) -> Any:
     """
     from .dependencies import plugin_tool_loader
 
-    watcher = plugin_tool_loader.ensure_plugin_tool_watcher()
-    if watcher is None:
-        return False
-    if ctx.plugin is None:
-        watcher.unload_plugin(ctx.plugin_name)
-    else:
-        options = {"incremental": True} if getattr(ctx, "incremental", False) else {}
-        if watcher.reload_plugin(ctx.plugin_name, **options) is False:
-            return False
-        watcher._notify_reloaded()
-    return True
+    return plugin_tool_loader.change_plugin(
+        ctx.plugin_name,
+        ctx.plugin is not None,
+        incremental=getattr(ctx, "incremental", False),
+        notify=True,
+    )
 
 
 def _reload_providers(ctx: ReloadContext) -> Any:
@@ -189,14 +184,7 @@ def _reload_providers(ctx: ReloadContext) -> Any:
     """
     from .dependencies import provider_loader
 
-    watcher = provider_loader.ensure_provider_watcher()
-    if watcher is None:
-        return False
-    if ctx.plugin is None:
-        watcher.unload_plugin(ctx.plugin_name)
-    else:
-        return watcher.reload_plugin(ctx.plugin_name) is not False
-    return True
+    return provider_loader.change_plugin(ctx.plugin_name, ctx.plugin is not None)
 
 
 def _reload_team_templates(ctx: ReloadContext) -> Any:

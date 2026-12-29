@@ -228,8 +228,8 @@ if os.name == "nt":
         pass  # 捕获器失败绝不阻塞启动
 
 
-def main():
-    """启动 LLM Chatter"""
+def main(*, runtime, instance="Drifox"):
+    """启动 DriFox 桌面。"""
 
     # ========== 环境清理：避免与已安装 Drifox.app 的 Qt 冲突 ==========
     # macOS 上如果通过 Login Items 启动了已打包的 Drifox.app，其启动脚本可能
@@ -709,7 +709,7 @@ def main():
         _activate_window(win)
 
     # 离屏进程的 IPC 名称独立，避免把用户正在使用的窗口唤到前台。
-    instance_name = f"Drifox-offscreen-{os.getpid()}" if app.platformName() == "offscreen" else "Drifox"
+    instance_name = f"Drifox-offscreen-{os.getpid()}" if app.platformName() == "offscreen" else instance
     _guard = single_instance.SingleInstanceGuard(instance_name)
     # 开关关闭时不取锁，允许多实例并行（改动重启生效）
     if base_settings().enable_single_instance.value and not _guard.try_lock():
@@ -771,54 +771,13 @@ def main():
         # 由 Colors.refresh() 在主题加载后用主题色统一设置。
         # 见 design_tokens.py: Colors.refresh() step 5。
         # 创建并显示窗口
-        logger.info("LLM Chatter 启动中...")
+        logger.info("DriFox 启动中...")
 
         QTimer.singleShot(1, _show_popup)
 
-    from PyQt5.QtWidgets import QWidget
-
     _smark("pre_import（单实例/主题/字体）")
 
-    class FakePage(QWidget):
-        def __init__(self):
-            super().__init__()
-            self.cfg = base_settings()
-
-        def isActiveWindow(self):
-            return True
-
-        @property
-        def workflow_name(self):
-            return "standalone_llm_chatter"
-
-        @property
-        def global_variables_changed(self):
-            class FakeSignal:
-                def connect(self, *args, **kwargs):
-                    pass
-
-            return FakeSignal()
-
-        def setUpdatesEnabled(self, enabled):
-            pass
-
-        def update(self):
-            pass
-
-        def show_splitter(self):
-            pass
-
-        def hide_splitter(self):
-            pass
-
-    fake_page = None
-
     def _show_popup():
-        nonlocal fake_page
-        fake_page = FakePage()
-        _smark("fake_page")
-        from .dependencies import base_settings
-
         # 多窗口模式已暂时下线：无论配置如何，一律以 Tab 管理器模式启动。
         # 配置项 enable_tab_manager 与 ToolPopupDialog 路径暂保留，便于未来回退。
         settings = base_settings()
@@ -924,12 +883,10 @@ def main():
             return
         _smark("session_store_ready", level="info")
         tm.set_boot_status("正在准备会话…")
-        from .dependencies import host_service
-
         _smark("import_services", level="info")
         # IM 网关服务由 system-im 插件在其 ui 组件加载时自行启动（受设置卡总开关约束），
         # 宿主不再直接拉取。
-        steps = host_service().desktop_steps()
+        steps = runtime.steps()
 
         def advance():
             if not tm._opening_database:
@@ -982,9 +939,8 @@ def main():
         if not tm._opening_database:
             return
         tm._opening_database = False
-        from .dependencies import host_service
 
-        chat_window = window_class(fake_page)
+        chat_window = window_class(tm)
         # 首窗构造时注册了脏会话保存，须先于注销窗口和断开 SessionClient。
         app.aboutToQuit.connect(_teardown_tab_windows)
         chat_window.enable_first_run_guide(_FRESH_INSTALL)
@@ -1001,40 +957,9 @@ def main():
         # 首窗就绪后在后台准备插件和技能索引，首次展示直接复用结果。
         # MCP 传输 SDK 由连接线程按需加载，未启用服务器时无需预热。
         def _preload_heavy_imports():
-            # provider 插件 warmup：plugin_host 的 register_async 通道 delay 2s，
-            # 窗口 deferred 段的 _load_model_configs 更早消费 provider_default_config
-            # → ensure_loaded 首调落在主线程，冷加载全部 provider 插件 ~500ms
-            # （MainThreadWatchdog 实证 2026-10-30 19:52:04）。此处提前后台加载，
-            # 与该通道经 ensure_loaded 的 _loading/_load_done 互斥语义协调，
-            # 谁先到谁加载，后到者等待或直接命中 _warmup_done。
+            # 服务商与上下文已由启动序列加载，窗口只通知宿主准备首屏之后的索引。
             try:
-                from .dependencies import provider_registry
-
-                provider_registry.ProviderRegistry.get_instance().ensure_loaded()
-            except Exception:
-                logger.exception("[Startup] provider 插件预热失败（非致命）")
-            # perf: (#6b) 上下文组件预热：context_tiers / budget_resolvers 是对话
-            # 主链路依赖（tier 截断），原在 UI 装载段主线程同步扫（~0.5s，
-            # MainThreadWatchdog 实证）。迁到本预热线程提前扫，装载段改为
-            # wait_done 等待（常态秒回）；与装载段调用经 _warmup_component_done
-            # Event 互斥，谁先到谁扫。
-            try:
-                from .dependencies import extensions_components
-
-                extensions_components.warmup_component("context_tiers")
-                extensions_components.warmup_component("budget_resolvers")
-            except Exception:
-                logger.exception("[Startup] 上下文组件预热失败（非致命）")
-            # skills 索引预热仅在 PluginManager 已初始化时做：未初始化时
-            # get_local_skills 只能扫到 fallback 路径，写入的残缺缓存会被
-            # 后续 key（含插件目录）判 miss，预热白做还污染 key TTL。
-            try:
-                from .dependencies import extensions_manager
-
-                if extensions_manager().is_initialized():
-                    from .dependencies import base_resources
-
-                    base_resources.get_local_skills()
+                runtime.prepare_indexes()
             except Exception:
                 logger.exception("[Startup] skills 索引预热失败（非致命）")
 
@@ -1076,7 +1001,7 @@ def main():
         QTimer.singleShot(8000, _check_last_crash)
         from .utils import startup_idle
 
-        startup_idle.StartupFreezeTimer(tm, _freeze_startup_objects, reload_idle_ms=host_service().reload_idle_ms)
+        startup_idle.StartupFreezeTimer(tm, _freeze_startup_objects, reload_idle_ms=runtime.reload_idle_ms)
         QTimer.singleShot(1500, _preheat_svg_icons)
         QTimer.singleShot(8000, _auto_start_config_sync)
         QTimer.singleShot(0, _deferred_startup)

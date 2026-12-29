@@ -10,6 +10,7 @@ from weakref import ref
 
 from drifox_zero import turns
 from drifox_zero.capabilities import catalog
+from drifox_zero.capabilities.direct import eligible
 from drifox_zero.capabilities.injection import defer_activation, refresh_services
 from drifox_zero.capabilities.pool import CapabilityDenied, CapabilityPool
 from drifox_zero.capabilities.registry import _Entry, _ProviderBatch
@@ -123,6 +124,7 @@ class _Publication:
             batch.register(cid, provider, owner=self.plugin, surface=self.surface)
             entry = batch.entries[cid, self.surface]
             entry.publication = ref(self)
+            entry.direct = eligible(action)
             if not asynchronous:
                 entry.resolve_service = resolve
         return batch

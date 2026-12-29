@@ -910,6 +910,13 @@ def test_manual_preferences_roundtrip(qtbot, monkeypatch, tmp_path):
     monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     svc = cs.ConfigSyncService.get_instance()
     cfg = Settings.get_instance()
+    # 此场景使用未锁定的空配置，不能继承上一个密码迁移场景留下的待解锁凭据。
+    monkeypatch.setattr(cfg, "file", tmp_path / "app.config")
+    monkeypatch.setattr(cfg, "_secrets_locked", False)
+    monkeypatch.setattr(cfg, "_cipher_backup", {})
+    monkeypatch.setattr(cfg, "_provider_vault_ciphertext", "")
+    monkeypatch.setattr(cfg, "_pending_cloud_secret_mode", "")
+    monkeypatch.setattr(cfg.llm_saved_providers, "value", {})
     monkeypatch.setattr(cfg, "save", Mock())
     monkeypatch.setattr(cfg.personal_cloud_auto, "value", False)
     monkeypatch.setattr(cfg.llm_notify_enabled, "value", False)

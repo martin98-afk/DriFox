@@ -64,3 +64,25 @@ def test_optional_color_is_restored_when_next_theme_omits_it(monkeypatch):
     del theme["tag_green"]
     TestColors.refresh()
     assert TestColors.TAG_GREEN == design_tokens._THEME_TOKEN_DEFAULTS["TAG_GREEN"]
+
+
+def test_theme_gap_never_breaks_cards_or_leaks_prior_palette(monkeypatch):
+    from plugins.qt_frontend.utils import design_tokens
+
+    # 关闭主题插件和新实例注册之间可能暂时没有任何主题。
+    monkeypatch.setattr(theme_manager, "_themes", {})
+    monkeypatch.setattr(theme_manager, "_themes_loaded", True)
+    monkeypatch.setattr(theme_manager, "get_current_theme_id", lambda: "demo")
+    monkeypatch.setattr(design_tokens.Colors, "TEXT_ACCENT", "#010203")
+    initial = theme_manager.get_current_colors()
+    assert set(_REQUIRED) <= initial.keys()
+    assert initial["accent"] == design_tokens._THEME_TOKEN_DEFAULTS["TEXT_ACCENT"]
+    initial["accent"] = "#000000"
+    partial = {"text_primary": "white"}
+    theme_manager._themes["demo"] = {"colors": partial}
+    colors = theme_manager.get_current_colors()
+    assert colors["text_primary"] == "white" and colors["accent"] != "#000000"
+    assert partial == {"text_primary": "white"}
+    complete = {**colors, "accent": "#456789"}
+    theme_manager._themes["demo"] = {"colors": complete}
+    assert theme_manager.get_current_colors() is complete

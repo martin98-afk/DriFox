@@ -82,4 +82,8 @@ def mount(ctx, entry_file, service=None):
             return target(*args[1:])
         return target(*args)
 
+    if service:
+        from .node import forward_local
+
+        forward_local(service)(request)
     ctx.provide("request", request)

@@ -101,12 +101,17 @@ class ServiceProject:
         self.changed = await self.manager.reload_changed_async(names)
         return self.changed
 
-    async def call(self, operation: str, *args, **kwargs):
-        """每次取当前代的操作。调用方只需要给出目标插件内的操作名。"""
+    def bind(self, operation: str):
+        """绑定当前代的受保护操作，适用于反复调用。换代后应重新获取。"""
         from .capabilities.catalog import service_owner
 
         cid = f"service.{self.target.name}:{operation}"
         if service_owner(cid) != self.target.name:
             raise ValueError("请使用目标插件的操作名")
-        result = self.manager.ctx[cid](*args, **kwargs)
+        return self.manager.ctx[cid]
+
+    async def call(self, operation: str, *args, **kwargs):
+        """每次取当前代的操作。调用方只需要给出目标插件内的操作名。"""
+        action = self.bind(operation)
+        result = action(*args, **kwargs) if kwargs else action(*args)
         return await result if inspect.isawaitable(result) else result

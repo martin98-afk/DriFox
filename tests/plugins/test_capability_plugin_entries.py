@@ -196,6 +196,7 @@ class TestPluginEntriesProvider:
         assert set(api) == {
             "entries",
             "grouped",
+            "catalog",
             "activate",
             "move",
             "begin_drag",
