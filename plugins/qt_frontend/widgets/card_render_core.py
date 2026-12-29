@@ -4262,7 +4262,10 @@ _SKELETON_CACHE_MAX = 48
 # v180：不再缓存旧版追问区块。
 # v181：代码栏共用复制数据，长回复重复测高复用正文摘要。
 # v182：正文视频链接带播放标志。
-_SKELETON_CACHE_VERSION = 182
+# v183：流式列表续写时保留逐字显示中的稳定行。
+# v184：流式有序列表复用已显示的序号行，多位编号向左展开。
+# v185：正文高度报告区分逐字显示和内容丢失。
+_SKELETON_CACHE_VERSION = 185
 
 
 def _js_literal(value) -> str:

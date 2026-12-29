@@ -48,6 +48,7 @@ from PyQt5.QtWidgets import (
     QApplication,
     QFrame,
     QHBoxLayout,
+    QLabel,
     QListWidgetItem,
     QMenu,
     QScrollArea,
@@ -65,7 +66,7 @@ from ..utils.motion import HorizontalWheelMotion, retarget
 from ..utils.appearance import get_font_family_css
 from ..utils.app_icon import AppIcon
 from loguru import logger
-from .choice_list import ChoiceList
+from .choice_list import ChoiceList, ChoiceSearch
 from .custom_title_bar import CustomTabButton, TabIndicatorController
 from .slide_tab_animator import SlideTabAnimator
 from .workbench_start_page import (
@@ -204,7 +205,22 @@ class _WorkbenchTabMenu(QMenu):
         self.setWindowFlags(self.windowFlags() | Qt.FramelessWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
 
-        self._list = ChoiceList(self, checked_role=Qt.UserRole + 1)
+        self._panel = QWidget(self)
+        layout = QVBoxLayout(self._panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        self._search = ChoiceSearch("搜索页签", self._panel)
+        self._search.hide()
+        self._search.textChanged.connect(self._filter_tabs)
+        self._search.returnPressed.connect(lambda: self._choose(self._list.currentItem()))
+        self._search.installEventFilter(self)
+        layout.addWidget(self._search)
+        self._list = ChoiceList(self._panel, checked_role=Qt.UserRole + 1)
+        layout.addWidget(self._list)
+        self._empty = QLabel("没有匹配的页签\n按 Esc 清空搜索", self._list)
+        self._empty.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self._empty.setAlignment(Qt.AlignCenter)
+        self._empty.hide()
         self._list.setObjectName("workbenchMoreTabsScroll")
         self._list.setAccessibleName("工作台页签")
         self._list.setFrameShape(QFrame.NoFrame)
@@ -214,8 +230,13 @@ class _WorkbenchTabMenu(QMenu):
         self._list.itemActivated.connect(self._choose)
         self._list.installEventFilter(self)
         self._on_selected = None
+        self._tabs: list[tuple[str, str]] = []
+        self._metrics_key: tuple[str, int] | None = None
+        self._widths: dict[str, int] = {}
+        self._checked = -1
+        self._label_width = 0
         action = QWidgetAction(self)
-        action.setDefaultWidget(self._list)
+        action.setDefaultWidget(self._panel)
         self.addAction(action)
 
     def _window_bounds(self) -> QRect:
@@ -229,38 +250,101 @@ class _WorkbenchTabMenu(QMenu):
         """只存储标题和稳定 ID，滚动时由 Qt 绘制可见行。"""
         self._on_selected = on_selected
         rows = self._list
-        rows.clear()
+        # 先清除上一次过滤留下的隐藏行，再按新顺序更新标题和勾选。
+        self._search.clear()
         rows.ensurePolished()
         font = rows.font()
+        metrics_key = (font.key(), rows.logicalDpiY())
         font.setBold(True)
-        bold = QFontMetrics(font)
-        normal = rows.fontMetrics()
+        bold = QFontMetrics(font, rows)
         height = max(self._ITEM_HEIGHT, bold.height() + 10)
-        width = 0
         bounds = self._window_bounds()
         max_width = max(1, min(self._MAX_WIDTH, bounds.width() - 20))
-        for index, (tab_id, label) in enumerate(tabs):
-            item = QListWidgetItem(label)
-            item.setData(Qt.UserRole, tab_id)
-            item.setToolTip(label)
-            item.setSizeHint(QSize(0, height))
-            if index == current_index:
-                item.setData(rows.checked_role, True)
-                item.setFont(font)
-            rows.addItem(item)
-            if width < max_width:
-                metrics = bold if index == current_index else normal
-                width = max(width, metrics.horizontalAdvance(label))
+        # 菜单关闭后仍保留行和当前标题宽度。字体变化时重新测量。
+        if self._tabs != tabs or self._metrics_key != metrics_key:
+            if self._metrics_key != metrics_key:
+                self._widths.clear()
+                self._metrics_key = metrics_key
+                self._tabs = []
+                rows.clear()
+                self._checked = -1
+            self._sync_rows(tabs, height)
+        # 键盘光标可能已移动但未确认，勾选状态以实际打开的页签为准。
+        if self._checked != current_index:
+            previous = rows.item(self._checked)
+            if previous is not None:
+                previous.setData(rows.checked_role, None)
+                previous.setData(Qt.FontRole, None)
+            current = rows.item(current_index)
+            if current is not None:
+                current.setData(rows.checked_role, True)
+                current.setFont(font)
+            self._checked = current_index
+        width = self._label_width
+        if width < max_width and 0 <= current_index < len(tabs):
+            width = max(width, bold.horizontalAdvance(tabs[current_index][1]))
         full_height = max(1, height * len(tabs))
         available = max(1, bounds.height() - 20)
+        header = self._search.height() + 4
+        searchable = len(tabs) > 8 and available >= header + height * 2 and max_width >= 150
+        self._search.setVisible(searchable)
+        if searchable:
+            available = min(10, (available - header) // height) * height
+            self._search.set_match_count(len(tabs), len(tabs))
         gutter = 8 if full_height > available else 0
         width += rows.iconSize().width() + self._CHECK_SPACING + 2 * self._ITEM_PADDING_X + gutter
-        rows.setFixedSize(min(max_width, max(width, self._MIN_WIDTH)), min(available, full_height))
+        width = min(max_width, self._MAX_WIDTH if searchable else max(width, self._MIN_WIDTH))
+        rows.setFixedSize(width, min(available, full_height))
+        self._panel.setFixedSize(width, rows.height() + (header if searchable else 0))
         rows.setCurrentRow(current_index)
         self.setMaximumSize(bounds.size())
 
-    def _choose(self, item: QListWidgetItem) -> None:
-        if not self.isVisible() or item is None:
+    def _sync_rows(self, tabs: list[tuple[str, str]], height: int) -> None:
+        """只更新变化的行，保留弹出时的稳定 ID 快照。"""
+        rows = self._list
+        if self._checked >= len(tabs):
+            self._checked = -1
+        if rows.count() > len(tabs):
+            rows.model().removeRows(len(tabs), rows.count() - len(tabs))
+        normal = rows.fontMetrics()
+        widths: dict[str, int] = {}
+        width = 0
+        for index, (tab_id, label) in enumerate(tabs):
+            if index >= len(self._tabs):
+                item = QListWidgetItem(label)
+                item.setData(Qt.UserRole, tab_id)
+                item.setToolTip(label)
+                item.setSizeHint(QSize(0, height))
+                rows.addItem(item)
+            elif self._tabs[index] != (tab_id, label):
+                item = rows.item(index)
+                assert item is not None
+                item.setText(label)
+                item.setData(Qt.UserRole, tab_id)
+                item.setToolTip(label)
+            if width < self._MAX_WIDTH:
+                measured = self._widths.get(label)
+                widths[label] = measured if measured is not None else normal.horizontalAdvance(label)
+                width = max(width, widths[label])
+        self._tabs = list(tabs)
+        self._widths = widths
+        self._label_width = width
+
+    def _filter_tabs(self, query: str) -> None:
+        rows = self._list
+        count = rows.filter_rows(query)
+        rows.return_hint = bool(count and query.strip())
+        self._search.set_match_count(count, rows.count())
+        # 列表占位不变，输入时光标和菜单锚点都不随结果数量跳动。
+        if not count:
+            self._empty.setGeometry(rows.rect())
+            self._empty.raise_()
+        self._empty.setVisible(not count)
+        if count:
+            rows.scrollToItem(rows.currentItem(), rows.PositionAtCenter)
+
+    def _choose(self, item: QListWidgetItem | None) -> None:
+        if not self.isVisible() or item is None or item.isHidden():
             return
         # 菜单展开期间，插件也可能关闭或重排页签。
         tab_id = item.data(Qt.UserRole)
@@ -270,6 +354,10 @@ class _WorkbenchTabMenu(QMenu):
             callback(tab_id)
 
     def eventFilter(self, obj, event):
+        if obj is getattr(self, "_search", None) and event.type() == QEvent.KeyPress:
+            if event.key() in (Qt.Key_Down, Qt.Key_Up, Qt.Key_PageDown, Qt.Key_PageUp, Qt.Key_Escape):
+                self.keyPressEvent(event)
+                return True
         if obj is getattr(self, "_list", None) and event.type() == QEvent.KeyPress:
             if event.key() in (Qt.Key_Escape, Qt.Key_Enter, Qt.Key_Return, Qt.Key_Space):
                 self.keyPressEvent(event)
@@ -277,7 +365,10 @@ class _WorkbenchTabMenu(QMenu):
         return super().eventFilter(obj, event)
 
     def keyPressEvent(self, event):
-        if event.key() in (Qt.Key_Enter, Qt.Key_Return, Qt.Key_Space):
+        if event.key() == Qt.Key_Escape and self._search.text():
+            self._search.clear()
+            self._search.setFocus(Qt.OtherFocusReason)
+        elif event.key() in (Qt.Key_Enter, Qt.Key_Return, Qt.Key_Space):
             self._choose(self._list.currentItem())
         elif event.key() in (Qt.Key_Up, Qt.Key_Down, Qt.Key_PageUp, Qt.Key_PageDown, Qt.Key_Home, Qt.Key_End):
             # 首尾行没有下一项时，忽略的按键不能再次冒泡回菜单。
@@ -296,6 +387,8 @@ class _WorkbenchTabMenu(QMenu):
         x = min(max(self.x(), bounds.left()), bounds.right() - width + 1)
         y = min(max(self.y(), bounds.top()), bounds.bottom() - height + 1)
         self.setGeometry(x, y, width, height)
+        if not self._search.isHidden():
+            self._search.setFocus(Qt.PopupFocusReason)
         if self._list.currentItem() is not None:
             self._list.scrollToItem(self._list.currentItem(), self._list.PositionAtCenter)
 
@@ -416,7 +509,7 @@ class WorkbenchPanel(QWidget):
         self._tab_bar_layout = QHBoxLayout(self._tab_host)
         self._tab_bar_layout.setContentsMargins(0, 0, 0, 0)
         self._tab_bar_layout.setSpacing(2)
-        # 页签拖拽排序：拖动时显示插入指示条，松手写入 _tab_order 并重建页签条
+        # 页签拖拽排序：拖动时显示插入指示条，松手后只移动被拖动的页签。
         self._tab_drag: Optional[Dict[str, Any]] = None
         # 批量恢复页签或同一轮增删后选中，只给最后的布局安排一次滚动定位。
         self._tab_scroll_timer = QTimer(self)
@@ -429,6 +522,10 @@ class WorkbenchPanel(QWidget):
         self._tab_drop_indicator.setObjectName("workbenchTabDropIndicator")
         self._tab_drop_indicator.setFixedWidth(3)
         self._tab_drop_indicator.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self._drag_scroll = QTimer(self)
+        self._drag_scroll.setTimerType(Qt.PreciseTimer)
+        self._drag_scroll.setInterval(16)
+        self._drag_scroll.timeout.connect(self._scroll_drag_edge)
         self._tab_shift = QVariantAnimation(self)
         self._tab_shift.valueChanged.connect(self._move_drag_tabs)
         self._drop_motion = QVariantAnimation(self)
@@ -469,13 +566,14 @@ class WorkbenchPanel(QWidget):
         # 剩余空间交给 stretch：「+」紧跟最右侧页签（页签少时不贴行末）
         tab_bar.addStretch(1)
         root.addWidget(self._tab_bar_host)
-        # 页签滑动指示器与按钮处在同一滚动坐标系内。
+        # 拖动时只展示插入位置，屏蔽布局变化引发的延迟选中胶囊校正。
         self._indicator_ctl = TabIndicatorController(
             self._tab_host,
             self,
             lambda: (
                 self._tab_buttons[self._logical_index].geometry()
                 if 0 <= self._logical_index < len(self._tab_buttons)
+                and not (self._tab_drag and self._tab_drag.get("active"))
                 else None
             ),
         )
@@ -1518,6 +1616,11 @@ class WorkbenchPanel(QWidget):
         state = self._tab_drag
         if state is None or state.get("btn") is not obj:
             return super().eventFilter(obj, event)
+        if etype in (QEvent.UngrabMouse, QEvent.WindowDeactivate) and not state.get("settling"):
+            if not state["active"]:
+                obj._release_press()
+            self._finish_tab_drag()
+            return False
         if etype == QEvent.MouseMove:
             if state.get("settling"):
                 return True
@@ -1541,9 +1644,12 @@ class WorkbenchPanel(QWidget):
         return super().eventFilter(obj, event)
 
     def _begin_tab_drag(self, state: Dict[str, Any]) -> None:
-        """拖动开始：叶签脱离布局跟手，其余页签留在布局里按占位槽位让位"""
+        """拖动开始：页签脱离布局跟手，其余页签留在布局里按占位槽位让位"""
         btn = state["btn"]
+        # 松手由面板拦截，按钮收不到 release。开始拖动时就把按下反馈交接给浮层。
+        btn._release_press()
         state["active"] = True
+        state["start_scroll"] = self._tab_scroll.horizontalScrollBar().value()
         state["y"] = btn.y()
         orig_idx = self._tab_buttons.index(btn)
         state["others"] = [b for b in self._tab_buttons if b is not btn]
@@ -1585,10 +1691,7 @@ class WorkbenchPanel(QWidget):
         backplate.raise_()
         state["backplate"] = backplate
         btn.raise_()
-        try:
-            self._indicator_ctl.indicator.hide()
-        except Exception:
-            pass
+        self._indicator_ctl.reset()
         # 仅实际拖动才临时覆盖光标，None 表示原先继承父控件的光标。
         state["original_cursor"] = btn.cursor() if btn.testAttribute(Qt.WA_SetCursor) else None
         btn.setCursor(Qt.ClosedHandCursor)
@@ -1597,8 +1700,9 @@ class WorkbenchPanel(QWidget):
     def _update_tab_drag(self, global_pos: QPoint) -> None:
         """刷新跟手位置；光标中心越过相邻页签槽位中心时触发让位动画"""
         state = self._tab_drag
-        if state is None or not state.get("active"):
+        if state is None or not state.get("active") or state.get("settling"):
             return
+        self._track_drag_edge(state, global_pos)
         btn = state["btn"]
         host_x = self._tab_host.mapFromGlobal(global_pos).x()
         width = btn.width()
@@ -1615,6 +1719,39 @@ class WorkbenchPanel(QWidget):
         if target != state["target"]:
             self._set_tab_drag_target(state, target)
 
+    def _track_drag_edge(self, state: Dict[str, Any], global_pos: QPoint) -> None:
+        """页签溢出时，按住可见区左右边缘即可继续拖到屏外的槽位。"""
+        viewport = self._tab_scroll.viewport()
+        pos = viewport.mapFromGlobal(global_pos)
+        bar = self._tab_scroll.horizontalScrollBar()
+        margin = min(28, viewport.width() // 4)
+        step = 0
+        if margin and viewport.rect().adjusted(-margin, -12, margin, 12).contains(pos):
+            # 越贴近边缘越快。计时器只在手势仍可推进时运行，离开边缘立即停。
+            dx = pos.x() - margin
+            if dx < 0 and bar.value() > bar.minimum():
+                step = max(-18, dx)
+            elif (dx := pos.x() - viewport.width() + margin + 1) > 0 and bar.value() < bar.maximum():
+                step = min(18, dx)
+        if not step:
+            self._drag_scroll.stop()
+            return
+        state["edge_pos"] = QPoint(global_pos)
+        state["edge_step"] = step
+        if not self._drag_scroll.isActive():
+            self._drag_scroll.start()
+
+    def _scroll_drag_edge(self) -> None:
+        state = self._tab_drag
+        if not state or state.get("settling") or not self._drag_scroll.isActive():
+            self._drag_scroll.stop()
+            return
+        bar = self._tab_scroll.horizontalScrollBar()
+        bar.setValue(bar.value() + state["edge_step"])
+        # 滚动改变了内容坐标，指针未移动也要重算跟手位置、插入位和让位动画。
+        if self._tab_drag is state:
+            self._update_tab_drag(state["edge_pos"])
+
     def _sync_tab_drag_backplate(self, state: Dict[str, Any], x: int) -> None:
         backplate = state.get("backplate")
         if backplate is None:
@@ -1627,6 +1764,7 @@ class WorkbenchPanel(QWidget):
 
     def _set_tab_drag_target(self, state: Dict[str, Any], target: int) -> None:
         """插入位变化：搬动布局占位，其它页签从当前几何动画到新槽位"""
+        previous = state["target"]
         state["target"] = target
         placeholder = state.get("placeholder")
         if placeholder is None:
@@ -1635,12 +1773,17 @@ class WorkbenchPanel(QWidget):
         others = state["others"]
         self._tab_shift.stop()
         shifts = state["anims"]
+        # 占位宽度固定。只读取跨过的槽位和仍在过渡的页签，反向时从当前帧续接。
+        old_x = {}
+        if Animations.motion_enabled():
+            start, end = sorted((previous, target))
+            old_x = {btn: btn.x() for btn in shifts}
+            old_x.update((btn, btn.x()) for btn in others[start:end] if btn not in old_x)
         shifts.clear()
-        old_x = [(b, b.x()) for b in others] if Animations.motion_enabled() else ()
         layout.removeWidget(placeholder)
         layout.insertWidget(max(0, min(target, layout.count())), placeholder)
         layout.activate()
-        for button, start in old_x:
+        for button, start in old_x.items():
             end = button.x()
             if start != end:
                 shifts[button] = (start, end)
@@ -1684,6 +1827,7 @@ class WorkbenchPanel(QWidget):
         if state is None or not state.get("active") or state.get("settling"):
             return
         self._tab_shift.stop()
+        self._drag_scroll.stop()
         state["settling"] = True
         btn = state["btn"]
         state["anims"][btn] = (btn.x(), state["placeholder"].x())
@@ -1707,13 +1851,12 @@ class WorkbenchPanel(QWidget):
         target = max(0, int(state.get("target", 0)))
         self._tab_drag = None
         self._hide_tab_drop_indicator()
-        self._cleanup_tab_drag(state)
+        self._cleanup_tab_drag(state, target)
         if tab_id not in self._tab_order:
             self._rebuild_tab_bar(force=True)
             return
         old_idx = self._tab_order.index(tab_id)
-        remaining = self._tab_order[:old_idx] + self._tab_order[old_idx + 1 :]
-        target = max(0, min(target, len(remaining)))
+        target = min(target, len(self._tab_order) - 1)
         if target != old_idx:
             self._reorder_tab(tab_id, target)
         else:
@@ -1728,13 +1871,12 @@ class WorkbenchPanel(QWidget):
         self._hide_tab_drop_indicator()
         self._cleanup_tab_drag(state)
 
-    def _cleanup_tab_drag(self, state: Dict[str, Any]) -> None:
+    def _cleanup_tab_drag(self, state: Dict[str, Any], target: Optional[int] = None) -> None:
         self._tab_shift.stop()
+        self._drag_scroll.stop()
         state.pop("anims", None)
-        try:
-            self._indicator_ctl.indicator.show()
-        except Exception:
-            pass
+        if target is None and "start_scroll" in state:
+            self._tab_scroll.horizontalScrollBar().setValue(state["start_scroll"])
         btn = state.get("btn")
         active = bool(state.get("active"))
         try:
@@ -1772,8 +1914,10 @@ class WorkbenchPanel(QWidget):
                 pass
         if active and btn is not None and btn in self._tab_buttons:
             # 取消时回原位，落位时按新顺序更新。源按钮与其它页签一样复用。
-            self._tab_bar_layout.insertWidget(self._tab_buttons.index(btn), btn)
+            pos = self._tab_buttons.index(btn) if target is None else target
+            self._tab_bar_layout.insertWidget(pos, btn)
             self._tab_bar_layout.activate()
+            self._indicator_ctl.snap_to_active(immediate=True)
             self._schedule_tab_hover_sync()
 
     def _show_tab_drop_indicator(self, slot_rect: QRect) -> None:
@@ -1804,8 +1948,7 @@ class WorkbenchPanel(QWidget):
         if tab_id not in self._tab_order:
             return False
         old_idx = self._tab_order.index(tab_id)
-        remaining = self._tab_order[:old_idx] + self._tab_order[old_idx + 1 :]
-        target = max(0, min(int(target), len(remaining)))
+        target = max(0, min(int(target), len(self._tab_order) - 1))
         if target == old_idx:
             return False
         widget = self._stack.widget(old_idx)
@@ -1813,7 +1956,8 @@ class WorkbenchPanel(QWidget):
             return False
         current_id = self._tab_id_at(self._logical_index)
         self._slide.finish_now()
-        self._tab_order = remaining[:target] + [tab_id] + remaining[target:]
+        aligned = not self._batching_tabs and self._tab_drag is None and self._tab_ids == self._tab_order
+        self._tab_order.insert(target, self._tab_order.pop(old_idx))
         # insertWidget 会把已在栈中的 widget 移到新位置，保持与 _tab_order 对齐
         self._stack.insertWidget(target, widget)
         if current_id is not None and current_id in self._tab_order:
@@ -1823,7 +1967,23 @@ class WorkbenchPanel(QWidget):
                 self._stack.setCurrentIndex(cur_idx)
         elif self._stack.currentWidget() is not None:
             self._logical_index = self._stack.currentIndex()
-        self._rebuild_tab_bar()
+        if not aligned:
+            self._rebuild_tab_bar()
+            return True
+
+        # 仅顺序变化，图标、徽标和选中状态随原按钮移动。拖放已将按钮放进目标槽位。
+        for items in (self._tab_buttons, self._tab_ids, self._tab_labels, self._tab_icons):
+            items.insert(target, items.pop(old_idx))
+        btn = self._tab_buttons[target]
+        layout = self._tab_bar_layout
+        item = layout.itemAt(target)
+        if item is None or item.widget() is not btn:
+            layout.removeWidget(btn)
+            layout.insertWidget(target, btn)
+            layout.activate()
+        self._indicator_ctl.snap_to_active(immediate=True)
+        self._tab_scroll_timer.start(0)
+        self._schedule_tab_hover_sync()
         return True
 
     def _populate_more_menu(self) -> None:
@@ -2303,8 +2463,15 @@ class WorkbenchPanel(QWidget):
         for i, btn in enumerate(self._tab_buttons):
             btn.set_active(i == index)
         # 滑动指示器：用户点击切换时滑过去；程序性切换（切窗恢复 saved）瞬移落位
-        if 0 <= index < len(self._tab_buttons):
-            self._indicator_ctl.move_to(self._tab_buttons[index].geometry(), animate=user)
+        if 0 <= index < len(self._tab_buttons) and not (self._tab_drag and self._tab_drag.get("active")):
+            target = self._tab_buttons[index].geometry()
+            # 跨屏定位时滚动区会瞬移，胶囊也要同时到位，不能从屏外追赶目标。
+            controller = self._indicator_ctl
+            distance = abs(target.center().x() - controller.indicator.geometry().center().x())
+            if distance >= self._tab_scroll.viewport().width():
+                controller.snap_to_active(immediate=True)
+            else:
+                controller.move_to(target, animate=user)
         self._tab_scroll_timer.start(0)
         # 通知宿主记录（当前页签按对话窗口独立记忆，见 TabManagerWindow 回调）
         if user:
@@ -2371,6 +2538,9 @@ class WorkbenchPanel(QWidget):
         self._more_tabs_menu.setStyleSheet(
             f"QMenu#workbenchMoreTabsMenu {{ background: {Colors.CARD_BG.format(alpha=255)}; border: 1px solid {Colors.BORDER};"
             " border-radius: 10px; padding: 6px; }"
+            f" QLineEdit, QLabel {{ background: transparent; border: none; color: {Colors.TEXT_PRIMARY};"
+            f" {get_font_family_css()} {font_size_css(12)} }}"
+            f" QLineEdit {{ padding: 4px; }} QLabel {{ color: {Colors.TEXT_SECONDARY}; }}"
             f" QListWidget#workbenchMoreTabsScroll {{ background: transparent; border: none; outline: none;"
             f" color: {Colors.TEXT_PRIMARY}; {get_font_family_css()} {font_size_css(12)} }}"
             " QListWidget::item { border-radius: 8px; padding: 0 30px 0 10px; }"

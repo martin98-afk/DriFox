@@ -33,10 +33,21 @@ def test_search_reveals_setting_in_short_window(ui_app, qtbot, ui_capture):
     check("提示音", "common", "notify_sound")
     check("加密方式", "personal", "secret_mode")
     check("账户云同步", "personal", "cloud_sync")
+    check("自动同步", "personal", "auto_sync")
+    check("清理备份文件", "security", "clean_backups")
+    check("手动重启", "render", "restart_app")
+    check("添加供应商", "provider", "add_provider")
+    check("刷新模型缓存", "provider", "catalog_refresh")
+    check("预算策略", "context", "resolver")
+    check("工具结果入库", "context", "stage:ingest")
+    check("发送前", "context", "stage:send")
 
 
 def _assert_visible_setting(card, tab, key, qtbot):
-    section = card.personalInfoPage if tab == "personal" else getattr(card, f"{tab}WebSection")
+    if tab == "context":
+        section = card._context_pipeline_page
+    else:
+        section = card.personalInfoPage if tab == "personal" else getattr(card, f"{tab}WebSection")
     viewport = card._page_widgets[tab].viewport()
     qtbot.waitUntil(lambda: section._committed_height > 0 and not section._search_target, timeout=10000)
     # 读取 Servo 实际布局，与外层 Qt 视口比对，避免只检查当前页或滚动条非零。
@@ -79,3 +90,38 @@ def test_guide_opens_personal_settings_at_target(ui_app, qtbot):
             if created:
                 controller.invalidate_settings_popup()
         tm.resize(original_size)
+
+
+@pytest.mark.ui
+def test_search_provider_subform_reuses_draft_and_expands_add_model(ui_app, qtbot):
+    from plugins.qt_frontend.widgets.cards.global_card_controller import get_global_card_controller
+
+    win = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not win._initialization_in_progress, timeout=30000)
+    controller = get_global_card_controller()
+    created = controller._settings_popup is None
+    try:
+        controller.open_settings("provider")
+        card = controller._settings_popup
+        search = card._nav_search
+        search.setText("基础连接 API URL")
+        qtbot.keyClick(search, Qt.Key_Return)
+        _assert_visible_setting(card, "provider", "pe:field:api_url", qtbot)
+        form = card._active_provider_form
+        search.setText("对话字体")
+        qtbot.keyClick(search, Qt.Key_Return)
+        assert card._current_tab == "appearance"
+        assert card._active_provider_form is form
+        search.setText("健康检查")
+        qtbot.keyClick(search, Qt.Key_Return)
+        _assert_visible_setting(card, "provider", "pe:field:health_check", qtbot)
+        search.setText("添加模型")
+        qtbot.keyClick(search, Qt.Key_Return)
+        _assert_visible_setting(card, "provider", "pe:model:add", qtbot)
+        assert card._active_provider_form is form
+    finally:
+        if controller._settings_popup is not None:
+            controller._close_inline_provider_view()
+            controller._settings_popup._on_close()
+            if created:
+                controller.invalidate_settings_popup()

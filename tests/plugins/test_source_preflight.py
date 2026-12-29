@@ -212,8 +212,9 @@ def test_process_preflight_stays_out_of_watchdog_frames(tmp_path, monkeypatch):
     """与看门狗同时抓栈时，宿主只能看到预处理请求，不能持有编译器的 Python 帧。"""
     from concurrent import interpreters
 
-    if sys.platform != "win32":
+    if sys.platform not in ("win32", "darwin"):
         monkeypatch.setattr(tool_preflight, "_use_process", lambda: True)
+    assert tool_preflight._use_process()
     monkeypatch.setattr(interpreters, "create", lambda: pytest.fail("预处理不应创建子解释器"))
     path = tmp_path / "panel.py"
     source = b"def value(): return 1\n" + b"# test\n" * 8000

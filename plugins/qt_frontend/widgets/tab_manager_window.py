@@ -511,6 +511,13 @@ class _DockRevealLayout(QVBoxLayout):
 
     reveal_width = 0
 
+    def set_reveal_width(self, width: int) -> None:
+        if self.reveal_width != width:
+            self.reveal_width = width
+            self.invalidate()
+            if not self.parentWidget().isHidden():
+                self.activate()
+
     def setGeometry(self, rect):
         if rect.width() < self.reveal_width:
             rect = QRect(rect)
@@ -593,10 +600,7 @@ class _DockSideWrapper(QWidget):
         self.hide()  # 默认收起
 
     def set_reveal_width(self, width: int) -> None:
-        if self._dock_layout.reveal_width != width:
-            self._dock_layout.reveal_width = width
-            self._dock_layout.invalidate()
-            self._dock_layout.activate()
+        self._dock_layout.set_reveal_width(width)
 
     def set_partner_pane(self, pane: QWidget, collapsed_size: int = 0) -> None:
         """指定伙伴窗格（嵌入侧边栏模式）：卡片打开时收窄它、关闭时恢复
@@ -651,10 +655,15 @@ class _DockSideWrapper(QWidget):
             QEvent.ShowToParent,  # pyright: ignore[reportAttributeAccessIssue]
             QEvent.HideToParent,  # pyright: ignore[reportAttributeAccessIssue]
         )
-        if ev.type() in ev_types:
-            # singleShot 0 延迟到事件循环下轮，避免 setSizes 与正在进行的
-            # 容器动画/尺寸变更相互覆盖（动画中 show/hide 频繁触发）
-            if not self._sync_timer.isActive():
+        kind = ev.type()
+        if kind in ev_types:
+            if self._pending_host_hide and kind == QEvent.ShowToParent:  # pyright: ignore[reportAttributeAccessIssue]
+                # 退场中重开：子卡已完成 show，立即从当前宽度反向。若等到下一轮，
+                # 排队中的退出动画可能抢先把槽位收到零，造成闪空并重新播放全程。
+                self._sync_timer.stop()
+                self._sync()
+            elif not self._sync_timer.isActive():
+                # 常规显隐仍合并到下一轮，避免和容器动画/尺寸变更相互覆盖。
                 self._sync_timer.start(0)
         return super().eventFilter(obj, ev)
 
@@ -4446,6 +4455,14 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 分配之前同步执行，当场读卡片几何拿到的是旧值。
         QTimer.singleShot(0, self._sync_mac_sidebar_toggle_visibility)
         tab_w = sizes[0]
+        sidebar = getattr(self, "_sidebar_anim", None)
+        if sidebar is not None and sidebar.state() == QVariantAnimation.Running:
+            # 插件接管同一分隔条。保留用户点击的终态，卡片动画从当前几何续接；
+            # 直接调用侧栏收尾会先跳到终点，还可能再次触发挤压恢复。
+            sidebar.stop()
+            panel._collapsed = self._sidebar_anim_collapsing
+            tab_w = self._sidebar_anim_target_width
+            self._finish_splitter_idle()
 
         if expanded:
             # 1) 记忆 TabPanel 当前宽度（关闭时恢复），并按收起态静默落位。
@@ -4597,7 +4614,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             wrapper._host_animating = True
             wrapper.set_reveal_width(slot_to)
         if panel is not None:
-            panel.set_animating(True)
+            panel.set_animating(True, reveal_width=max(panel_from, panel_to))
         # 避免旧时间轴在更改时长时同步触发一次错误的 splitter 重排。
         with QSignalBlocker(anim):
             # 行程达到两张标准卡宽才使用完整时长，窄卡和中途反向按剩余距离缩短。
@@ -4887,22 +4904,25 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             self._sidebar_anim = anim
         # 动画期间抑制 TabPanel resizeEvent 自动展开（折叠途中宽度仍 > 阈值，
         # 若不抑制会在动画中途误触发"拖拽展开"打断动画）
+        motion = Animations.motion_enabled()
         if hasattr(self, "_tab_panel"):
-            self._tab_panel.set_animating(True)
+            # 两端之间反向仍沿用同一展开宽度，避免 Servo 反复切换标题省略位置。
+            expanded = max(start_w, end_w) - _FRAME_PADDING_X if motion else 0
+            self._tab_panel.set_animating(True, reveal_width=expanded)
         self._sidebar_anim_target_width = end_w
         self._sidebar_anim_collapsing = collapsing
         # ── 收起方向：整段动画不再中途切紧凑 ──
         # 旧实现在宽度掉到"收起宽+滞回"时就把整行切紧凑：外框放大 + margins
         # 归零 + 居中对齐一次生效，icon 中心从展开位(约 28)跳到紧凑位(23)，
         # 而宽度还在继续变小 → 视觉上 icon 先往右跑、再跟着宽度往左回。
-        # 现在 `_sidebar_anim_ui_switched` 收起侧恒为 False（跨阈值不切），
+        # 现在 `_sidebar_anim_ui_switched` 收起侧恒为 True（跨阈值不切），
         # 形态切换统一放到动画真正结束后（_on_sidebar_anim_finished）执行：
         # 此时宽度已落定，切换只剩一次、且不带位移方向反转。
-        self._sidebar_anim_ui_switched = True if collapsing else False
+        self._sidebar_anim_ui_switched = collapsing
         anim.stop()
         # ★ 系统「减少动态效果」：直接落位并走同一条收尾路径 —— 收拾动画
         # 结束标志 / 解除 TabPanel 抑制 / 恢复 resize 预览都靠它。
-        if not Animations.motion_enabled():
+        if not motion:
             self._on_sidebar_anim_value(float(end_w))
             self._on_sidebar_anim_finished()
             return
@@ -4910,12 +4930,14 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         blocked = anim.blockSignals(True)
         try:
             anim.setDirection(anim.Forward)
+            # 跟随同一侧停靠卡的行程节奏。短距离吸附不用走完整个展开周期。
+            fraction = min(1.0, abs(end_w - start_w) / (2 * _DockSideWrapper.DEFAULT_EXPANDED_WIDTH))
+            limit = Animations.EXIT_MS if collapsing else Animations.ENTER_MS
+            curve = Animations.EASE_EXIT if collapsing else Animations.EASE_ENTER
             if _IS_MAC:
-                anim.setDuration(Animations.EXPAND_MS)
-                anim.setEasingCurve(QEasingCurve(Animations.EASE_IN_OUT))
-            else:
-                anim.setDuration(Animations.EXIT_MS if collapsing else Animations.ENTER_MS)
-                anim.setEasingCurve(QEasingCurve(Animations.EASE_EXIT if collapsing else Animations.EASE_ENTER))
+                limit, curve = Animations.EXPAND_MS, Animations.EASE_IN_OUT
+            anim.setDuration(round(Animations.PRESS_MS + fraction * (limit - Animations.PRESS_MS)))
+            anim.setEasingCurve(QEasingCurve(curve))
             anim.setStartValue(float(start_w))
             anim.setEndValue(float(end_w))
             anim.setCurrentTime(0)
@@ -4955,10 +4977,12 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             # 沿用本次点击已解析的端点。落位后再解除 resizeEvent 抑制。
             self._tab_panel._collapsed = self._sidebar_anim_collapsing
             self._splitter.setSizes(self._splitter_sizes_with_left(self._sidebar_anim_target_width))
-            self._tab_panel.set_animating(False)
-            # UI 最终状态兜底（动画中途未跨阈值时强制同步，如目标宽度恰为阈值）
-            if hasattr(self, "_tab_panel"):
-                self._tab_panel.sync_collapsed_ui()
+            # 先隐藏历史页再解除裁剪。展开已跨过阈值时，不再重复构建完整布局。
+            try:
+                if self._sidebar_anim_collapsing or not self._sidebar_anim_ui_switched:
+                    self._tab_panel.sync_collapsed_ui()
+            finally:
+                self._tab_panel.set_animating(False)
             # 折叠动画结束：布局已稳定，若折叠是"挤压所致"（_collapsed_by_squeeze），
             # 补一次空间恢复检测——覆盖"折叠动画期间窗口已拉宽"的时序缺口
             # （resize 结束检测在动画中会被 _animating 跳过）。
@@ -6825,6 +6849,19 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         scroll = getattr(chat, "chat_scroll_area", None)
         if scroll is not None and scroll.isVisibleTo(self):
             area = QRect(scroll.mapTo(self, QPoint()), scroll.size()).intersected(self.rect())
+            # 原生首页问候语紧贴输入框。优先利用头像上方的留白，短窗至少保留确认按钮的空间。
+            if getattr(chat, "_welcome_layout_active", False):
+                from .message_card import _EmptyWelcomeViewer
+
+                card = chat._welcome_card_cache.get(chat._window_id)
+                viewer = getattr(card, "viewer", None)
+                if isinstance(viewer, _EmptyWelcomeViewer) and not _sip.isdeleted(viewer) and viewer.isVisibleTo(self):
+                    for anchor in (viewer._icon, viewer._title):
+                        if anchor.isVisibleTo(self):
+                            bottom = anchor.mapTo(self, QPoint()).y() - 1
+                            if bottom - area.top() >= 120:
+                                area.setBottom(min(area.bottom(), bottom))
+                                return area
             # 最后一条消息的复制、分支等操作紧邻输入区。
             session_bar = getattr(chat, "_session_bar", None)
             if session_bar is not None and session_bar.isVisibleTo(self) and area.height() > 152:

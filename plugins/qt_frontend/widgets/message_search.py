@@ -5,7 +5,8 @@ from __future__ import annotations
 
 import json
 import re
-from bisect import bisect_right
+import time
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -39,7 +40,7 @@ def searchable_message_text(message: dict[str, Any]) -> str:
 # 这些字符没有大小写，也不会由其他字符的 casefold 展开得到。
 # 不能用 query == query.lower() 判断，英文小写和德文 ß 等仍需折叠正文。
 _LITERAL_QUERY = re.compile(
-    r"[\u3400-\u4dbf\u4e00-\u9fff0-9\x20-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e，。！？、：；（）【】]+"
+    r"[\u3400-\u4dbf\u4e00-\u9fff\U0001f300-\U0001faff0-9\x20-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e，。！？、：；（）【】]+"
 )
 
 
@@ -53,6 +54,45 @@ def count_query_matches(text: str, query: str) -> int:
     return source.casefold().count(query.casefold())
 
 
+_SEARCH_BLOCK_CHARS = 128 * 1024
+
+
+def _unmatched_start(source: str, needle: str, left: int, end: int, count: int) -> int:
+    """保留可能跨界的尾巴，但不能从上一处命中内部重新匹配。"""
+    start = max(left, end - len(needle) + 1)
+    if not count or needle[0] not in needle[1:]:
+        return start
+    # 只有切口附近存在完整命中时才需要确认它的终点。例如 aa 在 aaaa 里只命中两次。
+    if source.find(needle, max(left, start - len(needle) + 1), end) < 0:
+        return start
+    # 找到仍然包含全部已计命中的最短前缀，不使用可能与上一处重叠的 rfind。
+    return start + bisect_left(range(start, end + 1), count, key=lambda stop: source.count(needle, left, stop))
+
+
+def _search_blocks(text: str, needle: str, literal: bool):
+    """按原文分段、折叠后计数。只把可能横跨边界的未命中后缀带到下一段。"""
+    size = max(_SEARCH_BLOCK_CHARS, len(needle))
+    start = 0
+    tail = ""
+    for limit in range(size, len(text) + size, size):
+        end = min(limit, len(text))
+        if literal:
+            # 中文等字面量直接读原文范围，不复制整块。
+            count = text.count(needle, start, end)
+            yield end, count
+            start = _unmatched_start(text, needle, start, end, count)
+            continue
+
+        # 折叠后码位数可能变化。接缝两侧各取不足一个词，至多有一处跨界命中。
+        block = text[start:end].casefold()
+        start = end
+        cross = (tail + block[: len(needle) - 1]).find(needle) if tail else -1
+        left = cross + len(needle) - len(tail) if cross >= 0 else 0
+        count = block.count(needle, left)
+        yield end, count + (cross >= 0)
+        tail = block[_unmatched_start(block, needle, left, len(block), count) :]
+
+
 class MessageSearchIndex:
     """每条命中消息只存一个区间。按累计命中数二分定位，工具输出单独计数。"""
 
@@ -62,18 +102,38 @@ class MessageSearchIndex:
         self._ends: list[int] = []
         self._ranges: list[tuple[int, int, int]] = []
 
+    def scan(self, batches: list, *, start: int = 0):
+        """按批次和消息内进度让出事件循环。首条超长日志也能立即响应取消。"""
+        deadline = time.perf_counter() + 0.004
+        first_slice = True
+        for row, batch in enumerate(batches):
+            offset = 0
+            for message_index, message in enumerate(batch or ()):
+                text = searchable_message_text(message)
+                if self._query and len(text) > _SEARCH_BLOCK_CHARS:
+                    count = 0
+                    for end, matches in _search_blocks(text, self._query, self._literal):
+                        count += matches
+                        if end < len(text) and (first_slice or time.perf_counter() >= deadline):
+                            yield (row + (message_index + end / len(text)) / len(batch)) / len(batches)
+                            first_slice = False
+                            deadline = time.perf_counter() + 0.004
+                else:
+                    count = (text if self._literal else text.casefold()).count(self._query)
+                if count:
+                    is_tool = message.get("role") == "tool"
+                    self._ranges.append((start + row, message_index, 0 if is_tool else offset))
+                    self._ends.append(len(self) + count)
+                    if not is_tool:
+                        offset += count
+                if time.perf_counter() >= deadline:
+                    yield (row + (message_index + 1) / len(batch)) / len(batches)
+                    first_slice = False
+                    deadline = time.perf_counter() + 0.004
+
     def add_batch(self, batch_index: int, batch: list) -> None:
-        offset = 0
-        for message_index, message in enumerate(batch or ()):
-            text = searchable_message_text(message)
-            count = (text if self._literal else text.casefold()).count(self._query)
-            if not count:
-                continue
-            is_tool = message.get("role") == "tool"
-            self._ranges.append((batch_index, message_index, 0 if is_tool else offset))
-            self._ends.append(len(self) + count)
-            if not is_tool:
-                offset += count
+        for _ in self.scan([batch], start=batch_index):
+            pass
 
     def __len__(self) -> int:
         return self._ends[-1] if self._ends else 0
@@ -101,8 +161,8 @@ def collect_message_search_hits(batches: list, query: str):
     if not query:
         return []
     hits = MessageSearchIndex(query)
-    for index, batch in enumerate(batches or ()):
-        hits.add_batch(index, batch)
+    for _ in hits.scan(batches or []):
+        pass
     return hits.results()
 
 
@@ -110,7 +170,8 @@ def _literal_find_source(text: str, query: str) -> tuple[str, str] | None:
     """只采用和 re.IGNORECASE 等价、且原文下标不会变化的字面量。"""
     if _LITERAL_QUERY.fullmatch(query):
         return text, query
-    if not query or not query.isascii():
+    # 中英混合词（如「错误码 ERR」）只需折叠 ASCII 字母，保留原文下标。
+    if not query or (not query.isascii() and not _LITERAL_QUERY.fullmatch(re.sub(r"[A-Za-z]+", "", query))):
         return None
     # İ 小写会扩成两个码位。ı、ſ 和 K 也参与正则的 ASCII 忽略大小写匹配。
     if not text.isascii() and any(ch in text for ch in "İıſK"):
@@ -120,17 +181,17 @@ def _literal_find_source(text: str, query: str) -> tuple[str, str] | None:
 
 def _match_start(source: str, needle: str, first: int) -> tuple[int, int]:
     """按不重叠命中数二分缩小查找范围，最后一小段仍由原正则确定下标。"""
-    if first <= 512 or needle[0] in needle[1:]:
+    if first <= 512:
         return 0, 0
     left, right, skipped = 0, len(source), 0
     # 每次丢掉的前缀只含完整命中。保留可能跨过切分点的尾部，避免漏掉多字词。
-    while first - skipped > 128 and right - left > max(512, 2 * len(needle)):
+    while first - skipped > 128 and right - left > max(512, 4 * len(needle)):
         middle = (left + right) // 2
         count = source.count(needle, left, middle)
         if skipped + count > first:
             right = middle
         else:
-            left = middle - len(needle) + 1
+            left = _unmatched_start(source, needle, left, middle, count)
             skipped += count
     return left, skipped
 
@@ -253,17 +314,19 @@ class _MatchCount(QLabel):
         else:
             self.update(0, self.height() - 5, self.width(), 5)
 
-    def clear(self):
+    def clear(self, *, keep_width=False):
         self._slide.stop()
         self._progress = 0.0
-        self.setMinimumWidth(66)
+        # 改词时沿用上一轮宽度，避免每个按键都让清除按钮和光标来回跳。
+        if not keep_width:
+            self.setMinimumWidth(66)
         super().clear()
 
-    def hideEvent(self, event):
-        if self._slide.state() == QVariantAnimation.Running:
+    def hideEvent(self, a0):
+        if self._slide.state() == QVariantAnimation.State.Running:
             self._slide.stop()
             self._progress = self._slide.endValue()
-        super().hideEvent(event)
+        super().hideEvent(a0)
 
     def show_match(self, current, total):
         # 同一轮查找跨过 9、99 等位数时，输入区和按钮保持原位。
@@ -281,7 +344,7 @@ class _MatchCount(QLabel):
         ):
             self._set_progress(target)
 
-    def paintEvent(self, event):
+    def paintEvent(self, a0):
         if self.text():
             painter = QPainter(self)
             painter.setRenderHint(QPainter.Antialiasing)
@@ -291,14 +354,16 @@ class _MatchCount(QLabel):
             painter.setBrush(color)
             painter.drawRoundedRect(QRectF(self.rect()), 8, 8)
             painter.end()
-        super().paintEvent(event)
+        super().paintEvent(a0)
+        self.paint_track(self, QRectF(9, self.height() - 4, self.width() - 18, 2))
+
+    def paint_track(self, surface, track: QRectF):
         if not self._progress:
             return
-        painter = QPainter(self)
+        painter = QPainter(surface)
         painter.setRenderHint(QPainter.Antialiasing)
         painter.setPen(Qt.PenStyle.NoPen)
         accent = qcolor_from_token(Colors.TEXT_ACCENT)
-        track = QRectF(9, self.height() - 4, self.width() - 18, 2)
         accent.setAlpha(38)
         painter.setBrush(accent)
         painter.drawRoundedRect(track, 1, 1)
@@ -372,7 +437,7 @@ class MessageSearchBar(QFrame):
         self.setObjectName("messageSearchBar")
         # QOpenGLWidget/Servo 共享纹理可能盖住普通 QWidget 子项。作为宿主拥有的
         # Tool 窗口显示，确保搜索栏始终浮在消息卡片渲染表面之上。
-        self.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
+        self.setWindowFlags(Qt.WindowFlags(Qt.WindowType.Tool) | Qt.WindowType.FramelessWindowHint)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.setFixedHeight(42)
         self.setMinimumWidth(180)
@@ -398,14 +463,14 @@ class MessageSearchBar(QFrame):
         self._work_timer.timeout.connect(self._step)
         self._work = None
         self._search_generation = 0
-        self.direction = 1
+        self.initial_match: int | None = None
         self.input.returnPressed.connect(lambda: self._navigate(1))
         layout.addWidget(self.input, 1)
 
         self.result_label = _MatchCount(self)
         layout.addWidget(self.result_label)
 
-        pair = QFrame(self)
+        self._steps = pair = QFrame(self)
         pair.setObjectName("searchSteps")
         steps = QHBoxLayout(pair)
         steps.setContentsMargins(0, 0, 0, 0)
@@ -434,29 +499,50 @@ class MessageSearchBar(QFrame):
         self.refresh_theme()
         self.hide()
 
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        # 侧栏挤压聊天区时，优先保留输入、清除和三个操作按钮。
-        width = event.size().width()
-        compact = width < 235
-        mode = (width >= 280, compact)
+    def resizeEvent(self, a0):
+        super().resizeEvent(a0)
+        self._describe_results()
+
+    def _fit_controls(self):
+        # 计数位数增长或字号变化时，仍为查询词和清除按钮留出空间。
+        # 普通布局需 117px 按钮和间距，紧凑布局需 100px，后者省去放大镜。
+        width = self.width()
+        available = width - self.result_label.minimumWidth()
+        # 普通字号下保留至少 136px 输入空间，足够显示搜索词和清除按钮。
+        show_count = available >= 236
+        compact = width < 235 or (show_count and available < 253)
+        mode = (show_count, compact)
         if mode == getattr(self, "_layout_mode", None):
             return
         self._layout_mode = mode
-        self.result_label.setVisible(width >= 280)
+        self.result_label.setVisible(show_count)
         if self._lens is not None:
             self._lens.setVisible(not compact)
         margin = 4 if compact else 8
-        self.layout().setContentsMargins(margin, 4, margin, 4)
-        self.layout().setSpacing(2 if compact else 5)
-        self.layout().activate()
-        self._describe_results()
+        layout = self.layout()
+        if layout is not None:
+            layout.setContentsMargins(margin, 4, margin, 4)
+            layout.setSpacing(2 if compact else 5)
+            layout.activate()
+        self.update()
+
+    def _compact_track(self):
+        return QRectF(self._steps.x() + 4, self.height() - 5, self._steps.width() - 8, 2)
+
+    def paintEvent(self, a0):
+        super().paintEvent(a0)
+        # 计数放不下时，方向键下方仍保留当前位置。与常规布局共用一条进度。
+        if self.result_label.isHidden():
+            self.result_label.paint_track(self, self._compact_track())
 
     def _set_navigation(self, enabled):
         self.previous_button.setEnabled(enabled)
         self.next_button.setEnabled(enabled)
 
     def _describe_results(self):
+        self._fit_controls()
+        if self.result_label.isHidden():
+            self.update(self._compact_track().toAlignedRect())
         description = self.result_label.text()
         self.input.setAccessibleDescription(description)
         self.input.setToolTip(description if self.result_label.isHidden() else "")
@@ -482,7 +568,13 @@ class MessageSearchBar(QFrame):
             if self.result_label.text() != "查找中…":
                 self.result_label.setText("查找中…")
                 self._describe_results()
-            self._work_timer.start(1)
+            # 读取更早历史页时只返回 True，尚不知道总量。扫描正文才有实际进度。
+            if isinstance(more, float):
+                self.result_label._set_progress(more)
+                if self.result_label.isHidden():
+                    self.update(self._compact_track().toAlignedRect())
+            # 已分时的纯文本扫描排到下轮，避免每一段都额外等一个系统定时器节拍。
+            self._work_timer.start(0 if isinstance(more, float) else 1)
         else:
             self._work = None
 
@@ -491,7 +583,12 @@ class MessageSearchBar(QFrame):
         if not button.isEnabled():
             return
         button.confirm_step()
-        self.direction = direction
+        if self._search_debounce.isActive() or self._work is not None:
+            # 首次正向从头、反向从尾开始，之后只累计净位移。结果就绪时只滚动一次。
+            if self.initial_match is None:
+                self.initial_match = 0 if direction > 0 else -1
+            else:
+                self.initial_match += direction
         if self._search_debounce.isActive():
             # 同步查找可能在 queryChanged 返回前已经完成。与分批查找一样，由查找任务
             # 先定位首个目标，再刷新其余卡片。只有未接管查找的宿主需要下方的导航信号。
@@ -505,8 +602,8 @@ class MessageSearchBar(QFrame):
 
     def _on_input_text_changed(self, text: str):
         self._cancel_work()
-        self.direction = 1
-        self.result_label.clear()
+        self.initial_match = None
+        self.result_label.clear(keep_width=bool(text.strip()))
         self._describe_results()
         self._set_navigation(bool(text.strip()))
         if not text.strip():
@@ -546,10 +643,13 @@ class MessageSearchBar(QFrame):
                 self._navigate(-1 if mods == Qt.KeyboardModifier.ShiftModifier else 1)
                 return True
             if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-                if mods & Qt.KeyboardModifier.ShiftModifier:
+                if (mods & Qt.KeyboardModifier.ShiftModifier) != Qt.KeyboardModifier.NoModifier:
                     self._navigate(-1)
                     return True
-                if isinstance(a0, ComposerButton) and mods in (Qt.NoModifier, Qt.KeypadModifier):
+                if isinstance(a0, ComposerButton) and mods in (
+                    Qt.KeyboardModifier.NoModifier,
+                    Qt.KeyboardModifier.KeypadModifier,
+                ):
                     a0.click()
                     return True
         return super().eventFilter(a0, a1)
@@ -568,9 +668,9 @@ class MessageSearchBar(QFrame):
         if owner is not None and owner.isVisible():
             QApplication.setActiveWindow(owner.window())
 
-    def changeEvent(self, event):
-        super().changeEvent(event)
-        if event.type() == QEvent.Type.ActivationChange and not self.isVisible():
+    def changeEvent(self, a0):
+        super().changeEvent(a0)
+        if a0 is not None and a0.type() == QEvent.Type.ActivationChange and not self.isVisible():
             QTimer.singleShot(0, self._restore_owner_focus)
 
     def reset_search(self):
@@ -599,7 +699,7 @@ class MessageSearchBar(QFrame):
         if count and current is not None:
             self.result_label.show_match(current, count)
         else:
-            self.result_label.clear()
+            self.result_label.clear(keep_width=bool(count))
             self.result_label.setText(f"{count} 处命中" if count else "未找到")
         self._set_navigation(count > 0)
         self._describe_results()
@@ -623,6 +723,14 @@ def search_highlight_script(query: str, index: int, tool_call_id: str | int | No
     return f"{_SEARCH_JS}({json.dumps(query)}, {index}, {json.dumps(tool_call_id)})"
 
 
+# 正式卡片随骨架加载，避免首次查找时插入样式表使整篇重新计算样式。
+# 旧卡片和独立 WebView 仍由查找脚本按需补上同一份规则。
+FIND_COLORS_CSS = (
+    "[data-dfx-find-whole]{background:#ffe08a!important;color:#1f2937!important}"
+    "[data-dfx-find-whole][data-dfx-find-active]{background:#ffad42!important}"
+)
+
+
 _SEARCH_JS = r"""((q, index, toolId) => {
     const root = document.body;
     if (!root) return null;
@@ -640,6 +748,7 @@ _SEARCH_JS = r"""((q, index, toolId) => {
     }
     // 同一条回复内反复查找时只移动当前高亮。新文本、工具正文或整卡替换后作废。
     const cache = root._dfxFindWindow;
+    let previous = null;
     if (cache) {
         // 切出回复只撤掉当前强调。首轮批量标记和切回时的首次定位也可共用这一组节点。
         const next = index < 0 ? null : cache.hits.get(index);
@@ -660,13 +769,17 @@ _SEARCH_JS = r"""((q, index, toolId) => {
             // 现读合并后的文本，避免缓存另一份完整长日志。
             const text = cache.plain.textContent;
             cache.plain.textContent = text;
+            root._dfxFindDirty = false;
+        } else if (intact) {
+            // 仅清理本次实际改动的节点，包括被上限截断的片段和其他工具的被动高亮。
+            previous = cache.marks;
         }
     }
     // 大部分卡片没有命中，不为首次查询或反复清空遍历整个 DOM。
     // 标记随正文变化仍可能保留，因此清理标志与会失效的定位窗口分开。
     if (root._dfxFindDirty) {
         const parents = new Set();
-        for (const mark of root.querySelectorAll('mark.dfx-find-hit,[data-dfx-find-whole]')) {
+        for (const mark of previous || root.querySelectorAll('mark.dfx-find-hit,[data-dfx-find-whole]')) {
             if (mark.hasAttribute('data-dfx-find-whole')) {
                 mark.removeAttribute('data-dfx-find-whole');
                 mark.removeAttribute('data-dfx-find-active');
@@ -723,29 +836,45 @@ _SEARCH_JS = r"""((q, index, toolId) => {
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     let node, lastBlock, text = '';
     const parts = [];
-    // 批量找出结构节点，长代码段里不为每个着色 span 重复解析选择器。
-    const skip = new Set(root.querySelectorAll(
-        'script,style,button,textarea,input,summary,.tool-block__header,.args-key,[aria-hidden="true"]'));
-    // 只有走到的节点才需要判定块边界。查找靠前的结果时可以直接跳过文档尾部。
+    const skipSelector = 'script,style,button,textarea,input,summary,.tool-block__header,.args-key,[aria-hidden="true"]';
     const blocks = new Set(['P','DIV','LI','TD','TH','PRE','H1','H2','H3','H4','H5','H6','BLOCKQUOTE']);
-    const tools = new Map(Array.from(root.querySelectorAll('.tool-block'), el => [el, !!el.querySelector('.result-row')]));
-    const results = new Set(root.querySelectorAll('.result-row'));
-    const args = results.size ? new Set(root.querySelectorAll('.result-row .args-value')) : null;
-    // 非工具正文仅需当前高亮窗口。每倍增一段才检查一次，稀疏文本不会反复扫描前缀。
-    // 匹配是转义后的字面量，已完整命中的前缀不受后续文本影响。
-    let checkpoint = tools.size ? Infinity : 512;
+    const skip = new Set(), tools = new Map(), results = new Set(), args = new Set();
+    const seen = new Set();
+    // 靠前的命中只检查走到的祖先。远端或稀疏命中改用批量查询，避免逐个解析着色节点。
+    function classify(el) {
+        if (el.matches(skipSelector)) skip.add(el);
+        const cls = el.classList;
+        if (cls.contains('tool-block')) tools.set(el, !!el.querySelector('.result-row'));
+        if (cls.contains('result-row')) results.add(el);
+        if (cls.contains('args-value') && el.matches('.result-row .args-value')) args.add(el);
+    }
+    function scanStructure() {
+        for (const el of root.querySelectorAll(skipSelector + ',.tool-block,.result-row,.args-value')) classify(el);
+        bulk = true;
+    }
+    let bulk = false;
+    if (target || index >= 512) scanStructure();
     const required = Math.max(0, index - 128) + 256;
+    let checkpoint = target ? Infinity : 512;
     walk: while ((node = walker.nextNode())) {
         const parent = node.parentElement;
-        if (!parent || (args?.has(parent) && parent.querySelector('details'))) continue;
+        if (!parent) continue;
         let tool = null, block = null, result = false;
         for (let el = parent; el; el = el.parentElement) {
+            if (!bulk && !seen.has(el)) {
+                seen.add(el);
+                classify(el);
+            }
             if (skip.has(el)) continue walk;
             if (!block && blocks.has(el.tagName) && el !== root) block = el;
             if (!tool && tools.has(el)) tool = el;
             if (results.has(el)) result = true;
         }
+        if (args.has(parent) && parent.querySelector('details')) continue;
         if (tools.get(tool) && !result) continue;
+        // 工具和正文的匹配编号相互独立，不能用混合前缀的命中总数提前结束。
+        if (tool) checkpoint = Infinity;
+        if (!bulk && seen.size >= 512) scanStructure();
         if (block !== lastBlock) text += '\n';
         lastBlock = block;
         // Servo 的 Text.length 需按 UTF-16 计算。长日志不可在每次命中时重新跨 DOM 读取。
@@ -766,8 +895,24 @@ _SEARCH_JS = r"""((q, index, toolId) => {
     // 当前项跨越多个内联元素时，保留其所有片段。
     let count = 0, painted = 0, active = null, match = re.exec(text);
     if (!match) return null;
-    const first = Math.max(0, index - 128);
-    const hits = new Map();
+    let first = Math.max(0, index - 128), headCount = 0;
+    // 单段日志首尾回绕时复用同一批标记。总数仍限 256，工具及跨节点命中按连续片段处理。
+    if (parts.length === 1 && !target && parts[0].eligible) {
+        if (index >= 256) {
+            headCount = 32;
+        } else if (index < 32 && text.length <= 131072) {
+            // 首次高亮也可能马上按 Shift+Enter。只对有界短文本预数，超出预算照常只画开头。
+            const resume = re.lastIndex;
+            let total = 1;
+            while (total <= 16384 && re.test(text)) total++;
+            re.lastIndex = resume;
+            if (total > 256 && total <= 16384) {
+                headCount = 224;
+                first = total - 32;
+            }
+        }
+    }
+    const hits = new Map(), marks = [];
     let pieces = [], plain = null;
     // 同一批命中复用样式，避免每个标记在 Servo 中重复解析颜色。
     const passive = document.createElement('mark');
@@ -783,22 +928,22 @@ _SEARCH_JS = r"""((q, index, toolId) => {
         const end = start + source.length;
         if (!match || (painted >= 256 && count > index)) break;
         if (match.index >= end) continue;
-        // 跳过当前高亮窗口之前、完整落在本节点的命中。跨节点匹配仍逐片处理。
-        if (eligible && count < first && match.index >= start) {
-            while (count < first && match && re.lastIndex <= end) {
-                count++;
-                match = re.exec(text);
-            }
-            if (!match || match.index >= end) continue;
-        }
         let replacement = null;
         let pos = 0;
         while (match && match.index < end) {
             if (painted >= 256 && count > index) break;
+            // 仅跳过完整落在本节点的命中，跨节点匹配仍逐片处理。
+            if (eligible && count >= headCount && count < first && match.index >= start) {
+                while (count < first && match && re.lastIndex <= end) {
+                    count++;
+                    match = re.exec(text);
+                }
+                if (!match || match.index >= end) break;
+            }
             const from = Math.max(0, match.index - start);
             const to = Math.min(source.length, re.lastIndex - start);
             const selected = eligible && count === index;
-            if (!selected && (painted >= 256 || count < first)) {
+            if (!selected && (painted >= 256 || (count >= headCount && count < first))) {
                 pieces = []; // 上限可能刚好落在一个跨节点匹配的中间。
                 if (re.lastIndex > end) break;
                 if (eligible) count++;
@@ -815,8 +960,7 @@ _SEARCH_JS = r"""((q, index, toolId) => {
                 if (!colorsReady) {
                     const style = document.createElement('style');
                     style.id = 'dfx-find-colors';
-                    style.textContent = '[data-dfx-find-whole]{background:#ffe08a!important;color:#1f2937!important}' +
-                        '[data-dfx-find-whole][data-dfx-find-active]{background:#ffad42!important}';
+                    style.textContent = __DFX_FIND_COLORS__;
                     document.head.append(style);
                     colorsReady = true;
                 }
@@ -826,6 +970,7 @@ _SEARCH_JS = r"""((q, index, toolId) => {
                 mark = passive.cloneNode(false);
                 mark.textContent = source.slice(from, to);
             }
+            marks.push(mark);
             if (selected) {
                 highlight(mark, true);
                 if (!active) active = mark;
@@ -871,7 +1016,7 @@ _SEARCH_JS = r"""((q, index, toolId) => {
             subtree:true, childList:true, characterData:true, attributes:true,
             attributeFilter:['class', 'aria-hidden', 'data-tool-call-id', 'data-lazy-body']
         });
-        root._dfxFindWindow = {query:q, tool:toolId, hits, current:hits.get(index) || null, observer, plain};
+        root._dfxFindWindow = {query:q, tool:toolId, hits, marks, current:hits.get(index) || null, observer, plain};
     }
     return active ? position(active) : null;
-})"""
+})""".replace("__DFX_FIND_COLORS__", json.dumps(FIND_COLORS_CSS))

@@ -4120,19 +4120,18 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 yield from self._load_all_history_for_search()
             batches = getattr(self, "_message_batch", [])
             hits = MessageSearchIndex(query)
-            deadline = time.perf_counter() + 0.004
-            for index, batch in enumerate(batches):
-                hits.add_batch(index, batch)
-                if time.perf_counter() >= deadline:
-                    yield True
-                    if batches is not self._message_batch:
-                        return
-                    deadline = time.perf_counter() + 0.004
+            for progress in hits.scan(batches):
+                yield progress
+                if batches is not self._message_batch:
+                    return
             self._message_search_hits = hits.results()
             if bar is not None:
                 bar.set_result_count(len(hits))
             if hits:
-                self._navigate_message_search(getattr(bar, "direction", 1))
+                # 查询期间的连按共用一次定位，负下标从末尾回绕。
+                initial = getattr(bar, "initial_match", None) or 0
+                self._message_search_hit_index = (initial - 1) % len(hits)
+                self._navigate_message_search(1)
             self._apply_message_search_highlight(query)
 
         if bar is not None and callable(getattr(bar, "run_search", None)):
@@ -4197,7 +4196,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             except RuntimeError:
                 pass  # 已被虚拟滚动回收
         self._message_search_active_card = target
-        self._start_question_card_jump(target, offset=60)
+        # 回复已经露出时保留当前视口，等正文返回位置再决定是否滚动。
+        # 同一卡片连续定位也不必重新挂载跳转定时器。
+        if role == "user" or target is not self.__dict__.get("_jump_reading_card"):
+            offset = 60
+            if role == "assistant" and isinstance(target, MessageCard) and target.isVisible():
+                current = target.y() - self.chat_scroll_area.verticalScrollBar().value()
+                if -target.height() < current < self.chat_scroll_area.viewport().height():
+                    offset = current
+            self._start_question_card_jump(target, offset=offset)
         target.ensure_rendered()
         hit_message = batch[message_index]
         tool_call_id = hit_message.get("tool_call_id") if hit_message.get("role") == "tool" else None
@@ -4210,15 +4217,23 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         )
 
     def _position_search_match(self, card, y):
-        if card is not self.__dict__.get("_message_search_active_card"):
+        # 用户接管滚动后已解除跳转锚点，迟到的正文回调不能再抢回视口。
+        if card is not self.__dict__.get("_message_search_active_card") or card is not self._jump_reading_card:
             return
         try:
-            from PyQt5.QtCore import QPoint
-
-            offset = self.chat_container.mapFromGlobal(card.mapToGlobal(QPoint(0, 0))).y() + int(y)
-            target = max(0, min(self.chat_scroll_area.verticalScrollBar().maximum(), offset - 80))
-            with self._programmatic_scroll():
-                self.chat_scroll_area.verticalScrollBar().setValue(target)
+            area = self.chat_scroll_area
+            if card.viewer is None or not card.isAncestorOf(card.viewer):
+                return
+            offset = card.viewer.mapTo(card, QPoint()).y() + int(y)
+            current = card.y() - area.verticalScrollBar().value()
+            height = area.viewport().height()
+            margin = min(80, height // 3)
+            if margin <= current + offset <= height - margin:
+                self._jump_reading_offset = current
+                return
+            # 后续落高和跳转复核也要沿用命中位置，否则下一帧会重新对齐卡片顶部。
+            self._jump_reading_offset = margin - offset
+            self._realign_history_question()
         except AttributeError, RuntimeError, TypeError, ValueError:
             pass
 
@@ -20552,16 +20567,22 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             if -placeholder.height() < offset <= max(0, self.chat_layout.spacing()):
                 return offset
         bottom = top + self.chat_scroll_area.viewport().height()
-        indices = range(self.chat_layout.count() - 1, -1, -1) if prefer_bottom else range(self.chat_layout.count())
-        for i in indices:
-            card = self.chat_layout.itemAt(i).widget()
+        layout = self.chat_layout
+        if callable(getattr(type(layout), "message_widgets", None)):
+            # 大步滚动跨过候选区时，按最新坐标重选。成员顺序由布局失效机制维护。
+            members = layout.message_widgets()
+            candidates = reversed(members) if prefer_bottom else members
+        else:
+            indices = range(layout.count() - 1, -1, -1) if prefer_bottom else range(layout.count())
+            candidates = (layout.itemAt(i).widget() for i in indices)
+        for card in candidates:
             if (
                 isinstance(card, MessageCard)
                 and card.isVisible()
-                and card.geometry().bottom() >= top
-                and card.y() < bottom
+                and (y := card.y()) < bottom
+                and y + card.height() > top
             ):
-                self._viewport_reading_anchor = (card, card.y() - top)
+                self._viewport_reading_anchor = (card, y - top)
                 card.installEventFilter(self)
                 return
 
@@ -22531,7 +22552,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 and (bar.value() > bar.minimum() if dy > 0 else bar.value() < bar.maximum())
                 and self.__dict__.get("_history_drag_full")
                 and not self.__dict__.get("_thumb_dragging")
-                and abs(speed) * 0.24 > 2 * self.chat_scroll_area.viewport().height()
+                and self._history_fast_input(self.chat_scroll_area.viewport().height())
             ):
                 watch = self.chat_container.__dict__.get("_servo_scroll_watch")
                 if watch is not None and not watch.__dict__.get("_checked_mix"):
@@ -22638,12 +22659,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         body = self.__dict__.get("chat_container")
         watch = getattr(body, "_servo_scroll_watch", None)
         cost = getattr(watch, "_frame_cost", None)
-        if getattr(body, "_retained_handoff", False) and abs(speed) * 0.24 > 2 * height:
+        if getattr(body, "_retained_handoff", False) and self._history_fast_input(height):
             # 从物理输入到视口扫描、排版、合成和 Qt 曝光可能跨越多个事件循环。
             # 用最近四个同方向输入覆盖真实路程，不能让某张轻页的低延迟耗尽下一张的提前量。
             travel = sum(self.__dict__.get("_history_travel", ()))
             estimate = height + int(abs(speed) * (cost if isinstance(cost, float) else 0.24))
-            return min(5 * height, max(2 * height + 1, travel + height, estimate))
+            # 已连续跨过半屏且实际交接慢时，给冷页再留一屏。仍受原有槽位和总页数限制。
+            slow = abs(speed) * 0.24 <= 2 * height or (isinstance(cost, float) and cost >= 0.1)
+            mixed = watch is not None and watch.__dict__.get("_mixed_rows")
+            minimum = 3 * height if mixed and slow and travel * 2 >= height else 2 * height + 1
+            return min(5 * height, max(minimum, travel + height, estimate))
         if isinstance(cost, float) and abs(speed) * 0.24 > 2 * height:
             # 从实际卡片创建到正文像素验收，额外留一屏反应空间。
             return min(4 * height, max(2 * height + 1, height + int(abs(speed) * cost)))

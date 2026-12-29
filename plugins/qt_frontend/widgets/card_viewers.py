@@ -107,7 +107,7 @@ from .render import (
     render_message,
 )
 from .render.group_dom import GROUP_CSS, GROUP_JS
-from .render.live_rows import render_rows
+from .render.live_rows import completes_list_marker, render_rows
 from .render.web_skeleton import WebSkeleton
 from ..contracts.message_layout import ORIGINAL, describe_group, layout_items
 from .render_crash_queue import RenderCrashQueue
@@ -394,6 +394,7 @@ class ConsoleMonitorPage(QObject):
         super().__init__(parent)
         self._geom_target_ref = None
         self._dom_text_len = -1
+        self._revealing_text = False
         self._selected_text = ""
 
     def runJavaScript(self, source, callback=None):
@@ -517,6 +518,7 @@ class ConsoleMonitorPage(QObject):
             # [T37] 第 5 字段：正文可见文本长度（内容哨兵，见 _content_sentinel_check）；
             # None = 旧骨架/降级路径未携带 → 存 -1，哨兵视作"未知"不动作。
             self._dom_text_len = dom_text_len if dom_text_len is not None else -1
+            self._revealing_text = len(parts) >= 9 and parts[8] == "1"
             group_motion = msg.startswith("pywebview_group_height:")
             if not group_motion and h < 40 and dom_text_len == 0:
                 if self.__dict__.get("_history_cover") is not None:
@@ -558,7 +560,19 @@ class ConsoleMonitorPage(QObject):
                 if sip.isdeleted(cover):
                     self.__dict__.pop("_history_cover")
                 elif phase == "pywebview_history_painted":
-                    cover.reveal_web_content(self)
+                    if cover._stamp is not None and cover._web_surface is None and self.parent()._image.isNull():
+                        # 共享画布在系统繁忙时可能晚于脚本的超时回执。保留现有快照，
+                        # 正常帧依旧立即接管。仅为无帧的异常路径留一次有界兜底。
+                        def release_if_current():
+                            if (
+                                not sip.isdeleted(self) and not sip.isdeleted(cover)
+                                and self.__dict__.get("_history_cover") is cover
+                            ):
+                                cover.reveal_web_content(self)
+
+                        QTimer.singleShot(500, release_if_current)
+                    else:
+                        cover.reveal_web_content(self)
                 else:
                     cover.dismiss(self)
         elif msg == "pywebview_ready":
@@ -1621,14 +1635,14 @@ class CodeWebViewer(ServoView):
         window_height = self.window().height()
         band = max(400, window_height * 2)
         if (
-            rows > window_height
+            band >= 1000 and rows > window_height
             and self.__dict__.get("_shared_canvas")
             and not self.__dict__.get("_has_charts")
             and not self.__dict__.get("_exporting_image")
         ):
-            # 长正文的预绘带至少覆盖一屏半。按 256 行向上取整，避免拖动窗口下沿时
+            # 长正文沿用约两屏的预绘距离，按 200 行复用同一画布，避免拖动窗口下沿时
             # 每变动一个像素就重建共享画布。正文逻辑高度和物理纹理上限都保持原值。
-            band = min(band, max(400, ((window_height * 3 + 511) // 512) * 256))
+            band -= band % 200
         return min(rows, band, limit)
 
     # 标记帧超时：超过 _BAND_MAX_RETRIES 次仍等不到带标记的帧就放弃本次切带，
@@ -2522,6 +2536,7 @@ class CodeWebViewer(ServoView):
         self._webgl_ctx_lost_count = 0
         RenderCrashQueue.get_instance().discard(self)
         self._document_height = 0
+        self.__dict__.pop("_last_reported_width", None)
         self.__dict__.pop("_last_reported_target", None)
         self.__dict__.pop("_confirmed_toggle_height", None)
         self._empty_report_blocked_until = 0.0
@@ -2799,6 +2814,9 @@ class CodeWebViewer(ServoView):
         cap = self.__dict__.get("_body_max_h_applied") or self.MAX_HEIGHT
         final_h = min(h + 2, cap)
         previous = self.__dict__.get("_last_reported_target")
+        # 收放工作台会改变换行。即使换行前后等高，也要确认这次测量属于当前栏宽。
+        if self.__dict__.get("_full_card_height"):
+            self._last_reported_width = self.width()
         self._last_reported_target = final_h
         if self.__dict__.get("_reflow_frame") is not None and abs(vh_now - final_h) <= 2:
             # 换行前后等高时不会触发 Qt resize，仍须用新宽度的图像替换旧图。
@@ -2819,6 +2837,8 @@ class CodeWebViewer(ServoView):
         c = getattr(self, "_rdiag", None)
         if c is not None:
             c[key] += 1
+
+    _CONTENT_STALL_SECONDS = 4.0
 
     def _content_sentinel_check(self):
         """[T37] 内容哨兵：流式中正文几乎空但 markdown 大量积压 → 强制补渲。
@@ -2875,7 +2895,7 @@ class CodeWebViewer(ServoView):
             self._sentinel_ineffective = 0
         elif (
             self._sentinel_stall_ts
-            and now_l2 - self._sentinel_stall_ts >= 4.0
+            and now_l2 - self._sentinel_stall_ts >= self._CONTENT_STALL_SECONDS
             and md_len_l2 - self._sentinel_stall_md >= 1500
             and not _has_unclosed_think_or_tool(self._markdown_text)
             and not _has_unclosed_chart_fence(self._markdown_text)
@@ -2931,6 +2951,14 @@ class CodeWebViewer(ServoView):
         dom_len = getattr(_page, "_dom_text_len", -1) if _page is not None else -1
         if dom_len < 0 or dom_len >= 200:
             return  # 未知（旧骨架）或正文健康
+        # 负载高时逐字显示可能超出首包窗口。保留正在更新的正文，避免全量补渲打断
+        # 选择和动画。空白、队列排空或文字长时间没有变化时仍按原逻辑恢复。
+        if (
+            dom_len > 0
+            and getattr(_page, "_revealing_text", False)
+            and now_l2 - self._sentinel_stall_ts < self._CONTENT_STALL_SECONDS
+        ):
+            return
         # think 未闭合期间正文静默累积是设计行为（防 spinner 闪烁），不触发
         if _has_unclosed_think(self._markdown_text):
             return
@@ -3200,6 +3228,7 @@ class CodeWebViewer(ServoView):
         page = self.page()
         page._last_card_reading = False
         page._dom_text_len = -1
+        page._revealing_text = False
         if self.__dict__.get("_is_js_ready"):
             # 同一页面按序执行清空、切换代次、写入新内容，池中空白帧也不归新卡。
             page.runJavaScript(f"window._dfxGeometryEpoch={self._geometry_epoch};")
@@ -3741,6 +3770,7 @@ class CodeWebViewer(ServoView):
         mono_font = "Consolas, Menlo, monospace"
         # 代码块工具栏 / 思考图标：mask 图统一内联为 data URI（qrc: 会被
         # WebEngine 的 CORS 策略拦掉，图标整片不绘制，见 _code_icon_mask_uri）
+        from .message_search import FIND_COLORS_CSS
         from ..utils.theme_refresh import welcome_icon_css
 
         icon_files = {"save": "导入.svg", "copy": "复制.svg", "max": "最大化.svg", "think": "思考过程.svg", "down": "展开.svg"}
@@ -3760,6 +3790,7 @@ class CodeWebViewer(ServoView):
         <head>
             <meta charset="utf-8">
             {cdn_libs}
+            <style id="dfx-find-colors">{FIND_COLORS_CSS}</style>
             <style id="welcome-icon-css">{welcome_icon_css(theme["text_secondary"], theme["text_muted"]) if self._light_skeleton else ""}</style>
             <style>
                 :root {{
@@ -3987,9 +4018,13 @@ class CodeWebViewer(ServoView):
                 li {{ margin: 4px 0; color: var(--text); }}
                 /* Servo 0.8 的列表 marker 不递增（<ol> 全显示 0.，counter() 也不支持）：
                    序号由 Python number_ordered_lists 写进 data-n，这里画出来。 */
-                ol {{ list-style: none; }}
+                ol {{ list-style: none; padding-left: 2.65em; }}
                 ol > li {{ position: relative; }}
-                ol > li::before {{ content: attr(data-n) ". "; position: absolute; left: -20px; width: 20px; color: var(--text-muted); }}
+                /* 编号从正文向左展开，位数增加不会遮住首字或推动已经显示的列表。 */
+                ol > li::before {{
+                    content: attr(data-n) "."; position: absolute; right: 100%; margin-right: .5em;
+                    white-space: nowrap; color: var(--text-muted); font-variant-numeric: tabular-nums;
+                }}
                 strong {{ color: var(--text) !important; font-weight: 600; }}
                 em {{ color: var(--text-secondary) !important; font-style: italic; }}
                 code:not(.code-content *):not(pre code) {{ 
@@ -7686,7 +7721,7 @@ class CodeWebViewer(ServoView):
                     return live?.textContent.length || 0;
                 }}
                 // 消费旧尾段已显示的字数；格式节点保存原位，组件子树完整交给各自的初始化器。
-                function revealProse(root, shown, containerId, key) {{
+                function revealProse(root, shown, containerId, key, first = root.firstChild) {{
                     const allowed = 'p,strong,b,em,i,a,code,br,del,h1,h2,h3,h4,h5,h6,ul,ol,li,blockquote';
                     const targets = [];
                     const pending = [];
@@ -7709,7 +7744,7 @@ class CodeWebViewer(ServoView):
                             shown = Math.max(0, shown - (node.textContent || '').length);
                         }}
                     }}
-                    for (const child of root.childNodes) visit(child);
+                    for (let child = first; child; child = child.nextSibling) visit(child);
                     if (pending.length) {{
                         const st = window._v2tw;
                         st.richTargets = targets.reverse().concat(st.richTargets);
@@ -7717,22 +7752,30 @@ class CodeWebViewer(ServoView):
                     }}
                     return shown;
                 }}
-                // 只复用独立表格或单层列表中已显示完整的行。半行和后续内容一起替换。
-                function updateLiveRows(live, html, body, table) {{
+                // 只替换独立表格、单层列表的末行。保留前面各行，包括仍在逐字显示的行。
+                function updateLiveRows(live, html, body, listTag, rowTag) {{
                     const prefix = body?._stableRows;
                     if (!prefix || !body.lastElementChild || !html.startsWith(prefix)
-                        || live.childNodes.length !== 1 || !html.startsWith(table ? '<tr>' : '<li>', prefix.length))
+                        || live.lastChild !== (listTag ? body : body.parentElement?.parentElement)
+                        || !html.startsWith(rowTag, prefix.length))
                         return false;
                     const next = document.createElement('div');
-                    next.innerHTML = (table ? '<table><tbody>' : '<ul>') + html.slice(prefix.length);
-                    const tail = next.querySelector(table ? 'tbody' : 'ul');
+                    next.innerHTML = (listTag ? '<' + listTag + '>' : '<table><tbody>') + html.slice(prefix.length);
+                    const tail = next.querySelector(listTag || 'tbody');
                     if (!tail?.firstElementChild) return false;
                     // 缩进换行也是文本节点，一并替换，防止逐包累积空行。
                     const last = body.lastElementChild;
-                    while (body.lastChild !== last) body.lastChild.remove();
-                    last.remove();
+                    let shown = 0;
+                    while (true) {{
+                        const child = body.lastChild;
+                        if (listTag) shown += child.textContent.length;
+                        child.remove();
+                        if (child === last) break;
+                    }}
+                    const first = tail.firstChild;
+                    const roots = Array.from(tail.children);
                     while (tail.firstChild) body.appendChild(tail.firstChild);
-                    return true;
+                    return {{first, roots, shown}};
                 }}
                 window._v2LiveTailHtml = function (containerId, key, html, reveal, rows) {{
                     var node = window._v2LiveNode(containerId, key);
@@ -7749,19 +7792,26 @@ class CodeWebViewer(ServoView):
                         live.style.removeProperty('--dfx-live-tail');
                         live._dfxLiveTail = false;
                     }}
-                    // beginTailReveal 会收回未显示的文字。仍在逐帧写入的列表必须从完整 HTML 恢复。
                     const table = rows === 'table';
-                    const selector = table ? '.table-scroll-wrapper > table > tbody' : ':scope > ul';
-                    let body = rows && (table || !window._v2tw.buf.length) && live.querySelector(selector);
-                    const shown = beginTailReveal(containerId, key, live);
-                    if (!body || !updateLiveRows(live, html, body, table)) {{
+                    const listTag = table ? null : rows === 'ordered' ? 'ol' : 'ul';
+                    const rowTag = table ? '<tr>' : rows === 'ordered' ? '<li data-n="' : '<li>';
+                    const selector = table ? '.table-scroll-wrapper > table > tbody' : ':scope > ' + listTag;
+                    const st = window._v2tw;
+                    const canReuse = !st.buf || (reveal && st.key === key && st.cid === containerId);
+                    let body = rows && canReuse && live.querySelector(selector);
+                    const patch = body && updateLiveRows(live, html, body, listTag, rowTag);
+                    // 增量替换后，beginTailReveal 只回收已断开的末行目标。保留前面行的
+                    // 待写文字和原有时钟，新尾行从原来的显示进度继续，不重播整个列表。
+                    const shown = beginTailReveal(containerId, key, patch ? null : live);
+                    if (!patch) {{
                         window._replaceLiveTailHtml(live, html);
                         if (table) window._wrapTablesIn([live]);
                         body = rows && live.querySelector(selector);
                     }}
-                    if (body) body._stableRows = html.slice(0, html.lastIndexOf(table ? '<tr>' : '<li>'));
+                    if (body) body._stableRows = html.slice(0, html.lastIndexOf(rowTag));
                     live.classList.add('v2-live-html');
-                    window._v2tw.node = node;
+                    st.node = node;
+                    const roots = patch ? patch.roots : [live];
                     // 🐛 2026-12-11 流式期间首个 widget 永不初始化：_render_inline_tail
                     // 会把已闭合的 ```widget 围栏升级成 .drifox-widget 容器（
                     // _promote_render_fences_html），但本函数此前只做 innerHTML 注入，
@@ -7770,13 +7820,14 @@ class CodeWebViewer(ServoView):
                     // 与 _v2LiveSplit / patchBlocks 保持同一套后处理：任一初始化器缺失
                     // 或抛错都不得中断后续（异常域隔离）。
                     try {{
-                        if (typeof window._initEchartsIn === 'function') window._initEchartsIn([live]);
-                        if (typeof renderMermaidBlocks === 'function') renderMermaidBlocks([live]);
-                        if (typeof renderKatexBlocks === 'function') renderKatexBlocks([live]);
-                        if (typeof window._runFenceAssets === 'function') window._runFenceAssets([live]);
-                        if (typeof window._initWidgets === 'function') window._initWidgets([live]);
+                        if (typeof window._initEchartsIn === 'function') window._initEchartsIn(roots);
+                        if (typeof renderMermaidBlocks === 'function') renderMermaidBlocks(roots);
+                        if (typeof renderKatexBlocks === 'function') renderKatexBlocks(roots);
+                        if (typeof window._runFenceAssets === 'function') window._runFenceAssets(roots);
+                        if (typeof window._initWidgets === 'function') window._initWidgets(roots);
                     }} catch (err) {{}}
-                    if (reveal) revealProse(live, shown, containerId, key);
+                    if (reveal && !patch) revealProse(live, shown, containerId, key);
+                    else if (reveal && listTag) revealProse(body, patch.shown, containerId, key, patch.first);
                     return true;
                 }};
                 // 前缀切片结算：把「刚闭合的段」按 markdown 落成节点内的一个
@@ -8415,8 +8466,13 @@ class CodeWebViewer(ServoView):
                         stampFoldHeight(h + 2, tailBand);
                     }}
                     const _vw = Math.round(window.innerWidth || _b.clientWidth || 0);
+                    // 仅正文仍在逐帧显示时附加第九字段。保留真实文字长度，思考区独立计量。
+                    const tw = window._v2tw;
+                    const revealing = tw?.raf && tw.buf && !tw.reasoning && tw.cid === 'content-placeholder'
+                        && tw.node?.isConnected;
                     console.log(prefix + h + '|' + (_b.scrollTop|0) + '|' + (_b.clientHeight|0) +
-                        '|' + (_rd ? '1' : '0') + '|' + _cl + '|' + _ins + '|' + _vw + '|' + window._dfxGeometryEpoch);
+                        '|' + (_rd ? '1' : '0') + '|' + _cl + '|' + _ins + '|' + _vw + '|' + window._dfxGeometryEpoch +
+                        (revealing ? '|1' : ''));
                 }}
                 // 批量报告高度：合并同一帧内的多次请求，动画期间仍暂停报告。
                 //
@@ -11491,7 +11547,7 @@ class CodeWebViewer(ServoView):
         rows = self.__dict__.get("_live_rows")
         kind = ""
         if rows:
-            kind = ",'table'" if rows.header else ",'list'"
+            kind = ",'table'" if rows.header else ",'ordered'" if rows.numbered_items else ",'list'"
         return (
             "if(typeof window._v2LiveTailHtml==='function')window._v2LiveTailHtml('content-placeholder',"
             + json.dumps(key).decode("utf-8")
@@ -11841,11 +11897,13 @@ class CodeWebViewer(ServoView):
                     before_delta <= 0
                     or "\n" in _tail_text[max(0, before_delta - 1):]
                     or (len(_tail_text) < self._TAIL_INLINE_MIN_DELTA and self._has_prose_markup(live_delta))
+                    or (" " in live_delta and completes_list_marker(_tail_text, before_delta))
                 )
                 # 表格不能按普通正文续写，半行增量应落在原单元格中。
-                if live_delta and _tail_text.startswith("|") and (
-                    self.__dict__.get("_live_rows")
-                    or (before_delta < self._TAIL_INLINE_MIN_DELTA and "\n" in _tail_text)
+                rows = self.__dict__.get("_live_rows")
+                if live_delta and (
+                    (rows and rows.header)
+                    or (_tail_text.startswith("|") and before_delta < self._TAIL_INLINE_MIN_DELTA and "\n" in _tail_text)
                 ):
                     layout_changed = True
                 _tail_html = self._v2_live_tail_refresh(_tail_text, layout_changed=layout_changed)

@@ -1,5 +1,10 @@
 """欢迎页更新日志的错误恢复和缓存续期。"""
 
+from threading import Event
+
+import pytest
+from PyQt5.QtCore import QThread
+
 from plugins.welcome_changelog.ui import _fetcher, _render
 
 
@@ -38,3 +43,44 @@ def test_refresh_same_version_and_empty_list(monkeypatch):
     _fetcher._on_finished_main([{"releases": []}])
     assert "暂时还没有发布记录" in _render.render_changelog({})
     assert not calls
+
+
+@pytest.mark.parametrize("status", [200, 304, 429])
+def test_refresh_waits_for_worker_exit(monkeypatch, qtbot, qapp, status):
+    """网络返回与线程退出之间仍有清理工作，期间不应释放线程或开始下一次请求。"""
+    ready, release = Event(), Event()
+    requests, refreshes = [], []
+    run = _fetcher.ChangelogFetcher.run
+
+    def request(url, **kwargs):
+        requests.append(url)
+        return {"ok": True, "status": status, "text": '[{"tag_name":"v2"}]'}
+
+    def delay_exit(self):
+        run(self)
+        ready.set()
+        release.wait(5)
+
+    monkeypatch.setattr(_fetcher, "_cache", {"releases": [{"tag_name": "v1"}], "etag": "previous"})
+    monkeypatch.setattr(_fetcher, "_caps", lambda cap: request)
+    monkeypatch.setattr(_fetcher, "_publish_refresh", lambda: refreshes.append(QThread.currentThread()))
+    monkeypatch.setattr(_fetcher.ChangelogFetcher, "run", delay_exit)
+    _fetcher.start_fetch()
+    worker = _fetcher._active_fetcher
+    try:
+        qtbot.waitUntil(ready.is_set)
+        qapp.processEvents()
+        assert _fetcher.get_cached_state()["loading"] and not refreshes
+        _fetcher.start_fetch()
+        assert _fetcher._active_fetcher is worker and len(requests) == 1
+    finally:
+        release.set()
+        assert worker.wait(2000)
+        qapp.processEvents()
+    assert refreshes == [qapp.thread()]
+    state = _fetcher.get_cached_state()
+    assert not state["loading"]
+    if status == 429:
+        assert state["last_error"] and state["previous"][0]["tag_name"] == "v1"
+    else:
+        assert state["releases"][0]["tag_name"] == ("v2" if status == 200 else "v1")

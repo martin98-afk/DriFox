@@ -56,6 +56,7 @@
       "estimate_tokens": "tokens.estimate_tokens",
       "extract_project_initials": "project_meta.extract_project_initials",
       "get_app_data_dir": "paths.get_app_data_dir",
+      "OAuthCache": "oauth_cache.OAuthCache",
       "get_local_skills": "resources.get_local_skills",
       "get_project_color": "project_meta.get_project_color",
       "get_skill_by_name": "resources.get_skill_by_name",

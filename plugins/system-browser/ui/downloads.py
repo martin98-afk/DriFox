@@ -31,6 +31,11 @@ def save_link(owner, address):
     request = QNetworkRequest(url)
     request.setAttribute(QNetworkRequest.RedirectPolicyAttribute, QNetworkRequest.NoLessSafeRedirectPolicy)
     reply = manager.get(request)
+    # Qt 持有原生请求，Python 包装与读写回调却可能形成孤立的循环引用。
+    # 下载期间由管理器持有包装，销毁时只用整数键清理，不再访问已失效的 reply。
+    pending = vars(manager).setdefault("_active_downloads", {})
+    token = id(reply)
+    pending[token] = reply
     reply.setReadBufferSize(256 * 1024)
     download_id = upsert_download(address, target, "downloading", 0, -1)
     written = 0
@@ -45,6 +50,7 @@ def save_link(owner, address):
         written += data.size()
 
     def interrupted():
+        pending.pop(token, None)
         if active:
             output.cancelWriting()
             update_download_state(download_id, "interrupted", written, -1)

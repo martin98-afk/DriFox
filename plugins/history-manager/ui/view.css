@@ -66,6 +66,11 @@ html, body { overflow: hidden; }
     font-weight: var(--fw-medium);
     font-variant-numeric: tabular-nums;
 }
+/* 正文检索只改变现有计数底色，不引入持续重绘或挤占结果宽度。 */
+.search-info.motion .result-count { transition: background-color var(--dur-hover) var(--ease-hover); }
+.search-info.pending .result-count { background-color: var(--selected); }
+.search-info.failed .result-context,
+.search-info.failed:not([hidden]) + .tree-body .empty-message { color: var(--danger); }
 .result-progress {
     position: absolute;
     left: 4px;
@@ -321,7 +326,16 @@ html, body { overflow: hidden; }
     line-height: var(--row-height);
 }
 .tree-body.motion .section-caret,
-.tree-body.motion .team > svg:last-child { transition: transform 140ms ease-out; }
+.tree-body.motion .folder-glyph,
+.tree-body.motion .team > svg:last-child {
+    transition: transform var(--dur-hover) var(--ease-hover);
+}
+.tree-body .section-toggle:focus-visible .section-caret,
+.tree-body .project-name:focus-visible .folder-glyph,
+.tree-body .project-name:focus-visible .folder-glyph::before,
+.tree-body .project-name:focus-visible .folder-glyph::after {
+    border-color: var(--accent);
+}
 
 /* 项目行状态摘要：该项目下 运行中 / 等待回答 / 出错 会话计数（0 不显示，全 0 不渲染节点）。
    运行中小环由 Qt 覆盖层按 11px 播放，等待和出错保留静态小点；
@@ -336,7 +350,14 @@ html, body { overflow: hidden; }
     font-variant-numeric: tabular-nums;
     color: var(--text-secondary);
 }
-#root .tree-body .state-count { display: inline-flex; align-items: center; gap: 3px; }
+#root .tree-body .state-count {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-variant-numeric: tabular-nums;
+}
+/* 8 px 提示点与 11 px 动画环共用同一占位，状态切换时不推挤项目标题。 */
+#root .tree-body .state-count:not(.running) .state-dot { margin: 0 1.5px; }
 #root .tree-body .state-count .state-dot {
     flex: none;
     box-sizing: border-box;
@@ -526,8 +547,9 @@ html.run-state-overlay .tree-body.run-state-animating .run-state.waiting { backg
     box-shadow: inset 0 0 0 1px var(--accent);
 }
 .tree-body .list-item.drag-source { opacity: .35; }
+.tree-body.motion .list-item.drag-source { transition: opacity var(--dur-press) var(--ease-hover); }
+.drag-ghost, .drag-indicator { position: fixed; left: 0; top: 0; }
 .drag-ghost {
-    position: fixed;
     z-index: 9999;
     display: flex;
     align-items: center;
@@ -538,17 +560,24 @@ html.run-state-overlay .tree-body.run-state-animating .run-state.waiting { backg
     font-size: .88em;
     box-sizing: border-box;
     pointer-events: none;
-    background: var(--surface);
+    background: var(--panel);
     border: 1px solid var(--border);
     border-radius: var(--r-md);
     box-shadow: var(--shadow-md);
     color: var(--text);
     overflow: hidden;
 }
-.drag-count { font-weight: 600; color: var(--accent); }
+.drag-count {
+    flex: none;
+    padding: 1px 5px;
+    color: var(--accent);
+    background: var(--selected);
+    font-weight: var(--fw-medium);
+    font-variant-numeric: tabular-nums;
+    border-radius: var(--r-sm);
+}
 .drag-ghost .caption { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .drag-indicator {
-    position: fixed;
     z-index: 9999;
     display: none;
     height: 2px;
@@ -564,6 +593,6 @@ html.run-state-overlay .tree-body.run-state-animating .run-state.waiting { backg
     height: 8px;
     border-radius: 50%;
     box-sizing: border-box;
-    background: var(--surface);
+    background: var(--panel);
     border: 2px solid var(--accent);
 }

@@ -23,6 +23,24 @@ Phase F：原 setup_ui 底部输入区域段（计划标注 3262-3410，实际 3
 from ...contracts.ui_module import UIModule
 
 
+def _bind_image_draft_key(host):
+    """保存图片期间可能切换会话，空白页还需区分项目。"""
+    from weakref import ref
+
+    from PyQt5 import sip
+
+    owner = ref(host)
+
+    def draft_key():
+        window = owner()
+        if window is None or sip.isdeleted(window) or getattr(window, "_is_destroyed", False):
+            return None
+        key = getattr(window, "_input_draft_key", None)
+        return getattr(window, "_current_session_id", ""), key() if key else ""
+
+    host.input_area._image_draft_key = draft_key
+
+
 class InputCardModule(UIModule):
     """输入卡模块：输入卡 + 附件区 + 命令/文件提及/撤销删除三张浮动卡"""
 
@@ -30,6 +48,7 @@ class InputCardModule(UIModule):
 
     def refresh_live(self, host, *, undo):
         """已挂载的输入卡也应用新的媒体布局；回滚时不触碰草稿。"""
+        undo.after_commit(lambda: _bind_image_draft_key(host))
         undo.after_commit(host._refresh_attachment_presentation)
 
     def build(self, host) -> None:
@@ -109,6 +128,7 @@ class InputCardModule(UIModule):
 
         # 输入框（融入卡片，无边框）
         host.input_area = SendableTextEdit(host._input_card)
+        _bind_image_draft_key(host)
         host.input_area._agent_combo.hide()
         host.input_area._initializing = False
         # host.input_area.setFixedHeight(52)

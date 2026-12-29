@@ -222,6 +222,7 @@ _START_HTML = """
         <div class="search-box">
           <span class="s-ic"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg></span>
           <input id="q" type="text" role="combobox" aria-controls="pop" aria-expanded="false" aria-autocomplete="list"
+            aria-keyshortcuts="PageUp PageDown"
             aria-label="搜索网页或插件" placeholder="搜索网页、插件…" autocomplete="off" spellcheck="false">
           <span class="kbd" id="shortcut">Ctrl K</span>
           <button type="button" id="clearSearch" aria-label="清空搜索" title="清空搜索" hidden>
@@ -285,7 +286,8 @@ button{font-family:inherit}
   background:var(--surface);border:1px solid var(--divider);border-radius:12px;
   transition:border-color var(--feedback,120ms) ease-out,box-shadow var(--feedback,120ms) ease-out}
 .search-box:focus-within{border-color:var(--accent);box-shadow:0 0 0 3px var(--hover)}
-.search-box .s-ic{display:inline-flex;color:var(--text-3);flex:0 0 auto}
+.search-box .s-ic{display:inline-flex;color:var(--text-2);flex:0 0 auto}
+.search-box:focus-within .s-ic{color:var(--accent)}
 .search-box input{flex:1;min-width:0;border:0;outline:0;background:transparent;
   font-family:inherit;font-size:var(--fs-14);color:var(--text)}
 .search-box input::placeholder{color:var(--text-3)}
@@ -309,26 +311,29 @@ button{font-family:inherit}
   .pop.searching>.pop-label,.pop.searching #pluginHits>.pop-label{display:none}
 }
 .pop-results{position:relative;min-height:0;max-height:min(360px,40vh);overflow-y:auto;overscroll-behavior:contain}
-.pop-label{font-size:var(--fs-10-5);color:var(--text-3);padding:5px 8px 3px}
+.pop-label{font-size:var(--fs-10-5);color:var(--text-2);padding:5px 8px 3px}
 .pop-item{appearance:none;border:0;background:transparent;width:100%;text-align:left;
   display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:7px;
   font-size:var(--fs-12-5);color:var(--text);cursor:pointer}
 .pop-item:hover{background:var(--hover)}
 .pop-item.sel{background:linear-gradient(var(--accent),var(--accent)) 2px center / 3px 1.15em no-repeat var(--selected);
   animation:point-result var(--feedback,120ms) ease-out}
-.pop-item.sel .pop-ic{color:var(--accent)}
+.pop-item:hover .pop-ic,.pop-item.sel .pop-ic{color:var(--accent)}
 @keyframes point-result{from{background-size:3px .55em}to{background-size:3px 1.15em}}
 .pop-item>span:nth-child(2){min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .pop-item,.ghost-btn{transition:background-color var(--feedback,120ms) ease-out}
 .pcard:focus-visible,.ghost-btn:focus-visible,.eye:focus-visible,.done-btn:focus-visible,.linkbtn:focus-visible{
   outline:2px solid var(--accent);outline-offset:-2px}
 .pop-ic{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;
-  color:var(--text-2);flex:0 0 auto}
+  color:var(--text-2);flex:0 0 auto;transition:opacity var(--feedback,120ms) ease-out}
+.pop-item:active .pop-ic{opacity:.72}
 .pop-ic img.ic{width:15px;height:15px}
 .pop-sub{margin-left:auto;flex-shrink:0;max-width:42%;overflow:hidden;white-space:nowrap;
   text-overflow:ellipsis;font-size:var(--fs-10-5);color:var(--text-3)}
 .pop-divider{height:1px;background:var(--divider);margin:4px 6px}
-.pop-foot{padding:4px 8px 2px;font-size:var(--fs-10-5);color:var(--text-3)}
+.pop-foot{padding:4px 8px 2px;font-size:var(--fs-10-5);color:var(--text-2)}
+.page-keys{display:none}
+@media (min-width:420px){.pop.paged .page-keys{display:inline}}
 
 .sec-head{display:flex;align-items:center;justify-content:space-between;margin:22px 2px 10px}
 .sec-title{font-size:var(--fs-13);font-weight:600;color:var(--text);letter-spacing:.01em}
@@ -408,7 +413,7 @@ _START_JS = r"""
   var query = '';
   var sel = 0;
   var hits = [];
-  var options = [];
+  var options = [], activeOption = null;
   var bridge = null;
   var mgrSort = null;
   var managerDirty = true, gridDirty = true;
@@ -622,7 +627,21 @@ _START_JS = r"""
   }
 
   // 仅本次下拉中复用条目。清单、主题切换和收起都会释放旧图标。
-  var searchRows = new Map();
+  var searchRows = new Map(), maxSearchRows = 256;
+  function resultRow(i) {
+    var entry = hits[i], row = searchRows.get(entry);
+    if (!row) {
+      var tmp = document.createElement('div');
+      tmp.innerHTML = hitHtml(entry, i);
+      row = tmp.firstElementChild;
+      if (searchRows.size >= maxSearchRows) searchRows.clear();
+      searchRows.set(entry, row);
+    } else if (row.id !== 'hit-' + i) {
+      row.id = 'hit-' + i;
+      row.setAttribute('data-pick', i);
+    }
+    return row;
+  }
 
   // 大目录仅挂载可视行、上下缓冲和键盘目标。网页搜索始终在滚动区域外。
   var resultWindow = null, resultStep = 0;
@@ -651,9 +670,7 @@ _START_JS = r"""
     });
     function mount(i) {
       if (i >= hits.length || options[i]) return;
-      var tmp = document.createElement('div');
-      tmp.innerHTML = hitHtml(hits[i], i);
-      var row = tmp.firstElementChild;
+      var row = resultRow(i);
       row.style.top = (i * step) + 'px';
       row.style.height = step + 'px';
       row.setAttribute('aria-posinset', i + 1);
@@ -664,7 +681,6 @@ _START_JS = r"""
     }
     for (var i = start; i < end; i++) mount(i);
     mount(keep);
-    if (target === 0) list.scrollTop = 0;
   }
 
   function renderSearch(pop, q) {
@@ -676,24 +692,24 @@ _START_JS = r"""
         '<button type="button" class="pop-item" role="option" tabindex="-1">' +
         '<span class="pop-ic">' + ICON_GLOBE + '</span><span id="searchText"></span></button>' + FOOT;
     }
-    var selected = pop.querySelector('.sel');
-    if (selected) {
-      selected.classList.remove('sel');
-      selected.setAttribute('aria-selected', 'false');
-    }
     var text = $('searchText'), web = text.parentNode, list = $('popResults');
     text.textContent = '在浏览器中搜索“' + q + '”';
-    web.id = 'hit-' + hits.length;
-    web.setAttribute('data-pick', hits.length);
-    web.setAttribute('aria-posinset', hits.length + 1);
-    web.setAttribute('aria-setsize', hits.length + 1);
-    $('pluginHits').hidden = !hits.length;
-    var count = $('hitCount');
-    if (count.textContent !== String(hits.length)) count.textContent = hits.length;
+    if (web.id !== 'hit-' + hits.length) {
+      web.id = 'hit-' + hits.length;
+      web.setAttribute('data-pick', hits.length);
+      web.setAttribute('aria-posinset', hits.length + 1);
+      web.setAttribute('aria-setsize', hits.length + 1);
+      $('pluginHits').hidden = !hits.length;
+      $('hitCount').textContent = hits.length;
+      // 结果区最高 360 px，每行至少 28 px。长列表且宽度足够时再展示翻页提示。
+      pop.classList.toggle('paged', hits.length > 12);
+    }
     // 连续输入同一批插件共有的前缀时，仅更新网页搜索文案和键盘目标。
     var previous = resultWindow;
     if (previous && previous.items.length === hits.length &&
         hits.every(function (entry, i) { return entry === previous.items[i]; })) return previous.slots;
+    // 复用跨阈值的插件行，先断开旧轨道，避免缓存一行就连带保留整组。
+    if (previous) previous.track.replaceChildren();
     resultWindow = null;
     list.onscroll = null;
     if (hits.length > 128) {
@@ -711,18 +727,22 @@ _START_JS = r"""
       list.onscroll = function () { if (resultWindow && resultWindow.list === list) mountResults(); };
       return slots;
     }
-    if (searchRows.size + hits.length > 256) searchRows.clear();
     var missing = hits.filter(function (entry) { return !searchRows.has(entry); });
+    if (searchRows.size + missing.length > maxSearchRows) {
+      searchRows.clear();
+      missing = hits;
+    }
     if (missing.length) {
       var tmp = document.createElement('div');
       tmp.innerHTML = missing.map(hitHtml).join('');
       missing.forEach(function (entry, i) { searchRows.set(entry, tmp.children[i]); });
     }
     var rows = hits.map(function (entry, i) {
-      var row = searchRows.get(entry);
-      if (row.id !== 'hit-' + i) {
-        row.id = 'hit-' + i;
-        row.setAttribute('data-pick', i);
+      var row = resultRow(i);
+      if (row.hasAttribute('aria-posinset')) {
+        row.style.top = row.style.height = '';
+        row.removeAttribute('aria-posinset');
+        row.removeAttribute('aria-setsize');
       }
       return row;
     });
@@ -732,7 +752,7 @@ _START_JS = r"""
     return rows.concat(web);
   }
 
-  var FOOT = '<div class="pop-foot">↑↓ 选择 · ↵ 打开 · Esc 关闭</div>';
+  var FOOT = '<div class="pop-foot">↑↓ 选择 · <span class="page-keys">PgUp / PgDn 翻页 · </span>↵ 打开 · Esc 关闭</div>';
 
   // 只在展开或几何变化时测量。标题、网页操作和键盘提示留在结果滚动区之外。
   function fitPopup() {
@@ -779,22 +799,27 @@ _START_JS = r"""
 
   // 搜索结果变化后才重建列表。方向键只移动当前项，并且只滚动弹层。
   function selectHit(index) {
-    var prev = options[sel];
     if (resultWindow) mountResults(index);
     var row = options[index];
     if (!row) return;
-    if (prev && prev !== row) {
-      prev.classList.remove('sel');
-      prev.setAttribute('aria-selected', 'false');
+    // 连续输入时同一行可能换了序号。只更新指向，不重播选中动效。
+    if (activeOption !== row) {
+      if (activeOption) {
+        activeOption.classList.remove('sel');
+        activeOption.setAttribute('aria-selected', 'false');
+      }
+      activeOption = row;
+      row.classList.add('sel');
+      row.setAttribute('aria-selected', 'true');
     }
     sel = index;
-    row.classList.add('sel');
-    row.setAttribute('aria-selected', 'true');
-    $('q').setAttribute('aria-activedescendant', row.id);
-    // 推荐和搜索共用键盘导航。网页搜索操作和键盘提示始终在滚动区域外。
-    if (resultWindow || index === hits.length) return;
+    var input = $('q');
+    if (input.getAttribute('aria-activedescendant') !== row.id) input.setAttribute('aria-activedescendant', row.id);
+    // 先提交选中样式再复位滚动，避免首行反馈多排版一轮。
+    if (index === hits.length) return;
     var list = $('popResults');
     if (index === 0) { list.scrollTop = 0; return; }
+    if (resultWindow) return;
     var top = row.offsetTop, end = top + row.offsetHeight;
     if (top < list.scrollTop) list.scrollTop = top;
     else if (end > list.scrollTop + list.clientHeight) list.scrollTop = end - list.clientHeight;
@@ -815,6 +840,7 @@ _START_JS = r"""
     // 历史异步返回前可能没有任何推荐。失焦或 Esc 后的迟到结果不能重新展开。
     searchRows.clear();
     resultWindow = null;
+    activeOption = null;
     popRequested = waiting === true;
     sel = 0;
     hits = [];
@@ -892,7 +918,14 @@ _START_JS = r"""
       }
       if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp' || (ev.key === 'Enter' && query.trim())) requestPop();
       if (!options.length) return;
-      if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+      if ((ev.key === 'PageDown' || ev.key === 'PageUp') && !ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey) {
+        ev.preventDefault();
+        if (!hits.length) return;
+        var list = $('popResults');
+        var size = resultWindow ? resultWindow.step : options[0].offsetHeight;
+        var count = Math.max(1, Math.floor(list.clientHeight / Math.max(1, size)));
+        selectHit(Math.max(0, Math.min(options.length - 1, sel + (ev.key === 'PageDown' ? count : -count))));
+      } else if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
         ev.preventDefault();
         var step = ev.key === 'ArrowDown' ? 1 : -1;
         selectHit((sel + step + options.length) % options.length);

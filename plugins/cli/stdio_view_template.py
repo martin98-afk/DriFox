@@ -8,8 +8,12 @@ TEMPLATES = ("typescript-ui", "node-ui", "swift-ui")
 def view_template(name, template, title=None):
     swift = template == "swift-ui"
     manifest = {
-        "name": name, "version": "0.1.0", "type": "user", "api_version": 2,
-        "components": {"ui": True}, "capabilities": [],
+        "name": name,
+        "version": "0.1.0",
+        "type": "user",
+        "api_version": 2,
+        "components": {"ui": True},
+        "capabilities": [],
         "ui_worker": {
             "view": "appkit" if swift else "controls",
             "title": title or name,
@@ -58,7 +62,7 @@ export function ui(message) {
 }
 """
 
-_SWIFT = r'''import Foundation
+_SWIFT = r"""import Foundation
 
 // 仅处理业务。保存此文件会试载新进程，现有 AppKit 控件保持原位。
 func ui(_ event: [String: Any]) -> [String: Any] {
@@ -67,6 +71,7 @@ func ui(_ event: [String: Any]) -> [String: Any] {
     let action = event["event"] as? String ?? ""
     let count = (state["count"] as? Int ?? 0) + (["click", "submit"].contains(action) ? 1 : 0)
     return ["patch": [
+        "title": "原生界面示例", "button": "确认", "spacing": 12,
         "greeting": name.isEmpty ? "请输入名字" : "你好，" + name,
         "count": count, "result": "已确认 \(count) 次"
     ]]
@@ -93,15 +98,17 @@ while let line = readLine() {
         reply(seq, false, "InvalidAction")
     }
 }
-'''
+"""
 
-_APPKIT = r'''import AppKit
+_APPKIT = r"""import AppKit
 
 // AppKit 直接创建视图。所有入口都在主线程执行，业务通过 stdio 异步返回。
 public typealias Emit = @convention(c) (UnsafeRawPointer?, Int) -> Void
 
 final class Panel: NSView, NSTextFieldDelegate {
     var emit: Emit?
+    let title = NSTextField(labelWithString: "")
+    let stack = NSStackView()
     let input = NSTextField(string: "")
     let hello = NSTextField(labelWithString: "")
     let result = NSTextField(labelWithString: "")
@@ -115,11 +122,13 @@ final class Panel: NSView, NSTextFieldDelegate {
         input.delegate = self
         input.target = self
         input.action = #selector(submit)
+        for notification in [Notification.Name.NSUndoManagerDidUndoChange, .NSUndoManagerDidRedoChange] {
+            NotificationCenter.default.addObserver(self, selector: #selector(historyChanged(_:)), name: notification, object: nil)
+        }
         confirm.target = self
         confirm.action = #selector(click)
-        let title = NSTextField(labelWithString: "原生界面示例")
         title.font = .boldSystemFont(ofSize: 18)
-        let stack = NSStackView(views: [title, input, hello, confirm, result])
+        for view in [title, input, hello, confirm, result] { stack.addArrangedSubview(view) }
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 12
@@ -136,16 +145,29 @@ final class Panel: NSView, NSTextFieldDelegate {
     required init?(coder: NSCoder) { return nil }
 
     func send(_ id: String, _ event: String) {
-        let message: [String: Any] = ["id": id, "event": event, "patch": ["name": input.stringValue]]
+        let name = input.currentEditor()?.string ?? input.stringValue
+        let message: [String: Any] = ["id": id, "event": event, "patch": ["name": name]]
         guard let data = try? JSONSerialization.data(withJSONObject: message) else { return }
         data.withUnsafeBytes { emit?($0.baseAddress, data.count) }
     }
 
+    @objc func historyChanged(_ note: Notification) {
+        guard let editor = input.currentEditor(), let manager = note.object as? UndoManager,
+              editor.undoManager === manager else { return }
+        send("name", "change")
+    }
+
+    func controlTextDidBeginEditing(_ note: Notification) {
+        (input.currentEditor() as? NSTextView)?.allowsUndo = true
+    }
     func controlTextDidChange(_ note: Notification) { send("name", "change") }
     @objc func submit() { send("name", "submit") }
     @objc func click() { send("confirm", "click") }
 
     func apply(_ patch: [String: Any]) {
+        if let text = patch["title"] as? String { title.stringValue = text }
+        if let text = patch["button"] as? String { confirm.title = text }
+        if let gap = patch["spacing"] as? Int { stack.spacing = CGFloat(min(64, max(0, gap))) }
         if let name = patch["name"] as? String, input.stringValue != name { input.stringValue = name }
         if let text = patch["greeting"] as? String { hello.stringValue = text }
         if let text = patch["result"] as? String { result.stringValue = text }
@@ -170,8 +192,9 @@ public func releaseView(_ pointer: UnsafeMutableRawPointer) {
     let panel = Unmanaged<Panel>.fromOpaque(pointer).takeRetainedValue()
     panel.emit = nil
     panel.input.delegate = nil
+    NotificationCenter.default.removeObserver(panel)
 }
-'''
+"""
 
 
 def probe(path, manifest):
@@ -194,4 +217,62 @@ def probe(path, manifest):
         return {"ok": False, "stage": "ui", "error": type(exc).__name__}
     finally:
         lifetime.close()
-    return {"ok": True, "card": path.name, "process": {"runtime": spec.stdio.runtime, "view": spec.view, "generation": 2}}
+    return {
+        "ok": True,
+        "card": path.name,
+        "process": {"runtime": spec.stdio.runtime, "view": spec.view, "generation": 2},
+    }
+
+
+def build_view(path, output):
+    """显式编译开发者自己的单文件 Swift 视图。仅返回授权材料，不导入动态库或更改桌面权限。"""
+    import hashlib
+    import json
+    import subprocess
+    import sys
+    import tempfile
+    from pathlib import Path
+
+    from drifox_zero.loaders._source_file import read_manifest_bytes, read_source
+    from drifox_zero.loaders.stdio_ui import ViewSpec
+
+    if sys.platform != "darwin":
+        raise ValueError("编译 AppKit 视图需要 macOS")
+    path = path.resolve(strict=True)
+    output = output.expanduser()
+    if output.is_symlink():
+        raise ValueError("输出文件不能是链接")
+    output = output.resolve()
+    if output.suffix != ".dylib" or output.is_relative_to(path) or output.exists():
+        raise ValueError("请指定插件目录之外的新 .dylib 路径")
+    manifest = json.loads(read_manifest_bytes(path / ".drifox-plugin/plugin.json"))
+    if ViewSpec.parse(manifest).view != "appkit" or manifest["name"] != path.name:
+        raise ValueError("仅支持具备 ui/View.swift 的 AppKit 界面插件")
+    source = path / "ui/View.swift"
+    content = read_source(source, 2**20 + 1, confined=True, private=True)
+    if len(content) > 2**20:
+        raise ValueError("模板单文件视图上限为 1 MiB")
+    module = "Panel_" + hashlib.sha256(bytes(path) + b"\0" + content).hexdigest()[:20]
+    with tempfile.TemporaryDirectory(prefix="drifox-appkit-") as directory:
+        lib = Path(directory) / "Panel.dylib"
+        try:
+            build = subprocess.run(
+                ["/usr/bin/swiftc", "-module-name", module, "-emit-library", str(source), "-o", str(lib)],
+                cwd=directory,
+                capture_output=True,
+                timeout=90,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError("Swift 编译超时") from exc
+        if build.returncode:
+            raise ValueError(build.stderr.decode("utf-8", "replace")[-1600:] or "Swift 编译失败")
+        if read_source(source, 2**20 + 1, confined=True, private=True) != content:
+            raise ValueError("编译过程中视图源码已变更，请重试")
+        image = read_source(lib, 32 * 1024**2 + 1, private=True)
+        if len(image) > 32 * 1024**2:
+            raise ValueError("原生视图库最大 32 MiB")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("xb") as target:
+        target.write(image)
+    grant = {str(path): {"path": str(output), "sha256": hashlib.sha256(image).hexdigest()}}
+    return {"ok": True, "DRIFOX_NATIVE_VIEWS": grant}

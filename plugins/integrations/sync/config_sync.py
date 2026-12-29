@@ -2342,6 +2342,29 @@ class ConfigSyncService:
                 _prev = merged_entries.get(_path)
                 if _prev is None or entry_ts(_entry) > entry_ts(_prev):
                     merged_entries[_path] = dict(_entry)
+        # 与偏好仓库同样处理 OAuth 换号。恢复业务值时同步更新版本，不能让旧墓碑反复删号。
+        from .lww import live
+        from .meta_recorder import value_hash
+        from .repository import check_oauth_identity, is_oauth_provider, retained_oauth_logins
+
+        previous = (local_data.get("LLM") or {}).get("SavedProviders") or {}
+        providers = (merged_cfg.get("LLM") or {}).get("SavedProviders")
+        if isinstance(previous, dict) and isinstance(providers, dict):
+            keep = retained_oauth_logins(previous, providers)
+            for uid, row in providers.items():
+                old = previous.get(uid)
+                if not isinstance(old, dict) or not isinstance(row, dict) or not old.get("API_KEY"):
+                    continue
+                if not is_oauth_provider(old):
+                    continue
+                # 不比较不同设备对同一密钥生成的随机密文。
+                check_oauth_identity(old, {k: v for k, v in row.items() if k != "API_KEY"})
+                if not row.get("API_KEY"):
+                    keep[uid] = {**row, "API_KEY": old["API_KEY"]}
+            for uid, record in keep.items():
+                providers[uid] = record
+                merged_clock = max(merged_clock, entry_ts(merged_entries.get(f"LLM.SavedProviders.{uid}"))) + 1
+                merged_entries[f"LLM.SavedProviders.{uid}"] = live(value_hash(record), merged_clock, self._device_tag)
         if remote_authority:
             # 清零只用于本次比较。写回时若留下 t=0，两台设备各自的本地独有键
             # 会在下一次合并中平局（0 vs 0 → 冲突 → 本地优先），云端被两边

@@ -87,6 +87,52 @@ def test_overlay_pause_resume_keeps_items(overlay_mod, qapp, monkeypatch):
         overlay.hide()
         overlay.deleteLater()
 
+
+def test_update_combines_visible_dots_and_restores_static_phase(overlay_mod, qtbot, monkeypatch):
+    from PyQt5.QtCore import QPoint, Qt
+    from PyQt5.QtGui import QRegion
+
+    monkeypatch.setattr(overlay_mod, "_motion_enabled", lambda: True)
+    app = SimpleNamespace(applicationState=lambda: Qt.ApplicationActive)
+    monkeypatch.setattr(overlay_mod, "QApplication", app)
+    overlay = overlay_mod.RunStateOverlay()
+    qtbot.addWidget(overlay)
+    overlay.resize(300, 160)
+    overlay.show()
+    calls = []
+    monkeypatch.setattr(overlay, "update", lambda region: calls.append(QRegion(region)))
+    items = [
+        {"kind": "waiting", "x": 20, "y": 12, "w": 14, "h": 14},
+        {"kind": "running", "right": 20, "y": 100, "w": 11, "h": 11},
+    ]
+    clip = {"x": 0, "y": 20, "right": 2, "h": 120}
+    overlay.set_items(items, clip)
+    calls.clear()
+    overlay._advance()
+    assert len(calls) == 1
+    assert calls[0].contains(QPoint(27, 21)) and calls[0].contains(QPoint(274, 105))
+    assert not calls[0].contains(QPoint(27, 17)) and not calls[0].contains(QPoint(150, 50))
+    calls.clear()
+    overlay.resize(360, 160)
+    assert len(calls) == 1
+    assert calls[0].contains(QPoint(274, 105)) and calls[0].contains(QPoint(334, 105))
+    calls.clear()
+    overlay._advance()
+    assert len(calls) == 1 and not calls[0].contains(QPoint(274, 105))
+    # 分隔条拖到最窄再恢复，全部点都被裁掉时暂停，重新可见时继续。
+    overlay.resize(10, 160)
+    assert not overlay._timer.isActive()
+    overlay.resize(360, 160)
+    assert overlay._timer.isActive()
+    # 减弱动效时必须亮起静态橙点，不能停在最暗的呼吸帧。
+    overlay._phase = overlay_mod._FRAME_COUNT // 2
+    monkeypatch.setattr(overlay_mod, "_motion_enabled", lambda: False)
+    overlay.refresh_theme()
+    assert overlay._phase == 0 and not overlay._timer.isActive()
+    overlay.clear()
+    assert calls[-1].contains(QPoint(334, 105))
+
+
 def test_overlay_paint_draws_pre_rendered_dot(overlay_mod, qapp, monkeypatch):
     from PyQt5.QtCore import Qt
     from PyQt5.QtGui import QImage

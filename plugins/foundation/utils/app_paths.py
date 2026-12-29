@@ -31,8 +31,15 @@ def get_app_data_dir() -> Path:
     # 开发环境
     if not hasattr(sys, "_MEIPASS") and not getattr(sys, "frozen", False):
         return Path(".drifox")
+    return installed_data_dir()
+
+
+def installed_data_dir() -> Path:
+    """安装版用户目录。开发版仅在共享同一登录的本机凭据时使用。"""
     # macOS .app: 使用 Application Support（用户可写）
     if sys.platform == "darwin":
+        if not hasattr(sys, "_MEIPASS") and not getattr(sys, "frozen", False):
+            return Path.home() / "Library" / "Application Support" / "Drifox" / ".drifox"
         from AppKit import NSApplicationSupportDirectory, NSFileManager, NSUserDomainMask
 
         paths = NSFileManager.defaultManager().URLsForDirectory_inDomains_(

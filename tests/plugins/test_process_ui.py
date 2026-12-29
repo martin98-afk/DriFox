@@ -142,6 +142,8 @@ def test_process_ui(qapp, tmp_path):
         assert widget._events
         write(entry, ENTRY.format(parent=os.getpid(), effect="os._exit(37)"))
         assert registry.reload_plugin(name, tmp_path)
+        # 不能等下一代就绪才清理。在途旧帧可能先返回并触发下一次输入分派。
+        assert not widget._events
         wait_for(lambda: controller.snapshot()["generation"] == 2)
         widget._timer.start(20)
         wait_for(lambda: widget._generation == 2 and widget._frame is not None)

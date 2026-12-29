@@ -16,22 +16,15 @@ user_code 自动复制到剪贴板，用户粘贴后轮询回填 gho。
 
 风险提示：非官方客户端协议实现，存在违反服务条款与封号风险，自行评估。
 """
-import hashlib
 import json
-import threading
 import time
 from pathlib import Path
 
-from drifox_zero.sdk import ProviderDef
-from drifox_zero.sdk import get_app_data_dir
+from drifox_zero.sdk import OAuthCache, ProviderDef
 
 _API_ENDPOINT = "https://api.githubcopilot.com"
-_CACHE_DIR = get_app_data_dir() / "github_copilot" / "cache"
-_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-_REFRESH_SKEW_SEC = 5 * 60  # Copilot token 约 30 分钟有效，剩 5 分钟即视为临期
-
-_CACHE_LOCK = threading.Lock()
-_CACHE: dict = {}  # github_token -> {"copilot_token", "expires_at"}
+_STORE = OAuthCache("github_copilot")
+_REFRESH_SKEW_SEC = 5 * 60
 
 
 def _load_auth_module():
@@ -45,41 +38,30 @@ def _load_auth_module():
     return ca
 
 
-def _cache_path(github_token: str) -> Path:
-    digest = hashlib.sha1(github_token.encode("utf-8")).hexdigest()[:12]
-    return _CACHE_DIR / f"{digest}.json"
+def _exchange_copilot_token(github_token: str, *, force: bool = False) -> str:
+    """401 及正常临期复用同一把锁，避免两个客户端重复签发。"""
+    with _STORE.locked(github_token):
+        entry = _STORE.get(github_token)
+        now = time.time()
+        expires = entry.get("expires_at", 0)
+        issued = entry.get("issued_at", 0)
+        fresh = expires > now + min(_REFRESH_SKEW_SEC, max(0, expires - issued) / 4)
+        if entry.get("copilot_token") and fresh and (not force or now - issued < 10):
+            return entry["copilot_token"]
+        data = _load_auth_module().fetch_copilot_token(github_token)
+        if not data.get("token"):
+            raise RuntimeError("Copilot 未返回访问令牌")
+        expires = float(data.get("expires_at") or (time.time() + 25 * 60))
+        _STORE.put(github_token, copilot_token=data["token"], expires_at=expires)
+        return data["token"]
 
 
-def _cache_get(github_token: str) -> dict:
-    with _CACHE_LOCK:
-        if github_token in _CACHE:
-            return _CACHE[github_token]
+def _force_refresh(config):
+    key = str((config or {}).get("API_KEY") or "").strip()
     try:
-        entry = json.loads(_cache_path(github_token).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        entry = {}
-    with _CACHE_LOCK:
-        _CACHE[github_token] = entry
-    return entry
-
-
-def _cache_put(github_token: str, copilot_token: str, expires_at: float) -> None:
-    entry = {"copilot_token": copilot_token, "expires_at": expires_at}
-    with _CACHE_LOCK:
-        _CACHE[github_token] = entry
-    _cache_path(github_token).write_text(json.dumps(entry), encoding="utf-8")
-
-
-def _exchange_copilot_token(github_token: str) -> str:
-    """按 gho 取可用 Copilot token：缓存命中（未临期）直接返回，否则重新换取。"""
-    entry = _cache_get(github_token)
-    if entry.get("copilot_token") and entry.get("expires_at", 0) > time.time() + _REFRESH_SKEW_SEC:
-        return entry["copilot_token"]
-    ca = _load_auth_module()
-    data = ca.fetch_copilot_token(github_token)
-    expires_at = float(data.get("expires_at") or (time.time() + 25 * 60))
-    _cache_put(github_token, data["token"], expires_at)
-    return data["token"]
+        return bool(key and _exchange_copilot_token(key, force=True))
+    except Exception:
+        return False
 
 
 def _auth_header(llm_config: dict) -> str:
@@ -267,6 +249,7 @@ def register(registry):
             capabilities={
                 "extra_headers": _EXTRA_HEADERS,
                 "login_hook": _auto_login,
+                "auth_error_hook": _force_refresh,
                 "models_hook": _fetch_models,
                 # 健康探测：插件内换短效凭据对聊天端点发真请求（状态点语义 = 当前联通）
                 "health_probe": _health_probe,

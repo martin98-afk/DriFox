@@ -33,6 +33,7 @@ _MD_IMAGE_RE = re.compile(
     r"!\[[^\]\n]*\]\(\s*(?:<([^>\n]+)>|((?:[A-Za-z]:[\\/]|/)(?:[^()\n]|\([^()\n]*\))+?|[^\s)\n]+))"
     r"(?:\s+[\"'][^\"'\n]*[\"'])?\s*\)"
 )
+_HTML_IMG_START = re.compile(r"<img\b", re.IGNORECASE)
 _HTML_IMG_RE = re.compile(r"<img\b[^>]*?\bsrc\s*=\s*([\"'])(.*?)\1", re.IGNORECASE | re.DOTALL)
 
 
@@ -175,9 +176,8 @@ def image_from_source(raw: str | None, workdir: str | None = None,
     path = _resolve_local_path(raw, workdir)
     if path is None:
         return None
-    if pixmap is not None or os.path.isfile(path):
-        return PreviewImage(path=path, pixmap=pixmap)
-    return None
+    # _resolve_local_path 已检查文件是否存在。翻页时仍由解码器处理文件被移走的情况。
+    return PreviewImage(path=path, pixmap=pixmap)
 
 
 def _source_key(raw: str | None, workdir: str | None = None) -> str:
@@ -410,15 +410,18 @@ def _images_from_artifacts(items, workdir: str | None):
 def _images_from_text(text, workdir: str | None):
     if not isinstance(text, str) or not text:
         return
-    if "![" not in text and "<img" not in text.lower():
+    # 历史会话大多是纯文本。先查起始符号，不为每一条长回复创建小写副本。
+    markdown = "!" in text and "![" in text
+    html_image = "<" in text and _HTML_IMG_START.search(text) is not None
+    if not markdown and not html_image:
         return
     if "`" in text or "~~~" in text:
         text = _CODE_RE.sub("", text)
     raw_urls = []
-    for match in _MD_IMAGE_RE.finditer(text):
-        raw_urls.append(match.group(1) or match.group(2))
-    for match in _HTML_IMG_RE.finditer(text):
-        raw_urls.append(match.group(2))
+    if markdown:
+        raw_urls.extend(match.group(1) or match.group(2) for match in _MD_IMAGE_RE.finditer(text))
+    if html_image:
+        raw_urls.extend(match.group(2) for match in _HTML_IMG_RE.finditer(text))
     for raw in raw_urls:
         image = image_from_source(raw, workdir)
         if image is not None and not (image.path and is_video(image.path)):
@@ -575,8 +578,6 @@ def collect_session_preview_images(host) -> list[PreviewImage]:
 
     def add(image: PreviewImage | None) -> None:
         if image is None or not image.key or image.key in seen:
-            return
-        if image.path and not os.path.isfile(image.path):
             return
         seen.add(image.key)
         out.append(image)

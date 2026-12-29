@@ -2,7 +2,17 @@
 
 from math import cos, tau
 
-from PyQt5.QtCore import QAbstractAnimation, QEasingCurve, QRectF, QSize, Qt, QVariantAnimation
+from PyQt5.QtCore import (
+    QAbstractAnimation,
+    QEasingCurve,
+    QEvent,
+    QRectF,
+    QSignalBlocker,
+    QSize,
+    Qt,
+    QTimer,
+    QVariantAnimation,
+)
 from PyQt5.QtGui import QColor, QGradient, QIcon, QLinearGradient, QPainter
 from PyQt5.QtWidgets import QHBoxLayout, QSizePolicy, QToolButton, QWidget
 
@@ -47,22 +57,55 @@ class _FooterButton(QToolButton):
         self.setFixedSize(side, side)
 
     def _set_hover(self, value):
-        self._hover = value
-        self.update()
+        if self._hover != value:
+            self._hover = value
+            self.update()
 
     def _hover_to(self, target):
-        if not self.isVisible() or not self.isEnabled() or not Animations.motion_enabled():
+        if not self.isVisible() or not self.isEnabled():
             if self._fade is not None:
                 self._fade.stop()
-            self._set_hover(target if self.isVisible() and self.isEnabled() else 0.0)
+            self._hover = 0.0
+            return
+        running = self._fade is not None and self._fade.state()
+        if not running and self._hover == target:
+            return
+        if not Animations.motion_enabled():
+            if running:
+                self._fade.stop()
+            self._set_hover(target)
+            return
+        if running and self._fade.endValue() == target:
             return
         if self._fade is None:
             self._fade = QVariantAnimation(self)
             self._fade.valueChanged.connect(self._set_hover)
         if not retarget(
-            self._fade, self._hover, target, duration=Animations.HOVER_MS, curve=Animations.EASE_HOVER, epsilon=1 / 255
+            self._fade,
+            self._hover,
+            target,
+            duration=round(Animations.HOVER_MS * abs(target - self._hover)),
+            curve=Animations.EASE_HOVER,
+            epsilon=1 / 255,
         ):
             self._set_hover(target)
+
+    def changeEvent(self, a0):
+        super().changeEvent(a0)
+        if a0.type() == QEvent.Type.EnabledChange:
+            self._hover_to(float(self.underMouse()))
+
+    def focusInEvent(self, a0):
+        super().focusInEvent(a0)
+        parent = self.parentWidget()
+        if isinstance(parent, UserFooterActions) and a0.reason() in (Qt.TabFocusReason, Qt.BacktabFocusReason):
+            parent._set_keyboard_focus(True)
+
+    def focusOutEvent(self, a0):
+        super().focusOutEvent(a0)
+        parent = self.parentWidget()
+        if isinstance(parent, UserFooterActions):
+            parent._set_keyboard_focus(False)
 
     def enterEvent(self, a0):
         # 历史卡片批量创建，只有实际悬停的按钮需要过滤器。补给它首次进入事件。
@@ -105,6 +148,28 @@ class _FooterButton(QToolButton):
         )
 
 
+class UserFooterSlot(QWidget):
+    """复用页脚占位接收首次 Tab，长历史无需提前创建每条提问的按钮。"""
+
+    def __init__(self, card):
+        super().__init__(card)
+        self.setFocusPolicy(Qt.TabFocus)
+        self.setAccessibleName("提问操作")
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        reason = event.reason()
+        if reason not in (Qt.TabFocusReason, Qt.BacktabFocusReason):
+            return
+        card = self.parentWidget()
+        card._ensure_user_actions()
+        actions = card._user_action_btns
+        actions.show()
+        row = actions.layout()
+        index = 0 if reason == Qt.TabFocusReason else row.count() - 1
+        row.itemAt(index).widget().setFocus(reason)
+
+
 class UserFooterActions(QWidget):
     """用户操作栏只改变绘制透明度，保留整行几何，避免嵌套卡片入场效果。"""
 
@@ -118,6 +183,8 @@ class UserFooterActions(QWidget):
         policy.setRetainSizeWhenHidden(True)
         self.setSizePolicy(policy)
         self.action_opacity = 0.0
+        self._pointer_inside = False
+        self._keyboard_focus = False
         self._reveal = QVariantAnimation(self)
         self._reveal.valueChanged.connect(self._set_opacity)
 
@@ -125,18 +192,44 @@ class UserFooterActions(QWidget):
         button = _FooterButton(icon, tooltip, self)
         button.setIconSize(QSize(16, 16))
         button.setFixedSize(26, 26)
+        # 按钮在鼠标或键盘首次进入时才创建，Tab 顺序仍在原占位处。
+        previous = self._row.itemAt(self._row.count() - 1).widget() if self._row.count() else self.parentWidget()
         self._row.addWidget(button)
+        QWidget.setTabOrder(previous, button)
         return button
 
     def _set_opacity(self, value):
-        self.action_opacity = value
-        self.update()
+        if self.action_opacity != value:
+            self.action_opacity = value
+            self.update()
+
+    def _set_keyboard_focus(self, focused):
+        if self._keyboard_focus == focused:
+            return
+        self._keyboard_focus = focused
+        if focused:
+            # 鼠标离开后仍可继续 Tab 或空格操作，聚焦时立即显示完整焦点框。
+            self._reveal.stop()
+            self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
+            self._set_opacity(1.0)
+        elif not self._pointer_inside and self.isVisible():
+            # 同一排的下一个按钮会在 FocusOut 之后才收到 FocusIn。
+            QTimer.singleShot(0, self._hide_after_tab)
+
+    def _hide_after_tab(self):
+        if not self._pointer_inside and not self._keyboard_focus and self.isVisible():
+            self.set_revealed(False)
 
     def set_revealed(self, visible):
+        self._pointer_inside = visible
+        if self._keyboard_focus:
+            return
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, not visible)
         if visible:
             self.show()
         target = float(visible)
+        if self._reveal.state() and self._reveal.endValue() == target and Animations.motion_enabled():
+            return
         duration = round(Animations.HOVER_MS * abs(target - self.action_opacity)) if self.isVisible() else 0
         if not retarget(
             self._reveal,
@@ -151,7 +244,15 @@ class UserFooterActions(QWidget):
             if not visible:
                 self.hide()
 
+    def showEvent(self, a0):
+        super().showEvent(a0)
+        if isinstance(self.parentWidget(), UserFooterSlot):
+            self.parentWidget().setFocusPolicy(Qt.NoFocus)
+
     def hideEvent(self, a0):
+        if isinstance(self.parentWidget(), UserFooterSlot):
+            self.parentWidget().setFocusPolicy(Qt.TabFocus)
+        self._pointer_inside = self._keyboard_focus = False
         self._reveal.stop()
         self.action_opacity = 0.0
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
@@ -223,16 +324,23 @@ class FooterActions(QWidget):
             self._animation = QVariantAnimation(self)
             self._animation.valueChanged.connect(self._frame)
         anim = self._animation
-        anim.setLoopCount(-1 if self.streaming else 1)
-        anim.setDuration(2100 if self.streaming else 180)
-        # 循环相位匀速推进，波峰在首尾自然接续。仅收尾使用缓动。
-        anim.setEasingCurve(QEasingCurve.Linear if self.streaming else QEasingCurve.InOutSine)
-        anim.setStartValue(0.0)
-        anim.setEndValue(1.0)
-        self._frame(0.0)
+        # 同一动画在波形与按钮间复用。屏蔽旧时间点按新时长产生的中间值，
+        # 收尾时保留最终波形相位，从透明按钮开始，只刷新一次。
+        with QSignalBlocker(anim):
+            anim.setCurrentTime(0)
+            anim.setLoopCount(-1 if self.streaming else 1)
+            anim.setDuration(2100 if self.streaming else 180)
+            anim.setEasingCurve(QEasingCurve.Linear if self.streaming else QEasingCurve.InOutSine)
+            anim.setStartValue(0.0)
+            anim.setEndValue(1.0)
+        self.action_opacity = 0.0
         anim.start()
 
     def _frame(self, value):
+        # 流式生成时波形会无限循环，运行中切换减少动效也应立即静止。
+        if not Animations.motion_enabled():
+            self._sync_motion(False)
+            return
         if self.streaming:
             # 滚出聊天区时 Qt 不会发送 hideEvent。离屏暂停，在下一次可见绘制时续播。
             anim = self._animation

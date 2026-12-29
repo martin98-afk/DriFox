@@ -3,13 +3,14 @@
 
 import os
 
-from PyQt5.QtCore import QSize, Qt, pyqtSignal
-from PyQt5.QtGui import QColor
+from PyQt5.QtCore import QSize, Qt, QTimer, QVariantAnimation, pyqtSignal
+from PyQt5.QtGui import QColor, QPainter
 from PyQt5.QtWidgets import (
     QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QLineEdit,
     QPushButton,
     QScrollArea,
@@ -17,11 +18,20 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from ..qt.dialogs import MaskDialogBase
 
 from ..dependencies import base_paths
-from ..utils.design_tokens import Colors, font_size_css, get_unified_scrollbar_style, scale_font_size
+from ..qt.dialogs import MaskDialogBase
 from ..utils.appearance import get_font_family_css, get_icon
+from ..utils.design_tokens import (
+    Colors,
+    ControlMetrics,
+    font_size_css,
+    get_unified_scrollbar_style,
+    qcolor_from_token,
+    readable_text_on,
+    scale_font_size,
+)
+from ..utils.motion import Animations, retarget
 
 
 class _ElidedLabel(QLabel):
@@ -50,6 +60,60 @@ class _ElidedLabel(QLabel):
             self.setText(shown)
 
 
+class _WorkspaceRow(QWidget):
+    """主目录标记立即变化，底色淡入淡出，不参与列表布局。"""
+
+    _level = 0.0
+    _motion = None
+    promote: QPushButton
+    remove: QPushButton
+
+    def set_primary(self, primary, *, animate=True):
+        self.promote.setText("主工作区" if primary else "设为主工作区")
+        self.promote.setEnabled(not primary)
+        self.promote.setToolTip("工具默认在此目录执行，其他工作区使用绝对路径" if primary else "")
+        target = float(primary)
+        if animate and self.isVisible() and Animations.motion_enabled():
+            if self._motion is None:
+                self._motion = QVariantAnimation(self)
+                self._motion.valueChanged.connect(self._set_level)
+            if retarget(
+                self._motion,
+                self._level,
+                target,
+                duration=round(Animations.HOVER_MS * abs(target - self._level)),
+                curve=Animations.EASE_HOVER,
+                epsilon=1 / 255,
+            ):
+                return
+        if self._motion is not None:
+            self._motion.stop()
+        self._set_level(target)
+
+    def _set_level(self, value):
+        self._level = value
+        self.update()
+
+    def hideEvent(self, event):
+        if self._motion is not None:
+            self._motion.stop()
+            self._level = float(not self.promote.isEnabledTo(self))
+        super().hideEvent(event)
+
+    def paintEvent(self, event):
+        if not self._level:
+            return
+        painter = QPainter(self)
+        painter.setOpacity(self._level * 0.7)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(qcolor_from_token(Colors.SELECTED_BG))
+        painter.drawRoundedRect(self.rect(), ControlMetrics.RADIUS, ControlMetrics.RADIUS)
+        painter.setOpacity(self._level)
+        painter.setBrush(qcolor_from_token(Colors.TEXT_ACCENT))
+        painter.drawRoundedRect(2, (self.height() - 18) // 2, 3, 18, 1.5, 1.5)
+
+
 class NewProjectDialog(MaskDialogBase):
     """首项为主工作区，未选工作区时使用默认项目目录。"""
 
@@ -57,16 +121,16 @@ class NewProjectDialog(MaskDialogBase):
 
     CARD_WIDTH = 500
     ZONE_HEIGHT = 176
+    ROW_BATCH = 6
 
     def __init__(self, parent=None, existing_projects=(), *, project_name="", workspaces=()):
         super().__init__(parent)
         self._original_name = project_name
+        self._submitted: tuple[str, tuple[str, ...]] | None = None
         self._auto_name = None
         original_key = str(project_name).strip().casefold()
         self._existing = {
-            key
-            for key in (str(name).strip().casefold() for name in existing_projects)
-            if key and key != original_key
+            key for key in (str(name).strip().casefold() for name in existing_projects) if key and key != original_key
         }
         self._paths = base_paths.normalize_workspace_paths(list(workspaces))
         self._build_ui()
@@ -76,11 +140,11 @@ class NewProjectDialog(MaskDialogBase):
 
     @property
     def project_name(self) -> str:
-        return self._name_edit.text().strip()
+        return self._submitted[0] if self._submitted else self._name_edit.text().strip()
 
     @property
     def workspaces(self) -> list[str]:
-        return list(self._paths)
+        return list(self._submitted[1] if self._submitted else self._paths)
 
     # ── 构建 ──────────────────────────────────────────────
 
@@ -150,9 +214,11 @@ class NewProjectDialog(MaskDialogBase):
         close_btn.setFixedSize(24, 24)
         close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         close_btn.setToolTip("关闭")
+        close_btn.setAccessibleName("关闭")
         close_btn.setStyleSheet(f"""
             QPushButton {{ background: transparent; border: none; border-radius: 6px; }}
             QPushButton:hover {{ background: {Colors.HOVER_BG}; }}
+            QPushButton:focus {{ background: {Colors.HOVER_BG}; border: 1px solid {Colors.INPUT_FOCUS_BORDER}; }}
         """)
         close_btn.clicked.connect(self.reject)
         row.addWidget(close_btn)
@@ -161,6 +227,7 @@ class NewProjectDialog(MaskDialogBase):
     def _build_name_input(self):
         self._name_edit = QLineEdit(self.widget)
         self._name_edit.setPlaceholderText("项目名称")
+        self._name_edit.setAccessibleName("项目名称")
         self._name_edit.setClearButtonEnabled(True)
         self._name_edit.setFixedHeight(scale_font_size(13) + 27)
         self._name_edit.addAction(get_icon("folder"), QLineEdit.LeadingPosition)
@@ -173,7 +240,7 @@ class NewProjectDialog(MaskDialogBase):
                 padding: 4px 10px;
                 {get_font_family_css()} {font_size_css(13)}
             }}
-            QLineEdit:focus {{ border-color: {Colors.INFO}; }}
+            QLineEdit:focus {{ border-color: {Colors.INPUT_FOCUS_BORDER}; }}
         """)
         self._name_edit.textChanged.connect(self._refresh_create_state)
         self._name_edit.returnPressed.connect(self._try_create)
@@ -209,6 +276,7 @@ class NewProjectDialog(MaskDialogBase):
                 {get_font_family_css()} {font_size_css(12)}
             }}
             QPushButton:hover {{ color: {Colors.TEXT_PRIMARY}; }}
+            QPushButton:focus {{ color: {Colors.TEXT_PRIMARY}; border: 1px solid {Colors.INPUT_FOCUS_BORDER}; border-radius: 6px; }}
         """)
         self._empty_state.clicked.connect(self._choose_folder)
         zone_layout.addWidget(self._empty_state)
@@ -219,29 +287,55 @@ class NewProjectDialog(MaskDialogBase):
         self._picked_state.setStyleSheet(
             "QScrollArea { background: transparent; border: none; }" + get_unified_scrollbar_style()
         )
+        content = QWidget()
+        content.setStyleSheet("background: transparent;")
+        self._rows = QVBoxLayout(content)
+        self._rows.setContentsMargins(2, 0, 2, 0)
+        self._rows.setSpacing(2)
+        self._rows.setAlignment(Qt.AlignTop)
+        self._rows.setSizeConstraint(QLayout.SetMinAndMaxSize)
+        self._picked_state.setWidget(content)
         zone_layout.addWidget(self._picked_state)
+        self._show_added = None
+        self._more_rows = QTimer(self)
+        self._more_rows.setSingleShot(True)
+        self._more_rows.timeout.connect(self._append_rows)
         return zone
 
     def _render_workspaces(self):
         self._refresh_create_state()
         self._empty_state.setVisible(not self._paths)
         self._picked_state.setVisible(bool(self._paths))
-        content = QWidget()
-        content.setStyleSheet("background: transparent;")
-        rows = QVBoxLayout(content)
-        rows.setContentsMargins(4, 0, 4, 0)
-        rows.setSpacing(2)
-        for index, path in enumerate(self._paths):
-            rows.addLayout(self._workspace_row(index, path))
-        rows.addStretch()
-        old = self._picked_state.takeWidget()
-        if old is not None:
-            old.deleteLater()
-        self._picked_state.setWidget(content)
+        self._append_rows()
+
+    def _append_rows(self):
+        # 提交和校验始终使用完整路径列表，只把屏外控件分批创建。
+        start = self._rows.count()
+        for index in range(start, min(start + self.ROW_BATCH, len(self._paths))):
+            row = self._workspace_row(index, self._paths[index])
+            self._rows.addWidget(row)
+            self._connect_tab_order(index, row)
+            if self._paths[index] == self._show_added:
+                QTimer.singleShot(0, self._reveal_added)
+        if self.isVisible() and self._rows.count() < len(self._paths):
+            self._more_rows.start(8)
+
+    def _connect_tab_order(self, index, row):
+        previous = self._rows.itemAt(index - 1).widget().remove if index else self._add_btn
+        QWidget.setTabOrder(previous, row.promote)
+        QWidget.setTabOrder(row.promote, row.remove)
+
+    def _reveal_added(self):
+        path, self._show_added = self._show_added, None
+        if self.isVisible() and path in self._paths:
+            index = self._paths.index(path)
+            if index < self._rows.count():
+                self._picked_state.ensureWidgetVisible(self._rows.itemAt(index).widget(), 0, 4)
 
     def _workspace_row(self, index, path):
-        row = QHBoxLayout()
-        row.setContentsMargins(4, 5, 4, 5)
+        item = _WorkspaceRow()
+        row = QHBoxLayout(item)
+        row.setContentsMargins(10, 5, 4, 5)
         row.setSpacing(8)
         icon = QLabel()
         icon.setPixmap(get_icon("folder").pixmap(18, 18))
@@ -257,18 +351,21 @@ class NewProjectDialog(MaskDialogBase):
             label.setToolTip(path)
             labels.addWidget(label)
         row.addLayout(labels, 1)
-        if index == 0:
-            primary = self._section_label("主工作区")
-            primary.setToolTip("工具默认在此目录执行，其他工作区使用绝对路径")
-            row.addWidget(primary)
-        else:
-            promote = QPushButton("设为主工作区")
-            promote.setAutoDefault(False)
-            promote.setCursor(Qt.CursorShape.PointingHandCursor)
-            promote.setStyleSheet(f"color: {Colors.INFO}; border: none; {get_font_family_css()} {font_size_css(12)}")
-            promote.clicked.connect(lambda: self._make_primary(index))
-            row.addWidget(promote)
-        remove = QPushButton()
+        promote = item.promote = QPushButton()
+        promote.setAccessibleDescription(path)
+        promote.setAutoDefault(False)
+        promote.setCursor(Qt.CursorShape.PointingHandCursor)
+        promote.setStyleSheet(f"""
+            QPushButton {{ color: {Colors.TEXT_ACCENT}; border: none; padding: 4px 6px; border-radius: 6px;
+                {get_font_family_css()} {font_size_css(12)} }}
+            QPushButton:enabled:hover, QPushButton:enabled:focus {{ background: {Colors.HOVER_BG}; }}
+            QPushButton:disabled {{ color: {Colors.TEXT_PRIMARY}; font-weight: 600; }}
+        """)
+        promote.clicked.connect(lambda: self._make_primary(self._rows.indexOf(item)))
+        row.addWidget(promote)
+        item.set_primary(index == 0, animate=False)
+        remove = item.remove = QPushButton()
+        remove.setAccessibleName(f"移除工作区 {path}")
         remove.setAutoDefault(False)
         remove.setIcon(get_icon("关闭"))
         remove.setFixedSize(24, 24)
@@ -277,10 +374,11 @@ class NewProjectDialog(MaskDialogBase):
         remove.setStyleSheet(f"""
             QPushButton {{ background: transparent; border: none; border-radius: 6px; }}
             QPushButton:hover {{ background: {Colors.HOVER_BG}; }}
+            QPushButton:focus {{ background: {Colors.HOVER_BG}; border: 1px solid {Colors.INPUT_FOCUS_BORDER}; }}
         """)
-        remove.clicked.connect(lambda: self._remove_workspace(index))
+        remove.clicked.connect(lambda: self._remove_workspace(self._rows.indexOf(item)))
         row.addWidget(remove)
-        return row
+        return item
 
     def _flat_button(self, icon, text, parent):
         btn = QPushButton(icon, text, parent)
@@ -296,6 +394,7 @@ class NewProjectDialog(MaskDialogBase):
                 {get_font_family_css()} {font_size_css(12)}
             }}
             QPushButton:hover {{ background-color: {Colors.HOVER_BG}; border-color: {Colors.BORDER_ACCENT}; }}
+            QPushButton:focus {{ border-color: {Colors.INPUT_FOCUS_BORDER}; }}
         """)
         return btn
 
@@ -317,6 +416,7 @@ class NewProjectDialog(MaskDialogBase):
                 {get_font_family_css()} {font_size_css(13)}
             }}
             QPushButton:hover {{ background-color: {Colors.HOVER_BG}; }}
+            QPushButton:focus {{ background-color: {Colors.HOVER_BG}; border: 1px solid {Colors.INPUT_FOCUS_BORDER}; padding: 1px 15px; }}
         """)
         cancel_btn.clicked.connect(self.reject)
         row.addWidget(cancel_btn)
@@ -324,16 +424,20 @@ class NewProjectDialog(MaskDialogBase):
         self._create_btn = QPushButton("保存" if self._original_name else "创建项目", self.widget)
         self._create_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._create_btn.setFixedHeight(scale_font_size(13) + 21)
+        foreground = readable_text_on(Colors.TEXT_ACCENT, Colors.BUTTON_TEXT_ON_ACCENT, min_ratio=4.5)
+        hover_foreground = readable_text_on(Colors.SEND_BTN_END, foreground, min_ratio=4.5)
         self._create_btn.setStyleSheet(f"""
             QPushButton {{
-                background-color: {Colors.INFO};
-                color: white;
+                background-color: {Colors.TEXT_ACCENT};
+                color: {foreground};
                 border: none;
                 border-radius: 8px;
                 padding: 2px 20px;
                 {get_font_family_css()} {font_size_css(13)}; font-weight: bold;
             }}
-            QPushButton:hover {{ background-color: {Colors.SEND_BTN_END}; }}
+            QPushButton:hover {{ background-color: {Colors.SEND_BTN_END}; color: {hover_foreground}; }}
+            QPushButton:focus {{ border: 2px solid {foreground}; padding: 0 18px; }}
+            QPushButton:hover:focus {{ border-color: {hover_foreground}; }}
             QPushButton:disabled {{ background-color: {Colors.CARD_BG.format(alpha=200)}; color: {Colors.TEXT_MUTED}; }}
         """)
         self._create_btn.clicked.connect(self._try_create)
@@ -351,10 +455,12 @@ class NewProjectDialog(MaskDialogBase):
         else:
             error = ""
         self._error_label.setText(error or "工具默认在主工作区运行，@ 可搜索所有工作区的文件。")
-        self._error_label.setStyleSheet(
-            f"color: {Colors.ERROR if error else Colors.TEXT_MUTED}; background: transparent; "
-            f"{get_font_family_css()} {font_size_css(11)}"
-        )
+        if bool(error) != getattr(self, "_showing_error", None):
+            self._showing_error = bool(error)
+            self._error_label.setStyleSheet(
+                f"color: {Colors.ERROR if error else Colors.TEXT_MUTED}; background: transparent; "
+                f"{get_font_family_css()} {font_size_css(11)}"
+            )
         self._create_btn.setEnabled(bool(name) and not error)
 
     def _choose_folder(self):
@@ -401,6 +507,8 @@ class NewProjectDialog(MaskDialogBase):
         if updated == self._paths:
             return
         first = not self._paths
+        if not first and self.isVisible() and len(updated) > len(self._paths):
+            self._show_added = updated[len(self._paths)]
         self._paths = updated
         self._render_workspaces()
         if first and not self.project_name and not self._original_name:
@@ -409,19 +517,53 @@ class NewProjectDialog(MaskDialogBase):
             self._name_edit.setFocus()
 
     def _make_primary(self, index):
+        if not 0 < index < len(self._paths):
+            return
+        self._show_added = None
         self._paths.insert(0, self._paths.pop(index))
         self._sync_folder_name()
-        self._render_workspaces()
+        previous = self._rows.itemAt(0).widget()
+        if index < self._rows.count():
+            row = self._rows.takeAt(index).widget()
+        else:
+            row = self._workspace_row(0, self._paths[0])
+        self._rows.insertWidget(0, row)
+        self._connect_tab_order(0, row)
+        if row.promote.hasFocus():
+            row.remove.setFocus()
+        previous.set_primary(False)
+        row.set_primary(True)
+        self._picked_state.verticalScrollBar().setValue(0)
+        self._refresh_create_state()
 
     def _remove_workspace(self, index):
+        if not 0 <= index < len(self._paths):
+            return
+        self._show_added = None
         self._paths.pop(index)
+        had_focus = False
+        if index < self._rows.count():
+            row = self._rows.takeAt(index).widget()
+            had_focus = row.remove.hasFocus()
+            row.hide()
+            row.deleteLater()
         if index == 0:
             self._sync_folder_name()
+            if self._rows.count():
+                self._rows.itemAt(0).widget().set_primary(True)
         self._render_workspaces()
+        if had_focus:
+            next_index = min(index, self._rows.count() - 1)
+            target = self._rows.itemAt(next_index).widget().remove if next_index >= 0 else self._empty_state
+            target.setFocus()
 
     def _try_create(self):
-        if not self._create_btn.isEnabled():
+        if self._submitted or not self._create_btn.isEnabled() or self._closing_result is not None:
             return
+        # 信号可能重入，编辑模式又要等退场动画结束才读取。两条路径使用同一份确认值。
+        self._submitted = self.project_name, tuple(self._paths)
+        self._more_rows.stop()
+        self.widget.setEnabled(False)
         if not self._original_name:
             self.created.emit(self.project_name, self.workspaces)
         self.accept()
@@ -438,5 +580,15 @@ class NewProjectDialog(MaskDialogBase):
         self._center_widget()
 
     def showEvent(self, e):
+        if self._submitted:
+            self._submitted = None
+            self.widget.setEnabled(True)
         super().showEvent(e)
         self._name_edit.setFocus()
+        if self._rows.count() < len(self._paths):
+            self._more_rows.start(8)
+
+    def hideEvent(self, e):
+        self._show_added = None
+        self._more_rows.stop()
+        super().hideEvent(e)

@@ -378,6 +378,14 @@ class PluginInfo:
         raw = self.manifest.get("module_prefixes")
         return tuple(p for p in raw if isinstance(p, str) and p.strip()) if isinstance(raw, list) else ()
 
+    def verify_ui_grant(self) -> None:
+        """独立视图在后台收发时复核受管授权，不把磁盘读取带到 Qt 主线程。"""
+        if self.plugin_type == "user":
+            from ..capabilities.permission_review import grant_issue
+
+            if issue := grant_issue(self.path, self.name, self.manifest):
+                raise PermissionError(issue)
+
     def manifest_matches_disk(self) -> bool:
         """分片期间文件通知可能尚未送达，恢复前核对有效清单的来源与内容。"""
         if self._manifest_revision is None:

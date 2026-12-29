@@ -352,3 +352,39 @@ def test_native_scan_skips_far_heights_and_finds_out_of_order_rows(qtbot):
     assert win._viewport_batch_range() == (0, 31)
     assert all(slot.reads == 0 for slot in slots[4:-1])
     assert slots[-1].reads == 2
+
+
+def test_reading_offset_reuses_members_but_reads_live_position(qtbot):
+    from plugins.qt_frontend.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.modules.chat_area_module import ChatMessageLayout
+
+    win = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
+    area = win.chat_scroll_area = QScrollArea()
+    qtbot.addWidget(area)
+    body = win.chat_container = QWidget()
+    layout = win.chat_layout = ChatMessageLayout(body, area)
+    area.setWidget(body)
+    body.resize(400, 900)
+    area.resize(400, 300)
+    area.show()
+    layout.setAlignment(Qt.AlignTop)
+    _add_card(layout, body, height=150)
+    cards = [MessageCard(role="assistant", parent=body) for _ in range(2)]
+    for card in cards:
+        card.setFixedHeight(100)
+        card.installEventFilter = MagicMock()
+        card.removeEventFilter = MagicMock()
+        layout.addWidget(card)
+    _flush(body, area, 140)
+    win._user_intentionally_away_from_bottom = True
+    layout.message_widgets()
+    layout.itemAt = MagicMock(wraps=layout.itemAt)
+    for prefer_bottom, expected in ((False, cards[0]), (True, cards[1])):
+        win._remember_reading_offset(None, prefer_bottom=prefer_bottom)
+        assert win._viewport_reading_anchor == (expected, expected.y() - 140)
+        win._forget_reading_offset()
+    cards[0].move(0, 500)
+    win._remember_reading_offset(None)
+    assert win._viewport_reading_anchor[0] is cards[1]
+    win._forget_reading_offset()
+    layout.itemAt.assert_not_called()

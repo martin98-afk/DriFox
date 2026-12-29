@@ -4,8 +4,10 @@
 输入历史镜像/落账、历史模式附件恢复、附件登记与芯片重建、用户文本与多模态
 附件组装（`image_path_to_data_uri` 已抽到 helpers）。
 """
+
 from __future__ import annotations
 
+import ntpath
 import os
 import re
 import threading
@@ -19,13 +21,47 @@ from PyQt5.QtCore import QTimer, Qt
 from ..bottom_input_area import (
     AttachmentChip,
     AttachmentOverflowChip,
+    _mention_basename,
+    placeholder_matches,
     strip_placeholders,
 )
 from .helpers import image_path_to_data_uri as _image_path_to_data_uri
 
 
-class AttachmentInputMixin:
+def _expand_file_references(text: str, paths: list[str]) -> tuple[str, list[str]]:
+    """按正文顺序一次展开，同名文件依附件顺序消耗。保留正文和路径间的边界。"""
+    if "[[" not in text:
+        return text, paths
+    queues: dict[str, list[str]] = {}
+    referenced = set()
+    for path in paths:
+        name = _mention_basename(path)
+        if "\\" in name and f"[[{name}]]" not in text:
+            # 相对的 Windows 路径可以来自旧历史。本机合法反斜线文件名仍优先按原样命中。
+            name = ntpath.basename(name)
+        # 带右方括号的文件名不属于通用占位符语法，仍按完整字面量匹配。
+        if "]" in name:
+            token = f"[[{name}]]"
+            if token in text:
+                text = text.replace(token, f" {path} ", 1)
+                referenced.add(path)
+        else:
+            queues.setdefault(name, []).append(path)
+    for queue in queues.values():
+        queue.reverse()
+    parts, pos = [], 0
+    for match in placeholder_matches(text):
+        parts.append(text[pos : match.start()])
+        if queue := queues.get(match[1]):
+            path = queue.pop()
+            parts.append(f" {path} ")
+            referenced.add(path)
+        pos = match.end()
+    parts.append(text[pos:])
+    return "".join(parts), [path for path in paths if path not in referenced]
 
+
+class AttachmentInputMixin:
     def _load_input_history(self, retry: int = 0):
         """从数据库加载输入历史到输入框
 
@@ -156,6 +192,7 @@ class AttachmentInputMixin:
     def _refresh_attachment_presentation(self):
         """在线升级时，保留原输入控件与正文，只迁移旧附件的表现形式。"""
         from ..attachment_media import is_media
+
         edit = self.input_area
         for path in self._attachments:
             if is_media(path):
@@ -170,6 +207,7 @@ class AttachmentInputMixin:
 
     def _restore_inline_files(self, paths):
         from ..attachment_media import is_media
+
         edit = self.input_area
         present = set(edit.inline_file_paths())
         missing = [p for p in paths if not is_media(p) and p not in present]
@@ -182,6 +220,7 @@ class AttachmentInputMixin:
     def _on_media_restored(self, old, paths):
         """按媒体顺序回放撤销，普通胶囊由文档自己的撤销链路同步。"""
         from ..attachment_media import is_media
+
         if old == paths:
             return
         self._attachments[:] = [p for p in self._attachments if not is_media(p)] + paths
@@ -316,14 +355,16 @@ class AttachmentInputMixin:
 
     def _next_attachment_page(self):
         from ..attachment_media import is_media
+
         size = self._MAX_VISIBLE_CHIPS
         pages = max(1, (sum(map(is_media, self._attachments)) + size - 1) // size)
         self._attachment_page = (self._attachment_page + 1) % pages
         self._rebuild_attachment_chips()
 
     def _rebuild_attachment_chips(self):
-        """每页最多显示 12 项。分页只改变展示，发送顺序仍由 _attachments 决定。"""
+        """按窗口约定限制每页项数。分页只改变展示，发送顺序仍由 _attachments 决定。"""
         from ..attachment_media import is_media
+
         media = [p for p in self._attachments if is_media(p)]
         edit = self.__dict__.get("input_area")
         if edit is not None:
@@ -374,6 +415,7 @@ class AttachmentInputMixin:
     def _remove_attachment(self, path: str):
         """移除指定附件（点 chip 的 × 触发）"""
         from ..attachment_media import is_media
+
         if path not in self._attachments:
             return
         if is_media(path):
@@ -383,7 +425,7 @@ class AttachmentInputMixin:
         self._rebuild_attachment_chips()
         # 同步清理正文里的引用：inline 胶囊优先，兼容遗留的 [[basename]] 字面文本
         if not is_media(path) and not self.input_area.remove_mention_objects(path):
-            self.input_area.remove_placeholder(os.path.basename(path))
+            self.input_area.remove_placeholder(_mention_basename(path))
 
     def _on_attachments_removed_from_text(self, names: list):
         """正文里的 [[basename]] 被删除 → 同步移除附件栏对应的 chip
@@ -395,6 +437,7 @@ class AttachmentInputMixin:
         删附件 → 删正文引用；删正文引用 → 删附件。
         """
         from ..attachment_media import is_media
+
         if not self._attachments:
             return
         # 同名文件和同标题上下文要保留仍在文档中的那一份。
@@ -403,7 +446,7 @@ class AttachmentInputMixin:
         present = set(edit.inline_file_paths()) if edit is not None else set()
         kept = []
         for path in self._attachments:
-            name = os.path.basename(path)
+            name = _mention_basename(path)
             if pending[name] and not is_media(path) and path not in present:
                 pending[name] -= 1
             else:
@@ -441,6 +484,7 @@ class AttachmentInputMixin:
     def _prepare_attachments(self, text, paths, supports_vision):
         """正文只展开需要按路径读取的文件，媒体原路径仅保留在本地元数据。"""
         from ..attachment_media import is_media
+
         media = [p for p in paths if is_media(p)] if supports_vision else []
         if not media:
             return self._build_user_text_with_attachments(text, paths), []
@@ -463,8 +507,6 @@ class AttachmentInputMixin:
             return strip_placeholders(user_text).replace("  ", " ").strip()
 
         # 引用正文最后拼入，避免网页里的 [[...]]、代码缩进被占位符清理误改。
-        import ntpath
-
         from ...utils.input_context import read_context
 
         contexts, files = [], []
@@ -474,32 +516,10 @@ class AttachmentInputMixin:
                 files.append(path)
             else:
                 contexts.append(context)
-        attachments = files
-
-        # 第一轮：替换文本中出现的 [[basename]] 占位符
-        # 同名文件使用 count=1 左到右逐次替换，每个附件占一个 [[basename]]
-        # 路径前后各补一个空格：占位符可能与 @提及胶囊（展开为 "@名字"）或中文
-        # 正文紧邻，直接替换会产生 "@空D:\..." 这类 mention 与路径粘连的不可读
-        # 文本（提及语义与路径边界双双失效，2026-09-16 回溯发送乱码根因）。
-        referenced = set()
-        for p in attachments:
-            # 历史记录可能来自 Windows，ntpath 同时支持两种路径分隔符。
-            basename = ntpath.basename(p)
-            placeholder = f"[[{basename}]]"
-            if placeholder in user_text:
-                user_text = user_text.replace(placeholder, f" {p} ", 1)
-                referenced.add(p)
-
-        # 第二轮：未在文本中引用的附件拼到末尾
-        remaining = [p for p in attachments if p not in referenced]
+        user_text, remaining = _expand_file_references(user_text, files)
         if remaining:
-            parts = [user_text.rstrip()]
-            for p in remaining:
-                parts.append(p)
-            user_text = "\n".join(parts)
+            user_text = "\n".join([user_text.rstrip(), *remaining])
 
-        # 第三轮：清除残留的 [[xxx]] 占位符（不匹配任何附件）
-        user_text = strip_placeholders(user_text)
         # 压缩占位符替换/清除产生的连续水平空白（保留换行，路径多行结构不动）
         user_text = re.sub(r"[^\S\n]{2,}", " ", user_text).strip()
 
@@ -507,7 +527,9 @@ class AttachmentInputMixin:
             return "\n\n".join(part for part in (user_text, *contexts) if part)
         return user_text
 
-    def _encode_image_attachments_to_multimodal(self, user_text: str, image_paths: list, model_name: str) -> list | None:
+    def _encode_image_attachments_to_multimodal(
+        self, user_text: str, image_paths: list, model_name: str
+    ) -> list | None:
         """把图片附件编码为 OpenAI multimodal 格式的 user content
 
         同步执行，但只在 _on_send_clicked 的 QTimer 推迟闭包内调用，

@@ -132,7 +132,8 @@ def _collect_ancestors(path: str, root_norm: str, dirs: set) -> None:
     root_key = os.path.normcase(root_norm)
     cur = os.path.dirname(os.path.normpath(path))
     while cur:
-        if os.path.normcase(cur) == root_key:
+        # 当前目录已有命中时，往上的祖先链也已收齐。
+        if cur in dirs or os.path.normcase(cur) == root_key:
             break
         parent = os.path.dirname(cur)
         if parent == cur:

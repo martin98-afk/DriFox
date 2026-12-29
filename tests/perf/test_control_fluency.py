@@ -81,9 +81,16 @@ def test_scene_first_interval_includes_action_only(qapp, monkeypatch):
     ticks = iter((1.0, 1.075, 1.083, 1.091))
     with monkeypatch.context() as patch:
         patch.setattr(bench.time, "perf_counter", lambda: next(ticks))
+        cpu = iter((0.2, 0.210, 0.212, 0.213))
+        patch.setattr(bench.time, "thread_time", lambda: next(cpu))
         monitor.mark("切换")
         for _ in range(3):
             monitor._tick()
     result = monitor.result()
     assert result["first_gap_ms"] == result["frame_max_ms"] == 75
     assert result["long_tasks"] == 1
+    assert result["ui_cpu_total_ms"] == 13
+    assert result["ui_cpu_p95_ms"] == 10
+    assert result["long_task_cpu_total_ms"] == result["long_task_cpu_max_ms"] == 10
+    monitor.mark("下一场")
+    assert monitor.result()["long_task_cpu_total_ms"] == monitor.result()["ui_cpu_total_ms"] == 0

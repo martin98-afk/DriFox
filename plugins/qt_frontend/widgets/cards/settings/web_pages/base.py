@@ -93,7 +93,7 @@ body {
         border-color var(--hover-ms) ease-out;
 }
 .row + .row { margin-top: 8px; }
-.section-body .search-target {
+#root .search-target {
     outline: 2px solid var(--accent);
     outline-offset: -2px;
     background: var(--selected);
@@ -2066,7 +2066,7 @@ function insertSections(root, sections, before = null) {
         for (const row of section.rows) {
             const node = makeRow(row);
             if (row.key || row.action) node.dataset.setting = row.key || row.action;
-            if (restore && row.key === restore) {
+            if (restore && node.dataset.setting === restore) {
                 restore = null;
                 searchRow = node;
                 node.classList.add('search-target');
@@ -2124,15 +2124,29 @@ window.__updateThemeSections = function (start, count, sections, values) {
 };
 
 // 普通页面由 Qt 外层滚动，超长页面由浏览器内滚。定位不改变输入焦点。
+window.__clearSettingSearch = clearSearchRow;
 window.__revealSetting = function (key, inner) {
     const row = Array.from(document.querySelectorAll('[data-setting]')).find(n => n.dataset.setting === key);
-    if (!row) return null;
     clearSearchRow();
-    if (row.parentElement.hidden) {
-        // 展开会重新上报高度。让宿主在新布局生效后再次定位。
-        row.closest('section').querySelector('.section-toggle').click();
-        return null;
+    if (!row) return null;
+    // 输入框可能被提示文字和多层折叠面板包裹。只展开导航容器，不改变业务开关。
+    let expanded = false;
+    for (let parent = row.parentElement; parent; parent = parent.parentElement) {
+        if (parent.matches('details:not([open])')) {
+            parent.open = true;
+            expanded = true;
+        } else if (parent.matches('.models-add-row[hidden]')) {
+            parent.hidden = false;
+            expanded = true;
+        } else if (parent.matches('.section-body[hidden]')) {
+            const toggle = parent.closest('section')?.querySelector('.section-toggle');
+            if (toggle) {
+                toggle.click();
+                expanded = true;
+            }
+        }
     }
+    if (expanded) reportHeight();
     row.classList.add('search-target');
     searchRow = row;
     searchTimer = setTimeout(clearSearchRow, 2400);

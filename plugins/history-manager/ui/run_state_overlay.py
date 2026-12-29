@@ -16,7 +16,7 @@ from __future__ import annotations
 import math
 
 from PyQt5.QtCore import QRectF, Qt, QTimer
-from PyQt5.QtGui import QColor, QPainter, QPen, QPixmap
+from PyQt5.QtGui import QColor, QPainter, QPen, QPixmap, QRegion
 from PyQt5.QtWidgets import QApplication, QWidget
 
 _DOT = 14.0  # 与 view.css `.run-state` 的 14×14 对齐（CSS px = Qt 逻辑 px）
@@ -150,21 +150,28 @@ class RunStateOverlay(QWidget):
         self._clip_right: float | None = None
         self._items: list[tuple[str, QRectF]] = []
         self._clip: QRectF | None = None
+        self._dot_region = QRegion()
         self._phase = 0
         self._timer = QTimer(self)
         self._timer.setInterval(_ANIM_INTERVAL_MS)
         self._timer.timeout.connect(self._advance)
 
     # ── 输入（JS 上报）──────────────────────────────────
-    def _should_play(self) -> bool:
-        return bool(self._items and self.isVisible() and _motion_enabled())
-
-    def _sync_timer(self) -> None:
-        if self._should_play():
+    def _sync_timer(self, *, repaint: bool = False) -> None:
+        if not self.isVisible() or self._dot_region.isEmpty():
+            self._timer.stop()
+            return
+        if _motion_enabled():
             if not self._timer.isActive():
                 self._timer.start()
         else:
             self._timer.stop()
+            # 减弱动效时回到完整静态帧，避免等待点停在最暗的相位。
+            if self._phase:
+                self._phase = 0
+                repaint = True
+        if repaint:
+            self.update(self._dot_region)
 
     def set_items(self, items, clip=None) -> None:
         """右栏传 right，成员行和旧页面传 x；裁剪框同样支持跟随右边缘。"""
@@ -176,7 +183,10 @@ class RunStateOverlay(QWidget):
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt 回调
         super().resizeEvent(event)
         if self._placements and event.size().width() != event.oldSize().width():
+            was_empty = self._dot_region.isEmpty()
             self._layout_items()
+            if was_empty != self._dot_region.isEmpty():
+                self._sync_timer()
 
     def _layout_items(self) -> None:
         # 从当前宽度重新求坐标，晚到的旧视口上报也不会把圆环拉回旧位置。
@@ -193,13 +203,18 @@ class RunStateOverlay(QWidget):
             next_clip.setRight(max(next_clip.left(), width - self._clip_right))
         if parsed == self._items and next_clip == self._clip:
             return
-        old_items, old_clip = self._items, self._clip
+        # 几何变更才合并各点的裁剪区。动画每拍只交给 Qt 一份区域，点之间的空白不重绘。
+        region = QRegion()
+        for _kind, rect in parsed:
+            region = region.united(self._dirty_rect(rect))
+        if next_clip is not None:
+            region &= QRegion(next_clip.toAlignedRect())
+        dirty = self._dot_region | region
+        self._dot_region = region
         self._items = parsed
         self._clip = next_clip
-        for _kind, rect in old_items:
-            self._update_dot(rect, old_clip)
-        for _kind, rect in parsed:
-            self._update_dot(rect, next_clip)
+        if not dirty.isEmpty():
+            self.update(dirty)
 
     def clear(self) -> None:
         self.set_items([])
@@ -215,9 +230,7 @@ class RunStateOverlay(QWidget):
 
     def refresh_theme(self) -> None:
         """主题/字号变更后重画当前点（帧缓存按颜色签名自动取新主题的帧）。"""
-        for _kind, rect in self._items:
-            self._update_dot(rect, self._clip)
-        self._sync_timer()
+        self._sync_timer(repaint=True)
 
     @staticmethod
     def _parse_items(items) -> list[tuple[str, QRectF, float | None]]:
@@ -262,13 +275,6 @@ class RunStateOverlay(QWidget):
         # 抗锯齿边缘可能越出圆点 1px，扩一点再重绘
         return rect.toAlignedRect().adjusted(-2, -2, 2, 2)
 
-    def _update_dot(self, rect: QRectF, clip: QRectF | None = None) -> None:
-        dirty = self._dirty_rect(rect)
-        if clip is not None:
-            dirty = dirty.intersected(clip.toAlignedRect())
-        if not dirty.isEmpty():
-            self.update(dirty)
-
     # ── 播放 ───────────────────────────────────────────
     def _advance(self) -> None:
         # 应用退到后台不重绘（定时器空转极轻）；回到前台后自然接上
@@ -278,8 +284,8 @@ class RunStateOverlay(QWidget):
         except Exception:
             pass
         self._phase = (self._phase + _ANIM_STEP) % _FRAME_COUNT
-        for _kind, rect in self._items:
-            self._update_dot(rect, self._clip)
+        if not self._dot_region.isEmpty():
+            self.update(self._dot_region)
 
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt 回调
         if not self._items:

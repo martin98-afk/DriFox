@@ -127,13 +127,13 @@ def test_primary_visual_delivery_guide(monkeypatch):
     assert "绝对路径" in guide and "![" in guide and ".mp4" in guide and "show_artifacts" in guide
     assert not prompt("subagent")
 
-    def delivered(session):
+    def delivered(session, tool="Read", native="read", content="验收通过，成品已保存到 out/board.webp"):
         context = {
             "current_role": "primary",
             "session_id": session,
-            "tool_name": "Read",
-            "tool_name_native": "read",
-            "tool_result": {"success": True, "content": "验收通过，成品已保存到 out/board.webp"},
+            "tool_name": tool,
+            "tool_name_native": native,
+            "tool_result": {"success": True, "content": content},
         }
         results = manager.trigger_event("PostToolUse", context=context, current_message="汇报进度", trigger_async=False)
         return "".join(r.output for r in results if r.success and r.add_to_context)
@@ -142,6 +142,11 @@ def test_primary_visual_delivery_guide(monkeypatch):
     assert "绝对路径" in hint and "board.webp" not in hint
     assert not delivered("first")
     assert delivered("second") == hint
+    # ToolExecutor 传给 matcher 的是注册表首个别名，钩子上下文还保留原生名。
+    for alias in ("present_files", "show_files", "Show_artifacts"):
+        assert not delivered(alias, alias, "show_artifacts", "已放入成果栏：index.html")
+        assert delivered(alias, alias, "show_artifacts", "已放入成果栏：![预览](/demo.png)") == hint
+        assert not delivered(alias)
     manager.trigger_event("PreUserMessage", context={"session_id": "first"}, trigger_async=False)
     assert delivered("first") == hint
     manager.unregister_skill_hooks(manifest["name"])
@@ -173,6 +178,38 @@ def test_visual_hint_only_for_successful_relevant_outputs(text, message, wanted)
     assert bool(hook("PostToolUse", ctx)) == wanted
     assert not hook("PostToolUse", dict(ctx, current_role="subagent"))
     assert not hook("PostToolUse", dict(ctx, tool_result={"success": False, "content": text}))
+
+
+@pytest.mark.parametrize(
+    ("script", "wanted"),
+    [
+        ("python3 - <<'PY'\n    page.screenshot(path=\".verify/private.png\")\nPY", True),
+        ('await page.locator("#chart").screenshot(path=target)', True),
+        ('await page.screenshot({path: "preview.png"})', True),
+        ('ctx = browser.new_context(record_video_dir="capture")', True),
+        ("const ctx = await browser.newContext({ recordVideo: { dir: dir } })", True),
+        ("await page.screenshot()", False),
+        ("# page.screenshot(path=target)", False),
+        ("grep 'page.screenshot(path=target)' test.py", False),
+        ("cat preview.png", False),
+    ],
+)
+def test_visual_hint_checks_capture_calls_when_stdout_has_no_path(script, wanted):
+    hook = import_module("plugins.artifacts-manager.hooks.visual_delivery").hook
+    ctx = {
+        "current_role": "primary",
+        "tool_name_native": "bash",
+        "args": {"command": script},
+        "tool_result": {"success": True, "content": "ALL CHECKS PASSED"},
+    }
+    hint = hook("PostToolUse", ctx)
+    assert bool(hint) == wanted
+    assert "private.png" not in hint and "ALL CHECKS" not in hint
+    assert not hook("PostToolUse", dict(ctx, message="请勿截图和录屏"))
+    assert hook("PostToolUse", dict(ctx, tool_name_native="programmatic", args={"code": script})) == hint
+    assert not hook("PostToolUse", dict(ctx, message="只返回 JSON"))
+    assert not hook("PostToolUse", dict(ctx, tool_result={"success": False}))
+    assert not hook("PostToolUse", dict(ctx, tool_name_native="read"))
 
 
 def test_visual_hint_for_write_uses_target_and_ignores_file_body():

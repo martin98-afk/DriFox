@@ -585,10 +585,11 @@ def test_history_filter_keyboard_opens_local_page(browser, qtbot, tmp_path, ui_c
 
 
 def test_retry_download_after_not_found_preserves_existing_file(browser, tmp_path, qtbot, monkeypatch):
+    import gc
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
-    from PyQt5.QtWidgets import QFileDialog
+    from PyQt5.QtWidgets import QFileDialog, QWidget
 
     from ui_plugin_system_browser import data, downloads
 
@@ -612,7 +613,10 @@ def test_retry_download_after_not_found_preserves_existing_file(browser, tmp_pat
     thread.start()
     try:
         monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_: (str(target), ""))
-        downloads.save_link(card, f"http://127.0.0.1:{server.server_port}/note.txt")
+        url = f"http://127.0.0.1:{server.server_port}/note.txt"
+        downloads.save_link(card, url)
+        # 原生请求尚未回调时，包装和局部函数仍须存活。
+        gc.collect()
         card.open_panel("downloads")
         retry = """document.querySelector('[aria-label="重新下载 note.txt"]')"""
         qtbot.waitUntil(lambda: shell("!!" + retry))
@@ -623,6 +627,16 @@ def test_retry_download_after_not_found_preserves_existing_file(browser, tmp_pat
         qtbot.waitUntil(lambda: target.read_bytes() == payload)
         qtbot.waitUntil(lambda: shell("document.querySelector('.record').textContent.includes('完成')"))
         assert [row["state"] for row in data.query_downloads()] == ["finished", "interrupted"]
+        qtbot.waitUntil(lambda: not card._network_manager._active_downloads)
+
+        # 关窗取消另一个未完成的下载，不能覆盖已有文件，也不能回调已销毁的窗口。
+        owner = QWidget(card)
+        downloads.save_link(owner, url)
+        pending = owner._network_manager._active_downloads
+        assert len(pending) == 1
+        sip.delete(owner)
+        assert not pending and target.read_bytes() == payload
+        assert [row["state"] for row in data.query_downloads()] == ["interrupted", "finished", "interrupted"]
     finally:
         server.shutdown()
         server.server_close()

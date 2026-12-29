@@ -22,7 +22,6 @@ User-Agent）经 capabilities["extra_headers"] 注入每个 LLM 请求，主程�
 风险提示：非官方客户端协议实现，存在违反服务条款与封号风险，自行评估。
 """
 
-import hashlib
 import json
 import os
 import sys
@@ -30,21 +29,17 @@ import threading
 import time
 from pathlib import Path
 
-from drifox_zero.sdk import ProviderDef, get_app_data_dir, use
+from drifox_zero.sdk import OAuthCache, ProviderDef, use
 
 base_configuration = use("service.foundation:configuration")
 base_settings = use("service.foundation:settings")
 plugin_config_store = use("service.extension_host:plugin_config_store")
 
 _ENDPOINT = "https://copilot.tencent.com"
-_CACHE_DIR = get_app_data_dir() / "codebuddy" / "cache"
-_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+_STORE = OAuthCache("codebuddy")
+_CACHE_DIR = _STORE.directory
 _REFRESH_INTERVAL_SEC = 6 * 3600  # access_token 实测 72h，6h 一轮足够
 _TOKEN_TTL_SEC = 72 * 3600  # 服务端未回过期时间，按实测有效期记
-
-_CACHE_LOCK = threading.Lock()
-_CACHE: dict = {}  # refresh_token -> {"access_token","expires_at","refresh_token"}
-
 
 # ── 在用号注册表 ─────────────────────────────────────────
 #
@@ -196,60 +191,50 @@ def _load_auth_module():
 
 
 def _cache_path(refresh_token: str) -> Path:
-    digest = hashlib.sha1(refresh_token.encode("utf-8")).hexdigest()[:12]
-    return _CACHE_DIR / f"{digest}.json"
+    return _STORE.path(refresh_token)
 
 
 def _cache_get(refresh_token: str) -> dict:
-    with _CACHE_LOCK:
-        if refresh_token in _CACHE:
-            return _CACHE[refresh_token]
-    try:
-        entry = json.loads(_cache_path(refresh_token).read_text(encoding="utf-8"))
-    except OSError, json.JSONDecodeError:
-        entry = {}
+    entry = _STORE.get(refresh_token)
     entry.setdefault("refresh_token", refresh_token)
-    with _CACHE_LOCK:
-        _CACHE[refresh_token] = entry
     return entry
 
 
-def _cache_put(refresh_token: str, access_token: str, uid: str = "", nickname: str = "") -> dict:
-    """写缓存条目（合并已有附加字段：uid / nickname / daily 不能被刷新覆盖）。"""
-    with _CACHE_LOCK:
-        entry = dict(_CACHE.get(refresh_token) or {})
-    if not entry:
-        try:
-            entry = json.loads(_cache_path(refresh_token).read_text(encoding="utf-8"))
-        except OSError, json.JSONDecodeError:
-            entry = {}
-    entry.update(
-        {
-            "refresh_token": refresh_token,
-            "access_token": access_token,
-            "expires_at": time.time() + _TOKEN_TTL_SEC,
-        }
-    )
+def _cache_put(
+    refresh_token: str, access_token: str, uid: str = "", nickname: str = "", *, rotated: str = ""
+) -> dict:
+    """守护线程按原始配置定位账号，下一轮只使用服务端最新签发的刷新凭据。"""
+    fields = {"refresh_token": refresh_token, "access_token": access_token, "expires_at": time.time() + _TOKEN_TTL_SEC}
+    if rotated:
+        fields["rotated_refresh_token"] = rotated
     if uid:
-        entry["uid"] = uid
+        fields["uid"] = uid
     if nickname:
-        entry["nickname"] = nickname
-    with _CACHE_LOCK:
-        _CACHE[refresh_token] = entry
-    _cache_path(refresh_token).write_text(json.dumps(entry), encoding="utf-8")
-    return entry
+        fields["nickname"] = nickname
+    return _STORE.put(refresh_token, **fields)
 
 
-def _exchange_access_token(refresh_token: str, max_skew_sec: float = 3600.0) -> str:
-    """按 refresh_token 取可用 access_token：缓存命中（未临期）直接返回，否则刷新。"""
-    entry = _cache_get(refresh_token)
-    if entry.get("access_token") and entry.get("expires_at", 0) > time.time() + max_skew_sec:
-        return entry["access_token"]
-    new = _load_auth_module().refresh(refresh_token)
-    if not new.get("access_token"):
-        raise RuntimeError("刷新未返回 access_token")
-    _cache_put(refresh_token, new["access_token"])
-    return new["access_token"]
+def _exchange_access_token(refresh_token: str, max_skew_sec: float = 3600.0, *, force=False, auth=None) -> str:
+    with _STORE.locked(refresh_token):
+        entry = _cache_get(refresh_token)
+        now = time.time()
+        if entry.get("access_token") and entry.get("expires_at", 0) > now + max_skew_sec:
+            if not force or now - entry.get("issued_at", 0) < 10:
+                return entry["access_token"]
+        current = entry.get("rotated_refresh_token") or refresh_token
+        new = (auth or _load_auth_module()).refresh(current)
+        if not new.get("access_token"):
+            raise RuntimeError("刷新未返回 access_token")
+        _cache_put(refresh_token, new["access_token"], rotated=new.get("refresh_token") or current)
+        return new["access_token"]
+
+
+def _force_refresh(config):
+    key = str((config or {}).get("API_KEY") or "").strip()
+    try:
+        return bool(key and _exchange_access_token(key, force=True))
+    except Exception:
+        return False
 
 
 def _auth_header(llm_config: dict) -> str:
@@ -518,7 +503,8 @@ def _save_entry(entry: dict) -> None:
     if not rt:
         return
     try:
-        _cache_path(rt).write_text(json.dumps(entry), encoding="utf-8")
+        # 每日任务可能晚于另一端续期完成，只合并业务字段，不能还原旧令牌。
+        _STORE.put(rt, **{k: entry[k] for k in ("uid", "nickname", "daily") if k in entry})
     except OSError:
         pass
 
@@ -1212,19 +1198,10 @@ def _refresh_loop():
                     rt = entry.get("refresh_token", "")
                     if not rt:
                         continue
-                    at = entry.get("access_token", "")
-                    if entry.get("expires_at", 0) <= time.time() + 24 * 3600:
-                        new = ba.refresh(rt)
-                        if new.get("access_token"):
-                            at = new["access_token"]
-                            rt = new.get("refresh_token") or rt
-                            _cache_put(rt, at)
-                            if _cache_path(entry.get("refresh_token", "")) != _cache_path(rt):
-                                path.unlink(missing_ok=True)
-                            path = _cache_path(rt)
-                            # 轮换代次后把活跃标记迁到新文件名，否则 active.json 的 stem
-                            # 指向已删文件，「在用号」识别永久失效（实测 3 条里 2 条悬空）
-                            _mark_active(rt)
+                    if _cache_path(rt) != path:
+                        continue
+                    at = _exchange_access_token(rt, 24 * 3600, auth=ba)
+                    entry = _cache_get(rt)
                     if at:
                         status = ba.checkin_status(at)
                         if (
@@ -1344,6 +1321,7 @@ def register(registry):
             capabilities={
                 "extra_headers": _EXTRA_HEADERS,
                 "login_hook": _auto_login,
+                "auth_error_hook": _force_refresh,
                 "models_hook": _fetch_models,
                 # 健康探测：插件内换短效凭据对聊天端点发真请求（状态点语义 = 当前联通）
                 "health_probe": _health_probe,

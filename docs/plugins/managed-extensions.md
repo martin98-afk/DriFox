@@ -1,5 +1,89 @@
 # 插件权限、独立服务与开发验证
 
+## 用目标语言直接开发界面
+
+选一种方式即可。三种模板都在侧栏注册卡片，插件目录只有清单和目标语言源码。插件业务通过标准输入输出收发 JSON，不传图片。需要调用宿主服务时，沿用下文的独立服务与能力池，不能通过 UI 协议直接调用宿主。
+
+| 模板 | 编辑入口 | 谁创建控件 | 保存后可以更新什么 |
+| --- | --- | --- | --- |
+| `typescript-ui` | `ui/view.mts` | 宿主根据声明创建原生 Qt 控件 | 控件、顺序、绑定、业务逻辑 |
+| `node-ui` | `ui/view.mjs` | 同上 | 同上 |
+| `swift-ui` | `ui/View.swift` 和 `ui/main.swift` | Swift 创建并持有 AppKit 控件 | 业务、标题、按钮文案、间距及其他由视图开放的属性。修改编译后的视图代码需要重新编译、授权并重启宿主 |
+
+### 直接试用 TypeScript 或 JavaScript
+
+在仓库根目录激活项目环境。下面的示例在临时数据目录中开发，使用支持类型擦除的 Node.js 24 或更新版本。请在独立终端执行，桌面单实例运行时可单独使用 `plugin test`。
+
+```bash
+export DRIFOX_DATA_DIR="$(mktemp -d)"
+panel="$DRIFOX_DATA_DIR/plugins/hello-panel"
+python cli.py plugin init "$panel" --template typescript-ui --title "问候"
+python cli.py plugin test "$panel" --runtime "$(command -v node)" --strict
+export DRIFOX_SERVICE_RUNTIMES="$(python -c 'import json,pathlib,sys; print(json.dumps({str(pathlib.Path(sys.argv[1]).resolve()):{"node":sys.argv[2]}}))' "$panel" "$(command -v node)")"
+python main.py
+```
+
+打开侧栏的“问候”，输入名字，按回车或点确认。保存 `ui/view.mts` 后，同一 ID、同一类型的输入框会保留。使用纯 JavaScript 时将模板换为 `node-ui`。两者都只需要修改 `ui(message)`。模板已处理协议、错误和进程启动。
+
+### 在 macOS 内嵌真实 AppKit 视图
+
+安装 Swift 工具链后，在仓库根目录运行 `python -m tools.verify_native_stdio_ui`。该命令用临时目录编译示例，在禁止激活的隐藏 Cocoa 窗口中检查原生视图父子关系、输入、替换选区、连点、布局更新、撤销、重做、试载失败回退、恢复和回收。它不会启动日常桌面，也不会在 pytest 中改变 Qt 平台。
+
+自己开发时，在独立终端中执行下列命令。示例只对刚生成且已核实的本地源码有效。不要把从陌生来源下载的代码直接交给编译器或授权给宿主。
+
+```bash
+export DRIFOX_DATA_DIR="$(mktemp -d)"
+panel="$DRIFOX_DATA_DIR/plugins/swift-panel"
+python cli.py plugin init "$panel" --template swift-ui --title "原生问候"
+python cli.py plugin test "$panel" --runtime /usr/bin/swift --strict
+python cli.py plugin build-view "$panel" --out "$DRIFOX_DATA_DIR/Panel.dylib" --json > "$DRIFOX_DATA_DIR/view.json"
+export DRIFOX_NATIVE_VIEWS="$(python -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))["DRIFOX_NATIVE_VIEWS"]))' "$DRIFOX_DATA_DIR/view.json")"
+export DRIFOX_SERVICE_RUNTIMES="$(python -c 'import json,pathlib,sys; print(json.dumps({str(pathlib.Path(sys.argv[1]).resolve()):{"swift":"/usr/bin/swift"}}))' "$panel")"
+python main.py
+```
+
+`plugin test` 连续两次验证业务进程挂载和关闭，不加载动态库。`build-view` 只支持单文件 Swift 视图，输出到插件目录外的新文件，返回真实目录、动态库路径与 SHA-256。它不更改桌面权限。示例环境变量仅对本终端启动的进程生效。多插件环境请将各目录下的授权合并为同一 JSON 对象。
+
+**原生库拥有宿主进程权限。** 业务子进程可以在后台超时和回收。原生库的初始化、视图创建、更新和释放在主线程执行，库出错可能阻塞或终止整个宿主。仅加载可信库，摘要用于匹配已核实的二进制，不能判断其是否可信。启用 `DRIFOX_REQUIRE_ISOLATED_UI=1` 时会拒绝 AppKit 原生库。已经装入的 Swift / Objective-C 类型可能仍被系统持有，宿主保留库直到进程退出。撤回权限后请退出并重启以完全卸载代码。
+
+Swift 直接返回 `NSView`，由 `QMacCocoaViewContainer` 将该视图挂入当前窗口。系统负责文本编辑、选区和控件事件。只要能提供相同 C ABI 和有效的 macOS 原生视图，其他语言也可以实现以下三个入口。指针只能在同一进程内使用。
+
+```c
+#include <stddef.h>
+#include <stdint.h>
+typedef void (*emit_fn)(const void *bytes, size_t length);
+void *drifox_create_v1(emit_fn emit);
+int32_t drifox_patch_v1(void *view, const void *bytes, size_t length);
+void drifox_release_v1(void *view);
+```
+
+创建函数返回持有一次引用的视图。更新函数接收 UTF-8 状态差量，成功返回 1。控件在主线程调用 `emit`，提交含 `id`、`event` 和 `patch` 的 JSON 对象，最多 65536 字节。所有字节指针仅在调用期间有效。释放时必须注销回调并释放引用，之后不能再调用 `emit`。
+
+### 自定义语言对接 stdio
+
+清单包含 `"components":{"ui":true}`、`"capabilities":[]` 和下列配置。运行时由宿主指定，入口位于 `ui/` 下，不能混用其他执行入口。
+
+```json
+{"ui_worker":{"view":"controls","title":"问候","stdio":{"runtime":"node","entry":"main.mjs"},"timeout_ms":5000}}
+```
+
+每行一个 UTF-8 JSON 数组。下例首行由插件输出，随后依次为宿主请求和插件响应。原生库使用 `"view":"appkit"`，挂载响应省略 `controls`。
+
+```jsonl
+[0,true,["ui"]]
+[1,"@health",[],{}]
+[1,true,true]
+[2,"ui",[{"type":"mount","state":{}}],{}]
+[2,true,{"defaults":{"name":""},"controls":[{"id":"name","type":"input","bind":"name"},{"id":"hello","type":"label","bind":"greeting"}],"patch":{"greeting":"请输入名字"}}]
+[3,"ui",[{"type":"event","id":"name","event":"change","patch":{"name":"小林"},"state":{"name":"小林","greeting":"请输入名字"}}],{}]
+[3,true,{"patch":{"greeting":"你好，小林"}}]
+```
+
+- 控件支持 `input`、`textarea`、`number`、`checkbox`、`button`、`label`，`bind` 指向状态键，`enabled` 和 `visible` 指向布尔状态键。每张卡片拥有独立进程和状态，关闭时释放。跨关闭持久化需要插件自己实现。
+- 同一视图内串行处理，合并相邻的同字段 `change`，保留 `submit` 和 `click` 的顺序。待处理队列达到 32 项时暂停接收新操作，待积压下降后恢复。事件只返回 `patch`。每次挂载最多 128 个控件、128 个状态键。值限布尔、安全整数或最多 16384 个字符的字符串，状态总计最多 256 KiB。
+- 保存时先在后台启动候选进程，验证协议、授权及源码版本，再应用新状态。试载失败继续使用上一版。当前连接中断、权限撤回或超时会停用该连接，修复后重新加载。不会自动重放已发送的点击。标准输出只写协议，错误写到标准错误。
+- 普通 stdio 进程继承当前用户的操作系统权限。协议不提供操作系统沙箱，也不传输另一个进程的原生视图对象。Windows 和 Linux 的直接原生挂载需要各自的平台实现。
+
 ## 用一个函数接上服务和卡片
 
 先在仓库根目录激活 Python 环境。下面用本机已安装且可信的 Node.js，模板不需要安装 npm 包。命令适用于 macOS 和 Linux，在 PowerShell 里把 `"$(command -v node)"` 换成 `(Get-Command node.exe).Source`。

@@ -760,6 +760,10 @@ class SettingsWebPage(QWidget):
             f"{json.dumps(key)}, {json.dumps(text)}, {json.dumps(tone)})"
         )
 
+    def clear_search_target(self) -> None:
+        self._search_target = ""
+        self._run_js("window.__clearSettingSearch && window.__clearSettingSearch()")
+
     def reveal_setting(self, key: str) -> None:
         """首开等页面回报高度，已打开时立即定位。"""
         self._search_target = key
@@ -795,7 +799,21 @@ class SettingsWebPage(QWidget):
             bar.setValue(bar.value() + offset)
 
         inner = json.dumps(self._inner_scroll)
-        view.runJavaScript(f"window.__revealSetting && window.__revealSetting({json.dumps(key)}, {inner})", center)
+        # 展开折叠分区会同步改变分母（正文高度），新高度回执却可能晚于定位回调。
+        # 只接收和本次 Qt 布局匹配的比例，其余由测高和滚动范围更新后重新定位。
+        view.runJavaScript(
+            f"""(() => {{
+                const fraction = window.__revealSetting?.({json.dumps(key)}, {inner});
+                if (fraction == null) return null;
+                const height = document.getElementById('root').getBoundingClientRect().height;
+                if (Math.ceil(height) !== {self._content_height}) {{
+                    window.__reportHeightNow?.();
+                    return null;
+                }}
+                return fraction;
+            }})()""",
+            center,
+        )
 
     def call_js(self, function: str, *args: Any) -> None:
         """调用页面上的全局函数（增量更新专用，参数按 JSON 序列化）"""

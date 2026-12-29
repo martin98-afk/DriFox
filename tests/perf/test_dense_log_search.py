@@ -11,16 +11,19 @@ from plugins.qt_frontend.widgets.message_search import _UserMatchWindow
 pytestmark = pytest.mark.perf
 
 
-def test_log_search(qapp):
+@pytest.mark.parametrize("word", ["LoG", "错误码 ERR"])
+def test_log_search(qapp, word):
     document = QTextDocument()
-    document.setPlainText("🐾 LoG " * 50000)
+    line = f"🐾 {word} "
+    document.setPlainText(line * 50000)
+    stride = len(line.encode("utf-16-le")) // 2
     for index in (0, 25000, 49999):
         samples = []
         for _ in range(13):
             start = perf_counter()
-            match = _UserMatchWindow.build(document, "log", index)
+            match = _UserMatchWindow.build(document, word.lower(), index)
             samples.append((perf_counter() - start) * 1000)
             assert match.total == 50000
             cursor = match.selections[index - match.first].cursor
-            assert cursor.selectedText() == "LoG" and cursor.selectionStart() == 7 * index + 3
-        print(f"日志 {index} 中位 {median(samples):.3f} ms，最大 {max(samples):.3f} ms")
+            assert cursor.selectedText() == word and cursor.selectionStart() == stride * index + 3
+        print(f"日志 {word} {index} 中位 {median(samples):.3f} ms，最大 {max(samples):.3f} ms")

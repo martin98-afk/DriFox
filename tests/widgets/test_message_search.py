@@ -553,6 +553,8 @@ def test_search_progress_retargets_without_moving_the_input(qtbot, monkeypatch):
         ("AbA" * 1501, "aba", 1501),
         ("a" * 1025, "Aa", 512),
         ("İ ı i I " * 300, "i", 1200),
+        ("🐾 错误码 ERR " * 1200, "错误码 err", 1200),
+        ("日志 İ 日志 ı 日志 i 日志 I " * 300, "日志 i", 1200),
     ],
 )
 def test_user_search_counts_beyond_highlight_limit(qtbot, text, query, total):

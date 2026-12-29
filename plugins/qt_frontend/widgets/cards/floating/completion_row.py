@@ -80,18 +80,25 @@ class CompletionKey(QLabel):
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.setTextFormat(Qt.TextFormat.PlainText)
 
-    def set_action(self, *, directory=False):
-        text = ("Tab  ›" if directory else "↵") if self._row._selected else ""
-        if self.text() == text:
-            return
-        self.setText(text)
-        self.setAccessibleName(("Tab 进入目录" if directory else "回车选择") if text else "")
+    def set_action(self, *, directory=False, tab=False):
+        if not self._row._selected:
+            text, name = "", ""
+        elif directory:
+            text, name = "Tab  ›", "Tab 进入目录"
+        elif tab:
+            text, name = "Tab", "Tab 选择"
+        else:
+            text, name = "↵", "回车选择"
+        if self.text() != text:
+            self.setText(text)
+            self.setAccessibleName(name)
 
     def paintEvent(self, a0):
-        if not self.text():
+        text = self.text()
+        if not text:
             return
-        directory = self.text().startswith("Tab")
-        width = 48 if directory else 24
+        directory = text == "Tab  ›"
+        width = 48 if directory else 35 if text == "Tab" else 24
         progress = self._row._selection_level
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
@@ -107,11 +114,14 @@ class CompletionKey(QLabel):
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         painter.setPen(pen)
-        if directory:
+        if text.startswith("Tab"):
             font = self.font()
             font.setPixelSize(min(14, scale_font_size(11)))
             painter.setFont(font)
             painter.drawText(QRectF(2, 0, 31, 20), Qt.AlignmentFlag.AlignCenter, "Tab")
+            if not directory:
+                painter.end()
+                return
             points = [(36, 7), (39, 10), (36, 13)]
         else:
             points = [(17, 6), (17, 11), (7, 11), (10, 8), (7, 11), (10, 14)]

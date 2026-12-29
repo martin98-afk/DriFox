@@ -217,3 +217,163 @@ def test_first_arrow_after_closing_current_page_follows_host_selection(anchor, q
     QTest.keyClick(menu, Qt.Key_Right)
     QTest.keyClick(menu, Qt.Key_Return)
     assert picked == [1]
+
+
+@pytest.mark.parametrize("kind", ["page", "plugin"])
+def test_scroll_one_row_preserves_overlapping_buttons_and_hit_targets(anchor, qtbot, kind):
+    if kind == "page":
+        menu = _PageGridMenu(anchor, _pages(107), 0, lambda _: None, lambda _: None, host_width=350)
+    else:
+        menu = _PluginGridMenu(anchor, _plugins(107), lambda _: None, lambda: None, max_height=370)
+    menu.popup(QPoint(10, 10))
+    qtbot.waitExposed(menu)
+    bar = menu._area.verticalScrollBar()
+    viewport = menu._area.viewport()
+    for pos in (2 * menu._step, 3 * menu._step, 2 * menu._step, bar.maximum(), bar.maximum() - menu._step, 0):
+        before = {cell.entry.key: cell for cell in menu._cells if cell.entry}
+        bar.setValue(pos)
+        QApplication.processEvents()
+        for i, cell in enumerate(menu._cells, menu._start):
+            if i >= len(menu._entries):
+                assert cell.isHidden() and cell.entry is None
+                continue
+            assert cell.entry is menu._entries[i] and cell.toolTip() == cell.entry.title
+            if cell.entry.key in before:
+                assert cell is before[cell.entry.key]
+            row, col = divmod(i, menu._cols)
+            point = QPoint(col * (menu._cell_width + menu.GAP) + 10, row * menu._step - pos + 15)
+            if viewport.rect().contains(point):
+                assert viewport.childAt(point) is cell
+    menu.close()
+
+
+@pytest.mark.parametrize(
+    "background,accent", [("rgba(24, 24, 24, {alpha})", "#95cfff"), ("rgba(252, 252, 252, {alpha})", "#254684")]
+)
+def test_keyboard_focus_immediate_ink_reversible_and_cleared_on_rebind(anchor, qtbot, monkeypatch, background, accent):
+    from plugins.qt_frontend.utils.design_tokens import Colors
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    monkeypatch.setattr(Colors, "CARD_BG", background)
+    monkeypatch.setattr(Colors, "TEXT_ACCENT", accent)
+    picked = []
+    menu = _PluginGridMenu(anchor, _plugins(126), picked.append, lambda: None, max_height=310)
+    menu.popup(QPoint(10, 10))
+    qtbot.waitExposed(menu)
+    first, second = menu._cells[:2]
+    original = first.grab().toImage()
+    rect = first.geometry()
+    QTest.keyClick(menu, Qt.Key_Home)
+    start = first.grab().toImage()
+    assert first.keyboard and start != original
+    first._motion.setCurrentTime(40)
+    mid = first.grab().toImage()
+    level = first._level
+    assert start != mid and 0 < level < 1 and rect == first.geometry()
+    QTest.keyClick(menu, Qt.Key_Right)
+    assert second.keyboard and not first.keyboard and first._level == level
+    QTest.keyClick(menu, Qt.Key_Left)
+    assert first.keyboard and first.grab().toImage() == mid
+    menu._area.verticalScrollBar().setValue(menu._area.verticalScrollBar().maximum())
+    assert (
+        first.entry is not menu._entries[0] and not first.keyboard and not first._motion.state() and first._level == 0
+    )
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    QTest.keyClick(menu, Qt.Key_End)
+    last = menu._cells[-1]
+    assert last.keyboard and last._level == 1 and not (last._motion and last._motion.state())
+    QTest.keyClick(menu, Qt.Key_Return)
+    assert picked == [_plugins(126)[-1][2]] and not menu.isVisible()
+    assert all(not cell.keyboard and not cell._level for cell in menu._cells)
+
+
+def test_hover_survives_close_in_same_slot(anchor, qtbot, monkeypatch):
+    from PyQt5.QtGui import QCursor
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    menu = _PageGridMenu(anchor, _pages(15), 0, lambda _: None, lambda _: None, lambda: 0, 350)
+    menu.popup(QPoint(10, 10))
+    qtbot.waitExposed(menu)
+    cell = menu._cells[4]
+    close = cell._close_button
+    point = close.mapToGlobal(close.rect().center())
+    monkeypatch.setattr(QCursor, "pos", lambda: point)
+    QApplication.sendEvent(cell, QEvent(QEvent.Enter))
+    assert cell._level == 1
+    QTest.mouseClick(close, Qt.LeftButton)
+    QApplication.processEvents()
+    assert cell.entry.key == 5 and menu.childAt(menu.mapFromGlobal(point)) is close
+    assert cell._level == 1
+    menu.close()
+
+
+def test_hover_follows_stationary_pointer_over_scrolled_grid(anchor, qtbot, monkeypatch):
+    from PyQt5.QtGui import QCursor
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    menu = _PluginGridMenu(anchor, _plugins(121), lambda _: None, lambda: None, max_height=370)
+    menu.popup(QPoint(10, 10))
+    qtbot.waitExposed(menu)
+    cell = menu._cells[3]
+    point = cell.mapToGlobal(cell.rect().center())
+    monkeypatch.setattr(QCursor, "pos", lambda: point)
+    QApplication.sendEvent(cell, QEvent(QEvent.Enter))
+    assert cell._level == 1
+    bar = menu._area.verticalScrollBar()
+    for pos in (menu._step, 3 * menu._step, bar.maximum(), 0):
+        bar.setValue(pos)
+        QApplication.processEvents()
+        hit = menu.childAt(menu.mapFromGlobal(point))
+        assert hit in menu._cells
+        assert [c for c in menu._cells if c._level] == [hit]
+    menu.close()
+
+
+def test_right_release_outside_original_or_clipped_button_cancels_context(anchor, qtbot, monkeypatch):
+    contexts = []
+    menu = _PluginGridMenu(anchor, _plugins(121), lambda _: None, lambda: None, max_height=370)
+    monkeypatch.setattr(menu, "_show_cell_context", lambda _, key, pos: contexts.append(key))
+    menu.popup(QPoint(10, 10))
+    qtbot.waitExposed(menu)
+    first = menu._cells[0]
+    QTest.mousePress(first, Qt.RightButton)
+    QTest.mouseRelease(first, Qt.RightButton, pos=QPoint(first.width() + 4, 10))
+    assert not contexts
+    QTest.mousePress(first, Qt.RightButton)
+    menu._area.verticalScrollBar().setValue(menu._step)
+    assert first.entry is menu._entries[0] and first.visibleRegion().isEmpty()
+    QTest.mouseRelease(first, Qt.RightButton)
+    assert not contexts and menu.isVisible()
+    QTest.mouseClick(menu._cells[3], Qt.RightButton)
+    assert contexts == [menu._entries[3].key]
+    menu.close()
+
+
+@pytest.mark.parametrize("kind", ["page", "plugin"])
+@pytest.mark.parametrize("confirm", [Qt.Key_Return, Qt.Key_Space])
+def test_scroll_away_from_keyboard_target_requires_new_visible_choice(anchor, qtbot, kind, confirm):
+    picked = []
+    if kind == "page":
+        menu = _PageGridMenu(anchor, _pages(107), 0, picked.append, lambda _: None, host_width=350)
+    else:
+        menu = _PluginGridMenu(anchor, _plugins(107), picked.append, lambda: None, max_height=370)
+    menu.popup(QPoint(10, 10))
+    qtbot.waitExposed(menu)
+    bar = menu._area.verticalScrollBar()
+    for pos in (bar.maximum(), menu._step):
+        QTest.keyClick(menu, Qt.Key_Home)
+        bar.setValue(pos)
+        QTest.keyClick(menu, confirm)
+        assert not picked and menu.isVisible()
+        QTest.keyClick(menu, Qt.Key_Right)
+        assert bar.value() == pos
+        expected = pos // menu._step * menu._cols
+        focused = [cell for cell in menu._cells if cell.keyboard]
+        assert len(focused) == 1 and focused[0].entry is menu._entries[expected]
+        assert focused[0].visibleRegion().contains(focused[0].rect().center())
+    QTest.keyClick(menu, Qt.Key_End)
+    bar.setValue(0)
+    QTest.keyClick(menu, Qt.Key_Up)
+    assert bar.value() == 0
+    QTest.keyClick(menu, confirm)
+    assert picked == [menu._entries[menu._visible_rows * menu._cols - 1].key]

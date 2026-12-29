@@ -41,11 +41,12 @@ def _defer_automatic_full_gc() -> Callable[[], None]:
 
 
 class StartupFreezeTimer(QTimer):
-    """保留启动八秒的下限，短暂观察输入和插件重载，最多额外等四秒。随主窗销毁。"""
+    """启动八秒后观察空闲。后台活动最多再等四秒，连续输入最多再等八秒。随主窗销毁。"""
 
     START_MS = 8000
     QUIET_MS = 400
     MAX_WAIT_MS = 4000
+    INPUT_MAX_WAIT_MS = 8000
 
     def __init__(self, window, callback: Callable[[], None], *, reload_idle_ms: Callable[[], int | None] | None = None):
         super().__init__(window)
@@ -82,18 +83,21 @@ class StartupFreezeTimer(QTimer):
             return
 
         elapsed = self._elapsed.elapsed()
-        remaining = self.MAX_WAIT_MS - elapsed
-        active = self._current_window()
-        if app.mouseButtons() != Qt.MouseButton.NoButton or getattr(active, "_is_streaming", False):
+        if app.mouseButtons() != Qt.MouseButton.NoButton:
             self._last_input = elapsed
-        wait = self.QUIET_MS - (elapsed - self._last_input)
-        # 只在启动维护计时器触发时取样，避免为每次保存增加 Qt 信号或重启定时器。
-        if self._reload_idle_ms is not None and remaining > 0:
-            idle = self._reload_idle_ms()
-            if idle is not None:
-                wait = max(wait, self.QUIET_MS - idle)
-        if wait > 0 and remaining > 0:
-            self.start(min(wait, remaining))
+        # 流式输出和重载有各自的后台期限，不能覆盖最后一次真实输入的时间。
+        # 到期后只等当前操作停下；持续按键或拖动也不能无限推迟全代回收。
+        wait = min(self.QUIET_MS - (elapsed - self._last_input), self.INPUT_MAX_WAIT_MS - elapsed)
+        remaining = self.MAX_WAIT_MS - elapsed
+        if remaining > 0:
+            if getattr(self._current_window(), "_is_streaming", False):
+                wait = max(wait, min(self.QUIET_MS, remaining))
+            if self._reload_idle_ms is not None:
+                idle = self._reload_idle_ms()
+                if idle is not None:
+                    wait = max(wait, min(self.QUIET_MS - idle, remaining))
+        if wait > 0:
+            self.start(wait)
             return
 
         # 在全代回收前摘掉过滤器，不给后续事件增加常驻开销。

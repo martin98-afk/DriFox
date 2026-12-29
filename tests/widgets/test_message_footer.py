@@ -1,7 +1,7 @@
 """开放文档页脚的布局、状态过渡和插件交互。"""
 
 import pytest
-from PyQt5.QtCore import QAbstractAnimation, Qt
+from PyQt5.QtCore import QAbstractAnimation, QEvent, Qt
 
 from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 from plugins.qt_frontend.utils.design_tokens import Animations
@@ -222,3 +222,135 @@ def test_footer_releases_reloaded_callbacks_and_resets_slow_provider(qtbot, regi
     button.click()
     user_button.click()
     assert calls == ["new", "new"]
+
+
+@pytest.mark.parametrize("motion", [False, True])
+def test_user_keyboard_copy_survives_pointer_leave_and_tab_to_sibling(qtbot, qapp, registry, monkeypatch, motion):
+    from PyQt5.QtWidgets import QLineEdit, QVBoxLayout, QWidget
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: motion)
+    host = QWidget()
+    qtbot.addWidget(host)
+    row = QVBoxLayout(host)
+    field = QLineEdit(host)
+    row.addWidget(field)
+    card = MessageCard("user", parent=host, animate_entry=False)
+    card.set_content("回复前的问题")
+    row.addWidget(card)
+    host.show()
+    qapp.processEvents()
+    field.setFocus()
+    qapp.sendEvent(card, QEvent(QEvent.Enter))
+    actions = card._user_action_btns
+    copy, undo = [actions.layout().itemAt(i).widget() for i in range(2)]
+    QWidget.setTabOrder(field, copy)
+    QWidget.setTabOrder(copy, undo)
+    qapp.processEvents()
+    if motion:
+        actions._reveal.setCurrentTime(40)
+    qtbot.keyClick(field, Qt.Key_Tab)
+    assert copy.hasFocus() and actions.action_opacity == 1
+    focused = copy.grab().toImage()
+    qapp.sendEvent(card, QEvent(QEvent.Leave))
+    assert actions.isVisible() and not actions._reveal.state() and copy.hasFocus()
+    qtbot.keyClick(copy, Qt.Key_Space)
+    assert qapp.clipboard().text() == "回复前的问题"
+    assert copy._copy_reset_timer.isActive() and focused != copy.grab().toImage()
+    qtbot.keyClick(copy, Qt.Key_Tab)
+    qapp.processEvents()
+    assert undo.hasFocus() and not actions._reveal.state() and actions.isVisible()
+    qtbot.keyClick(undo, Qt.Key_Backtab)
+    qapp.processEvents()
+    assert copy.hasFocus()
+    qtbot.keyClick(copy, Qt.Key_Backtab)
+    qapp.processEvents()
+    if motion:
+        actions._reveal.setCurrentTime(actions._reveal.duration())
+    assert field.hasFocus() and actions.isHidden() and actions.action_opacity == 0
+
+
+def test_footer_duplicate_hover_and_disable_stop_pending_frames(qtbot, qapp, registry, monkeypatch):
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    card = _card(qtbot)
+    copy = card._assistant_action_btns.layout().itemAt(0).widget()
+    qapp.sendEvent(copy, QEvent(QEvent.Enter))
+    anim = copy._fade
+    anim.setCurrentTime(30)
+    mid = copy._hover
+    qapp.sendEvent(copy, QEvent(QEvent.Enter))
+    assert anim.currentTime() == 30 and copy._hover == mid
+    qapp.sendEvent(copy, QEvent(QEvent.Leave))
+    assert copy._hover == mid and 0 < anim.duration() < Animations.HOVER_MS
+    copy.setEnabled(False)
+    assert not anim.state() and copy._hover == 0
+
+
+def test_stream_handoff_does_not_render_previous_time_with_new_duration(qtbot, registry, monkeypatch):
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    card = _card(qtbot)
+    group = card._assistant_action_btns
+    group.set_streaming(True)
+    anim = group._animation
+    anim.setCurrentTime(800)
+    phase = group._phase
+    frames = []
+    anim.valueChanged.connect(frames.append)
+    group.set_streaming(False)
+    assert group._phase == phase and group.action_opacity == 0
+    assert not any(frames)
+    anim.setCurrentTime(90)
+    assert 0 < group.action_opacity < 1
+    frames.clear()
+    group.set_streaming(True)
+    assert group._phase == group.action_opacity == 0 and not any(frames)
+    anim.setCurrentTime(200)
+    assert group._phase > 0
+
+
+def test_reduced_motion_interrupts_running_wave(qtbot, registry, monkeypatch):
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    actions = _card(qtbot)._assistant_action_btns
+    actions.set_streaming(True)
+    anim = actions._animation
+    assert anim.state() == QAbstractAnimation.Running
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    anim.setCurrentTime(400)
+    assert anim.state() == QAbstractAnimation.Stopped
+    assert actions.streaming and actions.action_opacity == 0 and actions.accessibleName() == "生成中"
+    actions.set_streaming(False)
+    assert actions.action_opacity == 1 and not anim.state()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_user_actions_reachable_without_hover(qtbot, qapp, registry, monkeypatch, reverse):
+    from PyQt5.QtWidgets import QLineEdit, QVBoxLayout, QWidget
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    host = QWidget()
+    qtbot.addWidget(host)
+    row = QVBoxLayout(host)
+    start = QLineEdit(host)
+    row.addWidget(start)
+    card = MessageCard("user", parent=host, animate_entry=False)
+    row.addWidget(card)
+    end = QLineEdit(host)
+    row.addWidget(end)
+    host.show()
+    qapp.processEvents()
+    if reverse:
+        start, end = end, start
+    start.setFocus()
+    assert card._user_action_btns is None
+    key = Qt.Key_Backtab if reverse else Qt.Key_Tab
+    names = ["复制", "撤销到这里", "删除"]
+    if reverse:
+        names.reverse()
+    for _ in range(2):
+        for name in names:
+            qtbot.keyClick(qapp.focusWidget(), key)
+            assert qapp.focusWidget().accessibleName() == name
+            assert card._user_action_btns.action_opacity == 1
+        qtbot.keyClick(qapp.focusWidget(), key)
+        qapp.processEvents()
+        assert end.hasFocus() and card._user_action_btns.isHidden()
+        start.setFocus()

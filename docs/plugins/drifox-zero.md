@@ -2,6 +2,8 @@
 
 ## 从哪里开始
 
+跨语言界面可以从 [TypeScript、JavaScript 与 Swift 原生界面示例](managed-extensions.md#用目标语言直接开发界面) 开始。独立引擎负责 stdio 协议，宿主前端负责控件和可信原生视图的生命周期。
+
 `main.py` 与 `cli.py` 负责指定分发根和选择入口。桌面进程在加载插件前还处理 macOS 分配器、日志隐私设置和多进程引导。`drifox_zero.application.launch` 从清单里找到对应的服务入口，调用 `desktop`、`cli` 或 `ui-preview`。运行时只依赖标准库的引擎可以单独安装，见[独立运行示例](../../drifox-zero/README.md)。
 
 | 位置 | 负责的工作 |

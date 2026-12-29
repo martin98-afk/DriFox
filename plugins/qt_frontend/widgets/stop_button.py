@@ -4,7 +4,7 @@
 import math
 from typing import Optional
 
-from PyQt5.QtCore import QPointF, Qt, QVariantAnimation, pyqtSignal
+from PyQt5.QtCore import QPointF, QRectF, Qt, QVariantAnimation, pyqtSignal
 from PyQt5.QtGui import (
     QColor,
     QIcon,
@@ -12,6 +12,7 @@ from PyQt5.QtGui import (
     QMouseEvent,
     QPainter,
     QPainterPath,
+    QPen,
     QPixmap,
     QRadialGradient,
 )
@@ -47,6 +48,7 @@ class SendStopButton(QWidget):
 
     MODE_SEND = 0
     MODE_STOP = 1
+    _before_save_tip: str | None = None
 
     # 呼吸周期参数
     CYCLE_MS = 2500
@@ -141,11 +143,27 @@ class SendStopButton(QWidget):
         """切换到停止模式并启动呼吸动画"""
         if self.is_stop_mode():
             return
+        self.set_saving_images(False)
         self._mode = self.MODE_STOP
         self._fade.stop()
         self._activation = 1.0
         self._timer.start()
         self._transition_mode()
+
+    def set_saving_images(self, waiting: bool):
+        """保存提示仅覆盖发送图标外圈，停止操作优先，沿用同一计时器。"""
+        if waiting == (self._before_save_tip is not None) or self.is_stop_mode():
+            return
+        if waiting:
+            self._before_save_tip = self.toolTip()
+            self.setToolTip("正在保存图片，完成后发送")
+            if Animations.motion_enabled():
+                self._timer.start()
+        else:
+            self._timer.stop()
+            self.setToolTip(self._before_save_tip or "")
+            self._before_save_tip = None
+        self.update()
 
     def _transition_mode(self):
         # 点击语义立刻切换，只有图标过渡。停止后快速重发沿用当前呼吸相位。
@@ -260,6 +278,12 @@ class SendStopButton(QWidget):
                 painter.setRenderHint(QPainter.Antialiasing)
                 painter.setOpacity(level * self._activation)
                 self._draw_stop_square(painter, self.width() / 2, self.height() / 2)
+            elif self._before_save_tip is not None:
+                # 复用已缓存的底板和箭头，只有细弧随相位变化。减少动效时保留静态标记。
+                painter.setRenderHint(QPainter.Antialiasing)
+                painter.setPen(QPen(self._square_color, 1.6, Qt.SolidLine, Qt.RoundCap))
+                angle = 90 - math.degrees(self._phase_scale) * 2 if Animations.motion_enabled() else 90
+                painter.drawArc(QRectF(self.rect()).adjusted(4, 4, -4, -4), round(angle * 16), -115 * 16)
         finally:
             painter.end()
 

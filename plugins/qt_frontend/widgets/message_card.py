@@ -114,7 +114,7 @@ from .flow_layout import FlowLayout
 from .height_commit_batch import SELF_WRITE_GUARD_S as _SELF_WRITE_GUARD_S
 from .height_commit_batch import write_viewer_height
 from .inline_disclosure import DisclosureMotion, InlinePanelSection
-from .message_footer import FooterActions, UserFooterActions, footer_font_size
+from .message_footer import FooterActions, UserFooterActions, UserFooterSlot, footer_font_size
 from .modules.identity_header import _qcolor
 from .modules.message_bubble import MessageBubble, ensure_bubble_contrast
 from .render_helpers import (
@@ -1538,7 +1538,7 @@ class MessageCard(SimpleCardWidget):
             (st["fence_inside"] and st["fence_chart"]) or fence_partial,
         )
 
-    def _solidify_text_blocks(self) -> None:
+    def _solidify_text_blocks(self, *, changed_block: dict | None = None) -> None:
         """把流式 pending 片段固化进块的 text/content 字段（幂等、可重入）。
 
         [E6] 遍历 _content_data 中带 "_pend" 的块，把片段 join 进正式字段并弹出
@@ -1546,10 +1546,12 @@ class MessageCard(SimpleCardWidget):
         block-key 计算 / finish 数据层清账）进入前必须经本方法，保证读取口径与
         逐 chunk 直拼逐字节一致；"_pend" 只存在于 UI 卡片层，固化后不进持久化。
         """
+        # 懒挂载时每次追加后就固化，只有刚写入的块会有新片段。渲染、导出、落定仍完整清账。
         data = self._content_data
         if not isinstance(data, list):
             return
-        for block in data:
+        blocks = (changed_block,) if changed_block is not None else data
+        for block in blocks:
             if not isinstance(block, dict):
                 continue
             pend = block.pop("_pend", None)
@@ -2497,7 +2499,7 @@ class MessageCard(SimpleCardWidget):
 
         # 底部操作行（纯按钮）：时间戳已移到身份行第二行（见 IdentityHeader）
         # 外层 wrap 固定高度：按钮显隐切换时 footer 占位不变，卡片不跳动
-        footer_wrap = QWidget(self)
+        footer_wrap = UserFooterSlot(self)
         footer_wrap.setStyleSheet("background: transparent;")
         footer_wrap.setFixedHeight(28)  # 26px 按钮 + 垂直余量，紧凑
         # 插件注册按钮（footer_action role=user/both）：位于内置按钮之前（左侧），
@@ -4030,6 +4032,7 @@ class MessageCard(SimpleCardWidget):
         * **CodeWebViewer**：高度由 JS 异步上报（数百 ms），`_lazy_rendered`
           置位时高度仍是起步 40 —— 这正是「滚轮乱跳」的失真来源。落定判据：
           - 不在 resize preview（此时高度只记 `_pending_viewer_height`）
+          - 正在显示的整卡已按当前宽度完成测量
           - 无未应用的 pending 高度
           - 不在流式高度追踪中（每拍都在改）
           - 已离开起步值 40，或正文/手动折叠已确认短内容高度
@@ -4057,6 +4060,11 @@ class MessageCard(SimpleCardWidget):
             if getattr(self, "_resize_preview_mode", False):
                 return False
             if self.__dict__.get("_queued_height_batch") is not None or getattr(self, "_pending_viewer_height", None) is not None:
+                return False
+            # 解除 resize 防抖后，旧高度与控件高度可能仍然相等。此时不能据此
+            # 撤掉首屏保护或冻结旧排版。暂停的离屏卡片在恢复时才会重新测量。
+            measured = viewer.__dict__.get("_last_reported_width")
+            if measured is not None and not viewer.__dict__.get("_frames_paused") and measured != viewer.width():
                 return False
             tick = self.__dict__.get("_stream_height_tick")
             if tick is not None and tick.isActive():
@@ -5157,6 +5165,14 @@ class MessageCard(SimpleCardWidget):
             self._height_cache.clear()
             self._render_tool_progress(immediate=True)
 
+    def _prepare_result_views(self, blocks: list) -> None:
+        from ..contracts.tool_result_view import prepare_result_view
+
+        for block in blocks:
+            if block.get("type") == "tool_result":
+                prepare_result_view(block, getattr(self, "_parent", None))
+                MessageCard._watch_result_views(self, block)
+
     def set_content(self, content: Any):
         self._dismiss_waiting_indicator()
         # [L3] 内容整体替换：此前的「宽度→高度」预测全部失效
@@ -5167,13 +5183,9 @@ class MessageCard(SimpleCardWidget):
             owns_pending = isinstance(content, list) and content is self._content_data and content is self._pending_content
             if not owns_pending:
                 self._content_data = engine_messages.ensure_content_blocks(content)
-                from ..contracts.tool_result_view import prepare_result_view
-
                 if hasattr(self, "_view_entries"):
                     self._view_entries.clear()
-                for block in self._content_data:
-                    prepare_result_view(block, getattr(self, "_parent", None))
-                    MessageCard._watch_result_views(self, block)
+                self._prepare_result_views(self._content_data)
             # [PERF] 內容已整體替換，失效舊工具塊 markdown 緩存
             if self.viewer and hasattr(self.viewer, "_tool_md_cache"):
                 self.viewer._tool_md_cache.clear()
@@ -5473,6 +5485,24 @@ class MessageCard(SimpleCardWidget):
             self._render_tool_progress(immediate=True)
 
     def append_history_blocks(self, blocks: list) -> None:
+        # 历史卡首次挂载前，已有块已由本卡规范化并准备好插件视图。重复 set_content
+        # 会使每条新正文重放此前的所有工具回调，还会替换思考块和工具锚点的引用。
+        data = self._content_data
+        if (
+            self.role == "assistant"
+            and not self._lazy_rendered
+            and not self._streaming
+            and isinstance(data, list)
+            and (not data or data is self._pending_content)
+        ):
+            self._dismiss_waiting_indicator()
+            self._height_cache.clear()
+            self._reset_collapse_guard()
+            added = engine_messages.ensure_content_blocks(blocks)
+            self._prepare_result_views(added)
+            data.extend(added)
+            self._pending_content = data
+            return
         self._solidify_text_blocks()
         self.set_content([*engine_messages.ensure_content_blocks(self._content_data), *blocks])
 
@@ -5538,7 +5568,9 @@ class MessageCard(SimpleCardWidget):
                 and self._content_data[-1].get("_output_phase") == output_phase
             ):
                 self._content_data[-1].setdefault("_pend", []).append(str(text or ""))
-            elif isinstance(self._content_data, list) and all(isinstance(b, dict) for b in self._content_data):
+            elif isinstance(self._content_data, list) and (
+                self._content_data is self._pending_content or all(isinstance(b, dict) for b in self._content_data)
+            ):
                 # 直接构造 text 块（避免 make_text_block 未导入），保持原地 append 不重建
                 block = {"type": "text", "text": "", "_pend": [str(text or "")]}
                 if output_phase:
@@ -5552,7 +5584,8 @@ class MessageCard(SimpleCardWidget):
                 self._proto_scan_chunk(self._proto_state, str(text or ""))
                 # [E6] 非流式落定路径读 _content_data（经 set_content/content_to_markdown
                 # 白名单重建块、会丢 "_pend"），先把片段固化进正式字段防丢内容。
-                self._solidify_text_blocks()
+                if self._content_data:
+                    self._solidify_text_blocks(changed_block=self._content_data[-1])
                 self._pending_content = self._content_data
                 return
             # [PERF] 增量 markdown 構建：已完成的 tool_result 塊走緩存，只有文本塊即時轉換
@@ -7109,16 +7142,14 @@ class MessageCard(SimpleCardWidget):
         # 登记为活动块：后续同段思考继续追加到此块（历史批量加载逐条独立成块）
         self._active_thinking_block = _target_block
 
-        if defer_render:
-            # [E6] 历史批量加载：数据层先固化 pending（finish_streaming(history=True)
-            # 的全量渲染 / 持久化都读 content），渲染由末尾统一做
-            self._solidify_text_blocks()
+        if not self._lazy_rendered or not self.viewer:
+            # 仅有思考内容的历史也要交给首次挂载，不能依赖后续正文补登记。
+            self._solidify_text_blocks(changed_block=_target_block)
+            self._pending_content = self._content_data
             return
 
-        if not self._lazy_rendered or not self.viewer:
-            # [E6] 懒渲染未就绪：先固化 pending 再交 _pending_content（同 append_text）
+        if defer_render:
             self._solidify_text_blocks()
-            self._pending_content = self._content_data
             return
 
         self.viewer._lazy_markdown_cb = self._build_incremental_md

@@ -1,5 +1,6 @@
 """让共享画布只给视口附近的聊天卡片分配像素区域。"""
 
+from time import monotonic
 from weakref import WeakKeyDictionary, WeakSet, ref
 
 from PyQt5 import sip
@@ -223,8 +224,20 @@ class _ScrollWatch(QObject):
         if encoder := self.__dict__.pop("encoder", None):
             self.row_hits += encoder.hits
         self.__dict__.pop("_frame_cost", None)
+        retry = False
         for member in list(self.members):
             if not sip.isdeleted(member):
+                # 输入停顿不代表网页已换帧。此时停放或改尺寸会作废在途的第一张正文。
+                view = member._view()
+                if (
+                    view is not None and not sip.isdeleted(view) and view.__dict__.get("_reserve_rows")
+                    and view.__dict__.get("_history_frame_verified") is False
+                    and (page := view.__dict__.get("_page")) is not None
+                    and (cover := page.__dict__.get("_history_cover")) is not None
+                    and monotonic() - cover._started < 0.5
+                ):
+                    retry = True
+                    continue
                 member._sync(settled=True)
                 # 停滚后批量归还纯正文画布的多余行，避免跨会话保留预绘容量。
                 view = member._view()
@@ -234,6 +247,8 @@ class _ScrollWatch(QObject):
                     view.__dict__.pop("_opening_exact", None)
                     if view.__dict__.pop("_reserve_rows", None):
                         view._resize_page()
+        if retry:
+            self._idle.start(90)
 
 
 class CanvasVisibility(QObject):

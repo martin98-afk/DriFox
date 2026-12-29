@@ -393,7 +393,7 @@ function renderSteps(){
   const candidates=addable.length?'<div class="cpw-group-title blocked">可加入的模块</div>'+candRows(addable):'';
   const unavailable=blocked.length?'<details><summary>暂不可用 · '+blocked.length+'</summary>'+candRows(blocked)+'</details>':'';
   const samples=preview.samples||[];
-  const samplePicker=samples.length?'<div class="cpw-row-between"><b>试跑样例</b>'+
+  const samplePicker=samples.length?'<div class="cpw-row-between" data-setting="sample"><b>试跑样例</b>'+
     picker('preview_sample',preview.sample_choice,samples,'试跑样例')+'</div>':'';
   const hint=stage==='ingest'?'用一份 JSON 报告和一段带颜色的测试日志模拟工具入库。':
     '用包含工具报告、测试日志和一次中断调用的完整对话独立试跑。';
@@ -427,9 +427,9 @@ function renderBudget(){
   }).join(''):'<div class="cpw-empty">没有插件声明阈值字段。</div>';
   const fieldsHtml=group?group.fields.map(f=>{
     if(f.type==='select'){
-      return `<div class="cpw-field"><span>${esc(f.label)}</span>${picker(f.key,f.value,f.options||[],f.label)}</div>`;
+      return `<div class="cpw-field" data-setting="${esc(f.key)}"><span>${esc(f.label)}</span>${picker(f.key,f.value,f.options||[],f.label)}</div>`;
     }
-    return `<label class="cpw-field"><span>${esc(f.label)}</span><input type="number" data-field="${esc(f.key)}" value="${esc(f.percent_value)}" min="1" max="100"><span class="cpw-unit">%</span></label>`;
+    return `<label class="cpw-field" data-setting="${esc(f.key)}"><span>${esc(f.label)}</span><input type="number" data-field="${esc(f.key)}" value="${esc(f.percent_value)}" min="1" max="100"><span class="cpw-unit">%</span></label>`;
   }).join(''):'<div class="cpw-empty">选择一个阈值模块查看字段。</div>';
   const resolverPicker=picker('resolver',state.resolver||'',resolvers.map(r=>({value:r.id,label:r.label+(r.missing?' · 缺少 '+r.missing:'')})),'预算策略');
   const ordered=lines.slice().sort((a,b)=>a.tokens-b.tokens);
@@ -444,7 +444,7 @@ function renderBudget(){
     `</section>`+
     `<div class="cpw-main" style="margin-top:10px">`+
       `<section class="cpw-card"><div class="cpw-row-between"><div class="cpw-card-title">阈值模块 <span class="cpw-count">${groups.length}</span></div><div class="cpw-muted">选中高亮 · 轴上拖拽刻度线改阈值</div></div><div class="cpw-list" id="budgetList">${groupRows}</div>`+
-        `<div class="cpw-muted" style="margin-top:10px">预算策略</div><div class="cpw-field" style="margin-top:6px"><span>策略</span>${resolverPicker}</div>`+
+        `<div class="cpw-muted" style="margin-top:10px">预算策略</div><div class="cpw-field" data-setting="resolver" style="margin-top:6px"><span>策略</span>${resolverPicker}</div>`+
         `<div class="cpw-note">${esc(state.reason||'')}</div>`+
       `</section>`+
       `<section class="cpw-card"><div class="cpw-row-between"><div class="cpw-card-title">${group?esc(group.label):'阈值字段'}</div><div class="cpw-muted">${group?esc(group.source):''}</div></div><div class="cpw-fields">${fieldsHtml}</div>`+
@@ -463,13 +463,13 @@ function render(s){
   const tabs=pages.map(p=>{
     const active=p.id==='budget'?page==='budget':(page!=='budget'&&stage===p.id);
     const attr=p.id==='budget'?'data-page="budget"':`data-stage="${p.id}"`;
-    return `<button class="cpw-ptab${active?' active':''}" ${attr}>${p.label}</button>`;
+    return `<button data-setting="${p.id==='budget'?'page:budget':'stage:'+p.id}" class="cpw-ptab${active?' active':''}" ${attr}>${p.label}</button>`;
   }).join('');
   root.innerHTML=`<main class="cpw">`+
     `<header class="cpw-head"><div class="cpw-sub">调整顺序和开关后自动试跑，应用更改后影响后续请求。</div>`+
     `<div class="cpw-head-actions"><span class="cpw-state${dirty?' dirty':''}">${dirty?'草稿待应用':'已同步'}</span>`+
-    `<button class="cpw-btn" data-action="reset" title="撤销本页尚未应用的流水线和阈值改动" ${dirty?'':'disabled'}>撤销更改</button>`+
-    `<button class="cpw-btn primary" data-action="apply" ${dirty?'':'disabled'}>应用更改</button></div></header>`+
+    `<button class="cpw-btn" data-action="reset" data-setting="reset" title="撤销本页尚未应用的流水线和阈值改动" ${dirty?'':'disabled'}>撤销更改</button>`+
+    `<button class="cpw-btn primary" data-action="apply" data-setting="apply" ${dirty?'':'disabled'}>应用更改</button></div></header>`+
     `<div class="cpw-ptabs">${tabs}</div>`+
     (state.message?`<div class="cpw-msg" role="status">${esc(state.message)}</div>`:'')+
     (page==='budget'?renderBudget():renderSteps())+
@@ -811,6 +811,22 @@ class ContextPipelinePage(SettingsWebPage):
 
     def snapshot(self):
         return {"sections": [], "values": self._state()}
+
+    def reveal_setting(self, key: str) -> None:
+        # 搜索只切换展示页。应用和撤销等动作只高亮，保留原来的草稿。
+        if key in {"stage:ingest", "stage:send", "page:budget"}:
+            self._action(key)
+        elif key == "sample":
+            self._action("stage:ingest")
+        elif key == "resolver" or "::" in key:
+            if "::" in key:
+                plugin, _, field = key.partition("::")
+                for group in self._threshold_groups():
+                    if group["plugin"] == plugin and any(f.key == field for f in group["fields"]):
+                        self.selected_group = group["id"]
+                        break
+            self._action("page:budget")
+        super().reveal_setting(key)
 
     def refresh_runtime(self):
         self.registry = context_policy_registry.ContextPolicyRegistry.get_instance()

@@ -235,3 +235,76 @@ def test_create_corrects_name_without_reopening_dialog(tree, tmp_path, qtbot, di
     created = tmp_path / "report-2.md"
     assert created.is_dir() if directory else created.is_file()
     assert tree._tree_view.currentIndex().data() == created.name
+
+
+@pytest.mark.parametrize("found", [0, 100, 11000])
+def test_index_delivery_retains_visible_matches_and_selection(tree, tmp_path, qtbot, monkeypatch, found):
+    """相同结果无需再过滤；部分索引也不能把刚选好的文件挤掉。"""
+    names = [f"doc-{i:05}.txt" for i in range(found)] + ["other.txt"]
+    entries = [cards._DirEntry(name, str(tmp_path / name), False) for name in names]
+    tree._apply_root_entries(str(tmp_path), entries)
+    tree._open_search()
+    tree._search_edit.setText("doc")
+    tree._search_timer.stop()
+    proxy = tree._proxy_model
+    assert proxy.rowCount() == found
+    if found:
+        (tmp_path / names[found - 1]).touch()
+        tree._tree_view.setCurrentIndex(proxy.index(found - 1, 0))
+    index = {"root": str(tmp_path), "items": [(entry.name, entry.path) for entry in entries]}
+    with monkeypatch.context() as patch:
+        calls = []
+        accept = proxy.filterAcceptsRow
+        patch.setattr(proxy, "filterAcceptsRow", lambda *args: calls.append(args[0]) or accept(*args))
+        tree._accept_name_index(index)
+        assert proxy.rowCount() == found
+        assert not calls
+    if found:
+        assert tree._tree_view.currentIndex().data() == names[found - 1]
+        opened = []
+        monkeypatch.setattr(tree, "_open_preview_tab", lambda path: opened.append(path) or True)
+        qtbot.keyClick(tree._search_edit, Qt.Key_Return)
+        assert opened == [entries[found - 1].path]
+    assert tree._search_edit.accessibleDescription() == f"匹配{'至少' if found > 2000 else ''} {found} 项"
+    tree._close_search()
+    assert proxy.rowCount() == len(entries)
+
+
+def test_partial_disk_results_extend_loaded_branches(tree, tmp_path):
+    """索引截断时保留已加载的父链，并允许新增命中进入。"""
+    folders = [tmp_path / name for name in ("alpha", "beta")]
+    tree._apply_root_entries(str(tmp_path), [cards._DirEntry(p.name, str(p), True) for p in folders])
+    path = str(folders[0] / "doc.txt")
+    nested = str(folders[1] / "doc2.txt")
+    tree._source_model.populate_children(str(folders[0]), [cards._DirEntry("doc.txt", path, False)])
+    tree._open_search()
+    tree._search_edit.setText("doc")
+    tree._search_timer.stop()
+    tree._source_model.populate_children(str(folders[1]), [cards._DirEntry("doc2.txt", nested, False)])
+    tree._apply_tree_search({"matches": [nested], "dirs": [str(folders[1])], "truncated": True})
+    proxy = tree._proxy_model
+    assert proxy.rowCount() == 2
+    assert [proxy.index(0, 0, proxy.index(i, 0)).data() for i in range(2)] == ["doc.txt", "doc2.txt"]
+    tree._apply_tree_search({"matches": [nested], "dirs": [str(folders[1])]})
+    assert proxy.rowCount() == 1 and proxy.index(0, 0).data() == "beta"
+
+
+def test_index_delivery_keeps_manual_collapse(tree, tmp_path):
+    """用户在索引完成前主动收起命中目录，相同结果不应再次把它展开。"""
+    folder = tmp_path / "notes"
+    folder.mkdir()
+    path = folder / "doc.txt"
+    path.touch()
+    root = str(tmp_path)
+    tree._apply_root_entries(root, scanner.scan_directory(root))
+    tree._source_model.populate_children(str(folder), scanner.scan_directory(str(folder)))
+    tree._tree_view.setAnimated(False)
+    tree._open_search()
+    tree._search_edit.setText("doc")
+    tree._search_timer.stop()
+    index = tree._proxy_model.index(0, 0)
+    assert tree._tree_view.isExpanded(index)
+    tree._tree_view.collapse(index)
+    tree._accept_name_index(scanner.build_name_index(root))
+    assert not tree._tree_view.isExpanded(index)
+    assert tree._search_edit.accessibleDescription() == "匹配 1 项"

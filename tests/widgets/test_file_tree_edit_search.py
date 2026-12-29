@@ -298,15 +298,15 @@ class TestFindBar:
             assert not page._find_bar.isHidden()
             page._find_bar._edit.setText("foo")
             assert len(page._find_ranges) == 3  # 默认大小写不敏感
-            assert page._find_bar._count.text() == "1/3"
+            assert page._find_bar._edit.accessibleDescription() == "第 1 项，共 3 项"
             page._step_find(1)
-            assert page._find_bar._count.text() == "2/3"
+            assert page._find_bar._edit.accessibleDescription() == "第 2 项，共 3 项"
             page._step_find(-1)
-            assert page._find_bar._count.text() == "1/3"
+            assert page._find_bar._edit.accessibleDescription() == "第 1 项，共 3 项"
             assert len(page._code_view.extraSelections()) == 3
             page._find_bar._edit.setText("no-such-text")
             assert page._find_ranges == []
-            assert page._find_bar._count.text() == ""
+            assert page._find_bar._edit.accessibleDescription() == "未找到匹配项"
             page.close_find()
             assert page._find_bar.isHidden()
             assert page._code_view.extraSelections() == []

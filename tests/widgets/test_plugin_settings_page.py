@@ -1313,3 +1313,279 @@ def test_same_order_reload_reuses_rows_and_replaces_content(env, qapp, qtbot, mo
     page._search.setText("新标题")
     page._apply_filter()
     assert [r._entry.info.name for r in page._rows if not r.isHidden()] == ["z6"]
+
+
+def test_global_search_routes_nested_cards_by_path_without_running_actions(env, fresh_ui_registry, qtbot):
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtWidgets import QPushButton, QScrollArea, QTabWidget, QVBoxLayout
+
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+
+    created = []
+    clicked = []
+
+    class DeepCard(QWidget):
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            created.append(self)
+            self.tabs = QTabWidget(self)
+            QVBoxLayout(self).addWidget(self.tabs)
+            self.tabs.addTab(QWidget(), "普通")
+            self.container = QScrollArea()
+            self.container.setWidgetResizable(True)
+            self.container.setFixedHeight(170)
+            self.tabs.addTab(self.container, "高级")
+            self.body = QWidget()
+            layout = QVBoxLayout(self.body)
+            self.body.setMinimumHeight(1400)
+            self.body.hide()
+            layout.addStretch(1)
+            self.button = QPushButton("试连", self.body)
+            self.button.setObjectName("probe")
+            self.button.clicked.connect(lambda: clicked.append(True))
+            layout.addWidget(self.button)
+            self.container.setWidget(self.body)
+
+        def setExpand(self, opened):
+            self.body.setVisible(opened)
+
+    for name in ("browser", "git-panel"):
+        fresh_ui_registry.register_settings_card(
+            name,
+            name + "-net",
+            "网络工具",
+            DeepCard,
+            metadata={
+                "search_items": [{"key": "probe", "path": ["路由", "高级", "转发", "试连"], "keywords": ["测试连接"]}]
+            },
+        )
+    card = LLMSettingsCard()
+    qtbot.addWidget(card)
+    card.set_fullwindow_mode(True)
+    card.resize(1050, 620)
+    card.show()
+    search = card._nav_search
+    search.setText("高级 测试连接")
+    qtbot.waitUntil(lambda: card._search_results is not None)
+    view = card._search_results
+    items = view.model().items
+    assert len(items) == 2 and created == []
+    assert card.pluginSettingsPage is None
+    target = next(i for i, item in enumerate(items) if item.plugin == "browser")
+    index = view.model().index(target)
+    assert index.data() == "插件设置 › browser › 配置 › 网络工具 › 路由 › 高级 › 转发 › 试连"
+    qtbot.mouseClick(view.viewport(), Qt.LeftButton, pos=view.visualRect(index).center())
+    page = card.pluginSettingsPage
+    assert page.selected_plugin() == "browser"
+    chosen = page._detail._search_cards["browser-net"]
+    qtbot.waitUntil(lambda: not chosen.button.visibleRegion().isEmpty())
+    assert created == [chosen]
+    assert chosen.tabs.currentIndex() == 1
+    assert chosen.container.verticalScrollBar().value() > 0
+    assert chosen.button.findChild(QWidget, "settingSearchHighlight") is not None
+    assert search.text() == "高级 测试连接"
+    assert card._current_result().plugin == "browser"
+    qtbot.keyClick(search, Qt.Key_Down)
+    qtbot.keyClick(search, Qt.Key_Return)
+    assert page.selected_plugin() == "git-panel"
+    assert not clicked
+
+
+def test_global_search_separates_hidden_fields_and_lazy_tab_routes(env, fresh_ui_registry, qtbot):
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtWidgets import QLineEdit, QVBoxLayout
+
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+
+    calls = []
+
+    class Page(QWidget):
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self.edit = QLineEdit("do-not-index-42", self)
+            QVBoxLayout(self).addWidget(self.edit)
+            calls.append("init")
+
+        def reveal_setting(self, key):
+            calls.append(key)
+            return self.edit
+
+    def entries():
+        calls.append("entries")
+        return [{"key": "advanced", "path": ["传输", "HTTP", "出站", "超时"]}]
+
+    fresh_ui_registry.register_settings_tab("browser", "http", "连接", Page, metadata={"search_items": entries})
+    card = LLMSettingsCard()
+    qtbot.addWidget(card)
+    card.resize(1020, 600)
+    card.show()
+    for word in ("出", "出站", "连接 超时"):
+        card._nav_search.setText(word)
+        assert card._current_result().key == "advanced"
+    assert calls == ["entries"]
+    qtbot.keyClick(card._nav_search, Qt.Key_Return)
+    qtbot.waitUntil(lambda: "advanced" in calls)
+    panel = card._plugin_tab_pages["tab:browser:http"]
+    assert panel.edit.findChild(QWidget, "settingSearchHighlight") is not None
+    assert panel.edit.text() == "do-not-index-42"
+    card._nav_search.setText("do-not-index-42")
+    assert card._current_result() is None
+    fresh_ui_registry.unload_plugin("browser")
+    card.rebuild_plugin_cards()
+    card._nav_search.setText("出站")
+    assert card._current_result() is None
+
+
+def test_global_search_expands_only_target_group_and_excludes_internal_data(env, qtbot, tmp_path, monkeypatch):
+    import json
+
+    from PyQt5.QtCore import Qt
+
+    from plugins.extension_host.managers.plugin_config_store import PluginConfigStore
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+
+    name = "system-context"
+    manifest = json.loads((Path(__file__).parents[2] / "plugins" / name / ".drifox-plugin/plugin.json").read_text())
+    registry = PluginConfigRegistry()
+    registry.register(parse_config_schema(name, manifest["config_schema"]))
+    monkeypatch.setattr(PluginConfigRegistry, "get_instance", staticmethod(lambda: registry))
+    monkeypatch.setattr(PluginConfigStore, "_path", lambda self, plugin: tmp_path / plugin / "config.json")
+    monkeypatch.setattr(page_mod.PluginConfigForm, "_load_model_tree", lambda self: [])
+    env._plugins = [PluginInfo(name=name, manifest=manifest, path=tmp_path / name, plugin_type="system")]
+    env._enabled.add(name)
+
+    card = LLMSettingsCard()
+    qtbot.addWidget(card)
+    card.set_fullwindow_mode(True)
+    card.resize(1050, 620)
+    card.show()
+    search = card._nav_search
+    search.setText("context_pipeline_layout")
+    assert card._current_result() is None
+    search.setText("预算触发 自动压缩线")
+    assert card._current_result().key == "system-context::codex_auto_compact_limit"
+    search.setText("工具结果处理 命令失败")
+    assert card.pluginSettingsPage is None
+    assert card._current_result().path == (
+        "插件设置",
+        "上下文管理",
+        "配置",
+        "工具结果处理",
+        "命令失败日志落盘阈值（字符）",
+    )
+    qtbot.keyClick(search, Qt.Key_Return)
+    form = card.pluginSettingsPage._detail._form
+    control = form._rows["command_error_threshold"]
+    qtbot.waitUntil(lambda: not control.visibleRegion().isEmpty())
+    assert control.findChild(QWidget, "settingSearchHighlight") is not None
+    assert [name for name, (button, _) in form._groups.items() if button.isChecked()] == ["工具结果处理"]
+    assert form._groups["摘要与原文保留"][0].isVisible()
+    form._groups["摘要与原文保留"][0].click()
+    search.setText("摘要上限")
+    qtbot.keyClick(search, Qt.Key_Return)
+    qtbot.keyClick(search, Qt.Key_Escape)
+    assert form._groups["摘要与原文保留"][0].isChecked()
+    assert not search.text()
+
+
+def test_global_search_legacy_card_uses_unique_static_label(env, fresh_ui_registry, qtbot):
+    from PyQt5.QtWidgets import QHBoxLayout, QLabel, QTextEdit
+
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+
+    class Legacy(QWidget):
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self.edit = QTextEdit(self)
+            self.edit.setPlainText("user-text-815")
+            layout = QHBoxLayout(self)
+            layout.addWidget(QLabel("生成提示词", self))
+            layout.addWidget(self.edit)
+
+    registry = PluginConfigRegistry.get_instance()
+    registry.register(
+        parse_config_schema(
+            "git-panel",
+            {
+                "title": "Git 提交描述生成",
+                "fields": [{"key": "prompt", "label": "提交描述生成提示词", "type": "textarea"}],
+            },
+        )
+    )
+    fresh_ui_registry.register_settings_card("git-panel", "git", "提交描述", Legacy)
+    card = LLMSettingsCard()
+    qtbot.addWidget(card)
+    card.show()
+    card._nav_search.setText("提交描述生成提示词")
+    card._open_nav_match()
+    panel = card.pluginSettingsPage._detail._search_cards["git"]
+    assert panel.edit.findChild(QWidget, "settingSearchHighlight") is not None
+    card._nav_search.setText("user-text-815")
+    assert card._current_result() is None
+
+
+def test_global_search_subagent_click_with_older_loaded_choice_list(
+    env, fresh_ui_registry, qtbot, monkeypatch, tmp_path
+):
+    """热重载期间旧版 choice_list 已在内存，第一次搜索才加载结果列表。"""
+    import importlib.util
+    import sys
+
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtWidgets import QCheckBox, QVBoxLayout
+
+    from plugins.qt_frontend.widgets import choice_list
+    from plugins.qt_frontend.widgets.cards.settings import setting_results
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+
+    class Profiles(QWidget):
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self.switch = QCheckBox("按任务难度分级", self)
+            self.switch.setObjectName("tiered_models")
+            QVBoxLayout(self).addWidget(self.switch)
+
+    name = "system-subagent"
+    env._plugins.append(_info(tmp_path, name, display_name="子代理"))
+    env._enabled.add(name)
+    fresh_ui_registry.register_settings_card(
+        name,
+        "profiles",
+        "模型档案",
+        Profiles,
+        metadata={"search_items": [{"key": "tiered_models", "path": ["按任务难度分级"]}]},
+    )
+    card = LLMSettingsCard()
+    qtbot.addWidget(card)
+    card.set_fullwindow_mode(True)
+    card.resize(1100, 800)
+    card.show()
+    card._set_active_page("personal")
+
+    spec = importlib.util.spec_from_file_location(setting_results.__name__, setting_results.__file__)
+    module = importlib.util.module_from_spec(spec)
+    with monkeypatch.context() as patch:
+        patch.delattr(choice_list, "ChoiceMarkMixin", raising=False)
+        patch.setitem(sys.modules, spec.name, module)
+        spec.loader.exec_module(module)
+        card._nav_search.setText("子代理")
+        qtbot.waitUntil(lambda: card._search_results is not None and card._search_results.isVisible())
+        view = card._search_results
+        assert card._current_tab == "personal"
+        assert view.model().items[0].plugin == name
+        first = view.model().index(0, 0)
+        qtbot.mouseClick(view.viewport(), Qt.LeftButton, pos=view.visualRect(first).center())
+        assert card.showing_plugin_settings(name)
+        row = next(i for i, item in enumerate(view.model().items) if item.key == "tiered_models")
+        idx = view.model().index(row, 0)
+        qtbot.mouseClick(view.viewport(), Qt.LeftButton, pos=view.visualRect(idx).center())
+        switch = card.pluginSettingsPage._detail._search_cards["profiles"].switch
+        assert switch.findChild(QWidget, "settingSearchHighlight") is not None
+        assert not switch.isChecked()
+        assert card._nav_search.text() == "子代理"
+
+        card._refresh_after_hot_reload()
+        restored = card.pluginSettingsPage._detail._search_cards["profiles"].switch
+        assert restored is not switch
+        assert restored.findChild(QWidget, "settingSearchHighlight") is not None
+        assert not restored.isChecked()

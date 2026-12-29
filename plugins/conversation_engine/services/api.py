@@ -394,6 +394,7 @@ def _provider_profiles():
         "ProviderConfigCollision",
         "apply_provider_save",
         "chat_fallback_candidate",
+        "compute_provider_config_id",
         "detect_provider_family",
         "get_provider_profile",
         "resolve_capability_type",

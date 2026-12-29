@@ -1184,7 +1184,7 @@ class PluginSettingsPage(QWidget):
             logger.warning(f"[PluginSettingsPage] 重试 {name} 失败: {exc}")
         self.reload()
 
-    def reload(self, force: bool = False) -> None:
+    def reload(self, force: bool = False, *, preferred_plugin: str = "") -> None:
         """重建条目与列表（插件装卸 / 热重载 / 设置页打开时调用）"""
         if self._monitor is not None and self._monitor.isVisible():
             self._monitor.refresh()
@@ -1197,6 +1197,15 @@ class PluginSettingsPage(QWidget):
         self._entries = entries
         self._rebuild_type_options()
         self._rebuild_rows()
+        # 全局搜索首次跳转时直接构造目标详情，避免短暂加载列表首项及其插件。
+        if preferred_plugin:
+            self._current = preferred_plugin
+            if self._filter == "configured" and any(
+                e.info.name == preferred_plugin and not e.has_config for e in entries
+            ):
+                self._filter = "all"
+                with QSignalBlocker(self._status_combo):
+                    self._status_combo.setCurrentIndex(self._status_combo.findData("all"))
         self._apply_filter(refresh_detail=True)
 
     @staticmethod
@@ -1479,22 +1488,24 @@ class PluginSettingsPage(QWidget):
             QTimer.singleShot(0, self._reveal_selected_row)
         return True
 
-    def reveal_setting(self, item) -> None:
+    def reveal_setting(self, item) -> bool:
         from .setting_results import reveal_control, reveal_custom
 
         detail = self._detail
-        if self._current != item.plugin or item.section == "auto":
-            return
+        if self._current != item.plugin:
+            return False
+        if item.section == "auto":
+            return True
         if item.section != "config":
-            reveal_control(detail, detail._seg)
-            return
+            return reveal_control(detail, detail._seg)
         if detail._form is not None:
             form = detail._form
-            reveal_control(form, form.search_target(item.key, item.title))
-            return
-        for card_id, panel in detail._search_cards.items():
-            if (not item.card or item.card == card_id) and reveal_custom(panel, item):
-                return
+            return reveal_control(form, form.search_target(item.key, item.title))
+        return any(
+            reveal_custom(panel, item)
+            for card_id, panel in detail._search_cards.items()
+            if not item.card or item.card == card_id
+        )
 
     def _reveal_selected_row(self) -> None:
         name, self._reveal_name = self._reveal_name, None

@@ -225,3 +225,76 @@ def test_repeated_filter_and_fold_keep_matches_and_keyboard_hint(page):
         return noMotion && stable && groups.every((g, i) => g.matches === matches[i])
             && active.node === first && visible.length === 30 && list.querySelectorAll('.pointed').length === 1;
     })()""")
+
+
+def test_fold_pinned_provider_and_return_to_reading_position(page):
+    _, js = page
+    assert js("""(() => {
+        point(visible[335]);
+        const group = groups[1], area = list.getBoundingClientRect();
+        const top = () => group.head.getBoundingClientRect().top - area.top;
+        const before = list.scrollTop;
+        if (Math.abs(top()) > 1 || before < 1000) return false;
+        group.head.click();
+        return group.body.hidden && Math.abs(top()) <= 1 &&
+            !active && !input.hasAttribute('aria-activedescendant') &&
+            group.head.getAttribute('aria-expanded') === 'false' &&
+            groups[2].rows[0].node?.isConnected && visible.length === 400;
+    })()""")
+    # 浮层仍在原分组时反向展开，回到阅读行。滚动到别处后不再跳回旧位置。
+    assert js("""(() => {
+        const group = groups[1];
+        group.head.click();
+        const row = visible[335].node?.getBoundingClientRect();
+        const area = list.getBoundingClientRect();
+        if (!row || row.bottom > area.bottom+1 || row.top < area.top+group.head.offsetHeight-1) return false;
+        group.head.click();
+        list.scrollTop -= 90;
+        list.onscroll();
+        const before = list.scrollTop;
+        group.head.click();
+        return list.scrollTop === before && !group.body.hidden && visible.length === 600;
+    })()""")
+
+
+def test_picker_refining_same_results_does_not_repeat_layout(page, qtbot):
+    card, js = page
+    result = js("""(() => {
+        const search = q => { input.value = q; input.oninput(); };
+        search('m');
+        const first = active.node, hits = visible;
+        const report = reportHeight, mount = mountRows;
+        let reports = 0, mounts = 0;
+        reportHeight = () => { reports++; report(); };
+        mountRows = (...args) => { mounts++; mount(...args); };
+        try {
+            for (const q of ['mo', 'mod', 'model', 'MODEL-', 'model']) search(q);
+        } finally { reportHeight = report; mountRows = mount; }
+        return [reports, mounts, first === active.node, visible === hits, visible.length];
+    })()""")
+    assert result == [0, 0, True, True, 600]
+    assert js("""(() => {
+        point(visible[414]);
+        input.value='model-'; input.oninput();
+        return active===visible[0] && active.node?.isConnected && list.scrollTop===0;
+    })()""")
+    # 相同条数也可能是完全不同的结果，切换查询必须重新挂载。
+    assert js("""(() => {
+        input.value='model-166'; input.oninput();
+        const before = active.node;
+        input.value='model-167'; input.oninput();
+        return !before.isConnected && visible.length===3 && active.node.id==='row-167';
+    })()""")
+    with qtbot.waitSignal(card.modelSelected, timeout=3000) as signal:
+        js("input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}))")
+    assert signal.args == ["A", "model-167"]
+
+
+def test_empty_catalog_after_filter_clears_height_and_selection(page, qtbot):
+    card, js = page
+    assert js("input.value='model'; input.oninput(); !!active")
+    before = card._web_height
+    card.set_providers_data([], "", "")
+    qtbot.waitUntil(lambda: js("groups.length===0 && visible.length===0 && !active"))
+    qtbot.waitUntil(lambda: card._web_height < before, timeout=3000)
+    assert js("!input.hasAttribute('aria-activedescendant') && !byId('empty').hidden")

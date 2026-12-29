@@ -397,6 +397,7 @@ function makeProviders(row) {
     toolbar.appendChild(summary);
     const customBtn = el('button', 'action small pr-custom', '自定义供应商');
     customBtn.type = 'button';
+    customBtn.dataset.setting = 'add_custom';
     customBtn.title = '填写自己的 API 地址和模型名称';
     customBtn.hidden = true;
     customBtn.addEventListener('click', () => {

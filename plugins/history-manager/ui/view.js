@@ -56,6 +56,7 @@ let projectCounts = new Map();
 const pendingState = {rows:{}, members:{}, unreadRows:{}, unreadMembers:{}};
 // 快捷切换在单独的列表中进行，退出时还原原树的折叠和滚动位置。
 let searchTop = null;
+let treeWasVirtual = false;
 let activeKey = '';
 let activePosition = -1;
 
@@ -67,6 +68,8 @@ function resultIndex(rows) {
     return rows.findIndex(item => rowKey(item) === activeKey);
 }
 let statusFilter = '';
+const SEARCH_PENDING = '正在搜索正文…';
+const SEARCH_FAILED = '正文搜索失败';
 let contentStatus = '';
 let contentRunning = false;
 const statusNames = {'':'全部状态', unread:'未读', waiting:'等待回答', running:'运行中', error:'出错'};
@@ -77,13 +80,16 @@ const search = kit.search({placeholder:'搜索会话', label:'搜索会话', onI
         return;
     }
     if (searchTop === null) searchTop = host.scrollTop;
-    resetSearch(value.trim().toLowerCase());
+    const term = value.trim().toLowerCase();
+    // 大小写或首尾空格变化不打断正文搜索，也不把键盘光标送回首行。失败后允许重试。
+    if (term && term === query && contentStatus !== SEARCH_FAILED) return;
+    resetSearch(term);
     const seq = contentSearchSeq;
     if (query.length >= 3 && state.tab !== 'archived') {
-        contentStatus = '正在搜索正文…';
+        contentStatus = SEARCH_PENDING;
         contentSearchTimer = window.setTimeout(() => searchContent(seq), 260);
     }
-    draw(null, true);
+    draw(null, 0);
 }});
 const projectOverview = control('项目纵览', 'folder', e => menu(e.currentTarget, overviewMenu()));
 const closeButton = control('关闭', 'close', () => state.embedded ? closeSearch() : act('close'));
@@ -144,8 +150,7 @@ function closeSearch() {
     resetSearch();
     search.input.blur();
     if (state.embedded) head.style.display = 'none';
-    draw();
-    if (top !== null) host.scrollTop = top;
+    draw(null, top);
 }
 
 // 侧栏搜索按钮切换：未打开则打开，已打开则收起（/、Esc 等路径改过状态后仍以当前态为准）。
@@ -268,13 +273,17 @@ async function searchContent(seq, requestId) {
             return;
         }
         contentHits = new Map(result.results.map(item => [item.session_id, item]));
-        contentStatus = result.failed ? '正文搜索失败' : '';
+        contentStatus = result.failed ? SEARCH_FAILED : '';
     } catch {
         if (seq !== contentSearchSeq) return;
-        contentStatus = '正文搜索失败';
+        contentStatus = SEARCH_FAILED;
     }
     contentRunning = false;
-    draw();
+    // 每次新查询已清除旧命中。正文没有补充结果时，只需更新提示，不再扫描和投影全部会话。
+    if (contentHits.size) return draw();
+    const empty = list.items[0]?.kind === 'empty';
+    syncContentStatus(!empty);
+    if (empty) list.patch(0, emptyResult());
 }
 
 const list = kit.list(host, {
@@ -284,7 +293,8 @@ const list = kit.list(host, {
     equal: sameTreeItem,
     revision: () => visualRevision,
     // 输入时结果数量频繁跨过阈值。搜索始终只挂载可见行，保留视口和可复用的节点。
-    virtualThreshold: () => searchTop === null ? 100 : 0,
+    // 「最近」默认收起 11 行。已虚拟化时留出两次分页的余量，避免反复销毁视口和焦点。
+    virtualThreshold: () => searchTop !== null ? 0 : treeWasVirtual ? 80 : 100,
     // 虚拟列表/尺寸变化自己 rAF 重排行（不经过 draw）→ 行重排后再同步覆盖层坐标
     onRender: () => {
         scheduleResizeColumns();
@@ -465,19 +475,28 @@ function stateCountsTitle(item) {
 
 // 项目行状态摘要节点：按 运行→等待→报错 固定顺序显示 符号+数字，0 不显示，全 0 返回 null。
 // 用独立类名（不挂 .run-state）：静态小号符号，避免被 Qt 覆盖层按 14px 帧重画。
-function projectCountBadge(item) {
+function projectCountBadge(item, box = null) {
     const cells = [['running', item.runCount, '运行中'], ['waiting', item.waitCount, '等待回答'],
         ['error', item.errCount, '出错']];
     if (!cells.some(([, n]) => n > 0)) return null;
-    const box = el('span', 'project-state-counts');
+    if (!box) box = el('span', 'project-state-counts');
     box.title = stateCountsTitle(item);
+    let used = 0;
     for (const [kind, n, label] of cells) {
         if (!(n > 0)) continue;
-        const cell = el('span', 'state-count ' + kind);
-        cell.title = n + ' 个会话' + label;
-        cell.append(el('span', 'state-dot'), el('span', null, String(n)));
-        box.append(cell);
+        let cell = box.children[used++];
+        if (!cell) {
+            cell = el('span');
+            cell.append(el('span', 'state-dot'), el('span'));
+            box.append(cell);
+        }
+        const title = n + ' 个会话' + label;
+        if (cell.title === title) continue;
+        cell.title = title;
+        cell.className = 'state-count ' + kind;
+        if (cell.lastChild.textContent !== String(n)) cell.lastChild.textContent = String(n);
     }
+    while (box.children.length > used) box.lastChild.remove();
     return box;
 }
 
@@ -549,6 +568,7 @@ function resetListContext(embedded) {
     resetSearch();
     statusFilter = '';
     searchTop = null;
+    treeWasVirtual = false;
     if (embedded) head.style.display = 'none';
     host.scrollTop = 0;
     callbacks = [];
@@ -564,6 +584,7 @@ function apply(data) {
         resetListContext(data.embedded);
     }
     Object.assign(state, data);
+    titleOrders.clear();
     if (tabChanged) {
         // 换源时旧分组折叠动画不再适用于新列表，下一轮 draw 统一做整表展开。
         folds.clear();
@@ -701,6 +722,8 @@ function matchesStatus(row) {
 function searchRows() {
     const filtered = state.filter !== state.filterAll;
     const archive = state.tab === 'archived';
+    // 每次输入只建立一次隐藏项目集合，指定项目与归档保持独立的可见范围。
+    const hidden = !filtered && !archive && prefs.hidden.length ? new Set(prefs.hidden) : null;
     const groups = [[], [], [], [], []];
     const seen = new Set();
     const projects = new Map();
@@ -757,26 +780,39 @@ function searchRows() {
     }
     for (const row of state.rows) {
         if (archiving.has(row.id)) continue;
-        if (filtered ? row.project !== state.filter : !archive && prefs.hidden.includes(row.project)) continue;
+        if (filtered ? row.project !== state.filter : hidden?.has(row.project)) continue;
         if (row.team && row.members.length) {
             for (const member of row.members) add(member, row);
         } else add(row, row);
     }
     const results = query ? groups[0].concat(groups[1], groups[2], groups[3], groups[4]) : groups[0];
-    if (!keepActive) activeKey = results.length ? rowKey(results[0]) : '';
+    if (!keepActive) {
+        // 当前行因已读或状态变化离开筛选结果时，保留原位置；新关键词和切换筛选从首行开始。
+        const index = activeKey && activePosition > 0 ? Math.min(activePosition, results.length - 1) : 0;
+        activeKey = results.length ? rowKey(results[index]) : '';
+    }
     clearStatus.hidden = !statusFilter;
     clearStatus.firstChild.textContent = statusFilter ? statusNames[statusFilter] + ' ×' : '';
     filterButton.classList.toggle('filtered', !!statusFilter);
-    const scope = filtered ? nameOf(state.filter) : query || statusFilter ? '' : archive ? '已归档' : '最近';
-    resultContext.textContent = (results.length && contentStatus) || scope;
-    shortcuts.hidden = !results.length || !!contentStatus || !!statusFilter;
     enterLabel.textContent = archive ? '操作' : '打开';
-    if (!results.length) {
-        const short = query && query.length < 3 && !archive;
-        const message = short ? '输入至少 3 个字符可搜索正文' : '没有匹配的会话';
-        results.push({id:'empty', kind:'empty', title:contentStatus || message});
-    }
+    syncContentStatus(!!results.length);
+    if (!results.length) results.push(emptyResult());
     return results;
+}
+
+function syncContentStatus(found) {
+    const scope = state.filter !== state.filterAll ? nameOf(state.filter)
+        : query || statusFilter ? '' : state.tab === 'archived' ? '已归档' : '最近';
+    resultContext.textContent = (found && contentStatus) || scope;
+    shortcuts.hidden = !found || !!contentStatus || !!statusFilter;
+    searchInfo.classList.toggle('pending', contentStatus === SEARCH_PENDING);
+    searchInfo.classList.toggle('failed', contentStatus === SEARCH_FAILED);
+}
+
+function emptyResult() {
+    const short = query && query.length < 3 && state.tab !== 'archived';
+    const message = short ? '输入至少 3 个字符可搜索正文' : '没有匹配的会话';
+    return {id:'empty', kind:'empty', title:contentStatus || message};
 }
 
 function pushChatRows(result, rows, flat = false, zone = '') {
@@ -839,6 +875,10 @@ function orderedKeys(keys, order, missing = -1) {
     return keys.sort((a,b) => (rank.get(a) ?? missing) - (rank.get(b) ?? missing));
 }
 
+// 折叠、分页和结束动画只改变可见行。复用同一批、相同原始顺序的标题排序，
+// 各行仍引用当前模型，状态和选中变化无需重新排序。
+const titleOrders = new Map();
+
 function sortedChats(rows, container) {
     const order = prefs.orders[container];
     if (order) {
@@ -846,7 +886,16 @@ function sortedChats(rows, container) {
         rows.sort((a,b) => (rank.get(a.id) ?? -1) - (rank.get(b.id) ?? -1));
     } else if (container !== 'recent' && !Object.hasOwn(prefs.orders, container)) {
         if (prefs.sort === 'oldest') rows.reverse();
-        if (prefs.sort === 'title') rows.sort((a,b) => a.title.localeCompare(b.title,'zh'));
+        if (prefs.sort === 'title' && rows.length > 1) {
+            const cached = titleOrders.get(container);
+            if (cached && rows.length === cached.input.length && rows.every((row, i) => row === cached.input[i])) {
+                rows = cached.sorted;
+            } else {
+                const input = rows.slice();
+                rows.sort((a,b) => a.title.localeCompare(b.title,'zh'));
+                titleOrders.set(container, {input, sorted:rows});
+            }
+        }
     }
     containerKeys.set(container, rows.map(row => row.id));
     return rows;
@@ -868,7 +917,9 @@ function treeRows() {
     }
     for (const name of prefs.pinned) placements.set(projectKey(name), 'pins');
     const mixed = new Map(['pins', ...prefs.sections.map(s => s.id)].map(id => [id, []]));
-    const recent = [], temp = [], rest = [];
+    if (prefs.sort !== 'title') titleOrders.clear();
+    const recent = [], temp = [];
+    let rest = [];
     for (const row of state.rows) {
         if (archiving.has(row.id)) continue;
         if (row.temp) {
@@ -890,7 +941,7 @@ function treeRows() {
     const home = [];
     for (const name of projects) {
         const key = projectKey(name);
-        sortedChats(groups.get(name), key);
+        groups.set(name, sortedChats(groups.get(name), key));
         const section = placements.get(key);
         if (section) mixed.get(section).push(key);
         else home.push(key);
@@ -899,7 +950,7 @@ function treeRows() {
     const recentRows = recentChatRows([...temp, ...sortedChats(recent, 'recent')]);
     const continuing = merged && !folded('recent') && prefs.sort === 'recent';
     const recentIds = new Set(recentRows.filter(row => row.kind === 'history').map(row => row.id));
-    if (merged) sortedChats(rest, 'merged');
+    if (merged) rest = sortedChats(rest, 'merged');
     containerKeys.set('projects', home);
 
     function addSection(id, title, rows, extra) {
@@ -1078,7 +1129,7 @@ function indexProjected(shown) {
     });
 }
 
-function draw(more = null, resetTop = false) {
+function draw(more = null, restoreTop = null) {
     if (!prefs.hidden) return;
     const archive = state.tab === 'archived';
     const filtered = state.filter !== state.filterAll;
@@ -1110,9 +1161,10 @@ function draw(more = null, resetTop = false) {
     // 搜索每次按键都会换一份结果，只在收到状态补丁时才需要定位未挂载的行。
     searchIndexPending = searching;
     if (!searching) indexProjected(shown);
-    // 更新搜索栏后再归顶，让滚动定位和虚拟列表共用这次布局。
-    if (resetTop) host.scrollTop = 0;
-    list.update(shown, height);
+    // 按键筛选先归顶，与列表测量共用一次布局。关闭搜索时直接挂载原视口。
+    if (restoreTop === 0) host.scrollTop = 0;
+    list.update(shown, height, restoreTop || null);
+    if (!searching) treeWasVirtual = list.isVirtual();
     if (pendingTabExpand) {
         pendingTabExpand = false;
         startTabExpand(shown, height);
@@ -1467,6 +1519,18 @@ function renderRow(node, item) {
     }
     // 滚动或搜索换词可让同一节点换 ID，按钮回调始终取节点当前绑定的会话。
     if (prev && prev.id !== item.id && node._parts && updateRow(node, item)) return;
+    // 推送只改项目计数时不重建标题和按钮，否则会打断键盘焦点、标题滑动与折叠动效。
+    if (prev && item.kind === 'project' &&
+        (prev.runCount !== item.runCount || prev.waitCount !== item.waitCount || prev.errCount !== item.errCount) &&
+        sameTreeItem({...prev, runCount:item.runCount, waitCount:item.waitCount, errCount:item.errCount}, item)) {
+        const button = node.querySelector('.project-name');
+        const current = node.querySelector('.project-state-counts');
+        const badge = projectCountBadge(item, current);
+        if (!badge) current?.remove();
+        else if (!current) button.after(badge);
+        button.title = badge ? item.id + ' · ' + badge.title : item.id;
+        return;
+    }
     // 折叠只改按钮状态，保留键盘焦点、拖拽命中和箭头的过渡起点。
     if (prev && (item.section || item.kind === 'project') && prev.folded !== item.folded &&
         sameTreeItem({...prev, folded:item.folded}, item)) {
@@ -1727,8 +1791,12 @@ function paintFoldRows() {
     clipFoldRows('project');
     clipFoldRows('section');
     clipFoldRows('tab');
-    for (const {node, units} of movingRows) {
-        node.style.setProperty('--fold-height', (rowHeightPx * units) + 'px');
+    // 仅裁切边界附近的行在变化。避免每帧重写整组的 CSS 变量。
+    for (const row of movingRows) {
+        const height = rowHeightPx * row.units;
+        if (row.height === height) continue;
+        row.height = height;
+        row.node.style.setProperty('--fold-height', height + 'px');
     }
 }
 
@@ -1755,21 +1823,28 @@ function syncFoldRows() {
 
 function stepFolds(now) {
     foldFrame = 0;
-    let finished = false;
+    let finished = false, collapsed = false;
     for (const [key, motion] of folds) {
         const t = Math.max(0, Math.min(1, (now - motion.start) / motion.duration));
         motion.value = motion.to + (motion.from - motion.to) * (1 - t) ** 2;
         if (t === 1 || !state.motion || document.hidden || list.isVirtual()) {
             folds.delete(key);
             finished = true;
+            if (motion.to === 0) collapsed = true;
         }
     }
-    if (finished) draw();
-    else paintFoldRows();
+    // 收起完成才需要从列表移除子行。展开、翻页和切换归档在起始帧已经提交全部行。
+    if (collapsed) draw();
+    else if (finished) {
+        syncFoldRows();
+        syncPointerHover();
+    } else paintFoldRows();
     if (folds.size) foldFrame = requestAnimationFrame(stepFolds);
 }
 
 function toggleFold(field, id, key) {
+    // 键盘折叠会移除拖动源或命中行，先取消待提交的拖动帧。
+    cancelDrag();
     // 虚拟列表按固定行高计算窗口，直接切换可见集合，滚动时不临时装载整组。
     if (state.motion && !list.isVirtual() && !document.hidden) {
         const to = Number(prefs[field].includes(id));
@@ -1780,7 +1855,18 @@ function toggleFold(field, id, key) {
     } else {
         folds.delete(key);
     }
+    const focused = document.activeElement;
     toggle(field, id);
+    // 整个分区开合可能切换虚拟/普通列表。只把焦点交还被重建的原开关。
+    const selector = field === 'folded' ? '.project-name' : '.section-toggle';
+    if (!focused || focused.isConnected || !focused.matches(selector) ||
+        focused.closest('.list-item')?._item.id !== id) return;
+    for (const button of host.querySelectorAll(selector)) {
+        if (button.closest('.list-item')._item.id === id) {
+            button.focus({preventScroll:true});
+            break;
+        }
+    }
 }
 
 function toggleProjectFold(project) {
@@ -2138,7 +2224,7 @@ function cancelDrag() {
     if (!d.ghost) return;
     suppressClick = true;
     window.setTimeout(() => { suppressClick = false; }, 100);
-    if (d.frame) cancelAnimationFrame(d.frame);
+    if (d.frame != null) cancelAnimationFrame(d.frame);
     d.ghost.remove();
     d.indicator.remove();
     d.target?.classList.remove('drop-inside');
@@ -2163,10 +2249,18 @@ function dragMove(e) {
         if (d.items.length > 1) d.ghost.append(el('span','drag-count',String(d.items.length)));
         d.indicator = el('div', 'drag-indicator');
         d.indicator.append(el('span', 'drag-dot'));
-        document.body.append(d.ghost, d.indicator);
     }
     e.preventDefault();
-    updateDrag(d);
+    scheduleDrag(d);
+}
+
+// 同一帧只测最后一个指针位置。边缘滚动共用这次调度，换向或离开边缘时不沿用旧速度。
+function scheduleDrag(d) {
+    if (d.frame != null) return;
+    d.frame = requestAnimationFrame(() => {
+        d.frame = null;
+        if (drag === d) updateDrag(d);
+    });
 }
 
 // 子行共享父项目的分区槽位。分区或项目重排时插入线跨过下属的所有行。
@@ -2231,65 +2325,79 @@ function dropAt(d, row, offset, icon, top, height) {
     return around(section === 'projects' ? 'merged' : section, row.id, {after, y});
 }
 
-function updateDrag(d) {
-    const box = host.getBoundingClientRect();
-    const inside = d.x >= box.left && d.x < box.right && d.y >= box.top && d.y < box.bottom;
-    const height = rowHeight();
-    d.ghost.style.left = Math.max(box.left+4, Math.min(d.x+10, box.right-160)) + 'px';
-    d.ghost.style.top = (d.y+height+14 < box.bottom ? d.y+12 : d.y-height-12) + 'px';
-    d.target?.classList.remove('drop-inside');
-    d.target = null;
-    d.indicator.style.display = 'none';
-    d.drop = null;
-    if (!inside) return;
-    const margin = Math.max(16, box.height*.03);
-    const speed = d.y < box.top+margin ? -4 : d.y >= box.bottom-margin ? 4 : 0;
-    if (speed && !d.frame) {
-        d.frame = requestAnimationFrame(() => {
-            d.frame = null;
-            if (drag !== d) return;
+// 先读命中位置，再更新浮层，避免 elementFromPoint 强制提交刚修改的浮层布局。
+function locateDrop(d, box, scroll = false) {
+    if (d.x < box.left || d.x >= box.right || d.y < box.top || d.y >= box.bottom) return null;
+    if (scroll) {
+        const margin = Math.max(16, box.height*.03);
+        const speed = d.y < box.top+margin ? -4 : d.y >= box.bottom-margin ? 4 : 0;
+        if (speed) {
             const prev = host.scrollTop;
-            host.scrollTop += speed;
-            if (prev !== host.scrollTop) updateDrag(d);
-        });
+            host.scrollTop = prev + speed;
+            if (prev !== host.scrollTop) scheduleDrag(d);
+        }
+    }
+    if (d.item.kind !== 'label' && !host.scrollTop && d.y < box.top+12 &&
+        !list.items.some(r => r.kind === 'label' && r.id === 'pins')) {
+        return {dest:'pins', y:box.top+2, pinHint:true};
     }
     const hit = document.elementFromPoint(d.x,d.y);
     const node = hit?.closest('.list-item');
     const row = node?._item;
-    let drop;
-    if (d.item.kind !== 'label' && !host.scrollTop && d.y < box.top+12 &&
-        !list.items.some(r => r.kind === 'label' && r.id === 'pins')) {
-        drop = {dest:'pins',y:box.top+2};
-        d.ghost.firstChild.textContent = '置顶 · ' + d.item.title;
-    } else {
-        d.ghost.firstChild.textContent = d.item.title;
-        if (!row) {
-            const last = list.items[list.items.length-1];
-            if (!last || !host.lastElementChild || d.y < box.top+list.items.length*height-host.scrollTop) return;
-            const section = last.sectionId || last.id;
-            const dest = d.item.kind === 'label' ? 'sections' : section;
-            if (dest === 'projects' && d.item.kind !== 'project') return;
-            if (dest === 'recent' && d.item.kind === 'project') return;
-            drop = {dest,before:null,y:box.top+list.items.length*height-host.scrollTop};
-        } else {
-            const rect = node.getBoundingClientRect();
-            drop = dropAt(d, row, d.y-rect.top, !!hit.closest('.folder-glyph'), rect.top, rect.height);
+    if (!row) {
+        const last = list.items[list.items.length-1];
+        const y = box.top+list.items.length*rowHeight()-host.scrollTop;
+        if (!last || !host.lastElementChild || d.y < y) return null;
+        const dest = d.item.kind === 'label' ? 'sections' : last.sectionId || last.id;
+        if (dest === 'projects' && d.item.kind !== 'project') return null;
+        if (dest === 'recent' && d.item.kind === 'project') return null;
+        return {dest,before:null,y};
+    }
+    const rect = node.getBoundingClientRect();
+    const drop = dropAt(d, row, d.y-rect.top, !!hit.closest('.folder-glyph'), rect.top, rect.height);
+    if (drop && drop.y == null) drop.target = node;
+    return drop;
+}
+
+function updateDrag(d) {
+    const box = host.getBoundingClientRect();
+    const drop = locateDrop(d, box, true);
+    const height = rowHeight();
+    const x = Math.max(box.left+4, Math.min(d.x+10, box.right-160));
+    let y = d.y+height+14 < box.bottom ? d.y+12 : d.y-height-12;
+    if (drop && drop.y != null) {
+        const gap = drop.y >= d.y ? d.y-42 : d.y+12;
+        if (gap > box.top && gap+30 < box.bottom) y = gap;
+        const left = isProjectKey(drop.dest) ? 26 : 8;
+        const top = Math.max(box.top+1, Math.min(box.bottom-1,drop.y))-1;
+        Object.assign(d.indicator.style, {display:'block', width:(box.width-left-14)+'px',
+            transform:'translate('+(box.left+left)+'px,'+top+'px)'});
+    } else d.indicator.style.display = 'none';
+    if (d.target !== drop?.target) {
+        d.target?.classList.remove('drop-inside');
+        d.target = drop?.target;
+        d.target?.classList.add('drop-inside');
+    }
+    d.ghost.style.transform = 'translate('+x+'px,'+y+'px)';
+    if (!d.ghost.isConnected) document.body.append(d.ghost, d.indicator);
+    // Servo 不会自动画省略号。首次显示和置顶提示切换时量一次，拖动中不按帧重排标题。
+    const caption = drop?.pinHint ? '置顶 · ' + d.item.title : d.item.title;
+    if (d.caption !== caption) {
+        d.caption = caption;
+        const label = d.ghost.firstChild;
+        label.textContent = caption;
+        const width = label.clientWidth;
+        if (width && label.scrollWidth > width) {
+            if (d.ctx === undefined) {
+                try { d.ctx = document.createElement('canvas').getContext('2d'); }
+                catch (_) { d.ctx = null; }
+            }
+            if (d.ctx) {
+                d.ctx.font = getComputedStyle(label).font;
+                label.textContent = fitSummary(caption, width, d.ctx);
+            }
         }
     }
-    if (!drop) return;
-    if (drop.y != null) {
-        const gap = drop.y >= d.y ? d.y-42 : d.y+12;
-        if (gap > box.top && gap+30 < box.bottom) d.ghost.style.top = gap+'px';
-    }
-    d.drop = drop;
-    if (drop.y == null) {
-        d.target = node;
-        node.classList.add('drop-inside');
-        return;
-    }
-    const left = isProjectKey(drop.dest) ? 26 : 8;
-    Object.assign(d.indicator.style, {display:'block',left:(box.left+left)+'px',width:(box.width-left-14)+'px',
-        top:(Math.max(box.top+1,Math.min(box.bottom-1,drop.y))-1)+'px'});
 }
 
 function dragEnd(e) {
@@ -2298,7 +2406,8 @@ function dragEnd(e) {
     if (d.ghost) {
         d.x = e.clientX;
         d.y = e.clientY;
-        updateDrag(d);
+        // 松手可能早于下一帧或在另一个项目上，按最终坐标提交，不再滚动。
+        d.drop = locateDrop(d, host.getBoundingClientRect());
     }
     cancelDrag();
     if (!d.drop) return;
@@ -2321,6 +2430,8 @@ function dragEnd(e) {
 
 host.addEventListener('lostpointercapture', e => { if (e.target === host) cancelDrag(); });
 window.addEventListener('blur', cancelDrag);
+window.addEventListener('pagehide', cancelDrag);
+document.addEventListener('visibilitychange', () => { if (document.hidden) cancelDrag(); });
 document.addEventListener('keydown', e => {
     if (e.key === 'Escape' && (drag || marked.size)) {
         e.preventDefault();
@@ -2331,7 +2442,8 @@ document.addEventListener('keydown', e => {
 }, true);
 document.addEventListener('pointerdown', () => { suppressClick = false; }, true);
 document.addEventListener('click', e => {
-    if (!suppressClick) return;
+    // 仅拦截拖动松手产生的指针点击，键盘激活和无障碍点击的 detail 为 0。
+    if (!suppressClick || e.detail === 0) return;
     suppressClick = false;
     e.stopPropagation();
     e.preventDefault();
@@ -2513,6 +2625,10 @@ function applyDelta(delta) {
         const row = stateRowById.get(id);
         if (!row) continue;
         if (searchTop !== null || (prefs.sort === 'title' && 'title' in fields)) regroup = true;
+        if ('title' in fields) {
+            titleOrders.delete(projectKey(row.project));
+            titleOrders.delete('merged');
+        }
         Object.assign(row, fields);
         if (!regroup) patchProjected('history', id, fields);
     }

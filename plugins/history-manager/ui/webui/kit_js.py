@@ -577,10 +577,10 @@ kit.list = function (host, opts) {
             host.appendChild(emptyNode);
         }
     }
-    function range(scrolling) {
+    function range(scrolling, restoreTop) {
         if (!virtual) return [0, items.length];
         const height = host.clientHeight || 600;
-        const top = Math.min(host.scrollTop, Math.max(0, items.length * rowHeight - height));
+        const top = Math.min(restoreTop ?? host.scrollTop, Math.max(0, items.length * rowHeight - height));
         const first = Math.floor(top / rowHeight);
         const last = Math.ceil((top + height) / rowHeight);
         // 小幅滚动先消耗预留行，距离边缘不足半个缓冲区时再补齐。
@@ -589,7 +589,7 @@ kit.list = function (host, opts) {
             (mountedEnd === items.length || last <= mountedEnd - guard)) return null;
         return [Math.max(0, first - overscan), Math.min(items.length, last + overscan)];
     }
-    function render(scrolling = false) {
+    function render(scrolling = false, restoreTop = null) {
         scheduled = false;
         // 自愈：外部若清空过宿主（如空态用 textContent='' 抹掉内容），
         // spacer/viewport 会一起被删。此时 virtual 标志仍是 true，不重建
@@ -624,7 +624,7 @@ kit.list = function (host, opts) {
                 child.remove();
             }
         }
-        const nextRange = range(scrolling && !fitDirty);
+        const nextRange = range(scrolling && !fitDirty, restoreTop);
         if (!nextRange) return;
         const [start, end] = nextRange;
         mountedStart = start;
@@ -702,10 +702,12 @@ kit.list = function (host, opts) {
 
     return {
         node: host,
-        update(next, height) {
+        update(next, height, restoreTop = null) {
             items = next || [];
             if (height) rowHeight = height;
-            render();
+            // 搜索结果可能短于原列表，先按目标位置挂载，再等占位高度更新后写入滚动值。
+            render(false, restoreTop);
+            if (restoreTop != null) host.scrollTop = restoreTop;
         },
         // 键和位置不变的单行更新。未挂载的虚拟行只改数据，滚入视口后才绘制。
         patch(index, item) {
@@ -723,6 +725,8 @@ kit.list = function (host, opts) {
         scrollToIndex(index) {
             if (!virtual) return;
             host.scrollTop = Math.max(0, index * rowHeight - (host.clientHeight - rowHeight) / 2);
+            // 跨屏定位后立即挂载目标。邻行仍在预留范围时，range 会跳过重排。
+            render(true);
         },
         isVirtual() { return !!virtual; },
     };

@@ -38,9 +38,10 @@ def add_commands(subparsers):
     types.add_argument("--lang", choices=["python", "typescript"], default="python")
     for action, description in (
         ("init", "在新目录创建服务、UI 或 MCP 插件"),
+        ("build-view", "编译可信的 Swift 原生界面并显示授权信息，保留桌面权限设置"),
         ("preview", "在临时离屏宿主内运行可信 UI，检查窄屏与宽屏布局并生成截图"),
         ("check", "静态检查清单、能力、Python 入口及 MCP 配置，不执行插件"),
-        ("test", "执行受信任的普通服务插件，验证加载、重载、释放。进程权限不隔离"),
+        ("test", "试载可信服务或 stdio 界面逻辑，验证加载、重载、释放。进程权限不隔离"),
         ("link", "将本地插件链接到用户插件目录，运行中的宿主可能立即加载它"),
         ("unlink", "解除指向指定源目录的开发链接，保留源码"),
     ):
@@ -73,6 +74,8 @@ def add_commands(subparsers):
             child.add_argument(
                 "--position", default="right", choices=("left", "right", "bottom", "full", "completion", "window")
             )
+        if action == "build-view":
+            child.add_argument("--out", type=Path, required=True, help="插件目录之外的新 .dylib 路径")
         if action == "preview":
             child.add_argument("--out", type=Path, required=True, help="插件目录以外的预览输出目录")
             child.add_argument("--entry", default="", help="多入口卡片或窗口 ID")
@@ -442,6 +445,10 @@ def _execute(args):
             )
             return {"ok": True, "path": str(path), "card": path.name}
         return _create(path, args.template, args.service, action=action, title=getattr(args, "title", None))
+    if args.action == "build-view":
+        from .stdio_view_template import build_view
+
+        return build_view(path, args.out)
     if args.action == "preview":
         import tempfile
 
@@ -501,6 +508,9 @@ def _display(action, report):
             print(f"位置  {report['location']}")
         if "capability" in report:
             print(f"能力  {report['capability']}  {report['reason']}")
+    elif action == "build-view":
+        print("编译完成。核实可信后，可将以下 JSON 配置到 DRIFOX_NATIVE_VIEWS")
+        print(json.dumps(report["DRIFOX_NATIVE_VIEWS"], ensure_ascii=False))
     elif action == "capabilities":
         for item in report["items"]:
             print(f"{item['id']:<36} {item['owner']:<22} {','.join(item['surfaces']):<10} {item['summary']}")
@@ -596,7 +606,7 @@ def run(args):
         if args.action == "init" and report["ok"] and args.template in _VIEW_TEMPLATES:
             print("本插件自带界面。使用 plugin test DIR --runtime 绝对路径 可单独试载 stdio 逻辑")
             if args.template == "swift-ui":
-                print("挂载 AppKit 还需编译 ui/View.swift 并在 DRIFOX_NATIVE_VIEWS 单独授权原生库")
+                print("用 plugin build-view DIR --out ../Panel.dylib 编译，再单独授权 DRIFOX_NATIVE_VIEWS")
         if args.action == "init" and report["ok"] and args.template in _SERVICE_TEMPLATES:
             _show_first_call(args, report)
     return 0 if report["ok"] else 1

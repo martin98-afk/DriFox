@@ -94,4 +94,20 @@ def test_settings_nav_typing(qtbot, monkeypatch, tmp_path):
         assert len(card._nav_plugin_matches) == len(plugins)
 
     print("300 插件 6000 字段，设置搜索连续四键 P50/P95 ms", _measure(cycle))
-    assert card.pluginSettingsPage is None
+    ready = set(card._page_ready)
+
+    def with_results():
+        cycle()
+        card._flush_search()
+
+    print("连续四键合并刷新结果 P50/P95 ms", _measure(with_results))
+    view = card._search_results
+    assert len(view.model().items) == 6000
+    assert 0 < view.model().rowCount() < 100
+    assert not view.findChildren(QLabel)
+    assert card._page_ready == ready and card.pluginSettingsPage is None
+    for _ in range(60):
+        view.move_result(1)
+    assert view.currentIndex().row() == 60
+    assert view.model().rowCount() < 150
+    assert view.model().canFetchMore(view.rootIndex())

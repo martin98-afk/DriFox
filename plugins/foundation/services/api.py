@@ -151,6 +151,12 @@ def _model_http():
     return exports(model_http, "build_model_http_client")
 
 
+def _oauth_cache():
+    from ..utils import oauth_cache
+
+    return exports(oauth_cache, "OAuthCache")
+
+
 def _paths():
     from ..utils import app_paths
 
@@ -348,6 +354,7 @@ def register(services):
     services.interface("logging_setup", _logging_setup)
     services.interface("memory_governor", _memory_governor)
     services.interface("model_http", _model_http)
+    services.interface("oauth_cache", _oauth_cache)
     services.interface("paths", _paths)
     services.interface("perf_jsonl", _perf_jsonl)
     services.interface("perf_probe", _perf_probe)

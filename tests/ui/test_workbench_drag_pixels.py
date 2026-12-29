@@ -57,7 +57,10 @@ def _prepare(ui_app, qtbot, width=1400):
     """建工作台展开态 + 一张带亮粉正文的助手卡，返回 (tm, mw, card, region)。"""
     from plugins.qt_frontend.widgets.message_card import MessageCard
 
+    from tests.ui._chat_pixels import count_body_pixels
+
     tm, mw = ui_app["tm"], ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not mw._initialization_in_progress, timeout=30000)
     tm.resize(width, 760)
     tm.set_workbench_visible(True, animate=False)
     qtbot.wait(600)
@@ -69,7 +72,8 @@ def _prepare(ui_app, qtbot, width=1400):
     qtbot.waitUntil(lambda: card.viewer._is_js_ready and card.viewer.isVisible(), timeout=15000)
     mw.chat_scroll_area.verticalScrollBar().setValue(0)
     mw._do_debounced_resize()
-    qtbot.wait(500)
+    # JS 已就绪时首帧可能尚未送达。先取得真实正文再固定采样区域，拖动期间逐帧检查不变。
+    qtbot.waitUntil(lambda: card.is_layout_height_settled() and count_body_pixels(card) > 20, timeout=10000)
     off = card.viewer.mapTo(card, QPoint(0, 0))
     region = QRect(off, card.viewer.size())
     region.setWidth(min(region.width(), 340))

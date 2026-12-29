@@ -151,26 +151,30 @@ def test_visual_line_not_paragraph(qapp, guard):
 
 
 def test_install_guard_idempotent_and_platform_gated(qapp, monkeypatch):
-    original = getattr(qapp, "_drifox_mac_text_keys_guard", None)
-    if original is not None:
-        qapp.removeEventFilter(original)
-        delattr(qapp, "_drifox_mac_text_keys_guard")
+    from plugins.qt_frontend.utils.ui_event_guard import _EventGuards
+
+    # 使用真实的共享路由，测试结束让 Qt 和 monkeypatch 恢复原有的应用守卫。
+    router = _EventGuards(qapp)
+    monkeypatch.setattr(qapp, "_drifox_event_guards", router, raising=False)
+    monkeypatch.delattr(qapp, "_drifox_mac_text_keys_guard", raising=False)
+    qapp.installEventFilter(router)
     try:
         monkeypatch.setattr(sys, "platform", "win32")
         assert install_guard(qapp) is None
+        assert not router.handlers
         monkeypatch.setattr(sys, "platform", "darwin")
         first = install_guard(qapp)
-        second = install_guard(qapp)
-        assert first is not None
-        assert first is second
+        assert first is not None and install_guard(qapp) is first
+        assert router.handlers == {QEvent.KeyPress: first.eventFilter}
+        edit = QLineEdit("abc def")
+        _press(qapp, edit, Qt.Key_Backspace, Qt.ControlModifier)
+        assert not edit.text()
     finally:
-        installed = getattr(qapp, "_drifox_mac_text_keys_guard", None)
-        if installed is not None:
-            qapp.removeEventFilter(installed)
+        qapp.removeEventFilter(router)
+        router.deleteLater()
+        if installed := getattr(qapp, "_drifox_mac_text_keys_guard", None):
             delattr(qapp, "_drifox_mac_text_keys_guard")
-        if original is not None:
-            qapp.installEventFilter(original)
-            qapp._drifox_mac_text_keys_guard = original
+            installed.deleteLater()
 
 
 def test_list_cmd_backspace_forwards_delete(qapp, guard):

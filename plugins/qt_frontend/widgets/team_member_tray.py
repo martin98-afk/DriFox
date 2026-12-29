@@ -370,9 +370,12 @@ class _MemberMenu(TrayMenu):
         self.projects.customContextMenuRequested.connect(self._context)
         self._sync_rows()
 
-    def _sync_rows(self):
+    def _sync_rows(self, current_id: str | None = None) -> int:
         size = self.projects.iconSize().width()
+        selected = -1
         for idx, member in enumerate(self.tray.members):
+            if member.window_id == current_id:
+                selected = idx
             row = self.projects.item(idx)
             if row is None:
                 row = QListWidgetItem(self.projects)
@@ -385,18 +388,20 @@ class _MemberMenu(TrayMenu):
             row.setData(Qt.ItemDataRole.UserRole, member.window_id == self.tray.current)
         while self.projects.count() > len(self.tray.members):
             self.projects.takeItem(self.projects.count() - 1)
+        return selected
 
     def refresh_members(self):
-        # 流式状态变化时保留搜索文本和用户正在用方向键选择的行。
+        # 先按窗口 ID 跟随正在浏览的成员，避免每次状态更新都滚回已勾选行。
         current = self.projects.currentItem()
         window_id = current.data(_WINDOW_ROLE) if current is not None else None
-        self._sync_rows()
-        self._filter(self.search.text())
-        for i in range(self.projects.count()):
-            row = self.projects.item(i)
-            if row is not None and row.data(_WINDOW_ROLE) == window_id and not row.isHidden():
-                self.projects.setCurrentItem(row)
-                break
+        selected = self._sync_rows(window_id)
+        moved = selected >= 0 and selected != self.projects.currentRow()
+        if moved:
+            self.projects.setCurrentRow(selected)
+        self._filter(self.search.text(), keep_current=selected >= 0)
+        if moved and self.projects.currentRow() == selected:
+            # 新位置可能刚从隐藏变为可见，筛选前 Qt 无法将它滚入视口。
+            self.projects.scrollTo(self.projects.currentIndex())
 
     def _context(self, pos):
         row = self.projects.itemAt(pos)

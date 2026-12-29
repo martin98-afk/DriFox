@@ -4,8 +4,12 @@ from PyQt5.QtCore import QSignalBlocker, Qt
 from PyQt5.QtWidgets import QCheckBox, QLabel, QLineEdit, QPlainTextEdit, QPushButton, QSpinBox
 
 _TYPES = {
-    "input": QLineEdit, "label": QLabel, "textarea": QPlainTextEdit, "number": QSpinBox,
-    "checkbox": QCheckBox, "button": QPushButton,
+    "input": QLineEdit,
+    "label": QLabel,
+    "textarea": QPlainTextEdit,
+    "number": QSpinBox,
+    "checkbox": QCheckBox,
+    "button": QPushButton,
 }
 
 
@@ -35,9 +39,9 @@ def _new(card, row, session):
         session.send_event(name, event, patch)
 
     if kind == "label":
-        widget.setTextFormat(Qt.PlainText)
+        widget.setTextFormat(Qt.TextFormat.PlainText)
         widget.setWordWrap(True)
-        widget.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        widget.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
     elif kind == "input":
         widget.setMaxLength(16384)
         widget.textChanged.connect(lambda value: send("change", value))

@@ -15,8 +15,7 @@
    本模块只负责属性的时序。
 
 设计约束：
-- 只在「QSplitterHandle 或其子树内的控件」上做角点检测，普通鼠标移动一次
-  isinstance 后放行，零额外开销；
+- 同一窗口内连续移动复用分隔条的命中区域，布局变化或按下时重新取几何；
 - 不改 QSplitter 的既有拖拽：非角点区域一律放行，由 handle 自己处理；
 - 不 import 任何窗口/容器类，纯 Qt 实现，插件侧同样可用。
 """
@@ -34,6 +33,7 @@ PROP_HOT = "splitterHot"
 _CORNER_EVENTS = frozenset(
     {
         QEvent.Type.ChildAdded,
+        QEvent.Type.ChildRemoved,
         QEvent.Type.Enter,
         QEvent.Type.Leave,
         QEvent.Type.MouseMove,
@@ -41,6 +41,9 @@ _CORNER_EVENTS = frozenset(
         QEvent.Type.MouseButtonRelease,
     }
 )
+
+# 任一祖先移动都会改变全局坐标，包括停靠面板、滚动容器和窗口本身。
+_GEOMETRY_EVENTS = frozenset((QEvent.Move, QEvent.Resize, QEvent.Show, QEvent.Hide, QEvent.ParentChange))
 
 # _find_corner 的返回：(handle_a, 索引_a, splitter_a, handle_b, 索引_b, splitter_b)
 Corner = Tuple[QSplitterHandle, int, QSplitter, QSplitterHandle, int, QSplitter]
@@ -122,6 +125,8 @@ class SplitterCornerController(QObject):
         self._hot_handle: Optional[QSplitterHandle] = None
         self._cursor_widget: Optional[QWidget] = None
         self._cursor_shape: Optional[Qt.CursorShape] = None
+        self._previous_cursor: Optional[QCursor] = None
+        self._handle_zones = None
         self._splitter_cache: Optional[Tuple[QWidget, List[QSplitter]]] = None
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
@@ -138,8 +143,11 @@ class SplitterCornerController(QObject):
         self._end_drag()
         self._restore_cursor()
         self._pending_handle = None
-        self._hot_handle = None
+        if self._hot_handle is not None:
+            self._set_hot(self._hot_handle, False)
+            self._hot_handle = None
         self._splitter_cache = None
+        self._handle_zones = None
         if self._app is not None:
             try:
                 self._app.removeEventFilter(self)
@@ -152,6 +160,8 @@ class SplitterCornerController(QObject):
     def eventFilter(self, obj, event):  # noqa: N802 (Qt 命名)
         et = event.type()
         if et not in _CORNER_EVENTS:
+            if self._handle_zones is not None and et in _GEOMETRY_EVENTS:
+                self._handle_zones = None
             if self._drag is not None and et in (QEvent.UngrabMouse, QEvent.WindowDeactivate, QEvent.Hide):
                 if obj is self._drag["grab"] or obj is self._drag["window"]:
                     self._end_drag()
@@ -163,13 +173,16 @@ class SplitterCornerController(QObject):
                 self._drag_to(event.globalPos())
                 return True
             if et == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
-                self._end_drag()
+                self._end_drag(keep_hover=True)
                 return True
+            if et in (QEvent.Enter, QEvent.Leave):
+                return False  # 拖动期间两个把手保持高亮，松开时统一恢复。
 
-        if et == QEvent.ChildAdded:
+        if et == QEvent.ChildAdded or et == QEvent.ChildRemoved:
             # 子控件增减会让 splitter 缓存失真（工作台 / 卡片随页面创建销毁）
             if self._splitter_cache is not None:
                 self._splitter_cache = None
+                self._handle_zones = None
             return False
 
         if not isinstance(obj, QWidget):
@@ -194,8 +207,11 @@ class SplitterCornerController(QObject):
         elif et == QEvent.Enter and isinstance(obj, QSplitterHandle):
             self._pending_handle = obj
             self._timer.start()
-        elif et == QEvent.Leave and isinstance(obj, QSplitterHandle):
-            self._on_leave(obj)
+        elif et == QEvent.Leave:
+            if obj is self._cursor_widget and self._drag is None:
+                self._restore_cursor()
+            if isinstance(obj, QSplitterHandle):
+                self._on_leave(obj)
         elif et == QEvent.MouseMove:
             is_handle = isinstance(obj, QSplitterHandle)
             if is_handle or _has_splitter_ancestor(obj):
@@ -261,13 +277,35 @@ class SplitterCornerController(QObject):
     # ── 角点检测 ──
 
     def _splitters_for_window(self, window: QWidget) -> List[QSplitter]:
-        """同一顶层窗口内的全部 splitter（按子控件树缓存，ChildAdded 时失效）"""
+        """同一顶层窗口内的全部 splitter（子控件增减时失效）"""
         cache = self._splitter_cache
         if cache is not None and cache[0] is window:
             return cache[1]
         splitters = window.findChildren(QSplitter) if window is not None else []
+        self._handle_zones = None
         self._splitter_cache = (window, splitters)
         return splitters
+
+    def _measure_handles(self, window, splitters):
+        """按 Qt 控件顺序记录窄轴命中区。只缓存当前窗口，不预先展开所有交点组合。"""
+        zones = []
+        for splitter in splitters:
+            try:
+                if not splitter.isVisible() or splitter.window() is not window:
+                    continue
+                axis = 0 if splitter.orientation() == Qt.Horizontal else 1
+                for idx in range(1, splitter.count()):
+                    handle = splitter.handle(idx)
+                    if handle is None or not handle.isVisible():
+                        continue
+                    rect = _handle_rect(handle)
+                    center = rect.center().x() if axis == 0 else rect.center().y()
+                    extent = rect.width() if axis == 0 else rect.height()
+                    margin = max(self.NEAR_PAD, extent / 2) + self.HIT_PAD
+                    zones.append((axis, center - margin, center + margin, rect, handle, idx, splitter))
+            except RuntimeError:
+                continue
+        return zones
 
     def _find_corner(self, window: QWidget, global_pos: QPoint) -> Optional[Corner]:
         """global_pos 命中的角点（两条正交 handle 的交叉/相邻处）"""
@@ -276,44 +314,17 @@ class SplitterCornerController(QObject):
         splitters = self._splitters_for_window(window)
         if len(splitters) < 2:
             return None
-
-        # 每次事件只读取一次几何，不跨事件缓存，分栏拖动和窗口移动后立即生效。
-        # 相交条件要求端点间距 <= NEAR_PAD，因此可沿窄轴先排除不可能命中的线。
-        candidates = []
-        for splitter in splitters:
-            try:
-                if not splitter.isVisible() or splitter.window() is not window:
-                    continue
-                orientation = splitter.orientation()
-                handles = []
-                for idx in range(1, splitter.count()):
-                    handle = splitter.handle(idx)
-                    if handle is None or not handle.isVisible():
-                        continue
-                    rect = _handle_rect(handle)
-                    if orientation == Qt.Orientation.Horizontal:
-                        distance = abs(global_pos.x() - rect.center().x())
-                        extent = rect.width()
-                    else:
-                        distance = abs(global_pos.y() - rect.center().y())
-                        extent = rect.height()
-                    if distance <= max(self.NEAR_PAD, extent / 2) + self.HIT_PAD:
-                        handles.append((handle, idx, rect))
-                if handles:
-                    candidates.append((splitter, orientation, handles))
-            except RuntimeError:
-                continue
-
-        # 多处交点重叠时仍按原来的分栏顺序、手柄顺序选择。
-        for i, (a, axis, first) in enumerate(candidates):
-            for b, other_axis, second in candidates[i + 1 :]:
+        if self._handle_zones is None:
+            self._handle_zones = self._measure_handles(window, splitters)
+        pos = global_pos.x(), global_pos.y()
+        candidates = [zone for zone in self._handle_zones if zone[1] <= pos[zone[0]] <= zone[2]]
+        for i, (axis, _, _, ra, ha, ia, a) in enumerate(candidates):
+            for other_axis, _, _, rb, hb, ib, b in candidates[i + 1 :]:
                 if axis == other_axis:
                     continue
-                for ha, ia, ra in first:
-                    for hb, ib, rb in second:
-                        vertical, horizontal = (ra, rb) if axis == Qt.Orientation.Horizontal else (rb, ra)
-                        if self._hit(vertical, horizontal, global_pos):
-                            return ha, ia, a, hb, ib, b
+                vertical, horizontal = (ra, rb) if axis == 0 else (rb, ra)
+                if self._hit(vertical, horizontal, global_pos):
+                    return ha, ia, a, hb, ib, b
         return None
 
     def _hit(self, vertical_rect: QRect, horizontal_rect: QRect, global_pos: QPoint) -> bool:
@@ -386,6 +397,7 @@ class SplitterCornerController(QObject):
             return
         self._restore_cursor()
         try:
+            self._previous_cursor = obj.cursor() if obj.testAttribute(Qt.WA_SetCursor) else None
             obj.setCursor(shape)
             self._cursor_widget = obj
             self._cursor_shape = shape
@@ -394,15 +406,16 @@ class SplitterCornerController(QObject):
 
     def _restore_cursor(self) -> None:
         widget = self._cursor_widget
+        previous, self._previous_cursor = self._previous_cursor, None
         self._cursor_widget = None
-        self._cursor_shape = None
+        shape, self._cursor_shape = self._cursor_shape, None
         if widget is None:
             return
         try:
-            if isinstance(widget, QSplitterHandle):
-                splitter = widget.splitter()
-                horizontal = splitter is not None and splitter.orientation() == Qt.Horizontal
-                widget.setCursor(Qt.SplitHCursor if horizontal else Qt.SplitVCursor)
+            if widget.cursor().shape() != shape:
+                return  # 插件已接管光标。
+            if previous is not None:
+                widget.setCursor(previous)
             else:
                 widget.unsetCursor()
         except RuntimeError:
@@ -411,6 +424,8 @@ class SplitterCornerController(QObject):
     # ── 角点拖动 ──
 
     def _begin_drag(self, obj: QWidget, global_pos: QPoint) -> bool:
+        # 按下时再核对一次，避免窗口管理器尚未投递移动事件时误抢普通点击。
+        self._handle_zones = None
         try:
             corner = self._find_corner(obj.window(), global_pos)
         except RuntimeError:
@@ -447,9 +462,13 @@ class SplitterCornerController(QObject):
             return False
         self.cornerDragChanged.emit(horizontal, True)
         # 拖动期间两条分割线一起点亮（用户能看到正在联动哪两条）
+        self._timer.stop()
+        self._pending_handle = None
+        if self._hot_handle is not None and self._hot_handle not in (handle_a, handle_b):
+            self._set_hot(self._hot_handle, False)
+        self._hot_handle = None
         self._set_hot(handle_a, True)
         self._set_hot(handle_b, True)
-        self._hot_handle = handle_a
         return True
 
     def _drag_to(self, global_pos: QPoint) -> None:
@@ -488,7 +507,7 @@ class SplitterCornerController(QObject):
         sizes[index] = total - target
         splitter.setSizes(sizes)
 
-    def _end_drag(self) -> None:
+    def _end_drag(self, *, keep_hover=False) -> None:
         drag = self._drag
         if drag is None:
             return
@@ -501,11 +520,11 @@ class SplitterCornerController(QObject):
                 grab.releaseMouse()
         except RuntimeError:
             pass
-        for handle in (drag.get("handle_a"), drag.get("handle_b")):
-            if handle is None:
-                continue
+        for handle in (drag["handle_a"], drag["handle_b"]):
             try:
-                if not handle.underMouse():
+                if keep_hover and self._hot_handle is None and handle.underMouse():
+                    self._hot_handle = handle
+                else:
                     self._set_hot(handle, False)
             except RuntimeError:
                 pass

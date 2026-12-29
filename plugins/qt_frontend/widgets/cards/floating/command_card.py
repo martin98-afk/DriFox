@@ -736,20 +736,28 @@ class ValueItemWidget(CompletionRow):
         layout.setContentsMargins(12, 0, 12, 0)
         layout.setSpacing(0)
 
-        self._text_label = QLabel(self._value)
+        self._text_label = _ElidedLabel(self._value)
         self._text_label.setObjectName("valueLabel")
         self._text_label.setTextFormat(Qt.PlainText)
         self._text_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-        self._text_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-        layout.addWidget(self._text_label)
+        self._text_label.setMinimumWidth(0)
+        layout.addWidget(self._text_label, 1)
+        self._tab_hint = CompletionKey(self, 38)
+        layout.addWidget(self._tab_hint)
 
         self._apply_style()
+
+    def set_selected(self, selected: bool, *, animate=True):
+        if self._selected != selected:
+            super().set_selected(selected, animate=animate)
+            self._tab_hint.set_action(tab=True)
 
     def bind(self, entry, selected: bool):
         self._value, self._description = _split_value_entry(entry)
         self._text_label.setText(self._value)
         self._selected = selected
         self._sync_selection()
+        self._tab_hint.set_action(tab=True)
 
     def _apply_style(self):
         self._text_label.setStyleSheet(
@@ -1430,10 +1438,11 @@ class CommandCard(QWidget):
         item_count = len(self._filtered_items)
         divider_count = self._divider_count
         total_items = item_count + divider_count
+        # 直接输入完整命令时没有主列表，窗口缩放也不能覆盖参数区的高度。
+        if self._detail_mode:
+            return
         if total_items == 0:
             self.setFixedHeight(0)
-            return
-        if self._detail_mode:
             return
 
         if self._completion_budget is not None:
@@ -2155,11 +2164,26 @@ class CommandCard(QWidget):
         first = max(0, min(remaining, offset // ITEM_HEIGHT - VIRTUAL_BUFFER_SLOTS))
         if not force and first == self._value_window_start:
             return
+        delta = first - self._value_window_start
         self._value_window_start = first
         self._detail_value_layout.setContentsMargins(0, first * ITEM_HEIGHT, 0, (remaining - first) * ITEM_HEIGHT)
-        for index, row in enumerate(self._value_widgets, first):
-            row.bind(self._value_entries[index], index == self._selected_value_index)
-            row.show()
+        rows = self._value_widgets
+        # 仅移动离开视口的行，保留重叠区的排版与选中动效。池顺序随布局一起更新，
+        # 以便随后缩小搜索结果时仍从首行开始显示。
+        if not force and 0 < abs(delta) < count:
+            for _ in range(abs(delta)):
+                old, new = (0, count - 1) if delta > 0 else (count - 1, 0)
+                row = rows.pop(old)
+                rows.insert(new, row)
+                self._detail_value_layout.insertWidget(new, row)
+            self._value_pool[:count] = rows
+            changed = range(count - delta, count) if delta > 0 else range(-delta)
+        else:
+            changed = range(count)
+        for offset in changed:
+            index = first + offset
+            rows[offset].bind(self._value_entries[index], index == self._selected_value_index)
+            rows[offset].show()
         self._detail_value_layout.activate()
 
     def _selected_value_entry(self):

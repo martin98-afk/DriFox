@@ -145,6 +145,9 @@ _TREE_INDENT_SESSION = 42
 # 单个项目下最多渲染的非置顶历史会话条数（侧栏窄，防止一次性构建上百行；置顶不受限）
 _TREE_MAX_SESSIONS = 50
 
+_EXPANDED_LEFT = 6
+_EXPANDED_RIGHT = 8
+
 
 # 项目头像（缩写 + 稳定色）缓存：颜色由 crc32(name) 决定，与会话无关，可安全缓存。
 # 纯函数已拆至 plugins/foundation/utils/project_meta.py（轻模块，无 Qt/重依赖）。
@@ -909,7 +912,7 @@ class _PluginGridMenu(GridMenu):
                 pressed = getattr(self, "_context_entry", None)
                 self._context_entry = None
                 payload = obj.property("pluginPayload")
-                if payload is not None and pressed is obj.entry:
+                if payload is not None and pressed is obj.entry and obj.visibleRegion().contains(event.pos()):
                     self._show_cell_context(obj, payload, event.pos())
             return True
         return super().eventFilter(obj, event)
@@ -2935,9 +2938,11 @@ class TabPanel(QWidget):
         self._history_host = QWidget(self)
         self._history_host.setObjectName("historyWebHost")
         self._history_host.setStyleSheet("background: transparent;")
-        _history_layout = QVBoxLayout(self._history_host)
-        _history_layout.setContentsMargins(0, 0, 0, 0)
-        _history_layout.setSpacing(0)
+        from .tab_manager_window import _DockRevealLayout
+
+        self._history_layout = _DockRevealLayout(self._history_host)
+        self._history_layout.setContentsMargins(0, 0, 0, 0)
+        self._history_layout.setSpacing(0)
         self._history_page = None
         self._history_host.setVisible(False)
         layout.addWidget(self._history_host, 1)
@@ -3288,12 +3293,10 @@ class TabPanel(QWidget):
             logger.error(f"[TabPanel] 侧边栏插件项 {info.item_id} 回调失败：{e}")
 
     # ── 侧边栏收起/展开 ──
-    def set_animating(self, animating: bool):
-        """标记侧边栏宽度动画进行中：动画期间抑制 resizeEvent 自动展开
-
-        由 TabManagerWindow 宽度动画开始/结束时调用。
-        """
+    def set_animating(self, animating: bool, *, reveal_width: int = 0):
+        """按钮开合期间由外框裁剪历史页。手动拖拽仍逐帧重排。"""
         self._animating = animating
+        self._history_layout.set_reveal_width(max(0, reveal_width - _EXPANDED_LEFT - _EXPANDED_RIGHT))
 
     def set_dragging_splitter(self, dragging: bool):
         """标记用户正按住 splitter 把手拖动（拖拽会话开关）
@@ -3473,7 +3476,7 @@ class TabPanel(QWidget):
             self.layout().setContentsMargins(0, top, 4, 0)
         else:
             # 展开态折中留白：左 6 / 右 8 / 底 2（mac 顶部 38 为标题栏让位）
-            self.layout().setContentsMargins(6, top, 8, 2)
+            self.layout().setContentsMargins(_EXPANDED_LEFT, top, _EXPANDED_RIGHT, 2)
         self._list_layout.setContentsMargins(0, 0, 0 if compact else 6, 0)
         if compact:
             self._top_bar.layout().setContentsMargins(0, 4, 0, 2)
@@ -4874,9 +4877,12 @@ class TabPanel(QWidget):
         history_active = show_history and page is not None
         if not self._collapsed:
             self._top_bar.layout().setContentsMargins(3, 6, 5, 0 if history_active else 8)
+        # 同一空间只给一个列表，避免两者短暂平分高度，导致 Web 页多排版一帧。
+        if not history_active:
+            self._history_host.hide()
         self._scroll_area.setVisible(not tree_active and not history_active)
-        self._history_host.setVisible(history_active)
         if history_active:
+            self._history_host.show()
             self._stop_anim_timer()
         elif self._streaming_count + self._question_count + self._error_count + self._unread_count:
             self._ensure_anim_timer()

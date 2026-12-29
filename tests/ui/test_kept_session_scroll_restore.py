@@ -87,7 +87,10 @@ def test_reading_position_restored_after_background_stream_growth(flow):
         w = mw.chat_layout.itemAt(i).widget()
         if isinstance(w, MessageCard) and getattr(w, "role", "") == "assistant":
             last_card = w
-    assert last_card is not None and last_card.height() > 500
+    # Servo 冷启动时先给出 40 px 的网页占位。等同一条末尾回复排版完成，
+    # 再模拟用户滚入正文，避免把占位高度当成可供阅读的文档。
+    assert last_card is not None and last_card._message_index == len(msgs) - 1
+    qtbot.waitUntil(lambda: last_card.height() > 500, timeout=5000)
     bar = mw.chat_scroll_area.verticalScrollBar()
     y_card = last_card.mapTo(mw.chat_container, last_card.rect().topLeft()).y()
     target = max(0, min(y_card + 100, bar.maximum() - 500))

@@ -63,6 +63,19 @@ def _schedule_bottom_recheck(host, delay_ms, retries=None):
 
 class ScrollFollowMixin:
 
+    def _history_fast_input(self, height):
+        # 主线程繁忙时，两次回调之间的时间还包含排版与合成等待。连续四次
+        # 同向且每步至少八分之一屏时，按实际位移预取，不能把掉帧误判为慢滚。
+        if abs(self._history_motion[1]) * 0.24 > 2 * height:
+            return True
+        travel = self.__dict__.get("_history_travel", ())
+        if len(travel) < 4 or min(travel) * 8 < height:
+            return False
+        # 首次大步让预取器识别混排。已确认等高的历史沿用原节奏，避免多拆一屏占位。
+        body = self.__dict__.get("chat_container")
+        watch = getattr(body, "_servo_scroll_watch", None)
+        return bool(watch and (not watch.__dict__.get("_checked_mix") or watch.__dict__.get("_mixed_rows")))
+
     def _on_chat_scrolled(self, value):
         """聊天区域滚动时，触发虚拟滚动回收并通知所有 MessageCard 更新浮动头"""
         self._virtual_scroll_timer.start()
@@ -76,11 +89,14 @@ class ScrollFollowMixin:
                 with self._programmatic_scroll():
                     scroll_bar.setValue(held)
             return
+        # 一次 valueChanged 内使用同一份用户意图。避免本轮处理途中越过输入时间窗，
+        # 前半段记为用户离底，后半段却跳过阅读锚点。
+        recent = self._has_recent_user_scroll_input()
         # 滑块拖动、平滑滚动的后续拍、外部直接定位均应释放前一次重建的阅读位置。
         if (
             self.__dict__.get("_viewport_reading_anchor")
             and self._programmatic_scroll_depth <= 0
-            and not self._has_recent_user_scroll_input()
+            and not recent
         ):
             self._forget_reading_offset()
         # 跳转锁**不**在 valueChanged 里解锁。
@@ -109,7 +125,8 @@ class ScrollFollowMixin:
         # 旧实现 `elif scroll_bar.maximum() > 0` 在「内容不足一屏」(maximum==0)
         # 时不复位，会把 away 永久卡在 True —— 这里用 _is_view_at_bottom 覆盖。
         # 加载中同样尊重真实上滚。布局补偿由程序滚动深度和输入标记区分。
-        if self._is_view_at_bottom() and not self.__dict__.get("_history_wheel_up"):
+        at_bottom = self._is_view_at_bottom()
+        if at_bottom and not self.__dict__.get("_history_wheel_up"):
             self._user_intentionally_away_from_bottom = False
             if self.__dict__.get("_viewport_reading_anchor"):
                 self._forget_reading_offset()
@@ -119,10 +136,10 @@ class ScrollFollowMixin:
             if (
                 not self._loading_session
                 and self.__dict__.get("_programmatic_scroll_depth", 0) <= 0
-                and self._has_recent_user_scroll_input()
+                and recent
             ):
                 self._release_viewport_hold()
-        elif self._programmatic_scroll_depth <= 0 and self._has_recent_user_scroll_input():
+        elif self._programmatic_scroll_depth <= 0 and recent:
             # 只有「真实用户输入导致的离底」才算用户意图。
             # - 程序置底 / 补偿落点落后：由 `_programmatic_scroll` 豁免；
             # - Qt 自发的 value 变化（切回标签页重算上界、分栏 / 宽度重排、
@@ -145,14 +162,17 @@ class ScrollFollowMixin:
             self._pending_scroll_to_bottom = False
         if value <= self._history_load_threshold and not self.__dict__.get("_jump_token"):
             self._load_more_history_batches()
+            # 补入历史会移动滚动条，也可能重入本回调。锚点使用补入后的实况。
+            at_bottom = self._is_view_at_bottom()
+            recent = self._has_recent_user_scroll_input()
         if self.__dict__.get("_thumb_dragging"):
             # 拖动滑块可能直接跨过数百轮，松手时优先加载落点。
             self._scroll_sync_timer.start(90)
         elif (
             self._programmatic_scroll_depth <= 0 and self.__dict__.get("_history_motion")
-            and self.__dict__.get("_batch_placeholders") and self._has_recent_user_scroll_input()
+            and self.__dict__.get("_batch_placeholders") and recent
             and self.chat_container.__dict__.get("_scene_replay")
-            and abs(self._history_motion[1]) * 0.24 > 2 * self.chat_scroll_area.viewport().height()
+            and self._history_fast_input(self.chat_scroll_area.viewport().height())
         ):
             # 真实输入抢占低频布局同步。同一个输入只提交一次，让本轮绘制前拿到回复。
             motion = self._history_motion
@@ -165,7 +185,7 @@ class ScrollFollowMixin:
             # 布局可能已预约了 100ms 后的同步。滚进占位区时只提前截止时间，
             # 不推迟正在等待的滚轮帧、松手定位或首屏交接。
             timer = self._scroll_sync_timer
-            restore = self.__dict__.get("_batch_placeholders") and self._has_recent_user_scroll_input()
+            restore = self.__dict__.get("_batch_placeholders") and recent
             if not timer.isActive():
                 timer.start(16 if restore else 100)
             elif restore and timer.remainingTime() > 16:
@@ -177,11 +197,11 @@ class ScrollFollowMixin:
         if (
             self._user_intentionally_away_from_bottom
             and self._programmatic_scroll_depth <= 0
-            and self._has_recent_user_scroll_input()
+            and recent
             and not self.__dict__.get("_thumb_dragging")
         ):
             try:
-                self._capture_scroll_reading_anchor(prefer_bottom=self._is_view_at_bottom())
+                self._capture_scroll_reading_anchor(prefer_bottom=at_bottom)
             except (AttributeError, RuntimeError):
                 # 精简测试桩没有真实消息布局，不参与阅读锚点维护。
                 pass

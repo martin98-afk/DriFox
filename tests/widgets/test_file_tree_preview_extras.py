@@ -112,7 +112,7 @@ class TestCodeViewToggles:
         return view
 
     @pytest.mark.skipif(not _HAS_PYGMENTS, reason="环境无 pygments")
-    def test_set_source_highlights_and_toggle_clears(self, tmp_path):
+    def test_set_source_highlights_and_toggle_clears(self, tmp_path, qtbot):
         p = tmp_path / "b.py"
         text = "def f():\n    return 1\n"
         p.write_text(text, encoding="utf-8")
@@ -120,12 +120,11 @@ class TestCodeViewToggles:
         try:
             _lang, skipped = view.set_source(str(p), text)
             assert skipped == ""
-            _QAPP.processEvents()  # 高亮在下一拍异步补上
-            assert view._highlighter.has_spans()
+            qtbot.waitUntil(view._highlighter.has_spans)
             view.set_highlight_enabled(False)
             assert not view._highlighter.has_spans()
             view.set_highlight_enabled(True)
-            assert view._highlighter.has_spans()
+            qtbot.waitUntil(view._highlighter.has_spans)
         finally:
             view.deleteLater()
 

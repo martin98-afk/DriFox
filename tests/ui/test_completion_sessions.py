@@ -315,6 +315,7 @@ def test_unopened_session_entry_can_dock_directly_and_return(ui_app, qtbot):
         assert card.toPlainText() == "保留我的改动"
     finally:
         reg.unload_plugin(owner)
+        window.input_area.clear()  # 同一项目的空白会话会沿用本例写入的草稿。
         _reset_to_empty_session(window)
 
 
@@ -465,4 +466,5 @@ def test_completion_session_bound_docked_then_trash(ui_app, qtbot):
         assert fresh is not draft and fresh.toPlainText() == "原始输入"
     finally:
         reg.unload_plugin(owner)
+        window.input_area.clear()  # 同一项目的空白会话会沿用本例写入的草稿。
         _reset_to_empty_session(window)

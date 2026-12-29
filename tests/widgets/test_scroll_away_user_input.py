@@ -254,3 +254,25 @@ def test_click_on_viewport_is_not_scroll_input():
     win = _make_win()
     win._mark_user_scroll_input_if_scroll_bar(win.chat_scroll_area.viewport(), include_viewport=False)
     assert win._has_recent_user_scroll_input() is False
+
+
+def test_wheel_reads_input_and_landed_bottom_once():
+    anchor = MagicMock()
+    win = _make_win(_batch_placeholders={1: object()}, _capture_scroll_reading_anchor=anchor)
+    win._has_recent_user_scroll_input = MagicMock(return_value=True)
+    win._is_view_at_bottom = MagicMock(return_value=False)
+    win._scroll_sync_timer.isActive.return_value = False
+    win._on_scroll_changed(400)
+    win._has_recent_user_scroll_input.assert_called_once()
+    win._is_view_at_bottom.assert_called_once()
+    anchor.assert_called_once_with(prefer_bottom=False)
+
+
+def test_loading_older_history_rechecks_anchor_position():
+    anchor = MagicMock()
+    win = _make_win(_capture_scroll_reading_anchor=anchor)
+    win._has_recent_user_scroll_input = MagicMock(return_value=True)
+    win._is_view_at_bottom = MagicMock(side_effect=[False, True])
+    win._on_scroll_changed(15)
+    win._load_more_history_batches.assert_called_once()
+    anchor.assert_called_once_with(prefer_bottom=True)

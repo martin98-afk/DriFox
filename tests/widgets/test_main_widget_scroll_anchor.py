@@ -1530,3 +1530,28 @@ def test_scroll_button_uses_the_same_visible_bottom_as_follow():
     area.widget().height.return_value = 1400
     win._update_scroll_to_bottom_button()
     button.set_visible_pref.assert_called_with(True)
+
+
+def test_stalled_frame_still_prepares_sustained_wheel_steps():
+    from time import monotonic
+
+    body = MagicMock()
+    body._retained_handoff = True
+    body._servo_scroll_watch._frame_cost = 0.18
+    body._servo_scroll_watch._checked_mix = True
+    body._servo_scroll_watch._mixed_rows = 385
+    win = _make_window(
+        chat_container=body,
+        _history_motion=(monotonic(), 2000),
+        _history_travel=(96, 96, 96, 96),
+    )
+    # 主线程繁忙，连续四次方向不变的大步长仍足以在数拍内穿过一屏。
+    assert win._history_lookahead(600, -1) >= 1800
+    assert win._history_lookahead(600, 1) == 1200
+    body._servo_scroll_watch._mixed_rows = 0
+    assert win._history_lookahead(600, -1) == 1200
+    body._servo_scroll_watch._mixed_rows = 385
+    win._history_travel = (96,)
+    assert win._history_lookahead(600, -1) == 1200
+    win._history_travel = (96, 96, 12, 12)
+    assert win._history_lookahead(600, -1) == 1200

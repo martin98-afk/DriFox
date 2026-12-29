@@ -93,6 +93,33 @@ def test_streaming_has_bounded_delay(startup):
     callback.assert_called_once_with()
 
 
+@pytest.mark.parametrize("event", [QEvent.KeyPress, QEvent.InputMethod, QEvent.Wheel])
+def test_direct_input_crossing_background_deadline_waits_for_quiet(startup, event):
+    window, editor, timer, clock, advance, callback = startup
+    window._is_streaming = True
+    timer._reload_idle_ms = lambda: 0
+    deadline = timer.MAX_WAIT_MS
+    clock.now = deadline - 10
+    assert not timer.eventFilter(editor, QEvent(event))
+    advance(deadline)
+    callback.assert_not_called()
+    assert timer.interval() == timer.QUIET_MS - 10
+    advance(deadline + timer.QUIET_MS - 10)
+    callback.assert_called_once_with()
+
+
+def test_continuous_input_cannot_starve_startup_maintenance(startup):
+    _, editor, timer, clock, advance, callback = startup
+    deadline = timer.INPUT_MAX_WAIT_MS
+    clock.now = deadline - 20
+    timer.eventFilter(editor, QEvent(QEvent.InputMethod))
+    advance(deadline - 1)
+    assert timer.interval() == 1
+    callback.assert_not_called()
+    advance(deadline)
+    callback.assert_called_once_with()
+
+
 def test_no_activity_collects_once_and_releases_timer(startup, qtbot):
     _, _, timer, _, advance, callback = startup
     with qtbot.waitSignal(timer.destroyed):

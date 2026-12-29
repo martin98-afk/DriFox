@@ -10,6 +10,7 @@ from PyQt5.QtCore import QObject, Qt, pyqtSignal, pyqtSlot
 from PyQt5.QtWidgets import QApplication, QLabel, QVBoxLayout, QWidget
 
 from drifox_zero.loaders._stdio_service import StdioLifetime
+from drifox_zero.loaders.process_service import ServiceError
 from drifox_zero.loaders.stdio_ui import ViewProcess, ViewSpec, bindings, key
 
 from .stdio_controls import render
@@ -24,13 +25,16 @@ class Session(QObject):
         self.lifetime = StdioLifetime()
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stdio-ui")
         self.state, self.rows = {}, {}
+        self.input_keys = set()
         self.dirty = set()
         self.current = self.candidate = self.native = None
         self.closed = self.busy = False
         self.ticket = self.generation = 0
         self.queue = deque()
+        self.paused = False
         self.error = ""
-        self.finished.connect(self.receive, Qt.QueuedConnection)
+        self.reload_error = ""
+        self.finished.connect(self.receive)
         card.destroyed.connect(self.close)
         group.sessions.add(self)
         self.reload()
@@ -51,6 +55,11 @@ class Session(QObject):
             return
         if event not in ("change", "click", "submit"):
             raise ValueError("未知事件")
+        tail = self.queue[-1] if self.queue else {}
+        merge = event == "change" and tail.get("event") == "change" and tail["id"] == name
+        if not merge and len(self.queue) >= 32:
+            self.fail("Busy")
+            return
         try:
             item = {"type": "event", "id": key(name), "event": event, "patch": bindings(patch)}
             if patch:
@@ -63,17 +72,16 @@ class Session(QObject):
             self.fail("InvalidBinding")
             return
         # 排队时冻结用户输入，不能把后一个输入冒充为前一次点击的值。
-        item["inputs"] = {k: self.state[k] for k in self.input_keys if k in self.state}
         if self.native:
-            item["inputs"] = self.state.copy()
-        tail = self.queue[-1] if self.queue else {}
-        if event == "change" and tail.get("event") == "change" and tail["id"] == name:
+            self.input_keys.update(patch)
+        item["inputs"] = {k: self.state[k] for k in self.input_keys if k in self.state}
+        if merge:
             self.queue[-1] = item
-        elif len(self.queue) >= 32:
-            self.fail("Busy")
-            return
         else:
             self.queue.append(item)
+        if len(self.queue) >= 32:
+            self.paused = True
+            card.setEnabled(False)
         self.dispatch()
 
     def dispatch(self):
@@ -82,7 +90,7 @@ class Session(QObject):
         self.busy = True
         item = self.queue.popleft()
         ticket = item.pop("ticket", None)
-        self.dirty.clear()
+        self.dirty = {k for pending in self.queue for k in pending.get("patch", {})}
         item["state"] = self.state | item.pop("inputs", {})
         self.executor.submit(self.run, ticket, item)
 
@@ -101,11 +109,20 @@ class Session(QObject):
                 )
             if process is None:
                 raise RuntimeError("尚无可用视图进程")
+            if self.native is not None:
+                self.native.check_grant(group.path)
             result = process.send(item)
+        except ServiceError as exc:
+            error = type(exc).__name__
         except Exception as exc:
             error = type(exc).__name__
+            if ticket is None and process is not None:
+                # 超时、协议错位或授权撤回之后，不能再读该连接，也不能重放有副作用的点击。
+                process.close()
         if not self.closed:
             self.finished.emit((ticket, result, image, error))
+        elif image is not None:
+            image[1].cleanup()
 
     def fail(self, error):
         self.error = error
@@ -117,23 +134,34 @@ class Session(QObject):
 
     @pyqtSlot(object)
     def receive(self, outcome):
+        ticket, result, image, error = outcome
         card = self.card()
         if self.closed or card is None or sip.isdeleted(card):
+            if image is not None:
+                image[1].cleanup()
             self.close()
             return
-        ticket, result, image, error = outcome
         mount = ticket is not None
         try:
             if mount and ticket != self.ticket:
                 return
             if error:
+                if mount:
+                    self.reload_error = error
+                elif error != ServiceError.__name__:
+                    self.current = None
+                    self.queue = deque(item for item in self.queue if item["type"] == "mount")
+                    card.setEnabled(False)
+                    self.paused = False
                 self.fail(error)
                 return
             self.group.check_live()
             before = self.state
             patch = {k: v for k, v in result.get("patch", {}).items() if k not in self.dirty}
             state = bindings(result.get("defaults", {}) | before | patch)
-            changed = {k: v for k, v in state.items() if k not in before or v != before[k] or type(v) is not type(before[k])}
+            changed = {
+                k: v for k, v in state.items() if k not in before or v != before[k] or type(v) is not type(before[k])
+            }
             if self.group.spec.view == "appkit":
                 if self.native is None:
                     from .appkit_view import AppKitView
@@ -147,27 +175,38 @@ class Session(QObject):
                     self.native = native
                 elif changed:
                     self.native.patch(changed)
-                self.input_keys = set()
             else:
                 rows = {r["id"]: r for r in result["controls"]} if mount else self.rows
                 render(card, self, rows, state, changed, mount=mount)
                 self.rows = rows
-                self.input_keys = {r["bind"] for r in rows.values() if r["type"] in ("input", "textarea", "number", "checkbox")}
+                self.input_keys = {
+                    r["bind"] for r in rows.values() if r["type"] in ("input", "textarea", "number", "checkbox")
+                }
             self.state = state
             if mount:
                 prior, self.current, self.candidate = self.current, self.candidate, None
                 if prior:
                     self.executor.submit(prior.close)
+                if prior is None:
+                    card.setEnabled(not self.paused)
                 self.generation = ticket
-            if mount or self.error != "ReloadFailed":
+                self.reload_error = ""
+            if mount or not self.reload_error:
                 self.error = ""
                 card.status.hide()
         except Exception as exc:
+            if mount:
+                self.reload_error = type(exc).__name__
             self.fail(type(exc).__name__)
         finally:
+            if image is not None:
+                self.executor.submit(image[1].cleanup)
             if self.candidate:
                 self.executor.submit(self.candidate.close)
                 self.candidate = None
+            if self.paused and len(self.queue) < 16:
+                self.paused = False
+                card.setEnabled(True)
             self.busy = False
             self.dispatch()
 
@@ -180,6 +219,7 @@ class Session(QObject):
         self.group.sessions.discard(self)
         if self.native is not None:
             self.native.close()
+
         # 已在启动的进程可能稍后才返回，回收排在它之后，Qt 不 join。
         def retire():
             for process in (self.current, self.candidate):
@@ -203,7 +243,7 @@ class Card(QWidget):
         layout.setContentsMargins(14, 14, 14, 14)
         layout.setSpacing(10)
         self.status = QLabel("正在连接插件…", self)
-        self.status.setTextFormat(Qt.PlainText)
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
         if self.group.spec.view == "controls":
@@ -219,7 +259,8 @@ class Views:
         self.name, self.path, self.spec, self.info = name, path, spec, info
         self.sessions = set()
         self.closed = False
-        QApplication.instance().aboutToQuit.connect(self.close)
+        if app := QApplication.instance():
+            app.aboutToQuit.connect(self.close)
 
     def check_live(self):
         if self.closed or (self.info is not None and (self.info.load_blocked or self.info.disabled_by_user)):
@@ -227,6 +268,8 @@ class Views:
 
     def authorize(self):
         self.check_live()
+        if verify := getattr(self.info, "verify_ui_grant", None):
+            verify()
         if getattr(self.info, "_manifest_revision", None) and not self.info.manifest_matches_disk():
             raise PermissionError("界面清单已改变")
 
@@ -245,8 +288,9 @@ class Views:
             return
         self.closed = True
         try:
-            QApplication.instance().aboutToQuit.disconnect(self.close)
-        except (RuntimeError, TypeError, AttributeError):
+            if app := QApplication.instance():
+                app.aboutToQuit.disconnect(self.close)
+        except RuntimeError, TypeError, AttributeError:
             pass
         for session in tuple(self.sessions):
             session.close()
@@ -268,7 +312,8 @@ def mount(registry, name, path, manifest, info):
             session.reload()
     else:
         if registry.is_loaded(name) or any(
-            name in table for table in (registry._windows, registry._floating_cards, registry._sidebar_items, registry._welcome_tabs)
+            name in table
+            for table in (registry._windows, registry._floating_cards, registry._sidebar_items, registry._welcome_tabs)
         ):
             raise ValueError("视图标识冲突")
         group = registry._isolated_ui[name] = Views(name, path, spec, info)

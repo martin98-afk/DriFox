@@ -1,0 +1,200 @@
+"""使用隔离目录、虚构令牌和进程间屏障复现同机续期竞争。"""
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from drifox_zero.sdk import OAuthCache
+from plugins.foundation.utils import oauth_cache
+
+ROOT = Path(__file__).resolve().parents[2]
+PROVIDERS = ROOT / "plugins/system-providers/providers"
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, PROVIDERS / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.fixture(autouse=True)
+def isolated(tmp_path, monkeypatch):
+    monkeypatch.setenv("DRIFOX_DATA_DIR", str(tmp_path))
+
+
+def test_isolated_directory_does_not_read_login_from_installed_app(tmp_path, monkeypatch):
+    monkeypatch.setattr(oauth_cache, "installed_data_dir", lambda: pytest.fail("不应访问真实账户"))
+    cache = OAuthCache("openai_codex_oauth")
+    cache.put("seed", access_token="isolated")
+    assert cache.directory.is_relative_to(tmp_path)
+    assert not OAuthCache("anthropic_oauth").get("seed")
+    assert not cache.get("other")
+
+
+def test_development_imports_only_matching_newer_login(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("DRIFOX_DATA_DIR")
+    installed = tmp_path / "installed"
+    monkeypatch.setattr(oauth_cache, "installed_data_dir", lambda: installed)
+    dev = OAuthCache("openai_codex_oauth")
+    legacy = tmp_path / ".drifox/openai_codex_oauth/cache"
+    legacy.mkdir(parents=True)
+    file = legacy / dev.path("seed").name
+    old = dict(access_token="old", refresh_token="rotated", issued_at=2, account_id="one")
+    file.write_bytes(json.dumps(old).encode())
+    assert dev.get("different") == {}
+    assert dev.get("seed") == old
+    monkeypatch.setattr(oauth_cache, "get_app_data_dir", lambda: installed)
+    packaged = OAuthCache("openai_codex_oauth")
+    assert packaged.get("seed") == old
+    packaged.put("seed", access_token="latest", refresh_token="latest-rt", issued_at=3)
+    assert dev.get("seed")["refresh_token"] == "latest-rt"
+    file.write_bytes(json.dumps(dict(old, issued_at=4, account_id="wrong")).encode())
+    assert dev.get("seed")["account_id"] == "one"
+    assert dev.get("seed")["access_token"] == "latest"
+    if os.name == "posix":
+        assert dev.path("seed").stat().st_mode & 0o777 == 0o600
+
+
+def test_atomic_replace_failure_preserves_previous_generation(monkeypatch):
+    cache = OAuthCache("test_oauth")
+    cache.put("seed", refresh_token="first")
+
+    def fail(*args):
+        raise OSError("no space")
+
+    monkeypatch.setattr(os, "replace", fail)
+    with pytest.raises(OSError):
+        cache.put("seed", refresh_token="second")
+    assert cache.get("seed")["refresh_token"] == "first"
+    assert not list(cache.directory.glob(".oauth-*"))
+
+
+@pytest.mark.parametrize("name", ["openai_codex", "kimi_coding", "xai", "anthropic"])
+def test_rotations_follow_the_original_config_across_reload(name, monkeypatch):
+    cfg = {"API_KEY": "seed"}
+    calls = []
+
+    def exchange(url, **kwargs):
+        body = kwargs.get("form_body") or kwargs["json_body"]
+        calls.append(body["refresh_token"])
+        return 200, {"access_token": f"at{len(calls)}", "refresh_token": f"rt{len(calls)}", "expires_in": 60}
+
+    for cycle in (1, 2):
+        mod = load(name + "_oauth")
+        oa = mod._shared()
+        monkeypatch.setattr(oa, "request_json", exchange)
+        oa.cache_put(name, "seed", expires_at=1, account_id="keep")
+        assert mod._authorization(cfg) == f"Bearer at{cycle}"
+        assert mod._authorization(cfg) == f"Bearer at{cycle}"
+        assert mod._force_refresh(cfg)
+        assert oa.cache_get(name, "seed")["account_id"] == "keep"
+    assert calls == ["seed", "rt1"]
+    assert cfg == {"API_KEY": "seed"}
+
+
+def test_rejection_does_not_repeat_or_disclose_the_response(monkeypatch):
+    mod = load("openai_codex_oauth")
+    oa = mod._shared()
+    cfg = {"API_KEY": "seed"}
+    calls = []
+
+    def reject(*args, **kwargs):
+        calls.append(1)
+        return 401, {"error": {"code": "refresh_token_reused", "message": "secret-value"}}
+
+    monkeypatch.setattr(oa, "request_json", reject)
+    oa.cache_put("openai_codex", "seed", refresh_token="rotated", account_id="one")
+    with pytest.raises(RuntimeError, match="refresh_token_reused") as failure:
+        mod._get_entry(cfg)
+    assert "secret-value" not in str(failure.value)
+    assert mod._account_id_header(cfg) is None
+    assert mod._force_refresh(cfg) is False
+    assert calls == [1]
+    entry = oa.cache_get("openai_codex", "seed")
+    assert entry["refresh_token"] == "rotated"
+    assert "secret-value" not in str(entry)
+
+
+def test_failed_early_refresh_preserves_still_live_access(monkeypatch):
+    mod = load("openai_codex_oauth")
+    oa = mod._shared()
+    cfg = {"API_KEY": "seed"}
+    monkeypatch.setattr(oa, "request_json", lambda *a, **k: (503, {}))
+    oa.cache_put("openai_codex", "seed", access_token="alive", issued_at=1, expires_at=time.time() + 120)
+    assert mod._authorization(cfg) == "Bearer alive"
+    assert not mod._force_refresh(cfg)
+    oa.cache_put("openai_codex", "seed", expires_at=1)
+    assert mod._authorization(cfg) == ""
+
+
+def test_codebuddy_daily_save_cannot_revert_foreground_refresh():
+    mod = load("codebuddy")
+    entry = mod._cache_put("seed", "old", uid="one")
+    seen = []
+
+    def refresh(key):
+        seen.append(key)
+        return dict(access_token="new", refresh_token=f"rotated-{len(seen)}")
+
+    auth = SimpleNamespace(refresh=refresh)
+    for _ in range(2):
+        mod._STORE.put("seed", expires_at=1)
+        mod._exchange_access_token("seed", auth=auth)
+        entry["daily"] = {"done": True}
+        mod._save_entry(entry)
+    assert seen == ["seed", "rotated-1"]
+    assert mod._cache_get("seed")["rotated_refresh_token"] == "rotated-2"
+    assert mod._cache_get("seed")["daily"]["done"]
+    assert not mod._cache_path("rotated-1").exists()
+
+
+def test_copilot_forced_renewal_is_visible_to_both_clients(monkeypatch):
+    first, second = load("github_copilot"), load("github_copilot")
+    first._STORE.put("gh", copilot_token="old", issued_at=1, expires_at=time.time() + 900)
+    auth = SimpleNamespace(fetch_copilot_token=lambda key: {"token": "new"})
+    monkeypatch.setattr(first, "_load_auth_module", lambda: auth)
+    assert second._exchange_copilot_token("gh") == "old"
+    assert first._force_refresh({"API_KEY": "gh"})
+    assert second._exchange_copilot_token("gh") == "new"
+
+
+def test_concurrent_processes_refresh_once(tmp_path):
+    script = """
+import os, time
+from pathlib import Path
+from drifox_zero import configure
+configure(Path.cwd())
+from tests.plugins.test_oauth_renewal import load
+mod = load("openai_codex_oauth")
+root = Path(os.environ["DRIFOX_DATA_DIR"])
+def exchange(url, **kwargs):
+    assert kwargs["form_body"]["refresh_token"] == "seed"
+    (root / "exchanged").touch(exist_ok=False)
+    time.sleep(0.25)
+    return 200, dict(access_token="shared", refresh_token="rotated", expires_in=3600)
+mod._shared().request_json = exchange
+(root / ("waiting-" + str(os.getpid()))).touch()
+end = time.monotonic() + 12
+while len(list(root.glob("waiting-*"))) < 2:
+    assert time.monotonic() < end
+    time.sleep(0.01)
+assert mod._authorization({"API_KEY":"seed"}) == "Bearer shared"
+"""
+    children = [subprocess.Popen([sys.executable, "-c", script], cwd=ROOT) for _ in range(2)]
+    try:
+        assert [p.wait(timeout=25) for p in children] == [0, 0]
+    finally:
+        for p in children:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+    assert OAuthCache("openai_codex_oauth").get("seed")["refresh_token"] == "rotated"

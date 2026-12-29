@@ -79,8 +79,9 @@ def test_long_shared_card_reuses_band_during_window_resize(qapp):
         rows = view._surface_height()
         assert height * 1.5 <= rows <= height * 2
         heights.append(rows)
-    assert len(set(heights)) <= 2
-    assert heights[0] < 1600
+    assert set(heights) == {1600}
+    window.resize(1200, 768)
+    assert view._surface_height() == 1400
     assert view.height() == 45000
     view.height = lambda: 580
     assert view._surface_height() == 580

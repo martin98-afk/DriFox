@@ -19,8 +19,10 @@ def _card_font_px() -> int:
 
 
 def theme() -> str:
-    from .....utils.design_tokens import Animations
+    from .....utils.design_tokens import Animations, Colors
 
+    # 选模可先于其他设置卡创建。让实底和文字从同一份当前主题取色。
+    Colors.refresh()
     motion = "1" if Animations.motion_enabled() else "0"
     transitions = "" if motion == "1" else (
         "body *,body *::before,body *::after { transition:none !important; animation:none !important }"
@@ -97,7 +99,11 @@ header { display:grid; align-items:center; height:2.6em; border-bottom:1px solid
 .arrow { font-size:.83em; color:var(--muted); transition:transform var(--hover-ms) ease-out }
 [aria-expanded=false] .arrow { transform:rotate(-90deg) }
 #pinned { padding-left:6px; color:var(--blue) }
-.count { margin-left:0 }
+.count { margin-left:0; flex:none; font-variant-numeric:tabular-nums; font-size:.8em;
+  padding:1px 6px; border-radius:var(--r-control); background:var(--over);
+  transition:color var(--hover-ms) ease-out, background-color var(--hover-ms) ease-out }
+.group[aria-expanded=false] .count { color:var(--blue); background:var(--picked) }
+@media (prefers-reduced-motion:reduce) { .group .count,.group .arrow { transition:none } }
 .rows { padding:2px 0 4px }
 .windowed .rows { position:relative; padding:0 }
 .windowed .model { position:absolute; left:0; height:2.1em }
@@ -179,6 +185,13 @@ body:not(.tight) .action span, .setup .action span { display:inline }
 .action:hover { background:var(--picked); color:var(--blue) }
 footer > label { flex:1; min-width:0; padding-right:6px; color:var(--muted) }
 footer > label { transition:border-color var(--hover-ms) ease-out,box-shadow var(--hover-ms) ease-out }
+/* 组合输入沿用焦点色，仅在输入框下缘提示仍在组词，不移动列表和按钮。 */
+footer > label { position:relative }
+footer > label::after { content:""; position:absolute; pointer-events:none; bottom:0; left:8px;
+  right:8px; height:2px; border-radius:1px; background:var(--blue);
+  transform:scaleX(0); transform-origin:left; transition:transform var(--hover-ms) ease-out }
+footer > label.composing::after { transform:scaleX(1) }
+@media (prefers-reduced-motion:reduce) { footer > label::after { transition:none } }
 footer > label:focus-within { border-color:var(--blue); box-shadow:0 0 0 3px var(--picked); color:var(--blue) }
 input { flex:1; outline:none; width:100%; height:100%; color:var(--ink) }
 input::placeholder { color:var(--muted) }
@@ -514,9 +527,34 @@ function mountRows(fromTop = false) {
     }
   }
 }
+// 虚拟行的高度和起点已由滚动窗口测过。方向键每帧只读一次滚动位置，
+// 分组切换或字体变化沿用 rowLayout 的失效时机。短列表仍逐行测量实际行高。
+function keySection(group) {
+  if (!windowed) return null;
+  if (!rowLayout) rowLayout = measureRows(list.scrollTop);
+  const section = rowLayout.sections.find(s => s.g === group);
+  if (section) section.inset ??= group.head.offsetHeight;
+  return section;
+}
 function reveal(item, center) {
   const g = item.group;
   if (g.body.hidden || g.section.hidden || item.index < 0) return;
+  const section = !center && keySection(g);
+  if (section) {
+    const top = section.top + item.index * section.step;
+    const layout = rowLayout;
+    // 同帧连键时，读取 scrollTop 也会强制上一行的样式落地。移动滚动条时立即失效。
+    if (layout.keyScroll == null) {
+      layout.keyScroll = list.scrollTop;
+      requestAnimationFrame(() => { layout.keyScroll = null; });
+    }
+    const offset = top - layout.keyScroll;
+    if (offset >= section.inset && offset + section.step <= layout.height) return false;
+    layout.keyScroll = null;
+    list.scrollTop = offset < section.inset ? Math.floor(top - section.inset)
+      : Math.ceil(top + section.step - layout.height);
+    return true;
+  }
   const area = list.getBoundingClientRect(), box = g.body.getBoundingClientRect();
   const row = windowed ? null : item.node.getBoundingClientRect();
   const height = row ? row.height : box.height / g.matches.length;
@@ -545,32 +583,42 @@ function point(item, ensureVisible = true, fromTop = false) {
 function matchGroup(g, query, terms) {
   if (g.query === query) return g.matches;
   const modelTerms = terms.filter(term => !g.name.includes(term));
+  // 在原查询后继续输入只会缩小范围，未命中行的 index 已为 -1。
+  const candidates = g.query && query.startsWith(g.query) ? g.matches : g.rows;
   const matches = [];
-  for (const item of g.rows) {
+  let changed = !g.matches;
+  for (const item of candidates) {
     const show = modelTerms.length === 0 || (modelTerms.length === 1
       ? item.key.includes(modelTerms[0]) : modelTerms.every(term => item.key.includes(term)));
     const index = show ? matches.length : -1;
-    if (windowed && item.node && index >= 0 && item.index !== index) item.node.style.top = (index * 2.1) + 'em';
-    item.index = index;
     if (show) matches.push(item);
+    if (item.index === index) continue;
+    changed = true;
+    item.index = index;
+    if (windowed && item.node && index >= 0) item.node.style.top = (index * 2.1) + 'em';
     if (!windowed && item.node.hidden === show) item.node.hidden = !show;
   }
   g.query = query;
-  return matches;
+  return changed ? matches : g.matches;
 }
+let foldedPosition = null;
 function filter(reset, center = false) {
-  rowLayout = null;
+  if (rowLayout) rowLayout.keyScroll = null;
+  if (reset) foldedPosition = null;
+  let changed = !reset || center || !reportedH || !groups.length;
   const query = input.value.trim().toLowerCase();
   const terms = query.split(/\s+/);
   const clear = byId('clear'), count = byId('count'), empty = byId('empty');
   if (clear.hidden !== !input.value) clear.hidden = !input.value;
-  visible = [];
   let total = 0;
   for (const g of groups) {
+    const matches = matchGroup(g, query, terms);
+    total += matches.length;
+    if (reset && matches === g.matches && !g.body.hidden) continue;
+    changed = true;
     if (reset && g.body.hidden) g.body.hidden = false;
     const expanded = String(!g.body.hidden);
     if (g.head.getAttribute('aria-expanded') !== expanded) g.head.setAttribute('aria-expanded', expanded);
-    const matches = matchGroup(g, query, terms);
     if (windowed) {
       for (const item of g.mounted) {
         if (item.index < 0 || g.body.hidden) {
@@ -581,10 +629,15 @@ function filter(reset, center = false) {
     }
     g.matches = matches;
     g.range = null;
-    if (!g.body.hidden) for (const item of matches) visible.push(item);
     if (g.section.hidden !== !matches.length) g.section.hidden = !matches.length;
     if (g.count.textContent !== String(matches.length)) g.count.textContent = matches.length;
-    total += matches.length;
+  }
+  if (changed) {
+    rowLayout = null;
+    visible = [];
+    for (const g of groups) {
+      if (!g.body.hidden) for (const item of g.matches) visible.push(item);
+    }
   }
   // 相同结果不重建计数节点。输入框保留焦点，只有筛选状态切换才改变底色。
   if (count.textContent !== String(total)) count.textContent = total;
@@ -595,14 +648,32 @@ function filter(reset, center = false) {
     if (reset) list.scrollTop = 0;
     reveal(selected, true);
   }
-  point(query && reset ? visible[0] : null, false, fromTop);
-  if (fromTop) list.scrollTop = 0;
+  // 连续输入同一批模型的公共前缀时复用当前视口；滚离首屏后继续输入仍回到首个结果。
+  const target = query && reset ? visible[0] || null : null;
+  if (changed || active !== target || (visible.length && list.scrollTop !== 0)) {
+    point(target, false, fromTop);
+    if (fromTop) list.scrollTop = 0;
+  }
   syncHeader();
-  reportHeight();
+  if (changed) reportHeight();
 }
 function fold(group) {
   if (!group) return;
-  group.body.hidden = !group.body.hidden;
+  const previous = foldedPosition;
+  foldedPosition = null;
+  if (group.body.hidden) {
+    const resume = previous?.group === group && list.scrollTop === previous.at;
+    group.body.hidden = false;
+    if (resume) list.scrollTop = previous.scrollTop;
+  } else {
+    // 收起吸顶分组时先把滚动位置退到其自然起点，避免原偏移直接落在下一组中段。
+    const box = group.section.getBoundingClientRect(), top = list.getBoundingClientRect().top;
+    const pinned = box.top < top && box.bottom > top;
+    const scrollTop = list.scrollTop;
+    if (pinned) list.scrollTop = Math.round(scrollTop + box.top - top);
+    group.body.hidden = true;
+    if (pinned) foldedPosition = {group, scrollTop, at:list.scrollTop};
+  }
   filter(false);
 }
 function providerInitial(name) {
@@ -711,7 +782,7 @@ window.renderPicker = function(revision, providers, reset, emptyProvider, epoch,
     updateSelection(revision, selection);
     if (!reset) return;
   }
-  if (reset) input.value = '';
+  if (reset) { setComposing(false); input.value = ''; }
   const wasEmpty = !groups.length;
   if (providers) {
     selected = null;
@@ -751,13 +822,30 @@ function focusPicker() {
   const target = groups.length ? input : list.querySelector('#empty button');
   if (target) target.focus();
 }
-input.oninput = () => filter(true);
-byId('clear').onclick = () => {input.value = ''; filter(true); input.focus()};
+// 拼音中间态可能没有匹配项。保持当前列表、键盘目标和滚动位置，提交时一次筛选。
+let composing = false;
+function setComposing(value) {
+  if (composing === value) return;
+  composing = value;
+  input.parentNode.classList.toggle('composing', value);
+}
+input.addEventListener('compositionstart', () => setComposing(true));
+input.addEventListener('compositionend', () => {
+  if (!composing) return;
+  setComposing(false);
+  if (input.value.trim().toLowerCase() !== groups[0]?.query) filter(true);
+});
+input.oninput = e => { if (!composing && !e?.isComposing) filter(true); };
+byId('clear').onclick = () => {setComposing(false); input.value = ''; filter(true); input.focus()};
 byId('close').onclick = () => api.dismiss();
 byId('add').onclick = () => api.create();
 byId('params').onclick = () => api.params();
 pinned.onclick = () => fold(stuck);
-list.onscroll = () => {syncHeader(); mountRows()};
+list.onscroll = () => {
+  if (rowLayout) rowLayout.keyScroll = null;
+  syncHeader();
+  mountRows();
+};
 window.onresize = layout;
 list.onmouseover = e => {
   const help = e.target.closest('.help, .name .text');
@@ -773,7 +861,7 @@ list.onmouseover = e => {
 };
 list.onmouseout = () => { tip.hidden = true };
 document.onkeydown = e => {
-  if (e.isComposing || !api) return;
+  if (e.isComposing || (composing && e.target === input) || !api) return;
   // 参数页的方向键、回车和斜杠归当前控件。Esc 先收起菜单，再返回原搜索。
   if (document.body.classList.contains('in-params')) {
     if (e.key === 'Escape') {
@@ -799,8 +887,10 @@ document.onkeydown = e => {
     else if (e.key.startsWith('Page')) {
       // 翻页留出吸顶标题和一行上下文，首尾停止。方向键仍可循环，Home/End 留给输入框。
       const group = current.group;
-      const height = group.body.getBoundingClientRect().height / group.matches.length;
-      const size = Math.max(1, Math.floor((list.clientHeight - group.head.offsetHeight) / (height || 1)) - 1);
+      const section = keySection(group);
+      const height = section ? section.step : group.body.getBoundingClientRect().height / group.matches.length;
+      const room = section ? rowLayout.height - section.inset : list.clientHeight - group.head.offsetHeight;
+      const size = Math.max(1, Math.floor(room / (height || 1)) - 1);
       point(visible[Math.max(0, Math.min(visible.length - 1, i + step * size))]);
     } else point(visible[(i + step + visible.length) % visible.length]);
   } else if (e.key === 'Enter' && e.target === input && active) {

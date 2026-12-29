@@ -59,6 +59,10 @@ def _render_error(msg: str) -> str:
         ".cl-status .cl-retry{font:inherit;color:var(--accent-text);background:transparent;"
         "cursor:pointer;border:1px solid currentColor;border-radius:8px;padding:5px 12px}"
         ".cl-status .cl-retry:hover,.cl-status .cl-retry:focus-visible{background:var(--accent-soft-strong)}"
+        ".cl-status .cl-retry:focus-visible{outline:2px solid currentColor;outline-offset:2px}"
+        ".cl-status .cl-retry:active{background:var(--accent-border-weak)}"
+        "html:not([data-reduce-motion]) .cl-status .cl-retry{transition:background-color 120ms ease-out}"
+        "@media(prefers-reduced-motion:reduce){.cl-status .cl-retry{transition:none!important}}"
         "</style>"
         f'<div class="cl-status" role="status"><span>{escape(msg)}</span>'
         f'<button type="button" class="cl-retry context-tag" data-type="{RETRY_ACTION}" '
@@ -75,7 +79,7 @@ def _render_body(releases: list) -> str:
 
     - radio 作为 .changelog-shell 的前置兄弟节点，供 ``#cl-rN:checked ~`` 联动
     - <label for=cl-rN> 点击切换 checked（浏览器原生行为，无需 JS）
-    - 高亮 / 详情显示规则按版本数动态生成（≤20 条 × 2）
+    - 高亮 / 详情显示规则按版本数动态生成（≤20 条）
     """
     items = []
     bodies = []
@@ -85,33 +89,35 @@ def _render_body(releases: list) -> str:
     for i, r in enumerate(shown):
         tag = escape(r.get("tag_name") or r.get("name") or f"v{i + 1}")
         date = escape((r.get("published_at") or "")[:10])
+        date_html = f'<div class="ver-date">{date}</div>' if date else ""
         body_html = r.get("body_html") or "<em>无更新说明</em>"
         checked = " checked" if i == 0 else ""
-        radios.append(
-            f'<input type="radio" name="cl-radio" id="cl-r{i}" '
-            f'class="cl-radio"{checked}>'
-        )
+        radios.append(f'<input type="radio" name="cl-radio" id="cl-r{i}" class="cl-radio"{checked}>')
         items.append(
             f'<li class="changelog-version">'
-            f'<label for="cl-r{i}">'
+            f'<label for="cl-r{i}" title="{tag}">'
             f'<div class="ver-tag">{tag}</div>'
-            f'<div class="ver-date">{date}</div></label></li>'
+            f"{date_html}</label></li>"
         )
-        bodies.append(
-            f'<div class="changelog-body cl-b{i}">{body_html}</div>'
-        )
+        bodies.append(f'<div class="changelog-body cl-b{i}">{body_html}</div>')
         css_rules.append(
             f'#cl-r{i}:checked ~ .changelog-versions label[for="cl-r{i}"] '
-            f'{{ background: var(--accent-soft-strong); border-left-color: var(--accent-text); }}'
+            "{ background: var(--accent-soft-strong); color: var(--accent-text); }"
         )
         css_rules.append(
-            f'#cl-r{i}:checked ~ .changelog-detail .cl-b{i} {{ display: block; }}'
+            f'#cl-r{i}:checked ~ .changelog-versions label[for="cl-r{i}"]::before '
+            "{ transform: scaleY(1); opacity: 1; }"
         )
+        css_rules.append(
+            f'#cl-r{i}:focus-visible ~ .changelog-versions label[for="cl-r{i}"] '
+            "{ outline: 2px solid var(--accent-text); outline-offset: -2px; }"
+        )
+        css_rules.append(f"#cl-r{i}:checked ~ .changelog-detail .cl-b{i} {{ display: block; }}")
 
     return (
         f"<style>{_CHANGELOG_CSS}" + "\n" + "\n".join(css_rules) + "</style>"
-        '<div class="changelog-shell">'
-        f'{"".join(radios)}'
+        '<div class="changelog-shell" role="group" aria-label="更新日志">'
+        f"{''.join(radios)}"
         f'<ul class="changelog-versions">{"".join(items)}</ul>'
         f'<div class="changelog-detail">{"".join(bodies)}</div>'
         "</div>"
@@ -122,58 +128,109 @@ def _render_body(releases: list) -> str:
 # 版本切换纯 CSS：.cl-bN 默认隐藏，由动态生成的 :checked 规则控制显示（见 _render_body）
 _CHANGELOG_CSS = f"""
 .changelog-shell {{
+    position: relative;
     display: flex;
-    gap: 12px;
+    gap: 16px;
     margin-top: 6px;
-    min-height: 200px;
+    align-items: flex-start;
 }}
-.changelog-versions {{
-    list-style: none;
-    padding: 0;
+/* 保留原生单选组的键盘焦点，指示线和焦点环绘制在对应的版本标签上。 */
+.changelog-shell .cl-radio {{
+    position: absolute;
+    width: 1px;
+    height: 1px;
     margin: 0;
-    min-width: 130px;
-    max-width: 160px;
-    border-right: 1px solid var(--accent-border-weak);
-    overflow-y: auto;
-    max-height: calc(100vh - 24px);
+    opacity: 0;
+    pointer-events: none;
 }}
-.changelog-version {{
-    margin-bottom: 2px;
+.changelog-shell .changelog-versions {{
+    list-style: none;
+    padding: 0 8px 0 0;
+    margin: 0;
+    flex: 0 0 132px;
+    min-width: 0;
+    border-right: 1px solid var(--border);
+    overflow: auto;
+    max-height: 360px;
 }}
+.changelog-versions .changelog-version {{
+    margin: 0;
+    padding: 0;
+}}
+.changelog-version + .changelog-version {{ margin-top: 3px; }}
 .changelog-version label {{
     display: block;
-    padding: 6px 10px 6px 8px;
-    border-left: 2px solid transparent;
+    position: relative;
+    color: var(--text-secondary);
+    padding: 8px 12px;
     cursor: pointer;
-    border-radius: 6px;
-    transition: background-color 0.15s ease;
+    border-radius: 8px;
+}}
+.changelog-version label::before {{
+    content: "";
+    position: absolute;
+    left: 3px;
+    top: 50%;
+    margin-top: -8px;
+    height: 16px;
+    width: 3px;
+    border-radius: 2px;
+    background: var(--accent-text);
+    transform: scaleY(.35);
+    opacity: 0;
 }}
 .changelog-version label:hover {{
     background: var(--accent-soft);
+    color: var(--text);
+}}
+html:not([data-reduce-motion]) .changelog-version label {{
+    transition: background-color 120ms ease-out, color 120ms ease-out;
+}}
+html:not([data-reduce-motion]) .changelog-version label::before {{
+    transition: transform 120ms ease-out, opacity 120ms ease-out;
+}}
+@media (prefers-reduced-motion: reduce) {{
+    .changelog-version label, .changelog-version label::before {{ transition: none !important; }}
 }}
 .changelog-version .ver-tag {{
     font-weight: 600;
-    color: var(--accent-text);
     font-size: {_TAG_FONT_PX}px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }}
 .changelog-version .ver-date {{
     font-size: {_TINY_FONT_PX}px;
-    opacity: 0.78;
+    color: var(--text-secondary);
     margin-top: 2px;
 }}
 .changelog-detail {{
     flex: 1;
     min-width: 0;
-    overflow-y: auto;
-    max-height: calc(100vh - 24px);
-    padding-right: 4px;
+    overflow: auto;
+    max-height: 360px;
+    padding: 4px 4px 4px 0;
+    overflow-wrap: anywhere;
 }}
+.changelog-body > :first-child {{ margin-top: 0; }}
+.changelog-body > :last-child {{ margin-bottom: 0; }}
 .changelog-body h1, .changelog-body h2, .changelog-body h3 {{
     color: var(--accent-text);
     margin-top: 0;
 }}
 .changelog-body img {{ max-width: 100%; }}
-/* 默认全隐藏，由 _render_body 动态生成的 :checked 规则显示选中项 */
 .changelog-body {{ display: none; }}
-.cl-radio {{ display: none; }}
+@media (max-width: 460px) {{
+    .changelog-shell {{ flex-direction: column; align-items: stretch; gap: 8px; }}
+    .changelog-shell .changelog-versions {{
+        display: flex;
+        flex: none;
+        gap: 4px;
+        padding: 0;
+        border: 0;
+        overflow-x: auto;
+    }}
+    .changelog-versions .changelog-version {{ flex: 0 0 112px; min-width: 0; margin: 0; }}
+    .changelog-detail {{ flex: none; }}
+}}
 """

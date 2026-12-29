@@ -216,7 +216,7 @@ def test_long_draft_tail_edits_no_full_copy(qtbot, monkeypatch):
     assert snapshots[-1] == prefix
     assert not calls
 
-    # 文首改动和带胶囊的尾删必须重新读取，避免将展开后的长度当作文档偏移。
+    # 非 BMP 草稿文首改动和触及胶囊边界的尾删必须重新读取，避免将展开后的长度当作文档偏移。
     edit.moveCursor(QTextCursor.Start)
     edit.insertPlainText("先写")
     assert calls and snapshots[-1] == "先写" + prefix
@@ -229,8 +229,13 @@ def test_long_draft_tail_edits_no_full_copy(qtbot, monkeypatch):
     assert snapshots[-1] == edit.toPlainText() and "[[记录.log]]" in snapshots[-1]
     before = snapshots[-1]
     calls.clear()
+    # 胶囊后「 完成」的两个字可增量裁剪，删除分隔空格时才会触及胶囊边界。
+    assert before.endswith("[[记录.log]] 完成")
+    for count in (1, 2):
+        qtbot.keyClick(edit, Qt.Key_Backspace)
+        assert not calls and snapshots[-1] == before[:-count]
     qtbot.keyClick(edit, Qt.Key_Backspace)
-    assert calls and snapshots[-1] == before[:-1]
+    assert calls and snapshots[-1] == before[:-3]
 
 
 def test_tree_fast_scroll_pin_reorder_and_fold(qtbot, qapp):

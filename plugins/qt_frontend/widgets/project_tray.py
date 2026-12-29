@@ -1,7 +1,7 @@
 """输入框上沿的共享托盘与项目、成员选择浮层。"""
 
 from PyQt5 import sip
-from PyQt5.QtCore import QEvent, QPoint, QRect, QSize, Qt, QVariantAnimation, pyqtSignal
+from PyQt5.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QVariantAnimation, pyqtSignal
 from PyQt5.QtGui import QPainter
 from PyQt5.QtWidgets import (
     QApplication,
@@ -20,10 +20,12 @@ from ..utils.design_tokens import (
     Colors,
     font_size_css,
     get_unified_scrollbar_style,
+    qcolor_from_token,
     set_style_sheet_if_changed,
 )
 from ..utils.motion import retarget
 from ..utils.appearance import get_font_family_css, get_icon
+from . import choice_list
 from .choice_list import ChoiceList, ChoiceSearch
 
 
@@ -185,11 +187,21 @@ class TrayMenu(QWidget):
 
     def _filter(self, query, *, keep_current=False):
         count = self.projects.filter_rows(query, keep_current=keep_current)
+        self.projects.return_hint = bool(count and query.strip())
         self.search.set_match_count(count, self.projects.count())
-        self.projects.setVisible(count > 0)
-        self.empty.setVisible(count == 0)
+        # 先移除旧占位再显示结果。空态与单项等高，外窗不会触发 resizeEvent，
+        # 同步提交布局才能避免恢复首帧时列表压到搜索框、底部操作暂时缩小。
+        swapped = self.empty.isHidden() != bool(count)
         self.projects.setFixedHeight(self._row_height * max(1, min(count, 7)))
+        if count:
+            self.empty.hide()
+            self.projects.show()
+        else:
+            self.projects.hide()
+            self.empty.show()
         self._position()
+        if swapped and self.isVisible():
+            self.panel_layout.activate()
 
     def _position(self):
         anchor = self._anchor_widget if self._anchor_widget is not None else self.tray.handle
@@ -281,6 +293,63 @@ class _ProjectChevron(QWidget):
         get_icon("展开").paint(painter, QRect(-6, -6, 12, 12))
 
 
+class _CreateProjectButton(QPushButton):
+    """搜索无结果时，回车会用输入的名称打开新建对话框。"""
+
+    _hint_level = 0.0
+    _target = 0.0
+    _hint_motion = None
+
+    def set_suggested(self, suggested):
+        target = float(suggested)
+        if target == self._target:
+            return
+        self._target = target
+        self.setAccessibleDescription("按回车使用搜索词新建项目" if suggested else "")
+        if self._hint_motion is None:
+            self._hint_motion = QVariantAnimation(self)
+            self._hint_motion.valueChanged.connect(self._set_level)
+        if not retarget(
+            self._hint_motion,
+            self._hint_level,
+            target,
+            duration=round(Animations.HOVER_MS * abs(target - self._hint_level)) if self.isVisible() else 0,
+            curve=Animations.EASE_HOVER,
+            epsilon=1 / 255,
+        ):
+            self._set_level(target)
+
+    def _set_level(self, value):
+        self._hint_level = value
+        self.update()
+
+    def hideEvent(self, a0):
+        if self._hint_motion is not None:
+            self._hint_motion.stop()
+            self._hint_level = self._target
+        super().hideEvent(a0)
+
+    def paintEvent(self, a0):
+        if self._hint_level:
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.Antialiasing)
+            accent = qcolor_from_token(Colors.TEXT_ACCENT)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(accent)
+            painter.setOpacity(0.11 * self._hint_level)
+            painter.drawRoundedRect(QRectF(self.rect()), 7, 7)
+            # 大字号时保留完整标题。重新出现结果后，回车提示立即交回选中行。
+            draw_return_hint = getattr(choice_list, "draw_return_hint", None)
+            if (
+                self._target
+                and draw_return_hint
+                and self.width() >= self.fontMetrics().horizontalAdvance(self.text()) + 64
+            ):
+                draw_return_hint(painter, self.width() - 29, (self.height() - 16) / 2, accent, self._hint_level)
+            painter.end()
+        super().paintEvent(a0)
+
+
 class _ProjectMenu(TrayMenu):
     def _set_chevron(self, opened):
         # 标题栏项目胶囊没有展开箭头，只有欢迎页托盘入口才带动画箭头。
@@ -299,6 +368,8 @@ class _ProjectMenu(TrayMenu):
 
     def _populate(self, panel, layout):
         tray = self.tray
+        # 标题栏入口的父控件是胶囊，不能只靠查找托盘子控件关闭旧菜单。
+        tray._project_changed.connect(self.close)
         names = list(dict.fromkeys([tray.project, *tray.list_projects()]))
         self.projects.set_names(names, get_icon("folder"), checked=-1 if tray.temporary else 0)
         layout.addWidget(self._divider(panel))
@@ -307,15 +378,21 @@ class _ProjectMenu(TrayMenu):
         self.temporary_action.clicked.connect(tray.temporarySelected)
         self.temporary_action.setToolTip("切换为临时会话（不进入历史）")
         buttons = [self.temporary_action]
+        self.create_action = None
         if not tray.temporary:
-            self.create_action = QPushButton("新建项目", panel)
+            self.create_action = _CreateProjectButton("新建项目", panel)
             self.create_action.clicked.connect(self._request_create)
             buttons.append(self.create_action)
             self.empty.setText("没有匹配的项目，按回车新建")
         add_tray_actions(layout, buttons)
 
+    def _filter(self, query, *, keep_current=False):
+        super()._filter(query, keep_current=keep_current)
+        if self.create_action is not None:
+            self.create_action.set_suggested(bool(query.strip()) and not self.empty.isHidden())
+
     def _choose_current(self):
-        if not self.tray.temporary and self.projects.currentItem() is None:
+        if self.create_action is not None and self.projects.currentItem() is None:
             self._request_create()
         else:
             super()._choose_current()
@@ -561,6 +638,7 @@ class ProjectTray(QFrame):
     temporarySelected = pyqtSignal()
     createRequested = pyqtSignal()
     createNamedRequested = pyqtSignal(str)
+    _project_changed = pyqtSignal()
 
     def __init__(self, project, list_projects, parent, host=None):
         super().__init__(parent)
@@ -588,6 +666,8 @@ class ProjectTray(QFrame):
         self.refresh(project)
 
     def refresh(self, project, temporary=False):
+        if hasattr(self, "project") and (self.project != project or self.temporary != temporary):
+            self._project_changed.emit()
         self.project = project
         self.temporary = temporary
         label = "临时会话" if temporary else project

@@ -474,6 +474,7 @@ function makeInput(row) {
             (row.toggle ? ' pe-field-toggle' : '') +
             (row.toggles ? ' pe-field-toolbar' : '')
     );
+    if (row.key && !row.toggles) wrap.dataset.setting = row.key;
     wrap.appendChild(el('span', 'pe-label', row.title || ''));
     if (row.icon) {
         const img = el('img', 'pe-icon');
@@ -489,6 +490,7 @@ function makeInput(row) {
     } else if (row.toggles) {
         for (const t of row.toggles) {
             const group = el('span', 'pe-toggle-group');
+            group.dataset.setting = t.key;
             group.appendChild(el('span', 'pe-toggle-label', t.label || ''));
             group.appendChild(makeSwitch({ key: t.key }, !!state.values[t.key], ''));
             value.appendChild(group);
@@ -518,6 +520,7 @@ function makeInput(row) {
         const b = el('button', btn.danger ? 'action small danger' : 'action small', btn.label);
         b.type = 'button';
         b.dataset.action = btn.action || '';
+        if (btn.action) b.dataset.setting = btn.action;
         b.addEventListener('click', () => bridge && bridge.invoke(btn.action));
         value.appendChild(b);
     }
@@ -546,6 +549,7 @@ function makeModels(row) {
     const input = el('input', 'input');
     input.type = 'text';
     input.spellcheck = false;
+    if (row.key === 'pe_models') search.dataset.setting = 'pe:model:search';
     input.placeholder = row.search_placeholder || '搜索模型';
     input.setAttribute('aria-label', row.search_placeholder || '搜索');
     search.appendChild(input);
@@ -592,6 +596,7 @@ function makeModels(row) {
         addRow.hidden = true;
         const addInput = el('input', 'input models-add-input');
         addInput.type = 'text';
+        addInput.dataset.setting = row.add_action;
         addInput.placeholder = row.add_placeholder || '输入模型名，回车添加';
         const doAdd = () => {
             const value = addInput.value.trim();

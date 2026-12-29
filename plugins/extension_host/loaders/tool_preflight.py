@@ -30,9 +30,9 @@ _compiler = threading.local()
 
 
 def _use_process():
-    # Windows 上看门狗的 sys._current_frames() 与子解释器并行编译可触发堆损坏。
-    # 复用打包版的进程边界，避免抓栈线程接触另一个解释器的活动帧。
-    return sys.platform == "win32" or getattr(sys, "frozen", False)
+    # Windows 和 macOS 的启动抓栈与子解释器并行编译时都出现过堆损坏。
+    # 复用打包版的进程边界，避免 sys._current_frames() 接触另一个解释器的活动帧。
+    return sys.platform in ("win32", "darwin") or getattr(sys, "frozen", False)
 
 
 def _compile_bytes(raw, filename, optimize):
@@ -64,7 +64,7 @@ def _compiler_handlers():
 
 
 class _FrozenCompiler:
-    """Windows 源码版和打包版共用的编译进程。只接收固定的分析任务。"""
+    """Windows、macOS 源码版和打包版共用的编译进程。只接收固定的分析任务。"""
 
     def __init__(self):
         import multiprocessing

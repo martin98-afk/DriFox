@@ -29,6 +29,8 @@ class ViewSpec:
             raise ValueError("ui_worker.stdio 仅支持视图类型、标题和超时")
         if {"ui_process", "service_process", "system_services", "ui_atomic_layout"}.intersection(manifest):
             raise ValueError("stdio 界面不能混用其它入口")
+        if manifest.get("capabilities") != [] or manifest.get("components") != {"ui": True}:
+            raise ValueError("stdio 界面只接受 ui 和空能力列表")
         view = config.get("view", "controls")
         title = config.get("title", manifest.get("name"))
         timeout = config.get("timeout_ms", 5000)
@@ -122,13 +124,22 @@ class ViewProcess:
                 authorize()
 
         self.worker = StdioWorker(
-            path, ("ui:ui",), spec.timeout, spec.stdio, executable, lifetime,
-            component="ui", revisions=versions, before_start=check,
+            path,
+            ("ui:ui",),
+            spec.timeout,
+            spec.stdio,
+            executable,
+            lifetime,
+            component="ui",
+            revisions=versions,
+            before_start=check,
         )
         self.check = check
 
         def verify():
-            current = {file.relative_to(path): revision(data) for file, data in snapshot_files(path, "ui", private=True)}
+            current = {
+                file.relative_to(path): revision(data) for file, data in snapshot_files(path, "ui", private=True)
+            }
             if versions != current:
                 raise RuntimeError("界面试载期间源码已改变")
             check()
@@ -137,12 +148,13 @@ class ViewProcess:
 
     def send(self, message):
         mount = message["type"] == "mount"
+        self.check()
         if mount:
             self.worker.call("health")
         response = self.worker.request(encode_request("ui:ui", [message], {}))
         result = validate_result(response, self.spec.view, mount=mount)
+        self.verify()
         if mount:
-            self.verify()
             self.verify = self.check
         return result
 

@@ -911,10 +911,12 @@ class _ChatServoProcess(_ServoProcess):
                 return
             weak_view = self.views.get(view_id)
             view = weak_view() if weak_view else None
+            if view is None or sip.isdeleted(view) or view._closed:
+                # 快速切页后仍可能收到已经关闭的视图帧，直接跳过，避免复制整帧。
+                del self.buffer[:end]
+                continue
             payload = self.buffer[self._header.size:end]
             del self.buffer[:end]
-            if view is None or sip.isdeleted(view) or view._closed:
-                continue
             try:
                 if width:
                     view._receive_pixels(payload, width, height)
@@ -1296,8 +1298,21 @@ class ServoView(QWidget):
             if self._view_id:
                 fields["view_id"] = self._view_id
             packet = {"command": command, **fields}
-            if command in {"evaluate", "evaluate_batch", "user_content", "presented"}:
-                # 脚本可能包含整段历史。一次写出带换行的 UTF-8，避免中间字符串和字节拼接。
+            if command in {
+                "evaluate",
+                "evaluate_batch",
+                "user_content",
+                "presented",
+                "move",
+                "button",
+                "wheel",
+                "touch",
+                "key",
+                "composition",
+                "resize",
+                "geometry",
+            }:
+                # 高频输入和长脚本都直接生成一行 UTF-8，保持输入顺序和每个事件的原始精度。
                 try:
                     data = orjson.dumps(packet, option=orjson.OPT_APPEND_NEWLINE)
                 except orjson.JSONEncodeError:
@@ -2437,12 +2452,13 @@ class ServoView(QWidget):
         self._send(command, x=point.x() * scale, y=(point.y() - self._paint_y) * scale, **fields)
 
     def event(self, event):
-        if event.type() == QEvent.WindowActivate and getattr(self, "_remote", False) and self.hasFocus():
+        kind = event.type()
+        if kind == QEvent.WindowActivate and getattr(self, "_remote", False) and self.hasFocus():
             self._send("focus", focused=True)
-        if event.type() == QEvent.WindowDeactivate and getattr(self, "_lock_anchor", None) is not None:
+        if kind == QEvent.WindowDeactivate and getattr(self, "_lock_anchor", None) is not None:
             self._release_pointer()
             self._send("focus", focused=False)
-        if event.type() == QEvent.ShortcutOverride and (
+        if kind == QEvent.ShortcutOverride and (
             (self._lock_anchor is not None and event.key() == Qt.Key_Escape)
             or any(event.matches(action) for action in (QKeySequence.Paste, QKeySequence.Copy, QKeySequence.Cut, QKeySequence.SelectAll))
         ):
@@ -2454,9 +2470,9 @@ class ServoView(QWidget):
             if device is not None and device.type() == QTouchDevice.TouchPad:
                 event.accept()
                 return True
-        if event.type() in (QEvent.TouchBegin, QEvent.TouchUpdate, QEvent.TouchEnd):
+        if kind in (QEvent.TouchBegin, QEvent.TouchUpdate, QEvent.TouchEnd):
             if not self.__dict__.get("_user_zoom", False):
-                if event.type() == QEvent.TouchBegin:
+                if kind == QEvent.TouchBegin:
                     self._ignore_multi_touch = False
                 if len(event.touchPoints()) > 1 and not self._ignore_multi_touch:
                     # 第二指加入时取消已发给 Servo 的按下并忽略整组触点，避免宿主按多点触摸捏合缩放。
@@ -2465,7 +2481,7 @@ class ServoView(QWidget):
                     self._touch_points.clear()
                     self._ignore_multi_touch = True
                 if self._ignore_multi_touch:
-                    if event.type() == QEvent.TouchEnd:
+                    if kind == QEvent.TouchEnd:
                         self._ignore_multi_touch = False
                     event.accept()
                     return True
@@ -2480,14 +2496,14 @@ class ServoView(QWidget):
                         self._touch_points[point.id()] = point.pos()
             event.accept()
             return True
-        if event.type() == QEvent.TouchCancel:
+        if kind == QEvent.TouchCancel:
             self._ignore_multi_touch = False
             for key, pos in self._touch_points.items():
                 self._send_pointer("touch", pos, phase="Cancel", id=key, pen=False)
             self._touch_points.clear()
             event.accept()
             return True
-        if event.type() == QEvent.NativeGesture and event.gestureType() == Qt.ZoomNativeGesture:
+        if kind == QEvent.NativeGesture and event.gestureType() == Qt.ZoomNativeGesture:
             factor = min(2.0, max(0.5, 1.0 + event.value()))
             if self.receivers(self.controlWheel):
                 pos = event.localPos()
@@ -2590,8 +2606,7 @@ class ServoView(QWidget):
     def wheelEvent(self, event):
         # mac 默认把 Command 映射为 ControlModifier；若关闭交换则走 MetaModifier，两者都接。
         zoom_held = event.modifiers() & (Qt.ControlModifier | Qt.MetaModifier)
-        zoom_receiver = bool(self.receivers(self.controlWheel))
-        if zoom_held and (zoom_receiver or self.__dict__.get("_user_zoom", False)):
+        if zoom_held and ((zoom_receiver := self.receivers(self.controlWheel)) or self.__dict__.get("_user_zoom", False)):
             # 高精度设备（触控板）给出细粒度 pixelDelta，按 40px 一步；
             # 普通滚轮 pixelDelta 为空或 angleDelta 给出整格，用 angleDelta/120（一格 120）。
             pixel = event.pixelDelta().y()

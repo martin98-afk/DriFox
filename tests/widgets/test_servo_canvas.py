@@ -483,3 +483,25 @@ def test_new_allocation_schedules_trim_but_cached_scroll_does_not(page, monkeypa
     bar.setValue(0)
     watch._trim()
     assert view._frames_paused
+
+
+def test_scroll_idle_does_not_resize_a_new_handoff_before_its_first_frame(page):
+    from time import monotonic
+    from types import SimpleNamespace
+
+    view, control, _ = page
+    watch = control._scroll
+    view.settled = view._frame_budget = True
+    view._history_frame_verified = False
+    view._reserve_rows = 385
+    cover = SimpleNamespace(_started=monotonic())
+    view._page = SimpleNamespace(_history_cover=cover)
+    resized = []
+    view._resize_page = lambda: resized.append(True)
+    watch._idle.stop()
+    watch._settled()
+    assert not resized and not view._frames_paused and watch._idle.isActive()
+    cover._started -= 1
+    watch._idle.stop()
+    watch._settled()
+    assert resized == [True] and not hasattr(view, "_reserve_rows")

@@ -113,3 +113,29 @@ def test_recreate_disconnects_old_viewer_signals():
         assert card.viewer.receivers(card.viewer.contentHeightChanged) > 0
     finally:
         card.deleteLater()
+
+
+def test_script_timeout_cannot_remove_cover_before_first_shared_pixels(qtbot):
+    from PyQt5.QtGui import QImage
+
+    from plugins.qt_frontend.widgets.history_span import HistoryCardCover
+
+    card, viewer = _make_card()
+    qtbot.addWidget(card)
+    cover = HistoryCardCover(card)
+    cover.attach_viewer(viewer)
+    page = viewer.page()
+    if cover._web_surface is not None or not hasattr(viewer, "_image"):
+        pytest.skip("仅验证共享像素通道")
+    cover.stamp_content(viewer, "")
+    viewer._image = QImage()
+    page.javaScriptConsoleMessage(0, f"pywebview_history_painted:{cover.token}", 1, "")
+    assert page.__dict__.get("_history_cover") is cover and not cover.isHidden()
+    # 正常新帧可立即接管。旧回执不能摘掉下一次复用的遮罩。
+    viewer._history_frame_verified = True
+    cover.reveal_web_content(page)
+    assert cover.isHidden()
+    next_cover = HistoryCardCover(card)
+    next_cover.attach_viewer(viewer)
+    qtbot.wait(550)
+    assert page.__dict__.get("_history_cover") is next_cover

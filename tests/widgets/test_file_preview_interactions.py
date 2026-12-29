@@ -1,0 +1,160 @@
+"""文件预览中的后台高亮、快速切换与键盘查找。"""
+
+import threading
+from importlib import import_module
+
+import pytest
+from PyQt5.QtCore import Qt
+from PyQt5.QtGui import QColor
+
+from drifox_zero.sdk import Animations
+
+preview = import_module("plugins.file-tree.ui.preview")
+
+
+@pytest.fixture
+def page(qtbot, qapp, monkeypatch):
+    view = preview.FilePreviewPage()
+    qtbot.addWidget(view)
+    view.set_colors({"font_family": qapp.font().family(), "accent": QColor("#16809e")})
+    view.resize(440, 460)
+    monkeypatch.setattr(view, "_refresh_opener_icon", lambda path: None)
+    view.show()
+    return view
+
+
+def test_switch_source_discards_pending_lexer(page, monkeypatch, qtbot):
+    started = threading.Event()
+    release = threading.Event()
+    cancelled = threading.Event()
+    view = page._code_view
+    finished = []
+    applied_threads = []
+    set_spans = view._highlighter.set_spans
+
+    def apply(*args):
+        applied_threads.append(threading.current_thread())
+        set_spans(*args)
+
+    monkeypatch.setattr(view._highlighter, "set_spans", apply)
+    view.highlight_ready.connect(lambda language, _: finished.append(language))
+
+    def analyze(path, text, is_cancelled):
+        if threading.current_thread() is threading.main_thread():
+            pytest.fail("词法分析不能占用界面线程")
+        if path == "old.py":
+            started.set()
+            release.wait(timeout=5)
+            if is_cancelled():
+                cancelled.set()
+        return [[(0, 3, "keyword")]], path, ""
+
+    monkeypatch.setattr(preview, "analyze", analyze)
+    view.set_source("old.py", "def abc(): pass")
+    try:
+        qtbot.waitUntil(started.is_set)
+        view.set_source("new.py", "def xyz(): pass")
+        assert view.toPlainText() == "def xyz(): pass"
+    finally:
+        release.set()
+    qtbot.waitUntil(cancelled.is_set)
+    qtbot.waitUntil(lambda: finished == ["new.py"])
+    assert view.language_name() == "new.py" and view._highlighter.has_spans()
+    assert applied_threads == [threading.main_thread()]
+    line = view.document().firstBlock()
+    assert line.layout().formats()[0].format.foreground().color() == QColor("#c678dd")
+    page.set_colors({"is_dark": False})
+    assert line.layout().formats()[0].format.foreground().color() == QColor("#a626a4")
+
+
+def test_highlight_batches_start_on_visible_line_and_stop_on_edit(page):
+    view = page._code_view
+    view.setPlainText("def hello(): pass\n" * 3000)
+    highlighter = view._highlighter
+    highlighter.set_spans([[(0, 3, "keyword")]] * 3000, 1900)
+    line = view.document().findBlockByNumber(1900)
+    assert line.layout().formats()[0].length == 3
+    assert highlighter._batch.isActive()
+    view.set_editable(True)
+    assert not highlighter._batch.isActive()
+    assert not highlighter.has_spans() and not line.layout().formats()
+
+
+@pytest.mark.parametrize("pool", [None, {}])
+def test_local_highlighting_without_background_tasks(page, monkeypatch, qtbot, pool):
+    monkeypatch.setattr(preview, "pool_for", lambda *args, **kwargs: pool)
+    monkeypatch.setattr(preview, "analyze", lambda path, text: ([[(0, 4, "keyword")]], "Python", ""))
+    view = page._code_view
+    with qtbot.waitSignal(view.highlight_ready) as result:
+        view.set_source("example.py", "pass")
+    assert result.args == ["Python", ""]
+    assert view.document().firstBlock().layout().formats()[0].length == 4
+
+
+def test_highlight_failure_keeps_plain_text(page, monkeypatch, qtbot):
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("后台任务不可用")
+
+    monkeypatch.setattr(preview, "pool_for", unavailable)
+    view = page._code_view
+    with qtbot.waitSignal(view.highlight_ready) as result:
+        view.set_source("example.py", "pass")
+    assert result.args == ["", "failed"]
+    assert view.toPlainText() == "pass"
+
+
+def test_edit_save_highlights_latest_code_with_utf16_offsets(page, qtbot, tmp_path):
+    pytest.importorskip("pygments")
+    path = tmp_path / "demo.py"
+    path.write_bytes(b"pass")
+    assert page.load(str(path)) and page._enter_edit()
+    view = page._code_view
+    text = 'name = "🦊"  # fox'
+    view.selectAll()
+    view.insertPlainText(text)
+    assert page.save_current() and path.read_bytes() == text.encode()
+    assert not view._highlighter.has_spans()
+    with qtbot.waitSignal(view.highlight_ready):
+        page._exit_edit()
+    assert view._source_text == text
+    note = view.document().firstBlock().layout().formats()[-1]
+    assert note.start == text.index("#") + 1 and note.length == 5
+
+
+def test_find_shortcuts_reuse_hits_and_follow_theme(page, qtbot, monkeypatch, tmp_path):
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    path = tmp_path / "many.txt"
+    path.write_bytes("🦊 LoG\n".encode() * 1001)
+    assert page.load(str(path))
+    page.open_find()
+    bar = page._find_bar
+    view = page._code_view
+    edit = bar._edit
+    edit.setText("log")
+    assert edit.accessibleDescription() == "第 1 项，仅显示前 1000 项"
+    assert view.textCursor().selectionStart() == 3
+    hits = tuple(page._find_ranges)
+    assert len(view.extraSelections()) < 128
+    scroll = view.verticalScrollBar()
+    scroll.setValue(520)
+    visible = view.firstVisibleBlock().blockNumber()
+    assert visible in {hit.cursor.blockNumber() for hit in view.extraSelections()}
+    for key, index in [(Qt.Key_Up, 999), (Qt.Key_Down, 0), (Qt.Key_Return, 1)]:
+        qtbot.keyClick(edit, key)
+        assert page._find_ranges[index] is hits[index]
+        assert view.textCursor().selectionStart() == 7 * index + 3
+        assert view.textCursor().selectedText() == "LoG"
+        assert index in {hit.cursor.blockNumber() for hit in view.extraSelections()}
+    qtbot.keyClick(edit, Qt.Key_Return, modifier=Qt.ShiftModifier)
+    assert page._find_index == 0
+    page.set_colors({"accent": QColor("#cc5555"), "is_dark": False})
+    selected, other = view.extraSelections()[:2]
+    assert selected.format.background().color() == QColor(204, 85, 85, 110)
+    assert other.format.background().color() == QColor(204, 85, 85, 45)
+    edit.setText("missing")
+    assert not bar._next_btn.isEnabled() and not bar._prev_btn.isEnabled()
+    assert not view.extraSelections() and edit.accessibleDescription() == "未找到匹配项"
+    edit.clear_button.click()
+    assert not edit.text() and not edit.accessibleDescription()
+    qtbot.keyClick(edit, Qt.Key_Escape)
+    assert not bar.isVisible()

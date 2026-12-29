@@ -63,6 +63,8 @@ class JankMonitor:
         self._beat = time.perf_counter()
         self._main_ident = threading.main_thread().ident
         self._gaps: list[float] = []
+        self._cpu_beat = time.thread_time()
+        self._cpu_gaps: list[float] = []
         self._gc_start = 0.0
         self._full_gc_ms: list[float] = []
         self._blocks: dict[str, dict] = {}  # 指纹 -> {count, max_ms, stack}
@@ -93,7 +95,9 @@ class JankMonitor:
         # 从操作开始重新计时。首跳前可能正是同步建卡最慢的一段，不能整段丢弃。
         self._beat = time.perf_counter()
         self._pending_scene = scene
+        self._cpu_beat = time.thread_time()
         self._gaps.clear()
+        self._cpu_gaps.clear()
         self._full_gc_ms.clear()
         self._blocks.clear()
         self._reported = False
@@ -112,6 +116,10 @@ class JankMonitor:
     def _tick(self) -> None:
         now = time.perf_counter()
         gap_ms = (now - self._beat) * 1000.0
+        # 只计 Qt 主线程。长间隔可能包含调度、锁和原生等待，采样栈不能单独说明瓶颈。
+        cpu = time.thread_time()
+        self._cpu_gaps.append((cpu - self._cpu_beat) * 1000)
+        self._cpu_beat = cpu
         self._gaps.append(gap_ms)
         self._beat = now
         self._reported = False
@@ -147,8 +155,13 @@ class JankMonitor:
     # ── 结果 ──
     def result(self, extra: dict | None = None) -> dict:
         samples = [g for g in self._gaps if g > 0]
+        long_cpu = [cpu for gap, cpu in zip(self._gaps, self._cpu_gaps) if gap >= LONG_TASK_MS]
         out = {
             "samples": len(samples),
+            "ui_cpu_total_ms": round(sum(self._cpu_gaps), 1),
+            "ui_cpu_p95_ms": _pct(self._cpu_gaps, 0.95),
+            "long_task_cpu_total_ms": round(sum(long_cpu), 1),
+            "long_task_cpu_max_ms": round(max(long_cpu, default=0.0), 1),
             "first_gap_ms": round(samples[0], 1) if samples else 0.0,
             "full_gc_ms": self._full_gc_ms.copy(),
             "frame_p50_ms": _pct(samples, 0.50),
@@ -1072,17 +1085,22 @@ def scene_startup_input(ctx: dict) -> dict:
 
     StartupFreezeTimer(ctx["tm"], collect)
     _pump(mw, 7150)
-    for _ in range(65):
+    duration = max(0, ctx.get("startup_typing_ms", 0))
+    until = time.perf_counter() + duration / 1000
+    minimum = 2 if duration else 65
+    while len(marks) < minimum or time.perf_counter() < until:
         marks.append(time.perf_counter())
         QTest.keyClick(editor, Qt.Key_A)
         _pump(mw, 32)
-    assert editor.toPlainText().endswith("a" * 65)
+    assert editor.toPlainText().endswith("a" * len(marks))
+    results["keys"] = len(marks)
     results["typing_end_ms"] = round((time.perf_counter() - start) * 1000, 1)
     results["max_key_gap_ms"] = round(max(b - a for a, b in zip(marks, marks[1:])) * 1000, 1)
-    while "freeze_ms" not in results and time.perf_counter() - start < 13:
+    timeout = max(start + 13, until + 2)
+    while "freeze_ms" not in results and time.perf_counter() < timeout:
         _pump(mw, 100)
-    assert "freeze_ms" in results and results["freeze_at_ms"] >= results["typing_end_ms"], results
     print("[startup_input]", results, flush=True)
+    assert "freeze_ms" in results and results["freeze_at_ms"] >= results["typing_end_ms"], results
     return results
 
 
@@ -1117,6 +1135,7 @@ def main() -> int:
     ap.add_argument("--no-paged-render", action="store_true", help="实验：关掉首帧分片渲染（同步一次性建块）")
     ap.add_argument("--warmup", action="store_true", help="实验：预建代码块/正文标签，把冷启动从首帧挪到启动期")
     ap.add_argument("--startup-idle", action="store_true", help="和桌面入口一样在建窗后调度启动空闲回收")
+    ap.add_argument("--startup-typing-ms", type=int, default=0, help="启动输入持续时间，默认按 65 键。6000 覆盖第 12 秒")
     ap.add_argument("--tag", default="")
     args = ap.parse_args()
 
@@ -1203,6 +1222,9 @@ def main() -> int:
     _mark("tab_manager")
     tm.complete_construction()
     _mark("tab_manager_done")
+    if not args.live:
+        # 与整窗回归一致，隔离测量时禁用联网更新检查。
+        OpenAIChatToolWindow._global_auto_update_checked = True
     win = OpenAIChatToolWindow(page)
     _mark("chat_window_ctor")
     if args.live:
@@ -1264,6 +1286,7 @@ def main() -> int:
         "chunk_interval_ms": args.chunk_interval_ms,
         "no_append": args.stream_no_append,
         "layout_iters": args.layout_iters,
+        "startup_typing_ms": args.startup_typing_ms,
         "live": args.live,
     }
     report: dict = {
@@ -1277,6 +1300,7 @@ def main() -> int:
             "chunk_interval_ms": args.chunk_interval_ms,
             "session_rounds": args.session_rounds,
             "startup_idle": args.startup_idle,
+            "startup_typing_ms": args.startup_typing_ms,
         },
         "scenes": {},
         "env": {"python": sys.version.split()[0], "platform": sys.platform},
@@ -1311,6 +1335,12 @@ def main() -> int:
                     f"blocked={res['blocked_total_ms']}ms mem={res['mem_private_mb'][0]}MB {err}",
                     flush=True,
                 )
+                if res["long_tasks"]:
+                    print(
+                        f"    长间隔内主线程 CPU 共 {res['long_task_cpu_total_ms']}ms，"
+                        f"单次最高 {res['long_task_cpu_max_ms']}ms",
+                        flush=True,
+                    )
                 if res["full_gc_ms"]:
                     print(f"    全代回收耗时 ms {res['full_gc_ms']}", flush=True)
                 for src in res["block_sources"]:

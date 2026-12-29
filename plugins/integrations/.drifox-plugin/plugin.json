@@ -19,6 +19,8 @@
     "service.conversation_engine:chat_engine",
     "service.conversation_engine:chat_session",
     "service.conversation_engine:engine_registry",
+    "service.conversation_engine:provider_profiles",
+    "service.conversation_engine:provider_registry",
     "service.conversation_engine:session_hooks",
     "service.extension_host:host",
     "service.extension_host:host_service",

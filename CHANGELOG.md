@@ -1,3 +1,12 @@
+## [v0.8.1] - 2026-12-29
+
+### 插件开发和热重载
+
+- 新增 `typescript-ui`、`node-ui`、`swift-ui` 模板。界面业务通过 stdio 接入，支持事件、状态绑定、局部更新和试载失败回退。
+- macOS 可以直接挂载单独授权的 AppKit 视图。`plugin build-view` 编译 Swift 视图并输出授权信息，替换原生库须重启。
+- 修正热重载时输入顺序、撤销与重做、旧进程残留点击，以及连接超时后的误重放问题。
+- [跨语言原生界面开发指南](docs/plugins/managed-extensions.md) 和 [本地 ACP 助手接入说明](docs/plugins/subagents.md#外部执行器与-acp) 提供配置及验证步骤。
+
 ## [v0.8.0b4] - 2026-12-27
 
 自 v0.8.0 以来的变更 | 提交数：82 · 文件变更：1195 · +124044/-39538 | 贡献者：dingma, drifox-bot, martin98-afk

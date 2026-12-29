@@ -129,3 +129,69 @@ def test_wide_directory_navigation(qapp, tmp_path):
             assert child.parent().row() == len(entries) - 1
         times.append((perf_counter() - start) * 1000)
     print(f"1.2 万个目录末尾的 32 次定位和父索引查询 中位 {median(times):.3f} ms")
+
+
+def test_deep_tree_results(qapp, tmp_path):
+    """后台文件索引已建立。量主线程查找、生成展开路径和交给实际过滤代理的耗时。"""
+    cards = import_module("plugins.file-tree.ui.cards")
+    scanner = import_module("plugins.file-tree.ui.scanner")
+    nested = tmp_path.joinpath(*[f"level{i}" for i in range(10)])
+    entries = [cards._DirEntry(f"log{i:05}.txt", str(nested / f"log{i:05}.txt"), False) for i in range(12000)]
+    index = {"root": str(tmp_path), "items": [(e.name, e.path) for e in entries]}
+    model = cards.FileTreeModel()
+    model.set_project(str(nested), entries)
+    proxy = cards.FileTreeFilterProxy()
+    proxy.setSourceModel(model)
+    assert proxy.rowCount() == 12000
+    hits, delivered = [], []
+    for query in ("log0", "log1") * 7:
+        start = perf_counter()
+        result = scanner.match_name_index(index, query)
+        hits.append((perf_counter() - start) * 1000)
+        assert len(result["dirs"]) == 10 and result["truncated"]
+        proxy.set_search_text(query, result["matches"], result["dirs"])
+        assert proxy.rowCount() == 2000 and proxy.index(0, 0).data().startswith(query)
+        delivered.append((perf_counter() - start) * 1000)
+    print(f"10 层目录，2000 命中，索引匹配中位 {median(hits[2:]):.2f} ms，含代理 {median(delivered[2:]):.2f} ms")
+
+
+@pytest.mark.parametrize("pattern", ["doc-000", "doc", "missing"])
+def test_tree_index_delivery(qtbot, qapp, tmp_path, pattern):
+    """用户已经选定即时命中的末行，测量索引回执至树更新及抓图，核对落点。"""
+    cards = import_module("plugins.file-tree.ui.cards")
+    card = cards.FileTreeCard()
+    qtbot.addWidget(card)
+    root = str(tmp_path)
+    card._context_provider = lambda: {"workspace_paths": [root], "project_root": root, "is_dark": False}
+    card._apply_latest_theme()
+    card._first_show_done = True
+    card.resize(410, 450)
+    entries = [cards._DirEntry(f"doc-{i:05}.txt", str(tmp_path / f"doc-{i:05}.txt"), False) for i in range(12000)]
+    index = {"root": root, "items": [(entry.name, entry.path) for entry in entries]}
+    card._apply_root_entries(root, entries)
+    card.show()
+    card._open_search()
+    proxy = card._proxy_model
+    expected = [entry.name for entry in entries if pattern in entry.name]
+    settled, painted = [], []
+    for _ in range(12):
+        card._search_edit.clear()
+        card._search_edit.setText(pattern)
+        card._search_timer.stop()
+        assert proxy.rowCount() == len(expected)
+        if expected:
+            card._tree_view.setCurrentIndex(proxy.index(len(expected) - 1, 0))
+        qapp.processEvents()
+        start = perf_counter()
+        card._accept_name_index(index)
+        assert proxy.rowCount() == len(expected)
+        settled.append((perf_counter() - start) * 1000)
+        assert not card.grab().isNull()
+        painted.append((perf_counter() - start) * 1000)
+        qapp.processEvents()
+        if expected:
+            assert card._tree_view.currentIndex().data() == expected[-1]
+    print(
+        f"12000 行，{len(expected)} 命中，索引回执中位 {median(settled[2:]):.2f} ms，"
+        f"含抓图 {median(painted[2:]):.2f} ms"
+    )

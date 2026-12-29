@@ -82,6 +82,7 @@ def test_history_sidebar_interactions(qtbot, monkeypatch, layout, size):
     assert js("state.rows === initialRows")
     print(f"{size} 条，选中往返中位数 {median(times):.2f} ms，最大 {max(times):.2f} ms")
 
+    _drag_bursts(page, js, qtbot)
     if layout == "merged":
         for step in (11, 72, 187):
             _scroll_round_trip(page, js, qtbot, step)
@@ -128,4 +129,51 @@ def _scroll_round_trip(page, js, qtbot, step):
     print(
         f"滚动 {step}px/步，createElement {result['made']} 次，"
         f"rAF 间隔中位数 {median(intervals):.2f} ms，P95 {intervals[113]:.2f} ms"
+    )
+
+
+def _drag_bursts(page, js, qtbot):
+    """每帧派发 10 次指针移动，计入提交后最后一个坐标的指示线排版。"""
+    page.run_js("""
+        (() => {
+            const node = host.querySelector('.history');
+            const box = node.getBoundingClientRect();
+            const send = (target, type, y) => target.dispatchEvent(new PointerEvent(type, {
+                bubbles:true, pointerId:41, button:0, buttons:1, clientX:box.left+64, clientY:y
+            }));
+            const hit = document.elementFromPoint;
+            let hits = 0;
+            document.elementFromPoint = function(...args) {
+                ++hits;
+                return hit.apply(document, args);
+            };
+            const times = [];
+            const errors = [];
+            send(node, 'pointerdown', box.top+16);
+            function frame() {
+                const end = box.top + (times.length % 5 + 2) * box.height;
+                const start = performance.now();
+                for (let i=0; i<10; ++i) send(document, 'pointermove', end+i-2);
+                const dispatch = performance.now()-start;
+                requestAnimationFrame(() => {
+                    const line = drag.indicator.getBoundingClientRect();
+                    const now = performance.now();
+                    times.push([dispatch, now-start]);
+                    if (!line.width || Math.abs(line.top+1-end) > 1) errors.push([line.top, end]);
+                    if (times.length < 20) return frame();
+                    document.elementFromPoint = hit;
+                    send(document, 'pointercancel', end);
+                    window.dragProbe = {times, hits, errors};
+                });
+            }
+            requestAnimationFrame(frame);
+        })()
+    """)
+    qtbot.waitUntil(lambda: js("!!window.dragProbe"), timeout=15000)
+    result = js("dragProbe")
+    assert result["errors"] == []
+    dispatch, elapsed = zip(*result["times"])
+    print(
+        f"20 组每组 10 次移动，DOM 命中 {result['hits']} 次，"
+        f"每组同步中位 {median(dispatch):.2f} ms，至下一帧读回插入线中位 {median(elapsed):.2f} ms"
     )

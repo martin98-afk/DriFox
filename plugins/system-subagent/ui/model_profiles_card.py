@@ -462,7 +462,7 @@ class ModelProfilesCard(QWidget):
         for row in self._rows_host.findChildren(_ProfileRow):
             if row._profile["id"] == tier:
                 return {"model": row._model, "label": row._name, "desc": row._desc}.get(field)
-        return self._add_button
+        return None
 
     def _load_model_tree(self) -> list:
         """服务商树（provider.list × model.enumerate，按插件 manifest 授权裁剪）。"""
