@@ -113,6 +113,21 @@ class TestEmptyStateWidget:
 
 
 class TestTabManagerWindow:
+    def test_event_filter_before_chat_wrapper_is_constructed(self, qtbot):
+        # 生产启动先建壳，再补全聊天区。其它子控件事件可能在此前到达。
+        tm = TabManagerWindow()
+        _CREATED_WINDOWS.append(tm)
+        qtbot.addWidget(tm)
+        assert not hasattr(tm, "_chat_wrapper")
+        watched = QLabel()
+        qtbot.addWidget(watched)
+        try:
+            assert not tm.eventFilter(watched, QEvent(QEvent.Resize))
+            assert not tm.eventFilter(watched, QEvent(QEvent.Wheel))
+            assert not tm.eventFilter(watched, QEvent(QEvent.DragEnter))
+        finally:
+            tm.complete_construction()
+
     def test_singleton_create(self, qtbot):
         tm = TabManagerWindow.create_instance()
         qtbot.addWidget(tm)
