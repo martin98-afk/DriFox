@@ -25,6 +25,29 @@ from loguru import logger
 
 CHANNEL_OBJECT = "webui"
 
+def _event_payload(name, data):
+    """大列表的普通行只传可变字段。特殊行及未知结构保持原样。"""
+    if name != "data" or not isinstance(data, dict) or data.get("tab") != "history" or len(data.get("rows", ())) < 200:
+        return data
+    packed = []
+    for row in data["rows"]:
+        if (
+            len(row) == 13
+            and not row.get("team")
+            and not row.get("members")
+            and not row.get("branch")
+            and not row.get("selected")
+            and not row.get("pinned")
+            and not row.get("state")
+            and not row.get("unread")
+            and row.get("session_id") == row.get("id")
+        ):
+            packed.append((row["id"], row["title"], row["desc"], row["project"], row["meta"]))
+        else:
+            packed.append(row)
+    return {**data, "rows": packed, "packed": True}
+
+
 class WebUIBridge(QObject):
     """JS ↔ Python 通道。方法名与 `kit_js` 里的 `drifox` 对应。"""
 
@@ -117,13 +140,15 @@ class WebUIBridge(QObject):
         if self._page.view is None:
             # 页面已挂起：留着，等 resume 后 ready 再发，丢了用户就看不到最新状态
             return
-        batch = [[name, self._queue[name]] for name in self._queue]
+        batch = [[name, _event_payload(name, data)] for name, data in self._queue.items()]
         self._queue.clear()
-        payload = json.dumps(batch, ensure_ascii=False, default=str)
-        # 直接内联 JS 对象字面量时 Servo 解析 200KB 级 payload 要 ~75ms（大列表每次
-        # 刷新都卡在这里）；字符串字面量 + JSON.parse 只要 ~12ms。json.dumps 默认
-        # ensure_ascii=True 把字符串转成全 ASCII 字面量，避免行分隔符等转义坑。
-        self._page.run_js(
-            "window.__drifoxEvents && window.__drifoxEvents(JSON.parse("
-            + json.dumps(payload) + "))"
-        )
+        # Servo 解析字符串再 JSON.parse 比大对象字面量快。保留中文原文，转义 JS 行分隔符。
+        try:
+            import orjson
+
+            quoted = orjson.dumps(orjson.dumps(batch).decode()).decode()
+            quoted = quoted.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+        except (ImportError, TypeError):
+            # 历史数据中可能有孤立代理项、超大整数，沿用兼容编码。
+            quoted = json.dumps(json.dumps(batch, ensure_ascii=False, default=str))
+        self._page.run_js("window.__drifoxEvents && window.__drifoxEvents(JSON.parse(" + quoted + "))")

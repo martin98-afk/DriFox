@@ -298,3 +298,24 @@ def local_session_client(qapp):
         yield client, backend
     finally:
         client.cleanup()
+
+
+@pytest.fixture
+def optional_trace_ui(monkeypatch):
+    """显式指定社区插件源码目录时，额外验证 Agent Trace。"""
+    from importlib import import_module
+
+    root = os.environ.get("DRIFOX_TEST_PLUGINS")
+    if not root:
+        return None
+    monkeypatch.syspath_prepend(root)
+    return import_module("agent-trace.ui")
+
+
+@pytest.fixture
+def trace_collector_class(optional_trace_ui):
+    from importlib import import_module
+
+    if optional_trace_ui is None:
+        pytest.skip("需设置 DRIFOX_TEST_PLUGINS 以测试社区插件 Agent Trace")
+    return import_module("agent-trace.ui.trace_collector").TraceCollector

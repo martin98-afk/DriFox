@@ -62,7 +62,7 @@
 
 > 标题面能力 `session.title.commit` 的 provider 在 `plugins/conversation_engine/capabilities/title_core.py`；`title.request` 事件由宿主 `_publish_title_request()` 发布。
 | `assistant_hub` | 人格 / 记忆 / Dream 编译（独立大插件） |
-| `agent_trace` `context-usage-stats` `file-tree` `plugin-marketplace` `share-history` `shortcut-manager` `welcome_changelog` | 功能插件 |
+| `context-usage-stats` `file-tree` `plugin-marketplace` `share-history` `shortcut-manager` `welcome_changelog` | 功能插件 |
 
 用户级插件：`~/.drifox/plugins/`（watchfiles 热扫描，用户根覆盖 system 根）。
 

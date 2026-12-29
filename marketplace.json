@@ -4,33 +4,6 @@
     "homepage": "https://github.com/martin98-afk/DriFox",
     "plugins": [
         {
-            "name": "agent_trace",
-            "description": "智能体轨迹查看器 — 常驻顶部 tab，一键展开当前消息列表所有隐藏内容（system / user / hook / assistant / tool）以及每个步骤的耗时，类似 DeepSeek Harness 的轨迹面板",
-            "version": "0.1.0",
-            "author": "DriFox Contributors",
-            "license": "GPL-3.0-or-later",
-            "categories": [
-                "ui"
-            ],
-            "source": {
-                "type": "git-subdir",
-                "url": "https://github.com/martin98-afk/DriFox",
-                "path": "plugins/agent_trace",
-                "ref": "master"
-            },
-            "components": {
-                "ui": true
-            },
-            "display_name": {
-                "zh": "智能体轨迹"
-            },
-            "homepage": "https://github.com/martin98-afk/DriFox",
-            "icon": {
-                "light": "icons/icon_light.svg",
-                "dark": "icons/icon.svg"
-            }
-        },
-        {
             "name": "artifacts-manager",
             "description": "在消息卡片中展示成果。capture_preview 可在独立浏览器中预览本地网页、录制动效，show_artifacts 可登记已有文件。",
             "version": "1.2.0",

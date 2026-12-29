@@ -396,11 +396,14 @@ def _run_register(
 
 def _owned_provider_modules(plugin_name: str) -> dict:
     prefix = f"_plugin_provider_{plugin_name}_"
-    return {
-        name: module
-        for name, module in sys.modules.copy().items()
-        if name.startswith(prefix) and getattr(module, "__drifox_provider_owner__", None) == plugin_name
-    }
+    # 仅快照名称，避免热更新时拷贝整张模块表并持有无关模块。
+    owned = {}
+    for name in tuple(sys.modules):
+        if name.startswith(prefix):
+            module = sys.modules.get(name)
+            if getattr(module, "__drifox_provider_owner__", None) == plugin_name:
+                owned[name] = module
+    return owned
 
 
 def _purge_provider_modules(plugin_name: str) -> int:

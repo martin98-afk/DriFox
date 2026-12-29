@@ -54,8 +54,8 @@ def test_partial_subscribe_failure_rolls_back_connected_slots(qapp):
     reg.release_plugin("agent_trace")
 
 
-def test_trace_follows_dependency_and_backend_without_duplicate_receivers(qapp, monkeypatch):
-    from plugins.agent_trace.ui.trace_collector import TraceCollector
+def test_trace_follows_dependency_and_backend_without_duplicate_receivers(qapp, monkeypatch, trace_collector_class):
+    TraceCollector = trace_collector_class
 
     reg = CapabilityRegistry()
     first, second = _Backend(), _Backend()

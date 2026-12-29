@@ -89,3 +89,95 @@ def test_history_refresh_pipeline(monkeypatch, tmp_path):
             elif action in ("continue", "new"):
                 assert rows[0]["id"] == (f"s{4500 - i}" if action == "continue" else f"new{i}")
         print(f"history {action} median_ms={median(elapsed[2:]):.3f} median_bytes={median(sizes[2:])}")
+
+
+def test_history_refresh_servo(monkeypatch, tmp_path, qtbot):
+    """同步刷新至真实网页读取布局结束，排除测试轮询等待。"""
+    from PyQt5.QtCore import QEventLoop, QTimer
+
+    from plugins.qt_frontend.widgets.servo_view import servo_host_path
+    from tests.plugins.test_history_web_switcher import _reader
+
+    if not servo_host_path():
+        pytest.skip("需要本地 Servo 宿主")
+    web, manager, _ = _sidebar(monkeypatch, tmp_path)
+    monkeypatch.setattr(web.HistoryPage, "_snapshot", staticmethod(dict))
+    monkeypatch.setattr(web.HistoryPage, "_runtime_states", staticmethod(dict))
+    monkeypatch.setattr(web.HistoryPage, "_load_preferences", staticmethod(lambda: {"layout": "merged"}))
+    page = web.HistoryPage(context={"embedded": True})
+    qtbot.addWidget(page)
+    page.resize(310, 680)
+    page.show()
+    js = _reader(page, qtbot)
+    qtbot.waitUntil(lambda: page._ready and js("state.rows.length === 5000"), timeout=10000)
+    for action in ("snapshot", "continue", "new"):
+        samples = []
+        for i in range(9):
+            loop = QEventLoop()
+            timer = QTimer()
+            timer.setSingleShot(True)
+            timer.timeout.connect(loop.quit)
+            values = []
+
+            def done(value):
+                values.append(value)
+                loop.quit()
+
+            stamp = (datetime.now() + timedelta(seconds=i + 60 * (action == "new"))).strftime("%Y-%m-%d %H:%M:%S")
+            messages = [{"role": "user", "timestamp": stamp, "content": f"新问题 {i}"}]
+            start = perf_counter()
+            if action == "continue":
+                sid = f"s{4500 - i}"
+                assert manager.update_session_by_id(sid, messages, system_prompt="")
+            elif action == "new":
+                sid = f"new{i}"
+                manager.save_session(messages, session_id=sid, project="项目0")
+            else:
+                sid = "s0"
+                web._mark_rows_changed(page)
+            page.refresh()
+            page._bridge._flush_events()
+            page.view.page().runJavaScript(
+                "[state.rows[0].id, state.rows.length, stateRowById.size, host.scrollHeight, state.rev]", done
+            )
+            if not values:
+                timer.start(5000)
+                loop.exec_()
+            timer.stop()
+            samples.append((perf_counter() - start) * 1000)
+            assert values and values[0][:3] == [sid, 5000, 5000]
+            assert values[0][3] > 680 and values[0][4] == page._ui_rev
+        print(f"servo {action} median_ms={median(samples[2:]):.3f} max_ms={max(samples[2:]):.3f}")
+    # 按每次四行往返，记录被挪动的仍在视口内的旧节点，验证操作按钮目标和实际行序。
+    for direction in (1, -1):
+        timings = []
+        for _ in range(5):
+            result = js("""(() => {
+                const dir = DIRECTION;
+                const view = host.querySelector('.viewport');
+                const insert = view.insertBefore;
+                const start = dir > 0 ? 100 : 260;
+                list.scrollToIndex(start);
+                let moves = 0, retained = 0, misses = 0;
+                view.insertBefore = function(node, next) {
+                    if (node.parentNode === view) retained++;
+                    moves++;
+                    return insert.call(this, node, next);
+                };
+                const begin = performance.now();
+                try {
+                    for (let i=1; i<=40; i++) {
+                        const index = start + i * dir * 4;
+                        list.scrollToIndex(index);
+                        const box = host.getBoundingClientRect();
+                        const node = document.elementFromPoint(box.left+60, box.top+box.height/2)?.closest('.list-item');
+                        if (!node || node._item.id !== list.items[index].id) misses++;
+                    }
+                } finally {
+                    view.insertBefore = insert;
+                }
+                return [performance.now()-begin, moves, retained, misses];
+            })()""".replace("DIRECTION", str(direction)))
+            assert result[3] == 0
+            timings.append(result[0])
+        print(f"servo scroll {direction} median_ms={median(timings):.3f} moves={result[1]} retained={result[2]}")

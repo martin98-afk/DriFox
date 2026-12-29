@@ -76,7 +76,7 @@ const aliases = new Map([
     ['system-browser', '上网 打开网页 浏览网页 网址'],
     ['assistant_hub', '新建助手 切换助手 人格 角色 记忆 子代理'],
     ['worktree-manager', 'git 分支 工作目录 worktree'],
-    ['agent_trace', '运行记录 执行过程 调用记录'],
+    ['agent-trace', 'agent_trace 运行记录 执行过程 调用记录'],
 ]);
 function marketEntry() {
     return entries.find(item => item.plugin === 'plugin-marketplace' && item.kind === 'card');

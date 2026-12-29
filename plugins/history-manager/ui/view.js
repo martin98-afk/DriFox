@@ -594,6 +594,15 @@ function apply(data) {
     // 同 rev（重复刷新/回显）与更旧 rev（rpc 直接返回与 bridge 事件乱序时迟到）
     // 都整轮跳过——旧快照会把列表顺序/选中态冲回去（新建会话时偶发跳回旧序）。
     if (data && data.rev != null && state.rev != null && data.rev <= state.rev && state.rows) return;
+    if (data.packed) {
+        data.rows = data.rows.map(row => {
+            if (!Array.isArray(row)) return row;
+            const [id, title, desc, project, meta] = row;
+            return {id, session_id:id, title, desc, project, branch:'', team:'', members:[],
+                selected:false, pinned:false, state:'', unread:false, meta};
+        });
+        delete data.packed;
+    }
     const tabChanged = state.rev != null && data.tab != null && state.tab !== data.tab;
     if (state.tab !== data.tab || state.windowId !== data.windowId || state.filter !== data.filter) {
         resetListContext(data.embedded);

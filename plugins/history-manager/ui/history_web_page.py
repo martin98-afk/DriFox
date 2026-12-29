@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -832,7 +833,12 @@ class HistoryPage(WebUIPage):
                         changed[row["id"]] = diff
             if bucket != self._time_bucket:
                 self._time_bucket = bucket
+                # 超过一周且已显示月日的标准时间不会按分钟变化。按当前本地日期判断，
+                # 跨时区或系统时间回拨到最近一周时仍交回原格式化器。
+                cutoff = (datetime.now() - timedelta(days=7)).date().isoformat()
                 for row, stamp in zip(rows, times):
+                    if len(stamp) == 19 and stamp < cutoff and row["meta"] == stamp[5:10]:
+                        continue
                     meta = self._relative_time(stamp)
                     if row["meta"] != meta:
                         row["meta"] = meta

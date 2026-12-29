@@ -1123,7 +1123,7 @@ def _normalize_table_blocks(md_text: str) -> str:
 
     幂等：已经有空行的输入不产生任何改动。
     """
-    if "|" not in md_text:
+    if "|" not in md_text or "-" not in md_text:
         return md_text
     lines = md_text.split("\n")
     out: list = []
@@ -1289,8 +1289,8 @@ def _sanitize_incomplete_markdown(md_text: str, *, final: bool = False) -> str:
         if opening and _is_render_fence_lang(opening.group(2)):
             lang_token = opening.group(2)
             replacement = line.replace(lang_token, f"{lang_token}-{'incomplete' if final else 'streaming'}", 1)
-            md_text = md_text[:start] + replacement + md_text[start + len(line) :]
-        return md_text + "\n" + fence_marker
+            return "".join((md_text[:start], replacement, md_text[start + len(line) :], "\n", fence_marker))
+        return md_text + ("\n" + fence_marker)
     return md_text
 
 

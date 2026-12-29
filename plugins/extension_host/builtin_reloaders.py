@@ -339,8 +339,9 @@ def _purge_gateway_plugin_modules(plugin_name: str) -> None:
     # 新版模块由 RuntimeComponentLoader 按对象身份清理。这里只处理旧入口遗留的引用，
     # 避免插件名含下划线时误删邻居，也不要为了单个插件在事件线程做全堆回收。
     prefix = f"drifox_rt_gateways_{plugin_name}"
+    prefixes = (prefix + "_", prefix + ".")
     for name, module in sys.modules.copy().items():
-        if name != prefix and not name.startswith((prefix + "_", prefix + ".")):
+        if name != prefix and not name.startswith(prefixes):
             continue
         if getattr(module, "__drifox_runtime_owner__", None) is not None:
             continue

@@ -1797,7 +1797,7 @@ class PluginManager:
 
         系统插件保护改为名单制：仅 _NON_DISABLEABLE（system / plugin-marketplace）
         拒绝禁用——禁用它们会断核心链路（组件宿主/插件市场自身）且用户无法恢复。
-        其余内置插件（包括 manifest type=system 的 shortcut-manager、agent_trace、
+        其余内置插件（包括 manifest type=system 的 shortcut-manager、
         assistant_hub、welcome_changelog 等）允许通过 Settings.disabled_plugins
         禁用，与 installer 的 _set_managed_enabled 判定对齐。
 

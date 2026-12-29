@@ -97,7 +97,7 @@ def test_mixed_chat_latency(flow, tmp_path, monkeypatch):
         mw._display_current_session()
         qtbot.wait(500)
         flow["backend"].bind_ui_session(sid, session)
-        for name in ("system-message-output", "agent_trace"):
+        for name in ("system-message-output",):
             if not reg.is_loaded(name):
                 assert reg.load_plugin(name, Path(__file__).resolve().parents[2] / "plugins" / name)
                 added.append(name)

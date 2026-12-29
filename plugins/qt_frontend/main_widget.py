@@ -309,7 +309,7 @@ def _chat_layout_geometry(layout, lower, upper, placeholders):
     布局传播期间位置可能乱序，不能在首个越界项停止。找到有高度的批次前
     保留离屏项，让调用者仍能区分全零布局和仅可视范围内的零高批次。
     """
-    ph_by_widget = {id(widget): idx for idx, widget in (placeholders or {}).items()}
+    ph_by_widget = None
     native = callable(getattr(type(layout), "message_widgets", None))
     if native:
         widgets = layout.message_widgets()
@@ -333,7 +333,19 @@ def _chat_layout_geometry(layout, lower, upper, placeholders):
                 continue
         if has_height and top + height <= lower:
             continue
-        idx = ph_by_widget.get(id(widget))
+        idx = None
+        if placeholders:
+            # 批次前插、撤销和驻留恢复都可能改变编号。只接受当前表确认的提示，
+            # 旧控件及自定义布局仍按对象身份查找，几何始终实时读取。
+            hint = getattr(widget, "_placeholder_batch_hint", None) if native else None
+            if hint is not None and placeholders.get(hint) is widget:
+                idx = hint
+            else:
+                if ph_by_widget is None:
+                    ph_by_widget = {id(w): i for i, w in placeholders.items()}
+                idx = ph_by_widget.get(id(widget))
+                if idx is not None and native and hint is not None:
+                    widget._placeholder_batch_hint = idx
         if idx is None:
             idx = getattr(widget, "_message_index", None)
         if idx is not None and height > 0:
@@ -11234,12 +11246,22 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             except (AttributeError, RuntimeError, TypeError, ValueError):
                 buf = 0
             vp_start, vp_end = rng
-            for ph_idx in self._batch_placeholders:
-                if vp_start <= ph_idx <= vp_end:
-                    ph_in_view = True
-                    break
-                if vp_start - buf <= ph_idx <= vp_end + buf:
-                    ph_near = True
+            # 长会话按可见批次查表，避免滚到底部时逐个扫描所有占位。
+            # 乱序布局可能产生很宽的批区间，此时仍遍历较短的占位表。
+            slots = self._batch_placeholders
+            if vp_end - vp_start + 1 + 2 * max(0, buf) < len(slots):
+                ph_in_view = any(i in slots for i in range(vp_start, vp_end + 1))
+                if not ph_in_view:
+                    ph_near = any(i in slots for i in range(vp_start - buf, vp_start)) or any(
+                        i in slots for i in range(vp_end + 1, vp_end + buf + 1)
+                    )
+            else:
+                for ph_idx in slots:
+                    if vp_start <= ph_idx <= vp_end:
+                        ph_in_view = True
+                        break
+                    if vp_start - buf <= ph_idx <= vp_end + buf:
+                        ph_near = True
         return {
             "visible_ids": visible_ids,
             "near_cards": near_cards,
@@ -14760,6 +14782,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             from .widgets.history_span import HistorySpan
 
             spacer = HistorySpan(self.chat_container)
+            spacer._placeholder_batch_hint = batch_idx
             spacer.setFixedHeight(height)
             self.chat_layout.insertWidget(min(layout_index, self.chat_layout.count()), spacer)
             old = self._batch_placeholders.get(batch_idx)
@@ -22636,6 +22659,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         from .widgets.history_span import HistorySpan
 
         widget = HistorySpan(self.chat_container)
+        widget._placeholder_batch_hint = first
         widget.set_extent(stop - first, step, self.chat_layout.spacing())
         self.chat_layout.insertWidget(layout_index, widget)
         if self.chat_container.isVisible():

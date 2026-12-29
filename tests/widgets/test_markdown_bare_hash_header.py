@@ -103,6 +103,7 @@ def test_sanitize_entry_wires_escape():
     out = _sanitize_incomplete_markdown("#56 审计判定")
     assert out.startswith("\\#56"), out
 
+
 def test_style_block_untouched():
     """`<style>` / `<script>` 块内的行首 `#` 不能转义：ID 选择器被改成
     `\\#tu-tip` 后 CSS 解析成元素名选择器（永不匹配）→ 自绘 tooltip 的

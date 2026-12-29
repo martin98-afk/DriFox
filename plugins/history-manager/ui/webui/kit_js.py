@@ -657,6 +657,9 @@ kit.list = function (host, opts) {
         const nextRange = range(scrolling && !fitDirty, restoreTop);
         if (!nextRange) return;
         const [start, end] = nextRange;
+        // 向下滚动时要把旧头部移到尾部。先摘掉可复用的离屏行，否则按正序
+        // insertBefore 会逐一搬动仍在视口里的所有节点，还会打断其中的焦点。
+        const rotateHead = scrolling && start > mountedStart && start < mountedEnd;
         mountedStart = start;
         mountedEnd = end;
         const wanted = new Map();
@@ -669,6 +672,7 @@ kit.list = function (host, opts) {
             if (kind) {
                 if (!spare.has(kind)) spare.set(kind, []);
                 spare.get(kind).push(node);
+                if (rotateHead) node.remove();
             } else node.remove();
             nodes.delete(key);
         }

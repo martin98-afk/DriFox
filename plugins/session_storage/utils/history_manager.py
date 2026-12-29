@@ -519,17 +519,8 @@ class HistoryManager:
         self._save_cond = threading.Condition()
         self._save_inflight = 0
 
-        # === 轻量列表缓存 ===
-        # get_history_list() 的结果缓存，避免每次调用都排序+过滤+重建 dict。
-        # key: project (None=全部) 或 ("merge_team", project)（合并模式独立键），
-        # value: [list_of_lightweight_dicts]。
-        # 当 _history_sessions 发生变化时置 _cache_dirty = True。
-        #
-        # 🛡️ _cache_dirty 是**全局**脏标志，但缓存按 key 分桶保存。只清一个桶
-        # 却把全局标志复位，会让其余桶在下次读取时命中陈旧快照（"历史卡片看
-        # 不到刚结束的会话"根因，2026-10-15）。故置脏时整表作废（见
-        # _mark_cache_dirty），构建单桶时只复位该桶自己的脏位（见
-        # _cached_key_dirty）。
+        # 未筛选的普通列表允许单行替换，其他写入仍令所有分桶失效。
+        self._cache_epoch = 0
         self._cache_dirty: bool = True
         self._cached_lightweight: Dict[object, List[Dict]] = {}
 
@@ -570,15 +561,43 @@ class HistoryManager:
         self._prewarm_history()
 
     def _mark_cache_dirty(self):
-        """标记轻量列表缓存为脏，下次 get_history_list 时重新构建
+        """全部分桶同时失效，阻止较早开始的读请求将旧投影重新放回缓存。"""
+        with self._get_history_lock():
+            self._cache_epoch += 1
+            self._cache_dirty = True
+            self._cached_lightweight.clear()
 
-        🛡️ 整表作废（而非只置全局标志）：缓存按 cache_key 分桶，多个读取者
-        （历史页 merge_team=True、欢迎卡片/工作区树 merge_team 缺省）交错读取。
-        只置全局标志的话，先被读到的那个桶重建后把标志复位，其余桶仍停留在
-        旧快照上，读到的桶会一直返回陈旧列表。清空整表 = 所有桶下次必重建。
-        """
-        self._cache_dirty = True
-        self._cached_lightweight.clear()
+    def _refresh_cached_session(self, record: Dict, removed_id: str | None, *, moved: bool) -> None:
+        """锁内更新已发布的普通会话列表。项目分桶、团队聚合和复杂重排仍整桶失效。"""
+        updated = {}
+        if not self._cache_dirty and not record.get("team_run_id"):
+            for key in (None, ("merge_team", None)):
+                rows = self._cached_lightweight.get(key)
+                if rows is None or len(rows) + (removed_id is None) != len(self._history_sessions):
+                    continue
+                if key is not None and any(row.get("team_merged") for row in rows):
+                    continue
+                # 命中读取不等后台写库的结构锁，发布过的列表只读。
+                rows = rows.copy()
+                if removed_id is not None:
+                    index = next((i for i, row in enumerate(rows) if row.get("session_id") == removed_id), -1)
+                    if index < 0:
+                        continue
+                    rows.pop(index)
+                else:
+                    index = 0
+                if moved:
+                    # 保存把原记录移到头部，按触发时间稳定降序，同秒新记录排在前面。
+                    index = 0
+                    stamp = record.get("last_user_ts") or record.get("last_time") or ""
+                    if rows and stamp < (rows[0].get("last_user_ts") or rows[0].get("last_time") or ""):
+                        continue
+                rows.insert(index, self._to_lightweight_entry(record))
+                updated[key] = rows
+        self._mark_cache_dirty()
+        if updated:
+            self._cached_lightweight.update(updated)
+            self._cache_dirty = False
 
     @property
     def _history_sessions(self) -> List[Dict]:
@@ -620,17 +639,16 @@ class HistoryManager:
         因此正向遍历首次出现的即为最新，保留即可。
         """
         with self._history_lock:
-            seen_ids = set()
-            unique_sessions = []
+            # 有序字典保留首条。正常无重复时无需再为全部记录构造列表。
+            unique_sessions = {}
             for session in self._history_sessions:
                 session_id = session.get("session_id")
-                if session_id and session_id not in seen_ids:
-                    seen_ids.add(session_id)
-                    unique_sessions.append(session)
+                if session_id:
+                    unique_sessions.setdefault(session_id, session)
             removed = len(self._history_sessions) - len(unique_sessions)
             if removed > 0:
                 logger.warning(f"[HistoryManager] 移除了 {removed} 个重复会话")
-                self._history_sessions = unique_sessions
+                self._history_sessions = list(unique_sessions.values())
                 self._mark_cache_dirty()
             elif len(self._history_by_id) != len(unique_sessions):
                 self._sync_session_index()
@@ -847,8 +865,11 @@ class HistoryManager:
             if evicted:
                 for s in evicted:
                     self._index_remove(s.get("session_id"))
-                self._history_sessions = self._history_sessions[: self._history_limit]
-        self._mark_cache_dirty()
+                del self._history_sessions[self._history_limit :]
+            removed_id = new_session_id if existing_index is not None else None
+            if evicted:
+                removed_id = evicted[0].get("session_id")
+            self._refresh_cached_session(session_record, removed_id, moved=True)
 
         # 持久化到 SQLite
         self._persist_session(session_record)
@@ -989,7 +1010,7 @@ class HistoryManager:
             session = self._history_by_id.get(session_id)
             if session is not None:
                 session["title"] = new_title
-                self._mark_cache_dirty()
+                self._refresh_cached_session(session, session_id, moved=False)
                 return True
         return False
 
@@ -1001,7 +1022,7 @@ class HistoryManager:
             session = self._history_by_id.get(session_id)
             if session is not None:
                 session["user_edited_title"] = edited
-                self._mark_cache_dirty()
+                self._refresh_cached_session(session, session_id, moved=False)
                 return True
         return False
 
@@ -1273,46 +1294,37 @@ class HistoryManager:
         if sync_db:
             self._reload_if_db_changed()
 
-        # 🚀 轻量列表缓存：避免每次调用都排序+过滤+重建 dict
-        # merge_team 使用独立缓存键，避免与默认列表互相污染
-        #
-        # 🛡️ 脏判定必须落到「整表作废」而非「跳过本次命中」：全局脏时清空所有
-        # 分桶再重建当前桶，保证任一读取者（历史页 / 欢迎卡片 / 工作区树）之后
-        # 读到的都是新数据。旧实现只跳过命中、由先读到的桶复位全局标志，其余
-        # 分桶长期停留在旧快照（历史卡片看不到刚结束的会话，2026-10-15 根因）。
-        # 同时兼容「外部直接置 _cache_dirty = True」的调用方。
-        cache_key = ("merge_team", project) if merge_team else project  # None 表示全部项目
-        if not with_messages:
+        cache_key = ("merge_team", project) if merge_team else project
+        if not with_messages and not self._cache_dirty:
+            cached = self._cached_lightweight.get(cache_key)
+            if cached is not None:
+                return list(cached)
+
+        with self._get_history_lock():
             if self._cache_dirty:
                 self._cached_lightweight.clear()
-            elif cache_key in self._cached_lightweight:
-                return list(self._cached_lightweight[cache_key])
+            self._deduplicate_history_sessions()
+            sessions = self._history_sessions.copy()
+            epoch = self._cache_epoch
 
-        self._deduplicate_history_sessions()
-        sessions = self._history_sessions
+        # 团队聚合可能读取其他服务和数据库，不在结构锁内执行。
         if project:
             sessions = [s for s in sessions if s.get("project", "默认项目") == project]
-        # 按最后用户触发对话时间排序（last_user_ts；存量缺列回退 last_time），
-        # 流式回复/工具调用只更新 last_time，不再让列表顺序抖动
-        sessions = sorted(sessions, key=lambda x: x.get("last_user_ts") or x.get("last_time") or "", reverse=True)
-
-        if not with_messages:
-            # 轻量模式：仅保留列表展示所需字段，剔除重量级字段
-            # 同时确保 preview 字段存在（兼容旧数据）
-            if merge_team:
-                result = self._merge_team_lightweight(sessions)
-            else:
-                result = [self._to_lightweight_entry(s) for s in sessions]
-
-            # 缓存构建结果，下次直接返回。
-            # ⚠️ 单桶重建后不复位全局 _cache_dirty：其余分桶尚未重建，复位会让
-            # 它们命中旧快照。全局标志只在整表作废（_mark_cache_dirty）时置位，
-            # 在这里由「已清空整表 + 本桶已写入」的读取路径自然消化。
-            self._cached_lightweight[cache_key] = list(result)
-            self._cache_dirty = False
-            return result
-
-        return sessions
+        sessions.sort(key=lambda x: x.get("last_user_ts") or x.get("last_time") or "", reverse=True)
+        if with_messages:
+            return sessions
+        if merge_team:
+            result = self._merge_team_lightweight(sessions)
+        else:
+            result = [self._to_lightweight_entry(s) for s in sessions]
+        with self._history_lock:
+            # 后台保存可能在构建期间更新了索引，旧投影不能覆盖新一代缓存。
+            if epoch == self._cache_epoch:
+                # 限制不存在的项目名产生的负缓存，保留常用空项目的快速读取。
+                if result or not project or len(self._cached_lightweight) < 64:
+                    self._cached_lightweight[cache_key] = list(result)
+                self._cache_dirty = False
+        return result
 
     def _to_lightweight_entry(self, s: Dict) -> Dict:
         """构建单个会话的轻量列表条目（get_history_list 轻量模式共用）。
@@ -3180,7 +3192,7 @@ class HistoryManager:
             # 以保持与 SQLite ORDER BY updated_at DESC 一致。
             self._history_sessions.insert(0, updated)
             self._history_by_id[session_id] = updated
-        self._mark_cache_dirty()
+            self._refresh_cached_session(updated, session_id if index is not None else None, moved=True)
         self._schedule_save(session_id)
         return True
 

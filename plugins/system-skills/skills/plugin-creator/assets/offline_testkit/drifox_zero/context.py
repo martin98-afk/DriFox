@@ -85,19 +85,22 @@ class _EventListener:
 
     def subscribe(self):
         with self.lock:
-            if self.scope.closed or self.removed:
-                return
-            listeners = self.listeners
-            handlers = listeners.get(self.event)
-            if self.prepend:
-                if not isinstance(handlers, OrderedDict):
-                    handlers = listeners[self.event] = OrderedDict(handlers or {})
-                handlers[self] = self
-                handlers.move_to_end(self, last=False)
-            else:
-                if handlers is None:
-                    handlers = listeners[self.event] = {}
-                handlers[self] = self
+            self.subscribe_locked()
+
+    def subscribe_locked(self):
+        if self.scope.closed or self.removed:
+            return
+        listeners = self.listeners
+        handlers = listeners.get(self.event)
+        if self.prepend:
+            if not isinstance(handlers, OrderedDict):
+                handlers = listeners[self.event] = OrderedDict(handlers or {})
+            handlers[self] = self
+            handlers.move_to_end(self, last=False)
+            return
+        if handlers is None:
+            handlers = listeners[self.event] = {}
+        handlers[self] = self
 
     def unsubscribe(self):
         with self.lock:
@@ -572,7 +575,7 @@ class Context:
             # 试载和嵌套挂载期间，旧实例仍是唯一可以接收事件的一代。
             pending = self._scope.pending_setups
             if pending is None:
-                listener.subscribe()
+                listener.subscribe_locked()
             else:
                 pending[listener.subscribe] = None
         return remove

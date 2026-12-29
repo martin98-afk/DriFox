@@ -78,10 +78,13 @@ def test_input_buttons_many_windows(qapp, qtbot, monkeypatch):
     _report("input-6x32", samples)
 
 
-def test_history_footer_refresh(qtbot, monkeypatch):
-    from plugins.agent_trace import ui
-    from plugins.agent_trace.ui.trace_collector import TraceCollector
-    from plugins.agent_trace.ui.trace_models import EntryKind, TraceRecord
+def test_history_footer_refresh(qtbot, monkeypatch, optional_trace_ui, trace_collector_class):
+    from importlib import import_module
+
+    ui = optional_trace_ui
+    TraceCollector = trace_collector_class
+    models = import_module("agent-trace.ui.trace_models")
+    EntryKind, TraceRecord = models.EntryKind, models.TraceRecord
 
     host = QWidget()
     host._window_id = "probe"
@@ -169,8 +172,8 @@ def test_switch_with_plugin_tabs(qapp, qtbot, monkeypatch):
     _report("restore-40", for_scope["scope-a"])
 
 
-def test_trace_after_worker_snapshot(qapp):
-    from plugins.agent_trace.ui.trace_collector import TraceCollector
+def test_trace_after_worker_snapshot(qapp, trace_collector_class):
+    TraceCollector = trace_collector_class
     from plugins.conversation_engine.core.conversation.chat_session import ChatSession
 
     session = ChatSession(name="trace-perf")

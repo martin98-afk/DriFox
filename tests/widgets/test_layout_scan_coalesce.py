@@ -354,6 +354,42 @@ def test_native_scan_skips_far_heights_and_finds_out_of_order_rows(qtbot):
     assert slots[-1].reads == 2
 
 
+def test_native_placeholder_hints_follow_reindex_and_replacement(qtbot):
+    from plugins.qt_frontend.widgets.modules.chat_area_module import ChatMessageLayout
+
+    class Slots(dict):
+        reads = 0
+
+        def items(self):
+            self.reads += 1
+            return super().items()
+
+    win = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
+    area = win.chat_scroll_area = QScrollArea()
+    qtbot.addWidget(area)
+    body = win.chat_container = QWidget()
+    win.chat_layout = ChatMessageLayout(body, area)
+    area.setWidget(body)
+    win._batch_placeholders = Slots()
+    win._virtual_scroll_buffer = 1
+    win._incremental_visible_batch_count = 2
+    for i in range(32):
+        assert win._install_batch_placeholder(i, 100, i)
+    area.resize(350, 240)
+    area.show()
+    QApplication.processEvents()
+    before = win._scan_chat_layout_once()
+    assert before["ph_in_view"] and win._batch_placeholders.reads == 0
+    start, end = before["rng"]
+    win._batch_placeholders = Slots((i + 1, w) for i, w in win._batch_placeholders.items())
+    assert win._viewport_batch_range() == (start + 1, end + 1)
+    assert win._batch_placeholders.reads == 1
+    assert win._viewport_batch_range() == (start + 1, end + 1)
+    assert win._batch_placeholders.reads == 1
+    win._batch_placeholders[1] = QWidget(body)
+    assert win._viewport_batch_range() == (start + 2, end + 1)
+
+
 def test_reading_offset_reuses_members_but_reads_live_position(qtbot):
     from plugins.qt_frontend.widgets.message_card import MessageCard
     from plugins.qt_frontend.widgets.modules.chat_area_module import ChatMessageLayout

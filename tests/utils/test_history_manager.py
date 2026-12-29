@@ -66,6 +66,19 @@ def _lightweight_session(index: int) -> Dict:
     }
 
 
+def test_empty_project_queries_are_bounded_and_keep_first_duplicate(monkeypatch, tmp_path):
+    manager = _make_manager(monkeypatch, tmp_path)
+    manager._history_loaded = True
+    newest = _lightweight_session(1)
+    manager._history_sessions = [newest, dict(newest, title="旧标题"), _lightweight_session(2)]
+    for i in range(200):
+        assert manager.get_history_list(f"missing-{i}", sync_db=False) == []
+    assert len(manager._cached_lightweight) <= 64
+    assert manager._history_by_id[newest["session_id"]] is newest
+    rows = manager.get_history_list(sync_db=False)
+    assert [row["title"] for row in rows] == ["会话 2", "会话 1"]
+
+
 def test_save_session_does_not_hide_sessions_loaded_from_sqlite(monkeypatch, tmp_path):
     """保存一条会话后，不应把已加载的第 101 条历史记录从列表中截掉。"""
     manager = _make_manager(monkeypatch, tmp_path)

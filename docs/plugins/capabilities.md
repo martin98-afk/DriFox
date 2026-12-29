@@ -846,7 +846,7 @@ stop = caps.inject(["stream.subscribe"], bind_stream)
 # 视图提前关闭或改绑其他后端时调用 stop()
 ```
 
-`inject` 等到该组能力全部可用时调用一次初始化函数。提供者下线时先调用清理函数，依赖重新就绪后再次初始化。撤权或卸载结束这次登记，重新授权后要从新实例的能力池重新登记。初始化和清理都应快速、同步地返回。实际用法见 `plugins/agent_trace/ui/trace_collector.py`。
+`inject` 等到该组能力全部可用时调用一次初始化函数。提供者下线时先调用清理函数，依赖重新就绪后再次初始化。撤权或卸载结束这次登记，重新授权后要从新实例的能力池重新登记。初始化和清理都应快速、同步地返回。实际用法见 [社区插件 Agent Trace 的采集器](https://github.com/martin98-afk/drifox-plugins/blob/main/plugins/agent-trace/ui/trace_collector.py)。在插件市场搜索「智能体轨迹」即可安装。主程序不再内置该插件。运行宿主集成测试时，可将 `DRIFOX_TEST_PLUGINS` 设为社区仓库的 `plugins` 目录。
 
 ### 插件管理 / 命令
 
