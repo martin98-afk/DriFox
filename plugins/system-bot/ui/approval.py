@@ -27,6 +27,11 @@ class Approval(QWidget):
         self.title = title
         top.addWidget(title, 1)
         self.update_count(count)
+        label = "全员转为仅对话" if "members" in self.c.current else "转为仅对话"
+        self.chat_only = QPushButton(label)
+        self.chat_only.setToolTip("拒绝本轮所有待处理请求，所有成员根据已有结果继续回答。已经开始的操作不会撤销。")
+        self.chat_only.clicked.connect(self.switch_to_chat)
+        top.addWidget(self.chat_only)
         stop = QPushButton("停止任务")
         stop.setObjectName("stopTask")
         stop.clicked.connect(self.stop)
@@ -79,7 +84,7 @@ class Approval(QWidget):
         self.once.setObjectName("allowOnce")
         self.once.clicked.connect(lambda: self.decide(True))
         bottom.addWidget(self.once)
-        for button in (self.read, self.deny, self.once, self.terminal, self.terminal_off, stop):
+        for button in (self.read, self.deny, self.once, self.terminal, self.terminal_off, self.chat_only, stop):
             button.setCursor(Qt.CursorShape.PointingHandCursor)
             button.setAutoDefault(False)
         self.recolor(parent._appearance)
@@ -126,6 +131,10 @@ class Approval(QWidget):
         if value == "terminal-off" and not self.request.get("terminal"):
             return
         self.c.answer(self.key, self.request, value)
+
+    def switch_to_chat(self):
+        if self.current():
+            self.c.switch_to_chat(self.key)
 
     def stop(self):
         if self.current():

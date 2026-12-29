@@ -48,15 +48,25 @@ class Stopped(Exception):
     pass
 
 
+class ToolsDisabled(ValueError):
+    """用户在审批时转为仅对话，未执行的请求按取消记录。"""
+
+
 class Cancellation:
     def __init__(self):
         self.stopped = Event()
+        self.tools_off = Event()
         self.lock = Lock()
         self.resources = []
 
     def check(self):
         if self.stopped.is_set():
             raise Stopped()
+
+    def check_tool(self):
+        self.check()
+        if self.tools_off.is_set():
+            raise ToolsDisabled("用户已转为仅对话，跳过本轮剩余工具")
 
     def track(self, stack, resource):
         def release():
@@ -152,7 +162,6 @@ def schema(name, description, *fields):
 
 def mcp_schemas():
 
-
     return {s["function"]["name"]: s for s in mcp_clients().get_tool_schemas()}
 
 
@@ -209,7 +218,7 @@ def execute(name, args, tools, folder, ask, token):
         content = args.get("text", "")
         if not ask(name, f"{path}\n\n{content}" if name == "create_file" else str(path)):
             return ToolFailure("用户已拒绝")
-        token.check()
+        token.check_tool()
         if workspace_path(folder, args["path"]) != path:
             raise ValueError("路径发生变化")
         if name == "list_files":
@@ -222,12 +231,11 @@ def execute(name, args, tools, folder, ask, token):
             file.write(content.encode())
         return "已创建 " + path.name
 
-
     manager = mcp_clients()
     bound = manager.nested_target(name)
     if not bound or not ask(name, json.dumps(args, ensure_ascii=False, indent=2)):
         return ToolFailure("工具已断开或用户拒绝")
-    token.check()
+    token.check_tool()
     result = manager.call_tool_sync(name, args, expected=bound[1])
     return str(result.content) if result.success else ToolFailure(result.error or "MCP 调用失败")
 
@@ -236,7 +244,7 @@ class Calls:
     """兼容仅首块携带 ID、后续只带 index 和一次性交付完整参数的传输器。"""
 
     def __init__(self):
-        self._rows = {}
+        self._rows: dict[str, dict[str, Any]] = {}
         self.indices = {}
         self._pieces = {}
 
@@ -255,7 +263,8 @@ class Calls:
         self.indices[event.index] = key
         row = self._rows.get(key)
         if row is None:
-            row = self._rows[key] = dict(id=key, type="function", function=dict(name="", arguments=""))
+            self._rows[key] = dict(id=key, type="function", function=dict(name="", arguments=""))
+            row = self._rows[key]
         if event.name:
             row["function"]["name"] = event.name
         if event.thought_signature:

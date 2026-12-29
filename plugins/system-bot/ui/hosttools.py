@@ -181,7 +181,7 @@ class Session:
         if self.executor is None:
             self.cwd = cwd
             self.executor = executors.ToolExecutor(workdir=str(cwd))
-        token.check()
+        token.check_tool()
         context = {"session_id": session, "_expected_entry": entry, "_cancelled": token.stopped.is_set}
         if name == "bash":
             # 预执行钩子不得将已经检查的命令替换为其他命令。

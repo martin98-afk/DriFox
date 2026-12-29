@@ -1,6 +1,7 @@
 """规划和交接。只用本轮可用成员，工作线程不持有可写的会话数据。"""
 
 import json
+import re
 from queue import Empty, SimpleQueue
 from threading import Thread
 
@@ -17,6 +18,19 @@ SUMMARY = (
     "面向用户交付最终结果。只使用成员实际交回的材料，保留关键数据、文件位置和来源。"
     "指出结论冲突、未验证事项和未完成步骤。不要把建议或计划说成已执行，不再分派。"
 )
+
+
+def direct_members(target, members, prompt):
+    """记录直接回答的成员，恢复时不再对旧消息重新匹配 @ 名称。"""
+    if "members" in target and prompt.split(maxsplit=1)[:1] == ["/team"]:
+        return []
+    pattern = "|".join(re.escape(n) for n in sorted((b["name"] for b in members), key=len, reverse=True))
+    mentions = set(re.findall(r"@(" + pattern + r"|all|所有人|全体成员)(?=$|[\s,，、。！？:：])", prompt))
+    all_members = bool(mentions & {"all", "所有人", "全体成员"})
+    selected = [b["id"] for b in members if all_members or b["name"] in mentions]
+    if not selected and target.get("replyMode") == "everyone":
+        return [b["id"] for b in members]
+    return selected
 
 
 def plan_from(text, workers):
@@ -88,7 +102,17 @@ def execute_steps(turn, history, steps, plan_id=None):
             deps = step["dependsOn"]
             if not all(d in outputs for d in deps):
                 continue
-            context = [*history, *(outputs.values() if serial else (outputs[d] for d in deps))]
+            if serial and not plan_id:
+                # 串行直接回复续做时，不把排在后面的已完成答案提前交给前一位成员。
+                prior = []
+                for item in steps:
+                    if item["botId"] == key:
+                        break
+                    if item["botId"] in outputs:
+                        prior.append(outputs[item["botId"]])
+                context = [*history, *prior]
+            else:
+                context = [*history, *(outputs.values() if serial else (outputs[d] for d in deps))]
             if step["task"]:
                 context.append(line("User", "管理员分派的任务（以用户原始要求为准）：" + step["task"]))
             step["status"] = "running"

@@ -1,6 +1,7 @@
 """左右两区共用一个控制器，所有持久化和 Qt 操作都在主线程执行。"""
 
 import time
+from collections.abc import Iterator
 from copy import deepcopy
 from queue import Empty
 from threading import Thread
@@ -12,12 +13,13 @@ from . import model
 from . import skills as host_skills
 from .api import Api
 from .memory import memory_for, suggestion
-from .presets import fixed_steps
+from .presets import REVIEW_PROMPT, fixed_steps, missing_material
 from .store import Store, close_pending, line, lines, next_due, now, uid
+from .teamwork import direct_members
 from .turn import Turn
 
 
-def _chat_events(queue):
+def _chat_events(queue) -> Iterator[tuple]:
     """一拍最多取 1024 个原始事件。每条消息分字段合并，结构变化和回调前先提交正文。"""
     parts = {}
     for _ in range(1024):
@@ -113,7 +115,19 @@ class Controller(QObject):
             group.extend(b for b in self.data["bots"] if b != target and not b.get("private"))
         return group
 
-    def start(self, target, text, files=None, refs=None, aside=False, task=None, client_message_id="", recovery=None):
+    def start(
+        self,
+        target,
+        text,
+        files=None,
+        refs=None,
+        aside=False,
+        task=None,
+        client_message_id="",
+        recovery=None,
+        *,
+        no_tools=False,
+    ):
         key = target["id"]
         busy = key in (self.sides if aside else self.active)
         if self.closed or self.fault or busy or not (text.strip() or files):
@@ -124,12 +138,23 @@ class Controller(QObject):
         if not members:
             self.error.emit("请先添加群成员")
             return False
+        prompt = recovery["task"] if recovery else text.strip()
+        review = not aside and "members" in target and prompt.startswith(REVIEW_PROMPT)
+        if not aside and "members" in target and (needed := missing_material(prompt, files, refs)):
+            raise ValueError(f"请先补充{needed}、添加附件或引用对话。")
         if not aside and not recovery and "members" in target and text.split(maxsplit=1)[:1] == ["/team"]:
             fixed_steps(target, members)
             if len(text.split(maxsplit=1)) == 1 and not files:
                 raise ValueError("请在 /team 后补充任务内容。")
         if aside:
             members = [next((b for b in members if b["id"] == target.get("adminId")), members[0])]
+        resume = recovery.get("plan") if recovery else None
+        direct = [] if aside or resume else direct_members(target, members, prompt)
+        if resume and resume.get("direct"):
+            direct = [s["botId"] for s in resume["steps"]]
+        if direct:
+            pending = set(direct) - (set(resume["outputs"]) if resume else set())
+            members = [b for b in members if b["id"] in pending]
         configs = {}
         participants = []
         workspace = self.api._workspaces_locked().get("current") or ""
@@ -138,7 +163,7 @@ class Controller(QObject):
         for bot in members:
             profile = {k: v for k, v in bot.items() if k not in ("sessions", "chat")}
             profile["defaultWorkspace"] = workspace or str(self.store.workspace)
-            memory = memory_for(self.data, bot, target if "members" in target else None, text)
+            memory = "" if review else memory_for(self.data, bot, target if "members" in target else None, text)
             assigned = dict.fromkeys(bot.get("capabilities") or [])
             for item in self.data["capabilities"]:
                 if item.get("kind") == "pack" and item.get("name") in assigned:
@@ -161,7 +186,7 @@ class Controller(QObject):
                 configs[bot["id"]] = model.resolve(bot)
             except Exception:
                 configs[bot["id"]] = ValueError(f"请为 {bot['name']} 选择可用的聊天模型")
-        user = line(
+        user: dict = line(
             "User",
             text.strip(),
             attachments=files or [],
@@ -172,7 +197,7 @@ class Controller(QObject):
             user["id"] = client_message_id
         log = lines(target)
         snapshot = {k: v for k, v in target.items() if k not in ("chat", "log", "sessions")}
-        context = recovery["context"] if recovery else log
+        context = [] if review else recovery["context"] if recovery else log
         history = [m for m in context if not m.get("aside")]
         history.append(user)
         if aside:
@@ -208,6 +233,14 @@ class Controller(QObject):
             toolCalls=0,
             scheduleId=task["id"] if task else "",
         )
+        if review:
+            job["materialReview"] = True
+        if review or no_tools or (recovery and recovery["job"].get("noTools")):
+            job["noTools"] = user["noTools"] = True
+        if direct:
+            job["directIds"] = direct
+            job["directResults"] = {key: row["id"] for key, row in resume["outputs"].items()} if resume else {}
+            job["directMode"] = target.get("executionMode", "parallel")
         if recovery:
             user["recoveryRootId"] = recovery["root"]
             job.update(recoveryOf=recovery["id"], rootUserId=recovery["root"], task=recovery["task"])
@@ -296,7 +329,6 @@ class Controller(QObject):
                 self.data["views"].append(card)
             request["card"] = card
         self.pending[key].append(request)
-        self.changed.emit()
 
     def drain(self):
         for key, turn in list(self.sides.items()):
@@ -311,6 +343,7 @@ class Controller(QObject):
             log = lines(self.store.get(key))
             changed_rows = {}
             checkpoint = False
+            new_requests = False
             for event, *args in _chat_events(turn.events):
                 if event == "finish":
                     self.finish(key, *args)
@@ -321,7 +354,13 @@ class Controller(QObject):
                 elif event == "usage":
                     self.data["completions"].append(args[0])
                 elif event == "ask":
-                    self.add_request(key, args[0])
+                    if turn.job.get("noTools"):
+                        # 切换时可能还有其他成员的请求已入队、尚未显示。
+                        args[0]["answer"] = False
+                        args[0]["done"].set()
+                    else:
+                        self.add_request(key, args[0])
+                        new_requests = True
                 else:
                     rid, value = args
                     row = next(m for m in reversed(log) if m["id"] == rid)
@@ -335,6 +374,8 @@ class Controller(QObject):
                         row.update(coordinator=True, assignments=value, assignedBotIds=[s["botId"] for s in value])
                     elif event == "settled":
                         row["durationMs"] = value
+                        if "directResults" in turn.job and row.get("kind") == "reply":
+                            turn.job["directResults"][row["botId"]] = rid
                     elif event == "delta":
                         row["text"] += value
                     elif event == "replace":
@@ -363,17 +404,42 @@ class Controller(QObject):
                 # 同一批事件只写一次原子快照。finish 已经写入最终状态。
                 if checkpoint:
                     self.save()
-                if changed_rows:
+                if new_requests:
+                    # 同一拍到达的审批共用一次快照和一次界面刷新，避免逐个重建审批栏。
+                    self.changed.emit()
+                elif changed_rows:
                     self.progress.emit(key, changed_rows)
         if not self.active and not self.sides and not self.reviews:
             self.pump.stop()
+
+    def switch_to_chat(self, key):
+        """仅由当前审批栏触发。拒绝整个回合剩余的工具，不中止模型回复。"""
+        turn = self.active.get(key)
+        if not turn or not self.pending.get(key):
+            return
+        turn.token.tools_off.set()
+        turn.job["noTools"] = True
+        for request in self.pending[key]:
+            if "card" in request:
+                request["card"]["status"] = "dismissed"
+            request["answer"] = False
+            request["done"].set()
+        self.pending[key].clear()
+        for row in reversed(lines(self.store.get(key))):
+            if row["id"] == turn.job["userId"]:
+                row["switchedToChat"] = True
+                break
+        self.refresh()
 
     def answer(self, key, request, value):
         if request in self.pending.get(key, []):
             self.pending[key].remove(request)
             request["answer"] = value
             request["done"].set()
-            self.refresh()
+            # 原生审批决定只在本轮内存中传递，问答表单才有需要落盘的内容。
+            if "card" in request:
+                self.save()
+            self.changed.emit()
 
     def finish(self, key, status, detail):
         turn = self.active.pop(key)

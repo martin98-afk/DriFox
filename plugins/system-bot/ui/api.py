@@ -10,6 +10,7 @@ from . import hosttools, memory, model, presets, skills
 from .recovery import ISSUES, receipt, resume_plan, segment
 from .services import Services
 from .store import line, lines, normalize, now, uid, write_json
+from .teamwork import direct_members
 from .turn import Turn
 
 global_cards = use("service.qt_frontend:global_card_controller")
@@ -100,6 +101,8 @@ class Api(Services):
                 return None
             if p.get("aside"):
                 members = [next((b for b in members if b["id"] == target.get("adminId")), members[0])]
+            elif "members" in target and (direct := direct_members(target, members, p.get("content") or "")):
+                members = [member for member in members if member["id"] in direct]
             # 同一模型只检查一次。有人能回答时，仍按原有分派和部分失败规则处理。
             checked = set()
             for member in members:
@@ -146,7 +149,15 @@ class Api(Services):
             aside = ch == "team.btw.start" or bool(prefix)
             if prefix:
                 text = text[prefix.end() :].strip()
-            if not c.start(t, text, p.get("attachments"), p.get("references"), aside, client_message_id=client):
+            if not c.start(
+                t,
+                text,
+                p.get("attachments"),
+                p.get("references"),
+                aside,
+                client_message_id=client,
+                no_tools=p.get("noTools") is True,
+            ):
                 raise ValueError(c.fault or "请检查消息内容及成员，或等当前回复完成再试。")
             return dict(
                 accepted=True, clientMessageId=client, jobId=(c.sides if aside else c.active)[t["id"]].job["id"]
@@ -181,7 +192,6 @@ class Api(Services):
             raise ValueError("未找到关联的 Bot 记录")
         if ch == "team.browser":
             from urllib.parse import urlsplit
-
 
             url = str(p["url"]).strip()
             parsed = urlsplit(url)
@@ -523,10 +533,30 @@ class Api(Services):
         target = self.c.store.get(job["targetId"])
         start, user, rows = segment(target, job)
         report = receipt(job, rows, user)
+        needed = "members" in target and presets.missing_material(
+            job.get("task") or user["text"], user.get("attachments"), user.get("references")
+        )
+        if needed:
+            report.update(
+                needsMaterial=needed,
+                canContinue=False,
+                canRetry=False,
+                note=f"原任务缺少{needed}。请补充材料后重新发送，避免重复执行空模板。",
+            )
         if action in ("history", "receipt", "inspect"):
             if action == "inspect" and report["canRetry"]:
                 try:
-                    plan = resume_plan(target, rows, self.c.members(target), job.get("rootUserId", user["id"]))
+                    plan = resume_plan(target, rows, self.c.members(target), job)
+                    if plan and plan.get("direct"):
+                        done = plan["outputs"]
+                        pending = [s["name"] for s in plan["steps"] if s["botId"] not in done]
+                        report.update(
+                            resumeMembers=pending,
+                            reusedMembers=[s["name"] for s in plan["steps"] if s["botId"] in done],
+                            resumeCount=len(pending),
+                            canContinue=bool(pending),
+                        )
+                        return report
                     if plan:
                         count = len(plan["outputs"])
                         report["note"] += f"。继续时复用 {count} 份结果，仅重做未交回的分工和汇总。"
@@ -547,7 +577,9 @@ class Api(Services):
         context = log[:origin]
         resume = None
         if action == "continue":
-            resume = resume_plan(target, rows, self.c.members(target), root)
+            resume = resume_plan(target, rows, self.c.members(target), job)
+            if resume and resume.get("direct") and len(resume["steps"]) == len(resume["outputs"]):
+                raise ValueError("所有成员均已回复，无需续做。")
             if not resume:
                 context = [*context, original, *rows]
             prompt = "继续以下原任务。先核对已有结果，避免重复执行已完成的操作。\n" + prompt

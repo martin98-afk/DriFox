@@ -4571,6 +4571,14 @@
           if (!card2.isConnected) return;
           status.textContent = result.note;
           controls.replaceChildren();
+          if (result.needsMaterial) {
+            controls.append(button2("补充" + result.needsMaterial, () => {
+              card2.closest("dialog")?.close();
+              window.driFillMaterial(j.roomId, j.task);
+            }));
+          }
+          if (result.reusedMembers?.length) controls.append(el("p", "已交回 · " + result.reusedMembers.join("、"), "dri-reused"));
+          if (result.resumeMembers?.length) controls.append(el("p", "待回复 · " + result.resumeMembers.join("、"), "dri-remaining"));
           for (const t of result.tools) controls.append(el("p", t.name + " · " + t.calls + " 次请求 · 失败 " + t.failures + " 次 · 取消 " + t.cancelled + " 次"));
           if (result.result) controls.append(el("pre", result.result, "dri-recovery-output"));
           if (result.inputFound && (result.resultFound && !result.nativeRunning || result.ownRunning)) controls.append(button2(result.nativeRunning ? "接回运行中的任务" : "接回已保存结果", safe(async () => {
@@ -4580,7 +4588,8 @@
           })));
           if (result.canRetry) for (const action of ["continue", "retry"]) {
             if (action === "continue" && !result.canContinue) continue;
-            const label = result.resumeCount === 0 ? "仅重新汇总" : result.resumeCount > 0 ?
+            const label = result.resumeMembers ? "仅请 " + result.resumeCount + " 位成员续答" :
+              result.resumeCount === 0 ? "仅重新汇总" : result.resumeCount > 0 ?
               "续做 " + result.resumeCount + " 项并汇总" : "继续未完成步骤";
             const b = button2(action === "continue" ? label : "重新尝试原任务", safe(async () => {
               if (b.dataset.confirm !== "yes") {
@@ -7895,8 +7904,8 @@
       }
     }
     return {
-      submit(target, content, attachments = [], references = []) {
-        const entry = { id: crypto.randomUUID(), clientMessageId: null, target: { ...target }, content, attachments: structuredClone(attachments), references: structuredClone(references), at: (/* @__PURE__ */ new Date()).toISOString() };
+      submit(target, content, attachments = [], references = [], noTools = false) {
+        const entry = { id: crypto.randomUUID(), clientMessageId: null, target: { ...target }, content, noTools, attachments: structuredClone(attachments), references: structuredClone(references), at: (/* @__PURE__ */ new Date()).toISOString() };
         entry.clientMessageId = entry.id;
         entries.set(entry.id, entry);
         void deliver(entry);
@@ -7917,7 +7926,7 @@
         for (const id of accepted) entries.delete(id);
       },
       lines(target) {
-        return [...entries.values()].filter((e) => e.target.kind === target?.kind && e.target.id === target?.id).map((e) => ({ id: e.id, clientMessageId: e.id, who: "User", text: e.content, attachments: e.attachments, references:e.references, at: e.at, delivery: e.delivery, error: e.error }));
+        return [...entries.values()].filter((e) => e.target.kind === target?.kind && e.target.id === target?.id).map((e) => ({ id: e.id, clientMessageId: e.id, who: "User", text: e.content, attachments: e.attachments, references:e.references, noTools:e.noTools, at: e.at, delivery: e.delivery, error: e.error }));
       }
     };
   }
@@ -11491,7 +11500,7 @@
     };
     const questionsUI = createQuestions({ app, getQuestions: chatQuestions, answer: answerChatQuestion, nameOf: (id) => bot(id)?.name || "Bot", onError: (error) => notice(error.message || String(error)) });
     const composerDrafts = /* @__PURE__ */ new Map(), selectionKey = (value) => value ? value.kind + ":" + value.id : "";
-    const outbox = createOutbox({ send: (entry) => invoke(entry.target.kind === "room" ? "team.group.send" : "team.private.send", { [entry.target.kind === "room" ? "roomId" : "botId"]: entry.target.id, content: entry.content, attachments: entry.attachments, references: entry.references, clientMessageId: entry.id }), onChange: () => {
+    const outbox = createOutbox({ send: (entry) => invoke(entry.target.kind === "room" ? "team.group.send" : "team.private.send", { [entry.target.kind === "room" ? "roomId" : "botId"]: entry.target.id, content: entry.content, attachments: entry.attachments, references: entry.references, noTools: entry.noTools, clientMessageId: entry.id }), onChange: () => {
       if (!closed) render();
     } });
     const reactions = createReactions({ save: (input3) => invoke("team.react", input3), onChange: () => {
@@ -11600,6 +11609,17 @@
           !referencesDraft.length && chatQuestions().some(q => q.status === "pending"))) return false;
       return Boolean(item && (selected2?.kind === "room" ? groupWorking(item) : selected2?.kind === "bot" && (stoppingBots.has(item.id) || workingJobs(state, selected2).length)));
     }
+    let chatOnly = false;
+    const chatOnlyButton = el("button", "仅对话", "dri-action");
+    chatOnlyButton.type = "button";
+    chatOnlyButton.id = "dri-chat-only";
+    chatOnlyButton.title = "仅本次消息，所有参与成员都不调用工具。再次点击取消。";
+    chatOnlyButton.onclick = () => {
+      chatOnly = !chatOnly;
+      updateComposerAction();
+      $("content").focus({preventScroll:true});
+    };
+    $("submit").before(chatOnlyButton);
     function updateComposerAction() {
       window.driAsideMode?.();
       const item = current(), group = selected2?.kind === "room", working = conversationWorking(item), stopping = Boolean(working && (group ? item.stoppingWork || stoppingGroups.has(item.id) : stoppingBots.has(item.id))), submit = $("submit"), action = working ? "stop" : "send";
@@ -11610,7 +11630,12 @@
         submit.dataset.action = action;
       }
       submit.type = working ? "button" : "submit";
-      submit.disabled = working ? stopping : !item || attachmentComposer.busy || /^\/(?:btw|side)\s*$/i.test($("content").value) || !$("content").value.trim() && !attachmentsDraft.length;
+      const missingMaterial = window.driCheckMaterial?.();
+      const materialReview = group && $("content").value.trimStart().startsWith(window.driReviewPrompt);
+      chatOnlyButton.hidden = working || materialReview || /^\/(?:btw|side)(?:\s|$)/i.test($("content").value);
+      chatOnlyButton.setAttribute("aria-pressed", String(chatOnly));
+      chatOnlyButton.setAttribute("aria-label", chatOnly ? "本次仅对话，不调用工具，点击取消" : "本次仅对话，不调用工具");
+      submit.disabled = working ? stopping : missingMaterial || !item || attachmentComposer.busy || /^\/(?:btw|side)\s*$/i.test($("content").value) || !$("content").value.trim() && !attachmentsDraft.length;
       submit.setAttribute("aria-label", working ? stopping ? group ? "正在停止本群" : "正在停止" : group ? "停止本群" : "停止回复" : "发送消息");
       submit.title = working ? stopping ? "正在停止…" : group ? "停止本群全部工作" : "停止当前对话的回复和执行" : "发送消息";
       submit.setAttribute("aria-busy", String(stopping));
@@ -11778,7 +11803,7 @@
       renamingTarget = null;
       detailsPreview.reset();
       if (editing) closeSettings();
-      composerDrafts.set(selectionKey(selected2), { content: $("content").value, attachments: attachmentsDraft, references: referencesDraft });
+      composerDrafts.set(selectionKey(selected2), { content: $("content").value, attachments: attachmentsDraft, references: referencesDraft, chatOnly });
       selected2 = { kind, id };
       localStorage.setItem("pi-bot.selection", JSON.stringify(selected2));
       chatKey = "";
@@ -11786,6 +11811,7 @@
       $("content").value = saved?.content || "";
       attachmentsDraft = saved?.attachments || [];
       referencesDraft = saved?.references || [];
+      chatOnly = saved?.chatOnly || false;
       $("content").style.height = "28px";
       hideMentions();
       renderDraft();
@@ -12148,6 +12174,7 @@
             const wrap2 = el("div", "", "bt-urow"), bubble2 = el("div", "", "bt-ububble");
             wrap2.dataset.lineId = line.id;
             if (!freshConversation && !seenLines.has(line.jobId || line.id)) wrap2.dataset.btEnter = "new";
+            if (line.noTools || line.switchedToChat) bubble2.append(el("small", line.switchedToChat ? "中途转为仅对话" : "仅对话", "dri-chat-stamp"));
             appendAttachments(bubble2, line);
             for (const [index, ref] of (line.references || []).entries()) {
               if (!ref.text) continue;
@@ -13607,6 +13634,8 @@
       const prompt = $("content").value.trim();
       const fromDraft = prompt && !/^\/(?:btw|side)(?:\s|$)/i.test(prompt) &&
         !attachmentsDraft.length && !referencesDraft.length;
+      if (fromDraft && chatOnly) return notice("仅对话只适用于本次发送。请先取消仅对话，再设置定时任务。");
+      if (fromDraft && window.driCheckMaterial?.()) return notice("请补充材料后再创建定时任务。");
       const task = fromDraft ? {prompt} : null;
       features.schedules(task, void 0, selected2).catch(error => notice(error.message));
     };
@@ -13937,13 +13966,17 @@
         }
         return;
       }
+      if (window.driCheckMaterial?.()) {
+        $("content").focus();
+        return;
+      }
       // 提交前只读检查。等待期间切换会话或修改草稿，都不能让旧的回调清空新输入。
-      const input = $("content").value, files = attachments.slice(), refs = references.slice();
+      const input = $("content").value, files = attachments.slice(), refs = references.slice(), noTools = chatOnly;
       answerSending = true;
       try {
-        const missing = await call("drifox.modelSetup", { id: target2.id, aside });
+        const missing = await call("drifox.modelSetup", { id: target2.id, aside, content });
         const unchanged = (now, before) => now.length === before.length && now.every((item, i) => item === before[i]);
-        if (closed || selectionKey(selected2) !== selectionKey(target2) || $("content").value !== input ||
+        if (closed || selectionKey(selected2) !== selectionKey(target2) || $("content").value !== input || chatOnly !== noTools ||
             !unchanged(attachmentsDraft, files) || !unchanged(referencesDraft, refs) ||
             composing || attachmentComposer.busy || conversationWorking()) return;
         if (missing) {
@@ -13960,10 +13993,11 @@
       $("content").style.height = "28px";
       attachmentsDraft = [];
       referencesDraft = [];
+      if (!aside) chatOnly = false;
       hideMentions();
       renderDraft();
       notice("");
-      outbox.submit(target2, content, attachments, references);
+      outbox.submit(target2, content, attachments, references, noTools);
       transcriptNavigation.latest();
       $("content").focus();
     };

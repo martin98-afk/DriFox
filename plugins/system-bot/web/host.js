@@ -354,6 +354,18 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
   byId("submit").before(aside);
   installComposerSelection(byId("content"));
   installBotTasks({app, byId, icon, invoke, getSelection, chatSearch, notice});
+  window.driFillMaterial = (roomId, template) => {
+    if (getSelection()?.id !== roomId) select("room", roomId);
+    if (getSelection()?.id !== roomId) return;
+    const input = byId("content");
+    if (!input.value.trim() && byId("attachments-draft").hidden) {
+      input.value = template.trim() + "\n";
+      input.dispatchEvent(new Event("input", {bubbles:true}));
+    } else if (input.value.trim() !== template.trim()) {
+      notice("已保留当前草稿，请先处理草稿后再补充材料。");
+    }
+    focusChat();
+  };
   window.driAsideMode = asideMode;
   asideMode();
   tools.onclick = async () => {

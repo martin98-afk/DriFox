@@ -124,8 +124,35 @@ function installBotTasks({app, byId, icon, invoke, getSelection, chatSearch, not
   clock.id = "dri-schedule";
   const actions = node("div",null,"dri-starters");
   const attach = button("整理附件",()=>byId("attach").onclick(null,"请整理附件，列出关键结论、待办和未决问题，并注明依据。"),"FileIcon");
-  const group = button("全员评审",()=>draft("@all 请各自指出一个最重要的风险，并给出改进建议。方案如下\n"),"PeopleIcon");
-  group.title = "请全员分别提出风险和改进建议";
+  const input = byId("content");
+  const material = node("div", null, "dri-material");
+  material.hidden = true;
+  const help = node("span");
+  help.setAttribute("role", "status");
+  material.append(help, button("添加附件", () => byId("attach").click()), button("引用对话", () => byId("reference").click()));
+  byId("send").prepend(material);
+  window.driCheckMaterial = () => {
+    const text = input.value.trim(), room = getSelection()?.kind === "room";
+    const prompt = text.replace(/[：:]+$/u, "").trimEnd();
+    const missing = room && Object.hasOwn(window.driMaterialPrompts, prompt) &&
+      byId("attachments-draft").hidden && window.driMaterialPrompts[prompt];
+    const review = room && text.startsWith(window.driReviewPrompt);
+    material.hidden = !missing && !review;
+    const hint = missing ? "请粘贴" + missing + "，或选择材料" : "全员评审 · 本次不调用工具";
+    if (!material.hidden && help.textContent !== hint) help.textContent = hint;
+    return !!missing;
+  };
+  function reviewDraft() {
+    if (/^\/(?:btw|side)(?:\s|$)/i.test(input.value)) return notice("请先退出侧问。");
+    if (!input.value.trimStart().startsWith(window.driReviewPrompt)) {
+      input.value = window.driReviewPrompt + "\n" + input.value;
+      input.dispatchEvent(new Event("input",{bubbles:true}));
+    }
+    input.focus();
+    input.setSelectionRange(input.value.length,input.value.length);
+  }
+  const group = button("全员评审", reviewDraft, "PeopleIcon");
+  group.title = "全员只评审本次提供的材料，不调用工具";
   const runTeam = button("按分工执行", async () => {
     const target = getSelection().id;
     const input = byId("content");
@@ -150,7 +177,16 @@ function installBotTasks({app, byId, icon, invoke, getSelection, chatSearch, not
   find.id = "dri-find";
   app.querySelector(".pi-header-actions").prepend(find);
   // Servo 调整分栏宽度后，Shadow DOM 内的媒体查询有时仍沿用初始尺寸。
-  const sizeChat = () => app.toggleAttribute("data-small",window.innerWidth < 480);
+  let lastWidth = 0;
+  const sizeChat = () => {
+    app.toggleAttribute("data-small",window.innerWidth < 500);
+    if (lastWidth === window.innerWidth) return;
+    lastWidth = window.innerWidth;
+    if (input.value) {
+      input.style.height = "28px";
+      input.style.height = Math.min(150, input.scrollHeight) + "px";
+    }
+  };
   sizeChat();
   window.addEventListener("resize", sizeChat);
   const subtitle = node("span",null,"dri-subtitle");

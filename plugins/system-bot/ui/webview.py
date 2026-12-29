@@ -24,6 +24,7 @@ from drifox_zero.sdk import theme_manager
 from . import controller
 from .api import live_rows, selection
 from .approval import Approval
+from .presets import MATERIAL_PROMPTS, REVIEW_PROMPT
 from .storage_scan import StorageScan
 
 WEB = Path(__file__).resolve().parents[1] / "web"
@@ -226,7 +227,14 @@ class Pane(QWidget):
         self._appearance = self.theme()
         self._show_loading_hint()
         config = json.dumps(
-            dict(driSide=self.side, driVisible=True, driTheme=self._appearance, driCompact=self.compact)
+            dict(
+                driSide=self.side,
+                driVisible=True,
+                driTheme=self._appearance,
+                driCompact=self.compact,
+                driReviewPrompt=REVIEW_PROMPT,
+                driMaterialPrompts=MATERIAL_PROMPTS,
+            )
         )
         html = (
             '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
@@ -239,14 +247,14 @@ class Pane(QWidget):
         self.sync_approval()
 
     def _show_loading_hint(self):
+        if self.view is None:
+            return
         # 原生占位不依赖网页脚本或 Servo 首帧，也不建立额外 WebView。
-        hint = self._loading_hint = QLabel(
-            "正在加载智能体列表…" if self.side else "正在加载 Bot 对话…", self.view
-        )
+        hint = self._loading_hint = QLabel("正在加载智能体列表…" if self.side else "正在加载 Bot 对话…", self.view)
         hint.setObjectName("botLoadingHint")
-        hint.setAlignment(Qt.AlignCenter)
+        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         hint.setWordWrap(True)
-        hint.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        hint.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         hint.setGeometry(self.view.rect())
         self._recolor_loading_hint()
         hint.raise_()
@@ -261,9 +269,17 @@ class Pane(QWidget):
             ink = self._appearance[self._appearance["base"]]["text"]
             self._loading_hint.setStyleSheet(f"color: {ink}; background: transparent;")
 
-    def eventFilter(self, obj, event):
-        if obj is self.view and event.type() == QEvent.Resize and self._loading_hint is not None:
-            self._loading_hint.setGeometry(obj.rect())
+    def eventFilter(self, a0, a1):
+        obj, event = a0, a1
+        view = self.view
+        if (
+            view is not None
+            and obj is view
+            and event is not None
+            and event.type() == QEvent.Type.Resize
+            and self._loading_hint is not None
+        ):
+            self._loading_hint.setGeometry(view.rect())
         return super().eventFilter(obj, event)
 
     def presentation_ready(self):
@@ -294,9 +310,10 @@ class Pane(QWidget):
         if hint is None:
             return
         self._loading_timer.stop()
-        self.view.removeEventFilter(self)
-        self.view.framePresented.disconnect(self._loading_frame)
-        self.view.loadFinished.disconnect(self._loading_navigation)
+        if self.view is not None:
+            self.view.removeEventFilter(self)
+            self.view.framePresented.disconnect(self._loading_frame)
+            self.view.loadFinished.disconnect(self._loading_navigation)
         hint.hide()
         hint.deleteLater()
 
@@ -310,7 +327,7 @@ class Pane(QWidget):
         if self.view is not None and not self.c.closed:
             self.view.page().runJavaScript(f"window.__drifoxEmit?.({json.dumps(event)},{json.dumps(value)})")
 
-    def theme(self):
+    def theme(self) -> dict:
         theme_id = theme_manager.get_current_theme_id()
         light = theme_manager.is_light_theme(theme_id)
         if not theme_manager.get_theme(theme_id):

@@ -61,6 +61,20 @@ PRESETS: dict[str, Preset] = {
 }
 
 
+REVIEW_PROMPT = "@all 请各自指出一个最重要的风险，并给出改进建议。方案如下"
+MATERIAL_PROMPTS = {
+    REVIEW_PROMPT: "方案",
+    "/team " + PRESETS["review"]["example"].strip(): "方案",
+    "/team " + PRESETS["research"]["example"].strip(): "调研问题",
+}
+
+
+def missing_material(text, files, references):
+    if files or any(str(ref.get("text") or "").strip() for ref in references or ()):
+        return None
+    return MATERIAL_PROMPTS.get(text.strip().rstrip("：:").strip())
+
+
 def create_group(store, key):
     spec = PRESETS[key]
     occupied = {t["name"].casefold() for t in store.targets}
