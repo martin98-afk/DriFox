@@ -48,6 +48,7 @@
             },
             "components": {
                 "ui": true,
+                "hooks": true,
                 "tools": true
             },
             "display_name": {
@@ -1271,6 +1272,11 @@
             "display_name": {
                 "zh": "子代理"
             },
+            "keywords": [
+                "子智能体",
+                "子助手",
+                "子任务模型"
+            ],
             "homepage": "https://github.com/martin98-afk/DriFox",
             "icon": {
                 "light": "icon.svg",
@@ -1301,6 +1307,11 @@
             "display_name": {
                 "zh": "内置团队工具"
             },
+            "keywords": [
+                "团队协作",
+                "多智能体",
+                "组队"
+            ],
             "homepage": "https://github.com/martin98-afk/DriFox",
             "icon": {
                 "light": "icon.svg",
