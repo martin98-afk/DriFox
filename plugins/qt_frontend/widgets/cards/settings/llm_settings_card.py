@@ -2639,58 +2639,89 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
     }
 
     # 导航过滤和页内跳转共用同一组关键词，不用为了搜索提前创建 WebView。
+    # 每条路径由分组、可见标题、额外关键词组成，禁止读取实际设置值。
     _NAV_ROWS = {
+        "provider": {
+            "add_provider": ("", "添加供应商", "新增供应商"),
+            "catalog_refresh": ("", "刷新模型缓存", "模型目录"),
+            "provider_search": ("", "搜索供应商 / 模型", "查找模型"),
+        },
         "personal": {
-            "secret_mode": "API Key 加密方式 保存方式 密钥 系统钥匙串 密码加密",
-            "cloud_sync": "账户云同步 账号 登录 Gitee GitHub OAuth 手动同步",
+            "personal_name": ("", "本机昵称", "编辑昵称 用户名"),
+            "usage": ("", "Token 用量", "用量统计"),
+            "auto_sync": ("", "自动同步", "配置同步"),
+            "secret_mode": ("", "API Key 加密方式", "保存方式 密钥 系统钥匙串 密码加密"),
+            "cloud_sync": ("", "账户云同步", "账号 登录 Gitee GitHub OAuth 手动同步"),
         },
         "appearance": {
-            "theme_mode": "外观模式 深色 暗色 夜间模式 浅色 亮色 跟随系统",
-            "theme_style": "主题风格 皮肤 配色",
-            "ui_font": "界面字体",
-            "llm_font": "对话字体 聊天字体",
-            "font_size": "界面字号 字体大小 文字大小",
-            "chat_width": "对话区宽度 聊天宽度",
-            "startup_animation": "启动动画",
-            "motion": "始终播放动效",
-            "music_volume": "主题音乐 背景音乐 音量",
+            "theme_mode": ("", "外观模式", "深色 暗色 夜间模式 浅色 亮色 跟随系统"),
+            "theme_style": ("", "主题风格", "皮肤 配色"),
+            "ui_font": ("排版", "界面字体", ""),
+            "llm_font": ("排版", "对话字体", "聊天字体"),
+            "font_size": ("排版", "界面字号", "字体大小 文字大小"),
+            "chat_width": ("排版", "对话区宽度", "聊天宽度"),
+            "startup_animation": ("动效", "启动动画", ""),
+            "motion": ("动效", "始终播放动效", ""),
+            "music_volume": ("主题音乐", "音量", "主题音乐 背景音乐"),
         },
         "common": {
-            "workspaces_dir": "默认项目目录 工作目录 工作区 项目路径",
-            "lock_screen_remote": "锁屏远程",
-            "auto_start": "开机自启 开机启动 开机自动启动",
-            "single_instance": "单实例限制",
-            "message_identity": "消息身份行",
-            "qt_renderer": "纯 Qt 消息渲染",
-            "agent_runtime": "主智能体运行时 Agent Runtime Fox 内置 引擎",
-            "busy_enter": "繁忙时 Enter 键行为 回车发送 发送方式 换行 插话发送 排队发送 消息队列",
-            "notify_enabled": "系统通知 智能体完成通知 消息提醒",
-            "notify_skip_focused": "窗口在焦点时不通知",
-            "notify_sound": "通知提示音 试听 音效",
-            "crash_notify": "崩溃通知",
-            "session_auto_archive_days": "闲置会话自动归档",
+            "workspaces_dir": ("项目与工作区", "默认项目目录", "工作目录 工作区 项目路径"),
+            "lock_screen_remote": ("启动与运行", "锁屏远程", ""),
+            "auto_start": ("启动与运行", "开机自启", "开机启动 开机自动启动"),
+            "single_instance": ("启动与运行", "单实例限制", ""),
+            "message_identity": ("消息与输入", "消息身份行", ""),
+            "qt_renderer": ("消息与输入", "纯 Qt 消息渲染（实验）", "纯 Qt 消息渲染"),
+            "agent_runtime": ("消息与输入", "主智能体运行时", "Agent Runtime Fox 内置 引擎"),
+            "busy_enter": ("消息与输入", "繁忙时 Enter 键行为", "回车发送 发送方式 换行 插话发送 排队发送 消息队列"),
+            "notify_enabled": ("系统通知", "智能体完成通知", "系统通知  消息提醒"),
+            "notify_skip_focused": ("系统通知", "窗口在焦点时不通知", ""),
+            "notify_sound": ("系统通知", "通知提示音", "试听 音效"),
+            "crash_notify": ("系统通知", "崩溃通知", ""),
+            "session_auto_archive_days": ("会话与归档", "闲置会话自动归档", ""),
         },
         "security": {
-            "approval_mode": "审批策略 人工审批 AI 审批",
-            "approval_model": "审核模型",
-            "approval_timeout": "审批超时时间",
-            "approval_action": "超时处理",
-            "sandbox_enabled": "沙箱 工具安全 工具执行前检查",
-            "delete_protection": "删除保护",
-            "network_enabled": "网络外传检测",
-            "path_whitelist": "写入白名单",
-            "path_blacklist": "文件黑名单",
-            "blacklist_domains": "网络域名黑名单",
-            "allow_prefixes": "命令允许前缀",
-            "confirm_prefixes": "命令确认前缀",
-            "trash_enabled": "删除前移入垃圾桶",
-            "backup_limit_mb": "备份容量上限",
+            "approval_mode": ("审批策略", "处理方法", "审批策略 人工审批 AI 审批"),
+            "approval_model": ("审批策略", "审核模型", ""),
+            "approval_timeout": ("审批策略", "超时时间", "审批"),
+            "approval_action": ("审批策略", "超时处理", ""),
+            "sandbox_enabled": ("检查项", "工具执行前检查", "沙箱 工具安全"),
+            "delete_protection": ("检查项", "删除保护", ""),
+            "network_enabled": ("检查项", "网络外传检测", ""),
+            "path_whitelist": ("名单规则", "写入白名单", ""),
+            "path_blacklist": ("名单规则", "文件黑名单", ""),
+            "blacklist_domains": ("名单规则", "网络域名黑名单", ""),
+            "allow_prefixes": ("名单规则", "命令允许前缀", ""),
+            "confirm_prefixes": ("名单规则", "命令确认前缀", ""),
+            "trash_enabled": ("备份与恢复", "删除前移入垃圾桶", ""),
+            "backup_limit_mb": ("备份与恢复", "备份容量上限", ""),
+            "sys_tools_bypass": ("检查项", "系统级工具豁免", ""),
+            "delete_exempt": ("备份与恢复", "删除豁免路径", ""),
+            "open_backup_dir": ("备份与恢复", "原文件备份", "备份文件夹"),
+            "clean_backups": ("备份与恢复", "清理备份文件", ""),
+            "open_snapshot_dir": ("备份与恢复", "删除类备份（垃圾箱）", "快照目录"),
+            "clear_snapshots": ("备份与恢复", "清空快照", ""),
+            **(
+                {
+                    "windows_file_access": ("执行限制", "内置文件工具", "文件访问权限"),
+                    "job_memory_mb": ("执行限制", "单进程内存上限", ""),
+                    "job_active_process": ("执行限制", "进程数上限", ""),
+                    "job_cpu_time_ms": ("执行限制", "进程树 CPU 时间上限", ""),
+                }
+                if sys.platform == "win32" else {"os_level": ("执行限制", "文件访问权限", "只读 可写 禁网")}
+            ),
         },
-        "render": {"share_gl": "共享 Qt 图形上下文 OpenGL"},
+        "render": {
+            "share_gl": ("", "共享 Qt 图形上下文", "OpenGL"),
+            "restart_app": ("", "手动重启", "立即重启"),
+            "copy_render": ("", "完整参数", "复制参数"),
+            "reset_render": ("", "恢复默认", "重置渲染"),
+            **({"render_backend": ("", "Windows 图形后端", "图形驱动")} if sys.platform == "win32" else {}),
+        },
         "update": {
-            "auto_check_update": "自动检查更新",
-            "allow_beta_update": "接收 Beta 版更新 预览版",
-            "update_proxy_mode": "下载代理 代理方式",
+            "auto_check_update": ("", "自动检查更新", ""),
+            "allow_beta_update": ("", "接收 Beta 版更新", "预览版"),
+            "update_proxy_mode": ("下载代理", "代理方式", "下载代理  直连 跟随系统 加速前缀 手动代理"),
+            "check_update": ("", "手动检查更新", ""),
         },
     }
 
@@ -5585,7 +5616,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         outer.addWidget(self._nav_title)
         self._nav_search = SearchLineEdit(nav)
         self._nav_search.setPlaceholderText("搜索设置")
-        self._nav_search.setAccessibleName("查找设置页面")
+        self._nav_search.setAccessibleName("搜索设置项和完整路径")
         self._nav_search.setClearButtonEnabled(True)
         self._nav_search.setStyleSheet(self._nav_search_style())
         # SearchLineEdit 的回车和放大镜都会发出 searchSignal。
@@ -5641,6 +5672,11 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         self._has_plugins = False
         self._nav_plugins = []
         self._nav_plugin_matches: set[str] = set()
+        self._search_results = None
+        self._pending_search = None
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.timeout.connect(self._flush_search)
         self._nav_search.textChanged.connect(self._filter_nav)
         body_layout.addStretch(1)
 
@@ -5674,57 +5710,28 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         return nav
 
     def _settings_search_index(self):
-        """插件清单刷新时失效。卡片和配置声明也能单独热更新，按当前快照复核。"""
+        """按当前插件声明复用索引。插件重新加载、标签页和表单注册更新时失效。"""
         from ....dependencies import plugin_config_registry, plugin_display
         from ....ui_plugin_registry import UIPluginRegistry
+        from .setting_search import SettingsIndex
 
-        cards = [(card.plugin_name, card.title) for card in UIPluginRegistry.get_instance().get_settings_cards()]
+        cards = UIPluginRegistry.get_instance().get_settings_cards()
         schemas = plugin_config_registry.PluginConfigRegistry.get_instance().list_schemas()
+        snapshot = (cards, schemas, list(self._plugin_tab_infos.values()))
         cached = self.__dict__.get("_nav_plugin_index")
-        if cached is not None and cards == cached[0] and schemas == cached[1]:
-            return cached[2]
-
-        titles: dict[str, list[str]] = {}
-        for name, title in cards:
-            titles.setdefault(name, []).append(title)
-        by_name = {schema.plugin_name: schema for schema in schemas}
-        entries = []
-        for info in self._nav_plugins:
-            name = info.name
-            label = plugin_display.plugin_display_name(info.manifest)
-            terms = [name, label, *titles.get(name, ())]
-            schema = by_name.get(name)
-            if schema is not None:
-                terms.append(schema.title)
-            headings = ["".join(title.casefold().split()) for title in terms[2:]]
-            keywords = info.manifest.get("keywords")
-            if isinstance(keywords, list):
-                terms.extend(word for word in keywords if isinstance(word, str))
-            if schema is not None:
-                for field in schema.form_fields:
-                    terms.extend((field.label, field.key, field.collapsed_group))
-            index = "\n".join(term.casefold() for term in terms if term)
-            entries.append((name, (name.casefold(), label.casefold()), headings, index))
-        self._nav_plugin_index = (cards, schemas, entries)
-        return entries
-
-    def _matching_settings_plugins(self, words: list[str]) -> set[str]:
-        """按公开名称和可见字段定位插件，不读取配置值或提前构造插件页。"""
-        if not words or not self._has_plugins:
-            return set()
-        entries = self._settings_search_index()
-        query = " ".join(words)
-        exact = {name for name, names, _, _ in entries if query in names}
-        if exact:
-            return exact
-        cards = {
-            name for name, _, titles, _ in entries if any(all(word in title for word in words) for title in titles)
-        }
-        return cards or {name for name, _, _, index in entries if all(word in index for word in words)}
+        if cached is None or cached[0] != snapshot:
+            index = SettingsIndex(self, cards, schemas, plugin_display.plugin_display_name)
+            self._nav_plugin_index = (snapshot, index)
+        return self._nav_plugin_index[1]
 
     def _filter_nav(self) -> None:
         words = self._nav_search.text().casefold().split()
-        self._nav_plugin_matches = self._matching_settings_plugins(words)
+        self._nav_plugin_matches = set()
+        self._pending_search = None
+        if words:
+            index = self._settings_search_index()
+            self._nav_plugin_matches, groups = index.candidates(words)
+            self._pending_search = (index, words, groups)
         matches = []
         for label, (group, items) in zip(self._nav_group_labels, self.NAV_GROUPS):
             keys = [key for key, _, _ in items]
@@ -5733,10 +5740,10 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             group_match = False
             for key in keys:
                 button = self._nav_buttons[key]
-                terms = f"{group} {button.text()} {key} {self._NAV_KEYWORDS.get(key, '')}"
-                terms += " " + " ".join(self._NAV_ROWS.get(key, {}).values())
-                index = "".join(terms.casefold().split())
-                match = all(word in index for word in words)
+                text = f"{group} {button.text()} {key} {self._NAV_KEYWORDS.get(key, '')}"
+                text += " ".join(" ".join(row) for row in self._NAV_ROWS.get(key, {}).values())
+                haystack = "".join(text.casefold().split())
+                match = all(word in haystack for word in words)
                 if key == "plugins":
                     match = self._has_plugins and (match or bool(self._nav_plugin_matches))
                 button.setVisible(match)
@@ -5748,12 +5755,92 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         self._nav_matches = matches
         query = "".join(words)
         target = next((key for key in matches if self._nav_buttons[key].text().casefold() == query), None)
-        # 例如「压缩模型」也能命中插件字段，保留主设置中已有的直接跳转。
         if target is None and self._nav_plugin_matches:
             target = next((key for key in matches if key != "plugins"), None)
         if query in {"密钥", "模型", "api", "apikey", "key"} and "provider" in matches:
             target = "provider"
         self._mark_nav_match((target or matches[0]) if words and matches else None)
+        if words:
+            # 合并输入法同一轮事件的多次更新。回车、方向键和鼠标均会先取最新候选。
+            self._search_timer.start()
+        else:
+            self._search_timer.stop()
+            if self._search_results is not None:
+                self._search_results.hide()
+                self._search_results.replace([])
+            self._nav_scroll.show()
+
+    def _flush_search(self):
+        if self._pending_search is None:
+            return
+        from .setting_results import SettingResults
+
+        self._search_timer.stop()
+        index, words, groups = self._pending_search
+        self._pending_search = None
+        items = index.results(words, groups)
+        query = "".join(words)
+        if query in {"密钥", "模型", "api", "apikey", "key", "token"}:
+            # 宽泛关键词优先列出整页，保留原来的方向键导航顺序。
+            order = {"provider": 0, "context": 1}
+            items.sort(key=lambda i: order.get(i.tab, 2) if not i.key and not i.plugin else 3)
+            if query == "密钥":
+                items.sort(key=lambda i: i.tab == "personal")
+        if self._search_results is None:
+            view = self._search_results = SettingResults(self._nav_frame)
+            view.chosen.connect(self._choose_result)
+            self._nav_frame.layout().insertWidget(self._nav_frame.layout().indexOf(self._nav_scroll), view, 1)
+        self._nav_scroll.setVisible(not items)
+        self._search_results.setVisible(bool(items))
+        self._search_results.replace(items, query)
+        if items:
+            self._mark_nav_match(self._search_results.currentIndex().data(Qt.UserRole).tab)
+        else:
+            self._nav_empty.show()
+            self._mark_nav_match(None)
+
+    def _current_result(self):
+        self._flush_search()
+        if self._search_results is not None and not self._search_results.isHidden():
+            return self._search_results.currentIndex().data(Qt.UserRole)
+        return None
+
+    def _choose_result(self, item):
+        if not item:
+            return
+        if self._pending_search is not None:
+            self._flush_search()
+            if item not in self._search_results.model().items:
+                return
+        self._mark_nav_match(item.tab)
+        if item.plugin:
+            if self.select_plugin_settings(item.plugin, tab="", section=item.section):
+                self.pluginSettingsPage.reveal_setting(item)
+            return
+        if not item.key:
+            self._nav_buttons[item.tab].click()
+            return
+        self._set_active_page(item.tab)
+        if item.tab.startswith("tab:"):
+            from .setting_results import reveal_custom
+
+            # 独立页的动态行可能在 showEvent 中加载（如快捷键列表）。
+            panel = self._plugin_tab_pages.get(item.tab)
+            if panel is not None:
+                def after_show():
+                    from PyQt5 import sip
+
+                    if not sip.isdeleted(panel) and self._current_tab == item.tab:
+                        reveal_custom(panel, item)
+
+                QTimer.singleShot(0, after_show)
+        else:
+            self._reveal_row(item.tab, item.key)
+
+    def _reveal_row(self, tab, key):
+        section = self.personalInfoPage if tab == "personal" else getattr(self, f"{tab}WebSection", None)
+        if section is not None:
+            section.reveal_setting(key)
 
     def _mark_nav_match(self, key) -> None:
         """立即标记键盘候选，回车才切页，避免浏览时丢失正在编辑的设置。"""
@@ -5765,30 +5852,21 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                 self._nav_scroll.ensureWidgetVisible(button, 0, 4)
 
     def _open_nav_page(self, tab_id: str) -> None:
+        result = self._current_result()
         if tab_id == "plugins" and len(self._nav_plugin_matches) == 1:
             plugin = next(iter(self._nav_plugin_matches))
             if self.select_plugin_settings(plugin, tab="", section="auto"):
+                if result and result.plugin == plugin:
+                    self.pluginSettingsPage.reveal_setting(result)
                 return
         self._set_active_page(tab_id)
         if tab_id == "plugins" and len(self._nav_plugin_matches) > 1 and self.pluginSettingsPage is not None:
             self.pluginSettingsPage.show_search_results(self._nav_search.text())
-            return
-        words = self._nav_search.text().casefold().split()
-        if not words or self._current_tab != tab_id:
-            return
-        title = self._nav_buttons[tab_id].text().casefold()
-        for key, aliases in self._NAV_ROWS.get(tab_id, {}).items():
-            terms = "".join(aliases.casefold().split())
-            if any(word in terms for word in words) and all(word in terms or word in title for word in words):
-                section = self.personalInfoPage if tab_id == "personal" else getattr(self, f"{tab_id}WebSection", None)
-                if section is not None:
-                    section.reveal_setting(key)
-                break
+        elif result and result.tab == tab_id and result.key:
+            self._reveal_row(tab_id, result.key)
 
     def _open_nav_match(self) -> None:
-        if self._nav_match is None:
-            return
-        self._nav_buttons[self._nav_match].click()
+        self._choose_result(self._current_result())
 
     @staticmethod
     def _resolve_nav_icon(icon_src) -> QIcon:
@@ -5915,10 +5993,10 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                     if event.type() == QEvent.KeyPress:
                         obj.clear()
                     return True
-                if event.type() == QEvent.KeyPress and key in (Qt.Key_Down, Qt.Key_Up) and self._nav_match:
-                    step = 1 if key == Qt.Key_Down else -1
-                    index = self._nav_matches.index(self._nav_match) + step
-                    self._mark_nav_match(self._nav_matches[index % len(self._nav_matches)])
+                if event.type() == QEvent.KeyPress and key in (Qt.Key_Down, Qt.Key_Up):
+                    if self._current_result():
+                        item = self._search_results.move_result(1 if key == Qt.Key_Down else -1)
+                        self._mark_nav_match(item.tab)
                     return True
         if (
             obj is self.__dict__.get("_pages_column")

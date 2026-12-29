@@ -48,4 +48,11 @@ def register_ui(registry):
     registry.register_ui_module('message_output_selection', current, plugin_name=NAME)
     registry.register_settings_card(NAME, 'stream_output_modes', '流式输出方式', SettingsCard,
                                     section='plugins', priority=20,
-                                    metadata={'description': '选择下一条消息使用的输出方式'})
+                                    metadata={
+                                        'description': '选择下一条消息使用的输出方式',
+                                        'search_items': lambda: [
+                                            {'key': 'mode_id', 'path': ['输出方式']},
+                                            *({'key': mid, 'path': ['输出方式', label]}
+                                              for mid, label, _ in registry.output_mode_choices()),
+                                        ],
+                                    })

@@ -88,7 +88,6 @@ def test_shutdown_reaps_process_during_handshake(manager, tmp_path, kind):
             psutil.Process(pid).kill()
 
 
-
 @pytest.mark.skipif(os.name != "posix", reason="POSIX 进程组")
 @pytest.mark.parametrize("parent", ["sys.stdin.read()", "time.sleep(10)"])
 def test_stdio_reaps_descendant_that_holds_pipe_after_eof(manager, tmp_path, parent):

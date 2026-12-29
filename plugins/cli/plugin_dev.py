@@ -7,6 +7,8 @@ import sys
 from contextlib import redirect_stdout
 from pathlib import Path
 
+from .stdio_view_template import TEMPLATES as _VIEW_TEMPLATES
+
 _TYPESCRIPT_TEMPLATES = ("typescript", "typescript-data")
 _NODE_TEMPLATES = ("node", "data", *_TYPESCRIPT_TEMPLATES)
 _DATA_TEMPLATES = ("data", "typescript-data")
@@ -49,6 +51,7 @@ def add_commands(subparsers):
                 "--template",
                 choices=(
                     *_SERVICE_TEMPLATES,
+                    *_VIEW_TEMPLATES,
                     "tool",
                     "service-card",
                     "native",
@@ -220,7 +223,7 @@ for await (const line of createInterface({ input: process.stdin, terminal: false
     return manifest, {".mcp.json": json.dumps(config, indent=2) + "\n", "server.mts": source}
 
 
-def _create(path, template="service", service=None, *, action=None, data_card=False):
+def _create(path, template="service", service=None, *, action=None, data_card=False, title=None):
     from drifox_zero.plugin_deps import PLUGIN_NAME_RE
 
     name = path.name
@@ -231,7 +234,15 @@ def _create(path, template="service", service=None, *, action=None, data_card=Fa
 
         if not service_owner(f"service.{name}:{action}"):
             raise ValueError("--action 需以小写字母开头，限小写字母、数字和下划线，最长 64 位")
-    if template in _NODE_TEMPLATES:
+    if template in _VIEW_TEMPLATES:
+        from drifox_zero.loaders.stdio_ui import ViewSpec
+
+        from .stdio_view_template import view_template
+
+        manifest, files, source = view_template(name, template, title)
+        ViewSpec.parse(manifest)
+        result = {"card": name, "entry": str(path / source)}
+    elif template in _NODE_TEMPLATES:
         from .stdio_template import node_template
 
         manifest, files, cid = node_template(
@@ -430,7 +441,7 @@ def _execute(args):
                 args.title or path.name,
             )
             return {"ok": True, "path": str(path), "card": path.name}
-        return _create(path, args.template, args.service, action=action)
+        return _create(path, args.template, args.service, action=action, title=getattr(args, "title", None))
     if args.action == "preview":
         import tempfile
 
@@ -460,12 +471,26 @@ def _execute(args):
 
         from .plugin_contracts import read_manifest
 
-        if _uses_stdio(read_manifest(path)):
+        from drifox_zero.loaders.stdio_ui import uses_stdio_ui
+
+        manifest = read_manifest(path)
+        if _uses_stdio(manifest) or uses_stdio_ui(manifest):
             raise ValueError("跨语言服务要求真实目录。请在用户插件目录创建或复制插件并为实际目录配置运行时")
         return _link(path, remove=False)
     from .plugin_run import runtime_override
 
+    from drifox_zero.loaders.stdio_ui import uses_stdio_ui
+
+    from .plugin_contracts import read_manifest
+
+    manifest = read_manifest(path)
     with runtime_override(path, getattr(args, "runtime", None)):
+        if uses_stdio_ui(manifest):
+            from .stdio_view_template import probe
+
+            if dependencies:
+                raise ValueError("stdio 界面单独试载，不接收 --with-plugin")
+            return probe(path, manifest)
         return _smoke_test(path, dependencies)
 
 
@@ -568,6 +593,10 @@ def run(args):
         print(json.dumps(report, ensure_ascii=False, sort_keys=True))
     else:
         _display(args.action, report)
+        if args.action == "init" and report["ok"] and args.template in _VIEW_TEMPLATES:
+            print("本插件自带界面。使用 plugin test DIR --runtime 绝对路径 可单独试载 stdio 逻辑")
+            if args.template == "swift-ui":
+                print("挂载 AppKit 还需编译 ui/View.swift 并在 DRIFOX_NATIVE_VIEWS 单独授权原生库")
         if args.action == "init" and report["ok"] and args.template in _SERVICE_TEMPLATES:
             _show_first_call(args, report)
     return 0 if report["ok"] else 1

@@ -286,6 +286,8 @@ class SendableTextEdit(TextEdit):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._initializing = True
+        self._adjusting_height = False
+        self._is_stop_mode = False
         self._glow_effect = None
 
         # ⚠️ 状态属性前置区 —— 必须在 textChanged 连接（下方）之前初始化
@@ -366,6 +368,7 @@ class SendableTextEdit(TextEdit):
         self.send_btn.set_send_enabled(False)
 
         self._plain_snapshot = None
+        self._checked_placeholder_text = None
         self._redo_available = False
         self._restored_span = None
         self.redoAvailable.connect(self._on_redo_available)
@@ -879,10 +882,14 @@ class SendableTextEdit(TextEdit):
         try:
             cursor = self.textCursor()
             cursor_pos = cursor.position()
-            # 仅读当前段的原始文本，胶囊保持一个对象字符。selectedText 保留软换行和不换行空格。
-            cursor.setPosition(cursor_pos)
-            cursor.setPosition(cursor.block().position(), QTextCursor.KeepAnchor)
-            prefix = cursor.selectedText().replace("\u2028", "\n").replace("\xa0", " ")
+            # 段尾直接读取当前块，避免反复建立跨整段的选区。段中仍用 UTF-16 光标截取。
+            if cursor.atBlockEnd():
+                prefix = cursor.block().text()
+            else:
+                cursor.setPosition(cursor_pos)
+                cursor.setPosition(cursor.block().position(), QTextCursor.KeepAnchor)
+                prefix = cursor.selectedText()
+            prefix = prefix.replace("\u2028", "\n").replace("\xa0", " ")
             marker = prefix.rfind("@")
             file_card = self._get_file_mention_card()
 
@@ -1040,27 +1047,35 @@ class SendableTextEdit(TextEdit):
         restoring = added and (self._redo_available or self.document().isRedoAvailable())
         self._restored_span = (pos, pos + added) if restoring else None
         snapshot = self._plain_snapshot
-        self._plain_snapshot = None
+        checked = self._checked_placeholder_text
+        self._plain_snapshot = self._checked_placeholder_text = None
         if snapshot is None or (removed and added) or not 0 < removed + added <= 256:
             return
-        doc, revision, end, text, has_objects = snapshot
+        # 无胶囊时为 None，有胶囊时记录最后一个胶囊之后的纯文本字符数。
+        doc, revision, end, text, plain_tail = snapshot
         if pos + removed != end or doc is not self.document() or doc.revision() != revision + 1:
             return
         if doc.characterCount() != pos + added + 1:
             return
         if removed:
-            if has_objects:
+            # 删除触及胶囊边界时，重新确认片段格式和占位符。
+            if plain_tail is not None and removed >= plain_tail:
                 return
             # Qt 按 UTF-16 单元计数。含非 BMP 字符时只反查被删的尾段，半个代理对则回读。
             cut = pos
-            if end != len(text):
+            if plain_tail is not None or end != len(text):
                 cut = len(text)
                 while removed > 0 and cut:
                     cut -= 1
                     removed -= 2 if ord(text[cut]) > 0xFFFF else 1
                 if removed:
                     return
-            self._plain_snapshot = (doc, doc.revision(), pos, text[:cut], False)
+            if plain_tail is not None:
+                plain_tail -= len(text) - cut
+            updated = text[:cut]
+            self._plain_snapshot = (doc, doc.revision(), pos, updated, plain_tail)
+            if checked is text and "]" not in text[cut:]:
+                self._checked_placeholder_text = updated
             return
         cursor = QTextCursor(doc)
         cursor.setPosition(pos)
@@ -1070,9 +1085,16 @@ class SendableTextEdit(TextEdit):
             return
         tail = tail.replace("\u2029", "\n")
         # 含胶囊时，展开路径会保留软换行和不换行空格。
-        if not has_objects:
+        if plain_tail is None:
             tail = tail.replace("\u2028", "\n").replace("\xa0", " ")
-        self._plain_snapshot = (doc, doc.revision(), pos + added, text + tail, has_objects)
+        else:
+            plain_tail += len(tail)
+        updated = text + tail
+        self._plain_snapshot = (doc, doc.revision(), pos + added, updated, plain_tail)
+        # 仅增删文末时，只有改动右括号才可能增减完整的 [[...]]。
+        # 只沿用确实做过附件同步的快照，信号阻塞和输入法组合期间不能跳过补查。
+        if checked is text and "]" not in tail:
+            self._checked_placeholder_text = updated
 
     def _expand_mention_objects(self) -> str:
         """把文档中的 inline 胶囊展开为纯文本
@@ -1093,7 +1115,7 @@ class SendableTextEdit(TextEdit):
         if _OBJECT_REPLACEMENT not in raw:
             text = raw.replace("\u2029", "\n").replace("\u2028", "\n").replace("\xa0", " ")
             if len(text) >= 8192:
-                self._plain_snapshot = (doc, doc.revision(), doc.characterCount() - 1, text, False)
+                self._plain_snapshot = (doc, doc.revision(), doc.characterCount() - 1, text, None)
             return text
         # 只处理含对象的段落，普通正文按整片复制，长草稿无需为每行分配字符串。
         output: list[str] = []
@@ -1138,7 +1160,8 @@ class SendableTextEdit(TextEdit):
         text = "".join(output).replace("\u2029", "\n")
         # 胶囊在末尾时，后续输入可能与它合并成同格式片段，需要重查对象边界。
         if len(text) >= 8192 and not raw.endswith(_OBJECT_REPLACEMENT):
-            self._plain_snapshot = (doc, doc.revision(), doc.characterCount() - 1, text, True)
+            plain_tail = len(raw) - raw.rfind(_OBJECT_REPLACEMENT) - 1
+            self._plain_snapshot = (doc, doc.revision(), doc.characterCount() - 1, text, plain_tail)
         return text
 
     @staticmethod
@@ -1172,7 +1195,8 @@ class SendableTextEdit(TextEdit):
             return
         self._media_paths = list(paths)
         if not self.send_btn.is_stop_mode():
-            self.send_btn.set_send_enabled(bool(paths or self.toPlainText().strip()))
+            self._draft_send_enabled = bool(paths or self.toPlainText().strip())
+            self.send_btn.set_send_enabled(self._draft_send_enabled)
 
     def _record_media(self, paths):
         # 使用根框架的格式属性加入 Qt 原生编辑块。既不插入字符，也不占用光标位置。
@@ -2092,10 +2116,11 @@ class SendableTextEdit(TextEdit):
         self._draft_has_at = "@" in text
         if self.__dict__.get('_media_base') is not None and self._sync_attachments_enabled:
             self._restore_media_edit()
-        has_text = bool(text.strip() or self.__dict__.get('_media_paths'))
+        has_text = bool((text and not text.isspace()) or self.__dict__.get("_media_paths"))
         # 在停止模式下，按钮应该始终可用（用于停止正在进行的请求）
         # 只在发送模式下才根据文本内容决定是否启用
-        if not getattr(self, "_is_stop_mode", False):
+        if not self._is_stop_mode and self.__dict__.get("_draft_send_enabled") != has_text:
+            self._draft_send_enabled = has_text
             self.send_btn.set_send_enabled(has_text)
         # 文本变化时总是需要调整高度，不管是否在停止模式
         if not getattr(self, "_initializing", False):
@@ -2135,8 +2160,13 @@ class SendableTextEdit(TextEdit):
         # perf: 复用调用方传入的 text（None 时自取，其他调用点行为不变）
         if text is None:
             text = self.toPlainText()
+        if self.__dict__.get("_checked_placeholder_text") is text:
+            return
         current = placeholder_names(text)
         last = self._last_placeholder_names
+        snapshot = self.__dict__.get("_plain_snapshot")
+        if not self._ime_composing or self._setting_history_text or self._syncing_attachments:
+            self._checked_placeholder_text = text if snapshot and snapshot[3] is text else None
 
         # 程序化改文本：只校准基线
         if self._setting_history_text or self._syncing_attachments:
@@ -2525,7 +2555,8 @@ class SendableTextEdit(TextEdit):
             self.send_btn.set_send_mode()
             self.send_btn.setToolTip("发送（Enter）")
             # 切换项目时目标草稿尚未恢复，刷新按钮不能触发 draftTextChanged。
-            self.send_btn.set_send_enabled(bool(self._media_paths or self.toPlainText().strip()))
+            self._draft_send_enabled = bool(self._media_paths or self.toPlainText().strip())
+            self.send_btn.set_send_enabled(self._draft_send_enabled)
         else:
             self.dismiss_suggestion()
             self._is_stop_mode = True
@@ -2637,6 +2668,11 @@ class SendableTextEdit(TextEdit):
         super().keyReleaseEvent(event)
 
     def keyPressEvent(self, event: QKeyEvent):
+        # 普通可打印按键直接交给 Qt，编辑后的命令和提及仍走 textChanged。
+        key = event.key()
+        if Qt.Key_Space <= key <= Qt.Key_AsciiTilde and key != Qt.Key_Slash and not event.modifiers():
+            super().keyPressEvent(event)
+            return
         if event.matches(QKeySequence.Open):
             cursor = self.textCursor()
             path = self._file_mention_at(cursor.selectionStart())
@@ -3743,6 +3779,8 @@ class PlaceholderHighlighter(QSyntaxHighlighter):
         self.rehighlight()
 
     def highlightBlock(self, text: str):
+        if "[[" not in text:
+            return
         spans = ((m.start(), m.end(), self._fmt) for m in placeholder_matches(text))
         for start, end, fmt in _qt_spans(text, spans):
             self.setFormat(start, end - start, fmt)

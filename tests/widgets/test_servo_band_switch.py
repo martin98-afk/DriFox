@@ -61,6 +61,37 @@ def test_short_page_coverage_needs_exact_frame(field, value):
     assert not view._covers_static_view()
 
 
+def test_long_shared_card_reuses_band_during_window_resize(qapp):
+    from PyQt5.QtWidgets import QWidget
+
+    window = QWidget()
+    view = _viewer_stub(
+        _shared_canvas=True,
+        _full_card_height=True,
+        width=lambda: 800,
+        height=lambda: 45000,
+        window=lambda: window,
+        devicePixelRatioF=lambda: 1.0,
+    )
+    heights = []
+    for height in range(800, 873, 3):
+        window.resize(1200, height)
+        rows = view._surface_height()
+        assert height * 1.5 <= rows <= height * 2
+        heights.append(rows)
+    assert len(set(heights)) <= 2
+    assert heights[0] < 1600
+    assert view.height() == 45000
+    view.height = lambda: 580
+    assert view._surface_height() == 580
+    view.height = lambda: 45000
+    view._has_charts = True
+    assert view._surface_height() == 2 * window.height()
+    view._has_charts = False
+    view._exporting_image = True
+    assert view._surface_height() == 2 * window.height()
+
+
 def test_stream_progress_cannot_cross_document_or_geometry():
     page = SimpleNamespace(_dom_text_len=2)
     view = _viewer_stub(

@@ -240,11 +240,29 @@ class ImGatewaySettingsCard(QWidget):
         footer_layout.addWidget(refresh_btn)
         layout.addWidget(footer)
 
-    def _platform_defs(self) -> list:
+    @staticmethod
+    def search_items():
+        yield {"key": "service_enabled", "path": ["IM 服务", "启用服务"], "keywords": ["网关开关"]}
+        for platform in ImGatewaySettingsCard._platform_defs():
+            name = platform.display_name or platform.platform_id
+            for action, label in (("enable", "启用平台"), ("reconnect", "重新连接")):
+                yield {"key": f"{action}:{platform.platform_id}", "path": ["平台", name, label]}
+
+    def reveal_setting(self, key):
+        if key == "service_enabled":
+            return self._service_switch
+        action, _, pid = key.partition(":")
+        row = self._rows.get(pid)
+        if row is not None:
+            return row.enable_switch if action == "enable" else row.reconnect_btn
+        return None
+
+    @staticmethod
+    def _platform_defs() -> list:
         try:
             from types import SimpleNamespace
 
-            definitions = caps_for("service.system-im:platform_labels", surface="ui")
+            definitions = caps_for("service.system-im:platform_labels", plugin=_PLUGIN_NAME, surface="ui")
             return [SimpleNamespace(platform_id=pid, display_name=title) for pid, title in definitions()] if definitions else []
         except Exception as e:  # noqa: BLE001 - 注册表不可用按无平台展示
             logger.debug(f"[system-im] 平台注册表查询失败: {e}")

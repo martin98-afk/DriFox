@@ -120,7 +120,10 @@ def register_ui(registry) -> None:
             ModelProfilesCard,
             section="plugins",
             priority=30,
-            metadata={"description": "管理子代理和团队成员使用的模型档案"},
+            metadata={
+                "description": "管理子代理和团队成员使用的模型档案",
+                "search_items": ModelProfilesCard.search_items,
+            },
         )
     except Exception as e:  # noqa: BLE001
         logger.warning(f"[system-subagent] 模型档案设置卡注册失败: {e}")

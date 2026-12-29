@@ -321,6 +321,7 @@ function makeProviders(row) {
     catalogLeft.appendChild(catalogMeta);
     const catalogBtn = el('button', 'action small pr-catalog-refresh', '刷新模型缓存');
     catalogBtn.type = 'button';
+    catalogBtn.dataset.setting = 'catalog_refresh';
     catalogBtn.innerHTML = '<span>刷新模型缓存</span>';
     catalogBtn.addEventListener('click', () => {
         if (catalogBtn.disabled) return;
@@ -385,6 +386,7 @@ function makeProviders(row) {
     input.placeholder = row.search_placeholder || '搜索供应商 / 模型';
     input.setAttribute('aria-label', row.search_placeholder || '搜索供应商');
     search.appendChild(input);
+    search.dataset.setting = 'provider_search';
     const clear = el('button', 'plugins-clear');
     clear.type = 'button';
     clear.setAttribute('aria-label', '清空搜索');
@@ -403,6 +405,7 @@ function makeProviders(row) {
     toolbar.appendChild(customBtn);
     const actionBtn = el('button', 'action small pr-primary', row.add_label || '添加供应商');
     actionBtn.type = 'button';
+    actionBtn.dataset.setting = 'add_provider';
     toolbar.appendChild(actionBtn);
     app.appendChild(toolbar);
 

@@ -311,3 +311,44 @@ def test_live_tail_does_not_restore_the_entire_loaded_history(qapp):
     history.hide()
     _flush(container, win.chat_scroll_area, 480)
     assert win._resolve_viewport_range() == (0, 119)
+
+
+def test_native_scan_skips_far_heights_and_finds_out_of_order_rows(qtbot):
+    """离屏行不必逐个读高。布局异步传播时，末行仍可能落回视口内。"""
+    from plugins.qt_frontend.widgets.modules.chat_area_module import ChatMessageLayout
+
+    class Slot(QWidget):
+        reads = 0
+
+        def height(self):
+            self.reads += 1
+            return super().height()
+
+    win = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
+    area = win.chat_scroll_area = QScrollArea()
+    qtbot.addWidget(area)
+    body = QWidget()
+    layout = win.chat_layout = ChatMessageLayout(body, area)
+    area.setWidget(body)
+    area.resize(400, 200)
+    body.resize(400, 4000)
+    slots = [Slot(body) for _ in range(32)]
+    for slot in slots:
+        slot.setFixedHeight(100)
+        layout.addWidget(slot)
+    win._batch_placeholders = dict(enumerate(slots))
+    win._virtual_scroll_buffer = 1
+    win._incremental_visible_batch_count = 8
+    area.show()
+    QApplication.processEvents()
+    layout.setEnabled(False)
+    for i, slot in enumerate(slots):
+        slot.move(0, i * 110)
+        slot.reads = 0
+
+    assert win._scan_chat_layout_once()["rng"] == (0, 1)
+    slots[-1].move(0, 50)
+    assert win._scan_chat_layout_once()["rng"] == (0, 31)
+    assert win._viewport_batch_range() == (0, 31)
+    assert all(slot.reads == 0 for slot in slots[4:-1])
+    assert slots[-1].reads == 2

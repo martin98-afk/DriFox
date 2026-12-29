@@ -13,6 +13,33 @@
           }
         ]
       }
+    ],
+    "PreUserMessage": [
+      {
+        "hooks": [
+          {
+            "type": "python",
+            "function": ".visual_delivery:hook",
+            "add_output_to_context": false,
+            "statusMessage": "成果引用",
+            "id": "artifacts_delivery_reset"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^(Read|Write|Edit|Bash|Programmatic|Show_?Artifacts|Screenshot)$",
+        "hooks": [
+          {
+            "type": "python",
+            "function": ".visual_delivery:hook",
+            "add_output_to_context": true,
+            "statusMessage": "成果引用",
+            "id": "artifacts_delivery_hint"
+          }
+        ]
+      }
     ]
   }
 }

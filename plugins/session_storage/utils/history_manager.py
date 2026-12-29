@@ -3554,6 +3554,16 @@ class HistoryManager:
                 self._save_cond.wait(remain)
         return True
 
+    def pending_for_exit(self, store):
+        """仅允许默认存储取走自己的失败队列，不混入其他存储插件的数据。"""
+        if getattr(self._session_store, "store", self._session_store) is not store:
+            return {}
+        with self._history_lock:
+            return {
+                sid: (self._failed_records.get(sid), list(self._failed_parts.get(sid, ())))
+                for sid in self._failed_records.keys() | self._failed_parts.keys()
+            }
+
     def flush_for_exit(self) -> bool:
         """等后台快照写完，再按会话顺序补交之前未成功的消息和流式片段。"""
         self._cancel_save_timer()

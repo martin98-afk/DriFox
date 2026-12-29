@@ -622,42 +622,38 @@ class CanvasVisibility(QObject):
             return MAX_HISTORY_IMAGE_BYTES
         return 3 * 1024 * 1024
 
-    def _can_cache_frame(self, view):
+    def _can_cache_frame(self, view, *, trim_reserved=False):
         image = view._image
         ratio = view.devicePixelRatioF()
+        rows = round(view.height() * ratio)
         if (
             image.isNull()
             or image.width() != round(view.width() * ratio)
-            or image.height() != round(view.height() * ratio)
             or view.__dict__.get("_history_frame_verified") is False
             or view._image_generation != view._frame_generation
-            or image.sizeInBytes() > self._snapshot_limit(view)
         ):
             return False
-        if sum(_SNAPSHOTS.values()) + image.sizeInBytes() > _CACHE_BYTES:
-            return False
-        return True
-
-    def _cache_frame(self, view):
-        # 快滚后停放的短页可能仍带预分配的尾行。只剪掉未显示的余量，
-        # 保留已核验的原分辨率像素，避免反向滚到此页时丢掉唯一成品帧。
-        if (
-            view.__dict__.get("_retained_frontier") and view.__dict__.get("_reserve_rows")
+        # 停滚时按已验证的正文行核算预算。预判不改原图，真正停放时才剪掉预留尾行。
+        if rows != image.height() and not (
+            trim_reserved and 0 < rows < image.height() and image.devicePixelRatioF() == ratio
+            and view.__dict__.get("_retained_frontier") and view.__dict__.get("_reserve_rows")
             and view.__dict__.get("_history_frame_verified") and not view.__dict__.get("_has_charts")
             and not view.__dict__.get("_image_y") and not view.__dict__.get("_paint_y")
-            and view._image_generation == view._frame_generation
         ):
-            image = view._image
-            ratio = view.devicePixelRatioF()
-            rows = round(view.height() * ratio)
-            if (
-                0 < rows < image.height() and image.devicePixelRatioF() == ratio
-                and image.width() == round(view.width() * ratio)
-                and rows * image.bytesPerLine() <= self._snapshot_limit(view)
-            ):
-                view._image = image.copy(0, 0, image.width(), rows)
-        if not self._can_cache_frame(view):
             return False
+        cost = rows * image.bytesPerLine()
+        return cost <= self._snapshot_limit(view) and sum(_SNAPSHOTS.values()) + cost <= _CACHE_BYTES
+
+    def _cache_frame(self, view):
+        if not self._can_cache_frame(view, trim_reserved=True):
+            return False
+        image = view._image
+        rows = round(view.height() * view.devicePixelRatioF())
+        if rows != image.height():
+            cropped = image.copy(0, 0, image.width(), rows)
+            if cropped.isNull():
+                return False
+            view._image = cropped
         _SNAPSHOTS[self] = view._image.sizeInBytes()
         return True
 
@@ -725,7 +721,9 @@ class CanvasVisibility(QObject):
             )
             and not view.__dict__.get("_has_charts") and not view.__dict__.get("_image_y")
         ):
-            far = self in _SNAPSHOTS if self._parked else self._can_cache_frame(view)
+            far = self in _SNAPSHOTS if self._parked else self._can_cache_frame(
+                view, trim_reserved=not view._preserve_hidden_frame
+            )
         park = far and not (
             view._streaming
             or view._band_pending is not None

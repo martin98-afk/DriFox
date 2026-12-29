@@ -89,36 +89,97 @@ class SessionStore:
     @classmethod
     def mark_clean_shutdown(cls) -> bool:
         """退出标记只在最后一次提交成功后写入。不能依靠退出时已不再运行的定时器。"""
-        import time
-
         from ..utils.history_manager import HistoryManager
 
         instance = cls._instance
-        if instance is not None:
-            instance._maintenance_stop.set()
         history = HistoryManager._instance
+        if instance is None or not instance.is_initialized:
+            return history is None or history.flush_for_exit()
+        instance._maintenance_stop.set()
+        # 最后一次提交有自己的重试间隔，不能再为每条待写记录叠加 5s busy_timeout。
+        with instance._db._write_lock:
+            conn = instance._db._conn
+            timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+            conn.execute("PRAGMA busy_timeout=0")
+        try:
+            return instance._finish_session_writes(history)
+        finally:
+            with instance._db._write_lock:
+                conn.execute(f"PRAGMA busy_timeout={timeout}")
+
+    def _finish_session_writes(self, history) -> bool:
+        import time
+
         for delay in (0, 0.05, 0.15):
             if delay:
                 time.sleep(delay)
             try:
                 if history is not None and not history.flush_for_exit():
                     continue
-                if instance is None or not instance.is_initialized:
-                    return True
-                if instance._db.flush():
+                if self._db.flush():
                     break
             except Exception:
                 logger.exception("[SessionStore] 退出时保存会话失败")
         else:
             logger.error("[SessionStore] 会话仍未提交，保留下次启动的完整性检查")
+            if history is not None:
+                self._backup_pending(history.pending_for_exit(self))
             return False
 
         try:
-            flag_path = Path(instance._db_dir) / cls._CLEAN_SHUTDOWN_FLAG
+            flag_path = Path(self._db_dir) / self._CLEAN_SHUTDOWN_FLAG
             flag_path.write_text("1", encoding="utf-8")
         except OSError as exc:
             logger.warning(f"[SessionStore] 写入正常退出标记失败: {exc}")
         return True
+
+    def _backup_pending(self, failed: dict) -> None:
+        """数据库持续忙时，独立保存未提交内容。正常退出不创建额外文件。"""
+        import tempfile
+
+        from .serde import serialize
+
+        directory = Path(self._db_dir) / "pending-sessions"
+        for sid, (record, parts) in failed.items():
+            try:
+                directory.mkdir(mode=0o700, exist_ok=True)
+                payload = {"session_id": sid, "record": record, "parts": parts}
+                try:
+                    payload["version"] = self._session_repo.exit_version(sid)
+                except sqlite3.Error:
+                    # 连读取都受阻时仍保留原始内容。无法核对版本的文件不能自动覆盖历史。
+                    payload["version"] = None
+                data = serialize(payload)
+                with tempfile.NamedTemporaryFile(dir=directory, delete=False) as file:
+                    file.write(data)
+                    file.flush()
+                    os.fsync(file.fileno())
+                path = Path(file.name)
+                if payload["version"] is None:
+                    path.replace(path.with_suffix(".conflict"))
+                    logger.error(f"[SessionStore] 读取会话版本失败，已暂存 {sid} 供核对")
+                else:
+                    path.replace(path.with_suffix(".pending"))
+                    logger.warning(f"[SessionStore] 已暂存未提交会话 {sid}，下次启动自动补交")
+            except Exception:
+                logger.exception(f"[SessionStore] 无法暂存会话 {sid}")
+
+    def _recover_pending(self) -> None:
+        from .serde import deserialize
+
+        directory = Path(self._db_dir) / "pending-sessions"
+        if not directory.is_dir():
+            return
+        for path in directory.glob("*.pending"):
+            try:
+                if self._session_repo.restore_pending(deserialize(path.read_bytes())):
+                    path.unlink()
+                else:
+                    # 另一个实例可能已保存了后续消息，保留原文件供核对，禁止覆盖。
+                    path.rename(path.with_suffix(".conflict"))
+                    logger.warning(f"[SessionStore] 恢复时会话已变更，保留冲突副本 {path.stem}")
+            except Exception:
+                logger.exception(f"[SessionStore] 会话补交失败，保留恢复文件 {path.name}")
 
     def _exec(self, conn: Optional[sqlite3.Connection], sql: str, params: tuple = ()) -> Tuple[bool, Any]:
         """在指定连接执行 SQL，返回 (success, result)；conn=None 时用主连接
@@ -627,6 +688,7 @@ class SessionStore:
                     pass
                 # 初始化子模块
                 self._session_repo = SessionRepository(self._db)
+                self._recover_pending()
                 self._file_op_repo = FileOperationRepository(self._db)
                 self._subagent_log_repo = SubAgentLogRepository(self._db)
                 self._input_history_repo = InputHistoryRepository(self._db)

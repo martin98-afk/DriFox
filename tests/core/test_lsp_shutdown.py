@@ -24,7 +24,9 @@ async def test_stop_all_reaps_stalled_and_initializing_servers(monkeypatch, tmp_
 
     try:
         for index in range(4):
-            proc = await asyncio.create_subprocess_exec(sys.executable, "-c", "import time;time.sleep(30)", **launch_options())
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable, "-c", "import time;time.sleep(30)", **launch_options()
+            )
             processes.append(proc)
             client = lsp_client.LspClient(LspServerConfig(name=str(index), command="test"), str(tmp_path))
             client._client = SimpleNamespace(
@@ -41,3 +43,32 @@ async def test_stop_all_reaps_stalled_and_initializing_servers(monkeypatch, tmp_
             if proc.returncode is None:
                 proc.kill()
             await proc.wait()
+
+
+def test_shutdown_reaps_running_diagnostic_command(monkeypatch, tmp_path):
+    import time
+
+    monkeypatch.setattr(lsp_manager, "_lsp_manager_instance", None)
+    manager = lsp_manager.LspManager()
+    manager._ensure_loop()
+    marker = tmp_path / "pid"
+    args = [
+        sys.executable,
+        "-c",
+        "import os,pathlib,sys,time;pathlib.Path(sys.argv[1]).write_text(str(os.getpid()));time.sleep(20)",
+        str(marker),
+    ]
+    future = asyncio.run_coroutine_threadsafe(lsp_manager._diagnostic_output(args, 30), manager._loop)
+    child = None
+    try:
+        deadline = time.monotonic() + 4
+        while not (marker.exists() and marker.stat().st_size) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        child = psutil.Process(int(marker.read_text()))
+        manager.shutdown()
+        assert future.cancelled()
+        assert not child.is_running()
+    finally:
+        manager.shutdown()
+        if child and child.is_running():
+            child.kill()

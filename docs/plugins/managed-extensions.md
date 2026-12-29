@@ -29,8 +29,35 @@ python cli.py plugin init ./weather --template node --action read_weather --with
 
 - `hello` 是服务，`hello-card` 是调用它的原生 Qt 卡片。两者分别声明权限、分别重载。卡片在后台调用服务，界面只显示有限长度的纯文本。预览用于检查窄屏和宽屏，真正联调时要同时加载两个目录。
 - `plugin check DIR --strict` 不运行插件。`test` 会真实启动、探测、重载并释放，不猜测业务参数。`run` 只调用目标插件实际发布的 `service.<目录名>:<操作名>`。请只对可信代码使用试载、调用和预览。
-- `--with-card` 也支持无参的 `process`、`scoped`、`wasi` 模板。已有服务可用 `--template service-card --service service.hello:ping`。只写前端可用 `native`、`web` 或 `web-list`，给模型提供工具可用 `tool`。TypeScript MCP 接入见下文，使用单独的 MCP 协议。
+- `--with-card` 也支持无参的 `process`、`scoped`、`wasi` 模板。已有服务可用 `--template service-card --service service.hello:ping`。只写前端可用 `native`、`web` 或 `web-list`，给模型提供工具可用 `tool`。TypeScript 独立服务使用下方的 `typescript` 或 `typescript-data`。
 - 添加或改名时，同步修改 `.drifox-plugin/plugin.json` 中的 `service_process.actions`、`capabilities` 和 `service_contracts`，并更新使用方的依赖。只导出要发布的函数，内部辅助函数不要导出。服务报告的操作集合必须与清单一致。
+
+### 用 TypeScript 直接发布 DriFox 服务
+
+`typescript`、`typescript-data`、`node` 和 `data` 都走与 [Swift 示例](../../drifox-zero/examples/stdio-swift/worker.swift) 相同的 `service_process.stdio` 接口。宿主启动可信的程序，通过标准输入发送请求，从标准输出读取逐行 JSON 响应。三种语言共享握手、健康检查、调用、热重载和撤权流程。
+
+```bash
+python cli.py plugin init ./hello-ts --template typescript --with-card
+python cli.py plugin test ./hello-ts --strict --runtime "$(command -v node)"
+python cli.py plugin run ./hello-ts ping --runtime "$(command -v node)"
+```
+
+TypeScript 直接使用支持原生类型擦除的 Node.js，建议 24 或更新版本。通信入口 `services/main.mjs` 与 JavaScript 模板共用，业务只需修改 `services/actions.mts`，例如将返回内容改为下面的文字。
+
+```ts
+export function ping(): string {
+  return "你好，TypeScript"
+}
+```
+
+可以用 `--action read_weather` 指定操作名，配套原生 Qt 卡片会同步使用它。桌面授权里的运行时标识仍为 `node`。启动桌面并加载插件后，保存 `.mts` 会触发热更新。JS 和 TS 代码都应把标准输出留给协议，避免在业务里调用 `console.log`。模板不依赖 npm、MCP 或预编译，类型擦除不会执行静态类型检查。若安装了 TypeScript，可选用 `tsc --strict --noEmit --module nodenext --target es2022 hello-ts/services/actions.mts` 检查类型。
+
+```bash
+python cli.py plugin init ./stats-ts --template typescript-data --with-card
+printf '[[2,5,10]]\n[[-3,8]]\n' | python cli.py plugin run ./stats-ts summarize --jsonl --runtime "$(command -v node)"
+```
+
+两行各返回一批统计，求和结果分别为 17 和 5。需要兼容现有 MCP 客户端时才选 `mcp-typescript`。它同样走 stdio，消息格式为 MCP JSON-RPC。要迁移已有 MCP 服务，先把业务逻辑提取为 `actions.mts` 的导出函数，再核对清单与调用方的服务 ID。只改清单无法转换两种协议。
 
 ### 在桌面启用外部服务
 
@@ -206,8 +233,12 @@ python cli.py plugin test ~/work/reader --with-plugin ~/work/echo-demo --json
 python cli.py plugin init ~/work/echo-tool --template tool --service service.echo-demo:ping
 python cli.py plugin check ~/work/echo-tool --strict
 
-python cli.py plugin init ~/work/ts-demo --template mcp-typescript
-python cli.py plugin check ~/work/ts-demo --strict
+python cli.py plugin init ~/work/ts-demo --template typescript
+python cli.py plugin test ~/work/ts-demo --strict --runtime "$(command -v node)"
+
+# 仅用于 MCP 客户端
+python cli.py plugin init ~/work/mcp-demo --template mcp-typescript
+python cli.py plugin check ~/work/mcp-demo --strict
 
 python cli.py plugin init ~/work/status-panel --template web-list --title 状态列表
 python cli.py plugin preview ~/work/status-panel --out ~/work/previews --json

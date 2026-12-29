@@ -1601,8 +1601,8 @@ class MarketplaceController(QObject):
         manifest = self._preview_manifest(meta)
         if not isinstance(manifest, dict):
             return False
-        process = manifest.get("service_process")
-        if isinstance(process, dict) and "stdio" in process:
+        processes = (manifest.get("service_process"), manifest.get("ui_worker"))
+        if any(isinstance(item, dict) and "stdio" in item for item in processes):
             return False
         caps = manifest.get("capabilities")
         if isinstance(caps, list):

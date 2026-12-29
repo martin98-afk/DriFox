@@ -1635,6 +1635,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 窗口状态切换（最大化/还原/最小化）期的预览抑制开关（见 _begin_window_state_guard）
         self._window_state_preview_guard: bool = False
         self._last_layout_window_state = self.windowState()
+        self._last_layout_window_size = self.size()
         self._resize_timer = QTimer(self)
         self._resize_timer.setSingleShot(True)
         self._resize_timer.setInterval(100)
@@ -3844,10 +3845,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                     lbl.resize(parent.size())
             except Exception:
                 pass
-        # 动画层与场景层：resize 阶段二跳过布局传播，子控件不会收到 resize，
-        # eventFilter 不触发，必须手动同步。sync_geometry = 自身撑满 parent +
-        # 内容层重算画布几何（覆盖原 refresh_canvas_geometry 的语义），否则
-        # 缩放过程中侧栏/对话区动画会错位
+        # 共享画布取决于多栏的总宽度，单栏尺寸不变时也需要更新内容层。
         for attr in ("_window_anim_layer", "_sidebar_anim_layer", "_scene_layer"):
             layer = getattr(self, attr, None)
             if layer is None or not hasattr(layer, "sync_geometry"):
@@ -8323,8 +8321,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 边框描边。hwnd 会因 setWindowFlags / 跨屏 DPI 变化重建，DWM 属性随之
         # 丢失，故每次显示都重设一遍（内部幂等）。
         self._ensure_native_window_styles()
-        # 标题栏宽度必须显式同步：构造期几何恢复走的是 resize 节流路径，
-        # 基类那次 titleBar.resize() 会被跳过（详见 _sync_window_controls_geometry）。
+        # 首次显示时按自定义标题栏的实际占位同步按钮。
         # setVisible / showNormal 等入口可能绕过 show()。
         if not self._geometry_applied:
             self._restore_geometry()
@@ -8598,7 +8595,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._sync_mac_sidebar_toggle_visibility()
 
     def _sync_window_controls_geometry(self) -> None:
-        """即使跳过基类的 resizeEvent，窗口按钮也始终贴住右上角。"""
+        """按实际占位同步标题栏和右上角按钮。"""
         tb = getattr(self, "titleBar", None)
         if tb is None:
             return
@@ -8939,8 +8936,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         super().changeEvent(event)
         if event.type() == QEvent.WindowStateChange:
             # 最大化 / 还原 / 全屏由系统直接改窗口几何，Qt 不一定走完整的
-            # resizeEvent 链（节流阶段二会跳过基类同步），这里补一次，
-            # 保证窗口按钮贴住右上角。
+            # resizeEvent 链，这里补一次，保证窗口按钮贴住右上角。
             self._sync_window_controls_geometry()
             # 几何瞬变保护：状态切换会连带改标题栏高度/窗口边距并触发额外
             # relayout（左面板被瞬时压窄）。抑制侧边栏自动折叠，避免把
@@ -9038,7 +9034,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if event.type() in (QEvent.Move, QEvent.Resize) and obj in (
             getattr(self, "_chat_frame", None), getattr(self, "_workbench_frame", None)
         ):
-            self._sync_window_controls_geometry()
+            # Qt 布局先分发子窗格事件，随后才进入主窗 resizeEvent。整窗缩放的
+            # 按钮由主窗按最终几何同步一次，单独拖动分栏或动画仍在这里即时跟随。
+            if self.size() == self._last_layout_window_size:
+                self._sync_window_controls_geometry()
             if obj is getattr(self, "_chat_frame", None):
                 self._sync_bottom_slot_divider()
             if obj is getattr(self, "_workbench_frame", None) and self.__dict__.get(
@@ -9104,10 +9103,12 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 if div is not None and div.isVisible():
                     div.update()
         if obj is self._chat_wrapper and event.type() == QEvent.Resize:
-            try:
-                self._sync_chat_wrapper_width()
-            except Exception:
-                pass
+            # 纯高度变化不影响居中边距。切卡与宽度设置变化有独立的同步入口。
+            if event.size().width() != event.oldSize().width():
+                try:
+                    self._sync_chat_wrapper_width()
+                except Exception:
+                    pass
         elif obj is self._chat_wrapper and event.type() == QEvent.Wheel:
             # 限宽居中的左右留白区域没有子控件接收滚轮事件，
             # 转发给当前内容区（对话列表/覆盖层）的滚动区域。
@@ -9370,56 +9371,29 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             self._last_layout_window_state = state
             self._begin_window_state_guard()
         guard = getattr(self, "_window_state_guard_timer", None)
-        if guard is not None and guard.isActive():
-            super().resizeEvent(event)
-            self._sync_window_controls_geometry()
-            self._resize_bg_labels()
+        switching = guard is not None and guard.isActive()
+        starting = not switching and not self._resize_blocking
+        if starting and hasattr(self, "_tab_panel"):
+            self._tab_panel.set_auto_collapse_suppressed(True)
+
+        # FramelessWindow 在 QWidget 处理后会把标题栏拉到整窗宽，随后又被我们
+        # 缩回侧栏或按钮组宽，每帧平白触发两次标题栏布局。直接按最终几何落位。
+        self._last_layout_window_size = event.size()
+        QWidget.resizeEvent(self, event)
+        self._sync_window_controls_geometry()
+        self._resize_bg_labels()
+        if switching:
             self._sync_wb_overlay_geometry()
-            # 撑满态下最大化/还原：QSplitter 按 stretch 把新增宽度分给对话区
-            # （index 1 stretch=1），工作台停在旧宽 → 右侧空出。该分支不启动
-            # _resize_timer，_deferred_resize_complete 不会跑，需在此直接重算
-            # 撑满几何（先 relayout 让 splitter 拿到新总宽，幂等）。
+            # 状态切换不启动收尾计时，工作台撑满时须立即吸收新增宽度。
             if self.is_workbench_fullscreen():
                 self._force_relayout()
                 self._apply_wb_fullscreen_geometry()
             return
 
-        if self._resize_blocking:
-            # ── 阶段二：缩放进行中 ──
-            # 旧实现在此跳过 super().resizeEvent() 冻结整棵布局，以规避缩小
-            # 窗口时递归重排的卡顿；但配合阶段一的 setUpdatesEnabled(False)
-            # 会让拖动全程内容不绘制（整窗空白/隐藏），松手才恢复。现按用户
-            # 要求逐帧传播布局，内容实时跟随。_resize_blocking 仍保留为
-            # 「缩放模态进行中」标志，供 WM_EXITSIZEMOVE 分叉与 deferred
-            # 恢复守卫使用，其置位/复位时序不变。
-            super().resizeEvent(event)
-            self._resize_timer.start()  # 重置防抖
-            # 本类特有的按钮/背景/overlay 几何不随基类 super 同步，仍手动跟随。
-            self._sync_window_controls_geometry()
-            self._resize_bg_labels()
-            self._sync_wb_overlay_geometry()
-            return
-
-        # ── 阶段一：首个 resize 事件，正常布局 + 初始化 blocking ──
-        # ★ 先抑制再布局：super().resizeEvent() 会把新几何一次性传播到子控件，
-        # 左面板宽度在此期间是瞬时中间值（relayout 重算会先压到最小宽度），
-        # 必须在传播前就抑制，否则会被误判为"用户拖窄"而自动折叠。
-        if hasattr(self, "_tab_panel"):
-            self._tab_panel.set_auto_collapse_suppressed(True)
-        super().resizeEvent(event)
-        self._sync_window_controls_geometry()
-        # 背景图尺寸跟随（轻量操作，不触发布局）
-        self._resize_bg_labels()
-        # 通知 TabPanel 进入 resize 节流模式（仅暂停面板动画定时器，不隐藏内容）
-        if hasattr(self, "_tab_panel"):
-            self._tab_panel.set_resizing(True)
-        # 用户要求 resize 全程内容实时可见：不再对内容区 / 左面板
-        # setUpdatesEnabled(False)。禁用整窗更新后，nativeEvent 又拦截
-        # WM_ERASEBKGND 返回 1（不让系统用白刷擦背景），新露出区域便无任何
-        # 绘制，表现为拖动缩放时整窗内容被隐藏、松手才恢复。
-        # blocking 标志仍置位：作为缩放模态标记驱动 WM_EXITSIZEMOVE 分叉与
-        # _on_resize_finished 恢复链；只是阶段二不再跳过布局、这里也不禁绘制。
-        self._resize_blocking = True
+        if starting:
+            if hasattr(self, "_tab_panel"):
+                self._tab_panel.set_resizing(True)
+            self._resize_blocking = True
         self._resize_timer.start()
         self._sync_wb_overlay_geometry()
 

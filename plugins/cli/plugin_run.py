@@ -28,10 +28,13 @@ def runtime_override(path: Path, executable: str | None):
 
     from .plugin_contracts import read_manifest
 
-    spec = read_manifest(path).get("service_process")
+    from drifox_zero.loaders.stdio_ui import uses_stdio_ui
+
+    manifest = read_manifest(path)
+    spec = manifest.get("ui_worker" if uses_stdio_ui(manifest) else "service_process")
     if not isinstance(spec, dict) or "stdio" not in spec:
         if executable is not None:
-            raise ValueError("--runtime 仅支持 service_process.stdio")
+            raise ValueError("--runtime 仅支持 service_process.stdio 或 ui_worker.stdio")
         yield
         return
     stdio = StdioSpec.parse(spec["stdio"])

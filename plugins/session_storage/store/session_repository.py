@@ -1015,8 +1015,35 @@ class SessionRepository:
             self._digest_snapshot.popitem(last=False)
         return current
 
-    def _save_locked(self, session: Dict, session_id: str) -> bool:
+    def exit_version(self, sid: str) -> list:
+        """退出恢复只认同一版会话和同一段流式尾部。老库的正文没有日志版本号。"""
+        with self._db._read_lock:
+            row = self._db._conn.execute(
+                """SELECT messages, updated_at, (SELECT MAX(id) FROM session_stream_parts WHERE session_id=?)
+                   FROM sessions WHERE session_id=?""",
+                (sid, sid),
+            ).fetchone()
+        if row is None:
+            return []
+        raw, updated, part = row
+        blob = raw.encode() if isinstance(raw, str) else raw or b""
+        return [hashlib.sha256(blob).hexdigest(), updated, part]
+
+    def restore_pending(self, pending: dict) -> bool:
+        sid = pending["session_id"]
+        with self._cache_lock:
+            return self._save_locked(pending["record"] or {}, sid, pending=pending)
+
+    def _save_locked(self, session: Dict, session_id: str, *, pending=None) -> bool:
         with self._db.atomic_write() as conn:
+            if pending is not None:
+                # 比较和补交同属一个写事务，避免并发重启或文件尚未删除时重复追加。
+                if self.exit_version(session_id) != pending["version"]:
+                    return False
+                if not session:
+                    for part in pending["parts"]:
+                        message_log.append_part(conn, session_id, *part)
+                    return True
             ok, rows = self._execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,))
             if not ok:
                 raise RuntimeError(rows)
@@ -1098,6 +1125,9 @@ class SessionRepository:
                     f"ON CONFLICT(session_id) DO UPDATE SET {updates}, updated_at=excluded.updated_at",
                     (*session_data.values(), now, now),
                 )
+            if pending is not None:
+                for part in pending["parts"]:
+                    message_log.append_part(conn, session_id, *part)
         self._content_hash_cache[session_id] = (head, current)
         self._content_hash_cache.move_to_end(session_id)
         if len(self._content_hash_cache) > _EXTRAS_BASELINE_SESSIONS:

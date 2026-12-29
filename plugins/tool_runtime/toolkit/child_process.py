@@ -59,7 +59,7 @@ async def reap_server(process, job, *, graceful: bool = False) -> None:
                 else:
                     process.terminate()
                 await asyncio.wait_for(process.wait(), timeout=0.2)
-            except (TimeoutError, ProcessLookupError):
+            except TimeoutError, ProcessLookupError:
                 pass
     finally:
         if job is not None:

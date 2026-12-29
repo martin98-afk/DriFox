@@ -11,7 +11,12 @@ permissions = use("service.extension_host:permission_review")
 
 
 def _external_label(spec):
-    return f"{spec['runtime']} · services/{spec['entry']}" if spec else "无外部运行时"
+    if not spec:
+        return "无外部运行时"
+    if "view" in spec:
+        mode = "原生库在主进程执行，需另行授权" if spec["view"] == "appkit" else "宿主原生控件"
+        return f"{spec['runtime']} · ui/{spec['entry']} · {mode}"
+    return f"{spec['runtime']} · services/{spec['entry']}"
 
 
 def summarize(manifest):
@@ -92,8 +97,9 @@ def verifier(name, approved):
 def index_verifier(meta):
     manifest = meta.get("manifest") if isinstance(meta.get("manifest"), dict) else meta
     process = manifest.get("service_process")
+    ui = manifest.get("ui_worker")
     # 索引可限制工具安装申请的能力，但它本身不能授权外部程序。
-    if isinstance(process, dict) and "stdio" in process:
+    if any(isinstance(item, dict) and "stdio" in item for item in (process, ui)):
 
         def require_review(_manifest):
             raise PermissionError("外部运行时需要在插件市场确认运行时和入口")

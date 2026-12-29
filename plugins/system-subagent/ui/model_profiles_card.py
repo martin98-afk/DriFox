@@ -444,6 +444,26 @@ class ModelProfilesCard(QWidget):
 
     # ── 配置读写 ────────────────────────────────────────
 
+    @staticmethod
+    def search_items():
+        yield {"key": "subagent_model", "path": ["统一模型"]}
+        yield {"key": "tiered_models", "path": ["按任务难度分级"]}
+        yield {"key": "model_profiles", "path": ["新建档案"], "keywords": ["新增模型档案"]}
+        for tier, label in (("top", "顶级"), ("high", "高级"), ("medium", "中级"), ("basic", "基础")):
+            yield {"key": "model_" + tier, "path": [label, "模型"]}
+            yield {"key": "label_" + tier, "path": [label, "档案名称"]}
+            yield {"key": "desc_" + tier, "path": [label, "档案描述"]}
+
+    def reveal_setting(self, key):
+        general = {"subagent_model": self._unified, "tiered_models": self._enabled, "model_profiles": self._add_button}
+        if key in general:
+            return general[key]
+        field, _, tier = key.partition("_")
+        for row in self._rows_host.findChildren(_ProfileRow):
+            if row._profile["id"] == tier:
+                return {"model": row._model, "label": row._name, "desc": row._desc}.get(field)
+        return self._add_button
+
     def _load_model_tree(self) -> list:
         """服务商树（provider.list × model.enumerate，按插件 manifest 授权裁剪）。"""
         list_providers = caps_for("provider.list", plugin=_PLUGIN_NAME, surface="ui")

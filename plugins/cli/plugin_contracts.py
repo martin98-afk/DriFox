@@ -208,6 +208,18 @@ def check_plugin(directory: Path, index: dict) -> dict:
         errors.append("components 必须是对象")
         components = {}
     _check_mcp(directory, components.get("mcp") is True, errors)
+    from drifox_zero.loaders.stdio_ui import ViewSpec, uses_stdio_ui
+
+    if uses_stdio_ui(data):
+        if components != {"ui": True} or caps:
+            errors.append("stdio 界面只能声明 ui 组件和空能力列表")
+        try:
+            view = ViewSpec.parse(data)
+            entry_path = directory / "ui" / view.stdio.entry
+            if not entry_path.is_file() or entry_path.is_symlink() or entry_path.stat().st_nlink != 1:
+                errors.append("需要普通的界面入口 ui/" + view.stdio.entry)
+        except (ValueError, OSError) as exc:
+            errors.append(str(exc))
     if "service_process" in data:
         from types import SimpleNamespace
         from drifox_zero.loaders.process_service import Supervisor
@@ -232,6 +244,8 @@ def check_plugin(directory: Path, index: dict) -> dict:
         entries["services"] = ("register_services",)
     if isinstance(data.get("service_process"), dict) and "stdio" in data["service_process"]:
         entries["services"] = ()
+    if uses_stdio_ui(data):
+        entries["ui"] = ()
     if "system_services" in data:
         entries["services"] = ("register_system",)
     known = {"services"}

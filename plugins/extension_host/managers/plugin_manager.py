@@ -70,7 +70,8 @@ _PLUGIN_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 # v7 不复用可能来自符号链接或非普通文件的旧清单及入口记录。
 # v8 重新校验跨入口声明，移除旧缓存中把桌面能力标记为未知的警告。
 # v9 重新发现没有 Python 入口的 stdio 服务。
-_DISCOVERY_CACHE_SCHEMA_VERSION = 9
+# v10 不要求 stdio 界面提供 Python 入口。
+_DISCOVERY_CACHE_SCHEMA_VERSION = 10
 
 
 def _normalize_plugin_name(raw: object, fallback: str) -> Optional[str]:
@@ -2208,8 +2209,13 @@ class PluginManager:
             # 组件以物理目录检测结果为准（覆盖 manifest 声明）：
             # 防止 manifest 声明了实际不存在的组件（如 browser 声明 commands
             # 但无 commands/ 目录）导致热更新触发全量命令重载
+            from drifox_zero.loaders.stdio_ui import ViewSpec, uses_stdio_ui
+
             process = manifest.get("service_process")
-            if isinstance(process, dict) and "stdio" in process:
+            if uses_stdio_ui(manifest):
+                ViewSpec.parse(manifest)
+                manifest["components"] = {"ui": True}
+            elif isinstance(process, dict) and "stdio" in process:
                 # 跨语言服务由清单定义。入口替换期间暂时缺失也交给进程试载，保留可回退的旧代。
                 manifest["components"] = {"services": True}
             else:
@@ -2221,6 +2227,8 @@ class PluginManager:
                 if layout := _standalone_ui(plugin_dir, plugin_name):
                     manifest["ui_process"] = layout
             prior = self._plugins.get(plugin_name)
+            if prior and uses_stdio_ui(prior.manifest) and not uses_stdio_ui(manifest):
+                raise PermissionError("不能在线把 stdio 界面换成宿主 Python 入口")
             if prior and "ui_process" in prior.manifest and "ui_process" not in manifest:
                 raise PermissionError("独立 UI 不能在运行时撤掉进程隔离")
             if prior and "ui_worker" in prior.manifest and "ui_worker" not in manifest:

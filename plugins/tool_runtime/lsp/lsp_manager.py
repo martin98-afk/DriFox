@@ -15,7 +15,6 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import os
-import subprocess
 import sys
 import threading
 import time
@@ -42,6 +41,20 @@ def get_lsp_manager() -> "LspManager":
     if _lsp_manager_instance is None:
         _lsp_manager_instance = LspManager()
     return _lsp_manager_instance
+
+
+async def _diagnostic_output(args, timeout):
+    """CLI 回退同样持有子进程。超时和退出取消都要结束进程并取回退出码。"""
+    from ..toolkit.child_process import attach_job, launch_options, reap_server
+
+    proc = await asyncio.create_subprocess_exec(
+        *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, **launch_options()
+    )
+    job = attach_job(proc.pid)
+    try:
+        return await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    finally:
+        await reap_server(proc, job)
 
 
 class LspManager:
@@ -205,11 +218,11 @@ class LspManager:
         # 专属事件循环内可能还有热卸载摘除的进程，以及等待 initialize 的请求。
         pending = asyncio.all_tasks() - {asyncio.current_task()}
         if pending:
-            _, pending = await asyncio.wait(pending, timeout=0.5)
+            _, pending = await asyncio.wait(pending, timeout=0.05)
             for task in pending:
                 task.cancel()
             if pending:
-                await asyncio.wait(pending, timeout=0.2)
+                await asyncio.wait(pending, timeout=1.5)
 
     def shutdown(self) -> None:
         """H3：显式关闭持久事件循环线程（插件热重载 / 应用退出调用）。
@@ -486,7 +499,6 @@ class LspManager:
         系统插件的 CLI fallback → 内置源 → proceed；用户插件的 → need_confirm
         （用户可在 LSP 设置卡确认一次）。不传/空串 → 非内置，会被拦。
         """
-        import asyncio.subprocess
 
         from ..execution.mcp_lsp_safety import gate_server_launch
 
@@ -499,17 +511,8 @@ class LspManager:
         ):
             return None, "", False, "CLI 启动被安全门禁拦截"
 
-        subprocess_kwargs = {}
-        if sys.platform == "win32":
-            subprocess_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *args,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                **subprocess_kwargs,
-            )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            stdout, stderr = await _diagnostic_output(args, timeout)
         except asyncio.TimeoutError:
             return None, "", True, ""
         except Exception as e:
@@ -528,7 +531,6 @@ class LspManager:
     @staticmethod
     async def _raw_cli_diagnostics(file_path: str, args: list, source_path: str = "") -> Optional[str]:
         """通用 CLI 调用 + 原始 stdout 返回（不解析）。"""
-        import asyncio.subprocess
 
         from ..execution.mcp_lsp_safety import gate_server_launch
 
@@ -541,17 +543,8 @@ class LspManager:
         ):
             return "[CLI] 启动被安全门禁拦截"
 
-        subprocess_kwargs = {}
-        if sys.platform == "win32":
-            subprocess_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *args,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                **subprocess_kwargs,
-            )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=30.0)
+            stdout, stderr = await _diagnostic_output(args, 30.0)
         except asyncio.TimeoutError:
             return "(CLI 超时 30s)"
         except Exception as e:
@@ -568,7 +561,6 @@ class LspManager:
 
         file.ts(2,7): error TS2322: Type 'string' is not assignable to type 'number'.
         """
-        import asyncio.subprocess
         import re
 
         from ..execution.mcp_lsp_safety import gate_server_launch
@@ -582,17 +574,8 @@ class LspManager:
         ):
             return "[CLI] 启动被安全门禁拦截"
 
-        subprocess_kwargs = {}
-        if sys.platform == "win32":
-            subprocess_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *args,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                **subprocess_kwargs,
-            )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=30.0)
+            stdout, stderr = await _diagnostic_output(args, 30.0)
         except asyncio.TimeoutError:
             return "(tsc CLI 超时 30s)"
         except Exception as e:

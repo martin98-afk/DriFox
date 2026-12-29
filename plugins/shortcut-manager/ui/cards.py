@@ -1229,5 +1229,23 @@ class ShortcutManagerPage(QWidget):
         self._card = ShortcutManagerCard(self, embedded=True)
         layout.addWidget(self._card)
 
+    @staticmethod
+    def search_items():
+        yield {"key": "search", "path": ["搜索命令或快捷键"], "keywords": ["快捷键冲突", "自定义快捷键"]}
+        for command in _load_all_items():
+            name = command["name"]
+            keys = command.get("shortcut") or ""
+            yield {
+                "key": "/" + name,
+                "path": ["/" + name],
+                "keywords": [command.get("description", ""), keys, _display_keys(keys)],
+            }
+
+    def reveal_setting(self, key):
+        if key == "search":
+            return self._card._search
+        self._card._search.clear()
+        return next((row for row in self._card._rows if "/" + row._cmd_name == key), None)
+
     def refresh_style(self):
         self._card.refresh_style()

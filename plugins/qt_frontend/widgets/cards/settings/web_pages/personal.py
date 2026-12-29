@@ -221,9 +221,9 @@ registerPage('personal', function(row) {
         <line data-met="1" x1="0" y1="0" x2="60" y2="-23" stroke="#ffd8b0" stroke-width="1.4" stroke-linecap="round" transform="translate(-300 -300)"/>
       </svg>
       <div class="pi-photo"><svg viewBox="0 0 80 80" aria-hidden="true"><circle cx="40" cy="40" r="40" fill="#44365f"/><path fill="#ff9851" d="M9 13l22 11h18l22-11-5 35-26 21L14 48Z"/><path fill="#ffe2b7" d="M14 48l11-7 12 10 3 9 3-9 12-10 11 7-26 21Z"/><path fill="#28223b" d="M21 35l12 6 2 6-9-3ZM59 35l-12 6-2 6 9-3ZM34 55h12l-6 7Z"/></svg><img hidden alt="账户头像"></div>
-      <div class="pi-id"><div class="pi-kicker">DRIFOX</div><div class="pi-namerow"><span class="pi-name"></span><button class="pi-nick-edit" type="button" aria-label="编辑本机昵称" title="独立于云账户，只用于本机显示"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h4l10-10-4-4L4 16Z"/><path d="M13.5 6.5l4 4"/></svg></button><span class="pi-nickedit" hidden><input class="pi-nick-input" maxlength="40" aria-label="本机昵称"><button class="pi-nick-save" type="button">保存</button><button class="pi-nick-cancel" type="button">取消</button></span></div><div class="pi-caption"></div></div>
+      <div class="pi-id"><div class="pi-kicker">DRIFOX</div><div class="pi-namerow" data-setting="personal_name"><span class="pi-name"></span><button class="pi-nick-edit" type="button" aria-label="编辑本机昵称" title="独立于云账户，只用于本机显示"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h4l10-10-4-4L4 16Z"/><path d="M13.5 6.5l4 4"/></svg></button><span class="pi-nickedit" hidden><input class="pi-nick-input" maxlength="40" aria-label="本机昵称"><button class="pi-nick-save" type="button">保存</button><button class="pi-nick-cancel" type="button">取消</button></span></div><div class="pi-caption"></div></div>
     </div>
-    <div class="pi-card">
+    <div class="pi-card" data-setting="usage">
       <div class="pi-head">
         <div class="pi-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 20V11M9.5 20V4M15 20v-7M20.5 20V14"/></svg>Token 用量</div>
         <span class="pi-range">过去一年</span>
@@ -307,7 +307,7 @@ registerPage('personal', function(row) {
         <span></span>
       </div>
     </div>
-    <div class="pi-card">
+    <div class="pi-card" data-setting="auto_sync">
       <div class="pi-line">
         <div class="pi-text"><div class="pi-label">自动同步</div><div class="pi-desc pi-auto-desc"></div></div>
         <button class="pi-toggle pi-auto-toggle" role="switch" aria-label="自动同步"></button>

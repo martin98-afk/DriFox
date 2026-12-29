@@ -1618,7 +1618,18 @@ class CodeWebViewer(ServoView):
             stride = 4 * max(1, round(self.width() * ratio))
             capacity = int((6 * 1024 * 1024 // stride) / ratio)
             rows = max(rows, min(self._reserve_rows, capacity))
-        return min(rows, max(400, self.window().height() * 2), limit)
+        window_height = self.window().height()
+        band = max(400, window_height * 2)
+        if (
+            rows > window_height
+            and self.__dict__.get("_shared_canvas")
+            and not self.__dict__.get("_has_charts")
+            and not self.__dict__.get("_exporting_image")
+        ):
+            # 长正文的预绘带至少覆盖一屏半。按 256 行向上取整，避免拖动窗口下沿时
+            # 每变动一个像素就重建共享画布。正文逻辑高度和物理纹理上限都保持原值。
+            band = min(band, max(400, ((window_height * 3 + 511) // 512) * 256))
+        return min(rows, band, limit)
 
     # 标记帧超时：超过 _BAND_MAX_RETRIES 次仍等不到带标记的帧就放弃本次切带，
     # 否则 _band_pending 永久挂着，后续帧全被当中间态丢弃。

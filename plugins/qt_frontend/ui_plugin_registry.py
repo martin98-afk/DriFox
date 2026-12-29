@@ -5945,7 +5945,9 @@ class UIPluginRegistry:
         """普通启用复用已成功注册的同目录插件；显式热重载仍重新执行模块。"""
         if plugin_path is not None and self.is_loaded(plugin_name) and plugin_name in self._ui_signatures:
             loaded_path = self._plugin_paths.get(plugin_name)
-            if loaded_path and Path(loaded_path) == plugin_path and (plugin_path / "ui" / "__init__.py").is_file():
+            if loaded_path and Path(loaded_path) == plugin_path and (
+                plugin_name in self._isolated_ui or (plugin_path / "ui" / "__init__.py").is_file()
+            ):
                 return True
         return self.load_plugin(plugin_name, plugin_path)
 
@@ -5965,16 +5967,6 @@ class UIPluginRegistry:
         if plugin_path is None:
             return False
         ui_init = plugin_path / "ui" / "__init__.py"
-        if not ui_init.is_file():
-            if ui_init.exists():
-                logger.error(f"[UIPluginRegistry] UI 入口不是普通文件，保留原注册: {ui_init}")
-                return False
-            # 组件消失（ui/ 目录被删或 __init__.py 被删）：不能当作「无需加载」直接返回。
-            # 旧版本的注册项（渲染器/卡片/按钮/设置卡）与已挂载实例仍留在注册表和界面上，
-            # 若不卸载，热重载会把「组件已删除」永久当成「组件未加载」→ 残留到进程重启。
-            # unload_plugin 幂等：确无任何注册时内部直接返回 False，不会误伤。
-            self.unload_plugin(plugin_name)
-            return False
         # 记录插件根路径：fence 渲染器的 assets 以插件根为基准声明，
         # 宿主注入时要按此拼成 file:// URL（见 resolve_fence_assets）。
         old_path = self._plugin_paths.get(plugin_name)
@@ -5990,6 +5982,20 @@ class UIPluginRegistry:
 
                 path = plugin_path / ".drifox-plugin/plugin.json"
                 manifest = json.loads(read_manifest_bytes(path)) if path.exists() else {}
+            from drifox_zero.loaders.stdio_ui import uses_stdio_ui
+
+            if uses_stdio_ui(manifest):
+                from .loaders.stdio_ui import mount as mount_stdio
+
+                owner = info if info is not None and info.path == plugin_path else None
+                return mount_stdio(self, plugin_name, plugin_path, manifest, owner)
+            if not ui_init.is_file():
+                if ui_init.exists():
+                    logger.error(f"[UIPluginRegistry] UI 入口不是普通文件，保留原注册: {ui_init}")
+                    return False
+                # 普通 Python 入口被移除，释放该插件的注册和已挂载实例。
+                self.unload_plugin(plugin_name)
+                return False
             atomic = manifest.get("ui_atomic_layout", False)
             if atomic is not False or plugin_name in self.__dict__.get("_atomic_layouts", {}):
                 from .loaders.atomic_layout import LAYOUT

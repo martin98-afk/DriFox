@@ -2065,7 +2065,7 @@ function insertSections(root, sections, before = null) {
         let previous = null;
         for (const row of section.rows) {
             const node = makeRow(row);
-            if (row.key) node.dataset.setting = row.key;
+            if (row.key || row.action) node.dataset.setting = row.key || row.action;
             if (restore && row.key === restore) {
                 restore = null;
                 searchRow = node;

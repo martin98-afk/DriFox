@@ -643,6 +643,7 @@ class _PluginDetailView(QWidget):
 
     def _build_config_page(self, entry: PluginEntry) -> QWidget:
         self._form = None
+        self._search_cards = {}
         if entry.custom_cards:
             return self._build_custom_cards_page(entry)
         schema = plugin_config_registry.PluginConfigRegistry.get_instance().get(entry.info.name)
@@ -688,6 +689,7 @@ class _PluginDetailView(QWidget):
                     card.setExpand(True)
             except Exception:
                 pass
+            self._search_cards[info.card_id] = card
             layout.addWidget(card)
             # SystemCardFrame 基类构造时 setVisible(False)（平时由 CardManager 管显隐）；
             # 详情页内嵌没有 CardManager，不显式显示就会整页空白。
@@ -1476,6 +1478,23 @@ class PluginSettingsPage(QWidget):
         if not self._row_timer.isActive():
             QTimer.singleShot(0, self._reveal_selected_row)
         return True
+
+    def reveal_setting(self, item) -> None:
+        from .setting_results import reveal_control, reveal_custom
+
+        detail = self._detail
+        if self._current != item.plugin or item.section == "auto":
+            return
+        if item.section != "config":
+            reveal_control(detail, detail._seg)
+            return
+        if detail._form is not None:
+            form = detail._form
+            reveal_control(form, form.search_target(item.key, item.title))
+            return
+        for card_id, panel in detail._search_cards.items():
+            if (not item.card or item.card == card_id) and reveal_custom(panel, item):
+                return
 
     def _reveal_selected_row(self) -> None:
         name, self._reveal_name = self._reveal_name, None

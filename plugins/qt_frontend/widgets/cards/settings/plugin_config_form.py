@@ -177,6 +177,7 @@ class PluginConfigForm(QWidget):
         super().__init__(parent)
         self._plugin_name = plugin_name
         self._rows: Dict[str, QWidget] = {}
+        self._search_controls: dict[str, QWidget] = {}
         self._bool_switches: Dict[str, SwitchButton] = {}
         self._model_tree = None
         self._groups: Dict[str, Tuple[TransparentToolButton, QVBoxLayout]] = {}
@@ -226,6 +227,18 @@ class PluginConfigForm(QWidget):
         self._layout.addWidget(panel)
         self._groups[title] = (toggle, layout)
         return layout
+
+    def search_target(self, key: str, title: str):
+        """按稳定字段名定位，组合搜索词和同名字段不会影响展开结果。"""
+        field = next((f for f in self._form_fields if f.key == key), None) if key else None
+        group = field.collapsed_group if field else title
+        toggle = None
+        if group in self._groups:
+            toggle = self._groups[group][0]
+            if not toggle.isChecked():
+                toggle.setChecked(True)
+                self._search_expanded.add(group)
+        return self._search_controls.get(key) if field else toggle
 
     def reveal_matches(self, keyword: str) -> None:
         """搜索时临时展开命中组，清空后保留用户手动展开的组。"""
@@ -367,6 +380,7 @@ class PluginConfigForm(QWidget):
             hint.setWordWrap(True)
             self._style_hint(hint)
             text.addWidget(hint)
+        self._search_controls[f.key] = control
         control.setAccessibleName(f.label)
         if f.type == "textarea":
             box.addWidget(control)

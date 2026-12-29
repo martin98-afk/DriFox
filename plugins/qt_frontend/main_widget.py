@@ -283,18 +283,42 @@ def _chat_message_cards(layout):
             yield widget
 
 
-def _chat_layout_geometry(layout):
-    """原生聊天布局复用成员快照，插件自定义布局仍按原有 Qt 接口遍历。"""
-    if callable(getattr(type(layout), "message_widgets", None)):
-        for widget in layout.message_widgets():
-            yield widget, widget.y(), widget.height()
-        return
-    for i in range(layout.count()):
-        item = layout.itemAt(i)
-        widget = item.widget() if item else None
-        if widget is not None:
+def _chat_layout_geometry(layout, lower, upper, placeholders):
+    """实时读取几何，先过滤离屏项，避免逐项跨生成器传递。
+
+    布局传播期间位置可能乱序，不能在首个越界项停止。找到有高度的批次前
+    保留离屏项，让调用者仍能区分全零布局和仅可视范围内的零高批次。
+    """
+    ph_by_widget = {id(widget): idx for idx, widget in (placeholders or {}).items()}
+    native = callable(getattr(type(layout), "message_widgets", None))
+    if native:
+        widgets = layout.message_widgets()
+    else:
+        items = (layout.itemAt(i) for i in range(layout.count()))
+        widgets = (item.widget() for item in items if item)
+    has_height = False
+    for widget in widgets:
+        if native:
+            top = widget.y()
+            if has_height and top > upper:
+                continue
+            height = widget.height()
+        else:
+            # 插件自定义布局沿用原有 Qt geometry 口径。
+            if widget is None:
+                continue
             rect = widget.geometry()
-            yield widget, rect.top(), rect.height()
+            top, height = rect.top(), rect.height()
+            if has_height and top > upper:
+                continue
+        if has_height and top + height <= lower:
+            continue
+        idx = ph_by_widget.get(id(widget))
+        if idx is None:
+            idx = getattr(widget, "_message_index", None)
+        if idx is not None and height > 0:
+            has_height = True
+        yield widget, top, height, idx
 
 
 def _mw_attr(widget, name, default=None):
@@ -8063,10 +8087,17 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # fixedHeight 尚未设置时读取 QScrollArea 默认 sizeHint（≈72px=2 item），
         # 导致容器动画到错误高度且因动画钳制 maximumHeight 不触发 Resize 修正。
         project = getattr(self, "_current_project", "")
-        memory = self.backend.memory_manager
-        extras = []
-        if memory and not self._is_temp_scope:
-            extras = memory.additional_workspaces(project, workdir)
+        # 同一次 @ 筛选只读一次工作区表。附加目录单独变更也会重新发布
+        # _last_project_ctx，即使主目录未变，需按对象身份判定失效。
+        context = self.__dict__.get("_last_project_ctx")
+        scope = (project, workdir, self.__dict__.get("_current_session_id"), self._is_temp_scope)
+        cached = self.__dict__.get("_mention_workspaces")
+        if cached and cached[0] is context and cached[1] == scope and card.is_card_visible:
+            extras = cached[2]
+        else:
+            memory = None if self._is_temp_scope else self.backend.memory_manager
+            extras = memory.additional_workspaces(project, workdir) if memory else []
+            self._mention_workspaces = (context, scope, extras) if memory else None
         card.show_card(workdir, query, project=project, additional_roots=extras)
         self._card_manager.show_card("file_mention", self._window_id)
         # 把焦点还给输入框
@@ -11141,34 +11172,24 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if not scroll_area:
             return None
         try:
-            viewport_rect = scroll_area.viewport().rect()
-            viewport_top = scroll_area.verticalScrollBar().value()
-            viewport_bottom = viewport_top + viewport_rect.height()
+            bar = scroll_area.verticalScrollBar()
+            viewport_top = bar.value()
+            viewport_bottom = viewport_top + scroll_area.viewport().height()
+            at_bottom = viewport_top > 0 and viewport_top == bar.maximum()
         except Exception:
             return None
-
-        ph_by_widget = {}
-        for idx, widget in (self._batch_placeholders or {}).items():
-            ph_by_widget[id(widget)] = idx
 
         visible_ids: set = set()
         near_cards: list = []
         preview_cards: list = []
         visible_batches: List[int] = []
         question_anchor = None
-        at_bottom = scroll_area.verticalScrollBar().maximum() > 0 and viewport_top == scroll_area.verticalScrollBar().maximum()
         degenerate = True
         try:
-            for widget, top, height in _chat_layout_geometry(self.chat_layout):
-                if not degenerate and top > viewport_bottom + 200:
-                    continue
+            for widget, top, height, idx in _chat_layout_geometry(
+                self.chat_layout, viewport_top - 200, viewport_bottom + 200, self._batch_placeholders
+            ):
                 bottom = top + height - 1
-                if not degenerate and bottom < viewport_top - 200:
-                    continue
-                # 批口径（严格相交，无缓冲）：占位映射优先、_message_index 兜底
-                idx = ph_by_widget.get(id(widget))
-                if idx is None:
-                    idx = getattr(widget, "_message_index", None)
                 if (
                     (question_anchor is None or at_bottom)
                     and height > 0
@@ -15686,21 +15707,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         except Exception:
             return None
 
-        ph_by_widget = {}
-        for idx, widget in (self._batch_placeholders or {}).items():
-            ph_by_widget[id(widget)] = idx
-
         visible: List[int] = []
         degenerate = True
         try:
-            for widget, top, height in _chat_layout_geometry(self.chat_layout):
-                if not degenerate and top > viewport_bottom:
-                    continue
-                if not degenerate and top + height <= viewport_top:
-                    continue
-                idx = ph_by_widget.get(id(widget))
-                if idx is None:
-                    idx = getattr(widget, "_message_index", None)
+            for _, top, height, idx in _chat_layout_geometry(
+                self.chat_layout, viewport_top, viewport_bottom, self._batch_placeholders
+            ):
                 if idx is None:
                     continue
                 if height > 0:
@@ -23638,14 +23650,27 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             sid = str(self.__dict__.get("_current_session_id", "") or "")
         if session is not None:
             try:
-                if is_session_empty(session):
+                # 在首条用户消息写入前也归入正在发送的会话。
+                if sid and sid == self.__dict__.get("_current_session_id") and self.__dict__.get("_is_streaming"):
+                    return sid
+                # 只复用同一会话同一版消息的判空结果，避免逐键重扫前置 hook 和长正文。
+                # 团队身份、项目均可独立变化，仍在下方实时读取。
+                version = getattr(session, "_messages_version", None)
+                if version is not None and hasattr(session, "__weakref__"):
+                    count = len(session.messages)
+                    cached = self.__dict__.get("_draft_session_empty")
+                    if cached and cached[0]() is session and cached[1] == version and cached[2] == count:
+                        empty = cached[3]
+                    else:
+                        empty = is_session_empty(session)
+                        self._draft_session_empty = (weakref.ref(session), version, count, empty)
+                else:
+                    empty = is_session_empty(session)
+                if empty:
                     # 团队成员创建时已有独立会话。首封来信不能把输入框从项目草稿切到另一份空草稿。
                     from .dependencies import tools_team_members
 
                     if sid and tools_team_members.session_team_meta(session):
-                        return sid
-                    # 第一条用户消息可能还在 PreSendWorker。发送后新输入的草稿已经属于这个会话。
-                    if sid and sid == self.__dict__.get("_current_session_id") and self.__dict__.get("_is_streaming"):
                         return sid
                     project = str(self.__dict__.get("_current_project", "") or "")
                     return f"__draft__:{project}"
@@ -23661,13 +23686,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """
         if self.__dict__.get("_restoring_input_draft", False):
             return
-        sess = None
-        try:
-            mgr = self.__dict__.get("session_manager")
-            sess = mgr.get_current_session() if mgr is not None else None
-        except Exception:
-            sess = None
-        key = self._input_draft_key(session=sess)
+        key = self._input_draft_key()
         if not key:
             return
         if text is None:

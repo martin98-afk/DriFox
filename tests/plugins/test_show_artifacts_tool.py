@@ -5,6 +5,8 @@ import sys
 from importlib import import_module
 from pathlib import Path
 
+import pytest
+
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
@@ -124,8 +126,60 @@ def test_primary_visual_delivery_guide(monkeypatch):
     assert all(word in guide for word in ("主动", "进展", "最终", "真实截图", "敏感", "纯文字", "JSON"))
     assert "绝对路径" in guide and "![" in guide and ".mp4" in guide and "show_artifacts" in guide
     assert not prompt("subagent")
+
+    def delivered(session):
+        context = {
+            "current_role": "primary",
+            "session_id": session,
+            "tool_name": "Read",
+            "tool_name_native": "read",
+            "tool_result": {"success": True, "content": "验收通过，成品已保存到 out/board.webp"},
+        }
+        results = manager.trigger_event("PostToolUse", context=context, current_message="汇报进度", trigger_async=False)
+        return "".join(r.output for r in results if r.success and r.add_to_context)
+
+    hint = delivered("first")
+    assert "绝对路径" in hint and "board.webp" not in hint
+    assert not delivered("first")
+    assert delivered("second") == hint
+    manager.trigger_event("PreUserMessage", context={"session_id": "first"}, trigger_async=False)
+    assert delivered("first") == hint
     manager.unregister_skill_hooks(manifest["name"])
     assert not prompt("primary")
+    assert not delivered("third")
+
+
+@pytest.mark.parametrize(
+    ("text", "message", "wanted"),
+    [
+        ("录屏已保存到 out/demo.MP4", "进展如何", True),
+        ("成品 out/对比 图.png已导出", "说说结果", True),
+        ("交付 dashboard.svg", "纯文字说明", False),
+        ("交付 dashboard.svg", "只返回 JSON", False),
+        ("交付 dashboard.svg", "不要展示图片", False),
+        ("举例 image.png", "解释语法", False),
+        ("已生成 out/logo.png.bak", "汇报", False),
+        ("交付 report.txt", "汇报", False),
+    ],
+)
+def test_visual_hint_only_for_successful_relevant_outputs(text, message, wanted):
+    hook = import_module("plugins.artifacts-manager.hooks.visual_delivery").hook
+    ctx = {
+        "current_role": "primary",
+        "message": message,
+        "tool_name_native": "read",
+        "tool_result": {"success": True, "content": text},
+    }
+    assert bool(hook("PostToolUse", ctx)) == wanted
+    assert not hook("PostToolUse", dict(ctx, current_role="subagent"))
+    assert not hook("PostToolUse", dict(ctx, tool_result={"success": False, "content": text}))
+
+
+def test_visual_hint_for_write_uses_target_and_ignores_file_body():
+    hook = import_module("plugins.artifacts-manager.hooks.visual_delivery").hook
+    ctx = {"current_role": "primary", "tool_name_native": "write", "tool_result": {"success": True}}
+    assert hook("PostToolUse", dict(ctx, file="out/chart.svg"))
+    assert not hook("PostToolUse", dict(ctx, file="notes.md", args={"content": "成品 screenshot.png"}))
 
 
 def test_media_references_in_both_protocols(tmp_path):
