@@ -22715,7 +22715,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         bottom = top + height
         # 预取器只能访问单个槽。将合并占位沿滚动方向提前切开，否则它永远
         # 只能在内容进入视口之后才开始建页。切分保持总高，滑块拖动不预建。
-        if self.chat_container.__dict__.get("_servo_history_frames") and not self.__dict__.get("_thumb_dragging"):
+        # 未启用历史帧缓存时也有同一条预取链；只在真实滚动期间提前拆槽，
+        # 仍由 _restore_history_slots 按原来的单拍预算建卡。
+        if not self.__dict__.get("_thumb_dragging") and (
+            self.chat_container.__dict__.get("_servo_history_frames") or self._has_recent_user_scroll_input()
+        ):
             delta = top - self.__dict__.get("_history_prefetch_top", top)
             if delta < 0:
                 top -= self._history_lookahead(height, -1)

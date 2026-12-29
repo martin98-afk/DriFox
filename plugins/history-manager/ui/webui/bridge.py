@@ -24,6 +24,13 @@ from PyQt5.QtCore import QObject, QTimer, pyqtSlot
 from loguru import logger
 
 CHANNEL_OBJECT = "webui"
+_HISTORY_FIELDS = frozenset(
+    {
+        "id", "session_id", "title", "desc", "project", "branch", "team",
+        "members", "selected", "pinned", "state", "unread", "meta",
+    }
+)
+
 
 def _event_payload(name, data):
     """大列表的普通行只传可变字段。特殊行及未知结构保持原样。"""
@@ -32,7 +39,8 @@ def _event_payload(name, data):
     packed = []
     for row in data["rows"]:
         if (
-            len(row) == 13
+            type(row) is dict
+            and row.keys() == _HISTORY_FIELDS
             and not row.get("team")
             and not row.get("members")
             and not row.get("branch")
@@ -71,6 +79,10 @@ class WebUIBridge(QObject):
             if not isinstance(payload, dict):
                 raise TypeError("RPC 参数必须是对象")
             value = self._page.rpc(method, payload)
+            if method == "data":
+                value = _event_payload("data", value)
+            elif method == "select" and isinstance(value, dict) and "data" in value:
+                value = {**value, "data": _event_payload("data", value["data"])}
             return json.dumps({"ok": True, "value": value}, ensure_ascii=False, default=str)
         except Exception as e:  # noqa: BLE001 - 任何失败都要回到 JS，否则 Promise 悬空
             logger.warning(f"[WebUI] RPC {method} 失败: {e}")
@@ -96,7 +108,10 @@ class WebUIBridge(QObject):
             self._queue.pop("delta", None)
         elif event == "delta":
             previous = self._queue.get("delta", {})
-            if previous.get("edits") or previous.get("fronts"):
+            if previous.get("reload") or len(previous.get("fronts", ())) + len(payload.get("fronts", ())) > 64:
+                # 页面挂起期间只记一次重取，避免连续新建会话让前插队列无限增长。
+                payload = {"rev": payload["rev"], "reload": True}
+            elif previous.get("edits") or previous.get("fronts"):
                 payload = dict(payload)
                 merged = dict(previous.get("edits", {}))
                 for change in payload.get("fronts", ()):

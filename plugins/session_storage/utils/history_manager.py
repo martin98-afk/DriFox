@@ -577,22 +577,29 @@ class HistoryManager:
                     continue
                 if key is not None and any(row.get("team_merged") for row in rows):
                     continue
-                # 命中读取不等后台写库的结构锁，发布过的列表只读。
-                rows = rows.copy()
+                index = 0
                 if removed_id is not None:
                     index = next((i for i, row in enumerate(rows) if row.get("session_id") == removed_id), -1)
                     if index < 0:
                         continue
-                    rows.pop(index)
-                else:
-                    index = 0
+                # 命中读取不等后台写库的结构锁，发布过的列表只读。
+                rows = rows.copy()
                 if moved:
+                    if removed_id is not None:
+                        rows.pop(index)
                     # 保存把原记录移到头部，按触发时间稳定降序，同秒新记录排在前面。
                     index = 0
                     stamp = record.get("last_user_ts") or record.get("last_time") or ""
-                    if rows and stamp < (rows[0].get("last_user_ts") or rows[0].get("last_time") or ""):
-                        continue
-                rows.insert(index, self._to_lightweight_entry(record))
+                    if rows:
+                        first = rows[0].get("last_user_ts") or rows[0].get("last_time") or ""
+                        if not isinstance(stamp, str) or not isinstance(first, str) or stamp < first:
+                            continue
+                entry = self._to_lightweight_entry(record)
+                if moved or removed_id is None:
+                    rows.insert(index, entry)
+                else:
+                    # 改名、标记用户编辑不改变顺序，无需搬移两次后续行。
+                    rows[index] = entry
                 updated[key] = rows
         self._mark_cache_dirty()
         if updated:
@@ -2176,6 +2183,8 @@ class HistoryManager:
                         # 区分「内存已释放、无数据可写」与「显式清空、就是要写空」。
                         # 由 _build_session_record 重建记录时自然清除。
                         s["_messages_released"] = True
+                        if not s.get("preview"):
+                            self._mark_cache_dirty()
                 else:
                     self._history_sessions.pop(index)
                     self._index_remove(session_id)
@@ -2210,6 +2219,7 @@ class HistoryManager:
         _skip = active_session_ids | (extra_skip or set())
         pending_id = getattr(self, "_pending_save_session_id", None)
         released = 0
+        preview_changed = False
         for session in self._history_sessions:
             sid = session.get("session_id")
             if not sid or sid in _skip:
@@ -2223,6 +2233,10 @@ class HistoryManager:
             session["messages"] = []
             session["_messages_released"] = True
             released += 1
+            if not session.get("preview"):
+                preview_changed = True
+        if preview_changed:
+            self._mark_cache_dirty()
         if released:
             logger.debug(f"[Memory] release_messages_except 释放 {released} 个非活跃会话消息")
         return released
@@ -2653,8 +2667,13 @@ class HistoryManager:
         if record is None:
             return full
         target = record if cache_messages else dict(record)
+        count = full.get("message_count", len(messages))
+        # 老记录没有独立预览时，正文回填也会改变列表的派生字段。
+        changed = target.get("message_count", 0) != count or (messages and not target.get("preview"))
         target["messages"] = messages
-        target["message_count"] = full.get("message_count", len(messages))
+        target["message_count"] = count
+        if cache_messages and changed:
+            self._mark_cache_dirty()
         # 轻量索引的压缩状态和摘要缓存都是空占位，真正打开时跟随完整记录。
         for key in ("compaction_state", "compaction_cache", "metadata"):
             if key in full:

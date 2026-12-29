@@ -11,6 +11,22 @@
 
 ## 一、实施台账（2026-11-19 性能批）
 
+### 2026-12-29 · 长会话滚动与历史索引
+
+Windows、Python 3.14、Qt offscreen。工作区同期有侧栏和渲染修改，以下为综合观测。两次复测负载不同，不作为固定帧率承诺。
+
+| 场景 | 初测 | 复测 |
+| --- | --- | --- |
+| 1,800 个占位，滚动扫描 P95 | 0.684 ms | 0.280–0.441 ms |
+| 5,000 条旧记录，跨分钟刷新中位数 | 8.239 ms | 0.412–0.515 ms |
+| 5,000 个唯一会话，单次去重 Python 临时分配峰值 | 697,400 B | 155,696 B |
+
+- 消息滚动只复用经当前占位表验证的批次编号，仍读取实时几何。占位数大于缓冲区跨度时按批次查表。混合布局遇到无提示控件时仍可回退到身份映射。
+- 会话去重使用有序字典保留首条。空项目查询仅在缓存少于 64 桶时新增空桶。改名仅替换副本的对应行，已发布快照保持原值。
+- 服务商重载仅快照模块名，旧网关清理复用前缀。插件生命周期压力测试覆盖一万轮服务发布和撤销。
+- 复测命令为 `python -X utf8 -m pytest -q -s tests/perf/test_history_interaction.py::test_scroll_through_1800_placeholders tests/perf/test_history_refresh_pipeline.py tests/perf/test_history_sidebar.py tests/perf/test_plugin_hot_paths.py tests/perf/test_plugin_services.py`。
+- 内存对照取 `ce7c47288` 与父版本的 `_deduplicate_history_sessions`，预建 5,000 个不同字符串 ID 和同等长度的索引，预热后单次使用 tracemalloc 计峰值。该数据未覆盖进程常驻内存、原生桌面合成或长时间挂机。
+
 ### 2026-12-29 · 长代码回复、工具文本与插件订阅
 
 Windows、Python 3.14.2、Qt 离屏。对照版本为 `9ad43d45c`。下表来自 `tests/perf/test_stream_text_and_listeners.py`，文本处理各运行 13 次，去掉前两次取中位数。分配量由 tracemalloc 单独测量，不能推算为进程总内存或整窗帧率。

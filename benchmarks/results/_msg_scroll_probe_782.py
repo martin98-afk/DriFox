@@ -71,6 +71,16 @@ if 'trace' in sys.argv or 'anchor' in sys.argv:
             stats['caps'].append((len(paints), None if not c else (getattr(c[0],'_message_index',None),c[1]), None if not r else (getattr(r[0],'_message_index',None),r[1])))
         return c
     HB._capture_anchor=capture
+if 'ahead' in sys.argv:
+    expand=Chat._expand_history_at_viewport
+    def expand_test(self):
+        c=self.chat_container
+        if not active or not self._has_recent_user_scroll_input(): return expand(self)
+        org=c.__dict__.get('_servo_history_frames',None)
+        c._servo_history_frames=True
+        try:return expand(self)
+        finally:c._servo_history_frames=org
+    Chat._expand_history_at_viewport=expand_test
 tm=TabManagerWindow.create_instance()
 tm.complete_construction()
 w=Chat(tm)
@@ -96,7 +106,7 @@ def load(kind):
     from plugins.qt_frontend.utils.design_tokens import Animations
     f=area._drifox_fast_wheel_filter
     if 'oldanim' in sys.argv:f._smooth_ms=110
-    print('PROBE env',servo_host_path(),app.primaryScreen().refreshRate(),Animations.motion_enabled(),f._smooth_ms,[(c.viewer._is_js_ready, c.viewer._image.isNull(), c.viewer.__dict__.get('_error'),c.viewer.__dict__.get('_frame_budget')) for c in w.chat_layout.message_widgets() if getattr(c,'role',None)=='assistant' and c.viewer],flush=True)
+    print('PROBE env',servo_host_path(),app.primaryScreen().refreshRate(),vp.size(),Animations.motion_enabled(),f._smooth_ms,[(c.viewer._is_js_ready, c.viewer._image.isNull(), c.viewer.__dict__.get('_error'),c.viewer.__dict__.get('_frame_budget')) for c in w.chat_layout.message_widgets() if getattr(c,'role',None)=='assistant' and c.viewer],flush=True)
     assert bar.maximum()>0 and not w._loading_session
 pos=QPointF(vp.rect().center()); gp=QPointF(vp.mapToGlobal(pos.toPoint()))
 def summary(samples):
@@ -139,7 +149,8 @@ def replay(angle=False,down=False):
         print('PROBE caps',stats['caps'][:25]);n=0
         for i in range(1,len(stats['snap'])):
             a,b=paints[i-1:i+1]; keys=a[2].keys() & b[2].keys()
-            if any(abs(a[2][k][0]-b[2][k][0])>105 for k in keys):
+            k=max(keys,key=lambda c:min(vp.height(),a[2][c][0]+a[2][c][1])-max(0,a[2][c][0])) if keys else None
+            if k and (abs(a[2][k][0]-b[2][k][0])>45 or a[2][k][0]>b[2][k][0]):
                 print('PROBE snap',stats['snap'][max(0,i-2):i+2]);n+=1
             if n>1: break
     _pump(w,900)

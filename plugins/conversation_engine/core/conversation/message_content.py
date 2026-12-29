@@ -904,6 +904,19 @@ def find_turn_index(messages, turn_id: str) -> int | None:
     return found
 
 
+# 只对字段已知的普通文本跳过工具、轨迹、附件等扩展字段检查。新增字段自动回到完整路径。
+_PLAIN_TEXT_FIELDS = frozenset(
+    {"role", "content", "timestamp", "ts_ms", "_turn_id", "params", "model_name", "provider_name"}
+)
+
+
+def _restore_legacy_hook(message: dict, normalized: dict, *, include_team_mail: bool) -> None:
+    event = _check_hook_content(normalized.get("content", ""), include_team_mail=include_team_mail)
+    if event is not None:
+        # 同步补写原记录，下次持久化不必再从正文识别。
+        normalized["_hook_event"] = message["_hook_event"] = event
+
+
 def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
     if not isinstance(message, dict):
         return None
@@ -948,6 +961,25 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
     ts_ms = message.get("ts_ms")
     if isinstance(ts_ms, (int, float)) and not isinstance(ts_ms, bool) and ts_ms > 0:
         normalized["ts_ms"] = int(ts_ms)
+
+    if (
+        type(message) is dict
+        and role in ("user", "assistant")
+        and type(raw_content) is str
+        and _PLAIN_TEXT_FIELDS.issuperset(message)
+    ):
+        if role == "assistant" and not raw_content:
+            return None
+        normalized["content"] = raw_content
+        if role == "user":
+            params = message.get("params")
+            normalized["params"] = dict(params) if isinstance(params, dict) else {}
+        if message.get("model_name"):
+            normalized["model_name"] = str(message["model_name"])
+        if role == "assistant" and message.get("provider_name"):
+            normalized["provider_name"] = str(message["provider_name"])
+        _restore_legacy_hook(message, normalized, include_team_mail=role == "user" and not turn_id)
+        return normalized
 
     # 工具执行分阶段耗时 {perm, exec, other, total}（毫秒，chat_worker 写入）
     ptc_trace = message.get("ptc_trace")
@@ -1030,11 +1062,7 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
             normalized["_hook_event"] = message["_hook_event"]
         else:
             # 迁移旧数据：无 _hook_event 但内容格式匹配的 → 自动补上标记
-            _fill_hook_event = _check_hook_content(normalized.get("content", ""))
-            if _fill_hook_event is not None:
-                normalized["_hook_event"] = _fill_hook_event
-                # 用原消息更新持久化（直接回写 message 引用）
-                message["_hook_event"] = _fill_hook_event
+            _restore_legacy_hook(message, normalized, include_team_mail=False)
 
         # 流式中途周期落盘的「残缺回复」标记（main_widget._flush_partial_reply）。
         # 崩溃恢复后这条消息仍在（正常结束会被 worker 的完整消息整体替换掉），
@@ -1140,10 +1168,7 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
         # 使 F2/F4 统一的 round 口径对旧数据生效。assistant 分支（L725 前）
         # 不启用 TeamMail 识别，避免 AI 回复引用邮件文本被误标。
         # 现代输入已有独立 turn_id。用户粘贴一封邮件的原文不能变成可跳转的来信。
-        _fill_hook_event = _check_hook_content(normalized.get("content", ""), include_team_mail=not turn_id)
-        if _fill_hook_event is not None:
-            normalized["_hook_event"] = _fill_hook_event
-            message["_hook_event"] = _fill_hook_event
+        _restore_legacy_hook(message, normalized, include_team_mail=not turn_id)
     return normalized
 
 
@@ -1592,7 +1617,7 @@ def _is_hook_message(msg: Dict[str, Any]) -> bool:
     if msg.get("_hook_injected") is True:
         return True
     # 空闲时降级为独立发送的消息有持久 ID，仍作为可见用户轮次。
-    if user_turn_id(msg):
+    if "_turn_id" in msg and user_turn_id(msg):
         return False
     event = msg.get("_hook_event")
     if event == "TeamMail":
@@ -1699,7 +1724,7 @@ def group_messages_for_display(
         role = msg.get("role")
         if role == "system":
             continue
-        if _is_hook_injected_team_mail(msg):
+        if msg.get("_hook_event") == "TeamMail" and _is_hook_injected_team_mail(msg):
             # 仍以流式来信划分回复批次。引用放在回复前，不新增提问或撤回轮次。
             if current_batch:
                 batches.append(current_batch)

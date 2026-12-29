@@ -28,7 +28,6 @@ from .message_content import (
     invalidate_consolidate_cache,
     normalize_message,
     team_mail_envelope,
-    user_turn_id,
 )
 from ...dependencies import base_tokens
 
@@ -218,7 +217,8 @@ class ChatSession:
             msg = normalize_message(raw)
             if not msg:
                 continue
-            if user_turn_id(msg):
+            # 规范化只为用户消息保留有效的非空轮次 ID。
+            if msg.get("_turn_id"):
                 if previous_user is not None and msg == owned[previous_user]:
                     # 旧快照会重放一段完全相同的「提问前 hook + 带 ID 的提问」。
                     # 只折叠可逐条核对的副本；有回复、不同 ID 或内容冲突时保留原记录。

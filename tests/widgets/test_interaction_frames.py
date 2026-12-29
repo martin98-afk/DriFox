@@ -120,6 +120,44 @@ def test_query_refinement_keeps_visible_command_rows(qtbot, monkeypatch, qapp):
     card.dismiss()
 
 
+def test_wheel_opens_only_nearby_history_slots_without_frame_cache(qtbot, qapp):
+    """预取需要单行槽；未启用帧缓存的会话也要在滚进合并占位前准备好。"""
+    from PyQt5.QtWidgets import QScrollArea, QWidget
+
+    from plugins.qt_frontend.widgets.modules.chat_area_module import ChatMessageLayout
+    from tests.widgets.test_history_jump_chunked_load import _make_win
+
+    win = _make_win()
+    area = win.chat_scroll_area = QScrollArea()
+    qtbot.addWidget(area)
+    area.setWidgetResizable(True)
+    area.resize(600, 400)
+    body = win.chat_container = QWidget()
+    layout = win.chat_layout = ChatMessageLayout(body, area)
+    area.setWidget(body)
+    win._history_drag_full = True
+    win._insert_history_span(0, 40, 100, 0)
+    tail = QWidget(body)
+    tail.setFixedHeight(1200)
+    layout.addWidget(tail)
+    area.show()
+    qapp.processEvents()
+    bar = area.verticalScrollBar()
+    bar.setValue(tail.y() + 200)
+    before = bar.maximum(), bar.value(), tail.y()
+    win._history_prefetch_top = bar.value() + 25
+    win._mark_user_scroll_input()
+    win._thumb_dragging = True
+    win._expand_history_at_viewport()
+    assert set(win._batch_placeholders) == {0}
+    win._thumb_dragging = False
+    win._expand_history_at_viewport()
+    assert 39 in win._batch_placeholders
+    assert not hasattr(win._batch_placeholders[39], "_history_span")
+    assert 30 not in win._batch_placeholders
+    assert (bar.maximum(), bar.value(), tail.y()) == before
+
+
 def test_history_reuses_first_slot_across_boundaries(qtbot, qapp):
     from PyQt5.QtWidgets import QScrollArea, QWidget
 

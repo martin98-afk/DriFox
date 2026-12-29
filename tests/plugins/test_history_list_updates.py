@@ -1,0 +1,172 @@
+"""侧栏结构补丁、紧凑快照和真实 Servo 文档的顺序一致性。"""
+
+import json
+from importlib import import_module
+from types import SimpleNamespace
+
+import pytest
+
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
+from tests.plugins.test_history_web_incremental import _api_for, _make_page, _records, _web
+from tests.plugins.test_history_web_switcher import _reader
+
+
+def _fixture(monkeypatch, records):
+    web = _web()
+    monkeypatch.setattr(web, "_api", _api_for(records))
+    page = _make_page(web)
+    page.context = {"embedded": True}
+    page._project_names = lambda: []
+    page._data = lambda: web.HistoryPage._data(page)
+    page.refresh = lambda: web.HistoryPage.refresh(page)
+    page.refresh()
+    return page
+
+
+def test_fronts_match_snapshot_and_drop_obsolete_edits(monkeypatch):
+    records = _records()
+    records.insert(
+        1,
+        {
+            "session_id": "lead",
+            "team_run_id": "team",
+            "project": "项目 P",
+            "members": [{"session_id": "mate", "agent_name": "成员"}],
+        },
+    )
+    page = _fixture(monkeypatch, records)
+    first = page.emitted[0][1]
+    records[-1] = dict(records[-1], title="旧改名")
+    page._history_rows()
+    records.insert(0, dict(records.pop(), title="最终标题", last_user_ts="2026-12-21 08:00:00"))
+    page._snapshot = lambda: {"session_id": "mate"}
+    page.refresh()
+    event, delta = page.emitted[-1]
+    assert event == "delta" and delta["base"] == first["rev"]
+    assert delta["id"] == "team:项目 P"
+    assert not delta.get("edits")
+    assert delta["fronts"] == [{"remove": 2, "drop": "s1", "row": page._rows_cache[0][0]}]
+    assert page._rows_cache[0][0]["title"] == "最终标题"
+    assert [row["id"] for row in first["rows"]] == ["s0", "team:项目 P", "s1"]
+    assert first["rows"][0]["selected"] and first["rows"][-1]["title"] == "会话 B"
+    assert page._row_index == {"s1": 0, "s0": 1, "lead": 2, "mate": 2}
+    assert page._known_ids == set(page._row_index)
+    # 复杂重排、团队拆除、项目变化必须完整重建。
+    records.reverse()
+    page.refresh()
+    assert page.emitted[-1][0] == "data"
+    records.pop(0)
+    page.refresh()
+    assert page.emitted[-1][0] == "data" and "mate" not in page._known_ids
+    records.insert(0, dict(records[0], session_id="new", project="新项目", last_user_ts="2026-12-29 08:00:00"))
+    page.refresh()
+    assert page.emitted[-1][0] == "data" and "新项目" in page.emitted[-1][1]["projects"]
+
+
+def test_insertion_eviction_and_read_tracking(monkeypatch):
+    records = _records()
+    page = _fixture(monkeypatch, records)
+    page._unread.add("s1")
+    records.insert(0, dict(records[0], session_id="s2"))
+    page.refresh()
+    front = page.emitted[-1][1]["fronts"][0]
+    assert front["drop"] == "" and front["remove"] == 2
+    assert page._known_ids == {"s0", "s1", "s2"}
+    records.pop()
+    records.insert(0, dict(records[0], session_id="s3"))
+    page.refresh()
+    assert page.emitted[-1][1]["fronts"][0]["drop"] == "s1"
+    assert page._known_ids == {"s0", "s2", "s3"} and not page._unread
+    page._result = _web().HistoryPage._result
+    assert _web().HistoryPage.rpc_mark_read(page, ["s1", "s3"], read=False)["ok"]
+    assert page._unread == {"s3"} and page._rows_cache[0][0]["unread"]
+
+
+def test_ended_ids_kept_only_while_window_still_stale(monkeypatch):
+    web = _web()
+    ended = {f"s{i}" for i in range(5000)}
+    api = {"sessions": lambda: 1 / 0}
+    monkeypatch.setattr(web, "_api", lambda cap: api)
+    assert web.HistoryPage._runtime_states(ended) == {}
+    assert len(ended) == 5000
+    api["sessions"] = lambda: [{"session_id": "s1", "state": "streaming"}, {"session_id": "s2", "state": "idle"}]
+    assert web.HistoryPage._runtime_states(ended) == {}
+    assert ended == {"s1"}
+    api["states"] = lambda: {"s1": "thinking"}
+    assert web.HistoryPage._runtime_states(ended) == {"s1": "thinking"}
+    api["sessions"] = list
+    web.HistoryPage._runtime_states(ended)
+    assert not ended
+
+
+def test_bridge_bounds_suspended_queue_and_preserves_extension_fields(monkeypatch):
+    bridge = import_module("plugins.history-manager.ui.webui.bridge")
+    stub = SimpleNamespace(_ready=False, _queue={})
+    row = _fixture(monkeypatch, _records())._rows_cache[0][1]
+    extra = {**row, "extension": "自定义"}
+    del extra["branch"]
+    data = {"tab": "history", "rows": [row] * 200 + [extra]}
+    packed = bridge._event_payload("data", data)
+    assert packed["packed"] and len(packed["rows"][0]) == 5
+    assert packed["rows"][-1] is extra and data["rows"][0] is row
+    for rev in range(1, 200):
+        patch = {"rev": rev, "base": rev - 1, "fronts": [{"drop": "", "row": row, "remove": rev}]}
+        bridge.WebUIBridge.emit(stub, "delta", patch)
+    assert stub._queue["delta"] == {"reload": True, "rev": 199}
+    bridge.WebUIBridge.emit(stub, "data", data)
+    assert stub._queue == {"data": data}
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
+def test_servo_mixed_snapshot_and_coalesced_updates(qtbot, monkeypatch):
+    web = _web()
+    records = [dict(_records()[0], session_id=f"s{i}", title=f"原题 {i}") for i in range(305)]
+    records[7]["title"] = "换行\n引号\"\\ \u2028\u2029 🦊"
+    records[15]["pinned"] = True
+    records[29].update(team_run_id="t", members=[{"session_id": "agent", "agent_name": "成员"}])
+    current = {"session_id": "s0"}
+    active = {"s8": "thinking"}
+    monkeypatch.setattr(web, "_api", _api_for(records))
+    monkeypatch.setattr(web.HistoryPage, "_snapshot", staticmethod(lambda: current))
+    monkeypatch.setattr(web.HistoryPage, "_runtime_states", staticmethod(lambda: dict(active)))
+    monkeypatch.setattr(web.HistoryPage, "_load_preferences", staticmethod(lambda: {"layout": "merged"}))
+    page = web.HistoryPage(context={"embedded": True})
+    qtbot.addWidget(page)
+    page.resize(300, 540)
+    page.show()
+    js = _reader(page, qtbot)
+    qtbot.waitUntil(lambda: page._ready and js("state.rows.length === 305"), timeout=10000)
+
+    def verify():
+        assert json.loads(js("JSON.stringify(state.rows)")) == page._rows_cache[0]
+        assert js("stateRowById.size") == len(records)
+        assert js("state.rev") == page._ui_rev
+        assert js("selectedRow?.id") == page._selected_row
+
+    verify()
+    records[10] = dict(records[10], title="需要覆盖")
+    records[11] = dict(records[11], title="保留改名")
+    page.refresh()
+    records.insert(0, dict(records.pop(10), title="续聊后", last_user_ts="2026-12-21 08:00:00"))
+    current["session_id"] = "agent"
+    active.clear()
+    active["s10"] = "streaming"
+    page.refresh()
+    records.pop()
+    records.insert(0, dict(records[0], session_id="new", title="新会话"))
+    page.refresh()
+    records[1] = dict(records[1], preview="更新的摘要")
+    page.refresh()
+    assert len(page._bridge._queue["delta"]["fronts"]) == 2
+    page._bridge._flush_events()
+    qtbot.waitUntil(lambda: js("state.rev") == page._ui_rev)
+    verify()
+    assert js("state.rows[1].title") == "续聊后"
+    assert js("stateRowById.get('s8').unread") is True
+    # 移除位置不符应丢弃整个补丁，通过 RPC 重新取得权威快照。
+    records.insert(0, dict(records.pop(54), last_user_ts="2026-12-22 08:00:00"))
+    page.refresh()
+    page._bridge._queue["delta"]["fronts"][0]["drop"] = "wrong"
+    page._bridge._flush_events()
+    qtbot.waitUntil(lambda: js("state.rev") == page._ui_rev)
+    verify()

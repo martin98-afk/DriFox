@@ -295,6 +295,34 @@ class TestL1HeightCommitBatch:
         assert first.height() == 434
         assert reading.y() - bar.value() == offset
 
+    @pytest.mark.parametrize("real_height", [812, 310])
+    def test_wheel_keeps_reading_card_when_partial_history_row_settles(self, harness, real_height):
+        """上方历史回复已露出一截时，落高不能按它的顶边覆盖滚轮锚点。"""
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+
+        h = harness([500, 365, 85, 812], viewport_height=382, scroll_to=742)
+        previous, reading = h.cards[1], h.cards[3]
+        previous.heightChanged.connect(previous.setFixedHeight)
+        bar = h.scroll_area.verticalScrollBar()
+        host = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
+        host.chat_scroll_area = h.scroll_area
+        host.chat_container = h.container
+        host._height_batch = None
+        host._programmatic_scroll_depth = 0
+        host._history_wheel_up = True
+        host._viewport_reading_anchor = (reading, reading.y() - bar.value())
+        batch = host._ensure_height_batch()
+        batch.begin()
+        batch.submit(previous, real_height)
+        # 高度回报后、提交前又收到一拍输入。按最新位置保位，不应锁死旧坐标。
+        bar.setValue(bar.value() - 25)
+        offset = reading.y() - bar.value()
+        assert 0 < offset < h.scroll_area.viewport().height()
+        assert previous.y() < bar.value() < previous.y() + previous.height()
+        batch.flush()
+        assert previous.height() == real_height
+        assert reading.y() - bar.value() == offset
+
     def test_follow_bottom_goes_to_maximum(self, harness, qapp):
         """跟随态：flush 后滚到新的底部"""
         h = harness([100, 100], viewport_height=200)

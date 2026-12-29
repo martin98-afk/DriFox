@@ -2641,7 +2641,7 @@ function patchProjected(kind, id, fields) {
 
 function applyDelta(delta) {
     if (state.tab !== 'history' || (state.rev != null && delta.rev <= state.rev)) return;
-    if (state.rev == null || delta.base > state.rev) {
+    if (delta.reload || state.rev == null || delta.base > state.rev) {
         // 文档重建或桥接消息有缺口，先恢复完整模型。
         drifox.rpc('data').then(apply).catch(report);
         return;

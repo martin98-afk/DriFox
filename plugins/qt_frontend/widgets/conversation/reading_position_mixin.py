@@ -29,11 +29,14 @@ class ReadingPositionMixin:
     def _mixed_height_anchor(self):
         """落高和滚动共用已经选定的锚点，过期或已回收的卡交回默认算法。"""
         reading = self.__dict__.get("_viewport_reading_anchor")
-        # 画布可能已归还预留行，落高仍要沿用阅读卡，避免上沿估高卡覆盖已完成的滚动补偿。
-        if reading and (body := self._mixed_scroll_body()) is not None:
-            card = reading[0]
-            if self._is_widget_alive(card) and card.parentWidget() is body and card.isVisible():
-                return card
+        if not reading or self.__dict__.get("_jump_token") or self.__dict__.get("_thumb_dragging"):
+            return
+        # 普通滚轮和非混排历史没有 _history_motion。上翻时也要沿用阅读卡，
+        # 否则批量落高按顶部估高卡再定位一次，会撤销 rangeChanged 刚做的补偿。
+        body = self.__dict__.get("chat_container") if self.__dict__.get("_history_wheel_up") else self._mixed_scroll_body()
+        card = reading[0]
+        if body is not None and self._is_widget_alive(card) and card.parentWidget() is body and card.isVisible():
+            return card
 
     def _capture_scroll_reading_anchor(self, *, prefer_bottom: bool = False) -> None:
         """按当前滚动值维护锚点，优先复用视口卡片避免滚轮热路径全表扫描。"""
