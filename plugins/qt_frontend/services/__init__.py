@@ -76,6 +76,13 @@ def _timer(pool, interval_ms, callback):
     return timer(pool, interval_ms, callback)
 
 
+def _video_poster(path, *, max_side=384):
+    """调用方在后台取本地视频封面，不启动播放器。"""
+    from ..utils.video_poster import video_poster
+
+    return video_poster(path, max_side=max_side)
+
+
 def _refresh_views(changes, undo):
     from ..live_ui import refresh
 
@@ -100,6 +107,7 @@ def register_system(services):
         services.provide("launch", _launch)
         services.provide("run_desktop", _run_desktop)
         services.provide("preview", _preview)
+        services.provide("video_poster", _video_poster)
         services.provide("refresh_views", _refresh_views)
         services.provide("modules", _modules)
         services.provide("registry", _registry)

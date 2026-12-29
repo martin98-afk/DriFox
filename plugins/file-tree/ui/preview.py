@@ -52,6 +52,7 @@ from PyQt5.QtGui import (
     QFont,
     QFontDatabase,
     QIcon,
+    QImage,
     QImageReader,
     QKeySequence,
     QMovie,
@@ -75,6 +76,7 @@ from PyQt5.QtWidgets import (
     QShortcut,
     QSizePolicy,
     QSlider,
+    QStackedLayout,
     QStackedWidget,
     QStyle,
     QTextBrowser,
@@ -96,7 +98,7 @@ try:
 except Exception:  # pragma: no cover
     QGraphicsVideoItem = None
     QVideoWidget = None
-from drifox_zero.sdk import AppIcon, ChoiceSearch, TransparentToolButton, caps_for, pool_for
+from drifox_zero.sdk import AppIcon, ChoiceSearch, TransparentToolButton, caps_for, pool_for, use
 
 from .diffview import (
     DiffModel,
@@ -108,6 +110,7 @@ from .diffview import (
     diff_for_path,
 )
 from .highlight import CodeHighlighter, analyze
+from .video_cover import VideoCover, read_cover
 
 icons = caps_for("ui.icons", plugin="file-tree", surface="ui") or AppIcon
 
@@ -2575,6 +2578,10 @@ class _MdLinkBridge(QObject):
         self._page._open_md_link(href)
 
 
+def video_poster(path, *, max_side):
+    return use("service.qt_frontend:video_poster")(path, max_side=max_side)
+
+
 class _SceneVideoView(QGraphicsView):
     """在普通 Qt 视口绘制视频，不创建原生视频子窗口。"""
 
@@ -2612,6 +2619,10 @@ class _MediaPlayerView(QWidget):
         self._seeking = False
         self._player = None
         self._video_attached = False
+        self._muted = False
+        self._poster_tasks = None
+        self._poster_job = None
+        self._poster_generation = 0
         self._pending_video = QTimer(self)
         self._pending_video.setSingleShot(True)
         self._pending_video.timeout.connect(self._set_media)
@@ -2623,8 +2634,10 @@ class _MediaPlayerView(QWidget):
         layout.setSpacing(0)
 
         self._video_host = QWidget(self)
-        vh = QVBoxLayout(self._video_host)
+        vh = QStackedLayout(self._video_host)
+        vh.setStackingMode(QStackedLayout.StackAll)
         vh.setContentsMargins(0, 0, 0, 0)
+        self._poster = VideoCover(self._video_host)
         self._video = None
         self._video_output = None
         try:
@@ -2642,6 +2655,12 @@ class _MediaPlayerView(QWidget):
             self._video.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
             self._video_click_target.installEventFilter(self)
             vh.addWidget(self._video)
+            if isinstance(self._video, _SceneVideoView):
+                self._video_output.nativeSizeChanged.connect(self._on_video_size)
+        vh.addWidget(self._poster)
+        vh.setCurrentWidget(self._poster)
+        self._poster.installEventFilter(self)
+        self._poster.hide()
 
         self._audio_card = QFrame(self)
         self._audio_card.setObjectName("media-audio-card")
@@ -2701,6 +2720,8 @@ class _MediaPlayerView(QWidget):
     # ── 公开接口 ──
 
     def load(self, path: str, kind: str) -> None:
+        if not self._stopped:
+            self.stop()
         self._path = path
         self._kind = kind
         self._pending_video.stop()
@@ -2740,6 +2761,8 @@ class _MediaPlayerView(QWidget):
         except Exception as e:  # noqa: BLE001
             self._show_error(f"媒体加载失败：{e}")
             return
+        if video_mode:
+            self._show_poster()
         self._set_icons()
 
     def _set_media(self) -> None:
@@ -2748,16 +2771,64 @@ class _MediaPlayerView(QWidget):
         except Exception as e:  # noqa: BLE001
             self._show_error(f"媒体加载失败：{e}")
 
+    def _show_poster(self) -> None:
+        self._poster.set_playing(False)
+        self._poster.show()
+        self._poster.raise_()
+        if not self._poster.image.isNull() or self._poster_job is not None:
+            return
+        path, generation = self._path, self._poster_generation
+
+        def accept(image):
+            if generation == self._poster_generation:
+                self._poster_job = None
+                self._poster.set_image(image)  # 开播后只更新图像，不重新盖住画面
+
+        try:
+            if self._poster_tasks is None:
+                pool = pool_for("file-tree", surface="ui", host=self.window())
+                if pool is None:
+                    return
+                self._poster_tasks = pool.branch("task.background", owner=self)
+            self._poster_job = self._poster_tasks["task.background"](
+                lambda _: read_cover(path, video_poster),
+                name="file-tree-video-poster",
+                on_done=accept,
+                on_error=lambda _: accept(QImage()),
+            )
+        except (KeyError, PermissionError, RuntimeError) as exc:
+            logger.debug(f"[FilePreview] 无法加载视频封面，保留播放入口: {exc}")
+
+    def _on_video_size(self, size) -> None:
+        # AVFoundation 的 PlayingState 早于视频表面就绪，不能在按钮点击时就撤封面。
+        if not size.isEmpty() and self._player and self._player.state() != QMediaPlayer.StoppedState:
+            self._poster.hide()
+
     def stop(self) -> None:
-        """停止并卸下媒体（释放解码器/音频缓冲）；再次显示时重新 setMedia"""
+        """取消待加载视频与封面，卸下媒体。重新显示时按文件版本取缓存。"""
         self._pending_video.stop()
-        if self._player is not None:
-            try:
-                self._player.stop()
-                self._player.setMedia(QMediaContent())
-            except Exception:
-                pass
         self._stopped = True
+        self._poster_generation += 1
+        if self._poster_job is not None:
+            self._poster_job.cancel()
+            self._poster_job = None
+        self._poster.hide()
+        self._poster.set_image(QImage())
+        player = self._player
+        if player is not None:
+            try:
+                player.stop()
+                player.setMedia(QMediaContent())
+                if self._video_attached and sys.platform == "darwin":
+                    # Qt5 AVFoundation 卸下视频后复用播放器会出现进度在走、表面却不再激活。
+                    self._muted = player.isMuted()
+                    player.blockSignals(True)
+                    player.setVideoOutput(None)
+                    player.deleteLater()
+                    self._player = None
+                    self._video_attached = False
+            except RuntimeError:
+                pass
 
     def is_stopped(self) -> bool:
         return self._stopped
@@ -2802,6 +2873,7 @@ class _MediaPlayerView(QWidget):
         player.error.connect(self._on_error)
         player.stateChanged.connect(self._on_state)
         player.setVolume(self._volume.value())
+        player.setMuted(self._muted)
         self._player = player
         return player
 
@@ -2864,6 +2936,10 @@ class _MediaPlayerView(QWidget):
             self._player.setVolume(int(value))
 
     def _on_position(self, ms: int) -> None:
+        # QVideoWidget 没有 nativeSizeChanged；等播放时钟实际走动后再移除覆盖层。
+        if ms > 0 and not isinstance(self._video, _SceneVideoView) and self._player:
+            if self._player.state() == QMediaPlayer.PlayingState:
+                self._poster.hide()
         if not self._seeking:
             self._slider.setValue(int(ms))
         self._update_time(ms, self._duration)
@@ -2885,8 +2961,12 @@ class _MediaPlayerView(QWidget):
         if self._player is not None:
             self._player.setPosition(self._slider.value())
 
-    def _on_state(self, _state) -> None:
+    def _on_state(self, state) -> None:
         self._set_icons()
+        if self._kind == "video" and not self._poster.isHidden():
+            self._poster.set_playing(state == QMediaPlayer.PlayingState)
+            if isinstance(self._video, _SceneVideoView):
+                self._on_video_size(self._video_output.nativeSize())
 
     def _on_status(self, status) -> None:
         if status == QMediaPlayer.InvalidMedia:
@@ -2894,6 +2974,8 @@ class _MediaPlayerView(QWidget):
         elif status in (QMediaPlayer.LoadedMedia, QMediaPlayer.BufferedMedia, QMediaPlayer.BufferingMedia):
             self._hide_error()
         elif status == QMediaPlayer.EndOfMedia:
+            if self._kind == "video" and not self._stopped:
+                self._show_poster()
             self._slider.setValue(0)
             self._update_time(0, self._duration)
             self._set_icons()
@@ -2907,7 +2989,11 @@ class _MediaPlayerView(QWidget):
         self._show_error(self._error_text())
 
     def eventFilter(self, obj, event):  # noqa: N802 (Qt 命名)
-        if obj is self._video_click_target and event.type() == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
+        if (
+            (obj is self._video_click_target or obj is self._poster)
+            and event.type() == QEvent.MouseButtonRelease
+            and event.button() == Qt.LeftButton
+        ):
             self._toggle_play()
             return True
         return super().eventFilter(obj, event)
