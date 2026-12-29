@@ -518,6 +518,23 @@ def _pick_deps_winner(plugins: Dict[str, PluginInfo], a: str, b: str) -> tuple:
 # ============================================================
 
 
+def core_plugin_names() -> frozenset[str]:
+    """只读核心名单。查询不创建管理器。"""
+    return PluginManager._NON_DISABLEABLE
+
+
+def runtime_snapshots() -> dict[str, dict]:
+    """只读已存在实例的装卸回执。单次查询不向消费者返回插件或管理器对象。"""
+    manager = PluginManager._instance
+    if manager is None:
+        return {}
+    return {
+        plugin.name: status
+        for plugin in manager.list_plugins()
+        if (status := manager.runtime_snapshot(plugin.name)) is not None
+    }
+
+
 class PluginManager:
     """
     插件管理器（全局单例）

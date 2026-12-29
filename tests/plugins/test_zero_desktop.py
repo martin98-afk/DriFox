@@ -245,3 +245,24 @@ def test_theme_sources_follow_host_activation_and_safe_mode(tmp_path, monkeypatc
     assert ui_sources.theme_paths() == (builtin, extra)
     pm.is_initialized = lambda: True
     assert ui_sources.theme_paths() == (extra,)
+
+
+def test_marketplace_reads_snapshots_without_constructing_the_manager(monkeypatch):
+    from plugins.extension_host.managers.plugin_manager import PluginManager
+    from plugins.extension_host.services.api import _plugin_management
+
+    monkeypatch.setattr(PluginManager, "_instance", None)
+    lookup = _plugin_management()
+    assert lookup("runtime_snapshots")() == {}
+    names = lookup("core_plugin_names")()
+    assert "system-core" in names and "plugin-marketplace" in names
+    assert isinstance(names, frozenset)
+    assert PluginManager._instance is None
+    with pytest.raises(KeyError):
+        lookup("PluginManager")
+    manager = SimpleNamespace(
+        list_plugins=lambda: [plugin("ok"), plugin("deleted")],
+        runtime_snapshot=lambda name: {"state": "running"} if name == "ok" else None,
+    )
+    monkeypatch.setattr(PluginManager, "_instance", manager)
+    assert lookup("runtime_snapshots")() == {"ok": {"state": "running"}}

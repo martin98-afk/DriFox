@@ -10,7 +10,6 @@ from PyQt5.QtCore import QElapsedTimer, QProcess, Qt, QTimer
 from PyQt5.QtGui import QPainter
 from PyQt5.QtWidgets import QApplication, QWidget
 
-_COMPONENT = "startup_animation"
 _FLAG = "--drifox-startup-animation"
 _MAX_DURATION_MS = 6000
 
@@ -169,18 +168,12 @@ def play(entry: str) -> int:
         from AppKit import NSApplication, NSApplicationActivationPolicyAccessory
 
         NSApplication.sharedApplication().setActivationPolicy_(NSApplicationActivationPolicyAccessory)
-    path = Path(entry).resolve()
-    if path.parts[-2:] != (_COMPONENT, "__init__.py") or len(path.parents) < 3:
-        return 1
-    from .dependencies import extensions_plugin_management
-    from .dependencies import base_paths
+    from .dependencies import ui_sources
 
-    if path.parents[2] not in (
-        extensions_plugin_management.PluginManager._SYSTEM_PLUGIN_DIR.resolve(),
-        (base_paths.get_app_data_dir() / extensions_plugin_management.PluginManager._USER_PLUGIN_DIR_NAME).resolve(),
-    ):
+    path = ui_sources.animation_entry(entry)
+    if path is None:
         return 1
-    spec = importlib.util.spec_from_file_location("drifox_startup_animation", entry)
+    spec = importlib.util.spec_from_file_location("drifox_startup_animation", path)
     if not spec or not spec.loader:
         return 1
     module = importlib.util.module_from_spec(spec)

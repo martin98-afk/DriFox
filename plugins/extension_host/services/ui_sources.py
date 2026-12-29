@@ -1,5 +1,6 @@
 """界面插件来源和清单校验。查找启动动画时不启动宿主，不执行插件代码。"""
 
+from functools import lru_cache
 from pathlib import Path
 
 from . import _manager
@@ -37,10 +38,38 @@ def animation_options() -> list[dict[str, str]]:
     return options
 
 
+def _animation_file(pm, root: Path, kind: str, name: str) -> Path | None:
+    directory = root / name
+    entry = directory / _COMPONENT / "__init__.py"
+    if not entry.is_file() or entry.resolve() != root.resolve() / name / _COMPONENT / "__init__.py":
+        return None
+    plugin = pm._scan_one_plugin_dir(directory, kind, activate=False)
+    return entry.resolve() if plugin and _eligible(plugin) else None
+
+
+def animation_entry(entry) -> Path | None:
+    """播放进程重新验证真实路径和当前清单。父进程选定之后文件仍可能被换掉。"""
+    from drifox_zero.plugin_deps import PLUGIN_NAME_RE
+    from ..dependencies import base_paths, safe_mode
+
+    path = Path(entry).resolve()
+    if safe_mode.is_safe_mode() or len(path.parents) < 3 or path.parts[-2:] != (_COMPONENT, "__init__.py"):
+        return None
+    name = path.parents[1].name
+    if not PLUGIN_NAME_RE.fullmatch(name):
+        return None
+    pm = _manager()
+    if path.parents[2] == pm._SYSTEM_PLUGIN_DIR.resolve():
+        return _animation_file(pm, pm._SYSTEM_PLUGIN_DIR, "system", name)
+    root = base_paths.get_app_data_dir() / pm._USER_PLUGIN_DIR_NAME
+    if path.parents[2] == root.resolve():
+        return _animation_file(pm, root, "user", name)
+    return None
+
+
 def resolve_animation(selection, disabled, disabled_components, enabled) -> Path | None:
     from drifox_zero.plugin_deps import PLUGIN_NAME_RE
-    from ..dependencies import base_paths
-    from ..dependencies import safe_mode
+    from ..dependencies import base_paths, safe_mode
 
     kind, _, name = str(selection).partition("/")
     if safe_mode.is_safe_mode() or kind not in ("system", "user") or not PLUGIN_NAME_RE.fullmatch(name):
@@ -52,12 +81,7 @@ def resolve_animation(selection, disabled, disabled_components, enabled) -> Path
         return None
     pm = _manager()
     root = pm._SYSTEM_PLUGIN_DIR if kind == "system" else base_paths.get_app_data_dir() / pm._USER_PLUGIN_DIR_NAME
-    directory = root / name
-    entry = directory / _COMPONENT / "__init__.py"
-    if not entry.is_file() or not entry.resolve().is_relative_to(root.resolve()):
-        return None
-    plugin = pm._scan_one_plugin_dir(directory, kind, activate=False)
-    return entry.resolve() if plugin and _eligible(plugin) else None
+    return _animation_file(pm, root, kind, name)
 
 
 def validate_trial(root):
@@ -80,3 +104,37 @@ def studio_resource(relative):
     if not path.is_file() or not path.resolve().is_relative_to(skills.resolve()):
         raise ValueError(f"缺少内置制作资源 {path.name}，请修复或更新 DriFox 安装包")
     return path
+
+
+@lru_cache(maxsize=2)
+def _startup_themes(signature):
+    """首屏先读资源，不初始化插件。路径和目录修改时间都参与缓存。"""
+    paths = []
+    for root, modified in signature:
+        if modified is None:
+            continue
+        try:
+            paths.extend(entry / "themes" for entry in sorted(root.iterdir()) if (entry / "themes").is_dir())
+        except OSError:
+            continue
+    return tuple(paths)
+
+
+def theme_paths() -> tuple[Path, ...]:
+    from ..dependencies import base_paths, safe_mode
+
+    pm = _manager()
+    if pm.is_initialized():
+        return tuple(pm.get_theme_paths())
+    roots = [pm._SYSTEM_PLUGIN_DIR]
+    if not safe_mode.is_safe_mode():
+        roots.append(base_paths.get_app_data_dir() / pm._USER_PLUGIN_DIR_NAME)
+    signature = []
+    for root in roots:
+        try:
+            modified = root.stat().st_mtime_ns
+        except OSError:
+            modified = None
+        signature.append((root, modified))
+    default = roots[0] / "system-themes/themes"
+    return tuple(dict.fromkeys((default, *_startup_themes(tuple(signature)))))

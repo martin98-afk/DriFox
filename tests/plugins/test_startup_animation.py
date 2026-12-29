@@ -253,6 +253,12 @@ def test_user_plugin_discovery_replacement_and_exit(tmp_path, monkeypatch, qapp,
     settings.enabled_plugins.value = ["sample"]
     assert resolve_animation(settings) == entry.resolve()
 
+    from plugins.qt_frontend.dependencies import ui_sources
+
+    assert ui_sources.animation_entry(entry) == entry.resolve()
+    assert ui_sources.animation_entry(root / "ui" / "__init__.py") is None
+    assert ui_sources.animation_entry(tmp_path / "outside/startup_animation/__init__.py") is None
+
     shows = []
     intro = StartupAnimation(qapp, entry)
     intro.show_after_playback(lambda: shows.append(True))
@@ -265,6 +271,7 @@ def test_user_plugin_discovery_replacement_and_exit(tmp_path, monkeypatch, qapp,
 
     write_text_keep_eol(manifest, '{"name":"sample","api_version":999}')
     assert resolve_animation(settings) is None
+    assert ui_sources.animation_entry(entry) is None
 
 
 def test_timeout_reveals_once_and_reaps_process(settings, qapp, qtbot):

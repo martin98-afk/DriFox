@@ -5769,8 +5769,10 @@ class TabPanel(QWidget):
 
     def hideEvent(self, event):
         super().hideEvent(event)
-        if self._anim_timer is not None:
-            self._anim_timer.stop()
+        # 父窗口销毁时 Qt 仍可能投递隐藏事件，Python 实例属性已先被清掉。
+        timer = getattr(self, "_anim_timer", None)
+        if timer is not None:
+            timer.stop()
 
     def showEvent(self, event):
         super().showEvent(event)

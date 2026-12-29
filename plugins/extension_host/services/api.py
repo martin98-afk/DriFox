@@ -113,7 +113,7 @@ def _plugin_display():
 def _plugin_management():
     from ..managers import plugin_manager
 
-    return exports(plugin_manager, "PluginManager", has_tool_register="_has_tool_register")
+    return exports(plugin_manager, "core_plugin_names", "runtime_snapshots", has_tool_register="_has_tool_register")
 
 
 def _public():
@@ -149,7 +149,14 @@ def _ui_sources():
     from . import ui_sources
 
     return exports(
-        ui_sources, "animation_options", "resolve_animation", "validate_trial", "bundled_exists", "studio_resource"
+        ui_sources,
+        "animation_options",
+        "animation_entry",
+        "resolve_animation",
+        "validate_trial",
+        "bundled_exists",
+        "studio_resource",
+        "theme_paths",
     )
 
 

@@ -72,7 +72,6 @@
     "service.extension_host:plugin_config_registry",
     "service.extension_host:plugin_config_store",
     "service.extension_host:plugin_display",
-    "service.extension_host:plugin_management",
     "service.extension_host:tool_preflight",
     "service.foundation:ca_bundle",
     "service.foundation:config_items",

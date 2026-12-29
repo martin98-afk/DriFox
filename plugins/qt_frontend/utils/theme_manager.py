@@ -22,12 +22,26 @@ from typing import Dict, Optional
 
 import yaml
 
-from ..dependencies import safe_mode
-
 logger = logging.getLogger(__name__)
 
-# 内置主题目录（打包在 exe 中，只读）
-_BUILTIN_THEMES_DIR = Path(__file__).resolve().parents[2] / "system-themes" / "themes"
+# 消息和图表的首帧使用这些必需颜色。缺项时取 Qt 自带的初始值，不能沿用已经卸载的主题。
+_CARD_COLORS = frozenset(
+    "card_bg_solid content_bg border border_accent text_primary text_secondary text_muted "
+    "accent accent_warm hover_bg selected_bg".split()
+)
+
+
+def _card_palette(colors: dict) -> dict:
+    if _CARD_COLORS.issubset(colors):
+        return colors
+    from .design_tokens import _THEME_TOKEN_DEFAULTS
+
+    result = colors.copy()
+    for key in _CARD_COLORS.difference(colors):
+        attr = "TEXT_ACCENT" if key == "accent" else key.upper()
+        result[key] = _THEME_TOKEN_DEFAULTS[attr]
+    return result
+
 
 # 指纹全量扫描窗口（秒）：窗口内只要主题根目录 mtime 未变，就复用上次指纹
 # 而不做逐文件扫描。插件/主题目录增删会改父目录 mtime，必被捕获；
@@ -66,9 +80,6 @@ class ThemeManager:
         self._fingerprint_value: Optional[str] = None
         self._fingerprint_root_sig: Optional[tuple] = None
         self._fingerprint_full_checked_at: float = 0.0
-        # [PERF] 插件 themes 目录收集缓存（plugins 根目录 mtime 未变则复用）
-        self._plugin_theme_dirs_cache: Optional[list] = None
-        self._plugin_theme_dirs_sig: Optional[tuple] = None
 
     # ── 扫描加载 ──────────────────────────────────────────
 
@@ -534,19 +545,10 @@ class ThemeManager:
         return self.get_theme(theme_id) or {}
 
     def get_current_colors(self) -> dict:
-        """获取当前主题的 colors 部分（保证完整，供 UI 直接硬索引）
-
-        启动期竞态：ui_theme_style 可能指向尚未加载（或版本门禁下永久不可用）
-        的插件主题，此时 get_current_theme() 返回空 dict。旧实现静默返回 {}，
-        current_theme() 的下游按完整字典硬索引（card_viewers._load_skeleton 的
-        theme["card_bg_solid"]、chart_viewer_card 的 theme["accent"]）即抛
-        KeyError。这里按生效深浅回退到内置默认主题，保证 colors 始终完整；
-        插件主题刷新完成后自然切回真实主题，仅影响这一帧的取色。
-        """
-        theme = self.get_current_theme()
-        colors = theme.get("colors", {})
-        if colors:
-            return colors
+        """优先当前主题，重载间隙依次尝试默认主题、其他已加载主题和 Qt 初始配色。"""
+        colors = self.get_current_theme().get("colors")
+        if isinstance(colors, dict) and colors:
+            return _card_palette(colors)
         try:
             from ..dependencies import base_configuration, base_settings
 
@@ -555,13 +557,14 @@ class ThemeManager:
         except Exception:
             fallback_id = None
         if fallback_id:
-            fallback = self.get_theme(fallback_id) or {}
-            colors = fallback.get("colors", {})
-            if colors:
-                return colors
-        # 极端：连默认主题文件都缺失，取任意已加载主题，仍不返回空集合
-        first = next(iter(self._themes.values()), {})
-        return first.get("colors", {}) or {}
+            colors = (self.get_theme(fallback_id) or {}).get("colors")
+            if isinstance(colors, dict) and colors:
+                return _card_palette(colors)
+        for theme in self._themes.values():
+            colors = theme.get("colors")
+            if isinstance(colors, dict) and colors:
+                return _card_palette(colors)
+        return _card_palette({})
 
     # ── 主题管理 ──────────────────────────────────────────
 
@@ -794,55 +797,11 @@ class ThemeManager:
             except Exception as e:
                 logger.warning(f"[ThemeManager] reload callback error: {e}")
 
-    def _plugin_theme_dirs(self) -> list:
-        """扫描插件目录下所有 themes/ 子目录（按 plugins 根目录 mtime 缓存）
-
-        [PERF] 收集本身要 iterdir 两个 plugins 根 + 每个 entry 两次 is_dir，
-        实测 200~300ms（单目录枚举 26ms 起）。根目录 mtime 未变说明插件目录
-        增删未发生，直接复用上次结果。
-        """
-        from ..dependencies import base_paths
-
-        roots = (Path(__file__).resolve().parents[2],)
-        if not safe_mode.is_safe_mode():
-            roots += (base_paths.get_app_data_dir() / "plugins",)
-        sig_parts = []
-        for root in roots:
-            try:
-                sig_parts.append(root.stat().st_mtime_ns)
-            except OSError:
-                sig_parts.append(None)
-        sig = tuple(sig_parts)
-        if self._plugin_theme_dirs_cache is not None and sig == self._plugin_theme_dirs_sig:
-            return list(self._plugin_theme_dirs_cache)
-
-        dirs: list = []
-        for root in roots:
-            if not root.is_dir():
-                continue
-            try:
-                for entry in sorted(root.iterdir()):
-                    if entry.is_dir():
-                        td = entry / "themes"
-                        if td.is_dir():
-                            dirs.append(td)
-            except OSError:
-                continue
-        self._plugin_theme_dirs_cache = dirs
-        self._plugin_theme_dirs_sig = sig
-        return list(dirs)
-
     def _theme_source_dirs(self) -> list:
-        """启动阶段直扫，插件管理器就绪后以启用列表为准。"""
-        from ..dependencies import extensions_manager
-        from ..dependencies import base_paths
+        """宿主负责插件优先级，用户独立主题最后覆盖。"""
+        from ..dependencies import base_paths, ui_sources
 
-        pm = extensions_manager()
-        if pm.is_initialized():
-            paths = list(pm.get_theme_paths())
-        else:
-            paths = [_BUILTIN_THEMES_DIR, *self._plugin_theme_dirs()]
-        return list(dict.fromkeys([*paths, base_paths.get_app_data_dir() / "themes"]))
+        return list(dict.fromkeys([*ui_sources.theme_paths(), base_paths.get_app_data_dir() / "themes"]))
 
     def _compute_fingerprint(self) -> str:
         """计算主题源目录指纹：所有主题 YAML 的 (路径, mtime_ns) 排序哈希

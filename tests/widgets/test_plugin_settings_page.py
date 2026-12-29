@@ -31,9 +31,7 @@ class _FakePM:
         return True
 
     def get_theme_paths(self):
-        from plugins.qt_frontend.utils.theme_manager import _BUILTIN_THEMES_DIR
-
-        return [_BUILTIN_THEMES_DIR]
+        return [Path(__file__).resolve().parents[2] / "plugins/system-themes/themes"]
 
     def list_plugins(self):
         return list(self._plugins)
