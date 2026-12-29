@@ -8,10 +8,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Self
 
-from .capabilities.catalog import service_owner
 from .loaders._source_file import read_manifest_bytes
-from .manager import PluginInfo, PluginManager, _uses_stdio
-from .plugin_deps import declared_of, evaluate, topo_order
 
 
 def _manifest(path: Path) -> dict:
@@ -27,6 +24,10 @@ class ServiceDependencyError(ValueError):
 
 def service_dependencies(plugin_dir: str | Path) -> list[Path]:
     """按加载顺序返回必需的同级服务目录。只读清单，不扫描相邻插件，不执行代码。"""
+    # 允许调用者先导入项目和测试 API，再通过 configure 选择分发根。
+    from .manager import PluginInfo, _uses_stdio
+    from .plugin_deps import declared_of, evaluate, topo_order
+
     target = Path(plugin_dir).resolve(strict=True)
     plugins = {}
     pending = [(target, target.name)]
@@ -74,6 +75,8 @@ class ServiceProject:
         runtimes: Mapping[tuple[str, str], str | Path] | None = None,
         surface: str = "default",
     ):
+        from .manager import PluginManager
+
         self.target = Path(plugin_dir).resolve(strict=True)
         self.dependencies = tuple(service_dependencies(self.target))
         self.manager = PluginManager(self.target.parent, surface=surface, runtimes=runtimes)
@@ -100,6 +103,8 @@ class ServiceProject:
 
     async def call(self, operation: str, *args, **kwargs):
         """每次取当前代的操作。调用方只需要给出目标插件内的操作名。"""
+        from .capabilities.catalog import service_owner
+
         cid = f"service.{self.target.name}:{operation}"
         if service_owner(cid) != self.target.name:
             raise ValueError("请使用目标插件的操作名")

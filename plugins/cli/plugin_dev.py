@@ -507,12 +507,20 @@ def _execute(args):
     from .plugin_run import dependency_paths, runtime_override, service_runtimes
 
     dependencies = dependency_paths(path, args)
-    for directory in [*dependencies, path]:
-        report = check_plugin(directory, index)
-        if getattr(args, "strict", False) and report["warnings"]:
-            report["ok"] = False
-        if not report["ok"]:
-            return report
+
+    def checked(directory):
+        result = check_plugin(directory, index)
+        if getattr(args, "strict", False) and result["warnings"]:
+            result["ok"] = False
+        return result
+
+    report = checked(path)
+    if not report["ok"]:
+        return report
+    for directory in dependencies:
+        dependency = checked(directory)
+        if not dependency["ok"]:
+            return dependency
     if args.action == "check":
         if dependencies:
             report["checked_dependencies"] = [directory.name for directory in dependencies]

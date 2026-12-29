@@ -2,6 +2,8 @@
 
 ## 从哪里开始
 
+只使用引擎时，可以直接用 [ServiceProject 和 Pulse](../../drifox-zero/README.md#从一个入口运行多语言项目) 加载一组可信服务。下文的 `python cli.py plugin` 属于 DriFox 的 `plugins/cli`，只随应用提供。
+
 跨语言界面可以从 [TypeScript、JavaScript 与 Swift 原生界面示例](managed-extensions.md#用目标语言直接开发界面) 开始。独立引擎负责 stdio 协议，宿主前端负责控件和可信原生视图的生命周期。
 
 `main.py` 与 `cli.py` 负责指定分发根和选择入口。桌面进程在加载插件前还处理 macOS 分配器、日志隐私设置和多进程引导。`drifox_zero.application.launch` 从清单里找到对应的服务入口，调用 `desktop`、`cli` 或 `ui-preview`。运行时只依赖标准库的引擎可以单独安装，见[独立运行示例](../../drifox-zero/README.md)。
@@ -149,7 +151,7 @@ python cli.py plugin unlink ~/work/echo-demo
 - `link` 按宿主的数据目录解析规则在用户插件目录创建符号链接。源码运行默认使用当前工作目录下的 `.drifox/plugins/`，设置 `DRIFOX_DATA_DIR` 后使用其下的 `plugins/`。链接可能触发运行中宿主的文件监听。与系统插件重名或目标被占用时会拒绝操作。Windows 需要有创建符号链接的权限。
 - `unlink` 传入原始源码目录，只移除指向该目录的链接，保留源码和配置。
 - `check` 读取清单，校验宿主与 API 版本、能力名、组件和 Python 源码。检查 UI 和服务入口时还会检查同步注册函数。静态检查不会导入待测插件，也不验证外部依赖、设备环境或真实运行授权。默认有错误时返回非零退出码，`--strict` 同时将警告视为失败。
-- `test` 会在新的注册表中实际执行指定普通服务插件，检查首次加载、再次发布、注入依赖、声明的服务和资源释放。只对可信源码执行。独立服务会实际启动并检查换代。用 `--with-plugin DIR` 明确指定同级服务依赖，默认不扫描其他插件，也不自动提供真实的宿主能力。UI 插件可用 `preview` 离屏预览。参见[开发验证](managed-extensions.md#不安装插件也能验证)。
+- `test` 会在新的注册表中实际执行指定普通服务插件，检查首次加载、再次发布、注入依赖、声明的服务和资源释放。只对可信源码执行。独立服务会实际启动并检查换代。用 `--with-plugin DIR` 明确指定同级服务依赖，或在可信项目中用 `--with-deps` 解析清单的必需服务。`check` 和 `run` 也支持这两种选择。默认不扫描其他插件，也不自动提供真实的宿主能力。UI 插件可用 `preview` 离屏预览。参见[开发验证](managed-extensions.md#不安装插件也能验证)。
 
 ### 查能力和生成类型
 

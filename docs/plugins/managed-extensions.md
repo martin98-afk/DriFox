@@ -113,7 +113,7 @@ python cli.py plugin init ./weather --template node --action read_weather --with
 
 - `hello` 是服务，`hello-card` 是调用它的原生 Qt 卡片。两者分别声明权限、分别重载。卡片在后台调用服务，界面只显示有限长度的纯文本。预览用于检查窄屏和宽屏，真正联调时要同时加载两个目录。
 - `plugin check DIR --strict` 不运行插件。`test` 会真实启动、探测、重载并释放，不猜测业务参数。`run` 只调用目标插件实际发布的 `service.<目录名>:<操作名>`。请只对可信代码使用试载、调用和预览。
-- `--with-card` 也支持无参的 `process`、`scoped`、`wasi` 模板。已有服务可用 `--template service-card --service service.hello:ping`。只写前端可用 `native`、`web` 或 `web-list`，给模型提供工具可用 `tool`。TypeScript 独立服务使用下方的 `typescript` 或 `typescript-data`。
+- `--with-card` 也支持默认 Python 服务和无参的 `process`、`scoped`、`wasi`、`swift` 模板。已有服务可用 `--template service-card --service service.hello:ping`。只写前端可用 `native`、`web` 或 `web-list`，给模型提供工具可用 `tool`。TypeScript 独立服务使用下方的 `typescript` 或 `typescript-data`。
 - 添加或改名时，同步修改 `.drifox-plugin/plugin.json` 中的 `service_process.actions`、`capabilities` 和 `service_contracts`，并更新使用方的依赖。只导出要发布的函数，内部辅助函数不要导出。服务报告的操作集合必须与清单一致。
 
 ### 用 TypeScript 直接发布 DriFox 服务
@@ -142,6 +142,15 @@ printf '[[2,5,10]]\n[[-3,8]]\n' | python cli.py plugin run ./stats-ts summarize 
 ```
 
 两行各返回一批统计，求和结果分别为 17 和 5。需要兼容现有 MCP 客户端时才选 `mcp-typescript`。它同样走 stdio，消息格式为 MCP JSON-RPC。要迁移已有 MCP 服务，先把业务逻辑提取为 `actions.mts` 的导出函数，再核对清单与调用方的服务 ID。只改清单无法转换两种协议。
+
+### 用 Swift 发布服务
+
+```bash
+python cli.py plugin init ./hello-swift --template swift --action read_status --with-card
+python cli.py plugin run ./hello-swift read_status --runtime "$(command -v swift)"
+```
+
+编辑 `services/main.swift` 中的 `handle` 函数。它接收位置参数数组，返回能写入 JSON 的值。返回 `nil` 表示拒绝这次调用。握手、健康检查和消息分帧由模板完成。这里使用带 Foundation 的 Swift 解释器。需要 AppKit 视图时另选 `swift-ui`。
 
 ### 在桌面启用外部服务
 
@@ -330,7 +339,8 @@ python cli.py plugin preview ~/work/status-panel --out ~/work/previews --json
 
 - 默认 `service` 模板沿用进程内执行。`process`、`scoped` 和 `wasi` 创建可休眠的独立服务。`test` 触发真实进程握手和健康检查，并覆盖重新发布与释放。试载不会猜测参数或执行任意业务动作。
 - `reader` 代表已有的同级消费者目录。可以按依赖顺序重复 `--with-plugin`，只加载指定的普通服务。所有目录通过静态检查后才开始试载，严格模式也会检查前置插件的警告。先重新加载前置插件，检查主插件的服务集合和绑定，再重新加载主插件。需要断言业务结果时使用 `PluginTestRuntime(..., dependencies=[...])` 显式调用。
-- `tool` 模板生成一个单独的同步工具插件，调用指定的无参异步服务。清单只声明这一项服务和对应的前置插件。工具入口在宿主内运行，默认按危险操作审批，独立服务处理业务。先加载服务插件，再加载工具插件，注册工具时不唤醒服务。工具实现按调用查找服务，更新服务源码不必重新注册工具。
+- [Pulse 请求回放台](../../drifox-zero/examples/pulse/README.md) 演示了多层依赖。对可信的服务项目，`check`、`test`、`run` 可选择 `--with-deps` 自动加载清单中必需的同级服务，或用多个 `--with-plugin DIR` 按顺序指定，两种方式互斥。`check` 仅读取文件。`test` 和 `run` 通过 `--runtime-for 插件名=绝对路径` 为每个外部前置插件分别指定解释器，目标插件自身仍用 `--runtime`。这些参数不修改桌面授权。
+- `tool` 模板不传 `--service` 时生成本地字符计数工具，入口为 `tools/entry.py`。传入 `--service` 时调用指定的无参同步或异步服务，清单只声明这一项服务和对应的前置插件，默认按危险操作审批。先加载服务插件，再加载工具插件，注册工具时不唤醒服务。工具实现按调用查找服务，更新服务源码不必重新注册工具。
 - `mcp-typescript` 生成无需构建依赖的 Node 24 TypeScript stdio MCP 服务（`server.mts`），清单与 `.mcp.json` 默认关闭。静态 `check` 检查三种 MCP JSON 格式、传输类型、参数类型和常见路径占位符误写，不启动程序；可直接通过 Node 验证协议，再在 DriFox 中由用户明确启用并通过启动确认。它是独立协议进程，不是进程内 Python Zero SDK 插件。源码保存不会自动完成 MCP 服务的原子换代，重新连接前须验证候选程序。
 - `native`、`web` 和 `web-list` 生成原生卡片、Web 卡片和长列表。`preview` 在离屏宿主生成窄屏与宽屏截图，输出目录须在插件目录外。多入口插件可传 `--entry`。预览不代表真实桌面输入验收。
 

@@ -279,6 +279,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `ui.diff.review` | UI 线程取得准备函数，后台准备补丁，回 UI 线程展示。会话失效取消 | ui |
 | `ui.session_preview` | 传入页面对象创建会话预览卡，随页面销毁，可锚定到列表行 | ui |
 | `ui.post` | 将当前插件的回调投递到 Qt 主线程 | ui |
+| `ui.provider.connect_local` | 为本插件注册的本机服务商同步聊天模型，保留手动连接和已有选择 | ui |
 | `ui.welcome.refresh` | 请求刷新本插件当前显示的欢迎页 | ui |
 | `ui.tray.notify` | 通过系统托盘发送通知 | ui |
 | `ui.icons` | 主题图标集，原生控件也可用 SDK 的 `AppIcon` | ui |

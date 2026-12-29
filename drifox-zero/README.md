@@ -11,6 +11,30 @@
 uv pip install ./drifox-zero
 ```
 
+## 从一个入口运行多语言项目
+
+[Pulse 请求回放台](examples/pulse/README.md) 提供可运行的四插件示例。TypeScript 清洗请求，Swift 计算分位数，两个 Python 服务负责判定异常和组合数据。运行示例需要本机 Node 和 Swift。独立引擎本身仍只需要 Python 标准库。
+
+```bash
+python drifox-zero/examples/pulse/replay.py --node "$(command -v node)" --swift "$(command -v swift)" --out pulse.html
+```
+
+用 `ServiceProject` 选择一个可信的目标目录，直接调用目标插件的操作。以下代码在已有的 asyncio 循环中运行。
+
+```python
+from drifox_zero import ServiceProject
+
+async def analyze(rows, node, swift):
+    runtimes = {("pulse-ingest", "node"): node, ("pulse-stats", "swift"): swift}
+    async with ServiceProject("drifox-zero/examples/pulse/pulse-report", runtimes=runtimes) as project:
+        return await project.call("analyze", rows)
+```
+
+- `drifox_zero.project.service_dependencies(path)` 仅读取清单并按依赖顺序给出必需的同级服务目录。只跟随 `dependencies.plugins` 中的必需项。可选插件、无关邻居和依赖目录链接不会被自动加载。版本不符、环和必需项缺失会在执行入口前报告。
+- `ServiceProject` 用异步目录管理器试载。每次 `await project.call("操作名", ...)` 使用当前代的操作。同步函数直接在调用线程执行。保存后调用 `await project.reload()`，返回变化的插件名元组。改变必需插件集合时核对后重新创建项目。退出上下文会等待资源清理。
+- `ServiceProject` 和 `PluginManager` 都接受 `runtimes`。键是插件名与清单运行时标识组成的元组，值是插件目录之外的可信可执行文件绝对路径。传入时按实例复制并绑定到该根目录，空字典拒绝所有外部运行时。省略时继续按 `DRIFOX_SERVICE_RUNTIMES` 逐目录检查。运行时授权不隔离插件对操作系统的访问。
+- DriFox 应用另有 [宿主开发命令](../docs/plugins/managed-extensions.md#不安装插件也能验证)。独立包不包含应用的 CLI、Qt 或示例目录。
+
 ## 让两个插件通过服务协作
 
 ```python
