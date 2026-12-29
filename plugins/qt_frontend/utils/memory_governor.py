@@ -13,6 +13,7 @@
 import contextlib
 import gc
 import time
+from weakref import WeakSet
 
 from loguru import logger
 
@@ -125,6 +126,17 @@ def _compact_process_heap_after_cleanup():
     heap.compact_process_heap_after_cleanup()
 
 
+_frozen_ui_packages = WeakSet()
+
+
+def release_frozen_package(package) -> None:
+    """首次卸载启动时冻结过的 UI 包时，让旧模块的引用环重新参与正常回收。"""
+    if package in _frozen_ui_packages:
+        # 永久代只能整体移回老年代。此处不触发全量扫描，也不重新冻结运行中的窗口。
+        _frozen_ui_packages.clear()
+        gc.unfreeze()
+
+
 def freeze_startup_objects() -> int:
     """把启动期常驻对象移入永久代，缩短后续全代 GC 的扫描量。
 
@@ -144,13 +156,15 @@ def freeze_startup_objects() -> int:
 
     返回移出的对象数（0 表示 gc.freeze 不可用）。
     """
-    if not hasattr(gc, "freeze"):
+    if not hasattr(gc, "freeze") or gc.get_freeze_count():
+        # 嵌入宿主已有自己的永久代时，不接管其冻结与解冻策略。
         return 0
-    gc.collect()  # 先回收启动期临时对象，剩下的才是真正常驻的
-    # 直接读永久代计数，避免为了日志在主线程枚举整个对象图两次。
-    before = gc.get_freeze_count()
+    from ..loaders.webview_imports import loaded_ui_packages
+
+    gc.collect()
+    _frozen_ui_packages.update(loaded_ui_packages())
     gc.freeze()
-    return max(0, gc.get_freeze_count() - before)
+    return gc.get_freeze_count()
 
 # 主进程或网页宿主承压时按页释放，受保护的批次由聊天窗口判断。
 # macOS 按 phys_footprint 判断以覆盖 Servo 的 Metal / IOSurface 图形内存。

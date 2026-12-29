@@ -37,14 +37,14 @@ def test_only_equal_tool_results_are_shared_within_history():
     def message(i, tail):
         return {"role": "tool", "tool_call_id": str(i), "name": "read", "content": "文" * 2048 + tail}
 
-    raw = [message(1, "A"), message(2, "A"), message(3, "B"), message(4, "长尾")]
+    raw = [message(1, "A"), message(2, "A"), message(3, "B"), message(4, "长尾"), message(5, "A")]
     assert raw[0]["content"] is not raw[1]["content"]
     session = ChatSession(messages=raw)
     for _ in range(2):
         history = session.messages
-        assert history[0]["content"] is history[1]["content"]
+        assert history[0]["content"] is history[1]["content"] is history[4]["content"]
         assert [m["content"] for m in history] == [m["content"] for m in raw]
-        assert [m["tool_call_id"] for m in history] == ["1", "2", "3", "4"]
+        assert [m["tool_call_id"] for m in history] == ["1", "2", "3", "4", "5"]
         assert raw[0]["content"] is not raw[1]["content"]
         history[0]["content"] = "changed"
         assert history[1]["content"] == raw[0]["content"]

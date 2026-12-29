@@ -78,6 +78,38 @@ def test_edit_delete_undo_truncate_and_duplicate_positions(store):
     assert repo.get_by_project("默认项目")[0]["messages"][4]["content"] == "4"
 
 
+def test_equal_long_bodies_are_shared_across_read_batches_without_sharing_mutations(store):
+    repo = store.session_repo
+    sid = "shared-bodies"
+    texts = ["文件内容🦊" * 250 + tail for tail in "ABC"]
+    messages = [
+        {"role": "tool", "content": texts[i % 3], "tool_call_id": str(i), "arguments": {"values": [i]}}
+        for i in range(830)
+    ]
+    messages[0] = messages[-1].copy()
+    for edit in (False, True):
+        if edit:
+            messages[405]["content"] = "中途修改"
+        assert repo.save({"session_id": sid, "messages": messages})
+        for rows in (repo.get(sid)["messages"], repo.get_full_messages(sid)):
+            assert [r["content"] for r in rows] == [m["content"] for m in messages]
+            assert [r["tool_call_id"] for r in rows] == [m["tool_call_id"] for m in messages]
+            assert len({id(r["content"]) for r in rows}) == 3 + edit
+            assert rows[0] is not rows[-1]
+            rows[0]["content"] = "仅编辑此处"
+            assert rows[-1]["content"] == texts[829 % 3]
+            if "arguments" in rows[0]:
+                rows[0]["arguments"]["values"].clear()
+                assert rows[-1]["arguments"]["values"] == [829]
+            else:
+                assert rows[0]["_x_idx"] == 0
+                assert rows[-1]["arguments"]["values"] == [829]
+
+    window = repo.get_message_window(sid, before_index=829, limit=802)["messages"]
+    assert len({id(m["content"]) for m in window}) == 4
+    assert [m["message_index"] for m in window] == list(range(27, 829))
+
+
 def test_history_extras_follow_edited_positions_without_full_replay(store, monkeypatch):
     repo = store.session_repo
     sid = "sparse-extras"

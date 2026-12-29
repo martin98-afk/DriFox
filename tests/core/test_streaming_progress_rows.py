@@ -1,0 +1,48 @@
+"""分包预览与逐帧完整重算逐项核对。"""
+
+import json
+
+import pytest
+
+from plugins.tool_runtime.execution.tool_arg_lines import StreamingLineCounter, _changed_lines
+
+
+class _Preview:
+    def __init__(self, before):
+        self.rows = before.splitlines()
+
+    def original(self, _args, _item):
+        return self.rows
+
+
+@pytest.mark.parametrize("name", ["write", "edit"])
+@pytest.mark.parametrize("ascii_only", [True, False])
+def test_each_preview_matches_fresh_diff(name, ascii_only):
+    old = "a\r\n🦊\v中\x1c一\u2029二\n三\n四\n旧值\n相同\n相同\n末尾"
+    new = "a\r\n🦊\v中\x1c一\u2029二\n三\n四\n新值\n相同\n相同\n末尾\r\n"
+    snap = _Preview(old)
+    if name == "edit":
+        counter = StreamingLineCounter(name)
+        counter.feed('{"oldString":' + json.dumps(old) + ',"newString":"')
+    else:
+        counter = StreamingLineCounter(name, snap)
+        counter.feed('{"content":"')
+    for index, char in enumerate(new, 1):
+        for byte in json.dumps(char, ensure_ascii=ascii_only)[1:-1]:
+            counter.feed(byte)
+            assert counter.lines == counter.lines
+        assert counter.lines == _changed_lines(snap.rows, new[:index], True)
+    counter.feed('"}')
+    assert counter.lines == (1, 1)
+    assert counter._progress is None
+
+
+def test_partial_row_cache_released_between_items():
+    counter = StreamingLineCounter("multi_edit")
+    counter.feed('{"edits":[{"oldString":"first","newString":"updated')
+    assert counter.lines == (1, 0)
+    counter.feed('"},{"oldString":"second","newString":"seco')
+    assert counter.lines == (1, 1)
+    counter.feed('nd"}]}')
+    assert counter.lines == (1, 1)
+    assert counter._progress is None

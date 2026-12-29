@@ -121,8 +121,10 @@ def start(window_s: float | None = None) -> bool:
                 pass
             return False  # 绝不吞事件
 
+    from .ui_event_guard import observe_events
+
     _filter = _PaintFilter()
-    app.installEventFilter(_filter)
+    _filter._unsubscribe = observe_events(app, (QEvent.Paint,), _filter)
 
     _started = True
     _t0 = time.time()
@@ -208,14 +210,16 @@ def stop() -> None:
     global _started, _filter
     if not _started:
         return
-    from PyQt5.QtWidgets import QApplication
+    if _filter is not None:
+        if hasattr(_filter, "_unsubscribe"):
+            _filter._unsubscribe()
+        else:
+            # 热更新前直接安装在 QApplication 上的旧实例。
+            from PyQt5.QtWidgets import QApplication
 
-    app = QApplication.instance()
-    if app is not None and _filter is not None:
-        try:
-            app.removeEventFilter(_filter)
-        except RuntimeError:
-            pass
+            if app := QApplication.instance():
+                app.removeEventFilter(_filter)
+        _filter._report_timer.stop()
     _filter = None
     _started = False
 

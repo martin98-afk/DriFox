@@ -844,21 +844,24 @@ class SettingsWebPage(QWidget):
             self.call_js("__updateThemeSections", start, end - start, changed, self._values_provider())
 
     def set_swatch_image(self, key: str, value: str, image: str) -> None:
-        """主题预览图异步解码完成后补图：同步 schema 并即时推给页面。
+        self.set_swatch_images(key, [value], image)
 
-        schema 同步更新保证后续 snapshot/重载也带上图；页面已渲染时经
-        ``__setSwatchImage`` 就地补图（不重建文档）。
-        """
+    def set_swatch_images(self, key: str, values: list[str], image: str) -> None:
+        """同一张图只向 Servo 传一次。旧页面沿用单项接口，重载仍从 schema 读到全部预览。"""
+        if not values:
+            return
+        targets = set(values)
         for section in self._schema.get("sections", []):
             for row in section.get("rows", []):
                 if row.get("key") != key:
                     continue
                 for option in row.get("options", []):
-                    if option.get("value") == value:
+                    if option.get("value") in targets:
                         option["image"] = image
         self._run_js(
-            "window.__setSwatchImage && window.__setSwatchImage("
-            f"{json.dumps(key)}, {json.dumps(value)}, {json.dumps(image)})"
+            "((key, values, image) => {"
+            "if (window.__setSwatchImage) for (const value of values) window.__setSwatchImage(key, value, image);"
+            f"}})({json.dumps(key)}, {json.dumps(values)}, {json.dumps(image)})"
         )
 
     def set_row_desc(self, key: str, desc: str) -> None:

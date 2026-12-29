@@ -592,7 +592,13 @@ def serialize_for_json(obj, large_list_threshold=1000):
     else:
         # 其他类型：尝试转为字符串
         try:
-            json.dumps(obj)  # 测试是否可序列化
+            # 归档前的兼容性校验也要分批。保留列表层级、原编码器和整列失败语义，
+            # 不为逐条写入的消息临时分配一份完整会话。自定义容器仍走原始入口。
+            if type(obj) is list and len(obj) > 32:
+                for start in range(0, len(obj), 32):
+                    json.dumps(obj[start : start + 32])
+            else:
+                json.dumps(obj)
             return obj
         except (TypeError, ValueError):
             return None

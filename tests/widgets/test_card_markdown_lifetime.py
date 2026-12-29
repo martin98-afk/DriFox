@@ -40,3 +40,26 @@ def test_inline_markup_matches_standard_parser_on_stream_boundaries(wrapper):
     for end in range(len(tail) + 1):
         source = wrapper.format(prefix + tail[:end])
         assert parser.reset().convert(source) == reference.reset().convert(source), source
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "[详情](https://example.org/a_b?q=1&v=2)",
+        "![图](https://example.org/img.png)",
+        "![](/path/file.png)",
+        "!![图](file:///D:/media/movie.mp4)",
+        "![嵌套 **标题**](foo(bar).png)",
+        r"\![转义](a.png)",
+        "[引用][ref]",
+        "[标题](url '文字')",
+    ],
+)
+def test_streaming_links_and_images_match_standard_parser(tail):
+    parser = new_card_markdown()
+    reference = Markdown(extensions=["fenced_code", "nl2br", "tables"], output_format="html")
+    prefix = "开头 **加粗**、[详情](https://example.org/) 和 `code`。"
+    for end in range(len(tail) + 1):
+        for definitions in ("", "\n\n[ref]: /hello\n[详情]: /reference\n[图]: /foo.png"):
+            source = prefix + tail[:end] + definitions
+            assert parser.reset().convert(source) == reference.reset().convert(source), source

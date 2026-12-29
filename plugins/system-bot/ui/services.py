@@ -9,6 +9,7 @@ import json
 import mimetypes
 import os
 import re
+import tempfile
 import threading
 import time
 import uuid
@@ -68,7 +69,10 @@ class Services:
         return snapshot
 
     def _snapshot_locked(self) -> dict[str, Any]:
-        snapshot = {
+        return self.project(self._raw_snapshot_locked())
+
+    def _raw_snapshot_locked(self) -> dict[str, Any]:
+        return {
             "state": {
                 "version": 1,
                 "bots": self.data["bots"],
@@ -119,7 +123,6 @@ class Services:
             + sum(len(bot["chat"]) for bot in self.data["bots"])
             + sum(len(room["log"]) for room in self.data["rooms"]),
         }
-        return self.project(snapshot)
 
     def _upload_attachment(self, payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action") or "")
@@ -138,7 +141,7 @@ class Services:
                 "size": size,
                 "mimeType": str(payload.get("mimeType") or mimetypes.guess_type(name)[0] or "application/octet-stream"),
                 "offset": 0,
-                "chunks": [],
+                "file": None,
             }
             return {"id": upload_id}
         upload_id = str(payload.get("id") or "")
@@ -146,10 +149,12 @@ class Services:
         if upload is None:
             raise ValueError("附件上传已过期，请重新选择文件。")
         if action == "cancel":
-            self.uploads.pop(upload_id, None)
+            self._cancel_attachment(upload_id)
             return {"cancelled": True}
         if action == "chunk":
             chunk = str(payload.get("chunk") or "")
+            if len(chunk) > 48_000:
+                raise ValueError("附件数据块顺序或大小无效。")
             try:
                 offset = int(payload.get("offset") or 0)
                 data = base64.b64decode(chunk, validate=True)
@@ -161,23 +166,46 @@ class Services:
                 or upload["offset"] + len(chunk) > ((upload["size"] + 2) // 3) * 4
             ):
                 raise ValueError("附件数据块顺序或大小无效。")
-            upload["chunks"].append(data)
+            # 在目标目录边收边写，完成时只做原子改名。尚未上传数据的请求不占文件句柄。
+            if data:
+                if upload["file"] is None:
+                    root = self.path.parent / "attachments"
+                    root.mkdir(parents=True, exist_ok=True)
+                    upload["file"] = tempfile.NamedTemporaryFile(dir=root, suffix=".tmp", delete_on_close=False)
+                try:
+                    upload["file"].write(data)
+                except OSError:
+                    self._cancel_attachment(upload_id)
+                    raise
             upload["offset"] += len(chunk)
             return {"received": upload["offset"]}
         if action != "finish":
             raise ValueError("未知附件操作。")
-        data = b"".join(upload["chunks"])
-        if len(data) != upload["size"]:
+        stream = upload["file"]
+        if stream is None or stream.tell() != upload["size"]:
             raise ValueError("附件上传未完整，请重新选择文件。")
-        root = self.path.parent / "attachments"
-        root.mkdir(parents=True, exist_ok=True)
         suffix = Path(upload["name"]).suffix[:20]
-        path = root / f"{_id()}{suffix}"
-        temporary = path.with_name(path.name + ".tmp")
-        temporary.write_bytes(data)
-        os.replace(temporary, path)
-        self.uploads.pop(upload_id, None)
-        return {"name": upload["name"], "path": str(path), "size": len(data), "mimeType": upload["mimeType"]}
+        path = Path(stream.name).with_name(f"{_id()}{suffix}")
+        self.uploads.pop(upload_id)
+        with stream:
+            stream.close()
+            os.replace(stream.name, path)
+        return {"name": upload["name"], "path": str(path), "size": upload["size"], "mimeType": upload["mimeType"]}
+
+    def _cancel_attachment(self, upload_id):
+        stream = self.uploads.pop(upload_id)["file"]
+        if stream is not None:
+            with stream:
+                pass
+
+    def close_uploads(self):
+        for key in tuple(self.uploads):
+            try:
+                self._cancel_attachment(key)
+            except OSError as exc:
+                logger.warning("清理 Bot 附件临时文件失败: {}", exc)
+        self.skill_uploads.clear()
+        self.secret_transfers.clear()
 
     def _attachment_preview(self, payload: dict[str, Any]) -> dict[str, str]:
         with self.lock:

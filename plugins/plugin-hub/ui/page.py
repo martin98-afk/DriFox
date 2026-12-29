@@ -520,7 +520,16 @@ class PluginHubPage(WebUIPage):
                 panel = self._panels.get(track_id)
                 if panel:
                     panel._checkpoint()
-                track.session.trash()
+                # Windows 上监听的目录句柄可能阻止重命名。失败时恢复原有监听，保留当前预览。
+                watching = self._watcher.directories() + self._watcher.files() if self._track is track else []
+                if watching:
+                    self._watcher.removePaths(watching)
+                try:
+                    track.session.trash()
+                except Exception:
+                    if watching:
+                        self._watcher.addPaths(watching)
+                    raise
                 self._projects.pop(track_id)
                 if self._track is track:
                     self._watch_track(next(reversed(self._projects.values()), None))

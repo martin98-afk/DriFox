@@ -6,7 +6,10 @@
 
 from __future__ import annotations
 
+import os
 import threading
+from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -74,6 +77,24 @@ class TestQuery:
 
 
 class TestBus:
+    def test_audit_rotation_isolated_per_test_process(self, monkeypatch, tmp_path):
+        from tools.ui_driver import bus
+
+        sink = Mock()
+        monkeypatch.setattr(bus, "logger", sink)
+        monkeypatch.setattr(bus, "_AUDIT_SINK_ADDED", False)
+        monkeypatch.setenv("DRIFOX_DATA_DIR", str(tmp_path))
+        bus._ensure_audit_sink()
+        bus._ensure_audit_sink()
+        sink.add.assert_called_once()
+        assert Path(sink.add.call_args.args[0]) == tmp_path / "logs" / f"ui_driver-{os.getpid()}.log"
+        assert sink.add.call_args.kwargs["rotation"] == "5 MB"
+        # 正常使用工具和独立测试服务仍写入约定的审计文件。
+        monkeypatch.delenv("PYTEST_CURRENT_TEST")
+        monkeypatch.setattr(bus, "_AUDIT_SINK_ADDED", False)
+        bus._ensure_audit_sink()
+        assert sink.add.call_args.args[0] == "logs/ui_driver.log"
+
     def test_not_armed_rejects(self, qtbot):
         from tools.ui_driver import is_armed, setArmed
         from tools.ui_driver.bus import DriverNotArmedError, invoke

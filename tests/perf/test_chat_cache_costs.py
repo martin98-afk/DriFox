@@ -59,7 +59,8 @@ def test_template_turnover():
     cache = OrderedDict()
     total = 0
     for i in range(48):
-        html = f'<div id="content-placeholder"></div><script>// {i:02} {"x" * 300000}</script>'
+        # 脚本会压缩，使用同样大小的主文档验证真实驻留上限。
+        html = f'<style>/*{"x" * 300000}*/</style><div id="content-placeholder"></div><script>// {i:02}</script>'
         page = WebSkeleton(html)
         total += page.payload_bytes
         cache_skeleton(cache, (i,), page, 48)

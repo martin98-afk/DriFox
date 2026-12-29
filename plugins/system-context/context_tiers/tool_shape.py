@@ -59,7 +59,7 @@ class _TextOmit:
         self.template = template
 
 
-def _shrink(value: Any, omissions: List[str], string_limit: int) -> Any:
+def _shrink(value: Any, omissions: List[str] | None, string_limit: int) -> Any:
     """迭代替换长字符串，避免嵌套 JSON 的递归深度限制。"""
     # 每层只保留一个迭代器，宽数组不再同时构造全部子节点的下标和待处理元组。
     # 只改现有键的值，按原始顺序深度优先遍历，保证落盘编号不变。
@@ -76,12 +76,17 @@ def _shrink(value: Any, omissions: List[str], string_limit: int) -> Any:
                 break
             if not isinstance(node, str) or len(node) <= string_limit:
                 continue
-            omissions.append(node[_STR_KEEP:])
             prefix = node[:_STR_KEEP]
             total = len(node)
+            plain = prefix + f"…(共 {total} 字符)"
+            if omissions is None:
+                # 纯预览不需要省略段或路径模板，直接交给标准 JSON 编码器。
+                parent[key] = plain
+                continue
+            omissions.append(node[_STR_KEEP:])
             parent[key] = _TextOmit(
                 len(omissions) - 1,
-                prefix + f"…(共 {total} 字符)",
+                plain,
                 prefix + f"…(共 {total} 字符，其余内容：{{path}})",
             )
         else:
@@ -210,8 +215,7 @@ def shape_json_text(text: str, string_limit: int = _DEFAULT_STRING_OFFLOAD_CHARS
         return _shape_memo.put(text, text) if use_memo else text
     data = loaded[0]
     try:
-        omissions: List[str] = []
-        shaped = _render(_shrink(data, omissions, string_limit), None)
+        shaped = _render(_shrink(data, None, string_limit), None)
     except Exception:
         return _shape_memo.put(text, text) if use_memo else text
     out = shaped if len(shaped) < len(text) else text

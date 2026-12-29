@@ -354,6 +354,72 @@ def compress_data_uri(data_uri: str, max_bytes: int = 5 * 1024 * 1024) -> str:
     return image_utils.compress_data_uri(data_uri, max_bytes)
 
 
+class _VisionBatch:
+    """按压缩后的编码长度保留最长前缀。第一张始终保留，超限后只计省略数。"""
+
+    _IMAGE_LIMIT = 5 * 1024 * 1024
+    _TOTAL_LIMIT = 8 * 1024 * 1024
+
+    def __init__(self) -> None:
+        self.uris: list[str] = []
+        self.omitted = 0
+        self.compressed = 0
+        self._size = 0
+
+    def _accept(self, size: int) -> bool:
+        if self.omitted or (self.uris and self._size + size > self._TOTAL_LIMIT):
+            self.omitted += 1
+            return False
+        self._size += size
+        return True
+
+    def _add_compressed(self, uri: str) -> None:
+        self.compressed += 1
+        if self._accept(len(uri) - uri.index(",") - 1):
+            self.uris.append(uri)
+
+    def add_encoded(self, mime: str, data: str) -> None:
+        if self.omitted:
+            self.omitted += 1
+            return
+        if isinstance(data, str) and len(data) <= self._IMAGE_LIMIT and "," not in mime:
+            if self._accept(len(data)):
+                self.uris.append(f"data:{mime};base64,{data}")
+            return
+
+        uri = f"data:{mime};base64,{data}"
+        size = len(uri) - uri.index(",") - 1
+        if size > self._IMAGE_LIMIT:
+            compressed = compress_data_uri(uri)
+            if compressed != uri:
+                self._add_compressed(compressed)
+                return
+        if self._accept(size):
+            self.uris.append(uri)
+
+    def add_file(self, path: str, mime: str) -> None:
+        import base64
+
+        # 仍核对可读性，读失败的路径不计入省略数。一次只持有一张原图。
+        with open(path, "rb") as stream:
+            if self.omitted:
+                while stream.read(128 * 1024):
+                    pass
+                self.omitted += 1
+                return
+            raw = stream.read()
+        size = ((len(raw) + 2) // 3) * 4
+        if size > self._IMAGE_LIMIT:
+            from ...dependencies import image_utils
+
+            compressed = image_utils.compress_image_bytes(raw)
+            if compressed is not None:
+                self._add_compressed(compressed)
+                return
+        if self._accept(size):
+            self.uris.append(f"data:{mime};base64," + base64.b64encode(raw).decode("ascii"))
+
+
 def _build_deny_message(reason: str) -> str:
     """构造工具被拒绝时的结果文案（模型侧可见）
 
@@ -4373,10 +4439,7 @@ class OpenAIChatWorker(dispatch.Worker):
                                 msg["content"] = existing + _nv_hint
             return False
 
-        # ---- 收集所有可注入的图片 data_uri ----
-        import base64
-
-        data_uris = []
+        batch = _VisionBatch()
 
         for r in tool_results:
             if not isinstance(r, dict) or not r.get("success"):
@@ -4387,7 +4450,7 @@ class OpenAIChatWorker(dispatch.Worker):
             images = tools_results.as_image_list(r.get("image_data"))
             if images:
                 for img in images:
-                    data_uris.append(f"data:{img.get('mime') or 'image/png'};base64,{img['data']}")
+                    batch.add_encoded(str(img.get("mime") or "image/png"), img["data"])
                 logger.debug(f"[Vision] {tool_name} 图片注入(协议B): {len(images)} 张")
                 continue
 
@@ -4420,8 +4483,6 @@ class OpenAIChatWorker(dispatch.Worker):
                             img_path = m.group(1)
             if img_path and os.path.isfile(img_path):
                 try:
-                    with open(img_path, "rb") as f:
-                        img_data = base64.b64encode(f.read()).decode("utf-8")
                     ext = os.path.splitext(img_path)[1].lower()
                     mime_map = {
                         ".png": "image/png",
@@ -4432,38 +4493,16 @@ class OpenAIChatWorker(dispatch.Worker):
                         ".bmp": "image/bmp",
                     }
                     mime = mime_map.get(ext, "image/png")
-                    data_uris.append(f"data:{mime};base64,{img_data}")
+                    batch.add_file(img_path, mime)
                 except Exception as e:
                     logger.warning(f"[Vision] Failed to read screenshot {img_path}: {e}")
 
+        data_uris = batch.uris
         if not data_uris:
             return False
-
-        # ---- 图片大小检查：超过 5MB 的自动压缩，防止 API 400 (media exceeds size limit) ----
-        # 根因：4K 屏截图 PNG 可达 5-12MB，base64 后 7-16MB，超过 MiniMax 等 API 的 10MB 限制。
-        # PyInstaller 环境下因缺少 PIL 等可选库，PNG 略大，更易触发。
-        compressed_count = 0
-        for i, du in enumerate(data_uris):
-            b64_part = du.split(",", 1)[1] if "," in du else ""
-            if len(b64_part) > 5 * 1024 * 1024:  # 5MB 阈值（留余量给 API 10MB 限制）
-                compressed = compress_data_uri(du)
-                if compressed != du:
-                    data_uris[i] = compressed
-                    compressed_count += 1
-        if compressed_count:
-            logger.info(f"[Vision] 已压缩 {compressed_count}/{len(data_uris)} 张图片以避免 API 大小限制")
-
-        # 总量预算：多图（如 bili_frames 6 帧）叠加会超 API 10MB 限制。
-        # 逐张压完仍超限时丢末尾，并在提示文本写明省略数，避免模型幻觉「看到了全部」。
-        _VISION_TOTAL_BUDGET = 8 * 1024 * 1024
-        omitted = 0
-
-        def _b64_len(du: str) -> int:
-            return len(du.split(",", 1)[1]) if "," in du else 0
-
-        while len(data_uris) > 1 and sum(_b64_len(d) for d in data_uris) > _VISION_TOTAL_BUDGET:
-            data_uris.pop()
-            omitted += 1
+        omitted = batch.omitted
+        if batch.compressed:
+            logger.info(f"[Vision] 已压缩 {batch.compressed}/{len(data_uris) + omitted} 张图片以避免 API 大小限制")
         if omitted:
             logger.info(f"[Vision] 总量超预算，已省略末尾 {omitted} 张图片")
 

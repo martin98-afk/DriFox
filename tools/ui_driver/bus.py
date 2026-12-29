@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import itertools
+import os
 import threading
 from typing import Any, Callable, Optional
 
@@ -38,15 +39,21 @@ class DriverTimeoutError(TimeoutError):
 
 
 def _ensure_audit_sink() -> None:
-    """审计日志落 logs/ui_driver.log（幂等；logs/ 目录由主程序保证存在）。"""
+    """审计日志只注册一次。并发离屏测试各自轮转，避免 Windows 文件占用冲突。"""
     global _AUDIT_SINK_ADDED
     if _AUDIT_SINK_ADDED:
         return
-    try:
-        logger.add("logs/ui_driver.log", rotation="5 MB", retention=3, level="DEBUG", enqueue=False)
-    except Exception:  # noqa: BLE001 — sink 添加失败不阻断驱动
-        pass
-    _AUDIT_SINK_ADDED = True
+    with _RLOCK:
+        if _AUDIT_SINK_ADDED:
+            return
+        path = "logs/ui_driver.log"
+        if os.environ.get("PYTEST_CURRENT_TEST") and (root := os.environ.get("DRIFOX_DATA_DIR")):
+            path = os.path.join(root, "logs", f"ui_driver-{os.getpid()}.log")
+        try:
+            logger.add(path, rotation="5 MB", retention=3, level="DEBUG", enqueue=False)
+        except Exception:  # noqa: BLE001 — sink 添加失败不阻断驱动
+            pass
+        _AUDIT_SINK_ADDED = True
 
 
 # ── ARM 总闸 ──

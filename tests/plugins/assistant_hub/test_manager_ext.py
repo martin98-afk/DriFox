@@ -330,3 +330,21 @@ def test_create_tool_publishes_difficulty_for_dispatch(tmp_path, monkeypatch):
     assert created.success
     saved = manager.subagent_store()[0].find("指定档案")
     assert saved.model_profile == "fast-review" and not saved.model_tier
+
+
+def test_default_assistants_written_once_with_final_settings(tmp_path, monkeypatch):
+    writes = []
+    original = m.AssistantManager._write_yaml
+
+    def track(self, assistant):
+        writes.append(assistant.id)
+        original(self, assistant)
+
+    monkeypatch.setattr(m.AssistantManager, "_write_yaml", track)
+    mgr = _fresh_manager(tmp_path)
+    assert writes == ["build", "hanako", "pure", "viper"]
+    mgr = _fresh_manager(tmp_path)
+    assert len(writes) == 4
+    assert mgr.active_id() == "build"
+    assert not mgr.get("viper").memory_enabled and mgr.get("viper").experience_enabled
+    assert all((mgr.root / name / "AGENTS.public.md").is_file() for name in writes)

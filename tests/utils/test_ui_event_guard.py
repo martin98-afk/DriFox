@@ -43,3 +43,38 @@ def test_plain_typing_skips_text_selection(qtbot, monkeypatch):
     for key in (Qt.Key_A, Qt.Key_K, Qt.Key_Enter, Qt.Key_Backspace, Qt.Key_Delete):
         assert not guard.eventFilter(editor, QKeyEvent(QEvent.KeyPress, key, Qt.NoModifier))
     assert not reads
+
+
+def test_observers_stop_and_destroy_while_dispatching(qapp):
+    from PyQt5 import sip
+
+    from plugins.qt_frontend.utils.ui_event_guard import install_event_guard, observe_events
+
+    calls = []
+
+    class Listener(QObject):
+        def eventFilter(self, obj, event):
+            calls.append(self.objectName())
+            if self.objectName() == "second":
+                remove_first()
+                return event.type() == QEvent.User
+            return False
+
+    target = QObject()
+    first, second, base = Listener(), Listener(), Listener()
+    first.setObjectName("first")
+    second.setObjectName("second")
+    base.setObjectName("guard")
+    kinds = (QEvent.User, QEvent.User + 1)
+    install_event_guard(target, QEvent.User, base)
+    remove_first = observe_events(target, kinds, first)
+    remove_second = observe_events(target, kinds, second)
+    QCoreApplication.sendEvent(target, QEvent(QEvent.User + 1))
+    QCoreApplication.sendEvent(target, QEvent(QEvent.User))
+    assert calls == ["second", "second"]
+    sip.delete(second)
+    remove_second()
+    remove_first()
+    QCoreApplication.sendEvent(target, QEvent(QEvent.User))
+    assert calls == ["second", "second", "guard"]
+    assert not target._drifox_event_guards.observers

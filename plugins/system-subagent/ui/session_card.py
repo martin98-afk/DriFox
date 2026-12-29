@@ -632,18 +632,65 @@ class SubAgentSessionCard(BaseSettingsCard):
             str(log.get("result", "") or ""),
         )
 
-    def _merge_thread_logs(
-        self,
-        facade: Any,
-        session_id: str,
-        thread_id: str,
-        logs: List[Dict[str, Any]],
-    ) -> List[Dict[str, Any]]:
-        """读取同一子线程的全部轮次，避免追问后只显示新轮次。"""
-        store = getattr(facade, "thread_store", None)
-        history = getattr(store, "history", None)
-        if not callable(history) or not thread_id:
-            return list(logs or [])
+    @staticmethod
+    def _append_log_event(rows, event, turn):
+        payload = event.get("payload")
+        if event.get("kind") == "input" and isinstance(payload, str):
+            row = {"type": "input", "content": payload}
+        elif event.get("kind") in _LOG_EVENT_TYPES and isinstance(payload, dict):
+            row = dict(payload)
+        else:
+            return
+        if turn:
+            row["turn_id"] = turn
+        rows.append(row)
+
+    def _read_log_delta(self, store, session_id, thread_id, heads):
+        """复用当前卡片已展示的行，保留原来的全线程 50 × 200 条事件上限。"""
+        from weakref import ref
+
+        headers = {row["turn_id"]: row for row in heads}
+        bounds = {turn: (row["first_seq"] or 0, row["last_seq"] or 0) for turn, row in headers.items()}
+        cursor, self._log_cursor = getattr(self, "_log_cursor", None), None
+        after, count = 0, 0
+        by_turn = {turn: [] for turn in headers}
+        if cursor is not None:
+            owner, scope, previous, last, size, groups = cursor
+            if (
+                owner() is store
+                and scope == (session_id, thread_id)
+                and all(
+                    turn in bounds and bounds[turn][0] == start and bounds[turn][1] >= end
+                    for turn, (start, end) in previous.items()
+                )
+                and all(turn in previous or start > last for turn, (start, _) in bounds.items())
+            ):
+                after, count = last, size
+                by_turn.update(groups)
+
+        # 连续轮次按轮查索引，避免每一页都让 SQLite 对其它轮的长正文排序。
+        # 跨轮迟到的日志按全线程序号取页，保持事件截断位置和原始显示顺序。
+        spans = sorted((start, end, turn) for turn, (start, end) in bounds.items() if end > after)
+        if len(spans) > 50 or any(a[1] >= b[0] for a, b in zip(spans, spans[1:])):
+            spans = [(0, max(span[1] for span in spans), "")]
+        for _, end, turn in spans:
+            while after < end and count < 10_000:
+                events = store.log_page(session_id, thread_id, after, end, min(200, 10_000 - count), turn)
+                if not events:
+                    raise ValueError("读取时日志范围发生变化")
+                for event in events:
+                    seq = event["seq"]
+                    if not after < seq <= end:
+                        raise ValueError("事件序号未递增")
+                    owner_turn = event["turn_id"]
+                    self._append_log_event(by_turn[owner_turn], event, owner_turn)
+                    after = seq
+                    count += 1
+        self._log_cursor = (ref(store), (session_id, thread_id), bounds, after, count, by_turn)
+        return headers, by_turn.copy()
+
+    def _read_log_pages(self, store, session_id, thread_id):
+        history = store.history
         headers = {}
         by_turn = {}
         read_headers = getattr(store, "turn_headers", None)
@@ -667,16 +714,41 @@ class SubAgentSessionCard(BaseSettingsCard):
                 page_max = max(page_max, int(event.get("seq", 0) or 0))
                 turn = str(event.get("turn_id") or "")
                 rows = by_turn.setdefault(turn, [])
-                payload = event.get("payload")
-                if event.get("kind") == "input" and isinstance(payload, str):
-                    rows.append({"type": "input", "content": payload})
-                elif event.get("kind") in _LOG_EVENT_TYPES and isinstance(payload, dict):
-                    rows.append(dict(payload))
+                self._append_log_event(rows, event, turn)
             if page_max <= after:
                 break
             after = page_max
             if len(events) < 200:
                 break
+
+        return headers, by_turn
+
+    def _merge_thread_logs(
+        self,
+        facade: Any,
+        session_id: str,
+        thread_id: str,
+        logs: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """读取同一子线程的全部轮次，避免追问后只显示新轮次。"""
+        store = getattr(facade, "thread_store", None)
+        history = getattr(store, "history", None)
+        if not callable(history) or not thread_id:
+            self._log_cursor = None
+            return list(logs or [])
+        # 只有明确提供追加日志边界的存储才复用已读行。旧服务、热替换和异常均保留完整读取路径。
+        read_headers = getattr(store, "log_headers", None)
+        if callable(read_headers) and callable(getattr(store, "log_page", None)):
+            try:
+                heads = read_headers(session_id, thread_id)
+                headers, by_turn = self._read_log_delta(store, session_id, thread_id, heads)
+            except (AttributeError, KeyError, TypeError, ValueError, RuntimeError) as exc:
+                logger.debug(f"[system-subagent] 日志增量读取失败，重新加载: {exc}")
+                self._log_cursor = None
+                headers, by_turn = self._read_log_pages(store, session_id, thread_id)
+        else:
+            self._log_cursor = None
+            headers, by_turn = self._read_log_pages(store, session_id, thread_id)
 
         # task_store 只覆盖当前 turn。按出现次数抵消已经记过的事件，
         # 同一轮的重复输出和各轮同名工具均原样保留。
@@ -684,7 +756,9 @@ class SubAgentSessionCard(BaseSettingsCard):
             return list(logs or [])
         active = (self._task_id or next(reversed(by_turn))) if any(by_turn) else ""
         rows = by_turn.setdefault(active, [])
-        overlap = Counter(self._log_key(log) for log in rows)
+        # 临时任务表可能原位改写或撤回流式尾部，绝不把这部分并入持久事件游标。
+        overlay = []
+        overlap = Counter(self._log_key(log) for log in rows) if logs else Counter()
         for log in logs or []:
             if not isinstance(log, dict):
                 continue
@@ -692,12 +766,14 @@ class SubAgentSessionCard(BaseSettingsCard):
             if overlap[key]:
                 overlap[key] -= 1
             else:
-                rows.append(dict(log))
+                overlay.append(dict(log, turn_id=active) if active else dict(log))
 
         merged = []
         for number, (turn, entries) in enumerate(by_turn.items(), 1):
             if not turn:
                 merged.extend(entries)
+                if not active:
+                    merged.extend(overlay)
                 continue
             header = headers.get(turn, {})
             merged.append({
@@ -705,7 +781,9 @@ class SubAgentSessionCard(BaseSettingsCard):
                 "turn_id": turn,
                 "data": {"number": number, "prompt": header.get("prompt", ""), "status": header.get("status", "")},
             })
-            merged.extend(dict(entry, turn_id=turn) for entry in entries)
+            merged.extend(entries)
+            if turn == active:
+                merged.extend(overlay)
         return merged
 
     # ───────────────────────────────────────────────────────────
@@ -742,6 +820,7 @@ class SubAgentSessionCard(BaseSettingsCard):
         """
         # 重置状态（卡片复用：可能切换到另一个任务）
         self._stop_polling()
+        self._log_cursor = None
         self._save_draft()
         self._task_id = task_id
         self._no_task.hide()
@@ -806,6 +885,7 @@ class SubAgentSessionCard(BaseSettingsCard):
     def clear(self):
         """清除内容，停止轮询，释放 WebEngine 页面与临时文件"""
         self._stop_polling()
+        self._log_cursor = None
         self._task_id = ""
         self._no_task.show()
         self._thread_controls.hide()
@@ -842,6 +922,7 @@ class SubAgentSessionCard(BaseSettingsCard):
         全量重灌不依赖内存态，runJavaScript 三处消费点均有 None 早退守卫。
         """
         self._stop_polling()
+        self._log_cursor = None
         if self._message_card is not None:
             self._message_card.deleteLater()
             self._message_card = None
@@ -898,12 +979,13 @@ class SubAgentSessionCard(BaseSettingsCard):
 
     def _stop_polling(self):
         """停止轮询定时器"""
-        if self._poll_timer is not None:
+        timer, self._poll_timer = self._poll_timer, None
+        if timer is not None:
             try:
-                self._poll_timer.stop()
-            except Exception:
+                timer.stop()
+                timer.deleteLater()
+            except RuntimeError:
                 pass
-            self._poll_timer = None
 
     # ───────────────────────────────────────────────────────────
     # 轮询实时更新

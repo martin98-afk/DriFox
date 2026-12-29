@@ -218,14 +218,16 @@ class StreamScan:
         nl2 = text.rfind("\n\n", max(0, self.n - 1))
         nl2_last = nl2 if nl2 >= 0 else self.nl2_last
         slice_to = self.slice_to
-        if nl2_last >= slice_to:
+        # 短标题后的正文可能连续增长数万字。已有空行仍达不到最短切片时无需反复扫描。
+        has_candidate = nl2_last >= slice_to and nl2_last + 2 - slice_to >= _live_slice_min_chars()
+        if has_candidate:
             slice_to = _slice_to(
                 text, slice_to, tail_cut, svg_cut, chart_fence, backticks, marker, open_pos, long_fence
             )
 
         # ⑦ 本帧实际扫描量（埋点）：各状态机推进起点里最靠前的那个到末尾。
         _svg_from = self.svg_pending[3] if self.svg_pending else self.svg_anchor
-        slice_from = self.slice_to if nl2_last >= self.slice_to else max(0, self.n - 1)
+        slice_from = self.slice_to if has_candidate else max(0, self.n - 1)
         _scanned = size - min(self.fence_line_pos, self.tag_upto, _svg_from, slice_from)
 
         return replace(
@@ -630,13 +632,18 @@ def _slice_to(
     if limit <= base:
         return base
     if fence_marker and fence_open_pos >= 0:
-        # 从当前段开始的第一个围栏仍未闭合。段扫描只认顶格闭栏，围栏状态机
-        # 也一定会认出它。开栏前不足一次切片时，栏内再多空行都不能产生切点。
-        if 0 <= fence_open_pos - base < _live_slice_min_chars():
-            before = text[base:fence_open_pos]
-            if "```" not in before and "~~~" not in before:
-                return base
+        # 开栏之前必须已有足够长且以空行结束的候选段。栏内空行不能形成新切点，
+        # 即使开栏前有很长的介绍文字，也不必每批都从头扫描整段代码。
         limit = min(limit, fence_open_pos)
+        first = base + max(0, _live_slice_min_chars() - 2)
+        # 已有其它标记时，缩进闭栏与段扫描的判定可能不同，仍由完整判定处理。
+        if (
+            fence_open_pos >= base
+            and text.find("\n\n", first, limit) < 0
+            and text.find("```", base, fence_open_pos) < 0
+            and text.find("~~~", base, fence_open_pos) < 0
+        ):
+            return base
     if fence_marker or long_fence or _seg_has_protocol_tag(text, base, limit):
         # 围栏/协议块在场：段级闭合判定交给全量扫描（段级 think 平衡比全文 count
         # 更严，也会检查长围栏的闭合行）。

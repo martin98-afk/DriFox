@@ -263,16 +263,38 @@ class _Prepared(NamedTuple):
     analysis: _ast_guard._SourceAnalysis
     code: CodeType | tuple[CodeType, dict[str, bytes]] | None
     expires: float
+    batch: threading.Event | None = None
 
 
 class _PreparedChild(NamedTuple):
     source: bytes
     code: CodeType | bytes | SyntaxError
     expires: float
+    batch: threading.Event | None = None
 
 
 _pending: dict[Path, _Prepared | _PreparedChild] = {}
 _lock = threading.Lock()
+
+
+@contextmanager
+def startup_compiler(batch: threading.Event):
+    """标记本次首窗预编译。批次结束后不再接收迟到的结果。"""
+    _compiler.batch = batch
+    try:
+        yield
+    finally:
+        _compiler.batch = None
+        close_compiler()
+
+
+def finish_startup(batch: threading.Event) -> None:
+    """只回收首窗未用到的产物，保留同时到达的热更新和其它批次。"""
+    batch.set()
+    with _lock:
+        for path, item in tuple(_pending.items()):
+            if item.batch is batch:
+                del _pending[path]
 
 
 @contextmanager
@@ -380,10 +402,19 @@ def _source_bytes(item: _Prepared | _PreparedChild) -> int:
 
 def _remember(path: Path, item: _Prepared | _PreparedChild) -> None:
     limit = getattr(_compiler, "limit", _MAX_FILES)
+    batch = getattr(_compiler, "batch", None)
     with _lock:
+        if batch is not None:
+            current = _pending.get(path)
+            if batch.is_set() or (current is not None and current.batch is not batch):
+                return
+            item = item._replace(batch=batch)
         _pending.pop(path, None)
         # 仅扩展同批小入口的数量，所有线程共享原有 2 MiB 源码上限。
         used = sum(map(_source_bytes, _pending.values())) + _source_bytes(item)
+        # 预测的 UI 模块不得挤掉即将使用的工具或监听线程的热更新结果。
+        if batch is not None and (len(_pending) >= limit or used > _MAX_PENDING_BYTES):
+            return
         while len(_pending) >= limit or used > _MAX_PENDING_BYTES:
             used -= _source_bytes(_pending.pop(next(iter(_pending))))
         _pending[path] = item
@@ -526,8 +557,11 @@ def prepare_ui_startup(directories) -> None:
     remaining = _MAX_PENDING_BYTES
     slots = _MAX_BATCH_FILES
     folders = []
+    batch = getattr(_compiler, "batch", None)
     with batch_window():
         for directory in directories:
+            if batch is not None and batch.is_set():
+                return
             folder = directory / "ui"
             entry = folder / "__init__.py"
             try:
@@ -550,6 +584,8 @@ def prepare_ui_startup(directories) -> None:
                 return
             try:
                 for path in folder.iterdir():
+                    if batch is not None and batch.is_set():
+                        return
                     if path.suffix != ".py" or path.name == "__init__.py" or not path.stem.isidentifier():
                         continue
                     stamp = path.lstat()

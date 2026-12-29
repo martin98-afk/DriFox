@@ -49,13 +49,14 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
-import json
 import marshal
 import os
 import sys
 import threading
 from pathlib import Path
+from types import CodeType
 from typing import Any, Dict, Optional, Tuple
 
 from loguru import logger
@@ -116,7 +117,17 @@ def _load() -> Dict[str, Any]:
     try:
         import msgspec
 
-        payload = msgspec.json.decode(path.read_bytes())
+        # 只接收一个正常缓存的大小，另留版本、256 个摘要键和 JSON 分隔符的空间。
+        limit = _MAX_ENCODED_BYTES + 64 * 1024
+        with path.open("rb") as stream:
+            size = os.fstat(stream.fileno()).st_size
+            if size > limit:
+                return st["entries"]
+            data = stream.read(size + 1)
+        if len(data) != size:
+            return st["entries"]
+        payload = msgspec.json.decode(data)
+        del data
         if not isinstance(payload, dict):
             return st["entries"]
         # 版本/解释器不匹配 → 整份作废，不做逐条判断
@@ -191,30 +202,38 @@ def get_code(source: str, filename: str) -> Tuple[Any, bool]:
         return compile(source, filename, "exec"), False
     k = _key(source, filename)
     with _lock:
-        return _get_or_compile(source, filename, k)
-
-
-def _get_or_compile(source: str, filename: str, k: str) -> Tuple[Any, bool]:
-    st = _state
-    entries = _load()
-    raw = entries.get(k)
+        entries = _load()
+        raw = entries.get(k)
+        if raw is not None:
+            # 先更新顺序，再在锁外解码。即使中途释放整个批次，局部引用仍然有效。
+            entries[k] = entries.pop(k)
+    del entries  # 只保留正在解码的条目。批次结束后整张旧表可立即释放。
     if raw is not None:
         try:
-            code = marshal.loads(base64.b64decode(raw))
-            # 将本批次命中的模块移到末尾。单纯命中无需触发写盘。
-            entries[k] = entries.pop(k)
-            return code, True
+            # 直接接收 ASCII 字符串，避免 b64decode 先复制一整份编码文本。
+            code = marshal.loads(binascii.a2b_base64(raw, strict_mode=True))
+            if isinstance(code, CodeType) and code.co_filename == filename:
+                return code, True
         except Exception:
-            # 条目损坏：丢弃后重建，绝不放行可疑对象
-            entries.pop(k, None)
+            pass
+        with _lock:
+            if st["entries"].get(k) is raw:
+                del st["entries"][k]
+        del raw
+
+    # 不让大工具的编译及编码阻塞其他插件读取。批次可能已落盘释放，发布时重新取表。
     code = compile(source, filename, "exec")
     try:
-        encoded = base64.b64encode(marshal.dumps(code)).decode("ascii")
-        if len(encoded) > _MAX_ENCODED_BYTES:
+        packed = marshal.dumps(code)
+        if (len(packed) + 2) // 3 * 4 > _MAX_ENCODED_BYTES:
             return code, False
-        entries[k] = encoded
-        _trim_entries(entries)
-        st["dirty"] = True
+        encoded = base64.b64encode(packed).decode("ascii")
+        with _lock:
+            if st is _state and st["enabled"]:
+                entries = _load()
+                entries[k] = encoded
+                _trim_entries(entries)
+                st["dirty"] = True
     except Exception:
         pass
     return code, False
@@ -259,9 +278,21 @@ def _write_entries(entries: dict) -> bool:
     tmp = path.with_suffix(f".{os.getpid()}.tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"schema": _SCHEMA, "pyver": sys.version, "entries": entries}
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(payload, f)
+        import msgspec
+
+        # 保持单个 JSON 文档和原键顺序。按块转义，避免大条目同时持有完整的 str 和 bytes。
+        encode = msgspec.json.encode
+        step = 128 * 1024
+        with tmp.open("wb") as stream:
+            stream.write(encode({"schema": _SCHEMA, "pyver": sys.version})[:-1] + b',"entries":{')
+            for index, (key, value) in enumerate(entries.items()):
+                if index:
+                    stream.write(b",")
+                stream.write(encode(key) + b':"')
+                for start in range(0, len(value), step):
+                    stream.write(memoryview(encode(value[start : start + step]))[1:-1])
+                stream.write(b'"')
+            stream.write(b"}}")
         os.replace(tmp, path)
         return True
     except Exception as e:

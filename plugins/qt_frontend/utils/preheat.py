@@ -133,6 +133,26 @@ def preheat_process_level() -> None:
 
 def open_session_store_async(parent, on_ready: Callable[[], None], on_error: Callable[[], None]) -> None:
     """只在线程中打开 SQLite。插件注册和窗口构建留在 Qt 主线程。"""
+    run_startup_io(
+        parent,
+        _preheat_session_store,
+        on_ready,
+        on_error,
+        name="session-db-open",
+        status="正在检查或升级会话数据库，大型历史库可能需要一些时间…",
+    )
+
+
+def run_startup_io(
+    parent,
+    work: Callable[[], None],
+    on_ready: Callable[[], None],
+    on_error: Callable[[], None],
+    *,
+    name: str,
+    status: str = "",
+) -> None:
+    """串行启动中的单项 I/O。完成信号只投递给仍存活的启动窗口。"""
     from PyQt5.QtCore import QObject, QTimer, pyqtSignal, pyqtSlot
 
     class Startup(QObject):
@@ -151,16 +171,16 @@ def open_session_store_async(parent, on_ready: Callable[[], None], on_error: Cal
     # 接收槽属于 GUI 线程，默认 AutoConnection 会把工作线程发出的信号排入该线程。
     startup.finished.connect(startup.resume)
     timer = QTimer(startup)
-    if hasattr(parent, "set_boot_status"):
+    if status and hasattr(parent, "set_boot_status"):
         timer.setSingleShot(True)
-        timer.timeout.connect(lambda: parent.set_boot_status("正在检查或升级会话数据库，大型历史库可能需要一些时间…"))
+        timer.timeout.connect(lambda: parent.set_boot_status(status))
         timer.start(1000)
 
-    def open_store():
+    def execute():
         try:
-            _preheat_session_store()
+            work()
         except Exception:
-            logger.exception("[Preheat] 会话数据库打开失败")
+            logger.exception("[Preheat] 启动任务 {} 失败", name)
             success = False
         else:
             success = True
@@ -170,4 +190,8 @@ def open_session_store_async(parent, on_ready: Callable[[], None], on_error: Cal
             # 关闭启动窗口后，父对象与接收槽可能已被 Qt 销毁。
             return
 
-    threading.Thread(target=open_store, name="session-db-open", daemon=True).start()
+    try:
+        threading.Thread(target=execute, name=name, daemon=True).start()
+    except RuntimeError:
+        # 线程资源不足时仍可完成原有同步初始化。
+        execute()

@@ -68,6 +68,7 @@ class SessionStore:
         self._db: Optional[DatabaseManager] = None
         self._local = threading.local()
         self._maintenance_stop = threading.Event()
+        self._subagent_cleanup: threading.Thread | None = None
         # 打开时就消费旧标记。极快退出时，维护线程可能还没开始，不能误删新标记。
         self._previous_clean_shutdown = False
         try:
@@ -1276,6 +1277,23 @@ class SessionStore:
 
 
 
+
+    def schedule_subagent_cleanup(self, days: int) -> None:
+        """只捕获当前库的路径和停止信号，窗口和主连接都不交给清理线程。"""
+        with self._instance_lock:
+            if not self.is_initialized or self._maintenance_stop.is_set():
+                return
+            worker = getattr(self, "_subagent_cleanup", None)
+            if worker is not None and worker.is_alive():
+                return
+            worker = threading.Thread(
+                target=SubAgentLogRepository.clean_database,
+                args=(self._db_path, self._maintenance_stop, days),
+                name="SessionStore-subagent-cleanup",
+                daemon=True,
+            )
+            worker.start()
+            self._subagent_cleanup = worker
 
     def clear_old_subagent_tasks(self, days: int = 7) -> int:
         """清理旧子智能体任务"""

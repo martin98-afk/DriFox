@@ -10,6 +10,29 @@ from plugins.tool_runtime.toolkit.registry import ToolRegistry
 from tools.eol_guard import write_text_keep_eol
 
 
+def test_watcher_import_does_not_hold_the_ui_thread(plugin_reload_host, monkeypatch):
+    _, svc = plugin_reload_host
+    started, release = threading.Event(), threading.Event()
+    calls = []
+
+    def delayed_backend(prefixes):
+        calls.append(threading.current_thread())
+        started.set()
+        release.wait(2)
+        raise ImportError("模拟监听库不可用")
+
+    monkeypatch.setattr(svc, "_watch_backend", delayed_backend)
+    try:
+        svc._start_plugin_watcher()
+        assert started.wait(2)
+        assert calls == [svc._plugin_watcher_thread]
+        assert calls[0].is_alive() and calls[0] is not threading.main_thread()
+    finally:
+        release.set()
+        svc._stop_plugin_watcher()
+    assert not calls[0].is_alive()
+
+
 def test_native_watcher_updates_a_tool_without_an_extra_save(plugin_reload_host, monkeypatch, qtbot):
     pm, svc = plugin_reload_host
     name = "watch-live"

@@ -73,7 +73,7 @@ def _token_usage_stats():
 def _image_utils():
     from ..utils import image_utils
 
-    return exports(image_utils, "compress_data_uri", "compress_image_bytes", "revoke_vision_blocks")
+    return exports(image_utils, "compress_data_uri", "compress_image_bytes", "iter_decoded_image", "revoke_vision_blocks")
 
 
 def register(services):

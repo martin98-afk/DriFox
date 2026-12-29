@@ -51,10 +51,11 @@ def read_source(path: Path, limit: int = -1, *, confined: bool = False, private:
             _check_open_path(fd, path)
         if private and opened.st_nlink != 1:
             raise PermissionError(f"隔离服务文件不能有其它硬链接 {path.name}")
-        if limit >= 0 and min(limit, opened.st_size) <= 256 * 1024 + 1:
-            # 清单、入口和预检共用小文件路径。按实际大小多探一个字节，避免为每个入口分配整包预算。
-            size = min(limit, opened.st_size)
-            source = os.read(fd, min(limit, size + 1))
+        size = min(limit, opened.st_size) if limit >= 0 else opened.st_size
+        if size <= 256 * 1024 + 1 and (limit >= 0 or size > 0):
+            # UI 子模块与热更新快照常读完整文件。小文件直接从已验证的句柄读取，
+            # 避免每次创建 BufferedReader。上限允许时多探一个字节，检测并发增长。
+            source = os.read(fd, size + 1 if limit < 0 or limit > size else size)
             if len(source) > size:
                 raise OSError(f"服务文件长度已改变 {path.name}")
             if len(source) < size:

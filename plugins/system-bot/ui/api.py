@@ -2,7 +2,9 @@
 
 import json
 import re
+import tempfile
 from copy import deepcopy
+from itertools import chain
 
 from drifox_zero.sdk import use
 
@@ -63,8 +65,24 @@ def live_rows(target, job, pending=(), changed=None):
 
 
 class Api(Services):
+    def web_state(self, channel):
+        """网页同步读取，借用只读字段直到编码完成，不将可变数据交给调用方。"""
+        with self.lock:
+            if self.c.closed or self.c.fault:
+                raise ValueError(self.c.fault or "Bot 已关闭")
+            view = self._raw_snapshot_locked()
+            state = view["state"]
+            state["jobs"] = [job.copy() for job in state["jobs"]]
+            for key, field in (("bots", "chat"), ("rooms", "log")):
+                state[key] = [dict(t, **{field: t[field].copy()}) for t in state[key]]
+            self._project(view, borrowed=True)
+            data = view if channel == "team.state" else state
+            return json.dumps(dict(ok=True, data=data), ensure_ascii=False)
+
     def project(self, snapshot):
-        view = deepcopy(snapshot)
+        return self._project(deepcopy(snapshot), borrowed=False)
+
+    def _project(self, view, *, borrowed):
         state = view["state"]
         state["selection"] = selection(self.c.current)
         for job in state["jobs"]:
@@ -78,7 +96,14 @@ class Api(Services):
                 live = live_rows(target, turn.job, self.c.pending.get(target["id"], ()))
                 if live:
                     lines(target)[-len(live) :] = live
-            for row in lines(target):
+            rows = lines(target)
+            for i, row in enumerate(rows):
+                if borrowed:
+                    if not (row.get("recoveryId") or "suggestMemory" in row or "aside" in row or row.get("toolEvents")):
+                        continue
+                    row = rows[i] = row.copy()
+                    if row.get("toolEvents"):
+                        row["toolEvents"] = [event.copy() for event in row["toolEvents"]]
                 if row.get("recoveryId") in recoverable and row.get("recoveryId"):
                     row["canRecover"] = True
                 if row.pop("suggestMemory", False):
@@ -242,27 +267,7 @@ class Api(Services):
                 memoryCount=len(self.data["memories"].get("bot:" + t["id"], [])),
             )
         if ch == "team.history.search":
-            q = str(p.get("query", "")).casefold()
-            matches = []
-            for t in [*c.store.targets, *self.data["archives"]]:
-                if p.get("id") and t["id"] != p["id"]:
-                    continue
-                archived = "lines" in t
-                for m in t["lines"] if archived else lines(t):
-                    if q in m["text"].casefold():
-                        matches.append(
-                            dict(
-                                kind=t["kind"] if archived else selection(t)["kind"],
-                                targetId=t["id"],
-                                archived=archived,
-                                name=t["name"],
-                                lineId=m["id"],
-                                text=m["text"],
-                                who=m["who"],
-                                at=m.get("at", ""),
-                            )
-                        )
-            return dict(results=sorted(matches, key=lambda m: m["at"], reverse=True)[:200])
+            return self._search_history(str(p.get("query", "")).casefold(), p.get("id"))
         if ch == "team.transcript":
             key = p.get("id") or p.get("roomId") or p["botId"]
             for t in self.data["archives"]:
@@ -311,6 +316,36 @@ class Api(Services):
                 or str(c.store.workspace),
             )
         return self.management(ch, p)
+
+    def _search_history(self, query, target_id):
+        # 每批只留最新的 200 条。已有命中排在新批前面，稳定排序保留同时间戳的遍历顺序。
+        matches = []
+        for target in chain(self.c.store.targets, self.data["archives"]):
+            if target_id and target["id"] != target_id:
+                continue
+            for row in target["lines"] if "lines" in target else lines(target):
+                if query and query not in row["text"].casefold():
+                    continue
+                matches.append((target, row))
+                if len(matches) == 1024:
+                    matches.sort(key=lambda pair: pair[1].get("at", ""), reverse=True)
+                    del matches[200:]
+        matches.sort(key=lambda pair: pair[1].get("at", ""), reverse=True)
+        return dict(
+            results=[
+                dict(
+                    kind=target["kind"] if "lines" in target else selection(target)["kind"],
+                    targetId=target["id"],
+                    archived="lines" in target,
+                    name=target["name"],
+                    lineId=row["id"],
+                    text=row["text"],
+                    who=row["who"],
+                    at=row.get("at", ""),
+                )
+                for target, row in matches[:200]
+            ]
+        )
 
     def file_wait(self, p):
         import time
@@ -662,13 +697,38 @@ class Api(Services):
             ],
         )
 
+    restore_upload = None
+
+    def close_restore(self):
+        if self.restore_upload is not None:
+            self.restore_upload[1].close()
+            self.restore_upload = None
+
+    def _restore_chunk(self, p):
+        if not self.restore_upload or self.restore_upload[0] != p["id"]:
+            raise ValueError("备份文件无效")
+        # 浏览器按 UTF-16 码元切块，代理对可能分属两个块。仅编码新块，读时统一解码。
+        stream = self.restore_upload[1]
+        if p["offset"] != stream.tell() // 2:
+            raise ValueError("备份分块不连续")
+        chunk = p["chunk"]
+        if self._restore_length + len(chunk) > 32 * 1024**2:
+            raise ValueError("备份文件无效")
+        stream.write(chunk.encode("utf-16-le", "surrogatepass"))
+        self._restore_length += len(chunk)
+        return True
+
     def backup(self, p):
+        action = p.get("action")
+        if action == "chunk":
+            return self._restore_chunk(p)
         root = self.path.parent / "backups"
         root.mkdir(exist_ok=True)
         pending = root / "pending.json"
-        action = p.get("action")
         if action in ("export", "create"):
-            doc = deepcopy(self.data)
+            # 同步导出只会移除顶层字段与各 Bot 的授权，聊天和归档内容只读。
+            doc = self.data.copy()
+            doc["bots"] = [t.copy() for t in doc["bots"]]
             # 不把密钥引用、连接器环境变量及本机工具授权带到其他设备。
             for field in ("secrets", "github", "mcpServers", "extensions"):
                 doc.pop(field, None)
@@ -681,20 +741,22 @@ class Api(Services):
             write_json(root / (uid() + ".json"), record)
         if action == "cancel":
             pending.unlink(missing_ok=True)
+            self.close_restore()
         if action == "begin":
             upload = uid()
-            self.restore_upload = (upload, "")
+            self.close_restore()
+            self.restore_upload = (upload, tempfile.SpooledTemporaryFile(max_size=256 * 1024))
+            self._restore_length = 0
             return {"id": upload}
-        if action in {"chunk", "preview", "commit"}:
-            key, text = self.restore_upload
-            if key != p["id"] or len(text) > 32 * 1024**2:
+        if action in {"preview", "commit"}:
+            if not self.restore_upload or self.restore_upload[0] != p["id"]:
                 raise ValueError("备份文件无效")
-            if action == "chunk":
-                if p["offset"] != len(text.encode("utf-16-le")) // 2:
-                    raise ValueError("备份分块不连续")
-                self.restore_upload = (key, text + p["chunk"])
-                return True
-            doc = json.loads(text)
+            stream = self.restore_upload[1]
+            stream.seek(0)
+            try:
+                doc = json.loads(stream.read().decode("utf-16-le"))
+            finally:
+                stream.seek(0, 2)
         elif action == "restore":
             doc = json.loads(next(path for path in root.glob("*.json") if path.stem == p["id"]).read_bytes())
         else:
@@ -723,4 +785,6 @@ class Api(Services):
         for task in team["schedules"]:
             task.update(enabled=False, status="paused")
         write_json(pending, team)
+        if action == "commit":
+            self.close_restore()
         return True

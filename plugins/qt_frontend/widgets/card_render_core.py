@@ -1427,23 +1427,23 @@ class ChartPrefix:
         self.tags = tuple(_registered_tag_names_safe())
         self._waiting: tuple[str, int, tuple, int] | None = None
 
-    def remember_svg(self, text: str, cut: int) -> bool:
-        """只保留已确认的 SVG 开头。包尾的 <svg 仍可能变成其他标签。"""
+    def remember_svg(self, text: str, cut: int, verified: int = 0) -> bool:
+        """只保留确定的 SVG 开头。已有的图表边界之前不必重扫。"""
         if os.environ.get("DRIFOX_STREAM_SCAN", "1").strip().lower() in ("0", "false", "no"):
-            return False
-        # 已切分图表后的正文若还含标签，前一条未闭合属性可能吞入当前标签，交给全量路径。
-        if text.find("<", sum(map(len, self.parts)), cut) >= 0:
             return False
         mark = _SVG_STREAM_MARK.match(text, cut)
         if mark is None or mark.end() == len(text) or mark.group().lstrip().lower() != "<svg":
             return False
-        _, state, pos = _advance_svg_body(text, _SVG_BODY_INITIAL, cut)
-        if not state:
+        # 从已验证边界检查，避免前面未闭合的属性引号吞入当前标签。
+        from .stream_scan import _advance_svg
+
+        _, pending, _ = _advance_svg(text, (), verified)
+        if not pending or pending[:2] != ("svg", cut):
             return False
-        self._waiting = (text, cut, state, pos)
+        self._waiting = (text, cut, pending[2], pending[3])
         return True
 
-    def split(self, text: str):
+    def split(self, text: str, *, pending_only: bool = False):
         # 闭合围栏可能被下一批追加的字符重新打开。仅当后接换行或仍在末尾时复用。
         start = 0
         tags = tuple(_registered_tag_names_safe())
@@ -1470,6 +1470,9 @@ class ChartPrefix:
                     self._waiting = (text, cut, state, pos)
                     return self.parts, text[start:cut], len(text) - cut
 
+        if pending_only:
+            # 非共享画布只复用仍在接收的图表，完成、改写或语法不确定时重新解析全文。
+            return None
         tail = text[start:]
         ends = []
         visible = _svg_stream_prefix(tail, chart_ends=ends)
@@ -1482,7 +1485,7 @@ class ChartPrefix:
             self.parts.append(visible[cursor:end])
             cursor = end
         if len(visible) < len(tail):
-            self.remember_svg(text, start + len(visible))
+            self.remember_svg(text, start + len(visible), start)
         return self.parts, visible[cursor:], len(tail) - len(visible)
 
 

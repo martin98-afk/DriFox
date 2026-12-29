@@ -43,9 +43,18 @@ def _create_floating_card(widget_class, parent):
     existing = set(parent.children())
     try:
         return widget_class(parent=parent)
-    except Exception:
+    except Exception as exc:
+        # 工厂导入失败时没有卡片。构造中断时只撤走异常栈上的新实例，保留同期创建的其它子控件。
+        partial = set()
+        if not isinstance(widget_class, type):
+            tb = exc.__traceback__
+            while tb is not None:
+                if tb.tb_frame.f_code.co_name == "__init__":
+                    partial.add(id(tb.tb_frame.f_locals.get("self")))
+                tb = tb.tb_next
         for widget in parent.findChildren(QWidget, options=Qt.FindDirectChildrenOnly):
-            if widget not in existing and isinstance(widget, widget_class):
+            matches = isinstance(widget, widget_class) if isinstance(widget_class, type) else id(widget) in partial
+            if widget not in existing and matches:
                 widget.hide()
                 widget.setParent(None)
                 QWidget.deleteLater(widget)
@@ -529,7 +538,7 @@ class FloatingCardInfo:
 
     plugin_name: str
     card_id: str
-    widget_class: type
+    widget_class: type | Callable[..., Any]
     container: str
     title: str = ""
     default_visible: bool = False
@@ -1954,7 +1963,7 @@ class UIPluginRegistry:
         self,
         plugin_name: str,
         card_id: str,
-        widget_class: type,
+        widget_class: type | Callable[..., Any],
         container: str,
         title: str = "",
         default_visible: bool = False,
@@ -1968,7 +1977,7 @@ class UIPluginRegistry:
         Args:
             plugin_name: 所属插件名
             card_id: 卡片唯一 ID
-            widget_class: QWidget 子类
+            widget_class: QWidget 子类或接受 parent 关键字的控件工厂
             container: "top" | "bottom" | "left" | "right" | "full" | "completion"
                        completion 挂在当前对话的输入框上方，与 / 和 @ 互斥。
                        （Tab 模式下卡片挂在 Tab 窗口级全局容器的对应方位；

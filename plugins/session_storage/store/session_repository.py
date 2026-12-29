@@ -8,6 +8,7 @@
 import copy
 import hashlib
 from collections import OrderedDict
+from compression import zstd
 from datetime import datetime
 from pathlib import Path
 from sys import getsizeof
@@ -327,36 +328,61 @@ def _light_msg_fingerprint(msg: Any) -> tuple:
     ))
 
 
+# 只记编码内容到原图文件名的映射，跨会话复用时仍逐次检查目标路径。
+_IMAGE_STEMS: OrderedDict[bytes, str] = OrderedDict()
+_IMAGE_STEMS_LOCK = RLock()
+
+
 def _persist_inline_image(url: str, out_dir: Path, saved: dict[tuple[str, bytes], str]) -> tuple[str, str]:
-    """临时解码缓冲只存活一张图，成功发布后仅缓存文件名。"""
-    import base64
+    """流式写入并计算旧版文件名，不保留原图和编码副本。"""
     import os
     import tempfile
 
+    from ..utils.image_utils import _decoded_digest, iter_decoded_image
+
     header_end = url.index(",")
     meta = url[5:header_end]
-    payload = url[header_end + 1 :].encode("ascii")
-    key = (meta, hashlib.sha256(payload).digest())
-    name = saved.get(key)
-    if name is None:
-        raw = base64.b64decode(payload)
-        del payload
-        ext = ".png" if "png" in meta else (".jpg" if "jpeg" in meta or "jpg" in meta else ".bin")
-        name = hashlib.sha1(raw).hexdigest()[:16] + ext
-        target = out_dir / name
-        if not target.exists():
+    offset = header_end + 1
+    digest = hashlib.sha256()
+    step = 128 * 1024
+    for start in range(offset, len(url), step):
+        digest.update(url[start : start + step].encode("ascii"))
+    fingerprint = digest.digest()
+    key = (meta, fingerprint)
+    if key in saved:
+        return saved[key], meta
+    ext = ".png" if "png" in meta else (".jpg" if "jpeg" in meta or "jpg" in meta else ".bin")
+    with _IMAGE_STEMS_LOCK:
+        stem = _IMAGE_STEMS.get(fingerprint)
+        if stem:
+            _IMAGE_STEMS.move_to_end(fingerprint)
+    if not stem or not (out_dir / (stem + ext)).exists():
+        try:
             out_dir.mkdir(parents=True, exist_ok=True)
-            # 每个写入者独占临时文件，并发保存相同截图也只发布完整内容。
-            tmp = tempfile.NamedTemporaryFile(dir=out_dir, suffix=".tmp", delete=False)
-            try:
-                with tmp:
-                    tmp.write(raw)
+            # 各写入者独占临时文件，完整解码、落盘并关闭句柄后才能发布。
+            with tempfile.NamedTemporaryFile(dir=out_dir, suffix=".tmp", delete_on_close=False) as tmp:
+                raw_digest = hashlib.sha1()
+                for chunk in iter_decoded_image(url, offset):
+                    raw_digest.update(chunk)
+                    tmp.write(chunk)
+                stem = raw_digest.hexdigest()[:16]
+                target = out_dir / (stem + ext)
+                if not target.exists():
                     tmp.flush()
                     os.fsync(tmp.fileno())
-                os.replace(tmp.name, target)
-            finally:
-                Path(tmp.name).unlink(missing_ok=True)
-        saved[key] = name
+                    tmp.close()
+                    os.replace(tmp.name, target)
+        except OSError:
+            # 旧会话目录可能只读，已有文件仍可引用。
+            stem = stem or _decoded_digest(url, offset)
+            if not (out_dir / (stem + ext)).exists():
+                raise
+        with _IMAGE_STEMS_LOCK:
+            _IMAGE_STEMS[fingerprint] = stem
+            if len(_IMAGE_STEMS) > 256:
+                _IMAGE_STEMS.popitem(last=False)
+    name = stem + ext
+    saved[key] = name
     return name, meta
 
 
@@ -742,9 +768,29 @@ def extract_last_user_ts_from_log(conn, session_id: str, head: int) -> str:
 
 
 class _PackedSnapshot(NamedTuple):
-    """大对象的完整 JSON 快照。与只含轻量正文的规范化 bytes 明确区分。"""
+    """大对象快照。轻量正文与完整消息分开判等，预算仍按原始 JSON 字节计算。"""
 
-    raw: bytes
+    payload: bytes
+    compressed: bool = False
+    light: bool = False
+
+    @property
+    def raw(self) -> bytes:
+        return zstd.decompress(self.payload) if self.compressed else self.payload
+
+
+def _snapshot_bytes(raw: bytes, *, light: bool = False) -> bytes | _PackedSnapshot:
+    # 大工具结果常有重复的键、路径和代码。压缩收益有限时保留原字节，避免每次保存都解压。
+    if len(raw) >= 16 * 1024:
+        packed = zstd.compress(raw, 1)
+        if len(packed) <= len(raw) // 2:
+            return _PackedSnapshot(packed, compressed=True, light=light)
+    compact = memoryview(raw).tobytes()
+    return compact if light else _PackedSnapshot(compact)
+
+
+def _light_snapshot(value) -> bool:
+    return isinstance(value, bytes) or (isinstance(value, _PackedSnapshot) and value.light)
 
 
 def _clone_snapshot(value: Any, room: list[int]) -> Any:
@@ -942,7 +988,12 @@ class SessionRepository:
             indices = pending.pop(key)
             first = indices[0]
             previous = old[first] if first < len(old) and digests[first] == key else None
-            original = previous if isinstance(previous, bytes) else message_log.canonical_bytes(deserialize(body))
+            if isinstance(previous, bytes):
+                original = previous
+            elif isinstance(previous, _PackedSnapshot) and previous.light:
+                original = previous.raw
+            else:
+                original = message_log.canonical_bytes(deserialize(body))
             extra = None
             for index in indices:
                 msg = messages[index]
@@ -1036,11 +1087,11 @@ class SessionRepository:
             previous = old[i] if i < len(old) else None
             key = reused.get(i)
             if key is not None:
-                unchanged = isinstance(previous, bytes) and digests[i] == key
+                unchanged = _light_snapshot(previous) and digests[i] == key
             elif previous is None or i in reused:
                 unchanged = False
             elif isinstance(previous, _PackedSnapshot):
-                unchanged = orjson.dumps(msg) == previous.raw
+                unchanged = not previous.light and orjson.dumps(msg) == previous.raw
             else:
                 unchanged = msg == previous
 
@@ -1060,12 +1111,12 @@ class SessionRepository:
                 saved = previous
             elif key is not None:
                 # orjson 的短 bytes 也可能持有数 KiB 的分配。仅首次驻留时复制有效字节。
-                saved = memoryview(raw).tobytes()
+                saved = _snapshot_bytes(raw, light=True)
             else:
                 saved = _clone_snapshot(msg, [_SNAPSHOT_ITEMS])
                 if saved is _PACK_AS_BYTES:
                     # 快照本身只判相等，跳过键排序。变更后仍按规范化 JSON 计算摘要。
-                    saved = _PackedSnapshot(memoryview(orjson.dumps(msg)).tobytes())
+                    saved = _snapshot_bytes(orjson.dumps(msg))
             remaining -= size
             snapshot.append(saved)
             weights.append(size)

@@ -39,12 +39,19 @@ CACHE_INVALIDATE = "invalidate"  # 破坏前缀，cache 失效
 TIER_FAILURE_LIMIT = 2
 
 
-def user_text(message: dict, content: str) -> str:
-    """与 Chat 序列化共享的附加上下文拼接规则，保持参数插入顺序。"""
+def user_text_parts(message: dict) -> tuple[str, ...]:
+    """按发送顺序取附加上下文。增量计量只需快照各段，无需复制拼接后的全文。"""
     params = message.get("params")
     if message.get("role") != "user" or not isinstance(params, dict) or not params:
+        return ()
+    return tuple(str(v[1]) for v in params.values() if isinstance(v, (tuple, list)) and len(v) > 1)
+
+
+def user_text(message: dict, content: str) -> str:
+    """与 Chat 序列化共享的附加上下文拼接规则，保持参数插入顺序。"""
+    parts = user_text_parts(message)
+    if not parts:
         return content
-    parts = [str(v[1]) for v in params.values() if isinstance(v, (tuple, list)) and len(v) > 1]
     return "\n\n".join(p for p in (*parts, content) if p)
 
 
@@ -56,6 +63,46 @@ def needs_tool_projection(message: Dict[str, Any]) -> bool:
 def prefix_digest(messages: list[dict], count: int) -> str:
     """校验摘要覆盖的原文。忽略时间、头像、耗时等 UI 后补字段，编辑正文或工具调用必失效。"""
     return prefix_digests(messages, {count})[count]
+
+
+_CHECKPOINT_CHUNK = 64 * 1024
+
+
+def _update_large_field(update, encode, value, depth: int = 0) -> None:
+    """沿用检查点的 JSON 字节格式。大图、长正文及附加上下文只暂存一段转义结果。"""
+    if type(value) is str and len(value) > _CHECKPOINT_CHUNK:
+        # ensure_ascii=False 按码点转义，分段间没有状态。双引号只在整串首尾写入。
+        import orjson
+
+        update(b'"')
+        for start in range(0, len(value), _CHECKPOINT_CHUNK):
+            piece = value[start : start + _CHECKPOINT_CHUNK]
+            try:
+                quoted = orjson.dumps(piece)
+            except orjson.JSONEncodeError:
+                # 孤立代理码点沿用原来的 UnicodeEncodeError。
+                quoted = encode(piece).encode("utf-8")
+            update(memoryview(quoted)[1:-1])
+        update(b'"')
+    elif depth < 6 and type(value) in (tuple, list):
+        update(b"[")
+        for index, item in enumerate(value):
+            if index:
+                update(b", ")
+            _update_large_field(update, encode, item, depth + 1)
+        update(b"]")
+    elif depth < 6 and type(value) is dict and all(type(k) is str for k in value):
+        update(b"{")
+        for index, key in enumerate(sorted(value)):
+            if index:
+                update(b", ")
+            update(encode(key).encode("utf-8"))
+            update(b": ")
+            _update_large_field(update, encode, value[key], depth + 1)
+        update(b"}")
+    else:
+        # 非字符串键、自定义对象和更深的嵌套仍由原编码器负责转换与循环引用检查。
+        update(encode(value).encode("utf-8"))
 
 
 def prefix_digests(messages: list[dict], offsets: set[int]) -> dict[int, str]:
@@ -89,7 +136,17 @@ def prefix_digests(messages: list[dict], offsets: set[int]) -> dict[int, str]:
         params = msg.get("params")
         if role == "user" and isinstance(params, dict) and params:
             fields += (list(params.items()),)
-        digest.update(encode(fields).encode("utf-8"))
+        content = fields[1]
+        reasoning = fields[6]
+        if (
+            isinstance(content, (list, dict))
+            or (isinstance(content, str) and len(content) > _CHECKPOINT_CHUNK)
+            or (isinstance(reasoning, str) and len(reasoning) > _CHECKPOINT_CHUNK)
+            or (role == "user" and isinstance(params, dict) and params)
+        ):
+            _update_large_field(digest.update, encode, fields)
+        else:
+            digest.update(encode(fields).encode("utf-8"))
         if i + 1 in offsets:
             results[i + 1] = digest.hexdigest()
     return results

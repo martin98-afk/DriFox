@@ -13,7 +13,7 @@ from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
 
-from benchmarks.harness.local_model import endpoint, require
+from benchmarks.harness.local_model import endpoint, isolated_backend, require
 from tools.eol_guard import write_text_keep_eol
 
 FILES = {
@@ -223,18 +223,14 @@ def run(base, case, model, client, *, tokenizer=None, opencode=False, max_reques
     from loguru import logger
     from PyQt5.QtWidgets import QApplication
 
-    from plugins.cli.entry import _init_headless_backend
     from plugins.cli.cli_oneshot import run_oneshot
 
     logger.remove()
     app = QApplication([])
     trial = Trial(base, case, model, client, tokenizer=tokenizer, opencode=opencode, max_requests=max_requests)
     task, expected = CASES[case]
-    with endpoint() as server:
+    with endpoint() as server, isolated_backend(work, server) as backend:
         server.scenario = trial
-        backend = _init_headless_backend(
-            str(work), model_override="local-test", api_base_override=server.url, api_key_override="local-test"
-        )
         args = SimpleNamespace(
             oneshot=task,
             output_schema=None,

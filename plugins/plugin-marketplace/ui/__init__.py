@@ -38,12 +38,11 @@ def sync_sidebar_badge_count(n: int) -> None:
         if str(metadata.get("sidebar_badge") or "") == badge:
             return
         metadata["sidebar_badge"] = badge
-        from .page import MarketplacePage
 
         reg.register_floating_card(
             plugin_name="plugin-marketplace",
             card_id="plugin-marketplace",
-            widget_class=MarketplacePage,
+            widget_class=info.widget_class,
             container="full",
             title="插件市场",
             default_visible=False,
@@ -74,19 +73,23 @@ def notify_auto_update_done(updated: int, failed: int, summary: str) -> None:
         logger.debug(f"[Marketplace] 自动更新通知 UI 失败: {e}")
 
 
+def _create_page(parent=None):
+    from .page import MarketplacePage
+
+    return MarketplacePage(parent=parent)
+
+
 def register_ui(registry):
     """注册 plugin-marketplace 的 UI 组件"""
     global ui_registry
     ui_registry = registry
-
-    from .page import MarketplacePage
 
     # 注册浮动卡片（自动注册对应命令 /plugin-marketplace）
     # container="full"：完整覆盖对话区（与系统配置卡片一致，走覆盖层）
     registry.register_floating_card(
         plugin_name="plugin-marketplace",
         card_id="plugin-marketplace",
-        widget_class=MarketplacePage,
+        widget_class=_create_page,
         container="full",
         title="插件市场",
         default_visible=False,

@@ -6,7 +6,7 @@ import io
 import json
 import operator
 import re
-from itertools import takewhile
+from itertools import islice, takewhile
 from typing import Dict, Tuple
 
 _PATH_KEY_PATTERN = re.compile(r'"(?:path|file_path|file|target)"\s*:\s*"([^"]*)')
@@ -22,7 +22,8 @@ _EDIT_FIELDS = {
     "text": "text",
 }
 _LINE_FIELDS = {"write": {"content": "text"}, "edit": _EDIT_FIELDS, "multi_edit": _EDIT_FIELDS}
-_ENDINGS = tuple("\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029")
+_LINE_BREAKS = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+_ENDINGS = tuple(_LINE_BREAKS)
 
 
 def _range_size(item: dict) -> int:
@@ -38,30 +39,36 @@ def _range_size(item: dict) -> int:
 
 def _changed_lines(before: list[str], text: str, partial: bool) -> tuple[int, int]:
     """对齐上下文。新串未闭合时，未收到的原文尾部还不能判为删除。"""
-    after = text.splitlines()
+    return _row_diff(before, text.splitlines(), text, partial)
+
+
+def _row_diff(before: list[str], after: list[str], text: str, partial: bool) -> tuple[int, int]:
     if not before:
         return len(after), 0
     # 长文件大多只改中间数行。先跳过相同前缀，避免重复行触发全表匹配。
-    start = len(list(takewhile(bool, map(operator.eq, before, after))))
+    start = sum(takewhile(bool, map(operator.eq, before, after)))
     if start == min(len(before), len(after)):
         return len(after) - start, 0 if partial else len(before) - start
+    stop = len(after)
     if partial and not text.endswith(_ENDINGS):
         # 半行可能是下一行上下文。前缀相同的部分不应在每个词元上闪现 +1。
         last = after[-1]
-        if last not in before and any(line.startswith(last) for line in before):
-            after.pop()
-            if len(after) == start:
+        if last not in before and (
+            (stop <= len(before) and before[stop - 1].startswith(last)) or any(line.startswith(last) for line in before)
+        ):
+            stop -= 1
+            if stop == start:
                 return 0, 0
     # 覆盖写入常在同一位置恢复原文。末尾连续三行已对齐时跳过尚未输入的原文。
-    aligned = start + 3 <= len(after) <= len(before) and before[len(after) - 3 : len(after)] == after[-3:]
-    end = len(after) if partial and aligned else len(before)
-    old, new = before[start:end], after[start:]
-    # 半截文本的最后一个 } 或空行也可能恰好出现在文件末尾，不能倒着匹配到那里。
+    aligned = partial and start + 3 <= stop <= len(before) and before[stop - 3 : stop] == after[stop - 3 : stop]
+    end = stop if aligned else len(before)
+    # 不复制共同的前后缀。半截文本只在已经重新对齐时才允许倒着匹配。
     suffix = 0
     if not partial or aligned:
-        suffix = len(list(takewhile(bool, map(operator.eq, reversed(old), reversed(new)))))
-        if suffix:
-            old, new = old[:-suffix], new[:-suffix]
+        left = islice(reversed(before), len(before) - end, len(before) - start)
+        right = islice(reversed(after), len(after) - stop, len(after) - start)
+        suffix = sum(takewhile(bool, map(operator.eq, left, right)))
+    old, new = before[start : end - suffix], after[start : stop - suffix]
     matches = difflib.SequenceMatcher(None, old, new).get_matching_blocks()
     same = sum(block.size for block in matches)
     # 最后一块是哨兵。只有已经对齐的下一段上下文，才能确认它之前的缺行。
@@ -111,6 +118,38 @@ _NUMBER = re.compile(r"-?[0-9]+")
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
 
 
+class _ProgressRows:
+    """只在正在接收的一个字符串内复用完整行。末行可能跨包补字或补 LF。"""
+
+    def __init__(self):
+        self._old: list[str] | None = None
+        self._rows: list[str] = []
+        self._offset = 0
+
+    def compare(self, before: list[str] | str, text: str) -> tuple[int, int]:
+        if isinstance(before, str):
+            # 同一 newString 内，先前已解析的 oldString 不会变化。
+            if self._old is None:
+                self._old = before.splitlines()
+            before = self._old
+
+        rows = self._rows
+        tail = text[self._offset :].splitlines(keepends=True)
+        for part in tail[:-1]:
+            line = part.rstrip(_LINE_BREAKS)
+            index = len(rows)
+            # 长文件覆盖写入通常只改了几行。相同行直接引用快照中的原字符串。
+            rows.append(before[index] if index < len(before) and line == before[index] else line)
+        self._offset = len(text) - len(tail[-1]) if tail else len(text)
+        if not tail:
+            return _row_diff(before, rows, text, True)
+        rows.append(tail[-1].rstrip(_LINE_BREAKS))
+        try:
+            return _row_diff(before, rows, text, True)
+        finally:
+            rows.pop()
+
+
 class StreamingLineCounter:
     """每个调用只解析新增片段。有快照时在推送帧合并批量编辑，普通写入仅增量计数。"""
 
@@ -131,6 +170,8 @@ class StreamingLineCounter:
         self._add = self._deleted = 0
         self._tail = ""
         self._written = 0
+        self._progress: _ProgressRows | None = None
+        self._has_surrogates = False
 
     @staticmethod
     def supports(tool_name: str) -> bool:
@@ -199,11 +240,24 @@ class StreamingLineCounter:
                 )
         add, deleted = self._combined or (self._add, self._deleted)
         before = self._original(item) if "text" in item or _range_size(item) else None
-        plus, minus = _item_lines(item, pending, before)
+        # 只复用仍在追加的字段。乱序键、删除、别名覆盖和最终统计沿用逐项入口。
+        if pending == "newString" and "oldString" in item:
+            source = item["oldString"]
+        elif pending == "text" and "oldString" not in item and item.get("action") != "delete":
+            source = before
+        else:
+            source = None
+        if source is not None:
+            if self._progress is None:
+                self._progress = _ProgressRows()
+            plus, minus = self._progress.compare(source, item[pending])
+        else:
+            plus, minus = _item_lines(item, pending, before)
         return add + plus, deleted + minus
 
     def _start_string(self) -> None:
         self._in_string = True
+        self._has_surrogates = False
         self._value = io.StringIO()
         key = self._key
         self._field = ""
@@ -221,7 +275,7 @@ class StreamingLineCounter:
 
     def _string_value(self) -> str:
         value = self._value.getvalue()
-        if not value.isascii() and _SURROGATE.search(value):
+        if self._has_surrogates and value:
             # 与 json.loads 一样合并 \\uD83D\\uDE00，切片刚好落在代理对中间时等下一段。
             if self._in_string and 0xD800 <= ord(value[-1]) <= 0xDBFF:
                 value = value[:-1]
@@ -238,6 +292,7 @@ class StreamingLineCounter:
         field = self._field
         if part == '"':
             self._in_string = False
+            self._progress = None
             if field == "key":
                 self._key = self._value.getvalue()
             elif field in ("path", "ref", "correction_ref"):
@@ -252,6 +307,8 @@ class StreamingLineCounter:
                 self._written += len((self._tail + part).splitlines()) - bool(self._tail)
                 self._tail = part[-1]
             else:
+                if not self._has_surrogates and not part.isascii() and _SURROGATE.search(part):
+                    self._has_surrogates = True
                 self._value.write(part)
         return match.end()
 

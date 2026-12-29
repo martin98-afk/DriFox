@@ -705,6 +705,30 @@ def _decode_frame_notice(payload):
                 native_rows=bool(native), canvas=True)
 
 
+_PACKET_BUDGET_NS = 4_000_000
+
+
+def _defer_packets(owner, callback):
+    """每个宿主最多挂起一次续读，Qt 销毁宿主时一并取消。"""
+    if sip.isdeleted(owner):
+        return
+    timer = owner.__dict__.get("_packet_timer")
+    if timer is None:
+        timer = owner._packet_timer = QTimer(owner)
+        timer.setSingleShot(True)
+        timer.timeout.connect(callback)
+    timer.start(0)
+
+
+def _take_packet(buffer: bytearray, start: int, end: int, pixels: bool):
+    """大像素包移交原缓冲区，只复制较短的尾包。回调重入时使用新的接收区。"""
+    if pixels and end - start >= 256 * 1024 and len(buffer) - end < end - start:
+        return memoryview(buffer)[start:end], buffer[end:]
+    payload = buffer[start:end]
+    del buffer[:end]
+    return payload, buffer
+
+
 class _ChatServoProcess(_ServoProcess):
     _header = struct.Struct("<IIII")
     # 插件网页常开开关关：最后一个视图卸下后留一段复用窗口，避免每次重开都
@@ -916,15 +940,27 @@ class _ChatServoProcess(_ServoProcess):
                 view._process_error(error)
 
     def _on_finished(self, code, status):
+        if (timer := self.__dict__.get("_packet_timer")) is not None and timer.isActive():
+            timer.stop()
+            self._route_packets(finishing=True)
+        self.buffer.clear()
         for view in self._live_views():
             view._page_created = view._ready = False
             view._screenshot_id = None
             view._stderr = self.stderr
             view._finished(code, status)
 
-    def _route_packets(self):
+    def _route_packets(self, *, finishing=False):
+        if (timer := self.__dict__.get("_packet_timer")) is not None and timer.isActive():
+            return
         self.buffer.extend(self.readAllStandardOutput())
+        deadline = time.perf_counter_ns() + _PACKET_BUDGET_NS
+        first = True
         while len(self.buffer) >= self._header.size:
+            if not first and not finishing and time.perf_counter_ns() >= deadline:
+                _defer_packets(self, self._route_packets)
+                return
+            first = False
             view_id, length, width, height = self._header.unpack_from(self.buffer)
             if length > ServoView._max_bytes or ((width or height) and
                     (not width or not height or width * height * 4 != length)):
@@ -940,8 +976,7 @@ class _ChatServoProcess(_ServoProcess):
                 # 快速切页后仍可能收到已经关闭的视图帧，直接跳过，避免复制整帧。
                 del self.buffer[:end]
                 continue
-            payload = self.buffer[self._header.size:end]
-            del self.buffer[:end]
+            payload, self.buffer = _take_packet(self.buffer, self._header.size, end, bool(width))
             try:
                 if width:
                     view._receive_pixels(payload, width, height)
@@ -1124,7 +1159,7 @@ class ServoView(QWidget):
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
 
-    def setHtml(self, html: str):
+    def setHtml(self, html: str | bytes):
         if self._closed or sip.isdeleted(self._process) or self._process.retiring:
             return
         if self._remote:
@@ -1133,7 +1168,7 @@ class ServoView(QWidget):
             self.clear()
             return
         document = QTemporaryFile(QDir(self._profile.path()).filePath("document-XXXXXX.html"), self if self._view_id else self._process)
-        content = html.encode("utf-8")
+        content = html if isinstance(html, bytes) else html.encode("utf-8")
         if not document.open() or document.write(content) != len(content) or not document.flush():
             self._fail(document.errorString())
             document.deleteLater()
@@ -1413,6 +1448,10 @@ class ServoView(QWidget):
             self._fail(self._process.errorString())
 
     def _finished(self, code, status):
+        if (timer := self.__dict__.get("_packet_timer")) is not None and timer.isActive():
+            timer.stop()
+            self._read(finishing=True)
+        self._buffer.clear()
         termination = 2 if status == QProcess.CrashExit else int(code != 0)
         self.renderProcessTerminated.emit(termination, code)
         if not self._error:
@@ -1433,9 +1472,17 @@ class ServoView(QWidget):
         for callback in callbacks.values():
             callback(None)
 
-    def _read(self):
+    def _read(self, *, finishing=False):
+        if self._closed or (timer := self.__dict__.get("_packet_timer")) is not None and timer.isActive():
+            return
         self._buffer.extend(self._process.readAllStandardOutput())
+        deadline = time.perf_counter_ns() + _PACKET_BUDGET_NS
+        first = True
         while len(self._buffer) >= self._header.size:
+            if not first and not finishing and time.perf_counter_ns() >= deadline:
+                _defer_packets(self, self._read)
+                return
+            first = False
             length, width, height = self._header.unpack_from(self._buffer)
             if length > self._max_bytes or ((width or height) and
                     (not width or not height or width * height * 4 != length)):
@@ -1445,8 +1492,7 @@ class ServoView(QWidget):
             end = self._header.size + length
             if len(self._buffer) < end:
                 return
-            payload = self._buffer[self._header.size:end]
-            del self._buffer[:end]
+            payload, self._buffer = _take_packet(self._buffer, self._header.size, end, bool(width))
             self._consume_packet(payload, width, height)
 
     def _consume_packet(self, payload, width, height):
@@ -2074,6 +2120,9 @@ class ServoView(QWidget):
         self._disconnect_display()
         self._reset_controls()
         self._callbacks.clear()
+        if (timer := self.__dict__.get("_packet_timer")) is not None:
+            timer.stop()
+        self._buffer.clear()
         self._close_surface_stream()
         self._release_frame_mapping()
         if self._view_id:

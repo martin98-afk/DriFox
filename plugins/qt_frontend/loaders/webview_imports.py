@@ -174,9 +174,17 @@ def ui_package(name: str, *, validate: bool = False):
     return candidate, {}
 
 
+def loaded_ui_packages() -> tuple[WebViewImports, ...]:
+    """按包实例区分启动时的模块和热更新后同名的新模块。"""
+    return tuple(_packages.values())
+
+
 def retire_ui_package(name: str):
     policy = _packages.pop(name, None)
     if policy is not None:
+        from ..utils.memory_governor import release_frozen_package
+
+        release_frozen_package(policy)
         for key, obj in policy.snapshot().items():
             if sys.modules.get(key) is obj:
                 del sys.modules[key]

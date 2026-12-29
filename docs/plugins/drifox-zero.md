@@ -376,9 +376,18 @@ uv run python tools/verify_zero_reload.py --subagent --artifacts /tmp/drifox-sub
 uv run python tools/verify_zero_reload.py --mailbox --artifacts /tmp/drifox-mailbox
 uv run python tools/verify_zero_reload.py --history --artifacts /tmp/drifox-history
 uv run python tools/verify_zero_reload.py --stress --artifacts /tmp/drifox-stress
+uv run python -m tools.verify_zero_workflow --artifacts /tmp/drifox-workflow
+uv run pytest tests/ui/test_zero_development_workflow.py -m ui
 uv run pytest tests/ui/test_zero_live_reload.py tests/ui/test_zero_live_components.py -m ui
 QT_QPA_PLATFORM=offscreen uv run pytest tests/perf/test_zero_reload_focus.py -m perf -s
 ```
+
+[连续开发验收](../../tools/verify_zero_workflow.py)在临时分发副本启动离屏桌面和独立输入窗口。桌面、IM 与后台会话通过本机 HTTP 模型接收不同回复。模型在第 8 和第 24 帧设置同步点，让编辑与故障发生在回合内。窗口、监听器、插件宿主、服务进程、工具执行器和会话存储均走应用的实际路径。
+
+- 在已打开的主窗口新增槽，在同一批文件中添加工具栏搜索框、点击按钮、跨模块导入和实现。向独立视图和隔离服务同时注入故障，核对无关更新仍能生效且旧服务仍可调用。
+- 修复后模拟健康检查失败，再连续原子替换输入模块 12 次，核对两个窗口的最终宽度、独立草稿、选区和撤销记录。尝试移除有内容的搜索框，清空后撤回整个功能，核对五个 Qt 文件的磁盘版本和发布版本一致。
+- 可追加 `--showcase ../drifox-plugins2/plugins/showcase` 验证本机的成果展示社区插件，pytest 使用环境变量 `DRIFOX_TEST_SHOWCASE` 指定同一目录。仅复制该插件清单和工具入口到临时目录。A 版调用尚未结束时发布并调用 B 版，拒绝语法错误的 C 版，修复后再恢复原版。每次都校验工具实际返回的文件和类型。
+- `result.json` 中 `stages` 记录每一步看到的最近一次 Qt 热更新回执，`max_gap_after_ms` 是从该阶段到下一阶段之间的最大心跳间隔。`heartbeat_ms` 由 10 ms 定时器采样，包含流式渲染、文件通知、截图等开销，不能直接当作重载耗时。`rendered` 为真时还核对了 Servo 正文首尾与会话归属。截图和日志随 `--artifacts` 输出。
 
 单独运行 `test_zero_reload_focus.py` 可以测量一个能力提供者变更时对 4097 个池的影响，以及大文件重载时主线程提交耗时和 Qt 心跳间隔。大文件样本取自 `main_widget.py`，只更新临时模块末尾的探针常量，不执行原模块。端到端耗时从提交后台准备任务开始，不含文件监听。要测量保存到控件生效的时间，请看 `--stress` 生成的 `result.json` 中的 `input_reload`。
 

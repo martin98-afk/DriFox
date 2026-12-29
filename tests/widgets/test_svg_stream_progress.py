@@ -120,8 +120,7 @@ def test_visible_chart_blocks_reuse_unfinished_drawing(monkeypatch, shared_canva
         assert blocks[0]["text"] == text
         assert "".join(b["text"] for b in rendered) == (earlier + "下一张图\n" if earlier else prefix)
         assert viewer._svg_pending == len(text) - len(prefix)
-    if shared_canvas or not earlier:
-        assert sum(scanned) < len(text)
+    assert sum(scanned) < len(text)
     text += "</svg>\n\n后续正文"
     blocks = [{"type": "text", "text": text}]
     rendered, active = CodeWebViewer._v2_chart_blocks(viewer, blocks, 0)

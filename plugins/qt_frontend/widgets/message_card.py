@@ -78,6 +78,7 @@ from ..utils.design_tokens import (
     set_style_sheet_if_changed,
 )
 from ..utils.scroll_tuning import is_scroll_active, scroll_wheel_to
+from ._bounded_caches import remember_tool_markdown
 from .custom_title_bar import CustomTabButton, TabHoverSyncHost, TabIndicatorController
 from .elided_label import _ElidedLabel
 from .flow_layout import FlowLayout
@@ -5350,7 +5351,7 @@ class MessageCard(SimpleCardWidget):
                 # 懶緩存：首次遇到未緩存的工具塊，轉換後快取
                 single_md = content_to_markdown([block])
                 if tid:
-                    cache[tid] = single_md
+                    remember_tool_markdown(cache, tid, single_md)
                 parts.append(single_md)
 
             elif bt == "text":

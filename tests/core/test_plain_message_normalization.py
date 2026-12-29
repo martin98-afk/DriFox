@@ -55,3 +55,30 @@ def test_ordinary_content_with_extra_fields_keeps_metadata(role, extra):
     result = normalize_message({"role": role, "content": "文本", **extra})
     assert result is not None
     assert {key: result[key] for key in extra} == extra
+
+
+@pytest.mark.parametrize("stamp, normalized", [(None, None), (True, None), (-1, None), (0, None), (1.7, 1), (12, 12)])
+def test_timestamp_conversion_keeps_previous_rules(stamp, normalized):
+    for content in ({"content": "问题"}, {"content": "问题", "_delivery_id": "extra"}):
+        row = normalize_message({"role": " user ", "ts_ms": stamp, **content})
+        assert row is not None and row["role"] == "user"
+        if normalized is None:
+            assert "ts_ms" not in row
+        else:
+            assert row["ts_ms"] == normalized and type(row["ts_ms"]) is int
+
+
+def test_repeated_fixed_labels_share_text_without_sharing_mutable_fields():
+    import json
+
+    raw = '{"role": "assistant", "content": "内容", "_output_phase": "final"}'
+    plain = normalize_message(json.loads(raw))
+    source = json.loads(raw)
+    source["token_usage"] = {"total_tokens": 23}
+    first = normalize_message(source)
+    second = normalize_message(source)
+    assert plain is not None and first is not None and second is not None
+    assert plain["role"] is first["role"] is second["role"]
+    assert plain["_output_phase"] is first["_output_phase"] is second["_output_phase"]
+    first["token_usage"]["total_tokens"] = 1
+    assert second["token_usage"] == source["token_usage"] == {"total_tokens": 23}

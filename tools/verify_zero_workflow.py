@@ -3,12 +3,15 @@
 import argparse
 import asyncio
 import json
+import os
 import shutil
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
+from typing import cast
 
 from tools.eol_guard import write_text_keep_eol as write
 from tools.fake_llm import _Handler, _split_chunks
@@ -59,10 +62,19 @@ def prepare(project, root, *, showcase=None):
 
 
 def _save(*edits):
+    # 文件写入放在 Qt 线程之外，让监听器和主线程能在保存过程中正常调度。
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(_save_files, edits)
+        while not future.done():
+            yield 5
+        future.result()
+
+
+def _save_files(edits):
     # 模拟 IDE 先写临时文件再原子替换。先准备整组字节，避免写大文件的间隔将同一次保存拆开。
     pending = []
-    for path, source in edits:
-        temp = path.with_suffix(".py.tmp")
+    for i, (path, source) in enumerate(edits):
+        temp = path.with_suffix(f".py.{i}.tmp")
         write(temp, source, reference=path.read_bytes())
         pending.append((temp, path))
     for temp, path in pending:
@@ -115,6 +127,10 @@ def _exercise_showcase(root, chat, host, wait):
     started, release = root / "tool-started", root / "tool-release"
     notices = []
 
+    def tool_label():
+        active = registry.get("showcase")
+        return active.cn_name if active else None
+
     def observe(result):
         if result.get("_plugin_name") == "showcase" and "tools" in result:
             notices.append(result["tools"])
@@ -158,28 +174,28 @@ def _exercise_showcase(root, chat, host, wait):
     try:
         with ThreadPoolExecutor(max_workers=2) as pool:
             yield from verify_call(submit(pool, "初始"), "已展示")
-            _save((path, first))
-            yield from wait("工具 A 已发布", lambda: registry.get("showcase").cn_name == "展示成果A")
+            yield from _save((path, first))
+            yield from wait("工具 A 已发布", lambda: tool_label() == "展示成果A")
             running = submit(pool, "长任务")
             try:
                 yield from wait("工具 A 正在执行", started.exists)
-                _save((path, version("B")))
-                yield from wait("旧调用完成前发布 B", lambda: registry.get("showcase").cn_name == "展示成果B")
+                yield from _save((path, version("B")))
+                yield from wait("旧调用完成前发布 B", lambda: tool_label() == "展示成果B")
                 assert not running.done()
                 yield from verify_call(submit(pool, "并行新调用"), "B已展示")
             finally:
                 write(release, "go")
             yield from verify_call(running, "A已展示")
             before = len(notices)
-            _save((path, version("C") + "\ndef unfinished(\n"))
+            yield from _save((path, version("C") + "\ndef unfinished(\n"))
             yield from wait("收到工具重载失败事件", lambda: False in notices[before:])
-            assert registry.get("showcase").cn_name == "展示成果B"
+            assert tool_label() == "展示成果B"
             yield from verify_call(submit(pool, "旧版本保留"), "B已展示")
-            _save((path, version("C")))
-            yield from wait("修复并发布 C", lambda: registry.get("showcase").cn_name == "展示成果C")
+            yield from _save((path, version("C")))
+            yield from wait("修复并发布 C", lambda: tool_label() == "展示成果C")
             yield from verify_call(submit(pool, "修复"), "C已展示")
-            _save((path, source))
-            yield from wait("恢复社区插件源码", lambda: registry.get("showcase").cn_name == entry.cn_name)
+            yield from _save((path, source))
+            yield from wait("恢复社区插件源码", lambda: tool_label() == entry.cn_name)
             yield from verify_call(submit(pool, "恢复"), "已展示")
     finally:
         host.plugin_changed.disconnect(observe)
@@ -194,6 +210,7 @@ def _verify_dom(card, wait):
         return False
     card.ensure_rendered()
     yield from wait("正文视图就绪", lambda: hasattr(card.viewer, "page"))
+    text = ""
     for _ in range(60):
         result = []
         card.viewer.page().runJavaScript("document.body.innerText", result.append)
@@ -210,12 +227,20 @@ def _verify_dom(card, wait):
 def drive(app, root):
     from PyQt5 import sip
     from PyQt5.QtCore import Qt, QTimer
-    from PyQt5.QtGui import QTextCursor
+    from PyQt5.QtGui import QFontDatabase, QTextCursor
     from PyQt5.QtTest import QTest
+    from PyQt5.QtWidgets import QWidget
 
     from drifox_zero.capabilities.registry import CapabilityRegistry
-    from drifox_zero.loaders.live_source import _retry, _sources, reload_status
+    from drifox_zero.loaders.live_source import _retry, _sources, reload_status, source_revision
     from plugins.extension_host.host import PluginHostService
+
+    # Windows 的 offscreen 平台通常没有 Qt 自带字体。只在验收子进程中补充系统中文字体。
+    if os.name == "nt" and not QFontDatabase().families():
+        for name in ("msyh.ttc", "simhei.ttf", "simsun.ttc"):
+            font = Path(os.environ["WINDIR"]) / "Fonts" / name
+            if font.is_file() and QFontDatabase.addApplicationFont(str(font)) >= 0:
+                break
 
     directory = root / "plugins/qt_frontend"
     toolbar = directory / "widgets/modules/bottom_toolbar_module.py"
@@ -241,9 +266,11 @@ def drive(app, root):
             yield 20
         print("WORKFLOW", label, round(time.monotonic() - start, 2), flush=True)
 
+    def active_chat():
+        return next((w for w in app.allWidgets() if type(w).__name__ == "OpenAIChatToolWindow" and w.isVisible()), None)
+
     def ready():
-        nonlocal chat
-        chat = next((w for w in app.allWidgets() if type(w).__name__ == "OpenAIChatToolWindow" and w.isVisible()), None)
+        chat = active_chat()
         return (
             chat
             and getattr(chat, "_current_model_name", "") == "fake-llm"
@@ -253,8 +280,9 @@ def drive(app, root):
             and all(p in _sources for p in original if p != service)
         )
 
-    chat = None
     yield from wait("桌面与监听器就绪", ready, 35)
+    chat = active_chat()
+    assert chat is not None
     box, backend = chat.input_area, chat.backend
     mirror = type(box)()
     mirror.resize(500, 140)
@@ -262,7 +290,9 @@ def drive(app, root):
     yield from wait("独立输入窗口就绪", lambda: mirror.isVisible() and not mirror._initializing)
     box.insertPlainText(_PROMPTS[0])
     assert box.send_btn.isEnabled()
-    QTest.mouseClick(box.send_btn, Qt.LeftButton)
+    # PyQt5 的类型存根误把 QTest 命名空间声明成实例方法。
+    click = cast(Callable[[QWidget, Qt.MouseButton], None], QTest.mouseClick)
+    click(box.send_btn, Qt.MouseButton.LeftButton)
     yield from wait(
         "桌面首帧",
         lambda: (
@@ -276,7 +306,8 @@ def drive(app, root):
     extra_id = extra["info"]()["session_id"]
     updates = []
     disconnect = extra["send"](_PROMPTS[2], updates.append)
-    worker = registry._service_scopes["isolated-probe"].worker
+    worker = getattr(registry._service_scopes["isolated-probe"], "worker", None)
+    assert worker is not None
     yield from wait("社区插件就绪", lambda: worker.snapshot()["ready"])
     pid = worker.action("service.isolated-probe:pid")
 
@@ -294,7 +325,7 @@ def drive(app, root):
         edit.insertPlainText(text)
         cursor = edit.textCursor()
         cursor.setPosition(1)
-        cursor.setPosition(4, QTextCursor.KeepAnchor)
+        cursor.setPosition(4, QTextCursor.MoveMode.KeepAnchor)
         edit.setTextCursor(cursor)
 
     def check(label):
@@ -311,6 +342,7 @@ def drive(app, root):
                 step=label,
                 generation=info.get("generation", 0),
                 state=info.get("state"),
+                commit_ms={k: v for k, v in info.items() if k.endswith("_ms")},
                 pending=sorted(p.name for p in _retry.get(directory, ())),
             )
         )
@@ -323,9 +355,14 @@ def drive(app, root):
 
     yield from gate(8)
     check("streaming")
-    beats = [time.perf_counter()]
+    beats = []
+
+    def beat():
+        beats.append((time.perf_counter(), stages[-1]["step"]))
+
+    beat()
     timer = QTimer(mirror)
-    timer.timeout.connect(lambda: beats.append(time.perf_counter()))
+    timer.timeout.connect(beat)
     timer.start(10)
     method = "    def setup_ui(self):"
     callback = _replace(
@@ -337,7 +374,7 @@ def drive(app, root):
 
     def setup_ui(self):""",
     )
-    _save((main, callback))
+    yield from _save((main, callback))
     yield from wait("给旧窗口添加槽", lambda: hasattr(chat, "_submit_query"))
     # 不依赖文件名字典序。先保存引用方，再保存定义方，二者属于同一组。
     edit_marker = "    def _finish_initialization(self):"
@@ -352,7 +389,7 @@ def drive(app, root):
     content += "\nfrom .composer_buttons import format_query\n"
     provide = original[helper] + '\n\ndef format_query(text):\n    return "匹配：" + text.strip()\n'
     first = _add_search(original[toolbar], "查找", 86)
-    _save((composer, content), (helper, provide), (toolbar, first))
+    yield from _save((composer, content), (helper, provide), (toolbar, first))
     yield from wait("跨文件挂载搜索栏", lambda: hasattr(chat, "live_find") and hasattr(box, "query_title"))
     query, button = chat.live_query, chat.live_find
     row = chat._toolbar_capsule.layout()
@@ -365,9 +402,11 @@ def drive(app, root):
     assert query.toolTip() == "匹配：热更新" and chat.live_clicks == 1
     assert mirror.query_title(" 浮窗 ") == "匹配：浮窗"
     check("mounted")
-    chat._bottom_toolbar_strip.grab().save(str(root / "stage-workflow-mounted.png"))
+    assert chat._bottom_toolbar_strip.grab().save(str(root / "stage-workflow-mounted.png"))
 
-    _save((unrelated, original[unrelated] + "\ndef unfinished(\n"), (service, 'raise RuntimeError("未完成的服务")\n'))
+    yield from _save(
+        (unrelated, original[unrelated] + "\ndef unfinished(\n"), (service, 'raise RuntimeError("未完成的服务")\n')
+    )
     yield from wait(
         "两个插件同时拒绝候选", lambda: unrelated in _retry.get(directory, ()) and worker.snapshot()["error"]
     )
@@ -375,7 +414,7 @@ def drive(app, root):
     check("rejected")
     write(root / "release-8", "go")
     revised = _add_search(original[toolbar], "本页搜索", 107)
-    _save((toolbar, revised), (helper, provide.replace("匹配：", "命中：")))
+    yield from _save((toolbar, revised), (helper, provide.replace("匹配：", "命中：")))
     yield from wait("故障期间继续开发", lambda: query.width() == 107 and box.query_title("新") == "命中：新")
     assert receipt()["state"] == "partial" and _retry[directory] == {unrelated}
     assert chat.live_query is query and query.selectedText() == "更新" and query.isUndoAvailable()
@@ -383,7 +422,7 @@ def drive(app, root):
     assert query.toolTip() == "命中：热更新" and chat.live_clicks == 2
     check("partial")
     yield from gate(24)
-    _save((unrelated, original[unrelated]), (service, original[service] + "\n# 修复后重新发布\n"))
+    yield from _save((unrelated, original[unrelated]), (service, original[service] + "\n# 修复后重新发布\n"))
     yield from wait("两个插件恢复", lambda: directory not in _retry and worker.snapshot()["generation"] > 1)
     new_pid = yield from service_pid()
     assert new_pid != old_pid and new_pid == worker._current.process.pid
@@ -395,18 +434,17 @@ def drive(app, root):
         )
 
     previous = receipt()["generation"]
-    _save((composer, resize(133).replace(_HEALTH, _HEALTH.replace("True", "False"))))
+    yield from _save((composer, resize(133).replace(_HEALTH, _HEALTH.replace("True", "False"))))
     yield from wait("刷新后健康检查拒绝", lambda: composer in _retry.get(directory, ()))
     assert receipt()["stage"] == "health" and receipt()["generation"] == previous
     assert all(edit._agent_combo.width() == 75 for edit, _ in drafts)
     check("rolled-back")
     # 覆盖一连串格式化、自动保存和最后一次手动保存，中间版本不要求全部可见。
-    for width in range(95, 107):
-        _save((composer, resize(width)))
+    yield from _save(*((composer, resize(width)) for width in range(95, 107)))
     yield from wait("两扇窗口应用最后一次保存", lambda: all(edit._agent_combo.width() == 106 for edit, _ in drafts))
     assert directory not in _retry and receipt()["generation"] > previous
     check("last-save")
-    _save((toolbar, original[toolbar]))
+    yield from _save((toolbar, original[toolbar]))
     yield from wait("含草稿的输入框阻止卸载", lambda: toolbar in _retry.get(directory, ()))
     assert query.text() == "热更新" and chat.live_query is query and chat.live_find is button
     button.click()
@@ -414,12 +452,12 @@ def drive(app, root):
     check("draft-protected")
     query.undo()
     assert not query.text()
-    _save((toolbar, original[toolbar] + "\n# 确认撤回搜索栏\n"))
+    yield from _save((toolbar, original[toolbar] + "\n# 确认撤回搜索栏\n"))
     yield from wait("撤回临时功能", lambda: sip.isdeleted(query) and sip.isdeleted(button))
     assert not hasattr(chat, "live_query") and not hasattr(chat, "live_find") and directory not in _retry
     check("removed")
     # 整个功能分支撤回，确认所有已安装的定义均可卸载，延迟的文件通知不能重新发布旧版本。
-    _save(*((p, original[p]) for p in (composer, helper, main, toolbar)))
+    yield from _save(*((p, original[p]) for p in (composer, helper, main, toolbar)))
     yield from wait(
         "撤回全部跨文件改动",
         lambda: (
@@ -435,9 +473,13 @@ def drive(app, root):
         community = yield from _exercise_showcase(root, chat, host, wait)
         check("community")
     timer.stop()
-    beats.append(time.perf_counter())
-    gaps = sorted((end - start) * 1000 for start, end in zip(beats, beats[1:]))
+    beat()
+    gaps = sorted(((end - start) * 1000, stage) for (start, stage), (end, _) in zip(beats, beats[1:]))
     assert len(gaps) > 2
+    for stage in stages:
+        samples = [duration for duration, label in gaps if label == stage["step"]]
+        if samples:
+            stage["max_gap_after_ms"] = round(max(samples), 2)
     write(root / "release-24", "go")
     yield from wait(
         "三个回合完成",
@@ -471,6 +513,10 @@ def drive(app, root):
     assert len(turns) == 3
     dom = yield from _verify_dom(card, wait)
     assert directory not in _retry and receipt()["state"] == "committed"
+    for path in (main, composer, helper, toolbar, unrelated):
+        revision = source_revision("qt_frontend", path.relative_to(directory).as_posix())
+        assert revision["state"] == "current", revision
+        assert path.read_text("utf-8") == original[path]
     assert chat.window().grab().save(str(root / "stage-workflow-final.png"))
     for edit, text in drafts:
         assert edit.toPlainText() == text
@@ -488,7 +534,10 @@ def drive(app, root):
                 community=community,
                 rendered=dom,
                 heartbeat_ms=dict(
-                    samples=len(gaps), p95=round(gaps[int(0.95 * len(gaps))], 2), maximum=round(gaps[-1], 2)
+                    samples=len(gaps),
+                    p95=round(gaps[int(0.95 * len(gaps))][0], 2),
+                    maximum=round(gaps[-1][0], 2),
+                    longest_after=gaps[-1][1],
                 ),
                 turns=len(turns),
                 clicks=chat.live_clicks,

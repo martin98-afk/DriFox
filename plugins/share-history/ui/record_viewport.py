@@ -1,10 +1,38 @@
 """按真实行高定位分享记录。每行仍使用原生按钮，滚动区保留完整行程。"""
 
+from array import array
 from bisect import bisect_right
-from itertools import accumulate
 
 from PyQt5.QtCore import QEvent, Qt
 from PyQt5.QtWidgets import QAbstractButton, QLabel, QWidget
+
+
+class _RowOffsets:
+    """按估算行高定位，用树状数组累加实测高度差。滚动时只修正刚测量的行。"""
+
+    def __init__(self, count: int, step: int):
+        self._step = step
+        self._changes = array("q", [0]) * (count + 1)
+
+    def __len__(self):
+        return len(self._changes)
+
+    def add(self, row: int, delta: int) -> None:
+        index = row + 1
+        while index < len(self._changes):
+            self._changes[index] += delta
+            index += index & -index
+
+    def __getitem__(self, index: int) -> int:
+        if index < 0:
+            index += len(self._changes)
+        if not 0 <= index < len(self._changes):
+            raise IndexError(index)
+        offset = 6 + self._step * index
+        while index:
+            offset += self._changes[index]
+            index &= index - 1
+        return offset
 
 
 class RecordViewport(QWidget):
@@ -20,7 +48,7 @@ class RecordViewport(QWidget):
         self._records = []
         self._rows = {}
         self._sizes = {}
-        self._offsets = [0]
+        self._offsets = _RowOffsets(0, 0)
         self._busy = False
         self._estimate = 96
         self._order = ()
@@ -85,8 +113,12 @@ class RecordViewport(QWidget):
         self._layout_rows(anchor=anchor)
 
     def _index_rows(self):
-        heights = (self._sizes.get(id(record), self._estimate) + self._GAP for record in self._records)
-        self._offsets = list(accumulate(heights, initial=6))
+        self._offsets = _RowOffsets(len(self._records), self._estimate + self._GAP)
+        if self._sizes:
+            for index, record in enumerate(self._records):
+                size = self._sizes.get(id(record))
+                if size is not None:
+                    self._offsets.add(index, size - self._estimate)
         self._window = None
 
     def _layout_rows(self, *_args, anchor=None):
@@ -124,8 +156,10 @@ class RecordViewport(QWidget):
         # 先保留仍在显示范围内的控件。搜索、清空搜索时保留之前的页，便于返回。
         active = {id(rec): self._rows.pop(id(rec), None) for rec in records}
         reusable = list(self._rows) if anchor is None else []
-        measured = False
-        for rec in records:
+        # 直达末页时从底部开始绑定，优先把当前的可见行交给底部可见区域。
+        indices = range(stop - 1, start - 1, -1) if at_end else range(start, stop)
+        for index in indices:
+            rec = self._records[index]
             key = id(rec)
             row = active[key]
             if row is None:
@@ -141,9 +175,7 @@ class RecordViewport(QWidget):
                 row.ensurePolished()
                 layout = row.layout()
                 self._sizes[key] = max(layout.totalMinimumSize().height(), layout.totalHeightForWidth(row_width))
-                measured = True
-        if measured:
-            self._index_rows()
+                self._offsets.add(index, self._sizes[key] - self._estimate)
         # 清空筛选或向回滚动时可直接复用刚离开的行。隐藏行不参与布局和键盘导航。
         for key, row in list(self._rows.items()):
             row.hide()

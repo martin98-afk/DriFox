@@ -170,6 +170,27 @@ def endpoint():
             thread.join()
 
 
+@contextmanager
+def isolated_backend(work, server):
+    """单进程独占临时数据目录，所有回合结束后先解绑会话，再释放数据库文件。"""
+    from plugins.cli.entry import _init_headless_backend
+
+    backend = _init_headless_backend(
+        str(work), model_override="local-test", api_base_override=server.url, api_key_override="local-test"
+    )
+    require(backend is not None, "启动失败")
+    storage = backend.get_session_storage()
+    try:
+        yield backend
+    finally:
+        try:
+            backend.cleanup()
+        finally:
+            store = getattr(storage, "store", storage)
+            if callable(close := getattr(store, "close", None)):
+                close()
+
+
 def check_events(events, scenario, reason=None, killed=False):
     require(not scenario.failure, scenario.failure)
     require(events and events[0]["type"] == "turn.started", "缺少开始事件")

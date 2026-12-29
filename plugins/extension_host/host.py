@@ -52,6 +52,13 @@ class _ReloadBatch:
         return self.current is not None or bool(self.targets)
 
 
+def _yield_for_tool_compiler(compiler: threading.Thread):
+    """Qt 每轮继续处理输入与绘制，不在界面线程 join 或重新编译仍在处理的工具。"""
+    deadline = time.monotonic() + 0.75
+    while compiler.is_alive() and time.monotonic() < deadline:
+        yield 4
+
+
 def _has_enabled_mcp_server(servers: list[dict]) -> bool:
     """与 MCPClientManager 批量连接时的名称和启用条件保持一致。"""
     return any(s.get("name") and s.get("enabled", True) for s in servers)
@@ -287,6 +294,7 @@ class PluginHostService:
 
     def stop(self) -> None:
         """停止 watcher 线程 + 延迟队列（应用退出时由 TabManagerWindow.cleanup 调用）"""
+        self._finish_ui_compilation()
         # [T31 改动4] 先停延迟队列：未执行的 idle 任务静默丢弃，避免退出期
         # 泵循环继续调任务体（可能 spawn 线程 / 连网络）。
         queue = getattr(self, "_deferred_queue", None)
@@ -377,9 +385,17 @@ class PluginHostService:
 
                 # 与服务启动重叠。只交付源码对应的编译产物，工具装载时仍复核实际来源和授权。
                 directories = tuple(p.path for p in pm.get_enabled_plugins() if not p.load_blocked)
-                threading.Thread(
+                compiler = threading.Thread(
                     target=prepare_startup, args=(directories,), daemon=True, name="startup-tool-compiler"
-                ).start()
+                )
+                try:
+                    compiler.start()
+                except RuntimeError:
+                    logger.debug("[PluginHost] 预编译线程不可用，沿用同步工具加载", exc_info=True)
+
+                # 后台先保留热更新基线，UI 预编译与服务启动重叠。注册和授权时序不变。
+                if not was_initialized:
+                    self._start_source_warmup(pm)
 
                 # IM 服务注入会读取默认模型。等注册表就绪再发布服务，避免主线程在
                 # ensure_loaded 的跨线程等待中停顿，也不向调用方暴露半份服务商表。
@@ -391,6 +407,8 @@ class PluginHostService:
                     while worker.is_alive():
                         yield 4
                 yield from service_startup_steps(pm)
+                # 给尚未交付的编译结果一个有界窗口。慢盘或编译器失败时仍由原加载器复核源码。
+                yield from _yield_for_tool_compiler(compiler)
                 # 工具加载器首次解析运行时依赖时会逐项核对分发路径。
                 # 避免与上下文扫描同时争抢导入锁，并给已发布的服务一次事件派发机会。
                 yield 1
@@ -473,13 +491,23 @@ class PluginHostService:
         每项执行后 yield 一次事件循环，交互性恢复；同时保留三条关键保序
         （见下方 add_order_constraint 注释）与逐项计时日志。
         """
-        from drifox_zero.loaders.live_source import track_sources
-
         from .dependencies import deferred_task_queue
 
-        # 界面可以先于延迟监听队列就绪。先在后台保留可刷新插件的源码，不提前注册重载器。
+        if getattr(self, "_source_warmup", None) is None:
+            self._start_source_warmup(pm)
+        self._pm_for_deferred = pm
+        queue = deferred_task_queue.DeferredTaskQueue()
+        self._deferred_queue = queue
+        self._schedule_deferred(queue)
+        queue.start()
+
+    def _start_source_warmup(self, pm):
+        from drifox_zero.loaders.live_source import track_sources
+
+        batch = self._ui_compile_batch = threading.Event()
+
         def preload():
-            from .loaders.tool_preflight import close_compiler, prepare_ui_startup
+            from .loaders.tool_preflight import prepare_ui_startup, startup_compiler
 
             # 先记录当前可热更新的源码。预编译可能比首窗就绪慢，不能让期间
             # 保存的修改变成监听器的初始版本。监听器接管后由 Zero 补查差异。
@@ -489,26 +517,32 @@ class PluginHostService:
                 logger.warning("[PluginHost] 启动源码快照失败，监听接管时重试", exc_info=True)
             # 按界面装载顺序预编译，实际导入仍由主线程复核当下的源码和授权。
             try:
-                prepare_ui_startup(
-                    plugin.path
-                    for plugin in pm.iter_load_order()
-                    if plugin.has_component("ui")
-                    and "ui_process" not in plugin.manifest
-                    and not plugin_inactive(plugin)
-                    and pm.is_component_enabled(plugin.name, "ui")
-                )
+                with startup_compiler(batch):
+                    prepare_ui_startup(
+                        plugin.path
+                        for plugin in pm.iter_load_order()
+                        if plugin.has_component("ui")
+                        and "ui_process" not in plugin.manifest
+                        and not plugin_inactive(plugin)
+                        and pm.is_component_enabled(plugin.name, "ui")
+                    )
             except Exception:
                 logger.debug("[PluginHost] 跳过启动期 UI 预编译", exc_info=True)
-            finally:
-                close_compiler()
 
         self._source_warmup = threading.Thread(target=preload, daemon=True, name="plugin-source-preload")
-        self._source_warmup.start()
-        self._pm_for_deferred = pm
-        queue = deferred_task_queue.DeferredTaskQueue()
-        self._deferred_queue = queue
-        self._schedule_deferred(queue)
-        queue.start()
+        try:
+            self._source_warmup.start()
+        except RuntimeError:
+            self._source_warmup = None
+            logger.debug("[PluginHost] 预热线程不可用，沿用同步 UI 加载", exc_info=True)
+
+    def _finish_ui_compilation(self):
+        batch = getattr(self, "_ui_compile_batch", None)
+        if batch is not None:
+            from .loaders.tool_preflight import finish_startup
+
+            self._ui_compile_batch = None
+            finish_startup(batch)
 
     def _schedule_deferred(self, queue):
         """在提交前计时，不读取或改写队列内部任务。"""
@@ -822,19 +856,10 @@ class PluginHostService:
     _plugin_watcher_stop = None  # threading.Event：设置后 watch() 生成器退出
     _plugin_watcher_thread = None  # 当前 watcher 线程（cleanup 归零时 join 确保退出）
 
-    def _start_plugin_watcher(self):
-        """启动 watchfiles 插件文件变更监听（引用计数 +1，首个 backend 启动）"""
-        self._plugin_watcher_refcount += 1
-        if self._plugin_watcher_started:
-            return
-        self._plugin_watcher_started = True
-        self._reload_stopped = False
-
-        try:
-            from watchfiles import watch
-        except ImportError:
-            logger.warning("[PluginHost] watchfiles 未安装，插件热更新不可用。pip install watchfiles")
-            return
+    @staticmethod
+    def _watch_backend(watch_prefixes):
+        """在监听线程加载 watchfiles 及其异步依赖，主线程只负责登记和投递。"""
+        from watchfiles import DefaultFilter, watch
 
         # 自定义监听过滤器：在 watchfiles 默认 DefaultFilter（已排除 .git/__pycache__/
         # .pyc/.swp 等）基础上，额外排除插件内的“易变 / vendored”目录与产物文件。
@@ -842,8 +867,6 @@ class PluginHostService:
         # 热重载卡顿的根因：clone / 导入时成千上万的文件变更事件被 watchfiles 与后续
         # 分类逻辑处理，拖垮 watcher 线程并诱发主线程重载风暴。排除后事件量降 ~95%，
         # 且不影响各组件目录（agents/hooks/commands/... 与 deps 平级，不被排除）的热更新。
-        from watchfiles import DefaultFilter
-
         class _PluginWatchFilter(DefaultFilter):
             # watchfiles 默认也屏蔽 .pyd。只对 services 下的原生文件开放事件。
             ignore_entity_patterns = tuple(
@@ -906,7 +929,15 @@ class PluginHostService:
                     return False
                 return True
 
-        watch_filter = _PluginWatchFilter()
+        return watch, _PluginWatchFilter()
+
+    def _start_plugin_watcher(self):
+        """启动 watchfiles 插件文件变更监听（引用计数 +1，首个 backend 启动）"""
+        self._plugin_watcher_refcount += 1
+        if self._plugin_watcher_started:
+            return
+        self._plugin_watcher_started = True
+        self._reload_stopped = False
 
         # 收集需要监听的插件目录
         from .managers.plugin_manager import PluginManager
@@ -980,6 +1011,11 @@ class PluginHostService:
                 from drifox_zero.loaders import _service_code
                 from drifox_zero.loaders.live_source import expire_prepared, missed_changes, track_sources
 
+                try:
+                    watch, watch_filter = self._watch_backend(watch_prefixes)
+                except ImportError:
+                    logger.warning("[PluginHost] watchfiles 未安装，插件热更新不可用。pip install watchfiles")
+                    return
                 if warmup is not None:
                     warmup.join()
                 if stop.is_set():
@@ -1166,6 +1202,7 @@ class PluginHostService:
         由 _watch_loop 既有逻辑合并为一次兑底重载，不丢变更。
         """
         now = time.time()
+        self._finish_ui_compilation()
         # 有时首窗先装完，延迟队列随后才注册监听器。保留收口时间，避免从头再等 15 秒。
         if not self._watcher_baseline_finish:
             self._watcher_baseline_finish = now + 2.0
@@ -2724,12 +2761,15 @@ class PluginHostService:
                 removed_components.clear()
                 component = "__manifest__"
             declared_prefixes = (getattr(plugin_rescanned, "manifest", None) or {}).get("module_prefixes") or []
+            plugin_path = getattr(plugin_rescanned, "path", None)
+            if plugin_path and (declared_prefixes or (removed_manifest or {}).get("module_prefixes")):
+                from .loaders.legacy_sdk import _helpers
+
+                _helpers.set_prefixes(plugin_path, declared_prefixes)
             purge_prefixes = self._resolve_purge_prefixes(plugin_name, declared_prefixes)
             purged = []
-            if purge_prefixes and getattr(plugin_rescanned, "path", None):
-                purged = self._purge_module_prefixes(
-                    purge_prefixes, getattr(plugin_rescanned, "path", None)
-                )
+            if purge_prefixes and plugin_path:
+                purged = self._purge_module_prefixes(purge_prefixes, plugin_path)
                 if purged:
                     logger.info(
                         f"[PluginHost] 已清理插件 '{plugin_name}' 模块缓存 {len(purged)} 个: {purged[:5]}"

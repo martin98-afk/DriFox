@@ -630,7 +630,11 @@ class PluginManager:
         _finish_scan(self.initialize_steps(app_data_dir, desktop=False))
 
     def initialize_steps(self, app_data_dir: Optional[Path] = None, *, desktop: bool = True):
-        """桌面启动在每个目录和缓存条目后让出控制权，由启动壳统一控制时间片。"""
+        """桌面启动按目录和缓存条目分片，工具由宿主在服务就绪后分片注册。
+
+        只有同步入口需要定时预载。慢启动时旧的两秒定时器会抢先接管迭代器，
+        在 GUI 线程同步跑完剩下的所有工具，甚至可能早于服务注册。
+        """
         if self._initialized:
             return
 
@@ -664,7 +668,8 @@ class PluginManager:
                 self._last_scan_signature = self._plugins_dir_signature(include_mtime=False)
             except Exception:
                 self._last_scan_signature = None
-            self._schedule_preload_plugin_tools()
+            if not desktop:
+                self._schedule_preload_plugin_tools()
             return
 
         # [T26/H2] 插件发现缓存命中 → 跳过三连全扫（热态 -0.8~2.5s）。
@@ -695,7 +700,8 @@ class PluginManager:
                     dispatch.call_later(2000, self._backfill_scan_signature)
                 except Exception:
                     self._backfill_scan_signature()
-            self._schedule_preload_plugin_tools()
+            if not desktop:
+                self._schedule_preload_plugin_tools()
             return
 
         # 在读取清单前固定目录版本。扫描途中再次保存时，下次重扫不能把新文件当作已加载。
@@ -735,7 +741,8 @@ class PluginManager:
         if cache_key is not None:
             self._save_discovery_cache(key=cache_key)
         # perf: 优化点（#5a）：同命中路径，预载后台化
-        self._schedule_preload_plugin_tools()
+        if not desktop:
+            self._schedule_preload_plugin_tools()
 
     def _prepare_mcp_imports(self, name: str | None = None) -> None:
         """外部插件可能在导入时使用 mcp.server，须在首次加载及热加载前协调首导。"""

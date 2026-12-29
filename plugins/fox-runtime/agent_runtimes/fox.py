@@ -3,8 +3,9 @@
 import asyncio
 import sqlite3
 import sys
-from functools import lru_cache
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from threading import Lock
 
 import orjson
 
@@ -17,9 +18,33 @@ from fox_runtime.observations import NATIVE, observe
 from loguru import logger
 
 
-@lru_cache(maxsize=2)
-def _archive(path):
-    return RunJournal(path, encode=orjson.dumps)
+_archive_lock = Lock()
+_archives: dict[Path, tuple[RunJournal, int]] = {}
+
+
+@contextmanager
+def _archive(path: Path):
+    """仅并发回合共享同一连接。最后一个回合结束即释放 SQLite、WAL 和共享内存句柄。"""
+    with _archive_lock:
+        entry = _archives.get(path)
+        if entry is None:
+            journal, users = RunJournal(path, encode=orjson.dumps), 0
+        else:
+            journal, users = entry
+        _archives[path] = journal, users + 1
+    try:
+        yield journal
+    finally:
+        with _archive_lock:
+            _, users = _archives[path]
+            if users > 1:
+                _archives[path] = journal, users - 1
+            else:
+                del _archives[path]
+                try:
+                    journal.close()
+                except sqlite3.Error:
+                    logger.warning("[Fox Runtime] 审计库关闭失败")
 
 
 class _BoundTurn:
@@ -91,20 +116,22 @@ class FoxRuntime:
     delegate = staticmethod(DelegatedLease)
 
     def run(self, turn: AgentTurn) -> None:
-        journal, parent = None, ""
-        if turn.session_id and not turn.temporary:
-            try:
-                getter = caps_for("storage.data_dir", surface="tool") if callable(caps_for) else None
-                directory = getter() if callable(getter) else getter
-                if isinstance(directory, (str, Path)) and directory:
-                    journal = _archive(Path(directory) / "plugin_data" / self.id / "runs.sqlite3")
-                    parent = journal.previous(turn.session_id)
-                else:
-                    logger.debug("[Fox Runtime] 未提供持久化目录，本轮只保留内存审计")
-            except OSError, sqlite3.Error:
-                logger.warning("[Fox Runtime] 无法打开审计库，本轮只保留内存审计")
-        audit = AdaptiveAudit(turn.session_id, turn.turn_id, parent, journal)
-        self._run_bound(turn, audit, journal)
+        with ExitStack() as stack:
+            journal, parent = None, ""
+            if turn.session_id and not turn.temporary:
+                try:
+                    getter = caps_for("storage.data_dir", surface="tool") if callable(caps_for) else None
+                    directory = getter() if callable(getter) else getter
+                    if isinstance(directory, (str, Path)) and directory:
+                        path = Path(directory) / "plugin_data" / self.id / "runs.sqlite3"
+                        journal = stack.enter_context(_archive(path))
+                        parent = journal.previous(turn.session_id)
+                    else:
+                        logger.debug("[Fox Runtime] 未提供持久化目录，本轮只保留内存审计")
+                except OSError, sqlite3.Error:
+                    logger.warning("[Fox Runtime] 无法打开审计库，本轮只保留内存审计")
+            audit = AdaptiveAudit(turn.session_id, turn.turn_id, parent, journal)
+            self._run_bound(turn, audit, journal)
 
     def run_child(self, turn: AgentTurn, grant: DelegatedLease) -> None:
         audit = grant.bind(turn.session_id, turn.turn_id)

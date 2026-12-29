@@ -5,6 +5,7 @@ import re
 import threading
 import weakref
 from itertools import islice
+from sys import intern
 from typing import Any, Dict, List, Optional
 
 import orjson as json
@@ -51,13 +52,20 @@ _consolidate_cache_local = threading.local()
 # 每个线程只处理上次检查后新增的失效记录。避免列表地址被反复复用时，
 # 新建的投影也被旧记录逐次清除。工作线程长时间不活跃而错过记录时整批失效。
 _pending_invalidate: collections.OrderedDict[int, int] = collections.OrderedDict()
-_invalidate_lock = threading.Lock()
+_invalidate_lock = threading.RLock()
 _invalidation_version = 0
 _PENDING_INVALIDATE_MAX = 256
 
 
+class _ProjectionCache(dict):
+    """支持弱引用，线程结束后登记项随本地缓存一起消失。"""
+
+
+_projection_caches: weakref.WeakValueDictionary[int, _ProjectionCache] = weakref.WeakValueDictionary()
+
+
 def invalidate_consolidate_cache(messages: list, *, release: bool = False) -> None:
-    """登记跨线程失效。会话释放时立即清理当前线程，其他线程在下次读取时清理。"""
+    """普通编辑登记失效。会话释放时同时摘除空闲工作线程的投影。"""
     global _invalidation_version
     key = id(messages)
     with _invalidate_lock:
@@ -66,8 +74,19 @@ def invalidate_consolidate_cache(messages: list, *, release: bool = False) -> No
         _pending_invalidate.move_to_end(key)
         if len(_pending_invalidate) > _PENDING_INVALIDATE_MAX:
             _pending_invalidate.popitem(last=False)
-    if release:
-        _purge_invalidated(_get_consolidate_cache())
+        if not release:
+            return
+        stale = {key}
+        # 只改动各线程的四项索引，不修改已经交给调用方的列表。
+        for cache in tuple(_projection_caches.values()):
+            entries = cache["_entries"]
+            for cache_key in tuple(entries):
+                if cache_key[0] == key:
+                    stale.add(id(entries.pop(cache_key)[2]))
+    # 不能持有会话锁进入其它插件。每个线程可能对同一原始列表生成了不同投影。
+    from ...dependencies import base_tokens
+
+    base_tokens.discard_message_tokens(stale, all_threads=True)
 
 
 def _weak_owner_ref(owner: Any) -> Optional["weakref.ReferenceType"]:
@@ -161,8 +180,10 @@ def _get_consolidate_cache() -> dict:
     """获取 thread-local 的 LRU 缓存（OrderedDict 模拟 LRU）"""
     cache = getattr(_consolidate_cache_local, "cache", None)
     if cache is None:
-        cache = {"_entries": collections.OrderedDict()}
+        cache = _ProjectionCache(_entries=collections.OrderedDict())
         _consolidate_cache_local.cache = cache
+        with _invalidate_lock:
+            _projection_caches[id(cache)] = cache
     return cache
 
 
@@ -180,16 +201,21 @@ def _set_consolidate_cache(cache_key: tuple, list_len: int, result: list, tail_f
         tail_features: 写入时列表尾部窗口特征（下次命中校验用）
         owner_ref: 宿主弱引用探针（可 None）
     """
-    entries = _get_consolidate_cache()["_entries"]
-    previous = entries.pop(cache_key, None)
-    if len(entries) >= _MAX_CONSOLIDATE_ENTRIES:
-        _, previous = entries.popitem(last=False)
+    cache = _get_consolidate_cache()
+    entries = cache["_entries"]
+    with _invalidate_lock:
+        # 规范化期间发生过失效，不把正在释放的会话重新放回工作线程。
+        if cache.get("version", 0) != _invalidation_version:
+            return
+        previous = entries.pop(cache_key, None)
+        if len(entries) >= _MAX_CONSOLIDATE_ENTRIES:
+            _, previous = entries.popitem(last=False)
+        entries[cache_key] = (list_len, tail_features, result, owner_ref)
     if previous is not None:
         # 追加、重算或淘汰后，旧投影不再能通过会话列表定位，立即移除估算器中的引用。
         from ...dependencies import base_tokens
 
         base_tokens.discard_message_tokens({id(previous[2])})
-    entries[cache_key] = (list_len, tail_features, result, owner_ref)
 
 
 # ==========
@@ -947,11 +973,14 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
     if not isinstance(message, dict):
         return None
 
-    role = str(message.get("role", "") or "").strip()
-    if role not in VALID_MESSAGE_ROLES:
-        return None
+    role = message.get("role", "")
+    if type(role) is not str or role not in VALID_MESSAGE_ROLES:
+        role = str(role or "").strip()
+        if role not in VALID_MESSAGE_ROLES:
+            return None
 
-    normalized: Dict[str, Any] = {"role": role}
+    # 只共享白名单中的固定标识，用户正文和自定义模型名不进入全局字符串表。
+    normalized: Dict[str, Any] = {"role": intern(role) if type(role) is str else role}
     hook_event = message.get("_hook_event")
     turn_id = user_turn_id(message) if role == "user" else None
     # 子代理完成/进展事件本身就代表内部投递。旧版不同版本的文案前缀并不
@@ -978,14 +1007,17 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
     if message.get("_interject_pending") is True:
         normalized["_interject_pending"] = True
 
-    if message.get("timestamp"):
-        normalized["timestamp"] = str(message.get("timestamp"))
+    if stamp := message.get("timestamp"):
+        normalized["timestamp"] = str(stamp)
 
     # 毫秒级时间戳（所有 role 通用）。``timestamp`` 只有秒级精度，同秒连发的
     # 多条消息（hook 注入、并行工具结果）排不出先后 → 轨迹分析必需的字段。
     # ⚠️ 新字段必须加进这个白名单，否则会被 consolidate_messages 剥掉。
     ts_ms = message.get("ts_ms")
-    if isinstance(ts_ms, (int, float)) and not isinstance(ts_ms, bool) and ts_ms > 0:
+    if type(ts_ms) is int:
+        if ts_ms > 0:
+            normalized["ts_ms"] = ts_ms
+    elif ts_ms is not None and isinstance(ts_ms, (int, float)) and not isinstance(ts_ms, bool) and ts_ms > 0:
         normalized["ts_ms"] = int(ts_ms)
 
     if (
@@ -1001,12 +1033,12 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
         if role == "user":
             params = message.get("params")
             normalized["params"] = dict(params) if isinstance(params, dict) else {}
-        elif message.get("_output_phase") in _OUTPUT_PHASES:
-            normalized["_output_phase"] = message["_output_phase"]
-        if message.get("model_name"):
-            normalized["model_name"] = str(message["model_name"])
-        if role == "assistant" and message.get("provider_name"):
-            normalized["provider_name"] = str(message["provider_name"])
+        elif (phase := message.get("_output_phase")) in _OUTPUT_PHASES:
+            normalized["_output_phase"] = intern(phase) if type(phase) is str else phase
+        if model := message.get("model_name"):
+            normalized["model_name"] = str(model)
+        if role == "assistant" and (provider := message.get("provider_name")):
+            normalized["provider_name"] = str(provider)
         _restore_legacy_hook(message, normalized, include_team_mail=role == "user" and not turn_id)
         return normalized
 
@@ -1058,8 +1090,8 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
             events = [event for item in message["_context_activity"][-8:] if (event := clean_activity(item))]
             if events:
                 normalized["_context_activity"] = events
-        if message.get("_output_phase") in _OUTPUT_PHASES:
-            normalized["_output_phase"] = message["_output_phase"]
+        if (phase := message.get("_output_phase")) in _OUTPUT_PHASES:
+            normalized["_output_phase"] = intern(phase) if type(phase) is str else phase
         # DeepSeek V4 thinking mode: 保留 reasoning_content
         reasoning = message.get("reasoning_content")
         # 保留显式空值：DeepSeek/Console thinking + tool_calls 协议要求字段存在。
@@ -1221,16 +1253,17 @@ def _purge_invalidated(cache: dict) -> None:
             if stamp <= last:
                 break
             stale.add(key)
-    cache["version"] = version
+        cache["version"] = version
+        if reset:
+            entries.clear()
+        else:
+            for cache_key in tuple(entries):
+                if cache_key[0] in stale:
+                    stale.add(id(entries.pop(cache_key)[2]))
     if reset:
-        entries.clear()
         base_tokens.clear_session_token_caches(keep_text_estimates=True)
-        return
-    for cache_key in list(entries):
-        if cache_key[0] in stale:
-            normalized = entries.pop(cache_key)[2]
-            stale.add(id(normalized))
-    base_tokens.discard_message_tokens(stale)
+    else:
+        base_tokens.discard_message_tokens(stale)
 
 
 def consolidate_messages(messages: List[Dict[str, Any]], *, owner: Any = None) -> List[Dict[str, Any]]:
@@ -1269,7 +1302,9 @@ def consolidate_messages(messages: List[Dict[str, Any]], *, owner: Any = None) -
         if n == cached_n:
             # 长度未变：仅校验尾部窗口（O(W)），命中则复用同一列表对象
             if _msg_tail_features(messages, n) == cached_tail:
-                entries.move_to_end(cache_key)  # 更新 LRU 位置
+                with _invalidate_lock:
+                    if entries.get(cache_key) is cached:
+                        entries.move_to_end(cache_key)
                 return cached_norm
         elif n > cached_n:
             # 纯追加：旧前缀尾部未变 → 只 normalize 新增的 Δ 条。

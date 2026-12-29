@@ -86,3 +86,44 @@ def test_stream_and_full_render_identical_pixels(qtbot):
     qtbot.wait(80)
     assert len(complete._widgets) == len(streamed._widgets) == 5
     assert streamed.grab().toImage() == complete.grab().toImage()
+
+
+@pytest.mark.parametrize("literal", ["if a < b:", "std::vector<int> xs;", "<p>内容🦊</p>", "<custom>html</custom>"])
+def test_angles_in_code_reuse_prefix_but_keep_outer_markers(qapp, literal):
+    first = f"说明\n```html\n{literal}\n```\n"
+    blocks, state = viewer._parse_viewer_blocks(first, "", None)
+    extended = first + "下一条\n```python\nif x <"
+    next_blocks, state = viewer._parse_viewer_blocks(extended, first, state)
+    assert next_blocks[1] is blocks[1]
+    assert next_blocks == viewer.parse_blocks(extended)
+    for tail in ("tool>\nname: read\n</tool>", "think>解释</think>", "/tool>", "/think>"):
+        text = extended + tail
+        current, _ = viewer._parse_viewer_blocks(text, extended, state)
+        assert current == viewer.parse_blocks(text)
+
+
+def test_plugin_tags_outside_code_are_resolved_again(qapp, monkeypatch):
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+
+    tags = []
+    monkeypatch.setattr(UIPluginRegistry, "get_registered_tag_names", lambda self: tags)
+    monkeypatch.setattr(viewer, "_render_plugin_tag_html", lambda tag, content, closed: f"<b>{content}</b>")
+    first = "```html\n<b>1</b>\n```\n<custom>hello</custom>\n```py\n1\n```\n"
+    blocks, state = viewer._parse_viewer_blocks(first, "", None)
+    tags.append("custom")
+    current, _ = viewer._parse_viewer_blocks(first + "尾", first, state)
+    assert current[0] is blocks[0]
+    assert any(block["type"] == "tag" for block in current)
+    assert current == viewer.parse_blocks(first + "尾")
+
+
+def test_finalized_code_keeps_widgets_without_parse_state(qtbot):
+    view = viewer.MarkdownBlockViewer()
+    qtbot.addWidget(view)
+    text = "标题\n```python\nif x < y: print(x)\n```\n\n完成"
+    view.set_markdown(text)
+    assert view._parse_cache[1]
+    widgets = view._widgets.copy()
+    view.finish_streaming()
+    assert view._parse_cache == (None, None)
+    assert view._widgets == widgets and view.get_plain_text() == text

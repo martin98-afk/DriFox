@@ -91,7 +91,7 @@ from .render import (
 )
 from .render.group_dom import GROUP_CSS, GROUP_JS
 from .render.live_rows import completes_list_marker, render_rows
-from .render.web_skeleton import WebSkeleton, cache_skeleton
+from .render.web_skeleton import WebSkeleton, cache_skeleton, navigation_html
 from ..contracts.message_layout import ORIGINAL, describe_group, layout_items
 from .render_crash_queue import RenderCrashQueue
 from .card_render_core import (
@@ -2402,12 +2402,7 @@ class CodeWebViewer(ServoView):
         if not baseUrl.isEmpty():
             bootstrap = '<base href="' + escape(baseUrl.toString(QUrl.FullyEncoded), quote=True) + '">' + bootstrap
         self._document_loaded = False
-        if html:
-            head = re.search(r"<head\b[^>]*>", html, re.IGNORECASE)
-            prefix = re.match(r"\s*(?:<!doctype\s+html[^>]*>\s*)?(?:<html\b[^>]*>\s*)?", html, re.IGNORECASE)
-            pos = head.end() if head else prefix.end()
-            html = html[:pos] + (bootstrap if head else "<head>" + bootstrap + "</head>") + html[pos:]
-        super().setHtml(html)
+        super().setHtml(navigation_html(html, bootstrap) if html else "")
 
     def reset_for_reuse(self):
         """归还 ``WebViewPool`` 前的重置：**保留骨架**，只清空内容与卡片状态。
@@ -3572,7 +3567,7 @@ class CodeWebViewer(ServoView):
 
     def _show_skeleton(self, document: WebSkeleton):
         self._page_skeleton = document
-        self.setHtml(document.page_html, QUrl.fromLocalFile(_PROJECT_ROOT + "/"))
+        self.setHtml(document, QUrl.fromLocalFile(_PROJECT_ROOT + "/"))
 
     def _retry_skeleton_inline(self, url: str):
         document = self.__dict__.get("_page_skeleton")
@@ -11349,14 +11344,12 @@ class CodeWebViewer(ServoView):
         if live and index == len(blocks) - 1 and not blocks[index].get("_output_phase"):
             cache = self.__dict__.get("_chart_prefix")
             if cache is not None:
-                result = cache.split(source)
+                pending_only = not self.__dict__.get("_composite_band") or not cache.parts
+                result = cache.split(source, pending_only=pending_only)
                 if result is not None:
                     charts, tail, pending = result
                     self._svg_progress(pending)
                     if charts:
-                        self._band_has_svg = True
-                        if not self.__dict__.get("_composite_band"):
-                            self.__dict__.pop("_chart_prefix", None)
                         return self._chart_parts(blocks, index, charts, tail, True)
                     if pending:
                         blocks = list(blocks)
@@ -11390,11 +11383,10 @@ class CodeWebViewer(ServoView):
             # 不修改消息数据和工具锚点。关闭图表时只追加这张图，
             # 后续短正文沿用逐帧队列，避免每包都替换已有的 SVG。
             charts = [visible[start:end] for start, end in zip([0, *ends[:-1]], ends)] if ends else []
-            if live and (not charts or self.__dict__.get("_composite_band")):
+            if live:
                 cache = ChartPrefix(charts)
-                if waiting:
-                    waiting = cache.remember_svg(source, len(visible))
-                if charts or waiting:
+                waiting = waiting and cache.remember_svg(source, len(visible))
+                if waiting or (charts and self.__dict__.get("_composite_band")):
                     self._chart_prefix = cache
             if ends:
                 return self._chart_parts(blocks, index, charts, visible[ends[-1] :], live)

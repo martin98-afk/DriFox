@@ -240,6 +240,7 @@ def _schemas():
     return exports(
         toolkit,
         "compact_tool_schemas",
+        "copy_tool_schemas",
         "get_builtin_tools_schema",
         ensure_plugin_tools_loaded="_ensure_plugin_tools_loaded",
     )

@@ -492,7 +492,11 @@ DRIFOX_TEST_CARD_ROOT=/path/to/isolated/plugins QT_QPA_PLATFORM=offscreen \
 - 显式声明覆盖同路径的自动识别结果。标准组件目录、根入口和清单保留原路由。根配置文件和同名源码目录分开处理，例如 `.lsp.json` 仍通知 LSP，而 `tool_runtime/lsp/*.py` 依照清单更新服务。宿主忽略绝对路径、上跳路径、通配符、控制事件和未知组件。声明不会创建、启用组件或授予能力。
 - 使用自定义导入器的插件仍需管理自己的模块缓存。需要宿主清理的共享模块应按原有约定声明 `module_prefixes`。参见 `assistant_hub`、`system-im` 和 `system-subagent` 的清单。
 
-共享包应使用插件专属名称。以终端为例，工具和 UI 共享 `drifox_terminal.tasks` 的任务表，导入结束时只移除各自临时加入的插件目录。若把插件根目录长期放在 `sys.path` 前端，其他插件的顶层 `ui` 导入可能指向终端页面。回归见 `tests/plugins/test_terminal_document.py`。
+共享包应使用插件专属名称。终端工具和 UI 导入结束时只移除各自临时加入的插件目录。若把插件根目录长期放在 `sys.path` 前端，其他插件的顶层 `ui` 导入可能指向终端页面。
+
+- `terminal` 的共享实现会同时通知工具和界面。清单只清理 `drifox_terminal.tasks` 与 `drifox_terminal.shell`，父包保留任务表、锁和同一个退出回调。已启动的任务沿用原对象，新任务使用新实现。真正卸载工具时关闭任务。修改持有状态的父包本身需要重启。回归见 `tests/plugins/test_terminal_document.py`。
+- `system-ptc/runtime.py` 保存时通知工具入口，新调用使用新运行时。已启动的子进程继续执行自己的代码。
+- 对随包插件中声明了 `module_prefixes` 的本地 Python 模块，宿主核对实际文件归属，换代时从源码加载。旧版 SDK 的导入兼容仍限用户安装目录。
 
 ## 自定义消息块刷新
 
@@ -610,7 +614,7 @@ UI 事件总线按每次登记识别回调。如果较早的回调卸载了其�
 
 ### Windows 上的共享包、控件与文件读取
 
-`tests/plugins/test_reload_shared_paths.py` 遍历随包服务插件中的 Python 源文件，跳过根包标记、测试、依赖和字节码目录，逐一核对服务路由。这项检查只核对事件分派。实际发布另由 Qt 离屏用例和社区插件临时副本验证。社区验收需要提供含 `taskboard` 的插件目录，测试不会写入原插件。
+`tests/plugins/test_reload_shared_paths.py` 遍历随包服务插件中的 Python 源文件，跳过根包标记、测试、依赖和字节码目录，逐一核对服务路由。普通随包插件也检查标准目录之外的共享 Python 源文件是否有组件接收。路由检查只核对事件分派。实际发布另由 Qt 离屏用例和社区插件临时副本验证。社区验收需要提供含 `taskboard` 的插件目录，测试不会写入原插件。
 
 ```powershell
 $env:QT_QPA_PLATFORM = "offscreen"

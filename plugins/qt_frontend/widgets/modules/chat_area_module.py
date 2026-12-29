@@ -297,6 +297,25 @@ class ChatMessageLayout(QVBoxLayout):
         super().setGeometry(rect)
 
 
+def create_message_search_bar(host):
+    from ..message_search import MessageSearchBar
+
+    bar = MessageSearchBar(host)
+    query_handler = getattr(host, "_on_message_search_query", None)
+    next_handler = getattr(host, "_navigate_message_search", None)
+    close_handler = getattr(host, "_close_message_search", None)
+    if callable(query_handler):
+        bar.queryChanged.connect(query_handler)
+    if callable(next_handler):
+        bar.nextRequested.connect(lambda: next_handler(1))
+        bar.previousRequested.connect(lambda: next_handler(-1))
+    if callable(close_handler):
+        bar.closed.connect(close_handler)
+    bar.hide()
+    host._message_search_bar = bar
+    return bar
+
+
 class ChatAreaModule(UIModule):
     """对话区模块：top/bottom 卡容器间嵌入 chat scroll 区域"""
 
@@ -312,7 +331,6 @@ class ChatAreaModule(UIModule):
         from ..ui_helpers import CHAT_SCROLL_STYLE
         from ...utils.theme_manager import theme_manager
         from ..decoration_layer import DecorationLayer
-        from ..message_search import MessageSearchBar
 
         layout = host.layout()
 
@@ -365,18 +383,8 @@ class ChatAreaModule(UIModule):
         # _top_card_container / _bottom_card_container 已在 setup_ui 头部创建
         if getattr(host, "_top_card_container", None) is not None:
             layout.addWidget(host._top_card_container)
-        host._message_search_bar = MessageSearchBar(host)
-        query_handler = getattr(host, "_on_message_search_query", None)
-        next_handler = getattr(host, "_navigate_message_search", None)
-        close_handler = getattr(host, "_close_message_search", None)
-        if callable(query_handler):
-            host._message_search_bar.queryChanged.connect(query_handler)
-        if callable(next_handler):
-            host._message_search_bar.nextRequested.connect(lambda: next_handler(1))
-            host._message_search_bar.previousRequested.connect(lambda: next_handler(-1))
-        if callable(close_handler):
-            host._message_search_bar.closed.connect(close_handler)
-        host._message_search_bar.hide()
+        # 每个聊天页只挂快捷键。首次搜索再创建独立的 Tool 窗口和输入控件。
+        host._message_search_bar = None
         layout.addWidget(host.chat_scroll_area, 1)
         if getattr(host, "_bottom_card_container", None) is not None:
             layout.addWidget(host._bottom_card_container)

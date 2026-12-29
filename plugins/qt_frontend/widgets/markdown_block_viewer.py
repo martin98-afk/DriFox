@@ -30,7 +30,7 @@ from PyQt5.QtCore import QEvent, QFile, QEasingCurve, QPoint, QPointF, QProperty
 
 # [X1] 四级派发间隔：常量权威定义在 card_render_core（模块级导出）。
 # 本模块由 message_card 懒导入，彼时 card_render_core 已在 sys.modules，零额外成本。
-from ._bounded_caches import _BoundedToolMdCache
+from ._bounded_caches import _BoundedToolMdCache, remember_tool_markdown
 from .card_render_core import (
     ADAPTIVE_FAST_MS,
     ADAPTIVE_SAFETY_MS,
@@ -933,10 +933,16 @@ class _FencePrefix(NamedTuple):
 
 
 def _parse_viewer_blocks(md, prev_md, state):
-    """纯正文按已换行的闭栏复用。含标签时仍由外层 think/tool 解析器决定切分。"""
+    """复用已换行的闭栏。代码中的 HTML、泛型和比较运算符不影响之前的代码块。"""
     if prev_md is None or not md.startswith(prev_md):
         state = None
-    if "<" in md or "```" not in md:
+    # 前缀切点必在闭栏和换行之间，标签不会横跨切点。外层解析会剥离孤立的结束标签，
+    # 因此即使代码中只出现 </tool> 或 </think> 也必须回原路径。
+    offset = state.end if isinstance(state, _FencePrefix) else 0
+    if (not offset and "```" not in md) or (
+        md.find("<", offset) >= 0
+        and any(md.find(tag, offset) >= 0 for tag in (_THINK_OPEN, _THINK_CLOSE, _TOOL_OPEN, _TOOL_CLOSE))
+    ):
         if state and not isinstance(state, _FencePrefix):
             return _parse_blocks_incremental(md, prev_md, state)
         return parse_blocks(md, with_spans=True)
@@ -949,13 +955,19 @@ def _parse_viewer_blocks(md, prev_md, state):
     blocks = state.blocks.copy()
     spans = []
     stable = end = 0
+    cacheable = True
     for i, (kind, body, lang, closed) in enumerate(_split_code_fences(md[start:], spans)):
         if kind == "text":
-            blocks.extend(_plain_text_blocks(body))
+            if "<" in body:
+                # 插件可以随时更换内联标签渲染器，含潜在标签的正文每轮重新解析。
+                cacheable = False
+                blocks.extend(_split_plugin_tags(body))
+            else:
+                blocks.extend(_plain_text_blocks(body))
         else:
             blocks.append({"type": "code", "lang": lang, "code": body, "closed": closed})
             # 文末的三反引号还可能收到非空白字符，导致闭栏失效。
-            if closed and start + spans[i][1] < len(md):
+            if cacheable and closed and start + spans[i][1] < len(md):
                 end = start + spans[i][1]
                 stable = len(blocks)
     if stable:
@@ -3466,7 +3478,8 @@ class MarkdownBlockViewer(QWidget):
             md = runs[0][0].strip()
         prev_md, prev_segs = self._parse_cache
         blocks, segs = _parse_viewer_blocks(md, prev_md, prev_segs)
-        self._parse_cache = (md, segs)
+        # 静态历史和已结束的回复没有下一批文本。保留完整 Markdown 和控件，不再持有中间段。
+        self._parse_cache = (md, segs) if self._streaming or self._waiting_for_tools else (None, None)
         if runs:
             for i, (segment, preview) in enumerate(runs):
                 if i and segment.strip():
@@ -3594,6 +3607,8 @@ class MarkdownBlockViewer(QWidget):
 
         kinds = []
         rendered = []
+        previous, prefix = self._parse_cache
+        self._parse_cache = (None, None)
         for block in source:
             kind = block["type"]
             if kind in ("tool_streaming", "context_activity"):
@@ -3604,10 +3619,18 @@ class MarkdownBlockViewer(QWidget):
                 if md is None:
                     md = content_to_markdown([block])
                     if tid:
-                        self._tool_md_cache[tid] = md
+                        remember_tool_markdown(self._tool_md_cache, tid, md)
                 if kind == "reasoning" and block is source[-1] and self._streaming and not self._thinking_finalized:
                     md = md.removesuffix("</think>")
-                parsed = parse_blocks(md)
+                # 布局插件仍接收全部块。仅复用末条流式文本内已闭合的代码围栏，
+                # 不缓存布局决策、工具状态或插件标签的渲染结果。
+                if kind == "text" and block is source[-1] and "```" in md:
+                    cached = prefix if isinstance(prefix, _FencePrefix) else None
+                    parsed, state = _parse_viewer_blocks(md, previous, cached)
+                    if self._streaming and isinstance(state, _FencePrefix) and state.end:
+                        self._parse_cache = (md, state)
+                else:
+                    parsed = parse_blocks(md)
                 if block.get("_result_view"):
                     parsed = [_view_block(b, block["_result_view"]) for b in parsed]
             kinds.append("reasoning" if kind == "reasoning" else "body" if parsed else "blank")

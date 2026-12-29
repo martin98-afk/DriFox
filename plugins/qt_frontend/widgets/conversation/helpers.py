@@ -19,8 +19,8 @@ def image_path_to_data_uri(img_path: str) -> "str | None":
     import base64 as _base64
     import os as _os
 
-    from PyQt5.QtCore import QByteArray, QBuffer, QIODevice, Qt
-    from PyQt5.QtGui import QImage
+    from PyQt5.QtCore import QByteArray, QBuffer, QFile, QIODevice, Qt
+    from PyQt5.QtGui import QImageReader
 
     _MIME_MAP = {
         ".png": "image/png",
@@ -35,8 +35,19 @@ def image_path_to_data_uri(img_path: str) -> "str | None":
 
     try:
         with open(img_path, "rb") as f:
-            raw_bytes = f.read()
-        raw_size = len(raw_bytes)
+            raw_size = _os.fstat(f.fileno()).st_size
+            if raw_size >= 20 * 1024 * 1024:
+                # 不带文件名，和 fromData 一样按内容识别图片，不按扩展名选解码器。
+                source = QFile()
+                if not source.open(f.fileno(), QIODevice.ReadOnly):
+                    raise OSError(source.errorString())
+                try:
+                    img = QImageReader(source).read()
+                finally:
+                    source.close()
+            else:
+                raw_bytes = f.read()
+                raw_size = len(raw_bytes)
         ext = _os.path.splitext(img_path)[1].lower()
         mime = _MIME_MAP.get(ext, "image/png")
 
@@ -56,8 +67,6 @@ def image_path_to_data_uri(img_path: str) -> "str | None":
             return f"data:{mime};base64," + _base64.b64encode(raw_bytes).decode("ascii")
 
         # 第三档：>20MB QImage 降采样到 2048px JPEG q85
-        img = QImage.fromData(raw_bytes)
-        del raw_bytes
         if img.isNull():
             logger.warning(f"[ImageAttach] QImage 解码失败 {img_path}")
             return None

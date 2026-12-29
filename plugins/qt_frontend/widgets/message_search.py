@@ -31,7 +31,15 @@ from ..utils.motion import retarget
 from ..utils.appearance import get_icon
 from .choice_list import draw_search_track
 from .composer_buttons import ComposerButton
-from .long_message import LongMessageEdit
+from .long_message import LongMessageEdit, utf16_units
+
+
+def _block_text(block) -> str | None:
+    if isinstance(block, str):
+        return block
+    if isinstance(block, dict) and isinstance(text := block.get("text"), str):
+        return text
+    return None
 
 
 def searchable_message_text(message: dict[str, Any]) -> str:
@@ -41,13 +49,7 @@ def searchable_message_text(message: dict[str, Any]) -> str:
         return content
     if not isinstance(content, list):
         return ""
-    parts = []
-    for block in content:
-        if isinstance(block, str):
-            parts.append(block)
-        elif isinstance(block, dict) and isinstance(block.get("text"), str):
-            parts.append(block["text"])
-    return "\n".join(parts)
+    return "\n".join(text for block in content if (text := _block_text(block)) is not None)
 
 
 # 这些字符没有大小写，也不会由其他字符的 casefold 展开得到。
@@ -92,7 +94,7 @@ def _search_blocks(text: str, needle: str, literal: bool):
         if literal:
             # 中文等字面量直接读原文范围，不复制整块。
             count = text.count(needle, start, end)
-            yield end, count
+            yield end / len(text), count
             start = _unmatched_start(text, needle, start, end, count)
             continue
 
@@ -102,8 +104,49 @@ def _search_blocks(text: str, needle: str, literal: bool):
         cross = (tail + block[: len(needle) - 1]).find(needle) if tail else -1
         left = cross + len(needle) - len(tail) if cross >= 0 else 0
         count = block.count(needle, left)
-        yield end, count + (cross >= 0)
+        yield end / len(text), count + (cross >= 0)
         tail = block[_unmatched_start(block, needle, left, len(block), count) :]
+
+
+def _search_parts(content: list, needle: str, literal: bool):
+    """多模态正文按块检索，进度按块数和块内位置累计。非文本块不产生换行。"""
+    size = max(_SEARCH_BLOCK_CHARS, len(needle))
+    multiline = "\n" in needle
+    tail = ""
+    seen = False
+    count = scanned = 0
+    for i, block in enumerate(content):
+        if i and (i % 256 == 0 or scanned >= size):
+            yield i / len(content), count
+            count = scanned = 0
+        text = _block_text(block)
+        if text is None:
+            continue
+        if multiline and seen:
+            tail += "\n"
+        seen = True
+        # 普通查询不能跨过块间的换行，直接复用长字符串的分段路径。
+        if not multiline:
+            if len(text) <= size:
+                count += (text if literal else text.casefold()).count(needle)
+            else:
+                for progress, matches in _search_blocks(text, needle, literal):
+                    count += matches
+                    if progress < 1:
+                        yield (i + progress) / len(content), count
+                        count = 0
+        else:
+            # 换行本身也可能完成匹配。空文本块保留，连续多次换行仍按整篇计数。
+            for start in range(0, max(1, len(text)), size):
+                if start:
+                    yield (i + start / len(text)) / len(content), count
+                    count = 0
+                part = tail + text[start : start + size].casefold()
+                matches = part.count(needle)
+                count += matches
+                tail = part[_unmatched_start(part, needle, 0, len(part), matches) :]
+        scanned += len(text)
+    yield 1.0, count
 
 
 class MessageSearchIndex:
@@ -122,17 +165,23 @@ class MessageSearchIndex:
         for row, batch in enumerate(batches):
             offset = 0
             for message_index, message in enumerate(batch or ()):
-                text = searchable_message_text(message)
-                if self._query and len(text) > _SEARCH_BLOCK_CHARS:
+                content = message.get("content") if isinstance(message, dict) else None
+                if isinstance(content, str) and len(content) <= _SEARCH_BLOCK_CHARS:
+                    count = (content if self._literal else content.casefold()).count(self._query)
+                elif isinstance(content, (str, list)) and self._query:
+                    if isinstance(content, list):
+                        steps = _search_parts(content, self._query, self._literal)
+                    else:
+                        steps = _search_blocks(content, self._query, self._literal)
                     count = 0
-                    for end, matches in _search_blocks(text, self._query, self._literal):
+                    for progress, matches in steps:
                         count += matches
-                        if end < len(text) and (first_slice or time.perf_counter() >= deadline):
-                            yield (row + (message_index + end / len(text)) / len(batch)) / len(batches)
+                        if progress < 1 and (first_slice or time.perf_counter() >= deadline):
+                            yield (row + (message_index + progress) / len(batch)) / len(batches)
                             first_slice = False
                             deadline = time.perf_counter() + 0.004
                 else:
-                    count = (text if self._literal else text.casefold()).count(self._query)
+                    count = 0
                 if count:
                     is_tool = message.get("role") == "tool"
                     self._ranges.append((start + row, message_index, 0 if is_tool else offset))
@@ -179,17 +228,19 @@ def collect_message_search_hits(batches: list, query: str):
     return hits.results()
 
 
-def _literal_find_source(text: str, query: str) -> tuple[str, str] | None:
+def _can_fold_ascii(text: str, query: str) -> bool:
     """只采用和 re.IGNORECASE 等价、且原文下标不会变化的字面量。"""
-    if _LITERAL_QUERY.fullmatch(query):
-        return text, query
     # 中英混合词（如「错误码 ERR」）只需折叠 ASCII 字母，保留原文下标。
     if not query or (not query.isascii() and not _LITERAL_QUERY.fullmatch(re.sub(r"[A-Za-z]+", "", query))):
-        return None
+        return False
     # İ 小写会扩成两个码位。ı、ſ 和 K 也参与正则的 ASCII 忽略大小写匹配。
-    if not text.isascii() and any(ch in text for ch in "İıſK"):
-        return None
-    return text.lower(), query.lower()
+    return text.isascii() or not any(ch in text for ch in "İıſK")
+
+
+def _literal_find_source(text: str, query: str) -> tuple[str, str] | None:
+    if _LITERAL_QUERY.fullmatch(query):
+        return text, query
+    return (text.lower(), query.lower()) if _can_fold_ascii(text, query) else None
 
 
 def _match_start(source: str, needle: str, first: int) -> tuple[int, int]:
@@ -209,6 +260,46 @@ def _match_start(source: str, needle: str, first: int) -> tuple[int, int]:
     return left, skipped
 
 
+_FIND_CHARS = 32768
+
+
+def _fold_block(text: str, left: int, size: int) -> str:
+    # UTF-8 的非 ASCII 字节均 >= 128。bytes.lower 不会改变它们，也不会展开码位。
+    return text[left : left + size].encode("utf-8", "surrogatepass").lower().decode("utf-8", "surrogatepass")
+
+
+@dataclass(slots=True)
+class _FoldedIndex:
+    """每个有命中的分段只记录首个命中序号与原文起点，不留存整篇小写副本。"""
+
+    starts: list[tuple[int, int]]
+    total: int
+    size: int
+
+    @classmethod
+    def scan(cls, text: str, needle: str):
+        size = max(_FIND_CHARS, len(needle) * 2)
+        starts = []
+        left = total = 0
+        while left < len(text):
+            block = _fold_block(text, left, size)
+            count = block.count(needle)
+            if count:
+                starts.append((total, left))
+                total += count
+            if left + size >= len(text):
+                break
+            left += _unmatched_start(block, needle, 0, len(block), count)
+        return cls(starts, total, size)
+
+    def locate(self, text: str, needle: str, first: int) -> tuple[int, int]:
+        base, left = self.starts[bisect_right(self.starts, (first, len(text))) - 1]
+        if first - base <= 512:
+            return left, base
+        pos, skipped = _match_start(_fold_block(text, left, self.size), needle, first - base)
+        return left + pos, base + skipped
+
+
 @dataclass(slots=True)
 class _UserMatchWindow:
     document: QTextDocument
@@ -219,9 +310,10 @@ class _UserMatchWindow:
     normal: QTextCharFormat
     total: int = 0
     active: int = -1
+    folded: _FoldedIndex | None = None
 
     @classmethod
-    def build(cls, document, query, index, reader: LongMessageEdit | None = None):
+    def build(cls, document, query, index, reader: LongMessageEdit | None = None, *, previous=None):
         # 只保留当前位置附近的 256 个选区。Qt 下标以 UTF-16 编码单元计数。
         text = reader.source if reader is not None else document.toPlainText()
         units = document.characterCount() - 1 - (len(reader.breaks) if reader is not None else 0)
@@ -231,11 +323,29 @@ class _UserMatchWindow:
         window = cls(document, document.revision(), query, max(0, index - 128), [], fmt)
         offset = last = 0
         wide = units != len(text)
-        literal = _literal_find_source(text, query) if window.first > 512 else None
-        start, base = _match_start(*literal, window.first) if literal else (0, 0)
+        literal = total = None
+        if previous is not None and previous.contains(document, query, -1):
+            window.folded = getattr(previous, "folded", None)
+        if (
+            window.folded is None
+            and len(text) > _FIND_CHARS
+            and not text.isascii()
+            and not _LITERAL_QUERY.fullmatch(query)
+            and _can_fold_ascii(text, query)
+        ):
+            window.folded = _FoldedIndex.scan(text, query.lower())
+        if window.folded is not None:
+            total = window.folded.total
+            if total <= window.first:
+                window.total = total
+                return window
+            start, base = window.folded.locate(text, query.lower(), window.first)
+        else:
+            literal = _literal_find_source(text, query) if window.first > 512 else None
+            start, base = _match_start(*literal, window.first) if literal else (0, 0)
         if wide and start > len(text) // 2:
             # 从文档尾反推 UTF-16 偏移，避免把前面几十万字符再次编码。
-            offset = units - len(text[start:].encode("utf-16-le")) // 2
+            offset = units - utf16_units(text, start, len(text))
             last = start
         matches = re.compile(re.escape(query), re.IGNORECASE).finditer(text, start)
         for i, match in enumerate(matches, base):
@@ -243,7 +353,7 @@ class _UserMatchWindow:
             if i < window.first:
                 continue
             if wide:
-                offset += len(text[last : match.start()].encode("utf-16-le")) // 2
+                offset += utf16_units(text, last, match.start())
                 length = len(match.group().encode("utf-16-le")) // 2
                 last = match.start()
             else:
@@ -259,6 +369,9 @@ class _UserMatchWindow:
             selection.format = fmt
             window.selections.append(selection)
             if len(window.selections) == 256:
+                if total is not None:
+                    window.total = total
+                    break
                 # 窗口之外只要总数。从本次匹配的末尾继续，保证相邻命中不重叠。
                 if literal is None:
                     literal = _literal_find_source(text, query)
@@ -305,7 +418,8 @@ def highlight_user_text(edit, query: str, index: int) -> int:
         return 0
     document = edit.document()
     if window is None or not window.contains(document, query, index):
-        window = _UserMatchWindow.build(document, query, index, edit if isinstance(edit, LongMessageEdit) else None)
+        reader = edit if isinstance(edit, LongMessageEdit) else None
+        window = _UserMatchWindow.build(document, query, index, reader, previous=window)
     window.show(edit, index)
     edit._dfx_find_matches = window if window.total else None
     return window.total

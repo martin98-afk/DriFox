@@ -8,5 +8,6 @@
   "type": "system",
   "api_version": 2,
   "capabilities": ["tool.read"],
+  "reload_paths": {"runtime.py": ["tools"]},
   "components": {"tools": true}
 }

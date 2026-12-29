@@ -32,10 +32,8 @@ from drifox_zero.sdk import (
     qcolor_from_token,
     retarget,
 )
-from drifox_zero.sdk import DiffReportQueue
 
 from .snapshots import compute_review_task
-from .undo import ChangesUndoReview
 
 
 _REVIEW_HINT = "使用 code-reviewer 子代理审查本回合改动"
@@ -566,12 +564,16 @@ class FileChangesPanel(QFrame):
         if not self._is_current():
             return
         if self._reports is None:
+            from drifox_zero.sdk import DiffReportQueue
+
             self._reports = DiffReportQueue(self)
         self._reports.request(self.host, self.session_id, operations, title=title)
 
     def undo_changes(self):
         if not self._is_current():
             return
+        from .undo import ChangesUndoReview
+
         pending = self.host.__dict__.get("_pending_file_undo")
         if pending is not None:
             pending.close_review()

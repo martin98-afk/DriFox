@@ -498,7 +498,14 @@ def _bk_sig(block: Dict[str, Any], ctx: RenderCtx) -> tuple:
         )
 
     if btype in ("image_url", "input_image", "image"):
-        u = str(block.get("image_url", "")) or str(block.get("image", ""))
+        # 常见图片块是 {"url": data_uri, "detail": ...}。逐帧 str(dict) 会拷贝整张
+        # 图且每次得到新对象。仅对短的纯字符串映射保留有序快照，原地修改仍失效。
+        image = block.get("image_url", "")
+        if type(image) is dict and len(image) <= 8:
+            items = tuple(image.items())
+            if all(type(k) is str and type(v) is str for k, v in items):
+                return ("image_url", items, ctx.compact)
+        u = str(image) or str(block.get("image", ""))
         return (id(u), u, ctx.compact)
 
     # text 与未知类型统一按文本处理（与 ensure_content_blocks 的兜底语义一致）

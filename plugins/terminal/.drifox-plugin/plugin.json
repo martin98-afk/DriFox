@@ -13,6 +13,8 @@
         "name": "DriFox Team"
     },
     "type": "user",
+    "reload_paths": {"drifox_terminal": ["ui", "tools"]},
+    "module_prefixes": ["drifox_terminal.shell", "drifox_terminal.tasks"],
     "components": {
         "ui": true,
         "tools": true

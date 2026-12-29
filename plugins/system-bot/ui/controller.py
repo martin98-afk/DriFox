@@ -11,12 +11,10 @@ from PyQt5.QtWidgets import QApplication
 
 from . import model
 from . import skills as host_skills
-from .api import Api
 from .memory import memory_for, suggestion
 from .presets import REVIEW_PROMPT, fixed_steps, missing_material
 from .store import Store, close_pending, line, lines, next_due, now, uid
 from .teamwork import direct_members
-from .turn import Turn
 
 
 def _chat_events(queue) -> Iterator[tuple]:
@@ -52,6 +50,9 @@ class Controller(QObject):
     def __init__(self, base=None):
         super().__init__()
         from drifox_zero.sdk import get_app_data_dir
+
+        # 注册页签时无需加载工具执行、恢复与会话服务。
+        from .api import Api
 
         self.active = {}
         self.sides = {}
@@ -128,6 +129,8 @@ class Controller(QObject):
         *,
         no_tools=False,
     ):
+        from .turn import Turn
+
         key = target["id"]
         busy = key in (self.sides if aside else self.active)
         if self.closed or self.fault or busy or not (text.strip() or files):
@@ -493,6 +496,9 @@ class Controller(QObject):
             self.stop(key)
         self.tool_previews.clear()
         self.closed = True
+        if hasattr(self, "api"):
+            self.api.close_uploads()
+            self.api.close_restore()
 
     def due(self):
         if self.fault or self.closed:

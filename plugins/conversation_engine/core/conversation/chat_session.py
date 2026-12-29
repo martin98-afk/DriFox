@@ -214,8 +214,8 @@ class ChatSession:
         """会话可追加消息，不能直接持有规范化缓存的列表。读入时修复旧版重复的输入段。"""
         owned = []
         previous_user = None
-        # 只在本次重建期间索引长工具输出。相同长度只取一个候选，完整相等才共享不可变正文。
-        tool_texts: dict[int, str] = {}
+        # 只在本次重建期间索引长工具输出。等长的不同结果交替出现时也可复用。
+        tool_texts: dict[str, str] = {}
         # 输入来自读库或 worker 快照，只使用一次。直接写入会话自己的列表，
         # 避免缓存一个在释放会话时无法通过 self._messages 找到的临时投影。
         for raw in messages:
@@ -225,11 +225,9 @@ class ChatSession:
             if msg["role"] == "tool":
                 text = msg["content"]
                 if type(text) is str and len(text) >= 512:
-                    size = len(text)
-                    if text == (previous := tool_texts.get(size)):
-                        msg["content"] = previous
-                    else:
-                        tool_texts[size] = text
+                    if len(tool_texts) >= 4096:
+                        tool_texts.clear()
+                    msg["content"] = tool_texts.setdefault(text, text)
             # 规范化只为用户消息保留有效的非空轮次 ID。
             if msg.get("_turn_id"):
                 if previous_user is not None and msg == owned[previous_user]:

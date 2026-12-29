@@ -647,3 +647,20 @@ def test_edit_move_event_keeps_source_label(tmp_path):
     idx = hm._skill_to_hooks["test-plugin"][-1][1]
     assert hm.dynamic_unregister_hook("test-plugin", "PreToolUse", idx)
     assert "dyn_hook" not in hm._build_hook_source_map()
+
+
+def test_new_source_index_matches_full_rebuild_with_mixed_event_order(tmp_path):
+    manager = HookManager()
+
+    def register(owner, events):
+        config = {event: [{"hooks": [{"type": "command", "command": "echo test"}]}] for event in events}
+        assert manager.register_hooks_from_json(owner, str(tmp_path), config) == len(events)
+        index = manager._skill_to_hooks.copy()
+        manager._rebuild_skill_to_hooks()
+        assert manager._skill_to_hooks == index
+
+    register("one", ("PreToolUse", "PostToolUse"))
+    register("two", ("PostToolUse", "PreToolUse"))
+    register("one", ("PostToolUse",))
+    manager.unregister_skill_hooks("two")
+    register("two", ("PreToolUse", "PostToolUse"))

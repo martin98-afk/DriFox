@@ -239,6 +239,21 @@ class _ContentHeightLock(QObject):
 # 主题预览图缓存：{路径: (mtime, data URI)}。主题图解码 + 缩放 ~10ms/张，
 # 十来个主题每次重载都重算是白费；按 mtime 失效即可。
 _THEME_PREVIEW_CACHE: dict = {}
+_THEME_PREVIEW_LIMIT = 48
+_THEME_PREVIEW_BYTES = 3 * 1024 * 1024
+
+
+def _remember_theme_preview(source: str, stamp: float, uri: str) -> None:
+    """按实际字符串大小限制常驻预览。过大的图片仍原样交给页面显示。"""
+    _THEME_PREVIEW_CACHE.pop(source, None)
+    size = sys.getsizeof(uri)
+    if size > _THEME_PREVIEW_BYTES:
+        return
+    used = sum(sys.getsizeof(value[1]) for value in _THEME_PREVIEW_CACHE.values())
+    while len(_THEME_PREVIEW_CACHE) >= _THEME_PREVIEW_LIMIT or used + size > _THEME_PREVIEW_BYTES:
+        _, previous = _THEME_PREVIEW_CACHE.pop(next(iter(_THEME_PREVIEW_CACHE)))
+        used -= sys.getsizeof(previous)
+    _THEME_PREVIEW_CACHE[source] = (stamp, uri)
 
 
 def _theme_preview_source(entry: dict) -> tuple:
@@ -277,6 +292,15 @@ def _decode_theme_preview(source: str) -> str:
     if not image.save(buffer, fmt, -1 if fmt == "PNG" else 82):
         return ""
     return f"data:image/{fmt.lower()};base64," + base64.b64encode(bytes(buffer.data())).decode("ascii")
+
+
+def _remember_icon(cache: dict, key: tuple[str, bool], uri: str) -> None:
+    """插件和服务商可反复换名，不把全部历史名称和图标留在类上。"""
+    if not isinstance(key[0], str) or len(key[0]) > 512 or len(uri) > 64 * 1024:
+        return
+    cache[key] = uri
+    while len(cache) > 128:
+        cache.pop(next(iter(cache)))
 
 
 class _ThemePreviews(QObject):
@@ -332,9 +356,13 @@ class _ThemePreviews(QObject):
         values = self._pending.pop(key, ())
         if uri and values:
             source, stamp = key
-            _THEME_PREVIEW_CACHE[source] = (stamp, uri)
-            for value in values:
-                self._page.set_swatch_image("theme_style", value, uri)
+            _remember_theme_preview(source, stamp, uri)
+            publish = getattr(self._page, "set_swatch_images", None)
+            if publish is not None:
+                publish("theme_style", values, uri)
+            else:
+                for value in values:
+                    self._page.set_swatch_image("theme_style", value, uri)
         self._start_next()
 
 
@@ -1542,6 +1570,7 @@ class CapabilityActions:
         except Exception:  # noqa: BLE001
             key = (name, False)
         if key in cls._MCP_ICON_CACHE:
+            cls._MCP_ICON_CACHE[key] = cls._MCP_ICON_CACHE.pop(key)
             return cls._MCP_ICON_CACHE[key]
         uri = ""
         try:
@@ -1562,7 +1591,7 @@ class CapabilityActions:
                     buf.close()
         except Exception:  # noqa: BLE001 - 图标失败不影响列表
             uri = ""
-        cls._MCP_ICON_CACHE[key] = uri
+        _remember_icon(cls._MCP_ICON_CACHE, key, uri)
         return uri
 
     def _mcp_values(self) -> dict:
@@ -3232,6 +3261,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         except Exception:  # noqa: BLE001
             key = (provider_name, False)
         if key in cls._PROVIDER_ICON_CACHE:
+            cls._PROVIDER_ICON_CACHE[key] = cls._PROVIDER_ICON_CACHE.pop(key)
             return cls._PROVIDER_ICON_CACHE[key]
         uri = ""
         try:
@@ -3254,7 +3284,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                     buf.close()
         except Exception:  # noqa: BLE001 - 图标失败不影响列表
             uri = ""
-        cls._PROVIDER_ICON_CACHE[key] = uri
+        _remember_icon(cls._PROVIDER_ICON_CACHE, key, uri)
         return uri
 
     @staticmethod
@@ -4876,6 +4906,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             if source:
                 cached = _THEME_PREVIEW_CACHE.get(source)
                 if cached is not None and cached[0] == stamp:
+                    _THEME_PREVIEW_CACHE[source] = _THEME_PREVIEW_CACHE.pop(source)
                     image = cached[1]
                 else:
                     pending.setdefault((source, stamp), []).append(entry["id"])

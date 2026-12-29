@@ -809,10 +809,11 @@ class WorkbenchPanel(QWidget):
         page.webSearchRequested.connect(self._on_start_page_web_search)
         page.prefsChanged.connect(self._on_start_page_prefs_changed)
         page.prefsResetRequested.connect(self._on_start_page_prefs_reset)
+        page.entriesRequested.connect(self._refresh_start_pages)
         self._start_tabs[tab_id] = page
         self._slide.finish_now()
         self._append_tab(tab_id, page, opener=self.current_tab_id() if activate else None)
-        page.set_entries(self._start_page_entries())
+        self._refresh_start_pages()
         self._rebuild_tab_bar()
         if activate:
             self.set_current_tab(len(self._tab_order) - 1, user=True)
@@ -996,11 +997,13 @@ class WorkbenchPanel(QWidget):
 
     def _refresh_start_pages(self) -> None:
         """把最新插件清单推给所有开始页（注册表变化 / 切页刷新时调用）"""
-        if not self._start_tabs:
-            return
-        entries = self._start_page_entries()
+        entries = None
         for page in self._start_tabs.values():
             try:
+                if page.defer_entries_if_hidden():
+                    continue
+                if entries is None:
+                    entries = self._start_page_entries()
                 page.set_entries(entries)
             except RuntimeError:
                 pass
@@ -2291,10 +2294,7 @@ class WorkbenchPanel(QWidget):
         page = self._stack.currentWidget()
         if page is not None and any(page is p for p in self._start_tabs.values()):
             # 开始页：切回 / 刷新时同步最新插件清单（含右侧容器卡片）
-            try:
-                page.set_entries(self._start_page_entries())
-            except RuntimeError:
-                pass
+            self._refresh_start_pages()
         fn = getattr(page, "refresh_data", None)
         if callable(fn):
             try:

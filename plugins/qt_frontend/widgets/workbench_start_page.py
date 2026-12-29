@@ -1252,6 +1252,7 @@ class WorkbenchStartPage(QWidget):
     webSearchRequested = pyqtSignal(str)
     prefsChanged = pyqtSignal(list, list)
     prefsResetRequested = pyqtSignal()
+    entriesRequested = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -1260,6 +1261,7 @@ class WorkbenchStartPage(QWidget):
         self._bridge: _StartBridge | None = None
         self._ready = False
         self._entries: List[Dict[str, Any]] = []
+        self._entries_pending = False
         self._recent_plugins: list[str] = []
         self._web_pages: list[dict[str, str]] = []
         self._history_request: object | None = None
@@ -1281,8 +1283,16 @@ class WorkbenchStartPage(QWidget):
 
     # ── 数据 ──
 
+    def defer_entries_if_hidden(self) -> bool:
+        """尚无文档的隐藏页只记一次失效。已有文档继续同步，保留原来的交互状态。"""
+        if self._view is not None or self.isVisible():
+            return False
+        self._entries_pending = True
+        return True
+
     def set_entries(self, entries: List[Dict[str, Any]]) -> None:
         """更新插件条目（顺序即网格/管理视图的显示顺序）"""
+        self._entries_pending = False
         if self._entries == entries:
             return
         self._entries = [dict(e) for e in (entries or [])]
@@ -1346,6 +1356,9 @@ class WorkbenchStartPage(QWidget):
     def showEvent(self, event) -> None:  # noqa: N802 - Qt 回调
         super().showEvent(event)
         self._idle_release_timer.stop()
+        if self._entries_pending:
+            # 首次文档创建之前同步整批图标，避免显示空网格或闪烁。
+            self.entriesRequested.emit()
         self._ensure_view()
         self.refresh_data()
 

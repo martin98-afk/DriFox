@@ -23,6 +23,7 @@ _COMPRESS_CACHE_MAX = 4
 _COMPRESS_CACHE_BYTES = 12 * 1024 * 1024
 _DEFAULT_LIMIT = 5 * 1024 * 1024
 _DIGEST_CHUNK = 128 * 1024
+_NON_BASE64 = bytes(i for i in range(256) if i not in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
 _COMPRESS_CACHE_LOCK = Lock()
 
 
@@ -34,21 +35,34 @@ def _data_uri_digest(data_uri: str) -> str:
     return digest.hexdigest()
 
 
+def iter_decoded_image(url: str, offset: int, *, errors: str = "strict"):
+    """按完整四字符组解码。旧数据中的空白或其他非字母表字符不计入组长。"""
+    carry = b""
+    for start in range(offset, len(url), _DIGEST_CHUNK):
+        part = url[start : start + _DIGEST_CHUNK].encode("ascii", errors)
+        if b"=" in part or start + _DIGEST_CHUNK >= len(url):
+            # 异常中段填充可能终止解码，不能另起一组。
+            yield base64.b64decode(carry + part + url[start + _DIGEST_CHUNK :].encode("ascii", errors))
+            return
+        if not carry and len(part) == _DIGEST_CHUNK:
+            try:
+                decoded = base64.b64decode(part, validate=True)
+            except ValueError:
+                pass
+            else:
+                yield decoded
+                continue
+        block = carry + part.translate(None, _NON_BASE64)
+        end = len(block) - len(block) % 4
+        carry = block[end:]
+        yield base64.b64decode(block[:end])
+
+
 def _decoded_digest(url: str, offset: int) -> str:
-    """按完整的四字符组解码，不持有整张图片。带换行等非标准编码仍走原宽松解码。"""
+    """与落盘文件名使用相同的解码和摘要。"""
     digest = hashlib.sha1()
-    start = offset
-    while start + _DIGEST_CHUNK < len(url):
-        part = url[start : start + _DIGEST_CHUNK]
-        if "=" in part:
-            break
-        try:
-            digest.update(base64.b64decode(part, validate=True))
-        except ValueError:
-            break
-        start += _DIGEST_CHUNK
-    # 每个已处理区块只含完整的无填充组，尾部允许包含旧数据的空白及填充。
-    digest.update(base64.b64decode(url[start:]))
+    for chunk in iter_decoded_image(url, offset):
+        digest.update(chunk)
     return digest.hexdigest()[:16]
 
 

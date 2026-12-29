@@ -469,6 +469,11 @@ def _session_schemas(result: List[Dict], builtin_tools, session_id: str, project
     return result
 
 
+def copy_tool_schemas(schemas: List[Dict]) -> List[Dict]:
+    """为本次请求复制冻结目录。共用一次 memo，保留跨工具的共享参数和自定义复制协议。"""
+    return _copy_schema(schemas, {})
+
+
 def compact_tool_schemas(schemas: List[Dict], *, is_subagent_call: bool = False) -> List[Dict]:
     """投影本次调用的工具，并把高频编排路径稳定放在 schema 前部。"""
     if not schemas:

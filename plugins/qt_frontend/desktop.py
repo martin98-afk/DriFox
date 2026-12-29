@@ -461,15 +461,8 @@ def main(*, runtime, instance="Drifox"):
     # 之后立即执行；_deferred_startup 中保留同函数调用（幂等，覆盖其它路径）。
     _early_forensics_state = {"done": False}
 
-    def _setup_early_forensics():
-        """启用日志与 faulthandler（幂等）。
-
-        顺序：数据迁移 → 日志 → 崩溃捕获。迁移必须先于日志——打包版迁移会
-        rmtree 目标目录后重建，若日志先开，句柄会指向被删除的文件。
-        """
-        if _early_forensics_state["done"]:
-            return
-        _early_forensics_state["done"] = True
+    def _prepare_log_files():
+        # 打包版迁移可能替换目录，完成后才能打开日志文件。整个过程不接触窗口。
         try:
             from .dependencies import base_resources
 
@@ -500,6 +493,14 @@ def main(*, runtime, instance="Drifox"):
                     _df.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n{_tb}")
             except Exception:
                 pass
+
+    def _setup_early_forensics(*, logs_ready=False):
+        """在主线程安装崩溃捕获和 Qt 消息钩子，保留独立启动路径的同步兜底。"""
+        if _early_forensics_state["done"]:
+            return
+        _early_forensics_state["done"] = True
+        if not logs_ready:
+            _prepare_log_files()
         try:
             from .utils import crash_handler
             from .dependencies import base_paths
@@ -809,6 +810,10 @@ def main(*, runtime, instance="Drifox"):
 
         # ── Tab 模式 ──
         from .ui_plugin_registry import UIPluginRegistry  # noqa: F401
+
+        QTimer.singleShot(1, _import_tab_manager)
+
+    def _import_tab_manager():
         from .widgets.tab_manager_window import TabManagerWindow, _apply_window_topmost
 
         _smark("import_tab_manager")
@@ -863,8 +868,17 @@ def main(*, runtime, instance="Drifox"):
     def _open_store_after_shell(tm):
         if not tm._opening_database:
             return
-        # [T24 R4] 壳已可见 → 立即启用日志与崩溃捕获，缩小 import 期的取证盲窗
-        _setup_early_forensics()
+        from .utils.preheat import run_startup_io
+
+        # 保持日志 → 崩溃捕获 → 会话库的顺序，文件系统慢时仍可处理绘制和关闭事件。
+        def resume():
+            if tm._opening_database:
+                _open_store_after_logging(tm)
+
+        run_startup_io(tm, _prepare_log_files, resume, resume, name="startup-logging")
+
+    def _open_store_after_logging(tm):
+        _setup_early_forensics(logs_ready=True)
         _smark("early_forensics")
         # [T29 C1] 关键分界点：壳可见 + 日志/崩溃捕获已就绪（import 盲窗已消除）。
         # info 级别：普通用户日志即可看到「壳可见 → 首窗就绪」的耗时分布。
@@ -973,6 +987,11 @@ def main(*, runtime, instance="Drifox"):
 
         preheat_process_level()
         _smark("preheat_process")
+        QTimer.singleShot(1, lambda: _import_chat(tm))
+
+    def _import_chat(tm):
+        if not tm._opening_database:
+            return
         # [PERF T7] 巨型 import 后移：main_widget 级联 import（message_card/cards/
         # tab_manager_window/界面控件，历史实测 ~3s）原在顶层，挡住启动壳；
         # 现移到壳显示 + 应用级服务启动 + 进程级预热之后、首窗构造前。

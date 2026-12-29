@@ -286,7 +286,10 @@ class DatabaseManager:
                         # 永不触发。
                         affected = int(cursor.rowcount)
                         cursor.execute("RELEASE sp_exec")
-                        self._schedule_commit()
+                        # 最外层 SAVEPOINT 的 RELEASE 已经提交。仅外层还有事务时才需定时提交，
+                        # 否则频繁写入和 flush 会在 GUI 线程不断创建空跑的 Timer 线程。
+                        if self._conn.in_transaction:
+                            self._schedule_commit()
                         return True, affected
                     # DDL / VACUUM 等：立即提交（部分语句不能留在事务中）
                     self._conn.commit()

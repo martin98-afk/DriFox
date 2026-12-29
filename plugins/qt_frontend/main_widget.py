@@ -3060,8 +3060,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _do_clean_subagent_logs(self):
         """执行子智能体日志清理（保留14天）"""
         try:
-            if self.backend and self.backend.session_store:
-                deleted = self.backend.session_store.clear_old_subagent_tasks(14)
+            store = self.backend.session_store if self.backend else None
+            if store:
+                # 由存储插件决定线程模型，保留仅提供同步接口的插件。
+                schedule = getattr(store, "schedule_subagent_cleanup", None)
+                if callable(schedule):
+                    schedule(14)
+                    return
+                deleted = store.clear_old_subagent_tasks(14)
                 if deleted > 0:
                     logger.info(f"[Cleanup] 已清理 {deleted} 条子代理日志（保留14天）")
         except Exception as e:
@@ -3702,15 +3708,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 layout.addWidget(self._top_card_container)
                 from PyQt5.QtGui import QKeySequence
                 from PyQt5.QtWidgets import QShortcut
-                from .widgets.message_search import MessageSearchBar
 
-                self._message_search_bar = MessageSearchBar(self)
-                self._message_search_bar.queryChanged.connect(self._on_message_search_query)
-                self._message_search_bar.nextRequested.connect(lambda: self._navigate_message_search(1))
-                self._message_search_bar.previousRequested.connect(lambda: self._navigate_message_search(-1))
-                self._message_search_bar.closed.connect(self._close_message_search)
-                self._message_search_bar.hide()
-
+                self._message_search_bar = None
                 self.chat_scroll_area = SingleDirectionScrollArea(self)
                 # 与 ChatAreaModule 同口径：1px 下限，宽度随视口收缩
                 self.chat_scroll_area.setMinimumSize(1, 1)
@@ -4128,7 +4127,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """切换消息列表内搜索条，Ctrl+F 重复按下时保留当前查询。"""
         bar = getattr(self, "_message_search_bar", None)
         if bar is None:
-            return
+            # 仅内置聊天区声明此槽位，第三方覆盖布局仍可自管搜索。
+            if "_message_search_bar" not in self.__dict__:
+                return
+            from .widgets.modules.chat_area_module import create_message_search_bar
+
+            bar = create_message_search_bar(self)
         # 独立 Tool 窗口先就位再显示，避免首帧在默认位置闪现。
         self._position_message_search_bar()
         if bar.isVisible():
@@ -4737,17 +4741,31 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # hold 期间 _show_initial_welcome 只记 pending，装载完成后统一渲染一次。
         if plugin_dirs:
             self._welcome_build_hold = True
-            self._hold_deferred_for_plugin_load()
+            ready = self._hold_deferred_for_plugin_load()
+            if ready is not None and not ready.is_set():
+                self._wait_for_plugin_context(ready, plugin_dirs, on_done)
+                return
         self._load_ui_plugins_step(plugin_dirs, 0, 0, on_done)
 
-    def _hold_deferred_for_plugin_load(self) -> None:
+    def _wait_for_plugin_context(self, ready, plugin_dirs, on_done):
+        """等待后台上下文策略注册时继续处理绘制与输入，禁止在 Qt 线程等待锁。"""
+        if ready.is_set():
+            self._load_ui_plugins_step(plugin_dirs, 0, 0, on_done)
+            return
+        QTimer.singleShot(
+            8, lambda: self._safe_timer_call(lambda: self._wait_for_plugin_context(ready, plugin_dirs, on_done))
+        )
+
+    def _hold_deferred_for_plugin_load(self) -> threading.Event | None:
         """窗口中途关闭时也要释放后台预热。"""
         from .dependencies import ui_startup
 
         try:
-            release = ui_startup.hold()
+            ready = threading.Event()
+            release = ui_startup.hold(ready=ready)
             self._release_ui_load = release
             self.destroyed.connect(lambda *_: release())
+            return ready
         except Exception as exc:
             self._release_deferred_after_plugin_load()
             logger.warning(f"[MainWidget] 暂停延迟队列失败（继续装载）: {exc}")

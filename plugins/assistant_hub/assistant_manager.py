@@ -547,11 +547,15 @@ class AssistantManager:
         ]
         try:
             for name, display, yuan, primary, memory, experience in seeds:
-                a = self.create(display, id=name, yuan=yuan)
+                # 默认值准备好再写入，避免冷启动每个助手重复序列化和原子替换。
+                a = Assistant.new(name=display, id=name)
+                a.yuan = yuan
+                a.primary = primary
                 if memory is not None:
                     a.memory_enabled = bool(memory)
                 if experience is not None:
                     a.experience_enabled = bool(experience)
+                self._create_files(a)
                 # 人格头像 → 助手头像
                 try:
                     reg = self.persona_registry()
@@ -560,9 +564,6 @@ class AssistantManager:
                         self.save_avatar_from_bytes(a.id, pap.read_bytes(), pap.suffix.lstrip("."))
                 except Exception as e:
                     logger.debug(f"[assistant_hub] seed 头像复制失败 ({name}): {e}")
-                if primary:
-                    a.primary = True
-                self.update(a)
             logger.info("[assistant_hub] 已预置默认助手: build / hanako / pure / viper")
         except Exception as e:
             logger.warning(f"[assistant_hub] 预置助手失败: {e}")
@@ -585,9 +586,11 @@ class AssistantManager:
         """创建新助手并落盘（人格走 PersonaRegistry，不落盘身份/提示词文件）"""
         a = Assistant.new(name=name, id=id)
         a.yuan = yuan or a.yuan
+        self._create_files(a)
+        return a
+
+    def _create_files(self, a: Assistant) -> None:
         self._assistants[a.id] = a
-        self._ensure_dir(self._assistant_dir(a.id))
-        # 写 yaml
         self._write_yaml(a)
         ppath = self._public_md_path(a.id)
         if not ppath.exists():
@@ -597,7 +600,6 @@ class AssistantManager:
             )
         self._ensure_dir(self._avatar_dir(a.id))
         logger.info(f"[assistant_hub] 创建助手: {a.id} ({a.name})")
-        return a
 
     def delete(self, aid: str) -> bool:
         """删除助手（连同目录），不存在或唯一助手时返回 False"""

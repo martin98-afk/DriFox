@@ -228,7 +228,9 @@ class _HelperLoader(SourceFileLoader):
             raise ImportError("辅助模块已移出所属插件")
         from .tool_preflight import take_child_code
 
-        _bind(module, self.directory, source)
+        # 随包插件声明的模块前缀只复用源码读取，不注入旧版 SDK。
+        if self.directory in _tracked:
+            _bind(module, self.directory, source)
         # 辅助包与入口一样直接编译当前源码，避免同秒、同长度保存命中旧 pyc。
         data = read_source(source, confined=True)
         _helpers.remember(self.directory, source.relative_to(self.directory).parts[0], self.name, module)
@@ -246,6 +248,7 @@ class _Helpers:
         self.members = {}
         self.dirty = {}
         self.candidates = {}
+        self.explicit = {}
 
     def observe_import(self, directory, name, consumer):
         package = name.partition(".")[0]
@@ -370,6 +373,9 @@ class _Helpers:
             for source in changed:
                 targets.update(self._dependents(edges, source))
             for source in targets:
+                if not release and source in self.explicit.get(directory, ()):
+                    # 宿主已按清单清理子模块。自动推导不能扩大范围并清掉持有业务状态的父包。
+                    continue
                 for name, reference in members.pop(source, {}).items():
                     module = reference()
                     if module is not None and sys.modules.get(name) is module:
@@ -398,6 +404,17 @@ class _Helpers:
                 return spec
         return None
 
+    def set_prefixes(self, directory, prefixes):
+        """清单声明的子模块也从原文装载，避免清除 sys.modules 后仍命中旧字节码。"""
+        names = {p.partition(".")[0] for p in prefixes if isinstance(p, str) and p.partition(".")[0].isidentifier()}
+        with self.lock:
+            if names:
+                self.explicit[directory] = {name.lower() for name in names}
+            else:
+                self.explicit.pop(directory, None)
+        if names:
+            self._register(directory, {name: name for name in names})
+
     def add(self, directory):
         local = {}
         with os.scandir(directory) as entries:
@@ -416,6 +433,9 @@ class _Helpers:
                     local.setdefault(name, entry.name)
                 elif entry.is_dir(follow_symlinks=False) and (directory / entry.name / "__init__.py").is_file():
                     local[name] = entry.name
+        self._register(directory, local)
+
+    def _register(self, directory, local):
         for name, source in local.items():
             owners = self.packages.get(name, {})
             if owners.get(directory) != source:
@@ -425,6 +445,9 @@ class _Helpers:
 
     def release(self, owner):
         with self.lock:
+            for directory in tuple(self.explicit):
+                if directory.name == owner:
+                    self.explicit.pop(directory)
             for directory in set(self.members) | set(self.consumers):
                 if directory.name == owner:
                     self.invalidate(directory, release=True)
@@ -439,6 +462,7 @@ class _Helpers:
 
     def close(self):
         with self.lock:
+            self.explicit.clear()
             for directory in set(self.members) | set(self.consumers):
                 self.invalidate(directory, release=True)
         if self in sys.meta_path:

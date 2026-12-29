@@ -16,12 +16,15 @@
 纯观测不改行为；daemon 线程随进程退出，无需显式停。
 """
 
+import linecache
 import re
 import sys
 import threading
 import time
+import tokenize
 import traceback
 from collections import deque
+from itertools import islice
 
 from loguru import logger
 from PyQt5.QtCore import QTimer
@@ -86,6 +89,41 @@ def _percentile(samples: list, q: float) -> float:
     lo = int(k)
     hi = min(lo + 1, len(s) - 1)
     return s[lo] + (s[hi] - s[lo]) * (k - lo)
+
+
+def _stack_summary(frame, limit: int) -> traceback.StackSummary:
+    """同文件只读一次，保留命中的行。普通大模块不进入进程级 linecache。"""
+    positions = []
+    wanted: dict[str, set[int]] = {}
+    for current, number in islice(traceback.walk_stack(frame), limit):
+        code = current.f_code
+        positions.append((code.co_filename, number, code.co_name))
+        if number is not None:
+            wanted.setdefault(code.co_filename, set()).add(number)
+
+    lines = {}
+    for filename, numbers in wanted.items():
+        # 虚拟源码和已缓存的文件仍经标准库解析，不改变其它诊断工具的缓存。
+        if filename not in linecache.cache and not filename.startswith("<"):
+            try:
+                with tokenize.open(filename) as source:
+                    previous = 0
+                    for number in sorted(numbers):
+                        if number > previous:
+                            line = next(islice(source, number - previous - 1, None), "")
+                            lines[filename, number] = line.rstrip()
+                            previous = number
+                continue
+            except OSError, UnicodeError, SyntaxError, ValueError:
+                pass
+        linecache.checkcache(filename)
+        for number in numbers:
+            lines[filename, number] = linecache.getline(filename, number).rstrip()
+
+    stack = traceback.StackSummary()
+    for filename, number, name in reversed(positions):
+        stack.append(traceback.FrameSummary(filename, number, name, line=lines.get((filename, number), "")))
+    return stack
 
 
 class MainThreadWatchdog:
@@ -167,14 +205,22 @@ class MainThreadWatchdog:
         stack_lines = []
         is_bare = False
         all_frames: dict = {}
+        other_threads = 0
         try:
             all_frames = sys._current_frames()
+            other_threads = len(all_frames) - 1
+            # 字典也含监控线程自己的 _report 帧。断开自引用，避免所有线程的局部对象滞留到 GC。
             frame = all_frames.get(self._main_ident)
+            all_frames.pop(threading.get_ident(), None)
             if frame is not None:
-                stack_lines = traceback.format_stack(frame, limit=_MAX_STACK_FRAMES)
+                stack_lines = _stack_summary(frame, _MAX_STACK_FRAMES).format()
                 is_bare = len(stack_lines) <= _BARE_STACK_DEPTH
         except Exception:  # noqa: BLE001 — 抓栈失败不掩盖阻塞事实本身
             pass
+        finally:
+            frame = None
+            if not is_bare:
+                all_frames.clear()
         body = "".join(stack_lines).rstrip() or "<无法抓取主线程栈>"
 
         # [O2a] 结构化旁路：上面的 WARNING 逐字保持，JSONL 只做增量（默认关）。
@@ -204,6 +250,7 @@ class MainThreadWatchdog:
                 # 补全线程 dump 找持 GIL 干活的后台线程（2026-10-31 长会话
                 # watchdog 20 条裸栈无法归因，GIL 争抢 vs Chromium 布局存疑）。
                 body += "\n" + self._dump_other_threads(all_frames)
+                all_frames.clear()
             logger.warning(
                 f"[MainThreadWatchdog] 主线程阻塞 ≥{self._threshold_s * 1000:.0f}ms"
                 f"（当前间隙 {gap_s * 1000:.0f}ms），阻塞期调用栈：\n{body}"
@@ -217,7 +264,7 @@ class MainThreadWatchdog:
                     {
                         "threshold_ms": int(self._threshold_s * 1000),
                         "bare": is_bare,
-                        "other_threads": len(all_frames) - 1,
+                        "other_threads": other_threads,
                     },
                 )
             except Exception:  # noqa: BLE001 — 观测不得反噬看门狗主路径
@@ -268,7 +315,7 @@ class MainThreadWatchdog:
                 # 空闲线程池 / loguru writer 全部在这一步就能刷掉。
                 if frm.f_code.co_name in _IDLE_TOP_FRAMES:
                     continue
-                stack = traceback.extract_stack(frm, limit=_BARE_DUMP_FRAMES_PER_THREAD)
+                stack = _stack_summary(frm, _BARE_DUMP_FRAMES_PER_THREAD)
                 top = stack[-1] if stack else None
                 if top is not None and (
                     top.name in _IDLE_TOP_FRAMES

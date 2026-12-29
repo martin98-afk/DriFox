@@ -628,22 +628,30 @@ def collect_tool_call_ids(messages: list, start_idx: int, end_idx: int) -> list:
         tool_call_id 列表
     """
     call_ids = []
-    for i in range(start_idx, end_idx):
-        if i >= len(messages):
-            break
+    seen = set()
+
+    def add(tid):
+        if not tid:
+            return
+        # 同一调用通常同时出现在请求和结果里。保留首次出现顺序，兼容旧记录中的非字符串 ID。
+        try:
+            if tid in seen:
+                return
+            seen.add(tid)
+        except TypeError:
+            if tid in call_ids:
+                return
+        call_ids.append(tid)
+
+    for i in range(start_idx, min(end_idx, len(messages))):
         msg = messages[i]
         role = msg.get("role")
         if role == "assistant":
-            tool_calls = msg.get("tool_calls", [])
-            for tc in tool_calls:
+            for tc in msg.get("tool_calls", ()):
                 if isinstance(tc, dict):
-                    tid = tc.get("id")
-                    if tid and tid not in call_ids:
-                        call_ids.append(tid)
+                    add(tc.get("id"))
         elif role == "tool":
-            tid = msg.get("tool_call_id")
-            if tid and tid not in call_ids:
-                call_ids.append(tid)
+            add(msg.get("tool_call_id"))
     return call_ids
 
 
@@ -832,6 +840,8 @@ def build_node_preview_data(messages: list, content_getter: Optional[Callable] =
 
     node_data = []
     current_user_msg = None
+    # 与提问刻度一样，每次刷新只解析一次服务，下一次刷新仍跟随插件换代。
+    is_hook = engine_messages.is_hook_message
 
     for msg in messages:
         if msg.get("role") == "user":
@@ -839,7 +849,7 @@ def build_node_preview_data(messages: list, content_getter: Optional[Callable] =
             # hook 注入的团队邮件，不在时间线显示为节点。与
             # group_messages_for_display 的 _is_hook_message 过滤保持一致，
             # 避免节点数与批次映射错位；非流式普通任务邮件仍生成节点。
-            if engine_messages.is_hook_message(msg):
+            if is_hook(msg):
                 continue
             content = content_getter(msg.get("content", ""))[:max_len]
             current_user_msg = content

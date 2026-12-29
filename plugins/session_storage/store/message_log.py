@@ -3,7 +3,7 @@
 import hashlib
 from datetime import datetime
 from itertools import batched
-from sqlite3 import Connection, OperationalError, sqlite_version_info
+from sqlite3 import Connection, DataError, OperationalError, sqlite_version_info
 from struct import Struct
 from threading import Event
 
@@ -353,6 +353,17 @@ def read_usage_messages(conn: Connection, sid: str, head: int) -> list[dict]:
     return [record for key in refs if (record := usage[key]) is not None]
 
 
+def _decode_body(body: bytes, texts: dict[str, str]) -> dict:
+    """每个位置独立解码。仅在本次查询内共享完全相同的长正文，不保留跨会话缓存。"""
+    message = deserialize(body)
+    text = message.get("content")
+    if type(text) is str and len(text) >= 512:
+        if len(texts) >= 4096:
+            texts.clear()
+        message["content"] = texts.setdefault(text, text)
+    return message
+
+
 def _read_dense_snapshot(
     conn: Connection, sid: str, packed: bytearray, recent: int, full: bool = True
 ) -> list[dict] | None:
@@ -378,6 +389,7 @@ def _read_dense_snapshot(
         (sid, sid, len(positions)),
     )
     messages: list[dict] = [{}] * count
+    texts: dict[str, str] = {}
     for key, body, extra in rows:
         last = positions.pop(key, None)
         if last is None:
@@ -386,7 +398,7 @@ def _read_dense_snapshot(
         if indices is not None:
             indices.append(last)
         for index in indices or (last,):
-            msg = deserialize(body)
+            msg = _decode_body(body, texts)
             if full:
                 if extra is not None:
                     if index < cutoff:
@@ -419,6 +431,7 @@ def _read_contiguous(
 ) -> list[dict]:
     """按位置连续读取整份正文或一页消息，每批至多保留 400 个摘要及其位置。"""
     messages: list[dict] = [{}] * (end - start)
+    texts: dict[str, str] = {}
     refs = memoryview(packed)
     first_recent = len(packed) // DIGEST_SIZE - recent
     offset = start
@@ -437,7 +450,7 @@ def _read_contiguous(
         rows = _object_rows(conn, sid, list(positions), dense=not with_ids, full=with_extra)
         for key, body, has_extra, extra in rows:
             for index in positions.pop(key):
-                message = deserialize(body)
+                message = _decode_body(body, texts)
                 if has_extra:
                     if index < first_recent:
                         message["_x_idx"] = index
@@ -471,49 +484,83 @@ def _read_objects(conn: Connection, sid: str, head: int, recent: int, full: bool
     del packed
     positions = sorted(range(count), key=refs.__getitem__)
     messages: list[dict] = [{}] * count
+    texts: dict[str, str] = {}
+    cutoff = count - recent
     while positions:
-        # 从末尾分批释放排序索引，避免在整份历史解码后仍持有所有位置对象。
-        indices = positions[-400:]
+        # 位置表只持有摘要与下标。正文可能是大块压缩数据，随 SQLite 游标逐条释放。
+        batch: dict[bytes, list[int]] = {}
+        for i in positions[-400:]:
+            batch.setdefault(refs[i], []).append(i)
+            refs[i] = b""
         del positions[-400:]
-        batch = [refs[i] for i in indices]
-        rows = _object_rows(conn, sid, batch, dense=True)
-        objects = {key: (body, has_extra, extra) for key, body, has_extra, extra in rows}
-        for i in indices:
-            key = refs[i]
-            refs[i] = b""  # 已完成的位置不再需要摘要，逐批为解码后的正文腾出空间。
-            body, has_extra, extra = objects[key]
-            msg = deserialize(body)
-            if has_extra:
-                if i < len(refs) - recent:
-                    msg["_x_idx"] = i
-                    # 即使删除/撤销改变位置，后续保存也能定位同一个不可变字段集。
-                    msg["_x_ref"] = key.hex()
-                else:
-                    if extra is None:
-                        extra = conn.execute(
-                            "SELECT extra FROM session_message_objects WHERE session_id=? AND digest=?", (sid, key)
-                        ).fetchone()[0]
-                    msg.update(deserialize(extra))
-            messages[i] = msg
+        for key, body, has_extra, extra in _object_rows(conn, sid, list(batch), dense=True):
+            for i in batch.pop(key):
+                msg = _decode_body(body, texts)
+                if has_extra:
+                    if i < cutoff:
+                        msg["_x_idx"] = i
+                        # 即使删除/撤销改变位置，后续保存也能定位同一个不可变字段集。
+                        msg["_x_ref"] = key.hex()
+                    else:
+                        if extra is None:
+                            extra = conn.execute(
+                                "SELECT extra FROM session_message_objects WHERE session_id=? AND digest=?", (sid, key)
+                            ).fetchone()[0]
+                        msg.update(deserialize(extra))
+                messages[i] = msg
+        if batch:
+            raise KeyError(next(iter(batch)))
     return messages
+
+
+def _read_partial(conn: Connection, sid: str, head: int) -> dict | None:
+    """按写入顺序拼接未结束的回复。首行决定时间、模型和配置。"""
+    # 有序子查询走 idx_session_stream。SQLite 单个 min(id) 同行返回首条记录的元数据。
+    # 两个通道独立合并，避免为每个片段创建五个 Python 字符串并长期持有正文列表。
+    try:
+        row = conn.execute(
+            """SELECT min(id), stamp, model, config,
+                      group_concat(CASE WHEN field='content' THEN piece END, ''),
+                      group_concat(CASE WHEN field='reasoning_content' THEN piece END, ''),
+                      count(CASE WHEN field NOT IN ('content','reasoning_content') THEN 1 END)
+               FROM (SELECT id,field,piece,stamp,model,config FROM session_stream_parts
+                     WHERE session_id=? AND revision=? ORDER BY id)""",
+            (sid, head),
+        ).fetchone()
+    except DataError:
+        # 自定义 SQLite 长度上限可能小于拼接后的正文，仍按逐行路径完整恢复。
+        row = None
+    if row is not None and row[0] is None:
+        return None
+    if row is not None and not row[6]:
+        _, stamp, model, config, content, reasoning, _ = row
+        fields = {"content": content or ""}
+        if reasoning is not None:
+            fields["reasoning_content"] = reasoning
+    else:
+        # 兼容含额外字段的历史记录。
+        chunks: dict[str, list[str]] = {}
+        for field, piece, when, name, key in conn.execute(
+            """SELECT field,piece,stamp,model,config FROM session_stream_parts
+               WHERE session_id=? AND revision=? ORDER BY id""",
+            (sid, head),
+        ):
+            if not chunks:
+                stamp, model, config = when, name, key
+            chunks.setdefault(field, []).append(piece)
+        if not chunks:
+            return None
+        fields = {field: "".join(pieces) for field, pieces in chunks.items()}
+    partial = {"role": "assistant", "content": "", "_partial": True, "timestamp": stamp[:19]}
+    if model:
+        partial.update(model_name=model, config_id=config)
+    partial.update(fields)
+    return partial
 
 
 def read_messages(conn: Connection, sid: str, head: int, recent: int, *, full: bool = False) -> list[dict]:
     messages = _read_objects(conn, sid, head, recent, full)
-    chunks: dict[str, list[str]] = {}
-    partial = {}
-    for field, piece, stamp, model, config in conn.execute(
-        """SELECT field,piece,stamp,model,config FROM session_stream_parts
-           WHERE session_id=? AND revision=? ORDER BY id""",
-        (sid, head),
-    ):
-        if not partial:
-            partial = {"role": "assistant", "content": "", "_partial": True, "timestamp": stamp[:19]}
-            if model:
-                partial.update(model_name=model, config_id=config)
-        chunks.setdefault(field, []).append(piece)
-    if partial:
-        partial.update({field: "".join(pieces) for field, pieces in chunks.items()})
+    if (partial := _read_partial(conn, sid, head)) is not None:
         messages.append(partial)
     return messages
 
@@ -543,23 +590,9 @@ def read_message_window(
     start = max(0, end - limit)
     messages = _read_contiguous(conn, sid, packed, start, end, recent, full=full, with_ids=True)
 
-    partial = None
-    if end == count:
-        chunks: dict[str, list[str]] = {}
-        for field, piece, stamp, model, config in conn.execute(
-            """SELECT field,piece,stamp,model,config FROM session_stream_parts
-               WHERE session_id=? AND revision=? ORDER BY id""",
-            (sid, head),
-        ):
-            if partial is None:
-                partial = {"role": "assistant", "content": "", "_partial": True, "timestamp": stamp[:19]}
-                if model:
-                    partial.update(model_name=model, config_id=config)
-            chunks.setdefault(field, []).append(piece)
-        if partial is not None:
-            partial.update({field: "".join(pieces) for field, pieces in chunks.items()})
-            partial["message_index"] = count
-            messages.append(partial)
+    if end == count and (partial := _read_partial(conn, sid, head)) is not None:
+        partial["message_index"] = count
+        messages.append(partial)
     return {
         "messages": messages,
         "start_index": start,

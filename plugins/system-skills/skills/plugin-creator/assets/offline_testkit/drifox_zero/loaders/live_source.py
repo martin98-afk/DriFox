@@ -24,11 +24,11 @@ from weakref import ReferenceType, WeakKeyDictionary, ref
 
 from drifox_zero.distribution import bundled, root, trusted_path
 from drifox_zero.loaders._source_file import read_source as _read_source
-from drifox_zero.loaders._source_snapshot import matches_source, pack_source, unpack_source
+from drifox_zero.loaders._source_snapshot import Snapshot, SnapshotStore, matches_source, pack_source, unpack_source
 
 logger = logging.getLogger(__name__)
 _lock = RLock()
-_sources: dict[Path, bytes] = {}
+_sources: dict[Path, Snapshot] = {}
 _epoch = object()
 
 
@@ -169,7 +169,7 @@ class _Edit:
 
 @dataclass(frozen=True, slots=True)
 class _Prepared:
-    previous: bytes
+    previous: Snapshot
     source: bytes
     snapshot: bytes
     edits: tuple[_Edit, ...]
@@ -208,6 +208,7 @@ def track(name: str, directory: Path, *, epoch=None) -> None:
         return
     epoch = _epoch if epoch is None else epoch
     directory = directory.resolve()
+    store = SnapshotStore()
     paths = (*bundled()[name].get("reload_paths", {}), "services")
     for item in paths:
         base = directory / item
@@ -219,7 +220,7 @@ def track(name: str, directory: Path, *, epoch=None) -> None:
                 path = path.resolve()
                 if not path.is_relative_to(directory) or path in _sources:
                     continue
-                data = pack_source(_read_source(path))
+                data = store.store(pack_source(_read_source(path)))
                 with _lock:
                     if epoch is not _epoch:
                         return
@@ -274,7 +275,7 @@ def track_sources(*, refresh_only: bool = False) -> None:
             track(name, root() / "plugins" / name, epoch=epoch)
 
 
-def _source_changed(path: Path, previous: bytes) -> bool:
+def _source_changed(path: Path, previous: Snapshot) -> bool:
     # read_source 已核验普通文件、链接和读取前后身份。仅异常时再区分删除与临时不可读。
     try:
         current = _read_source(path)

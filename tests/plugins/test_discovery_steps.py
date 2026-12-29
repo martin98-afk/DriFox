@@ -106,3 +106,25 @@ def test_cancel_cache_replay_does_not_publish_or_rewrite_candidates(tmp_path, mo
     monkeypatch.setattr(fresh, "_directory_signature_steps", count)
     list(fresh.initialize_steps(env.data))
     assert activated == ["a", "b", "c", "d"] and len(calls) == 1
+
+
+@pytest.mark.parametrize("safe", [False, True])
+def test_desktop_tool_scan_has_a_single_driver(tmp_path, monkeypatch, safe):
+    env = _Env(tmp_path)
+    _make_plugin(env.system, "tool")
+    scheduled = []
+
+    def manager():
+        pm = _make_pm(env, monkeypatch)
+        pm._safe_mode = safe
+        monkeypatch.setattr(pm, "_prepare_mcp_imports", lambda: None)
+        monkeypatch.setattr(pm, "_schedule_preload_plugin_tools", lambda: scheduled.append(pm))
+        return pm
+
+    for _ in range(2):
+        pm = manager()
+        list(pm.initialize_steps(env.data))
+        assert pm.is_initialized() and scheduled == []
+    sync = manager()
+    sync.initialize(env.data)
+    assert scheduled == [sync]

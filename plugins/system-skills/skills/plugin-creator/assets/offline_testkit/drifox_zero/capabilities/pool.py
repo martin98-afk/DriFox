@@ -684,7 +684,8 @@ class CapabilityPool(Mapping):
             spec = reg._spec_locked((self._plugin, self._surface, declared))
             self._surface_version = reg._surface_versions.get(self._surface, 0)
             self._declared = declared
-            if spec.providers is self._providers:
+            # 不同声明可共享空实现表。换代依据规格身份，不能漏掉后续新增的提供者。
+            if spec is self._spec:
                 return
             # 只保留同一次注册的惰性实例，跨池共享的索引本身从不就地修改。
             retained = {}

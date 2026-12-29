@@ -22,7 +22,6 @@ from drifox_zero.sdk import DEFAULT_DARK_THEME, DEFAULT_LIGHT_THEME
 from drifox_zero.sdk import theme_manager
 
 from . import controller
-from .api import live_rows, selection
 from .approval import Approval
 from .presets import MATERIAL_PROMPTS, REVIEW_PROMPT
 from .storage_scan import StorageScan
@@ -151,6 +150,8 @@ class Bridge(QObject):
                     raise ValueError("系统剪贴板不可用")
                 clipboard.setText(payload["text"])
                 result = True
+            elif channel in ("team.state", "team.bootstrap"):
+                return self.pane.c.api.web_state(channel)
             elif channel == "drifox.storage":
                 result = self.storage(payload)
             elif channel == "drifox.attach":
@@ -352,6 +353,8 @@ class Pane(QWidget):
     def sync(self):
         if self.isVisible() and not self.c.fault:
             self.sync_approval()
+            from .api import selection
+
             self.emit_web("sync", selection(self.c.current))
 
     def error(self, text):
@@ -363,6 +366,8 @@ class Pane(QWidget):
 
     def progress(self, key, changed):
         if self.isVisible() and self.c.current["id"] == key and key in self.c.active:
+            from .api import live_rows
+
             rows = live_rows(self.c.current, self.c.active[key].job, self.c.pending.get(key, ()), changed)
             for row in rows:
                 if row.pop("aside", False):

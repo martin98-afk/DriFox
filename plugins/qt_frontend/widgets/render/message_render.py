@@ -104,8 +104,11 @@ def render_message(
     rendered = render_blocks(
         blocks, ctx, active_index, cache, live_index=live_index, live_html=live_html, previous=prior
     )
-    if not ctx.streaming and isinstance(cache, BlockCache):
-        cache.retain_rendered(rendered)
+    if isinstance(cache, BlockCache):
+        if ctx.streaming:
+            cache.trim_stream(rendered)
+        else:
+            cache.retain_rendered(rendered)
     # 只有未分组的简洁模式需要拆分容器。其它模式沿用渲染顺序，保留各块的 home。
     if single_container:
         content, tool = rendered, ()

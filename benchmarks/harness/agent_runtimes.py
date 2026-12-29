@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from benchmarks.harness.efficiency import CASES, FILES, Trial
-from benchmarks.harness.local_model import Scenario, check_events, endpoint, require
+from benchmarks.harness.local_model import Scenario, check_events, endpoint, isolated_backend, require
 from benchmarks.harness.resident import prepare, verify_history
 from tools.eol_guard import write_text_keep_eol
 
@@ -123,7 +123,6 @@ def compare(base, repeats, long_steps, faults):
     from PyQt5.QtWidgets import QApplication
 
     from plugins.cli.cli_oneshot import run_oneshot
-    from plugins.cli.entry import _init_headless_backend
     from plugins.conversation_engine.registries.agent_runtime_registry import AgentRuntimeRegistry, runtime_options
     from plugins.foundation.infra import dispatch
     from plugins.foundation.utils.config import Settings
@@ -139,11 +138,7 @@ def compare(base, repeats, long_steps, faults):
         calls.append((session.session_id, result.status.value, result.steps))
         return result
 
-    with endpoint() as server, patch.object(AgentEngine, "run", watch):
-        backend = _init_headless_backend(
-            str(work), model_override="local-test", api_base_override=server.url, api_key_override="local-test"
-        )
-        require(backend is not None, "启动失败")
+    with endpoint() as server, patch.object(AgentEngine, "run", watch), isolated_backend(work, server) as backend:
         require(set(DRIVERS) <= {row["value"] for row in runtime_options()}, "Fox 未注册")
         cfg = Settings.get_instance()
         storage = backend.get_session_storage()

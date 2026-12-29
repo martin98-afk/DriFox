@@ -5,28 +5,51 @@
 （markdown_block_viewer）的存在意义就是脱离 WebEngine 依赖——若从 card_viewers
 import 本类会把 WebEngine DLL 链拉进 Qt 通道，故此处只放无依赖的纯数据结构。
 """
-from collections import OrderedDict
-from typing import Dict
 
-# [B2] 工具 markdown 懒缓存条目上限：写入方在 MessageCard 直接 []= 追加，
-# 只能以有界 dict 收敛。取 32 ≈ 单轮工具块数粗估（≤11）的 3 倍余量，且每轮
-# 流式结束已有 clear()，单轮内条目数 = 实际工具块数，正常使用永不触发淘汰；
-# 触发时淘汰后果仅是命中缺失后按需重转换（content_to_markdown 单块，等价
-# 输出，毫秒级）。
+import sys
+from collections import OrderedDict
+
+# 工具 Markdown 是从原始消息生成的派生内容。长 diff、图表和多字节字符也按占用计费。
 _MAX_TOOL_MD_ENTRIES = 32
+_MAX_TOOL_MD_BYTES = 2 * 1024 * 1024
 
 
 class _BoundedToolMdCache(dict):
-    """[B2] 有界工具 markdown 缓存：写入超上限按插入序淘汰最旧键。
+    """新完成的工具优先入缓存，淘汰只影响下次构建 Markdown 的命中率。"""
 
-    读路径（MessageCard cache.get）不经本类维护热序（FIFO 可接受：读侧在
-    禁区文件，写侧有界是唯一可行位）；淘汰发生在超上限写入时。
-    """
+    def _store(self, key: str, value: str, *, evict: bool) -> None:
+        if not evict and len(self) >= _MAX_TOOL_MD_ENTRIES:
+            return
+        size = sys.getsizeof(key) + sys.getsizeof(value)
+        if size > _MAX_TOOL_MD_BYTES:
+            self.pop(key, None)
+            return
+        # 最多 32 项。只在写入时核算，兼容插件重载和调用方直接 pop、clear。
+        remaining = _MAX_TOOL_MD_BYTES - size
+        for other, text in self.items():
+            if other != key:
+                remaining -= sys.getsizeof(other) + sys.getsizeof(text)
+        if not evict and remaining < 0:
+            return
+        if remaining < 0 or (key not in self and len(self) >= _MAX_TOOL_MD_ENTRIES):
+            for oldest in tuple(self):
+                if oldest == key:
+                    continue
+                remaining += sys.getsizeof(oldest) + sys.getsizeof(self.pop(oldest))
+                if remaining >= 0:
+                    break
+        super().__setitem__(key, value)
 
     def __setitem__(self, key, value) -> None:
-        if key not in self and len(self) >= _MAX_TOOL_MD_ENTRIES:
-            del self[next(iter(self))]  # dict 保插入序：最早键即最旧
-        super().__setitem__(key, value)
+        self._store(key, value, evict=True)
+
+
+def remember_tool_markdown(cache: dict, key: str, value: str) -> None:
+    """顺序回放只填空位，否则前几条未命中会逐个挤掉后面本可命中的工具。"""
+    if isinstance(cache, _BoundedToolMdCache):
+        cache._store(key, value, evict=False)
+    else:
+        cache[key] = value
 
 
 class _BoundedLRUCache(OrderedDict):

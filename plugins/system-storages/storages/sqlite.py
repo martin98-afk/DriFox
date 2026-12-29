@@ -150,6 +150,9 @@ class SqliteStorageEngine:
     def archive_sessions_by_project(self, project: str) -> int:
         return self._store.archive_sessions_by_project(project)
 
+    def schedule_subagent_cleanup(self, days: int) -> None:
+        self._store.schedule_subagent_cleanup(days)
+
     def clear_old_subagent_tasks(self, days: int = 7) -> int:
         return self._store.clear_old_subagent_tasks(days)
 

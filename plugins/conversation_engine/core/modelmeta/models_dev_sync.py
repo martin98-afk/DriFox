@@ -96,13 +96,67 @@ def _share_cached_capabilities(cache: dict) -> None:
             flat[name] = caps
 
 
+def _decode_indexed_cache(parts: dict[str, msgspec.Raw]) -> dict:
+    """大目录先比对两个索引的原文，避免同时构造两份能力字典及其费用、描述。"""
+    flat_key = "model_capabilities"
+    partition_key = "model_capabilities_partitioned"
+    flat: dict[str, Any] = msgspec.json.decode(parts[flat_key], type=dict[str, msgspec.Raw])
+    partitions: dict[str, dict[str, Any]] = msgspec.json.decode(
+        parts[partition_key], type=dict[str, dict[str, msgspec.Raw]]
+    )
+    # 只有来自单个服务商的记录可以复用。多家同名时全局值是独立的合并结果。
+    unique: dict[str, dict | None] = {}
+    for partition in partitions.values():
+        for name, encoded in partition.items():
+            caps = msgspec.json.decode(encoded)
+            partition[name] = caps
+            if name in unique or not isinstance(caps, dict):
+                unique[name] = None
+                continue
+            other = flat.get(name)
+            # 兼容键顺序、缩进或转义不同但内容相同的旧文件。
+            same = other is not None and (other == encoded or msgspec.json.decode(other) == caps)
+            unique[name] = caps if same else None
+
+    for name, encoded in flat.items():
+        caps = unique.get(name)
+        flat[name] = caps if caps is not None else msgspec.json.decode(encoded)
+
+    result = {}
+    for key, part in parts.items():
+        if key == flat_key:
+            result[key] = flat
+        elif key == partition_key:
+            result[key] = partitions
+        else:
+            result[key] = msgspec.json.decode(part)
+    return result
+
+
+def _read_cache_bytes(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        logger.warning(f"[models.dev] 读取缓存失败: {e}")
+        return None
+
+
 def _load_cache(cache_path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
     """读取本地缓存。不存在或解析失败返回 None。"""
-    path = cache_path or _get_cache_path()
-    if not path.exists():
-        return None
+    raw = _read_cache_bytes(cache_path or _get_cache_path())
+    return _decode_cache(raw) if raw is not None else None
+
+
+def _decode_cache(raw: bytes) -> dict | None:
     try:
-        raw = path.read_bytes()
+        if len(raw) >= 128 * 1024:
+            try:
+                return _decode_indexed_cache(msgspec.json.decode(raw, type=dict[str, msgspec.Raw]))
+            except KeyError, msgspec.DecodeError:
+                # 旧缓存可缺少分区或含非标准数值，仍按原来的宽松路径读取。
+                pass
         try:
             cache = msgspec.json.decode(raw)
         except msgspec.DecodeError:
@@ -197,6 +251,41 @@ def _is_content_version_stale(cache: Optional[Dict[str, Any]]) -> bool:
     if not cache:
         return False
     return cache.get("_content_version") != CACHE_CONTENT_VERSION
+
+
+def _cache_for_refresh(path: Path, force: bool) -> tuple[dict | None, bytes | None]:
+    """刷新时保留同一版回退数据，避免在网络请求期间一直持有旧目录的对象树。"""
+    raw = _read_cache_bytes(path)
+    if raw is None:
+        return None, None
+    if len(raw) >= 128 * 1024:
+        from compression import zstd
+
+        try:
+            if not force:
+                parts = msgspec.json.decode(raw, type=dict[str, msgspec.Raw])
+                header = {
+                    key: msgspec.json.decode(parts[key])
+                    for key in ("_schema_version", "_content_version", "_cached_at")
+                    if key in parts
+                }
+                if _is_cache_valid(header) and not _is_content_version_stale(header):
+                    return _decode_indexed_cache(parts), None
+            # 另一线程或实例可能在拉取期间替换文件。回退必须使用拉取前的内容。
+            # 单次压缩会按完整原文大小再分配一个输出缓冲区。
+            compressor = zstd.ZstdCompressor(level=1)
+            compressor.set_pledged_input_size(len(raw))
+            view = memoryview(raw)
+            step = 128 * 1024
+            with io.BytesIO() as data:
+                for start in range(0, len(raw), step):
+                    data.write(compressor.compress(view[start : start + step]))
+                data.write(compressor.flush())
+                return None, data.getvalue()
+        except KeyError, msgspec.DecodeError, zstd.ZstdError:
+            # 缺分区、旧格式或压缩失败时保留完整读取路径。
+            pass
+    return _decode_cache(raw), None
 
 
 # ============================================================
@@ -556,7 +645,10 @@ def load_dynamic_models(
     网络失败不会抛异常，而是回退到缓存/空数据。
     """
     path = cache_path or _get_cache_path()
-    cache = _load_cache(path)
+    if allow_network:
+        cache, fallback = _cache_for_refresh(path, force)
+    else:
+        cache, fallback = _load_cache(path), None
 
     # 重拉判定：force / 结构失效 / 内容版本偏低（开发者更新了产出逻辑）
     need_refresh = force or (not _is_cache_valid(cache)) or _is_content_version_stale(cache)
@@ -592,6 +684,10 @@ def load_dynamic_models(
                         fetched_at=cache["_cached_at"],
                     )
             # 远程失败：回退到缓存（即使过期）
+            if fallback is not None:
+                from compression import zstd
+
+                cache = _decode_cache(zstd.decompress(fallback))
             if cache is not None:
                 logger.info("[models.dev] 远程拉取失败，使用过期缓存")
             else:

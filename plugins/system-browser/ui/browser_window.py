@@ -14,13 +14,7 @@ from PyQt5.QtWidgets import QApplication, QStackedWidget, QWidget
 from drifox_zero.sdk import caps_for, theme_manager
 
 from . import data
-from .browser_view import BrowserView
-from .design_mode import DesignMode
-from .devtools import Inspector
-from .downloads import open_folder, save_link
 from .redirect_config import DEFAULT_CONFIG, get_config
-from .shell import BrowserNotice, BrowserShell
-from .shortcuts import install_shortcuts
 from .theme import theme_colors
 from .url_bar import is_blank_page, normalize_url
 
@@ -70,6 +64,10 @@ def _alive(widget):
 
 
 def _forget_open_card(card):
+    global _CURRENT_CARD
+    # 父窗口销毁子控件时不会调用 Python 的 deleteLater。
+    if _CURRENT_CARD is card:
+        _CURRENT_CARD = None
     try:
         _OPEN_CARDS.remove(card)
     except ValueError:
@@ -144,6 +142,12 @@ class BrowserWindowCard(QWidget):
     closed = pyqtSignal()
 
     def __init__(self, parent=None, *, private=False, url="", tab_id=""):
+        # 注册命令和恢复最近页面只依赖卡片类型。创建浏览器时才载入网页外壳与调试组件。
+        from .design_mode import DesignMode
+        from .devtools import Inspector
+        from .shell import BrowserNotice, BrowserShell
+        from .shortcuts import install_shortcuts
+
         super().__init__(parent)
         global _CURRENT_CARD
         self.private = private
@@ -347,6 +351,8 @@ class BrowserWindowCard(QWidget):
         return self._entry["url"]
 
     def _setup_view(self, url=""):
+        from .browser_view import BrowserView
+
         view = BrowserView(self._stack, private=self.private)
         self._view = view
         self._entry = {"url": "about:blank", "title": "新标签页", "loading": False, "favicon": ""}
@@ -741,16 +747,30 @@ class BrowserWindowCard(QWidget):
     def _query(self, kind):
         if self.private:
             return
-        token = self._requests[kind] = object()
+        # 每种面板只允许一项在途查询。刷新期间再有更新，旧结果照常丢弃，
+        # 完成时重新读最新状态，避免慢盘上积压查询和捕获整个卡片的回调。
+        if kind in self._requests:
+            self._requests[kind] = True
+            return
+        self._requests[kind] = False
 
         def receive(rows, error=""):
-            if self._requests.get(kind) is not token:
+            if kind not in self._requests or sip.isdeleted(self):
                 return
-            items = [{k: v for k, v in row.items() if k != "icon"} for row in rows]
-            self._records[kind] = items
-            self._shell.send("records", [kind, items, error])
+            if self._requests.pop(kind):
+                self._query(kind)
+                return
+            # 历史和下载查询只返回展示字段，直接交给面板，省去主线程逐行复制。
+            if kind == "bookmarks":
+                rows = [{k: v for k, v in row.items() if k != "icon"} for row in rows]
+            self._records[kind] = rows
+            self._shell.send("records", [kind, rows, error])
 
-        self._loader.load(kind, receive, on_error=lambda e: receive([], f"读取失败 · {e}"))
+        try:
+            self._loader.load(kind, receive, on_error=lambda e: receive([], f"读取失败 · {e}"))
+        except Exception:
+            self._requests.pop(kind, None)
+            raise
 
     def _refresh_download_panel(self):
         if self._panel == "downloads":
@@ -910,6 +930,8 @@ class BrowserWindowCard(QWidget):
             (data.clear_history if value == "history" else data.clear_downloads)()
             self._query(value)
         elif action == "folder":
+            from .downloads import open_folder
+
             folder = QStandardPaths.writableLocation(QStandardPaths.DownloadLocation)
             if value:
                 folder = next((r["path"] for r in self._records.get("downloads", []) if r["id"] == value), "")
@@ -927,6 +949,8 @@ class BrowserWindowCard(QWidget):
             QApplication.clipboard().setText(value or self.current_url())
             self._set_status("链接已复制")
         elif action == "save" and not self.private:
+            from .downloads import save_link
+
             save_link(self, value or self.current_url())
         elif action == "screenshot" and not self.private and not self.home:
             from .control_server import capture
@@ -934,6 +958,8 @@ class BrowserWindowCard(QWidget):
             result = capture(view)
             self._set_status(result.get("error", "截图已保存"))
             if result["ok"]:
+                from .downloads import open_folder
+
                 open_folder(result["path"])
         else:
             handlers = {
@@ -971,18 +997,17 @@ class BrowserWindowCard(QWidget):
             self.closed.emit()
 
     def deleteLater(self):
-        global _CURRENT_CARD
+        was_current = _CURRENT_CARD is self
         _forget_open_card(self)
-        if _CURRENT_CARD is self:
-            _CURRENT_CARD = None
-            if not self._wb_tab_id:
-                from .incognito import close_all_incognito_windows
+        if was_current and not self._wb_tab_id:
+            from .incognito import close_all_incognito_windows
 
-                close_all_incognito_windows()
+            close_all_incognito_windows()
         try:
             self._design_mode.stop()
         except Exception:
             pass
+        self._requests.clear()
         self._loader.cleanup()
         self._timer.stop()
         self._password_poll_timer.stop()

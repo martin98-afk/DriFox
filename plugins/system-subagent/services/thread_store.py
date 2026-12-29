@@ -619,6 +619,31 @@ class AgentThreadStore:
             (session_id, thread_id),
         )
 
+    def log_headers(self, session_id, thread_id):
+        """事件表只追加。用已有的 (turn_id, seq) 索引取各轮边界，状态和标题每次从库中刷新。"""
+        self.ensure()
+        return self.execute(
+            f"SELECT t.turn_id, t.prompt, t.status, "
+            f"(SELECT MIN(seq) FROM {self.events} WHERE turn_id=t.turn_id) AS first_seq, "
+            f"(SELECT MAX(seq) FROM {self.events} WHERE turn_id=t.turn_id) AS last_seq "
+            f"FROM {self.turns} t WHERE t.session_id=? AND t.thread_id=? ORDER BY t.rowid",
+            (session_id, thread_id),
+        )
+
+    def log_page(self, session_id, thread_id, after, end, limit, turn_id):
+        """日志卡不展示事件创建时间。直接解码 UTF-8 字节，避免大段中文在 SQLite 和 JSON 间往返转码。"""
+        scope = " AND e.turn_id=?" if turn_id else ""
+        params = (session_id, thread_id, after, end)
+        rows = self.execute(
+            f"SELECT e.seq, e.turn_id, e.kind, CAST(e.payload AS BLOB) AS payload "
+            f"FROM {self.events} e JOIN {self.turns} t ON t.turn_id=e.turn_id "
+            f"WHERE t.session_id=? AND t.thread_id=? AND e.seq>? AND e.seq<=?{scope} ORDER BY e.seq LIMIT ?",
+            (*params, turn_id, limit) if turn_id else (*params, limit),
+        )
+        for row in rows:
+            row["payload"] = orjson.loads(row["payload"])
+        return rows
+
     def history(self, session_id, thread_id, after, limit, *, turn_id=""):
         self.ensure()
         scope = " AND t.turn_id=?" if turn_id else ""

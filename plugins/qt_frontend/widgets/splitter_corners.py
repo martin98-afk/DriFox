@@ -133,7 +133,10 @@ class SplitterCornerController(QObject):
         self._timer.setInterval(self.HOVER_DELAY_MS)
         self._timer.timeout.connect(self._flush_hot)
         if self._app is not None:
-            self._app.installEventFilter(self)
+            from ..utils.ui_event_guard import observe_events
+
+            events = _CORNER_EVENTS | _GEOMETRY_EVENTS | {QEvent.UngrabMouse, QEvent.WindowDeactivate}
+            self._unsubscribe = observe_events(self._app, events, self)
 
     # ── 生命周期 ──
 
@@ -149,10 +152,13 @@ class SplitterCornerController(QObject):
         self._splitter_cache = None
         self._handle_zones = None
         if self._app is not None:
-            try:
-                self._app.removeEventFilter(self)
-            except RuntimeError:
-                pass
+            if hasattr(self, "_unsubscribe"):
+                self._unsubscribe()
+            else:
+                try:
+                    self._app.removeEventFilter(self)
+                except RuntimeError:
+                    pass
             self._app = None
 
     # ── 事件入口 ──

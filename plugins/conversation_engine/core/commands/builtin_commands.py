@@ -106,33 +106,20 @@ def _get_cache_file() -> Path:
     return _get_cache_dir() / "commands_cache.json"
 
 
-def _collect_all_source_files() -> List[Tuple[str, float]]:
-    """收集所有命令和智能体文件的 (绝对路径, mtime) 列表
-
-    用于生成 cache_key：任一文件变更即触发重新解析。
-    """
+def _collect_all_source_files(command_files: list[Path], agent_files: list[Path]) -> List[Tuple[str, float]]:
+    """签名与本轮加载复用同一批文件，避免两次遍历插件目录得到不同结果。"""
     files: List[Tuple[str, float]] = []
-    seen: set = set()
-
-    for src in _get_command_sources():
+    seen: set[str] = set()
+    for src in (*command_files, *agent_files):
         abspath = str(src.resolve())
-        if abspath not in seen:
-            seen.add(abspath)
-            try:
-                mtime = src.stat().st_mtime
-            except OSError:
-                mtime = 0
-            files.append((abspath, mtime))
-
-    for src in _get_agent_files():
-        abspath = str(src.resolve())
-        if abspath not in seen:
-            seen.add(abspath)
-            try:
-                mtime = src.stat().st_mtime
-            except OSError:
-                mtime = 0
-            files.append((abspath, mtime))
+        if abspath in seen:
+            continue
+        seen.add(abspath)
+        try:
+            mtime = src.stat().st_mtime
+        except OSError:
+            mtime = 0
+        files.append((abspath, mtime))
 
     files.sort(key=lambda x: x[0])  # 稳定排序保证一致性
     return files
@@ -535,7 +522,8 @@ def register_all_commands():
         cmd_mgr.unregister(name)
 
     # ---- 尝试从缓存加载 ----
-    source_files = _collect_all_source_files()
+    command_files, agent_files = _get_command_sources(), _get_agent_files()
+    source_files = _collect_all_source_files(command_files, agent_files)
     cache_key = _compute_cache_key(source_files)
     cached = _try_load_cache(cache_key)
 
@@ -559,8 +547,8 @@ def register_all_commands():
 
     # ---- 缓存未命中：逐文件解析 ----
     t0 = time.perf_counter()
-    commands = _load_commands_from_plugins(cmd_mgr)
-    agents = _register_builtin_agents_as_commands(cmd_mgr)
+    commands = _load_commands_from_plugins(cmd_mgr, command_files)
+    agents = _register_builtin_agents_as_commands(cmd_mgr, agent_files)
     elapsed = time.perf_counter() - t0
 
     logger.info(f"[BuiltinCommands] 解析注册完成: {len(commands)} 命令 + {len(agents)} 智能体 ({elapsed * 1000:.0f}ms)")
@@ -634,7 +622,8 @@ def reload_all_commands(only_if_changed: bool = False) -> bool:
     # 🛡️ 0 条防御（review C4）：源文件为空（如 PluginManager 未初始化、
     # 插件目录暂不可用）时不清空现有命令，避免注册表被清成空。
     # 对齐 register_all_commands 的 0 条防御语义。
-    source_files = _collect_all_source_files()
+    command_files, agent_files = _get_command_sources(), _get_agent_files()
+    source_files = _collect_all_source_files(command_files, agent_files)
     if not source_files:
         logger.warning("[BuiltinCommands] reload_all_commands: 无命令/智能体源文件，跳过重载")
         _registered = True
@@ -653,8 +642,8 @@ def reload_all_commands(only_if_changed: bool = False) -> bool:
 
     # 重新注册（重新解析 + 更新缓存）
     t0 = time.perf_counter()
-    commands = _load_commands_from_plugins(cmd_mgr)
-    agents = _register_builtin_agents_as_commands(cmd_mgr)
+    commands = _load_commands_from_plugins(cmd_mgr, command_files)
+    agents = _register_builtin_agents_as_commands(cmd_mgr, agent_files)
     elapsed = time.perf_counter() - t0
 
     logger.info(f"[BuiltinCommands] Reloaded {len(commands)} commands + {len(agents)} agents ({elapsed * 1000:.0f}ms)")
@@ -873,9 +862,10 @@ def _get_agent_files() -> list:
     return []
 
 
-def _load_commands_from_plugins(cmd_mgr: CommandManager) -> list:
+def _load_commands_from_plugins(cmd_mgr: CommandManager, cmd_files: list[Path] | None = None) -> list:
     """加载所有命令文件到 CommandManager"""
-    cmd_files = _get_command_sources()
+    if cmd_files is None:
+        cmd_files = _get_command_sources()
     commands = []
     for md_file in cmd_files:
         cmd = _load_command_file(md_file)
@@ -1051,13 +1041,14 @@ def agent_params_shared() -> list:
     ]
 
 
-def _register_builtin_agents_as_commands(cmd_mgr: CommandManager) -> List[dict]:
+def _register_builtin_agents_as_commands(cmd_mgr: CommandManager, agent_files: list[Path] | None = None) -> List[dict]:
     """从插件管理器收集已启用的智能体并注册为命令。
 
     Returns:
         已注册的智能体元数据列表，供缓存使用
     """
-    agent_files = _get_agent_files()
+    if agent_files is None:
+        agent_files = _get_agent_files()
     registered: List[dict] = []
     if not agent_files:
         logger.warning("[BuiltinCommands] No agent files found from any source")

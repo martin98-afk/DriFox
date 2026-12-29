@@ -29,6 +29,8 @@ logger = logging.getLogger(__name__)
 
 _UNSET = object()
 _CACHE_MAX = 512
+_EMPTY_IDS: frozenset[str] = frozenset()
+_EMPTY_MAPPING = MappingProxyType({})
 
 
 def _capability_signature(raw: object) -> tuple[str, ...] | str:
@@ -41,6 +43,43 @@ def _capability_signature(raw: object) -> tuple[str, ...] | str:
         else:
             return snapshot
     return repr(raw)
+
+
+class _SpecUsers:
+    """多数服务只对应一种声明。第二种声明出现时才建立多读者弱索引。"""
+
+    __slots__ = ("_key", "_single", "_many", "__weakref__")
+
+    def __init__(self, key: tuple, spec: PoolSpec):
+        self._key = key
+        self._single: ReferenceType[PoolSpec] | None = ReferenceType(spec)
+        self._many: WeakValueDictionary[tuple, PoolSpec] | None = None
+
+    def add(self, key: tuple, spec: PoolSpec) -> None:
+        if self._many is None:
+            self._many = WeakValueDictionary()
+            if self._single is not None and (first := self._single()) is not None:
+                self._many[self._key] = first
+            self._key = ()
+            self._single = None
+        self._many[key] = spec
+
+    def collect_into(self, affected: dict) -> None:
+        if self._many is not None:
+            affected.update(self._many.items())
+        elif self._single is not None and (spec := self._single()) is not None:
+            affected[self._key] = spec
+
+    def discard(self, key: tuple) -> None:
+        if self._many is not None:
+            self._many.pop(key, None)
+        elif self._key == key:
+            self._single = None
+
+    def __len__(self) -> int:
+        if self._many is not None:
+            return len(self._many)
+        return int(self._single is not None and self._single() is not None)
 
 
 class _TrialState(local):
@@ -188,7 +227,7 @@ class CapabilityRegistry:
         self._plugin_specs: dict[str, set[tuple]] = {}
         # 规格被有界缓存淘汰后，插件手里的长寿命池仍须收到撤销。弱索引不延长实现的寿命。
         self._live_specs: WeakValueDictionary[tuple, PoolSpec] = WeakValueDictionary()
-        self._service_users: WeakValueDictionary[tuple, WeakValueDictionary] = WeakValueDictionary()
+        self._service_users: WeakValueDictionary[tuple, _SpecUsers] = WeakValueDictionary()
 
     # ── 单例 ──
 
@@ -412,8 +451,8 @@ class CapabilityRegistry:
             legacy = False
             for cid in ids:
                 legacy |= not cid.startswith("service.")
-                if group := self._service_users.get((side, cid)):
-                    affected.update(group.items())
+                if (group := self._service_users.get((side, cid))) is not None:
+                    group.collect_into(affected)
             if legacy and (spec := self._live_specs.get((side, None))) is not None:
                 affected[side, None] = spec
         for key, spec in affected.items():
@@ -423,7 +462,7 @@ class CapabilityRegistry:
             del self._live_specs[key]
             # 闲置旧池可能存活很久。只让新规格参与下一次发布，避免反复遍历已失效的订阅。
             for group in spec.service_groups:
-                group.pop(key, None)
+                group.discard(key)
             spec.service_groups = ()
             for sig in tuple(self._cache_users.get(key, ())):
                 self._evict_spec(sig)
@@ -775,30 +814,27 @@ class CapabilityRegistry:
         spec = self._live_specs.get(key)
         if spec is None:
             allowed, ungated = self._select(surface, declared)
-            ids = frozenset(allowed | ungated)
-            # 只共享不可变索引。宿主、授权、作用域和惰性值仍逐池绑定。
-            spec = PoolSpec(
-                MappingProxyType({cid: self._entries[cid, surface] for cid in ids}),
-                frozenset(ungated),
-                MappingProxyType(
-                    {
-                        key[0]: self._legacy_entries[key]
-                        for cid in ids
-                        for key in self._aliases_by_id.get(cid, ())
-                        if key[1] == surface
-                    }
-                ),
-                ids,
-            )
+            # 空表和空集合没有版本状态，大量等待提供者就绪的池可以共享。
+            public = frozenset(ungated) if ungated else _EMPTY_IDS
+            ids = public.union(allowed) if allowed else public
+            providers = MappingProxyType({cid: self._entries[cid, surface] for cid in ids}) if ids else _EMPTY_MAPPING
+            aliases = {
+                alias[0]: self._legacy_entries[alias]
+                for cid in ids
+                for alias in self._aliases_by_id.get(cid, ())
+                if alias[1] == surface
+            }
+            spec = PoolSpec(providers, public, MappingProxyType(aliases) if aliases else _EMPTY_MAPPING, ids)
             groups = []
             for cid in declared or ():
                 if cid.startswith("service."):
                     spec.has_service_grants = True
                 group = self._service_users.get((surface, cid))
                 if group is None:
-                    group = WeakValueDictionary()
+                    group = _SpecUsers(key, spec)
                     self._service_users[surface, cid] = group
-                group[key] = spec
+                else:
+                    group.add(key, spec)
                 groups.append(group)
             spec.service_groups = tuple(groups)
             self._live_specs[key] = spec

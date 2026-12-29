@@ -42,3 +42,53 @@ def test_catalog_chunk_boundaries_match_original_bytes(tmp_path):
     sync._save_cache(data, path)
     assert path.read_bytes() == expected
     assert list(tmp_path.iterdir()) == [path]
+
+
+def test_large_cache_reuses_only_equivalent_single_provider_entries(tmp_path):
+    path = tmp_path / "catalog.json"
+    shared = {"context_limit": 4096, "note": "🦊" * 36_000}
+    smaller = {"context_limit": 1024}
+    data = {
+        "provider_models": {"p": ["one", "both", "extra"]},
+        "model_capabilities": {
+            "one": shared,
+            "both": smaller,
+            "different": shared,
+            "reordered": {"a": 1, "b": 2},
+            "empty": {},
+            "missing": None,
+        },
+        "model_capabilities_partitioned": {
+            "p": {
+                "one": shared,
+                "both": smaller,
+                "different": smaller,
+                "reordered": {"b": 2, "a": 1},
+                "empty": {},
+                "extra": None,
+            },
+            "q": {"both": smaller},
+        },
+        "unknown": ["保留额外字段", 42],
+    }
+    sync._save_cache(data, path)
+    assert path.stat().st_size >= 128 * 1024
+    loaded = sync._load_cache(path)
+    assert loaded == data and list(loaded) == list(data)
+    flat = loaded["model_capabilities"]
+    partitions = loaded["model_capabilities_partitioned"]
+    for name in ("one", "reordered", "empty"):
+        assert flat[name] is partitions["p"][name]
+    assert flat["both"] is not partitions["p"]["both"]
+    assert flat["both"] is not partitions["q"]["both"]
+    assert flat["different"] == shared
+
+
+def test_large_legacy_cache_falls_back_without_losing_values(tmp_path):
+    path = tmp_path / "catalog.json"
+    data = {"notes": "x" * 140_000, "model_capabilities": {"one": {"price": 0.1}}}
+    for partitions in (None, {"p": None}, {"p": {"one": {"name": "\ud800"}}}):
+        if partitions:
+            data["model_capabilities_partitioned"] = partitions
+        sync._save_cache(data, path)
+        assert sync._load_cache(path) == data

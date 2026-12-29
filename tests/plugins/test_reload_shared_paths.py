@@ -236,3 +236,34 @@ def test_bundled_python_sources_are_routed_to_services(plugin_reload_host, monke
             source = (2, str(folder / "lsp/lsp_client.py"))
             groups, _ = reload_events.partition([config, source], {folder: name})
             assert groups[name] == {"lsp": [config], "services": [source]}
+
+
+def test_ordinary_shipped_plugins_route_their_shared_python_modules(plugin_reload_host, monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from drifox_zero.kernel import KNOWN_COMPONENTS
+    from plugins.extension_host import reload_events
+
+    pm, _ = plugin_reload_host
+    root = Path(__file__).resolve().parents[2] / "plugins"
+    for manifest in root.glob("*/.drifox-plugin/plugin.json"):
+        data, _ = validate_manifest(json.loads(manifest.read_bytes()))
+        if data.get("system_services"):
+            continue
+        folder = manifest.parent.parent
+        shared = [
+            (2, str(file))
+            for file in folder.rglob("*.py")
+            if file != folder / "__init__.py"
+            and file.relative_to(folder).parts[0] not in KNOWN_COMPONENTS
+            and not set(file.relative_to(folder).parts) & {"tests", "deps", "assets", "__pycache__"}
+        ]
+        if not shared:
+            continue
+        name = data["name"]
+        plugin = SimpleNamespace(name=name, path=folder, manifest=data, components=data.get("components", {}))
+        monkeypatch.setattr(pm, "get_plugin", lambda key, current=plugin: current)
+        groups, unknown = reload_events.partition(shared, reload_events.PathIndex([plugin], None))
+        assert not unknown
+        assert {event for batch in groups[name].values() for event in batch} == set(shared), name

@@ -12,6 +12,18 @@ from ..utils.motion import HoverMotion
 # Qt 按段落排版。超长单行即使在 QPlainTextEdit 里也会在每次调宽时重排整段。
 LONG_MESSAGE_CHARS = 16384
 _BLOCK_UNITS = 2048
+_OFFSET_CHARS = 16384
+
+
+def utf16_units(text: str, start: int, end: int) -> int:
+    """按 Qt 坐标计数。只编码局部范围，避免远距离查找时复制大半篇正文。"""
+    if text.isascii():
+        return end - start
+    if end - start <= _OFFSET_CHARS:
+        return len(text[start:end].encode("utf-16-le")) // 2
+    return sum(
+        len(text[i : min(i + _OFFSET_CHARS, end)].encode("utf-16-le")) // 2 for i in range(start, end, _OFFSET_CHARS)
+    )
 
 
 class ReadingScrollBar(QScrollBar):
@@ -52,6 +64,10 @@ def _wrap_paragraph(line: str, offset: int, breaks: list[int]) -> str:
     """优先在可换行处拆段，连续长串退到字素边界。Qt 的位置单位是 UTF-16。"""
     if len(line) <= _BLOCK_UNITS:
         return line
+    if line.isascii() and line.isalnum():
+        # 连续 ASCII 字母和数字没有自然换行点，每个字符恰好一个字素和一个 Qt 单元。
+        breaks.extend(range(offset + _BLOCK_UNITS, offset + len(line), _BLOCK_UNITS))
+        return "\n".join(line[i : i + _BLOCK_UNITS] for i in range(0, len(line), _BLOCK_UNITS))
     raw = None if line.isascii() else line.encode("utf-16-le")
     words = QTextBoundaryFinder(QTextBoundaryFinder.Line, line)
     clusters = None
@@ -143,6 +159,7 @@ class LongMessageEdit(QPlainTextEdit):
 
     def set_source(self, text: str):
         self.source = self._normalize(text)
+        self._unit_offsets = [0]
         self.breaks: list[int] = []
         self.display_breaks: list[int] = []
         self._dfx_find_matches = None
@@ -177,7 +194,27 @@ class LongMessageEdit(QPlainTextEdit):
         start, end = cursor.selectionStart(), cursor.selectionEnd()
         start -= bisect_left(self.display_breaks, start)
         end -= bisect_left(self.display_breaks, end)
-        return self.source.encode("utf-16-le")[2 * start : 2 * end].decode("utf-16-le", "replace")
+        if start == end:
+            return ""
+        text = self.source
+        document = self.document()
+        assert document is not None
+        units = document.characterCount() - 1 - len(self.breaks)
+        if start == 0 and end == units:
+            return text
+        if units == len(text):
+            return text[start:end]
+        # 含非 BMP 字符时按需记录完整分段的 Qt 偏移。追加不改变前缀，替换正文会清空索引。
+        if not hasattr(self, "_unit_offsets"):  # 热更新前已经打开的消息
+            self._unit_offsets = [0]
+        offsets = self._unit_offsets
+        while offsets[-1] < end and len(offsets) * _OFFSET_CHARS <= len(text):
+            stop = len(offsets) * _OFFSET_CHARS
+            offsets.append(offsets[-1] + utf16_units(text, stop - _OFFSET_CHARS, stop))
+        first = bisect_right(offsets, start) - 1
+        stop = bisect_left(offsets, end)
+        raw = text[first * _OFFSET_CHARS : stop * _OFFSET_CHARS].encode("utf-16-le")
+        return raw[2 * (start - offsets[first]) : 2 * (end - offsets[first])].decode("utf-16-le", "replace")
 
     def createMimeDataFromSelection(self):
         data = QMimeData()

@@ -3,7 +3,7 @@
 import os
 from collections import OrderedDict
 
-from plugins.qt_frontend.widgets.render.web_skeleton import WebSkeleton, cache_skeleton
+from plugins.qt_frontend.widgets.render.web_skeleton import WebSkeleton, cache_skeleton, navigation_html
 
 
 def test_template_budget_keeps_active_fallback():
@@ -47,3 +47,28 @@ def test_fence_metadata_is_fresh(tmp_path, monkeypatch):
     path.unlink()
     path.mkdir()
     assert not _fence_assets_for_skeleton()[2]
+
+
+def test_navigation_reuses_encoded_page_but_never_the_previous_script():
+    head = '<!doctype html><html lang="中文"><HeAD data-label="🦊">'
+    script = 'console.log("多语言🦊");\n' * 4000
+    original = head + '<title>标题</title></head><body><div id="content-placeholder"></div>'
+    original += f"<script>{script}</script></body></html>"
+    doc = WebSkeleton(original)
+    assert doc.payload_bytes < len(script.encode()) // 2
+    for marker in ("一", "二"):
+        bootstrap = f'<base href="file:///"><script>window.token="{marker}"</script>'
+        expected = doc.page_html.replace(head, head + bootstrap, 1)
+        assert navigation_html(doc, bootstrap) == expected.encode()
+        assert navigation_html(doc.page_html, bootstrap) == expected.encode()
+    # 浏览器无法读取外部文件后必须能逐字符恢复完整的内联脚本。
+    doc._directory.cleanup()
+    assert doc.inline_html == original
+
+
+def test_navigation_without_head_keeps_doctype_and_html_attributes():
+    prefix = ' \n<!doctype HTML>  <html lang="zh">\n'
+    body = '<div id="content-placeholder"></div><script>window.ready=true;</script>'
+    doc = WebSkeleton(prefix + body)
+    assert navigation_html(doc, "脚本") == doc.page_html.replace(prefix, prefix + "<head>脚本</head>").encode()
+    assert doc.inline_html == prefix + body

@@ -36,13 +36,34 @@ from ....dependencies import schemas as _schemas_service
 _PRESEND_TIMEOUT_MS = 30_000
 
 
+def _copy_tools(tools: List[Dict]) -> List[Dict]:
+    # 热更新时旧服务仍可能在处理前一轮，保留原深拷贝路径。
+    clone = getattr(_schemas_service, "copy_tool_schemas", copy.deepcopy)
+    return clone(tools)
+
+
 def _tools_schema_hash(tools: List[Dict]) -> str:
-    """工具 schema 内容指纹（日志对账用，方便定位「哪一轮前缀变了」）"""
-    try:
-        blob = json.dumps(tools, sort_keys=True, ensure_ascii=False)
-    except TypeError, ValueError:
-        blob = repr(tools)
-    return hashlib.md5(blob.encode("utf-8")).hexdigest()[:8]
+    """沿用完整 JSON 的日志指纹。大目录按批编码，避免同时持有整份宽字符串和 UTF-8。"""
+    batch = 32
+    if type(tools) is not list or len(tools) <= batch:
+        try:
+            blob = json.dumps(tools, sort_keys=True, ensure_ascii=False)
+        except TypeError, ValueError:
+            blob = repr(tools)
+        return hashlib.md5(blob.encode("utf-8")).hexdigest()[:8]
+
+    digest = hashlib.md5(b"[")
+    for start in range(0, len(tools), batch):
+        try:
+            group = json.dumps(tools[start : start + batch], sort_keys=True, ensure_ascii=False)
+        except TypeError, ValueError:
+            # 任一批含非 JSON 类型时，整个目录仍按原来的 repr 计算。
+            return hashlib.md5(repr(tools).encode("utf-8")).hexdigest()[:8]
+        if start:
+            digest.update(b", ")
+        digest.update(memoryview(group.encode("utf-8"))[1:-1])
+    digest.update(b"]")
+    return digest.hexdigest()[:8]
 
 
 def _restore_tool_order(session, key: tuple, tools: list, pins: set | None) -> list:
@@ -638,7 +659,7 @@ class UIEngine(BaseEngine):
         结果确定，不会让同一会话的快照内容漂移。
         """
         snap = self._model_tools_snapshot(session_id, llm_config)
-        return copy.deepcopy(snap["tools"])
+        return _copy_tools(snap["tools"])
 
     # ========== 消息发送 ==========
 
@@ -1509,6 +1530,9 @@ class _PreSendWorker(dispatch.Worker):
             return
         try:
             self._do_hooks_and_build()
+            if not self._error and not self.isInterruptionRequested():
+                # 第一次发送时在已有的预处理线程完成导入，主线程只负责构造和接线。
+                from ...workers import chat_worker  # noqa: F401
         except Exception as e:
             logger.exception(f"[PreSendWorker] Unexpected error: {e}")
             self._error = str(e)
@@ -1621,7 +1645,7 @@ class _PreSendWorker(dispatch.Worker):
                 from ....dependencies import tool_loading
 
                 rule = tool_loading.discovery_rule(snapshot)
-                self._available_tools = copy.deepcopy(snapshot["tools"])
+                self._available_tools = _copy_tools(snapshot["tools"])
             else:
                 self._available_tools = snapshot
         elif self._current_agent:

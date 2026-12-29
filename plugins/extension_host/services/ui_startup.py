@@ -1,6 +1,7 @@
 """宿主决定可装载的来源和时序，窗口只决定每帧装多少。"""
 
 from contextlib import contextmanager
+from threading import Thread
 
 from loguru import logger
 
@@ -8,21 +9,24 @@ from . import _manager
 from .api import _host_service
 
 
+def _enabled_ui(pm):
+    disabled = pm.disabled_keys()
+    return {
+        plugin.name: plugin
+        for plugin in pm.get_enabled_plugins()
+        if not plugin.load_blocked
+        and not plugin.disabled_by_user
+        and f"{plugin.name}:ui" not in disabled
+        and plugin.has_component("ui")
+    }
+
+
 def plan():
     pm = _manager()
     if not pm.is_initialized():
         return ()
-    enabled = {p.name for p in pm.get_enabled_plugins()}
-    disabled = pm.disabled_keys()
-    return tuple(
-        (plugin.name, plugin.path)
-        for plugin in pm.iter_load_order()
-        if plugin.name in enabled
-        and not plugin.load_blocked
-        and not plugin.disabled_by_user
-        and f"{plugin.name}:ui" not in disabled
-        and plugin.has_component("ui")
-    )
+    enabled = _enabled_ui(pm)
+    return tuple((plugin.name, plugin.path) for plugin in pm.iter_load_order() if plugin.name in enabled)
 
 
 def load(name, path):
@@ -38,19 +42,42 @@ def replay_config_cards():
     _manager().replay_config_cards()
 
 
-def hold():
-    """返回仅生效一次的释放操作。已经结束的窗口不能解开下一轮暂停。"""
+def _prepare_context():
+    """首次会话依赖两个组件，同时保留已有加载器的超时与补扫逻辑。"""
     from ..loaders.runtime_component_loader import warmup_component
 
-    host = _host_service()
-    # 首次会话即需要上下文策略，先等它就绪再错开争用解释器导入锁的任务。
     for component in ("context_tiers", "budget_resolvers"):
         try:
             warmup_component(component, wait_done=True, timeout=2.0)
         except Exception as exc:
             logger.warning(f"[PluginHost] {component} 预注册失败，继续装载界面 {exc}")
-    host.pause_deferred("ui_plugin_load", only=["runtime_components", "net_preheat", "provider_warmup"])
+
+
+def hold(*, ready=None):
+    """桌面在事件循环外等待上下文预热。同步调用方仍在返回前就绪。"""
+    host = _host_service()
     released = False
+    if ready is None:
+        _prepare_context()
+    else:
+        # 只把本代已启用的清单交给后台。热更新替换实例后，旧结果随旧实例释放。
+        plugins = _enabled_ui(_manager()).values()
+
+        def prepare():
+            try:
+                _prepare_context()
+            finally:
+                ready.set()
+            # 不等图标即可装载。这里只解析文件路径，QIcon 和控件仍由 Qt 线程创建。
+            for plugin in plugins:
+                if released:
+                    return
+                try:
+                    _ = plugin.icon_config
+                except Exception as exc:
+                    logger.debug("[PluginHost] 跳过图标预读 {}: {}", plugin.name, exc)
+
+    host.pause_deferred("ui_plugin_load", only=["runtime_components", "net_preheat", "provider_warmup"])
 
     def release():
         nonlocal released
@@ -58,6 +85,12 @@ def hold():
             released = True
             host.resume_deferred("ui_plugin_load_done")
 
+    if ready is not None:
+        try:
+            Thread(target=prepare, daemon=True, name="startup-ui-context").start()
+        except RuntimeError:
+            _prepare_context()
+            ready.set()
     return release
 
 

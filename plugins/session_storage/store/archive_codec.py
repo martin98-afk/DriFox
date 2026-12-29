@@ -29,7 +29,7 @@ LEGACY_SUFFIX = ".json"
 ARCHIVE_SCHEMA = 2
 
 # orjson 默认要求 str 键；旧 JSON 允许 int 键（json.dumps 会转字符串），保持兼容
-_ORJSON_OPTIONS = orjson.OPT_SORT_KEYS | orjson.OPT_NON_STR_KEYS
+_ORJSON_OPTIONS = orjson.OPT_SORT_KEYS | orjson.OPT_NON_STR_KEYS | orjson.OPT_APPEND_NEWLINE
 
 
 def archive_paths(directory: Path) -> List[Path]:
@@ -77,9 +77,9 @@ def write_session_archive(
 
     compressor = zstd.ZstdCompressor(level=DEFAULT_COMPRESSION_LEVEL)
     with open(path, "wb") as f:
-        f.write(compressor.compress(orjson.dumps(header, option=_ORJSON_OPTIONS) + b"\n"))
+        f.write(compressor.compress(orjson.dumps(header, option=_ORJSON_OPTIONS)))
         for msg in messages:
-            f.write(compressor.compress(orjson.dumps(msg, option=_ORJSON_OPTIONS) + b"\n"))
+            f.write(compressor.compress(orjson.dumps(msg, option=_ORJSON_OPTIONS)))
         f.write(compressor.flush())
 
 

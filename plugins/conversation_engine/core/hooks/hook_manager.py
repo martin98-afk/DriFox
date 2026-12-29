@@ -1440,6 +1440,7 @@ class HookManager:
         snapshot = HookManager._shared_restore_snapshots.pop(skill_name, None)
 
         count = 0
+        added: Dict[str, List[tuple[str, int]]] = {}
         for event_name, rules in raw_hooks.items():
             if event_name not in self._hooks:
                 self._hooks[event_name] = []
@@ -1461,7 +1462,9 @@ class HookManager:
                     match_rule.skill_name = skill_name
                     if match_rule.hooks:
                         # 统一 append：不手工 insert（顺序恢复由 _restore_rule_order 完成）
-                        self._hooks[event_name].append(match_rule)
+                        rows = self._hooks[event_name]
+                        added.setdefault(event_name, []).append((event_name, len(rows)))
+                        rows.append(match_rule)
                         count += len(match_rule.hooks)
             else:
                 logger.warning(f"[HookManager] Invalid rules format for {event_name}")
@@ -1477,12 +1480,16 @@ class HookManager:
         if count > 0 and snapshot:
             self._restore_rule_order(skill_name, snapshot)
 
-        # 重建 _skill_to_hooks 索引（从 rule.skill_name 全量派生，保证与 _hooks 一致）
-        self._rebuild_skill_to_hooks()
+        # 全新来源只在各事件末尾追加，不移动已有规则。按事件表顺序登记，
+        # 不能按配置文件的键顺序推断索引。重载或同来源追加仍走完整重建。
+        if snapshot or not skill_name or skill_name in self._skill_to_hooks:
+            self._rebuild_skill_to_hooks()
+        elif added:
+            self._skill_to_hooks[skill_name] = [row for event in self._hooks for row in added.get(event, ())]
 
         # 从持久化的状态恢复已注册 hook 的开关和内容覆盖（仅系统 hook）
         # 非系统 hook 的状态以源文件为准（双轨制：插件 hook 写回源文件，不走覆盖层）
-        if count > 0:
+        if count > 0 and (self._hook_states or self._hook_overrides):
             for event_name, rules in raw_hooks.items():
                 if event_name not in self._hooks:
                     continue
@@ -1560,6 +1567,19 @@ class HookManager:
             raw_hooks = config.get("hooks", config)
             modified = False
 
+            # 保留对磁盘当前内容的复核。ID 已齐全时无需扫描其他插件的规则或规范化路径。
+            existing_ids = set()
+            missing_id = False
+            for rules in raw_hooks.values():
+                for rule in rules:
+                    for item in rule.get("hooks", []):
+                        if item.get("id"):
+                            existing_ids.add(item["id"])
+                        else:
+                            missing_id = True
+            if not missing_id:
+                return
+
             # 收集所有属于这个 config_file 的 hook id，按 event 内顺序排列
             config_file_norm = os.path.normpath(config_file)
             mem_ids: Dict[str, List[str]] = {}  # event_name -> [hook_id, ...]
@@ -1576,13 +1596,6 @@ class HookManager:
             # 正常注册（文件顺序=内存顺序）下 idx 天然对齐；文件被外部改动
             # （云同步/手动编辑）导致顺序不一致时，跳过已占用 id 而非
             # 错配成重复 id（重复 id 会导致开关状态串台）。
-            existing_ids = set()
-            for _rules in raw_hooks.values():
-                for _rule in _rules:
-                    for _h in _rule.get("hooks", []):
-                        if _h.get("id"):
-                            existing_ids.add(_h["id"])
-
             for event_name, rules in raw_hooks.items():
                 ids = mem_ids.get(event_name, [])
                 idx = 0
@@ -1662,7 +1675,7 @@ class HookManager:
     def _rebuild_skill_to_hooks(self):
         """从 rule.skill_name 全量重建 _skill_to_hooks 索引
 
-        _skill_to_hooks 是纯派生数据：任何 rule 增删/移动后调用本方法，
+        _skill_to_hooks 是纯派生数据：除新来源纯追加外，任何 rule 增删/移动后调用本方法，
         保证索引与 _hooks 实际位置严格一致（P021 根因修复）。
         """
         new_index: Dict[str, List[tuple[str, int]]] = {}

@@ -32,7 +32,6 @@ from drifox_zero.sdk import (
 from drifox_zero.sdk import MODEL_TIERS, normalize_model_profiles
 from drifox_zero.sdk import bind_theme_qss, caps_for, font_size_css, get_icon, replay_theme_qss
 from drifox_zero.sdk import get_font_family_css
-from drifox_zero.sdk import ModelPickerRow, build_model_tree
 
 _PLUGIN_NAME = "system-subagent"
 # 与 plugins.conversation_engine.contracts.subagent._PROFILE_ID_RE 同口径：小写字母开头，最长 48
@@ -237,6 +236,8 @@ class _ProfileRow(QWidget):
         else:
             layout.addLayout(right, 2)
 
+        from drifox_zero.sdk import ModelPickerRow
+
         self._model = ModelPickerRow(tree, follow_label=_FOLLOW_UNIFIED, parent=self)
         # 不固定宽度：固定值会把「服务商 + 模型名」截成半截，右列拉伸后能看全
         self._model.setMinimumWidth(_MODEL_MIN_W)
@@ -386,6 +387,8 @@ class ModelProfilesCard(QWidget):
         title = StrongBodyLabel("模型档案", self)
         layout.addWidget(title)
 
+        from drifox_zero.sdk import ModelPickerRow
+
         self._unified = ModelPickerRow(self._tree, follow_label=_FOLLOW_UNIFIED, parent=self)
         self._unified.setMinimumWidth(_MODEL_MIN_W)
         self._unified.valueChanged.connect(lambda _value: self._save_general())
@@ -470,6 +473,8 @@ class ModelProfilesCard(QWidget):
         enumerate_models = caps_for("model.enumerate", plugin=_PLUGIN_NAME, surface="ui")
         if not callable(list_providers) or not callable(enumerate_models):
             return []
+        from drifox_zero.sdk import build_model_tree
+
         return build_model_tree(list_providers, enumerate_models)
 
     def _read_value(self, key: str, default: Any = "") -> Any:
