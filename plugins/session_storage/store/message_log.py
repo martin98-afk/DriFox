@@ -332,8 +332,38 @@ def read_usage_messages(conn: Connection, sid: str, head: int) -> list[dict]:
     return [record for key in refs if (record := usage[key]) is not None]
 
 
-def read_messages(conn: Connection, sid: str, head: int, recent: int, *, full: bool = False) -> list[dict]:
-    refs = replay(conn, sid, head)
+def _read_dense_snapshot(conn: Connection, sid: str, refs: list[bytes], recent: int) -> list[dict] | None:
+    """整份回读且各位置唯一时，顺序读取不可变对象并按原位置回填。"""
+    positions = dict(zip(refs, range(len(refs))))
+    if len(positions) != len(refs):
+        return None  # 重复引用仍须独立反序列化，保留独立编辑语义。
+    # 在同一个 SQLite 快照里检查是否还有历史版本的对象。多出一条就改用按键读取，
+    # 避免为已删除的大附件、旧思考或已撤销的工具结果加载正文。
+    rows = conn.execute(
+        """SELECT digest,body,extra FROM session_message_objects WHERE session_id=?
+           AND NOT EXISTS (SELECT 1 FROM session_message_objects WHERE session_id=? LIMIT 1 OFFSET ?)""",
+        (sid, sid, len(refs)),
+    )
+    messages: list[dict] = [{}] * len(refs)
+    for key, body, extra in rows:
+        index = positions.pop(key, None)
+        if index is None:
+            return None
+        msg = deserialize(body)
+        if extra is not None:
+            if index < len(refs) - recent:
+                msg["_x_idx"] = index
+            msg.update(deserialize(extra))
+        messages[index] = msg
+    return messages if not positions else None
+
+
+def _read_objects(conn: Connection, sid: str, refs: list[bytes], recent: int, full: bool) -> list[dict]:
+    # 短会话一次 IN 即可。超长记录继续分批，限制额外位置表的峰值内存。
+    if full and 400 < len(refs) <= 16384:
+        snapshot = _read_dense_snapshot(conn, sid, refs, recent)
+        if snapshot is not None:
+            return snapshot
     # 按摘要划分不重叠的查询区间，但仍按原位置回填。重复正文各自反序列化，保留独立编辑语义。
     positions = sorted(range(len(refs)), key=refs.__getitem__) if not full and len(refs) > 400 else None
     # 每个位置都会被独立的反序列化结果替换，避免先分配整份空字典列表。
@@ -366,7 +396,12 @@ def read_messages(conn: Connection, sid: str, head: int, recent: int, *, full: b
                         ).fetchone()[0]
                     msg.update(deserialize(extra))
             messages[i] = msg
+    return messages
 
+
+def read_messages(conn: Connection, sid: str, head: int, recent: int, *, full: bool = False) -> list[dict]:
+    refs = replay(conn, sid, head)
+    messages = _read_objects(conn, sid, refs, recent, full)
     chunks: dict[str, list[str]] = {}
     partial = {}
     for field, piece, stamp, model, config in conn.execute(
