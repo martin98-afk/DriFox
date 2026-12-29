@@ -312,7 +312,8 @@ def _chat_layout_geometry(layout, lower, upper, placeholders):
     ph_by_widget = None
     native = callable(getattr(type(layout), "message_widgets", None))
     if native:
-        widgets = layout.message_widgets()
+        nearby = getattr(type(layout), "widgets_near", None)
+        widgets = nearby(layout, lower, upper, placeholders) if nearby else layout.message_widgets()
     else:
         items = (layout.itemAt(i) for i in range(layout.count()))
         widgets = (item.widget() for item in items if item)
@@ -334,7 +335,8 @@ def _chat_layout_geometry(layout, lower, upper, placeholders):
         if has_height and top + height <= lower:
             continue
         idx = None
-        if placeholders:
+        if placeholders and not (native and type(widget) is MessageCard):
+            # 原生消息卡的序号来自卡片本身，不能为它反向扫描整份占位表。
             # 批次前插、撤销和驻留恢复都可能改变编号。只接受当前表确认的提示，
             # 旧控件及自定义布局仍按对象身份查找，几何始终实时读取。
             hint = getattr(widget, "_placeholder_batch_hint", None) if native else None

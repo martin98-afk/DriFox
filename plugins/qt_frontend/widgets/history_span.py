@@ -6,7 +6,7 @@ from time import monotonic
 from weakref import ref
 
 from PyQt5 import sip
-from PyQt5.QtCore import QEvent, Qt
+from PyQt5.QtCore import QEvent, QObject, Qt
 from PyQt5.QtGui import QPainter, QPalette
 from PyQt5.QtWidgets import QWidget
 
@@ -29,6 +29,68 @@ class HistorySpan(QWidget):
         else:
             self.__dict__.pop("_history_span", None)
         self.setFixedHeight(max(1, count * step - max(0, gap)))
+
+
+class HistorySpanRanges(QObject):
+    """稳定长列表的占位范围。不假定控件有序，只跳过整段不相交的占位。"""
+
+    _SIZE = 32
+
+    def __init__(self, widgets):
+        super().__init__()
+        self.valid = True
+        self._widgets = widgets
+        self._blocks = []
+
+    def _index_more(self):
+        # 每次最多准备 256 个占位，避免长列表首次建表造成单帧尖峰。
+        start = len(self._blocks) * self._SIZE
+        for offset in range(start, min(start + 256, len(self._widgets)), self._SIZE):
+            block = self._widgets[offset : offset + self._SIZE]
+            if not all(type(w) is HistorySpan and w.isVisible() for w in block):
+                self._blocks.append(None)
+                continue
+            top = bottom = block[0].y()
+            for widget in block:
+                y = widget.y()
+                top = min(top, y)
+                bottom = max(bottom, y + widget.height())
+                widget.installEventFilter(self)
+            self._blocks.append((top, bottom))
+
+    def eventFilter(self, obj, event):
+        if event.type() in (QEvent.Move, QEvent.Resize, QEvent.Hide, QEvent.ParentChange):
+            self.valid = False
+        return False
+
+    def release(self):
+        for i, bounds in enumerate(self._blocks):
+            if bounds is not None:
+                start = i * self._SIZE
+                for widget in self._widgets[start : start + self._SIZE]:
+                    if not sip.isdeleted(widget):
+                        widget.removeEventFilter(self)
+
+    def nearby(self, lower, upper, placeholders):
+        if len(self._blocks) * self._SIZE < len(self._widgets):
+            self._index_more()
+        result = []
+        anchor = False
+        for i, bounds in enumerate(self._blocks):
+            start = i * self._SIZE
+            if bounds is not None and (bounds[0] > upper or bounds[1] <= lower):
+                if anchor:
+                    continue
+                # 保留一个确定有高度的离屏批次，用于识别整张表是否零高。
+                first = self._widgets[start]
+                hint = getattr(first, "_placeholder_batch_hint", None)
+                if hint is not None and placeholders.get(hint) is first and first.height() > 0:
+                    result.append(first)
+                    anchor = True
+                    continue
+            result.extend(self._widgets[start : start + self._SIZE])
+        result.extend(self._widgets[len(self._blocks) * self._SIZE :])
+        return result
 
 
 class HistoryCardCover(QWidget):

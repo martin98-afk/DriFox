@@ -230,6 +230,8 @@ class ChatMessageLayout(QVBoxLayout):
         self._area = area
         self._resizing_area = False
         self._members = None
+        self._span_ranges = None
+        self._scans = 0
         # 消息正文不接管标题拖拽，挂入滚动区之前就标出边界。
         container._exclude_title_drag = True
         super().__init__(container)
@@ -237,6 +239,7 @@ class ChatMessageLayout(QVBoxLayout):
     def invalidate(self):
         # remove/insert 等量替换、销毁子控件也会触发失效，不能只比较 count。
         self._members = None
+        self._reset_ranges()
         super().invalidate()
 
     def message_widgets(self):
@@ -247,7 +250,30 @@ class ChatMessageLayout(QVBoxLayout):
             )
         return self._members
 
+    def _reset_ranges(self):
+        self._scans = 0
+        if self._span_ranges is not None:
+            self._span_ranges.release()
+            self._span_ranges = None
+
+    def widgets_near(self, lower, upper, placeholders):
+        """只在长列表稳定滚动时监听占位几何，重排前移除，避免大量跨语言回调。"""
+        widgets = self.message_widgets()
+        if not placeholders or len(placeholders) < 128 or not self.isEnabled() or not self.parentWidget().isVisible():
+            return widgets
+        if self._span_ranges is not None and not self._span_ranges.valid:
+            self._reset_ranges()
+        if self._span_ranges is None:
+            self._scans += 1
+            if self._scans <= 6:
+                return widgets
+            from ..history_span import HistorySpanRanges
+
+            self._span_ranges = HistorySpanRanges(widgets)
+        return self._span_ranges.nearby(lower, upper, placeholders)
+
     def setGeometry(self, rect):
+        self._reset_ranges()
         if not self._resizing_area and rect.height() < self.minimumSize().height():
             container = self.parentWidget()
             if container is not None and self._area.widget() is container and self._area.widgetResizable():
