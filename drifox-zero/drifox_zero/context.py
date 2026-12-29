@@ -321,7 +321,7 @@ class Context:
                 isinstance(ids, tuple)
                 and 0 < len(ids) <= 4
                 and not self.registry.UNGATED
-                and all(cid.startswith("service.") for cid in ids)
+                and (ids[0].startswith("service.") if len(ids) == 1 else all(cid.startswith("service.") for cid in ids))
             ):
                 # 单项查找只保留最近的服务视图，不缓存原始实现。清单入口走上面的受限池。
                 if lookup and len(ids) == 1 and self.surface != "runtime":

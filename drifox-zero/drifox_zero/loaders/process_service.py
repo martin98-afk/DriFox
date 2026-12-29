@@ -337,7 +337,13 @@ class Supervisor:
         try:
             if waiting:
                 candidate.verify_stdio(self.path)
-            candidate.revisions = None
+            # 仅保留宿主可能绑定的模块版本，供单代 Node 会话核对实际发布的源码。
+            modules = self.manifest.get("node_local")
+            if isinstance(modules, dict) and candidate.revisions:
+                names = {name for name in modules.values() if isinstance(name, str)}
+                candidate.revisions = {p: v for p, v in candidate.revisions.items() if p.name in names and len(p.parts) == 2}
+            else:
+                candidate.revisions = None
             yield
         finally:
             self._calls.release()

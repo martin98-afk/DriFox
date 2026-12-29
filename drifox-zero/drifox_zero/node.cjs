@@ -7,7 +7,8 @@ const { createInterface } = require('node:readline')
 const { stripTypeScriptTypes } = require('node:module')
 
 async function compile(root, grant, route) {
-  if (!grant || grant.file !== route.file || !Array.isArray(grant.chain)
+  if (!grant || grant.file !== route.file || grant.sha256 !== route.sha256 || (grant.outcome ?? false) !== route.outcome
+    || !Array.isArray(grant.chain) || !Array.isArray(route.chain)
     || grant.chain.length !== route.chain.length || !grant.chain.every((id,i)=>id===route.chain[i])) return
   const match = /^service\.([A-Za-z0-9][A-Za-z0-9_.-]*):([a-z][a-z0-9_]*)$/.exec(grant.chain.at(-1))
   if (!match || !/^[\w-]+\.(mjs|mts)$/.test(grant.file)) return
@@ -30,7 +31,7 @@ async function compile(root, grant, route) {
 }
 
 function connect(child, {root, grants={}, onErrorLine, onFallback}={}) {
-  let ended=false, revoked=false, handshake=false
+  let ended=false, revoked=false, handshake
   const queue=[]
   const local=new Map()
   function revoke(){
@@ -43,8 +44,7 @@ function connect(child, {root, grants={}, onErrorLine, onFallback}={}) {
     for(const entry of queue.splice(0))entry.reject(reason)
   }
   async function bind(routes) {
-    if(handshake || revoked) return
-    handshake=true
+    if(revoked || !Array.isArray(routes)) return
     for(const route of routes) {
       if(revoked || !Object.hasOwn(grants,route.operation))continue
       try{
@@ -65,12 +65,15 @@ function connect(child, {root, grants={}, onErrorLine, onFallback}={}) {
     let report
     try { report=JSON.parse(line) }
     catch(err){close(err);return}
-    if(report.zero==='bindings'){void bind(report.routes);return}
+    if(report.zero==='bindings'){handshake ??= bind(report.routes);return}
     if(report.zero==='revoke'){revoke();return}
     const item=queue.shift()
     if(!item)return
     if(!report.ok)item.reject(Error(report.hint || report.stage+' / '+report.error))
-    else item.resolve(report.result)
+    else if(handshake) {
+      // 首个请求可在冷启动时先经 stdio 执行。向调用者返回之前完成本代授权核对。
+      item.resolve(handshake.then(()=>report.result))
+    } else item.resolve(report.result)
   })
   function remote(args){
     return new Promise((resolve,reject)=>{

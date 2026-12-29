@@ -168,6 +168,8 @@ def run(args, *, checker=None, command="zero") -> int:
     stage = "check"
     try:
         with redirect_stdout(sys.stderr):
+            if getattr(args, "node_bindings", False) and not args.jsonl:
+                raise ServiceDependencyError("--node-bindings 需要 --jsonl")
             path = args.path.expanduser().resolve(strict=True)
             dependencies = dependency_paths(path, args)
             report = check_project(path, dependencies, checker=checker)
@@ -185,8 +187,6 @@ def run(args, *, checker=None, command="zero") -> int:
                 if getattr(args, "node_bindings", False):
                     from ..node import announce
 
-                    if not args.jsonl:
-                        raise ValueError("--node-bindings 需要 --jsonl")
                     announce(runtime, cid, output)
                 line = 0
                 while True:

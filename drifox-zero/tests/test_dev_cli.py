@@ -47,6 +47,7 @@ class DevelopmentTests(unittest.TestCase):
         compile(types, "test_types.py", "exec")
         self.assertIn("service.report:run", self.cli("types", "report", "--lang", "typescript"))
         self.assertIn("--with-deps", self.cli("run", "report", "--json", ok=False))
+        self.assertIn("--jsonl", self.cli("run", "report", "--node-bindings", "--json", ok=False))
         lines = self.cli("run", "report", "--jsonl", "--with-deps", stdin="[]\n[]\n")
         self.assertEqual([json.loads(line)["result"] for line in lines.splitlines()], ["PONG", "PONG"])
         case = self.root / "cases.json"
@@ -98,15 +99,21 @@ class FrontendLifecycleTests(unittest.IsolatedAsyncioTestCase):
             create_service(screen, "frontend")
             css = screen / "frontend/style.css"
             async with ServiceProject(screen, surface=primary_surface()) as project:
-                first = await project.call("request")
+                request = project.bind("request")
+                first = request()
+                self.assertEqual(first, await project.call("request"))
+                with self.assertRaises(ValueError):
+                    project.bind("other:request")
                 css.unlink()
                 with self.assertRaises(OSError):
                     await project.reload()
                 self.assertEqual(first, await project.call("request"))
                 css.write_bytes(b"body{color:salmon}")
                 self.assertEqual(await project.reload(), ("screen",))
+                with self.assertRaises(PermissionError):
+                    request()
                 self.assertNotEqual(first, await project.call("request"))
                 self.assertEqual(await project.reload(), ())
-                request = project.manager.ctx["screen:request"]
+                request = project.bind("request")
             with self.assertRaises(PermissionError):
                 request()

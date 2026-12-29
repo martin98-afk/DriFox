@@ -14,7 +14,7 @@ import inspect
 import logging
 from collections.abc import Iterable
 from collections.abc import Set as AbstractSet
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial, update_wrapper
@@ -150,7 +150,7 @@ _dispatch_checks: ContextVar[tuple[Callable, ...]] = ContextVar("service_dispatc
 
 # 服务调用者的插件名栈。调用方池在真正进入插件服务前压入自身身份，服务实现（例如
 # 界面工坊的挂载）据此把产生的位置归属到对应插件，不需要插件在调用参数里自报身份。
-_service_callers: ContextVar[tuple[str, ...]] = ContextVar("service_callers", default=())
+_service_caller: ContextVar[str] = ContextVar("service_caller", default="")
 
 
 def current_service_caller() -> str:
@@ -159,19 +159,8 @@ def current_service_caller() -> str:
     在服务调用期间派生的后台任务/协程会继承该上下文，服务实现内应只在当前
     调用栈内读取，不应长期缓存返回值。
     """
-    callers = _service_callers.get()
-    return callers[-1] if callers else ""
-
-
-@contextmanager
-def _service_caller_scope(caller: str):
-    """在作用域内把 caller 压入服务调用方栈；空串不改变上下文。"""
-    token = _service_callers.set((*_service_callers.get(), caller)) if caller else None
-    try:
-        yield
-    finally:
-        if token is not None:
-            _service_callers.reset(token)
+    # ContextVar 的 token 已保留上一层调用者，退出时自动恢复，异步任务仍有独立上下文。
+    return _service_caller.get()
 
 
 def check_dispatch() -> None:
@@ -211,7 +200,7 @@ class _DeferredCall:
         if published:
             token = _dispatch_checks.set((*_dispatch_checks.get(), check))
             try:
-                with _service_caller_scope(self.caller):
+                with _service_caller.set(self.caller) if self.caller else nullcontext():
                     result = await pending
                     check(deferred=True)
                     return result
@@ -242,7 +231,7 @@ def _guard_call(
             if published:
                 token = _dispatch_checks.set((*_dispatch_checks.get(), check))
                 try:
-                    with _service_caller_scope(caller):
+                    with _service_caller.set(caller) if caller else nullcontext():
                         result = await fn(*args, **kwargs)
                         # 从执行器返回到事件循环之间也可能撤权。只丢弃结果，不重试操作。
                         check(deferred=True)
@@ -259,7 +248,10 @@ def _guard_call(
         # 同步服务直接解析本代操作，省去第二层可变参数转发。解析器只弱引用发布者，
         # 每次仍在锁内检查代际、授权、依赖和回合版本，释放锁后再执行用户代码。
         action = resolve() if resolve is not None else fn
-        with _service_caller_scope(caller):
+        if caller:
+            with _service_caller.set(caller):
+                result = action(*args, **kwargs) if kwargs else action(*args)
+        else:
             result = action(*args, **kwargs) if kwargs else action(*args)
         if isinstance(result, CoroutineType) and inspect.getcoroutinestate(result) == inspect.CORO_CREATED:
             # 只接管尚未执行的原生协程。外部 Task/Future 的调度和取消仍由原调用方管理。

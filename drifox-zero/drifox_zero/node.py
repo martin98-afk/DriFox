@@ -2,12 +2,54 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from pathlib import Path
 from types import FunctionType
 
 BRIDGE = Path(__file__).with_suffix(".cjs")
+
+
+_MODULE = re.compile(r"[\w-]+\.(mjs|mts)", re.ASCII)
+
+
+def validate_modules(manifest):
+    """静态检查只验证委托声明，不执行模块，也不把清单当宿主授权。"""
+    modules = manifest["node_local"]
+    process = manifest.get("service_process")
+    stdio = process.get("stdio") if isinstance(process, dict) else None
+    if not isinstance(stdio, dict) or stdio.get("runtime") != "node":
+        raise ValueError("node_local 仅支持 Node stdio 服务")
+    actions = process.get("actions")
+    if not isinstance(modules, dict) or not modules or not isinstance(actions, list):
+        raise ValueError("node_local 需要操作名到本地模块的非空映射")
+    for action, filename in modules.items():
+        if action not in actions or not isinstance(filename, str) or not _MODULE.fullmatch(filename):
+            raise ValueError("node_local 必须映射已发布的操作到 services 下的单个 .mjs 或 .mts 文件")
+
+
+def _module_hash(worker, filename):
+    # 只信任通过真实注册和探测的这一代源码快照。磁盘上另一代的同名文件不能参与绑定。
+    from .loaders._service_code import revision
+    from .loaders._source_file import read_source
+
+    relative = Path("services") / filename
+    with worker._state:
+        image = worker._current
+        if worker._closed or not worker._published or image is None or not image.revisions:
+            return None
+        expected = image.revisions.get(relative)
+    if expected is None:
+        return None
+    limit = 2 * 1024 * 1024
+    try:
+        data = read_source(image.path.resolve(strict=True) / relative, limit + 1, confined=True, private=True)
+    except OSError:
+        return None
+    if len(data) > limit or revision(data) != expected:
+        return None
+    return hashlib.sha256(data).hexdigest()
 
 
 def forward_local(service: str):
@@ -21,7 +63,7 @@ def forward_local(service: str):
 
 def local_action(operation: str, service: str, *, outcome=False):
     """声明 (operation, payload) 对纯函数 service(payload) 的直接调用语义。"""
-    if not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", operation):
+    if type(outcome) is not bool or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", operation):
         raise ValueError("无效的本地操作名")
 
     def mark(action):
@@ -68,20 +110,19 @@ def _routes(runtime, entry):
             leaf = _binding(runtime, target, publication)
             if leaf is None or leaf.dependencies or target in chain:
                 continue
-            plugin = runtime.manager.get_plugin(leaf.plugin)
             worker = getattr(leaf.root, "worker", None)
-            if plugin is None or worker is None or not worker.stdio or worker.stdio.runtime != "node":
+            if worker is None or not worker.stdio or worker.stdio.runtime != "node":
                 continue
             export = target.split(":", 1)[1]
-            modules = plugin.manifest.get("node_local")
+            modules = worker.manifest.get("node_local")
             if not isinstance(modules, dict) or export not in modules or target not in worker.ids:
                 continue
             filename = modules[export]
-            if not isinstance(filename, str) or not re.fullmatch(r"[\w-]+\.(mjs|mts)", filename, re.ASCII):
+            if not isinstance(filename, str) or not _MODULE.fullmatch(filename):
                 continue
             yield {
                 "operation": operation, "chain": [*chain, target], "file": filename, "outcome": outcome
-            }, [*scopes, leaf.scope]
+            }, [*scopes, leaf.scope], worker
         return
 
 
@@ -98,13 +139,17 @@ def announce(runtime, entry, output):
         nonlocal revoked
         if not revoked:
             revoked = True
-            send({"zero": "revoke"})
+            try:
+                send({"zero": "revoke"})
+            except (BrokenPipeError, ValueError):
+                pass  # 宿主已经关闭管道
 
     with runtime.registry._lock:
-        rows, sources = [], set()
-        for row, scopes in _routes(runtime, entry):
-            rows.append(row)
-            sources.update(scopes)
-        for scope in sources:
+        plans = list(_routes(runtime, entry))
+        for scope in {scope for _, scopes, _ in plans for scope in scopes}:
             scope.on_dispose(revoke)
-    send({"zero": "bindings", "routes": rows})
+    rows = []
+    for row, _, worker in plans:
+        if digest := _module_hash(worker, row["file"]):
+            rows.append({**row, "sha256": digest})
+    send({"zero": "bindings", "routes": [] if revoked else rows})
