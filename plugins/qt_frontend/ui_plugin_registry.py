@@ -1008,7 +1008,7 @@ class UIPluginRegistry:
         # 插件注册的消息卡内嵌面板：{panel_id: CardInlinePanelInfo}
         self._card_inline_panels: Dict[str, CardInlinePanelInfo] = {}
         # 内嵌面板当前挂载的卡片（弱引用，避免阻止卡片回收）
-        self._inline_panel_cards: Dict[str, Dict[str, Any]] = {}
+        self._inline_panel_cards: Dict[str, Dict[tuple[str, str], Any]] = {}
         self._welcome_tabs: Dict[str, WelcomeTabInfo] = {}
         # 欢迎卡片插件点击动作：{action: WelcomeActionInfo}
         self._welcome_actions: Dict[str, WelcomeActionInfo] = {}
@@ -1866,7 +1866,7 @@ class UIPluginRegistry:
         # 旧卡摘除：同 (窗口, 会话) 桶内只保留最新卡片上的实例
         host_wid = str(getattr(mw, "_window_id", "") or "")
         sid = str(session_id if session_id is not None else getattr(mw, "_current_session_id", "") or "")
-        bucket = f"{host_wid}:{sid}"
+        bucket = (host_wid, sid)
         win_refs = self._inline_panel_cards.setdefault(panel_id, {})
         prev = win_refs.get(bucket)
         prev_card = prev() if isinstance(prev, weakref.ref) else prev
@@ -1879,9 +1879,18 @@ class UIPluginRegistry:
         if not callable(ensure):
             return None
         panel = ensure(panel_id)
-        if panel is not None:
+        if panel is not None and prev_card is not target:
+            owner = weakref.ref(self)
+
+            def forget(dead):
+                # 旧卡可能晚于迁卡、卸载或重装才回收，只移除它自己的登记。
+                registry = owner()
+                refs = registry._inline_panel_cards.get(panel_id) if registry is not None else None
+                if refs is not None and refs.get(bucket) is dead:
+                    refs.pop(bucket, None)
+
             try:
-                win_refs[bucket] = weakref.ref(target)
+                win_refs[bucket] = weakref.ref(target, forget)
             except TypeError:
                 win_refs[bucket] = target
         return panel
@@ -7134,6 +7143,11 @@ class UIPluginRegistry:
             self._context_providers.pop(key, None)
             self._window_main_widgets.pop(key, None)
             self._card_widget_instances.pop(key, None)
+        # 兼容不能创建弱引用的自定义卡片。按窗口精确清理，保留其他窗口的同名会话。
+        for refs in list(self._inline_panel_cards.values()):
+            for bucket in list(refs):
+                if bucket[0] == window_id:
+                    refs.pop(bucket, None)
         # 插件 → 作用域绑定里指向该作用域的条目一并清掉（后台线程会拿它解析 host）
         from .dependencies import extensions_capabilities
 

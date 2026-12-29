@@ -3700,7 +3700,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 self.chat_layout.setSpacing(8)
                 self.chat_layout.setAlignment(Qt.AlignBottom)
                 self.chat_scroll_area.setWidget(self.chat_container)
-                # 与 chat_area_module 同一口径：关平滑、保留加速（见 scroll_tuning）
                 install_chat_scrolling(self.chat_scroll_area)
                 # [PERF #I2] 与 chat_area_module 同口径：纯色主题刷等价实底启用 blit
                 from .widgets.modules.chat_area_module import apply_chat_surface_opaque

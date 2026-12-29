@@ -224,9 +224,8 @@ class ScrollToBottomButton(QPushButton):
     def paintEvent(self, a0):
         super().paintEvent(a0)
         progress = self._hover.progress
-        # 全高会话在悬停时展示阅读进度，静置时保留简洁的向下箭头。
-        floating = getattr(self.parentWidget(), "_chat_viewport", None) is not None
-        if (floating or not self._position) and progress <= 0 and not self.isDown():
+        # 只要有阅读进度就绘制圆弧；悬停只改变高亮。
+        if not self._position and progress <= 0 and not self.isDown():
             return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)

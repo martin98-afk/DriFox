@@ -41,11 +41,7 @@ from PyQt5.QtWidgets import (
 _DEFAULT_STEP_RATIO = 1.5
 _DEFAULT_ACCEL_WINDOW_MS = 500
 _DEFAULT_ACCEL_STAMP_CAP = 15
-# 短过渡时长：默认 0（一次到位）。
-# 实测 120ms 分帧（QTimer 16ms + ease-out + int 取整）在真实窗口上会拖出
-# 颜抖：定时器与显示器刷新不同步，一帧可能推进 0 次或 2 次，加上整数
-# 步进与既有滚动驱动（吸底/转发）竞争。一次到位虽然瞬变但无颜抖，
-# 且重绘量最低（滚轮 8 格：452 次 paint vs 动画 1850）。
+# 只为显式启用的滚动区分帧，其他控件保持即时滚动。
 _DEFAULT_SMOOTH_MS = 0
 _FRAME_INTERVAL_MS = 16
 _WHEEL_NOTCH = 120
@@ -180,7 +176,7 @@ class _FastWheelFilter(QObject):
         self._anim_target: int | None = None
         self._elastic = None
         self._line_remainder = 0
-        self._anim_start = 0
+        self._steps: deque[tuple[int, int]] = deque()
         self._last_set: int | None = None
         # 在位移上取整，避免绝对坐标向下取整造成正反滚动偏移。
         self._frac = 0.0
@@ -280,6 +276,8 @@ class _FastWheelFilter(QObject):
                     return True
             ending = not delta and event.phase() == Qt.ScrollPhase.ScrollEnd
             if ending or (delta and not _can_step(bar, -delta)):
+                if delta and self._anim_bar is not None:
+                    self._stop_animation()
                 self._frac = self._line_remainder = 0
                 if self._edge_wheel(event, bar, delta, precise):
                     event.accept()
@@ -367,6 +365,7 @@ class _FastWheelFilter(QObject):
         """按需创建短过渡计时器。"""
         if self._timer is None:
             self._timer = QTimer(self)
+            self._timer.setTimerType(Qt.TimerType.PreciseTimer)
             self._timer.setInterval(_FRAME_INTERVAL_MS)
             self._timer.timeout.connect(self._tick)
         return self._timer
@@ -384,11 +383,14 @@ class _FastWheelFilter(QObject):
             return
         target = self._anim_target
         if bar is not self._anim_bar or cur != self._last_set or target is None or (target - cur) * move <= 0:
+            self._steps.clear()
+            self._elapsed.start()
             target = cur
         self._anim_bar = bar
-        self._anim_start = self._last_set = cur
+        self._last_set = cur
         self._anim_target = max(bar.minimum(), min(bar.maximum(), target + move))
-        self._elapsed.start()
+        if self._anim_target != target:
+            self._steps.append((self._elapsed.elapsed(), self._anim_target - target))
         timer = self._ensure_timer()
         if not timer.isActive():
             timer.start()
@@ -407,15 +409,22 @@ class _FastWheelFilter(QObject):
         if cur != self._last_set or bar.isSliderDown():
             self._stop_animation()
             return
-        total = max(1, self._smooth_ms)
-        t = self._elapsed.elapsed() / total
-        if t >= 1.0:
+        # 每格独立缓入缓出，后续输入不重置前一格的进度。用总目标减去
+        # 所有未走完的距离，只取整一次，密集输入或掉帧也能准确落点。
+        now = self._elapsed.elapsed()
+        duration = self._smooth_ms
+        while self._steps and now - self._steps[0][0] >= duration:
+            self._steps.popleft()
+        if not self._steps:
+            self._stop_animation()
             if cur != target:
                 bar.setValue(target)
-            self._stop_animation()
             return
-        p = 1.0 - (1.0 - t) ** 3  # ease-out cubic
-        v = int(round(self._anim_start + (target - self._anim_start) * p))
+        remaining = 0.0
+        for start, distance in self._steps:
+            t = (now - start) / duration
+            remaining += distance * (1 - t) ** 2 * (1 + 2 * t)
+        v = round(target - remaining)
         if v != cur:
             self._last_set = v
             bar.setValue(v)
@@ -423,6 +432,7 @@ class _FastWheelFilter(QObject):
     def _stop_animation(self) -> None:
         if self._timer is not None:
             self._timer.stop()
+        self._steps.clear()
         self._anim_bar = None
         self._anim_target = None
         self._last_set = None
@@ -446,8 +456,7 @@ def install_fast_wheel(
         accel_window_ms: 连续滚轮统计窗口。
         accel_stamp_cap: 达到加速上限的滚轮事件数。
         native_scrollbar: 为原生滚动条绑定主题样式。
-        smooth_ms: 每格滚动的过渡时长（0 = 一次到位）。分帧在真实窗口上
-            实测有颜抖（定时器与刷新不同步 + 整数步进），默认关。
+        smooth_ms: 每格滚动的过渡时长（0 = 一次到位）。
         accel: 连续滚轮加速（窗口内越密越远）。一次到位下会造成每格
             距离不一致，默认关。
 

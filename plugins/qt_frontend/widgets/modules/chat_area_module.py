@@ -220,7 +220,8 @@ def install_chat_scrolling(area):
     # 必须在连接滚动信号前完成。原生条保留握点拖动、按页滚动与主题适配。
     area.setVerticalScrollBar(_ChatScrollBar(Qt.Vertical, area))
     area.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
-    install_fast_wheel(area, native_scrollbar=True, smooth_ms=0)
+    # 整格滚轮约用 6 帧完成（60 Hz），短于滚动活跃窗口。
+    install_fast_wheel(area, native_scrollbar=True, smooth_ms=96)
 
 
 class ChatMessageLayout(QVBoxLayout):

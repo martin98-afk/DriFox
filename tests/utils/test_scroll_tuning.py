@@ -316,8 +316,29 @@ def test_notch_retarget_starts_at_visible_position(smooth):
     assert smooth.handle_wheel(_wheel(angle=-120))
     first = _advance(smooth, 40)
     assert smooth.handle_wheel(_wheel(angle=-120))
-    assert _advance(smooth, 5) >= first
-    assert _advance(smooth, 100) == 2620
+    assert _advance(smooth, 40) == first
+    assert _advance(smooth, 50) == 2532  # 第一格走完一半，第二格刚起步
+    assert _advance(smooth, 100) == 2599
+    assert _advance(smooth, 140) == 2620
+
+
+def test_burst_before_first_frame_keeps_moving(smooth):
+    positions = []
+    for ms in range(0, 80, 8):
+        smooth._elapsed.ms = ms
+        assert smooth.handle_wheel(_wheel(angle=-120))
+        if ms % 16 == 0:
+            positions.append(_advance(smooth, ms))
+    assert all(b > a for a, b in zip(positions, positions[1:]))
+    assert _advance(smooth, 172) == 3100
+    assert not smooth._timer.isActive()
+
+
+def test_reversal_at_edge_cancels_pending_step(smooth):
+    smooth._area.vbar.setValue(0)
+    assert smooth.handle_wheel(_wheel(angle=-120))
+    assert not smooth.handle_wheel(_wheel(angle=120))
+    assert _advance(smooth, 100) == 0
 
 
 def test_reversal_discards_outstanding_distance(smooth):
