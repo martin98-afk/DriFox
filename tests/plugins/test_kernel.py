@@ -136,3 +136,40 @@ def test_component_order_explicit_tuple():
         "budget_resolvers",
         "startup_animation",
     )
+
+
+
+def test_reload_diagnostic_localizes_without_exception_text(tmp_path):
+    from types import SimpleNamespace
+
+    repo = tmp_path / "plugin"
+    repo.mkdir()
+    path = repo / "entry.py"
+    reg = ComponentReloaderRegistry()
+    ctx = ReloadContext("demo", SimpleNamespace(path=repo), "tools", False)
+
+    def syntax(_):
+        compile("value = (", str(path), "exec")
+
+    reg.register("tools", syntax)
+    assert reg.reload(ctx) is False
+    assert ctx.error == "SyntaxError"
+    assert ctx.diagnostic["reason"] == "syntax"
+    assert ctx.diagnostic["file"] == "entry.py" and ctx.diagnostic["line"] == 1
+
+    def runtime(_):
+        exec(compile("raise ValueError('secret diagnostic value')", str(path), "exec"), {})
+
+    reg.register("tools", runtime)
+    assert reg.reload(ctx) is False
+    assert ctx.diagnostic == {"reason": "exception", "file": "entry.py", "line": 1}
+    assert "secret" not in str(ctx.diagnostic)
+
+    reg.register("tools", lambda _: compile("value = (", str(tmp_path / "outside.py"), "exec"))
+    assert reg.reload(ctx) is False
+    assert ctx.diagnostic == {"reason": "syntax"}
+
+    reg.register("tools", lambda _: False)
+    assert reg.reload(ctx) is False and ctx.diagnostic == {"reason": "loader_rejected"}
+    reg.register("tools", lambda _: True)
+    assert reg.reload(ctx) is True and ctx.diagnostic is None and ctx.error == ""
