@@ -29,3 +29,49 @@ def test_partition_alias_precedence_and_refresh(monkeypatch):
     assert price("model") == 6
     with caps.model_display_batch():
         assert price("model") == 6
+
+
+def test_provider_def_and_override_reads_expire_after_display(monkeypatch):
+    from types import SimpleNamespace
+
+    from plugins.conversation_engine import dependencies
+    from plugins.conversation_engine.core.modelmeta.model_declarations import override_key
+    from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
+
+    calls = []
+    values = {"网关": SimpleNamespace(model_capabilities={"demo": {"context_limit": 4096}})}
+
+    def lookup(name):
+        calls.append(name)
+        return values.get(name)
+
+    class Config:
+        overrides = {}
+        reads = 0
+
+        @property
+        def value(self):
+            self.reads += 1
+            return self.overrides
+
+    config = Config()
+    monkeypatch.setattr(ProviderRegistry, "get_instance", staticmethod(lambda: SimpleNamespace(get=lookup)))
+    monkeypatch.setattr(
+        dependencies, "base_configuration", SimpleNamespace(Settings=SimpleNamespace(llm_model_overrides=config))
+    )
+    monkeypatch.setattr(caps, "get_provider_profile", lambda _: {})
+    monkeypatch.setattr(caps, "_lower_chain_caps", lambda *_: {})
+
+    with caps.model_display_batch() as resolve:
+        for _ in range(10):
+            assert resolve("demo", "网关")["context_limit"] == 4096
+            assert resolve("demo", "本地")["context_limit"] != 4096
+    assert calls == ["网关", "本地"] and config.reads == 1
+    values["本地"] = SimpleNamespace(model_capabilities={"demo": {"context_limit": 2048}})
+    config.overrides = {override_key("网关", "demo"): {"声明_上下文长度": 32768}}
+    with caps.model_display_batch() as resolve:
+        assert resolve("demo", "网关")["context_limit"] == 32768
+        assert resolve("demo", "本地")["context_limit"] == 2048
+    assert calls == ["网关", "本地"] * 2 and config.reads == 2
+    config.overrides = {}
+    assert caps.resolve_capabilities_for_model("demo", "网关")["context_limit"] == 4096

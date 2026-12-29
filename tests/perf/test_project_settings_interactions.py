@@ -70,3 +70,30 @@ def test_setting_results_wrap(qtbot, qapp):
             assert view.viewport().rect().contains(view.visualRect(view.currentIndex()))
             assert view.model().rowCount() < 100
     print(f"6000 条结果首尾跳转至抓图，中位 {median(samples[2:]):.3f} ms，最大 {max(samples[2:]):.3f} ms")
+
+
+def test_setting_results_long_navigation(qtbot, qapp):
+    from time import thread_time_ns
+
+    view = SettingResults(None)
+    qtbot.addWidget(view)
+    view.resize(168, 454)
+    items = [
+        Setting("plugins", ("插件设置", f"工具组{i // 20}", "权限" if i % 2 else "配置管理与消息策略", f"选项{i}"))
+        for i in range(6000)
+    ]
+    view.show()
+    view.replace(items, "选项")
+    qapp.processEvents()
+    samples = []
+    for row in range(1, 2401):
+        start = thread_time_ns()
+        item = view.move_result(1)
+        qapp.processEvents()
+        samples.append((thread_time_ns() - start) / 1e6)
+        assert item == items[row] and view.currentIndex().data() == " › ".join(item.path)
+    print(
+        f"设置连续浏览 2400 项，最后 400 步 CPU 合计 {sum(samples[-400:]):.2f} ms，"
+        f"最大 {max(samples[-400:]):.2f} ms，挂载 {view.model().rowCount()} 行"
+    )
+    assert view.model().rowCount() <= 192

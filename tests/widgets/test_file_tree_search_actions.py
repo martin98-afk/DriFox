@@ -37,6 +37,38 @@ def test_create_actions_follow_panel_theme_without_explicit_colors(tree, qtbot):
             assert button.palette().color(QPalette.ButtonText) == tree._colors["text"]
 
 
+def test_flat_search_layout_skips_source_index_roundtrip(tree, tmp_path, qapp, monkeypatch):
+    entries = [cards._DirEntry(f"log{i:04}.txt", str(tmp_path / f"log{i:04}.txt"), False) for i in range(2500)]
+    model = tree._source_model
+    model.set_project(str(tmp_path), entries)
+    tree._open_search()
+    calls = []
+    original = model.index
+
+    def index(*args):
+        calls.append(args[0])
+        return original(*args)
+
+    monkeypatch.setattr(model, "index", index)
+    tree._search_edit.setText("log000")
+    qapp.processEvents()
+    calls.clear()
+    tree._search_edit.setText("log")
+    tree._search_timer.stop()
+    assert tree._proxy_model.rowCount() == 2500
+    assert not tree.grab().isNull()
+    assert len(calls) < 500
+    assert tree._proxy_model.index(0, 0).flags() & Qt.ItemNeverHasChildren
+    tree._close_search()
+    folder = cards._DirEntry("folder", str(tmp_path / "folder"), True)
+    model.refresh_root([folder, *entries])
+    first = tree._proxy_model.index(0, 0)
+    assert first.flags() & Qt.ItemIsDropEnabled and not first.flags() & Qt.ItemNeverHasChildren
+    assert tree._proxy_model.index(1, 0).flags() & Qt.ItemNeverHasChildren
+    model.remove_node(folder.path)
+    assert tree._proxy_model.index(0, 0).flags() & Qt.ItemNeverHasChildren
+
+
 def test_keyboard_preview(tree, tmp_path, qtbot, monkeypatch):
     folder = tmp_path / "notes"
     folder.mkdir()

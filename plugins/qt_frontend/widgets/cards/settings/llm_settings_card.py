@@ -5680,7 +5680,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         self._nav_matches: list[str] = []
         self._nav_match = None
         self._nav_search.installEventFilter(self)
-        self._nav_search.setToolTip("↑ ↓ 选择，回车打开，Esc 清空")
+        self._nav_search.setToolTip("↑ ↓ 选择，PgUp / PgDn 翻页，回车打开，Esc 清空")
+        self._nav_search.textChanged.connect(self._dismiss_search_notice)
         outer.addWidget(self._nav_search)
 
         # 分组数变多后高度可能超过卡片可视区，导航自身可滚动（内容与分页共用滚动条样式）
@@ -5843,7 +5844,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         self._search_results.setVisible(bool(items))
         self._search_results.replace(items, query)
         if items:
-            self._mark_nav_match(self._search_results.currentIndex().data(Qt.UserRole).tab)
+            current = self._search_results.current_item()
+            self._mark_nav_match(current.tab if current else None)
         else:
             self._nav_empty.show()
             self._mark_nav_match(None)
@@ -5851,7 +5853,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
     def _current_result(self):
         self._flush_search()
         if self._search_results is not None and not self._search_results.isHidden():
-            return self._search_results.currentIndex().data(Qt.UserRole)
+            return self._search_results.current_item()
         return None
 
     def _choose_result(self, item):
@@ -5861,6 +5863,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             self._flush_search()
             if item not in self._search_results.model().items:
                 return
+        self._dismiss_search_notice()
         self._mark_nav_match(item.tab)
         self._last_search_item = item
         if item.plugin:
@@ -5893,10 +5896,18 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         else:
             self._reveal_row(item.tab, item.key)
 
+    def _dismiss_search_notice(self):
+        from PyQt5 import sip
+
+        notice = self.__dict__.pop("_search_notice", None)
+        if notice is not None and not sip.isdeleted(notice):
+            notice.close()
+
     def _unavailable_setting(self, item):
         from ....qt.info_bar import InfoBar, InfoBarPosition
 
-        InfoBar.warning(
+        self._dismiss_search_notice()
+        self._search_notice = InfoBar.warning(
             "暂时无法定位",
             f"「{item.title}」当前不可见，请检查插件状态和面板中的显示条件。",
             parent=self.window(),
@@ -5943,7 +5954,10 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         from ....qt.info_bar import InfoBar, InfoBarPosition
 
         section.clear_search_target()
-        InfoBar.info("暂时无法定位", text, parent=self.window(), position=InfoBarPosition.BOTTOM, duration=3500)
+        self._dismiss_search_notice()
+        self._search_notice = InfoBar.info(
+            "暂时无法定位", text, parent=self.window(), position=InfoBarPosition.BOTTOM, duration=3500
+        )
 
     def _mark_nav_match(self, key) -> None:
         """立即标记键盘候选，回车才切页，避免浏览时丢失正在编辑的设置。"""
@@ -6087,19 +6101,25 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
     def eventFilter(self, obj, event):  # noqa: N802 - Qt 回调
         if obj is self.__dict__.get("_nav_search"):
-            if event.type() in (QEvent.FocusIn, QEvent.FocusOut):
+            if event.type() in (QEvent.Type.FocusIn, QEvent.Type.FocusOut):
                 self._mark_nav_match(self._nav_match)
-            elif event.type() in (QEvent.ShortcutOverride, QEvent.KeyPress) and obj.text():
+            elif event.type() in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress) and obj.text():
                 key = event.key()
-                if key == Qt.Key_Escape:
+                if key == Qt.Key.Key_Escape:
                     event.accept()
-                    if event.type() == QEvent.KeyPress:
+                    if event.type() == QEvent.Type.KeyPress:
                         obj.clear()
                     return True
-                if event.type() == QEvent.KeyPress and key in (Qt.Key_Down, Qt.Key_Up):
-                    if self._current_result():
-                        item = self._search_results.move_result(1 if key == Qt.Key_Down else -1)
-                        self._mark_nav_match(item.tab)
+                page_keys = (Qt.Key.Key_PageDown, Qt.Key.Key_PageUp)
+                if key in (Qt.Key.Key_Down, Qt.Key.Key_Up, *page_keys) and not event.modifiers():
+                    event.accept()
+                    if event.type() == QEvent.Type.KeyPress and self._current_result():
+                        view = self._search_results
+                        assert view is not None
+                        move = view.move_page if key in page_keys else view.move_result
+                        item = move(1 if key in (Qt.Key.Key_Down, Qt.Key.Key_PageDown) else -1)
+                        if item is not None:
+                            self._mark_nav_match(item.tab)
                     return True
         if (
             obj is self.__dict__.get("_pages_column")
@@ -6115,6 +6135,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             return
         if tab_id not in self._nav_buttons or self._current_tab == tab_id:
             return
+        self._dismiss_search_notice()
         if (
             self.__dict__.get("_current_tab") == "provider"
             and tab_id != "provider"
@@ -6836,6 +6857,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             self._update_nav_styles()
             self._refresh_plugin_tab_icons()
             set_style_sheet_if_changed(self._nav_search, self._nav_search_style())
+            if self._search_results is not None:
+                self._search_results.refresh_style()
         _back_btn = getattr(self, "_back_btn", None)
         if "_page_title" in self.__dict__:
             set_style_sheet_if_changed(
@@ -7111,6 +7134,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                 self.end_provider_inline(refresh=False)
 
     def hideEvent(self, event):  # noqa: N802 - Qt 回调
+        self._dismiss_search_notice()
         # WA_WState_Hidden=True 仅在自己或祖先被显式 hide 时置位：
         #   - 关闭设置卡 / 互斥切卡（CardManager 直接 hide 本卡）→ True
         #   - 工作台撑满只 hide 宿主 _settings_fullwindow_host（本卡被动隐藏）

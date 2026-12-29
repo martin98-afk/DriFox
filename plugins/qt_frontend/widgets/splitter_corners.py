@@ -158,6 +158,9 @@ class SplitterCornerController(QObject):
     # ── 事件入口 ──
 
     def eventFilter(self, obj, event):  # noqa: N802 (Qt 命名)
+        # 关闭或热重载时，Qt 的全局过滤器可能比 Python 实例状态多存活一轮。
+        if getattr(self, "_app", None) is None:
+            return False
         et = event.type()
         if et not in _CORNER_EVENTS:
             if self._handle_zones is not None and et in _GEOMETRY_EVENTS:

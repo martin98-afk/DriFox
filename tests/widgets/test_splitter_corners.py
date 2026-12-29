@@ -10,13 +10,22 @@
 
 import sys
 
-from PyQt5.QtCore import QPoint, Qt
+from PyQt5.QtCore import QEvent, QPoint, Qt
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication, QScrollBar, QSplitter, QVBoxLayout, QWidget
 
 _QAPP = QApplication.instance() or QApplication(sys.argv)
 
 from plugins.qt_frontend.widgets.splitter_corners import SplitterCornerController
+
+
+def test_late_events_after_python_state_is_released():
+    controller = SplitterCornerController()
+    controller.stop()
+    # 父窗口析构尚未完成时，Qt 仍可能持有过滤器，Python 的实例字典已清空。
+    controller.__dict__.clear()
+    for kind in (QEvent.Type.Hide, QEvent.Type.ChildRemoved, QEvent.Type.DeferredDelete):
+        assert controller.eventFilter(_QAPP, QEvent(kind)) is False
 
 
 def _build_window():

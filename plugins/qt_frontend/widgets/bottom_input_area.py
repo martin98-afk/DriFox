@@ -9,6 +9,7 @@ import threading
 import time
 from collections import Counter
 from datetime import datetime
+from functools import lru_cache
 from itertools import count, pairwise
 from typing import Optional
 
@@ -33,10 +34,14 @@ from PyQt5.QtGui import (
     QColor,
     QFont,
     QFontMetrics,
+    QFontMetricsF,
+    QHoverEvent,
+    QIcon,
     QImage,
     QInputMethodEvent,
     QKeyEvent,
     QKeySequence,
+    QMouseEvent,
     QPainter,
     QPainterPath,
     QPixmap,
@@ -74,6 +79,7 @@ from .stop_button import SendStopButton
 from ..utils.design_tokens import (
     Animations,
     Colors,
+    _contrast_ratio,
     font_size_css,
     qcolor_from_token,
     readable_text_on,
@@ -967,6 +973,12 @@ class SendableTextEdit(TextEdit):
             pass
 
     def setPlainText(self, text: str) -> None:
+        self._replace_text(text, tail=self._setting_history_text)
+
+    def restore_draft_text(self, text: str) -> None:
+        self._replace_text(text, tail=True)
+
+    def _replace_text(self, text: str, *, tail: bool) -> None:
         """覆盖：写入前清空光标残留的 charFormat
 
         QTextEdit.setPlainText 内部用 control cursor 执行 insertText，新文本
@@ -984,11 +996,26 @@ class SendableTextEdit(TextEdit):
         self._media_aliases.clear()
         self._media_base = None
         if text and len(text) >= 32768 and "\n" in text:
-            self._restore_long_text(text)
+            self._restore_long_text(text, tail)
         else:
             super().setPlainText(text)
 
-    def _restore_long_text(self, text: str) -> None:
+    @staticmethod
+    def _shared_draft_suffix(doc, previous: str, text: str, keep: int, ends: list[int]) -> tuple[int, str] | None:
+        """保留改写段后的完整段落。只试相邻两片，覆盖跨分片的短编辑，避免反复比较整篇。"""
+        start = ends.index(keep) + 1 if keep else 0
+        for end in ends[start : start + 2]:
+            # 匹配开头的换行，旧稿中这段不能与已保留的前缀重叠。
+            split = end - 1
+            if end == len(text) or len(previous) - (len(text) - split) < keep:
+                continue
+            if previous.endswith(text[split:]):
+                first = doc.findBlockByNumber(doc.blockCount() - text.count("\n", split))
+                if first.isValid() and first.position() > 0:
+                    return first.position() - 1, text[keep:split]
+        return None
+
+    def _restore_long_text(self, text: str, show_tail: bool) -> None:
         """逐段排版长草稿。历史和会话恢复后立即跳到文末，避免 Qt 一次重排全部段落。"""
         # 只沿硬换行分段，保留 CRLF、字符格式和撤销语义。超长单行仍走原生路径，
         # 避免主动测量本来可以延迟布局的超长段落。
@@ -1012,7 +1039,7 @@ class SendableTextEdit(TextEdit):
         # 快照会规范化软换行、空格和对象。原文含特殊符号时不得依据快照推断块位置。
         plain = not any(c in text for c in ("\u2028", "\xa0", "\ufdd0", "\ufdd1", _OBJECT_REPLACEMENT))
         keep = 0
-        replace_end = None
+        replacement = None
         snapshot = self._plain_snapshot
         if (
             not self._ime_composing
@@ -1025,32 +1052,52 @@ class SendableTextEdit(TextEdit):
                 if not previous.startswith(text[keep:end], keep):
                     break
                 keep = end
-            # 只改开头的提问、后面日志完全一致时保留后缀的排版。连同换行一起匹配，
-            # 防止把段落中部误判成分界。用块位置定位，兼容两份开头的行数和 UTF-16 长度不同。
-            split = ends[0] - 1
-            if not keep and plain and "\r" not in text and "\u2029" not in text and previous.endswith(text[split:]):
-                first = doc.findBlockByNumber(doc.blockCount() - text.count("\n", split))
-                if first.isValid() and first.position() > 0:
-                    replace_end = first.position() - 1
+            if plain and "\r" not in text and "\u2029" not in text:
+                replacement = self._shared_draft_suffix(doc, previous, text, keep, ends)
+        pending = self.__dict__.get("_draft_layout")
+        # 只在更新落于已排版区域时复用当前进度。字符下标不能直接与段号比较。
+        if pending and pending.pending and (not show_tail or text.count("\n", 0, keep) < pending.pending):
+            keep = 0
+            replacement = None
+        if (
+            show_tail
+            and plain
+            and not keep
+            and replacement is None
+            and not self._ime_composing
+            and len(text) >= 65536
+            and text.count("\n") >= 256
+            and "[[" not in text
+            and "@" not in text
+        ):
+            if pending is None:
+                from .draft_layout import DraftLayout
+
+                pending = self._draft_layout = DraftLayout(self)
+            pending.replace(super().setPlainText, text)
+            self._long_restore_revision = doc.revision()
+            return
         # 不替换 document，保留高亮器和胶囊处理器。输入监听器只收到完整草稿。
         with QSignalBlocker(self):
-            if not keep and replace_end is None:
+            if not keep and replacement is None:
                 super().setPlainText(text[: ends[0]])
             doc.setUndoRedoEnabled(False)
             try:
                 tail = QTextCursor(doc)
-                if keep:
+                if keep or replacement is not None:
                     self.setTextCursor(tail)
                     # 按换行定位，避免把 Python 的字符数当作 Qt 的 UTF-16 下标。
                     tail.setPosition(doc.findBlockByNumber(text.count("\n", 0, keep)).position())
-                    tail.movePosition(QTextCursor.End, QTextCursor.KeepAnchor)
-                    tail.removeSelectedText()
-                    ends = ends[ends.index(keep) :]
-                elif replace_end is not None:
-                    tail.setPosition(replace_end, QTextCursor.KeepAnchor)
-                    tail.insertText(text[: ends[0] - 1])
-                    self.setTextCursor(QTextCursor(doc))
-                    ends.clear()  # 后缀已在文档中，无需追加。
+                    if replacement is not None:
+                        replace_end, changed = replacement
+                        tail.setPosition(replace_end, QTextCursor.KeepAnchor)
+                        tail.insertText(changed)
+                        self.setTextCursor(QTextCursor(doc))
+                        ends.clear()  # 两侧的段落都已在文档中。
+                    else:
+                        tail.movePosition(QTextCursor.End, QTextCursor.KeepAnchor)
+                        tail.removeSelectedText()
+                        ends = ends[ends.index(keep) :]
                 else:
                     tail.movePosition(QTextCursor.End)
                 layout = doc.documentLayout()
@@ -1066,7 +1113,10 @@ class SendableTextEdit(TextEdit):
             self.undoAvailable.emit(False)
         if had_redo:
             self.redoAvailable.emit(False)
-        self.cursorPositionChanged.emit()
+        if pending and pending.pending:
+            self.moveCursor(QTextCursor.End)
+        else:
+            self.cursorPositionChanged.emit()
         self.textChanged.emit()
 
     def toPlainText(self) -> str:
@@ -1253,16 +1303,7 @@ class SendableTextEdit(TextEdit):
 
     @staticmethod
     def _make_mention_format(file_path: str) -> QTextCharFormat:
-        """构造 inline 文件胶囊的字符格式（objectType + 路径属性）
-
-        路径存在自定义 property 里，读取侧统一用 ``fmt.stringProperty(key)``。
-        ⚠️ 写入只能用 ``setProperty``：Qt 只有只读的 ``stringProperty(int)``，
-        没有配对的 setter（``setStringProperty`` 并不存在）。
-        """
-        fmt = QTextCharFormat()
-        fmt.setObjectType(_FILE_MENTION_TYPE)
-        fmt.setProperty(_FILE_MENTION_PATH_PROP, file_path)
-        return fmt
+        return FileMentionObject.make_format(file_path)
 
     def _file_mentions(self):
         """一轮读取真实文件胶囊，避免逐个 doc.find 构建光标并重复排版长段落。"""
@@ -1357,7 +1398,7 @@ class SendableTextEdit(TextEdit):
         """@ 提及选中文件 → 把已键入的 @query 替换为一枚 inline 文件胶囊
 
         与拖放/粘贴走同一个通道（见 insertFromMimeData），因此 @ 选中的文件
-        在正文里的呈现也是圆角胶囊，而非字面 ``[[basename]]``。
+        在正文里同样显示为行内链接，发送时展开为 ``[[basename]]``。
         """
         from .attachment_media import is_media
         cursor = self.textCursor()
@@ -2716,6 +2757,9 @@ class SendableTextEdit(TextEdit):
     def showEvent(self, event):
         super().showEvent(event)
         self._fit_input_tip()
+        pending = self.__dict__.get("_draft_layout")
+        if pending and pending.pending:
+            pending.start()
         # 首次显示时字体和视口宽度已确定，按实际行高排版，避免首字输入时撑高卡片。
         self._adjust_height_to_content(initial=True)
         if not self._team_recipient and not self.hasFocus():
@@ -3540,63 +3584,22 @@ class SendableTextEdit(TextEdit):
                     return
         super().mouseDoubleClickEvent(event)
 
-    def _file_at_point(self, point, *, hover=False):
-        # ExactHit 不把行尾空白吸附到最近的胶囊，两侧都能命中同一对象。
-        pos = QPointF(point) + QPointF(self.horizontalScrollBar().value(), self.verticalScrollBar().value())
-        doc = self.document()
-        index = doc.documentLayout().hitTest(pos, Qt.ExactHit)
-        if not hover:
-            return self._file_mention_at(index)
-        pill = self._file_mention_object
-        motion = pill.hover
-        # 鼠标在同一枚胶囊内移动时复用命中，点击仍重新核对文件。
-        if motion and motion.index == index >= 0 and motion.revision == doc.revision():
-            motion.set_hovered(True)
-            return motion.path
-        path = self._file_mention_at(index)
-        if path:
-            if motion is None:
-                motion = pill.hover = _FileMentionHover(self)
-            motion.show_at(self, index, path)
-        elif motion:
-            motion.set_hovered(False)
-        return path
-
     def _open_file_mention(self, path):
-        # 使用当前输入框所属的宿主，与工具卡片共用工作台预览、系统回退与错误提示。
-        owner = self.parentWidget()
-        while owner is not None:
-            open_file = getattr(owner, "_on_open_file_requested", None)
-            if callable(open_file):
-                open_file(os.path.abspath(path))
-                return
-            owner = owner.parentWidget()
+        self._file_mention_object.open_path(self, path)
 
     def viewportEvent(self, event):
         # 旧草稿及撤销栈中的字符格式可能仍带 tooltip，不改写文档以免破坏撤销。
-        if event.type() == QEvent.ToolTip and self._file_at_point(event.pos()):
+        if event.type() == QEvent.ToolTip and self._file_mention_object.path_at(self, event.pos()):
             event.accept()
             return True
         return super().viewportEvent(event)
 
     def mouseMoveEvent(self, event):
         super().mouseMoveEvent(event)
-        if event.buttons() == Qt.NoButton:
-            hand = bool(self._file_at_point(event.pos(), hover=True))
-            shape = Qt.PointingHandCursor if hand else Qt.IBeamCursor
-            if self.viewport().cursor().shape() != shape:
-                self.viewport().setCursor(shape)
-        elif press := self.__dict__.get("_file_press"):
-            if (event.pos() - press[0]).manhattanLength() >= QApplication.startDragDistance():
-                self._file_press = None
-                if motion := self._file_mention_object.hover:
-                    motion.clear()
+        self._file_mention_object.handle_pointer(self, event)
 
     def mousePressEvent(self, event):
-        self._file_press = None
-        if event.button() == Qt.LeftButton and not event.modifiers():
-            if path := self._file_at_point(event.pos()):
-                self._file_press = (event.pos(), path)
+        self._file_mention_object.handle_pointer(self, event)
         # 点击时退出历史浏览模式
         # 注意：点击输入框内不主动 dismiss 命令卡片 —— 卡片跟随输入框失焦关闭
         # （见 focusOutEvent），这样点击卡片项或在输入框内继续编辑时卡片仍可见。
@@ -3605,12 +3608,8 @@ class SendableTextEdit(TextEdit):
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event):
-        press = self.__dict__.pop("_file_press", None)
         super().mouseReleaseEvent(event)
-        if (press and event.button() == Qt.LeftButton and not event.modifiers()
-                and (event.pos() - press[0]).manhattanLength() < QApplication.startDragDistance()
-                and not self.textCursor().hasSelection() and self._file_at_point(event.pos()) == press[1]):
-            self._open_file_mention(press[1])
+        self._file_mention_object.handle_pointer(self, event)
 
     def wheelEvent(self, event):
         # 输入框内滚轮不主动 dismiss 命令卡片 —— 同 mousePressEvent
@@ -4027,25 +4026,31 @@ class AttachmentChip(QFrame):
         from .attachment_preview import AttachmentPreview
 
         self.setFixedSize(*self._MEDIA_SIZE)
-        self.setFocusPolicy(Qt.StrongFocus)
-        self.setCursor(Qt.PointingHandCursor)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAccessibleName(os.path.basename(self.filepath))
         self._preview = AttachmentPreview(self.filepath, (102, 76), 9, self)
         self._preview.move(1, 1)
         self._close_btn = QPushButton(self)
-        self._close_btn.setFixedSize(20, 20)
-        self._close_btn.move(self.width() - 24, 4)
-        self._close_btn.setFocusPolicy(Qt.NoFocus)
+        self._close_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._close_btn.setAccessibleName("移除 " + self.accessibleName())
-        self._close_btn.setIcon(AppIcon.CLOSE.icon(color=QColor(Qt.white)))
+        self._close_btn.setIcon(AppIcon.CLOSE.icon(color=QColor(Qt.GlobalColor.white)))
         self._close_btn.setIconSize(QSize(12, 12))
-        self._close_btn.setStyleSheet(
-            "QPushButton { background: rgba(0,0,0,158); border: none; border-radius: 10px; }"
-            "QPushButton:hover { background: rgba(0,0,0,210); }"
-        )
         self._close_btn.clicked.connect(lambda: self.removed.emit(self.filepath))
         self._close_btn.hide()
+        self._configure_media_controls()
         self.refresh_theme()
+
+    def _configure_media_controls(self):
+        # 鼠标操作保留正文焦点，键盘导航由预览图绘制单层焦点框。
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        # 扩大命中区，保持原来的点击中心。QSS 的 margin 会吃掉按钮边缘的点击。
+        self._close_btn.setFixedSize(24, 24)
+        self._close_btn.move(self.width() - 26, 2)
+        self._close_btn.setStyleSheet(
+            "QPushButton { background: rgba(0,0,0,158); border: none; border-radius: 12px; }"
+            "QPushButton:hover { background: rgba(0,0,0,210); }"
+            "QPushButton:pressed { background: rgba(0,0,0,235); }"
+        )
 
     def _open_media(self):
         from .attachment_media import is_video
@@ -4065,10 +4070,42 @@ class AttachmentChip(QFrame):
         else:
             super().keyPressEvent(event)
 
-    def leaveEvent(self, event):
-        if self._media:
+    def sync_media_hover(self, hovered: bool):
+        """重排不会可靠触发 Enter/Leave，补位时按钮与描边必须同时到位。"""
+        if self._preview is None:
+            return
+        self._preview._hover.set_hovered(hovered, animate=False)
+        if hovered:
+            self._close_btn.show()
+            # Qt 仍可能把已移走的控件当作鼠标所在项。补位项主动接收外层的离开事件。
+            tray = self.parentWidget()
+            if tray is not None:
+                tray.setAttribute(Qt.WidgetAttribute.WA_Hover)
+                tray.installEventFilter(self)
+        else:
+            self._hide_media_close()
+
+    def eventFilter(self, a0, a1):
+        if a0 is self.parentWidget() and a1 is not None:
+            outside = isinstance(a1, QHoverEvent) and not self.geometry().contains(a1.pos())
+            if outside or a1.type() == QEvent.Type.Leave:
+                self.sync_media_hover(False)
+        return super().eventFilter(a0, a1)
+
+    def _hide_media_close(self):
+        if self._media and not self._close_btn.isHidden():
             self._close_btn.hide()
-        super().leaveEvent(event)
+            tray = self.parentWidget()
+            if tray is not None:
+                tray.removeEventFilter(self)
+
+    def hideEvent(self, a0):
+        self._hide_media_close()
+        super().hideEvent(a0)
+
+    def leaveEvent(self, a0):
+        self._hide_media_close()
+        super().leaveEvent(a0)
 
     @classmethod
     def supports_image_preview(cls, path: str) -> bool:
@@ -4234,12 +4271,17 @@ class AttachmentChip(QFrame):
             tip += "\n单击预览与标注"
         self.setToolTip(tip)
 
-    def enterEvent(self, event):
-        if self._media:
-            self._close_btn.show()
+    def enterEvent(self, a0):
         if self._preview is not None:
+            # 进入相邻项时清掉未退完的描边，避免快速划过留下多个蓝框。
+            parent = self.parentWidget()
+            if parent is not None:
+                for chip in parent.findChildren(AttachmentChip, options=Qt.FindChildOption.FindDirectChildrenOnly):
+                    if chip is not self:
+                        chip.sync_media_hover(False)
+            self._close_btn.show()
             self._preview.refresh()
-        super().enterEvent(event)
+        super().enterEvent(a0)
 
     def refresh_thumbnail(self):
         """粘贴图片异步落盘后，重试可能已读取过半成品的预览。"""
@@ -4288,14 +4330,15 @@ class AttachmentChip(QFrame):
         """已挂载的媒体不会重跑构造器；提交成功后再撤销旧版悬停提示。"""
         self.refresh_theme()
         if self._media:
-            undo.after_commit(self._clear_media_tooltips)
+            undo.after_commit(self._refresh_media_controls)
 
-    def _clear_media_tooltips(self):
+    def _refresh_media_controls(self):
         from PyQt5 import sip
         from .simple_hover_tooltip import get_hover_filter
 
         if sip.isdeleted(self):
             return
+        self._configure_media_controls()
         for widget in (self, self._close_btn):
             widget.setToolTip("")
             hover = get_hover_filter(widget)
@@ -4310,7 +4353,6 @@ class AttachmentChip(QFrame):
             border = Colors.REALTIME_ERROR if self._missing else Colors.BORDER
             self.setStyleSheet(
                 f"AttachmentChip {{background: {Colors.TOOLBAR_BG}; border: 1px solid {border}; border-radius: 10px;}}"
-                f"AttachmentChip:focus {{border-color: {Colors.INPUT_FOCUS_BORDER};}}"
             )
             return
         self._apply_name_color()
@@ -4318,7 +4360,7 @@ class AttachmentChip(QFrame):
 
 
 class _FileMentionHover(HoverMotion):
-    """单个输入框复用一条时间线，编辑、滚动和隐藏时丢弃旧命中。"""
+    """同一文档复用一条时间线，编辑、滚动和隐藏时丢弃旧命中。"""
 
     def __init__(self, edit):
         super().__init__(edit.viewport())
@@ -4359,161 +4401,225 @@ class _FileMentionHover(HoverMotion):
         self.parent().update(self.bounds)
 
 
+@lru_cache(maxsize=32)
+def _file_link_color(accent: str, background: str, foreground: str) -> QColor:
+    """浅色气泡和输入区的底色不同。只在对比不足时向对应正文颜色靠拢。"""
+    ink = qcolor_from_token(accent)
+    bg = qcolor_from_token(background)
+    text = qcolor_from_token(foreground)
+    for _ in range(8):
+        if _contrast_ratio(ink, bg) >= 4.5:
+            return ink
+        ink = QColor.fromRgbF(
+            ink.redF() * 0.8 + text.redF() * 0.2,
+            ink.greenF() * 0.8 + text.greenF() * 0.2,
+            ink.blueF() * 0.8 + text.blueF() * 0.2,
+        )
+    return text
+
+
 class FileMentionObject(QObject, QTextObjectInterface):
-    """输入框正文中的 inline 文件引用胶囊（圆角背景 + 类型图标 + 文件名）
+    """输入框和用户气泡共用的行内文件链接。文档只占一个 U+FFFC，完整路径留在字符属性里。"""
 
-    ⚠️ 必须同时继承 QObject：``QTextDocument.documentLayout().registerHandler()``
-    的签名要求 component 是 QObject，纯 QTextObjectInterface 会被拒绝
-    （TypeError: argument 2 has unexpected type）。
-    继承顺序必须是 (QObject, QTextObjectInterface)，反了会导致 MRO 冲突。
-
-
-    为什么不用字面 ``[[basename]]``（旧实现）:
-
-    - 观感就是「一对方括号」，加粗高亮后更显眼，这正是「附件显示很简陋」的来源；
-    - 它可以被任意部分编辑 —— 删掉半个括号、在中间插入字符，引用就破损了，
-      随之而来的是各种占位符匹配不上的降级分支。
-
-    用 QTextObjectInterface 的好处:
-
-    - 文档里是真正的 inline object，外观完全自绘：圆角胶囊 + 文件类型图标 + 文件名；
-    - 底层只占 **一个字符**（U+FFFC），Backspace 整体删除、光标不会进入内部，
-      引用在结构上不可能被拆坏；
-    - :meth:`SendableTextEdit.toPlainText` 会把它展开回 ``[[basename]]``，
-      因此对上层（命令检测、@ 检测、输入历史、发送文本构建、附件反向同步）完全透明。
-    """
-
-    _PAD_LEFT = 6
-    _PAD_RIGHT = 6
-    _ICON_SIZE = 13
+    _PAD_LEFT = 3
+    _PAD_RIGHT = 2
     _GAP = 4
-    _HEIGHT = 20
-    _RADIUS = 6
-    #: 文件名最大像素宽度；None 表示按完整文件名/文件夹名绘制，不做省略
+    #: None 表示仅在文件名比整行还宽时才需要省略。
     _MAX_TEXT_WIDTH: int | None = None
     _size_key = None
     _directories = None
     hover: _FileMentionHover | None = None
+    _press = None
+    _read_only = False
 
     # AppIcon → QIcon 缓存（构造 QIcon 涉及 SVG 解析，绘制期反复调用太贵）
-    _icon_cache: dict[str, object] = {}
+    _icon_cache: dict[str, QIcon | None] = {}
 
     def __init__(self, parent=None, *, max_text_width: int | None = None):
         super().__init__(parent)
+        Colors.refresh()
         if max_text_width is not None:
             self._MAX_TEXT_WIDTH = int(max_text_width)
 
-    def _display_name(self, name: str, fm: QFontMetrics) -> str:
-        if self._MAX_TEXT_WIDTH is None:
+    def bind_viewer(self, edit):
+        """仅带行内引用的用户消息需要追踪指针。测量文档不绑定事件。"""
+        self._read_only = True
+        edit.viewport().setMouseTracking(True)
+        edit.viewport().installEventFilter(self)
+
+    def eventFilter(self, a0, a1):
+        if isinstance(a1, QMouseEvent) and isinstance(a0, QWidget):
+            self.handle_pointer(a0.parentWidget(), a1)
+        return False
+
+    @staticmethod
+    def open_path(edit, path: str):
+        owner = edit.parentWidget()
+        while owner is not None:
+            open_file = getattr(owner, "_on_open_file_requested", None)
+            if callable(open_file):
+                open_file(os.path.abspath(path))
+                return
+            owner = owner.parentWidget()
+
+    def path_at(self, edit, point, *, hover=False):
+        pos = QPointF(point) + QPointF(edit.horizontalScrollBar().value(), edit.verticalScrollBar().value())
+        doc = edit.document()
+        index = doc.documentLayout().hitTest(pos, Qt.HitTestAccuracy.ExactHit)
+        motion = self.hover
+        if hover and motion and motion.index == index >= 0 and motion.revision == doc.revision():
+            motion.set_hovered(True)
+            return motion.path
+        path = None
+        if index >= 0 and doc.characterAt(index) == _OBJECT_REPLACEMENT:
+            cursor = QTextCursor(doc)
+            cursor.setPosition(index)
+            cursor.setPosition(index + 1, QTextCursor.MoveMode.KeepAnchor)
+            fmt = cursor.charFormat()
+            if fmt.objectType() == _FILE_MENTION_TYPE:
+                path = fmt.stringProperty(_FILE_MENTION_PATH_PROP)
+        if hover:
+            if path:
+                if motion is None:
+                    motion = self.hover = _FileMentionHover(edit)
+                motion.show_at(edit, index, path)
+            elif motion:
+                motion.set_hovered(False)
+        return path
+
+    def handle_pointer(self, edit, event):
+        """输入框和气泡共用命中与点击判定，拖选、修饰键和行尾空白交给 QTextEdit。"""
+        kind = event.type()
+        if kind == QEvent.Type.MouseMove and not event.buttons():
+            hand = bool(self.path_at(edit, event.pos(), hover=True))
+            shape = Qt.CursorShape.PointingHandCursor if hand else Qt.CursorShape.IBeamCursor
+            if edit.viewport().cursor().shape() != shape:
+                edit.viewport().setCursor(shape)
+            return
+        click = event.button() == Qt.MouseButton.LeftButton and not event.modifiers()
+        if kind == QEvent.Type.MouseButtonPress:
+            self._press = None
+            if click and (path := self.path_at(edit, event.pos())):
+                self._press = (event.pos(), path)
+        elif self._press:
+            origin, path = self._press
+            if (event.pos() - origin).manhattanLength() >= QApplication.startDragDistance():
+                self._press = None
+                if self.hover:
+                    self.hover.clear()
+            elif kind == QEvent.Type.MouseButtonRelease:
+                self._press = None
+                if click and not edit.textCursor().hasSelection() and self.path_at(edit, event.pos()) == path:
+                    self.open_path(edit, path)
+
+    @staticmethod
+    def make_format(path: str) -> QTextCharFormat:
+        fmt = QTextCharFormat()
+        fmt.setObjectType(_FILE_MENTION_TYPE)
+        fmt.setProperty(_FILE_MENTION_PATH_PROP, path)
+        # 默认对齐把整个内联对象放在基线以上，正文的下降部又占一次高度。
+        fmt.setVerticalAlignment(QTextCharFormat.VerticalAlignment.AlignTop)
+        return fmt
+
+    def _display_name(self, name: str, fm: QFontMetricsF, available: int | None) -> str:
+        if available is None or fm.horizontalAdvance(name) <= available:
             return name
-        return fm.elidedText(name, Qt.ElideMiddle, self._MAX_TEXT_WIDTH)
+        return fm.elidedText(name, Qt.TextElideMode.ElideMiddle, available)
 
-    def _pill_height(self, fm: QFontMetrics) -> int:
-        """胶囊高度跟随文档字体度量；默认字号下仍为 20px。"""
-        return max(self._HEIGHT, math.ceil(fm.height()), math.ceil(fm.ascent() + fm.descent()))
+    @staticmethod
+    def _pill_height(fm: QFontMetrics | QFontMetricsF) -> int:
+        return math.ceil(fm.height())
 
-    def _icon_size_for(self, pill_h: float) -> int:
-        return max(1, round(self._ICON_SIZE * pill_h / self._HEIGHT))
+    @staticmethod
+    def _icon_size_for(height: float) -> int:
+        return max(1, round(height * 0.82))
 
-    def _radius_for(self, pill_h: float) -> float:
-        return self._RADIUS * pill_h / self._HEIGHT
-
-    def intrinsicSize(self, doc, posInDocument, format) -> QSizeF:  # noqa: A002
-        """胶囊尺寸（由文档布局在排版时查询）"""
-        # 段尾打字也会让 Qt 重新询问整段每一枚胶囊。字号、字体或显示上限变化时重新测量。
-        font = doc.defaultFont() if doc else QFont()
-        key = (font, self._MAX_TEXT_WIDTH)
+    def _measure(self, doc, font, path):
+        # 段尾打字会反复询问整段每一项。连同省略后的文字一起缓存，绘制时不再重复量字。
+        wrap = doc.textWidth() if doc is not None else -1
+        margin = doc.documentMargin() if doc is not None else 0
+        key = (font, self._MAX_TEXT_WIDTH, wrap, margin)
         if self._size_key != key:
             self._size_key = key
             self._sizes = _BoundedLRUCache(512)
-        path = (format.stringProperty(_FILE_MENTION_PATH_PROP) or "") if format else ""
-        name = _mention_basename(path) or path or "?"
-        size = self._sizes.get(name)
-        if size is None:
-            fm = QFontMetrics(font)
-            height = self._pill_height(fm)
-            text_w = fm.horizontalAdvance(self._display_name(name, fm))
-            width = self._PAD_LEFT + self._icon_size_for(height) + self._GAP + text_w + self._PAD_RIGHT
-            size = self._sizes[name] = (width, height)
-        return QSizeF(*size)
+            self._fm = QFontMetricsF(font)
+            self._height = self._pill_height(self._fm)
+            self._inset = self._PAD_LEFT + self._icon_size_for(self._height) + self._GAP + self._PAD_RIGHT
+            self._available = self._MAX_TEXT_WIDTH
+            if wrap > 0:
+                width = max(0, math.floor(wrap - 2 * margin) - self._inset)
+                self._available = width if self._available is None else min(width, self._available)
+        cached = self._sizes.get(path)
+        if cached is None:
+            name = _mention_basename(path) or path or "?"
+            text = self._display_name(name, self._fm, self._available)
+            width = self._inset + math.ceil(self._fm.horizontalAdvance(text))
+            cached = self._sizes[path] = (QSizeF(width, self._height), text)
+        return cached
+
+    def intrinsicSize(self, doc, posInDocument, format) -> QSizeF:  # noqa: A002
+        font = doc.defaultFont() if doc else QFont()
+        path = format.stringProperty(_FILE_MENTION_PATH_PROP) if format else ""
+        return self._measure(doc, font, path)[0]
 
     def drawObject(self, painter, rect, doc, posInDocument, format):  # noqa: A002
-        """绘制胶囊（由文档布局在重绘时调用）"""
-        Colors.refresh()
-        name, fm = self._name_and_metrics(doc, format)
-        path = (format.stringProperty(_FILE_MENTION_PATH_PROP) or "") if format else ""
+        """与正文共用字体和基线，悬停只绘制下划线，不改布局或文档格式。"""
+        if painter is None:
+            return
+        font = doc.defaultFont() if doc else QFont()
+        path = format.stringProperty(_FILE_MENTION_PATH_PROP) if format else ""
+        size, text = self._measure(doc, font, path)
+        fm = self._fm
+        if self._read_only:
+            ink = _file_link_color(Colors.TEXT_ACCENT, Colors.USER_CARD_BG, Colors.USER_CARD_TEXT)
+        else:
+            ink = _file_link_color(Colors.TEXT_ACCENT, Colors.INPUT_BG_START, Colors.INPUT_TEXT)
+        # 中文或表情的回退字体可能改变本行基线。纯附件行没有正文，仍按默认字体定位。
+        ascent = fm.ascent()
+        if doc is not None:
+            block = doc.findBlock(posInDocument)
+            if block.isValid() and (layout := block.layout()) is not None:
+                line = layout.lineForTextPosition(posInDocument - block.position())
+                if line.isValid():
+                    ascent = max(ascent, line.ascent())
+        baseline = rect.top() + ascent
+        icon_size = self._icon_size_for(size.height())
+        x = rect.left() + self._PAD_LEFT
 
         painter.save()
         try:
-            painter.setRenderHint(QPainter.Antialiasing, True)
-            painter.setRenderHint(QPainter.TextAntialiasing, True)
-
-            # 胶囊背景：在 rect 内垂直居中（rect 高度 = 行高，通常大于胶囊高度）
-            h = min(self._pill_height(fm), rect.height())
-            top = rect.top() + (rect.height() - h) / 2
-            pill = QRectF(rect.left(), top, rect.width(), h)
-            radius = self._radius_for(h)
-            icon_size = self._icon_size_for(h)
-
-            painter.setPen(QPen(qcolor_from_token(Colors.BORDER), 1))
-            painter.setBrush(QBrush(qcolor_from_token(Colors.TOOLBAR_BG)))
-            painter.drawRoundedRect(pill, radius, radius)
-            if self.hover and self.hover.index == posInDocument and self.hover.progress:
-                painter.save()
-                painter.setOpacity(self.hover.progress)
-                accent = qcolor_from_token(Colors.INPUT_FOCUS_BORDER)
-                painter.setPen(QPen(accent, 1))
-                accent.setAlpha(24)
-                painter.setBrush(accent)
-                painter.drawRoundedRect(pill, radius, radius)
-                painter.restore()
-
-            # 文件类型图标
-            x = pill.left() + self._PAD_LEFT
             if self._directories is None:
                 from .mention_directories import MentionDirectories
 
                 self._directories = MentionDirectories(self)
-            icon = self._icon_for(path, is_directory=self._directories.is_directory(path, doc))
+            icon = self._icon_for(path, is_directory=self._directories.is_directory(path, doc), color=ink)
             if icon is not None:
-                pm = icon.pixmap(QSize(icon_size, icon_size))
-                if not pm.isNull():
-                    painter.drawPixmap(int(x), int(top + (h - icon_size) / 2), pm)
+                top = baseline - (fm.capHeight() + icon_size) / 2
+                # QTextEdit 重绘时传入的原生绘制设备不归 Python 所有。让着色引擎只在
+                # 自己的 QPixmap 上工作，避免回调里再次访问文档画笔的 device()。
+                pixels = max(icon_size, round(icon_size * painter.deviceTransform().m11()))
+                pixmap = icon.pixmap(QSize(pixels, pixels))
+                painter.drawPixmap(QRect(round(x), round(top), icon_size, icon_size), pixmap)
             x += icon_size + self._GAP
-
-            # 文件名（输入框默认完整显示，指定上限时按中间省略）
-            text = self._display_name(name, fm)
-            text_rect = QRectF(x, pill.top(), max(0.0, pill.right() - self._PAD_RIGHT - x), h)
-            painter.setFont(doc.defaultFont() if doc else QFont())
-            painter.setPen(QPen(qcolor_from_token(Colors.INPUT_TEXT)))
-            painter.drawText(text_rect, Qt.AlignVCenter | Qt.AlignLeft, text)
+            painter.setFont(font)
+            painter.setPen(ink)
+            painter.drawText(QPointF(x, baseline), text)
+            if self.hover and self.hover.index == posInDocument and self.hover.progress:
+                painter.setOpacity(painter.opacity() * self.hover.progress)
+                y = baseline + max(1.0, fm.descent() - 0.75)
+                painter.drawLine(QPointF(x, y), QPointF(rect.right() - self._PAD_RIGHT, y))
         finally:
             painter.restore()
 
-    # ── 内部辅助 ──────────────────────────────
-
-    @staticmethod
-    def _name_and_metrics(doc, format) -> tuple[str, QFontMetrics]:
-        """(文件名, 字体度量) —— 字体跟随文档，保证与正文一致"""
-        path = (format.stringProperty(_FILE_MENTION_PATH_PROP) or "") if format else ""
-        name = _mention_basename(path) or path or "?"
-        font = doc.defaultFont() if doc else QFont()
-        return name, QFontMetrics(font)
-
     @classmethod
-    def _icon_for(cls, path: str, *, is_directory: bool | None = None):
-        """按扩展名取图标（复用 AttachmentChip 的映射），失败返回 None
-
-        必须用 ``qicon()`` 而非 ``icon()``：后者在调用当刻就按当前主题解析成
-        具体 SVG 资源（``IMAGE_EXPORT_black.svg`` / ``_white.svg``），缓存下来
-        后主题切换永远返回旧色 —— 深底黑图标等于隐形（用户实测「输入框胶囊
-        里的图标不随主题切换」）。``qicon()`` 包一层 QIconEngine，每次
-        paint/pixmap 都按当时主题重新取路径，缓存恒有效。
-        """
+    def _icon_for(cls, path: str, *, is_directory: bool | None = None, color: QColor | None = None):
+        """主题图标内部按源、颜色和像素尺寸缓存。未指定颜色时保持动态换肤。"""
         try:
             icon_enum = AttachmentChip._get_file_icon(path, is_directory=is_directory)
         except Exception:  # noqa: BLE001
             return None
+        if color is not None:
+            return icon_enum.icon(color=color)
         key = str(icon_enum)
         if key not in cls._icon_cache:
             try:
@@ -4530,7 +4636,7 @@ class AssistantMentionObject(QObject, QTextObjectInterface):
     Backspace 整体删除；toPlainText() 展开为 ``@名字``，发送文本与
     PreUserMessage hook 的 @提及检测保持兼容。
 
-    外观：助手主色圆角胶囊 + 纯文字名字（无 emoji/图标），与文件胶囊（灰底）形成视觉区分。
+    外观：助手主色圆角胶囊 + 纯文字名字（无 emoji/图标），与行内文件链接形成视觉区分。
     名字/主色存在 charFormat 自定义属性（_ASSISTANT_MENTION_*_PROP）。
     """
 

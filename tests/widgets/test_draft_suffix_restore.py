@@ -98,3 +98,27 @@ def test_draft_restore_first_unrelated_and_changed_question(qtbot, qapp):
         elapsed, used = (perf_counter() - wall) * 1000, (thread_time() - cpu) * 1000
         assert not frame.isNull() and edit.toPlainText() == text
         print(f"{count} 行草稿{case}至文末首帧 {elapsed:.2f} ms，主线程 CPU {used:.2f} ms")
+
+
+@pytest.mark.parametrize("undo", [True, False])
+def test_middle_change_keeps_both_sides_and_caret(qtbot, qapp, undo):
+    edit = _editor(qtbot, qapp)
+    doc = edit.document()
+    doc.setUndoRedoEnabled(undo)
+    first = _LOG + "旧问题\n" + _LOG + "尾"
+    second = _LOG + "改成 🦊\n再加一行\n" + _LOG + "尾"
+    frame = _restore(edit, first)
+    changes, drafts = [], []
+    doc.contentsChange.connect(lambda pos, removed, added: changes.append((pos, removed, added)))
+    edit.draftTextChanged.connect(drafts.append)
+    for target in (second, first):
+        changes.clear()
+        assert _restore(edit, target) == frame
+        assert edit.document() is doc and edit.toPlainText() == doc.toPlainText() == target
+        assert doc.blockCount() == target.count("\n") + 1
+        assert not doc.isModified() and doc.isUndoRedoEnabled() == undo
+        assert not doc.isUndoAvailable() and not doc.isRedoAvailable()
+        assert len(changes) == 1
+        pos, removed, added = changes[0]
+        assert pos > 20000 and max(removed, added) < 12000
+    assert drafts == [second, first]

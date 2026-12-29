@@ -576,6 +576,7 @@ class FileTreeModel(QAbstractItemModel):
     def __init__(self, parent: Optional[QObject] = None):
         super().__init__(parent)
         self._root_entries: List[_FileNode] = []
+        self._directory_count = 0
         self._by_path: dict[str, _FileNode] = {}
         self._project_root: str = ""
         self._loading: set = set()  # 正在扫描/排队中的目录（normpath 归一）
@@ -595,6 +596,7 @@ class FileTreeModel(QAbstractItemModel):
         self.beginResetModel()
         self._project_root = os.path.normpath(project_root)
         self._by_path.clear()
+        self._directory_count = 0
         self._root_entries = self._build_nodes(entries, None)
         self._loading.clear()
         self._failed.clear()  # 换了项目：旧根的标记全部失效
@@ -878,6 +880,8 @@ class FileTreeModel(QAbstractItemModel):
             # 路径通常已经规范化，索引复用原字符串，不为每一行常驻第二份长路径。
             key = os.path.normpath(entry.path)
             self._by_path[entry.path if key == entry.path else key] = node
+            if node.is_dir:
+                self._directory_count += 1
             nodes.append(node)
         return nodes
 
@@ -985,6 +989,8 @@ class FileTreeModel(QAbstractItemModel):
         return self._by_path.get(os.path.normpath(norm_path))
 
     def _forget_branch(self, node: _FileNode) -> None:
+        if node.is_dir:
+            self._directory_count -= 1
         self._by_path.pop(os.path.normpath(node.path), None)
         for child in node.children or ():
             self._forget_branch(child)
@@ -1056,9 +1062,19 @@ class FileTreeFilterProxy(QSortFilterProxyModel):
         self.setFilterRole(Qt.DisplayRole)
         self._search_text = ""
         self._loaded_only = False
-        self._filtering_tree: Optional[FileTreeModel] = None
+        self._tree: Optional[FileTreeModel] = None
         self._match_paths: set = set()  # 命中项（normcase 路径）
         self._match_dirs: set = set()  # 命中项的祖先目录（normcase 路径）
+
+    def setSourceModel(self, model):
+        self._tree = model if isinstance(model, FileTreeModel) else None
+        super().setSourceModel(model)
+
+    def flags(self, index: QModelIndex) -> Qt.ItemFlags:
+        # QTreeView 排版会逐行询问 ItemNeverHasChildren。全是文件时，无需逐个构造源索引。
+        if self._tree is not None and not self._tree._directory_count and index.isValid():
+            return self._tree._FILE_FLAGS
+        return super().flags(index)
 
     @staticmethod
     def _path_key(path: str) -> str:
@@ -1077,7 +1093,7 @@ class FileTreeFilterProxy(QSortFilterProxyModel):
         self._loaded_only = True
         self._match_paths = matches
         self._match_dirs = dirs
-        self._refilter_tree()
+        self.invalidateFilter()
 
     def can_keep_loaded_matches(self, match_paths, match_dirs, *, truncated: bool) -> bool:
         """完整索引必须逐路径相同，部分索引只要没有新增命中即可沿用即时结果。"""
@@ -1092,26 +1108,15 @@ class FileTreeFilterProxy(QSortFilterProxyModel):
         self._loaded_only = False
         self._match_paths = {self._path_key(p) for p in match_paths}
         self._match_dirs = {self._path_key(p) for p in match_dirs}
-        self._refilter_tree()
+        self.invalidateFilter()
         return len(self._match_paths)
-
-    def _refilter_tree(self) -> None:
-        # 一轮同步筛选只经 Qt 取一次源模型。结束后释放，后续展开或换根仍以实时模型为准。
-        model = self.sourceModel()
-        self._filtering_tree = model if isinstance(model, FileTreeModel) else None
-        try:
-            self.invalidateFilter()
-        finally:
-            self._filtering_tree = None
 
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:
         if not self._search_text:
             return True
-        model = self._filtering_tree
+        model = self._tree
         if model is None:
-            model = self.sourceModel()
-            if not isinstance(model, FileTreeModel):
-                return super().filterAcceptsRow(source_row, source_parent)
+            return super().filterAcceptsRow(source_row, source_parent)
 
         # 来源就是 FileTreeModel，直接读该层节点，省去逐行构造索引和 data 回调。
         rows = source_parent.internalPointer().children if source_parent.isValid() else model._root_entries

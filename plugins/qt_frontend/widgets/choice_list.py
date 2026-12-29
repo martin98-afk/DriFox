@@ -20,6 +20,25 @@ from ..utils.appearance import get_icon
 from .composer_buttons import ComposerButton
 
 
+def draw_search_track(painter: QPainter, rect: QRectF, progress: float):
+    """查找栏共用的当前项位置线。小范围命中仍保留可辨认的圆头。"""
+    if progress <= 0 or rect.width() < 2:
+        return
+    painter.save()
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    accent = qcolor_from_token(Colors.TEXT_ACCENT)
+    accent.setAlpha(38)
+    painter.setBrush(accent)
+    painter.drawRoundedRect(rect, 1, 1)
+    accent.setAlpha(220)
+    painter.setBrush(accent)
+    filled = QRectF(rect)
+    filled.setWidth(max(2, rect.width() * progress))
+    painter.drawRoundedRect(filled, 1, 1)
+    painter.restore()
+
+
 class ChoiceSearch(QLineEdit):
     """菜单搜索。候选数与清除键预留固定位置，焦点和数字的反馈只涉及绘制。"""
 
@@ -33,6 +52,9 @@ class ChoiceSearch(QLineEdit):
         self._count = ""
         self._digits = 0
         self._badge_width = 0
+        self._progress = 0.0
+        self._slide = QVariantAnimation(self)
+        self._slide.valueChanged.connect(self._set_progress)
         self._count_level = 1.0
         self._count_anim = QVariantAnimation(self)
         self._count_anim.valueChanged.connect(self._set_count_level)
@@ -55,10 +77,29 @@ class ChoiceSearch(QLineEdit):
     def set_match_count(self, count, total):
         self.set_feedback(str(count), f"共 {total} 项，匹配 {count} 项", digits=len(str(total)))
 
-    def set_feedback(self, label: str, description: str, *, digits: int = 5):
+    def _set_progress(self, value):
+        self._progress = value
+        self.update(0, self.height() - 6, self.width(), 6)
+
+    def set_feedback(self, label: str, description: str, *, digits: int = 5, progress: float = 0.0):
         """支持分阶段搜索。数字区预留固定宽度，状态变化只过渡文字。"""
         self.clear_button.setVisible(bool(self.text()))
         self.setAccessibleDescription(description)
+        if progress or self._progress or self._slide.state():
+            # 数字在按键当拍更新，位置线从上一帧接续。相同的磁盘回执不重启动画。
+            if not progress or not self.isVisible() or not Animations.motion_enabled():
+                self._slide.stop()
+                self._progress = progress
+            elif not self._slide.state() or self._slide.endValue() != progress:
+                if not retarget(
+                    self._slide,
+                    self._progress,
+                    progress,
+                    duration=Animations.HOVER_MS,
+                    curve=Animations.EASE_HOVER,
+                    epsilon=1 / max(1, self.width()),
+                ):
+                    self._progress = progress
         if digits != self._digits:
             self._digits = digits
             self._reserve_count()
@@ -134,6 +175,9 @@ class ChoiceSearch(QLineEdit):
         super().hideEvent(a0)
         self._count_anim.stop()
         self._count_level = 1.0
+        if self._slide.state():
+            self._slide.stop()
+            self._progress = self._slide.endValue()
         self._focus_anim.stop()
         self._focus_level = 0.0
 
@@ -166,6 +210,9 @@ class ChoiceSearch(QLineEdit):
                 painter.setPen(qcolor_from_token(Colors.TEXT_PRIMARY))
                 painter.setOpacity(self._count_level)
                 painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, self._count)
+        if self._progress:
+            painter.setOpacity(1)
+            draw_search_track(painter, QRectF(9, self.height() - 5, self.width() - 18, 2), self._progress)
         painter.end()
         super().paintEvent(a0)
 

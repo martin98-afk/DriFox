@@ -158,3 +158,61 @@ def test_new_filter_reveals_unchanged_choice_without_disturbing_append(qtbot, qa
     view.filter_rows("选项")
     assert view.currentRow() == 0
     assert view.viewport().rect().contains(view.visualRect(view.currentIndex()))
+
+
+def test_deep_navigation_bounds_layout_in_both_directions(results, qapp):
+    view, items = results
+    for direction in (1, -1):
+        for i in range(330):
+            row = i + 1 if direction == 1 else 329 - i
+            assert view.move_result(direction) == items[row]
+            qapp.processEvents()
+            _check_choice(view, items[row])
+            assert view._position.accessibleName() == f"第 {row + 1} 项，共 6000 项"
+            assert view.model().rowCount() <= 192
+    assert view.verticalScrollBar().value() == 0
+
+
+def test_window_shift_keeps_partial_top_row_and_keyboard_choice(results, qapp):
+    view, items = results
+    model = view.model()
+    for _ in range(3):
+        model.fetchMore(view.rootIndex())
+    bar = view.verticalScrollBar()
+    point = QPoint(8, 0)
+    bar.setValue(view.visualRect(model.index(163, 0)).top() + 13)
+    first = view.indexAt(point)
+    assert first.data(Qt.UserRole) == items[163] and view.visualRect(first).top() == -13
+    qapp.processEvents()
+    assert model.rowCount() < 100
+    assert view.indexAt(point).data(Qt.UserRole) == items[163]
+    assert view.visualRect(view.indexAt(point)).top() == -13
+    assert view.current_item() == items[0]
+    view.move_result(1)
+    _check_choice(view, items[1])
+
+
+def test_position_motion_reverse_and_page_navigation(results, qapp, monkeypatch):
+    view, items = results
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    view.replace(items[:18], "工具组0")
+    qapp.processEvents()
+    meter = view._position
+    assert meter.width() <= view.viewport().width()
+    view.move_result(1)
+    meter._motion.setCurrentTime(Animations.HOVER_MS // 2)
+    progress = meter._progress
+    assert 1 / 18 < progress < 2 / 18
+    view.move_result(-1)
+    assert meter._progress == progress
+    assert not meter.grab().isNull()
+    assert view.move_page(1) in items[2:12]
+    assert not meter._motion.state()
+    for _ in range(10):
+        view.move_page(1)
+    _check_choice(view, items[17])
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    view.move_result(-1)
+    assert not meter._motion.state() and meter._progress == 17 / 18
+    view.replace([])
+    assert view.move_page(1) is None and not meter.accessibleName()

@@ -6,6 +6,7 @@ import argparse
 import json
 import shutil
 import statistics
+import subprocess
 import sys
 import time
 from contextlib import contextmanager
@@ -14,6 +15,7 @@ from pathlib import Path
 
 @contextmanager
 def prepare(project, root):
+    subprocess.run(["git", "init", "-q", "-b", "main", str(root / "test-repo")], check=True, timeout=10)
     shutil.copy2(Path(__file__), root / "tools/verify_zero_scenario.py")
     yield
 
@@ -30,6 +32,77 @@ def measure(action):
         "p95_ms": round(sorted(samples)[47], 3),
         "missing": expected,
     }
+
+
+def exercise_panels(tm, chat, registry, root):
+    """离屏点按原生控件。反复重新挂载工作树，再打开分享记录。"""
+    from collections.abc import Callable
+    from typing import cast
+
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtTest import QTest
+    from PyQt5.QtWidgets import QWidget
+
+    # Qt5 的存根把 C++ 命名空间函数误标为实例方法，运行时 QTest 不能实例化。
+    mouse_click = cast(Callable[[QWidget, Qt.MouseButton], None], QTest.mouseClick)
+
+    def click(widget: QWidget):
+        assert widget.isVisible() and widget.isEnabled()
+        mouse_click(widget, Qt.MouseButton.LeftButton)
+
+    def wait_for(check, action):
+        end = time.monotonic() + 5
+        while not check():
+            if time.monotonic() >= end:
+                raise TimeoutError(action)
+            yield 20
+
+    key = "worktree-manager"
+    for name in (key, "share-history"):
+        assert registry.ensure_plugin_loaded(name, root / "plugins" / name)
+    tm.resize(1220, 800)
+    tm.set_workbench_visible(False)
+    registry.hide_floating_card_globally(key)
+    tm._tab_panel.set_collapsed(True)
+    tm._on_sidebar_toggled(True, animate=False)
+    yield 150
+    widths = []
+    for _ in range(3):
+        old = chat._branch_widget
+        assert old is not None
+        registry.unload_plugin(key)
+        assert chat._branch_widget is None and old.isHidden()
+        assert registry.ensure_plugin_loaded(key, root / "plugins" / key)
+        chip = chat._branch_widget
+        assert chip is not None and chip is not old
+        yield from wait_for(lambda: chip.isVisible() and chip.text() == "main", "工作树分支未就绪")
+        click(chip)
+        menu = next(w for w in chip.findChildren(QWidget) if w.objectName() == "branchMenuPopup" and w.isVisible())
+        click(menu.manage)
+        yield from wait_for(
+            lambda: (
+                (page := registry.get_floating_card_widget(key)) is not None
+                and page.isVisible()
+                and tm._global_left_wrapper.width() > 60
+            ),
+            "工作树左侧面板未展开",
+        )
+        page = registry.get_floating_card_widget(key)
+        assert tm._global_left_wrapper.isAncestorOf(page) and page._current_project == chat._current_project
+        yield 320
+        assert page.isVisible() and page._close_btn.isVisible()
+        widths.append(tm._global_left_wrapper.width())
+        if len(widths) == 3:
+            tm.grab().save(str(root / "stage-worktree.png"))
+        click(page._close_btn)
+        yield from wait_for(lambda: not page.isVisible(), "工作树未关闭")
+    assert tm.open_workbench_tab("share-history")
+    share = tm.workbench_panel._plugin_widgets["share-history"]
+    yield from wait_for(lambda: share.isVisible() and share._refresh_btn.isEnabled(), "分享记录未就绪")
+    yield 450
+    assert tm.workbench_panel.current_tab_id() == "share-history" and share.visibleRegion().boundingRect().width() > 100
+    tm.grab().save(str(root / "stage-share.png"))
+    return {"worktree_widths": widths, "share_history": True}
 
 
 def drive(app, root):
@@ -85,6 +158,11 @@ def drive(app, root):
         "published": sorted(r["surface"] + "/" + r["id"] for r in graph["services"]),
     }
     result = {"inventory": inventory, "probe": measure(lambda: host._detect_unloaded_components(pm))}
+    # 首屏的分支来自实际 Git 目录。无仓库时新版会正确隐藏原本未检测就显示的 main。
+    chat._current_workdir[chat._current_project] = str(root / "test-repo")
+    chat._update_branch()
+    while not (chat._branch_widget.isVisible() and chat._branch_widget.text() == "main"):
+        yield 20
     tm.resize(1220, 800)
     yield 160
     tm.grab().save(str(root / "stage-chat.png"))
@@ -102,42 +180,82 @@ def drive(app, root):
         result["layout"][type(widget).__name__] = rect.getRect()
     tm.resize(820, 640)
     yield 180
+    # 拍摄完成态，而非某一帧渐变。忙时 Qt 的最后一帧可能晚于标称时长。
+    button = box.send_btn
+    while button._fade.state() == button._fade.Running:
+        yield 16
+    assert button._send_enabled and button._activation == 1
     assert box.toPlainText() == "保留我的草稿"
     tm.grab().save(str(root / "stage-compact.png"))
+    result["panels"] = yield from exercise_panels(tm, chat, ui, root)
+    assert box.toPlainText() == "保留我的草稿"
     write_text_keep_eol(root / "result.json", json.dumps(result, ensure_ascii=False))
+
+
+def compare(original, rebuilt, reference: Path, candidate: Path):
+    """以旧版实测记录为参照，三种入口共用同一检查，不能一起丢了功能还相互通过。"""
+    assert rebuilt["layout"] == original["layout"], (candidate, rebuilt["layout"], original["layout"])
+    assert rebuilt["probe"]["missing"] == original["probe"]["missing"]
+    images = ("stage-chat.png", "stage-compact.png")
+    for image in images:
+        expected = (reference / image).read_bytes()
+        assert expected and (candidate / image).read_bytes() == expected, (candidate, image)
+    inventory = original["inventory"]
+    assert inventory.keys() == rebuilt["inventory"].keys()
+    additions = {}
+    for key, items in inventory.items():
+        values = rebuilt["inventory"][key]
+        missing = sorted(set(items) - set(values))
+        assert not missing, (candidate, key, missing)
+        if key not in {"plugins", "enabled", "published"}:
+            assert items == values, (candidate, key, items, values)
+        if extra := sorted(set(values) - set(items)):
+            additions[key] = extra
+    return {
+        "matching_images": list(images),
+        "layout": rebuilt["layout"],
+        "counts": {key: len(items) for key, items in rebuilt["inventory"].items()},
+        "added": additions,
+        "probe": rebuilt["probe"],
+        "panels": rebuilt.get("panels"),
+    }
 
 
 def main():
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from tools.eol_guard import write_text_keep_eol
     from tools.verify_zero_reload import verify
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--artifacts", type=Path, default=Path(".perf_out/zero-desktop/parity"))
+    parser.add_argument("--baseline", type=Path, help="旧版本同环境生成的 result.json 和两张截图所在目录")
     args = parser.parse_args()
-    outputs = {}
-    for mode in ("desktop", "zero-desktop", "zero-preview"):
-        data = verify(
+    modes = ("desktop", "zero-desktop", "zero-preview")
+    if args.baseline and args.baseline.resolve() in {(args.artifacts / m).resolve() for m in modes}:
+        parser.error("请使用独立输出目录，避免覆盖旧版记录")
+    results = {}
+    for mode in modes:
+        results[mode] = verify(
             args.artifacts / mode,
             scenario=prepare,
             zero_desktop=mode == "zero-desktop",
             zero_preview=mode == "zero-preview",
         )
-        outputs[mode] = data
-        print(mode, {k: len(v) for k, v in data["inventory"].items()}, data["probe"], data["layout"], flush=True)
-    original = outputs["desktop"]
-    for mode in ("zero-desktop", "zero-preview"):
-        rebuilt = outputs[mode]
-        assert rebuilt["layout"] == original["layout"], (mode, rebuilt["layout"], original["layout"])
-        assert rebuilt["probe"]["missing"] == original["probe"]["missing"]
-        for image in ("stage-chat.png", "stage-compact.png"):
-            expected = (args.artifacts / "desktop" / image).read_bytes()
-            assert expected and (args.artifacts / mode / image).read_bytes() == expected, (mode, image)
-        for key, items in original["inventory"].items():
-            values = rebuilt["inventory"][key]
-            missing = sorted(set(items) - set(values))
-            assert not missing, (mode, key, missing)
-            if key not in {"plugins", "enabled", "published"}:
-                assert items == values, (mode, key, items, values)
+    reference = args.artifacts / "desktop"
+    original = results["desktop"]
+    for mode in modes[1:]:
+        compare(original, results[mode], reference, args.artifacts / mode)
+    if args.baseline:
+        reference = args.baseline
+        original = json.loads((reference / "result.json").read_text(encoding="utf-8"))
+    report = {
+        "reference": str(reference),
+        "reference_probe": original["probe"],
+        "modes": {mode: compare(original, results[mode], reference, args.artifacts / mode) for mode in modes},
+    }
+    write_text_keep_eol(args.artifacts / "comparison.json", json.dumps(report, ensure_ascii=False, indent=2))
+    for mode, record in report["modes"].items():
+        print(mode, record["counts"], record["probe"], flush=True)
 
 
 if __name__ == "__main__":

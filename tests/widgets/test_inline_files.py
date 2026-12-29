@@ -138,3 +138,78 @@ def test_inline_file_hover_reverses_and_clears_on_edit(qapp, qtbot, monkeypatch,
     move(first)
     edit.hide()
     assert motion.index == -1 and not motion.state()
+
+
+@pytest.mark.parametrize("px", [13, 16, 17, 22, 32])
+def test_inline_filename_shares_text_baseline_and_line_height(qapp, px):
+    """相同的下行字母和数字分别由正文、文件链接绘制，比较真实字形的上下边界。"""
+    from PyQt5.QtGui import QImage, QPainter, QTextDocument
+
+    doc = QTextDocument()
+    font = doc.defaultFont()
+    font.setPixelSize(px)
+    doc.setDefaultFont(font)
+    doc.setTextWidth(640)
+    sample = "gy123"
+    link = FileMentionObject(doc)
+    fmt = SendableTextEdit._make_mention_format(sample)
+    handler = doc.documentLayout()
+    assert handler is not None
+    handler.registerHandler(fmt.objectType(), link)
+    doc.setPlainText(sample + "   发 ")
+    height = doc.size().height()
+    cursor = QTextCursor(doc)
+    cursor.movePosition(QTextCursor.MoveOperation.End)
+    cursor.insertText(chr(65532), fmt)
+    assert doc.size().height() == height
+
+    image = QImage(640, 128, QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(image)
+    doc.drawContents(painter)
+    painter.end()
+
+    def extent(left, right):
+        rows = [y for y in range(int(height)) if any(image.pixelColor(x, y).alpha() > 12 for x in range(left, right))]
+        return rows[0], rows[-1]
+
+    layout = doc.firstBlock().layout()
+    assert layout is not None
+    line = layout.lineAt(0)
+    margin = int(doc.documentMargin())
+    width = int(line.cursorToX(len(sample) + 1)[0])
+    right = margin + int(line.cursorToX(cursor.position())[0])
+    assert extent(right - width, right) == pytest.approx(extent(margin, margin + width), abs=1)
+
+
+def test_overwide_link_refits_after_resize_without_changing_content(qtbot):
+    from plugins.qt_frontend.widgets.card_viewers import PlainTextViewer
+
+    name = "real_time_nox_controller_运行记录和验证报告_2026.py"
+    edit = SendableTextEdit()
+    viewer = PlainTextViewer(initial_cap=258)
+    for widget in (edit, viewer):
+        qtbot.addWidget(widget)
+        widget.show()
+    edit.insert_attachments([name])
+    viewer.set_text(name, segments=[(name, name)])
+
+    def fits(area):
+        doc, viewport = area.document(), area.viewport()
+        return doc.size().width() <= viewport.width() + 1
+
+    widths = []
+    for width in (258, 840, 248):
+        edit.resize(width, 120)
+        viewer.set_width_cap(width)
+        for area in (edit, viewer.text_edit):
+            assert area is not None
+            qtbot.waitUntil(lambda: fits(area))
+        doc = edit.document()
+        assert doc is not None
+        layout = doc.firstBlock().layout()
+        assert layout is not None
+        widths.append(layout.lineAt(0).naturalTextWidth())
+    assert widths[1] > max(widths[0], widths[2])
+    assert viewer.get_plain_text() == name
+    assert edit.toPlainText() == f"[[{name}]] "

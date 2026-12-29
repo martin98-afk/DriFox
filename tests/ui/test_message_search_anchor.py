@@ -6,6 +6,7 @@ import pytest
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QImage
 
+from tests.perf.conftest import compact_output_plugin  # noqa: F401
 from tests.ui.test_history_first_paint import _make_messages, _reset_to_empty_session, _seed_history
 
 
@@ -79,5 +80,69 @@ def test_find_in_tall_answer_keeps_match_visible(ui_app, qtbot, ui_capture):
         assert scroll.value() == 100
     finally:
         scroll.valueChanged.disconnect(movement.append)
+        chat._close_message_search()
+        _reset_to_empty_session(chat)
+
+
+@pytest.mark.ui
+@pytest.mark.usefixtures("compact_output_plugin")
+def test_search_buttons_reach_first_message_and_collapsed_results(ui_app, qtbot, ui_capture):
+    """单行工具、截短预览和远端正文共用五处命中。检查最终合成的高亮位置。"""
+    chat = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
+    _reset_to_empty_session(chat)
+    viewport = chat.chat_scroll_area.viewport()
+    scroll = chat.chat_scroll_area.verticalScrollBar()
+    try:
+        messages = _make_messages(1, False)
+        messages[0]["content"] = "搜索这些操作"
+        for i in range(8):
+            result = "搜索文件" if i == 1 else "完成"
+            if i == 3:
+                result = "\n".join(f"{'搜索' if j in (2, 77) else '普通行'} {j}" for j in range(90))
+            messages.insert(
+                -1,
+                {
+                    "role": "tool",
+                    "name": "read" if i == 1 else "shell",
+                    "tool_call_id": f"step-{i}",
+                    "content": result,
+                },
+            )
+        messages[-1]["content"] = "回答正文\n\n" * 80 + "搜索完成"
+        sid = _seed_history(chat, messages, "搜索折叠结果")
+        chat._switch_to_session_by_id(sid)
+        qtbot.waitUntil(lambda: chat._displayed_session_id == sid and not chat._loading_session, timeout=10000)
+        qtbot.waitUntil(lambda: scroll.maximum() > 1500)
+        original = chat.chat_layout.contentsMargins()
+        chat._toggle_message_search()
+        bar = chat._message_search_bar
+        bar.input.setText("搜索")
+        qtbot.waitUntil(lambda: bar.result_label.text() == "1/5" and scroll.value() == 0)
+        qtbot.waitUntil(lambda: _active_match_y(viewport) > bar.height() + 6)
+
+        def step(button, number):
+            qtbot.mouseClick(button, Qt.LeftButton)
+            assert bar.result_label.text() == f"{number}/5"
+
+        step(bar.next_button, 2)
+        qtbot.waitUntil(lambda: _active_match_y(viewport) > 110)
+        step(bar.next_button, 3)
+        qtbot.waitUntil(lambda: _active_match_y(viewport) > 260)
+        ui_capture(bar, "search-step", delay=150)
+        step(bar.next_button, 4)
+        qtbot.waitUntil(lambda: scroll.value() > 500 and 50 < _active_match_y(viewport) < 150)
+        ui_capture(chat, "search-tool-excerpt", delay=1)
+        step(bar.next_button, 5)
+        qtbot.waitUntil(lambda: scroll.value() > 2000 and _active_match_y(viewport) > 400)
+        step(bar.previous_button, 4)
+        qtbot.waitUntil(lambda: scroll.value() < 1500 and 50 < _active_match_y(viewport) < 150)
+        step(bar.next_button, 5)
+        step(bar.next_button, 1)
+        qtbot.waitUntil(lambda: scroll.value() == 0 and bar.height() + 6 < _active_match_y(viewport) < 100)
+        qtbot.mouseClick(bar.close_button, Qt.LeftButton)
+        assert chat.chat_layout.contentsMargins() == original
+        qtbot.waitUntil(lambda: _active_match_y(viewport) < 0)
+    finally:
         chat._close_message_search()
         _reset_to_empty_session(chat)

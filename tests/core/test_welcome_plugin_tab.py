@@ -100,3 +100,19 @@ def test_resolve_falls_back_when_empty():
 
     mode = resolve_initial_welcome_mode("sessions", "", {PLUGIN_KEY: object()})
     assert mode == "sessions"
+
+
+def test_unavailable_tab_reuses_home_and_restores_when_registered(monkeypatch):
+    from plugins.foundation.utils import app_state
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+
+    app_state.set("welcome_plugin_tab", PLUGIN_KEY)
+    tabs = {}
+    monkeypatch.setattr(UIPluginRegistry.get_instance(), "get_welcome_tabs", lambda: tabs)
+    assert OpenAIChatToolWindow._initial_welcome_mode() == "sessions"
+    assert app_state.get("welcome_plugin_tab") == PLUGIN_KEY
+    tabs[PLUGIN_KEY] = object()
+    assert OpenAIChatToolWindow._initial_welcome_mode() == PLUGIN_KEY
+    tabs.clear()
+    assert OpenAIChatToolWindow._initial_welcome_mode() == "sessions"

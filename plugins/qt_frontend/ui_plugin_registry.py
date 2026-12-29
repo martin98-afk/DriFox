@@ -2738,6 +2738,14 @@ class UIPluginRegistry:
         if removed:
             self._sync_titlebar_widgets()
 
+    def _mount_titlebar_after_injection(self, plugin_name: str) -> None:
+        # 分支控件挂载时会立即消费同一插件发布的服务。在注册锁内服务尚未生效，
+        # 即使稍后绑定成功，控件也会因错过首次检测而一直隐藏。只同步提交后的当前注册表。
+        from drifox_zero.capabilities.injection import after_deferred_injections
+
+        if any(info.plugin_name == plugin_name for info in self._titlebar_widgets.values()):
+            after_deferred_injections(plugin_name, self._sync_titlebar_widgets)
+
     def _sync_titlebar_widgets(self) -> None:
         """直接加载、卸载和失败回滚也要同步窗口，避免下次点击进入已失效的插件包。"""
         from PyQt5.QtCore import QThread, QTimer
@@ -6134,8 +6142,7 @@ class UIPluginRegistry:
                 if sys.modules.get(module_name) is not module:
                     raise RuntimeError("UI 入口在注册期间被替换或卸载")
             self._loaded_plugins.add(plugin_name)
-            if any(info.plugin_name == plugin_name for info in self._titlebar_widgets.values()):
-                self._sync_titlebar_widgets()
+            self._mount_titlebar_after_injection(plugin_name)
             logger.debug(f"[UIPluginRegistry] Loaded UI components for plugin: {plugin_name}")
             # P2-2：记录 ui/ 目录 mtime 签名（静默写入兑底轮询基准）
             try:
@@ -6222,7 +6229,7 @@ class UIPluginRegistry:
                     if sys.modules.get(module_name) is not old_module:
                         raise RuntimeError("旧 UI 入口在回滚期间被替换或卸载")
                 self._loaded_plugins.add(plugin_name)
-                self._sync_titlebar_widgets()
+                self._mount_titlebar_after_injection(plugin_name)
                 logger.warning(f"[UIPluginRegistry] 已回滚 {plugin_name} 至上一版本 UI 注册")
             except Exception as re:
                 from drifox_zero.capabilities.registry import CapabilityRegistry

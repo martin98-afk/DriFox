@@ -1243,7 +1243,9 @@ class FileTreeCard(QWidget):
         def walk(nodes):
             found = False
             for node in nodes or ():
-                if query.matches(node.name.lower(), node.path):
+                name = node.name.lower()
+                matched = query.leaf in name if query.simple else query.matches(name, node.path)
+                if matched:
                     matches.append(node.path)
                     found = True
                 if node.is_dir and node.loaded and walk(node.children):

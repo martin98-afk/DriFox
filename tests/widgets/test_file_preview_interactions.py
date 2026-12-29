@@ -121,6 +121,51 @@ def test_edit_save_highlights_latest_code_with_utf16_offsets(page, qtbot, tmp_pa
     assert note.start == text.index("#") + 1 and note.length == 5
 
 
+def test_auto_wrap_only_long_lines_and_respect_manual_choice(page, tmp_path):
+    path = tmp_path / "long.log"
+    path.write_bytes(b"status=ok " * 4800)
+    assert page.load(str(path)) and page.wrap_enabled()
+    assert "开" in page._wrap_btn.toolTip()
+    short = tmp_path / "rows.log"
+    short.write_bytes(b"status=ok\n" * 4800)
+    assert page.load(str(short)) and not page.wrap_enabled()
+    assert page.load(str(path)) and page.wrap_enabled()
+    page.toggle_wrap()
+    assert not page.wrap_enabled()
+    assert page.load(str(path)) and not page.wrap_enabled()
+    page.toggle_wrap()
+    assert page.load(str(short)) and page.wrap_enabled()
+
+
+@pytest.mark.parametrize("wrap", [False, True])
+def test_dense_line_tracks_visible_text_and_wraps_around(page, qtbot, tmp_path, wrap):
+    path = tmp_path / "long.txt"
+    path.write_bytes("🦊 LoG[] 结果 ".encode() * 1400)
+    assert page.load(str(path))
+    view = page._code_view
+    view.set_wrap(wrap)
+    page.open_find()
+    edit = page._find_bar._edit
+    edit.setText("log[]")
+    assert len(page._find_ranges) == 1000 and page._find_truncated
+    assert view.textCursor().selectionStart() == 3
+    assert len(view.extraSelections()) < 128
+    qtbot.keyClick(edit, Qt.Key_Up)
+    assert page._find_index == 999 and view.textCursor().selectionStart() == 999 * 12 + 3
+    assert view.textCursor().selectedText() == "LoG[]"
+    assert view.textCursor() in [s.cursor for s in view.extraSelections()]
+    scroll = view.verticalScrollBar() if wrap else view.horizontalScrollBar()
+    scroll.setValue(scroll.maximum() // 3)
+    qtbot.waitUntil(lambda: any(view.viewport().rect().intersects(view.cursorRect(s.cursor))
+                               for s in view.extraSelections()))
+    assert len(view.extraSelections()) < 128
+    qtbot.keyClick(edit, Qt.Key_Down)
+    assert page._find_index == 0 and view.textCursor().selectionStart() == 3
+    assert view.textCursor() in [s.cursor for s in view.extraSelections()]
+    page.close_find()
+    assert not view.extraSelections()
+
+
 def test_find_shortcuts_reuse_hits_and_follow_theme(page, qtbot, monkeypatch, tmp_path):
     monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
     path = tmp_path / "many.txt"
@@ -158,3 +203,28 @@ def test_find_shortcuts_reuse_hits_and_follow_theme(page, qtbot, monkeypatch, tm
     assert not edit.text() and not edit.accessibleDescription()
     qtbot.keyClick(edit, Qt.Key_Escape)
     assert not bar.isVisible()
+
+
+def test_find_position_retargets_and_respects_reduced_motion(page, tmp_path, qtbot, monkeypatch):
+    path = tmp_path / "demo.txt"
+    path.write_bytes(b"one one one one")
+    assert page.load(str(path))
+    page.open_find()
+    edit = page._find_bar._edit
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    edit.setText("one")
+    assert edit._progress == 0.25
+    qtbot.keyClick(edit, Qt.Key_F3)
+    assert edit._progress == 0.5 and not edit._slide.state()
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    qtbot.keyClick(edit, Qt.Key_F3)
+    edit._slide.setCurrentTime(40)
+    halfway = edit._progress
+    assert 0.5 < halfway < 0.75
+    qtbot.keyClick(edit, Qt.Key_F3, modifier=Qt.ShiftModifier)
+    assert edit._slide.startValue() == halfway and edit._slide.endValue() == 0.5
+    edit.setText("missing")
+    assert edit._progress == 0 and not edit._slide.state()
+    edit.setText("one")
+    page.close_find()
+    assert not edit._slide.state()

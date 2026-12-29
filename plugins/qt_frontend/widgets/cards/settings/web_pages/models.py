@@ -337,9 +337,33 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
 .models-cand-head:focus-visible, .models-cand-chip:focus-visible {
     outline: 2px solid var(--accent); outline-offset: -2px;
 }
+.models-cand-nav { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin: 4px 0; }
+.models-cand-nav[hidden] { display: none; }
+.models-cand-nav .hint-wrap { flex: 1 1 128px; }
+.models-cand-nav .input { height: 30px; font-size: .86em; }
+.models-cand-controls { display: flex; align-items: center; gap: 4px; margin-left: auto; }
+.models-cand-controls span {
+    min-width: 64px; text-align: center; font-size: .82em; font-variant-numeric: tabular-nums;
+    color: var(--text-secondary);
+}
+.models-cand-controls button {
+    border: 0; background: transparent; color: var(--text); border-radius: var(--r-sm);
+    width: 30px; height: 30px; cursor: pointer; transition: background-color var(--hover-ms) ease-out;
+}
+.models-cand-controls button::before {
+    content: ''; display: inline-block; width: 6px; height: 6px;
+    border-top: 1.5px solid currentColor; border-right: 1.5px solid currentColor;
+    transform: translateX(1px) rotate(-135deg);
+}
+.models-cand-controls button:last-child::before { transform: translateX(-1px) rotate(45deg); }
+.models-cand-controls button:disabled { opacity: .35; cursor: default; }
+.models-cand-controls button:enabled:hover { background: var(--hover); color: var(--accent); }
+.models-cand-controls button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .models-cand-body { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 0; }
 .models-cand-body[hidden] { display: none; }
 .models-cand-chip {
+    max-width: 100%; overflow-wrap: anywhere;
+    transition: background-color var(--hover-ms) ease-out, border-color var(--hover-ms) ease-out;
     padding: 3px 9px;
     border: 1px solid var(--border);
     border-radius: 12px;
@@ -349,7 +373,7 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
     font-size: .8em;
     cursor: pointer;
 }
-.models-cand-chip:hover { border-color: var(--accent); color: var(--accent); }
+.models-cand-chip:hover { border-color: var(--accent); color: var(--accent); background: var(--selected); }
 mark.hl {
     /* 匹配标记不挤占已量好的文字宽度。 */
     padding: 0;
@@ -687,14 +711,46 @@ function makeModels(row) {
     candHead.setAttribute('aria-expanded', 'false');
     const candBody = el('div', 'models-cand-body');
     candBody.hidden = true;
-    let choices = [];
-    // 折叠期间不创建数千个按钮。更新列表只移动有变化的候选，保留其余按钮的焦点。
+    // 候选来自平台全量目录。只挂当前页，筛选仍覆盖全部候选，不影响上方已启用的模型。
+    const pageSize = 48;
+    let choices = [], page = 0;
+    const nav = el('div', 'models-cand-nav');
+    nav.hidden = true;
+    const find = el('input', 'input');
+    find.type = 'text';
+    find.placeholder = '筛选候选模型';
+    find.spellcheck = false;
+    find.setAttribute('aria-label', '筛选候选模型');
+    const controls = el('div', 'models-cand-controls');
+    const count = el('span');
+    count.setAttribute('aria-live', 'polite');
+    const prev = el('button'), next = el('button');
+    prev.type = next.type = 'button';
+    prev.title = '上一页';
+    next.title = '下一页';
+    prev.setAttribute('aria-label', '上一页候选模型');
+    next.setAttribute('aria-label', '下一页候选模型');
+    controls.append(prev, count, next);
+    nav.append(find, controls);
+
     const syncChoices = () => {
+        nav.hidden = choices.length <= pageSize;
+        if (nav.hidden) find.value = '';
+        if (find.__syncHint) find.__syncHint();
+        const q = find.value.trim().toLowerCase();
+        const results = q ? choices.filter(it => it.name.toLowerCase().includes(q)) : choices;
+        const pages = Math.ceil(results.length / pageSize);
+        page = Math.max(0, Math.min(page, pages - 1));
+        prev.disabled = page === 0;
+        next.disabled = page + 1 >= pages;
+        count.textContent = pages ? (page + 1) + ' / ' + pages : '未找到';
+        count.title = '匹配 ' + results.length + ' 项';
+        const shown = results.slice(page * pageSize, (page + 1) * pageSize);
         const keep = new Map(Array.from(candBody.children, node => [node.textContent, node]));
-        const wanted = new Set(choices.map(c => c.name));
+        const wanted = new Set(shown.map(c => c.name));
         for (const [name, node] of keep) if (!wanted.has(name)) node.remove();
         let cursor = candBody.firstElementChild;
-        for (const cand of choices) {
+        for (const cand of shown) {
             let chip = keep.get(cand.name);
             if (!chip) {
                 chip = el('button', 'models-cand-chip', cand.name);
@@ -711,10 +767,32 @@ function makeModels(row) {
         if (candBody.hidden) candBody.textContent = '';
         else syncChoices();
     };
+    const turnPage = value => {
+        page = value;
+        syncChoices();
+        reportHeight();
+    };
+    prev.addEventListener('click', () => turnPage(page - 1));
+    next.addEventListener('click', () => turnPage(page + 1));
+    find.addEventListener('input', () => turnPage(0));
+    find.addEventListener('keydown', e => {
+        if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+        if (e.key === 'Escape' && find.value) {
+            find.value = '';
+            turnPage(0);
+        } else if (e.key === 'Enter' || e.key === 'ArrowDown') {
+            candBody.firstElementChild?.focus();
+        } else if (e.key === 'PageDown' || e.key === 'PageUp') {
+            turnPage(page + (e.key === 'PageDown' ? 1 : -1));
+        } else return;
+        e.preventDefault();
+        e.stopPropagation();
+    });
     updateChoices(row.candidates || []);
     candHead.addEventListener('click', () => {
         const open = candHead.getAttribute('aria-expanded') === 'true';
-        if (!open && !candBody.firstElementChild) syncChoices();
+        if (open) nav.hidden = true;
+        else syncChoices();
         candHead.setAttribute('aria-expanded', open ? 'false' : 'true');
         candBody.hidden = open;
         reportHeight();
@@ -724,6 +802,7 @@ function makeModels(row) {
         if (chip && bridge) bridge.invoke('pe:model:restore:' + chip.textContent);
     });
     candidates.appendChild(candHead);
+    candidates.appendChild(nav);
     candidates.appendChild(candBody);
     box.appendChild(candidates);
 

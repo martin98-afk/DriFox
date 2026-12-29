@@ -266,3 +266,47 @@ def test_marketplace_reads_snapshots_without_constructing_the_manager(monkeypatc
     )
     monkeypatch.setattr(PluginManager, "_instance", manager)
     assert lookup("runtime_snapshots")() == {"ok": {"state": "running"}}
+
+
+def test_desktop_comparison_rejects_replaced_feature_and_rendering_drift(tmp_path):
+    from tools.verify_zero_desktop import compare
+
+    baseline, current = tmp_path / "before", tmp_path / "after"
+    for folder in (baseline, current):
+        folder.mkdir()
+        for filename in ("stage-chat.png", "stage-compact.png"):
+            (folder / filename).write_bytes(b"identical")
+    original = {
+        "layout": {"chat": (10, 10)},
+        "inventory": {"tools": ["read"], "plugins": ["a"], "published": ["runtime/old"]},
+        "probe": {"missing": {}},
+    }
+    inventory = {**original["inventory"], "plugins": ["a", "zero_desktop"]}
+    after = {**original, "inventory": inventory}
+    assert compare(original, after, baseline, current)["added"] == {"plugins": ["zero_desktop"]}
+    for key in ("tools", "published"):
+        with pytest.raises(AssertionError):
+            compare(original, {**after, "inventory": {**inventory, key: ["other"]}}, baseline, current)
+    (current / "stage-compact.png").write_bytes(b"changed")
+    with pytest.raises(AssertionError):
+        compare(original, after, baseline, current)
+
+
+def test_timing_summary_only_reports_changes_larger_than_run_variation():
+    from tools.perf.benchmark_zero_desktop import summarize
+
+    def compare_runs(original, zero):
+        rows = [
+            {"mode": name, "ms": value}
+            for name, samples in (("original", original), ("zero", zero))
+            for value in samples
+        ]
+        return summarize(rows, "ms")
+
+    steady = [99, 100, 100, 100, 101]
+    quicker = compare_runs(steady, [48, 49, 50, 50, 50])
+    assert quicker["delta_pct"] == -50
+    assert quicker["original"] == {"n": 5, "median": 100, "min": 99, "max": 101}
+    assert "delta_pct" not in compare_runs(steady, [98, 99, 99, 99, 100])
+    # 即使两组中心明显分离，单组极差超过 30% 时也不能认定稳定提速。
+    assert "delta_pct" not in compare_runs(steady, [30, 30, 30, 30, 45])

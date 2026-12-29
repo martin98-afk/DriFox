@@ -17,6 +17,7 @@ from typing import Optional
 import orjson as json
 from loguru import logger
 from PyQt5.QtCore import QTimer, Qt
+from PyQt5.QtGui import QCursor
 from PyQt5.QtWidgets import QLayout, QSizePolicy, QSpacerItem, QWidget
 
 from ...utils.motion import Animations
@@ -396,10 +397,12 @@ class AttachmentInputMixin:
         if self._attach_container.isVisible() and Animations.motion_enabled():
             if turn is None:
                 turn = self._attachment_turn = AttachmentPageTurn(self._attach_container)
+            # 只让图片随上一页移出，关闭按钮和悬停框不能烘进转场。
+            for chip in self._attach_container.findChildren(AttachmentChip):
+                chip.sync_media_hover(False)
             frames = turn.capture(self._attach_layout)
         self._attachment_page = (self._attachment_page + direction) % pages
         self._rebuild_attachment_chips(media=media)
-        self._attach_layout.activate()
         if turn is not None and frames:
             turn.play(frames, direction)
 
@@ -457,7 +460,14 @@ class AttachmentInputMixin:
                 overflow_chip.previous.connect(self._previous_attachment_page)
                 self._attach_layout.addWidget(overflow_chip)
             overflow_chip.set_counts(total - size, total, page, pages)
-        self._attach_container.setVisible(bool(total))
+        tray = self._attach_container
+        tray.setVisible(bool(total))
+        if rendered != visible and tray.isVisible():
+            # 先完成补位，再按屏幕上的实际鼠标位置命中。无需等待下一次鼠标移动。
+            self._attach_layout.activate()
+            hit = tray.childAt(tray.mapFromGlobal(QCursor.pos()))
+            for chip in tray.findChildren(AttachmentChip):
+                chip.sync_media_hover(hit is chip or (hit is not None and chip.isAncestorOf(hit)))
 
     def _replace_image_attachment(self, old: str, new: str):
         if old in self._attachments:

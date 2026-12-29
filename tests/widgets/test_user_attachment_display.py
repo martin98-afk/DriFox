@@ -216,3 +216,42 @@ def test_sent_reflow(qtbot, tmp_path, monkeypatch):
             label = chip._label
             assert label.text().startswith(f"元素 {i}")
             assert label.fontMetrics().horizontalAdvance(label.text()) <= label.contentsRect().width()
+
+
+def test_file_links_keep_unreferenced_attachments_and_ignore_drag(qapp, qtbot, tmp_path):
+    from PyQt5.QtCore import QEvent, QPoint, QPointF
+    from PyQt5.QtGui import QMouseEvent
+
+    folder = str(tmp_path / "nox_controller") + "/"
+    extra = str(tmp_path / "记录.md")
+    raw = "核对 [[nox_controller]] 目录"
+    card = _card(qtbot, raw, [folder, extra], raw.replace("[[nox_controller]]", folder))
+    assert [chip.filepath for chip in card._file_chips] == [extra]
+    assert isinstance(card.viewer, PlainTextViewer)
+    assert card.viewer.get_plain_text() == "核对 nox_controller 目录"
+    opened = []
+    card._on_open_file_requested = opened.append
+    edit = card.viewer.text_edit
+    assert edit is not None
+    view, doc = edit.viewport(), edit.document()
+    assert doc is not None and view is not None
+    rect = edit.cursorRect(doc.find(chr(65532)))
+    hit = QPoint(rect.x() - 4, rect.center().y())
+    qtbot.mouseClick(view, Qt.MouseButton.LeftButton, pos=hit)
+    assert opened == [str(tmp_path / "nox_controller")]
+    qtbot.mouseClick(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ShiftModifier, pos=hit)
+    qtbot.mousePress(view, Qt.MouseButton.LeftButton, pos=hit)
+    end = QPoint(5, hit.y())
+    drag = QMouseEvent(
+        QEvent.Type.MouseMove,
+        QPointF(end),
+        Qt.MouseButton.NoButton,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    qapp.sendEvent(view, drag)
+    qtbot.mouseRelease(view, Qt.MouseButton.LeftButton, pos=end)
+    assert len(opened) == 1 and edit.textCursor().hasSelection()
+    card.viewer._copy_to_clipboard()
+    clipboard = QApplication.clipboard()
+    assert clipboard is not None and clipboard.text() == "核对 nox_controller"

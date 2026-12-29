@@ -14757,8 +14757,8 @@ class PlainTextViewer(QWidget):
         # [PERF P0] 流式增量高度基线：最后一次全量测量 setFixedSize 定型的宽度。
         # None = 宽度尚未定型（懒创建后未全量测量过），增量路径回退全量。
         self._stream_base_w = None
-        # 内联附件胶囊分段（[(文本, 附件路径或 None), ...]）；None = 纯文本。
-        # 由 MessageCard.set_input_attachments 生成，胶囊外观复用输入框的 FileMentionObject。
+        # 行内文件链接分段（[(文本, 附件路径或 None), ...]）；None = 纯文本。
+        # 由 MessageCard.set_input_attachments 生成，链接外观复用输入框的 FileMentionObject。
         self._segments = None
         self._mention_object = None
         self._init_ui()
@@ -14810,19 +14810,20 @@ class PlainTextViewer(QWidget):
         # 用户消息卡片最大高度：超出后由 QTextEdit 内部滚动条处理滚动
         self.setMaximumHeight(self.MAX_HEIGHT)
 
-    #: 气泡里胶囊文件名的最大像素宽度（输入框完整显示，气泡仍限制宽度避免顶开排版）
+    #: 气泡里行内文件名的最大像素宽度（输入框完整显示，气泡仍限制宽度避免顶开排版）
     MENTION_MAX_TEXT_WIDTH = 300
 
     def _ensure_mention_object(self):
-        """内联附件胶囊的绘制对象（复用输入框 FileMentionObject，延迟导入避免循环依赖）"""
+        """行内文件链接的绘制对象（复用输入框 FileMentionObject，延迟导入避免循环依赖）"""
         if self._mention_object is None:
             from .bottom_input_area import FileMentionObject
 
             self._mention_object = FileMentionObject(self, max_text_width=self.MENTION_MAX_TEXT_WIDTH)
+            self._mention_object.bind_viewer(self.text_edit)
         return self._mention_object
 
     def _install_mention_handler(self, doc):
-        """给文档注册内联附件胶囊处理器
+        """给文档注册行内文件链接处理器
 
         ⚠️ 文档里存在 objectType 的 U+FFFC 时，未注册 handler 的布局会直接崩溃
         （offscreen 实测 segfault），测量文档与显示文档都必须注册。
@@ -14832,25 +14833,25 @@ class PlainTextViewer(QWidget):
         doc.documentLayout().registerHandler(_FILE_MENTION_TYPE, self._ensure_mention_object())
 
     def _fill_document(self, doc):
-        """按当前内容重建文档：纯文本，或「文本 + 内联附件胶囊」分段"""
+        """按当前内容重建文档：纯文本，或「文本 + 行内文件链接」分段"""
         segments = self._segments
-        if not segments:
+        if not segments or not any(path for _, path in segments):
             doc.setPlainText(self._text)
             return
-        from .bottom_input_area import _FILE_MENTION_PATH_PROP, _FILE_MENTION_TYPE, _OBJECT_REPLACEMENT
+        from .bottom_input_area import _OBJECT_REPLACEMENT, FileMentionObject
 
-        # 首次插入胶囊前注册。显示和测量各自持有文档，但共用同一个绘制对象。
+        # 首次插入链接前注册。显示和测量各自持有文档，但共用同一个绘制对象。
         self._install_mention_handler(doc)
         doc.clear()
         cursor = QTextCursor(doc)
+        plain = QTextCharFormat()
         for text, path in segments:
             if path is None:
                 if text:
-                    cursor.insertText(text)
+                    cursor.insertText(text, plain)
             else:
-                fmt = QTextCharFormat()
-                fmt.setObjectType(_FILE_MENTION_TYPE)
-                fmt.setProperty(_FILE_MENTION_PATH_PROP, path)
+                fmt = FileMentionObject.make_format(path)
+                fmt.setToolTip(escape(path))
                 cursor.insertText(_OBJECT_REPLACEMENT, fmt)
 
     def _apply_text_style(self):
@@ -15002,7 +15003,7 @@ class PlainTextViewer(QWidget):
 
     def set_text(self, text: str, segments=None):
         """设置正文。segments 非空时为分段列表 [(文本, 附件路径或 None), ...]，
-        路径项渲染为内联附件胶囊（与输入框同款），text 仍是纯文本口径。"""
+        路径项渲染为行内文件链接（与输入框同款），text 仍是纯文本口径。"""
         self._text = text
         self._segments = segments
         self._natural_measure = None
@@ -15377,10 +15378,10 @@ class PlainTextViewer(QWidget):
         clipboard.setText(getattr(self, "attachment_copy_text", self._text))
 
     def _expand_selected_mentions(self, text: str, cursor) -> str:
-        """选中文本里的内联附件胶囊（U+FFFC）展开为文件名，避免复制出替换字符"""
+        """选中文本里的行内文件链接（U+FFFC）展开为文件名，避免复制出替换字符"""
         if "\ufffc" not in text:
             return text
-        from .bottom_input_area import _FILE_MENTION_PATH_PROP, _FILE_MENTION_TYPE
+        from .bottom_input_area import _FILE_MENTION_PATH_PROP, _FILE_MENTION_TYPE, _mention_basename
 
         doc = cursor.document()
         start, end = cursor.selectionStart(), cursor.selectionEnd()
@@ -15394,7 +15395,7 @@ class PlainTextViewer(QWidget):
                     pos = frag.position()
                     if start <= pos < end:
                         path = frag.charFormat().stringProperty(_FILE_MENTION_PATH_PROP) or ""
-                        names.append(os.path.basename(path) or path)
+                        names.append(_mention_basename(path) or path)
                 it += 1
             block = block.next()
         for name in names:

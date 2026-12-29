@@ -8,16 +8,28 @@ import re
 import time
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
+from itertools import islice
 from typing import Any, cast
 
 from PyQt5.QtCore import QEvent, QRectF, Qt, QTimer, QVariantAnimation, pyqtBoundSignal, pyqtSignal
 from PyQt5.QtGui import QColor, QIcon, QKeyEvent, QKeySequence, QPainter, QTextCharFormat, QTextCursor, QTextDocument
-from PyQt5.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QLineEdit, QSizePolicy, QTextEdit
+from PyQt5.QtWidgets import (
+    QApplication,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QSizePolicy,
+    QStyle,
+    QStyleOption,
+    QTextEdit,
+)
 
 from ..qt.controls import LineEdit
 from ..utils.design_tokens import Animations, Colors, font_size_css, qcolor_from_token
 from ..utils.motion import retarget
 from ..utils.appearance import get_icon
+from .choice_list import draw_search_track
 from .composer_buttons import ComposerButton
 
 
@@ -361,16 +373,7 @@ class _MatchCount(QLabel):
         if not self._progress:
             return
         painter = QPainter(surface)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.setPen(Qt.PenStyle.NoPen)
-        accent = qcolor_from_token(Colors.TEXT_ACCENT)
-        accent.setAlpha(38)
-        painter.setBrush(accent)
-        painter.drawRoundedRect(track, 1, 1)
-        accent.setAlpha(220)
-        painter.setBrush(accent)
-        track.setWidth(max(2, track.width() * self._progress))
-        painter.drawRoundedRect(track, 1, 1)
+        draw_search_track(painter, track, self._progress)
         painter.end()
 
 
@@ -439,7 +442,13 @@ class MessageSearchBar(QFrame):
         self.setObjectName("messageSearchBar")
         # QOpenGLWidget/Servo 共享纹理可能盖住普通 QWidget 子项。作为宿主拥有的
         # Tool 窗口显示，确保搜索栏始终浮在消息卡片渲染表面之上。
-        self.setWindowFlags(Qt.WindowFlags(Qt.WindowType.Tool) | Qt.WindowType.FramelessWindowHint)
+        # 圆角之外透出消息列表，避免系统给无边框 Tool 再描一圈矩形阴影。
+        self.setWindowFlags(
+            Qt.WindowFlags(Qt.WindowType.Tool)
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.NoDropShadowWindowHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.setFixedHeight(42)
         self.setMinimumWidth(180)
@@ -541,7 +550,12 @@ class MessageSearchBar(QFrame):
         return QRectF(self._steps.x() + 4, self.height() - 5, self._steps.width() - 8, 2)
 
     def paintEvent(self, a0):
-        super().paintEvent(a0)
+        # 透明顶层窗口不会自动填充样式表背景，显式绘制同一份圆角底和边框。
+        option = QStyleOption()
+        option.initFrom(self)
+        painter = QPainter(self)
+        self.style().drawPrimitive(QStyle.PE_Widget, option, painter, self)
+        painter.end()
         # 计数放不下时，方向键下方仍保留当前位置。与常规布局共用一条进度。
         if self.result_label.isHidden():
             self.result_label.paint_track(self, self._compact_track())
@@ -731,8 +745,30 @@ class MessageSearchBar(QFrame):
         )
 
 
-def search_highlight_script(query: str, index: int, tool_call_id: str | int | None = None) -> str:
-    return f"{_SEARCH_JS}({json.dumps(query)}, {index}, {json.dumps(tool_call_id)})"
+def _tool_match_excerpt(text: str, query: str, index: int) -> tuple[str, str, str] | None:
+    """只传当前命中附近的原文，供单行工具或截短的结果预览补显。"""
+    if not text or not query or index < 0:
+        return None
+    literal = _literal_find_source(text, query) if index > 512 else None
+    start, skipped = _match_start(*literal, index) if literal else (0, 0)
+    matches = re.compile(re.escape(query), re.IGNORECASE).finditer(text, start)
+    match = next(islice(matches, index - skipped, None), None)
+    if match is None:
+        return None
+    left, right = match.span()
+    # 多行日志只留相邻行，切换命中时不会额外撑开几屏。
+    before = "\n".join(text[max(0, left - 80) : left].rsplit("\n", 2)[-2:])
+    after = "\n".join(text[right : right + 80].split("\n", 2)[:2])
+    if len(before) < left:
+        before = "…" + before
+    if right + len(after) < len(text):
+        after += "…"
+    return before, match.group(), after
+
+
+def search_highlight_script(query: str, index: int, tool_call_id: str | int | None = None, tool_text: str = "") -> str:
+    excerpt = _tool_match_excerpt(tool_text, query, index) if tool_call_id is not None else None
+    return f"{_SEARCH_JS}({json.dumps(query)}, {index}, {json.dumps(tool_call_id)}, {json.dumps(excerpt)})"
 
 
 # 正式卡片随骨架加载，避免首次查找时插入样式表使整篇重新计算样式。
@@ -743,13 +779,22 @@ FIND_COLORS_CSS = (
 )
 
 
-_SEARCH_JS = r"""((q, index, toolId) => {
+_SEARCH_JS = r"""((q, index, toolId, excerpt) => {
     const root = document.body;
     if (!root) return null;
+    if (root._dfxFindExcerpt) {
+        root._dfxFindExcerpt.remove();
+        delete root._dfxFindExcerpt;
+        if (typeof reportGroupHeightAfterLayout === 'function') reportGroupHeightAfterLayout();
+    }
     function position(mark) {
         reveal(mark);
         mark.scrollIntoView?.({block: 'center'});
-        return mark.getBoundingClientRect().top;
+        // 整卡模式下，Servo 可能用负的 body.top 只绘制当前一段。
+        // Qt 需要相对整张 viewer 的距离，内层代码块自己的滚动仍计入落点。
+        const top = mark.getBoundingClientRect().top;
+        return document.documentElement.classList.contains('dfx-full-card')
+            ? top - root.getBoundingClientRect().top : top;
     }
     function highlight(mark, selected) {
         if (!mark.hasAttribute('data-dfx-find-whole')) {
@@ -843,12 +888,33 @@ _SEARCH_JS = r"""((q, index, toolId) => {
         }
     }
 
+    // 工具结果可能只渲染了标题或开头。已加载的正文优先，只有当前项缺失时才补一段纯文本。
+    function showExcerpt() {
+        if (!target || !excerpt) return null;
+        const line = document.createElement('div');
+        line.className = 'dfx-find-excerpt';
+        line.style.cssText = 'margin:4px 10px 8px;padding:6px 10px;background:var(--panel-soft);'
+            + 'border-radius:6px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere';
+        const mark = document.createElement('mark');
+        mark.style.color = '#1f2937';
+        mark.textContent = excerpt[1];
+        highlight(mark, true);
+        line.append(excerpt[0], mark, excerpt[2]);
+        const body = target.querySelector('.cm-collapsible__body,.tool-block__body');
+        if (body) body.append(line);
+        else target.after(line);
+        root._dfxFindExcerpt = line;
+        return position(mark);
+    }
+
     // 同一个段落内允许跨链接、强调和代码着色节点，块之间不能拼出命中。
     const re = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     let node, lastBlock, text = '';
     const parts = [];
-    const skipSelector = 'script,style,button,textarea,input,summary,.tool-block__header,.args-key,[aria-hidden="true"]';
+    // 索引只统计消息正文和工具结果，思考和操作标题不能占用正文的命中序号。
+    const skipSelector = 'script,style,button,textarea,input,summary,.tool-block__header,.args-key,[aria-hidden="true"],'
+        + '[data-block-kind="reasoning"],.think-block,.think-compact,.tool-body-heading,.tool-result-title,.tool-result-preview';
     const blocks = new Set(['P','DIV','LI','TD','TH','PRE','H1','H2','H3','H4','H5','H6','BLOCKQUOTE']);
     const skip = new Set(), tools = new Map(), results = new Set(), args = new Set();
     const seen = new Set();
@@ -906,7 +972,7 @@ _SEARCH_JS = r"""((q, index, toolId) => {
     // 常见单字在长日志里可能出现数万次。仅构造一小段标记，仍逐项计数，
     // 当前项跨越多个内联元素时，保留其所有片段。
     let count = 0, painted = 0, active = null, match = re.exec(text);
-    if (!match) return null;
+    if (!match) return showExcerpt();
     let first = Math.max(0, index - 128), headCount = 0;
     // 单段日志首尾回绕时复用同一批标记。总数仍限 256，工具及跨节点命中按连续片段处理。
     if (parts.length === 1 && !target && parts[0].eligible) {
@@ -1030,5 +1096,5 @@ _SEARCH_JS = r"""((q, index, toolId) => {
         });
         root._dfxFindWindow = {query:q, tool:toolId, hits, marks, current:hits.get(index) || null, observer, plain};
     }
-    return active ? position(active) : null;
+    return active ? position(active) : showExcerpt();
 })""".replace("__DFX_FIND_COLORS__", json.dumps(FIND_COLORS_CSS))

@@ -36,6 +36,7 @@ from PyQt5.QtCore import (
     QPointF,
     QRect,
     QRectF,
+    QRegularExpression,
     QSize,
     QSizeF,
     Qt,
@@ -115,6 +116,8 @@ TEXT_MAX_BYTES = 1024 * 1024  # 超过只读前 1MB
 
 # 查找栏匹配数上限：极多的匹配逐条建 ExtraSelection 会拖慢输入响应
 _FIND_MAX_HITS = 1000
+# 单行长日志若不折行，Qt 在每次移动光标时都要绘制整行。
+_AUTO_WRAP_CHARS = 16 * 1024
 # 编辑入口快捷键：mac 用 ⌘E（Ctrl+E 是系统 emacs 行尾绑定）
 _EDIT_KEY = "Meta+E" if sys.platform == "darwin" else "Ctrl+E"
 _EDIT_KEY_HINT = "⌘E" if sys.platform == "darwin" else "Ctrl+E"
@@ -514,6 +517,7 @@ class _CodeView(QPlainTextEdit):
         super().__init__(parent)
         self.setReadOnly(True)
         self.setLineWrapMode(QPlainTextEdit.NoWrap)
+        self._manual_wrap = False
         self.setFrameShape(QFrame.NoFrame)
         self.setUndoRedoEnabled(False)
         self.setCursorWidth(1)
@@ -857,6 +861,11 @@ class _CodeView(QPlainTextEdit):
         self._highlighter.clear(replacing_text=True)
         self._diff_mode = False  # 新文件一律回源码态，差异由调用方随后投递
         self._applied_blocks = set()  # setPlainText 抹掉全部块格式
+        # 只改显示，不插入换行符。用户手动切换后，同一预览面板始终沿用其选择。
+        if not self._manual_wrap:
+            long_line = len(text) >= _AUTO_WRAP_CHARS and any(len(line) >= _AUTO_WRAP_CHARS for line in text.splitlines())
+            if long_line != self.wrap_enabled():
+                self.setLineWrapMode(QPlainTextEdit.WidgetWidth if long_line else QPlainTextEdit.NoWrap)
         self.setPlainText(text)
         self.moveCursor(QTextCursor.Start)
         self._update_gutter_width()
@@ -946,6 +955,7 @@ class _CodeView(QPlainTextEdit):
     # ── 换行 / 字号 ──
 
     def set_wrap(self, enabled: bool) -> None:
+        self._manual_wrap = True
         self.setLineWrapMode(QPlainTextEdit.WidgetWidth if enabled else QPlainTextEdit.NoWrap)
 
     def wrap_enabled(self) -> bool:
@@ -1307,13 +1317,13 @@ class _FindBar(QFrame):
         self._prev_btn = TransparentToolButton(self)
         self._prev_btn.setFixedSize(24, 24)
         self._prev_btn.setAccessibleName("上一个匹配项")
-        self._prev_btn.setToolTip("上一个（↑ / Shift+Enter）")
+        self._prev_btn.setToolTip("上一个（↑ / Shift+Enter / Shift+F3）")
         self._prev_btn.clicked.connect(lambda *_: self.step_requested.emit(-1))
 
         self._next_btn = TransparentToolButton(self)
         self._next_btn.setFixedSize(24, 24)
         self._next_btn.setAccessibleName("下一个匹配项")
-        self._next_btn.setToolTip("下一个（↓）" if confirm else "下一个（↓ / Enter）")
+        self._next_btn.setToolTip("下一个（↓ / F3）" if confirm else "下一个（↓ / Enter / F3）")
         self._next_btn.clicked.connect(lambda *_: self.step_requested.emit(1))
 
         self._close_btn = TransparentToolButton(self)
@@ -1349,7 +1359,9 @@ class _FindBar(QFrame):
         if pending:
             label = label + "…" if total else "…"
             digits += 1
-        self._edit.set_feedback(label, description or status, digits=digits)
+        self._edit.set_feedback(
+            label, description or status, digits=digits, progress=(current + 1) / total if total > 1 else 0.0
+        )
         self._prev_btn.setEnabled(total > 1 or pending)
         self._next_btn.setEnabled(total > 1 or pending)
 
@@ -1361,7 +1373,11 @@ class _FindBar(QFrame):
     def eventFilter(self, obj, event):  # noqa: N802
         if obj is self._edit and event.type() == QEvent.Type.KeyPress:
             key = event.key()
-            shift = event.modifiers() & Qt.KeyboardModifier.ShiftModifier
+            mods = event.modifiers()
+            shift = mods & Qt.KeyboardModifier.ShiftModifier
+            if key == Qt.Key.Key_F3 and mods in (Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.ShiftModifier):
+                self.step_requested.emit(-1 if shift else 1)
+                return True
             if self._confirm and key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not shift:
                 return False  # QLineEdit.returnPressed 确认当前文件
             if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Up, Qt.Key.Key_Down):
@@ -2847,7 +2863,7 @@ class FilePreviewPage(QWidget):
         self._text_meta: dict = {}
         self._edit_mode = False
         self._edit_allowed = True
-        self._find_ranges: list[QTextEdit.ExtraSelection] = []
+        self._find_ranges: list[tuple[int, int]] = []
         self._find_window = (0, 0)
         self._find_truncated = False
         self._find_index = -1
@@ -3031,7 +3047,10 @@ class FilePreviewPage(QWidget):
                 self._md_token += 1
                 QTimer.singleShot(0, lambda t=self._md_token: self._render_md_async(t))
                 return True
+            previous_wrap = self._code_view.wrap_enabled()
             language, skipped = self._code_view.set_source(path, text)
+            if previous_wrap != self._code_view.wrap_enabled():
+                self._refresh_control_icons()
             self._content.setCurrentIndex(_PAGE_TEXT)
             self._sync_highlight_button(language, skipped)
             self._set_hint(self._compose_hint(hint, skipped))
@@ -3384,29 +3403,55 @@ class FilePreviewPage(QWidget):
         return tint
 
     def _scroll_find(self, *_args) -> None:
-        if len(self._find_ranges) > 128:
+        if len(self._find_ranges) > 128 and not self._find_timer.isActive():
             self._show_find_highlights()
 
+    def _find_cursor(self, index: int) -> QTextCursor:
+        start, end = self._find_ranges[index]
+        cursor = QTextCursor(self._code_view.document())
+        cursor.setPosition(start)
+        cursor.setPosition(end, QTextCursor.KeepAnchor)
+        return cursor
+
+    def _find_visible_span(self) -> tuple[int, int]:
+        """按屏幕上的位置取范围。单行日志可能比视口宽几百倍，换行后也仍只有一个块。"""
+        view = self._code_view
+        viewport = view.viewport().rect()
+        first = view.firstVisibleBlock()
+        # 复用长行的字形排版，重排与编辑仍由 Qt 负责失效。普通行不占用缓存。
+        if first.length() >= _AUTO_WRAP_CHARS:
+            first.layout().setCacheEnabled(True)
+        last = view.cursorForPosition(viewport.bottomRight()).block()
+        left, right = first.position(), last.position() + last.length()
+        if view.wrap_enabled() or first == last:
+            # 未换行时视口底部可能全是空白，用首行中部的纵坐标，避免 Qt 返回文档末尾。
+            y = min(view.fontMetrics().height() // 2, viewport.bottom())
+            bottom = viewport.bottom() if view.wrap_enabled() else y
+            left = view.cursorForPosition(QPoint(0, y)).position()
+            right = view.cursorForPosition(QPoint(viewport.right(), bottom)).position()
+            left, right = sorted((left, right))
+        hits = self._find_ranges
+        # 左边界可能落在某个命中内部。
+        return max(0, bisect_left(hits, (left,)) - 1), bisect_left(hits, (right + 1,))
+
     def _show_find_highlights(self, *, force: bool = False) -> None:
-        # Qt 比较选区时会遍历上一次的列表。只投递可见行和上下各 32 个匹配，
-        # 避免每次按键或滚动都交给 Qt 比较上千项。
         hits = self._find_ranges
         view = self._code_view
         start, stop = 0, len(hits)
-        if stop > 128 and view.isVisible():
-            first = view.firstVisibleBlock()
-            last = view.cursorForPosition(view.viewport().rect().bottomRight()).block()
-
-            def position(hit):
-                return hit.cursor.selectionStart()
-
-            lo = bisect_left(hits, first.position(), key=position)
-            hi = bisect_left(hits, last.position() + last.length(), key=position)
+        if stop > 128:
+            lo, hi = self._find_visible_span()
             if not force and self._find_window[0] <= lo and hi <= self._find_window[1]:
                 return
-            start, stop = max(0, lo - 32), min(stop, hi + 32)
+            start, stop = max(0, lo - 8), min(stop, hi + 8)
         self._find_window = (start, stop)
-        view.setExtraSelections(hits[start:stop])
+        current, normal = self._find_tint(True), self._find_tint(False)
+        selections = []
+        for i in range(start, stop):
+            selection = QTextEdit.ExtraSelection()
+            selection.cursor = self._find_cursor(i)
+            selection.format.setBackground(current if i == self._find_index else normal)
+            selections.append(selection)
+        view.setExtraSelections(selections)
 
     def _refresh_find(self) -> None:
         if self._find_bar.isHidden():
@@ -3417,22 +3462,14 @@ class FilePreviewPage(QWidget):
         self._find_truncated = False
         ranges = []
         if query and doc is not None:
-            total = doc.characterCount()
-            pos = 0
-            normal = self._find_tint(False)
-            while pos < total:
-                cursor = doc.find(query, pos)
-                if cursor.isNull() or cursor.selectionEnd() <= pos:
-                    break
-                if len(ranges) == _FIND_MAX_HITS:
-                    self._find_truncated = True
-                    break
-                # 保留 Qt 找到的游标（含 UTF-16 偏移），上下项切换不再重建全部选区。
-                selection = QTextEdit.ExtraSelection()
-                selection.cursor = cursor
-                selection.format.setBackground(normal)
-                ranges.append(selection)
-                pos = cursor.selectionEnd()
+            # 与 QTextDocument.find 一样按字面量忽略大小写，NBSP 当普通空格。
+            # Qt 正则直接返回 UTF-16 偏移，避免逐命中重复扫描长行、提前排版屏外游标。
+            literal = QRegularExpression(QRegularExpression.escape(query), QRegularExpression.CaseInsensitiveOption)
+            matches = literal.globalMatch(doc.toRawText().replace("\u00a0", " "))
+            while matches.hasNext() and len(ranges) < _FIND_MAX_HITS:
+                match = matches.next()
+                ranges.append((match.capturedStart(), match.capturedEnd()))
+            self._find_truncated = matches.hasNext()
         self._find_ranges = ranges
         if not ranges:
             self._find_index = -1
@@ -3445,7 +3482,6 @@ class FilePreviewPage(QWidget):
             self._refresh_find()
         if not self._find_ranges:
             return
-        self._find_ranges[self._find_index].format.setBackground(self._find_tint(False))
         self._find_index = (self._find_index + step) % len(self._find_ranges)
         self._select_find_match()
 
@@ -3455,9 +3491,7 @@ class FilePreviewPage(QWidget):
         if not total:
             self._code_view.setExtraSelections([])
             return
-        selection = self._find_ranges[self._find_index]
-        selection.format.setBackground(self._find_tint(True))
-        self._code_view.setTextCursor(selection.cursor)
+        self._code_view.setTextCursor(self._find_cursor(self._find_index))
         self._code_view.ensureCursorVisible()
         self._show_find_highlights(force=True)
 
@@ -3583,9 +3617,6 @@ class FilePreviewPage(QWidget):
         )
         self._find_bar.apply_theme(text_color, secondary, border, family, self._font_size)
         if accent_changed and self._find_ranges:
-            current, normal = self._find_tint(True), self._find_tint(False)
-            for index, selection in enumerate(self._find_ranges):
-                selection.format.setBackground(current if index == self._find_index else normal)
             self._show_find_highlights(force=True)
         # markdown 渲染视图：字体/颜色跟主题；文档内联字体是 setMarkdown 时固化的，
         # 主题切换需要重渲染才算真正生效
@@ -3616,7 +3647,9 @@ class FilePreviewPage(QWidget):
         accent = self._accent_color
         inactive = self._secondary_color
         try:
-            self._wrap_btn.setIcon(icons.WRAP_TEXT.icon(color=accent if self._code_view.wrap_enabled() else inactive))
+            wrapping = self._code_view.wrap_enabled()
+            self._wrap_btn.setIcon(icons.WRAP_TEXT.icon(color=accent if wrapping else inactive))
+            self._wrap_btn.setToolTip(f"自动换行：{'开' if wrapping else '关'}（点击切换）")
         except Exception:
             pass
         try:
@@ -3773,6 +3806,8 @@ class FilePreviewPage(QWidget):
         self._code_view.document().contentsChanged.connect(self._on_document_changed)
         self._code_view.verticalScrollBar().valueChanged.connect(self._scroll_find)
         self._code_view.verticalScrollBar().rangeChanged.connect(self._scroll_find)
+        self._code_view.horizontalScrollBar().valueChanged.connect(self._scroll_find)
+        self._code_view.horizontalScrollBar().rangeChanged.connect(self._scroll_find)
 
         # 快捷键：⌘/Ctrl+F 查找、⌘/Ctrl+S 保存、⌘/Ctrl+E 编辑切换
         self._find_sc = QShortcut(QKeySequence.Find, self)
@@ -3866,8 +3901,7 @@ class FilePreviewPage(QWidget):
 
     def _on_toggle_wrap(self) -> None:
         self._code_view.set_wrap(not self._code_view.wrap_enabled())
-        on = self._code_view.wrap_enabled()
-        self._wrap_btn.setToolTip(f"自动换行：{'开' if on else '关'}（点击切换）")
+        self._scroll_find()
         self._refresh_control_icons()
 
     def _on_toggle_highlight(self) -> None:

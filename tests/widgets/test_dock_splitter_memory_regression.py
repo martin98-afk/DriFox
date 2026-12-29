@@ -32,10 +32,11 @@ if _REPO_ROOT not in sys.path:
 from PyQt5.QtCore import QCoreApplication, QEventLoop, QSize, Qt, QTimer
 from PyQt5.QtWidgets import QApplication, QSplitter, QVBoxLayout, QWidget
 
-QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
-# ⚠ 必须持有 QApplication 引用：无引用时 Python GC 会销毁 C++ 实例，
-# 后续字体/样式操作直接 0xC0000409 崩溃
-app = QApplication(["test"])
+# 同一进程只能有一个 QApplication。保留强引用，避免退出时重复销毁 Qt 对象。
+app = QApplication.instance()
+if app is None:
+    QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
+    app = QApplication(["test"])
 
 from plugins.qt_frontend.widgets.cards.card_container import CardContainer
 from plugins.qt_frontend.widgets.cards.card_manager import CardManager, ContainerType

@@ -42,6 +42,7 @@ def verify(
     backend_python: str = "",
     scenario=None,
     scenario_timeout: int = 65,
+    application_root: Path | None = None,
 ):
     if zero_preview and (not scenario or zero_desktop):
         raise ValueError("隔离预览仅用于独立的空配置验收")
@@ -52,9 +53,11 @@ def verify(
     with tempfile.TemporaryDirectory(prefix="drifox-zero-") as directory, ExitStack() as stack:
         root = Path(directory).resolve()
         ignore = shutil.ignore_patterns("__pycache__", "*.pyc", ".git", "node_modules", ".pytest_cache")
-        shutil.copytree(project / "plugins", root / "plugins", ignore=ignore)
+        application = application_root or project
+        shutil.copytree(application / "plugins", root / "plugins", ignore=ignore)
         shutil.copytree(project / "drifox-zero/drifox_zero", root / "drifox_zero", ignore=ignore)
-        for file in ("main.py", "tools/eol_guard.py", "tools/verify_zero_reload.py"):
+        shutil.copy2(application / "main.py", root / "main.py")
+        for file in ("tools/eol_guard.py", "tools/verify_zero_reload.py"):
             (root / file).parent.mkdir(exist_ok=True)
             shutil.copy2(project / file, root / file)
         if (project / "native/bin").is_dir():
@@ -137,6 +140,8 @@ def verify(
             command.append("--zero-preview")
         elif zero_desktop:
             command.append("--zero-desktop")
+        if scenario:
+            env["DRIFOX_VERIFY_START_NS"] = str(time.perf_counter_ns())
         run = subprocess.run(
             command,
             env=env,

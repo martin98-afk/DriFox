@@ -142,8 +142,8 @@ def test_event_filter_mouse_press_hides_tooltip(qtbot):
     """
     from unittest.mock import patch as _patch
 
-    from PyQt5.QtCore import QEvent
-    from PyQt5.QtWidgets import QApplication, QPushButton
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtWidgets import QPushButton
 
     from plugins.qt_frontend.widgets.simple_hover_tooltip import _filters, install_hover_tooltip
 
@@ -157,7 +157,8 @@ def test_event_filter_mouse_press_hides_tooltip(qtbot):
         _patch.object(f, "_hide") as m_hide,
         _patch.object(f, "_timer") as m_timer,
     ):
-        QApplication.sendEvent(btn, QEvent(QEvent.MouseButtonPress))
+        qtbot.mousePress(btn, Qt.LeftButton)
+    qtbot.mouseRelease(btn, Qt.LeftButton)
     m_hide.assert_called(), "MouseButtonPress 应触发 _hide（tooltip 收起）"
     m_timer.stop.assert_called(), "MouseButtonPress 应停止 hover 计时"
 
@@ -166,7 +167,7 @@ def test_event_filter_mouse_press_hides_tooltip(qtbot):
         _patch.object(f, "_hide") as m_hide2,
         _patch.object(f, "_timer") as m_timer2,
     ):
-        QApplication.sendEvent(btn, QEvent(QEvent.MouseButtonDblClick))
+        qtbot.mouseDClick(btn, Qt.LeftButton)
     m_hide2.assert_called(), "MouseButtonDblClick 应触发 _hide"
     m_timer2.stop.assert_called()
 

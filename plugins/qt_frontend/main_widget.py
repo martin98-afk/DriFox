@@ -4112,6 +4112,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         bar = getattr(self, "_message_search_bar", None)
         if bar is not None:
             bar.reset_search()
+        if (margins := self.__dict__.pop("_message_search_margins", None)) is not None:
+            self.chat_layout.setContentsMargins(margins)
         self._message_search_query = ""
         self._message_search_hits = []
         self._message_search_hit_index = -1
@@ -4214,6 +4216,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             except RuntimeError:
                 pass  # 已被虚拟滚动回收
         self._message_search_active_card = target
+        # 第一条消息上方没有可滚动的空间，需给悬浮搜索栏留出位置，否则命中会被挡住。
+        if batch_index == 0 and isinstance(target, MessageCard) and bar is not None and bar.isVisible():
+            if "_message_search_margins" not in self.__dict__:
+                margins = self._message_search_margins = self.chat_layout.contentsMargins()
+                self.chat_layout.setContentsMargins(
+                    margins.left(), margins.top() + bar.height() + 6, margins.right(), margins.bottom()
+                )
         # 回复已经露出时保留当前视口，等正文返回位置再决定是否滚动。
         # 同一卡片连续定位也不必重新挂载跳转定时器。
         if role == "user" or target is not self.__dict__.get("_jump_reading_card"):
@@ -4225,12 +4234,22 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._start_question_card_jump(target, offset=offset)
         target.ensure_rendered()
         hit_message = batch[message_index]
-        tool_call_id = hit_message.get("tool_call_id") if hit_message.get("role") == "tool" else None
+        tool_call_id = None
+        tool_text = ""
+        if hit_message.get("role") == "tool":
+            from .widgets.message_search import searchable_message_text
+
+            tool_text = searchable_message_text(hit_message)
+            # 旧会话可能没有调用 ID，按本条回复里的工具顺序定位。
+            tool_call_id = hit_message.get("tool_call_id") or sum(
+                message.get("role") == "tool" for message in batch[:message_index]
+            )
         target.apply_search_highlight(
             query,
             scroll=True,
             occurrence_index=occurrence,
             tool_call_id=tool_call_id,
+            tool_text=tool_text,
             on_position=lambda y, jump_target=target: self._position_search_match(jump_target, y),
         )
 
@@ -13956,7 +13975,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
         self._welcome_layout_active = active
         if active:
-            self._welcome_footer.prepare(home=not base_state.get("welcome_plugin_tab", ""))
+            self._welcome_footer.prepare(home=self._initial_welcome_mode() == "sessions")
         else:
             self._welcome_footer.detach()
         self._place_branch_widget()
@@ -14187,6 +14206,17 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     self.chat_layout.removeWidget(widget)
                     widget.hide()
 
+    @staticmethod
+    def _initial_welcome_mode() -> str:
+        """首页布局、缓存复用和建卡按同一套有效页签选择，保留暂时卸载的插件偏好。"""
+        saved = base_settings().welcome_mode.value
+        preferred = base_state.get("welcome_plugin_tab", "")
+        if not preferred:
+            return saved
+        from .ui_plugin_registry import UIPluginRegistry
+
+        return resolve_initial_welcome_mode(saved, preferred, UIPluginRegistry.get_instance().get_welcome_tabs())
+
     def _can_restore_native_home(self) -> bool:
         """只复用已从消息列表摘下的原生首页。插件或页签设置变动后重新建卡。"""
         card = self.__dict__.get("_welcome_card_cache", {}).get(self._window_id)
@@ -14197,8 +14227,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             and card.isHidden()
             and self.chat_layout.indexOf(card) < 0
             and card._welcome_home
-            and not base_state.get("welcome_plugin_tab", "")
-            and base_settings().welcome_mode.value == "sessions"
+            and self._initial_welcome_mode() == "sessions"
         )
 
     def _can_keep_project_home(self) -> bool:
@@ -17233,22 +17262,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         agent_name = agent.name if agent else ""
         agent_desc = agent.description if agent else ""
 
-        from .dependencies import base_settings
-
-        from .ui_plugin_registry import UIPluginRegistry
-
-        cfg = base_settings()
-        welcome_mode = resolve_initial_welcome_mode(
-            cfg.welcome_mode.value,
-            base_state.get("welcome_plugin_tab", ""),
-            UIPluginRegistry.get_instance().get_welcome_tabs(),
-        )
-
         welcome_card = create_welcome_card(
             self,
             agent_name,
             agent_desc,
-            mode=welcome_mode,
+            mode=self._initial_welcome_mode(),
             context_provider=self._build_ui_context,
         )
         welcome_card._is_welcome = True
@@ -23730,7 +23748,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             input_area._suppress_slash_trigger = target.strip().startswith("/")
             input_area.set_attachment_sync_enabled(False)
             try:
-                input_area.setPlainText(target)
+                getattr(input_area, "restore_draft_text", input_area.setPlainText)(target)
                 # 附件栏随会话切换（附件按草稿 key 缓存，空则清空）
                 if current_atts != target_atts:
                     self._attachments = list(target_atts)

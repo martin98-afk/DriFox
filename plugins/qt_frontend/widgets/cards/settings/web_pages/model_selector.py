@@ -80,6 +80,15 @@ header { display:grid; align-items:center; height:2.6em; border-bottom:1px solid
 #count { font-size:.73em; padding:1px 7px; background:var(--band); border-radius:8px;
   font-variant-numeric:tabular-nums; transition:background-color var(--hover-ms) ease-out,color var(--hover-ms) ease-out }
 #count.filtered { color:var(--blue); background:var(--picked) }
+/* 仅在标题栏有足够空间时显示。按钮不改变选中值，价格列保持原位。 */
+#locate { display:inline-flex; align-items:center; gap:4px; padding:0 6px; height:2em;
+  font-size:.8em; font-weight:500; color:var(--muted); flex:none;
+  transition:background-color var(--hover-ms) ease-out,color var(--hover-ms) ease-out }
+#locate:is(:hover,:focus-visible) { color:var(--blue); background:var(--picked) }
+#locate svg { transition:transform var(--hover-ms) ease-out }
+#locate:active svg { transform:scale(.82) }
+#locate svg path { stroke:var(--blue) }
+#locate.icon-only span, #locate.no-space { display:none }
 #unit { margin-left:auto; padding-right:6px; font-size:.78em; color:var(--muted); white-space:nowrap }
 #list { min-height:0; flex:0 0 auto; max-height:368px; overflow-y:auto; overflow-x:hidden; padding:0 }
 .group,#pinned { gap:6px; font-weight:600; min-height:2.3em; padding:2px var(--pad) }
@@ -126,6 +135,7 @@ header { display:grid; align-items:center; height:2.6em; border-bottom:1px solid
 .model[aria-selected=true] .price,.model[aria-selected=true] .badge { color:var(--blue) }
 .name { padding-right:6px; font-size:1em; overflow:hidden; white-space:nowrap }
 .name .text { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.tight .model[aria-selected=true] .name { font-weight:normal }
 .tick,.info,#clear,#close { justify-content:center; flex:none; color:var(--muted) }
 .tick { width:var(--indent); color:var(--blue) }
 .tick svg path { stroke:var(--blue) }
@@ -321,7 +331,8 @@ body.in-params > #list { pointer-events:none }
 
 _BODY = """<body>
 <header>
-  <div id="title">选择模型<span id="count"></span><span id="unit">$/M</span></div>
+  <div id="title">选择模型<span id="count"></span>
+    <button id="locate" hidden><span>当前</span></button><span id="unit">$/M</span></div>
   <button id="pinned" hidden></button>
   <span class="price" title="输入 $/M">输入</span><span class="price" title="输出 $/M">输出</span>
   <span class="price" title="缓存读 $/M">缓存读</span>
@@ -361,6 +372,7 @@ const paths = {
     'M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4',
     'M12 5v13', 'M9.2 9.4c.7.3 1.2.9 1.3 1.7', 'M14.8 9.4c-.7.3-1.2.9-1.3 1.7'],
   level:'M5 19v-5M11 19V9M17 19V4',
+  locate:'M12 2v4m0 12v4M2 12h4m12 0h4M20 12a8 8 0 1 1-16 0 8 8 0 0 1 16 0M14 12a2 2 0 1 1-4 0 2 2 0 0 1 4 0',
   back:'M15 5l-7 7 7 7',
   image:'M5 3h14q2 0 2 2v14q0 2-2 2H5q-2 0-2-2V5q0-2 2-2M3 17l5-5 4 4 4-6 5 6M9 8a1 1 0 1 1-2 0 1 1 0 1 1 2 0'
 };
@@ -388,6 +400,8 @@ function icon(node, key) {
 }
 icon(byId('add'),'plus'); icon(byId('params'),'sliders'); icon(input.parentNode,'search');
 icon(byId('clear'),'close'); icon(byId('close'),'close');
+const locate = byId('locate');
+icon(locate,'locate');
 icon(byId('pback'),'back'); icon(byId('pclose'),'close');
 function add(parent, tag, cls, text) {
   const node = document.createElement(tag);
@@ -430,6 +444,10 @@ function reportHeight() {
 function layout(measure = true) {
   rowLayout = null;
   const width = document.body.clientWidth;
+  // 宽度不足时先收起文字，再收起按钮，给模型计数和价格单位留足空间。
+  const font = parseFloat(getComputedStyle(document.body).fontSize);
+  locate.classList.toggle('no-space', width < 318 + 15 * font);
+  locate.classList.toggle('icon-only', width < 318 + 17 * font);
   // 按像素判定：em 会随字号漂移，16px 时曾把 482 宽误判成窄档，价格列被压掉。
   document.body.classList.toggle('tight', width < 478);
   document.body.classList.toggle('compact', width < 406);
@@ -471,11 +489,12 @@ function measureRows(scrollTop) {
     const pad = Math.max(5, Math.ceil(area.height / (2 * step)));
     sections.push({g, top:box.top - area.top + scrollTop, step, pad});
   }
-  return {height:area.height, sections};
+  return {height:area.height, sections, slack:sections.length ? 3 * sections[0].step : 0};
 }
 function rowRanges(fromTop) {
   const ranges = [];
   if (fromTop) {
+    if (rowLayout) rowLayout.mountedAt = null;
     // 搜索总从顶部开始。按列表最大高度和最小字号预留一屏半，
     // 忽略分组头只会多挂几行，避免先写占位高度再逐组强制测量。
     let remaining = Math.ceil(1.5 * 368 / (2.1 * 13));
@@ -489,18 +508,17 @@ function rowRanges(fromTop) {
   }
   const scrollTop = list.scrollTop;
   if (!rowLayout) rowLayout = measureRows(scrollTop);
+  // 虚拟行等高，最少缓冲五行。按上次实际挂载位置计算累计位移，余下两行防止露白。
+  // 组边界附近也可整批复用，不逐组拆装刚进出缓冲区的行。
+  if (rowLayout.mountedAt != null && Math.abs(scrollTop - rowLayout.mountedAt) <= rowLayout.slack) return ranges;
+  rowLayout.mountedAt = scrollTop;
   for (const {g, top, step, pad} of rowLayout.sections) {
-    // 各多留约半屏。位移不超过两行时保持挂载，连续滚动按步补齐，避免攒成大批。
     const first = Math.floor((scrollTop - top) / step);
     const last = Math.ceil((scrollTop + rowLayout.height - top) / step);
     const count = g.matches.length;
     if (!g.mounted.size && (last + pad <= 0 || first - pad >= count)) continue;
-    let start = Math.min(count, Math.max(0, first - pad));
-    let end = Math.max(0, Math.min(count, last + pad));
-    if (g.range && g.range.start <= Math.max(0, first - pad + 2) && g.range.end >= Math.min(count, last + pad - 2)
-        && end > start && g.range.end - g.range.start <= last - first + 2 * pad + 1) {
-      ({start, end} = g.range);
-    } else g.range = {start, end};
+    const start = Math.min(count, Math.max(0, first - pad));
+    const end = Math.max(0, Math.min(count, last + pad));
     ranges.push({g, start, end});
   }
   return ranges;
@@ -627,7 +645,6 @@ function filter(reset, center = false) {
       if (!g.matches || g.matches.length !== matches.length) g.body.style.height = (matches.length * 2.1) + 'em';
     }
     g.matches = matches;
-    g.range = null;
     if (g.section.hidden !== !matches.length) g.section.hidden = !matches.length;
     if (g.count.textContent !== String(matches.length)) g.count.textContent = matches.length;
   }
@@ -775,10 +792,31 @@ function updateSelection(revision, ids) {
     }
   }
 }
+function syncLocate() {
+  locate.hidden = !selected || (groups.length === 1 && groups[0].rows.length <= 12);
+  const target = selected ? '定位当前模型 · ' + selected.group.head.querySelector('b').textContent
+    + ' / ' + selected.model.name : '';
+  locate.title = target;
+  locate.setAttribute('aria-label', target);
+}
+locate.onclick = () => {
+  if (!selected) return;
+  setComposing(false);
+  if (input.value || filteredInput) {
+    input.value = '';
+    filter(true, true);
+  } else {
+    if (selected.group.body.hidden) fold(selected.group);
+    reveal(selected, true);
+  }
+  point(selected, false);
+  input.focus();
+};
 window.renderPicker = function(revision, providers, reset, emptyProvider, epoch, selection, loading) {
   showEpoch = epoch;
   if (selection) {
     updateSelection(revision, selection);
+    syncLocate();
     if (!reset) return;
   }
   if (reset) { setComposing(false); input.value = ''; }
@@ -793,6 +831,7 @@ window.renderPicker = function(revision, providers, reset, emptyProvider, epoch,
     input.removeAttribute('aria-activedescendant');
     list.replaceChildren();
     groups = providers.map(build);
+    syncLocate();
     document.body.classList.toggle('setup', !groups.length);
     document.body.classList.toggle('create-provider', !groups.length && !emptyProvider && !loading);
     if (!groups.length) { setComposing(false); input.value = ''; }

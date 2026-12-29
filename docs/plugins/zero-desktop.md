@@ -18,9 +18,15 @@
 2. 装配插件仅在 `system_services.uses` 声明 `frontend.desktop`、`desktop.runtime`。它不导入 Qt、模型、存储或宿主单例。任一契约没有实现都会在构造窗口前报错。原入口和新入口共用同一套实现，原入口继续由 Qt 启动。
 3. `qt_frontend` 实现 `frontend.desktop`，持有事件循环、真实主窗口、分帧调度和回收。首个会话直接绑定标签管理器。工具重载提醒只需 `service.tool_runtime:subscribe_reloads`。
 4. `extension_host` 实现 `desktop.runtime`，只提供分步启动、重载空闲时长和索引准备。首个会话需要的智能体和钩子同步加载，失败才入队重试。服务商及上下文策略在宿主预热，Qt 不再发起第二套扫描。
-5. `service.extension_host:ui_startup` 负责启动计划、加载前复核、错开后台导入和作用域预览。挂载结束与窗口销毁共用幂等释放函数。`ui_sources` 管理动画来源、草稿校验和内置制作资源。插件市场的启停通过 `apply_component_state` 在宿主完成清理和广播。
+5. `service.extension_host:ui_startup` 负责启动计划、加载前复核、错开后台导入和作用域预览。挂载结束与窗口销毁共用幂等释放函数。`ui_sources` 管理动画来源、草稿校验和内置制作资源。启动动画的子进程会复查来源和清单。主题来源也由宿主提供。重载时主题列表暂时为空，Qt 直接取自己的初始颜色，主题就绪后继续使用实际配色。插件市场的启停通过 `apply_component_state` 在宿主完成清理和广播。
 6. 工具和模型插件各自持有 watcher。宿主只取来源集合、对齐结果和装卸结果。每轮组件差异探测只读取一次启用集合、禁用键和对应注册来源，不跨轮缓存。探测异常按未知处理。工具等待按当前回合所见的注册项判断是否取消，不会因其他会话仍持有旧版本而一直占用订阅。
-7. 技能的命名空间按启用的技能源解析，指定来源不可用时不回退到同名的其他插件。存储退出只调用历史模块的提交和未写入数据接口，保留失败重试与下次启动恢复。
+7. 市场诊断与安装通过 `service.extension_host:plugin_management` 的 `runtime_snapshots()` 和 `core_plugin_names()` 读取装卸状态和不可停用名单。该内部服务不再导出 `PluginManager` 类，工具注册检测仍使用 `has_tool_register`。
+8. 技能的命名空间按启用的技能源解析，指定来源不可用时不回退到同名的其他插件。存储退出只调用历史模块的提交和未写入数据接口，保留失败重试与下次启动恢复。
+
+### Qt 热更新的两个时序约束
+
+- 标题栏在 Zero 完成本批服务注入以后再同步，直接加载和回滚都走同一路径。否则分支控件可能在工作树服务就绪之前就尝试检测，此后一直隐藏。卸载时仍立即摘掉旧控件。
+- 欢迎页初次布局、卡片创建与会话切回均按有效页签选择。记忆中的插件已卸载时复用原生首页，保留偏好，在插件重新注册后恢复对应页签。
 
 ## 复验
 
@@ -32,8 +38,23 @@ QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q drifox-zero/tests -rs
 .venv/bin/python tools/verify_zero_reload.py --zero-desktop --stream --artifacts .perf_out/zero-desktop/stream
 ```
 
-`verify_zero_desktop.py` 在临时分发副本中启动三个隔离的离屏 Qt 进程，按标识比较已发现和启用的插件、工具、服务商、界面命令、设置卡、工作台和已发布服务。它检查实际数据目录和主要控件位置，并比较 1220 × 800 首屏与 820 × 640 草稿页截图。原始记录和图片默认输出到 `.perf_out/zero-desktop/parity/`。差异探测计时为启动完成后的 50 次采样，不代表整机启动时间。
+`verify_zero_desktop.py` 在临时分发副本中启动三个隔离的离屏 Qt 进程，按标识比较已发现和启用的插件、工具、服务商、界面命令、设置卡、工作台和已发布服务。它用 Git 在临时目录里初始化一个 main 分支，检查实际数据目录和主要控件位置，并比较 1220 × 800 首屏与 820 × 640 草稿页截图。随后在每个入口卸载并重装工作树插件三次，等待分支标签可见后点击，检查左侧工作树、右侧分享记录和输入草稿。原始记录和图片默认输出到 `.perf_out/zero-desktop/parity/`。差异探测计时为启动完成后的 50 次采样，不代表整机启动时间。
+
+要防止三个入口共同漏掉原有功能，可另传 `--baseline 旧版记录目录`。同一台机器、相同 Qt 配置的旧目录需包含 `result.json`、`stage-chat.png` 和 `stage-compact.png`。发送按钮动画完成后才截图。校验同时对比旧版与当前三个入口，通过后写出 `comparison.json`，列出新增项、各组数量、布局和探测耗时。请为新的一轮指定独立的 `--artifacts` 目录。
 
 `verify_zero_reload.py` 每次只运行一个场景。不加场景参数检查界面更新、错误回滚、服务绑定与状态恢复。还可分别传入 `--history`、`--context`、`--team`、`--team-mail`、`--subagent`、`--mailbox` 和 `--handoff`。启动的是真实应用和本地测试服务，使用临时会话、模拟模型响应与本机 IM，测试不操作用户现有窗口。WASI 场景需要[单独配置运行时](managed-extensions.md)。
 
 空配置下，`system-team` 和 `capability-manager` 的工具分别受团队开关和 AI 接管开关约束。差异探测会把清单声明但未注册的工具列在 `probe.missing` 中。该字段是补载候选列表，不能直接用来统计功能丢失。不得为了消除提示强行启用这些工具。
+
+## 启动性能对照
+
+在仓库根执行以下命令，基线参数填写本地可信的原版提交。两组都使用工作区当前的 Zero 和本机依赖。每一轮都把应用复制到新的离屏目录，单独使用空数据、相同解释器和无项目字节码的源码，保留依赖包缓存和操作系统文件缓存。不会切换 Git 工作树或写入已有用户配置。
+
+```bash
+.venv/bin/python tools/perf/benchmark_zero_desktop.py --baseline ea567b986 --pairs 8 --artifacts .perf_out/zero-desktop/startup-default
+.venv/bin/python tools/perf/benchmark_zero_desktop.py --baseline ea567b986 --pairs 8 --no-animation --artifacts .perf_out/zero-desktop/startup-off
+```
+
+每对交换先后顺序。计时起点是创建子进程前，`input_ms` 要求主窗口、会话和输入框都可见，输入框可编辑，发送 Qt 键盘事件并在下一轮事件循环读回字符。`ui_ms` 单独观察界面插件分帧加载完成，之后复核已加载插件与工具清单。默认的狐狸动画会延后显示窗口。第二条命令仅在临时配置里把启动动画设为关闭，用来区分应用准备时间和动画等待。
+
+`timing.json` 保留每次环境检查和原始数据。每次启动另执行七批、每批五十次组件差异检查，取各批每次平均耗时的中位数为本进程样本。跨进程统计使用中位数和极差。只有组间差异达到组内最大极差两倍，且两组各自极差均不超过中位数的 30% 时才输出变化百分比。离屏测量无法代表实际屏幕第一帧、用户历史数据规模或在线模型用时。

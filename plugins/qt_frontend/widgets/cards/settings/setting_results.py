@@ -7,7 +7,9 @@ from PyQt5.QtCore import (
     QAbstractListModel,
     QEvent,
     QModelIndex,
+    QPoint,
     QRect,
+    QRectF,
     QSize,
     Qt,
     QTimer,
@@ -18,7 +20,14 @@ from PyQt5.QtCore import (
 from PyQt5.QtGui import QFont, QFontMetrics, QPainter, QPen
 from PyQt5.QtWidgets import QAbstractItemView, QListView, QStyle, QStyledItemDelegate, QWidget
 
-from ....utils.design_tokens import Colors, ControlMetrics, qcolor_from_token
+from ....utils.design_tokens import (
+    Colors,
+    ControlMetrics,
+    get_unified_scrollbar_style,
+    qcolor_from_token,
+    scale_font_size,
+    set_style_sheet_if_changed,
+)
 from ....utils.motion import Animations, retarget
 from ... import choice_list
 
@@ -145,6 +154,76 @@ class _RowPainter(QStyledItemDelegate):
         painter.restore()
 
 
+class _ResultPosition(QWidget):
+    """搜索框下的固定位置提示。数字立即变化，细线跟随按键，避免列表随计数伸缩。"""
+
+    def __init__(self, view):
+        super().__init__(view)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._label = ""
+        self._progress = 0.0
+        self._motion = QVariantAnimation(self)
+        self._motion.valueChanged.connect(self._set_progress)
+
+    def set_position(self, current, total, *, animate):
+        self._label = f"{current} / {total}" if total else ""
+        self.setAccessibleName(f"第 {current} 项，共 {total} 项" if total else "")
+        target = current / total if total else 0.0
+        distance = abs(target - self._progress) * self.width()
+        if not (animate and distance >= 1 and self.isVisible()) or not retarget(
+            self._motion,
+            self._progress,
+            target,
+            duration=Animations.HOVER_MS,
+            curve=Animations.EASE_HOVER,
+            epsilon=1 / 255,
+        ):
+            self._motion.stop()
+            self._progress = target
+        self.update()
+
+    def _set_progress(self, value):
+        self._progress = value
+        self.update(0, self.height() - 3, self.width(), 3)
+
+    def hideEvent(self, a0):
+        if self._motion.state():
+            self._motion.stop()
+            self._set_progress(self._motion.endValue())
+        super().hideEvent(a0)
+
+    def paintEvent(self, a0):
+        if not self._label:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        font = self.font()
+        font.setPixelSize(scale_font_size(11))
+        painter.setFont(font)
+        ink = qcolor_from_token(Colors.TEXT_SECONDARY)
+        accent = qcolor_from_token(Colors.TEXT_ACCENT)
+        rect = self.rect().adjusted(5, 0, -5, -3)
+        metrics = painter.fontMetrics()
+        painter.setPen(qcolor_from_token(Colors.TEXT_PRIMARY))
+        label = metrics.elidedText(self._label, Qt.TextElideMode.ElideRight, rect.width())
+        painter.drawText(rect, Qt.AlignmentFlag.AlignVCenter, label)
+        space = rect.width() - metrics.horizontalAdvance(self._label) - 8
+        hint = "打开"
+        width = metrics.horizontalAdvance(hint)
+        draw_return_hint = getattr(choice_list, "draw_return_hint", None)
+        if space >= width + 27 and draw_return_hint is not None:
+            painter.setPen(ink)
+            painter.drawText(rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, hint)
+            draw_return_hint(painter, rect.right() - width - 25, rect.center().y() - 7, ink)
+        track = QRectF(3, self.height() - 2, max(0, self.width() - 6), 2)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(qcolor_from_token(Colors.DIVIDER_COLOR))
+        painter.drawRoundedRect(track, 1, 1)
+        painter.setBrush(accent)
+        track.setWidth(min(track.width(), max(3.0, track.width() * self._progress)))
+        painter.drawRoundedRect(track, 1, 1)
+
+
 class SettingResults(ChoiceMarkMixin, QListView):
     chosen = pyqtSignal(object)
 
@@ -163,12 +242,77 @@ class SettingResults(ChoiceMarkMixin, QListView):
         self.setModel(self._rows)
         self.setItemDelegate(_RowPainter(self))
         self._init_choice_mark()
+        self._position = _ResultPosition(self)
+        self._active = -1
+        selection = self.selectionModel()
+        assert selection is not None
+        selection.currentChanged.connect(self._on_selected)
+        self._trim_timer = QTimer(self)
+        self._trim_timer.setSingleShot(True)
+        self._trim_timer.timeout.connect(self._trim_rows)
+        self._rows.rowsInserted.connect(self._schedule_trim)
         bar = self.verticalScrollBar()
         assert bar is not None
         self._bar = bar
         self._bar.valueChanged.connect(self._check_top)
+        self.refresh_style()
         chosen = cast(pyqtBoundSignal, self.chosen)
         cast(pyqtBoundSignal, self.clicked).connect(lambda index: chosen.emit(index.data(Qt.ItemDataRole.UserRole)))
+
+    def refresh_style(self):
+        set_style_sheet_if_changed(self._bar, get_unified_scrollbar_style(4))
+        self._fit_position()
+        self._position.update()
+
+    def _fit_position(self):
+        height = scale_font_size(11) + 16
+        if self.viewportMargins().top() != height:
+            self.setViewportMargins(0, height, 0, 0)
+        viewport = self.viewport()
+        assert viewport is not None
+        self._position.setGeometry(viewport.x(), 0, viewport.width(), height)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if hasattr(self, "_position"):
+            self._fit_position()
+
+    def changeEvent(self, a0):
+        super().changeEvent(a0)
+        if a0 is not None and a0.type() == QEvent.Type.FontChange and hasattr(self, "_position"):
+            self._fit_position()
+
+    def _on_selected(self, current, previous):
+        if current.isValid():
+            row = self._rows.start + current.row()
+            adjacent = previous.isValid() and abs(row - self._active) == 1
+            self._active = row
+            self._position.set_position(row + 1, len(self._rows.items), animate=adjacent)
+
+    def current_item(self):
+        # 鼠标滚动可能让键盘选中项离开排版窗口。回车仍对应原先的目标。
+        return self._rows.items[self._active] if 0 <= self._active < len(self._rows.items) else None
+
+    def _schedule_trim(self):
+        if self._rows.rowCount() > 3 * self._rows._batch:
+            self._trim_timer.start(0)
+
+    def _trim_rows(self):
+        # Qt 插入变高行时会重测所有已挂载行。等滚动结束后按首个可见像素重建邻近窗口。
+        model = self._rows
+        first = self.indexAt(QPoint(1, 0))
+        if not first.isValid() or model.rowCount() <= 3 * model._batch or not self.isVisible():
+            return
+        top = model.start + first.row()
+        offset = self.visualRect(first).top()
+        # 清掉旧窗口数千像素的偏移，否则 Qt 在缩短范围时会滚到底并再次触发 fetchMore。
+        self._bar.setValue(0)
+        model.replace(model.items, top)
+        if model.start <= self._active < model.start + model.rowCount():
+            self.setCurrentIndex(model.index(self._active - model.start, 0))
+        anchor = model.index(top - model.start, 0)
+        self.scrollTo(anchor, QAbstractItemView.PositionAtTop)
+        self._bar.setValue(self._bar.value() - offset)
 
     def _check_top(self, value):
         if value == 0 and self._rows.start:
@@ -184,11 +328,19 @@ class SettingResults(ChoiceMarkMixin, QListView):
 
     def replace(self, items, query=""):
         changed = query != getattr(self, "_query", "")
-        selected = None if changed else self.currentIndex().data(Qt.ItemDataRole.UserRole)
+        selected = None if changed else self.current_item()
         self._query = query
-        row = items.index(selected) if selected and selected in items else 0
+        try:
+            row = items.index(selected) if selected else 0
+        except ValueError:
+            row = 0
         if items != self._rows.items:
+            self._trim_timer.stop()
+            self._active = -1
             self._rows.replace(items, row)
+        if not items:
+            self._position.set_position(0, 0, animate=False)
+            return
         self._select(row)
         if changed and items:
             # 相邻关键词可能命中完全相同的候选。Qt 对同一个 currentIndex 不会重新滚动。
@@ -203,8 +355,20 @@ class SettingResults(ChoiceMarkMixin, QListView):
         model = self._rows
         if not model.items:
             return None
-        self._select((model.start + self.currentIndex().row() + delta) % len(model.items))
-        return self.currentIndex().data(Qt.ItemDataRole.UserRole)
+        self._select((self._active + delta) % len(model.items))
+        return self.current_item()
+
+    def move_page(self, direction):
+        # 按变高结果的实际可见行数翻页，保留一行重叠。页首尾停住，方向键仍可循环。
+        viewport = self.viewport()
+        if viewport is None or not self._rows.items:
+            return None
+        height = viewport.height()
+        first = self.indexAt(QPoint(1, 0))
+        last = self.indexAt(QPoint(1, height - 1))
+        count = last.row() - first.row() if last.isValid() else self._rows.rowCount() - first.row() - 1
+        self._select(max(0, min(len(self._rows.items) - 1, self._active + direction * max(1, count))))
+        return self.current_item()
 
 
 class Highlight(QWidget):

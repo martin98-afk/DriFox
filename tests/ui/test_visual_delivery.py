@@ -61,6 +61,7 @@ def test_visual_delivery(ui_app, qtbot, ui_capture, tmp_path, request):
     card = mw._batch_cards[1][0]
     qtbot.waitUntil(lambda: bool(card.viewer and card.is_layout_height_settled()))
     panel = card.get_inline_panel("artifacts")
+    assert card.get_inline_panel("artifact-progress") is None
     assert panel is not None
     assert [(item["kind"], item["path"]) for item in panel._items] == [("image", str(picture)), ("video", str(video))]
     qtbot.waitUntil(lambda: card.viewer.height() > 200 and panel.isVisible(), timeout=10000)
@@ -69,7 +70,7 @@ def test_visual_delivery(ui_app, qtbot, ui_capture, tmp_path, request):
 
 
 @pytest.mark.ui
-def test_progress_preview_precedes_text_and_leaves_no_duplicate(ui_app, qtbot, monkeypatch, request):
+def test_streaming_artifacts_and_explicit_markdown(ui_app, qtbot, ui_capture, monkeypatch, request):
     from plugins.extension_host.managers.plugin_manager import PluginManager
     from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
     from plugins.tool_runtime.toolkit.result import ToolResult
@@ -87,17 +88,22 @@ def test_progress_preview_precedes_text_and_leaves_no_duplicate(ui_app, qtbot, m
     monkeypatch.setattr(mw, "_current_assistant_card", card)
     monkeypatch.setattr(mw, "_is_streaming", True)
     image = str(Path(__file__).parents[2] / "images/readme/tasks-light.webp")
-    result = ToolResult(True, content="已生成预览", artifacts=[{"path": image}])
+    result = ToolResult(True, content=f"已生成预览\n![预览]({image})", artifacts=[{"path": image}])
     mw._on_tool_result_received("first-preview", "capture_preview", {"path": "index.html"}, result)
-    live = card.get_inline_panel("artifact-progress")
-    assert live is not None
-    qtbot.waitUntil(lambda: live.isVisible() and live.height() > 84, timeout=10000)
-    assert live._source[0] == image
-    assert card.get_inline_panel("artifacts")._items[0]["path"] == image
-    mw._on_tool_result_received("second-preview", "show_artifacts", {}, result.to_dict())
-    assert card.get_inline_panel("artifact-progress") is live
-    assert not any(b.get("type") == "text" and image in b.get("text", "") for b in card._content_data)
-    card.finish_streaming()
     assert card.get_inline_panel("artifact-progress") is None
-    assert card.get_inline_panel("artifacts")._items[0]["path"] == image
-    assert card.ensure_inline_panel("artifact-progress") is None
+    panel = card.get_inline_panel("artifacts")
+    assert panel is not None
+    qtbot.waitUntil(panel.isVisible, timeout=10000)
+    mw._on_tool_result_received("second-preview", "show_artifacts", {}, result.to_dict())
+    assert card.get_inline_panel("artifact-progress") is None
+    assert [item["path"] for item in panel._items] == [image]
+    assert not any(b.get("type") == "text" and image in b.get("text", "") for b in card._content_data)
+    ui_capture(mw, "streaming-artifacts")
+
+    markdown = f"![任务看板]({image})"
+    card.append_text(markdown, output_phase="final")
+    card.finish_streaming()
+    assert [b["text"] for b in card._content_data if b.get("type") == "text" and image in b["text"]] == [markdown]
+    assert card.get_inline_panel("artifacts") is panel
+    assert registry.get_card_inline_panel("artifact-progress") is None
+    ui_capture(mw, "markdown-and-artifacts")

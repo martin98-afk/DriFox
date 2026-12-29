@@ -1,12 +1,12 @@
 """翻页后保持点击位置、焦点和发送顺序，连续换向从屏幕当前内容接续。"""
 
 import pytest
-from PyQt5.QtCore import QPoint, Qt
-from PyQt5.QtGui import QImage
+from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt
+from PyQt5.QtGui import QCursor, QHoverEvent, QImage
 from PyQt5.QtWidgets import QWidget
 
 from plugins.qt_frontend.utils.design_tokens import Animations
-from plugins.qt_frontend.widgets.bottom_input_area import AttachmentChip
+from plugins.qt_frontend.widgets.bottom_input_area import AttachmentChip, SendableTextEdit
 from plugins.qt_frontend.widgets.conversation.attachment_input_mixin import AttachmentInputMixin
 from plugins.qt_frontend.widgets.flow_layout import FlowLayout
 
@@ -104,3 +104,72 @@ def test_reverse_mid_transition_and_clear(tray, qtbot, qapp, monkeypatch):
     tray._rebuild_attachment_chips()
     assert tray._rendered_chips() == (tray._attachments, None)
     assert tray._attach_layout.count() == 5 and tray._attachment_page == 0
+
+
+@pytest.mark.parametrize("width, count, index", [(760, 4, 1), (336, 6, 2), (760, 9, 5), (420, 4, 0)])
+def test_repeat_remove_at_stationary_pointer(tray, qtbot, qapp, monkeypatch, width, count, index):
+    host, layout = tray._attach_container, tray._attach_layout
+    edit = tray.input_area = SendableTextEdit()
+    qtbot.addWidget(edit)
+    tray._attachments = tray._attachments[:count]
+    expected = tray._attachments.copy()
+    tray._rebuild_attachment_chips()
+    host.resize(width, layout.heightForWidth(width))
+    qapp.processEvents()
+    chip = layout.itemAt(index).widget()
+    button = chip._close_btn
+    # 覆盖原 20 px 命中区之外的左右边缘。
+    point = QPoint(0 if count == 4 else button.width() - 1, button.rect().center().y())
+    pos = button.mapToGlobal(point)
+    monkeypatch.setattr(QCursor, "pos", staticmethod(lambda: pos))
+    qapp.sendEvent(chip, QEvent(QEvent.Type.Enter))
+    while index < len(expected):
+        current = layout.itemAt(index).widget()
+        assert current.filepath == expected[index]
+        # 只在第一张上触发 Enter，后续每次都按同一屏幕坐标命中真实子控件。
+        target = host.childAt(host.mapFromGlobal(pos))
+        assert target is current._close_btn
+        assert [c for c in host.findChildren(AttachmentChip) if c._close_btn.isVisible()] == [current]
+        qtbot.mouseClick(target, Qt.MouseButton.LeftButton, pos=target.mapFromGlobal(pos))
+        expected.pop(index)
+        assert tray._attachments == edit._media_paths == expected
+        if index < len(expected):
+            assert host.childAt(host.mapFromGlobal(pos)) is layout.itemAt(index).widget()._close_btn
+        qapp.processEvents()
+    assert not any(c._close_btn.isVisible() for c in host.findChildren(AttachmentChip))
+
+
+@pytest.mark.parametrize("exit_to_gap", [False, True])
+def test_leave_tray_after_reflow_without_child_leave(tray, qapp, monkeypatch, exit_to_gap):
+    host, layout = tray._attach_container, tray._attach_layout
+    chip = layout.itemAt(2).widget()
+    pos = chip.mapToGlobal(chip.rect().center())
+    monkeypatch.setattr(QCursor, "pos", staticmethod(lambda: pos))
+    tray._attachments.pop(0)
+    tray._rebuild_attachment_chips()
+    replacement = layout.itemAt(2).widget()
+    assert replacement is not chip
+    assert replacement._close_btn.isVisible() and replacement._preview._hover.progress == 1
+    if exit_to_gap:
+        center = QPointF(replacement.geometry().center())
+        gap = center + QPointF(55, 0)
+        qapp.sendEvent(host, QHoverEvent(QEvent.Type.HoverMove, gap, center))
+    else:
+        qapp.sendEvent(host, QEvent(QEvent.Type.Leave))
+    assert replacement._close_btn.isHidden() and replacement._preview._hover.progress == 0
+
+
+def test_page_turn_does_not_copy_hovered_controls(tray, qapp, monkeypatch):
+    chip = tray._attach_layout.itemAt(2).widget()
+    chip._preview._fade.setCurrentTime(Animations.HOVER_MS)
+    tray_image = tray._attach_container.grab
+    rect = chip._preview.geometry().translated(chip.pos())
+    image = tray_image(rect).toImage()
+    qapp.sendEvent(chip, QEvent(QEvent.Type.Enter))
+    chip._preview._hover.setCurrentTime(Animations.HOVER_MS)
+    assert tray_image(rect).toImage() != image
+    pager = tray._rendered_chips()[1]
+    point = pager.mapToGlobal(pager.rect().center())
+    monkeypatch.setattr(QCursor, "pos", staticmethod(lambda: point))
+    tray._next_attachment_page()
+    assert tray._attachment_turn._tiles[2][1].toImage() == image

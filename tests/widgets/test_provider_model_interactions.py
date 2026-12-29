@@ -207,3 +207,49 @@ def test_model_refresh_preserves_switch_and_updates_candidates(model_list):
     """) == "pe:model:restore:omega"
     js("candidateHead.click(); applyList(true, [])")
     assert js("candidateHead.getAttribute('aria-expanded') === 'false' && !chips().length")
+
+
+def test_large_candidate_pages_filter_restore_and_refresh(model_list):
+    js = model_list
+    js("""
+        window.choices = Array.from({length:4000}, (_,i) => ({name:'model-'+i, reason:'可恢复'}));
+        window.headButton = document.querySelector('.models-cand-head');
+        window.chips = () => [...document.querySelectorAll('.models-cand-chip')];
+        __setModels([], choices);
+        headButton.click();
+    """)
+    assert js("chips().length") == 48
+    js("""
+        window.pager = document.querySelector('.models-cand-nav');
+        window.findChoice = pager.querySelector('input');
+        window.buttons = pager.querySelectorAll('button');
+        window.filterChoices = q => {
+            findChoice.value = q;
+            findChoice.dispatchEvent(new Event('input'));
+        };
+    """)
+    assert js("buttons[0].disabled && !buttons[1].disabled")
+    assert js("buttons[1].click(); chips()[0].textContent") == "model-48"
+    assert js("filterChoices('MODEL-3999'); chips().length") == 1
+    assert js("chips()[0].textContent") == "model-3999"
+    assert js("buttons[0].disabled && buttons[1].disabled")
+    assert js("""(() => {
+        const original = bridge;
+        let action;
+        try {
+            bridge = {invoke(value) { action = value; }};
+            findChoice.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter',cancelable:true}));
+            if (document.activeElement !== chips()[0]) return 'focus';
+            chips()[0].click();
+        } finally { bridge = original; }
+        return action;
+    })()""") == "pe:model:restore:model-3999"
+    assert js("__setModels([], choices.slice(0,-1)); chips().length") == 0
+    assert js("pager.textContent.includes('未找到')")
+    assert js("""
+        findChoice.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',cancelable:true}));
+        findChoice.value === '' && chips().length === 48
+    """)
+    assert js("buttons[1].click(); __setModels([], choices.slice(0,49)); chips()[0].textContent") == "model-48"
+    assert js("__setModels([], choices.slice(0,3)); pager.hidden && chips().length===3")
+    assert js("headButton.click(); __setModels([], choices); pager.hidden && !chips().length")

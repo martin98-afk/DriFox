@@ -159,3 +159,26 @@ def test_video_poster_is_downscaled_before_reuse(qtbot, tmp_path, monkeypatch):
         assert not chip.grab().isNull()
         chip.hide()
     assert reads == [(str(path), True)]
+
+
+def test_click_preview_does_not_leave_a_focus_ring(qapp, qtbot, tmp_path, monkeypatch):
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    host = QWidget()
+    qtbot.addWidget(host)
+    row = QHBoxLayout(host)
+    editor = QPushButton("正文", host)
+    first, second = (AttachmentChip(str(tmp_path / name), host) for name in ("1.png", "2.png"))
+    for widget in (editor, first, second):
+        row.addWidget(widget)
+    host.show()
+    editor.setFocus()
+    qapp.processEvents()
+    initial = first.grab().toImage()
+    qapp.sendEvent(first, QEvent(QEvent.Type.Enter))
+    with qtbot.waitSignal(first.imagePreviewRequested):
+        qtbot.mouseClick(first, Qt.MouseButton.LeftButton)
+    qapp.sendEvent(first, QEvent(QEvent.Type.Leave))
+    qapp.sendEvent(second, QEvent(QEvent.Type.Enter))
+    assert editor.hasFocus()
+    assert first.grab().toImage() == initial
+    assert not first._close_btn.isVisible() and second._close_btn.isVisible()

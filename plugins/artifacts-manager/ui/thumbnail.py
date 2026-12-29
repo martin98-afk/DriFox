@@ -9,15 +9,13 @@ from PyQt5.QtWidgets import QLabel
 _pool: QThreadPool | None = None
 
 
-def read_thumbnail(path: str, width: int, height: int, *, fit=False) -> QImage:
+def read_thumbnail(path: str, width: int, height: int) -> QImage:
     """按物理像素读取居中裁切的封面，避免将原尺寸位图交给界面线程。"""
     reader = QImageReader(path)
     size = reader.size()
     target = QSize(max(1, width), max(1, height))
     if not size.isEmpty():
-        if fit:
-            reader.setScaledSize(size.scaled(target, Qt.AspectRatioMode.KeepAspectRatio))
-        elif path.lower().endswith(".svg"):
+        if path.lower().endswith(".svg"):
             # SVG 在目标分辨率栅格化，保留小图标细节。
             reader.setScaledSize(size.scaled(target, Qt.AspectRatioMode.KeepAspectRatioByExpanding))
         else:
@@ -33,9 +31,8 @@ def read_thumbnail(path: str, width: int, height: int, *, fit=False) -> QImage:
 class _ThumbnailRead(QObject):
     ready = pyqtSignal(object, QImage)
 
-    def __init__(self, path, width, height, *, fit=False):
+    def __init__(self, path, width, height):
         super().__init__()
-        self.fit = fit
         self.args = path, width, height
         self.cancelled = False
 
@@ -51,7 +48,7 @@ class _ThumbnailRead(QObject):
         if self.cancelled:
             return
         try:
-            image = read_thumbnail(*self.args, fit=True) if self.fit else read_thumbnail(*self.args)
+            image = read_thumbnail(*self.args)
         except Exception:
             # 失效的成果由控件显示不可读取提示，不能让异常逃出 Qt 线程。
             image = QImage()

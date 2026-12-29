@@ -18,8 +18,7 @@
   "api_version": 2,
   "capabilities": [
     "config.read",
-    "file.open",
-    "ui.events"
+    "file.open"
   ],
   "components": {
     "ui": true,

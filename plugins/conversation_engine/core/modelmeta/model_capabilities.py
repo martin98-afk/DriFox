@@ -407,6 +407,13 @@ class _DisplayBatch:
     def __init__(self):
         self.profiles = {}
         self.partitions = {}
+        self.providers = {}
+
+    @cached_property
+    def overrides(self):
+        from ...dependencies import base_configuration
+
+        return base_configuration.Settings.llm_model_overrides.value or {}
 
     @cached_property
     def provider_ids(self):
@@ -507,9 +514,16 @@ def _get_provider_model_caps(name: str, provider: str) -> Dict[str, Any]:
     if not provider:
         return {}
     try:
-        from ...registries.provider_registry import ProviderRegistry
+        batch = _display_batch.get()
+        if batch is not None and provider in batch.providers:
+            pdef = batch.providers[provider]
+        else:
+            from ...registries.provider_registry import ProviderRegistry
 
-        pdef = ProviderRegistry.get_instance().get(provider)
+            pdef = ProviderRegistry.get_instance().get(provider)
+            # 私有网关可能没有插件声明，同一批里也只查询一次。
+            if batch is not None:
+                batch.providers[provider] = pdef
     except Exception:
         return {}
     declared = getattr(pdef, "model_capabilities", None)
@@ -986,10 +1000,16 @@ def resolve_capabilities_for_model(
     try:
         # 延迟导入：model_declarations 顶层依赖本模块的六键表，避免循环 import
         from .model_declarations import read_declarations
-        from ...dependencies import base_configuration
 
-        overrides = base_configuration.Settings.llm_model_overrides.value or {}
-        declared = read_declarations(overrides, provider, model)
+        batch = _display_batch.get()
+        if batch is not None:
+            overrides = batch.overrides
+        else:
+            from ...dependencies import base_configuration
+
+            overrides = base_configuration.Settings.llm_model_overrides.value
+        if overrides:
+            declared = read_declarations(overrides, provider, model)
     except Exception:
         declared = {}
     cfg: Dict[str, Any] = {"模型名称": model, "provider_name": provider}

@@ -7,7 +7,22 @@ current_theme() 的下游按「字典必然完整」硬索引 card_bg_solid 即�
 （card_viewers._load_skeleton / chart_viewer_card._inject_theme_vars）。
 """
 
-from plugins.qt_frontend.utils.theme_manager import theme_manager
+from pathlib import Path
+
+import pytest
+
+from plugins.qt_frontend.utils.theme_manager import ThemeManager
+
+
+@pytest.fixture
+def theme_manager(monkeypatch):
+    # 其他插件测试会换掉宿主目录。固定本用例的主题来源，不影响进程里已有的窗口。
+    monkeypatch.setattr(ThemeManager, "_instance", None)
+    manager = ThemeManager()
+    system = Path(__file__).resolve().parents[2] / "plugins/system-themes/themes"
+    monkeypatch.setattr(manager, "_theme_source_dirs", lambda: [system])
+    return manager
+
 
 # current_theme() 下游按完整字典硬索引的键（见 card_viewers._load_skeleton）
 _REQUIRED = (
@@ -25,7 +40,7 @@ _REQUIRED = (
 )
 
 
-def test_current_colors_falls_back_when_theme_id_not_loaded(monkeypatch):
+def test_current_colors_falls_back_when_theme_id_not_loaded(monkeypatch, theme_manager):
     """未就绪的 theme_id 不得返回空 colors，否则骨架首帧崩溃"""
     theme_manager._ensure_loaded()
     assert theme_manager.list_themes(), "内置主题应已加载，测试前置条件不成立"
@@ -40,7 +55,7 @@ def test_current_colors_falls_back_when_theme_id_not_loaded(monkeypatch):
         assert key in colors, f"回退 colors 缺 {key}"
 
 
-def test_current_colors_returns_own_theme_when_available(monkeypatch):
+def test_current_colors_returns_own_theme_when_available(monkeypatch, theme_manager):
     """正常路径不受影响：能取到主题时返回该主题自己的 colors"""
     theme_manager._ensure_loaded()
     tid = next(iter(theme_manager.list_themes()))
@@ -66,7 +81,7 @@ def test_optional_color_is_restored_when_next_theme_omits_it(monkeypatch):
     assert TestColors.TAG_GREEN == design_tokens._THEME_TOKEN_DEFAULTS["TAG_GREEN"]
 
 
-def test_theme_gap_never_breaks_cards_or_leaks_prior_palette(monkeypatch):
+def test_theme_gap_never_breaks_cards_or_leaks_prior_palette(monkeypatch, theme_manager):
     from plugins.qt_frontend.utils import design_tokens
 
     # 关闭主题插件和新实例注册之间可能暂时没有任何主题。

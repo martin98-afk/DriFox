@@ -2572,19 +2572,21 @@ class MessageCard(SimpleCardWidget):
         from collections import Counter
 
         from ..dependencies import constants
+        from ..utils.input_context import context_file
+        from .bottom_input_area import _mention_basename
 
         paths = [str(p) for p in paths if p]
-        names = Counter(os.path.basename(p) for p in paths)
+        names = Counter(_mention_basename(p) for p in paths)
         self._attachment_names = {}
         for path in paths:
-            name = os.path.basename(path) or path
+            name = _mention_basename(path) or path
             parent = os.path.basename(os.path.dirname(path))
             self._attachment_names[path] = f"{parent}/{name}" if names[name] > 1 and parent else name
 
-        # 占位符 [[basename]] → 内联附件胶囊（同名附件按出现顺序逐个匹配）
+        # 占位符 [[basename]] → 行内文件链接（同名附件按出现顺序逐个匹配）
         by_name = {}
         for path in paths:
-            by_name.setdefault(os.path.basename(path), []).append(path)
+            by_name.setdefault(_mention_basename(path), []).append(path)
         used = Counter()
         segments = []
         parts = re.split(r"\[\[([^\]]+)\]\]", raw_text)
@@ -2624,7 +2626,11 @@ class MessageCard(SimpleCardWidget):
             self.set_image_attachments(previews, fallback_content=content)
         if self._image_strip is None:
             self._pending_previews.clear()
+        # 已在正文显示的文件不再占一行。重名时保留下方带父目录的标签供核对。
+        inline = {path for _, path in self._attachment_segments if path}
         for path in paths:
+            if path in inline and names[_mention_basename(path)] == 1 and not context_file(path):
+                continue
             if path not in self._pending_previews:
                 self._add_file_chip(path)
         self.set_content(content)
@@ -4742,6 +4748,7 @@ class MessageCard(SimpleCardWidget):
         scroll: bool = False,
         occurrence_index: int = 0,
         tool_call_id: str | int | None = None,
+        tool_text: str = "",
         on_position=None,
     ) -> int:
         """在当前卡片正文中高亮搜索词。网页正文通过 DOM，用户气泡使用选区。"""
@@ -4760,7 +4767,7 @@ class MessageCard(SimpleCardWidget):
             return 0
         from .message_search import search_highlight_script
 
-        script = search_highlight_script(query, occurrence_index if scroll else -1, tool_call_id)
+        script = search_highlight_script(query, occurrence_index if scroll else -1, tool_call_id, tool_text)
 
         def current():
             return (
