@@ -63,6 +63,32 @@ def test_fronts_match_snapshot_and_drop_obsolete_edits(monkeypatch):
     assert page.emitted[-1][0] == "data" and "新项目" in page.emitted[-1][1]["projects"]
 
 
+@pytest.mark.parametrize("move", [False, True])
+def test_outdated_click_does_not_consume_edits_needed_by_later_click(monkeypatch, move):
+    """有两个选择请求在途时，先回到前端的那个也要能单独恢复完整列表。"""
+    web = _web()
+    records = _records()
+    page = _fixture(monkeypatch, records)
+    first = page.emitted[-1][1]["rev"]
+    records[0] = dict(records[0], title="第一轮改名")
+    page.refresh()
+    second = page.emitted[-1][1]["rev"]
+    if move:
+        records.insert(0, dict(records.pop(), last_user_ts="2026-12-21 08:00:00"))
+    else:
+        records[1] = dict(records[1], title="第二轮改名")
+    # 第一次点击基于旧快照，由完整响应带上新的前插或改名。此时响应还未到达页面。
+    page._select = lambda *_: {"ok": True}
+    earlier = web.HistoryPage.rpc_select(page, "s0", rev=first)
+    assert earlier["data"]["rev"] > second
+    # 后一个响应可能先到，不能只给选中补丁，否则旧响应会因版本较低被丢弃。
+    page._snapshot = lambda: {"session_id": "s1"}
+    later = web.HistoryPage.rpc_select(page, "s1", rev=second)
+    assert later["data"]["rev"] > earlier["data"]["rev"]
+    assert later["data"]["rows"] == page._rows_cache[0]
+    assert [row["id"] for row in later["data"]["rows"] if row["selected"]] == ["s1"]
+
+
 def test_insertion_eviction_and_read_tracking(monkeypatch):
     records = _records()
     page = _fixture(monkeypatch, records)

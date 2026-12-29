@@ -1,12 +1,15 @@
 """验证预览缓存逐出、旧页面兼容和同源预览的单次传输。"""
 
+import json
 import sys
+
+from PyQt5.QtQml import QJSEngine
 
 from plugins.qt_frontend.widgets.cards.settings import llm_settings_card as settings
 from plugins.qt_frontend.widgets.cards.settings.web_settings_page import SettingsWebPage
 
 
-def test_shared_swatch_keeps_full_image_on_eviction(monkeypatch):
+def test_shared_swatch_keeps_full_image_on_eviction(qapp, monkeypatch):
     page = SettingsWebPage.__new__(SettingsWebPage)
     values = ["one", '中"文', "three", "four"]
     opts = [{"value": value, "image": ""} for value in [*values, "other"]]
@@ -22,6 +25,11 @@ def test_shared_swatch_keeps_full_image_on_eviction(monkeypatch):
     assert not settings._THEME_PREVIEW_CACHE
     assert len(scripts) == 1 and scripts[0].count(uri) == 1
     assert [option["image"] for option in opts] == [uri] * len(values) + [""]
+    engine = QJSEngine()
+    engine.evaluate("var got = []; var window = {__setSwatchImage: function(k, v, u) { got.push([k, v, u]); }};")
+    result = engine.evaluate(scripts[0])
+    assert not result.isError(), result.toString()
+    assert json.loads(engine.evaluate("JSON.stringify(got)").toString()) == [["theme_style", v, uri] for v in values]
 
 
 def test_swatch_cache_updates_stamp_and_enforces_both_limits(monkeypatch):

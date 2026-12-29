@@ -1,5 +1,6 @@
 """相同工作负载下的 Python 分配峰值与页面脚本传输量。"""
 
+import gc
 import hashlib
 import json
 import tracemalloc
@@ -17,6 +18,9 @@ pytestmark = pytest.mark.perf
 
 def _measure(fn):
     elapsed = median(repeat(fn, number=1, repeat=5)) * 1000
+    if tracemalloc.is_tracing():
+        pytest.skip("需要独占 tracemalloc 以测量单次分配峰值")
+    gc.collect()
     tracemalloc.start()
     try:
         value = fn()

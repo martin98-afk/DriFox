@@ -3,6 +3,7 @@
 import threading
 from functools import partial
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import Mock
 
 from plugins.extension_host.services import ui_startup
@@ -37,6 +38,7 @@ def test_background_context_and_icon_prewarm_only_for_current_eligible_plugins(m
     plugins = [Plugin(name) for name in ("blocked", "disabled", "off", "no-ui", "enabled")]
     original = plugins[-1]
     manager = SimpleNamespace(get_enabled_plugins=lambda: plugins, disabled_keys=lambda: {"disabled:ui"})
+    manager.iter_load_order = manager.get_enabled_plugins
     monkeypatch.setattr(ui_startup, "_manager", lambda: manager)
     monkeypatch.setattr(ui_startup, "_host_service", lambda: host)
     monkeypatch.setattr(ui_startup, "_prepare_context", prepare)
@@ -59,7 +61,7 @@ def test_close_during_context_wait_skips_icons_and_releases_once(monkeypatch):
     host = Mock()
     ready, proceed = threading.Event(), threading.Event()
     plugin = Mock(load_blocked=False, disabled_by_user=False)
-    manager = SimpleNamespace(get_enabled_plugins=lambda: [plugin], disabled_keys=set)
+    manager = SimpleNamespace(get_enabled_plugins=lambda: [plugin], iter_load_order=lambda: [plugin], disabled_keys=set)
     monkeypatch.setattr(ui_startup, "_manager", lambda: manager)
     monkeypatch.setattr(ui_startup, "_host_service", lambda: host)
     monkeypatch.setattr(ui_startup, "_prepare_context", lambda: proceed.wait(3))
@@ -83,7 +85,9 @@ def test_context_wait_keeps_qt_responsive_and_loads_once(qtbot):
         _safe_timer_call=lambda cb: cb(),
         _load_ui_plugins_step=lambda *args: calls.append(args),
     )
-    window._wait_for_plugin_context = partial(OpenAIChatToolWindow._wait_for_plugin_context, window)
+    window._wait_for_plugin_context = partial(
+        OpenAIChatToolWindow._wait_for_plugin_context, cast(OpenAIChatToolWindow, window)
+    )
     window._wait_for_plugin_context(ready, ("plugin",), "done")
     assert not calls
     QTimer.singleShot(0, ready.set)

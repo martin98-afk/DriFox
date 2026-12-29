@@ -30,7 +30,9 @@ def test_each_preview_matches_fresh_diff(name, ascii_only):
     for index, char in enumerate(new, 1):
         for byte in json.dumps(char, ensure_ascii=ascii_only)[1:-1]:
             counter.feed(byte)
-            assert counter.lines == counter.lines
+            expected = _changed_lines(snap.rows, counter._string_value(), True)
+            assert counter.lines == expected
+            assert counter.lines == expected  # 同一进度可反复读取，不重复计行。
         assert counter.lines == _changed_lines(snap.rows, new[:index], True)
     counter.feed('"}')
     assert counter.lines == (1, 1)

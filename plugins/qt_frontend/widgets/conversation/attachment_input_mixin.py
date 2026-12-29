@@ -29,7 +29,7 @@ from ..bottom_input_area import (
     placeholder_matches,
     strip_placeholders,
 )
-from .helpers import image_path_to_data_uri as _image_path_to_data_uri
+from .helpers import image_path_to_data_uri as _image_path_to_data_uri, persist_original_attachment
 
 
 def _expand_file_references(text: str, paths: list[str]) -> tuple[str, list[str]]:
@@ -651,14 +651,8 @@ class AttachmentInputMixin:
     ) -> list | None:
         """把图片附件编码为 OpenAI multimodal 格式的 user content
 
-        同步执行，但只在 _on_send_clicked 的 QTimer 推迟闭包内调用，
-        此时 UI 已渲染、用户看到"等待 AI"状态，不会感知主线程短暂阻塞。
-
-        [A2] 图片不再 base64 常驻 content：读原图 → data URI → 立即走
-        _persist_vision_image_blocks_impl 单块路径落盘（sha1 去重 + 原子写），
-        content 直接构造 type=image_ref 引用块。data URI 只在本函数栈内瞬态
-        存在（persist 失败时降级保留原 image_url 块，行为同旧版）；发送时由
-        _materialize_for_send 物化、出口 revoke 还原。
+        普通发送由编码线程调用，插话可能在主线程执行。无需转码的本地图片直接
+        分块保存为 image_ref。其余媒体沿用 URI 编码路径，落盘失败时保留 image_url。
 
         Returns:
             multimodal content 列表（[text, image_url|image_ref, ...]），
@@ -672,6 +666,10 @@ class AttachmentInputMixin:
         # 普通图片优先，保持回看时图片落盘副本与本地路径一一对应。
         for img_path in sorted(image_paths, key=is_video):
             if os.path.splitext(img_path)[1].lower() in constants.IMAGE_EXTENSIONS:
+                original = persist_original_attachment(img_path, sid)
+                if original is not None:
+                    image_blocks.append(original)
+                    continue
                 uri = _image_path_to_data_uri(img_path)
                 uris = [uri] if uri else []
             else:

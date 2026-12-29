@@ -166,6 +166,7 @@ def freeze_startup_objects() -> int:
     gc.freeze()
     return gc.get_freeze_count()
 
+
 # 主进程或网页宿主承压时按页释放，受保护的批次由聊天窗口判断。
 # macOS 按 phys_footprint 判断以覆盖 Servo 的 Metal / IOSurface 图形内存。
 # 其它平台的采样器会退回 RSS。阈值均为软回收起点，不会终止进程。

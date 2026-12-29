@@ -382,7 +382,14 @@ class _VisionBatch:
         if self.omitted:
             self.omitted += 1
             return
-        if isinstance(data, str) and len(data) <= self._IMAGE_LIMIT and "," not in mime:
+        if type(data) is str and "," not in mime:
+            if len(data) > self._IMAGE_LIMIT:
+                from ...dependencies import image_utils
+
+                compressed = image_utils.compress_image_payload(mime, data)
+                if compressed is not None:
+                    self._add_compressed(compressed)
+                    return
             if self._accept(len(data)):
                 self.uris.append(f"data:{mime};base64,{data}")
             return

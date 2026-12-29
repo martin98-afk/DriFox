@@ -31,18 +31,26 @@ from loguru import logger
 _done = False
 
 
-def _compile_chat_source(source: Path) -> None:
+def _compile_chat_source(*sources: Path) -> None:
     """只为源码版补齐缺失或过期的首窗字节码，禁止在工作线程执行 Qt 模块。"""
     from importlib.util import cache_from_source
 
     try:
-        cached = Path(cache_from_source(str(source)))
-        if cached.is_file() and cached.stat().st_mtime_ns >= source.stat().st_mtime_ns:
+        pending = []
+        for source in sources:
+            try:
+                cached = Path(cache_from_source(str(source)))
+                if not source.is_file() or source.is_symlink():
+                    continue
+                if cached.is_file() and cached.stat().st_mtime_ns >= source.stat().st_mtime_ns:
+                    continue
+            except OSError:
+                continue
+            pending.append(str(source))
+        if not pending:
             return
-        if not source.is_file():
-            return
-        # CPython 解析大类时长时间持有 GIL。独立解释器只编译单个文件，标准加载器
-        # 导入时仍会校验源码哈希，编译期间同秒等长保存也不会使旧代码生效。
+        # 按导入顺序让同一个独立解释器编译大文件。标准加载器仍会校验源码哈希，
+        # 编译期间同秒等长保存也不会使旧代码生效。缺失文件不影响其余候选。
         import subprocess
 
         subprocess.run(
@@ -58,7 +66,7 @@ def _compile_chat_source(source: Path) -> None:
                 "checked-hash",
                 "-o",
                 str(sys.flags.optimize),
-                str(source),
+                *pending,
             ],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -81,8 +89,18 @@ def warm_chat_bytecode() -> threading.Thread | None:
         or "plugins.qt_frontend.main_widget" in sys.modules
     ):
         return None
-    source = Path(__file__).parent.parent / "main_widget.py"
-    thread = threading.Thread(target=_compile_chat_source, args=(source,), daemon=True, name="chat-bytecode")
+    # 壳窗口显示后，插件发现和数据库准备为这批同步导入留出了编译时间。
+    # 只处理首窗必经模块，用户插件、热更新入口与按需打开的面板仍由原加载器管理。
+    root = Path(__file__).parent.parent
+    widgets = root / "widgets"
+    sources = (
+        widgets / "card_render_core.py",
+        widgets / "card_viewers.py",
+        widgets / "tab_panel.py",
+        widgets / "message_card.py",
+        root / "main_widget.py",
+    )
+    thread = threading.Thread(target=_compile_chat_source, args=sources, daemon=True, name="chat-bytecode")
     try:
         thread.start()
     except RuntimeError:

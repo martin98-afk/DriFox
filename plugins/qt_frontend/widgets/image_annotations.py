@@ -202,15 +202,27 @@ class ImageZoomTools(QFrame):
         self.dismiss = _GlyphButton(view, _tool_icon(AppIcon.CLOSE, 18), size=36, tooltip="关闭预览（Esc）")
         self.dismiss.clicked.connect(view.reject)
         self.adjustSize()
+        self._normal_width = self.width()
+        self._controls_layout = layout
 
     def place(self, required_status):
         view = self.parentWidget()
         width = view.width()
         self.dismiss.move(max(0, width - 48), 12)
         # 空间不足时优先显示页码或读写状态。关闭按钮和快捷键始终可用。
-        left = (width - self.width()) // 2
+        left = (width - self._normal_width) // 2
         reserve = QFontMetrics(view._status_font).horizontalAdvance(required_status) if required_status else 0
-        self.setVisible(left >= max(56, reserve + 44))
+        minimum = max(56, reserve + 44)
+        # 仅在原居中布局放不下时借用右侧空隙。按钮和字号不变，关闭按钮至少留 4px 间隔。
+        layout = self._controls_layout
+        compact = left < minimum
+        spacing = 2 if compact else 4
+        if layout.spacing() != spacing:
+            layout.setSpacing(spacing)
+            self.adjustSize()
+        if compact:
+            left = minimum
+        self.setVisible(left + self.width() <= self.dismiss.x() - 4)
         self.move(left, 10)
 
     def set_scale(self, scale):

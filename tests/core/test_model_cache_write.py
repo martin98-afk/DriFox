@@ -74,6 +74,7 @@ def test_large_cache_reuses_only_equivalent_single_provider_entries(tmp_path):
     sync._save_cache(data, path)
     assert path.stat().st_size >= 128 * 1024
     loaded = sync._load_cache(path)
+    assert loaded is not None
     assert loaded == data and list(loaded) == list(data)
     flat = loaded["model_capabilities"]
     partitions = loaded["model_capabilities_partitioned"]

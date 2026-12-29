@@ -105,22 +105,30 @@ def _decode_indexed_cache(parts: dict[str, msgspec.Raw]) -> dict:
         parts[partition_key], type=dict[str, dict[str, msgspec.Raw]]
     )
     # 只有来自单个服务商的记录可以复用。多家同名时全局值是独立的合并结果。
+    unpack = msgspec.json.Decoder().decode
     unique: dict[str, dict | None] = {}
     for partition in partitions.values():
         for name, encoded in partition.items():
-            caps = msgspec.json.decode(encoded)
+            caps = unpack(encoded)
             partition[name] = caps
             if name in unique or not isinstance(caps, dict):
                 unique[name] = None
                 continue
             other = flat.get(name)
-            # 兼容键顺序、缩进或转义不同但内容相同的旧文件。
-            same = other is not None and (other == encoded or msgspec.json.decode(other) == caps)
-            unique[name] = caps if same else None
+            if other is None or other == encoded:
+                unique[name] = caps
+            else:
+                # 不同分区的合并值只解码一次。旧文件可能仅键顺序、缩进或转义不同。
+                value = unpack(other)
+                flat[name] = value
+                unique[name] = caps if value == caps else None
 
     for name, encoded in flat.items():
         caps = unique.get(name)
-        flat[name] = caps if caps is not None else msgspec.json.decode(encoded)
+        if caps is not None:
+            flat[name] = caps
+        elif isinstance(encoded, msgspec.Raw):
+            flat[name] = unpack(encoded)
 
     result = {}
     for key, part in parts.items():
@@ -129,7 +137,7 @@ def _decode_indexed_cache(parts: dict[str, msgspec.Raw]) -> dict:
         elif key == partition_key:
             result[key] = partitions
         else:
-            result[key] = msgspec.json.decode(part)
+            result[key] = unpack(part)
     return result
 
 
@@ -237,7 +245,10 @@ def _is_cache_valid(cache: Optional[Dict[str, Any]]) -> bool:
     timestamp = cache.get("_cached_at")
     if not isinstance(timestamp, (int, float)):
         return False
-    return (time.time() - timestamp) < CACHE_TTL_SECONDS
+    try:
+        return (time.time() - timestamp) < CACHE_TTL_SECONDS
+    except OverflowError:
+        return False
 
 
 def _is_content_version_stale(cache: Optional[Dict[str, Any]]) -> bool:
@@ -282,7 +293,7 @@ def _cache_for_refresh(path: Path, force: bool) -> tuple[dict | None, bytes | No
                     data.write(compressor.compress(view[start : start + step]))
                 data.write(compressor.flush())
                 return None, data.getvalue()
-        except KeyError, msgspec.DecodeError, zstd.ZstdError:
+        except KeyError, ValueError, RecursionError, OverflowError, zstd.ZstdError:
             # 缺分区、旧格式或压缩失败时保留完整读取路径。
             pass
     return _decode_cache(raw), None

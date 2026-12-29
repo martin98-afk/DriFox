@@ -344,13 +344,18 @@ def _content_sig(messages: list, model: str = "") -> tuple:
     )
 
 
-def _set_token_cache(messages: list, model: str, tools_sig: int, result: int, *, last_raw: int | None = None, ratio: float | None = None):
-    """写入 is 列表缓存；超上限时逐出最旧条目"""
-    cache = _get_token_cache()
-    # 移除同一对象的旧条目（若有）
-    cache[:] = [e for e in cache if e[0] is not messages]
-    sig = _content_sig(messages, model) if last_raw is None else (len(messages), id(messages[-1]), last_raw)
-    cache.append((messages, model, tools_sig, sig, result, ratio))
+def _set_token_cache(cache: list, messages: list, model: str, tools_sig: int, result: int, last_raw: int, ratio: float):
+    """调用方持锁。连续追加通常只需替换最近一项，不复制整张表。"""
+    sig = (len(messages), id(messages[-1]), last_raw)
+    entry = (messages, model, tools_sig, sig, result, ratio)
+    if cache and cache[-1][0] is messages:
+        cache[-1] = entry
+        return
+    for index, previous in enumerate(cache):
+        if previous[0] is messages:
+            cache.pop(index)
+            break
+    cache.append(entry)
     if len(cache) > _MAX_TOKEN_CACHE_ENTRIES:
         cache.pop(0)
 
@@ -442,7 +447,8 @@ def _prefix_cursor_lookup(
         None = 任一兜底条件命中（缩短/前缀位变化/末条改写/无游标），
                调用方走全量重算并由全量路径重建游标。
     """
-    cursors = _get_prefix_cursors()
+    state = _token_state()
+    cursors = state.cursors
     key = (id(messages), model, tools_sig)
     cur = cursors.get(key)
     if cur is None:
@@ -477,7 +483,7 @@ def _prefix_cursor_lookup(
             if cursors.get(key) is cur:
                 ids.extend(added_ids)
                 cursors[key] = (ids, raw_total, last_raw)
-                _set_token_cache(messages, model, tools_sig, result, last_raw=last_raw, ratio=ratio)
+                _set_token_cache(state.cache, messages, model, tools_sig, result, last_raw, ratio)
     return result
 
 
@@ -713,8 +719,9 @@ def count_messages_tokens(
     ids = list(map(id, messages))
     with _token_lock:
         if version == _release_version:
-            _set_token_cache(messages, model, tools_sig, result, last_raw=last_raw, ratio=ratio)
-            cursors = _get_prefix_cursors()
+            state = _token_state()
+            _set_token_cache(state.cache, messages, model, tools_sig, result, last_raw, ratio)
+            cursors = state.cursors
             cursors[(id(messages), model, tools_sig)] = (ids, raw_msgs_total, last_raw)
             while len(cursors) > _PREFIX_CURSOR_MAX_ENTRIES:
                 cursors.pop(next(iter(cursors)))

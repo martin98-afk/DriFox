@@ -354,6 +354,9 @@ def _history_update(page, data: dict, previous: int | None) -> tuple[str, dict] 
         return "delta", delta
     if rev is not None and previous == rev:
         return None
+    # 点击请求可能基于不同版本且乱序返回。完整回包消耗了补丁，后续旧请求也须取整表。
+    if rev is not None and (edits or fronts):
+        box["_structure_rev"] = rev
     _mark_pushed_state(page)
     return "data", data
 

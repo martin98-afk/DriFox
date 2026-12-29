@@ -335,6 +335,7 @@ def _run_chat(args):
         model_override=args.model,
         api_base_override=args.api_base,
         api_key_override=args.api_key,
+        prepare_request=bool(args.oneshot),
     )
     if not backend:
         if args.jsonl:
@@ -361,12 +362,23 @@ def _run_chat(args):
         backend.cleanup()
 
 
+class _PreloadOpenAI:
+    """只加载模块，客户端仍由请求线程按最终模型、代理和凭据创建。"""
+
+    def run(self):
+        from .dependencies import http_client
+
+        http_client.preload_openai_resources()
+
+
 def _init_headless_backend(
     workdir: Optional[str] = None,
     provider_override: Optional[str] = None,
     model_override: Optional[str] = None,
     api_base_override: Optional[str] = None,
     api_key_override: Optional[str] = None,
+    *,
+    prepare_request: bool = False,
 ):
     """初始化无头后端
 
@@ -389,9 +401,7 @@ def _init_headless_backend(
         pm = extensions_manager()
         if not pm.is_initialized():
             pm.initialize(base_paths.get_app_data_dir())
-        extensions_components.warmup_runtime_components()
         cwd = os.path.abspath(workdir or os.getcwd())
-
 
         def get_model_config():
             """从配置构建模型配置"""
@@ -453,6 +463,16 @@ def _init_headless_backend(
                 "思考等级": cfg.get("思考等级"),
             }
 
+        # 单次聊天已有输入，允许 SDK 冷导入与组件发现重叠。交互待机和自选服务商保持惰性加载。
+        if prepare_request and not provider_override:
+            try:
+                # 供应商显示名可由用户自定。原生协议和未识别的认证方式不做推测。
+                auth = str(get_model_config()["认证方式"] or "bearer").strip().lower()
+                if auth in {"bearer", "bce", "none"}:
+                    dispatch.tasks.start(_PreloadOpenAI())
+            except Exception:
+                logger.debug("[CLI] 跳过模型 SDK 预加载，首次请求按原路径初始化")
+        extensions_components.warmup_runtime_components()
         return SessionClient(cwd, get_model_config)
     except Exception as e:
         print(f"后端初始化失败: {e}", file=sys.stderr)

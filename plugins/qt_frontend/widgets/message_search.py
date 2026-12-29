@@ -111,13 +111,14 @@ def _search_blocks(text: str, needle: str, literal: bool):
 def _search_parts(content: list, needle: str, literal: bool):
     """多模态正文按块检索，进度按块数和块内位置累计。非文本块不产生换行。"""
     size = max(_SEARCH_BLOCK_CHARS, len(needle))
+    total = len(content)
     multiline = "\n" in needle
     tail = ""
     seen = False
     count = scanned = 0
-    for i, block in enumerate(content):
+    for i, block in enumerate(islice(content, total)):
         if i and (i % 256 == 0 or scanned >= size):
-            yield i / len(content), count
+            yield i / total, count
             count = scanned = 0
         text = _block_text(block)
         if text is None:
@@ -133,13 +134,13 @@ def _search_parts(content: list, needle: str, literal: bool):
                 for progress, matches in _search_blocks(text, needle, literal):
                     count += matches
                     if progress < 1:
-                        yield (i + progress) / len(content), count
+                        yield (i + progress) / total, count
                         count = 0
         else:
             # 换行本身也可能完成匹配。空文本块保留，连续多次换行仍按整篇计数。
             for start in range(0, max(1, len(text)), size):
                 if start:
-                    yield (i + start / len(text)) / len(content), count
+                    yield (i + start / len(text)) / total, count
                     count = 0
                 part = tail + text[start : start + size].casefold()
                 matches = part.count(needle)
@@ -263,7 +264,13 @@ def _match_start(source: str, needle: str, first: int) -> tuple[int, int]:
 _FIND_CHARS = 32768
 
 
+def _use_folded_index(text: str, query: str) -> bool:
+    return len(text) > _FIND_CHARS and not _LITERAL_QUERY.fullmatch(query) and _can_fold_ascii(text, query)
+
+
 def _fold_block(text: str, left: int, size: int) -> str:
+    if text.isascii():
+        return text[left : left + size].lower()
     # UTF-8 的非 ASCII 字节均 >= 128。bytes.lower 不会改变它们，也不会展开码位。
     return text[left : left + size].encode("utf-8", "surrogatepass").lower().decode("utf-8", "surrogatepass")
 
@@ -277,7 +284,7 @@ class _FoldedIndex:
     size: int
 
     @classmethod
-    def scan(cls, text: str, needle: str):
+    def scan(cls, text: str, needle: str, *, through: int | None = None):
         size = max(_FIND_CHARS, len(needle) * 2)
         starts = []
         left = total = 0
@@ -287,7 +294,7 @@ class _FoldedIndex:
             if count:
                 starts.append((total, left))
                 total += count
-            if left + size >= len(text):
+            if left + size >= len(text) or (through is not None and total > through):
                 break
             left += _unmatched_start(block, needle, 0, len(block), count)
         return cls(starts, total, size)
@@ -326,13 +333,7 @@ class _UserMatchWindow:
         literal = total = None
         if previous is not None and previous.contains(document, query, -1):
             window.folded = getattr(previous, "folded", None)
-        if (
-            window.folded is None
-            and len(text) > _FIND_CHARS
-            and not text.isascii()
-            and not _LITERAL_QUERY.fullmatch(query)
-            and _can_fold_ascii(text, query)
-        ):
+        if window.folded is None and _use_folded_index(text, query):
             window.folded = _FoldedIndex.scan(text, query.lower())
         if window.folded is not None:
             total = window.folded.total
@@ -870,8 +871,16 @@ def _tool_match_excerpt(text: str, query: str, index: int) -> tuple[str, str, st
     """只传当前命中附近的原文，供单行工具或截短的结果预览补显。"""
     if not text or not query or index < 0:
         return None
-    literal = _literal_find_source(text, query) if index > 512 else None
-    start, skipped = _match_start(*literal, index) if literal else (0, 0)
+    if index > 512 and _use_folded_index(text, query):
+        # 工具预览只需要当前命中，不必为长日志扫描余下的所有段落。
+        needle = query.lower()
+        folded = _FoldedIndex.scan(text, needle, through=index)
+        if index >= folded.total:
+            return None
+        start, skipped = folded.locate(text, needle, index)
+    else:
+        literal = _literal_find_source(text, query) if index > 512 else None
+        start, skipped = _match_start(*literal, index) if literal else (0, 0)
     matches = re.compile(re.escape(query), re.IGNORECASE).finditer(text, start)
     match = next(islice(matches, index - skipped, None), None)
     if match is None:

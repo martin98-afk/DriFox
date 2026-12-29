@@ -336,7 +336,7 @@ class ToolResultShapeTier:
                     changed += 1
             result.append(m)
         if changed == 0:
-            return TierOutcome(messages=list(view.messages), saved_tokens=0, note="无超长 JSON")
+            return TierOutcome(messages=result, saved_tokens=0, note="无超长 JSON")
         # [#R6] saved 由 pipeline 统一增量计（同 tool_prune），不再全量 count。
         return TierOutcome(messages=result, saved_tokens=0, note=f"骨架化 {changed} 条 JSON 结果")
 

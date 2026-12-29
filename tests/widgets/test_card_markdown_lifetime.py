@@ -47,6 +47,8 @@ def test_inline_markup_matches_standard_parser_on_stream_boundaries(wrapper):
     [
         "[详情](https://example.org/a_b?q=1&v=2)",
         "![图](https://example.org/img.png)",
+        "![图](https://example.org/a_b/c_d.png?size=2&v=2)",
+        "[示例](https://example.org/_强调_?x=1&amp;y=2)",
         "![](/path/file.png)",
         "!![图](file:///D:/media/movie.mp4)",
         "![嵌套 **标题**](foo(bar).png)",
@@ -56,8 +58,12 @@ def test_inline_markup_matches_standard_parser_on_stream_boundaries(wrapper):
     ],
 )
 def test_streaming_links_and_images_match_standard_parser(tail):
+    from plugins.qt_frontend.widgets.card_markdown import _LocalMedia
+
     parser = new_card_markdown()
     reference = Markdown(extensions=["fenced_code", "nl2br", "tables"], output_format="html")
+    # 对照组保留产品的本地图片、视频转换，只比较行内语法处理。
+    reference.treeprocessors.register(_LocalMedia(reference), "drifox_local_media", -1)
     prefix = "开头 **加粗**、[详情](https://example.org/) 和 `code`。"
     for end in range(len(tail) + 1):
         for definitions in ("", "\n\n[ref]: /hello\n[详情]: /reference\n[图]: /foo.png"):

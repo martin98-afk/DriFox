@@ -14,6 +14,7 @@ from plugins.qt_frontend.widgets.message_search import _UserMatchWindow, highlig
     ("unit", "query"),
     [
         ("aAaa🐾", "aa"),
+        ("aaAaA-X", "aaa"),
         ("aaAAa🦊", "aaa"),
         ("🦊AbABaBa", "aba"),
         ("中文🐾 LoG text 渲染器 ", "log"),
@@ -67,7 +68,19 @@ def test_partial_copy_keeps_virtual_wraps_out_of_utf16_selection(qtbot):
     def verify():
         raw = edit.source.encode("utf-16-le")
         units = len(raw) // 2
-        for a, b in ((units - 20, units), (0, 5), (2047, 2050), (16000, 38001), (8192, 8193), (0, units)):
+        for a, b in (
+            (units - 20, units),
+            (0, 5),
+            (2047, 2050),
+            (16000, 38001),
+            (8192, 8193),
+            (0, units),
+            (1, units - 1),
+            (2, units - 1),
+            (1, units - 2),
+            (0, 32770),
+            (32768, units),
+        ):
             cursor = edit.textCursor()
             left, right = edit.display_range(a, b)
             cursor.setPosition(right)
@@ -88,3 +101,19 @@ def test_alphanumeric_run_wraps_at_exact_block_size():
     text = "aB09" * 1536
     assert _wrap_paragraph(text, 17, breaks).split("\n") == [text[:2048]] * 3
     assert breaks == [2065, 4113]
+
+
+def test_tool_excerpt_stops_at_target_block_and_preserves_original_case(monkeypatch):
+    text = "🦊 LoG 1\n" * 100000 + "最后一个 lOg"
+    seen = []
+    original = message_search._fold_block
+
+    def observe(text, left, size):
+        seen.append(left)
+        return original(text, left, size)
+
+    monkeypatch.setattr(message_search, "_fold_block", observe)
+    assert message_search._tool_match_excerpt(text, "log", 631) == ("…🦊 LoG 1\n🦊 ", "LoG", " 1\n🦊 LoG 1…")
+    assert set(seen) == {0}
+    assert message_search._tool_match_excerpt(text, "log", 100000) == ("…🦊 LoG 1\n最后一个 ", "lOg", "")
+    assert message_search._tool_match_excerpt(text, "log", 100001) is None

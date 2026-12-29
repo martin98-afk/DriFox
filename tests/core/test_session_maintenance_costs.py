@@ -1,7 +1,9 @@
 """会话快照压缩边界与后台清理的生命周期。"""
 
+import sqlite3
 import threading
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import Mock
 
 import pytest
@@ -70,6 +72,34 @@ def test_maintenance_deletes_multiple_batches_and_preserves_live_rows(store):
     assert [row["task_id"] for row in logs.get_all_tasks(400)] == ["current"]
 
 
+def test_cleanup_rechecks_an_expired_task_refreshed_after_scan(store, monkeypatch):
+    logs = store._subagent_log_repo
+    assert logs.save_task("refreshed", "test", "运行中")
+    assert logs.save_task("expired", "test", "已过期")
+    store._db.flush()
+    with store._db.atomic_write() as conn:
+        conn.execute("UPDATE sub_agent_logs SET updated_at='2000-01-01'")
+
+    connect = sqlite3.connect
+    refreshed = []
+
+    def refresh_before_delete(sql):
+        if sql.startswith("DELETE FROM"):
+            with store._db.atomic_write() as writer:
+                writer.execute("UPDATE sub_agent_logs SET updated_at='2099-01-01' WHERE task_id='refreshed'")
+            refreshed.append(True)
+
+    def traced_connect(*args, **kwargs):
+        reader = connect(*args, **kwargs)
+        reader.set_trace_callback(refresh_before_delete)
+        return reader
+
+    monkeypatch.setattr(sqlite3, "connect", traced_connect)
+    SubAgentLogRepository.clean_database(store._db_path, threading.Event(), 14)
+    assert refreshed == [True]
+    assert [row["task_id"] for row in logs.get_all_tasks()] == ["refreshed"]
+
+
 def test_background_cleanup_single_flight_and_shutdown(store, monkeypatch):
     started = threading.Event()
     calls = []
@@ -97,7 +127,7 @@ def test_ui_respects_storage_thread_contract():
         if async_storage:
             engine.schedule_subagent_cleanup = Mock()
         window = SimpleNamespace(backend=SimpleNamespace(session_store=engine))
-        OpenAIChatToolWindow._do_clean_subagent_logs(window)
+        OpenAIChatToolWindow._do_clean_subagent_logs(cast(OpenAIChatToolWindow, window))
         if async_storage:
             engine.schedule_subagent_cleanup.assert_called_once_with(14)
             engine.clear_old_subagent_tasks.assert_not_called()

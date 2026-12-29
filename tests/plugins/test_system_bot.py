@@ -1369,8 +1369,9 @@ def test_registered_skill_pack_and_project(bot, qtbot, monkeypatch, tmp_path, sk
     path = tmp_path / "guide"
     path.mkdir()
     write_text_keep_eol(path / "skill.md", "---\nname: guide\n---\n项目约定 A")
-    registry = ContributionRegistry.get_instance()
-    monkeypatch.setattr(registry, "_data", {})
+    # 独立的注册表同时隔离技能源与其快照，避免后续测试读到项目里的 guide。
+    registry = ContributionRegistry()
+    monkeypatch.setattr(ContributionRegistry, "get_instance", staticmethod(lambda: registry))
     registry.register_skill_source(
         "demo", "project", lambda wd: [dict(name="guide", path=str(wd / "guide"), source="project", auto_enable=True)]
     )

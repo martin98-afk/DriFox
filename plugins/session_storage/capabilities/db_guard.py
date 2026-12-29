@@ -102,6 +102,32 @@ class PluginDBProxy:
 
         return DatabaseManager().execute_sql_batch_immediate(normalized)
 
+    def ensure_schema(self, statements) -> Tuple[bool, str]:
+        """在一次事务内按需创建本插件的表和索引。保持立即写接口仅接受 DML。"""
+        statements = tuple(statements)
+        name = re.escape(self.table_prefix) + r"[A-Za-z0-9_]+"
+        create = re.compile(
+            rf"CREATE\s+(?:TABLE\s+IF\s+NOT\s+EXISTS\s+{name}|"
+            rf"(?:UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS\s+{name}\s+ON\s+{name})\s*\(",
+            re.IGNORECASE | re.ASCII,
+        )
+        for sql in statements:
+            if not isinstance(sql, str) or ";" in sql or not create.match(sql.strip()):
+                return False, "仅允许按需创建当前插件的表和索引"
+            if reason := self.check_sql(sql):
+                return False, reason
+        if self._check_access is not None:
+            self._check_access()
+        from ..utils.db_manager import DatabaseManager
+
+        try:
+            with DatabaseManager().atomic_write() as conn:
+                for sql in statements:
+                    conn.execute(sql)
+        except Exception as exc:
+            return False, str(exc)
+        return True, ""
+
     def query(self, sql: str, params: Tuple = ()) -> List[Dict[str, Any]]:
         """只读便捷入口：失败返回空列表（错误原因走日志，不打断调用方）。"""
         from loguru import logger

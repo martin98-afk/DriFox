@@ -35,6 +35,27 @@ def test_preheat_only_compiles_and_checks_source_hash(tmp_path, monkeypatch):
     assert code is not None and "new" in code.co_consts
 
 
+def test_preheat_batches_cold_modules_only(tmp_path, monkeypatch):
+    from plugins.qt_frontend.utils import preheat
+
+    monkeypatch.setattr(sys, "pycache_prefix", None)
+    a, b, warm = (tmp_path / name for name in ("正文.py", "卡片.py", "已有.py"))
+    for source in (a, b, warm):
+        write_text_keep_eol(source, "raise RuntimeError('must not execute')\n")
+    preheat._compile_chat_source(warm)
+    run = Mock(wraps=subprocess.run)
+    monkeypatch.setattr(subprocess, "run", run)
+    preheat._compile_chat_source(a, tmp_path / "已删除.py", warm, b)
+    run.assert_called_once()
+    cmd = run.call_args.args[0]
+    assert cmd[-2:] == [str(a), str(b)] and str(warm) not in cmd
+    for source in (a, b):
+        cache = Path(importlib.util.cache_from_source(str(source)))
+        assert int.from_bytes(cache.read_bytes()[4:8], "little") == 3
+    preheat._compile_chat_source(a, b, warm)
+    run.assert_called_once()
+
+
 def test_preheat_disabled_or_cannot_spawn(tmp_path, monkeypatch):
     from plugins.qt_frontend.utils import preheat
 

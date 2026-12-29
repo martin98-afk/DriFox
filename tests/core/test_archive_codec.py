@@ -116,3 +116,16 @@ def test_batched_archive_preserves_wire_format_and_validation(tmp_path):
         assert stream.read() == expected
     for invalid in [object(), 2**80, "\ud800", {2: "old"}]:
         assert serialize_for_json([*messages, invalid]) is None
+
+
+def test_mixed_archive_lines_keep_whitespace_and_error_recovery(tmp_path):
+    from compression import zstd
+
+    path = tmp_path / f"mixed{ARCHIVE_SUFFIX}"
+    rows = b'{"title":"t"}\n \t\r\n{"content":" first "}\n{bad}\n\v{"content":"second"}\f\r\nnull\n42'
+    with zstd.open(path, "wb") as stream:
+        stream.write(rows)
+    assert read_session_archive(path) == {
+        "title": "t",
+        "messages": [{"content": " first "}, {"content": "second"}, None, 42],
+    }

@@ -37,6 +37,7 @@ from __future__ import annotations
 import os
 import sys
 import time
+from collections.abc import Callable
 
 _ENV_KEY = "DRIFOX_PAINT_PROFILE"
 _ENV_WINDOW = "DRIFOX_PAINT_PROFILE_WINDOW"
@@ -107,10 +108,13 @@ def start(window_s: float | None = None) -> bool:
         return False
 
     class _PaintFilter(QObject):
-        def eventFilter(self, obj, ev):  # noqa: N802 - Qt 命名
+        _unsubscribe: Callable[[], None]
+        _report_timer: QTimer
+
+        def eventFilter(self, a0, a1):  # noqa: N802 - Qt 命名
             try:
-                if ev.type() == QEvent.Paint and isinstance(obj, QWidget):
-                    name = type(obj).__name__
+                if isinstance(a0, QWidget) and a1 is not None and a1.type() == QEvent.Type.Paint:
+                    name = type(a0).__name__
                     # ⚠️ 必须读模块级 _stats 而不是外层局部变量：reset() 会
                     # 把 _stats 换成新 dict，闭包持有的旧引用会从此写进无人
                     # 读取的字典 → 周期采样第二轮起恒为空。
@@ -124,7 +128,7 @@ def start(window_s: float | None = None) -> bool:
     from .ui_event_guard import observe_events
 
     _filter = _PaintFilter()
-    _filter._unsubscribe = observe_events(app, (QEvent.Paint,), _filter)
+    _filter._unsubscribe = observe_events(app, (QEvent.Type.Paint,), _filter)
 
     _started = True
     _t0 = time.time()
@@ -137,7 +141,7 @@ def start(window_s: float | None = None) -> bool:
     timer.timeout.connect(_tick)
     timer.start(int(seconds * 1000))
     # 持有引用：局部 QTimer 被回收后定时器就没了
-    _filter._report_timer = timer  # type: ignore[attr-defined]
+    _filter._report_timer = timer
     return True
 
 
@@ -211,15 +215,18 @@ def stop() -> None:
     if not _started:
         return
     if _filter is not None:
-        if hasattr(_filter, "_unsubscribe"):
-            _filter._unsubscribe()
-        else:
-            # 热更新前直接安装在 QApplication 上的旧实例。
-            from PyQt5.QtWidgets import QApplication
+        try:
+            if hasattr(_filter, "_unsubscribe"):
+                _filter._unsubscribe()
+            else:
+                # 热更新前直接安装在 QApplication 上的旧实例。
+                from PyQt5.QtWidgets import QApplication
 
-            if app := QApplication.instance():
-                app.removeEventFilter(_filter)
-        _filter._report_timer.stop()
+                if app := QApplication.instance():
+                    app.removeEventFilter(_filter)
+            _filter._report_timer.stop()
+        except RuntimeError:
+            pass
     _filter = None
     _started = False
 

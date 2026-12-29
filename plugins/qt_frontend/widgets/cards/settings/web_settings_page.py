@@ -858,6 +858,12 @@ class SettingsWebPage(QWidget):
                 for option in row.get("options", []):
                     if option.get("value") in targets:
                         option["image"] = image
+        if len(values) == 1:
+            self._run_js(
+                "window.__setSwatchImage && window.__setSwatchImage("
+                f"{json.dumps(key)}, {json.dumps(values[0])}, {json.dumps(image)})"
+            )
+            return
         self._run_js(
             "((key, values, image) => {"
             "if (window.__setSwatchImage) for (const value of values) window.__setSwatchImage(key, value, image);"

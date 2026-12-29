@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import orjson
 import pytest
 
-from tests.plugins.test_subagent_threads import start, store  # noqa: F401
+from tests.plugins.test_subagent_threads import runtime, start, store  # noqa: F401
 from tests.plugins.test_system_subagent_session_card import card  # noqa: F401
 
 
@@ -44,6 +44,7 @@ def test_card_poll(store, card):
 
     expected = poll(full)
     assert len(expected) == 4813
+    peaks = {}
     for label, source in [("full", full), ("poll", facade)]:
         samples = []
         for i in range(7):
@@ -54,14 +55,31 @@ def test_card_poll(store, card):
         tracemalloc.start()
         try:
             result = poll(source)
-            peak = tracemalloc.get_traced_memory()[1]
+            peak = peaks[label] = tracemalloc.get_traced_memory()[1]
         finally:
             tracemalloc.stop()
         print(
             f"{label} first_ms={samples[0]:.3f} median_ms={median(samples[1:]):.3f} peak_bytes={peak} rows={len(result)}"
         )
+    assert peaks["poll"] * 10 < peaks["full"]
     store.event(first, "ai_response", {"type": "ai_response", "content": "追加"})
     t0 = perf_counter()
     appended = poll(facade)
     print(f"append_ms={(perf_counter() - t0) * 1000:.3f}")
     assert appended == poll(full) and len(appended) == 4814
+
+    task = runtime.SubAgentTaskStore(store.db)
+    assert task.save(first, "explore", "question", event_logs=True, session_id="session")
+    tail = task.get(first)["logs"]
+    assert len(tail) == 200
+    expected = poll(full)
+    assert len(expected) == 4813
+    assert poll(facade) == expected
+    samples = []
+    for _ in range(7):
+        t0 = perf_counter()
+        tail = task.get(first)["logs"]
+        result = poll(facade)
+        samples.append((perf_counter() - t0) * 1000)
+        assert result == expected
+    print(f"with_task_store_ms={median(samples):.3f}")

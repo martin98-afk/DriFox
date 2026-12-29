@@ -95,12 +95,12 @@ def _imports(tree):
 
 def _services(tree):
     """检查通过内核服务接口静态访问的能力，包括导入时改名的调用。"""
-    bindings = set()
+    bindings = {}
     constants = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module in {"drifox_zero.sdk", "drifox_zero.application"}:
             bindings.update(
-                alias.asname or alias.name
+                (alias.asname or alias.name, alias.name)
                 for alias in node.names
                 if alias.name in {"use", "link", "service", "caps_for"}
             )
@@ -110,7 +110,7 @@ def _services(tree):
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call) or not node.args:
             continue
-        direct = isinstance(node.func, ast.Name) and node.func.id in bindings
+        direct = bindings.get(node.func.id) if isinstance(node.func, ast.Name) else None
         via_pool = isinstance(node.func, ast.Attribute) and node.func.attr in {
             "use",
             "service",
@@ -121,9 +121,11 @@ def _services(tree):
             "get_service",
         }
         if direct or via_pool:
-            cid = _literal(node.args[0], constants)
-            if cid and cid.startswith("service."):
-                yield node, cid
+            method = node.func.attr if isinstance(node.func, ast.Attribute) else direct
+            for arg in node.args if method == "use" else node.args[:1]:
+                cid = _literal(arg, constants)
+                if cid and cid.startswith("service."):
+                    yield node, cid
 
 
 def _inspect(report: Report, base: Path, path: Path, *, engine: bool) -> None:

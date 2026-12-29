@@ -7397,6 +7397,7 @@ class CodeWebViewer(ServoView):
                     credit: 0,        // 不足一个字符的本帧时间预算留给下一帧
                     charsPerMs: 0,
                     rampUntil: 0,     // 大包的首几帧平滑起步
+                    frameLimit: 0,    // 单个大包在慢帧下的单帧字数上限
                     drainBy: 0,       // 本次突发的追赶截止点
                     arrival: 0,       // 同一块上次入队时间
                     period: 90,       // 正文通常每 80~100ms 一批
@@ -7541,6 +7542,8 @@ class CodeWebViewer(ServoView):
                         st.raf = requestAnimationFrame(window._v2LiveStep);
                         return;
                     }}
+                    // 慢帧可能一拍就攒下半段正文的额度。余额留给后续帧，超出一个动效周期后解除限制。
+                    if (st.frameLimit && now < st.drainBy + {Animations.HOVER_MS}) n = Math.min(n, st.frameLimit);
                     // 不把 UTF-16 代理对的两半分到相邻两帧。
                     if (n < st.buf.length && st.buf.charCodeAt(n) >= 0xdc00 && st.buf.charCodeAt(n) <= 0xdfff) n++;
                     st.credit = Math.max(0, st.credit - n);
@@ -7649,6 +7652,9 @@ class CodeWebViewer(ServoView):
                     }} else if (st.drainBy && gap >= 16) {{
                         st.drainBy = Math.max(st.drainBy, now + st.period);
                     }}
+                    // 只约束孤立大包。后续分片抵达时恢复连续输入的追赶速度。
+                    st.frameLimit = st.buf.length >= 48 && (settling || (!st.raf && st.rampUntil))
+                        ? Math.ceil(st.buf.length / (settling ? 4 : 10)) : 0;
                     const span = st.drainBy ? Math.max(16, st.drainBy - now)
                         : Math.min(200, Math.max(st.period * 1.25, st.buf.length * 3));
                     st.charsPerMs = Math.max(1 / 32, st.buf.length / span);
@@ -14902,26 +14908,33 @@ class PlainTextViewer(QWidget):
     def _fill_document(self, doc):
         """按当前内容重建文档：纯文本，或「文本 + 行内文件链接」分段"""
         segments = self._segments
-        if not segments or not any(path for _, path in segments):
+        if not segments:
             doc.setPlainText(self._text)
             return
         from .bottom_input_area import _OBJECT_REPLACEMENT, FileMentionObject, SessionLink
 
         # 首次插入链接前注册。显示和测量各自持有文档，但共用同一个绘制对象。
         self._install_mention_handler(doc)
-        doc.clear()
         cursor = QTextCursor(doc)
         plain = QTextCharFormat()
-        for text, path in segments:
-            if path is None:
-                if text:
-                    cursor.insertText(text, plain)
-            elif isinstance(path, SessionLink):
-                cursor.insertText(_OBJECT_REPLACEMENT, path.make_format())
-            else:
-                fmt = FileMentionObject.make_format(path)
-                fmt.setToolTip(escape(path))
-                cursor.insertText(_OBJECT_REPLACEMENT, fmt)
+        # 每次 insertText 都会重排整段并重新测量之前的链接。显示和测量各只提交一次。
+        cursor.beginEditBlock()
+        try:
+            if not doc.isEmpty():
+                cursor.select(QTextCursor.Document)
+                cursor.removeSelectedText()
+            for text, path in segments:
+                if path is None:
+                    if text:
+                        cursor.insertText(text, plain)
+                elif isinstance(path, SessionLink):
+                    cursor.insertText(_OBJECT_REPLACEMENT, path.make_format())
+                else:
+                    fmt = FileMentionObject.make_format(path)
+                    fmt.setToolTip(escape(path))
+                    cursor.insertText(_OBJECT_REPLACEMENT, fmt)
+        finally:
+            cursor.endEditBlock()
 
     def _apply_text_style(self):
         """应用文本样式（从 Colors token 读取颜色）
@@ -15096,12 +15109,13 @@ class PlainTextViewer(QWidget):
         """设置正文。segments 非空时为分段列表 [(文本, 附件路径或 None), ...]，
         路径项渲染为行内文件链接（与输入框同款），text 仍是纯文本口径。"""
         self._text = text
-        self._segments = segments
-        self._natural_measure = None
+        # 只有下方附件栏、正文没有链接的消息也可以使用长文本按视口排版。
+        self._segments = segments if segments and any(path for _, path in segments) else None
+        self._natural_measure = self._settled_measure = None
         # [PERF] 文本被整体替换（可能变短）→ “超高”结论不再必然成立，失效单调缓存
         self._tall_cap = 0
         self._stream_base_w = None  # 宽度自适应语义随文本重置，待全量重定基线
-        long_text = not segments and len(text) >= LONG_MESSAGE_CHARS
+        long_text = not self._segments and len(text) >= LONG_MESSAGE_CHARS
         if isinstance(self.text_edit, LongMessageEdit) != long_text:
             self._create_editor(long_text=long_text)
         self._prepare_mention_colors(text)
@@ -15228,6 +15242,11 @@ class PlainTextViewer(QWidget):
         # 高度已增量就绪），跳过独立文档全量测量。失败自动落到下方全量主体。
         if incremental and self._try_incremental_height():
             return
+        # 连续的 set_text、finish_streaming 和显示后的 resize 常使用同一份排版。
+        # 带链接的气泡也能复用相同宽度的结果，变宽时仍需重新计算文件名省略。
+        if self.__dict__.get("_settled_measure") and self._settled_measure == self._measurement_key():
+            self._sync_scrollbar_policy(self.height())
+            return
         # [PERF] 超大文本快速路径：跳过全文档布局，O(1) 判定 (cap, MAX_HEIGHT)。
         # 依据一（单调缓存）：曾实测高度撞上限的宽度 _tall_cap，更窄只会更高；
         # 依据二（字符阈值）：字符数达“必然超高”阈值，最乐观排版也撞上限。
@@ -15350,7 +15369,7 @@ class PlainTextViewer(QWidget):
         # 尺寸未变也要同步策略：隐藏态/旧窄宽排版残留导致的自锁在显示后尺寸不变，
         # 只有策略翻转才能让 viewport 恢复全宽并让 QTextEdit 按全宽重排。
         self._sync_scrollbar_policy(h)
-        if not self._segments and self.size() == QSize(bubble_w, h):
+        if self.size() == QSize(bubble_w, h):
             if unwrapped and bubble_w < cap and h < self.MAX_HEIGHT:
                 self._natural_measure = self._measurement_key(natural=True)
             self._settled_measure = self._measurement_key()
@@ -15396,14 +15415,6 @@ class PlainTextViewer(QWidget):
 
     def _do_resize_update(self):
         """防抖后执行高度更新"""
-        if (
-            self.__dict__.get("_settled_measure")
-            and not self._segments
-            and self._settled_measure == self._measurement_key()
-        ):
-            # 已经按完全相同的文本和字体同步定型。显示后仍校准内部滚动条。
-            self._sync_scrollbar_policy(self.height())
-            return
         self._update_height()
 
     def update_height(self):

@@ -332,6 +332,43 @@ os._exit(0)
         conn.close()
 
 
+@pytest.mark.parametrize("legacy,limited", [(False, False), (True, False), (False, True)])
+def test_partial_replay_keeps_first_metadata_and_exact_channel_order(store, legacy, limited):
+    conn = store._db._conn
+    conn.execute("PRAGMA reverse_unordered_selects=ON")
+    conn.execute("INSERT INTO session_message_events VALUES ('s',1,0,0,X'')")
+    insert = "INSERT INTO session_stream_parts(session_id,revision,field,piece,stamp,model,config) VALUES(?,?,?,?,?,?,?)"
+    conn.execute(insert, ("s", 2, "content", "另一版本", "x", None, None))
+    conn.execute(insert, ("t", 1, "content", "另一会话", "x", None, None))
+    conn.execute(insert, ("s", 1, "reasoning_content", "首", "2026-01-02 12:34:56.123", "first", "a"))
+    expected = {
+        "_partial": True,
+        "role": "assistant",
+        "content": "",
+        "reasoning_content": "首",
+        "timestamp": "2026-01-02 12:34:56",
+        "model_name": "first",
+        "config_id": "a",
+    }
+    assert message_log.read_messages(conn, "s", 1, 3) == [expected]
+    for i in range(600):
+        channel = "reasoning_content" if i % 3 == 0 else "content"
+        if legacy and i % 5 == 0:
+            channel = "extra"
+        part = f"片段{i}\x00"
+        conn.execute(insert, ("s", 1, channel, part, "later", "second", "b"))
+        expected[channel] = expected.get(channel, "") + part
+    original = conn.getlimit(sqlite3.SQLITE_LIMIT_LENGTH)
+    if limited:
+        conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1024)
+    try:
+        assert message_log.read_messages(conn, "s", 1, 3) == [expected]
+        page = message_log.read_message_window(conn, "s", 1, None, 2, 3)
+        assert page["messages"] == [{**expected, "message_index": 0}]
+    finally:
+        conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, original)
+
+
 def test_immediate_updates_and_no_writes_on_flush(store, monkeypatch, tmp_path):
     hm = history(store, monkeypatch, tmp_path)
     messages = [{"role": "user", "content": str(i)} for i in range(16)]

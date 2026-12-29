@@ -984,7 +984,8 @@ class _ChatServoProcess(_ServoProcess):
                     # 仍走原来的换代、帧带、映射容量和回执检查，不能直接使用通知里的坐标。
                     view._dispatch(_decode_frame_notice(payload))
                 else:
-                    view._dispatch(json.loads(payload))
+                    # 仅大像素帧移交内存视图，控制包仍是 bytearray，直接解析无需复制。
+                    view._dispatch(json.loads(cast(bytearray, payload)))
             except (ValueError, TypeError, KeyError) as exc:
                 view._fail(f"Servo 渲染协议错误（{exc}）")
 

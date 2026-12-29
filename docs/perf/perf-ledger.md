@@ -120,11 +120,14 @@ Windows、Python 3.14.2、Qt offscreen，复测入口 `python -m pytest tests/pe
 | 3,600 条短消息从 SQLite 完整读回 | 12.19 | 7.43 |
 | 2,000 轮旧格式纯文本规范化 | 6.52 | 4.50 |
 
+- 在有并行测试负载时，加入团队和元数据用例后，按同一顺序又运行 8 次，每次 16 项均通过。5,000 条历史的完整快照从 47.33 降到 22.69 毫秒，续聊从 75.84 降到 7.58 毫秒，新建从 87.33 降到 6.89 毫秒，连续下滚 40 次从 164.16 降到 90.74 毫秒。后台负载会随时间变化，这组数据单列。
 - 历史列表只在验证其余记录及移除位置后前插，失配恢复完整快照。混合列表保留普通行，团队标题与首问重新读取。续聊脚本从 2,532,956 降至 471 字节，Python 额外分配峰值从 7.61 降至 0.12 MiB。混合样本用确定性团队服务，计时不含真实团队存储查询。
-- 消息占位仅在布局稳定时分组跳过离屏区段，变化后回退。刚打开的长会话使用合并占位，不一定有相同收益。两份隔离副本的 8 幅侧栏和 9 幅对话离屏截图逐像素相同。
+- 消息占位仅在布局稳定时分组跳过离屏区段，变化后回退。刚打开的长会话使用合并占位，不一定有相同收益。两份隔离副本的 15 幅侧栏和 9 幅对话离屏截图逐像素相同。
 - 插件内嵌面板注册 10,000 次并保留 20 张卡时，索引从 10,000 条降到 20 条。切走后过期的加载请求不再把整份正文送入 Qt 队列。
-- 最新工作区使用 8 个长短会话连续切换并滚动 2,240 次。临时聊天宿主累计归还 4,096 次并且所有页面均已归池后才退出。两次回收前后 Servo 私有内存分别为 274.3 → 154.2 和 280.3 → 160.0 MiB。回到空会话静置后，聊天宿主、视图及池内页面均为 0，Qt 私有内存 169.6 MiB。强制每次重启的独立试验中，切换过渡中位数约增加 109 毫秒。正常阈值下只在偶发重启时承担这项成本。
-- 复测使用 `python -m pytest -q -s tests/perf/test_history_refresh_pipeline.py tests/perf/test_history_mixed_refresh.py tests/perf/test_history_span_scroll.py tests/perf/test_history_interaction.py::test_scroll_through_1800_placeholders tests/perf/test_history_log_read.py tests/perf/test_history_message_preparation.py tests/perf/test_inline_panel_lifetime.py`。长测在离屏环境设置 `DRIFOX_HISTORY_SOAK_ROUNDS=2240` 后执行 `python -m pytest -q -s -m ui --timeout=1200 tests/ui/test_history_switch_soak.py`。
+- 以 8 个长短会话连续切换并滚动 4,480 次，共 27 分 41 秒。临时聊天宿主累计归还 4,096 次并且所有页面均已归池后才退出。后半程每 560 次一组，Qt 私有内存中位数为 184.9 至 186.1 MiB，句柄中位数均为 482。Servo 四次回收前后分别为 279.4 → 150.5、282.4 → 162.5、270.1 → 126.3 和 278.0 → 157.5 MiB。静置后宿主、视图和池内页面均为 0，Qt 私有内存 176.2 MiB。强制每次重启的独立试验中，切换过渡中位数约增加 109 毫秒，正常阈值下只在偶发重启时承担这项成本。
+- 长测期间并行测试曾触发 Windows 审计日志轮转冲突。pytest 进程改为在隔离数据目录单独轮转，4 进程各写约 13 MB 的复测通过。日常工具的日志路径不变。
+- 固定角色和输出阶段使用共享字符串。同一份 2,000 轮、每轮带模型和用量的 JSON 样本，释放导入数据后，规范化会话保留的 Python 内存由 2.56 降至 2.29 MiB。可编辑参数、用量、正文和自定义模型名沿用原规则。
+- 复测使用 `python -m pytest -q -s tests/perf/test_history_refresh_pipeline.py tests/perf/test_history_mixed_refresh.py tests/perf/test_history_span_scroll.py tests/perf/test_history_interaction.py::test_scroll_through_1800_placeholders tests/perf/test_history_log_read.py tests/perf/test_history_message_preparation.py tests/perf/test_history_metadata_residency.py tests/perf/test_inline_panel_lifetime.py`。长测在离屏环境设置 `DRIFOX_HISTORY_SOAK_ROUNDS=4480` 后执行 `python -m pytest -q -s -m ui --timeout=2160 tests/ui/test_history_switch_soak.py`。
 
 ### 2026-12-29 · 长会话滚动与历史索引
 

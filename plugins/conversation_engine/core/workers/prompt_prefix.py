@@ -44,7 +44,9 @@ def _compact(sample: Prefix) -> _Baseline:
     # hash() 的结果为有符号 Py_ssize_t，保留全部位。类别不参与前缀比较。
     hashes = struct.pack(f"={len(history)}q", *history)
     kinds = bytes(map(_KIND_ID.__getitem__, getattr(history, "kinds", ())))
-    return _Baseline(sample.route, sample.tools, sample.system, hashes, kinds, sample.length, sample.sent, sample.thinking)
+    return _Baseline(
+        sample.route, sample.tools, sample.system, hashes, kinds, sample.length, sample.sent, sample.thinking
+    )
 
 
 def _shared_items(old: bytes, new: bytes) -> int:

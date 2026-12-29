@@ -3,11 +3,11 @@
 import builtins
 from functools import cached_property
 from hashlib import sha256
-from importlib.machinery import PathFinder, SourceFileLoader
+from importlib.machinery import FileFinder, PathFinder, SourceFileLoader
 from pathlib import Path
 import sys
 from types import CodeType, ModuleType
-from weakref import WeakValueDictionary
+from weakref import WeakValueDictionary, ref
 
 _WIDGETS = "PyQt5.QtWebEngineWidgets"
 _POLICY = "__drifox_webview_imports__"
@@ -20,6 +20,7 @@ class WebViewImports:
         self.owner = ""
         self.members = WeakValueDictionary()
         self.namespaces = WeakValueDictionary()
+        self.finders = {}
         self.builtins = {**vars(builtins), "__import__": self.import_module}
 
     @cached_property
@@ -134,16 +135,28 @@ def compile_ui_entry(spec, source: str, path: Path, prepared: CodeType | None = 
 
 class _PluginUiFinder:
     def find_spec(self, fullname, path=None, target=None):
-        root, separator, _ = fullname.partition(".")
-        if not separator or not root.startswith("ui_plugin_") or not getattr(sys.modules.get(root), _POLICY, None):
+        if not fullname.startswith("ui_plugin_"):
             return None
+        root, separator, child = fullname.partition(".")
+        policy = getattr(sys.modules.get(root), _POLICY, None)
+        if not separator or policy is None:
+            return None
+        # PathFinder 会把目录中的文件名集合留在全局缓存。只跟踪本次导入新建的
+        # 标准目录查找器，排除插件扩展 __path__ 引入的其它搜索根。
+        parts = child.split(".")[:-1]
+        directory = str(policy.ui_path.absolute().joinpath(*parts))
+        track = all(p.isidentifier() for p in parts) and directory not in sys.path_importer_cache
         spec = PathFinder.find_spec(fullname, path, target)
+        if track:
+            finder = sys.path_importer_cache.get(directory)
+            if type(finder) is FileFinder:
+                policy.finders[directory] = ref(finder)
         if spec is not None and isinstance(spec.loader, SourceFileLoader):
             spec.loader = _PluginSourceLoader(fullname, spec.loader.path)
             return spec
         if spec is not None and spec.loader is None and spec.submodule_search_locations is not None:
             # 命名空间包没有 exec_module。按这次查得的 spec 区分同名但不同代的目录。
-            getattr(sys.modules[root], _POLICY).namespaces[fullname] = spec
+            policy.namespaces[fullname] = spec
             return spec
         return None
 
@@ -188,6 +201,11 @@ def retire_ui_package(name: str):
         for key, obj in policy.snapshot().items():
             if sys.modules.get(key) is obj:
                 del sys.modules[key]
+        for directory, reference in tuple(policy.finders.items()):
+            finder = reference()
+            if finder is not None and sys.path_importer_cache.get(directory) is finder:
+                sys.path_importer_cache.pop(directory, None)
+        policy.finders.clear()
 
 
 def restore_ui_package(name: str, root: ModuleType, modules: dict):

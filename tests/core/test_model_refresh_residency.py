@@ -59,3 +59,12 @@ def test_current_catalog_and_offline_force_stay_local(tmp_path, monkeypatch, all
     monkeypatch.setattr(sync, "_fetch_remote", lambda: pytest.fail("不应联网"))
     catalog = sync.load_dynamic_models(cache_path=path, force=not allow_network, allow_network=allow_network)
     assert catalog.from_cache and catalog.model_capabilities == data["model_capabilities"]
+
+
+@pytest.mark.parametrize("timestamp", [10**400, "过期"])
+def test_invalid_large_cache_timestamp_allows_online_recovery(tmp_path, monkeypatch, timestamp):
+    path = tmp_path / "catalog.json"
+    sync._save_cache({**_catalog(stale=False), "_cached_at": timestamp}, path)
+    monkeypatch.setattr(sync, "_fetch_remote", lambda: (({"当前": ["b"]}, {}, {}), "test"))
+    catalog = sync.load_dynamic_models(cache_path=path)
+    assert catalog.provider_models == {"当前": ["b"]} and not catalog.from_cache

@@ -4,6 +4,8 @@
 class History(tuple):
     """保留指纹元组的比较语义，兼容热更新前已存在的快照。"""
 
+    kinds: tuple[str, ...]
+
     def __new__(cls, hashes, sample):
         history = super().__new__(cls, hashes)
         history.kinds = tuple(map(_kind, sample))

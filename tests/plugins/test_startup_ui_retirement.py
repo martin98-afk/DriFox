@@ -23,8 +23,8 @@ def _probe():
         policy.members[module.__name__] = module
         imports._packages[name] = policy
         module.__dict__[imports._POLICY] = policy
-        module.data = bytearray(8 * 1024 * 1024)
-        module.callback = lambda: module.data
+        module.__dict__["data"] = bytearray(8 * 1024 * 1024)
+        module.__dict__["callback"] = lambda: module.__dict__["data"]
         return weakref.ref(module)
 
     old = load("startup")

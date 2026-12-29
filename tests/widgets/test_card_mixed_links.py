@@ -11,7 +11,7 @@ from plugins.qt_frontend.widgets.card_markdown import new_card_markdown
     (
         "[文档](https://example.org/a_b?k=1&b=2) 连续 [链接](#x)",
         "![图](https://example.org/a.png)\\[普通文本](/p)",
-        "[**嵌套**](./a_(b)) [另一个](url \"标题\")",
+        '[**嵌套**](./a_(b)) [另一个](url "标题")',
         "[引用][ref] [ref] 和 [ref](other)",
         "[a `b`](https://example.org/)  \n**下一行**",
         "[图](<有 空格>) &amp; _斜体_",

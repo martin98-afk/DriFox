@@ -20,6 +20,7 @@ PR3 扩展（多区域主题插件基础设施）：
 """
 
 import os
+from collections.abc import Callable
 
 from PyQt5.QtCore import QEvent, QRectF, Qt, QTimer, QVariantAnimation
 from PyQt5.QtGui import QPainter
@@ -301,9 +302,9 @@ def create_message_search_bar(host):
     from ..message_search import MessageSearchBar
 
     bar = MessageSearchBar(host)
-    query_handler = getattr(host, "_on_message_search_query", None)
-    next_handler = getattr(host, "_navigate_message_search", None)
-    close_handler = getattr(host, "_close_message_search", None)
+    query_handler: Callable[[str], None] | None = getattr(host, "_on_message_search_query", None)
+    next_handler: Callable[[int], None] | None = getattr(host, "_navigate_message_search", None)
+    close_handler: Callable[[], None] | None = getattr(host, "_close_message_search", None)
     if callable(query_handler):
         bar.queryChanged.connect(query_handler)
     if callable(next_handler):

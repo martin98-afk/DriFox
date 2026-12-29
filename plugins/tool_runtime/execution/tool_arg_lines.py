@@ -22,8 +22,7 @@ _EDIT_FIELDS = {
     "text": "text",
 }
 _LINE_FIELDS = {"write": {"content": "text"}, "edit": _EDIT_FIELDS, "multi_edit": _EDIT_FIELDS}
-_LINE_BREAKS = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
-_ENDINGS = tuple(_LINE_BREAKS)
+_ENDINGS = tuple("\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029")
 
 
 def _range_size(item: dict) -> int:
@@ -134,16 +133,17 @@ class _ProgressRows:
             before = self._old
 
         rows = self._rows
-        tail = text[self._offset :].splitlines(keepends=True)
-        for part in tail[:-1]:
-            line = part.rstrip(_LINE_BREAKS)
+        tail = text[self._offset :].splitlines()
+        if not tail:
+            return _row_diff(before, rows, text, True)
+        for line in islice(tail, len(tail) - 1):
             index = len(rows)
             # 长文件覆盖写入通常只改了几行。相同行直接引用快照中的原字符串。
             rows.append(before[index] if index < len(before) and line == before[index] else line)
-        self._offset = len(text) - len(tail[-1]) if tail else len(text)
-        if not tail:
-            return _row_diff(before, rows, text, True)
-        rows.append(tail[-1].rstrip(_LINE_BREAKS))
+        # splitlines 已去掉换行符。末行连同分隔符一起重读，以便识别跨包 CRLF。
+        ending = 2 if text.endswith("\r\n") else int(text.endswith(_ENDINGS))
+        self._offset = len(text) - len(tail[-1]) - ending
+        rows.append(tail[-1])
         try:
             return _row_diff(before, rows, text, True)
         finally:

@@ -32,14 +32,29 @@ def _measure(label, operation, repeats=5):
     return result, peak
 
 
+def test_large_text_key():
+    import hashlib
+
+    from plugins.qt_frontend.widgets.render.blocks import fingerprint
+
+    value = "长文本a" * (512 * 1024)
+    expected = hashlib.sha1(("text\x1f" + value + "\x1fTrue\x1f").encode()).hexdigest()[:12]
+    key, peak = _measure("text_cold", lambda: fingerprint("text", value, True))
+    assert key == expected
+    assert peak < 1024 * 1024
+
+
 def test_repeated_image_key():
     from plugins.qt_frontend.widgets.render import RenderCtx
     from plugins.qt_frontend.widgets.render.block_render import _block_key_uncached, block_key
+    from plugins.qt_frontend.widgets.render.blocks import KIND_IMAGE, fingerprint
 
     ctx = RenderCtx(streaming=True)
     image = {"url": "data:image/png;base64," + "A" * (4 << 20), "detail": "high"}
     block = {"type": "image_url", "image_url": image}
-    expected = _block_key_uncached(block, ctx, True)
+    expected = (KIND_IMAGE, fingerprint("image", str(image), ctx.compact))
+    cold, peak = _measure("image_cold", lambda: _block_key_uncached(block, ctx, True))
+    assert cold == expected and peak < 1024 * 1024
     assert block_key(block, ctx, True) == expected
     key, peak = _measure("image_key", lambda: block_key(block, ctx, True), 15)
     assert key == expected
@@ -59,7 +74,7 @@ def test_batch_and_screenshot(monkeypatch, tmp_path):
 
     def inject(results):
         worker = _make_vision_worker("gpt-4o")
-        messages = [{"role": "user", "content": "看图"}]
+        messages: list[dict] = [{"role": "user", "content": "看图"}]
         assert worker._try_inject_vision_content(results, messages)
         return messages[-1]["content"]
 
@@ -71,7 +86,28 @@ def test_batch_and_screenshot(monkeypatch, tmp_path):
     path = tmp_path / "test.bmp"
     with Image.new("RGB", (2048, 1536), (15, 23, 42)) as bmp:
         bmp.save(path)
-    expected = image_utils.compress_data_uri("data:image/bmp;base64," + base64.b64encode(path.read_bytes()).decode())
+    uri = "data:image/bmp;base64," + base64.b64encode(path.read_bytes()).decode()
+    expected = image_utils.compress_image_bytes(path.read_bytes())
+    assert expected is not None
+
+    def embedded():
+        image_utils._COMPRESS_CACHE.clear()
+        return image_utils.compress_data_uri(uri)
+
+    compressed, peak = _measure("embedded", embedded)
+    assert compressed == expected
+    assert peak < 16 << 20
+
+    payload = uri.split(",", 1)[1]
+
+    def separated():
+        image_utils._COMPRESS_CACHE.clear()
+        return image_utils.compress_image_payload("image/bmp", payload)
+
+    compressed, peak = _measure("separated", separated)
+    assert compressed == expected
+    assert peak < 13 << 20
+    assert image_utils.compress_data_uri(uri) is compressed
 
     def screenshot():
         image_utils._COMPRESS_CACHE.clear()

@@ -302,7 +302,7 @@ def _parse_param_name(name_raw: str) -> dict:
     return {"name": name, "required": True}
 
 
-def _parse_raw_params_to_command_params(raw: any, mutex_groups: dict = None) -> list:
+def _parse_raw_params_to_command_params(raw: Any, mutex_groups: dict | None = None) -> list:
     """将 YAML frontmatter 中的参数描述统一转为 CommandParameter 列表
 
     支持格式：

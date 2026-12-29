@@ -247,6 +247,27 @@ def _looks_like_image(data: bytes, ext: str) -> bool:
     # WebP 是 RIFF 容器，两个标记必须同时存在。GIF 的两种版本号则是互斥选项。
     matches = (data.startswith(m, off) for off, m in magics)
     return all(matches) if ext == ".webp" else any(matches)
+
+
+def _encode_image(stream, head: bytes) -> tuple[str, int]:
+    """按三字节边界编码。只在最后一次补齐，短读也与整图编码完全相同。"""
+    parts = []
+    size = 0
+    tail = b""
+    chunk = head
+    while chunk:
+        size += len(chunk)
+        chunk = tail + chunk
+        end = len(chunk) - len(chunk) % 3
+        if end:
+            parts.append(base64.b64encode(memoryview(chunk)[:end]).decode("ascii"))
+        tail = chunk[end:]
+        chunk = stream.read(192 * 1024)
+    if tail:
+        parts.append(base64.b64encode(tail).decode("ascii"))
+    return "".join(parts), size
+
+
 _MAX_GREP_CONTENT_LENGTH = 15000
 
 # 无命中上限的 grep 是否走线程池并行扫描。实测并行 72.55ms vs 串行 59.28ms
@@ -603,17 +624,21 @@ def _read_text_or_media(tool_ctx, **kwargs):
         if ext in IMAGE_EXTENSIONS:
             if tool_ctx.get("structured_result"):
                 return ToolResult(False, error="程序化读取仅支持文本文件")
-            img_bytes = full_path.read_bytes()
-            if _looks_like_image(img_bytes, ext):
-                if mode != "range":
-                    return ToolResult(False, error="图片不支持按符号或大纲读取")
+            encoded = None
+            with full_path.open("rb") as stream:
+                head = stream.read(12)
+                if _looks_like_image(head, ext):
+                    if mode != "range":
+                        return ToolResult(False, error="图片不支持按符号或大纲读取")
+                    encoded = _encode_image(stream, head)
+            if encoded is not None:
+                img_b64, size = encoded
                 mime_map = {
                     ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
                     ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp",
                 }
                 mime = mime_map.get(ext, "image/png")
-                img_b64 = base64.b64encode(img_bytes).decode("utf-8")
-                size_kb = len(img_bytes) / 1024
+                size_kb = size / 1024
                 preview = f"[图片: {display} ({size_kb:.1f} KB, {ext.upper()})]"
                 _record_mtime(tool_ctx, full_path)
                 return ToolResult(True, content=preview, image_data={"mime": mime, "data": img_b64})
@@ -660,7 +685,7 @@ def _read_text_or_media(tool_ctx, **kwargs):
         _record_mtime(tool_ctx, full_path)
         memo = tool_ctx.get("_read_memo") if set(kwargs) == {"path"} and not tool_ctx.get("structured_result") else None
         stamp = _read_stamp(full_path, owner) if memo else None
-        if stamp and callable(memo) and (latest := engine.latest(owner, full_path)):
+        if stamp and callable(memo) and (latest := engine.latest_entry(owner, full_path)):
             cached = memo((stamp, latest[0]))
             if isinstance(cached, tuple) and len(cached) == 2:
                 with full_path.open("rb") as stream:
@@ -670,12 +695,14 @@ def _read_text_or_media(tool_ctx, **kwargs):
                     return _text_result(text, dict(fields))
         raw = _snapshot_bytes(full_path)
         decoded = None
-        if raw is not None:
+        if raw is not None and startline <= 500 and len(raw) >= 128 * 1024:
+            editable = _edit_engine.editable_utf8(raw)
+        else:
             try:
-                decoded = _edit_engine.decode(raw)
+                decoded = _edit_engine.decode(raw) if raw is not None else None
             except ValueError:
                 pass
-        editable = decoded is not None
+            editable = decoded is not None
         if decoded is not None and startline > 500:
             # 利用签发 ref 时已校验的文本，仅读取本页。不能用 splitlines 拆开 Unicode 分隔符。
             text = _line_text(decoded)
@@ -1093,7 +1120,7 @@ def _edit_impl(tool_ctx, **kwargs):
             return ToolResult(False, error=f"File not found: {path}")
         ref = kwargs.get("ref") or kwargs.get("correction_ref") or None
         store, owner = _edit_engine.state(tool_ctx)
-        if ref or store.latest(owner, full_path) or any(k in kwargs for k in ("ref", "resume", "corrections", "identifier")):
+        if ref or store.latest_entry(owner, full_path) or any(k in kwargs for k in ("ref", "resume", "corrections", "identifier")):
             return _reference_edit(tool_ctx, full_path, ref, kwargs)
         if not old_string or "edits" in kwargs or "newString" not in kwargs:
             return ToolResult(False, error="请先 read 或 grep 获取 ref")
@@ -1221,7 +1248,7 @@ def _multi_edit_impl(tool_ctx, **kwargs):
             return ToolResult(False, error=f"File not found: {path}")
         ref = kwargs.get("ref") or kwargs.get("correction_ref") or None
         store, owner = _edit_engine.state(tool_ctx)
-        if ref or store.latest(owner, full_path) or any(k in kwargs for k in ("ref", "resume", "corrections", "identifier")):
+        if ref or store.latest_entry(owner, full_path) or any(k in kwargs for k in ("ref", "resume", "corrections", "identifier")):
             return _reference_edit(tool_ctx, full_path, ref, kwargs)
         edits = _normalize_edits(kwargs.get("edits"))
         if any(k in kwargs for k in _SHORT_FIELDS):

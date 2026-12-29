@@ -3103,7 +3103,9 @@ class MessageCard(SimpleCardWidget):
             self._show_image_dialog(None, image_url, url=image_url)
             return
         if image_url and (image_url.startswith("file://") or os.path.isabs(image_url)):
-            path = QUrl(image_url).toLocalFile() if image_url.startswith("file://") else image_url
+            from PyQt5.QtCore import QDir
+
+            path = QDir.toNativeSeparators(QUrl(image_url).toLocalFile()) if image_url.startswith("file://") else image_url
             self._show_image_dialog(path, None, url=image_url)
             return
         if image_url and image_url.startswith(("http://", "https://")):
@@ -5670,12 +5672,15 @@ class MessageCard(SimpleCardWidget):
             稳定位置（0..len）；无任何锚点（历史会话等非流式路径）→ None（调用方兜底 append）。
         """
         ref = self._tool_anchor_refs.get(tool_call_id)
+        pos = self._tool_insert_anchors.get(tool_call_id)
         if ref is not None and isinstance(self._content_data, list):
+            if pos and pos <= len(self._content_data) and self._content_data[pos - 1] is ref:
+                return pos
             # 用对象身份（is）定位，避免内容相同的不同块误匹配
             for _i, _b in enumerate(self._content_data):
                 if _b is ref:
                     return _i + 1
-        return self._tool_insert_anchors.get(tool_call_id)
+        return pos
 
     def append_tool_result(
         self,
@@ -5739,7 +5744,7 @@ class MessageCard(SimpleCardWidget):
         # 错误挂载 data-streaming 属性导致样式混乱
         if tool_call_id:
             self._finished_streaming_ids.add(tool_call_id)
-            self._tool_snapshot_lines.pop(tool_call_id, None)
+            self._forget_tool_preview(tool_call_id)
         # 优化：懒渲染模式下直接跳过 markdown 渲染，避免不必要的计算
         if not self._lazy_rendered or not self.viewer:
             self._pending_content = self._content_data
@@ -6216,8 +6221,19 @@ class MessageCard(SimpleCardWidget):
     # ── 工具流式调用块 ──────────────────────────────────
 
     def _find_tool_progress(self, tool_call_id: str) -> Optional[Dict[str, Any]]:
-        if isinstance(self._content_data, list):
-            for block in self._content_data:
+        blocks = self._content_data
+        if isinstance(blocks, list):
+            # 运行框通常仍在首次插入位置。并行调用可能使位置偏移，必须核对类型和调用 ID。
+            pos = self._tool_insert_anchors.get(tool_call_id)
+            if pos is not None and pos < len(blocks):
+                block = blocks[pos]
+                if (
+                    isinstance(block, dict)
+                    and block.get("type") == "tool_streaming"
+                    and block.get("tool_call_id") == tool_call_id
+                ):
+                    return block
+            for block in blocks:
                 if (
                     isinstance(block, dict)
                     and block.get("type") == "tool_streaming"
@@ -7043,9 +7059,15 @@ class MessageCard(SimpleCardWidget):
                 return
         self._inject_tool_streaming_html(tool_call_id, tool_name, preview, char_count, completed=True)
 
+    def _forget_tool_preview(self, tool_call_id: str) -> None:
+        self._tool_snapshot_lines.pop(tool_call_id, None)
+        if previews := self.__dict__.get("_tool_streaming_preview_cache"):
+            previews.pop((tool_call_id, False), None)
+            previews.pop((tool_call_id, True), None)
+
     def remove_tool_streaming(self, tool_call_id: str):
         """移除工具流式块 — 工具执行完成后清理"""
-        self._tool_snapshot_lines.pop(tool_call_id, None)
+        self._forget_tool_preview(tool_call_id)
         # v2：运行框是块系统里的 tool_streaming 块，移出列表即由补丁删除 DOM
         if self._uses_tool_progress_blocks() and isinstance(self._content_data, list):
             before = len(self._content_data)
@@ -7516,6 +7538,11 @@ class MessageCard(SimpleCardWidget):
         self._pending_content = None  # 待渲染内容
         self._finished_streaming_ids.clear()  # 流式 ID 集合
         self._tool_snapshot_lines.clear()
+        # 位置锚点和思考块直接引用正文。即使 Qt 尚未销毁卡片，也应让旧消息可以回收。
+        self._tool_anchor_refs.clear()
+        self._tool_insert_anchors.clear()
+        self._active_thinking_block = None
+        self.__dict__.pop("_tool_streaming_preview_cache", None)
         self._tool_args_first_seen_ids.clear()
         # 🐛 F3（次要提示 2）：工具登记集合随卡片销毁清空——否则边缘场景
         # （cleanup 后 _has_active_tools() 被误调）会因残留登记误判"仍有活跃工具"。

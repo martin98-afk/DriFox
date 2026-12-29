@@ -127,3 +127,55 @@ def test_finalized_code_keeps_widgets_without_parse_state(qtbot):
     view.finish_streaming()
     assert view._parse_cache == (None, None)
     assert view._widgets == widgets and view.get_plain_text() == text
+
+
+def test_long_plain_code_append_matches_whole_document(qtbot):
+    text = "def step(value):\n    return value < 42  # 注释🦊\n" * 140
+    chunks = ["x = 1", "2\r", "\n下一行\t= 3\n", "空格\u00a0换行\u2028结束\n", "尾行" * 130]
+    streamed = viewer.CodeBlockWidget(text, "python")
+    complete = viewer.CodeBlockWidget(text + "".join(chunks), "python")
+    for block in (streamed, complete):
+        qtbot.addWidget(block)
+        block.resize(580, 600)
+        block.show()
+    for chunk in chunks:
+        text += chunk
+        streamed.update_content({"code": text, "lang": "python"})
+    qtbot.wait(60)
+    assert streamed._raw_code == text
+    assert streamed.text_edit.toPlainText() == complete.text_edit.toPlainText()
+    current, expected = streamed.text_edit.document(), complete.text_edit.document()
+    assert current is not None and expected is not None
+    assert current.blockCount() == expected.blockCount()
+    assert not current.isModified()
+    for block in (streamed, complete):
+        bar = block.text_edit.verticalScrollBar()
+        assert bar is not None
+        bar.setValue(bar.maximum())
+    qtbot.wait(40)
+    assert streamed.grab().toImage() == complete.grab().toImage()
+
+
+def test_long_code_append_keeps_selection_and_rebuilds_after_replacement(qtbot):
+    from PyQt5.QtGui import QTextCursor
+
+    text = "value = 1\n" * 500
+    block = viewer.CodeBlockWidget(text, "python")
+    qtbot.addWidget(block)
+    edit = block.text_edit
+    cursor = edit.textCursor()
+    cursor.setPosition(5, QTextCursor.KeepAnchor)
+    edit.setTextCursor(cursor)
+    text += "after\n"
+    block.update_content({"code": text, "lang": "python"})
+    assert edit.textCursor().selectedText() == "value"
+    doc = edit.document()
+    assert doc is not None
+    revision = doc.revision()
+    block.update_content({"code": text, "lang": "python", "closed": True})
+    assert doc.revision() == revision
+    edit.setPlainText("external change")
+    block.update_content({"code": text + "tail", "lang": "python"})
+    assert edit.toPlainText() == text + "tail"
+    block.update_content({"code": "int x;\n", "lang": "cpp"})
+    assert block._lang == "cpp" and edit.toPlainText().strip() == "int x;"

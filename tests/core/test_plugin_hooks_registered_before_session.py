@@ -124,6 +124,57 @@ def test_reload_agents_registers_hooks_and_agents_together(manager, monkeypatch,
     assert "demo-sub" in names
 
 
+def test_empty_plugins_probe_each_directory_once(manager, monkeypatch, tmp_path):
+    """首次加载在卸载步骤没有旧 hook，不必为每个插件再检查一遍目录。"""
+    from plugins.extension_host.managers import plugin_manager as pm_mod
+
+    plugins = [_FakePlugin(tmp_path / str(i), f"blank-{i}") for i in range(120)]
+    pm = _FakePluginManager(plugins)
+    monkeypatch.setattr(pm_mod.PluginManager, "get_instance", classmethod(lambda _cls: pm))
+    am, _ = manager
+    calls = []
+
+    def observe(method):
+        def probe(path, *args, **kwargs):
+            if path.name in {"agents", "hooks"} and path.parent.parent == tmp_path:
+                calls.append(path)
+                return False
+            return method(path, *args, **kwargs)
+
+        return probe
+
+    for name in ("exists", "is_dir"):
+        monkeypatch.setattr(pathlib.Path, name, observe(getattr(pathlib.Path, name)))
+    am.reload_agents()
+    assert len(calls) == len(set(calls)) == 2 * len(plugins)
+
+
+def test_reload_handles_watcher_without_rules_and_owner_without_watcher(manager, monkeypatch, tmp_path):
+    """空配置可能只有去重记录，动态注册可能只有归属，两者都要在重载时清理。"""
+    from plugins.extension_host.managers import plugin_manager as pm_mod
+    from tools.eol_guard import write_text_keep_eol
+
+    root = tmp_path / "demo"
+    folder = root / "hooks"
+    folder.mkdir(parents=True)
+    file = folder / "hooks.json"
+    pm = _FakePluginManager([_FakePlugin(root, "demo")])
+    monkeypatch.setattr(pm_mod.PluginManager, "get_instance", classmethod(lambda _cls: pm))
+    am, hm = manager
+    write_text_keep_eol(file, "{}")
+    am.reload_agents()
+    assert str(file) in hm._config_watchers
+    assert "demo" not in hm._skill_to_hooks
+    config = {"SessionStart": [{"hooks": [{"id": "start", "type": "prompt", "prompt": "hello"}]}]}
+    write_text_keep_eol(file, json.dumps(config))
+    am.reload_agents()
+    assert len(hm._hooks["SessionStart"]) == 1
+    hm._clear_config_watcher(str(file))
+    am.reload_agents()
+    assert len(hm._hooks["SessionStart"]) == 1
+    assert hm._hooks["SessionStart"][0].hooks[0].id == "start"
+
+
 def test_reload_agents_skips_plugin_with_hooks_component_disabled(manager, monkeypatch, tmp_path):
     """hooks 组件整类停用的插件不注册 hooks（与 _load_agents 同口径）。"""
     from plugins.extension_host.managers import plugin_manager as pm_mod

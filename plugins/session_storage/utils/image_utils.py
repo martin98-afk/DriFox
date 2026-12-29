@@ -6,6 +6,8 @@
 """
 
 import base64
+import binascii
+import binascii
 import hashlib
 from collections import OrderedDict
 from io import BytesIO
@@ -23,13 +25,17 @@ _COMPRESS_CACHE_MAX = 4
 _COMPRESS_CACHE_BYTES = 12 * 1024 * 1024
 _DEFAULT_LIMIT = 5 * 1024 * 1024
 _DIGEST_CHUNK = 128 * 1024
-_NON_BASE64 = bytes(i for i in range(256) if i not in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+_NON_BASE64 = bytes(
+    i for i in range(256) if i not in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+)
 _COMPRESS_CACHE_LOCK = Lock()
 
 
-def _data_uri_digest(data_uri: str) -> str:
+def _data_uri_digest(data_uri: str, *, header: str = "") -> str:
     """data URI 稳定摘要（LRU 键与 revoke 的压缩图判定共用，保证口径一致）。"""
     digest = hashlib.sha1()
+    if header:
+        digest.update(header.encode("ascii", "ignore"))
     for start in range(0, len(data_uri), _DIGEST_CHUNK):
         digest.update(data_uri[start : start + _DIGEST_CHUNK].encode("ascii", "ignore"))
     return digest.hexdigest()
@@ -39,20 +45,21 @@ def iter_decoded_image(url: str, offset: int, *, errors: str = "strict"):
     """按完整四字符组解码。旧数据中的空白或其他非字母表字符不计入组长。"""
     carry = b""
     for start in range(offset, len(url), _DIGEST_CHUNK):
-        part = url[start : start + _DIGEST_CHUNK].encode("ascii", errors)
-        if b"=" in part or start + _DIGEST_CHUNK >= len(url):
+        part = url[start : start + _DIGEST_CHUNK]
+        if "=" in part or start + _DIGEST_CHUNK >= len(url):
             # 异常中段填充可能终止解码，不能另起一组。
-            yield base64.b64decode(carry + part + url[start + _DIGEST_CHUNK :].encode("ascii", errors))
+            yield base64.b64decode(carry + url[start:].encode("ascii", errors))
             return
-        if not carry and len(part) == _DIGEST_CHUNK:
+        if not carry and part.isascii():
             try:
-                decoded = base64.b64decode(part, validate=True)
+                # binascii 直接借用 ASCII 原串，避免再分配同长度的字节副本。
+                decoded = binascii.a2b_base64(part, strict_mode=True)
             except ValueError:
                 pass
             else:
                 yield decoded
                 continue
-        block = carry + part.translate(None, _NON_BASE64)
+        block = carry + part.encode("ascii", errors).translate(None, _NON_BASE64)
         end = len(block) - len(block) % 4
         carry = block[end:]
         yield base64.b64decode(block[:end])
@@ -126,6 +133,24 @@ def compress_image_bytes(raw: bytes) -> str | None:
     return compressed
 
 
+def compress_image_payload(mime: str, data: str) -> str | None:
+    """工具已分离 MIME 和正文。直接解码 ASCII 字符串，与完整 URI 共用压缩结果。"""
+    if len(data) <= _DEFAULT_LIMIT:
+        return None
+    digest = _data_uri_digest(data, header=f"data:{mime};base64,")
+    cached = _cached(digest)
+    if cached is not None:
+        return cached
+    try:
+        raw = binascii.a2b_base64(data)
+        compressed = _compress_bytes(raw, _DEFAULT_LIMIT, len(data))
+    except Exception as exc:
+        logger.warning(f"[Vision] 图片压缩异常: {exc}，返回原始图片")
+        return None
+    _remember(digest, compressed)
+    return compressed
+
+
 def persisted_image_uri(path: Path, mime: str) -> str:
     """超限落盘图直接压缩原始字节。由恢复侧按文件版本缓存，不再驻留一份原图编码。"""
     raw = path.read_bytes()
@@ -143,7 +168,11 @@ def _compress_impl(data_uri: str, max_bytes: int) -> str:
     if header_end == -1:
         return data_uri
     try:
-        raw = base64.b64decode(data_uri[header_end + 1 :])
+        # 复用持久化路径的分组解码规则。避免整段 base64 切片和整段 ASCII 副本并存。
+        with BytesIO() as decoded:
+            for chunk in iter_decoded_image(data_uri, header_end + 1):
+                decoded.write(chunk)
+            raw = decoded.getvalue()
         return _compress_bytes(raw, max_bytes, len(data_uri) - header_end - 1)
     except Exception as e:
         logger.warning(f"[Vision] 图片压缩异常: {e}，返回原始图片")

@@ -63,6 +63,7 @@ from .blocks import (
     BlockRender,
     RenderCtx,
     fingerprint,
+    image_fingerprint,
     live_key,
 )
 from .cache import BlockCache, SegmentPrefix
@@ -551,9 +552,10 @@ def _block_key_uncached(block: Dict[str, Any], ctx: RenderCtx, completed: bool) 
         )
 
     if btype in ("image_url", "input_image", "image"):
-        return KIND_IMAGE, fingerprint(
-            "image", str(block.get("image_url", "")) or str(block.get("image", "")), ctx.compact
-        )
+        image = block.get("image_url", "")
+        if type(image) is dict:
+            return KIND_IMAGE, image_fingerprint(image, ctx.compact)
+        return KIND_IMAGE, fingerprint("image", str(image) or str(block.get("image", "")), ctx.compact)
 
     if btype == "custom":
         return KIND_CUSTOM, fingerprint("custom", block.get("custom_type", ""), repr(block.get("data")), ctx.compact)

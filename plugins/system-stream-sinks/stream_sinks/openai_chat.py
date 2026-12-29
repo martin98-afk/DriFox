@@ -649,17 +649,14 @@ class OpenAIChatStreamSink:
             if saw_any_chunk and last_finish_reason in (None, "stop") and not tool_calls_found:
                 # 收到了事件但没有任何输出内容（无 content、无 reasoning、无 tool_calls）：
                 # 可能是服务端异常提前结束（如过载/代理断开但 HTTP 层正常结束）
-                has_text = bool(ctx.response_chunks or ctx.response_content_blocks)
-                # _get_reasoning_content 等价：ctx 上暴露 reasoning_content / reasoning_chunks
-                has_reasoning = bool(
-                    "".join(ctx.reasoning_chunks)
-                    if getattr(ctx, "reasoning_chunks", None)
-                    else getattr(ctx, "reasoning_content", "") or ""
-                )
-                if not has_text and not has_reasoning:
-                    raise StreamInterruptedError(
-                        "[空响应] 模型返回了空响应（未生成任何内容），可能是服务端过载或网络异常。请稍后重试。"
-                    )
+                if not (ctx.response_chunks or ctx.response_content_blocks):
+                    # 只检查是否存在非空推理块，避免在结束时额外拼接整段推理。
+                    chunks = getattr(ctx, "reasoning_chunks", None)
+                    has_reasoning = any(chunks) if chunks else bool(getattr(ctx, "reasoning_content", ""))
+                    if not has_reasoning:
+                        raise StreamInterruptedError(
+                            "[空响应] 模型返回了空响应（未生成任何内容），可能是服务端过载或网络异常。请稍后重试。"
+                        )
 
         # 🔧 修复：流式结束后立即回收临时对象（ChatCompletionChunk/Choice/Delta 链）
         # httpx+OpenAI 客户端在处理 900+ chunk 时创建大量临时 Python 对象，

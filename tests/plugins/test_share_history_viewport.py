@@ -49,6 +49,25 @@ def _visible(card):
     )
 
 
+def test_row_offsets_match_full_layout_after_out_of_order_measurements():
+    from bisect import bisect_right
+    from itertools import accumulate
+
+    offsets = import_module("plugins.share-history.ui.record_viewport")._RowOffsets(1025, 100)
+    sizes = [100] * 1025
+    for row, delta in [(1024, 17), (0, -20), (512, 81), (32, -40), (511, 20), (0, 3)]:
+        sizes[row] += delta
+        offsets.add(row, delta)
+        expected = list(accumulate(sizes, initial=6))
+        assert list(offsets) == expected
+        assert offsets[-1] == expected[-1]
+        for pixel in (0, expected[row] - 1, expected[row], expected[-1]):
+            assert bisect_right(offsets, pixel) == bisect_right(expected, pixel)
+    for invalid in (-1, 1025):
+        with pytest.raises(IndexError):
+            offsets.add(invalid, 10)
+
+
 def test_jump_resize_and_search(history, qtbot, qapp):
     card = history
     bar = card._scroll.verticalScrollBar()

@@ -50,6 +50,17 @@ def test_search_can_stop_before_reaching_last_part(monkeypatch):
     assert not index
 
 
+def test_stream_can_replace_parts_between_slices(monkeypatch):
+    monkeypatch.setattr(search, "_SEARCH_BLOCK_CHARS", 8)
+    parts = ["abc" * 100]
+    index = search.MessageSearchIndex("abc")
+    work = index.scan([[{"content": parts}]])
+    assert 0 < next(work) < 1
+    parts.clear()
+    list(work)
+    assert len(index) == 100
+
+
 def test_first_open_creates_one_search_bar(qtbot):
     class Host(QWidget):
         _toggle_message_search = OpenAIChatToolWindow._toggle_message_search

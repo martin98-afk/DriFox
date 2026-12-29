@@ -863,7 +863,7 @@ class WindowInfo:
     Attributes:
         plugin_name: 所属插件名
         window_id: 窗口唯一 ID（open_window/命令联动键）
-        widget_class: QWidget 子类（窗口内容页，填满客户区）
+        widget_class: QWidget 子类或创建窗口内容页的控件工厂
         title: 窗口标题（标题栏显示）
         icon_path: 标题栏图标路径（缺省用 DriFox 图标）
         width / height: 默认窗口几何
@@ -877,7 +877,7 @@ class WindowInfo:
 
     plugin_name: str
     window_id: str
-    widget_class: type
+    widget_class: type | Callable[..., Any]
     title: str = ""
     icon_path: str = ""
     width: int = 640
@@ -3062,7 +3062,7 @@ class UIPluginRegistry:
         self,
         plugin_name: str,
         window_id: str,
-        widget_class: type,
+        widget_class: type | Callable[..., Any],
         title: str = "",
         icon_path: str = "",
         width: int = 640,

@@ -21,7 +21,6 @@ from PyQt5.QtWidgets import QHBoxLayout, QLabel, QLineEdit, QScrollArea, QVBoxLa
 from drifox_zero.sdk import (
     BodyLabel,
     CaptionLabel,
-    ConfirmDialog,
     PrimaryPushButton,
     StrongBodyLabel,
     SwitchButton,
@@ -174,8 +173,8 @@ class _ProfileRow(QWidget):
         self.setObjectName("subagentProfileRow")
         # QWidget 子类不置位则 QSS 的 background/border 完全不绘制——
         # 行分隔线此前就是这样静默失效的，四行档案看不出边界。
-        self.setAttribute(Qt.WA_StyledBackground, True)
-        self.setAttribute(Qt.WA_Hover, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self._id_edit: Optional[QLineEdit] = None
         self._build(tree)
         bind_theme_qss(self, self._qss)
@@ -190,7 +189,7 @@ class _ProfileRow(QWidget):
         # 等级色条：独立控件而非行 border，行间自然留白，四段互不相连
         self._tier_bar = QWidget(self)
         self._tier_bar.setObjectName("subagentTierBar")
-        self._tier_bar.setAttribute(Qt.WA_StyledBackground, True)
+        self._tier_bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self._tier_bar.setFixedWidth(3)
         layout.addWidget(self._tier_bar)
 
@@ -252,7 +251,8 @@ class _ProfileRow(QWidget):
             right.addWidget(cancel)
             right.addWidget(confirm)
             for box in (self._name, self._desc, self._id_edit):
-                box.returnPressed.connect(confirm.click)
+                if box is not None:
+                    box.returnPressed.connect(confirm.click)
         else:
             # 常驻可见：删除是高频动作，藏进 hover 等于只给鼠标留路径
             remove = TransparentToolButton(get_icon("删除"), self)
@@ -265,6 +265,8 @@ class _ProfileRow(QWidget):
             self._model.valueChanged.connect(lambda _value: self._commit())
 
     def _confirm_remove(self):
+        from drifox_zero.sdk import ConfirmDialog
+
         name = self._name.text().strip() or self._profile["id"]
         dialog = ConfirmDialog(
             title="删除模型档案",
@@ -408,7 +410,7 @@ class ModelProfilesCard(QWidget):
         switch_box = QWidget(self)
         switch_layout = QHBoxLayout(switch_box)
         switch_layout.setContentsMargins(0, 0, 0, 0)
-        switch_layout.addWidget(self._enabled, 0, Qt.AlignLeft)
+        switch_layout.addWidget(self._enabled, 0, Qt.AlignmentFlag.AlignLeft)
         switch_layout.addStretch(1)
         layout.addLayout(
             _field_row(
@@ -441,7 +443,7 @@ class ModelProfilesCard(QWidget):
         self._add_button.clicked.connect(self._start_add)
         add_row = QHBoxLayout()
         add_row.setContentsMargins(0, 8, 0, 0)
-        add_row.addWidget(self._add_button, 0, Qt.AlignLeft)
+        add_row.addWidget(self._add_button, 0, Qt.AlignmentFlag.AlignLeft)
         add_row.addStretch(1)
         layout.addLayout(add_row)
 
@@ -533,7 +535,7 @@ class ModelProfilesCard(QWidget):
         """按当前档案重绘全部行（只在增删后调用）。"""
         while self._rows_layout.count():
             item = self._rows_layout.takeAt(0)
-            widget = item.widget()
+            widget = item.widget() if item is not None else None
             if widget is not None:
                 widget.setParent(None)
                 widget.deleteLater()
@@ -620,7 +622,7 @@ class ModelProfilesCard(QWidget):
     def _show_error(self, message: str) -> None:
         self._error.setText(message)
         self._error.setVisible(True)
-        if self._editor is not None:
+        if self._editor is not None and self._editor._id_edit is not None:
             self._editor._id_edit.setFocus()
             self._editor._id_edit.selectAll()
             QTimer.singleShot(50, self._reveal_editor)

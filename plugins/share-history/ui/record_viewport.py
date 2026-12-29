@@ -19,6 +19,8 @@ class _RowOffsets:
 
     def add(self, row: int, delta: int) -> None:
         index = row + 1
+        if not 0 < index < len(self._changes):
+            raise IndexError(row)
         while index < len(self._changes):
             self._changes[index] += delta
             index += index & -index

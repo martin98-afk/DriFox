@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from hashlib import sha256
 from tempfile import TemporaryFile
 from threading import Lock
-from typing import BinaryIO
 
 _ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 
@@ -19,7 +18,7 @@ class SnapshotStore:
     """每轮扫描共用一个临时文件，最后一个快照释放时自动关闭。小文件和热更新仍留在内存。"""
 
     def __init__(self):
-        self._file: BinaryIO | None = None
+        self._file = None
         self._lock = Lock()
         self._failed = False
 

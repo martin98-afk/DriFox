@@ -72,8 +72,10 @@ def _run():
             gaps = sorted((b - a) * 1000 for a, b in zip(ticks, ticks[1:]))
             memory = process.memory_info()
             private = f" private={memory.private / 1e6:.1f} MB" if hasattr(memory, "private") else ""
+            peak = getattr(memory, "peak_wset", None)
+            high_water = f" peakRSS={peak / 1e6:.1f} MB" if peak is not None else ""
             print(
-                f"[desktop] {stage} RSS={memory.rss / 1e6:.1f} MB{private} "
+                f"[desktop] {stage} RSS={memory.rss / 1e6:.1f} MB{private}{high_water} "
                 f"p95={gaps[int(len(gaps) * 0.95)]:.1f} ms max={max(gaps):.1f} ms "
                 f"超过 32 ms 共 {sum(gap > 32 for gap in gaps)} 次",
                 flush=True,

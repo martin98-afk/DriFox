@@ -76,20 +76,23 @@ def start_gc_tracer():
         return None
     import gc
 
+    t0: float | None = None
+
     def _on_gc(phase, info):
+        nonlocal t0
         try:
             if phase == "start":
-                _on_gc.t0 = time.perf_counter()
+                t0 = time.perf_counter()
                 return
             # gc.callbacks 只有 start/stop 两个阶段（无 "exec"）；collect 结束在 stop
             if phase != "stop":
                 return
             if int(info.get("generation", 0) or 0) < 2:
                 return
-            t0 = getattr(_on_gc, "t0", None)
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2) if t0 else 0.0
             _perf_jsonl.append_event(
-                "gc_gen2", elapsed_ms,
+                "gc_gen2",
+                elapsed_ms,
                 {
                     "collected": int(info.get("collected", 0) or 0),
                     "uncollectable": int(info.get("uncollectable", 0) or 0),

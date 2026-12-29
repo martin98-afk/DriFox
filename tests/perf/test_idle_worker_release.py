@@ -45,3 +45,28 @@ def test_release_before_worker_reuse(monkeypatch):
             assert retained < 1_000_000
         finally:
             tracemalloc.stop()
+
+
+def test_long_session_finish_metadata():
+    from statistics import median
+
+    from plugins.conversation_engine.core.conversation import message_content as content
+
+    session = ChatSession()
+    messages = session.messages
+    messages.extend({"role": "assistant", "content": f"历史记录 {i} 🦊"} for i in range(10_000))
+    previous = content.consolidate_messages(messages, owner=session)
+    times = []
+    try:
+        for index in range(11):
+            messages[-1].update(model_name=f"model-{index}", elapsed=index + 1)
+            start = perf_counter()
+            result = content.consolidate_messages(messages, owner=session)
+            times.append((perf_counter() - start) * 1000)
+            assert result[-1]["model_name"] == f"model-{index}"
+            assert "model_name" not in previous[-1]
+        print(f"10k messages finish={median(times[1:]):.3f} ms")
+        assert result == [content.normalize_message(item) for item in messages]
+        assert result[0] is previous[0]
+    finally:
+        content.invalidate_consolidate_cache(messages, release=True)

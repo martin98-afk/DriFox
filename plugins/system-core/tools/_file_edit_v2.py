@@ -17,9 +17,14 @@ import tempfile
 import threading
 import uuid
 from collections import OrderedDict
-from compression import zstd
 from typing import NamedTuple
 from pathlib import Path
+
+try:
+    from compression import zstd as _codec
+except ImportError:
+    # 精简版 Python 可能未构建可选扩展 _zstd。
+    import zlib as _codec
 
 MAX_BYTES = 4 * 1024 * 1024
 _AUTO_VERIFY_BYTES = 256 * 1024
@@ -37,6 +42,23 @@ def decode(raw: bytes) -> str:
     if b"\0" in raw:
         raise ValueError("拒绝编辑含 NUL 的文件")
     return raw.decode("utf-8-sig")
+
+
+def editable_utf8(raw: bytes) -> bool:
+    """只读前几行时分段校验整个快照，避免为页外字符分配整份宽字符串。"""
+    if b"\0" in raw:
+        return False
+    # UTF-8 的 BOM 本身也是合法字符。预览仍由 utf-8-sig 去掉文件开头的 BOM。
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    view = memoryview(raw)
+    chunk = 64 * 1024
+    try:
+        for start in range(0, len(raw), chunk):
+            decoder.decode(view[start : start + chunk])
+        decoder.decode(b"", final=True)
+    except UnicodeDecodeError:
+        return False
+    return True
 
 
 def lock(path: Path):
@@ -63,7 +85,7 @@ _Payload = bytes | _Packed
 def _pack(raw: bytes) -> _Payload:
     # 索引按完整内容比较。压缩结果与普通 bytes 分开，原文即使恰好是另一份压缩帧也不会相等。
     if len(raw) >= 64 * 1024:
-        packed = zstd.compress(raw, 1)
+        packed = _codec.compress(raw, 1)
         if len(packed) <= len(raw) * 3 // 4:
             return _Packed(len(raw), packed)
     return raw
@@ -82,7 +104,7 @@ class _Stored(NamedTuple):
         # 兼容旧加载器迁移快照时读取 item.raw。
         if isinstance(self.payload, bytes):
             return self.payload
-        return zstd.decompress(self.payload.data)
+        return _codec.decompress(self.payload.data)
 
     def snapshot(self, raw: bytes | None = None) -> Snapshot:
         return Snapshot(
@@ -164,7 +186,9 @@ class Store:
             else:
                 self._payloads[payload] = payload, count - 1
 
-    def issue(self, owner: tuple, path: Path, raw: bytes, visible: list[tuple[int, int]], *, full: bool = False, windows=()) -> str | None:
+    def issue(
+        self, owner: tuple, path: Path, raw: bytes, visible: list[tuple[int, int]], *, full: bool = False, windows=()
+    ) -> str | None:
         if len(raw) > MAX_BYTES:
             return None
         item = _Stored(owner, path.resolve(), self._key(raw), tuple(visible), full, tuple(windows))
@@ -200,15 +224,18 @@ class Store:
                 raise ValueError("引用已过期或会话、路径不匹配，请重新 read")
         return self._snapshot(item)
 
-    def latest(self, owner: tuple, path: Path) -> tuple[str, Snapshot] | None:
+    def latest_entry(self, owner: tuple, path: Path) -> tuple[str, _Stored] | None:
+        # 分页缓存和编辑入口只需要引用号或存在性，避免为此解压整份文件。
         target = path.resolve()
         with _GUARD:
             for key, item in reversed(self.refs.items()):
                 if item.owner == owner and item.path == target:
-                    break
-            else:
-                return None
-        return key, self._snapshot(item)
+                    return key, item
+        return None
+
+    def latest(self, owner: tuple, path: Path) -> tuple[str, Snapshot] | None:
+        entry = self.latest_entry(owner, path)
+        return (entry[0], self._snapshot(entry[1])) if entry else None
 
     def matching(self, owner: tuple, path: Path, raw: bytes | None) -> tuple[Snapshot, ...]:
         if raw is None or len(raw) > MAX_BYTES:
@@ -219,8 +246,11 @@ class Store:
             shared = self._payloads.get(payload)
             if shared is None:
                 return ()
-            return tuple(value.snapshot(raw) for value in self.refs.values()
-                         if value.payload is shared[0] and value.owner == owner and value.path == target)
+            return tuple(
+                value.snapshot(raw)
+                for value in self.refs.values()
+                if value.payload is shared[0] and value.owner == owner and value.path == target
+            )
 
     def save(self, owner: tuple, path: Path, operations: list[tuple[str | None, dict]]) -> str:
         payload_size = sum(len(str(item)) for _, item in operations)
@@ -233,7 +263,9 @@ class Store:
                 self.pending.popitem(last=False)
         return token
 
-    def resume(self, owner: tuple, path: Path, token: str, ref: str | None, corrections: list[dict]) -> list[tuple[str | None, dict]]:
+    def resume(
+        self, owner: tuple, path: Path, token: str, ref: str | None, corrections: list[dict]
+    ) -> list[tuple[str | None, dict]]:
         with _GUARD:
             pending = self.pending.get(token)
         if pending is None or pending[:2] != (owner, path.resolve()):
@@ -285,6 +317,7 @@ def state(ctx: dict) -> tuple[Store, tuple]:
         store = ws["get"]("file_edit_v2")
         if (
             getattr(store, "protocol", None) != Store.protocol
+            or not callable(getattr(store, "latest_entry", None))
             or not callable(getattr(store, "latest", None))
             or not callable(getattr(store, "matching", None))
         ):
@@ -297,10 +330,22 @@ def state(ctx: dict) -> tuple[Store, tuple]:
                 and isinstance(getattr(previous, "pending", None), OrderedDict)
                 and isinstance(getattr(previous, "size", None), int)
             ):
+                migrated: dict[bytes, _Payload] = {}
                 for key, item in previous.refs.items():
-                    store._retain(key, _Stored(
-                        item.owner, item.path, _pack(item.raw), item.visible, item.full_visible, item.windows
-                    ))
+                    raw = item.raw
+                    if raw not in migrated:
+                        migrated[raw] = _pack(raw)
+                    store._retain(
+                        key,
+                        _Stored(
+                            item.owner,
+                            item.path,
+                            migrated[raw],
+                            item.visible,
+                            getattr(item, "full_visible", False),
+                            getattr(item, "windows", ()),
+                        ),
+                    )
                 store.pending = previous.pending.copy()
             ws["set"]("file_edit_v2", store)
     return store, owner

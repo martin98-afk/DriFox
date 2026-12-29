@@ -611,6 +611,8 @@ def test_search_progress_retargets_without_moving_the_input(qtbot, monkeypatch):
         ("🐾 错误码 ERR " * 1200, "错误码 err", 1200),
         ("日志 İ 日志 ı 日志 i 日志 I " * 300, "日志 i", 1200),
     ],
+    # Windows 的 PYTEST_CURRENT_TEST 不能包含超过 32767 个字符的测试 ID。
+    ids=["emoji", "latin", "overlap", "turkish", "mixed", "mixed-turkish"],
 )
 def test_user_search_counts_beyond_highlight_limit(qtbot, text, query, total):
     from plugins.qt_frontend.widgets.message_search import highlight_user_text

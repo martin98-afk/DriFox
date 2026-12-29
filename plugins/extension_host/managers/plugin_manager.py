@@ -75,7 +75,7 @@ _PLUGIN_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _DISCOVERY_CACHE_SCHEMA_VERSION = 10
 
 
-def _finish_scan[T](steps: Generator[None, None, T]) -> T:
+def _finish_scan[T](steps: Generator[int | None, None, T]) -> T:
     """命令行和运行时重扫同步消费桌面端的扫描步骤，返回同一个结果。"""
     try:
         while True:
@@ -629,7 +629,53 @@ class PluginManager:
         """同步入口供命令行、重扫和测试使用。"""
         _finish_scan(self.initialize_steps(app_data_dir, desktop=False))
 
-    def initialize_steps(self, app_data_dir: Optional[Path] = None, *, desktop: bool = True):
+    def _desktop_candidates(self, background: bool):
+        """只读取候选清单和组件，不执行插件，也不在工作线程发布发现结果。"""
+        roots = tuple(self._discovery_roots())
+        candidates: list[PluginInfo] = []
+
+        def collect():
+            for kind, directory in roots:
+                for plugin in self._iter_plugin_dirs(directory, kind):
+                    if plugin is not None:
+                        candidates.append(plugin)
+                    yield None
+
+        # 已装载实例的重扫涉及当前运行状态，仍在所属线程执行。
+        if background and not self._plugins:
+            from concurrent.futures import Future
+            from threading import Event, Thread
+
+            cancelled = Event()
+            finished: Future[None] = Future()
+
+            def scan():
+                try:
+                    for _ in collect():
+                        if cancelled.is_set():
+                            break
+                except BaseException as exc:
+                    finished.set_exception(exc)
+                else:
+                    finished.set_result(None)
+
+            try:
+                Thread(target=scan, daemon=True, name="plugin-discovery").start()
+            except RuntimeError:
+                logger.debug("[PluginManager] 后台发现不可用，回到逐目录扫描")
+            else:
+                try:
+                    while not finished.done():
+                        yield 4
+                    finished.result()
+                    return candidates
+                finally:
+                    cancelled.set()
+
+        yield from collect()
+        return candidates
+
+    def initialize_steps(self, app_data_dir: Optional[Path] = None, *, desktop: bool = True, background: bool = False):
         """桌面启动按目录和缓存条目分片，工具由宿主在服务就绪后分片注册。
 
         只有同步入口需要定时预载。慢启动时旧的两秒定时器会抢先接管迭代器，
@@ -649,11 +695,7 @@ class PluginManager:
         if self._safe_mode:
             logger.warning("[PluginManager] 安全模式：仅加载系统插件（跳过 Claude/用户插件）")
             if desktop:
-                system = []
-                for plugin in self._iter_plugin_dirs(self._SYSTEM_PLUGIN_DIR, "system"):
-                    if plugin is not None:
-                        system.append(plugin)
-                    yield None
+                system = yield from self._desktop_candidates(background)
                 self._activate_system_plugins(system)
             else:
                 self._discover_system_plugins()
@@ -715,11 +757,8 @@ class PluginManager:
         if desktop:
             # 候选项只保留在当前生成器中。窗口中途关闭时不暴露半份插件表或配置卡。
             groups = {"system": {}, "claude": {}, "user": {}}
-            for kind, directory in self._discovery_roots():
-                for plugin in self._iter_plugin_dirs(directory, kind):
-                    if plugin is not None:
-                        groups[kind][plugin.name] = plugin
-                    yield None
+            for plugin in (yield from self._desktop_candidates(background)):
+                groups[plugin.plugin_type][plugin.name] = plugin
             selected, _ = self._select_discovered(groups)
         else:
             selected, _ = self._scan_selected_plugins()

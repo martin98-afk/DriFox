@@ -28,8 +28,10 @@ def receiver(request, qtbot, monkeypatch):
 
     monkeypatch.setattr(process, "readAllStandardOutput", read)
     monkeypatch.setattr(servo_view, "_PACKET_BUDGET_NS", 0)
-    receive = process._route_packets if owner else view._read
-    finish = process._on_finished if owner else view._finished
+    if isinstance(process, servo_view._ChatServoProcess):
+        receive, finish = process._route_packets, process._on_finished
+    else:
+        receive, finish = view._read, view._finished
     yield view, pending, receive, finish
     view.shutdownRenderer()
 
@@ -56,7 +58,7 @@ def test_finish_drains_queued_packets_before_failure(receiver, monkeypatch):
     pending.append(_wire(view, b'{"n":0}') + _wire(view, b'{"n":1}'))
     receive()
     assert events == [0]
-    finish(1, QProcess.NormalExit)
+    finish(1, QProcess.ExitStatus.NormalExit)
     assert events == [0, 1, "exit"]
 
 

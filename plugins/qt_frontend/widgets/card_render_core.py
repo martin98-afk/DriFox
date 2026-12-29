@@ -4365,7 +4365,8 @@ _SKELETON_CACHE_MAX = 48
 # v184：流式有序列表复用已显示的序号行，多位编号向左展开。
 # v185：正文高度报告区分逐字显示和内容丢失。
 # v186：已显示的正文在完成时平滑接续末包，并遵循应用的动效偏好。
-_SKELETON_CACHE_VERSION = 186
+# v187：慢帧下分摊单次长回复的揭示额度，避免首包或末包跳字。
+_SKELETON_CACHE_VERSION = 187
 
 
 def _js_literal(value) -> str:

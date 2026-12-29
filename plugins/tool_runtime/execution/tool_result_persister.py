@@ -25,9 +25,10 @@ import re
 import time
 from collections import deque
 from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, field
+from itertools import islice
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from dataclasses import dataclass, field
 from typing import Any, Dict, List, Tuple
 
 import orjson
@@ -59,6 +60,7 @@ _FAILURE_PERSIST_LIMIT = 50_000
 #   _FAILURE_PERSIST_LIMIT    失败结果兜底（本函数新增，不随用户配置变）
 #   _HARD_PERSIST_LIMIT       单条绝对上限（凌驾于一切豁免之上）
 
+
 def needs_persist(
     content_len: int,
     success: bool,
@@ -82,6 +84,7 @@ def needs_persist(
             return True
         return content_len > failure_limit
     return content_len > single_threshold
+
 
 def is_command_failure(result: Dict[str, Any]) -> bool:
     content = result.get("content")
@@ -109,11 +112,9 @@ def _line_ranges(content: str) -> Iterator[tuple[int, int]]:
 
 def _command_failure_preview(content: str, file_path: str) -> str:
     # 只定位首个错误附近的行。单行也可能有数百万字符，不能先拆开全部输出。
-    from itertools import islice
-
     lines = _line_ranges(content)
     first = next(lines, (0, 0))
-    recent = deque(maxlen=2)
+    recent: deque[tuple[int, int]] = deque(maxlen=2)
     middle = ""
     for start, end in lines:
         # 行内诊断都含有 Error。极长的无关行先用字符串搜索排除，避免逐字符跑正则。
@@ -128,11 +129,11 @@ def _command_failure_preview(content: str, file_path: str) -> str:
     # 合并 CRLF 最多把长度减半，额外留一个分隔符以覆盖末尾换行。
     tail = "\n".join(content[-2002:].splitlines()[-12:])[-1000:]
     excerpt = "\n".join(part for part in (middle if middle not in tail else "", tail) if part)
-    return f"<persisted-output>\n{content[:first[1]]}\n完整日志（用 read 分段读取）：{file_path}\n{excerpt}\n</persisted-output>"
+    return f"<persisted-output>\n{content[: first[1]]}\n完整日志（用 read 分段读取）：{file_path}\n{excerpt}\n</persisted-output>"
 
 
-_CHUNK_CHARS = 64_000
 _WRAP_WIDTH = 100
+_CHUNK_CHARS = 640 * _WRAP_WIDTH
 
 
 def _payload_chunks(content: str, wrap: bool) -> Iterator[bytes]:
@@ -296,9 +297,7 @@ class ToolResultPersister:
             #    适用范围：完整链路上 SKIP_TOOLS 已由 tool_offload.apply 的 indices
             #    前置排除（同源集合，实测 same set），此处的绕过只在直接调 process
             #    的路径（测试/脚本/其他调用方）生效；保留是为了表达「>200K 优先于名单」。
-            forced = content_len > _HARD_PERSIST_LIMIT or (
-                success is False and content_len > _FAILURE_PERSIST_LIMIT
-            )
+            forced = content_len > _HARD_PERSIST_LIMIT or (success is False and content_len > _FAILURE_PERSIST_LIMIT)
             if not forced:
                 # 3/4/5) 跳过工具 / 空内容 / 非 bash 格式的失败结果
                 if name in SKIP_TOOLS or content_len == 0:
@@ -310,9 +309,7 @@ class ToolResultPersister:
 
             tc_id = r.get("tool_call_id", "")
             # 已冻结的结果复用路径和预览。
-            if tc_id in self._frozen or needs_persist(
-                content_len, success, single_threshold, hit_cf
-            ):
+            if tc_id in self._frozen or needs_persist(content_len, success, single_threshold, hit_cf):
                 try:
                     persisted_path = self._frozen.get(tc_id) or self._persist(r, content)
                 except Exception as e:
@@ -409,7 +406,7 @@ class ToolResultPersister:
             try:
                 parsed = orjson.loads(content.strip())
                 return orjson.dumps(parsed, option=orjson.OPT_INDENT_2).decode("utf-8")
-            except (orjson.JSONDecodeError, TypeError, ValueError):
+            except orjson.JSONDecodeError, TypeError, ValueError:
                 pass
 
         # 2) 非 JSON 超长单行 -> 强制换行
@@ -503,7 +500,7 @@ class ToolResultPersister:
 
         try:
             parsed = orjson.loads(content.strip())
-        except (orjson.JSONDecodeError, TypeError, ValueError):
+        except orjson.JSONDecodeError, TypeError, ValueError:
             return ""
 
         # 收集结构信息
@@ -588,4 +585,3 @@ class ToolResultPersister:
             )
 
         return block
-

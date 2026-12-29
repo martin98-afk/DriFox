@@ -36,6 +36,7 @@ class AgentThreadStore:
         self._checkpoint_lock = threading.RLock()
         self.owner = owner
         self.ready = False
+        self._schema_created = False
 
     def execute(self, sql: str, params: tuple = ()) -> Any:
         verb = sql.lstrip().split(None, 1)[0].upper() if sql.strip() else ""
@@ -92,10 +93,10 @@ class AgentThreadStore:
         # 放过一个遗留轮次，也不要把活着的进程判死。
         return abs(live_started - started) <= 2.0
 
-    def ensure(self):
-        if self.ready:
-            return
-        self.execute(
+    def _schema(self) -> list[str]:
+        schema: list[str] = []
+        add = schema.append
+        add(
             f"CREATE TABLE IF NOT EXISTS {self.turns} ("
             "turn_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, session_id TEXT NOT NULL, "
             "parent_id TEXT NOT NULL, source_turn TEXT NOT NULL, agent TEXT NOT NULL, "
@@ -103,39 +104,64 @@ class AgentThreadStore:
             "initial_size INTEGER NOT NULL DEFAULT 0, input_cursor INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, checkpoint TEXT NOT NULL DEFAULT '[]', "
             "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
         )
-        self.execute(
+        add(
             f"CREATE UNIQUE INDEX IF NOT EXISTS {self.turns}_active ON {self.turns} (thread_id) "
             "WHERE status IN ('running','paused','stopping')"
         )
-        self.execute(f"CREATE INDEX IF NOT EXISTS {self.turns}_history ON {self.turns} (session_id,thread_id)")
-        self.execute(
+        add(f"CREATE INDEX IF NOT EXISTS {self.turns}_history ON {self.turns} (session_id,thread_id)")
+        add(
             f"CREATE TABLE IF NOT EXISTS {self.events} ("
             "seq INTEGER PRIMARY KEY AUTOINCREMENT, turn_id TEXT NOT NULL, kind TEXT NOT NULL, "
             "payload TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
         )
-        self.execute(f"CREATE INDEX IF NOT EXISTS {self.events}_turn ON {self.events} (turn_id,seq)")
+        add(f"CREATE INDEX IF NOT EXISTS {self.events}_turn ON {self.events} (turn_id,seq)")
         # 老 checkpoint 保留为只读基线。增量与输入游标放同一行，提交时不可分割。
-        self.execute(
+        add(
             f"CREATE TABLE IF NOT EXISTS {self.checkpoints} ("
             "turn_id TEXT NOT NULL, revision INTEGER NOT NULL, position INTEGER NOT NULL, "
             "removed INTEGER NOT NULL, payload BLOB NOT NULL, input_cursor INTEGER NOT NULL, "
             "initial_size INTEGER NOT NULL, PRIMARY KEY(turn_id,revision)) WITHOUT ROWID"
         )
-        self.execute(
+        add(
             f"CREATE TABLE IF NOT EXISTS {self.parts} ("
             "seq INTEGER PRIMARY KEY, turn_id TEXT NOT NULL, revision INTEGER NOT NULL, "
             "attempt TEXT NOT NULL, field TEXT NOT NULL, piece TEXT NOT NULL)"
         )
-        self.execute(
+        add(
             f"CREATE INDEX IF NOT EXISTS {self.parts}_turn ON {self.parts} (turn_id,revision,seq)"
         )
-        self.execute(
+        add(
             f"CREATE TABLE IF NOT EXISTS {self.inbox} (seq INTEGER PRIMARY KEY AUTOINCREMENT, "
             "event_id TEXT NOT NULL UNIQUE, session_id TEXT NOT NULL, thread_id TEXT NOT NULL, "
             "turn_id TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, terminal TEXT NOT NULL DEFAULT '', "
             "answer TEXT, acknowledged INTEGER NOT NULL DEFAULT 0, lease_until REAL NOT NULL DEFAULT 0, "
             "lease_owner TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
         )
+        add(f"CREATE INDEX IF NOT EXISTS {self.inbox}_pending ON {self.inbox} (session_id,acknowledged,seq)")
+        add(f"CREATE INDEX IF NOT EXISTS {self.inbox}_turn ON {self.inbox} (turn_id,seq)")
+        add(f"CREATE TABLE IF NOT EXISTS {self.closed} (thread_id TEXT PRIMARY KEY, reason TEXT NOT NULL)")
+        return schema
+
+    def prepare_with_tasks(self, tasks):
+        # 只合并建表。旧任务导入、补列、在途轮次恢复仍按原先顺序执行。
+        # 旧版存储或合并建表失败时，交由后续两个 ensure 分别处理。
+        if not self.ready and not self._schema_created and callable(getattr(self.db, "ensure_schema", None)):
+            self._schema_created = tasks.ensure(extra_schema=self._schema())
+
+    def ensure(self):
+        if self.ready:
+            return
+        if not self._schema_created:
+            schema = self._schema()
+            create = getattr(self.db, "ensure_schema", None)
+            if callable(create):
+                create_schema = cast(Callable[[list[str]], tuple[bool, str]], create)
+                ok, reason = create_schema(schema)
+                if not ok:
+                    raise RuntimeError(f"子线程存储失败: {reason}")
+            else:
+                for statement in schema:
+                    self.execute(statement)
         # 旧库补列：ALTER 不能带 CURRENT_TIMESTAMP 默认值，新写入在 INSERT 里显式给定。
         # 补列前的旧行 created_at 为 NULL，投递侧按「历史」处理（只标记已读，不补发）。
         # PRAGMA 在插件 SQL 白名单外，用一次 SELECT 探测列是否存在。
@@ -148,8 +174,6 @@ class AgentThreadStore:
                 # 多窗口/多实例同时升级：另一实例抢先补列。再探测一次确认
                 # 属「列已存在」而非真实失败（否则本窗口 store 整体不可用）。
                 self.execute(f"SELECT created_at FROM {self.inbox} LIMIT 1")
-        self.execute(f"CREATE INDEX IF NOT EXISTS {self.inbox}_pending ON {self.inbox} (session_id,acknowledged,seq)")
-        self.execute(f"CREATE INDEX IF NOT EXISTS {self.inbox}_turn ON {self.inbox} (turn_id,seq)")
         # 收件箱中的最终事件先落库。若更新轮次前进程退出，在重启时恢复终态。
         self.execute(
             f"UPDATE {self.turns} SET status=(SELECT terminal FROM {self.inbox} WHERE event_id='final-'||{self.turns}.turn_id) "
@@ -183,7 +207,6 @@ class AgentThreadStore:
                 "AND status IN ('running','paused','stopping')",
                 tuple(stale),
             )
-        self.execute(f"CREATE TABLE IF NOT EXISTS {self.closed} (thread_id TEXT PRIMARY KEY, reason TEXT NOT NULL)")
         self.ready = True
 
     def recover_retired_service(self, task_store):

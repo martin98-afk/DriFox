@@ -683,7 +683,7 @@ class SubAgentSessionCard(BaseSettingsCard):
                     if not after < seq <= end:
                         raise ValueError("事件序号未递增")
                     owner_turn = event["turn_id"]
-                    self._append_log_event(by_turn[owner_turn], event, owner_turn)
+                    self._append_log_event(by_turn[owner_turn], event, headers[owner_turn]["turn_id"])
                     after = seq
                     count += 1
         self._log_cursor = (ref(store), (session_id, thread_id), bounds, after, count, by_turn)
@@ -723,6 +723,30 @@ class SubAgentSessionCard(BaseSettingsCard):
 
         return headers, by_turn
 
+    def _unpersisted_logs(self, rows, logs, active):
+        """任务表通常只带最近 200 条。匹配完尾部即停止，不为整轮历史创建去重表。"""
+        if not logs:
+            return []
+        pending = [(self._log_key(log), log) for log in logs if isinstance(log, dict)]
+        needed = Counter(key for key, _ in pending)
+        unmatched = len(pending)
+        for row in reversed(rows):
+            key = self._log_key(row)
+            if needed[key]:
+                needed[key] -= 1
+                unmatched -= 1
+                if not unmatched:
+                    return []
+
+        # 按原先从前向后抵消的语义保留同键的最后几条，附加字段可能不同。
+        overlay = []
+        for key, log in reversed(pending):
+            if needed[key]:
+                needed[key] -= 1
+                overlay.append(dict(log, turn_id=active) if active else dict(log))
+        overlay.reverse()
+        return overlay
+
     def _merge_thread_logs(
         self,
         facade: Any,
@@ -757,16 +781,7 @@ class SubAgentSessionCard(BaseSettingsCard):
         active = (self._task_id or next(reversed(by_turn))) if any(by_turn) else ""
         rows = by_turn.setdefault(active, [])
         # 临时任务表可能原位改写或撤回流式尾部，绝不把这部分并入持久事件游标。
-        overlay = []
-        overlap = Counter(self._log_key(log) for log in rows) if logs else Counter()
-        for log in logs or []:
-            if not isinstance(log, dict):
-                continue
-            key = self._log_key(log)
-            if overlap[key]:
-                overlap[key] -= 1
-            else:
-                overlay.append(dict(log, turn_id=active) if active else dict(log))
+        overlay = self._unpersisted_logs(rows, logs, active)
 
         merged = []
         for number, (turn, entries) in enumerate(by_turn.items(), 1):

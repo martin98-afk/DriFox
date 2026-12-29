@@ -23,6 +23,7 @@ class DatabaseManager:
     _instance = None
     _write_lock: Any
     _read_lock: Any
+    _commit_timer: threading.Timer | None
 
     # 🛡️ P4（T4-TOP6）：写路径批量事务——延迟提交攒批窗口（秒）。
     # SQLite 同步写每次 commit 是主线程卡顿源（WAL+NORMAL 已缓解未消除）。
@@ -44,7 +45,7 @@ class DatabaseManager:
             # P4：延迟提交状态（_pending_commit=True 表示存在未提交写；
             # _commit_timer 为攒批提交定时器，到期批量 commit）
             cls._instance._pending_commit = False
-            cls._instance._commit_timer: Optional[threading.Timer] = None
+            cls._instance._commit_timer = None
         return cls._instance
 
     def connect(self, db_path: str) -> bool:
@@ -270,6 +271,7 @@ class DatabaseManager:
         lock = self._read_lock if is_read else self._write_lock
 
         with lock:
+            cursor = None
             try:
                 cursor = self._conn.cursor()
                 if not is_read:
@@ -298,7 +300,7 @@ class DatabaseManager:
                 return True, [dict(row) for row in rows]
             except Exception as e:
                 if not is_read:
-                    if is_deferrable_write:
+                    if is_deferrable_write and cursor is not None:
                         # 只回滚当前语句，保留攒批内其他已成功写
                         try:
                             cursor.execute("ROLLBACK TO sp_exec")

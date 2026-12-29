@@ -65,7 +65,27 @@ def prefix_digest(messages: list[dict], count: int) -> str:
     return prefix_digests(messages, {count})[count]
 
 
-_CHECKPOINT_CHUNK = 64 * 1024
+_CHECKPOINT_CHUNK = 16 * 1024
+_CHECKPOINT_DEPTH = 6
+
+
+def _has_long_text(value: Any, depth: int = 0) -> bool:
+    """短消息保持整条走 C 编码器。只探测分段编码器能处理的标准容器和深度。"""
+    if type(value) is str:
+        return len(value) > _CHECKPOINT_CHUNK
+    if depth >= _CHECKPOINT_DEPTH:
+        return False
+    if type(value) is dict:
+        value = value.values()
+    elif type(value) not in (tuple, list):
+        return False
+    for part in value:
+        if type(part) is str:
+            if len(part) > _CHECKPOINT_CHUNK:
+                return True
+        elif _has_long_text(part, depth + 1):
+            return True
+    return False
 
 
 def _update_large_field(update, encode, value, depth: int = 0) -> None:
@@ -83,15 +103,16 @@ def _update_large_field(update, encode, value, depth: int = 0) -> None:
                 # 孤立代理码点沿用原来的 UnicodeEncodeError。
                 quoted = encode(piece).encode("utf-8")
             update(memoryview(quoted)[1:-1])
+            del quoted
         update(b'"')
-    elif depth < 6 and type(value) in (tuple, list):
+    elif depth < _CHECKPOINT_DEPTH and type(value) in (tuple, list):
         update(b"[")
         for index, item in enumerate(value):
             if index:
                 update(b", ")
             _update_large_field(update, encode, item, depth + 1)
         update(b"]")
-    elif depth < 6 and type(value) is dict and all(type(k) is str for k in value):
+    elif depth < _CHECKPOINT_DEPTH and type(value) is dict and all(type(k) is str for k in value):
         update(b"{")
         for index, key in enumerate(sorted(value)):
             if index:
@@ -134,15 +155,16 @@ def prefix_digests(messages: list[dict], offsets: set[int]) -> dict[int, str]:
             fields += ("failed",)
         # params 会被 chat 序列化器拼接到用户原文，按发送顺序校验。无附加参数的旧指纹仍有效。
         params = msg.get("params")
-        if role == "user" and isinstance(params, dict) and params:
-            fields += (list(params.items()),)
+        ordered_params = list(params.items()) if role == "user" and isinstance(params, dict) and params else None
+        if ordered_params:
+            fields += (ordered_params,)
         content = fields[1]
         reasoning = fields[6]
         if (
-            isinstance(content, (list, dict))
-            or (isinstance(content, str) and len(content) > _CHECKPOINT_CHUNK)
-            or (isinstance(reasoning, str) and len(reasoning) > _CHECKPOINT_CHUNK)
-            or (role == "user" and isinstance(params, dict) and params)
+            _has_long_text(content, 1)
+            or _has_long_text(reasoning, 1)
+            or (calls and any(call and len(call["function"]["arguments"]) > _CHECKPOINT_CHUNK for call in calls))
+            or (ordered_params and _has_long_text(ordered_params, 1))
         ):
             _update_large_field(digest.update, encode, fields)
         else:

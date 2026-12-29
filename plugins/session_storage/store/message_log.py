@@ -539,17 +539,18 @@ def _read_partial(conn: Connection, sid: str, head: int) -> dict | None:
             fields["reasoning_content"] = reasoning
     else:
         # 兼容含额外字段的历史记录。
-        chunks: dict[str, list[str]] = {}
-        for field, piece, when, name, key in conn.execute(
+        parts = conn.execute(
             """SELECT field,piece,stamp,model,config FROM session_stream_parts
                WHERE session_id=? AND revision=? ORDER BY id""",
             (sid, head),
-        ):
-            if not chunks:
-                stamp, model, config = when, name, key
-            chunks.setdefault(field, []).append(piece)
-        if not chunks:
+        )
+        first = parts.fetchone()
+        if first is None:
             return None
+        field, piece, stamp, model, config = first
+        chunks = {field: [piece]}
+        for field, piece, _, _, _ in parts:
+            chunks.setdefault(field, []).append(piece)
         fields = {field: "".join(pieces) for field, pieces in chunks.items()}
     partial = {"role": "assistant", "content": "", "_partial": True, "timestamp": stamp[:19]}
     if model:

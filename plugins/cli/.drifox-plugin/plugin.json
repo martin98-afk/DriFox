@@ -24,6 +24,7 @@
     "service.extension_host:host_service",
     "service.extension_host:manager",
     "service.foundation:dispatch",
+    "service.foundation:http_client",
     "service.foundation:paths",
     "service.foundation:settings",
     "service.frontend-gateway:serve",

@@ -5,6 +5,7 @@ from time import perf_counter_ns
 
 import pytest
 from PyQt5.QtCore import QEvent
+from PyQt5.QtGui import QImage
 from PyQt5.QtWidgets import QGridLayout, QLabel, QLineEdit, QWidget
 
 from plugins.qt_frontend.utils import paint_profiler, ui_event_guard
@@ -22,20 +23,21 @@ def test_desktop_filter_cost(qapp, qtbot, monkeypatch):
         grid.addWidget(QLineEdit(), i // 3, 2 * (i % 3) + 1)
     window.resize(720, 780)
     window.show()
+    window.setFocus()
     qapp.processEvents()
     monkeypatch.setenv("DRIFOX_PAINT_PROFILE", "1")
     router = ui_event_guard._EventGuards(qapp)
     monkeypatch.setattr(qapp, "_drifox_event_guards", router, raising=False)
     qapp.installEventFilter(router)
     guard = _ResizeTypeGuard()
-    ui_event_guard.install_event_guard(qapp, QEvent.Resize, guard)
+    ui_event_guard.install_event_guard(qapp, QEvent.Type.Resize, guard)
     shared = ui_event_guard.observe_events
 
     def separate(app, kinds, observer):
         app.installEventFilter(observer)
         return lambda: app.removeEventFilter(observer)
 
-    def resize(install):
+    def resize(install, grab=False):
         monkeypatch.setattr(ui_event_guard, "observe_events", install)
         assert paint_profiler.start()
         controller = SplitterCornerController(window)
@@ -43,7 +45,8 @@ def test_desktop_filter_cost(qapp, qtbot, monkeypatch):
             start = perf_counter_ns()
             for width in (740, 760, 780, 800, 780, 760, 740, 720):
                 window.resize(width, 780)
-            return (perf_counter_ns() - start) / 1e6
+            elapsed = (perf_counter_ns() - start) / 1e6
+            return window.grab().toImage() if grab else elapsed
         finally:
             controller.stop()
             paint_profiler.stop()
@@ -56,6 +59,9 @@ def test_desktop_filter_cost(qapp, qtbot, monkeypatch):
             for key, install in cases:
                 samples[key].append(resize(install))
                 assert window.width() == 720 and not router.observers
+        baseline = resize(separate, grab=True)
+        assert isinstance(baseline, QImage) and not baseline.isNull()
+        assert baseline == resize(shared, grab=True)
         for key, timings in samples.items():
             print(f"{key}过滤器，120 控件连续调宽 8 次，中位 {median(timings[4:]):.3f} ms")
     finally:

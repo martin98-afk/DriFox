@@ -333,11 +333,42 @@ _IMAGE_STEMS: OrderedDict[bytes, str] = OrderedDict()
 _IMAGE_STEMS_LOCK = RLock()
 
 
-def _persist_inline_image(url: str, out_dir: Path, saved: dict[tuple[str, bytes], str]) -> tuple[str, str]:
-    """流式写入并计算旧版文件名，不保留原图和编码副本。"""
+def _image_extension(meta: str) -> str:
+    return ".png" if "png" in meta else (".jpg" if "jpeg" in meta or "jpg" in meta else ".bin")
+
+
+def _publish_image_chunks(chunks, out_dir: Path, ext: str) -> str:
+    """原图与内嵌图共用相同的文件名与原子发布步骤。"""
     import os
     import tempfile
 
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=out_dir, suffix=".tmp", delete_on_close=False) as tmp:
+        digest = hashlib.sha1()
+        for chunk in chunks:
+            digest.update(chunk)
+            tmp.write(chunk)
+        stem = digest.hexdigest()[:16]
+        target = out_dir / (stem + ext)
+        if not target.exists():
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            tmp.close()
+            os.replace(tmp.name, target)
+    return stem
+
+
+def persist_image_chunks(chunks, mime: str, session_id: str, root_dir) -> dict:
+    """直接保存无需转码的本地附件。读取和发送尺寸策略由调用方决定。"""
+    out_dir = Path(root_dir) / "screenshots" / "persisted" / session_id
+    meta = mime + ";base64"
+    ext = _image_extension(meta)
+    name = _publish_image_chunks(chunks, out_dir, ext) + ext
+    return {"type": "image_ref", "image_ref": {"file": name, "meta": meta, "session_id": session_id}}
+
+
+def _persist_inline_image(url: str, out_dir: Path, saved: dict[tuple[str, bytes], str]) -> tuple[str, str]:
+    """流式写入并计算旧版文件名，不保留原图和编码副本。"""
     from ..utils.image_utils import _decoded_digest, iter_decoded_image
 
     header_end = url.index(",")
@@ -351,27 +382,14 @@ def _persist_inline_image(url: str, out_dir: Path, saved: dict[tuple[str, bytes]
     key = (meta, fingerprint)
     if key in saved:
         return saved[key], meta
-    ext = ".png" if "png" in meta else (".jpg" if "jpeg" in meta or "jpg" in meta else ".bin")
+    ext = _image_extension(meta)
     with _IMAGE_STEMS_LOCK:
         stem = _IMAGE_STEMS.get(fingerprint)
         if stem:
             _IMAGE_STEMS.move_to_end(fingerprint)
     if not stem or not (out_dir / (stem + ext)).exists():
         try:
-            out_dir.mkdir(parents=True, exist_ok=True)
-            # 各写入者独占临时文件，完整解码、落盘并关闭句柄后才能发布。
-            with tempfile.NamedTemporaryFile(dir=out_dir, suffix=".tmp", delete_on_close=False) as tmp:
-                raw_digest = hashlib.sha1()
-                for chunk in iter_decoded_image(url, offset):
-                    raw_digest.update(chunk)
-                    tmp.write(chunk)
-                stem = raw_digest.hexdigest()[:16]
-                target = out_dir / (stem + ext)
-                if not target.exists():
-                    tmp.flush()
-                    os.fsync(tmp.fileno())
-                    tmp.close()
-                    os.replace(tmp.name, target)
+            stem = _publish_image_chunks(iter_decoded_image(url, offset), out_dir, ext)
         except OSError:
             # 旧会话目录可能只读，已有文件仍可引用。
             stem = stem or _decoded_digest(url, offset)

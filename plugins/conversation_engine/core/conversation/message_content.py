@@ -39,7 +39,8 @@ GEMINI_DUMMY_THOUGHT_SIGNATURE = "skip_thought_signature_validator"
 #   - 纯追加   → 校验旧前缀尾部未变后，只 normalize 新增的 Δ 条，
 #                旧结果用 list() 浅拷贝（只复制指针，不复制 dict）→
 #                多个 LRU 条目共享同一批消息 dict，内存从 4 份降到 1 份；
-#   - 变短 / 校验失败 → 全量重算。
+#   - 同一会话尾部补写 → 保留窗口前的投影，重新规范化旧尾部和新增消息；
+#   - 变短 / 来源不明或有过滤的尾部改写 → 全量重算。
 #
 # 正确性契约（与原实现一致）：消息列表「只追加或整体替换，不原地修改历史条目」。
 # 原地补写元数据（Bug9：流式收尾写 model_name/elapsed/provider_name/config_id）
@@ -76,13 +77,21 @@ def invalidate_consolidate_cache(messages: list, *, release: bool = False) -> No
             _pending_invalidate.popitem(last=False)
         if not release:
             return
-        stale = {key}
-        # 只改动各线程的四项索引，不修改已经交给调用方的列表。
+        # 同一消息表可能先后在多个线程规范化，前一次的结果还可成为下一次的输入。
+        # 每个线程至多四项，按输入建临时索引，避免依赖线程登记顺序和 LRU 顺序。
+        sources: dict[int, list[tuple[dict, tuple]]] = {}
         for cache in tuple(_projection_caches.values()):
             entries = cache["_entries"]
-            for cache_key in tuple(entries):
-                if cache_key[0] == key:
-                    stale.add(id(entries.pop(cache_key)[2]))
+            for cache_key in entries:
+                sources.setdefault(cache_key[0], []).append((entries, cache_key))
+        stale = {key}
+        pending = [key]
+        while pending:
+            for entries, cache_key in sources.pop(pending.pop(), ()):
+                projected = id(entries.pop(cache_key)[2])
+                if projected not in stale:
+                    stale.add(projected)
+                    pending.append(projected)
     # 不能持有会话锁进入其它插件。每个线程可能对同一原始列表生成了不同投影。
     from ...dependencies import base_tokens
 
@@ -1273,7 +1282,7 @@ def consolidate_messages(messages: List[Dict[str, Any]], *, owner: Any = None) -
     每个 tool 结果独立为一条 tool 消息。
 
     使用增量缓存：调用方传入同一个列表对象时，只 normalize 新增的消息；
-    对末尾消息元数据的原地补写（流式收尾）会触发全量重算，不会返回脏数据。
+    对末尾消息元数据的原地补写（流式收尾）至少重建整个尾部窗口。
     消息列表只追加（长度增加）或整体替换（id 变化），不原地修改历史条目。
 
     [B1] ``owner``：主表宿主（如持有 messages 的 ChatSession）。提供后缓存
@@ -1297,31 +1306,32 @@ def consolidate_messages(messages: List[Dict[str, Any]], *, owner: Any = None) -
         if cached_owner_ref is not None and cached_owner_ref() is None:
             # 由 _set_consolidate_cache 在重算后统一移除旧投影和相应的估算缓存。
             cached = None
-    if cached is not None:
-        cached_n, cached_tail, cached_norm = cached[0], cached[1], cached[2]
-        if n == cached_n:
-            # 长度未变：仅校验尾部窗口（O(W)），命中则复用同一列表对象
-            if _msg_tail_features(messages, n) == cached_tail:
+    start = 0
+    normalized: List[Dict[str, Any]] = []
+    if cached is not None and n >= cached[0]:
+        cached_n, cached_tail, cached_norm, owner_ref = cached
+        if _msg_tail_features(messages, cached_n) == cached_tail:
+            if n == cached_n:
                 with _invalidate_lock:
                     if entries.get(cache_key) is cached:
                         entries.move_to_end(cache_key)
                 return cached_norm
-        elif n > cached_n:
-            # 纯追加：旧前缀尾部未变 → 只 normalize 新增的 Δ 条。
-            # list() 是浅拷贝：只复制指针数组，消息 dict 与旧缓存条目共享，
-            # 因此同一会话的多个长度快照不会放大内存。
-            if _msg_tail_features(messages, cached_n) == cached_tail:
-                normalized: List[Dict[str, Any]] = list(cached_norm)
-                for message in messages[cached_n:]:
-                    item = normalize_message(message)
-                    if item:
-                        normalized.append(item)
-                _set_consolidate_cache(cache_key, n, normalized, _msg_tail_features(messages, n), _weak_owner_ref(owner))
-                return normalized
-        # 变短（删除/回退/截断）或尾部校验失败 → 落到下面的全量重算
+            start = cached_n
+            normalized = list(cached_norm)
+        elif (
+            cached_n > _TAIL_CHECK_W
+            and len(cached_norm) == cached_n
+            and owner is not None
+            and owner_ref is not None
+            and owner_ref() is owner
+            and getattr(owner, "_messages", None) is messages
+        ):
+            # 流式收尾可能同时补写多条元数据。按会话的追加约定重算整个可变窗口，
+            # 不修改此前发给工作线程的快照。有无效消息被过滤时，原始位置不能直接用于切片。
+            start = cached_n - _TAIL_CHECK_W
+            normalized = cached_norm[:start]
 
-    normalized: List[Dict[str, Any]] = []
-    for message in messages:
+    for message in messages[start:] if start else messages:
         item = normalize_message(message)
         if item:
             normalized.append(item)

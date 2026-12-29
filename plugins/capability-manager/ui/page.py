@@ -20,20 +20,37 @@ from .importers import (
     scan_skill_sources,
 )
 
-base_settings = use("service.foundation:settings")
-capability_experience = use("service.tool_runtime:capability_experience")
-capability_management = use("service.tool_runtime:capability_management")
-component_items = use("service.extension_host:component_items")
-global_card_controller = use("service.qt_frontend:global_card_controller")
-hook_events = use("service.conversation_engine:hook_events")
-host_service = use("service.extension_host:host_service")
-mcp_sources = use("service.extension_host:mcp_sources")
-plugin_catalog = use("service.extension_host:ui_catalog")
-schemas = use("service.tool_runtime:schemas")
-tool_loading = use("service.tool_runtime:tool_loading")
-tool_selection = use("service.tool_runtime:tool_selection")
-tools_registry = use("service.tool_runtime:registry")
-ui_registry = use("service.qt_frontend:registry")
+(
+    base_settings,
+    capability_experience,
+    capability_management,
+    component_items,
+    global_card_controller,
+    hook_events,
+    host_service,
+    mcp_sources,
+    plugin_catalog,
+    schemas,
+    tool_loading,
+    tool_selection,
+    tools_registry,
+    ui_registry,
+) = use(
+    "service.foundation:settings",
+    "service.tool_runtime:capability_experience",
+    "service.tool_runtime:capability_management",
+    "service.extension_host:component_items",
+    "service.qt_frontend:global_card_controller",
+    "service.conversation_engine:hook_events",
+    "service.extension_host:host_service",
+    "service.extension_host:mcp_sources",
+    "service.extension_host:ui_catalog",
+    "service.tool_runtime:schemas",
+    "service.tool_runtime:tool_loading",
+    "service.tool_runtime:tool_selection",
+    "service.tool_runtime:registry",
+    "service.qt_frontend:registry",
+)
 
 ROOT = Path(__file__).parent
 TABS = ("tools", "skills", "mcp", "hooks", "lsp", "agents")

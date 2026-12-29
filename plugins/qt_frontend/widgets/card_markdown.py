@@ -23,7 +23,9 @@ _SIMPLE_INLINE = re.compile(
 
 
 # 仅匹配尚未写完的普通标签或地址。可能含行内语法、转义或括号嵌套时仍走完整解析。
-_PARTIAL_LINK = re.compile(r"\[[^\\\x02\x03\[\]\x60*_<&\n]*(?:\](?:\([^\\\x02\x03\[\]\x60*_<&\n()]*)?)?")
+_PARTIAL_LINK = re.compile(r"\[[^\\\x02\x03\[\]\x60*_<&\n]*(?:\](?:\([^\\\x02\x03\[\]\x60*<;\n()]*)?)?")
+# 普通查询串的 & 不构成实体（上面已排除分号），单词内部的下划线也不能开启强调。
+_POSSIBLE_EMPHASIS = re.compile(r"(?<!\w)_")
 
 
 def _simple_paragraph(text: str, rules, has_references: bool) -> Element | None:
@@ -42,7 +44,13 @@ def _simple_paragraph(text: str, rules, has_references: bool) -> Element | None:
                 if not _INLINE_SYNTAX.search(text, end):
                     break
             # [标签] 也可能引用文末定义。仅无引用定义时才把未闭合尾部当成字面量。
-            if last is not None and not has_references and text[start] == "[" and _PARTIAL_LINK.fullmatch(text, start):
+            if (
+                last is not None
+                and not has_references
+                and text[start] == "["
+                and _PARTIAL_LINK.fullmatch(text, start)
+                and not _POSSIBLE_EMPHASIS.search(text, start)
+            ):
                 break
             return None
         start = token.start()
@@ -95,7 +103,7 @@ class _CardInline(InlineProcessor):
         # 原版链接处理器读取这一轮的占位符表，首段处理发生在父类初始化该表之前。
         self.stashed_nodes = {}
         rules = {"code": registry["backtick"], "link": registry["link"], "image": registry["image_link"]}
-        has_references = bool(self.md and self.md.references)
+        has_references = bool(getattr(self.md, "references", None))
         # 一行里反复交替加粗和代码时，通用强调规则会从每个星号扫到段尾。
         # 列表项和表格单元格同样只处理没有子节点的纯文本叶子。
         for node in tree.iter():

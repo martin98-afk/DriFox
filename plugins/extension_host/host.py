@@ -52,10 +52,10 @@ class _ReloadBatch:
         return self.current is not None or bool(self.targets)
 
 
-def _yield_for_tool_compiler(compiler: threading.Thread):
+def _yield_for_tool_compiler(ready: threading.Event):
     """Qt 每轮继续处理输入与绘制，不在界面线程 join 或重新编译仍在处理的工具。"""
-    deadline = time.monotonic() + 0.75
-    while compiler.is_alive() and time.monotonic() < deadline:
+    deadline = time.monotonic() + 0.25
+    while not ready.is_set() and time.monotonic() < deadline:
         yield 4
 
 
@@ -369,7 +369,7 @@ class PluginHostService:
             was_initialized = pm.is_initialized()
             _scan_t0 = time.perf_counter()
             if desktop:
-                yield from pm.initialize_steps(app_data_dir)
+                yield from pm.initialize_steps(app_data_dir, background=True)
             else:
                 pm.initialize(app_data_dir)
             logger.debug(f"[StartupMark] plugin_scan 耗时 {(time.perf_counter() - _scan_t0) * 1000:.0f}ms")
@@ -385,12 +385,14 @@ class PluginHostService:
 
                 # 与服务启动重叠。只交付源码对应的编译产物，工具装载时仍复核实际来源和授权。
                 directories = tuple(p.path for p in pm.get_enabled_plugins() if not p.load_blocked)
+                tools_ready = threading.Event()
                 compiler = threading.Thread(
-                    target=prepare_startup, args=(directories,), daemon=True, name="startup-tool-compiler"
+                    target=prepare_startup, args=(directories, tools_ready), daemon=True, name="startup-tool-compiler"
                 )
                 try:
                     compiler.start()
                 except RuntimeError:
+                    tools_ready.set()
                     logger.debug("[PluginHost] 预编译线程不可用，沿用同步工具加载", exc_info=True)
 
                 # 后台先保留热更新基线，UI 预编译与服务启动重叠。注册和授权时序不变。
@@ -407,13 +409,14 @@ class PluginHostService:
                     while worker.is_alive():
                         yield 4
                 yield from service_startup_steps(pm)
-                # 给尚未交付的编译结果一个有界窗口。慢盘或编译器失败时仍由原加载器复核源码。
-                yield from _yield_for_tool_compiler(compiler)
                 # 工具加载器首次解析运行时依赖时会逐项核对分发路径。
                 # 避免与上下文扫描同时争抢导入锁，并给已发布的服务一次事件派发机会。
                 yield 1
                 tool_steps = plugin_tool_loader.startup_steps()
                 yield 1
+                # 先让工具加载器完成导入，再给尚未交付的编译结果一个有界窗口。
+                # 慢盘或编译器失败时仍由原加载器复核源码。
+                yield from _yield_for_tool_compiler(tools_ready)
 
                 def prepare_context():
                     from .loaders.runtime_component_loader import warmup_component
@@ -473,7 +476,7 @@ class PluginHostService:
             logger.info(
                 f"[PluginHost] PluginManager 初始化完成，"
                 f"已加载 {len(pm.list_plugins())} 个插件，"
-                f"智能体 {len(self._agent_manager.list_agents())} 个"
+                f"智能体 {len(self._agent_manager.list_agents()) if self._agent_manager is not None else 0} 个"
             )
 
         except Exception as e:

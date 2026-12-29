@@ -9166,6 +9166,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 新建会话没有实时 API 回调；在节流和单飞判断前就切换归属，避免重复清空新快照。
         self._ctx_usage_session_id = session_id
         if previous is not None and previous != session_id:
+            if self.__dict__.get("_reload_ctx_inflight_sid") != session_id:
+                self._reload_ctx_inflight_sid = None
             ring.set_usage(0, 0, 0)
             self._refresh_cache_stats()  # 不等快照返回，旧会话的水位和浮层立即失效
             self._ctx_usage_empty_retries = 0
@@ -9225,9 +9227,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
         self._ctx_usage_inflight = False
         session = self.session_manager.get_current_session() if self.session_manager is not None else None
-        if session is not None and (
-            session.session_id != session_id or self._ctx_usage_revision != self._context_usage_revision(session)
-        ):
+        current = (
+            session is not None
+            and session.session_id == session_id
+            and self._ctx_usage_revision == self._context_usage_revision(session)
+        )
+        if session is not None and not current:
             self._ctx_usage_pending = True
         elif error or not isinstance(snapshot, dict):
             if error:
@@ -9262,6 +9267,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 if card and not memory_governor._is_sip_deleted(card) and used_for_display > 0:
                     card.set_meta_info(token_usage={"total": used_for_display})
             self._refresh_cache_stats()
+        # 历史卡片与圆环共用同一份计算。版本变化或引擎尚未就绪时，等待补算结果。
+        if (
+            current
+            and self.__dict__.get("_reload_ctx_inflight_sid") == session_id
+            and gen == self._ctx_usage_gen
+            and (snapshot or not self.__dict__.get("_ctx_usage_pending"))
+        ):
+            self._on_reload_ctx_ready(self._reload_ctx_gen, session_id, snapshot, error)
         # 合并等待中的刷新，立即补算最新值。
         if getattr(self, "_ctx_usage_pending", False):
             self._ctx_usage_pending = False
@@ -17855,7 +17868,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if used is None or _reload_sid != sid:
             # [PERF] P1 首算移出主线程：project_for_ui(8 层 tier)+全量 token 估算
             # 长会话实测 500ms+（watchdog），直调卡重载首帧。丢共享线程池后台算，
-            # 结果经 _reload_ctx_ready 回主线程回填缓存并补刷可见 assistant 卡。
+            # 用量圆环和历史卡片共享任务；无圆环时经 _reload_ctx_ready 回填。
             # 本次渲染先不带 total（不显示假值），离屏卡由回收重建路径自然带 total。
             self._kick_reload_ctx_snapshot(session, sid)
             used = None
@@ -17877,16 +17890,29 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._reload_ctx_used_tokens = 0
             self._reload_ctx_sid = sid
             return
-        if getattr(self, "_reload_ctx_inflight_sid", None) == sid:
-            return  # 同会话任务在飞：等回调回填+补刷，不重复派发
+        ring = self.__dict__.get("context_usage_ring")
+        if self.__dict__.get("_reload_ctx_inflight_sid") == sid and (
+            not ring or self.__dict__.get("_ctx_usage_inflight")
+        ):
+            return
+        self._reload_ctx_gen = self.__dict__.get("_reload_ctx_gen", 0) + 1
+        gen = self._reload_ctx_gen
+        self._reload_ctx_inflight_sid = sid
+        if ring:
+            # 首屏建卡通常先于圆环刷新。已有同一版本的任务时只登记回填，不触发强制重算。
+            if (
+                not self.__dict__.get("_ctx_usage_inflight")
+                or self._ctx_usage_revision != self._context_usage_revision(session)
+            ):
+                self._refresh_context_usage_indicator(force=True)
+            return
+
+        # 未安装圆环的布局仍需独立恢复历史卡片页脚。
         backend = self.backend
         llm_config = self._get_current_model_config()
         api_prompt_tokens = int(getattr(session, "last_api_prompt_tokens", 0) or 0)
         api_message_count = int(getattr(session, "last_api_message_count", 0) or 0)
         from_api = getattr(session, "last_api_prompt_from_usage", None)
-        self._reload_ctx_gen = getattr(self, "_reload_ctx_gen", 0) + 1
-        gen = self._reload_ctx_gen
-        self._reload_ctx_inflight_sid = sid
 
         def _fn():
             # 纯计算：读 session 消息 + token 估算 + 投影，禁碰 UI 对象
@@ -17913,9 +17939,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """P1：重载快照后台结果落地。gen/会话双校验 → 回填缓存 → 补刷可见卡。"""
         if getattr(self, "_is_destroyed", False):
             return
-        self._reload_ctx_inflight_sid = None
         if gen != getattr(self, "_reload_ctx_gen", 0):
             return
+        self._reload_ctx_inflight_sid = None
         session = self.session_manager.get_current_session()
         cur_sid = getattr(session, "session_id", None) if session else None
         if sid != cur_sid:

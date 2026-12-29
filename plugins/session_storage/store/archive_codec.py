@@ -77,9 +77,12 @@ def write_session_archive(
 
     compressor = zstd.ZstdCompressor(level=DEFAULT_COMPRESSION_LEVEL)
     with open(path, "wb") as f:
-        f.write(compressor.compress(orjson.dumps(header, option=_ORJSON_OPTIONS)))
+        # zstd 通常会积攒多条消息才输出一块数据。
+        if chunk := compressor.compress(orjson.dumps(header, option=_ORJSON_OPTIONS)):
+            f.write(chunk)
         for msg in messages:
-            f.write(compressor.compress(orjson.dumps(msg, option=_ORJSON_OPTIONS)))
+            if chunk := compressor.compress(orjson.dumps(msg, option=_ORJSON_OPTIONS)):
+                f.write(chunk)
         f.write(compressor.flush())
 
 
@@ -118,9 +121,12 @@ def read_session_archive(path: Path) -> Dict[str, Any]:
     messages: List[Any] = []
     with zstd.open(path, "rb") as f:
         for line in f:
-            line = line.strip()
-            if not line:
-                continue
+            # 本地写出的对象行可带换行直接解码，避免为大工具结果再复制整行。
+            # 其它写法沿用原有空白清理，兼容旧归档和手动修复过的文件。
+            if not (line.startswith(b"{") and line.endswith(b"}\n")):
+                line = line.strip()
+                if not line:
+                    continue
             try:
                 obj = orjson.loads(line)
             except Exception as e:  # noqa: BLE001 - 坏行跳过，不毁整份归档

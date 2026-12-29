@@ -142,13 +142,13 @@ class LongMessageEdit(QPlainTextEdit):
                 end = len(text)
             prefix = text[copied:start]
             parts.append(prefix)
-            offset += len(prefix) if prefix.isascii() else len(prefix.encode("utf-16-le")) // 2
+            offset += utf16_units(prefix, 0, len(prefix))
             line = text[start:end]
             parts.append(_wrap_paragraph(line, offset, self.breaks))
             if end == len(text):
                 copied = end
                 break
-            offset += len(line) if line.isascii() else len(line.encode("utf-16-le")) // 2
+            offset += utf16_units(line, 0, len(line))
             copied = end
             start = end + 1
         if not parts:
@@ -189,6 +189,17 @@ class LongMessageEdit(QPlainTextEdit):
         # 起点恰逢拆分时跳过分隔符，终点恰逢拆分时不选入下一行。
         return start + bisect_right(self.breaks, start), end + bisect_left(self.breaks, end)
 
+    def _slice_boundary(self, units: int) -> tuple[int, bool]:
+        """按 Qt 单元定位原文切口。切到代理对中间时，返回该字符之后的位置并标记。"""
+        block = bisect_right(self._unit_offsets, units) - 1
+        base = block * _OFFSET_CHARS
+        count = units - self._unit_offsets[block]
+        if not count:
+            return base, False
+        raw = self.source[base : base + min(count, _OFFSET_CHARS)].encode("utf-16-le")
+        prefix = raw[: 2 * count].decode("utf-16-le", "surrogatepass")
+        return base + len(prefix), "\ud800" <= prefix[-1] <= "\udbff"
+
     def selected_source(self) -> str:
         cursor = self.textCursor()
         start, end = cursor.selectionStart(), cursor.selectionEnd()
@@ -211,6 +222,15 @@ class LongMessageEdit(QPlainTextEdit):
         while offsets[-1] < end and len(offsets) * _OFFSET_CHARS <= len(text):
             stop = len(offsets) * _OFFSET_CHARS
             offsets.append(offsets[-1] + utf16_units(text, stop - _OFFSET_CHARS, stop))
+        if end - start > 2 * _OFFSET_CHARS:
+            # 长选区只转换两端。未配对的半个字符沿用 Qt 选区原有的替换字符语义。
+            left, split_left = self._slice_boundary(start)
+            right, split_right = self._slice_boundary(end)
+            if not split_left and not split_right:
+                return text[left:right]
+            return "".join(
+                ("\ufffd" if split_left else "", text[left : right - split_right], "\ufffd" if split_right else "")
+            )
         first = bisect_right(offsets, start) - 1
         stop = bisect_left(offsets, end)
         raw = text[first * _OFFSET_CHARS : stop * _OFFSET_CHARS].encode("utf-16-le")

@@ -306,7 +306,8 @@ def _remember_icon(cache: dict, key: tuple[str, bool], uri: str) -> None:
 class _ThemePreviews(QObject):
     """每个外观页只在可见时派发一张图。切换模式时用新列表替换待办，旧结果按图源匹配。"""
 
-    decoded = pyqtSignal(object, str)
+    # URI 已是不可变字符串，排队跨线程传递引用，避免转为 QString 再转回。
+    decoded = pyqtSignal(object, object)
 
     def __init__(self, page):
         super().__init__(page)

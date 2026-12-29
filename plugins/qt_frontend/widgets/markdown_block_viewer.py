@@ -1673,7 +1673,16 @@ class CodeBlockWidget(QFrame):
                 f' font-size:{size}px; line-height:{size * 1.5}px;">'
                 f"{inner}</pre>"
             )
+        self._sync_code_size()
+
+    def _sync_code_size(self) -> None:
         doc = self.text_edit.document()
+        if doc is None:
+            self._code_revision = None
+            return
+        self._code_revision = doc.revision()
+        # 首帧也以样式表指定的等宽字体测量，避免首次追加时行号栏突然变宽或变窄。
+        self._line_numbers.ensurePolished()
         width = self._line_numbers.fontMetrics().horizontalAdvance(str(doc.blockCount())) + 13
         self._line_numbers.setFixedWidth(max(45, width))
         self._line_numbers.update()
@@ -1682,8 +1691,28 @@ class CodeBlockWidget(QFrame):
     def update_content(self, b: Dict[str, Any]) -> None:
         """流式原地更新（不重建控件）。签名统一接收 block dict。"""
         code = b.get("code") or ""
+        lang = b.get("lang") or ""
+        previous = self._raw_code
+        # 已走纯文本路径的长代码只排版新增段。跨高亮阈值、替换、外部编辑或 CRLF
+        # 恰好被拆到两批时按整段重建，保留原来的换行归一化和高亮结果。
+        if (
+            len(previous) > _QT_CODE_HIGHLIGHT_MAX_CHARS
+            and lang == self._lang
+            and code.startswith(previous)
+            and not (previous.endswith("\r") and code.startswith("\n", len(previous)))
+            and (doc := self.text_edit.document()) is not None
+            and doc.revision() == self._code_revision
+        ):
+            if len(code) > len(previous):
+                self._raw_code = code
+                cursor = QTextCursor(doc)
+                cursor.movePosition(QTextCursor.End)
+                cursor.insertText(code[len(previous) :])
+                doc.setModified(False)
+                self._sync_code_size()
+            return
         self._raw_code = code
-        self._lang = b.get("lang") or ""
+        self._lang = lang
         self._lang_label.setText(self._lang or "Plain Text")
         self._apply_highlight(code)
 
@@ -3181,6 +3210,20 @@ class MarkdownBlockViewer(QWidget):
         self._body_lay.addStretch(1)
         self._vbox.addWidget(self._body_box)
 
+    @property
+    def _md(self) -> str:
+        # 定时绘制、导出、复制都读同一个快照。同一拍的碎片只在首次读取时合并。
+        if self._md_chunks is not None:
+            self._md = "".join(self._md_chunks)
+        return self._md_text
+
+    @_md.setter
+    def _md(self, text: str) -> None:
+        # 整段替换和延迟回调均覆盖尚未绘制的旧内容。
+        self._md_text = text
+        self._md_chunks: list[str] | None = None
+        self._md_tail = text[-32:]
+
     # ── 公开接口 ──
     def set_markdown(self, text: str) -> None:
         self._md = text or ""
@@ -3189,7 +3232,13 @@ class MarkdownBlockViewer(QWidget):
     def append_chunk(self, text: str) -> None:
         if not text:
             return
-        self._md += text
+        if self._md_chunks is None:
+            self._md_chunks = [self._md_text]
+        self._md_chunks.append(text)
+        self._md_tail = (self._md_tail + text[-32:])[-32:]
+        # 后台窗口可能长时间没有渲染机会，避免无限积累短字符串。
+        if len(self._md_chunks) >= 4096:
+            self._md = "".join(self._md_chunks)
         # [X1] chunk 间隔自适应更新派发档位 + 合并派发（不再每 chunk 同步全量）
         now_ns = time.monotonic_ns()
         if self._last_chunk_ns:
@@ -3337,11 +3386,15 @@ class MarkdownBlockViewer(QWidget):
         if not self._streaming:
             self._render_timer.start(40)
             return
-        if self._has_reached_clean_boundary(self._md):
+        # 最长边界是 </think>。尾片不足以跨过连续空白时取全文，保持原有 rstrip 语义。
+        tail = self._md_tail
+        if len(tail) == 32 and len(tail.rstrip()) < 8:
+            tail = self._md
+        if self._has_reached_clean_boundary(tail):
             self._render_timer.stop()
             self._perform_update()
             return
-        if self._has_reached_soft_boundary(self._md):
+        if self._has_reached_soft_boundary(tail):
             # 软边界（句号）：100ms 合并窗。窗内挂起一拍（已激活且间隔更大则
             # 收紧到合并窗）；窗外距上次渲染足够远 → 同步渲染
             since_s = time.monotonic() - self._last_render_ts

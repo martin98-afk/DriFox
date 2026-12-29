@@ -28,6 +28,8 @@ _MIN_LEN = 1024
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 # 除 \n \t 外的 C0 控制字符
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+_ASCII_CONTROLS = tuple(chr(i) for i in range(128) if _CTRL_RE.fullmatch(chr(i)))
+_DELETE_CONTROLS = str.maketrans("", "", "".join(_ASCII_CONTROLS))
 # 首字符先用字符集定位，再排除前一位也是空白的起点。整段只尝试一次，避免长缩进逐位回溯。
 _TRAILING_WS_RE = re.compile(r"[ \t](?<![ \t][ \t])[ \t]*+(?=\n)")
 # 3 行以上连续空行 → 2 行
@@ -44,8 +46,13 @@ def normalize_text(text: str) -> str:
     if hit is not None:
         return hit
     out = _ANSI_RE.sub("", text) if "\x1b" in text else text
-    # 先消除 CRLF 中的 CR。控制字符被移除后，原本分隔的行尾空白和换行可能重新相邻。
-    out = _CTRL_RE.sub("", out.replace("\r", ""))
+    # ASCII 日志可在同一遍删除 CR 和其它控制码，避免正则按每个命中分配片段。
+    # 无需清洗时保留原对象，避免缓存额外持有等长副本。
+    if out.isascii():
+        if "\r" in out or any(c in out for c in _ASCII_CONTROLS):
+            out = out.translate(_DELETE_CONTROLS)
+    else:
+        out = _CTRL_RE.sub("", out.replace("\r", ""))
     if " \n" in out or "\t\n" in out:
         out = _TRAILING_WS_RE.sub("", out)
     if "\n\n\n" in out:
@@ -86,7 +93,7 @@ class ToolNormalizeTier:
                     changed += 1
             result.append(m)
         if changed == 0:
-            return TierOutcome(messages=list(view.messages), saved_tokens=0, note="无需规范化")
+            return TierOutcome(messages=result, saved_tokens=0, note="无需规范化")
         # [#R6] saved 由 pipeline 统一增量计（同 tool_prune），不再全量 count。
         return TierOutcome(messages=result, saved_tokens=0, note=f"规范化 {changed} 条工具结果")
 

@@ -6,6 +6,7 @@
 """
 
 import hashlib
+import pickle
 import sys
 from pathlib import Path
 
@@ -16,6 +17,7 @@ pytest.importorskip("yaml")
 import yaml  # noqa: E402
 
 from plugins.qt_frontend.utils.theme_manager import ThemeManager  # noqa: E402
+from tools.eol_guard import write_text_keep_eol  # noqa: E402
 
 _YAML_BODY = """id: __cache_probe__
 name: 缓存探针
@@ -212,6 +214,64 @@ def test_debounce_single_flush_for_batch(cache_env):
     ThemeManager._flush_yaml_agg()
     agg2 = ThemeManager._load_yaml_agg()
     assert agg2 == agg, "重复 flush 不得改变聚合内容"
+
+
+def test_reload_preserves_user_priority_and_only_refreshes_active_theme(monkeypatch, cache_env):
+    from plugins.qt_frontend.utils.theme_refresh import ThemeRefreshCoordinator
+
+    monkeypatch.setenv("DRIFOX_EPHEMERAL_THEME_CACHE", "1")
+    monkeypatch.setattr(ThemeManager, "_instance", None)
+    manager = ThemeManager()
+    builtin = cache_env / "builtin"
+    folder = builtin / "shared"
+    user = cache_env / "themes"
+    folder.mkdir(parents=True)
+    user.mkdir()
+    write_text_keep_eol(folder / "shared.yaml", "id: shared\nname: 内置\n")
+    write_text_keep_eol(builtin / "standalone.yml", "id: standalone\nname: 单文件\n")
+    override = user / "custom.yaml"
+    write_text_keep_eol(override, "id: shared\nname: 用户\n")
+
+    refreshed = []
+    reloaded = []
+    monkeypatch.setattr(manager, "_theme_source_dirs", lambda: [builtin, user])
+    monkeypatch.setattr(manager, "get_current_theme_id", lambda: "shared")
+    monkeypatch.setattr(manager, "_reload_callbacks", [lambda: reloaded.append(True)])
+    monkeypatch.setattr(manager, "dispatch_refresh", lambda: refreshed.append("dispatch"))
+    monkeypatch.setattr(ThemeRefreshCoordinator, "on_theme_changed", refreshed.append)
+
+    assert manager.list_themes() == {"shared": "用户", "standalone": "单文件"}
+    assert manager.get_theme("shared")["_is_builtin"] is False
+    manager.reload()
+    assert not reloaded
+    manager.reload(force=True)
+    assert reloaded == [True]
+    assert not refreshed
+    write_text_keep_eol(override, "id: shared\nname: 新用户主题\n")
+    manager.reload(force=True)
+    assert manager.get_theme("shared")["name"] == "新用户主题"
+    override.unlink()
+    manager.reload(force=True)
+    active = manager.get_theme("shared")
+    assert (active["name"], active["_is_builtin"], active["_dir"]) == ("内置", True, str(folder))
+    assert refreshed == ["shared", "dispatch"] * 2
+
+
+def test_legacy_and_new_theme_cache_entries_stay_bounded(monkeypatch, cache_env):
+    from plugins.qt_frontend.utils import theme_manager
+
+    monkeypatch.setattr(theme_manager, "_YAML_CACHE_LIMIT", 4)
+    path = ThemeManager._yaml_agg_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    entries = {str(i): {"id": str(i)} for i in range(10)}
+    path.write_bytes(pickle.dumps({"entries": entries}))
+    assert list(ThemeManager._load_yaml_agg()) == ["6", "7", "8", "9"]
+    for i in range(10, 20):
+        ThemeManager._store_yaml_agg_entry(str(i), {"id": str(i)})
+    assert list(ThemeManager._load_yaml_agg()) == ["16", "17", "18", "19"]
+    assert ThemeManager._yaml_agg_dirty <= {"16", "17", "18", "19"}
+    ThemeManager._flush_yaml_agg()
+    assert list(pickle.loads(path.read_bytes())["entries"]) == ["16", "17", "18", "19"]
 
 
 if __name__ == "__main__":

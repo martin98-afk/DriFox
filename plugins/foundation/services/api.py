@@ -103,7 +103,7 @@ def _git_worktree():
 def _http_client():
     from ..utils import http_client
 
-    return exports(http_client, "build_openai_client", "chat_completion_text")
+    return exports(http_client, "build_openai_client", "chat_completion_text", "preload_openai_resources")
 
 
 def _identities():

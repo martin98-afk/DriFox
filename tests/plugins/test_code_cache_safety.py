@@ -10,6 +10,8 @@ Windows 文件系统 mtime 精度低，快速写入后 exec 会误复用旧 pyc�
 
 每条用例都直接操作缓存模块本身，不启动 GUI、不加载插件。
 """
+import base64
+import marshal
 import os
 import sys
 import tempfile
@@ -471,3 +473,16 @@ def test_full_cache_keeps_recent_hits_and_limits_payload(isolated_cache, monkeyp
     code, hit = cc.get_code("x = " + repr("y" * 10000), "big")
     assert not hit and _exec_value(code)["x"] == "y" * 10000
     assert cc.get_code("x = 1", "c")[1]
+
+
+@pytest.mark.parametrize("invalid", [42, compile("VALUE = 2", "other.py", "exec")])
+def test_valid_marshal_with_wrong_payload_recompiles(isolated_cache, invalid):
+    source, filename = "VALUE = 1", "expected.py"
+    cc.get_code(source, filename)
+    key = cc._key(source, filename)
+    cc._state["entries"][key] = base64.b64encode(marshal.dumps(invalid)).decode("ascii")
+    code, hit = cc.get_code(source, filename)
+    assert not hit
+    assert code.co_filename == filename
+    assert _exec_value(code)["VALUE"] == 1
+    assert cc.get_code(source, filename)[1]

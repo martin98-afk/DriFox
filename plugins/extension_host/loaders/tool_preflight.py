@@ -602,7 +602,7 @@ def prepare_ui_startup(directories) -> None:
                 continue
 
 
-def prepare_startup(directories):
+def prepare_startup(directories, ready: threading.Event | None = None):
     """仅在启动后台线程处理普通工具文件。不导入插件，不等待使用方。"""
     try:
         _compiler.startup = True
@@ -657,6 +657,9 @@ def prepare_startup(directories):
                     continue
     finally:
         _compiler.startup = False
+        # 结果已经可用。编译进程退出和回收句柄仍由本线程负责，首窗无须等它退出。
+        if ready is not None:
+            ready.set()
         close_compiler()
 
 

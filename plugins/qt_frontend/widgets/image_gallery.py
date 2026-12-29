@@ -68,14 +68,16 @@ class PreviewImage:
     @property
     def key(self) -> str:
         if self._key is None:
-            self._key = "data:" + _data_digest(self.data_uri)
+            self._key = "data:" + _data_digest(self.data_uri or "")
         return self._key
 
     def _match_key(self) -> str:
         # 内嵌图直接按不可变原串比较，复用 str 已算过的哈希。只在本次画廊收集期间持有。
-        # 非 ASCII 的历史 URI 仍走忽略孤立代理码点的旧摘要。
-        if not self.path and self.data_uri and self.data_uri.isascii():
-            return self.data_uri
+        # 与旧摘要一致，忽略孤立代理码点。
+        if not self.path and self.data_uri:
+            if self.data_uri.isascii():
+                return self.data_uri
+            return self.data_uri.encode("utf-8", "ignore").decode("utf-8")
         return self.key
 
     def load_pixmap(self) -> QPixmap | None:

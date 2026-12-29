@@ -36,6 +36,19 @@ def test_deferred_controller_receives_current_registry(registered):
         page.deleteLater()
 
 
+def test_badges_and_reload_do_not_load_the_page(registered):
+    registry, ui = registered
+    previous = registry.get_floating_cards()[NAME].widget_class
+    ui.sync_sidebar_badge_count(3)
+    info = registry.get_floating_cards()[NAME]
+    assert info.metadata["sidebar_badge"] == "3" and info.widget_class is previous
+    assert ui.__name__ + ".page" not in sys.modules
+    assert registry.load_plugin(NAME, PATH)
+    with pytest.raises(ImportError):
+        previous()
+    assert ui.__name__ + ".page" not in sys.modules
+
+
 def test_reload_cancels_both_timers_and_rejects_late_signals(registered, monkeypatch):
     registry, ui = registered
     old = ui._bridge

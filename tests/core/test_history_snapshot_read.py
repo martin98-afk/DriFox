@@ -134,3 +134,27 @@ def test_tail_replacement_skips_stale_snapshot_and_reuses_previous_object(store,
     rows = message_log.read_messages(conn, "tail", head, 3, full=full)
     assert rows[-1] == original[1]
     assert ("arguments" in rows[1]) is full
+
+
+def test_legacy_stream_columns_keep_first_piece_metadata_and_order(store):  # noqa: F811
+    conn, head = _snapshot(store, "tail", _messages(4))
+    assert message_log._read_partial(conn, "tail", head) is None
+    chunks = [("note", "旧"), ("content", "甲"), ("reasoning_content", "思"), ("note", "列"), ("content", "乙")]
+    conn.executemany(
+        """INSERT INTO session_stream_parts(session_id,revision,field,piece,stamp,model,config)
+           VALUES(?,?,?,?,?,?,?)""",
+        [
+            ("tail", head, field, piece, f"2026-09-11 13:15:0{i}.555", f"model-{i}", f"config-{i}")
+            for i, (field, piece) in enumerate(chunks)
+        ],
+    )
+    assert message_log._read_partial(conn, "tail", head) == {
+        "role": "assistant",
+        "content": "甲乙",
+        "reasoning_content": "思",
+        "note": "旧列",
+        "_partial": True,
+        "timestamp": "2026-09-11 13:15:00",
+        "model_name": "model-0",
+        "config_id": "config-0",
+    }
