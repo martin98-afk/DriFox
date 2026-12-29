@@ -25,7 +25,7 @@ def _cached_image(path, version, extract):
 def read_cover(path, extract):
     try:
         return _cached_image(path, _version(path), extract)
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return QImage()
 
 
