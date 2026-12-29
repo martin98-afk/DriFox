@@ -189,3 +189,64 @@ def test_escape_leaves_input_history_and_restores_draft_image(ui_app, qtbot, tmp
     finally:
         window._clear_input_area()
         window._clear_attachments()
+
+
+@pytest.mark.ui
+def test_attachment_pager_keeps_input_and_focus(ui_app, qtbot, tmp_path, ui_capture):
+    from PyQt5.QtCore import QPoint, Qt
+
+    from plugins.qt_frontend.widgets.bottom_input_area import AttachmentChip
+    from tests.ui.test_history_first_paint import _reset_to_empty_session
+
+    chat = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=15000)
+    _reset_to_empty_session(chat)
+    chat._clear_attachments()
+    edit = chat.input_area
+    edit.clear()
+    edit.insertPlainText("核对所有图片")
+    paths = []
+    for i, rgb in enumerate((0x367988, 0x4263A5, 0x9284B8, 0xBF7F64, 0xCB9E48, 0x618D82, 0xBD6C82, 0x685F93)):
+        image = QImage(212, 152, QImage.Format.Format_RGB32)
+        image.fill(0xFF000000 | rgb)
+        path = str(tmp_path / f"色卡-{i + 1}.png")
+        assert image.save(path)
+        paths.append(path)
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile(path) for path in paths])
+    try:
+        edit.insertFromMimeData(mime)
+        tray = chat._attach_container
+        qtbot.waitUntil(
+            lambda: (
+                tray.isVisible()
+                and all(
+                    c._preview.pixmap() is not None and c._preview._opacity == 1
+                    for c in tray.findChildren(AttachmentChip)
+                )
+            )
+        )
+        _, pager = chat._rendered_chips()
+        pager.setFocus()
+
+        def positions():
+            return pager.mapToGlobal(QPoint()), edit.mapToGlobal(QPoint()), tray.size()
+
+        before = positions()
+        ui_capture(tray, "tray-first", delay=0)
+        qtbot.mouseClick(pager, Qt.MouseButton.LeftButton)
+        assert chat._rendered_chips() == (paths[6:], pager)
+        qtbot.waitUntil(
+            lambda: all(
+                c._preview.pixmap() is not None and c._preview._opacity == 1 for c in tray.findChildren(AttachmentChip)
+            )
+        )
+        ui_capture(tray, "tray-last", delay=130)
+        assert positions() == before and pager.window().focusWidget() is pager
+        qtbot.mouseClick(pager, Qt.MouseButton.LeftButton, pos=QPoint(10, 15))
+        assert chat._rendered_chips() == (paths[:6], pager)
+        assert chat._attachments == paths and edit.toPlainText() == "核对所有图片"
+        assert positions() == before
+    finally:
+        chat._clear_input_area()
+        _reset_to_empty_session(chat)

@@ -560,17 +560,20 @@ class ConsoleMonitorPage(QObject):
                 if sip.isdeleted(cover):
                     self.__dict__.pop("_history_cover")
                 elif phase == "pywebview_history_painted":
-                    if cover._stamp is not None and cover._web_surface is None and self.parent()._image.isNull():
-                        # 共享画布在系统繁忙时可能晚于脚本的超时回执。保留现有快照，
-                        # 正常帧依旧立即接管。仅为无帧的异常路径留一次有界兜底。
-                        def release_if_current():
-                            if (
-                                not sip.isdeleted(self) and not sip.isdeleted(cover)
-                                and self.__dict__.get("_history_cover") is cover
-                            ):
-                                cover.reveal_web_content(self)
-
-                        QTimer.singleShot(500, release_if_current)
+                    viewer = self.parent()
+                    if (
+                        cover._stamp is not None and cover._web_surface is None and viewer is not None
+                        and viewer.__dict__.get("_history_stamp") == cover._stamp
+                        and not viewer._history_frame_verified and not viewer._paint_y
+                        and viewer._band_pending is None and viewer.height() <= viewer._surface_height()
+                    ):
+                        # 脚本的 500ms 回执可能先于合成。旧图即使非空，也可能属于另一条回复。
+                        # 给同一条正文换一次角标，触发顶行重绘，由 _present_frame 验收后再交接。
+                        stamp = cover._stamp = viewer._history_stamp = bytes([0xDB]) + cover._stamp[1:]
+                        self.runJavaScript(
+                            f"document.getElementById('dfx-history-{cover.token}')?.style.setProperty("
+                            f"'background', '#{stamp[:3].hex()}', 'important');"
+                        )
                     else:
                         cover.reveal_web_content(self)
                 else:

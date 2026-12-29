@@ -23,12 +23,14 @@ def _settings(mode, *providers):
 
 
 def _vault(mode, local):
-    return ProviderVault(SimpleNamespace(
-        secret_mode=SimpleNamespace(value=mode),
-        secrets_locked=False,
-        _secret_password="test-only",
-        llm_saved_providers=SimpleNamespace(value=local["LLM"]["SavedProviders"]),
-    ))
+    return ProviderVault(
+        SimpleNamespace(
+            secret_mode=SimpleNamespace(value=mode),
+            secrets_locked=False,
+            _secret_password="test-only",
+            llm_saved_providers=SimpleNamespace(value=local["LLM"]["SavedProviders"]),
+        )
+    )
 
 
 @pytest.mark.parametrize("mode", ["password", "keyring", "none"])
@@ -53,7 +55,8 @@ def test_relogin_preserves_independent_logins_but_not_runtime_tokens(tmp_path, m
     if mode == "password":
         assert b"local-credential" not in payload and b"cloud-credential" not in payload
         assert json.loads(decrypt_secret(vault.blob, "test-only"))[VAULT] == {
-            first["config_id"]: first["API_KEY"], second["config_id"]: second["API_KEY"]
+            first["config_id"]: first["API_KEY"],
+            second["config_id"]: second["API_KEY"],
         }
     else:
         assert records[first["config_id"]] == first
@@ -100,3 +103,19 @@ def test_another_endpoint_or_account_name_is_not_a_relogin():
             {old["config_id"]: old}, {new["config_id"]: {**new, field: "different"}}, remove_missing=True
         )
         assert set(restored) == {new["config_id"]}
+
+
+@pytest.mark.parametrize("name", ["CodeBuddy", "CodeBuddy International", "GitHub Copilot"])
+def test_login_is_preserved_before_provider_warmup(tmp_path, monkeypatch, name):
+    from drifox_zero.sdk import OAuthCache
+    from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
+
+    monkeypatch.setenv("DRIFOX_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(ProviderRegistry, "peek", lambda *_: None)
+    monkeypatch.setattr(ProviderRegistry, "ensure_loaded", lambda *_: pytest.fail("同步线程不能加载插件"))
+    old, new = _provider("first", name), _provider("second", name)
+    restored = restore_providers({old["config_id"]: old}, {new["config_id"]: new}, remove_missing=True)
+    assert set(restored) == {old["config_id"], new["config_id"]}
+    with pytest.raises(RuntimeError, match="本机登录一次"):
+        OAuthCache.renewal_key("second", {})
+    assert OAuthCache.renewal_key("first", {}) == "first"

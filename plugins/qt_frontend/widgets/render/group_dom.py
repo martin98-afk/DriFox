@@ -168,7 +168,13 @@ function stepFolds(now) {
     }
     let finished = false;
     for (const [node, motion] of foldFrames) {
-        const t = Math.min(1, Math.max(0, (now - motion.start) / 120));
+        let t = Math.min(1, Math.max(0, (now - motion.start) / 120));
+        // 首个可用帧可能已晚于整个过渡。整卡先显示一帧中间高度，
+        // 下一帧仍沿用点击时刻计时，不补播积压的动画。
+        if (fullCard && !motion.advanced && t > 0) {
+            t = Math.min(t, 0.5);
+            motion.advanced = true;
+        }
         if (!node.isConnected || t === 1) {
             cancelFold(node);
             motion.finish();

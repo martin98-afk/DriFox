@@ -164,8 +164,8 @@ def test_background_task_from_tool_to_terminal(qtbot, tmp_path, monkeypatch):
     from tools.eol_guard import write_text_keep_eol
 
     plugins = Path(__file__).resolve().parents[2] / "plugins"
+    # 私有注册表直接传给加载器。覆盖单例会让启动扫描把「已加载」标记留给空的全局注册表。
     tools = ToolRegistry()
-    monkeypatch.setattr(ToolRegistry, "get_instance", lambda: tools)
     load_plugin_tools(registry=tools, plugin_roots=[plugins])
     entry = tools.get("background_task")
     assert entry and entry.source == "plugin:terminal"

@@ -216,12 +216,12 @@ def _cache_put(
 
 def _exchange_access_token(refresh_token: str, max_skew_sec: float = 3600.0, *, force=False, auth=None) -> str:
     with _STORE.locked(refresh_token):
-        entry = _cache_get(refresh_token)
+        entry = _STORE.get(refresh_token)
         now = time.time()
         if entry.get("access_token") and entry.get("expires_at", 0) > now + max_skew_sec:
             if not force or now - entry.get("issued_at", 0) < 10:
                 return entry["access_token"]
-        current = entry.get("rotated_refresh_token") or refresh_token
+        current = entry.get("rotated_refresh_token") or _STORE.renewal_key(refresh_token, entry)
         new = (auth or _load_auth_module()).refresh(current)
         if not new.get("access_token"):
             raise RuntimeError("刷新未返回 access_token")

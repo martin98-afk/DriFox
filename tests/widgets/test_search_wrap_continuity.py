@@ -32,3 +32,28 @@ def test_wrap_around_keeps_plain_log_marks(search_page, start):  # noqa: F811
     assert js("!lastHit.isConnected && document.querySelector('p').firstChild.hasAttribute('data-dfx-find-active')")
     js(search_highlight_script("", -1))
     assert js("document.querySelector('p').textContent === 'log ' + '🐾 log '.repeat(1200)")
+
+
+def test_search_step_hide_before_first_animation_and_mid_step(qtbot, monkeypatch):
+    from plugins.qt_frontend.utils.design_tokens import Animations
+    from plugins.qt_frontend.widgets.message_search import MessageSearchBar
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    bar = MessageSearchBar()
+    qtbot.addWidget(bar)
+    bar.resize(470, 42)
+    bar.show_search("日志")
+    bar.set_result_count(5, 1)
+    step = bar.next_button
+    bar.hide()
+    assert step._flash is None
+    bar.show()
+    step.confirm_step()
+    assert step._flash is not None and step._flash.state()
+    bar.hide()
+    assert not step._flash.state() and step._level == 0
+    # 清理期间即使实例字典里的动画已释放，Qt 再派发隐藏也应安全。
+    del step._flash
+    bar.show()
+    bar.hide()
+    assert step._flash is None

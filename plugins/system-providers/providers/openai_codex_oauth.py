@@ -40,6 +40,7 @@ SLOW_DOWN_PENALTY_SEC = 5
 _CACHE_NAME = "openai_codex"
 _REFRESH_SKEW_SEC = 5 * 60
 _SHARED = None
+_reauth_notice = threading.Lock()
 
 
 def _shared():
@@ -66,10 +67,9 @@ def _account_id_from_token(oa, access):
 # ── 凭据缓存与刷新 ─────────────────────────────────────────────
 
 
-def _do_refresh(api_key):
+def _do_refresh(api_key, store, entry):
     oa = _shared()
-    entry = oa.cache_get(_CACHE_NAME, api_key)
-    refresh = str(entry.get("refresh_token") or api_key)
+    refresh = store.renewal_key(api_key, entry)
     status, data = oa.request_json(
         TOKEN_URL,
         form_body={"grant_type": "refresh_token", "refresh_token": refresh, "client_id": CLIENT_ID},
@@ -79,8 +79,7 @@ def _do_refresh(api_key):
         raise oa.refresh_error("OpenAI Codex", status, data)
     access = str(data["access_token"])
     account_id = _account_id_from_token(oa, access) or str(entry.get("account_id") or "")
-    return oa.cache_put(
-        _CACHE_NAME,
+    return store.put(
         api_key,
         access_token=access,
         refresh_token=str(data.get("refresh_token") or refresh),
@@ -94,6 +93,17 @@ def _get_entry(llm_config):
     return _shared().session(_CACHE_NAME, llm_config, _do_refresh, _REFRESH_SKEW_SEC)
 
 
+def _notify_reauth():
+    # 仅在发起请求时提示一次，避免用量轮询或多个并发请求反复弹窗。
+    if not _reauth_notice.acquire(blocking=False):
+        return
+    if not _notify_desktop(
+        "Codex 需要重新授权",
+        "此登录已不能自动续期。请在设置 → 供应商中编辑 OpenAI Codex (OAuth)，点击「登录」完成授权并保存。",
+    ):
+        _reauth_notice.release()
+
+
 def _authorization(llm_config):
     """动态 Authorization：按 refresh_token 取短效 access_token。不得抛异常。"""
     try:
@@ -101,8 +111,12 @@ def _authorization(llm_config):
     except Exception as e:
         from loguru import logger
 
+        if getattr(e, "terminal", False):
+            _notify_reauth()
         logger.warning(f"[OpenAI Codex OAuth] 获取访问令牌失败：{e}")
         return ""
+    if entry.get("refresh_denied"):
+        _notify_reauth()
     access = str(entry.get("access_token") or "")
     return f"Bearer {access}" if access else ""
 
@@ -290,11 +304,11 @@ def _notify_desktop(title: str, message: str) -> bool:
             return True
         from loguru import logger
 
-        logger.debug("[OpenAI Codex OAuth] ui.notify 能力不可用，跳过重置公告提示")
+        logger.debug("[OpenAI Codex OAuth] ui.notify 能力不可用，跳过通知")
     except Exception as e:
         from loguru import logger
 
-        logger.debug(f"[OpenAI Codex OAuth] 重置公告提示发送失败: {e}")
+        logger.debug(f"[OpenAI Codex OAuth] 通知发送失败: {e}")
     return False
 
 

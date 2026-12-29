@@ -2388,6 +2388,14 @@ def _json_document(
     counter = [0]
     max_nodes = 5000
 
+    def render_container(left: str, items: list[str], right: str) -> str:
+        # 展开时右括号与左括号同级，折叠时由 summary 补上省略号和右括号。
+        return (
+            f'<details open><summary class="j-punct" data-close="{right}">{left}</summary>'
+            f'<div class="j-children">{"".join(items)}</div>'
+            f'<div class="j-punct">{right}</div></details>'
+        )
+
     def render(value) -> str:
         counter[0] += 1
         if counter[0] > max_nodes:
@@ -2404,10 +2412,7 @@ def _json_document(
                     f'<div class="j-row"><span class="j-key">{_html_escape(str(k))}</span>'
                     f'<span class="j-punct">: </span>{render(v)}</div>'
                 )
-            return (
-                '<details open><summary><span class="j-punct">{</span></summary>'
-                f'<div class="j-children">{"".join(items)}</div></details>'
-            )
+            return render_container("{", items, "}")
         if isinstance(value, list):
             if not value:
                 return '<span class="j-punct">[]</span>'
@@ -2417,10 +2422,7 @@ def _json_document(
                     items.append('<div class="j-row"><span class="j-null">…</span></div>')
                     break
                 items.append(f'<div class="j-row">{render(v)}</div>')
-            return (
-                '<details open><summary><span class="j-punct">[</span></summary>'
-                f'<div class="j-children">{"".join(items)}</div></details>'
-            )
+            return render_container("[", items, "]")
         if isinstance(value, bool):
             return f'<span class="j-bool">{"true" if value else "false"}</span>'
         if value is None:
@@ -2440,6 +2442,7 @@ def _json_document(
         + ".j-children{margin-left:14px;padding-left:10px;border-left:1px solid " + border_rgba + ";}"
         + "summary{cursor:pointer;list-style:none;outline:none;}"
         + "summary::-webkit-details-marker{display:none;}"
+        + 'details:not([open])>summary::after{content:"…" attr(data-close);}'
         + ".j-row{white-space:pre-wrap;overflow-wrap:anywhere;}"
         + f".j-key{{color:{accent.name()};}}"
         + f".j-punct{{color:{secondary.name()};}}"
@@ -4027,7 +4030,8 @@ class FilePreviewPage(QWidget):
 
     def _on_md_web_load_finished(self, ok: bool) -> None:
         """WebView 加载失败（缺 Servo 宿主/进程启动失败）→ 回退 Qt 或提示"""
-        if ok or not self._md_web_ok:
+        # 快速切回预览时，已排队销毁的旧 WebView 仍可能发出失败信号。
+        if ok or not self._md_web_ok or self.sender() is not self._md_web:
             return
         self._md_web_ok = False
         self._md_web_disabled = True

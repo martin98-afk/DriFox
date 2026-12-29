@@ -49,6 +49,7 @@ docs/plugins/*
 !docs/plugins/ui-slots.md
 !docs/plugins/ui-workspace.md
 !docs/plugins/mcp-oauth.md
+!docs/plugins/oauth-renewal.md
 !docs/plugins/capabilities.md
 !docs/plugins/assistant-memory.md
 !docs/plugins/plugin-reload.md

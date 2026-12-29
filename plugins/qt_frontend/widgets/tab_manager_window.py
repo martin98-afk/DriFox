@@ -1201,6 +1201,35 @@ class _SettingsFullWindowHost(QWidget):
         return super().eventFilter(obj, event)
 
 
+class _ChatWidthLayout(QHBoxLayout):
+    """Qt 会先排子控件再通知 wrapper 缩放。分配几何前就按新宽度留白，避免正文先变宽再缩回。"""
+
+    _limit = 0
+    _last_width = -1
+
+    def _center(self, width: int) -> bool:
+        self._last_width = width
+        extra = max(0, width - self._limit) if self._limit else 0
+        left = extra // 2
+        # 奇数差额留给右边，拖动中正文宽度不在上限和上限 + 1 间跳动。
+        right = extra - left
+        margins = self.contentsMargins()
+        if margins.left() == left and margins.right() == right:
+            return False
+        self.setContentsMargins(left, 0, right, 0)
+        return True
+
+    def set_width_limit(self, limit: int, width: int) -> None:
+        self._limit = limit
+        if self._center(width):
+            self.activate()
+
+    def setGeometry(self, rect):
+        if self._limit and rect.width() != self._last_width:
+            self._center(rect.width())
+        super().setGeometry(rect)
+
+
 class _ContentStack(QWidget):
     """对话区覆盖层堆栈（叠放实现 + 方向性滑动切换）：覆盖层页首次 show 后永不 hide。
 
@@ -4102,7 +4131,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         #    wrapper 内部 content_stack 按当前限宽档位动态居中留白。 ──
         self._chat_wrapper = QWidget(self._chat_frame)
         self._chat_wrapper.setObjectName("chatWrapper")
-        self._chat_wrapper_layout = QHBoxLayout(self._chat_wrapper)
+        self._chat_wrapper_layout = _ChatWidthLayout(self._chat_wrapper)
         self._chat_wrapper_layout.setContentsMargins(0, 0, 0, 0)
         self._chat_wrapper_layout.setSpacing(0)
         self._chat_wrapper_layout.addWidget(self._content_stack, 1)
@@ -9198,18 +9227,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if w <= 0:
             return
         if self._content_stack.currentIndex() == 1 and not self.__dict__.get("_settings_fullwindow_active", False):
-            overlay_w = _current_overlay_width()
-            pad = max(0, (w - overlay_w) // 2) if overlay_w and self._overlay_should_limit_width() else 0
+            limit = _current_overlay_width() if self._overlay_should_limit_width() else 0
         else:
-            chat_w = _current_chat_width()
-            pad = max(0, (w - chat_w) // 2) if chat_w else 0
-        layout = self._chat_wrapper_layout
-        if layout.contentsMargins().left() != pad:
-            layout.setContentsMargins(pad, 0, pad, 0)
-            # 立即重算：resize 节流期间布局事件链可能延迟，主动失效+激活
-            # 确保 chat_frame 几何同步到最新 margins（否则停留在旧宽度）
-            layout.invalidate()
-            layout.activate()
+            limit = _current_chat_width()
+        self._chat_wrapper_layout.set_width_limit(limit, w)
 
     def _sync_overlay_content_alignment(self) -> None:
         """覆盖层卡片在容器内的水平对齐：配置类限宽居中，内容型铺满。

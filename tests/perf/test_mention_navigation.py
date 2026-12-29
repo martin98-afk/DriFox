@@ -23,6 +23,7 @@ def test_file_navigation(qapp, qtbot, monkeypatch):
     card._flush_pending_filter()
     qapp.processEvents()
     bar = card._scroll_area.verticalScrollBar()
+    assert bar is not None
 
     def move():
         for _ in range(24):

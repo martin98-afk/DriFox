@@ -52,8 +52,8 @@ class _ElidedLabel(QLabel):
     def minimumSizeHint(self):
         return QSize(0, super().minimumSizeHint().height())
 
-    def resizeEvent(self, e):
-        super().resizeEvent(e)
+    def resizeEvent(self, a0):
+        super().resizeEvent(a0)
         shown = self.fontMetrics().elidedText(self._full_text, Qt.TextElideMode.ElideMiddle, max(0, self.width()))
         if shown != self._shown_text:
             self._shown_text = shown
@@ -94,19 +94,19 @@ class _WorkspaceRow(QWidget):
         self._level = value
         self.update()
 
-    def hideEvent(self, event):
+    def hideEvent(self, a0):
         if self._motion is not None:
             self._motion.stop()
             self._level = float(not self.promote.isEnabledTo(self))
-        super().hideEvent(event)
+        super().hideEvent(a0)
 
-    def paintEvent(self, event):
+    def paintEvent(self, a0):
         if not self._level:
             return
         painter = QPainter(self)
         painter.setOpacity(self._level * 0.7)
         painter.setRenderHint(QPainter.Antialiasing)
-        painter.setPen(Qt.NoPen)
+        painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(qcolor_from_token(Colors.SELECTED_BG))
         painter.drawRoundedRect(self.rect(), ControlMetrics.RADIUS, ControlMetrics.RADIUS)
         painter.setOpacity(self._level)
@@ -292,8 +292,8 @@ class NewProjectDialog(MaskDialogBase):
         self._rows = QVBoxLayout(content)
         self._rows.setContentsMargins(2, 0, 2, 0)
         self._rows.setSpacing(2)
-        self._rows.setAlignment(Qt.AlignTop)
-        self._rows.setSizeConstraint(QLayout.SetMinAndMaxSize)
+        self._rows.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self._rows.setSizeConstraint(QLayout.SizeConstraint.SetMinAndMaxSize)
         self._picked_state.setWidget(content)
         zone_layout.addWidget(self._picked_state)
         self._show_added = None
@@ -320,8 +320,16 @@ class NewProjectDialog(MaskDialogBase):
         if self.isVisible() and self._rows.count() < len(self._paths):
             self._more_rows.start(8)
 
+    def _row_at(self, index: int, *, take: bool = False) -> _WorkspaceRow:
+        # 布局只包含已装载的工作区。调用方先检查已装载行数，路径总数可能更大。
+        item = self._rows.takeAt(index) if take else self._rows.itemAt(index)
+        assert item is not None
+        row = item.widget()
+        assert isinstance(row, _WorkspaceRow)
+        return row
+
     def _connect_tab_order(self, index, row):
-        previous = self._rows.itemAt(index - 1).widget().remove if index else self._add_btn
+        previous = self._row_at(index - 1).remove if index else self._add_btn
         QWidget.setTabOrder(previous, row.promote)
         QWidget.setTabOrder(row.promote, row.remove)
 
@@ -330,7 +338,7 @@ class NewProjectDialog(MaskDialogBase):
         if self.isVisible() and path in self._paths:
             index = self._paths.index(path)
             if index < self._rows.count():
-                self._picked_state.ensureWidgetVisible(self._rows.itemAt(index).widget(), 0, 4)
+                self._picked_state.ensureWidgetVisible(self._row_at(index), 0, 4)
 
     def _workspace_row(self, index, path):
         item = _WorkspaceRow()
@@ -522,9 +530,9 @@ class NewProjectDialog(MaskDialogBase):
         self._show_added = None
         self._paths.insert(0, self._paths.pop(index))
         self._sync_folder_name()
-        previous = self._rows.itemAt(0).widget()
+        previous = self._row_at(0)
         if index < self._rows.count():
-            row = self._rows.takeAt(index).widget()
+            row = self._row_at(index, take=True)
         else:
             row = self._workspace_row(0, self._paths[0])
         self._rows.insertWidget(0, row)
@@ -533,7 +541,8 @@ class NewProjectDialog(MaskDialogBase):
             row.remove.setFocus()
         previous.set_primary(False)
         row.set_primary(True)
-        self._picked_state.verticalScrollBar().setValue(0)
+        if (bar := self._picked_state.verticalScrollBar()) is not None:
+            bar.setValue(0)
         self._refresh_create_state()
 
     def _remove_workspace(self, index):
@@ -543,18 +552,18 @@ class NewProjectDialog(MaskDialogBase):
         self._paths.pop(index)
         had_focus = False
         if index < self._rows.count():
-            row = self._rows.takeAt(index).widget()
+            row = self._row_at(index, take=True)
             had_focus = row.remove.hasFocus()
             row.hide()
             row.deleteLater()
         if index == 0:
             self._sync_folder_name()
             if self._rows.count():
-                self._rows.itemAt(0).widget().set_primary(True)
+                self._row_at(0).set_primary(True)
         self._render_workspaces()
         if had_focus:
             next_index = min(index, self._rows.count() - 1)
-            target = self._rows.itemAt(next_index).widget().remove if next_index >= 0 else self._empty_state
+            target = self._row_at(next_index).remove if next_index >= 0 else self._empty_state
             target.setFocus()
 
     def _try_create(self):
@@ -575,20 +584,20 @@ class NewProjectDialog(MaskDialogBase):
         y = max(0, (self.height() - self.widget.height()) // 2)
         self.widget.move(x, y)
 
-    def resizeEvent(self, e):
-        super().resizeEvent(e)
+    def resizeEvent(self, a0):
+        super().resizeEvent(a0)
         self._center_widget()
 
-    def showEvent(self, e):
+    def showEvent(self, a0):
         if self._submitted:
             self._submitted = None
             self.widget.setEnabled(True)
-        super().showEvent(e)
+        super().showEvent(a0)
         self._name_edit.setFocus()
         if self._rows.count() < len(self._paths):
             self._more_rows.start(8)
 
-    def hideEvent(self, e):
+    def hideEvent(self, a0):
         self._show_added = None
         self._more_rows.stop()
-        super().hideEvent(e)
+        super().hideEvent(a0)

@@ -585,7 +585,9 @@ class ModelSelectorPopup(QWidget):
             elif not self._waiting_frame:
                 self._waiting_frame = True
                 view.framePresented.connect(self._on_open_frame)
-                self._open_timer.start(250)
+                # 慢启动提示已经显示时，保留原来的失联期限。
+                if self._loading_hint is None:
+                    self._open_timer.start(250)
             return
         if not self.isVisible():
             self._content_height = height
@@ -626,13 +628,12 @@ class ModelSelectorPopup(QWidget):
             self._start_reveal()
 
     def _on_open_timeout(self):
-        # 冷启动较慢时先给出反馈，避免展开空白的默认高度再突然收缩。
+        # 高度回报只说明排版完成。等待首帧期间也沿用轻量提示，避免露出空白底栏。
         if (
             self._loading_hint is None
             and self.content is not None
             and self.content._view is not None
-            and not self.content._web_height
-            and not self._waiting_frame
+            and (self._waiting_frame or not self.content._web_height)
             and self.isVisible()
             and not self._dismissing
         ):

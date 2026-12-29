@@ -1,5 +1,7 @@
 """短菜单共用的单选列表，焦点标记只在相邻行间平移。"""
 
+from typing import TYPE_CHECKING
+
 from PyQt5.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt, QVariantAnimation
 from PyQt5.QtGui import QIcon, QPainter, QPen
 from PyQt5.QtWidgets import (
@@ -90,9 +92,9 @@ class ChoiceSearch(QLineEdit):
         if self.textMargins().right() != right:
             self.setTextMargins(24, 0, right, 0)
 
-    def changeEvent(self, event):
-        super().changeEvent(event)
-        if event.type() == QEvent.FontChange and getattr(self, "_digits", 0):
+    def changeEvent(self, a0):
+        super().changeEvent(a0)
+        if a0 is not None and a0.type() == QEvent.Type.FontChange and getattr(self, "_digits", 0):
             self._reserve_count()
 
     def _set_count_level(self, value):
@@ -158,12 +160,12 @@ class ChoiceSearch(QLineEdit):
                 badge = QRectF(right - width, (self.height() - height) / 2, width, height)
                 tint = qcolor_from_token(Colors.TEXT_ACCENT)
                 tint.setAlpha(round(16 + 22 * self._focus_level))
-                painter.setPen(Qt.NoPen)
+                painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(tint)
                 painter.drawRoundedRect(badge, height / 2, height / 2)
                 painter.setPen(qcolor_from_token(Colors.TEXT_PRIMARY))
                 painter.setOpacity(self._count_level)
-                painter.drawText(badge, Qt.AlignCenter, self._count)
+                painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, self._count)
         painter.end()
         super().paintEvent(a0)
 
@@ -227,7 +229,14 @@ class _ChoiceRow(QStyledItemDelegate):
         return super().helpEvent(event, view, option, index)
 
 
-class ChoiceMarkMixin:
+# 两种列表均为 QListView。运行时只让具体控件继承 Qt 类型，避免重复构造。
+if TYPE_CHECKING:
+    from PyQt5.QtWidgets import QListView as _MarkView
+else:
+    _MarkView = object
+
+
+class ChoiceMarkMixin(_MarkView):
     """单选列表共用的行标记。模型就绪后初始化，变量行高也按实际中心续接。"""
 
     _mark_y = None
@@ -237,8 +246,10 @@ class ChoiceMarkMixin:
         self._mark_y = None
         self._slide = QVariantAnimation(self)
         self._slide.valueChanged.connect(self._move_mark)
-        self.selectionModel().currentChanged.connect(self._on_choice_changed)
-        self.model().modelAboutToBeReset.connect(self._snap_mark)
+        selection, model = self.selectionModel(), self.model()
+        assert selection is not None and model is not None
+        selection.currentChanged.connect(self._on_choice_changed)
+        model.modelAboutToBeReset.connect(self._snap_mark)
         bar = self.verticalScrollBar()
         if bar is not None:
             bar.valueChanged.connect(self._snap_mark)
@@ -300,7 +311,8 @@ class ChoiceMarkMixin:
     def paintEvent(self, e):
         super().paintEvent(e)
         current = self.currentIndex()
-        if not current.isValid() or not self.selectionModel().isSelected(current):
+        selection = self.selectionModel()
+        if not current.isValid() or selection is None or not selection.isSelected(current):
             return
         row = self.visualRect(current)
         if row.isEmpty():
@@ -314,7 +326,7 @@ class ChoiceMarkMixin:
         painter.drawRoundedRect(QRectF(3, y - height / 2, 2.5, height), 1.25, 1.25)
         # 双行工作区有独立的行委托。回车提示跟随实际选中行，已有勾选时让位。
         role = self._return_hint_role
-        if role is not None and current.flags() & Qt.ItemFlag.ItemIsEnabled and not current.data(role):
+        if role is not None and int(current.flags() & Qt.ItemFlag.ItemIsEnabled) and not current.data(role):
             draw_return_hint(painter, row.right() - 27, row.center().y() - 7, qcolor_from_token(Colors.TEXT_ACCENT))
         painter.end()
 

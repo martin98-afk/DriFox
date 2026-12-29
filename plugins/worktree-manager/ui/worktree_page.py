@@ -21,7 +21,7 @@ from typing import Callable, Dict, Optional
 
 from loguru import logger
 
-from PyQt5.QtCore import QObject, QRunnable, QThreadPool, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QObject, QRunnable, QThreadPool, Qt, QTimer, pyqtSignal, pyqtSlot
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget
 from drifox_zero.sdk import BodyLabel, AppIcon, IconWidget, TransparentPushButton, TransparentToolButton, isDarkTheme
 
@@ -286,6 +286,8 @@ class SystemWorktreePage(QWidget):
         self._request_id = 0
         self._load_signals = None
         self._load_job = None
+        self._pending_meta: tuple[int, str] | None = None
+        self._meta_signals = None
         self._connect_change_bridge()
         self._init_ui()
         events = _caps("ui.events")
@@ -524,6 +526,7 @@ class SystemWorktreePage(QWidget):
     def _rebuild(self):
         """按当前项目/工作目录重建内容（git 探测走后台线程，主线程不阻塞）"""
         self._request_id += 1
+        self._pending_meta = None
         self._clear_body()
         self._repo_info = None
 
@@ -546,15 +549,22 @@ class SystemWorktreePage(QWidget):
         self._mount_workdir_card(workdir, is_git=None)
 
         # 探测中：占位提示（避免空白页误以为没数据）
-        req = self._request_id
         self._show_empty("正在读取仓库信息…")
 
+        # 后台任务可能比页面活得久。用页面自己的槽接收，Qt 在销毁时自动断开。
+        self._probe_context = (self._request_id, workdir, project)
         signals = _PageLoadSignals()
-        signals.finished.connect(lambda payload, r=req: self._on_repo_probed(r, payload, workdir, project))
+        signals.finished.connect(self._receive_probe)
         job = _PageLoadJob(workdir, signals)
         self._load_signals = signals
         self._load_job = job
         _PAGE_POOL.start(job)
+
+    @pyqtSlot(object)
+    def _receive_probe(self, payload):
+        if self.sender() is self._load_signals:
+            request_id, workdir, project = self._probe_context
+            self._on_repo_probed(request_id, payload, workdir, project)
 
     def _on_repo_probed(self, request_id: int, payload: dict, workdir: str, project: str):
         """后台探测完成（主线程）：落地 UI 或空态"""
@@ -584,17 +594,26 @@ class SystemWorktreePage(QWidget):
         self._branches = list(branches)
         self._mount_section(repo_info, main_root, workdir, project, branches)
         # 先渲染行，下一拍再后台读行内说明/创建者（首次打开少一路 git 子进程）
-        QTimer.singleShot(0, lambda r=request_id, root=main_root: self._schedule_meta_load(r, root))
+        self._pending_meta = (request_id, main_root)
+        QTimer.singleShot(0, self._schedule_meta_load)
 
-    def _schedule_meta_load(self, request_id: int, main_root: str):
-        if request_id != self._request_id or self._section is None:
+    @pyqtSlot()
+    def _schedule_meta_load(self):
+        if self._pending_meta is None or self._section is None:
             return
+        self._meta_request_id, main_root = self._pending_meta
+        self._pending_meta = None
         signals = _MetaLoadSignals()
-        signals.finished.connect(lambda meta, r=request_id: self._on_meta_loaded(r, meta))
+        signals.finished.connect(self._receive_meta)
         job = _MetaLoadJob(main_root, signals)
         self._meta_signals = signals
         self._meta_job = job
         _PAGE_POOL.start(job)
+
+    @pyqtSlot(object)
+    def _receive_meta(self, meta):
+        if self.sender() is self._meta_signals:
+            self._on_meta_loaded(self._meta_request_id, meta)
 
     def _on_meta_loaded(self, request_id: int, meta):
         if request_id != self._request_id or self._section is None:

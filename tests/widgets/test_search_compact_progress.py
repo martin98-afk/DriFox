@@ -73,3 +73,27 @@ def test_narrow_bar_moves_progress_without_covering_query(qtbot, monkeypatch, mo
     assert bar.result_label._progress == 1
     bar.input.clear()
     assert not bar.result_label._progress and bar.input.accessibleDescription() == ""
+
+
+@pytest.mark.parametrize("width", [180, 220, 320])
+def test_no_results_remain_visible_without_shifting_the_query(qtbot, width):
+    bar = MessageSearchBar()
+    qtbot.addWidget(bar)
+    bar.resize(width, 42)
+    bar.show_search("构建")
+    bar.set_result_count(12345678, 1)
+    field = bar.input.geometry()
+    assert bar.result_label.isHidden()
+    bar.input.setText("构建记录")
+    bar.set_result_count(0)
+    assert bar._empty_notice.isVisible() and bar._empty_notice.text() == "未找到"
+    assert bar._empty_notice.fontMetrics().horizontalAdvance("未找到") <= bar._empty_notice.width()
+    assert bar.input.geometry() == field and bar.focusWidget() is bar.input
+    assert not bar.next_button.isVisible() and not bar.previous_button.isVisible()
+    assert bar.input.accessibleDescription() == "未找到"
+    bar.resize(470, 42)
+    assert bar.result_label.isVisible() and bar.result_label.text() == "未找到"
+    assert bar.next_button.isVisible() and not bar.next_button.isEnabled() and not bar._empty_notice.isVisible()
+    bar.resize(width, 42)
+    bar.input.setText("构建")
+    assert not bar._empty_notice.isVisible() and bar.next_button.isVisible() and bar.next_button.isEnabled()

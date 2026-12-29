@@ -396,7 +396,7 @@ def _fresh(llm_config: dict) -> Tuple[str, str]:
 def _do_refresh(api_key: str) -> Tuple[str, str]:
     """换新 access_token 并落缓存。调用前必须持有该配置的续期锁。"""
     entry = cache_get(api_key)
-    refresh = str(entry.get("refresh_token") or api_key)
+    refresh = _store().renewal_key(api_key, entry)
     data = device_token({"grant_type": "refresh_token", "refresh_token": refresh})
     new_access = str(data.get("access_token") or "")
     if not new_access:

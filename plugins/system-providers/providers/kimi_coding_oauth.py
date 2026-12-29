@@ -51,10 +51,9 @@ def _shared():
 # ── 凭据缓存与刷新 ─────────────────────────────────────────────
 
 
-def _do_refresh(api_key):
+def _do_refresh(api_key, store, entry):
     oa = _shared()
-    entry = oa.cache_get(_CACHE_NAME, api_key)
-    refresh = str(entry.get("refresh_token") or api_key)
+    refresh = store.renewal_key(api_key, entry)
     status, data = oa.request_json(
         TOKEN_URL,
         form_body={"client_id": CLIENT_ID, "grant_type": "refresh_token", "refresh_token": refresh},
@@ -63,8 +62,7 @@ def _do_refresh(api_key):
     if status != 200 or not isinstance(data, dict) or not data.get("access_token"):
         raise oa.refresh_error("Kimi Code", status, data)
     access = str(data["access_token"])
-    return oa.cache_put(
-        _CACHE_NAME,
+    return store.put(
         api_key,
         access_token=access,
         refresh_token=str(data.get("refresh_token") or refresh),

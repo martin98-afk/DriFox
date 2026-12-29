@@ -757,7 +757,8 @@ class Animations:
         消费方约定：返回 False 时跳过动画、直接把属性置为终值
         （保留状态反馈，去掉运动过程）。系统检测结果进程内缓存一次。
         """
-        if cls._motion_override():
+        # 系统已允许动效时，「始终播放」不会改变结果，逐帧绘制无需再访问配置服务。
+        if cls._reduce_motion is False or cls._motion_override():
             return True
         if cls._reduce_motion is None:
             cls._reduce_motion = cls._detect_reduce_motion()

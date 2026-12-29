@@ -1,7 +1,9 @@
 """输入框上沿的共享托盘与项目、成员选择浮层。"""
 
+from typing import cast
+
 from PyQt5 import sip
-from PyQt5.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QVariantAnimation, pyqtSignal
+from PyQt5.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QVariantAnimation, pyqtBoundSignal, pyqtSignal
 from PyQt5.QtGui import QPainter
 from PyQt5.QtWidgets import (
     QApplication,
@@ -667,7 +669,7 @@ class ProjectTray(QFrame):
 
     def refresh(self, project, temporary=False):
         if hasattr(self, "project") and (self.project != project or self.temporary != temporary):
-            self._project_changed.emit()
+            cast(pyqtBoundSignal, self._project_changed).emit()
         self.project = project
         self.temporary = temporary
         label = "临时会话" if temporary else project

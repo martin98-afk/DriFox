@@ -1378,6 +1378,8 @@ class ConfigSyncService:
                     # 任何模式下都要走这一步：云端 keyring 模式剥空的 API_KEY 若不
                     # 保护，会把本机明文覆盖成空，等价丢密钥（历史 bug：同步后
                     # API Key 无效、重启才恢复）。
+                    from .repository import note_imported_login
+
                     _mem_saved = cfg.llm_saved_providers.value
                     _cloud_saved = (_file_data.get("LLM") or {}).get("SavedProviders")
                     if isinstance(_mem_saved, dict) and isinstance(_cloud_saved, dict):
@@ -1386,6 +1388,7 @@ class ConfigSyncService:
                                 continue
                             _cur_key = str(_info.get("API_KEY") or "")
                             if _cur_key and not secret_store.is_ciphertext(_cur_key):
+                                note_imported_login(_mem_saved.get(_cid), _info)
                                 continue
                             _mem_info = _mem_saved.get(_cid)
                             _mem_key = str(_mem_info.get("API_KEY") or "") if isinstance(_mem_info, dict) else ""

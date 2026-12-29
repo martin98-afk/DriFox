@@ -121,7 +121,10 @@ def test_drop_images(qtbot, qapp, tmp_path):
             assert [chip.filepath for chip in chips] == expected
             qtbot.waitUntil(lambda: all(chip._preview.pixmap() is not None for chip in chips), timeout=10000)
             decoded = perf_counter_ns()
-            qtbot.waitUntil(lambda: all(chip._preview._opacity == 1 for chip in chips))
+            turn = getattr(tray, "_attachment_turn", None)
+            qtbot.waitUntil(
+                lambda: (turn is None or turn.isHidden()) and all(chip._preview._opacity == 1 for chip in chips)
+            )
             assert not host.grab().isNull()
             end = perf_counter_ns()
             return tuple(round((t - start) / 1e6, 2) for t in (frame, decoded, end))

@@ -41,3 +41,20 @@ def test_release_picker(qtbot, width, reduced):
     )
     if reduced:
         assert js("getComputedStyle(document.querySelector('label')).transitionDuration") == "0s"
+
+    # 连续读两份长说明时，后一版应从开头显示，不能继承前一版的滚动位置。
+    assert js("""
+        document.querySelectorAll('.changelog-body').forEach(el => {
+            el.innerHTML = '<p>长版本说明</p>'.repeat(100);
+        });
+        const detail = document.querySelector('.changelog-detail');
+        const current = document.querySelector('.cl-b1');
+        const scroller = current.scrollHeight > current.clientHeight ? current : detail;
+        scroller.scrollTop = 320;
+        scroller.scrollTop > 200
+    """)
+    assert js("""
+        document.querySelector('label[for=cl-r0]').click();
+        document.querySelector('.cl-b0 p').getBoundingClientRect().top >=
+            document.querySelector('.changelog-detail').getBoundingClientRect().top
+    """)

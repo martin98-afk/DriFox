@@ -107,7 +107,9 @@ const resultContext = el('span', 'result-context');
 const resultProgress = el('span', 'result-progress');
 resultProgress.setAttribute('aria-hidden', 'true');
 resultProgress.append(el('i'));
-summary.append(resultCount, resultContext);
+// 无结果时可见提示在虚拟列表里，状态区同步一份以便辅助技术读出变化。
+const emptyStatus = el('span', 'empty-status');
+summary.append(resultCount, resultContext, emptyStatus);
 const shortcuts = el('span', 'search-shortcuts');
 const enterLabel = el('span');
 shortcuts.append(el('kbd', null, '↑↓'), '选择', el('kbd', null, '↵'), enterLabel);
@@ -804,6 +806,8 @@ function syncContentStatus(found) {
     const scope = state.filter !== state.filterAll ? nameOf(state.filter)
         : query || statusFilter ? '' : state.tab === 'archived' ? '已归档' : '最近';
     resultContext.textContent = (found && contentStatus) || scope;
+    const message = found ? '' : emptyResult().title;
+    if (emptyStatus.textContent !== message) emptyStatus.textContent = message;
     shortcuts.hidden = !found || !!contentStatus || !!statusFilter;
     searchInfo.classList.toggle('pending', contentStatus === SEARCH_PENDING);
     searchInfo.classList.toggle('failed', contentStatus === SEARCH_FAILED);

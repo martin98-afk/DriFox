@@ -51,7 +51,9 @@ def exercise():
     assert cfg == {"API_KEY": "seed"}
 """
 
-_PROBE = _SESSION + """
+_PROBE = (
+    _SESSION
+    + """
 def register_services(pool):
     import traceback
     from PyQt5.QtCore import QTimer
@@ -67,12 +69,16 @@ def register_services(pool):
         QApplication.instance().quit()
     QTimer.singleShot(0, check)
 """
+)
 
-_SOURCE = _SESSION + """
+_SOURCE = (
+    _SESSION
+    + """
 from drifox_zero import configure
 configure(Path.cwd())
 exercise()
 """
+)
 
 
 def verify(bundle: Path):
@@ -81,8 +87,10 @@ def verify(bundle: Path):
         root = Path(tmp).resolve()
         app = root / bundle.name
         shutil.copytree(bundle, app, symlinks=True)
-        executable = app / "Contents/MacOS/Drifox" if app.suffix == ".app" else app / (
-            "Drifox.exe" if os.name == "nt" else "Drifox"
+        executable = (
+            app / "Contents/MacOS/Drifox"
+            if app.suffix == ".app"
+            else app / ("Drifox.exe" if os.name == "nt" else "Drifox")
         )
         data = root / "data"
         probe = data / "plugins/oauth-probe"
@@ -93,12 +101,17 @@ def verify(bundle: Path):
         write(probe / "services/__init__.py", _PROBE)
         (root / "home").mkdir()
         env = {
-            k: v for k, v in os.environ.items()
+            k: v
+            for k, v in os.environ.items()
             if k.upper() in {"PATH", "SYSTEMROOT", "WINDIR", "LANG", "LC_ALL", "TMP", "TEMP", "TMPDIR"}
         }
         env.update(
-            QT_QPA_PLATFORM="offscreen", HOME=str(root / "home"), USERPROFILE=str(root / "home"),
-            DRIFOX_DATA_DIR=str(data), DRIFOX_NO_CODEBUDDY_REFRESH="1", DRIFOX_SERVO_SWEEP="0",
+            QT_QPA_PLATFORM="offscreen",
+            HOME=str(root / "home"),
+            USERPROFILE=str(root / "home"),
+            DRIFOX_DATA_DIR=str(data),
+            DRIFOX_NO_CODEBUDDY_REFRESH="1",
+            DRIFOX_SERVO_SWEEP="0",
             PYTHON_KEYRING_BACKEND="keyring.backends.fail.Keyring",
         )
         for expected in ("seed", "next-seed", "done"):

@@ -235,6 +235,24 @@ _RESTORE_BATCH_SLOW_MS = 20  # 本批慢于此 → 下一批缩容
 _RESTORE_INTERVAL_VISIBLE_MS = 16  # 视口内未恢复完：让出一帧
 _RESTORE_INTERVAL_OFFSCREEN_MS = 30  # 已进入离屏段：沿用旧节奏
 
+# 聊天区、输入框和消息卡片共用窗口过滤器。绘制及子控件增删无需读取滚动或拖放状态。
+_CHAT_FILTER_EVENTS = frozenset(
+    {
+        QEvent.WindowActivate,
+        QEvent.Move,
+        QEvent.Resize,
+        QEvent.Hide,
+        QEvent.ParentChange,
+        QEvent.DeferredDelete,
+        QEvent.LayoutRequest,
+        QEvent.Wheel,
+        QEvent.MouseButtonPress,
+        QEvent.MouseMove,
+        QEvent.DragEnter,
+        QEvent.Drop,
+    }
+)
+
 # 参与「首条真实用户消息」判定的 _hook_event 白名单。
 # 这两类是系统代用户发出的真实需求，其余 hook 注入（SessionStart / vision_inject
 # / SubAgentFinished 等）是上下文补充，不算用户发言。
@@ -3136,10 +3154,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             raise
 
     def eventFilter(self, obj, event):
-        """处理窗口大小变化"""
+        """处理阅读位置、输入区布局及附件拖放。"""
+        etype = event.type()
+        if etype not in _CHAT_FILTER_EVENTS:
+            return super().eventFilter(obj, event)
         # 从其他应用切回时，聊天页可能从未隐藏，不会经过 showEvent。
         if (
-            event.type() == QEvent.Type.WindowActivate
+            etype == QEvent.Type.WindowActivate
             and obj is self.__dict__.get("chat_container")
             and self.__dict__.get("_session_initialized")
             and not self.__dict__.get("_reshow_token")
@@ -3150,21 +3171,21 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._calibrate_scroll_on_reshow()
         reading = self.__dict__.get("_viewport_reading_anchor")
         if reading and obj is reading[0]:
-            if event.type() in (QEvent.Move, QEvent.Resize):
+            if etype in (QEvent.Move, QEvent.Resize):
                 self._restore_reading_offset()
-            elif event.type() in (QEvent.Hide, QEvent.ParentChange, QEvent.DeferredDelete):
+            elif etype in (QEvent.Hide, QEvent.ParentChange, QEvent.DeferredDelete):
                 self._forget_reading_offset()
         pinned = self.__dict__.get("_jump_reading_card")
         if pinned is not None:
-            if obj is pinned and event.type() == QEvent.Move:
+            if obj is pinned and etype == QEvent.Move:
                 # 卡片已经移动，绘制前在同一事件内补回其阅读位置。
                 self._realign_history_question()
-            elif obj is self.chat_container and event.type() in (QEvent.LayoutRequest, QEvent.Resize):
+            elif obj is self.chat_container and etype in (QEvent.LayoutRequest, QEvent.Resize):
                 # 等 QScrollArea 更新可滚动范围，再复核被旧上界钳住的目标。
                 if not self._jump_realign_timer.isActive():
                     self._jump_realign_timer.start(0)
         if (
-            event.type() == QEvent.Resize
+            etype == QEvent.Resize
             and obj is self.__dict__.get("chat_container")
             and event.oldSize().width() == event.size().width()
         ):
@@ -3172,9 +3193,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._follow_landed_bottom()
         # ── 真实滚动输入标记 ──
         # away 状态机只认滚轮、拖滑块和点击页槽等真实输入。
-        if event.type() == QEvent.Wheel and (event.pixelDelta().y() or event.angleDelta().y()):
+        if etype == QEvent.Wheel and (event.pixelDelta().y() or event.angleDelta().y()):
             self._mark_user_scroll_input_if_scroll_bar(obj)
-        elif event.type() == QEvent.MouseButtonPress:
+        elif etype == QEvent.MouseButtonPress:
             if obj is self.__dict__.get("_branch_widget") and event.button() == Qt.LeftButton:
                 from .ui_plugin_registry import UIPluginRegistry
 
@@ -3196,16 +3217,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                         self._history_thumb_grip = (bar, event.globalPos(), event.pos().y() - handle.top())
                     else:
                         self.__dict__.pop("_history_thumb_grip", None)
-        elif event.type() in (QEvent.MouseMove, QEvent.Resize, QEvent.Move):
+        elif etype in (QEvent.MouseMove, QEvent.Resize, QEvent.Move):
             grip = self.__dict__.get("_history_thumb_grip")
             if grip and obj is grip[0] and self.__dict__.get("_thumb_dragging"):
-                if event.type() == QEvent.MouseMove:
+                if etype == QEvent.MouseMove:
                     self.__dict__.pop("_held_thumb_value", None)
                     self._history_thumb_grip = (obj, event.globalPos(), grip[2])
                 elif self.__dict__.get("_thumb_drag_range") is not None:
                     self._align_held_history_thumb(obj, grip)
         # 欢迎页切换可只移动输入容器而不改变大小，工具栏和发送按钮必须一起跟随。
-        if event.type() in (QEvent.Move, QEvent.Resize, QEvent.ParentChange):
+        if etype in (QEvent.Move, QEvent.Resize, QEvent.ParentChange):
             if obj is self.__dict__.get("_bottom_input_container"):
                 self._position_bottom_toolbar()
             elif obj is self.__dict__.get("_input_card_wrapper"):
@@ -3214,12 +3235,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 拖拽文件到扩展区域（输入卡空白区 / 附件行 / 消息列表）→ 添加 AttachmentChip
         # chat_container = 消息列表区：拖到对话区域任意位置都进入附件；
         # 项目卡片等工作台卡片位于独立容器且自带 drop 处理，不在此列。
-        if obj in (
+        if etype in (QEvent.DragEnter, QEvent.Drop) and obj in (
             getattr(self, "_input_card", None),
             getattr(self, "_attach_container", None),
             getattr(self, "chat_container", None),
         ):
-            etype = event.type()
             if etype == QEvent.DragEnter:
                 if event.mimeData().hasUrls():
                     event.acceptProposedAction()
@@ -18102,7 +18122,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     elif 0 <= owner < min(global_batch_index, len(self._message_batch)) and self._message_batch[owner]:
                         assistant_card._turn_id = engine_messages.user_turn_id(self._message_batch[owner][0])
                     cards.append(assistant_card)
-                    if ph is not None and type(assistant_card) is MessageCard and self._has_recent_user_scroll_input():
+                    # 空闲预取也会复用上一条消息的网页。落高可能早于合成，
+                    # 预取和手滚必须走同一条正文签收路径，才能将图像交给历史缓存。
+                    if ph is not None and type(assistant_card) is MessageCard and (
+                        self._has_recent_user_scroll_input() or self.__dict__.get("_seeding_history")
+                    ):
                         assistant_card.show_history_cover()
                         watch = self.chat_container.__dict__.get("_servo_scroll_watch")
                         if watch is not None and watch.__dict__.get("_mixed_rows") and len(batch) == 1:

@@ -66,3 +66,38 @@ def test_visual_delivery(ui_app, qtbot, ui_capture, tmp_path, request):
     qtbot.waitUntil(lambda: card.viewer.height() > 200 and panel.isVisible(), timeout=10000)
     ui_capture(mw, "visual-report")
     ui_capture(tm, "visual-report-full")
+
+
+@pytest.mark.ui
+def test_progress_preview_precedes_text_and_leaves_no_duplicate(ui_app, qtbot, monkeypatch, request):
+    from plugins.extension_host.managers.plugin_manager import PluginManager
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.tool_runtime.toolkit.result import ToolResult
+
+    mw = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not mw._initialization_in_progress, timeout=30000)
+    _reset_to_empty_session(mw)
+    plugin = PluginManager()._discover_and_register("artifacts-manager")
+    assert plugin is not None
+    registry = UIPluginRegistry.get_instance()
+    assert registry.load_plugin(plugin.name, plugin.path)
+    request.addfinalizer(lambda: registry.unload_plugin(plugin.name))
+    card = mw._append_assistant_message()
+    card.start_streaming_anim()
+    monkeypatch.setattr(mw, "_current_assistant_card", card)
+    monkeypatch.setattr(mw, "_is_streaming", True)
+    image = str(Path(__file__).parents[2] / "images/readme/tasks-light.webp")
+    result = ToolResult(True, content="已生成预览", artifacts=[{"path": image}])
+    mw._on_tool_result_received("first-preview", "capture_preview", {"path": "index.html"}, result)
+    live = card.get_inline_panel("artifact-progress")
+    assert live is not None
+    qtbot.waitUntil(lambda: live.isVisible() and live.height() > 84, timeout=10000)
+    assert live._source[0] == image
+    assert card.get_inline_panel("artifacts")._items[0]["path"] == image
+    mw._on_tool_result_received("second-preview", "show_artifacts", {}, result.to_dict())
+    assert card.get_inline_panel("artifact-progress") is live
+    assert not any(b.get("type") == "text" and image in b.get("text", "") for b in card._content_data)
+    card.finish_streaming()
+    assert card.get_inline_panel("artifact-progress") is None
+    assert card.get_inline_panel("artifacts")._items[0]["path"] == image
+    assert card.ensure_inline_panel("artifact-progress") is None

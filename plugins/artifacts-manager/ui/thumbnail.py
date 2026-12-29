@@ -9,17 +9,19 @@ from PyQt5.QtWidgets import QLabel
 _pool: QThreadPool | None = None
 
 
-def read_thumbnail(path: str, width: int, height: int) -> QImage:
+def read_thumbnail(path: str, width: int, height: int, *, fit=False) -> QImage:
     """按物理像素读取居中裁切的封面，避免将原尺寸位图交给界面线程。"""
     reader = QImageReader(path)
     size = reader.size()
     target = QSize(max(1, width), max(1, height))
     if not size.isEmpty():
-        if path.lower().endswith(".svg"):
+        if fit:
+            reader.setScaledSize(size.scaled(target, Qt.AspectRatioMode.KeepAspectRatio))
+        elif path.lower().endswith(".svg"):
             # SVG 在目标分辨率栅格化，保留小图标细节。
-            reader.setScaledSize(size.scaled(target, Qt.KeepAspectRatioByExpanding))
+            reader.setScaledSize(size.scaled(target, Qt.AspectRatioMode.KeepAspectRatioByExpanding))
         else:
-            crop = target.scaled(size, Qt.KeepAspectRatio)
+            crop = target.scaled(size, Qt.AspectRatioMode.KeepAspectRatio)
             if not crop.isEmpty() and crop != size:
                 x = (size.width() - crop.width()) // 2
                 y = (size.height() - crop.height()) // 2
@@ -31,8 +33,9 @@ def read_thumbnail(path: str, width: int, height: int) -> QImage:
 class _ThumbnailRead(QObject):
     ready = pyqtSignal(object, QImage)
 
-    def __init__(self, path, width, height):
+    def __init__(self, path, width, height, *, fit=False):
         super().__init__()
+        self.fit = fit
         self.args = path, width, height
         self.cancelled = False
 
@@ -48,7 +51,7 @@ class _ThumbnailRead(QObject):
         if self.cancelled:
             return
         try:
-            image = read_thumbnail(*self.args)
+            image = read_thumbnail(*self.args, fit=True) if self.fit else read_thumbnail(*self.args)
         except Exception:
             # 失效的成果由控件显示不可读取提示，不能让异常逃出 Qt 线程。
             image = QImage()
@@ -80,7 +83,7 @@ class ImagePreview(QLabel):
         if self._job is not None:
             return
         self._job = _ThumbnailRead(self._path, round(self.width() * dpr), round(self.height() * dpr))
-        self._job.ready.connect(self._receive, Qt.QueuedConnection)
+        self._job.ready.connect(self._receive)
         self._job.start()
 
     @pyqtSlot(object, QImage)
@@ -88,7 +91,7 @@ class ImagePreview(QLabel):
         if self._job is not job:
             return
         self._job = None
-        panel = self._owner()
+        panel = self._owner() if self._owner is not None else None
         if panel is None or not self.isVisible():
             return
         dpr = panel._dpr()
@@ -97,12 +100,12 @@ class ImagePreview(QLabel):
             return
         panel._apply_thumb(self, self._path, self.width(), self.height(), image=image)
 
-    def showEvent(self, event):
-        super().showEvent(event)
+    def showEvent(self, a0):
+        super().showEvent(a0)
         self._refresh()
 
-    def hideEvent(self, event):
+    def hideEvent(self, a0):
         if self._job is not None:
             self._job.cancelled = True
             self._job = None
-        super().hideEvent(event)
+        super().hideEvent(a0)

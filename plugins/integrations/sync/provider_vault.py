@@ -2,7 +2,7 @@
 
 import json
 
-from .repository import SyncError, bound_credential, is_oauth_provider
+from .repository import SyncError, bound_credential, is_oauth_provider, note_imported_login
 from ..dependencies import secret_store
 
 VAULT = "ProviderKeysV1"
@@ -96,6 +96,7 @@ class ProviderVault:
             if (info.get("API_KEY") or "") != self.local.get(uid, ""):
                 raise SyncError("同步期间本机密钥已更改，请重新同步。")
             result[key] = {**info, "API_KEY": self.restored[uid]}
+            note_imported_login(info, result[key])
         return result
 
     def status(self, cfg):

@@ -69,12 +69,11 @@ def _mint_api_key(oa, identity_token):
     return str(data["api_key"])
 
 
-def _do_refresh(api_key):
+def _do_refresh(api_key, store, _entry):
     oa = _shared()
     key = _mint_api_key(oa, api_key)
     now = time.time()
-    return oa.cache_put(
-        _CACHE_NAME,
+    return store.put(
         api_key,
         access_token=key,
         expires_at=now + _API_KEY_LIFETIME_SEC,

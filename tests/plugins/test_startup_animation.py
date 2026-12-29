@@ -307,6 +307,22 @@ def test_macos_player_keeps_showing_when_main_process_takes_focus(qtbot):
     assert player.windowFlags() & Qt.WindowDoesNotAcceptFocus
 
 
+def test_player_is_forced_topmost(qtbot, monkeypatch):
+    player = _Player(fox)
+    qtbot.addWidget(player)
+    if sys.platform == "darwin":
+        # macOS：Qt.SplashScreen 原生层级已是 NSPopUpMenuWindowLevel(101)，
+        # 加 WindowStaysOnTopHint 会被 Qt 反降到 NSModalPanelWindowLevel(8)。
+        assert not (player.windowFlags() & Qt.WindowStaysOnTopHint)
+    else:
+        assert player.windowFlags() & Qt.WindowStaysOnTopHint
+
+    calls = []
+    monkeypatch.setattr(_Player, "_force_topmost", lambda self: calls.append(self))
+    player.show()
+    assert calls == [player]
+
+
 def test_skip_and_render_error_close_the_player(qtbot):
     player = _Player(fox)
     qtbot.addWidget(player)

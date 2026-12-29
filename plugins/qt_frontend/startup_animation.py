@@ -121,10 +121,12 @@ def start_animation(app, settings) -> StartupAnimation | None:
 class _Player(QWidget):
     def __init__(self, animation):
         # 系统窗口阴影按透明区域轮廓生成，会透过半透明光晕、影子在边缘形成黑边圈。
-        super().__init__(
-            None,
-            Qt.SplashScreen | Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus | Qt.NoDropShadowWindowHint,
-        )
+        flags = Qt.SplashScreen | Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus | Qt.NoDropShadowWindowHint
+        if sys.platform != "darwin":
+            # macOS 的 Qt.SplashScreen 原生层级已是 NSPopUpMenuWindowLevel(101)，
+            # 加 WindowStaysOnTopHint 会被 Qt 反而降到 NSModalPanelWindowLevel(8)。
+            flags |= Qt.WindowStaysOnTopHint
+        super().__init__(None, flags)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         if sys.platform == "darwin":
@@ -170,6 +172,28 @@ class _Player(QWidget):
             now = self._clock.nsecsElapsed() / 1e6
             next_frame = max(round(ms / self._period) + 1, int(now / self._period) + 1)
             self._timer.start(max(1, round(next_frame * self._period - now)))
+
+    def _force_topmost(self):
+        """强制置顶：盖住普通窗口，应用失焦或主进程激活时也不被压下去。"""
+        self.raise_()
+        if sys.platform == "darwin" and QApplication.platformName() == "cocoa":
+            try:
+                import objc
+                from AppKit import NSPopUpMenuWindowLevel
+
+                view = objc.objc_object(c_void_p=int(self.winId()))
+                native = view.window() if view is not None else None
+                if native is None:
+                    return
+                if native.level() < NSPopUpMenuWindowLevel:
+                    native.setLevel_(NSPopUpMenuWindowLevel)
+                native.orderFrontRegardless()
+            except Exception:
+                pass
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._force_topmost()
 
     def mousePressEvent(self, event):
         self.close()

@@ -127,6 +127,7 @@ def register_ui(registry):
         order=100, metadata=None, title="报告", icon="Search",
     )  # widget_class(parent)；面板定义 heightChanged 信号即自动接卡片高度锚定
        # 契约：必须上报「实际占高」（max(sizeHint, height) 口径），隐藏态按 0 记账
+       # metadata={"while_streaming": True} 限制面板只在本轮生成期间创建，流结束时自动移除。
        # 宿主侧：MessageCard.ensure_inline_panel / get_inline_panel / remove_inline_panel
        # 取用：registry.attach_card_inline_panel(panel_id, main_widget=mw) → 实例
        #        registry.detach_card_inline_panel(panel_id)（卸载路径，按窗口分桶）

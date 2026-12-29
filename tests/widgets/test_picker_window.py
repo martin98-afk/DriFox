@@ -298,3 +298,36 @@ def test_empty_catalog_after_filter_clears_height_and_selection(page, qtbot):
     qtbot.waitUntil(lambda: js("groups.length===0 && visible.length===0 && !active"))
     qtbot.waitUntil(lambda: card._web_height < before, timeout=3000)
     assert js("!input.hasAttribute('aria-activedescendant') && !byId('empty').hidden")
+
+
+def test_sticky_hover_keeps_solid_surface(page, qtbot):
+    from PyQt5.QtCore import QEvent
+    from PyQt5.QtGui import QMouseEvent
+
+    card, js = page
+    x, y, paper = js("""(() => {
+        point(visible[335]);
+        const box = groups[1].head.getBoundingClientRect();
+        return [box.left + 50, box.top + box.height / 2, getComputedStyle(groups[1].head).backgroundColor];
+    })()""")
+    # 通过离屏 Qt 把悬停事件送进 Servo，不移动系统指针。
+    pos = QPointF(x, y)
+    QApplication.sendEvent(card._view, QMouseEvent(QEvent.MouseMove, pos, pos, Qt.NoButton, Qt.NoButton, Qt.NoModifier))
+    qtbot.waitUntil(lambda: js("groups[1].head.matches(':hover')"))
+    assert js("getComputedStyle(groups[1].head).backgroundColor") == paper
+    assert js("getComputedStyle(groups[1].head).backgroundImage !== 'none'")
+
+
+def test_compact_price_spacing_and_alignment(page, qtbot):
+    card, js = page
+    card.resize(375, 450)
+    qtbot.waitUntil(lambda: js("document.body.clientWidth === 375 && document.body.classList.contains('compact')"))
+    assert js("""(() => {
+        const labels = document.querySelectorAll('header .price');
+        const costs = selected.node.querySelectorAll('.price');
+        return labels.length === 3 && Array.from(labels).every((label, i) => {
+            const box = label.getBoundingClientRect();
+            const price = costs[i].getBoundingClientRect();
+            return box.width >= 41 && Math.abs(box.right - price.right) < 1;
+        });
+    })()""")

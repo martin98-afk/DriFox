@@ -62,3 +62,19 @@ def test_splitter_still_syncs_controls_inside_resize_burst(window):
         assert window._splitter.sizes()[0] == left + 20
         if tab_manager_window._IS_MAC and window.titleBar.sidebar_pages:
             assert window.titleBar.width() == window._tab_panel.width()
+
+
+def test_odd_width_never_reflows_capped_chat(window, monkeypatch):
+    monkeypatch.setattr(tab_manager_window, "_current_chat_width", lambda: 820)
+    window.resize(1400, 720)
+    stack = window._content_stack
+    trace = _ResizeTrace()
+    stack.installEventFilter(trace)
+    for dx in (*range(1, 21), *range(19, -1, -1)):
+        window.resize(1400 + dx, 720)
+        assert abs(stack.geometry().center().x() - window._chat_wrapper.rect().center().x()) <= 1
+        assert stack.width() == 820
+    assert trace.widths == []
+    monkeypatch.setattr(tab_manager_window, "_current_chat_width", lambda: 0)
+    window._sync_chat_wrapper_width()
+    assert stack.width() == window._chat_wrapper.width()

@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from typing import Any, cast
 
 from PyQt5.QtCore import QEvent, QRectF, Qt, QTimer, QVariantAnimation, pyqtBoundSignal, pyqtSignal
-from PyQt5.QtGui import QColor, QKeyEvent, QKeySequence, QPainter, QTextCharFormat, QTextCursor, QTextDocument
+from PyQt5.QtGui import QColor, QIcon, QKeyEvent, QKeySequence, QPainter, QTextCharFormat, QTextCursor, QTextDocument
 from PyQt5.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QLineEdit, QSizePolicy, QTextEdit
 
 from ..qt.controls import LineEdit
@@ -384,11 +384,13 @@ class _SearchInput(LineEdit):
 class _SearchStepButton(ComposerButton):
     """键盘和鼠标定位使用同一对方向按钮，反馈只在按钮内部绘制。"""
 
+    # Qt 可能在父控件销毁、Python 实例属性已清理时补发 hideEvent。
+    _flash: QVariantAnimation | None = None
+    _level = 0.0
+
     def __init__(self, parent, direction):
         super().__init__(parent)
         self._direction = direction
-        self._flash = None
-        self._level = 0.0
 
     def _set_level(self, value):
         self._level = value
@@ -449,7 +451,7 @@ class MessageSearchBar(QFrame):
         self.input.setPlaceholderText("搜索当前会话消息")
         self.input.setAccessibleName("搜索当前会话消息")
         self.input.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        self._lens = self.input.addAction(get_icon("Search"), QLineEdit.LeadingPosition)
+        self._lens = self.input.addAction(QIcon(), QLineEdit.LeadingPosition)
         self.input.setClearButtonEnabled(True)
         self.input.setObjectName("messageSearchInput")
         # 逐页检索可随时打断，只合并快速连键。回车仍立即提交。
@@ -488,6 +490,11 @@ class MessageSearchBar(QFrame):
 
         self.previous_button = step_button("上一个匹配", "↑ / Shift+Enter", -1)
         self.next_button = step_button("下一个匹配", "↓ / Enter", 1)
+        # 计数收起时，利用已禁用的前后按钮位置显示空结果，不挤压搜索词。
+        self._empty_notice = QLabel("未找到", pair)
+        self._empty_notice.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_notice.hide()
+        steps.addWidget(self._empty_notice)
         self.close_button = ComposerButton(self)
         self.close_button.setAccessibleName("关闭搜索")
         self.close_button.setToolTip("关闭搜索（Esc）")
@@ -511,11 +518,15 @@ class MessageSearchBar(QFrame):
         # 普通字号下保留至少 136px 输入空间，足够显示搜索词和清除按钮。
         show_count = available >= 236
         compact = width < 235 or (show_count and available < 253)
-        mode = (show_count, compact)
+        empty = not show_count and self.result_label.text() == self._empty_notice.text()
+        mode = (show_count, compact, empty)
         if mode == getattr(self, "_layout_mode", None):
             return
         self._layout_mode = mode
         self.result_label.setVisible(show_count)
+        self.previous_button.setVisible(not empty)
+        self.next_button.setVisible(not empty)
+        self._empty_notice.setVisible(empty)
         if self._lens is not None:
             self._lens.setVisible(not compact)
         margin = 4 if compact else 8
@@ -699,15 +710,16 @@ class MessageSearchBar(QFrame):
         if count and current is not None:
             self.result_label.show_match(current, count)
         else:
-            self.result_label.clear(keep_width=bool(count))
-            self.result_label.setText(f"{count} 处命中" if count else "未找到")
+            self.result_label.clear(keep_width=True)
+            self.result_label.setText(f"{count} 处命中" if count else self._empty_notice.text())
         self._set_navigation(count > 0)
         self._describe_results()
 
     def refresh_theme(self) -> None:
         self.input._sync_style()
         if self._lens is not None:
-            self._lens.setIcon(get_icon("Search"))
+            # 原生输入框绘制图标时不再回调 Python 图标引擎。换肤时更新一次，给高分屏留 2 倍尺寸。
+            self._lens.setIcon(QIcon(get_icon("Search").pixmap(32, 32)))
         self.close_button.setIcon(get_icon("关闭"))
         self.next_button.setIcon(get_icon("展开"))
         self.previous_button.setIcon(get_icon("折叠"))

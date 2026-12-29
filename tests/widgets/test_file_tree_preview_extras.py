@@ -713,6 +713,7 @@ class TestMediaAndRichKinds:
 
     def test_svg_csv_json_render_via_webview(self, tmp_path, monkeypatch):
         import drifox_zero.sdk as sdk
+        from PyQt5.QtGui import QTextDocument
 
         monkeypatch.setattr(sdk, "WebView", _FakeWebView, raising=False)
         page = self._page()
@@ -731,11 +732,15 @@ class TestMediaAndRichKinds:
             QApplication.processEvents()
             assert "<table>" in page._md_web.html and "<th>name</th>" in page._md_web.html
             json_path = tmp_path / "data.json"
-            json_path.write_text('{"a": [1, true, null], "b": "x"}', encoding="utf-8")
+            json_path.write_text('{"a": [1, true, null, {"b": "x"}, {}, []]}', encoding="utf-8")
             assert page.load(str(json_path))
             QApplication.processEvents()
             html = page._md_web.html
             assert "<details open>" in html and "j-key" in html
+            # 展开的嵌套容器要逐层闭合，空容器仍然只显示一对括号。
+            doc = QTextDocument()
+            doc.setHtml(html)
+            assert "".join(c for c in doc.toPlainText() if c in "{}[]") == "{[{}{}[]]}"
             page._on_code_button()
             assert page._md_mode == "source_hl"
         finally:
@@ -768,6 +773,28 @@ class TestMediaAndRichKinds:
         finally:
             page.deleteLater()
             QApplication.processEvents()
+
+    def test_reopened_preview_ignores_failure_from_released_view(self, qtbot, monkeypatch):
+        import drifox_zero.sdk as sdk
+
+        monkeypatch.setattr(sdk, "WebView", _FakeWebView, raising=False)
+        page = self._page()
+        qtbot.addWidget(page)
+        page.show()
+        page._kind, page._path = "markdown", "note.md"
+        page._render_rich(page._kind, page._path, "# 内容")
+        first = page._md_web
+        # 同一轮隐藏后立即重开，旧 WebView 的 deleteLater 尚未执行。
+        page.hide()
+        page.show()
+        current = page._md_web
+        assert isinstance(current, _FakeWebView) and current is not first
+        first.loadFinished.emit(False)
+        assert page._md_web_ok and not page._md_web_disabled
+        assert page._md_stack.currentWidget() is current
+        current.loadFinished.emit(False)
+        assert not page._md_web_ok and page._md_web_disabled
+        assert page._md_stack.currentWidget() is not current
 
     def test_switch_to_text_releases_webview(self, tmp_path, monkeypatch):
         import drifox_zero.sdk as sdk

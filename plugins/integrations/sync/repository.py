@@ -403,7 +403,21 @@ def is_oauth_provider(row):
     if name.casefold().endswith("(oauth)"):
         return True
     provider = provider_registry.ProviderRegistry.get_instance().peek(name)
-    return bool(provider and callable((provider.capabilities or {}).get("login_hook")))
+    if provider is None:
+        # 旧配置没有登录方式标记。这三种历史名称也没有 OAuth 后缀，冷启动时先保护其登录。
+        return name in {"CodeBuddy", "CodeBuddy International", "GitHub Copilot"}
+    return callable((provider.capabilities or {}).get("login_hook"))
+
+
+def note_imported_login(previous, incoming):
+    """配置和密钥包可以同步，但没有本机登录的设备不能抢先消费一次性续期凭据。"""
+    from drifox_zero.sdk import OAuthCache
+
+    key = str(incoming.get("API_KEY") or "").strip()
+    if not key or key.startswith("enc:") or key == (previous or {}).get("API_KEY"):
+        return
+    if is_oauth_provider(incoming):
+        OAuthCache.mark_imported(key)
 
 
 def bound_credential(row):
@@ -473,6 +487,7 @@ def restore_providers(existing, incoming, *, remove_missing=False):
             if not row.get("API_KEY"):
                 row = {**row, "API_KEY": previous["API_KEY"]}
         result[key] = {**previous, **row}
+        note_imported_login(previous, result[key])
     return result
 
 

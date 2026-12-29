@@ -198,3 +198,63 @@ assert mod._authorization({"API_KEY":"seed"}) == "Bearer shared"
                 p.kill()
                 p.wait()
     assert OAuthCache("openai_codex_oauth").get("seed")["refresh_token"] == "rotated"
+
+
+def test_cloud_import_does_not_consume_original_devices_refresh(monkeypatch):
+    from plugins.integrations.sync.repository import restore_providers
+
+    row = {"provider_name": "OpenAI Codex (OAuth)", "API_KEY": "remote", "config_id": "id"}
+    assert restore_providers({}, {"id": row})["id"] == row
+    mod = load("openai_codex_oauth")
+    oa = mod._shared()
+    monkeypatch.setattr(oa, "request_json", lambda *a, **k: pytest.fail("不能消费另一台机器的续期凭据"))
+    with pytest.raises(RuntimeError, match="本机登录一次"):
+        mod._get_entry(row)
+    oa.cache_put("openai_codex", "remote", access_token="active", refresh_token="new", expires_at=time.time() + 600)
+    assert mod._authorization(row) == "Bearer active"
+
+
+def test_reused_grant_stays_blocked_until_new_login(monkeypatch):
+    mod = load("openai_codex_oauth")
+    oa = mod._shared()
+    cfg = {"API_KEY": "seed"}
+    monkeypatch.setattr(oa, "request_json", lambda *a, **k: (401, {"error": "refresh_token_reused"}))
+    assert not mod._force_refresh(cfg)
+    assert oa.cache_get("openai_codex", "seed")["refresh_denied"]
+    monkeypatch.setattr(oa, "request_json", lambda *a, **k: pytest.fail("不应再次提交已拒绝的令牌"))
+    assert not mod._force_refresh(cfg)
+    oa.cache_put("openai_codex", "seed", access_token="live", refresh_token="new", expires_at=time.time() + 900)
+    assert not oa.cache_get("openai_codex", "seed").get("refresh_denied")
+    assert mod._authorization(cfg) == "Bearer live"
+
+
+def test_terminal_grant_notifies_once_and_keeps_valid_access(monkeypatch):
+    mod = load("openai_codex_oauth")
+    oa = mod._shared()
+    cfg = {"API_KEY": "seed"}
+    notices = []
+    monkeypatch.setattr(mod, "_notify_desktop", lambda title, body: notices.append(title) or True)
+    monkeypatch.setattr(oa, "request_json", lambda *a, **k: (401, {"error": "refresh_token_reused"}))
+    oa.cache_put("openai_codex", "seed", access_token="alive", issued_at=1, expires_at=time.time() + 120)
+    assert mod._authorization(cfg) == "Bearer alive"
+    assert mod._authorization(cfg) == "Bearer alive"
+    oa.cache_put("openai_codex", "seed", expires_at=1)
+    assert mod._authorization(cfg) == ""
+    assert notices == ["Codex 需要重新授权"]
+
+
+def test_newer_legacy_access_cannot_reenable_rejected_grant(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("DRIFOX_DATA_DIR")
+    monkeypatch.setattr(oauth_cache, "installed_data_dir", lambda: tmp_path / "installed")
+    dev = OAuthCache("openai_codex_oauth")
+    dev.put("seed", refresh_token="reused", refresh_denied=True, issued_at=1)
+    legacy = tmp_path / ".drifox/openai_codex_oauth/cache"
+    legacy.mkdir(parents=True)
+    file = legacy / dev.path("seed").name
+    file.write_bytes(json.dumps(dict(access_token="live", issued_at=2)).encode())
+    assert dev.get("seed")["refresh_denied"]
+    file.write_bytes(json.dumps(dict(access_token="live", refresh_token="reused", issued_at=3)).encode())
+    assert dev.get("seed")["refresh_denied"]
+    file.write_bytes(json.dumps(dict(access_token="fresh", refresh_token="new", issued_at=4)).encode())
+    assert not dev.get("seed").get("refresh_denied")

@@ -4,7 +4,9 @@ import os
 from typing import cast
 
 from PyQt5.QtCore import (
+    QEvent,
     QObject,
+    QPoint,
     QPointF,
     QRectF,
     Qt,
@@ -15,7 +17,7 @@ from PyQt5.QtCore import (
     pyqtSlot,
 )
 from PyQt5.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap, QPixmapCache
-from PyQt5.QtWidgets import QLabel
+from PyQt5.QtWidgets import QLabel, QWidget
 
 from ..utils.app_icon import AppIcon
 from ..utils.design_tokens import Colors, qcolor_from_token, readable_text_on
@@ -203,3 +205,80 @@ class AttachmentPreview(QLabel):
             painter.drawRoundedRect(bounds, radius, radius)
             painter.setPen(QPen(qcolor_from_token(Colors.INPUT_FOCUS_BORDER), 1.5))
             painter.drawRoundedRect(bounds, radius, radius)
+
+
+class AttachmentPageTurn(QWidget):
+    """只保留上一页缩略图的可见像素，点击始终送到已切换的新页。"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
+        self.hide()
+        self._motion = QVariantAnimation(self)
+        self._motion.valueChanged.connect(self._step)
+        self._tiles = []
+        self._level = 1.0
+        self._direction = 1
+        parent.installEventFilter(self)
+
+    def capture(self, layout):
+        # 连点时从当前合成画面接续。末页空位也只截取一格，回翻时各张新图同步出现。
+        tray = self.parentWidget()
+        if tray is None:
+            return []
+        tiles = []
+        for i in range(layout.count()):
+            item = layout.itemAt(i)
+            chip = item.widget()
+            if chip is None:
+                box = item.geometry().adjusted(1, 1, -1, -1)
+            elif chip.isVisible() and (preview := getattr(chip, "_preview", None)) is not None:
+                box = preview.geometry().translated(chip.pos())
+            else:
+                continue
+            if box.isValid() and tray.rect().contains(box):
+                tiles.append((box, tray.grab(box)))
+        return tiles
+
+    def play(self, tiles, direction):
+        tray = self.parentWidget()
+        if not tiles or tray is None or not tray.isVisible():
+            return
+        self._tiles = tiles
+        self._direction = direction
+        self._level = 0.0
+        self.setGeometry(tray.rect())
+        self.show()
+        self.raise_()
+        if not retarget(
+            self._motion, 0, 1, duration=Animations.HOVER_MS, curve=Animations.EASE_HOVER, on_finished=self.hide
+        ):
+            self.hide()
+
+    def _step(self, level):
+        self._level = level
+        self.update()
+
+    def eventFilter(self, obj, event):
+        if event.type() in (QEvent.Type.Resize, QEvent.Type.Hide) and self._tiles:
+            self.hide()
+        return False
+
+    def hideEvent(self, a0):
+        self._motion.stop()
+        self._tiles.clear()
+        super().hideEvent(a0)
+
+    def paintEvent(self, a0):
+        painter = QPainter(self)
+        # 沿翻页方向揭开新图，不叠加两页文字或图标。
+        painter.setRenderHint(QPainter.Antialiasing)
+        for rect, frame in self._tiles:
+            offset = QPoint(round(-rect.width() * self._direction * self._level), 0)
+            clip = QPainterPath()
+            clip.addRoundedRect(QRectF(rect), 9, 9)
+            painter.setClipPath(clip)
+            painter.setClipPath(clip.translated(QPointF(offset)), Qt.ClipOperation.IntersectClip)
+            painter.drawPixmap(rect.topLeft() + offset, frame)
+        painter.end()

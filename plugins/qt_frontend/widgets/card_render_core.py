@@ -2293,7 +2293,15 @@ class LiveFenceScan:
         if text.find("~~~", offset) < 0 and text.find("```", offset) < 0:
             pos, inside = -1, False
         else:
-            pos, inside = _scan_chart_fences(text[offset:])
+            # 围栏状态只取决于含标记的行。长代码块在下一个标记到达前，
+            # 不切片和正则遍历整段正文。保留最后一个标记所在的完整行供缩进、语言判定。
+            limit = len(text)
+            if limit - offset >= 1024:
+                last = max(text.rfind("```", offset), text.rfind("~~~", offset))
+                newline = text.find("\n", last)
+                if newline >= 0:
+                    limit = newline + 1
+            pos, inside = _scan_chart_fences(text[offset:limit])
         # 必须等到整行确定。分包可能补上语言名、另一个反引号或闭合行。
         if not inside:
             if text.endswith("\n"):
@@ -2342,9 +2350,8 @@ def _scan_chart_fences(text: str) -> tuple[int, bool]:
     """返回未闭合渲染围栏的起点，以及是否仍在任意围栏内。"""
     marker = ""
     open_pos = -1
-    chart_pos = -1
+    lang = ""
     consumed = 0
-    render_langs: dict[str, bool] = {}
     for match in _CHART_FENCE_MARK_RE.finditer(text):
         start = match.start()
         if start < consumed:
@@ -2359,16 +2366,11 @@ def _scan_chart_fences(text: str) -> tuple[int, bool]:
             open_pos = start
             opening = _CHART_FENCE_OPEN_RE.match(stripped)
             marker = opening.group(1) if opening else _FENCE_MARKER_RE.match(stripped).group()
-            if opening:
-                lang = opening.group(2)
-                # 只在本次扫描内复用，下一批可立即看到插件注册表的变化。
-                if lang not in render_langs:
-                    render_langs[lang] = _is_render_fence_lang(lang)
-                if render_langs[lang]:
-                    chart_pos = start
+            lang = opening.group(2) if opening else ""
         elif stripped == marker and _matches_fence_indent(text, open_pos, line_start, start):
             marker = ""
-            chart_pos = -1
+    # 闭合围栏的语言不影响结果。只为最后仍打开的围栏查询一次当前插件注册表。
+    chart_pos = open_pos if marker and lang and _is_render_fence_lang(lang) else -1
     return chart_pos, bool(marker)
 
 

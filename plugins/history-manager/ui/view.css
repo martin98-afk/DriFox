@@ -57,6 +57,13 @@ html, body { overflow: hidden; }
 /* 数量固定在左侧，快捷键在窄侧栏让位给检索范围或正文搜索状态。 */
 .search-summary, .search-shortcuts { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
 .search-summary { flex: 1; min-width: 0; overflow: hidden; }
+.search-summary .empty-status {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+}
 .result-count {
     flex: none;
     color: var(--accent);

@@ -85,7 +85,7 @@ def test_all_stream_prefixes_match_original_state_machine(monkeypatch, text, chu
 
 
 @pytest.mark.parametrize("lookup", [core._first_unclosed_chart_fence_pos, core._has_unclosed_chart_fence])
-def test_repeated_fences_resolve_each_language_once_per_scan(monkeypatch, lookup):
+def test_only_unclosed_fence_checks_renderer_per_scan(monkeypatch, lookup):
     languages = {"Widget-Test"}
     queried = []
 
@@ -97,7 +97,7 @@ def test_repeated_fences_resolve_each_language_once_per_scan(monkeypatch, lookup
     prose = ("正文 ```widget 只是行内示例\n\n```python\nx = 1\n```\n\n" * 100) + "```Widget-Test\n内容"
     result = lookup(prose)
     assert result is True or result == prose.rindex("```Widget-Test")
-    assert queried == ["python", "Widget-Test"]
+    assert queried == ["Widget-Test"]
     languages.clear()  # 下一次扫描必须看见插件卸载，不缓存跨批结果。
     result = lookup(prose)
     assert result is False or result == -1
@@ -139,3 +139,32 @@ def test_persistent_misaligned_chunks_skip_finished_lines(monkeypatch):
     for i in range(1, 161):
         assert scan.scan(chunk * i) == (-1, False)
     assert scanned < 10 * len(chunk) * 160
+
+
+@pytest.mark.parametrize("opener", ["~~~python", "`" * 3 + "plugin"])
+def test_open_body_is_not_rescanned_until_another_marker(monkeypatch, opener):
+    languages = set()
+    monkeypatch.setattr(core, "_is_render_fence_lang", languages.__contains__)
+    scan = core.LiveFenceScan()
+    header = "说明\n" + opener + "\n"
+    body = header + "x = 123\n" * 2000
+    lengths = []
+    original = core._scan_chart_fences
+
+    def track(text):
+        lengths.append(len(text))
+        return original(text)
+
+    monkeypatch.setattr(core, "_scan_chart_fences", track)
+    assert scan.scan(body) == (-1, True)
+    languages.add("plugin")
+    for _ in range(32):
+        body += "下一行\n"
+        assert scan.scan(body) == original(body)
+    assert sum(lengths[1:]) <= 32 * len(header)
+    # 分包切在闭合符中间，或在流中改写了前缀时，以实际文本为准。
+    for end in (1, 2, 3):
+        part = body + opener[:end]
+        assert scan.scan(part) == original(part)
+    replaced = body.replace(opener, "普通段落", 1)
+    assert scan.scan(replaced) == (-1, False)

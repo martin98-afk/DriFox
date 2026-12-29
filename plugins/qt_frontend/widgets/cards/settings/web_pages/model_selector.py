@@ -24,9 +24,10 @@ def theme() -> str:
     # 选模可先于其他设置卡创建。让实底和文字从同一份当前主题取色。
     Colors.refresh()
     motion = "1" if Animations.motion_enabled() else "0"
-    transitions = "" if motion == "1" else (
-        "body *,body *::before,body *::after { transition:none !important; animation:none !important }"
-    )
+    transitions = "body *,body *::before,body *::after { transition:none !important; animation:none !important }"
+    if motion == "1":
+        # CSS 与参数页的收尾计时器遵守同一设置，避免关闭动画后界面仍等 180ms。
+        transitions = "@media (prefers-reduced-motion:reduce){body{--picker-motion:0!important}" + transitions + "}"
     # 与设置页面和工作台共用当前主题，亮色主题也跟随用户配置的强调色。
     palette = (
         "--paper:var(--surface);--band:var(--sunken);--line:var(--border);--ink:var(--text);"
@@ -90,7 +91,9 @@ header { display:grid; align-items:center; height:2.6em; border-bottom:1px solid
 .group { width:100%; border-radius:0; position:sticky; top:0; z-index:2;
   /* --band 深色下是半透明的，单铺会透出下面滚动的模型行；先用纸色打底再叠 band */
   background-color:var(--paper); background-image:linear-gradient(var(--band),var(--band)) }
-.group:hover,#pinned:hover { color:var(--blue); background:var(--picked) }
+/* 悬停色也可能是半透明的，吸顶时继续保留实底。 */
+.group:hover,#pinned:hover { color:var(--blue); background-color:var(--paper);
+  background-image:linear-gradient(var(--picked),var(--picked)) }
 .group img,#pinned img { width:24px; height:24px; object-fit:contain; border-radius:5px; padding:3px; background:var(--picked) }
 .group .picon,#pinned .picon { width:24px; height:24px; flex:none; border-radius:5px; display:flex;
   align-items:center; justify-content:center; font-size:.72em; font-weight:650;
@@ -103,7 +106,6 @@ header { display:grid; align-items:center; height:2.6em; border-bottom:1px solid
   padding:1px 6px; border-radius:var(--r-control); background:var(--over);
   transition:color var(--hover-ms) ease-out, background-color var(--hover-ms) ease-out }
 .group[aria-expanded=false] .count { color:var(--blue); background:var(--picked) }
-@media (prefers-reduced-motion:reduce) { .group .count,.group .arrow { transition:none } }
 .rows { padding:2px 0 4px }
 .windowed .rows { position:relative; padding:0 }
 .windowed .model { position:absolute; left:0; height:2.1em }
@@ -119,10 +121,6 @@ header { display:grid; align-items:center; height:2.6em; border-bottom:1px solid
 @keyframes point-row { from { background-size:3px .55em } to { background-size:3px 1.15em } }
 .model:active { background-color:var(--picked) }
 .model[aria-selected=true] { background-color:var(--picked); color:var(--blue) }
-@media (prefers-reduced-motion:reduce) {
-  #count,.model { transition:none }
-  .model.pointed { animation:none }
-}
 .model[aria-selected=true] .name { font-weight:650 }
 .model .price.missing { opacity:.58; }
 .model[aria-selected=true] .price,.model[aria-selected=true] .badge { color:var(--blue) }
@@ -151,7 +149,6 @@ header > .caps { text-align:right; padding-right:6px }
 .model.pointed .info:empty::before { width:.68em; height:.34em; right:.32em; bottom:.46em }
 .model.pointed .info:empty::after { width:.32em; height:.32em; left:.35em; bottom:.30em; transform:rotate(135deg) }
 @keyframes show-return { from { opacity:.4; transform:translateY(2px) } to { opacity:1; transform:none } }
-@media (prefers-reduced-motion:reduce) { .model.pointed .info:empty { animation:none } }
 .info .help:hover { color:var(--blue) }
 #close,#clear { height:22px }
 #close svg { width:11px; height:11px }
@@ -191,7 +188,6 @@ footer > label::after { content:""; position:absolute; pointer-events:none; bott
   right:8px; height:2px; border-radius:1px; background:var(--blue);
   transform:scaleX(0); transform-origin:left; transition:transform var(--hover-ms) ease-out }
 footer > label.composing::after { transform:scaleX(1) }
-@media (prefers-reduced-motion:reduce) { footer > label::after { transition:none } }
 footer > label:focus-within { border-color:var(--blue); box-shadow:0 0 0 3px var(--picked); color:var(--blue) }
 input { flex:1; outline:none; width:100%; height:100%; color:var(--ink) }
 input::placeholder { color:var(--muted) }
@@ -206,7 +202,7 @@ kbd { font:inherit; background:var(--field); padding:1px 5px; border:1px solid v
 .tight #title { font-size:1em }
 .tight .action { padding:0 6px }
 /* 保留三列价格与能力图标，给型号末尾的版本号留出空间。 */
-.compact { --cost:36px; --features:58px; --pad:6px; --indent:15px; --tail:20px }
+.compact { --cost:clamp(36px,11.2vw,42px); --features:58px; --pad:6px; --indent:15px; --tail:20px }
 .compact .caps { gap:2px; padding:0 2px }
 .compact .badge svg { width:16px; height:16px }
 .compact .price { font-size:11px }
@@ -602,14 +598,17 @@ function matchGroup(g, query, terms) {
   return changed ? matches : g.matches;
 }
 let foldedPosition = null;
+let filteredInput = '';
 function filter(reset, center = false) {
   if (rowLayout) rowLayout.keyScroll = null;
   if (reset) foldedPosition = null;
   let changed = !reset || center || !reportedH || !groups.length;
-  const query = input.value.trim().toLowerCase();
+  // 组词期间目录也可能刷新，只使用已提交的搜索词。
+  if (!composing) filteredInput = input.value;
+  const query = filteredInput.trim().toLowerCase();
   const terms = query.split(/\s+/);
   const clear = byId('clear'), count = byId('count'), empty = byId('empty');
-  if (clear.hidden !== !input.value) clear.hidden = !input.value;
+  if (clear.hidden !== !filteredInput) clear.hidden = !filteredInput;
   let total = 0;
   for (const g of groups) {
     const matches = matchGroup(g, query, terms);
@@ -796,7 +795,7 @@ window.renderPicker = function(revision, providers, reset, emptyProvider, epoch,
     groups = providers.map(build);
     document.body.classList.toggle('setup', !groups.length);
     document.body.classList.toggle('create-provider', !groups.length && !emptyProvider && !loading);
-    if (!groups.length) input.value = '';
+    if (!groups.length) { setComposing(false); input.value = ''; }
     const empty = add(list, 'div', '');
     empty.id = 'empty';
     if (groups.length) {
@@ -833,9 +832,14 @@ input.addEventListener('compositionstart', () => setComposing(true));
 input.addEventListener('compositionend', () => {
   if (!composing) return;
   setComposing(false);
-  if (input.value.trim().toLowerCase() !== groups[0]?.query) filter(true);
+  if (input.value !== filteredInput) filter(true);
 });
-input.oninput = e => { if (!composing && !e?.isComposing) filter(true); };
+// 部分输入法在 compositionend 后再派发同值 input，取消组词时也不能重置高亮。
+input.oninput = e => {
+  if (composing || e?.isComposing) return;
+  // 显式重筛（例如折叠后重新查找）仍恢复全部分组。
+  if (!e || input.value !== filteredInput) filter(true);
+};
 byId('clear').onclick = () => {setComposing(false); input.value = ''; filter(true); input.focus()};
 byId('close').onclick = () => api.dismiss();
 byId('add').onclick = () => api.create();

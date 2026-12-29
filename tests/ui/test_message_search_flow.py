@@ -117,6 +117,12 @@ def test_search_tracks_theme_and_sidebar_width(ui_app, qtbot, ui_capture):
                 assert bar.input.toolTip() == ("6/12" if width == 220 else "")
                 assert bar.result_label._progress == 0.5
                 ui_capture(bar, f"search-{mode}-{width}", delay=0)
+        bar.input.setText("未匹配短语")
+        qtbot.keyClick(bar.input, Qt.Key.Key_Return)
+        qtbot.waitUntil(lambda: bar.result_label.text() == "未找到")
+        bar.resize(220, 42)
+        assert bar._empty_notice.isVisible() and bar.focusWidget() is bar.input
+        ui_capture(bar, "search-no-results", delay=0)
     finally:
         chat._close_message_search()
         switch(original)

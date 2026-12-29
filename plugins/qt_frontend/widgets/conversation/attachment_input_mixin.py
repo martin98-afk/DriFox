@@ -17,7 +17,9 @@ from typing import Optional
 import orjson as json
 from loguru import logger
 from PyQt5.QtCore import QTimer, Qt
+from PyQt5.QtWidgets import QSizePolicy, QSpacerItem
 
+from ...utils.motion import Animations
 from ..bottom_input_area import (
     AttachmentChip,
     AttachmentOverflowChip,
@@ -59,6 +61,17 @@ def _expand_file_references(text: str, paths: list[str]) -> tuple[str, list[str]
         pos = match.end()
     parts.append(text[pos:])
     return "".join(parts), [path for path in paths if path not in referenced]
+
+
+class _PageGap(QSpacerItem):
+    """末页空位只参与排版，不创建控件，也不加入附件和焦点序列。"""
+
+    def __init__(self):
+        super().__init__(*AttachmentChip._MEDIA_SIZE, QSizePolicy.Fixed, QSizePolicy.Fixed)
+
+    def isEmpty(self):
+        # FlowLayout 默认忽略空的布局项，分页空位需要保留完整的一格。
+        return False
 
 
 class AttachmentInputMixin:
@@ -298,6 +311,8 @@ class AttachmentInputMixin:
 
     def _clear_attachment_chips(self):
         """移除附件栏中所有 chip widget（不动 self._attachments）"""
+        if turn := self.__dict__.get("_attachment_turn"):
+            turn.hide()
         while self._attach_layout.count():
             item = self._attach_layout.takeAt(0)
             widget = item.widget() if item else None
@@ -334,6 +349,9 @@ class AttachmentInputMixin:
         chip.removed.connect(self._remove_attachment)
         chip.imagePreviewRequested.connect(self._preview_input_image, Qt.QueuedConnection)
         self._attach_layout.addWidget(chip)
+        # addWidget 默认下一拍才 show，FlowLayout 会把这段时间的整排新图当成空行。
+        if self._attach_container.isVisible():
+            chip.show()
 
     def _rendered_chips(self):
         """当前已渲染的（路径序列, 溢出 chip）
@@ -354,18 +372,38 @@ class AttachmentInputMixin:
         return paths, overflow_chip
 
     def _next_attachment_page(self):
+        self._turn_attachment_page(1)
+
+    def _previous_attachment_page(self):
+        self._turn_attachment_page(-1)
+
+    def _turn_attachment_page(self, direction):
         from ..attachment_media import is_media
+        from ..attachment_preview import AttachmentPageTurn
 
         size = self._MAX_VISIBLE_CHIPS
-        pages = max(1, (sum(map(is_media, self._attachments)) + size - 1) // size)
-        self._attachment_page = (self._attachment_page + 1) % pages
-        self._rebuild_attachment_chips()
+        media = [path for path in self._attachments if is_media(path)]
+        pages = (len(media) + size - 1) // size
+        if pages < 2:
+            return
+        turn = self.__dict__.get("_attachment_turn")
+        frames = []
+        if self._attach_container.isVisible() and Animations.motion_enabled():
+            if turn is None:
+                turn = self._attachment_turn = AttachmentPageTurn(self._attach_container)
+            frames = turn.capture(self._attach_layout)
+        self._attachment_page = (self._attachment_page + direction) % pages
+        self._rebuild_attachment_chips(media=media)
+        self._attach_layout.activate()
+        if turn is not None and frames:
+            turn.play(frames, direction)
 
-    def _rebuild_attachment_chips(self):
+    def _rebuild_attachment_chips(self, *, media=None):
         """按窗口约定限制每页项数。分页只改变展示，发送顺序仍由 _attachments 决定。"""
         from ..attachment_media import is_media
 
-        media = [p for p in self._attachments if is_media(p)]
+        if media is None:
+            media = [p for p in self._attachments if is_media(p)]
         edit = self.__dict__.get("input_area")
         if edit is not None:
             edit._media_restored = self._on_media_restored
@@ -376,12 +414,16 @@ class AttachmentInputMixin:
         visible = media[page * size : (page + 1) * size]
         rendered, overflow_chip = self._rendered_chips()
         if rendered != visible or (overflow_chip and pages == 1):
+            if turn := self.__dict__.get("_attachment_turn"):
+                turn.hide()
             # 仅摘下布局项。保留仍在本页的控件、焦点和正在解码的缩略图。
             kept = {}
             more = None
             while self._attach_layout.count():
                 item = self._attach_layout.takeAt(0)
                 chip = item.widget()
+                if chip is None:
+                    continue
                 if chip is overflow_chip and pages > 1:
                     more = item
                 elif isinstance(chip, AttachmentChip) and chip.filepath in visible:
@@ -396,12 +438,16 @@ class AttachmentInputMixin:
                     self._attach_layout.addItem(kept.pop(path))
                 else:
                     self._render_attachment_chip(path)
+            if pages > 1:
+                for _ in range(size - len(visible)):
+                    self._attach_layout.addItem(_PageGap())
             if more is not None:
                 self._attach_layout.addItem(more)
         if pages > 1:
             if overflow_chip is None:
                 overflow_chip = AttachmentOverflowChip(total - size, total, self._attach_container)
                 overflow_chip.activated.connect(self._next_attachment_page)
+                overflow_chip.previous.connect(self._previous_attachment_page)
                 self._attach_layout.addWidget(overflow_chip)
             overflow_chip.set_counts(total - size, total, page, pages)
         self._attach_container.setVisible(bool(total))

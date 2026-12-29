@@ -221,3 +221,43 @@ def test_full_interaction_load(ui_app, qtbot):
             "mib": memory,
         }),
     )
+
+
+def test_idle_history_requests_verified_handoff(ui_app, qtbot, monkeypatch):
+    """后台补建一张尚未滚入视口的旧回复，必须先安装与滚轮路径相同的首帧遮罩。"""
+    from plugins.qt_frontend.widgets.history_span import HistoryCardCover
+
+    if sys.platform != "darwin" or not servo_host_path():
+        pytest.skip("需要 macOS 和 Servo 宿主")
+    chat = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
+    _reset_to_empty_session(chat)
+    try:
+        sid = _seed_history(chat, _make_messages(50, True), "idle-reuse")
+        chat._switch_to_session_by_id(sid)
+        qtbot.waitUntil(
+            lambda: (
+                chat._displayed_session_id == sid and not chat._loading_session
+                and not chat._history_first_paint_gate().is_waiting
+                and not chat._resize_complete_timer.isActive()
+            ),
+            timeout=15000,
+        )
+        # 选取确定的未展示槽位，避免依赖设备空闲配额以及池中何时恰好有可借网页。
+        index = 1
+        assert chat._batch_cards[index] is None
+        chat._expand_history_at(index)
+        slot = chat._batch_placeholders[index]
+        anchor = chat.chat_layout.indexOf(slot)
+        assert anchor >= 0
+        with monkeypatch.context() as m:
+            m.setattr(chat, "_has_recent_user_scroll_input", lambda: False)
+            m.setattr(chat, "_seeding_history", True, raising=False)
+            assert chat._restore_pending_placeholder_batches([(index, anchor)]) == 1
+        card = chat._batch_cards[index][0]
+        cover = card.__dict__.get("_history_cover")
+        if card.viewer is not None:
+            cover = card.viewer.page().__dict__.get("_history_cover")
+        assert isinstance(cover, HistoryCardCover)
+    finally:
+        _reset_to_empty_session(chat)

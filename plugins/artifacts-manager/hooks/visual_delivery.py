@@ -21,8 +21,21 @@ _SKIP = re.compile(
     re.I,
 )
 # 两个事件共用同一入口，按会话记录本轮是否已提示。丢弃久未使用的标记，不保存路径或消息。
-_notified: dict[str, None] = {}
+_notified: dict[str, str] = {}
 _lock = Lock()
+
+
+def _first_notice(session: str, stage: str) -> bool:
+    if not session:
+        return True
+    with _lock:
+        previous = _notified.get(session)
+        if previous == "ready" or previous == stage:
+            return False
+        _notified[session] = stage
+        if len(_notified) > 1024:
+            _notified.pop(next(iter(_notified)))
+        return True
 
 
 def hook(event: str, context: dict) -> str:
@@ -36,13 +49,26 @@ def hook(event: str, context: dict) -> str:
     result = context.get("tool_result") or {}
     if not result.get("success"):
         return ""
+    if _SKIP.search(context.get("message") or ""):
+        return ""
     tool = context.get("tool_name_native")
     if tool in ("write", "edit"):
-        if not _MEDIA.search(str(context.get("file") or "")):
+        target = str(context.get("file") or "")
+        if tool == "write" and target.lower().endswith((".htm", ".html")):
+            if not _first_notice(session, "html"):
+                return ""
+            return (
+                "如果这是本轮交付的本地网页，首版可运行时就用 capture_preview 生成进度预览，持续运动用 video，普通表单用 image。"
+                "拿到图片后先在进展正文贴出，再继续检查。已有预览无需重复。"
+            )
+        if not _MEDIA.search(target):
             return ""
     else:
-        content = (result.get("content") or "")[:4096]
-        reported = _MEDIA.search(content) and (tool in ("show_artifacts", "screenshot") or _OUTPUT.search(content))
+        body = result.get("content")
+        content = body[:4096] if isinstance(body, str) else ""
+        reported = _MEDIA.search(content) and (
+            tool in ("capture_preview", "show_artifacts", "screenshot") or _OUTPUT.search(content)
+        )
         if not reported:
             if tool not in ("bash", "programmatic"):
                 return ""
@@ -50,18 +76,11 @@ def hook(event: str, context: dict) -> str:
             script = args.get("command" if tool == "bash" else "code")
             if not isinstance(script, str) or not _CAPTURE.search(script, 0, 32768):
                 return ""
-    if _SKIP.search(context.get("message") or ""):
+    if not _first_notice(session, "ready"):
         return ""
-    if session:
-        with _lock:
-            if session in _notified:
-                return ""
-            _notified[session] = None
-            if len(_notified) > 1024:
-                _notified.pop(next(iter(_notified)))
     return (
         "本轮有视觉成果线索。先确认成品可打开且适合分享，在清理临时文件前保留一份预览。"
-        "下一条进展和最终回复都在正文中展示它。仅提成果栏或文件名无法在正文预览。"
+        "即使工具已登记，下一轮工具调用前也请先在进展正文贴出图片和视频，再继续验证。最终回复同样引用。"
         "用项目根目录补全绝对路径。图片独占一行写 ![效果说明](绝对路径)，视频写 [观看演示](绝对路径)。"
         "沿用已有引用，无需重复登记。用户指定格式优先，不引用未确认、无关或敏感文件。"
     )

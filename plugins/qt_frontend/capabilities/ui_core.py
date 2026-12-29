@@ -940,12 +940,13 @@ def _input_write(host: Any):
             area.setPlainText(current + sep + text)
         else:
             area.setPlainText(text)
+        # 全屏插件切回聊天时会重选焦点。等页面显示后再聚焦，避免首个按钮接走下一次按键。
+        _back_to_chat()
         if focus:
             area.setFocus()
             cursor = area.textCursor()
             cursor.movePosition(cursor.End)
             area.setTextCursor(cursor)
-        _back_to_chat()
 
     return write
 

@@ -17,8 +17,8 @@ def test_history_settles_while_tail_grows(chat, qtbot):  # noqa: F811
     samples = []
 
     class Observer(QObject):
-        def eventFilter(self, obj, event):
-            if event.type() == QEvent.Paint:
+        def eventFilter(self, a0, a1):
+            if a1 is not None and a1.type() == QEvent.Type.Paint:
                 samples.append(reply.mapTo(viewport, QPoint()))
             return False
 
@@ -28,6 +28,7 @@ def test_history_settles_while_tail_grows(chat, qtbot):  # noqa: F811
     tail.setFixedHeight(1)
     chat.chat_layout.addWidget(tail)
     earlier = None
+    limits = None
     try:
         chat._scroll_to_bottom(sticky_ms=3000)
         qtbot.waitUntil(
@@ -41,7 +42,7 @@ def test_history_settles_while_tail_grows(chat, qtbot):  # noqa: F811
         )
         earlier = chat._batch_cards[-3][0]
         reply = chat._batch_cards[-1][0]
-        minimum, maximum = earlier.minimumHeight(), earlier.maximumHeight()
+        limits = earlier.minimumHeight(), earlier.maximumHeight()
         before = earlier.height()
         initial = reply.y()
         earlier.setFixedHeight(before + 1200)
@@ -73,7 +74,8 @@ def test_history_settles_while_tail_grows(chat, qtbot):  # noqa: F811
         assert button.isHidden()
     finally:
         viewport.removeEventFilter(spy)
-        if earlier is not None and chat._is_widget_alive(earlier):
+        if earlier is not None and limits is not None and chat._is_widget_alive(earlier):
+            minimum, maximum = limits
             earlier.setMinimumHeight(minimum)
             earlier.setMaximumHeight(maximum)
         chat.chat_layout.removeWidget(tail)

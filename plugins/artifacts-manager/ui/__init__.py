@@ -45,6 +45,16 @@ def register_ui(registry) -> None:
             metadata={"source": "system"},
             history_loader=_load_history,
         )
+        from .live_preview import PANEL_ID, LivePreview, on_tool_result
+
+        registry.register_card_inline_panel(
+            plugin_name=_PLUGIN_NAME,
+            panel_id=PANEL_ID,
+            widget_class=LivePreview,
+            order=5,
+            metadata={"while_streaming": True},
+        )
+        registry.subscribe_event(_PLUGIN_NAME, "assistant_card.tool_result", on_tool_result)
         logger.info("[artifacts-manager] 已注册卡片成果栏: artifacts")
     except Exception as e:
         logger.warning(f"[artifacts-manager] 注册成果栏失败（成果将无处展示）: {e}")

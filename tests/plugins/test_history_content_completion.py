@@ -74,10 +74,12 @@ def test_content_result_refreshes_empty_state_and_retries_failure(history_search
     for term, text in (("nothing", "没有匹配的会话"), ("retry", "正文搜索失败"), ("RETRY", "正文搜索失败")):
         assert js(f"typeTerm('{term}'); host.querySelector('.empty-message').textContent") == "正在搜索正文…"
         qtbot.waitUntil(lambda: js("host.querySelector('.empty-message')?.textContent") == text)
+        assert js("searchInfo.querySelector('[role=status]').textContent").endswith(text)
     assert calls == ["nothing", "retry", "retry"]
     assert js("searchInfo.classList.contains('failed')")
     js("typeTerm('Other')")
     qtbot.waitUntil(lambda: js("host.querySelector('.key-active')?._item.id === 's42'"))
+    assert js("!summary.textContent.includes('正文搜索失败')")
     assert js("[list.items.length, list.items[0].bodyHit, contentHits.get('s42').message_id]") == [1, True, "m"]
 
 

@@ -6759,6 +6759,9 @@ class MessageCard(SimpleCardWidget):
             return None
         if info is None:
             return None
+        transient = (getattr(info, "metadata", None) or {}).get("while_streaming", False)
+        if transient and not self._streaming:
+            return None
         try:
             content = info.widget_class(bubble)
             if info.title:
@@ -6785,6 +6788,8 @@ class MessageCard(SimpleCardWidget):
             self._insert_inline_panel(bubble_lay, panel, (info.order, panel_id))
             self._inline_panel_host = bubble_lay
         self._inline_panels[panel_id] = panel
+        if transient:
+            self.__dict__.setdefault("_streaming_panel_ids", set()).add(panel_id)
         if bubble_lay is not None and callable(getattr(panel, "inline_tab", None)):
             self._group_reply_panels()
         return content
@@ -6822,6 +6827,8 @@ class MessageCard(SimpleCardWidget):
     def remove_inline_panel(self, panel_id: str) -> None:
         """摘除并销毁内嵌面板（迁卡/插件卸载路径）。"""
         panel = self._inline_panels.pop(panel_id, None)
+        if streaming_ids := getattr(self, "_streaming_panel_ids", None):
+            streaming_ids.discard(panel_id)
         self._inline_panel_height_cache.pop(panel_id, None)
         if panel is None:
             return
@@ -7290,6 +7297,10 @@ class MessageCard(SimpleCardWidget):
                 False，避免 N 卡同帧全量重渲；交互路径保持默认 True。
         """
         try:
+            # 进度面板只在当前流中可见，正常收尾、中断和错误都由同一入口摘除。
+            if not history:
+                for panel_id in self.__dict__.pop("_streaming_panel_ids", ()):
+                    self.remove_inline_panel(panel_id)
             if not history and self._context_activity_running():
                 self.update_context_activity({"kind": "interrupted"})
             self._dismiss_waiting_indicator()

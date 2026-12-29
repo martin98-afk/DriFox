@@ -3974,6 +3974,7 @@ class AttachmentChip(QFrame):
     #: chip 固定高度
     _CHIP_HEIGHT = 26
     #: 图片附件的内嵌缩略图尺寸与圆角
+    _MEDIA_SIZE = (104, 78)
     _THUMB_SIZE = 20
     _THUMB_RADIUS = 5
     #: hover 可预览缩略图的图像扩展名（与 _FILE_ICON_MAP 图片行一致；
@@ -4025,7 +4026,7 @@ class AttachmentChip(QFrame):
         self._media = True
         from .attachment_preview import AttachmentPreview
 
-        self.setFixedSize(104, 78)
+        self.setFixedSize(*self._MEDIA_SIZE)
         self.setFocusPolicy(Qt.StrongFocus)
         self.setCursor(Qt.PointingHandCursor)
         self.setAccessibleName(os.path.basename(self.filepath))
@@ -4652,11 +4653,12 @@ class CommandMentionObject(QObject, QTextObjectInterface):
 
 
 class AttachmentOverflowChip(QLabel):
-    """分页显示附件，用户可以逐页移除任意一项。"""
+    """胶囊中部保留原来的循环翻页操作，左侧箭头可回到上一页。"""
 
     activated = pyqtSignal()
-
-    _CHIP_HEIGHT = AttachmentChip._CHIP_HEIGHT
+    previous = pyqtSignal()
+    _CHIP_HEIGHT = 32
+    _EDGE = 22
 
     def __init__(self, count: int, total: int, parent=None):
         super().__init__(parent)
@@ -4664,55 +4666,150 @@ class AttachmentOverflowChip(QLabel):
         self.setFixedHeight(self._CHIP_HEIGHT)
         self.setAlignment(Qt.AlignCenter)
         self._hover = HoverMotion(self)
-        self.refresh_theme()
+        self._marker = 0.0
+        self._slide = QVariantAnimation(self)
+        self._slide.valueChanged.connect(self._set_marker)
+        self._pressed = 0
+        self._hot = 0
+        self._pages = 1
+        self._count = count
+        self.setMouseTracking(True)
         self.setCursor(Qt.PointingHandCursor)
         self.setFocusPolicy(Qt.StrongFocus)
+        self.refresh_theme()
         self.set_counts(count, total)
 
     def refresh_theme(self):
         self._accent = qcolor_from_token(Colors.INPUT_FOCUS_BORDER)
+        self._text = qcolor_from_token(Colors.INPUT_TEXT)
         self._border = qcolor_from_token(Colors.BORDER)
-        self.update()
         set_style_sheet_if_changed(
             self,
             f"color: {Colors.INPUT_TEXT}; {get_font_family_css()} {font_size_css(12)}"
-            " background: transparent; border: 1px solid transparent; padding: 0 8px;",
+            " background: transparent; border: none; padding: 0 0 3px 0;",
         )
+        self._fit_width()
+        self.update()
+
+    def _fit_width(self):
+        # 预留最长页码的宽度，+N 和 x/y 之间切换不引起换行。
+        self.ensurePolished()
+        metrics = self.fontMetrics()
+        digits = "8" * len(str(self._pages))
+        width = max(metrics.horizontalAdvance(f"{digits}/{digits}"), metrics.horizontalAdvance(f"+{self._count}"))
+        self.setFixedWidth(max(72, width + 2 * self._EDGE + 4))
+
+    def _set_marker(self, value):
+        self._marker = value
+        self.update()
 
     def paintEvent(self, event):
-        progress = max(self._hover.progress, float(self.hasFocus()))
+        progress = self._hover.progress
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         rect = QRectF(self.rect()).adjusted(1, 1, -1, -1)
         radius = rect.height() / 2
-        painter.setPen(QPen(self._border, 1, Qt.DashLine))
+        fill = QColor(self._accent)
+        fill.setAlpha(round(10 + 13 * progress))
+        painter.setBrush(fill)
+        painter.setPen(QPen(self._accent, 1.5) if self.hasFocus() else QPen(self._border, 1))
         painter.drawRoundedRect(rect, radius, radius)
-        if progress:
-            painter.setOpacity(progress)
-            fill = QColor(self._accent)
-            fill.setAlpha(30)
+        for side in (-1, 1):
+            x = 13 if side < 0 else self.width() - 13
+            y = rect.center().y()
+            active = (self._pressed or self._hot) == side
+            if active:
+                fill.setAlpha(44 if self._pressed else round(28 * progress))
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(fill)
+                painter.drawEllipse(QPointF(x, y), 10, 10)
+            painter.setPen(QPen(self._accent if active else self._text, 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            x += side * (1 if active else 0)
+            tip = QPointF(x + 1.5 * side, y)
+            painter.drawLine(QPointF(x - 1.5 * side, y - 3), tip)
+            painter.drawLine(tip, QPointF(x - 1.5 * side, y + 3))
+        if self._pages > 1:
+            track = QRectF(self._EDGE, self.height() - 7, self.width() - 2 * self._EDGE, 2)
+            painter.setPen(Qt.NoPen)
+            fill.setAlpha(40)
             painter.setBrush(fill)
-            painter.setPen(QPen(self._accent, 1.5 if self.hasFocus() else 1))
-            painter.drawRoundedRect(rect, radius, radius)
+            painter.drawRoundedRect(track, 1, 1)
+            length = max(5.0, track.width() / self._pages)
+            track.translate(self._marker * (track.width() - length), 0)
+            track.setWidth(length)
+            painter.setBrush(self._accent)
+            painter.drawRoundedRect(track, 1, 1)
         painter.end()
         super().paintEvent(event)
 
-    def mouseReleaseEvent(self, event):
-        if event.button() == Qt.LeftButton and self.rect().contains(event.pos()):
+    def _side(self, pos):
+        if not self.rect().contains(pos):
+            return 0
+        return -1 if pos.x() < self._EDGE else 1
+
+    def mouseMoveEvent(self, event):
+        side = self._side(event.pos())
+        if side != self._hot:
+            self._hot = side
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        self._hot = 0
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._pressed = self._side(event.pos())
+            self.update()
             event.accept()
-            self.activated.emit()
+            return
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        self.mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            side, self._pressed = self._pressed, 0
+            self.update()
+            event.accept()
+            if side and side == self._side(event.pos()):
+                (self.previous if side < 0 else self.activated).emit()
             return
         super().mouseReleaseEvent(event)
 
     def keyPressEvent(self, event):
-        if event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+        if event.key() in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
             event.accept()
-            self.activated.emit()
+            (self.previous if event.key() == Qt.Key_Left else self.activated).emit()
             return
         super().keyPressEvent(event)
 
+    def hideEvent(self, event):
+        self._hot = self._pressed = 0
+        if self._slide.state():
+            self._slide.stop()
+            self._marker = self._slide.endValue()
+        super().hideEvent(event)
+
     def set_counts(self, count: int, total: int, page: int = 0, pages: int = 1):
-        self.setText(f"+{count}  ›" if page == 0 else f"{page + 1}/{pages}  ›")
-        label = f"共 {total} 个附件，当前第 {page + 1} 页，点击查看下一页"
+        changed = pages != self._pages
+        self._pages = pages
+        self._count = count
+        self.setText(f"+{count}" if page == 0 else f"{page + 1}/{pages}")
+        self._fit_width()
+        target = page / max(1, pages - 1)
+        if not retarget(
+            self._slide,
+            self._marker,
+            target,
+            duration=Animations.HOVER_MS if self.isVisible() and not changed else 0,
+            epsilon=0.005,
+            curve=Animations.EASE_OUT,
+        ):
+            self._set_marker(target)
+        label = f"共 {total} 个附件，第 {page + 1} 页，共 {pages} 页。← 上一页，点击数字或 → 下一页"
         self.setToolTip(label)
         self.setAccessibleName(label)

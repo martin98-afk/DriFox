@@ -59,13 +59,14 @@ def test_pager(qapp, qtbot, tmp_path, monkeypatch):
             qapp.processEvents()
         assert not window.grab().isNull()
         times.append((perf_counter() - start) * 1000)
-        while not all(chip._preview._opacity == 1 for chip in chips):
+        turn = getattr(host, "_attachment_turn", None)
+        while (turn is not None and turn.isVisible()) or not all(chip._preview._opacity == 1 for chip in chips):
             assert perf_counter() - start < 5
             qapp.processEvents()
         assert not window.grab().isNull()
         shown.append((perf_counter() - start) * 1000)
     print(
-        f"回访 8 页含抓图，中位取图 {median(times[2:]):.2f} ms，整页淡入完成 {median(shown[2:]):.2f} ms，解码 {len(reads)} 次"
+        f"回访 8 页含抓图，新页就绪中位 {median(times[2:]):.2f} ms，翻页过渡完成 {median(shown[2:]):.2f} ms，解码 {len(reads)} 次"
     )
     assert set(reads) == set(host._attachments)
 

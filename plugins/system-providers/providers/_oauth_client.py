@@ -169,6 +169,10 @@ def cache_put(name, api_key, **fields):
 class RefreshError(RuntimeError):
     """可安全写入日志的续期错误。"""
 
+    def __init__(self, message, *, terminal=False):
+        super().__init__(message)
+        self.terminal = terminal
+
 
 def refresh_error(provider, status, data):
     """只报告已知错误标识，服务端的原文可能包含用户凭据。"""
@@ -181,7 +185,8 @@ def refresh_error(provider, status, data):
     )
     detail = f"（{code}）" if code in known else ""
     hint = "请重新登录" if status in (400, 401, 403) else "请稍后重试"
-    return RefreshError(f"{provider} 令牌刷新失败：HTTP {status}{detail}，{hint}")
+    terminal = code in ("refresh_token_reused", "refresh_token_expired", "refresh_token_invalidated", "refresh_token_revoked")
+    return RefreshError(f"{provider} 令牌刷新失败：HTTP {status}{detail}，{hint}", terminal=terminal)
 
 
 def fresh(entry, skew):
@@ -207,14 +212,21 @@ def session(name, config, refresh, skew, *, force=False):
         if fresh(entry, skew) and (not force or now - entry.get("issued_at", 0) < 10):
             return entry
         # 一次失败不应因多个动态头、401 重试及后台用量查询反复消费同一续期令牌。
+        if entry.get("refresh_denied"):
+            if not force and fresh(entry, 0):
+                return entry
+            raise RefreshError("此登录已不能续期，请重新登录", terminal=True)
         if entry.get("retry_after", 0) > now:
             if not force and fresh(entry, 0):
                 return entry
             raise RefreshError("上次续期失败，稍后自动重试")
         try:
-            return refresh(key)
+            return refresh(key, store, entry)
         except RuntimeError as exc:
-            store.put(key, retry_after=time.time() + (60 if isinstance(exc, RefreshError) else 10))
+            if isinstance(exc, RefreshError) and exc.terminal:
+                entry = store.put(key, refresh_denied=True)
+            else:
+                store.put(key, retry_after=time.time() + (60 if isinstance(exc, RefreshError) else 10))
             if not force and fresh(entry, 0):
                 return entry
             raise

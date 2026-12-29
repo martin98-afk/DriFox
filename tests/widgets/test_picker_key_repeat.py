@@ -67,6 +67,7 @@ def test_composition_does_not_replace_results_until_committed(page, qtbot):  # n
         if (active?.node!==before || !before.isConnected || visible.length!==300 || list.scrollTop!==y) return false;
         input.value='model-1';
         input.dispatchEvent(new Event('compositionend', {bubbles:true}));
+        input.dispatchEvent(new Event('input', {bubbles:true}));
         return active?.node===before && list.scrollTop===y && !input.parentNode.classList.contains('composing');
     })()""")
     assert js("""(() => {

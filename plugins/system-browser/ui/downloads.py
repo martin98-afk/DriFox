@@ -2,7 +2,9 @@
 
 import os
 import webbrowser
+from collections.abc import Callable
 from pathlib import Path
+from typing import cast
 
 from PyQt5.QtCore import QIODevice, QSaveFile, QStandardPaths, QUrl
 from PyQt5.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
@@ -22,7 +24,7 @@ def save_link(owner, address):
     if not target:
         return
     output = QSaveFile(target)
-    if not output.open(QIODevice.WriteOnly):
+    if not output.open(QIODevice.OpenModeFlag.WriteOnly):
         owner._set_status(output.errorString())
         return
     manager = getattr(owner, "_network_manager", None)
@@ -31,6 +33,10 @@ def save_link(owner, address):
     request = QNetworkRequest(url)
     request.setAttribute(QNetworkRequest.RedirectPolicyAttribute, QNetworkRequest.NoLessSafeRedirectPolicy)
     reply = manager.get(request)
+    if reply is None:
+        output.cancelWriting()
+        owner._set_status("无法创建下载请求")
+        return
     # Qt 持有原生请求，Python 包装与读写回调却可能形成孤立的循环引用。
     # 下载期间由管理器持有包装，销毁时只用整数键清理，不再访问已失效的 reply。
     pending = vars(manager).setdefault("_active_downloads", {})
@@ -57,7 +63,9 @@ def save_link(owner, address):
 
     def finished():
         nonlocal active
-        if reply.error() == QNetworkReply.NoError and output.commit():
+        # Qt 5 的 error 同时是信号和查询方法，类型存根只声明了信号。
+        error = cast(Callable[[], QNetworkReply.NetworkError], reply.error)()
+        if error == QNetworkReply.NetworkError.NoError and output.commit():
             state = "finished"
         else:
             state = "interrupted"
@@ -70,7 +78,7 @@ def save_link(owner, address):
             code = reply.attribute(QNetworkRequest.HttpStatusCodeAttribute)
             if code and code >= 400:
                 reason = "找不到文件（404）" if code == 404 else f"服务器返回 {code}"
-            elif reply.error() != QNetworkReply.NoError:
+            elif error != QNetworkReply.NetworkError.NoError:
                 reason = reply.errorString()
             else:
                 reason = output.errorString()

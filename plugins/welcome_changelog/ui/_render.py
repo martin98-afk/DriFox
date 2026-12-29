@@ -2,7 +2,7 @@
 """欢迎卡片「更新」tab — 渲染逻辑 + CSS/JS 内嵌。
 
 register_welcome_tab 的 render_func 入口 ``render_changelog(ctx)`` 返回完整 HTML
-片段（含 ``<style>`` / 列表 / ``<script>``），由主程序 markdown 管线拼到 viewer。
+片段（含样式、版本列表和说明正文），由主程序 markdown 管线拼到 viewer。
 
 状态机（与 ``_fetcher`` 协同）：
 - 缓存空 → 返回 loading 占位 + 触发 ``start_fetch()``（幂等）
@@ -99,7 +99,9 @@ def _render_body(releases: list) -> str:
             f'<div class="ver-tag">{tag}</div>'
             f"{date_html}</label></li>"
         )
-        bodies.append(f'<div class="changelog-body cl-b{i}">{body_html}</div>')
+        bodies.append(
+            f'<div class="changelog-body cl-b{i}" role="region" aria-label="{tag}" tabindex="0">{body_html}</div>'
+        )
         css_rules.append(
             f'#cl-r{i}:checked ~ .changelog-versions label[for="cl-r{i}"] '
             "{ background: var(--accent-soft-strong); color: var(--accent-text); }"
@@ -207,10 +209,19 @@ html:not([data-reduce-motion]) .changelog-version label::before {{
 .changelog-detail {{
     flex: 1;
     min-width: 0;
-    overflow: auto;
-    max-height: 360px;
-    padding: 4px 4px 4px 0;
     overflow-wrap: anywhere;
+}}
+/* 每个版本独立滚动，读到中途切换时不把下一版的开头卷出可视区。 */
+.changelog-body {{
+    display: none;
+    max-height: 360px;
+    overflow: auto;
+    padding: 4px 4px 4px 0;
+}}
+.changelog-body:focus-visible {{
+    outline: 2px solid var(--accent-text);
+    outline-offset: -2px;
+    border-radius: 6px;
 }}
 .changelog-body > :first-child {{ margin-top: 0; }}
 .changelog-body > :last-child {{ margin-bottom: 0; }}
@@ -219,7 +230,6 @@ html:not([data-reduce-motion]) .changelog-version label::before {{
     margin-top: 0;
 }}
 .changelog-body img {{ max-width: 100%; }}
-.changelog-body {{ display: none; }}
 @media (max-width: 460px) {{
     .changelog-shell {{ flex-direction: column; align-items: stretch; gap: 8px; }}
     .changelog-shell .changelog-versions {{
