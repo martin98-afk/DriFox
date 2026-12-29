@@ -77,6 +77,7 @@ from ..utils.scroll_tuning import install_fast_wheel
 from ..utils.appearance import get_font_family_css, get_icon, get_unified_font
 from .cards.settings.personal_account_row import PersonalAccountRow
 from .elided_label import _ElidedLabel
+from .file_drop import FILE_DRAG_EVENTS, handle_file_drag
 from .grid_menu import GridEntry, GridMenu
 from .rounded_menu import ActionMenu
 from .simple_hover_tooltip import install_hover_tooltip
@@ -2688,6 +2689,7 @@ class TabPanel(QWidget):
     newSessionInWorkspaceRequested = pyqtSignal(str, str)  # 工作区树：在 项目 + 工作树 下新建对话页
     openSessionRecordRequested = pyqtSignal(object)  # 工作区树：打开历史会话（轻量会话记录 dict）
     newProjectRequested = pyqtSignal()  # 工作区树：标题行「+」新建项目（选文件夹流程）
+    projectFoldersDropped = pyqtSignal(list)
 
     def __init__(self, parent=None, *, defer_content=False):
         super().__init__(parent)
@@ -2999,6 +3001,12 @@ class TabPanel(QWidget):
         self._apply_scroll_surface(self._tree_widget)
         self._tree_scroll.setVisible(False)
         layout.addWidget(self._tree_scroll, 1)
+
+        # 只接收历史列表的投放，保留插件自带列表、导航和账户栏的交互。
+        self._project_drop_targets = (self._history_host, self._scroll_area.viewport(), self._tree_scroll.viewport())
+        for target in self._project_drop_targets:
+            target.setAcceptDrops(True)
+            target.installEventFilter(self)
 
         # ── 标题栏 tab 配套列表区域 ──
         # 与原生会话列表 / 工作区树共用同一块伸缩空间，保留上方「新建对话」
@@ -3799,7 +3807,14 @@ class TabPanel(QWidget):
         if event.button() == _Qt.LeftButton:
             self.newTabRequested.emit()
 
+    def release_project_drop_targets(self):
+        for target in self._project_drop_targets:
+            target.setAcceptDrops(False)
+
     def eventFilter(self, obj, event):
+        if event.type() in FILE_DRAG_EVENTS and obj in self._project_drop_targets and not self._collapsed:
+            if handle_file_drag(obj, event, self.projectFoldersDropped.emit, project=True):
+                return True
         # 行内按钮共用一个悬浮提示，横向移入按钮时切换文案。
         if obj is self._history_search_btn:
             if event.type() == QEvent.Enter:

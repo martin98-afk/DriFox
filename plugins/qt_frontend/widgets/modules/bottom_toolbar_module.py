@@ -32,13 +32,7 @@ class BottomToolbarModule(UIModule):
     def compose_toolbar(self, host, row) -> None:
         """排列已有控件。可在这里增减本行专属的小控件，热更新保留模型选择和插件按钮。"""
         row.addWidget(host._model_btn_container)
-        editor = getattr(host, "input_area", None)
-        if hasattr(editor, "historyPositionChanged"):
-            from ..composer_history import HistoryControls
-
-            row.addWidget(HistoryControls(editor, row.parentWidget()), 1)
-        else:
-            row.addStretch(1)
+        row.addStretch(1)
         row.addWidget(host._toolbar_capsule)
 
     @staticmethod

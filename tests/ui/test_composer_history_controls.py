@@ -17,7 +17,9 @@ def test_history_navigation_and_focus(ui_app, qtbot, monkeypatch, tmp_path, ui_c
     edit = host.input_area
     qtbot.waitUntil(lambda: not host._initialization_in_progress and edit.isVisible(), timeout=30000)
     strip = host._bottom_toolbar_strip
-    controls = strip.findChild(HistoryControls)
+    assert strip.findChild(HistoryControls) is None
+    controls = host._composer_tray.findChild(HistoryControls)
+    assert controls.isHidden()
     original_history = edit._history_list
     draft = edit.toPlainText()
     paths = host._attachments.copy()
@@ -35,7 +37,9 @@ def test_history_navigation_and_focus(ui_app, qtbot, monkeypatch, tmp_path, ui_c
         qtbot.wait(250)
         start = geometry()
         qtbot.keyClick(edit, Qt.Key.Key_Up)
-        assert controls._position == 1 and controls.older.isVisible()
+        qtbot.waitUntil(controls.older.isVisible)
+        assert controls._position == 1 and controls.isVisible()
+        assert controls.mapTo(host, QPoint(0, controls.height())).y() <= host._input_card.mapTo(host, QPoint()).y()
         qtbot.mouseClick(controls.older, Qt.MouseButton.LeftButton)
         motion = controls._motion
         motion.setCurrentTime(45)
@@ -56,7 +60,7 @@ def test_history_navigation_and_focus(ui_app, qtbot, monkeypatch, tmp_path, ui_c
                 theme_mode.set_mode(original_mode, save=False)
         assert edit.window().focusWidget() is edit and start == geometry()
         qtbot.mouseClick(controls.back, Qt.MouseButton.LeftButton)
-        assert not motion.state() and controls.back.isHidden() and edit.toPlainText() == ""
+        assert not motion.state() and controls.isHidden() and edit.toPlainText() == ""
         assert start == geometry() and edit.window().focusWidget() is edit
 
         monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
@@ -90,7 +94,7 @@ def test_history_navigation_and_focus(ui_app, qtbot, monkeypatch, tmp_path, ui_c
         host._on_history_attachments_restored(paths)
 
 
-def test_preview_does_not_replace_unsent_draft_on_switch(ui_app, qtbot, tmp_path, monkeypatch):
+def test_preview_does_not_replace_unsent_draft_on_switch(ui_app, qtbot, tmp_path, monkeypatch, ui_capture):
     from tests.ui.test_attachment_feedback import _color_cards
     from tests.ui.test_history_first_paint import _make_messages, _reset_to_empty_session, _seed_history
 
@@ -111,8 +115,14 @@ def test_preview_does_not_replace_unsent_draft_on_switch(ui_app, qtbot, tmp_path
         edit.load_history([dict(text="上次的提问", attachments=paths[1:])])
         qtbot.keyClick(edit, Qt.Key.Key_Up)
         assert host._attachments == paths[1:] and edit.toPlainText() == "上次的提问"
+        controls = host._composer_tray.findChild(HistoryControls)
+        qtbot.waitUntil(controls.isVisible)
+        assert (
+            controls.mapTo(host, QPoint(0, controls.height())).y() <= host._attach_container.mapTo(host, QPoint()).y()
+        )
+        ui_capture(ui_app["tm"], "history-above-attachment")
         switch(ids[1])
-        assert edit._history_index == -1
+        assert edit._history_index == -1 and controls.isHidden()
         switch(ids[0])
         assert (edit.toPlainText(), host._attachments) == ("", paths[:1])
         qtbot.keyClick(edit, Qt.Key.Key_Up)
@@ -163,7 +173,7 @@ def test_reused_history_images_follow_file_changes(ui_app, qtbot, tmp_path, monk
         assert host._attachments == paths[1:] and host._rendered_chips()[0] == paths[1:]
         qtbot.keyClick(edit, Qt.Key.Key_Down)
         qtbot.keyClick(edit, Qt.Key.Key_Down)
-        controls = host._bottom_toolbar_strip.findChild(HistoryControls)
+        controls = host._composer_tray.findChild(HistoryControls)
         assert controls.newer.isEnabled() and "返回" in controls.newer.toolTip()
         qtbot.mouseClick(controls.newer, Qt.MouseButton.LeftButton)
         assert edit._history_index == -1 and not controls._position
@@ -171,3 +181,45 @@ def test_reused_history_images_follow_file_changes(ui_app, qtbot, tmp_path, monk
         edit.clear()
         edit.setPlainText(original)
         host._on_history_attachments_restored(attachments)
+
+
+def test_history_leaves_room_for_team_and_plugin_actions(ui_app, qtbot, monkeypatch):
+    from PyQt5.QtWidgets import QPushButton
+
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.widgets.team_member_tray import Member, TeamMemberTray
+
+    host = ui_app["chat_window"]
+    tray, edit = host._composer_tray, host.input_area
+    qtbot.waitUntil(lambda: not host._initialization_in_progress and edit.isVisible(), timeout=30000)
+    registry = UIPluginRegistry.get_instance()
+    monkeypatch.setattr(edit, "_history_list", [])
+    edit.load_history(["上一次", "再上一条"])
+    members = TeamMemberTray(host)
+    members.bind("history-review", (Member("1", "leader", "leader", "idle"),), "1", False)
+    controls = tray.findChild(HistoryControls)
+    try:
+        edit._enter_history_mode()
+        tray.mount_members(members)
+        qtbot.waitUntil(lambda: controls.isVisible() and controls.y() > members.geometry().bottom())
+        registry.register_slot_entry(
+            "toolbar:composer_tray",
+            "history-test",
+            "history-test",
+            payload=lambda host: QPushButton("插件入口"),
+            metadata={"scope": "all"},
+        )
+        qtbot.waitUntil(lambda: tray._plugins is not None and tray._plugins.isVisible())
+        tray.unmount_members(members)
+        qtbot.waitUntil(lambda: controls.y() > tray._plugins.geometry().bottom())
+        assert controls.newer.isVisible() and controls.back.isVisible()
+        tray.set_suspended(True)
+        assert not controls.isVisible()
+        tray.set_suspended(False)
+        assert controls.isVisible() and controls._position == 1
+    finally:
+        tray.set_suspended(False)
+        tray.unmount_members(members)
+        registry.unload_plugin("history-test")
+        edit.return_from_history()
+        members.deleteLater()

@@ -21,6 +21,7 @@ from PyQt5.QtGui import QCursor
 from PyQt5.QtWidgets import QLayout, QSizePolicy, QSpacerItem, QWidget
 
 from ...utils.motion import Animations
+from ..file_drop import handle_file_drag
 from ..bottom_input_area import (
     AttachmentChip,
     AttachmentOverflowChip,
@@ -191,6 +192,35 @@ class AttachmentInputMixin:
         # setPlainText 回填后需依进入时保存的附件路径把占位符转回胶囊
         self.input_area.convert_placeholders_to_mentions(self._history_working_attachments)
         self._restore_missing_file_mentions()
+
+    def _handle_attachment_drag(self, obj, event) -> bool:
+        """对话列（含限宽留白）、消息和输入卡共用一个附件投放区。"""
+        edit = self.__dict__.get("input_area")
+        if edit is None or not edit.isVisible() or not edit.isEnabled() or edit.isReadOnly():
+            return False
+        window = self.window()
+        area = getattr(window, "_chat_wrapper", self)
+        viewport = edit.viewport()
+        if obj not in (area, self.chat_container, self._input_card, self._attach_container, edit, viewport):
+            return False
+        # 设置或全页插件切入时，动画下层的对话可能仍报告可见。
+        stack = getattr(window, "_content_stack", None)
+        if (stack is not None and stack.currentIndex() != 0) or not self._is_tab_active():
+            return False
+
+        def attach(paths):
+            # 在正文里按落点插入，其他位置沿用光标并保留草稿选区的文字。
+            if obj is viewport:
+                edit.setTextCursor(edit.cursorForPosition(event.pos()))
+            else:
+                cursor = edit.textCursor()
+                if cursor.hasSelection():
+                    cursor.setPosition(cursor.selectionEnd())
+                    edit.setTextCursor(cursor)
+            self._on_files_dropped(paths)
+            edit.setFocus(Qt.OtherFocusReason)
+
+        return handle_file_drag(area, event, attach)
 
     def _on_files_dropped(self, paths: list[str]):
         """输入框内部动作已完成排版；外部拖放及插件引用在这里补一次插入。"""

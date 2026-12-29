@@ -73,6 +73,7 @@ from ..utils.motion import HoverMotion, retarget
 from ..utils.scroll_tuning import install_fast_wheel
 
 from ._bounded_caches import _BoundedLRUCache
+from .file_drop import local_file_paths
 from .composer_surface import update_outline
 from .stop_button import SendStopButton
 
@@ -3093,15 +3094,7 @@ class SendableTextEdit(TextEdit):
     def insertFromMimeData(self, source):
         """重写以处理拖放和粘贴 —— 文件/图片走附件芯片，纯文本走默认"""
         try:
-            file_paths = []
-
-            # 拖放/粘贴本地文件
-            if source.hasUrls():
-                for url in source.urls():
-                    # QUrl 在 Windows 也返回斜杠。与文件选择、@ 引用及草稿里的本机路径保持一致。
-                    local_path = QDir.toNativeSeparators(url.toLocalFile())
-                    if local_path and os.path.exists(local_path):
-                        file_paths.append(local_path)
+            file_paths = local_file_paths(source)
 
             # 粘贴剪贴板图片 → 保存到临时文件
             if source.hasImage() and not file_paths:

@@ -55,6 +55,7 @@ from ..utils.theme_manager import theme_manager
 from ..utils.appearance import get_font_family_css, get_unified_font
 from .custom_title_bar import _MacTrafficLightCenterMixin
 from .deferred_paint_stack import DeferredPaintStack
+from .file_drop import FILE_DRAG_EVENTS
 from .splitter_corners import SplitterCornerController
 
 if TYPE_CHECKING:
@@ -4136,6 +4137,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._chat_wrapper_layout.setContentsMargins(0, 0, 0, 0)
         self._chat_wrapper_layout.setSpacing(0)
         self._chat_wrapper_layout.addWidget(self._content_stack, 1)
+        # 对话正文限宽居中后，两侧留白仍属于对话。相邻停靠区、工作台和侧栏独立处理。
+        self._chat_wrapper.setAcceptDrops(True)
         self._chat_wrapper.installEventFilter(self)
 
         # dock_splitter: 左停靠区 | 内容区(wrapper) | 右停靠区
@@ -4376,6 +4379,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._tab_panel.openSessionRecordRequested.connect(self._on_open_session_record)
         # 工作区树「工作区」标题行 + → 新建项目（选文件夹流程）
         self._tab_panel.newProjectRequested.connect(self._on_new_project_requested)
+        # 让系统先结束拖放，再进入新建项目的模态事件循环。
+        self._tab_panel.projectFoldersDropped.connect(self._on_new_project_requested, Qt.QueuedConnection)
 
     def _setup_signals(self):
         self._connect_sidebar()
@@ -7829,7 +7834,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if new_window is None:
             return
 
-    def _on_new_project_requested(self):
+    def _on_new_project_requested(self, folders: list[str] | None = None):
         """工作区树「工作区」标题行 + ：新建项目（名称 + 源文件夹卡片）
 
         复用当前窗口的 _on_project_open_folder_btn（新建项目弹窗 → 绑定源文件夹
@@ -7841,7 +7846,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         opener = getattr(source, "_on_project_open_folder_btn", None)
         if callable(opener):
             try:
-                opener()
+                if folders:
+                    opener(folders)
+                else:
+                    opener()
             except Exception as e:
                 logger.warning(f"[TabManagerWindow] 新建项目失败: {e}")
 
@@ -9187,6 +9195,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                     self._sync_chat_wrapper_width()
                 except Exception:
                     pass
+        elif obj is self._chat_wrapper and event.type() in FILE_DRAG_EVENTS:
+            chat = self.get_current_window()
+            if chat is not None and chat._handle_attachment_drag(obj, event):
+                return True
         elif obj is self._chat_wrapper and event.type() == QEvent.Wheel:
             # 限宽居中的左右留白区域没有子控件接收滚轮事件，
             # 转发给当前内容区（对话列表/覆盖层）的滚动区域。
@@ -9497,6 +9509,12 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
     def cleanup(self):
         """清理所有窗口和资源"""
+        wrapper = getattr(self, "_chat_wrapper", None)
+        if wrapper is not None:
+            wrapper.setAcceptDrops(False)
+        panel = getattr(self, "_tab_panel", None)
+        if panel is not None:
+            panel.release_project_drop_targets()
         TabManagerWindow._instance = None
         # 卸载全局 splitter 角点控制器（应用级事件过滤器，退出前必须在）
         try:

@@ -1,6 +1,6 @@
-"""回看输入时用工具栏的空白区显示位置，不挤动模型、附件和发送键。"""
+"""仅在回看时显示在输入框上沿，底部工具栏保留给模型、插件和发送操作。"""
 
-from PyQt5.QtCore import QPointF, QRectF, Qt, QVariantAnimation
+from PyQt5.QtCore import QPointF, QRectF, QSize, Qt, QVariantAnimation
 from PyQt5.QtGui import QFontMetrics, QPainter, QPen, QPolygonF
 from PyQt5.QtWidgets import QSizePolicy, QWidget
 
@@ -45,8 +45,6 @@ class _HistoryButton(ComposerButton):
             painter.drawRoundedRect(key, 5, 5)
             painter.setOpacity(1)
             painter.drawText(key, Qt.AlignCenter, "Esc")
-            if self.width() > key_width:
-                painter.drawText(QRectF(0, 0, self.width() - key_width, 28), Qt.AlignCenter, "返回")
 
 
 class HistoryControls(QWidget):
@@ -55,7 +53,8 @@ class HistoryControls(QWidget):
     def __init__(self, editor, parent):
         super().__init__(parent)
         self.editor = editor
-        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        self.hide()
         self.setFixedHeight(28)
         self._position = self._total = 0
         self._level = 0.0
@@ -68,7 +67,10 @@ class HistoryControls(QWidget):
         return font
 
     def _sync(self, position, total):
-        self._position, self._total = position, total
+        if total != self._total:
+            self._total = total
+            self.updateGeometry()
+        self._position = position
         if position and self._motion is None:
             self.older = _HistoryButton(self, 1, "更早一条（↑）")
             self.newer = _HistoryButton(self, -1, "更新一条（↓）")
@@ -83,6 +85,7 @@ class HistoryControls(QWidget):
         self.newer.setAccessibleName(title)
         self.setAccessibleName(f"输入历史，第 {position} 条，共 {total} 条" if position else "")
         self._place()
+        self.setVisible(bool(position))
         target = position / total if position else 0.0
         duration = Animations.HOVER_MS if position and self.isVisible() else 0
         if not retarget(self._motion, self._level, target, epsilon=0.001, duration=duration):
@@ -93,17 +96,22 @@ class HistoryControls(QWidget):
         self._level = value
         self.update(self._caption.toAlignedRect())
 
-    def _place(self):
+    def _widths(self):
         # 先保留 Esc 和计数，最窄只留下返回键。总数决定宽度，翻过第十条不移动按钮。
         metrics = QFontMetrics(self.caption_font())
         digits = "8" * len(str(self._total))
         count = metrics.horizontalAdvance(f"{digits} / {digits}") + 12
         full = count + metrics.horizontalAdvance("历史  ")
+        return count, full, max(34, metrics.horizontalAdvance("Esc") + 14)
+
+    def sizeHint(self):
+        _, full, back = self._widths()
+        return QSize(full + (56 if self._total > 1 else 0) + back + 6, 28)
+
+    def _place(self):
+        count, full, back = self._widths()
+        self._key_width = back
         right = self.width() - 3
-        back = self._key_width = max(34, metrics.horizontalAdvance("Esc") + 14)
-        label = metrics.horizontalAdvance("返回") + 8
-        if right >= full + 56 + back + label + 3:
-            back += label
         self.back.setFixedWidth(back)
         self.back.move(right - back, 0)
         self.back.setVisible(bool(self._position and right >= back))
@@ -122,11 +130,6 @@ class HistoryControls(QWidget):
         super().resizeEvent(event)
         if self._position:
             self._place()
-
-    def showEvent(self, event):
-        super().showEvent(event)
-        if self.editor._history_index >= 0:
-            self._sync(self.editor._history_index + 1, len(self.editor._history_list))
 
     def hideEvent(self, event):
         if self._motion:

@@ -43,6 +43,7 @@ from PyQt5.QtCore import (
 )
 from PyQt5.QtGui import QColor, QDesktopServices, QIcon, QPainter
 from PyQt5.QtWidgets import (
+    QAbstractScrollArea,
     QApplication,
     QFrame,
     QHBoxLayout,
@@ -107,6 +108,7 @@ from .widgets.bottom_input_area import (
 from .widgets.chat_viewport import ChatViewport, reading_bounds, restored_offset
 from .widgets.composer_buttons import ComposerButton, model_button_text
 from .widgets.composer_surface import ComposerSurface
+from .widgets.file_drop import FILE_DRAG_EVENTS
 from .widgets.conversation.helpers import image_path_to_data_uri as _image_path_to_data_uri
 
 # TabManagerWindow 延迟导入：133 处 InfoBar parent 统一表达式（get_instance() or self.window()）
@@ -249,8 +251,7 @@ _CHAT_FILTER_EVENTS = frozenset(
         QEvent.Wheel,
         QEvent.MouseButtonPress,
         QEvent.MouseMove,
-        QEvent.DragEnter,
-        QEvent.Drop,
+        *FILE_DRAG_EVENTS,
     }
 )
 
@@ -2711,6 +2712,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             QTimer.singleShot(0, lambda: self._safe_timer_call(self._build_settings_popup))
 
     def hideEvent(self, event):
+        area = getattr(self.window(), "_chat_wrapper", self)
+        if overlay := area.__dict__.get("_file_drop_overlay"):
+            overlay.hide()
         self._input_preview_target = None
         super().hideEvent(event)
         if getattr(self, "_session_initialized", False) and not getattr(self, "_is_destroyed", False):
@@ -3243,29 +3247,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             elif obj is self.__dict__.get("_input_card_wrapper"):
                 self._position_input_glow_underlay()
 
-        # 拖拽文件到扩展区域（输入卡空白区 / 附件行 / 消息列表）→ 添加 AttachmentChip
-        # chat_container = 消息列表区：拖到对话区域任意位置都进入附件；
-        # 项目卡片等工作台卡片位于独立容器且自带 drop 处理，不在此列。
-        if etype in (QEvent.DragEnter, QEvent.Drop) and obj in (
-            getattr(self, "_input_card", None),
-            getattr(self, "_attach_container", None),
-            getattr(self, "chat_container", None),
-        ):
-            if etype == QEvent.DragEnter:
-                if event.mimeData().hasUrls():
-                    event.acceptProposedAction()
-                    return True
-            elif etype == QEvent.Drop:
-                paths = []
-                if event.mimeData().hasUrls():
-                    for url in event.mimeData().urls():
-                        local_path = url.toLocalFile()
-                        if local_path and os.path.exists(local_path):
-                            paths.append(local_path)
-                if paths:
-                    self._on_files_dropped(paths)
-                    event.acceptProposedAction()
-                    return True
+        if etype in FILE_DRAG_EVENTS and self._handle_attachment_drag(obj, event):
+            return True
 
         return super().eventFilter(obj, event)
 
@@ -3816,6 +3799,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         compose(host=self, module_ids=["input_card"], root_layout_factory=lambda h: None)
         # 输入框草稿按会话隔离：每次文本变更同步记入当前会话的草稿缓存
         if getattr(self, "input_area", None) is not None:
+            # QTextEdit 的视口会先于输入卡收到拖放。仅接管本地文件，正文仍走原生编辑器。
+            if isinstance(self.input_area, QAbstractScrollArea):
+                self.input_area.installEventFilter(self)
+                self.input_area.viewport().installEventFilter(self)
             self.input_area.draftTextChanged.connect(self._on_input_draft_text_changed)
             if hasattr(self.input_area, "historyPositionChanged"):
                 self.input_area.historyPositionChanged.connect(self._on_input_history_position)
@@ -29662,7 +29649,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _create_project_from_search(self, name: str):
         self._on_project_open_folder_btn(suggested_name=name)
 
-    def _on_project_open_folder_btn(self, folder_path: str = "", *, suggested_name: str = ""):
+    def _on_project_open_folder_btn(self, folder_path: str | list[str] = "", *, suggested_name: str = ""):
         """新建项目入口，遮罩覆盖顶层窗口。"""
         from .widgets.new_project_dialog import NewProjectDialog
 
@@ -29673,7 +29660,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if suggested_name:
             dialog.suggest_name(suggested_name)
         if folder_path:
-            dialog.add_workspaces([folder_path])
+            dialog.add_workspaces([folder_path] if isinstance(folder_path, str) else folder_path)
         dialog.created.connect(self._on_project_created_from_dialog)
         dialog.exec_()
         dialog.deleteLater()

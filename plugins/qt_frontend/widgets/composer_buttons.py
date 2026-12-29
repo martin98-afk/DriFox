@@ -123,32 +123,45 @@ class ComposerButton(QToolButton):
                 painter.drawText(self.rect().adjusted(x + size + 4, 0, -4, 0), Qt.AlignVCenter | Qt.AlignLeft, text)
 
 
+def _paperclip_path():
+    path = QPainterPath(QPointF(5.5, 14))
+    path.lineTo(5.5, 8)
+    path.arcTo(QRectF(5.5, 1.5, 13, 13), 180, -180)
+    path.lineTo(18.5, 18)
+    path.arcTo(QRectF(9.5, 13.5, 9, 9), 0, -180)
+    path.lineTo(9.5, 8)
+    path.arcTo(QRectF(9.5, 5.5, 5, 5), 180, -180)
+    path.lineTo(14.5, 17)
+    return path
+
+
+_PAPERCLIP = _paperclip_path()
+
+
+def draw_paperclip(painter, center, size, ink):
+    """以相同的回形针标识附件按钮和拖放提示。"""
+    painter.save()
+    painter.translate(center)
+    painter.rotate(40)
+    painter.scale(size / 24, size / 24)
+    painter.translate(-12, -12)
+    painter.setBrush(Qt.NoBrush)
+    painter.setPen(QPen(ink, 1.9, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    painter.drawPath(_PAPERCLIP)
+    painter.restore()
+
+
 class AttachmentButton(ComposerButton):
     """回形针轮廓使用当前主题的文字颜色。"""
 
     def __init__(self, parent):
         super().__init__(parent)
         self.setAccessibleName("添加附件")
-        self.setToolTip("添加附件（可多选，也可以直接拖入文件）")
-        path = QPainterPath(QPointF(5.5, 14))
-        path.lineTo(5.5, 8)
-        path.arcTo(QRectF(5.5, 1.5, 13, 13), 180, -180)
-        path.lineTo(18.5, 18)
-        path.arcTo(QRectF(9.5, 13.5, 9, 9), 0, -180)
-        path.lineTo(9.5, 8)
-        path.arcTo(QRectF(9.5, 5.5, 5, 5), 180, -180)
-        path.lineTo(14.5, 17)
-        self._clip_path = path
+        self.setToolTip("添加附件（可多选，也可以把文件拖到对话窗口）")
 
     def _draw_content(self, painter, hover):
-        painter.translate(self.width() / 2, self.height() / 2)
-        painter.rotate(40)
-        painter.scale(0.82, 0.82)
-        painter.translate(-12, -12)
         ink = qcolor_from_token(Colors.TEXT_ACCENT if hover > 0.5 else Colors.TEXT_SECONDARY)
-        painter.setBrush(Qt.NoBrush)
-        painter.setPen(QPen(ink, 1.9, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        painter.drawPath(self._clip_path)
+        draw_paperclip(painter, QRectF(self.rect()).center(), 0.82 * 24, ink)
 
 
 class EffortButton(ComposerButton):

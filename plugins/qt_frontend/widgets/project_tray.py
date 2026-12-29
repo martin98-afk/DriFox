@@ -438,6 +438,15 @@ class ComposerTray(QFrame):
         self._top.setVerticalSpacing(0)
         self._top.addWidget(self._project, 0, 0)
         self._top.setColumnStretch(3, 1)
+        self._history = None
+        self._history_separate = False
+        editor = getattr(self._project._host, "input_area", None)
+        if hasattr(editor, "historyPositionChanged"):
+            from .composer_history import HistoryControls
+
+            self._history = HistoryControls(editor, self)
+            self._top.addWidget(self._history, 0, 6)
+            self._history.installEventFilter(self)
         rows.addWidget(self._queue)
         rows.addWidget(self._undo)
         rows.addLayout(self._top)
@@ -581,7 +590,18 @@ class ComposerTray(QFrame):
             self.style().unpolish(self)
             self.style().polish(self)
             self.update()
-        visible = not self._suspended and (project or details or plugins)
+        history = self._history is not None and not self._history.isHidden()
+        if history:
+            # 复用项目行右侧留白。团队和插件已有操作区时，回看独占一行。
+            separate = members is not None or plugins
+            if separate != self._history_separate:
+                self._history_separate = separate
+                self._top.removeWidget(self._history)
+                if separate:
+                    self._top.addWidget(self._history, 1, 0, 1, -1)
+                else:
+                    self._top.addWidget(self._history, 0, 6)
+        visible = not self._suspended and (project or details or plugins or history)
         self._stack.setRowMinimumHeight(1, self.overlap if visible else 0)
         self.setVisible(visible)
         if not visible or members is None:

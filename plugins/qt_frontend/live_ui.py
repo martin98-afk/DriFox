@@ -346,6 +346,65 @@ def _refresh_modules(widget, affected, undo, layout_plans=None):
         widget.update()
 
 
+def _watch_input_delivery(window):
+    """核对窗口事件实际到达的控件。仅观察本窗口，不监听系统输入或记录坐标。"""
+    from PyQt5.QtCore import QEvent, QObject
+
+    handle = window.windowHandle()
+    if handle is None:
+        return
+    probe = getattr(handle, "_reload_probe", None)
+    if probe is not None:
+        probe.seen.clear()
+        return
+
+    class Delivery(QObject):
+        def __init__(self):
+            super().__init__(handle)
+            self.seen = set()
+            self.target = None
+            self.kind = None
+
+        def eventFilter(self, obj, event):
+            kind = event.type()
+            if kind not in (QEvent.MouseButtonPress, QEvent.Wheel):
+                return False
+            if obj is self.target and kind == self.kind:
+                self.finish(True)
+            elif obj is handle and self.target is None and not sip.isdeleted(window):
+                target = window.childAt(event.pos())
+                if target is None or QApplication.activePopupWidget() or QWidget.mouseGrabber():
+                    return False
+                shell = getattr(window, "_shell_content", None)
+                inside = shell is not None and (target is shell or shell.isAncestorOf(target))
+                tag = ("content" if inside else "overlay", type(target).__name__, int(kind))
+                if kind == QEvent.Wheel and tag in self.seen:
+                    return False
+                self.tag = tag
+                self.target = target
+                self.kind = kind
+                target.installEventFilter(self)
+                QTimer.singleShot(0, self.finish)
+            return False
+
+        def finish(self, delivered=False):
+            target = self.target
+            if target is None:
+                return
+            self.target = None
+            if not sip.isdeleted(target):
+                target.removeEventFilter(self)
+                if self.tag not in self.seen or not delivered or not target.isEnabled():
+                    logger.debug(
+                        "[ReloadInput] pid={} area={} type={} event={} enabled={} delivered={}",
+                        os.getpid(), *self.tag, target.isEnabled(), delivered,
+                    )
+                self.seen.add(self.tag)
+
+    handle._reload_probe = Delivery()
+    handle.installEventFilter(handle._reload_probe)
+
+
 def schedule_input_check(window, plugin):
     """合并同一轮广播。等布局迁移或回滚结束再检查，不打断临时换父的拖动。"""
     if window is None or sip.isdeleted(window) or not window.isVisible():
@@ -367,6 +426,7 @@ def schedule_input_check(window, plugin):
                 "[ReloadInput] pid={} {} 已释放隐藏控件的鼠标抓取 {}", os.getpid(), plugin, type(grab).__name__
             )
         trace_window_input(window, plugin)
+        _watch_input_delivery(window)
 
     QTimer.singleShot(0, check)
 
@@ -377,15 +437,42 @@ def trace_window_input(window, stage):
     def kind(widget):
         return type(widget).__name__ if widget is not None else "-"
 
+    def state(widget):
+        if widget is None or sip.isdeleted(widget):
+            return "-"
+        return "".join((
+            "V" if widget.isVisible() else "-",
+            "E" if widget.isEnabled() else "-",
+            "U" if widget.updatesEnabled() else "-",
+            "T" if widget.testAttribute(Qt.WA_TransparentForMouseEvents) else "-",
+            "N" if widget.windowHandle() is not None else "-",
+        ))
+
     def hit(widget):
         if widget is None or sip.isdeleted(widget) or not widget.isVisible() or widget.window() is not window:
             return "-"
-        return kind(window.childAt(widget.mapTo(window, widget.rect().center())))
+        pos = widget.mapTo(window, widget.rect().center())
+        target = window.childAt(pos)
+        result = f"{kind(target)}/{state(target)}"
+        if QApplication.platformName() == "cocoa" and window.windowHandle() is not None:
+            try:
+                from qframelesswindow.utils.mac_utils import getNSWindow
+
+                content = getNSWindow(int(window.winId())).contentView()
+                local = (pos.x(), pos.y() if content.isFlipped() else content.bounds().size.height - pos.y())
+                native = content.hitTest_(content.convertPoint_toView_(local, content.superview()))
+                result += "/" + (str(native.className()) if native else "-")
+                if native and native != content:
+                    result += "(child)"
+            except Exception:
+                result += "/unknown"
+        return result
 
     panel = getattr(window, "_tab_panel", None)
     chat = window.get_current_window()
     logger.debug(
-        "[ReloadInput] pid={} stage={} enabled={} updates={} modal={} popup={} grab={} sidebar={} input={}",
+        "[ReloadInput] pid={} stage={} enabled={} updates={} modal={} popup={} grab={} "
+        "sidebar={} input={} shell={} splitter={} title={}",
         os.getpid(),
         stage,
         window.isEnabled(),
@@ -395,6 +482,9 @@ def trace_window_input(window, stage):
         kind(QWidget.mouseGrabber()),
         hit(getattr(panel, "_history_search_btn", None)),
         hit(getattr(chat, "input_area", None)),
+        state(getattr(window, "_shell_content", None)),
+        state(getattr(window, "_splitter", None)),
+        hit(getattr(getattr(window, "titleBar", None), "_sidebar_btn", None)),
     )
 
 
