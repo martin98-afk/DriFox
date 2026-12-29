@@ -26,9 +26,9 @@ def add_commands(subparsers):
     types = actions.add_parser("types", help="输出 Python 或 TypeScript 类型声明")
     types.add_argument("--lang", choices=["python", "typescript"], default="python")
     for action, description in (
-        ("init", "在新目录创建服务或 UI 插件"),
+        ("init", "在新目录创建服务、UI 或 MCP 插件"),
         ("preview", "在临时离屏宿主内运行可信 UI，检查窄屏与宽屏布局并生成截图"),
-        ("check", "静态检查清单、能力及 Python 入口，不执行插件"),
+        ("check", "静态检查清单、能力、Python 入口及 MCP 配置，不执行插件"),
         ("test", "执行受信任的普通服务插件，验证加载、重载、释放。进程权限不隔离"),
         ("link", "将本地插件链接到用户插件目录，运行中的宿主可能立即加载它"),
         ("unlink", "解除指向指定源目录的开发链接，保留源码"),
@@ -38,7 +38,7 @@ def add_commands(subparsers):
         if action == "init":
             child.add_argument(
                 "--template",
-                choices=("service", "process", "scoped", "wasi", "tool", "native", "web", "web-list"),
+                choices=("service", "process", "scoped", "wasi", "tool", "native", "web", "web-list", "mcp-typescript"),
                 default="service",
             )
             child.add_argument("--title", help="UI 标题")
@@ -144,6 +144,53 @@ def _service_template(name, template):
     return manifest, files, cid
 
 
+def _mcp_typescript_template(name):
+    manifest = {
+        "name": name,
+        "version": "0.1.0",
+        "type": "user",
+        "api_version": 2,
+        "components": {"mcp": True},
+        "capabilities": [],
+    }
+    config = {"mcpServers": {name: {
+        "type": "stdio",
+        "command": "node",
+        "args": ["${CLAUDE_PLUGIN_ROOT}/server.mts"],
+        "enabled": False,
+    }}}
+    # Node 24 原生类型擦除；这是无需依赖的小型协议示例，复杂服务建议使用 MCP SDK。
+    source = r'''import { createInterface } from "node:readline";
+
+type Request = { id?: number | string; method: string; params?: { protocolVersion?: string; name?: string } };
+const send = (payload: unknown) => process.stdout.write(JSON.stringify(payload) + "\n");
+const name = __SERVER_NAME__;
+const tools = [{ name: "ping", description: "Check service health", inputSchema: { type: "object", properties: {} } }];
+
+for await (const line of createInterface({ input: process.stdin, terminal: false })) {
+  let request: Request;
+  try { request = JSON.parse(line); }
+  catch { send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Invalid JSON" } }); continue; }
+  if (!request || typeof request !== "object" || !("id" in request)) continue;
+  const reply = (result: unknown) => send({ jsonrpc: "2.0", id: request.id, result });
+  switch (request.method) {
+    case "initialize":
+      reply({ protocolVersion: request.params?.protocolVersion ?? "2024-11-05", capabilities: { tools: {} }, serverInfo: { name, version: "0.1.0" } });
+      break;
+    case "ping": reply({}); break;
+    case "tools/list": reply({ tools }); break;
+    case "tools/call":
+      reply(request.params?.name === "ping"
+        ? { content: [{ type: "text", text: "pong" }] }
+        : { isError: true, content: [{ type: "text", text: "Unknown tool" }] });
+      break;
+    default: send({ jsonrpc: "2.0", id: request.id, error: { code: -32601, message: "Method not found" } });
+  }
+}
+'''.replace("__SERVER_NAME__", json.dumps(name))
+    return manifest, {".mcp.json": json.dumps(config, indent=2) + "\n", "server.mts": source}
+
+
 def _create(path, template="service", service=None):
     from drifox_zero.plugin_deps import PLUGIN_NAME_RE
 
@@ -153,6 +200,9 @@ def _create(path, template="service", service=None):
     if template == "tool":
         manifest, files, tool = _tool_template(name, service)
         result = {"tool": tool, "service": service}
+    elif template == "mcp-typescript":
+        manifest, files = _mcp_typescript_template(name)
+        result = {"mcp": name}
     else:
         manifest, files, cid = _service_template(name, template)
         result = {"service": cid}

@@ -955,6 +955,13 @@ class SettingsTabInfo:
     metadata: Dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass
+class _DeferredLayoutResult:
+    """原生用户布局的同步注册成功不代表延迟 mount 已成功。"""
+
+    ok: bool = True
+
+
 def _serialized(method):
     """同一注册表实例内的加载/卸载串行化
 
@@ -971,7 +978,8 @@ def _serialized(method):
         from drifox_zero.capabilities.injection import defer_injections
 
         with defer_injections(), self._load_lock:
-            return method(self, *args, **kwargs)
+            result = method(self, *args, **kwargs)
+        return result.ok if isinstance(result, _DeferredLayoutResult) else result
 
     return _wrapper
 
@@ -5942,7 +5950,7 @@ class UIPluginRegistry:
         return self.load_plugin(plugin_name, plugin_path)
 
     @_serialized
-    def load_plugin(self, plugin_name: str, plugin_path) -> bool:
+    def load_plugin(self, plugin_name: str, plugin_path) -> bool | _DeferredLayoutResult:
         """加载插件的 ui 组件
 
         Args:
@@ -5982,6 +5990,16 @@ class UIPluginRegistry:
 
                 path = plugin_path / ".drifox-plugin/plugin.json"
                 manifest = json.loads(read_manifest_bytes(path)) if path.exists() else {}
+            atomic = manifest.get("ui_atomic_layout", False)
+            if atomic is not False or plugin_name in self.__dict__.get("_atomic_layouts", {}):
+                from .loaders.atomic_layout import LAYOUT
+
+                if (
+                    atomic is not True
+                    or set(manifest.get("capabilities") or ()) != {LAYOUT}
+                    or {"ui_worker", "ui_process", "service_process"}.intersection(manifest)
+                ):
+                    raise ValueError("事务布局要求 ui_atomic_layout=true、仅 layout 能力且无独立进程入口")
             if "ui_worker" in manifest and {"ui_process", "service_process"}.intersection(manifest):
                 raise ValueError("ui_worker 与完整进程隔离入口互斥")
             if "ui_process" in manifest:
@@ -6013,7 +6031,7 @@ class UIPluginRegistry:
             return False
 
         from drifox_zero.loaders._entrypoint import call_entry, execute_entry
-        from .loaders.webview_imports import preflight_children, restore_ui_package, ui_package
+        from .loaders.webview_imports import preflight_children, ui_package
 
         # 先校验并编译同一份源码。编辑中间态不得触发卸载、断连、销毁窗口或执行旧字节码。
         try:
@@ -6067,6 +6085,16 @@ class UIPluginRegistry:
         except Exception as e:
             logger.error(f"[UIPluginRegistry] 插件 {plugin_name} 源码预检失败，保留原注册: {e}")
             return False
+
+        # 纯布局入口可显式选择独立试载。一般 UI 注册点/进程隔离仍走原装卸路径。
+        if atomic:
+            try:
+                from .loaders.atomic_layout import load
+
+                return load(self, plugin_name, plugin_path, spec, entry_code, previous)
+            except Exception as exc:
+                logger.error(f"[UIPluginRegistry] {plugin_name} 事务布局试载失败，保留原版本: {exc}")
+                return False
 
         # 丢弃本插件残留的过期恢复条目（上一轮 standalone unload / 回滚失败的残留），
         # 仅保留其他插件的条目——避免跨插件泄漏导致已删除卡片的错误恢复。
@@ -6123,43 +6151,84 @@ class UIPluginRegistry:
                     self._show_floating_card(cid, main_widget=mw)
                 except Exception as re:
                     logger.warning(f"[UIPluginRegistry] 恢复可见卡片 {cid} 失败: {re}")
+            if "service.desktop-studio:layout" in (manifest.get("capabilities") or ()):
+                from drifox_zero.capabilities.injection import after_deferred_injections
+
+                verdict = _DeferredLayoutResult()
+
+                def validate_layout():
+                    from drifox_zero.capabilities.registry import CapabilityRegistry
+
+                    # 依赖尚未发布时 waiting 是正常的；只裁决本次注册中实际失败的布局。
+                    if sys.modules.get(module_name) is not module:
+                        return
+                    bindings = CapabilityRegistry.get_instance().dependency_snapshot(plugin_name)["bindings"]
+                    if not any(
+                        item["surface"] == "ui"
+                        and item["status"] == "failed"
+                        and "service.desktop-studio:layout" in item["required"]
+                        for item in bindings
+                    ):
+                        return
+                    verdict.ok = False
+                    logger.error(f"[UIPluginRegistry] {plugin_name} 原生布局激活失败，回滚 UI")
+                    # 回调在加载锁释放后执行。重新验证模块身份，避免撤销随后已生效的更新。
+                    self._rollback_layout_activation(
+                        plugin_name, module_name, module, old_module, previous, old_path, previous_views
+                    )
+
+                after_deferred_injections(plugin_name, validate_layout)
+                return verdict
             return True
         except Exception as e:
             logger.error(f"[UIPluginRegistry] Failed to load UI for {plugin_name}: {e}")
-            # exec/register 中途失败也可能已建定时器、子模块和注册项。
-            self.unload_plugin(plugin_name)
-            # 恢复已拥有的模块，旧入口重新注册成功后才标记为可用。
-            if old_module is not None:
-                try:
-                    restore_ui_package(plugin_name, old_module, previous)
-                    if old_path is not None:
-                        self._plugin_paths[plugin_name] = old_path
-                    reg = getattr(old_module, "register_ui", None)
-                    if not callable(reg):
-                        raise RuntimeError("旧 UI 入口不可用")
-                    if previous_views:
-                        self._native_views[plugin_name] = previous_views.activate()
-                    with self._batch_workbench_registration():
-                        call_entry(reg, previous_views or self)
-                        if sys.modules.get(module_name) is not old_module:
-                            raise RuntimeError("旧 UI 入口在回滚期间被替换或卸载")
-                    self._loaded_plugins.add(plugin_name)
-                    self._sync_titlebar_widgets()
-                    logger.warning(f"[UIPluginRegistry] 已回滚 {plugin_name} 至上一版本 UI 注册")
-                except Exception as re:
-                    # 旧入口也可能只注册了一部分，不能在离开加载锁时激活这些依赖。
-                    from drifox_zero.capabilities.registry import CapabilityRegistry
-
-                    CapabilityRegistry.get_instance().release_plugin(plugin_name, surface="ui")
-                    # 回滚也失败时清理部分注册，不把失败实例伪装成已就绪。
-                    self.unload_plugin(plugin_name)
-                    logger.error(f"[UIPluginRegistry] 回滚失败 {plugin_name}（{re}），等待下一次更新")
-            else:
-                logger.warning(
-                    f"[UIPluginRegistry] {plugin_name} 首次加载失败且无旧版本可回滚，"
-                    f"用户修复文件后下次 watchfiles 重载将自动重试"
-                )
+            self._restore_previous_ui(plugin_name, module_name, old_module, previous, old_path, previous_views)
             return False
+
+    @_serialized
+    def _rollback_layout_activation(self, plugin_name, module_name, module, old_module, previous, old_path, previous_views):
+        import sys
+
+        if sys.modules.get(module_name) is module:
+            self._restore_previous_ui(plugin_name, module_name, old_module, previous, old_path, previous_views)
+
+    def _restore_previous_ui(self, plugin_name, module_name, old_module, previous, old_path, previous_views):
+        import sys
+
+        from loguru import logger
+        from drifox_zero.loaders._entrypoint import call_entry
+        from .loaders.webview_imports import restore_ui_package
+
+        # exec/register 或延迟布局 mount 失败；清理候选，再按原模块重新注册。
+        self.unload_plugin(plugin_name)
+        if old_module is not None:
+            try:
+                restore_ui_package(plugin_name, old_module, previous)
+                if old_path is not None:
+                    self._plugin_paths[plugin_name] = old_path
+                reg = getattr(old_module, "register_ui", None)
+                if not callable(reg):
+                    raise RuntimeError("旧 UI 入口不可用")
+                if previous_views:
+                    self._native_views[plugin_name] = previous_views.activate()
+                with self._batch_workbench_registration():
+                    call_entry(reg, previous_views or self)
+                    if sys.modules.get(module_name) is not old_module:
+                        raise RuntimeError("旧 UI 入口在回滚期间被替换或卸载")
+                self._loaded_plugins.add(plugin_name)
+                self._sync_titlebar_widgets()
+                logger.warning(f"[UIPluginRegistry] 已回滚 {plugin_name} 至上一版本 UI 注册")
+            except Exception as re:
+                from drifox_zero.capabilities.registry import CapabilityRegistry
+
+                CapabilityRegistry.get_instance().release_plugin(plugin_name, surface="ui")
+                self.unload_plugin(plugin_name)
+                logger.error(f"[UIPluginRegistry] 回滚失败 {plugin_name}（{re}），等待下一次更新")
+        else:
+            logger.warning(
+                f"[UIPluginRegistry] {plugin_name} 首次加载失败且无旧版本可回滚，"
+                f"用户修复文件后下次 watchfiles 重载将自动重试"
+            )
 
     def register_subagent_executor(self, plugin_name: str, kind: str, factory) -> bool:
         """登记本 UI 插件拥有的子代理执行器，在组件卸载时自动摘除。"""
@@ -6225,6 +6294,7 @@ class UIPluginRegistry:
         """
         from loguru import logger
 
+        self.__dict__.get("_atomic_layouts", {}).pop(plugin_name, None)
         if views := getattr(self, "_native_views", {}).pop(plugin_name, None):
             views.close()
         if controller := self._isolated_ui.pop(plugin_name, None):

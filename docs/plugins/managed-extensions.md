@@ -103,6 +103,9 @@ python cli.py plugin test ~/work/reader --with-plugin ~/work/echo-demo --json
 python cli.py plugin init ~/work/echo-tool --template tool --service service.echo-demo:ping
 python cli.py plugin check ~/work/echo-tool --strict
 
+python cli.py plugin init ~/work/ts-demo --template mcp-typescript
+python cli.py plugin check ~/work/ts-demo --strict
+
 python cli.py plugin init ~/work/status-panel --template web-list --title 状态列表
 python cli.py plugin preview ~/work/status-panel --out ~/work/previews --json
 ```
@@ -110,6 +113,7 @@ python cli.py plugin preview ~/work/status-panel --out ~/work/previews --json
 - 默认 `service` 模板沿用进程内执行。`process`、`scoped` 和 `wasi` 创建可休眠的独立服务。`test` 触发真实进程握手和健康检查，并覆盖重新发布与释放。试载不会猜测参数或执行任意业务动作。
 - `reader` 代表已有的同级消费者目录。可以按依赖顺序重复 `--with-plugin`，只加载指定的普通服务。所有目录通过静态检查后才开始试载，严格模式也会检查前置插件的警告。先重新加载前置插件，检查主插件的服务集合和绑定，再重新加载主插件。需要断言业务结果时使用 `PluginTestRuntime(..., dependencies=[...])` 显式调用。
 - `tool` 模板生成一个单独的同步工具插件，调用指定的无参异步服务。清单只声明这一项服务和对应的前置插件。工具入口在宿主内运行，默认按危险操作审批，独立服务处理业务。先加载服务插件，再加载工具插件，注册工具时不唤醒服务。工具实现按调用查找服务，更新服务源码不必重新注册工具。
+- `mcp-typescript` 生成无需构建依赖的 Node 24 TypeScript stdio MCP 服务（`server.mts`），清单与 `.mcp.json` 默认关闭。静态 `check` 检查三种 MCP JSON 格式、传输类型、参数类型和常见路径占位符误写，不启动程序；可直接通过 Node 验证协议，再在 DriFox 中由用户明确启用并通过启动确认。它是独立协议进程，不是进程内 Python Zero SDK 插件。源码保存不会自动完成 MCP 服务的原子换代，重新连接前须验证候选程序。
 - `native`、`web` 和 `web-list` 生成原生卡片、Web 卡片和长列表。`preview` 在离屏宿主生成窄屏与宽屏截图，输出目录须在插件目录外。多入口插件可传 `--entry`。预览不代表真实桌面输入验收。
 
 ## 复测按需启动

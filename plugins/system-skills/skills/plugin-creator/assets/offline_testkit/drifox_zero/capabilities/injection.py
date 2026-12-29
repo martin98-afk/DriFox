@@ -41,6 +41,14 @@ def defer_injections():
                 logger.exception(f"[Capability] {plugin} 注册后更新依赖失败")
 
 
+def after_deferred_injections(plugin: str, callback: Callable[[], None]) -> None:
+    """在同批已排队依赖激活后、加载锁释放时检查提交结果。"""
+    if (queue := getattr(_deferred, "pending", None)) is not None:
+        queue.append((plugin, callback))
+    else:
+        callback()
+
+
 def defer_activation(effect) -> bool:
     """注册表锁内调用。依赖与服务在组件试载提交后才生效。"""
     pending = effect.scope.pending_setups

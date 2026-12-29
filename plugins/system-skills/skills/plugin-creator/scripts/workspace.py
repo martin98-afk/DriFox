@@ -120,6 +120,14 @@ def _check(dest: Path, ui: str, *, web=False) -> list[str]:
     if any(not isinstance(value, str) or not value.strip() for value in manifest["capabilities"]):
         raise ValueError("capabilities 只接受非空的能力名")
     keys = _components([k for k, v in manifest["components"].items() if v is True])
+    atomic = manifest.get("ui_atomic_layout", False)
+    if atomic is not False and (
+        atomic is not True
+        or "ui" not in keys
+        or set(manifest["capabilities"]) != {"service.desktop-studio:layout"}
+        or {"ui_worker", "ui_process", "service_process"}.intersection(manifest)
+    ):
+        raise ValueError("事务布局要求 ui_atomic_layout=true、ui 组件、仅 layout 能力且无独立进程入口")
     if ui == "frontend":
         if "ui" not in keys:
             raise ValueError("独立前端需要 ui 组件")

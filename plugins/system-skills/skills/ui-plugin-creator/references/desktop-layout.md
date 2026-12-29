@@ -11,3 +11,12 @@
 4. 实现随窗口缩放的绘制和真实交互。给用户明显的退出按钮。控件 `retire_live(self)` 可在退出、切换会话或重建前停止定时器、清空对旧视图的引用。紧急快捷键 Ctrl+Alt+0 由宿主处理，退出后要允许重新打开。工厂可能被再次调用。不要在 paintEvent 中创建控件或启动定时器。
 5. 注意 Qt 的坐标重载。QPainter.drawLine 的四个坐标须为整数，浮点坐标请传两个 QPointF。退出动作先调用撤回函数，资源清理由宿主在卸载视图时调用 retire_live。不要先清空回调再尝试执行。工厂创建时记录视图是否在用，retire_live 时更新该标志。紧急退出后，下次开启先释放旧注入再建立新注入。需要检查句柄时看 snapshot() 的 status 值，active 时也有 missing 字段。模块由宿主管理，无需改动 sys.modules。
 6. 用 `plugin_workspace` 的 `check` 检查，再报告草稿名、命令、交互方式。检查不会加载、安装或执行代码。无需终端、解释器、网络、主程序源码或其他插件的源码。
+
+
+## 可选事务布局入口
+
+仅使用 `service.desktop-studio:layout` 的可信纯布局插件可声明 `ui_atomic_layout: true`。
+`register_ui(registry)` 改为只调用一次 `registry.mount_layout(steps, widgets=..., health=...)`，
+不再自行 `pool.inject`。候选失败会保留旧 QWidget 和 Zero 作用域，而非重新构造上代；
+成功提交仍销毁旧实例。不要在此入口混用其它 UI 注册槽、独立卸载回调或事件循环嵌套。
+普通插件迁移前先停用。需要独立前端会话能力、多槽或进程隔离的插件沿用原协议。

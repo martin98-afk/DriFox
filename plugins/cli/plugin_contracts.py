@@ -104,6 +104,69 @@ def _check_file(path, directory, entrypoints, symbols, errors):
                 errors.append(f"{relative}:{node.lineno} 请使用原生控件")
 
 
+def _check_mcp(directory, enabled, errors):
+    """核对宿主实际支持的三种 MCP 配置形式；不启动命令、不读取环境变量。"""
+    path = directory / ".mcp.json"
+    if not path.exists():
+        if enabled:
+            errors.append("缺少 .mcp.json")
+        return
+    try:
+        raw = read_source(path, 256 * 1024 + 1)
+        if len(raw) > 256 * 1024:
+            raise ValueError("MCP 配置超过 256 KiB")
+        data = json.loads(raw.decode("utf-8-sig"))
+    except json.JSONDecodeError as exc:
+        errors.append(f".mcp.json:{exc.lineno}:{exc.colno} JSON 语法错误")
+        return
+    except (OSError, ValueError, UnicodeError, RecursionError) as exc:
+        errors.append(f".mcp.json 无法检查 {type(exc).__name__}")
+        return
+    if not isinstance(data, dict):
+        errors.append(".mcp.json 顶层必须是对象")
+        return
+    servers = data.get("mcpServers", data)
+    if not isinstance(servers, dict):
+        errors.append(".mcp.json mcpServers 必须是对象")
+        return
+    if isinstance(servers.get("Servers"), list):
+        entries = [(item.get("name"), item) if isinstance(item, dict) else (None, item)
+                   for item in servers["Servers"]]
+    else:
+        entries = servers.items()
+    for name, cfg in entries:
+        if not isinstance(name, str) or not name.strip() or not isinstance(cfg, dict):
+            errors.append(".mcp.json MCP 服务器必须有非空名称和对象配置")
+            continue
+        label = f".mcp.json {name}"
+        kind = cfg.get("type", "stdio")
+        if kind not in ("stdio", "http", "sse"):
+            errors.append(f"{label}.type 仅支持 stdio、http、sse")
+            continue
+        command, url, args = cfg.get("command", ""), cfg.get("url", ""), cfg.get("args", [])
+        if not isinstance(command, str) or not isinstance(url, str):
+            errors.append(f"{label}.command/.url 必须是字符串")
+            continue
+        if kind == "stdio" and not command.strip():
+            errors.append(f"{label}.command 不能为空")
+        elif (kind == "sse" or kind == "http" and not command.strip()) and not url.strip():
+            errors.append(f"{label}.url 不能为空")
+        if not isinstance(args, list) or not all(isinstance(item, str) for item in args):
+            errors.append(f"{label}.args 必须是字符串数组")
+            continue
+        for incorrect, correct in (
+            ("${PLUGIN_ROOT}", "${CLAUDE_PLUGIN_ROOT}"),
+            ("${PLUGIN_DATA}", "${CLAUDE_PLUGIN_DATA}"),
+        ):
+            if any(incorrect in value for value in (command, url, *args)):
+                errors.append(f"{label} 不支持 {incorrect}，请使用 {correct}")
+        if "enabled" in cfg and type(cfg["enabled"]) is not bool:
+            errors.append(f"{label}.enabled 必须是布尔值")
+        for key in ("env", "headers"):
+            if key in cfg and not isinstance(cfg[key], dict):
+                errors.append(f"{label}.{key} 必须是对象")
+
+
 def check_plugin(directory: Path, index: dict) -> dict:
     raw = read_manifest(directory)
     data, warnings = validate_manifest(raw, fallback_name=directory.name)
@@ -144,6 +207,7 @@ def check_plugin(directory: Path, index: dict) -> dict:
     if not isinstance(components, dict):
         errors.append("components 必须是对象")
         components = {}
+    _check_mcp(directory, components.get("mcp") is True, errors)
     if "service_process" in data:
         from types import SimpleNamespace
         from drifox_zero.loaders.process_service import Supervisor
