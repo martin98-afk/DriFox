@@ -18,7 +18,7 @@ from PyQt5.QtWidgets import (
 from ....qt.controls import BodyLabel, LineEdit, PrimaryPushButton
 from ....qt.info_bar import InfoBarPosition
 
-from ....dependencies import constants
+from ....dependencies import constants, provider_profiles
 from ....dependencies import provider_registry
 from ....utils.design_tokens import Colors, font_size_css
 from ....utils.provider_icons import get_provider_icon
@@ -422,6 +422,9 @@ class ProviderEditCard(QWidget):
                     initial_models = [dm]
         if current_model and current_model not in initial_models:
             initial_models.append(current_model)
+        initial_models = provider_profiles.recent_models(
+            initial_models, self.provider_info.get("模型名称"), self.provider_info.get("模型关闭列表")
+        )
 
         # ── 节二：模型 ──
         main_layout.addWidget(self._section_header("模型"))
@@ -591,7 +594,7 @@ class ProviderEditCard(QWidget):
             default_model = template.get("模型名称", "")
             if default_model and default_model not in models:
                 models.append(default_model)
-            self.modelListEditor.set_models(models)
+            self.modelListEditor.set_models(provider_profiles.recent_models(models))
         # 候选区跟随当前服务商（词典 ∪ 已拉取 ∪ 残留，排除主列表已有的）
         # provider 用 ProviderDef.name：词典 key 与能力查询同源，传 config_id 查不到
         try:
@@ -910,7 +913,14 @@ class ProviderEditCard(QWidget):
         if self._disposed:
             return
         self.fetchBtn.setEnabled(True)
-        self._fetched_models = [str(m) for m in (models or []) if m]
+        fetched = [str(m) for m in (models or []) if m]
+        existing = self.modelListEditor.get_models()
+        keep = set(provider_profiles.recent_models(
+            existing + fetched, self.provider_info.get("模型名称"), self.modelListEditor.get_disabled_models()
+        ))
+        if any(m not in keep for m in existing):
+            self.modelListEditor.set_models([m for m in existing if m in keep])
+        self._fetched_models = [m for m in fetched if m in keep]
 
         # 拉取结果直接并入主列表头部（新模型默认启用）——不再走候选区逐个加回；
         # 不想要的模型用行内开关关闭即可（opencode 同款流程，用户反馈候选区太绕）
@@ -962,7 +972,7 @@ class ProviderEditCard(QWidget):
         if mode == "merge":
             existing = self.modelListEditor.get_models()
             new_list = existing + [m for m in new_list if m not in existing]
-        self.modelListEditor.set_models(new_list)
+        self.modelListEditor.set_models(provider_profiles.recent_models(new_list, self.provider_info.get("模型名称")))
 
     def _on_fetch_failed(self, reason: str = ""):
         """获取失败（主线程）；reason 为插件抛出的原因，空串走通用提示"""

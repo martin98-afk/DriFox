@@ -12,7 +12,7 @@ from loguru import logger
 from PyQt5.QtCore import pyqtSignal
 from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
-from ....dependencies import constants
+from ....dependencies import constants, provider_profiles
 from ....dependencies import provider_registry
 from ....utils.provider_ui_meta import get_auth_type, get_preset_urls
 from .web_settings_page import SettingsWebPage
@@ -222,8 +222,10 @@ class ProviderEditWebCard(QWidget):
                     models = [dm]
         if current_model and current_model not in models:
             models.append(current_model)
-        self._models = [str(m) for m in models if m]
         self._disabled = set(str(m) for m in (self.provider_info.get("模型关闭列表") or []))
+        self._models = provider_profiles.recent_models(
+            [str(m) for m in models if m], self.provider_info.get("模型名称"), self._disabled
+        )
 
         self._form = {
             "provider_type": self._provider_type,
@@ -470,11 +472,11 @@ class ProviderEditWebCard(QWidget):
         merged = constants.get_merged_provider_models().get(self._provider_type, []) or []
         seen = set(self._models)
         candidates = []
-        for group in (merged, self._fetched_models, self._filtered_out_models):
-            for name in group or []:
-                if name and name not in seen:
-                    seen.add(name)
-                    candidates.append({"name": name, "reason": ""})
+        combined = [*self._models, *merged, *self._fetched_models, *self._filtered_out_models]
+        for name in provider_profiles.recent_models(combined):
+            if name and name not in seen:
+                seen.add(name)
+                candidates.append({"name": name, "reason": ""})
         return candidates
 
     # ── 表单读写 ────────────────────────────────────
@@ -548,7 +550,7 @@ class ProviderEditWebCard(QWidget):
         default_model = template.get("模型名称", "")
         if default_model and default_model not in models:
             models.append(default_model)
-        self._models = [str(m) for m in models if m]
+        self._models = provider_profiles.recent_models([str(m) for m in models if m])
         self._disabled = set()
         self._caps_cache.clear()
         self._fetched_models = []
@@ -741,7 +743,12 @@ class ProviderEditWebCard(QWidget):
     def _on_fetch_success(self, models: list) -> None:
         if self._disposed:
             return
-        self._fetched_models = [str(m) for m in (models or []) if m]
+        fetched = [str(m) for m in (models or []) if m]
+        keep = set(provider_profiles.recent_models(
+            self._models + fetched, self.provider_info.get("模型名称"), self._disabled
+        ))
+        self._models[:] = [m for m in self._models if m in keep]
+        self._fetched_models = [m for m in fetched if m in keep]
         from ....dependencies import model_discovery
 
         self._fetch_meta = {"ts": model_discovery.now_ts_str(), "status": model_discovery.STATUS_OK}

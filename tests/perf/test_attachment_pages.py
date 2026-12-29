@@ -49,18 +49,20 @@ def test_pager(qapp, qtbot, tmp_path, monkeypatch):
         if not i:
             host._rebuild_attachment_chips()
         else:
-            qtbot.keyClick(window.findChild(AttachmentOverflowChip), Qt.Key_Return)
+            qtbot.keyClick(window.findChild(AttachmentOverflowChip), Qt.Key.Key_Return)
         qapp.processEvents()
         chips = window.findChildren(AttachmentChip)
         offset = i % 2 * 6
         assert [chip.filepath for chip in chips] == host._attachments[offset : offset + 6]
-        while not all(chip._preview.pixmap() for chip in chips):
+        while not all(chip._preview is not None and chip._preview.pixmap() for chip in chips):
             assert perf_counter() - start < 5
             qapp.processEvents()
         assert not window.grab().isNull()
         times.append((perf_counter() - start) * 1000)
         turn = getattr(host, "_attachment_turn", None)
-        while (turn is not None and turn.isVisible()) or not all(chip._preview._opacity == 1 for chip in chips):
+        while (turn is not None and turn.isVisible()) or not all(
+            chip._preview is not None and chip._preview._opacity == 1 for chip in chips
+        ):
             assert perf_counter() - start < 5
             qapp.processEvents()
         assert not window.grab().isNull()

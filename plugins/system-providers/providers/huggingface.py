@@ -27,7 +27,7 @@ def register(registry):
             models=[
                 "mistralai/NemoChonk-Nano-95B-A7B-Preview",
                 "mistralai/NemoChonk-Flash-422B-A24B-Preview",
-                "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+                "deepseek-ai/DeepSeek-V4.1-Flash",
                 "Qwen/Qwen4-35B-A3B",
                 "Amazon-FMR/Ergo",
                 "thinkingmachines/Inkling-2-Mini",

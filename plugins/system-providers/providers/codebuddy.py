@@ -269,14 +269,10 @@ _MODELS = [
     "deepseek-v4-pro",
     "glm-5.3",
     "glm-5.3-flash",  # benefit 免费额度模型
-    "glm-5.2",
-    "glm-5.1",
-    "glm-5v-turbo",
     "kimi-k3-2",
-    "kimi-k2.8-preview",
-    "kimi-k2.7",
-    "kimi-k2.6",
     "minimax-m3-pay",
+    "glm-5.4",
+    "kimi-k3-1",
 ]
 
 

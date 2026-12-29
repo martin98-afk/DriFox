@@ -515,22 +515,17 @@ def register(registry):
             icon="openai-codex",
             api_url=CODEX_BASE_URL,
             auth_type="bearer",
-            default_model="gpt-6.1-sol",
+            default_model="gpt-6.2-sol",
             default_params={
                 "温度": 0.7,
                 "最大Token": 200000,
             },
             register_url="https://chatgpt.com/",
-            # 兜底池（未拉取模型列表时）：对齐 ChatGPT 订阅 /models 当前在售型号，
-            # 旧 gpt-5.3-codex / gpt-5.2 已被 ChatGPT 订阅通道下线（400 model_not_found）。
+            # 订阅账号可用范围以登录后返回的模型为准。
             models=[
-                "gpt-6.1-sol",
-                "gpt-6.1-terra",
                 "gpt-6.2-sol",
+                "gpt-6.2-astra",
                 "gpt-6.3-astra",
-                "gpt-6-sol",
-                "gpt-6-luna",
-                "gpt-5.6-luna",
             ],
             models_dev_id="openai",
             family="openai_codex_oauth",

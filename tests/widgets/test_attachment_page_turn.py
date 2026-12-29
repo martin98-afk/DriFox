@@ -35,7 +35,11 @@ def tray(qtbot, tmp_path, monkeypatch):
         assert src.save(path)
         t._attachments.append(path)
     t._rebuild_attachment_chips()
-    qtbot.waitUntil(lambda: all(c._preview.pixmap() is not None for c in host.findChildren(AttachmentChip)))
+    qtbot.waitUntil(
+        lambda: all(
+            c._preview is not None and c._preview.pixmap() is not None for c in host.findChildren(AttachmentChip)
+        )
+    )
     return t
 
 

@@ -27,10 +27,6 @@ def register(registry):
             models=[
                 "grok-4.7",
                 "grok-4.6",
-                "grok-4.5",
-                "grok-4.3",
-                "grok-4.20-multi-agent-0309",
-                "grok-4.20-0309-reasoning",
             ],
             models_dev_id="xai",
             family="xai",

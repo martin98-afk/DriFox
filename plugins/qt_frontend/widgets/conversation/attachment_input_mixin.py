@@ -17,7 +17,7 @@ from typing import Optional
 import orjson as json
 from loguru import logger
 from PyQt5.QtCore import QTimer, Qt
-from PyQt5.QtWidgets import QSizePolicy, QSpacerItem
+from PyQt5.QtWidgets import QLayout, QSizePolicy, QSpacerItem, QWidget
 
 from ...utils.motion import Animations
 from ..bottom_input_area import (
@@ -75,6 +75,11 @@ class _PageGap(QSpacerItem):
 
 
 class AttachmentInputMixin:
+    _MAX_VISIBLE_CHIPS: int
+    _attachments: list[str]
+    _attach_container: QWidget
+    _attach_layout: QLayout
+
     def _load_input_history(self, retry: int = 0):
         """从数据库加载输入历史到输入框
 
@@ -421,6 +426,8 @@ class AttachmentInputMixin:
             more = None
             while self._attach_layout.count():
                 item = self._attach_layout.takeAt(0)
+                if item is None:
+                    break
                 chip = item.widget()
                 if chip is None:
                     continue

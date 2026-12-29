@@ -181,15 +181,13 @@ def _fetch_models(config):
 
 
 # 内置兜底（权威池以 models_hook 拉取的 /models 为准）
-# 实测修正（2026-10-09，免费版 sku=free_limited_copilot）：原列表 o1 / o3-mini /
-# claude-3.5-sonnet / claude-3.7-sonnet / gemini-2.0-flash-001 已全部 400
-# model_not_supported，换成下列实测 200 的稳定项。
 _MODELS = [
-    "gpt-4o",
-    "gpt-4o-mini",
-    "gpt-4.1",
-    "gpt-4o-2024-11-20",
-    "gpt-4o-mini-2024-07-18",
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
+    "gpt-6.3-astra",
+    "claude-sonnet-5.6",
+    "claude-haiku-5.5",
+    "gemini-4-carbon",
 ]
 
 
@@ -240,7 +238,7 @@ def register(registry):
             icon="github",
             api_url=_API_ENDPOINT,
             auth_type="bearer",
-            default_model="gpt-4o",
+            default_model="gpt-6.2-sol",
             default_params={"温度": 0.7, "最大Token": 8192},
             register_url="https://github.com/features/copilot",
             models=_MODELS,

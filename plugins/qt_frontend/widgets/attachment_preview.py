@@ -260,8 +260,8 @@ class AttachmentPageTurn(QWidget):
         self._level = level
         self.update()
 
-    def eventFilter(self, obj, event):
-        if event.type() in (QEvent.Type.Resize, QEvent.Type.Hide) and self._tiles:
+    def eventFilter(self, a0, a1):
+        if self._tiles and a1 is not None and a1.type() in (QEvent.Type.Resize, QEvent.Type.Hide):
             self.hide()
         return False
 

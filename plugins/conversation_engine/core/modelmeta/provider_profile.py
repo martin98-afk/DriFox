@@ -11,6 +11,9 @@ import hashlib
 import uuid as _uuid
 from typing import Any, Dict, List, Optional
 
+from .model_catalog import clean_provider_lists as clean_provider_lists
+from .model_catalog import recent_models as recent_models
+
 
 class ProviderConfigCollision(Exception):
     """保存时 (API_URL, API_KEY) 组合与已有条目冲突"""

@@ -29,7 +29,6 @@ def register(registry):
                 "muse-wonder-1.0",
                 "muse-spark-1.3",
                 "muse-spark-1.2",
-                "muse-spark-1.1",
             ],
             models_dev_id="meta",
             family="meta",

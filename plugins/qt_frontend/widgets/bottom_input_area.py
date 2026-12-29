@@ -4664,7 +4664,7 @@ class AttachmentOverflowChip(QLabel):
         super().__init__(parent)
         Colors.refresh()
         self.setFixedHeight(self._CHIP_HEIGHT)
-        self.setAlignment(Qt.AlignCenter)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._hover = HoverMotion(self)
         self._marker = 0.0
         self._slide = QVariantAnimation(self)
@@ -4674,8 +4674,8 @@ class AttachmentOverflowChip(QLabel):
         self._pages = 1
         self._count = count
         self.setMouseTracking(True)
-        self.setCursor(Qt.PointingHandCursor)
-        self.setFocusPolicy(Qt.StrongFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.refresh_theme()
         self.set_counts(count, total)
 
@@ -4703,7 +4703,7 @@ class AttachmentOverflowChip(QLabel):
         self._marker = value
         self.update()
 
-    def paintEvent(self, event):
+    def paintEvent(self, a0):
         progress = self._hover.progress
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
@@ -4720,17 +4720,19 @@ class AttachmentOverflowChip(QLabel):
             active = (self._pressed or self._hot) == side
             if active:
                 fill.setAlpha(44 if self._pressed else round(28 * progress))
-                painter.setPen(Qt.NoPen)
+                painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(fill)
                 painter.drawEllipse(QPointF(x, y), 10, 10)
-            painter.setPen(QPen(self._accent if active else self._text, 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            pen = QPen(self._accent if active else self._text, 1.5)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
             x += side * (1 if active else 0)
             tip = QPointF(x + 1.5 * side, y)
             painter.drawLine(QPointF(x - 1.5 * side, y - 3), tip)
             painter.drawLine(tip, QPointF(x - 1.5 * side, y + 3))
         if self._pages > 1:
             track = QRectF(self._EDGE, self.height() - 7, self.width() - 2 * self._EDGE, 2)
-            painter.setPen(Qt.NoPen)
+            painter.setPen(Qt.PenStyle.NoPen)
             fill.setAlpha(40)
             painter.setBrush(fill)
             painter.drawRoundedRect(track, 1, 1)
@@ -4740,59 +4742,60 @@ class AttachmentOverflowChip(QLabel):
             painter.setBrush(self._accent)
             painter.drawRoundedRect(track, 1, 1)
         painter.end()
-        super().paintEvent(event)
+        super().paintEvent(a0)
 
     def _side(self, pos):
         if not self.rect().contains(pos):
             return 0
         return -1 if pos.x() < self._EDGE else 1
 
-    def mouseMoveEvent(self, event):
-        side = self._side(event.pos())
+    def mouseMoveEvent(self, ev):
+        side = self._side(ev.pos()) if ev is not None else 0
         if side != self._hot:
             self._hot = side
             self.update()
-        super().mouseMoveEvent(event)
+        super().mouseMoveEvent(ev)
 
-    def leaveEvent(self, event):
+    def leaveEvent(self, a0):
         self._hot = 0
         self.update()
-        super().leaveEvent(event)
+        super().leaveEvent(a0)
 
-    def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            self._pressed = self._side(event.pos())
+    def mousePressEvent(self, ev):
+        if ev is not None and ev.button() == Qt.MouseButton.LeftButton:
+            self._pressed = self._side(ev.pos())
             self.update()
-            event.accept()
+            ev.accept()
             return
-        super().mousePressEvent(event)
+        super().mousePressEvent(ev)
 
-    def mouseDoubleClickEvent(self, event):
-        self.mousePressEvent(event)
+    def mouseDoubleClickEvent(self, a0):
+        self.mousePressEvent(a0)
 
-    def mouseReleaseEvent(self, event):
-        if event.button() == Qt.LeftButton:
+    def mouseReleaseEvent(self, ev):
+        if ev is not None and ev.button() == Qt.MouseButton.LeftButton:
             side, self._pressed = self._pressed, 0
             self.update()
-            event.accept()
-            if side and side == self._side(event.pos()):
+            ev.accept()
+            if side and side == self._side(ev.pos()):
                 (self.previous if side < 0 else self.activated).emit()
             return
-        super().mouseReleaseEvent(event)
+        super().mouseReleaseEvent(ev)
 
-    def keyPressEvent(self, event):
-        if event.key() in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
-            event.accept()
-            (self.previous if event.key() == Qt.Key_Left else self.activated).emit()
+    def keyPressEvent(self, ev):
+        keys = (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space)
+        if ev is not None and ev.key() in keys:
+            ev.accept()
+            (self.previous if ev.key() == Qt.Key.Key_Left else self.activated).emit()
             return
-        super().keyPressEvent(event)
+        super().keyPressEvent(ev)
 
-    def hideEvent(self, event):
+    def hideEvent(self, a0):
         self._hot = self._pressed = 0
         if self._slide.state():
             self._slide.stop()
             self._marker = self._slide.endValue()
-        super().hideEvent(event)
+        super().hideEvent(a0)
 
     def set_counts(self, count: int, total: int, page: int = 0, pages: int = 1):
         changed = pages != self._pages

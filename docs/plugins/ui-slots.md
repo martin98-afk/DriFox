@@ -127,12 +127,11 @@ def register_ui(registry):
         order=100, metadata=None, title="报告", icon="Search",
     )  # widget_class(parent)；面板定义 heightChanged 信号即自动接卡片高度锚定
        # 契约：必须上报「实际占高」（max(sizeHint, height) 口径），隐藏态按 0 记账
-       # metadata={"while_streaming": True} 限制面板只在本轮生成期间创建，流结束时自动移除。
        # 宿主侧：MessageCard.ensure_inline_panel / get_inline_panel / remove_inline_panel
        # 取用：registry.attach_card_inline_panel(panel_id, main_widget=mw) → 实例
        #        registry.detach_card_inline_panel(panel_id)（卸载路径，按窗口分桶）
-       # 可选：自绘标题的面板实现 inline_tab() 和 set_tabbed(True) 后可以合并到回复底部。
-       # inline_tab() 无内容时返回 None，否则返回含 title、count、icon、summary 的字典。
+       # metadata={"while_streaming": True} 的面板只在当前流中创建，流结束时自动移除。
+       # 合并到回复底部可实现 set_tabbed(True) 和 inline_tab()。后者无内容时返回 None，否则返回含 title、count、icon、summary 的字典。
        # 可选 extra 提供额外统计，live 标识运行中，open 建议初始展开。内容变化后发出 heightChanged。
        # 合并后 set_tabbed(True) 隐藏自身标题并展开内容，宿主按注册顺序负责切页、铺平和收放。
        # 列表行可复用 drifox_zero.sdk.InlinePanelStyle。layout_row(layout, icon_width, detail=True)

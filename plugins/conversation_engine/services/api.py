@@ -395,6 +395,8 @@ def _provider_profiles():
         "apply_provider_save",
         "chat_fallback_candidate",
         "compute_provider_config_id",
+        "clean_provider_lists",
+        "recent_models",
         "detect_provider_family",
         "get_provider_profile",
         "resolve_capability_type",

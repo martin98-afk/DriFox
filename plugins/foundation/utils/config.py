@@ -39,6 +39,18 @@ class ListDictValidator(config_items.ConfigValidator):
             return value
         return []
 
+
+class ProviderListValidator(config_items.ConfigValidator):
+    """配置加载、云端回填和本机编辑共用同一模型目录规则。"""
+
+    def correct(self, value):
+        if not value:
+            return value
+        from ..dependencies import provider_profiles
+
+        return provider_profiles.clean_provider_lists(value)
+
+
 class OptionalFolderPathValidator(config_items.ConfigValidator):
     """可空目录路径：空 = 用内置默认；非空时按存在性校验，但**不自动建目录**。
 
@@ -1004,7 +1016,7 @@ class Settings(config_items.QConfig):
 
     # ========== 大模型对话默认配置 ==========
     # 保存的免费/自定义服务商配置
-    llm_saved_providers = config_items.ConfigItem("LLM", "SavedProviders", {})
+    llm_saved_providers = config_items.ConfigItem("LLM", "SavedProviders", {}, ProviderListValidator())
     # 按模型名覆盖的参数（最大Token、温度、思考相关等），key=模型名
     llm_model_overrides = config_items.ConfigItem("LLM", "ModelOverrides", {})
     # 最近选择的模型
