@@ -32,6 +32,7 @@ from loguru import logger
 from PyQt5.QtCore import QMetaObject, QTimer, Qt, pyqtSlot
 
 from ...utils.scroll_tuning import set_wheel_input_hook
+from ..chat_viewport import restored_offset
 from .constants import (
     AT_BOTTOM_TOLERANCE,
     JUMP_SCROLL_LOCK_HARD_CAP_MS,
@@ -852,8 +853,9 @@ class ScrollFollowMixin:
                     try:
                         card, offset = reading
                         if self._is_widget_alive(card) and card.parentWidget() is self.chat_container:
-                            if -offset >= card.height():
-                                offset = -max(0, card.height() - viewport_h)
+                            corrected = restored_offset(self, offset, card.height())
+                            if corrected != offset:
+                                offset = corrected
                                 self._viewport_reading_anchor = (card, offset)
                             reading_target = max(0, int(card.y()) - int(offset))
                         else:

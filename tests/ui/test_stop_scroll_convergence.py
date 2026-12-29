@@ -25,6 +25,12 @@ pytestmark = pytest.mark.ui
 STOP_BOTTOM_SLACK_PX = 32
 
 
+def _reading_bottom(chat) -> int:
+    """可阅读区截止到输入区顶边。用实际控件位置测量，独立于消息布局的边距计算。"""
+    viewport = chat.chat_scroll_area.viewport()
+    return chat._bottom_input_container.y() - viewport.mapTo(chat, QPoint()).y()
+
+
 def _scroll_gap_to_bottom(chat) -> int:
     area = chat.chat_scroll_area
     return chat._landed_bottom_value() - area.verticalScrollBar().value()
@@ -75,9 +81,10 @@ def test_stop_near_bottom_tail_converges_to_bottom_despite_collapse(flow, compac
     card_bottom_in_vp = card.mapTo(vp, QPoint(0, card_h)).y()
     gap = _scroll_gap_to_bottom(chat)
     assert area.widget().minimumHeight() == 0, f"终止后不得残留尾部保位垫高：minH={area.widget().minimumHeight()}"
-    assert 0 < vp.height() - card_bottom_in_vp <= STOP_BOTTOM_SLACK_PX, (
-        f"最后消息卡片未在底部对齐：card_bottom_y={card_bottom_in_vp}, vp_h={vp.height()}, "
-        f"card_bottom_offset={vp.height() - card_bottom_in_vp}, scroll_gap={gap}"
+    bottom = _reading_bottom(chat)
+    assert 0 < bottom - card_bottom_in_vp <= STOP_BOTTOM_SLACK_PX, (
+        f"最后消息卡片未在底部对齐：card_bottom_y={card_bottom_in_vp}, reading_bottom={bottom}, "
+        f"card_bottom_offset={bottom - card_bottom_in_vp}, scroll_gap={gap}"
     )
     assert abs(gap) <= STOP_BOTTOM_SLACK_PX, f"滚动条未贴底，剩余 gap={gap}"
 
@@ -114,8 +121,8 @@ def test_stopped_bottom_layout_has_no_dead_space_below_card(flow, compact_output
 
     assert container.minimumHeight() == 0, "手动停止收敛后仍残留容器尾部垫高，会在最后东西卡下方留一片空白区"
     card_bottom_in_vp = card.mapTo(area.viewport(), QPoint(0, card.height())).y()
-    vp_h = area.viewport().height()
-    # 卡片底部距离视口底是普通底部留白（几像素到几十像素），绝不允许悬空几十/几百像素
+    vp_h = _reading_bottom(chat)
+    # 卡片底部距离输入区是普通底部留白（几像素到几十像素），绝不允许悬空几十/几百像素
     assert 0 <= vp_h - card_bottom_in_vp <= STOP_BOTTOM_SLACK_PX, (
         f"最后消息卡片底部悬空：card_bottom_y={card_bottom_in_vp}, vp_h={vp_h}"
     )
@@ -170,8 +177,9 @@ def test_stop_near_bottom_releases_existing_container_hold(flow, compact_output_
 
     assert container.minimumHeight() == 0, "手动终止后容器尾部保位垫高未释放，会在卡片下方形成空白垫坑"
     card_bot_in_vp = card.mapTo(area.viewport(), QPoint(0, card.height())).y()
-    assert 0 < area.viewport().height() - card_bot_in_vp <= STOP_BOTTOM_SLACK_PX, (
-        f"释放垫高后最后卡片仍未贴底：card_bottom_y={card_bot_in_vp}, vp_h={area.viewport().height()}, "
+    bottom = _reading_bottom(chat)
+    assert 0 < bottom - card_bot_in_vp <= STOP_BOTTOM_SLACK_PX, (
+        f"释放垫高后最后卡片仍未贴底：card_bottom_y={card_bot_in_vp}, reading_bottom={bottom}, "
         f"scroll_gap={_scroll_gap_to_bottom(chat)}"
     )
 

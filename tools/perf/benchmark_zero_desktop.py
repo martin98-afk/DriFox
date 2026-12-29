@@ -23,7 +23,8 @@ def prepare(project, root, *, animation, interactions=False):
 
         write_text_keep_eol(root / "data/app.config", json.dumps({"UI": {"StartupAnimation": "off"}}))
     if interactions:
-        shutil.copy2(project / "tools/perf/qt_interactions.py", root / "tools/qt_interactions.py")
+        (root / "tools/perf").mkdir(exist_ok=True)
+        shutil.copy2(project / "tools/perf/qt_interactions.py", root / "tools/perf/qt_interactions.py")
     shutil.copy2(Path(__file__), root / "tools/verify_zero_scenario.py")
     yield
 
@@ -92,8 +93,8 @@ def drive(app, root):
         samples.append(round((time.perf_counter_ns() - before) / 50e6, 5))
         yield 5
     result.update(probe_ms=statistics.median(samples), batches_ms=samples, missing=expected)
-    if (root / "tools/qt_interactions.py").is_file():
-        from tools.qt_interactions import measure
+    if (root / "tools/perf/qt_interactions.py").is_file():
+        from tools.perf.qt_interactions import measure
 
         result.update((yield from measure(app)))
     write_text_keep_eol(root / "result.json", json.dumps(result, ensure_ascii=False))
@@ -194,7 +195,7 @@ def main():
                 save()
     metrics = ["input_ms", "ui_ms", "probe_ms"]
     if args.interactions:
-        metrics.extend(("key_ms", "switch_ms", "search_ms"))
+        metrics.extend(("key_ms", "switch_ms", "clear_ms", "search_ms"))
     report["metrics"] = {key: summarize(rows, key) for key in metrics}
     save()
     print(json.dumps(report["metrics"], indent=2))

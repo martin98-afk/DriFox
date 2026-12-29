@@ -1,8 +1,8 @@
 """测量原 Qt 在空配置启动、实际键入和 Servo 历史点击后的可见消息。"""
+
 import json
 import statistics
 import time
-
 
 
 def measure(app):
@@ -13,7 +13,9 @@ def measure(app):
     from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     tm = TabManagerWindow.get_instance()
+    assert tm is not None
     chat = tm.get_current_window()
+    assert chat is not None
     box = chat.input_area
     keys = []
     for i in range(24):
@@ -28,15 +30,18 @@ def measure(app):
     box.clear()
     panel = tm._tab_panel
     tm._update_shared_launcher()
-    while not (getattr(panel, "_history_page", None) and panel._history_page._ready and panel._history_page.isVisible()
-               and panel._history_page._frame_received):
+    while True:
+        page = getattr(panel, "_history_page", None)
+        if page is not None and page._ready and page.isVisible() and page._frame_received:
+            break
         yield 10
-    page = panel._history_page
     history = chat.history_manager
     sessions = {"speed-a": "项目一的记录", "speed-b": "项目二的记录"}
     for sid, title in sessions.items():
         history.save_session(
-            title=title, session_id=sid, project=chat._current_project or "默认项目",
+            title=title,
+            session_id=sid,
+            project=chat._current_project or "默认项目",
             messages=[{"role": "user", "content": title}, {"role": "assistant", "content": f"已收到 {title}"}],
         )
         history.flush()
@@ -50,12 +55,18 @@ def measure(app):
             card = chat.chat_layout.itemAt(i).widget()
             if getattr(card, "role", None) != "assistant" or not card.isVisible() or not card._lazy_rendered:
                 continue
-            if (title in str(card._content_data) and card.viewer and getattr(card.viewer, "_is_js_ready", True)
-                    and getattr(card.viewer, "_frame_received", True) and not card.visibleRegion().isEmpty()):
+            if (
+                title in str(card._content_data)
+                and card.viewer
+                and getattr(card.viewer, "_is_js_ready", True)
+                and getattr(card.viewer, "_frame_received", True)
+                and not card.visibleRegion().isEmpty()
+            ):
                 return True
         return False
 
     switches = []
+    cleared = []
     for sid, title in list(sessions.items()) * 5:
         js = """(() => {
             const b = [...document.querySelectorAll('.pick')].find(x => (x.getAttribute('aria-label') || x.title.split(' · ')[0]) === %s);
@@ -75,8 +86,22 @@ def measure(app):
             yield 3
         assert not chat.chat_scroll_area.viewport().grab().isNull()
         switches.append((time.perf_counter_ns() - start) / 1e6)
-        yield 220
-    result.update(key_ms=statistics.median(keys), switch_ms=statistics.median(switches), keys=keys, switches=switches)
+        # 首帧已经就绪时旧卡片有可能还在淡出。另记完全撤罩时间，避免把后台就绪当作最终画面。
+        gate = chat.__dict__.get("_history_first_paint_controller")
+        while gate and (gate.is_waiting or gate._fading is not None):
+            yield 3
+        assert chat.backend.selected_session_id == sid and visible_answer(title)
+        assert not chat.chat_scroll_area.viewport().grab().isNull()
+        cleared.append((time.perf_counter_ns() - start) / 1e6)
+        yield 100
+    result.update(
+        key_ms=statistics.median(keys),
+        switch_ms=statistics.median(switches),
+        clear_ms=statistics.median(cleared),
+        keys=keys,
+        switches=switches,
+        cleared=cleared,
+    )
     from plugins.qt_frontend.widgets.cards.settings.plugin_settings_page import PluginSettingsPage
 
     settings = PluginSettingsPage()

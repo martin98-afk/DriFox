@@ -214,8 +214,7 @@ class _FirstPaintCover(QLabel):
         # 新会话就绪即允许操作。直接绘制淡出，不再为每一帧申请全屏临时表面。
         self._stop_frame_animation()
         # 正文已就绪，不把旧的加载文案叠到新会话上。仅淡去底色，缩短这段过渡。
-        had_hint = bool(self.text())
-        if had_hint:
+        if self.text():
             self._hint_opacity = 0.0
             self.update()
         # 从淡出的第一帧起就需要下层正文参与合成。
@@ -248,13 +247,15 @@ class _FirstPaintCover(QLabel):
             self._frame = composite
             self._composited = True
             self._frame_opacity = 1.0
+        # 只有新正文排版、定位完成后才会撤罩。此时按点击反馈时长交接，
+        # 减少全视口混合次数，加载期的旧帧淡出和慢提示仍独立计时。
         anim = self._fade_anim = QVariantAnimation(self)
         anim.valueChanged.connect(self._set_opacity)
         if not retarget(
             anim,
             1.0,
             0.0,
-            duration=Animations.PRESS_MS if had_hint or self._frame is None else Animations.HOVER_MS,
+            duration=Animations.PRESS_MS,
             curve=Animations.EASE_EXIT,
             epsilon=1 / 255,
             on_finished=finished,

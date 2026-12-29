@@ -48,7 +48,7 @@ class StartupAnimation:
         app.aboutToQuit.connect(self.cancel)
         args = [] if getattr(sys, "frozen", False) else [str(Path(__file__).resolve().parents[2] / "main.py")]
         # 子进程冷启动与首帧准备另留 1 秒，避免播放较长动画时提前截断。
-        self._timeout.setTimerType(Qt.PreciseTimer)
+        self._timeout.setTimerType(Qt.TimerType.PreciseTimer)
         self._timeout.start(_MAX_DURATION_MS + 1000)
         if not full:
             env = QProcessEnvironment.systemEnvironment()
@@ -75,7 +75,7 @@ class StartupAnimation:
     def cancel(self):
         self._show = None
         self._timeout.stop()
-        if self._process.state() != QProcess.NotRunning:
+        if self._process.state() != QProcess.ProcessState.NotRunning:
             self._process.kill()
 
     def reveal(self):
@@ -91,7 +91,7 @@ def start_animation(app, settings) -> StartupAnimation | None:
     if settings.ui_startup_animation.value == "off" or not Animations.motion_enabled():
         return None
     entry = resolve_animation(settings)
-    return StartupAnimation(app, entry, full=settings.ui_full_intro.value) if entry else None
+    return StartupAnimation(app, entry, full=not settings.ui_early_entry.value) if entry else None
 
 
 class _Player(QWidget):
@@ -99,26 +99,33 @@ class _Player(QWidget):
         self._ready = ready
         self._fade_start = None
         # 系统窗口阴影按透明区域轮廓生成，会透过半透明光晕、影子在边缘形成黑边圈。
-        flags = Qt.SplashScreen | Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus | Qt.NoDropShadowWindowHint
+        flags = (
+            Qt.WindowFlags(Qt.WindowType.SplashScreen)
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+            | Qt.WindowType.NoDropShadowWindowHint
+        )
         if sys.platform != "darwin":
-            # macOS 的 Qt.SplashScreen 原生层级已是 NSPopUpMenuWindowLevel(101)，
+            # macOS 的 Qt.WindowType.SplashScreen 原生层级已是 NSPopUpMenuWindowLevel(101)，
             # 加 WindowStaysOnTopHint 会被 Qt 反而降到 NSModalPanelWindowLevel(8)。
-            flags |= Qt.WindowStaysOnTopHint
+            flags |= Qt.WindowType.WindowStaysOnTopHint
         super().__init__(None, flags)
-        self.setAttribute(Qt.WA_TranslucentBackground)
-        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         if sys.platform == "darwin":
             # Cocoa 把启动窗口建成 NSPanel。主进程取得前台时，默认会隐藏失焦的面板并停止重绘。
-            self.setAttribute(Qt.WA_MacAlwaysShowToolWindow)
+            self.setAttribute(Qt.WidgetAttribute.WA_MacAlwaysShowToolWindow)
         self._animation = animation
         self._clock = QElapsedTimer()
         self._timer = QTimer(self)
-        self._timer.setTimerType(Qt.PreciseTimer)
+        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._timer.timeout.connect(self.update)
         width, height = animation.SIZE
         if not (1 <= width <= 1024 and 1 <= height <= 1024 and 1 <= animation.DURATION_MS <= _MAX_DURATION_MS):
             raise ValueError("启动动画尺寸或时长超出限制")
         screen = self.screen()
+        if screen is None:
+            raise RuntimeError("启动动画没有可用屏幕")
         area = screen.availableGeometry()
         scale = min(1.0, area.width() / width, area.height() / height)
         self.setFixedSize(round(width * scale), round(height * scale))
@@ -126,7 +133,10 @@ class _Player(QWidget):
         self._period = 1000 / min(120, max(60, screen.refreshRate()))
         self._timer.setSingleShot(True)
 
-    def paintEvent(self, event):
+    def _finish_playback(self) -> None:
+        self.close()
+
+    def paintEvent(self, a0):
         if not self._clock.isValid():
             self._clock.start()
         ms = min(self._clock.nsecsElapsed() / 1e6, self._animation.DURATION_MS)
@@ -148,13 +158,13 @@ class _Player(QWidget):
                 painter.fillRect(self.rect(), QColor(0, 0, 0, round(255 * opacity)))
         except Exception:
             self._timer.stop()
-            QTimer.singleShot(0, self.close)
+            QTimer.singleShot(0, self._finish_playback)
             return
         finally:
             painter.end()
         if not opacity or ms >= self._animation.DURATION_MS:
             self._timer.stop()
-            QTimer.singleShot(round(self._period), self.close)
+            QTimer.singleShot(round(self._period), self._finish_playback)
         else:
             # 对齐下一次采样的绝对时刻。整数毫秒的计时器不累计舍入误差，迟到时跳过旧帧。
             now = self._clock.nsecsElapsed() / 1e6
@@ -166,24 +176,25 @@ class _Player(QWidget):
         self.raise_()
         if sys.platform == "darwin" and QApplication.platformName() == "cocoa":
             try:
+                import AppKit
                 import objc
-                from AppKit import NSPopUpMenuWindowLevel
 
-                view = objc.objc_object(c_void_p=int(self.winId()))
+                level = getattr(AppKit, "NSPopUpMenuWindowLevel")
+                view = getattr(objc, "objc_object")(c_void_p=int(self.winId()))
                 native = view.window() if view is not None else None
                 if native is None:
                     return
-                if native.level() < NSPopUpMenuWindowLevel:
-                    native.setLevel_(NSPopUpMenuWindowLevel)
+                if native.level() < level:
+                    native.setLevel_(level)
                 native.orderFrontRegardless()
             except Exception:
                 pass
 
-    def showEvent(self, event):
-        super().showEvent(event)
+    def showEvent(self, a0):
+        super().showEvent(a0)
         self._force_topmost()
 
-    def mousePressEvent(self, event):
+    def mousePressEvent(self, a0):
         self.close()
 
 
@@ -210,13 +221,14 @@ def _parent_ready():
 def play(entry: str) -> int:
     """仅由 main.py 的早期分流调用，不进入单实例、数据库和插件服务初始化。"""
     QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
-    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling)
-    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps)
+    QApplication.setAttribute(Qt.ApplicationAttribute.AA_EnableHighDpiScaling)
+    QApplication.setAttribute(Qt.ApplicationAttribute.AA_UseHighDpiPixmaps)
     app = QApplication([sys.argv[0]])
     if app.platformName() == "cocoa":
-        from AppKit import NSApplication, NSApplicationActivationPolicyAccessory
+        import AppKit
 
-        NSApplication.sharedApplication().setActivationPolicy_(NSApplicationActivationPolicyAccessory)
+        application = getattr(AppKit, "NSApplication").sharedApplication()
+        application.setActivationPolicy_(getattr(AppKit, "NSApplicationActivationPolicyAccessory"))
     from .dependencies import ui_sources
 
     path = ui_sources.animation_entry(entry)
@@ -229,8 +241,8 @@ def play(entry: str) -> int:
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     window = _Player(module, _parent_ready())
-    # Qt.SplashScreen 不参与 lastWindowClosed 的计数，显式结束子进程。
-    window.setAttribute(Qt.WA_DeleteOnClose)
+    # Qt.WindowType.SplashScreen 不参与 lastWindowClosed 的计数，显式结束子进程。
+    window.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
     window.destroyed.connect(app.quit)
     window.show()
     return app.exec_()

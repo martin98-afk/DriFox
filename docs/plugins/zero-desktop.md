@@ -23,7 +23,29 @@
 7. 市场诊断与安装通过 `service.extension_host:plugin_management` 的 `runtime_snapshots()` 和 `core_plugin_names()` 读取装卸状态和不可停用名单。该内部服务不再导出 `PluginManager` 类，工具注册检测仍使用 `has_tool_register`。
 8. 技能的命名空间按启用的技能源解析，指定来源不可用时不回退到同名的其他插件。存储退出只调用历史模块的提交和未写入数据接口，保留失败重试与下次启动恢复。
 
-### Qt 热更新的两个时序约束
+### 桌面服务边界
+
+| Qt 订阅的服务 | 提供的操作 |
+| --- | --- |
+| `extension_host:ui_catalog`、`config_schemas` | 查询清单、运行状态、配置声明。列表每次刷新批量取快照，搜索只复用本轮的公开展示文字。 |
+| `extension_host:ui_control` | 订阅变更、重试、定向重载、暂停文件监听。窗口销毁只释放自己的订阅，暂停和恢复按次配对。 |
+| `extension_host:component_switches`、`mcp_sources` | 读写组件和细项开关、管理 MCP 源。一次展开复用本次细项开关快照，修改后重读。 |
+| `conversation_engine:provider_catalog` | 读取服务商资料、余额支持和就绪状态，注册就绪通知。 |
+| `conversation_engine:context_editor` | 读取和应用布局、发送前复核、试跑声明可预览的策略。入库试跑必须使用专用临时目录。 |
+| `conversation_engine:transport_choices`、`register_executor`、`remove_executors` | 只读取协议名称与标识，按插件登记和清理子代理执行器。 |
+| `tool_runtime:lsp_settings` | 查询语言服务器状态和安装提示，确认仍待批准的同一启动配置，退出时停止服务。客户端、授权判断和异步循环由工具插件管理。 |
+
+表中省略了能力 ID 的 `service.` 前缀。Qt 在清单中声明这些依赖，通过 `dependencies.py` 的 Zero 链接取操作。其他仍在使用旧接口的插件可独立迁移。窗口内的查询结果不应当作长期授权，重载或执行操作时要重新进入服务。
+
+### 动画与历史重绘
+
+默认完整播放所选启动动画，同时在后台准备会话。首窗就绪不会打断狐狸的 5760 毫秒演出。用户点击跳过、单实例唤起、异常退出或超时仍可提前结束。只有在「设置 → 外观 → 动效」手动开启「就绪后提前进入主窗口」后，才会在首窗就绪时显示窗口并让动画在 140 毫秒内淡出。关闭启动动画和系统减弱动效仍然有效。启动选项下次运行时生效。过渡版本可能自动写入的 `UI.FullStartupAnimation=false` 不会被视为用户同意提前进入。新开关 `UI.EarlyStartupEntry` 默认为关闭。
+
+历史滚动的自适应缓存初始上限为 2 MiB。近期重复曝光的行带按需扩容，每个滚动场景最多 8 MiB。单次扫过的非共享行以及借自原图的像素不另存一份。停止滚动恢复控件、隐藏或切换样式时释放缓存。显式指定的预算不会被扩容。
+
+### Qt 热更新时序
+
+- 首窗可能早于文件监听启动。后台先调用 Zero 的 `track_sources(refresh_only=True)` 记录可刷新的源码，再进行可选的 UI 预编译。文件监听完成注册后由 `missed_changes()` 补查，避免预编译期间保存的内容被当作起始版本。
 
 - 标题栏在 Zero 完成本批服务注入以后再同步，直接加载和回滚都走同一路径。否则分支控件可能在工作树服务就绪之前就尝试检测，此后一直隐藏。卸载时仍立即摘掉旧控件。
 - 欢迎页初次布局、卡片创建与会话切回均按有效页签选择。记忆中的插件已卸载时复用原生首页，保留偏好，在插件重新注册后恢复对应页签。
@@ -55,6 +77,17 @@ QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q drifox-zero/tests -rs
 .venv/bin/python tools/perf/benchmark_zero_desktop.py --baseline ea567b986 --pairs 8 --no-animation --artifacts .perf_out/zero-desktop/startup-off
 ```
 
-每对交换先后顺序。计时起点是创建子进程前，`input_ms` 要求主窗口、会话和输入框都可见，输入框可编辑，发送 Qt 键盘事件并在下一轮事件循环读回字符。`ui_ms` 单独观察界面插件分帧加载完成，之后复核已加载插件与工具清单。默认的狐狸动画会延后显示窗口。第二条命令仅在临时配置里把启动动画设为关闭，用来区分应用准备时间和动画等待。
+每对交换先后顺序。计时起点是创建子进程前，`input_ms` 要求主窗口、会话和输入框都可见，输入框可编辑，发送 Qt 键盘事件并在下一轮事件循环读回字符。`ui_ms` 单独观察界面插件分帧加载完成，之后复核已加载插件与工具清单。默认等待动画播放完毕，测量包含这段等待。第二条命令仅在临时配置里把启动动画设为关闭，用来区分应用准备时间和动画等待。
 
 `timing.json` 保留每次环境检查和原始数据。每次启动另执行七批、每批五十次组件差异检查，取各批每次平均耗时的中位数为本进程样本。跨进程统计使用中位数和极差。只有组间差异达到组内最大极差两倍，且两组各自极差均不超过中位数的 30% 时才输出变化百分比。离屏测量无法代表实际屏幕第一帧、用户历史数据规模或在线模型用时。
+
+### 离屏交互对照
+
+比较两个都支持 Zero 桌面入口的版本时，可以使用同一个入口，配合 `--interactions` 核对相同数据下的操作。将提交号替换为本地可信的对照版本。
+
+```bash
+.venv/bin/python tools/perf/benchmark_zero_desktop.py --baseline f1eea11ae --zero-baseline --interactions --pairs 5 --artifacts .perf_out/qt-default
+.venv/bin/python tools/perf/benchmark_zero_desktop.py --baseline f1eea11ae --zero-baseline --interactions --no-animation --pairs 5 --artifacts .perf_out/qt-off
+```
+
+每个进程在启动后执行 24 次按键与输入框抓图，交替点击 10 次 Servo 历史列表并核对目标会话、回复卡及视口，再在原 Qt 插件设置页连续过滤 10 个前缀。每次等待过滤生效、核对实际可见的插件名称并抓取窗口。两组的工具、界面插件和每个前缀的命中列表必须一致。历史卡片就绪记入 `switch_ms`，过渡遮罩完全消失并再次抓图记入 `clear_ms`。首屏仍等待排版和定位稳定，就绪后使用 80 毫秒点击反馈动效完成交接。离屏测量不包含系统桌面合成、显示器刷新或真实模型网络耗时。

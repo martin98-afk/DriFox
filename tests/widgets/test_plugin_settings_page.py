@@ -1591,3 +1591,35 @@ def test_global_search_subagent_click_with_older_loaded_choice_list(
         assert restored is not switch
         assert restored.findChild(QWidget, "settingSearchHighlight") is not None
         assert not restored.isChecked()
+
+
+def test_search_reuses_metadata_but_reloads_after_schema_change(env, qtbot, monkeypatch):
+    page = page_mod.PluginSettingsPage()
+    qtbot.addWidget(page)
+    page.reload(force=True)
+    entries = {e.info.name: e for e in page._entries}
+    entry = entries["voice-reply"]
+    build = page_mod.PluginEntry._build_search_text
+    calls = []
+
+    def count(self):
+        calls.append(self.info.name)
+        return build(self)
+
+    monkeypatch.setattr(page_mod.PluginEntry, "_build_search_text", count)
+    assert entry.matches("语音")
+    assert entry.matches("语音 key")
+    assert not entry.matches("新标题")
+    assert calls == ["voice-reply"]
+    registry = PluginConfigRegistry.get_instance()
+    old = registry.get("voice-reply")
+    try:
+        changed = parse_config_schema("voice-reply", {"title": "新标题", "fields": [{"key": "other", "type": "text"}]})
+        assert changed is not None
+        registry.register(changed)
+        page.reload()
+        replaced = next(e for e in page._entries if e.info.name == "voice-reply")
+        assert replaced is not entry and replaced.matches("新标题")
+        assert not replaced.matches("api_key")
+    finally:
+        registry.register(old)

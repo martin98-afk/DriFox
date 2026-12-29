@@ -37,6 +37,7 @@ def test_fade_preserves_composite_before_revealing_new_chat(qtbot, monkeypatch):
     assert cover.testAttribute(Qt.WA_TransparentForMouseEvents)
     assert cover.graphicsEffect() is None
     cover._fade_anim.pause()
+    assert cover._fade_anim.duration() == Animations.PRESS_MS
     assert cover._frame.devicePixelRatioF() == 2
     assert pixels() == before
     cover._fade_anim.setCurrentTime(cover._fade_anim.duration() // 3)

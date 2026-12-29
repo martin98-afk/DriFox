@@ -157,6 +157,33 @@ def _context_policy():
     )
 
 
+def _context_editor():
+    from . import context_editor
+
+    return exports(context_editor, *context_editor.__all__)
+
+
+def _transport_choices():
+    from ..registries.transport_registry import TransportRegistry
+
+    return tuple(
+        (tid, getattr(transport, "display_name", None) or tid)
+        for tid, transport in TransportRegistry.get_instance().transports().items()
+    )
+
+
+def _register_executor(kind, factory, plugin_name):
+    from ..registries.subagent_executor_registry import SubAgentExecutorRegistry
+
+    return SubAgentExecutorRegistry.get_instance().register(kind, factory, plugin_name)
+
+
+def _remove_executors(plugin_name):
+    from ..registries.subagent_executor_registry import SubAgentExecutorRegistry
+
+    return SubAgentExecutorRegistry.get_instance().unregister_plugin(plugin_name)
+
+
 def _context_policy_registry():
     from ..registries import context_policy_registry
 
@@ -591,6 +618,10 @@ def register(services):
     services.interface("context_activity", _context_activity)
     services.interface("context_policy", _context_policy)
     services.interface("context_policy_registry", _context_policy_registry)
+    services.interface("context_editor", _context_editor)
+    services.provide("transport_choices", _transport_choices)
+    services.provide("register_executor", _register_executor)
+    services.provide("remove_executors", _remove_executors)
     services.interface("context_settings", _context_settings)
     services.interface("conversation_activity", _conversation_activity)
     services.interface("dialogue_engine", _dialogue_engine)

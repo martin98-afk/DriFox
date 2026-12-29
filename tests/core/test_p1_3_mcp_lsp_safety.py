@@ -234,9 +234,7 @@ def test_lsp_gate_key_uses_args_attribute(monkeypatch):
     from plugins.tool_runtime.lsp.lsp_config import LspServerConfig
     from plugins.tool_runtime.lsp.lsp_manager import LspManager
 
-    cfg = LspServerConfig(
-        command="pyright-langserver", args=["--stdio"], plugin_name="my-lsp-plug", name="pyright"
-    )
+    cfg = LspServerConfig(command="pyright-langserver", args=["--stdio"], plugin_name="my-lsp-plug", name="pyright")
     manager = LspManager()
     manager._clients[cfg.name] = Mock(config=cfg, is_running=False)
     confirmed = Mock()

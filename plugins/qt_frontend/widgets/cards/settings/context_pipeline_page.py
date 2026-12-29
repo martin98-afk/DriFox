@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import copy
 import json
 import shutil
 from dataclasses import replace
@@ -12,7 +11,7 @@ from typing import Any
 from PyQt5.QtCore import QTimer
 from loguru import logger
 
-from ....dependencies import context_policy_registry
+from ....dependencies import context_editor
 from .web_settings_page import SettingsWebPage, _document
 
 
@@ -636,10 +635,10 @@ class ContextPipelinePage(SettingsWebPage):
 
     def __init__(self, settings_card, parent=None):
         self.settings_card = settings_card
-        self.registry = context_policy_registry.ContextPolicyRegistry.get_instance()
+        self.registry = context_editor
         self.page = "steps"
         self.stage = "ingest"
-        self.draft = self.registry.layout
+        self.draft = self.registry.get_layout()
         self.selected_tier = ""
         self._sample_choice = "auto"
         self._comparison_sample = ""
@@ -825,7 +824,6 @@ class ContextPipelinePage(SettingsWebPage):
         super().reveal_setting(key)
 
     def refresh_runtime(self):
-        self.registry = context_policy_registry.ContextPolicyRegistry.get_instance()
         if not self._dirty():
             self._draft_values = self._load_settings()
             self._saved_values = dict(self._draft_values)
@@ -1228,24 +1226,12 @@ class ContextPipelinePage(SettingsWebPage):
         return system, messages, options, choice, note
 
     def _project_sample(self, plan):
-        from ....dependencies import pipeline as _pipeline_service
-
         config = dict(self._llm_config() or {"模型名称": "gpt-4", "context_limit": 8192})
         system, messages, options, choice, sample_note = self._trial_input(plan, config)
-        pipeline = _pipeline_service.ContextPipeline(self.registry)
         ingest = self.stage == "ingest"
-        # 入库只处理本批工具结果，预览统计也保持相同范围。
-        sample = [m for m in messages if m["role"] == "tool"] if ingest else messages
-        chain = [t for t in plan.chain if getattr(t, "preview_safe", not ingest) is True]
-        safe_ids = {t.id for t in chain}
-        view = pipeline._build_view(
-            copy.deepcopy(sample), config, self.stage, system_content="" if ingest else system, resolver=plan.resolver
+        sample, safe_ids, view = context_editor.preview(
+            self.stage, plan, messages, config, system, self._new_preview_artifact_root() if ingest else None
         )
-        view.step_outputs = {}
-        if ingest:
-            view.session_id = "context-preview"
-            view.artifact_root = self._new_preview_artifact_root()
-        pipeline.run(view, chain)
 
         stats = {stat.tier_id: stat for stat in view.stats}
         initial = previous = _message_cards("" if ingest else system, sample)
@@ -1344,7 +1330,7 @@ class ContextPipelinePage(SettingsWebPage):
             }
 
     def _dirty(self):
-        return self.draft != self.registry.layout or self._draft_values != self._saved_values
+        return self.draft != self.registry.get_layout() or self._draft_values != self._saved_values
 
     def _update_js(self):
         timer = self.__dict__.get("_reorder_refresh_timer")
@@ -1412,7 +1398,7 @@ class ContextPipelinePage(SettingsWebPage):
         if key not in plan.tiers:
             return self.draft
         tier = plan.tiers[key][0]
-        ordered = context_policy_registry.ordered_tiers([*plan.chain, tier], active)
+        ordered = context_editor.ordered_tiers([*plan.chain, tier], active)
         return replace(
             self.draft,
             excluded=tuple(k for k in self.draft.excluded if k != key),
@@ -1481,7 +1467,7 @@ class ContextPipelinePage(SettingsWebPage):
                     self._reorder_refresh_timer.start(220)
                     return
         elif action == "reset":
-            self.draft = self.registry.layout
+            self.draft = self.registry.get_layout()
             self._draft_values = dict(self._saved_values)
             self.selected_tier = ""
             self._message = "已撤销未应用的改动。"

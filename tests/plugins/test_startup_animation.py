@@ -208,7 +208,7 @@ def test_belly_and_curled_tail_form_a_single_silhouette():
 def settings():
     return SimpleNamespace(
         ui_startup_animation=SimpleNamespace(value="system/fox-startup"),
-        ui_full_intro=SimpleNamespace(value=False),
+        ui_early_entry=SimpleNamespace(value=False),
         disabled_plugins=SimpleNamespace(value=[]),
         enabled_plugins=SimpleNamespace(value=[]),
         disabled_plugin_components=SimpleNamespace(value=[]),
@@ -275,7 +275,40 @@ def test_user_plugin_discovery_replacement_and_exit(tmp_path, monkeypatch, qapp,
     assert ui_sources.animation_entry(entry) is None
 
 
+def test_default_intro_waits_for_the_entire_fox_animation(settings, qapp, qtbot, monkeypatch, tmp_path):
+    from PyQt5.QtCore import QElapsedTimer
+
+    from plugins.foundation.utils.config import Settings
+
+    from plugins.foundation.utils.config_items import QConfig
+
+    class IntroSettings(QConfig):
+        ui_early_entry = Settings.ui_early_entry
+
+    assert Settings.ui_early_entry.defaultValue is False
+    config_path = tmp_path / "app.config"
+    write_text_keep_eol(config_path, '{"UI":{"StartupAnimation":"system/fox-startup","FullStartupAnimation":false}}')
+    prefs = IntroSettings()
+    prefs.load(config_path)
+    assert prefs.ui_early_entry.value is False
+    settings.ui_early_entry = prefs.ui_early_entry
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    clock = QElapsedTimer()
+    clock.start()
+    intro = start_animation(qapp, settings)
+    shows = []
+    intro.show_after_playback(lambda: shows.append(clock.elapsed()))
+    qtbot.waitUntil(lambda: intro._process.state() == QProcess.Running, timeout=3000)
+    intro.desktop_ready()
+    assert not shows
+    qtbot.waitUntil(lambda: bool(shows), timeout=8000)
+    assert len(shows) == 1 and shows[0] >= fox.DURATION_MS
+    assert intro._process.exitStatus() == QProcess.NormalExit
+    assert intro._process.exitCode() == 0
+
+
 def test_ready_shows_window_once_and_finishes_intro_normally(settings, qapp, qtbot, monkeypatch):
+    settings.ui_early_entry.value = True
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     intro = start_animation(qapp, settings)
     shows = []
@@ -322,6 +355,13 @@ def test_appearance_selection_is_persisted(settings, monkeypatch):
     assert row["options"] == choices
     LLMSettingsCard._appearance_writers(card)["startup_animation"]("user/sample")
     settings.set.assert_called_once_with(settings.ui_startup_animation, "user/sample", save=True)
+    assert next(row for row in rows if row["key"] == "early_entry")["type"] == "switch"
+    settings.set.reset_mock()
+    card._write_early_entry = LLMSettingsCard._write_early_entry.__get__(card)
+    LLMSettingsCard._appearance_writers(card)["early_entry"]("false")
+    settings.set.assert_not_called()
+    LLMSettingsCard._appearance_writers(card)["early_entry"]("true")
+    settings.set.assert_called_once_with(settings.ui_early_entry, True, save=True)
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS 的启动面板默认在应用失焦时隐藏")

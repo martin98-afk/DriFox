@@ -536,6 +536,9 @@ def test_welcome_motion_interruption_and_first_send(ui_app, qtbot, monkeypatch):
         qtbot.waitUntil(lambda: card.viewer is not None and footer.isVisible())
         qtbot.waitUntil(lambda: footer.height() == footer.sizeHint().height())
         home = composer.geometry()
+        assert composer.layout().contentsMargins().bottom() == 4
+        assert not window._chat_viewport._top_fade.isVisible()
+        assert not window._chat_viewport._bottom_fade.isVisible()
         card.set_welcome_mode("motion-demo")
         assert footer._outgoing is not None
         footer._motion.pause()
@@ -560,7 +563,8 @@ def test_welcome_motion_interruption_and_first_send(ui_app, qtbot, monkeypatch):
         window._on_send_clicked("测试首条消息")
         assert footer._outgoing is not None
         qtbot.waitUntil(lambda: footer.isHidden() and composer.geometry().bottom() == window.height() - 2)
-        assert window._bottom_toolbar_strip.geometry().bottom() == composer.geometry().bottom() - 4
+        assert composer.layout().contentsMargins().bottom() == 10
+        assert window._bottom_toolbar_strip.geometry().bottom() == composer.geometry().bottom() - 10
         assert footer._outgoing is None
     finally:
         registry.unload_plugin(owner)

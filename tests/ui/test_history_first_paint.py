@@ -596,7 +596,10 @@ def test_long_history_rail_latest_click_stays_on_question(ui_app, qtbot):
     assert target._source_message["content"] == record["messages"][2 * expected]["content"]
     bar = mw.chat_scroll_area.verticalScrollBar()
     qtbot.wait(1600)
-    assert abs(bar.value() - min(target.y(), bar.maximum())) <= 2
+    # 消息的跳转落点随标题渐变一起移动；后续异步落高也要保持这一偏移。
+    offset = mw._session_bar.message_overlap
+    assert offset > mw._session_bar.height()
+    assert abs(bar.value() - min(target.y() - offset, bar.maximum())) <= 2
 
     # 跳转期间只补途经批次的位置，目标下方的回复仍应在视口内完成网页渲染。
     viewport = mw.chat_scroll_area.viewport()
@@ -611,10 +614,10 @@ def test_long_history_rail_latest_click_stays_on_question(ui_app, qtbot):
     above = mw.chat_layout.itemAt(idx - 1).widget()
     above.setFixedHeight(above.height() + 180)
     qtbot.wait(200)
-    assert abs(bar.value() - min(target.y(), bar.maximum())) <= 2
+    assert abs(bar.value() - min(target.y() - offset, bar.maximum())) <= 2
     # 总高度维持不变时只有卡片 Move，没有容器 Resize/LayoutRequest。
     target.move(target.x(), target.y() + 24)
-    assert abs(bar.value() - min(target.y(), bar.maximum())) <= 2
+    assert abs(bar.value() - min(target.y() - offset, bar.maximum())) <= 2
     mw._mark_user_scroll_input()
     assert mw._jump_reading_card is None
 
@@ -761,28 +764,30 @@ def test_long_history_scrollbar_drag_reaches_first_round(ui_app, qtbot, settled_
             qtbot.wait(10)
             if pos.y() > _slider_rect(bar).height():
                 assert abs(_slider_rect(bar).center().y() - pos.y()) <= 3
-        # 滑块松开前保存屏幕上沿的占位和行内偏移，覆盖卡片重建的中间帧。
+        # 记录标题下方第一条可读的消息。偏移仍按原始视口坐标保存。
+        viewport = mw.chat_scroll_area.viewport()
+        start_y = mw._session_bar.geometry().bottom() + 1 - viewport.mapTo(mw, QPoint()).y()
+        end_y = mw._bottom_input_container.y() - viewport.mapTo(mw, QPoint()).y()
         landing = None
         if fraction:
             gap = mw.chat_layout.spacing()
             for first, ph in mw._batch_placeholders.items():
-                depth = bar.value() - ph.y()
+                depth = bar.value() + start_y - ph.y()
                 if ph.isVisible() and -gap <= depth < ph.height():
                     count, step = ph.__dict__.get("_history_span", (1, ph.height() + gap))
                     row = min(count - 1, (depth + gap) // step)
-                    landing = first + row, row * step - depth
+                    landing = first + row, start_y + row * step - depth
                     break
             assert landing is not None
         _slider_event(bar, QEvent.MouseButtonRelease, pos, Qt.LeftButton, Qt.NoButton)
-        viewport = mw.chat_scroll_area.viewport()
         if landing is not None:
             idx, expected_y = landing
             qtbot.waitUntil(lambda: bool(mw._batch_cards[idx] and mw._batch_cards[idx][0].isVisible()))
             card = mw._batch_cards[idx][0]
             # 整段占位按平均行高估算，落在短提问尾部的偏移可能超过整张卡片。
             # 此时按阅读锚点约定显示这条消息的最后一屏，不能把它推到视口外。
-            if -expected_y >= card.height():
-                expected_y = -max(0, card.height() - viewport.height())
+            if start_y - expected_y >= card.height():
+                expected_y = min(start_y, end_y - card.height())
             for _ in range(50):
                 assert abs(card.mapTo(viewport, QPoint()).y() - expected_y) <= 2
                 qtbot.wait(16)
@@ -801,7 +806,7 @@ def test_long_history_scrollbar_drag_reaches_first_round(ui_app, qtbot, settled_
         visible = [c for c in _card_state(mw, viewport) if c["in_view"]]
         if fraction:
             assert any(500 <= c["idx"] <= 700 for c in visible)
-            anchor = visible[0]
+            anchor = next(c for c in visible if c["viewport_y"] + c["height"] > start_y)
             other = _seed_history(mw, _make_messages(8, False), "scrollbar-other")
             mw._switch_to_session_by_id(other)
             qtbot.waitUntil(lambda: mw._displayed_session_id == other and not mw._loading_session)

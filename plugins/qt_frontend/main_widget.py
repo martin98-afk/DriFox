@@ -104,6 +104,7 @@ from .widgets.bottom_input_area import (
     AttachmentOverflowChip,
     InputGlowUnderlay,
 )
+from .widgets.chat_viewport import ChatViewport, reading_bounds, restored_offset
 from .widgets.composer_buttons import ComposerButton, model_button_text
 from .widgets.composer_surface import ComposerSurface
 from .widgets.conversation.helpers import image_path_to_data_uri as _image_path_to_data_uri
@@ -3842,6 +3843,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._input_card_wrapper,
             (self._queue_message_card, self._undo_delete_card, self._project_tray),
         )
+        # 仅接管内置布局。自定义模块可以继续自行安排视口和输入区。
+        if not any(_is_plugin_override(key) for key in ("chat_area", "title_bar", "input_card", "bottom_toolbar")):
+            self._chat_viewport = ChatViewport(self)
         self._set_welcome_layout(True)
 
     def _build_settings_popup(self):
@@ -4107,14 +4111,17 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         area = getattr(self, "chat_scroll_area", None)
         if bar is None or area is None:
             return
-        point = area.mapToGlobal(QPoint(10, 6))
+        top = getattr(self.__dict__.get("_chat_viewport"), "top", 0)
+        point = area.mapToGlobal(QPoint(10, top + 6))
         bar.setGeometry(point.x(), point.y(), max(180, area.width() - 20), 42)
 
     def _close_message_search(self):
         bar = getattr(self, "_message_search_bar", None)
         if bar is not None:
             bar.reset_search()
-        if (margins := self.__dict__.pop("_message_search_margins", None)) is not None:
+        if (view := self.__dict__.get("_chat_viewport")) is not None:
+            view.set_search_gap(0)
+        elif (margins := self.__dict__.pop("_message_search_margins", None)) is not None:
             self.chat_layout.setContentsMargins(margins)
         self._message_search_query = ""
         self._message_search_hits = []
@@ -4220,7 +4227,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._message_search_active_card = target
         # 第一条消息上方没有可滚动的空间，需给悬浮搜索栏留出位置，否则命中会被挡住。
         if batch_index == 0 and isinstance(target, MessageCard) and bar is not None and bar.isVisible():
-            if "_message_search_margins" not in self.__dict__:
+            if (view := self.__dict__.get("_chat_viewport")) is not None:
+                view.set_search_gap(bar.height() + 6)
+            elif "_message_search_margins" not in self.__dict__:
                 margins = self._message_search_margins = self.chat_layout.contentsMargins()
                 self.chat_layout.setContentsMargins(
                     margins.left(), margins.top() + bar.height() + 6, margins.right(), margins.bottom()
@@ -4228,10 +4237,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 回复已经露出时保留当前视口，等正文返回位置再决定是否滚动。
         # 同一卡片连续定位也不必重新挂载跳转定时器。
         if role == "user" or target is not self.__dict__.get("_jump_reading_card"):
-            offset = 60
+            top, bottom = reading_bounds(self)
+            offset = top + 60
             if role == "assistant" and isinstance(target, MessageCard) and target.isVisible():
                 current = target.y() - self.chat_scroll_area.verticalScrollBar().value()
-                if -target.height() < current < self.chat_scroll_area.viewport().height():
+                if top + 54 - target.height() < current < bottom:
                     offset = current
             self._start_question_card_jump(target, offset=offset)
         target.ensure_rendered()
@@ -4265,13 +4275,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 return
             offset = card.viewer.mapTo(card, QPoint()).y() + int(y)
             current = card.y() - area.verticalScrollBar().value()
-            height = area.viewport().height()
-            margin = min(80, height // 3)
-            if margin <= current + offset <= height - margin:
+            top, bottom = reading_bounds(self)
+            margin = min(80, max(0, bottom - top) // 3)
+            if top + margin <= current + offset <= bottom - margin:
                 self._jump_reading_offset = current
                 return
             # 后续落高和跳转复核也要沿用命中位置，否则下一帧会重新对齐卡片顶部。
-            self._jump_reading_offset = margin - offset
+            self._jump_reading_offset = top + margin - offset
             self._realign_history_question()
         except AttributeError, RuntimeError, TypeError, ValueError:
             pass
@@ -11184,6 +11194,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             bar = scroll_area.verticalScrollBar()
             viewport_top = bar.value()
             viewport_bottom = viewport_top + scroll_area.viewport().height()
+            reading_top, reading_bottom = reading_bounds(self, viewport_top)
             at_bottom = viewport_top > 0 and viewport_top == bar.maximum()
         except Exception:
             return None
@@ -11202,8 +11213,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 if (
                     (question_anchor is None or at_bottom)
                     and height > 0
-                    and bottom >= viewport_top
-                    and top < viewport_bottom
+                    and bottom >= reading_top
+                    and top < reading_bottom
                     and not widget.isHidden()
                 ):
                     live_round = getattr(widget, "_question_live_round", None)
@@ -13979,6 +13990,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if self._welcome_layout_active == active:
             return
         self._welcome_layout_active = active
+        if self.__dict__.get("_chat_viewport") is not None:
+            # 外层面板另有 6px 留白。首页仍使用原来的居中宽度和工具栏位置。
+            margins = (10, 3, 10, 4) if active else (20, 3, 20, 10)
+            self._bottom_input_layout.setContentsMargins(*margins)
         if active:
             self._welcome_footer.prepare(home=self._initial_welcome_mode() == "sessions")
         else:
@@ -20555,15 +20570,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         ):
             return
         bar = self.chat_scroll_area.verticalScrollBar()
-        top = bar.value()
-        if top == 0:
+        origin = bar.value()
+        if origin == 0:
             return
+        top, bottom = reading_bounds(self, origin)
         if self._is_widget_alive(placeholder) and placeholder.isVisible():
             offset = placeholder.y() - top
             # 上沿也可能正好落在两行之间，保留下一个占位到上沿的间距。
             if -placeholder.height() < offset <= max(0, self.chat_layout.spacing()):
-                return offset
-        bottom = top + self.chat_scroll_area.viewport().height()
+                return placeholder.y() - origin
         layout = self.chat_layout
         if callable(getattr(type(layout), "message_widgets", None)):
             # 大步滚动跨过候选区时，按最新坐标重选。成员顺序由布局失效机制维护。
@@ -20579,7 +20594,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 and (y := card.y()) < bottom
                 and y + card.height() > top
             ):
-                self._viewport_reading_anchor = (card, y - top)
+                self._viewport_reading_anchor = (card, y - origin)
                 card.installEventFilter(self)
                 return
 
@@ -20592,9 +20607,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._forget_reading_offset()
             return
         bar = self.chat_scroll_area.verticalScrollBar()
-        if -offset >= card.height():
-            # 估高里的阅读点已超出真实正文，保留这条消息的最后一屏。
-            offset = -max(0, card.height() - self.chat_scroll_area.viewport().height())
+        corrected = restored_offset(self, offset, card.height())
+        if corrected != offset:
+            offset = corrected
             self._viewport_reading_anchor = (card, offset)
         target = max(0, min(bar.maximum(), card.y() - offset))
         if target != bar.value():

@@ -310,3 +310,128 @@ def test_timing_summary_only_reports_changes_larger_than_run_variation():
     assert "delta_pct" not in compare_runs(steady, [98, 99, 99, 99, 100])
     # 即使两组中心明显分离，单组极差超过 30% 时也不能认定稳定提速。
     assert "delta_pct" not in compare_runs(steady, [30, 30, 30, 30, 45])
+
+
+def test_qt_only_declares_scoped_desktop_queries_and_actions():
+    manifest = Path(__file__).parents[2] / "plugins/qt_frontend/.drifox-plugin/plugin.json"
+    grants = set(json.loads(manifest.read_text(encoding="utf-8"))["capabilities"])
+    assert grants.isdisjoint(
+        {
+            "service.extension_host:manager",
+            "service.extension_host:host",
+            "service.extension_host:host_service",
+            "service.extension_host:plugin_config_registry",
+            "service.conversation_engine:provider_registry",
+            "service.conversation_engine:context_policy_registry",
+            "service.conversation_engine:pipeline",
+            "service.conversation_engine:transport_registry",
+            "service.conversation_engine:subagent_executor_registry",
+            "service.tool_runtime:lsp_manager",
+        }
+    )
+    assert {
+        "service.extension_host:ui_catalog",
+        "service.extension_host:ui_control",
+        "service.extension_host:component_switches",
+        "service.extension_host:config_schemas",
+        "service.extension_host:mcp_sources",
+        "service.conversation_engine:provider_catalog",
+        "service.conversation_engine:context_editor",
+        "service.conversation_engine:transport_choices",
+        "service.conversation_engine:register_executor",
+        "service.conversation_engine:remove_executors",
+        "service.tool_runtime:lsp_settings",
+    } <= grants
+
+
+def test_desktop_subscription_releases_only_its_original_connection(monkeypatch):
+    from plugins.extension_host.services import desktop_plugins
+    from plugins.foundation.infra.dispatch import Channel
+
+    channel = Channel()
+    monkeypatch.setattr(desktop_plugins, "_host_service", lambda: SimpleNamespace(plugin_changed=channel))
+    calls = []
+
+    def callback(name):
+        calls.append(name)
+
+    first = desktop_plugins.subscribe(callback)
+    second = desktop_plugins.subscribe(callback)
+    first()
+    first()
+    channel.emit("updated")
+    assert calls == ["updated"]
+    second()
+    assert not channel.has_listeners()
+
+
+def test_desktop_item_filter_uses_one_snapshot_until_next_refresh(monkeypatch):
+    from plugins.extension_host.services import desktop_plugins
+
+    disabled = ["b"]
+    manager = Mock()
+    manager.is_component_enabled.return_value = True
+    manager.disabled_items.return_value = disabled
+    monkeypatch.setattr(desktop_plugins, "_manager", lambda: manager)
+    enabled = desktop_plugins.item_filter("sample", "tools")
+    disabled.append("c")
+    assert [enabled(item) for item in ("a", "b", "c")] == [True, False, True]
+    manager.is_component_enabled.assert_called_once_with("sample", "tools")
+    manager.disabled_items.assert_called_once_with("sample", "tools")
+    assert not desktop_plugins.item_filter("sample", "tools")("c")
+    manager.is_component_enabled.return_value = False
+    assert not desktop_plugins.item_filter("sample", "tools")("a")
+
+
+def test_registry_interfaces_follow_replacement_and_do_not_allow_writes(monkeypatch):
+    from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
+    from plugins.conversation_engine.services.api import _provider_catalog
+    from plugins.extension_host.registries.plugin_config_registry import PluginConfigRegistry
+    from plugins.extension_host.services.api import _config_schemas
+
+    for registry, interface in ((ProviderRegistry, _provider_catalog), (PluginConfigRegistry, _config_schemas)):
+        lookup = interface()
+        read = lookup("get")
+        for version in (1, 2):
+            current = SimpleNamespace(get=lambda name, n=version: (name, n))
+            monkeypatch.setattr(registry, "get_instance", staticmethod(lambda instance=current: instance))
+            assert read("sample") == ("sample", version)
+        for name in ("register", "get_instance", "unregister_plugin"):
+            with pytest.raises(KeyError):
+                lookup(name)
+
+
+def test_source_tracking_does_not_wait_for_ui_precompilation(monkeypatch):
+    from threading import Event
+
+    from drifox_zero.loaders import live_source
+    from plugins.extension_host import dependencies
+    from plugins.extension_host.host import PluginHostService
+    from plugins.extension_host.loaders import tool_preflight
+
+    host = PluginHostService.__new__(PluginHostService)
+    host._schedule_deferred = Mock()
+    queue = Mock()
+    monkeypatch.setattr(dependencies, "deferred_task_queue", SimpleNamespace(DeferredTaskQueue=lambda: queue))
+    tracked = Mock()
+    monkeypatch.setattr(live_source, "track_sources", tracked)
+    compiling = Event()
+    release = Event()
+
+    def prepare(roots):
+        compiling.set()
+        release.wait(5)
+
+    monkeypatch.setattr(tool_preflight, "prepare_ui_startup", prepare)
+    monkeypatch.setattr(tool_preflight, "close_compiler", Mock())
+    host._defer_non_critical_plugin_init(SimpleNamespace(iter_load_order=lambda: []))
+    worker = host._source_warmup
+    assert worker is not None
+    try:
+        assert compiling.wait(3)
+        tracked.assert_called_once_with(refresh_only=True)
+        queue.start.assert_called_once()
+    finally:
+        release.set()
+        worker.join(3)
+    assert not worker.is_alive()

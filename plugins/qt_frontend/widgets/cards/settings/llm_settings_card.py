@@ -2626,7 +2626,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             "font_size": ("排版", "界面字号", "字体大小 文字大小"),
             "chat_width": ("排版", "对话区宽度", "聊天宽度"),
             "startup_animation": ("动效", "启动动画", ""),
-            "full_intro": ("动效", "完整播放启动动画", ""),
+            "early_entry": ("动效", "就绪后提前进入主窗口", ""),
             "motion": ("动效", "始终播放动效", ""),
             "music_volume": ("主题音乐", "音量", "主题音乐 背景音乐"),
             "music_tracks": ("主题音乐", "曲目", "歌单"),
@@ -4728,9 +4728,9 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                     },
                     {
                         "type": "switch",
-                        "key": "full_intro",
-                        "title": "完整播放启动动画",
-                        "desc": "关闭时，对话窗口就绪后立即进入，启动动画随之淡出",
+                        "key": "early_entry",
+                        "title": "就绪后提前进入主窗口",
+                        "desc": "默认完整播放启动动画。开启后，窗口就绪时动画提前淡出。下次启动生效",
                     },
                     {
                         "type": "switch",
@@ -4822,7 +4822,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             "llm_font": lambda v: self._write_font(self.cfg.llm_font_family, v),
             "chat_width": lambda v: self._write_appearance_option(self.cfg.ui_chat_width, v),
             "startup_animation": lambda v: self._write_appearance_option(self.cfg.ui_startup_animation, v),
-            "full_intro": self._write_full_intro,
+            "early_entry": self._write_early_entry,
             "motion": self._write_motion,
             "music_volume": self._write_music_volume,
         }
@@ -4961,7 +4961,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                 (o["value"] for o in self._animation_options if o["value"] == self.cfg.ui_startup_animation.value),
                 "off",
             ),
-            "full_intro": bool(self.cfg.ui_full_intro.value),
+            "early_entry": bool(self.cfg.ui_early_entry.value),
             "motion": bool(self.cfg.ui_motion_always_on.value),
             "music_volume": int(self.cfg.ui_music_volume.value or 0),
             **self._track_values(),
@@ -5019,10 +5019,10 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             return
         self.cfg.set(item, str(raw), save=True)
 
-    def _write_full_intro(self, raw: str) -> None:
+    def _write_early_entry(self, raw: str) -> None:
         value = str(raw).lower() == "true"
-        if bool(self.cfg.ui_full_intro.value) != value:
-            self.cfg.set(self.cfg.ui_full_intro, value, save=True)
+        if bool(self.cfg.ui_early_entry.value) != value:
+            self.cfg.set(self.cfg.ui_early_entry, value, save=True)
 
     def _write_motion(self, raw: str) -> None:
         value = str(raw).lower() == "true"

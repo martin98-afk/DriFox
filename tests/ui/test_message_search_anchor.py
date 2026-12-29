@@ -3,7 +3,7 @@
 import sys
 
 import pytest
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import QPoint, Qt
 from PyQt5.QtGui import QImage
 
 from tests.perf.conftest import compact_output_plugin  # noqa: F401
@@ -119,7 +119,9 @@ def test_search_buttons_reach_first_message_and_collapsed_results(ui_app, qtbot,
         bar = chat._message_search_bar
         bar.input.setText("搜索")
         qtbot.waitUntil(lambda: bar.result_label.text() == "1/5" and scroll.value() == 0)
-        qtbot.waitUntil(lambda: _active_match_y(viewport) > bar.height() + 6)
+        search_bottom = viewport.mapFromGlobal(bar.mapToGlobal(QPoint(0, bar.height()))).y()
+        assert search_bottom > chat._session_bar.height() + bar.height()
+        qtbot.waitUntil(lambda: _active_match_y(viewport) > search_bottom)
 
         def step(button, number):
             qtbot.mouseClick(button, Qt.LeftButton)
@@ -139,7 +141,7 @@ def test_search_buttons_reach_first_message_and_collapsed_results(ui_app, qtbot,
         qtbot.waitUntil(lambda: scroll.value() < 1500 and 50 < _active_match_y(viewport) < 150)
         step(bar.next_button, 5)
         step(bar.next_button, 1)
-        qtbot.waitUntil(lambda: scroll.value() == 0 and bar.height() + 6 < _active_match_y(viewport) < 100)
+        qtbot.waitUntil(lambda: scroll.value() == 0 and search_bottom < _active_match_y(viewport) < search_bottom + 52)
         qtbot.mouseClick(bar.close_button, Qt.LeftButton)
         assert chat.chat_layout.contentsMargins() == original
         qtbot.waitUntil(lambda: _active_match_y(viewport) < 0)

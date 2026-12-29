@@ -6245,9 +6245,9 @@ class UIPluginRegistry:
 
     def register_subagent_executor(self, plugin_name: str, kind: str, factory) -> bool:
         """登记本 UI 插件拥有的子代理执行器，在组件卸载时自动摘除。"""
-        from .dependencies import subagent_executor_registry
+        from .dependencies import register_executor
 
-        return subagent_executor_registry.SubAgentExecutorRegistry.get_instance().register(kind, factory, plugin_name)
+        return register_executor(kind, factory, plugin_name)
 
     def reload_plugin(self, plugin_name: str, plugin_path) -> bool:
         """重新加载插件 UI（先卸载后加载）"""
@@ -6339,9 +6339,9 @@ class UIPluginRegistry:
                     call_entry(unload_ui, self)
         except Exception as e:
             logger.warning(f"[UIPluginRegistry] unload_ui 回调失败 ({plugin_name}): {e}")
-        from .dependencies import subagent_executor_registry
+        from .dependencies import remove_executors
 
-        subagent_executor_registry.SubAgentExecutorRegistry.get_instance().unregister_plugin(plugin_name)
+        remove_executors(plugin_name)
         # 清理前记录被移除的类型。新版本删掉渲染器时，已显示的块也要回到默认展示。
         self._custom_refresh.retire(k for k, v in self._content_renderers.items() if v.plugin_name == plugin_name)
         self._content_renderers = {k: v for k, v in self._content_renderers.items() if v.plugin_name != plugin_name}

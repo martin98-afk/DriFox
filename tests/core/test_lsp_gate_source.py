@@ -173,11 +173,10 @@ def test_lsp_manager_add_plugin_servers_passes_source(monkeypatch):
     # 事件循环由桩提供（真 _ensure_loop 会起 daemon 线程，测试无需）
     mgr._loop = object()
     monkeypatch.setattr(mgr, "_ensure_loop", lambda: None)
-    # 后台启动走 run_coroutine_threadsafe(client.start(), loop)，loop 是桩会抛异常
-    # → 由实现内 try/except 吞掉，不影响 from_dict 已被调用的断言
-    monkeypatch.setattr(
-        mgr_mod, "asyncio", type("A", (), {"run_coroutine_threadsafe": staticmethod(lambda *a, **k: None)})
-    )
+    # 本用例仅验证配置来源。桩接管协程后立即关闭，避免遗留未调度的启动任务。
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(mgr_mod, "asyncio", SimpleNamespace(run_coroutine_threadsafe=lambda coro, loop: coro.close()))
 
     mgr.add_plugin_servers("plug", {"s2": {"command": "c"}}, source_path="/q/.lsp.json")
     assert captured == ["/q/.lsp.json"]

@@ -135,6 +135,21 @@ def overlay_session_bar(host) -> None:
 class _ChatScrollBar(QScrollBar):
     """单屏时留下透明的滚动条位置，避免首个溢出帧压窄正文和重画图表。"""
 
+    _reading_height = 0
+
+    def set_reading_height(self, height):
+        if self._reading_height != height:
+            self._reading_height = height
+            self.setPageStep(height)
+
+    def sliderChange(self, change):
+        # QScrollArea 每次重算滚动范围时都会写入完整视口高度。翻页只跨过可读区，
+        # 否则 PageDown 或点击轨道会直接跳过被标题和输入框挡住的几行文字。
+        if change == self.SliderStepsChange and self._reading_height and self.pageStep() != self._reading_height:
+            self.setPageStep(self._reading_height)
+            return
+        super().sliderChange(change)
+
     def paintEvent(self, event):
         if self.maximum() > self.minimum():
             super().paintEvent(event)
@@ -154,7 +169,7 @@ class ChatMessageLayout(QVBoxLayout):
         self._area = area
         self._resizing_area = False
         self._members = None
-        # 聊天正文始终位于独立标题行下方。挂入滚动区之前就标出边界。
+        # 消息正文不接管标题拖拽，挂入滚动区之前就标出边界。
         container._exclude_title_drag = True
         super().__init__(container)
 
@@ -218,9 +233,7 @@ class ChatAreaModule(UIModule):
         host.chat_scroll_area.setWidgetResizable(True)
         # 右保留 6 = 滚动条等宽（原 10 使文字区右缘比左缘宽 8px，
         # 用户反馈「右侧多一点」后收敛）
-        # 顶部不留 viewport 空白：标题条已经是独立的实心一行，再留 2px
-        # 会透出窗口底色，在标题条下方形成一条白线。消息距标题条的 8px
-        # 改由 chat_layout 的 top margin 承担（原 2+6=8 不变）。
+        # 顶部不裁视口。独立模块默认留 8px，主窗装配后由 ChatViewport 计算首尾留白。
         host.chat_scroll_area.setViewportMargins(2, 0, 6, 2)
         host.chat_scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
 

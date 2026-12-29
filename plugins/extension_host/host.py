@@ -441,6 +441,12 @@ class PluginHostService:
         def preload():
             from .loaders.tool_preflight import close_compiler, prepare_ui_startup
 
+            # 先记录当前可热更新的源码。预编译可能比首窗就绪慢，不能让期间
+            # 保存的修改变成监听器的初始版本。监听器接管后由 Zero 补查差异。
+            try:
+                track_sources(refresh_only=True)
+            except Exception:
+                logger.warning("[PluginHost] 启动源码快照失败，监听接管时重试", exc_info=True)
             # 按界面装载顺序预编译，实际导入仍由主线程复核当下的源码和授权。
             try:
                 prepare_ui_startup(
@@ -455,7 +461,6 @@ class PluginHostService:
                 logger.debug("[PluginHost] 跳过启动期 UI 预编译", exc_info=True)
             finally:
                 close_compiler()
-                track_sources(refresh_only=True)
 
         self._source_warmup = threading.Thread(target=preload, daemon=True, name="plugin-source-preload")
         self._source_warmup.start()

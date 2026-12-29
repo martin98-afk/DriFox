@@ -3,21 +3,15 @@
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QMessageBox
 
-from ..dependencies import context_policy_registry
+from ..dependencies import context_editor
 
 
 def confirm_input(parent, text: str) -> bool:
-    preview = text
-    for tier in context_policy_registry.ContextPolicyRegistry.get_instance().resolve_chain("send"):
-        review = getattr(tier, "review_input", None)
-        if callable(review):
-            try:
-                preview = review(preview)
-                if not isinstance(preview, str):
-                    raise TypeError
-            except Exception:
-                QMessageBox.warning(parent, "发送前检查失败", "已取消发送，请检查流水线设置。")
-                return False
+    try:
+        preview = context_editor.review_input(text)
+    except Exception:
+        QMessageBox.warning(parent, "发送前检查失败", "已取消发送，请检查流水线设置。")
+        return False
     if preview == text:
         return True
     dialog = QMessageBox(parent)
