@@ -19597,6 +19597,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 return None
             # 历史列表只持元数据；完整记录由此次打开持有，工具参数和思考一并恢复。
             record = history.get_session_by_session_id(session_id, cache_messages=False)
+            if request is not self._pending_history_load:
+                return None
             if record is None or (not record.get("messages") and record.get("_messages_released")):
                 # 只实现基础存储契约的插件通过 get 提供完整记录；内存态已释放
                 # 消息体的记录也回存储补读。真正 0 条消息的会话（如团队新成员）
@@ -19612,6 +19614,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             messages = metadata.pop("messages", None) or []
             title = metadata.get("title") or metadata.get("name") or "历史对话"
             restored = create_session_from_record(metadata, messages, title)
+            if request is not self._pending_history_load:
+                return None
             from .widgets.ui_helpers import prepare_history_display
 
             return metadata, restored, prepare_history_display(restored, consolidated=True)
@@ -19619,7 +19623,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         def ready(result, error):
             if error:
                 logger.warning(f"[History] 后台读取会话失败 {session_id}: {error}")
-            self._history_load_ready.emit(request, result)
+            # 保留完成通知，但不要让 Qt 事件队列继续持有已经被替换的长会话。
+            self._history_load_ready.emit(request, result if request is self._pending_history_load else None)
 
         # 用户正在等待跳转，优先于排队中的上下文估算和已取消的历史请求。
         self._gen_thread_pool.start(_CtxUsageSnapshotTask(read, ready), 1)

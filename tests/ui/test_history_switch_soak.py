@@ -69,9 +69,12 @@ def test_history_switch_soak(ui_app, qtbot):
         assert len(chat._message_batch) == 2 * size
         qtbot.wait(180)
         bar = chat.chat_scroll_area.verticalScrollBar()
+        chat._mark_user_scroll_input()
         bar.setValue(bar.maximum() * 2 // 3)
         qtbot.wait(150)
         assert chat._displayed_session_id == sid
+        if size >= 32:
+            assert bar.value() < bar.maximum()
         if (step + 1) % len(sessions) == 0:
             samples.append(_snapshot(str(step + 1), start))
     _reset_to_empty_session(chat)

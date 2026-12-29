@@ -663,8 +663,9 @@ class TestMediaAndRichKinds:
             page.deleteLater()
             QApplication.processEvents()
 
-    @pytest.mark.skipif(sys.platform != "darwin", reason="macOS 原生视频输出回归")
-    def test_media_playback_keeps_macos_video_in_qt_scene(self, tmp_path, monkeypatch):
+    @pytest.mark.skipif(sys.platform not in ("darwin", "win32"), reason="原生视频输出回归")
+    @pytest.mark.parametrize("extension", ["webm", "mp4"])
+    def test_media_playback_keeps_video_in_qt_scene(self, tmp_path, monkeypatch, extension):
         from PyQt5.QtMultimediaWidgets import QGraphicsVideoItem
 
         active_outputs = []
@@ -689,13 +690,14 @@ class TestMediaAndRichKinds:
         try:
             player_view = page._media_view
             a = tmp_path / "sample.wav"
-            v = tmp_path / "sample.mp4"
+            v = tmp_path / f"sample.{extension}"
             for path in (a, v):
                 path.touch()
             for path in (a, v, a):
                 assert page.load(str(path))
                 QApplication.processEvents()
                 assert player_view._play_btn.isVisible()
+                assert not player_view.testAttribute(Qt.WA_NativeWindow)
                 QTest.mouseClick(player_view._play_btn, Qt.LeftButton)
             assert len(plays) == 3
             assert plays[0] is None

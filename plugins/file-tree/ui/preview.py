@@ -2612,6 +2612,9 @@ class _MediaPlayerView(QWidget):
         self._seeking = False
         self._player = None
         self._video_attached = False
+        self._pending_video = QTimer(self)
+        self._pending_video.setSingleShot(True)
+        self._pending_video.timeout.connect(self._set_media)
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -2625,8 +2628,8 @@ class _MediaPlayerView(QWidget):
         self._video = None
         self._video_output = None
         try:
-            if sys.platform == "darwin":
-                # AVFoundation 的 QVideoWidget 播放时会把祖先和兄弟控件转成原生 NSView。
+            if sys.platform in ("win32", "darwin"):
+                # QVideoWidget 会把祖先和兄弟控件转成原生窗口，干扰主界面的鼠标命中。
                 if QGraphicsVideoItem is not None:
                     self._video = _SceneVideoView(self._video_host)
                     self._video_output = self._video.output
@@ -2700,6 +2703,7 @@ class _MediaPlayerView(QWidget):
     def load(self, path: str, kind: str) -> None:
         self._path = path
         self._kind = kind
+        self._pending_video.stop()
         self._stopped = False
         self._error_label.setVisible(False)
         video_mode = kind == "video"
@@ -2721,14 +2725,25 @@ class _MediaPlayerView(QWidget):
             if self._video_attached != video_mode:
                 player.setVideoOutput(self._video_output if video_mode else None)
                 self._video_attached = video_mode
-            player.setMedia(QMediaContent(QUrl.fromLocalFile(path)))
+            # Windows 后端刚开始解码就同步卸载可能卡住，合并同一轮事件里的视频切换。
+            if video_mode and sys.platform == "win32":
+                self._pending_video.start(0)
+            else:
+                self._set_media()
         except Exception as e:  # noqa: BLE001
             self._show_error(f"媒体加载失败：{e}")
             return
         self._set_icons()
 
+    def _set_media(self) -> None:
+        try:
+            self._player.setMedia(QMediaContent(QUrl.fromLocalFile(self._path)))
+        except Exception as e:  # noqa: BLE001
+            self._show_error(f"媒体加载失败：{e}")
+
     def stop(self) -> None:
         """停止并卸下媒体（释放解码器/音频缓冲）；再次显示时重新 setMedia"""
+        self._pending_video.stop()
         if self._player is not None:
             try:
                 self._player.stop()
