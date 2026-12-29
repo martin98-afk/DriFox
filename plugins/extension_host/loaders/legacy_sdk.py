@@ -7,11 +7,14 @@ import importlib.util
 import sys
 from importlib.machinery import PathFinder, SourceFileLoader
 from pathlib import Path
+from threading import RLock
 from types import MappingProxyType, ModuleType, SimpleNamespace
+from weakref import ref
 
 from drifox_zero import sdk
 from drifox_zero.distribution import root
 from drifox_zero.kernel import KNOWN_COMPONENTS
+from drifox_zero.loaders._source_file import read_source
 
 from .. import dependencies as deps
 
@@ -151,13 +154,15 @@ def _member(owner, path, key):
     raise AttributeError(key)
 
 
-def _local_importlib(directory):
+def _local_importlib(directory, consumer):
     """兼容插件用 spec_from_file_location 加载自己目录中的独立文件。"""
 
     def spec_from_file_location(name, location=None, **options):
         spec = importlib.util.spec_from_file_location(name, location, **options)
         if spec and spec.origin and type(spec.loader) is SourceFileLoader:
-            if Path(spec.origin).resolve().is_relative_to(directory):
+            source = Path(spec.origin).resolve()
+            if source.is_relative_to(directory):
+                _helpers.observe(directory, source.relative_to(directory).parts[0], consumer)
                 spec.loader = _HelperLoader(name, spec.origin, directory)
         return spec
 
@@ -168,7 +173,7 @@ def _local_importlib(directory):
     return lib
 
 
-def _importer(directory, original):
+def _importer(directory, original, consumer):
     owner = directory.name
     local_lib = None
 
@@ -184,23 +189,29 @@ def _importer(directory, original):
                     return SimpleNamespace(plugins=SimpleNamespace(sdk=module))
                 raise ModuleNotFoundError(name, name=name)
             return module
+        if not level and isinstance(name, str) and _helpers.packages:
+            package = name.partition(".")[0]
+            if directory in _helpers.packages.get(package, ()):
+                # 首次导入语法错误时也保留路由，修好辅助包即可重试入口。
+                _helpers.observe(directory, package, consumer)
         imported = original(name, globals, locals, fromlist, level)
         if not level and name in ("importlib", "importlib.util"):
             nonlocal local_lib
             if local_lib is None:
-                local_lib = _local_importlib(directory)
+                local_lib = _local_importlib(directory, consumer)
             return local_lib.util if name == "importlib.util" and fromlist else local_lib
         return imported
 
     return load
 
 
-def _bind(module, directory):
+def _bind(module, directory, source):
     namespace = module.__dict__
     original = namespace.get("__builtins__", vars(builtins))
     if isinstance(original, ModuleType):
         original = vars(original)
-    namespace["__builtins__"] = {**original, "__import__": _importer(directory, original["__import__"])}
+    consumer = source.relative_to(directory).parts[0].lower()
+    namespace["__builtins__"] = {**original, "__import__": _importer(directory, original["__import__"], consumer)}
 
 
 class _HelperLoader(SourceFileLoader):
@@ -212,8 +223,14 @@ class _HelperLoader(SourceFileLoader):
         source = Path(self.path).resolve(strict=True)
         if not source.is_relative_to(self.directory):
             raise ImportError("辅助模块已移出所属插件")
-        _bind(module, self.directory)
-        super().exec_module(module)
+        from .tool_preflight import take_child_code
+
+        _bind(module, self.directory, source)
+        # 辅助包与入口一样直接编译当前源码，避免同秒、同长度保存命中旧 pyc。
+        data = read_source(source, confined=True)
+        _helpers.remember(self.directory, source.relative_to(self.directory).parts[0], self.name, module)
+        code = take_child_code(source, data) or self.source_to_code(data, self.path)
+        exec(code, vars(module))
 
 
 class _Helpers:
@@ -221,6 +238,130 @@ class _Helpers:
 
     def __init__(self):
         self.packages = {}
+        self.lock = RLock()
+        self.consumers = {}
+        self.members = {}
+        self.dirty = {}
+        self.candidates = {}
+
+    def observe(self, directory, source, consumer):
+        source = source.lower()
+        if source in KNOWN_COMPONENTS or source == consumer or source in {"deps", "tests"}:
+            return
+        with self.lock:
+            if directory in _tracked:
+                self.consumers.setdefault(directory, {}).setdefault(source, set()).add(consumer)
+
+    def remember(self, directory, source, name, module):
+        if source.lower() not in KNOWN_COMPONENTS and sys.modules.get(name) is module:
+            with self.lock:
+                if directory in _tracked:
+                    self.members.setdefault(directory, {}).setdefault(source.lower(), {})[name] = ref(module)
+
+    def routes(self, directory):
+        """跟随辅助包之间的导入。只把名称快照交给文件监听器，不持有入口或插件对象。"""
+        with self.lock:
+            edges = self.consumers.get(directory, {})
+            return {key: self._dependents(edges, key) & KNOWN_COMPONENTS for key in edges}
+
+    @staticmethod
+    def _dependents(edges, source):
+        seen, todo = set(), [source]
+        while todo:
+            current = todo.pop()
+            if current not in seen:
+                seen.add(current)
+                todo.extend(edges.get(current, ()))
+        return seen
+
+    def mark_all(self, directory):
+        """主动重载没有文件通知。等到消费组件实际发布时再清除共享模块。"""
+        with self.lock:
+            for source, parts in self.routes(directory).items():
+                if parts:
+                    self.dirty.setdefault(directory, {})[source] = parts
+
+    def mark(self, directory, group, components):
+        from .tool_preflight import _MAX_FILES, _prepare_child
+
+        with self.lock:
+            edges = self.consumers.get(directory)
+            if not edges:
+                return
+            files = {}
+            for part in components:
+                for kind, filename in group[part]:
+                    path = Path(filename)
+                    if path.suffix.lower() != ".py" or not path.is_relative_to(directory) or ".." in path.parts:
+                        continue
+                    source = path.relative_to(directory).parts
+                    if source and source[0].lower() in edges:
+                        key = source[0].lower()
+                        dirty = self.dirty.setdefault(directory, {})
+                        dirty[key] = dirty.get(key, set()) | {part}
+                        if kind != 3 and len(files) < _MAX_FILES:
+                            files[path] = key
+            if files:
+                pending = self.candidates.setdefault(directory, {})
+                for path, key in files.items():
+                    if len(pending) < _MAX_FILES:
+                        pending[path] = key
+        # 磁盘和编译器不持有路由锁。候选被淘汰时仍由实际导入复核。
+        for path in files:
+            try:
+                _prepare_child(path, directory)
+            except Exception:
+                continue
+
+    def refresh(self, directory, component):
+        # 只检查本组件收到的保存。一个辅助包有错时，独立组件仍可发布。
+        with self.lock:
+            dirty = self.dirty.get(directory)
+            if not dirty:
+                return False
+            changes = {key: parts for key, parts in dirty.items() if component in parts}
+            if not changes:
+                return False
+            pending = self.candidates.get(directory, {})
+            files = [path for path, key in pending.items() if key in changes]
+        from .tool_preflight import check_child_syntax
+
+        for path in files:
+            check_child_syntax(path)
+        with self.lock:
+            for key, parts in changes.items():
+                # 检查期间可能有下一次保存，不能把下一批的请求一同消费。
+                if dirty.get(key) is parts:
+                    dirty.pop(key)
+                    for path in files:
+                        if pending.get(path) == key:
+                            pending.pop(path)
+        self.invalidate(directory, changes)
+        return True
+
+    def invalidate(self, directory, changed=(), *, release=False):
+        """仅在主线程装载前摘除本包及其导入方。旧实例和正在执行的调用保留原来的引用。"""
+        removed = []
+        with self.lock:
+            edges = self.consumers.get(directory, {})
+            members = self.members.get(directory, {})
+            targets = set(members) if release else set()
+            for source in changed:
+                targets.update(self._dependents(edges, source))
+            for source in targets:
+                for name, reference in members.pop(source, {}).items():
+                    module = reference()
+                    if module is not None and sys.modules.get(name) is module:
+                        sys.modules.pop(name, None)
+                        removed.append(name)
+            if release:
+                self.candidates.pop(directory, None)
+                self.dirty.pop(directory, None)
+                self.members.pop(directory, None)
+                self.consumers.pop(directory, None)
+        if removed:
+            importlib.invalidate_caches()
+        return removed
 
     def find_spec(self, fullname, path=None, target=None):
         names = self.packages.get(fullname.partition(".")[0])
@@ -246,16 +387,23 @@ class _Helpers:
             sys.meta_path.insert(sys.meta_path.index(PathFinder), self)
 
     def release(self, owner):
+        with self.lock:
+            for directory in set(self.members) | set(self.consumers):
+                if directory.name == owner:
+                    self.invalidate(directory, release=True)
         for name, directories in tuple(self.packages.items()):
             remaining = frozenset(d for d in directories if d.name != owner)
             if remaining:
                 self.packages[name] = remaining
             else:
                 self.packages.pop(name, None)
-        if not self.packages:
-            self.close()
+        if not self.packages and self in sys.meta_path:
+            sys.meta_path.remove(self)
 
     def close(self):
+        with self.lock:
+            for directory in set(self.members) | set(self.consumers):
+                self.invalidate(directory, release=True)
         if self in sys.meta_path:
             sys.meta_path.remove(self)
         self.packages.clear()
@@ -273,9 +421,9 @@ def bind_imports(module, directory):
     if directory.parent != (Path(deps.base_paths.get_app_data_dir()) / "plugins").resolve():
         return
     source = getattr(module, "__file__", None)
-    if not source or not Path(source).resolve().is_relative_to(directory):
+    if not source or not (source := Path(source).resolve()).is_relative_to(directory):
         return
-    _bind(module, directory)
+    _bind(module, directory, source)
     if directory not in _tracked:
         _helpers.add(directory)
         _tracked.add(directory)

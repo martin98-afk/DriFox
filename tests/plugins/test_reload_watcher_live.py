@@ -344,6 +344,65 @@ def test_watcher_recovers_after_native_failure_and_checks_gap(plugin_reload_host
         svc._stop_plugin_watcher()
 
 
+def test_watcher_replays_community_tool_saved_while_disconnected(plugin_reload_host, monkeypatch, qtbot):
+    from drifox_zero.loaders import live_source
+
+    pm, svc = plugin_reload_host
+    name = "gap-tool"
+    root = pm._SYSTEM_PLUGIN_DIR / name
+    manifest = root / ".drifox-plugin/plugin.json"
+    tool = root / "tools/probe.py"
+    ignored = root / "deps/vendor.py"
+    manifest.parent.mkdir(parents=True)
+    tool.parent.mkdir()
+    ignored.parent.mkdir()
+    write_text_keep_eol(manifest, '{"name":"gap-tool","api_version":2,"capabilities":[]}')
+    source = (
+        "def register(registry):\n"
+        "    registry.register('gap_probe', {'description': 'probe', 'parameters': "
+        "{'type': 'object', 'properties': {}}}, impl=lambda: VERSION, danger='safe')\n"
+    )
+    write_text_keep_eol(tool, source + "VERSION = 1\n")
+    registry = ToolRegistry()
+    watcher = plugin_tool_loader.PluginToolWatcher(registry, roots=[pm._SYSTEM_PLUGIN_DIR])
+    monkeypatch.setattr(plugin_tool_loader, "ensure_plugin_tool_watcher", lambda: watcher)
+    monkeypatch.setattr(live_source, "missed_changes", set)
+    active = threading.Event()
+    calls, batches = [], []
+    dispatch = svc._dispatch_watcher_changes
+
+    def observe(events, index):
+        batches.append(set(events))
+        dispatch(events, index)
+
+    def interrupted(*roots, stop_event, **kwargs):
+        calls.append(roots)
+        assert active.wait(3)
+        if len(calls) == 1:
+            yield set()
+            raise OSError("模拟社区插件保存前中断")
+        write_text_keep_eol(tool, source + "VERSION = 2\n")
+        write_text_keep_eol(ignored, "VERSION = 3\n")
+        yield set()
+        stop_event.wait(6)
+
+    monkeypatch.setattr(svc, "_dispatch_watcher_changes", observe)
+    monkeypatch.setattr(watchfiles, "watch", interrupted)
+    svc._watcher_suppress_refs = 0
+    svc._suppress_watcher_until = 0.0
+    try:
+        assert svc._do_single_reload(name, "tools")["tools"]
+        assert registry.get("gap_probe").impl() == 1
+        svc._start_plugin_watcher()
+        svc._watcher_baseline_until = 0
+        active.set()
+        qtbot.waitUntil(lambda: registry.get("gap_probe").impl() == 2, timeout=5000)
+        assert batches == [{(2, str(tool))}]
+    finally:
+        svc._stop_plugin_watcher()
+        watcher.unload_plugin(name)
+
+
 def test_watcher_repeated_open_failure_backs_off_until_cancelled():
     from plugins.extension_host.host import _watch_batches
 

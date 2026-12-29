@@ -1,0 +1,88 @@
+"""原生 Markdown 流式稳定前缀、回收和语法高亮预算。"""
+
+import pytest
+
+from plugins.qt_frontend.widgets import markdown_block_viewer as viewer
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        ["\n\n标题\n", "```py\n1\n```", "多了字\n", "```  ", "\n\n正文", "中文🦊"],
+        ["\t```c++\n", "a\n\t``` \t\n", "  ```\nx\n  ```\n", "下一段"],
+        ["a\n\n```x\n1\n```\n", "\n\n|键|值|\n|-|-|\n|a|b|\n", "x < y", "\n<think>abc</think>"],
+        ["```\n", "```\n", "```java\n", "x\r\n```\r", "\n```\n\n", "<tool>\nname: read\nresult: ok\n</tool>"],
+        ["   ", "```\n", "   ```\n\n", "   ```\n", "未闭合"],
+    ],
+)
+def test_stream_matches_whole_document(qapp, chunks):
+    previous = ""
+    state = None
+    for part in chunks:
+        text = previous + part
+        blocks, state = viewer._parse_viewer_blocks(text, previous, state)
+        assert blocks == viewer.parse_blocks(text)
+        blocks.append({"type": "tool_streaming"})
+        previous = text
+    replaced = "新开头\n```py\n0\n```\n"
+    blocks, state = viewer._parse_viewer_blocks(replaced, previous, state)
+    assert blocks == viewer.parse_blocks(replaced)
+
+
+def test_closed_code_is_only_reused_with_matching_style(qapp, monkeypatch):
+    first = "标题\n```python\n1\n```\n"
+    blocks, state = viewer._parse_viewer_blocks(first, "", None)
+    next_blocks, state = viewer._parse_viewer_blocks(first + "下一段", first, state)
+    assert next_blocks[1] is blocks[1]
+    monkeypatch.setattr(viewer, "_config_fingerprint", lambda: "changed")
+    changed, _ = viewer._parse_viewer_blocks(first + "下一段", first + "下一段", state)
+    assert changed[1] is not blocks[1]
+    assert changed == viewer.parse_blocks(first + "下一段")
+
+
+def test_cleanup_stops_queued_work(qtbot):
+    view = viewer.MarkdownBlockViewer()
+    qtbot.addWidget(view)
+    view._streaming = False
+    view.set_markdown("中文说明\n```py\nprint(0)\n```\n\n" * 200)
+    assert view.paged_render_pending()
+    view._render_timer.start(0)
+    view._lazy_markdown_cb = lambda: "late"
+    view._append_text_incremental("late")
+    view.cleanup()
+    view.cleanup()
+    assert not any(timer.isActive() for timer in (view._page_timer, view._render_timer, view._incr_timer))
+    assert not view._page_md and not view.paged_render_pending()
+    assert view._lazy_markdown_cb is None
+    qtbot.wait(10)
+    assert not view._widgets
+
+
+def test_highlight_budget_counts_wide_strings():
+    cache = viewer._CODE_HIGHLIGHT_CACHE
+    cache.clear()
+    try:
+        for i in range(64):
+            cache[(str(i), "py", "friendly")] = "🦊" * 100_000 + str(i)
+        assert 0 < cache._used_bytes <= 2 * 1024 * 1024
+        assert ("0", "py", "friendly") not in cache
+        assert cache[("63", "py", "friendly")].endswith("63")
+    finally:
+        cache.clear()
+
+
+def test_stream_and_full_render_identical_pixels(qtbot):
+    streamed, complete = viewer.MarkdownBlockViewer(), viewer.MarkdownBlockViewer()
+    for view in (streamed, complete):
+        qtbot.addWidget(view)
+        view.resize(680, 520)
+        view.show()
+    text = "标题 **中文**\n\n```python\nprint(123)\n```\n\n第二段\n\n```js\nlet a = 1;\n```\n末尾"
+    for end in range(7, len(text), 7):
+        streamed.set_markdown(text[:end])
+    for view in (streamed, complete):
+        view.set_markdown(text)
+        view.finish_streaming()
+    qtbot.wait(80)
+    assert len(complete._widgets) == len(streamed._widgets) == 5
+    assert streamed.grab().toImage() == complete.grab().toImage()

@@ -63,10 +63,74 @@ def test_old_revision_and_duplicates_use_independent_objects(store):  # noqa: F8
     assert rows[-1]["arguments"] == {"index": 1}
 
 
-def test_missing_object_does_not_silently_leave_a_hole(store):  # noqa: F811
+@pytest.mark.parametrize("full", [False, True])
+def test_missing_object_does_not_silently_leave_a_hole(store, full):  # noqa: F811
     conn, head = _snapshot(store, "missing", _messages(450))
     packed = message_log.packed_refs(conn, "missing", head)
-    conn.execute("DELETE FROM session_message_objects WHERE session_id=? AND digest=?", ("missing", message_log.digest_at(packed, 200)))
-    assert message_log._read_dense_snapshot(conn, "missing", packed, 3) is None
+    conn.execute(
+        "DELETE FROM session_message_objects WHERE session_id=? AND digest=?",
+        ("missing", message_log.digest_at(packed, 200)),
+    )
+    assert message_log._read_dense_snapshot(conn, "missing", packed, 3, full) is None
     with pytest.raises(KeyError):
-        message_log.read_messages(conn, "missing", head, 3, full=True)
+        message_log.read_messages(conn, "missing", head, 3, full=full)
+
+
+@pytest.mark.parametrize("keep", [1, 3, 5, 8])
+def test_compaction_preserves_repeated_refs_across_batches(store, keep):  # noqa: F811
+    original = _messages(802)
+    repeated = [original[1]] * 403
+    versions = [
+        original,
+        original[:-2],
+        [*repeated, *original[10:]],
+        original[4:],
+        [*original[4:], *repeated],
+    ]
+    conn, head = _snapshot(store, "versions", versions[0])
+    for version in versions[1:]:
+        conn, head = _snapshot(store, "versions", version)
+    assert head == len(versions)
+    expected = [message_log.replay(conn, "versions", i) for i in range(max(1, head - keep + 1), head + 1)]
+    with store._db.atomic_write() as tx:
+        message_log.compact_session(tx, "versions", head, keep=keep)
+    for i, refs in enumerate(expected, 1):
+        assert message_log.replay(conn, "versions", i) == refs
+    rows = conn.execute("SELECT digest FROM session_message_objects WHERE session_id='versions'")
+    assert {row[0] for row in rows} == set().union(*expected)
+
+
+def test_compaction_validates_every_revision_before_replacing_history(store):  # noqa: F811
+    conn, head = _snapshot(store, "gap", _messages(3))
+    with pytest.raises(ValueError, match="缺失"):
+        message_log.compact_session(conn, "gap", head + 1, keep=1)
+    assert len(message_log.replay(conn, "gap", head)) == 3
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_dense_repeated_message_across_recent_boundary(store, monkeypatch, full):  # noqa: F811
+    original = _messages(802)
+    original[798] = original[800] = original[801] = original[1]
+    conn, head = _snapshot(store, "same", original)
+    packed = message_log.packed_refs(conn, "same", head)
+    rows = message_log._read_dense_snapshot(conn, "same", packed, 3, full)
+    assert rows is not None
+    monkeypatch.setattr(message_log, "_read_dense_snapshot", lambda *args: None)
+    assert rows == message_log.read_messages(conn, "same", head, 3, full=full)
+    assert rows[798]["_x_idx"] == 798 and ("_x_ref" in rows[798]) is not full
+    rows[800]["arguments"]["index"] = -1
+    assert rows[801]["arguments"]["index"] == 1
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_tail_replacement_skips_stale_snapshot_and_reuses_previous_object(store, monkeypatch, full):  # noqa: F811
+    original = _messages(802)
+    conn, head = _snapshot(store, "tail", original)
+    old = message_log.replay(conn, "tail", head)
+    original[-1] = original[1]
+    _, head = _snapshot(store, "tail", original)
+    assert message_log.replay(conn, "tail", head) == [*old[:-1], old[1]]
+    monkeypatch.setattr(message_log, "_read_dense_snapshot", lambda *args: pytest.fail("已知存在旧对象"))
+    rows = message_log.read_messages(conn, "tail", head, 3, full=full)
+    assert rows[-1] == original[1]
+    assert ("arguments" in rows[1]) is full

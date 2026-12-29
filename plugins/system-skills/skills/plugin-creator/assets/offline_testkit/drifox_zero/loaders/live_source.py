@@ -11,10 +11,10 @@ import re
 import sys
 import time
 import types
-import zlib
 from collections import Counter
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 from enum import EnumType
+from functools import lru_cache
 from dataclasses import dataclass
 from importlib.machinery import PathFinder, SourceFileLoader
 from importlib.util import cache_from_source, decode_source, resolve_name, spec_from_file_location
@@ -24,6 +24,7 @@ from weakref import ReferenceType, WeakKeyDictionary, ref
 
 from drifox_zero.distribution import bundled, root, trusted_path
 from drifox_zero.loaders._source_file import read_source as _read_source
+from drifox_zero.loaders._source_snapshot import matches_source, pack_source, unpack_source
 
 logger = logging.getLogger(__name__)
 _lock = RLock()
@@ -70,7 +71,7 @@ def source_revision(name: str, relative: str) -> dict:
         generation = _receipts.get(name, {}).get("generation", 0)
     if snapshot is None:
         return {"file": relative, "state": "untracked", "generation": generation}
-    source = zlib.decompress(snapshot)
+    source = unpack_source(snapshot)
     published = sha256(source).hexdigest()
     disk = None
     try:
@@ -218,7 +219,7 @@ def track(name: str, directory: Path, *, epoch=None) -> None:
                 path = path.resolve()
                 if not path.is_relative_to(directory) or path in _sources:
                     continue
-                data = zlib.compress(_read_source(path), 1)
+                data = pack_source(_read_source(path))
                 with _lock:
                     if epoch is not _epoch:
                         return
@@ -233,7 +234,7 @@ class _TurnSource(SourceFileLoader):
         self.snapshot = snapshot
 
     def get_code(self, fullname):
-        return self.source_to_code(zlib.decompress(self.snapshot), self.path)
+        return self.source_to_code(unpack_source(self.snapshot), self.path)
 
 
 class _TurnFinder:
@@ -281,8 +282,7 @@ def _source_changed(path: Path, previous: bytes) -> bool:
         if not path.is_file() or path.is_symlink():
             return True
         raise
-    # 通常两版等长。限制初始分配，避免新文件突然变大时为旧快照预留同等空间。
-    return current != zlib.decompress(previous, bufsize=min(len(current), _MAX_BYTES))
+    return not matches_source(previous, current)
 
 
 def missed_changes() -> set[Path]:
@@ -572,7 +572,7 @@ def _install(item, value, undo):
     if type(value) in (classmethod, staticmethod) and isinstance(item.after, _functions):
         added[name] = (type(value), ref(value.__func__))
     else:
-        added[name] = ref(value) if isinstance(value, (types.FunctionType, type)) else value
+        added[name] = ref(value) if isinstance(value, (types.FunctionType, type, _LRU_TYPE)) else value
 
 
 def _private_declaration(name, node, *, member):
@@ -595,8 +595,12 @@ def _original_binding(item):
         code = getattr(current, "__drifox_dispatch__", current).__code__
         return code.co_qualname == name and Path(code.co_filename) == Path(item.module.__file__)
     node = item.before.value
-    if isinstance(node, ast.Dict) and not node.keys:
-        return name.endswith("_CACHE") and type(current) is dict and not current
+    if isinstance(node, ast.Dict) and name.endswith(("_CACHE", "_MEMO")):
+        if type(current) is not dict or not all(
+            type(k) is str and type(v) in (str, int, bool, type(None)) for k, v in current.items()
+        ):
+            return False
+        return current == ast.literal_eval(node)
     if type(current) not in (int, float, str, bool, bytes, complex, type(None), re.Pattern):
         return False
     expected = _declaration(item.module, node, name)
@@ -684,7 +688,7 @@ def _ensure_local_import(node, directory, snapshots, undo, visiting):
     if target in visiting or len(visiting) >= 32:
         raise ValueError("辅助模块存在循环或依赖过深")
     # 复用已有的静态差分、跨插件检查及函数/常量构造。绝不 exec 模块体。
-    source = zlib.decompress(snapshot)
+    source = unpack_source(snapshot)
     tree = ast.parse(source, str(path))
     for stmt in tree.body:
         if isinstance(stmt, ast.ImportFrom) and stmt.module == "__future__":
@@ -775,23 +779,6 @@ def _diff(module_name, package, before, after, parents=(), *, lines=None):
                     f"移除的导入仍在使用 {change.name}", "import_in_use", getattr(change.before, "lineno", None)
                 )
             yield change
-    # 一次扫描核对所有撤回的私有声明。类属性还可能通过 self、cls 或类名读取。
-    removed = {
-        key[0] for key in old.keys() - new.keys() if _private_declaration(key[0], old[key], member=bool(parents))
-    }
-    if removed:
-        for stmt in after:
-            for ref_node in ast.walk(stmt):
-                if isinstance(ref_node, ast.Name):
-                    used = ref_node.id
-                elif isinstance(ref_node, ast.Attribute):
-                    used = ref_node.attr
-                elif isinstance(ref_node, ast.Constant) and type(ref_node.value) is str:
-                    used = ref_node.value
-                else:
-                    continue
-                if used in removed:
-                    raise _StructureRejected(f"移除的私有声明仍在使用 {used}", "definition_in_use", ref_node.lineno)
     for key in old:
         if key in new:
             continue
@@ -851,6 +838,8 @@ def _literal(value):
     """允许声明值更新，禁止把可变的运行时缓存重置成初始状态。"""
     if isinstance(value, ast.BinOp) and (operation := _ARITHMETIC.get(type(value.op))):
         # 只接受有界的内置数值，不能借重载运算符调用插件代码或构造大字符串。
+        if isinstance(value.right, ast.Constant) and type(value.right.value) is complex:
+            return ast.literal_eval(value)
         left, right = _literal(value.left), _literal(value.right)
         if all(type(v) is float or type(v) is int and v.bit_length() <= 256 for v in (left, right)):
             try:
@@ -867,7 +856,7 @@ def _literal(value):
     return result
 
 
-def _signature(code, *, extra_keywords=0):
+def _signature(code, *, extra_keywords=0, extra_args=0):
     # 已连接的槽和已保存的回调仍按旧的调用约定使用参数。
     flags = (
         inspect.CO_VARARGS
@@ -877,11 +866,11 @@ def _signature(code, *, extra_keywords=0):
         | inspect.CO_ASYNC_GENERATOR
     )
     return (
-        code.co_argcount,
+        code.co_argcount - extra_args,
         code.co_posonlyargcount,
         code.co_kwonlyargcount - extra_keywords,
         code.co_flags & flags,
-        code.co_varnames[code.co_posonlyargcount : code.co_argcount + code.co_kwonlyargcount - extra_keywords],
+        code.co_varnames[code.co_posonlyargcount : code.co_argcount + code.co_kwonlyargcount - extra_keywords - extra_args],
     )
 
 
@@ -1019,7 +1008,7 @@ def _structural_edits(module, plan, options):
     def classes(data):
         return {n.name: n for n in ast.parse(data).body if isinstance(n, ast.ClassDef) and n.name in targets}
 
-    old, new = classes(zlib.decompress(plan.previous)), classes(plan.source)
+    old, new = classes(unpack_source(plan.previous)), classes(plan.source)
     edits = []
     for edit in plan.edits:
         if not edit.parents or edit.parents[0] not in targets:
@@ -1030,6 +1019,40 @@ def _structural_edits(module, plan, options):
             node = new.pop(key)
             edits.append(_Edit((), key, old[key], node))
     return edits
+
+
+def _tuple_field_type(node, module):
+    """手工还原内置类型标注，不执行模块自定义的下标运算或延迟注解。"""
+    if isinstance(node, ast.Name):
+        import builtins
+
+        if node.id in {"str", "bytes", "bool", "int", "float", "object", "list", "dict", "tuple", "set", "frozenset"}:
+            value = vars(builtins)[node.id]
+            if vars(module).get(node.id, value) is value:
+                return value
+    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+        base = _tuple_field_type(node.value, module)
+        if base in (list, dict, tuple, set, frozenset):
+            args = node.slice.elts if isinstance(node.slice, ast.Tuple) else (node.slice,)
+            return types.GenericAlias(base, tuple(_tuple_field_type(arg, module) for arg in args))
+    raise ValueError("新增元组字段只支持未遮蔽的内置类型标注")
+
+
+def _new_tuple(item, undo):
+    from typing import NamedTuple
+
+    node = item.after
+    fields = []
+    doc, body = _doc(node.body)
+    for stmt in body:
+        if not isinstance(stmt, ast.AnnAssign) or not stmt.simple or stmt.value is not None:
+            raise ValueError("新增 NamedTuple 只支持无默认值的字段声明")
+        fields.append((stmt.target.id, _tuple_field_type(stmt.annotation, item.module)))
+    result = NamedTuple(node.name, fields)
+    result.__module__ = item.module.__name__
+    if doc is not None:
+        result.__doc__ = _doc_value(doc)
+    _install(item, result, undo)
 
 
 def _new_type(item, codes, undo):
@@ -1046,6 +1069,10 @@ def _new_type(item, codes, undo):
         raise ValueError(f"不能在线创建该类型 {node.name}")
     base = object if plain else vars(module).get(node.bases[0].id)
     if not plain and not _registered(base, allowed):
+        from typing import NamedTuple
+
+        if base is NamedTuple and item.before is None:
+            return _new_tuple(item, undo)
         raise ValueError(f"新类型的基类未登记 {node.name}")
     if item.before is not None:
         previous = item.previous_type
@@ -1102,6 +1129,60 @@ def _new_type(item, codes, undo):
     _install(item, namespace[node.name], undo)
 
 
+_LRU_TYPE = type(lru_cache()(lambda: None))
+
+
+def _cache_decorator(item, node):
+    """缓存工厂只允许标准库或本插件清单登记的原函数，只传入有界整数。"""
+    if item.owner is not item.module or not isinstance(node, ast.FunctionDef) or len(node.decorator_list) != 1:
+        return None
+    call = node.decorator_list[0]
+    if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or call.args:
+        return None
+    factory = vars(item.module).get(call.func.id)
+    if factory is lru_cache:
+        keys = {"maxsize"}
+    elif type(factory) is types.FunctionType and isinstance(factory.__module__, str):
+        plugin = item.module.__name__.split(".")[1]
+        options = bundled()[plugin]["system_services"]
+        origin = f"{factory.__module__}:{factory.__name__}"
+        source = sys.modules.get(factory.__module__)
+        if (
+            not factory.__module__.startswith(f"plugins.{plugin}.")
+            or origin not in options.get("live_cache_decorators", ())
+            or type(source) is not types.ModuleType
+            or vars(source).get(factory.__name__) is not factory
+        ):
+            return None
+        keys = {"maxsize", "max_bytes"}
+    else:
+        return None
+    if {arg.arg for arg in call.keywords} != keys:
+        return None
+    options = {arg.arg: _literal(arg.value) for arg in call.keywords}
+    for key, value in options.items():
+        limit = 65536 if key == "maxsize" else 64 * 1024 * 1024
+        if type(value) is not int or not 0 <= value <= limit:
+            raise ValueError(f"缓存参数无效 {key}")
+    return factory, options
+
+
+def _cache_clear(item, fn):
+    if type(fn) is _LRU_TYPE:
+        return fn.cache_clear
+    if type(fn) is types.FunctionType and "cache_clear" in vars(fn):
+        binding = _cache_decorator(item, item.before)
+        clear = vars(fn)["cache_clear"]
+        if (
+            binding
+            and binding[0] is not lru_cache
+            and type(clear) is types.FunctionType
+            and clear.__globals__ is fn.__globals__ is binding[0].__globals__
+        ):
+            return clear
+    return None
+
+
 def _replace(item: Change, codes, undo, *, previous_globals=None):
     owner, name, before, after = item.owner, item.name, item.before, item.after
     if isinstance(after, ast.ClassDef):
@@ -1146,6 +1227,9 @@ def _replace(item: Change, codes, undo, *, previous_globals=None):
     if isinstance(after, (ast.Assign, ast.AnnAssign)):
         if name.startswith("__") or after.value is None:
             raise ValueError(f"不可在线更换描述符 {name}")
+        # 只改类型标注时保留同一个运行中缓存或锁，不重新执行右侧表达式。
+        if isinstance(before, (ast.Assign, ast.AnnAssign)) and before.value and ast.compare(before.value, after.value):
+            return
         if before is None and owner is item.module and isinstance(after.value, ast.Call):
             from drifox_zero.application import _Link, link
 
@@ -1180,8 +1264,11 @@ def _replace(item: Change, codes, undo, *, previous_globals=None):
     # 同一属性的 getter 和 setter 有相同的限定名。用声明行区分，包含装饰器起始行。
     first = after.decorator_list[0].lineno if after.decorator_list else after.lineno
     code = codes[qualname, first]
+    cache = None
+    if after.decorator_list and (before is None or not before.decorator_list):
+        cache = _cache_decorator(item, after)
     if before is None:
-        wrapper = None
+        wrapper = cache[0](**cache[1]) if cache else None
         if len(after.decorator_list) == 1 and isinstance(decorator := after.decorator_list[0], ast.Name):
             local = vars(item.module)
             if isinstance(owner, type) and decorator.id not in vars(owner) and decorator.id not in local:
@@ -1199,9 +1286,20 @@ def _replace(item: Change, codes, undo, *, previous_globals=None):
         reference = fn = types.FunctionType(code, vars(item.module), name, closure=closure)
         _install(item, wrapper(fn) if wrapper else fn, undo)
     else:
-        if type(before) is not type(after) or not _same(before.decorator_list, after.decorator_list):
-            raise ValueError(f"方法类型或装饰器发生变化 {qualname}")
         fn = vars(owner)[name]
+        unwrap_cache = False
+        if type(before) is not type(after):
+            raise ValueError(f"方法类型发生变化 {qualname}")
+        if not _same(before.decorator_list, after.decorator_list):
+            unwrap_cache = (
+                not after.decorator_list
+                and owner is item.module
+                and type(fn) in (types.FunctionType, _LRU_TYPE)
+                and vars(fn).get("__drifox_added_cache__") is True
+                and _cache_clear(item, fn) is not None
+            )
+            if not (name.startswith("_") and previous_globals is None and (cache or unwrap_cache)):
+                raise ValueError(f"方法装饰器发生变化 {qualname}")
         if isinstance(fn, (classmethod, staticmethod)):
             fn = fn.__func__
         if isinstance(fn, property):
@@ -1209,6 +1307,13 @@ def _replace(item: Change, codes, undo, *, previous_globals=None):
             if key is None:
                 raise ValueError(f"无法识别属性 {qualname}")
             fn = {"setter": fn.fset, "deleter": fn.fdel}.get(key[1], fn.fget)
+        if before.decorator_list and (clear := _cache_clear(item, fn)) is not None:
+            if previous_globals is not None:
+                raise ValueError(f"会话存续时不能跨版本共用函数缓存 {qualname}")
+            # 试载和回滚都可能调用同一参数，不能把候选结果留给旧代码。
+            undo.callback(clear)
+            undo.after_commit(clear)
+            clear()
         fn = inspect.unwrap(fn)
         if not isinstance(fn, types.FunctionType) or fn.__globals__ is not vars(item.module):
             raise ValueError(f"{qualname} 由外部实现，不能替换")
@@ -1222,17 +1327,26 @@ def _replace(item: Change, codes, undo, *, previous_globals=None):
         old_code = fn.__code__
         if (old_code.co_freevars, old_code.co_qualname) != (code.co_freevars, code.co_qualname):
             raise _ClosureChanged(f"闭包结构发生变化 {qualname}")
-        # 只允许在末尾增加带默认值的仅关键字参数。旧槽位和调用方仍能按原约定调用。
+        # 无星号参数时也可追加可选位置参数，但不得把旧的可选参数变成必填或截走 *args。
         added = max(0, code.co_kwonlyargcount - old_code.co_kwonlyargcount)
+        extra = max(0, code.co_argcount - old_code.co_argcount)
         if (
-            _signature(old_code) != _signature(code, extra_keywords=added)
+            extra and (code.co_kwonlyargcount or code.co_flags & (inspect.CO_VARARGS | inspect.CO_VARKEYWORDS))
+            or _signature(old_code) != _signature(code, extra_keywords=added, extra_args=extra)
             or any(value is None for value in after.args.kw_defaults[old_code.co_kwonlyargcount :])
-            or len(before.args.defaults) > len(after.args.defaults)
+            or len(before.args.defaults) + extra > len(after.args.defaults)
             or any(old is not None and new is None for old, new in zip(before.args.kw_defaults, after.args.kw_defaults))
         ):
             raise _CallbackSignatureChanged(f"回调参数或执行方式发生变化 {qualname}")
         # 保持函数身份。宿主已保存的回调和已连接的绑定方法无需重新订阅。
         _set(undo, fn, "__code__", code)
+        if cache is not None:
+            # 旧的直接引用依旧指向已修补的原函数，后续模块查找通过新缓存。
+            wrapped = cache[0](**cache[1])(fn)
+            wrapped.__drifox_added_cache__ = True
+            _install(item, wrapped, undo)
+        elif unwrap_cache:
+            _install(item, fn, undo)
     if before is None or not ast.compare(before.args, after.args):
         _set(undo, fn, "__defaults__", tuple(_default(item.module, v) for v in after.args.defaults) or None)
         kw = {
@@ -1302,7 +1416,7 @@ def _entry_extension(previous, source):
                     setattr(parent, field, [item for item in statements if item not in removed])
         return tree, registrations
 
-    old, before = split(zlib.decompress(previous))
+    old, before = split(unpack_source(previous))
     new, after = split(source)
     return (old is not None and new is not None and ast.compare(old, new)
             and all(ast.compare(before[key], after[key]) for key in before.keys() & after.keys()))
@@ -1311,12 +1425,32 @@ def _entry_extension(previous, source):
 def _prepare_entry(path, previous, source, compiler=None):
     # 入口单独试载，不需要为整个模块计算逐项替换计划。
     code = compiler(source, str(path)) if compiler else compile(source, str(path), "exec", dont_inherit=True)
-    return _Prepared(previous, source, zlib.compress(source, 1), (), {}, time.monotonic() + 10,
+    return _Prepared(previous, source, pack_source(source), (), {}, time.monotonic() + 10,
                      entry_code=code, extension=_entry_extension(previous, source))
 
 
 # 仅独立编译解释器使用。宿主回调可修改 AST，宿主本地分析不得共享语法树。
 _worker_trees: dict[tuple[Path, bytes], tuple[float, ast.Module]] = {}
+
+
+def _check_removals(tree, edits):
+    # 整个候选模块只扫描一次。其它类也可能经类名或对象访问刚撤回的类属性。
+    removed = {
+        e.name for e in edits if e.after is None and _private_declaration(e.name, e.before, member=bool(e.parents))
+    }
+    if not removed:
+        return
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            used = node.id
+        elif isinstance(node, ast.Attribute):
+            used = node.attr
+        elif isinstance(node, ast.Constant) and type(node.value) is str:
+            used = node.value
+        else:
+            continue
+        if used in removed:
+            raise _StructureRejected(f"移除的私有声明仍在使用 {used}", "definition_in_use", node.lineno)
 
 
 def _analyze(path, module_name, previous, source, old, *, tree_cache=None):
@@ -1339,12 +1473,13 @@ def _analyze(path, module_name, previous, source, old, *, tree_cache=None):
         before = ast.parse(old, str(path))
     try:
         edits = tuple(_diff(module_name, package, before.body, tree.body, lines=lines))
+        _check_removals(tree, edits)
     except ValueError as exc:
         # 仅缓存纯语法比较的结论，不缓存运行时归属检查。避免失败后主线程再次解析整份大模块。
         return _Prepared(
             previous,
             source,
-            zlib.compress(source, 1),
+            pack_source(source),
             (),
             {},
             time.monotonic() + 10,
@@ -1365,7 +1500,7 @@ def _analyze(path, module_name, previous, source, old, *, tree_cache=None):
             codes[edit.name, node.lineno] = compile(
                 ast.Module(body=[node], type_ignores=[]), str(path), "exec", dont_inherit=True
             )
-    return _Prepared(previous, source, zlib.compress(source, 1), edits, codes, time.monotonic() + 10)
+    return _Prepared(previous, source, pack_source(source), edits, codes, time.monotonic() + 10)
 
 
 def prepare_changes(name, directory, paths, *, analyze=None) -> bool:
@@ -1381,6 +1516,7 @@ def prepare_changes(name, directory, paths, *, analyze=None) -> bool:
     # 修复其中一个文件会重试整个事务，旧批次的其它文件也要在后台准备。
     # _retry 按批整体替换。先处理新通知，历史路径只能使用剩余预算。
     retry = _retry.get(directory)
+    held = ()
     pending = list(paths)
     if retry and len(retry) <= _MAX_EVENTS:
         from ._reload_groups import deferred_batches
@@ -1416,7 +1552,7 @@ def prepare_changes(name, directory, paths, *, analyze=None) -> bool:
                 slots -= 1
                 remaining = max(0, remaining - len(source))
                 continue
-            old = zlib.decompress(previous)
+            old = unpack_source(previous)
             if old == source:
                 if not path.is_relative_to(directory / "services"):
                     identical[path] = previous
@@ -1446,7 +1582,7 @@ def prepare_changes(name, directory, paths, *, analyze=None) -> bool:
             # 未导入模块不需要符合在线替换规则，语法错误和路径异常由正式事务统一报告。
             logger.debug("跳过源码预处理 %s", path, exc_info=True)
     # 监听线程预热分组所需的导入名。仅复用本轮已读字节，正式提交仍重新核对文件和事务边界。
-    if (retry or len(paths) > 1) and (declarations := bundled()[name].get("reload_groups")):
+    if (retry or len(paths) > 1) and (held or bundled()[name].get("reload_groups")):
         from ._reload_groups import partition
 
         batch = set(paths).union(retry or ())
@@ -1454,8 +1590,13 @@ def prepare_changes(name, directory, paths, *, analyze=None) -> bool:
             with _prepare_lock:
                 prepared = _prepared.copy()
             partition(
-                directory, batch, declarations, _sources.copy(), _BATCH_BYTES,
-                deferred=held if retry and len(retry) <= _MAX_EVENTS else (), prepared=prepared,
+                directory,
+                batch,
+                bundled()[name].get("reload_groups", {}),
+                _sources,
+                _BATCH_BYTES,
+                deferred=held,
+                prepared=prepared,
             )
     # 回退到旧内容可能是用户在修复失败的批次。事务忙、待重试、基线换代均保留通知。
     if retry or len(identical) != len(paths) or not _lock.acquire(blocking=False):
@@ -1505,7 +1646,7 @@ def _plan(name, directory, paths, record, checked):
                 used[path] = plan
         old = None
         if plan is None:
-            old = zlib.decompress(previous) if previous is not None else None
+            old = unpack_source(previous) if previous is not None else None
             if old == source:
                 continue
         elif plan.syntax is not None:
@@ -1535,7 +1676,7 @@ def _plan(name, directory, paths, record, checked):
             # 入口单独试载，未导入的代码保留惰性加载。
             if plan is None:
                 compile(source, str(path), "exec", dont_inherit=True)
-            snapshots[path] = plan.snapshot if plan else zlib.compress(source, 1)
+            snapshots[path] = plan.snapshot if plan else pack_source(source)
             continue
         if not module.__file__ or Path(module.__file__).resolve() != path or module.__name__ != module_name:
             raise ImportError(f"插件源码位置发生变化 {path}")
@@ -1573,10 +1714,10 @@ def _plan(name, directory, paths, record, checked):
             for path, plan in used.items():
                 if _prepared.get(path) is plan:
                     del _prepared[path]
-    return _order_imports(changes), snapshots, reload_entry, candidate
+    return _order_imports(changes, directory, record), snapshots, reload_entry, candidate
 
 
-def _order_imports(changes):
+def _order_imports(changes, directory, record):
     """同批新增或更新的导出须先于 from 导入安装，保留其余定义及模块内的原顺序。"""
     if len(changes) < 2 or not any(isinstance(item.after, ast.ImportFrom) for item, _ in changes):
         return changes
@@ -1587,7 +1728,8 @@ def _order_imports(changes):
         item = change[0]
         module = item.module.__name__
         modules.setdefault(module, []).append(change)
-        if item.owner is item.module and item.after is not None:
+        if item.owner is item.module:
+            # 先撤回同批删除的旧导出，避免新调用方静默绑定到已撤销的对象。
             exports.add((module, item.name))
     if len(modules) < 2:
         return changes
@@ -1601,6 +1743,18 @@ def _order_imports(changes):
     try:
         return [change for module in order.static_order() for change in modules[module]]
     except CycleError as exc:
+        cycle = set(exc.args[1])
+        edge = next(
+            item
+            for item, _ in changes
+            if item.module.__name__ in cycle and isinstance(item.after, ast.ImportFrom) and item.after.module in cycle
+        )
+        record.update(
+            file=Path(edge.module.__file__).resolve().relative_to(directory).as_posix(),
+            line=getattr(edge.after, "lineno", None),
+            symbol=edge.name[:128],
+            reason="import_cycle",
+        )
         raise _StructureRejected("本批新增导入存在循环依赖", "import_cycle") from exc
 
 
@@ -1672,7 +1826,7 @@ def refresh(name: str, directory: Path, paths, reload=None):
             manifest = bundled()[name]
             held = deferred_batches(directory, fresh, retry, manifest, _sources)
             groups, checked = partition(
-                directory, pending, manifest.get("reload_groups"), _sources, _BATCH_BYTES, deferred=held
+                directory, pending, manifest.get("reload_groups", {}), _sources, _BATCH_BYTES, deferred=held
             )
         if not manual:
             _retry[directory] = _Pending(groups)

@@ -48,6 +48,10 @@ from ..contracts.storage import (
 from ..dependencies import base_resources, base_paths
 
 
+# 混合列表发生普通会话写入后，暂存仍有效的普通行。下次读取时单独重算团队。
+_PENDING_PLAIN_ROWS = ("merge_plain", None)
+
+
 def parse_team_members_snapshot(snap_raw: str) -> List[Dict]:
     """解析团队会话落库的 team_members 快照 JSON → 成员记录列表。
 
@@ -568,14 +572,18 @@ class HistoryManager:
             self._cached_lightweight.clear()
 
     def _refresh_cached_session(self, record: Dict, removed_id: str | None, *, moved: bool) -> None:
-        """锁内更新已发布的普通会话列表。项目分桶、团队聚合和复杂重排仍整桶失效。"""
+        """锁内替换普通行。下次读取重算团队，项目分桶和复杂重排整桶失效。"""
         updated = {}
         if not self._cache_dirty and not record.get("team_run_id"):
-            for key in (None, ("merge_team", None)):
+            for key in (None, ("merge_team", None), _PENDING_PLAIN_ROWS):
                 rows = self._cached_lightweight.get(key)
-                if rows is None or len(rows) + (removed_id is None) != len(self._history_sessions):
+                if rows is None:
                     continue
-                if key is not None and any(row.get("team_merged") for row in rows):
+                if key == ("merge_team", None) and any(row.get("team_merged") for row in rows):
+                    # 标题、首问等来自团队服务，不能直接沿用旧聚合行。
+                    rows = [row for row in rows if not row.get("team_merged")]
+                    key = _PENDING_PLAIN_ROWS
+                elif key != _PENDING_PLAIN_ROWS and len(rows) + (removed_id is None) != len(self._history_sessions):
                     continue
                 index = 0
                 if removed_id is not None:
@@ -873,10 +881,14 @@ class HistoryManager:
                 for s in evicted:
                     self._index_remove(s.get("session_id"))
                 del self._history_sessions[self._history_limit :]
-            removed_id = new_session_id if existing_index is not None else None
-            if evicted:
-                removed_id = evicted[0].get("session_id")
-            self._refresh_cached_session(session_record, removed_id, moved=True)
+            if len(evicted) + (existing_index is not None) > 1:
+                # 历史上限缩小可能一次淘汰多条，无法用一次行替换表达。
+                self._mark_cache_dirty()
+            else:
+                removed_id = new_session_id if existing_index is not None else None
+                if evicted:
+                    removed_id = evicted[0].get("session_id")
+                self._refresh_cached_session(session_record, removed_id, moved=True)
 
         # 持久化到 SQLite
         self._persist_session(session_record)
@@ -1310,23 +1322,32 @@ class HistoryManager:
         with self._get_history_lock():
             if self._cache_dirty:
                 self._cached_lightweight.clear()
-            self._deduplicate_history_sessions()
+            ordinary = None
+            if merge_team and project is None and not with_messages:
+                ordinary = self._cached_lightweight.get(_PENDING_PLAIN_ROWS)
+            if ordinary is None or len(self._history_by_id) != len(self._history_sessions):
+                self._deduplicate_history_sessions()
+                ordinary = None
             sessions = self._history_sessions.copy()
             epoch = self._cache_epoch
 
         # 团队聚合可能读取其他服务和数据库，不在结构锁内执行。
-        if project:
+        if ordinary is not None:
+            sessions = [s for s in sessions if (s.get("team_run_id") or "").strip()]
+        elif project:
             sessions = [s for s in sessions if s.get("project", "默认项目") == project]
         sessions.sort(key=lambda x: x.get("last_user_ts") or x.get("last_time") or "", reverse=True)
         if with_messages:
             return sessions
         if merge_team:
-            result = self._merge_team_lightweight(sessions)
+            result = self._merge_team_lightweight(sessions, ordinary=ordinary)
         else:
             result = [self._to_lightweight_entry(s) for s in sessions]
         with self._history_lock:
             # 后台保存可能在构建期间更新了索引，旧投影不能覆盖新一代缓存。
             if epoch == self._cache_epoch:
+                if ordinary is not None:
+                    self._cached_lightweight.pop(_PENDING_PLAIN_ROWS, None)
                 # 限制不存在的项目名产生的负缓存，保留常用空项目的快速读取。
                 if result or not project or len(self._cached_lightweight) < 64:
                     self._cached_lightweight[cache_key] = list(result)
@@ -1362,7 +1383,7 @@ class HistoryManager:
             "pinned": bool(s.get("pinned", False)),
         }
 
-    def _merge_team_lightweight(self, sessions: List[Dict]) -> List[Dict]:
+    def _merge_team_lightweight(self, sessions: List[Dict], *, ordinary: list[Dict] | None = None) -> List[Dict]:
         """构建合并团队会话后的轻量列表（merge_team=True 路径）。
 
         规则：
@@ -1375,7 +1396,8 @@ class HistoryManager:
         - 组内成员会话不再逐条出现；普通会话条目保持不变
         - 整体仍按 last_time 降序排序
         """
-        result: List[Dict] = []
+        # 普通行始终先于团队组加入稳定排序，时间相同时保持原先的次序。
+        result: List[Dict] = ordinary.copy() if ordinary is not None else []
         # 聚合 key = (run_id, project)：同 run_id 跨 project 的会话按项目拆分为
         # 独立合并条目（Bug A 兜底），避免不同项目下团队条目成员/会话互相污染。
         team_groups: Dict[Tuple[str, str], Dict] = {}  # (run_id, project) -> 合并条目

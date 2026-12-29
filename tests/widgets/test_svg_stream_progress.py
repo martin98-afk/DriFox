@@ -16,6 +16,9 @@ from plugins.qt_frontend.widgets import stream_scan as scan
         "<style>\n</style>\n<svg>\n</svg>\n```svg\n<svg/>\n```x\n```\n",
         "<svg-preview>\n<styleName>\n<svg/>\n正文",
         "<svg title='\n<svg/>\n'>\n</svg>",
+        "<svg title='a>b\n\n c' width='10'><svg version='1' /></svg>\n末尾",
+        "<svg title='a>b</svg><svg/>\n\n'>\n</svg>\n后文",
+        "<svg>\n<svg viewBox='0 0 42 17' title='>\n</svg>'/>\n</svg>",
         "```json\n" + "x" * 140 + "```\n```\n\n<svg/>",
         "~~~svg\n\n<svg/>\n~~~  \t\n\n尾部",
     ],
@@ -49,6 +52,19 @@ def test_confirmed_svg_and_long_comment_only_consume_new_text(monkeypatch):
     state = state.advance(text + "\n继续")
     assert state.svg_cut == len(text + "\n继续") and not state.svg_pending
     assert sum(reads) <= 2 * len(text)
+
+
+def test_large_attribute_waits_for_another_delimiter():
+    text = "前文\n<svg title='a>"
+    state = scan.StreamScan.full(text)
+    for _ in range(120):
+        text += "文本" * 280
+        state = state.advance(text)
+        assert state.svg_cut == len("前文\n")
+        assert state.svg_pending[-1] == len(text)
+    text += "'>\n<svg/>\n</svg>\n后文"
+    state = state.advance(text)
+    assert state.svg_cut == len(text) and not state.svg_pending
 
 
 def test_one_line_code_keeps_its_partial_closer():

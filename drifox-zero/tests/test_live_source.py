@@ -141,7 +141,10 @@ class SourceTests(unittest.TestCase):
     def test_new_context_managers_keep_bound_methods_and_rollback(self):
         import asyncio
 
-        source = "from contextlib import contextmanager, asynccontextmanager\n" + SOURCE + """
+        source = (
+            "from contextlib import contextmanager, asynccontextmanager\n"
+            + SOURCE
+            + """
     @contextmanager
     def batch(self, n=2 * 3):
         yield self.number + n
@@ -150,6 +153,7 @@ class SourceTests(unittest.TestCase):
     async def writing(self):
         yield self.number
 """
+        )
         view = self.view.View()
         self.make_file("view.py", source)
         self.assertTrue(self.refresh(self.path))
@@ -181,8 +185,8 @@ class SourceTests(unittest.TestCase):
         class State(Enum):
             READY = 1
 
-        self.view.State = State
-        self.view.contextmanager = lambda fn: self.fail("不能执行替身装饰器")
+        vars(self.view)["State"] = State
+        vars(self.view)["contextmanager"] = lambda fn: self.fail("不能执行替身装饰器")
         for code in (
             "    @contextmanager\n    def batch(self): yield 0",
             "    def run(self, value=cache.append(1) * 2): pass",
@@ -195,7 +199,9 @@ class SourceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.refresh(self.path)
             self.assertEqual(self.view.cache, [])
-        self.make_file("view.py", SOURCE + "    LIMIT = 20 * 1024 * 1024\n    def run(self, state=State.READY): return state\n")
+        self.make_file(
+            "view.py", SOURCE + "    LIMIT = 20 * 1024 * 1024\n    def run(self, state=State.READY): return state\n"
+        )
         self.assertTrue(self.refresh(self.path))
         self.assertEqual(self.view.View.LIMIT, 20971520)
         self.assertIs(self.view.View().run(), State.READY)
@@ -213,10 +219,22 @@ class SourceTests(unittest.TestCase):
         self.assertIs(self.extra_module.added, self.view.added)
         self.assertEqual((self.extra_module.added(), self.extra_module.CAPTION), ("b", "b"))
 
+    def test_import_cycle_is_diagnosed_before_mutating_the_batch(self):
+        self.make_file("view.py", "from .other import size\n" + SOURCE.replace('"a"', '"b"'))
+        self.make_file("other.py", "from .view import CAPTION\nsize = 2\n")
+        with self.assertRaisesRegex(ValueError, "循环依赖"):
+            self.refresh(self.path, self.extra)
+        report = live_source.reload_status("example")
+        self.assertEqual((report["reason"], report["line"]), ("import_cycle", 1))
+        self.assertEqual((self.view.CAPTION, self.extra_module.size), ("a", 1))
+        self.make_file("other.py", "size = 2\n")
+        self.assertTrue(self.refresh(self.extra))
+        self.assertEqual((self.view.CAPTION, self.view.size), ("b", 2))
+
     def test_unlisted_independent_module_skips_failure_but_respects_candidate_dependencies(self):
         from drifox_zero.loaders import _reload_groups
 
-        self.info.update(reload_groups={}, reload_independent_saves=[], reload_independent_modules=True)
+        self.info["reload_independent_modules"] = True
         self.make_file("other.py", "size = object()\n")
         with self.assertRaises(ValueError):
             self.refresh(self.extra)
@@ -238,6 +256,66 @@ class SourceTests(unittest.TestCase):
             self.make_file("other.py", "size = 3\n")
             self.assertTrue(self.refresh(self.extra))
             self.assertEqual((self.view.size, self.view.CAPTION), (3, "c"))
+
+    def test_cached_helpers_never_return_previous_results_or_rejected_results(self):
+        source = "from functools import lru_cache\n" + SOURCE
+        source += "\n@lru_cache(maxsize=256)\ndef _cached(x): return x + 1\n"
+        self.make_file("view.py", source)
+        self.assertTrue(self.refresh(self.path))
+        cached = self.view._cached
+        self.assertEqual(cached(5), 6)
+        self.make_file("view.py", source.replace("x + 1", "x + 2"))
+        self.info["system_services"]["refresh"] = "validate"
+
+        def fail(changes, undo):
+            self.assertEqual(cached(5), 7)
+            raise RuntimeError("拒绝试载")
+
+        with patch("drifox_zero.application._resolve", return_value=fail), self.assertRaises(RuntimeError):
+            self.refresh(self.path)
+        self.assertEqual(cached(5), 6)
+        self.info["system_services"].pop("refresh")
+        self.assertTrue(self.refresh(self.path))
+        self.assertIs(cached, self.view._cached)
+        self.assertEqual(cached(5), 7)
+        self.make_file("view.py", SOURCE)
+        self.assertTrue(self.refresh(self.path))
+        self.assertNotIn("_cached", vars(self.view))
+
+    def test_cache_factory_never_accepts_arbitrary_calls_or_unbounded_size(self):
+        from functools import lru_cache
+
+        for factory, arg in (
+            (lambda **kw: self.fail("不能执行替换后的工厂"), "1"),
+            (lru_cache, "None"),
+            (lru_cache, "cache.append(1)"),
+            (lru_cache, "1024 * 1024"),
+        ):
+            self.view.lru_cache = factory
+            self.make_file("view.py", SOURCE + f"\n@lru_cache(maxsize={arg})\ndef _cached(x): return x\n")
+            with self.assertRaises(ValueError):
+                self.refresh(self.path)
+            self.assertEqual(self.view.cache, [])
+            self.assertNotIn("_cached", vars(self.view))
+
+    def test_new_named_tuple_supports_inert_builtin_fields_only(self):
+        source = "from typing import NamedTuple\n" + SOURCE
+        source += "\nclass _FencePrefix(NamedTuple):\n    end: int\n    blocks: list[dict]\n"
+        self.make_file("view.py", source)
+        self.assertTrue(self.refresh(self.path))
+        cls = self.view._FencePrefix
+        self.assertEqual(cls.__module__, self.view.__name__)
+        self.assertEqual(cls.__annotations__, {"end": int, "blocks": list[dict]})
+        self.assertEqual(cls(3, []).end, 3)
+        self.make_file("view.py", SOURCE)
+        self.assertTrue(self.refresh(self.path))
+        self.view.list = type("Trap", (), {"__class_getitem__": lambda *args: self.fail("不能访问替身类型")})
+        for annotation in ("list[dict]", "cache.clear()", "int = cache.clear()"):
+            self.make_file("view.py", source.replace("list[dict]", annotation))
+            with self.assertRaises(ValueError):
+                self.refresh(self.path)
+            self.assertNotIn("_FencePrefix", vars(self.view))
+            self.assertEqual(self.view.cache, [])
 
     def test_plain_queue_survives_edits_and_retires_without_pinning_the_module(self):
         import gc
@@ -263,6 +341,7 @@ class _Queue:
         self.assertTrue(self.refresh(self.path))
         self.assertEqual(first(), 2)
         cls = weakref.ref(type(queue))
+        self.make_file("services/__init__.py", "pass\n")
         self.make_file("view.py", SOURCE)
         self.assertFalse(self.refresh(self.path, self.entry, accepted=False))
         self.assertIs(cls(), self.view._Queue)
@@ -319,6 +398,7 @@ class Queue:
             self.refresh(self.extra)
         self.assertEqual(module._MAX_BYTES, 1)
         module._MAX_BYTES = 20 * 1024 * 1024
+        self.make_file("services/__init__.py", "pass\n")
         self.assertFalse(self.refresh(self.extra, self.entry, accepted=False))
         self.assertIs(module._MARKER_RE, pattern)
         self.assertEqual(callback(), 16)
@@ -1465,6 +1545,28 @@ def create():
         self.assertTrue(self.refresh(self.extra))
         self.assertTrue(module.create().active)
         self.assertEqual(self.view.CAPTION, "b")
+
+    def test_trailing_optional_positional_keeps_old_callback_contract(self):
+        view = self.view.View()
+        callback = view.label
+        updated = SOURCE.replace("label(self)", "label(self, suffix='!')").replace(
+            "return CAPTION + str(self.number)", "return CAPTION + str(self.number) + suffix"
+        )
+        self.make_file("view.py", updated)
+        self.assertTrue(self.refresh(self.path))
+        self.assertEqual((callback(), callback("?")), ("a2!", "a2?"))
+        self.make_file("view.py", updated.replace("suffix='!'", "suffix, extra=''"))
+        with self.assertRaises(ValueError):
+            self.refresh(self.path)
+        self.assertEqual(callback(), "a2!")
+
+    def test_annotation_only_edit_does_not_reset_runtime_state(self):
+        cache = self.view.cache
+        cache.append("draft")
+        self.make_file("view.py", SOURCE.replace("cache = []", "cache: list[str] = []"))
+        self.assertTrue(self.refresh(self.path))
+        self.assertIs(self.view.cache, cache)
+        self.assertEqual(cache, ["draft"])
 
     def test_appending_optional_keyword_preserves_existing_slots(self):
         slot = self.view.View.scale

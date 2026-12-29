@@ -178,6 +178,16 @@ def condense_history_session(session: Dict[str, Any]) -> str:
     return "\n\n".join(lines)
 
 
+class ReferencedContext(str):
+    """对外仍是普通 hook 文本。仅本次执行结果附带逐 ID 摘录，避免拆标题或二次读库。"""
+
+    snapshots: dict[str, str]
+
+
+def reference_ids(refs: list) -> list[str]:
+    return list(dict.fromkeys(r["session_id"] for r in refs if isinstance(r, dict) and r.get("session_id")))
+
+
 def build_referenced_context(session_ids: List[str]) -> str:
     """构建引用历史会话的上下文文本（供 hook 注入）
 
@@ -198,6 +208,7 @@ def build_referenced_context(session_ids: List[str]) -> str:
         return ""
 
     blocks: List[str] = []
+    snapshots: dict[str, str] = {}
     # I6：批量能力探测——SessionRepository.get_by_ids 一次 IN 查询替代 N 次
     # 串行 get()（每次 = SELECT * 全 blob + 解压，本函数执行于 _PreSendWorker
     # worker 线程，N+1 线性拖慢发送首字）。批量能力是可选 Protocol（contracts
@@ -227,6 +238,7 @@ def build_referenced_context(session_ids: List[str]) -> str:
         body = condense_history_session(data)
         if not body:
             continue
+        snapshots[sid] = body
         blocks.append(f"### 历史会话「{title}」\n\n{body}")
     if not blocks:
         return ""
@@ -235,4 +247,6 @@ def build_referenced_context(session_ids: List[str]) -> str:
         "以下是用户引用的历史会话记录（已省略工具结果明细与思考过程，"
         "保留用户问题、助手回复与工具调用摘要），供本次对话参考：\n\n"
     )
-    return header + "\n\n---\n\n".join(blocks) + "\n</referenced_sessions>"
+    result = ReferencedContext(header + "\n\n---\n\n".join(blocks) + "\n</referenced_sessions>")
+    result.snapshots = snapshots
+    return result

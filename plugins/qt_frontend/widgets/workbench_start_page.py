@@ -859,6 +859,17 @@ _START_JS = r"""
     if (resultWindow) mountResults(index);
     var row = options[index];
     if (!row) return;
+    // 先读几何再写选中样式，避免每次按键在样式更新后强制排版。
+    // 字号缩放会产生小数行高。用真实边界计算溢出，防止整数 offsetHeight 截掉最后一行。
+    if (!resultWindow && index < hits.length) {
+      var list = $('popResults');
+      if (index === 0) list.scrollTop = 0;
+      else {
+        var rect = row.getBoundingClientRect(), view = list.getBoundingClientRect();
+        if (rect.top < view.top) list.scrollTop -= Math.ceil(view.top - rect.top);
+        else if (rect.bottom > view.bottom) list.scrollTop += Math.ceil(rect.bottom - view.bottom);
+      }
+    }
     // 连续输入时同一行可能换了序号。只更新指向，不重播选中动效。
     if (activeOption !== row) {
       if (activeOption) {
@@ -877,14 +888,7 @@ _START_JS = r"""
     }
     var input = $('q');
     if (input.getAttribute('aria-activedescendant') !== row.id) input.setAttribute('aria-activedescendant', row.id);
-    // 先提交选中样式再复位滚动，避免首行反馈多排版一轮。
-    if (index === hits.length) return;
-    var list = $('popResults');
-    if (index === 0) { list.scrollTop = 0; return; }
-    if (resultWindow) return;
-    var top = row.offsetTop, end = top + row.offsetHeight;
-    if (top < list.scrollTop) list.scrollTop = top;
-    else if (end > list.scrollTop + list.clientHeight) list.scrollTop = end - list.clientHeight;
+    if (resultWindow && index === 0) resultWindow.list.scrollTop = 0;
   }
 
   function renderAll() {

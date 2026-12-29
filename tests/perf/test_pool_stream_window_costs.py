@@ -76,12 +76,19 @@ def test_stream_source_costs(qapp):
 
 def test_window_costs(store):  # noqa: F811
     rng = random.Random(37)
-    records = [
-        {"role": "assistant", "content": str(i), "diff": rng.randbytes(32768).hex()} for i in range(96)
-    ]
+    records = [{"role": "assistant", "content": str(i), "diff": rng.randbytes(32768).hex()} for i in range(96)]
     assert store.session_repo.save({"session_id": "page", "messages": records})
     conn = store._db._conn
 
+    def read_history():
+        return message_log.read_messages(conn, "page", 1, 3, full=True)
+
+    def check_history(rows):
+        assert [row["diff"] for row in rows] == [row["diff"] for row in records]
+        assert rows[0]["_x_idx"] == 0 and "_x_idx" not in rows[-1]
+        assert all("_x_ref" not in row and "message_index" not in row for row in rows)
+
+    _measure("complete-history", read_history, check_history)
     for full in (True, False):
 
         def read():

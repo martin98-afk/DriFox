@@ -175,6 +175,8 @@ def run_on_main_thread(fn: Callable[[], Any], wait: bool = False, timeout: float
 def _watch_batches(watch, paths, watch_filter, stop):
     """原生监听失败时重建订阅，重新核对基线。退避等待可由关窗立即打断。"""
     delay = 0.1
+    last_tick = time.time_ns()
+    reconnecting = False
     while not stop.is_set():
         first = True
         try:
@@ -190,7 +192,9 @@ def _watch_batches(watch, paths, watch_filter, stop):
             ):
                 if stop.is_set():
                     return
-                yield first, changes
+                now = time.time_ns()
+                yield first, changes, last_tick if first and reconnecting else None
+                last_tick = now
                 first = False
                 delay = 0.1
             if stop.is_set():
@@ -200,6 +204,7 @@ def _watch_batches(watch, paths, watch_filter, stop):
             logger.exception("[PluginHost] 文件监听中断，{} 秒后重新订阅", delay)
         if stop.wait(delay):
             return
+        reconnecting = True
         delay = min(delay * 2, 5.0)
 
 
@@ -980,7 +985,7 @@ class PluginHostService:
                 if stop.is_set():
                     return
                 track_sources()
-                for first_batch, changes in _watch_batches(watch, watch_paths, watch_filter, stop):
+                for first_batch, changes, gap in _watch_batches(watch, watch_paths, watch_filter, stop):
                     if stop.is_set():
                         return
                     if first_batch:
@@ -991,6 +996,9 @@ class PluginHostService:
                             for path in missed_changes()
                             if reload_events.normalize_path(path).startswith(watch_prefixes)
                         }
+                        if gap is not None:
+                            index = self._watcher_prefixes_ref[0]
+                            changes.update(reload_events.recover_edits(index, watch_prefixes, gap, watch_filter, stop))
                     # 静默时也能收口抑制期，不必等下一次编辑来唤醒 pending。
                     expire_pending()
                     expire_prepared()
@@ -1394,6 +1402,10 @@ class PluginHostService:
             # 先消重再做语法分析。大批安装不在监听线程逐插件编译，避免阻塞后续事件。
             components = {c for c, events in group.items() if not self._is_watcher_duplicate(name, c, events)}
             system_source = "services" in components and name in bundled()
+            if components and isinstance(prefixes, reload_events.PathIndex) and name not in bundled():
+                from .loaders.legacy_sdk import _helpers
+
+                _helpers.mark(prefixes.paths.get(name), group, components)
             if on_watcher:
                 root = prefixes.paths[name] if isinstance(prefixes, reload_events.PathIndex) else None
                 # 按文件而非插件数分配候选名额，避免多入口插件挤出前面插件的候选。
@@ -2509,7 +2521,8 @@ class PluginHostService:
         dispatch.call_later(120, resume)
 
     def _run_components(self, work: _ComponentWork, batch: _ReloadBatch | None) -> None:
-        from drifox_zero.kernel import ReloadContext
+        from drifox_zero.kernel import ReloadContext, reload_error_location
+        from .loaders.legacy_sdk import _helpers
         from .managers.plugin_manager import PluginManager
 
         from contextlib import nullcontext
@@ -2566,8 +2579,18 @@ class PluginHostService:
                         continue
                 self.__dict__.get("_turn_waiting", {}).pop((work.name, comp), None)
                 token = runtime.begin(comp) if runtime is not None and enabled else None
-                outcome = registry.reload(ctx)
-                ran_callback = True
+                try:
+                    if enabled and _helpers.refresh(getattr(work.plugin, "path", None), comp):
+                        ctx.incremental = False
+                except (SyntaxError, OSError) as exc:
+                    ctx.error = type(exc).__name__
+                    ctx.diagnostic = reload_error_location(work.plugin, exc)
+                    ctx.diagnostic["reason"] = "syntax" if isinstance(exc, SyntaxError) else "exception"
+                    outcome = False
+                    logger.warning("[PluginHost] {} 的共享源码检查失败，保留 {} 旧注册: {}", work.name, comp, exc)
+                else:
+                    outcome = registry.reload(ctx)
+                    ran_callback = True
             if runtime is not None:
                 if enabled:
                     # 0 个智能体是成功的空集；广播附带的 hooks/commands 位并非加载回执。
@@ -2742,6 +2765,9 @@ class PluginHostService:
             # （builtin_reloaders._BUILTIN_REGISTERED 幂等保护，此处不重复）
             # 单组件、多组件、声明变更共用一次快照和一次分派；声明移除仅做清理。
             if component == "__manifest__":
+                from .loaders.legacy_sdk import _helpers
+
+                _helpers.mark_all(getattr(plugin, "path", None))
                 runtime = getattr(plugin, "runtime", None)
                 if runtime is not None:
                     runtime.issue("dispatch")

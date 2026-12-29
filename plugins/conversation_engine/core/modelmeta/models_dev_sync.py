@@ -13,6 +13,7 @@ models.dev 模型元数据同步模块。
 """
 
 import codecs
+import io
 import json
 import tempfile
 import threading
@@ -115,16 +116,52 @@ def _load_cache(cache_path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
         return None
 
 
+def _catalog_chunks(data: dict, *, partitions: bool = False):
+    """按模型分批编码，避免同时持有完整目录的宽字符字符串和 UTF-8 副本。"""
+    from itertools import islice
+
+    def encode(value) -> bytes:
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "backslashreplace")
+
+    def mapping(items: dict):
+        if len(items) <= 128:
+            yield encode(items)
+            return
+        yield b"{"
+        entries = iter(items.items())
+        first = True
+        while batch := dict(islice(entries, 128)):
+            if not first:
+                yield b","
+            yield encode(batch)[1:-1]
+            first = False
+        yield b"}"
+
+    yield b"{"
+    for index, (key, value) in enumerate(data.items()):
+        if index:
+            yield b","
+        # 使用同一编码器处理键名、非有限数和旧目录中的代理码点。
+        if isinstance(value, dict) and isinstance(key, str):
+            yield encode(key) + b":"
+            if not partitions and key == "model_capabilities_partitioned":
+                yield from _catalog_chunks(value, partitions=True)
+            else:
+                yield from mapping(value)
+        else:
+            yield encode({key: value})[1:-1]
+    yield b"}"
+
+
 def _save_cache(data: Dict[str, Any], cache_path: Optional[Path] = None) -> None:
     """保存缓存到本地。"""
     path = cache_path or _get_cache_path()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        # 批量编码，避免缩进输出时逐字段占用解释器。保留旧目录允许的非有限数与代理码点。
-        payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "backslashreplace")
         # 启动同步和前台读取可重叠。关闭文件后再原子替换，失败时仍可使用旧目录。
         with tempfile.NamedTemporaryFile(dir=path.parent, delete_on_close=False) as pending:
-            pending.write(payload)
+            for chunk in _catalog_chunks(data):
+                pending.write(chunk)
             pending.close()
             Path(pending.name).replace(path)
     except Exception as e:
@@ -234,9 +271,12 @@ def _fetch_url(url: str, timeout: float = 30.0) -> Optional[bytes]:
 
     try:
         with httpx.Client(timeout=httpx.Timeout(timeout)) as client:
-            resp = client.get(url)
-            resp.raise_for_status()
-            return resp.content
+            # httpx 的响应和流互相引用。逐块取解码后的字节，避免整个目录在响应环中等到下次 GC。
+            with client.stream("GET", url) as resp, io.BytesIO() as data:
+                resp.raise_for_status()
+                for chunk in resp.iter_bytes():
+                    data.write(chunk)
+                return data.getvalue()
     except Exception as e:
         logger.warning(f"[models.dev] 拉取失败: {e}")
         return None

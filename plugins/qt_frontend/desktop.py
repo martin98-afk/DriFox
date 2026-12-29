@@ -228,8 +228,25 @@ if os.name == "nt":
         pass  # 捕获器失败绝不阻塞启动
 
 
+def _warm_windows_platform():
+    # qframelesswindow 首窗构造时用 platform() 判断 Win7。提前在后台填充标准库
+    # 缓存，避免 Win32 的 WMI 查询占用绘制时段。首窗无需等待，也不改原生行为。
+    try:
+        import platform
+
+        platform.platform()
+    except Exception:
+        pass
+
+
 def main(*, runtime, instance="Drifox"):
     """启动 DriFox 桌面。"""
+
+    if sys.platform == "win32":
+        try:
+            threading.Thread(target=_warm_windows_platform, daemon=True, name="windows-platform").start()
+        except RuntimeError:
+            pass
 
     # ========== 环境清理：避免与已安装 Drifox.app 的 Qt 冲突 ==========
     # macOS 上如果通过 Login Items 启动了已打包的 Drifox.app，其启动脚本可能
@@ -720,6 +737,10 @@ def main(*, runtime, instance="Drifox"):
     # [T24 R2] 锁就绪 → 立即接上 show 请求入口，覆盖后续 import 窗口期
     _guard.show_requested.connect(_on_show_requested)
 
+    from .utils.preheat import warm_chat_bytecode
+
+    chat_bytecode = warm_chat_bytecode()
+    bytecode_deadline = time.monotonic() + 3.0
     animation = None
     try:
         from .startup_animation import start_animation
@@ -884,9 +905,15 @@ def main(*, runtime, instance="Drifox"):
         _smark("session_store_ready", level="info")
         tm.set_boot_status("正在准备会话…")
         _smark("import_services", level="info")
-        # IM 网关服务由 system-im 插件在其 ui 组件加载时自行启动（受设置卡总开关约束），
-        # 宿主不再直接拉取。
-        steps = runtime.steps()
+        from .utils.preheat import warm_render_imports
+
+        # 与插件发现重叠。后台只装载不依赖 Qt 的解析模块，控件仍由 GUI 线程创建。
+        worker = threading.Thread(target=warm_render_imports, name="render-imports", daemon=True)
+        try:
+            worker.start()
+        except RuntimeError:
+            logger.debug("无法预热渲染模块，沿用同步导入", exc_info=True)
+        steps = _prepare_shell_modules(worker)
 
         def advance():
             if not tm._opening_database:
@@ -897,18 +924,37 @@ def main(*, runtime, instance="Drifox"):
                 if delay or _sm_time.monotonic() >= deadline:
                     QTimer.singleShot(delay or 1, advance)
                     return
-            _smark("app_services_start")
-            QTimer.singleShot(1, lambda: _prepare_shell_modules(tm))
+            QTimer.singleShot(1, lambda: _complete_shell(tm))
 
         QTimer.singleShot(1, advance)
 
-    def _prepare_shell_modules(tm):
-        if not tm._opening_database:
-            return
-        # 空状态页首次使用的模块会一并导入消息卡。将模块装载与 Qt 控件构建分帧。
+    def _prepare_shell_modules(worker):
+        yield from runtime.steps()
+        _smark("app_services_start")
+        # 慢磁盘下继续派发事件，不在 GUI 线程等待另一个线程的导入锁。
+        while worker.is_alive():
+            yield 4
+        # 保持消息卡和侧栏的加载次序，在每个耗时模块之后检查同一时间片。
+        yield None
+        from .widgets import card_render_core  # noqa: F401
+
+        yield None
+        from .widgets import card_viewers  # noqa: F401
+
+        yield None
         from .widgets import ui_helpers  # noqa: F401
 
-        QTimer.singleShot(1, lambda: _complete_shell(tm))
+        yield None
+        from .widgets import tab_panel  # noqa: F401
+
+        yield None
+        from .widgets import workbench_panel  # noqa: F401
+
+        # 字体度量必须在 GUI 线程进行。给冷启动单独的时间片，侧栏构造时复用缓存。
+        yield None
+        from .widgets.cards.settings.personal_account_row import warmup_avatar_text
+
+        warmup_avatar_text()
 
     def _complete_shell(tm):
         if not tm._opening_database:
@@ -919,6 +965,9 @@ def main(*, runtime, instance="Drifox"):
 
     def _prepare_chat(tm):
         if not tm._opening_database:
+            return
+        if chat_bytecode is not None and chat_bytecode.is_alive() and time.monotonic() < bytecode_deadline:
+            QTimer.singleShot(8, lambda: _prepare_chat(tm))
             return
         from .utils.preheat import preheat_process_level
 

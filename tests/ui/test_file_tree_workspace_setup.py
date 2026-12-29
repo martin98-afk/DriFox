@@ -71,11 +71,11 @@ def test_bind_workspace_from_empty_tree(ui_app, qtbot, tmp_path, monkeypatch, ui
                 timer.stop()
             assert opened == [(project, True)] * turn
             if turn == 1:
-                assert win.backend.memory_manager.get_project_workspaces(project) == [str(original)]
+                assert win.backend.memory_manager.get_project_workspaces(project) == [original.as_posix()]
                 assert tree._setup_workspace.isVisible()
         qtbot.waitUntil(lambda: tree._source_model.find_node(str(chosen / "说明.txt")) is not None)
         assert tree._tree_view.isVisible() and tree._folder_btn.isEnabled()
-        assert win.backend.memory_manager.get_project_workspaces(project) == [str(chosen)]
+        assert win.backend.memory_manager.get_project_workspaces(project) == [chosen.as_posix()]
         qtbot.mouseClick(tree._search_btn, Qt.LeftButton)
         assert tree._search_edit.isVisible()
         tree._search_edit.setText("说明")

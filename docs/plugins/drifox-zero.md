@@ -251,6 +251,10 @@ live_ui_builders = ("_setup_content", "_build_side_nav")
 live_ui_styles = (("_nav_search", "_nav_search_style"), ("_nav_frame", "_nav_frame_style"))
 ```
 
+在两个已加载模块中一起保存新函数和引用它的 `from .helper import format_title` 时，引擎会先安装导出，再绑定导入。若本批新增导入互相依赖，事务会在修改定义前停止。运行监控显示 `import_cycle` 对应的文件、行号和符号。可以把共用定义移到不依赖调用方的已加载模块，或者先单独保存导出。
+
+支持直接使用标准库的 `@contextmanager` 和 `@asynccontextmanager` 新增生成器函数或方法，也支持用有界整数、浮点数字面量的加减乘除和整除定义常量，例如 `BUFFER_LIMIT = 4 * 1024 * 1024`。同名但来自其他来源的装饰器不会被调用。默认参数可引用已导入的枚举成员。
+
 ### 多个文件一起保存时如何隔离失败
 
 默认整个插件的待处理变更一起提交或回滚。随包插件可以在清单顶层用 `reload_groups` 声明经过核对的独立文件组，组名映射到插件内相对路径列表。`reload_paths` 仍决定哪些文件触发更新。当前 Qt 前端登记了隔离视图、上下文用量、输入区、侧栏和卡片拖拽五组。比如 `loaders/isolated_ui.py` 更换基类被拒绝后，单独保存 `widgets/context_usage_ring.py` 可以刷新旧窗口，隔离视图仍保留上次可用的定义。
@@ -258,8 +262,11 @@ live_ui_styles = (("_nav_search", "_nav_search_style"), ("_nav_frame", "_nav_fra
 - 同组文件一起提交。引擎沿已声明文件的旧版和候选版静态导入关系合并相关组，包括没有修改的中间文件。通过宿主属性、共享状态、注册表等方式关联的代码，需要维护者放进同一组。引擎无法从 Python 源码推断所有运行时依赖。
 - 同次保存涉及未分组文件时整批处理。手动整包刷新、涉及清单、服务或包入口、缺少基线、声明冲突或超过检查预算时也不拆分。
 - 若一组控件能在其他模块仍用旧版时独立运行，可把组名加入清单顶层的 `reload_independent_saves` 列表。之后单独保存该组时，其他组和未分组模块之前失败的改动可以继续等待。例如主窗口删除了已连接的方法，随后单独保存 `widgets/cards/card_dock_handle.py`，下一次拖拽就能使用新版预览，主窗口仍用原回调。
-- 此声明要求新代码兼容旧调用方。引擎检查本组旧版和候选版经已声明成员到达的导入关系，不重新解析等待中的调用方。若本组依赖待修复的代码，发现星号导入、动态导入，或本组与其他文件上次在同一事务中失败，仍一起重试。
+- `qt_frontend` 还开启了 `"reload_independent_modules": true`。单独保存一个已跟踪的未分组普通模块时，可以暂缓无关的失败批次。已分组的模块仍服从原组规则。其他插件默认关闭该选项。
+- 上述独立保存要求新代码兼容旧调用方。引擎检查本组旧版和候选版经已声明成员到达的导入关系，不重新解析等待中的调用方。若本组依赖待修复的代码，发现星号导入、动态导入，或本组与其他文件上次在同一事务中失败，仍一起重试。
 - 独立组失败后，只在该组或关联组再次保存时重试，整包刷新也会重试。一次保存中若有新失败，其他可独立提交的组仍会完成。用 `plugin_inspect` 查看 `qt_frontend` 的 `detail.reload`。部分成功时 `state` 为 `partial`，`applied` 和 `pending` 分别列出本次通过和仍待修复的路径。每个成功的事务单独推进 `generation`。
+
+监听线程预先分析导入关系。引擎按包名与源码内容摘要复用最多 128 份静态导入名集合，不缓存语法树或模块对象。提交时仍核对磁盘内容。见[分组、桌面压力测试与 Cordis 4 对照](../../benchmarks/zero-qt-reload-windows.md)。
 
 ### 已打开窗口的字段和局部控件
 
@@ -294,11 +301,24 @@ capsule_layout.addWidget(host.probe_button)
 - 可在同一个已加载文件中新增简单的 Qt 子类，例如 `class QuickProbe(QPushButton)`，再用 `host.probe_button = QuickProbe()` 创建。允许的直接基类由随包插件的 `system_services.live_type_bases` 指定。类体支持普通方法、文档字符串、`pass`、简单字面量及清单 `live_descriptors` 登记的信号声明，不接受任意装饰器、自定义元类或其他类体调用。构造器仍会执行，避免在其中启动任务、写文件或连接长期存活的外部服务。
 - 单独新建文件、循环或条件分支生成控件、工厂函数和无法定位的布局不保证自动显示。需要运行排列逻辑时可用前文的 `mount_row`，需要业务状态交接时可用下文的迁移或重建协议。自动移除只处理本次运行中由布局更新创建的实例。
 
+要加一个搜索框，先从 `PyQt5.QtWidgets` 导入 `QLineEdit`，再把以下代码加到能定位已有布局的构建方法中。示例中的 `self.search_now` 应为宿主方法。
+
+```python
+self.search = QLineEdit(self)
+self.search.setPlaceholderText("查找")
+self.search.returnPressed.connect(self.search_now)
+layout.addWidget(self.search)
+```
+
+`QLineEdit`、`QPlainTextEdit` 和 `QTextEdit` 需要具名字段和空白初始内容。`QLineEdit` 支持将 `returnPressed`、`textEdited` 或 `editingFinished` 直接连接到宿主方法。保持构造、信号连接和所在布局不变时，修改提示或宽度、调整插入位置都会复用原对象，保留各窗口的草稿、选区和撤销记录。如果移除或重建会丢失任一窗口的非空草稿，这一批会回滚。
+
+已有 `refresh_live` 自行迁移布局的页面可以在类上声明 `live_ui_managed_layouts = ("_build_ui",)`。Qt 仍会更新展示属性，跳过这个方法的通用布局装配。回调要用 `undo` 登记恢复操作，避免两次创建同一组控件。可参考[插件设置页](../../plugins/qt_frontend/widgets/cards/settings/plugin_settings_page.py)。
+
 ### 重建有状态的控件
 
 [局部替换逻辑](../../plugins/qt_frontend/widgets/live_component.py) 沿 Qt 父链查找唯一持有该实例的字段。控件须是父控件布局的直接成员，可通过 `type(widget)(parent)` 创建，提供 `export_live_state()` 导出可深拷贝的业务数据，用 `restore_live_state(state)` 恢复并返回 `True`。符合条件时自动识别。上下文圆环、编码用量圆环和余额控件采用此方式。
 
-对简单叶控件，添加、删除或修改直接声明的 `pyqtSignal()` 或 `pyqtSignal(str)` 等信号会自动触发换类，不在旧类型上直接写描述符。支持未被遮蔽的 `str/int/float/bool/bytes/object` 参数；旧实例必须可以交接，不能安全替换时保留上一代。复杂类可显式升级 `LIVE_SCHEMA`，同样须满足控件交接协议。不要在模块外长期缓存旧类或旧控件引用。
+对简单叶控件，添加、删除或修改直接声明的 `pyqtSignal()` 或 `pyqtSignal(str)` 等信号会自动触发换类，不在旧类型上直接写描述符。支持未被遮蔽的 `str/int/float/bool/bytes/object/list/dict/tuple` 参数；旧实例必须可以交接，不能安全替换时保留上一代。复杂类可显式升级 `LIVE_SCHEMA`，同样须满足控件交接协议。不要在模块外长期缓存旧类或旧控件引用。
 
 构造器只有新增可迁移字段时保留旧实例，其他实质变化默认触发重建。需要维护子控件别名或额外信号时可显式绑定，例如思考强度按钮。
 
@@ -340,7 +360,7 @@ def refresh_live(self, *, undo):
     self.badge.setText(self.current_label())
 ```
 
-同一事务内有语法错误、回调报错或服务入口试载失败时，会还原引擎记录的定义和登记过的界面状态。修复问题文件后重新保存会重试关联变更。在文件顶部可以从已加载模块新增 `from … import …`，例如 `from PyQt5.QtWidgets import QPushButton`，在本次运行里新增的普通方法、函数、不可变字面量常量和此类导入，也可以通过还原源码撤回。如果程序已重新绑定该名称，热重载会保留运行中的绑定。引擎只读取现有模块字典，不调用动态属性。引入尚未加载的模块、替换已有导入、删除原有定义、改变类的基类、信号声明或不兼容的参数列表需要重新装载，涉及现有 Qt 对象时需要重启。已经执行的任意外部副作用无法撤销。
+同一事务内有语法错误、回调报错或服务入口试载失败时，会还原引擎记录的定义和登记过的界面状态。修复问题文件后重新保存会重试关联变更。在文件顶部可以从已加载模块新增 `from … import …`，例如 `from PyQt5.QtWidgets import QPushButton`，在本次运行里新增的普通方法、函数、不可变字面量常量和此类导入，也可以通过还原源码撤回。如果程序已重新绑定该名称，热重载会保留运行中的绑定。引擎只读取现有模块字典，不调用动态属性。[私有声明、缓存和简单辅助类](plugin-reload.md#可以原位发布的常见改动)可在检查通过后原位更新。未受管的新导入、替换已有导入、删除原有公开方法、改变已有类的基类或不兼容的参数列表通常需要重新装载。涉及现有 Qt 对象时，需要适配器支持状态交接或重启。已经执行的任意外部副作用无法撤销。
 
 类中重复定义同名方法时，清理已被覆盖且没有装饰器、默认值或中间引用的普通方法可以在线生效。若同时删掉启动时实际绑定的方法，回执会给出 `definition_removed`、原方法的限定名和**旧版**行号。恢复该定义后保存可以重试，确认要删除则重启应用。
 

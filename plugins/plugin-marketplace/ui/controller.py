@@ -60,7 +60,7 @@ _LOCAL_TASK_KINDS = ("enable", "disable", "uninstall")
 
 _DEV_PLUGINS_DIR = Path(__file__).resolve().parent.parent.parent.parent / "plugins"
 
-# 注册表引用：由 ui/__init__.py 的 register_ui 注入（无 Qt 界面依赖）
+# 注册表引用由 MarketplacePage 初始化时注入，卸载时清除。
 ui_registry = None
 
 # ── 精选分组配置 ────────────────────────────────────────────

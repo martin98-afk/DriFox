@@ -776,6 +776,27 @@ def apply(ctx):
         await self.manager.aclose()
         self.assertCountEqual(log, ["start app", "start other"])
 
+    async def test_confined_source_checks_opened_windows_path_before_reading(self):
+        import os
+        from unittest.mock import patch
+
+        from drifox_zero.loaders import _source_file
+
+        if os.name != "nt":
+            self.skipTest("仅 Windows 通过已打开的句柄核对路径")
+        entry = self.store("sample", "async def apply(ctx): pass").resolve()
+        with patch.object(Path, "resolve", side_effect=AssertionError("普通盘符不应再次打开路径")):
+            self.assertEqual(_source_file.read_source(entry, 100, confined=True), entry.read_bytes())
+
+        def redirected(handle, output, capacity, flags):
+            output.value = "\\\\?\\" + str(entry.with_name("different.py"))
+            return len(output.value)
+
+        with patch.object(_source_file, "_final_path", redirected), patch.object(os, "read") as read:
+            with self.assertRaises(PermissionError):
+                _source_file.read_source(entry, 100, confined=True)
+            read.assert_not_called()
+
     async def test_portable_read_retries_short_reads_and_closes_handles(self):
         import os
         from unittest.mock import patch

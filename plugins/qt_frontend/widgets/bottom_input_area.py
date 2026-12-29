@@ -11,7 +11,7 @@ from collections import Counter
 from datetime import datetime
 from functools import lru_cache
 from itertools import count, pairwise
-from typing import Optional
+from typing import NamedTuple, Optional
 
 from PyQt5.QtCore import (
     QDir,
@@ -224,6 +224,47 @@ _COMMAND_MENTION_TYPE = QTextFormat.UserObject + 3
 _COMMAND_MENTION_NAME_PROP = QTextFormat.UserProperty + 4
 
 
+_SESSION_MENTION_TYPE = QTextFormat.UserObject + 4
+_SESSION_ID_PROP = QTextFormat.UserProperty + 6
+_SESSION_TITLE_PROP = QTextFormat.UserProperty + 7
+_SESSION_INSTANCE_PROP = QTextFormat.UserProperty + 8
+_session_instances = count()
+
+
+class SessionLink(NamedTuple):
+    session_id: str
+    title: str
+
+    @classmethod
+    def from_format(cls, fmt):
+        return cls(fmt.stringProperty(_SESSION_ID_PROP), fmt.stringProperty(_SESSION_TITLE_PROP))
+
+    def make_format(self):
+        fmt = QTextCharFormat()
+        fmt.setObjectType(_SESSION_MENTION_TYPE)
+        fmt.setProperty(_SESSION_ID_PROP, self.session_id)
+        fmt.setProperty(_SESSION_TITLE_PROP, self.title)
+        # 删除两个同名引用之间的空格时，Qt 不应把相同格式的两个对象合并为单一片段。
+        fmt.setProperty(_SESSION_INSTANCE_PROP, next(_session_instances))
+        fmt.setVerticalAlignment(QTextCharFormat.VerticalAlignment.AlignTop)
+        return fmt
+
+
+def session_spans(text, refs):
+    """只接受由编辑器记录、位置和原文仍相符的引用。不按标题反查会话。"""
+    previous = 0
+    for item in refs or ():
+        if not isinstance(item, dict):
+            continue
+        start, sid, title = item.get("start"), item.get("session_id"), item.get("title")
+        if not isinstance(start, int) or start < previous or not isinstance(sid, str) or not sid:
+            continue
+        if not isinstance(title, str) or not title or not text.startswith("@" + title, start):
+            continue
+        previous = start + 1 + len(title)
+        yield start, previous, SessionLink(sid, title)
+
+
 def _mention_basename(path: str) -> str:
     """兼容跨平台恢复的 Windows 路径，保留本机文件名中的合法反斜线。"""
     if path.startswith("\\\\") or (len(path) > 2 and path[1:3] == ":\\"):
@@ -405,6 +446,7 @@ class SendableTextEdit(TextEdit):
         self.send_btn.set_send_enabled(False)
 
         self._plain_snapshot = None
+        self._session_refs = []
         self._checked_placeholder_text = None
         self._redo_available = False
         self._restored_span = None
@@ -427,6 +469,7 @@ class SendableTextEdit(TextEdit):
         #    文档布局拿到悬空指针，绘制时直接崩溃。
         self._file_mention_object = FileMentionObject()
         self.document().documentLayout().registerHandler(_FILE_MENTION_TYPE, self._file_mention_object)
+        self.document().documentLayout().registerHandler(_SESSION_MENTION_TYPE, self._file_mention_object)
         # 助手提及胶囊（@ 智能体角色）同款强引用要求
         self._assistant_mention_object = AssistantMentionObject()
         self.document().documentLayout().registerHandler(_ASSISTANT_MENTION_TYPE, self._assistant_mention_object)
@@ -1275,6 +1318,7 @@ class SendableTextEdit(TextEdit):
         if snapshot is not None and snapshot[0] is doc and snapshot[1] == doc.revision():
             return snapshot[3]
         self._plain_snapshot = None
+        self._session_refs = []
         raw = doc.toRawText().replace("\ufdd0", "\u2029").replace("\ufdd1", "\u2029")
         # 只从 Qt 拷贝一次全文。无对象时遵守 QTextEdit.toPlainText 的空格和换行语义；
         # 有胶囊时保持原始软换行和不换行空格，避免额外构建一份随即丢弃的纯文本。
@@ -1286,8 +1330,10 @@ class SendableTextEdit(TextEdit):
         # 只处理含对象的段落，普通正文按整片复制，长草稿无需为每行分配字符串。
         output: list[str] = []
         start = 0
+        plain_pos = 0
         for left, end, block in self._object_blocks(doc, raw):
             output.append(raw[start:left])
+            plain_pos += left - start
             parts: list[str] = []
             it = block.begin()
             while not it.atEnd():
@@ -1302,6 +1348,10 @@ class SendableTextEdit(TextEdit):
                     if fmt.objectType() == _FILE_MENTION_TYPE and is_single_object:
                         path = fmt.stringProperty(_FILE_MENTION_PATH_PROP) or ""
                         parts.append(f"[[{_mention_basename(path)}]]")
+                    elif fmt.objectType() == _SESSION_MENTION_TYPE and is_single_object:
+                        link = SessionLink.from_format(fmt)
+                        self._session_refs.append({"start": plain_pos, "session_id": link.session_id, "title": link.title})
+                        parts.append("@" + link.title)
                     elif fmt.objectType() == _ASSISTANT_MENTION_TYPE and is_single_object:
                         name = fmt.stringProperty(_ASSISTANT_MENTION_NAME_PROP) or ""
                         parts.append(f"@{name}")
@@ -1310,6 +1360,7 @@ class SendableTextEdit(TextEdit):
                         parts.append(f"/{name}")
                     else:
                         parts.append(frag.text())
+                    plain_pos += len(parts[-1])
                 it += 1
             output.extend(parts)
             start = end
@@ -1534,6 +1585,7 @@ class SendableTextEdit(TextEdit):
         return frag.charFormat().objectType() in (
             _FILE_MENTION_TYPE,
             _ASSISTANT_MENTION_TYPE,
+            _SESSION_MENTION_TYPE,
             _COMMAND_MENTION_TYPE,
         )
 
@@ -1546,6 +1598,8 @@ class SendableTextEdit(TextEdit):
         if ot == _FILE_MENTION_TYPE:
             path = fmt.stringProperty(_FILE_MENTION_PATH_PROP) or ""
             return len(f"[[{_mention_basename(path)}]]")
+        if ot == _SESSION_MENTION_TYPE:
+            return 1 + len(fmt.stringProperty(_SESSION_TITLE_PROP))
         if ot == _ASSISTANT_MENTION_TYPE:
             name = fmt.stringProperty(_ASSISTANT_MENTION_NAME_PROP) or ""
             return len(f"@{name}")
@@ -1801,11 +1855,29 @@ class SendableTextEdit(TextEdit):
         ``toPlainText()`` 展开为 ``@名字``，发送后 PreUserMessage hook
         依旧能识别并切换会话临时助手。
         """
+        self._insert_named_mention(self._make_assistant_format(name, color))
+
+    def insert_session_mention(self, session_id: str, title: str):
+        if session_id:
+            title = " ".join(title.splitlines()).strip() or "历史会话"
+            self._insert_named_mention(SessionLink(session_id, title).make_format())
+
+    def session_references(self, text: str):
+        """坐标来自展开过程，去掉发送时 strip 掉的前导空白。"""
+        plain = self.toPlainText()
+        if not self._session_refs:
+            return []
+        if plain == text:
+            return self._session_refs.copy()
+        if plain.strip() != text:
+            return []
+        lead = len(plain) - len(plain.lstrip())
+        return [dict(ref, start=ref["start"] - lead) for ref in self._session_refs]
+
+    def _insert_named_mention(self, fmt):
         cursor = self.textCursor()
         cursor_pos = cursor.position()
         trigger_pos = self._at_trigger_pos
-
-        fmt = self._make_assistant_format(name, color)
 
         if trigger_pos >= 0:
             cursor.setPosition(trigger_pos)
@@ -2185,6 +2257,7 @@ class SendableTextEdit(TextEdit):
             return
         # 保存当前输入为 working line，退出时恢复
         self._history_working_line = self.toPlainText()
+        self._history_working_refs = self.session_references(self._history_working_line)
         # 发出信号让 main_widget 保存当前附件到 _history_working_attachments
         self.enteringHistoryMode.emit()
         # 进入历史模式时，隐藏命令卡片
@@ -2215,7 +2288,7 @@ class SendableTextEdit(TextEdit):
                 self._suppress_slash_trigger = text.strip().startswith("/")
                 self.setPlainText(text)
                 # [[basename]] 字面占位符转回 inline 胶囊（依条目附件路径还原）
-                self.convert_placeholders_to_mentions(entry.get("attachments", []))
+                self.convert_placeholders_to_mentions(entry.get("attachments", []), entry.get("_session_refs"))
                 self.historyAttachmentsRestored.emit(entry.get("attachments", []))
             # 回看和退出都在末尾继续编辑，不能全选后让首个按键清空正文。
             self.moveCursor(QTextCursor.End)
@@ -2464,7 +2537,7 @@ class SendableTextEdit(TextEdit):
             self._syncing_attachments = False
         return True
 
-    def convert_placeholders_to_mentions(self, attachments: list):
+    def convert_placeholders_to_mentions(self, attachments: list, session_refs=None):
         """把正文中的 [[basename]]、@名字和开头已确认的 /命令转回行内对象
 
         历史条目 / working line 恢复走 setPlainText（纯文本通道），胶囊信息
@@ -2495,7 +2568,7 @@ class SendableTextEdit(TextEdit):
         command = self._leading_command(raw) if raw.startswith("/") else ""
         if command and len(raw) == len(command) + 1 and self._history_index < 0:
             command = ""
-        if not attachments and not name_colors and not command:
+        if not attachments and not name_colors and not command and not session_refs:
             return
         # basename → 待消耗路径队列（同名文件按占位符出现顺序逐个消耗）
         queues: dict[str, list[str]] = {}
@@ -2505,16 +2578,29 @@ class SendableTextEdit(TextEdit):
         # 此刻文档内无胶囊对象，super().toPlainText() 与重写版等价且更省事；
         # 文件占位符与 @名字 两种模式不重叠，span 可在同一份文本上收集
         spans: list[tuple[int, int, QTextCharFormat | None]] = []
+        # 同名智能体和标题里的 [[...]] 不得抢占选中的会话。
+        if session_refs:
+            # 屏蔽标题内的 @、空格和文件占位符，保留 Python 下标，Qt 坐标仍用原文计算。
+            pieces = []
+            pos = 0
+            for start, end, link in session_spans(raw, session_refs):
+                spans.append((start, end, link.make_format()))
+                pieces.extend((raw[pos:start], "\ufffc" * (end - start)))
+                pos = end
+            pieces.append(raw[pos:])
+            match_text = "".join(pieces)
+        else:
+            match_text = raw
         if command:
             spans.append((0, len(command) + 1, self._make_command_format(command)))
-        for m in placeholder_matches(raw):
+        for m in placeholder_matches(match_text):
             queue = queues.get(m.group(1))
             if queue:
                 # 正序消耗：正文第 N 个同名占位符 ↔ 附件列表第 N 个同名路径
                 path = queue.pop()
                 fmt = None if is_media(path) else self._make_mention_format(path)
                 spans.append((m.start(), m.end(), fmt))
-        for start, end, fmt in self._find_assistant_mention_spans(raw, name_colors):
+        for start, end, fmt in self._find_assistant_mention_spans(match_text, name_colors):
             spans.append((start, end, fmt))
         if not spans:
             return
@@ -2877,13 +2963,17 @@ class SendableTextEdit(TextEdit):
             return
         if event.matches(QKeySequence.Open):
             cursor = self.textCursor()
-            path = self._file_mention_at(cursor.selectionStart())
+            pos = cursor.selectionStart()
+            path = self._file_mention_object.target_at(self.document(), pos)
             if not path and not cursor.hasSelection():
-                path = self._file_mention_at(cursor.position() - 1)
+                path = self._file_mention_object.target_at(self.document(), pos - 1)
             if path and cursor.selectionEnd() - cursor.selectionStart() <= 1:
                 event.accept()
                 if not event.isAutoRepeat():
-                    self._open_file_mention(path)
+                    if isinstance(path, SessionLink):
+                        self._file_mention_object.open_path(self, path)
+                    else:
+                        self._open_file_mention(path)
                 return
         if event.key() in (Qt.Key_Return, Qt.Key_Enter) and self._suggestion_enter_held:
             if event.isAutoRepeat():
@@ -4474,6 +4564,8 @@ def _mention_accent(kind: int, role: str, accent: str, warning: str) -> str:
 
     if kind == _FILE_MENTION_TYPE:
         return accent
+    if kind == _SESSION_MENTION_TYPE:
+        return "#0891B2" if similar("#0D9488", accent) else "#0D9488"
     command = Colors.INFO if similar(warning, accent) else warning
     if kind == _COMMAND_MENTION_TYPE:
         return command
@@ -4539,7 +4631,12 @@ class FileMentionObject(QObject, QTextObjectInterface):
         return False
 
     @staticmethod
-    def open_path(edit, path: str):
+    def open_path(edit, path: str | SessionLink):
+        if isinstance(path, SessionLink):
+            from .session_preview import show_reference
+
+            show_reference(edit, path)
+            return
         owner = edit.parentWidget()
         while owner is not None:
             open_file = getattr(owner, "_on_open_file_requested", None)
@@ -4547,6 +4644,20 @@ class FileMentionObject(QObject, QTextObjectInterface):
                 open_file(os.path.abspath(path))
                 return
             owner = owner.parentWidget()
+
+    @staticmethod
+    def target_at(doc, index):
+        if index < 0 or index >= doc.characterCount() - 1 or doc.characterAt(index) != _OBJECT_REPLACEMENT:
+            return None
+        cursor = QTextCursor(doc)
+        cursor.setPosition(index)
+        cursor.setPosition(index + 1, QTextCursor.MoveMode.KeepAnchor)
+        fmt = cursor.charFormat()
+        if fmt.objectType() == _SESSION_MENTION_TYPE:
+            return SessionLink.from_format(fmt)
+        if fmt.objectType() == _FILE_MENTION_TYPE:
+            return fmt.stringProperty(_FILE_MENTION_PATH_PROP)
+        return None
 
     def path_at(self, edit, point, *, hover=False):
         pos = QPointF(point) + QPointF(edit.horizontalScrollBar().value(), edit.verticalScrollBar().value())
@@ -4556,14 +4667,7 @@ class FileMentionObject(QObject, QTextObjectInterface):
         if hover and motion and motion.index == index >= 0 and motion.revision == doc.revision():
             motion.set_hovered(True)
             return motion.path
-        path = None
-        if index >= 0 and doc.characterAt(index) == _OBJECT_REPLACEMENT:
-            cursor = QTextCursor(doc)
-            cursor.setPosition(index)
-            cursor.setPosition(index + 1, QTextCursor.MoveMode.KeepAnchor)
-            fmt = cursor.charFormat()
-            if fmt.objectType() == _FILE_MENTION_TYPE:
-                path = fmt.stringProperty(_FILE_MENTION_PATH_PROP)
+        path = self.target_at(doc, index)
         if hover:
             if path:
                 if motion is None:
@@ -4637,7 +4741,7 @@ class FileMentionObject(QObject, QTextObjectInterface):
                 self._available = width if self._available is None else min(width, self._available)
         cached = self._sizes.get(path)
         if cached is None:
-            name = _mention_basename(path) or path or "?"
+            name = path.title if isinstance(path, SessionLink) else _mention_basename(path) or path or "?"
             text = self._display_name(name, self._fm, self._available)
             width = self._inset + math.ceil(self._fm.horizontalAdvance(text))
             cached = self._sizes[path] = (QSizeF(width, self._height), text)
@@ -4645,29 +4749,39 @@ class FileMentionObject(QObject, QTextObjectInterface):
 
     def intrinsicSize(self, doc, posInDocument, format) -> QSizeF:  # noqa: A002
         font = doc.defaultFont() if doc else QFont()
-        path = format.stringProperty(_FILE_MENTION_PATH_PROP) if format else ""
+        path = self._link_target(format)
         return self._measure(doc, font, path)[0]
+
+    @staticmethod
+    def _link_target(fmt):
+        if fmt and fmt.objectType() == _SESSION_MENTION_TYPE:
+            return SessionLink.from_format(fmt)
+        return fmt.stringProperty(_FILE_MENTION_PATH_PROP) if fmt else ""
 
     def drawObject(self, painter, rect, doc, posInDocument, format):  # noqa: A002
         """与正文共用字体和基线，悬停只绘制下划线，不改布局或文档格式。"""
         if painter is None:
             return
         font = doc.defaultFont() if doc else QFont()
-        path = format.stringProperty(_FILE_MENTION_PATH_PROP) if format else ""
+        path = self._link_target(format)
         size, text = self._measure(doc, font, path)
         fm = self._fm
-        ink = _mention_ink(_FILE_MENTION_TYPE, bubble=self._read_only)
+        kind = _SESSION_MENTION_TYPE if isinstance(path, SessionLink) else _FILE_MENTION_TYPE
+        ink = _mention_ink(kind, bubble=self._read_only)
         baseline = _mention_baseline(doc, posInDocument, rect, fm)
         icon_size = self._icon_size_for(size.height())
         x = rect.left() + self._PAD_LEFT
 
         painter.save()
         try:
-            if self._directories is None:
-                from .mention_directories import MentionDirectories
+            if isinstance(path, SessionLink):
+                icon = AppIcon.CHAT.icon(color=ink)
+            else:
+                if self._directories is None:
+                    from .mention_directories import MentionDirectories
 
-                self._directories = MentionDirectories(self)
-            icon = self._icon_for(path, is_directory=self._directories.is_directory(path, doc), color=ink)
+                    self._directories = MentionDirectories(self)
+                icon = self._icon_for(path, is_directory=self._directories.is_directory(path, doc), color=ink)
             if icon is not None:
                 top = baseline - (fm.capHeight() + icon_size) / 2
                 # QTextEdit 重绘时传入的原生绘制设备不归 Python 所有。让着色引擎只在

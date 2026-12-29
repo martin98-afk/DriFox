@@ -11,7 +11,17 @@ from PyQt5.QtWidgets import QBoxLayout, QWidget
 
 from .live_component import _discard, validate_widget
 
-_BUILTINS = ("QLabel", "QPushButton", "QCheckBox", "QRadioButton", "QToolButton", "QFrame", "QWidget")
+_EDITORS = (QtWidgets.QLineEdit, QtWidgets.QPlainTextEdit, QtWidgets.QTextEdit)
+_BUILTINS = (
+    "QLabel",
+    "QPushButton",
+    "QCheckBox",
+    "QRadioButton",
+    "QToolButton",
+    "QFrame",
+    "QWidget",
+    *(cls.__name__ for cls in _EDITORS),
+)
 _SETTERS = {
     "setText",
     "setToolTip",
@@ -56,7 +66,7 @@ def _field(expr, receiver):
     return ""
 
 
-def _placements(method, receiver):
+def _placements(method, receiver, previous=None):
     from ..live_ui import _target
 
     if not isinstance(method, ast.FunctionDef):
@@ -112,7 +122,8 @@ def _placements(method, receiver):
             result[key] = _Place(
                 key, field, layout, ctor, setup.get(key, []), index, stretch, following.get(layout, "")
             )
-        if field:
+        # 后续新控件尚未创建，连续 addWidget 共用下一个已在布局中的定位点。
+        if field and index is None and (ctor is None or previous is None or key in previous):
             following[layout] = field
     return dict(reversed(result.items()))
 
@@ -128,7 +139,31 @@ def _layout(host, path):
     return value
 
 
+def _editor_connections(actions):
+    from ..live_ui import _READERS
+
+    connections = []
+    for action in actions:
+        name = action.func.attr
+        if name == "connect":
+            connections.append(ast.dump(action))
+        elif (
+            name not in _READERS
+            or name == "setText"
+            or action.keywords
+            or not action.args
+            or any(not isinstance(n, ast.Constant) or type(n.value) not in (str, int) for n in action.args)
+        ):
+            raise ValueError(f"新增输入框只支持直接设置展示属性或连接信号，无法装配 {name}")
+    return connections
+
+
 def setup_inserted(widget, receiver, actions):
+    if type(widget) in _EDITORS:
+        # 输入框的初始属性与后续修改都交给 _delta，保留撤回语句前的 Qt 默认值。
+        _editor_connections(actions)
+        widget._live_setup = (receiver, actions)
+        return
     widget._live_setup = (receiver, actions)
     for action in actions:
         name = action.func.attr
@@ -145,11 +180,12 @@ def connect_inserted(host, widget):
             continue
         signal = action.func.value
         callback = _field(action.args[0], receiver) if len(action.args) == 1 and not action.keywords else None
-        if (
-            not isinstance(signal, ast.Attribute)
-            or signal.attr not in {"clicked", "toggled", "pressed", "released"}
-            or not callback
-        ):
+        allowed = (
+            {"returnPressed", "textEdited", "editingFinished"}
+            if type(widget) is QtWidgets.QLineEdit
+            else {"clicked", "toggled", "pressed", "released"}
+        )
+        if not isinstance(signal, ast.Attribute) or signal.attr not in allowed or not callback:
             raise ValueError("新增控件只能直接连接宿主方法")
         getattr(widget, signal.attr).connect(getattr(host, callback))
 
@@ -179,6 +215,8 @@ def _create(host, receiver, place, module, undo):
         args.pop()
     if any(not isinstance(n, ast.Constant) for n in args):
         raise ValueError("新增控件需使用直接的字面量构造参数")
+    if cls in _EDITORS and (args or not place.field):
+        raise ValueError("新增输入框需要命名字段和空白初始内容")
     values = [n.value for n in args]
     if positional:
         values.append(parent)
@@ -238,27 +276,33 @@ def _caption_changes(before, after):
 
 
 def _update_captions(host, captions, undo):
-    from ..live_ui import _apply, _text_label
+    from ..live_ui import _LOCAL_LABELS, _apply, _text_label
 
-    # 同一轮可能交换两个标题。先按旧版确定所有目标，重复、已删除或被业务改写的文案跳过。
-    targets = {}
+    # 同一轮可能交换标题。每个布局只遍历一次，重复、已删除或被业务改写的文案跳过。
+    by_layout = {}
     for path, kind, previous, text in captions:
+        changes = by_layout.setdefault(path, {})
+        key = (kind, previous)
+        changes[key] = text if key not in changes else None
+    labels = tuple(_LOCAL_LABELS.values())
+    for path, changes in by_layout.items():
         try:
             layout = _layout(host, path)
         except ValueError:
             continue
-        matches = [
-            child
-            for index in range(layout.count())
-            if type(child := layout.itemAt(index).widget()) is kind and _text_label(child) and child.text() == previous
-        ]
-        if len(matches) == 1:
-            child = matches[0]
-            targets[child] = (previous, text) if child not in targets else None
-    for child, values in targets.items():
-        if values:
-            previous, text = values
-            _apply(child, (), "setText", (previous,), (text,), None, undo)
+        targets = {}
+        for index in range(layout.count()):
+            item = layout.itemAt(index)
+            child = item.widget() if item is not None else None
+            if not isinstance(child, labels) or not _text_label(child):
+                continue
+            key = type(child), child.text()
+            if key in changes:
+                targets[key] = child if key not in targets else None
+        for key, child in targets.items():
+            text = changes[key]
+            if child is not None and text is not None:
+                _apply(child, (), "setText", (key[1],), (text,), None, undo)
 
 
 def sync_layout(host, change, receiver, undo, plans=None):
@@ -267,7 +311,8 @@ def sync_layout(host, change, receiver, undo, plans=None):
         plans = {}
     key = (change.before, change.after, receiver)
     if key not in plans:
-        before, after = _placements(change.before, receiver), _placements(change.after, receiver)
+        before = _placements(change.before, receiver)
+        after = _placements(change.after, receiver, before)
         plans[key] = before, after, tuple(_caption_changes(before, after))
     before, after, captions = plans[key]
     if captions:
@@ -289,6 +334,24 @@ def sync_layout(host, change, receiver, undo, plans=None):
             idx = layout.indexOf(widget)
             if idx < 0 or old.field and vars(host).get(old.field) is not widget:
                 raise ValueError("动态控件已由其他布局或宿主接管")
+            if type(widget) in _EDITORS:
+                # 不销毁正在输入的文档，原对象保留输入法、选区、撤销栈和已有信号。
+                if (
+                    new
+                    and old.layout == new.layout
+                    and ast.compare(old.ctor, new.ctor)
+                    and _editor_connections(old.setup) == _editor_connections(new.setup)
+                ):
+                    undo.callback(setattr, widget, "_live_setup", widget._live_setup)
+                    widget._live_setup = (receiver, new.setup)
+                    if old.signature()[3:] != new.signature()[3:]:
+                        undo.callback(layout.insertWidget, idx, widget, layout.stretch(idx))
+                        layout.removeWidget(widget)
+                        _insert(host, new, layout, widget, undo)
+                    continue
+                empty = not widget.text() if isinstance(widget, QtWidgets.QLineEdit) else widget.document().isEmpty()
+                if not empty:
+                    raise ValueError(f"输入框 {old.field} 仍有草稿，无法撤回或重建")
             if new and old.layout == new.layout and old.signature()[1:3] == new.signature()[1:3]:
                 undo.callback(layout.insertWidget, idx, widget, layout.stretch(idx))
                 layout.removeWidget(widget)

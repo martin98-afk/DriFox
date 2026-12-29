@@ -519,7 +519,7 @@ def test_sparse_refresh_visits_each_widget_once_across_nested_windows(qtbot):
     root = Target()
     qtbot.addWidget(root)
     child = Derived(root)
-    dialog = Derived(root, Qt.Window)
+    dialog = Derived(root, Qt.WindowType.Window)
     leaf = Derived(dialog)
     with ReloadTransaction() as undo:
         live_ui.refresh((_change(Target, "refresh_live"), _change(Derived, "paintEvent")), undo)

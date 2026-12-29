@@ -138,7 +138,7 @@ def _analyzer(pipe):
             return
 
 
-def _isolated(size, fn, *args):
+def _isolated(size, fn, *args, packed=False):
     """大文件的 AST 和编译共用同一个编译器，只接收当前编译器现场生成的结果。"""
     if (
         # 入口还要遍历语法树。中等大小的密集定义也会长时间占用主解释器。
@@ -166,7 +166,7 @@ def _isolated(size, fn, *args):
         _compiler.expires = time.monotonic() + _MAX_AGE
         payload = _compiler.instance.call(fn, *args)
         if payload is not None:
-            return marshal.loads(payload)
+            return payload if packed else marshal.loads(payload)
     except Exception as exc:
         close_compiler()
         if not getattr(sys, "frozen", False):
@@ -175,8 +175,8 @@ def _isolated(size, fn, *args):
     return None
 
 
-def _compile_child(raw: bytes, filename: str) -> CodeType:
-    code = _isolated(len(raw), _compile_bytes, raw, filename, sys.flags.optimize)
+def _compile_child(raw: bytes, filename: str, *, packed: bool = False) -> CodeType | bytes:
+    code = _isolated(len(raw), _compile_bytes, raw, filename, sys.flags.optimize, packed=packed)
     if code is not None:
         return code
     return compile(raw, filename, "exec", dont_inherit=True)
@@ -267,7 +267,7 @@ class _Prepared(NamedTuple):
 
 class _PreparedChild(NamedTuple):
     source: bytes
-    code: CodeType | SyntaxError
+    code: CodeType | bytes | SyntaxError
     expires: float
 
 
@@ -389,7 +389,7 @@ def _remember(path: Path, item: _Prepared | _PreparedChild) -> None:
         _pending[path] = item
 
 
-def _prepare_child(path: Path, root: Path) -> None:
+def _prepare_child(path: Path, root: Path, *, packed: bool = False) -> None:
     """子模块按 SourceFileLoader 的原始字节编译，既不导入，也不把它当作入口授权。"""
     stamp = path.lstat()
     if not stat.S_ISREG(stamp.st_mode) or stamp.st_size > _MAX_BYTES:
@@ -400,11 +400,25 @@ def _prepare_child(path: Path, root: Path) -> None:
     if len(raw) > _MAX_BYTES or version_of(stamp) != version_of(path.stat()):
         return
     try:
-        code = _compile_child(raw, str(path))
+        code = _compile_child(raw, str(path), packed=packed)
     except SyntaxError as exc:
         # 保留原异常类型、源码行和定位信息，不持有监听线程的异常栈。
         code = type(exc)(*exc.args)
     _remember(path, _PreparedChild(raw, code, time.monotonic() + _MAX_AGE))
+
+
+def check_child_syntax(path: Path) -> None:
+    """候选明确有语法错误时复核原文，避免先销毁旧窗口再重新注册。"""
+    with _lock:
+        item = _pending.get(path)
+    if isinstance(item, _PreparedChild) and isinstance(item.code, SyntaxError) and item.expires >= time.monotonic():
+        try:
+            current = read_source(path, len(item.source) + 1, confined=True)
+        except FileNotFoundError:
+            # 后续保存可能已经移除这个文件及其导入。以入口实际加载为准。
+            return
+        if current == item.source:
+            raise type(item.code)(*item.code.args)
 
 
 def take_child_code(path: Path, source: bytes) -> CodeType | None:
@@ -418,10 +432,17 @@ def take_child_code(path: Path, source: bytes) -> CodeType | None:
         return None
     if isinstance(item.code, SyntaxError):
         raise item.code
+    # 只有独立编译器在本次进程内返回的字节码能进入这里。源码已完整复核，展开不占用队列锁。
+    if isinstance(item.code, bytes):
+        try:
+            code = marshal.loads(item.code)
+        except (EOFError, TypeError, ValueError):
+            return None
+        return code if isinstance(code, CodeType) else None
     return item.code
 
 
-def prepare_changes(events, *, ui: bool = False, ui_root: Path | None = None) -> None:
+def prepare_changes(events, *, ui: bool = False, ui_root: Path | None = None, packed_children: bool = False) -> None:
     """批量安装、删除和不属于当前 UI 目录的辅助文件走常规加载。"""
     if len(events) > _event_limit():
         return
@@ -451,7 +472,7 @@ def prepare_changes(events, *, ui: bool = False, ui_root: Path | None = None) ->
         seen.add(path)
         try:
             if child:
-                _prepare_child(path, ui_root if ui and ui_root is not None else path.parent)
+                _prepare_child(path, ui_root if ui and ui_root is not None else path.parent, packed=packed_children)
             else:
                 _prepare(path, ui=ui)
         except Exception as exc:
@@ -535,7 +556,8 @@ def prepare_ui_startup(directories) -> None:
                     if not stat.S_ISREG(stamp.st_mode):
                         continue
                     if _ISOLATED_CHILD_BYTES <= stamp.st_size <= min(remaining, _MAX_BYTES):
-                        prepare_changes([(1, str(path))], ui=True, ui_root=folder)
+                        # 启动时预猜的面板多数不会立即打开，保留编译器原始返回值直到实际导入。
+                        prepare_changes([(1, str(path))], ui=True, ui_root=folder, packed_children=True)
                         remaining -= stamp.st_size
                         slots -= 1
                         if not slots or remaining < _ISOLATED_CHILD_BYTES:

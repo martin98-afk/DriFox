@@ -287,8 +287,10 @@ def _apply_fence_line(line, start, marker, open_pos, chart_pos, lang):
     return marker, open_pos, chart_pos, lang
 
 
-def _advance_fences(text: str, pos: int, marker: str, open_pos: int, chart_pos: int, lang: str, include_partial: bool = False) -> tuple:
-    """按围栏标记跳跃推进（无标记的行由 C 级 search 跳过，不逐行扫）。
+def _advance_fences(
+    text: str, pos: int, marker: str, open_pos: int, chart_pos: int, lang: str, include_partial: bool = False
+) -> tuple:
+    """按围栏标记跳跃推进，只检查包含完整候选标记的行。
 
     语义与 `_scan_chart_fences` 逐项一致：一行只认首个标记、标记前必须是空白、
     开栏记录完整 marker（`{3,}`）、同 marker 的独立行闭合。
@@ -308,7 +310,7 @@ def _advance_fences(text: str, pos: int, marker: str, open_pos: int, chart_pos: 
             return line_start, marker, open_pos, chart_pos, lang
         if not marker or core._matches_fence_indent(text, open_pos, line_start, start):
             marker, open_pos, chart_pos, lang = _apply_fence_line(
-                text[start:end if end >= 0 else size].rstrip(), start, marker, open_pos, chart_pos, lang
+                text[start : end if end >= 0 else size].rstrip(), start, marker, open_pos, chart_pos, lang
             )
         if end < 0:
             return line_start, marker, open_pos, chart_pos, lang
@@ -403,39 +405,45 @@ _SVG_TAG_START = re.compile(r"<!--|</?svg(?=[\s/>])", re.I)
 
 
 def _advance_svg_body(text: str, state: tuple, pos: int) -> tuple[int | None, tuple, int]:
-    """只跨过完整标签。未结束的注释保留两个字符，普通属性沿用全量渲染的引号规则。"""
+    """保留嵌套深度、未闭合注释及待定标签起点，属性引号仍由全量渲染规则处理。"""
     core = _core()
-    depth, in_comment = state
+    depth, in_comment, tag_start = state
     size = len(text)
     while True:
         if in_comment:
             end = text.find("-->", pos)
             if end < 0:
-                return None, (depth, True), max(pos, size - 2)
+                return None, (depth, True, -1), max(pos, size - 2)
             pos = end + 3
             in_comment = False
-        match = _SVG_TAG_START.search(text, pos)
-        if match is None:
-            # 最长的待定前缀是 </svg，下一包的首字符决定它是否为标签。
-            return None, (depth, False), max(pos, size - 5)
-        pos = match.start()
-        if text.startswith("<!--", pos):
-            in_comment = True
-            pos += 4
-            continue
+        if tag_start < 0:
+            match = _SVG_TAG_START.search(text, pos)
+            if match is None:
+                # 最长的待定前缀是 </svg，下一包的首字符决定它是否为标签。
+                return None, (depth, False, -1), max(pos, size - 5)
+            pos = match.start()
+            if text.startswith("<!--", pos):
+                in_comment = True
+                pos += 4
+                continue
+            tag_start = pos
+        # 属性可能跨越很多分块。只有又出现 > 时才需要解析整个标签。
         if text.find(">", pos) < 0:
-            return None, (depth, False), pos
-        tag = core._SVG_TAG.match(text, pos)
+            return None, (depth, False, tag_start), size
+        tag = core._SVG_TAG.match(text, tag_start)
         if tag is None:
+            if text.find("<", tag_start + 1) < 0:
+                return None, (depth, False, tag_start), size
             # 未闭合的引号可能使后续标记变成属性内容。整帧回退，保留开头供追加后复核。
-            return None, (), pos
-        if text.startswith("</", pos):
+            return None, (), tag_start
+        if text.startswith("</", tag_start):
             depth -= 1
         elif not text.startswith("/>", tag.end() - 2):
             depth += 1
         pos = tag.end()
         if depth == 0:
             return pos, (), pos
+        tag_start = -1
 
 
 # 已匹配的半截标签由 pending 保留。尚未匹配的围栏最多有 3 个缩进空格和 2 个标记。
@@ -524,7 +532,7 @@ def _advance_svg(text: str, pending: tuple, anchor: int) -> tuple:
                 return start, ("style", start, None, resume), anchor
             pos = end
         elif token == "<svg":
-            end, meta, resume = _advance_svg_body(text, (0, False), start)
+            end, meta, resume = _advance_svg_body(text, (0, False, -1), start)
             if end is None:
                 if not meta:
                     return len(core._svg_stream_prefix(text)), (), start

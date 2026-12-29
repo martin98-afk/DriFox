@@ -26,7 +26,7 @@ refresh_workbench 时调用），页面自行实现可选协议 ``refresh_data()
 """
 
 import base64
-import mimetypes
+import stat
 from bisect import bisect_left, bisect_right
 from contextlib import contextmanager
 from functools import lru_cache
@@ -63,6 +63,7 @@ from PyQt5.QtWidgets import (
 from ..utils import project_changed
 from ..utils.design_tokens import Animations, Colors, font_size_css, qcolor_from_token
 from ..utils.motion import HorizontalWheelMotion, retarget
+from ..utils.render_cache import render_cache
 from ..utils.appearance import get_font_family_css
 from ..utils.app_icon import AppIcon
 from loguru import logger
@@ -87,26 +88,36 @@ TAB_MAX_WIDTH = 160  # 页签按钮最大宽（超长标题省略，完整文案
 _START_TAB_LABEL = "开始页"
 _START_TAB_PREFIX = "start-"
 
-_ICON_URI_CACHE: Dict[Tuple[str, int], str] = {}
+# 常见图标使用标准 MIME，避免首次绘制工作台时同步枚举 Windows 注册表。
+_ICON_TYPES = {
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+
+
+@render_cache(maxsize=256, max_bytes=2 * 1024 * 1024)
+def _icon_uri(path: str, mtime_ns: int, size: int, inode: int) -> str:
+    file = Path(path)
+    mime = _ICON_TYPES.get(file.suffix.lower())
+    if not mime:
+        import mimetypes
+
+        mime = mimetypes.guess_type(file.name)[0] or "image/svg+xml"
+    return f"data:{mime};base64," + base64.b64encode(file.read_bytes()).decode("ascii")
 
 
 def _read_icon_uri(path: Any) -> str:
     """插件图标文件 → data URI（读取失败返回空串）"""
     try:
         p = Path(str(path))
-        if not p.is_file():
+        stamp = p.stat()
+        if not stat.S_ISREG(stamp.st_mode):
             return ""
-        stat = p.stat()
-        key = (str(p), int(stat.st_mtime_ns))
-        cached = _ICON_URI_CACHE.get(key)
-        if cached is not None:
-            return cached
-        mime = mimetypes.guess_type(p.name)[0] or "image/svg+xml"
-        uri = f"data:{mime};base64," + base64.b64encode(p.read_bytes()).decode("ascii")
-        if len(_ICON_URI_CACHE) > 256:
-            _ICON_URI_CACHE.clear()
-        _ICON_URI_CACHE[key] = uri
-        return uri
+        return _icon_uri(str(p), stamp.st_mtime_ns, stamp.st_size, stamp.st_ino)
     except Exception:  # noqa: BLE001 - 图标缺失不阻断开始页
         return ""
 

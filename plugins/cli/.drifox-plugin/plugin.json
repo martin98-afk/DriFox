@@ -48,6 +48,10 @@
     "dependencies.py": [
       "services"
     ],
+    "plugin_run.py": ["services"],
+    "service_card.py": ["services"],
+    "stdio_template.py": ["services"],
+    "stdio_view_template.py": ["services"],
     "plugin_dev.py": [
       "services"
     ],

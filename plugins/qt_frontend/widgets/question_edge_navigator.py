@@ -13,27 +13,27 @@ from .edge_navigator import EdgeNavigator
 
 
 class QuestionPreview:
-    __slots__ = ("_excerpt", "_format_title", "_title", "key", "_replies")
+    __slots__ = ("_excerpt", "_format_title", "_title", "key", "_replies", "_first_reply")
 
     def __init__(self, title, key, replies=None, *, format_title=False):
         self._title = title
         self._format_title = format_title
         self.key = key
         self._replies = replies
+        self._first_reply = None
         self._excerpt = None
 
     @property
     def replies(self):
-        # 多数提问只有一段纯文本回复，浏览或追加第二段时再创建可变列表。
         if self._replies is None:
-            self._replies = []
-        elif type(self._replies) is str:
-            self._replies = [self._replies]
+            self._replies = [] if self._first_reply is None else [self._first_reply]
+            self._first_reply = None
         return self._replies
 
     @replies.setter
     def replies(self, value):
         self._replies = value
+        self._first_reply = None
 
     @property
     def title(self):
@@ -50,7 +50,8 @@ class QuestionPreview:
         # 有工具调用的轮次可能有多条 assistant 消息。只在首次预览时提取最后一段可读回复。
         if self._excerpt is None:
             text = ""
-            for content in reversed(self.replies):
+            replies = (self._first_reply,) if self._first_reply is not None else self._replies or ()
+            for content in reversed(replies):
                 text = session_preview.get_reply_preview(engine_messages.content_to_text(content), max_len=220)
                 if text:
                     break
@@ -104,6 +105,8 @@ def locate_question_batch(batches, key, *, batch_index: QuestionBatchIndex | Non
     """
     if batch_index and (batch_index.batch_id != id(batches) or batch_index.size != len(batches)):
         batch_index = None
+    user_turn_id = engine_messages.user_turn_id
+    is_hook = engine_messages.is_hook_message
     if key.startswith("turn:"):
         turn_id = key[5:]
         if batch_index:
@@ -111,31 +114,28 @@ def locate_question_batch(batches, key, *, batch_index: QuestionBatchIndex | Non
             if index is None:
                 return None
             batch = batches[index]
-            if batch and engine_messages.user_turn_id(batch[0]) == turn_id and not engine_messages.is_hook_message(batch[0]):
+            if batch and user_turn_id(batch[0]) == turn_id and not is_hook(batch[0]):
                 return index
         # 未建前缀表或批次已替换时，仍按消息身份找，绝不按旧位置跳转。
         found = None
         for i, batch in enumerate(batches):
-            if batch and engine_messages.user_turn_id(batch[0]) == turn_id and not engine_messages.is_hook_message(batch[0]):
+            if batch and user_turn_id(batch[0]) == turn_id and not is_hook(batch[0]):
                 if found is not None:
                     return None
                 found = i
         return found
-    if batch_index and key.endswith("/1"):
-        stamp = key.rsplit("/", 2)[0]
+    target, _, ordinal = key.rpartition("/")
+    stamp = target.rpartition("/")[0]
+    if batch_index and ordinal == "1":
         index = batch_index.stamps.get(stamp)
         if index is not None and (batch := batches[index]):
             msg = batch[0]
-            if msg.get("role") == "user" and not engine_messages.user_turn_id(msg) and not engine_messages.is_hook_message(msg):
+            if msg.get("role") == "user" and not user_turn_id(msg) and not is_hook(msg):
                 identity, _ = question_identity(msg)
                 if f"{identity}/1" == key:
                     return index
     # 同秒连发或没有时间戳的旧记录，仅统计目标指纹，不保存沿途所有提问。
-    target, _, ordinal = key.rpartition("/")
-    stamp = target.rpartition("/")[0]
     occurrence = 0
-    user_turn_id = engine_messages.user_turn_id
-    is_hook = engine_messages.is_hook_message
     for index, batch in enumerate(batches):
         if not batch or batch[0].get("role") != "user":
             continue
@@ -156,7 +156,7 @@ def locate_question_batch(batches, key, *, batch_index: QuestionBatchIndex | Non
 def question_previews(messages):
     rows = []
     occurrences = {}
-    orphan = False
+    current = None
     # 一次快照只解析一次服务成员，下次刷新仍从能力池取最新实现。
     is_hook = engine_messages.is_hook_message
     user_turn_id = engine_messages.user_turn_id
@@ -168,9 +168,8 @@ def question_previews(messages):
                 # 上一个真实提问的预览里（否则预览显示的是邮件轮次的回复）。
                 # 非流式的普通任务邮件不走此分支，照常生成刻度行。
                 if engine_messages.is_hook_injected_team_mail(msg):
-                    orphan = True
+                    current = None
                 continue
-            orphan = False
             content = msg.get("content")
             turn_id = user_turn_id(msg)
             if turn_id:
@@ -183,13 +182,17 @@ def question_previews(messages):
                 key = f"{identity}/{occurrence}"
             # 纯文本沿用消息中的字符串；多模态转换出的临时长文本只保留标题所需前缀。
             source = text if isinstance(content, str) else text[:181]
-            rows.append(QuestionPreview(source, key, format_title=True))
-        elif role == "assistant" and rows and not orphan and (reply := msg.get("content")):
-            row = rows[-1]
-            if row._replies is None and type(reply) is str:
-                row._replies = reply
+            current = QuestionPreview(source, key, format_title=True)
+            rows.append(current)
+        elif role == "assistant" and current is not None and (reply := msg.get("content")):
+            # 单段回复无需列表。第二段到来时再分配，复合内容也只算一段。
+            if current._replies is not None:
+                current._replies.append(reply)
+            elif current._first_reply is None:
+                current._first_reply = reply
             else:
-                row.replies.append(reply)
+                current._replies = [current._first_reply, reply]
+                current._first_reply = None
     return rows
 
 

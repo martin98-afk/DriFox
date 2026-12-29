@@ -340,6 +340,7 @@
     ]
   },
   "reload_paths": {
+    "lsp": ["services"],
     "capabilities": [
       "services"
     ],

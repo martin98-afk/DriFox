@@ -42,6 +42,7 @@ import json
 import os
 import re
 import sys
+from collections.abc import Generator
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path, PureWindowsPath
@@ -72,6 +73,15 @@ _PLUGIN_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 # v9 重新发现没有 Python 入口的 stdio 服务。
 # v10 不要求 stdio 界面提供 Python 入口。
 _DISCOVERY_CACHE_SCHEMA_VERSION = 10
+
+
+def _finish_scan[T](steps: Generator[None, None, T]) -> T:
+    """命令行和运行时重扫同步消费桌面端的扫描步骤，返回同一个结果。"""
+    try:
+        while True:
+            next(steps)
+    except StopIteration as done:
+        return done.value
 
 
 def _normalize_plugin_name(raw: object, fallback: str) -> Optional[str]:
@@ -617,11 +627,10 @@ class PluginManager:
 
     def initialize(self, app_data_dir: Optional[Path] = None):
         """同步入口供命令行、重扫和测试使用。"""
-        for _ in self.initialize_steps(app_data_dir, desktop=False):
-            pass
+        _finish_scan(self.initialize_steps(app_data_dir, desktop=False))
 
     def initialize_steps(self, app_data_dir: Optional[Path] = None, *, desktop: bool = True):
-        """桌面冷启动在每个候选目录后让出控制权，由启动壳统一控制时间片。"""
+        """桌面启动在每个目录和缓存条目后让出控制权，由启动壳统一控制时间片。"""
         if self._initialized:
             return
 
@@ -662,7 +671,17 @@ class PluginManager:
         # 命中路径复用 _merge_discovered 合并语义 + 重放幂等副作用
         # （ensure_deps_on_path / _register_config_schema）；异常回退全扫。
         startup_probe.mark("p3.cache_probe_start")
-        hit = self._try_load_from_discovery_cache()
+        cache_key = None
+        if desktop:
+            # 缓存过期也沿用这一次扫描得到的版本，避免在主线程再次遍历全部清单。
+            try:
+                signature = yield from self._directory_signature_steps()
+                cache_key = self._discovery_cache_key(signature)
+            except Exception as exc:
+                logger.warning(f"[PluginManager] 无法取得发现缓存签名，回退全扫: {exc}")
+            hit = cache_key is not None and (yield from self._load_discovery_steps(cache_key))
+        else:
+            hit = self._try_load_from_discovery_cache()
         startup_probe.mark(f"p3.cache_probe_end(hit={hit})")
         if hit:
             self._prepare_mcp_imports()
@@ -680,12 +699,12 @@ class PluginManager:
             return
 
         # 在读取清单前固定目录版本。扫描途中再次保存时，下次重扫不能把新文件当作已加载。
-        cache_key = None
         try:
-            cache_key = self._discovery_cache_key()
-            self._last_scan_signature = self._rescan_signature(cache_key[3])
+            if not desktop:
+                cache_key = self._discovery_cache_key()
+            scan_signature = self._rescan_signature(cache_key[3]) if cache_key is not None else None
         except Exception:
-            self._last_scan_signature = None
+            scan_signature = None
         yield None
         if desktop:
             # 候选项只保留在当前生成器中。窗口中途关闭时不暴露半份插件表或配置卡。
@@ -698,6 +717,7 @@ class PluginManager:
             selected, _ = self._select_discovered(groups)
         else:
             selected, _ = self._scan_selected_plugins()
+        self._last_scan_signature = scan_signature
         self._plugins.update(selected)
         self.watch_path_epoch = object()
         self._apply_deps_conflict_gate(self._plugins)
@@ -970,6 +990,9 @@ class PluginManager:
     # ============================================================
 
     def _plugins_dir_signature(self, include_mtime: bool = True) -> tuple:
+        return _finish_scan(self._directory_signature_steps(include_mtime))
+
+    def _directory_signature_steps(self, include_mtime: bool = True) -> Generator[None, None, tuple]:
         """插件目录级签名：各插件根的存在性 + 其下每个插件目录名与 mtime_ns
 
         用于 rescan 短路：签名未变 = 目录层面的新增/删除状态与上次扫描一致
@@ -1016,6 +1039,7 @@ class PluginManager:
                         continue
                     if stamp is not None:
                         manifests.append((path, *stamp))
+                yield None
             try:
                 root_mtime = os.stat(root).st_mtime_ns if include_mtime else 0
             except OSError:
@@ -1049,7 +1073,7 @@ class PluginManager:
         )
         return (*roots, (self._allow_user_override(), frozenset(self._get_disabled_set())), signature[-1])
 
-    def _discovery_cache_key(self) -> list:
+    def _discovery_cache_key(self, signature: tuple | None = None) -> list:
         """缓存键四元组：schema 版本 + 宿主版本 + 插件 API 契约版本 + 目录/清单签名。"""
         from drifox_zero.distribution import inactive_services
         from drifox_zero.version_gate import HOST_PLUGIN_API_VERSION, host_version
@@ -1058,7 +1082,7 @@ class PluginManager:
             _DISCOVERY_CACHE_SCHEMA_VERSION,
             host_version(),
             HOST_PLUGIN_API_VERSION,
-            self._discovery_signature(),
+            self._discovery_signature() if signature is None else signature,
             *sorted(inactive_services()),
         ]
 
@@ -1128,6 +1152,9 @@ class PluginManager:
             logger.warning(f"[PluginManager] 发现缓存写入失败（忽略）: {e}")
 
     def _try_load_from_discovery_cache(self) -> bool:
+        return _finish_scan(self._load_discovery_steps())
+
+    def _load_discovery_steps(self, key: list | None = None) -> Generator[None, None, bool]:
         """尝试命中发现缓存：重建 _plugins 并重放幂等副作用。
 
         任何一步异常 / 键不等 / 条目损坏 → 返回 False 走三连全扫兜底。
@@ -1143,29 +1170,31 @@ class PluginManager:
             payload = json.loads(cache_file.read_text(encoding="utf-8"))
             # [T26] 键比较用规范化 JSON 串：signature 含 tuple，JSON roundtrip 后
             # tuple→list，直接 != 会恒不等导致缓存永不命中
-            key = self._discovery_cache_key()
+            if key is None:
+                key = self._discovery_cache_key()
             if json.dumps(payload.get("key"), sort_keys=True) != json.dumps(key, sort_keys=True):
                 logger.info("[PluginManager] 插件发现缓存键不匹配，full scan")
                 return False
+            from drifox_zero.distribution import bundled, inactive_services, trusted_path
+
             groups = payload.get("groups", {})
             rebuilt: Dict[str, Dict[str, PluginInfo]] = {}
             for gtype in ("system", "claude", "user"):
-                infos = []
+                infos = {}
                 for d in groups.get(gtype, []):
                     pi = self._plugin_info_from_cached(d)
                     if pi is None:
                         logger.info("[PluginManager] 发现缓存条目损坏，full scan")
                         return False
-                    from drifox_zero.distribution import bundled, inactive_services, trusted_path
-
                     if pi.name in inactive_services():
                         return False
                     if pi.name in bundled() and (
                         gtype != "system" or pi.path.name != pi.name or not trusted_path(pi.path)
                     ):
                         return False
-                    infos.append(pi)
-                rebuilt[gtype] = {p.name: p for p in infos}
+                    infos[pi.name] = pi
+                    yield None
+                rebuilt[gtype] = infos
             if not rebuilt["system"]:
                 return False
             # 合并重跑（与 rescan 同源语义，[T26]）

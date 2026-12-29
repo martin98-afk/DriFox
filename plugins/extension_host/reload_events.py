@@ -12,6 +12,11 @@ from drifox_zero.kernel import KNOWN_COMPONENTS, ROOT_FILE_COMPONENTS
 from drifox_zero.loaders._source_file import read_source
 
 
+# 共享静态资源只响应清单中明确指向 UI 的规则。JSON 必须逐文件声明，以免运行时写入触发刷新。
+_ROOT_COMPONENTS = frozenset(ROOT_FILE_COMPONENTS.values())
+_SHARED_FILES = (".py", ".json", ".qss", ".css", ".js", ".mjs", ".html", ".htm", ".svg", ".png", ".webp", ".ico")
+
+
 def normalize_path(path) -> str:
     if path is None or not str(path).strip():
         return ""
@@ -28,6 +33,42 @@ class PathIndex(dict[str, str]):
         self.paths = {plugin.name: plugin.path for plugin in plugins}
         super().__init__((normalize_path(path), name) for name, path in self.paths.items())
         self.epoch = epoch
+
+
+def recover_edits(index, watch_prefixes, since_ns, watch_filter, stop):
+    """仅在原生监听重连后按修改时间补投普通插件的保存。不保留常驻目录快照。"""
+    from drifox_zero.distribution import bundled
+
+    if not isinstance(index, PathIndex):
+        return
+    for name, path in index.paths.items():
+        # 随包服务按已加载源码逐一校验。普通插件仅遍历本次监听根直接发现的副本。
+        if bundled().get(name, {}).get("system_services"):
+            continue
+        root = Path(path)
+        if normalize_path(root.parent) + "/" not in watch_prefixes or root.is_symlink() or root.is_junction():
+            continue
+        folders = [str(root)]
+        while folders:
+            if stop.is_set():
+                return
+            try:
+                with os.scandir(folders.pop()) as entries:
+                    for entry in entries:
+                        if stop.is_set():
+                            return
+                        try:
+                            if entry.is_symlink() or entry.is_junction() or not watch_filter(2, entry.path):
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                folders.append(entry.path)
+                            elif entry.is_file(follow_symlinks=False):
+                                if entry.stat(follow_symlinks=False).st_mtime_ns >= since_ns:
+                                    yield 2, entry.path
+                        except OSError:
+                            continue  # 正在被编辑器替换，后续事件由已重建的监听接管。
+            except OSError:
+                continue
 
 
 def partition(changes, prefixes):
@@ -65,28 +106,44 @@ def partition(changes, prefixes):
             component = ""
         name = index[root]
         group = groups.setdefault(name, {})
-        if component is not None:
+        # .lsp.json 等配置保留原路由，同名目录下的 Python 实现服从显式声明。
+        shared_source = head in _ROOT_COMPONENTS and rest.endswith(".py")
+        if component is not None and not shared_source:
             events = group.setdefault(component, [])
             events.append((kind, path))
             # 根文件、清单和共享源码依赖具体文件名，不能共用目录路由。
-            if rest and head in KNOWN_COMPONENTS and component != "__manifest__":
+            if rest and head in KNOWN_COMPONENTS and head not in _ROOT_COMPONENTS and component != "__manifest__":
                 destinations[folder] = events
-        elif relative.endswith(".py"):
-            # 仅已发现插件自己的共享源码能补充路由。普通组件、清单和控制事件优先。
+        elif relative.endswith(_SHARED_FILES):
+            # 仅已发现插件自己的共享文件能补充路由。普通组件、清单和控制事件优先。
             if name not in shared:
+                from .loaders.legacy_sdk import _helpers
                 from .managers.plugin_manager import PluginManager
 
                 plugin = PluginManager.get_instance().get_plugin(name)
                 manifest = getattr(plugin, "manifest", None) or {}
-                shared[name] = (manifest.get("reload_paths") or {}, getattr(plugin, "components", {}))
-            paths, active = shared[name]
-            while relative and paths:
-                if relative in paths:
-                    for target in paths[relative]:
-                        if target in KNOWN_COMPONENTS and active.get(target):
+
+                # 显式声明覆盖自动识别的包。精确文件规则仍优先于目录。
+                paths = _helpers.routes(getattr(plugin, "path", None))
+                declared = manifest.get("reload_paths") or {}
+                paths.update(declared)
+                shared[name] = (paths, declared, getattr(plugin, "components", {}))
+            paths, declared, active = shared[name]
+            python = relative.endswith(".py")
+            routes = paths if python else declared
+            exact = relative.endswith(".json")
+            while relative and routes:
+                if relative in routes:
+                    for target in routes[relative]:
+                        if (python or target == "ui") and target in KNOWN_COMPONENTS and active.get(target):
                             group.setdefault(target, []).append((kind, path))
                     break
+                if exact:
+                    break
                 relative = relative.rpartition("/")[0]
+            else:
+                if shared_source and component:
+                    group.setdefault(component, []).append((kind, path))
     return groups, unknown
 
 

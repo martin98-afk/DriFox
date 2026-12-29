@@ -120,6 +120,7 @@
     "service.session_storage:active",
     "service.session_storage:history",
     "service.session_storage:history_manager",
+    "service.session_storage:image_utils",
     "service.session_storage:session_auto_archive",
     "service.session_storage:session_files",
     "service.session_storage:session_preview",
@@ -893,6 +894,7 @@
     ],
     "refresh": "refresh_views",
     "live_descriptors": ["PyQt5.QtCore:pyqtSignal"],
+    "live_cache_decorators": ["plugins.qt_frontend.utils.render_cache:render_cache"],
     "live_enum_owners": ["PyQt5.QtCore:QEvent"],
     "live_type_bases": [
       "PyQt5.QtCore:QObject",
@@ -996,6 +998,8 @@
     "frontend.py": [
       "services"
     ],
+    "plugin_places.py": ["services"],
+    "ui_services.py": ["services"],
     "live_preview.py": ["services"],
     "live_frontend.py": ["services"],
     "dispatch.py": [

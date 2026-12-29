@@ -6,25 +6,20 @@ from typing import Any
 from drifox_zero.capabilities.injection import BoundResource
 
 
-class _Delivery:
+class _Subscription:
     """排队的投递可以晚于退订。回调和授权检查同取同放，避免队列留住旧插件。"""
 
-    __slots__ = ("target", "__weakref__")
+    __slots__ = ("target", "disconnect")
 
     def __init__(self, callback: Callable, check: Callable | None):
         self.target: tuple[Callable, Callable | None] | None = (callback, check)
+        self.disconnect: Callable | None = None
 
-    def __call__(self, /, *args, **kwargs):
-        target = self.target
-        if target is None:
-            return
-        callback, check = target
-        if check:
-            try:
-                check()
-            except PermissionError:
-                return
-        return callback(*args, **kwargs) if kwargs else callback(*args)
+    def stop(self):
+        self.target = None
+        disconnect, self.disconnect = self.disconnect, None
+        if disconnect is not None:
+            disconnect()
 
 
 def listen(
@@ -39,20 +34,29 @@ def listen(
     if check:
         check()
 
-    deliver = _Delivery(callback, check)
-    disconnect = connect(deliver)
-    if disconnect is None:
+    subscription = _Subscription(callback, check)
+
+    def deliver(*args, **kwargs):
+        target = subscription.target
+        if target is None:
+            return
+        current, guard = target
+        if guard:
+            try:
+                guard()
+            except PermissionError:
+                return
+        return current(*args, **kwargs) if kwargs else current(*args)
+
+    subscription.disconnect = connect(deliver)
+    if subscription.disconnect is None:
         return None
 
-    def stop():
-        deliver.target = None
-        disconnect()
-
     try:
-        return BoundResource(ctx, cap_id, stop).close
+        return BoundResource(ctx, cap_id, subscription.stop).close
     except Exception:
         # connect 可能同步触发插件卸载或提供者替换。
-        stop()
+        subscription.stop()
         raise
 
 

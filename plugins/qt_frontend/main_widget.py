@@ -8213,32 +8213,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self.input_area.setFocus(Qt.OtherFocusReason)
 
     def _on_session_selected(self, entry: dict):
-        """历史会话条目被选中（@ 卡片「会话」分类）
-
-        行为：登记待引用会话（发送时由 backend 以 hook 消息注入上下文，
-        只保留用户问题与助手正式回答）+ 在输入框插入会话标题胶囊作视觉反馈。
-        """
+        """引用随编辑器对象保存，只有发送时仍在正文中的引用才交给引擎。"""
         if not hasattr(self, "_file_mention_card"):
             return
         self._file_mention_card.dismiss()
         self._card_manager.hide_card("file_mention", self._window_id)
-
-        session_id = str(entry.get("session_id", ""))
-        title = str(entry.get("name", "") or "历史会话")
-        if session_id:
-            session = self.session_manager.get_current_session() if self.session_manager else None
-            if session is None and self.backend:
-                session = self.backend.get_current_session()
-            if session is not None:
-                # 与 _pending_command（命令注入）同款 metadata pending 机制：
-                # 发送时由 engine 读取并 pop → inject_session_reference hook 注入
-                pending = list(session.metadata.get("_pending_session_refs") or [])
-                if session_id not in pending:
-                    pending.append(session_id)
-                session.metadata["_pending_session_refs"] = pending
-            # 视觉反馈：@会话标题 胶囊（与智能体提及同款机制）
-            self.input_area.insert_assistant_mention(title)
-
+        sid = str(entry.get("session_id") or "")
+        if sid:
+            self.input_area.insert_session_mention(sid, str(entry.get("name") or "历史会话"))
         self.input_area.setFocus(Qt.OtherFocusReason)
 
     def _get_all_model_options_flat(self) -> list:
@@ -18973,7 +18955,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._discard_session_requests(sid)
             self._expire_kept_session(sid)
             for name in (
-                "_temp_sessions", "_input_draft_texts", "_input_draft_attachments", "_session_reading_positions",
+                "_temp_sessions", "_input_draft_texts", "_input_draft_attachments", "_input_draft_refs",
+                "_session_reading_positions",
                 "_session_card_cache", "_team_stop_times", "_withdrawn_by_session",
             ):
                 self.__dict__.get(name, {}).pop(sid, None)
@@ -19910,15 +19893,21 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 不再以 image_attachments 非空为前提：修复前落库的历史消息（插话等）
         # 缺 _image_attachments 标记，但 content 里有 image_ref 块，仍应出图。
         meta = input_meta or source_message or {}
+        if meta.get("_session_refs"):
+            card._session_refs = meta["_session_refs"]
+            card._session_snapshots = meta.get("_session_snapshots")
+            card._reference_owner_id = session.session_id if session else ""
         if card._user_quote:
             card.set_content([card._user_quote])
             card.contextActionRequested.connect(self._on_assistant_context_action)
-        elif meta.get("_input_attachments") and isinstance(meta.get("_raw_input_text"), str):
+        elif (meta.get("_input_attachments") or meta.get("_session_refs")) and isinstance(
+            meta.get("_raw_input_text"), str
+        ):
             visible_input = meta["_raw_input_text"]
             if visible_input.startswith("/ui-plugin-studio ") and visible_input.endswith("\n只在灵感位试制，等我确认后再安装。"):
                 visible_input = visible_input.removeprefix("/ui-plugin-studio ").removesuffix("\n只在灵感位试制，等我确认后再安装。")
                 visible_input = visible_input.removeprefix("帮我制作一个 DriFox UI 插件，").removeprefix("继续修改试制版，")
-            card.set_input_attachments(visible_input, meta["_input_attachments"], image_attachments, content)
+            card.set_input_attachments(visible_input, meta.get("_input_attachments") or [], image_attachments, content)
         else:
             card.set_image_attachments(image_attachments, fallback_content=content)
             card.update_content(content)
@@ -22101,7 +22090,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if text.strip().startswith("/"):
             self.input_area._suppress_slash_trigger = True
         self.input_area.setPlainText(text)
-        self.input_area.convert_placeholders_to_mentions(valid_paths)
+        refs = getattr(card, "_session_refs", None)
+        if isinstance(refs, list) and refs:
+            self.input_area.convert_placeholders_to_mentions(valid_paths, refs)
+        else:
+            self.input_area.convert_placeholders_to_mentions(valid_paths)
         if valid_paths:
             self._restore_inline_files(valid_paths)
         self.input_area._on_text_changed()
@@ -23803,6 +23796,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             except Exception:
                 return
         drafts = self.__dict__.setdefault("_input_draft_texts", {})
+        area = self.__dict__.get("input_area")
+        links = self.__dict__.setdefault("_input_draft_refs", {})
+        if text and getattr(area, "_session_refs", None):
+            links[key] = area.session_references(text)
+        else:
+            links.pop(key, None)
         if text:
             drafts[key] = text
         else:
@@ -23825,12 +23824,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         target = drafts.get(draft_key, "")
         draft_atts = self.__dict__.get("_input_draft_attachments") or {}
         target_atts = list(draft_atts.get(draft_key) or [])
+        target_refs = (self.__dict__.get("_input_draft_refs") or {}).get(draft_key)
         current_atts = list(self.__dict__.get("_attachments") or [])
         try:
             if (
                 getattr(input_area, "_history_index", -1) < 0
                 and input_area.toPlainText() == target
                 and current_atts == target_atts
+                and (getattr(input_area, "_session_refs", None) or []) == (target_refs or [])
             ):
                 return
         except Exception:
@@ -23853,7 +23854,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                         self._rebuild_attachment_chips()
                 if target or target_atts:
                     # 历史恢复同口径：[[basename]] / @名字 依目标附件与提及提供者还原胶囊外观
-                    input_area.convert_placeholders_to_mentions(target_atts)
+                    if target_refs:
+                        input_area.convert_placeholders_to_mentions(target_atts, target_refs)
+                    else:
+                        input_area.convert_placeholders_to_mentions(target_atts)
             finally:
                 input_area.set_attachment_sync_enabled(True)
             cursor = input_area.textCursor()
@@ -24031,7 +24035,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # ---- 记录输入到历史（含当前附件路径）----
         # 🛡️ 系统自动发送（preserve_input）不记录：邮件文本不是用户输入，
         # 记入历史会污染 ↑ 键回溯（用户会看到莫名其妙的邮件内容）。
+        session_refs = []
         if not preserve_input:
+            if not hook_event and not ephemeral and isinstance(getattr(self.input_area, "_session_refs", None), list):
+                session_refs = self.input_area.session_references(user_text)
             self._record_input_history(user_text, self._attachments.copy())
 
         # ---- 内置命令拦截（优先检查，不打断对话）----
@@ -24192,7 +24199,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 原始输入元数据（构建前捕获）：占位符形式正文 + 全量附件路径，随消息落库，
         # 供「撤销到这里」保真回填（重建 chips + 胶囊）；preserve_input（系统自动
         # 发送）的附件属于正在编辑的内容，不属于本条消息，不挂标（与下方拼接分支同口径）
-        _raw_input_text: Optional[str] = None
+        _raw_input_text: Optional[str] = user_text if session_refs else None
         _input_attachments: Optional[list] = None
         if attachments:
             _raw_input_text = user_text
@@ -24202,6 +24209,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         input_meta = (
             {"_input_attachments": _input_attachments, "_raw_input_text": _raw_input_text} if _input_attachments else {}
         )
+        if session_refs:
+            input_meta.update(_session_refs=session_refs, _raw_input_text=_raw_input_text)
         if team_mail and hook_event == "TeamMail":
             input_meta["_team_mail"] = team_mail
         # 非函数命令：繁忙时按设置项路由（插话/排队），Ctrl+Enter 恒为另一行为。
@@ -24426,6 +24435,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._deferred_send_pending = max(0, self._deferred_send_pending - 1)
 
         source = getattr(user_card, "_source_message", None)
+        refs = getattr(user_card, "_session_refs", None)
         team_mail = source.get("_team_mail") if hook_event == "TeamMail" and isinstance(source, dict) else None
         if hook_event == "SessionIdle":
             from . import session_events
@@ -24487,6 +24497,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             _behavior = resolve_busy_behavior(base_settings().busy_enter_behavior.value, False)
             logger.info(f"[Session] 发送撞上繁忙 worker，按 {_behavior} 重投（避免 Already streaming 半死态）")
             retry_meta = {"_input_attachments": input_attachments, "_raw_input_text": raw_input_text} if input_attachments else {}
+            if isinstance(refs, list) and refs:
+                retry_meta.update(_session_refs=refs, _raw_input_text=raw_input_text)
             if team_mail:
                 retry_meta["_team_mail"] = team_mail
             self._schedule_busy_send(
@@ -24520,6 +24532,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             engine_kwargs["_input_attachments"] = list(input_attachments)
         if raw_input_text is not None:
             engine_kwargs["_raw_input_text"] = raw_input_text
+        if isinstance(refs, list) and refs:
+            engine_kwargs["_session_refs"] = refs
         # 模型配置按会话解析：切窗口模型不影响本会话已发起的请求
         _session_sid = str(getattr(session, "session_id", "") or "")
         _llm_config = self._get_session_model_config(_session_sid)
@@ -24719,15 +24733,30 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if entry is not None:
             meta = entry.get("input_meta")
             if meta and new_text != entry["text"]:
-                # 只认发送器实际追加的完整后缀；内联引用或路径被改动时保留编辑原文。
-                paths = meta["_input_attachments"]
-                suffix = "\n" + "\n".join(paths)
-                if paths == entry.get("image_paths"):
-                    meta["_raw_input_text"] = new_text
-                elif new_text.endswith(suffix) and "[[" not in meta["_raw_input_text"]:
-                    meta["_raw_input_text"] = new_text[:-len(suffix)]
-                else:
-                    entry.pop("input_meta", None)
+                paths = meta.get("_input_attachments")
+                if paths:
+                    suffix = "\n" + "\n".join(paths)
+                    if paths == entry.get("image_paths"):
+                        meta["_raw_input_text"] = new_text
+                    elif new_text.endswith(suffix) and "[[" not in meta["_raw_input_text"]:
+                        meta["_raw_input_text"] = new_text[:-len(suffix)]
+                    else:
+                        entry.pop("input_meta", None)
+                if meta.get("_session_refs"):
+                    # 队列编辑器没有对象格式。只保留原位置与标题均吻合的显式引用。
+                    from .widgets.bottom_input_area import session_spans
+
+                    raw = meta["_raw_input_text"] if paths and entry.get("input_meta") else new_text
+                    refs = [
+                        {"start": pos, "title": link.title, "session_id": link.session_id}
+                        for pos, _, link in session_spans(raw, meta["_session_refs"])
+                    ]
+                    if refs:
+                        entry.setdefault("input_meta", {}).update(_session_refs=refs, _raw_input_text=raw)
+                    elif paths:
+                        meta.pop("_session_refs", None)
+                    else:
+                        entry.pop("input_meta", None)
             entry["text"] = new_text
         self._refresh_queue_card()
 
@@ -24777,13 +24806,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             if _session is not None and getattr(_session, "metadata", None) is not None:
                 _pending_cmd = _session.metadata.pop("_pending_command", None)
                 _pending_skill = _session.metadata.pop("_pending_skill", None)
-                _pending_refs = _session.metadata.pop("_pending_session_refs", None)
                 if _pending_cmd:
                     _pending_ctx["pending_command"] = _pending_cmd
                 if _pending_skill:
                     _pending_ctx["pending_skill"] = _pending_skill
-                if _pending_refs:
-                    _pending_ctx["pending_session_refs"] = _pending_refs
         except Exception as e:  # noqa: BLE001 — pending 提取失败不阻断插话主流程
             logger.debug(f"[Interject] pending 提取失败（按无命令插话发送）: {e}")
         if _pending_ctx:

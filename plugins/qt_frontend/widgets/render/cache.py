@@ -85,6 +85,20 @@ class BlockCache:
         while len(self._items) > self._max:
             self._items.popitem(last=False)
 
+    def retain_rendered(self, rendered: Sequence[BlockRender]) -> None:
+        """终态只保留本次仍在用的块。流式分段、编辑前的 HTML 无需随整张卡常驻。"""
+        if not self._items or (
+            len(self._items) == len(rendered) == 1 and next(iter(self._items.values())) is rendered[0]
+        ):
+            return
+        # 重复段落可共享一项，已挂载块也可能跳过 LRU。按对象匹配，临时集合以缓存容量为限。
+        stale = set(map(id, self._items.values()))
+        stale.difference_update(map(id, rendered))
+        if not stale:
+            return
+        for key in [key for key, item in self._items.items() if id(item) in stale]:
+            del self._items[key]
+
     def invalidate_custom(self) -> None:
         # 自定义块的指纹只包含数据，不含渲染器版本。其余正文、工具等继续复用。
         for key in [key for key, item in self._items.items() if item.kind == KIND_CUSTOM]:

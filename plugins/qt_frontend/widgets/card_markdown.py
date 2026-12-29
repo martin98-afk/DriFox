@@ -8,20 +8,20 @@ from xml.etree.ElementTree import Element, SubElement
 
 from markdown import Markdown
 from markdown.treeprocessors import InlineProcessor, Treeprocessor
-from markdown.util import HTML_PLACEHOLDER_RE, AtomicString, code_escape
+from markdown.util import HTML_PLACEHOLDER_RE, AtomicString
 
 # 只适用于下方固定扩展，覆盖转义、占位符、链接、强调、HTML 和 nl2br。
 _INLINE_SYNTAX = re.compile(r"[\\\x02\x03\[\x60*_<&\n]")
 
 
-# 只接收独立闭合的加粗、单反引号代码和换行。遇到其他语法时整段交回原规则。
+# 只生成独立闭合的加粗、单反引号代码和换行。遇到其他语法时整段交回原规则。
 _SIMPLE_INLINE = re.compile(
     r"\n|\*\*(?!\s)(?P<strong>[^\\\x02\x03\[\x60*_<&\n]+)(?<!\s)\*\*(?!\*)"
     r"|\x60(?P<code>[^\\\x02\x03\x60\n]+)\x60(?!\x60)"
 )
 
 
-def _simple_paragraph(text: str) -> Element | None:
+def _simple_paragraph(text: str, backtick) -> Element | None:
     """一次构造长段落的行内节点，避免每个占位符都复制整段文字。"""
     paragraph = Element("p")
     last = None
@@ -29,6 +29,13 @@ def _simple_paragraph(text: str) -> Element | None:
     while marker := _INLINE_SYNTAX.search(text, offset):
         token = _SIMPLE_INLINE.match(text, marker.start())
         if token is None:
+            # 流式末尾刚写到开头标记时，前面完整的节点不必全部交给通用解析器重算。
+            # 后文只允许普通文字，不能有第二个标记、转义或其他行内语法。
+            start = marker.start()
+            if last is not None and text[start] in "*`":
+                end = start + (2 if text.startswith("**", start) else 1)
+                if not _INLINE_SYNTAX.search(text, end):
+                    break
             return None
         before = text[offset : token.start()]
         # Markdown 的硬换行比 nl2br 先匹配，恰好吃掉换行前的两个空格。
@@ -38,11 +45,17 @@ def _simple_paragraph(text: str) -> Element | None:
             paragraph.text = before
         else:
             last.tail = before
-        last = SubElement(paragraph, token.lastgroup or "br")
-        if token.lastgroup == "strong":
-            last.text = token["strong"]
-        elif token.lastgroup == "code":
-            last.text = AtomicString(code_escape(token["code"].strip()))
+        if token.lastgroup == "code":
+            # 这里只筛选简单边界，实际匹配、空白与转义仍由原规则处理。
+            match = backtick.getCompiledRegExp().match(text, token.start())
+            if match is None or match.end() != token.end():
+                return None
+            last, _, _ = backtick.handleMatch(match, text)
+            paragraph.append(last)
+        else:
+            last = SubElement(paragraph, token.lastgroup or "br")
+            if token.lastgroup == "strong":
+                last.text = token["strong"]
         offset = token.end()
     if last is None:
         return None
@@ -63,13 +76,19 @@ class _CardInline(InlineProcessor):
             return super().run(tree, ancestors)
         # 行内处理器也会遍历子节点的 tail。等常规处理完成后再挂入已解析的段落。
         prepared = []
-        for node in tree.iter("p"):
+        backtick = registry["backtick"]
+        # 一行里反复交替加粗和代码时，通用强调规则会从每个星号扫到段尾。
+        # 列表项和表格单元格同样只处理没有子节点的纯文本叶子。
+        for node in tree.iter():
+            if node.tag not in ("p", "li", "td", "th") or len(node):
+                continue
             text = node.text
-            if type(text) is str and len(text) >= 512 and not len(node) and "\n" in text:
-                paragraph = _simple_paragraph(text)
-                if paragraph is not None:
-                    prepared.append((node, paragraph))
-                    node.text = None
+            if type(text) is not str or ("`" not in text and "**" not in text and "\n" not in text):
+                continue
+            paragraph = _simple_paragraph(text, backtick)
+            if paragraph is not None:
+                prepared.append((node, paragraph))
+                node.text = None
         # 固定规则的 InlineProcessor 只读取长度和整数下标。保留 md.inlinePatterns
         # 注册表，插件新增或替换规则后仍完整走原解析器。
         self.inlinePatterns = cast(Any, self._rules)
@@ -152,8 +171,27 @@ class _LocalMedia(Treeprocessor):
             node.set("class", "dfx-video-link")
 
 
+class _CardMarkdown(Markdown):
+    """缓存解析规则，不让主线程和每个渲染线程各保留最后一篇文档。"""
+
+    def convert(self, source: str) -> str:
+        try:
+            return super().convert(source)
+        finally:
+            # 后处理器仍需 HTML 占位符，只能在转换彻底结束后释放。
+            self.lines = []
+            cast(Any, self.parser).root = None
+            self.htmlStash.reset()
+            self.references = {}
+            if "inline" in self.treeprocessors:
+                inline = self.treeprocessors["inline"]
+                if isinstance(inline, _CardInline):
+                    inline.parent_map = {}
+                    inline.stashed_nodes = {}
+
+
 def new_card_markdown() -> Markdown:
-    parser = Markdown(extensions=["fenced_code", "nl2br", "tables"], output_format="html")
+    parser = _CardMarkdown(extensions=["fenced_code", "nl2br", "tables"], output_format="html")
     parser.treeprocessors.register(_PlainTextNodes(parser), "drifox_plain_text", 21)
     parser.treeprocessors.register(_CardInline(parser), "inline", 20)
     parser.treeprocessors.register(_LocalMedia(parser), "drifox_local_media", -1)

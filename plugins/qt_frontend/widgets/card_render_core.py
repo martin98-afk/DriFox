@@ -279,7 +279,8 @@ def prewarm_history_lexer(text: str) -> None:
             pending.set_exception(exc)
 
     try:
-        if QThreadPool.globalInstance().tryStart(warm):
+        pool = QThreadPool.globalInstance()
+        if pool is not None and pool.tryStart(warm):
             _lexer_warmup = pending
     except RuntimeError:
         pass  # 退出中，正式绘制仍能按需构造。
@@ -1017,8 +1018,8 @@ def number_ordered_lists(html: str) -> str:
 # ======== 核心逻辑：保留你的原始代码块样式 ========
 def _wrap_code_blocks_with_copy_button_web(
     html: str,
-    icon_prefix: str = None,
-    font_size: int = None,
+    icon_prefix: str | None = None,
+    font_size: int | None = None,
     formatter: object = None,
 ) -> str:
     """包裹代码块为带复制按钮的容器。
@@ -2418,8 +2419,12 @@ def _scan_chart_fences(text: str) -> tuple[int, bool]:
         if not marker:
             open_pos = start
             opening = _CHART_FENCE_OPEN_RE.match(stripped)
-            marker = opening.group(1) if opening else _FENCE_MARKER_RE.match(stripped).group()
-            lang = opening.group(2) if opening else ""
+            if opening:
+                marker, lang = opening.groups()
+            else:
+                bare = _FENCE_MARKER_RE.match(stripped)
+                assert bare is not None  # 候选已由 _fence_line_marks 验证。
+                marker, lang = bare.group(), ""
         elif stripped == marker and _matches_fence_indent(text, open_pos, line_start, start):
             marker = ""
     # 闭合围栏的语言不影响结果。只为最后仍打开的围栏查询一次当前插件注册表。
@@ -3320,7 +3325,7 @@ def _inject_tool_blocks(
     completed: bool = True,
     compact: bool = False,
     heavy_caps=None,
-    suppress: frozenset = None,
+    suppress: frozenset | None = None,
     lazy_body: bool = False,
 ) -> str:
     """注入工具块HTML，类似think块
@@ -3571,7 +3576,8 @@ def _extract_formulas(md_text: str) -> str:
     return "".join(parts)
 
 
-_FENCE_CANDIDATE = re.compile(r"```|~~~")
+# 保留字面前缀便于跳过正文，同时取得完整开栏，无需对同一位置再次匹配。
+_FENCE_CANDIDATE = re.compile(r"```+|~~~+")
 
 
 def _fence_spans(text: str, *, protect_protocol: bool):
@@ -3605,8 +3611,7 @@ def _fence_spans(text: str, *, protect_protocol: bool):
                 text[max(0, start - _PARTIAL_TAG_TAIL_WINDOW) : start]
             ):
                 continue
-        marker = _FENCE_MARKER_RE.match(text, pos).group()
-        close = _fence_close_end(text, end, marker)
+        close = _fence_close_end(text, end, candidate.group())
         yield start, close
         if close < 0:
             return
@@ -6219,8 +6224,8 @@ def _get_vendor_script_tags() -> str:
 
     # PyInstaller 打包后资源可能在 _MEIPASS 下
     base_dirs = [_PROJECT_ROOT]
-    if hasattr(sys, "_MEIPASS"):
-        base_dirs.append(sys._MEIPASS)
+    if (bundle := getattr(sys, "_MEIPASS", None)) is not None:
+        base_dirs.append(bundle)
 
     vendor_libs = [
         ("plugins/qt_frontend/resources/web/vendor/echarts.min.js", "https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js"),
@@ -6258,8 +6263,8 @@ def _get_mermaid_vendor_urls() -> tuple:
         return _mermaid_vendor_urls_cache
 
     base_dirs = [_PROJECT_ROOT]
-    if hasattr(sys, "_MEIPASS"):
-        base_dirs.append(sys._MEIPASS)
+    if (bundle := getattr(sys, "_MEIPASS", None)) is not None:
+        base_dirs.append(bundle)
 
     metrics_url = ""
     mermaid_url = "https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js"
@@ -6296,8 +6301,8 @@ def _get_katex_urls() -> tuple:
         return _katex_vendor_urls_cache
 
     base_dirs = [_PROJECT_ROOT]
-    if hasattr(sys, "_MEIPASS"):
-        base_dirs.append(sys._MEIPASS)
+    if (bundle := getattr(sys, "_MEIPASS", None)) is not None:
+        base_dirs.append(bundle)
 
     css_url = js_url = ""
     for base in base_dirs:
@@ -6333,8 +6338,8 @@ def _get_echarts_vendor_urls() -> tuple:
         return _echarts_vendor_urls_cache
 
     base_dirs = [_PROJECT_ROOT]
-    if hasattr(sys, "_MEIPASS"):
-        base_dirs.append(sys._MEIPASS)
+    if (bundle := getattr(sys, "_MEIPASS", None)) is not None:
+        base_dirs.append(bundle)
 
     echarts_url = "https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js"
     wordcloud_url = "https://cdn.jsdelivr.net/npm/echarts-wordcloud@2/dist/echarts-wordcloud.min.js"

@@ -1212,13 +1212,15 @@ class OpenAIChatWorker(dispatch.Worker):
                     # 除临时状态，避免覆盖生产者写入的附件或元数据。
                     for existing_item in target:
                         if message_key(existing_item) == key and existing_item.get("_interject_pending") is True:
-                            pending_to_clear.append(existing_item)
+                            pending_to_clear.append((existing_item, msg))
                             break
                     continue
                 target.append(msg)
                 if key is not None:
                     existing_keys.add(key)
-        for message in pending_to_clear:
+        for message, injected in pending_to_clear:
+            if "_session_snapshots" in injected:
+                message["_session_snapshots"] = injected["_session_snapshots"]
             message.pop("_interject_pending", None)
 
     def _append_injected_messages_transactional(
@@ -1442,7 +1444,12 @@ class OpenAIChatWorker(dispatch.Worker):
         if strategy := self.__dict__.get("_runtime_strategy"):
             strategy.invalidate()
         # 必须在任何降级 return 之前剥净：无 hook_manager 时消息直接原样注入。
+        from ..context.session_reference import ReferencedContext, reference_ids
+
         pending_ctx = msg.pop("_interject_pending_ctx", None) or {}
+        if refs := msg.get("_session_refs"):
+            pending_ctx["pending_session_refs"] = reference_ids(refs)
+            msg["_session_snapshots"] = {}
         import os
 
         from ..conversation.backend import _make_hook_message
@@ -1512,6 +1519,8 @@ class OpenAIChatWorker(dispatch.Worker):
                     for r in results:
                         if r.success and r.output and r.add_to_context:
                             out.append(_make_hook_message(event_name, r.output, r.status_message))
+                            if refs and event_name == "PreUserMessage" and isinstance(r.output, ReferencedContext):
+                                msg["_session_snapshots"].update(r.output.snapshots)
                 except Exception as e:
                     logger.debug(f"[Interject] {event_name} hook 触发失败: {e}")
         except Exception as e:

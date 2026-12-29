@@ -1,12 +1,12 @@
 """只在随包插件明确声明的独立源码之间划分事务。清单不明时保留原子性。"""
 
 import ast
-import zlib
 from hashlib import sha256
 from importlib.util import resolve_name
 from threading import Lock
 
 from ._source_file import read_source
+from ._source_snapshot import unpack_source
 
 
 def _imports(tree, package):
@@ -36,21 +36,35 @@ def _imports(tree, package):
 # 只存静态导入名，不保留源码、语法树、模块或异常。候选与基线都按完整内容和包名区分。
 _dependencies = {}
 _guard = Lock()
+_UNRESOLVED = object()
+
+
+def _remember_targets(key, value):
+    with _guard:
+        if len(_dependencies) >= 128 and key not in _dependencies:
+            _dependencies.pop(next(iter(_dependencies)))
+        _dependencies[key] = value
 
 
 def _targets(source, package):
     key = package, sha256(source).digest()
     with _guard:
         cached = _dependencies.get(key)
-    if cached is not None:
-        return cached
+    if cached is _UNRESOLVED:
+        raise ValueError("无法确认导入的边界")
     prefix = ".".join(package.split(".")[:2]) + "."
-    names = frozenset(name for name in _imports(ast.parse(source), package) if name.startswith(prefix))
-    if len(names) <= 256 and sum(map(len, names)) <= 8192:
-        with _guard:
-            if len(_dependencies) >= 128:
-                _dependencies.pop(next(iter(_dependencies)))
-            _dependencies[key] = names
+    if cached is not None:
+        return frozenset(prefix + short for short in cached)
+    tree = ast.parse(source)
+    try:
+        names = frozenset(name for name in _imports(tree, package) if name.startswith(prefix))
+    except (ValueError, ImportError):
+        # 间接或动态导入必须整批提交。记住这个结论，避免主线程重复解析监听线程刚检查过的源码。
+        _remember_targets(key, _UNRESOLVED)
+        raise
+    # 去掉每项重复的插件前缀，让大模块的导入表也能放入原有预算。
+    if len(names) <= 256 and sum(map(len, names)) - len(prefix) * len(names) <= 8192:
+        _remember_targets(key, tuple(name[len(prefix) :] for name in names))
     return names
 
 
@@ -86,8 +100,8 @@ def _declared_groups(directory, declarations):
 
 def deferred_batches(directory, fresh, retry, manifest, snapshots):
     """独立保存只重试本组。之前一起失败的文件不能因这次只保存其中一个就被拆开。"""
-    names = manifest.get("reload_independent_saves")
-    declarations = manifest.get("reload_groups")
+    names = manifest.get("reload_independent_saves", [])
+    declarations = manifest.get("reload_groups", {})
     if not retry or not fresh or not isinstance(names, list) or not isinstance(declarations, dict):
         return ()
     try:
@@ -140,9 +154,10 @@ def partition(directory, batch, declarations, snapshots, limit, *, deferred=(), 
         while todo:
             path = todo.pop()
             visited.add(path)
-            if path not in snapshots:
+            snapshot = snapshots.get(path)
+            if snapshot is None:
                 return [batch], {}
-            previous = zlib.decompress(snapshots[path])
+            previous = unpack_source(snapshot)
             current = previous
             if path in batch:
                 if prepared is None:

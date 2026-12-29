@@ -2522,7 +2522,7 @@ class MessageCard(SimpleCardWidget):
 
         from ..dependencies import constants
         from ..utils.input_context import context_file
-        from .bottom_input_area import _mention_basename
+        from .bottom_input_area import _mention_basename, session_spans
 
         paths = [str(p) for p in paths if p]
         names = Counter(_mention_basename(p) for p in paths)
@@ -2538,16 +2538,27 @@ class MessageCard(SimpleCardWidget):
             by_name.setdefault(_mention_basename(path), []).append(path)
         used = Counter()
         segments = []
-        parts = re.split(r"\[\[([^\]]+)\]\]", raw_text)
-        for index, part in enumerate(parts):
-            if index % 2 == 0:
-                if part:
-                    segments.append([part, None])
-                continue
-            candidates = by_name.get(part) or []
-            if used[part] < len(candidates):
-                segments.append([part, candidates[used[part]]])
-                used[part] += 1
+        def append_text(text):
+            if not paths:
+                if text:
+                    segments.append([text, None])
+                return
+            for index, part in enumerate(re.split(r"\[\[([^\]]+)\]\]", text)):
+                if index % 2 == 0:
+                    if part:
+                        segments.append([part, None])
+                    continue
+                candidates = by_name.get(part) or []
+                if used[part] < len(candidates):
+                    segments.append([part, candidates[used[part]]])
+                    used[part] += 1
+
+        pos = 0
+        for start, end, link in session_spans(raw_text, getattr(self, "_session_refs", None)):
+            append_text(raw_text[pos:start])
+            segments.append([raw_text[start:end], link])
+            pos = end
+        append_text(raw_text[pos:])
         # 对齐旧行为：整体 strip（裁掉首尾空白段）
         while segments and segments[0][1] is None:
             text = segments[0][0].lstrip()

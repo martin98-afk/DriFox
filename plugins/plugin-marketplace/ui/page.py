@@ -8,7 +8,6 @@ import sys
 from loguru import logger
 from PyQt5.QtCore import pyqtSignal
 
-from .controller import MarketplaceController
 from .webui import WebUIPage
 
 
@@ -18,7 +17,11 @@ class MarketplacePage(WebUIPage):
     closed = pyqtSignal()
 
     def __init__(self, parent=None):
-        self._ctl = MarketplaceController()
+        # 侧栏注册只需要页面类。真正打开时再装入下载、安装、诊断和审查逻辑。
+        from . import controller, ui_registry
+
+        controller.ui_registry = ui_registry
+        self._ctl = controller.MarketplaceController()
         super().__init__(parent)
         self._ctl.changed.connect(self._push_state)
         self._ctl.progress.connect(self._on_progress)

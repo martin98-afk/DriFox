@@ -24,7 +24,7 @@ import sys
 import time
 from collections import OrderedDict
 from collections.abc import MutableMapping
-from typing import Any, Dict, List, Literal, NamedTuple, Optional, Tuple, overload
+from typing import Any, Callable, Dict, List, Literal, NamedTuple, Optional, Tuple, overload
 
 from PyQt5.QtCore import QEvent, QFile, QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRectF, QSize, Qt, QTimer, QVariantAnimation, pyqtSignal
 
@@ -457,28 +457,8 @@ _CODE_HIGHLIGHT_CACHE_MAX_ITEM_CHARS = 128 * 1024
 # 实测（T3-A 探针）：400 行块首次 pygments 36ms + setHtml 排版 ~18ms = 构造帧尾刺 54ms；
 # 超阈值块改 escape 纯文本后语义不变（降级口径与 I1 一致，f0f14a76）。
 _QT_CODE_HIGHLIGHT_MAX_CHARS = 4000
-_CODE_HIGHLIGHT_CACHE: "OrderedDict[tuple, str]" = OrderedDict()
+_CODE_HIGHLIGHT_CACHE = _RenderCache(_CODE_HIGHLIGHT_CACHE_MAX, 2 * 1024 * 1024)
 _LIST_OR_QUOTE_CONT_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)]|>)\s?")
-
-
-def _cache_put(cache: "OrderedDict", key, value: Any, max_size: int) -> None:
-    """写入缓存并按 LRU 淘汰最久未用项（key 类型由各缓存自定：str / tuple）。
-
-    为什么不用整体 clear：真实回复的段数可达上百，一旦触顶就全清会让所有稳定
-    文本段同时失效，下一拍全部重算 → 表现为周期性卡顿（断崖式归零）。
-    """
-    cache[key] = value
-    cache.move_to_end(key)
-    while len(cache) > max_size:
-        cache.popitem(last=False)
-
-
-def _cache_get(cache: "OrderedDict", key) -> Any:
-    """读缓存并刷新 LRU 位置。"""
-    value = cache.get(key)
-    if value is not None:
-        cache.move_to_end(key)
-    return value
 
 
 def _highlight_inner_cached(code: str, lang: str) -> Optional[str]:
@@ -487,7 +467,7 @@ def _highlight_inner_cached(code: str, lang: str) -> Optional[str]:
         return None
     style = "friendly" if _is_light_theme() else "dracula"
     key = (code, lang, style)
-    cached = _cache_get(_CODE_HIGHLIGHT_CACHE, key)
+    cached = _CODE_HIGHLIGHT_CACHE.get(key)
     if cached is not None:
         return cached
     if not _HAS_PYGMENTS or highlight is None:
@@ -502,7 +482,7 @@ def _highlight_inner_cached(code: str, lang: str) -> Optional[str]:
     except Exception:
         inner = None
     if inner is not None and len(inner) <= _CODE_HIGHLIGHT_CACHE_MAX_ITEM_CHARS:
-        _cache_put(_CODE_HIGHLIGHT_CACHE, key, inner, _CODE_HIGHLIGHT_CACHE_MAX)
+        _CODE_HIGHLIGHT_CACHE[key] = inner
     return inner
 
 
@@ -3131,6 +3111,7 @@ class MarkdownBlockViewer(QWidget):
         policy.setVerticalPolicy(QSizePolicy.Maximum)
         self.setSizePolicy(policy)
         self._md = ""
+        self._lazy_markdown_cb: Callable[[], str] | None = None
         self._streaming = True
         self._waiting_for_tools = False
         # [P0] 顶层段解析缓存：(prev_md, top_segs)，_reconcile 增量复用用

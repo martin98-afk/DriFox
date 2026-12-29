@@ -902,6 +902,9 @@ class _PluginDetailView(QWidget):
 class PluginSettingsPage(QWidget):
     """插件设置页：搜索 + 类型/状态筛选 + 插件列表 + 详情。"""
 
+    # 搜索行和两栏需要在旧父对象内交接，由 refresh_live 负责结构迁移。
+    live_ui_managed_layouts = ("_build_ui",)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._entries: List[PluginEntry] = []

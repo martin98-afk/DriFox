@@ -20,13 +20,84 @@
 幂等：模块级 `_done` 标志，进程内只执行一次。
 """
 
+import sys
 import threading
 import time
 from collections.abc import Callable
+from pathlib import Path
 
 from loguru import logger
 
 _done = False
+
+
+def _compile_chat_source(source: Path) -> None:
+    """只为源码版补齐缺失或过期的首窗字节码，禁止在工作线程执行 Qt 模块。"""
+    from importlib.util import cache_from_source
+
+    try:
+        cached = Path(cache_from_source(str(source)))
+        if cached.is_file() and cached.stat().st_mtime_ns >= source.stat().st_mtime_ns:
+            return
+        if not source.is_file():
+            return
+        # CPython 解析大类时长时间持有 GIL。独立解释器只编译单个文件，标准加载器
+        # 导入时仍会校验源码哈希，编译期间同秒等长保存也不会使旧代码生效。
+        import subprocess
+
+        subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-S",
+                "-m",
+                "compileall",
+                "-qq",
+                "-f",
+                "--invalidation-mode",
+                "checked-hash",
+                "-o",
+                str(sys.flags.optimize),
+                str(source),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            timeout=5,
+            check=True,
+        )
+    except Exception:
+        # 只读目录、无子进程权限或写入中的源码均沿用正常导入路径。
+        logger.debug("[Preheat] 预编译不可用，沿用同步导入", exc_info=True)
+
+
+def warm_chat_bytecode() -> threading.Thread | None:
+    if (
+        getattr(sys, "frozen", False)
+        or hasattr(sys, "_MEIPASS")
+        or sys.dont_write_bytecode
+        or sys.pycache_prefix
+        or "plugins.qt_frontend.main_widget" in sys.modules
+    ):
+        return None
+    source = Path(__file__).parent.parent / "main_widget.py"
+    thread = threading.Thread(target=_compile_chat_source, args=(source,), daemon=True, name="chat-bytecode")
+    try:
+        thread.start()
+    except RuntimeError:
+        return None
+    return thread
+
+
+def warm_render_imports() -> None:
+    """只导入解析器和语法高亮模块。不构建窗口、不实例化线程私有的 Markdown 解析器。"""
+    try:
+        from . import diff_highlight  # noqa: F401
+        from ..widgets import card_markdown  # noqa: F401
+    except Exception:
+        # 正常渲染路径会重新导入，保留原始异常定位。
+        logger.debug("[Preheat] 解析模块预热失败", exc_info=True)
 
 
 def _preheat_session_store():

@@ -152,7 +152,17 @@ class AttachmentInputMixin:
                 if history is None:
                     return
                 cache = list(history)
+            refs = []
+            if isinstance(getattr(self.input_area, "_session_refs", None), list):
+                refs = self.input_area.session_references(text.strip())
             merged = self._merge_input_history_cache(cache, text, attachments)
+            if (
+                merged is cache and cache and isinstance(cache[0], dict)
+                and (cache[0].get("_session_refs") or []) != refs
+            ):
+                merged = [{"text": text.strip(), "attachments": list(attachments or [])}, *cache[:49]]
+            if refs:
+                merged[0]["_session_refs"] = refs
             self._input_history_cache = merged
             self.input_area.load_history(merged)
             if store:
@@ -164,7 +174,10 @@ class AttachmentInputMixin:
                 def _bg_record():
                     try:
                         with lock:
-                            store.add_input_history(text, attachments)
+                            if refs:
+                                store.add_input_history(text, attachments, session_refs=refs)
+                            else:
+                                store.add_input_history(text, attachments)
                     except Exception as e:
                         logger.warning(f"[InputHistory] 后台落账失败: {e}")
 
@@ -190,7 +203,11 @@ class AttachmentInputMixin:
         self._on_history_attachments_restored(self._history_working_attachments)
         # working line 经 toPlainText() 保存时胶囊已展开成 [[basename]]，
         # setPlainText 回填后需依进入时保存的附件路径把占位符转回胶囊
-        self.input_area.convert_placeholders_to_mentions(self._history_working_attachments)
+        refs = getattr(self.input_area, "_history_working_refs", None)
+        if refs:
+            self.input_area.convert_placeholders_to_mentions(self._history_working_attachments, refs)
+        else:
+            self.input_area.convert_placeholders_to_mentions(self._history_working_attachments)
         self._restore_missing_file_mentions()
 
     def _handle_attachment_drag(self, obj, event) -> bool:

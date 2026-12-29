@@ -754,7 +754,9 @@ class _ServiceView(CapabilityPool):
         declared = frozenset(ids)
         providers = {cid: entry for cid in ids if (entry := registry._entries.get((cid, surface))) is not None}
         # 表在锁内新建且只属于当前视图。全部可用时直接复用声明集合，缺项仍须保留以便后续热加载。
-        allowed = declared if len(providers) == len(declared) else frozenset(providers) if providers else _NO_IDS
+        allowed = declared
+        if len(providers) != len(declared):
+            allowed = frozenset(providers) if providers else _NO_IDS
         return cls(
             plugin=scope.plugin,
             surface=surface,

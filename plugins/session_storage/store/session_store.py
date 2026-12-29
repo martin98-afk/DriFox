@@ -1328,10 +1328,10 @@ class SessionStore:
 
     # ==================== 输入历史操作（委托给 InputHistoryRepository）====================
 
-    def add_input_history(self, content: str, attachments: Optional[list] = None) -> bool:
+    def add_input_history(self, content: str, attachments: Optional[list] = None, *, session_refs=None) -> bool:
         """添加输入历史"""
         if self._input_history_repo:
-            return self._input_history_repo.add(content, attachments)
+            return self._input_history_repo.add(content, attachments, session_refs=session_refs)
         return False
 
     def get_input_history(self, limit: int = 50) -> Optional[list]:

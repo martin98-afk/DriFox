@@ -6,6 +6,7 @@ import importlib.util
 import sys
 from pathlib import Path
 
+from PyQt5 import sip
 from PyQt5.QtCore import QElapsedTimer, QProcess, QProcessEnvironment, Qt, QTimer
 from PyQt5.QtGui import QColor, QPainter
 from PyQt5.QtWidgets import QApplication, QWidget
@@ -74,6 +75,9 @@ class StartupAnimation:
 
     def cancel(self):
         self._show = None
+        # 退出期间仍可能收到进程的结束信号，计时器随 QProcess 一起销毁。
+        if sip.isdeleted(self._process):
+            return
         self._timeout.stop()
         if self._process.state() != QProcess.ProcessState.NotRunning:
             self._process.kill()
@@ -81,7 +85,7 @@ class StartupAnimation:
     def reveal(self):
         show = self._show
         self.cancel()
-        if show is not None:
+        if show is not None and not sip.isdeleted(self._process):
             show()
 
 

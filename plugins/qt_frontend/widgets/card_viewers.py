@@ -15,6 +15,7 @@ import secrets
 import time
 import urllib.parse
 import weakref
+from dataclasses import dataclass
 from functools import lru_cache
 from html import escape
 from typing import Any, Dict, Generator, List, Optional
@@ -832,6 +833,12 @@ def _show_export_info_bar(widget, ok: bool, title: str, msg: str) -> None:
         pass
 
 
+@dataclass(slots=True)
+class _PendingStreamPatch:
+    deadline: float
+    waiting: bool = False
+
+
 class CodeWebViewer(ServoView):
     _manage_hidden_frame_pause = False
 
@@ -1167,7 +1174,7 @@ class CodeWebViewer(ServoView):
         # 1. 渲染定时器
         self._render_timer = QTimer(self)
         self._render_timer.setSingleShot(True)
-        self._render_timer.timeout.connect(self._perform_update)
+        self._render_timer.timeout.connect(self._on_render_timer)
 
         # 1b. 结束态终渲染串行定时器：坞态折叠过渡期间不派发终渲染
         # （终渲染的长任务会把 200ms 折叠过渡压成瞬跳，详见 finish_streaming）
@@ -2438,6 +2445,7 @@ class CodeWebViewer(ServoView):
         self._svg_pending = 0
         self._paint_y = self._image_y = 0
         # 先作废旧卡，避免清空 DOM 和复位控件高度的回报落到下一张卡。
+        self._pending_stream_patch = None
         self._geom_cycle = None
         self._geometry_epoch = self.__dict__.get("_geometry_epoch", 0) + 1
         self._image = QImage()
@@ -3569,6 +3577,7 @@ class CodeWebViewer(ServoView):
             self.setHtml(document.inline_html, QUrl.fromLocalFile(_PROJECT_ROOT + "/"))
 
     def _load_skeleton(self):
+        self._pending_stream_patch = None
         self._tool_body_pending = {}
         # [B5] 骨架重载 = DOM 整体重建：v2 落地基线（_v2_last）失效，必须复位。
         # 否则崩溃恢复 / 池化补载后 diff 判"无变化" → 不重灌内容 → 空白卡。
@@ -7520,7 +7529,10 @@ class CodeWebViewer(ServoView):
                     if (now < st.rampUntil) {{
                         st.credit = Math.min(st.credit, 4);
                     }} else if (st.drainBy) {{
-                        st.charsPerMs = st.buf.length / Math.max(16, st.drainBy - now);
+                        // 本帧额度已经结算。按剩余字数调速，避免重复计入本帧文字而提前跳到结尾。
+                        const remaining = st.buf.length - st.credit;
+                        st.charsPerMs = Math.max(1 / 32, remaining / Math.max(16, st.drainBy - now));
+                        if (now >= st.drainBy && remaining < 1) st.credit = st.buf.length;
                     }}
                     var n = Math.min(st.buf.length, Math.floor(st.credit));
                     if (!n) {{
@@ -10143,6 +10155,33 @@ class CodeWebViewer(ServoView):
         except Exception:
             return f"<pre>{escape(raw_md)}</pre>"
 
+    def _on_render_timer(self):
+        # 只合并定时批次。硬边界、工具切换和终态仍可立即投递，懒回调始终读取最新正文。
+        pending = self.__dict__.get("_pending_stream_patch")
+        if pending is not None and self._streaming and self._render_v2:
+            remaining = pending.deadline - time.monotonic()
+            if remaining > 0:
+                pending.waiting = True
+                self._render_timer.start(math.ceil(remaining * 1000))
+                return
+            self._pending_stream_patch = None
+        self._perform_update()
+
+    def _send_stream_patch(self, page, script):
+        # 大画布上 JS 执行可能落后多帧。回执唤醒合并批次，丢失回执也最多等待半秒。
+        pending = self._pending_stream_patch = _PendingStreamPatch(time.monotonic() + 0.5)
+        ref = weakref.ref(self)
+
+        def landed(_value):
+            viewer = ref()
+            if viewer is None or viewer.__dict__.get("_pending_stream_patch") is not pending:
+                return
+            viewer._pending_stream_patch = None
+            if pending.waiting and not sip.isdeleted(viewer._render_timer) and viewer._render_timer.isActive():
+                viewer._render_timer.start(0)
+
+        page.runJavaScript(script, landed)
+
     def _schedule_render(self, immediate: bool = False, boundary: "bool | None" = None):
         """boundary：调用方已算好的硬边界判定结果（[P0-④] append_chunk 同拍
         已判一次，传参免重判；None = 自行判定，兼容其他调用点）。"""
@@ -12152,7 +12191,12 @@ class CodeWebViewer(ServoView):
         script = "".join(js)
         self._perf_bump("perf.payload_bytes", len(script))
         _t_payload = time.perf_counter()
-        page.runJavaScript(self._history_content_script(script) if not self._streaming else script)
+        # 短消息保持单向投递，沿用结构化正文开始分段的门槛。
+        md = self._markdown_text
+        if self._streaming and isinstance(md, str) and len(md) >= self._LIVE_MIN_CHARS:
+            self._send_stream_patch(page, script)
+        else:
+            page.runJavaScript(self._history_content_script(script) if not self._streaming else script)
         self._perf_bump("perf.payload_ms", (time.perf_counter() - _t_payload) * 1000.0)
         return True
 
@@ -12933,6 +12977,7 @@ class CodeWebViewer(ServoView):
                 仍全部同步执行。
         """
         self._streaming = False
+        self._pending_stream_patch = None
         if self.__dict__.pop("_stream_rows", None):
             self._resize_page()
         self.__dict__.pop("_chart_prefix", None)
@@ -14528,6 +14573,7 @@ class CodeWebViewer(ServoView):
         self._render_inflight = False
 
         # 不再接收绘制带回执或重测已解绑的页面。
+        self._pending_stream_patch = None
         self._geom_cycle = None
         self._band_pending = None
         self._band_input.clear()
@@ -14813,9 +14859,11 @@ class PlainTextViewer(QWidget):
         ⚠️ 文档里存在 objectType 的 U+FFFC 时，未注册 handler 的布局会直接崩溃
         （offscreen 实测 segfault），测量文档与显示文档都必须注册。
         """
-        from .bottom_input_area import _FILE_MENTION_TYPE
+        from .bottom_input_area import _FILE_MENTION_TYPE, _SESSION_MENTION_TYPE
 
-        doc.documentLayout().registerHandler(_FILE_MENTION_TYPE, self._ensure_mention_object())
+        handler = self._ensure_mention_object()
+        doc.documentLayout().registerHandler(_FILE_MENTION_TYPE, handler)
+        doc.documentLayout().registerHandler(_SESSION_MENTION_TYPE, handler)
 
     def _prepare_mention_colors(self, text: str):
         # 只挂到可见文档，不给普通消息、测量文档增加高亮器或查询提供者。
@@ -14830,7 +14878,7 @@ class PlainTextViewer(QWidget):
         if not segments or not any(path for _, path in segments):
             doc.setPlainText(self._text)
             return
-        from .bottom_input_area import _OBJECT_REPLACEMENT, FileMentionObject
+        from .bottom_input_area import _OBJECT_REPLACEMENT, FileMentionObject, SessionLink
 
         # 首次插入链接前注册。显示和测量各自持有文档，但共用同一个绘制对象。
         self._install_mention_handler(doc)
@@ -14841,6 +14889,8 @@ class PlainTextViewer(QWidget):
             if path is None:
                 if text:
                     cursor.insertText(text, plain)
+            elif isinstance(path, SessionLink):
+                cursor.insertText(_OBJECT_REPLACEMENT, path.make_format())
             else:
                 fmt = FileMentionObject.make_format(path)
                 fmt.setToolTip(escape(path))
@@ -15411,10 +15461,11 @@ class PlainTextViewer(QWidget):
         clipboard.setText(getattr(self, "attachment_copy_text", self._text))
 
     def _expand_selected_mentions(self, text: str, cursor) -> str:
-        """选中文本里的行内文件链接（U+FFFC）展开为文件名，避免复制出替换字符"""
+        """按选区展开文件名和 @会话标题；Qt 段落分隔符恢复成普通换行。"""
+        text = text.replace("\u2029", "\n")
         if "\ufffc" not in text:
             return text
-        from .bottom_input_area import _FILE_MENTION_PATH_PROP, _FILE_MENTION_TYPE, _mention_basename
+        from .bottom_input_area import FileMentionObject, SessionLink, _mention_basename
 
         doc = cursor.document()
         start, end = cursor.selectionStart(), cursor.selectionEnd()
@@ -15424,10 +15475,11 @@ class PlainTextViewer(QWidget):
             it = block.begin()
             while not it.atEnd():
                 frag = it.fragment()
-                if frag.isValid() and frag.charFormat().objectType() == _FILE_MENTION_TYPE:
-                    pos = frag.position()
-                    if start <= pos < end:
-                        path = frag.charFormat().stringProperty(_FILE_MENTION_PATH_PROP) or ""
+                if frag.isValid() and start <= frag.position() < end and frag.text() == "\ufffc":
+                    path = FileMentionObject.target_at(doc, frag.position())
+                    if isinstance(path, SessionLink):
+                        names.append("@" + path.title)
+                    elif path:
                         names.append(_mention_basename(path) or path)
                 it += 1
             block = block.next()

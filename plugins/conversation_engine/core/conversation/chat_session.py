@@ -186,6 +186,12 @@ class ChatSession:
         if self._messages_released:
             self._reload_messages()
 
+    def _discard_message_caches(self) -> None:
+        """会话退出管理器时只解除派生缓存的引用，外部仍可继续使用原消息。"""
+        if self._messages:
+            invalidate_consolidate_cache(self._messages, release=True)
+        self._send_prep_cache = None
+
     def release_messages(self) -> int:
         """释放消息体（保留元数据与 message_count），返回释放的条数。
 
@@ -198,25 +204,32 @@ class ChatSession:
             return 0
         released = len(self._messages)
         self.message_count = released
-        # [TLS] 释放前登记旧列表投影失效（同 messages.setter，见彼处注释）
-        invalidate_consolidate_cache(self._messages, release=True)
+        # 失效旧列表投影，但不递增内容版本。释放后从 SQLite 重载的是同一份内容。
+        self._discard_message_caches()
         self._messages = []
         self._messages_released = True
-        # [PERF T33] 释放后内容不再可用（下次读会从 SQLite 重载），
-        # 只清缓存不 bump：bump 会让「释放→重载」同一内容产生无谓的版本抖动。
-        self._send_prep_cache = None
         return released
 
     def _normalize_session_history(self, messages: list[dict]) -> list[dict]:
         """会话可追加消息，不能直接持有规范化缓存的列表。读入时修复旧版重复的输入段。"""
         owned = []
         previous_user = None
+        # 只在本次重建期间索引长工具输出。相同长度只取一个候选，完整相等才共享不可变正文。
+        tool_texts: dict[int, str] = {}
         # 输入来自读库或 worker 快照，只使用一次。直接写入会话自己的列表，
         # 避免缓存一个在释放会话时无法通过 self._messages 找到的临时投影。
         for raw in messages:
             msg = normalize_message(raw)
             if not msg:
                 continue
+            if msg["role"] == "tool":
+                text = msg["content"]
+                if type(text) is str and len(text) >= 512:
+                    size = len(text)
+                    if text == (previous := tool_texts.get(size)):
+                        msg["content"] = previous
+                    else:
+                        tool_texts[size] = text
             # 规范化只为用户消息保留有效的非空轮次 ID。
             if msg.get("_turn_id"):
                 if previous_user is not None and msg == owned[previous_user]:
@@ -353,6 +366,10 @@ class ChatSession:
         input_atts = kwargs.get("_input_attachments")
         if isinstance(input_atts, list) and input_atts:
             msg["_input_attachments"] = [str(p) for p in input_atts if p]
+        if refs := kwargs.get("_session_refs"):
+            msg["_session_refs"] = refs
+            if isinstance(kwargs.get("_session_snapshots"), dict):
+                msg["_session_snapshots"] = kwargs["_session_snapshots"]
         raw_text = kwargs.get("_raw_input_text")
         if isinstance(raw_text, str) and (raw_text or msg.get("_input_attachments")):
             msg["_raw_input_text"] = raw_text
@@ -513,6 +530,9 @@ class ChatSession:
 
 
 class SessionManager:
+    # 类默认值兼容热更新前已存在、仍使用逐条回调的会话管理器。
+    _history_release: Callable[[set[str]], object] | None = None
+
     def __init__(self, max_cached: int = DEFAULT_MAX_CACHED_SESSIONS,
                  keep_messages: int = DEFAULT_KEEP_MESSAGES):
         super().__init__()
@@ -535,13 +555,14 @@ class SessionManager:
             s._messages_loader = loader
 
     def set_on_evict(self, hook: Callable[[str], None]) -> None:
-        """注入淘汰回调：_evict_if_needed pop 掉会话对象后以 sid 调用。
-
-        evict 是「丢弃整个 ChatSession」路径，比 _release_stale_messages 更
-        彻底；宿主（backend）借此把被淘汰会话在 HistoryManager 内存记录里的
-        消息体一并释放（所有权收敛唯一入口 release_messages_except）。
-        """
+        """保留逐条通知的契约，按原 LRU 次序在移除后传入对应的会话 ID。"""
         self._on_evict = hook
+        self._history_release = None
+
+    def set_history_release(self, release: Callable[[set[str]], object]) -> None:
+        """宿主按剩余会话集合统一释放历史，整批淘汰只需遍历一次历史表。"""
+        self._history_release = release
+        self._on_evict = None
 
     def set_pin_predicate(self, predicate: Optional[Callable[[str], bool]]) -> None:
         """注入会话 pin 谓词：返回 True 的会话（如运行中）既不淘汰也不释放消息体。"""
@@ -609,9 +630,9 @@ class SessionManager:
         self._last_access[session_id] = time.time()
         # 防内存泄漏：只保留活跃记录（最多 max_cached 的 2 倍）
         if len(self._last_access) > self.max_cached_sessions * 2:
-            stale = [sid for sid in self._last_access
-                     if sid not in {s.session_id for s in self.sessions}]
-            for sid in stale:
+            # 运行中的会话都被保护时，访问表可能长期高于阈值。只遍历一次会话列表。
+            live = {s.session_id for s in self.sessions}
+            for sid in self._last_access.keys() - live:
                 self._last_access.pop(sid, None)
 
     def _evict_if_needed(self):
@@ -641,6 +662,26 @@ class SessionManager:
 
         # 淘汰最久未访问的，直到满足最大缓存限制
         to_remove = n_sessions - self.max_cached_sessions
+        if self._on_evict is None:
+            # 一批并发任务结束后可同时解除多条保护。保持列表身份及幸存会话的顺序。
+            indices = {session_index[sid] for sid, _ in candidates[:to_remove]}
+            for index in indices:
+                session = self.sessions[index]
+                session._discard_message_caches()
+                self._last_access.pop(session.session_id, None)
+            self.current_index -= sum(index < self.current_index for index in indices)
+            if len(indices) == 1:
+                self.sessions.pop(indices.pop())
+            else:
+                self.sessions[:] = [s for index, s in enumerate(self.sessions) if index not in indices]
+            if self._history_release is not None:
+                try:
+                    self._history_release({s.session_id for s in self.sessions})
+                except Exception as exc:
+                    logger.warning(f"[SessionManager] 释放历史消息失败: {exc}")
+            return
+
+        # 自定义回调可能在每次淘汰期间观察或修改会话表，仍逐条按访问时间处理。
         removed = 0
         for sid, _ in candidates:
             if removed >= to_remove:
@@ -648,11 +689,9 @@ class SessionManager:
             idx = session_index.get(sid)
             if idx is None:
                 continue
-            self.sessions.pop(idx)
+            self.sessions.pop(idx)._discard_message_caches()
             self._last_access.pop(sid, None)
             removed += 1
-            # [MEM] 批 IV：evict = 丢弃整个 ChatSession（比 _release_stale_messages
-            # 更彻底），通知宿主释放该会话在 HistoryManager 内存记录中的消息体。
             if self._on_evict:
                 try:
                     self._on_evict(sid)
@@ -661,8 +700,9 @@ class SessionManager:
             # 调整当前索引
             if idx <= self.current_index and self.current_index > 0:
                 self.current_index -= 1
-            # 后续索引前移，更新映射
-            session_index = {s.session_id: i for i, s in enumerate(self.sessions)}
+            # 通常只淘汰一个会话。只有后续还会查表时才重建索引。
+            if removed < to_remove and removed < len(candidates):
+                session_index = {s.session_id: i for i, s in enumerate(self.sessions)}
 
 
     def switch_to_session(self, index: int):
@@ -686,11 +726,16 @@ class SessionManager:
             self.sessions.append(session)
             self.current_index = len(self.sessions) - 1
         else:
+            previous = self.sessions[self.current_index]
+            if previous is not session:
+                previous._discard_message_caches()
             self.sessions[self.current_index] = session
         # 重开历史会话可能重建同 ID 对象。移除旧副本，确保按 ID 取到新对象的模型与消息。
         for index in range(len(self.sessions) - 1, -1, -1):
             if index != self.current_index and self.sessions[index].session_id == session.session_id:
-                self.sessions.pop(index)
+                duplicate = self.sessions.pop(index)
+                if duplicate is not session:
+                    duplicate._discard_message_caches()
                 if index < self.current_index:
                     self.current_index -= 1
         self._touch_session(session.session_id)
@@ -702,6 +747,7 @@ class SessionManager:
             session = self.sessions[index]
             # 从访问记录中移除
             self._last_access.pop(session.session_id, None)
+            session._discard_message_caches()
             self.sessions.pop(index)
             if index < self.current_index:
                 self.current_index -= 1

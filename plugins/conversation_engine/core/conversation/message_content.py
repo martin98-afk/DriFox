@@ -1174,6 +1174,10 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
         input_atts = message.get("_input_attachments")
         if isinstance(input_atts, list) and input_atts:
             normalized["_input_attachments"] = [str(p) for p in input_atts if p]
+        if isinstance(message.get("_session_refs"), list) and message["_session_refs"]:
+            normalized["_session_refs"] = message["_session_refs"]
+            if isinstance(message.get("_session_snapshots"), dict):
+                normalized["_session_snapshots"] = message["_session_snapshots"]
         raw_input = message.get("_raw_input_text")
         if isinstance(raw_input, str) and (raw_input or normalized.get("_input_attachments")):
             normalized["_raw_input_text"] = raw_input

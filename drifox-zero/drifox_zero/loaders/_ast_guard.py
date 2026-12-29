@@ -11,6 +11,8 @@ import os
 import sys
 import threading
 import unicodedata
+from collections import deque
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Set, Tuple
 
@@ -125,6 +127,31 @@ def _may_reference_modules(source: str) -> bool:
     )
 
 
+# 仅这些节点参与下方的常量遮蔽、导入别名和模块表写入判定。
+_ACCESS_NODES = (ast.Name, ast.arg, ast.Import, ast.ImportFrom, ast.Call, ast.Subscript, ast.Attribute)
+
+
+def _module_access_nodes(tree: ast.Module) -> Iterator[ast.AST]:
+    """按 ast.walk 的宽度优先顺序访问全部作用域，避免为每个节点构造多层迭代器。"""
+    pending: deque[ast.AST] = deque([tree])
+    while pending:
+        node = pending.popleft()
+        if isinstance(node, _ACCESS_NODES):
+            yield node
+        # 解析器生成的名称仅带 Load/Store/Del，常量没有表达式子节点。
+        if type(node) in (ast.Name, ast.Constant):
+            continue
+        for field in node._fields:
+            child = getattr(node, field, None)
+            if isinstance(child, ast.AST):
+                if child._fields:
+                    pending.append(child)
+            elif isinstance(child, list):
+                for item in child:
+                    if isinstance(item, ast.AST):
+                        pending.append(item)
+
+
 def _scan_module_tree(
     tree: ast.Module, entry_names: Set[str], source: str | None = None, *, check_removals: bool = False
 ) -> Tuple[List[SysModulesWrite], bool]:
@@ -144,7 +171,7 @@ def _scan_module_tree(
         contexts = (ast.Store, ast.Del)
     consts = _module_level_str_constants(tree)
     assigned = set()
-    for node in ast.walk(tree):
+    for node in _module_access_nodes(tree):
         # 同名参数、局部遮蔽或二次赋值会让字符串常量推断失效，不能拿后面的值授权前面的写入。
         if consts and isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
             if node.id in assigned:

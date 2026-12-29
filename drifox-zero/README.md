@@ -488,6 +488,8 @@ macOS 的 CPython 原生 kqueue 循环在插件连续初始化、重启和清理
 
 显式变更 `LIVE_SCHEMA` 走 `dump_live()` / `restore_live(version, data)` 的整类交接。宿主也可通过 `system_services.refresh` 获取 `(changes, undo)`，用 `change.previous_type` 定位自己管理的旧实例。若需让新描述符触发自动换类，用 `live_type_bases` 和 `live_descriptors` 分别登记已加载的直接基类和描述符类型，格式为 `模块:类型`。只给受信类型声明此权限。服务提供者可用 `live_service_descriptors` 登记 `服务名.成员名`，用于原类已存在同类型描述符的无参声明。
 
+随包清单的 `system_services.live_enum_owners` 可登记已加载的原生枚举外层类型，格式为 `模块:类型`。仅从该类型字典核对嵌套类型与成员。`live_cache_decorators` 可登记同插件内受信的同步缓存工厂，格式为 `模块:函数`，接受整型关键字参数 `maxsize` 和 `max_bytes`。工厂应返回保留 `__wrapped__`、提供 `cache_clear()` 的包装函数。工厂在更新时会执行，只登记无外部副作用的实现。标准库 `lru_cache(maxsize=...)` 无需登记。新缓存装饰器仅适用于模块级普通函数，上限分别为 65,536 条和 64 MiB。已有私有函数加上缓存后，原来的直接引用仍调用原位更新过的函数，重新查询模块属性可使用新缓存。
+
 `drifox_zero.loaders.live_source.reload_status(name)` 在提交成功后给出 `methods_replaced`、`fields_migrated`、`instances_checked`、`instances_rebuilt` 和 `signals_connected`。计数只包含引擎和适配器明确记录的操作，不包含自定义代码内部的动作。`validation=not_applicable` 表示没有实例检查或重建。失败查看 `stage`、`reason`、`file` 和 `symbol`。
 
 ## 验证

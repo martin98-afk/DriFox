@@ -679,6 +679,7 @@ class UIEngine(BaseEngine):
         # ---- 提取原始输入元数据（全量附件 + 占位符正文，供撤回保真回填）----
         _input_attachments = kwargs.pop("_input_attachments", None)
         _raw_input_text = kwargs.pop("_raw_input_text", None)
+        session_refs = kwargs.pop("_session_refs", None)
 
         # ---- 提取 hook_event 标记（团队任务邮件等），写入 session 消息时打标 ----
         hook_event = kwargs.pop("_hook_event", None)
@@ -717,11 +718,10 @@ class UIEngine(BaseEngine):
             # ⚠️ metadata.pop 必须在主线程（避免与 worker 线程竞态）
             pending_cmd = session.metadata.pop("_pending_command", None) if session else None
             pending_skill = session.metadata.pop("_pending_skill", None) if session else None
-            # 引用历史会话（@ 卡片「会话」分类）：同款 metadata pending 机制，
-            # 由 inject_session_reference hook 加载并浓缩注入（只保留用户问题
-            # 与助手正式回答，剔除工具/思考内容）
-            pending_session_refs = session.metadata.pop("_pending_session_refs", None) if session else None
+            # 从本条消息取得，不让排队、系统插话或已删除的引用串到下一轮。
+            from ...context.session_reference import reference_ids
 
+            pending_session_refs = reference_ids(session_refs) if session_refs else []
             pre_user_ctx = {
                 "message": user_text,
                 "session_id": _session_id,
@@ -763,6 +763,7 @@ class UIEngine(BaseEngine):
             input_attachments=_input_attachments,
             turn_id=kwargs.pop("_turn_id", None),
             raw_input_text=_raw_input_text,
+            session_refs=session_refs,
             ephemeral=_ephemeral,
         )
         # 允许调用者在等待预处理时处理取消、切换会话和其他任务。
@@ -1461,6 +1462,7 @@ class _PreSendWorker(dispatch.Worker):
         delivery_id: str | None = None,
         hook_injected: bool = False,
         raw_input_text: str | None = None,
+        session_refs: list | None = None,
         ephemeral: bool = False,
     ):
         super().__init__()
@@ -1488,6 +1490,7 @@ class _PreSendWorker(dispatch.Worker):
         self._delivery_id = delivery_id
         self._hook_injected = hook_injected
         self._raw_input_text = raw_input_text
+        self._session_refs = session_refs
         self._ephemeral = ephemeral
 
         # 结果
@@ -1512,8 +1515,10 @@ class _PreSendWorker(dispatch.Worker):
 
     def _do_hooks_and_build(self):
         """执行 hooks → 注入 session → build_messages → tools"""
+        from ...context.session_reference import ReferencedContext
         from ...conversation.backend import _inject_hook_to_session
 
+        snapshots = {}
         hook_mgr = self._hook_mgr
         session = self._session
         user_text = self._user_text
@@ -1542,6 +1547,8 @@ class _PreSendWorker(dispatch.Worker):
                 for r in results:
                     if r.success and r.output:
                         _inject_hook_to_session(inject_to_session, event_name, r.output, r.status_message)
+                        if event_name == "PreUserMessage" and isinstance(r.output, ReferencedContext):
+                            snapshots.update(r.output.snapshots)
 
         # 可靠内部投递（子代理完成/进展、其它 session.send hook）已经由
         # 生产端完成上下文分类。它不能再次触发用户输入 hooks，否则会把
@@ -1580,6 +1587,9 @@ class _PreSendWorker(dispatch.Worker):
                 _add_kwargs["_image_attachments"] = self._image_attachments
             if self._input_attachments:
                 _add_kwargs["_input_attachments"] = self._input_attachments
+            if self._session_refs:
+                _add_kwargs["_session_refs"] = self._session_refs
+                _add_kwargs["_session_snapshots"] = snapshots
             if self._raw_input_text is not None:
                 _add_kwargs["_raw_input_text"] = self._raw_input_text
             duplicate_delivery = retry_mail

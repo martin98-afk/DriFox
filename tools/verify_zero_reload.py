@@ -134,7 +134,13 @@ def verify(
             "DRIFOX_SERVO_SWEEP": "0",
             "PYTHONPATH": os.pathsep.join((str(root / "observer"), str(root))),
             "PYTHONUNBUFFERED": "1",
+            "PYTHONUTF8": "1",
         }
+        if history and sys.platform == "win32" and not (root / "native/bin").exists():
+            # 未开开发者模式时不能创建目录符号链接。沿用本仓库的 Servo，数据仍写测试目录。
+            servo = project / "native/bin/drifox-servo-host.exe"
+            if servo.is_file():
+                env["DRIFOX_SERVO_HOST"] = str(servo)
         command = [sys.executable, "main.py"]
         if zero_preview:
             command.append("--zero-preview")

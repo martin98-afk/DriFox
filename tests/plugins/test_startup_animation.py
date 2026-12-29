@@ -5,6 +5,7 @@ from importlib import import_module
 from types import SimpleNamespace
 
 import pytest
+from PyQt5 import sip
 from PyQt5.QtCore import QProcess, Qt
 from PyQt5.QtGui import QImage, QPainter
 
@@ -323,6 +324,19 @@ def test_ready_shows_window_once_and_finishes_intro_normally(settings, qapp, qtb
     assert intro._process.exitStatus() == QProcess.NormalExit
     assert intro._process.exitCode() == 0
     assert shows == [True]
+
+
+def test_late_playback_signals_after_process_teardown(qapp, monkeypatch, tmp_path):
+    # 模拟 Qt 退出时，QProcess 的原生对象先于排队的 finished/errorOccurred 释放。
+    monkeypatch.setattr(QProcess, "start", lambda *_: None)
+    intro = StartupAnimation(qapp, tmp_path / "intro.py")
+    shows = []
+    intro.show_after_playback(lambda: shows.append(True))
+    sip.delete(intro._process)
+    intro.reveal()
+    intro.cancel()
+    assert intro._show is None
+    assert not shows
 
 
 def test_timeout_reveals_once_and_reaps_process(settings, qapp, qtbot):

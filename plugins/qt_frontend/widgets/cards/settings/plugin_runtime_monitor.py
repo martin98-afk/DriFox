@@ -364,6 +364,7 @@ def _describe(data):
                 "definition_removed": "运行中的定义已从源码删除。恢复后保存可重试，或重启以加载新版。",
                 "syntax_error": "源码存在语法错误",
                 "import_unavailable": "依赖模块或导出尚未加载",
+                "import_cycle": "本批新增导入互相依赖。请拆开循环依赖后保存，相关文件将一起重试。",
                 "missing_service": f"{receipt.get('surface', '')} 入口缺少已发布的能力或旧键，请补齐注册后保存。",
             }
             if receipt.get("reason") in reasons:

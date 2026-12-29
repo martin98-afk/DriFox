@@ -101,7 +101,7 @@ def test_queued_callbacks():
             assert close is not None
             close()
         del ctx.check_access
-        print(f"queued delivery retains guard={guard() is not None}")
+        assert guard() is None
         assert not registry._effects and all(deliver(42) is None for deliver in queue)
     finally:
         registry.clear()
@@ -124,6 +124,18 @@ def test_long_history_undo_and_compact(store):  # noqa: F811
             conn.execute("RELEASE undo")
 
     assert _measure("undo", undo) == 2
+    edited = [*messages[:-1], {"role": "user", "content": "替换最后一条"}]
+    changed = [*previous[:-1], message_log.digest(edited[-1])]
+
+    def replace_tail():
+        conn.execute("SAVEPOINT edit")
+        try:
+            return message_log.append_change(conn, sid, 1, previous, changed, edited, ())
+        finally:
+            conn.execute("ROLLBACK TO edit")
+            conn.execute("RELEASE edit")
+
+    assert _measure("replace-tail", replace_tail) == 2
     assert store.save_session({"session_id": sid, "messages": messages[:-2]})
 
     def compact():

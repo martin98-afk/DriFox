@@ -2,6 +2,7 @@
 
 import hashlib
 from datetime import datetime
+from itertools import batched
 from sqlite3 import Connection, OperationalError, sqlite_version_info
 from struct import Struct
 from threading import Event
@@ -167,7 +168,13 @@ def _fts_put(conn: Connection, sid: str, key: bytes, msg: dict) -> int:
 
 def packed_refs(conn: Connection, sid: str, head: int) -> bytearray:
     """在连续内存中重放引用，分页时只把请求的区间拆成独立摘要。"""
+    return _replay_packed(conn, sid, head)[0]
+
+
+def _replay_packed(conn: Connection, sid: str, head: int) -> tuple[bytearray, bool]:
+    """同时记录是否发生过删除或替换，避免再查一次旧版本对象。"""
     refs = bytearray()
+    has_removals = False
     count = 0
     for rev, pos, removed, data in conn.execute(
         """SELECT revision, position, removed, refs FROM session_message_events
@@ -185,9 +192,11 @@ def packed_refs(conn: Connection, sid: str, head: int) -> bytearray:
             refs.extend(data)
         else:
             refs[start:end] = data
+            if removed:
+                has_removals = True
     if count != head:
         raise ValueError("消息事件缺失")
-    return refs
+    return refs, has_removals
 
 
 def digest_at(refs: bytearray, index: int) -> bytes:
@@ -218,10 +227,14 @@ def append_change(
     fields: tuple[str, ...],
 ) -> int:
     """按最长公共前后缀定位变化。中部删改、重复消息和撤销不重写后缀正文。"""
-    limit = min(len(previous), len(current))
     # 纯追加和末尾撤销都在 C 层核对公共前缀。
-    if (current[:limit] == previous if len(previous) <= len(current) else previous[:limit] == current):
+    shorter, longer = (previous, current) if len(previous) <= len(current) else (current, previous)
+    limit = len(shorter)
+    if longer[:limit] == shorter:
         start = limit
+    elif shorter[-1] != longer[limit - 1] and shorter[:-1] == longer[: limit - 1]:
+        # 最后一条回复被补齐，或补齐后又有追加。
+        start = limit - 1
     else:
         start = 0
         while start < limit and previous[start] == current[start]:
@@ -231,8 +244,14 @@ def append_change(
         suffix += 1
     end = len(current) - suffix
     removed = len(previous) - start - suffix
-    # 仅删除时没有待写入对象，不需要为整段历史建集合。
-    seen = set(previous) if start < len(previous) and start < end else set()
+    # 仅删除时无需去重。修改一条消息时直接遍历旧索引，避免为整段历史建集合。
+    if start == len(previous) or start == end:
+        seen = set()
+    elif end == start + 1:
+        key = current[start]
+        seen = {key} if key in previous else set()
+    else:
+        seen = set(previous)
     indexed = end > start and conn.execute("SELECT 1 FROM sqlite_master WHERE name='session_search_keys'").fetchone()
     for i in range(start, end):
         key = current[i]
@@ -337,12 +356,17 @@ def read_usage_messages(conn: Connection, sid: str, head: int) -> list[dict]:
 def _read_dense_snapshot(
     conn: Connection, sid: str, packed: bytearray, recent: int, full: bool = True
 ) -> list[dict] | None:
-    """整份回读且各位置唯一时，顺序读取不可变对象并按原位置回填。"""
+    """当前历史覆盖所有对象时，顺序读取不可变正文并按原位置回填。"""
     count = len(packed) // DIGEST_SIZE
     # 从紧凑索引直接建位置表。每次 pop 后即可释放该摘要，不再同时保留整份摘要列表。
     positions = {key: i for i, (key,) in enumerate(_DIGEST.iter_unpack(packed))}
+    # 字典已记录每个摘要最后一次出现的位置。只为重复项保存其余位置，不共享解码结果。
+    repeats: dict[int, list[int]] = {}
     if len(positions) != count:
-        return None  # 重复引用仍须独立反序列化，保留独立编辑语义。
+        for i, (key,) in enumerate(_DIGEST.iter_unpack(packed)):
+            last = positions[key]
+            if i != last:
+                repeats.setdefault(last, []).append(i)
     # 在同一个 SQLite 快照里检查是否还有历史版本的对象。多出一条就改用按键读取，
     # 避免为已删除的大附件、旧思考或已撤销的工具结果加载正文。
     cutoff = count - recent
@@ -351,67 +375,120 @@ def _read_dense_snapshot(
     rows = conn.execute(
         f"""SELECT digest,body,{column} FROM session_message_objects WHERE session_id=?
            AND NOT EXISTS (SELECT 1 FROM session_message_objects WHERE session_id=? LIMIT 1 OFFSET ?)""",
-        (sid, sid, count),
+        (sid, sid, len(positions)),
     )
     messages: list[dict] = [{}] * count
     for key, body, extra in rows:
-        index = positions.pop(key, None)
-        if index is None:
+        last = positions.pop(key, None)
+        if last is None:
             return None
-        msg = deserialize(body)
-        if full:
-            if extra is not None:
+        indices = repeats.pop(last, None) if repeats else None
+        if indices is not None:
+            indices.append(last)
+        for index in indices or (last,):
+            msg = deserialize(body)
+            if full:
+                if extra is not None:
+                    if index < cutoff:
+                        msg["_x_idx"] = index
+                    msg.update(deserialize(extra))
+            elif extra:
+                # 旧记录仅保留不可变引用，最近几条才读扩展正文。
                 if index < cutoff:
                     msg["_x_idx"] = index
-                msg.update(deserialize(extra))
-        elif extra:
-            # 轻量回读只加载最近几条的扩展字段，旧记录仅保留不可变引用。
-            if index < cutoff:
-                msg["_x_idx"] = index
-                msg["_x_ref"] = key.hex()
-            else:
-                data = conn.execute(
-                    "SELECT extra FROM session_message_objects WHERE session_id=? AND digest=?", (sid, key)
-                ).fetchone()[0]
-                msg.update(deserialize(data))
-        messages[index] = msg
+                    msg["_x_ref"] = key.hex()
+                else:
+                    data = conn.execute(
+                        "SELECT extra FROM session_message_objects WHERE session_id=? AND digest=?", (sid, key)
+                    ).fetchone()[0]
+                    msg.update(deserialize(data))
+            messages[index] = msg
     return messages if not positions else None
 
 
-def _read_objects(conn: Connection, sid: str, packed: bytearray, recent: int, full: bool) -> list[dict]:
-    # 短会话一次 IN 即可。超长记录继续分批，限制额外位置表的峰值内存。
-    if 400 < len(packed) // DIGEST_SIZE <= 16384:
+def _read_contiguous(
+    conn: Connection,
+    sid: str,
+    packed: bytearray,
+    start: int,
+    end: int,
+    recent: int,
+    *,
+    full: bool,
+    with_ids: bool,
+) -> list[dict]:
+    """按位置连续读取整份正文或一页消息，每批至多保留 400 个摘要及其位置。"""
+    messages: list[dict] = [{}] * (end - start)
+    refs = memoryview(packed)
+    first_recent = len(packed) // DIGEST_SIZE - recent
+    offset = start
+    while offset < end:
+        # 轻量分页在新旧边界处分批。旧记录只读扩展字段是否存在，不读大块内容。
+        with_extra = full or offset >= first_recent
+        stop = min(offset + 400, end)
+        if not with_extra:
+            stop = min(stop, first_recent)
+        window = refs[offset * DIGEST_SIZE : stop * DIGEST_SIZE]
+        positions: dict[bytes, list[int]] = {}
+        for index, (key,) in enumerate(_DIGEST.iter_unpack(window), offset):
+            positions.setdefault(key, []).append(index)
+
+        # 逐行解码，避免同时持有整页的压缩字节和已展开正文。重复位置仍须独立解码。
+        rows = _object_rows(conn, sid, list(positions), dense=not with_ids, full=with_extra)
+        for key, body, has_extra, extra in rows:
+            for index in positions.pop(key):
+                message = deserialize(body)
+                if has_extra:
+                    if index < first_recent:
+                        message["_x_idx"] = index
+                        if with_ids or not full:
+                            message["_x_ref"] = key.hex()
+                    if with_extra:
+                        message.update(deserialize(extra))
+                if with_ids:
+                    message["message_index"] = index
+                    message["message_id"] = stable_message_id(index, key)
+                messages[index - start] = message
+        if positions:
+            raise KeyError(next(iter(positions)))  # 缺失对象不能当作空消息返回。
+        offset = stop
+    return messages
+
+
+def _read_objects(conn: Connection, sid: str, head: int, recent: int, full: bool) -> list[dict]:
+    packed, has_removals = _replay_packed(conn, sid, head)
+    count = len(packed) // DIGEST_SIZE
+    # 删改后通常仍有旧对象，直接按键取。超长记录继续分批，限制额外位置表的峰值内存。
+    if not has_removals and 400 < count <= 16384:
         snapshot = _read_dense_snapshot(conn, sid, packed, recent, full)
         if snapshot is not None:
             return snapshot
+    if full or count <= 400:
+        return _read_contiguous(conn, sid, packed, 0, count, recent, full=full, with_ids=False)
+
+    # 超过一批的轻量整表按摘要划分不重叠的查询区间，仍按原位置独立解码。
     refs = [key for (key,) in _DIGEST.iter_unpack(packed)]
     del packed
-    # 按摘要划分不重叠的查询区间，但仍按原位置回填。重复正文各自反序列化，保留独立编辑语义。
-    positions = sorted(range(len(refs)), key=refs.__getitem__) if not full and len(refs) > 400 else None
-    # 每个位置都会被独立的反序列化结果替换，避免先分配整份空字典列表。
-    messages: list[dict] = [{}] * len(refs)
-    for start in range(0, len(refs), 400):
-        if positions is not None:
-            # 从末尾分批释放排序索引，避免在整份历史解码后仍持有所有位置对象。
-            indices = positions[-400:]
-            del positions[-400:]
-            batch = [refs[i] for i in indices]
-        else:
-            batch = refs[start : start + 400]
-            indices = range(start, start + len(batch))
-        rows = _object_rows(conn, sid, batch, dense=True, full=full)
+    positions = sorted(range(count), key=refs.__getitem__)
+    messages: list[dict] = [{}] * count
+    while positions:
+        # 从末尾分批释放排序索引，避免在整份历史解码后仍持有所有位置对象。
+        indices = positions[-400:]
+        del positions[-400:]
+        batch = [refs[i] for i in indices]
+        rows = _object_rows(conn, sid, batch, dense=True)
         objects = {key: (body, has_extra, extra) for key, body, has_extra, extra in rows}
         for i in indices:
             key = refs[i]
+            refs[i] = b""  # 已完成的位置不再需要摘要，逐批为解码后的正文腾出空间。
             body, has_extra, extra = objects[key]
             msg = deserialize(body)
             if has_extra:
                 if i < len(refs) - recent:
                     msg["_x_idx"] = i
-                    if not full:
-                        # 即使删除/撤销改变位置，后续保存也能定位同一个不可变字段集。
-                        msg["_x_ref"] = key.hex()
-                if full or i >= len(refs) - recent:
+                    # 即使删除/撤销改变位置，后续保存也能定位同一个不可变字段集。
+                    msg["_x_ref"] = key.hex()
+                else:
                     if extra is None:
                         extra = conn.execute(
                             "SELECT extra FROM session_message_objects WHERE session_id=? AND digest=?", (sid, key)
@@ -422,7 +499,7 @@ def _read_objects(conn: Connection, sid: str, packed: bytearray, recent: int, fu
 
 
 def read_messages(conn: Connection, sid: str, head: int, recent: int, *, full: bool = False) -> list[dict]:
-    messages = _read_objects(conn, sid, packed_refs(conn, sid, head), recent, full)
+    messages = _read_objects(conn, sid, head, recent, full)
     chunks: dict[str, list[str]] = {}
     partial = {}
     for field, piece, stamp, model, config in conn.execute(
@@ -464,35 +541,7 @@ def read_message_window(
     count = len(packed) // DIGEST_SIZE
     end = count if before_index is None else min(count, max(0, int(before_index)))
     start = max(0, end - limit)
-    messages: list[dict] = [{}] * (end - start)
-    refs = memoryview(packed)
-    first_recent = count - recent
-    offset = start
-    while offset < end:
-        # 轻量分页在新旧边界处分批。旧记录只读扩展字段是否存在，不读大块内容。
-        with_extra = full or offset >= first_recent
-        stop = min(offset + 400, end if with_extra else min(end, first_recent))
-        window = refs[offset * DIGEST_SIZE : stop * DIGEST_SIZE]
-        positions: dict[bytes, list[int]] = {}
-        for index, (key,) in enumerate(_DIGEST.iter_unpack(window), offset):
-            positions.setdefault(key, []).append(index)
-
-        # 逐行解码，避免同时持有整页的压缩字节和已展开正文。重复位置仍须独立解码。
-        for key, body, has_extra, extra in _object_rows(conn, sid, list(positions), dense=False, full=with_extra):
-            for index in positions.pop(key):
-                message = deserialize(body)
-                if has_extra:
-                    if index < first_recent:
-                        message["_x_idx"] = index
-                        message["_x_ref"] = key.hex()
-                    if with_extra:
-                        message.update(deserialize(extra))
-                message["message_index"] = index
-                message["message_id"] = stable_message_id(index, key)
-                messages[index - start] = message
-        if positions:
-            raise KeyError(next(iter(positions)))  # 缺失对象不能当作空消息返回。
-        offset = stop
+    messages = _read_contiguous(conn, sid, packed, start, end, recent, full=full, with_ids=True)
 
     partial = None
     if end == count:
@@ -538,33 +587,36 @@ def compact_session(conn: Connection, sid: str, head: int, keep: int = 4) -> int
         """SELECT revision, position, removed, refs FROM session_message_events
            WHERE session_id=? AND revision<=? ORDER BY revision""",
         (sid, head),
-    ).fetchall()
-    if not events:
-        raise ValueError("消息事件缺失")
-    # 仅重放至新基线。后面的增量直接复制，未发生删除时无需扫描对象表。
+    )
+    # 逐行验证，只保留新基线及后续增量，避免大段删改的旧版本一直占用内存。
     refs = bytearray()
-    baseline = max(1, len(events) - keep + 1)
-    count = 0
+    baseline = max(1, head - keep + 1)
+    tail = []
+    has_removals = False
+    count = index = 0
     for index, (rev, pos, removed, data) in enumerate(events, 1):
         if rev != index or pos < 0 or removed < 0 or pos + removed > count or len(data) % DIGEST_SIZE:
             raise ValueError("消息事件序号或区间损坏")
         count += len(data) // DIGEST_SIZE - removed
-        if index <= baseline:
-            if pos * DIGEST_SIZE == len(refs):
-                refs.extend(data)
-            else:
-                refs[pos * DIGEST_SIZE : (pos + removed) * DIGEST_SIZE] = data
-    if len(events) != head:
+        if removed:
+            has_removals = True
+        if index > baseline:
+            tail.append((pos, removed, data))
+        elif pos * DIGEST_SIZE == len(refs):
+            refs.extend(data)
+        else:
+            refs[pos * DIGEST_SIZE : (pos + removed) * DIGEST_SIZE] = data
+    if index != head:
         raise ValueError("消息事件缺失")
 
-    if len(events) > keep:
+    if head > keep:
         new_head = keep
         conn.execute("DELETE FROM session_message_events WHERE session_id=?", (sid,))
         conn.execute(
             "INSERT INTO session_message_events(session_id,revision,position,removed,refs) VALUES(?,1,0,0,?)",
             (sid, refs),
         )
-        for offset, (_rev, pos, removed, data) in enumerate(events[len(events) - keep + 1 :], start=2):
+        for offset, (pos, removed, data) in enumerate(tail, start=2):
             conn.execute(
                 "INSERT INTO session_message_events(session_id,revision,position,removed,refs) VALUES(?,?,?,?,?)",
                 (sid, offset, pos, removed, data),
@@ -582,16 +634,18 @@ def compact_session(conn: Connection, sid: str, head: int, keep: int = 4) -> int
             (sid, new_head),
         )
 
-    if not any(row[2] for row in events):
+    if not has_removals:
         return 0
     # 保留基线和其后每个事件引入的对象；该并集恰好等于所有保留版本的引用并集。
     # 用临时表做集合差：避免把整会话对象 digest 读进 Python（大库实测 2.6s → 1.9s/会话）
     conn.execute("CREATE TEMP TABLE IF NOT EXISTS _compact_keep (digest BLOB PRIMARY KEY) WITHOUT ROWID")
     conn.execute("DELETE FROM temp._compact_keep")
-    # 直接把解包迭代器交给 SQLite，由临时表主键去重，避免同时持有集合和整批参数元组。
-    for block in (refs, *(row[3] for row in events[baseline:])):
-        if block:
-            conn.executemany("INSERT OR IGNORE INTO temp._compact_keep(digest) VALUES(?)", _DIGEST.iter_unpack(block))
+    # 分批解包，临时表主键负责跨批次去重，不再同时持有全量集合和所有 SQL 参数。
+    for block in (refs, *(row[2] for row in tail)):
+        for batch in batched((key for (key,) in _DIGEST.iter_unpack(block)), 400):
+            keys = tuple(dict.fromkeys(batch))
+            placeholders = ",".join(["(?)"] * len(keys))
+            conn.execute(f"INSERT OR IGNORE INTO temp._compact_keep(digest) VALUES {placeholders}", keys)
     cursor = conn.execute(
         "DELETE FROM session_message_objects WHERE session_id=? "
         "AND digest NOT IN (SELECT digest FROM temp._compact_keep)",

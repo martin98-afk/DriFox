@@ -9,7 +9,7 @@ Windows 原生保留 Aero Snap / 摇动 / 任务栏预览 / DWM 阴影。
 
 import contextlib
 import os
-import platform
+import sys
 import time
 import weakref
 from collections import OrderedDict
@@ -187,7 +187,7 @@ _WB_FULL_MAX_WIDTH = 16777215  # QWIDGETSIZE_MAX
 # ── 侧边栏收起态宽度（px，content 宽；frame = 该值 + _FRAME_PADDING_X）──
 # 仅容纳图标条的宽度（TabPanel._collapsed_min_width 同源引用）。
 # macOS 图标栏与 4px 外框合计 84px。
-_COLLAPSED_PANEL_WIDTH = 52 if platform.system() == "Darwin" else 46
+_COLLAPSED_PANEL_WIDTH = 52 if sys.platform == "darwin" else 46
 
 # ── 侧边栏卡片态编排基准宽（px，content 宽）──
 # 无卡片时手动拖拽已不设上限（见 _PANEL_WIDTH_UNBOUNDED）；本常量仅作
@@ -234,8 +234,8 @@ def _tab_frame_max_expanded(card_w: int = 0) -> int:
 # ── nativeEvent 热路径缓存（模块级，进程内只算一次）──
 # 拖拽窗口时每秒有上千条原生消息进入 nativeEvent，
 # 这里预先缓存平台判定与 ctypes cast 函数，避免 per-message 开销。
-_IS_WINDOWS = platform.system() == "Windows"
-_IS_MAC = platform.system() == "Darwin"
+_IS_WINDOWS = sys.platform == "win32"
+_IS_MAC = sys.platform == "darwin"
 
 # ── Win32 绑定默认值 ──
 # 非 Windows 平台（或绑定失败）保持占位值，调用方一律用 `_IS_WINDOWS and
@@ -1904,10 +1904,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 放弃悬浮：QWebEngineView 是原生 HWND，悬浮面板必然与之争 z-order
         # （child 盖不住 / WA_NativeWindow 吞主窗口边缘 resize / Tool 窗口跟随延迟）。
         # 嵌入式与对话区并列不重叠，从根上无遮挡，也不需要任何 HWND 技巧。
-        from .workbench_panel import WorkbenchPanel
-
-        self.workbench_panel = WorkbenchPanel(self)
-        self.workbench_panel.hide()
+        self._mount_workbench_frame(create_panel=True)
         self.workbench_panel.close_requested.connect(self._hide_workbench)
         self.workbench_panel.refresh_requested.connect(self.refresh_workbench)
         # 🆕 页签按对话窗口独立记忆：页签变化 → 写入当前活跃窗口；切回窗口时恢复
@@ -1922,8 +1919,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self.workbench_panel.workingDirChanged.connect(self._on_workbench_working_dir_changed)
         self.titleBar.workbench_toggle_requested.connect(self.toggle_workbench)
         self.titleBar.workbench_fullscreen_toggle_requested.connect(self.toggle_workbench_fullscreen)
-
-        self._mount_workbench_frame()
 
         # ── 侧边栏 hover 悬浮预览（见 sidebar_hover_preview）──
         # 标题栏 workbench 按钮 hover → 控制器 → 浮层 fade_in/out；
@@ -3921,7 +3916,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._shell_content = content_widget
         self.titleBar.raise_()
 
-    def _mount_workbench_frame(self):
+    def _mount_workbench_frame(self, *, create_panel: bool = False):
         from .workbench_panel import PANEL_WIDTH_MAX, PANEL_WIDTH_MIN
 
         # 圆角矩形容器（与 #tabFrame / #chatFrame 同款），作为 splitter 第三窗格。
@@ -3952,10 +3947,17 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             _WorkbenchFrame.NORMAL_INSET, _WorkbenchFrame.NORMAL_INSET,
         )
         _wb_frame_layout.setSpacing(0)
-        _wb_frame_layout.addWidget(self.workbench_panel)
         self._workbench_frame.hide()  # 默认隐藏（标题栏「右侧边栏」按钮 toggle）
         # 挂到 splitter：不拉伸（与左侧 tabFrame 同策略），宽度由 handle 拖拽
         self._splitter.addWidget(self._workbench_frame)
+        # 先挂空框，再在最终父控件下建面板，避免整棵控件树两次换父触发字体和样式刷新。
+        # 布局热更新则沿用原面板及其打开的页签。
+        if create_panel:
+            from .workbench_panel import WorkbenchPanel
+
+            self.workbench_panel = WorkbenchPanel(self._workbench_frame)
+            self.workbench_panel.hide()
+        _wb_frame_layout.addWidget(self.workbench_panel)
         self._workbench_frame.installEventFilter(self)
         self._bind_workbench_splitter_handle()
         self._splitter.setStretchFactor(2, 0)

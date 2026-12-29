@@ -22,6 +22,7 @@ def test_stream_parsing(qapp):
     for _ in range(5):
         old = ""
         state = None
+        blocks = []
         start = time.perf_counter()
         for end in range(60, len(text) + 60, 60):
             md = text[:end]
@@ -45,16 +46,17 @@ def test_scrolled_stream(qapp, qtbot):
     area.resize(900, 750)
     area.show()
     qapp.processEvents()
+    bar = area.verticalScrollBar()
+    assert bar is not None
     text = _reply(150)
     costs = []
     for end in range(80, len(text) + 80, 80):
         start = time.perf_counter()
         view.set_markdown(text[:end])
         qapp.processEvents()
-        bar = area.verticalScrollBar()
         bar.setValue(bar.maximum())
         qapp.processEvents()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         costs.append((time.perf_counter() - start) * 1000)
     view.finish_streaming()
     assert len(view._widgets) == 300

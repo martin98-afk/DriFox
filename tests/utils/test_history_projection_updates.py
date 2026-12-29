@@ -112,3 +112,86 @@ def test_slow_reader_does_not_republish_old_title(manager, monkeypatch):
             resume.set()
         assert future.result(timeout=5)[0]["title"] != "新标题"
     assert _read(manager)[0]["title"] == "新标题"
+
+
+def test_mixed_projection_reuses_ordinary_rows_and_refreshes_team_details(manager, monkeypatch):
+    from types import SimpleNamespace
+
+    from plugins.session_storage import dependencies
+
+    info = {"title": "旧标题", "preview": "旧首问"}
+    monkeypatch.setattr(
+        dependencies, "teams", lambda: SimpleNamespace(get_team_title_for_run_id=lambda _: info["title"])
+    )
+    monkeypatch.setattr(manager, "get_team_first_question", lambda _: info["preview"])
+    for i in (0, 2):
+        manager.peek_session_record(f"session-{i}").update(team_run_id="run", agent_name=f"agent-{i}")
+    first = _read(manager, merge=True)
+    by_id = {row["session_id"]: row for row in first}
+    info.update(title="新标题", preview="新首问")
+    assert manager.update_session_title_by_id("session-1", "普通会话")
+    assert manager.set_user_edited_title_by_id("session-1")
+    assert manager.update_session_by_id("session-3", _messages(first[0]["last_time"]), system_prompt="")
+    assert _read(manager, project="A") and _read(manager, merge=True, project="B")
+    assert len(manager.get_history_list(with_messages=True, merge_team=True)) == 5
+    current = _read(manager, merge=True)
+    assert [row["session_id"] for row in current] == ["session-3", "session-4", "session-2", "session-1"]
+    assert current[1] is by_id["session-4"]
+    assert current[2]["preview"] == "新首问" and current[2]["title"] == "新标题"
+    assert current[3]["title"] == "普通会话" and current[3]["user_edited_title"]
+    assert by_id["session-2"]["title"] == "旧标题" and by_id["session-2"]["preview"] == "旧首问"
+    _assert_matches_rebuild(manager)
+    # 最新的普通会话淘汰末尾的团队成员。
+    manager.save_session(_messages("2026-09-11 13:15:12"), session_id="new", project="A")
+    _assert_matches_rebuild(manager)
+    assert next(row for row in _read(manager, True) if row.get("team_merged"))["member_count"] == 1
+    assert manager.update_session_by_id("session-2", _messages("2026-09-11 13:15:13"), team_run_id="", system_prompt="")
+    _assert_matches_rebuild(manager)
+    assert len(_read(manager, True)) == 5
+
+
+def test_mixed_projection_handles_ties_and_changed_limit(manager):
+    for i in range(5):
+        row = manager.peek_session_record(f"session-{i}")
+        row["last_time"] = "2026-08-03 14:15:16"
+        if i in (3, 4):
+            row.update(team_run_id="run", agent_name=f"agent-{i}")
+    original = _read(manager, merge=True)
+    assert manager.update_session_by_id("session-0", _messages(original[0]["last_time"]), system_prompt="")
+    _assert_matches_rebuild(manager)
+    assert [row["session_id"] for row in _read(manager, True)] == [
+        "session-0",
+        "session-2",
+        "session-1",
+        "session-4",
+        "session-3",
+    ]
+    manager._history_limit = 3
+    manager.save_session(_messages("2026-09-11 13:15:12"), session_id="new", project="A")
+    _assert_matches_rebuild(manager)
+    assert len(_read(manager, True)) == 3
+
+
+def test_slow_team_lookup_cannot_publish_across_rename(manager, monkeypatch):
+    for i in (0, 2):
+        manager.peek_session_record(f"session-{i}").update(team_run_id="run", agent_name=f"agent-{i}")
+    assert _read(manager, merge=True)
+    assert manager.update_session_title_by_id("session-1", "旧标题")
+    entered, resume = Event(), Event()
+
+    def first_question(run_id):
+        entered.set()
+        assert resume.wait(5)
+        return "团队提问"
+
+    monkeypatch.setattr(manager, "get_team_first_question", first_question)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(_read, manager, True)
+        try:
+            assert entered.wait(5)
+            assert manager.update_session_title_by_id("session-1", "最终标题")
+        finally:
+            resume.set()
+        assert future.result(timeout=5)[-1]["title"] == "旧标题"
+    assert _read(manager, merge=True)[-1]["title"] == "最终标题"
+    _assert_matches_rebuild(manager)

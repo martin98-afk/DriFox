@@ -1156,10 +1156,7 @@ class ChatBackend:
             _hm = self._history_manager
             _sm = self._session_manager
             if _hm is not None and _sm is not None and hasattr(_hm, "release_messages_except"):
-                def _on_evict(_sid: str) -> None:
-                    active = {s.session_id for s in _sm.sessions}
-                    _hm.release_messages_except(active)
-                _sm.set_on_evict(_on_evict)
+                _sm.set_history_release(_hm.release_messages_except)
         except Exception as e:
             logger.warning(f"[ChatBackend] 注入 evict 释放回调失败（跳过）: {e}")
 

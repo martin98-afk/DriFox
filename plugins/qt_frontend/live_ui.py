@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import inspect
 import os
+import sys
 from collections import Counter, defaultdict
 from contextlib import ExitStack
 
@@ -285,7 +286,7 @@ def _remember_presentation(widget, undo):
         properties.append(("setPlaceholderText", widget.placeholderText()))
 
 
-def _apply(widget, path, setter, previous, args, token, undo):
+def _property_target(widget, path, previous, args):
     target = widget
     for part in path:
         if isinstance(target, (QWidget, QLayout)) and sip.isdeleted(target):
@@ -313,6 +314,29 @@ def _apply(widget, path, setter, previous, args, token, undo):
             target = getattr(target, part, None)
         if target is None:
             return
+    return target
+
+
+def _apply_properties(widget, properties, undo):
+    # 局部变量没有持久绑定。先按旧标题定位，再一起写入，避免交换文案时误匹配刚改过的控件。
+    local = None
+    for path, setter, previous, args, token in properties:
+        if path and isinstance(path[-1], tuple) and path[-1][0] == "local":
+            target = _property_target(widget, path, previous, args)
+            if target is not None:
+                if local is None:
+                    local = {}
+                local[target] = (previous, args, token) if target not in local else None
+        else:
+            _apply(widget, path, setter, previous, args, token, undo)
+    if local:
+        for target, change in local.items():
+            if change:
+                _apply(target, (), "setText", *change, undo)
+
+
+def _apply(widget, path, setter, previous, args, token, undo):
+    target = _property_target(widget, path, previous, args) if path else widget
     if not isinstance(target, (QWidget, QLayout)) or sip.isdeleted(target):
         return
     if setter == "setText" and (not _text_label(target) or vars(target).get("_hl_queries")):
@@ -377,8 +401,7 @@ def _refresh_modules(widget, affected, undo, layout_plans=None):
                 from .widgets.live_layout import sync_layout
 
                 sync_layout(widget, change, "host", undo, layout_plans)
-                for delta in _delta(change, "host"):
-                    _apply(widget, *delta, undo)
+                _apply_properties(widget, _delta(change, "host"), undo)
         refresh_live = getattr(module, "refresh_live", None)
         if callable(refresh_live):
             refresh_live(widget, undo=undo)
@@ -668,6 +691,7 @@ def refresh(changes, undo):
 
     affected = defaultdict(list)
     global_style = False
+    invalidate_html = False
     for item in changes:
         previous = getattr(item, "previous_type", None)
         if isinstance(previous, type) and issubclass(previous, QWidget):
@@ -678,10 +702,42 @@ def refresh(changes, undo):
             affected[item.module.__name__].append(item)
         if item.module.__name__.endswith((".design_tokens", ".theme_style", ".theme_mode", ".appearance")):
             global_style = True
+        if item.module.__name__ in (
+            f"{__package__}.widgets.card_render_core",
+            f"{__package__}.widgets.render_helpers",
+            f"{__package__}.widgets.card_markdown",
+        ):
+            invalidate_html = True
+    if invalidate_html:
+        # 未触及缓存入口本身时，辅助函数的修改也会改变相同文本的渲染结果。
+        renderer = sys.modules.get(f"{__package__}.widgets.card_render_core")
+        clear = vars(renderer).get("clear_global_render_cache") if renderer else None
+        if callable(clear):
+            undo.callback(clear)
+            clear()
     # 普通模块函数已原位发布，不影响挂载行或全局主题时无需遍历整棵控件树。
     if not affected and not global_style:
         return
     suspend_customization(undo)
+    from .contracts.ui_module import UIModule
+
+    if not global_style and all(
+        isinstance(owner, str)
+        or (
+            owner.__module__.startswith(f"{__package__}.widgets.modules.")
+            and issubclass(owner, UIModule)
+            and not issubclass(owner, QWidget)
+        )
+        for owner in affected
+    ):
+        # 工具栏、标题栏等仅改装配代码时，按窗口更新，不遍历全部会话的控件。
+        from .widgets.ui_composition import mounted_hosts
+
+        layout_plans = {}
+        for host in mounted_hosts():
+            if not sip.isdeleted(host) and not vars(host).get("_live_retired"):
+                _refresh_modules(host, affected, undo, layout_plans)
+        return
     # 只有 ui_composition.mount 登记的模块需要按宿主查询。普通控件改动无需读取所有窗口的实例字典。
     widget_only = not global_style and all(
         isinstance(owner, type)
@@ -733,18 +789,27 @@ def refresh(changes, undo):
                 continue
             if relevant and migrate(widget, relevant, changed, undo, timer_plans):
                 continue
+            managed_layout = False
             for item in relevant:
                 if item.name in _BUILDERS:
+                    if item.name in vars(item.owner).get("live_ui_managed_layouts", ()):
+                        managed_layout = True
+                        continue
                     from .widgets.live_layout import sync_layout
 
                     sync_layout(widget, item, "self", undo, layout_plans)
+            if managed_layout and "refresh_live" not in methods:
+                raise ValueError("已声明自行迁移布局，但缺少 refresh_live 方法")
             captured = False
             for name in method_names:
                 fn = getattr(widget, name, None)
-                if not callable(fn) or inspect.iscoroutinefunction(fn):
-                    continue
-                kwargs = _refresh_kwargs(fn, name, undo, signatures)
-                if kwargs is None:
+                if (
+                    not callable(fn)
+                    or inspect.iscoroutinefunction(fn)
+                    or (kwargs := _refresh_kwargs(fn, name, undo, signatures)) is None
+                ):
+                    if managed_layout and name == "refresh_live":
+                        raise ValueError("自行迁移布局需要可调用的同步 refresh_live 方法")
                     continue
                 if not captured:
                     _remember_presentation(widget, undo)
@@ -757,8 +822,7 @@ def refresh(changes, undo):
                     break
             if sip.isdeleted(widget):
                 continue
-            for delta in properties:
-                _apply(widget, *delta, undo)
+            _apply_properties(widget, properties, undo)
             _refresh_styles(widget, styles, undo)
             if relevant:
                 check_fields(widget, required)

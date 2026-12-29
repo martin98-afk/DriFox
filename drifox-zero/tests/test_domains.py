@@ -8,6 +8,32 @@ class DomainTests(unittest.TestCase):
         self.root = Context()
         self.addCleanup(self.root.dispose)
 
+    def test_service_view_tracks_missing_duplicate_and_withdrawn_services(self):
+        from drifox_zero.capabilities.pool import _ServiceView
+
+        root = self.root
+        a, b = "service.root:a", "service.root:b"
+        withdraw = root.provide("a", lambda: 1)
+        with root.registry._lock:
+            view = _ServiceView.from_services(root.registry, root._scope, (a, a, b))
+            other = _ServiceView.from_services(root.registry, root._scope, (a, a))
+        self.assertEqual(view.names(), [a])
+        self.assertEqual(view.declared(), {a, b})
+        self.assertEqual(other.names(), [a])
+        saved = view[a]
+        self.assertEqual(saved(), 1)
+        root.provide("b", lambda: 2)
+        self.assertEqual(view[b](), 2)
+        self.assertNotIn(b, other)
+        assert withdraw is not None
+        withdraw()
+        self.assertNotIn(a, view)
+        self.assertNotIn(a, other)
+        with self.assertRaises(PermissionError):
+            saved()
+        root.provide("a", lambda: 3)
+        self.assertEqual(other[a](), 3)
+
     def test_scoped_name_and_shared_label(self):
         root = self.root
         a, b = root.isolate("db", "team"), root.isolate("db", "team")
@@ -87,7 +113,7 @@ class DomainTests(unittest.TestCase):
             cid = child.snapshot()["services"][0]["id"]
             self.assertIsNone(catalog.get(str(cid)))
             child.dispose()
-        del child, cid
+        child = cid = None
         gc.collect()
         self.assertFalse(root.registry._realms)
         self.assertEqual(len(root.registry._audited), 1)
@@ -104,6 +130,7 @@ class DomainTests(unittest.TestCase):
 
         reference = weakref.ref(action)
         withdraw = provider.provide("a", action)
+        assert withdraw is not None
         del action
         saved = root["root:a"]
         self.assertEqual(root.get("a")(number=1), 2)
@@ -129,6 +156,7 @@ class DomainTests(unittest.TestCase):
     def test_short_service_view_refreshes_without_reviving_old_grants(self):
         root = self.root
         remove = root.provide("a", lambda: 1)
+        assert remove is not None
         root.provide("b", lambda: 2)
         keys = ("service.root:a", "service.root:b")
         pool = root._view(keys)
