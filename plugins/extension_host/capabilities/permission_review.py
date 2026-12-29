@@ -106,7 +106,12 @@ def footprint(manifest: dict) -> dict:
         "capabilities": scope,
         "isolation": isolation,
     }
-    if isinstance(spec, dict) and "stdio" in spec:
+    from drifox_zero.loaders.stdio_ui import ViewSpec, uses_stdio_ui
+
+    if uses_stdio_ui(manifest):
+        ui = ViewSpec.parse(manifest)
+        result["stdio"] = {"runtime": ui.stdio.runtime, "entry": ui.stdio.entry, "view": ui.view}
+    elif isinstance(spec, dict) and "stdio" in spec:
         from drifox_zero.loaders._stdio_service import StdioSpec
 
         if "sandbox" in spec:

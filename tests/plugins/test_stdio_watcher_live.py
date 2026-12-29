@@ -2,8 +2,8 @@
 
 import asyncio
 import json
-from pathlib import Path
 import threading
+from pathlib import Path
 from time import perf_counter
 
 import pytest
@@ -17,7 +17,9 @@ from tools.eol_guard import write_text_keep_eol as write
 
 
 @pytest.mark.parametrize("template", ["node", "typescript"])
-def test_stdio_watcher_keeps_last_healthy_generation(plugin_reload_host, monkeypatch, qtbot, template, node_for_template):
+def test_stdio_watcher_keeps_last_healthy_generation(
+    plugin_reload_host, monkeypatch, qtbot, template, node_for_template
+):
     node = node_for_template(template)
     pm, host = plugin_reload_host
     root = pm._app_data_dir / "plugins" / "node-live"
@@ -91,7 +93,9 @@ def test_stdio_watcher_keeps_last_healthy_generation(plugin_reload_host, monkeyp
         assert asyncio.run(ping()) == "back"
         processes.append(worker._current.active.process)
         gap = max(b - a for a, b in zip(ticks, ticks[1:]))
-        print(f"stdio {template} repaired_ms={(perf_counter() - started) * 1000:.2f} preparing_qt_gap_ms={gap * 1000:.2f}")
+        print(
+            f"stdio {template} repaired_ms={(perf_counter() - started) * 1000:.2f} preparing_qt_gap_ms={gap * 1000:.2f}"
+        )
         registry.release_plugin(name)
         worker.join()
         assert all(process.poll() is not None for process in processes)

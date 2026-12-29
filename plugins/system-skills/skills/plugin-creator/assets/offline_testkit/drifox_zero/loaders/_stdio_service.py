@@ -30,7 +30,7 @@ class StdioSpec:
     @classmethod
     def parse(cls, value):
         if not isinstance(value, dict) or set(value) != {"runtime", "entry"}:
-            raise ValueError("service_process.stdio 需要且仅允许 runtime 和 entry")
+            raise ValueError("stdio 需要且仅允许 runtime 和 entry")
         runtime, entry = value["runtime"], value["entry"]
         if not isinstance(runtime, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,47}", runtime):
             raise ValueError("stdio.runtime 必须是宿主配置的运行时标识")
@@ -40,7 +40,7 @@ class StdioSpec:
             or entry.endswith(".")
             or (os.name == "nt" and os.path.isreserved(entry))
         ):
-            raise ValueError("stdio.entry 必须是 services 目录内的单个普通文件名")
+            raise ValueError("stdio.entry 必须是组件目录内的单个普通文件名")
         return cls(runtime, entry)
 
     def executable(self, directory):
@@ -133,7 +133,9 @@ class StdioWorker:
 
     stateful = False
 
-    def __init__(self, path, ids, timeout, spec, executable, lifetime):
+    def __init__(
+        self, path, ids, timeout, spec, executable, lifetime, *, component="services", revisions=None, before_start=None
+    ):
         from .process_service import _copy
 
         self.timeout = timeout
@@ -146,14 +148,18 @@ class StdioWorker:
         self.process = None
         try:
             directory = Path(self._temp.name)
-            _copy(path, directory, "services", private=True)
-            folder = directory / "services"
+            if component not in ("services", "ui"):
+                raise ValueError("未知独立进程组件")
+            _copy(path, directory, component, private=True, revisions=revisions)
+            folder = directory / component
             entry = folder / spec.entry
             if not entry.is_file():
                 raise ValueError("缺少跨语言服务入口")
             env: dict[str, str] = {}
             if os.name == "nt":
                 env.update({key: os.environ[key] for key in ("SystemRoot", "WINDIR") if key in os.environ})
+            if before_start is not None:
+                before_start()
             lifetime.check_start()
             self.process = subprocess.Popen(
                 [str(executable), str(entry)],
