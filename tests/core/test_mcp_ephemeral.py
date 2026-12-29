@@ -27,6 +27,9 @@ from plugins.tool_runtime.toolkit.mcp_tools import MCPClientManager, MCPServerCo
 def mgr():
     """不启动真实事件循环线程的 manager（与 test_mcp_connection_state 同构）"""
     m = MCPClientManager.__new__(MCPClientManager)
+    m._shutdown = threading.Event()
+    m._stop_requested = asyncio.Event()
+    m._lifespans = {}
     m._connections = {}
     m._connected = False
     m._busy_names = set()

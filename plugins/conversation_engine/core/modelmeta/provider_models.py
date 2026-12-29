@@ -109,7 +109,10 @@ def fetch_provider_models(
         ]
 
     # 某些系统代理未排除回环地址。本机模型发现和对话保持一致，不改进程的代理环境。
-    host = urlsplit(base).hostname
+    try:
+        host = urlsplit(base).hostname
+    except ValueError:
+        return [], [], "unreachable"
     options = {"proxies": {"no_proxy": host}} if host in {"localhost", "127.0.0.1", "::1"} else {}
     last_error = ""
     last_status = "unreachable"

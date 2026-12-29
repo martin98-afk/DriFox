@@ -710,3 +710,62 @@ def test_digest_snapshot_limits_do_not_hide_edits(store, monkeypatch):
         message["meta"]["n"] += 1
     assert repo.save({"session_id": "budget", "messages": messages})
     assert repo.get_full_messages("budget") == messages
+
+
+def test_exit_retries_only_missing_fragments_before_marking_clean(store, monkeypatch, tmp_path):
+    hm = history(store, monkeypatch, tmp_path)
+    monkeypatch.setattr(HistoryManager, "_instance", hm)
+    hm.save_session([{"role": "user", "content": "问题"}], session_id="last")
+    append = store.append_stream_part
+    assert hm.append_stream_part("last", "content", "开头", "", "")
+    monkeypatch.setattr(store, "append_stream_part", lambda *args: False)
+    assert not hm.append_stream_part("last", "content", "中间", "", "")
+    assert not hm.append_stream_part("last", "content", "结尾", "", "")
+    flag = tmp_path / "clean_shutdown.flag"
+    assert not SessionStore.mark_clean_shutdown()
+    assert not flag.exists()
+    monkeypatch.setattr(store, "append_stream_part", append)
+    assert SessionStore.mark_clean_shutdown()
+    assert flag.exists()
+    assert store.get_full_messages("last")[-1]["content"] == "开头中间结尾"
+    assert not hm._failed_parts
+
+
+def test_locked_database_recovers_pending_sessions_and_fragments_once(store, monkeypatch, tmp_path):
+    import time
+
+    hm = history(store, monkeypatch, tmp_path)
+    monkeypatch.setattr(HistoryManager, "_instance", hm)
+    hm.save_session([{"role": "user", "content": "问题"}], session_id="last")
+    assert hm.append_stream_part("last", "content", "开头", "", "")
+    db = store._db._conn
+    locker = sqlite3.connect(store._db_path)
+    try:
+        db.execute("PRAGMA busy_timeout=1")
+        locker.execute("BEGIN IMMEDIATE")
+        assert not hm.append_stream_part("last", "content", "结尾", "", "")
+        with pytest.raises(OSError):
+            hm.save_session([{"role": "user", "content": "新会话"}], session_id="new")
+        assert not hm.append_stream_part("new", "content", "新回复", "", "")
+        db.execute("PRAGMA busy_timeout=5000")
+        start = time.monotonic()
+        assert not SessionStore.mark_clean_shutdown()
+        assert time.monotonic() - start < 1.5
+        assert not (tmp_path / "clean_shutdown.flag").exists()
+    finally:
+        locker.close()
+    backups = {path: path.read_bytes() for path in (tmp_path / "pending-sessions").glob("*.pending")}
+    assert len(backups) == 2
+    store.close()
+    reopened = SessionStore(str(tmp_path))
+    assert reopened.get_full_messages("last")[-1]["content"] == "开头结尾"
+    assert [m["content"] for m in reopened.get_full_messages("new")] == ["新会话", "新回复"]
+    assert not any(path.exists() for path in backups)
+    # 模拟补交后、删除恢复文件前进程退出。后续即使会话已编辑也不允许覆盖。
+    assert reopened.append_stream_part("last", "content", "新内容", "", "")
+    for path, data in backups.items():
+        path.write_bytes(data)
+    reopened.close()
+    reopened = SessionStore(str(tmp_path))
+    assert reopened.get_full_messages("last")[-1]["content"] == "开头结尾新内容"
+    assert [m["content"] for m in reopened.get_full_messages("new")] == ["新会话", "新回复"]

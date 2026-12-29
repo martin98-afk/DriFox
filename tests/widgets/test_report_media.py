@@ -17,7 +17,7 @@ def media(tmp_path):
     picture = tmp_path / "效果 & 对比 #1 (新版).png"
     video = tmp_path / "演示 & 对比 #1 (新版).mp4"
     pixels = QImage(240, 120, QImage.Format_RGB32)
-    pixels.fill(Qt.red)
+    pixels.fill(Qt.GlobalColor.red)
     assert pixels.save(str(picture))
     video.write_bytes((Path(__file__).parents[1] / "fixtures/webview-h264.mp4").read_bytes())
     return picture, video
@@ -50,11 +50,32 @@ def test_verified_media_survive_history_and_gallery(media):
     result = show._show_impl({}, paths=[str(picture), str(video)])
     original = {"role": "tool", "tool_call_id": "show", "content": result.content, "artifacts": result.artifacts}
     restored = normalize_message(original)
+    assert restored is not None
     assert ui._load_history([restored], None) == result.artifacts
     html = render_block({"type": "text", "text": restored["content"]}, RenderCtx(), True).html
     assert picture.as_uri() in html and video.as_uri() in html
     text = restored["content"] + f"\n![回放]({video.as_uri()})"
     assert [item.path for item in _images_from_text(text, None)] == [str(picture)]
+
+
+def test_gallery_only_collects_displayed_media(media):
+    from plugins.qt_frontend.widgets.image_gallery import _images_from_text
+
+    picture, video = media
+    example = f"![示例]({picture.as_uri()})"
+    text = f"`{example}`\n\n```md\n{example}\n```\n\n![结果]({picture.as_posix()})\n\n![回放]({video.as_posix()})"
+    assert [item.path for item in _images_from_text(text, None)] == [str(picture)]
+
+
+def test_reference_escapes_markdown_in_filename(tmp_path):
+    from importlib import import_module
+
+    show = import_module("plugins.artifacts-manager.tools.show_artifacts")
+    picture = tmp_path / "对比 [[1]]() 图.png"
+    picture.write_bytes(b"fixture")
+    result = show._show_impl({}, paths=[str(picture)])
+    html = render_block({"type": "text", "text": result.content}, RenderCtx(), True).html
+    assert f'src="{picture.as_uri()}"' in html
 
 
 def test_ignore_nonlocal_media_and_examples():
@@ -67,7 +88,8 @@ def test_ignore_nonlocal_media_and_examples():
     assert "https://example.org/a.mp4" in html and "/tmp/help.md" in html
 
 
-def test_servo_visual_report(media, qtbot):
+@pytest.mark.parametrize("streaming", [False, True])
+def test_servo_visual_report(media, qtbot, streaming):
     from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
     from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
@@ -84,11 +106,24 @@ def test_servo_visual_report(media, qtbot):
     owner.show()
     try:
         qtbot.waitUntil(lambda: chat._is_js_ready, timeout=15000)
-        chat._streaming = False
-        chat._markdown_text = md
-        chat._schedule_render(immediate=True)
         js = chat._run_js_sync
+        if streaming:
+            chat._streaming = True
+            partial = md.split("](")[0] + "]("
+            owner._content_data[0]["text"] = partial
+            chat._append_markdown_chunk(partial)
+            chat._schedule_render(immediate=True)
+            qtbot.waitUntil(lambda: bool(js("document.querySelector('#content-placeholder')?.textContent")))
+            owner._content_data[0]["text"] = md
+            chat._append_markdown_chunk(md[len(partial) :])
+            chat.finish_streaming()
+        else:
+            chat._streaming = False
+            chat._markdown_text = md
+            chat._schedule_render(immediate=True)
         qtbot.waitUntil(lambda: js("document.querySelector('#content-placeholder img')?.naturalWidth") == 240)
+        assert js("document.querySelectorAll('#content-placeholder img').length") == 1
+        assert js("document.querySelectorAll('a.dfx-video-link').length") == 1
         assert js("document.querySelector('a.dfx-video-link')?.textContent") == "观看演示"
         opened, previews = [], []
         chat.openFileRequested.connect(lambda path, call: opened.append((path, call)))
@@ -102,7 +137,7 @@ def test_servo_visual_report(media, qtbot):
             const r = document.querySelector('a.dfx-video-link').getBoundingClientRect();
             return [r.x + r.width / 2, r.y + r.height / 2];
         })()""")
-        qtbot.mouseClick(chat, Qt.LeftButton, pos=QPoint(*map(round, center)))
+        qtbot.mouseClick(chat, Qt.MouseButton.LeftButton, pos=QPoint(*map(round, center)))
         qtbot.waitUntil(lambda: bool(opened))
         assert opened == [(str(video), "")]
     finally:

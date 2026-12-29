@@ -162,6 +162,46 @@ def test_visible_list_detail_and_filters_follow_same_length_edit(qapp, qtbot):
     assert card._input_view._text.toPlainText() == "submitted"
 
 
+def test_trace_search_and_empty_filter_recovery(qtbot):
+    backend = Backend([{"role": "user", "content": "alpha draft"}, {"role": "assistant", "content": "beta reply"}])
+    mw = SimpleNamespace(backend=backend, _window_id="inspect-filter")
+    card = TraceCardWidget()
+    qtbot.addWidget(card)
+    card.resize(980, 540)
+    card.show()
+    card.set_context({"main_widget": mw, "capabilities": subscribe(backend)})
+    listing, search = card._turn_list, card._search_box
+    search.setFocus()
+    qtbot.keyClicks(search, "beta")
+    assert listing.shown_count == 1
+    search.actions()[-1].trigger()  # 放大镜和回车应打开同一详情。
+    assert card._detail._page_text.toPlainText() == "beta reply"
+    qtbot.keyClick(listing._list, Qt.Key_Escape)
+    assert not search.text() and not listing._delegate._search_text
+    assert listing.shown_count == listing.total_count
+
+    user = next(b for b in listing._chip_group.buttons() if b.text() == "用户")
+    qtbot.mouseClick(user, Qt.LeftButton)
+    search.setFocus()
+    qtbot.keyClicks(search, "beta")
+    qtbot.keyClick(search, Qt.Key_Escape)
+    assert user.isChecked() and listing.shown_count == 1 and not search.text()
+    qtbot.keyClicks(search, "beta")
+    listing.set_turn_filter(1)
+    listing.set_time_range(100, 101)
+    assert listing.shown_count == 0
+    assert listing._empty_label.message.text() == "没有符合条件的记录"
+    assert listing._empty_label.reset.isVisible()
+    with qtbot.waitSignal(listing.timeRangeCleared), qtbot.waitSignal(listing.turnFilterChanged) as turn:
+        qtbot.mouseClick(listing._empty_label.reset, Qt.LeftButton)
+    assert turn.args == [0] and listing._all_chip.isChecked()
+    assert not search.text() and not listing._empty_label.isVisible()
+    assert listing.shown_count == listing.total_count
+    listing.set_records([])
+    assert listing._empty_label.message.text() == "暂无轨迹记录"
+    assert not listing._empty_label.reset.isVisible()
+
+
 def test_snapshot_reuses_equal_prefix_and_rechecks_edits(qapp, monkeypatch):
     from copy import deepcopy
 

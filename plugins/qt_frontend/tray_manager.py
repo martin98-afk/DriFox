@@ -97,6 +97,7 @@ class TrayManager(QObject):
 
     _instance = None
     _reply_toaster = None
+    _exit_started = None
     _hotkey_generation = 0
 
     @classmethod
@@ -1398,8 +1399,27 @@ class TrayManager(QObject):
             "Drifox", "重启失败：无法拉起新进程", QSystemTrayIcon.MessageIcon(3), 4000
         )
 
+    @classmethod
+    def hide_for_exit(cls) -> float:
+        """只在真正退出时隐藏界面，保留窗口对象供后续 closeEvent 完整保存。"""
+        started = cls._exit_started or time.perf_counter()
+        tray = cls._instance
+        if tray is not None and tray._tray_icon is not None:
+            try:
+                tray._tray_icon.hide()
+            except RuntimeError:
+                pass
+        for window in QApplication.topLevelWidgets():
+            try:
+                if window.isVisible():
+                    window.hide()
+            except RuntimeError:
+                pass
+        return started
+
     def _quit_application(self) -> None:
-        """退出应用：强制关闭所有窗口后退出"""
+        """退出应用：先从屏幕撤下窗口和托盘，再让 Qt 驱动完整清理。"""
+        TrayManager._exit_started = self.hide_for_exit()
         # 停止定时器
         try:
             self._hotkey_health_timer.stop()

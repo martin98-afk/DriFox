@@ -32,6 +32,7 @@ class ServiceImage:
         self.stateful = False
         self.failures = []
         try:
+            self.source = path
             self.executable = stdio.executable(path) if stdio else None
             self.revisions = {} if stdio else None
             _copy(path, self.path, "services", private=sandbox == "wasi" or stdio is not None, revisions=self.revisions)
@@ -49,7 +50,6 @@ class ServiceImage:
         current = {file.relative_to(root): revision(data) for file, data in snapshot_files(root, private=True)}
         if self.stdio is None or self.revisions != current or self.stdio.executable(root) != self.executable:
             raise RuntimeError("试载期间外部运行时、入口或资源已改变")
-        self.revisions = None
 
     def available(self):
         return not self.closed and (self.active is None or self.active.is_alive())
@@ -65,6 +65,9 @@ class ServiceImage:
         if self.stdio is not None:
             from ._stdio_service import StdioWorker
 
+            # 唤醒和崩溃重启也要复核授权，不能沿用已经撤销或替换的运行时。
+            if self.stdio.executable(self.source) != self.executable:
+                raise PermissionError("外部运行时授权已变更，请重载服务")
             worker = StdioWorker(self.path, self.ids, self.timeout, self.stdio, self.executable, self.stdio_lifetime)
         elif self.sandbox == "wasi":
             if self.wasi_root is None:

@@ -274,7 +274,7 @@ registerPage('personal', function(row) {
         </div>
       </div>
     </div>
-    <div class="pi-card">
+    <div class="pi-card" data-setting="cloud_sync">
       <div class="pi-head">
         <div class="pi-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 18a5 5 0 0 1-1-10 7 7 0 0 1 13.4 1 4.5 4.5 0 0 1 .1 9M12 21V11m-4 4 4-4 4 4"/></svg>账户云同步</div>
         <span class="pi-badge"></span>
@@ -313,7 +313,7 @@ registerPage('personal', function(row) {
         <button class="pi-toggle pi-auto-toggle" role="switch" aria-label="自动同步"></button>
       </div>
     </div>
-    <div class="pi-card">
+    <div class="pi-card" data-setting="secret_mode">
       <div class="pi-line">
         <div class="pi-text"><div class="pi-label">API Key 加密方式</div><div class="pi-desc pi-secret-status" role="status"></div></div>
         <button class="pi-toggle pi-secret-toggle" role="switch" aria-label="API Key 加密"></button>

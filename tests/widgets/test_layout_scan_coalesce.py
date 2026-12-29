@@ -237,6 +237,40 @@ def test_placeholder_dispatch_in_view_and_near(qapp):
     win._virtual_scroll_timer.start.assert_called_once()
 
 
+def test_replayed_slots_allow_one_ordinary_wheel_prefetch(qapp, monkeypatch):
+    """普通滚速时已缓存的可见行也应放行下一张正文，换向及同一输入不得重复补卡。"""
+    import time
+
+    from plugins.qt_frontend.widgets import history_prefetch
+
+    win, layout, body = _make_scan_window()
+    slot = QWidget(body)
+    slot.setFixedHeight(600)
+    layout.addWidget(slot)
+    win._batch_placeholders = {23: slot}
+    win._incremental_visible_batch_count = 8
+    win._virtual_scroll_buffer = 1
+    win._pending_lazy_cards = []
+    win._restore_placeholders_in_viewport = MagicMock(return_value=0)
+    body._retained_handoff = body._scene_rows = True
+    body._session_scene = MagicMock(active={23: slot}, prepared=1)
+    _flush(body, win.chat_scroll_area, 100)
+    win._history_motion = (time.monotonic(), 1100)
+    win._history_prefetch_top = 150
+    advance = MagicMock()
+    monkeypatch.setattr(history_prefetch, "continue_input", advance)
+
+    win._sync_visible_cards_on_scroll()
+    win._history_prefetch_top = 150
+    win._sync_visible_cards_on_scroll()
+    win._history_motion = (time.monotonic(), -1100)
+    win._history_prefetch_top = 150
+    win._sync_visible_cards_on_scroll()
+    assert advance.call_count == 1
+    assert advance.call_args.args[1] == -1
+    assert all(not call.kwargs for call in win._restore_placeholders_in_viewport.call_args_list)
+
+
 def test_degenerate_layout_dispatches_nothing(qapp):
     """全部零高（degenerate）→ rng=None → 占位分派双不动作（对齐原占位分支）。"""
     win, layout, container = _make_scan_window(viewport_h=200)

@@ -3303,7 +3303,7 @@ class HistoryManager:
             for sid in self._failed_records.keys() | self._failed_parts.keys():
                 self._commit_pending(sid)
 
-    def _commit_pending(self, sid: str) -> bool:
+    def _commit_pending(self, sid: str, *, schedule_retry: bool = True) -> bool:
         """调用方持历史锁。失败的片段在同会话内严格按接收顺序重试。"""
         record = self._failed_records.get(sid)
         try:
@@ -3323,7 +3323,8 @@ class HistoryManager:
             return True
         except Exception as exc:
             logger.error(f"[HistoryManager] 保存失败，已按会话排队重试 {sid}: {exc}")
-            self._retry_later()
+            if schedule_retry:
+                self._retry_later()
             return False
 
     def append_stream_part(self, sid: str, field: str, piece: str, model: str, config: str) -> bool:
@@ -3442,8 +3443,15 @@ class HistoryManager:
         seq = self._save_seq
 
         if synchronous:
-            with self._save_write_lock:
-                store.save_session(snapshot)
+            try:
+                with self._save_write_lock:
+                    if not store.save_session(snapshot):
+                        raise OSError("会话未提交")
+            except Exception:
+                with self._save_cond:
+                    if self._pending_save_session_id is None:
+                        self._pending_save_session_id = pending_id
+                raise
             self._refresh_db_signature()
             return
 
@@ -3545,6 +3553,21 @@ class HistoryManager:
                     return False
                 self._save_cond.wait(remain)
         return True
+
+    def flush_for_exit(self) -> bool:
+        """等后台快照写完，再按会话顺序补交之前未成功的消息和流式片段。"""
+        self._cancel_save_timer()
+        with self._save_cond:
+            self._save_cond.wait_for(lambda: self._save_inflight == 0)
+        if self._pending_save_session_id:
+            self._do_save(synchronous=True)
+        with self._history_lock:
+            if self._retry_timer is not None:
+                self._retry_timer.cancel()
+                self._retry_timer = None
+            for sid in self._failed_records.keys() | self._failed_parts.keys():
+                self._commit_pending(sid, schedule_retry=False)
+            return not (self._failed_records or self._failed_parts or self._pending_save_session_id)
 
     def flush(self):
         """立即持久化所有待保存的会话（同步写入 SQLite）

@@ -533,6 +533,7 @@ class SettingsWebPage(QWidget):
         if previous is not None:
             bar_old = previous.verticalScrollBar()
             bar_old.valueChanged.disconnect(self._sync_render_visibility)
+            bar_old.rangeChanged.disconnect(self._reveal_search_target)
             for sig in (bar_old.valueChanged, bar_old.rangeChanged):
                 try:
                     sig.disconnect(self._schedule_menu_space)
@@ -544,6 +545,7 @@ class SettingsWebPage(QWidget):
             bar.valueChanged.connect(self._sync_render_visibility)
             bar.valueChanged.connect(self._schedule_menu_space)
             bar.rangeChanged.connect(self._schedule_menu_space)
+            bar.rangeChanged.connect(self._reveal_search_target)
 
     def _sync_render_visibility(self, *_args) -> None:
         """暂停视口外设置页的帧更新，进入视口后恢复。"""
@@ -770,10 +772,18 @@ class SettingsWebPage(QWidget):
         if not key or view is None or not self._committed_height or not self.isVisible():
             return
 
+        # 首次显示时，Servo 已送达内容高度，Qt 外层滚动范围可能要下一帧才生效。
+        # 等 rangeChanged 再定位，避免 setValue 被旧范围钳制到页首。
+        height = self._committed_height
+        outer = self._outer_area()
+        if outer is not None and not self._inner_scroll:
+            if height > outer.viewport().height() + outer.verticalScrollBar().maximum():
+                return
+
         def center(fraction):
             if sip.isdeleted(self) or view is not self._view or self._search_target != key or not self.isVisible():
                 return
-            if not isinstance(fraction, (float, int)):
+            if self._committed_height != height or not isinstance(fraction, (float, int)):
                 return
             self._search_target = ""
             area = self._outer_area()

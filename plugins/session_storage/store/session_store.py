@@ -68,6 +68,15 @@ class SessionStore:
         self._db: Optional[DatabaseManager] = None
         self._local = threading.local()
         self._maintenance_stop = threading.Event()
+        # 打开时就消费旧标记。极快退出时，维护线程可能还没开始，不能误删新标记。
+        self._previous_clean_shutdown = False
+        try:
+            (Path(db_dir) / self._CLEAN_SHUTDOWN_FLAG).unlink()
+            self._previous_clean_shutdown = True
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            logger.warning(f"[SessionStore] 无法清除上次退出标记: {exc}")
         self._initialized = False
 
         # 初始化子模块（将在 _init_schema 中完成）
@@ -78,26 +87,38 @@ class SessionStore:
         self._init_schema()
 
     @classmethod
-    def mark_clean_shutdown(cls):
-        """标记数据库正常关闭，并增量回收剩余空闲页
+    def mark_clean_shutdown(cls) -> bool:
+        """退出标记只在最后一次提交成功后写入。不能依靠退出时已不再运行的定时器。"""
+        import time
 
-        1. 写入 clean_shutdown.flag 跳过下次启动的完整性检查
-        2. 调用 compact_database() 分 3 批回收剩余 freelist（每批 1000 页 ≈ 4MB）
-        """
+        from ..utils.history_manager import HistoryManager
+
         instance = cls._instance
-        if instance is None or not instance.is_initialized:
-            return
-        instance._maintenance_stop.set()
+        if instance is not None:
+            instance._maintenance_stop.set()
+        history = HistoryManager._instance
+        for delay in (0, 0.05, 0.15):
+            if delay:
+                time.sleep(delay)
+            try:
+                if history is not None and not history.flush_for_exit():
+                    continue
+                if instance is None or not instance.is_initialized:
+                    return True
+                if instance._db.flush():
+                    break
+            except Exception:
+                logger.exception("[SessionStore] 退出时保存会话失败")
+        else:
+            logger.error("[SessionStore] 会话仍未提交，保留下次启动的完整性检查")
+            return False
+
         try:
-
-            flag_path = Path(base_paths.get_app_data_dir()) / cls._CLEAN_SHUTDOWN_FLAG
+            flag_path = Path(instance._db_dir) / cls._CLEAN_SHUTDOWN_FLAG
             flag_path.write_text("1", encoding="utf-8")
-        except Exception:
-            pass
-
-        for _ in range(3):
-            if not instance.compact_database(max_pages=1000):
-                break
+        except OSError as exc:
+            logger.warning(f"[SessionStore] 写入正常退出标记失败: {exc}")
+        return True
 
     def _exec(self, conn: Optional[sqlite3.Connection], sql: str, params: tuple = ()) -> Tuple[bool, Any]:
         """在指定连接执行 SQL，返回 (success, result)；conn=None 时用主连接
@@ -130,16 +151,6 @@ class SessionStore:
             logger.warning("[SessionStore] 数据库未连接，跳过检查")
             return
 
-        # 检查是否为正常关闭后的首次启动
-        clean_shutdown = False
-        try:
-            flag_path = Path(base_paths.get_app_data_dir()) / self._CLEAN_SHUTDOWN_FLAG
-            if flag_path.exists():
-                clean_shutdown = True
-                flag_path.unlink(missing_ok=True)
-        except Exception:
-            pass
-
         try:
             # 检查 WAL 模式
             success, result = self._exec(conn, "PRAGMA journal_mode")
@@ -152,7 +163,7 @@ class SessionStore:
                 self._exec(conn, "PRAGMA wal_checkpoint(PASSIVE)")
 
             # 正常关闭后跳过完整行检查（PRAGMA integrity_check 在数据库较大时较慢）
-            if clean_shutdown:
+            if self._previous_clean_shutdown:
                 logger.debug("[SessionStore] 上次正常关闭，跳过完整性检查")
                 return
 
@@ -256,6 +267,12 @@ class SessionStore:
                 self._backfill_sessions(conn, stop)
                 if not stop.is_set():
                     drain_pending_search(conn, stop)
+                # 旧的退出维护放到可中断的独立连接，避免占用最后一次会话提交。
+                if not stop.is_set() and conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 2:
+                    for _ in range(3):
+                        if stop.is_set() or not conn.execute("PRAGMA freelist_count").fetchone()[0]:
+                            break
+                        conn.execute("PRAGMA incremental_vacuum(1000)").fetchall()
         except Exception as exc:
             if not stop.is_set():
                 logger.warning(f"[SessionStore] 后台维护异常（下次启动继续）: {exc}")
@@ -393,7 +410,7 @@ class SessionStore:
     def compact_database(self, max_pages: int = 1000) -> bool:
         """增量回收空闲页 (PRAGMA incremental_vacuum)
 
-        适合在应用退出时调用, 每次最多回收 max_pages 页 (默认 1000 页 ≈ 4MB).
+        适合空闲时调用, 每次最多回收 max_pages 页 (默认 1000 页 ≈ 4MB).
         比 VACUUM 友好的地方: 分批执行, 不会长时间阻塞数据库.
 
         Returns:

@@ -102,7 +102,6 @@ class StdioWireTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.start(_ECHO)
 
-
     def test_closed_lifetime_refuses_before_creating_a_process(self):
         from unittest.mock import patch
 

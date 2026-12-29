@@ -310,6 +310,32 @@ def main():
 
     # 创建应用 — 尽早创建 QApplication，让 Qt 事件循环尽快就绪
     app = QApplication(sys.argv)
+
+    # 比插件、窗口和各个 QProcess 的退出槽更早接入。系统退出和托盘退出共用。
+    exit_started = None
+    exiting_mcp = None
+
+    def _begin_shutdown():
+        nonlocal exit_started, exiting_mcp
+        if exit_started is not None:
+            return
+        exit_started = time.perf_counter()
+        try:
+            from .tray_manager import TrayManager
+
+            exit_started = TrayManager.hide_for_exit()
+            logger.info(f"[Exit] 已隐藏窗口和托盘，耗时 {(time.perf_counter() - exit_started) * 1000:.1f}ms")
+        except Exception:
+            logger.exception("[Exit] 隐藏窗口失败")
+        try:
+            from .dependencies import mcp_clients
+
+            exiting_mcp = mcp_clients()
+            exiting_mcp.begin_shutdown()
+        except Exception:
+            logger.exception("[Exit] 无法启动 MCP 回收")
+
+    app.aboutToQuit.connect(_begin_shutdown)
     from .dispatch import install_dispatcher
 
     install_dispatcher()
@@ -959,6 +985,8 @@ def main():
         from .dependencies import host_service
 
         chat_window = window_class(fake_page)
+        # 首窗构造时注册了脏会话保存，须先于注销窗口和断开 SessionClient。
+        app.aboutToQuit.connect(_teardown_tab_windows)
         chat_window.enable_first_run_guide(_FRESH_INSTALL)
         _smark("first_chat_window", level="info")
         # 启动首窗挂为唯一新建页草稿：左侧标签列表先空着，发送首条消息才生成标签页
@@ -1053,18 +1081,15 @@ def main():
         QTimer.singleShot(8000, _auto_start_config_sync)
         QTimer.singleShot(0, _deferred_startup)
 
-    # 应用退出时清理
-    app.aboutToQuit.connect(_guard.cleanup)
+    # 单实例锁保留到最后一次会话提交完成，避免新实例先读到旧快照。
     from .dependencies import session_records
-
-    app.aboutToQuit.connect(session_records.SessionStore.mark_clean_shutdown)
 
     # ── M2 修复：全 app 退出（托盘退出等）不走任何 MainWidget.closeEvent ──
     # _quit_application 直接 quit()，TabManagerWindow.cleanup() 从未被执行：
     # 各 tab 的完整清理链（流式中断消息 finalize 收集落库 / backend 收尾 /
     # 桌宠停止）全部跳过，仅靠 _on_app_about_to_quit 的脏会话保存兜底。
     # 此处显式驱动 cleanup()（幂等）：逐窗 close() 走完整 closeEvent 链。
-    # 尽力而为语义：finalize 为 daemon 线程自同步落盘，不等 join。
+    # 数据库最终提交放到 Qt 所有退出槽执行完之后。
     def _teardown_tab_windows():
         try:
             from .widgets.tab_manager_window import TabManagerWindow
@@ -1078,7 +1103,12 @@ def main():
         except Exception:
             logger.warning("[M2] 退出时驱动 TabManagerWindow.cleanup 失败", exc_info=True)
 
-    app.aboutToQuit.connect(_teardown_tab_windows)
+    # 在首次会话创建前退出时同样要清理壳窗口。cleanup 会清空单例，重复调用安全。
+    def _teardown_unfinished_shell():
+        if _show_window_state["window"] is None:
+            _teardown_tab_windows()
+
+    app.aboutToQuit.connect(_teardown_unfinished_shell)
 
     # ── 插件独立弹窗：应用退出统一销毁（随主窗口关闭销毁的生命周期）──
     def _teardown_plugin_windows():
@@ -1182,4 +1212,23 @@ def main():
             logger.warning(f"[ui-test-server] 启动失败（跳过）: {exc}")
     # ── UI 测试服务接线结束 ──
 
-    sys.exit(app.exec_())
+    code = app.exec_()
+    qt_done = time.perf_counter()
+    try:
+        if not session_records.SessionStore.mark_clean_shutdown():
+            code = code or 1
+    except Exception:
+        logger.exception("[Exit] 最后一次会话提交失败")
+        code = code or 1
+    finally:
+        _guard.cleanup()
+    saved = time.perf_counter()
+    if exiting_mcp is not None:
+        exiting_mcp.shutdown()
+    end = time.perf_counter()
+    logger.info(
+        f"[Exit] Qt收尾={(qt_done - (exit_started or qt_done)) * 1000:.1f}ms "
+        f"最终提交={(saved - qt_done) * 1000:.1f}ms 等待MCP={(end - saved) * 1000:.1f}ms "
+        f"合计={(end - (exit_started or qt_done)) * 1000:.1f}ms code={code}"
+    )
+    sys.exit(code)

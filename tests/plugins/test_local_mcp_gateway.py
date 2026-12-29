@@ -27,7 +27,9 @@ def _post(gw, payload, path="/mcp/browser"):
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=5) as r:
+    # 测试网关只监听回环地址，避免系统代理截走本机握手。
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=5) as r:
         return r.status, json.loads(r.read())
 
 

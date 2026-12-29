@@ -8,6 +8,7 @@ UI 与落库全走宿主通用链路：``ToolResult.artifacts`` → chat_worker 
 每个成果可带一句 ``description``（这个文件是干什么的、用户拿它能做什么），
 显示在成果栏条目上。不读文件内容、不复制、不移动、不生成文件。
 """
+
 import os
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -83,6 +84,14 @@ def _parse_entries(kwargs):
     return entries
 
 
+def _preview(args: dict) -> str:
+    """折叠头只列成果说明，完整路径仍可在参数区查看。"""
+    entries = _parse_entries(args) or []
+    labels = [desc or Path(path).name for path, desc in entries[:2]]
+    result = " · ".join(" ".join(label.split())[:40] for label in labels)
+    return f"{result} 等 {len(entries)} 项" if len(entries) > 2 else result
+
+
 def _reference(path: Path) -> str:
     """已核实的媒体给出正文写法，原生路径仍由成果栏持有。"""
     ext = path.suffix.lower()
@@ -93,7 +102,7 @@ def _reference(path: Path) -> str:
     else:
         return str(path)
     target = path.as_posix()
-    if any(c in target for c in '<>\r\n"'):
+    if any(c in target for c in '<>[]\r\n\t"`\\'):
         target = path.as_uri()
     elif any(c in target for c in " ()"):
         target = f"<{target}>"
@@ -115,7 +124,7 @@ def _show_impl(tool_ctx, **kwargs):
     for p, desc in entries:
         try:
             full = _resolve(workdir, p).absolute()
-        except (OSError, ValueError):
+        except OSError, RuntimeError, ValueError:
             skipped.append(p)
             continue
         if not full.is_file():
@@ -151,6 +160,7 @@ def register(registry):
         "show_artifacts",
         _SCHEMA,
         impl=_show_impl,
+        preview=_preview,
         danger="safe",
         icon="folder",
         cn_name="展示成果",

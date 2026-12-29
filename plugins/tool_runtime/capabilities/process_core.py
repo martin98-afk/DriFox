@@ -93,6 +93,8 @@ def process_start(host: Any, ctx: Any):
             # CREATE_NO_WINDOW：控制台子系统程序不弹黑框；
             # CREATE_NEW_PROCESS_GROUP：脱离宿主信号组，宿主收到的控制台事件不传导
             kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            kwargs["start_new_session"] = True
 
         proc = subprocess.Popen(
             argv,
@@ -127,6 +129,7 @@ def process_start(host: Any, ctx: Any):
                 started_at=time.time(),
                 proc=proc,
                 job=job,
+                own_group=bool(kwargs.get("start_new_session")),
             )
         )
         logger.info(

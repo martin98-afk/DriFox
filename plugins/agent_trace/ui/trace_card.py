@@ -42,7 +42,7 @@ import weakref
 from typing import Any, Dict, List, Optional, Tuple
 
 from loguru import logger
-from PyQt5.QtCore import Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QEvent, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QKeySequence, QPainter
 from PyQt5.QtWidgets import (
     QButtonGroup,
@@ -269,7 +269,9 @@ class TraceCardWidget(QWidget):
         self._detail.dismissRequested.connect(self._on_detail_dismissed)
         self._detail.turnFilterRequested.connect(self._turn_list.set_turn_filter)
         self._search_box.textChanged.connect(self._turn_list.set_search)
-        self._search_box.returnPressed.connect(self._on_search_enter)
+        self._search_box.searchSignal.connect(self._on_search_enter)
+        self._turn_list.searchCleared.connect(self._search_box.clear)
+        self._search_box.installEventFilter(self)
         # Ctrl+F 聚焦搜索（装在整个卡片上：焦点在列表/详情时都能一键跳过来）
         act = QShortcut(QKeySequence.Find, self)
         act.setContext(Qt.WidgetWithChildrenShortcut)
@@ -1080,6 +1082,15 @@ class TraceCardWidget(QWidget):
                 logger.warning(f"[agent_trace] 从这里分支（按轮回退）失败: {e}")
         else:
             logger.warning("[agent_trace] 主程序未提供分支入口，分支不可用")
+
+    def eventFilter(self, obj, event):  # noqa: N802
+        if obj is self.__dict__.get("_search_box") and event.type() in (QEvent.ShortcutOverride, QEvent.KeyPress):
+            if event.key() == Qt.Key_Escape and obj.text():
+                event.accept()
+                if event.type() == QEvent.KeyPress:
+                    obj.clear()
+                return True
+        return super().eventFilter(obj, event)
 
     def _focus_search(self) -> None:
         """Ctrl+F：聚焦搜索框并全选（再打即替换旧关键词）。"""

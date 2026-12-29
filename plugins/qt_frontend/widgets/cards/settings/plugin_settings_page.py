@@ -172,6 +172,9 @@ class PluginEntry:
             return True
         info = self.info
         terms = [plugin_display.plugin_display_name(info.manifest), info.name, info.description, *self.components]
+        keywords = info.manifest.get("keywords")
+        if isinstance(keywords, list):
+            terms.extend(word for word in keywords if isinstance(word, str))
         terms.append(self.status_text)
         if self.runtime.get("state") == "blocked":
             terms.append(self.runtime.get("reason"))

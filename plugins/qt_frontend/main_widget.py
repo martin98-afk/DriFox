@@ -11313,21 +11313,27 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 body.__dict__.get("_retained_handoff") and top != previous and not bar.isSliderDown()
                 and (motion := self.__dict__.get("_history_motion"))
                 and self.__dict__.get("_history_continued") is not motion
-                and self._history_lookahead(self.chat_scroll_area.viewport().height(), 1 if top > previous else -1)
-                > 2 * self.chat_scroll_area.viewport().height()
             ):
-                from .widgets.history_prefetch import continue_input
-
                 direction = 1 if top > previous else -1
+                height = self.chat_scroll_area.viewport().height()
+                fast = self._history_lookahead(height, direction) > 2 * height
                 scene = body.__dict__.get("_session_scene")
-                if (
-                    not restored and not self._pending_lazy_cards and body.__dict__.get("_scene_rows")
-                    and scene is not None and scene.active and scene.prepared
-                ):
-                    # 已验收的会话原图不消耗建页机会。把空出的同步机会交给前方首个冷页。
-                    self._restore_placeholders_in_viewport(ahead=direction)
-                self._history_continued = motion
-                continue_input(self, direction, motion)
+                replayed = (
+                    not restored
+                    and not self._pending_lazy_cards
+                    and body.__dict__.get("_scene_rows")
+                    and scene is not None
+                    and scene.active
+                    and scene.prepared
+                )
+                # 回放中的占位始终与视口相交。普通滚速也要为前方未排版的回复留出首帧时间。
+                if fast or (replayed and motion[1] * direction < 0 and time.monotonic() - motion[0] <= 0.1):
+                    from .widgets.history_prefetch import continue_input
+
+                    if fast and replayed:
+                        self._restore_placeholders_in_viewport(ahead=direction)
+                    self._history_continued = motion
+                    continue_input(self, direction, motion)
         elif scan["ph_near"]:
             if (
                 top != previous
@@ -20096,7 +20102,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if not history.append_stream_part(session.session_id, field, piece, model or "", config or ""):
             self._report_history_write_failure()
 
-    def _maybe_flush_partial_reply(self) -> None:
+    def _maybe_flush_partial_reply(self, *, exiting: bool = False) -> None:
         """流式中途把当前已有的部分回复落一次盘（节流，幂等）。
 
         为什么需要：流式期间正文只存在于两处——worker 私有的
@@ -20118,7 +20124,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """
         interval = self._partial_flush_interval_s
         now = time.time()
-        if now - self._last_partial_flush_ts < interval:
+        if not exiting and now - self._last_partial_flush_ts < interval:
             return
         if getattr(self, "_is_destroyed", False) or getattr(self, "_session_switched", False):
             return
@@ -20178,7 +20184,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 直接走保存链（不经过 set_messages/consolidate：那是全量重建，
         # 会把刚 append 的对象换掉，且流式期间没必要付这个成本）
         self._session_dirty = True
-        if not self.history_manager:
+        # 退出槽紧接着会同步保存该窗口，不再另发一份可能晚到的后台快照。
+        if exiting or not self.history_manager:
             return
         try:
             self._save_current_session_to_history()
@@ -30249,9 +30256,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     pass
             try:
                 if getattr(win.history_manager, "writes_message_log", False) is not True:
-                    win._auto_save_current_session()
+                    try:
+                        if getattr(win, "_is_streaming", False):
+                            win._maybe_flush_partial_reply(exiting=True)
+                    finally:
+                        win._auto_save_current_session()
             except Exception:
-                pass
+                logger.exception("[Exit] 退出时保存窗口会话失败")
         # [PERF-log] enqueue=True 的 loguru sink：退出前冲后台写盘队列，
         # 防尾部日志（含崩溃前最后几行）随进程退出丢失。放在保存循环之后，保存过程日志也能冲盘。
         try:

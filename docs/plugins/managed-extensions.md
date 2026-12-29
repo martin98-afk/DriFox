@@ -1,5 +1,108 @@
 # 插件权限、独立服务与开发验证
 
+## 用一个函数接上服务和卡片
+
+先在仓库根目录激活 Python 环境。下面用本机已安装且可信的 Node.js，模板不需要安装 npm 包。命令适用于 macOS 和 Linux，在 PowerShell 里把 `"$(command -v node)"` 换成 `(Get-Command node.exe).Source`。
+
+```bash
+python cli.py plugin init ./hello --template node --with-card
+python cli.py plugin test ./hello --strict --runtime "$(command -v node)"
+python cli.py plugin run ./hello ping --runtime "$(command -v node)"
+python cli.py plugin preview ./hello-card --out ./previews
+```
+
+第三条命令输出 `pong`。改 `hello/services/actions.mjs` 后再执行它。只改返回值时不用碰注册表、通信代码或卡片。
+
+```js
+export function ping() {
+  return "你好，DriFox"
+}
+```
+
+想从第一天就使用自己的操作名，可以直接生成 `read_weather` 函数、清单、能力契约和对应卡片。
+
+```bash
+python cli.py plugin init ./weather --template node --action read_weather --with-card
+```
+
+生成器会打印一条试运行命令。`--action` 也适用于 Python 服务和 `data`，名称以小写字母开头，最多 64 个小写字母、数字或下划线。改业务后记得更新契约摘要和签名。模板的健康检查不会调用业务函数，业务行为用 `run` 验证。
+
+- `hello` 是服务，`hello-card` 是调用它的原生 Qt 卡片。两者分别声明权限、分别重载。卡片在后台调用服务，界面只显示有限长度的纯文本。预览用于检查窄屏和宽屏，真正联调时要同时加载两个目录。
+- `plugin check DIR --strict` 不运行插件。`test` 会真实启动、探测、重载并释放，不猜测业务参数。`run` 只调用目标插件实际发布的 `service.<目录名>:<操作名>`。请只对可信代码使用试载、调用和预览。
+- `--with-card` 也支持无参的 `process`、`scoped`、`wasi` 模板。已有服务可用 `--template service-card --service service.hello:ping`。只写前端可用 `native`、`web` 或 `web-list`，给模型提供工具可用 `tool`。TypeScript MCP 接入见下文，使用单独的 MCP 协议。
+- 添加或改名时，同步修改 `.drifox-plugin/plugin.json` 中的 `service_process.actions`、`capabilities` 和 `service_contracts`，并更新使用方的依赖。只导出要发布的函数，内部辅助函数不要导出。服务报告的操作集合必须与清单一致。
+
+### 在桌面启用外部服务
+
+`--runtime` 只授权本次 CLI 进程。桌面宿主需要在启动前配置环境变量 `DRIFOX_SERVICE_RUNTIMES`，按**插件真实绝对路径**和**运行时标识**查找可信的可执行文件。以下示例假定已将两个完整目录放到宿主数据目录下的 `plugins/`，请换成实际路径。也可在未运行宿主的用户插件目录直接创建。跨语言服务不支持 `plugin link`。
+
+```bash
+export DRIFOX_SERVICE_RUNTIMES='{"/Users/example/.drifox/plugins/hello":{"node":"/opt/homebrew/bin/node"}}'
+```
+
+下面的 macOS、Linux 示例使用临时数据目录，避免影响日常配置。先退出正在运行的单实例桌面程序，再在仓库根目录执行。执行前请确认 `command -v node` 指向可信的 Node.js。子 shell 退出后不会保留环境变量。
+
+```bash
+(
+  set -e
+  export DRIFOX_DATA_DIR="$(mktemp -d)"
+  plugin_dir="$DRIFOX_DATA_DIR/plugins/numbers"
+  python cli.py plugin init "$plugin_dir" --template data --with-card
+  export DRIFOX_SERVICE_RUNTIMES="$(python -c 'import json,sys,pathlib; print(json.dumps({str(pathlib.Path(sys.argv[1]).resolve()): {"node": sys.argv[2]}}))' "$plugin_dir" "$(command -v node)")"
+  python main.py
+)
+```
+
+运行时必须位于插件目录之外。清单不接受命令、参数拼接或 shell。授权按目录绑定，同名的其他目录不会继承。请同时确认这个目录中的代码可信，**普通子进程仍能以当前用户权限访问系统资源**。宿主不传递环境变量，Windows 只保留可用的 `SystemRoot` 和 `WINDIR`。不能把 `stdio` 与 Python 沙箱组合，强制 WASI 的宿主会拒绝该服务。受管更新改变运行时或入口需复核，市场索引及预览应包含实际的 `service_process`。
+
+在左侧自定义插件栏点击卡片名，或在输入区用同名斜杠命令打开。临时目录示例对应 `/numbers-card`，上面的问候示例对应 `/hello-card`。
+
+在问候卡片中点击“获取结果”，保存 `actions.mjs` 再次点击。正常更新会切换服务，语法错误、操作不符或健康检查失败时，同一服务的旧健康实例仍可响应。修好后保存即可重试。停用或撤权会关闭相应入口，不能靠回退绕过授权。独立服务无法撤销已写出的文件、网络请求等外部副作用。
+
+### 一行一批处理数据
+
+```bash
+python cli.py plugin init ./stats --template data
+printf '[[1,2,3]]\n[[5,8]]\n' | python cli.py plugin run ./stats summarize --jsonl --runtime "$(command -v node)"
+```
+
+输入的每一行都是位置参数数组。双层括号表示把一组数字作为一个参数。第一行返回 `{"ok":true,"line":1,"result":{"count":3,"sum":6,"min":1,"max":3}}`，第二行独立统计得到总和 13。单次输入也可用 `--args '[[1,2,3]]'`。CLI 每次读取一行，等待结果并输出后再读下一行。失败时报告阶段和所在行，停止后续处理。已完成的批次不会自动重放。每行输入和每个跨语言协议帧上限均为 4 MiB，分批时要给协议字段预留空间。
+
+要直接操作数据，可在创建时加 `--with-card`。例如 `python cli.py plugin init ./numbers --template data --with-card`。配套卡片用原生 `QLineEdit` 接收数字数组，按回车或点“计算”都会调用独立进程，结果显示在可选中和复制的 `QPlainTextEdit`。这条调用链传递 JSON，运行时不使用预览截图。卡片输入限 8192 个字符，长任务用上面的分批命令。
+
+模板使用 JavaScript `Number`，精确大整数、金额或长时间累加应选用匹配的数字类型和编码。大文件可在调用端分批合并统计量。此示例验证单机流式处理，未提供分布式作业调度。[批处理与重载实测](../perf/perf-ledger.md#plugin-stdio-20261229)给出了测量方法。
+
+### 让其他语言发布服务
+
+外部程序只需读写 UTF-8 JSON Lines。可从 `node` 模板开始，保留能力声明，替换 `services/` 下的业务和入口文件。清单中的进程片段如下。
+
+```json
+{"service_process":{"actions":["ping"],"stdio":{"runtime":"node","entry":"main.mjs"}}}
+```
+
+宿主以该代快照中的 `services/` 为工作目录，执行已授权程序，唯一参数为快照入口的绝对路径。入口须为该目录下单个普通文件名。快照不允许链接。标准输出专供协议使用，每条消息换行并立即刷新，宿主默认丢弃标准错误。不要输出凭据。启动后按下表交互。
+
+| 方向 | 一行消息 | 用途 |
+| --- | --- | --- |
+| 服务 → 宿主 | `[0,true,["ping"]]` | 报告全部操作 |
+| 宿主 → 服务 | `[1,"@health",[],{}]` | 健康检查 |
+| 服务 → 宿主 | `[1,true,true]` | 通过检查 |
+| 宿主 → 服务 | `[2,"ping",[],{}]` | 序号、操作、位置参数、关键字参数 |
+| 服务 → 宿主 | `[2,true,"pong"]` 或 `[2,false,"Error"]` | 原序号、成功标记、结果或错误 |
+
+只传有限 JSON 数字。Node 模板用位置参数或一个对象接收输入，不接受关键字参数。每个实例串行执行，`max_pending` 限制接纳量为 1 至 4。支持按需启动、空闲回收和有限重启，超时或崩溃后不自动重放失败请求。跨语言进程按无状态服务管理，休眠和换代不迁移进程内变量。服务通过返回值与调用方通信，不能通过此协议反向调用宿主。
+
+编译型语言可让宿主启动可信的程序，把配置作为入口。参见 [Swift 工作进程](../../drifox-zero/examples/stdio-swift/worker.swift) 和[配套清单](../../drifox-zero/examples/stdio-swift/swift-demo/.drifox-plugin/plugin.json)。以下命令使用本机 Swift 编译器。
+
+```bash
+example=drifox-zero/examples/stdio-swift
+out="$(mktemp -d)"
+swiftc "$example/worker.swift" -o "$out/worker"
+python cli.py plugin run "$example/swift-demo" ping --runtime "$out/worker"
+```
+
+这里监听的是 `services/config.json`。重新编译或更换宿主可执行文件由部署方负责，插件目录内的保存只负责服务快照换代。
+
 ## 在插件市场查找插件
 
 默认排序优先显示名称或标识完全匹配的插件，其次是开头匹配、名称中包含关键词，最后是简介和标签等信息匹配。手动选择的排序方式优先。清空搜索框立即恢复列表。市场已加载且没有可用更新时，可直接切到已安装插件。

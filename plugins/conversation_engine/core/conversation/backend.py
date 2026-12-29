@@ -2256,7 +2256,7 @@ class ChatBackend:
                 target=self._drain_runner_session_persists,
                 args=(history_manager,),
                 name="drifox-session-persist",
-                daemon=True,
+                daemon=False,
             )
             thread.start()
         except Exception as exc:  # noqa: BLE001 - thread creation failure falls back to the original path

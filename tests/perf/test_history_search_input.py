@@ -72,11 +72,12 @@ def test_history_search_input(qtbot, monkeypatch):
         print(f"含排版 {term!r} 中位 {median(samples):.2f} ms，最大 {max(samples):.2f} ms，挂载 {result[2]} 行")
 
     # 筛选未读后，其他状态仍会持续推送。采样包含一次实际可见行徽标的更新。
-    assert js("""(() => {
+    unread_count = js("""(() => {
         applyStatePatch({unreadRows:Object.fromEntries(state.rows.map(row => [row.id, true]))});
         setStatusFilter('unread');
         return list.items.length;
-    })()""") == 5000
+    })()""")
+    assert unread_count == 5000
     samples = []
     for _ in range(9):
         elapsed, size, state = js("""(() => {

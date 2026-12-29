@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """工作台页签拖拽排序：_reorder_tab 同步 _tab_order / stack / 当前选中页签。"""
+
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QWidget
 

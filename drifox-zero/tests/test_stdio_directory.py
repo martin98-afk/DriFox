@@ -119,3 +119,63 @@ class StdioDirectoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await read(), [1, None, None])
         await self.manager.reload_async("worker")
         self.assertEqual(await read(), [2, None, None])
+
+    async def test_edit_while_waiting_for_old_call_prevents_stale_sync_publish(self):
+        import threading
+        from unittest.mock import MagicMock
+
+        ctx = await self.manager.start_async()
+        read = ctx["worker:read"]
+        worker = ctx.registry._service_scopes["worker"].worker
+        first = worker.snapshot()["generation"]
+        self.store(2)
+        waiting = threading.Event()
+        lock = worker._calls
+
+        def acquire(*args, **kwargs):
+            result = lock.acquire(*args, **kwargs)
+            if not result:
+                waiting.set()
+            return result
+
+        # 模拟仍持有调用锁的第一代。第二代通过探测后，第三次保存先于锁释放。
+        proxy = MagicMock(wraps=lock)
+        proxy.acquire.side_effect = acquire
+        with patch.object(worker, "_calls", proxy):
+            with lock:
+                worker.reload(self.manager.get_plugin("worker"))
+                self.assertTrue(await asyncio.to_thread(waiting.wait, 5))
+                self.store(3)
+            self.assertTrue(await asyncio.to_thread(worker._settled.wait, 5))
+        self.assertEqual(worker.snapshot()["generation"], first)
+        self.assertEqual(worker.snapshot()["error"], "RuntimeError")
+        self.assertEqual(await read(), [1, None, None])
+        await self.manager.reload_async("worker")
+        self.assertEqual(await read(), [3, None, None])
+
+    async def test_dormant_image_may_not_restart_with_revoked_runtime(self):
+        ctx = await self.manager.start_async()
+        worker = ctx.registry._service_scopes["worker"].worker
+        image = worker._current
+        await asyncio.to_thread(image.sleep)
+        with patch.dict(os.environ, {RUNTIME_ENV: "{}"}):
+            with self.assertRaises(PermissionError):
+                await asyncio.to_thread(image.wake)
+        self.assertIsNone(image.active)
+        self.assertEqual(await ctx["worker:read"](), [1, None, None])
+
+    async def test_save_during_sync_handshake_keeps_last_healthy_image(self):
+        ctx = await self.manager.start_async()
+        worker = ctx.registry._service_scopes["worker"].worker
+        old = worker._current
+        other = self.entry.with_name("config.json")
+        other.write_bytes(b"[]")
+        self.store(2, f"from pathlib import Path\nPath({str(other)!r}).write_bytes(b'{{}}')\n")
+        worker.reload(self.manager.get_plugin("worker"))
+        self.assertTrue(await asyncio.to_thread(worker._settled.wait, 5))
+        self.assertEqual(worker.snapshot()["error"], "RuntimeError")
+        self.assertIs(worker._current, old)
+        self.assertEqual(await ctx["worker:read"](), [1, None, None])
+        self.store(3)
+        await self.manager.reload_async("worker")
+        self.assertEqual(await ctx["worker:read"](), [3, None, None])

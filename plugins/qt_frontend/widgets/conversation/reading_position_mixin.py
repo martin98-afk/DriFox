@@ -16,15 +16,19 @@ class ReadingPositionMixin:
         body = self.__dict__.get("chat_container")
         motion = self.__dict__.get("_history_motion")
         if (
-            motion and motion[1] > 0 and body is not None and body.__dict__.get("_frame_budget")
-            and getattr(body.__dict__.get("_servo_scroll_watch"), "_mixed_rows", 0)
-            and not self.__dict__.get("_jump_token") and not self.__dict__.get("_thumb_dragging")
+            motion
+            and motion[1] > 0
+            and body is not None
+            and body.__dict__.get("_frame_budget")
+            and not self.__dict__.get("_jump_token")
+            and not self.__dict__.get("_thumb_dragging")
         ):
             return body
 
     def _mixed_height_anchor(self):
         """落高和滚动共用已经选定的锚点，过期或已回收的卡交回默认算法。"""
         reading = self.__dict__.get("_viewport_reading_anchor")
+        # 画布可能已归还预留行，落高仍要沿用阅读卡，避免上沿估高卡覆盖已完成的滚动补偿。
         if reading and (body := self._mixed_scroll_body()) is not None:
             card = reading[0]
             if self._is_widget_alive(card) and card.parentWidget() is body and card.isVisible():
@@ -38,7 +42,12 @@ class ReadingPositionMixin:
         reading = self.__dict__.get("_viewport_reading_anchor")
         # 混排上滚优先稳住已经排完、仍在视口里的回复。刚进入上沿的
         # 估高卡可能继续缩短，不能把它的高度误差传给下面的可读文字。
-        if not prefer_bottom and top > 0 and (body := self._mixed_scroll_body()) is not None:
+        if (
+            not prefer_bottom
+            and top > 0
+            and (body := self._mixed_scroll_body()) is not None
+            and getattr(body.__dict__.get("_servo_scroll_watch"), "_mixed_rows", 0)
+        ):
             for card in reversed(self.__dict__.get("_scroll_anchor_candidates") or ()):
                 if (
                     not self._is_widget_alive(card) or card.parentWidget() is not body

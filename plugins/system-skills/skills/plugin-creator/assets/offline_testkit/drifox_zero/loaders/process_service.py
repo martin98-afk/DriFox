@@ -6,6 +6,7 @@ import logging
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from .. import turns
@@ -321,6 +322,26 @@ class Supervisor:
             )
         return _Worker(self.path, self.ids, self.timeout)
 
+    @contextmanager
+    def _publish_lock(self, candidate):
+        if self.stdio is None:
+            with self._calls:
+                yield
+            return
+        assert isinstance(candidate, ServiceImage)
+        # 通常在锁外完成磁盘检查。等待旧版调用结束时可能又保存或撤权，需重新核对。
+        candidate.verify_stdio(self.path)
+        waiting = not self._calls.acquire(blocking=False)
+        if waiting:
+            self._calls.acquire()
+        try:
+            if waiting:
+                candidate.verify_stdio(self.path)
+            candidate.revisions = None
+            yield
+        finally:
+            self._calls.release()
+
     def _prepare(self):
         while True:
             with self._state:
@@ -339,12 +360,9 @@ class Supervisor:
                 if isinstance(candidate, ServiceImage) and not cold:
                     candidate.wake(probe=False)
                 # 无状态的外部服务先完成握手与磁盘复核，旧进程仍可接单。
-                if self.stdio is not None:
-                    assert isinstance(candidate, ServiceImage)
-                    if not cold:
-                        candidate.call("health")
-                    candidate.verify_stdio(self.path)
-                with self._calls:
+                if self.stdio is not None and not cold:
+                    candidate.call("health")
+                with self._publish_lock(candidate):
                     with self._state:
                         if self._closed:
                             return

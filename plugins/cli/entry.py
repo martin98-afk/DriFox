@@ -544,7 +544,7 @@ def _run_repl(backend, args):
             if not user_input.strip():
                 continue
 
-            if user_input.strip() == "/quit":
+            if user_input.strip() in ("/quit", "/exit"):
                 if _streaming[0]:
                     _pending_exit[0] = True
                     backend.stop_streaming()
@@ -577,7 +577,7 @@ def _show_repl_help():
 可用命令:
   /help      显示此帮助
   /clear     重置当前会话
-  /quit      退出 CLI
+  /quit      退出 CLI（也可用 /exit）
 \033[0m""")
 
 
@@ -693,7 +693,7 @@ def _run_providers(args):
             print("  可用内置供应商:")
             registry = provider_registry.ProviderRegistry.get_instance()
             for pname in registry.names():
-                default_model = registry.get(pname).default_model
+                default_model = (registry.get(pname).default_model or "").strip() or "未设默认模型"
                 print(f"    \033[33m{pname}\033[0m  \033[90m({default_model})\033[0m")
             print()
             print("  使用方式: drifox chat -p \"供应商名称\" -z \"你好\"")

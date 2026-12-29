@@ -130,6 +130,8 @@ def apply(ctx):
 
 ## 在用户目录开发插件
 
+需要同时生成服务和 UI、试跑一批数据或接入其他语言时，从[用一个函数接上服务和卡片](managed-extensions.md#用一个函数接上服务和卡片)开始。
+
 在仓库根目录执行 `python cli.py plugin --help`。打包的命令行使用 `drifox plugin`。以下命令会新建一个带健康检查的普通服务插件。它发布 `service.echo-demo:ping`，调用返回 `"pong"`。
 
 ```bash

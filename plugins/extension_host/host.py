@@ -276,6 +276,14 @@ class PluginHostService:
             self._started = False
         except Exception as e:
             logger.warning(f"[PluginHost] stop failed: {e}")
+        # 单个插件的卸载失败也不能跳过进程台账。重启拉起的新实例不在此表内。
+        try:
+            from .dependencies import tools_process_registry
+
+            self._stopped_registry = tools_process_registry.ProcessRegistry.get_instance()
+            self._stopped_registry.shutdown()
+        except Exception:
+            logger.exception("[PluginHost] 回收插件进程失败")
 
     def start_runtime(self):
         """非交互启动时同步完成组件装载，之后才向下游宣布可接收请求。"""
@@ -302,6 +310,9 @@ class PluginHostService:
         - 关键路径：PluginManager 扫描 + AgentManager 重载（必须同步，智能体/命令需要）
         - 非关键路径：主题刷新 + 热更新监听 + LSP 初始化 → 延迟到窗口就绪后执行
         """
+        if registry := getattr(self, "_stopped_registry", None):
+            registry.reopen()
+            self._stopped_registry = None
         try:
             from .managers.plugin_manager import PluginManager
             from .dependencies import base_paths
@@ -1810,8 +1821,10 @@ class PluginHostService:
             # 保存发生在预编译期间时，不让新版大文件的 AST 分析退回主线程。
             from drifox_zero.distribution import bundled
 
-            if not job or batch.reprepared == name or not (
-                self._single_large_entry(job[1]) or ("services" in job[1] and name in bundled())
+            if (
+                not job
+                or batch.reprepared == name
+                or not (self._single_large_entry(job[1]) or ("services" in job[1] and name in bundled()))
             ):
                 batch.reprepared = None
                 return False

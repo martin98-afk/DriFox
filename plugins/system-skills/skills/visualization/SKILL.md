@@ -28,7 +28,8 @@ metadata:
 | 部件位置、剖面、路径形变 | 内联 SVG 或 `svg` 围栏，见 [SVG 指南](references/svg-guide.md) |
 | UI 方案、卡片、封面、立体布局 | `html` 展示布局和 CSS 动效。需要筛选、状态切换或计算时用 `widget`，见[主题与交互桥](references/html-widget.md) |
 | 综合监控、排查、选型 | [场景配方](references/playbooks.md)与[基础模板](references/templates.md)。需要静态转发时参考[构图](references/compositions.md)和[视觉风格](references/visual-dialects.md) |
-| 公式或已有图片 | 行内 `$...$`、块级 `$$...$$` 或 `\(...\)`、`\[...\]`。图片用 `![说明](路径或URL)`，先确认本地文件存在 |
+| 公式或已有图片 | 行内 `$...$`、块级 `$$...$$` 或 `\(...\)`、`\[...\]`。图片用 `![说明](绝对路径或URL)`，先确认本地文件存在 |
+| 界面和动效成果 | 在结论旁展示真实截图或 GIF，视频用 `[观看演示](/绝对路径/演示.mp4)`。交付多个文件时可用 `show_artifacts` 登记成品 |
 
 ## 让图本身解释结论
 

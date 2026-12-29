@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-import shutil
+from pathlib import Path
 import threading
 from time import perf_counter
 
@@ -16,15 +16,17 @@ from plugins.cli.plugin_dev import _create
 from tools.eol_guard import write_text_keep_eol as write
 
 
-@pytest.mark.skipif(not shutil.which("node"), reason="需要 Node.js")
-def test_stdio_watcher_keeps_last_healthy_generation(plugin_reload_host, monkeypatch, qtbot):
+@pytest.mark.parametrize("template", ["node", "typescript"])
+def test_stdio_watcher_keeps_last_healthy_generation(plugin_reload_host, monkeypatch, qtbot, template, node_for_template):
+    node = node_for_template(template)
     pm, host = plugin_reload_host
     root = pm._app_data_dir / "plugins" / "node-live"
     name = root.name
-    cid = _create(root, "node")["service"]
-    entry = root / "services/actions.mjs"
+    report = _create(root, template)
+    cid = report["service"]
+    entry = Path(report["entry"])
     original = entry.read_text()
-    monkeypatch.setenv("DRIFOX_SERVICE_RUNTIMES", json.dumps({str(root.resolve()): {"node": shutil.which("node")}}))
+    monkeypatch.setenv("DRIFOX_SERVICE_RUNTIMES", json.dumps({str(root.resolve()): {"node": node}}))
     registry = CapabilityRegistry()
     monkeypatch.setattr(CapabilityRegistry, "_instance", registry)
     monkeypatch.setattr(service_loader, "ensure_registered", lambda _: None)
@@ -89,7 +91,7 @@ def test_stdio_watcher_keeps_last_healthy_generation(plugin_reload_host, monkeyp
         assert asyncio.run(ping()) == "back"
         processes.append(worker._current.active.process)
         gap = max(b - a for a, b in zip(ticks, ticks[1:]))
-        print(f"stdio repaired_ms={(perf_counter() - started) * 1000:.2f} preparing_qt_gap_ms={gap * 1000:.2f}")
+        print(f"stdio {template} repaired_ms={(perf_counter() - started) * 1000:.2f} preparing_qt_gap_ms={gap * 1000:.2f}")
         registry.release_plugin(name)
         worker.join()
         assert all(process.poll() is not None for process in processes)

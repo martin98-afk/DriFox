@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """show_artifacts 工具回归（plugins/artifacts-manager/tools/show_artifacts.py）"""
+
 import sys
 from importlib import import_module
 from pathlib import Path
@@ -52,6 +53,12 @@ def test_multiple_paths_mounted(tmp_path):
     assert r.artifacts[0]["size"] == 3
 
 
+def test_compact_preview_uses_captions_and_names():
+    args = {"items": [{"path": "/tmp/a.png", "description": "原图"}, {"path": "/tmp/b.mp4"}, {"path": "/tmp/c.svg"}]}
+    assert _mod._preview(args) == "原图 · b.mp4 等 3 项"
+    assert _mod._preview({"paths": ["sub/file.txt"]}) == "file.txt"
+
+
 def test_relative_resolves_against_workdir(tmp_path):
     f = tmp_path / "sub" / "r.txt"
     f.parent.mkdir()
@@ -101,7 +108,7 @@ def test_primary_visual_delivery_guide(monkeypatch):
 
     from plugins.conversation_engine.core.hooks.hook_manager import HookManager
 
-    root = Path(_mod.__file__).parents[1]
+    root = _REPO_ROOT / "plugins/artifacts-manager"
     manifest = json.loads((root / ".drifox-plugin/plugin.json").read_text(encoding="utf-8"))
     assert manifest["components"]["hooks"]
     for field in ("hooks", "skill_to_hooks", "hook_states", "hook_overrides", "config_watchers", "restore_snapshots"):
@@ -114,7 +121,7 @@ def test_primary_visual_delivery_guide(monkeypatch):
         return "".join(r.output for r in results if r.success and r.add_to_context)
 
     guide = prompt("primary")
-    assert "进展" in guide and "最终" in guide and "纯文字" in guide
+    assert all(word in guide for word in ("主动", "进展", "最终", "真实截图", "敏感", "纯文字", "JSON"))
     assert "绝对路径" in guide and "![" in guide and ".mp4" in guide and "show_artifacts" in guide
     assert not prompt("subagent")
     manager.unregister_skill_hooks(manifest["name"])
@@ -122,7 +129,10 @@ def test_primary_visual_delivery_guide(monkeypatch):
 
 
 def test_media_references_in_both_protocols(tmp_path):
-    from plugins.conversation_engine.core.conversation.message_content import messages_to_api, messages_to_responses_input
+    from plugins.conversation_engine.core.conversation.message_content import (
+        messages_to_api,
+        messages_to_responses_input,
+    )
 
     image, video = tmp_path / "趋势.png", tmp_path / "演示.MP4"
     for path in (image, video):

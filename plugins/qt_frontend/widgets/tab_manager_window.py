@@ -2558,6 +2558,20 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         anim.start()
         self._sync_settings_host_geometry()
 
+    def _prepare_workbench_drag(self, splitter: QSplitter) -> None:
+        """在把手和交点记录基准尺寸前，结束与拖动竞争的工作台展开动画。"""
+        anim = self._wb_anim
+        if anim is None or anim.state() != QVariantAnimation.Running:
+            return
+        if splitter is self._chat_vsplitter:
+            # 只调高度，宽度按原有目标落定，避免一轮拖动里触发多次同高重排。
+            anim.setCurrentTime(anim.duration())
+        elif splitter is self._splitter and self.is_workbench_visible():
+            # 横向接管时保留鼠标所在的当前宽度。stop 不发 finished，
+            # 要主动解除内容冻结、恢复最小尺寸并消费本轮收尾回调。
+            anim.stop()
+            self._on_wb_anim_finished()
+
     def _on_wb_anim_finished(self) -> None:
         """动画结束：执行收尾回调 + 恢复卡片 resize 预览能力
 
@@ -4144,6 +4158,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if self._splitter_corners is not None:
             from .servo_view import ServoView
 
+            self._splitter_corners.dragStarted.connect(self._prepare_workbench_drag)
             self._splitter_corners.dragStarted.connect(self._global_bottom_container.prepare_dock_drag)
             self._splitter_corners.dragFinished.connect(ServoView.flush_splitter_resizes)
             self._splitter_corners.cornerDragChanged.connect(self._set_chat_splitter_drag)

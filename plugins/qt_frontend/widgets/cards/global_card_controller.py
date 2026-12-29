@@ -417,14 +417,15 @@ class GlobalCardController:
         if self._defer_settings_request(self.open_personal_settings):
             return
         self.open_settings("personal")
-        self._settings_popup.personalInfoPage.setFocus()
+        page = self._settings_popup.personalInfoPage
+        page.setFocus()
+        page.reveal_setting("cloud_sync")
 
     def open_secret_settings(self):
         if self._defer_settings_request(self.open_secret_settings):
             return
         self.open_settings("personal")
-        page = self._settings_popup.personalInfoPage
-        page.call_js("openEncryption")
+        self._settings_popup.personalInfoPage.reveal_setting("secret_mode")
 
     def on_settings_config_changed(self):
         """外观设置变更 → 刷新所有窗口的模型列表 + 批量主题刷新"""

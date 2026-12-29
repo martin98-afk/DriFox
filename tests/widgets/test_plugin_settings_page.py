@@ -443,6 +443,7 @@ def test_settings_search_opens_matching_page(env, qapp):
         ("回车", "common"),
         ("发送", "common"),
         ("ENTER 排队", "common"),
+        ("消息队列", "common"),
         ("缓存", "provider"),
         ("刷新 模型缓存", "provider"),
     ):
@@ -504,6 +505,22 @@ def test_settings_search_finds_plugin_names_and_fields(env, qtbot, query, expect
     assert card.showing_plugin_settings(expected)
 
 
+def test_settings_search_uses_public_plugin_keywords_in_both_lists(env, qtbot):
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+
+    for plugin in env.list_plugins():
+        if plugin.name in {"browser", "git-panel"}:
+            plugin.manifest["keywords"] = ["团队协作", "页面助手" if plugin.name == "browser" else "项目助手"]
+    card = LLMSettingsCard()
+    qtbot.addWidget(card)
+    card._nav_search.setText("页面助手")
+    assert card._nav_plugin_matches == {"browser"}
+    card._nav_search.setText("团队协作")
+    assert card._nav_plugin_matches == {"browser", "git-panel"}
+    card._nav_buttons["plugins"].click()
+    assert card.pluginSettingsPage._visible_names == {"browser", "git-panel"}
+
+
 def test_settings_search_reuses_fields_until_reload(env, qtbot, fresh_ui_registry, monkeypatch):
     from plugins.extension_host.contracts.plugin_config import PluginConfigSchema
     from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
@@ -525,9 +542,15 @@ def test_settings_search_reuses_fields_until_reload(env, qtbot, fresh_ui_registr
     assert reads.count("voice-reply") == 1
     assert card.pluginSettingsPage is None
 
-    registry.register(parse_config_schema("voice-reply", {
-        "title": "音频", "fields": [{"key": "speed", "label": "朗读速度", "type": "number"}],
-    }))
+    registry.register(
+        parse_config_schema(
+            "voice-reply",
+            {
+                "title": "音频",
+                "fields": [{"key": "speed", "label": "朗读速度", "type": "number"}],
+            },
+        )
+    )
     fresh_ui_registry.register_settings_card("browser", "new", "页面录制", QWidget)
     card.rebuild_plugin_cards()
     assert not card._nav_plugin_matches

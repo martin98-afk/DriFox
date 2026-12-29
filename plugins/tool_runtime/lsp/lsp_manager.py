@@ -75,6 +75,7 @@ class LspManager:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._loop_thread: Optional[threading.Thread] = None
         self._loop_ready = threading.Event()
+        self._stopping = False
 
     # ── 事件循环管理 ──────────────────────────────────────────
 
@@ -174,7 +175,9 @@ class LspManager:
 
     async def start_all(self) -> None:
         """启动所有已注册的 LSP 服务器（必须在持久 loop 中调用）"""
-        for name, client in self._clients.items():
+        for name, client in list(self._clients.items()):
+            if self._stopping:
+                return
             success = await client.start()
             if success:
                 logger.info(f"[LspManager] ✅ {name} 已启动")
@@ -190,9 +193,23 @@ class LspManager:
         logger.debug("[LspManager] start_all 已提交到后台事件循环")
 
     async def stop_all(self) -> None:
-        for client in self._clients.values():
-            await client.stop()
-        logger.info("[LspManager] 所有 LSP 服务器已停止")
+        clients = list(self._clients.items())
+        results = await asyncio.gather(*(client.stop() for _, client in clients), return_exceptions=True)
+        for (name, _), result in zip(clients, results):
+            if isinstance(result, BaseException):
+                logger.warning(f"[LspManager] 回收 {name} 失败: {result}")
+
+    async def _shutdown_clients(self) -> None:
+        self._stopping = True
+        await self.stop_all()
+        # 专属事件循环内可能还有热卸载摘除的进程，以及等待 initialize 的请求。
+        pending = asyncio.all_tasks() - {asyncio.current_task()}
+        if pending:
+            _, pending = await asyncio.wait(pending, timeout=0.5)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.wait(pending, timeout=0.2)
 
     def shutdown(self) -> None:
         """H3：显式关闭持久事件循环线程（插件热重载 / 应用退出调用）。
@@ -203,8 +220,8 @@ class LspManager:
         if loop is None:
             return
         try:
-            future = asyncio.run_coroutine_threadsafe(self.stop_all(), loop)
-            future.result(timeout=10)
+            future = asyncio.run_coroutine_threadsafe(self._shutdown_clients(), loop)
+            future.result(timeout=3)
         except Exception as e:
             logger.warning(f"[LspManager] shutdown 停止客户端异常: {e}")
         try:
@@ -221,6 +238,7 @@ class LspManager:
                 pass
         self._loop = None
         self._initialized = False
+        self._stopping = False
 
     # ── 增量热重载 ───────────────────────────────────────────
 
@@ -308,6 +326,8 @@ class LspManager:
         return len(to_remove)
 
     async def _ensure_started(self, client: LspClient) -> bool:
+        if self._stopping:
+            return False
         if client.is_running:
             return True
         return await client.start()

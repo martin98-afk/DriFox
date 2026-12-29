@@ -477,6 +477,7 @@ class TurnListWidget(QWidget):
     recordSelected = pyqtSignal(int)  # record 索引（visible_records 空间）
     # 用户点掉「时间区间」chip → 卡片同步清掉时间线上的选区
     timeRangeCleared = pyqtSignal()
+    searchCleared = pyqtSignal()
     # 当前筛选结果里的失败条数（底部统计栏加「N 失败」用）
     errorCountChanged = pyqtSignal(int)
     # Esc 且本无筛选 → 向上冒泡给卡片（收起详情面板）
@@ -546,7 +547,7 @@ class TurnListWidget(QWidget):
 
         # 空态提示（无脚本运行时）
         self._empty_label = _EmptyHint(self._list)
-        self._empty_label.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self._empty_label.reset.clicked.connect(self._clear_filters)
         self._empty_label.hide()
 
     def _build_filter_bar(self) -> QWidget:
@@ -565,6 +566,8 @@ class TurnListWidget(QWidget):
             btn.setFixedHeight(24)
             btn.setCursor(Qt.PointingHandCursor)
             btn.setChecked(key == "all")
+            if key == "all":
+                self._all_chip = btn
             btn.clicked.connect(lambda _=False, k=kind: self.set_filter_kind(k))
             self._chip_group.addButton(btn)
             lay.addWidget(btn)
@@ -668,7 +671,10 @@ class TurnListWidget(QWidget):
         self._list.viewport().update()
 
     def set_search(self, text: str) -> None:
-        self._search_text = (text or "").strip().lower()
+        query = (text or "").strip().lower()
+        if query == self._search_text:
+            return
+        self._search_text = query
         self._delegate.set_search(self._search_text)  # 命中片段高亮（只影响绘制）
         self._refilter()
 
@@ -1196,20 +1202,36 @@ class TurnListWidget(QWidget):
             self._error_chip.blockSignals(False)
             self._refilter()
 
+    def _has_filters(self) -> bool:
+        return bool(self._search_text or self._turn_filter or self._error_only or self._time_range or self._filter_kind)
+
+    def _clear_filters(self) -> None:
+        # 一次性还原所有条件，避免对长会话整表反复重建。
+        had_range, had_turn = self._time_range is not None, self._turn_filter > 0
+        self._filter_kind = None
+        self._all_chip.setChecked(True)
+        self._time_range = None
+        self._turn_filter = 0
+        self._update_range_chip()
+        self._update_turn_chip()
+        self._error_only = False
+        self._error_chip.blockSignals(True)
+        self._error_chip.setChecked(False)
+        self._error_chip.blockSignals(False)
+        self._search_text = ""
+        self._delegate.set_search("")
+        self.searchCleared.emit()
+        self._refilter()
+        if had_range:
+            self.timeRangeCleared.emit()
+        if had_turn:
+            self.turnFilterChanged.emit(0)
+        self._list.setFocus()
+
     def keyPressEvent(self, event) -> None:  # noqa: N802
-        """键盘导航：Up/Down 移动选中（默认就能）、Home/End 跳首尾、Esc 清筛选。"""
         if event.key() == Qt.Key_Escape:
-            had_filter = bool(self._search_text or self._turn_filter > 0 or self._error_only)
-            self._search_text = ""
-            self._turn_filter = 0
-            self._error_only = False
-            self._error_chip.blockSignals(True)
-            self._error_chip.setChecked(False)
-            self._error_chip.blockSignals(False)
-            self._update_turn_chip()
-            if had_filter:
-                self._refilter()
-                self.turnFilterChanged.emit(0)
+            if self._has_filters():
+                self._clear_filters()
             else:
                 self.cleared.emit()
             return
@@ -1219,6 +1241,9 @@ class TurnListWidget(QWidget):
         empty = self._list.count() == 0
         self._empty_label.setVisible(empty)
         if empty:
+            filtered = self._has_filters()
+            self._empty_label.message.setText("没有符合条件的记录" if filtered else "暂无轨迹记录")
+            self._empty_label.reset.setVisible(filtered)
             self._empty_label.setGeometry(self._list.viewport().rect())
         self._update_count()
 
@@ -1239,27 +1264,23 @@ class _EmptyHint(QFrame):
 
     def __init__(self, parent: QWidget = None) -> None:
         super().__init__(parent)
-        self._pal = ThemePalette()
-        self._text = "暂无轨迹记录"
+        layout = QVBoxLayout(self)
+        layout.addStretch()
+        self.message = QLabel(self)
+        layout.addWidget(self.message, 0, Qt.AlignCenter)
+        self.reset = QPushButton("清除全部筛选", self)
+        self.reset.setCursor(Qt.PointingHandCursor)
+        layout.addWidget(self.reset, 0, Qt.AlignCenter)
+        layout.addStretch()
+        self.set_palette(ThemePalette())
 
     def set_palette(self, pal: ThemePalette) -> None:
-        self._pal = pal
-        self.update()
-
-    def set_text(self, text: str) -> None:
-        self._text = text
-        self.update()
-
-    def paintEvent(self, _event) -> None:  # noqa: N802
-        p = QPainter(self)
-        try:
-            f = QFont(self._pal.font_family)
-            f.setPixelSize(max(11, self._pal.font_px))
-            p.setFont(f)
-            p.setPen(QColor(self._pal.text_muted))
-            p.drawText(self.rect(), Qt.AlignCenter, self._text)
-        finally:
-            p.end()
+        self.message.setStyleSheet(f"color: {pal.q('text_muted')}; font-size: {max(11, pal.font_px)}px")
+        self.reset.setStyleSheet(
+            f"QPushButton {{ color: {pal.q('text')}; background: {pal.q('accent', 28)};"
+            f"font-size: {max(12, pal.font_px)}px; border: none; border-radius: 6px; padding: 6px 12px; }}"
+            f"QPushButton:hover, QPushButton:focus {{ background: {pal.q('accent', 54)}; }}"
+        )
 
 
 def _fallback_scrollbar(pal: ThemePalette) -> str:

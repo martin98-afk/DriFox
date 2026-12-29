@@ -330,6 +330,23 @@ def test_mixed_scroll_pins_settled_visible_reply_instead_of_estimate():
     visible.installEventFilter.assert_called_once_with(win)
 
 
+def test_height_batch_keeps_reading_card_after_reserved_rows_are_released():
+    """归还画布预留行后，上沿估高卡增高仍须按同一张阅读卡补偿。"""
+    body = MagicMock()
+    body._frame_budget = True
+    body._servo_scroll_watch = MagicMock(_mixed_rows=False)
+    visible = MagicMock()
+    visible.parentWidget.return_value = body
+    win = _make_window(
+        chat_container=body,
+        _history_motion=(1, 4500),
+        _viewport_reading_anchor=(visible, 214),
+    )
+    assert win._mixed_height_anchor() is visible
+    win._history_motion = (2, -4500)
+    assert win._mixed_height_anchor() is None
+
+
 def test_user_scroll_refreshes_reading_anchor():
     """实际滚动值落地后记录当前可见消息，供后续异步布局变化保位。"""
     capture = MagicMock()

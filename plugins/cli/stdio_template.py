@@ -1,12 +1,20 @@
-"""Node.js 独立服务。业务文件只导出函数，通信与错误处理由入口统一完成。"""
+"""JavaScript 和 TypeScript 共用同一套 stdio 独立服务。业务文件只导出函数，通信与错误处理由入口统一完成。"""
 
-_PING = """export function ping() {
+_JS_RESERVED = frozenset(
+    (
+        "arguments await break case catch class const continue debugger default delete do else enum eval export "
+        "extends false finally for function if implements import in instanceof interface let new null package "
+        "private protected public return static super switch this throw true try typeof var void while with yield"
+    ).split()
+)
+
+_PING = """export function {signature} {
   return "pong"
 }
 """
 
 _SUMMARIZE = """// 每次只处理一批数字。调用端可以逐批合并 count、sum、min、max。
-export function summarize(values) {
+export function {signature} {
   if (!Array.isArray(values)) throw new TypeError()
   let sum = 0, min = null, max = null
   for (const n of values) {
@@ -78,9 +86,14 @@ if (size) throw new SyntaxError()
 """
 
 
-def node_template(name: str, *, data: bool = False) -> tuple[dict, dict[str, str], str]:
+def node_template(
+    name: str, *, data: bool = False, action: str | None = None, typescript: bool = False
+) -> tuple[dict, dict[str, str], str]:
     """生成无 npm 依赖的服务，操作名、能力和契约来自同一项定义。"""
-    action = "summarize" if data else "ping"
+    default = "summarize" if data else "ping"
+    action = action or default
+    if action in _JS_RESERVED:
+        raise ValueError("请换用不与 JavaScript 关键字冲突的操作名")
     cid = f"service.{name}:{action}"
     contract = {
         "summary": "汇总一批有限数字的数量、总和、最小值和最大值" if data else "检查服务是否可用",
@@ -102,5 +115,12 @@ def node_template(name: str, *, data: bool = False) -> tuple[dict, dict[str, str
             "restart_limit": 2,
         },
     }
-    files = {"services/main.mjs": _MAIN, "services/actions.mjs": _SUMMARIZE if data else _PING}
+    # 同一个通信入口负责分帧、背压与健康检查。只有业务模块和签名随语言切换。
+    module = "actions.mts" if typescript else "actions.mjs"
+    if data:
+        signature = "(values: readonly number[])" if typescript else "(values)"
+    else:
+        signature = "(): string" if typescript else "()"
+    source = (_SUMMARIZE if data else _PING).replace("{signature}", action + signature, 1)
+    files = {"services/main.mjs": _MAIN.replace("actions.mjs", module), f"services/{module}": source}
     return manifest, files, cid

@@ -25,7 +25,7 @@ def test_visual_delivery(ui_app, qtbot, ui_capture, tmp_path, request):
     plugin = pm._discover_and_register("artifacts-manager")
     assert plugin is not None
     mw.backend.agent_manager._load_one_plugin_hooks(pm, plugin)
-    request.addfinalizer(lambda: mw.backend.hook_manager.unregister_skill_hooks(plugin.name))
+    request.addfinalizer(lambda: mw.backend.agent_manager.cleanup_plugin_artifacts(plugin.name))
     prompt = mw.backend.agent_manager.get_agent_system_prompt("build")
     assert prompt.count("<visual_delivery>") == 1
     registry = UIPluginRegistry.get_instance()
@@ -35,8 +35,11 @@ def test_visual_delivery(ui_app, qtbot, ui_capture, tmp_path, request):
     picture = root / "images/readme/tasks-light.webp"
     video = tmp_path / "视频示例 #1.mp4"
     video.write_bytes((root / "tests/fixtures/webview-h264.mp4").read_bytes())
-    args = {"items": [{"path": str(picture), "description": "任务看板"}, {"path": str(video), "description": "视频示例"}]}
+    args = {
+        "items": [{"path": str(picture), "description": "任务看板"}, {"path": str(video), "description": "视频示例"}]
+    }
     show = ToolRegistry.get_instance().get("show_artifacts")
+    assert show is not None and show.impl is not None
     result = show.impl({"workdir": str(tmp_path)}, **args)
     assert result.success
     call = {"id": "show", "type": "function", "function": {"name": "show_artifacts", "arguments": json.dumps(args)}}
@@ -47,7 +50,7 @@ def test_visual_delivery(ui_app, qtbot, ui_capture, tmp_path, request):
         {
             "role": "assistant",
             "content": (
-                f"5 项任务已完成 2 项。**跨相册与空状态测试**进度为 70%，筛选状态审查为 45%。\n\n"
+                "5 项任务已完成 2 项。**跨相册与空状态测试**进度为 70%，筛选状态审查为 45%。\n\n"
                 f"![任务看板]({picture.as_posix()})\n\n[播放视频示例](<{video.as_posix()}>)"
             ),
             "_output_phase": "final",
@@ -61,5 +64,5 @@ def test_visual_delivery(ui_app, qtbot, ui_capture, tmp_path, request):
     assert panel is not None
     assert [(item["kind"], item["path"]) for item in panel._items] == [("image", str(picture)), ("video", str(video))]
     qtbot.waitUntil(lambda: card.viewer.height() > 200 and panel.isVisible(), timeout=10000)
-    ui_capture(card, "visual-report")
+    ui_capture(mw, "visual-report")
     ui_capture(tm, "visual-report-full")

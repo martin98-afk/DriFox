@@ -49,3 +49,20 @@ def test_openai_transport_uses_local_server(local_model, key):
 
     with build_openai_client(key, local_model, timeout=2) as client:
         assert client.models.list().data[0].id == "local-demo"
+
+
+def test_invalid_local_url_is_reported_as_unreachable():
+    from plugins.conversation_engine.core.modelmeta.provider_models import fetch_provider_models
+
+    assert fetch_provider_models("http://[::1", "", "local", "none") == ([], [], "unreachable")
+
+
+def test_discovery_preserves_proxy_defaults_for_remote_host(monkeypatch):
+    from unittest.mock import Mock
+
+    from plugins.conversation_engine.core.modelmeta import provider_models
+
+    request = Mock(return_value=Mock(status_code=200, json=lambda: ["demo"]))
+    monkeypatch.setattr(provider_models.requests, "get", request)
+    assert provider_models.fetch_provider_models("https://localhost.example/v1", "", "demo") == (["demo"], [], "ok")
+    assert "proxies" not in request.call_args.kwargs

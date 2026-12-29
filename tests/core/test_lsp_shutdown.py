@@ -1,0 +1,43 @@
+"""语言服务进程必须在正常关闭和无响应时都能回收。"""
+
+import asyncio
+import sys
+from types import SimpleNamespace
+
+import psutil
+
+from plugins.tool_runtime.lsp import lsp_client, lsp_manager
+from plugins.tool_runtime.lsp.lsp_config import LspServerConfig
+from plugins.tool_runtime.toolkit.child_process import launch_options
+
+
+async def test_stop_all_reaps_stalled_and_initializing_servers(monkeypatch, tmp_path):
+    started = []
+    processes = []
+    monkeypatch.setattr(lsp_manager, "_lsp_manager_instance", None)
+    manager = lsp_manager.LspManager()
+    monkeypatch.setattr(lsp_client, "_protocol", lambda: (SimpleNamespace(SHUTDOWN="shutdown", EXIT="exit"), None))
+
+    async def stalled(method, params):
+        started.append(asyncio.get_running_loop().time())
+        await asyncio.Future()
+
+    try:
+        for index in range(4):
+            proc = await asyncio.create_subprocess_exec(sys.executable, "-c", "import time;time.sleep(30)", **launch_options())
+            processes.append(proc)
+            client = lsp_client.LspClient(LspServerConfig(name=str(index), command="test"), str(tmp_path))
+            client._client = SimpleNamespace(
+                _server=proc, _stop_event=asyncio.Event(), protocol=SimpleNamespace(send_request_async=stalled)
+            )
+            client._started = index != 0
+            manager._clients[str(index)] = client
+        await asyncio.wait_for(manager.stop_all(), timeout=2.0)
+        assert len(started) == 3 and max(started) - min(started) < 0.15
+        assert all(proc.returncode is not None and not psutil.pid_exists(proc.pid) for proc in processes)
+        await manager.stop_all()
+    finally:
+        for proc in processes:
+            if proc.returncode is None:
+                proc.kill()
+            await proc.wait()

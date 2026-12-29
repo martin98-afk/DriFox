@@ -156,3 +156,68 @@ def test_init_with_card_uses_a_sibling_and_prevents_overwrites(tmp_path):
     with pytest.raises(ValueError):
         plugin_dev._execute(args)
     assert not path.exists()
+
+
+@pytest.mark.parametrize("template", ["node", "data", "typescript", "typescript-data", "service", "process"])
+def test_custom_action_scaffolds_matching_function_grants_and_caller(tmp_path, capsys, template, node_for_template):
+    from plugins.cli import plugin_dev
+
+    parser = argparse.ArgumentParser()
+    plugin_dev.add_commands(parser.add_subparsers())
+    path = tmp_path / "demo"
+    extra = ["--with-card"] if template != "service" else []
+    args = parser.parse_args(["plugin", "init", str(path), "--template", template, "--action", "get_data", *extra])
+    assert plugin_dev.run(args) == 0
+    assert "get_data" in capsys.readouterr().out.splitlines()[-1]
+    info = json.loads((path / ".drifox-plugin/plugin.json").read_bytes())
+    cid = "service.demo:get_data"
+    assert info["capabilities"] == [cid]
+    assert set(info["service_contracts"]) == {cid}
+    if template != "service":
+        assert info["service_process"]["actions"] == ["get_data"]
+    if extra:
+        card = tmp_path / "demo-card"
+        assert cid in json.loads((card / ".drifox-plugin/plugin.json").read_bytes())["capabilities"]
+        assert cid in (card / "ui/__init__.py").read_text()
+    inputs = []
+    if template.startswith("typescript"):
+        assert not (path / ".mcp.json").exists()
+        assert info["components"] == {"services": True}
+        assert info["service_process"]["stdio"] == {"runtime": "node", "entry": "main.mjs"}
+        source = (path / "services/actions.mts").read_text()
+        assert "export function get_data(" in source and ":" in source
+    if template in ("node", "data", "typescript", "typescript-data"):
+        inputs.extend(["--runtime", node_for_template(template)])
+    data = template in ("data", "typescript-data")
+    if data:
+        inputs.extend(["--args", "[[1,2,3]]"])
+    assert invoke(path, "get_data", "--json", *inputs) == 0
+    value = json.loads(capsys.readouterr().out)["result"]
+    assert value == ({"count": 3, "sum": 6, "min": 1, "max": 3} if data else "pong")
+
+
+@pytest.mark.parametrize(
+    "template,action",
+    [("node", "await"), ("service", "register_services"), ("process", "pool"), ("data", "x);"), ("native", "read")],
+)
+def test_invalid_action_fails_before_creating_files(tmp_path, template, action):
+    from plugins.cli import plugin_dev
+
+    path = tmp_path / "demo"
+    with pytest.raises(ValueError):
+        plugin_dev._execute(
+            SimpleNamespace(action="init", path=path, service=None, template=template, service_action=action)
+        )
+    assert not path.exists()
+
+
+def test_runtime_hint_does_not_authorize_an_implicit_node(tmp_path, monkeypatch, capsys):
+    from plugins.cli import plugin_dev
+
+    path = tmp_path / "demo"
+    plugin_dev._create(path, "node")
+    monkeypatch.delenv("DRIFOX_SERVICE_RUNTIMES", raising=False)
+    assert invoke(path, "ping", "--json") == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["stage"] == "runtime" and "--runtime" in report["hint"]
+    assert "DRIFOX_SERVICE_RUNTIMES" not in os.environ

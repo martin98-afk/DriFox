@@ -27,9 +27,11 @@ from .attachment_media import is_video
 
 _IMAGE_EXTS = frozenset(constants.IMAGE_EXTENSIONS) | {".svg"}
 
-# Markdown ![alt](url) 与 <img src="...">
+# 排除示例代码，兼容生成器用尖括号包裹的路径和正文中带空格、括号的绝对路径。
+_CODE_RE = re.compile(r"^ {0,3}(```|~~~).*?(?:^ {0,3}\1|\Z)|`[^`\n]+`", re.MULTILINE | re.DOTALL)
 _MD_IMAGE_RE = re.compile(
-    r"!\[[^\]]*\]\(\s*(?:<([^>\n]+)>|([^\s)\n]+))(?:\s+[\"'][^\"'\n]*[\"'])?\s*\)"
+    r"!\[[^\]\n]*\]\(\s*(?:<([^>\n]+)>|((?:[A-Za-z]:[\\/]|/)(?:[^()\n]|\([^()\n]*\))+?|[^\s)\n]+))"
+    r"(?:\s+[\"'][^\"'\n]*[\"'])?\s*\)"
 )
 _HTML_IMG_RE = re.compile(r"<img\b[^>]*?\bsrc\s*=\s*([\"'])(.*?)\1", re.IGNORECASE | re.DOTALL)
 
@@ -410,6 +412,8 @@ def _images_from_text(text, workdir: str | None):
         return
     if "![" not in text and "<img" not in text.lower():
         return
+    if "`" in text or "~~~" in text:
+        text = _CODE_RE.sub("", text)
     raw_urls = []
     for match in _MD_IMAGE_RE.finditer(text):
         raw_urls.append(match.group(1) or match.group(2))

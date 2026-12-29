@@ -7,6 +7,12 @@ import sys
 from contextlib import redirect_stdout
 from pathlib import Path
 
+_TYPESCRIPT_TEMPLATES = ("typescript", "typescript-data")
+_NODE_TEMPLATES = ("node", "data", *_TYPESCRIPT_TEMPLATES)
+_DATA_TEMPLATES = ("data", "typescript-data")
+_CARD_SERVICES = ("process", "scoped", "wasi", *_NODE_TEMPLATES)
+_SERVICE_TEMPLATES = ("service", *_CARD_SERVICES)
+
 
 def add_commands(subparsers):
     parser = subparsers.add_parser("plugin", help="查能力、检查插件、试载服务和管理用户目录开发链接")
@@ -42,12 +48,7 @@ def add_commands(subparsers):
             child.add_argument(
                 "--template",
                 choices=(
-                    "service",
-                    "process",
-                    "scoped",
-                    "wasi",
-                    "node",
-                    "data",
+                    *_SERVICE_TEMPLATES,
                     "tool",
                     "service-card",
                     "native",
@@ -56,8 +57,12 @@ def add_commands(subparsers):
                     "mcp-typescript",
                 ),
                 default="service",
+                help="typescript 和 typescript-data 使用与 Swift 相同的 DriFox stdio 协议。mcp-typescript 用于 MCP 客户端",
             )
             child.add_argument("--title", help="UI 标题")
+            child.add_argument(
+                "--action", dest="service_action", help="服务操作名，例如 read_weather。自动生成声明、函数和配套调用"
+            )
             child.add_argument("--with-card", action="store_true", help="同时在同级目录生成调用此服务的 Qt 卡片")
             child.add_argument(
                 "--service", help="tool 或 service-card 模板调用的无参异步服务，如 service.echo-demo:ping"
@@ -139,8 +144,12 @@ def register(registry):
     return manifest, {"tools/entry.py": source}, tool
 
 
-def _service_template(name, template):
-    cid = f"service.{name}:ping"
+def _service_template(name, template, action="ping"):
+    import keyword
+
+    if keyword.iskeyword(action) or action in {"pool", "register_services", "callable"}:
+        raise ValueError("请换用不与 Python 关键字或注册入口冲突的操作名")
+    cid = f"service.{name}:{action}"
     manifest = {
         "name": name,
         "version": "0.1.0",
@@ -151,13 +160,13 @@ def _service_template(name, template):
         "service_contracts": {cid: {"summary": "检查服务是否可用", "version": 1, "signature": "()"}},
     }
     source = (
-        'def ping():\n    return "pong"\n\n\n'
-        f'def register_services(pool):\n    pool.provide("{cid}", ping)\n\n\n'
-        'def __drifox_health__():\n    return ping() == "pong"\n'
+        f'def {action}():\n    return "pong"\n\n\n'
+        f'def register_services(pool):\n    pool.provide("{cid}", {action})\n\n\n'
+        f"def __drifox_health__():\n    return callable({action})\n"
     )
     files = {"services/__init__.py": source}
     if template in ("process", "scoped", "wasi"):
-        process = {"actions": ["ping"], "lazy": True, "idle_timeout_ms": 30000, "restart_limit": 2}
+        process = {"actions": [action], "lazy": True, "idle_timeout_ms": 30000, "restart_limit": 2}
         if template in ("scoped", "wasi"):
             process["sandbox"] = template
         manifest["service_process"] = process
@@ -211,21 +220,29 @@ for await (const line of createInterface({ input: process.stdin, terminal: false
     return manifest, {".mcp.json": json.dumps(config, indent=2) + "\n", "server.mts": source}
 
 
-def _create(path, template="service", service=None):
+def _create(path, template="service", service=None, *, action=None, data_card=False):
     from drifox_zero.plugin_deps import PLUGIN_NAME_RE
 
     name = path.name
     if not PLUGIN_NAME_RE.fullmatch(name) or ".." in name:
         raise ValueError("请用字母或数字开头的插件名创建新目录")
-    if template in ("node", "data"):
+    if action is not None:
+        from drifox_zero.capabilities.catalog import service_owner
+
+        if not service_owner(f"service.{name}:{action}"):
+            raise ValueError("--action 需以小写字母开头，限小写字母、数字和下划线，最长 64 位")
+    if template in _NODE_TEMPLATES:
         from .stdio_template import node_template
 
-        manifest, files, cid = node_template(name, data=template == "data")
-        result = {"service": cid, "entry": str(path / "services/actions.mjs")}
+        manifest, files, cid = node_template(
+            name, data=template in _DATA_TEMPLATES, action=action, typescript=template in _TYPESCRIPT_TEMPLATES
+        )
+        entry = next(key for key in files if key.startswith("services/actions."))
+        result = {"service": cid, "entry": str(path / entry)}
     elif template == "service-card":
         from .service_card import service_card_template
 
-        manifest, files, card = service_card_template(name, service)
+        manifest, files, card = service_card_template(name, service, data=data_card)
         result = {"card": card, "service": service}
     elif template == "tool":
         manifest, files, tool = _tool_template(name, service)
@@ -234,7 +251,7 @@ def _create(path, template="service", service=None):
         manifest, files = _mcp_typescript_template(name)
         result = {"mcp": name}
     else:
-        manifest, files, cid = _service_template(name, template)
+        manifest, files, cid = _service_template(name, template, action or "ping")
         result = {"service": cid}
     path.mkdir(parents=True, exist_ok=False)
     # 仅在新目录中独占创建。清单最后落盘，避免监听器读到半成品。
@@ -384,17 +401,22 @@ def _execute(args):
     if args.action == "init":
         if args.service and args.template not in ("tool", "service-card"):
             raise ValueError("--service 仅用于 tool 或 service-card 模板")
+        action = getattr(args, "service_action", None)
+        if action is not None and args.template not in _SERVICE_TEMPLATES:
+            raise ValueError("--action 仅适用于服务模板 " + "、".join(_SERVICE_TEMPLATES))
         if getattr(args, "with_card", False):
-            if args.template not in ("node", "process", "scoped", "wasi"):
-                raise ValueError("--with-card 适用于 node、process、scoped 或 wasi 无参异步服务")
+            if args.template not in _CARD_SERVICES:
+                raise ValueError("--with-card 适用于独立服务模板 " + "、".join(_CARD_SERVICES))
             from .service_card import service_card_template
 
             card = path.with_name(path.name + "-card")
-            service_card_template(card.name, f"service.{path.name}:ping")
+            data = args.template in _DATA_TEMPLATES
+            operation = action if action is not None else "summarize" if data else "ping"
+            service_card_template(card.name, f"service.{path.name}:{operation}", data=data)
             if card.exists() or card.is_symlink():
                 raise ValueError("同级卡片目录已存在，请更换插件名")
-            result = _create(path, args.template)
-            result["card"] = _create(card, "service-card", result["service"])["path"]
+            result = _create(path, args.template, action=action)
+            result["card"] = _create(card, "service-card", result["service"], data_card=data)["path"]
             return result
         if args.template in ("native", "web", "web-list"):
             _ui_command(
@@ -408,7 +430,7 @@ def _execute(args):
                 args.title or path.name,
             )
             return {"ok": True, "path": str(path), "card": path.name}
-        return _create(path, args.template, args.service)
+        return _create(path, args.template, args.service, action=action)
     if args.action == "preview":
         import tempfile
 
@@ -499,6 +521,34 @@ def _display(action, report):
                 print(f"{labels.get(key, key)}  {item}")
 
 
+def _show_first_call(args, report):
+    """仅显示调用示例，不查找或执行解释器，也不授予持久权限。"""
+    import shlex
+
+    action = report["service"].rsplit(":", 1)[1]
+    command = [sys.executable]
+    if not getattr(sys, "frozen", False):
+        command.append(sys.argv[0])
+    command.extend(("plugin", "run", str(report["path"]), action))
+    if args.template in _DATA_TEMPLATES:
+        command.extend(("--args", "[[1,2,3]]"))
+    if sys.platform == "win32":
+        line = "& " + " ".join("'" + part.replace("'", "''") + "'" for part in command)
+        node = "(Get-Command node.exe).Source"
+    else:
+        line = shlex.join(command)
+        node = '"$(command -v node)"'
+    if args.template in _NODE_TEMPLATES:
+        if args.template in _TYPESCRIPT_TEMPLATES:
+            print("TypeScript 通过 DriFox stdio 直接调用，请使用支持 .mts 类型擦除的可信 Node.js（建议 24+）")
+        else:
+            print("确认本机 Node.js 可信后，可用以下命令调用一次")
+        line += " --runtime " + node
+    else:
+        print("试运行")
+    print(line)
+
+
 def run(args):
     if args.action == "run":
         from .plugin_run import run as invoke
@@ -518,4 +568,6 @@ def run(args):
         print(json.dumps(report, ensure_ascii=False, sort_keys=True))
     else:
         _display(args.action, report)
+        if args.action == "init" and report["ok"] and args.template in _SERVICE_TEMPLATES:
+            _show_first_call(args, report)
     return 0 if report["ok"] else 1

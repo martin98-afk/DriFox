@@ -2640,6 +2640,10 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
     # 导航过滤和页内跳转共用同一组关键词，不用为了搜索提前创建 WebView。
     _NAV_ROWS = {
+        "personal": {
+            "secret_mode": "API Key 加密方式 保存方式 密钥 系统钥匙串 密码加密",
+            "cloud_sync": "账户云同步 账号 登录 Gitee GitHub OAuth 手动同步",
+        },
         "appearance": {
             "theme_mode": "外观模式 深色 暗色 夜间模式 浅色 亮色 跟随系统",
             "theme_style": "主题风格 皮肤 配色",
@@ -2659,7 +2663,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             "message_identity": "消息身份行",
             "qt_renderer": "纯 Qt 消息渲染",
             "agent_runtime": "主智能体运行时 Agent Runtime Fox 内置 引擎",
-            "busy_enter": "繁忙时 Enter 键行为 回车发送 发送方式 换行 插话发送 排队发送",
+            "busy_enter": "繁忙时 Enter 键行为 回车发送 发送方式 换行 插话发送 排队发送 消息队列",
             "notify_enabled": "系统通知 智能体完成通知 消息提醒",
             "notify_skip_focused": "窗口在焦点时不通知",
             "notify_sound": "通知提示音 试听 音效",
@@ -5693,6 +5697,9 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             if schema is not None:
                 terms.append(schema.title)
             headings = ["".join(title.casefold().split()) for title in terms[2:]]
+            keywords = info.manifest.get("keywords")
+            if isinstance(keywords, list):
+                terms.extend(word for word in keywords if isinstance(word, str))
             if schema is not None:
                 for field in schema.form_fields:
                     terms.extend((field.label, field.key, field.collapsed_group))
@@ -5773,7 +5780,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         for key, aliases in self._NAV_ROWS.get(tab_id, {}).items():
             terms = "".join(aliases.casefold().split())
             if any(word in terms for word in words) and all(word in terms or word in title for word in words):
-                section = getattr(self, f"{tab_id}WebSection", None)
+                section = self.personalInfoPage if tab_id == "personal" else getattr(self, f"{tab_id}WebSection", None)
                 if section is not None:
                     section.reveal_setting(key)
                 break
