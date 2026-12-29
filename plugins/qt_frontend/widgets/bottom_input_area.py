@@ -30,7 +30,6 @@ from PyQt5.QtCore import (
     pyqtSignal,
 )
 from PyQt5.QtGui import (
-    QBrush,
     QColor,
     QFont,
     QFontMetrics,
@@ -195,12 +194,13 @@ _OBJECT_REPLACEMENT = "\ufffc"
 _FILE_MENTION_PATH_PROP = QTextFormat.UserProperty + 1
 _MEDIA_PATHS_PROP = 0x100005  # QTextFormat.UserProperty + 5，纯常量可在线安装
 
-# ── inline 助手提及胶囊（@ 智能体角色，圆角高亮胶囊）──
+# ── 行内智能体提及（@名字，角色色）──
 _ASSISTANT_MENTION_TYPE = QTextFormat.UserObject + 2
 _ASSISTANT_MENTION_NAME_PROP = QTextFormat.UserProperty + 2
 _ASSISTANT_MENTION_COLOR_PROP = QTextFormat.UserProperty + 3
+_DEFAULT_ASSISTANT_COLOR = "#7C3AED"
 
-# ── inline 命令胶囊（/ 命令名，淡黄圆角胶囊）──
+# ── 行内命令与技能（/名字，命令色）──
 # 与文件/助手胶囊同款机制：文档里占一个 U+FFFC，toPlainText() 展开回 "/名字"，
 # 对发送链路的命令检测完全透明。
 _COMMAND_MENTION_TYPE = QTextFormat.UserObject + 3
@@ -469,7 +469,11 @@ class SendableTextEdit(TextEdit):
         self._apply_send_btn_style()
         # 旧草稿的行内对象尺寸由 QTextDocument 缓存，重新排版不改正文或撤销栈。
         doc = self.document()
-        if self._last_placeholder_names:
+        if (
+            self._last_placeholder_names
+            or getattr(self, "_draft_has_at", False)
+            or doc.characterAt(0) == _OBJECT_REPLACEMENT
+        ):
             doc.markContentsDirty(0, doc.characterCount())
 
     def _apply_send_btn_style(self):
@@ -709,7 +713,7 @@ class SendableTextEdit(TextEdit):
             return
 
         # 历史浏览模式下，如果当前历史项以 / 开头，阻止命令卡片触发
-        if self._suppress_slash_trigger:
+        if self._suppress_slash_trigger or self._setting_history_text:
             self._suppress_slash_trigger = False
             card = self._get_card()
             if card and card.is_card_visible:
@@ -801,7 +805,7 @@ class SendableTextEdit(TextEdit):
 
                 if exact_match or raw_match:
                     # 已知命令/技能 + 参数 → 切换到 detail 模式
-                    # 手打的命令名折叠成淡黄胶囊（幂等；已折叠则 no-op）
+                    # 手打的命令名折叠成行内命令（幂等；已折叠则 no-op）
                     self._collapse_command_token()
                     self._slash_trigger_pos = 0
                     # check_name：精确匹配用原 cmd_name（防止真名含后缀被截断），
@@ -1497,6 +1501,7 @@ class SendableTextEdit(TextEdit):
         """构造 inline 命令胶囊的字符格式（objectType + 命令名属性 + tooltip）"""
         fmt = QTextCharFormat()
         fmt.setObjectType(_COMMAND_MENTION_TYPE)
+        fmt.setVerticalAlignment(QTextCharFormat.VerticalAlignment.AlignTop)
         fmt.setProperty(_COMMAND_MENTION_NAME_PROP, name)
         fmt.setToolTip(f"命令：/{name}")
         return fmt
@@ -1618,7 +1623,8 @@ class SendableTextEdit(TextEdit):
     def _command_mention_at(self, doc_pos: int) -> Optional[str]:
         return self._mention_at(doc_pos, _COMMAND_MENTION_TYPE, _COMMAND_MENTION_NAME_PROP)
 
-    def _is_known_command_token(self, name: str) -> bool:
+    @staticmethod
+    def _is_known_command_token(name: str) -> bool:
         """命令名是否已知（精确或剥 display_name 后缀后匹配），与
         _on_slash_trigger_check 的 detail 判定同一口径"""
         from ..dependencies import command_parser
@@ -1628,12 +1634,25 @@ class SendableTextEdit(TextEdit):
         if cmd_mgr.has_command(name) or bool(base_resources.get_skill_by_name(name)):
             return True
         raw_cmd, _ = command_parser.CommandManager.parse_suffixed_name(name)
-        return bool(raw_cmd) and (
+        return bool(raw_cmd and raw_cmd != name) and (
             cmd_mgr.has_command(raw_cmd) or bool(base_resources.get_skill_by_name(raw_cmd))
         )
 
+    @staticmethod
+    def _leading_command(text: str) -> str:
+        """只识别开头已注册的命令或技能，路径和普通斜杠保持原样。"""
+        match = re.match(r"^/([^\s\ufffc]+)", text)
+        if not match:
+            return ""
+        try:
+            return match[1] if SendableTextEdit._is_known_command_token(match[1]) else ""
+        except Exception:
+            # 历史消息可能先于命令服务恢复，不能让异常穿过 Qt 的 highlightBlock 回调。
+            logger.debug("命令注册表未就绪，按原文显示", exc_info=True)
+            return ""
+
     def _collapse_command_token(self) -> bool:
-        """把文档开头的已知命令 token（"/cmd"）折叠为淡黄胶囊
+        """把文档开头的已知命令 token（"/cmd"）折叠为行内命令
 
         触发时机：手敲空格确认已知命令（_on_slash_trigger_check detail 分支）。
         卡片选中路径由 insert_command_text 直接插入胶囊，不走这里。
@@ -1642,16 +1661,14 @@ class SendableTextEdit(TextEdit):
         if self._collapsing_command:
             return False
         text = self.toPlainText()
-        m = re.match(r"^/(\S+)", text)
-        if not m:
-            return False
-        token, name = m.group(0), m.group(1)
         # 首 fragment 已是胶囊：命令胶囊 → 已折叠；其他胶囊 → token 不在文档开头
         first_frag = self.document().firstBlock().begin().fragment()
         if first_frag.isValid() and self._is_mention_frag(first_frag):
             return False
-        if not self._is_known_command_token(name):
+        name = self._leading_command(text)
+        if not name:
             return False
+        token = f"/{name}"
         self._collapsing_command = True
         try:
             old_plain_pos = self._plain_offset_from_doc(self.textCursor().position())
@@ -1750,6 +1767,16 @@ class SendableTextEdit(TextEdit):
         self.setTextCursor(cursor)
         return True
 
+    @staticmethod
+    def _make_assistant_format(name: str, color: str) -> QTextCharFormat:
+        fmt = QTextCharFormat()
+        fmt.setObjectType(_ASSISTANT_MENTION_TYPE)
+        fmt.setVerticalAlignment(QTextCharFormat.VerticalAlignment.AlignTop)
+        fmt.setProperty(_ASSISTANT_MENTION_NAME_PROP, name)
+        fmt.setProperty(_ASSISTANT_MENTION_COLOR_PROP, color or _DEFAULT_ASSISTANT_COLOR)
+        fmt.setToolTip(f"临时使用助手：{name}")
+        return fmt
+
     def insert_assistant_mention(self, name: str, color: str = ""):
         """@ 提及选中助手 → 把已键入的 @query 替换为一枚助手胶囊
 
@@ -1761,11 +1788,7 @@ class SendableTextEdit(TextEdit):
         cursor_pos = cursor.position()
         trigger_pos = self._at_trigger_pos
 
-        fmt = QTextCharFormat()
-        fmt.setObjectType(_ASSISTANT_MENTION_TYPE)
-        fmt.setProperty(_ASSISTANT_MENTION_NAME_PROP, name)
-        fmt.setProperty(_ASSISTANT_MENTION_COLOR_PROP, color or "#7C3AED")
-        fmt.setToolTip(f"临时使用助手：{name}")
+        fmt = self._make_assistant_format(name, color)
 
         if trigger_pos >= 0:
             cursor.setPosition(trigger_pos)
@@ -1784,7 +1807,7 @@ class SendableTextEdit(TextEdit):
     def insert_command_text(self, item_name: str):
         """将选中的命令/技能文本插入输入框（由 main_widget 调用）
 
-        命令名以淡黄胶囊插入（与手打空格确认后的折叠观感一致），
+        命令名以带 / 的彩色文字插入（与手打空格确认后的折叠观感一致），
         胶囊后跟一个普通空格供继续输入参数。
         """
         cursor = self.textCursor()
@@ -2425,7 +2448,7 @@ class SendableTextEdit(TextEdit):
         return True
 
     def convert_placeholders_to_mentions(self, attachments: list):
-        """把正文中的 [[basename]] / @名字 字面文本转回 inline 胶囊
+        """把正文中的 [[basename]]、@名字和开头已确认的 /命令转回行内对象
 
         历史条目 / working line 恢复走 setPlainText（纯文本通道），胶囊信息
         在保存时已被 toPlainText() 展开成 [[basename]] / @名字。这里还原：
@@ -2451,7 +2474,11 @@ class SendableTextEdit(TextEdit):
         else:
             raw = super().toPlainText()
         name_colors = self._collect_assistant_name_colors() if "@" in raw else {}
-        if not attachments and not name_colors:
+        # 翻历史时不会触发 / 补全；未确认的草稿（只有 /查询）仍保留可编辑文字。
+        command = self._leading_command(raw) if raw.startswith("/") else ""
+        if command and len(raw) == len(command) + 1 and self._history_index < 0:
+            command = ""
+        if not attachments and not name_colors and not command:
             return
         # basename → 待消耗路径队列（同名文件按占位符出现顺序逐个消耗）
         queues: dict[str, list[str]] = {}
@@ -2461,6 +2488,8 @@ class SendableTextEdit(TextEdit):
         # 此刻文档内无胶囊对象，super().toPlainText() 与重写版等价且更省事；
         # 文件占位符与 @名字 两种模式不重叠，span 可在同一份文本上收集
         spans: list[tuple[int, int, QTextCharFormat | None]] = []
+        if command:
+            spans.append((0, len(command) + 1, self._make_command_format(command)))
         for m in placeholder_matches(raw):
             queue = queues.get(m.group(1))
             if queue:
@@ -2496,7 +2525,8 @@ class SendableTextEdit(TextEdit):
                 cursor.endEditBlock()
             self._syncing_attachments = syncing
 
-    def _collect_assistant_name_colors(self) -> dict[str, str]:
+    @staticmethod
+    def _collect_assistant_name_colors() -> dict[str, str]:
         """从 @ 提及提供者拉取 名字→颜色 映射（历史恢复胶囊还原用）
 
         与 file_mention_card._collect_mention_items 同款取数模式：
@@ -2514,13 +2544,14 @@ class SendableTextEdit(TextEdit):
                 for entry in provider.list_func() or []:
                     name = str(entry.get("name", "")).strip()
                     if name and name not in result:
-                        result[name] = str(entry.get("color", "")) or "#7C3AED"
+                        result[name] = str(entry.get("color") or _DEFAULT_ASSISTANT_COLOR)
             except Exception:
                 continue
         return result
 
+    @staticmethod
     def _find_assistant_mention_spans(
-        self, raw: str, name_colors: dict[str, str]
+        raw: str, name_colors: dict[str, str]
     ) -> list[tuple[int, int, QTextCharFormat]]:
         """在纯文本 raw 中定位可还原的 @名字，返回 (start, end, 格式) 列表
 
@@ -2544,7 +2575,7 @@ class SendableTextEdit(TextEdit):
                 end = marker.end() + size
                 if end > len(raw):
                     break
-                if end < len(raw) and not (raw[end].isspace() or raw[end] in "[，。！？；：、)）】」》\"'"):
+                if end < len(raw) and not (raw[end].isspace() or raw[end] in "[\ufffc，。！？；：、)）】」》\"'"):
                     continue
                 name = raw[marker.end() : end]
                 if name in name_colors:
@@ -2556,11 +2587,7 @@ class SendableTextEdit(TextEdit):
         spans: list[tuple[int, int, QTextCharFormat]] = []
         taken = bytearray(len(raw))
         for name in sorted((n for n in name_colors if n in matches), key=len, reverse=True):
-            fmt = QTextCharFormat()
-            fmt.setObjectType(_ASSISTANT_MENTION_TYPE)
-            fmt.setProperty(_ASSISTANT_MENTION_NAME_PROP, name)
-            fmt.setProperty(_ASSISTANT_MENTION_COLOR_PROP, name_colors[name])
-            fmt.setToolTip(f"临时使用助手：{name}")
+            fmt = SendableTextEdit._make_assistant_format(name, name_colors[name])
             for start in matches[name]:
                 end = start + len(name) + 1
                 if taken.find(b"\x01", start, end) >= 0:
@@ -3393,10 +3420,7 @@ class SendableTextEdit(TextEdit):
         """
         set_style_sheet_if_changed(self, qss)
 
-        # 同步文档默认字体：inline 文件胶囊（FileMentionObject）用
-        # document().defaultFont() 计算尺寸并绘制文件名。QSS 的 font 只作用于
-        # widget 自身，不会同步到 QTextDocument —— 不同步的话胶囊会比正文小一号，
-        # 宽度也按错误字号计算，出现文字截断/胶囊过窄。
+        # 行内文件、智能体和命令都使用文档默认字体，须与正文 QSS 字号同步。
         doc = self.document()
         if doc is not None and doc.defaultFont() != self.font():
             doc.setDefaultFont(self.font())
@@ -4408,7 +4432,7 @@ class _FileMentionHover(HoverMotion):
 
 
 @lru_cache(maxsize=32)
-def _file_link_color(accent: str, background: str, foreground: str) -> QColor:
+def _readable_mention_color(accent: str, background: str, foreground: str) -> QColor:
     """浅色气泡和输入区的底色不同。只在对比不足时向对应正文颜色靠拢。"""
     ink = qcolor_from_token(accent)
     bg = qcolor_from_token(background)
@@ -4422,6 +4446,45 @@ def _file_link_color(accent: str, background: str, foreground: str) -> QColor:
             ink.blueF() * 0.8 + text.blueF() * 0.2,
         )
     return text
+
+
+@lru_cache(maxsize=128)
+def _mention_accent(kind: int, role: str, accent: str, warning: str) -> str:
+    """优先保留角色主色和命令琥珀色。主题强调色相近时才换用备用色。"""
+    def similar(a: str, b: str) -> bool:
+        x, y = qcolor_from_token(a).hue(), qcolor_from_token(b).hue()
+        return x == y if min(x, y) < 0 else min(abs(x - y), 360 - abs(x - y)) < 22
+
+    if kind == _FILE_MENTION_TYPE:
+        return accent
+    command = Colors.INFO if similar(warning, accent) else warning
+    if kind == _COMMAND_MENTION_TYPE:
+        return command
+    for candidate in (role, _DEFAULT_ASSISTANT_COLOR, Colors.SUCCESS):
+        if not candidate or not qcolor_from_token(candidate).isValid():
+            continue
+        if not similar(candidate, accent) and not similar(candidate, command):
+            return candidate
+    return _DEFAULT_ASSISTANT_COLOR
+
+
+def _mention_ink(kind: int, role: str = "", *, bubble: bool = False) -> QColor:
+    accent = _mention_accent(kind, role, Colors.TEXT_ACCENT, Colors.WARNING)
+    if bubble:
+        return _readable_mention_color(accent, Colors.USER_CARD_BG, Colors.USER_CARD_TEXT)
+    return _readable_mention_color(accent, Colors.INPUT_BG_START, Colors.INPUT_TEXT)
+
+
+def _mention_baseline(doc, pos, rect, fm):
+    # 中文或表情的回退字体可能改变本行基线。纯引用行没有正文，仍按默认字体定位。
+    ascent = fm.ascent()
+    if doc is not None:
+        block = doc.findBlock(pos)
+        if block.isValid() and (layout := block.layout()) is not None:
+            line = layout.lineForTextPosition(pos - block.position())
+            if line.isValid():
+                ascent = max(ascent, line.ascent())
+    return rect.top() + ascent
 
 
 class FileMentionObject(QObject, QTextObjectInterface):
@@ -4576,19 +4639,8 @@ class FileMentionObject(QObject, QTextObjectInterface):
         path = format.stringProperty(_FILE_MENTION_PATH_PROP) if format else ""
         size, text = self._measure(doc, font, path)
         fm = self._fm
-        if self._read_only:
-            ink = _file_link_color(Colors.TEXT_ACCENT, Colors.USER_CARD_BG, Colors.USER_CARD_TEXT)
-        else:
-            ink = _file_link_color(Colors.TEXT_ACCENT, Colors.INPUT_BG_START, Colors.INPUT_TEXT)
-        # 中文或表情的回退字体可能改变本行基线。纯附件行没有正文，仍按默认字体定位。
-        ascent = fm.ascent()
-        if doc is not None:
-            block = doc.findBlock(posInDocument)
-            if block.isValid() and (layout := block.layout()) is not None:
-                line = layout.lineForTextPosition(posInDocument - block.position())
-                if line.isValid():
-                    ascent = max(ascent, line.ascent())
-        baseline = rect.top() + ascent
+        ink = _mention_ink(_FILE_MENTION_TYPE, bubble=self._read_only)
+        baseline = _mention_baseline(doc, posInDocument, rect, fm)
         icon_size = self._icon_size_for(size.height())
         x = rect.left() + self._PAD_LEFT
 
@@ -4635,133 +4687,82 @@ class FileMentionObject(QObject, QTextObjectInterface):
         return cls._icon_cache[key]
 
 
-class AssistantMentionObject(QObject, QTextObjectInterface):
-    """输入框正文中的 inline 助手提及胶囊（@ 智能体角色）
+class _TextMentionObject(QObject, QTextObjectInterface):
+    """输入框里仍是单个可撤销的对象，视觉上与行内文件共用字号、基线和对比度。"""
 
-    与 FileMentionObject 同款机制：文档里占一个字符（U+FFFC），
-    Backspace 整体删除；toPlainText() 展开为 ``@名字``，发送文本与
-    PreUserMessage hook 的 @提及检测保持兼容。
+    _prefix: str
+    _name_prop: int
+    _kind: int
+    _PAD = 2
 
-    外观：助手主色圆角胶囊 + 纯文字名字（无 emoji/图标），与行内文件链接形成视觉区分。
-    名字/主色存在 charFormat 自定义属性（_ASSISTANT_MENTION_*_PROP）。
-    """
-
-    _PAD_LEFT = 6
-    _PAD_RIGHT = 6
-    _HEIGHT = 20
-    _RADIUS = 6
-    _MAX_TEXT_WIDTH = 120
+    def _measure(self, doc, fmt):
+        font = doc.defaultFont() if doc else QFont()
+        fm = QFontMetricsF(font)
+        name = fmt.stringProperty(self._name_prop) if fmt else ""
+        text = self._prefix + (name or "?")
+        if doc is not None and doc.textWidth() > 0:
+            available = max(0, doc.textWidth() - 2 * (doc.documentMargin() + self._PAD))
+            if fm.horizontalAdvance(text) > available:
+                text = fm.elidedText(text, Qt.TextElideMode.ElideMiddle, math.floor(available))
+        return font, fm, text
 
     def intrinsicSize(self, doc, posInDocument, format) -> QSizeF:  # noqa: A002
-        name, fm = self._name_and_metrics(doc, format)
-        text_w = fm.horizontalAdvance(fm.elidedText(name, Qt.ElideRight, self._MAX_TEXT_WIDTH))
-        width = self._PAD_LEFT + text_w + self._PAD_RIGHT
-        return QSizeF(width, self._pill_height(fm))
-
-    def _pill_height(self, fm: QFontMetrics) -> int:
-        return max(self._HEIGHT, math.ceil(fm.height()), math.ceil(fm.ascent() + fm.descent()))
+        _, fm, text = self._measure(doc, format)
+        return QSizeF(math.ceil(fm.horizontalAdvance(text)) + 2 * self._PAD, math.ceil(fm.height()))
 
     def drawObject(self, painter, rect, doc, posInDocument, format):  # noqa: A002
-        """绘制胶囊（助手主色描边 + 淡色底 + 纯文字名字）"""
-        name, fm = self._name_and_metrics(doc, format)
-        color = (format.stringProperty(_ASSISTANT_MENTION_COLOR_PROP) or "#7C3AED") if format else "#7C3AED"
-
+        if painter is None:
+            return
+        font, fm, text = self._measure(doc, format)
+        role = format.stringProperty(_ASSISTANT_MENTION_COLOR_PROP) if format else ""
+        baseline = _mention_baseline(doc, posInDocument, rect, fm)
         painter.save()
         try:
-            painter.setRenderHint(QPainter.Antialiasing, True)
-            painter.setRenderHint(QPainter.TextAntialiasing, True)
-
-            h = min(self._pill_height(fm), rect.height())
-            top = rect.top() + (rect.height() - h) / 2
-            pill = QRectF(rect.left(), top, rect.width(), h)
-            radius = self._RADIUS * h / self._HEIGHT
-
-            border = QColor(color)
-            bg = QColor(color)
-            bg.setAlpha(28)
-            painter.setPen(QPen(border, 1))
-            painter.setBrush(QBrush(bg))
-            painter.drawRoundedRect(pill, radius, radius)
-
-            x = pill.left() + self._PAD_LEFT
-            painter.setFont(doc.defaultFont() if doc else QFont())
-
-            text = fm.elidedText(name, Qt.ElideRight, self._MAX_TEXT_WIDTH)
-            text_rect = QRectF(x, pill.top(), max(0.0, pill.right() - self._PAD_RIGHT - x), h)
-            painter.setPen(QPen(QColor(Colors.INPUT_TEXT)))
-            painter.drawText(text_rect, Qt.AlignVCenter | Qt.AlignLeft, text)
+            painter.setFont(font)
+            painter.setPen(_mention_ink(self._kind, role))
+            painter.drawText(QPointF(rect.left() + self._PAD, baseline), text)
         finally:
             painter.restore()
 
-    @staticmethod
-    def _name_and_metrics(doc, format) -> tuple[str, QFontMetrics]:
-        name = (format.stringProperty(_ASSISTANT_MENTION_NAME_PROP) or "") if format else ""
-        font = doc.defaultFont() if doc else QFont()
-        return name or "?", QFontMetrics(font)
 
-class CommandMentionObject(QObject, QTextObjectInterface):
-    """输入框正文中的 inline 命令胶囊（/ 命令名，淡黄圆角）
+# SIP 会在具体子类上重新生成同名的原生接口，必须显式绑定这两个 Python 实现。
+class AssistantMentionObject(_TextMentionObject):
+    intrinsicSize = _TextMentionObject.intrinsicSize
+    drawObject = _TextMentionObject.drawObject
+    _prefix = "@"
+    _name_prop = _ASSISTANT_MENTION_NAME_PROP
+    _kind = _ASSISTANT_MENTION_TYPE
 
-    与 FileMentionObject / AssistantMentionObject 同款机制：文档里占一个
-    字符（U+FFFC），Backspace 整体不可拆；toPlainText() 展开为 ``/名字``，
-    发送链路的命令检测与参数解析保持兼容。
 
-    交互约定（与 @ 胶囊不同）：Backspace 第一次只「解封」为纯文本再逐字编辑，
-    见 :meth:`SendableTextEdit._unfold_command_if_at_cursor`。
+class CommandMentionObject(_TextMentionObject):
+    intrinsicSize = _TextMentionObject.intrinsicSize
+    drawObject = _TextMentionObject.drawObject
+    _prefix = "/"
+    _name_prop = _COMMAND_MENTION_NAME_PROP
+    _kind = _COMMAND_MENTION_TYPE
 
-    外观：淡黄描边 + 低透明黄底（Colors.WARNING，固定 token 不随主题变化），
-    与文件胶囊（灰底）、助手胶囊（主色底）形成视觉区分。
-    """
 
-    _PAD_LEFT = 6
-    _PAD_RIGHT = 6
-    _HEIGHT = 20
-    _RADIUS = 6
+class UserMentionHighlighter(QSyntaxHighlighter):
+    """气泡只着色原文，不折叠字符，保留选区、复制、查找和长消息排版。"""
 
-    def intrinsicSize(self, doc, posInDocument, format) -> QSizeF:  # noqa: A002
-        name, fm = self._name_and_metrics(doc, format)
-        width = self._PAD_LEFT + fm.horizontalAdvance(name) + self._PAD_RIGHT
-        return QSizeF(width, self._pill_height(fm))
+    def __init__(self, doc):
+        super().__init__(doc)
+        self.name_colors = None
 
-    def _pill_height(self, fm: QFontMetrics) -> int:
-        return max(self._HEIGHT, math.ceil(fm.height()), math.ceil(fm.ascent() + fm.descent()))
-
-    def drawObject(self, painter, rect, doc, posInDocument, format):  # noqa: A002
-        """绘制胶囊（淡黄描边 + 低透明黄底 + 命令名，不限宽不省略）"""
-        Colors.refresh()
-        name, fm = self._name_and_metrics(doc, format)
-
-        painter.save()
-        try:
-            painter.setRenderHint(QPainter.Antialiasing, True)
-            painter.setRenderHint(QPainter.TextAntialiasing, True)
-
-            h = min(self._pill_height(fm), rect.height())
-            top = rect.top() + (rect.height() - h) / 2
-            pill = QRectF(rect.left(), top, rect.width(), h)
-            radius = self._RADIUS * h / self._HEIGHT
-
-            border = qcolor_from_token(Colors.WARNING)
-            bg = QColor(border)
-            bg.setAlpha(26)
-            painter.setPen(QPen(border, 1))
-            painter.setBrush(QBrush(bg))
-            painter.drawRoundedRect(pill, radius, radius)
-
-            x = pill.left() + self._PAD_LEFT
-            painter.setFont(doc.defaultFont() if doc else QFont())
-
-            text_rect = QRectF(x, pill.top(), max(0.0, pill.right() - self._PAD_RIGHT - x), h)
-            painter.setPen(QPen(QColor(Colors.INPUT_TEXT)))
-            painter.drawText(text_rect, Qt.AlignVCenter | Qt.AlignLeft, name)
-        finally:
-            painter.restore()
-
-    @staticmethod
-    def _name_and_metrics(doc, format) -> tuple[str, QFontMetrics]:
-        name = (format.stringProperty(_COMMAND_MENTION_NAME_PROP) or "") if format else ""
-        font = doc.defaultFont() if doc else QFont()
-        return name or "?", QFontMetrics(font)
+    def highlightBlock(self, text: str):
+        if self.currentBlock().position() == 0 and text.startswith("/"):
+            name = SendableTextEdit._leading_command(text)
+            if name:
+                units = len(name.encode("utf-16-le", "surrogatepass")) // 2 + 1
+                self.setFormat(0, units, _mention_ink(_COMMAND_MENTION_TYPE, bubble=True))
+        if "@" not in text:
+            return
+        if self.name_colors is None:
+            self.name_colors = SendableTextEdit._collect_assistant_name_colors()
+        spans = SendableTextEdit._find_assistant_mention_spans(text, self.name_colors)
+        for start, end, fmt in _qt_spans(text, sorted(spans)):
+            role = fmt.stringProperty(_ASSISTANT_MENTION_COLOR_PROP)
+            self.setFormat(start, end - start, _mention_ink(_ASSISTANT_MENTION_TYPE, role, bubble=True))
 
 
 class AttachmentOverflowChip(QLabel):

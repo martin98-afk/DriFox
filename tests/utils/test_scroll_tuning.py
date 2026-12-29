@@ -61,6 +61,9 @@ class _FakeArea:
         self.hbar = _FakeBar(0, 0)
         self.wheel_event_calls = 0
 
+    def screen(self):
+        return None
+
     def verticalScrollBar(self):  # noqa: N802 - Qt 命名
         return self.vbar
 
@@ -320,6 +323,36 @@ def test_notch_retarget_starts_at_visible_position(smooth):
     assert _advance(smooth, 50) == 2532  # 第一格走完一半，第二格刚起步
     assert _advance(smooth, 100) == 2599
     assert _advance(smooth, 140) == 2620
+
+
+def test_chat_notches_keep_moving_between_inputs(smooth):
+    from plugins.qt_frontend.widgets.modules.chat_area_module import _CHAT_WHEEL_MS
+
+    smooth._smooth_ms = _CHAT_WHEEL_MS
+    positions = []
+    for ms in range(0, 301, 16):
+        smooth._elapsed.ms = ms
+        if ms % 112 == 0:
+            assert smooth.handle_wheel(_wheel(angle=-120))
+        positions.append(_advance(smooth, ms))
+    steps = [b - a for a, b in zip(positions, positions[1:])]
+    assert min(steps) > 0
+    # 从第二格开始检查衔接处的速度，防止仅移动 1 px 也通过连续性检查。
+    assert min(steps[7:]) >= 0.7 * max(steps)
+    assert _advance(smooth, 224 + _CHAT_WHEEL_MS) == 2680
+
+
+def test_new_scroll_uses_current_screen_refresh_rate(smooth, monkeypatch):
+    class Screen:
+        def refreshRate(self):
+            return 144
+
+    assert smooth.handle_wheel(_wheel(angle=-120))
+    normal = smooth._timer.interval()
+    _advance(smooth, 100)
+    monkeypatch.setattr(smooth._area, "screen", Screen)
+    assert smooth.handle_wheel(_wheel(angle=-120))
+    assert 8 <= smooth._timer.interval() < normal
 
 
 def test_burst_before_first_frame_keeps_moving(smooth):

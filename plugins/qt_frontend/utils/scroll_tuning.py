@@ -43,7 +43,7 @@ _DEFAULT_ACCEL_WINDOW_MS = 500
 _DEFAULT_ACCEL_STAMP_CAP = 15
 # 只为显式启用的滚动区分帧，其他控件保持即时滚动。
 _DEFAULT_SMOOTH_MS = 0
-_FRAME_INTERVAL_MS = 16
+_MIN_FRAME_MS = 8
 _WHEEL_NOTCH = 120
 _INSTALLED_ATTR = "_drifox_fast_wheel_filter"
 # 「滚轮输入到达」回调（由滚动区宿主注册，见 set_wheel_input_hook）。
@@ -54,10 +54,10 @@ _SCROLL_ACTIVE_MS = 120.0
 _scroll_active_until = 0.0
 
 
-def mark_scroll_activity() -> None:
+def mark_scroll_activity(duration_ms: int = 0) -> None:
     """登记一次滚动输入，刷新活跃窗口。"""
     global _scroll_active_until
-    _scroll_active_until = time.monotonic() + _SCROLL_ACTIVE_MS / 1000.0
+    _scroll_active_until = time.monotonic() + max(_SCROLL_ACTIVE_MS, duration_ms) / 1000.0
 
 
 def is_scroll_active() -> bool:
@@ -167,6 +167,7 @@ class _FastWheelFilter(QObject):
         # 「每格不一样远」直接可见，观感就是颜。固定步长反而稳。
         self._accel = False
         self._smooth_ms = _DEFAULT_SMOOTH_MS
+        self._immediate_frame = False
         # 短过渡状态：计时器只在动画期间创建并运行，空闲时不占 CPU。
         # 懒创建（而非构造即建）：默认 smooth_ms=0 的调用点永远用不到它，
         # 每个滚动区少一个常驻 QTimer。
@@ -340,8 +341,8 @@ class _FastWheelFilter(QObject):
         scale = 1.0 if fine else self._step_ratio * (1.0 + accel_ratio)
         move = -self._accumulate_angle(delta, step * scale)
         if move:
-            mark_scroll_activity()
             if fine or self._smooth_ms <= 0:
+                mark_scroll_activity()
                 bar.setValue(bar.value() + move)
             else:
                 self._scroll_by(bar, move)
@@ -366,7 +367,6 @@ class _FastWheelFilter(QObject):
         if self._timer is None:
             self._timer = QTimer(self)
             self._timer.setTimerType(Qt.TimerType.PreciseTimer)
-            self._timer.setInterval(_FRAME_INTERVAL_MS)
             self._timer.timeout.connect(self._tick)
         return self._timer
 
@@ -378,9 +378,11 @@ class _FastWheelFilter(QObject):
 
         cur = bar.value()
         if not Animations.motion_enabled():
+            mark_scroll_activity()
             self._stop_animation()
             bar.setValue(cur + move)
             return
+        mark_scroll_activity(self._smooth_ms)
         target = self._anim_target
         if bar is not self._anim_bar or cur != self._last_set or target is None or (target - cur) * move <= 0:
             self._steps.clear()
@@ -389,11 +391,23 @@ class _FastWheelFilter(QObject):
         self._anim_bar = bar
         self._last_set = cur
         self._anim_target = max(bar.minimum(), min(bar.maximum(), target + move))
-        if self._anim_target != target:
-            self._steps.append((self._elapsed.elapsed(), self._anim_target - target))
+        distance = self._anim_target - target
         timer = self._ensure_timer()
         if not timer.isActive():
-            timer.start()
+            # 每段滚动开始时读取当前屏幕，跨屏后重新适配。限制高刷屏的重绘频率。
+            screen = self._area.screen()
+            hz = screen.refreshRate() if screen is not None else 60
+            timer.start(max(_MIN_FRAME_MS, min(16, round(1000 / max(60, hz)))))
+        if distance:
+            if self._immediate_frame:
+                # 聊天卡转发时立即显示首帧。只将余量放进动画，连续输入仍按整格精确落点。
+                t = min(1.0, timer.interval() / self._smooth_ms)
+                first = max(1, round(abs(distance) * t * t * (3 - 2 * t)))
+                distance -= first if distance > 0 else -first
+            if distance:
+                self._steps.append((self._elapsed.elapsed(), distance))
+            if self._immediate_frame:
+                self._tick()
 
     def _tick(self) -> None:
         bar = self._anim_bar
@@ -446,6 +460,7 @@ def install_fast_wheel(
     accel_stamp_cap: int = _DEFAULT_ACCEL_STAMP_CAP,
     native_scrollbar: bool = True,
     smooth_ms: int = _DEFAULT_SMOOTH_MS,
+    immediate_frame: bool = False,
     accel: bool = False,
 ) -> bool:
     """为原生滚动区安装滚轮处理器（幂等）。
@@ -457,6 +472,7 @@ def install_fast_wheel(
         accel_stamp_cap: 达到加速上限的滚轮事件数。
         native_scrollbar: 为原生滚动条绑定主题样式。
         smooth_ms: 每格滚动的过渡时长（0 = 一次到位）。
+        immediate_frame: 收到整格滚轮时立即推进首帧，余量交给计时器。
         accel: 连续滚轮加速（窗口内越密越远）。一次到位下会造成每格
             距离不一致，默认关。
 
@@ -484,6 +500,7 @@ def install_fast_wheel(
     flt._window_ms = accel_window_ms
     flt._stamp_cap = accel_stamp_cap
     flt._smooth_ms = smooth_ms
+    flt._immediate_frame = immediate_frame
     flt._accel = accel
     target.installEventFilter(flt)
     setattr(area, _INSTALLED_ATTR, flt)  # 挂住引用，防 GC 后过滤器失效

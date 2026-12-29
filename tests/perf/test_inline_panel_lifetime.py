@@ -23,6 +23,7 @@ def test_inline_panel_turnover(qapp):
     try:
         gc.collect()
         before = tracemalloc.get_traced_memory()[0]
+        card = None
         for i in range(10_000):
             card = _StubCard(str(i))
             registry.attach_card_inline_panel("panel", main_widget=host, card=card, session_id=f"s{i}")

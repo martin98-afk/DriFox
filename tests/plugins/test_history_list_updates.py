@@ -85,7 +85,7 @@ def test_insertion_eviction_and_read_tracking(monkeypatch):
 def test_ended_ids_kept_only_while_window_still_stale(monkeypatch):
     web = _web()
     ended = {f"s{i}" for i in range(5000)}
-    api = {"sessions": lambda: 1 / 0}
+    api: dict = {"sessions": lambda: 1 / 0}
     monkeypatch.setattr(web, "_api", lambda cap: api)
     assert web.HistoryPage._runtime_states(ended) == {}
     assert len(ended) == 5000
@@ -120,8 +120,8 @@ def test_bridge_bounds_suspended_queue_and_preserves_extension_fields(monkeypatc
 @pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
 def test_servo_mixed_snapshot_and_coalesced_updates(qtbot, monkeypatch):
     web = _web()
-    records = [dict(_records()[0], session_id=f"s{i}", title=f"原题 {i}") for i in range(305)]
-    records[7]["title"] = "换行\n引号\"\\ \u2028\u2029 🦊"
+    records: list[dict] = [dict(_records()[0], session_id=f"s{i}", title=f"原题 {i}") for i in range(305)]
+    records[7]["title"] = '换行\n引号"\\ \u2028\u2029 🦊'
     records[15]["pinned"] = True
     records[29].update(team_run_id="t", members=[{"session_id": "agent", "agent_name": "成员"}])
     current = {"session_id": "s0"}

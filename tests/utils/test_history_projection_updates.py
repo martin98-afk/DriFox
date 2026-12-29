@@ -65,9 +65,7 @@ def test_update_with_team_and_project_filters(manager):
     assert manager.set_user_edited_title_by_id("session-1")
     assert manager.update_session_title_by_id("session-2", "成员会话")
     _assert_matches_rebuild(manager)
-    assert manager.update_session_by_id(
-        "session-3", _messages("2026-07-26 12:00:00"), project="A", system_prompt=""
-    )
+    assert manager.update_session_by_id("session-3", _messages("2026-07-26 12:00:00"), project="A", system_prompt="")
     _assert_matches_rebuild(manager)
     assert len(_read(manager, project="B")) == 1
 

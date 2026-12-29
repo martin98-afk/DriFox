@@ -13,8 +13,8 @@ from plugins.qt_frontend.widgets.question_edge_navigator import question_preview
 def _messages(style, size):
     messages = []
     for i in range(size):
-        user = {"role": "user", "content": f"第 {i} 个问题，当前进度如何？", "timestamp": "2026-12-01 11:10:01"}
-        reply = {
+        user: dict = {"role": "user", "content": f"第 {i} 个问题，当前进度如何？", "timestamp": "2026-12-01 11:10:01"}
+        reply: dict = {
             "role": "assistant",
             "model_name": "bench",
             "content": f"回复 {i}。" + "本轮进度说明。\n" * 60,

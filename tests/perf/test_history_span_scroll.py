@@ -36,6 +36,10 @@ def test_layout_after_history_reflow(qapp, qtbot):
     area.show()
     qapp.processEvents()
     bar = area.verticalScrollBar()
+    first = layout.itemAt(0)
+    assert bar is not None and first is not None
+    first_card = first.widget()
+    assert first_card is not None
     for change in ("steady", "resize", "grow", "growth-and-idle"):
         wall = []
         scans = []
@@ -46,12 +50,12 @@ def test_layout_after_history_reflow(qapp, qtbot):
             if change == "resize":
                 area.resize(690 + 5 * (i % 2), 650)
             elif change in ("grow", "growth-and-idle"):
-                layout.itemAt(0).widget().setFixedHeight(90 + 15 * (i % 2))
+                first_card.setFixedHeight(90 + 15 * (i % 2))
             qapp.processEvents()
             before = perf_counter()
             for _ in range(6 if change == "growth-and-idle" else 1):
                 scan = win._scan_chat_layout_once()
-                assert scan["rng"] and scan["ph_in_view"]
+                assert scan is not None and scan["rng"] and scan["ph_in_view"]
             end = perf_counter()
             if i >= 5:
                 scans.append((end - before) * 1000)

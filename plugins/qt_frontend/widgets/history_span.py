@@ -35,6 +35,7 @@ class HistorySpanRanges(QObject):
     """稳定长列表的占位范围。不假定控件有序，只跳过整段不相交的占位。"""
 
     _SIZE = 32
+    _CHANGES = frozenset((QEvent.Type.Move, QEvent.Type.Resize, QEvent.Type.Hide, QEvent.Type.ParentChange))
 
     def __init__(self, widgets):
         super().__init__()
@@ -58,8 +59,8 @@ class HistorySpanRanges(QObject):
                 widget.installEventFilter(self)
             self._blocks.append((top, bottom))
 
-    def eventFilter(self, obj, event):
-        if event.type() in (QEvent.Move, QEvent.Resize, QEvent.Hide, QEvent.ParentChange):
+    def eventFilter(self, a0, a1):
+        if a1 is not None and a1.type() in self._CHANGES:
             self.valid = False
         return False
 

@@ -5529,3 +5529,7 @@ export QT_QPA_PLATFORM=offscreen DRIFOX_UI_VISIBLE=0 DRIFOX_DATA_DIR="$(mktemp -
 DRIFOX_INTERACTION_LOAD=1 .venv/bin/python -m pytest -q -s tests/ui/test_interaction_load.py
 .venv/bin/python benchmarks/bench_scene_fluency.py --scenes startup_input,first_paint,switch,scroll,stream,layout,history,navigation --session-rounds 40 --stream-chars 48000 --rounds 2
 ```
+
+### 消息列表连续滚轮
+
+整格滚轮的过渡由 96 ms 调至 160 ms。按 112 ms 间隔连续输入三格、每 16 ms 采样，离屏模拟检查滚动位置持续前进，最终位移仍为三格。每轮开始时按当前屏幕刷新率设置 8–16 ms 的计时器间隔。触控板像素输入和细分滚轮仍直接移动。测试见 `tests/utils/test_scroll_tuning.py`，计时器间隔不代表实际桌面帧率。

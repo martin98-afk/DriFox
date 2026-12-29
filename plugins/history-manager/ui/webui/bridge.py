@@ -161,9 +161,10 @@ class WebUIBridge(QObject):
         try:
             import orjson
 
-            quoted = orjson.dumps(orjson.dumps(batch).decode()).decode()
+            # 外层是单个长字符串，标准库转义避免为最坏情况预留数倍输出缓冲。
+            quoted = json.dumps(orjson.dumps(batch).decode(), ensure_ascii=False)
             quoted = quoted.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
         except (ImportError, TypeError):
             # 历史数据中可能有孤立代理项、超大整数，沿用兼容编码。
             quoted = json.dumps(json.dumps(batch, ensure_ascii=False, default=str))
-        self._page.run_js("window.__drifoxEvents && window.__drifoxEvents(JSON.parse(" + quoted + "))")
+        self._page.run_js(f"window.__drifoxEvents && window.__drifoxEvents(JSON.parse({quoted}))")

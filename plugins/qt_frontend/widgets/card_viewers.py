@@ -14775,6 +14775,7 @@ class PlainTextViewer(QWidget):
             old.hide()
             old.deleteLater()
             self._mention_object = None
+        self._mention_highlighter = None
         self.text_edit = LongMessageEdit(self) if long_text else QTextEdit(self)
         self.text_edit.setReadOnly(True)
         # [P0] 追加路径防 undo 栈膨胀：流式每 chunk 一次 insertText 会逐条入栈，
@@ -14818,6 +14819,13 @@ class PlainTextViewer(QWidget):
         from .bottom_input_area import _FILE_MENTION_TYPE
 
         doc.documentLayout().registerHandler(_FILE_MENTION_TYPE, self._ensure_mention_object())
+
+    def _prepare_mention_colors(self, text: str):
+        # 只挂到可见文档，不给普通消息、测量文档增加高亮器或查询提供者。
+        if self._mention_highlighter is None and (text.startswith("/") or "@" in text):
+            from .bottom_input_area import UserMentionHighlighter
+
+            self._mention_highlighter = UserMentionHighlighter(self.text_edit.document())
 
     def _fill_document(self, doc):
         """按当前内容重建文档：纯文本，或「文本 + 行内文件链接」分段"""
@@ -14890,6 +14898,8 @@ class PlainTextViewer(QWidget):
     def refresh_theme(self):
         """主题切换后刷新文本颜色"""
         self._apply_text_style()
+        if self._mention_highlighter is not None:
+            self._mention_highlighter.rehighlight()
         self._natural_measure = None
         self._settled_measure = None
         # [PERF] 字体/字号可能随主题设置变化 → 行数结论失效，清除“超高”缓存待重测
@@ -14897,6 +14907,7 @@ class PlainTextViewer(QWidget):
         self._stream_base_w = None  # 字体变化 → 折行/宽度结论失效，增量基线作废
 
     def append_chunk(self, text: str):
+        self._prepare_mention_colors(text)
         if isinstance(self.text_edit, LongMessageEdit):
             if self._text.endswith("\r") and text.startswith("\n"):
                 self.text_edit.append_source(text[1:])
@@ -15019,6 +15030,9 @@ class PlainTextViewer(QWidget):
         long_text = not segments and len(text) >= LONG_MESSAGE_CHARS
         if isinstance(self.text_edit, LongMessageEdit) != long_text:
             self._create_editor(long_text=long_text)
+        self._prepare_mention_colors(text)
+        if self._mention_highlighter is not None:
+            self._mention_highlighter.name_colors = None
         if isinstance(self.text_edit, LongMessageEdit):
             self.text_edit.set_source(text)
             self._schedule_update_height(immediate=True)

@@ -31,7 +31,9 @@ def test_full_message_log_read(store, style):  # noqa: F811
     original = _records(style, 3600)
     assert store.save_session({"session_id": style, "messages": original})
     conn = store._db._conn
-    head = message_log.revision(conn.execute("SELECT messages FROM sessions WHERE session_id=?", (style,)).fetchone()[0])
+    head = message_log.revision(
+        conn.execute("SELECT messages FROM sessions WHERE session_id=?", (style,)).fetchone()[0]
+    )
     wall = []
     for _ in range(12):
         start = perf_counter()

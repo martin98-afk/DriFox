@@ -216,12 +216,15 @@ class _ChatScrollBar(QScrollBar):
         painter.end()
 
 
+# 让间隔约 100 ms 的相邻两格重叠推进，避免每格之间停顿。
+_CHAT_WHEEL_MS = 160
+
+
 def install_chat_scrolling(area):
     # 必须在连接滚动信号前完成。原生条保留握点拖动、按页滚动与主题适配。
     area.setVerticalScrollBar(_ChatScrollBar(Qt.Vertical, area))
     area.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
-    # 整格滚轮约用 6 帧完成（60 Hz），短于滚动活跃窗口。
-    install_fast_wheel(area, native_scrollbar=True, smooth_ms=96)
+    install_fast_wheel(area, native_scrollbar=True, smooth_ms=_CHAT_WHEEL_MS, immediate_frame=True)
 
 
 class ChatMessageLayout(QVBoxLayout):
@@ -260,7 +263,10 @@ class ChatMessageLayout(QVBoxLayout):
     def widgets_near(self, lower, upper, placeholders):
         """只在长列表稳定滚动时监听占位几何，重排前移除，避免大量跨语言回调。"""
         widgets = self.message_widgets()
-        if not placeholders or len(placeholders) < 128 or not self.isEnabled() or not self.parentWidget().isVisible():
+        if not placeholders or len(placeholders) < 128 or not self.isEnabled():
+            return widgets
+        container = self.parentWidget()
+        if container is None or not container.isVisible():
             return widgets
         if self._span_ranges is not None and not self._span_ranges.valid:
             self._reset_ranges()

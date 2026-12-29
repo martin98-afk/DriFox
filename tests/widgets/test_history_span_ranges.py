@@ -36,7 +36,8 @@ def long_list(qtbot, qapp):
             assert win._install_batch_placeholder(i, 60 + (i % 7) * 11, i)
     area.show()
     qapp.processEvents()
-    assert area.verticalScrollBar().maximum() > 0
+    bar = area.verticalScrollBar()
+    assert bar is not None and bar.maximum() > 0
     return win
 
 
@@ -96,7 +97,7 @@ def test_resize_replace_reindex_and_release(long_list, monkeypatch, qapp):
     win._remove_placeholder_widget(old)
     assert win._install_batch_placeholder(0, 155, 0)
     del old
-    qapp.sendPostedEvents(None, QEvent.DeferredDelete)
+    qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     qapp.processEvents()
     gc.collect()
     assert old_ref() is None
