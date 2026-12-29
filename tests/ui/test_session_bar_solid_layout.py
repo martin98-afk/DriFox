@@ -240,12 +240,15 @@ def test_overlay_tracks_drafts_and_history(ui_app, qtbot, ui_capture):
 
 @pytest.mark.ui
 @pytest.mark.parametrize("long_reply", (False, True), ids=("fits", "overflows"))
-def test_wheel_over_long_question_reaches_reply_footer(ui_app, qtbot, ui_capture, long_reply):
+def test_wheel_over_long_question_reaches_reply_footer(ui_app, qtbot, ui_capture, long_reply, monkeypatch):
     """窄窗里长提问独立滚动，向下滚到尽头后，短回复和跨屏回复都能露出最后一行。"""
     from PyQt5.QtCore import Qt
     from PyQt5.QtGui import QWheelEvent
     from PyQt5.QtWidgets import QApplication
 
+    from plugins.qt_frontend.utils.motion import Animations
+
+    monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: True))
     chat = ui_app["chat_window"]
     win = chat.window()
     original = win.size()
@@ -271,7 +274,7 @@ def test_wheel_over_long_question_reaches_reply_footer(ui_app, qtbot, ui_capture
             angle,
             Qt.NoButton,
             Qt.NoModifier,
-            Qt.NoScrollPhase if notch else Qt.ScrollUpdate,
+            Qt.NoScrollPhase if notch else Qt.ScrollUpdate if delta else Qt.ScrollEnd,
             False,
         )
         QApplication.sendEvent(target, event)
@@ -306,8 +309,23 @@ def test_wheel_over_long_question_reaches_reply_footer(ui_app, qtbot, ui_capture
         qtbot.wait(80)
         wheel(edit.viewport(), -inner.maximum())
         assert inner.value() == inner.maximum() and outer.value() == 0
-        wheel(edit.viewport(), -5000)
-        qtbot.wait(100)
+        if long_reply:
+            wheel(edit.viewport(), -5000)
+        verify_end()
+
+        # 底部再下拉时只有消息移动，检查手势中的中间帧和松手后的准确落点。
+        end = outer.maximum()
+        y = last.mapTo(chat, QPoint()).y()
+        fixed = chat._session_bar.geometry(), chat._input_card.mapTo(chat, QPoint())
+        wheel(edit.viewport(), -80)
+        lifted = last.mapTo(chat, QPoint()).y()
+        assert 0 < y - lifted < 80
+        assert outer.value() == outer.maximum() == end
+        assert fixed == (chat._session_bar.geometry(), chat._input_card.mapTo(chat, QPoint()))
+        wheel(edit.viewport(), 0)
+        qtbot.waitUntil(lambda: lifted < last.mapTo(chat, QPoint()).y() < y)
+        qtbot.waitUntil(lambda: last.mapTo(chat, QPoint()).y() == y)
+        assert chat._is_view_at_bottom() and chat._should_follow_bottom()
         verify_end()
         if long_reply:
             assert outer._opacity > 0
