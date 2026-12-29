@@ -190,6 +190,42 @@ def wait_web(qtbot, pane):
 
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_first_show_loading_hint_hands_off_to_real_frame(bot, qtbot):
+    chat, side = bot.webview.Chat(), bot.webview.Sidebar()
+    for pane, width in ((chat, 780), (side, 280)):
+        qtbot.addWidget(pane)
+        pane.resize(width, 500)
+        assert pane.view is None  # 首显之前不启动额外的 Servo
+        pane.show()
+        hint = pane._loading_hint
+        assert hint is not None and not hint.isHidden()
+        qtbot.waitUntil(hint.isVisible, timeout=1000)
+        assert "正在加载" in hint.text()
+        # 空白帧或 loadFinished(True) 都不代表 CSS 内容已经可见。
+        pane.view.framePresented.emit()
+        pane._loading_navigation(True)
+        assert pane._loading_hint is hint and hint.isVisible()
+        wait_web(qtbot, pane)
+        qtbot.waitUntil(lambda: pane._loading_hint is None, timeout=5000)
+        assert pane._presentation_ready
+        view = pane.view
+        pane.hide()
+        pane.show()
+        assert pane.view is view and pane._loading_hint is None
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_loading_hint_does_not_cover_native_navigation_error(bot, qtbot):
+    pane = bot.webview.Chat()
+    qtbot.addWidget(pane)
+    pane.resize(780, 500)
+    pane.show()
+    assert pane._loading_hint is not None
+    pane.view.loadFinished.emit(False)
+    assert pane._loading_hint is None and not pane._loading_timer.isActive()
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 def test_selection_and_cancel(bot, qtbot, monkeypatch):
     ready = threading.Event()
 

@@ -59,6 +59,26 @@ def test_height_calculation_can_outlive_page(qapp):
     SettingsWebPage._apply_height(page)
 
 
+def test_settings_loading_placeholder_explains_wait(qapp, monkeypatch):
+    from PyQt5.QtGui import QPaintEvent
+
+    from plugins.qt_frontend.widgets.cards.settings import web_settings_page
+
+    page = web_settings_page.SettingsWebPage({}, values_provider=dict, writers={}, defer_load=True)
+    page.resize(500, 320)
+    page._suspended = False
+    page._waiting_for_content = True
+    painter = MagicMock()
+    monkeypatch.setattr(web_settings_page, "QPainter", MagicMock(return_value=painter))
+    page.paintEvent(QPaintEvent(page.rect()))
+    assert painter.drawText.call_args.args[-1] == "正在加载设置…"
+    assert painter.drawRoundedRect.call_count == 9
+    painter.reset_mock()
+    page._waiting_for_content = False
+    page.paintEvent(QPaintEvent(page.rect()))
+    painter.drawText.assert_not_called()
+
+
 class TestWebHeightCap:
     """超长网页（外观主题墙实测 17019px）不得撑爆 Servo 表面。"""
 

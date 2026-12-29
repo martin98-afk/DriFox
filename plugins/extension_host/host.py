@@ -44,6 +44,7 @@ class _ReloadBatch:
     deadline: float = 0.0
     preparing: bool = False
     prepared: str | None = None
+    reprepared: str | None = None
     tool_edit: str | None = None
 
     def __bool__(self) -> bool:
@@ -1409,7 +1410,7 @@ class PluginHostService:
         # 只对实际改到 Python 源码的插件计数。随包源码和普通入口有独立的候选缓存，
         # 文档、资源或其它插件的大批安装不能让一次大模块编辑退回 Qt 线程编译。
         on_watcher = threading.current_thread() is self._plugin_watcher_thread
-        from .loaders.batch_preflight import collect, needs_queue, prepare_group
+        from .loaders.batch_preflight import collect, needs_queue, needs_source_queue, prepare_group
 
         queued = False
         if on_watcher:
@@ -1428,6 +1429,8 @@ class PluginHostService:
                 # 按文件而非插件数分配候选名额，避免多入口插件挤出前面插件的候选。
                 count = sum(kind != 3 and str(path).endswith(".py") for c in components for kind, path in group[c])
                 defer = queued and bool(components - {"services", "__manifest__"})
+                if system_source and stop is not None and root is not None:
+                    defer |= needs_source_queue(group["services"])
                 if count and not defer and (count <= remaining[system_source] or remaining[system_source] == 8):
                     remaining[system_source] = max(0, remaining[system_source] - count)
                     if prepare_group(name, root, components, group):
@@ -1767,11 +1770,20 @@ class PluginHostService:
         return group
 
     def _prepare_batch_target(self, batch, name):
-        """保留队首以合并新保存。每个目标最多等待一次，避免持续保存饿死后续插件。"""
+        """保留队首以合并新保存。一般准备一次，随包源码最多补准备一次，避免饿死后续插件。"""
         job = self.__dict__.get("_pending_preflight", {}).pop(name, None)
         if batch.prepared == name:
             batch.prepared = None
-            return False
+            # 仅随包源码允许一次补准备：保存发生在预编译期间时，
+            # 不让新版大文件的 AST 分析退回主线程；上限保证其它插件不会饿死。
+            from drifox_zero.distribution import bundled
+
+            if not job or "services" not in job[1] or name not in bundled() or batch.reprepared == name:
+                batch.reprepared = None
+                return False
+            batch.reprepared = name
+        else:
+            batch.reprepared = None
         if not job:
             return False
         from .loaders.batch_preflight import BatchCompiler
@@ -1793,6 +1805,15 @@ class PluginHostService:
                 files.pop("services", None)
                 if not files:
                     return False
+            if "services" in files:
+                from drifox_zero.distribution import bundled
+                from .loaders.tool_preflight import _MAX_BATCH_FILES
+
+                if name in bundled() and (pending := self.__dict__.get("_pending_source_paths", {}).get(name)):
+                    # 同一插件的单文件通知可能已在监听线程准备，合并后需使用最新版本、
+                    # 同一基线。目录/清单仍由现有加载路径检查。
+                    paths = files["services"] | {str(p) for p in pending if p.suffix == ".py"}
+                    files["services"] = set(sorted(paths)[:_MAX_BATCH_FILES])
             compiler = self.__dict__.get("_batch_compiler")
             if compiler is None:
                 compiler = self._batch_compiler = BatchCompiler()
@@ -2526,7 +2547,7 @@ class PluginHostService:
                     # 0 个智能体是成功的空集；广播附带的 hooks/commands 位并非加载回执。
                     ok = outcome is not False and outcome is not None
                     retained = not ok and self._component_registered(work.name, comp) is True
-                    runtime.finish(comp, token, ok, error=ctx.error, retained=retained)
+                    runtime.finish(comp, token, ok, error=ctx.error, retained=retained, diagnostic=ctx.diagnostic)
                 else:
                     runtime.retire(comp, self._cleanup_error(ctx, outcome))
             work.result[comp] = (outcome or 0) if comp == "agents" else bool(outcome)

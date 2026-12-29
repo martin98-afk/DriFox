@@ -12,6 +12,18 @@ try { localStorage.getItem("test"); } catch {
 }
 window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSections, drawer, chatSearch, newChat, markdown, mentionMarkup, readable, transcriptNavigation, select, refresh, render, invoke, contextAction, notice, getState, getSelection, ready}) {
   const side = window.driSide;
+  // mount 在所有样式表落地前隐藏容器。桥就绪或 loadFinished 都不代表可见内容已绘制。
+  const container = app.parentElement;
+  const visible = () => {
+    if (container.style.visibility === "hidden" || !container.getClientRects().length) return;
+    observer.disconnect();
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      window.pluginBridge.invoke("drifox.presentation").catch(() => {});
+    }));
+  };
+  const observer = new MutationObserver(visible);
+  observer.observe(container, { attributes: true, attributeFilter: ["style"] });
+  visible();
   if (!side) installBotSelects(app, shadow, icon);
   const byId = id => shadow.getElementById(id);
   const css = document.createElement("style");

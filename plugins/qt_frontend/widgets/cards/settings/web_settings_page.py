@@ -458,6 +458,10 @@ class SettingsWebPage(QWidget):
         ink = QColor("#ffffff" if _is_dark() else "#0f172a")
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
+        # 骨架不表示空页，直接说明正在加载；文字仍走原来的首帧交接。
+        ink.setAlpha(170)
+        painter.setPen(ink)
+        painter.drawText(QRect(16, 0, self.width() - 32, 30), Qt.AlignLeft | Qt.AlignVCenter, "正在加载设置…")
         painter.setPen(Qt.NoPen)
         for i, y in enumerate((34, 114, 194)):
             ink.setAlpha(13)

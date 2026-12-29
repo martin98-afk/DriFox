@@ -197,3 +197,78 @@ def test_headless_cli_im_and_independent_clients():
     assert result["context"]
     assert all(result[key] for key in ("http", "auth", "stdio", "reconnected", "resumed", "cancelled", "cli", "im", "subagent", "mailbox"))
     assert result["question"] and result["permissions"] == 2 and result["text_only"]
+
+
+def test_http_gateway_client_disconnect_releases_slot_without_error(monkeypatch):
+    import socket
+    import struct
+    import threading
+    from http.client import HTTPConnection
+
+    transport = import_module("plugins.frontend-gateway.services.transport")
+    entered, release, completed = (threading.Event() for _ in range(3))
+    token = b"local-test-token-" + b"x" * 32
+
+    def exchange(line):
+        request = json.loads(line)
+        if request["id"] == 1:
+            entered.set()
+            assert release.wait(5)
+            # A large response ensures the closed TCP connection is observed.
+            return b"x" * (1024 * 1024)
+        return json.dumps({"id": request["id"], "result": {"ok": True}}).encode()
+
+    errors = []
+    with transport._LocalServer(0, SimpleNamespace(exchange=exchange), token) as server:
+        monkeypatch.setattr(server, "handle_error", lambda *args: errors.append(sys.exception()))
+        original = server.process_request_thread
+
+        def process_request_thread(*args):
+            try:
+                original(*args)
+            finally:
+                completed.set()
+
+        monkeypatch.setattr(server, "process_request_thread", process_request_thread)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        port = server.server_port
+        try:
+            body = b'{"id":1}'
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
+                client.sendall(
+                    b"POST /v1 HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+                    + b"Authorization: Bearer " + token + b"\r\nContent-Length: "
+                    + str(len(body)).encode() + b"\r\n\r\n" + body
+                )
+                assert entered.wait(5)
+                # Abortive close, matching an interrupted browser transport on TCP.
+                linger = struct.pack("hh" if sys.platform == "win32" else "ii", 1, 0)
+                client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
+            release.set()
+            assert completed.wait(5)
+            assert not errors, errors
+            # All 32 slots are again available; the next HTTP client can proceed normally.
+            acquired = []
+            try:
+                acquired = [server.slots.acquire(False) for _ in range(32)]
+                assert all(acquired)
+            finally:
+                for item in acquired:
+                    if item:
+                        server.slots.release()
+            next_client = HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                next_client.request(
+                    "POST", "/v1", body=b'{"id":2}',
+                    headers={"Content-Type": "application/json", "Authorization": "Bearer " + token.decode()},
+                )
+                with next_client.getresponse() as response:
+                    assert response.status == 200
+                    assert json.load(response) == {"id": 2, "result": {"ok": True}}
+            finally:
+                next_client.close()
+        finally:
+            release.set()
+            server.shutdown()
+            worker.join(5)

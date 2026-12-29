@@ -5,7 +5,7 @@ from functools import lru_cache
 from html import escape
 from pathlib import Path
 
-from PyQt5.QtCore import QObject, QUrl, pyqtSlot
+from PyQt5.QtCore import QEvent, QObject, Qt, QTimer, QUrl, pyqtSlot
 from PyQt5.QtGui import QCursor, QGuiApplication
 from PyQt5.QtWebChannel import QWebChannel
 from PyQt5.QtWidgets import (
@@ -141,6 +141,9 @@ class Bridge(QObject):
                     else:
                         QToolTip.hideText()
                 result = True
+            elif channel == "drifox.presentation":
+                self.pane.presentation_ready()
+                result = True
             elif channel == "drifox.copy":
                 clipboard = QGuiApplication.clipboard()
                 if not clipboard:
@@ -173,6 +176,11 @@ class Pane(QWidget):
         self.compact = False
         self.view = None
         self.approval = None
+        self._loading_hint = None
+        self._presentation_ready = False
+        self._loading_timer = QTimer(self)
+        self._loading_timer.setSingleShot(True)
+        self._loading_timer.timeout.connect(self._loading_timeout)
         self.layout_box = QVBoxLayout(self)
         self.layout_box.setSpacing(0)
         self.layout_box.setContentsMargins(0, 0, 0, 0)
@@ -216,6 +224,7 @@ class Pane(QWidget):
         self.channel.registerObject("piBot", self.bridge)
         view.page().setWebChannel(self.channel)
         self._appearance = self.theme()
+        self._show_loading_hint()
         config = json.dumps(
             dict(driSide=self.side, driVisible=True, driTheme=self._appearance, driCompact=self.compact)
         )
@@ -228,6 +237,68 @@ class Pane(QWidget):
         )
         view.setHtml(html, QUrl.fromLocalFile(str(WEB) + "/"))
         self.sync_approval()
+
+    def _show_loading_hint(self):
+        # 原生占位不依赖网页脚本或 Servo 首帧，也不建立额外 WebView。
+        hint = self._loading_hint = QLabel(
+            "正在加载智能体列表…" if self.side else "正在加载 Bot 对话…", self.view
+        )
+        hint.setObjectName("botLoadingHint")
+        hint.setAlignment(Qt.AlignCenter)
+        hint.setWordWrap(True)
+        hint.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        hint.setGeometry(self.view.rect())
+        self._recolor_loading_hint()
+        hint.raise_()
+        hint.show()
+        self.view.installEventFilter(self)
+        self.view.framePresented.connect(self._loading_frame)
+        self.view.loadFinished.connect(self._loading_navigation)
+        self._loading_timer.start(8000)
+
+    def _recolor_loading_hint(self):
+        if self._loading_hint is not None:
+            ink = self._appearance[self._appearance["base"]]["text"]
+            self._loading_hint.setStyleSheet(f"color: {ink}; background: transparent;")
+
+    def eventFilter(self, obj, event):
+        if obj is self.view and event.type() == QEvent.Resize and self._loading_hint is not None:
+            self._loading_hint.setGeometry(obj.rect())
+        return super().eventFilter(obj, event)
+
+    def presentation_ready(self):
+        """网页的样式已可见；等合成回执再让出原生占位。"""
+        if self._loading_hint is None or self.c.closed or self._presentation_ready:
+            return
+        self._presentation_ready = True
+        # 静态页可能已先于桥回执送达最终画面，此后不再发帧。
+        self._loading_timer.start(500)
+
+    def _loading_frame(self):
+        if self._presentation_ready:
+            self._finish_loading_hint()
+
+    def _loading_navigation(self, ok):
+        if not ok:
+            # 让 Servo 自己的错误页露出来，不把失败伪装为持续加载。
+            self._finish_loading_hint()
+
+    def _loading_timeout(self):
+        if self._presentation_ready:
+            self._finish_loading_hint()
+        elif self._loading_hint is not None:
+            self._loading_hint.setText("加载时间较长，请稍候…")
+
+    def _finish_loading_hint(self):
+        hint, self._loading_hint = self._loading_hint, None
+        if hint is None:
+            return
+        self._loading_timer.stop()
+        self.view.removeEventFilter(self)
+        self.view.framePresented.disconnect(self._loading_frame)
+        self.view.loadFinished.disconnect(self._loading_navigation)
+        hint.hide()
+        hint.deleteLater()
 
     def hideEvent(self, a0):
         if not self.side:
@@ -256,6 +327,7 @@ class Pane(QWidget):
         appearance = self.theme()
         if getattr(self, "_appearance", None) != appearance:
             self._appearance = appearance
+            self._recolor_loading_hint()
             self.emit_web("theme", appearance)
             if self.approval:
                 self.approval.recolor(appearance)

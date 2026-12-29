@@ -32,6 +32,19 @@ def needs_queue(groups):
     return False
 
 
+def needs_source_queue(events):
+    """复杂随包源码批次在宿主合并保存后准备，单文件仍使用监听线程快速路径。"""
+    sizes = []
+    for kind, path in events:
+        if kind == 3 or not str(path).endswith(".py"):
+            continue
+        try:
+            sizes.append(Path(path).lstat().st_size)
+        except OSError:
+            continue
+    return len(sizes) > 1 and sum(sizes) >= 256 * 1024
+
+
 def collect(root: Path, group, components):
     """每个目标只携带少量源码路径。目录和安装产物不进编译队列。"""
     from .tool_preflight import _MAX_BATCH_FILES
