@@ -8,8 +8,8 @@
 
 ## 边界行为
 
-滚到顶/底时返回 False 让事件继续冒泡，不吞掉外层容器（卡片套卡片、WebView 内外
-路由、消息卡把滚轮转给聊天区）已有的滚轮链路。
+纵向滚到边界时优先转交同一窗口的外层滚动区。到达最外层才做阻尼回弹。
+横向手势和专用控件仍由各自的滚动逻辑裁决。
 
 ## 触控板（pixelDelta）
 
@@ -27,7 +27,9 @@ import time
 from collections import deque
 
 from PyQt5.QtCore import QElapsedTimer, QEvent, QObject, Qt, QTimer
-from PyQt5.QtWidgets import QAbstractItemView, QAbstractScrollArea, QApplication
+from PyQt5.QtWidgets import (
+    QAbstractItemView, QAbstractScrollArea, QApplication, QHeaderView, QPlainTextEdit, QScrollArea, QTextEdit,
+)
 
 _DEFAULT_STEP_RATIO = 1.5
 _DEFAULT_ACCEL_WINDOW_MS = 500
@@ -80,6 +82,20 @@ def _can_step(bar, value_delta: int) -> bool:
     return True
 
 
+def ensure_wheel_filter(area):
+    """普通 Qt 滚动区首次收到滚轮时接入；自定义滚轮、缩放画布和横向页签保留原处理。"""
+    flt = getattr(area, _INSTALLED_ATTR, None)
+    if flt is not None:
+        return flt
+    if not isinstance(area, (QScrollArea, QAbstractItemView, QTextEdit, QPlainTextEdit)) or isinstance(area, QHeaderView):
+        return None
+    bar = area.verticalScrollBar()
+    if bar is None or bar.maximum() <= bar.minimum() or hasattr(type(area).wheelEvent, "__code__"):
+        return None
+    install_fast_wheel(area, native_scrollbar=False)
+    return getattr(area, _INSTALLED_ATTR, None)
+
+
 def scroll_wheel_to(area: QAbstractScrollArea, event) -> bool:
     """把 wheel 事件交给 area 已装的接管器；未装则回退 Qt 原生。
 
@@ -89,7 +105,7 @@ def scroll_wheel_to(area: QAbstractScrollArea, event) -> bool:
     Returns:
         True = 已消费（调用方应 accept），False = 未消费。
     """
-    flt = getattr(area, _INSTALLED_ATTR, None)
+    flt = ensure_wheel_filter(area)
     if isinstance(flt, _FastWheelFilter):
         try:
             return flt.handle_wheel(event)
@@ -149,6 +165,8 @@ class _FastWheelFilter(QObject):
         self._elapsed = QElapsedTimer()
         self._anim_bar = None
         self._anim_target: int | None = None
+        self._elastic = None
+        self._line_remainder = 0
         self._anim_start = 0
         self._last_set: int | None = None
         # 在位移上取整，避免绝对坐标向下取整造成正反滚动偏移。
@@ -161,6 +179,8 @@ class _FastWheelFilter(QObject):
             kind = a1.type()
             if kind == QEvent.Type.Wheel:
                 return self.handle_wheel(a1)
+            if kind in (QEvent.Type.Hide, QEvent.Type.Resize) and self._elastic is not None:
+                self._elastic.cancel()
             if kind == QEvent.Type.Hide:
                 self._frac = 0.0
                 if self._anim_bar is not None:
@@ -179,6 +199,38 @@ class _FastWheelFilter(QObject):
             return self._area.horizontalScrollBar(), dx, False
         return vertical, dy, True
 
+    def _edge_wheel(self, event, bar, delta, precise):
+        area = self._area
+        if not isinstance(area, QAbstractScrollArea) or not area.isVisible() or bar.isSliderDown():
+            return False
+        # 嵌套编辑器和长提问到头时先找外层，弹窗不可穿透到背后的主窗口。
+        parent = area
+        while not parent.isWindow():
+            parent = parent.parentWidget()
+            if parent is None:
+                break
+            if isinstance(parent, QAbstractScrollArea) and (
+                parent.verticalScrollBar().maximum() > 0 or parent.__dict__.get("_stretch_short_chat")
+            ):
+                return scroll_wheel_to(parent, event)
+
+        if not delta:
+            # ScrollEnd 常是零位移。若气泡已转交外层，松手也要传给同一层。
+            return self._elastic is not None and self._elastic.handle(event, delta, precise)
+        if bar.maximum() <= bar.minimum() and not (delta < 0 and area.__dict__.get("_stretch_short_chat")):
+            return False
+        if event.buttons() or event.modifiers():
+            return False
+        from .motion import Animations
+
+        if not Animations.motion_enabled():
+            return False
+        if self._elastic is None:
+            from .scroll_elasticity import ScrollElasticity
+
+            self._elastic = ScrollElasticity(area)
+        return self._elastic.handle(event, delta, precise)
+
     def handle_wheel(self, event) -> bool:
         """消费一个 wheel 事件；True = 已滚动并 accept，False = 放行。
 
@@ -186,6 +238,8 @@ class _FastWheelFilter(QObject):
         滚轮守卫）共用：直接调 ``area.wheelEvent()`` 会绕过 eventFilter，
         触控板像素路径就失效了。
         """
+        if event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier):
+            return False
         # 任何到达接管器的 wheel 都是真实用户输入（无论下面是否消费成功）。
         # 必须在 setValue 之前调用：宿主靠这个时间窗判定随后的 valueChanged
         # 是用户意图（away 置位）而非程序滚动。
@@ -202,6 +256,20 @@ class _FastWheelFilter(QObject):
         except RuntimeError:
             return False  # area 已销毁
 
+        if vertical and bar is not None:
+            if self._elastic is not None and delta:
+                delta = self._elastic.unwind(delta, precise)
+                if not delta:
+                    event.accept()
+                    return True
+            ending = not delta and event.phase() == Qt.ScrollPhase.ScrollEnd
+            if ending or (delta and not _can_step(bar, -delta)):
+                self._frac = self._line_remainder = 0
+                if self._edge_wheel(event, bar, delta, precise):
+                    event.accept()
+                    return True
+                return False
+
         # 触控板/高精度指针：pixelDelta 1:1 跟手（正 delta = 内容下移 = value 减）
         if precise:
             self._frac = 0.0
@@ -210,6 +278,14 @@ class _FastWheelFilter(QObject):
             move = -delta
             if move and bar is not None and _can_step(bar, move):
                 mark_scroll_activity()
+                if vertical and isinstance(self._area, QPlainTextEdit):
+                    # QPlainTextEdit 的滚动值按可见行计数，直接写入像素会放大十几倍。
+                    if self._line_remainder * move < 0:
+                        self._line_remainder = 0
+                    self._line_remainder += move
+                    height = max(1, self._area.fontMetrics().lineSpacing())
+                    move = int(self._line_remainder / height)
+                    self._line_remainder -= move * height
                 bar.setValue(bar.value() + move)
                 event.accept()
                 return True
@@ -217,6 +293,7 @@ class _FastWheelFilter(QObject):
 
         if not delta:
             return False
+        self._line_remainder = 0
 
         fine = abs(delta) % _WHEEL_NOTCH != 0
         if fine != self._frac_fine or self._frac_vertical != vertical:

@@ -49,6 +49,7 @@ from ..dependencies import startup_probe
 from ..dependencies import base_settings
 from ..utils.design_tokens import Animations, Colors, font_size_css
 from ..utils.motion import retarget
+from ..utils.scroll_tuning import scroll_wheel_to
 from .slide_tab_animator import tab_slide_distance
 from ..utils.theme_manager import theme_manager
 from ..utils.appearance import get_font_family_css, get_unified_font
@@ -9200,16 +9201,14 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if win is not None:
             area = getattr(win, "chat_scroll_area", None)
             if area is not None and area.isVisible():
-                area.wheelEvent(event)
-                return True
+                return scroll_wheel_to(area, event)
         # 回退：当前内容（对话区/覆盖层）下第一个可见滚动区域
         root = self._content_stack.currentWidget()
         if root is None:
             return False
         for child in root.findChildren(QAbstractScrollArea):
             if child.isVisible():
-                child.wheelEvent(event)
-                return True
+                return scroll_wheel_to(child, event)
         return False
 
     def _sync_chat_wrapper_width(self):

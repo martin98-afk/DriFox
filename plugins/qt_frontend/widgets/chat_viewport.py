@@ -97,6 +97,7 @@ class ChatViewport(QWidgetItem):
             return
         root = host.layout()
         scrollbar = host.chat_scroll_area.verticalScrollBar()
+        host.chat_scroll_area._stretch_short_chat = not active
         self._gutter = 0 if active else scrollbar.sizeHint().width()
         margins = root.contentsMargins()
         margins.setRight(self._right_margin + self._gutter)
