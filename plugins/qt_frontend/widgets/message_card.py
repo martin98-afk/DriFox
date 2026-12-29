@@ -2720,8 +2720,11 @@ class MessageCard(SimpleCardWidget):
         self.viewer = PlainTextViewer(self._viewer_container, initial_cap=width - 24 if width else None)
         self.viewer.contentHeightChanged.connect(self._update_height)
         self._viewer_layout.addWidget(self.viewer)
-        if getattr(self, "_viewer_pending_text", None):
-            self.viewer.set_text(self._viewer_pending_text)
+        if width and self.viewer.text_edit is not None:
+            # 先应用聊天字体，否则首次测量用的是系统默认字体，显示后气泡还会变宽或跳高。
+            self.viewer.text_edit.ensurePolished()
+        if pending := getattr(self, "_viewer_pending_text", None):
+            self.viewer.set_text(pending)
             self._viewer_pending_text = None
 
     def _setup_ui(self):

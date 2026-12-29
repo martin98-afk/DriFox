@@ -223,9 +223,9 @@ class TestL1HeightCommitBatch:
         paints = []
 
         class Counter(QObject):
-            def eventFilter(self, obj, event):
-                if event.type() == QEvent.Type.Paint:
-                    paints.append(obj)
+            def eventFilter(self, a0, a1):
+                if a1 is not None and a1.type() == QEvent.Type.Paint:
+                    paints.append(a0)
                 return False
 
         counter = Counter()

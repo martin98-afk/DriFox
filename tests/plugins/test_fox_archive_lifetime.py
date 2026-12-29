@@ -88,3 +88,35 @@ def test_cannot_open_archive_does_not_block_chat_or_poison_next_turn(driver, tmp
         assert turn.done and path not in module["_archives"]
     with module["_archive"](path) as recovered:
         assert recovered.previous("test-session") == ""
+
+
+def test_failed_archive_initialization_closes_new_connection(driver, tmp_path, monkeypatch):
+    module = driver.run.__func__.__globals__
+    acquire = module["_archive"]
+    path = tmp_path / "unavailable.sqlite3"
+    opened = []
+    connect = sqlite3.connect
+
+    class FailingConnection(sqlite3.Connection):
+        def execute(self, sql, *args, **kwargs):
+            if "CREATE TABLE" in sql:
+                raise sqlite3.OperationalError("模拟建表失败")
+            return super().execute(sql, *args, **kwargs)
+
+    def fail_schema(*args, **kwargs):
+        conn = connect(*args, **kwargs, factory=FailingConnection)
+        opened.append(conn)
+        return conn
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", fail_schema)
+        # 工作线程的异常可能由 Future 保留，关闭连接不应依赖异常和调用栈被回收。
+        with pytest.raises(sqlite3.OperationalError, match="模拟建表失败") as failure, acquire(path):
+            pytest.fail("初始化失败不应发布新连接")
+    assert failure.value.__traceback__ is not None
+    assert path not in module["_archives"]
+    (conn,) = opened
+    with pytest.raises(sqlite3.ProgrammingError):
+        conn.execute("SELECT 1")
+    with acquire(path) as journal:
+        assert journal.previous("session") == ""

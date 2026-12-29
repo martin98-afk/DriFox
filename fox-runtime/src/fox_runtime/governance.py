@@ -124,6 +124,14 @@ class RunJournal:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.lock = RLock()
         self.db = sqlite3.connect(path, timeout=0.25, check_same_thread=False)
+        try:
+            self._initialize()
+        except BaseException:
+            # 后台任务可能长期持有异常及其栈帧，初始化失败时立即释放文件句柄。
+            self.db.close()
+            raise
+
+    def _initialize(self) -> None:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")
         self.db.execute(

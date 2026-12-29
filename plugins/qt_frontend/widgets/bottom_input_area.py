@@ -4788,8 +4788,17 @@ class FileMentionObject(QObject, QTextObjectInterface):
         if cached is None:
             name = path.title if isinstance(path, SessionLink) else _mention_basename(path) or path or "?"
             text = self._display_name(name, self._fm, self._available)
-            width = self._inset + math.ceil(self._fm.horizontalAdvance(text))
-            cached = self._sizes[path] = (QSizeF(width, self._height), text)
+            advance = math.ceil(self._fm.horizontalAdvance(text))
+            if self._available is not None and advance > self._available:
+                # 字体回退时 Qt 可能用三个点替代省略号，结果比指定宽度还宽。
+                # 只在首次测量时校正，避免缩窄窗口后链接反复撑出水平滚动条。
+                budget = max(0, 2 * self._available - advance - math.ceil(self._fm.averageCharWidth()))
+                text = self._fm.elidedText(name, Qt.TextElideMode.ElideMiddle, budget)
+                advance = math.ceil(self._fm.horizontalAdvance(text))
+                if advance > self._available:
+                    text = "…" if self._fm.horizontalAdvance("…") <= self._available else ""
+                    advance = math.ceil(self._fm.horizontalAdvance(text))
+            cached = self._sizes[path] = (QSizeF(self._inset + advance, self._height), text)
         return cached
 
     def intrinsicSize(self, doc, posInDocument, format) -> QSizeF:  # noqa: A002

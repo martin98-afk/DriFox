@@ -138,10 +138,13 @@ def set_anchored_value(area: QAbstractScrollArea, value: int) -> None:
 
 
 def cancel_wheel_animation(area: QAbstractScrollArea | None) -> None:
-    """切会话或跳转时即使新旧滚动值相同，也要撤销旧页面未走完的滚轮步长。"""
+    """切会话或跳转时，即使滚动值相同也要清除旧页面的滚轮步长与边缘拉伸。"""
     flt = getattr(area, _INSTALLED_ATTR, None)
-    if isinstance(flt, _FastWheelFilter) and flt._anim_bar is not None:
-        flt._stop_animation()
+    if isinstance(flt, _FastWheelFilter):
+        if flt._anim_bar is not None:
+            flt._stop_animation()
+        if flt._elastic is not None:
+            flt._elastic.cancel()
 
 
 def set_wheel_input_hook(area: QAbstractScrollArea, hook, *, with_event: bool = False) -> None:

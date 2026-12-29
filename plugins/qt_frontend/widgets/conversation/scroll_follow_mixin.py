@@ -840,7 +840,8 @@ class ScrollFollowMixin:
         self._prev_scroll_range = (_mn, _mx)
         if prev_range is not None and _mx < prev_range[1]:
             try:
-                bar_now = self.chat_scroll_area.verticalScrollBar()
+                area = self.chat_scroll_area
+                bar_now = area.verticalScrollBar()
                 if bar_now is None:
                     return
                 value = bar_now.value()
@@ -851,7 +852,7 @@ class ScrollFollowMixin:
             reading = self.__dict__.get("_viewport_reading_anchor")
             if over > 0 or (over == 0 and wheel_up) or reading is not None:
                 try:
-                    viewport = self.chat_scroll_area.viewport()
+                    viewport = area.viewport()
                     viewport_h = viewport.height() if viewport is not None else 0
                 except (AttributeError, RuntimeError):
                     viewport_h = 0
@@ -893,7 +894,7 @@ class ScrollFollowMixin:
                     hold = not keep_gap and 0 < over <= max(600, viewport_h) and not follow
                     if keep_gap:
                         with self._programmatic_scroll():
-                            set_anchored_value(self.chat_scroll_area, _mx - gap)
+                            set_anchored_value(area, _mx - gap)
                     elif hold:
                         self._hold_viewport_on_shrink(over, value)
                     elif (

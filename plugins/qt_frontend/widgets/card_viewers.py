@@ -14986,13 +14986,16 @@ class PlainTextViewer(QWidget):
         # （CardWidget 透明背景）存在时，text_edit 样式表里的 QScrollBar 规则
         # 不生效（实测退回 19px 原生滚动条）。占位过宽 → 文档在残留视口宽下
         # 折行 → 溢出 → 滚动条自锁，气泡高度按无滚动条算却显示滚动条、文字被裁。
+        if self._scrollbar_styled:
+            self._style_scrollbar()
+
+    def _fit_long_rows(self):
+        # 空文档的默认行高可能与正文的回退字体不同，填入正文后再按实际行高留边。
         if isinstance(self.text_edit, LongMessageEdit):
             layout = self.layout()
             assert layout is not None
             margins = layout.contentsMargins()
             self.text_edit.fit_rows(self.MAX_HEIGHT - margins.top() - margins.bottom())
-        if self._scrollbar_styled:
-            self._style_scrollbar()
 
     def _style_scrollbar(self):
         if self.text_edit is None or (bar := self.text_edit.verticalScrollBar()) is None:
@@ -15012,6 +15015,7 @@ class PlainTextViewer(QWidget):
     def refresh_theme(self):
         """主题切换后刷新文本颜色"""
         self._apply_text_style()
+        self._fit_long_rows()
         if self._mention_highlighter is not None:
             self._mention_highlighter.rehighlight()
         self._natural_measure = None
@@ -15069,9 +15073,12 @@ class PlainTextViewer(QWidget):
         # 显示文档交给 QTextEdit 首次显示时排版，避免为临时窄宽排一遍全文。
         # 已定型的气泡即使暂时隐藏也要同步，防止滚动条翻转后增量高度使用旧宽度。
         if self._stream_base_w is not None or self.isVisible() or self._width_cap >= 100000:
-            vp_width = self.text_edit.viewport().width()
-            if vp_width > 0:
-                self.text_edit.document().setTextWidth(vp_width)
+            edit = self.text_edit
+            if edit is None:
+                return
+            viewport, doc = edit.viewport(), edit.document()
+            if viewport is not None and doc is not None and viewport.width() > 0:
+                doc.setTextWidth(viewport.width())
         self._schedule_update_height(incremental=True)
 
     def finish_streaming(self, keep_dock: bool = False, immediate: bool = True):
@@ -15151,6 +15158,7 @@ class PlainTextViewer(QWidget):
             self._mention_highlighter.name_colors = None
         if isinstance(self.text_edit, LongMessageEdit):
             self.text_edit.set_source(text)
+            self._fit_long_rows()
             self._schedule_update_height(immediate=True)
             return
         assert self.text_edit is not None

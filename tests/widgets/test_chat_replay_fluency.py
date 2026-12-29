@@ -81,12 +81,17 @@ def test_user_bubble_measures_at_viewport_width(qtbot, qapp, monkeypatch, index)
     text = "这是一段需要自动换行的长提问 🦊 0123456789 " * 120
     card = OpenAIChatToolWindow._append_user_message(host, text, user_round_index=index, scroll=False)
     viewer = card.viewer
+    assert isinstance(viewer, PlainTextViewer)
     assert widths == [viewer._width_cap] and 0 < widths[0] < area.width()
     qapp.processEvents()
     edit = viewer.text_edit
-    assert edit.toPlainText() == text
-    assert edit.document().textWidth() == edit.viewport().width()
-    assert edit.verticalScrollBar().value() == 0 < edit.verticalScrollBar().maximum()
+    assert edit is not None and edit.toPlainText() == text
+    doc, viewport, bar = edit.document(), edit.viewport(), edit.verticalScrollBar()
+    assert doc is not None and viewport is not None and doc.textWidth() == viewport.width()
+    assert bar is not None and bar.value() == 0 < bar.maximum()
+    # 显示后字体和宽度已经落定，延时检查不应再排版一次。
+    viewer._do_resize_update()
+    assert widths == [viewer._width_cap]
 
 
 @pytest.fixture

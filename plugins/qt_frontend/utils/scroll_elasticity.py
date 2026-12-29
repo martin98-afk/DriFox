@@ -5,8 +5,8 @@ from math import exp
 from time import perf_counter
 
 from PyQt5 import sip
-from PyQt5.QtCore import QObject, QRect, Qt, QTimer
-from PyQt5.QtGui import QRegion
+from PyQt5.QtCore import QEvent, QObject, QRect, Qt, QTimer
+from PyQt5.QtGui import QMoveEvent, QRegion
 from PyQt5.QtWidgets import QScrollArea, QTableView, QWidget
 
 from .motion import Animations
@@ -133,6 +133,7 @@ class ScrollElasticity(_ScrollMotion):
         # 内容，沿用 Qt 的 overshoot 方式移动 viewport，表头和滚动条留在原位。
         target = self._area.widget() if isinstance(self._area, QScrollArea) else self._area.viewport()
         if target is None:
+            self._offset = 0.0
             return
         if not self._offset:
             self._origin = target.y()
@@ -149,6 +150,11 @@ class ScrollElasticity(_ScrollMotion):
                 self._backdrop.show()
         previous = self._offset
         self._offset = offset
+        if isinstance(self._area, QScrollArea):
+            if offset and not previous:
+                target.installEventFilter(self)
+            elif previous and not offset:
+                target.removeEventFilter(self)
         if offset and round(previous) == round(offset) and target.y() == self._origin + round(offset):
             return
         target.move(target.x(), self._origin + round(offset))
@@ -158,6 +164,28 @@ class ScrollElasticity(_ScrollMotion):
                 labels.move(labels.x(), round(offset))
         if not offset and self._backdrop is not None:
             self._backdrop.hide()
+
+    def eventFilter(self, a0, a1):
+        # QScrollArea 在 LayoutRequest 中会按滚动条的值把内容移回原点。
+        # 拉伸期间同一帧内补回偏移，只把纠正后的 Move 传给历史预取和回收逻辑。
+        if a1 is None or not isinstance(a0, QWidget) or sip.isdeleted(self._area):
+            return False
+        if a1.type() in (QEvent.Type.Hide, QEvent.Type.ParentAboutToChange):
+            self.cancel()
+            a0.removeEventFilter(self)
+        elif (
+            isinstance(a1, QMoveEvent)
+            and (shift := round(self._offset))
+            and a1.oldPos().y() == self._origin + shift
+            and a0.y() == self._origin
+            and not sip.isdeleted(self._bar)
+            and self._bar.value() == self._start_value
+            and self._area.widget() is a0
+        ):
+            # 新位置必定不等于原点，嵌套的移动事件不会再次进入这里。
+            a0.move(a0.x(), self._origin + shift)
+            return True
+        return False
 
     def viewport_moved(self, y):
         # Qt 在首次切换像素模式、显示底色层时会将视口重新排回原位。

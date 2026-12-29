@@ -75,6 +75,7 @@ def test_history_snapshot_rpc(monkeypatch, tmp_path):
     page._data()
     for method in ("filter_project", "switch_tab", "data"):
         times = []
+        reply = ""
         for i in range(13):
             if method == "switch_tab":
                 page._tab = "archived"

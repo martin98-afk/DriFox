@@ -1438,6 +1438,7 @@ def test_wheel_keeps_remaining_distance_when_earlier_reply_reflows(qtbot, monkey
     wheel = area._drifox_fast_wheel_filter
     wheel._elapsed = MagicMock()
     bar = area.verticalScrollBar()
+    assert bar is not None
     bar.setValue(card.y() + 300)
     wheel._elapsed.elapsed.return_value = 0
     wheel._scroll_by(bar, -120)
@@ -1468,6 +1469,7 @@ def test_explicit_navigation_cancels_wheel_at_same_position(qtbot, monkeypatch, 
     win = _make_window(chat_scroll_area=area, _scroll_bottom_timer=MagicMock(), _release_viewport_hold=MagicMock())
     install_fast_wheel(area, native_scrollbar=False, smooth_ms=160)
     bar = area.verticalScrollBar()
+    assert bar is not None
     bar.setRange(0, 2000)
     bar.setValue(800)
     wheel = area._drifox_fast_wheel_filter
