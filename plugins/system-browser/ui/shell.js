@@ -190,6 +190,31 @@ function recordButton(row,kind) {
   b.title=failed ? "重新下载 · "+row.url : detail;
   return b;
 }
+function selectRecord(e,input,openSingle=false){
+  if(e.isComposing || e.keyCode===229 || !["ArrowDown","ArrowUp","Enter"].includes(e.key))return false;
+  const items=Array.from(panel.querySelectorAll(".item"));
+  const selected=panel.querySelector(".key-active");
+  if(items.length && (e.key==="ArrowDown" || e.key==="ArrowUp")){
+    e.preventDefault();
+    const down=e.key==="ArrowDown";
+    const index=selected ? items.indexOf(selected)+(down?1:-1) : down?0:items.length-1;
+    const next=items[(index+items.length)%items.length];
+    if(selected)selected.classList.remove("key-active");
+    next.classList.add("key-active");
+    input.setAttribute("aria-activedescendant",next.id);
+    const rect=next.getBoundingClientRect(), bounds=panel.getBoundingClientRect();
+    if(rect.top<bounds.top)panel.scrollTop+=rect.top-bounds.top-4;
+    else if(rect.bottom>bounds.bottom)panel.scrollTop+=rect.bottom-bounds.bottom+4;
+    return true;
+  }
+  const target=selected || (openSingle && items.length===1 && input.value.trim() ? items[0] : null);
+  if(e.key==="Enter" && target){
+    e.preventDefault();
+    target.click();
+    return true;
+  }
+  return false;
+}
 function renderRecords(kind){
   const names={history:"历史记录",downloads:"下载管理"};
   const previous=$("filter");
@@ -203,6 +228,10 @@ function renderRecords(kind){
   filter.value=prev;
   const label=kind==="downloads"?"下载记录":"历史记录";
   filter.placeholder="筛选"+label;
+  if(kind==="history"){
+    filter.placeholder+=" · ↑↓ 选择，回车打开";
+    filter.onkeydown=e=>{selectRecord(e,filter,true);};
+  }
   filter.setAttribute("aria-label",filter.placeholder);
   const controls=line(filter,tiny("刷新","reload",()=>open(kind)));
   if(kind==="downloads")controls.append(tiny("打开下载目录","folder",()=>send("folder")));
@@ -224,9 +253,13 @@ function renderRecords(kind){
       controls.append(actionButton);
     }
     list.replaceChildren();
+    filter.removeAttribute("aria-activedescendant");
+    const query=filter.value.trim().toLowerCase();
     for(const row of records[kind]){
-      if(![row.title,row.url,row.path].join(" ").toLowerCase().includes(filter.value.toLowerCase()))continue;
-      const entry=line(recordButton(row,kind));
+      if(![row.title,row.url,row.path].join(" ").toLowerCase().includes(query))continue;
+      const item=recordButton(row,kind);
+      item.id=kind+"-"+list.children.length;
+      const entry=line(item);
       if(kind!=="downloads")entry.append(tiny("在新标签页中打开","plus",()=>send("new",row.url)));
       list.append(entry);
     }
@@ -457,26 +490,7 @@ $("go").onclick=()=>navigate($("search").value);
 for(const input of [address,$("search")])input.onkeydown=e=>{
   if(e.isComposing || e.keyCode===229)return;
   if(input===address && active==="suggest"){
-    const items=Array.from(panel.querySelectorAll(".item"));
-    const selected=panel.querySelector(".key-active");
-    if(items.length && (e.key==="ArrowDown" || e.key==="ArrowUp")){
-      e.preventDefault();
-      const down=e.key==="ArrowDown";
-      const index=selected ? items.indexOf(selected)+(down?1:-1) : down?0:items.length-1;
-      const next=items[(index+items.length)%items.length];
-      if(selected)selected.classList.remove("key-active");
-      next.classList.add("key-active");
-      address.setAttribute("aria-activedescendant",next.id);
-      const rect=next.getBoundingClientRect(), bounds=panel.getBoundingClientRect();
-      if(rect.top<bounds.top)panel.scrollTop+=rect.top-bounds.top-4;
-      else if(rect.bottom>bounds.bottom)panel.scrollTop+=rect.bottom-bounds.bottom+4;
-      return;
-    }
-    if(e.key==="Enter" && selected){
-      e.preventDefault();
-      selected.click();
-      return;
-    }
+    if(selectRecord(e,input))return;
   }
   if(e.key==="Enter")navigate(input.value);
 };

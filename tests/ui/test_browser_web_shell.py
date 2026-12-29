@@ -556,6 +556,34 @@ def test_narrow_browser_and_keyboard_history(browser, qtbot, monkeypatch, ui_cap
     assert not shell("document.getElementById('address').hasAttribute('aria-activedescendant')")
 
 
+def test_history_filter_keyboard_opens_local_page(browser, qtbot, tmp_path, ui_capture):
+    from ui_plugin_system_browser import data
+
+    card, shell = browser
+    for name in ("alpha", "beta"):
+        page = tmp_path / f"{name}.html"
+        write_text_keep_eol(page, f"<!doctype html><title>guide-{name}</title>")
+        data.record_history(page.as_uri(), f"guide-{name}")
+    card.open_panel("history")
+    qtbot.waitUntil(lambda: shell("document.activeElement.id") == "filter")
+    qtbot.waitUntil(lambda: shell("document.getElementById('panel').textContent.includes('guide-beta')"))
+    editor = card._shell.focusProxy() or card._shell
+    qtbot.waitUntil(lambda: editor.testAttribute(Qt.WA_InputMethodEnabled))
+    qtbot.keyClicks(editor, "guide")
+    qtbot.waitUntil(lambda: shell("document.querySelectorAll('#panel .item').length") == 2)
+    qtbot.keyClick(editor, Qt.Key_Down)
+    qtbot.keyClick(editor, Qt.Key_Up)
+    qtbot.waitUntil(lambda: shell("document.querySelectorAll('#panel .item')[1].classList.contains('key-active')"))
+    ui_capture(card, "browser-history-keyboard")
+    assert shell("document.getElementById('filter').value") == "guide"
+    qtbot.keyClicks(editor, "-beta")
+    qtbot.waitUntil(lambda: shell("document.querySelectorAll('#panel .item').length") == 1)
+    assert not shell("document.getElementById('filter').hasAttribute('aria-activedescendant')")
+    qtbot.keyClick(editor, Qt.Key_Return)
+    qtbot.waitUntil(lambda: card._current_view().title() == "guide-beta")
+    assert not card._panel
+
+
 def test_retry_download_after_not_found_preserves_existing_file(browser, tmp_path, qtbot, monkeypatch):
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer

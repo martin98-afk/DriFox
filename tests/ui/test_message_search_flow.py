@@ -50,6 +50,23 @@ def test_search_submit_and_switch_session(ui_app, qtbot, ui_capture):
         assert bar.result_label.text() == "1/12"
         qtbot.keyClick(bar.input, Qt.Key.Key_Up)
         assert bar.result_label.text() == "12/12"
+        # Tab 进入操作按钮后仍能定位、修改查询和退出搜索。
+        qtbot.keyClick(bar.input, Qt.Key_Tab)
+        assert bar.focusWidget() is bar.previous_button
+        qtbot.keyClick(bar.previous_button, Qt.Key_Return)
+        assert bar.result_label.text() == "11/12"
+        qtbot.keyClick(bar.previous_button, Qt.Key_F3)
+        assert bar.result_label.text() == "12/12"
+        qtbot.keyClick(bar.previous_button, Qt.Key_Tab)
+        assert bar.focusWidget() is bar.next_button
+        qtbot.keyClick(bar.next_button, Qt.Key_Enter, Qt.KeypadModifier)
+        assert bar.result_label.text() == "1/12"
+        qtbot.keyClick(bar.next_button, Qt.Key_F, Qt.ControlModifier)
+        assert bar.focusWidget() is bar.input and bar.input.selectedText() == "个回答"
+        qtbot.keyClick(bar.input, Qt.Key_Tab)
+        qtbot.keyClick(bar.previous_button, Qt.Key_Escape)
+        assert bar.isHidden() and not chat._message_search_hits
+        chat._toggle_message_search()
         bar.input.setText("不应跨会话执行")
         chat._create_new_session()
         qtbot.waitUntil(bar.isHidden)

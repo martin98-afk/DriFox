@@ -1,6 +1,8 @@
 """消息卡共享 Markdown 配置。每条渲染路径仍独立持有解析器。"""
 
+import os
 import re
+from pathlib import Path
 from typing import Any, cast
 from xml.etree.ElementTree import Element, SubElement
 
@@ -116,8 +118,43 @@ class _PlainTextNodes(Treeprocessor):
                 strong.tail = AtomicString(text[end + 2 :])
 
 
+class _LocalMedia(Treeprocessor):
+    """只处理 Markdown 生成的本地媒体节点，代码示例和原始 HTML 不参与。"""
+
+    def run(self, root):
+        from .attachment_media import is_media, is_video
+
+        for node in root.iter():
+            if node.tag not in ("img", "a"):
+                continue
+            image = node.tag == "img"
+            attr = "src" if image else "href"
+            raw = node.get(attr, "")
+            if raw.startswith("file:///"):
+                url = raw
+            elif os.path.isabs(raw) and not raw.startswith(("//", "\\\\")):
+                # HTML 转义前按文件名编码，保留空格、&、# 和括号。
+                if not (is_media(raw) if image else is_video(raw)):
+                    continue
+                url = Path(raw).as_uri()
+                node.set(attr, url)
+            else:
+                continue
+            if not is_video(url):
+                continue
+            if image:
+                # 兼容模型将视频写成 ![说明](...mp4)，避免生成破图。
+                label = node.get("alt") or "播放视频"
+                node.tag = "a"
+                node.attrib.clear()
+                node.set("href", url)
+                node.text = label
+            node.set("class", "dfx-video-link")
+
+
 def new_card_markdown() -> Markdown:
     parser = Markdown(extensions=["fenced_code", "nl2br", "tables"], output_format="html")
     parser.treeprocessors.register(_PlainTextNodes(parser), "drifox_plain_text", 21)
     parser.treeprocessors.register(_CardInline(parser), "inline", 20)
+    parser.treeprocessors.register(_LocalMedia(parser), "drifox_local_media", -1)
     return parser

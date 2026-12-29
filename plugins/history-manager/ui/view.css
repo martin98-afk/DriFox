@@ -320,7 +320,8 @@ html, body { overflow: hidden; }
 #root .tree-body .list-item[data-folding] > span {
     line-height: var(--row-height);
 }
-.tree-body.motion .section-caret { transition: transform 140ms ease-out; }
+.tree-body.motion .section-caret,
+.tree-body.motion .team > svg:last-child { transition: transform 140ms ease-out; }
 
 /* 项目行状态摘要：该项目下 运行中 / 等待回答 / 出错 会话计数（0 不显示，全 0 不渲染节点）。
    运行中小环由 Qt 覆盖层按 11px 播放，等待和出错保留静态小点；

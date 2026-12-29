@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Literal, Optional, overload
 from urllib.parse import urlparse
 
 from loguru import logger
@@ -152,10 +152,18 @@ class LocalMcpGateway:
 _gateway: Optional[LocalMcpGateway] = None
 
 
-def get_gateway() -> LocalMcpGateway:
-    """取进程内 MCP 网关单例（插件调本地 MCP server 用）。首次调用时创建。"""
+@overload
+def get_gateway(*, create: Literal[True] = True) -> LocalMcpGateway: ...
+
+
+@overload
+def get_gateway(*, create: bool) -> LocalMcpGateway | None: ...
+
+
+def get_gateway(*, create: bool = True) -> LocalMcpGateway | None:
+    """首次使用时启动网关。清理路径传 create=False，避免为卸载开启监听。"""
     global _gateway
-    if _gateway is None:
+    if _gateway is None and create:
         _gateway = LocalMcpGateway()
         _gateway.start()
     return _gateway

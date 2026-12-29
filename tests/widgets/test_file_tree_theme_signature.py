@@ -243,7 +243,7 @@ class TestExpandQueueTimeout:
             # 挂一个未加载目录在队首，模拟扫描永不回调
             stuck = str(sub)
             card._source_model.mark_loading(stuck)  # 占位 loading：node.loaded 保持 False
-            card._pending_expand = [stuck, str(root)]
+            card._pending_expand.extend([stuck, str(root)])
             monkeypatch.setattr(cards_mod, "_EXPAND_WAIT_TIMEOUT_S", 0.0)  # 立即超时
             card._pending_expand_since = 1.0  # 已等待很久
             card._process_expand_queue()

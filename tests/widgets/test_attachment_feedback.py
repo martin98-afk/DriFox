@@ -104,6 +104,23 @@ def _image(color):
     return image
 
 
+def test_repeat_send_while_paste_is_saving(qtbot):
+    from PyQt5.QtCore import QTimer
+
+    edit = SendableTextEdit()
+    qtbot.addWidget(edit)
+    edit.insertPlainText("请比较这两张图")
+    saving = Event()
+    edit._pending_image_saves.append(saving)
+    sent = []
+    edit.sendMessageRequested.connect(lambda: sent.append(saving.is_set()))
+    # 发送等待图片落盘时仍在处理事件。此时再次点击不能抢发未保存的附件。
+    QTimer.singleShot(0, lambda: qtbot.mouseClick(edit.send_btn, Qt.LeftButton))
+    QTimer.singleShot(10, saving.set)
+    qtbot.keyClick(edit, Qt.Key_Return)
+    assert sent == [True]
+
+
 def test_preview_does_not_block_reflow_or_load_twice(qtbot, tmp_path, monkeypatch):
     path = str(tmp_path / "照片.png")
     assert _image(Qt.red).save(path)

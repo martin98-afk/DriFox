@@ -24944,7 +24944,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         sid = str(session_id or "")
         if not sid or getattr(self, "_is_destroyed", False):
             return False
-        if sid == str(getattr(self, "_current_session_id", "") or ""):
+        current_sid = str(getattr(self, "_current_session_id", "") or "")
+        if sid == current_sid:
             return False
         idx = next(
             (i for i, e in enumerate(self._pending_message_queue) if str(e.get("session_id") or "") == sid),
@@ -24953,7 +24954,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if idx is None:
             return False
         entry = self._pending_message_queue.pop(idx)
-        self._refresh_queue_card()
+        if not current_sid:  # 未指定当前会话时，队列卡显示所有会话的条目。
+            self._refresh_queue_card()
         text = str(entry.get("text") or "")
         image_paths = list(entry.get("image_paths") or [])
         input_meta = dict(entry.get("input_meta") or {})
@@ -25001,7 +25003,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return True
         except Exception:  # noqa: BLE001 - 续发失败回插队列，等下次触发
             self._pending_message_queue.insert(idx, entry)
-            self._refresh_queue_card()
+            # 发送可能同步触发切会话，回插按此刻的显示范围判断。
+            if str(getattr(self, "_current_session_id", "") or "") in ("", sid):
+                self._refresh_queue_card()
             logger.exception(f"[Queue] 后台会话排队消息续发失败 {sid[:8]}")
             return False
 

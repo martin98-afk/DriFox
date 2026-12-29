@@ -1356,6 +1356,12 @@ class PluginSettingsPage(QWidget):
         self._type_combo.setCurrentIndex(keys.index(self._type_filter))
         self._type_combo.blockSignals(False)
 
+    def show_search_results(self, query: str) -> None:
+        """从系统设置进入多个匹配项时，复用列表搜索并显示被过滤的结果。"""
+        self._close_monitor()
+        self._search.setText(query)
+        self._reset_filters(keep_query=True)
+
     def _recover_empty_search(self) -> None:
         # 有匹配却被条件挡住时只解除筛选，避免用户必须重新输入。
         self._reset_filters(keep_query=self._excluded_matches > 0)

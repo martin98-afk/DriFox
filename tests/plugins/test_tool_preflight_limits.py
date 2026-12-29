@@ -463,3 +463,51 @@ def test_ui_startup_prefers_entries_and_bounds_children(tmp_path, monkeypatch):
     assert prep.take_child_code(first, first.read_bytes()) is None
     assert prep.take_child_code(first, old) is None
     assert not prep._pending
+
+
+def test_multi_entry_gate_rechecks_settings_after_registration(plugin_reload_host, monkeypatch):
+    from types import SimpleNamespace
+
+    from plugins.tool_runtime import dependencies
+
+    pm, _ = plugin_reload_host
+    root = pm._SYSTEM_PLUGIN_DIR / "gate-tools"
+    manifest = root / ".drifox-plugin/plugin.json"
+    manifest.parent.mkdir(parents=True)
+    write(manifest, '{"name":"gate-tools","capabilities":[],"tool_reload":"independent"}')
+    (root / "tools").mkdir()
+    watcher = loader.PluginToolWatcher(loader.ToolRegistry(), roots=[pm._SYSTEM_PLUGIN_DIR])
+    original = loader.call_entry
+    settings = SimpleNamespace(disabled_plugin_components=SimpleNamespace(value=[]))
+    calls = []
+
+    def config():
+        calls.append(True)
+        return settings
+
+    def disable_after_register(*args):
+        result = original(*args)
+        settings.disabled_plugin_components.value = ["gate-tools:tools:item_0"]
+        return result
+
+    try:
+        for i in range(12):
+            path = root / f"tools/item_{i}.py"
+            write(
+                path,
+                "def register(registry):\n"
+                f"    registry.register('item_{i}', {{'description':'probe','parameters':"
+                "{'type':'object','properties':{}}}, impl=lambda: 1, danger='safe')\n",
+            )
+        assert pm.rescan_plugin(root.name)
+        assert watcher.reload_plugin(root.name)
+        previous = watcher._registry.get("item_0")
+        monkeypatch.setattr(dependencies, "base_settings", config)
+        monkeypatch.setattr(loader, "call_entry", disable_after_register)
+        write(path, path.read_text().replace("lambda: 1", "lambda: 2"))
+        assert not watcher.reload_plugin(root.name, incremental=True)
+        assert watcher._registry.get("item_0") is previous and previous is not None
+        assert watcher._registry.get("item_11").impl() == 1
+        assert 2 <= len(calls) < 12
+    finally:
+        watcher.unload_plugin(root.name)

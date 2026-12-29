@@ -21,6 +21,7 @@
   ],
   "components": {
     "ui": true,
+    "hooks": true,
     "tools": true
   }
 }

@@ -77,6 +77,9 @@ def _session_history(host: Any):
     def list_archived() -> list:
         return list(_history().get_archived_sessions() or [])
 
+    def list_archived_with_metadata() -> list:
+        return list(_history().get_archived_sessions(include_metadata=True) or [])
+
     def list_projects() -> list:
         return list(_history().get_project_list() or [])
 
@@ -134,6 +137,7 @@ def _session_history(host: Any):
     return {
         "list": list_sessions,
         "archived": list_archived,
+        "archived_with_metadata": list_archived_with_metadata,
         "projects": list_projects,
         "find_index": find_index,
         "session": get_session,

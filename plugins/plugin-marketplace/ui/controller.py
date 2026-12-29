@@ -1601,6 +1601,9 @@ class MarketplaceController(QObject):
         manifest = self._preview_manifest(meta)
         if not isinstance(manifest, dict):
             return False
+        process = manifest.get("service_process")
+        if isinstance(process, dict) and "stdio" in process:
+            return False
         caps = manifest.get("capabilities")
         if isinstance(caps, list):
             return len(caps) == 0
@@ -1732,6 +1735,8 @@ class MarketplaceController(QObject):
         self._permission_reviews.pop(name)
         if review["operation"] == "local":
             previous = self._local_reviews.pop(name, None)
+            if review.get("invalid_stdio"):
+                return {"ok": False, "message": "请先修复外部运行时或入口声明"}
             if not previous or self._installed_grant(name) != previous or self._is_plugin_task_active(name):
                 return {"ok": False, "message": "本地清单已改变，请重新审查"}
             path, manifest = previous

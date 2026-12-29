@@ -23,6 +23,7 @@ from PyQt5.QtCore import QObject, QThreadPool, Qt, QUrl, pyqtSignal
 from PyQt5.QtGui import QImage, QImageReader, QPixmap
 
 from ..dependencies import constants
+from .attachment_media import is_video
 
 _IMAGE_EXTS = frozenset(constants.IMAGE_EXTENSIONS) | {".svg"}
 
@@ -416,7 +417,7 @@ def _images_from_text(text, workdir: str | None):
         raw_urls.append(match.group(2))
     for raw in raw_urls:
         image = image_from_source(raw, workdir)
-        if image is not None:
+        if image is not None and not (image.path and is_video(image.path)):
             yield image
 
 

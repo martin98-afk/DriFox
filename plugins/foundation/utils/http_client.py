@@ -140,6 +140,8 @@ def build_openai_client(api_key: str, base_url: str, timeout=None, extra_headers
     """
     from openai import OpenAI
 
+    from .model_http import LOCAL_MODEL_MOUNTS, instrument_client
+
     # 兜底：构造 client 前确保 resources 子模块已加载（主线程已预导入时无开销）
     preload_openai_resources()
     # 版本一致性自检（进程级一次）：插件 deps 带进第二份 httpx 时提前留痕
@@ -159,8 +161,11 @@ def build_openai_client(api_key: str, base_url: str, timeout=None, extra_headers
             transport=_StripAuthTransport(),
             verify=system_ssl_context(),
         )
+    elif base_url and httpx.URL(base_url).host in {"localhost", "127.0.0.1", "::1"}:
+        from openai import DefaultHttpxClient
+
+        kwargs["http_client"] = DefaultHttpxClient(mounts=LOCAL_MODEL_MOUNTS)
     # 发送次数归调用方管理，SDK 不再套第二层重试。
-    from .model_http import instrument_client
 
     client = OpenAI(**kwargs, max_retries=0)
     instrument_client(client._client)

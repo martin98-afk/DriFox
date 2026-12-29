@@ -538,8 +538,16 @@ class _RecordItem(QFrame):
         self._theme.update(theme)
         self._apply_theme()
 
+    def _show_missing_file(self):
+        # 文件可能在记录打开后被移走。就地恢复下载入口，不要求用户手动刷新整页。
+        self._build_action_row()
+        self._apply_theme()
+        hint = "可点击「下载」重新获取。" if self._download_btn else "此记录没有下载链接，请重新导出。"
+        InfoBar.warning(title="找不到本地文件", content=hint, duration=3500, parent=self.window())
+
     def _open_file(self, path: str):
         if not path or not Path(path).exists():
+            self._show_missing_file()
             return
         try:
             if os.name == "nt":
@@ -551,6 +559,7 @@ class _RecordItem(QFrame):
                 subprocess.Popen(["xdg-open", folder])
         except Exception as e:
             logger.warning(f"[ShareHistory] 打开文件失败: {e}")
+            InfoBar.error(title="无法显示文件", content=path, duration=3500, parent=self.window())
 
     def _copy_link(self, url: str):
         if url:
@@ -590,6 +599,8 @@ class _RecordItem(QFrame):
         url = str(self._record.get("upload_url", "") or "")
         if url:
             self._download_file(url, mode="import")
+        else:
+            self._show_missing_file()
 
     def _download_file(self, url: str, *, mode: str = "download"):
         """后台下载分享文件到本地"""
@@ -607,7 +618,11 @@ class _RecordItem(QFrame):
             save_dir = share_dir / "sessions"
         else:
             save_dir = share_dir / "projects"
-        save_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            save_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self._on_download_error(str(exc))
+            return
 
         # 旧记录缺少格式时才从链接推断扩展名。
         ext = ".html"
@@ -716,8 +731,24 @@ class _DownloadWorker(QObject):
             req = Request(safe_url, headers={"User-Agent": "DriFox/1.0"})
             with urlopen(req, timeout=30) as resp:
                 data = resp.read()
-            Path(self._file_path).write_bytes(data)
-            self.finished.emit(self._file_path)
+            path = Path(self._file_path)
+            target = path
+            index = 1
+            # 排他创建也覆盖并行下载场景，避免旧导出、同名记录或链接文件被覆盖。
+            while True:
+                try:
+                    output = target.open("xb")
+                    break
+                except FileExistsError:
+                    target = path.with_name(f"{path.stem} ({index}){path.suffix}")
+                    index += 1
+            try:
+                with output:
+                    output.write(data)
+            except OSError:
+                target.unlink(missing_ok=True)
+                raise
+            self.finished.emit(str(target))
         except Exception as e:
             self.error.emit(str(e))
 

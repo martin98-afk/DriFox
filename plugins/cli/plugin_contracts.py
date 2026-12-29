@@ -218,6 +218,10 @@ def check_plugin(directory: Path, index: dict) -> dict:
             errors.append("独立服务不能混用 UI 进程模式")
         try:
             supervisor = Supervisor(SimpleNamespace(name=name, path=directory, manifest=data))
+            if supervisor.stdio is not None:
+                entry_path = directory / "services" / supervisor.stdio.entry
+                if not entry_path.is_file() or entry_path.is_symlink() or entry_path.stat().st_nlink != 1:
+                    errors.append("需要普通的跨语言入口 services/" + supervisor.stdio.entry)
             if missing := sorted(set(supervisor.ids) - set(caps)):
                 errors.append("独立服务缺少授权 " + ", ".join(missing))
         except (ValueError, PermissionError) as exc:
@@ -226,6 +230,8 @@ def check_plugin(directory: Path, index: dict) -> dict:
     entries = {"ui": ("register_ui",), "services": ("apply", "register_services")}
     if "service_process" in data:
         entries["services"] = ("register_services",)
+    if isinstance(data.get("service_process"), dict) and "stdio" in data["service_process"]:
+        entries["services"] = ()
     if "system_services" in data:
         entries["services"] = ("register_system",)
     known = {"services"}

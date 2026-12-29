@@ -613,7 +613,14 @@ class ConsoleMonitorPage(QObject):
                     from PyQt5.QtCore import QUrl
                     from PyQt5.QtGui import QDesktopServices
 
-                    QDesktopServices.openUrl(QUrl(url_str))
+                    from .attachment_media import is_video
+
+                    url = QUrl(url_str)
+                    if url.isLocalFile() and not url.host() and is_video(url.toLocalFile()):
+                        # 与成果栏一致，优先使用应用内视频预览，失效文件由宿主提示。
+                        _defer_emit(self, lambda: self.openFileRequested.emit(url.toLocalFile(), ""))
+                    else:
+                        QDesktopServices.openUrl(url)
                 except Exception:
                     pass
             elif "open_file:" in msg:
@@ -3947,6 +3954,24 @@ class CodeWebViewer(ServoView):
                 p {{ margin: 0.65em 0; color: var(--text); line-height: 1.75; }}
                 a {{ color: var(--accent) !important; text-decoration: none; }}
                 a:hover {{ text-decoration: underline; }}
+                a.dfx-video-link {{
+                    display: inline-block;
+                    max-width: 100%;
+                    box-sizing: border-box;
+                    overflow-wrap: anywhere;
+                    padding: 3px 10px;
+                    border-radius: var(--r-md);
+                    background: var(--accent-soft, rgba(128, 128, 128, .12));
+                    font-weight: 500;
+                }}
+                a.dfx-video-link::before {{
+                    content: "";
+                    display: inline-block;
+                    border: 5px solid transparent;
+                    border-right: 0;
+                    border-left: 8px solid currentColor;
+                    margin-right: 7px;
+                }}
                 ul, ol {{ margin: 8px 0; padding-left: 24px; line-height: 1.75; }}
                 li {{ margin: 4px 0; color: var(--text); }}
                 /* Servo 0.8 的列表 marker 不递增（<ol> 全显示 0.，counter() 也不支持）：

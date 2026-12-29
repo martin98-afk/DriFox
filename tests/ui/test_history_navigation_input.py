@@ -161,7 +161,7 @@ def test_restored_chat_can_return_immediately_in_narrow_window(ui_app, qtbot):
     loaded = registry.is_loaded(plugin)
     size, widths = tm.size(), tm._splitter.sizes()
     title = "恢复后不用等待通知消失就能点返回全部聊天"
-    sid = _seed_history(chat, [{"role": "user", "content": title}], title)
+    sid = _seed_history(chat, [{"role": "user", "content": "归档预览检索样例"}], title)
     try:
         assert registry.ensure_plugin_loaded(plugin, Path(__file__).resolve().parents[2] / "plugins" / plugin)
         tm._update_shared_launcher()
@@ -179,8 +179,20 @@ def test_restored_chat_can_return_immediately_in_narrow_window(ui_app, qtbot):
 
         assert chat._archive_session_by_id(sid)
         qtbot.waitUntil(lambda: any(r.get("title") == title for r in chat.history_manager.get_archived_sessions()))
+        evaluate("filterProject('UI测试项目')")
+        qtbot.waitUntil(lambda: evaluate("state.filter") == "UI测试项目")
         evaluate("document.querySelector('.archive-link').click()")
-        qtbot.waitUntil(lambda: bool(evaluate("document.querySelector('[title=恢复会话]') !== null")))
+        qtbot.waitUntil(lambda: evaluate("state.tab") == "archived")
+        assert evaluate("host.querySelector('.archived')?._item.title") == title
+        assert evaluate("host.querySelector('.label .reset-filter')?.innerText") == "UI测试项目"
+        evaluate("filterProject('其他项目')")
+        qtbot.waitUntil(lambda: evaluate("host.querySelector('.empty-message')?.innerText") == "此项目暂无归档会话")
+        evaluate("host.querySelector('.label .reset-filter').click()")
+        qtbot.waitUntil(lambda: bool(evaluate("state.filter === state.filterAll")))
+        page.open_search()
+        qtbot.waitUntil(lambda: bool(evaluate("searchTop !== null")))
+        evaluate("search.input.value = '归档预览检索样例'; search.input.dispatchEvent(new Event('input'))")
+        assert evaluate("host.querySelector('.archived')?._item.title") == title
         evaluate("document.querySelector('[title=恢复会话]').click()")
         qtbot.waitUntil(lambda: bool(evaluate("document.querySelector('.archive-link').innerText.includes('已恢复')")))
         qtbot.wait(240)  # 旧提示条此时仍覆盖返回按钮

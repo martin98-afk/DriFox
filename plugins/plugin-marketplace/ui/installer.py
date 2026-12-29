@@ -1395,6 +1395,8 @@ class PluginInstaller:
                     from .review import summarize, verifier
 
                     verifier(name, summarize(baseline))(actual)
+                elif isinstance(actual, dict) and "stdio" in permissions.footprint(actual):
+                    raise PermissionError(f"{name} 使用外部运行时，请先在插件市场确认运行时和入口")
             if not isinstance(actual, dict) or actual.get("name", name) != name:
                 raise ValueError(f"{name} 的下载清单 plugin.json 缺失或名称不符")
 

@@ -35,7 +35,7 @@ _SCHEMA = {
             "return rs.map(r=>r.ok?r.text:r.error); 默认仅安全读取并行，逐项授权，拒绝或超时中止。"
             "每批请求 2 MiB，单项回传 1 MiB。尾项 skipped_count 表示未执行数。"
             "tools.readAll({path})、tools.globAll、tools.listAll 返回 {value,truncated,next,error}，核对完整性后汇总。"
-            "artifact(path,desc) 展示成果。"
+            "artifact(path,desc) 仅放入成果栏。需在正文引用图片或视频时，优先 return tools.show_artifacts({items}).text。"
             "tools.budget() 查余量。限 128 次调用、256 次查询、8 MiB 回传，输出默认 32 KiB，超限只给预览。"
             "首行可设 // timeout_ms: 90000, max_output_tokens: 12000。"
         ),

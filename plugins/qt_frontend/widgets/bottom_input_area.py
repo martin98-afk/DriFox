@@ -85,6 +85,10 @@ from .simple_hover_tooltip import (
 
 logger = logging.getLogger(__name__)
 
+# 各聊天窗口共用截图目录。后台编码开始前磁盘上还没有文件，需同时检查已分配的路径。
+_pasting_images: set[str] = set()
+_pasting_lock = threading.Lock()
+
 # ── IME 事件追踪探针（排查「拼音组字被打断、字母直落成英文」）──────────
 # 默认关闭，仅 DRIFOX_IME_TRACE=1 时写 <app_data>/logs/ime_trace.log。
 # 记录：inputMethodEvent 的 preedit/commit、焦点在谁身上、组字期间是否改高度、
@@ -1030,20 +1034,33 @@ class SendableTextEdit(TextEdit):
         self._redo_available = available
 
     def _track_plain_tail(self, pos: int, removed: int, added: int):
-        """长草稿连续尾写时，只从 Qt 取新增段。其它编辑由下一次读取重建。"""
+        """长草稿尾写只取新增段，纯文本尾删裁剪快照。其它编辑由下一次读取重建。"""
         # Qt 在撤销/重做的内容变化之后更新 redoAvailable 信号。最后一次重做
         # 此刻 isRedoAvailable() 已是 False，仍可从上一次信号辨别。
         restoring = added and (self._redo_available or self.document().isRedoAvailable())
         self._restored_span = (pos, pos + added) if restoring else None
         snapshot = self._plain_snapshot
         self._plain_snapshot = None
-        if snapshot is None or removed or not 0 < added <= 256:
+        if snapshot is None or (removed and added) or not 0 < removed + added <= 256:
             return
         doc, revision, end, text, has_objects = snapshot
-        # Qt 的偏移量是 UTF-16 单元，不能用 Python len(text) 代替。
-        if pos != end or doc is not self.document() or doc.revision() != revision + 1:
+        if pos + removed != end or doc is not self.document() or doc.revision() != revision + 1:
             return
         if doc.characterCount() != pos + added + 1:
+            return
+        if removed:
+            if has_objects:
+                return
+            # Qt 按 UTF-16 单元计数。含非 BMP 字符时只反查被删的尾段，半个代理对则回读。
+            cut = pos
+            if end != len(text):
+                cut = len(text)
+                while removed > 0 and cut:
+                    cut -= 1
+                    removed -= 2 if ord(text[cut]) > 0xFFFF else 1
+                if removed:
+                    return
+            self._plain_snapshot = (doc, doc.revision(), pos, text[:cut], False)
             return
         cursor = QTextCursor(doc)
         cursor.setPosition(pos)
@@ -2528,16 +2545,7 @@ class SendableTextEdit(TextEdit):
             self.toggle_send_button(True)
             self.stopMessageRequested.emit()
         else:
-            # 发送模式 → 发送消息
-            if not self._media_paths and not self.toPlainText().strip():
-                return
-            # 🛡️ R1：发送前等待粘贴图片异步保存完成（附件路径就绪）；
-            # 超时未就绪 → 阻止发送并提示（避免正常环境静默丢图）
-            if not self._wait_pending_image_saves():
-                self._warn_image_save_pending()
-                return
-            # 由主窗口通过发送前检查后统一切换到停止模式。
-            self.sendMessageRequested.emit()
+            self._on_enter_send()
 
     def _on_enter_send(self, inverse: bool = False):
         """Enter 键发送：始终触发发送流程
@@ -2550,11 +2558,16 @@ class SendableTextEdit(TextEdit):
         """
         if not self._media_paths and not self.toPlainText().strip():
             return
-        # 🛡️ R1：发送前等待粘贴图片异步保存完成（附件路径就绪）；
-        # 超时未就绪 → 阻止发送并提示（避免正常环境静默丢图）
-        if not self._wait_pending_image_saves():
-            self._warn_image_save_pending()
+        # 保存期间 Qt 仍会派发鼠标和键盘事件。重复发送交给第一次请求，避免抢发和双发。
+        if self.__dict__.get("_send_pending", False):
             return
+        self._send_pending = True
+        try:
+            if not self._wait_pending_image_saves():
+                self._warn_image_save_pending()
+                return
+        finally:
+            self._send_pending = False
         # 直接发送请求，由 main_widget 内部逻辑处理命令/繁忙路由
         if inverse:
             self.sendMessageInverseRequested.emit()
@@ -2662,6 +2675,12 @@ class SendableTextEdit(TextEdit):
 
         # 历史浏览模式下，↑↓ 始终导航历史，不受命令卡片影响
         in_history_mode = self._history_index >= 0
+        if in_history_mode and event.key() == Qt.Key_Escape and not event.modifiers():
+            # 无论回看了多少条，都能一步回到进入历史前的正文和附件。
+            self._history_index = -1
+            self._set_history_text()
+            event.accept()
+            return
 
         card = self._get_card()
         if not in_history_mode:
@@ -2913,11 +2932,13 @@ class SendableTextEdit(TextEdit):
                     # 可读命名：原为 paste_<uuid8>.png，显示为附件名时是一串无意义
                     # 的十六进制。改为「截图_月日_时分秒.png」，同秒内追加序号防覆盖。
                     stamp = datetime.now().strftime("%m%d_%H%M%S")
-                    path = tmp_dir / f"截图_{stamp}.png"
-                    seq = 1
-                    while path.exists() and seq < 100:
-                        path = tmp_dir / f"截图_{stamp}_{seq}.png"
-                        seq += 1
+                    with _pasting_lock:
+                        path = tmp_dir / f"截图_{stamp}.png"
+                        seq = 1
+                        while str(path) in _pasting_images or path.exists():
+                            path = tmp_dir / f"截图_{stamp}_{seq}.png"
+                            seq += 1
+                        _pasting_images.add(str(path))
                     # 🛡️ R1：PNG 编码+写盘移出主线程（大截图同步 save 100-500ms
                     # 冻结 UI）。UI 立即返回：附件芯片照常创建；
                     # 发送前 _wait_pending_image_saves 保证文件就绪。
@@ -2998,6 +3019,13 @@ class SendableTextEdit(TextEdit):
         with self._pending_saves_lock:
             self._pending_image_saves.append(ev)
 
+        def _release():
+            with _pasting_lock:
+                _pasting_images.discard(path)
+            ev.set()
+            with self._pending_saves_lock:
+                self._pending_image_saves.remove(ev)
+
         def _do_save():
             try:
                 # 并发信号量：限制 PNG 编码线程数（大图内存驻留 × 线程数上限）
@@ -3006,12 +3034,7 @@ class SendableTextEdit(TextEdit):
             except Exception as e:  # noqa: BLE001
                 logger.warning(f"[InputArea] 粘贴图片保存失败: {path}: {e}")
             finally:
-                ev.set()
-                with self._pending_saves_lock:
-                    try:
-                        self._pending_image_saves.remove(ev)
-                    except ValueError:
-                        pass
+                _release()
                 # 通知主线程落盘完成：芯片创建早于文件写入，需刷新解除"不存在"误报
                 # （跨线程 emit → queued 到主线程；窗口销毁竞态时静默）
                 try:
@@ -3019,7 +3042,11 @@ class SendableTextEdit(TextEdit):
                 except RuntimeError:
                     pass
 
-        threading.Thread(target=_do_save, daemon=True, name="drifox-paste-image-save").start()
+        try:
+            threading.Thread(target=_do_save, daemon=True, name="drifox-paste-image-save").start()
+        except RuntimeError:
+            _release()
+            raise
 
     def _wait_pending_image_saves(self, timeout: float = 5.0) -> bool:
         """发送前等待粘贴图片保存完成（保证附件路径就绪）
@@ -3035,7 +3062,7 @@ class SendableTextEdit(TextEdit):
         `_waiting_image_saves` 标志阻止递归（外层 wait 已覆盖同一批附件）。
         """
         if getattr(self, "_waiting_image_saves", False):
-            return True
+            return False
         with self._pending_saves_lock:
             pending = [ev for ev in self._pending_image_saves if not ev.is_set()]
         if not pending:

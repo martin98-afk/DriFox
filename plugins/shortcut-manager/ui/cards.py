@@ -117,19 +117,15 @@ def _find_original_cmd_file(cmd_name: str) -> Optional[Path]:
     if not pm.is_initialized():
         return None
 
-    user_custom_dir = _get_user_custom_cmd_dir()
-    safe_name = _safe_filename(cmd_name)
-    match_names = (cmd_name, safe_name) if safe_name != cmd_name else (cmd_name,)
-
-    for cmd_file in pm.get_command_files():
-        if cmd_file.stem in match_names:
-            # 优先返回非 user-custom 中的原始文件
-            if not str(cmd_file.resolve()).startswith(str(user_custom_dir.resolve())):
-                return cmd_file
-    # 没找到原始文件，返回 user-custom 中的覆盖文件（如有）
-    for cmd_file in pm.get_command_files():
-        if cmd_file.stem in match_names:
-            return cmd_file
+    # get_command_files 已经按文件名去重，看不到被 user-custom 遮住的默认命令。
+    # 从优先级最高的目录倒查，避免把用户自己写的命令当成可删除的副本。
+    for owner, folder in reversed(pm.get_plugin_dirs_named("commands")):
+        if owner == "user-custom":
+            continue
+        for name in dict.fromkeys((_safe_filename(cmd_name), cmd_name)):
+            candidate = folder / f"{name}.md"
+            if candidate.is_file():
+                return candidate
     return None
 
 
@@ -152,9 +148,13 @@ def _cleanup_legacy_shortcut_md(cmd_name: str) -> None:
         cmd_file = cmd_dir / f"{name}.md"
         if cmd_file.exists():
             try:
+                # UI 命令可能与用户写的命令同名，只清理由旧版生成的最小模板。
+                text = cmd_file.read_text(encoding="utf-8")
+                if not re.fullmatch(r"---\ndescription: [^\n]*\ntype: function\n(?:shortcut: [^\n]*\n)?---\s*", text):
+                    continue
                 cmd_file.unlink()
                 logger.info(f"[ShortcutManager] 已清理旧兜底文件: {cmd_file.name}")
-            except OSError as e:
+            except (OSError, UnicodeError) as e:
                 logger.warning(f"[ShortcutManager] 清理旧兜底文件失败: {cmd_file.name}: {e}")
 
 
@@ -170,59 +170,46 @@ def _make_minimal_cmd_file(name: str, description: str, shortcut: str) -> str:
     return "\n".join(lines)
 
 
+def _shortcut_field(content: str) -> tuple[list[str], int, str]:
+    """保留原始行尾、正文和其他字段。仅检查最外层命令头。"""
+    lines = content.splitlines(keepends=True)
+    if lines and lines[0].strip() == "---":
+        for end, line in enumerate(lines[1:], 1):
+            if line.strip() == "---":
+                for i in range(1, end):
+                    if re.match(r"^shortcut\s*:", lines[i]):
+                        return lines, i, lines[i].split(":", 1)[1].strip()
+                return lines, end, ""
+    return lines, -1, ""
+
+
 def _upsert_frontmatter_shortcut(content: str, shortcut: str) -> str:
-    """在 .md 文件的 YAML frontmatter 中添加或更新 shortcut 字段
-
-    Args:
-        content: 原始 .md 文件全部内容
-        shortcut: 新的快捷键值（空字符串表示删除 shortcut 行）
-
-    Returns:
-        修改后的文件内容
-    """
-    if not content.startswith("---"):
+    lines, index, _ = _shortcut_field(content)
+    if index < 0:
         return content
+    if lines[index].strip() != "---":
+        del lines[index]
+    if shortcut:
+        eol = "\r\n" if lines[0].endswith("\r\n") else "\n"
+        lines.insert(index, f"shortcut: {shortcut}{eol}")
+    return "".join(lines)
 
-    lines = content.splitlines()
-    # 找到 frontmatter 范围：第一个 --- 到下一个 ---
-    close_idx = None
-    for i in range(1, len(lines)):
-        if lines[i].strip() == "---":
-            close_idx = i
-            break
-    if close_idx is None:
-        return content
 
-    fm_lines = lines[1:close_idx]
-    body_lines = lines[close_idx + 1 :]
-
-    # 检查是否已有 shortcut 行
-    has_shortcut = False
-    new_fm = []
-    for line in fm_lines:
-        if re.match(r"^shortcut\s*:", line):
-            has_shortcut = True
-            if shortcut:
-                new_fm.append(f"shortcut: {shortcut}")
-            # shortcut 为空 → 删除该行（不添加）
-        else:
-            new_fm.append(line)
-
-    if not has_shortcut and shortcut:
-        # 没有 shortcut → 在 description 之后插入
-        inserted = False
-        result = []
-        for line in new_fm:
-            result.append(line)
-            if not inserted and re.match(r"^description\s*:", line):
-                result.append(f"shortcut: {shortcut}")
-                inserted = True
-        if not inserted:
-            # 没找到 description 行，直接追加到末尾
-            result.append(f"shortcut: {shortcut}")
-        new_fm = result
-
-    return "---\n" + "\n".join(new_fm) + "\n---\n" + "\n".join(body_lines)
+def _restore_command_shortcut(cmd_name: str, path: Path) -> None:
+    """仅移除纯快捷键副本。自建命令和有其他编辑的覆盖文件保留原文。"""
+    content = path.read_text(encoding="utf-8", newline="")
+    original = _find_original_cmd_file(cmd_name)
+    shortcut = ""
+    if original is not None:
+        default = original.read_text(encoding="utf-8")
+        local = _upsert_frontmatter_shortcut(content, "").replace("\r\n", "\n")
+        if local == _upsert_frontmatter_shortcut(default, ""):
+            path.unlink()
+            return
+        _, _, shortcut = _shortcut_field(default)
+    restored = _upsert_frontmatter_shortcut(content, shortcut)
+    if restored != content:
+        path.write_text(restored, encoding="utf-8", newline="")
 
 
 # ── 冲突 / 作用域判定 ──
@@ -511,7 +498,7 @@ class _CommandRow(QFrame):
         name_lb.setStyleSheet(f"color: {_text_color()}; font-size: 14px; background: transparent;")
         name_lb.setMinimumWidth(140)
         if self._is_customized:
-            name_lb.setToolTip("已自定义（原系统命令被覆盖）")
+            name_lb.setToolTip("自定义命令或快捷键")
         hly.addWidget(name_lb)
 
         hly.addStretch(1)
@@ -532,7 +519,7 @@ class _CommandRow(QFrame):
         # 快捷键
         if self._shortcut:
             keys = _display_keys(self._shortcut)
-            shortcut_lb = QLabel(keys, self)
+            shortcut_lb = QLabel(f"冲突 · {keys}" if self._is_conflict else keys, self)
             shortcut_lb.setObjectName("cmdRowShortcut")
             if self._is_conflict:
                 # 打标记阻止 _retheme 覆盖配色（它按正则重写所有 QLabel 的 color）
@@ -594,7 +581,8 @@ class _CommandRow(QFrame):
         self._is_customized = is_customized
         self._is_conflict = is_conflict
         if shortcut:
-            self._shortcut_lb.setText(_display_keys(shortcut))
+            keys = _display_keys(shortcut)
+            self._shortcut_lb.setText(f"冲突 · {keys}" if is_conflict else keys)
             if is_conflict:
                 self._shortcut_lb.setProperty("keepStyle", True)
                 self._shortcut_lb.setStyleSheet(
@@ -809,7 +797,7 @@ class ShortcutManagerCard(QWidget):
         self._search.textChanged.connect(self._on_search)
         self._search.installEventFilter(self)
         self._search.returnPressed.connect(self._edit_unique_match)
-        self._search.setToolTip("可搜索 /命令、说明或快捷键。只剩一项时按回车修改，Esc 清空搜索。")
+        self._search.setToolTip("可搜索 /命令、说明、快捷键、冲突或自定义。只剩一项时按回车修改，Esc 清空搜索。")
         hly.addWidget(self._search, 1)
 
         self._refresh_btn = TransparentToolButton(icons.SYNC, header)
@@ -983,6 +971,10 @@ class ShortcutManagerCard(QWidget):
                 is_conflict=name in conflict_names,
             )
             row.search_index = _search_index(cmd)
+            if name in conflict_names:
+                row.search_index += "冲突·" + "".join(_display_keys(shortcut).casefold().split())
+            if is_customized:
+                row.search_index += "自定义"
             row.edit_clicked.connect(self._on_edit)
             row.restore_clicked.connect(self._on_restore)
             self._content_layout.addWidget(row)
@@ -1170,9 +1162,9 @@ class ShortcutManagerCard(QWidget):
                 return True
 
             # 1. 找到原始命令文件
-            original = _find_original_cmd_file(cmd_name)
+            original = dest_path if dest_path.exists() else _find_original_cmd_file(cmd_name)
             if original:
-                content = original.read_text(encoding="utf-8")
+                content = original.read_text(encoding="utf-8", newline="")
                 # 2. 修改 frontmatter 中的 shortcut
                 content = _upsert_frontmatter_shortcut(content, shortcut)
             else:
@@ -1180,7 +1172,7 @@ class ShortcutManagerCard(QWidget):
                 logger.warning(f"[ShortcutManager] 未找到 /{cmd_name} 的原始文件，使用最小化模板")
                 content = _make_minimal_cmd_file(cmd_name, description, shortcut)
 
-            dest_path.write_text(content, encoding="utf-8")
+            dest_path.write_text(content, encoding="utf-8", newline="")
             logger.info(f"[ShortcutManager] 已保存: /{cmd_name} → {shortcut}")
             return True
         except Exception as e:
@@ -1204,11 +1196,11 @@ class ShortcutManagerCard(QWidget):
             cmd_dir = _get_user_custom_cmd_dir()
             safe_name = _safe_filename(cmd_name)
             # 尝试安全文件名和原始名（不同时才分别尝试，兼容旧文件）
-            candidates = {safe_name, cmd_name}
+            candidates = dict.fromkeys((safe_name, cmd_name))
             for name in candidates:
                 cmd_file = cmd_dir / f"{name}.md"
                 if cmd_file.exists():
-                    cmd_file.unlink()
+                    _restore_command_shortcut(cmd_name, cmd_file)
                     logger.info(f"[ShortcutManager] 已恢复: /{cmd_name}")
                     # 强制立即重载命令缓存，不依赖 watchfiles 异步热更新
                     _reloader = _caps("command.reload")

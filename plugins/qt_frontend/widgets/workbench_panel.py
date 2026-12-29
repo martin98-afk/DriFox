@@ -1589,6 +1589,8 @@ class WorkbenchPanel(QWidget):
             self._indicator_ctl.indicator.hide()
         except Exception:
             pass
+        # 仅实际拖动才临时覆盖光标，None 表示原先继承父控件的光标。
+        state["original_cursor"] = btn.cursor() if btn.testAttribute(Qt.WA_SetCursor) else None
         btn.setCursor(Qt.ClosedHandCursor)
         self._show_tab_drop_indicator(placeholder.geometry())
 
@@ -1740,7 +1742,12 @@ class WorkbenchPanel(QWidget):
 
             if btn is not None and not sip.isdeleted(btn):
                 btn.setGraphicsEffect(None)
-                btn.unsetCursor()
+                if "original_cursor" in state:
+                    cursor = state["original_cursor"]
+                    if cursor is None:
+                        btn.unsetCursor()
+                    else:
+                        btn.setCursor(cursor)
         except Exception:
             pass
         backplate = state.get("backplate")

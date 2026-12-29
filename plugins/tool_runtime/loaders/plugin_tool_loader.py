@@ -302,7 +302,8 @@ class _ToolTrial:
         for path, digest in self.digests.items():
             if hashlib.sha256(read_entry_text(path).encode()).digest() != digest:
                 raise RuntimeError(f"工具源码已改变: {path.name}")
-        if any(not _is_item_enabled(self.name, name) for name in names):
+        enabled = _tool_item_gate() if len(names) > 1 else _is_item_enabled
+        if any(not enabled(self.name, name) for name in names):
             raise RuntimeError("工具已停用")
         self.check_origin()
 
@@ -516,6 +517,21 @@ def _is_component_enabled(plugin_name: str, component: str = "tools") -> bool:
     except Exception as e:
         logger.warning(f"[PluginToolLoader] 组件启停检查失败，默认加载 {plugin_name}: {e}")
         return True
+
+
+def _tool_item_gate():
+    """只为一次无插件回调的遍历读取开关，注册和自检之后必须另取最新集合。"""
+    from ..dependencies import base_settings
+
+    try:
+        disabled = frozenset(base_settings().disabled_plugin_components.value or ())
+    except Exception:
+        return _is_item_enabled
+
+    def enabled(plugin_name, item_id):
+        return f"{plugin_name}:tools" not in disabled and f"{plugin_name}:tools:{item_id}" not in disabled
+
+    return enabled
 
 
 def _is_item_enabled(plugin_name: str, item_id: str, component: str = "tools") -> bool:
@@ -1047,7 +1063,7 @@ class PluginToolWatcher:
                     if incremental and index and prior is None and not old_overrides:
                         prior = index.startup_index(before, owned)
                     if incremental and index and prior and index.helpers == prior.helpers and not old_overrides:
-                        reusable = prior.reusable(trial, old_modules, before, owned, _is_item_enabled)
+                        reusable = prior.reusable(trial, old_modules, before, owned, _tool_item_gate())
                         trial.check_origin()
                     for root, path in trial.entries:
                         text = None

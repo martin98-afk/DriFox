@@ -45,11 +45,16 @@ def needs_source_queue(events):
     return len(sizes) > 1 and sum(sizes) >= 256 * 1024
 
 
+class _Files(dict):
+    # 大小由监听线程判断，Qt 线程不增加磁盘访问。
+    parallel = False
+
+
 def collect(root: Path, group, components):
     """每个目标只携带少量源码路径。目录和安装产物不进编译队列。"""
     from .tool_preflight import _MAX_BATCH_FILES
 
-    files = {}
+    files = _Files()
     for component in components:
         events = group[component]
         if len(events) > _MAX_BATCH_FILES:
@@ -61,6 +66,17 @@ def collect(root: Path, group, components):
                 paths.add(str(path))
         if paths:
             files[component] = paths
+    if len(files) == 1 and set(files) <= {"ui", "tools"}:
+        paths = next(iter(files.values()))
+        if len(paths) == 1:
+            try:
+                # 两份独立的大入口最多占用现有 2 MiB 候选缓存。
+                from .tool_preflight import _MAX_BATCH_BYTES
+
+                size = Path(next(iter(paths))).lstat().st_size
+                files.parallel = 16 * 1024 <= size <= _MAX_BATCH_BYTES
+            except OSError:
+                pass
     return files
 
 
@@ -157,7 +173,7 @@ def prepare(name, root, files, *, helper=None):
 
 
 class BatchCompiler:
-    """主线程一次只提交一个目标，避免提前编译的候选互相挤出缓存。"""
+    """一个队列对应一条串行编译线程，空闲后自行回收。"""
 
     def __init__(self, *, parallel=True):
         self._parallel = parallel
@@ -173,7 +189,7 @@ class BatchCompiler:
             self._jobs.put((name, root, files, done))
 
     def close(self):
-        # 不在 Qt 线程 join。最后一次编译完成后，由创建者关闭自己的解释器。
+        """取消排队任务及尚未派发的通知。正在运行的编译自行收尾，不阻塞 Qt。"""
         with self._lock:
             if self._jobs is not None:
                 self._jobs.put(None)
@@ -195,7 +211,8 @@ class BatchCompiler:
                         if self._jobs is jobs:
                             self._jobs = None
                         return
-                if job is None:
+                # close 后可以立即重启。同一实例上的旧队列不能向新监听器派发结果。
+                if job is None or self._jobs is not jobs:
                     return
                 name, root, files, done = job
                 try:
@@ -208,7 +225,12 @@ class BatchCompiler:
                 except Exception:
                     logger.exception("[PluginHost] {} 预处理失败，回到常规加载", name)
                 finally:
-                    done()
+                    # 不持锁调用外部回调，允许重入提交。已投递的通知由宿主再核对批次。
+                    if self._jobs is jobs:
+                        try:
+                            done()
+                        except Exception:
+                            logger.exception("[PluginHost] {} 预处理通知失败，继续处理后续任务", name)
                 del job, done, files
         finally:
             if helper is not None:

@@ -901,7 +901,8 @@ class HistoryPage(WebUIPage):
         if not api:
             return []
         try:
-            records = api["archived"]() or []
+            read_archives = api.get("archived_with_metadata") or api["archived"]
+            records = read_archives() or []
         except Exception:
             return []
 
@@ -909,7 +910,7 @@ class HistoryPage(WebUIPage):
         for record in records:
             path = str(record.get("path") or "")
             title = str(record.get("title") or "已归档会话")
-            preview = ""
+            preview = str(record.get("preview") or "")
             last_user_ts = str(record.get("last_user_ts") or "")
             last_time = str(record.get("last_time") or "")
             # .jsonl.zst 的标题已由历史服务从压缩头读取，不能再按旧版纯文本 JSON 整包读取。
@@ -919,7 +920,7 @@ class HistoryPage(WebUIPage):
                     title = str(meta.get("title") or title)
                     last_user_ts = str(meta.get("last_user_ts") or last_user_ts)
                     last_time = str(meta.get("last_time") or last_time)
-                    preview = str(meta.get("preview") or "")
+                    preview = str(meta.get("preview") or preview)
             rows.append(
                 {
                     "id": path or str(record.get("session_id") or title),
@@ -972,7 +973,7 @@ class HistoryPage(WebUIPage):
         # 恢复/删除后 rows_version 不动，必须把行签名计入 meta_key 抬升 rev，
         # 否则宿主 refresh 与 rpc_data 回包的同 rev 快照都被前端 apply 丢弃。
         archive_signature = (
-            tuple((row.get("id", ""), row.get("title", "")) for row in rows)
+            tuple((row["id"], row["title"], row["project"], row["desc"], row["meta"]) for row in rows)
             if self._tab == "archived"
             else None
         )

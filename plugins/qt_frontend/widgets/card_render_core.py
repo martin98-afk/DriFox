@@ -202,7 +202,6 @@ _ASK_INLINE_CODE_PATTERN = re.compile(r"`[^`\n]{1,80}`")
 _ASK_PROTO_CACHE = None
 _CODE_BLOCK_FINAL_PATTERN = re.compile(r"```")
 # 预编译常用正则
-_LINK_DETECTION_PATTERN = re.compile(r"\[[^\[\]]+\]\([^)\s]+\)")
 _CODE_BLOCK_REMOVE_PATTERN = re.compile(r"```[\s\S]*?```", re.DOTALL)
 _MULTIPLE_SPACES_PATTERN = re.compile(r" +")
 _PRE_CONTENT_PATTERN = re.compile(r"<pre[^>]*>(.*?)</pre>", re.DOTALL)
@@ -655,10 +654,10 @@ def _unwrap_code_blocks_with_context_links(md_text: str) -> str:
     def replacer(match):
         lang_part = match.group(1) or ""
         code_content = match.group(2)
-        if _LINK_DETECTION_PATTERN.search(code_content) and lang_part not in ("python"):
+        # 只解开旧版操作链接。普通 Markdown 示例里的图片、视频仍是代码。
+        if lang_part != "python" and _CONTEXT_LINK_PATTERN.search(code_content):
             return code_content
-        else:
-            return f"```{lang_part}\n{code_content}```" if lang_part else f"```\n{code_content}```"
+        return match.group(0)
 
     return _CODE_BLOCK_PATTERN.sub(replacer, md_text)
 
@@ -4262,7 +4261,8 @@ _SKELETON_CACHE_MAX = 48
 # v179：消息分组按需测高，手动折叠遵循桌面减少动效设置。
 # v180：不再缓存旧版追问区块。
 # v181：代码栏共用复制数据，长回复重复测高复用正文摘要。
-_SKELETON_CACHE_VERSION = 181
+# v182：正文视频链接带播放标志。
+_SKELETON_CACHE_VERSION = 182
 
 
 def _js_literal(value) -> str:

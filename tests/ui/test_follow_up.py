@@ -306,6 +306,37 @@ def test_switch_during_prediction_keeps_request_and_restores_cache(flow, suggest
     assert not controls[0].cancelled()
 
 
+def test_follow_up_switch_blocks_new_and_history_requests(flow, suggestions, qtbot, monkeypatch):
+    import json
+
+    from plugins.extension_host.contracts.plugin_config import parse_config_schema
+    from plugins.extension_host.registries.plugin_config_registry import PluginConfigRegistry
+    from plugins.qt_frontend.widgets.cards.settings.plugin_config_form import PluginConfigForm
+
+    area, calls, _, _, reply = suggestions
+    name = "system-follow-up"
+    manifest = Path(__file__).resolve().parents[2] / "plugins" / name / ".drifox-plugin/plugin.json"
+    registry = PluginConfigRegistry()
+    registry.register(parse_config_schema(name, json.loads(manifest.read_text())["config_schema"]))
+    monkeypatch.setattr(PluginConfigRegistry, "get_instance", lambda: registry)
+    form = PluginConfigForm(name)
+    qtbot.addWidget(form)
+    switch = form._rows["follow_up_enabled"]
+    assert switch.isChecked()
+    switch.setChecked(False)
+    reply()
+    qtbot.wait(300)
+    _open_history(flow, "ui-predict-off")
+    qtbot.wait(850)
+    assert not calls and not area._suggestion_text
+    switch.setChecked(True)
+    _open_history(flow, "ui-predict-on")
+    qtbot.waitUntil(lambda: bool(area._suggestion_text))
+    switch.setChecked(False)
+    qtbot.waitUntil(lambda: not area._suggestion_text)
+    assert len(calls) == 1
+
+
 def test_history_prediction_opt_out_does_not_disable_live(flow, suggestions, qtbot):
     from plugins.extension_host.managers.plugin_config_store import PluginConfigStore
 

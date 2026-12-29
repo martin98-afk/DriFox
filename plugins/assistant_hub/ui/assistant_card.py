@@ -559,10 +559,13 @@ class AssistantCardWidget(QWidget):
         self._avatar.set_text("?")
 
     def _bind_editor(self, aid: str) -> None:
-        self._active_aid = aid
+        # 保存信号按当前助手落盘，切换前先提交输入，避免延迟回调丢失改名或写到另一助手。
+        self._profile.flush_pending_save()
         a = self._mgr.get(aid)
         if not a:
             return
+        self._active_aid = aid
+        self._profile.bind(a.name or a.id, a.user_addressing or self._mgr.user_name())
         # 选中仅加载编辑器（记忆/经验/置顶数据源均显式传 aid）；
         # 全局身份只看主助手，@提及是会话级临时切换
         ap = self._mgr.assistant_avatar_path(aid)
@@ -584,7 +587,6 @@ class AssistantCardWidget(QWidget):
                 return
             self._pending_bind = None
             mgr = self._mgr
-            self._profile.bind(a.name or a.id, a.user_addressing or mgr.user_name())
             shown = mgr.display_user_avatar_path(aid_capture)
             self._profile.set_user_avatar(shown, a.user_addressing or mgr.user_name())
             self._about.set_persona(a.yuan)
@@ -739,8 +741,7 @@ class AssistantCardWidget(QWidget):
         if name:
             self._name_label.setText(name)
             self._avatar.set_text(name)
-        if a.primary:
-            self._reload_all(select_aid=a.id)
+            self._stack.set_name(a.id, name)
 
     # ══════════════════════════════════════════════════
     #  用户头像（消息身份行显示）
@@ -1057,10 +1058,11 @@ class AssistantCardWidget(QWidget):
         a = self._mgr.get(self._active_aid)
         if not a:
             return
+        if a.tool_access == mode:
+            return
         a.tool_access = str(mode or "full")
         self._mgr.update(a)
         self._tool_access.set_mode(a.tool_access)
-        self._notify(f"预置工具已切换为「{mode}」，下一条消息生效")
 
     def _on_view_experience(self, category: str) -> None:
         if not self._active_aid:

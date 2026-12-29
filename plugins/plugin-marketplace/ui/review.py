@@ -10,14 +10,32 @@ from drifox_zero.sdk import use
 permissions = use("service.extension_host:permission_review")
 
 
+def _external_label(spec):
+    return f"{spec['runtime']} · services/{spec['entry']}" if spec else "无外部运行时"
+
+
 def summarize(manifest):
     review = permissions.review_manifest_permissions(manifest, raw_manifest=True)
-    scope = permissions.footprint(manifest)
+    try:
+        scope = permissions.footprint(manifest)
+    except ValueError:
+        # 无效的远端入口只能显示错误，不生成可复用的授权上限。
+        review["invalid_stdio"] = True
+        review["requires_confirmation"] = True
+        review["summary"].append("外部运行时或入口无效，无法安装")
+        return review
+    if "stdio" in scope:
+        review["stdio"] = scope["stdio"]
+        review["requires_confirmation"] = True
+        review["summary"].append(
+            f"外部运行时 · {_external_label(scope['stdio'])}。进程可访问本机资源，仅授权可信代码。"
+        )
     review["isolation"] = scope["isolation"]
     if scope["isolation"]:
         labels = {
             "service_process": "独立服务进程",
             "scoped": "受限计算（实验）",
+            "wasi": "WASI 沙箱",
             "ui_process": "独立界面进程",
             "ui_worker": "界面后台进程",
         }
@@ -44,6 +62,11 @@ def additions(previous, current):
     for field in ("unknown", "patterns"):
         added.extend(sorted(set(current.get(field, ())) - set(previous.get(field, ()))))
     added.extend("取消 " + key for key in previous.get("isolation", ()) if key not in current.get("isolation", ()))
+    if current.get("invalid_stdio"):
+        added.append("外部运行时或入口无效")
+    elif previous.get("stdio") != current.get("stdio"):
+        before, after = _external_label(previous.get("stdio")), _external_label(current.get("stdio"))
+        added.append(f"外部运行时变更 · {before} → {after}")
     # CLI 入口可能不加载 Qt 能力目录，额外比较未被本入口展开的声明。
     visible = {item["id"] for item in current["required"]}
     if not previous["compatibility_mode"]:
@@ -55,6 +78,8 @@ def verifier(name, approved):
     def verify(manifest):
         if not isinstance(manifest, dict) or str(manifest.get("name") or name).strip() != name:
             raise ValueError(f"{name} 的下载清单 plugin.json 缺失或名称不符")
+        if approved.get("invalid_stdio"):
+            raise PermissionError(f"{name} 的外部运行时或入口无效，请重新审查")
         extra = additions(approved, summarize(manifest))
         if extra:
             raise PermissionError(
@@ -66,6 +91,14 @@ def verifier(name, approved):
 
 def index_verifier(meta):
     manifest = meta.get("manifest") if isinstance(meta.get("manifest"), dict) else meta
+    process = manifest.get("service_process")
+    # 索引可限制工具安装申请的能力，但它本身不能授权外部程序。
+    if isinstance(process, dict) and "stdio" in process:
+
+        def require_review(_manifest):
+            raise PermissionError("外部运行时需要在插件市场确认运行时和入口")
+
+        return require_review
     if "capabilities" not in manifest:
         return None
     if manifest is meta and manifest["capabilities"] is None:

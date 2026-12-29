@@ -272,3 +272,63 @@ def test_search_entire_share_history_and_clear_scope(qtbot, tmp_path, monkeypatc
     card._clear_btn.click()
     assert db.get_records() == [] and not card._clear_btn.isEnabled()
     ui.InfoBar.success.assert_called_once()
+
+
+def test_duplicate_downloads_leave_original_and_each_other_intact(qtbot, tmp_path, monkeypatch):
+    from io import BytesIO
+    from pathlib import Path
+    from urllib import request
+
+    root = tmp_path / "sessions"
+    root.mkdir()
+    existing = root / "项目复盘.json"
+    write_text_keep_eol(existing, "本地原件")
+    monkeypatch.setattr(ui, "get_share_dir", lambda: tmp_path)
+    monkeypatch.setattr(ui, "update_record_file_path", Mock())
+    monkeypatch.setattr(ui.InfoBar, "success", Mock())
+    monkeypatch.setattr(request, "urlopen", lambda req, timeout: BytesIO(req.full_url.encode()))
+    items = [ui._RecordItem(dict(record, title="项目复盘")) for record in _records(2)]
+    for item in items:
+        qtbot.addWidget(item)
+        item.show()
+        qtbot.mouseClick(item._download_btn, Qt.LeftButton)
+    qtbot.waitUntil(lambda: all(item._open_btn is not None for item in items))
+    assert existing.read_text() == "本地原件"
+    assert len(set(root.glob("*.json"))) == 3
+    for item in items:
+        assert Path(item._record["file_path"]).read_text() == item._record["upload_url"]
+
+
+@pytest.mark.parametrize("linked", [True, False])
+def test_open_after_file_moved_offers_recovery(qtbot, tmp_path, monkeypatch, linked):
+    path = tmp_path / "项目复盘.json"
+    write_text_keep_eol(path, "临时")
+    record = dict(_records(1)[0], file_path=str(path))
+    if not linked:
+        record["upload_url"] = ""
+    item = ui._RecordItem(record)
+    qtbot.addWidget(item)
+    monkeypatch.setattr(ui.InfoBar, "warning", Mock())
+    item.show()
+    path.unlink()
+    qtbot.mouseClick(item._open_btn, Qt.LeftButton)
+    assert item._open_btn is None
+    ui.InfoBar.warning.assert_called_once()
+    if linked:
+        assert item._download_btn.isEnabled() and item._import_btn.isEnabled()
+    else:
+        assert item._missing_btn.isEnabled() is False and item._import_btn is None
+
+
+def test_unavailable_download_folder_keeps_retry_and_import(qtbot, tmp_path, monkeypatch):
+    item = ui._RecordItem(_records(1)[0])
+    qtbot.addWidget(item)
+    write_text_keep_eol(tmp_path / "sessions", "已有文件")
+    monkeypatch.setattr(ui, "get_share_dir", lambda: tmp_path)
+    monkeypatch.setattr(ui.InfoBar, "error", Mock())
+    item.show()
+    qtbot.mouseClick(item._download_btn, Qt.LeftButton)
+    ui.InfoBar.error.assert_called_once()
+    assert item._download_btn.isEnabled() and item._download_btn.text() == "重试"
+    assert item._import_btn.isEnabled() and item._download_worker is None
+    assert (tmp_path / "sessions").read_text() == "已有文件"

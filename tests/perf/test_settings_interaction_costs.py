@@ -68,3 +68,30 @@ def test_frame_map_churn(qtbot, monkeypatch):
         print("Python 映射连续换代 P50/P95 ms", _measure(cycle))
     print("Qt 映射连续换代 P50/P95 ms", _measure(cycle))
     assert not view._frame_capacity and view._frame_mapping is None
+
+
+def test_settings_nav_typing(qtbot, monkeypatch, tmp_path):
+    from plugins.extension_host.contracts.plugin_config import parse_config_schema
+    from plugins.extension_host.registries.plugin_config_registry import PluginConfigRegistry
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from tests.widgets.test_plugin_settings_page import _FakePM, _info
+
+    plugins = [_info(tmp_path, f"sample-{i}") for i in range(300)]
+    manager = _FakePM(plugins, ())
+    registry = PluginConfigRegistry()
+    monkeypatch.setattr("plugins.extension_host.managers.plugin_manager.PluginManager.get_instance", lambda: manager)
+    monkeypatch.setattr(PluginConfigRegistry, "get_instance", staticmethod(lambda: registry))
+    for info in plugins:
+        fields = [{"key": f"voice{i}", "label": f"语音播报选项{i}", "type": "text"} for i in range(20)]
+        registry.register(parse_config_schema(info.name, {"fields": fields, "title": info.name}))
+
+    card = LLMSettingsCard()
+    qtbot.addWidget(card)
+
+    def cycle():
+        for word in ("语", "语音", "语音播", "语音播报"):
+            card._nav_search.setText(word)
+        assert len(card._nav_plugin_matches) == len(plugins)
+
+    print("300 插件 6000 字段，设置搜索连续四键 P50/P95 ms", _measure(cycle))
+    assert card.pluginSettingsPage is None

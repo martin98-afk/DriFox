@@ -196,7 +196,8 @@ class _AgentCard(QWidget):
         self.update()
 
     def mousePressEvent(self, e):  # noqa: N802
-        self.clicked.emit()
+        if e.button() == Qt.LeftButton:
+            self.clicked.emit()
 
     # ── 绘制 ──
     def paintEvent(self, _e) -> None:  # noqa: N802
@@ -273,7 +274,8 @@ class _AddCard(QWidget):
         p.end()
 
     def mousePressEvent(self, e):  # noqa: N802
-        self.clicked.emit()
+        if e.button() == Qt.LeftButton:
+            self.clicked.emit()
 
 
 class ArcCardStack(QWidget):
@@ -328,6 +330,15 @@ class ArcCardStack(QWidget):
     def set_primary(self, aid: str) -> None:
         self._primary_aid = aid
         self._sync_states()
+
+    def set_name(self, aid: str, name: str) -> None:
+        """改名只更新对应卡片，保持当前选中项和正在编辑的光标。"""
+        for card in self._cards:
+            if card.aid == aid:
+                card.name = name
+                card._avatar.set_text(name)
+                card.update()
+                break
 
     def set_avatar(self, aid: str, avatar_path: str) -> None:
         """更新单卡头像（人格头像变更后由宿主调用）。"""

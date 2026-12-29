@@ -16,6 +16,8 @@ import os
 import sys
 from pathlib import Path
 
+import pytest
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt5.QtCore import Qt
 
@@ -167,3 +169,70 @@ def test_empty_queue_allocates_no_children_and_releases_last_editor(qtbot):
     refresh(host)
     assert card.entry_count == 0 and card._editor is None
     qtbot.waitUntil(lambda: sip.isdeleted(row) and sip.isdeleted(editor))
+
+
+@pytest.fixture
+def queue_host(qtbot):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+
+    class Host:
+        _pending_entries_for = OpenAIChatToolWindow._pending_entries_for
+        _refresh_queue_card = OpenAIChatToolWindow._refresh_queue_card
+        _continue_pending_for_session = OpenAIChatToolWindow._continue_pending_for_session
+
+    host = Host()
+    host._window_id = "test"
+    host._current_project = "project"
+    host._card_manager = Mock()
+    host._queue_message_card = QueueMessageCard()
+    qtbot.addWidget(host._queue_message_card)
+    host.backend = SimpleNamespace(session_by_id=lambda sid: None, send_to_session=Mock())
+    host._pending_message_queue = [{"id": sid, "text": sid, "session_id": sid} for sid in ("a", "b")]
+    return host
+
+
+@pytest.mark.parametrize(
+    ("active", "accepted", "refreshes"), [("a", True, 0), ("a", False, 0), (None, True, 1), ("", False, 2)]
+)
+def test_background_queue_refresh_only_when_visible(queue_host, active, accepted, refreshes):
+    host = queue_host
+    host._current_session_id = active
+    host._refresh_queue_card()
+    host._card_manager.reset_mock()
+    host.backend.send_to_session.return_value = "request" if accepted else None
+
+    assert host._continue_pending_for_session("b") is accepted
+    assert host.backend.send_to_session.call_args.args == ("b", "b")
+    expected = ["a"] if accepted else ["a", "b"]
+    assert [entry["id"] for entry in host._pending_message_queue] == expected
+    assert [row.property("msg_id") for row in host._queue_message_card._rows()] == (["a"] if active else expected)
+    assert host._card_manager.refresh_layer.call_count == refreshes
+
+
+@pytest.mark.parametrize("switched_to", ["b", None])
+def test_background_queue_reentrant_send_switches_session_before_rollback(queue_host, switched_to):
+    host = queue_host
+    host._current_session_id = "a"
+    host._refresh_queue_card()
+    host._card_manager.reset_mock()
+    sent = []
+
+    def send(sid, text, **kwargs):
+        sent.append(sid)
+        if sid == "b":
+            host._current_session_id = switched_to
+            host._refresh_queue_card()
+            host._continue_pending_for_session("a")
+            raise RuntimeError("续发失败")
+        return "request"
+
+    host.backend.send_to_session.side_effect = send
+    assert not host._continue_pending_for_session("b")
+    assert sent == ["b", "a"]
+    assert [entry["id"] for entry in host._pending_message_queue] == ["b"]
+    assert [row.property("msg_id") for row in host._queue_message_card._rows()] == ["b"]
+    # 切换会话和回插各刷新一次，显示全部时还要反映 a 的出队。
+    assert host._card_manager.refresh_layer.call_count == (2 if switched_to else 3)

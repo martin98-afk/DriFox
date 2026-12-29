@@ -1567,6 +1567,37 @@ def test_file_wait_without_worker_opens_bot_creator(bot, qtbot):
 
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_file_wait_uses_selected_bot_and_shows_its_workspace(bot, qtbot, tmp_path):
+    c = bot.controller()
+    c.api.invoke("team.bot.save", dict(name="编辑", workDir=str(tmp_path)))
+    c.api.invoke("team.bot.save", dict(name="验收"))
+    worker = next(b for b in c.data["bots"] if b["name"] == "验收")
+    c.select(worker)
+    chat = bot.webview.Chat()
+    qtbot.addWidget(chat)
+    chat.resize(730, 680)
+    chat.show()
+    wait_web(qtbot, chat)
+
+    def js(code):
+        return evaluate(qtbot, chat, "const target=root.querySelector('[aria-label^=执行条件任务]');" + code)
+
+    js("root.getElementById('dri-schedule').click();return true")
+    qtbot.waitUntil(lambda: bool(js("return !!target")))
+    assert js("target.closest('details').open=true;return target.value") == worker["id"]
+    assert "固定目录" in js("return target.form.textContent")
+    assert not js("return !!target.form.querySelector('button[type=submit]')")
+    js("target.selectedIndex=0;target.dispatchEvent(new Event('change'));return true")
+    assert str(tmp_path) in js("return target.form.textContent")
+    assert js("return !!target.form.querySelector('button[type=submit]')")
+    js("""target.selectedIndex=1;target.dispatchEvent(new Event('change'));
+        target.form.querySelector('button').click();return true""")
+    qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('.pi-settings[open] #bot-form #bot-work-dir')")))
+    assert js("return root.getElementById('bot-id').value") == worker["id"]
+    assert not c.data["schedules"]
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 def test_schedule_from_group_draft(bot, qtbot):
     c = bot.controller()
     c.api.invoke("team.bot.save", dict(name="编辑"))

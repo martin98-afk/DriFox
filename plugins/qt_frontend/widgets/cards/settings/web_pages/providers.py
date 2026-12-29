@@ -158,6 +158,7 @@ STYLE = """/* 供应商统一页：列表 / 供应商墙 / 表单共用同一搜
 }
 .provider-desc {
     overflow: hidden;
+    text-overflow: ellipsis;
     white-space: nowrap;
     font-size: .78em;
     color: var(--text-muted);
@@ -480,13 +481,26 @@ function makeProviders(row) {
         });
     }
 
+    function matchProvider(item, words) {
+        const terms = words.filter(word => !matches(item.search || item.name, word));
+        if (!terms.length) return item;
+        // 所有剩余关键词必须落在同一个模型上，避免把两个模型拼成一次匹配。
+        const hits = (item.search_models || []).filter(([name]) => terms.every(word => matches(name, word)));
+        if (!hits.length) return null;
+        const [name, enabled] = hits[0];
+        const more = hits.length > 1 ? ' 等 ' + hits.length + ' 个模型' : '';
+        return {...item, desc: name + (enabled ? '' : '（未启用）') + more};
+    }
+
     function renderList() {
         const q = keyword.trim().toLowerCase();
+        const words = q.split(/\s+/);
         listRoot.textContent = '';
         let matched = 0;
         const total = groups.reduce((n, g) => n + ((g.items || []).length), 0);
         for (const group of groups) {
-            const items = (group.items || []).filter((it) => !q || matches(it.search || it.name, q));
+            const rows = group.items || [];
+            const items = q ? rows.map(item => matchProvider(item, words)).filter(Boolean) : rows;
             if (q && !items.length) continue;
             matched += items.length;
             const section = el('section', 'plugin-group provider-group');
@@ -496,7 +510,7 @@ function makeProviders(row) {
             const anchor = el('span', 'provider-group-anchor');
             anchor.style.background = group.color || 'var(--text-muted)';
             headMain.appendChild(anchor);
-            headMain.appendChild(el('span', 'plugin-name', group.label || ''));
+            headMain.appendChild(el('span', 'plugin-name', (group.label || '') + '（' + items.length + '）'));
             head.appendChild(headMain);
             section.appendChild(head);
             const rowsBox = el('div', 'pr-list-rows');

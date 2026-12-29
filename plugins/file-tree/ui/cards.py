@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import time
+from collections import deque
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
@@ -453,6 +454,7 @@ def _styled_input_dialog(
     confirm_text: str = "确定",
     cancel_text: str = "取消",
     parent_widget: Optional[QWidget] = None,
+    on_confirm: Optional[Callable[[str], str]] = None,
 ) -> Tuple[str, bool]:
     """创建适配主题色的单行输入弹框 — 统一 MaskDialogBase 风格
 
@@ -530,6 +532,17 @@ def _styled_input_dialog(
             )
             self._edit.returnPressed.connect(self._accept)
             layout.addWidget(self._edit)
+            self._error = QLabel(self.widget)
+            self._error.setWordWrap(True)
+            self._error.setTextFormat(Qt.PlainText)
+            self._error.setStyleSheet(
+                f"color: {'#ff998d' if is_dark else '#b42318'}; background: transparent; padding-top: 6px;"
+                f"font-family: '{ff}'; font-size: {font_size - 1}px;"
+            )
+            self._error.hide()
+            self._edit.textChanged.connect(self._error.hide)
+            self._edit.textChanged.connect(lambda: self._edit.setAccessibleDescription(""))
+            layout.addWidget(self._error)
             layout.addSpacing(16)
 
             btn_layout = QHBoxLayout()
@@ -538,6 +551,7 @@ def _styled_input_dialog(
             def _make_btn(label_text: str, is_primary: bool):
                 btn = TransparentPushButton(label_text, self.widget)
                 btn.setCursor(Qt.PointingHandCursor)
+                btn.setAutoDefault(False)
                 btn.setFixedHeight(36)
                 if is_primary:
                     btn.setStyleSheet(
@@ -565,7 +579,6 @@ def _styled_input_dialog(
             cancel_btn = _make_btn(cancel_text, False)
             cancel_btn.clicked.connect(self.reject)
             confirm_btn = _make_btn(confirm_text, True)
-            confirm_btn.setDefault(True)
             confirm_btn.clicked.connect(self._accept)
             btn_layout.addWidget(cancel_btn)
             btn_layout.addWidget(confirm_btn)
@@ -576,7 +589,18 @@ def _styled_input_dialog(
             self.widget.setMaximumSize(620, 720)
 
         def _accept(self):
-            self._result = self._edit.text()
+            if self._accepted:
+                return
+            text = self._edit.text()
+            if on_confirm is not None:
+                error = on_confirm(text.strip())
+                if error:
+                    self._error.setText(error)
+                    self._error.show()
+                    self._edit.setAccessibleDescription(error)
+                    self._edit.setFocus()
+                    return
+            self._result = text
             self._accepted = True
             self.accept()
 
@@ -586,8 +610,11 @@ def _styled_input_dialog(
             self._edit.selectAll()
 
     dialog = _Dialog(parent_widget)
-    dialog.exec_()
-    return dialog._result, dialog._accepted
+    try:
+        dialog.exec_()
+        return dialog._result, dialog._accepted
+    finally:
+        dialog.deleteLater()
 
 
 class _SearchEdit(ChoiceSearch):
@@ -755,7 +782,7 @@ class FileTreeCard(QWidget):
         self._scanner: Optional[_TreeScanner] = None
         # 扫描串行队列：[(dir, dedup_key, on_done)]。任何时刻只一个扫描在跑，
         # 其余排队 —— 不杀线程（quit 打断不了 os.scandir，wait 会阻塞主线程）
-        self._scan_queue: List[Tuple[str, str, Callable]] = []
+        self._scan_queue: deque[Tuple[str, str, Callable]] = deque()
         self._scan_queued: set = set()  # 已排队/在途的 dedup_key（幂等去重）
         self._scan_gen: int = 0  # 树世代：换根时 +1，在途扫描的旧世代回调作废
         self._colors: dict = {}
@@ -773,7 +800,7 @@ class FileTreeCard(QWidget):
         # 当前展开目录（原路径，实时维护；换项目时并入 _view_state_cache）
         self._live_expanded: set = set()
         # 视图状态恢复队列（整树 reset 后按路径串行还原展开/选中/滚动）
-        self._pending_expand: List[str] = []
+        self._pending_expand: deque[str] = deque()
         self._pending_selected: List[str] = []
         self._pending_scroll: int = 0
         # 队首目录扫描请求发起时刻（monotonic）：超时跳过防单层拖死整队
@@ -1331,9 +1358,9 @@ class FileTreeCard(QWidget):
     def _expanded_source_paths(self) -> List[str]:
         """当前展开中的目录 source 路径（BFS，父在子前 —— 恢复时须按此序串行展开）"""
         paths: List[str] = []
-        stack = [QModelIndex()]
-        while stack:
-            parent = stack.pop(0)
+        queue = deque([QModelIndex()])
+        while queue:
+            parent = queue.popleft()
             for row in range(self._source_model.rowCount(parent)):
                 src_idx = self._source_model.index(row, 0, parent)
                 if not src_idx.isValid() or not src_idx.data(FileTreeModel.COL_IS_DIR):
@@ -1344,7 +1371,7 @@ class FileTreeCard(QWidget):
                 path = src_idx.data(FileTreeModel.COL_PATH)
                 if path:
                     paths.append(path)
-                stack.append(src_idx)
+                queue.append(src_idx)
         return paths
 
     def _snapshot_view_state(self) -> dict:
@@ -1371,7 +1398,7 @@ class FileTreeCard(QWidget):
 
     def _restore_view_state(self, state: dict) -> None:
         """按快照还原视图状态：串行展开 → 选中 → 滚动"""
-        self._pending_expand: List[str] = list(state.get("expanded") or [])
+        self._pending_expand = deque(state.get("expanded") or ())
         self._pending_selected: List[str] = list(state.get("selected") or [])
         self._pending_scroll: int = int(state.get("scroll") or 0)
         self._pending_expand_since = 0.0
@@ -1390,19 +1417,19 @@ class FileTreeCard(QWidget):
             node = self._source_model.find_node(path)
             if node is None or not node.is_dir:
                 logger.debug(f"[FileTree] 恢复队列跳过(节点不存在): {path}")
-                self._pending_expand.pop(0)
+                self._pending_expand.popleft()
                 self._pending_expand_since = 0.0
                 continue  # 路径已不在（换了项目 / 已被删除）
             if self._source_model.node_is_failed(path):
                 logger.debug(f"[FileTree] 恢复队列跳过(已熔断): {path}")
-                self._pending_expand.pop(0)
+                self._pending_expand.popleft()
                 self._pending_expand_since = 0.0
                 continue  # 熔断：不反复重试（用户点刷新可恢复）
             src_idx = self._source_model._index_for_node(node)
             proxy_idx = self._proxy_model.mapFromSource(src_idx)
             if not proxy_idx.isValid():
                 logger.debug(f"[FileTree] 恢复队列跳过(proxy 无效): {path}")
-                self._pending_expand.pop(0)
+                self._pending_expand.popleft()
                 self._pending_expand_since = 0.0
                 continue  # 父级尚未加载，当前不可达
             if not node.loaded:
@@ -1413,7 +1440,7 @@ class FileTreeCard(QWidget):
                 now = time.monotonic()
                 if self._pending_expand_since and now - self._pending_expand_since > _EXPAND_WAIT_TIMEOUT_S:
                     logger.warning(f"[FileTree] 恢复队列等待扫描超时，跳过: {path}")
-                    self._pending_expand.pop(0)
+                    self._pending_expand.popleft()
                     self._pending_expand_since = 0.0
                     self._source_model.clear_loading(path)
                     continue
@@ -1421,7 +1448,7 @@ class FileTreeCard(QWidget):
                     self._pending_expand_since = now
                 self._on_lazy_scan(path)
                 return
-            self._pending_expand.pop(0)
+            self._pending_expand.popleft()
             self._pending_expand_since = 0.0
             if not self._tree_view.isExpanded(proxy_idx):
                 t0 = time.perf_counter()
@@ -1711,7 +1738,7 @@ class FileTreeCard(QWidget):
             self._request_scan(scan_dir, lambda entries, _d=scan_dir: self._on_child_scan_done(entries, _d))
 
     def _reset_scan_queue(self):
-        self._scan_queue = []
+        self._scan_queue.clear()
         self._scan_queued.clear()
         self._source_model.clear_all_loading()
         self._source_model.clear_failed()  # 重扫重置熔断（点刷新可恢复失败目录）
@@ -1742,7 +1769,7 @@ class FileTreeCard(QWidget):
         self._source_model.mark_loading(scan_dir)  # 入队即占位，覆盖整个生命周期
         item = (scan_dir, key, on_done)
         if urgent:
-            self._scan_queue.insert(0, item)
+            self._scan_queue.appendleft(item)
         else:
             self._scan_queue.append(item)
         self._pump_scan_queue()
@@ -1764,7 +1791,7 @@ class FileTreeCard(QWidget):
         """
         if self._worker_thread is not None or not self._scan_queue:
             return
-        scan_dir, key, on_done = self._scan_queue.pop(0)
+        scan_dir, key, on_done = self._scan_queue.popleft()
         gen = self._scan_gen
         self._current_scan_target = scan_dir
         self._current_dispatch = (gen, key, scan_dir, on_done)
@@ -2294,6 +2321,27 @@ class FileTreeCard(QWidget):
         from .scanner import _should_show
 
         kind = "文件夹" if directory else "文件"
+
+        def create(name: str) -> str:
+            # 直接尝试独占创建，避免预检与实际写入之间的重名竞争。
+            if not name:
+                return f"请输入{kind}名。"
+            if name in {".", ".."} or "/" in name or "\\" in name or Path(name).drive:
+                return f"请输入单个{kind}名，不要包含路径。"
+            path = Path(parent_path) / name
+            try:
+                if directory:
+                    path.mkdir()
+                else:
+                    path.touch(exist_ok=False)
+            except FileExistsError:
+                return f"「{name}」已存在，请换个名字。"
+            except PermissionError:
+                return "没有权限写入这个文件夹，请选择其他位置。"
+            except (OSError, ValueError) as exc:
+                return f"创建「{name}」失败。{exc}"
+            return ""
+
         name, ok = _styled_input_dialog(
             self._colors,
             f"新建{kind}",
@@ -2301,42 +2349,12 @@ class FileTreeCard(QWidget):
             placeholder=f"请输入{kind}名",
             confirm_text="新建",
             parent_widget=self.window(),
+            on_confirm=create,
         )
+        if not ok:
+            return
         name = name.strip()
-        if not ok or not name:
-            return
-
-        def warn(reason: str):
-            _styled_message_box(
-                self._colors,
-                QMessageBox.Warning,
-                f"无法新建{kind}",
-                reason,
-                QMessageBox.Ok,
-                QMessageBox.Ok,
-                parent_widget=self.window(),
-            )
-
-        if name in {".", ".."} or "/" in name or "\\" in name or Path(name).drive:
-            warn(f"请输入单个{kind}名，不要包含路径。")
-            return
-
         path = Path(parent_path) / name
-        try:
-            if directory:
-                path.mkdir()
-            else:
-                path.touch(exist_ok=False)
-        except FileExistsError:
-            warn(f"「{name}」已存在，请换个名字。")
-            return
-        except PermissionError:
-            warn("没有权限写入这个文件夹，请选择其他位置。")
-            return
-        except (OSError, ValueError) as exc:
-            warn(f"创建「{name}」失败。{exc}")
-            return
-
         self._refresh_dir_in_model(parent_path)
         if not _should_show(name, directory):
             self._notify(f"已创建「{name}」。文件树默认隐藏此项。", kind="info", title="文件树")

@@ -118,3 +118,74 @@ def test_choose_files_preserves_draft_and_undo(ui_app, qtbot, tmp_path, monkeypa
     finally:
         window._clear_input_area()
         window._clear_attachments()
+
+
+@pytest.mark.ui
+def test_rapid_image_pastes_keep_separate_attachments(ui_app, qtbot, tmp_path, monkeypatch):
+    from datetime import datetime
+    from unittest.mock import Mock
+
+    from plugins.qt_frontend.widgets import bottom_input_area
+
+    window = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=15000)
+    window._clear_input_area()
+    window._clear_attachments()
+    edit = window.input_area
+    monkeypatch.setattr(bottom_input_area, "base_paths", Mock(get_app_data_dir=lambda: tmp_path))
+    clock = Mock()
+    clock.now.return_value = datetime(2026, 12, 29, 12, 34, 56)
+    monkeypatch.setattr(bottom_input_area, "datetime", clock)
+    # 模拟两张图都在等编码线程，磁盘上暂时看不到第一张。
+    colors = [0xFF0055CC, 0xFFFF6600]
+    try:
+        with edit._paste_save_semaphore, edit._paste_save_semaphore:
+            for color in colors:
+                image = QImage(32, 32, QImage.Format_RGB32)
+                image.fill(color)
+                mime = QMimeData()
+                mime.setImageData(image)
+                edit.insertFromMimeData(mime)
+            paths = window._attachments.copy()
+        assert edit._wait_pending_image_saves()
+        assert len(paths) == len(set(paths)) == 2
+        assert [QImage(path).pixel(0, 0) for path in paths] == colors
+        edit.undo()
+        assert window._attachments == paths[:1]
+        edit.redo()
+        assert window._attachments == paths
+    finally:
+        window._clear_input_area()
+        window._clear_attachments()
+
+
+@pytest.mark.ui
+def test_escape_leaves_input_history_and_restores_draft_image(ui_app, qtbot, tmp_path, monkeypatch):
+    from PyQt5.QtCore import Qt
+
+    window = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=15000)
+    window._clear_input_area()
+    window._clear_attachments()
+    edit = window.input_area
+    monkeypatch.setattr(edit, "_history_list", [])
+    edit.load_history(["最近的提问", "之前的提问"])
+    path = str(tmp_path / "未发送的图.png")
+    image = QImage(32, 32, QImage.Format_RGB32)
+    image.fill(0xFF0055CC)
+    assert image.save(path)
+    try:
+        edit.insert_attachments([path])
+        qtbot.keyClick(edit, Qt.Key_Up)
+        qtbot.keyClick(edit, Qt.Key_Up)
+        assert edit.toPlainText() == "之前的提问" and window._attachments == []
+        qtbot.keyClick(edit, Qt.Key_Escape)
+        assert edit.toPlainText() == "" and window._attachments == [path]
+        qtbot.keyClick(edit, Qt.Key_Up)
+        assert edit.toPlainText() == "最近的提问"
+        qtbot.keyClicks(edit, "new")
+        qtbot.keyClick(edit, Qt.Key_Escape)
+        assert edit.toPlainText() == "最近的提问new"
+    finally:
+        window._clear_input_area()
+        window._clear_attachments()

@@ -1089,7 +1089,9 @@ def test_password_sync_roundtrip(qtbot, monkeypatch, tmp_path):
         disk = cfg.file.read_bytes()
         assert b"fictional-test-key" not in disk
         assert is_ciphertext(next(iter(json.loads(disk)["LLM"]["SavedProviders"].values()))["API_KEY"])
-        repo.read.return_value = repo.write.call_args.args[0], "sha"
+        # 恢复时远端内容已一致就不会回写，下一轮仍应读取原来的远端数据。
+        if repo.write.called:
+            repo.read.return_value = repo.write.call_args.args[0], "sha"
         repo.write.reset_mock()
         assert sync()[0]
         repo.write.assert_not_called()

@@ -55,6 +55,26 @@ def test_history_switcher(qtbot, monkeypatch):
             search.input.dispatchEvent(new KeyboardEvent('keydown', {key:'ArrowDown'}));
     """)
     qtbot.waitUntil(lambda: js("document.querySelector('.key-active')?._item.id") == "s20")
+    # 长列表按可视页移动；输入法组字、带修饰键和普通文本编辑不触发翻页。
+    assert js("""(() => {
+        const press = (key, extra = {}) => search.input.dispatchEvent(new KeyboardEvent('keydown', {key, ...extra}));
+        const before = activePosition, rows = Math.floor(host.clientHeight / rowHeight());
+        press('PageDown', {isComposing:true});
+        press('PageDown', {shiftKey:true});
+        if (activePosition !== before || rows <= 1) return false;
+        press('PageDown');
+        if (activePosition !== before + rows) return false;
+        press('PageUp');
+        return activePosition === before && document.activeElement === search.input;
+    })()""")
+    from PyQt5.QtCore import Qt
+
+    # 从 Qt 键盘入口穿过 Servo 宿主，不只验证 JS 分发的合成事件。
+    target = page.view.focusProxy() or page.view
+    qtbot.keyClick(target, Qt.Key_PageDown)
+    qtbot.waitUntil(lambda: js("activePosition > 21"))
+    qtbot.keyClick(target, Qt.Key_PageUp)
+    qtbot.waitUntil(lambda: js("activePosition === 20"))
     page.run_js("""
         search.input.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', isComposing:true}));
         search.input.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape'}));
@@ -82,6 +102,25 @@ def test_history_switcher(qtbot, monkeypatch):
     page.emit("state", {"rows": {"s27": "", "s31": "question"}})
     qtbot.waitUntil(lambda: js("document.querySelector('.key-active')?._item.id") == "s31")
     assert js("list.items.length") == 1
+
+    # 未读和运行状态交叉更新。筛选集合未变时，保留其余行、光标及滚动位置。
+    assert js("""(() => {
+        applyStatePatch({unreadRows:Object.fromEntries(state.rows.map(row => [row.id, true]))});
+        setStatusFilter('unread');
+        for (let i = 0; i < 20; ++i)
+            search.input.dispatchEvent(new KeyboardEvent('keydown', {key:'ArrowDown'}));
+        const first = list.items[0], key = activeKey, top = host.scrollTop;
+        applyStatePatch({rows:{s20:'thinking'}, unreadRows:{s20:true}});
+        return [list.items[0] === first, list.items[20].state, activeKey === key, top > 0 && host.scrollTop === top];
+    })()""") == [True, "thinking", True, True]
+    qtbot.waitUntil(lambda: js("!!host.querySelector('.key-active .run-state.running')"))
+    assert js("""(() => {
+        applyStatePatch({unreadRows:{s0:false}});
+        const shifted = list.items[activePosition].id;
+        setStatusFilter('running');
+        applyStatePatch({rows:{s20:'streaming', s19:'error'}, unreadRows:{s20:false}});
+        return [shifted, list.items.length, list.items[0].id, list.items[0].state, list.items[0].unread];
+    })()""") == ["s20", 1, "s20", "streaming", False]
 
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")

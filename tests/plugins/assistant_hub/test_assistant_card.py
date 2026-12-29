@@ -108,6 +108,59 @@ def test_card_construct_and_bind(tmp_path, monkeypatch):
     assert refreshed == [b.id]
 
 
+def test_profile_saved_before_switch_and_close(tmp_path, monkeypatch, qtbot):
+    from PyQt5.QtCore import Qt
+
+    manager_type = card_mod.AssistantManager
+    monkeypatch.setattr(manager_type, "_instance", None)
+    mgr = manager_type.get_instance(root_dir=str(tmp_path / "hub"))
+    card = card_mod.AssistantCardWidget()
+    qtbot.addWidget(card)
+    card.resize(770, 630)
+    card.show()
+    qtbot.waitUntil(lambda: card._pending_bind is None)
+    first, second = card._stack._cards[:2]
+    original = second.name
+    for field, text in ((card._profile._name, "Fox"), (card._profile._addressing, "Sam")):
+        field.selectAll()
+        qtbot.keyClicks(field, text)
+    qtbot.mouseClick(second, Qt.LeftButton)
+    qtbot.waitUntil(lambda: card._pending_bind is None)
+    assert mgr.get(first.aid).name == first.name == "Fox"
+    assert mgr.get(first.aid).user_addressing == "Sam"
+    assert card._profile._name.text() == original
+    assert not card._profile._debounce.isActive()
+    card._profile._name.selectAll()
+    qtbot.keyClicks(card._profile._name, "Fox2")
+    card.hide()
+    assert mgr.get(second.aid).name == second.name == "Fox2"
+    assert not card._profile._debounce.isActive()
+
+
+def test_cards_only_activate_on_left_click(tmp_path, monkeypatch, qtbot):
+    from PyQt5.QtCore import Qt
+
+    manager_type = card_mod.AssistantManager
+    monkeypatch.setattr(manager_type, "_instance", None)
+    mgr = manager_type.get_instance(root_dir=str(tmp_path / "hub"))
+    card = card_mod.AssistantCardWidget()
+    qtbot.addWidget(card)
+    card.show()
+    qtbot.waitUntil(lambda: card._pending_bind is None)
+    assistant = mgr.get(card._active_aid)
+    original = assistant.yuan, assistant.tool_access
+    persona = next(chip for chip in card._about._chips if not chip._selected)
+    tools = card._tool_access._chips["none"]
+    for target in (card._stack._cards[1], persona, tools):
+        qtbot.mouseClick(target, Qt.RightButton)
+    assert card._active_aid == assistant.id
+    assert (assistant.yuan, assistant.tool_access) == original
+    qtbot.mouseClick(persona, Qt.LeftButton)
+    assert assistant.yuan != original[0]
+    qtbot.mouseClick(tools, Qt.LeftButton)
+    assert assistant.tool_access == "none" and tools._selected
+
+
 def test_card_persona_change(tmp_path):
     mgr_mod = sys.modules["assistant_hub_manager"]
     mgr_mod.AssistantManager.reset_instance()

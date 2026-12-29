@@ -70,7 +70,7 @@ class Activation:
             if not self.closed and not self.scope.closed:
                 self.cleanup = cleanup
                 return
-        if cleanup:
+        if cleanup is not None:
             _run_cleanup(cleanup)
 
     def _close(self):
@@ -80,5 +80,5 @@ class Activation:
             if (pending := self.scope.pending_setups) is not None:
                 pending.pop(self._activate, None)
             cleanup, self.cleanup = self.cleanup, None
-        if cleanup:
+        if cleanup is not None:
             _run_cleanup(cleanup)

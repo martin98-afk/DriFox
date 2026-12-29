@@ -487,6 +487,73 @@ def test_settings_search_routes_to_matching_plugin(env, qtbot, fresh_ui_registry
     assert card.__dict__.get("_nav_anim") is None
 
 
+@pytest.mark.parametrize(
+    ("query", "expected"), [("语音 Key", "voice-reply"), ("git-panel", "git-panel"), ("browser", "browser")]
+)
+def test_settings_search_finds_plugin_names_and_fields(env, qtbot, query, expected):
+    from PyQt5.QtCore import Qt
+
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+
+    card = LLMSettingsCard()
+    qtbot.addWidget(card)
+    card._nav_search.setText(query)
+    assert card.pluginSettingsPage is None
+    assert card._nav_match == "plugins"
+    qtbot.keyClick(card._nav_search, Qt.Key_Return)
+    assert card.showing_plugin_settings(expected)
+
+
+def test_settings_search_reuses_fields_until_reload(env, qtbot, fresh_ui_registry, monkeypatch):
+    from plugins.extension_host.contracts.plugin_config import PluginConfigSchema
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+
+    card = LLMSettingsCard()
+    qtbot.addWidget(card)
+    registry = PluginConfigRegistry.get_instance()
+    reads = []
+    fields = PluginConfigSchema.form_fields.fget
+
+    def counted(schema):
+        reads.append(schema.plugin_name)
+        return fields(schema)
+
+    monkeypatch.setattr(PluginConfigSchema, "form_fields", property(counted))
+    for query in ("引", "引擎", "语音 引擎"):
+        card._nav_search.setText(query)
+        assert card._nav_plugin_matches == {"voice-reply"}
+    assert reads.count("voice-reply") == 1
+    assert card.pluginSettingsPage is None
+
+    registry.register(parse_config_schema("voice-reply", {
+        "title": "音频", "fields": [{"key": "speed", "label": "朗读速度", "type": "number"}],
+    }))
+    fresh_ui_registry.register_settings_card("browser", "new", "页面录制", QWidget)
+    card.rebuild_plugin_cards()
+    assert not card._nav_plugin_matches
+    card._nav_search.setText("朗读速度")
+    assert card._nav_plugin_matches == {"voice-reply"}
+    card._nav_search.setText("页面录制")
+    assert card._nav_plugin_matches == {"browser"}
+    assert reads.count("voice-reply") == 2
+    assert card.pluginSettingsPage is None
+
+
+def test_settings_search_transfers_ambiguous_plugin_query(env, qtbot, fresh_ui_registry):
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+
+    for plugin in ("browser", "git-panel"):
+        fresh_ui_registry.register_settings_card(plugin, plugin + "-config", "批量导出", QWidget)
+    card = LLMSettingsCard()
+    qtbot.addWidget(card)
+    card._nav_search.setText("批量导出")
+    assert card.pluginSettingsPage is None
+    card._nav_buttons["plugins"].click()
+    page = card.pluginSettingsPage
+    assert page._search.text() == "批量导出"
+    assert page._visible_names == {"browser", "git-panel"}
+
+
 def test_hide_during_plugin_navigation_finishes_layout(env, qtbot, monkeypatch):
     from plugins.qt_frontend.utils.design_tokens import Animations
     from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard

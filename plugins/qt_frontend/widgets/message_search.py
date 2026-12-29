@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import Any, cast
 
 from PyQt5.QtCore import QEvent, QRectF, Qt, QTimer, QVariantAnimation, pyqtBoundSignal, pyqtSignal
-from PyQt5.QtGui import QColor, QKeyEvent, QPainter, QTextCharFormat, QTextCursor, QTextDocument
+from PyQt5.QtGui import QColor, QKeyEvent, QKeySequence, QPainter, QTextCharFormat, QTextCursor, QTextDocument
 from PyQt5.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QLineEdit, QSizePolicy, QTextEdit
 
 from ..qt.controls import LineEdit
@@ -400,7 +400,6 @@ class MessageSearchBar(QFrame):
         self._search_generation = 0
         self.direction = 1
         self.input.returnPressed.connect(lambda: self._navigate(1))
-        self.input.installEventFilter(self)
         layout.addWidget(self.input, 1)
 
         self.result_label = _MatchCount(self)
@@ -429,6 +428,8 @@ class MessageSearchBar(QFrame):
         self.close_button.setToolTip("关闭搜索（Esc）")
         self.close_button.clicked.connect(self._on_closed)
         layout.addWidget(self.close_button)
+        for control in (self.input, self.previous_button, self.next_button, self.close_button):
+            control.installEventFilter(self)
         self._set_navigation(False)
         self.refresh_theme()
         self.hide()
@@ -524,8 +525,13 @@ class MessageSearchBar(QFrame):
         super().hideEvent(a0)
 
     def eventFilter(self, a0, a1):
-        if a0 is self.input and a1 is not None and a1.type() == QEvent.Type.KeyPress:
+        if a1 is not None and a1.type() == QEvent.Type.KeyPress:
             event = cast(QKeyEvent, a1)
+            # 独立搜索窗拿到焦点后，主窗的查找快捷键不一定能收到事件。
+            if event.matches(QKeySequence.StandardKey.Find):
+                self.input.setFocus()
+                self.input.selectAll()
+                return True
             if event.key() == Qt.Key.Key_Escape:
                 self._on_closed()
                 return True
@@ -539,11 +545,13 @@ class MessageSearchBar(QFrame):
             ):
                 self._navigate(-1 if mods == Qt.KeyboardModifier.ShiftModifier else 1)
                 return True
-            if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and bool(
-                event.modifiers() & Qt.KeyboardModifier.ShiftModifier
-            ):
-                self._navigate(-1)
-                return True
+            if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                if mods & Qt.KeyboardModifier.ShiftModifier:
+                    self._navigate(-1)
+                    return True
+                if isinstance(a0, ComposerButton) and mods in (Qt.NoModifier, Qt.KeypadModifier):
+                    a0.click()
+                    return True
         return super().eventFilter(a0, a1)
 
     def _on_closed(self):

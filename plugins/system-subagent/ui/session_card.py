@@ -308,6 +308,9 @@ class SubAgentSessionCard(BaseSettingsCard):
         self._summary: Dict[str, Any] = {}
         self._logs_provider: Optional[Callable[[], Dict]] = None
         self._bound_session_id = ""
+        self._thread_id = ""
+        self._draft_action = "send"
+        self._drafts: dict[tuple[str, str, str], tuple[str, str]] = {}
         self._last_log_count = 0
         self._result_appended = False
         # 当前页面是空态页（无日志内容）：
@@ -419,7 +422,10 @@ class SubAgentSessionCard(BaseSettingsCard):
 
     def _update_input(self):
         action = self._action.currentData()
-        self._message.setEnabled(action in {"send", "fork", "answer"})
+        editable = action in {"send", "fork", "answer"}
+        if editable:
+            self._draft_action = action
+        self._message.setEnabled(editable)
         self._message.setPlaceholderText(
             {
                 "send": "给子代理的消息",
@@ -448,6 +454,9 @@ class SubAgentSessionCard(BaseSettingsCard):
                 extra["question_id"] = questions[labels.index(selected)]["event_id"]
                 action = "send"
             response = facade.control_thread(session_id, action, self._thread_id, message=message, **extra)
+            # show_session 可能同步切换到下一轮；先清除已投递内容，避免它被存回旧草稿。
+            if message:
+                self._message.clear()
             if response.get("task_ids"):
                 facade.show_session(response["turn_id"], self._agent_name)
                 feedback = ""
@@ -457,8 +466,6 @@ class SubAgentSessionCard(BaseSettingsCard):
                 )
             if response.get("resume_error"):
                 feedback = "答复已保存。恢复失败：" + response["resume_error"]
-            if message:
-                self._message.clear()
         except (ValueError, TypeError, RuntimeError) as exc:
             feedback = str(exc)
         self._thread_feedback.setText(feedback)
@@ -704,6 +711,16 @@ class SubAgentSessionCard(BaseSettingsCard):
     # 对外接口
     # ───────────────────────────────────────────────────────────
 
+    def _save_draft(self) -> None:
+        """卡片在不同任务之间复用。仅在卡片内存中保留最近的草稿。"""
+        text = self._message.text()
+        if not text or not self._thread_id or not self._bound_session_id or not self._task_id:
+            return
+        key = (self._bound_session_id, self._thread_id, self._task_id)
+        self._drafts[key] = (self._draft_action, text)
+        if len(self._drafts) > 32:
+            self._drafts.pop(next(iter(self._drafts)))
+
     def load(
         self,
         task_id: str,
@@ -724,6 +741,7 @@ class SubAgentSessionCard(BaseSettingsCard):
         """
         # 重置状态（卡片复用：可能切换到另一个任务）
         self._stop_polling()
+        self._save_draft()
         self._task_id = task_id
         self._no_task.hide()
         self._read_task.setChecked(False)
@@ -739,8 +757,10 @@ class SubAgentSessionCard(BaseSettingsCard):
             self._thread_id = ""
         self._align_composer()
         self._thread_controls.setVisible(bool(self._thread_id))
-        self._action.setCurrentIndex(0)
-        self._message.clear()
+        key = (self._bound_session_id, self._thread_id, self._task_id)
+        action, draft = self._drafts.pop(key, ("send", ""))
+        self._action.setCurrentIndex(self._action.findData(action))
+        self._message.setText(draft)
         self._thread_feedback.hide()
         self._agent_name = (summary or {}).get("display_name") or agent_name
         self._ensure_web_view()
@@ -860,6 +880,7 @@ class SubAgentSessionCard(BaseSettingsCard):
             return
         if not data or not data.get("found"):
             if self._bound_session_id != session_id:
+                self._save_draft()
                 self.clear()
             return
         task_id = data.get("task_id", "")

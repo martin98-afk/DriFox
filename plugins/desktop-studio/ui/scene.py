@@ -223,6 +223,7 @@ class Scene:
         self.batches = []
         self.back = []
         self.owned = {}
+        self._floating = set()
         self._parked = None
         self.token = object()
         self.exit_key = None
@@ -452,6 +453,9 @@ class Scene:
             self._claim(w, undo, "_studio_added_by")
             self.owned[key] = nodes[key] = w
             undo.callback(self.owned.pop, key, None)
+            if step.get("place") == "float" and kind in {"label", "button", "row", "column"}:
+                self._floating.add(w)
+                undo.callback(self._floating.discard, w)
         else:
             raise ValueError("请选择 add、move 或 style")
         _position(w, target, step, undo)
@@ -470,13 +474,22 @@ class Scene:
             self.exit_key.deleteLater()
         self.exit_key = None
 
+    def _fit_floating(self):
+        # 浮层没有父布局代为调整尺寸。字号、内边距和子项都就位后再测量，
+        # 固定宽高仍由 Qt 的最小/最大尺寸约束，插件自绘控件保留自己的尺寸。
+        for widget in self._floating:
+            if _alive(widget):
+                widget.adjustSize()
+
     def apply(self, steps, *, replay=False):
         if not isinstance(steps, list) or not steps or sum(len(s) for s, _ in self.batches) + len(steps) > 128:
             raise ValueError("请提交非空操作，当前方案最多 128 项")
         nodes = self.nodes()
         with ExitStack() as undo:
+            undo.callback(self._fit_floating)
             for step in steps:
                 self.step(step, nodes, undo)
+            self._fit_floating()
             self.batches.append((deepcopy(steps), undo.pop_all()))
         if not replay:
             self.back.clear()

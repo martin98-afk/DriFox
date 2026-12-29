@@ -129,7 +129,7 @@ from .render_helpers import (
 from ..dependencies import session_preview
 format_relative_time = session_preview.format_relative_time
 from ..utils.scroll_tuning import is_scroll_active, scroll_wheel_to
-from .simple_hover_tooltip import install_hover_tooltip
+from .simple_hover_tooltip import install_hover_tooltip, show_immediate_tooltip
 from .waiting_dots import DOTS_WIDTH, PERIOD_MS, paint_waiting_dots
 
 # [T-010] 高度提交合并开关：1 = 流式/落高期走 HeightCommitBatch 帧级合并
@@ -1195,7 +1195,11 @@ class MessageCard(SimpleCardWidget):
             clipboard = QApplication.clipboard()
             if clipboard is None:
                 return
-            clipboard.setText(self.get_plain_text())
+            text = self.get_plain_text()
+            if not text or text.isspace():
+                show_immediate_tooltip(button, "这条回复没有可复制的文字")
+                return
+            clipboard.setText(text)
         except Exception as e:
             logger.warning(f"[MessageCard] 页脚复制失败: {e}")
             return

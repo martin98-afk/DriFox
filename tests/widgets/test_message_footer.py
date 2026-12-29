@@ -41,6 +41,28 @@ def test_footer_order_and_plugin_callbacks(qtbot, registry, monkeypatch):
         qtbot.mouseClick(card._footer_model_label, Qt.LeftButton)
 
 
+def test_copy_empty_reply_preserves_clipboard_and_reports_reason(qtbot, registry, monkeypatch):
+    from PyQt5.QtWidgets import QApplication
+
+    from plugins.qt_frontend.widgets import message_card
+
+    card = _card(qtbot)
+    copy = card._assistant_action_btns.layout().itemAt(0).widget()
+    notices = []
+    monkeypatch.setattr(message_card, "show_immediate_tooltip", lambda button, text: notices.append((button, text)))
+    clipboard = QApplication.clipboard()
+    clipboard.setText("保留原内容")
+    qtbot.mouseClick(copy, Qt.LeftButton)
+    assert clipboard.text() == "保留原内容"
+    assert notices == [(copy, "这条回复没有可复制的文字")]
+    assert not hasattr(copy, "_copy_reset_timer")
+
+    card.set_content("回复正文")
+    qtbot.mouseClick(copy, Qt.LeftButton)
+    assert clipboard.text() == "回复正文"
+    assert copy._copy_reset_timer.isActive()
+
+
 def test_stream_handoff_keeps_metadata_in_place(qtbot, registry, monkeypatch):
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     card = _card(qtbot)

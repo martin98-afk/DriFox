@@ -70,3 +70,22 @@ def test_history_search_input(qtbot, monkeypatch):
             assert result[1] == count and 0 < result[2] < 40
             samples.append(result[0])
         print(f"含排版 {term!r} 中位 {median(samples):.2f} ms，最大 {max(samples):.2f} ms，挂载 {result[2]} 行")
+
+    # 筛选未读后，其他状态仍会持续推送。采样包含一次实际可见行徽标的更新。
+    assert js("""(() => {
+        applyStatePatch({unreadRows:Object.fromEntries(state.rows.map(row => [row.id, true]))});
+        setStatusFilter('unread');
+        return list.items.length;
+    })()""") == 5000
+    samples = []
+    for _ in range(9):
+        elapsed, size, state = js("""(() => {
+            const start = performance.now();
+            for (let i = 0; i < 10; ++i) {
+                applyStatePatch({rows:{s0:i % 2 ? 'question' : 'thinking'}});
+            }
+            return [performance.now() - start, list.items.length, list.items[0].state];
+        })()""")
+        assert (size, state) == (5000, "question")
+        samples.append(elapsed)
+    print(f"未读筛选 5000 行，10 次状态推送中位 {median(samples):.2f} ms，最大 {max(samples):.2f} ms")

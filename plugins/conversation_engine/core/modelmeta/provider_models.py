@@ -1,5 +1,7 @@
 """服务商模型发现和按能力过滤。"""
 
+from urllib.parse import urlsplit
+
 import requests
 from loguru import logger
 
@@ -106,11 +108,14 @@ def fetch_provider_models(
             f"{base}/v1/models",
         ]
 
+    # 某些系统代理未排除回环地址。本机模型发现和对话保持一致，不改进程的代理环境。
+    host = urlsplit(base).hostname
+    options = {"proxies": {"no_proxy": host}} if host in {"localhost", "127.0.0.1", "::1"} else {}
     last_error = ""
     last_status = "unreachable"
     for url in urls_to_try:
         try:
-            response = requests.get(url, headers=headers, timeout=10, params=params)
+            response = requests.get(url, headers=headers, timeout=10, params=params, **options)
 
             if response.status_code == 200:
                 data = response.json()

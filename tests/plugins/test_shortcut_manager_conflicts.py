@@ -146,3 +146,89 @@ def test_shortcut_search_edits_only_unique_match_and_escape_cancels(qtbot, monke
     assert card._pending_cmd == "new-window"
     card._capture_popup.close()
     assert not card._pending_cmd and card._capture_popup is None
+
+
+def test_restore_shortcuts_preserves_local_commands(qtbot, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from PyQt5.QtCore import Qt
+
+    from tools.eol_guard import write_text_keep_eol
+
+    cards = _load_cards()
+    local = tmp_path / "user-custom" / "commands"
+    defaults = tmp_path / "system" / "commands"
+    local.mkdir(parents=True)
+    defaults.mkdir(parents=True)
+    builtin = "---\ndescription: 生成摘要\nshortcut: Ctrl+N\n---\n原始说明\n"
+    personal = "---\ndescription: 生成摘要\nshortcut: Ctrl+K\n---\n用户自己写的正文\n"
+    for name in ("personal", "changed", "copy"):
+        source = builtin.replace("Ctrl+N", "Ctrl+K") if name == "copy" else personal
+        write_text_keep_eol(local / f"{name}.md", source, default="\r\n")
+        if name != "personal":
+            write_text_keep_eol(defaults / f"{name}.md", builtin)
+
+    manager = SimpleNamespace(
+        is_initialized=lambda: True,
+        get_plugin_dirs_named=lambda kind: [("system", defaults), ("user-custom", local)],
+        get_command_files=lambda: list(local.glob("*.md")),
+    )
+    monkeypatch.setattr(cards, "extensions_manager", lambda: manager)
+    monkeypatch.setattr(cards, "_get_user_custom_cmd_dir", lambda: local)
+    monkeypatch.setattr(cards, "_ensure_user_custom_plugin", lambda: None)
+    monkeypatch.setattr(cards, "_is_ui_plugin_command", lambda name: False)
+    monkeypatch.setattr(cards, "_caps", lambda *_: None)
+    card = cards.ShortcutManagerCard(embedded=True)
+    qtbot.addWidget(card)
+    card._all_commands = [{"name": name, "shortcut": "Ctrl+K"} for name in ("personal", "changed", "copy")]
+    card.resize(600, 360)
+    card._render_list()
+    card.show()
+    qtbot.mouseClick(card._rows[0].edit_btn, Qt.LeftButton)
+    qtbot.keyClick(card._capture_popup, Qt.Key_B, modifier=Qt.ControlModifier)
+    assert "shortcut: Ctrl+B" in (local / "personal.md").read_text()
+    for row in card._rows:
+        qtbot.mouseClick(row.restore_btn, Qt.LeftButton)
+    expected = personal.replace("shortcut: Ctrl+K\n", "").replace("\n", "\r\n")
+    assert (local / "personal.md").read_bytes() == expected.encode()
+    assert (local / "changed.md").read_text() == personal.replace("Ctrl+K", "Ctrl+N")
+    assert not (local / "copy.md").exists()
+    assert (defaults / "copy.md").read_text() == builtin
+
+
+def test_shortcut_search_identifies_conflicts_and_customizations(qtbot, monkeypatch):
+    cards = _load_cards()
+    card = cards.ShortcutManagerCard(embedded=True)
+    qtbot.addWidget(card)
+    monkeypatch.setattr(cards, "_caps", lambda *_: None)
+    monkeypatch.setattr(card, "_get_customized_names", lambda: {"recent"})
+    card._all_commands = [
+        {"name": "new", "shortcut": "Ctrl+N"},
+        {"name": "recent", "shortcut": "Ctrl+N"},
+        {"name": "archive", "shortcut": "Ctrl+A"},
+    ]
+    card.resize(580, 280)
+    card._render_list()
+    card.show()
+    first, second, other = card._rows
+    for query in ("冲突", first._shortcut_lb.text()):
+        card._search.setText(query)
+        assert first.isVisible() and second.isVisible() and other.isHidden()
+        assert "冲突" in first._shortcut_lb.text()
+    card._search.setText("自定义")
+    assert first.isHidden() and second.isVisible() and other.isHidden()
+
+
+def test_cleanup_legacy_shortcut_only_removes_generated_template(monkeypatch, tmp_path):
+    from tools.eol_guard import write_text_keep_eol
+
+    cards = _load_cards()
+    monkeypatch.setattr(cards, "_get_user_custom_cmd_dir", lambda: tmp_path)
+    path = tmp_path / "custom__widget.md"
+    template = cards._make_minimal_cmd_file("custom:widget", "测试", "Ctrl+C")
+    write_text_keep_eol(path, template + "保留用户内容")
+    cards._cleanup_legacy_shortcut_md("custom:widget")
+    assert path.read_text().endswith("保留用户内容")
+    write_text_keep_eol(path, template)
+    cards._cleanup_legacy_shortcut_md("custom:widget")
+    assert not path.exists()

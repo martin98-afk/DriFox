@@ -419,6 +419,7 @@ function reportHeight() {
   if (api) api.height(showEpoch, h);
 }
 function layout(measure = true) {
+  rowLayout = null;
   const width = document.body.clientWidth;
   // 按像素判定：em 会随字号漂移，16px 时曾把 482 宽误判成窄档，价格列被压掉。
   document.body.classList.toggle('tight', width < 478);
@@ -447,29 +448,44 @@ function unmountRow(item) {
   recentRows.set(item, row);
   if (recentRows.size > 96) recentRows.delete(recentRows.keys().next().value);
 }
-function mountRows(fromTop = false) {
-  if (!windowed || window.innerWidth <= 1) return;
-  // 搜索总从顶部开始。按列表最大高度和最小字号预留一屏半，
-  // 忽略分组头只会多挂几行，避免先写占位高度再逐组强制测量。
-  let remaining = Math.ceil(1.5 * 368 / (2.1 * 13));
-  const area = fromTop ? null : list.getBoundingClientRect();
-  const ranges = [];
+// 虚拟行绝对定位，挂载变化不影响占位高度。按列表内容坐标记录各组，
+// 仅在目录/筛选/折叠变化或视口/主题重排后重新测量。
+let rowLayout = null;
+function measureRows(scrollTop) {
+  const area = list.getBoundingClientRect();
+  const sections = [];
   for (const g of groups) {
     if (g.section.hidden || g.body.hidden || !g.matches.length) continue;
-    if (fromTop) {
-      const end = Math.min(remaining, g.matches.length);
-      remaining -= end;
-      if (end || g.mounted.size) ranges.push({g, start:0, end});
-      continue;
-    }
     const box = g.body.getBoundingClientRect();
     const step = box.height / g.matches.length;
     if (!step) continue;
-    // 各多留约半屏。位移不超过两行时保持挂载，连续滚动按步补齐，避免攒成大批。
-    const first = Math.floor((area.top - box.top) / step);
-    const last = Math.ceil((area.bottom - box.top) / step);
-    const count = g.matches.length;
     const pad = Math.max(5, Math.ceil(area.height / (2 * step)));
+    sections.push({g, top:box.top - area.top + scrollTop, step, pad});
+  }
+  return {height:area.height, sections};
+}
+function rowRanges(fromTop) {
+  const ranges = [];
+  if (fromTop) {
+    // 搜索总从顶部开始。按列表最大高度和最小字号预留一屏半，
+    // 忽略分组头只会多挂几行，避免先写占位高度再逐组强制测量。
+    let remaining = Math.ceil(1.5 * 368 / (2.1 * 13));
+    for (const g of groups) {
+      if (g.section.hidden || g.body.hidden || !g.matches.length) continue;
+      const end = Math.min(remaining, g.matches.length);
+      remaining -= end;
+      if (end || g.mounted.size) ranges.push({g, start:0, end});
+    }
+    return ranges;
+  }
+  const scrollTop = list.scrollTop;
+  if (!rowLayout) rowLayout = measureRows(scrollTop);
+  for (const {g, top, step, pad} of rowLayout.sections) {
+    // 各多留约半屏。位移不超过两行时保持挂载，连续滚动按步补齐，避免攒成大批。
+    const first = Math.floor((scrollTop - top) / step);
+    const last = Math.ceil((scrollTop + rowLayout.height - top) / step);
+    const count = g.matches.length;
+    if (!g.mounted.size && (last + pad <= 0 || first - pad >= count)) continue;
     let start = Math.min(count, Math.max(0, first - pad));
     let end = Math.max(0, Math.min(count, last + pad));
     if (g.range && g.range.start <= Math.max(0, first - pad + 2) && g.range.end >= Math.min(count, last + pad - 2)
@@ -478,7 +494,11 @@ function mountRows(fromTop = false) {
     } else g.range = {start, end};
     ranges.push({g, start, end});
   }
-  for (const {g, start, end} of ranges) {
+  return ranges;
+}
+function mountRows(fromTop = false) {
+  if (!windowed || window.innerWidth <= 1) return;
+  for (const {g, start, end} of rowRanges(fromTop)) {
     for (const item of g.mounted) {
       // 保留键盘焦点行，手动滚动后 aria-activedescendant 仍有目标。
       if (item === active || (item.index >= start && item.index < end)) continue;
@@ -539,6 +559,7 @@ function matchGroup(g, query, terms) {
   return matches;
 }
 function filter(reset, center = false) {
+  rowLayout = null;
   const query = input.value.trim().toLowerCase();
   const terms = query.split(/\s+/);
   const clear = byId('clear'), count = byId('count'), empty = byId('empty');

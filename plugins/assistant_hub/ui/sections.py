@@ -1048,6 +1048,15 @@ class ProfileSection(_Section):
             return
         self._debounce.start()
 
+    def flush_pending_save(self) -> None:
+        if self._debounce.isActive():
+            self._debounce.stop()
+            self._emit_save()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self.flush_pending_save()
+        super().hideEvent(event)
+
     def bind(self, name: str, addressing: str) -> None:
         self._suspend_autosave = True
         self._name.setText(name)
@@ -1140,7 +1149,8 @@ class _PersonaChip(QFrame):
             self._apply_style()
 
     def mousePressEvent(self, e) -> None:  # noqa: N802
-        self.clicked.emit()
+        if e.button() == Qt.LeftButton:
+            self.clicked.emit()
 
 
 class _NewPersonaChip(QFrame):
@@ -1194,7 +1204,8 @@ class _NewPersonaChip(QFrame):
         )
 
     def mousePressEvent(self, e) -> None:  # noqa: N802
-        self.clicked.emit()
+        if e.button() == Qt.LeftButton:
+            self.clicked.emit()
 
 
 def _clear_rows(layout: QLayout) -> None:
@@ -2222,12 +2233,12 @@ class ExperienceSection(_Section):
 # 档位定义（key 与 Assistant.tool_access / schema_filter 对齐）：控制初始注入的
 # 工具 schema，不影响可用性（未注入的可经 tool_search 搜索后照常调用）
 _TOOL_MODES = (
-    ("full", "全量", "初始注入全部工具", "[FULL]"),
+    ("full", "全量", "直接使用全部工具", "[FULL]"),
     ("coding", "编码", "文件和终端直接调用，其余按需搜索", "[CODE]"),
-    ("readonly", "只读", "初始只注入安全类工具", "[READ-ONLY]"),
-    ("minimal", "极简", "bash+write+edit，其余不可用", "[MINIMAL]"),
-    ("search", "仅搜索", "仅搜索+中转执行，其余搜索后调用", "[SEARCH]"),
-    ("none", "无工具", "不注入任何工具", "[NONE]"),
+    ("readonly", "只读", "仅用标记为安全的工具", "[READ-ONLY]"),
+    ("minimal", "极简", "仅终端、写入和编辑", "[MINIMAL]"),
+    ("search", "仅搜索", "先搜索，再调用工具", "[SEARCH]"),
+    ("none", "无工具", "仅对话，不使用工具", "[NONE]"),
 )
 
 
@@ -2262,12 +2273,14 @@ class _ToolModeChip(QFrame):
         self._desc.setWordWrap(False)
         v.addWidget(self._desc)
         v.addStretch()
+        self._mode_tag = tag
         self._tag = QLabel(tag)
         self._tag.setAlignment(Qt.AlignCenter)
         v.addWidget(self._tag)
         self._apply_style()
 
     def _apply_style(self) -> None:
+        self._tag.setText("已选择" if self._selected else self._mode_tag)
         border = Colors.TEXT_ACCENT if self._selected else Colors.BORDER
         bg = Colors.SELECTED_BG if self._selected else "transparent"
         self.setStyleSheet(
@@ -2301,7 +2314,8 @@ class _ToolModeChip(QFrame):
             self._apply_style()
 
     def mousePressEvent(self, e) -> None:  # noqa: N802
-        self.clicked.emit()
+        if e.button() == Qt.LeftButton:
+            self.clicked.emit()
 
 
 class ToolAccessSection(_Section):
@@ -2313,7 +2327,7 @@ class ToolAccessSection(_Section):
         super().__init__("预置工具", parent)
         self.body().addWidget(
             _hint(
-                "点卡片切换初始注入的工具范围，下一条消息生效；未注入的工具并非都能找回：含工具搜索的档位可经 tool_search 搜索、tool_execute 中转调用，极简/无工具档则不可。",
+                "选择助手可用的工具，下一条消息生效。「编码」和「仅搜索」允许助手按需查找其他工具。",
                 10,
             )
         )

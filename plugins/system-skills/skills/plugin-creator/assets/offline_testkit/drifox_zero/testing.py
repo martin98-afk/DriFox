@@ -64,7 +64,7 @@ class PluginTestRuntime:
     """只加载指定的普通服务插件，不扫描兄弟目录。使用 with 自动卸载和撤销句柄。"""
 
     def __init__(self, plugin_dir, *, values=None, surface=None, dependencies=()):
-        from .manager import PluginManager
+        from .manager import PluginManager, _uses_stdio
 
         directory = Path(plugin_dir).resolve(strict=True)
         self.name = directory.name
@@ -77,7 +77,7 @@ class PluginTestRuntime:
             if (
                 manifest["name"] != path.name
                 or "system_services" in manifest
-                or not (path / "services/__init__.py").is_file()
+                or (not _uses_stdio(manifest) and not (path / "services/__init__.py").is_file())
             ):
                 raise ValueError("前置插件必须是名称与目录一致的普通服务插件")
             self.dependencies.append(path.name)
@@ -108,7 +108,7 @@ class PluginTestRuntime:
     def _load(self, name):
         info = self.manager.reload(name)
         if info is None or not info.has_component("services"):
-            raise ValueError("试载需要普通插件的 services/__init__.py 入口")
+            raise ValueError("试载需要普通插件的 services/__init__.py 入口或 service_process.stdio 声明")
         if info.load_blocked:
             raise RuntimeError(f"插件依赖未满足 {info.blocked_reason}")
 

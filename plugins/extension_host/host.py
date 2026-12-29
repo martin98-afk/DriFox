@@ -46,6 +46,7 @@ class _ReloadBatch:
     prepared: str | None = None
     reprepared: str | None = None
     tool_edit: str | None = None
+    ahead: tuple[str, tuple, Any] | None = None
 
     def __bool__(self) -> bool:
         return self.current is not None or bool(self.targets)
@@ -1230,9 +1231,10 @@ class PluginHostService:
         self._pending_watch_roots = {}
         self._turn_waiting = {}
         self._pending_preflight = {}
-        compiler = self.__dict__.pop("_batch_compiler", None)
-        if compiler is not None:
-            compiler.close()
+        for key in ("_batch_compiler", "_ahead_compiler"):
+            compiler = self.__dict__.pop(key, None)
+            if compiler is not None:
+                compiler.close()
         self._reload_batch = None
         stop = self._plugin_watcher_stop
         if stop is not None:
@@ -1769,16 +1771,48 @@ class PluginHostService:
                     self.__dict__.get("_pending_source_paths", {}).pop(name, None)
         return group
 
+    def _prepare_next_entry(self, batch, files):
+        """只预读下一份独立大入口。结果仍按原依赖次序在主线程复核并提交。"""
+        if len(batch.targets) < 2 or not self._single_large_entry(files):
+            return
+        from concurrent.futures import Future
+
+        from .loaders.batch_preflight import BatchCompiler
+        from .managers.plugin_manager import PluginManager
+
+        names = reversed(batch.targets)
+        next(names)
+        name = next(names)
+        job = self._pending_preflight.get(name)
+        if not job or not self._single_large_entry(job[1]):
+            return
+        root, files = job
+        plugin = PluginManager.get_instance().get_plugin(name)
+        if plugin is None or plugin.path != root or plugin_inactive(plugin):
+            return
+        compiler = self.__dict__.get("_ahead_compiler")
+        if compiler is None:
+            compiler = self._ahead_compiler = BatchCompiler(parallel=False)
+        finished = Future()
+        compiler.submit(name, root, files, lambda: finished.set_result(None))
+        batch.ahead = (name, job, finished)
+
+    @staticmethod
+    def _single_large_entry(files):
+        # 同一目标在主线程合并多次保存后，重新检查原来的单文件条件。
+        return getattr(files, "parallel", False) and len(files) == 1 and len(next(iter(files.values()))) == 1
+
     def _prepare_batch_target(self, batch, name):
-        """保留队首以合并新保存。一般准备一次，随包源码最多补准备一次，避免饿死后续插件。"""
+        """保留队首以合并新保存。大入口和随包源码最多补准备一次。"""
         job = self.__dict__.get("_pending_preflight", {}).pop(name, None)
         if batch.prepared == name:
             batch.prepared = None
-            # 仅随包源码允许一次补准备：保存发生在预编译期间时，
-            # 不让新版大文件的 AST 分析退回主线程；上限保证其它插件不会饿死。
+            # 保存发生在预编译期间时，不让新版大文件的 AST 分析退回主线程。
             from drifox_zero.distribution import bundled
 
-            if not job or "services" not in job[1] or name not in bundled() or batch.reprepared == name:
+            if not job or batch.reprepared == name or not (
+                self._single_large_entry(job[1]) or ("services" in job[1] and name in bundled())
+            ):
                 batch.reprepared = None
                 return False
             batch.reprepared = name
@@ -1797,10 +1831,28 @@ class PluginHostService:
                 batch.prepared = name
                 self._do_debounced_reload()
 
+        post, later = dispatch.post, dispatch.call_later
+
+        def deliver():
+            try:
+                post(resume)
+            except Exception:
+                logger.exception("[PluginHost] 预处理通知失败，改用定时器继续")
+                later(1, resume)
+
         try:
+            ahead, batch.ahead = batch.ahead, None
             plugin = PluginManager.get_instance().get_plugin(name)
             if plugin is None or plugin.path != root or plugin_inactive(plugin):
                 return False
+            if ahead and ahead[0] == name and ahead[1] is job:
+                # 新保存会重新创建 job。只有原请求仍在队首时才复用准备信号。
+                finished = ahead[2]
+                if finished.done():
+                    return False
+                batch.preparing = True
+                finished.add_done_callback(lambda _: deliver())
+                return True
             if "service_process" in plugin.manifest:
                 files.pop("services", None)
                 if not files:
@@ -1817,9 +1869,12 @@ class PluginHostService:
             compiler = self.__dict__.get("_batch_compiler")
             if compiler is None:
                 compiler = self._batch_compiler = BatchCompiler()
-            post = dispatch.post
             batch.preparing = True
-            compiler.submit(name, root, files, lambda: post(resume))
+            compiler.submit(name, root, files, deliver)
+            try:
+                self._prepare_next_entry(batch, files)
+            except Exception:
+                logger.exception("[PluginHost] 下一入口预处理不可用，保留原队列")
         except Exception:
             batch.preparing = False
             logger.exception("[PluginHost] 无法启动批量预编译，继续常规加载")
@@ -1874,7 +1929,8 @@ class PluginHostService:
                         self._emit_targeted_plugin_changed(result, name)
                 except Exception:
                     logger.exception(f"[PluginHost] 插件 {name} 热更新失败，继续处理其余插件")
-                if time.perf_counter() >= batch.deadline:
+                # 下一大入口可能已经编译结束，避免在同一主线程回调连续执行两个大模块。
+                if batch.ahead is not None or time.perf_counter() >= batch.deadline:
                     break
         finally:
             # 插件回调可能在本次循环里关闭、重启宿主。旧批次不得修改新计时器。

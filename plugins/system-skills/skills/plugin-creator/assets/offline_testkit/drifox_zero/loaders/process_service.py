@@ -54,11 +54,15 @@ def snapshot_files(root, component="services", *, private=False):
         yield file, data
 
 
-def _copy(root, target, component, *, private=False):
+def _copy(root, target, component, *, private=False, revisions=None):
     for file, data in snapshot_files(root, component, private=private):
         output = target / file.relative_to(root)
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_bytes(data)
+        if revisions is not None:
+            from ._service_code import revision
+
+            revisions[file.relative_to(root)] = revision(data)
 
 
 class _Worker:
@@ -90,6 +94,9 @@ class _Worker:
             child.close()
             self.close()
             raise
+
+    def is_alive(self):
+        return self.process.is_alive()
 
     def _receive(self, deadline):
         from ._service_worker import receive
@@ -130,6 +137,13 @@ class _Worker:
         self.temp.cleanup()
 
 
+def _close_worker(worker):
+    try:
+        worker.close()
+    except Exception:
+        logger.warning("独立服务进程或快照回收失败", exc_info=True)
+
+
 class Supervisor:
     """稳定代理持有最近一次通过探测的进程。正在运行的调用结束后才允许切换。"""
 
@@ -137,6 +151,7 @@ class Supervisor:
         spec = plugin.manifest["service_process"]
         keys = {
             "actions",
+            "stdio",
             "timeout_ms",
             "health_interval_ms",
             "lazy",
@@ -187,7 +202,16 @@ class Supervisor:
 
             if sys.platform != "darwin" or getattr(sys, "frozen", False):
                 raise PermissionError("当前系统不支持 scoped 服务，拒绝无隔离运行")
-        self._images = bool(self.lazy or idle or self.restart_limit or self.sandbox)
+        self.stdio = None
+        self._stdio_lifetime = None
+        if "stdio" in spec:
+            from ._stdio_service import StdioLifetime, StdioSpec
+
+            if "sandbox" in spec:
+                raise PermissionError("外部运行时不能声明 Python 沙箱")
+            self.stdio = StdioSpec.parse(spec["stdio"])
+            self._stdio_lifetime = StdioLifetime()
+        self._images = bool(self.lazy or idle or self.restart_limit or self.sandbox or self.stdio)
         self._watching = False
         self.interval = interval / 1000
         self._stop = threading.Event()
@@ -227,6 +251,8 @@ class Supervisor:
                     sleeps=image.sleeps if image else 0,
                     sandbox=self.sandbox or "none",
                 )
+            if self.stdio:
+                info["runtime"] = self.stdio.runtime
             return dict(
                 **info,
                 generation=self._generation,
@@ -235,9 +261,26 @@ class Supervisor:
                 error=self._error,
             )
 
-    def reload(self):
+    def reload(self, plugin=None):
         # 同步入口还会交给 pool.activate，返回值只能是清理函数或 None。
-        self.request_reload()
+        if self.stdio is None or plugin is None:
+            self.request_reload()
+            return
+
+        def validate():
+            if getattr(plugin, "_manifest_revision", None):
+                if not plugin.manifest_matches_disk():
+                    raise RuntimeError("试载期间跨语言服务清单已改变")
+            elif digest := getattr(plugin, "_manifest_digest", None):
+                import hashlib
+
+                from ._source_file import read_manifest_bytes
+
+                raw = read_manifest_bytes(self.path / ".drifox-plugin/plugin.json")
+                if hashlib.blake2b(raw, digest_size=16).digest() != digest:
+                    raise RuntimeError("试载期间跨语言服务清单已改变")
+
+        self.request_reload(validate=validate)
 
     def request_reload(self, *, validate=None):
         if observer := getattr(self._runtime, "observe_process", None):
@@ -273,6 +316,8 @@ class Supervisor:
                 self.sandbox,
                 wasi_root=self._wasi_root,
                 wasi_lifetime=self._wasi_lifetime,
+                stdio=self.stdio,
+                stdio_lifetime=self._stdio_lifetime,
             )
         return _Worker(self.path, self.ids, self.timeout)
 
@@ -289,8 +334,16 @@ class Supervisor:
                 candidate = self._start_worker()
                 # 首次只保留代码快照。热更新仍试载候选，不持有调用锁等待子进程启动。
                 cold = self.lazy and ticket == 1
+                if self.stdio is not None and validate is not None:
+                    validate()
                 if isinstance(candidate, ServiceImage) and not cold:
                     candidate.wake(probe=False)
+                # 无状态的外部服务先完成握手与磁盘复核，旧进程仍可接单。
+                if self.stdio is not None:
+                    assert isinstance(candidate, ServiceImage)
+                    if not cold:
+                        candidate.call("health")
+                    candidate.verify_stdio(self.path)
                 with self._calls:
                     with self._state:
                         if self._closed:
@@ -315,7 +368,7 @@ class Supervisor:
                     # 切换后探测，期间其它调用在锁外等待。上一个进程尚未退役。
                     self._current = candidate
                     try:
-                        if not cold:
+                        if not cold and self.stdio is None:
                             candidate.call("health")
                         if self.lazy and isinstance(old, ServiceImage) and old.active is None:
                             assert isinstance(candidate, ServiceImage)
@@ -343,9 +396,10 @@ class Supervisor:
                 error = type(exc).__name__
                 logger.warning("独立服务 %s 换代失败 %s", self.path.name, error)
             finally:
-                if candidate:
-                    candidate.close()
-                if retired:
+                # 单个快照清理失败也要结算本轮，不能令后续保存永久等待。
+                if candidate is not None:
+                    _close_worker(candidate)
+                if retired is not None:
                     self._retire(retired)
             with self._state:
                 self._error = error
@@ -358,7 +412,7 @@ class Supervisor:
 
     def _retire(self, worker):
         if not self._versioned or not turns.has_sessions():
-            worker.close()
+            _close_worker(worker)
             return
         with self._state:
             self._retained.add(worker)
@@ -504,7 +558,12 @@ class Supervisor:
                     raise ServiceError("请求已取消，未发送")
                 check_dispatch()
 
-        data = encode([cid, args, kwargs])
+        if self.stdio is not None:
+            from ._stdio_service import encode_request
+
+            data = encode_request(cid, args, kwargs)
+        else:
+            data = encode([cid, args, kwargs])
         if not self._ready.wait(self.timeout * 2):
             raise TimeoutError("独立服务尚未启动")
         retired = None
@@ -569,6 +628,8 @@ class Supervisor:
         # 独立管道唤醒忙碌、冷启动中及旧回合占用的客户机，后台线程负责收尾。
         if self._wasi_lifetime is not None:
             self._wasi_lifetime.close()
+        if self._stdio_lifetime is not None:
+            self._stdio_lifetime.close()
         # 不阻塞 Qt。进程退出前先收完已发布代，再交由 multiprocessing 清理其它子进程。
         self._retiring = threading.Thread(target=self._dispose, name="service-retire", daemon=False)
         self._retiring.start()
@@ -588,7 +649,7 @@ class Supervisor:
             self._current = self._previous = None
         for worker in workers:
             if worker:
-                worker.close()
+                _close_worker(worker)
 
 
 def stage(plugin, pool, scope, *, runtime=None):
@@ -596,7 +657,7 @@ def stage(plugin, pool, scope, *, runtime=None):
     pool.provide_many({cid: worker.action(cid) for cid in worker.ids})
     if runtime is None:
         pool.on_dispose(worker.close)
-        pool.activate(worker.reload)
+        pool.activate((lambda: worker.reload(plugin)) if worker.stdio else worker.reload)
     else:
         scope.async_directory = True
         pool.on_dispose(lambda: runtime.retire_process(worker))

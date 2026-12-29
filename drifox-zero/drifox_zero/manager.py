@@ -44,6 +44,11 @@ class PluginInfo:
 _BATCH_SOURCE_LIMIT = 2 * 1024 * 1024
 
 
+def _uses_stdio(manifest):
+    process = manifest.get("service_process")
+    return isinstance(process, dict) and "stdio" in process
+
+
 def _source_revision(files):
     revision = hashlib.blake2b(digest_size=16)
     for name, digest in files:
@@ -76,7 +81,7 @@ def _exclusive_update(method):
 
 
 class PluginManager:
-    """发现并加载 <root>/<name>/services/__init__.py，支持精确更新和幂等释放。"""
+    """发现并加载 <root>/<name>/services 下的 Python 或独立服务，支持精确更新和幂等释放。"""
 
     def __init__(self, directory: str | Path | None = None, *, surface: str = "default"):
         self.directory = Path(directory).resolve() if directory is not None else None
@@ -121,7 +126,7 @@ class PluginManager:
             snapshot = FlatSnapshot.capture(path, remaining)
         if snapshot is None:
             manifest = path / ".drifox-plugin/plugin.json"
-            if not path.is_dir() or not manifest.is_file() or not (path / "services/__init__.py").is_file():
+            if not path.is_dir() or not manifest.is_file():
                 return None
             if path.is_symlink() or not manifest.resolve().is_relative_to(path) or (path / "services").is_symlink():
                 raise ValueError(f"插件路径超出指定目录 {name}")
@@ -131,6 +136,10 @@ class PluginManager:
         if len(raw) > 256 * 1024:
             raise ValueError(f"服务清单太大 {name}")
         info = json.loads(raw)
+        # 独立服务入口在制作快照时复核。保存期间短暂缺失不能误判为卸载。
+        if snapshot is None and not (isinstance(info, dict) and _uses_stdio(info)):
+            if not (path / "services/__init__.py").is_file():
+                return None
         if not isinstance(info, dict) or info.get("name") != name or "system_services" in info:
             raise ValueError(f"无效的普通插件清单 {name}")
         if "ui_process" in info or "ui_worker" in info:
@@ -148,7 +157,8 @@ class PluginManager:
                 from .loaders.process_service import snapshot_files
 
                 settings = info["service_process"]
-                files = snapshot_files(path, private=isinstance(settings, dict) and settings.get("sandbox") == "wasi")
+                private = _uses_stdio(info) or (isinstance(settings, dict) and settings.get("sandbox") == "wasi")
+                files = snapshot_files(path, private=private)
             elif snapshot is not None and capture is not None:
                 capture[name] = snapshot
                 if snapshot.children:
@@ -300,8 +310,10 @@ class PluginManager:
             raise RuntimeError("未指定插件目录")
         if snapshots is None:
             snapshots = {}
-        names = (file.parent.parent.name for file in sorted(self.directory.glob("*/services/__init__.py")))
-        return {name: info for name, info in self._read_batch(names, snapshots) if info is not None}
+        names = {path.parent.name for path in self.directory.glob("*/services")}
+        # 已发布的跨语言服务即使整个组件目录被替换，也要先复核清单。
+        names.update(name for name, info in self._plugins.items() if _uses_stdio(info.manifest))
+        return {name: info for name, info in self._read_batch(sorted(names), snapshots) if info is not None}
 
     @_exclusive_update
     def start(self):

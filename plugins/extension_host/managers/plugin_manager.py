@@ -69,7 +69,8 @@ _PLUGIN_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 # v6 重新解析错误类型的 api_version，避免沿用早期缓存中的兼容授权。
 # v7 不复用可能来自符号链接或非普通文件的旧清单及入口记录。
 # v8 重新校验跨入口声明，移除旧缓存中把桌面能力标记为未知的警告。
-_DISCOVERY_CACHE_SCHEMA_VERSION = 8
+# v9 重新发现没有 Python 入口的 stdio 服务。
+_DISCOVERY_CACHE_SCHEMA_VERSION = 9
 
 
 def _normalize_plugin_name(raw: object, fallback: str) -> Optional[str]:
@@ -367,7 +368,7 @@ class PluginInfo:
             process = self.manifest.get("service_process")
             if not isinstance(process, dict):
                 self.grant_reason = "严格模式要求第三方服务使用 service_process 独立进程"
-            elif policy == "wasi" and process.get("sandbox") != "wasi":
+            elif policy == "wasi" and (process.get("sandbox") != "wasi" or "stdio" in process):
                 self.grant_reason = "严格模式要求第三方服务使用 WASI 隔离"
 
     @property
@@ -2207,7 +2208,12 @@ class PluginManager:
             # 组件以物理目录检测结果为准（覆盖 manifest 声明）：
             # 防止 manifest 声明了实际不存在的组件（如 browser 声明 commands
             # 但无 commands/ 目录）导致热更新触发全量命令重载
-            manifest["components"] = _detect_components(plugin_dir)
+            process = manifest.get("service_process")
+            if isinstance(process, dict) and "stdio" in process:
+                # 跨语言服务由清单定义。入口替换期间暂时缺失也交给进程试载，保留可回退的旧代。
+                manifest["components"] = {"services": True}
+            else:
+                manifest["components"] = _detect_components(plugin_dir)
             if (os.environ.get("DRIFOX_REQUIRE_ISOLATED_UI") == "1"
                     and plugin_type == "user" and not manifest.get("capabilities")
                     and not {"ui_process", "service_process", "ui_worker"}.intersection(manifest)

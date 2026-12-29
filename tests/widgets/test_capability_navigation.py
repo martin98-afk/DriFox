@@ -80,6 +80,28 @@ def test_filter_and_keyboard_return(qtbot, monkeypatch):
         return original===document.querySelector('.ca-name') && original.offsetHeight>0 &&
             document.querySelector('.ca-clear').hidden && document.activeElement===document.querySelector('.ca-query');
     """)
+    # 关闭的助手仍可按名字查到；解除筛选不应同时清空搜索词或误启用助手。
+    assert run("""
+        document.querySelectorAll('.ca-choices button')[1].click();
+        const q=document.querySelector('.ca-query');
+        q.value='开发 文档';q.oninput();
+        return !!document.querySelector('.ca-empty-text button');
+    """)
+    assert run("""
+        const empty=document.querySelector('.ca-empty-text');
+        const text=empty.textContent;
+        empty.querySelector('button').click();
+        return text.includes('1 个匹配项') && document.querySelector('.ca-query').value==='开发 文档' &&
+               document.querySelectorAll('.ca-name').length===1 &&
+               document.querySelector('.ca-dtitle').textContent==='文档助手';
+    """)
+    assert not items[1]["checked"]
+    assert run("""
+        const q=document.querySelector('.ca-query');
+        q.value='不存在';q.oninput();
+        document.querySelector('.ca-empty-text button').click();
+        return q.value==='' && document.querySelectorAll('.ca-name').length===4;
+    """)
     old_mode = theme_mode.current_mode()
     try:
         for mode, width in (("dark", 800), ("light", 420)):

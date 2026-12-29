@@ -17,6 +17,9 @@ def add_commands(subparsers):
         child.add_argument("--json", action="store_true", help="输出机器可读结果")
         return child
 
+    from .plugin_run import add_run_command
+
+    add_run_command(actions)
     listing = command("capabilities", "查询所有随包入口的能力和已记录的服务契约")
     listing.add_argument("query", nargs="?", default="", help="按 ID 或摘要筛选")
     listing.add_argument("--include-user", action="store_true", help="同时列出用户插件的服务契约")
@@ -38,11 +41,27 @@ def add_commands(subparsers):
         if action == "init":
             child.add_argument(
                 "--template",
-                choices=("service", "process", "scoped", "wasi", "tool", "native", "web", "web-list", "mcp-typescript"),
+                choices=(
+                    "service",
+                    "process",
+                    "scoped",
+                    "wasi",
+                    "node",
+                    "data",
+                    "tool",
+                    "service-card",
+                    "native",
+                    "web",
+                    "web-list",
+                    "mcp-typescript",
+                ),
                 default="service",
             )
             child.add_argument("--title", help="UI 标题")
-            child.add_argument("--service", help="tool 模板调用的无参异步服务，如 service.echo-demo:ping")
+            child.add_argument("--with-card", action="store_true", help="同时在同级目录生成调用此服务的 Qt 卡片")
+            child.add_argument(
+                "--service", help="tool 或 service-card 模板调用的无参异步服务，如 service.echo-demo:ping"
+            )
             child.add_argument(
                 "--position", default="right", choices=("left", "right", "bottom", "full", "completion", "window")
             )
@@ -50,6 +69,7 @@ def add_commands(subparsers):
             child.add_argument("--out", type=Path, required=True, help="插件目录以外的预览输出目录")
             child.add_argument("--entry", default="", help="多入口卡片或窗口 ID")
         if action == "test":
+            child.add_argument("--runtime", help="仅本次试载使用的可信外部解释器绝对路径")
             child.add_argument(
                 "--with-plugin",
                 type=Path,
@@ -197,7 +217,17 @@ def _create(path, template="service", service=None):
     name = path.name
     if not PLUGIN_NAME_RE.fullmatch(name) or ".." in name:
         raise ValueError("请用字母或数字开头的插件名创建新目录")
-    if template == "tool":
+    if template in ("node", "data"):
+        from .stdio_template import node_template
+
+        manifest, files, cid = node_template(name, data=template == "data")
+        result = {"service": cid, "entry": str(path / "services/actions.mjs")}
+    elif template == "service-card":
+        from .service_card import service_card_template
+
+        manifest, files, card = service_card_template(name, service)
+        result = {"card": card, "service": service}
+    elif template == "tool":
         manifest, files, tool = _tool_template(name, service)
         result = {"tool": tool, "service": service}
     elif template == "mcp-typescript":
@@ -246,8 +276,10 @@ def _smoke_test(path, dependencies=()):
     from .plugin_contracts import read_manifest
 
     manifest = read_manifest(path)
-    if "system_services" in manifest or not (path / "services/__init__.py").is_file():
-        return {"ok": False, "error": "独立试载只支持普通插件的 services/__init__.py，请用 check 检查其他组件"}
+    from drifox_zero.manager import _uses_stdio
+
+    if "system_services" in manifest or not (_uses_stdio(manifest) or (path / "services/__init__.py").is_file()):
+        return {"ok": False, "error": "独立试载需要 services/__init__.py 或跨语言服务，请用 check 检查其他组件"}
     stage = "load"
     try:
         with PluginTestRuntime(path, dependencies=[p.expanduser() for p in dependencies]) as runtime:
@@ -350,8 +382,20 @@ def _execute(args):
     if args.action in {"init", "link"} and path.is_relative_to((root() / "plugins").resolve()):
         raise ValueError("请在系统插件目录以外开发用户插件")
     if args.action == "init":
-        if args.service and args.template != "tool":
-            raise ValueError("--service 仅用于 tool 模板")
+        if args.service and args.template not in ("tool", "service-card"):
+            raise ValueError("--service 仅用于 tool 或 service-card 模板")
+        if getattr(args, "with_card", False):
+            if args.template not in ("node", "process", "scoped", "wasi"):
+                raise ValueError("--with-card 适用于 node、process、scoped 或 wasi 无参异步服务")
+            from .service_card import service_card_template
+
+            card = path.with_name(path.name + "-card")
+            service_card_template(card.name, f"service.{path.name}:ping")
+            if card.exists() or card.is_symlink():
+                raise ValueError("同级卡片目录已存在，请更换插件名")
+            result = _create(path, args.template)
+            result["card"] = _create(card, "service-card", result["service"])["path"]
+            return result
         if args.template in ("native", "web", "web-list"):
             _ui_command(
                 "scaffold_ui",
@@ -390,8 +434,17 @@ def _execute(args):
         if not report["ok"] or args.action == "check":
             return report
     if args.action == "link":
+        from drifox_zero.manager import _uses_stdio
+
+        from .plugin_contracts import read_manifest
+
+        if _uses_stdio(read_manifest(path)):
+            raise ValueError("跨语言服务要求真实目录。请在用户插件目录创建或复制插件并为实际目录配置运行时")
         return _link(path, remove=False)
-    return _smoke_test(path, dependencies)
+    from .plugin_run import runtime_override
+
+    with runtime_override(path, getattr(args, "runtime", None)):
+        return _smoke_test(path, dependencies)
 
 
 def _display(action, report):
@@ -425,6 +478,7 @@ def _display(action, report):
             "files": "已检查 Python 文件",
             "services": "已发布服务",
             "path": "目录",
+            "card": "卡片",
             "link": "用户目录链接",
             "source": "源码",
             "linked": "已链接",
@@ -434,7 +488,7 @@ def _display(action, report):
             "dependencies": "已试载的前置插件",
             "process": "进程状态",
             "screenshots": "预览截图",
-            "entry": "预览入口",
+            "entry": "业务入口" if action == "init" else "预览入口",
         }
         for key, value in report.items():
             if key == "ok" or value == []:
@@ -446,6 +500,10 @@ def _display(action, report):
 
 
 def run(args):
+    if args.action == "run":
+        from .plugin_run import run as invoke
+
+        return invoke(args)
     if args.action == "types":
         from .plugin_contracts import capability_index, generate_types
 

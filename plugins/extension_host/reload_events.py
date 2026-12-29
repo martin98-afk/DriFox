@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import stat
 import time
 from pathlib import Path
 
@@ -115,10 +116,13 @@ def file_revision(events):
         if path in files:
             continue
         try:
-            stat = os.stat(path)
+            info = os.lstat(path)
         except OSError:
             return None
-        files[path] = (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        # 目录时间戳不反映子文件原地改写，也不能借用符号链接目标的版本。
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        files[path] = (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
     return files
 
 

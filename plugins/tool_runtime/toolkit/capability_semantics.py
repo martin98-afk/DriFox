@@ -25,7 +25,11 @@ _CODING = {
     "load_skill": r"(?:加载|调用).{0,8}技能|\bload (?:a )?skill\b",
     "manage_mcp": r"(?:列出|临时启用|查看|开启|关闭).{0,12}mcp\s*服务|\blist mcp servers\b",
     "handoff": r"(?:更新|生成|准备|写).{0,8}交接文档|\bupdate handoff\b",
-    "artifacts": r"(?:放入|展示在|放到|加入).{0,6}成果栏|\bshow artifacts\b",
+    "artifacts": (
+        r"(?:放入|展示在|放到|加入).{0,6}成果栏|\bshow artifacts\b"
+        r"|(?:交付|(?:在)?(?:汇报|回复|总结)中(?:引用|展示)|展示(?:生成|导出|制作)的).{0,10}(?:图片|图像|截图|图表|视频|录屏|动图)"
+        r"|\b(?:show|present|deliver) (?:the )?(?:generated|exported|final) (?:images?|screenshots?|videos?|charts?)\b"
+    ),
     "worktree": r"工作树|\bworktrees?\b",
     "background_process": (
         r"(?:挂|放|转)(?:到|在)?后台|在后台.{0,6}(?:跑|运行|执行)|(?:起|启动|停止|关闭).{0,8}(?:前端|后端|本地)服务|(?:服务|进程)日志|后台(?:运行|启动|执行"

@@ -76,6 +76,7 @@ class _SettingsNavButton(QToolButton):
         super().__init__(parent)
         self._progress = 0.0
         self.search_target = False
+        self._hint_motion = None
         self._motion = None
 
     def enterEvent(self, a0):
@@ -111,7 +112,44 @@ class _SettingsNavButton(QToolButton):
         self._progress = progress
         self.update()
 
+    def set_search_target(self, selected: bool) -> None:
+        if self.search_target == selected:
+            return
+        self.search_target = selected
+        if self._hint_motion is not None:
+            self._hint_motion.stop()
+        # 只在行尾有空位时画回车提示，长标题不缩短。失焦立即清除旧候选。
+        if selected and self.isVisible() and self._hint_fits() and Animations.motion_enabled():
+            if self._hint_motion is None:
+                self._hint_motion = QVariantAnimation(self)
+                self._hint_motion.valueChanged.connect(self._update_hint)
+            retarget(
+                self._hint_motion, 0.0, 1.0, duration=Animations.HOVER_MS, curve=Animations.EASE_HOVER, epsilon=0.01
+            )
+        self.update()
+
+    def _hint_fits(self) -> bool:
+        return self.width() >= self.sizeHint().width() + 28
+
+    def _update_hint(self, _value):
+        self.update(self.width() - 34, 0, 34, self.height())
+
+    def _paint_enter_hint(self, painter, accent):
+        motion = self._hint_motion
+        level = motion.currentValue() if motion is not None and motion.state() == motion.Running else 1.0
+        painter.save()
+        painter.setOpacity(level)
+        painter.translate(self.width() - 30 + 3 * (1 - level), (self.height() - 16) / 2)
+        painter.setPen(QPen(accent, 1))
+        painter.drawRoundedRect(QRectF(0.5, 0.5, 21, 15), 4, 4)
+        painter.setPen(QPen(accent, 1.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        painter.drawPolyline(QPointF(15, 5), QPointF(15, 9), QPointF(6, 9))
+        painter.drawPolyline(QPointF(9, 6), QPointF(6, 9), QPointF(9, 12))
+        painter.restore()
+
     def hideEvent(self, a0):
+        if self._hint_motion is not None:
+            self._hint_motion.stop()
         if self._motion is not None:
             self._motion.stop()
         self._progress = float(self.property("active") == "true")
@@ -121,7 +159,7 @@ class _SettingsNavButton(QToolButton):
         # 文字和图标仍由 Qt 排版。动画只画背景与指示条，逐帧保持几何不变。
         level = self._progress
         hover = self._hover.progress if self._hover is not None else 0
-        if self.isDown() or level or hover:
+        if self.isDown() or level or hover or self.search_target:
             painter = QPainter(self)
             painter.setRenderHint(QPainter.Antialiasing)
             painter.setPen(Qt.PenStyle.NoPen)
@@ -130,7 +168,11 @@ class _SettingsNavButton(QToolButton):
                 painter.setBrush(qcolor_from_token(Colors.TAB_ACTIVE_BG))
                 painter.drawRoundedRect(rect, 9, 9)
             else:
-                if hover and level < 1:
+                if self.search_target and level < 1:
+                    painter.setOpacity(0.08 * (1 - level))
+                    painter.setBrush(qcolor_from_token(Colors.TEXT_ACCENT))
+                    painter.drawRoundedRect(rect, 9, 9)
+                elif hover and level < 1:
                     painter.setOpacity(hover * (1 - level))
                     painter.setBrush(qcolor_from_token(Colors.TAB_HOVER_BG))
                     painter.drawRoundedRect(rect, 9, 9)
@@ -145,7 +187,9 @@ class _SettingsNavButton(QToolButton):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         accent = qcolor_from_token(Colors.TEXT_ACCENT)
-        if self.search_target or self.hasFocus():
+        if self.search_target and self._hint_fits():
+            self._paint_enter_hint(painter, accent)
+        if self.hasFocus() or (self.search_target and not self._hint_fits()):
             painter.setPen(QPen(accent, 1))
             painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 9, 9)
         painter.setPen(Qt.PenStyle.NoPen)
@@ -3031,9 +3075,17 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             )
             desc = ""
             models = info.get("模型列表")
+            names = [name for name in models if isinstance(name, str) and name] if isinstance(models, list) else []
+            current = info.get("模型名称")
+            # 旧配置可能仅有当前模型。设置页也应能搜到已关闭的模型，便于重新启用。
+            enabled = provider_save_plan.filter_disabled_models(names, info)
             if isinstance(models, list):
-                enabled = len(provider_save_plan.filter_disabled_models(models, info))
-                desc = f"{len(models)} 个模型 · {enabled} 启用"
+                desc = f"{len(names)} 个模型 · {len(enabled)} 启用"
+            if isinstance(current, str) and current and current not in names:
+                names.append(current)
+                if not provider_save_plan.is_model_disabled(current, info):
+                    enabled.append(current)
+            enabled_names = set(enabled)
             dot, dot_title = self._provider_dot(info)
             return {
                 "key": f"provider:{config_id}",
@@ -3046,7 +3098,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                 "dot": dot,
                 "dot_title": dot_title,
                 "default": is_default,
-                "search": f"{display_name} {provider_name} {info.get('模型名称', '')}",
+                "search": f"{display_name} {provider_name}",
+                "search_models": [[name, name in enabled_names] for name in names],
             }
 
         groups = []
@@ -3057,7 +3110,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             groups.append(
                 {
                     "key": group,
-                    "label": f"{group}（{len(rows)}）",
+                    "label": group,
                     "color": _GROUP_COLORS.get(group, ""),
                     "items": [_item(cid, info) for cid, info in rows],
                 }
@@ -3071,7 +3124,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             groups.append(
                 {
                     "key": cap_type,
-                    "label": f"{label}（{len(rows)}）",
+                    "label": label,
                     "color": "",
                     "items": [_item(cid, info) for cid, info in rows],
                 }
@@ -5582,6 +5635,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         self._nav_empty.hide()
         body_layout.addWidget(self._nav_empty)
         self._has_plugins = False
+        self._nav_plugins = []
         self._nav_plugin_matches: set[str] = set()
         self._nav_search.textChanged.connect(self._filter_nav)
         body_layout.addStretch(1)
@@ -5615,17 +5669,55 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         self._nav_body_layout = body_layout
         return nav
 
+    def _settings_search_index(self):
+        """插件清单刷新时失效。卡片和配置声明也能单独热更新，按当前快照复核。"""
+        from ....dependencies import plugin_config_registry, plugin_display
+        from ....ui_plugin_registry import UIPluginRegistry
+
+        cards = [(card.plugin_name, card.title) for card in UIPluginRegistry.get_instance().get_settings_cards()]
+        schemas = plugin_config_registry.PluginConfigRegistry.get_instance().list_schemas()
+        cached = self.__dict__.get("_nav_plugin_index")
+        if cached is not None and cards == cached[0] and schemas == cached[1]:
+            return cached[2]
+
+        titles: dict[str, list[str]] = {}
+        for name, title in cards:
+            titles.setdefault(name, []).append(title)
+        by_name = {schema.plugin_name: schema for schema in schemas}
+        entries = []
+        for info in self._nav_plugins:
+            name = info.name
+            label = plugin_display.plugin_display_name(info.manifest)
+            terms = [name, label, *titles.get(name, ())]
+            schema = by_name.get(name)
+            if schema is not None:
+                terms.append(schema.title)
+            headings = ["".join(title.casefold().split()) for title in terms[2:]]
+            if schema is not None:
+                for field in schema.form_fields:
+                    terms.extend((field.label, field.key, field.collapsed_group))
+            index = "\n".join(term.casefold() for term in terms if term)
+            entries.append((name, (name.casefold(), label.casefold()), headings, index))
+        self._nav_plugin_index = (cards, schemas, entries)
+        return entries
+
+    def _matching_settings_plugins(self, words: list[str]) -> set[str]:
+        """按公开名称和可见字段定位插件，不读取配置值或提前构造插件页。"""
+        if not words or not self._has_plugins:
+            return set()
+        entries = self._settings_search_index()
+        query = " ".join(words)
+        exact = {name for name, names, _, _ in entries if query in names}
+        if exact:
+            return exact
+        cards = {
+            name for name, _, titles, _ in entries if any(all(word in title for word in words) for title in titles)
+        }
+        return cards or {name for name, _, _, index in entries if all(word in index for word in words)}
+
     def _filter_nav(self) -> None:
         words = self._nav_search.text().casefold().split()
-        # 只查询已注册的卡片标题，不提前创建插件页。按插件去重，同一插件可能有多张卡。
-        self._nav_plugin_matches = set()
-        if words and self._has_plugins:
-            from ....ui_plugin_registry import UIPluginRegistry
-
-            for card in UIPluginRegistry.get_instance().get_settings_cards():
-                title = "".join(card.title.casefold().split())
-                if all(word in title for word in words):
-                    self._nav_plugin_matches.add(card.plugin_name)
+        self._nav_plugin_matches = self._matching_settings_plugins(words)
         matches = []
         for label, (group, items) in zip(self._nav_group_labels, self.NAV_GROUPS):
             keys = [key for key, _, _ in items]
@@ -5649,18 +5741,19 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         self._nav_matches = matches
         query = "".join(words)
         target = next((key for key in matches if self._nav_buttons[key].text().casefold() == query), None)
+        # 例如「压缩模型」也能命中插件字段，保留主设置中已有的直接跳转。
+        if target is None and self._nav_plugin_matches:
+            target = next((key for key in matches if key != "plugins"), None)
         if query in {"密钥", "模型", "api", "apikey", "key"} and "provider" in matches:
             target = "provider"
         self._mark_nav_match((target or matches[0]) if words and matches else None)
 
     def _mark_nav_match(self, key) -> None:
-        """键盘候选只描边，回车才切页，避免浏览时丢失正在编辑的设置。"""
+        """立即标记键盘候选，回车才切页，避免浏览时丢失正在编辑的设置。"""
         self._nav_match = key
         for tab, button in self._nav_buttons.items():
             selected = tab == key and self._nav_search.hasFocus()
-            if button.search_target != selected:
-                button.search_target = selected
-                button.update()
+            button.set_search_target(selected)
             if selected:
                 self._nav_scroll.ensureWidgetVisible(button, 0, 4)
 
@@ -5670,6 +5763,9 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             if self.select_plugin_settings(plugin, tab="", section="auto"):
                 return
         self._set_active_page(tab_id)
+        if tab_id == "plugins" and len(self._nav_plugin_matches) > 1 and self.pluginSettingsPage is not None:
+            self.pluginSettingsPage.show_search_results(self._nav_search.text())
+            return
         words = self._nav_search.text().casefold().split()
         if not words or self._current_tab != tab_id:
             return
@@ -6152,9 +6248,11 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             from ....dependencies import extensions_manager
 
             pm = extensions_manager()
-            has_plugins = bool(pm.is_initialized() and pm.list_plugins())
+            self._nav_plugins = pm.list_plugins() if pm.is_initialized() else []
         except Exception:
-            has_plugins = False
+            self._nav_plugins = []
+        self._nav_plugin_index = None
+        has_plugins = bool(self._nav_plugins)
         # 容器懒建：未进插件页时 _plugin_cards_widget 为 None，只同步导航显隐
         widget = getattr(self, "_plugin_cards_widget", None)
         if widget is not None:

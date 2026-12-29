@@ -165,7 +165,11 @@ search.input.addEventListener('keydown', e => {
         return;
     }
     if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || searchTop === null) return;
-    const step = e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : 0;
+    let step = e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : 0;
+    if (e.key === 'PageDown' || e.key === 'PageUp') {
+        const rows = Math.max(1, Math.floor(host.clientHeight / rowHeight()));
+        step = e.key === 'PageDown' ? rows : -rows;
+    }
     if (!step && e.key !== 'Enter') return;
     const index = resultIndex(list.items);
     if (index < 0) return;
@@ -689,6 +693,10 @@ function searchDetail(item) {
     return parts.filter(Boolean).join(' · ');
 }
 
+function matchesStatus(row) {
+    return statusFilter === 'unread' ? !!row.unread : stateKind(row.state) === statusFilter;
+}
+
 // 搜索结果按会话去重，团队成员可独立进入。同一档按时间顺序追加，不重新排序。
 function searchRows() {
     const filtered = state.filter !== state.filterAll;
@@ -698,7 +706,7 @@ function searchRows() {
     const projects = new Map();
     let keepActive = false;
     function add(row, parent) {
-        if (statusFilter && !(statusFilter === 'unread' ? row.unread : stateKind(row.state) === statusFilter)) return;
+        if (statusFilter && !matchesStatus(row)) return;
         const project = parent.project;
         let info = projects.get(project);
         if (!info) {
@@ -1084,8 +1092,10 @@ function draw(more = null, resetTop = false) {
             .map(r => ({...r, kind:'archived'}))
         : treeRows();
     if (archive && !searching) {
-        rows.unshift({id:'archive', kind:'label', title:'已归档'});
-        if (rows.length === 1) rows.push({id:'none', kind:'empty', title:'暂无归档会话'});
+        rows.unshift({id:'archive', kind:'label', title:'已归档', filter:state.filter});
+        if (rows.length === 1) {
+            rows.push({id:'none', kind:'empty', title:filtered ? '此项目暂无归档会话' : '暂无归档会话'});
+        }
     }
     const height = rowHeight();
     // 虚拟列表只比较已挂载节点，交给 kit.list 即可。
@@ -1354,13 +1364,14 @@ function setUnread(b, parts, item) {
 }
 
 function setRowState(node, b, parts, item) {
-    if (parts.state !== item.state) {
+    // 思考和输出共用同一枚运行环，保留原节点及其位置。
+    if (stateKind(parts.state) !== stateKind(item.state)) {
         parts.state = item.state;
         if (parts.stateBadge) { parts.stateBadge.remove(); parts.stateBadge = null; }
         const badge = stateBadge(item.state);
         if (badge) {
             if (parts.side) parts.side.insertBefore(badge, parts.time);
-            else b.append(badge);
+            else b.insertBefore(badge, parts.caption);
             parts.stateBadge = badge;
         }
         // 运行中（有状态徽标）不显示右侧时间
@@ -1502,6 +1513,12 @@ function renderRow(node, item) {
         } else {
             node.append(el('span','grow',item.title));
         }
+        if (item.filter && item.filter !== state.filterAll) {
+            const reset = control(nameOf(item.filter), 'close', () => filterProject(state.filterAll), 'reset-filter');
+            reset.title = '当前项目：' + nameOf(item.filter) + ' · 点击显示全部项目';
+            reset.setAttribute('aria-label', reset.title);
+            node.append(reset);
+        }
         if (item.id === 'pins') {
             const actions = el('div', 'label-actions');
             if (item.canSort) {
@@ -1515,12 +1532,6 @@ function renderRow(node, item) {
                 control('新建会话','compose',() => act('new_session')));
             node.append(actions);
         } else if (item.id === 'projects') {
-            if (state.filter !== state.filterAll) {
-                const reset = control(nameOf(state.filter), 'close', () => filterProject(state.filterAll), 'reset-filter');
-                reset.title = '当前项目：' + nameOf(state.filter) + ' · 点击显示全部项目';
-                reset.setAttribute('aria-label', reset.title);
-                node.append(reset);
-            }
             const actions = el('div', 'label-actions');
             actions.append(control('筛选与整理项目','sliders', e => settingsMenu(e.currentTarget)),
                 prefs.layout === 'merged'
@@ -2550,6 +2561,14 @@ function applyStatePatch(payload) {
     const unreadRows = payload.unreadRows || {};
     const unreadMembers = payload.unreadMembers || {};
     const affected = new Set();
+    let regroup = false;
+    function updateStatus(item, key, value) {
+        // 未读与运行状态是独立条件。只在进出当前筛选集合时才需要重排。
+        const check = statusFilter && !regroup;
+        const matched = check && matchesStatus(item);
+        item[key] = value;
+        if (check && matched !== matchesStatus(item)) regroup = true;
+    }
     function beforeChange(row) {
         if (!row || row.temp || archiving.has(row.id) || affected.has(row) || searchTop !== null) return;
         const bucket = projectCounts.get(row.project);
@@ -2563,7 +2582,7 @@ function applyStatePatch(payload) {
         delete pendingState.rows[id];
         if (row.state !== rowStates[id]) {
             beforeChange(row);
-            row.state = rowStates[id];
+            updateStatus(row, 'state', rowStates[id]);
         }
     }
     for (const id in memberStates) {
@@ -2572,23 +2591,22 @@ function applyStatePatch(payload) {
         delete pendingState.members[id];
         if (member.state !== memberStates[id]) {
             beforeChange(memberOwners.get(id));
-            member.state = memberStates[id];
+            updateStatus(member, 'state', memberStates[id]);
         }
     }
     for (const id in unreadRows) {
         const row = stateRowById.get(id);
         if (!row) { pendingState.unreadRows[id] = !!unreadRows[id]; continue; }
         delete pendingState.unreadRows[id];
-        if (!!row.unread !== !!unreadRows[id]) row.unread = !!unreadRows[id];
+        if (!!row.unread !== !!unreadRows[id]) updateStatus(row, 'unread', !!unreadRows[id]);
     }
     for (const id in unreadMembers) {
         const member = stateMemberById.get(id);
         if (!member) { pendingState.unreadMembers[id] = !!unreadMembers[id]; continue; }
         delete pendingState.unreadMembers[id];
-        if (!!member.unread !== !!unreadMembers[id]) member.unread = !!unreadMembers[id];
+        if (!!member.unread !== !!unreadMembers[id]) updateStatus(member, 'unread', !!unreadMembers[id]);
     }
-    // 状态筛选会改变成员集合，普通模式仍只原位更新徽标。
-    if (statusFilter) {
+    if (regroup) {
         draw();
         return;
     }

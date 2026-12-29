@@ -295,8 +295,10 @@ class _Injection:
         try:
             # 直接登记保留同步抛错契约。延迟启动时调用者已经拿到句柄，失败可局部重试。
             self._drain(initial=initial)
-        except Exception:
-            self.dispose()
+        except BaseException:
+            # 同步登记被中断时，调用方还没有拿到可释放订阅的句柄。
+            if initial:
+                self.dispose()
             raise
 
     def _close(self) -> None:
@@ -355,12 +357,14 @@ class _Injection:
             try:
                 if self._update():
                     return  # 等待更下游的依赖先结束，期间 running 仍为 True。
-            except Exception as exc:
-                # 不保留异常或 traceback，避免绑定上旧插件、局部数据和宿主。
-                self.error_type = type(exc).__name__
-                if initial:
-                    with self.registry._lock:
+            except BaseException as exc:
+                # 取消或中断仍需向外传播，先解除更新标志，允许已有订阅重试。
+                propagate = initial or not isinstance(exc, Exception)
+                with self.registry._lock:
+                    self.error_type = type(exc).__name__
+                    if propagate:
                         self.running = False
+                if propagate:
                     raise
                 logger.exception(f"[Capability] {self.plugin} 初始化依赖 {self.ids} 失败")
         # 插件每次启动都替换自己的依赖时，终止反馈循环，避免占满事件线程。

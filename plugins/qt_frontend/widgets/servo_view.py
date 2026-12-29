@@ -2639,6 +2639,8 @@ class ServoView(QWidget):
             Qt.Key_Right: "ArrowRight",
             Qt.Key_Up: "ArrowUp",
             Qt.Key_Down: "ArrowDown",
+            Qt.Key_PageUp: "PageUp",
+            Qt.Key_PageDown: "PageDown",
             Qt.Key_Control: "Control",
             Qt.Key_Shift: "Shift",
             Qt.Key_Alt: "Alt",

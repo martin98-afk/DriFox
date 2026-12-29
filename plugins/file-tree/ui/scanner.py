@@ -63,6 +63,30 @@ class _DirEntry:
         return f"<{('DIR' if self.is_dir else 'FILE')} {self.name}>"
 
 
+def _read_directory(directory: str) -> List[_DirEntry]:
+    """只为可见条目排序，目录在前，同组按小写名称稳定排序。"""
+    if not os.path.isdir(directory):
+        return []
+    dirs: List[_DirEntry] = []
+    files: List[_DirEntry] = []
+    with os.scandir(directory) as it:
+        for entry in it:
+            # 与原排序键一致，跟随目录软链接，类型查询失败交给调用方处理。
+            is_dir = entry.is_dir()
+            name = entry.name
+            if not _should_show(name, is_dir):
+                continue
+            try:
+                item = _DirEntry(name, entry.path, is_dir)
+            except OSError:
+                continue
+            (dirs if is_dir else files).append(item)
+    dirs.sort(key=lambda e: e.name.lower())
+    files.sort(key=lambda e: e.name.lower())
+    dirs.extend(files)
+    return dirs
+
+
 # ── 异步目录扫描工作器 ─────────────────────────────────
 
 
@@ -85,24 +109,7 @@ class _TreeScanner(QObject):
     def scan(self):
         """扫描构造时绑定的目录（在工作线程中调用）"""
         try:
-            directory = self._directory
-            entries: List[_DirEntry] = []
-            if not os.path.isdir(directory):
-                self.finished.emit(entries)
-                return
-
-            with os.scandir(directory) as it:
-                for entry in sorted(it, key=lambda e: (not e.is_dir(), e.name.lower())):
-                    try:
-                        name = entry.name
-                        is_dir = entry.is_dir()
-                        if not _should_show(name, is_dir):
-                            continue
-                        entries.append(_DirEntry(name=name, path=entry.path, is_dir=is_dir))
-                    except OSError:
-                        continue
-
-            self.finished.emit(entries)
+            self.finished.emit(_read_directory(self._directory))
         except Exception as e:
             self.error.emit(f"{e}\n{traceback.format_exc()}")
 
@@ -112,23 +119,12 @@ class _TreeScanner(QObject):
 
 def scan_directory(directory: str) -> List[_DirEntry]:
     """同步扫描单个目录（与 _TreeScanner 同过滤/排序规则）；只给命中链 populate 用"""
-    entries: List[_DirEntry] = []
-    if not directory or not os.path.isdir(directory):
-        return entries
+    if not directory:
+        return []
     try:
-        with os.scandir(directory) as it:
-            for entry in sorted(it, key=lambda e: (not e.is_dir(), e.name.lower())):
-                try:
-                    name = entry.name
-                    is_dir = entry.is_dir()
-                    if not _should_show(name, is_dir):
-                        continue
-                    entries.append(_DirEntry(name=name, path=entry.path, is_dir=is_dir))
-                except OSError:
-                    continue
+        return _read_directory(directory)
     except OSError:
-        pass
-    return entries
+        return []
 
 
 def _collect_ancestors(path: str, root_norm: str, dirs: set) -> None:

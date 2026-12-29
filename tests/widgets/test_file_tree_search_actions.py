@@ -112,15 +112,42 @@ def test_no_results(tree, tmp_path, qtbot):
     assert tree._proxy_model.index(0, 0).data() == "missing.md"
 
 
+def _fill_create_dialog(tree, qtbot, *names):
+    from PyQt5.QtCore import QTimer
+    from PyQt5.QtWidgets import QDialog
+
+    errors = []
+
+    def submit():
+        dialog = next(d for d in tree.findChildren(QDialog) if d.isVisible() and hasattr(d, "_edit"))
+        try:
+            for name in names:
+                dialog._edit.setText(name)
+                assert dialog._error.isHidden()
+                qtbot.keyClick(dialog._edit, Qt.Key_Return)
+                if dialog._accepted:
+                    return
+                assert dialog._edit.text() == name
+                assert dialog.focusWidget() is dialog._edit
+                assert dialog._error.isVisible()
+                errors.append(dialog._edit.accessibleDescription())
+        finally:
+            if not dialog._accepted:
+                dialog.reject()
+
+    QTimer.singleShot(60, submit)
+    return errors
+
+
 @pytest.mark.parametrize("directory", [False, True])
-def test_toolbar_create_in_populated_root(tree, tmp_path, qtbot, monkeypatch, directory):
+def test_toolbar_create_in_populated_root(tree, tmp_path, qtbot, directory):
     from PyQt5.QtWidgets import QApplication
 
     (tmp_path / "existing.md").touch()
     tree._on_refresh()
     qtbot.waitUntil(lambda: tree._proxy_model.rowCount() == 1)
     name = "drafts" if directory else "draft.md"
-    monkeypatch.setattr(cards, "_styled_input_dialog", lambda *args, **kwargs: (name, True))
+    _fill_create_dialog(tree, qtbot, name)
     qtbot.mouseClick(tree._create_btn, Qt.LeftButton)
     menu = QApplication.activePopupWidget()
     assert menu is not None
@@ -131,8 +158,8 @@ def test_toolbar_create_in_populated_root(tree, tmp_path, qtbot, monkeypatch, di
     assert tree._tree_view.currentIndex().data() == name
 
 
-def test_empty_create(tree, tmp_path, qtbot, monkeypatch):
-    monkeypatch.setattr(cards, "_styled_input_dialog", lambda *args, **kwargs: ("notes", True))
+def test_empty_create(tree, tmp_path, qtbot):
+    _fill_create_dialog(tree, qtbot, "notes")
     qtbot.mouseClick(tree._new_folder, Qt.LeftButton)
     assert (tmp_path / "notes").is_dir()
     assert tree._stack.currentWidget() is tree._scroll_area
@@ -148,7 +175,7 @@ def test_styled_input_dialog_uses_theme_mask_and_returns_text(tree):
 
     def find_dialog():
         for dlg in tree.findChildren(QDialog):
-            if hasattr(dlg, "_edit"):
+            if dlg.isVisible() and hasattr(dlg, "_edit"):
                 return dlg
         return None
 
@@ -174,27 +201,37 @@ def test_styled_input_dialog_uses_theme_mask_and_returns_text(tree):
 
 
 def test_create_selects_entry_and_explains_hidden_file(tree, tmp_path, qtbot, monkeypatch):
-    names = iter(["report.md", ".config", "report.md", "readonly"])
-    monkeypatch.setattr(cards, "_styled_input_dialog", lambda *args, **kwargs: (next(names), True))
     notices = []
-    errors = []
     monkeypatch.setattr(tree, "_notify", lambda message, **kwargs: notices.append(message))
-    monkeypatch.setattr(cards, "_styled_message_box", lambda *args, **kwargs: errors.append(args[3]))
-
+    _fill_create_dialog(tree, qtbot, "report.md")
     qtbot.mouseClick(tree._new_file, Qt.LeftButton)
     assert (tmp_path / "report.md").is_file()
     assert tree._tree_view.currentIndex().data() == "report.md"
+    _fill_create_dialog(tree, qtbot, ".config")
     tree._create_new_file(str(tmp_path))
     assert (tmp_path / ".config").is_file()
     assert ".config" in notices[0] and "隐藏" in notices[0]
-    tree._create_new_file(str(tmp_path))
-    assert "已存在" in errors[0]
 
     def deny(*args, **kwargs):
         raise PermissionError
 
     with monkeypatch.context() as patch:
         patch.setattr(cards.Path, "mkdir", deny)
+        errors = _fill_create_dialog(tree, qtbot, "readonly")
         tree._create_new_dir(str(tmp_path))
-    assert "权限" in errors[1]
+    assert "权限" in errors[0]
     assert not (tmp_path / "readonly").exists()
+
+
+@pytest.mark.parametrize("directory", [False, True])
+def test_create_corrects_name_without_reopening_dialog(tree, tmp_path, qtbot, directory):
+    original = tmp_path / "report.md"
+    original.write_bytes(b"keep")
+    errors = _fill_create_dialog(tree, qtbot, " ", "dir/report.md", "report.md", "  report-2.md  ")
+    tree._create_entry(str(tmp_path), directory=directory)
+    assert len(errors) == 3
+    assert "请输入" in errors[0] and "路径" in errors[1] and "已存在" in errors[2]
+    assert original.read_bytes() == b"keep"
+    created = tmp_path / "report-2.md"
+    assert created.is_dir() if directory else created.is_file()
+    assert tree._tree_view.currentIndex().data() == created.name

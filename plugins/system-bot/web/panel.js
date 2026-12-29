@@ -3265,15 +3265,18 @@
     return b;
   }
   var RUN_LABELS = { admitting: "准备派发", dispatching: "派发中", planning: "管理员规划中", running: "执行中", queued: "排队中", waiting_user: "等待你回答", waiting_approval: "等待审批或交互回答", waiting_teammates: "等待队友", completed: "回合结束，尚未独立验收", failed: "执行失败", error: "发生错误", needs_review: "需要核对", cancelled: "已停止", skipped: "上一轮未结束，已跳过", unknown: "旧记录，结果未知", dispatched: "已派发，结果未知", paused: "已暂停", scheduled: "已安排" };
-  async function mountFileWaits({ body, call, getState, notice, isCurrent, refresh, selectChat, createBot }) {
+  async function mountFileWaits({ body, call, getState, notice, isCurrent, refresh, selectChat, editBot, preferredId }) {
     const section2 = el("section", "", "feature-card");
     section2.append(el("h3", "文件条件等待"), el("p", "文件出现，或大小／修改时间改变后，再交给 Bot 执行。等待期间不调用模型；需要 DriFox 保持运行。", "feature-note"));
     body.append(section2);
     const view = await call("team.fileWaits", { action: "list" });
     if (!isCurrent()) return;
+    const bots = getState().bots;
     for (const wait of view.waits) {
       const row3 = el("section", "", "feature-card");
       row3.append(el("strong", wait.relative), el("p", { waiting: "正在等待", triggered: "已触发", expired: "已到期", cancelled: "已取消", error: "需要核对" }[wait.status] || wait.status), el("p", wait.task), el("small", "到期：" + new Date(wait.expiresAt).toLocaleString()));
+      const owner = bots.find(b => b.id === wait.botId);
+      row3.append(el("p", "执行 Bot · " + (owner?.name || "已移除"), "feature-note"));
       if (wait.error) row3.append(el("p", wait.error, "message-error"));
       if (wait.status === "waiting") row3.append(button("取消等待", async () => {
         await call("team.fileWaits", { action: "cancel", id: wait.id });
@@ -3285,15 +3288,16 @@
     }
     const form = el("form", "", "feature-form"), target = el("select");
     target.setAttribute("aria-label", "执行条件任务的 Bot");
-    for (const bot of getState().bots.filter((b) => b.role !== "Administrator" || b.agentMode === "agent")) {
+    for (const bot of bots.filter((b) => b.role !== "Administrator" || b.agentMode === "agent")) {
       const option = el("option", bot.name);
       option.value = bot.id;
+      option.selected = bot.id === preferredId;
       target.append(option);
     }
     if (!target.options.length) {
       section2.append(
         el("p", "请新建执行 Bot，或把主机器人的「私聊执行方式」改为「直接执行，不分派」。", "feature-note"),
-        button("新建执行 Bot", createBot, notice)
+        button("新建执行 Bot", () => editBot(), notice)
       );
       return;
     }
@@ -3318,7 +3322,23 @@
     hours.value = "24";
     const save = el("button", "创建文件等待", "soft-button");
     save.type = "submit";
-    form.append(label("执行 Bot", target), label("相对文件路径", relative), label("触发条件", kind), label("后续任务", task), label("多少小时后到期", hours), save);
+    const controls = el("div", "", "feature-form");
+    const folder = el("p", "", "feature-note");
+    folder.style.overflowWrap = "anywhere";
+    const fields = [label("相对文件路径", relative), label("触发条件", kind), label("后续任务", task), label("多少小时后到期", hours), save];
+    form.append(label("执行 Bot", target), folder, controls);
+    function showWorkspace() {
+      const bot = bots.find(b => b.id === target.value);
+      if (!bot?.workDir) {
+        folder.textContent = "文件等待需要固定目录。请先在这个 Bot 的设置中指定工作文件夹。";
+        controls.replaceChildren(button("打开 Bot 设置", () => editBot(bot), notice));
+      } else {
+        folder.textContent = "工作文件夹 · " + bot.workDir;
+        controls.replaceChildren(...fields);
+      }
+    }
+    target.onchange = showWorkspace;
+    showWorkspace();
     const create = el("details");
     create.append(el("summary", "新建文件等待"), form);
     section2.append(create);
@@ -5864,9 +5884,11 @@
         await mountFileWaits({
           body, call, getState, notice, isCurrent: () => token === generation,
           refresh: () => schedules(null, botId, destination), selectChat,
-          createBot: () => {
-            dialog.close();
-            editEntity("bot");
+          preferredId: botId || (destination?.kind === "bot" ? destination.id : null),
+          editBot: bot => {
+            // 已有 Bot 复用当前设置窗口，关闭事件会卸下刚挂载的表单。
+            if (!bot) dialog.close();
+            return editEntity("bot", bot);
           }
         });
         return;

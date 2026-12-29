@@ -2418,9 +2418,10 @@ class HistoryManager:
             logger.exception(f"[HistoryManager] 归档扫描回调异常: {e}")
 
 
-    def get_archived_sessions(self) -> List[Dict]:
+    def get_archived_sessions(self, *, include_metadata: bool = False) -> List[Dict]:
         """同步获取归档列表（兼容旧调用方，UI 层请优先使用 scan_archives_async）。
 
+        默认只返回路径、文件名、会话 ID 和标题。侧栏可请求同一份缓存中的项目、预览及时间。
         该方法阻塞主线程：先调用 get_archived_session_count 提示归零。
         仅在插件/测试场景下使用。
         """
@@ -2474,6 +2475,12 @@ class HistoryManager:
                         "title": info.get("title", archive_stem(json_file)[:50]),
                     }
                 )
+                if include_metadata:
+                    archived_files[-1].update(
+                        project=info.get("project", ""),
+                        preview=info.get("preview", ""),
+                        last_time=info.get("last_time", ""),
+                    )
                 staged.append((mtime, archived_files[-1]))
         except Exception:
             pass
