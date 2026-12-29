@@ -1107,9 +1107,9 @@ class GlobalCardController:
             # MCP 页懒态守卫（#35）：编辑卡只能从 MCP 页打开，懒态下本回调
             # 无从触发；防御时序（进页前收到残留回调）不炸
             return
-        from ...dependencies import extensions_manager
+        from ...dependencies import mcp_sources
 
-        pm = extensions_manager()
+        pm = mcp_sources
         new_name = server_data.get("name", "")
         original_name = getattr(self._mcp_edit_popup, "_original_name", None)
         lookup_name = original_name if original_name else new_name

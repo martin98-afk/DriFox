@@ -949,6 +949,8 @@ def main(*, runtime, instance="Drifox"):
         tm.adopt_draft_window(chat_window)
         tm.remove_boot_placeholder()
         tm._mark_first_window_ready()
+        if animation is not None:
+            animation.desktop_ready()
         startup_probe.dump()
         # openai SDK 不在启动期预导入：build_openai_client 首次构造客户端时
         # 在同一把锁下按固定顺序加载 resources（防多线程首导死锁），

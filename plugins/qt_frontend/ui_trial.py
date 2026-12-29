@@ -27,7 +27,7 @@ from PyQt5.QtWidgets import QWidget
 from drifox_zero.capabilities import catalog
 from drifox_zero.loaders._ast_guard import guard_plugin_module
 from .loaders.webview_imports import bind_ui_webview_imports, compile_ui_entry
-from .dependencies import extensions_manager, ui_sources
+from .dependencies import plugin_catalog, ui_sources
 from .ui_plugin_registry import UIPluginRegistry
 from .dependencies import base_paths
 from .dependencies import safe_mode
@@ -327,7 +327,7 @@ class UITrial:
         if plugin:
             _check_name(plugin)
             live = self._target(plugin)
-            info = extensions_manager().get_plugin(plugin)
+            info = plugin_catalog.get_plugin(plugin)
             originals = self._installed_files(info, live)
             self.baseline = _fingerprint(originals)
             # 真实配置只在确认更新时原样带回，不复制进试制区。
@@ -572,7 +572,7 @@ class UITrial:
         helpers = runpy.run_path(str(script))
         if position not in helpers["POSITIONS"] or mode not in helpers.get("UI_MODES", ("native", "web")):
             raise ValueError("请指定有效的 position 和 ui 类型 native、web 或 web-list")
-        if self._target(name).exists() or extensions_manager().get_plugin(name):
+        if self._target(name).exists() or plugin_catalog.get_plugin(name):
             raise ValueError("插件名已占用，请另取名称")
         helpers["scaffold"](self.work / name, title.strip(), position, mode)
 
@@ -688,7 +688,7 @@ class UITrial:
         if not self.plugin or self.baseline is None:
             return False
         try:
-            self._installed_files(extensions_manager().get_plugin(self.plugin), self._target(self.plugin))
+            self._installed_files(plugin_catalog.get_plugin(self.plugin), self._target(self.plugin))
             return True
         except OSError, ValueError:
             return False
@@ -951,7 +951,7 @@ class UITrial:
 
     def install(self) -> None:
         """只安装用户正在试用的快照。安装时重新检查两边有无外部改动。"""
-        from .dependencies import host_service, extensions_host
+        from .dependencies import ui_control
 
         from .dependencies import builtin_reloaders
         from drifox_zero.kernel import get_reloader_registry
@@ -966,7 +966,7 @@ class UITrial:
         if _tree(revision.root) != revision.files or _tree(self.work / name) != revision.files:
             raise ValueError("源码已改变，重新加载并试用后才能安装")
         target = self._target(name)
-        pm = extensions_manager()
+        pm = plugin_catalog
         info = pm.get_plugin(name)
         update = self.baseline is not None
         originals = {}
@@ -989,9 +989,9 @@ class UITrial:
         if config in originals:
             install_files[config] = originals[config]
         _materialize(install_files, pending)
-        reload_plugin = host_service().reload_plugin_targeted
+        reload_plugin = ui_control.reload_plugin_targeted
         builtin_reloaders.register_builtin_reloaders(get_reloader_registry())
-        extensions_host.suppress_plugin_watcher()
+        resume = ui_control.watcher_pause()
         moved = False
         try:
             if update:
@@ -1010,7 +1010,7 @@ class UITrial:
                 reload_plugin(name, action="updated" if update else "uninstalled")
             raise
         finally:
-            extensions_host.resume_plugin_watcher()
+            resume()
         self.mark_ready()
         self.baseline = _fingerprint(install_files)
         self.installed = True

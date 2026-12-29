@@ -9491,18 +9491,18 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         except Exception:
             pass
         try:
-            from ..dependencies import host_service
+            from ..dependencies import ui_control
 
-            host_service().stop()
+            ui_control.stop()
         except Exception:
             pass
         # ★ 关闭清理缺口（审计 #3 P1-1）：LSP 子进程 /
         #   LLM API 服务 / 云同步线程原先全凭 daemon 兜底，退出瞬间端口与
         #   线程未有序关闭。四者均幂等，未启动时为 no-op。
         try:
-            from ..dependencies import lsp_manager
+            from ..dependencies import lsp_settings
 
-            lsp_manager.get_lsp_manager().shutdown()
+            lsp_settings.shutdown()
         except Exception as e:
             logger.warning(f"[TabManager] cleanup LspManager.shutdown 失败: {e}")
         try:

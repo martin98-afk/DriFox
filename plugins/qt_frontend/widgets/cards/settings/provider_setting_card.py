@@ -16,7 +16,7 @@ from ....qt.controls import PushButton, SearchLineEdit, ToolButton
 from ....utils.app_icon import AppIcon
 
 from ....dependencies import provider_save_plan
-from ....dependencies import provider_registry
+from ....dependencies import provider_catalog
 from ....utils.design_tokens import ButtonStyles, Colors, Sizes, font_size_css, scale_font_size, scale_icon_size
 from ....utils.provider_icons import get_provider_icon
 from ....utils.appearance import get_font_family_css, get_unified_font
@@ -193,7 +193,7 @@ class ProviderItem(QWidget):
     def _has_refresh_capability(self) -> bool:
         """是否具备刷新能力（有 models_hook 或有 API_URL）；无能力不画状态点。"""
         try:
-            p = provider_registry.ProviderRegistry.get_instance().get(self.provider_name)
+            p = provider_catalog.get(self.provider_name)
             if p is not None and callable(p.capabilities.get("models_hook")):
                 return True
         except Exception:
@@ -216,7 +216,7 @@ class ProviderItem(QWidget):
     def _probe_mode(self) -> str:
         """探测方式派生（不落盘）：health_probe/models_hook 插件类与 bce 签名类只能列表探测。"""
         try:
-            p = provider_registry.ProviderRegistry.get_instance().get(self.provider_name)
+            p = provider_catalog.get(self.provider_name)
             if p is not None:
                 caps = p.capabilities or {}
                 if callable(caps.get("health_probe")):
@@ -322,7 +322,7 @@ def capability_sections_for_wall() -> list:
     模块的真实类，绕过测试对模块属性的 monkeypatch）。
     """
     try:
-        types = provider_registry.ProviderRegistry.get_instance().capability_types()
+        types = provider_catalog.capability_types()
     except Exception as e:
         logger.warning(f"capability_sections_for_wall 异常，能力组降级为空: {e}")
         return []
@@ -341,7 +341,7 @@ def _group_of(provider_name: str, info: dict) -> str:
       ④ API         ← 其余
     """
     try:
-        p = provider_registry.ProviderRegistry.get_instance().get(provider_name)
+        p = provider_catalog.get(provider_name)
     except Exception:
         p = None
     if p is not None:

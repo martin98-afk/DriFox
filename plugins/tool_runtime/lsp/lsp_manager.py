@@ -186,6 +186,55 @@ class LspManager:
 
     # ── 生命周期 ──────────────────────────────────────────────
 
+    @staticmethod
+    def _pending_key(config: LspServerConfig) -> str:
+        from ..execution import mcp_lsp_safety as safety
+
+        args = [config.command, *(config.args or [])]
+        key = safety.server_key("lsp", config.plugin_name, config.name, safety.config_hash(config.command, args))
+        if safety.is_session_denied(key) or not safety.is_pending_confirm_by_key(key):
+            return ""
+        return key
+
+    def server_status(self) -> list[dict]:
+        """只返回供设置页展示的值，客户端与工作线程留在工具插件。"""
+        result = []
+        for name, client in tuple(self._clients.items()):
+            config = client.config
+            try:
+                installed = bool(client.is_command_available())
+            except Exception:
+                installed = False
+            result.append({
+                "name": name,
+                "extensions": tuple(config.extension_to_language or ()),
+                "installed": installed,
+                "running": bool(client.is_running),
+                "can_install": bool(config.install_hint),
+                "pending_key": self._pending_key(config),
+            })
+        return result
+
+    def install_hint(self, name: str) -> str:
+        client = self._clients.get(name)
+        return str(client.config.install_hint or "") if client else ""
+
+    def approve_pending(self, key: str) -> bool:
+        """只接受当前配置的待确认项。热更新换了命令时旧页面不能放行新进程。"""
+        from ..execution import mcp_lsp_safety
+
+        if not key or self._stopping:
+            return False
+        for client in tuple(self._clients.values()):
+            if self._pending_key(client.config) != key:
+                continue
+            mcp_lsp_safety.confirm_by_key(key, allow=True)
+            loop = self._loop
+            if loop is not None and loop.is_running():
+                asyncio.run_coroutine_threadsafe(self._ensure_started(client), loop)
+            return True
+        return False
+
     async def start_all(self) -> None:
         """启动所有已注册的 LSP 服务器（必须在持久 loop 中调用）"""
         for name, client in list(self._clients.items()):

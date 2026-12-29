@@ -18,6 +18,46 @@ import sys
 import time
 from pathlib import Path
 
+def check_relogin(provider, cache):
+    import base64
+    import json
+    from urllib.error import URLError
+
+    oa = provider._shared()
+    previous = {"API_KEY": "previous"}
+    claims = {"sub": "local-user", "iss": provider.AUTH_BASE, "client_id": provider.CLIENT_ID,
+              provider.JWT_CLAIM_PATH: {"chatgpt_account_id": "workspace"}}
+    payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode()
+    active = "fresh." + payload + ".mock"
+    if os.environ["EXPECTED"] == "seed":
+        cache.put("previous", access_token="old." + payload + ".mock", issued_at=1, refresh_denied=True,
+                  account_id="workspace", refresh_token="denied", expires_at=time.time()+1800)
+        return
+    if getattr(sys, "frozen", False):
+        oa.open_browser = lambda *a: None
+        oa.copy_to_clipboard = lambda *a: None
+        oa.interruptible_sleep = lambda *a: None
+        requests = []
+        def request(url, **kwargs):
+            requests.append(url)
+            if url == provider.DEVICE_USER_CODE_URL:
+                return 200, dict(device_auth_id="mock", user_code="mock", interval=1)
+            if url == provider.DEVICE_TOKEN_URL:
+                if requests.count(url) == 1:
+                    raise oa.OAuthTransportError(url, URLError(OSError("Tunnel connection failed: 503 Service Unavailable")))
+                return 200, dict(authorization_code="grant", code_verifier="verifier")
+            assert url == provider.TOKEN_URL
+            return 200, dict(access_token=active, refresh_token="draft", expires_in=3600)
+        oa.request_json = request
+        login = provider._login()
+        assert requests.count(provider.DEVICE_USER_CODE_URL) == 1
+        assert requests.count(provider.DEVICE_TOKEN_URL) == 2
+        assert provider._recover_login(previous["API_KEY"], login["api_key"])
+        assert not cache.get("draft").get("refresh_token")
+    assert provider._authorization(previous) == "Bearer " + active
+    assert not cache.get("previous").get("refresh_denied")
+
+
 def exercise():
     from drifox_zero.sdk import OAuthCache
 
@@ -29,6 +69,7 @@ def exercise():
     cache = OAuthCache("openai_codex_oauth")
     assert cache.directory.is_relative_to(root)
     cfg = {"API_KEY": "seed"}
+    check_relogin(provider, cache)
     calls = []
 
     def exchange(url, **kwargs):
@@ -125,7 +166,7 @@ def verify(bundle: Path):
                 report = (data / "report").read_text()
                 if report != "ok":
                     raise RuntimeError(report)
-        print("源码签发 → 发行包命中并轮换 → 源码重启命中，验证通过")
+        print("发行包恢复 503 中断的授权，源码重启命中新登录。跨进程续期验证通过。")
 
 
 if __name__ == "__main__":

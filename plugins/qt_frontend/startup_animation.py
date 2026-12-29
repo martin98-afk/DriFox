@@ -6,12 +6,14 @@ import importlib.util
 import sys
 from pathlib import Path
 
-from PyQt5.QtCore import QElapsedTimer, QProcess, Qt, QTimer
-from PyQt5.QtGui import QPainter
+from PyQt5.QtCore import QElapsedTimer, QProcess, QProcessEnvironment, Qt, QTimer
+from PyQt5.QtGui import QColor, QPainter
 from PyQt5.QtWidgets import QApplication, QWidget
 
 _FLAG = "--drifox-startup-animation"
 _MAX_DURATION_MS = 6000
+_FADE_MS = 140
+_READY_PIPE = "DRIFOX_INTRO_READY_PIPE"
 
 
 def animation_options() -> list[dict[str, str]]:
@@ -34,7 +36,8 @@ def resolve_animation(settings) -> Path | None:
 class StartupAnimation:
     """主进程只管理播放窗口的寿命，主线程阻塞不会打断绘制。"""
 
-    def __init__(self, app: QApplication, entry: Path):
+    def __init__(self, app: QApplication, entry: Path, *, full=True):
+        self._full = full
         self._show = None
         self._process = QProcess(app)
         self._process.finished.connect(self.reveal)
@@ -47,7 +50,21 @@ class StartupAnimation:
         # 子进程冷启动与首帧准备另留 1 秒，避免播放较长动画时提前截断。
         self._timeout.setTimerType(Qt.PreciseTimer)
         self._timeout.start(_MAX_DURATION_MS + 1000)
+        if not full:
+            env = QProcessEnvironment.systemEnvironment()
+            env.insert(_READY_PIPE, "1")
+            self._process.setProcessEnvironment(env)
         self._process.start(sys.executable, [*args, _FLAG, str(entry)])
+
+    def desktop_ready(self):
+        """先交还真实窗口。播放子进程独立收尾，不阻塞第一笔输入。"""
+        if self._full or self._show is None:
+            return
+        show, self._show = self._show, None
+        self._timeout.start(800)
+        self._process.write(b"1")
+        self._process.closeWriteChannel()
+        show()
 
     def show_after_playback(self, show):
         if self._timeout.isActive():
@@ -74,11 +91,13 @@ def start_animation(app, settings) -> StartupAnimation | None:
     if settings.ui_startup_animation.value == "off" or not Animations.motion_enabled():
         return None
     entry = resolve_animation(settings)
-    return StartupAnimation(app, entry) if entry else None
+    return StartupAnimation(app, entry, full=settings.ui_full_intro.value) if entry else None
 
 
 class _Player(QWidget):
-    def __init__(self, animation):
+    def __init__(self, animation, ready=None):
+        self._ready = ready
+        self._fade_start = None
         # 系统窗口阴影按透明区域轮廓生成，会透过半透明光晕、影子在边缘形成黑边圈。
         flags = Qt.SplashScreen | Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus | Qt.NoDropShadowWindowHint
         if sys.platform != "darwin":
@@ -111,19 +130,29 @@ class _Player(QWidget):
         if not self._clock.isValid():
             self._clock.start()
         ms = min(self._clock.nsecsElapsed() / 1e6, self._animation.DURATION_MS)
+        if self._ready is not None and self._ready.is_set() and self._fade_start is None:
+            self._fade_start = ms
+        opacity = 1.0 if self._fade_start is None else max(0.0, 1 - (ms - self._fade_start) / _FADE_MS)
         painter = QPainter(self)
         try:
             painter.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
             w, h = self._animation.SIZE
             painter.scale(self.width() / w, self.height() / h)
             self._animation.paint(painter, ms)
+            if opacity < 1:
+                # 插件可以自行设置画笔透明度。在成品上统一淡出，避免局部图层突然消失。
+                painter.resetTransform()
+                painter.setClipping(False)
+                painter.setCompositionMode(QPainter.CompositionMode_DestinationIn)
+                painter.setOpacity(1.0)
+                painter.fillRect(self.rect(), QColor(0, 0, 0, round(255 * opacity)))
         except Exception:
             self._timer.stop()
             QTimer.singleShot(0, self.close)
             return
         finally:
             painter.end()
-        if ms >= self._animation.DURATION_MS:
+        if not opacity or ms >= self._animation.DURATION_MS:
             self._timer.stop()
             QTimer.singleShot(round(self._period), self.close)
         else:
@@ -158,6 +187,26 @@ class _Player(QWidget):
         self.close()
 
 
+def _parent_ready():
+    """只读父进程专用管道。后台线程不访问任何 Qt 对象。"""
+    import os
+    from threading import Event, Thread
+
+    if os.environ.pop(_READY_PIPE, None) != "1":
+        return None
+    ready = Event()
+
+    def wait():
+        try:
+            os.read(0, 1)
+        except OSError:
+            return
+        ready.set()
+
+    Thread(target=wait, name="intro-ready", daemon=True).start()
+    return ready
+
+
 def play(entry: str) -> int:
     """仅由 main.py 的早期分流调用，不进入单实例、数据库和插件服务初始化。"""
     QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
@@ -179,7 +228,7 @@ def play(entry: str) -> int:
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
-    window = _Player(module)
+    window = _Player(module, _parent_ready())
     # Qt.SplashScreen 不参与 lastWindowClosed 的计数，显式结束子进程。
     window.setAttribute(Qt.WA_DeleteOnClose)
     window.destroyed.connect(app.quit)

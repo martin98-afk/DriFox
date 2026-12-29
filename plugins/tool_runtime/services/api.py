@@ -134,6 +134,12 @@ def _local_mcp_gateway():
     return exports(local_mcp_gateway, "get_gateway")
 
 
+def _lsp_settings():
+    from ..lsp.lsp_manager import get_lsp_manager
+
+    return exports(get_lsp_manager(), "server_status", "install_hint", "approve_pending", "shutdown")
+
+
 def _lsp_manager():
     from ..lsp import lsp_manager
 
@@ -385,6 +391,7 @@ def register(services):
     services.interface("invocations", _invocations)
     services.interface("local_mcp_gateway", _local_mcp_gateway)
     services.interface("lsp_manager", _lsp_manager)
+    services.interface("lsp_settings", _lsp_settings)
     services.interface("mcp", _mcp)
     services.interface("mcp_lsp_safety", _mcp_lsp_safety)
     services.interface("mcp_recovery", _mcp_recovery)

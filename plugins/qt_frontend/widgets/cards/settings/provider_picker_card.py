@@ -254,11 +254,11 @@ class ProviderPickerCard(QWidget):
         self._build()
 
     def _build(self):
-        from ....dependencies import provider_registry
+        from ....dependencies import provider_catalog
         from .provider_setting_card import _GROUP_COLORS, _GROUP_ORDER, _group_of
 
         try:
-            providers = provider_registry.ProviderRegistry.get_instance().all()
+            providers = provider_catalog.all()
         except Exception:
             providers = []
 
@@ -418,11 +418,11 @@ def preset_provider_summary(provider_name: str) -> Optional[Dict[str, str]]:
 
     取值全部走 `provider_ui_meta` 基座（插件声明优先），与编辑卡其余部分同源。
     """
-    from ....dependencies import provider_registry
+    from ....dependencies import provider_catalog
     from ....utils.provider_ui_meta import get_auth_type, get_preset_urls
 
     try:
-        p = provider_registry.ProviderRegistry.get_instance().get(provider_name)
+        p = provider_catalog.get(provider_name)
     except Exception:
         p = None
     if p is None:

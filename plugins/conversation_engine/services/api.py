@@ -551,7 +551,23 @@ def _model_selection():
     return exports(selection, "provider_configs", "provider_models", "resolve_config")
 
 
+def _provider_catalog():
+    from . import provider_catalog
+
+    return exports(
+        provider_catalog,
+        "get",
+        "names",
+        "capability_types",
+        "has_balance_support",
+        "is_ready",
+        "add_ready_listener",
+        all="all_providers",
+    )
+
+
 def register(services):
+    services.interface("provider_catalog", _provider_catalog)
     services.interface("model_selection", _model_selection)
     services.interface("provider_models", _provider_models)
     services.provide("agents", _agents)

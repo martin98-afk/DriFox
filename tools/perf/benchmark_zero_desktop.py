@@ -17,11 +17,13 @@ from pathlib import Path
 
 
 @contextmanager
-def prepare(project, root, *, animation):
+def prepare(project, root, *, animation, interactions=False):
     if not animation:
         from tools.eol_guard import write_text_keep_eol
 
         write_text_keep_eol(root / "data/app.config", json.dumps({"UI": {"StartupAnimation": "off"}}))
+    if interactions:
+        shutil.copy2(project / "tools/perf/qt_interactions.py", root / "tools/qt_interactions.py")
     shutil.copy2(Path(__file__), root / "tools/verify_zero_scenario.py")
     yield
 
@@ -90,6 +92,10 @@ def drive(app, root):
         samples.append(round((time.perf_counter_ns() - before) / 50e6, 5))
         yield 5
     result.update(probe_ms=statistics.median(samples), batches_ms=samples, missing=expected)
+    if (root / "tools/qt_interactions.py").is_file():
+        from tools.qt_interactions import measure
+
+        result.update((yield from measure(app)))
     write_text_keep_eol(root / "result.json", json.dumps(result, ensure_ascii=False))
 
 
@@ -127,6 +133,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", required=True, help="本地受信的原版 Git 提交")
     parser.add_argument("--pairs", type=int, default=8)
+    parser.add_argument("--zero-baseline", action="store_true", help="旧版本也通过 --zero-desktop 启动")
+    parser.add_argument("--interactions", action="store_true", help="验证键入、历史切换和插件搜索")
     parser.add_argument("--no-animation", action="store_true", help="只在两组临时配置里关闭启动动画")
     parser.add_argument("--artifacts", type=Path, default=Path(".perf_out/zero-desktop/startup"))
     args = parser.parse_args()
@@ -151,6 +159,8 @@ def main():
         "python": sys.version,
         "data": "empty temporary profile per launch, project pyc cold, shared interpreter dependencies",
         "animation": "off" if args.no_animation else "default",
+        "zero_baseline": args.zero_baseline,
+        "interactions": args.interactions,
         "runs": rows,
     }
 
@@ -158,7 +168,7 @@ def main():
         write_text_keep_eol(args.artifacts / "timing.json", json.dumps(report, ensure_ascii=False, indent=2))
 
     def scenario(project, root):
-        return prepare(project, root, animation=not args.no_animation)
+        return prepare(project, root, animation=not args.no_animation, interactions=args.interactions)
 
     with tempfile.TemporaryDirectory(prefix="drifox-timing-") as directory:
         sources = snapshot(project, Path(directory), baseline)
@@ -169,15 +179,23 @@ def main():
                 env = {k: v for k, v in gate.items() if k not in ("test_instances", "user_apps")}
                 if gate["level"] == "STOP":
                     raise RuntimeError(env)
-                result = verify(application_root=sources[mode], scenario=scenario, zero_desktop=mode == "zero")
-                for key in ("tools", "ui_plugins", "missing"):
+                result = verify(
+                    application_root=sources[mode], scenario=scenario, zero_desktop=args.zero_baseline or mode == "zero"
+                )
+                inventory = ["tools", "ui_plugins", "missing"]
+                if args.interactions:
+                    inventory.append("search_results")
+                for key in inventory:
                     if (key != "missing" and not result[key]) or report.setdefault(key, result[key]) != result[key]:
                         raise ValueError(f"{mode} 第 {index + 1} 轮组件清单异常 {key} {result[key]}")
                     del result[key]
                 rows.append(dict(mode=mode, pair=index + 1, env=env, **result))
                 print(index + 1, mode, env["level"], result, flush=True)
                 save()
-    report["metrics"] = {key: summarize(rows, key) for key in ("input_ms", "ui_ms", "probe_ms")}
+    metrics = ["input_ms", "ui_ms", "probe_ms"]
+    if args.interactions:
+        metrics.extend(("key_ms", "switch_ms", "search_ms"))
+    report["metrics"] = {key: summarize(rows, key) for key in metrics}
     save()
     print(json.dumps(report["metrics"], indent=2))
 

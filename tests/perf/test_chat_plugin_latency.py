@@ -123,7 +123,7 @@ def test_open_many_plugin_tabs(qapp, qtbot, monkeypatch):
     path = Path(__file__).resolve().parents[2] / "plugins/file-tree/icon.svg"
     plugin = SimpleNamespace(icon_config={"light": str(path)})
     manager = SimpleNamespace(get_plugin=lambda name: plugin)
-    monkeypatch.setattr(dependencies, "extensions_manager", lambda: manager)
+    monkeypatch.setattr(dependencies, "plugin_catalog", manager)
     host.show()
     samples = []
     for n in range(80):
@@ -150,7 +150,7 @@ def test_switch_with_plugin_tabs(qapp, qtbot, monkeypatch):
     path = Path(__file__).resolve().parents[2] / "plugins/file-tree/icon.svg"
     plugin = SimpleNamespace(icon_config={"light": str(path)})
     manager = SimpleNamespace(get_plugin=lambda name: plugin)
-    monkeypatch.setattr(dependencies, "extensions_manager", lambda: manager)
+    monkeypatch.setattr(dependencies, "plugin_catalog", manager)
     host.show()
     for i in range(40):
         assert registry.open_workbench_plugin_tab(f"demo-{i}", str(i), f"文档 {i}", QWidget())
@@ -214,7 +214,7 @@ def test_reload_with_workbench_pages(qapp, qtbot, monkeypatch, tmp_path):
     path = Path(__file__).resolve().parents[2] / "plugins/file-tree/icon.svg"
     plugin = SimpleNamespace(icon_config={"light": str(path)})
     manager = SimpleNamespace(get_plugin=lambda key: None if key == name else plugin)
-    monkeypatch.setattr(dependencies, "extensions_manager", lambda: manager)
+    monkeypatch.setattr(dependencies, "plugin_catalog", manager)
     host.show()
     entry = tmp_path / "ui/__init__.py"
     entry.parent.mkdir()

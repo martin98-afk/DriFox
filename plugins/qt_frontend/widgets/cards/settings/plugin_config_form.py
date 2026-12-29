@@ -42,7 +42,7 @@ from ....utils.app_icon import AppIcon
 from loguru import logger
 
 from ....dependencies import plugin_config_store
-from ....dependencies import plugin_config_registry
+from ....dependencies import config_schemas
 from .model_picker import FOLLOW_LABEL, ModelPickerRow, build_model_tree
 
 
@@ -136,7 +136,7 @@ class _FieldRow(QWidget):
             layout.addStretch(1)
 
 
-def evaluate_config_status(plugin_name: str) -> Tuple[str, list]:
+def evaluate_config_status(plugin_name: str, schema=None) -> Tuple[str, list]:
     """配置完整度：('missing' | 'unconfigured' | 'ok' | 'none', 缺失字段 label 列表)
 
     - missing：schema 声明了 required 且当前生效值为空
@@ -146,7 +146,8 @@ def evaluate_config_status(plugin_name: str) -> Tuple[str, list]:
     设置页排序、卡片副标题、详情页状态都读这一处判定，避免多套口径漂移。
     一次读盘取全部生效值（effective_values），不逐字段 get()。
     """
-    schema = plugin_config_registry.PluginConfigRegistry.get_instance().get(plugin_name)
+    if schema is None:
+        schema = config_schemas.get(plugin_name)
     if schema is None:
         return ("none", [])
     fields = schema.form_fields
@@ -192,7 +193,7 @@ class PluginConfigForm(QWidget):
         layout.setSpacing(0)  # 字段块间距由 _add_field_row 显式控制
         self._layout = layout
 
-        schema = plugin_config_registry.PluginConfigRegistry.get_instance().get(plugin_name)
+        schema = config_schemas.get(plugin_name)
         if schema is None:
             return
         self._form_fields = schema.form_fields
@@ -395,7 +396,7 @@ class PluginConfigForm(QWidget):
     def echo(self) -> None:
         """回显当前生效值（默认兜底可见）；程序化设值期间置 _echoing 阻断信号循环"""
         store = plugin_config_store.PluginConfigStore()
-        schema = plugin_config_registry.PluginConfigRegistry.get_instance().get(self._plugin_name)
+        schema = config_schemas.get(self._plugin_name)
         if schema is None:
             return
         self._echoing = True
@@ -443,7 +444,7 @@ class PluginConfigForm(QWidget):
         if self._echoing:
             return
         store = plugin_config_store.PluginConfigStore()
-        schema = plugin_config_registry.PluginConfigRegistry.get_instance().get(self._plugin_name)
+        schema = config_schemas.get(self._plugin_name)
         if schema is None:
             return
         target_field = next((f for f in schema.fields if f.key == key), None)
@@ -481,7 +482,7 @@ class PluginConfigForm(QWidget):
     def _echo_field(self, key: str) -> None:
         """单字段回显（保存后刷新显示；_echoing 阻断信号循环）"""
         store = plugin_config_store.PluginConfigStore()
-        schema = plugin_config_registry.PluginConfigRegistry.get_instance().get(self._plugin_name)
+        schema = config_schemas.get(self._plugin_name)
         if schema is None:
             return
         target_field = next((f for f in schema.fields if f.key == key), None)
@@ -508,7 +509,7 @@ class PluginConfigForm(QWidget):
         kw = (keyword or "").strip().lower()
         if not kw:
             return True
-        schema = plugin_config_registry.PluginConfigRegistry.get_instance().get(self._plugin_name)
+        schema = config_schemas.get(self._plugin_name)
         haystack = [self._plugin_name, schema.title if schema else ""]
         if schema is not None:
             for f in schema.form_fields:

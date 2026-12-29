@@ -19,10 +19,10 @@ from ....qt.controls import BodyLabel, LineEdit, PrimaryPushButton
 from ....qt.info_bar import InfoBarPosition
 
 from ....dependencies import constants, provider_profiles
-from ....dependencies import provider_registry
+from ....dependencies import provider_catalog
 from ....utils.design_tokens import Colors, font_size_css
 from ....utils.provider_icons import get_provider_icon
-from ....utils.provider_ui_meta import get_auth_type, get_preset_urls
+from ....utils.provider_ui_meta import get_auth_type, get_preset_urls, recover_provider_login
 from ....utils.appearance import get_font_family_css
 from .provider_setting_card import ProviderIconWidget
 from ...model_list_edit_dialog import ModelListEditorWidget
@@ -72,6 +72,7 @@ class ProviderEditCard(QWidget):
         # 登录世代号：点「中止」或重新登录时自增，旧线程回来时据此丢弃结果。
         # 另配 threading.Event 传给 login_hook（声明支持的钩子用它提前退出轮询）；
         # 不支持参数的旧钩子退回「世代号丢弃结果」语义，同样不必等超时。
+        self._login_key = ""
         self._login_generation = 0
         self._login_running = False
         self._login_cancel: threading.Event | None = None
@@ -196,7 +197,7 @@ class ProviderEditCard(QWidget):
             self.nameCombo = SearchableEditableComboBox()
             self._searchable_combos.append(self.nameCombo)
             self.nameCombo.setMaxVisibleItems(10)
-            for provider_name in provider_registry.ProviderRegistry.get_instance().names():
+            for provider_name in provider_catalog.names():
                 icon = get_provider_icon(provider_name)
                 self.nameCombo.addItem(provider_name, icon=icon)
             self.nameCombo.setDisabled(False)
@@ -328,10 +329,16 @@ class ProviderEditCard(QWidget):
         self.loginBtn.setVisible(False)
         key_row.addWidget(self.loginBtn)
         main_layout.addLayout(key_row)
+        self._login_status = BodyLabel("")
+        self._login_status.setTextFormat(Qt.PlainText)
+        self._login_status.setWordWrap(True)
+        self._login_status.hide()
+        main_layout.addWidget(self._login_status)
+        self.apiKeyEdit.textEdited.connect(self._login_status.hide)
 
         # 能力类型行（仅自定义服务商可见；预置服务商的类型由插件 ProviderDef 锁定）。
         # 候选 = chat 内置 + 注册表动态收集（开放枚举：插件新声明的能力自动入列）
-        cap_types = ["chat"] + provider_registry.ProviderRegistry.get_instance().capability_types()
+        cap_types = ["chat"] + provider_catalog.capability_types()
         cap_row = QHBoxLayout()
         cap_label = BodyLabel("能力类型:")
         cap_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -374,7 +381,7 @@ class ProviderEditCard(QWidget):
         # (provider_name, config_key) -> row widget；字段定义全部来自插件
         self._extra_field_rows: dict = {}
 
-        registry = provider_registry.ProviderRegistry.get_instance()
+        registry = provider_catalog
         for provider in registry.all():
             for field in provider.extra_quota_fields:
                 config_key = field.key
@@ -562,6 +569,9 @@ class ProviderEditCard(QWidget):
 
     def _on_provider_changed(self, name: str):
         """服务商变化时更新预设值"""
+        if self._login_running:
+            self._abort_login()
+        self._login_status.hide()
         # 过滤缓存属于上一个服务商，切换后作废
         self._filtered_out_models = []
         if self.is_new and hasattr(self, "configNameEdit"):
@@ -611,7 +621,7 @@ class ProviderEditCard(QWidget):
 
         # 当前服务商的额外字段定义（providers 插件）
         current_fields = {}
-        registry = provider_registry.ProviderRegistry.get_instance()
+        registry = provider_catalog
         p = registry.get(provider)
         if p is not None:
             current_fields = {f.key for f in p.extra_quota_fields}
@@ -645,7 +655,7 @@ class ProviderEditCard(QWidget):
         if not hasattr(self, "loginBtn"):
             return
         provider = self.nameCombo.currentText() if self.is_new else self.provider_name
-        p = provider_registry.ProviderRegistry.get_instance().get(provider)
+        p = provider_catalog.get(provider)
         has_login = bool(p and p.capabilities.get("login_hook"))
         self.loginBtn.setVisible(has_login)
         self.getKeyBtn.setVisible(not has_login)
@@ -667,7 +677,7 @@ class ProviderEditCard(QWidget):
             self._abort_login()
             return
         provider = self.nameCombo.currentText() if self.is_new else self.provider_name
-        p = provider_registry.ProviderRegistry.get_instance().get(provider)
+        p = provider_catalog.get(provider)
         hook = p.capabilities.get("login_hook") if p else None
         if hook is None:
             return
@@ -680,6 +690,8 @@ class ProviderEditCard(QWidget):
         # 按钮保持可点，文案改「中止」：不等超时也能退出（用户实测痛点：
         # 关了授权页就只能干等 5 分钟）。两字文案不会像「授权中」那样被截字。
         self.loginBtn.setText("中止")
+        self._login_status.setText("正在等待授权结果。请等此处显示授权成功再保存。")
+        self._login_status.show()
         self.loginBtn.setToolTip("正在等待浏览器授权，点击中止")
         from ....qt.info_bar import InfoBar
         from ...tab_manager_window import TabManagerWindow
@@ -708,6 +720,7 @@ class ProviderEditCard(QWidget):
             self._login_cancel.set()
             self._login_cancel = None
         self._reset_login_btn()
+        self._login_status.setText("登录已中止，未更新凭据。")
         from ....qt.info_bar import InfoBar
         from ...tab_manager_window import TabManagerWindow
 
@@ -774,6 +787,8 @@ class ProviderEditCard(QWidget):
             return
         self._reset_login_btn()
         self.apiKeyEdit.setText(api_key)
+        self._login_key = api_key
+        self._login_status.setText("授权成功，DriFox 已收到新凭据。请点击「保存」使其生效。")
         from ....qt.info_bar import InfoBar
         from ...tab_manager_window import TabManagerWindow
 
@@ -791,6 +806,7 @@ class ProviderEditCard(QWidget):
         if self._disposed:
             return
         self._reset_login_btn()
+        self._login_status.setText(f"登录失败，未更新凭据。{reason[:120]}")
         from ....qt.info_bar import InfoBar
         from ...tab_manager_window import TabManagerWindow
 
@@ -820,7 +836,7 @@ class ProviderEditCard(QWidget):
         锁定；自定义服务商取下拉文本，空回落 "chat"。
         """
         if self.preset_provider:
-            p = provider_registry.ProviderRegistry.get_instance().get(self.preset_provider)
+            p = provider_catalog.get(self.preset_provider)
             return str((p.capability_type if p else "") or "chat").strip()
         combo = getattr(self, "capabilityCombo", None)
         return (combo.currentText().strip() if combo is not None else "") or "chat"
@@ -837,7 +853,7 @@ class ProviderEditCard(QWidget):
 
         # capabilities["models_hook"]：服务商自定义获取（不依赖输入框 URL，
         # 但需要当前表单值——如 CodeBuddy 按 API_KEY 里的 refresh_token 换 token）
-        p = provider_registry.ProviderRegistry.get_instance().get(provider_name)
+        p = provider_catalog.get(provider_name)
         hook = p.capabilities.get("models_hook") if p else None
         if hook is not None:
             self.fetchBtn.setEnabled(False)
@@ -1014,6 +1030,10 @@ class ProviderEditCard(QWidget):
         """
         from ....dependencies import provider_save_plan
 
+        if self._login_running:
+            self._login_status.setText("尚未收到授权结果，未保存。请等待授权成功，或点击「中止」。")
+            return
+
         provider_name = self.nameCombo.currentText() if self.is_new else self.provider_name
         # 单一数据源：编辑器（「模型列表」= 全部行；「模型关闭列表」= 关开关的行）
         current_models = self.modelListEditor.get_models()
@@ -1069,6 +1089,15 @@ class ProviderEditCard(QWidget):
             if not confirmed.get("yes"):
                 return
 
+        if not self.is_new and self._login_key:
+            try:
+                recover_provider_login(provider_name, self._original_info, plan["payload"], self._login_key)
+            except Exception as exc:
+                from ....qt.info_bar import InfoBar
+
+                logger.warning(f"保存授权失败（{type(exc).__name__}）")
+                InfoBar.error("未保存", "无法更新本机授权，请检查存储后重试。", parent=self.window())
+                return
         self.provider_info = plan["payload"]
         self.saved.emit(provider_name, self.provider_info)
 

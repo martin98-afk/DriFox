@@ -71,7 +71,7 @@ def _sync(controller, profiles, info):
 
 def connect_local(host, ctx):
     """调用方只能传入服务商名和模型名，目的地址取当前注册定义。"""
-    from ..dependencies import provider_profiles, provider_registry
+    from ..dependencies import provider_profiles, provider_catalog
     from ..widgets.cards.global_card_controller import get_global_card_controller
 
     def sync(provider_name, models):
@@ -79,7 +79,7 @@ def connect_local(host, ctx):
             raise RuntimeError("请在界面线程接入服务商")
         if ctx.check_access:
             ctx.check_access()
-        definition = provider_registry.ProviderRegistry.get_instance().get(provider_name)
+        definition = provider_catalog.get(provider_name)
         info = _local_profile(ctx.plugin, definition, models)
         controller = get_global_card_controller()
         if controller is None:

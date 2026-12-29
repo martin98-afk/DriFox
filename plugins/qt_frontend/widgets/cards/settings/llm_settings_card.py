@@ -366,9 +366,9 @@ class _HookListBridge(QObject):
         from pathlib import Path
 
         try:
-            from ....dependencies import extensions_manager
+            from ....dependencies import plugin_catalog
 
-            pm = extensions_manager()
+            pm = plugin_catalog
             if pm.is_initialized():
                 return pm.get_global_hooks_file()
         except Exception:  # noqa: BLE001 - 插件系统未就绪时退回默认路径
@@ -460,9 +460,9 @@ class _McpListBridge(QObject):
         return self._card.__dict__.get("mcpWebSection")
 
     def _get_pm(self):
-        from ....dependencies import extensions_manager
+        from ....dependencies import mcp_sources
 
-        return extensions_manager()
+        return mcp_sources
 
     def _get_servers(self) -> list:
         pm = self._get_pm()
@@ -1216,9 +1216,9 @@ class _ProviderListBridge(QObject):
         if self._card.__dict__.get("_provider_view_request") == "wall":
             self._refresh_items()
             return
-        from ....dependencies import provider_registry
+        from ....dependencies import provider_catalog
 
-        if provider_registry.ProviderRegistry.get_instance().is_ready():
+        if provider_catalog.is_ready():
             self._icon_timer.start()
 
     def _warm_icons(self) -> None:
@@ -1231,9 +1231,9 @@ class _ProviderListBridge(QObject):
             self._icons_to_warm.clear()
             return
         if not self._icons_to_warm:
-            from ....dependencies import provider_registry
+            from ....dependencies import provider_catalog
 
-            registry = provider_registry.ProviderRegistry.get_instance()
+            registry = provider_catalog
             if not registry.is_ready():
                 self._icon_timer.stop()
                 self._load_templates(registry)
@@ -1894,55 +1894,20 @@ class CapabilityActions:
         self._refresh_hooks_page()
         self.hooksChanged.emit()
 
-    @staticmethod
-    def _lsp_manager():
-        try:
-            from ....dependencies import lsp_manager
-
-            return lsp_manager.get_lsp_manager()
-        except Exception as e:  # noqa: BLE001 - LSP 子系统不可用不影响设置页
-            logger.debug(f"[LLMSettingsCard] LSP 管理器不可用: {e}")
-            return None
-
-    def _lsp_gate_key(self, client) -> str:
-        """门禁待确认态的 gate key（口径与 mcp_lsp_safety.server_key 一致）"""
-        try:
-            from ....dependencies import mcp_lsp_safety
-
-            cfg = getattr(client, "config", None)
-            if cfg is None:
-                return ""
-            cmd = getattr(cfg, "command", None)
-            args = getattr(cfg, "args", None)
-            chash = mcp_lsp_safety.config_hash(cmd, ([cmd] if cmd else []) + list(args or []))
-            key = mcp_lsp_safety.server_key(
-                "lsp",
-                getattr(cfg, "plugin_name", "") or "",
-                getattr(cfg, "name", "") or "",
-                chash,
-            )
-            if mcp_lsp_safety.is_session_denied(key):
-                return ""
-            return key if mcp_lsp_safety.is_pending_confirm_by_key(key) else ""
-        except Exception as e:  # noqa: BLE001
-            logger.debug(f"[LLMSettingsCard] LSP 门禁查询失败: {e}")
-            return ""
-
     def _lsp_items(self) -> list:
-        mgr = self._lsp_manager()
-        clients = getattr(mgr, "_clients", None) if mgr is not None else None
-        if not clients:
+        from ....dependencies import lsp_settings
+
+        try:
+            servers = lsp_settings.server_status()
+        except Exception as e:
+            logger.debug(f"[LLMSettingsCard] LSP 状态不可用: {e}")
             return []
         items = []
-        for name, client in clients.items():
-            cfg = getattr(client, "config", None)
-            exts = list(getattr(cfg, "extension_to_language", {}) or {})
-            installed = False
-            try:
-                installed = bool(client.is_command_available())
-            except Exception:  # noqa: BLE001
-                installed = False
-            running = bool(getattr(client, "is_running", False))
+        for server in servers:
+            name = server["name"]
+            exts = server["extensions"]
+            installed = server["installed"]
+            running = server["running"]
             if running:
                 badge, tone = "运行中", "ok"
             elif not installed:
@@ -1950,10 +1915,9 @@ class CapabilityActions:
             else:
                 badge, tone = "未启动", "off"
             actions = []
-            hint = "" if installed else str(getattr(cfg, "install_hint", "") or "")
-            if hint:
+            if not installed and server["can_install"]:
                 actions.append({"label": "安装", "action": f"lsp_install:{name}"})
-            gate = self._lsp_gate_key(client)
+            gate = server["pending_key"]
             if gate and not running:
                 actions.append({"label": "放行", "action": f"lsp_allow:{gate}"})
             items.append(
@@ -2032,9 +1996,9 @@ class CapabilityActions:
 
         from ...tab_manager_window import TabManagerWindow
 
-        mgr = self._lsp_manager()
-        client = (getattr(mgr, "_clients", {}) or {}).get(name)
-        hint = str(getattr(getattr(client, "config", None), "install_hint", "") or "")
+        from ....dependencies import lsp_settings
+
+        hint = lsp_settings.install_hint(name)
         bar_parent = TabManagerWindow.get_instance() or self.window()
         if not hint:
             InfoBar.warning(
@@ -2082,34 +2046,20 @@ class CapabilityActions:
 
     def _lsp_allow(self, gate_key: str) -> None:
         """门禁放行：写白名单并尝试启动该服务器"""
-        try:
-            from ....dependencies import mcp_lsp_safety
+        from ....dependencies import lsp_settings
 
-            mcp_lsp_safety.confirm_by_key(gate_key, allow=True)
-            logger.info(f"[LLMSettingsCard] LSP 门禁放行: {gate_key}")
-        except Exception as e:  # noqa: BLE001
+        try:
+            if not lsp_settings.approve_pending(gate_key):
+                logger.debug("[LLMSettingsCard] LSP 确认已过期，刷新设置页")
+        except Exception as e:
             logger.warning(f"[LLMSettingsCard] LSP 门禁写入失败: {e}")
-            return
-        try:
-            import asyncio
-
-            mgr = self._lsp_manager()
-            loop = getattr(mgr, "_loop", None) if mgr is not None else None
-            if mgr is not None and loop is not None:
-                for client in (getattr(mgr, "_clients", {}) or {}).values():
-                    name = getattr(getattr(client, "config", None), "name", "") or ""
-                    if name and gate_key.endswith(f":{name}"):
-                        asyncio.run_coroutine_threadsafe(client.start(), loop)
-                        break
-        except Exception as e:  # noqa: BLE001
-            logger.debug(f"[LLMSettingsCard] 放行后启动失败: {e}")
         self._lsp_refresh()
 
     @staticmethod
-    def _plugin_manager():
-        from ....dependencies import extensions_manager
+    def _component_switches():
+        from ....dependencies import component_switches
 
-        return extensions_manager()
+        return component_switches
 
     def _component_items(self, plugin: str, component: str) -> list:
         """某组件下的细项（含被停用的，从禁用集补回）"""
@@ -2121,7 +2071,7 @@ class CapabilityActions:
             logger.warning(f"[LLMSettingsCard] 枚举细项失败 {plugin}:{component}: {e}")
             return []
         try:
-            disabled = self._plugin_manager().disabled_items(plugin, component)
+            disabled = self._component_switches().disabled_items(plugin, component)
         except Exception:  # noqa: BLE001
             disabled = []
         if disabled:
@@ -2134,16 +2084,13 @@ class CapabilityActions:
 
     def _component_item_children(self, plugin: str, component: str) -> list:
         try:
-            pm = self._plugin_manager()
+            is_enabled = self._component_switches().item_filter(plugin, component)
         except Exception:  # noqa: BLE001
-            return []
+            is_enabled = None
         children = []
         for item in self._component_items(plugin, component):
             key = f"item:{plugin}:{component}:{item.id}"
-            try:
-                enabled = bool(pm.is_item_enabled(plugin, component, item.id))
-            except Exception:  # noqa: BLE001
-                enabled = True
+            enabled = is_enabled(item.id) if is_enabled is not None else True
             children.append(
                 {
                     "key": key,
@@ -2163,7 +2110,7 @@ class CapabilityActions:
         value = str(raw).lower() == "true"
         section = self.__dict__.get(f"{tab_id}WebSection")
         try:
-            pm = self._plugin_manager()
+            pm = self._component_switches()
             if key.startswith("comp:"):
                 _, plugin, component = key.split(":", 2)
                 if bool(pm.is_component_enabled(plugin, component)) == value:
@@ -2208,18 +2155,17 @@ class CapabilityActions:
     def _run_plugin_hot_reload(self, key: str, value: bool) -> None:
         self._suppress_plugin_changed = True
         try:
-            from ....dependencies import host_service
+            from ....dependencies import ui_control
 
-            service = host_service()
             if key.startswith("comp:"):
                 _, plugin, component = key.split(":", 2)
-                service.on_plugin_component_toggled(plugin, component, value)
+                ui_control.on_plugin_component_toggled(plugin, component, value)
                 # 开启方向热重载后工具注册才回来：重新枚举该组件细项
                 if value:
                     self._push_component_items(plugin, component)
             elif key.startswith("item:"):
                 _, plugin, component, item_id = key.split(":", 3)
-                service.on_plugin_item_toggled(plugin, component, item_id, value)
+                ui_control.on_plugin_item_toggled(plugin, component, item_id, value)
                 self._push_component_items(plugin, component)
         except Exception as e:  # noqa: BLE001 - 热重载失败只记日志
             logger.warning(f"[LLMSettingsCard] 插件热重载失败 {key}: {e}")
@@ -2232,7 +2178,7 @@ class CapabilityActions:
         if section is None:
             return
         try:
-            pm = self._plugin_manager()
+            pm = self._component_switches()
             if not pm.is_component_enabled(plugin, component):
                 return  # 关闭后工具已注销，枚举必为空，保留原列表
         except Exception:  # noqa: BLE001
@@ -2680,6 +2626,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             "font_size": ("排版", "界面字号", "字体大小 文字大小"),
             "chat_width": ("排版", "对话区宽度", "聊天宽度"),
             "startup_animation": ("动效", "启动动画", ""),
+            "full_intro": ("动效", "完整播放启动动画", ""),
             "motion": ("动效", "始终播放动效", ""),
             "music_volume": ("主题音乐", "音量", "主题音乐 背景音乐"),
             "music_tracks": ("主题音乐", "曲目", "歌单"),
@@ -3216,7 +3163,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
     def _provider_wall_groups(self) -> list:
         """供应商墙数据：预置服务商按 OAuth / Coding Plan / 本地 / API / 能力分组。"""
         try:
-            from ....dependencies import provider_registry
+            from ....dependencies import provider_catalog
             from .provider_picker_card import _provider_caption
             from .provider_setting_card import (
                 _GROUP_COLORS,
@@ -3225,7 +3172,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                 capability_sections_for_wall,
             )
 
-            providers = provider_registry.ProviderRegistry.get_instance().all()
+            providers = provider_catalog.all()
         except Exception:  # noqa: BLE001 - 注册表未就绪仍保留自定义入口
             providers = []
 
@@ -3309,9 +3256,9 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         has_cap = bool(str(info.get("API_URL", "") or "").strip())
         if not has_cap:
             try:
-                from ....dependencies import provider_registry
+                from ....dependencies import provider_catalog
 
-                p = provider_registry.ProviderRegistry.get_instance().get(info.get("provider_name", ""))
+                p = provider_catalog.get(info.get("provider_name", ""))
                 if p is not None and callable((p.capabilities or {}).get("models_hook")):
                     has_cap = True
             except Exception:  # noqa: BLE001 - 注册表不可用时按无能力处理
@@ -4781,6 +4728,12 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                     },
                     {
                         "type": "switch",
+                        "key": "full_intro",
+                        "title": "完整播放启动动画",
+                        "desc": "关闭时，对话窗口就绪后立即进入，启动动画随之淡出",
+                    },
+                    {
+                        "type": "switch",
                         "key": "motion",
                         "title": "始终播放动效",
                         "desc": "系统关闭动画效果时仍播放过渡动画",
@@ -4869,6 +4822,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             "llm_font": lambda v: self._write_font(self.cfg.llm_font_family, v),
             "chat_width": lambda v: self._write_appearance_option(self.cfg.ui_chat_width, v),
             "startup_animation": lambda v: self._write_appearance_option(self.cfg.ui_startup_animation, v),
+            "full_intro": self._write_full_intro,
             "motion": self._write_motion,
             "music_volume": self._write_music_volume,
         }
@@ -5007,6 +4961,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                 (o["value"] for o in self._animation_options if o["value"] == self.cfg.ui_startup_animation.value),
                 "off",
             ),
+            "full_intro": bool(self.cfg.ui_full_intro.value),
             "motion": bool(self.cfg.ui_motion_always_on.value),
             "music_volume": int(self.cfg.ui_music_volume.value or 0),
             **self._track_values(),
@@ -5063,6 +5018,11 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         if str(item.value) == str(raw):
             return
         self.cfg.set(item, str(raw), save=True)
+
+    def _write_full_intro(self, raw: str) -> None:
+        value = str(raw).lower() == "true"
+        if bool(self.cfg.ui_full_intro.value) != value:
+            self.cfg.set(self.cfg.ui_full_intro, value, save=True)
 
     def _write_motion(self, raw: str) -> None:
         value = str(raw).lower() == "true"
@@ -5568,14 +5528,14 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         if getattr(self, "_hot_reload_connected", False):
             return
         try:
-            from ....dependencies import host_service
+            from ....dependencies import ui_control
 
             self._hot_reload_connected = True
             self._hot_reload_timer = QTimer(self)
             self._hot_reload_timer.setSingleShot(True)
             self._hot_reload_timer.setInterval(350)
             self._hot_reload_timer.timeout.connect(self._refresh_after_hot_reload)
-            host_service().plugin_changed.connect(self._on_plugin_changed)
+            self.destroyed.connect(ui_control.subscribe(self._on_plugin_changed))
         except Exception as e:
             logger.warning(f"[LLMSettingsCard] 订阅插件热重载广播失败: {e}")
 
@@ -5768,12 +5728,12 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
     def _settings_search_index(self):
         """按当前插件声明复用索引。插件重新加载、标签页和表单注册更新时失效。"""
-        from ....dependencies import plugin_config_registry, plugin_display
+        from ....dependencies import config_schemas, plugin_display
         from ....ui_plugin_registry import UIPluginRegistry
         from .setting_search import SettingsIndex
 
         cards = UIPluginRegistry.get_instance().get_settings_cards()
-        schemas = plugin_config_registry.PluginConfigRegistry.get_instance().list_schemas()
+        schemas = config_schemas.list_schemas()
         snapshot = (cards, schemas, list(self._plugin_tab_infos.values()))
         cached = self.__dict__.get("_nav_plugin_index")
         if cached is None or cached[0] != snapshot:
@@ -6013,9 +5973,9 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         try:
             from ....qt.config import isDarkTheme
 
-            from ....dependencies import extensions_manager
+            from ....dependencies import plugin_catalog
 
-            pm = extensions_manager()
+            pm = plugin_catalog
             plugin = pm.get_plugin(info.plugin_name) if pm.is_initialized() else None
             icon_config = getattr(plugin, "icon_config", None) if plugin else None
             if icon_config:
@@ -6463,9 +6423,9 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         仍要能查看它们的权限与关于，导航不能整块消失。
         """
         try:
-            from ....dependencies import extensions_manager
+            from ....dependencies import plugin_catalog
 
-            pm = extensions_manager()
+            pm = plugin_catalog
             plugins = pm.list_plugins() if pm.is_initialized() else []
         except Exception:
             plugins = []

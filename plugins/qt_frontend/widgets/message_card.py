@@ -1862,9 +1862,9 @@ class MessageCard(SimpleCardWidget):
         if all(n == 1 for n in counts.values()):
             return specs
 
-        from ..dependencies import extensions_manager, plugin_display
+        from ..dependencies import plugin_catalog, plugin_display
 
-        manager = extensions_manager()
+        manager = plugin_catalog
         used = {label for key, label in specs if key not in tabs or counts[label] == 1}
         for index, (key, label) in enumerate(specs):
             if key not in tabs or counts[label] == 1:

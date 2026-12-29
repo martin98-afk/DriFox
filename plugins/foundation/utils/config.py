@@ -1125,6 +1125,7 @@ class Settings(config_items.QConfig):
     ui_message_identity = config_items.ConfigItem("UI", "MessageIdentity", False, config_items.BoolValidator())
 
     ui_startup_animation = config_items.ConfigItem("UI", "StartupAnimation", "system/fox-startup")
+    ui_full_intro = config_items.ConfigItem("UI", "FullStartupAnimation", False, config_items.BoolValidator())
 
     # 系统「减少动态效果」关闭时是否仍播放动效（外观页「始终播放动效」）。
     # 默认 False = 尊重系统辅助功能偏好；True 时不查询系统开关。

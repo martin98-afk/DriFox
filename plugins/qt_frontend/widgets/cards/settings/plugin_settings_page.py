@@ -48,13 +48,14 @@ from loguru import logger
 from drifox_zero.capabilities.catalog import expand, get as capability_spec
 from ....dependencies import plugin_display
 from drifox_zero.kernel import COMPONENT_ORDER
-from ....dependencies import plugin_config_registry
+from ....dependencies import config_schemas
 from ....utils.design_tokens import Colors
 from ....utils.scroll_tuning import install_fast_wheel, scroll_wheel_to
 from .plugin_config_form import PluginConfigForm, evaluate_config_status
 from .plugin_components_card import _component_display_name
 
-_SEARCH_DEBOUNCE_MS = 180
+# 同一帧内的输入合并，连续键入时按最新条件刷新。
+_SEARCH_DEBOUNCE_MS = 16
 _LIST_WIDTH = 252
 _STATUS_FILTERS = {
     "configured": "有配置", "todo": "待配置", "runtime": "运行异常", "model": "涉及模型", "none": "无配置", "all": "全部",
@@ -141,6 +142,8 @@ class PluginEntry:
     # 运行期是否取用大模型（按 manifest capabilities 推断，见 _MODEL_USE_CAPS）
     uses_model: bool = False
     runtime: dict = field(default_factory=dict)
+    schema: Any = None
+    _search_text: str | None = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def runtime_problem(self) -> bool:
@@ -170,24 +173,30 @@ class PluginEntry:
     def matches(self, keyword: str) -> bool:
         if not keyword:
             return True
+        # 一轮刷新只索引静态展示字段。状态按当前值匹配，配置值不进索引。
+        if self._search_text is None:
+            self._search_text = self._build_search_text()
+        index = self._search_text
+        status = self.status_text.casefold()
+        return all(word in index or word in status for word in keyword.split())
+
+    def _build_search_text(self) -> str:
         info = self.info
         terms = [plugin_display.plugin_display_name(info.manifest), info.name, info.description, *self.components]
         keywords = info.manifest.get("keywords")
         if isinstance(keywords, list):
             terms.extend(word for word in keywords if isinstance(word, str))
-        terms.append(self.status_text)
         if self.runtime.get("state") == "blocked":
             terms.append(self.runtime.get("reason"))
         terms.extend(info.manifest.get("capabilities") or [])
         terms.extend(card.title for card in self.custom_cards)
-        schema = plugin_config_registry.PluginConfigRegistry.get_instance().get(info.name)
+        schema = self.schema
         if schema is not None:
             terms.append(schema.title)
             for item in schema.form_fields:
                 terms.extend((item.label, item.key, item.description, item.collapsed_group))
         # 可把插件名、字段名分开输入，例如「语音 Key」。不索引用户填写的值。
-        index = "\n".join(str(text).casefold() for text in terms if text)
-        return all(word in index for word in keyword.split())
+        return "\n".join(str(text).casefold() for text in terms if text)
 
 
 class _PluginListRow(QWidget):
@@ -646,7 +655,7 @@ class _PluginDetailView(QWidget):
         self._search_cards = {}
         if entry.custom_cards:
             return self._build_custom_cards_page(entry)
-        schema = plugin_config_registry.PluginConfigRegistry.get_instance().get(entry.info.name)
+        schema = config_schemas.get(entry.info.name)
         if schema is None:
             return _EmptyHint(
                 "此插件没有可配置项",
@@ -1176,10 +1185,10 @@ class PluginSettingsPage(QWidget):
             self._monitor_button.setFocus()
 
     def _retry_plugin(self, name: str) -> None:
-        from ....dependencies import host_service
+        from ....dependencies import ui_control
 
         try:
-            host_service().retry_plugin(name)
+            ui_control.retry_plugin(name)
         except Exception as exc:
             logger.warning(f"[PluginSettingsPage] 重试 {name} 失败: {exc}")
         self.reload()
@@ -1216,7 +1225,6 @@ class PluginSettingsPage(QWidget):
         manifest 版本/描述/能力、config_schema 字段、自定义设置卡实现。
         这些不变时非 force reload 会把「插件设置没刷新」误判成「无变化」。
         """
-        registry = plugin_config_registry.PluginConfigRegistry.get_instance()
         signature = []
         for e in entries:
             manifest = e.info.manifest or {}
@@ -1233,7 +1241,7 @@ class PluginSettingsPage(QWidget):
                     str(manifest.get("version") or ""),
                     str(manifest.get("description") or ""),
                     tuple(sorted(str(c) for c in (manifest.get("capabilities") or []))),
-                    registry.get(e.info.name),
+                    e.schema,
                     # 类对象按身份比较：热重载换了新类 → 不等 → 强制重建
                     tuple(
                         (getattr(card, "card_id", ""), getattr(card, "widget_class", None))
@@ -1245,9 +1253,9 @@ class PluginSettingsPage(QWidget):
 
     def _collect_entries(self) -> List[PluginEntry]:
         try:
-            from ....dependencies import extensions_manager
+            from ....dependencies import plugin_catalog
 
-            pm = extensions_manager()
+            pm = plugin_catalog
             if not pm.is_initialized():
                 return []
             plugins = pm.list_plugins()
@@ -1268,17 +1276,15 @@ class PluginSettingsPage(QWidget):
             logger.warning(f"[PluginSettingsPage] 读取插件自定义设置卡失败: {e}")
 
         entries: List[PluginEntry] = []
-        # 一次刷新只读一次启用列表。宿主单独热更新前仍兼容逐项查询。
-        batch = getattr(pm, "runtime_snapshots", None)
-        snapshot = batch(plugins).get if batch else getattr(pm, "runtime_snapshot", None)
-        registry = plugin_config_registry.PluginConfigRegistry.get_instance()
+        snapshots = pm.runtime_snapshots(plugins)
+        schemas = {s.plugin_name: s for s in config_schemas.list_schemas()}
         for p in plugins:
-            schema = registry.get(p.name)
-            state, missing = evaluate_config_status(p.name) if schema is not None else ("none", [])
+            schema = schemas.get(p.name)
+            state, missing = evaluate_config_status(p.name, schema) if schema is not None else ("none", [])
             comps = sorted(k for k, v in (p.components or {}).items() if v)
             # expand 展开通配（`model.*` / `*`），否则通配声明会被字符串比对漏掉
             caps = expand(p.manifest.get("capabilities") or [])
-            runtime = (snapshot(p.name) if snapshot else None) or {}
+            runtime = snapshots.get(p.name) or {}
             entries.append(
                 PluginEntry(
                     info=p,
@@ -1287,6 +1293,7 @@ class PluginSettingsPage(QWidget):
                     state=state,
                     missing=missing,
                     has_schema=schema is not None,
+                    schema=schema,
                     components=comps,
                     custom_cards=list(custom_map.get(p.name, [])),
                     uses_model=bool(caps & _MODEL_USE_CAPS),

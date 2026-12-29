@@ -190,3 +190,18 @@ def test_codebuddy_hook_signature_accepts_config():
     exec(compile(src, str(path), "exec"), module.__dict__)  # noqa: S102
     params = list(inspect.signature(module._fetch_models).parameters)
     assert params and params[0] == "config", "UI 侧按位置传入 config，首参名必须为 config"
+
+
+def test_native_login_does_not_save_old_key_while_waiting(card_with_hook, monkeypatch):
+    from plugins.qt_frontend.qt.info_bar import InfoBar
+
+    monkeypatch.setattr(InfoBar, "warning", lambda *a, **kw: None)
+    card = card_with_hook(lambda cfg: [])
+    saved = []
+    card.saved.connect(lambda _, data: saved.append(data["API_KEY"]))
+    card.apiKeyEdit.setText("old")
+    card._login_running = True
+    card._on_save()
+    assert not saved
+    card._login_running = False
+    card.dispose()

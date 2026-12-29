@@ -120,9 +120,9 @@ def _plugin_icon_uris(plugin_name: str) -> Tuple[bool, str, str, bool]:
     if not plugin_name:
         return False, "", "", False
     try:
-        from ..dependencies import extensions_manager
+        from ..dependencies import plugin_catalog
 
-        info = extensions_manager().get_plugin(plugin_name)
+        info = plugin_catalog.get_plugin(plugin_name)
     except Exception:  # noqa: BLE001
         info = None
     if info is None:
@@ -156,10 +156,10 @@ def _plugin_icon_qicon(plugin_name: str) -> QIcon:
     if not plugin_name:
         return QIcon()
     try:
-        from ..dependencies import extensions_manager
+        from ..dependencies import plugin_catalog
         from ..utils.theme_manager import theme_manager
 
-        info = extensions_manager().get_plugin(plugin_name)
+        info = plugin_catalog.get_plugin(plugin_name)
         cfg = (info.icon_config if info is not None else None) or {}
         theme = "light" if theme_manager.is_light_theme() else "dark"
         path = cfg.get(theme) or cfg.get("light") or cfg.get("dark") or ""

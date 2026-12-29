@@ -2606,9 +2606,9 @@ class UIPluginRow(_SidebarRow):
             self._icon_theme_is_dark = _is_dark
             if self._plugin_name:
                 try:
-                    from ..dependencies import extensions_manager
+                    from ..dependencies import plugin_catalog
 
-                    pm = extensions_manager()
+                    pm = plugin_catalog
                     plugin = pm.get_plugin(self._plugin_name)
                     icon_config = getattr(plugin, "icon_config", None) if plugin else None
                     icon_path = icon_config.get("dark" if _is_dark else "light") if icon_config else None
@@ -3146,9 +3146,9 @@ class TabPanel(QWidget):
         except Exception:
             sidebar_items = []
 
-        from ..dependencies import extensions_manager
+        from ..dependencies import plugin_catalog
 
-        pm = extensions_manager()
+        pm = plugin_catalog
 
         # 用户固定（pin）：优先级最高，固定项置常驻区顶部
         # 条目采集/分组/排序与能力池 plugin.entries 共用同一实现（registries/sidebar_entries）
@@ -3530,9 +3530,9 @@ class TabPanel(QWidget):
         entries = list(getattr(self, "_custom_plugin_entries", []))
         if not entries:
             return
-        from ..dependencies import extensions_manager
+        from ..dependencies import plugin_catalog
 
-        pm = extensions_manager()
+        pm = plugin_catalog
         anchor = self._custom_plugin_row
         # 位置：左缘对齐窗口（侧栏）左缘，从按钮下缘向下展开。弹窗与按钮同
         # 一条竖轴，点完按钮鼠标只需往下移；下方放不下时翻到按钮上方。
@@ -3773,9 +3773,9 @@ class TabPanel(QWidget):
         if info is None:
             return
         try:
-            from ..dependencies import extensions_manager
+            from ..dependencies import plugin_catalog
 
-            icon = self._get_plugin_icon(extensions_manager(), info.plugin_name)
+            icon = self._get_plugin_icon(plugin_catalog, info.plugin_name)
             if icon is not None and not icon.isNull():
                 self._custom_plugin_row.set_icon(icon)
         except Exception:  # noqa: BLE001
@@ -5029,11 +5029,11 @@ class TabPanel(QWidget):
         widget.setVisible(not use_button)
         button = self._list_expand_button
         if use_button:
-            from ..dependencies import extensions_manager
+            from ..dependencies import plugin_catalog
 
             icon = QIcon(info.icon_path)
             if icon.isNull():
-                icon = self._get_plugin_icon(extensions_manager(), info.plugin_name)
+                icon = self._get_plugin_icon(plugin_catalog, info.plugin_name)
             button.setIcon(icon if icon and not icon.isNull() else get_icon("tab切换"))
             label = f"展开{info.label or tab_id}列表"
             button.setToolTip(label)

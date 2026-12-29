@@ -208,6 +208,7 @@ def test_belly_and_curled_tail_form_a_single_silhouette():
 def settings():
     return SimpleNamespace(
         ui_startup_animation=SimpleNamespace(value="system/fox-startup"),
+        ui_full_intro=SimpleNamespace(value=False),
         disabled_plugins=SimpleNamespace(value=[]),
         enabled_plugins=SimpleNamespace(value=[]),
         disabled_plugin_components=SimpleNamespace(value=[]),
@@ -274,10 +275,29 @@ def test_user_plugin_discovery_replacement_and_exit(tmp_path, monkeypatch, qapp,
     assert ui_sources.animation_entry(entry) is None
 
 
+def test_ready_shows_window_once_and_finishes_intro_normally(settings, qapp, qtbot, monkeypatch):
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    intro = start_animation(qapp, settings)
+    shows = []
+    intro.show_after_playback(lambda: shows.append(True))
+    qtbot.waitUntil(lambda: intro._process.state() == QProcess.Running, timeout=3000)
+    qtbot.wait(300)
+    assert not shows
+    intro.desktop_ready()
+    intro.desktop_ready()
+    assert shows == [True]
+    qtbot.waitUntil(lambda: intro._process.state() == QProcess.NotRunning, timeout=2000)
+    assert intro._process.exitStatus() == QProcess.NormalExit
+    assert intro._process.exitCode() == 0
+    assert shows == [True]
+
+
 def test_timeout_reveals_once_and_reaps_process(settings, qapp, qtbot):
     intro = StartupAnimation(qapp, resolve_animation(settings))
     shows = []
     intro.show_after_playback(lambda: shows.append(True))
+    intro.desktop_ready()
+    assert not shows
     intro._timeout.start(60)
     qtbot.waitUntil(lambda: intro._process.state() == QProcess.NotRunning, timeout=3000)
     assert shows == [True]

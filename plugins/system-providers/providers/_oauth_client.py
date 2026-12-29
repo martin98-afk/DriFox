@@ -23,6 +23,25 @@ DEFAULT_TIMEOUT = 30.0
 _SSL_CONTEXT = None
 
 
+class OAuthTransportError(RuntimeError):
+    """区分代理尚未建连与已发出、结果未知的请求，便于调用方决定能否重试。"""
+
+    def __init__(self, url, cause):
+        import socket
+
+        super().__init__(f"{url} 请求异常：{cause}")
+        reason = getattr(cause, "reason", cause)
+        self.tunnel_status = 0
+        prefix = "Tunnel connection failed: "
+        if str(reason).startswith(prefix):
+            status = str(reason)[len(prefix) :].split(" ", 1)[0]
+            if status.isdigit() and len(status) == 3:
+                self.tunnel_status = int(status)
+        self.transient = self.tunnel_status in (502, 503, 504) or isinstance(
+            reason, (ConnectionError, TimeoutError, socket.gaierror)
+        )
+
+
 class OAuthCancelled(RuntimeError):
     """用户在界面主动中止登录（区别于超时与服务端报错）。"""
 
@@ -78,7 +97,7 @@ def request_json(
         if not allow_error:
             raise RuntimeError(f"{url} HTTP {e.code}: {raw[:200]}") from e
     except OSError as e:
-        raise RuntimeError(f"{url} 请求异常：{e}") from e
+        raise OAuthTransportError(url, e) from e
     try:
         return status, json.loads(raw)
     except (json.JSONDecodeError, ValueError):
@@ -212,6 +231,8 @@ def session(name, config, refresh, skew, *, force=False):
         if fresh(entry, skew) and (not force or now - entry.get("issued_at", 0) < 10):
             return entry
         # 一次失败不应因多个动态头、401 重试及后台用量查询反复消费同一续期令牌。
+        if entry.get("transferred"):
+            raise RefreshError("本次授权已经保存，请使用已保存的供应商配置")
         if entry.get("refresh_denied"):
             if not force and fresh(entry, 0):
                 return entry

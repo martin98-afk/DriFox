@@ -1430,7 +1430,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # perf: (#6a) provider 就绪监听：未就绪挂起的模型配置补刷由 registry
         # 就绪 fire 触发。弱引用判活照抄 _enqueue_observer 模式：回调只做
         # 判活 + 信号发射（fire 可能来自后台 warmup 线程，不可持锁直改 UI）
-        from .dependencies import provider_registry
+        from .dependencies import provider_catalog
 
         _mw_weak2 = weakref.ref(self)
 
@@ -1440,10 +1440,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 return
             mw._providers_ready.emit()
 
-        if not provider_registry.ProviderRegistry.get_instance().is_ready():
-            provider_registry.ProviderRegistry.get_instance().add_ready_listener(_providers_ready_observer)
+        if not provider_catalog.is_ready():
             self._providers_ready_observer = _providers_ready_observer  # 保活引用
-            self._providers_ready.connect(self._on_providers_ready)
+            self._providers_ready.connect(self._on_providers_ready, Qt.QueuedConnection)
+            # 注册时可能已经就绪并同步回调，必须先连接本地信号。
+            provider_catalog.add_ready_listener(_providers_ready_observer)
         # perf: (#6a) 已就绪则不注册（第二窗/晚启动窗口走原同步路径，零额外开销）
 
         # 动作队列观察者：enqueue 可能来自任意线程（工具 worker / 主线程定时器），
@@ -1608,9 +1609,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if hasattr(self, "_tool_control_card") and self._tool_control_card is not None:
             self._tool_control_card.set_controller(self._tool_permission_controller)
         # 连接插件热更新信号
-        from .dependencies import host_service
+        from .dependencies import ui_control
 
-        host_service().plugin_changed.connect(self._on_plugin_hot_reload)
+        self._release_plugin_changes = ui_control.subscribe(self._on_plugin_hot_reload)
+        self.destroyed.connect(self._release_plugin_changes)
         # 注册工具热重载风险通知监听（进程级一次）
         self._register_tool_reload_notice()
         self.backend.current_project = self._current_project
@@ -4366,9 +4368,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 # 启动装载完成：收口 watcher 启动基线期（插件装载期自身写文件
                 # 不再触发即时热重载；窗口内累积变更由合并兑底重载消费）
                 try:
-                    from .dependencies import host_service
+                    from .dependencies import ui_startup
 
-                    host_service().finish_watcher_baseline()
+                    ui_startup.finish_watcher_baseline()
                 except Exception as e:
                     logger.debug(f"[MainWidget] watcher 基线期收口失败（不影响启动）: {e}")
 
@@ -4376,9 +4378,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 # UI 链，否则把 Qt 级联拖进 initialize 同步段），
                 # 此处 UI 栈已就绪，统一注册（幂等；失败项留 pending 待下次）
                 try:
-                    from .dependencies import extensions_manager
+                    from .dependencies import ui_startup
 
-                    extensions_manager().replay_config_cards()
+                    ui_startup.replay_config_cards()
                 except Exception as e:
                     logger.warning(f"[MainWidget] 插件设置卡回放失败: {e}")
 
@@ -8253,9 +8255,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         供命令卡片枚举值模式显示当前插件描述。
         """
         try:
-            from .dependencies import extensions_manager
+            from .dependencies import plugin_catalog
 
-            pm = extensions_manager()
+            pm = plugin_catalog
             if not pm.is_initialized():
                 return []
             plugins = pm.list_plugins()
@@ -11525,6 +11527,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             old = getattr(self, "_theme_fade_overlay", None)
             if old is not None:
                 try:
+                    # deleteLater 执行前仍会收到动画节拍。先停旧动画再撤下快照。
+                    if (animation := getattr(old, "_fade_anim", None)) is not None:
+                        animation.stop()
                     old.close()
                     old.deleteLater()
                 except RuntimeError:
@@ -11979,9 +11984,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     def _show_reload_status(self, name):
         """同一插件只显示一次失败提示，恢复或卸载时自动清掉。"""
-        from .dependencies import extensions_manager
+        from .dependencies import plugin_catalog
 
-        snapshot = extensions_manager().runtime_snapshot(name) or {}
+        snapshot = plugin_catalog.runtime_snapshot(name) or {}
         components = snapshot.get("components", {})
         states = {components.get(key) for key in ("services", "ui")}
         parent = TabManagerWindow.get_instance() or self.window()
@@ -12838,14 +12843,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         # perf: (#6a) provider 就绪门：未就绪时不再主线程硬等 ensure_loaded
         # （wait 60s 冻结风险），挂回调 + 5s 兜底双保险，就绪后补刷
-        from .dependencies import provider_registry
+        from .dependencies import provider_catalog
 
         if self._model_configs_force_pass:
             # perf: (#6a-fix) 补刷触发路径放行：fire/兜底已消费 pending，本次
             # 必须完整执行（异常路径 is_ready 恒 False，否则 re-pend 死循环）；
             # 用完即清，不影响后续普通调用（如手动选型）
             self._model_configs_force_pass = False
-        elif not self._model_configs_waiting_provider and not provider_registry.ProviderRegistry.get_instance().is_ready():
+        elif not self._model_configs_waiting_provider and not provider_catalog.is_ready():
             self._model_configs_waiting_provider = True
             logger.debug("[_load_model_configs] provider 未就绪，挂回调补刷")
             QTimer.singleShot(5000, self._force_load_model_configs_if_pending)
@@ -30684,9 +30689,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 🔧 断开应用级 PluginHostService 的 plugin_changed（窗口销毁后
             # 服务常驻，不断开会向死窗口槽投递 → RuntimeError 刷屏）
             try:
-                from .dependencies import host_service
-
-                host_service().plugin_changed.disconnect(self._on_plugin_hot_reload)
+                if release := self.__dict__.pop("_release_plugin_changes", None):
+                    release()
             except (TypeError, RuntimeError):
                 pass
 

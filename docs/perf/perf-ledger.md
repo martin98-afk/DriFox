@@ -5392,3 +5392,33 @@ export QT_QPA_PLATFORM=offscreen DRIFOX_UI_VISIBLE=0 DRIFOX_DATA_DIR="$(mktemp -
 .venv/bin/python -m pytest -q -s tests/perf/test_dense_file_navigation.py tests/perf/test_candidate_navigation.py
 .venv/bin/python -m pytest -q tests/ui/test_{team_member_tray,team_session_flow,terminal_workbench,theme_mode_switch,theme_preview_load,title_bar_control_alignment}.py
 ```
+
+## 2026-12-29 长回复淡入、长草稿首帧、历史搜索与模型定位
+
+在 macOS、Python 3.14.6、Qt offscreen 和本地 Servo 宿主下，用隔离数据目录触发实际控件操作。下表前三类对照各启动六个独立进程，按旧、新、新、旧、旧、新的顺序取三轮中位数。草稿对照切换是否使用文末优先的恢复路径，选模对照替换同一工作区内的选模页面版本，淡入对照只切换位图大小判断。
+
+| 操作与读数 | 调整前 | 调整后 |
+| --- | ---: | ---: |
+| 5,000 行中英文和表情混排，按 ↑ 到输入视口首次抓图 | 210.60 ms | 21.60 ms |
+| 同一条草稿，按 ↑ 到所有段落排完 | 210.60 ms | 280.09 ms |
+| 历史翻页换成内容完全不同的长草稿，按键同步耗时 | 215.07 ms | 21.91 ms |
+| 640 个模型分 4 组，每次 47 px 连滚 32 步，含最后一次排版 | 8.72 ms | 5.81 ms |
+| 640 个模型分 80 组，滚动条件相同 | 17.72 ms | 9.57 ms |
+| 连续追加两条各 48,000 字符的混排回复，第二条停稳后的主进程物理占用 | 285.4 MiB | 153.4 MiB |
+
+- **消息淡入**。Qt 透明度效果会为整张消息卡分配位图。分配栈指向 `QGraphicsOpacityEffect::draw`，一次连续回复出现 50.8 和 82.2 MiB 的两块临时图。现在按设备像素比估算，超过 16 MiB 的单张 RGBA 图跳过整卡淡入，若在动画中途收到超高正文尺寸则在绘制前摘除自身效果。普通卡片仍淡入，保留插件替换的效果。内存探针使用 `_long_md(48000)`、每条依次等待 50、100、150、300、800 ms 后读取 `phys_footprint`。此处是主进程阶段读数，未计入 Servo，不能推算全程峰值。
+- **草稿**。历史翻页和切换会话时，满足条件的多段纯文本先排文末，完整文本已经可读、可编辑。跳到文首或把滑块直接拖到顶部时优先排开头。初次可见后，三轮中最大的 1 ms 定时器采样间隔为 6.73 ms。代价是总排版时间增加。超长单行、带附件占位和提及的文本保留原路径。回归覆盖撤销、中文输入、清空、会话切换、隐藏恢复和首尾两帧文字区域像素一致性。
+- **选模**。标题栏的“当前”会清除筛选、展开目标分组并把键盘焦点交回搜索框，点击不会切换模型。窄屏逐步收起按钮，保留计数和原价格列。选中标记与按钮沿用主题色及悬停时长，服从减少动效设置。虚拟列表按上次挂载位置累计位移，避免小步滚动反复拆装节点。
+- **历史搜索**。5,000 条会话中输入六次拼音预编辑再上屏，筛选从 7 次减至 1 次。两次独立运行各取 9 组样本中位数，合计耗时从 13.16 ms 降到 4.14 ms。另用 Qt 输入法事件验证 Servo 真实页面，取消组字后保留原有结果、滚动位置和键盘目标。
+- **换肤与预览**。替换主题快照前停止旧动画，透明度动画和遮罩弹窗使用 Qt 对象槽，避免在动画完成后继续持有旧回调。回归序列包含长回复、停止、折叠、会话导航、连续换肤以及文件树全局预览。修复前这组操作在动画结束时多次原生崩溃，修复后连续五个独立进程各 41 项通过。
+
+整窗八场景最后一轮 8 ms 心跳 P95 为 9.0–9.1 ms，最长 34.2 ms，未采到 50 ms 以上的间隔。单独的 4 × 600 轮混合负载中，滚轮往返偏差为 0 px。含事件处理的滚轮 P95 从 2.36 变为 2.75 ms，窗口缩放从 4.66 变为 7.44 ms，中间复测缩放曾为 3.38 ms。共享工作区同期有其他变更，无法由此判断整窗普遍提速。离屏定时器间隔和桌面实际合成帧率是两项不同指标。
+
+```bash
+export QT_QPA_PLATFORM=offscreen DRIFOX_UI_VISIBLE=0 DRIFOX_DATA_DIR="$(mktemp -d)"
+.venv/bin/python -m pytest -q -s tests/perf/test_{ui_feedback_costs,history_search_input,picker_interaction}.py
+.venv/bin/python -m pytest -q tests/widgets/test_{draft_progressive_layout,picker_locate,motion_unified,theme_snapshot_fade}.py tests/plugins/test_history_web_switcher.py
+.venv/bin/python -m pytest -q -m ui tests/ui/test_{long_reply_finish,message_stop_frames,message_fold_frames,model_picker_setup,session_transition_frames,composer_focus_frames,history_navigation_input,theme_mode_switch,workbench_reflow,settings_search_keyboard,message_search_flow,rapid_session_render,reading_growth_overlap}.py
+DRIFOX_INTERACTION_LOAD=1 .venv/bin/python -m pytest -q -s tests/ui/test_interaction_load.py
+.venv/bin/python benchmarks/bench_scene_fluency.py --scenes startup_input,first_paint,switch,scroll,stream,layout,history,navigation --session-rounds 40 --stream-chars 48000 --rounds 2
+```

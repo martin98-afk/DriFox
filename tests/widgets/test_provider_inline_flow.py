@@ -667,6 +667,7 @@ function makeStub(tag) {
         return c;
     };
     node.appendChild = c => node.insertBefore(c, null);
+    node.append = (...children) => children.forEach(child => node.appendChild(child));
     node.setAttribute = (k, v) => { node.attrs[k] = String(v); };
     node.getAttribute = k => (k in node.attrs ? node.attrs[k] : null);
     node.addEventListener = (ev, fn) => { (node.listeners[ev] || (node.listeners[ev] = [])).push(fn); };
@@ -1174,3 +1175,49 @@ def test_provider_url_field_offers_preset_endpoint_combo(qapp, monkeypatch):
     solo = _url_row("单端供应商")
     assert not solo.get("suggestions")
     assert not solo.get("readonly")
+
+
+def test_login_status_and_save_wait_for_desktop_confirmation(qtbot, monkeypatch):
+    from plugins.qt_frontend.qt.info_bar import InfoBar
+
+    for kind in ("warning", "success", "error", "info"):
+        monkeypatch.setattr(InfoBar, kind, lambda *a, **kw: None)
+    card, _ = _provider_card(monkeypatch)
+    qtbot.addWidget(card)
+    saved = []
+    card.saved.connect(lambda _, data: saved.append(data["API_KEY"]))
+    card._login_running = True
+    card._on_save()
+    assert not saved
+    card._accept_login(card._login_generation, "", "代理连接失败（503）")
+    assert "503" in card._values()["pe:login_result"]
+    assert card._form["api_key"] == "sk-test"
+    card._login_running = True
+    card._accept_login(card._login_generation, "fresh", "已授权")
+    assert "保存" in card._values()["pe:login_result"]
+    card._on_save()
+    assert saved == ["fresh"]
+
+
+def test_reauth_only_commits_interactive_login_on_explicit_save(qtbot, monkeypatch):
+    from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
+    from plugins.qt_frontend.qt.info_bar import InfoBar
+
+    monkeypatch.setattr(InfoBar, "success", lambda *a, **k: None)
+    card, _ = _provider_card(monkeypatch)
+    qtbot.addWidget(card)
+    calls = []
+    provider = ProviderRegistry.get_instance().get("DeepSeek")
+    provider.capabilities["recover_login_hook"] = lambda old, new: calls.append((old, new)) or True
+    saved = []
+    card.saved.connect(lambda _, data: saved.append(data["API_KEY"]))
+    card._login_running = True
+    card._accept_login(card._login_generation, "fresh", "ok")
+    assert calls == []
+    card._on_save()
+    assert calls == [("sk-test", "fresh")]
+    assert saved == ["sk-test"]
+    card._write_value("pe:field:api_key", "pasted")
+    card._on_save()
+    assert len(calls) == 1
+    assert saved[-1] == "pasted"

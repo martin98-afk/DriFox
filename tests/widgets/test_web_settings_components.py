@@ -7,7 +7,7 @@ PluginHostService.plugin_manager() 不存在），列表恒为空；本套用例
 2. 组件行 meta 与 Qt 版同口径，零工具插件只标注不给开关；
 3. 细项搜索索引只包含本页负责的组件；
 4. 写开关失败时把界面状态拉回去；
-5. _plugin_manager 指向 PluginManager 单例；
+5. 组件开关仅能使用声明的设置接口；
 6. 技能页分组、开关回写、详情与配套文件读取。
 """
 
@@ -322,13 +322,11 @@ def fake_pm(monkeypatch):
     return _install
 
 
-def test_plugin_manager_points_to_singleton(monkeypatch):
-    sentinel = object()
-    monkeypatch.setattr(
-        "plugins.extension_host.managers.plugin_manager.PluginManager.get_instance",
-        staticmethod(lambda: sentinel),
-    )
-    assert LLMSettingsCard._plugin_manager() is sentinel
+def test_component_switches_use_scoped_operations():
+    service = LLMSettingsCard._component_switches()
+    assert callable(service.set_item_enabled)
+    assert not hasattr(service, "get_instance")
+    assert not hasattr(service, "reload_plugin_targeted")
 
 
 def test_context_page_connects_after_its_initializer_is_defined():

@@ -13,8 +13,8 @@ from PyQt5.QtCore import pyqtSignal
 from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
 from ....dependencies import constants, provider_profiles
-from ....dependencies import provider_registry
-from ....utils.provider_ui_meta import get_auth_type, get_preset_urls
+from ....dependencies import provider_catalog
+from ....utils.provider_ui_meta import get_auth_type, get_preset_urls, recover_provider_login
 from .web_settings_page import SettingsWebPage
 
 _PROVIDER_ICON_CACHE: dict = {}
@@ -147,6 +147,8 @@ class ProviderEditWebCard(QWidget):
         self._fetch_meta = {}
         self._fetch_generation = 0
         self._fetch_running = False
+        self._login_result = ""
+        self._login_key = ""
         self._login_generation = 0
         self._login_running = False
         self._login_cancel = None
@@ -249,7 +251,7 @@ class ProviderEditWebCard(QWidget):
             self._form["extra"][f.key] = str(self.provider_info.get(f.key, "") or "")
 
     def _provider_capability(self) -> str:
-        p = provider_registry.ProviderRegistry.get_instance().get(self._provider_type)
+        p = provider_catalog.get(self._provider_type)
         return str((p.capability_type if p else "") or "chat")
 
     def _provider_def_name(self) -> str:
@@ -258,11 +260,11 @@ class ProviderEditWebCard(QWidget):
         return str(self.provider_info.get("provider_name") or self.provider_name or "")
 
     def _extra_fields_of(self, provider_name: str) -> list:
-        p = provider_registry.ProviderRegistry.get_instance().get(provider_name)
+        p = provider_catalog.get(provider_name)
         return list(p.extra_quota_fields) if p is not None else []
 
     def _has_login(self) -> bool:
-        p = provider_registry.ProviderRegistry.get_instance().get(self._provider_type)
+        p = provider_catalog.get(self._provider_type)
         return bool(p and p.capabilities.get("login_hook"))
 
     # ── schema ──────────────────────────────────────
@@ -277,7 +279,7 @@ class ProviderEditWebCard(QWidget):
                     "title": "供应商",
                     "options": [
                         {"value": n, "label": n}
-                        for n in dict.fromkeys([_CUSTOM_PROVIDER, *provider_registry.ProviderRegistry.get_instance().names()])
+                        for n in dict.fromkeys([_CUSTOM_PROVIDER, *provider_catalog.names()])
                     ],
                 }
             )
@@ -333,8 +335,10 @@ class ProviderEditWebCard(QWidget):
                 "buttons": key_buttons,
             }
         )
+        if self._has_login():
+            rows.append({"type": "status", "key": "pe:login_result", "hideWhenEmpty": True})
         if not self.preset_provider:
-            cap_types = ["chat"] + provider_registry.ProviderRegistry.get_instance().capability_types()
+            cap_types = ["chat"] + provider_catalog.capability_types()
             rows.append(
                 {
                     "type": "input",
@@ -487,6 +491,7 @@ class ProviderEditWebCard(QWidget):
             "pe:field:config_name": self._form["config_name"],
             "pe:field:api_url": self._form["api_url"],
             "pe:field:api_key": self._form["api_key"],
+            "pe:login_result": self._login_result,
             "pe:field:capability": self._form["capability"],
             "pe:field:auto_refresh": self._form["auto_refresh"],
             "pe:field:health_check": self._form["health_check"],
@@ -511,6 +516,8 @@ class ProviderEditWebCard(QWidget):
                 self._set_fetch_running(False)
                 self._section.call_js("__setStatus", "pe:fetch_result", "")
                 self._fetch_meta = {}
+                if field in ("api_key", "api_url") and self._login_result and not self._login_running:
+                    self._set_login_result("")
             self._form[field] = value
             return
         if key.startswith("pe:extra:"):
@@ -534,6 +541,7 @@ class ProviderEditWebCard(QWidget):
         # 选择另一家供应商时，不把上一个端点的密钥带入新的请求。
         if self._login_running:
             self._abort_login()
+        self._login_result = ""
         self._form["api_key"] = ""
         self._fetch_generation += 1
         self._set_fetch_running(False)
@@ -685,7 +693,7 @@ class ProviderEditWebCard(QWidget):
         self._fetch_generation += 1
         generation = self._fetch_generation
 
-        p = provider_registry.ProviderRegistry.get_instance().get(provider_name)
+        p = provider_catalog.get(provider_name)
         hook = p.capabilities.get("models_hook") if p else None
         if hook is not None:
             self._set_fetch_running(True)
@@ -776,11 +784,15 @@ class ProviderEditWebCard(QWidget):
 
             webbrowser.open(url)
 
+    def _set_login_result(self, text: str) -> None:
+        self._login_result = text
+        self._section.call_js("__setStatus", "pe:login_result", text)
+
     def _on_auto_login(self) -> None:
         if self._login_running:
             self._abort_login()
             return
-        p = provider_registry.ProviderRegistry.get_instance().get(self._provider_type)
+        p = provider_catalog.get(self._provider_type)
         hook = p.capabilities.get("login_hook") if p else None
         if hook is None:
             logger.warning(
@@ -794,6 +806,7 @@ class ProviderEditWebCard(QWidget):
         cancel_event = threading.Event()
         self._login_cancel = cancel_event
         self._section.call_js("__setLoginState", True)
+        self._set_login_result("正在等待授权结果。浏览器完成后，请等此处显示授权成功再保存。")
         from ....qt.info_bar import InfoBar, InfoBarPosition
         from ...tab_manager_window import TabManagerWindow
 
@@ -816,6 +829,7 @@ class ProviderEditWebCard(QWidget):
             self._login_cancel.set()
             self._login_cancel = None
         self._reset_login_btn()
+        self._set_login_result("登录已中止，未更新凭据。")
         from ....qt.info_bar import InfoBar, InfoBarPosition
         from ...tab_manager_window import TabManagerWindow
 
@@ -879,6 +893,8 @@ class ProviderEditWebCard(QWidget):
         self._reset_login_btn()
         self._write_value("pe:field:api_key", api_key)
         self._section.push_value("pe:field:api_key", api_key)
+        self._login_key = api_key
+        self._set_login_result("授权成功，DriFox 已收到新凭据。请点击「保存」使其生效。")
         from ....qt.info_bar import InfoBar, InfoBarPosition
         from ...tab_manager_window import TabManagerWindow
 
@@ -892,6 +908,7 @@ class ProviderEditWebCard(QWidget):
         if self._disposed:
             return
         self._reset_login_btn()
+        self._set_login_result(f"登录失败，未更新凭据。{reason[:120]}")
         from ....qt.info_bar import InfoBar, InfoBarPosition
         from ...tab_manager_window import TabManagerWindow
 
@@ -906,6 +923,10 @@ class ProviderEditWebCard(QWidget):
     def _on_save(self) -> None:
         """保存：取值/判空/组字典交给 provider_save_plan（与原卡同一链路）"""
         from ....dependencies import provider_save_plan
+
+        if self._login_running:
+            self._set_login_result("尚未收到授权结果，未保存。请等待授权成功，或点击「中止」。")
+            return
 
         if self._provider_type == _CUSTOM_PROVIDER and not str(self._form["api_url"] or "").strip():
             from ....qt.info_bar import InfoBar
@@ -949,6 +970,15 @@ class ProviderEditWebCard(QWidget):
             if not confirmed.get("yes"):
                 return
 
+        if not self.is_new and self._login_key:
+            try:
+                recover_provider_login(self._provider_type, self._original_info, plan["payload"], self._login_key)
+            except Exception as exc:
+                from ....qt.info_bar import InfoBar
+
+                logger.warning(f"保存授权失败（{type(exc).__name__}）")
+                InfoBar.error("未保存", "无法更新本机授权，请检查存储后重试。", parent=self.window())
+                return
         self.provider_info = plan["payload"]
         self.saved.emit(self._provider_type, self.provider_info)
 

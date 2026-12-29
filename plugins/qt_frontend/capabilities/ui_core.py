@@ -1529,11 +1529,11 @@ def _plugin_entries(host: Any):
             「位置」聚合全部 UI 扩展点、布局服务挂载（如聊天区浮层/桌面覆盖）
             与显式 UI 命令。插件扩展用它补全没有标准入口的界面改造/UI 插件。
             """
-            from ..dependencies import extensions_manager
+            from ..dependencies import plugin_catalog
             from ..plugin_places import collect_catalog
 
             try:
-                pm = extensions_manager()
+                pm = plugin_catalog
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"[plugin.entries] 插件清单不可用：{exc}")
                 pm = None
@@ -1571,10 +1571,10 @@ def _plugin_entries(host: Any):
         def icon_path(plugin_name: str) -> str:
             """插件当前主题图标路径（与 TabPanel 侧栏同源解析）"""
             try:
-                from ..dependencies import extensions_manager
+                from ..dependencies import plugin_catalog
                 from ..qt.config import isDarkTheme
 
-                plugin = extensions_manager().get_plugin(plugin_name)
+                plugin = plugin_catalog.get_plugin(plugin_name)
                 icon_config = getattr(plugin, "icon_config", None) if plugin else None
                 if not icon_config:
                     return ""

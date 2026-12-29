@@ -233,7 +233,7 @@ def test_terminal_grant_notifies_once_and_keeps_valid_access(monkeypatch):
     oa = mod._shared()
     cfg = {"API_KEY": "seed"}
     notices = []
-    monkeypatch.setattr(mod, "_notify_desktop", lambda title, body: notices.append(title) or True)
+    monkeypatch.setattr(mod, "_notify_desktop", lambda title, body, **kw: notices.append(title) or True)
     monkeypatch.setattr(oa, "request_json", lambda *a, **k: (401, {"error": "refresh_token_reused"}))
     oa.cache_put("openai_codex", "seed", access_token="alive", issued_at=1, expires_at=time.time() + 120)
     assert mod._authorization(cfg) == "Bearer alive"
@@ -258,3 +258,143 @@ def test_newer_legacy_access_cannot_reenable_rejected_grant(tmp_path, monkeypatc
     assert dev.get("seed")["refresh_denied"]
     file.write_bytes(json.dumps(dict(access_token="fresh", refresh_token="new", issued_at=4)).encode())
     assert not dev.get("seed").get("refresh_denied")
+
+
+def _device_login(monkeypatch, replies):
+    """走真实 urllib 封装，复现浏览器已打开后第二次轮询代理断开的过程。"""
+    from unittest.mock import Mock
+
+    mod = load("openai_codex_oauth")
+    oa = mod._shared()
+    monkeypatch.setattr(oa, "open_browser", lambda *_: None)
+    monkeypatch.setattr(oa, "copy_to_clipboard", lambda *_: True)
+    monkeypatch.setattr(oa, "interruptible_sleep", lambda *_: None)
+    monkeypatch.setattr(oa, "ssl_context", lambda: None)
+    calls = []
+
+    def request(req, **kwargs):
+        from contextlib import nullcontext
+        from urllib.error import URLError
+
+        calls.append(req.full_url)
+        result = replies.pop(0)
+        if result == "tunnel":
+            raise URLError(OSError("Tunnel connection failed: 503 Service Unavailable"))
+        if result == "timeout":
+            raise TimeoutError("read timed out")
+        status, body = result
+        return nullcontext(SimpleNamespace(status=status, read=Mock(return_value=json.dumps(body).encode())))
+
+    monkeypatch.setattr(oa.urllib.request, "urlopen", request)
+    return mod, calls
+
+
+_DEVICE = (200, {"device_auth_id": "id", "user_code": "code", "interval": 1})
+_GRANT = (200, {"authorization_code": "ac", "code_verifier": "verifier"})
+_TOKENS = (200, {"access_token": "new", "refresh_token": "fresh", "expires_in": 3600})
+
+
+def test_codex_poll_recovers_from_proxy_503_without_reopening_browser(monkeypatch):
+    mod, calls = _device_login(
+        monkeypatch, [_DEVICE, (403, {}), "tunnel", (503, {}), (429, {}), _GRANT, "tunnel", _TOKENS]
+    )
+    oa = mod._shared()
+    oa.cache_put("openai_codex", "old", refresh_denied=True)
+    result = mod._login()
+    assert result["api_key"] == "fresh"
+    assert mod._authorization({"API_KEY": "fresh"}) == "Bearer new"
+    assert calls == [mod.DEVICE_USER_CODE_URL] + [mod.DEVICE_TOKEN_URL] * 5 + [mod.TOKEN_URL] * 2
+    assert oa.cache_get("openai_codex", "old")["refresh_denied"]
+
+
+def test_codex_poll_has_bounded_outage_and_no_secrets_in_error(monkeypatch):
+    mod, calls = _device_login(monkeypatch, [_DEVICE] + ["tunnel"] * 15)
+    with pytest.raises(RuntimeError, match="代理.*503") as err:
+        mod._login()
+    assert 2 < len(calls) <= 10
+    assert "auth.openai.com" not in str(err.value)
+    assert not list(mod._shared()._cache("openai_codex").directory.glob("*.json"))
+
+
+def test_codex_exchange_ambiguous_timeout_does_not_replay_authorization_code(monkeypatch):
+    mod, calls = _device_login(monkeypatch, [_DEVICE, _GRANT, "timeout", _TOKENS])
+    with pytest.raises(RuntimeError):
+        mod._login()
+    assert calls.count(mod.TOKEN_URL) == 1
+
+
+def test_codex_poll_retry_cancels_before_another_request(monkeypatch):
+    import threading
+
+    mod, calls = _device_login(monkeypatch, [_DEVICE, "tunnel", _GRANT, _TOKENS])
+    event = threading.Event()
+
+    def cancel_on_retry(delay, cancel_event):
+        if len(calls) == 2:
+            event.set()
+            assert cancel_event is event
+            raise mod._shared().OAuthCancelled()
+
+    monkeypatch.setattr(mod._shared(), "interruptible_sleep", cancel_on_retry)
+    with pytest.raises(RuntimeError, match="中止"):
+        mod._login(event)
+    assert calls == [mod.DEVICE_USER_CODE_URL, mod.DEVICE_TOKEN_URL]
+
+
+def test_codex_renewal_warning_is_timed_and_does_not_imply_chat_failed(monkeypatch):
+    import drifox_zero.sdk as sdk
+
+    mod = load("openai_codex_oauth")
+    notices = []
+    monkeypatch.setattr(sdk, "caps_for", lambda *a, **k: lambda title, msg, **kw: notices.append((msg, kw)))
+    oa = mod._shared()
+    oa.cache_put("openai_codex", "old", access_token="active", expires_at=time.time() + 900, refresh_denied=True)
+    assert mod._authorization({"API_KEY": "old"}) == "Bearer active"
+    assert "仍可" in notices[0][0]
+    assert 0 < notices[0][1]["duration"] <= 12000
+    oa.cache_put("openai_codex", "fresh", access_token="new", expires_at=time.time() + 900)
+    assert mod._authorization({"API_KEY": "fresh"}) == "Bearer new"
+    assert len(notices) == 1
+
+
+@pytest.mark.parametrize(
+    ("subject", "account", "denied", "recover"),
+    [("one", "ws", True, True), ("two", "ws", True, False), ("one", "other", True, False),
+     ("", "ws", True, False), ("one", "ws", False, False)],
+)
+def test_codex_reconnects_only_same_user_and_workspace_on_save(monkeypatch, subject, account, denied, recover):
+    import base64
+
+    mod = load("openai_codex_oauth")
+    oa = mod._shared()
+
+    def access(user, workspace, label):
+        data = {"sub": user, "iss": mod.AUTH_BASE, "client_id": mod.CLIENT_ID,
+                mod.JWT_CLAIM_PATH: {"chatgpt_account_id": workspace}}
+        return label + "." + base64.urlsafe_b64encode(json.dumps(data).encode()).decode() + ".sig"
+
+    old = access("one", "ws", "old")
+    new = access(subject, account, "new")
+    store = OAuthCache("openai_codex_oauth")
+    store.put("seed", access_token=old, refresh_token="denied", account_id="ws", refresh_denied=denied, issued_at=1)
+    store.put("draft", access_token=new, refresh_token="draft", account_id=account, expires_at=time.time() + 3600)
+    assert mod._recover_login("seed", "draft") is recover
+    if not recover:
+        assert store.get("seed")["access_token"] == old
+        assert store.get("draft")["access_token"] == new
+        return
+    assert not store.get("seed").get("refresh_denied")
+    assert not store.get("draft").get("refresh_token")
+    another = load("openai_codex_oauth")
+    assert another._authorization({"API_KEY": "seed"}) == "Bearer " + new
+    store.put("seed", expires_at=1)
+    calls = []
+
+    def exchange(url, **kw):
+        calls.append(kw["form_body"]["refresh_token"])
+        return 200, {"access_token": "rotated", "refresh_token": "successor"}
+
+    monkeypatch.setattr(another._shared(), "request_json", exchange)
+    assert another._authorization({"API_KEY": "seed"}) == "Bearer rotated"
+    assert mod._authorization({"API_KEY": "seed"}) == "Bearer rotated"
+    assert calls == ["draft"]

@@ -30,6 +30,14 @@ def load(name, path):
     return _manager().load_ui_if_current(name, path)
 
 
+def finish_watcher_baseline():
+    _host_service().finish_watcher_baseline()
+
+
+def replay_config_cards():
+    _manager().replay_config_cards()
+
+
 def hold():
     """返回仅生效一次的释放操作。已经结束的窗口不能解开下一轮暂停。"""
     from ..loaders.runtime_component_loader import warmup_component

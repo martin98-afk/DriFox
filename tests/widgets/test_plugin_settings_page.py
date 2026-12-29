@@ -30,6 +30,10 @@ class _FakePM:
     def is_initialized(self) -> bool:
         return True
 
+    def runtime_snapshots(self, plugins):
+        snapshot = getattr(self, "runtime_snapshot", lambda name: None)
+        return {p.name: snapshot(p.name) for p in plugins}
+
     def get_theme_paths(self):
         return [Path(__file__).resolve().parents[2] / "plugins/system-themes/themes"]
 
@@ -215,7 +219,7 @@ def test_runtime_filter_retry_and_reopen(env, qapp, monkeypatch):
         status.update(state="active", components={"ui": "active", "mcp": "active"}, issues={})
 
     monkeypatch.setattr(env, "runtime_snapshot", lambda n: status.copy() if n == browser.name else None, raising=False)
-    monkeypatch.setattr("plugins.qt_frontend.dependencies.host_service", lambda: SimpleNamespace(retry_plugin=retry))
+    monkeypatch.setattr("plugins.qt_frontend.dependencies.ui_control", SimpleNamespace(retry_plugin=retry))
     page = page_mod.PluginSettingsPage()
     page.reload()
     _pump(qapp)

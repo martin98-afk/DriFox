@@ -665,20 +665,16 @@ class ContextPipelinePage(SettingsWebPage):
     def _threshold_groups() -> list[dict[str, Any]]:
         """从已启用插件的 config_schema 收集带 pipeline 声明的字段，按 group 分组。"""
         try:
-            from ....dependencies import extensions_manager
-            from ....dependencies import plugin_config_registry
+            from ....dependencies import config_schemas, plugin_catalog
 
-            manager = extensions_manager()
-            schemas = plugin_config_registry.get_instance()
+            plugins = plugin_catalog.get_enabled_plugins()
+            schemas = {schema.plugin_name: schema for schema in config_schemas.list_schemas()}
         except Exception as exc:
             logger.warning(f"[ContextPipelinePage] 读取插件配置声明失败: {exc}")
             return []
         groups: list[dict[str, Any]] = []
-        for plugin in manager.list_plugins():
-            try:
-                if not manager.is_enabled(plugin.name) or getattr(plugin, "load_blocked", False):
-                    continue
-            except Exception:
+        for plugin in plugins:
+            if getattr(plugin, "load_blocked", False):
                 continue
             schema = schemas.get(plugin.name)
             if schema is None:
@@ -845,9 +841,9 @@ class ContextPipelinePage(SettingsWebPage):
             if label and label != plugin_name:
                 return label
         try:
-            from ....dependencies import extensions_manager
+            from ....dependencies import plugin_catalog
 
-            plugin = extensions_manager().get_plugin(plugin_name)
+            plugin = plugin_catalog.get_plugin(plugin_name)
             if plugin is not None:
                 label = plugin_display.plugin_display_name(plugin.manifest)
                 if label and label != plugin_name:
@@ -872,9 +868,9 @@ class ContextPipelinePage(SettingsWebPage):
         for resolver, _source in plan.resolvers.values():
             labels[resolver.id] = getattr(resolver, "label", "") or "上下文预算策略"
         try:
-            from ....dependencies import extensions_manager
+            from ....dependencies import plugin_catalog
 
-            for plugin in extensions_manager().list_plugins():
+            for plugin in plugin_catalog.list_plugins():
                 labels[plugin.name] = self._plugin_label(plugin.name, plugin.manifest)
         except Exception:
             pass
@@ -898,9 +894,9 @@ class ContextPipelinePage(SettingsWebPage):
         """列出未由所属插件提供的已安装层，并说明加载状态或 ID 冲突。"""
         try:
             from ....dependencies import component_items
-            from ....dependencies import extensions_manager
+            from ....dependencies import plugin_catalog
 
-            manager = extensions_manager()
+            manager = plugin_catalog
             registered_tiers = self.registry.tiers()
             modules = []
             for plugin in manager.list_plugins():

@@ -5,10 +5,10 @@ import json
 
 def write_plugin_edit_draft(host, plugin, title, *, entry="", position=""):
     from .capabilities.ui_core import _input_write
-    from .dependencies import extensions_manager
+    from .dependencies import plugin_catalog
     from .ui_trial import UITrial
 
-    info = extensions_manager().get_plugin(plugin)
+    info = plugin_catalog.get_plugin(plugin)
     if info is None:
         raise ValueError("插件已不在安装列表中")
     details = [

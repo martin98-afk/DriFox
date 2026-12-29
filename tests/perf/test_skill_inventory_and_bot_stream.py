@@ -44,8 +44,8 @@ def test_plugin_skills(tmp_path, monkeypatch):
             )
 
     manager = SimpleNamespace(is_initialized=lambda: True, get_skills_with_plugin=lambda: roots)
-    for dep in (foundation, frontend):
-        monkeypatch.setattr(dep, "extensions_manager", lambda: manager)
+    monkeypatch.setattr(foundation, "extensions_manager", lambda: manager)
+    monkeypatch.setattr(frontend, "plugin_catalog", manager)
     monkeypatch.setattr(resources, "get_app_data_dir", lambda: tmp_path)
     monkeypatch.setattr(resources.Path, "home", lambda: tmp_path)
     resources.invalidate_skills_cache()

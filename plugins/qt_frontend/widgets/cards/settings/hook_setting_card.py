@@ -336,10 +336,9 @@ class HookItem(QWidget):
             am = _agents_service()
             # 确保所有插件 agent 都已加载（避免初始化时序问题）
             try:
-                from ....dependencies import extensions_manager
+                from ....dependencies import plugin_catalog
 
-                _pm = extensions_manager()
-                if _pm.is_initialized() and not getattr(am, "_agents", {}):
+                if plugin_catalog.is_initialized() and not am.list_agents(include_hidden=False):
                     logger.info("[HookEditCard] PluginManager ready but AgentManager empty, calling reload_agents")
                     am.reload_agents()
             except Exception as e:

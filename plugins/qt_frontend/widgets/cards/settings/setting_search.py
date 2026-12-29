@@ -147,10 +147,10 @@ class SettingsIndex:
                 self._add(Setting(tab, (*path, *parts), key), *keywords)
 
     def _add_thresholds(self, name, label, fields):
-        from ....dependencies import extensions_manager
+        from ....dependencies import plugin_catalog
 
         try:
-            if not extensions_manager().is_enabled(name):
+            if not plugin_catalog.is_enabled(name):
                 return
         except Exception:
             return

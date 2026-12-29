@@ -144,9 +144,9 @@ def collect_sidebar_entries(pm: Any = None) -> Dict[str, Any]:
     from .ui_plugin_registry import UIPluginRegistry
 
     if pm is None:
-        from .dependencies import extensions_manager
+        from .dependencies import plugin_catalog
 
-        pm = extensions_manager()
+        pm = plugin_catalog
     registry = UIPluginRegistry.get_instance()
     sidebar_items = registry.get_sidebar_items()
     cards = registry.get_floating_cards()

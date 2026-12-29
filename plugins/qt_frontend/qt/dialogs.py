@@ -1,6 +1,6 @@
 """窗口内模态卡片，遮罩铺满宿主，只有卡片投影参与模糊。"""
 
-from PyQt5.QtCore import QEvent, Qt, QTimer, QVariantAnimation
+from PyQt5.QtCore import QEvent, Qt, QTimer, QVariantAnimation, pyqtSlot
 from PyQt5.QtGui import QColor, QPainter
 from PyQt5.QtWidgets import QDialog, QFrame, QGraphicsDropShadowEffect, QGraphicsOpacityEffect, QHBoxLayout, QVBoxLayout
 
@@ -173,6 +173,7 @@ class MaskDialogBase(QDialog):
             self.setShadowEffect(*self._shadow_style)
         self.update()
 
+    @pyqtSlot()
     def _finish_fade(self):
         self._deadline.stop()
         self._fade.stop()

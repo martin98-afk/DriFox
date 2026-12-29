@@ -5979,9 +5979,9 @@ class UIPluginRegistry:
         # 宿主注入时要按此拼成 file:// URL（见 resolve_fence_assets）。
         old_path = self._plugin_paths.get(plugin_name)
         try:
-            from .dependencies import extensions_manager
+            from .dependencies import plugin_catalog
 
-            info = extensions_manager().get_plugin(plugin_name)
+            info = plugin_catalog.get_plugin(plugin_name)
             if info is not None and info.path == plugin_path:
                 manifest = info.manifest
             else:
@@ -6945,9 +6945,9 @@ class UIPluginRegistry:
 
         # 注入插件图标路径（供卡片在头部/标题等位置展示）
         try:
-            from .dependencies import extensions_manager
+            from .dependencies import plugin_catalog
 
-            pm = extensions_manager()
+            pm = plugin_catalog
             pi = pm.get_plugin(card_info.plugin_name)
             if pi and pi.icon_config:
                 icon_info = {}

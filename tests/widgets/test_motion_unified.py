@@ -112,6 +112,36 @@ def test_fade_can_reverse_and_snap_during_playback(qapp, monkeypatch):
     assert finished == ["snap"]
 
 
+def test_fade_finish_drops_callback_and_can_restart(qtbot, monkeypatch):
+    import gc
+    import weakref
+
+    from PyQt5.QtWidgets import QWidget
+
+    from plugins.qt_frontend.utils.motion import fade_widget
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    widget = QWidget()
+    qtbot.addWidget(widget)
+    events = []
+
+    def reverse():
+        events.append("out")
+        fade_widget(widget, 1.0, duration=100, on_finished=lambda: events.append("in"))
+
+    ref = weakref.ref(reverse)
+    assert fade_widget(widget, 0.0, duration=100, on_finished=reverse)
+    del reverse
+    gc.collect()
+    animation = widget._fade_anim
+    animation.setCurrentTime(100)
+    assert events == ["out"] and widget._fade_anim is animation
+    assert ref() is None
+    animation.setCurrentTime(100)
+    assert events == ["out", "in"]
+    assert widget._fade_effect.opacity() == pytest.approx(1.0)
+
+
 def test_retarget_skips_subpixel_change(qapp):
     """<1px 的变化不值得一次完整动画（否则是无意义的抖动）"""
     from PyQt5.QtCore import QVariantAnimation
