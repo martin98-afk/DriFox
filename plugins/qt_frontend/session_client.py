@@ -194,12 +194,14 @@ class SessionClient(QObject):
     def worker_state(self, sid="", **kwargs):
         return self._read("worker", sid, **kwargs)
 
+    def apply_agent_permissions(self, name):
+        return self._send("apply_agent_permissions", name)
+
     bind_ui_session = partialmethod(_send, "select")
     ensure_session_runner = partialmethod(_send, "ensure_runner")
     reload_global_hooks = partialmethod(_send, "reload_hooks")
     trigger_event = partialmethod(_send, "trigger_hook")
     tools_schema = partialmethod(_read, "schema")
-    apply_agent_permissions = partialmethod(_send, "apply_agent_permissions")
     set_tool_permission_controller = partialmethod(_send, "set_tool_permission_controller")
     ensure_deferred_components = partialmethod(_send, "ensure_deferred_components")
     create_session = partialmethod(_send, "create_session")
