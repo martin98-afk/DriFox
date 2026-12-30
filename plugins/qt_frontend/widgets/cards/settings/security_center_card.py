@@ -725,16 +725,15 @@ class SecurityCenterCard(QWidget):
             combo.setCurrentIndex(idx)
 
     def _on_approval_changed(self, *_):
-        self._cfg.set(
-            "approval",
-            {
-                "mode": self.approval_mode_combo.currentData() or "manual",
-                "timeout_sec": int(self.approval_timeout_spin.value()),
-                "timeout_action": self.approval_timeout_action_combo.currentData() or "deny",
-                "ai_model": self.approval_model_combo.currentData() or "",
-            },
+        from ....dependencies import security_settings
+
+        security_settings.set_approval(
+            self._cfg,
+            mode=self.approval_mode_combo.currentData() or "manual",
+            timeout_sec=int(self.approval_timeout_spin.value()),
+            timeout_action=self.approval_timeout_action_combo.currentData() or "deny",
+            ai_model=self.approval_model_combo.currentData() or "",
         )
-        self._cfg.save()
         self._sync_approval_ui()
 
     def _sync_approval_ui(self):
@@ -975,20 +974,9 @@ class SecurityCenterCard(QWidget):
 
     @staticmethod
     def _deleted_dir_stats() -> tuple:
-        """返回 (文件数, 总字节)；目录不存在返回 (0, 0)"""
-        from ....dependencies import base_paths
+        from ....dependencies import security_settings
 
-        d = base_paths.get_app_data_dir() / "backups" / "deletes"
-        if not d.exists():
-            return (0, 0)
-        files = [f for f in d.rglob("*") if f.is_file()]
-        total = 0
-        for f in files:
-            try:
-                total += f.stat().st_size
-            except OSError:
-                continue
-        return (len(files), total)
+        return security_settings.snapshot_stats()
 
     def _refresh_snapshot_stats(self) -> None:
         """异步统计删除备份体积；先占位，完成后信号回填（禁止主线程 rglob）"""
@@ -1037,11 +1025,9 @@ class SecurityCenterCard(QWidget):
             logger.warning(f"[SecurityCenter] 快照清空确认框不可用，已放弃: {e}")
             return
         try:
-            import shutil
+            from ....dependencies import security_settings
 
-            d = self._snapshot_dir()
-            if d.exists():
-                shutil.rmtree(d, ignore_errors=True)
+            security_settings.clear_snapshots()
             logger.info(f"[SecurityCenter] 已清空删除类备份（{count} 项）")
             # 立即同步置空态（不等后台重统计回填），再触发后台刷新文案
             self._snapshot_cache = (0, 0)
@@ -1052,9 +1038,9 @@ class SecurityCenterCard(QWidget):
 
     @staticmethod
     def _snapshot_dir():
-        from ....dependencies import base_paths
+        from ....dependencies import security_settings
 
-        return base_paths.get_app_data_dir() / "backups" / "deletes"
+        return security_settings.snapshot_dir()
 
     @staticmethod
     def _open_path_in_explorer(path) -> None:
@@ -1145,10 +1131,9 @@ class SecurityCenterCard(QWidget):
         self.backend_status.setVisible(bool(status))
 
     def _set_execution_mode(self, mode):
-        if mode != "off":
-            self._cfg.set("os_sandbox.level", mode)
-        self._cfg.set("os_sandbox.enabled", mode != "off")
-        self._cfg.save()
+        from ....dependencies import security_settings
+
+        security_settings.set_execution_mode(self._cfg, mode)
         self._refresh_os_status()
         self._refresh_status()
 

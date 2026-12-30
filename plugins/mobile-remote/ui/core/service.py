@@ -290,7 +290,9 @@ class RemoteService:
                     self._projects_until = now + 10
                 snap["project"] = self._projects[sid]
             if row["permission_id"]:
-                pending["permission"] = permission_snapshot(chosen_window, row["session_id"], row["permission_id"])
+                pending["permission"] = permission_snapshot(
+                    chosen_window, row["session_id"], row["permission_id"], row.get("request_id", "")
+                )
             elif row["question_id"] or row.get("state") == "question":
                 question = question_snapshot(chosen_window, row["session_id"])
                 cid = str(question.get("tool_call_id") or question.get("call_id") or row["question_id"])

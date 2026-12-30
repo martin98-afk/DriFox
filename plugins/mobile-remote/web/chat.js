@@ -396,7 +396,9 @@ function renderPending(pending, win) {
   box.replaceChildren();
   box.scrollTop = 0;
   const perm = pending.permission;
-  if (win?.permission_id && perm && Object.keys(perm).length) {
+  if (win?.permission_id && perm?.reviewing) {
+    box.append(node('p','AI 正在审核这次工具调用。如需你确认，审批卡会在这里出现。'));
+  } else if (win?.permission_id && perm && Object.keys(perm).length) {
     const actions = node('div', null, 'actions');
     const toolName = perm.name || perm.tool_name || perm.function?.name || '工具';
     const details = node('details');
@@ -406,6 +408,7 @@ function renderPending(pending, win) {
     const heading = node('h3','允许调用「' + toolName + '」？');
     heading.prepend(icon('shield'));
     box.append(heading);
+    if (perm.review_note) box.append(node('p', perm.review_note));
     if (perm.workdir) box.append(node('small', '工作目录 · ' + perm.workdir));
     if (command) box.append(node('pre', String(command), 'preview'));
     else details.open = true;

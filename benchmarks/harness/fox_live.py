@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from typing import cast
 from unittest.mock import patch
 
+from benchmarks.harness.reference_driver import install_reference
 from tools.eol_guard import write_text_keep_eol as write
 
 MODEL = "iceman-contributor-free"
@@ -476,6 +477,7 @@ def run_once(case, seed, driver, key, *, series=None):
         base = Path(tmp).resolve()
         for folder in ("home", "data", "work"):
             (base / folder).mkdir()
+        install_reference(base / "data")
         archive = base / "data/plugin_data/fox-runtime/runs.sqlite3"
         prior = base / "previous.sqlite3"
         if series and driver == "fox-runtime" and prior.exists():
@@ -588,7 +590,7 @@ def main():
 
 
 def measure(args, key, series):
-    drivers = ("builtin", "fox-runtime")
+    drivers = ("benchmark-reference", "fox-runtime")
     rows = []
     for i, seed in enumerate(args.seeds):
         for j, case in enumerate(args.cases):

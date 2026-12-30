@@ -37,6 +37,7 @@
     "service.history-manager:history",
     "session.history",
     "conversation.activity",
+    "session.interaction",
     "permission.control",
     "question.control",
     "stream.subscribe",

@@ -155,7 +155,11 @@ class ConversationExecutor:
             from ...registries.agent_runtime_registry import resolve_runtime
 
             selected = getattr(self._config, "agent_runtime", "")
-            worker.agent_runtime = resolve_runtime(session, override=selected) if selected else resolve_runtime(session)
+            try:
+                worker.agent_runtime = resolve_runtime(session, override=selected) if selected else resolve_runtime(session)
+            except RuntimeError as exc:
+                # 让工作线程走正常的错误终态，避免在创建 worker 时中断会话的清理流程。
+                worker._runtime_start_error = str(exc)
             worker.runtime_isolated = bool(getattr(self._config, "isolated_runtime", False))
             worker.runtime_temporary = worker.runtime_isolated or bool(getattr(session, "is_temp", False))
         self._current_worker = worker

@@ -2607,7 +2607,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             "message_identity": ("消息与输入", "消息身份行", ""),
             "visual_preference": ("消息与输入", "可视化倾向", "截图 录屏 图片 视频 预览 成果 文字汇报"),
             "qt_renderer": ("消息与输入", "纯 Qt 消息渲染（实验）", "纯 Qt 消息渲染"),
-            "agent_runtime": ("消息与输入", "主智能体运行时", "Agent Runtime Fox 内置 引擎"),
+            "agent_runtime": ("消息与输入", "主智能体运行时", "Agent Runtime 引擎"),
             "busy_enter": (
                 "消息与输入",
                 "繁忙时 Enter 键行为",
@@ -3551,11 +3551,16 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
     def _runtime_options(self):
         from ....dependencies import agent_runtimes
 
-        options = agent_runtimes.runtime_options()
-        saved = self.cfg.llm_agent_runtime.value
-        if saved and saved not in {item["value"] for item in options}:
-            options.append({"value": saved, "label": "运行时不可用 · 暂用内置"})
-        return options
+        state = agent_runtimes.selection(self.cfg.llm_agent_runtime.value)
+        return [{"value": value, "label": label} for value, label in state["labels"].items()]
+
+    def _refresh_runtime_options(self):
+        page = self.__dict__.get("commonWebSection")
+        if page is not None:
+            options = self._runtime_options()
+            if options != self._agent_runtime_options:
+                self._agent_runtime_options = options
+                page.set_options("agent_runtime", options)
 
     def _build_common_page(self):
         """通用设置页：项目目录 / 启动 / 消息输入 / 通知（Servo 渲染）"""
@@ -3733,7 +3738,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         for key, attr in self._COMMON_ITEMS.items():
             if item is getattr(self.cfg, attr):
                 unsupported = sys.platform != "win32" and key in ("auto_start", "lock_screen_remote")
-                self._sync_common_value(key, False if unsupported else item.value)
+                self._sync_common_value(key, self._common_values()[key] if key == "agent_runtime" else (False if unsupported else item.value))
                 return
         self._sync_common_value("workspaces_dir", self._common_values()["workspaces_dir"])
 
@@ -3748,6 +3753,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
         override = str(self.cfg.default_workspaces_dir.value or "").strip()
         values = {key: getattr(self.cfg, attr).value for key, attr in self._COMMON_ITEMS.items()}
+        from ....dependencies import agent_runtimes
+        values["agent_runtime"] = agent_runtimes.normalize_id(values["agent_runtime"], global_choice=True)
         values["workspaces_dir"] = str(base_paths.get_default_workspaces_dir(override))
         if sys.platform != "win32":
             values.update(lock_screen_remote=False, auto_start=False)
@@ -3761,8 +3768,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         if key == "agent_runtime":
             from ....dependencies import agent_runtimes
 
-            if value not in {item["value"] for item in agent_runtimes.runtime_options()}:
-                self._sync_common_value(key, old)
+            if not agent_runtimes.selectable(value):
+                self._sync_common_value(key, self._common_values()[key])
                 return
         if not item.validator.validate(value) or (
             sys.platform != "win32" and key in ("auto_start", "lock_screen_remote")
@@ -4206,9 +4213,9 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                 "type": "number",
                 "key": "approval_timeout",
                 "title": "超时时间",
-                "desc": "等待审批的最长秒数",
-                "min": 5,
-                "max": 3600,
+                "desc": "等待审批的最长秒数，0 表示持续等待",
+                "min": 0,
+                "max": 86400,
                 "step": 5,
                 "unit": "秒",
             },
@@ -4395,7 +4402,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         for provider, models in tree:
             for model, _is_default in models:
                 options.append(
-                    {"value": f"{provider}|{model}", "label": f"{provider} · {model}"}
+                    {"value": f"{provider}:{model}", "label": f"{provider} · {model}"}
                 )
         return options
 
@@ -4405,7 +4412,9 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         def entries(dotted: str) -> list:
             return list(cfg.get(dotted) or [])
 
-        approval = cfg.get("approval") or {}
+        from ....dependencies import sandbox
+
+        approval = sandbox.read_approval_policy(cfg)
         return {
             "windows_file_access": str(cfg.get("windows_file_access") or "off"),
             "os_level": str(cfg.get("os_sandbox.level") or "off")
@@ -4425,7 +4434,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             "sys_tools_bypass": bool(cfg.get("sys_tools_bypass")),
             "approval_mode": str(approval.get("mode") or "manual"),
             "approval_model": str(approval.get("ai_model") or ""),
-            "approval_timeout": int(approval.get("timeout_sec") or 60),
+            "approval_timeout": approval["timeout_sec"],
             "approval_action": str(approval.get("timeout_action") or "deny"),
             "trash_enabled": bool(cfg.get("delete.trash_enabled")),
             "delete_exempt": entries("delete.exempt_paths"),
@@ -4473,10 +4482,9 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
         def approval_writer(field: str, cast=str):
             def _write(raw: str) -> None:
-                payload = dict(cfg.get("approval") or {})
-                payload[field] = cast(raw)
-                cfg.set("approval", payload)
-                cfg.save()
+                from ....dependencies import security_settings
+
+                security_settings.set_approval(cfg, **{field: cast(raw)})
 
             return _write
 
@@ -4522,27 +4530,17 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         }
 
     def _write_os_level(self, raw: str) -> None:
-        cfg = self._sandbox_cfg()
-        mode = str(raw)
-        if mode != "off":
-            cfg.set("os_sandbox.level", mode)
-        cfg.set("os_sandbox.enabled", mode != "off")
-        cfg.save()
+        from ....dependencies import security_settings
+
+        security_settings.set_execution_mode(self._sandbox_cfg(), raw)
 
     def _on_sandbox_switch(self, enabled: bool) -> None:
-        """沙箱总开关：联动徽章，关闭时同步关掉依赖它的子项"""
+        """同步状态徽章。关闭总开关时保留用户的保护偏好。"""
         section = getattr(self, "securityWebSection", None)
         if section is not None:
             section.set_badge(
                 "sandbox_state", "已开启" if enabled else "已关闭", "ok" if enabled else "off"
             )
-        if enabled:
-            return
-        cfg = self._sandbox_cfg()
-        for dotted in ("network.enabled", "delete_protection"):
-            if cfg.get(dotted):
-                cfg.set(dotted, False)
-        cfg.save()
 
     @staticmethod
     def _open_in_explorer(path) -> None:
@@ -4571,9 +4569,9 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         start_cleanup(self, int(self._sandbox_cfg().get("backup_limit_mb") or 0))
 
     def _open_snapshot_dir(self) -> None:
-        from ....dependencies import base_paths
+        from ....dependencies import security_settings
 
-        self._open_in_explorer(base_paths.get_app_data_dir() / "backups" / "deletes")
+        self._open_in_explorer(security_settings.snapshot_dir())
 
     def _clear_snapshots(self) -> None:
         """清空删除类备份：破坏性操作，二次确认后才删
@@ -4581,12 +4579,10 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         不在这里 rglob 统计数量：2026-10-25 有过主线程遍历大目录把设置面板
         冻死的先例，确认文案就不带具体条数了。
         """
-        import shutil
-
-        from ....dependencies import base_paths
+        from ....dependencies import security_settings
         from ...common_dialogs import ConfirmDialog
 
-        target = base_paths.get_app_data_dir() / "backups" / "deletes"
+        target = security_settings.snapshot_dir()
         if not target.exists():
             return
         try:
@@ -4601,7 +4597,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             logger.warning(f"[LLMSettingsCard] 快照清空确认框不可用，已放弃: {e}")
             return
         try:
-            shutil.rmtree(target, ignore_errors=True)
+            security_settings.clear_snapshots()
             logger.info("[LLMSettingsCard] 已清空删除类备份")
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[LLMSettingsCard] 清空快照失败: {e}")
@@ -5547,6 +5543,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             self._plugin_refresh_pending = True
             return
         try:
+            self._refresh_runtime_options()
             # 热重载会销毁旧控件。仅恢复仍在高亮的当前配置项，不重放已离开的跳转。
             from PyQt5 import sip
 
@@ -6105,11 +6102,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             self.llmProviderCard._refresh_items()
         self._pages_stack.setCurrentWidget(self._ensure_page_container(tab_id))
         self._sync_page_column_width()
-        if tab_id == "common" and getattr(self, "commonWebSection", None) is not None:
-            options = self._runtime_options()
-            if options != self._agent_runtime_options:
-                self._agent_runtime_options = options
-                self.commonWebSection.set_options("agent_runtime", options)
+        if tab_id == "common":
+            self._refresh_runtime_options()
         # 首次进入由下方懒建页面时读取选项。只有已建好的页面才需要补齐插件变化。
         if tab_id == "appearance" and "appearance" in self._page_ready:
             from ....startup_animation import animation_options
@@ -7142,6 +7136,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         # 订阅热重载广播（放这里而非 __init__：避免过早拉起 PluginHostService，
         # 后者会连带全量加载智能体 + 启动文件监听，实测约 330ms）
         self._ensure_hot_reload_connected()
+        if self.__dict__.get("_current_tab") == "common":
+            self._refresh_runtime_options()
         # 重新打开设置卡时恢复正常导航（全宽模式不跨开关保留，分页不动）
         if self.__dict__.get("_fullwindow_mode", False):
             self._apply_fullwidth_mode(self.__dict__.get("_current_tab", "personal"))

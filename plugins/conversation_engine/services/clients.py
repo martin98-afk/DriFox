@@ -15,6 +15,7 @@ from ..core.modelmeta.selection import ModelSelection
 
 _COMMANDS = {
     "set_tool_permission_controller": ChatBackend.set_tool_permission_controller,
+    "apply_agent_permissions": ChatBackend.apply_agent_permissions,
     "ensure_deferred_components": ChatBackend.ensure_deferred_components,
     "create_session": ChatBackend.create_session,
     "create_detached_session": ChatBackend.create_detached_session,
@@ -56,6 +57,7 @@ _READS = {
     "get_primary_agents": ChatBackend.get_primary_agents,
     "get_agent": ChatBackend.get_agent,
     "session_snapshot": ChatBackend.session_snapshot,
+    "approval_state": ChatBackend.approval_state,
     "session_removal_busy": ChatBackend.session_removal_busy,
     "get_session_project": ChatBackend.get_session_project,
     "get_session_workdir": ChatBackend.get_session_workdir,

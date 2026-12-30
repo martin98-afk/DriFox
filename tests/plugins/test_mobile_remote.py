@@ -705,6 +705,10 @@ def test_background_request_requires_matching_session_run_and_call(kind, remote,
     assert result["windows"][1][kind + "_id"] == "call"
     if kind == "permission":
         assert result["pending"]["unavailable"] == "focus"
+        caps["session.interaction"] = lambda *a, **k: {"handled_by": "review"}
+        reviewing = request("/api/state?session_id=b")["pending"]
+        assert reviewing == {"permission": {"reviewing": True}}
+        del caps["session.interaction"]
         caps["permission.control"]["snapshot"] = lambda *args: {"tool_name": "edit"}
         assert request("/api/state?session_id=b")["pending"]["permission"]["tool_name"] == "edit"
     else:
@@ -720,6 +724,45 @@ def test_background_request_requires_matching_session_run_and_call(kind, remote,
         if kind == "permission"
         else [("稍后", {"window_id": "w", "session_id": "b", "call_id": "call"})]
     )
+
+
+@pytest.mark.parametrize("kind", ["permission", "question"])
+def test_remote_uses_session_protocol_without_desktop_cards(kind, remote, monkeypatch):
+    state = dict(session_id="bg", request_id="run", running=True, pending=dict(type=kind + "_requested", call_id="c"))
+    received = []
+
+    def control(action, *, window_id, session_id, request_id, call_id, decision, text):
+        assert (window_id, session_id) == ("client", "bg")
+        if action == "pending":
+            return dict(
+                state["pending"], questions=[{"question": "何时"}], tool_name="read", arguments={"path": "demo"}
+            )
+        received.append((request_id, call_id, decision, text))
+        return {"accepted": request_id == "run" and call_id == "c"}
+
+    caps = {
+        "conversation.activity": {
+            "sessions": lambda: [dict(window_id="client", session_id="shown", state="idle")],
+            "states": lambda: {"bg": "question"},
+        },
+        "session.list": lambda **kw: [{"session_id": "bg"}],
+        "session.read": lambda w, s, runtime_only=False: state if runtime_only else dict(session_id=s, messages=[]),
+        "session.interaction": control,
+    }
+
+    def lookup(name):
+        assert name not in ("permission.control", "question.control")
+        return caps.get(name)
+
+    monkeypatch.setattr(bridge, "_cap", lookup)
+    request = remote[1]
+    pending = request("/api/state?session_id=bg&view=chat")["pending"]
+    assert pending[kind]["call_id"] == "c"
+    target = dict(window_id="client", session_id="bg", request_id="run", call_id="c", text="今天", decision="deny")
+    assert not request("/api/" + kind, dict(target, request_id="old"))["ok"]
+    assert request("/api/" + kind, target)["ok"]
+    expected = ("deny", "") if kind == "permission" else ("answer", "今天")
+    assert received == [("old", "c", *expected), ("run", "c", *expected)]
 
 
 def test_tunnel_stop_discards_late_probe(monkeypatch):

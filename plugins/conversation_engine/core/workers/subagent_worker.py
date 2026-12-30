@@ -818,7 +818,7 @@ class SubAgentExecutor(dispatch.Worker):
         window = ContextWindow(llm_config)
 
         from ...contracts.agent_runtime import AgentStep, AgentTurn
-        from ...registries.agent_runtime_registry import BUILTIN
+        from ...registries.agent_runtime_registry import resolve_runtime
         from . import runtime_audit
 
         tool_calls = []
@@ -988,15 +988,16 @@ class SubAgentExecutor(dispatch.Worker):
             str(getattr(self, "_task_session_id", "") or ""), infer, execute_tools, finish, lambda: self._is_cancelled,
             temporary=getattr(self, "_runtime_temporary", True), turn_id=self.task_id,
         )
-        drive = getattr(self, "_child_driver", None)
+        driver = getattr(self, "_runtime_driver", None) or resolve_runtime(None)
+        drive = getattr(driver, "run_child", None)
         grant = getattr(self, "_runtime_grant", None)
-        # 内置子任务也要隔离父线程可能传下来的观察器。
+        # 子任务要隔离父线程可能传下来的观察器。
         token = runtime_audit.active_turn.set(turn)
         try:
             if drive and grant:
                 drive(turn, grant)
             else:
-                BUILTIN.run(turn)
+                driver.run(turn)
             if not turn.done and not turn.cancelled:
                 raise RuntimeError("子代理运行时提前退出")
             return response_content
@@ -1912,7 +1913,7 @@ class SubAgentExecutor(dispatch.Worker):
         get_session = getattr(backend, "get_current_session", None)
         session = get_session(sid) if sid and callable(get_session) else None
         driver = resolve_runtime(session)
-        self._child_driver = getattr(driver, "run_child", None)
+        self._runtime_driver = driver
         self._runtime_temporary = session is None or bool(getattr(session, "is_temp", False))
         factory = getattr(driver, "delegate", None)
         if callable(factory):

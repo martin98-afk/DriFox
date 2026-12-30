@@ -438,20 +438,22 @@ class UIEngine(BaseEngine):
         """批准工具权限请求（转发给 Worker）"""
         worker = getattr(self._conversation_executor, "_current_worker", None)
         if worker:
-            worker.approve_permission(tool_call_id, auto_allow, session_allow)
+            return worker.approve_permission(tool_call_id, auto_allow, session_allow)
         else:
             # 流已结束（executor 置 worker=None）或 _current_worker 被摘除时，
             # 原实现静默 return；显式告警让"点了没反应"可排障（S4）
             logger.warning(f"[Permission] 无法投递 approve：worker 不存在 id={tool_call_id}")
+            return False
 
     def deny_tool_permission(self, tool_call_id: str, reason: str = ""):
         worker = getattr(self._conversation_executor, "_current_worker", None)
         if worker:
-            worker.deny_permission(tool_call_id, reason)
+            return worker.deny_permission(tool_call_id, reason)
         else:
             logger.warning(f"[Permission] 无法投递 deny：worker 不存在 id={tool_call_id}")
+            return False
 
-    def decide_tool_permission(self, tool_call_id: str, decision: str, remember: str = "", reason: str = "") -> None:
+    def decide_tool_permission(self, tool_call_id: str, decision: str, remember: str = "", reason: str = "") -> bool:
         """结构化审批决策回传（替代文本标签反解析）。
 
         - decision="allow" + remember="tool"    → 仅当前工具调用放行（不写缓存）
@@ -461,13 +463,12 @@ class UIEngine(BaseEngine):
         非法 decision 一律按 deny 处理（安全默认：不因参数异常而放行）。
         """
         if decision == "allow":
-            self.approve_tool_permission(
+            return self.approve_tool_permission(
                 tool_call_id,
                 auto_allow=(remember == "round"),
                 session_allow=(remember == "session"),
             )
-        else:
-            self.deny_tool_permission(tool_call_id, reason)
+        return self.deny_tool_permission(tool_call_id, reason)
 
     # ========== 回调管理 ==========
 

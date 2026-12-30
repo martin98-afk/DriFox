@@ -221,9 +221,9 @@ def test_explicit_parent_choice_for_members_and_children(runtime, services, monk
     session = NS(metadata={"agent_runtime": runtime}, is_temp=False)
     team = NS(get_leader_window_id=lambda run_id: "", origin_session=lambda run_id: "parent")
     backend = NS(get_current_session=lambda sid: session if sid == "parent" else None)
-    assert _mw_team_runtime(team, backend, "run") == runtime
+    assert _mw_team_runtime(team, backend, "run") == NAME
     team.get_leader_window_id = lambda run_id: "leader"
-    assert _mw_team_runtime(team, backend, "run", "parent") == runtime
+    assert _mw_team_runtime(team, backend, "run", "parent") == NAME
     assert _mw_team_runtime(team, backend, "run") == ""
     child = SubAgentExecutor("t", "role", "task", {}, None, tool_executor=NS(_backend=backend))
     child._task_session_id = "parent"
@@ -236,7 +236,7 @@ def test_explicit_parent_choice_for_members_and_children(runtime, services, monk
     assert child._execute_agent_loop([], [], {}) == "正文"
     assert [c.args[0] for c in hook.call_args_list] == ["PreAssistantMessage", "PostAssistantMessage"]
     row = pool[PREFIX + "summary"]("parent", task_id="t")
-    assert bool(row) == (runtime == NAME)
+    assert row
     if row:
         assert row["steps"] == 1
         assert isinstance(child._runtime_grant, DelegatedLease)

@@ -650,9 +650,9 @@ class OpenAIChatWorker(dispatch.Worker):
             initial_compaction_cache=initial_compaction_cache,
         )
         self._sync_state_from_state()  # 同步到旧属性名（向后兼容）
-        # 拒绝理由（结构化审批回传）：deny_permission 写入、_check_permission 读取后随结果下发。
-        # 属于单次审批的瞬时值，不进 ChatWorkerState（无需跨 sync 边界持久化）。
-        self._permission_deny_reason = ""
+        from fox_runtime.approval import ApprovalBroker
+
+        self._approval_broker = ApprovalBroker()
         # 待审批调用的 AI 审核上下文（_build_approval_context 写入，宿主经
         # get_current_worker() 读取）。默认 None = 无上下文，prompt 退回原形态。
         self._approval_context: Optional[Dict[str, Any]] = None
@@ -908,9 +908,6 @@ class OpenAIChatWorker(dispatch.Worker):
         self._question_pending = s.permission.pending_question
         self._pending_answer = s.permission.pending_answer
         self._answer_event = s.permission.answer_event
-        self._permission_pending = s.permission.pending_permission
-        self._permission_approved = s.permission.permission_approved
-        self._permission_event = s.permission.permission_event  # P5：授权等待 Event 化
         self._permission_cache = s.permission_cache
         self._previewed_tool_call_ids = s.tool_call.previewed_ids
         self._current_tool_calls = s.tool_call.current_calls
@@ -2222,10 +2219,8 @@ class OpenAIChatWorker(dispatch.Worker):
         # 通过 if self._is_cancelled: return 提前返回，不访问 _question_pending。
         # 若此处清除 _question_pending，可能和 cleanup() 重置 _is_cancelled
         # 形成竞态：worker 读到 _is_cancelled=False 但 _question_pending=None 导致崩溃。
-        if self._permission_pending:
-            self._permission_pending = None
-            self._state.permission.pending_permission = None
-            self._permission_event.set()  # P5：取消时唤醒授权等待循环
+        for request in self._approval_broker.pending():
+            self._approval_broker.cancel(request.request_id)
 
         # 🛡️ 请求后台任务协作式中断
         # 设置 isInterruptionRequested() 标志供 run() 检查，
@@ -2716,6 +2711,8 @@ class OpenAIChatWorker(dispatch.Worker):
         彻底清理 worker 的所有缓存数据，防止内存泄漏。
         应该在对话结束后调用。
         """
+        for request in self._approval_broker.pending():
+            self._approval_broker.cancel(request.request_id)
         # worker 退出后不再复用压缩检查点和投影副本。
         self.__dict__.pop("_request_context", None)
         self._partial_content_backup = None
@@ -2734,7 +2731,6 @@ class OpenAIChatWorker(dispatch.Worker):
         # 清理问题/回答状态
         self._pending_answer = None
         self._question_pending = None
-        self._permission_deny_reason = ""
 
         # 清理会话缓存
         self._current_session_messages = []
@@ -3067,35 +3063,20 @@ class OpenAIChatWorker(dispatch.Worker):
         else:
             self._permission_cache.deny(tool_name)
 
+    @property
+    def _permission_pending(self):
+        requests = self._approval_broker.pending()
+        if not requests:
+            return None
+        request = requests[0]
+        return {"tool_call_id": request.request_id, "tool_name": request.tool_name, "arguments": request.arguments}
+
     def approve_permission(self, tool_call_id: str, auto_allow: bool = False, session_allow: bool = False):
-        if self._permission_pending and self._permission_pending.get("tool_call_id") == tool_call_id:
-            tool_name = self._permission_pending.get("tool_name", "")
-            if auto_allow:
-                self._permission_cache.allow_round(tool_name)
-            if session_allow:
-                self._permission_cache.allow_session(tool_name)
-            self._permission_approved = True
-            self._permission_pending = None
-            self._permission_event.set()  # P5：唤醒等待循环
-        else:
-            # id 不匹配时原实现静默不改状态 → 与等待循环组合成"永久阻塞"，
-            # 且日志无任何证据。显式告警让该失败模式可观测（S2）
-            logger.warning(
-                f"[Permission] approve 决策被丢弃：id 不匹配 got={tool_call_id} "
-                f"expected={(self._permission_pending or {}).get('tool_call_id')}"
-            )
+        remember = "session" if session_allow else "round" if auto_allow else ""
+        return self._approval_broker.resolve(tool_call_id, "allow", remember=remember)
 
     def deny_permission(self, tool_call_id: str, reason: str = ""):
-        if self._permission_pending and self._permission_pending.get("tool_call_id") == tool_call_id:
-            self._permission_approved = False
-            self._permission_deny_reason = reason or ""
-            self._permission_pending = None
-            self._permission_event.set()  # P5：唤醒等待循环
-        else:
-            logger.warning(
-                f"[Permission] deny 决策被丢弃：id 不匹配 got={tool_call_id} "
-                f"expected={(self._permission_pending or {}).get('tool_call_id')}"
-            )
+        return self._approval_broker.resolve(tool_call_id, "deny", reason=reason or "")
 
     def _agent_step(self, has_tools: bool, context_tokens: int):
         """只投影调用标识和用量数字，避免把可变的供应商详情或原始工具参数交给插件。"""
@@ -3112,18 +3093,20 @@ class OpenAIChatWorker(dispatch.Worker):
 
     def _drive_agent_runtime(self, turn) -> None:
         """插件只拥有本轮驱动权。中途异常交给 run 保存部分回复，绝不重试整个回合。"""
-        from ...registries.agent_runtime_registry import BUILTIN
+        from ...registries.agent_runtime_registry import DEFAULT_RUNTIME, resolve_runtime
 
         if getattr(self, "_agent_turn", None) is not None:
             raise RuntimeError("同一工作线程已有运行中的主对话")
-        runtime = getattr(self, "agent_runtime", None) or BUILTIN
+        runtime = getattr(self, "agent_runtime", None) or resolve_runtime(None, override=DEFAULT_RUNTIME)
         self._agent_turn = turn
         self._runtime_strategy = None
         from .runtime_audit import active_turn
 
-        token = active_turn.set(turn) if runtime is not BUILTIN else None
+        token = active_turn.set(turn)
         try:
+            logger.info(f"[AgentRuntime] start driver={runtime.id} session={turn.session_id[:12]}")
             runtime.run(turn)
+            logger.info(f"[AgentRuntime] exit driver={runtime.id} session={turn.session_id[:12]} steps={turn.steps}")
             if not turn.done and not turn.cancelled:
                 raise RuntimeError(f"运行时 {runtime.id} 在回合结束前退出")
         except Exception:
@@ -3132,8 +3115,7 @@ class OpenAIChatWorker(dispatch.Worker):
             # 完成回调已发出。插件退出时的错误不能再次落库或触发第二个终态。
             logger.exception(f"[AgentRuntime] {runtime.id} 在回合结算后退出异常")
         finally:
-            if token is not None:
-                active_turn.reset(token)
+            active_turn.reset(token)
             self._agent_turn = None
             self._runtime_strategy = None
             turn.close()
@@ -3152,6 +3134,8 @@ class OpenAIChatWorker(dispatch.Worker):
             if self._session_events.rejected:
                 self._emit_with_callback("finished_with_content", self.finished_with_content, "")
                 return
+            if error := getattr(self, "_runtime_start_error", ""):
+                raise RuntimeError(error)
             current_messages = self.messages.copy()
             current_session_messages = list(self.session_messages)
             self._current_session_messages = list(current_session_messages)
@@ -3987,7 +3971,7 @@ class OpenAIChatWorker(dispatch.Worker):
             self._drive_agent_runtime(
                 AgentTurn(
                     self.session_id, infer, execute_tools, finish, lambda: self._is_cancelled,
-                    temporary=getattr(self, "runtime_temporary", False),
+                    temporary=getattr(self, "runtime_temporary", True),
                     turn_id=next((str(m["_turn_id"]) for m in reversed(current_session_messages)
                                   if m.get("role") == "user" and m.get("_turn_id")), ""),
                 )
@@ -6399,7 +6383,8 @@ class OpenAIChatWorker(dispatch.Worker):
                         context=self._approval_context,
                     )
                     if review is None:
-                        if not self._wait_frontend_permission(tool_call_id, tool_name, arguments, deadline):
+                        human = self._wait_frontend_permission(tool_call_id, tool_name, arguments, deadline)
+                        if human is None:
                             return False
                     elif self._lifetime_expired():
                         return False
@@ -6414,10 +6399,7 @@ class OpenAIChatWorker(dispatch.Worker):
                     )
                     return False
 
-                approved, deny_reason = review if review is not None else (
-                    self._permission_approved, self._permission_deny_reason
-                )
-                self._permission_deny_reason = ""
+                approved, deny_reason = review if review is not None else human
                 if not approved:
                     deny_msg = (
                         f"Error: Team Leader 未批准本次工具调用。{deny_reason}"
@@ -6446,36 +6428,42 @@ class OpenAIChatWorker(dispatch.Worker):
         return True  # 允许执行
 
     def _wait_frontend_permission(self, tool_call_id, tool_name, arguments, deadline):
-        """普通会话和 Leader 走已有的人工/AI 审核，保留会话授权和取消语义。"""
-        self._permission_pending = {
-            "tool_call_id": tool_call_id,
-            "tool_name": tool_name,
-            "arguments": arguments,
-        }
-        self._permission_approved = False
-        self._permission_deny_reason = ""
-        self._permission_event.clear()
-        self._emit_with_callback(
-            "permission_approval_requested",
-            self.permission_approval_requested,
-            tool_call_id,
-            tool_name,
-            arguments,
-        )
-        while (
-            self._permission_pending is not None and not self._is_cancelled and not self._tool_execution_cancelled
-        ):
-            wait_s = 1.0 if deadline is None else min(1.0, deadline - time.monotonic())
-            if self._lifetime_expired():
-                self._permission_pending = None
-                return False
-            if wait_s <= 0:
-                self._permission_pending = None
-                raise TimeoutError(f"等待子工具 {tool_name} 审批超时")
-            if self._permission_event.wait(timeout=wait_s):
-                break
-            self._permission_event.clear()
-        return True
+        # 每个 worker 持有独立的 broker，工具审批在 _permission_serializer 内串行。
+        # 参数只保存在本地会话，运行时插件和审计端口仍只收到脱敏摘要。
+        from fox_runtime.approval import ApprovalRequest
+        from fox_runtime.ports import PermissionDecision
+
+        future = self._approval_broker.begin(ApprovalRequest(tool_call_id, tool_name, arguments, {}))
+        try:
+            if self._is_cancelled or self._tool_execution_cancelled:
+                return None
+            self._emit_with_callback(
+                "permission_approval_requested", self.permission_approval_requested, tool_call_id, tool_name, arguments
+            )
+            while not self._is_cancelled and not self._tool_execution_cancelled:
+                if self._lifetime_expired():
+                    return None
+                wait_s = 1.0 if deadline is None else min(1.0, deadline - time.monotonic())
+                if wait_s <= 0:
+                    raise TimeoutError(f"等待子工具 {tool_name} 审批超时")
+                try:
+                    reply = future.result(timeout=wait_s)
+                except concurrent.futures.CancelledError:
+                    return None
+                except TimeoutError:
+                    continue
+                if self._is_cancelled or self._tool_execution_cancelled:
+                    return None
+                if reply.decision is not PermissionDecision.ALLOW:
+                    return False, reply.reason
+                if reply.remember == "round":
+                    self._permission_cache.allow_round(tool_name)
+                elif reply.remember == "session":
+                    self._permission_cache.allow_session(tool_name)
+                return True, ""
+            return None
+        finally:
+            future.cancel()
 
     def _sandbox_verdict(self, tool_name, arguments):
         """沙箱判定；检查异常时拒绝本次调用。

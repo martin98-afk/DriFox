@@ -7,28 +7,11 @@ from typing import ClassVar
 from drifox_zero import turns
 from loguru import logger
 
-from ..contracts.agent_runtime import AgentRuntime, AgentTurn
+from ..contracts.agent_runtime import AgentRuntime
 from ..dependencies import base_settings, extensions_components
 
 
-class BuiltinRuntime:
-    id = "builtin"
-    label = "DriFox 内置"
-
-    @staticmethod
-    def run(turn: AgentTurn) -> None:
-        while not turn.cancelled:
-            step = turn.infer()
-            if step is None:
-                return
-            if step.kind == "tools":
-                if not turn.execute_tools():
-                    return
-            elif step.kind == "answer" and not turn.finish():
-                return
-
-
-BUILTIN = BuiltinRuntime()
+DEFAULT_RUNTIME = "fox-runtime"
 
 
 class AgentRuntimeRegistry:
@@ -48,7 +31,7 @@ class AgentRuntimeRegistry:
             return cls._instance
 
     def register(self, runtime: AgentRuntime, source: str = "") -> None:
-        if runtime.id == BUILTIN.id or not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", runtime.id):
+        if runtime.id == "builtin" or not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", runtime.id):
             raise ValueError(f"非法或保留的运行时标识 {runtime.id!r}")
         if not callable(runtime.run) or not isinstance(runtime.label, str) or not runtime.label.strip():
             raise ValueError("运行时必须声明 label 和 run(turn)")
@@ -62,35 +45,94 @@ class AgentRuntimeRegistry:
     @turns.reader
     def drivers(self) -> dict[str, AgentRuntime]:
         with self._lock:
-            return {BUILTIN.id: BUILTIN, **{k: v[0] for k, v in self._drivers.items()}}
+            return {k: v[0] for k, v in self._drivers.items()}
 
 
 def _available() -> dict[str, AgentRuntime]:
     try:
         extensions_components.warmup_component("agent_runtimes", wait_done=True)
     except KeyError as exc:
-        # 旧扩展宿主还没有 agent_runtimes 组件，保留用户选择供下一次加载。
-        logger.warning(f"[AgentRuntime] 运行时组件不可用，暂用内置运行时: {exc}")
-        return {BUILTIN.id: BUILTIN}
+        logger.warning(f"[AgentRuntime] 运行时组件未就绪: {exc}")
     return AgentRuntimeRegistry.get_instance().drivers()
+
+
+def normalize_id(value, *, global_choice=False) -> str:
+    choice = value if isinstance(value, str) else ""
+    if choice == "builtin" or (global_choice and not choice):
+        return DEFAULT_RUNTIME
+    return choice
+
+
+def session_choice(metadata) -> str:
+    return normalize_id(metadata.get("agent_runtime")) if isinstance(metadata, dict) else ""
+
+
+def _global_choice() -> str:
+    setting = getattr(base_settings(), "llm_agent_runtime", None)
+    return normalize_id(getattr(setting, "value", None), global_choice=True)
 
 
 def runtime_options() -> list[dict[str, str]]:
     return [{"value": driver.id, "label": driver.label} for driver in _available().values()]
 
 
+def selection(global_id, metadata=None) -> dict:
+    """供设置、会话和其他前端共用。保留缺席插件的选择，但不允许新选它。"""
+    labels = {row["value"]: row["label"] for row in runtime_options()}
+    global_id = normalize_id(global_id, global_choice=True)
+    fallback = labels.get(DEFAULT_RUNTIME)
+    missing = f"运行时不可用 · 暂用{fallback}" if fallback else "运行时不可用"
+    value = global_id
+    if metadata is not None:
+        value = session_choice(metadata)
+        labels = {"": f"跟随全局 · {labels.get(global_id, missing)}", **labels}
+    if value not in labels:
+        labels[value] = missing
+    return {"value": value, "labels": labels}
+
+
+def selectable(value) -> bool:
+    return isinstance(value, str) and value in _available()
+
+
+def inherit(metadata, choice, *, replace=False) -> None:
+    if not isinstance(metadata, dict):
+        return
+    selected = normalize_id(choice)
+    if selected:
+        metadata["agent_runtime"] = selected
+    elif replace:
+        metadata.pop("agent_runtime", None)
+
+
+def set_session_choice(session, session_id: str, value: str) -> bool:
+    if not session_id or getattr(session, "session_id", None) != session_id:
+        return False
+    if value != "" and not selectable(value):
+        raise ValueError("运行时不可用")
+    if session_choice(session.metadata) == value:
+        return False
+    inherit(session.metadata, value, replace=True)
+    return True
+
+
+def team_choice(manager, backend, run_id: str, origin: str = "") -> str:
+    if not run_id:
+        return ""
+    try:
+        source = origin or manager.get_leader_window_id(run_id=run_id) or manager.origin_session(run_id)
+        session = backend.get_current_session(source) if source else None
+        return session_choice(getattr(session, "metadata", None))
+    except (AttributeError, KeyError, TypeError):
+        return ""
+
+
 def resolve_runtime(session, *, override: str = "") -> AgentRuntime:
-    meta = getattr(session, "metadata", None)
-    selected = override or (meta.get("agent_runtime") if isinstance(meta, dict) else None)
-    if not selected:
-        # 基础服务可能因新增配置项需要重新装载，旧版没有这个设置。
-        setting = getattr(base_settings(), "llm_agent_runtime", None)
-        selected = (setting.value or setting.defaultValue) if setting is not None else BUILTIN.id
-    if not selected or selected == BUILTIN.id:
-        return BUILTIN
-    if isinstance(selected, str):
-        driver = _available().get(selected)
-        if driver is not None:
-            return driver
-    logger.warning(f"[AgentRuntime] {selected!r} 未加载，本轮使用内置运行时")
-    return BUILTIN
+    selected = normalize_id(override) or session_choice(getattr(session, "metadata", None)) or _global_choice()
+    drivers = _available()
+    if selected in drivers:
+        return drivers[selected]
+    if DEFAULT_RUNTIME in drivers:
+        logger.warning(f"[AgentRuntime] {selected!r} 未加载，本轮使用 {DEFAULT_RUNTIME}")
+        return drivers[DEFAULT_RUNTIME]
+    raise RuntimeError(f"运行时 {selected} 未加载，请启用 Fox Runtime 或选择可用的运行时插件")

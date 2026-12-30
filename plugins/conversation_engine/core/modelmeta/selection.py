@@ -75,6 +75,110 @@ def resolve_config(configs: dict, overrides: dict, config_id: str, model_name: s
     return config
 
 
+def provider_id(configs, name, aliases=None):
+    if not name or name in configs:
+        return name or None
+    if aliases and name in aliases and aliases[name] in configs:
+        return aliases[name]
+    for key in ("display_name", "provider_name"):
+        for cid, config in configs.items():
+            if config.get(key) == name:
+                return cid
+    return next(
+        (cid for cid, config in configs.items() if str(config.get("provider_name") or "").lower() == name.lower()),
+        None,
+    )
+
+
+def match_model(models, query):
+    query = query.lower()
+    for test in (str.__eq__, str.startswith):
+        for name in models or ():
+            if isinstance(name, str) and test(name.lower(), query):
+                return name
+    return None
+
+
+def _listed(config):
+    models = config.get("模型列表") or []
+    if isinstance(models, str):
+        try:
+            models = ast.literal_eval(models)
+        except (ValueError, SyntaxError):
+            return []
+    return models if isinstance(models, (list, tuple)) else []
+
+
+def model_belongs(configs, model, cid):
+    info = configs.get(cid)
+    if not model or not info:
+        return False
+    models = _listed(info)
+    return not models or info.get("模型名称") == model or model in models
+
+
+def history_target(configs, model, hint="", config_id=""):
+    if not model or not configs:
+        return None
+    if config_id and model_belongs(configs, model, config_id):
+        return config_id, model
+    cid = provider_id(configs, hint)
+    if cid and model_belongs(configs, model, cid):
+        return cid, model
+    # 动态供应商无列表时可以接受精确配置 ID，但不能据此推断历史来源。
+    matches = [
+        cid for cid, config in configs.items() if config.get("模型名称") == model or model in _listed(config)
+    ]
+    return (matches[0], model) if len(matches) == 1 else None
+
+
+def query_target(configs, current, query, capability_type="chat", *, profile=False):
+    """返回 (配置 ID, 模型名, 错误)。档案允许显式指定动态供应商未列出的模型。"""
+    value = str(query or "").strip()
+    if not value:
+        return None, None, None
+    name, sep, model = value.partition(":")
+    cid = provider_id(configs, name.strip())
+    model = model.strip()
+    if not cid:
+        if sep:
+            return None, None, ("未知供应商", f"未找到供应商: {name}")
+        if profile and (target := history_target(configs, value)):
+            cid, model = target
+        else:
+            cid, model = current, value
+    info = configs.get(cid)
+    if not info or info.get("capability_type", "chat") != capability_type:
+        return None, None, None
+    if not model:
+        return cid, info.get("模型名称") or "", None
+    models = provider_models(info, cid)
+    matched = match_model(models, model)
+    if not matched and not (profile and sep):
+        return None, None, ("模型不存在", f"未找到以「{model}」开头的模型，可用: {', '.join(models)}")
+    return cid, matched or model, None
+
+
+def provider_target(configs, current, current_model, provider, model):
+    cid = provider_id(configs, provider) if provider else current or next(iter(configs), "")
+    if cid not in configs:
+        return None
+    info = configs[cid]
+    if model:
+        return cid, match_model(provider_models(info, cid), model) or model
+    return cid, (current_model if cid == current else "") or info.get("模型名称", "")
+
+
+def finalize_config(config, model, values):
+    provider = str(config.get("provider_name") or "")
+    declared = {k: values[k] for k in model_capabilities.DECLARED_CAPABILITY_KEYS if k in values}
+    config = model_capabilities.apply_model_defaults(
+        dict(config, 模型名称=model), model, declared=declared, provider=provider
+    )
+    config.update(values)
+    return config
+
+
 class ContextWindow:
     """只跟踪本轮模型的窗口覆盖。流内固定连接、凭据和生成参数，续请求使用新窗口。"""
 
@@ -136,20 +240,7 @@ class ModelSelection:
         return provider_models(self._valid_configs.get(cid, {}), cid)
 
     def _resolve_service_provider(self, name):
-        if not name or name in self._valid_configs:
-            return name
-        for key in ("display_name", "provider_name"):
-            for cid, config in self._valid_configs.items():
-                if config.get(key) == name:
-                    return cid
-        return next(
-            (
-                cid
-                for cid, config in self._valid_configs.items()
-                if str(config.get("provider_name") or "").lower() == name.lower()
-            ),
-            None,
-        )
+        return provider_id(self._valid_configs, name)
 
     def _resolve_model_config_for(self, cid, model):
         return resolve_config(self._valid_configs, self.cfg.llm_model_overrides.value or {}, cid, model)
@@ -160,28 +251,10 @@ class ModelSelection:
             return {}
         return self._resolve_model_config_for(cid, self._current_model_name)
 
-    def _match(self, cid, query):
-        models = self._get_model_list_for_provider(cid)
-        query = query.lower()
-        for test in (str.__eq__, str.startswith):
-            for name in models:
-                if test(name.lower(), query):
-                    return name
-        return ""
-
     def _resolve_provider_config(self, provider="", model=""):
-        cid = self._resolve_service_provider(provider) if provider else self._current_provider_name
-        if cid not in self._valid_configs:
-            return {}
-        model = (self._match(cid, model) or model) if model else self._valid_configs[cid].get("模型名称", "")
-        return self._resolve_model_config_for(cid, model)
+        target = provider_target(self._valid_configs, self._current_provider_name, self._current_model_name, provider, model)
+        return self._resolve_model_config_for(*target) if target else {}
 
     def _resolve_model_config_by_query(self, query, *, show_error=False, capability_type="chat"):
-        name, sep, model = query.partition(":")
-        cid = self._resolve_service_provider(name)
-        if not cid and not sep:
-            cid, model = self._current_provider_name, query
-        if self._valid_configs.get(cid, {}).get("capability_type") != capability_type:
-            return None
-        matched = self._match(cid, model) if model else self._valid_configs[cid].get("模型名称")
-        return self._resolve_model_config_for(cid, matched) if matched else None
+        cid, model, _ = query_target(self._valid_configs, self._current_provider_name, query, capability_type)
+        return self._resolve_model_config_for(cid, model) if cid and model else None

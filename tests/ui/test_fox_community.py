@@ -171,5 +171,5 @@ def test_market_workers(community_plugins, monkeypatch, qtbot):
             results = []
             assert executor.execute(messages, model(), [], callbacks={"finished": results.append}, direct_signals=True)
             qtbot.waitUntil(lambda: bool(results) and not executor.is_streaming, timeout=8000)
-            assert results == ["ok"] and seen[-1] == (selected, True, True, hook)
+            assert results == ["ok"] and seen[-1] == ("fox-runtime", True, True, hook)
             executor.cleanup()

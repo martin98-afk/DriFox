@@ -178,7 +178,8 @@ def test_servo_session_runtime_is_immediate_and_separate_from_model(window, qtbo
         return results[0]
 
     try:
-        for value in ("fox-runtime", "builtin", ""):
+        assert "builtin" not in window._session_runtime_field()["labels"]
+        for value in ("fox-runtime", ""):
             label = js(f"""
                 const button = document.getElementById('pf_agent_runtime');
                 button.click();
@@ -187,7 +188,7 @@ def test_servo_session_runtime_is_immediate_and_separate_from_model(window, qtbo
             """)
             qtbot.waitUntil(lambda: session.metadata.get("agent_runtime", "") == value)
             assert label == window._session_runtime_field()["labels"][value]
-        assert window._save_current_session_to_history.call_count == 3
+        assert window._save_current_session_to_history.call_count == 2
         assert window.cfg.llm_agent_runtime.value == "builtin"
         window._set_session_runtime("test-b", "fox-runtime")
         assert session.metadata == {"model": {"model_name": "model"}}

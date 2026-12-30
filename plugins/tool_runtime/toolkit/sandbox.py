@@ -1855,6 +1855,9 @@ def read_approval_policy(cfg: Optional[SandboxConfig] = None) -> dict:
         timeout = 0
     timeout = max(0, min(timeout, APPROVAL_TIMEOUT_MAX_SEC))
     model = node.get("ai_model")
+    # 旧 Web 面板保存为 provider|model，原生面板与查询接口使用 provider:model。
+    if isinstance(model, str) and "|" in model and ":" not in model.partition("|")[0]:
+        model = model.replace("|", ":", 1)
     return {
         "mode": mode,
         "timeout_sec": timeout,

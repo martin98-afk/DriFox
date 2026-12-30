@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from unittest.mock import patch
 
 from tools import verify_zero_stream
+from benchmarks.harness.reference_driver import install_reference
 from tools.eol_guard import write_text_keep_eol
 from tools.fox_audit import runs
 from tools.verify_zero_reload import verify
@@ -20,10 +21,11 @@ def check(driver, *, scene="stream") -> dict:
     @contextmanager
     def configured(project, root, **kwargs):
         with loopback(project, root, **kwargs):
+            install_reference(root / "data")
             path = root / "data/app.config"
             cfg = json.loads(path.read_bytes())
             # 子任务专门检查单会话覆盖全局，且两个方向都要成立。
-            opposite = "builtin" if driver == "fox-runtime" else "fox-runtime"
+            opposite = "benchmark-reference" if driver == "fox-runtime" else "fox-runtime"
             if use_default:
                 cfg["LLM"].pop("AgentRuntime", None)
             else:
@@ -51,7 +53,7 @@ def check(driver, *, scene="stream") -> dict:
                 if scene == "team":
                     assert len({r["session"] for r in completed}) >= 4, "需要多个成员会话的运行证据"
             else:
-                assert not completed, "内置循环不应产生 Fox 审计"
+                assert not completed, "测试基准不应产生 Fox 审计"
 
     with patch.object(verify_zero_stream, "loopback", configured):
         result = verify(
@@ -88,7 +90,7 @@ if __name__ == "__main__":
     for mode in ("subagent", "context", "handoff", "team"):
         group.add_argument(f"--{mode}", dest="scene", action="store_const", const=mode, default="stream")
     args = parser.parse_args()
-    pair = [check(driver, scene=args.scene) for driver in ("builtin", "fox-runtime")]
+    pair = [check(driver, scene=args.scene) for driver in ("benchmark-reference", "fox-runtime")]
     fields = {
         "subagent": ("agent", "received"),
         "team": (
