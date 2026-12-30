@@ -217,8 +217,14 @@ def _session_read(host: Any):
             # 仅借阅此客户端持有的会话，不绑定前台、不创建 runner、不返回推理和审批载荷。
             if not want_sid or session_id != want_sid or not backend.owns_session(want_sid):
                 return {}
-            state = backend.bind_service().frontend_snapshot(want_sid)
+            service = backend.bind_service()
+            state = service.frontend_snapshot(want_sid)
             pending = state.get("pending") or {}
+            # 只读目标会话现有的工作线程，不能借用前台窗口的生成进度。
+            runner = service.runner_of(want_sid) if state["running"] else None
+            get_worker = getattr(getattr(runner, "engine", None), "get_current_worker", None)
+            worker = get_worker() if callable(get_worker) else None
+            count = getattr(worker, "pending_delivery_chars", 0)
             return {
                 "session_id": want_sid,
                 "running": state["running"],
@@ -226,6 +232,7 @@ def _session_read(host: Any):
                 "queued": state["queued"],
                 "pending": {key: pending.get(key) for key in ("type", "call_id")},
                 "text": (state.get("stream") or {}).get("text") or "",
+                "pending_chars": count if isinstance(count, int) and count > 0 else 0,
             }
 
         def load_extras(idxs: list) -> dict:

@@ -612,6 +612,40 @@ def test_authorized_state_etag_checked_only_after_auth(remote, monkeypatch):
         thread.join()
 
 
+def test_chat_recovers_stalled_body_and_reports_pending_delivery(remote, monkeypatch):
+    state = dict(session_id="a", request_id="r", running=True, text="", pending_chars=8, reasoning="私有")
+    caps = {
+        "conversation.activity": {"sessions": lambda: [dict(window_id="w", session_id="a", state="streaming")]},
+        "session.read": lambda w, s, runtime_only=False: state if runtime_only else dict(session_id=s, messages=[]),
+        "stream.subscribe": lambda *args: None,
+    }
+    monkeypatch.setattr(bridge, "_cap", caps.get)
+    svc, request = remote
+    chat = "/api/state?view=chat&session_id=a"
+    assert "live_part" not in request(chat)
+    first = request("/api/live?session_id=a&pending_chars=0")
+    assert first["pending_chars"] == 8 and not first["text"] and "私有" not in str(first)
+    cursor = first["cursor"]
+    state["pending_chars"] = 20
+    svc._sample(svc.live, svc.live.targets())
+    part = request(f"/api/live?session_id=a&cursor={cursor}&offset=0&pending_chars=8")
+    assert part["pending_chars"] == 20 and not part["text"] and part["cursor"] == cursor
+    state.update(text="通过🎉", pending_chars=0)
+    sync = chat + f"&sync_live=1&cursor={cursor}"
+    released = request(sync + "&offset=0")["live_part"]
+    assert released["text"] == "通过🎉" and released["pending_chars"] == 0
+    state["text"] += "后文"
+    recovered = request(sync + "&offset=3")["live_part"]
+    assert recovered["append"] and recovered["text"] == "后文"
+    assert not request(sync + "&offset=-1")["ok"]
+    assert not request("/api/live?session_id=a&pending_chars=-1")["ok"]
+    caps.pop("stream.subscribe")
+    assert "live_part" not in request(sync)
+    state["running"] = False
+    caps["stream.subscribe"] = lambda *args: None
+    assert "live_part" not in request(sync)
+
+
 def test_session_client_stream_and_steering_are_targeted(remote, monkeypatch):
     sent = []
     view = dict(session_id="a", request_id="r", running=True, text="生成中", reasoning="私有")

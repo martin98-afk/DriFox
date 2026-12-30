@@ -114,6 +114,10 @@ def _runtime(window_id, session_id):
         return {}
 
 
+def _live_part(sid, state):
+    return str(state.get("request_id") or sid), str(state.get("text") or ""), int(state.get("pending_chars") or 0)
+
+
 def runtime_states(rows, chosen):
     """核对运行轮次和挂起类型，复用所选会话的同期正文。"""
     stream = None
@@ -132,7 +136,7 @@ def runtime_states(rows, chosen):
         if snap.get("running"):
             row["request_id"] = str(snap.get("request_id") or "")
             if sid == chosen and _cap("stream.subscribe"):
-                stream = (row["request_id"] or sid, str(snap.get("text") or ""))
+                stream = _live_part(sid, snap)
             if row.get("state") not in ("thinking", "tool_running", "question"):
                 row["state"] = "streaming"
         if cid and kind in ("permission_requested", "question_requested"):
@@ -151,7 +155,7 @@ def live_text(session_ids):
     for sid in session_ids:
         state = _runtime(scopes.get(sid, ""), sid)
         if state.get("running"):
-            output[sid] = (str(state.get("request_id") or sid), str(state.get("text") or ""))
+            output[sid] = _live_part(sid, state)
     return output
 
 

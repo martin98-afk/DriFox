@@ -2138,6 +2138,11 @@ class OpenAIChatWorker(dispatch.Worker):
         except Exception:
             return None
 
+    @property
+    def pending_delivery_chars(self) -> int:
+        """只报告等待交付核验的正文字数，不对外提供候选稿或思考过程。"""
+        return self._chunks_total_len if self.__dict__.get("_hold_delivery") else 0
+
     def _emit_with_callback(self, signal_name: str, signal, *args) -> None:
         """发射信号并尝试直接回调（已废弃，推荐使用 _emit_via_event_bus）
 

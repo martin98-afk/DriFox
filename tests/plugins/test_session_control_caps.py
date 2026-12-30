@@ -208,7 +208,14 @@ def test_session_metadata_and_runtime_do_not_read_history(monkeypatch):
     assert [(s["session_id"], s["title"], s["model"]) for s in rows] == [("a", "会话标题", "demo")]
     read = ui_core._session_read(w)
     assert read("w", "foreign", runtime_only=True) == {}
+    service = backend.bind_service.return_value
+    worker = SimpleNamespace(pending_delivery_chars=37, _response_chunks=["私有草稿"])
+    service.runner_of.return_value.engine.get_current_worker.return_value = worker
     data = read("w", "a", runtime_only=True)
+    service.runner_of.assert_called_once_with("a")
+    assert data["pending_chars"] == 37
+    service.frontend_snapshot.return_value["running"] = False
+    assert read("w", "a", runtime_only=True)["pending_chars"] == 0
     assert data["text"] == "正文" and data["queued"] == 1 and "私有" not in str(data)
     assert data["pending"] == {"type": "permission_requested", "call_id": "c"}
 

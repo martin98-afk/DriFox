@@ -137,6 +137,8 @@ header { flex:none; gap:8px; padding:calc(10px + env(safe-area-inset-top)) 12px 
 .msg code { font: .9em/1.55 var(--mono); background:var(--bubble); border-radius:5px; padding:2px 5px }
 .msg pre code { background:none; padding:0; font:inherit }
 #live.continuation .role { display:none }
+#liveNote { color:var(--muted); font-size:14px; font-variant-numeric:tabular-nums }
+#liveText:not(:empty) + #liveNote { margin-top:8px }
 #liveText > :last-child:not(pre)::after { content:""; display:inline-block; width:.4em; height:.95em; margin-left:.25em; vertical-align:-.08em; border-radius:2px; background:var(--accent) }
 
 /* 输入区 */
