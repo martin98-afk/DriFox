@@ -63,8 +63,13 @@ def test_backend_has_no_qt_imports_or_named_frontend_services():
     forbidden = ("PyQt", "PySide", "qtpy", "qframelesswindow", "qfluentwidgets", "plugins.qt_frontend")
     assert not (ROOT / "app").is_dir()
     violations = []
-    directories = ("cli", "session_service", "foundation", "extension_host", "integrations", "tool_service",
-                   "session_storage", "system-im/services", "frontend-gateway/services")
+    directories = (
+        "cli", "foundation", "extension_host", "integrations", "system-im/services", "frontend-gateway/services",
+        "session_service", "session_backend", "session_storage", "storage_backend", "session_events", "event_service",
+        "interaction_service", "permission_service", "approval_backend", "tool_service", "tool_backend",
+        "runtime_service", "runtime_bridge", "fox-runtime", "model_service", "model_backend",
+        "context_service", "context_pipeline", "hook_service", "hook_dispatch",
+    )
     for folder in directories:
         plugin = ROOT / "plugins" / folder
         assert plugin.is_dir()
@@ -84,6 +89,25 @@ def test_backend_has_no_qt_imports_or_named_frontend_services():
                 if any(name.startswith(forbidden) for name in names):
                     violations.append((str(path.relative_to(ROOT)), node.lineno))
     assert violations == []
+
+
+def test_excerpt_uses_the_open_session_and_never_exposes_internal_messages():
+    from plugins.session_backend.capabilities.session import Frontend
+
+    session = SimpleNamespace(name="标题", messages=[
+        {"role": "system", "content": "系统规则"},
+        {"role": "user", "content": "原文", "_session_snapshots": {"private": "隐藏的会话"}},
+        {"role": "assistant", "content": "回复", "reasoning_content": "推理"},
+        {"role": "tool", "content": "工具返回值"},
+        {"role": "user", "content": "内部事件", "_hook_event": "PreUserMessage"},
+    ])
+    frontend = Frontend(SimpleNamespace(bind_service=lambda: None), "preview-test")
+    frontend.sessions["open"] = SimpleNamespace(session=session)
+    with pytest.raises(PermissionError):
+        frontend.state("closed", query="excerpt")
+    assert frontend.state("open", query="excerpt") == {
+        "session_id": "open", "title": "标题", "content_type": "text/plain", "content": "用户: 原文\n\n助手: 回复",
+    }
 
 
 def test_local_session_adapter_cannot_retrieve_execution_objects(local_session_client):
@@ -195,6 +219,7 @@ def test_headless_cli_im_and_independent_clients():
     result = verify()
     assert result["qt_imports"] == 0
     assert result["context"]
+    assert result["detached"] and result["replaced_frontend"]
     assert all(result[key] for key in ("http", "auth", "stdio", "reconnected", "resumed", "cancelled", "cli", "im", "subagent", "mailbox"))
     assert result["question"] and result["permissions"] == 2 and result["text_only"]
 

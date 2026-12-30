@@ -97,12 +97,12 @@ def _workbench(host, monkeypatch):
     ensure_registered("ui")
     capabilities = CapabilityRegistry.get_instance()
     pool = capabilities.build_pool(surface="ui", plugin="file-tree", host=host, declared={"document.preview.register"})
-    release = pool["document.preview.register"](ui._preview_document)
+    release = pool["document.preview.register"](ui._document_receiver())
     host.destroyed.connect(lambda: release())
     info = WorkbenchTabInfo("file-tree", "file-tree", "文件树", ui._create_page)
     registry = UIPluginRegistry.get_instance()
     monkeypatch.setattr(registry, "get_workbench_tabs", lambda: [info])
-    manager = SimpleNamespace(workbench_panel=panel, open_workbench_tab=panel.open_plugin_page)
+    manager = SimpleNamespace(workbench_panel=panel, open_workbench_tab=panel.open_plugin_page, get_current_window=lambda: host)
     monkeypatch.setattr(TabManagerWindow, "get_instance", lambda: manager)
     return panel
 

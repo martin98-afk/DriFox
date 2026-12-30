@@ -24,8 +24,7 @@ def _web_target(url):
 
 
 class Route:
-    def __init__(self, validate=None):
-        self._validate = validate
+    def __init__(self):
         self._lock = RLock()
         self._handlers = {}
 
@@ -51,32 +50,79 @@ class Route:
 
         return register
 
+    def _provider(self, ctx):
+        with self._lock:
+            providers = tuple(self._handlers.get(id(ctx.registry), {}).items())
+        for token, (owner, handler) in reversed(providers):
+            if owner.scope.closed:
+                continue
+            try:
+                if owner.check_access:
+                    owner.check_access()
+            except PermissionError:
+                continue
+            return token, handler
+        return None, None
+
+
+class BrowserRoute(Route):
     def request(self, host, ctx):
         def invoke(target, *args, **kwargs):
-            if self._validate and (args or kwargs or not self._validate(target)):
+            if args or kwargs or not _web_target(target):
                 return False
-            with self._lock:
-                providers = tuple(self._handlers.get(id(ctx.registry), {}).values())
-            # 试载与旧版可能短暂共存。同一插件只调一次，不向多个插件广播地址或文档。
-            for owner, handler in reversed(providers):
-                if owner.scope.closed:
-                    continue
-                try:
-                    if owner.check_access:
-                        owner.check_access()
-                except PermissionError:
-                    continue
-                try:
-                    if self._validate:
-                        return bool(handler(target, source=ctx.surface))
-                    return bool(handler(target, *args, **kwargs))
-                except Exception:
-                    logger.exception("交互入口 {} 处理失败", owner.plugin)
-                    return False
-            return False
+            _, handler = self._provider(ctx)
+            try:
+                return bool(handler and handler(target, source=ctx.surface))
+            except Exception:
+                logger.exception("打开网页失败")
+                return False
 
         return invoke
 
 
-browser = Route(_web_target)
-document = Route()
+class DocumentRoute(Route):
+    """只传递纯文本和标识。迟到的正文只能交给接受原请求的同一代提供者。"""
+
+    def request(self, host, ctx):
+        pending = {}
+
+        def invoke(payload, *args, **kwargs):
+            if args or kwargs or type(payload) is not dict:
+                return False
+            if any(type(k) is not str or type(v) is not str for k, v in payload.items()):
+                return False
+            request = payload.copy()
+            op = request.get("op")
+            key = request.get("id")
+            if not key or len(key) > 128 or "content" not in request:
+                return False
+            token, handler = self._provider(ctx)
+            if handler is None:
+                return False
+            if op == "open":
+                if request.keys() - {"op", "id", "title", "content", "content_type", "session_id", "status"}:
+                    return False
+                if "title" not in request or request.get("content_type") != "text/plain":
+                    return False
+            elif op == "update":
+                if request.keys() != {"op", "id", "content"} or pending.pop(key, None) is not token:
+                    return False
+            else:
+                return False
+            try:
+                handled = bool(handler(request))
+            except Exception:
+                logger.exception("文档预览失败")
+                return False
+            if op == "open" and handled:
+                # 不保留正文、控件或插件实例。限制无后续更新的请求占用。
+                if len(pending) >= 64:
+                    pending.pop(next(iter(pending)))
+                pending[key] = token
+            return handled
+
+        return invoke
+
+
+browser = BrowserRoute()
+document = DocumentRoute()

@@ -244,6 +244,13 @@ class Frontend:
                 if self._accessible(record):
                     rows.append({k: item.get(k) for k in ("session_id", "title", "project", "saved_at", "message_count")})
             return public_data(rows)
+        if query == "excerpt":
+            # 只从已通过归属检查的会话投影，禁止用任意 ID 绕过 open 读库。
+            from ..dependencies import session_reference_api
+
+            session = self.session(session_id).session
+            content = session_reference_api.condense_history_session({"messages": session.messages})
+            return {"session_id": session_id, "title": session.name, "content": content, "content_type": "text/plain"}
         if query == "status":
             self.session(session_id)
             snapshot = self.service.snapshot(session_id)

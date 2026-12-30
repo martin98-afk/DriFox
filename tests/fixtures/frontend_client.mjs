@@ -54,6 +54,7 @@ async function desktopProcess() {
     const resumed = await client.state(sid)
     assert.equal(resumed.messages.at(-1)?.content, expected)
     assert.equal(resumed.running, false)
+    assert.ok((await client.excerpt(sid)).content.includes(expected))
     const reset = await client.events(sid, 99999).next()
     assert.equal(reset.value.type, "snapshot")
     assert.equal(reset.value.seq, resumed.seq)
@@ -104,6 +105,7 @@ async function mobile(url) {
   assert.notEqual(sid, other)
   await assert.rejects(() => client.state("missing"), { code: "session_unavailable" })
   await assert.rejects(() => client.open({ session_id: "missing" }), { code: "session_unavailable" })
+  await assert.rejects(() => client.excerpt("missing"), { code: "session_unavailable" })
   const first = await client.state(sid)
   assert.equal(first.running, false)
   const receipt = await client.send(sid, "测试独立前端", "turn-1")
@@ -148,6 +150,10 @@ async function mobile(url) {
   assert.equal(after.messages.at(-1)?.content, expected)
   assert.equal(after.messages.filter(m => m.role === "user").length, 1)
   assert.doesNotMatch(JSON.stringify(after), /smoke-local|API_KEY|API_URL/)
+  const excerpt = await second.excerpt(sid)
+  assert.equal(excerpt.session_id, sid)
+  assert.equal(excerpt.content_type, "text/plain")
+  assert.ok(excerpt.content.includes("测试独立前端") && excerpt.content.includes(expected))
   await writeFile("sid", sid)
   const cancel = await second.send(other, "中断测试", "cancel-me")
   let cancelled = false
@@ -402,7 +408,45 @@ async function resumeViaHttp() {
   }
 }
 
-if (process.argv[2] === "stdio") await desktopProcess()
+// 两次启动分别运行在独立 Node 进程中。只把会话 ID、事件位置和已见正文留给下一进程。
+async function replaceFrontend(url, phase) {
+  const client = httpSessionClient(url, process.env.DRIFOX_FRONTEND_TOKEN, features)
+  await client.handshake()
+  if (phase === "detach") {
+    const { session_id, seq } = await client.open({ title: "前端进程退出验收" })
+    await client.send(session_id, "前端关闭后继续生成", "detach-turn")
+    for await (const event of client.events(session_id, seq)) {
+      if (event.type === "stream_chunk" && event.text) {
+        assert.ok(event.text.length < expected.length)
+        await writeFile("detached.json", JSON.stringify({ session_id, seq: event.seq, text: event.text }))
+        console.log(JSON.stringify({ detached: true }))
+        return
+      }
+      assert.ok(!["error", "run_finished", "run_stopped"].includes(event.type), JSON.stringify(event))
+    }
+    assert.fail("未收到首段正文")
+  }
+  const { session_id, seq, text } = JSON.parse(await readFile("detached.json", "utf8"))
+  await client.open({ session_id })
+  let body = text
+  for await (const event of client.events(session_id, seq)) {
+    assert.ok(!["error", "run_stopped", "snapshot"].includes(event.type), JSON.stringify(event))
+    if (event.type === "stream_chunk") body += event.text
+    if (event.type === "run_finished") {
+      assert.equal(event.request_id, "detach-turn")
+      assert.ok(event.ok)
+      break
+    }
+  }
+  assert.equal(body, expected)
+  await waitForSave(client, session_id)
+  assert.equal((await client.state(session_id)).messages.at(-1)?.content, expected)
+  await client.close(session_id)
+  console.log(JSON.stringify({ replaced_frontend: true }))
+}
+
+if (["detach", "resume"].includes(process.argv[3])) await replaceFrontend(process.argv[2], process.argv[3])
+else if (process.argv[2] === "stdio") await desktopProcess()
 else if (process.argv[2] === "handoff") {
   await desktopProcess()
   await resumeViaHttp()

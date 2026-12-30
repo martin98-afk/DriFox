@@ -3,11 +3,9 @@
 import threading
 import weakref
 
-from PyQt5 import sip
-from PyQt5.QtCore import Qt, QTimer, pyqtSignal, pyqtSlot
-from PyQt5.QtGui import QFont, QSyntaxHighlighter, QTextBlockFormat, QTextCharFormat, QTextCursor, QTextDocument
+from uuid import uuid4
 
-from ..utils.design_tokens import Colors, qcolor_from_token
+from PyQt5.QtCore import QObject, Qt, QTimer, pyqtSignal, pyqtSlot
 
 
 def _snapshot(card, sid):
@@ -28,38 +26,34 @@ def _snapshot(card, sid):
     return None
 
 
-class _SpeakerColors(QSyntaxHighlighter):
-    def highlightBlock(self, text):
-        if text.startswith(("用户: ", "助手: ")):
-            from .bottom_input_area import _SESSION_MENTION_TYPE, _mention_ink
-
-            fmt = QTextCharFormat()
-            fmt.setFontWeight(QFont.DemiBold)
-            ink = _mention_ink(_SESSION_MENTION_TYPE) if text.startswith("用户:") else qcolor_from_token(Colors.TEXT_ACCENT)
-            fmt.setForeground(ink)
-            self.setFormat(0, 3, fmt)
-
-
-class _ReferenceDocument(QTextDocument):
-    """每次点击独立一份文档；切走后即使读取晚到，也不能写入下一份预览。"""
+class _ReferenceRequest(QObject):
+    """Qt 仅负责异步调度。预览器通过两条数据消息接收占位文字和正文。"""
 
     loaded = pyqtSignal(str)
 
-    def __init__(self, sid, host, card):
-        super().__init__()
-        self._sid = sid
-        self._host = weakref.ref(host) if host is not None else None
+    def __init__(self, edit, link, card, preview):
+        super().__init__(edit)
+        self._sid = link.session_id
         self._card = weakref.ref(card) if card is not None else None
+        self._preview = preview
+        self._id = uuid4().hex
         self._attempts = 0
-        self._highlighter = _SpeakerColors(self)
         self.loaded.connect(self._show_body, Qt.QueuedConnection)
 
-    def start(self):
-        if self._card is not None:
+    def start(self, title):
+        snapshot = self._card is not None
+        if not self._preview({
+            "op": "open", "id": self._id, "title": title, "content_type": "text/plain",
+            "content": "等待本轮引用写入…" if snapshot else "正在读取引用内容…",
+            "session_id": self._sid, "status": "发送时快照" if snapshot else "当前摘录",
+        }):
+            self.deleteLater()
+            return False
+        if snapshot:
             self._read_snapshot()
         else:
-            self.setPlainText("正在读取引用内容…")
             threading.Thread(target=self._read_current, daemon=True, name="session-preview").start()
+        return True
 
     def _read_current(self):
         try:
@@ -82,7 +76,6 @@ class _ReferenceDocument(QTextDocument):
             text = ""
         if text is None and self._attempts < 30:
             if not self._attempts:
-                self.setPlainText("等待本轮引用写入…")
                 self._retry = QTimer(self)
                 self._retry.setSingleShot(True)
                 self._retry.timeout.connect(self._read_snapshot)
@@ -96,44 +89,28 @@ class _ReferenceDocument(QTextDocument):
         if not text:
             text = ("未找到可引用的内容。原会话可能已移除或没有可用正文。" if self._card is None
                     else "本次没有可用的引用快照。可尝试打开原会话。")
-        self.setPlainText(text)
-        cursor = QTextCursor(self)
-        cursor.select(QTextCursor.Document)
-        fmt = QTextBlockFormat()
-        fmt.setLineHeight(145, QTextBlockFormat.ProportionalHeight)
-        cursor.mergeBlockFormat(fmt)
-
-    def open_source(self):
-        host = self._host()
-        if host is not None and not sip.isdeleted(host):
-            host.handle_recommended_question(self._sid, "session")
+        try:
+            self._preview({"op": "update", "id": self._id, "content": text})
+        except (PermissionError, RuntimeError):
+            pass  # 等待期间已撤权或卸载。
+        finally:
+            self.deleteLater()
 
 
 def show_reference(edit, link):
+    from drifox_zero.sdk import caps_for
+
     owner = edit.parentWidget()
-    host = card = None
+    card = None
     while owner is not None:
         if getattr(owner, "role", None) == "user" and hasattr(owner, "_session_refs"):
             card = owner
-            host = owner._parent
             break
         if callable(getattr(owner, "handle_recommended_question", None)):
-            host = owner
             break
         owner = owner.parentWidget()
-    if not callable(getattr(host, "handle_recommended_question", None)):
-        host = None
-    from drifox_zero.sdk import caps_for
-
     preview = caps_for("document.preview", surface="ui")
-    Colors.refresh()
-    document = _ReferenceDocument(link.session_id, host, card)
-    if preview and preview(
-        link.title, document, status="发送时快照" if card is not None else "当前摘录",
-        action_text="打开原会话", on_action=document.open_source if host is not None else None,
-    ):
-        document.start()
-    else:
+    if not preview or not _ReferenceRequest(edit, link, card, preview).start(link.title):
         from ..qt.info_bar import InfoBar
 
         InfoBar.warning("无法预览会话", "没有可用的文档预览插件。", parent=edit.window())

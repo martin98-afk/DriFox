@@ -57,6 +57,40 @@ async function sidebar() {
   assert.equal(vm.runInContext('library', ctx), null);
 }
 
+// 每轮只保留一个身份行。并行调用按 ID 对齐，工具正文不进入复制内容。
+function toolGroups() {
+  const {ctx} = page();
+  const work = require('node:path').join(require('node:path').dirname(process.argv[2]), 'work.js');
+  vm.runInContext(fs.readFileSync(work, 'utf8'), ctx);
+  ctx.body = [
+    {index:3, role:'user', content:'问题'},
+    {index:4, role:'assistant', content:'检查中'},
+    {index:5, role:'assistant', content:'结果'},
+    {index:6, role:'user', content:'追问'},
+    {index:7, role:'assistant', content:'下一轮'}
+  ];
+  const rows = [
+    {...ctx.body[1], index:21, tool_calls:[{id:'a', name:'read'}, {id:'b', name:'shell'}]},
+    {index:22, role:'tool', tool_call_id:'b', content:'B'},
+    {index:23, role:'tool', tool_call_id:'a', content:'A'},
+    {...ctx.body[2], index:24}, {...ctx.body[3], index:25},
+    {index:26, role:'assistant', content:'', tool_calls:[{id:'c', name:'search'}]},
+    {...ctx.body[4], index:27}
+  ];
+  ctx.groups = ctx.groupWork(ctx.body, rows);
+  assert.deepEqual(Array.from(ctx.groups.get(4), t => t.output), [23, 22]);
+  assert.equal(ctx.groups.get(6)[0].name, 'search');
+  vm.runInContext('messages = body; inlineWork = {groups}', ctx);
+  const visible = ctx.conversationRows(ctx.body);
+  assert.equal(visible.map(m => m.role).join(), 'user,assistant,tools,assistant,user,tools,assistant');
+  assert.deepEqual(Array.from(visible.filter(m => m.role === 'assistant'), m => m.continuation), [false,true,false]);
+  assert.equal(ctx.replyText(4), '检查中\n\n结果');
+  assert.equal(ctx.replyText(7), '下一轮');
+  ctx.resetInlineWork();
+  assert.equal(ctx.conversationRows(ctx.body)[1].content, '检查中\n\n结果');
+}
+
+toolGroups();
 Promise.all([conversation(), sidebar()]).catch(err => {
   console.error(err);
   process.exitCode = 1;

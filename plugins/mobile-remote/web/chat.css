@@ -136,6 +136,22 @@ header { flex:none; gap:8px; padding:calc(10px + env(safe-area-inset-top)) 12px 
 .msg pre { white-space:pre; overflow:auto; padding:14px 16px; margin:0 0 10px; background:var(--code); border:1px solid var(--line); border-top:0; border-radius:0 0 14px 14px; font:14px/1.65 var(--mono) }
 .msg code { font: .9em/1.55 var(--mono); background:var(--bubble); border-radius:5px; padding:2px 5px }
 .msg pre code { background:none; padding:0; font:inherit }
+/* 连续调用只占一行。长参数和结果在展开区域内滚动。 */
+.inline-tools { flex:none; width:100%; min-width:0; color:var(--muted); font-size:13px; margin-block:-8px }
+.inline-tools summary { display:flex; align-items:center; gap:9px; list-style:none; min-height:42px; padding:8px 12px }
+.inline-tools summary::-webkit-details-marker { display:none }
+.inline-tools summary span { min-width:0; flex:1; white-space:nowrap; text-overflow:ellipsis; overflow:hidden }
+.inline-tools summary strong { font-weight:550; color:var(--ink); flex:none }
+.inline-tools summary .glyph { width:16px; height:16px }
+.inline-tools > summary { background:var(--paper); border:1px solid var(--line); border-radius:12px }
+.inline-tools > summary .glyph:first-child { color:var(--warm-ink) }
+.inline-tools[open] > summary .glyph:last-child,.inline-tools details[open] > summary .glyph { transform:rotate(90deg) }
+.inline-tools details { margin-left:19px; border-left:1px solid var(--line); min-width:0 }
+.inline-tools details summary { font:13px/1.5 var(--mono); color:var(--ink) }
+.tool-body { padding:8px 12px; overflow-wrap:anywhere }
+.tool-body small { font-size:12px }
+.tool-body pre { max-height: min(38dvh,360px); overflow:auto; margin:4px 0 10px; padding:12px; border-radius:10px; background:var(--code); color:var(--ink); white-space:pre-wrap; font:13px/1.6 var(--mono) }
+.tool-body button { color:var(--warm-ink) }
 #live.continuation .role { display:none }
 #liveNote { color:var(--muted); font-size:14px; font-variant-numeric:tabular-nums }
 #liveText:not(:empty) + #liveNote { margin-top:8px }

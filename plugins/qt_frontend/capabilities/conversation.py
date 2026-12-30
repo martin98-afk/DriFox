@@ -13,11 +13,18 @@ from .title_core import _session_title_commit
 
 
 def _session_focus(host: Any):
-    def focus(window_id: str, session_id: str, *, reopen: bool = False) -> bool:
-        if not window_id or not session_id:
+    def focus(window_id: str = "", session_id: str = "", *, reopen: bool = False) -> bool:
+        if not session_id or (not window_id and not reopen):
             return False
-        win = ui_core._live_session(window_id, session_id)
         tm = ui_core._resolve_tab_window()
+        if not window_id:
+            # 只给出会话标识时按当前前端的历史导航处理，保留延后切换行为。
+            current = tm.get_current_window() if tm else None
+            if current is None or getattr(current, "_is_destroyed", False):
+                return False
+            current.handle_recommended_question(session_id, "session")
+            return True
+        win = ui_core._live_session(window_id, session_id)
         if win is None and reopen:
             from drifox_zero.application import service as _service
 

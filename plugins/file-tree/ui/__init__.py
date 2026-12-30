@@ -2,6 +2,7 @@
 """file-tree UI 组件入口"""
 
 from typing import Optional
+from weakref import ref
 
 from loguru import logger
 
@@ -20,7 +21,7 @@ def register_ui(registry):
     from drifox_zero.sdk import pool_for
 
     pool_for(surface="ui").inject(
-        ["document.preview.register"], lambda ready: ready["document.preview.register"](_preview_document)
+        ["document.preview.register"], lambda ready: ready["document.preview.register"](_document_receiver())
     )
 
     # 注册工作台页签（右侧边栏常驻；自动注册对应命令 /file-tree）
@@ -68,9 +69,22 @@ def _workbench_page():
     return workbench["page"](_PAGE_ID) if workbench else None
 
 
-def _preview_document(title, document, **options):
-    page = _workbench_page()
-    return bool(page and page.preview_readonly(title, document, **options))
+def _document_receiver():
+    """异步更新只写原来的页，不能重新打开已切走的工作台。"""
+    current = None
+
+    def receive(request):
+        nonlocal current
+        if request["op"] == "update":
+            tree = current() if current else None
+            return bool(tree and tree.update_readonly(request["id"], request["content"]))
+        tree = _workbench_page()
+        if not tree or not tree.preview_readonly(request):
+            return False
+        current = ref(tree)
+        return True
+
+    return receive
 
 
 def _open_file(path: str, meta: Optional[dict] = None) -> bool:

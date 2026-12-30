@@ -121,7 +121,7 @@ def _builder_api():
 def _session_reference_api():
     from ..core.context import session_reference
 
-    return exports(session_reference, "ReferencedContext", "reference_ids")
+    return exports(session_reference, "ReferencedContext", "reference_ids", "condense_history_session")
 
 
 def _tool_prune_api():

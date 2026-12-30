@@ -173,22 +173,46 @@ function appendReply(container, text) {
 
 function conversationRows(raw) {
   const rows = [];
+  let started = false;
   for (const m of raw) {
-    if (!['user','assistant'].includes(m.role) || !m.content?.trim()) continue;
-    const prev = rows.at(-1);
-    if (m.role === 'assistant' && prev?.role === 'assistant') prev.content += '\n\n' + m.content;
-    else rows.push({index:m.index, role:m.role, content:m.content});
+    if (['user','assistant'].includes(m.role) && m.content?.trim()) {
+      const prev = rows.at(-1);
+      if (m.role === 'assistant' && prev?.role === 'assistant') prev.content += '\n\n' + m.content;
+      else rows.push({index:m.index, role:m.role, content:m.content, continuation:started && m.role === 'assistant'});
+      // 工具折叠行只分隔正文段落，下一条用户消息才开启新一轮。
+      started = m.role === 'assistant';
+    }
+    if (typeof inlineTools === 'function') {
+      const tools = m.tools || inlineWork?.groups.get(m.index);
+      if (tools?.length) rows.push({index:'tools-' + m.index, role:'tools', tools});
+    }
+  }
+  if (typeof inlineTools === 'function' && inlineWork?.groups.has(-1)) {
+    rows.unshift({index:'tools-first', role:'tools', tools:inlineWork.groups.get(-1)});
   }
   return rows;
+}
+
+function replyText(index) {
+  const parts = [];
+  for (const m of messages) {
+    if (m.index < index) continue;
+    if (m.role === 'user') return parts.join('\n\n');
+    if (m.role === 'assistant' && m.content?.trim()) parts.push(m.content);
+  }
+  if (output?.painted) parts.push(output.painted);
+  return parts.join('\n\n');
 }
 
 function messageRow(m) {
   const row = node('article', null, 'msg ' + m.role);
   const body = node('div', null, 'message-body');
   if (m.role === 'assistant') {
-    const label = node('div', 'DriFox', 'role');
-    label.append(copyButton(() => m.content, '回复'));
-    row.append(label);
+    if (!m.continuation) {
+      const label = node('div', 'DriFox', 'role');
+      label.append(copyButton(() => replyText(m.index), '回复'));
+      row.append(label);
+    }
     appendReply(body, m.content);
   } else body.textContent = m.content;
   row.append(body);
@@ -207,7 +231,7 @@ function renderMessages(next, reset) {
     const old = rows.get(key);
     const signature = JSON.stringify(m);
     if (old?.messageSignature !== signature) {
-      const row = messageRow(m);
+      const row = m.role === 'tools' ? inlineTools(m.tools, old) : messageRow(m);
       row.dataset.index = key;
       row.messageSignature = signature;
       if (old) {
@@ -227,7 +251,7 @@ function renderMessages(next, reset) {
     list.append(empty);
   }
   messages = next;
-  $('live').classList.toggle('continuation', visible.at(-1)?.role === 'assistant');
+  $('live').classList.toggle('continuation', visible.findLast(m => m.role !== 'tools')?.role === 'assistant');
   if (output) paintOutput();
   $('earlierBtn').hidden = !(next[0]?.index > 0);
   if (stick) box.scrollTop = box.scrollHeight;
@@ -529,7 +553,11 @@ async function readState(controller) {
     if (request !== revision || !token) return;
     failures = 0;
     pairing.forgetInvitation();
-    if (!data) { if (busy && !output) stateTag = ''; return; }
+    if (!data) {
+      if (busy && !output) stateTag = '';
+      if (typeof syncInlineWork === 'function') syncInlineWork();
+      return;
+    }
     received = true;
     stateTag = data.stamp;
     statePath = path;
@@ -587,6 +615,10 @@ async function readState(controller) {
     if (win?.queued) $('runText').textContent += ' · 排队 ' + win.queued;
     renderSessionStatus();
 
+    if (typeof syncInlineWork === 'function' && (changed || snap.tool_groups)) {
+      resetInlineWork();
+      if (!snap.tool_groups && sessionId) inlineWork = {groups:new Map()};
+    }
     const saved = changed && positions.get(sessionId);
     if (changed) leftEdge = saved?.leftEdge ?? null;
     const older = leftEdge === null ? [] : (saved?.rows || messages).filter(m => m.index >= leftEdge && m.index < snap.offset);
@@ -595,6 +627,7 @@ async function readState(controller) {
       leftEdge = null;
       renderMessages(tail, true);
     } else renderMessages([...older,...tail], changed);
+    if (typeof syncInlineWork === 'function' && !(win?.desktop && initial)) syncInlineWork();
     const empty = $('messageRows').querySelector('.empty');
     if (empty && win && !tail.length) {
       if (win.permission_id || win.question_id || win.state === 'question') empty.textContent = '请处理下方请求，对话将继续。';
@@ -780,6 +813,7 @@ function logout(message = '') {
   sendingSessions.clear();
   positions.clear();
   resetTree();
+  if (typeof resetInlineWork === 'function') resetInlineWork();
   unread.clear();
   following = openingThread = false;
   try { sessionStorage.removeItem(SESSION_KEY); } catch {}

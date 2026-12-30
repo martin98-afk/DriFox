@@ -1,5 +1,6 @@
 """通过 Zero 实际装配和调用交互能力，隔离宿主和桌面。"""
 
+import json
 import sys
 import webbrowser
 from importlib import import_module
@@ -108,6 +109,35 @@ def test_revoking_provider_ends_route_without_restarting_consumer(registry, monk
     assert request(target)
 
 
+def test_document_messages_are_serializable_and_bound_to_the_accepting_provider(registry):
+    received = []
+
+    def external_renderer(data):
+        received.append(json.loads(json.dumps(data)))
+        return True
+
+    request = pool(registry, "reader", "document.preview")["document.preview"]
+    register = pool(registry, "renderer", "document.preview.register")["document.preview.register"]
+    register(external_renderer)
+    data = {"op": "open", "id": "p", "title": "引用", "content": "读取中", "content_type": "text/plain"}
+    done = {"op": "update", "id": "p", "content": "正文"}
+    assert not request(done)
+    assert not request({**data, "content": object()})
+    assert not request({**data, "on_action": lambda: None})
+    assert not request({**data, "content_type": "text/html"})
+    assert not request("title", object())
+    assert request(data) and request(done)
+    assert not request(done)
+    assert received == [data, done]
+    assert request(data)
+    other = Mock(return_value=True)
+    register(other)
+    assert not request(done)
+    other.assert_not_called()
+    assert request(data) and request(done)
+    assert other.call_count == 2
+
+
 def test_terminal_only_uses_injected_grant(registry, tmp_path):
     terminal = import_module("plugins.system-core.tools.terminal_tools")
     command = 'open "https://example.test/?a=1&b=2"'
@@ -145,14 +175,15 @@ def test_real_ui_registration_and_unload(name, qapp, registry, fresh_registry, m
             page = Mock()
             monkeypatch.setattr(modules[package], "_workbench_page", lambda: page)
             request = pool(registry, "viewer", "document.preview")["document.preview"]
-            assert request("preview", "text")
-            page.preview_readonly.assert_called_once_with("preview", "text")
+            data = {"op": "open", "id": "test", "title": "preview", "content": "text", "content_type": "text/plain"}
+            assert request(data)
+            page.preview_readonly.assert_called_once_with(data)
     finally:
         assert fresh_registry.unload_plugin(name)
     if name == "system-browser":
         assert not request("https://example.test/")
     else:
-        assert not request("preview", "text")
+        assert not request(data)
 
 
 @pytest.mark.parametrize("side", ["tool", "ui"])

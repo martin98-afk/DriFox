@@ -185,9 +185,9 @@ def verify(python=sys.executable, *, desktop_source=False):
         }
         result = {}
 
-        def client(target):
+        def client(target, *args):
             run = subprocess.run(
-                [node, "tests/fixtures/frontend_client.mjs", target], cwd=root,
+                [node, "tests/fixtures/frontend_client.mjs", target, *args], cwd=root,
                 env=env, stdout=subprocess.PIPE, stderr=log, timeout=60,
             )
             assert run.returncode == 0, (root / "runtime.log").read_text(errors="replace")[-2600:]
@@ -205,6 +205,9 @@ def verify(python=sys.executable, *, desktop_source=False):
                     ready = json.loads(line)
                     assert ready["type"] == "ready" and ready["transport"] == "http"
                     client(ready["url"])
+                    client(ready["url"], "detach")
+                    assert server.poll() is None
+                    client(ready["url"], "resume")
                 finally:
                     server.terminate()
                     try:
@@ -228,7 +231,7 @@ def verify(python=sys.executable, *, desktop_source=False):
         runtime_log = (root / "runtime.log").read_text(errors="replace")
         assert "Traceback" not in runtime_log and "Failed to cleanup" not in runtime_log, runtime_log[-2400:]
         # 独立前端的四次压缩验收请求分别准备历史、调用工具、生成摘要和继续回答。
-        assert requests == ["/v1/chat/completions"] * (12 + 4 + delegate.requests + mailbox.requests), requests
+        assert requests == ["/v1/chat/completions"] * (12 + 4 + 1 + delegate.requests + mailbox.requests), requests
         return dict(result, model_calls=len(requests), qt_imports=0, cli=True)
 
 

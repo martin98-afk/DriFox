@@ -39,7 +39,7 @@ from PyQt5.QtCore import (
     QTimer,
     pyqtSignal,
 )
-from PyQt5.QtGui import QColor, QCursor, QFont, QIcon, QKeySequence, QTextDocument
+from PyQt5.QtGui import QColor, QCursor, QFont, QIcon, QKeySequence
 from PyQt5.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -3294,17 +3294,18 @@ class FileTreeCard(QWidget):
         page.focus_content()
         return True
 
-    def preview_readonly(
-        self, title: str, document: QTextDocument, *, status: str, action_text: str, on_action: Optional[Callable],
-    ) -> bool:
-        """接管一份内存文档，投递方可异步填充。切换/返回时文档随页释放，取消则不接管。"""
+    def preview_readonly(self, request: dict) -> bool:
         page = self._prepare_preview()
         if page is None:
             return False
-        page.load_readonly(title, document, status, action_text, on_action)
+        page.load_readonly(request)
         self._stack.setCurrentIndex(_PAGE_PREVIEW)
         page.focus_content()
         return True
+
+    def update_readonly(self, preview_id: str, content: str) -> bool:
+        page = self._preview_page
+        return bool(page and self._stack.currentWidget() is page and page.update_readonly(preview_id, content))
 
     def _close_preview(self) -> None:
         """返回文件树（树页未销毁，展开 / 选中 / 滚动原样保留）"""

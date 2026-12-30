@@ -25,6 +25,7 @@
         "file.open",
         "browser.open",
         "document.preview.register",
+        "session.focus",
         "service.qt_frontend:video_poster",
         "task.background",
         "window.workbench",

@@ -59,7 +59,9 @@ from PyQt5.QtGui import (
     QPainter,
     QPalette,
     QPixmap,
+    QSyntaxHighlighter,
     QTextBlockFormat,
+    QTextCharFormat,
     QTextCursor,
     QTextDocument,
     QTextLayout,
@@ -3022,6 +3024,20 @@ class _MediaPlayerView(QWidget):
         super().keyPressEvent(event)
 
 
+class _SpeakerColors(QSyntaxHighlighter):
+    def __init__(self, document, page):
+        super().__init__(document)
+        self._user = QColor("#2DD4BF" if page._is_dark else "#0D9488")
+        self._assistant = page._accent_color
+
+    def highlightBlock(self, text):
+        if text.startswith(("用户: ", "助手: ")):
+            fmt = QTextCharFormat()
+            fmt.setFontWeight(QFont.DemiBold)
+            fmt.setForeground(self._user if text.startswith("用户:") else self._assistant)
+            self.setFormat(0, 3, fmt)
+
+
 class FilePreviewPage(QWidget):
     """卡片内预览页：顶栏（返回 + 文件名 + 视图开关 + 打开方式）+ 内容区"""
 
@@ -3034,7 +3050,8 @@ class FilePreviewPage(QWidget):
         super().__init__(parent)
         self._path = ""
         self._kind = ""
-        self._readonly_action = None
+        self._readonly_id = ""
+        self._readonly_source = ""
         self._md_mode = "render"  # markdown 三态：render / source_hl / source_plain
         self._md_text = ""
         self._md_skipped = ""
@@ -3185,30 +3202,48 @@ class FilePreviewPage(QWidget):
         self._reload_btn.setVisible(bool(path))
         self._open_with_btn.setVisible(bool(path))
 
-    def load_readonly(self, title, document, status, action_text, on_action) -> None:
-        """使用现有只读文本视图，不参与文件探测、外部打开、源码渲染或保存。"""
+    def load_readonly(self, request: dict) -> None:
+        """文档、布局和高亮仅存在于本地渲染器。引用正文不解释为 HTML。"""
         self._begin_load("", "readonly")
+        self._readonly_id = request["id"]
+        title = request["title"]
         self._name_label.setText(title)
         self._name_label.setToolTip(f"<qt>{_html_escape(title)}</qt>")
-        self._readonly_status.setText(status)
+        self._readonly_status.setText(request.get("status", ""))
         self._readonly_status.show()
-        self._readonly_action = on_action
-        self._source_btn.setText(action_text)
-        self._source_btn.setVisible(on_action is not None)
-        document.setParent(self._md_view)
+        self._readonly_source = request.get("session_id", "")
+        self._source_btn.setText("打开原会话")
+        self._source_btn.setVisible(bool(self._readonly_source and caps_for("session.focus", surface="ui")))
+        document = QTextDocument(self._md_view)
         document.setDefaultFont(self._md_view.font())
         document.setDocumentMargin(18)
         document.setUndoRedoEnabled(False)
+        if self._readonly_source:
+            document._highlighter = _SpeakerColors(document, self)
         self._replace_md_document(document)
+        self.update_readonly(self._readonly_id, request["content"])
         document.contentsChanged.connect(self._refresh_find)
         self._md_stack.setCurrentWidget(self._md_view)
         self._content.setCurrentIndex(_PAGE_MD)
+
+    def update_readonly(self, preview_id: str, content: str) -> bool:
+        if self._kind != "readonly" or self._readonly_id != preview_id:
+            return False
+        document = self._md_view.document()
+        document.setPlainText(content)
+        cursor = QTextCursor(document)
+        cursor.select(QTextCursor.Document)
+        fmt = QTextBlockFormat()
+        fmt.setLineHeight(145, QTextBlockFormat.ProportionalHeight)
+        cursor.mergeBlockFormat(fmt)
+        return True
 
     def release_readonly(self) -> None:
         if self._kind != "readonly":
             return
         self.close_find(focus=False)
-        self._readonly_action = None
+        self._readonly_id = ""
+        self._readonly_source = ""
         self._source_btn.hide()
         self._readonly_status.hide()
         self._name_label.setText("")
@@ -3216,8 +3251,8 @@ class FilePreviewPage(QWidget):
         self._kind = ""
 
     def _open_source(self) -> None:
-        if self._readonly_action is not None:
-            self._readonly_action()
+        if self._readonly_source and (focus := caps_for("session.focus", surface="ui")):
+            focus(session_id=self._readonly_source, reopen=True)
 
     def load(self, path: str) -> bool:
         """载入文件并进入对应视图；返回是否载入成功（失败时显示错误提示页）"""
