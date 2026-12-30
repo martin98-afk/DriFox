@@ -96,6 +96,7 @@ class Projection:
             data = current.to_dict(consolidated=False) if current else {}
             sid = data.get("session_id")
             previous = self.last
+            delta: dict[str, object]
             stats = (
                 (self.client.state("worker", sid, details="cache"), self.client.state("get_last_cache_stats", sid))
                 if sid
@@ -157,20 +158,37 @@ def open_client(scope, action, refresh):
             deadline = None
         pending = list(chunks.items())
         chunks.clear()
-        for (handler, kind), pieces in pending:
-            _event(handler, kind, "".join(pieces))
+        for (handler, kind, sid), pieces in pending:
+            if sid is not None:
+                # UI 服务事件有独立的序号。只合并投递，保留每一个事件和原会话。
+                handler([sid, pieces], {}, ["events"])
+            else:
+                _event(handler, kind, "".join(pieces))
 
     def deliver(callback, name, *args, **kwargs):
         nonlocal deadline
         if (
+            name == "ui_session_event"
+            and len(args) == 2
+            and isinstance(args[1], dict)
+            and args[1].get("type") in ("stream_chunk", "reasoning")
+            and not kwargs
+        ):
+            kind = args[1]["type"]
+            sid, piece = args
+        elif (
             name in {"content_received", "stream_chunk", "reasoning_content_received", "reasoning_content"}
             and len(args) == 1
             and isinstance(args[0], str)
             and not kwargs
         ):
-            if chunks and (name.startswith("reasoning") != next(iter(chunks))[1].startswith("reasoning")):
+            kind, sid, piece = name, None, args[0]
+        else:
+            kind = sid = piece = None
+        if kind is not None:
+            if chunks and (kind.startswith("reasoning") != next(iter(chunks))[1].startswith("reasoning")):
                 flush()
-            chunks.setdefault((callback, name), []).append(args[0])
+            chunks.setdefault((callback, kind, sid), []).append(piece)
             if deadline is None:
                 deadline = dispatch.call_later(6, flush)
             return
@@ -212,7 +230,7 @@ def open_client(scope, action, refresh):
         _event(callback, name, *args, **kwargs)
 
     def subscribe(name, callback):
-        if name == "turn":
+        if name in ("notices", "turn"):
             return client.subscribe(name, {k: partial(deliver, cb, k) for k, cb in callback.items()})
         if name == "prepare_attachments":
             return client.subscribe(name, callback)

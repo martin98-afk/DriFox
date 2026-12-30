@@ -129,10 +129,32 @@ class SessionClient(QObject):
             return emit
 
         try:
-            for name in (
-                "ui_session_event", "session_run_finished", "background_session_created", "service_question_event", "session_created", "session_changed", "session_event", "session_deleted", "messages_updated", "model_input_captured", "stream_started", "stream_chunk", "stream_finished", "reasoning_content", "tool_call_started", "tool_result_received", "background_tool_result", "permission_requested", "error_occurred", "conversation_error", "context_updated", "tool_resources_ready", "hook_status_changed",
-            ):
-                self._listen(name, relay(name))
+            notices = (
+                "ui_session_event",
+                "session_run_finished",
+                "background_session_created",
+                "service_question_event",
+                "session_created",
+                "session_changed",
+                "session_event",
+                "session_deleted",
+                "messages_updated",
+                "model_input_captured",
+                "stream_started",
+                "stream_chunk",
+                "stream_finished",
+                "reasoning_content",
+                "tool_call_started",
+                "tool_result_received",
+                "background_tool_result",
+                "permission_requested",
+                "error_occurred",
+                "conversation_error",
+                "context_updated",
+                "tool_resources_ready",
+                "hook_status_changed",
+            )
+            self._listen("notices", {name: relay(name) for name in notices})
         except BaseException:
             self.cleanup()
             raise
@@ -223,13 +245,15 @@ class SessionClient(QObject):
     set_session_context = partialmethod(_send, "set_session_context")
     reset_project_context_dedup = partialmethod(_send, "reset_project_context_dedup")
     send_to_session = partialmethod(_send, "send_to_session")
+
     def send_message_to_engine(self, text, *, _settled=None, **kwargs):
         if _settled is None:
-            return self._send("send_message_to_engine",text,**kwargs)
+            return self._send("send_message_to_engine", text, **kwargs)
         if self._controller is not None:
             kwargs["_permission_snapshot"] = self._controller.snapshot()
         self._transport.command(self._key, "submit_message", _settled, text, **kwargs)
         return None
+
     deliver_internal_message = partialmethod(_send, "deliver_internal_message")
     save_messages_to_session = partialmethod(_send, "save_messages_to_session")
     forget_internal_delivery = partialmethod(_send, "forget_internal_delivery")

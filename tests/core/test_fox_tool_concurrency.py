@@ -15,7 +15,11 @@ from tests.runtime_probe import dispatch_calls, runtime_port
 @pytest.fixture
 def port(isolated_tools, tmp_path):
     root = Path(__file__).resolve().parents[2] / "plugins"
-    for plugin, module in [("system-core", "file_tools"), ("system-core", "terminal_tools"), ("system-web", "web_tools")]:
+    for plugin, module in [
+        ("system-core", "file_tools"),
+        ("system-core", "terminal_tools"),
+        ("system-web", "web_tools"),
+    ]:
         assert _run_register(isolated_tools, plugin, root / plugin / "tools" / f"{module}.py", root, {})
     return runtime_port(
         [], [], {}, tool_resources=_new_resources(workdir=str(tmp_path)), permission_check_callback=lambda *_: "allow"
@@ -52,7 +56,9 @@ def test_parallel_webfetch_with_real_http_and_reordered_results(port):
         thread.start()
         try:
             url = f"http://127.0.0.1:{server.server_port}"
-            rows = dispatch(port, *(("webfetch", dict(url=url + path, format="html")) for path in ("/first", "/second")))
+            rows = dispatch(
+                port, *(("webfetch", dict(url=url + path, format="html")) for path in ("/first", "/second"))
+            )
         finally:
             server.shutdown()
             thread.join(3)
@@ -68,6 +74,7 @@ def test_native_read_write_and_external_overlap_with_denied_sibling(port, tmp_pa
         def run(*args, **kwargs):
             gate.wait()
             return fn(*args, **kwargs)
+
         return run
 
     monkeypatch.setattr(files, "_read_impl", gated(files._read_impl))
@@ -108,3 +115,83 @@ def test_same_target_and_alias_keep_model_order(port, tmp_path):
     assert all(r["success"] for r in rows), rows
     assert "first" in rows[1]["content"]
     assert (tmp_path / "target").read_bytes() == b"second"
+
+
+def test_scoped_calls_overlap_and_return_in_model_order():
+    from plugins.runtime_bridge.execution.scoped import run_scoped
+
+    gate = Barrier(2, timeout=3)
+    received = []
+
+    def complete(messages, step):
+        if step == 1:
+            return dict(text="", calls=[dict(id=k, name="lookup", arguments={}) for k in ("a", "b")], usage={})
+        received.extend((m["tool_call_id"], m["content"]) for m in messages if m["role"] == "tool")
+        return dict(text="ok", calls=[], usage={})
+
+    def invoke(cid, name, args):
+        gate.wait()
+        return dict(ok=True, content=cid)
+
+    run_scoped(
+        "probe",
+        [dict(role="user", content="test")],
+        [dict(name="lookup")],
+        config={},
+        complete=complete,
+        invoke=invoke,
+        cancelled=lambda: False,
+        max_requests=2,
+        agent_runtime="fox-runtime",
+    )
+    assert received == [("a", "a"), ("b", "b")]
+
+
+def test_interrupted_batch_keeps_finished_results_in_order(port):
+    port._current_tool_calls = dict.fromkeys(("a", "b", "c"))
+    port._calls = {"a": ("bash", {}), "c": ("grep", {})}
+    port._batch = {"b": dict(role="tool", tool_call_id="b", success=True, content="done")}
+    rows = port.get_interrupted_messages()
+    assert [(row["tool_call_id"], row["success"]) for row in rows] == [("a", False), ("b", True), ("c", False)]
+    assert rows[1]["content"] == "done"
+
+
+def test_cancel_before_second_write_never_starts_it(tmp_path):
+    from plugins.runtime_service.contracts.agent_runtime import RuntimeServices
+    from plugins.runtime_service.registries.agent_runtime_registry import resolve_runtime
+
+    done, cancelled = Event(), Event()
+    started = []
+
+    def authorize(cid, name, args):
+        started.append(cid)
+        cancelled.set()
+        return dict(ok=False, content="cancelled")
+
+    def complete(*_):
+        calls = [dict(id=k, name="write", arguments=dict(path="file", content=k)) for k in ("a", "b")]
+        return dict(text="", usage={}, calls=calls)
+
+    services = RuntimeServices(
+        lambda _: None, None, authorize, cancelled.is_set, None, complete, list, lambda _: done.set(), lambda *_: {}
+    )
+    session = resolve_runtime(None, override="fox-runtime").create_session(
+        dict(
+            session_id="test",
+            turn_id="test",
+            temporary=True,
+            state={},
+            cwd=str(tmp_path),
+            messages=[dict(role="user", content="test")],
+            tools=[dict(name="write")],
+            native=["write"],
+        ),
+        services,
+    )
+    session.start()
+    try:
+        assert done.wait(5)
+        assert started == ["a"]
+        assert not (tmp_path / "file").exists()
+    finally:
+        session.dispose()

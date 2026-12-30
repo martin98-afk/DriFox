@@ -25,7 +25,7 @@ def run_child(task, messages, tools, llm_config):
     schemas = [t.get("function", t) for t in tools or ()]
     allowed = {fn["name"] for fn in schemas}
     calls = {}
-    batch_order = {}
+    batch = {}
     used = set()
     queue = []
     done = threading.Event()
@@ -57,12 +57,12 @@ def run_child(task, messages, tools, llm_config):
                 task.thinking_received.emit(task.task_id, reasoning)
             if answer:
                 task._add_log("ai_response", answer)
-            batch_order.clear()
+            batch.clear()
             for item in event.get("calls", ()):
                 cid = item["id"]
                 if not cid or cid in calls or cid in used:
                     raise ValueError("子任务工具调用标识重复")
-                batch_order[cid] = len(batch_order)
+                batch[cid] = None
                 calls[cid] = (item["name"], copy.deepcopy(item["arguments"]))
                 row.setdefault("tool_calls", []).append(
                     dict(
@@ -71,6 +71,7 @@ def run_child(task, messages, tools, llm_config):
                         function=dict(name=item["name"], arguments=json.dumps(item["arguments"], ensure_ascii=False)),
                     )
                 )
+            history.append(row)
         elif kind == "result":
             name, _ = calls.pop(event["id"])
             row = dict(role="tool", tool_call_id=event["id"], name=name, success=event["ok"], content=event["text"])
@@ -78,13 +79,13 @@ def run_child(task, messages, tools, llm_config):
                 from .runtime_audit import result
 
                 result(grant.audit, event["id"], name, event["ok"], event["text"])
+            batch[event["id"]] = row
+            if calls:
+                return
+            history.extend(batch.values())
+            batch.clear()
         else:
             return
-        history.append(row)
-        if kind == "result" and not calls and len(batch_order) > 1:
-            history[-len(batch_order) :] = sorted(
-                history[-len(batch_order) :], key=lambda result: batch_order[result["tool_call_id"]]
-            )
         if store is not None and not calls:
             store.checkpoint(task.task_id, history)
 

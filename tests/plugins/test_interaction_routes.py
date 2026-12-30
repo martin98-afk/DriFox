@@ -200,3 +200,14 @@ def test_tool_catalog_is_data_only(side, registry, monkeypatch):
         entry.schema["function"]["parameters"].clear()
     catalog["schemas"]()[0]["function"]["parameters"].clear()
     assert tools.get("sample").schema["function"]["parameters"] == {"type": "object"}
+    lookup = catalog["dispatch_info"]
+    first = lookup("sample")
+    assert not first.ptc_parallel and not hasattr(first, "impl") and not hasattr(first, "metadata")
+    tools.get("sample").metadata["ptc_parallel"] = True
+    assert lookup("sample").ptc_parallel and lookup("sample").registration is first.registration
+    tools.get("sample").metadata["ordered_calls"] = True
+    assert not lookup("sample").ptc_parallel
+    tools.unregister("sample")
+    assert lookup("sample") is None
+    assert tools.register("sample", schema, impl=lambda: None, group="test", danger="safe", source="plugin:sample")
+    assert lookup("sample").registration is not first.registration

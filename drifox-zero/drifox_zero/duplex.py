@@ -59,8 +59,8 @@ class DuplexChannel:
         with self.writing:
             self.socket.sendall(raw)
         with self.measuring:
-            self._record("frames", 1)
-            self._record("bytes", len(raw))
+            self._metrics["frames"] = self._metrics.get("frames", 0) + 1
+            self._metrics["bytes"] = self._metrics.get("bytes", 0) + len(raw)
 
     def _record(self, key, amount):
         with self.measuring:

@@ -130,12 +130,7 @@ def _request(op, name, args, dispatch, describe, deadline, lookup):
 
 
 def _parallel_safe(entry):
-    return (
-        entry
-        and entry.danger == "safe"
-        and entry.metadata.get("ptc_parallel") is True
-        and not any(entry.metadata.get(k) for k in ("resolve_call", "nested_tools", "interactive", "ordered_calls"))
-    )
+    return getattr(entry, "ptc_parallel", False) is True
 
 
 def _parallel(jobs, lookup, run, max_workers=_PARALLELISM):
@@ -170,7 +165,8 @@ def _parallel(jobs, lookup, run, max_workers=_PARALLELISM):
         entry, args, error = item
         if error:
             return error
-        if lookup(entry.name) is not entry:
+        current = lookup(entry.name)
+        if current is None or current.registration is not entry.registration or not _parallel_safe(current):
             raise PermissionError("并行工具已变更")
         return run("call", entry.name, args)
 
@@ -495,9 +491,10 @@ def _serve(pipe, dispatch, cancelled, deadline, describe, lookup, output_limit, 
             # 一批复用一组线程，每波结束后核对预算和失败状态，不预派发下一波。
             # 按批绑定目标，避免热重载后剩余参数被交给同名的新实现。
             def execute_row(row):
-                if lookup and lookup(name) is not entry:
+                current = lookup(name) if lookup else None
+                if getattr(current, "registration", None) is not getattr(entry, "registration", None):
                     raise PermissionError("批量工具已变更")
-                if requested is None and concurrency > 1 and not _parallel_safe(entry):
+                if requested is None and concurrency > 1 and not _parallel_safe(current):
                     raise PermissionError("批量工具的并行权限已变更")
                 call_args = row.get("args", {}) if isinstance(row, dict) else row
                 return run("call", name, call_args)
@@ -883,7 +880,7 @@ def _impl(tool_ctx, code=None, description="", timeout=20, script=None, args=Non
         return ToolResult(False, error="当前执行环境未接入主会话审批，不能执行本地 PTC")
     pool = tool_ctx.get("capabilities")
     api = pool["tool.read"]() if pool is not None and "tool.read" in pool else None
-    lookup = api["get"] if api else None
+    lookup = api["dispatch_info"] if api else None
     progress = {"emits": 0, "last_emit": None, "call_budget_used": 0, "queries": 0}
     started = time.monotonic()
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ptc-defer")

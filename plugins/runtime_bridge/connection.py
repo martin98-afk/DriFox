@@ -100,7 +100,7 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
         self._calls = {}
         self._results = {}
         self._mcp_targets = {}
-        self._batch = []
+        self._batch = {}
         self.tool_messages = {}
         self._started = set()
         self._partial = ""
@@ -520,7 +520,7 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
             self.output_phase_finished.emit(msg["_output_phase"])
         elif kind == "result":
             cid = event["id"]
-            name, args = self._calls.pop(cid)
+            name, args = self._calls[cid]
             self._mcp_targets.pop(cid, None)
             ok = event.get("ok", False)
             raw = self._results.pop(cid, None)
@@ -557,17 +557,16 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
                 from .execution.runtime_audit import result
 
                 result(audit, cid, name, ok, text, getattr(raw, "content", None), row.get("artifacts"))
-            self._current_session_messages.append(row)
-            self._batch.append(self._current_session_messages[-1])
+            with self._lock:
+                self._calls.pop(cid)
+                self._batch[cid] = row
             if not self._calls:
-                if len(self._batch) > 1:
-                    # 卡片按完成时间刷新，持久化、审计投影与下一轮推理按模型原始顺序配对。
-                    order = {cid: i for i, cid in enumerate(self._current_tool_calls)}
-                    self._batch.sort(key=lambda row: order[row["tool_call_id"]])
+                # 卡片按完成时间刷新，持久化、审计投影与下一轮推理按模型原始顺序配对。
+                batch = [self._batch[key] for key in self._current_tool_calls]
                 events = self._session_events
                 for observer in (events.evidence, events.review):
                     if observer:
-                        observer.observe(self._batch)
+                        observer.observe(batch)
                 from .dependencies import pipeline_api
 
                 ContextPipeline = pipeline_api.ContextPipeline
@@ -576,17 +575,18 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
 
                 with active_turn.set(self._session):
                     rows = ContextPipeline().ingest_tool_results(
-                        self._batch, self._llm_config, session_id=self.session_id
+                        batch, self._llm_config, session_id=self.session_id
                     )
                 if audit := self._runtime_audit():
-                    project(audit, "ingest", self._batch, rows, policy="tool_results")
-                self._current_session_messages[-len(self._batch) :] = rows
+                    project(audit, "ingest", batch, rows, policy="tool_results")
+                with self._lock:
+                    self._current_session_messages.extend(rows)
+                    self._batch.clear()
                 self.tool_messages.update((row["tool_call_id"], row) for row in rows)
                 if self._client:
-                    self._client.observe_results(self._batch)
-                self._progress.record(self._batch)
-                self._failure_reason = self._progress.failure_limit(self._batch)
-                self._batch = []
+                    self._client.observe_results(batch)
+                self._progress.record(batch)
+                self._failure_reason = self._progress.failure_limit(batch)
             self.tool_result_received.emit(
                 cid,
                 name,
@@ -625,16 +625,17 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
             self.finished.emit()
 
     def get_interrupted_messages(self):
-        messages = list(self._current_session_messages)
-        if self._partial:
-            messages.append(dict(role="assistant", content=self._partial))
-        calls = self._calls.copy()
-        for cid, (name, _) in calls.items():
-            messages.append(dict(role="tool", name=name, tool_call_id=cid, content="已中止", success=False))
-        if calls and self._batch:
-            count = len(calls) + len(self._batch)
-            order = {cid: i for i, cid in enumerate(self._current_tool_calls)}
-            messages[-count:] = sorted(messages[-count:], key=lambda row: order[row["tool_call_id"]])
+        with self._lock:
+            messages = list(self._current_session_messages)
+            if self._partial:
+                messages.append(dict(role="assistant", content=self._partial))
+            if self._calls or self._batch:
+                for cid in self._current_tool_calls:
+                    if cid in self._batch:
+                        messages.append(self._batch[cid])
+                    elif cid in self._calls:
+                        name, _ = self._calls[cid]
+                        messages.append(dict(role="tool", name=name, tool_call_id=cid, content="已中止", success=False))
         return messages
 
     @property

@@ -8,6 +8,7 @@ from pathlib import Path
 import signal
 import tempfile
 import time
+from typing import Any
 
 from ..ports import ToolSpec, run_sync
 
@@ -114,6 +115,7 @@ def create_coding_tools(
     for name in dict.fromkeys(names):
         if name not in CODING_TOOLS:
             raise ValueError(f"unknown native tool {name}")
+        schema: dict[str, Any]
         if name == "bash":
             schema = dict(
                 description="Run a shell command in the workspace.",

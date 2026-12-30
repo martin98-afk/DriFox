@@ -2692,6 +2692,15 @@ def test_bot_progress_batch_cost(bot, monkeypatch):
         c.drain()
         assert len(writes) == 1 and len(row["toolEvents"]) == 10
         assert json.loads(c.store.path.read_bytes())["bots"][0]["chat"][-1]["toolEvents"] == row["toolEvents"]
+        # 同名工具交错完成时，失败和预览均须归到原调用。
+        for cid in ("one", "two"):
+            turn.events.put(("tool", row["id"], dict(name="read", callId=cid)))
+        turn.events.put(("tool_end", row["id"], dict(callId="two", status="failed", detail="missing")))
+        turn.events.put(("tool_end", row["id"], dict(callId="one", status="completed", preview="value")))
+        c.drain()
+        first, second = row["toolEvents"][-2:]
+        assert first["status"] == "completed" and c.tool_previews[first["previewId"]] == "value"
+        assert second["status"] == "failed" and second["detail"] == "missing"
     finally:
         c.active.clear()
 

@@ -168,3 +168,28 @@ def test_submit_preserves_order_without_waiting_for_service(pair):
     stats = host.channel.metrics()
     assert stats["async_calls"] == 2
     assert stats["bytes"] > 0 and stats["frames"] >= 3
+
+
+def test_disconnect_rejects_pending_submit_once(pair):
+    from drifox_zero.application import submit
+
+    host, worker = pair
+    started, release = threading.Event(), threading.Event()
+    results = []
+
+    def read():
+        started.set()
+        release.wait(3)
+
+    worker.registry.register(READ, lambda _: read, surface=SIDE, owner="measure")
+    wait_for(lambda: READ in consumer(host))
+    try:
+        submit(consumer(host)[READ], results.append)
+        assert started.wait(2)
+        host.channel.close()
+    finally:
+        release.set()
+    wait_for(lambda: bool(results))
+    assert len(results) == 1
+    with pytest.raises(ConnectionError):
+        results[0].result()

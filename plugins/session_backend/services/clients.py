@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from functools import partial
 from uuid import uuid4
 
@@ -173,6 +174,13 @@ class Client:
 
     def subscribe(self, event, callback):
         backend = self.backend
+        if event == "notices":
+            with ExitStack() as group:
+                for key, handler in callback.items():
+                    if key not in _NOTICES:
+                        raise ValueError("未知会话通知")
+                    group.callback(self.subscribe(key, handler))
+                return group.pop_all().close
         if event in _NOTICES:
             channel = getattr(backend, event)
             sub = channel.connect(callback)

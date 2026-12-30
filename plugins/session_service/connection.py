@@ -96,6 +96,12 @@ class SessionViews:
                 if token not in self.clients:
                     return
                 for index in sessions:
+                    if index == "events":
+                        for event in values[1]:
+                            if token not in self.clients:
+                                break
+                            handler(values[0], event)
+                        return
                     if index == "messages":
                         view = self.views[token].get(values[0])
                         if view is None or self.current.get(token) != values[0]:
@@ -112,7 +118,7 @@ class SessionViews:
 
             return deliver
 
-        if name == "turn":
+        if name in ("turn", "notices"):
             callback = {k: wrap(v) for k, v in callback.items()}
         elif name != "prepare_attachments":
             callback = wrap(callback)
@@ -182,7 +188,8 @@ class SessionViews:
                     session = group[index]
                     positions.append(index)
                     group[index] = session.to_dict(consolidated=False)
-                    self.views[token].setdefault(session.session_id, (session, deepcopy(group[index])))
+                    if session.session_id not in self.views[token]:
+                        self.views[token][session.session_id] = session, deepcopy(group[index])
         edits = {}
         if op == "command":
             targets = {self.current.get(token), kwargs.get("_target_session_id")}
@@ -207,10 +214,12 @@ class SessionViews:
                     return
                 try:
                     result = self._accept(token, name, args, edits, reply.result())
+                    if not isinstance(result, tuple | list) or len(result) != 2:
+                        raise ValueError("无效的会话提交回执")
+                    sent, queued = result
                 except Exception as error:
                     settled(False, error)
                 else:
-                    sent, queued = result
                     settled(sent, None, queued)
 
             submit(request, complete, *payload)

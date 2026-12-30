@@ -599,6 +599,10 @@ def main(*, runtime, instance="Drifox"):
         try:
             from .dependencies import base_settings
 
+            from .contracts.message_layout import selected_mode
+
+            # 首次解析可能迁移旧版布局配置，避免在点击发送时同步落盘。
+            selected_mode()
             if base_settings().qt_message_renderer.value:
                 from .widgets.message_card import prewarm_markdown_block_viewer
 

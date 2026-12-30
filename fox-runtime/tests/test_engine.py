@@ -372,3 +372,55 @@ async def test_cancelled_async_request_does_not_consume_next_decision():
     future = broker.begin(req)
     assert broker.cancel("approval")
     assert future.cancelled() and not broker.pending()
+
+
+@pytest.mark.asyncio
+async def test_default_sync_tools_overlap_and_explicit_sequential_tool_waits():
+    from threading import Barrier, Event
+
+    gate = Barrier(2, timeout=3)
+    finished = Event()
+    order = []
+
+    class Model:
+        async def complete(self, request, *, cancel_event):
+            if len(request.messages) > 1:
+                return AssistantResponse(content="done")
+            return AssistantResponse(
+                tool_calls=[
+                    ToolCall("first", "sync", {}),
+                    ToolCall("missing", "unknown", {}),
+                    ToolCall("second", "sync", {}),
+                    ToolCall("third", "exclusive", {}),
+                ]
+            )
+
+    def sync(args, *, metadata, cancel_event):
+        gate.wait()
+        if metadata["call_id"] == "first":
+            assert finished.wait(2)
+        order.append(metadata["call_id"])
+        finished.set()
+        return metadata["call_id"]
+
+    def exclusive(*args, **kwargs):
+        order.append("third")
+        return "final"
+
+    engine = AgentEngine(
+        model=Model(),
+        tools=ToolRegistry(
+            [
+                ToolSpec("sync", "", execute=sync),
+                ToolSpec("exclusive", "", execute=exclusive, execution_mode="sequential"),
+            ]
+        ),
+    )
+    session = await engine.create_session("mixed")
+    result = await engine.run(session, user="test")
+    assert result.ok
+    assert order == ["second", "first", "third"]
+    rows = [m for m in session.messages if m.role == "tool"]
+    assert [m.tool_call_id for m in rows] == ["first", "missing", "second", "third"]
+    assert rows[1].metadata["is_error"]
+    assert [rows[i].content for i in (0, 2, 3)] == ["first", "second", "final"]

@@ -263,9 +263,10 @@ class SubAgentExecutor:
 
     def get_in_flight_duration(self) -> Optional[float]:
         """当前在途操作已持续秒数；不在途返回 None（stall 看门狗据此豁免）。"""
-        if self._in_flight_depth <= 0 or self._in_flight_since is None:
-            return None
-        return time.time() - self._in_flight_since
+        with self._flight_lock:
+            if self._in_flight_depth <= 0 or self._in_flight_since is None:
+                return None
+            return time.time() - self._in_flight_since
 
     @contextmanager
     def _in_flight_phase(self):

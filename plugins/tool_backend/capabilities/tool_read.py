@@ -23,6 +23,27 @@ class ToolInfo:
     permission_arg: str = ""
 
 
+@dataclass(frozen=True, slots=True)
+class DispatchInfo:
+    name: str
+    registration: object
+    ptc_parallel: bool
+
+
+def _dispatch_info(entry):
+    """并发调度只读注册身份和资格，不复制 schema，也不暴露实现或回调。"""
+    if entry is None:
+        return None
+    metadata = entry.metadata
+    allowed = (
+        entry.danger == "safe"
+        and metadata.get("ptc_parallel") is True
+        and not any(metadata.get(k) for k in ("resolve_call", "nested_tools", "interactive", "ordered_calls"))
+    )
+    token = vars(entry).setdefault("_dispatch_token", object())
+    return DispatchInfo(entry.name, token, allowed)
+
+
 def _info(entry):
     if entry is None:
         return None
@@ -56,6 +77,7 @@ def tool_read(host):
             "list": lambda: [_info(item) for item in current().list()],
             "schemas": lambda *args, **kwargs: deepcopy(current().schemas(*args, **kwargs)),
             "get": lambda name: _info(current().get(name)),
+            "dispatch_info": lambda name: _dispatch_info(current().get(name)),
             "has": lambda name: current().has(name),
             "groups": lambda: {key: [_info(item) for item in rows] for key, rows in current().group_map().items()},
             "is_no_prune": lambda name: current().is_no_prune(name),

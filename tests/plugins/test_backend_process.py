@@ -94,3 +94,54 @@ assert hub.process.returncode == 0
         text=True,
     )
     assert run.returncode == 0, run.stderr[-2500:]
+
+
+def test_view_merges_incremental_messages_and_recovers_version_gap(monkeypatch):
+    from plugins.session_service import connection
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
+
+    monkeypatch.setattr(connection, "chat_session", SimpleNamespace(ChatSession=ChatSession))
+    views = connection.SessionViews()
+    record = ChatSession(name="原始标题").to_dict(consolidated=False)
+    sid = record["session_id"]
+    recovered = dict(record, messages=[dict(role="assistant", content="完整结果")])
+    snapshots = []
+
+    def snapshot():
+        snapshots.append(True)
+        return dict(version=5, sid=sid, record=recovered)
+
+    views.views["a"] = {}
+    views.clients["a"] = dict(snapshot=snapshot)
+    views._refresh("a", dict(version=1, sid=sid, record=record))
+    session = views.state("a", "get_current_session")
+    session.name = "本地编辑"
+    views._refresh(
+        "a", dict(version=2, sid=sid, changes={"name": "后台更新"}, tail=(0, [dict(role="user", content="问题")]))
+    )
+    views._refresh("a", dict(version=1, sid=sid, record=record))
+    assert session.name == "本地编辑" and len(session.messages) == 1
+    assert views._accept("a", "sessions", [], {}, ([record], {}, None)) == [session]
+    assert session.messages[0]["content"] == "问题" and not snapshots
+    views._refresh("a", dict(version=4, sid=sid, changes={}))
+    assert snapshots == [True]
+    assert session is views.state("a", "get_current_session")
+    assert session.name == "本地编辑" and session.messages[0]["content"] == "完整结果"
+
+
+def test_foreground_runner_updates_authority_before_callbacks():
+    from plugins.session_backend.core.conversation.backend import ChatBackend
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
+
+    session = ChatSession(name="前台来信")
+    session.messages = [{"role": "user", "content": "来信"}]
+    runner = SimpleNamespace(session=session)
+    backend = SimpleNamespace(
+        _ui_session_id="a",
+        _ui_callbacks_wrapped={"messages_updated": None},
+        _session_runners={"a": runner},
+        _stamp_runner_elapsed=lambda _, values: values,
+    )
+    reply = {"role": "assistant", "content": "收到"}
+    ChatBackend._handle_runner_event(backend, "a", "messages_updated", ([*session.messages, reply],))
+    assert [m["content"] for m in session.messages] == ["来信", "收到"]
