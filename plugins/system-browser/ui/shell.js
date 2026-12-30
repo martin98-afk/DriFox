@@ -93,7 +93,15 @@ function render(next) {
     $(id).hidden=state.private;
     $(id).disabled=state.home;
   }
-  $("external").disabled=state.home;
+  const external=$("external");
+  external.disabled=state.home;
+  const verify=!state.home && !!state.turnstile;
+  if (external.classList.contains("verify")!==verify) {
+    external.classList.toggle("verify",verify);
+    external.title=verify?"验证遇到问题时，在系统浏览器中继续。登录状态和表单内容不会同步。":"在系统浏览器打开";
+    external.replaceChildren(icon("external"));
+    if (verify) external.append(el("span","","系统打开"));
+  }
   $("pick").classList.toggle("on",state.picking);
   $("pick").title=state.picking?"退出标注 · Esc":"选择元素或位置进行标注";
   $("pick").setAttribute("aria-pressed",String(state.picking));

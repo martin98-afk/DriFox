@@ -451,12 +451,11 @@ def test_password_prompt_after_login_submit(browser, qtbot, monkeypatch):
         thread.join(timeout=2)
 
 
-def test_devtools_shows_remote_dom_console_and_network(browser, qtbot):
-    """开发工具在远程页显示 DOM、控制台和请求数据。"""
+@pytest.fixture
+def remote_page():
+    """只在回环地址提供远程网页与请求测试资源。"""
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
-
-    from ui_plugin_system_browser.control_server import _run_js_sync
 
     html = b"""<!doctype html><meta charset=utf-8><title>Inspector demo</title>
     <main id=inspect-me>DOM probe content</main>"""
@@ -475,32 +474,104 @@ def test_devtools_shows_remote_dom_console_and_network(browser, qtbot):
     server = HTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    card, shell = browser
     try:
-        card._navigate_to_url(f"http://127.0.0.1:{server.server_port}/")
-        qtbot.waitUntil(lambda: not card._entry["loading"])
-        view = card._current_view()
-        card.open_devtools()
-        qtbot.waitUntil(
-            lambda: "DOM probe content" in _run_js_sync(card._shell, "document.getElementById('source').textContent"),
-            timeout=5000,
-        )
-        _run_js_sync(view, "console.warn('devtools-probe')")
-        qtbot.waitUntil(
-            lambda: "devtools-probe" in _run_js_sync(card._shell, "document.getElementById('console').textContent"),
-            timeout=5000,
-        )
-        _run_js_sync(view, "fetch('/asset').then(() => true)")
-        qtbot.waitUntil(
-            lambda: "/asset" in _run_js_sync(card._shell, "document.getElementById('network').textContent"),
-            timeout=5000,
-        )
-        card.open_devtools()
-        qtbot.waitUntil(lambda: not card._tools)
+        yield f"http://127.0.0.1:{server.server_port}/"
     finally:
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_devtools_shows_remote_dom_console_and_network(browser, qtbot, remote_page):
+    """开发工具在远程页显示 DOM、控制台和请求数据。"""
+    from ui_plugin_system_browser.control_server import _run_js_sync
+
+    card, shell = browser
+    card._navigate_to_url(remote_page)
+    qtbot.waitUntil(lambda: not card._entry["loading"])
+    view = card._current_view()
+    card.open_devtools()
+    qtbot.waitUntil(
+        lambda: "DOM probe content" in _run_js_sync(card._shell, "document.getElementById('source').textContent"),
+        timeout=5000,
+    )
+    _run_js_sync(view, "console.warn('devtools-probe')")
+    qtbot.waitUntil(
+        lambda: "devtools-probe" in _run_js_sync(card._shell, "document.getElementById('console').textContent"),
+        timeout=5000,
+    )
+    _run_js_sync(view, "fetch('/asset').then(() => true)")
+    qtbot.waitUntil(
+        lambda: "/asset" in _run_js_sync(card._shell, "document.getElementById('network').textContent"),
+        timeout=5000,
+    )
+    card.open_devtools()
+    qtbot.waitUntil(lambda: not card._tools)
+
+
+def test_turnstile_external_keeps_route_only_on_click(browser, qtbot, monkeypatch, remote_page):
+    """动态加载的验证框只提示用户，离开注册界面时还原地址栏。"""
+    from ui_plugin_system_browser import external_open
+    from ui_plugin_system_browser.control_server import _run_js_sync
+
+    opened = []
+    monkeypatch.setattr(external_open, "_shell_open", lambda url: opened.append(url) or True)
+    card, shell = browser
+    url = remote_page + "?lang=zh#/submit/q-abc"
+    card._navigate_to_url(url)
+    qtbot.waitUntil(lambda: not card._entry["loading"] and card.current_url() == url)
+    view = card._current_view()
+    button = "document.getElementById('external')"
+    assert shell(button + ".textContent") == ""
+    _run_js_sync(view, """
+        window.turnstile = {};
+        const field = document.createElement('input');
+        field.type = 'hidden';
+        field.name = 'cf-turnstile-response';
+        Object.defineProperty(field, 'value', {get() {window.readField = true; return ''}});
+        document.body.append(field);
+    """)
+    qtbot.waitUntil(lambda: shell(button + ".textContent") == "系统打开", timeout=3500)
+    assert "登录状态" in shell(button + ".title")
+    assert _run_js_sync(view, "!!window.readField") is False
+    assert opened == []
+    shell(button + ".click()")
+    qtbot.waitUntil(lambda: opened == [url])
+    card.resize(320, 500)
+    qtbot.waitUntil(lambda: shell("window.innerWidth") == 320)
+    assert shell("document.getElementById('menu').getBoundingClientRect().right <= innerWidth")
+    assert shell("document.getElementById('address').clientWidth > 40")
+    _run_js_sync(view, "document.getElementsByName('cf-turnstile-response')[0].remove()")
+    qtbot.waitUntil(lambda: shell(button + ".textContent") == "")
+    _run_js_sync(view, "document.body.classList.add('cf-turnstile')")
+    qtbot.waitUntil(lambda: shell(button + ".textContent") == "系统打开")
+    card._open_in_place()
+    qtbot.waitUntil(lambda: shell(button + ".disabled") and not shell(button + ".textContent"))
+    assert opened == [url]
+
+
+def test_turnstile_console_explains_only_exact_error_codes(browser, qtbot, remote_page):
+    from ui_plugin_system_browser.control_server import _run_js_sync
+
+    card, shell = browser
+    card._navigate_to_url(remote_page)
+    qtbot.waitUntil(lambda: not card._entry["loading"])
+    view = card._current_view()
+    card.open_devtools()
+    console = "document.getElementById('console').textContent"
+    qtbot.waitUntil(lambda: "DOM probe content" in shell("document.getElementById('source').textContent"))
+    _run_js_sync(view, "console.warn('[Cloudflare Turnstile] Error: 600010. extra')")
+    qtbot.waitUntil(lambda: "600010. extra" in shell(console))
+    assert "系统浏览器" not in shell(console)
+    _run_js_sync(view, "console.warn('[Cloudflare Turnstile] Error: 600010.')")
+    qtbot.waitUntil(lambda: "系统浏览器" in shell(console), timeout=3500)
+    assert "600010" in shell(console)
+    _run_js_sync(view, "console.warn('[Cloudflare Turnstile] Error: 110200.')")
+    qtbot.waitUntil(lambda: "域名" in shell(console))
+    _run_js_sync(view, "console.error('[Cloudflare Turnstile] Error: 200500')")
+    qtbot.waitUntil(lambda: "challenges.cloudflare.com" in shell(console))
+    assert "系统打开" not in shell("document.getElementById('external').textContent")
+    card.open_devtools()
 
 
 def test_narrow_browser_and_keyboard_history(browser, qtbot, monkeypatch, ui_capture):

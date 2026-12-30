@@ -1,5 +1,7 @@
 """将当前标签的 DOM、控制台和网络数据交给本地 Web 工具面板。"""
 
+import re
+
 from PyQt5 import sip
 from PyQt5.QtCore import QTimer
 
@@ -88,6 +90,27 @@ _NETWORK_SCRIPT = r"""
 """
 
 
+def _turnstile_hint(text):
+    """仅解释 Cloudflare 公布的客户端错误码，网页日志不触发浏览器操作。"""
+    match = re.fullmatch(r"\[Cloudflare Turnstile\] Error: ([0-9]{6})\.?", text.strip())
+    if not match:
+        return ""
+    code = match[1]
+    if code in {"110100", "110110", "400020", "400070"}:
+        return "请联系网站管理员检查 Turnstile 站点密钥。"
+    if code in {"110200", "400021"}:
+        return "请联系网站管理员检查当前域名的 Turnstile 授权。"
+    if code in {"110600", "110620"}:
+        return "验证超时，请刷新页面后重试。"
+    if code == "200100":
+        return "请检查系统时间和网络缓存。"
+    if code == "200500":
+        return "验证框加载失败，请检查网络能否访问 challenges.cloudflare.com。"
+    if code.startswith(("300", "600")):
+        return "验证未通过，可从地址栏右侧用系统浏览器打开此页并重新验证。"
+    return ""
+
+
 class Inspector:
     def __init__(self, shell):
         self.shell = shell
@@ -126,7 +149,9 @@ class Inspector:
         self.sites.clear()
 
     def diagnostic(self, level, text):
-        self.shell.send("log", ["console", f"[Servo · {level}] {text[:8000]}"])
+        hint = _turnstile_hint(text) if level in {"Warn", "Error"} else ""
+        line = f"[Servo · {level}] {text[:8000]}"
+        self.shell.send("log", ["console", f"{line}  {hint}" if hint else line])
 
     def _poll(self):
         view = self.view

@@ -21,6 +21,21 @@ from .url_bar import is_blank_page, normalize_url
 _CURRENT_CARD = None
 _OPEN_CARDS: list = []  # 所有存活的非隐身浏览器卡片（一个卡片 = 一个工作台页签）
 _PASSWORD_SCRIPT = (Path(__file__).parent / "password_manager.js").read_text(encoding="utf-8")
+_PAGE_EVENTS = """((probe) => {
+    const events = {
+        candidate: window.__drifoxPasswordCandidate || null,
+        lookup: window.__drifoxPasswordLookup || null,
+    };
+    window.__drifoxPasswordCandidate = null;
+    window.__drifoxPasswordLookup = null;
+    if (probe && "turnstile" in window) {
+        // 只检查顶层文档中的组件标记，不读取验证结果或访问子框架。
+        try {
+            events.turnstile = !!document.querySelector('input[type="hidden"][name="cf-turnstile-response"],.cf-turnstile');
+        } catch {}
+    }
+    return events;
+})"""
 _FAVICON_FORMATS = {
     "rgba8": (QImage.Format_RGBA8888, 4),
     "bgra8": (QImage.Format_ARGB32, 4),
@@ -159,13 +174,13 @@ class BrowserWindowCard(QWidget):
         self.activity = []
         self._pending_passwords = {}
         self._active_password_prompt = None
-        self._password_poll_pending = False
-        self._password_poll_generation = 0
-        self._password_poll_timer = QTimer(self)
-        self._password_poll_timer.setInterval(100)
-        self._password_poll_timer.timeout.connect(self._poll_password_candidate)
+        self._page_poll_pending = False
+        self._page_poll_generation = 0
+        self._page_poll_timer = QTimer(self)
+        self._page_poll_timer.setInterval(100)
+        self._page_poll_timer.timeout.connect(self._poll_page_events)
         if not private:
-            self._password_poll_timer.start()
+            self._page_poll_timer.start()
         self._h264_checked = False
         self.control_epoch = 0
         self.running = 0
@@ -258,6 +273,7 @@ class BrowserWindowCard(QWidget):
                 "url": entry["url"],
                 "title": entry["title"],
                 "loading": entry["loading"],
+                "turnstile": entry.get("turnstile", False),
                 "favicon": entry["favicon"],
                 "home": self.home,
                 "private": self.private,
@@ -391,7 +407,7 @@ class BrowserWindowCard(QWidget):
             return True
         self.dismiss()
         self._design_mode.stop()
-        self._entry.update(url="about:blank", title="新标签页", loading=False, favicon="")
+        self._entry.update(url="about:blank", title="新标签页", loading=False, favicon="", turnstile=False)
         view.show_start_page()
         self._changed()
         return True
@@ -399,6 +415,8 @@ class BrowserWindowCard(QWidget):
     def _update(self, view, **values):
         if view is not self._current_view():
             return
+        if values.get("loading") or ("url" in values and values["url"] != self.current_url()):
+            self._entry.pop("turnstile", None)
         self._entry.update(values)
         self._changed()
 
@@ -462,33 +480,36 @@ class BrowserWindowCard(QWidget):
                 return True
         return False
 
-    def _poll_password_candidate(self):
-        if self.private or self._password_poll_pending or sip.isdeleted(self):
+    def _poll_page_events(self):
+        if self.private or self._page_poll_pending or sip.isdeleted(self):
             return
         view = self._current_view()
         if view is None or sip.isdeleted(view):
             return
-        origin = self._origin(view.url().toString())
+        page_url = view.url().toString()
+        origin = self._origin(page_url)
         if not origin:
             return
-        self._password_poll_pending = True
-        self._password_poll_generation += 1
-        generation = self._password_poll_generation
+        self._page_poll_pending = True
+        self._page_poll_generation += 1
+        generation = self._page_poll_generation
 
         def reset_pending():
-            if generation == self._password_poll_generation:
-                self._password_poll_pending = False
+            if generation == self._page_poll_generation:
+                self._page_poll_pending = False
 
         QTimer.singleShot(1500, reset_pending)
 
         def receive(events):
-            if generation != self._password_poll_generation:
+            if generation != self._page_poll_generation:
                 return
-            self._password_poll_pending = False
+            self._page_poll_pending = False
             if sip.isdeleted(self) or view is not self._current_view():
                 return
             if self._origin(view.url().toString()) != origin or not isinstance(events, dict):
                 return
+            if probe and not self._entry["loading"] and page_url == self.current_url():
+                self._show_verification_hint(view, events.get("turnstile") is True)
             candidate = events.get("candidate")
             if isinstance(candidate, dict) and candidate.get("type") == "save":
                 if self._origin(candidate.get("origin", "")) == origin:
@@ -510,16 +531,16 @@ class BrowserWindowCard(QWidget):
                         self._layout_views()
                         self._shell.send("passwordMatches", [origin, rows])
 
-        view.page().runJavaScript(
-            """(() => {
-                const candidate = window.__drifoxPasswordCandidate || null;
-                const lookup = window.__drifoxPasswordLookup || null;
-                window.__drifoxPasswordCandidate = null;
-                window.__drifoxPasswordLookup = null;
-                return {candidate, lookup};
-            })()""",
-            receive,
-        )
+        # 沿用现有消息往返，约每秒检查一次组件。普通页面不扫描 DOM。
+        probe = generation % 10 == 1 and not self._entry["loading"] and self.isVisible()
+        view.page().runJavaScript(_PAGE_EVENTS + ("(true)" if probe else "(false)"), receive)
+
+    def _show_verification_hint(self, view, visible):
+        if visible == self._entry.get("turnstile", False):
+            return
+        self._update(view, turnstile=visible)
+        if visible:
+            self._set_status("验证遇到问题时，点地址栏右侧图标用系统浏览器打开")
 
     def _show_password_prompt(self, view, origin, username, password):
         if self._active_password_prompt is not None:
@@ -1010,9 +1031,9 @@ class BrowserWindowCard(QWidget):
         self._requests.clear()
         self._loader.cleanup()
         self._timer.stop()
-        self._password_poll_timer.stop()
-        self._password_poll_generation += 1
-        self._password_poll_pending = False
+        self._page_poll_timer.stop()
+        self._page_poll_generation += 1
+        self._page_poll_pending = False
         self._pending_passwords.clear()
         self.busy.stop()
         self._inspector.detach()
