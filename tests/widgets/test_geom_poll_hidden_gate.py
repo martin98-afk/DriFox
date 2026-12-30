@@ -66,7 +66,9 @@ class _FakeViewer(QWidget):
         self._geom_poll_timer.timeout.connect(self._poll_body_geometry)
         self._fake_page = _FakePage()
         # T-041 桩：_restore_zoom / _on_geom_poll_result 依赖
-        self._document_loaded = False
+        self._document_loaded = True
+        self._is_js_ready = False
+        self._geom_pending = None
         self._zoom = 1
         self.zoomPage = lambda z: None
         self._on_body_geometry_reported = lambda *a: None
@@ -270,3 +272,44 @@ def test_js_ready_requests_geometry_source():
     src = inspect.getsource(CodeWebViewer._on_js_ready)
     assert "not self._body_geom_valid" in src
     assert "_request_body_geometry()" in src
+
+
+@pytest.mark.parametrize("signal", ["loadFinished", "contentReady"])
+def test_cold_host_waits_for_document_then_resumes_polling(viewer, signal):
+    viewer._document_loaded = False
+    viewer._geom_poll_timer.start()
+    viewer._poll_body_geometry()
+    viewer._request_body_geometry()
+    assert viewer._fake_page.js_calls == viewer._geom_poll_count == 0
+    assert not viewer._geom_poll_timer.isActive()
+
+    if signal == "loadFinished":
+        viewer._restore_zoom(True)
+    else:
+        viewer._is_js_ready = True
+        viewer._request_body_geometry()
+    assert viewer._fake_page.js_calls == 1
+    assert viewer._geom_poll_timer.isActive()
+
+
+def test_geometry_coalesces_until_reply_or_timeout(viewer, monkeypatch):
+    callbacks = []
+    viewer._fake_page.runJavaScript = lambda js, cb: callbacks.append(cb)
+    results = []
+    viewer._on_geom_poll_result = results.append
+    clock = [1.0]
+    monkeypatch.setattr("plugins.qt_frontend.widgets.card_viewers.time.monotonic", lambda: clock[0])
+    viewer._restore_zoom(True)
+    viewer._request_body_geometry()
+    viewer._poll_body_geometry()
+    assert len(callbacks) == 1
+    clock[0] += 2.01
+    viewer._poll_body_geometry()
+    assert len(callbacks) == 2
+    callbacks[0]("40|0|40|0")
+    viewer._request_body_geometry()
+    assert len(callbacks) == 2
+    callbacks[1]("900|50|400|0")
+    assert results == ["900|50|400|0"]
+    viewer._request_body_geometry()
+    assert len(callbacks) == 3

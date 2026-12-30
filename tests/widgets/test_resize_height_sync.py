@@ -46,6 +46,7 @@ class _FakeViewer:
 
     def __init__(self):
         self._resize_locked = False
+        self._is_js_ready = True
         self._height_report_pending = False
         self.calls = []
 
@@ -491,3 +492,15 @@ class TestL2ResizeOrchestrator:
         qapp.processEvents()
         # 无论此刻 isVisible 是 True 还是 False，都必须完成同步
         assert p1.sync_calls == 1
+
+
+def test_resize_before_document_ready_defers_height():
+    viewer = _FakeViewer()
+    viewer._is_js_ready = False
+    _on_resize_unlock(viewer)
+    assert viewer._height_report_pending
+    assert not viewer.calls
+    viewer._is_js_ready = True
+    _do_resize_check(viewer)
+    assert not viewer._height_report_pending
+    assert viewer.calls == ["reportHeight();"]

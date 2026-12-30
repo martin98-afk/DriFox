@@ -576,3 +576,35 @@ def test_interrupt_keeps_last_complete_tail_until_compositor_has_new_layout(qapp
     tag = bytes((213, 192 + ((target >> 6) & 63), 192 + (target & 63), 255))
     view._present_frame(tag, 708, 1600, generation=3)
     assert commits == [True] and not view.__dict__.get("_stop_band_height")
+
+
+@pytest.mark.parametrize("reply", [True, "svg"])
+def test_band_waits_for_position_before_timing_composition(qtbot, monkeypatch, reply):
+    view = CodeWebViewer()
+    qtbot.addWidget(view)
+    callbacks = []
+    monkeypatch.setattr(view, "runJavaScript", lambda js, cb=None: callbacks.append(cb))
+    view._request_band(400)
+    timer = view._band_guard_timer
+    assert timer.isActive() and timer.interval() > view._BAND_GUARD_MS
+    callbacks[0](reply)
+    assert timer.interval() == (2000 if reply == "svg" else view._BAND_GUARD_MS)
+    view._cancel_band_switch()
+    callbacks[0](True)
+    assert not timer.isActive()
+
+
+def test_band_marker_before_script_reply_keeps_clean_frame_guard(qtbot, monkeypatch):
+    view = CodeWebViewer()
+    qtbot.addWidget(view)
+    callbacks = []
+    monkeypatch.setattr(view, "runJavaScript", lambda js, cb=None: callbacks.append(cb))
+    monkeypatch.setattr(view, "_send", lambda *args, **kwargs: None)
+    view._request_band(400)
+    marker = view._band_pending
+    view._present_frame(marker + bytes(252), 8, 8, first=0, end=8, generation=0)
+    assert view._band_marker_seen
+    assert view._band_guard_timer.interval() == view._BAND_GUARD_MS
+    callbacks[0](False)
+    assert view._band_pending == marker
+    assert view._band_guard_timer.isActive()

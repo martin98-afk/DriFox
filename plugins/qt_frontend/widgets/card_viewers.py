@@ -842,6 +842,8 @@ class _PendingStreamPatch:
 
 class CodeWebViewer(ServoView):
     _manage_hidden_frame_pause = False
+    # Windows 普通聊天页也可跳过无人消费的结果。其他平台保留原有排版调度。
+    _silent_scripts = os.name == "nt"
 
     contentHeightChanged = pyqtSignal(int)
     groupHeightChanged = pyqtSignal(int)
@@ -1167,6 +1169,7 @@ class CodeWebViewer(ServoView):
         # [T-041] 首轮 50ms 快速探测（真窗实测 300ms 首轮 + 页面 ready 竞态
         # 使达成中位 642.9ms）；首拍后回退 300ms 稳态间隔，空结果再缩短重试。
         self._geom_cycle = object()
+        self._geom_pending = None
         self._geometry_epoch = 0
         self._geom_poll_count = 0
         self._geom_poll_timer = QTimer(self)
@@ -1642,6 +1645,7 @@ class CodeWebViewer(ServoView):
 
     # 标记帧超时：超过 _BAND_MAX_RETRIES 次仍等不到带标记的帧就放弃本次切带，
     # 否则 _band_pending 永久挂着，后续帧全被当中间态丢弃。
+    _BAND_POSITION_MS = 1200
     _BAND_GUARD_MS = 400
     _BAND_MAX_RETRIES = 3
 
@@ -1824,17 +1828,19 @@ class CodeWebViewer(ServoView):
             self._send("surface_probe", enabled=True)
         self._band_target = top
         self._band_marker_seen = False
-        # 大图表首次栅格化可能超过普通帧超时，避免反复撤销仍在合成的位置。
-        self._band_guard_timer.start(2000 if self._band_has_svg else self._BAND_GUARD_MS)
+        # 长回复首次排版会阻塞脚本队列。先等定位脚本执行，再单独计合成耗时，
+        # 避免脚本还在排队就撤销位置、插入新标记，反复丢弃刚到的正确帧。
+        self._band_guard_timer.start(2000 if self._band_has_svg else self._BAND_POSITION_MS)
 
         def positioned(ok):
-            if sip.isdeleted(self) or self._band_pending != marker:
+            if sip.isdeleted(self) or self._band_pending != marker or self._band_marker_seen:
                 return
             if not ok:
                 self._on_band_guard_timeout()
-            elif ok == "svg":
+                return
+            if ok == "svg":
                 self._band_has_svg = True
-                self._band_guard_timer.start(2000)
+            self._band_guard_timer.start(2000 if self._band_has_svg else self._BAND_GUARD_MS)
 
         self.runJavaScript(
             f"""(() => {{
@@ -2033,7 +2039,7 @@ class CodeWebViewer(ServoView):
                 self._band_marker_seen = True
                 # 撤下标记后的干净帧也可能丢失，两个阶段都要有超时保护。
                 if (timer := self.__dict__.get("_band_guard_timer")) is not None:
-                    timer.start()
+                    timer.start(2000 if self.__dict__.get("_band_has_svg") else self._BAND_GUARD_MS)
                 self.runJavaScript("window._dfxBandMarker?.remove(); delete window._dfxBandMarker")
             return
 
@@ -2407,6 +2413,10 @@ class CodeWebViewer(ServoView):
         )
         if not baseUrl.isEmpty():
             bootstrap = '<base href="' + escape(baseUrl.toString(QUrl.FullyEncoded), quote=True) + '">' + bootstrap
+        # 同一 viewer 重载骨架时，旧文档的异步读数也必须作废。
+        self._geom_pending = None
+        self._body_geom_valid = False
+        self._geom_poll_count = 0
         self._document_loaded = False
         super().setHtml(navigation_html(html, bootstrap) if html else "")
 
@@ -2608,7 +2618,7 @@ class CodeWebViewer(ServoView):
         # → viewer.update_height()）会调到这里，静默丢弃意味着这次高度上报永久
         # 丢失且无任何重试 → 卡片高度停在旧值，表现为「有的卡片跟上、有的没跟上」。
         # 标记由 _on_resize_unlock 消费补发。
-        if self._resize_locked:
+        if self._resize_locked or not self._is_js_ready:
             self._height_report_pending = True
             return
         self._height_report_pending = False
@@ -2639,6 +2649,8 @@ class CodeWebViewer(ServoView):
 
     def _push_doc_resizing(self, on: bool) -> None:
         """把冻结态下发给页面（JS 未就绪 / 页面已死时静默跳过）。"""
+        if not self.__dict__.get("_is_js_ready"):
+            return
         try:
             page = self.page()
             if page is not None:
@@ -2747,10 +2759,16 @@ class CodeWebViewer(ServoView):
         dom_text_len = getattr(page, "_dom_text_len", -1)
         if not group_motion and h < 40 and dom_text_len == 0 and len(self._markdown_text or "") > 200:
             return
-        # [render-watchdog] 文档已有高度 = 内容确实落地，清空自愈计数并停表
-        # （__dict__ 容错：单测用 __new__ 造的无 init 桩对象，getattr 会被
-        #  PyQt 的 __getattr__ 抛 RuntimeError 而不是 AttributeError）
-        if h >= 40 and self.__dict__.get("_live_watch_attempts", 0):
+        # 已通过页面、尺寸和排版代次校验的历史正文可直接确认落地。空骨架、
+        # 只有高度的旧页面及仍在转换的正文继续由探针判定。
+        if (
+            dom_text_len > 0 and h > 0 and self.__dict__.get("_is_history")
+            and not self._streaming and not self.__dict__.get("_history_text_job")
+        ):
+            self._live_watch_attempts = 0
+            self._live_watch_timer.stop()
+            self._cancel_live_probe()
+        elif h >= 40 and self.__dict__.get("_live_watch_attempts", 0):
             self._live_watch_attempts = 0
             _wt = self.__dict__.get("_live_watch_timer")
             if _wt is not None:
@@ -2997,11 +3015,18 @@ class CodeWebViewer(ServoView):
         "return [a,b,x,y,x>0||y>0||!document.body?-1:document.body.scrollHeight].join('|');})()"
     )
 
+    def _cancel_live_probe(self) -> None:
+        if self._live_probe_timer.isActive():
+            self._live_probe_timer.stop()
+            self._live_probe_gen += 1
+
     def _arm_render_watchdog(self, restart: bool = False) -> None:
         """派发渲染后启动落地巡检（restart=False 时已激活则不重启）。"""
         try:
             _wt = self.__dict__.get("_live_watch_timer")
             if _wt is not None and (restart or not _wt.isActive()):
+                if restart:
+                    self._cancel_live_probe()
                 _wt.start(self._LIVE_WATCH_DELAY_MS)
         except RuntimeError:
             pass
@@ -3050,14 +3075,16 @@ class CodeWebViewer(ServoView):
             self._arm_render_watchdog()
             return
         gen = self._live_probe_gen
+        # 进程退出时 runJavaScript 可能同步交回空值，回调必须能停掉本次超时。
+        self._live_probe_timer.start(self._LIVE_WATCH_PROBE_TIMEOUT_MS)
         try:
             self.page().runJavaScript(
                 self._LIVE_WATCH_PROBE_JS,
                 lambda r, _g=gen: self._on_live_probe_result(_g, r),
             )
         except RuntimeError:
-            return
-        self._live_probe_timer.start(self._LIVE_WATCH_PROBE_TIMEOUT_MS)
+            if not sip.isdeleted(self):
+                self._cancel_live_probe()
 
     def _on_live_probe_timeout(self) -> None:
         """探针无回音 = 页面/JS 已死（runJavaScript 回调永不投递）→ 重载骨架。"""
@@ -3172,6 +3199,9 @@ class CodeWebViewer(ServoView):
         """
         if self._geom_cycle is None:
             return
+        # 页面主动推送的滚动位置优先于仍在排队的旧读取。
+        if client_height > 0:
+            self._geom_pending = None
         self._document_height = scroll_height
         self._body_scroll_top = scroll_top
         self._body_client_height = client_height
@@ -3194,6 +3224,11 @@ class CodeWebViewer(ServoView):
             self._geom_poll_timer.stop()
             return
         if self._body_geom_valid:
+            self._geom_poll_timer.stop()
+            return
+        # 宿主冷启动时可排队数秒，提前读到的是 about:blank 的 40px。
+        # loadFinished 或 contentReady 先到者会立即补读并重新启动兜底。
+        if not (self._document_loaded or self._is_js_ready):
             self._geom_poll_timer.stop()
             return
         self._geom_poll_count += 1
@@ -3237,21 +3272,37 @@ class CodeWebViewer(ServoView):
 
     def _request_body_geometry(self):
         # 复用中的旧正文没有参考价值。新正文会主动报告，轮询兜底仍然有效。
-        if "_history_scripts" in self.__dict__:
+        if not (self._document_loaded or self._is_js_ready):
             return
         cycle = self._geom_cycle
         if cycle is None or not self.isVisible():
             # [T-022] 不可见卡片不派 JS：几何读不回来，还白占主线程 IPC。
             return
 
+        if not self._body_geom_valid and not self._geom_poll_count and not self._geom_poll_timer.isActive():
+            self._geom_poll_timer.start(50)
+        if "_history_scripts" in self.__dict__:
+            return
+        # loadFinished、contentReady、轮询和滚轮校准共享一次读取。两秒无响应
+        # 允许重试，迟到的结果不能覆盖重试、重载或复用后的新几何。
+        now = time.monotonic()
+        pending = self._geom_pending
+        if pending is not None and pending[0] is cycle and now < pending[1]:
+            return
+        request = self._geom_pending = (cycle, now + 2.0)
+
         def received(result):
-            if not sip.isdeleted(self) and cycle is self._geom_cycle:
+            if sip.isdeleted(self) or self._geom_pending is not request:
+                return
+            self._geom_pending = None
+            if cycle is self._geom_cycle:
                 self._on_geom_poll_result(result)
 
         try:
             self.page().runJavaScript(_BODY_GEOM_READ_JS, received)
         except RuntimeError:
             if not sip.isdeleted(self):
+                self._geom_pending = None
                 self._geom_poll_timer.stop()
 
     def _on_geom_poll_result(self, result):
@@ -3513,6 +3564,8 @@ class CodeWebViewer(ServoView):
         # 覆盖「viewer 创建时窗口正在拖动」的窗口。
         if getattr(self, "_doc_resizing_state", False):
             self._push_doc_resizing(True)
+        if self._height_report_pending and not self._resize_locked:
+            self._do_resize_check()
         # 字体变量兜底：骨架 HTML 是按构建期字体分桶缓存的，从取缓存到 JS
         # 就绪之间配置可能已变（用户在别的窗口切了字体）；且池化复用的骨架
         # 保留上一张卡片的字体。这里比对一次，不一致就注入（一致则零 IPC）。
@@ -11703,6 +11756,8 @@ class CodeWebViewer(ServoView):
             except Exception:
                 logger.exception("长正文后台转换失败，本次回退到同步渲染")
                 self._history_text_failed = stamp
+        # 后台转换完成才开始派发正文，之前对空骨架的探针不能重载新页面。
+        self._arm_render_watchdog(restart=True)
         self._perform_update()
 
     def _perform_update_v2(self) -> bool:

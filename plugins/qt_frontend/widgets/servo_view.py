@@ -992,6 +992,7 @@ class _ChatServoProcess(_ServoProcess):
 
 class ServoView(QWidget):
     _manage_hidden_frame_pause = True
+    _silent_scripts = False
     _preview_splitter_resize = True
     _pending_splitter_views: WeakSet["ServoView"] = WeakSet()
     _resize_columns: tuple[tuple[int, int, int], ...] = ()
@@ -1268,7 +1269,7 @@ class ServoView(QWidget):
             self._send_theme()
 
     def runJavaScript(self, script: str, callback: Callable | None = None):
-        if callback is None and self.__dict__.get("_frame_budget"):
+        if callback is None and (self._silent_scripts or self.__dict__.get("_frame_budget")):
             if (scripts := self.__dict__.get("_history_scripts")) is not None:
                 scripts.append(script)
                 return
