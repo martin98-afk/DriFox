@@ -11,6 +11,12 @@
 
 ## 一、实施台账（2026-11-19 性能批）
 
+### 2026-12-30 · 接入 DriFox Servo Host v1.0.3
+
+- [宿主 v1.0.3](https://github.com/martin98-afk/DriFox-Servo/releases/tag/v1.0.3) 对应宿主 `afbbaed` 和引擎 `59c148703`，包含下述第 22、23 阶段的代码，并保留顶层 `await` 异常上报。
+- `native/servo-host/VERSION` 和 `plugins/qt_frontend/resources/servo/VERSION` 同步为 `v1.0.3`。发行打包通过 `tools/fetch_servo_host.py` 读取后者。开发环境可运行 `.venv/bin/python tools/fetch_servo_host.py` 获取当前平台的发行文件。macOS 还会校验并提取清单内的 GStreamer 运行库。
+- 版本固定只影响宿主。更新后新启动的渲染进程使用新文件，外部路径覆盖仍优先。
+
 ### 2026-12-30 · 第 23 阶段，Qt 会话合成和 WebRender 物理表面
 
 引擎 `3d8ba138b`、宿主 `bef1342`，客户端对照基线 `78dafc57d`。引擎仓库 `docs/components/rendering-stage23.md` 和同名 JSON 记录逐次结果。使用本机源码入口，未修改发布版本。
