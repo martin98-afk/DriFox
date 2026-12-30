@@ -25,12 +25,16 @@ class DuplexChannel:
         self.closed = threading.Event()
         self.lock = threading.Lock()
         self.writing = threading.Lock()
-        self.local = threading.local()
-        self.waiters = {}
+        self.incoming = queue.SimpleQueue()
         self.owner = threading.current_thread()
+        self.reader = threading.Thread(target=self._read, name="zero-duplex-reader", daemon=True)
 
     def start(self):
-        threading.Thread(target=self._read, name="zero-duplex-reader", daemon=True).start()
+        self.reader.start()
+
+    def join(self):
+        if self.reader.is_alive() and self.reader is not threading.current_thread():
+            self.reader.join(timeout=2)
 
     def close(self):
         with self.lock:
@@ -55,17 +59,16 @@ class DuplexChannel:
     def call(self, operation, *, timeout=30, **data):
         request = next(self.sequence)
         future = Future()
-        # 只允许在所属线程内嵌套执行当前请求的回调，不泵送无关 UI 事件。
-        inbox = queue.Queue() if threading.current_thread() is self.owner else None
+        # 两个主线程可能同时调用对方。等待时只派发对端的请求，不运行 UI 和通知队列。
+        inbox = self.incoming if threading.current_thread() is self.owner else None
         with self.lock:
             if self.closed.is_set():
                 raise ConnectionError("进程连接已断开")
             self.pending[request] = future
             if inbox is not None:
-                self.waiters[request] = inbox
                 future.add_done_callback(lambda _: inbox.put(None))
         try:
-            self.send(request=request, parent=getattr(self.local, "parent", None), op=operation, data=data)
+            self.send(request=request, op=operation, data=data)
             if inbox is None:
                 return future.result(timeout)
             deadline = time.monotonic() + timeout
@@ -82,17 +85,15 @@ class DuplexChannel:
         finally:
             with self.lock:
                 self.pending.pop(request, None)
-                self.waiters.pop(request, None)
 
     def _read(self):
         try:
             while not self.closed.is_set():
                 frame = receive(self.socket, limit=self.limit)
                 if "reply" not in frame:
-                    with self.lock:
-                        inbox = self.waiters.get(frame.get("parent"))
-                    if inbox is not None:
-                        inbox.put(frame)
+                    if frame.get("request"):
+                        self.incoming.put(frame)
+                        self.post(self._dispatch_request)
                     else:
                         self.post(lambda packet=frame: self._deliver(packet))
                     continue
@@ -108,12 +109,19 @@ class DuplexChannel:
         finally:
             self.close()
 
+    def _dispatch_request(self):
+        try:
+            frame = self.incoming.get_nowait()
+            while frame is None:
+                frame = self.incoming.get_nowait()
+        except queue.Empty:
+            return
+        self._deliver(frame)
+
     def _deliver(self, frame):
         if self.closed.is_set():
             return
         request = frame.get("request")
-        previous = getattr(self.local, "parent", None)
-        self.local.parent = request
         try:
             result = self.handler(frame["op"], **frame["data"])
             if request:
@@ -121,6 +129,5 @@ class DuplexChannel:
         except Exception as exc:
             if not request:
                 raise
-            self.send(reply=request, error=type(exc).__name__, message=str(exc))
-        finally:
-            self.local.parent = previous
+            error = next((cls.__name__ for cls in type(exc).__mro__ if cls.__name__ in _ERRORS),"RuntimeError")
+            self.send(reply=request, error=error, message=str(exc))

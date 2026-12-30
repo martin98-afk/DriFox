@@ -10,7 +10,7 @@ from PyQt5 import sip
 from PyQt5.QtCore import QObject, pyqtSignal
 
 from .dependencies import (
-    active_storage, agents, engine_memory, shared_history, backend_connect, teams,
+    active_storage, agents, engine_memory, shared_history, backend_connect,
 )
 
 
@@ -143,8 +143,10 @@ class SessionClient(QObject):
             old()
         self._bindings[name] = self._transport.subscribe(self._key, name, callback)
 
-    def initialize(self, *, workdir):
+    def initialize(self, *, workdir, prepare_attachments=None):
         self._send("initialize", workdir=workdir)
+        if prepare_attachments:
+            self._listen("prepare_attachments", _slot(prepare_attachments))
 
     def set_session_terminal_hook(self, fn):
         self._listen("terminal", _slot(fn))
@@ -173,7 +175,6 @@ class SessionClient(QObject):
     selected_agent = property(lambda self: self._read("agent"))
     turn_callbacks = property(lambda self: self._read("callbacks"))
     current_project = property(lambda self: self._read("project"), lambda self, value: self._send("set_project", value))
-    team_client = property(lambda self: teams())
     agent_manager = property(lambda self: agents())
     memory_manager = property(lambda self: engine_memory() if self._read("memory_ready") else None)
     history_manager = property(lambda self: shared_history())

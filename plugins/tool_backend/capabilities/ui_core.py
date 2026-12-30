@@ -224,9 +224,9 @@ def _tool_unregister(host: Any, ctx: Any):
 
 def _team_dispatch(host: Any):
     def dispatch(sid, run_id, leader, text):
-        from ..team.team_manager import TeamManager
+        from ..dependencies import teams
 
-        manager = getattr(getattr(host, "backend", None), "team_client", None) or TeamManager.get_instance()
+        manager = teams()
         sessions = getattr(host, "session_manager", None)
         current = sessions.get_current_session() if sessions else None
         if not sid or getattr(current, "session_id", None) != sid or not run_id or not leader or not text:
@@ -251,7 +251,9 @@ def _team_read(host: Any):
     """
     from .facets import build_facet
 
-    return build_facet("team.read", target=getattr(getattr(host, "backend", None), "team_client", None))
+    from ..dependencies import teams
+
+    return build_facet("team.read", target=teams())
 
 
 def publish(services):

@@ -3,7 +3,7 @@
   "display_name": {
     "zh": "独立后端"
   },
-  "description": "管理无窗口服务进程、桌面会话连接与反向交互",
+  "description": "声明桌面执行进程与无窗口服务入口",
   "version": "1.0.0",
   "type": "system",
   "api_version": 2,
@@ -23,60 +23,6 @@
     "launch_scopes": {
       "desktop": "desktop",
       "zero-desktop": "desktop"
-    },
-    "process_pool": {
-      "services": {
-        "system-im": "host"
-      },
-      "components": {
-        "system-subagent": {
-          "location": "worker",
-          "exports": {
-            "service.system-subagent:runtime": {
-              "methods": [
-                "subscribe_task",
-                "running_snapshot",
-                "get_tasks_status_with_details",
-                "list_model_profiles",
-                "inherited_turn",
-                "latest_task_for_session",
-                "list_profiles",
-                "received",
-                "task_snapshot",
-                "list_active_tasks",
-                "task_failed",
-                "get_all_active_tasks_with_details",
-                "control_thread",
-                "stop_task",
-                "cancel_task",
-                "send_result",
-                "get_running_tasks",
-                "get_finished_tasks",
-                "get_task_logs",
-                "execute_task",
-                "respond_permission"
-              ],
-              "signals": [
-                "batch_finished",
-                "permission_requested",
-                "task_started",
-                "task_finished",
-                "delivery_status"
-              ],
-              "children": {
-                "thread_store": [
-                  "find_turn",
-                  "history",
-                  "log_headers",
-                  "log_page",
-                  "thread_for_turn",
-                  "turn_headers"
-                ]
-              }
-            }
-          }
-        }
-      }
     }
   },
   "reload_paths": {

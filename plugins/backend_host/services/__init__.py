@@ -3,11 +3,16 @@
 from contextlib import contextmanager
 
 
+def _context(host):
+    scope = getattr(host, "_window_id", "") or getattr(getattr(host, "_backend", None), "_window_id", "")
+    return {"_window_id": str(scope)} if scope else None
+
+
 def _worker(sock):
     from drifox_zero.process_pool import ProcessPool
     from ..dependencies import dispatch, plugin_host
 
-    node = ProcessPool(sock, post=dispatch.post, worker=True)
+    node = ProcessPool(sock, post=dispatch.post, describe=_context, worker=True)
     host = plugin_host()
     try:
         node.join(host.start_runtime)
@@ -26,7 +31,7 @@ def _desktop():
     from drifox_zero.process_pool import start_process
     from ..dependencies import dispatch
 
-    hub = start_process(entry="main.py", flag="--backend-worker", post=dispatch.post)
+    hub = start_process(entry="main.py", flag="--backend-worker", post=dispatch.post, describe=_context)
     try:
         yield
     finally:

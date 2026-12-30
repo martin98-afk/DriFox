@@ -96,7 +96,7 @@ def open_client(scope, action):
         nonlocal controller
         if controller is None:
             controller = tool_permission_controller.ToolPermissionController()
-            stack.callback(controller.close)
+            lifetime.callback(controller.close)
             client.command("set_tool_permission_controller",controller)
         controller.restore_snapshot(snapshot)
 
@@ -129,7 +129,7 @@ def open_client(scope, action):
 def observe(callback):
     bus = event_bus()
     bus.subscribe("team.membership_changed",callback)
-    return lambda: bus.unsubscribe("team.membership_changed",callback)
+    return MODEL_SETTINGS, lambda: bus.unsubscribe("team.membership_changed",callback)
 
 
 MODEL_SETTINGS = (

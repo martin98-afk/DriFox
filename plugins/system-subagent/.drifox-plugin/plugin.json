@@ -17,6 +17,53 @@
     "license": "GPL-3.0-or-later",
     "type": "system",
     "api_version": 2,
+    "service_placement": {
+        "location": "worker",
+        "exports": {
+            "service.system-subagent:runtime": {
+                "methods": [
+                    "cancel_task",
+                    "control_thread",
+                    "execute_task",
+                    "get_all_active_tasks_with_details",
+                    "get_finished_tasks",
+                    "get_running_tasks",
+                    "get_task_logs",
+                    "get_tasks_status_with_details",
+                    "inherited_turn",
+                    "latest_task_for_session",
+                    "list_active_tasks",
+                    "list_model_profiles",
+                    "list_profiles",
+                    "received",
+                    "respond_permission",
+                    "running_snapshot",
+                    "send_result",
+                    "stop_task",
+                    "subscribe_task",
+                    "task_failed",
+                    "task_snapshot"
+                ],
+                "signals": [
+                    "batch_finished",
+                    "permission_requested",
+                    "task_started",
+                    "task_finished",
+                    "delivery_status"
+                ],
+                "children": {
+                    "thread_store": [
+                        "find_turn",
+                        "history",
+                        "log_headers",
+                        "log_page",
+                        "thread_for_turn",
+                        "turn_headers"
+                    ]
+                }
+            }
+        }
+    },
     "components": {
         "commands": true,
         "tools": true,

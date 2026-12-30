@@ -27,6 +27,15 @@ def install_backend_probe():
     original = Server.receive
 
     def receive(self, op, **data):
+        if op == "verify_subagent":
+            from pathlib import Path
+
+            current = self.registry._service_scopes["system-subagent"]
+            if not hasattr(self, "initial_scope"):
+                self.initial_scope = current
+            source = Path.cwd() / "plugins/system-subagent/services/__init__.py"
+            return {"generation": id(current), "closed": self.initial_scope.closed,
+                    "revision": current._service_sources[source].hex()}
         if op == "verify_bridge":
             import sys
             from drifox_zero.loaders.live_source import reload_status

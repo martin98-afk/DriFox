@@ -1539,7 +1539,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             initial_workdir = None
         else:
             initial_workdir = str(Path(__file__).resolve().parents[2])
-        self.backend.initialize(workdir=initial_workdir)
+        self.backend.initialize(workdir=initial_workdir, prepare_attachments=self._prepare_background_attachments)
         # ── 批4：backend 延迟创建迁移至队列（N16-N19）+ 前置保护任务（4-0a/N21）──
         q = self._deferred_queue
         q.register(

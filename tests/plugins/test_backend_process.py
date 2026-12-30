@@ -21,7 +21,7 @@ def test_result_notice(kind, success):
         diff="+新增", data={"rows": [1]}, artifacts=[{"name": "附件"}], todos=[],
         image_data={"mime": "image/png", "data": "YWJj"},
     )
-    value = fields
+    value = dict(fields)
     if kind == "legacy":
         value = SimpleNamespace(**fields, controller=object())
     elif kind == "sdk":
@@ -32,7 +32,7 @@ def test_result_notice(kind, success):
         received = []
         _event(lambda values, *_: received.append(values), name, "id", "tool", {}, value)
         result = received[0][3]
-        assert all(result[key] == expected for key, expected in fields.items() if key != "controller")
+        assert all(result[key] == expected for key, expected in fields.items())
         assert "controller" not in result
         assert encode(result)
 

@@ -38,7 +38,7 @@ class RemoteCall:
 
 class Signal:
     def __init__(self, target, name):
-        self.target = target
+        self.target = weakref.proxy(target)
         self.name = name
         self.slots = {}
 
@@ -95,6 +95,12 @@ class References:
         with self.lock:
             self.entries.pop(key, None)
 
+    def discard(self, check):
+        with self.lock:
+            for key, entry in tuple(self.entries.items()):
+                if entry[1] is check:
+                    self.entries.pop(key, None)
+
     def clear(self):
         with self.lock:
             self.entries.clear()
@@ -117,7 +123,11 @@ class References:
                 signal = getattr(target, member)
                 callback, = args
                 signal.connect(callback)
-                return self.encode(lambda: signal.disconnect(callback), check)
+                def disconnect():
+                    signal.disconnect(callback)
+                scope = getattr(check, "scope", None)
+                stop = scope.on_dispose(disconnect) if scope is not None else disconnect
+                return self.encode(stop, check)
             if member in interface.get("methods", ()):
                 target = getattr(target, member)
             else:
@@ -178,6 +188,7 @@ class References:
                         self.release(obj["key"])
                         return proxy
                     self.proxies[token] = proxy = Interface(self, obj["key"], api, check)
+                    proxy._identity = obj["identity"]
                     return proxy
                 return RemoteCall(self, obj["key"], obj["notify"], check)
             if tag == "pairs":

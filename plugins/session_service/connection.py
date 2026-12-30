@@ -3,8 +3,7 @@
 from copy import deepcopy
 from functools import partial
 from types import SimpleNamespace
-from drifox_zero.application import link
-from drifox_zero.capabilities.references import notification
+from drifox_zero.application import link, notification
 
 actions = link("service.session_service:action_queue")
 agent_policy = link("service.session_service:agent_policy")
@@ -16,12 +15,6 @@ settings = link("service.foundation:settings")
 event_bus = link("service.foundation:event_bus")
 _workspace = link("service.tool_service:workspace")
 _activity = link("service.session_service:activity")
-
-MODEL_SETTINGS = (
-    "llm_model_overrides", "llm_saved_providers", "llm_selected_model", "llm_subagent_default_model",
-    "llm_enabled_skills", "llm_primary_agent", "llm_agent_runtime", "llm_visual_preference",
-    "llm_desktop_automation_enabled",
-)
 
 _client = None
 _listeners = {}
@@ -64,12 +57,13 @@ class SessionViews:
 
     def _watch(self):
         config = settings()
-        for key in MODEL_SETTINGS:
+        names, stop = observe_members(notification(lambda payload:event_bus().publish("team.membership_changed", **payload)))
+        self.watches.append(stop)
+        for key in names:
             item = getattr(config, key)
             sub = item.valueChanged.connect(partial(set_preference, key))
             self.watches.append(partial(item.valueChanged.disconnect, sub))
             set_preference(key, item.value)
-        self.watches.append(observe_members(notification(lambda payload:event_bus().publish("team.membership_changed", **payload))))
 
     def _action(self, scope, action, payload, immediate=False):
         if not immediate or not actions.submit_immediate(scope, action, payload):

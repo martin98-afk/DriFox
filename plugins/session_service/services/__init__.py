@@ -28,7 +28,7 @@ def register_system(services):
     from drifox_zero.loaders.registration import publish
 
     publish(services)
-    from ..bindings import factory, operation
+    from ..bindings import factory, operation, activity_service
 
     if services.surface == "runtime":
         services.provide("session_directory", operation("session.session_directory"))
@@ -36,7 +36,7 @@ def register_system(services):
         services.provide("create_team_member", operation("session.create_team_member"))
         services.provide("session_reader", _session_reader)
         services.provide("action_queue", operation("session.action_queue"))
-        services.provide("activity", operation("session.activity"))
+        services.provide("activity", activity_service)
         services.provide("agent_policy", operation("session.agent_policy"))
         services.provide("agents", operation("session.agents"))
         services.provide("builtin_commands", operation("session.builtin_commands"))
@@ -53,12 +53,13 @@ def register_system(services):
         services.provide("message_merge", operation("session.message_merge"))
         services.provide("messages", operation("session.messages"))
         from ..connection import connect, activity
+        from ..bindings import observe_members, open_client, set_preference
 
         services.provide("connect", connect)
         services.provide("client_activity", activity)
-        services.provide("observe_members", operation("session.observe_members"))
-        services.provide("set_preference", operation("session.set_preference"))
-        services.provide("open_client", operation("session.open_client"))
+        services.provide("observe_members", observe_members)
+        services.provide("set_preference", set_preference)
+        services.provide("open_client", open_client)
         _state = operation("session.session_state")
         _command = operation("session.session_command")
         services.provide("session_command", _command)

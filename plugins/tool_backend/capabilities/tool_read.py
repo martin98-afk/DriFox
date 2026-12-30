@@ -20,6 +20,7 @@ class ToolInfo:
     danger: str
     icon: str
     schema: dict
+    permission_arg: str = ""
 
 
 def _info(entry):
@@ -38,6 +39,7 @@ def _info(entry):
         entry.danger,
         entry.icon,
         deepcopy(entry.schema),
+        str((getattr(entry, "metadata", None) or {}).get("permission_arg", "")),
     )
 
 

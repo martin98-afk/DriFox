@@ -359,7 +359,10 @@ class CapabilityRegistry:
             if (
                 prior is not None
                 and self._entries.get(key) is prior
-                and prior.provider is entry.provider
+                and (prior.provider is entry.provider or (
+                    self.process_pool is not None and self.process_pool.manages(*key)
+                    and prior.turn_action is not None and prior.turn_action is entry.turn_action
+                ))
                 and prior.owner == entry.owner
                 and prior.experimental == entry.experimental
             ):
@@ -391,7 +394,10 @@ class CapabilityRegistry:
                     old.entries.update(previous.entries)
                     old.aliases.update(previous.aliases)
                 if candidate is not None:
-                    if retain_identical and previous is not None and group[1] != "runtime":
+                    if self.process_pool is not None:
+                        for key in candidate.entries.keys() & self.process_pool.remote:
+                            del candidate.entries[key]
+                    if retain_identical and previous is not None and (group[1] != "runtime" or self.process_pool is not None):
                         self._retain_factories(previous, candidate)
                     for current, incoming in ((new.entries, candidate.entries), (new.aliases, candidate.aliases)):
                         collision = current.keys() & incoming.keys()

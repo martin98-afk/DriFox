@@ -67,7 +67,7 @@ def main():
     if "--backend-worker" in sys.argv[1:]:
         import socket
 
-        with socket.socket(fileno=int(os.environ.pop("DRIFOX_BACKEND_FD"))) as channel:
+        with socket.socket(fileno=int(os.environ.pop("ZERO_PROCESS_FD"))) as channel:
             channel.set_inheritable(False)
             configure(getattr(sys, "_MEIPASS", None) or Path(__file__).resolve().parent, mode="cli")
             from drifox_zero.application import launch

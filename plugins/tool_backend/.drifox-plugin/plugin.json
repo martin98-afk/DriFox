@@ -53,6 +53,7 @@
     "service.session_service:messages",
     "service.session_service:session_hooks",
     "service.system-subagent:runtime",
+    "service.tool_service:teams",
     "tool.implementation.register"
   ],
   "system_services": {

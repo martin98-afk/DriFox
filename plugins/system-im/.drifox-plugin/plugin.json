@@ -16,6 +16,9 @@
     "license": "GPL-3.0-or-later",
     "type": "system",
     "api_version": 2,
+    "service_placement": {
+        "location": "host"
+    },
     "components": {
         "services": true,
         "ui": true

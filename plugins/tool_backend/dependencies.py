@@ -2,6 +2,7 @@
 
 from drifox_zero.application import link, optional
 
+teams = link("service.tool_service:teams")
 action_queue = link("service.session_service:action_queue")
 agents = link("service.session_service:agents")
 budget = link("service.context_service:budget")
