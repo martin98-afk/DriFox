@@ -425,7 +425,7 @@ class TestSignals:
         "ai_state_changed",
         "_models_dev_ready",
         "_tool_registry_changed",
-        "_approval_review_ready", "_ctx_usage_ready", "_reload_ctx_ready", "_history_load_ready",
+        "_branch_ready", "_ctx_usage_ready", "_reload_ctx_ready", "_history_load_ready",
         "_deferred_send_ready", "_action_enqueued", "_team_spawn_now", "_team_leave_now", "_providers_ready",
     }
 

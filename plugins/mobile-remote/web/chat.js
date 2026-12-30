@@ -6,7 +6,7 @@ try { token = localStorage.getItem(TOKEN_KEY) || ''; } catch { /* 隐私模式�
 let chosen = '', windowId = '', sessionId = '', windows = [], messages = [];
 let leftEdge = null;
 let pendingKey = '', runId = '', busy = false, generation = 0, revision = 0;
-let timer, stream, connected = false, switching = false, online = false;
+let timer, stream, lastPacket = 0, switching = false, online = false;
 let stateTag = '', statePath = '', reading = null, queued = false, failures = 0;
 let displayFailed = false;
 const actionsPending = new Set();
@@ -239,6 +239,8 @@ function clearOutput() {
   output = null;
   $('live').hidden = true;
   $('liveText').replaceChildren();
+  $('liveNote').hidden = true;
+  $('liveNote').textContent = '';
 }
 function paintOutput() {
   const box = $('messages');
@@ -250,44 +252,60 @@ function paintOutput() {
   for (const m of messages.slice(user + 1)) {
     if (m.role === 'assistant' && m.content && text.startsWith(m.content)) text = text.slice(m.content.length);
   }
-  $('live').hidden = !text;
+  const count = output.pendingChars;
+  $('live').hidden = !text && !count;
+  $('liveNote').hidden = !count;
+  $('liveNote').textContent = count ? '已生成 ' + count + ' 字，核验后显示正文' : '';
   if (output.painted !== text) {
     output.painted = text;
     $('liveText').replaceChildren();
-    appendReply($('liveText'), text);
+    if (text) appendReply($('liveText'), text);
   }
   if (stick) box.scrollTop = box.scrollHeight;
   syncJump();
 }
+function applyPart(current, part) {
+  if (part.append && current.position.cursor === part.cursor) current.text += part.text;
+  else current.text = part.text;
+  current.position = {cursor:part.cursor, offset:part.offset};
+  current.pendingChars = part.pending_chars || 0;
+  current.updated = Date.now();
+  paintOutput();
+}
 async function followOutput() {
   if (output || document.hidden || !token || !sessionId) return;
-  const current = output = {sid:sessionId, text:'', controller:new AbortController()};
-  let cursor = '', offset = 0, retries = 0;
+  const current = output = {
+    sid:sessionId, text:'', pendingChars:0, controller:new AbortController(),
+    position:{cursor:'', offset:0}, updated:Date.now()
+  };
+  let retries = 0;
   try {
     while (current === output && !document.hidden) {
-      const params = new URLSearchParams({session_id:current.sid, cursor, offset});
+      const position = current.position;
+      const params = new URLSearchParams({session_id:current.sid, ...position, pending_chars:current.pendingChars});
       let part;
       try {
         part = await api('/api/live?' + params, undefined, '', current.controller);
         retries = 0;
-      } catch (error) {
-        if (current !== output || document.hidden || (error.status && error.status < 500) || retries >= 2) throw error;
-        await new Promise(resolve => setTimeout(resolve, ++retries * 450));
+      } catch {
+        if (current !== output || document.hidden) return;
+        // 正文通道失败时保留当前位置，让下一次状态请求接管，避免反复清空同一条回复。
+        current.updated = 0;
+        retries = Math.min(retries + 1, 4);
+        await new Promise(resolve => setTimeout(resolve, 450 * 2 ** (retries - 1)));
         if (current !== output || current.sid !== sessionId || document.hidden) return;
         current.controller = new AbortController();
         continue;
       }
       if (current !== output || current.sid !== sessionId) return;
+      // 状态快照可能已补齐这批文字，丢弃迟到的旧响应。
+      if (current.position !== position) continue;
       if (!part.running) {
         stateTag = '';
         await refresh();
         break;
       }
-      if (part.append && cursor === part.cursor) current.text += part.text;
-      else current.text = part.text;
-      cursor = part.cursor;
-      offset = part.offset;
-      paintOutput();
+      applyPart(current, part);
     }
   } catch {
     if (current === output) stateTag = '';
@@ -378,7 +396,9 @@ function renderPending(pending, win) {
   box.replaceChildren();
   box.scrollTop = 0;
   const perm = pending.permission;
-  if (win?.permission_id && perm && Object.keys(perm).length) {
+  if (win?.permission_id && perm?.reviewing) {
+    box.append(node('p','AI 正在审核这次工具调用。如需你确认，审批卡会在这里出现。'));
+  } else if (win?.permission_id && perm && Object.keys(perm).length) {
     const actions = node('div', null, 'actions');
     const toolName = perm.name || perm.tool_name || perm.function?.name || '工具';
     const details = node('details');
@@ -388,6 +408,7 @@ function renderPending(pending, win) {
     const heading = node('h3','允许调用「' + toolName + '」？');
     heading.prepend(icon('shield'));
     box.append(heading);
+    if (perm.review_note) box.append(node('p', perm.review_note));
     if (perm.workdir) box.append(node('small', '工作目录 · ' + perm.workdir));
     if (command) box.append(node('pre', String(command), 'preview'));
     else details.open = true;
@@ -495,7 +516,9 @@ async function readState(controller) {
   const request = ++revision;
   let received = false;
   try {
-    const path = '/api/state?view=chat' + (following ? '&follow=1' : chosen ? '&session_id=' + encodeURIComponent(chosen) : '');
+    const position = output && Date.now() - output.updated >= 1000 ? output.position : null;
+    const sync = position ? '&sync_live=1&' + new URLSearchParams(position) : '';
+    const path = '/api/state?view=chat' + sync + (following ? '&follow=1' : chosen ? '&session_id=' + encodeURIComponent(chosen) : '');
     const data = await api(path, undefined, online && !switching && path === statePath ? stateTag : '', controller);
     if (request !== revision || !token) return;
     failures = 0;
@@ -587,7 +610,10 @@ async function readState(controller) {
       $('messages').scrollTop = saved?.top ?? $('messages').scrollHeight;
       syncJump();
     }
-    if (data.live) followOutput();
+    if (data.live) {
+      if (data.live_part?.running && position && output?.position === position) applyPart(output, data.live_part);
+      followOutput();
+    }
     status(!win ? '等待电脑窗口' : win.permission_id ? '等待授权' : win.question_id ? '等待回答' :
       win.state === 'question' ? '等待处理' : win.state === 'error' ? '出错' : busy ? '正在生成' : '已连接', busy ? 'busy' : 'on');
   } catch (err) {
@@ -691,12 +717,12 @@ async function listen(epoch) {
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let chunk = '';
-    connected = true;
     stateTag = '';
     await refresh();
     while (epoch === generation) {
       const {done, value} = await reader.read();
-      if (done) break;
+      if (done || epoch !== generation || stream !== controller) break;
+      lastPacket = Date.now();
       chunk += decoder.decode(value, {stream:true});
       let split;
       while ((split = chunk.indexOf('\n\n')) >= 0) {
@@ -707,7 +733,7 @@ async function listen(epoch) {
     }
   } catch { /* 窗口重连期间由状态轮询接管。 */ }
   finally {
-    if (epoch === generation && stream === controller) { connected = false; stream = null; stateTag = ''; }
+    if (epoch === generation && stream === controller) { lastPacket = 0; stream = null; stateTag = ''; }
   }
 }
 
@@ -725,7 +751,7 @@ function logout(message = '') {
   failures = 0;
   displayFailed = false;
   busy = switching = queued = false;
-  connected = false;
+  lastPacket = 0;
   try { localStorage.removeItem(TOKEN_KEY); } catch { /* 存储受限，仍清理内存。 */ }
   online = false;
   $('offline').hidden = true;
@@ -773,7 +799,7 @@ function enter() {
   fitInput();
   fitScreen();
   const epoch = ++generation;
-  let retryAt = 0, cycle = 0;
+  let retryAt = 0, cycle = 0, lastCheck = 0;
   async function tick() {
     if (epoch !== generation) return;
     if (document.hidden) return;
@@ -782,9 +808,14 @@ function enter() {
       retryAt = Date.now() + 15000;
       listen(epoch);
     }
-    await refresh();
+    // 收到响应头不代表事件能穿过代理。只有持续收到心跳的空闲页才降低快照频率。
+    const now = Date.now();
+    if (busy || failures || !lastPacket || now - lastPacket >= 1500 || now - lastCheck >= 6000) {
+      lastCheck = now;
+      await refresh();
+    }
     const retry = failures === 1 && online ? 600 : Math.min(1500 * 2 ** (failures - 1), 15000);
-    const delay = failures ? retry : connected && !busy ? 6000 : 1500;
+    const delay = failures ? retry : 1500;
     if (turn === cycle && epoch === generation && !document.hidden) timer = setTimeout(tick, delay);
   }
   document.onvisibilitychange = () => {
@@ -797,7 +828,7 @@ function enter() {
       clearOutput();
       stream?.abort();
       stream = null;
-      connected = false;
+      lastPacket = 0;
       stateTag = '';
     } else { retryAt = 0; tick(); loadSidebar(); }
   };

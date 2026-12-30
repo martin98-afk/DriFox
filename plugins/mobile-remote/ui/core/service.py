@@ -228,7 +228,12 @@ class RemoteService:
     # ──────────────────── 状态 ────────────────────
 
     def state(
-        self, window_id: str = "", session_id: str = "", chat: bool = False, follow: bool = False
+        self,
+        window_id: str = "",
+        session_id: str = "",
+        chat: bool = False,
+        follow: bool = False,
+        live_position: tuple[str, int] | None = None,
     ) -> Dict[str, Any]:
         rows = list_windows()
         current = current_window()
@@ -260,12 +265,16 @@ class RemoteService:
                     snap = {}
         pending: Dict[str, Any] = {}
         streaming = False
+        live_part = None
         if row:
             if row.get("state") in ("thinking", "streaming", "tool_running"):
                 if stream:
                     self.live.track(chosen, chosen_window)
                     self.live.update(chosen, *stream)
                     streaming = True
+                    # 长轮询滞后时用这次快照补齐增量。只读已选中的会话，Qt 线程不等待。
+                    if live_position is not None:
+                        live_part = self.live.read(chosen, *live_position, lambda: True, timeout=0)
             if not snap.get("session_id"):
                 snap.update(session_id=row["session_id"], name=row.get("title", ""))
             sid = snap["session_id"]
@@ -281,7 +290,9 @@ class RemoteService:
                     self._projects_until = now + 10
                 snap["project"] = self._projects[sid]
             if row["permission_id"]:
-                pending["permission"] = permission_snapshot(chosen_window, row["session_id"], row["permission_id"])
+                pending["permission"] = permission_snapshot(
+                    chosen_window, row["session_id"], row["permission_id"], row.get("request_id", "")
+                )
             elif row["question_id"] or row.get("state") == "question":
                 question = question_snapshot(chosen_window, row["session_id"])
                 cid = str(question.get("tool_call_id") or question.get("call_id") or row["question_id"])
@@ -303,6 +314,7 @@ class RemoteService:
             "session_id": chosen,
             "snapshot": snap,
             "live": streaming,
+            **({"live_part": live_part} if live_part else {}),
             "pending": pending,
         }
 

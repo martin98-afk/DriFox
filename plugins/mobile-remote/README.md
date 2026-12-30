@@ -83,11 +83,11 @@ Tailscale 设备登录独立于 DriFox 的模型、同步及 MCP OAuth。浏览�
 - 点「工作记录」按需查看工具参数与输出，点「加载更早的记录」继续翻页。「差异片段」支持点选一行带回草稿，编辑后手动发送。片段可能来自尚未执行的编辑请求或截断的输出，不能用作工作区变更清单。
 - 草稿按会话保存，发送失败可以修改后重试。点回形针添加照片和文件，点 × 移除。可只发附件，每条最多 8 个文件，合计不超过 16 MiB。待发附件只保留在当前页面，刷新后需重选。键盘用 Shift + Enter 换行，触屏可以点换行图标。
 - 生成中点「补充本轮」提交纯文字，模型下次读取上下文时才有机会处理，未消费的补充不会自动发起下一轮。点「排队」可以带附件继续追问。「停止」只针对所选会话的当前轮次。
-- 需要授权或回答时，底部显示请求卡。切换会话会保留未提交的选项和自填内容。只有桌面已开放的人工审批可以「允许一次」或「拒绝」。请核对命令、目录和完整参数，危险操作要等桌面的防误触倒计时结束。需要桌面卡时按提示切换电脑会话。
+- 需要授权或回答时，底部显示请求卡。切换会话会保留未提交的选项和自填内容。点「待回答」或「待授权」可以处理其他会话，不会切换电脑当前会话。核对工具、工作目录和参数后，可对当前人工审批选择「允许一次」或「拒绝」。自动审核交给宿主处理。旧宿主未提供后台审批时，仍可能需要在电脑上打开会话。
 
 ### 连接与恢复
 
-- 短暂断网会保留对话和草稿，恢复连接后自动同步，也可以点「立即重试」。页面不会自动重发消息或操作。查看新内容和执行操作需要连到电脑。宿主和网页都支持实时正文时可看到增量输出，上游整段返回时直接显示完整回复。
+- 短暂断网会保留对话和草稿，恢复连接后自动同步，也可以点「立即重试」。页面不会自动重发消息或操作。查看新内容和执行操作需要连到电脑。电脑上发起的对话也会逐段显示已发布的正文。若宿主要核验执行结果，网页会先显示已生成的字数，核验后再显示正文。上游整段返回时直接显示完整回复。
 - 「断开此设备」吊销当前设备的凭证并清除草稿。设备凭证通过认证请求头使用，扫码邀请保存在网址片段中，页面打开时清除。浏览器限制存储时，刷新后可能需要重新配对。
 
 ## 安装与配置
@@ -112,11 +112,21 @@ Tailscale 设备登录独立于 DriFox 的模型、同步及 MCP OAuth。浏览�
 
 - ui/core 负责 HTTP、配对凭证、事件与 Tailscale 线路管理。ui/dispatch.py 将会话与窗口操作投递到 Qt 主线程。设置页用 segno 在本机生成二维码。
 - web/index.html、chat.css 和 chat.js 提供远程对话页。鉴权后 GET /api/sidebar 读取 history-manager 的全局会话数据，/tree.js 提供与桌面共用的无数据树投影代码。pair.js 负责配对，work.js 负责工作记录，sw.js 清理旧缓存，网页与脚本从服务端加载。
-- GET /api/pairing 根据连接来源返回验证模式及公开实例标识。新固定码附带 `pin_digits: 6`，旧长口令不附带该字段。已开启局域网监听时，直连的内网设备使用 once 模式。POST /api/pair 使用 mode（once 或 fixed）和 code 配对。GET /api/live 使用 session_id、cursor 和 offset 获取增量，最长等待 12 秒，游标不匹配时返回当前完整正文。GET /api/state 使用 `X-DriFox-State` 请求头，首次传 `initial`，后续传上次成功同步的响应头值。鉴权后若快照相同，返回 HTTP 200 和 `{"ok":true,"unchanged":true}`，否则返回完整快照。旧页面通过带有 X-Forwarded-Proto 的代理访问时返回完整快照，直连时仍支持 If-None-Match 和 304。POST /api/steer 向指定运行中的会话补充文字。GET /api/state（支持 session_id 或 window_id 选会话）、/api/projects、/api/history、/api/events 读取快照、项目列表、历史、事件流。历史接口支持 project、q 和 offset 参数。GET /api/messages 接受 window_id、session_id 和 before，按消息位置向前分页。POST /api/send、/api/interrupt、/api/session/new、/api/session/select、/api/session/focus（仅显式切换电脑）、/api/permission、/api/question 和 /api/unpair 执行对应动作。GET /api/models 按窗口和会话列出可选服务商与模型；POST /api/model 提交 window_id、session_id、provider 和 model 并应用到指定会话。客户端通过 Authorization Bearer 请求头鉴权；旧客户端的 token 查询参数仅在事件流入口兼容。
+- GET /api/pairing 根据连接来源返回验证模式及公开实例标识。新固定码附带 `pin_digits: 6`，旧长口令不附带该字段。已开启局域网监听时，直连的内网设备使用 once 模式。POST /api/pair 使用 mode（once 或 fixed）和 code 配对。GET /api/live 使用 session_id、cursor 和 offset 获取增量，最长等待 12 秒，游标不匹配时返回当前完整正文。可带 pending_chars 等待核验前的字数变化，不传输待核验的草稿。正文请求延迟时，聊天页在 /api/state 加 sync_live=1、cursor 和 offset，由 live_part 补齐同一会话的增量。GET /api/state 使用 `X-DriFox-State` 请求头，首次传 `initial`，后续传上次成功同步的响应头值。鉴权后若快照相同，返回 HTTP 200 和 `{"ok":true,"unchanged":true}`，否则返回完整快照。旧页面通过带有 X-Forwarded-Proto 的代理访问时返回完整快照，直连时仍支持 If-None-Match 和 304。POST /api/steer 向指定运行中的会话补充文字。GET /api/state（支持 session_id 或 window_id 选会话）、/api/projects、/api/history、/api/events 读取快照、项目列表、历史、事件流。历史接口支持 project、q 和 offset 参数。GET /api/messages 接受 window_id、session_id 和 before，按消息位置向前分页。POST /api/send、/api/interrupt、/api/session/new、/api/session/select、/api/session/focus（仅显式切换电脑）、/api/permission、/api/question 和 /api/unpair 执行对应动作。GET /api/models 按窗口和会话列出可选服务商与模型；POST /api/model 提交 window_id、session_id、provider 和 model 并应用到指定会话。客户端通过 Authorization Bearer 请求头鉴权；旧客户端的 token 查询参数仅在事件流入口兼容。
 - 新网页对 /api/state、/api/events 和 /api/messages 使用 `view=chat`。正文单独编号，跳过内部通知、工具调用和工具输出。工作记录使用 /api/messages 的 `view=work`，首屏可省略 before。旧版混合消息接口保留原编号，分页位置不可互用。
 - 新建会话同时传当前 window_id 和 session_id。历史切换传目标 session_id。授权和提问额外携带当前请求的 call_id 以及宿主提供的 request_id，提交时复核目标。过期操作返回错误。
 - 带附件的消息通过已鉴权的 POST /api/send-files 提交 window_id、session_id、text 和 files（每项为 name 与 Base64 编码的 data）。插件将文件保存到自身数据目录的 uploads 子目录，再通过能力池 session.send 交给指定会话。宿主拒收时清理该批文件；已接收的文件保留供会话再次读取，需要释放空间时可在电脑上删除已不用的附件。
 - 回归测试命令为 `python -m pytest -q tests/plugins/test_mobile_remote*.py`。
+
+### 其他前端如何接入提问与审批
+
+使用已配对设备的 Bearer 凭证。服务需要电脑端运行，当前网页和其他客户端使用同一份会话状态。
+
+1. 监听 `GET /api/events?view=chat`，收到活动或会话变化后重新读取 `GET /api/state?view=chat&session_id=...`。事件只用于通知，断线重连后也要重新读取。
+2. 从响应的 `windows` 找到目标 `session_id` 对应的行。用该行的 `window_id`、`session_id`、`request_id` 定位本轮。查看后台会话无需调用 `/api/session/focus`。
+3. 有 `pending.question` 时展示题目及选项，向 `POST /api/question` 发送上述三个字段、`call_id`（该行的 `question_id`）及非空 `text`。多题可按题目和答案逐行提交。
+4. 有非空 `pending.permission` 时展示工具名、工作目录和参数。用户确认后，向 `POST /api/permission` 发送上述三个字段、`call_id`（该行的 `permission_id`）及 `decision`（`allow` 或 `deny`）。仅有待处理标记时不要展示可用的授权按钮。
+5. 提交后刷新状态。收到 HTTP 409 或未收到确认时，重新核对挂起请求，不能自动重发上一次决定。
 
 ## 许可证
 

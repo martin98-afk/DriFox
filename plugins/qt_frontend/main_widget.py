@@ -442,16 +442,9 @@ def _mw_team_current_session_id(widget) -> str:
 
 
 def _mw_team_runtime(manager, backend, run_id: str, origin: str = "") -> str:
-    """新成员跟随队长或发起会话的显式选择。未指定时仍由每轮读取全局配置。"""
-    if not run_id:
-        return ""
-    try:
-        source = origin or manager.get_leader_window_id(run_id=run_id) or manager.origin_session(run_id)
-        session = backend.get_current_session(source) if source else None
-        choice = (getattr(session, "metadata", None) or {}).get("agent_runtime")
-        return choice if isinstance(choice, str) else ""
-    except (AttributeError, KeyError, TypeError):
-        return ""
+    from .dependencies import agent_runtimes
+
+    return agent_runtimes.team_choice(manager, backend, run_id, origin)
 
 
 def _remember_team_link(metadata, run_id=""):
@@ -555,21 +548,10 @@ class _ProjectUrlImportThread(QThread):
 
     def run(self):
         try:
-            import requests
+            from .dependencies import project_transfer
 
-            resp = requests.get(self._url, timeout=60)
-            if resp.status_code != 200:
-                self.finished.emit("", f"服务器返回 HTTP {resp.status_code}")
-                return
-
-            with tempfile.NamedTemporaryFile(suffix=".drifox_project", prefix="drifox_import_", delete=False) as tmp:
-                self.download_path = Path(tmp.name)
-                tmp.write(resp.content)
-            self.finished.emit(tmp.name, "")
-        except requests.exceptions.Timeout:
-            self.finished.emit("", "下载超时 (60s)")
-        except requests.exceptions.ConnectionError:
-            self.finished.emit("", "网络连接失败")
+            self.download_path = project_transfer.download(self._url)
+            self.finished.emit(str(self.download_path), "")
         except Exception as e:
             self.finished.emit("", str(e))
 
@@ -1342,8 +1324,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     insertResponse = pyqtSignal(str)
     createResponse = pyqtSignal(str)
     contextActionRequested = pyqtSignal(str, str)
-    # AI 审核结果桥接（后台线程 → 主线程）：tool_call_id, result(dict|None), error
-    _approval_review_ready = pyqtSignal(str, object, str)
     # 上下文占用快照后台化桥接（A 优化）：快照线程池 → 主线程画圆环
     _ctx_usage_ready = pyqtSignal(int, str, object, str)
     # [PERF] 重载上下文快照后台化桥接（P1）：_restore_meta_from_batch 首算
@@ -1742,8 +1722,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 属性名保留 _gen_thread_pool：插件仓有 getattr(main_widget, "_gen_thread_pool")
         # 兼容读取（chinese-chess / git-panel / prompt-enhancer），测试也注入此属性。
         self._gen_thread_pool = _get_gen_thread_pool()
-        # AI 审核结果桥接：审核任务后台线程 → 主线程落决策
-        self._approval_review_ready.connect(self._on_approval_review_ready)
         # 上下文占用快照桥接：快照后台线程 → 主线程画圆环（A 优化）
         self._ctx_usage_ready.connect(self._on_ctx_usage_ready)
         self._reload_ctx_ready.connect(self._on_reload_ctx_ready)
@@ -1991,11 +1969,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._window_active = False
         # 初始化属性
         self._pending_permission_id: Optional[str] = None
-        # 审批超时定时器（人工审批等待超时 → 按 approval.timeout_action 处理）
-        self._permission_timeout_timer = QTimer(self)
-        self._permission_timeout_timer.setSingleShot(True)
-        self._permission_timeout_timer.timeout.connect(self._on_permission_timeout)
-        # 待决审批上下文（超时转 AI 审核时复用；worker 反查不可靠）
+        # 人工审批卡展示的上下文
         self._pending_permission_tool: Optional[dict] = None
         self._question_tool_call_id: Optional[str] = None
         # 提问生命周期监听者（question.control 能力）：插件订阅后拿到
@@ -2668,67 +2642,18 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         return overrides or {}
 
     def _finalize_model_config(self, config: Dict, model_name: str) -> Dict:
-        """按已解析出的模型补齐默认参数并叠加用户模型覆盖（按 query 取模型路径的收口）。
+        from .dependencies import model_selection
 
-        _valid_configs 裸配置只有服务商默认值（如 CodeBuddy 最大Token 8192）；
-        model.config_for 链路（子代理统一模型/模型档案/--model=、标题生成）必须与
-        _get_current_model_config 同序收口：apply_model_defaults → llm_model_overrides。
-        漏掉 overrides 会让参数卡/能力弹窗改的上下文长度、最大Token 失效，预算回落
-        服务商默认 8k，触发「系统指令与工具定义已占满输入预算」。
-        """
-        provider_name = str(config.get("provider_name", "") or "")
-        config["模型名称"] = model_name
-        overrides = self._model_overrides_for(provider_name, model_name)
-        declared = None
-        if overrides:
-
-            declared = {k: overrides[k] for k in model_metadata.DECLARED_CAPABILITY_KEYS if k in overrides}
-        config = model_metadata.apply_model_defaults(config, model_name, declared=declared, provider=provider_name)
-        if overrides:
-            config.update(overrides)
-        return config
+        overrides = self._model_overrides_for(str(config.get("provider_name") or ""), model_name)
+        return model_selection.finalize_config(config, model_name, overrides)
 
     def _resolve_provider_config(self, provider: str = "", model: str = "") -> Dict[str, Any]:
-        """解析服务商配置为可直接发起 LLM 请求的 llm_config（含明文 API_KEY）。
+        from .dependencies import model_selection
 
-        **插件取模型配置的统一入口**（经 services["get_provider_config"] 暴露）。
-        插件不要自行 json.load(app.config)：密钥模式下磁盘 API_KEY 是密文
-        （password 模式 enc:v2:…）或空串（keyring 模式），只有本窗口内存态
-        _valid_configs 才有已解锁的明文；直读文件会导致 401 / 无 Authorization。
-
-        参数语义：
-        - provider 空 → 用本窗口当前 provider；model 空 → 用其「模型名称」。
-        - provider 可传 config_id / display_name / provider_name（同
-          _resolve_service_provider 的五级匹配）；未知 provider → 返回 {}。
-        - model 非空时覆盖「模型名称」，并做一次模糊匹配回填真实模型名
-          （与 _resolve_model_config_by_query 同规则；匹配不到则保留原值）。
-        - 附带模型默认参数（apply_model_defaults），与主程序发起请求的配置同构。
-
-        返回 {} 表示无可用配置（调用方应提示用户先配置模型）。
-        """
-        valid = getattr(self, "_valid_configs", None)
-        if not isinstance(valid, dict) or not valid:
-            return {}
-
-        config_id = self._resolve_service_provider(provider) if provider else None
-        if config_id is None:
-            if provider:
-                return {}  # 显式指定的 provider 不存在 → 不静默串到别的服务商
-            name = getattr(self, "_current_provider_name", "") or ""
-            config_id = name if name in valid else (next(iter(valid), "") if not name else "")
-        if not config_id or config_id not in valid:
-            return {}
-
-        config = dict(valid[config_id])
-        model_name = model or getattr(self, "_current_model_name", "") or config.get("模型名称", "")
-        if model:
-            matched = self._fuzzy_match_model_name(
-                config_id,
-                model.lower(),
-                lambda: self._get_model_list_for_provider(config_id),
-            )
-            model_name = matched or model
-        return self._finalize_model_config(config, model_name)
+        target = model_selection.provider_target(
+            self._valid_configs, self._current_provider_name, self._current_model_name, provider, model
+        )
+        return self._finalize_model_config(self._valid_configs[target[0]], target[1]) if target else {}
 
     def _maybe_build_deferred_content(self):
         """窗口首次激活时补建后台页推迟加载的设置面板。
@@ -6089,48 +6014,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return ""
 
     def _resolve_model_selection_query(self, query: str) -> Optional[tuple]:
-        """把「服务商:模型名」/「服务商」/「模型名」解析成 (config_id, model_name)。
+        from .dependencies import model_selection
 
-        模型档案（model_profile）与团队构建继承共用；解析不到返回 None。
-        """
-        q = str(query or "").strip()
-        valid = getattr(self, "_valid_configs", None) or {}
-        if not q or not isinstance(valid, dict) or not valid:
-            return None
-        if ":" in q:
-            provider, model_q = q.split(":", 1)
-            provider, model_q = provider.strip(), model_q.strip()
-            cid = self._resolve_service_provider(provider)
-            if cid:
-                if not model_q:
-                    default_model = str((valid.get(cid) or {}).get("模型名称", "") or "")
-                    return (cid, default_model) if default_model else None
-                matched = self._fuzzy_match_model_name(
-                    cid, model_q.lower(), lambda: self._get_model_list_for_provider(cid)
-                )
-                return (cid, matched or model_q)
-        cid = self._resolve_service_provider(q)
-        if cid:
-            default_model = str((valid.get(cid) or {}).get("模型名称", "") or "")
-            if default_model:
-                return (cid, default_model)
-        try:
-            target = self._resolve_history_model_target(q)
-        except Exception:  # noqa: BLE001
-            target = None
-        if target:
-            return target
-        cur = str(getattr(self, "_current_provider_name", "") or "")
-        if cur in valid:
-            try:
-                matched = self._fuzzy_match_model_name(
-                    cur, q.lower(), lambda: self._get_model_list_for_provider(cur)
-                )
-            except Exception:  # noqa: BLE001
-                matched = None
-            if matched:
-                return (cur, matched)
-        return None
+        cid, model, _ = model_selection.query_target(
+            self._valid_configs, self._current_provider_name, query, profile=True
+        )
+        return (cid, model) if cid and model else None
 
     def _team_member_model_selection(self, model_profile: str = "") -> Optional[tuple]:
         """为团队新成员解析独立模型选择 (config_id, model_name)。
@@ -6467,8 +6356,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             tools_team_members.set_session_team_meta(session, run_id=run_id, name=team_label, agent=agent_name)
             if agent_runtime is None:
                 agent_runtime = _mw_team_runtime(tm, backend, run_id)
-            if agent_runtime and isinstance(getattr(session, "metadata", None), dict):
-                session.metadata["agent_runtime"] = agent_runtime
+            from .dependencies import agent_runtimes
+            agent_runtimes.inherit(getattr(session, "metadata", None), agent_runtime)
             if model_profile:
                 try:
                     session.metadata["team_model_profile"] = str(model_profile)
@@ -6787,8 +6676,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             try:
                 rec = self.history_manager.get_session_header(mid) if self.history_manager else None
                 md = (rec or {}).get("metadata") if isinstance(rec, dict) else None
-                if isinstance(md, dict) and isinstance(md.get("agent_runtime"), str):
-                    runtime = md["agent_runtime"]
+                from .dependencies import agent_runtimes
+                runtime = agent_runtimes.session_choice(md)
                 if isinstance(md, dict) and isinstance(md.get("model"), dict):
                     model_sel = md["model"]
             except Exception:  # noqa: BLE001
@@ -7903,140 +7792,27 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         return candidates[0]
 
     def _resolve_service_provider(self, name: str) -> Optional[str]:
-        """把用户传入的"服务商名"解析成 config_id
+        from .dependencies import model_selection
 
-        支持以下写法（按优先级）：
-          1. config_id（如 "b2c3d4e5"）—— 直接命中 _valid_configs
-          2. display_name（如 "OpenCode Zen #2"）—— 查 _display_to_config_id 映射
-          3. display_name 遍历 _valid_configs（_display_to_config_id 未就绪时的兜底）
-          4. provider_name（如 "OpenCode Zen"，同名时取第一个）—— 遍历匹配
-          5. 大小写不敏感的 provider_name 匹配
-        返回 None 表示找不到。
-        """
-        if not name:
-            return None
-        # 1. config_id 直接命中
-        if name in self._valid_configs:
-            return name
-        # 2. display_name 命中 _display_to_config_id 缓存
-        display_to_config = getattr(self, "_display_to_config_id", {})
-        if name in display_to_config:
-            return display_to_config[name]
-        # 3. display_name 遍历 _valid_configs 兜底（缓存未就绪时仍可匹配）
-        for cid, info in self._valid_configs.items():
-            if info.get("display_name") == name:
-                return cid
-        # 4. provider_name 精确匹配（同名取第一个）
-        for cid, info in self._valid_configs.items():
-            if info.get("provider_name") == name:
-                return cid
-        # 5. provider_name 大小写不敏感匹配
-        name_lower = name.lower()
-        for cid, info in self._valid_configs.items():
-            pname = info.get("provider_name", "")
-            if pname and pname.lower() == name_lower:
-                return cid
-        return None
+        return model_selection.provider_id(self._valid_configs, name, getattr(self, "_display_to_config_id", {}))
 
     def _resolve_model_config_by_query(
         self, model_value: str, show_error: bool = True, capability_type: str = "chat"
     ) -> Optional[Dict]:
-        """解析 --model=xxx 参数，返回覆盖后的 LLM 配置
+        from .dependencies import model_selection
 
-        支持三种格式：
-          - "模型名"          → 仅覆盖当前服务商的模型名称
-          - "服务商名"        → 切换到指定服务商的完整配置
-          - "服务商名:模型名"  → 切换到指定服务商并覆盖模型名称
-
-        "服务商名" 支持：config_id / display_name / provider_name 三种写法。
-
-        Args:
-            show_error: True 时解析失败弹出 InfoBar 警告（用户手动输入场景，
-                如 /subagents --model= 命令）；
-                False 时静默返回 None（后台自动流程，如标题生成、子智能体
-                默认模型解析——解析失败应静默回退主模型，避免打扰用户）。
-            capability_type: 语义过滤，只放行该类型的实例，值域与
-                ProviderDef.capability_type 同值域（"chat" / "image_generation" /
-                "video_generation" / "speech_generation" / "speech_recognition" …，
-                插件自由标注，无粗类 "generation"）；缺省 "chat"，既有调用方
-                不传参时行为不变。
-        """
-
-        def _allowed(cid: str) -> bool:
-            info = self._valid_configs.get(cid, {})
-            return str(info.get("capability_type", "chat") or "chat") == capability_type
-
-        if not model_value:
-            return None  # 使用默认配置
-
-        if ":" in model_value:
-            # 格式: "服务商名:模型名"
-            provider, model_query = model_value.split(":", 1)
-            config_id = self._resolve_service_provider(provider)
-            if config_id is None:
-                if show_error:
-                    InfoBar.warning(
-                        "未知供应商",
-                        f"未找到供应商: {provider}",
-                        parent=TabManagerWindow.get_instance() or self.window(),
-                        position=InfoBarPosition.BOTTOM,
-                    )
-                return None
-            if config_id is not None and not _allowed(config_id):
-                return None
-            model_query_lower = model_query.lower()
-            matched = self._fuzzy_match_model_name(
-                config_id,
-                model_query_lower,
-                lambda: self._get_model_list_for_provider(config_id),
-            )
-            if matched is not None:
-                config = self._valid_configs[config_id].copy()
-                config = self._finalize_model_config(config, matched)
-                config["capability_type"] = capability_type
-                return config
-            else:
-                available = self._get_model_list_for_provider(config_id)
-                if show_error:
-                    InfoBar.warning(
-                        "模型不存在",
-                        f"供应商 {provider} 下未找到以「{model_query}」开头的模型，可用: {', '.join(available)}",
-                        parent=TabManagerWindow.get_instance() or self.window(),
-                        position=InfoBarPosition.BOTTOM,
-                    )
-                return None
-        # 格式: "服务商名" — 切换到该服务商（取默认模型）
-        config_id = self._resolve_service_provider(model_value)
-        if config_id is not None and _allowed(config_id):
-            config = self._valid_configs[config_id].copy()
-            config = self._finalize_model_config(config, str(config.get("模型名称", "") or ""))
-            config["capability_type"] = capability_type
-            return config
-        # 格式: "模型名" — 在当前服务商模糊匹配
-        provider = self._current_provider_name
-        if not _allowed(provider):
-            return None
-        model_query_lower = model_value.lower()
-        matched = self._fuzzy_match_model_name(
-            provider,
-            model_query_lower,
-            lambda: self._get_model_list_for_provider(provider),
+        cid, model, error = model_selection.query_target(
+            self._valid_configs, self._current_provider_name, model_value, capability_type
         )
-        if matched is not None:
-            config = self._valid_configs.get(provider, {}).copy()
-            config = self._finalize_model_config(config, matched)
-            config["capability_type"] = capability_type
-            return config
-        else:
-            available = self._get_model_list_for_provider(provider)
-            if show_error:
-                InfoBar.warning(
-                    "模型不存在",
-                    f"未找到以「{model_value}」开头的模型，可用: {', '.join(available)}",
-                    parent=TabManagerWindow.get_instance() or self.window(),
-                    position=InfoBarPosition.BOTTOM,
-                )
+        if show_error and error:
+            InfoBar.warning(
+                *error, parent=TabManagerWindow.get_instance() or self.window(), position=InfoBarPosition.BOTTOM
+            )
+        if not cid or not model:
             return None
+        config = self._finalize_model_config(self._valid_configs[cid], model)
+        config["capability_type"] = capability_type
+        return config
 
     def _get_model_list_for_provider(self, provider: str) -> List[str]:
         from .dependencies import model_selection
@@ -8046,39 +7822,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _fuzzy_match_model_name(
         self, provider: str, query: str, get_model_list: Callable[[], List[str]]
     ) -> Optional[str]:
-        """前缀+大小写不敏感模糊匹配模型名
+        from .dependencies import model_selection
 
-        匹配规则（按优先级）：
-        1. 精确匹配（忽略大小写）
-        2. 前缀匹配（忽略大小写）
-
-        Args:
-            provider: 服务商名（用于日志）
-            query: 用户输入（小写）
-            get_model_list: 获取模型列表的回调
-
-        Returns:
-            匹配到的模型名（原始大小写），无匹配返回 None
-        """
-        model_list = get_model_list()
-        if not model_list:
-            return None
-
-        # 1. 精确匹配（忽略大小写）
-        for name in model_list:
-            if name.lower() == query:
-                return name
-
-        # 2. 前缀匹配（忽略大小写）
-        matches = [name for name in model_list if name.lower().startswith(query)]
-
-        if len(matches) == 1:
-            return matches[0]
-        elif len(matches) > 1:
-            # 多匹配时取第一个（列表顺序已由服务商配置决定）
-            return matches[0]
-
-        return None
+        return model_selection.match_model(get_model_list(), query)
 
     def _stop_stream_for_actions(self):
         """动作队列的停流处理：否则 _create_new_session 会走 spawn_tab 另开标签页
@@ -8821,42 +8567,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _resolve_history_model_target(
         self, model_name: str, provider_hint: str = "", config_id: str = ""
     ) -> Optional[tuple]:
-        """把历史消息里的模型元数据解析成 (config_id, model_name)。
+        from .dependencies import model_selection
 
-        匹配优先级：config_id 直查（UUID 最精确，改名换服务商都不失效）→
-        provider_name / display_name 反查 → 模型名唯一匹配（「模型名称」或
-        「模型列表」命中，多匹配视为不明确放弃）。解析不到返回 None。
-        """
-        valid = self._valid_configs
-        if not valid or not model_name:
-            return None
-        # 1) config_id 直查（需模型归属成立：防错配的历史组合把窗口切到
-        #    不存在的「服务商+模型」上）
-        if config_id and config_id in valid and self._model_belongs_to_provider(model_name, config_id):
-            return config_id, model_name
-        # 2) provider_name / display_name 反查（历史消息存的是 display_name）
-        if provider_hint:
-            cid = self._resolve_service_provider(provider_hint)
-            if cid:
-                return cid, model_name
-        # 3) 模型名唯一匹配
-        matched = None
-        for cid, info in valid.items():
-            model_list = info.get("模型列表") or []
-            if isinstance(model_list, str):
-                try:
-                    import ast
-
-                    model_list = ast.literal_eval(model_list) or []
-                except Exception:
-                    model_list = []
-            if info.get("模型名称") == model_name or model_name in model_list:
-                if matched is not None:
-                    return None  # 多匹配不明确，不切换
-                matched = cid
-        if matched:
-            return matched, model_name
-        return None
+        return model_selection.history_target(self._valid_configs, model_name, provider_hint, config_id)
 
     def _reply_messages(self, messages):
         """定位当前回复的助手消息，预处理尚未写入本轮提问时返回空列表。"""
@@ -8934,29 +8647,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         )
 
     def _model_belongs_to_provider(self, model_name: str, config_id: str) -> bool:
-        """判断模型是否归属某服务商配置。
+        from .dependencies import model_selection
 
-        「模型列表」缺失或为空 → 视为无法判定（动态拉模型的服务商），放行；
-        列表非空时要求 model_name 在列表中或等于「模型名称」。
-        """
-        if not model_name or not config_id:
-            return False
-        info = self._valid_configs.get(config_id)
-        if not info:
-            return False
-        if info.get("模型名称") == model_name:
-            return True
-        model_list = info.get("模型列表") or []
-        if isinstance(model_list, str):
-            try:
-                import ast
-
-                model_list = ast.literal_eval(model_list) or []
-            except Exception:
-                model_list = []
-        if not model_list:
-            return True  # 无列表可查：无法证伪，放行
-        return model_name in model_list
+        return model_selection.model_belongs(self._valid_configs, model_name, config_id)
 
     def _providers_for_model_name(self, model_name: str) -> list:
         """列出 _valid_configs 中模型归属成立的 config_id（「模型名称」或模型列表命中）。"""
@@ -10137,34 +9830,22 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         session = self.session_manager.get_current_session()
         if not session or not session.session_id:
             return None
-        labels = {row["value"]: row["label"] for row in agent_runtimes.runtime_options()}
-        default = labels.get(self.cfg.llm_agent_runtime.value, labels["builtin"])
-        selected = session.metadata.get("agent_runtime") or ""
-        if not isinstance(selected, str):
-            selected = ""
-        if selected and selected not in labels:
-            labels[selected] = "运行时不可用 · 暂用内置"
-        labels = {"": f"跟随全局 · {default}", **labels}
+        state = agent_runtimes.selection(self.cfg.llm_agent_runtime.value, session.metadata)
         return {
             "key": "agent_runtime", "type": "select", "label": "主智能体运行时",
-            "sessionId": session.session_id, "options": list(labels), "labels": labels, "value": selected,
+            "sessionId": session.session_id, "options": list(state["labels"]), **state,
         }
 
     def _set_session_runtime(self, session_id: str, runtime_id: str) -> None:
         from .dependencies import agent_runtimes
 
         session = self.session_manager.get_current_session()
-        if not session or session.session_id != session_id:
-            return
-        if runtime_id and runtime_id not in {opt["value"] for opt in agent_runtimes.runtime_options()}:
+        try:
+            if not agent_runtimes.set_session_choice(session, session_id, runtime_id):
+                return
+        except ValueError:
             self._show_model_params_in_picker()
             return
-        if (session.metadata.get("agent_runtime") or "") == runtime_id:
-            return
-        if runtime_id:
-            session.metadata["agent_runtime"] = runtime_id
-        else:
-            session.metadata.pop("agent_runtime", None)
         self._session_dirty = True
         self._save_current_session_to_history()
 
@@ -12193,6 +11874,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """
         if not hasattr(self, "backend") or not self.backend:
             return
+
+        if result.get("agent_runtimes"):
+            picker = self.__dict__.get("_model_selector_card_content")
+            if picker is not None and not sip.isdeleted(picker) and picker.isVisible() and picker.showing_params:
+                self._show_model_params_in_picker()
 
         def check_input():
             if result.get("ui") or result.get("_plugin_name") == "qt_frontend":
@@ -23662,15 +23348,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             if not call_id:
                 return
             try:
-                from .dependencies import sandbox
-
-                self._show_permission_card(
-                    call_id,
-                    str(pending.get("name") or ""),
-                    dict(pending.get("arguments") or {}),
-                    self._current_permission_workdir(),
+                self._on_permission_approval_requested(
+                    call_id, str(pending.get("name") or ""), dict(pending.get("arguments") or {})
                 )
-                self._start_permission_countdown(sandbox.read_approval_policy())
             except Exception as exc:  # noqa: BLE001 - 重建失败不拦切回
                 logger.warning(f"[UnifiedSession] 重建审批卡失败: {exc}")
         elif ptype == run_events.QUESTION_REQUESTED:
@@ -23699,6 +23379,18 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 return
             etype = str((event or {}).get("type") or "")
         except Exception:  # noqa: BLE001 - 事件结构异常忽略
+            return
+        if etype == "approval_status":
+            stage = event.get("stage")
+            if stage == "manual":
+                self._restore_pending_interaction_ui(session_id)
+            elif stage == "review" and self._pending_permission_id == event.get("call_id"):
+                widget = getattr(self, "_permission_floating_widget", None)
+                if widget is not None:
+                    widget.stop_countdown()
+                self._notify_ai_review_started((self._pending_permission_tool or {}).get("tool_name", ""))
+            elif stage == "result":
+                self._notify_ai_review_result(event["decision"], event["reason"])
             return
         if etype == "subagent_mail_updated":
             from .widgets.subagent_mail import update_mail_custom_block
@@ -24071,30 +23763,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._on_send_clicked(user_text=question.strip())
 
     def _apply_agent_command_permissions(self, agent_name: str):
-        """智能体命令(非子智能体)执行时,自动注入其设定的工具权限
-
-        Args:
-            agent_name: 智能体名(对应 Agent 数据类的 name)
-        """
-        from .dependencies import agents as _agents_service
-
-        agent_manager = _agents_service()
-        if agent_manager is None:
-            logger.warning("[AgentCommand] AgentManager 未初始化,跳过权限注入")
+        if not self.backend.apply_agent_permissions(agent_name):
+            logger.warning(f"[AgentCommand] 智能体权限未就绪: {agent_name}")
             return
-
-        agent = agent_manager.get_agent(agent_name)
-        if agent is None:
-            logger.warning(f"[AgentCommand] 未找到智能体 '{agent_name}',跳过权限注入")
-            return
-
-        # 注入 agent 的工具权限到当前窗口的 controller
-        self._tool_permission_controller.apply_agent(
-            agent_name=agent_name,
-            agent_tools=dict(agent.tools or {}),
-            agent_permission=dict(agent.permission or {}),
-        )
-        logger.info(f"[AgentCommand] 已注入智能体 '{agent_name}' 的工具权限")
 
         # 主动刷新工具控制卡片(确保立即显示 agent 权限,避免信号时序问题)
         self._ensure_tool_control_card()
@@ -26553,9 +26224,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 meta["worktree_path"] = loc["worktree_path"]
             src_meta = getattr(src_session, "metadata", None) if src_session is not None else None
             src_model = src_meta.get("model") if isinstance(src_meta, dict) else None
-            runtime = src_meta.get("agent_runtime") if isinstance(src_meta, dict) else None
-            if isinstance(runtime, str) and runtime:
-                meta["agent_runtime"] = runtime
+            from .dependencies import agent_runtimes
+            agent_runtimes.inherit(meta, agent_runtimes.session_choice(src_meta))
             if isinstance(src_model, dict) and src_model.get("model_name"):
                 meta["model"] = dict(src_model)
             session.metadata = meta
@@ -27082,7 +26752,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             session.metadata = cur
         # 活动 runner 可能仍持有旧选择。历史中已移除覆盖时也要恢复为跟随全局。
         if cur is not db_meta:
-            cur.pop("agent_runtime", None)
+            from .dependencies import agent_runtimes
+            agent_runtimes.inherit(cur, agent_runtimes.session_choice(db_meta), replace=True)
         for key, value in db_meta.items():
             if key == "model" and isinstance(value, dict) and str(value.get("model_name") or ""):
                 cur["model"] = dict(value)
@@ -28098,89 +27769,20 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
         pass
 
-    def _classify_permission_source(self, tool_name: str, arguments: dict, workdir=None) -> tuple:
-        """判定审批来源 → (source_key, 人类可读文案)
+    def _classify_permission_source(self, tool_name, arguments, workdir=None):
+        from .dependencies import approval_review
 
-        判定顺序与 chat_worker._check_permission 一致：先沙箱（deny/confirm），
-        再删除类，最后回落到工具权限策略。沙箱关闭时 sandbox_check_tool 立即
-        返回 ALLOW，重算成本可忽略。
-        workdir：相对路径判定的基准（与 worker 侧同源，避免进程 cwd 串味）。
-        """
-        args = dict(arguments or {})
-        command = str(args.get("command") or "")
-        try:
-            from .dependencies import sandbox
+        return approval_review.classify_permission_source(tool_name, arguments, workdir)
 
-            verdict = sandbox.sandbox_check_tool(tool_name, args, workdir=workdir)
-            if verdict in ("confirm", "deny"):
-                return "sandbox", "⚠ 安全中心拦截"
-            if command and sandbox.is_delete_command(command):
-                return "delete", "🗑 删除审批"
-        except Exception as e:  # noqa: BLE001 - 判定失败回落策略来源
-            logger.debug(f"[Permission] 来源判定失败({tool_name}): {e}")
-        return "policy", "🔒 工具权限策略"
+    def _grade_permission_risk(self, tool_name, arguments, source):
+        from .dependencies import approval_review
 
-    def _grade_permission_risk(self, tool_name: str, arguments: dict, source: str) -> str:
-        """风险档位：danger（不可逆高危）> warn（沙箱拦截）> info
+        return approval_review.grade_permission_risk(tool_name, arguments, source)
 
-        ⚠ danger 的语义是**不可逆高危**（删除类等），不是「工具有副作用」。
-        工具注册表的 `danger="dangerous"` 含义是「会改东西」（写文件/执行命令/
-        改待办/上传都能命中），bash、write、edit、read 等 10 个常规工具全是它，
-        若直接映射为 danger 档：
-        - 常规审批全部走 500ms 防误触闸门（每次都白等）
-        - 全部禁用「当前会话」作用域 → 会话级豁免在这些工具上永久不可用
-        故此处只认「删除类命令」这一真正不可逆的条件；工具有副作用的事实由
-        来源文案（source_text）与影响范围（impact）表达，不靠风险档位重复。
-        """
-        try:
-            from .dependencies import sandbox
+    def _build_permission_impact(self, tool_name, arguments, workdir=None):
+        from .dependencies import approval_review
 
-            command = str((arguments or {}).get("command") or "")
-            if command and sandbox.is_delete_command(command):
-                return "danger"
-        except Exception as e:  # noqa: BLE001 - 判定失败按 info（仅影响配色强度）
-            logger.debug(f"[Permission] 风险判定失败({tool_name}): {e}")
-        if source in ("sandbox", "delete"):
-            return "warn"
-        return "info"
-
-    def _build_permission_impact(self, tool_name: str, arguments: dict, workdir=None) -> dict:
-        """计算影响范围（新卡只渲染，解析全部在此完成）
-
-        workdir：相对删除目标解析基准（与 worker 侧同源；不传时回退进程 cwd，
-        会让相对路径目标显示成不存在的路径）。
-        """
-        args = dict(arguments or {})
-        impact: dict = {"paths": [], "missing": [], "domains": [], "writes": False}
-        command = str(args.get("command") or "")
-        if command:
-            try:
-                from .dependencies import sandbox
-
-                if sandbox.is_delete_command(command):
-                    targets = sandbox.delete_targets(command, workdir)
-                    impact["paths"] = [str(p) for p in (targets.get("existing") or [])]
-                    impact["missing"] = [str(p) for p in (targets.get("missing") or [])]
-            except Exception as e:  # noqa: BLE001
-                logger.debug(f"[Permission] 删除目标解析失败: {e}")
-            # 域名提取：从命令里找 URL 形态
-            try:
-                import re
-
-                urls = re.findall(r"https?://([^\s/\"']+)", command)
-                if urls:
-                    impact["domains"] = sorted(set(urls))
-            except Exception as e:  # noqa: BLE001
-                logger.debug(f"[Permission] 域名提取失败: {e}")
-        # 写操作判定：registry 分组（与 FileRecorder 追踪组同源字符串）
-        try:
-            from .dependencies import tools_registry
-
-            if tool_name in tools_registry().tools_in_group("文件写入"):
-                impact["writes"] = True
-        except Exception as e:  # noqa: BLE001
-            logger.debug(f"[Permission] 写操作判定失败({tool_name}): {e}")
-        return impact
+        return approval_review.build_permission_impact(tool_name, arguments, workdir)
 
     def _on_permission_decided(self, decision: str, remember: str, reason: str):
         """审批卡的决策落点：结构化回传，无文本标签反解析
@@ -28195,7 +27797,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         tool_call_id = self._pending_permission_id
         self._pending_permission_id = None
         self._pending_permission_tool = None
-        self._permission_timeout_timer.stop()
         self._dismiss_permission_card()
         if not tool_call_id:
             # 无待决 id：可能是重复信号/已过期，按 deny 语义处理（不静默 allow）
@@ -28242,7 +27843,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         tool_call_id = self._pending_permission_id
         self._pending_permission_id = None
         self._pending_permission_tool = None
-        self._permission_timeout_timer.stop()
         self._dismiss_permission_card()
         if tool_call_id:
             try:
@@ -28291,7 +27891,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         ):
             self._pending_permission_id = None
             self._pending_permission_tool = None
-            self._permission_timeout_timer.stop()
             if getattr(self, "_permission_floating_widget", None) is not None:
                 self._permission_floating_widget.clear()
             changed = True
@@ -28307,50 +27906,20 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _on_permission_approval_requested(self, tool_call_id: str, tool_name: str, arguments: dict):
         if getattr(self, "_is_destroyed", False):
             return
-        from .dependencies import sandbox
-
-        policy = sandbox.read_approval_policy()
-        workdir = self._current_permission_workdir()
-        if policy["mode"] == "ai":
-            # 静默 AI 审批：不弹卡。仍须登记待决 id——回调防回放守卫、
-            # 取消/流结束清理路径都依赖它，缺失会让审核结果被静默丢弃（卡死）
+        sid = str(getattr(self, "_current_session_id", "") or "")
+        read = getattr(self.backend, "approval_state", None)
+        state = read(sid, tool_call_id) if callable(read) else {}
+        if state and not state["manual"]:
             self._pending_permission_id = tool_call_id
-            self._pending_permission_tool = {
-                "tool_name": tool_name,
-                "arguments": dict(arguments or {}),
-                "workdir": workdir,
-            }
-            self._start_approval_review(tool_call_id, tool_name, arguments, policy, workdir)
+            self._notify_ai_review_started(tool_name)
             return
-        self._show_permission_card(tool_call_id, tool_name, arguments, workdir)
-        self._start_permission_countdown(policy)
-
-    def _start_permission_countdown(self, policy: dict) -> None:
-        """人工审批超时：起终局定时器 + 卡片倒计时徽标（timeout_sec=0 两者都不起）"""
-        timeout_sec = int(policy.get("timeout_sec") or 0)
-        if timeout_sec <= 0:
-            return
-        self._permission_timeout_timer.start(timeout_sec * 1000)
+        workdir = state.get("workdir", "") if state else ""
+        if not workdir and sid:
+            workdir = self.backend.get_session_workdir(sid)
+        self._show_permission_card(tool_call_id, tool_name, arguments, workdir, extra_note=state.get("note", ""))
         widget = getattr(self, "_permission_floating_widget", None)
-        if widget is not None:
-            widget.start_countdown(timeout_sec)
-
-    def _current_permission_workdir(self) -> str:
-        """审批链 workdir 基准：与 worker 判定同源优先（多窗口防串味）"""
-        try:
-            wd = self.backend.tool_executor.get_workdir() if self.backend and self.backend.tool_executor else None
-            if wd:
-                return str(wd)
-        except Exception as e:  # noqa: BLE001
-            logger.debug(f"[Permission] workdir 读取失败: {e}")
-        try:
-            from .dependencies import sandbox
-            _current_workdir = sandbox.current_workdir
-
-            return str(_current_workdir())
-        except Exception as e:  # noqa: BLE001
-            logger.debug(f"[Permission] workdir 回退读取失败: {e}")
-            return ""
+        if widget is not None and state.get("remaining"):
+            widget.start_countdown(state["remaining"])
 
     def _show_permission_card(self, tool_call_id: str, tool_name: str, arguments: dict, workdir: str, extra_note: str = ""):
         """弹出人工审批卡（原 _on_permission_approval_requested 主体，UI 分流后复用）"""
@@ -28360,7 +27929,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._set_ai_state("question")
         # 宿主自持待决 id（要求 1）：决策到达时不再从 worker 反查
         self._pending_permission_id = tool_call_id
-        # 供超时转 AI 审核复用（worker 反查不可靠）
+        # 供人工审批快照和通知复用
         self._pending_permission_tool = {"tool_name": tool_name, "arguments": dict(arguments or {}), "workdir": workdir}
         # 隐藏输入框 + 工具栏 + 胶囊发光层，让用户专注看审批
         self._set_bottom_input_visible(False)
@@ -28419,55 +27988,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     # ══════════════════ AI 审核 / 审批超时 ══════════════════
 
-    def _start_approval_review(self, tool_call_id: str, tool_name: str, arguments: dict, policy: dict, workdir: str):
-        """发起 AI 审核；模型不可用直接回落人工"""
-        llm_config = None
-        saved = policy.get("ai_model") or ""
-        if saved:
-            llm_config = self._resolve_model_config_by_query(saved, show_error=False)
-        if llm_config is None:
-            try:
-                llm_config = self._get_current_model_config()
-            except Exception:  # noqa: BLE001
-                llm_config = None
-        if not llm_config:
-            self._fallback_manual_after_review_fail(tool_call_id, tool_name, arguments, workdir, "未配置可用模型")
-            return
-
-        from .dependencies import approval_review
-
-        def _bridge(result, error=None):
-            if getattr(self, "_is_destroyed", False):
-                return
-            try:
-                self._approval_review_ready.emit(tool_call_id, result, error or "")
-            except RuntimeError:
-                pass
-
-        impact = self._build_permission_impact(tool_name, arguments, workdir=workdir or None)
-        # 审核上下文（用户目标 + 本轮轨迹）：从当前 worker 取，取不到为 None（prompt 退回原形态）
-        approval_context = None
-        try:
-            approval_context = self.backend.worker_state(details="approval") if self.backend else None
-        except Exception as e:  # noqa: BLE001 - 上下文是增强项，失败不阻断审核
-            logger.debug(f"[Permission] 审核上下文读取失败: {e}")
-        task = approval_review.ApprovalReviewTask(
-            tool_name=tool_name,
-            arguments=arguments,
-            workdir=workdir,
-            llm_config=llm_config,
-            callback=_bridge,
-            impact=impact,
-            timeout=approval_review.APPROVAL_REVIEW_TIMEOUT_SEC,
-            context=approval_context,
-            # 会话标识随任务锁定：OpenCode 网关缺 x-opencode-session 报
-            # 400 MissingSessionID（审核自建 client 依赖它注入会话头）
-            session_id=self._current_session_id or "",
-        )
-        self._gen_thread_pool.start(task.run)
-        logger.info(f"[Permission] AI 审核已发起 id={tool_call_id} tool={tool_name}")
-        self._notify_ai_review_started(tool_name)
-
     def _notify_ai_review_started(self, tool_name: str) -> None:
         try:
             parent = TabManagerWindow.get_instance() or self.window()
@@ -28483,43 +28003,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             )
         except Exception as e:  # noqa: BLE001
             logger.debug(f"[Permission] AI 审核提示失败: {e}")
-
-    def _on_approval_review_ready(self, tool_call_id: str, result, error: str):
-        """AI 审核结果落点：id 未变才生效；失败回落人工弹卡"""
-        if getattr(self, "_is_destroyed", False):
-            return
-        if self._pending_permission_id != tool_call_id:
-            logger.info(
-                f"[Permission] AI 审核结果丢弃（待决 id 已变: 现存={self._pending_permission_id}, 到达={tool_call_id}）"
-            )
-            return  # 人工已决策 / 已取消 / 流已结束 → 丢弃
-        if error or not isinstance(result, dict) or result.get("decision") not in ("allow", "deny"):
-            logger.warning(f"[Permission] AI 审核失败 id={tool_call_id}: {error}")
-            tool = self._pending_permission_tool or {}
-            self._fallback_manual_after_review_fail(
-                tool_call_id,
-                str(tool.get("tool_name") or ""),
-                dict(tool.get("arguments") or {}),
-                str(tool.get("workdir") or ""),
-                error or "审核结果无效",
-            )
-            return
-        decision = result["decision"]
-        reason = str(result.get("reason") or "")
-        logger.info(f"[Permission] AI 审核完成 id={tool_call_id} decision={decision} reason={reason}")
-        self._pending_permission_id = None
-        self._pending_permission_tool = None
-        self._permission_timeout_timer.stop()
-        self._dismiss_permission_card()
-        delivered = False
-        try:
-            delivered = bool(self.backend.decide_tool_permission(tool_call_id, decision, "", reason))
-        except Exception as e:  # noqa: BLE001
-            logger.error(f"[Permission] AI 决策回传异常 id={tool_call_id}: {e}")
-        if not delivered:
-            self._notify_permission_decision_lost(tool_call_id, decision)
-        self._notify_ai_review_result(decision, reason)
-        self._restore_after_permission_close()
 
     def _notify_ai_review_result(self, decision: str, reason: str) -> None:
         try:
@@ -28545,55 +28028,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 )
         except Exception as e:  # noqa: BLE001
             logger.debug(f"[Permission] AI 审核结果提示失败: {e}")
-
-    def _fallback_manual_after_review_fail(self, tool_call_id: str, tool_name: str, arguments: dict, workdir: str, note: str):
-        """AI 审核失败兜底：回落人工审批弹卡（附失败原因）"""
-        if self._pending_permission_id != tool_call_id:
-            return
-        logger.info(f"[Permission] AI 审核失败回落人工 id={tool_call_id}: {note}")
-        from .dependencies import sandbox
-
-        policy = sandbox.read_approval_policy()
-        self._show_permission_card(tool_call_id, tool_name, arguments, workdir, extra_note=f"AI 审核失败：{note}，请人工决策")
-        self._start_permission_countdown(policy)
-
-    def _on_permission_timeout(self):
-        """人工审批超时：按 approval.timeout_action 落决策 / 转 AI 审核"""
-        if getattr(self, "_is_destroyed", False):
-            return
-        tool_call_id = self._pending_permission_id
-        if not tool_call_id:
-            return
-        from .dependencies import sandbox
-
-        policy = sandbox.read_approval_policy()
-        action = policy["timeout_action"]
-        logger.info(f"[Permission] 审批超时 → {action} id={tool_call_id}")
-        if action == "ai":
-            # 卡保持弹出，人工仍可抢先生效；AI 结果回来时 id 已变则丢弃
-            # 倒计时徽标先收：终局已到，转 AI 审核期间不该继续倒数
-            widget = getattr(self, "_permission_floating_widget", None)
-            if widget is not None:
-                widget.stop_countdown()
-            tool = self._pending_permission_tool or {}
-            self._start_approval_review(
-                tool_call_id,
-                str(tool.get("tool_name") or ""),
-                dict(tool.get("arguments") or {}),
-                policy,
-                str(tool.get("workdir") or self._current_permission_workdir()),
-            )
-            return
-        decision = action  # deny / allow
-        reason = "人工审批超时，按配置自动" + ("允许" if decision == "allow" else "拒绝")
-        self._pending_permission_id = None
-        self._pending_permission_tool = None
-        self._dismiss_permission_card()
-        try:
-            self.backend.decide_tool_permission(tool_call_id, decision, "", reason)
-        except Exception as e:  # noqa: BLE001
-            logger.error(f"[Permission] 超时决策回传异常 id={tool_call_id}: {e}")
-        self._restore_after_permission_close()
 
     def _publish_title_request(self):
         """判定该不该生成标题；短输入直接提交，其余发事件让插件生成。
@@ -29764,58 +29198,21 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
                 # ── 项目文件恢复 ──
                 extract_dir = result.get("extract_dir")
-                original_root = result.get("original_root")
-
                 if extract_dir:
                     try:
-                        extract_path = Path(extract_dir)
-                        if not extract_path.is_dir():
-                            logger.warning(f"[MainWidget] extract_dir 不存在或不是目录: {extract_dir}")
-                        else:
-                            # 确定恢复目标路径
-                            restore_path = self._resolve_restore_path(project_name, original_root)
-                            if restore_path:
-                                os.makedirs(restore_path, exist_ok=True)
-                                # 提取到的文件列表
-                                items = list(extract_path.iterdir())
-                                if items:
-                                    # 重复导入或本机已有同名文件时，整包另存，保留原目录及本地修改。
-                                    conflict = any(os.path.lexists(Path(restore_path) / item.name) for item in items)
-                                    if conflict:
-                                        base = Path(self._resolve_restore_path(project_name, None))
-                                        base.parent.mkdir(parents=True, exist_ok=True)
-                                        restore_path = tempfile.mkdtemp(prefix=f"{base.name}-导入-", dir=base.parent)
-                                    logger.info(f"[MainWidget] 开始恢复 {len(items)} 个项目文件到 {restore_path}")
-                                    for item in items:
-                                        dst = Path(restore_path) / item.name
-                                        if item.is_dir():
-                                            shutil.copytree(item, dst)
-                                        elif item.is_file():
-                                            with item.open("rb") as src, dst.open("xb") as target:
-                                                shutil.copyfileobj(src, target)
-                                            shutil.copystat(item, dst)
-                                    # ── 更新项目的根目录 ──
-                                    # 仅当恢复路径就是原始 git 仓库路径时才更新：
-                                    # 这样下次导出时 git 检测仍能正常工作。
-                                    # 如果恢复到了默认路径（非 git 仓库），不更新，
-                                    # 保持项目原有根目录不变，避免下次导出丢失 git 信息。
-                                    if original_root and os.path.abspath(restore_path) == os.path.abspath(
-                                        original_root
-                                    ):
-                                        self._update_project_root_dir(project_name, restore_path)
-                                        logger.info("[MainWidget] 恢复路径为原始 git 仓库，已更新项目根目录")
-                                    else:
-                                        logger.info(
-                                            "[MainWidget] 恢复路径为默认路径（非 git 仓库），跳过更新项目根目录"
-                                        )
+                        from .dependencies import project_transfer
 
-                                    summary += (
-                                        f"\n已保留原文件，导入副本位于 {restore_path}"
-                                        if conflict
-                                        else f"\n项目文件已恢复到 {restore_path}"
-                                    )
-                                else:
-                                    logger.info(f"[MainWidget] extract_dir 为空，无文件可恢复: {extract_dir}")
+                        known_root = self._build_project_root_dir_map([project_name]).get(project_name, "")
+                        restored = project_transfer.restore_files(result, self._default_workspaces_dir(), known_root)
+                        if restored:
+                            restore_path = restored["path"]
+                            if restored["original"]:
+                                self._update_project_root_dir(project_name, restore_path)
+                            summary += (
+                                f"\n已保留原文件，导入副本位于 {restore_path}"
+                                if restored["conflict"]
+                                else f"\n项目文件已恢复到 {restore_path}"
+                            )
                     except Exception as e:
                         logger.error(f"[MainWidget] 恢复项目文件失败: {e}", exc_info=True)
                         feedback(InfoBar.warning, f"{summary}\n文件恢复失败，暂存位置为 {extract_dir}")
@@ -29830,33 +29227,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             feedback(InfoBar.error, f"导入失败，{e}")
             return False
 
-    def _resolve_restore_path(self, project_name: str, original_root: Optional[str]) -> Optional[str]:
-        """确定项目文件的恢复路径（仅返回路径，不创建目录）
+    def _resolve_restore_path(self, project_name, original_root):
+        """兼容已打开的旧导入对话框。"""
+        from .dependencies import project_transfer
 
-        优先级：
-        1. 原路径存在且合法（不含 .. 遍历） → 恢复回原路径，尊重用户已有配置
-        2. 否则 → 使用当前实例的默认工作区根目录
-        """
-        if original_root:
-            resolved = os.path.abspath(original_root)
-            # 防止路径遍历攻击：拒绝包含 .. 的非法路径
-            # 但不限制必须在 home 下，用户的项目可能在任何位置
-            if ".." in resolved.split(os.sep) or ".." in resolved.split("/"):
-                logger.warning(f"[MainWidget] 原始路径包含 .. ，已跳过: {resolved}")
-            elif os.path.isdir(resolved):
-                logger.info(f"[MainWidget] 使用原始项目路径恢复: {resolved}")
-                return resolved
-            else:
-                logger.info(f"[MainWidget] 原始路径不存在，将使用默认路径: {original_root}")
-
-        # 与自动创建工作区使用同一根目录（含用户自定义默认项目目录），
-        # 包括显式隔离的测试实例。
-        safe_name = re.sub(r'[<>:"/\\|?*]', "_", (project_name or "imported_project")[:40]).strip()
-        if safe_name in {"", ".", ".."}:
-            safe_name = "imported_project"
-        default_dir = self._default_workspaces_dir() / safe_name
-        logger.info(f"[MainWidget] 使用默认路径恢复: {default_dir}")
-        return str(default_dir)
+        root = self._build_project_root_dir_map([project_name]).get(project_name, "")
+        target, _ = project_transfer.restore_target(project_name, original_root, self._default_workspaces_dir(), root)
+        return str(target)
 
     def _update_project_root_dir(self, project_name: str, restore_path: str):
         """导入后更新项目的根目录指向恢复路径"""

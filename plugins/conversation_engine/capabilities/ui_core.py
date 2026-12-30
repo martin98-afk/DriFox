@@ -186,6 +186,82 @@ def _session_persist(host: Any):
     return persist
 
 
+def _session_interaction(host: Any):
+    """已连接客户端的待处理请求。读取和提交均按会话寻址，不借用显示中的卡片。"""
+    import time
+
+    from ..dependencies import sandbox
+    from .session import public_data
+
+    def invoke(action, *, window_id, session_id, request_id="", call_id="", decision="", text=""):
+        if action not in ("pending", "respond"):
+            raise ValueError("未知的交互操作")
+        rejected = {"accepted": False} if action == "respond" else {}
+        target = _live_session(window_id, session_id)
+        if target is None:
+            return rejected
+        backend = target.backend
+        state = backend.session_snapshot(session_id)
+        pending = state.get("pending") or {}
+        rid, cid = state.get("request_id"), pending.get("call_id")
+        if not state.get("running") or state.get("session_id") != session_id or not rid or not cid:
+            return rejected
+        if (request_id and request_id != rid) or (call_id and call_id != cid):
+            return rejected
+        kind = pending.get("type")
+        question = kind == "question_requested"
+        if not question:
+            if kind != "permission_requested" or not pending.get("name"):
+                return rejected
+            read_review = getattr(backend, "approval_state", None)
+            review = read_review(session_id, cid) if callable(read_review) else None
+            if isinstance(review, dict) and review:
+                if not review["manual"]:
+                    return {**rejected, "handled_by": "review"}
+                if review["expired"]:
+                    return rejected
+                elapsed = time.monotonic() - review["since"]
+            else:
+                # 尚未绑定协调器的旧会话只允许处理有效的人工请求。
+                policy = sandbox.read_approval_policy()
+                since = pending.get("since")
+                if policy["mode"] != "manual":
+                    return {**rejected, "handled_by": "host"}
+                if not isinstance(since, (int, float)):
+                    return rejected
+                elapsed = time.monotonic() - since
+                if policy["timeout_sec"] and elapsed >= policy["timeout_sec"]:
+                    return rejected
+            # 无原生卡的客户端也需防止误触。拒绝始终可以立即提交。
+            if action == "respond" and decision == "allow" and elapsed < 0.5:
+                return {"accepted": False}
+        if action == "pending":
+            data: dict[str, Any] = dict(session_id=session_id, request_id=rid, call_id=cid, type=kind)
+            if question:
+                data.update(question=pending.get("question", ""), questions=pending.get("questions") or [])
+            else:
+                data.update(
+                    tool_name=pending["name"],
+                    review_note=review.get("note", "") if isinstance(review, dict) else "",
+                    arguments=pending.get("arguments") or {},
+                    workdir=backend.get_session_workdir(session_id),
+                )
+            return public_data(data)
+        if request_id != rid or call_id != cid or not isinstance(text, str):
+            return {"accepted": False}
+        if question and decision == "answer" and text.strip():
+            accepted = backend.provide_question_answer(text, session_id=session_id)
+        elif not question and decision in ("allow", "deny"):
+            accepted = backend.decide_tool_permission(
+                cid, decision, reason=text if decision == "deny" else "", session_id=session_id
+            )
+        else:
+            accepted = False
+        return {"accepted": bool(accepted)}
+
+    return invoke
+
+
 def _session_read(host: Any):
     """当前会话的只读快照（插件拿消息内容，不拿会话对象）。
 
@@ -217,8 +293,14 @@ def _session_read(host: Any):
             # 仅借阅此客户端持有的会话，不绑定前台、不创建 runner、不返回推理和审批载荷。
             if not want_sid or session_id != want_sid or not backend.owns_session(want_sid):
                 return {}
-            state = backend.bind_service().frontend_snapshot(want_sid)
+            service = backend.bind_service()
+            state = service.frontend_snapshot(want_sid)
             pending = state.get("pending") or {}
+            # 只读目标会话现有的工作线程，不能借用前台窗口的生成进度。
+            runner = service.runner_of(want_sid) if state["running"] else None
+            get_worker = getattr(getattr(runner, "engine", None), "get_current_worker", None)
+            worker = get_worker() if callable(get_worker) else None
+            count = getattr(worker, "pending_delivery_chars", 0)
             return {
                 "session_id": want_sid,
                 "running": state["running"],
@@ -226,6 +308,7 @@ def _session_read(host: Any):
                 "queued": state["queued"],
                 "pending": {key: pending.get(key) for key in ("type", "call_id")},
                 "text": (state.get("stream") or {}).get("text") or "",
+                "pending_chars": count if isinstance(count, int) and count > 0 else 0,
             }
 
         def load_extras(idxs: list) -> dict:
@@ -1041,6 +1124,7 @@ def register(registry) -> None:
     bind("engine.stack", _engine_stack, surface="ui", owner="conversation_engine")
     bind("engine.session", _engine_session, surface="ui", owner="conversation_engine")
     bind("engine.session.resume", _engine_session_resume, surface="ui", owner="conversation_engine")
+    bind("session.interaction", _session_interaction, surface="ui", owner="conversation_engine")
     bind("session.read", _session_read, surface="ui", owner="conversation_engine")
     bind("session.list", _session_list, surface="ui", owner="conversation_engine")
     bind("session.invalidate", _session_invalidate, surface="ui", owner="conversation_engine")

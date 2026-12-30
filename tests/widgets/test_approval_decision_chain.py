@@ -1,65 +1,96 @@
-# -*- coding: utf-8 -*-
-"""审批决策链挂点断言：AI 静默分流 / 超时 timer / 回落人工
+"""验证宿主在不创建 Qt 窗口时也能完成交互审批。"""
 
-main_widget 构造需完整应用环境，无法轻量单测；按项目既有
-_security_card_source 先例做源码挂点断言，防关键链路被静默移除。
-"""
+from types import SimpleNamespace
+from unittest.mock import Mock
 
-from pathlib import Path
-import re
+import pytest
 
-
-def _main_widget_source() -> str:
-    root = Path(__file__).resolve().parent.parent.parent
-    return (root / "plugins" / "qt_frontend" / "main_widget.py").read_text(encoding="utf-8")
+from plugins.conversation_engine.core.conversation import approval
+from plugins.conversation_engine.core.conversation.backend import ChatBackend
 
 
-def test_ai_review_signal_bridged():
-    src = _main_widget_source()
-    assert "_approval_review_ready = pyqtSignal(str, object, str)" in src
-    assert "_approval_review_ready.connect(self._on_approval_review_ready)" in src
+@pytest.fixture
+def scope(monkeypatch):
+    state = {
+        "running": True,
+        "request_id": "r",
+        "pending": {"call_id": "c", "name": "read", "arguments": {}, "type": "permission_requested"},
+    }
+    policy = dict(mode="ai", ai_model="", timeout_sec=8, timeout_action="deny")
+    timers = []
+
+    def later(ms, callback):
+        handle = SimpleNamespace(ms=ms, fire=callback, cancel=Mock())
+        timers.append(handle)
+        return handle
+
+    monkeypatch.setattr(approval, "dispatch", SimpleNamespace(post=lambda cb: cb(), call_later=later))
+    monkeypatch.setattr(approval, "sandbox", SimpleNamespace(read_approval_policy=lambda: policy))
+    worker = SimpleNamespace(llm_config={"模型名称": "session-model"}, _approval_context={"goal": "test"})
+    backend = ChatBackend()
+    backend._thread_pool = Mock()
+    backend.session_snapshot = lambda sid: state
+    backend.get_session_workdir = lambda sid: f"/{sid}"
+    backend._engine_for_session = lambda sid: SimpleNamespace(get_current_worker=lambda: worker)
+    backend._on_ui_session_event = Mock()
+    backend.decide_tool_permission = Mock(return_value=True)
+    return backend, state, policy, timers
 
 
-def test_entry_splits_on_policy_mode():
-    src = _main_widget_source()
-    assert "read_approval_policy" in src
-    assert 'policy["mode"] == "ai"' in src
+def test_background_review_binds_request_before_submission(scope):
+    backend, _, _, _ = scope
+    backend._begin_approval("a")
+    task = backend._thread_pool.start.call_args.args[0]
+    assert not backend.approval_state("a", "c")["manual"]
+    assert task.timeout == approval.APPROVAL_REVIEW_TIMEOUT_SEC
+    assert (task.session_id, task.workdir, task.context) == ("a", "/a", {"goal": "test"})
+    assert task.llm_config == {"模型名称": "session-model"}
+    backend._begin_approval("b")
+    task.callback({"decision": "allow", "reason": "ok"})
+    backend.decide_tool_permission.assert_called_once_with("c", "allow", "", "ok", session_id="a")
 
 
-def test_timeout_timer_wired():
-    src = _main_widget_source()
-    assert "_permission_timeout_timer.setSingleShot(True)" in src
-    assert "_permission_timeout_timer.timeout.connect(self._on_permission_timeout)" in src
-    # 人工决策 / 取消 / 待决卡清理三条路径都必须停表
-    assert src.count("self._permission_timeout_timer.stop()") >= 3
+@pytest.mark.parametrize("reason", ["manual", "replaced", "finished", "changed"])
+def test_late_ai_cannot_override_or_cross_turns(scope, reason):
+    backend, state, _, _ = scope
+    backend._begin_approval("a")
+    task = backend._thread_pool.start.call_args.args[0]
+    if reason == "manual":
+        backend._end_approval("a")
+    elif reason == "replaced":
+        backend._begin_approval("a")
+    elif reason == "finished":
+        state["running"] = False
+    else:
+        state["request_id"] = "next"
+    task.callback({"decision": "allow"})
+    backend.decide_tool_permission.assert_not_called()
 
 
-def test_auto_decision_guards_pending_id():
-    """自动决策回调必须校验待决 id 未变（防人工已决策后回放）"""
-    src = _main_widget_source()
-    assert "def _on_approval_review_ready" in src
-    assert "def _fallback_manual_after_review_fail" in src
-    assert "_on_approval_review_ready" in src
+def test_failed_review_returns_to_manual_without_review_loop(scope):
+    backend, _, policy, timers = scope
+    policy.update(mode="manual", timeout_action="ai")
+    backend._begin_approval("a")
+    assert timers[0].ms == 8000
+    timers[0].fire()
+    task = backend._thread_pool.start.call_args.args[0]
+    task.callback(None, error="private")
+    state = backend.approval_state("a", "c")
+    assert state["manual"] and state["note"] and "private" not in state["note"]
+    assert not state["remaining"] and len(timers) == 1
+    backend.decide_tool_permission.assert_not_called()
 
 
-def test_review_call_bounded():
-    """审核调用必须有界：显式 SDK 超时 + 收紧重试（审批不能等 15×600s）"""
-    src = _main_widget_source()
-    assert "timeout=approval_review.APPROVAL_REVIEW_TIMEOUT_SEC" in src
-    task_src = (Path(__file__).resolve().parent.parent.parent / "plugins" / "conversation_engine" / "core" / "workers" / "approval_review.py").read_text(
-        encoding="utf-8"
-    )
-    assert "APPROVAL_REVIEW_TIMEOUT_SEC" in task_src
-    assert "timeout=self.timeout" in task_src
-    assert "max_retries=1" in task_src
-
-
-def test_ai_mode_registers_pending_id_before_review():
-    """mode=ai 分支必须在发起审核前登记待决 id——否则回调被防回放守卫静默丢弃（卡死根因）"""
-    src = _main_widget_source()
-    pattern = r'if policy\["mode"\] == "ai":(.*?)\n(\s+return|\s+self\._show_permission_card)'
-    m = re.search(pattern, src, re.DOTALL)
-    assert m, "mode=ai 分流分支未找到"
-    branch_body = m.group(1)
-    assert "self._pending_permission_id = tool_call_id" in branch_body
-    assert "self._pending_permission_tool = " in branch_body
+@pytest.mark.parametrize("action", ["allow", "deny"])
+def test_manual_timeout_per_session_and_cancel(scope, action):
+    backend, _, policy, timers = scope
+    policy.update(mode="manual", timeout_action=action)
+    backend._begin_approval("a")
+    backend._begin_approval("b")
+    backend._end_approval("b")
+    timers[1].cancel.assert_called_once()
+    timers[1].fire()
+    timers[0].fire()
+    backend.decide_tool_permission.assert_called_once()
+    assert backend.decide_tool_permission.call_args.args[:2] == ("c", action)
+    assert backend.decide_tool_permission.call_args.kwargs == {"session_id": "a"}

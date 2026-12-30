@@ -61,14 +61,15 @@ def test_runtime_is_optional_keyword_and_bound_before_start(monkeypatch, qapp):
     run.cleanup()
 
 
-def test_previous_settings_and_component_loader_use_builtin(monkeypatch):
+def test_previous_settings_and_component_loader_use_registered_fox(monkeypatch):
     def previous_loader(*args, **kwargs):
         raise KeyError("未知运行时组件: agent_runtimes")
 
+    runtimes.runtime_options()
     monkeypatch.setattr(runtimes, "base_settings", SimpleNamespace)
     monkeypatch.setattr(runtimes, "extensions_components", SimpleNamespace(warmup_component=previous_loader))
     session = SimpleNamespace(metadata={})
-    assert runtimes.resolve_runtime(session) is runtimes.BUILTIN
+    assert runtimes.resolve_runtime(session).id == "fox-runtime"
     session.metadata["agent_runtime"] = "fox-runtime"
-    assert runtimes.resolve_runtime(session) is runtimes.BUILTIN
+    assert runtimes.resolve_runtime(session).id == "fox-runtime"
     assert session.metadata["agent_runtime"] == "fox-runtime"

@@ -180,6 +180,29 @@ def test_layout_growth_reveals_at_hard_timeout(qtbot, clock):
     assert not gate.cover_visible()
 
 
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_reading_fast_reveal_requires_two_consecutive_ready_samples(qtbot, clock, interrupted):
+    host = _Host()
+    gate = _make_gate(qtbot, host)
+    host.state = {
+        **_state(at_bottom=False), "at_reading_position": True,
+        "settled_reading_viewport": True, "offscreen_pending": True,
+    }
+    gate.begin("s1")
+    _tick(gate, clock, host)
+    assert gate.is_waiting
+    if interrupted:
+        host.state["settled_reading_viewport"] = False
+        _tick(gate, clock, host)
+        assert gate.is_waiting
+        host.state["settled_reading_viewport"] = True
+        _tick(gate, clock, host)
+        assert gate.is_waiting
+    host.state["layout_height"] += 320  # 屏外变化不打断固定的可见屏幕坐标
+    _tick(gate, clock, host)
+    assert host.reveals == [False]
+
+
 def test_not_at_bottom_blocks_reveal(qtbot, clock):
     """贴底是条件之一：视口没贴底就不揭示（否则揭示瞬间用户看到的是中段）。"""
     host = _Host()

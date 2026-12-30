@@ -190,6 +190,14 @@ def _results():
     return exports(result, "ToolResult", "as_image_list")
 
 
+def _security_settings():
+    from ..toolkit import security_settings
+
+    return exports(
+        security_settings, "set_execution_mode", "set_approval", "snapshot_dir", "snapshot_stats", "clear_snapshots"
+    )
+
+
 def _sandbox():
     from ..toolkit import sandbox
 
@@ -368,6 +376,7 @@ def register(services):
     services.interface("process_registry", _process_registry)
     services.interface("results", _results)
     services.interface("sandbox", _sandbox)
+    services.interface("security_settings", _security_settings)
     services.interface("schemas", _schemas)
     services.interface("sdk_tool_registry", _sdk_tool_registry)
     services.interface("team_members", _team_members)

@@ -54,9 +54,12 @@ def _agent_policy():
 
 
 def _approval_review():
-    from ..core.workers import approval_review
+    from ..core.conversation import approval
 
-    return exports(approval_review, "APPROVAL_REVIEW_TIMEOUT_SEC", "ApprovalReviewTask")
+    return exports(
+        approval, "APPROVAL_REVIEW_TIMEOUT_SEC", "ApprovalReviewTask",
+        "classify_permission_source", "grade_permission_risk", "build_permission_impact",
+    )
 
 
 def _budget():
@@ -217,7 +220,18 @@ def _agent_runtime():
 def _agent_runtimes():
     from ..registries import agent_runtime_registry
 
-    return exports(agent_runtime_registry, "AgentRuntimeRegistry", "runtime_options")
+    return exports(
+        agent_runtime_registry,
+        "AgentRuntimeRegistry",
+        "runtime_options",
+        "selection",
+        "selectable",
+        "normalize_id",
+        "session_choice",
+        "set_session_choice",
+        "inherit",
+        "team_choice",
+    )
 
 
 def _engine_registry():
@@ -575,7 +589,19 @@ def _provider_models():
 def _model_selection():
     from ..core.modelmeta import selection
 
-    return exports(selection, "provider_configs", "provider_models", "resolve_config")
+    return exports(
+        selection,
+        "provider_configs",
+        "provider_models",
+        "resolve_config",
+        "provider_id",
+        "match_model",
+        "model_belongs",
+        "history_target",
+        "query_target",
+        "provider_target",
+        "finalize_config",
+    )
 
 
 def _provider_catalog():

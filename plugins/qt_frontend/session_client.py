@@ -194,6 +194,9 @@ class SessionClient(QObject):
     def worker_state(self, sid="", **kwargs):
         return self._read("worker", sid, **kwargs)
 
+    def apply_agent_permissions(self, name):
+        return self._send("apply_agent_permissions", name)
+
     bind_ui_session = partialmethod(_send, "select")
     ensure_session_runner = partialmethod(_send, "ensure_runner")
     reload_global_hooks = partialmethod(_send, "reload_hooks")
@@ -244,6 +247,7 @@ class SessionClient(QObject):
     get_agent = partialmethod(_read, "get_agent")
     active_view = partialmethod(_read, "active_view")
     session_snapshot = partialmethod(_read, "session_snapshot")
+    approval_state = partialmethod(_read, "approval_state")
     session_removal_busy = partialmethod(_read, "session_removal_busy")
     get_session_project = partialmethod(_read, "get_session_project")
     get_session_workdir = partialmethod(_read, "get_session_workdir")

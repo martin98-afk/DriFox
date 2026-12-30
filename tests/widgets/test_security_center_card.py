@@ -695,3 +695,26 @@ def test_windows_execution_controls_persist_without_os_sandbox(isolated_cfg):
     assert SandboxConfig(isolated_cfg._path).get("windows_file_access") == "write"
     assert not isolated_cfg.get("os_sandbox.enabled")
     assert card._quota_group.isEnabled()
+
+
+def test_web_and_native_approval_policy_round_trip(isolated_cfg):
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from plugins.tool_runtime.toolkit.sandbox import read_approval_policy
+
+    card = LLMSettingsCard.__new__(LLMSettingsCard)
+    isolated_cfg.set("approval", {"ai_model": "local|model:7b", "timeout_sec": 0})
+    values = card._security_values()
+    assert values["approval_timeout"] == 0
+    assert values["approval_model"] == "local:model:7b"
+    writers = card._security_writers()
+    writers["approval_model"]("local:next")
+    writers["approval_timeout"]("90")
+    assert read_approval_policy(isolated_cfg)["ai_model"] == "local:next"
+    assert read_approval_policy(isolated_cfg)["timeout_sec"] == 90
+    writers["approval_timeout"]("0")
+    assert card._security_values()["approval_timeout"] == 0
+    writers["os_level"]("read-only")
+    assert isolated_cfg.get("os_sandbox.enabled")
+    assert isolated_cfg.get("os_sandbox.level") == "read-only"
+    writers["os_level"]("off")
+    assert not isolated_cfg.get("os_sandbox.enabled")

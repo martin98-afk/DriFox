@@ -32,31 +32,33 @@ class LiveOutput:
                     self._rows.pop(sid, None)
             return {sid: self._scopes[sid] for sid in self._until if sid not in self._rows or self._rows[sid][0]}
 
-    def update(self, sid, request_id, text):
+    def update(self, sid, request_id, text, pending_chars=0):
         with self._changed:
             if sid not in self._until or self._closed:
                 return
             previous = self._rows.get(sid)
-            if previous and previous[:2] == (request_id, text):
+            if previous and previous[:2] == (request_id, text) and previous[3] == pending_chars:
                 return
             if not request_id and previous is None:
                 return
             extends = previous and previous[0] == request_id and text.startswith(previous[1])
             cursor = previous[2] if extends else secrets.token_hex(12)
-            self._rows[sid] = (request_id, text, cursor)
+            self._rows[sid] = (request_id, text, cursor, pending_chars)
             self._changed.notify_all()
 
-    def read(self, sid, cursor, offset, valid, timeout=12):
+    def read(self, sid, cursor, offset, valid, timeout=12, *, pending_chars=None):
         """同一轮只发新文字。换轮、改写、重连时重新对齐，不拼接不同回复。"""
         deadline = time.monotonic() + timeout
         with self._changed:
             while not self._closed and sid in self._until:
                 if not valid():
                     return None
-                run, text, key = self._rows.get(sid, ("", "", ""))
+                run, text, key, count = self._rows.get(sid, ("", "", "", 0))
                 start = offset if cursor == key and 0 <= offset <= len(text) else 0
                 remaining = deadline - time.monotonic()
-                if cursor != key or offset != len(text) or remaining <= 0:
+                # 旧页面未发送字数，仍然只在正文变化时唤醒，避免空转。
+                progress = pending_chars is not None and pending_chars != count
+                if cursor != key or offset != len(text) or progress or remaining <= 0:
                     return {
                         "ok": True,
                         "cursor": key,
@@ -64,6 +66,7 @@ class LiveOutput:
                         "append": start > 0,
                         "text": text[start:],
                         "running": bool(run),
+                        "pending_chars": count,
                     }
                 self._changed.wait(min(remaining, 1))
             return None

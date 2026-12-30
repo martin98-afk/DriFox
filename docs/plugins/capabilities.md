@@ -1112,6 +1112,26 @@ plugin.json）、已声明但从未使用（可从清单删）、用到声明外
 
 `session.focus(window_id, session_id)` 校验身份后激活原标签。显式传入 `reopen=True` 时会按会话 ID 查找其现有窗口，或在新标签中打开已保存的会话。UI 版 `session.send(text, window_id=..., expected_session_id=..., attachments=[...])` 在入队及消费时核对会话，附件使用宿主原有的文件及图片处理链。`session.new` 和 `session.interrupt` 接受同一对定向参数。定向停止会立即触发用户停止操作。
 
+`session.interaction` 是由 `conversation_engine` 提供的高权限能力。已获授权的前端可以按客户端和会话读取提问与人工审批，无需显示原生卡片或切换桌面。参数 `window_id` 沿用已有名称，表示承载目标会话的客户端作用域。
+
+```python
+control = pool["session.interaction"]
+target = {"window_id": scope, "session_id": sid}
+pending = control("pending", **target)
+# 在用户操作时保留当时展示的两个标识，不要套用新一轮的标识重试。
+if pending.get("type") == "question_requested":
+    text = ask_user(pending["questions"])
+    result = control("respond", **target, request_id=pending["request_id"],
+                     call_id=pending["call_id"], decision="answer", text=text)
+elif pending.get("type") == "permission_requested":
+    decision = ask_for_permission(pending["tool_name"], pending["arguments"], pending["workdir"])
+    if decision in ("allow", "deny"):
+        result = control("respond", **target, request_id=pending["request_id"],
+                         call_id=pending["call_id"], decision=decision)
+```
+
+示例中的两个询问函数由前端实现。只有 `accepted` 为真才代表已接收决定。未找到挂起请求时返回空对象，`handled_by=host` 表示宿主自行审核。前端不能替用户自动放行或把过期决定重发给下一轮。独立客户端自己打开的会话仍可使用 `session.command` 的 `answer` 和 `permission` 操作。
+
 `question.control.subscribe(callback)` 按会话广播提问生命周期（`asked` / `page` / `closed` / `focus`，payload 带 `session_id` 与提问发生时刻的 `asked_at`），后台会话（未弹提问卡）同样通知；`focus` 的 `active`（bool）表示用户焦点进入/离开当前提问卡（宿主自动聚焦不计，插件可据此暂停/恢复倒计时）；`snapshot(session_id=...)` 读取该会话挂起提问，`answer(text, window_id=..., session_id=..., call_id=...)` 按会话提交答案（后台会话需 `call_id` 与服务挂起载荷一致）；`countdown(seconds, session_id=...)` 只驱动当前窗口正在显示该会话的提问卡倒计时。`permission.control` 是高权限 UI 能力，`snapshot(window_id, session_id, call_id)` 返回当前人工请求，`answer(window_id, session_id, call_id, decision)` 提交一次 allow 或 deny。原审批卡与伙伴共用同一决策入口。
 
 自动配置表单或 `plugin.config.write` 保存成功后在 `ui.events` 发布 `plugin.config.changed`，载荷为 plugin_name 和 key，可用 `plugin.config.read` 读取自己的生效值。

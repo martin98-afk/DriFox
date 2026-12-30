@@ -19,9 +19,10 @@ from unittest.mock import patch
 from benchmarks.harness.efficiency import CASES, FILES, Trial
 from benchmarks.harness.local_model import Scenario, check_events, endpoint, isolated_backend, require
 from benchmarks.harness.resident import prepare, verify_history
+from benchmarks.harness.reference_driver import install_reference
 from tools.eol_guard import write_text_keep_eol
 
-DRIVERS = ("builtin", "fox-runtime")
+DRIVERS = ("benchmark-reference", "fox-runtime")
 EXPECTED = {
     "answer": [],
     "read": ["read"],
@@ -83,7 +84,7 @@ def paired(rows):
     for left, right in zip(rows[::2], rows[1::2], strict=True):
         assert left["case"] == right["case"]
         by_id = {r["runtime"]: r["elapsed_ms"] for r in (left, right)}
-        diffs.append(by_id["fox-runtime"] - by_id["builtin"])
+        diffs.append(by_id["fox-runtime"] - by_id["benchmark-reference"])
     blocks = [diffs[i : i + len(CASES)] for i in range(0, len(diffs), len(CASES))]
     rng = random.Random(20261227)
     medians = sorted(
@@ -92,7 +93,7 @@ def paired(rows):
     return dict(
         pairs=len(diffs),
         fox_faster=sum(d < 0 for d in diffs),
-        fox_minus_builtin_median_ms=round(statistics.median(diffs), 4),
+        fox_minus_reference_median_ms=round(statistics.median(diffs), 4),
         bootstrap_95_ms=[round(medians[i], 4) for i in (124, 4874)] if len(blocks) > 1 else None,
     )
 
@@ -192,7 +193,7 @@ def compare(base, repeats, long_steps, faults):
                         any(e["relation"] == "in_context" for e in audit["evidence"]["edges"]), "缺少工具与回答关联"
                     )
             else:
-                require(not calls, "内置路径调用了 Fox")
+                require(not calls, "测试基准调用了 Fox")
             if output.first_text is None:
                 raise AssertionError("缺失流式文本")
             row = dict(
@@ -316,6 +317,7 @@ def main():
         base = Path(tmp).resolve()
         data = base / "data"
         data.mkdir()
+        install_reference(data)
         prepare(base / "work", args.long_steps)
         os.environ.update(
             DRIFOX_DATA_DIR=str(data),

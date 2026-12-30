@@ -263,11 +263,28 @@ class HistoryFirstPaintMixin:
                 )
             )
         pinned = self.__dict__.get("_jump_reading_card")
-        at_reading_position = (
-            pinned is not None
-            and self._is_widget_alive(pinned)
-            and viewport_top == max(0, min(bar.maximum(), pinned.y() - self.__dict__.get("_jump_reading_offset", 0)))
-        )
+        reading_target = pinned.y() - self.__dict__.get("_jump_reading_offset", 0) if (
+            pinned is not None and self._is_widget_alive(pinned)
+        ) else None
+        at_reading_position = reading_target is not None and viewport_top == max(0, min(bar.maximum(), reading_target))
+        fills_reading = False
+        if (
+            isinstance(layout, ChatMessageLayout) and at_reading_position
+            and reading_target == viewport_top and pinned.parentWidget() is container
+            and 0 < viewport_top < bar.maximum() == layout_height - viewport_height
+            and signature and pending_cards == 0
+            and not opening_pending and not self.__dict__.get("_loading_session")
+            and any(card_id == id(pinned) and top < viewport_height and top + height > 0
+                    for card_id, height, top in signature)
+        ):
+            # 不依赖屏外总高度静止，但不能用占位、未落地上界或半屏内容充当已就绪首屏。
+            gap = max(0, layout.spacing())
+            _, last_height, last_top = signature[-1]
+            fills_reading = (
+                signature[0][2] <= gap and last_top + last_height >= viewport_height - gap
+                and all(top == prev_top + prev_height + gap
+                        for (_, prev_height, prev_top), (_, _, top) in zip(signature, signature[1:]))
+            )
         if visible_placeholder and (at_bottom or at_reading_position):
             # 一屏放得下时滚动条不会发 valueChanged。复用滚动同步，在布局遍历结束后补建。
             if not self._scroll_sync_timer.isActive():
@@ -279,6 +296,7 @@ class HistoryFirstPaintMixin:
             "pending_cards": pending_cards,
             "offscreen_pending": offscreen_pending,
             "settled_bottom_viewport": fills_bottom and not opening_pending,
+            "settled_reading_viewport": fills_reading,
             "opening_pending": opening_pending,
             "opening_ready": opening_ready,
             "opening_launch": opening_launch,

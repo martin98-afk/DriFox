@@ -987,7 +987,7 @@ def test_handoff_action_from_background_session_keeps_current_view(flow, monkeyp
         rec = mw.history_manager.get_session_by_session_id(new_sid, cache_messages=False)
         assert rec and rec.get("project") == "UI测试项目", rec
         assert rec.get("metadata", {}).get("model", {}).get("model_name") == "ui-test-model"
-        assert rec["metadata"]["agent_runtime"] == "builtin"
+        assert rec["metadata"]["agent_runtime"] == "fox-runtime"
         handoff_msgs = [m for m in (rec.get("messages") or []) if m.get("_handoff_received")]
         assert handoff_msgs and handoff_msgs[0].get("_handoff_content", "").startswith("## 任务目标")
     finally:

@@ -341,3 +341,34 @@ async def test_context_pipeline_returns_projection_ledger():
     assert len(projection.messages) == 1
     assert projection.ledger is not None
     assert any(route.transformation == "dropped" for route in projection.ledger.routes)
+
+
+def test_approval_broker_has_one_winner_across_threads():
+    from concurrent.futures import ThreadPoolExecutor
+
+    broker = ApprovalBroker()
+    req = ApprovalRequest("approval", "read", {}, {})
+    future = broker.begin(req)
+    with pytest.raises(ValueError):
+        broker.begin(req)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda value: broker.resolve(req.request_id, value), ("allow", "deny")))
+    assert sum(results) == 1
+    assert future.result().decision.value == ("allow" if results[0] else "deny")
+    assert not broker.pending()
+    assert not broker.resolve("approval", "allow")
+
+
+@pytest.mark.asyncio
+async def test_cancelled_async_request_does_not_consume_next_decision():
+    broker = ApprovalBroker()
+    req = ApprovalRequest("approval", "read", {}, {})
+    task = asyncio.create_task(broker.request(req))
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not broker.pending()
+    future = broker.begin(req)
+    assert broker.cancel("approval")
+    assert future.cancelled() and not broker.pending()

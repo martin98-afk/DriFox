@@ -10,6 +10,12 @@ runtime inspects context and capability before acting, records the lineage of
 each run, chooses among tools and agents, and keeps permissions bounded to the
 current task.
 
+Interactive hosts use `ApprovalBroker.request()` for asynchronous decisions.
+A synchronous host can call `begin(request)` before notifying the frontend
+and wait for the returned future. The first decision or cancellation wins.
+Cancel the future on timeout. A host should scope the broker to one worker
+or assign unique request IDs across concurrent runs.
+
 The core loop receives a `ModelPort`, `ToolRegistry`, `PermissionPort`,
 `ContextPort` and `TranscriptStore`. It emits ordered events and returns a
 structured `RunResult` for completion, failure, cancellation, timeout and step

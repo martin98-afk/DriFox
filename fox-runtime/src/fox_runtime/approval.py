@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from concurrent.futures import Future, InvalidStateError
 from dataclasses import dataclass
 from typing import Any, Mapping
 
@@ -18,50 +19,66 @@ class ApprovalRequest:
     metadata: Mapping[str, Any]
 
 
+@dataclass(frozen=True, slots=True)
+class ApprovalReply:
+    decision: PermissionDecision
+    reason: str = ""
+    remember: str = ""
+
+
 class ApprovalBroker:
-    """Pause a run at an approval boundary and resume it by request id."""
+    """One pending decision per id, shared by async engines and synchronous hosts."""
 
     def __init__(self) -> None:
-        self._pending: dict[str, tuple[ApprovalRequest, asyncio.Future[PermissionDecision], asyncio.AbstractEventLoop]] = {}
+        self._pending: dict[str, tuple[ApprovalRequest, Future[ApprovalReply]]] = {}
         self._lock = threading.Lock()
 
     def pending(self) -> list[ApprovalRequest]:
         with self._lock:
-            return [request for request, _, _ in self._pending.values()]
+            return [request for request, _ in self._pending.values()]
+
+    def begin(self, request: ApprovalRequest) -> Future[ApprovalReply]:
+        """Register before notifying a frontend, so even an immediate reply can be delivered."""
+        future: Future[ApprovalReply] = Future()
+        key = request.request_id
+        with self._lock:
+            existing = self._pending.get(key)
+            if existing is not None and not existing[1].done():
+                raise ValueError("Approval already pending")
+            self._pending[key] = (request, future)
+
+        def forget(done: Future[ApprovalReply]) -> None:
+            with self._lock:
+                current = self._pending.get(key)
+                if current is not None and current[1] is done:
+                    del self._pending[key]
+
+        future.add_done_callback(forget)
+        return future
 
     async def request(self, request: ApprovalRequest) -> PermissionDecision:
-        loop = asyncio.get_running_loop()
-        future: asyncio.Future[PermissionDecision] = loop.create_future()
-        with self._lock:
-            self._pending[request.request_id] = (request, future, loop)
+        future = self.begin(request)
         try:
-            return await future
+            return (await asyncio.wrap_future(future)).decision
         finally:
-            with self._lock:
-                self._pending.pop(request.request_id, None)
+            future.cancel()
 
-    def resolve(self, request_id: str, decision: PermissionDecision | str) -> bool:
+    def resolve(
+        self, request_id: str, decision: PermissionDecision | str, *, reason: str = "", remember: str = ""
+    ) -> bool:
+        reply = ApprovalReply(PermissionDecision(decision), reason, remember)
         with self._lock:
             item = self._pending.get(request_id)
         if item is None:
             return False
-        future, loop = item[1], item[2]
-
-        def deliver() -> None:
-            if not future.done():
-                future.set_result(PermissionDecision(decision))
-
-        if loop.is_closed():
+        # Future serializes competing decisions and cancellation. Callbacks run outside the broker lock.
+        try:
+            item[1].set_result(reply)
+        except InvalidStateError:
             return False
-        loop.call_soon_threadsafe(deliver)
         return True
 
     def cancel(self, request_id: str) -> bool:
         with self._lock:
             item = self._pending.get(request_id)
-        if item is None:
-            return False
-        future, loop = item[1], item[2]
-        if not loop.is_closed():
-            loop.call_soon_threadsafe(future.cancel)
-        return True
+        return item is not None and item[1].cancel()

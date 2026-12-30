@@ -270,8 +270,9 @@ def test_wiring_question_and_permission_event_waits():
     """两处等待默认按事件唤醒，显式寿命守卫和子工具截止时间均有效。"""
     src = _source()
     question = src.split("while self._pending_answer is None and not self._is_cancelled:")[1][:600]
-    permission = src.split("self._permission_pending is not None and not self._is_cancelled")[1][:800]
+    permission = src.split("def _wait_frontend_permission(")[1].split("def _sandbox_verdict(")[0]
     assert "_answer_event.wait(timeout=1.0)" in question
-    assert "_permission_event.wait(timeout=wait_s)" in permission
+    assert "future.result(timeout=wait_s)" in permission
+    assert "future.cancel()" in permission
     assert "deadline is None" in permission
     assert "_lifetime_expired()" in question and "_lifetime_expired()" in permission

@@ -7,6 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from benchmarks.harness.reference_driver import ReferenceLoop
 from fox_runtime import AgentEngine, EventType, RunStatus
 from plugins.conversation_engine.contracts.agent_runtime import AgentStep, AgentTurn
 from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
@@ -28,12 +29,12 @@ def test_session_overrides_global_and_missing_runtime_keeps_history(drivers, mon
     a = SimpleNamespace(metadata={})
     b = SimpleNamespace(metadata={"agent_runtime": "builtin"})
     assert runtimes.resolve_runtime(a) is drivers["fox-runtime"]
-    assert runtimes.resolve_runtime(b) is drivers["builtin"]
+    assert runtimes.resolve_runtime(b) is drivers["fox-runtime"]
     a.metadata["agent_runtime"] = "missing"
-    assert runtimes.resolve_runtime(a) is drivers["builtin"]
+    assert runtimes.resolve_runtime(a) is drivers["fox-runtime"]
     assert a.metadata["agent_runtime"] == "missing"
     with pytest.raises(ValueError):
-        runtimes.AgentRuntimeRegistry().register(runtimes.BUILTIN)
+        runtimes.AgentRuntimeRegistry().register(SimpleNamespace(id="builtin"))
 
 
 def test_runtime_refresh_rollback_and_unload(tmp_path, plugin_enabled):
@@ -57,7 +58,7 @@ def test_runtime_refresh_rollback_and_unload(tmp_path, plugin_enabled):
         assert not loader.reload_plugin("probe-runtime")
         assert registry.drivers()["probe"].label == "second"
         loader.unload_plugin("probe-runtime")
-        assert registry.drivers() == {"builtin": runtimes.BUILTIN}
+        assert registry.drivers() == {}
     finally:
         restore()
 
@@ -209,7 +210,7 @@ def _replay(driver, case):
     ],
 )
 def test_same_worker_semantics(drivers, case):
-    native = _replay(drivers["builtin"], case)
+    native = _replay(ReferenceLoop(), case)
     fox = _replay(drivers["fox-runtime"], case)
     assert native == fox
     events, history, requests, calls = fox
@@ -235,14 +236,14 @@ def test_late_runtime_error_does_not_repeat_terminal_signal(drivers):
         id = "test-late-error"
 
         def run(self, turn):
-            drivers["builtin"].run(turn)
+            ReferenceLoop().run(turn)
             raise RuntimeError("after completion")
 
-    assert _replay(FaultyRuntime(), "approve") == _replay(drivers["builtin"], "approve")
+    assert _replay(FaultyRuntime(), "approve") == _replay(ReferenceLoop(), "approve")
 
 
 def test_budget_exhaustion_preserves_host_error_and_no_model_call(drivers):
-    native = _replay(drivers["builtin"], "limit")
+    native = _replay(ReferenceLoop(), "limit")
     fox = _replay(drivers["fox-runtime"], "limit")
     assert fox == native
     events, _, requests, calls = fox
@@ -294,11 +295,13 @@ def test_default_and_plugin_absence_preserve_user_choice(drivers, monkeypatch):
     session = SimpleNamespace(metadata={})
     assert runtimes.resolve_runtime(session) is drivers["fox-runtime"]
     monkeypatch.setattr(setting, "value", "builtin")
-    assert runtimes.resolve_runtime(session) is drivers["builtin"]
+    assert runtimes.resolve_runtime(session) is drivers["fox-runtime"]
     assert runtimes.resolve_runtime(session, override="fox-runtime") is drivers["fox-runtime"]
     monkeypatch.setattr(setting, "value", "fox-runtime")
-    monkeypatch.setattr(runtimes, "_available", lambda: {"builtin": runtimes.BUILTIN})
-    assert runtimes.resolve_runtime(session) is runtimes.BUILTIN
+    assert "builtin" not in drivers
+    monkeypatch.setattr(runtimes, "_available", lambda: {})
+    with pytest.raises(RuntimeError, match="Fox Runtime"):
+        runtimes.resolve_runtime(session)
     assert setting.value == "fox-runtime" and session.metadata == {}
 
 
@@ -306,8 +309,8 @@ def test_default_and_plugin_absence_preserve_user_choice(drivers, monkeypatch):
     "global_id,override,expected",
     [
         ("fox-runtime", "", "fox-runtime"),
-        ("fox-runtime", "builtin", "builtin"),
-        ("builtin", "", "builtin"),
+        ("fox-runtime", "builtin", "fox-runtime"),
+        ("builtin", "", "fox-runtime"),
         ("builtin", "fox-runtime", "fox-runtime"),
     ],
 )
@@ -342,3 +345,38 @@ def test_isolated_plugin_session_respects_policy(drivers, monkeypatch, global_id
         assert seen == [(expected, True, True, "none", "deny")]
     finally:
         session.cleanup()
+
+
+def test_missing_default_reports_error_without_inference(monkeypatch):
+    from plugins.conversation_engine.core.conversation.engine_session import EngineSessionImpl
+
+    monkeypatch.setattr(runtimes, "_available", lambda: {})
+    monkeypatch.setattr(OpenAIChatWorker, "start", lambda worker: worker.run())
+    infer = Mock()
+    monkeypatch.setattr(OpenAIChatWorker, "_make_api_call", infer)
+    session = EngineSessionImpl("example", lambda: {"模型名称": "local-test"}, permission_strategy="auto_deny")
+    try:
+        result = session.turn(user="开始", timeout=2)
+        assert result.error and "Fox Runtime" in result.error
+        infer.assert_not_called()
+    finally:
+        session.cleanup()
+
+
+def test_selection_and_unloaded_plugin_share_resolution(monkeypatch):
+    from plugins.qt_frontend.dependencies import agent_runtimes as service
+
+    drivers = {"fox-runtime": SimpleNamespace(label="Fox Runtime", id="fox-runtime")}
+    monkeypatch.setattr(runtimes, "_available", lambda: drivers)
+    session = SimpleNamespace(session_id="a", metadata={"agent_runtime": "builtin"})
+    assert service.selection("builtin", session.metadata)["value"] == "fox-runtime"
+    assert not service.set_session_choice(session, "b", "")
+    with pytest.raises(ValueError):
+        service.set_session_choice(session, "a", "removed")
+    drivers["third"] = SimpleNamespace(label="Third", id="third")
+    assert service.set_session_choice(session, "a", "third")
+    assert runtimes.resolve_runtime(session) is drivers.pop("third")
+    assert "Fox Runtime" in service.selection("builtin", session.metadata)["labels"]["third"]
+    assert session.metadata["agent_runtime"] == "third"
+    assert service.set_session_choice(session, "a", "")
+    assert not session.metadata

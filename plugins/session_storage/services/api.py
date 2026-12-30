@@ -27,6 +27,12 @@ def _session_auto_archive():
     return exports(session_auto_archive, "resolve_auto_archive_days")
 
 
+def _project_transfer():
+    from ..utils import project_transfer
+
+    return exports(project_transfer, "download", "restore_files", "restore_target")
+
+
 def _session_files():
     from ..store import session_repository
 
@@ -91,6 +97,7 @@ def register(services):
     services.interface("repositories", _repositories)
     services.interface("session_auto_archive", _session_auto_archive)
     services.interface("session_files", _session_files)
+    services.interface("project_transfer", _project_transfer)
     services.interface("session_preview", _session_preview)
     services.interface("session_records", _session_records)
     services.interface("storage", _storage)

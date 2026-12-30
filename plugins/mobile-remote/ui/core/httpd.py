@@ -244,9 +244,9 @@ class _Handler(BaseHTTPRequestHandler):
             if not self._authed():
                 return
             sid = self._query_one("session_id")
-            offset = self._query_one("offset") or "0"
-            cursor = self._query_one("cursor")
-            if not sid or not offset.isascii() or not offset.isdigit() or len(offset) > 9 or len(cursor) > 24:
+            position = self._live_position()
+            count = self._query_one("pending_chars")
+            if not sid or position is None or (count and not self._valid_offset(count)):
                 self._json({"ok": False, "error": "流式位置无效"}, 400)
                 return
             token = self._token()
@@ -254,7 +254,7 @@ class _Handler(BaseHTTPRequestHandler):
             def valid():
                 return self.service.auth.is_valid(token)
 
-            data = self.service.live.read(sid, cursor, int(offset), valid)
+            data = self.service.live.read(sid, *position, valid, pending_chars=int(count) if count else None)
             if not valid():
                 self._json({"ok": False, "error": "unauthorized"}, 401)
             elif data is None:
@@ -265,13 +265,21 @@ class _Handler(BaseHTTPRequestHandler):
         if route == "/api/state":
             if not self._authed():
                 return
+            chat = self._query_one("view") == "chat"
+            position = None
+            if chat and self._query_one("sync_live") == "1":
+                position = self._live_position()
+                if position is None:
+                    self._json({"ok": False, "error": "流式位置无效"}, 400)
+                    return
             self._json(
                 self.service.host_call(
                     self.service.state,
                     self._query_one("window_id"),
                     self._query_one("session_id"),
-                    self._query_one("view") == "chat",
+                    chat,
                     self._query_one("follow") == "1",
+                    position,
                 ),
                 conditional=True,
             )
@@ -463,6 +471,17 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._json({"ok": ok, "error": "" if ok else error}, 200 if ok else 409)
 
+    @staticmethod
+    def _valid_offset(value: str) -> bool:
+        return len(value) <= 9 and value.isascii() and value.isdigit()
+
+    def _live_position(self) -> tuple[str, int] | None:
+        cursor = self._query_one("cursor")
+        offset = self._query_one("offset") or "0"
+        if len(cursor) > 24 or not self._valid_offset(offset):
+            return None
+        return cursor, int(offset)
+
     def _query_one(self, key: str) -> str:
         return (parse_qs(urlparse(self.path).query).get(key) or [""])[0]
 
@@ -508,7 +527,10 @@ class _Handler(BaseHTTPRequestHandler):
                         event = {"type": "activity", "event": {k: payload.get(k) for k in ("session_id", "event_type")}}
                     self._sse_send(event)
                 now = time.time()
-                if now - last_beat >= SSE_HEARTBEAT:
+                # 聊天页依赖收到的心跳判断代理是否在缓冲事件。已有事件时无需另发。
+                if event is not None:
+                    last_beat = now
+                elif now - last_beat >= (1.0 if chat else SSE_HEARTBEAT):
                     self.wfile.write(b": ping\n\n")
                     self.wfile.flush()
                     last_beat = now

@@ -1434,6 +1434,7 @@ class ChatBackend:
                     return
             except Exception:  # noqa: BLE001 - 状态查询失败按已释放继续清理
                 pass
+        self._end_approval(session_id)
         runner = self._session_runners.pop(session_id, None)
         if runner is None:
             return
@@ -1711,6 +1712,31 @@ class ChatBackend:
         except Exception as exc:  # noqa: BLE001 - 快照失败按无快照处理
             logger.debug(f"[ChatBackend] 会话快照获取失败 {sid[:8]}: {exc}")
             return {}
+
+    def approval_state(self, session_id: str, call_id: str) -> dict:
+        item = getattr(self, "_session_approvals", {}).get(session_id)
+        return item.snapshot() if item and item.cid == call_id and item.current() else {}
+
+    def _end_approval(self, sid, request_id=None):
+        items = getattr(self, "_session_approvals", {})
+        item = items.get(sid)
+        if item and (not request_id or item.rid == request_id):
+            items.pop(sid).cancel()
+
+    def _begin_approval(self, sid):
+        from .approval import SessionApproval
+
+        self._end_approval(sid)
+        state = self.session_snapshot(sid)
+        if (state.get("pending") or {}).get("type") != "permission_requested":
+            return
+        item = SessionApproval(self, sid, state)
+        self.__dict__.setdefault("_session_approvals", {})[sid] = item
+        try:
+            item.start()
+        except Exception:
+            self._end_approval(sid)
+            logger.exception("[Permission] 审批策略不可用，保留人工审批")
 
     def _session_by_id(self, session_id: str):
         if not session_id:
@@ -2566,6 +2592,7 @@ class ChatBackend:
                     "arguments": args[2] if len(args) > 2 else {},
                 },
             )
+            self._begin_approval(sid)
         elif name == "question_asked":
             questions = args[1] if len(args) > 1 else None
             text = ""
@@ -2624,6 +2651,8 @@ class ChatBackend:
                 # 公开事件只携带状态和计量，历史交接正文继续由本地会话管理。
                 activity.pop("content", None)
                 svc.publish(sid, ev.CONTEXT_ACTIVITY, activity)
+        if name in ("stream_finished", "error"):
+            self._end_approval(sid, request_id)
         # 活动流按会话归属发布：后台会话也进全局总线，不依赖 UI 绑定与切会话。
         self._publish_conversation_activity(name, args, sid)
 
@@ -2636,6 +2665,7 @@ class ChatBackend:
                 return
             from .service import ConversationService
 
+            self._end_approval(sid)
             ConversationService.get_instance().publish(
                 sid, ev.PERMISSION_DECIDED, {"call_id": str(tool_call_id or ""), "approved": bool(approved)}
             )
@@ -2906,6 +2936,7 @@ class ChatBackend:
                 rid = str((svc.snapshot(sid) or {}).get("request_id") or "")
             except Exception:  # noqa: BLE001 - 快照失败按无 request_id 发布
                 rid = ""
+            self._end_approval(sid, rid)
             svc.publish(sid, ev.RUN_STOPPED, {"request_id": rid} if rid else {})
         except Exception as exc:  # noqa: BLE001 - 服务事件失败不拦停止链路
             logger.debug(f"[ChatBackend] 停止事件发布失败 {sid[:8]}: {exc}")
@@ -2944,6 +2975,9 @@ class ChatBackend:
         - 仅释放本窗口创建的实例和引用
         """
         self._initialized = False
+
+        for sid in tuple(getattr(self, "_session_approvals", {})):
+            self._end_approval(sid)
 
         # 0. 取消待执行的去抖重载（修 #2 timer：已改为 主循环定时器.singleShot，无实例可 stop，
         #    置标志位由 _do_debounced_reload 自行跳过，避免 cleanup 后回调访问已清理对象）。
@@ -3137,7 +3171,8 @@ class ChatBackend:
         if not engine:
             logger.warning(f"[Permission] 决策丢弃：engine 未就绪 id={tool_call_id}")
             return False
-        engine.approve_tool_permission(tool_call_id, auto_allow, session_allow)
+        if engine.approve_tool_permission(tool_call_id, auto_allow, session_allow) is False:
+            return False
         self._publish_service_decision(tool_call_id, True)
         return True
 
@@ -3147,7 +3182,8 @@ class ChatBackend:
         if not engine:
             logger.warning(f"[Permission] 拒绝被丢弃：engine 未就绪 id={tool_call_id}")
             return False
-        engine.deny_tool_permission(tool_call_id, reason)
+        if engine.deny_tool_permission(tool_call_id, reason) is False:
+            return False
         self._publish_service_decision(tool_call_id, False)
         return True
 
@@ -3165,7 +3201,8 @@ class ChatBackend:
                 f"[Permission] 决策丢弃：engine 未就绪 id={tool_call_id} decision={decision}"
             )
             return False
-        engine.decide_tool_permission(tool_call_id, decision, remember, reason)
+        if engine.decide_tool_permission(tool_call_id, decision, remember, reason) is False:
+            return False
         self._publish_service_decision(tool_call_id, decision == "allow", session_id)
         return True
 
@@ -3434,6 +3471,17 @@ class ChatBackend:
         return None
 
     # ========== AgentManager 代理方法 ==========
+
+    def apply_agent_permissions(self, name: str) -> bool:
+        agent = self.get_agent(name)
+        if agent is None or self._tool_permission_controller is None:
+            return False
+        self._tool_permission_controller.apply_agent(
+            agent_name=name,
+            agent_tools=dict(agent.tools or {}),
+            agent_permission=dict(agent.permission or {}),
+        )
+        return True
 
     def get_primary_agents(self) -> List:
         """获取主 Agent 列表"""

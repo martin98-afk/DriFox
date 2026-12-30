@@ -114,6 +114,10 @@ def _runtime(window_id, session_id):
         return {}
 
 
+def _live_part(sid, state):
+    return str(state.get("request_id") or sid), str(state.get("text") or ""), int(state.get("pending_chars") or 0)
+
+
 def runtime_states(rows, chosen):
     """核对运行轮次和挂起类型，复用所选会话的同期正文。"""
     stream = None
@@ -132,7 +136,7 @@ def runtime_states(rows, chosen):
         if snap.get("running"):
             row["request_id"] = str(snap.get("request_id") or "")
             if sid == chosen and _cap("stream.subscribe"):
-                stream = (row["request_id"] or sid, str(snap.get("text") or ""))
+                stream = _live_part(sid, snap)
             if row.get("state") not in ("thinking", "tool_running", "question"):
                 row["state"] = "streaming"
         if cid and kind in ("permission_requested", "question_requested"):
@@ -151,7 +155,7 @@ def live_text(session_ids):
     for sid in session_ids:
         state = _runtime(scopes.get(sid, ""), sid)
         if state.get("running"):
-            output[sid] = (str(state.get("request_id") or sid), str(state.get("text") or ""))
+            output[sid] = _live_part(sid, state)
     return output
 
 
@@ -512,7 +516,35 @@ def select_session(window_id: str, session_id: str) -> bool:
 # ──────────────────── 授权与提问卡 ────────────────────
 
 
-def permission_snapshot(window_id: str, session_id: str, call_id: str) -> Dict[str, Any]:
+def _interaction(window_id, session_id, request_id, call_id, *, decision="", text=""):
+    """当前宿主直接使用会话协议。旧宿主保留原生卡片路径。"""
+    control = _cap("session.interaction")
+    if not control:
+        return None
+    try:
+        result = control(
+            "respond" if decision else "pending",
+            window_id=window_id,
+            session_id=session_id,
+            request_id=request_id,
+            call_id=call_id,
+            decision=decision,
+            text=text,
+        )
+        # 仅当宿主明确接管审核时，检查是否已有人工回退卡。
+        if result and result.get("handled_by") == "host":
+            return None
+        return result or {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def permission_snapshot(window_id: str, session_id: str, call_id: str, request_id: str = "") -> Dict[str, Any]:
+    card = _interaction(window_id, session_id, request_id, call_id)
+    if card is not None:
+        if card.get("handled_by") == "review":
+            return {"reviewing": True}
+        return card if card.get("type") == "permission_requested" else {}
     ctrl = _cap("permission.control")
     if not ctrl or not call_id:
         return {}
@@ -539,8 +571,13 @@ def _pending_matches(window_id, session_id, call_id, field, request_id):
 
 def permission_answer(window_id: str, session_id: str, call_id: str, decision: str, request_id: str = "") -> bool:
     """代用户提交工具授权决定（allow / deny）。"""
+    if decision not in ("allow", "deny"):
+        return False
+    result = _interaction(window_id, session_id, request_id, call_id, decision=decision)
+    if result is not None:
+        return bool(result.get("accepted"))
     ctrl = _cap("permission.control")
-    if not ctrl or decision not in ("allow", "deny"):
+    if not ctrl:
         return False
     try:
         if not _pending_matches(window_id, session_id, call_id, "permission_id", request_id):
@@ -553,6 +590,9 @@ def permission_answer(window_id: str, session_id: str, call_id: str, decision: s
 
 
 def question_snapshot(window_id: str = "", session_id: str = "") -> Dict[str, Any]:
+    card = _interaction(window_id, session_id, "", "")
+    if card is not None:
+        return card if card.get("type") == "question_requested" else {}
     ctrl = _cap("question.control")
     if not ctrl:
         return {}
@@ -564,6 +604,9 @@ def question_snapshot(window_id: str = "", session_id: str = "") -> Dict[str, An
 
 def question_answer(window_id: str, session_id: str, call_id: str, text: str, request_id: str = "") -> bool:
     """代用户回答提问卡。"""
+    result = _interaction(window_id, session_id, request_id, call_id, decision="answer", text=text)
+    if result is not None:
+        return bool(result.get("accepted"))
     ctrl = _cap("question.control")
     if not ctrl:
         return False

@@ -418,6 +418,28 @@ def test_servo_common_settings_write_preview_and_reopen(qtbot, cfg, monkeypatch)
     qtbot.waitUntil(
         lambda: js("""return document.querySelector('[data-key="agent_runtime"] .select').textContent""") == "Fox Runtime"
     )
+    from plugins.conversation_engine.registries import agent_runtime_registry as runtimes
+
+    drivers = runtimes._available()
+    drivers["third"] = SimpleNamespace(id="third", label="Third")
+    monkeypatch.setattr(runtimes, "_available", lambda: drivers)
+    card._on_plugin_changed({"agent_runtimes": True})
+    qtbot.waitUntil(lambda: any(row["value"] == "third" for row in card._agent_runtime_options), timeout=5000)
+    qtbot.waitUntil(lambda: not page._loading)
+    qtbot.waitUntil(
+        lambda: js("""return document.querySelector('[data-key="agent_runtime"] .select')?.textContent""") == "Fox Runtime"
+    )
+    assert js("""
+        const box = document.querySelector('[data-key="agent_runtime"]');
+        box.querySelector('.select').click();
+        box.querySelector('[data-value="third"]').click();
+        return box.querySelector('.select').textContent;
+    """) == "Third"
+    qtbot.waitUntil(lambda: cfg.llm_agent_runtime.value == "third")
+    drivers.pop("third")
+    card._refresh_runtime_options()
+    assert "暂用Fox Runtime" in card._agent_runtime_options[-1]["label"]
+    assert cfg.llm_agent_runtime.value == "third"
     card.hide()
     page._view.shutdownRenderer()
 

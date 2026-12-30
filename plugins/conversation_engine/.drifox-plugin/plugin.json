@@ -224,6 +224,18 @@
           "guard"
         ]
       },
+      "session.interaction": {
+        "level": "high",
+        "summary": "按客户端、会话、轮次和调用读取或回应待处理的提问与人工审批",
+        "surfaces": ["ui"],
+        "flags": ["guard"],
+        "contract": {
+          "version": 1,
+          "signature": "(action, *, window_id, session_id, request_id='', call_id='', decision='', text='')",
+          "actions": ["pending", "respond"],
+          "example": "pool['session.interaction']('pending', window_id=scope, session_id=sid)"
+        }
+      },
       "session.read": {
         "level": "medium",
         "summary": "会话消息与状态（UI 可按 window_id 和 session_id 只读运行状态与实时正文）",
