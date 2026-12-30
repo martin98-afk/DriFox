@@ -802,9 +802,7 @@ def _validate_agent_exists(tm, agent_name: str) -> Optional[ToolResult]:
         agent_read = caps_for("agent.read")
         if agent_read is None:
             return None  # 能力未授权时放行，由开窗侧兜底
-        # agent.read 能力返回的就是裸 AgentManager（非 wrapper），勿再调
-        # get_agent_manager（仅存在于 engine_host Protocol 声明，实际不存在）
-        am = agent_read()
+        am = agent_read
         if am is None:
             return None
         names = [a.name for a in am.list_agents(include_hidden=False) if getattr(a, "mode", "") in ("subagent", "all")]

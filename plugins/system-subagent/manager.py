@@ -18,7 +18,6 @@ from drifox_zero.sdk import MainTimer, ServiceEvent, is_main_thread
 
 databases = use("service.session_storage:databases")
 create_executor = use("service.runtime_service:create_executor")
-tools_registry = use("service.tool_service:registry")
 
 SubAgentExecutor = use("service.runtime_service:delegation").SubAgentExecutor
 
@@ -407,6 +406,55 @@ def build_subagent_inbox_delivery(event: Dict[str, Any], *, label: str) -> tuple
     return envelope, text, hook_event
 
 
+def _inject_subagent_result(
+    send,
+    task_id: str,
+    result: str,
+    success: bool,
+    agent_name: str,
+    task_description: str,
+    mode: str = "queue",
+) -> bool:
+    """子代理结果注入（插件所有物）：构建文案并经 session.send 发送。
+
+    由管理器完成链直接调用（send 为 session.send
+    裸 callable）。流式中经 mailbox hook 通道静默注入当前对话上下文（worker
+    下一轮消费，不打断）；空闲时宿主直接落隐藏 delivery，不启动普通父轮次。
+    mode 可选 queue/skip/hook。queue 模式在父会话空闲时会启动一轮新对话。
+    """
+    if task_id == "__batch_summary__":
+        content = str(result or "")
+    else:
+        status_icon = "✅" if success else "❌"
+        agent_label = f"[{agent_name}]" if agent_name else ""
+        MAX_RESULT_CHARS = 4096
+        if result and len(result) > MAX_RESULT_CHARS:
+            result = (
+                result[:MAX_RESULT_CHARS] + "\n\n[... 已省略 " + str(len(result) - MAX_RESULT_CHARS) + " 个字符 ...]"
+            )
+        else:
+            result = result or "(无输出)"
+        content = (
+            f"子代理任务完成: {status_icon} {agent_label} {task_description} (id: {task_id})\n执行结果：\n{result}"
+        )
+    # task_id 作为幂等投递 ID。它只用于内部收件箱/worker 去重，
+    # 不再借用用户消息的 _turn_id，内部 delivery 始终保持独立身份。
+    send_kwargs = {"mode": mode, "hook_event": "SubAgentFinished"}
+    if task_id != "__batch_summary__":
+        send_kwargs["event_id"] = task_id
+        send_kwargs["subagent_mail"] = {
+            "kind": "final",
+            "label": str(agent_name or "子代理"),
+            "agent": str(agent_name or ""),
+            "prompt": str(task_description or ""),
+            "body": str(result),
+            "thread_id": "",
+            "turn_id": str(task_id),
+            "event_id": str(task_id),
+        }
+    return bool(send(content, **send_kwargs))
+
+
 class SubAgentManager:
     """子智能体管理器 - 管理子智能体任务分发"""
 
@@ -704,25 +752,7 @@ class SubAgentManager:
     # ========== 完成链（manager 自持：计数/流式注入/全完成判定） ==========
 
     def _resolve_result_injector(self):
-        """从工具注册表取插件注入器（system-subagent 经 metadata 注册）。
-
-        注入器挂在派发工具上：新名字 ``subagent``（assistant_hub），旧名
-        ``subagent_para`` 作为回退，覆盖插件混版窗口。
-        """
-        try:
-
-
-            reg = tools_registry()
-            for tool_name in ("subagent", "subagent_para"):
-                entry = reg.get(tool_name)
-                injector = (getattr(entry, "metadata", None) or {}).get("subagent_result_injector")
-                if callable(injector):
-                    return injector
-        except Exception as e:  # noqa: BLE001 - registry 异常时注入降级为跳过
-            logger.warning(f"[SubAgentManager] 注入器查询失败，跳过结果注入: {e}")
-            return None
-        logger.warning("[SubAgentManager] 未找到 subagent_result_injector，跳过结果注入")
-        return None
+        return _inject_subagent_result
 
     def _get_session_send(self):
         """返回本连接的 session.send 能力。"""
@@ -1468,6 +1498,74 @@ class SubAgentManager:
             executor.respond_permission(allow)
         else:
             logger.warning(f"[SubAgentManager] respond_permission: task {task_id} 不存在")
+
+    def stop_task(self, task_id):
+        """面板中止与自然完成走相同的幂等交付路径。"""
+        executor = self._running_tasks.get(task_id)
+        if executor is None or task_id in self._settled_tasks:
+            return None
+        info = self.task_snapshot(task_id)
+        reason = "用户已手动中止子代理"
+        executor._execution_error = reason
+        try:
+            executor.cancel(reason)
+        except TypeError:
+            executor.cancel()
+        if self._running_tasks.get(task_id) is executor:
+            self._on_executor_finished(task_id, "")
+        return info
+
+    def task_failed(self, task_id):
+        archive = self._finished_tasks.get(task_id) or {}
+        return bool(archive.get("error") or getattr(self._running_tasks.get(task_id), "_execution_error", None))
+
+    def task_snapshot(self, task_id, *, progress=False):
+        executor = self._running_tasks.get(task_id)
+        if executor is None:
+            return None
+        config = getattr(executor, "llm_config", None) or {}
+        summary = {}
+        if progress and callable(getattr(executor, "get_summary", None)):
+            try:
+                summary = executor.get_summary() or {}
+            except Exception as exc:
+                logger.debug(f"恢复子代理摘要失败 {task_id}: {exc}")
+        return {
+            "agent": getattr(executor, "display_name", "") or getattr(executor, "agent_name", ""),
+            "description": getattr(executor, "task_description", ""),
+            "model": str(config.get("模型名称") or config.get("model") or ""),
+            "session": getattr(executor, "_task_session_id", ""),
+            "thread": self._task_thread_ids.get(task_id) or task_id,
+            "started": getattr(executor, "start_time", None),
+            "phase": getattr(executor, "_activity_phase", ""),
+            "detail": getattr(executor, "_activity_detail", ""),
+            "tools": int(summary.get("tool_call_count") or 0),
+            "context": str(summary.get("context_usage") or ""),
+        }
+
+    def running_snapshot(self):
+        return {key: info for key in list(self._running_tasks) if (info := self.task_snapshot(key))}
+
+    def subscribe_task(self, task_id, **callbacks):
+        executor = self._running_tasks.get(task_id)
+        if executor is None:
+            return None
+        connections = []
+        for name in ("tool_call_started", "token_usage_updated", "retry_status", "activity_updated"):
+            signal = getattr(executor, name, None)
+            if signal is not None and name in callbacks:
+                signal.connect(callbacks[name])
+                connections.append((name, callbacks[name]))
+
+        def release():
+            while connections:
+                name, fn = connections.pop()
+                try:
+                    getattr(executor, name).disconnect(fn)
+                except (RuntimeError, TypeError, AttributeError):
+                    pass
+
+        return release
 
     def cancel_task(self, task_id: str) -> bool:
         """取消子智能体任务"""

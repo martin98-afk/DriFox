@@ -108,6 +108,12 @@ def test_no_args_adds_running_tasks_to_panel(env, monkeypatch):
     panel = _FakePanel()
 
     class _Manager:
+        from importlib import import_module
+
+        _manager = import_module("plugins.system-subagent.manager").SubAgentManager
+        running_snapshot = _manager.running_snapshot
+        task_snapshot = _manager.task_snapshot
+        _task_thread_ids = {}
         _running_tasks = {
             "t1": _FakeExecutor("coder", "写代码", "gpt-4o"),
             "t2": _FakeExecutor("reviewer", "评审", "claude-3"),

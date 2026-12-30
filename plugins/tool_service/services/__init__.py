@@ -11,6 +11,7 @@ def register_system(services):
     from ..bindings import operation
 
     if services.surface == "runtime":
+        services.provide("file_changes", operation("tool.file_changes"))
         services.provide("scoped", operation("tool.scoped"))
         services.provide("settings_action", operation("tool.settings_action"))
         services.provide("catalog", operation("tool.catalog"))

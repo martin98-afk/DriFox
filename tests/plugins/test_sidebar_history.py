@@ -10,6 +10,12 @@ from plugins.qt_frontend.widgets.servo_view import servo_host_path
 from plugins.qt_frontend.widgets.tab_panel import PANEL_MODE_LIST, PANEL_MODE_TREE, TabItem, TabPanel
 
 
+@pytest.fixture(autouse=True)
+def release_history(fresh_registry):
+    yield
+    fresh_registry._remove_services()
+
+
 @pytest.fixture
 def panel(qtbot, fresh_registry):
     with patch("plugins.integrations.sync.config_sync.ConfigSyncService.resume_if_bound"):

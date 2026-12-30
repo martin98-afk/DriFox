@@ -7,9 +7,9 @@ from loguru import logger
 from PyQt5 import sip
 from PyQt5.QtCore import QObject, QThreadPool, Qt, pyqtSignal
 
-from drifox_zero.sdk import collect_operations_for_round, collect_tool_call_ids
+from drifox_zero.sdk import collect_tool_call_ids
 
-from .snapshots import compute_file_changes
+from .snapshots import Changes, compute_file_changes
 
 
 class _CallHistory:
@@ -68,7 +68,7 @@ class ChangesController(QObject):
             if not session:
                 return
             sid = str(session.session_id or "")
-        if not sid or not host.backend.file_recorder:
+        if not sid or not Changes(host).available():
             return
         # 卡片自身在流式期间按调用序记录过全量 tool_call_id（update_tool_streaming
         # 写入 _tool_call_order）。热重载补回时 _message_batch 里的当前回合 batch
@@ -116,13 +116,13 @@ class ChangesController(QObject):
             if card is None or sip.isdeleted(card) or not self._current(host, sid):
                 continue
             ids = tuple(self.calls[card].ids)
-            recorder = host.backend.file_recorder
+            changes = Changes(host)
             self.busy = True
 
             def compute():
                 rows = None
                 try:
-                    rows = compute_file_changes(collect_operations_for_round(recorder, sid, ids))
+                    rows = compute_file_changes(changes.for_calls(sid, ids))
                 except Exception:
                     logger.exception("读取卡片文件更改失败")
                 self.ready.emit((card_ref, host_ref, sid, history), rows)

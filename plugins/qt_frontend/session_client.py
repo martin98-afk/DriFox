@@ -197,6 +197,7 @@ class SessionClient(QObject):
     def apply_agent_permissions(self, name):
         return self._send("apply_agent_permissions", name)
 
+    set_session_model = partialmethod(_send, "set_session_model")
     bind_ui_session = partialmethod(_send, "select")
     ensure_session_runner = partialmethod(_send, "ensure_runner")
     reload_global_hooks = partialmethod(_send, "reload_hooks")

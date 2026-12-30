@@ -41,6 +41,7 @@
     "plugin.control",
     "agent.read",
     "team.read",
+    "team.dispatch",
     "service.fox-runtime:permissions",
     "team.member.open",
     "team.session",

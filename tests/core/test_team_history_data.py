@@ -44,7 +44,7 @@ def hm(store, tmp_path, monkeypatch):
     from plugins.storage_backend.utils.history_manager import HistoryManager
 
     # 使用本用例的临时库，避免注册表仍引用上一用例已关闭的 SQLite 实例。
-    monkeypatch.setattr("plugins.session_backend.core.conversation.backend.get_session_storage", lambda: store)
+    monkeypatch.setattr("plugins.storage_backend.dependencies.active", lambda: store)
     manager = HistoryManager()
     manager.archive_dir = tmp_path / "archived"
     manager.archive_dir.mkdir(parents=True, exist_ok=True)

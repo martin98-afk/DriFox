@@ -44,7 +44,7 @@ def test_build_mail_envelope_helper_for_report_and_question():
 
 
 def test_inject_subagent_result_attaches_final_envelope():
-    mod = _load("tools_for_env", SUBAGENT_DIR / "tools/subagent_tools.py")
+    mod = _load("manager_for_env", SUBAGENT_DIR / "manager.py")
     captured = {}
 
     def fake_send(text, **kwargs):

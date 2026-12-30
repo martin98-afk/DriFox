@@ -57,7 +57,6 @@
         "service.qt_frontend:window_services",
         "service.session_storage:databases",
         "service.tool_service:catalog",
-        "service.tool_service:registry",
         "service.system-subagent:runtime",
         "service.fox-runtime:hooks",
         "service.tool_service:child_session"

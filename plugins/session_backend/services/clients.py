@@ -98,6 +98,21 @@ _NOTICES = frozenset({
 _clients = {}
 
 
+def set_session_model(backend, sid, config_id, model, provider):
+    """写入所持会话，返回是否同步前台选择。过期请求不得重建其他客户端的会话。"""
+    if not backend.owns_session(sid):
+        return None
+    session = backend._session_by_id(sid)
+    if session is None and backend.ensure_session_runner(sid):
+        session = backend._session_by_id(sid)
+    if session is None:
+        return None
+    if not isinstance(session.metadata, dict):
+        session.metadata = {}
+    session.metadata["model"] = {"config_id": config_id, "model_name": model, "provider_name": provider}
+    return backend.get_current_session() is session
+
+
 class Client:
     """只为绑定的会话保留订阅。无活动接收者时，模型由已保存的选择解析。"""
 
@@ -189,6 +204,8 @@ class Client:
             return _COMMANDS[name](backend, *args, **kwargs)
         if name == "initialize":
             return self.initialize(*args, **kwargs)
+        if name == "set_session_model":
+            return set_session_model(backend, *args, **kwargs)
         if name == "select":
             return backend.bind_ui_session(*args, **kwargs) is not None
         if name == "ensure_runner":

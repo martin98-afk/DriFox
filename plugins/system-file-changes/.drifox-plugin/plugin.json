@@ -20,8 +20,8 @@
     "service.fox-runtime:receipts",
     "subagent.run",
     "ui.events",
-    "service.foundation:file_operation_recorder",
-    "service.tool_service:catalog"
+    "service.session_service:session_directory",
+    "service.tool_service:file_changes"
   ],
   "components": {
     "ui": true

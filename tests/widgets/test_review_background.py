@@ -105,7 +105,8 @@ def test_plugin_events_coalesce_and_unload(qtbot, rows, monkeypatch, tmp_path):
     host._current_session_id_for_extras = lambda: "s"
     recorder = Mock()
     recorder.get_operations_for_preview.side_effect = lambda sid, call: rows[int(call)]["operations"]
-    host.backend = SimpleNamespace(file_recorder=recorder)
+    host._window_id = "test-review"
+    monkeypatch.setattr("plugins.tool_backend.execution.file_changes.executor_for", lambda scope: SimpleNamespace(file_recorder=recorder))
     card = MessageCard("assistant", parent=host)
     try:
         assert not registry.get_footer_actions()
@@ -257,7 +258,8 @@ def test_restore_uses_card_call_ids_when_batch_empty(qtbot, rows, tmp_path, monk
     host._get_current_workdir = lambda: tmp_path
     host._current_session_id_for_extras = lambda: "s"
     host.session_manager = SimpleNamespace(get_current_session=lambda: SimpleNamespace(session_id="s"))
-    host.backend = SimpleNamespace(file_recorder=recorder)
+    host._window_id = "test-review"
+    monkeypatch.setattr("plugins.tool_backend.execution.file_changes.executor_for", lambda scope: SimpleNamespace(file_recorder=recorder))
 
     card = ui.FileChangesPanel(host)  # 占位，仅为保持 host 生命周期语义
     card.deleteLater()
@@ -290,7 +292,7 @@ def test_restore_uses_card_call_ids_when_batch_empty(qtbot, rows, tmp_path, monk
     ctl.close()
 
 
-def test_background_session_collects_on_kept_card(qtbot, rows, tmp_path):
+def test_background_session_collects_on_kept_card(qtbot, rows, tmp_path, monkeypatch):
     """后台会话（窗口当前是别的会话）的工具结果也要收集并挂到驻留卡片。"""
     recorder = Mock()
     recorder.get_operations_for_preview.side_effect = lambda sid, call: rows[int(call)]["operations"] if call.isdigit() else []
@@ -299,7 +301,9 @@ def test_background_session_collects_on_kept_card(qtbot, rows, tmp_path):
     host._get_current_workdir = lambda: str(tmp_path / "front-workdir")
     host._current_session_id_for_extras = lambda: "front"
     host.session_manager = SimpleNamespace(get_current_session=lambda: SimpleNamespace(session_id="front"))
-    host.backend = SimpleNamespace(file_recorder=recorder, get_session_workdir=lambda sid: str(tmp_path))
+    host._window_id = "test-review"
+    monkeypatch.setattr("plugins.tool_backend.execution.file_changes.executor_for", lambda scope: SimpleNamespace(file_recorder=recorder))
+    monkeypatch.setattr(snapshots, "session_directory", lambda scope, sid: str(tmp_path))
 
     class _FakeCard(QWidget):
         role = "assistant"

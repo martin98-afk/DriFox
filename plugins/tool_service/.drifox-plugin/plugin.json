@@ -18,6 +18,7 @@
   "system_services": {
     "turn_bound": true,
     "uses": [
+      "tool.file_changes",
       "tool.scoped",
       "tool.settings_action",
       "tool.catalog",
@@ -88,6 +89,7 @@
       "tool.ui_subagent_run",
       "tool.ui_sync_working_directory",
       "tool.ui_team_read",
+      "tool.ui_team_dispatch",
       "tool.ui_tool_inject",
       "tool.ui_tool_read",
       "tool.ui_tool_register",
@@ -274,6 +276,12 @@
           "tool",
           "ui"
         ]
+      },
+      "team.dispatch": {
+        "level": "high",
+        "summary": "从当前发起会话向现任团队 Leader 投递任务",
+        "surfaces": ["ui"],
+        "flags": ["guard"]
       },
       "team.send": {
         "level": "medium",

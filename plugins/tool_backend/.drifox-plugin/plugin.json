@@ -59,6 +59,7 @@
     "contract_only": true,
     "turn_bound": true,
     "implements": {
+      "tool.file_changes": "file_changes",
       "tool.scoped": "scoped",
       "tool.settings_action": "settings_action",
       "tool.catalog": "catalog",
@@ -118,6 +119,7 @@
       "tool.ui_tool_register": "ui_tool_register",
       "tool.ui_tool_unregister": "ui_tool_unregister",
       "tool.ui_tool_inject": "ui_tool_inject",
+      "tool.ui_team_dispatch": "ui_team_dispatch",
       "tool.ui_team_read": "ui_team_read",
       "tool.ui_process_policy": "ui_process_policy",
       "tool.ui_process_start": "ui_process_start",

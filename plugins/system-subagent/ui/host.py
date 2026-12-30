@@ -70,6 +70,9 @@ class _WindowFacade:
     def stop_task(self, task_id: str) -> None:
         self._host.stop_task(self._window_id, task_id)
 
+    def current_session_id(self):
+        return self._host.current_session_id(self._window_id)
+
     def show_session(self, task_id: str, agent_name: str) -> None:
         self._host.show_session(self._window_id, task_id, agent_name)
 
@@ -209,22 +212,11 @@ class SubAgentHost(QObject):
         manager = self.manager_for(window_id)
         if manager is None:
             return
-        executor = manager._running_tasks.get(task_id)
-        if executor is None:
-            logger.warning(f"[system-subagent] 停止失败: 任务 {task_id} 不在运行中")
+        info = manager.stop_task(task_id)
+        if not info:
             return
-        agent_name = getattr(executor, "display_name", "") or executor.agent_name
-        description = getattr(executor, "task_description", "")
-        manual_error = "用户已手动中止子代理"
-        try:
-            executor.cancel(manual_error)
-        except TypeError:
-            executor.cancel()
-        executor._execution_error = manual_error
-        try:
-            manager.task_finished.emit(task_id, "")
-        except Exception as e:  # noqa: BLE001
-            logger.error(f"[system-subagent] task_finished.emit 失败 (中止路径): {e}")
+        agent_name = info["agent"]
+        description = info["description"]
         _notify(
             window_id,
             self._bindings,
@@ -232,17 +224,18 @@ class SubAgentHost(QObject):
             f"已手动中止子代理「{agent_name}」: {description[:40]}{'...' if len(description) > 40 else ''}",
         )
 
+    def current_session_id(self, window_id):
+        binding = self._bindings.get(window_id)
+        if not binding or not binding.pool or "session.read" not in binding.pool:
+            return ""
+        return binding.pool["session.read"](identity_only=True).get("session_id", "")
+
     def latest_task(self, window_id: str) -> Dict:
         """该窗口当前会话最近一个任务（会话卡显示时恢复内容）。"""
         binding = self._bindings.get(window_id)
         if binding is None:
             return {"found": False}
-        backend = getattr(binding.main_widget, "backend", None)
-        try:
-            session = backend.get_current_session() if backend is not None else None
-        except Exception:  # noqa: BLE001
-            session = None
-        session_id = str(getattr(session, "session_id", "") or "")
+        session_id = self.current_session_id(window_id)
         try:
             return binding.manager.latest_task_for_session(session_id)
         except Exception as e:  # noqa: BLE001

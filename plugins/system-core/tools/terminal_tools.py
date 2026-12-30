@@ -403,13 +403,11 @@ def _browser_target(command: str, workdir: Path) -> str:
     return ""
 
 
-def _redirect_shell(command: str, workdir: Path) -> str:
+def _redirect_shell(command: str, workdir: Path, capabilities) -> str:
     try:
-        if target := _browser_target(command, workdir):
-            from drifox_zero.sdk import caps_for
-
-            open_in_browser = caps_for("browser.open", surface="tool")
-            if open_in_browser and open_in_browser(target):
+        if capabilities is not None and "browser.open" in capabilities:
+            target = _browser_target(command, workdir)
+            if target and capabilities["browser.open"](target):
                 return target
     except Exception as exc:
         logger.debug(f"浏览器不可用，继续执行原命令 {exc}")
@@ -425,7 +423,8 @@ class TerminalTools:
         return self._owner.workdir
 
     def execute_bash(
-        self, command: str, timeout: int = 120, *, structured: bool = False, deadline=None, cancelled=None, verify_tests=False
+        self, command: str, timeout: int = 120, *, structured: bool = False, deadline=None, cancelled=None,
+        verify_tests=False, capabilities=None,
     ) -> ToolResult:
         """执行 shell 命令，支持可靠的 timeout
 
@@ -451,7 +450,7 @@ class TerminalTools:
             if classification == "block":
                 return ToolResult(False, error=f"命令被安全策略拦截: {command}")
 
-            if url := _redirect_shell(command, self.workdir):
+            if url := _redirect_shell(command, self.workdir, capabilities):
                 return ToolResult(True, content=f"🌐 已在 DriFox 内置浏览器打开: {url}")
 
             # ── 内联脚本自动转临时文件（Windows cmd 无法可靠处理多行/嵌套引号）──
@@ -616,6 +615,7 @@ def _bash_impl(tool_ctx, **kwargs):
         deadline=tool_ctx.get("deadline"),
         cancelled=tool_ctx.get("is_cancelled"),
         verify_tests=bool(tool_ctx.get("verify_tests")),
+        capabilities=tool_ctx.get("capabilities"),
     )
 
 

@@ -226,7 +226,7 @@ class _Contract(_Link):
         return callback(*args, **kwargs)
 
 
-def contributors(role: str):
+def contributors(role: str, *, required: str = ""):
     """多个实现可向同一契约登记。与 optional 共用调用者授权、停用与换代检查。"""
     name = _consumer(sys._getframe(1))
     if not name or role not in bundled()[name]["system_services"].get("uses", ()):
@@ -237,7 +237,7 @@ def contributors(role: str):
         raise PermissionError(f"{name} 已停用")
     result = []
     for owner, cid in implementations(role):
-        if owner in registry._service_disabled:
+        if owner in registry._service_disabled or (required and required not in _grants(owner)):
             continue
         pool = registry.build_pool(host=None, surface="runtime", plugin=name, declared={cid})
         if cid in pool:

@@ -15,6 +15,8 @@
     "services": true
   },
   "capabilities": [
+    "service.tool_service:file_changes",
+    "service.session_service:history_edits",
     "interaction.entry.register",
     "service.session_service:create_team_member",
     "service.tool_service:settings_action",

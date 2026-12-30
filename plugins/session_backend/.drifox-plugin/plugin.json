@@ -82,6 +82,8 @@
     "contract_only": true,
     "turn_bound": true,
     "implements": {
+      "session.session_directory": "session_directory",
+      "session.history_edits": "history_edits",
       "session.create_team_member": "create_team_member",
       "session.agents": "agents",
       "session.commands": "commands",

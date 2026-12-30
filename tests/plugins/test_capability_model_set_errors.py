@@ -217,10 +217,15 @@ def test_model_set_background_keeps_front_model(qapp, monkeypatch):
     from plugins.qt_frontend.capabilities.conversation import ui_core
 
     session = SimpleNamespace(session_id="b", metadata={})
-    backend = SimpleNamespace(owns_session=lambda sid: sid == "b", session_by_id=lambda sid: session)
+    from functools import partial
+    from plugins.session_backend.services.clients import set_session_model
+
+    backend = SimpleNamespace(owns_session=lambda sid: sid == "b", _session_by_id=lambda sid: session)
+    backend.set_session_model = partial(set_session_model, backend)
     host = _Host(backend=backend, target=("new", "chat"), window_id="w")
     host._valid_configs = {"new": {"provider_name": "demo"}}
     host.session_manager = SimpleNamespace(get_current_session=lambda: object(), get_all_sessions=lambda: [session])
+    backend.get_current_session = host.session_manager.get_current_session
     monkeypatch.setattr(ui_core, "_resolve_window_by_id", lambda wid: host)
     choose = _pool(host)["model.set"]
     assert not choose(model="chat", window_id="w", session_id="closed")["ok"]
@@ -236,11 +241,16 @@ def test_model_set_before_window_index_is_ready(qapp, monkeypatch):
     from plugins.qt_frontend.capabilities.conversation import ui_core, ui_windows
 
     session = SimpleNamespace(session_id="front", metadata={})
-    backend = SimpleNamespace(owns_session=lambda sid: sid == "front", session_by_id=lambda sid: session)
+    from functools import partial
+    from plugins.session_backend.services.clients import set_session_model
+
+    backend = SimpleNamespace(owns_session=lambda sid: sid == "front", _session_by_id=lambda sid: session)
+    backend.set_session_model = partial(set_session_model, backend)
     host = _Host(backend=backend, target=("new", "chat"), window_id="w")
     host._valid_configs = {"new": {"provider_name": "demo"}}
     host.session_manager = SimpleNamespace(get_current_session=lambda: session)
     monkeypatch.setattr(ui_core, "_resolve_window_by_id", lambda wid: None)
+    backend.get_current_session = host.session_manager.get_current_session
     monkeypatch.setattr(ui_windows, "alive_window_instances", lambda: [host])
     choose = _pool(host)["model.set"]
     target = dict(model="chat", window_id="w", session_id="front")

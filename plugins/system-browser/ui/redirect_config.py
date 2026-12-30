@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""浏览器拦截配置 — 控制系统软件打开浏览器/URL/HTML 的拦截行为
+"""浏览器拦截配置 — 控制应用内网页和 HTML 打开请求
 
 配置存储：<app_data>/plugin_data/system-browser/browser-redirect.json
 （与收藏/历史/下载 browser.db 同数据目录；旧版在插件安装目录，升级即丢）
@@ -267,14 +267,11 @@ def to_browser_url(url: Any) -> str:
 def should_intercept(url: Any, entry: str = "") -> bool:
     """按配置判断是否应拦截该 URL
 
-    entry（保留参数，便于调用方日志溯源，不再参与分支）：
-    - "system"    webbrowser.open / QDesktopServices.openUrl
-    - "shell"     bash start/explorer 命令
-    - "startfile" os.startfile 入口
+    entry 是能力池提供的来源（ui 或 tool），两个来源使用同一份配置。
 
     规则（两类语义开关，全局 enabled 关闭一律不拦）：
     - 本地 html 文件 → intercept_html
-    - http/https 网页 → intercept_web（全入口统一，不再区分 system/shell）
+    - http/https 网页 → intercept_web
     - 其余（file 非 html / mailto / 本地可执行文件等）→ 不拦
 
     接受 str / PathLike / QUrl 输入（非字符串输入也能拦截）。

@@ -31,6 +31,8 @@ def register_system(services):
     from ..bindings import factory, operation
 
     if services.surface == "runtime":
+        services.provide("session_directory", operation("session.session_directory"))
+        services.provide("history_edits", operation("session.history_edits"))
         services.provide("create_team_member", operation("session.create_team_member"))
         services.provide("session_reader", _session_reader)
         services.provide("action_queue", operation("session.action_queue"))

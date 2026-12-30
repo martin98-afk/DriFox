@@ -1,0 +1,137 @@
+"""通过 Zero 实际装配和调用交互能力，隔离宿主和桌面。"""
+
+import sys
+import webbrowser
+from importlib import import_module
+from pathlib import Path
+from unittest.mock import Mock, call
+
+import pytest
+from drifox_zero.capabilities.bootstrap import ensure_registered
+from drifox_zero.capabilities.registry import CapabilityRegistry
+
+from plugins.interaction_service import entries
+from plugins.qt_frontend.loaders.webview_imports import ui_package
+
+
+@pytest.fixture
+def registry(monkeypatch):
+    reg = CapabilityRegistry()
+    monkeypatch.setattr(CapabilityRegistry, "_instance", reg)
+    ensure_registered("ui")
+    ensure_registered("tool")
+    yield reg
+    reg.clear()
+
+
+def pool(reg, owner, *ids, side="ui"):
+    return reg.build_pool(surface=side, host=None, plugin=owner, declared=set(ids))
+
+
+def test_dynamic_entry_and_expiring_writer(registry, monkeypatch):
+    assert entries.available()["desktop"] == "qt_frontend"
+    assert entries.available()["cli"] == "cli"
+    monkeypatch.setitem(registry._runtime_policies, "cli", frozenset())
+    assert "cli" not in entries.available()
+    writers = []
+
+    def contribute(caps):
+        submit = caps["interaction.entry.register"]
+        writers.append(submit)
+        submit("extra", lambda value: value + 1)
+
+    monkeypatch.setattr(entries, "contributors", lambda *a, **kw: [("new-frontend", contribute)])
+    assert entries.launch("extra", 3) == 4
+    with pytest.raises(PermissionError):
+        writers[0]("stale", lambda: None)
+    with pytest.raises(LookupError):
+        entries.launch("missing")
+    monkeypatch.setattr(entries, "contributors", lambda *a, **kw: [("first", contribute), ("second", contribute)])
+    with pytest.raises(ValueError, match="first"):
+        entries.available()
+
+
+def test_scoped_requests_do_not_delegate_registration(registry):
+    target = "https://example.test/"
+    client = pool(registry, "client", "browser.open", "browser.register", "document.preview", side="tool")
+    assert "browser.register" not in client and "document.preview" not in client
+    assert "browser.open" not in pool(registry, "untrusted")
+    request = client["browser.open"]
+    assert not request(target)
+    provider = pool(registry, "provider", "browser.register")
+    before, after = Mock(return_value=True), Mock(return_value=True)
+    release = provider["browser.register"](before)
+    assert request(target)
+    before.assert_called_once_with(target, source="tool")
+    provider["browser.register"](after)
+    release()
+    assert request(target)
+    assert not request(target, source="ui")
+    for invalid in ("javascript:void(0)", "https://", "file:///tmp/x.txt", "file://untrusted/test.html"):
+        assert not request(invalid)
+    after.assert_called_once_with(target, source="tool")
+    registry.release_plugin("provider")
+    assert not request(target)
+    registry.release_plugin("client")
+    with pytest.raises(PermissionError):
+        request(target)
+
+
+def test_terminal_only_uses_injected_grant(registry, tmp_path):
+    terminal = import_module("plugins.system-core.tools.terminal_tools")
+    command = 'open "https://example.test/?a=1&b=2"'
+    handler = Mock(return_value=True)
+    provider = pool(registry, "provider", "browser.register")
+    provider["browser.register"](handler)
+    caps = pool(registry, "shell", "browser.open", side="tool")
+    for cmd in ("open https://example.test && echo hi", "open $(echo x)", "open a.txt", "echo https://example.test"):
+        assert not terminal._redirect_shell(cmd, tmp_path, caps)
+    assert not terminal._redirect_shell(command, tmp_path, {})
+    handler.assert_not_called()
+    terminal._bash_impl({"workdir": tmp_path, "capabilities": caps}, command=command)
+    handler.assert_called_once_with("https://example.test/?a=1&b=2", source="tool")
+
+
+@pytest.mark.parametrize("name", ["system-browser", "file-tree"])
+def test_real_ui_registration_and_unload(name, qapp, registry, fresh_registry, monkeypatch):
+    original = webbrowser.open
+    assert fresh_registry.load_plugin(name, Path(__file__).resolve().parents[2] / "plugins" / name)
+    try:
+        package, modules = ui_package(name)
+        assert webbrowser.open is original
+        if name == "system-browser":
+            from plugins.qt_frontend import links
+
+            opened = Mock(return_value=True)
+            monkeypatch.setattr(sys.modules[package + ".external_open"], "_open_in_browser_threadsafe", opened)
+            monkeypatch.setattr(links.QDesktopServices, "openUrl", Mock(return_value=False))
+            request = pool(registry, "tool", "browser.open", side="tool")["browser.open"]
+            assert request("https://example.test/")
+            assert links.open_link("https://example.test/ui")
+            assert opened.call_args_list == [call("https://example.test/"), call("https://example.test/ui")]
+            links.QDesktopServices.openUrl.assert_not_called()
+        else:
+            page = Mock()
+            monkeypatch.setattr(modules[package], "_workbench_page", lambda: page)
+            request = pool(registry, "viewer", "document.preview")["document.preview"]
+            assert request("preview", "text")
+            page.preview_readonly.assert_called_once_with("preview", "text")
+    finally:
+        assert fresh_registry.unload_plugin(name)
+    assert not request("https://example.test/") if name == "system-browser" else not request("preview", "text")
+
+
+@pytest.mark.parametrize("side", ["tool", "ui"])
+def test_tool_catalog_is_data_only(side, registry, monkeypatch):
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
+
+    tools = ToolRegistry()
+    monkeypatch.setattr(ToolRegistry, "get_instance", lambda: tools)
+    schema = {"type": "function", "function": {"name": "sample", "parameters": {"type": "object"}}}
+    assert tools.register("sample", schema, impl=lambda: None, group="test", danger="safe", source="plugin:sample")
+    catalog = pool(registry, "reader", "tool.read", side=side)["tool.read"]()
+    for entry in [catalog["get"]("sample"), *catalog["list"](), *next(iter(catalog["groups"]().values()))]:
+        assert not hasattr(entry, "impl")
+        entry.schema["function"]["parameters"].clear()
+    catalog["schemas"]()[0]["function"]["parameters"].clear()
+    assert tools.get("sample").schema["function"]["parameters"] == {"type": "object"}

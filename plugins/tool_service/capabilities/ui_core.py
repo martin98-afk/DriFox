@@ -12,6 +12,7 @@ def register(services):
     services.register("tool.register", factory("tool.ui_tool_register"), surface="ui")
     services.register("tool.unregister", factory("tool.ui_tool_unregister"), surface="ui")
     services.register("tool.inject", factory("tool.ui_tool_inject"), surface="ui")
+    services.register("team.dispatch", factory("tool.ui_team_dispatch"), surface="ui")
     services.register("team.read", factory("tool.ui_team_read"), surface="ui")
     services.register("process.policy", factory("tool.ui_process_policy"), surface="ui")
     services.register("process.start", factory("tool.ui_process_start"), surface="ui")

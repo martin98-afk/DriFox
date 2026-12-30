@@ -2,16 +2,13 @@
 """
 回归测试：子智能体结果注入链路（插件所有物）
 
-迁移说明：注入逻辑原为 main_widget._inject_subagent_completion_into_stream
-（已删），现归 plugins/system-subagent/tools/subagent_tools.py 的
-_inject_subagent_result（经 ToolRegistry metadata["subagent_result_injector"]
-被发现，主程序只做接线）。
+由子代理管理器通过 session.send 交付结果。
 
 测试目标：
 1. 文案构建：任务编号/状态图标/agent 名/执行结果齐全，4096 截断
 2. __batch_summary__ 汇总内容原样透传
 3. send 调用参数：mode 透传、hook_event="SubAgentFinished"
-4. register 的 metadata 注册注入器（主程序发现机制）
+4. 工具元数据不再暴露执行回调
 """
 import importlib.util
 import queue
@@ -23,14 +20,14 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-_PLUGIN_TOOLS = _REPO_ROOT / "plugins" / "system-subagent" / "tools"
+_PLUGIN_TOOLS = _REPO_ROOT / "plugins" / "system-subagent"
 
 def _load_subagent_tools():
     """直载插件模块（幂等：已加载返回缓存，先例 test_team_capability.py）"""
     mod_name = "_subagent_stream_injection_subagent_tools"
     if mod_name in sys.modules:
         return sys.modules[mod_name]
-    spec = importlib.util.spec_from_file_location(mod_name, _PLUGIN_TOOLS / "subagent_tools.py")
+    spec = importlib.util.spec_from_file_location(mod_name, _PLUGIN_TOOLS / "manager.py")
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     sys.modules[mod_name] = mod
@@ -125,8 +122,7 @@ def test_inject_truncates_long_result():
     assert "B" * 5000 not in text, "截断后不应包含完整超长尾部"
     assert "B" * 100 in text  # 前缀保留
 
-def test_register_metadata_exposes_injector():
-    """register 时 metadata 带注入器 callable（主程序发现机制）"""
+def test_register_metadata_does_not_expose_injector():
 
     class _Registry:
         def __init__(self):
@@ -135,11 +131,10 @@ def test_register_metadata_exposes_injector():
         def register(self, name, schema, **meta):
             self.registered.append((name, meta))
 
-    mod = _load_subagent_tools()
+    from importlib import import_module
+    mod = import_module("plugins.system-subagent.tools.subagent_tools")
     reg = _Registry()
     mod.register(reg)
     by_name = dict(reg.registered)
     meta = by_name["subagent"]["metadata"]
-    injector = meta.get("subagent_result_injector")
-    assert callable(injector), f"metadata 应注册注入器，实际: {meta}"
-    assert injector is mod._inject_subagent_result
+    assert "subagent_result_injector" not in meta

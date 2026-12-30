@@ -233,12 +233,7 @@ def _current_facade():
             return None, ""
         window_id = str(getattr(mw, "_window_id", "") or "")
         facade = ui_window_services.get_window_services().get("subagent", window_id)
-        backend = getattr(mw, "backend", None)
-        try:
-            session = backend.get_current_session() if backend is not None else None
-        except Exception:  # noqa: BLE001
-            session = None
-        return facade, str(getattr(session, "session_id", "") or "")
+        return facade, facade.current_session_id() if facade else ""
     except Exception:  # noqa: BLE001 - 无窗口/插件缺失按不可恢复处理
         return None, ""
 

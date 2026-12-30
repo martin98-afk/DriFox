@@ -19,7 +19,7 @@ def _collect():
 
         return submit
 
-    for owner, declare in contributors("interaction.entries"):
+    for owner, declare in contributors("interaction.entries", required="interaction.entry.register"):
         contribute("interaction_entries", registry.scope_for(owner, "runtime"), declare, writer(owner))
     return entries
 

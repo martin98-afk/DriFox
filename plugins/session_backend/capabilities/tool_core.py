@@ -152,12 +152,9 @@ def _model_schema(host: Any):
 
 
 def _agent_read(host: Any):
-    """agent 管理器（与 ui_core 同口径：返回裸 manager 对象）。
+    from .agent_catalog import agent_catalog
 
-    按名取提示词走 legacy 键 get_agent_prompt（语义不同的 API 单位，
-    不能与主实现共用同一个返回值）。
-    """
-    return getattr(_builtin(host), "_agent_manager", None)
+    return agent_catalog(getattr(_builtin(host), "_agent_manager", None))
 
 
 def _agent_prompt(host: Any):

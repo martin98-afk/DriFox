@@ -8,12 +8,14 @@ from drifox_zero.sdk import InfoBar, InfoBarPosition
 from drifox_zero.sdk import consolidate_messages, find_turn_index, get_user_round_ranges
 from drifox_zero.sdk import TabManagerWindow
 from drifox_zero.sdk import (
-    collect_operations_for_round,
     collect_tool_call_ids,
     generate_multi_file_diff_html,
     get_round_message_indices,
     show_diff_viewer,
 )
+
+
+from .snapshots import Changes
 
 
 def find_card_round(session, card) -> int | None:
@@ -197,7 +199,8 @@ def _on_card_diff_requested(host, round_index: int, message_index: int = -1):
     )
 
     # 检查是否有 file_recorder
-    if not host.backend.tool_resources or not host.backend.file_recorder:
+    changes = Changes(host)
+    if not changes.available():
         logger.warning("[LLMChatter] file_recorder 未初始化")
         return
 
@@ -217,7 +220,7 @@ def _on_card_diff_requested(host, round_index: int, message_index: int = -1):
             return
 
         # 使用辅助函数收集所有工具的文件操作
-        all_operations = collect_operations_for_round(host.backend.file_recorder, session_id, all_call_ids)
+        all_operations = changes.for_calls(session_id, all_call_ids)
 
         if not all_operations:
             # 🆕 方案 A：file_recorder 按 (session_id, call_id) 精确查询匹配不到
@@ -230,7 +233,7 @@ def _on_card_diff_requested(host, round_index: int, message_index: int = -1):
             # 不受 call_id 漂移影响），并提示用户可点工具运行框查看单工具差异。
             session_ops = []
             try:
-                session_ops = host.backend.file_recorder.get_all_operations_for_session(session_id)
+                session_ops = changes.get_all_operations_for_session(session_id)
             except Exception as _e:
                 logger.warning(f"[card-diff] 会话级查询失败: {_e}")
                 session_ops = []

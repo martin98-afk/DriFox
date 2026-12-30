@@ -80,12 +80,9 @@ def _model_metadata(host: Any):
 
 
 def _agent_manager(host: Any):
-    backend = getattr(host, "backend", None)
-    if backend is not None:
-        return backend.agent_manager
-    from ..core.conversation.agent import AgentManager
+    from .agent_catalog import agent_catalog
 
-    return AgentManager.get_instance()
+    return agent_catalog(getattr(getattr(host, "backend", None), "agent_manager", None))
 
 
 def _agent_prompt(host: Any):
@@ -268,7 +265,7 @@ def _session_read(host: Any):
     给副本而非对象：插件无法直接 mutate 会话（改会话走 session.write / manage）。
     """
 
-    def read(window_id: str = "", session_id: str = "", *, runtime_only: bool = False) -> dict:
+    def read(window_id: str = "", session_id: str = "", *, runtime_only: bool = False, identity_only: bool = False) -> dict:
         target_host = host
         if str(window_id or "").strip():
             target_host = _resolve_window_by_id(str(window_id))
@@ -289,6 +286,8 @@ def _session_read(host: Any):
         if session is None:
             return {"session_id": "", "name": "", "messages": [], "system_prompt": ""}
         session_id = str(getattr(session, "session_id", "") or "")
+        if identity_only:
+            return {"session_id": session_id}
         if runtime_only:
             # 仅借阅此客户端持有的会话，不绑定前台、不创建 runner、不返回推理和审批载荷。
             if not want_sid or session_id != want_sid or not backend.owns_session(want_sid):

@@ -58,6 +58,8 @@ from drifox_zero.capabilities.facets import ReadOnlyFacade
 _TEAM_READ = FacetSpec(
     target="teams",
     methods=(
+        "origin_runs",
+        "origin_session",
         "get_members",
         "get_member_by_agent",
         "find_member",

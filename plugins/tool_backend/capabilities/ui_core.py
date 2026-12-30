@@ -222,6 +222,27 @@ def _tool_unregister(host: Any, ctx: Any):
     return unregister
 
 
+def _team_dispatch(host: Any):
+    def dispatch(sid, run_id, leader, text):
+        from ..team.team_manager import TeamManager
+
+        manager = TeamManager.get_instance()
+        sessions = getattr(host, "session_manager", None)
+        current = sessions.get_current_session() if sessions else None
+        if not sid or getattr(current, "session_id", None) != sid or not run_id or not leader or not text:
+            return False
+        if manager.origin_session(run_id) != sid or manager.is_team_member(sid):
+            return False
+        if manager.get_leader_window_id(run_id=run_id) != leader:
+            return False
+        role = manager.get_member_agent_name(leader)
+        if not role:
+            return False
+        return bool(manager.send_task(sid, "user", role + "@" + leader, text, to_run_id=run_id, origin_session=sid))
+
+    return dispatch
+
+
 def _team_read(host: Any):
     """团队只读面（成员表 / 模板 / 任务状态）。
 
@@ -245,6 +266,7 @@ def publish(services):
     services.provide("ui_tool_register", adapt(_tool_register))
     services.provide("ui_tool_unregister", adapt(_tool_unregister))
     services.provide("ui_tool_inject", adapt(tool_inject))
+    services.provide("ui_team_dispatch", adapt(_team_dispatch))
     services.provide("ui_team_read", adapt(_team_read))
     services.provide("ui_process_policy", adapt(process_core.process_policy))
     services.provide("ui_process_start", adapt(process_core.process_start))

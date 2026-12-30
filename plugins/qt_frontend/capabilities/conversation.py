@@ -216,20 +216,13 @@ def _model_set(host: Any):
             # 新调用方精确指定会话。后台会话只写自己的模型，不能改动前台的模型按钮。
             if config_id and resolved_cid != config_id:
                 return {"ok": False, "error": "not_found"}
-            session = target_host.backend.session_by_id(session_id)
-            if session is None and target_host.backend.ensure_session_runner(session_id):
-                session = target_host.backend.session_by_id(session_id)
-            if session is None:
-                return {"ok": False, "error": "session_not_found"}
             info = target_host._valid_configs.get(resolved_cid) or {}
-            if not isinstance(session.metadata, dict):
-                session.metadata = {}
-            session.metadata["model"] = {
-                "config_id": resolved_cid,
-                "model_name": resolved_model,
-                "provider_name": str(info.get("provider_name") or ""),
-            }
-            if target_host.session_manager.get_current_session() is not session:
+            selected = target_host.backend.set_session_model(
+                session_id, resolved_cid, resolved_model, str(info.get("provider_name") or "")
+            )
+            if selected is None:
+                return {"ok": False, "error": "session_not_found"}
+            if not selected:
                 return {"ok": True, "config_id": resolved_cid, "model": resolved_model}
             target_host._user_manually_selected_model = True
             target_host._session_dirty = True

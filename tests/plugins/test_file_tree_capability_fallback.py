@@ -1,11 +1,5 @@
 # -*- coding: utf-8 -*-
-"""file-tree 取工作台页：能力池优先，宿主注册表兜底。
-
-回归背景：`window.workbench` 在运行期一度解析为不可用（caps_for 返回 None），
-旧实现直接 `return False` → 文件打开接管整体失效，消息卡片里点工具参数文件
-不再走文件树预览，静默掉到系统默认程序。页面访问是插件自己的页，能力面瞬时
-不可用不该让预览功能整体失效，故保留注册表兜底（register_ui 的宿主入参）。
-"""
+"""文件树只通过已授权的工作台能力取页，失效时不得绕过能力池。"""
 
 import importlib.util
 from pathlib import Path
@@ -56,17 +50,17 @@ def test_uses_capability_when_available(monkeypatch):
     assert reg.calls == [], "能力可用时不应触碰兜底通路"
 
 
-def test_falls_back_to_registry_when_capability_missing(monkeypatch):
+def test_rejects_registry_when_capability_missing(monkeypatch):
     _patch_caps(monkeypatch, lambda *a, **k: None)
     mod = _load_ui_module()
     page = object()
     reg = _Reg(page)
     mod._HOST_REGISTRY = reg
-    assert mod._workbench_page() is page
-    assert reg.calls == ["file-tree"]
+    assert mod._workbench_page() is None
+    assert reg.calls == []
 
 
-def test_falls_back_when_capability_raises(monkeypatch):
+def test_declines_when_capability_raises(monkeypatch):
     def boom(*a, **k):
         raise RuntimeError("pool 构建失败")
 
@@ -74,7 +68,8 @@ def test_falls_back_when_capability_raises(monkeypatch):
     mod = _load_ui_module()
     page = object()
     mod._HOST_REGISTRY = _Reg(page)
-    assert mod._workbench_page() is page
+    assert not mod._open_file("/tmp/a.md")
+    assert not mod._HOST_REGISTRY.calls
 
 
 def test_returns_none_without_any_route(monkeypatch):
@@ -84,9 +79,8 @@ def test_returns_none_without_any_route(monkeypatch):
     assert mod._workbench_page() is None
 
 
-def test_open_file_previews_via_fallback(monkeypatch):
-    """端到端：能力不可用时，接管打开仍能落到页面的 preview_path。"""
-    _patch_caps(monkeypatch, lambda *a, **k: None)
+def test_open_file_previews_via_capability(monkeypatch):
+    _patch_caps(monkeypatch, lambda *a, **k: {"page": lambda key: page})
     mod = _load_ui_module()
 
     class _Page:
@@ -98,6 +92,5 @@ def test_open_file_previews_via_fallback(monkeypatch):
             return True
 
     page = _Page()
-    mod._HOST_REGISTRY = _Reg(page)
     assert mod._open_file("/tmp/a.md") is True
     assert page.seen == ["/tmp/a.md"]

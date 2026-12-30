@@ -33,7 +33,7 @@ from drifox_zero.sdk import (
     retarget,
 )
 
-from .snapshots import compute_review_task
+from .snapshots import Changes, compute_review_task
 
 
 _REVIEW_HINT = "使用 code-reviewer 子代理审查本回合改动"
@@ -467,8 +467,8 @@ class FileChangesPanel(QFrame):
         """按面板归属会话取工作目录；后台会话不能用窗口当前会话的目录。"""
         if self.host is None:
             return ""
-        getter = getattr(getattr(self.host, "backend", None), "get_session_workdir", None)
-        if callable(getter) and self.session_id:
+        getter = Changes(self.host).directory
+        if self.session_id:
             try:
                 path = getter(self.session_id)
             except Exception:
@@ -585,7 +585,7 @@ class FileChangesPanel(QFrame):
 
     def _restore(self, selected):
         if self._is_current() and selected:
-            result = self.host.backend.file_recorder.rollback_operations(selected, keep_backups=True)
+            result = Changes(self.host).rollback(selected)
             self.host._show_undo_result(result)
 
     def start_review(self):

@@ -17,7 +17,6 @@ from drifox_zero.loaders.registration import contribute, registrations
 
 ROOT = Path(__file__).resolve().parents[2] / "plugins"
 MANAGERS = {
-    "interaction_service",
     "session_service",
     "runtime_service",
     "tool_service",

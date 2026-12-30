@@ -248,7 +248,6 @@ def _team_members():
 
     return exports(
         team_manager,
-        "TeamManager",
         "check_team_member",
         "member_ident_matches",
         "member_label",
@@ -352,7 +351,14 @@ def _usage_hint():
     return exports(usage_hint, "build_usage_hint")
 
 
+def _file_changes(action, *args, **kwargs):
+    from ..execution.file_changes import invoke
+
+    return invoke(action, *args, **kwargs)
+
+
 def register(services):
+    services.provide("file_changes", _file_changes)
     services.interface("scoped", _scoped)
     services.provide("settings_action", _settings_action)
     services.provide("catalog", _catalog)

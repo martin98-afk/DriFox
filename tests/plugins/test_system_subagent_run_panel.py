@@ -308,6 +308,14 @@ class _FakeExecutor(QObject):
 
 
 class _FakeManager(QObject):
+    from importlib import import_module
+
+    _manager = import_module("plugins.system-subagent.manager").SubAgentManager
+    running_snapshot = _manager.running_snapshot
+    task_snapshot = _manager.task_snapshot
+    task_failed = _manager.task_failed
+    subscribe_task = _manager.subscribe_task
+
     task_started = pyqtSignal(str, str, str)
     task_finished = pyqtSignal(str, str)
     batch_finished = pyqtSignal(str, int)
@@ -315,6 +323,7 @@ class _FakeManager(QObject):
 
     def __init__(self):
         super().__init__()
+        self._task_thread_ids = {}
         self._running_tasks = {}
         self._finished_tasks = {}
 
@@ -323,9 +332,13 @@ class _FakeSubAgentHost:
     """假窗口宿主：按 window_id 提供管理器 + 记录动作（替代真实 SubAgentHost）。"""
 
     def __init__(self):
+        self.windows = {}
         self.managers = {}
         self.entered = []
         self.stopped = []
+
+    def current_session_id(self, window_id):
+        return getattr(self.windows[window_id].backend, "_ui_session_id", "")
 
     def manager_for(self, window_id: str):
         return self.managers.get(window_id)
@@ -347,6 +360,7 @@ class _FakeHost(QObject):
         self._find_latest_assistant_card = lambda: self._current_assistant_card
         self.subagent = sub or _FakeSubAgentHost()
         self.subagent.managers[window_id] = manager
+        self.subagent.windows[window_id] = self
         self.entered = self.subagent.entered
         self.stopped = self.subagent.stopped
         self.backend = None

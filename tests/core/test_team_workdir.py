@@ -323,7 +323,10 @@ class TestTeamWorkdirInjectPoints:
         """
         text = _MAIN_WIDGET.read_text(encoding="utf-8")
         create_body = _method_body(text, "_create_team_member_session")
-        assert "get_team_workdir" in create_body, "_create_team_member_session 未读取团队 workdir"
+        assert "create_team_member(" in create_body
+        assert "get_team_workdir" not in create_body
+        backend = _MAIN_WIDGET.parents[1] / "session_backend/core/conversation/team_member.py"
+        assert "tm.get_team_workdir(run_id)" in backend.read_text(encoding="utf-8")
         join_body = _method_body(text, "_do_join_team")
         assert "get_team_workdir" in join_body, "_do_join_team 未读取团队 workdir"
         assert "_apply_team_workdir" in join_body, "_do_join_team 未应用团队 workdir"

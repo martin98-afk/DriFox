@@ -199,7 +199,33 @@ def _command_manager_api():
     return exports(command_manager, "CommandManager", "CommandType")
 
 
+def _history_edits(action, *args, **kwargs):
+    from . import history_edits
+
+    return {
+        "project": history_edits.project_for,
+        "usage": history_edits.usage_for,
+        "metadata": history_edits.metadata_for,
+        "restore": history_edits.restore,
+        "truncate": history_edits.truncate_messages_at_round,
+        "compaction": history_edits.get_session_compaction_info,
+        "save": history_edits.save_or_archive_session,
+        "remove": history_edits.truncate_and_remove_round,
+    }[action](*args, **kwargs)
+
+
+def _session_directory(scope_id, sid):
+    from .clients import by_scope
+
+    client = by_scope(scope_id)
+    if not client or not sid or not client.backend.owns_session(sid):
+        return ""
+    return client.backend.get_session_workdir(sid)
+
+
 def register(services):
+    services.provide("session_directory", _session_directory)
+    services.provide("history_edits", _history_edits)
     services.provide("create_team_member", _create_team_member)
     services.provide("agents", _agents)
     services.provide("commands", _commands)

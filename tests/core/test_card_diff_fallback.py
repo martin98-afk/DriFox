@@ -229,7 +229,7 @@ class TestCardDiffFallbackSimulation:
         recorder.get_all_operations_for_session.return_value = [
             {"file_path": "x.py", "backup_path": "backup_x", "tool_name": "write"}
         ]
-        win.backend.file_recorder = recorder
+        monkeypatch.setattr("plugins.tool_backend.execution.file_changes.executor_for", lambda scope: SimpleNamespace(file_recorder=recorder))
 
         # round 内 tool 消息无 diff（subagent 汇总消息不保留 diff）→ fallback False
         session = _make_session(_BASE_MSGS + [_tool_msg("sub_call_1", diff=None)])
@@ -345,7 +345,7 @@ class TestCardDiffEndToEnd:
         recorder.get_all_operations_for_session.return_value = [
             {"file_path": "x.py", "backup_path": "backup_x", "tool_name": "write"}
         ]
-        win.backend = SimpleNamespace(tool_resources=MagicMock(), file_recorder=recorder)
+        monkeypatch.setattr("plugins.tool_backend.execution.file_changes.executor_for", lambda scope: SimpleNamespace(file_recorder=recorder))
 
         captured = {}
         info_msgs = []

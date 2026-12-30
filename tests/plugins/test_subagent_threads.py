@@ -967,7 +967,8 @@ def test_external_executor_dispatch_without_local_model(store, manager, monkeypa
     assert not failure.success and "acp" in failure.error
 
 
-def test_adapter_plugin_lifecycle_and_followup(store, manager, tmp_path, monkeypatch):
+def test_adapter_plugin_lifecycle_and_followup(store, manager, tmp_path, monkeypatch, plugin_enabled, request):
+    request.addfinalizer(plugin_enabled("fixture-adapter"))
     from plugins.session_backend.core.conversation.agent import Agent
     from plugins.extension_host.loaders.runtime_component_loader import RuntimeComponentLoader
     from plugins.runtime_bridge.registries.subagent_executor_registry import SubAgentExecutorRegistry
@@ -1019,7 +1020,8 @@ def register(pool):
     assert registry.kinds() == []
 
 
-def test_acp_stdio_echo_from_plugin(store, manager, monkeypatch, tmp_path):
+def test_acp_stdio_echo_from_plugin(store, manager, monkeypatch, tmp_path, plugin_enabled, request):
+    request.addfinalizer(plugin_enabled("acp-echo"))
     pytest.importorskip("acp", reason="通过 uv run --with agent-client-protocol 安装可选协议测试依赖")
     from plugins.session_backend.core.conversation.agent import AgentManager
     from plugins.extension_host.loaders.runtime_component_loader import RuntimeComponentLoader

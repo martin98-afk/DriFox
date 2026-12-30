@@ -19,6 +19,7 @@ import re
 import time
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial as _partial
 from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple
 
 from loguru import logger
@@ -26,6 +27,7 @@ from PyQt5.QtCore import QEvent, QRect, Qt, QTimer, QVariantAnimation, pyqtSigna
 from PyQt5.QtGui import QFontMetrics, QPainter, QPixmap
 from PyQt5.QtWidgets import QApplication, QHBoxLayout, QLabel, QLineEdit, QSizePolicy, QWidget
 
+from ..dependencies import file_changes, history_edits
 from ..utils.color_parse import parse_color as _parse_color_shared
 from ..utils.design_tokens import Animations, Colors, font_size_css
 from ..utils.motion import retarget
@@ -472,20 +474,7 @@ def cleanup_stale_card_cache(session_card_cache: dict, all_session_ids: set, max
 # ==================== Diff 辅助 ====================
 
 
-def normalize_lines(content: str) -> list:
-    """
-    规范化文本行，确保每行都有换行符
-
-    Args:
-        content: 原始文本内容
-
-    Returns:
-        行列表
-    """
-    lines = content.splitlines(keepends=True)
-    if lines and not lines[-1].endswith("\n"):
-        lines[-1] += "\n"
-    return lines
+normalize_lines = _partial(file_changes, "lines")
 
 
 def truncate_text(text: str, max_length: int = 300) -> str:
@@ -992,24 +981,7 @@ def find_widgets_to_remove_from_round(
     return widgets_to_remove
 
 
-def deduplicate_operations(operations: list) -> list:
-    """
-    对文件操作列表去重
-
-    Args:
-        operations: 文件操作列表
-
-    Returns:
-        去重后的列表
-    """
-    seen = set()
-    unique_ops = []
-    for op in operations:
-        key = (op.get("id"), op.get("file_path"), op.get("call_id"))
-        if key not in seen:
-            seen.add(key)
-            unique_ops.append(op)
-    return unique_ops
+deduplicate_operations = _partial(file_changes, "unique")
 
 
 def find_last_assistant_card(chat_layout) -> Any:
@@ -1167,25 +1139,7 @@ def create_session_from_record(session_record: dict, messages: list, title: str 
     )
 
 
-def collect_operations_for_round(file_recorder, session_id: str, call_ids: list) -> list:
-    """
-    收集指定 round 的所有文件操作
-
-    Args:
-        file_recorder: 文件记录器
-        session_id: 会话 ID
-        call_ids: tool call ID 列表
-
-    Returns:
-        操作列表（已去重）
-    """
-    if callable(getattr(type(file_recorder), "get_operations_for_calls", None)):
-        return deduplicate_operations(file_recorder.get_operations_for_calls(session_id, call_ids))
-    operations = []
-    for call_id in call_ids:
-        ops = file_recorder.get_operations_for_preview(session_id, call_id)
-        operations.extend(ops)
-    return deduplicate_operations(operations)
+collect_operations_for_round = _partial(file_changes, "collect")
 
 
 def get_round_message_indices(session, round_index: int) -> tuple:
@@ -1256,154 +1210,10 @@ def is_session_empty(session) -> bool:
     )
 
 
-def truncate_messages_at_round(session, round_index: int, round_ranges: list) -> bool:
-    """
-    截断会话消息到指定 round 之前
-
-    Args:
-        session: ChatSession 对象
-        round_index: round 索引
-        round_ranges: round 范围列表
-
-    Returns:
-        是否成功
-    """
-    if round_index < 0 or round_index >= len(round_ranges):
-        return False
-
-    cutoff_index = round_ranges[round_index][0]
-    session.set_messages(session.messages[:cutoff_index], preserve_compaction=False)
-    return True
-
-
-def get_session_compaction_info(session) -> dict:
-    """
-    获取会话的压缩信息
-
-    Args:
-        session: ChatSession 对象
-
-    Returns:
-        dict 包含 compaction_state 和 compaction_cache
-    """
-    return {
-        "compaction_state": getattr(session, "compaction_state", {}),
-        "compaction_cache": getattr(session, "compaction_cache", {}),
-    }
-
-
-def save_or_archive_session(
-    history_manager,
-    session,
-    current_session_id,
-    compaction_info=None,
-    project_fallback: str = None,
-) -> str:
-    """
-    保存或归档会话
-
-    Args:
-        history_manager: 历史管理器
-        session: ChatSession 对象
-        current_session_id: 当前会话 ID
-        compaction_info: 压缩信息字典
-        project_fallback: 项目归属兜底值（当该会话首次落库且无任何已知归属时使用）；
-            通常为 main_widget._current_project。**警告**：仅在已知会话从未保存过时
-            才会被采用——对已有 SQLite 记录的会话，永远沿用其原有 project，避免
-            "项目切换后老会话被错误划归新项目"或"被默认项目兜底覆盖"。
-
-    Returns:
-        新的会话 ID
-    """
-    if compaction_info is None:
-        compaction_info = get_session_compaction_info(session)
-
-    # 🛡️ 优先沿用会话已存在的 project 归属，避免被 "默认项目" 兜底覆盖
-    # 优先级（从高到低）：
-    #   1. session.originating_project：会话级首发项目快照（用户在哪个项目下首发的对话）
-    #   2. 内存缓存 / SQLite 中该 session_id 的已有 project
-    #   3. project_fallback（通常是当前 main_widget._current_project）
-    resolved_project = None
-    if session is not None:
-        op = getattr(session, "originating_project", "") or ""
-        if op:
-            resolved_project = op
-    # 项目归属与下方写入必须使用同一会话，窗口缓存可能尚未跟上。
-    source_session_id = getattr(session, "session_id", None) if session is not None else None
-    target_session_id = source_session_id or current_session_id
-    if resolved_project is None and target_session_id and history_manager:
-        try:
-            existing = history_manager.get_session_header(target_session_id)
-            if existing:
-                existing_project = existing.get("project")
-                # 仅当字段确实非空才采用（避免空字符串污染）
-                if existing_project:
-                    resolved_project = existing_project
-        except Exception:
-            # 查询失败不影响主流程，走 fallback
-            pass
-    if resolved_project is None:
-        resolved_project = project_fallback
-
-    # 🛡️ 会话 ID 以 session 本体为权威：current_session_id 只是调用方缓存，
-    # 后台 finalize / 多标签页并发下可能滞后。旧实现优先用它定位记录，
-    # 一旦两者不一致，A 会话的消息会被写进 B 会话（标题保留、内容串台）。
-    if current_session_id and source_session_id and current_session_id != source_session_id:
-        logger.warning(
-            f"[SessionSave] session_id 不一致，以会话本体为准: cached={current_session_id[:8]} "
-            f"session={source_session_id[:8]}"
-        )
-
-    save_kwargs = dict(compaction_info)
-    if resolved_project is not None:
-        save_kwargs["project"] = resolved_project
-    # API 权威上下文占用值随保存透传（否则一次保存即清零，加载后退回本地估算）
-    if session is not None and hasattr(session, "api_usage_dict"):
-        save_kwargs.update(session.api_usage_dict())
-    # 会话级元数据（模型选择等）随会话落库；_ 前缀临时态不持久化
-    raw_meta = getattr(session, "metadata", None) if session is not None else None
-    if isinstance(raw_meta, dict):
-        save_kwargs["metadata"] = {
-            k: v for k, v in raw_meta.items() if isinstance(k, str) and not k.startswith("_")
-        }
-
-    if target_session_id:
-        if history_manager.update_session_by_id(target_session_id, session.messages, **save_kwargs):
-            return target_session_id
-        history_manager.save_session(session.messages, session_id=target_session_id, **save_kwargs)
-        return target_session_id
-    # 无任何可用 id（理论不可达）：交给 history_manager 生成新 id
-    history_manager.save_session(session.messages, session_id=None, **save_kwargs)
-    return getattr(session, "session_id", "") or ""
-
-
-def truncate_and_remove_round(session, round_index, round_ranges, remove_cards_func=None) -> tuple:
-    """
-    截断并删除指定 round 的消息
-
-    Args:
-        session: ChatSession 对象
-        round_index: round 索引
-        round_ranges: round 范围列表（基于规范消息的索引）
-        remove_cards_func: 删除卡片的函数
-
-    Returns:
-        (success, old_count, new_count)
-    """
-    if round_index < 0 or round_index >= len(round_ranges):
-        return False, 0, 0
-
-    from ..dependencies import engine_messages
-
-    start_idx, end_idx = round_ranges[round_index]
-    canonical = engine_messages.consolidate_messages(session.messages)
-    old_count = len(canonical)
-    new_messages = canonical[:start_idx] + canonical[end_idx:]
-    new_count = len(new_messages)
-
-    session.set_messages(new_messages, preserve_compaction=False)
-
-    return True, old_count, new_count
+truncate_messages_at_round = _partial(history_edits, "truncate")
+get_session_compaction_info = _partial(history_edits, "compaction")
+save_or_archive_session = _partial(history_edits, "save")
+truncate_and_remove_round = _partial(history_edits, "remove")
 
 
 def show_diff_viewer(parent, html, title: str = "差异审阅", *, project_root=None) -> Any:

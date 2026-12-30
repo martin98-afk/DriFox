@@ -60,7 +60,7 @@ def hook(event: str, context: dict) -> str:
         return ""
 
     try:
-        from drifox_zero.sdk import caps_for, create_agent_manager
+        from drifox_zero.sdk import caps_for
 
         team = caps_for("team.read")
         if team is None:
@@ -70,7 +70,8 @@ def hook(event: str, context: dict) -> str:
         if not agent_name:
             return ""
 
-        agent = create_agent_manager().get_agent(agent_name)
+        agents = caps_for("agent.read")
+        agent = agents.get_agent(agent_name) if agents else None
         if agent is None:
             logger.debug(f"[inject_agent_identity] 未找到智能体: {agent_name}")
             return ""

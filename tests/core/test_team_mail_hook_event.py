@@ -41,7 +41,7 @@ def hm(store, tmp_path, monkeypatch):
     """构造 HistoryManager，归档目录重定向到临时目录避免污染真实数据。"""
     from plugins.storage_backend.utils.history_manager import HistoryManager
 
-    monkeypatch.setattr("plugins.session_backend.core.conversation.backend.get_session_storage", lambda: store)
+    monkeypatch.setattr("plugins.storage_backend.dependencies.active", lambda: store)
     manager = HistoryManager()
     manager.archive_dir = tmp_path / "archived"
     manager.archive_dir.mkdir(parents=True, exist_ok=True)

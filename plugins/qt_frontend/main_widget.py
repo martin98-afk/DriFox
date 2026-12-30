@@ -21341,45 +21341,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         try:
             if not self.history_manager:
                 return
-            from .widgets.ui_helpers import get_session_compaction_info
+            from .dependencies import history_edits
 
-            compaction_info = get_session_compaction_info(session)
-            worktree_path = self._get_current_worktree_path()
-            worktree_kwargs = {"worktree_path": worktree_path or ""}
-            metadata_kwargs = {"metadata": self._persistable_session_metadata(session)}
-            # 🛡️ 数据来源是 session 本体：以 session.session_id 为权威。
-            # _current_session_id 只是缓存，多标签页/后台 finalize 并发下可能
-            # 滞后于 session（旧实现会因此把 A 的内容写进 B 的记录）。
-            _sid = getattr(session, "session_id", None) or self._current_session_id
-            if _sid != self._current_session_id:
-                logger.warning(
-                    f"[RESTORE] session_id 不一致，以会话本体为准: cached={str(self._current_session_id)[:8]} "
-                    f"session={str(_sid)[:8]}"
-                )
-                self._current_session_id = _sid
-            updated = self.history_manager.update_session_by_id(
-                _sid,
-                session.messages,
-                **compaction_info,
-                **self._api_usage_kwargs(session),
-                **worktree_kwargs,
-                **metadata_kwargs,
+            self._current_session_id, created = history_edits(
+                "restore", self.history_manager, session, self._current_session_id,
+                self._current_project, self._get_current_worktree_path(),
             )
-            if not updated:
-                # 🛡️ 罕见路径（恢复时历史被截断 / 已归档）：用 originating_project
-                # 优先的 fallback 链，避免被当前 _current_project 错误覆盖
-                resolved_project = self._resolve_session_project_fallback(
-                    session.session_id, self._current_project, session=session
-                )
-                self.history_manager.save_session(
-                    session.messages,
-                    session_id=session.session_id,
-                    project=resolved_project,
-                    **compaction_info,
-                    **self._api_usage_kwargs(session),
-                    **worktree_kwargs,
-                    **metadata_kwargs,
-                )
+            if created:
                 self._notify_history_data_changed()
                 self._refresh_chat_tree()
             self._session_dirty = False
@@ -26496,24 +26464,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         Returns:
             解析后的项目名
         """
-        # 1. 优先：会话级首发项目快照（用户在哪个项目下首发的对话）
-        if session is not None:
-            op = getattr(session, "originating_project", "") or ""
-            if op:
-                return op
-        # 2. 次之：内存/SQLite 中该 session_id 的已有 project
-        if not session_id or not self.history_manager:
-            return current_project
-        try:
-            existing = self.history_manager.get_session_header(session_id)
-            if existing:
-                existing_project = existing.get("project")
-                if existing_project:
-                    return existing_project
-        except Exception as e:
-            logger.warning(f"[ProjectResolve] 查询已有项目归属失败: {e}, fallback={current_project}")
-        # 3. 兜底：current_project
-        return current_project
+        from .dependencies import history_edits
+
+        return history_edits("project", self.history_manager, session_id, current_project, session)
 
     @staticmethod
     def _api_usage_kwargs(session) -> Dict[str, Any]:
@@ -26524,21 +26477,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         每一次保存都把 API 返回的精确 prompt_tokens 清零 → 历史会话加载后只能
         退回本地重新估算，与真实占用差出几倍。
         """
-        if session is None:
-            return {}
-        getter = getattr(session, "api_usage_dict", None)
-        if callable(getter):
-            try:
-                return dict(getter())
-            except Exception:
-                pass
-        return {
-            "last_api_prompt_tokens": getattr(session, "last_api_prompt_tokens", 0) or 0,
-            "last_api_message_count": getattr(session, "last_api_message_count", 0) or 0,
-            "last_api_prompt_from_usage": getattr(session, "last_api_prompt_from_usage", None),
-            "token_calibration": getattr(session, "token_calibration", 0) or 0,
-            "token_calibration_model": getattr(session, "token_calibration_model", "") or "",
-        }
+        from .dependencies import history_edits
+
+        return history_edits("usage", session)
 
     def _session_has_history_to_save(self, session) -> bool:
         if not session:
@@ -26589,10 +26530,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     @staticmethod
     def _persistable_session_metadata(session) -> Dict:
         """只持久化会话元数据的长期键（模型选择等），_ 前缀临时态不落库。"""
-        meta = getattr(session, "metadata", None)
-        if not isinstance(meta, dict):
-            return {}
-        return {k: v for k, v in meta.items() if isinstance(k, str) and not k.startswith("_")}
+        from .dependencies import history_edits
+
+        return history_edits("metadata", session)
 
     @staticmethod
     def _merge_record_metadata_into_session(session, session_record) -> None:
@@ -28274,9 +28214,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 临时对话页：禁团队模式，工作目录不参与团队广播（避免 tmp 目录串台普通窗口）
         if self.__dict__.get("_is_temp_scope", False):
             return
-        from .dependencies import tools_team_members
+        from .dependencies import teams
 
-        tm_mgr = tools_team_members.TeamManager.get_instance()
+        tm_mgr = teams()
         # 发送方切换前项目兜底：未显式传入时用当前 _current_project
         if prev_project is None:
             prev_project = getattr(self, "_current_project", "")
@@ -28290,7 +28230,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 兜底：老窗口无 run_id 时回退到 team_name 粒度接口
             tm_mgr.set_team_project(project, team_name=team_name)
         # 本窗口团队 key：run_id 优先（同一次 /team --load 共享），回退团队名
-        my_key = getattr(self, "_team_run_id", "") or getattr(self, "_team_name", "") or tools_team_members.TeamManager.DEFAULT_TEAM
+        my_key = getattr(self, "_team_run_id", "") or getattr(self, "_team_name", "") or tm_mgr.DEFAULT_TEAM
         for win in window_registry.alive_window_instances():
             if win is self or getattr(win, "_is_destroyed", False):
                 continue
@@ -28301,7 +28241,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     continue
             except Exception:
                 continue
-            win_key = getattr(win, "_team_run_id", "") or getattr(win, "_team_name", "") or tools_team_members.TeamManager.DEFAULT_TEAM
+            win_key = getattr(win, "_team_run_id", "") or getattr(win, "_team_name", "") or tm_mgr.DEFAULT_TEAM
             if win_key != my_key:
                 continue
             # P2-B：仅当接收方当前项目与发送方切换前项目一致时才应用广播，
@@ -28351,14 +28291,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """
         if not getattr(self, "_team_agent_name", ""):
             return
-        from .dependencies import tools_team_members
+        from .dependencies import teams
 
-        tm_mgr = tools_team_members.TeamManager.get_instance()
+        tm_mgr = teams()
         # 写团队级统一工作目录/工作树：按 run_id 粒度（workdirs_by_run_id），
         # 避免顶层单槽残留值串台到后续新团队的其他项目（标签页 workdir 错配根因）
         tm_mgr.set_team_workdir(workdir or "", run_id=getattr(self, "_team_run_id", ""))
         # 本窗口团队 key：run_id 优先（同一次 /team --load 共享），回退团队名
-        my_key = getattr(self, "_team_run_id", "") or getattr(self, "_team_name", "") or tools_team_members.TeamManager.DEFAULT_TEAM
+        my_key = getattr(self, "_team_run_id", "") or getattr(self, "_team_name", "") or tm_mgr.DEFAULT_TEAM
         for win in window_registry.alive_window_instances():
             if win is self or getattr(win, "_is_destroyed", False):
                 continue
@@ -28373,7 +28313,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     continue
             except Exception:
                 continue
-            win_key = getattr(win, "_team_run_id", "") or getattr(win, "_team_name", "") or tools_team_members.TeamManager.DEFAULT_TEAM
+            win_key = getattr(win, "_team_run_id", "") or getattr(win, "_team_name", "") or tm_mgr.DEFAULT_TEAM
             if win_key != my_key:
                 continue
             try:

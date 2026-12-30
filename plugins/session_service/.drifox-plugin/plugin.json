@@ -18,6 +18,8 @@
   "system_services": {
     "turn_bound": true,
     "uses": [
+      "session.session_directory",
+      "session.history_edits",
       "session.create_team_member",
       "session.action_queue",
       "session.activity",
@@ -206,7 +208,7 @@
       },
       "agent.read": {
         "level": "low",
-        "summary": "agent 列表/提示词/管理器",
+        "summary": "读取智能体列表、定义与提示词",
         "surfaces": [
           "tool",
           "ui"
