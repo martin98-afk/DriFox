@@ -330,7 +330,8 @@ def _worker_state(backend, session_id="", *, details="round"):
     if details == "cache":
         if session_id and getattr(worker, "session_id", "") not in (session_id, ""):
             return None
-        stats = worker.get_cache_stats()
+        get_stats = getattr(worker, "get_cache_stats", None)
+        stats = get_stats() if callable(get_stats) else None
         return dict(stats) if isinstance(stats, dict) else stats.to_dict() if stats else None
     from ..core.conversation.projection import current_round
 

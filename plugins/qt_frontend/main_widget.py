@@ -22736,13 +22736,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return False
         self._session_switched = False
         self._is_streaming = True
-        # 切回运行中会话：本轮真实起点取 runner 记下的 run 开始时刻（与 UI 发起时的
-        # _response_start_time 相差毫秒级）。不能只在 None 时设：中途切去别的会话再
-        # 发过消息会把这个字段覆盖成别的会话的起点，沿用会把本轮耗时算错。
+        # 整轮耗时属于会话。切换工具或运行时后，当前模型调用的起点可能更晚或不存在。
         started_wall = getattr(runner, "started_at", None)
         if isinstance(started_wall, (int, float)) and not isinstance(started_wall, bool) and started_wall > 0:
             self._response_start_time = float(started_wall)
-        elif self._response_start_time is None:
+        else:
+            # 尚未派发的请求没有起点，不能沿用另一个会话的计时。
             self._response_start_time = time.time()
         self._set_ai_state("streaming")
         self._toggle_send_stop(True)
@@ -22813,7 +22812,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
                 if isinstance(card.viewer, CodeWebViewer) and not card._layout_height_pinned:
                     card.viewer._prepare_cold_document(card.width())
-            self._resume_card_footer_tracking(card, worker)
+            # 历史重建会清空卡片计时器。页脚与最终写入消息的耗时共用本轮起点。
+            resume = getattr(card, "resume_elapsed_tracking", None)
+            if callable(resume):
+                with contextlib.suppress(RuntimeError):
+                    resume(started_at=self._response_start_time)
             # 后台会话不会收到界面重试通知；切回时以该会话 worker 的实时状态为准。
             retry = self.backend.worker_state(session_id, details="retry")
             if retry:
@@ -22822,27 +22825,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 card.stop_retry_anim()
         self._restore_pending_interaction_ui(session_id)
         return True
-
-    def _resume_card_footer_tracking(self, card, worker=None) -> None:
-        """切回运行中会话：恢复流式卡页脚的耗时计时与 footer_stat 刷新节拍。
-
-        重建路径的 finish_streaming(history=True) 会清掉 _elapsed_start_time
-        并停掉 1s 节拍（页脚耗时 + 插件 stat 刷新都靠它）→ 不补的话切回后
-        页脚计时与 tok/s 一直空白。worker 的 _run_started_at（monotonic）换算
-        成 wall-clock 起点，重建卡也能接着本轮真实耗时数；拿不到（测试桩 /
-        无 worker）时从此刻起算，回合落定时 set_meta_info 会以真实 elapsed 覆盖。
-        """
-        resume = getattr(card, "resume_elapsed_tracking", None)
-        if not callable(resume):
-            return
-        started_at = None
-        started_mono = worker.get("started_at") if worker else None
-        if isinstance(started_mono, (int, float)) and started_mono > 0:
-            started_at = time.time() - max(0.0, time.monotonic() - float(started_mono))
-        try:
-            resume(started_at=started_at)
-        except RuntimeError:
-            pass
 
     def _restore_session_error_ui(self, session_id: str, snapshot: dict) -> bool:
         """切回后台已报错的会话：按活动表错误行恢复报错卡片。
