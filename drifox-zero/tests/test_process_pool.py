@@ -5,6 +5,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
+from types import SimpleNamespace
 
 import pytest
 
@@ -24,61 +25,70 @@ def pair():
     with ThreadPoolExecutor(1) as loop:
         host = ProcessPool(left, registry=CapabilityRegistry(), post=loop.submit)
         worker = ProcessPool(right, worker=True, registry=CapabilityRegistry(), post=loop.submit)
-        spec = [(READ, SIDE, "worker", None), (RENDER, SIDE, "host", None),
-                (TARGET, SIDE, "worker", {"methods":["public"]})]
-        grants = {"viewer":{READ,TARGET}, "measure":{RENDER}}
-        with patch.object(CapabilityRegistry, "resolve_declared", lambda _,owner: grants.get(owner,set())):
-            for node in (host,worker):
-                node.install(spec,{})
+        spec = [
+            (READ, SIDE, "worker", None),
+            (RENDER, SIDE, "host", None),
+            (TARGET, SIDE, "worker", {"methods": ["public"]}),
+        ]
+        grants = {"viewer": {READ, TARGET}, "measure": {RENDER}}
+        with patch.object(CapabilityRegistry, "resolve_declared", lambda _, owner: grants.get(owner, set())):
+            for node in (host, worker):
+                node.install(spec, {})
                 node.ready = True
                 node.channel.start()
             try:
-                yield host,worker
+                yield host, worker
             finally:
                 host.close()
                 worker.close()
 
 
 def wait_for(predicate):
-    deadline = time.monotonic()+3
+    deadline = time.monotonic() + 3
     while not predicate():
-        assert time.monotonic()<deadline
+        assert time.monotonic() < deadline
         time.sleep(0.005)
 
 
 def consumer(node, owner="viewer"):
-    return node.registry.build_pool(host=None,plugin=owner,surface=SIDE)
+    return node.registry.build_pool(host=None, plugin=owner, surface=SIDE)
 
 
 def test_nested_calls_and_data(pair):
     host, worker = pair
-    host.registry.register(RENDER, lambda _: lambda n: n*2, surface=SIDE,owner="canvas")
+    host.registry.register(RENDER, lambda _: lambda n: n * 2, surface=SIDE, owner="canvas")
+
     def provider(host, ctx):
-        render = consumer(worker,"measure")[RENDER]
+        render = consumer(worker, "measure")[RENDER]
+
         def read(n, callback):
-            return {"$zero":"ref", 1:callback(render(n)), "again":lambda:ctx.plugin}
+            return {"$zero": "ref", 1: callback(render(n)), "again": lambda: ctx.plugin}
+
         return read
-    worker.registry.register(READ,provider,surface=SIDE,owner="measure")
-    wait_for(lambda: READ in consumer(host) and RENDER in consumer(worker,"measure"))
-    data = consumer(host)[READ](3, lambda n:n+1)
+
+    worker.registry.register(READ, provider, surface=SIDE, owner="measure")
+    wait_for(lambda: READ in consumer(host) and RENDER in consumer(worker, "measure"))
+    data = consumer(host)[READ](3, lambda n: n + 1)
     assert data[1] == 7 and data["$zero"] == "ref"
     assert data["again"]() == "viewer"
     with pytest.raises(PermissionError):
-        consumer(host,"other")[READ]
+        consumer(host, "other")[READ]
     with pytest.raises(PermissionError):
-        host.channel.call("bind",owner="other",cid=READ,surface=SIDE,context=None,lease="other")
+        host.channel.call("bind", owner="other", cid=READ, surface=SIDE, context=None, lease="other")
     with pytest.raises(PermissionError):
-        host.channel.call("bind",owner="viewer",cid=RENDER,surface=SIDE,context=None,lease="wrong")
+        host.channel.call("bind", owner="viewer", cid=RENDER, surface=SIDE, context=None, lease="wrong")
 
 
 def test_branch_cleanup_and_interface(pair):
-    host,worker = pair
+    host, worker = pair
     closed = threading.Event()
-    item = type("Widget", (), {"public":lambda self:3, "private":lambda self:4})()
-    def provide(host,ctx):
+    item = SimpleNamespace(public=lambda: 3, private=lambda: 4)
+
+    def provide(host, ctx):
         ctx.scope.on_dispose(closed.set)
-        return lambda:item
-    worker.registry.register(TARGET,provide,surface=SIDE,owner="measure")
+        return lambda: item
+
+    worker.registry.register(TARGET, provide, surface=SIDE, owner="measure")
     wait_for(lambda: TARGET in consumer(host))
     branch = consumer(host).branch(TARGET)
     widget = branch[TARGET]()
@@ -89,16 +99,18 @@ def test_branch_cleanup_and_interface(pair):
         widget._invoke("private")
     branch.close()
     assert closed.wait(2)
+    wait_for(lambda: not worker.refs.identities)
     with pytest.raises(PermissionError):
         widget.public()
 
 
 def test_replacement_and_disconnect(pair):
     host, worker = pair
+
     def publish(n):
-        old = host.registry._entries.get((READ,SIDE))
-        worker.registry.register(READ,lambda _:lambda:n,surface=SIDE,owner="measure")
-        wait_for(lambda: host.registry._entries.get((READ,SIDE)) is not old)
+        old = host.registry._entries.get((READ, SIDE))
+        worker.registry.register(READ, lambda _: lambda: n, surface=SIDE, owner="measure")
+        wait_for(lambda: host.registry._entries.get((READ, SIDE)) is not old)
 
     publish(1)
     pool = consumer(host)
@@ -111,3 +123,16 @@ def test_replacement_and_disconnect(pair):
     worker.close()
     assert host.stopped.wait(2)
     assert host.channel.closed.is_set()
+
+
+def test_worker_can_bind_host_during_startup(pair):
+    host, worker = pair
+    host.registry.register(RENDER, lambda _: lambda n: n * 2, surface=SIDE, owner="canvas")
+    wait_for(lambda: RENDER in consumer(worker, "measure"))
+    worker.ready = False
+    seen = []
+    worker._startup = lambda: seen.append(consumer(worker, "measure")[RENDER](4))
+    assert host.channel.call("start") == []
+    assert seen == [8] and worker.ready
+    with pytest.raises(ValueError):
+        host.channel.call("start")

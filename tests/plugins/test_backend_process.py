@@ -17,8 +17,13 @@ def test_result_notice(kind, success):
     from plugins.session_backend.services.view import _event
 
     fields = dict(
-        success=success, content={"body": "正文"}, error="" if success else "失败",
-        diff="+新增", data={"rows": [1]}, artifacts=[{"name": "附件"}], todos=[],
+        success=success,
+        content={"body": "正文"},
+        error="" if success else "失败",
+        diff="+新增",
+        data={"rows": [1]},
+        artifacts=[{"name": "附件"}],
+        todos=[],
         image_data={"mime": "image/png", "data": "YWJj"},
     )
     value = dict(fields)
@@ -72,9 +77,17 @@ finally:
 assert hub.process.returncode == 0
 """
     run = subprocess.run(
-        [sys.executable, "-c", script], cwd=root,
-        env={**os.environ, "HOME": str(tmp_path), "DRIFOX_DATA_DIR": str(tmp_path / "data"),
-             "QT_QPA_PLATFORM": "offscreen", "DRIFOX_NO_CODEBUDDY_REFRESH": "1"},
-        capture_output=True, timeout=60, text=True,
+        [sys.executable, "-c", script],
+        cwd=root,
+        env={
+            **os.environ,
+            "HOME": str(tmp_path),
+            "DRIFOX_DATA_DIR": str(tmp_path / "data"),
+            "QT_QPA_PLATFORM": "offscreen",
+            "DRIFOX_NO_CODEBUDDY_REFRESH": "1",
+        },
+        capture_output=True,
+        timeout=60,
+        text=True,
     )
     assert run.returncode == 0, run.stderr[-2500:]

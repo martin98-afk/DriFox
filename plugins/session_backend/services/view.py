@@ -9,7 +9,17 @@ from ..dependencies import base_settings, event_bus, tool_permission_controller
 from . import clients
 
 _RESULT_FIELDS = (
-    "success", "content", "error", "diff", "anchors", "echarts", "image_data", "todos", "data", "artifacts", "end_turn"
+    "success",
+    "content",
+    "error",
+    "diff",
+    "anchors",
+    "echarts",
+    "image_data",
+    "todos",
+    "data",
+    "artifacts",
+    "end_turn",
 )
 
 
@@ -20,8 +30,6 @@ def tool_result(value):
     if hasattr(value, "success"):
         return {key: getattr(value, key) for key in _RESULT_FIELDS if hasattr(value, key)}
     return {"success": True, "content": value}
-
-
 
 
 def _event(callback, name, *args, **kwargs):
@@ -38,7 +46,9 @@ def _event(callback, name, *args, **kwargs):
 
 def _project(name, result):
     if name == "trigger_hook" and result:
-        return [dict(success=entry.success, output=entry.output, status_message=entry.status_message) for entry in result]
+        return [
+            dict(success=entry.success, output=entry.output, status_message=entry.status_message) for entry in result
+        ]
     if name == "get_primary_agents":
         return [agent.to_dict() for agent in result]
     if name == "get_agent" and result is not None:
@@ -69,9 +79,14 @@ def _apply(client, edits):
 
 
 def open_client(scope, action):
+    if not scope:
+        raise ValueError("会话客户端需要作用域")
     stack = ExitStack()
     token = clients.command("", "attach", scope_id=scope)
     client = clients.by_scope(scope)
+    if client is None:
+        clients.command(token, "detach")
+        raise LookupError("未找到刚创建的会话客户端")
     controller = None
 
     def transfer(target):
@@ -87,7 +102,7 @@ def open_client(scope, action):
 
     def subscribe(name, callback):
         if name == "turn":
-            return client.subscribe(name, {k:partial(_event, cb, k) for k,cb in callback.items()})
+            return client.subscribe(name, {k: partial(_event, cb, k) for k, cb in callback.items()})
         if name == "prepare_attachments":
             return client.subscribe(name, callback)
         return client.subscribe(name, partial(_event, callback, name))
@@ -97,7 +112,7 @@ def open_client(scope, action):
         if controller is None:
             controller = tool_permission_controller.ToolPermissionController()
             lifetime.callback(controller.close)
-            client.command("set_tool_permission_controller",controller)
+            client.command("set_tool_permission_controller", controller)
         controller.restore_snapshot(snapshot)
 
     def request(name, args, kwargs, sessions, edits=None):
@@ -107,20 +122,20 @@ def open_client(scope, action):
             raise ValueError("未知客户端操作")
         skipped = _apply(client, edits) if edits else {}
         for index in sessions:
-            group = args if isinstance(index,int) else kwargs
+            group = args if isinstance(index, int) else kwargs
             record = group[index]
             group[index] = client.state("session_by_id", record["session_id"]) or ChatSession.from_dict(record)
         invoke = client.command if edits is not None else client.state
-        return _project(name, invoke(name,*args,**kwargs)), skipped
+        return _project(name, invoke(name, *args, **kwargs)), skipped
 
     with stack:
-        stack.callback(clients.command,token,"detach")
+        stack.callback(clients.command, token, "detach")
         action_queue.add_enqueue_observer(transfer)
-        stack.callback(action_queue.remove_enqueue_observer,transfer)
+        stack.callback(action_queue.remove_enqueue_observer, transfer)
         for name in ("team_spawn", "team_leave"):
-            handler = partial(immediate,name)
-            action_queue.register_immediate_handler(name,handler)
-            stack.callback(action_queue.unregister_immediate_handler,name,handler)
+            handler = partial(immediate, name)
+            action_queue.register_immediate_handler(name, handler)
+            stack.callback(action_queue.unregister_immediate_handler, name, handler)
         lifetime = stack.pop_all()
     # 客户端仅保留操作和标识，不持有执行器。
     return dict(token=token, request=request, subscribe=subscribe, permissions=permissions, close=lifetime.close)
@@ -128,18 +143,24 @@ def open_client(scope, action):
 
 def observe(callback):
     bus = event_bus()
-    bus.subscribe("team.membership_changed",callback)
-    return MODEL_SETTINGS, lambda: bus.unsubscribe("team.membership_changed",callback)
+    bus.subscribe("team.membership_changed", callback)
+    return MODEL_SETTINGS, lambda: bus.unsubscribe("team.membership_changed", callback)
 
 
 MODEL_SETTINGS = (
-    "llm_model_overrides", "llm_saved_providers", "llm_selected_model", "llm_subagent_default_model",
-    "llm_enabled_skills", "llm_primary_agent", "llm_agent_runtime", "llm_visual_preference",
+    "llm_model_overrides",
+    "llm_saved_providers",
+    "llm_selected_model",
+    "llm_subagent_default_model",
+    "llm_enabled_skills",
+    "llm_primary_agent",
+    "llm_agent_runtime",
+    "llm_visual_preference",
     "llm_desktop_automation_enabled",
 )
 
 
-def update_setting(name,value):
+def update_setting(name, value):
     if name not in MODEL_SETTINGS:
         raise PermissionError("未知模型设置")
-    getattr(base_settings(),name).value = value
+    getattr(base_settings(), name).value = value

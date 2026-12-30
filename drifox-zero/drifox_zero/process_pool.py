@@ -38,14 +38,14 @@ def directory():
             continue
         name = path.parents[1].name
         try:
-            manifest = json.loads(read_source(path, 256*1024+1))
-        except (ValueError,OSError):
+            manifest = json.loads(read_source(path, 256 * 1024 + 1))
+        except ValueError, OSError:
             continue
-        if not isinstance(manifest,dict) or manifest.get("name") != name:
+        if not isinstance(manifest, dict) or manifest.get("name") != name:
             continue
         if not (spec := manifest.get("service_placement")):
             continue
-        if spec["location"] not in ("host","worker"):
+        if spec["location"] not in ("host", "worker"):
             raise ValueError(f"无效的服务部署 {name}")
         placements[name] = spec["location"]
         for cid, contract in spec.get("exports", {}).items():
@@ -74,6 +74,7 @@ class ProcessPool:
         self.remote = set()
         self.placements = {}
         self.process = None
+        self._startup = None
         self.stopped = threading.Event()
         self.ready = False
         self.channel = DuplexChannel(sock, self.receive, self._disconnect, post=post, limit=128 * 1024 * 1024)
@@ -90,7 +91,7 @@ class ProcessPool:
             else:
                 self.remote.add((cid, surface))
         if self.registry is CapabilityRegistry.get_instance():
-            for surface in sorted({s for _,s in self.remote.union(self.local)}):
+            for surface in sorted({s for _, s in self.remote.union(self.local)}):
                 if surface != "runtime":
                     ensure_registered(surface)
         with self.registry._lock:
@@ -98,22 +99,22 @@ class ProcessPool:
             for group in self.registry._service_batches.values():
                 for key in group.entries.keys() & self.remote:
                     del group.entries[key]
-        for cid,surface in self.remote:
-            if (cid,surface) in self.registry._entries:
-                self.registry.unregister(cid,surface=surface)
+        for cid, surface in self.remote:
+            if (cid, surface) in self.registry._entries:
+                self.registry.unregister(cid, surface=surface)
 
     def available(self):
         return [key for key in self.local if key in self.registry._entries]
 
-    def _index(self,available):
-        self.receive("publish", entries=[(cid,side,True) for cid,side in available])
+    def _index(self, available):
+        self.receive("publish", entries=[(cid, side, True) for cid, side in available])
 
     def owns_services(self, name):
         place = self.placements.get(name)
         return place is None or (place == "worker") == self.worker
 
-    def manages(self,cid,surface):
-        return (cid,surface) in self.remote or (cid,surface) in self.local
+    def manages(self, cid, surface):
+        return (cid, surface) in self.remote or (cid, surface) in self.local
 
     def imports(self, cid, surface):
         return (cid, surface) in self.remote
@@ -126,15 +127,17 @@ class ProcessPool:
 
     def _announce(self, keys):
         if not self.channel.closed.is_set():
-            self.channel.send(op="publish", data=dict(entries=[
-                (cid, side, (cid,side) in self.registry._entries) for cid,side in keys
-            ]))
+            self.channel.send(
+                op="publish",
+                data=dict(entries=[(cid, side, (cid, side) in self.registry._entries) for cid, side in keys]),
+            )
 
     def _provider(self, cid):
         def provide(host, ctx):
             if not ctx.plugin or ctx.scope is None or ctx.check_access is None:
                 raise PermissionError("跨进程能力需要明确的消费插件和作用域")
             return self.bind(ctx.plugin, ctx.surface, cid, host, ctx.scope, ctx.check_access)
+
         return provide
 
     def bind(self, owner, surface, cid, host, lifetime, check):
@@ -142,12 +145,13 @@ class ProcessPool:
         lease = uuid4().hex
         context = self.describe(host) if host is not None else None
         guard = weakref.ref(check)
+
         def release():
             if current := guard():
                 self.refs.discard(current)
             if not self.channel.closed.is_set():
                 try:
-                    self.channel.send(op="retire",data={"lease":lease})
+                    self.channel.send(op="retire", data={"lease": lease})
                 except OSError:
                     pass
 
@@ -192,8 +196,8 @@ class ProcessPool:
         try:
             value = pool[cid]
             check = pool._access_check("", cid, pool._providers[cid])
-            check.scope = pool._scope
-            result = self.refs.encode(value, check, result=self.local[cid,surface])
+            setattr(check, "scope", pool._scope)
+            result = self.refs.encode(value, check, result=self.local[cid, surface])
             self.leases[lease] = pool, check
             return result
         except BaseException:
@@ -201,6 +205,11 @@ class ProcessPool:
             raise
 
     def receive(self, op, **data):
+        if op == "start" and self.worker and self._startup is not None:
+            start, self._startup = self._startup, None
+            start()
+            self.ready = True
+            return self.available()
         if op == "bind":
             return self._export(**data)
         if op == "invoke":
@@ -214,8 +223,12 @@ class ProcessPool:
                 if (cid, surface) not in self.remote:
                     raise PermissionError("无权更新能力")
                 if available:
-                    self.registry.register(cid, self._provider(cid), surface=surface,
-                                           owner=catalog.service_owner(cid) or catalog.OWNERS[cid])
+                    self.registry.register(
+                        cid,
+                        self._provider(cid),
+                        surface=surface,
+                        owner=catalog.service_owner(cid) or catalog.OWNERS[cid],
+                    )
                 else:
                     self.registry.unregister(cid, surface=surface)
             return
@@ -230,8 +243,8 @@ class ProcessPool:
             self._retire(lease)
         self.refs.clear()
         if self.registry.process_pool is self:
-            for cid,surface in tuple(self.remote):
-                self.registry.unregister(cid,surface=surface)
+            for cid, surface in tuple(self.remote):
+                self.registry.unregister(cid, surface=surface)
             self.registry.process_pool = None
 
     def close(self):
@@ -267,7 +280,9 @@ class ProcessPool:
             options["pass_fds"] = (remote.fileno(),)
         env = dict(os.environ, ZERO_PROCESS_FD=str(remote.fileno()))
         with remote:
-            self.process = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, **options)
+            self.process = subprocess.Popen(
+                args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, **options
+            )
         routes, placements = directory()
         self.install(routes, placements)
         sock = self.channel.socket
@@ -276,10 +291,11 @@ class ProcessPool:
         ready = receive(sock)
         if ready.get("version") != 1 or ready.get("pid") != self.process.pid:
             raise RuntimeError("执行进程握手失败")
-        self._index(ready["available"])
         sock.settimeout(None)
-        self.ready = True
+        # 先接通双向调用，再启动插件。注册函数可在启动期间绑定主机已发布的能力。
         self.channel.start()
+        self._index(self.channel.call("start", timeout=45))
+        self.ready = True
 
     def join(self, start):
         from .loaders._service_worker import encode, receive
@@ -290,17 +306,16 @@ class ProcessPool:
             raise RuntimeError("能力协议版本不符")
         self.install(plan["routes"], plan["placements"])
         self._index(plan["available"])
-        start()
-        sock.sendall(encode(dict(version=1, pid=os.getpid(), available=self.available())))
-        self.ready = True
+        self._startup = start
+        sock.sendall(encode(dict(version=1, pid=os.getpid())))
         self.channel.start()
 
 
 def start_process(*, entry, flag, post, describe=lambda host: None):
-    left,right = socket.socketpair()
+    left, right = socket.socketpair()
     hub = ProcessPool(left, post=post, describe=describe)
     try:
-        hub.spawn(right,entry,flag)
+        hub.spawn(right, entry, flag)
     except BaseException:
         right.close()
         hub.close()

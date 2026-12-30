@@ -104,7 +104,7 @@ class DuplexChannel:
                         future.set_exception(_ERRORS.get(error, RuntimeError)(frame["message"]))
                     else:
                         future.set_result(frame["result"])
-        except (OSError, ValueError, EOFError):
+        except OSError, ValueError, EOFError:
             pass
         finally:
             self.close()
@@ -129,5 +129,5 @@ class DuplexChannel:
         except Exception as exc:
             if not request:
                 raise
-            error = next((cls.__name__ for cls in type(exc).__mro__ if cls.__name__ in _ERRORS),"RuntimeError")
+            error = next((cls.__name__ for cls in type(exc).__mro__ if cls.__name__ in _ERRORS), "RuntimeError")
             self.send(reply=request, error=error, message=str(exc))

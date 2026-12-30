@@ -138,6 +138,16 @@ def apply(ctx):
 
 发布者在 `register_ui` 内调用 `registry.publish_service(cap_id, pool_for(surface="ui"), instance, methods=(...), properties=(...))`。`methods` 列出可调用的方法，`properties` 列出可查询的属性。调用方可用 `caps_for("service.history-manager:history", surface="ui")` 获取操作入口，先检查是否可用，再调用 `history("refresh")`。组件卸载后旧入口失效，长期使用时用 `pool.inject` 订阅或在操作前重新取值。旧版 `register_service` 仅用于兼容没有迁移的 UI 扩展。
 
+## 桌面跨进程能力池
+
+桌面启动时，`backend_host` 通过 `system_services.launch_scopes` 注册生命周期。主进程的 Zero 从随包清单生成一份部署表，用 `socketpair` 将它交给 `--backend-worker`。在打包模式下复用当前可执行文件。两端各有本地注册表和调度器，部署表决定哪些实现对另一端可见。双方先接通调用，再启动后端插件。窗口关闭只撤销所属客户端，桌面进程退出时结束执行进程。
+
+业务插件继续使用 `pool[能力名]` 或已声明的 `link`。调用可以嵌套，返回值可以含可撤销的操作。调用方和提供方都检查权限。数据按值传递，回调按引用传递。无需返回值的通知可用 `drifox_zero.application.notification` 标识。关闭分支会释放对端的作用域，提供者被替换后旧引用不能继续调用。断线时撤销远端注册，等待中的调用失败。当前桌面支持一个后端执行进程，连接丢失后需要重启桌面。
+
+分发维护者将需要跨进程的契约放在所属管理插件的 `system_services.process_pool` 中。例如工具管理插件可以在 `exports.worker.runtime` 中列出 `service.tool_service:workspace`。由主进程提供的交互能力列在 `exports.host` 的对应调用面。返回服务对象的工厂还要在 `interfaces` 中声明允许调用的方法、信号或子接口。调用方无需登记对端地址，也不能通过任意属性名访问对象。
+
+随包扩展可用 `service_placement.location` 选择服务的执行位置，并在 `service_placement.exports` 中声明自己的服务接口，参见 `system-subagent`。用户目录中的清单不能扩大这个范围。未列入部署表的能力继续使用本地注册规则。独立语言插件的 `service_process`、网关的 HTTP 和 stdio 协议各自保留原有入口。
+
 ## 如何调用下游插件的能力
 
 例如在终端工具中打开网页。终端使用 `tool_ctx["capabilities"]` 中的 `browser.open`，Qt 点击链接也请求 `browser.open`。交互管理插件只向当前有效的一个处理函数投递地址，并从调用上下文取得来源。浏览器按配置决定是否接管，只返回是否处理。调用方保留原来的系统打开方式，明确要求系统浏览器和独立认证的流程直接使用系统入口。文件树预览普通文件使用 `file.open` 和 `file:opener` 插槽，展示会话引用使用 `document.preview`，打开网页或 HTML 使用 `browser.open`。

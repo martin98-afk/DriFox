@@ -36,7 +36,7 @@ def activity(name):
         if name == "add_activity_listener":
             callback = args[0]
             if callback not in _listeners:
-                _listeners[callback] = _activity(name)(notification(lambda sid,row: callback(sid, _row(row))))
+                _listeners[callback] = _activity(name)(notification(lambda sid, row: callback(sid, _row(row))))
             return
         if name == "remove_activity_listener":
             if close := _listeners.pop(args[0], None):
@@ -46,6 +46,7 @@ def activity(name):
         if name == "list_active":
             return [_row(row) for row in result]
         return _row(result) if name == "activity" else result
+
     return invoke
 
 
@@ -57,7 +58,9 @@ class SessionViews:
 
     def _watch(self):
         config = settings()
-        names, stop = observe_members(notification(lambda payload:event_bus().publish("team.membership_changed", **payload)))
+        names, stop = observe_members(
+            notification(lambda payload: event_bus().publish("team.membership_changed", **payload))
+        )
         self.watches.append(stop)
         for key in names:
             item = getattr(config, key)
@@ -81,10 +84,11 @@ class SessionViews:
                 for index in sessions:
                     values[index] = self._mirror(token, values[index])
                 handler(*values, **options)
+
             return deliver
 
         if name == "turn":
-            callback = {k:wrap(v) for k,v in callback.items()}
+            callback = {k: wrap(v) for k, v in callback.items()}
         elif name != "prepare_attachments":
             callback = wrap(callback)
         return self.clients[token]["subscribe"](name, callback)
@@ -128,9 +132,11 @@ class SessionViews:
                 changed = {k: v for k, v in current.items() if k != "message_count" and base[k] != v}
                 if changed:
                     edits[sid] = changed
-        result, skipped = self.clients[token]["request"](name, args, kwargs, positions, edits if op=="command" else None)
+        result, skipped = self.clients[token]["request"](
+            name, args, kwargs, positions, edits if op == "command" else None
+        )
         for sid, changes in edits.items():
-            accepted = {k:v for k,v in changes.items() if k not in skipped.get(sid,())}
+            accepted = {k: v for k, v in changes.items() if k not in skipped.get(sid, ())}
             self.views[token][sid][1].update(deepcopy(accepted))
         if name == "trigger_hook" and result:
             return [SimpleNamespace(**entry) for entry in result]
@@ -140,8 +146,14 @@ class SessionViews:
             return agent_policy.Agent.from_dict(result)
         if name == "sessions":
             return [self._mirror(token, item) for item in result]
-        if name in ("create_session", "create_team_member", "create_detached_session", "get_current_session",
-                    "resolve_session_for_runner", "session_by_id"):
+        if name in (
+            "create_session",
+            "create_team_member",
+            "create_detached_session",
+            "get_current_session",
+            "resolve_session_for_runner",
+            "session_by_id",
+        ):
             return self._mirror(token, result)
         if name == "forget_session" and args:
             self.views[token].pop(args[0], None)
@@ -149,14 +161,13 @@ class SessionViews:
             return frozenset(result)
         return result
 
-
     def command(self, token, name, *args, **kwargs):
         if name == "attach":
             scope = kwargs["scope_id"]
             try:
                 if not self.clients:
                     self._watch()
-                client = open_client(scope,notification(partial(self._action, scope)))
+                client = open_client(scope, notification(partial(self._action, scope)))
             except BaseException:
                 if not self.clients:
                     self._unwatch()
@@ -166,9 +177,9 @@ class SessionViews:
             self.views[token] = {}
             return token
         if name == "detach":
-            self.views.pop(token,None)
+            self.views.pop(token, None)
             try:
-                if client := self.clients.pop(token,None):
+                if client := self.clients.pop(token, None):
                     client["close"]()
             finally:
                 if not self.clients:

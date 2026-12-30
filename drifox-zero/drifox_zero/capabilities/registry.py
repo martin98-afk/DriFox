@@ -16,7 +16,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from threading import RLock, local
 from types import MappingProxyType
-from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, FrozenSet, List, Optional, Set, Tuple
 from weakref import ReferenceType, WeakKeyDictionary, WeakSet, WeakValueDictionary
 
 from drifox_zero.capabilities import catalog
@@ -24,6 +24,9 @@ from drifox_zero.capabilities.pool import CapabilityPool, PoolSpec
 from drifox_zero.capabilities.scope import PluginScope
 from drifox_zero.contracts.capabilities import CapabilityProvider
 from drifox_zero.distribution import bundled, primary_surface, runtime_contracts, trusted_path
+
+if TYPE_CHECKING:
+    from ..process_pool import ProcessPool
 
 logger = logging.getLogger(__name__)
 
@@ -181,7 +184,7 @@ class CapabilityRegistry:
     def __init__(self) -> None:
         # 同步发布 provider、规格和作用域。provider、清理回调及 订阅断连均在锁外执行。
         self._lock = RLock()
-        self.process_pool = None
+        self.process_pool: ProcessPool | None = None
         self._clearing = False
         self._realms = WeakValueDictionary()
         self._listeners: dict[str, dict[object, Any]] = {}

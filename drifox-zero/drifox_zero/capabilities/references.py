@@ -8,6 +8,7 @@ from dataclasses import fields, is_dataclass
 from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 from uuid import uuid4
 
 _TAG = "$zero"
@@ -15,10 +16,11 @@ _TAG = "$zero"
 
 def notification(callback):
     """单向通知。调用者不需要等待监听者返回。"""
+
     def emit(*args, **kwargs):
         return callback(*args, **kwargs)
 
-    emit.__zero_notification__ = True
+    setattr(emit, "__zero_notification__", True)
     return emit
 
 
@@ -53,6 +55,8 @@ class Signal:
 
 
 class Interface:
+    _identity: str
+
     def __init__(self, table, key, contract, check):
         self._call = RemoteCall(table, key, False, check)
         self._methods = frozenset(contract.get("methods", ()))
@@ -80,7 +84,7 @@ class References:
     def __init__(self, channel):
         self.channel = channel
         self.entries = {}
-        self.identities = weakref.WeakKeyDictionary()
+        self.identities = {}
         self.proxies = weakref.WeakValueDictionary()
         self.lock = threading.RLock()
 
@@ -93,17 +97,23 @@ class References:
 
     def drop(self, key):
         with self.lock:
-            self.entries.pop(key, None)
+            entry = self.entries.pop(key, None)
+            if entry is not None and entry[2]:
+                identity = self.identities[id(entry[0])]
+                identity[1].discard(key)
+                if not identity[1]:
+                    del self.identities[id(entry[0])]
 
     def discard(self, check):
         with self.lock:
             for key, entry in tuple(self.entries.items()):
                 if entry[1] is check:
-                    self.entries.pop(key, None)
+                    self.drop(key)
 
     def clear(self):
         with self.lock:
             self.entries.clear()
+            self.identities.clear()
 
     def invoke(self, key, member, args, kwargs, check, notify=False):
         data = dict(key=key, member=member, arguments=self.encode([args, kwargs], check))
@@ -117,14 +127,21 @@ class References:
             target, check, interface, result = self.entries[key]
         if check:
             check()
-        args, kwargs = self.decode(arguments, check)
+        decoded = self.decode(arguments, check)
+        if not isinstance(decoded, list) or len(decoded) != 2:
+            raise TypeError("无效的调用参数")
+        args, kwargs = decoded
+        if not isinstance(args, (list, tuple)) or not isinstance(kwargs, dict):
+            raise TypeError("调用参数需要位置参数列表和关键字字典")
         if interface:
             if member in interface.get("signals", ()):
                 signal = getattr(target, member)
-                callback, = args
+                (callback,) = args
                 signal.connect(callback)
+
                 def disconnect():
                     signal.disconnect(callback)
+
                 scope = getattr(check, "scope", None)
                 stop = scope.on_dispose(disconnect) if scope is not None else disconnect
                 return self.encode(stop, check)
@@ -137,19 +154,30 @@ class References:
                 target = getattr(getattr(target, child), method)
         elif member:
             raise PermissionError("引用不是接口")
-        value = target(*args, **kwargs)
+        if not all(isinstance(k, str) for k in kwargs):
+            raise TypeError("关键字参数必须使用字符串键")
+        value = target(*args, **cast(dict[str, object], kwargs))
         return self.encode(value, check, interface=result)
 
     def encode(self, value, check=None, *, interface=None, result=None):
         staged = {}
+        interfaces = []
+
         def pack(obj, api=None, returns=None):
             if obj is None:
                 return None
             if api or callable(obj) and not isinstance(obj, type):
                 key = uuid4().hex
                 staged[key] = obj, check, api, returns
-                identity = self.identities.setdefault(obj, uuid4().hex) if api else None
-                return {_TAG: "ref", "key": key, "identity":identity, "interface": api, "notify": bool(getattr(obj, "__zero_notification__", False))}
+                ref = {
+                    _TAG: "ref",
+                    "key": key,
+                    "interface": api,
+                    "notify": bool(getattr(obj, "__zero_notification__", False)),
+                }
+                if api:
+                    interfaces.append((obj, ref))
+                return ref
             if isinstance(obj, (str, int, float, bool)):
                 return obj
             if isinstance(obj, Enum):
@@ -159,7 +187,7 @@ class References:
             if isinstance(obj, dict):
                 if _TAG in obj or any(not isinstance(k, str) for k in obj):
                     return {_TAG: "pairs", "values": [[pack(k), pack(v)] for k, v in obj.items()]}
-                return {k: pack(v) for k,v in obj.items()}
+                return {k: pack(v) for k, v in obj.items()}
             if isinstance(obj, list):
                 return [pack(v) for v in obj]
             if isinstance(obj, (tuple, set, frozenset)):
@@ -171,6 +199,11 @@ class References:
         payload = pack(value, interface, result)
         if staged:
             with self.lock:
+                # 不借用对象相等性。即使两个对象的值相等，调用也应到达各自实例。
+                for obj, ref in interfaces:
+                    token, handles = self.identities.setdefault(id(obj), (uuid4().hex, set()))
+                    handles.add(ref["key"])
+                    ref["identity"] = token
                 self.entries.update(staged)
         return payload
 
@@ -183,7 +216,7 @@ class References:
             tag = obj.get(_TAG)
             if tag == "ref":
                 if api := obj.get("interface"):
-                    token = (obj["identity"],check)
+                    token = (obj["identity"], check)
                     if proxy := self.proxies.get(token):
                         self.release(obj["key"])
                         return proxy
@@ -192,9 +225,9 @@ class References:
                     return proxy
                 return RemoteCall(self, obj["key"], obj["notify"], check)
             if tag == "pairs":
-                return {unpack(k): unpack(v) for k,v in obj["values"]}
+                return {unpack(k): unpack(v) for k, v in obj["values"]}
             if tag in ("tuple", "set"):
                 return (tuple if tag == "tuple" else set)(unpack(v) for v in obj["values"])
-            return {k: unpack(v) for k,v in obj.items()}
+            return {k: unpack(v) for k, v in obj.items()}
 
         return unpack(value)
