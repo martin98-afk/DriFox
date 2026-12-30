@@ -8,7 +8,7 @@
 
 跨语言界面可以从 [TypeScript、JavaScript 与 Swift 原生界面示例](managed-extensions.md#用目标语言直接开发界面) 开始。独立引擎负责 stdio 协议，宿主前端负责控件和可信原生视图的生命周期。
 
-`main.py` 与 `cli.py` 负责指定分发根和选择入口。桌面进程在加载插件前还处理 macOS 分配器、日志隐私设置和多进程引导。`drifox_zero.application.launch` 从清单里找到对应的服务入口，调用 `desktop`、`zero-desktop`、`cli` 或 `ui-preview`。运行时只依赖标准库的引擎可以单独安装，见[独立运行示例](../../drifox-zero/README.md)。
+`main.py` 与 `cli.py` 负责指定分发根和选择入口。桌面进程在加载插件前还处理 macOS 分配器、日志隐私设置和多进程引导。`drifox_zero.application.launch` 按分发声明找到直接入口或交互管理插件，启动 `desktop`、`zero-desktop`、`cli` 或 `ui-preview`。运行时只依赖标准库的引擎可以单独安装，见[独立运行示例](../../drifox-zero/README.md)。
 
 | 位置 | 负责的工作 |
 | --- | --- |
@@ -21,6 +21,7 @@
 | `plugins/tool_service/` | 工具登记、发现、资源生命周期和单次调用绑定，编排由智能体运行时负责 |
 | `plugins/integrations/` | 外部平台契约、认证、同步和集成 |
 | `plugins/qt_frontend/` | Qt 进程入口、单实例、事件循环适配、窗口与控件、主题、页面、布局、前端服务和现场刷新 |
+| `plugins/interaction_service/` | 收集前端启动入口，路由浏览器和文档预览请求 |
 | `plugins/cli/` | 命令行入口、单次执行和无窗口服务进程 |
 | `plugins/frontend-gateway/` | 会话协议的标准输入输出和本机 HTTP 传输、客户端库 |
 | `plugins/system-im/` | 取用会话能力，管理网关实例，向具体平台插件提供服务 |
@@ -136,6 +137,19 @@ def apply(ctx):
 窗口相关的操作随 `ui` 入口注册和撤销。历史面板发布 `service.history-manager:history`，工作树发布 `service.worktree-manager:worktree`，子代理发布 `service.system-subagent:subagent_session`。发布者和使用者都要在各自清单的 `capabilities` 里写出完整 ID。
 
 发布者在 `register_ui` 内调用 `registry.publish_service(cap_id, pool_for(surface="ui"), instance, methods=(...), properties=(...))`。`methods` 列出可调用的方法，`properties` 列出可查询的属性。调用方可用 `caps_for("service.history-manager:history", surface="ui")` 获取操作入口，先检查是否可用，再调用 `history("refresh")`。组件卸载后旧入口失效，长期使用时用 `pool.inject` 订阅或在操作前重新取值。旧版 `register_service` 仅用于兼容没有迁移的 UI 扩展。
+
+## 如何调用下游插件的能力
+
+例如在终端工具中打开网页。终端使用 `tool_ctx["capabilities"]` 中的 `browser.open`，Qt 点击链接也请求 `browser.open`。交互管理插件只向当前有效的一个处理函数投递地址，并从调用上下文取得来源。浏览器按配置决定是否接管，只返回是否处理。调用方保留原来的系统打开方式，明确要求系统浏览器和独立认证的流程直接使用系统入口。文件树预览普通文件使用 `file.open` 和 `file:opener` 插槽，展示会话引用使用 `document.preview`，打开网页或 HTML 使用 `browser.open`。
+
+| 请求能力 | 提供方通过能力池取得的注册方法 | 请求来源 |
+| --- | --- | --- |
+| `browser.open` | `browser.register` | UI、工具 |
+| `document.preview` | `document.preview.register` | UI |
+
+提供方在其 UI 作用域内调用 `pool.inject(["browser.register"], lambda ready: ready["browser.register"](open_url))`。注册操作与使用操作分别授权，调用者无需知道提供方的插件名。卸载、撤权后旧处理函数失效，释放旧登记不会误删新登记。管理插件清单中的 `provides` 声明可审查的操作和允许的调用面。增加另一种浏览器只需取得同一个注册能力。增加全新的公共操作时，由负责该领域的管理插件定义操作契约，避免让一个通用转发方法代理所有权限。
+
+主程序启动时，随包前端在自己的清单声明 `implements` 中的 `interaction.entries`、`interaction.entry.register` 权限和入口所需的启动模式。前端在注册回调里调用 `pool["interaction.entry.register"](mode, launch)`。管理插件通过 `contribute_all` 收集当次可用入口，重名报错，回调结束后写权限失效。独立 Zero 分发也可声明自己的直接启动入口。
 
 ## 在用户目录开发插件
 

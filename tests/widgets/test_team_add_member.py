@@ -1079,13 +1079,14 @@ def test_clear_session_team_identity_persists_without_session_object(qapp):
     assert kwargs["metadata"].get("project") == "p"
 
 
-def test_leaving_team_labels_only_an_untitled_member(qapp):
+def test_leaving_team_labels_only_an_untitled_member(qapp, monkeypatch):
     from unittest.mock import MagicMock
 
     from plugins.session_backend.core.conversation.chat_session import ChatSession
 
     inst = _make_main_widget_instance()
     inst._get_team_manager = MagicMock()
+    monkeypatch.setattr("plugins.session_backend.services.team_history.teams", inst._get_team_manager)
     inst._get_team_manager.return_value.get_team_title_for_run_id.return_value = "订单核对"
     history = inst.history_manager = MagicMock()
     session = ChatSession()

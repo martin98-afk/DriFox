@@ -1,12 +1,6 @@
 # -*- coding: utf-8 -*-
 """回归测试：/team --load 不得冒出"幽灵窗口"（独立 ToolPopupDialog）。
 
-设计说明：
-- 本仓库 main_widget.py 等模块存在历史遗留的 Python2 风格 `except A, B:`
-  语法（约 20 处），导致整文件 `ast.parse` / `import` 在 Python3 下直接失败。
-  因此本测试**不解析、不导入**模块，仅以纯文本方式校验关键方法的源码，
-  避免被无关的语法错误阻塞，同时仍然能在 CI 修复 Py2 语法后持续生效。
-
 核心断言：
 1. 团队成员使用后台会话，新建和分支走唯一对话视图。
 2. 个人信息卡片与 LLM 设置卡片中用于切换至多窗口模式的开关回调已被移除，
@@ -52,7 +46,9 @@ def _method_body(src: str, method_name: str) -> str:
 def test_team_members_use_detached_sessions():
     src = (REPO_ROOT / "plugins" / "qt_frontend" / "main_widget.py").read_text(encoding="utf-8")
     body = _method_body(src, "_create_team_member_session")
-    assert "create_detached_session(" in body
+    assert "create_team_member(" in body and "create_detached_session(" not in body
+    backend = REPO_ROOT / "plugins" / "session_backend" / "core" / "conversation" / "team_member.py"
+    assert "backend.create_detached_session(" in _method_body(backend.read_text(encoding="utf-8"), "create_team_member")
     assert "OpenAIChatToolWindow(" not in body and "ToolPopupDialog(" not in body
     assert "def _create_fresh_window(" not in src
 

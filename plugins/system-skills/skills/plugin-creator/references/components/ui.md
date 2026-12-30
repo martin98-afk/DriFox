@@ -92,7 +92,6 @@ def register_ui(registry):
 | 服务实例 | `register_service(name, instance, plugin_name)`；全局单实例服务槽（无窗口语义），主程序 `get_service` 同步查询。按窗口的对象走 `window_services`，别用这个 |
 | 云同步目录 | `register_sync_directory(plugin_name, provider)`；注册本地目录进云同步监控（数据外发）；未声明能力 `sync.register` 直接返回 False |
 | 云同步文件 | `register_sync_file(plugin_name, provider_id, adapter)`；登记单文件路径与合并策略，所有权随插件生命周期 |
-| 子代理执行器 | `register_subagent_executor(plugin_name, kind, factory)`；按 `executor.kind` 接管子代理执行；卸载时自动摘除 |
 | UI 命令 | `command · entry_id, description, handler, override_external`；UI 命令唯一登记入口（浮动卡/工作台页/工作区页的命令都经此收口） |
 
 标题栏列表工厂签名为 `widget_factory(parent, context)`，首次选中该 tab 时惰性调用。宿主会缓存返回的 `QWidget`，并在插件热重载或卸载时销毁。context 包含 `tab_id`、`list_id`、`panel`、`main_widget`、`window_id`、`services` 和 `capabilities`。选择内置「对话」tab 会恢复原生对话列表。

@@ -49,6 +49,14 @@ def remote(monkeypatch, tmp_path):
     thread.join()
 
 
+def test_web_refresh_does_not_starve_slow_session_or_sidebar(node_for_template):
+    import subprocess
+
+    script = Path(__file__).with_name("mobile-remote-refresh.cjs")
+    chat = Path(__file__).resolve().parents[2] / "plugins/mobile-remote/web/chat.js"
+    subprocess.run([node_for_template("javascript"), str(script), str(chat)], check=True, timeout=10)
+
+
 def test_new_session_targets_current_session(remote, monkeypatch):
     caps = {
         "conversation.activity": {"sessions": lambda: [dict(window_id="window", session_id="current")]},

@@ -64,7 +64,7 @@ from .dependencies import base_events, event_bus
 from .utils.app_icon import AppIcon
 
 from .dependencies import constants
-from .dependencies import chat_session, engine_messages
+from .dependencies import chat_session, engine_messages, history_edits
 ChatSession = chat_session.ChatSession
 from .dependencies import builtin_commands
 from .dependencies import command_parser
@@ -445,20 +445,6 @@ def _mw_team_runtime(manager, backend, run_id: str, origin: str = "") -> str:
     from .dependencies import agent_runtimes
 
     return agent_runtimes.team_choice(manager, backend, run_id, origin)
-
-
-def _remember_team_link(metadata, run_id=""):
-    """仅供历史来信验证，不能据此恢复成员、权限或团队状态。"""
-    if not isinstance(metadata, dict):
-        return
-    team = metadata.get("team")
-    run = team.get("run_id") if isinstance(team, dict) else run_id
-    if isinstance(run, str) and run:
-        previous = metadata.get("past_team_runs")
-        runs = list(previous) if isinstance(previous, list) else []
-        if run not in runs:
-            runs.append(run)
-        metadata["past_team_runs"] = runs
 
 
 def _mw_team_member_id(widget) -> str:
@@ -6124,85 +6110,18 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         return _mw_team_injected_list(self, member_id)
 
     def _persist_session_team_meta(self, session, *, run_id: str, team_name: str = "", agent_name: str = ""):
-        """把会话的团队身份写回历史记录（DB 列 + metadata）；失败只记日志。"""
-        try:
-            if session is None or getattr(session, "is_temp", False) or self.history_manager is None:
-                return
-            sid = str(getattr(session, "session_id", "") or "")
-            if not sid:
-                return
-            meta = self._persistable_session_metadata(session)
-            messages = list(getattr(session, "messages", None) or [])
-            updated = self.history_manager.update_session_by_id(
-                sid,
-                messages,
-                team_run_id=run_id,
-                team_name=team_name,
-                agent_name=agent_name,
-                team_members=None if run_id else "",
-                metadata=meta,
-            )
-            if not updated:
-                self.history_manager.save_session(
-                    messages,
-                    title=str(getattr(session, "topic_summary", "") or getattr(session, "name", "") or ""),
-                    session_id=sid,
-                    project=meta.get("project") or self.__dict__.get("_current_project") or "默认项目",
-                    team_run_id=run_id,
-                    team_name=team_name,
-                    agent_name=agent_name,
-                    metadata=meta,
-                    allow_empty=True,
-                )
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[team] 会话团队身份落库失败: {e}")
+        return history_edits(
+            "persist_member", self.history_manager, session, self.__dict__.get("_current_project"),
+            run_id=run_id, team_name=team_name, agent_name=agent_name,
+        )
 
     def _label_departing_member(self, sid, session=None, record=None) -> str:
-        """解除分组前给占位标题补上成员和任务名，保留用户改名及已有的会话标题。"""
-        from .dependencies import tools_team_members
-
-        history = self.history_manager
-        if history is None:
-            return ""
-        try:
-            if record is None:
-                record = history.peek_session_record(sid) or {}
-            if record.get("user_edited_title") or getattr(session, "user_edited_title", False):
-                return ""
-            local = getattr(session, "topic_summary", "") or getattr(session, "name", "")
-            saved = record.get("title") or record.get("name")
-            if not chat_session.is_default_title(local) or not chat_session.is_default_title(saved):
-                return ""
-            identity = tools_team_members.session_team_meta(session) or (record.get("metadata") or {}).get("team") or {}
-            role = identity.get("agent") or record.get("agent_name")
-            run = identity.get("run_id") or record.get("team_run_id")
-            if not role or not run:
-                return ""
-            subject = self._get_team_manager().get_team_title_for_run_id(run)
-            if not subject or chat_session.is_default_title(subject):
-                subject = saved or local or identity.get("name") or "团队对话"
-            # 同一团队允许有多个同名角色，与会话里来信的短标识保持一致。
-            title = f"{tools_team_members.member_label(role, sid)} · {subject}"
-            history.update_session_title_by_id(sid, title)
-            if session is not None:
-                session.set_topic_summary(title)
-            return title
-        except Exception as exc:
-            logger.debug(f"[team] 保留成员原有标题 {sid[:8]}: {exc}")
-            return ""
+        return history_edits("label_departing_member", self.history_manager, sid, session, record)
 
     def _clear_session_team_identity(self, session_id: str, session=None) -> None:
-        """清除一个会话的团队身份（会话 metadata + 历史库 team 列）。
-
-        会话对象不在内存（后台未加载成员 / 解散批量清理）时也要把 DB 记录里的
-        team_run_id/agent_name/metadata.team 清空——否则历史侧栏仍把它当团队成员，
-        重新打开/发消息时 `_sync_team_markers_from_record` 会把它又拉回团队。
-        """
         sid = str(session_id or "")
         if not sid:
             return
-        from .dependencies import tools_team_members
-
         if session is None:
             try:
                 backend = getattr(self, "backend", None)
@@ -6218,51 +6137,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     session = cur
             except Exception:  # noqa: BLE001
                 session = None
-        if session is not None:
-            self._label_departing_member(sid, session=session)
-            _remember_team_link(getattr(session, "metadata", None))
-            try:
-                tools_team_members.set_session_team_meta(session, run_id="")
-            except Exception:  # noqa: BLE001
-                pass
-            self._persist_session_team_meta(session, run_id="", team_name="", agent_name="")
-            return
-        try:
-            hm = getattr(self, "history_manager", None)
-            if hm is None:
-                return
-            rec = hm.get_session_by_session_id(sid, cache_messages=False)
-            if not rec:
-                return
-            member_title = self._label_departing_member(sid, record=rec)
-            meta = dict(rec.get("metadata") or {})
-            _remember_team_link(meta, rec.get("team_run_id"))
-            meta.pop("team", None)
-            meta.pop("agent", None)
-            messages = list(rec.get("messages") or [])
-            updated = hm.update_session_by_id(
-                sid,
-                messages,
-                team_run_id="",
-                team_name="",
-                agent_name="",
-                team_members="",
-                metadata=meta,
-            )
-            if not updated:
-                hm.save_session(
-                    messages,
-                    title=member_title or str(rec.get("title") or rec.get("name") or ""),
-                    session_id=sid,
-                    project=str(rec.get("project") or "默认项目"),
-                    team_run_id="",
-                    team_name="",
-                    agent_name="",
-                    metadata=meta,
-                    allow_empty=True,
-                )
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[team] 清除会话团队身份失败 {sid[:8]}: {e}")
+        history_edits("clear_member", getattr(self, "history_manager", None), sid, session, self.__dict__.get("_current_project"))
 
     def _forget_archived_team_members(self, session_ids) -> None:
         """归档成功后把已归档会话从 TeamManager 成员表移除（归档 = 不再算团队成员）。"""
@@ -7155,67 +7030,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._finalize_injected_team_mails(mid)
 
     def _mail_was_responded(self, session, mail) -> bool:
-        """判断邮件是否被 LLM 实际响应过（修复 T23：收尾不误标 done）。
-
-        标准：session.messages 中存在该邮件对应的 TeamMail user 消息
-        （新信核对完整邮件 ID，旧信回退到发送方标识），且其后存在
-        非 hook 的 assistant 消息（LLM 针对该邮件给出了回复）。
-        未定位到邮件消息（可能未注入 session）→ 保守判定未处理（回滚 pending，
-        宁可下次重复处理也不丢失）。
-        """
-        if not session or not session.messages:
-            return False
-        from .dependencies import tools_team_members
-
-        target_sender = tools_team_members.member_label(mail.get("from_agent", "?"), mail.get("from_window", "?"))
-        full_sender = f"{mail.get('from_agent', '?')}@{mail.get('from_window', '?')}"
-        mail_id = mail.get("id", "")
-        marker_idx = -1
-        for i, msg in enumerate(session.messages):
-            if msg.get("_hook_event") != "TeamMail":
-                continue
-            envelope = msg.get("_team_mail") or {}
-            delivery = str(msg.get("_delivery_id") or "")
-            event = envelope.get("id") or (delivery.removeprefix("team-mail:") if delivery.startswith("team-mail:") else "")
-            if mail_id and event:
-                if event == mail_id:
-                    marker_idx = i
-                continue
-            content = msg.get("content", "")
-            if isinstance(content, list):
-
-                content = engine_messages.content_to_text(content)
-            text = str(content)
-            if mail_id and mail_id in text:
-                marker_idx = i
-                continue
-            if (target_sender in text or full_sender in text) and "任务邮件" in text:
-                # 无信封的历史消息还要核对正文，不能让同一发件人的旧回复确认新邮件。
-                meta = engine_messages.extract_team_quote_meta(msg)
-                if meta and meta["label"] in (target_sender, full_sender):
-                    expected = engine_messages.team_mail_content(mail).partition("\n\n")[2].strip()
-                    if expected and meta["body"] == expected:
-                        marker_idx = i
-        if marker_idx < 0:
-            return False
-        for msg in session.messages[marker_idx + 1 :]:
-            if msg.get("role") == "assistant" and not msg.get("_hook_event"):
-                return True
-        return False
+        return history_edits("mail_was_responded", session, mail)
 
     @staticmethod
     def _last_non_hook_assistant_text(session) -> str:
-        """取最后一条非 hook 的 assistant 消息文本（作邮件处理结果）。"""
-        if not session or not session.messages:
-            return ""
-        for msg in reversed(session.messages):
-            if msg.get("role") == "assistant" and not msg.get("_hook_event"):
-                content = msg.get("content", "")
-                if isinstance(content, list):
-
-                    content = engine_messages.content_to_text(content)
-                return content or ""
-        return ""
+        return history_edits("last_assistant_text", session)
 
     def _finalize_injected_team_mails(self, member_id=None):
         """流式结束时，按处理状态收尾注入的团队邮件（按成员会话）。
@@ -21341,9 +21160,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         try:
             if not self.history_manager:
                 return
-            from .dependencies import history_edits
-
-            self._current_session_id, created = history_edits(
+                self._current_session_id, created = history_edits(
                 "restore", self.history_manager, session, self._current_session_id,
                 self._current_project, self._get_current_worktree_path(),
             )
@@ -26464,8 +26281,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         Returns:
             解析后的项目名
         """
-        from .dependencies import history_edits
-
         return history_edits("project", self.history_manager, session_id, current_project, session)
 
     @staticmethod
@@ -26477,8 +26292,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         每一次保存都把 API 返回的精确 prompt_tokens 清零 → 历史会话加载后只能
         退回本地重新估算，与真实占用差出几倍。
         """
-        from .dependencies import history_edits
-
         return history_edits("usage", session)
 
     def _session_has_history_to_save(self, session) -> bool:
@@ -26530,8 +26343,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     @staticmethod
     def _persistable_session_metadata(session) -> Dict:
         """只持久化会话元数据的长期键（模型选择等），_ 前缀临时态不落库。"""
-        from .dependencies import history_edits
-
         return history_edits("metadata", session)
 
     @staticmethod

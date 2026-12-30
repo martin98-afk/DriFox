@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from weakref import ref
 
@@ -226,23 +226,25 @@ class _Contract(_Link):
         return callback(*args, **kwargs)
 
 
-def contributors(role: str, *, required: str = ""):
-    """多个实现可向同一契约登记。与 optional 共用调用者授权、停用与换代检查。"""
+def contribute_all(component: str, role: str, submit):
+    """管理插件仅收到带来源的提交，Zero 为每个有权贡献的实现建立独立登记事务。"""
+    from drifox_zero.loaders.registration import contribute, registrations
+
     name = _consumer(sys._getframe(1))
-    if not name or role not in bundled()[name]["system_services"].get("uses", ()):
-        raise PermissionError(f"{name} 未声明契约 {role}")
+    manager, spec = registrations()[component]
+    if name != manager or role not in bundled()[name]["system_services"].get("uses", ()):
+        raise PermissionError(f"{name} 无权收集 {component} 的契约 {role}")
     ensure_runtime()
     registry = CapabilityRegistry.get_instance()
     if name in registry._service_disabled:
         raise PermissionError(f"{name} 已停用")
-    result = []
     for owner, cid in implementations(role):
-        if owner in registry._service_disabled or (required and required not in _grants(owner)):
+        if owner in registry._service_disabled or spec["capability"] not in _grants(owner):
             continue
         pool = registry.build_pool(host=None, surface="runtime", plugin=name, declared={cid})
         if cid in pool:
-            result.append((owner, pool[cid]))
-    return tuple(result)
+            scope = registry.scope_for(owner, "runtime")
+            contribute(component, scope, pool[cid], partial(submit, owner))
 
 
 def operations():

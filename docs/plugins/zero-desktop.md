@@ -30,9 +30,10 @@
 | `extension_host:ui_catalog`、`config_schemas` | 查询清单、运行状态、配置声明。列表每次刷新批量取快照，搜索只复用本轮的公开展示文字。 |
 | `extension_host:ui_control` | 订阅变更、重试、定向重载、暂停文件监听。窗口销毁只释放自己的订阅，暂停和恢复按次配对。 |
 | `extension_host:component_switches`、`mcp_sources` | 读写组件和细项开关、管理 MCP 源。一次展开复用本次细项开关快照，修改后重读。 |
-| `session_service:provider_catalog` | 读取服务商资料、余额支持和就绪状态，注册就绪通知。 |
-| `session_service:context_editor` | 读取和应用布局、发送前复核、试跑声明可预览的策略。入库试跑必须使用专用临时目录。 |
-| `session_service:transport_choices`、`register_executor`、`remove_executors` | 只读取协议名称与标识，按插件登记和清理子代理执行器。 |
+| `model_service:provider_catalog` | 读取服务商资料、余额支持和就绪状态，注册就绪通知。 |
+| `context_service:context_editor` | 读取和应用布局、发送前复核、试跑声明可预览的策略。入库试跑必须使用专用临时目录。 |
+| `model_service:transport_choices` | 只读取协议名称与标识。 |
+| `runtime_service:executor_kinds` | 读取可选的子代理执行器。注册和清理由运行时组件管理。 |
 | `tool_service:lsp_settings` | 查询语言服务器状态和安装提示，确认仍待批准的同一启动配置，退出时停止服务。客户端、授权判断和异步循环由工具插件管理。 |
 
 表中省略了能力 ID 的 `service.` 前缀。Qt 在清单中声明这些依赖，通过 `dependencies.py` 的 Zero 链接取操作。其他仍在使用旧接口的插件可独立迁移。窗口内的查询结果不应当作长期授权，重载或执行操作时要重新进入服务。

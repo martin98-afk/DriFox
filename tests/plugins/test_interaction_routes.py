@@ -40,13 +40,26 @@ def test_dynamic_entry_and_expiring_writer(registry, monkeypatch):
         writers.append(submit)
         submit("extra", lambda value: value + 1)
 
-    monkeypatch.setattr(entries, "contributors", lambda *a, **kw: [("new-frontend", contribute)])
+    from drifox_zero import application
+
+    owners = ["first"]
+    original = registry.build_pool
+    grants = application._grants
+
+    def build_pool(**kwargs):
+        if kwargs["plugin"] == "interaction_service" and kwargs["declared"] == {"service.first:register_entries"}:
+            return {"service.first:register_entries": contribute}
+        return original(**kwargs)
+
+    monkeypatch.setattr(registry, "build_pool", build_pool)
+    monkeypatch.setattr(application, "implementations", lambda role: [(name, "service.first:register_entries") for name in owners])
+    monkeypatch.setattr(application, "_grants", lambda name: {"interaction.entry.register"} if name in owners else grants(name))
     assert entries.launch("extra", 3) == 4
     with pytest.raises(PermissionError):
         writers[0]("stale", lambda: None)
     with pytest.raises(LookupError):
         entries.launch("missing")
-    monkeypatch.setattr(entries, "contributors", lambda *a, **kw: [("first", contribute), ("second", contribute)])
+    owners.append("second")
     with pytest.raises(ValueError, match="first"):
         entries.available()
 
@@ -75,6 +88,24 @@ def test_scoped_requests_do_not_delegate_registration(registry):
     registry.release_plugin("client")
     with pytest.raises(PermissionError):
         request(target)
+
+
+def test_revoking_provider_ends_route_without_restarting_consumer(registry, monkeypatch):
+    request = pool(registry, "reader", "browser.open")["browser.open"]
+    handler = Mock(return_value=True)
+    provider = pool(registry, "provider", "browser.register")
+    register = provider["browser.register"]
+    register(handler)
+    target = "https://example.test/"
+    assert request(target)
+    monkeypatch.setattr(registry, "resolve_declared", lambda name, **kwargs: frozenset())
+    registry.invalidate_declared("provider")
+    assert not request(target)
+    handler.assert_called_once_with(target, source="ui")
+    with pytest.raises(PermissionError):
+        register(handler)
+    pool(registry, "other", "browser.register")["browser.register"](handler)
+    assert request(target)
 
 
 def test_terminal_only_uses_injected_grant(registry, tmp_path):
@@ -118,7 +149,10 @@ def test_real_ui_registration_and_unload(name, qapp, registry, fresh_registry, m
             page.preview_readonly.assert_called_once_with("preview", "text")
     finally:
         assert fresh_registry.unload_plugin(name)
-    assert not request("https://example.test/") if name == "system-browser" else not request("preview", "text")
+    if name == "system-browser":
+        assert not request("https://example.test/")
+    else:
+        assert not request("preview", "text")
 
 
 @pytest.mark.parametrize("side", ["tool", "ui"])

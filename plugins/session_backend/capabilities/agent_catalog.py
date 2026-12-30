@@ -16,7 +16,9 @@ def agent_catalog(manager):
 
         return read
 
-    return SimpleNamespace(**{
-        key: query(key)
-        for key in ("get_agent", "list_agents", "list_primary_agents", "list_subagents", "list_subagent_names")
-    })
+    return SimpleNamespace(
+        **{
+            key: query(key)
+            for key in ("get_agent", "list_agents", "list_primary_agents", "list_subagents", "list_subagent_names")
+        }
+    )

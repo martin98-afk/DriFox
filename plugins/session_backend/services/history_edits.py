@@ -145,6 +145,7 @@ def project_for(history, session_id, current_project, session):
     # 3. 兜底：current_project
     return current_project
 
+
 def usage_for(session):
     if session is None:
         return {}
@@ -162,11 +163,13 @@ def usage_for(session):
         "token_calibration_model": getattr(session, "token_calibration_model", "") or "",
     }
 
+
 def metadata_for(session):
     meta = getattr(session, "metadata", None)
     if not isinstance(meta, dict):
         return {}
     return {k: v for k, v in meta.items() if isinstance(k, str) and not k.startswith("_")}
+
 
 def restore(history, session, sid, project, worktree):
     target = getattr(session, "session_id", None) or sid

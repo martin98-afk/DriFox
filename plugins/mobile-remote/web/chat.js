@@ -30,6 +30,7 @@ function selectSession(id) {
   chosen = id;
   try { sessionStorage.setItem(SESSION_KEY, id || '*'); } catch {}
   switching = true;
+  status('正在读取会话…', 'busy');
   controls();
   refresh();
 }
@@ -499,9 +500,14 @@ function renderPending(pending, win) {
 function refresh() {
   if (!token || document.hidden) return;
   if (actionsPending.has('session') && switching) return;
-  if (reading && reading.target === chosen && !switching) { queued = true; return reading.promise; }
+  // 切换期间的事件和轮询也要复用在途请求，否则慢线路会不断取消首屏。
+  // 切换需要完整快照，不能沿用切换前可能只返回 unchanged 的条件请求。
+  if (reading && reading.target === chosen && reading.following === following && reading.switching === switching) {
+    queued = true;
+    return reading.promise;
+  }
   reading?.controller.abort();
-  const job = reading = {target:chosen, controller:new AbortController()};
+  const job = reading = {target:chosen, following, switching, controller:new AbortController()};
   queued = false;
   job.promise = readState(job.controller).finally(() => {
     if (reading !== job) return;
@@ -870,11 +876,17 @@ function updateNewLabel() {
   $('newSessionBtn').title = project ? '在「' + project + '」新建后台会话' : '新建后台会话';
 }
 const wide = matchMedia('(min-width: 930px)');
-let libraryRequest = 0, library = null, sidebarTimer;
+let libraryRequest = null, library = null, sidebarTimer;
 const hasTree = typeof treeRows === 'function';
+function stopSidebar() {
+  clearTimeout(sidebarTimer);
+  sidebarTimer = null;
+  libraryRequest?.controller.abort();
+  libraryRequest = null;
+}
 function resetTree() {
   library = null;
-  libraryRequest++;
+  stopSidebar();
   if (!hasTree) return;
   state.rows = state.projects = [];
   state.preferences = pendingPrefs = {};
@@ -891,9 +903,11 @@ function resetTree() {
 }
 async function loadSidebar() {
   if (!$('sheet').open || document.hidden) return;
-  const request = ++libraryRequest;
+  // 历史列表可能比刷新间隔更慢。先展示本次结果，再补一次更新。
+  if (libraryRequest) { libraryRequest.queued = true; return; }
+  const request = libraryRequest = {controller:new AbortController(), queued:false};
   try {
-    const data = await api('/api/sidebar', undefined, library?.stamp);
+    const data = await api('/api/sidebar', undefined, library?.stamp, request.controller);
     if (request !== libraryRequest || !$('sheet').open) return;
     sheetStatus();
     if (!data) return;
@@ -903,7 +917,15 @@ async function loadSidebar() {
     renderProjects();
     drawSidebar();
   } catch (err) {
-    if (request === libraryRequest && $('sheet').open) sheetStatus(err.message);
+    if (request === libraryRequest && $('sheet').open) {
+      sheetStatus(err.message);
+      if (!library) $('sessions').querySelector('.empty')?.remove();
+    }
+  } finally {
+    if (request === libraryRequest) {
+      libraryRequest = null;
+      if (request.queued) queueSidebar();
+    }
   }
 }
 // 桌面重命名、置顶等操作不一定引发运行状态事件。仅在可见时校准，未变化不传整棵树。
@@ -973,7 +995,10 @@ function drawSidebar() {
   const list = $('sessions');
   const top = list.scrollTop;
   list.replaceChildren(...items.map(item => sidebarRow(item,live)));
-  if (!items.length) list.append(node('p',q ? '没有匹配的会话' : '暂无会话','empty'));
+  if (!items.length) {
+    const text = !library ? '正在读取会话列表…' : q ? '没有匹配的会话' : '暂无会话';
+    list.append(node('p',text,'empty'));
+  }
   list.scrollTop = top;
 }
 function sidebarRow(item,live) {
@@ -1034,9 +1059,7 @@ $('sheet').addEventListener('close', () => {
   if ($('sheet').open) return;
   $('menuBtn').setAttribute('aria-expanded','false');
   sheetStatus();
-  libraryRequest++;
-  clearTimeout(sidebarTimer);
-  sidebarTimer = null;
+  stopSidebar();
 });
 wide.addEventListener('change', () => {
   $('sheet').close();

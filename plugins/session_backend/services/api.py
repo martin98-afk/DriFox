@@ -200,9 +200,14 @@ def _command_manager_api():
 
 
 def _history_edits(action, *args, **kwargs):
-    from . import history_edits
+    from . import history_edits, team_history
 
     return {
+        "persist_member": team_history.persist_member,
+        "label_departing_member": team_history.label_departing_member,
+        "clear_member": team_history.clear_member,
+        "mail_was_responded": team_history.mail_was_responded,
+        "last_assistant_text": team_history.last_assistant_text,
         "project": history_edits.project_for,
         "usage": history_edits.usage_for,
         "metadata": history_edits.metadata_for,

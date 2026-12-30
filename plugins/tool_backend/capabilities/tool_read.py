@@ -26,9 +26,18 @@ def _info(entry):
     if entry is None:
         return None
     return ToolInfo(
-        entry.name, entry.source, tuple(entry.aliases or ()), entry.team_only,
-        entry.cn_name, entry.group, entry.display_cn_name, entry.display_group,
-        entry.description, entry.danger, entry.icon, deepcopy(entry.schema),
+        entry.name,
+        entry.source,
+        tuple(entry.aliases or ()),
+        entry.team_only,
+        entry.cn_name,
+        entry.group,
+        entry.display_cn_name,
+        entry.display_group,
+        entry.description,
+        entry.danger,
+        entry.icon,
+        deepcopy(entry.schema),
     )
 
 
@@ -46,9 +55,7 @@ def tool_read(host):
             "schemas": lambda *args, **kwargs: deepcopy(current().schemas(*args, **kwargs)),
             "get": lambda name: _info(current().get(name)),
             "has": lambda name: current().has(name),
-            "groups": lambda: {
-                key: [_info(item) for item in rows] for key, rows in current().group_map().items()
-            },
+            "groups": lambda: {key: [_info(item) for item in rows] for key, rows in current().group_map().items()},
             "is_no_prune": lambda name: current().is_no_prune(name),
             "is_no_offload": lambda name: current().is_no_offload(name),
             "is_danger": lambda name: current().get_danger(name),
