@@ -26,7 +26,7 @@ from __future__ import annotations
 import time
 from collections import deque
 
-from PyQt5.QtCore import QElapsedTimer, QEvent, QObject, Qt, QTimer
+from PyQt5.QtCore import QElapsedTimer, QEvent, QObject, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QMoveEvent
 from PyQt5.QtWidgets import (
     QAbstractItemView,
@@ -52,6 +52,41 @@ _INPUT_HOOK_ATTR = "_drifox_wheel_input_hook"
 # 120ms ≈ 两次手势间的最长空档，滚动一停动画立即恢复（相位由各控件自己保存）。
 _SCROLL_ACTIVE_MS = 120.0
 _scroll_active_until = 0.0
+
+
+class ScrollIdleTimer(QObject):
+    """从最后一次滚动起算。连续输入只更新时钟，不反复注销、注册系统计时器。"""
+
+    timeout = pyqtSignal()
+
+    def __init__(self, parent: QObject, delay_ms: int):
+        super().__init__(parent)
+        self._delay_ms = self._wait_ms = delay_ms
+        self._elapsed = QElapsedTimer()
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self._check)
+
+    def start(self, delay_ms: int | None = None) -> None:
+        # 显式短延迟用于续接空闲工作。新滚动仍从最后一次输入起等满默认时长。
+        self._elapsed.start()
+        self._wait_ms = self._delay_ms if delay_ms is None else delay_ms
+        if delay_ms is not None or not self._timer.isActive():
+            self._timer.start(self._wait_ms)
+
+    def isActive(self) -> bool:
+        return self._timer.isActive()
+
+    def stop(self) -> None:
+        self._timer.stop()
+
+    def _check(self) -> None:
+        # 期间若有新输入，或 Qt 粗粒度计时提前唤醒，只等剩余时间。
+        remaining = self._wait_ms - self._elapsed.elapsed()
+        if remaining > 0:
+            self._timer.start(remaining)
+        else:
+            self.timeout.emit()
 
 
 def mark_scroll_activity(duration_ms: int = 0) -> None:
@@ -145,6 +180,12 @@ def cancel_wheel_animation(area: QAbstractScrollArea | None) -> None:
             flt._stop_animation()
         if flt._elastic is not None:
             flt._elastic.cancel()
+
+
+def has_wheel_input_hook(area: QAbstractScrollArea) -> bool:
+    """接管器已就绪时，视口和卡片转发的滚轮共用同一个输入回调。"""
+    flt = getattr(area, _INSTALLED_ATTR, None)
+    return isinstance(flt, _FastWheelFilter) and flt._input_hook is not None
 
 
 def set_wheel_input_hook(area: QAbstractScrollArea, hook, *, with_event: bool = False) -> None:

@@ -837,21 +837,14 @@ class FileMentionCard(CompletionPanel):
             self._browse_rel = ""
             self._cache_dirty = True
             self._scan_generation += 1  # 使进行中的后台扫描结果作废
-            self._update_fs_watcher()
+            self._reset_fs_watcher()
 
-    def _update_fs_watcher(self):
-        """重置文件系统监视器：移除旧路径，监视新根目录
-
-        切换项目/根目录时，同时清理旧快照和监视器，避免累积泄漏。
-        """
+    def _reset_fs_watcher(self):
+        """换项目时先移除旧路径。新根目录由后台扫描校验，回到主线程后再监听。"""
         if self._watched_dirs:
             self._fs_watcher.removePaths(list(self._watched_dirs))
             self._watched_dirs.clear()
         self._dir_snapshots.clear()
-        for root in (self._root_dir, *self._additional_roots):
-            if root and os.path.isdir(root):
-                self._watched_dirs.add(root)
-                self._fs_watcher.addPath(root)
 
     def _on_directory_changed(self, path: str):
         """目录内容变化 → 收集变化目录，启动防抖定时器，到期后增量更新缓存
@@ -1327,7 +1320,7 @@ class FileMentionCard(CompletionPanel):
         - 旧实现 >2000 文件时静默丢弃，@ 精确搜索也搜不到；
         - 新实现扫描全部文件（上限仅作防呆），且 UI 全程不卡。
         """
-        if not self._root_dir or not os.path.isdir(self._root_dir):
+        if not self._root_dir:
             self._scan_unavailable()
             return
         if self._scan_thread and self._scan_thread.is_alive():
@@ -1345,14 +1338,20 @@ class FileMentionCard(CompletionPanel):
         )
 
         def worker():
+            payload = (gen, None, None, None, False)
             try:
+                # Windows 网络盘或离线盘上的目录检查也可能阻塞，不能在首个 @ 的信号里做。
+                if not os.path.isdir(root_dir):
+                    return
+                roots = [root_dir, *(path for path in extras if os.path.isdir(path))]
                 patterns = [] if extras else FileMentionCard._parse_gitignore(Path(root_dir))
                 rules = IgnoreRules.compile(patterns)
                 if extras:
                     result = FileMentionCard._scan_workspaces((root_dir, *extras), max_items)
                 else:
                     result = _scan_tree(root_dir, rules, max_items)
-                result[0].sort(key=_file_sort_key)
+                items, snapshots, _, truncated = result
+                items.sort(key=_file_sort_key)
                 # 首次 @ 需初始化存储并读取历史标题。复用本次扫描线程，结果随同目录一起校验。
                 sessions = None
                 if prefetch:
@@ -1361,14 +1360,14 @@ class FileMentionCard(CompletionPanel):
                     except Exception as exc:
                         logger.debug(f"[FileMention] 会话预取失败: {exc}")
                         sessions = []
-                payload = (gen, *result, patterns, rules, project, sessions, _DirectoryIndex(result[0]))
+                payload = (gen, items, snapshots, roots, truncated, patterns, rules, project, sessions, _DirectoryIndex(items))
             except Exception as e:  # noqa: BLE001
                 logger.warning(f"[FileMention] 后台扫描异常: {e}")
-                payload = (gen, None, None, None, False)
-            try:
-                self._scanFinished.emit(payload)
-            except RuntimeError:
-                pass  # 读取结束前宿主已关闭并销毁卡片。
+            finally:
+                try:
+                    self._scanFinished.emit(payload)
+                except RuntimeError:
+                    pass  # 读取结束前宿主已关闭并销毁卡片。
 
         self._scan_thread = threading.Thread(target=worker, name="file-mention-scan", daemon=True)
         self._scan_thread.start()
@@ -1388,7 +1387,7 @@ class FileMentionCard(CompletionPanel):
 
     def _on_scan_finished(self, result):
         """后台扫描完成（主线程）：应用缓存、注册监视器、按需刷新显示"""
-        gen, items, snapshots, _watched, truncated, *metadata = result
+        gen, items, snapshots, roots, truncated, *metadata = result
         self._scan_thread = None
         self._scanning = False
 
@@ -1409,8 +1408,10 @@ class FileMentionCard(CompletionPanel):
         # macOS 上 addPath 实测 30ms/个（Qt 为每条路径建独立 FSEvents 流），
         # 本仓 1009 个非忽略目录 = 主线程冻结约 30 秒；MainThreadWatchdog
         # 抓到的 1022ms 只是其中一段（同一次阻塞只报一次，日志看不出全貌）。
-        # 现在只监听根目录（_update_fs_watcher 已注册），深层新增/删除由
-        # 缓存 TTL 重扫兜底（_CACHE_TTL_S，后台线程扫描本仓仅 32ms）。
+        # 只在本次扫描仍属于当前项目时监听根目录，深层变化由缓存 TTL 重扫兜底。
+        for root in roots:
+            if root not in self._watched_dirs and self._fs_watcher.addPath(root):
+                self._watched_dirs.add(root)
         self._cache_at = time.monotonic()
 
         if metadata:

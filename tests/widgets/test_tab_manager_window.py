@@ -324,6 +324,54 @@ class TestChatWrapperWheelForward:
         assert forwarded is True
         assert chat_area.verticalScrollBar().value() > 0
 
+    @pytest.mark.parametrize("pixels,angle", [(0, 120), (0, 8), (10, 8), (10, 0)])
+    def test_margin_matches_viewport(self, qtbot, monkeypatch, pixels, angle):
+        """留白和正文必须先标记阅读意图再移动，同一输入只能处理一次。"""
+        from PyQt5.QtCore import QPoint, QPointF, Qt
+        from PyQt5.QtGui import QWheelEvent
+        from PyQt5.QtWidgets import QApplication
+
+        from plugins.qt_frontend.utils.motion import Animations
+        from plugins.qt_frontend.utils.scroll_tuning import set_wheel_input_hook
+        from plugins.qt_frontend.widgets.modules.chat_area_module import install_chat_scrolling
+
+        # 固定每格行数并关闭过渡和边缘回弹，直接比较两条路径的最终位移。
+        monkeypatch.setattr(QApplication, "wheelScrollLines", staticmethod(lambda: 3))
+        monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: False))
+        area = self._make_scroll_area(qtbot)
+        install_chat_scrolling(area)
+        bar = area.verticalScrollBar()
+        bar.setSingleStep(20)
+        win = SimpleNamespace(chat_scroll_area=area)
+        tm = SimpleNamespace(get_current_window=lambda: win)
+        seen = []
+        set_wheel_input_hook(area, lambda: seen.append(bar.value()))
+
+        def wheel():
+            return QWheelEvent(
+                QPointF(),
+                QPointF(),
+                QPoint(0, pixels),
+                QPoint(0, angle),
+                Qt.NoButton,
+                Qt.NoModifier,
+                Qt.NoScrollPhase,
+                False,
+            )
+
+        bar.setValue(bar.maximum())
+        QApplication.sendEvent(area.viewport(), wheel())
+        expected = bar.value()
+        assert expected < bar.maximum()
+        bar.setValue(bar.maximum())
+        seen.clear()
+        assert TabManagerWindow._forward_wheel_to_scroll_area(tm, wheel())
+        assert seen == [bar.maximum()]
+        assert bar.value() == expected
+        bar.setValue(0)
+        assert not TabManagerWindow._forward_wheel_to_scroll_area(tm, wheel())
+        assert bar.value() == 0
+
     def test_wheel_forward_no_window_falls_back_to_content(self, qtbot):
         """无当前窗口时回退查找内容区下第一个可见滚动区域"""
         from PyQt5.QtCore import QPoint, QPointF, Qt

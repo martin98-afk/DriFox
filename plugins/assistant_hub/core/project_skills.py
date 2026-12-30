@@ -100,10 +100,9 @@ def _parse_header(header: str) -> tuple[tuple[str, str], ...]:
 
 
 def provider(workdir: Any) -> List[Dict[str, Any]]:
-    if not enabled_for_active_assistant():
-        return []
+    # 首次输入 / 时，普通项目不必为了一个空列表加载助手库并创建默认助手。
     root = skills_root(workdir)
-    if not root.is_dir():
+    if not root.is_dir() or not enabled_for_active_assistant():
         return []
     disabled = _load_disabled(root)
     out: List[Dict[str, Any]] = []

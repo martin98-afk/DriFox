@@ -105,8 +105,8 @@ class JankMonitor:
                 slot["max_ms"] = max(slot["max_ms"], round(gap_ms, 1))
 
     def result(self) -> dict:
-        gaps = [g for g in self._gaps if g > 0]
-        samples = gaps[1:] if len(gaps) > 2 else gaps
+        # reset 已经重设计时起点。首个间隔包含首次按键和补全卡冷启动。
+        samples = [g for g in self._gaps if g > 0]
         return {
             "hb_max_ms": round(max(samples), 1) if samples else 0.0,
             "long_tasks": sum(1 for g in samples if g >= LONG_TASK_MS),

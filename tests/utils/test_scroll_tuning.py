@@ -476,3 +476,50 @@ def test_hidden_viewport_stops_pending_scroll(smooth):
     smooth.eventFilter(None, QEvent(QEvent.Type.Hide))
     assert not smooth._timer.isActive()
     assert _advance(smooth, 100) == before
+
+
+def test_scroll_idle_extends_without_restarting_native_timer(qapp, monkeypatch):
+    from unittest.mock import Mock
+
+    timer = scroll_tuning.ScrollIdleTimer(qapp, 500)
+    armed = Mock(wraps=timer._timer.start)
+    monkeypatch.setattr(timer._timer, "start", armed)
+    fired = Mock()
+    timer.timeout.connect(fired)
+    for _ in range(120):
+        timer.start()
+    armed.assert_called_once_with(500)
+    assert timer.isActive()
+
+    # 模拟第一拍到期时距离最后一次滚动仅 80ms。只补剩余时间，不能提前回收。
+    monkeypatch.setattr(timer._elapsed, "elapsed", lambda: 80)
+    timer._timer.stop()
+    timer._timer.timeout.emit()
+    armed.assert_called_with(420)
+    assert timer.isActive() and not fired.called
+    timer.stop()
+    assert not timer.isActive()
+    timer.start()
+    armed.assert_called_with(500)
+    timer.stop()
+    timer.deleteLater()
+
+
+def test_scroll_idle_fires_once_and_can_restart_from_callback(qapp, qtbot):
+    timer = scroll_tuning.ScrollIdleTimer(qapp, 20)
+    fired = []
+
+    def on_idle():
+        fired.append(timer.isActive())
+        if len(fired) == 1:
+            timer.start()
+
+    timer.timeout.connect(on_idle)
+    timer.start()
+    qtbot.waitUntil(lambda: len(fired) >= 2, timeout=1500)
+    assert fired == [False, False] and not timer.isActive()
+    timer.start()
+    timer.stop()
+    qtbot.wait(50)
+    assert len(fired) == 2
+    timer.deleteLater()

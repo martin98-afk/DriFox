@@ -155,6 +155,7 @@ def test_only_latest_visible_reshow_rebuilds_and_calibrates(monkeypatch):
     win = _make_win(
         _session_initialized=True,
         _hidden_release_timer=MagicMock(),
+        window=MagicMock(),  # hideEvent 从顶层窗口查找附件拖放浮层。
         _virtual_scroll_timer=MagicMock(),
         _scroll_sync_timer=MagicMock(),
         _maybe_build_deferred_content=MagicMock(),

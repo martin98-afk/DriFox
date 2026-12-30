@@ -44,6 +44,19 @@ def test_compact_process_heap_uses_throttled_governor(monkeypatch):
     assert calls == [1], "堆回收必须委托给 memory_governor 的节流实现"
 
 
+def test_repeated_cleanup_never_forces_full_gc(monkeypatch):
+    """跨过旧的八次清理阈值，确认不会在交互线程强制扫描整个堆。"""
+    from types import SimpleNamespace
+
+    from plugins.foundation.infra import memory_governor
+
+    generations = []
+    monkeypatch.setattr(memory_governor, "gc", SimpleNamespace(collect=lambda gen=2: generations.append(gen)))
+    for _ in range(24):
+        memory_governor._compact_process_heap_after_cleanup()
+    assert generations == [0] * 24
+
+
 def test_compact_process_heap_skips_under_pytest(monkeypatch):
     """pytest 环境仍跳过（守卫语义不变，避免拖慢测试套件）。"""
     import plugins.foundation.infra.memory_governor as mg

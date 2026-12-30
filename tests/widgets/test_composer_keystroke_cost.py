@@ -72,3 +72,19 @@ def test_block_end_mention_keeps_utf16_position_and_mid_block_query(qtbot):
     edit.moveCursor(QTextCursor.Left)
     qtbot.keyClick(edit, Qt.Key_A)
     assert queries[-1] == "图a" and edit._at_trigger_pos == 7
+
+
+def test_typing_probe_keeps_first_heartbeat_after_reset(qapp, monkeypatch):
+    from types import SimpleNamespace
+
+    from benchmarks import bench_typing
+
+    ticks = iter((0.0, 1.0, 1.100, 1.108, 1.116))
+    monkeypatch.setattr(bench_typing, "time", SimpleNamespace(perf_counter=lambda: next(ticks)))
+    monitor = bench_typing.JankMonitor()
+    monitor.reset()
+    for _ in range(3):
+        monitor._tick()
+    result = monitor.result()
+    assert result["hb_max_ms"] == 100.0
+    assert result["long_tasks"] == 1

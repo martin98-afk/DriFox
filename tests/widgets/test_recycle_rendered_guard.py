@@ -356,3 +356,30 @@ def test_idle_restore_stops_after_slow_card_and_rechecks_range(qapp, monkeypatch
     win._restore_pending_placeholder_batches([(1, 1), (2, 2)])
     assert win._render_message_to_card.call_count == 1
     win._schedule_restore_continuation.assert_called_once()
+
+
+def test_idle_continuation_preempts_its_own_debounce_but_yields_to_input(qapp, monkeypatch):
+    from plugins.qt_frontend.utils.scroll_tuning import ScrollIdleTimer
+
+    win = _make_restore_win((1, 2))
+    timer = win._virtual_scroll_timer = ScrollIdleTimer(qapp, 500)
+    resumed = MagicMock()
+    timer.timeout.connect(resumed)
+    # 插入卡片和校准滚动条都会触发普通的 500 ms 回收请求。
+    timer.start()
+    win._schedule_restore_continuation()
+    assert timer._timer.interval() == 16
+    monkeypatch.setattr(timer._elapsed, "elapsed", lambda: 16)
+    timer._timer.stop()
+    timer._timer.timeout.emit()
+    resumed.assert_called_once_with()
+
+    # 下一拍前又滚动，原来的补建必须让出完整的停滚窗口。
+    win._schedule_restore_continuation()
+    win._on_chat_scrolled(42)
+    timer._timer.stop()
+    timer._timer.timeout.emit()
+    assert timer._timer.interval() == 484
+    assert timer.isActive() and resumed.call_count == 1
+    timer.stop()
+    timer.deleteLater()

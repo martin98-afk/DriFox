@@ -7085,8 +7085,7 @@ def _compact_process_heap():
     MainThreadWatchdog 抓到 5 次，最长 695ms（且回收过程顺带析构了 httpx
     client，见 ``_close_http_client``）。
 
-    改走 memory_governor 的节流版：默认只收年轻代（毫秒级），全代按
-    「次数 ≥8 且距上次 ≥120s」节流。每轮对话都付一次 stop-the-world 不值。
+    清理时仅请求部分回收，全代回收由解释器自动调度，避免在收尾时强制扫描整个堆。
 
     T11：移除 Windows HeapCompact / Linux malloc_trim（T10 实测 HeapCompact
     在 Python 3.14 下必抛 access violation，纯属无效开销）。
