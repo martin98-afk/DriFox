@@ -139,7 +139,7 @@ def test_ui_startup_yields_on_cumulative_cost(monkeypatch, qapp):
         _release_welcome_build_hold=lambda: None,
     )
     window._load_ui_plugins_step = partial(main_widget.OpenAIChatToolWindow._load_ui_plugins_step, window)
-    monkeypatch.setattr(dependencies, "extensions_manager", lambda: SimpleNamespace(load_ui_if_current=load))
+    monkeypatch.setattr(dependencies, "ui_startup", SimpleNamespace(load=load))
     monkeypatch.setattr(main_widget, "time", SimpleNamespace(perf_counter=lambda: now[0]))
     monkeypatch.setattr(main_widget, "QTimer", SimpleNamespace(singleShot=lambda ms, cb: pending.append(cb)))
     window._load_ui_plugins_step([(i, None) for i in range(5)], 0, 0, lambda: calls.append("done"))

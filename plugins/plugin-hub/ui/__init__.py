@@ -18,6 +18,12 @@ from loguru import logger
 _PLUGIN_NAME = "plugin-hub"
 
 
+def _create_page(parent=None):
+    from .page import PluginHubPage
+
+    return PluginHubPage(parent=parent)
+
+
 def register_ui(registry):
     """注册 plugin-hub 的 UI 组件"""
     # 清理旧子模块缓存（热重载兼容，避免沿用旧类的 QWidget 子类）
@@ -26,13 +32,11 @@ def register_ui(registry):
     for key in [k for k in sys.modules if k.startswith(prefix)]:
         del sys.modules[key]
 
-    from .page import PluginHubPage
-
     try:
         registry.register_floating_card(
             plugin_name=_PLUGIN_NAME,
             card_id="plugin-hub",
-            widget_class=PluginHubPage,
+            widget_class=_create_page,
             container="left",
             title="插件扩展",
             default_visible=False,

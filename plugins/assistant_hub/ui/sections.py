@@ -962,17 +962,16 @@ class ProfileSection(_Section):
         super().__init__("基本信息", parent)
         self._suspend_autosave = True  # bind() 期间不触发自动保存
 
-        # 表单整体固定宽度、居中（不占满整行；两行 label 左缘对齐）
-        FORM_W = 520
+        # 不让固定表单宽度撑大整个资料页，窄窗内仍能点到右侧操作。
         form_holder = QWidget()
-        form_holder.setFixedWidth(FORM_W)
+        form_holder.setMaximumWidth(520)
         form = QVBoxLayout(form_holder)
         form.setContentsMargins(0, 0, 0, 0)
         form.setSpacing(6)
 
         row1 = QHBoxLayout()
-        lbl1 = _title_label("对他/她的称呼", 11)
-        lbl1.setFixedWidth(118)  # 与下行 label 同宽 → 控件左缘对齐（须容纳"对他/她的称呼"7 字符）
+        lbl1 = _title_label("助手名称", 11)
+        lbl1.setFixedWidth(108)
         row1.addWidget(lbl1)
         self._name = QLineEdit()
         self._name.setStyleSheet(_input_style())
@@ -981,8 +980,8 @@ class ProfileSection(_Section):
         form.addLayout(row1)
 
         row_addr = QHBoxLayout()
-        lbl_addr = _title_label("对你的称呼", 11)
-        lbl_addr.setFixedWidth(118)
+        lbl_addr = _title_label("怎么称呼你", 11)
+        lbl_addr.setFixedWidth(108)
         row_addr.addWidget(lbl_addr)
         self._addressing = QLineEdit()
         self._addressing.setStyleSheet(_input_style())
@@ -994,7 +993,7 @@ class ProfileSection(_Section):
         # 用户头像：预览 + 选择按钮（选中的头像注入消息身份行，显示在用户消息旁）
         row3 = QHBoxLayout()
         lbl3 = _title_label("你的头像", 11)
-        lbl3.setFixedWidth(118)
+        lbl3.setFixedWidth(108)
         row3.addWidget(lbl3)
         self._user_avatar = RoundAvatar(size=40, text="?", color="#7C3AED")
         row3.addWidget(self._user_avatar)
@@ -1009,13 +1008,12 @@ class ProfileSection(_Section):
 
         wrap = QHBoxLayout()
         wrap.addStretch()
-        wrap.addWidget(form_holder)
+        wrap.addWidget(form_holder, 1)
         wrap.addStretch()
         self.body().addLayout(wrap)
         self.body().addWidget(
             _hint(
-                "对话模型跟随系统配置（助手不单独设置）。"
-                "用户头像显示在消息列表中你的消息旁，每个助手独立设置。改动自动保存。"
+                "改动自动保存。每个助手可以使用不同的称呼和用户头像，对话模型跟随系统设置。"
             )
         )
 
@@ -1047,6 +1045,15 @@ class ProfileSection(_Section):
         if self._suspend_autosave:
             return
         self._debounce.start()
+
+    def flush_pending_save(self) -> None:
+        if self._debounce.isActive():
+            self._debounce.stop()
+            self._emit_save()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self.flush_pending_save()
+        super().hideEvent(event)
 
     def bind(self, name: str, addressing: str) -> None:
         self._suspend_autosave = True
@@ -1140,7 +1147,8 @@ class _PersonaChip(QFrame):
             self._apply_style()
 
     def mousePressEvent(self, e) -> None:  # noqa: N802
-        self.clicked.emit()
+        if e.button() == Qt.LeftButton:
+            self.clicked.emit()
 
 
 class _NewPersonaChip(QFrame):
@@ -1194,7 +1202,8 @@ class _NewPersonaChip(QFrame):
         )
 
     def mousePressEvent(self, e) -> None:  # noqa: N802
-        self.clicked.emit()
+        if e.button() == Qt.LeftButton:
+            self.clicked.emit()
 
 
 def _clear_rows(layout: QLayout) -> None:
@@ -2222,12 +2231,12 @@ class ExperienceSection(_Section):
 # 档位定义（key 与 Assistant.tool_access / schema_filter 对齐）：控制初始注入的
 # 工具 schema，不影响可用性（未注入的可经 tool_search 搜索后照常调用）
 _TOOL_MODES = (
-    ("full", "全量", "初始注入全部工具", "[FULL]"),
+    ("full", "全量", "直接使用全部工具", "[FULL]"),
     ("coding", "编码", "文件和终端直接调用，其余按需搜索", "[CODE]"),
-    ("readonly", "只读", "初始只注入安全类工具", "[READ-ONLY]"),
-    ("minimal", "极简", "bash+write+edit，其余不可用", "[MINIMAL]"),
-    ("search", "仅搜索", "仅搜索+中转执行，其余搜索后调用", "[SEARCH]"),
-    ("none", "无工具", "不注入任何工具", "[NONE]"),
+    ("readonly", "只读", "仅用标记为安全的工具", "[READ-ONLY]"),
+    ("minimal", "极简", "仅终端、写入和编辑", "[MINIMAL]"),
+    ("search", "仅搜索", "先搜索，再调用工具", "[SEARCH]"),
+    ("none", "无工具", "仅对话，不使用工具", "[NONE]"),
 )
 
 
@@ -2262,12 +2271,14 @@ class _ToolModeChip(QFrame):
         self._desc.setWordWrap(False)
         v.addWidget(self._desc)
         v.addStretch()
+        self._mode_tag = tag
         self._tag = QLabel(tag)
         self._tag.setAlignment(Qt.AlignCenter)
         v.addWidget(self._tag)
         self._apply_style()
 
     def _apply_style(self) -> None:
+        self._tag.setText("已选择" if self._selected else self._mode_tag)
         border = Colors.TEXT_ACCENT if self._selected else Colors.BORDER
         bg = Colors.SELECTED_BG if self._selected else "transparent"
         self.setStyleSheet(
@@ -2301,7 +2312,8 @@ class _ToolModeChip(QFrame):
             self._apply_style()
 
     def mousePressEvent(self, e) -> None:  # noqa: N802
-        self.clicked.emit()
+        if e.button() == Qt.LeftButton:
+            self.clicked.emit()
 
 
 class ToolAccessSection(_Section):
@@ -2313,7 +2325,7 @@ class ToolAccessSection(_Section):
         super().__init__("预置工具", parent)
         self.body().addWidget(
             _hint(
-                "点卡片切换初始注入的工具范围，下一条消息生效；未注入的工具并非都能找回：含工具搜索的档位可经 tool_search 搜索、tool_execute 中转调用，极简/无工具档则不可。",
+                "选择助手可用的工具，下一条消息生效。「编码」和「仅搜索」允许助手按需查找其他工具。",
                 10,
             )
         )

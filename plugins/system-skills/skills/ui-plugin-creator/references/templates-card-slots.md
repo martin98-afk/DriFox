@@ -8,7 +8,7 @@
 ## 十六、消息卡片槽位模板（footer_action / footer_stat）
 
 > 参考实现：`plugins/ui-slots-demo/ui/__init__.py`（role=user/both 按钮 + 字数信息项）、
-> `plugins/agent_trace/ui/__init__.py`（footer_stat 注入会话平均吞吐量）。
+> [Agent Trace 注册代码](https://github.com/martin98-afk/drifox-plugins/blob/main/plugins/agent-trace/ui/__init__.py)（footer_stat 注入会话平均吞吐量）。
 > 适配场景：给单条消息加操作（转发/引用/收藏/润色）或补充统计信息。
 
 ### 16.1 两个扩展点分工

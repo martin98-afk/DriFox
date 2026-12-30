@@ -370,8 +370,12 @@ class RuntimeComponentLoader:
                 if not root.is_dir():
                     continue
                 for plugin_dir in _ordered_plugin_dirs(root):
-                    comp = plugin_dir / self._comp_dir
-                    if not comp.is_dir() or comp.is_symlink():
+                    # 大多数插件没有当前组件。先用原生路径检查，按需创建 Path，仍逐次检查链接。
+                    component_path = os.path.join(plugin_dir, self._comp_dir)
+                    if not os.path.isdir(component_path):
+                        continue
+                    comp = Path(component_path)
+                    if comp.is_symlink():
                         continue
                     name = aliases.get(plugin_dir, plugin_dir.name)
                     if not self._selected(plugin_dir, name) or not self._enabled(name):

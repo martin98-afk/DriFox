@@ -12,6 +12,18 @@ try { localStorage.getItem("test"); } catch {
 }
 window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSections, drawer, chatSearch, newChat, markdown, mentionMarkup, readable, transcriptNavigation, select, refresh, render, invoke, contextAction, notice, getState, getSelection, ready}) {
   const side = window.driSide;
+  // mount 在所有样式表落地前隐藏容器。桥就绪或 loadFinished 都不代表可见内容已绘制。
+  const container = app.parentElement;
+  const visible = () => {
+    if (container.style.visibility === "hidden" || !container.getClientRects().length) return;
+    observer.disconnect();
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      window.pluginBridge.invoke("drifox.presentation").catch(() => {});
+    }));
+  };
+  const observer = new MutationObserver(visible);
+  observer.observe(container, { attributes: true, attributeFilter: ["style"] });
+  visible();
   if (!side) installBotSelects(app, shadow, icon);
   const byId = id => shadow.getElementById(id);
   const css = document.createElement("style");
@@ -342,6 +354,18 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
   byId("submit").before(aside);
   installComposerSelection(byId("content"));
   installBotTasks({app, byId, icon, invoke, getSelection, chatSearch, notice});
+  window.driFillMaterial = (roomId, template) => {
+    if (getSelection()?.id !== roomId) select("room", roomId);
+    if (getSelection()?.id !== roomId) return;
+    const input = byId("content");
+    if (!input.value.trim() && byId("attachments-draft").hidden) {
+      input.value = template.trim() + "\n";
+      input.dispatchEvent(new Event("input", {bubbles:true}));
+    } else if (input.value.trim() !== template.trim()) {
+      notice("已保留当前草稿，请先处理草稿后再补充材料。");
+    }
+    focusChat();
+  };
   window.driAsideMode = asideMode;
   asideMode();
   tools.onclick = async () => {
@@ -383,7 +407,7 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
       directory.title = workspace;
       directory.className = "dri-directory";
       const scope = document.createElement("p");
-      scope.textContent = "在对话底部确认调用。可为本次任务允许工作目录内的常用只读操作。宿主文件工具和终端可访问目录外的路径，受系统权限限制。";
+      scope.textContent = "在对话底部可为当前成员本轮允许常用只读操作，也可单独允许或停用终端。终端可联网、执行脚本和读写目录外的文件。";
       dlg.querySelector("header").append(scope);
       const options = dlg.querySelector(".dri-options");
       function category(title) {

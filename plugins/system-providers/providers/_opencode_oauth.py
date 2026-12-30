@@ -29,10 +29,8 @@ session_id，无法稳定对齐；且 opencode.py 2026-09-24 实测该闸门按�
 探活与参考实现逐行核对，但未经真实账号端到端聊天验证。
 """
 
-import hashlib
 import json
 import re
-import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -57,58 +55,27 @@ class LoginCancelled(Exception):
     """用户在界面主动中止登录（区别于超时与服务端报错）。"""
 
 
-# ── 进程级缓存（磁盘为准，内存仅加速）─────────────────────────────
+# 进程之间共享最新轮换记录，不能持有长期的内存副本。
 _CACHE_DIR = None
-_MEM: Dict[str, dict] = {}
-_CACHE_LOCK = threading.Lock()
-_REFRESH_LOCK = threading.Lock()
 _SSL_CONTEXT = None
 
 
-def _cache_dir():
-    global _CACHE_DIR
-    if _CACHE_DIR is None:
-        from drifox_zero.sdk import get_app_data_dir
+def _store():
+    from drifox_zero.sdk import OAuthCache
 
-        _CACHE_DIR = get_app_data_dir() / "opencode_oauth" / "cache"
-        _CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    return _CACHE_DIR
+    return OAuthCache("opencode_oauth", directory=_CACHE_DIR)
 
 
 def _cache_path(api_key: str):
-    digest = hashlib.sha1(api_key.encode("utf-8")).hexdigest()[:12]
-    return _cache_dir() / f"{digest}.json"
+    return _store().path(api_key)
 
 
 def cache_get(api_key: str) -> dict:
-    with _CACHE_LOCK:
-        if api_key in _MEM:
-            return dict(_MEM[api_key])
-    try:
-        path = _cache_path(api_key)
-        entry = json.loads(path.read_text(encoding="utf-8"))
-        if entry.get("access_token") and not entry.get("issued_at"):
-            # 旧缓存无签发时刻：用文件 mtime 近似（写盘即签发），否则升级后会被
-            # 误判成「刚签发」而一直不刷新
-            entry["issued_at"] = path.stat().st_mtime
-    except (OSError, json.JSONDecodeError, ValueError):
-        entry = {}
-    with _CACHE_LOCK:
-        _MEM[api_key] = entry
-    return dict(entry)
+    return _store().get(api_key)
 
 
 def cache_put(api_key: str, **fields) -> dict:
-    """merge 写入（保留已有的 org_id / allowed_models 等字段）。"""
-    if "access_token" in fields:
-        # 每次换到新 access 都刷新签发时刻：_fresh 的本地 TTL 上限依赖它
-        fields["issued_at"] = time.time()
-    with _CACHE_LOCK:
-        entry = dict(_MEM.get(api_key) or {})
-        entry.update(fields)
-        _MEM[api_key] = entry
-    _cache_path(api_key).write_text(json.dumps(entry), encoding="utf-8")
-    return dict(entry)
+    return _store().put(api_key, **fields)
 
 
 def _ssl_context():
@@ -420,19 +387,20 @@ def _fresh(llm_config: dict) -> Tuple[str, str]:
     issued_at = float(entry.get("issued_at") or 0)
     org_id = str(entry.get("org_id") or "")
     now = time.time()
-    if access and expires_at > now + REFRESH_SKEW_SEC and now - issued_at < ACCESS_MAX_TTL_SEC:
+    skew = min(REFRESH_SKEW_SEC, max(0, expires_at - issued_at) / 4)
+    if access and expires_at > now + skew and now - issued_at < ACCESS_MAX_TTL_SEC:
         return (access, org_id)
     return ("", org_id)
 
 
 def _do_refresh(api_key: str) -> Tuple[str, str]:
-    """换新 access_token 并落缓存。调用前必须持有 _REFRESH_LOCK。"""
+    """换新 access_token 并落缓存。调用前必须持有该配置的续期锁。"""
     entry = cache_get(api_key)
-    refresh = str(entry.get("refresh_token") or api_key)
+    refresh = _store().renewal_key(api_key, entry)
     data = device_token({"grant_type": "refresh_token", "refresh_token": refresh})
     new_access = str(data.get("access_token") or "")
     if not new_access:
-        raise RuntimeError(f"令牌刷新失败：{data.get('error') or '未返回 access_token'}，请重新登录")
+        raise RuntimeError("OpenCode 令牌刷新失败，请重新登录")
     cache_put(
         api_key,
         access_token=new_access,
@@ -456,7 +424,7 @@ def get_auth_context(llm_config: dict) -> Tuple[str, str]:
     api_key = str((llm_config or {}).get("API_KEY", "") or "").strip()
     if not api_key:
         return ("", org_id)
-    with _REFRESH_LOCK:
+    with _store().locked(api_key):
         access, org_id = _fresh(llm_config)
         if access:
             return (access, org_id)
@@ -472,7 +440,7 @@ def force_refresh(llm_config: dict) -> bool:
     api_key = str((llm_config or {}).get("API_KEY", "") or "").strip()
     if not api_key:
         return False
-    with _REFRESH_LOCK:
+    with _store().locked(api_key):
         entry = cache_get(api_key)
         if time.time() - float(entry.get("issued_at") or 0) < 10:
             return bool(entry.get("access_token"))

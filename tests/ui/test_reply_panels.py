@@ -266,6 +266,11 @@ def test_reply_panels_and_session_composer(ui_app, qtbot, monkeypatch, ui_captur
             panel.show_completed_task(
                 str(seconds), "build", task, "deepseek/deepseek-v4.1-flash", elapsed_seconds=seconds, success=False
             )
+        # 工作台关闭时会恢复先前的侧栏宽度。用实际面板宽度准备宽布局，
+        # 避免共享主窗口中较宽的侧栏把这一步仍留在窄布局。
+        qtbot.waitUntil(lambda: not tm.is_workbench_visible() and group.flat and not group._heights)
+        if group.width() <= 650:
+            tm.resize(tm.width() + 720 - group.width(), tm.height())
         qtbot.waitUntil(lambda: group.width() > 650 and group.flat and not group._heights)
         # 同一轮同时出现多项成果、变更操作、历史子代理。放大字体时也不能裁掉最后一行。
         qtbot.waitUntil(

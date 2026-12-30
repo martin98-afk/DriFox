@@ -84,6 +84,12 @@ class TestBridgeDispatch:
         assert page.heightReported.emit.call_args[0][0] == 1200
         assert page.bodyGeometryReported.emit.call_args[0] == (1200, 0, 800)
 
+    def test_pending_text_flag_is_scoped_to_one_report(self, page):
+        page.javaScriptConsoleMessage(0, "pywebview_height:1200|0|800|0|84|0|680|2|1", 0, "")
+        assert page._revealing_text and page._dom_text_len == 84
+        page.javaScriptConsoleMessage(0, "pywebview_height:1200|0|800|0|96|0|680|2", 0, "")
+        assert not page._revealing_text and page._dom_text_len == 96
+
     def test_reading_flag_not_corrupted_by_5th_field(self, page):
         # ⚠️ 解析 maxsplit 必须是 4：3 会把第 5 字段并进 parts[3] 破坏阅读标志
         page.heightReported = MagicMock()
@@ -182,6 +188,25 @@ class TestContentSentinel:
         assert viewer._schedule_render.called
         kwargs = viewer._schedule_render.call_args.kwargs or viewer._schedule_render.call_args[1]
         assert kwargs.get("immediate") is True
+
+    @pytest.mark.parametrize("stop", ["stalled", "drained", "blank"])
+    def test_active_reveal_preserves_progress_but_does_not_mask_blank(self, viewer, stop):
+        self._arm(viewer)
+        page = viewer.page()
+        page._revealing_text = True
+        viewer._v2_first_reveal_until = 0.0  # 首包之后已过 600 ms，页面仍在逐帧追加
+        for size in (8, 84, 121):
+            page._dom_text_len = size
+            viewer._content_sentinel_check()
+            viewer._schedule_render.assert_not_called()
+        if stop == "stalled":
+            viewer._sentinel_stall_ts -= 4.1
+        elif stop == "drained":
+            page._revealing_text = False
+        else:
+            page._dom_text_len = 0
+        viewer._content_sentinel_check()
+        viewer._schedule_render.assert_called_once_with(immediate=True)
 
     def test_hidden_blank_content_defers_full_render(self, viewer):
         self._arm(viewer)

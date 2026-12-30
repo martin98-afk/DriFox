@@ -9,7 +9,9 @@ import pytest
 def test_catalog_size_and_ids():
     from drifox_zero.capabilities import catalog
 
-    assert len(catalog.CATALOG) == 133
+    assert len(catalog.CATALOG) == 135
+    assert catalog.CATALOG["project.workspace_dialog"].surfaces == {"ui"}
+    assert catalog.CATALOG["project.workspace_dialog"].level.value == "medium"
     assert catalog.CATALOG["ui.card.show"].surfaces == {"ui", "tool"}
     assert catalog.CATALOG["log.routes"].surfaces == {"tool"}
     for cid in (
@@ -17,6 +19,7 @@ def test_catalog_size_and_ids():
         "plugin.tools.manage",
         "platform.status",
         "project.roots",
+        "ui.provider.connect_local",
         "ui.post",
         "ui.tray.notify",
         "ui.welcome.refresh",
@@ -65,6 +68,7 @@ def test_high_level_set_is_stable():
         "session.manage",
         "app.restart",
         "capability.manage",
+        "ui.provider.connect_local",
         "permission.control",
         "tool.inject",
         "tool.execute",

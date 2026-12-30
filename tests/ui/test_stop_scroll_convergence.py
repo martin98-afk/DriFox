@@ -25,6 +25,12 @@ pytestmark = pytest.mark.ui
 STOP_BOTTOM_SLACK_PX = 32
 
 
+def _reading_bottom(chat) -> int:
+    """可阅读区截止到输入区顶边。用实际控件位置测量，独立于消息布局的边距计算。"""
+    viewport = chat.chat_scroll_area.viewport()
+    return chat._bottom_input_container.y() - viewport.mapTo(chat, QPoint()).y()
+
+
 def _scroll_gap_to_bottom(chat) -> int:
     area = chat.chat_scroll_area
     return chat._landed_bottom_value() - area.verticalScrollBar().value()
@@ -75,9 +81,10 @@ def test_stop_near_bottom_tail_converges_to_bottom_despite_collapse(flow, compac
     card_bottom_in_vp = card.mapTo(vp, QPoint(0, card_h)).y()
     gap = _scroll_gap_to_bottom(chat)
     assert area.widget().minimumHeight() == 0, f"终止后不得残留尾部保位垫高：minH={area.widget().minimumHeight()}"
-    assert 0 < vp.height() - card_bottom_in_vp <= STOP_BOTTOM_SLACK_PX, (
-        f"最后消息卡片未在底部对齐：card_bottom_y={card_bottom_in_vp}, vp_h={vp.height()}, "
-        f"card_bottom_offset={vp.height() - card_bottom_in_vp}, scroll_gap={gap}"
+    bottom = _reading_bottom(chat)
+    assert 0 < bottom - card_bottom_in_vp <= STOP_BOTTOM_SLACK_PX, (
+        f"最后消息卡片未在底部对齐：card_bottom_y={card_bottom_in_vp}, reading_bottom={bottom}, "
+        f"card_bottom_offset={bottom - card_bottom_in_vp}, scroll_gap={gap}"
     )
     assert abs(gap) <= STOP_BOTTOM_SLACK_PX, f"滚动条未贴底，剩余 gap={gap}"
 
@@ -114,8 +121,8 @@ def test_stopped_bottom_layout_has_no_dead_space_below_card(flow, compact_output
 
     assert container.minimumHeight() == 0, "手动停止收敛后仍残留容器尾部垫高，会在最后东西卡下方留一片空白区"
     card_bottom_in_vp = card.mapTo(area.viewport(), QPoint(0, card.height())).y()
-    vp_h = area.viewport().height()
-    # 卡片底部距离视口底是普通底部留白（几像素到几十像素），绝不允许悬空几十/几百像素
+    vp_h = _reading_bottom(chat)
+    # 卡片底部距离输入区是普通底部留白（几像素到几十像素），绝不允许悬空几十/几百像素
     assert 0 <= vp_h - card_bottom_in_vp <= STOP_BOTTOM_SLACK_PX, (
         f"最后消息卡片底部悬空：card_bottom_y={card_bottom_in_vp}, vp_h={vp_h}"
     )
@@ -170,8 +177,9 @@ def test_stop_near_bottom_releases_existing_container_hold(flow, compact_output_
 
     assert container.minimumHeight() == 0, "手动终止后容器尾部保位垫高未释放，会在卡片下方形成空白垫坑"
     card_bot_in_vp = card.mapTo(area.viewport(), QPoint(0, card.height())).y()
-    assert 0 < area.viewport().height() - card_bot_in_vp <= STOP_BOTTOM_SLACK_PX, (
-        f"释放垫高后最后卡片仍未贴底：card_bottom_y={card_bot_in_vp}, vp_h={area.viewport().height()}, "
+    bottom = _reading_bottom(chat)
+    assert 0 < bottom - card_bot_in_vp <= STOP_BOTTOM_SLACK_PX, (
+        f"释放垫高后最后卡片仍未贴底：card_bottom_y={card_bot_in_vp}, reading_bottom={bottom}, "
         f"scroll_gap={_scroll_gap_to_bottom(chat)}"
     )
 
@@ -216,3 +224,35 @@ def test_stop_near_bottom_settles_but_yields_to_immediate_user_wheel_up(flow, co
     assert bar.value() <= pos_after_yank + 40, (
         f"用户上滚阅读位置后程序仍在往回抢视口：pos_after_yank={pos_after_yank}, now={bar.value()}, max={bar.maximum()}"
     )
+
+
+@pytest.mark.parametrize("action", ["stop", "scroll_up", "read"])
+def test_stop_during_last_height_report(flow, compact_output_plugin, monkeypatch, action):
+    """松开滚动条到点击停止之间，最后一批文字可能让同一条回复突然增长几屏。"""
+    qt = flow["qtbot"]
+    chat, card = _start_reply(flow, monkeypatch)
+    area = chat.chat_scroll_area
+    bar = area.verticalScrollBar()
+    card.append_text("已读取目录并核对文件。\n\n" * 70)
+    qt.waitUntil(lambda: bar.maximum() > 900 and card.is_layout_height_settled(), timeout=8000)
+    chat._mark_user_scroll_input()
+    bar.setValue(bar.maximum() - 260)
+    position = bar.value()
+    card.append_text("最后一批检查结果。\n\n" * 80)
+    qt.waitUntil(lambda: bar.maximum() - position > 2 * area.viewport().height())
+    assert bar.value() == position
+    if action == "read":
+        qt.waitUntil(lambda: not chat._has_recent_user_scroll_input())
+    elif action == "scroll_up":
+        from tests.ui.test_scroll_stability import _wheel
+
+        _wheel(chat, 170)
+        qt.waitUntil(lambda: bar.value() < position)
+        position = bar.value()
+    qt.mouseClick(chat.input_area.send_btn, Qt.MouseButton.LeftButton)
+    qt.waitUntil(lambda: not card.viewer._final_render_pending and card.viewer._band_pending is None)
+    if action != "stop":
+        qt.wait(160)
+        assert bar.value() == position
+    else:
+        qt.waitUntil(lambda: abs(_scroll_gap_to_bottom(chat)) <= STOP_BOTTOM_SLACK_PX, timeout=1800)

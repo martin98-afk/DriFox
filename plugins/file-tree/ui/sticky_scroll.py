@@ -163,7 +163,7 @@ class StickyScrollOverlay(QWidget):
                 for slot in (self.schedule_update, self._drop_rows):
                     try:
                         sig.disconnect(slot)
-                    except (TypeError, RuntimeError):
+                    except TypeError, RuntimeError:
                         pass  # 未连接过 / 底层对象已销毁
         self._model = model
         if model is not None:
@@ -171,6 +171,8 @@ class StickyScrollOverlay(QWidget):
             model.rowsRemoved.connect(self._drop_rows)
             model.modelReset.connect(self._drop_rows)
             model.layoutChanged.connect(self._drop_rows)
+        self.setMaximumHeight(0)
+        self.hide()
         self._drop_rows()
 
     def _drop_rows(self, *_args) -> None:
@@ -178,8 +180,9 @@ class StickyScrollOverlay(QWidget):
         self._rows = []
         self._hover_row = -1
         self._sig = ()
-        self.setMaximumHeight(0)
-        self.hide()
+        # 增量删除 / 重排后先保留布局占位。下次刷新按新旧高度差补偿，
+        # 否则删除视口外的文件也会让原有吸顶高度被重复加到滚动值上。
+        self._owed = 0
         self.schedule_update()
 
     def apply_colors(self, colors: Dict[str, object]) -> None:
@@ -210,8 +213,7 @@ class StickyScrollOverlay(QWidget):
             self._pending.start()
 
     def _do_refresh(self) -> None:
-        vp = self._vp
-        if vp is None or self._tree is None:
+        if self._vp is None or self._tree is None:
             return
         # ★ 拖拽滚动条期间冻结：拖拽是绝对定位，改 value / 改高度都会与
         #   下一帧的鼠标映射互相推翻，表现为拖不动、来回弹。松手后一次性重算。
@@ -221,32 +223,17 @@ class StickyScrollOverlay(QWidget):
         #   热重载），此时任何 C++ 调用都抛 "wrapped C/C++ object has been
         #   deleted"。不捕获就是 Qt 事件循环异常 → 下一轮 paint 解引野指针。
         try:
-            self._refresh_now(vp)
+            self._refresh_now()
         except RuntimeError:
             self._rows = []
             self._sig = ()
             self.setMaximumHeight(0)
             self.hide()
 
-    def _refresh_now(self, vp: QWidget) -> None:
+    def _refresh_now(self) -> None:
         row_h = self._measure_row_height()
         self._flush_owed()  # 先补上布局延迟造成的补偿欠账（见 _apply_height）
-        rows = self._collect_ancestors(MAX_ROWS, row_h)
-        # ★ 再加一道高度兜底：吸顶条真实占位，行数过多会把树挤没
-        #   （实测视口 90px + 3 行 120px → 树被压成 0 高，内容看不见）。
-        #   最多占树的 2/3，至少给列表留一行。
-        if row_h > 0 and len(rows) > 1:
-            try:
-                tree_h = self._tree.height()
-            except RuntimeError:
-                tree_h = 0
-            if tree_h > 0:
-                max_rows_fit = max(1, (tree_h * 2 // 3) // row_h)
-                if len(rows) > max_rows_fit:
-                    rows = rows[-max_rows_fit:]
-        # ★ 不按滚动值裁剪行数：裁剪会让 ``_rows`` 缩短，下一次判定又因
-        #   滞回把旧行重新纳入，形成 148↔74 的振荡（实测）。滚动值不足时
-        #   由 ``_apply_height`` 直接放行收缩（最多一行的收尾位移）。
+        rows = self._collect_ancestors(self._row_limit(row_h), row_h)
         sig = (
             tuple(r.data(FileTreeModel.COL_PATH) for r in rows),
             tuple(bool(self._tree.isExpanded(r)) for r in rows),
@@ -261,13 +248,16 @@ class StickyScrollOverlay(QWidget):
         self._row_h = row_h
 
         height = row_h * len(rows)
-        if height <= 0:
+        if not height:
             self._hover_row = -1
-            self._apply_height(0)
-            self.hide()
-            return
-        self.show()
-        self._apply_height(height)
+        if height != self.rows_height():
+            self.setVisible(height > 0)
+            self._apply_height(height)
+            # 调整面板大小时 Qt 可能已经排了重绘。先让兄弟控件同步就位，
+            # 避免一帧内吸顶条已换行，树仍在原处，出现空隙或裁掉末行。
+            host = self.parentWidget()
+            if host is not None and (layout := host.layout()) is not None:
+                layout.activate()
         self.update()
 
     # ── 高度变更（双向对称补偿） ──
@@ -275,10 +265,8 @@ class StickyScrollOverlay(QWidget):
     def _apply_height(self, target: int) -> None:
         """调整条高，并让滚动值等量同步（双向对称补偿）
 
-        判据是 ``visualRect.top() < -行高``（行**完全**滚出视口顶部）。
-        条高变 ``d`` 时滚动值同步变 ``d``，``itemY - 滚动值`` 恒定 →
-        判据结论在高度变化前后完全一致，不会「收缩 → 阈值放宽 → 又该出现
-        → 再长高」。
+        树的视口随条高下移，只有滚动值同步变更，行在容器中的位置
+        ``visualRect.top() + 条高`` 才不变。吸顶判定也使用这个坐标系。
 
         ★ 为什么收缩也必须补偿（历史 bug）：只补偿增长时，收缩后阈值放宽，
           刚退出的层在下一帧重新满足条件，高度在 51↔68 之间反复横跳；实测
@@ -339,72 +327,56 @@ class StickyScrollOverlay(QWidget):
         except RuntimeError:
             return None
 
-    def _collect_ancestors(self, limit: int, row_h: int = 0) -> List[QModelIndex]:
-        """视口顶部可见行的祖先目录链（浅→深），只保留已**完全滚出**视口顶部的展开层
+    # ── 吸顶行判定 ──
 
-        ★ 基线是 ``-row_h``（行完全滚出），不是 ``-条高``。用条高作基线时，
-          滞后量会随吸顶行数线性放大：条高 3 行时要滚出 3 行才吸顶第 1 行，
-          表现为「行数突然成批冒出」，与 VS Code 的逐行精准对齐差距很大。
-        ★ 自洽：双向补偿保证 ``itemY - S`` 在高度变化前后恒定，所以本判据
-          是滚动位置的单值函数，不受条高影响，不会自激。
-        ★ 滞回带（slack）：已吸顶的行用宽松阈值（难退出），未吸顶的用严格
-          阈值（难进入）。滚动值 clamp、行高取整等 ±1~2px 误差都会让临界行
-          反复进出，滞回把切换点拉开。
-        """
-        idx = self._top_index()
-        if not idx.isValid():
+    def _row_limit(self, row_h: int) -> int:
+        """用容器总高一次算出上限，避免吸顶挤小树后又触发自身收缩。"""
+        host = self.parentWidget()
+        total = host.contentsRect().height() if host is not None else self._tree.height()
+        # 条高不超过剩余树高的 2/3，即总高的 2/5。还需给树留足布局最小高度，
+        # 避免 Qt 把最后一行裁掉，而滚动条仍按完整行高补偿。
+        tree_min = self._tree.minimumHeight() or self._tree.minimumSizeHint().height()
+        available = min(total * 2 // 5, total - max(row_h, tree_min))
+        return max(0, min(MAX_ROWS, available // row_h))
+
+    def _collect_ancestors(self, limit: int, row_h: int) -> List[QModelIndex]:
+        """从容器顶部逐行试放吸顶目录，每一层都必须有对应的展开目录。"""
+        rows = []
+        # 视口原点随条高变化，用补偿后的滚动值还原容器顶部。直接取视口
+        # 第一行会在子树末尾来回命中末个文件和下一目录，导致反复收放。
+        height = self.rows_height()
+        if self._scroll_value() <= height:
             return []
-        chain: List[QModelIndex] = []
-        cur = idx
-        while cur.isValid():
-            if bool(cur.data(FileTreeModel.COL_IS_DIR)):
-                chain.append(cur)
-            cur = cur.parent()
-        chain.reverse()  # 根在前
-        if row_h <= 0:
-            row_h = self._row_h or self._measure_row_height()
-        base = -max(1, row_h)
-        slack = max(2, row_h // 3)
-        old_rows = self._rows
-        kept: List[QModelIndex] = []
-        for depth, i in enumerate(chain):
-            try:
-                if not self._tree.isExpanded(i):
-                    continue
-                top = self._tree.visualRect(i).top()
-            except RuntimeError:
-                continue
-            # 已吸顶的行用宽松阈值（难退出），新行用严格阈值（难进入）
-            threshold = base + slack if i in old_rows else base - slack
-            if top < threshold:
-                kept.append(i)
-                continue
-            # ★ 兄弟接替：新行还没完全滚出，但同深度的旧行（上一层的目录）
-            #   已经整行滚出视口。此时直接丢掉旧行会让条高掉一整行再补回来
-            #   （实测 d0/a → d0/b 切换瞬间 34→17→34，用户感受为抖动）。
-            #   旧行继续站到新行接手为止；向上滚回时旧行会重新进入视口
-            #   （top + row_h > 0），自然不满足而退出，不会滞留。
-            if depth < len(old_rows):
-                prev = old_rows[depth]
-                try:
-                    if self._tree.isExpanded(prev) and (
-                        self._tree.visualRect(prev).top() + row_h <= 0
-                    ):
-                        kept.append(prev)
-                except RuntimeError:
-                    pass
-        if len(kept) > limit:
-            kept = kept[-limit:]  # 截断保留离内容最近的深几层
-        return kept
+        for count in range(1, limit + 1):
+            # 假设已占 count 行，检查其下首行是否仍在对应子树内。
+            y = count * row_h - height
+            chain = self._ancestors_at(y, row_h, limit)
+            if len(chain) < count:
+                break
+            rows = chain[:count]
+        return rows
 
-    def _top_index(self) -> QModelIndex:
-        """视口顶部第一行"""
-        vp_h = self._vp.height() if self._vp is not None else 0
-        for dy in range(0, max(1, vp_h)):
-            idx = self._tree.indexAt(QPoint(2, dy))
-            if idx.isValid():
-                return idx
-        return QModelIndex()
+    def _ancestors_at(self, y: int, row_h: int, limit: int) -> List[QModelIndex]:
+        """按候选列表首行找祖先。只取最近的几层，最后恢复浅到深的顺序。"""
+        cur = self._tree.indexAt(QPoint(2, y))
+        slack = max(2, row_h // 3)
+        chain = []
+        while cur.isValid() and len(chain) < limit:
+            if cur.data(FileTreeModel.COL_IS_DIR) and self._tree.isExpanded(cur):
+                bottom = self._tree.visualRect(cur).top() + row_h
+                threshold = y + (slack if cur in self._rows else -slack)
+                # 新增一行需要目录已滚出该行的顶部。进出阈值错开，吸收小幅滚动。
+                if bottom < threshold - row_h:
+                    chain.append(cur)
+                elif cur.row() > 0:
+                    # 同级交接不需要新增占位。回滚时上一个目录已不在旧吸顶行中，
+                    # 从模型取相邻的展开目录，避免切换时出现一行空隙。
+                    prev = cur.sibling(cur.row() - 1, 0)
+                    if prev.data(FileTreeModel.COL_IS_DIR) and self._tree.isExpanded(prev):
+                        chain.append(cur if bottom < threshold else prev)
+            cur = cur.parent()
+        chain.reverse()
+        return chain
 
     def _measure_row_height(self) -> int:
         """取真实行高（高 DPI / 自定义字号下不能写死）"""

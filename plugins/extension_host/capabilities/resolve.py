@@ -130,7 +130,9 @@ def note_host(plugin: str, host: Any) -> None:
                     if bound is window:
                         forget_host(name, window)
 
-            host.destroyed.connect(on_destroyed)
+            from ..dependencies import dispatch
+
+            dispatch.watch_destroyed(host, on_destroyed)
             _observed_hosts.add(host)
         except AttributeError, TypeError, RuntimeError:
             pass

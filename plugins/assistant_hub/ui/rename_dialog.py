@@ -65,7 +65,6 @@ class RenameDialog(MaskDialogBase):
             LineEdit:focus {{ border-color: {Colors.INFO}; }}
         """
         )
-        self._input.returnPressed.connect(self._accept)
         v.addWidget(self._input)
 
         btns = QHBoxLayout()
@@ -91,6 +90,8 @@ class RenameDialog(MaskDialogBase):
         confirm.setFixedHeight(32)
         confirm.setCursor(Qt.PointingHandCursor)
         confirm.setDefault(True)
+        confirm.setEnabled(bool(default.strip()))
+        self._input.textChanged.connect(lambda text: confirm.setEnabled(bool(text.strip())))
         confirm.setStyleSheet(
             f"""
             QPushButton {{
@@ -102,7 +103,7 @@ class RenameDialog(MaskDialogBase):
                 {get_font_family_css()} {font_size_css(12)}
                 font-weight: 600;
             }}
-            QPushButton:hover {{ background: {Colors.TEXT_ACCENT}; }}
+            QPushButton:disabled {{ background: {Colors.HOVER_BG}; color: {Colors.TEXT_MUTED}; }}
         """
         )
         confirm.clicked.connect(self._accept)

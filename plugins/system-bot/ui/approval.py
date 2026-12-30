@@ -27,6 +27,11 @@ class Approval(QWidget):
         self.title = title
         top.addWidget(title, 1)
         self.update_count(count)
+        label = "全员转为仅对话" if "members" in self.c.current else "转为仅对话"
+        self.chat_only = QPushButton(label)
+        self.chat_only.setToolTip("拒绝本轮所有待处理请求，所有成员根据已有结果继续回答。已经开始的操作不会撤销。")
+        self.chat_only.clicked.connect(self.switch_to_chat)
+        top.addWidget(self.chat_only)
         stop = QPushButton("停止任务")
         stop.setObjectName("stopTask")
         stop.clicked.connect(self.stop)
@@ -42,13 +47,33 @@ class Approval(QWidget):
         self.detail.setTabChangesFocus(True)
         self.detail.setFixedHeight(94 if request.get("readScope") is None else 62)
         layout.addWidget(self.detail)
+        terminal = request.get("terminal")
+        if terminal:
+            hint = QLabel(
+                "仅当前成员本轮。允许终端后，后续命令可直接执行脚本、联网或改写目录外的文件。"
+                if terminal == "allow"
+                else "此命令需要单独确认。本轮停用终端后，当前成员仍可使用其他已启用的工具。"
+            )
+            hint.setObjectName("terminalHint")
+            hint.setWordWrap(True)
+            layout.addWidget(hint)
         bottom = QHBoxLayout()
         bottom.setSpacing(6)
         layout.addLayout(bottom)
         self.deny = QPushButton("拒绝")
         self.deny.clicked.connect(lambda: self.decide(False))
         bottom.addWidget(self.deny)
+        self.terminal_off = QPushButton("本轮停用终端", panel)
+        self.terminal_off.setToolTip("拒绝本次命令，当前成员本轮不再调用终端，其他工具不受影响。")
+        self.terminal_off.clicked.connect(lambda: self.decide("terminal-off"))
+        bottom.addWidget(self.terminal_off)
+        self.terminal_off.setVisible(bool(terminal))
         bottom.addStretch()
+        self.terminal = QPushButton("本轮允许终端", panel)
+        self.terminal.setToolTip("仅当前成员本次任务。命令可读写文件和联网，结果会发送给模型。")
+        self.terminal.clicked.connect(lambda: self.decide("terminal-task"))
+        bottom.addWidget(self.terminal)
+        self.terminal.setVisible(terminal == "allow")
         self.read = QPushButton("本轮允许只读", panel)
         self.read.setToolTip("仅当前成员本次任务，可列目录、扫描仓库、读取文件和简单匹配。结果会发送给模型。")
         self.read.clicked.connect(lambda: self.decide("read-task"))
@@ -59,7 +84,7 @@ class Approval(QWidget):
         self.once.setObjectName("allowOnce")
         self.once.clicked.connect(lambda: self.decide(True))
         bottom.addWidget(self.once)
-        for button in (self.read, self.deny, self.once, stop):
+        for button in (self.read, self.deny, self.once, self.terminal, self.terminal_off, self.chat_only, stop):
             button.setCursor(Qt.CursorShape.PointingHandCursor)
             button.setAutoDefault(False)
         self.recolor(parent._appearance)
@@ -74,6 +99,7 @@ class Approval(QWidget):
         self.setStyleSheet(f"""
             QFrame#botApproval {{background:{p["card"]}; border:1px solid {p["border"]}; border-radius:15px}}
             QLabel#approvalTitle {{color:{p["text"]}; font-size:14px; font-weight:600; background:transparent}}
+            QLabel#terminalHint {{color:{p["text"]}; font-size:12px; background:transparent}}
             QPlainTextEdit {{background:{p["bg"]}; color:{p["text"]}; font-size:13px;
                 border:none; padding:3px 6px; border-radius:7px}}
             QScrollBar:vertical {{background:transparent; width:6px; margin:0}}
@@ -96,8 +122,19 @@ class Approval(QWidget):
         )
 
     def decide(self, value):
-        if self.current() and (value != "read-task" or self.request.get("readScope") is not None):
-            self.c.answer(self.key, self.request, value)
+        if not self.current():
+            return
+        if value == "read-task" and self.request.get("readScope") is None:
+            return
+        if value == "terminal-task" and self.request.get("terminal") != "allow":
+            return
+        if value == "terminal-off" and not self.request.get("terminal"):
+            return
+        self.c.answer(self.key, self.request, value)
+
+    def switch_to_chat(self):
+        if self.current():
+            self.c.switch_to_chat(self.key)
 
     def stop(self):
         if self.current():

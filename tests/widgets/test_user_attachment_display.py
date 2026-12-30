@@ -113,8 +113,9 @@ def test_inline_attachment_renders_as_pill(qtbot, tmp_path):
             it += 1
         block = block.next()
     assert pills == [path]
-    # 气泡里胶囊文件名最大宽度放宽（输入框 148px）
-    assert card.viewer._mention_object._MAX_TEXT_WIDTH > FileMentionObject._MAX_TEXT_WIDTH
+    # 输入框默认完整显示文件名（不设上限），气泡仍限制宽度避免顶开排版
+    assert FileMentionObject()._MAX_TEXT_WIDTH is None
+    assert card.viewer._mention_object._MAX_TEXT_WIDTH == PlainTextViewer.MENTION_MAX_TEXT_WIDTH
     # 选中复制：胶囊展开为文件名，不留 U+FFFC
     cursor = card.viewer.text_edit.textCursor()
     cursor.select(QTextCursor.Document)
@@ -132,7 +133,13 @@ def test_mixed_images_decode_failure_and_wrap(qtbot, tmp_path):
     card = _card(qtbot, "看下", paths, "看下\n" + "\n".join(paths), paths[:2])
     qtbot.waitUntil(lambda: not card._thumbnail_jobs, timeout=5000)
     assert card.viewer.get_plain_text() == "看下"
-    assert card._image_strip_lay.count() == 2
+    # 流式布局只包含图片，损坏的图片仍走下方文件标签。
+    layout = card._image_strip_lay
+    assert layout is not None and layout.count() == 1
+    item = layout.itemAt(0)
+    assert item is not None
+    thumb = item.widget()
+    assert thumb is not None and thumb.toolTip() == paths[0]
     assert {c.toolTip() for c in card._file_chips} == set(paths[1:])
     card.resize(285, 360)
     qtbot.wait(30)
@@ -215,3 +222,42 @@ def test_sent_reflow(qtbot, tmp_path, monkeypatch):
             label = chip._label
             assert label.text().startswith(f"元素 {i}")
             assert label.fontMetrics().horizontalAdvance(label.text()) <= label.contentsRect().width()
+
+
+def test_file_links_keep_unreferenced_attachments_and_ignore_drag(qapp, qtbot, tmp_path):
+    from PyQt5.QtCore import QEvent, QPoint, QPointF
+    from PyQt5.QtGui import QMouseEvent
+
+    folder = str(tmp_path / "nox_controller") + "/"
+    extra = str(tmp_path / "记录.md")
+    raw = "核对 [[nox_controller]] 目录"
+    card = _card(qtbot, raw, [folder, extra], raw.replace("[[nox_controller]]", folder))
+    assert [chip.filepath for chip in card._file_chips] == [extra]
+    assert isinstance(card.viewer, PlainTextViewer)
+    assert card.viewer.get_plain_text() == "核对 nox_controller 目录"
+    opened = []
+    card._on_open_file_requested = opened.append
+    edit = card.viewer.text_edit
+    assert edit is not None
+    view, doc = edit.viewport(), edit.document()
+    assert doc is not None and view is not None
+    rect = edit.cursorRect(doc.find(chr(65532)))
+    hit = QPoint(rect.x() - 4, rect.center().y())
+    qtbot.mouseClick(view, Qt.MouseButton.LeftButton, pos=hit)
+    assert opened == [str(tmp_path / "nox_controller")]
+    qtbot.mouseClick(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ShiftModifier, pos=hit)
+    qtbot.mousePress(view, Qt.MouseButton.LeftButton, pos=hit)
+    end = QPoint(5, hit.y())
+    drag = QMouseEvent(
+        QEvent.Type.MouseMove,
+        QPointF(end),
+        Qt.MouseButton.NoButton,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    qapp.sendEvent(view, drag)
+    qtbot.mouseRelease(view, Qt.MouseButton.LeftButton, pos=end)
+    assert len(opened) == 1 and edit.textCursor().hasSelection()
+    card.viewer._copy_to_clipboard()
+    clipboard = QApplication.clipboard()
+    assert clipboard is not None and clipboard.text() == "核对 nox_controller"

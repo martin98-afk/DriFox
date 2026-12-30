@@ -17,6 +17,7 @@
   "capabilities": [
     "model.enumerate",
     "provider.list",
+    "session.invalidate",
     "service.conversation_engine:action_queue",
     "service.conversation_engine:activity",
     "service.conversation_engine:activity_feed",
@@ -29,7 +30,7 @@
     "service.conversation_engine:command_parser",
     "service.conversation_engine:commands",
     "service.conversation_engine:context_activity",
-    "service.conversation_engine:context_policy_registry",
+    "service.conversation_engine:context_editor",
     "service.conversation_engine:conversation_activity",
     "service.conversation_engine:hook_events",
     "service.conversation_engine:memory",
@@ -42,11 +43,10 @@
     "service.conversation_engine:model_metadata",
     "service.conversation_engine:model_refresh",
     "service.conversation_engine:model_selection",
-    "service.conversation_engine:pipeline",
     "service.conversation_engine:protocol_dispatch",
     "service.conversation_engine:provider_models",
     "service.conversation_engine:provider_profiles",
-    "service.conversation_engine:provider_registry",
+    "service.conversation_engine:provider_catalog",
     "service.conversation_engine:provider_save_plan",
     "service.conversation_engine:run_events",
     "service.conversation_engine:selector_data",
@@ -55,21 +55,24 @@
     "service.conversation_engine:session_hooks",
     "service.conversation_engine:session_state",
     "service.conversation_engine:session_subscribe",
-    "service.conversation_engine:subagent_executor_registry",
-    "service.conversation_engine:transport_registry",
+    "service.conversation_engine:register_executor",
+    "service.conversation_engine:remove_executors",
+    "service.conversation_engine:transport_choices",
     "service.extension_host:bind_imports",
     "service.extension_host:builtin_reloaders",
     "service.extension_host:capabilities",
     "service.extension_host:component_items",
-    "service.extension_host:components",
-    "service.extension_host:host",
-    "service.extension_host:host_service",
+    "service.extension_host:desktop_runtime",
+    "service.extension_host:component_switches",
+    "service.extension_host:ui_control",
     "service.extension_host:inspect",
-    "service.extension_host:manager",
-    "service.extension_host:plugin_config_registry",
+    "service.extension_host:ui_catalog",
+    "service.extension_host:mcp_sources",
+    "service.extension_host:ui_sources",
+    "service.extension_host:ui_startup",
+    "service.extension_host:config_schemas",
     "service.extension_host:plugin_config_store",
     "service.extension_host:plugin_display",
-    "service.extension_host:plugin_management",
     "service.extension_host:tool_preflight",
     "service.foundation:ca_bundle",
     "service.foundation:config_items",
@@ -117,6 +120,7 @@
     "service.session_storage:active",
     "service.session_storage:history",
     "service.session_storage:history_manager",
+    "service.session_storage:image_utils",
     "service.session_storage:session_auto_archive",
     "service.session_storage:session_files",
     "service.session_storage:session_preview",
@@ -127,12 +131,12 @@
     "service.system-subagent:subagent_session",
     "service.tool_runtime:delivery_evidence",
     "service.tool_runtime:local_mcp_gateway",
-    "service.tool_runtime:lsp_manager",
+    "service.tool_runtime:lsp_settings",
     "service.tool_runtime:mcp",
     "service.tool_runtime:mcp_clients",
     "service.tool_runtime:mcp_lsp_safety",
     "service.tool_runtime:mcp_recovery",
-    "service.tool_runtime:plugin_tool_loader",
+    "service.tool_runtime:subscribe_reloads",
     "service.tool_runtime:registry",
     "service.tool_runtime:results",
     "service.tool_runtime:sandbox",
@@ -153,7 +157,7 @@
     "session.title.commit"
   ],
   "system_services": {
-    "modes": ["desktop", "ui-preview"],
+    "modes": ["desktop", "ui-preview", "zero-desktop"],
     "entries": {
       "desktop": "launch",
       "ui-preview": "preview"
@@ -400,6 +404,16 @@
       "ui.url.open": {
         "level": "medium",
         "summary": "使用系统浏览器打开 HTTP 或 HTTPS 链接",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "ui.provider.connect_local": {
+        "level": "high",
+        "summary": "为插件自身注册的本机服务商同步聊天模型，不覆盖手动连接或切换已有选择",
         "surfaces": [
           "ui"
         ],
@@ -734,7 +748,7 @@
       },
       "model.set": {
         "level": "high",
-        "summary": "设置窗口的供应商与模型（只改窗口实例态，不写全局默认；可按 window_id 定向指定窗口）",
+        "summary": "设置供应商与模型（可按 window_id 和 session_id 指定会话，不写全局默认）",
         "surfaces": [
           "ui"
         ]
@@ -809,6 +823,13 @@
           "ui"
         ]
       },
+      "project.workspace_dialog": {
+        "level": "medium",
+        "summary": "弹出当前项目的工作区设置，由用户选择并确认文件夹，不允许插件指定路径或更改项目名",
+        "surfaces": [
+          "ui"
+        ]
+      },
       "project.write": {
         "level": "high",
         "summary": "切换/新建/归档/导入导出项目与根目录绑定（破坏性，含团队广播）",
@@ -873,11 +894,15 @@
     ],
     "refresh": "refresh_views",
     "live_descriptors": ["PyQt5.QtCore:pyqtSignal"],
+    "live_cache_decorators": ["plugins.qt_frontend.utils.render_cache:render_cache"],
+    "live_enum_owners": ["PyQt5.QtCore:QEvent"],
     "live_type_bases": [
+      "PyQt5.QtCore:QObject",
       "PyQt5.QtWidgets:QWidget", "PyQt5.QtWidgets:QLabel", "PyQt5.QtWidgets:QPushButton",
       "PyQt5.QtWidgets:QToolButton", "PyQt5.QtWidgets:QCheckBox", "PyQt5.QtWidgets:QFrame"
     ],
     "implements": {
+      "frontend.desktop": "run_desktop",
       "frontend.plugins": "frontend_plugins",
       "frontend.appearance": "frontend_appearance",
       "frontend.identity": "identity",
@@ -894,12 +919,15 @@
       "frontend.mcp": "mcp_confirm_bar"
     }
   },
+  "reload_independent_modules": true,
   "reload_groups": {
     "isolated_views": ["loaders/isolated_ui.py", "loaders/_view_frame.py"],
     "context_usage": ["widgets/context_usage_ring.py", "widgets/context_usage_tooltip.py", "widgets/usage_feedback.py", "widgets/coding_plan_ring.py", "widgets/balance_display.py"],
     "composer": ["widgets/bottom_input_area.py", "widgets/stop_button.py", "widgets/composer_buttons.py", "widgets/modules/bottom_toolbar_module.py"],
-    "sidebar": ["widgets/tab_panel.py"]
+    "sidebar": ["widgets/tab_panel.py"],
+    "docking": ["widgets/cards/card_dock_handle.py"]
   },
+  "reload_independent_saves": ["docking", "isolated_views", "context_usage", "composer", "sidebar"],
   "reload_paths": {
     "capabilities": [
       "services"
@@ -970,6 +998,8 @@
     "frontend.py": [
       "services"
     ],
+    "plugin_places.py": ["services"],
+    "ui_services.py": ["services"],
     "live_preview.py": ["services"],
     "live_frontend.py": ["services"],
     "dispatch.py": [

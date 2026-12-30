@@ -151,7 +151,11 @@ _hidden_imports = [
     # 文件树以插件源码交付。Qt 原生框架不会自动带入视频输出的 Python 绑定。
     "PyQt5.QtMultimedia",
     "PyQt5.QtMultimediaWidgets",
-    *(["winpty"] if platform.system() == "Windows" else ["pty", "termios"]),
+    *(["winpty", "winsound"] if platform.system() == "Windows" else ["pty", "termios"]),
+    # 远程对话在独立设置页按需生成配对二维码。
+    "segno",
+    "tarfile",  # 远程对话按需校验并解包独立节点。
+    "PyQt5.QtSvg",
     # system 插件引用的第三方包
     "html2text",
     "bs4",

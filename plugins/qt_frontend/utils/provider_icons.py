@@ -34,9 +34,9 @@ def _provider_icon_path(provider_name: str) -> str:
            → 深色 icons/{icon}.svg → icons/{icon}.png → 空
     """
     try:
-        from ..dependencies import provider_registry
+        from ..dependencies import provider_catalog
 
-        p = provider_registry.ProviderRegistry.get_instance().get(provider_name)
+        p = provider_catalog.get(provider_name)
         if p is None or not p.icon:
             return ""
         base_dirs = [p.icon_dir_light, p.icon_dir] if _is_light_theme() else [p.icon_dir, p.icon_dir_light]
@@ -61,9 +61,9 @@ def get_provider_icon(provider_name: str) -> QIcon:
     （QIcon 原生支持 svg/png），无 QIconEngine 缓存复用问题。
     """
     try:
-        from ..dependencies import provider_registry
+        from ..dependencies import provider_catalog
 
-        p = provider_registry.ProviderRegistry.get_instance().get(provider_name)
+        p = provider_catalog.get(provider_name)
         if p is None:
             return QIcon()
         cache_key = f"{provider_name}:{p.icon}:{p.icon_dir}:{p.icon_dir_light}:{_is_light_theme()}"

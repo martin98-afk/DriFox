@@ -31,7 +31,7 @@ from ....utils.app_icon import AppIcon
 
 from loguru import logger
 
-from ....dependencies import plugin_config_registry
+from ....dependencies import config_schemas
 from .expand_height_mixin import DynamicHeightExpandCardMixin
 
 
@@ -52,7 +52,7 @@ class PluginConfigCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
 
     def __init__(self, plugin_name: str, parent=None):
         self._plugin_name = plugin_name
-        schema = plugin_config_registry.PluginConfigRegistry.get_instance().get(plugin_name)
+        schema = config_schemas.get(plugin_name)
         title_text = schema.title if schema else "插件配置"
         # 副标题：归属 + 字段数（不同插件的 schema.title 可能重名，归属是扫视关键）
         plugin_label = self._plugin_display_name()
@@ -87,9 +87,9 @@ class PluginConfigCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         主题图标缺失/读取失败时静默回退 AppIcon.SETTING。
         """
         try:
-            from ....dependencies import extensions_manager
+            from ....dependencies import plugin_catalog
 
-            pm = extensions_manager()
+            pm = plugin_catalog
             if not pm.is_initialized():
                 return None
             plugin = pm.get_plugin(self._plugin_name)
@@ -108,9 +108,9 @@ class PluginConfigCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         回退目录名，保证任何情况下副标题都有内容。
         """
         try:
-            from ....dependencies import extensions_manager
+            from ....dependencies import plugin_catalog
 
-            pm = extensions_manager()
+            pm = plugin_catalog
             if pm.is_initialized():
                 plugin = pm.get_plugin(self._plugin_name)
                 if plugin is not None:

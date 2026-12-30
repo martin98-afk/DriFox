@@ -10,6 +10,29 @@ from plugins.tool_runtime.toolkit.registry import ToolRegistry
 from tools.eol_guard import write_text_keep_eol
 
 
+def test_watcher_import_does_not_hold_the_ui_thread(plugin_reload_host, monkeypatch):
+    _, svc = plugin_reload_host
+    started, release = threading.Event(), threading.Event()
+    calls = []
+
+    def delayed_backend(prefixes):
+        calls.append(threading.current_thread())
+        started.set()
+        release.wait(2)
+        raise ImportError("模拟监听库不可用")
+
+    monkeypatch.setattr(svc, "_watch_backend", delayed_backend)
+    try:
+        svc._start_plugin_watcher()
+        assert started.wait(2)
+        assert calls == [svc._plugin_watcher_thread]
+        assert calls[0].is_alive() and calls[0] is not threading.main_thread()
+    finally:
+        release.set()
+        svc._stop_plugin_watcher()
+    assert not calls[0].is_alive()
+
+
 def test_native_watcher_updates_a_tool_without_an_extra_save(plugin_reload_host, monkeypatch, qtbot):
     pm, svc = plugin_reload_host
     name = "watch-live"
@@ -302,3 +325,122 @@ def test_exit_waits_for_compiler_cleanup_outside_gui_thread(plugin_reload_host):
         release.set()
         if joins and joins[0][0] is not threading.current_thread():
             joins[0][0].join(timeout=2)
+
+
+def test_watcher_recovers_after_native_failure_and_checks_gap(plugin_reload_host, monkeypatch, qtbot):
+    from drifox_zero.loaders import live_source
+
+    pm, svc = plugin_reload_host
+    root = pm._SYSTEM_PLUGIN_DIR / "events"
+    root.mkdir(parents=True, exist_ok=True)
+    file = root / "ui/view.py"
+    previous = root / "tools/probe.py"
+    started = threading.Event()
+    calls, scans, deliveries = [], [], []
+
+    def interrupted(*roots, stop_event, **kwargs):
+        calls.append(roots)
+        assert started.wait(3)
+        if len(calls) == 1:
+            yield {(2, str(previous))}
+            raise OSError("模拟原生监听句柄失效")
+        yield set()
+        yield {(2, str(previous))}
+        stop_event.wait(5)
+
+    def changes():
+        scans.append(1)
+        return set() if len(scans) == 1 else {file}
+
+    monkeypatch.setattr(watchfiles, "watch", interrupted)
+    monkeypatch.setattr(live_source, "track_sources", lambda: None)
+    monkeypatch.setattr(live_source, "missed_changes", changes)
+    monkeypatch.setattr(svc, "_dispatch_watcher_changes", lambda events, _: deliveries.append(set(events)))
+    svc._start_plugin_watcher()
+    try:
+        svc._watcher_baseline_until = 0
+        started.set()
+        qtbot.waitUntil(lambda: len(deliveries) == 3, timeout=5000)
+        assert deliveries == [{(2, str(path))} for path in (previous, file, previous)]
+        assert len(scans) == len(calls) == 2 and calls[0] == calls[1]
+    finally:
+        svc._stop_plugin_watcher()
+
+
+def test_watcher_replays_community_tool_saved_while_disconnected(plugin_reload_host, monkeypatch, qtbot):
+    from drifox_zero.loaders import live_source
+
+    pm, svc = plugin_reload_host
+    name = "gap-tool"
+    root = pm._SYSTEM_PLUGIN_DIR / name
+    manifest = root / ".drifox-plugin/plugin.json"
+    tool = root / "tools/probe.py"
+    ignored = root / "deps/vendor.py"
+    manifest.parent.mkdir(parents=True)
+    tool.parent.mkdir()
+    ignored.parent.mkdir()
+    write_text_keep_eol(manifest, '{"name":"gap-tool","api_version":2,"capabilities":[]}')
+    source = (
+        "def register(registry):\n"
+        "    registry.register('gap_probe', {'description': 'probe', 'parameters': "
+        "{'type': 'object', 'properties': {}}}, impl=lambda: VERSION, danger='safe')\n"
+    )
+    write_text_keep_eol(tool, source + "VERSION = 1\n")
+    registry = ToolRegistry()
+    watcher = plugin_tool_loader.PluginToolWatcher(registry, roots=[pm._SYSTEM_PLUGIN_DIR])
+    monkeypatch.setattr(plugin_tool_loader, "ensure_plugin_tool_watcher", lambda: watcher)
+    monkeypatch.setattr(live_source, "missed_changes", set)
+    active = threading.Event()
+    calls, batches = [], []
+    dispatch = svc._dispatch_watcher_changes
+
+    def observe(events, index):
+        batches.append(set(events))
+        dispatch(events, index)
+
+    def interrupted(*roots, stop_event, **kwargs):
+        calls.append(roots)
+        assert active.wait(3)
+        if len(calls) == 1:
+            yield set()
+            raise OSError("模拟社区插件保存前中断")
+        write_text_keep_eol(tool, source + "VERSION = 2\n")
+        write_text_keep_eol(ignored, "VERSION = 3\n")
+        yield set()
+        stop_event.wait(6)
+
+    monkeypatch.setattr(svc, "_dispatch_watcher_changes", observe)
+    monkeypatch.setattr(watchfiles, "watch", interrupted)
+    svc._watcher_suppress_refs = 0
+    svc._suppress_watcher_until = 0.0
+    try:
+        assert svc._do_single_reload(name, "tools")["tools"]
+        assert registry.get("gap_probe").impl() == 1
+        svc._start_plugin_watcher()
+        svc._watcher_baseline_until = 0
+        active.set()
+        qtbot.waitUntil(lambda: registry.get("gap_probe").impl() == 2, timeout=5000)
+        assert batches == [{(2, str(tool))}]
+    finally:
+        svc._stop_plugin_watcher()
+        watcher.unload_plugin(name)
+
+
+def test_watcher_repeated_open_failure_backs_off_until_cancelled():
+    from plugins.extension_host.host import _watch_batches
+
+    delays = []
+
+    class Stop:
+        def is_set(self):
+            return False
+
+        def wait(self, delay):
+            delays.append(delay)
+            return len(delays) == 8
+
+    def broken(*args, **kwargs):
+        raise OSError("暂时无法访问目录")
+
+    assert list(_watch_batches(broken, (), None, Stop())) == []
+    assert delays == [0.1, 0.2, 0.4, 0.8, 1.6, 3.2, 5.0, 5.0]

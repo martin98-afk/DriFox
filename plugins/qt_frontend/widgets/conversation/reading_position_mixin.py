@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import time
 
+from ..chat_viewport import reading_bounds
 from ..message_card import MessageCard
 
 
@@ -16,29 +17,41 @@ class ReadingPositionMixin:
         body = self.__dict__.get("chat_container")
         motion = self.__dict__.get("_history_motion")
         if (
-            motion and motion[1] > 0 and body is not None and body.__dict__.get("_frame_budget")
-            and getattr(body.__dict__.get("_servo_scroll_watch"), "_mixed_rows", 0)
-            and not self.__dict__.get("_jump_token") and not self.__dict__.get("_thumb_dragging")
+            motion
+            and motion[1] > 0
+            and body is not None
+            and body.__dict__.get("_frame_budget")
+            and not self.__dict__.get("_jump_token")
+            and not self.__dict__.get("_thumb_dragging")
         ):
             return body
 
     def _mixed_height_anchor(self):
         """落高和滚动共用已经选定的锚点，过期或已回收的卡交回默认算法。"""
         reading = self.__dict__.get("_viewport_reading_anchor")
-        if reading and (body := self._mixed_scroll_body()) is not None:
-            card = reading[0]
-            if self._is_widget_alive(card) and card.parentWidget() is body and card.isVisible():
-                return card
+        if not reading or self.__dict__.get("_jump_token") or self.__dict__.get("_thumb_dragging"):
+            return
+        # 普通滚轮和非混排历史没有 _history_motion。上翻时也要沿用阅读卡，
+        # 否则批量落高按顶部估高卡再定位一次，会撤销 rangeChanged 刚做的补偿。
+        body = self.__dict__.get("chat_container") if self.__dict__.get("_history_wheel_up") else self._mixed_scroll_body()
+        card = reading[0]
+        if body is not None and self._is_widget_alive(card) and card.parentWidget() is body and card.isVisible():
+            return card
 
     def _capture_scroll_reading_anchor(self, *, prefer_bottom: bool = False) -> None:
         """按当前滚动值维护锚点，优先复用视口卡片避免滚轮热路径全表扫描。"""
         bar = self.chat_scroll_area.verticalScrollBar()
-        top = bar.value()
-        bottom = top + self.chat_scroll_area.viewport().height()
+        origin = bar.value()
+        top, bottom = reading_bounds(self, origin)
         reading = self.__dict__.get("_viewport_reading_anchor")
         # 混排上滚优先稳住已经排完、仍在视口里的回复。刚进入上沿的
         # 估高卡可能继续缩短，不能把它的高度误差传给下面的可读文字。
-        if not prefer_bottom and top > 0 and (body := self._mixed_scroll_body()) is not None:
+        if (
+            not prefer_bottom
+            and origin > 0
+            and (body := self._mixed_scroll_body()) is not None
+            and getattr(body.__dict__.get("_servo_scroll_watch"), "_mixed_rows", 0)
+        ):
             for card in reversed(self.__dict__.get("_scroll_anchor_candidates") or ()):
                 if (
                     not self._is_widget_alive(card) or card.parentWidget() is not body
@@ -57,7 +70,7 @@ class ReadingPositionMixin:
                 if reading is None or reading[0] is not card:
                     self._forget_reading_offset()
                     card.installEventFilter(self)
-                self._viewport_reading_anchor = (card, card.y() - top)
+                self._viewport_reading_anchor = (card, card.y() - origin)
                 return
         if reading is not None:
             card = reading[0]
@@ -68,7 +81,7 @@ class ReadingPositionMixin:
                     and card.y() + card.height() > top
                     and card.y() < bottom
                 ):
-                    self._viewport_reading_anchor = (card, card.y() - top)
+                    self._viewport_reading_anchor = (card, card.y() - origin)
                     return
             except RuntimeError:
                 pass
@@ -85,7 +98,7 @@ class ReadingPositionMixin:
                     and card.y() + card.height() > top
                     and card.y() < bottom
                 ):
-                    self._viewport_reading_anchor = (card, card.y() - top)
+                    self._viewport_reading_anchor = (card, card.y() - origin)
                     card.installEventFilter(self)
                     return
             except RuntimeError:
@@ -118,8 +131,8 @@ class ReadingPositionMixin:
 
     def _viewport_reading_position(self):
         """按当前布局读取视口第一条消息及其相对上沿的偏移，含未拆开的占位。"""
-        top = self.chat_scroll_area.verticalScrollBar().value()
-        bottom = top + self.chat_scroll_area.viewport().height()
+        origin = self.chat_scroll_area.verticalScrollBar().value()
+        top, bottom = reading_bounds(self, origin)
         placeholders = {w: idx for idx, w in self._batch_placeholders.items()}
         for i in range(self.chat_layout.count()):
             widget = self.chat_layout.itemAt(i).widget()
@@ -141,7 +154,7 @@ class ReadingPositionMixin:
                     idx += row
                     y += row * step
             if isinstance(idx, int) and 0 <= idx < len(self._message_batch) and self._message_batch[idx]:
-                return idx, y - top
+                return idx, y - origin
 
     def _saved_session_reading_position(self, sid):
         position = self.__dict__.get("_session_reading_positions", {}).get(sid)

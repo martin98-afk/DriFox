@@ -11,6 +11,188 @@
 uv pip install ./drifox-zero
 ```
 
+## 用 Zero 开发一个产品
+
+安装后可使用 `zero` 或 `python -m drifox_zero`。不需要应用仓库、Qt 或用户插件目录。以下命令从空目录创建 TypeScript 数据服务、Python 组合入口和网页前端插件。先确认本机 Node.js 24+、PATH 和待执行的代码可信。
+
+```bash
+zero init stats --template typescript-data
+zero add report --use stats:summarize
+zero add panel --template frontend --use report:run
+zero inspect panel --with-deps --json
+zero check panel --with-deps --strict
+zero run panel --with-deps --use-path --args '[[1,2,3]]' --json
+zero types panel --with-deps --lang typescript > services.d.ts
+```
+
+一次调用应返回 `{"ok":true,"result":{"count":3,"sum":6,"min":1,"max":3}}`。每个插件都可以独立检查和替换。将下面的 JSON 保存为 `cases.json`。
+
+```json
+[{"operation":"request","args":[[1,2,3]],"expect":{"count":3,"sum":6,"min":1,"max":3}}]
+```
+
+```bash
+zero test panel --with-deps --use-path --cases cases.json --json
+zero dev panel request --with-deps --use-path --args '[[1,2,3]]' --json
+```
+
+`test` 会真实加载、核对注入、重载前置插件和入口、验证用例、关闭服务并检查残留。用例按顺序执行在同一实例上，失败报告给出操作和从 1 开始的编号。测试文件限 4 MiB。`dev` 使用同一个服务项目监视源码变化，按 Ctrl+C 退出。只在显式写出操作名时重放，勿重放有破坏性或外部副作用的请求。必需插件集合变化时请核对并重启。
+
+### 给 AI 开发助手的约定
+
+1. 先选择产品入口，再按可替换的职责划分服务。普通业务用 `zero init NAME --lang python|javascript|typescript|swift --action OP`。更多模板见 `zero init --help`。命令只新建目录，成功后会指出该编辑的文件。
+2. 重复 `--use NAME:OP` 会生成 Python 顺序调用代码，首项接收全部参数，之后每项接收上一步的单个返回值。并行、分支、状态或多参数映射可直接编辑组合插件的 `services/__init__.py`。保留精确授权、声明依赖和 `inject`，同时更新清单中的签名与示例。跨插件通过服务调用，避免直接导入。
+3. 用 `inspect DIR --with-deps --json` 获取所选服务的依赖和声明。用 `check DIR --strict` 先检查清单、能力和 Python 语法。两者不执行插件。JS、TS、Swift 实现的可运行性要用 `test` 和实际用例验证，类型检查仍由各语言工具完成。
+4. 将正常输入、边界输入和已修复的问题保存为回归用例。调用 `run DIR OP --args '[]' --json` 读取结果。只有一个精确导出时可省略 OP。`run --jsonl` 从标准输入逐行读取位置参数数组，保留实例和行号，一行最多 4 MiB。首个失败会结束进程。应用层可自行约定可恢复错误的返回结构。
+5. 读取退出码与 `ok`。先修复清单或授权，再看加载、调用、输出阶段。声明、实际发布、业务结果、真实宿主交互是四项不同的验证。试载不隔离操作系统权限，插件自身的 stderr 可能含业务信息。
+
+默认不运行同级目录里的其他插件。仅在可信项目使用 `--with-deps`，或通过 `--with-plugin DIR` 按顺序选择。没有默认的 PATH 查找授权。`--use-path` 只在本次执行中解析 Node.js 和 Swift。指定绝对路径可用 `--runtime` 或 `--runtime-for stats=/absolute/path/to/node`。解释器绑定到插件和运行时标识，不能指向插件自身。
+
+### 前端也由插件提供
+
+`--template frontend` 生成 `frontend/`、清单及 `request` 服务。可不绑定服务，或用单个 `--use` 绑定业务入口。`drifox_zero.frontend.mount` 在插件作用域里发布它。宿主负责创建窗口、原生权限、页面隔离和资源协议。引擎不导入 Electron 或任何图形库。
+
+| request 的位置参数 | 结果 |
+| --- | --- |
+| `[]` 或 `["@view"]` | 入口 HTML 和声明资源的内容摘要 |
+| `["@asset","style.css"]` | 声明文件的 MIME 与 Base64，适合映射到宿主的受限资源协议 |
+| `["@call", ...args]` | 向绑定的业务入口传参，省略 args 可调用无参服务 |
+| 其他参数 | 原样转发到同一精确服务，页面不能指定任意服务 ID |
+
+资源清单只允许 `frontend/` 下的单层普通文件名，拒绝链接、重复文件名和未声明资源。每个文件最多 2 MiB，合计最多 8 MiB，最多 128 项，视频等大文件应走宿主媒体通道。每次装载保存快照，资源改变参与版本计算。无法读取新资源时旧服务仍然可用。宿主可先验证新的页面和脚本再切换，关闭旧作用域会撤销服务句柄。
+
+开发工具也可以直接导入 `drifox_zero.dev` 的 `create_service`、`check_plugin`、`check_project`、`inspect_project`、`service_index`、`generate_types` 和 `smoke_test`。API 复用同一套模板和校验规则。
+
+## 从一个入口运行多语言项目
+
+[Pulse 请求回放台](examples/pulse/README.md) 提供可运行的四插件示例。TypeScript 清洗请求，Swift 计算分位数，两个 Python 服务负责判定异常和组合数据。运行示例需要本机 Node 和 Swift。独立引擎本身仍只需要 Python 标准库。
+
+```bash
+python drifox-zero/examples/pulse/replay.py --node "$(command -v node)" --swift "$(command -v swift)" --out pulse.html
+```
+
+用 `ServiceProject` 选择一个可信的目标目录，直接调用目标插件的操作。以下代码在已有的 asyncio 循环中运行。
+
+```python
+from drifox_zero import ServiceProject
+
+async def analyze(rows, node, swift):
+    runtimes = {("pulse-ingest", "node"): node, ("pulse-stats", "swift"): swift}
+    async with ServiceProject("drifox-zero/examples/pulse/pulse-report", runtimes=runtimes) as project:
+        return await project.call("analyze", rows)
+```
+
+- `drifox_zero.project.service_dependencies(path)` 仅读取清单并按依赖顺序给出必需的同级服务目录。只跟随 `dependencies.plugins` 中的必需项。可选插件、无关邻居和依赖目录链接不会被自动加载。版本不符、环和必需项缺失会在执行入口前报告。
+- `ServiceProject` 用异步目录管理器试载。每次 `await project.call("操作名", ...)` 使用当前代的操作。同步函数直接在调用线程执行。保存后调用 `await project.reload()`，返回变化的插件名元组。改变必需插件集合时核对后重新创建项目。退出上下文会等待资源清理。
+- `ServiceProject` 和 `PluginManager` 都接受 `runtimes`。键是插件名与清单运行时标识组成的元组，值是插件目录之外的可信可执行文件绝对路径。传入时按实例复制并绑定到该根目录，空字典拒绝所有外部运行时。省略时继续按 `DRIFOX_SERVICE_RUNTIMES` 逐目录检查。运行时授权不隔离插件对操作系统的访问。
+- DriFox 应用另有 [宿主开发命令](../docs/plugins/managed-extensions.md#不安装插件也能验证)。独立包不包含应用的 CLI、Qt 或示例目录。
+
+### 高频调用
+
+在 Python 插件激活时用 `fn = ctx["source:read"]` 保存本次注入的操作。独立宿主用 `fn = project.bind("read")`。同步服务可以直接 `fn(value)`，异步服务用 `await fn(value)`。绑定只省去反复查名，仍检查调用方、权限、服务代际和依赖。旧句柄在服务被替换或释放后失效。重载后重新绑定，或者始终用 `await project.call("read", value)` 跟随当前代。
+
+安装本地包后，运行 `python examples/bench_calls.py` 比较相同函数直接执行、持有句柄和按名称查找三条路径。每种输入预热后，交替测量 7 组各 20,000 次，输出每组平均耗时的中位数，单位为微秒。极短函数的权限检查可能超过计算本身。可在业务允许时用一次调用处理一组数据。
+
+### 可撤销的直接绑定
+
+Python 插件可用同一接口发布同步计算函数、通过 ctypes 取得的原生函数，以及内嵌 JavaScript 等运行时提供的可调用对象。引擎只依赖标准库。外部运行时和动态库由宿主或可信插件选择、加载和管理。固定参数、无需获知调用者身份且不会返回协程的同步服务适合 `direct`。
+
+```python
+from drifox_zero import Context, direct
+
+ctx = Context(name="prices")
+
+def empty():
+    pass
+
+def total(price, count):
+    return price * count
+
+stop = ctx.provide("total", direct(total))
+ctx.provide("ping", empty)
+calculate = ctx["prices:total"]
+assert calculate(50, 3) == 150
+stop()
+# 此后 calculate(50, 3) 抛出 PermissionError
+ctx.dispose()
+```
+
+普通的无参 Python 函数如果没有使用外部名字、闭包、嵌套代码或附加元数据，Zero 会自动为它选择直接绑定。带业务参数的服务由发布者显式声明。Python 函数保留固定形参和关键字调用，带默认值、可变参数、仅限关键字参数、异步函数和需要 `current_service_caller()` 的服务继续使用普通 `provide`。通过 `direct` 声明的函数在快速路径上不切换调用方上下文。不要用它进行基于调用方身份的授权，或返回需要延后复核的协程。
+
+以下示例需要宿主额外安装 `quickjs-ng`。函数在创建它的线程上同步执行。
+
+```python
+import quickjs
+from drifox_zero import Context, direct
+
+ctx = Context(name="math")
+runtime = quickjs.Context()
+multiply = runtime.eval("(a, b) => a * b")
+ctx.provide("multiply", direct(multiply, arity=2))
+assert ctx["math:multiply"](6, 7) == 42
+ctx.dispose()
+```
+
+其他运行时提供的可调用对象需要声明 0 到 64 个位置参数。原生库先按实际 ABI 配置参数和返回类型，再调用 `direct(library.total, arity=2)`。同进程代码共享宿主权限、线程和对象，适合可信模块。独立 Node、Swift 等 stdio 插件继续使用原有通信和进程管理流程，普通运行时授权不会自动变成进程内执行授权。
+
+绑定时核对权限、发布代际和传递依赖，调用时通过可撤销的函数引用执行原始实现。没有缓存业务结果。权限收窄、上游变化或作用域关闭时，已发出的引用切回普通校验路径，不能指向下一代。试载、运行时会话路由、绑定时存在回合快照或禁用了 GIL 时保留逐次检查。长循环应在本轮激活时取一次句柄，按名称查找、启动、跨进程往返及异步等待的时间单独计算。
+
+```bash
+python examples/bench_direct.py --check
+python examples/bench_direct.py --native --javascript --stdio --check
+```
+
+第二条命令需要 Unix 系统 C 编译器、`quickjs-ng` 和 Node。每项交替测量原始函数与通过 `ctx.inject` 获得的句柄，默认 31 组，每组 10 万次。中位数和 P95 均按各组平均耗时计算。`--check` 检查两项耗时比是否都不超过 2。单独输出未声明直接绑定的上下文服务和独立 Node 进程的往返耗时，这两项不计入同进程门槛。`--ordinary` 可以在没有 `direct` 接口的旧版本上复测同一套输入。
+
+### 在 Node 宿主执行已授权的纯函数
+
+此模式适用于可信、同步、无状态、耗时短的单文件函数。只能接收一个普通 JSON 值，不修改输入，不依赖进程环境、模块状态、文件或宿主 API。宿主和调用方共享引用，省去序列化和进程往返。模块会在宿主权限下运行，纯函数约定由开发者审核，**没有沙箱、独立超时或自动复制**。涉及鉴权、转换、日志、状态或其他副作用的中间步骤不得声明透明转发。需要这些语义的服务继续经 stdio 调用。
+
+1. 叶子插件照常声明 `service_process.stdio.runtime` 为 `node` 并发布操作。在清单顶层增加 `"node_local": {"double": "actions.mjs"}`。在 `services/actions.mjs` 中导出 `export function double(n) { return 2 * n }`。可用 Node 支持直接擦除类型的 `.mts`，上限 2 MiB。模块通过 data URL 加载，不使用相对导入。
+2. Python 入口须实际注入该服务。对于以下实现，授权操作是 `compute`。中间服务仅透传操作时使用 `@forward_local("service.client:run")`。引擎的 `frontend.mount` 已为绑定的业务入口声明转发，`@` 开头的宿主请求始终经原入口处理。
+
+```python
+from drifox_zero.node import local_action
+
+inject = ["service.math:double"]
+
+def apply(ctx):
+    double = ctx[inject[0]]
+
+    @local_action("compute", inject[0])
+    async def run(op, payload):
+        if op != "compute":
+            raise ValueError(op)
+        return await double(payload)
+
+    ctx.provide("run", run)
+```
+
+3. 使用 `zero run plugins/client --with-deps --runtime-for math=/absolute/path/to/node --jsonl --node-bindings` 启动专用子进程。用安装该包的 Python 执行 `from drifox_zero.node import BRIDGE` 取得随 wheel 分发的适配器路径。宿主自行保存审核后的完整链、文件名和 SHA-256。不要用启动时读取的文件自动给自身授权。
+
+```js
+const { connect } = require(bridgePath)
+const graph = connect(child, {
+  root: pluginsDirectory,
+  grants: {
+    compute: {
+      chain: ['service.client:run', 'service.math:double'],
+      file: 'actions.mjs', sha256: reviewedHash,
+    },
+  },
+})
+try {
+  const value = await graph.call('compute', 21)
+  console.log(value, graph.localRoutes())
+} finally {
+  graph.end()
+}
+```
+
+默认直接返回函数结果，执行失败时拒绝 Promise。如果分派器约定返回 `{success: true, value}` 或 `{success: false, error: 'ServiceError'}`，装饰器与授权须分别声明 `outcome=True`、`outcome: true`。本地执行失败不会重试。
+
+每个会话只绑定启动时的一代。引擎核对已发布的依赖和通过试载的代码快照，宿主另行核对审核摘要与实际加载字节。首条请求、尚有排队请求、未授权或版本不一致时沿用 JSONL。普通 `--jsonl` 不发送控制帧。会话关闭、进程退出或收到撤销通知时清空本地表。宿主主动撤权先调用 `graph.revoke()`，之后的请求仍通过原服务。更换插件或权限时建立新会话，关闭旧会话。需要逐次跨进程复核的服务请保留默认路径。
+
 ## 让两个插件通过服务协作
 
 ```python
@@ -305,6 +487,8 @@ macOS 的 CPython 原生 kqueue 循环在插件连续初始化、重启和清理
 普通方法更新不需要注册迁移钩子。需要保留运行状态时，可为类声明整数 `LIVE_SCHEMA`，用 `drifox_zero.live.LiveObject` 持有实例。共享写入用 `shared=True` 及 `invoke`。同一类型更新时，受管对象先补齐构造器中新加、无条件且唯一赋值的字面量字段；复杂资源可由 `migrate_live(self, *, changes, undo)` 负责。用 `undo.callback` 注册回滚，`undo.after_commit` 只做提交后清理。可选的 `validate_live(self)` 与迁移钩子都须同步返回 `True`。变更方法直接读取的新字段仍缺失时，事务拒绝发布。检查不扫描未登记的实例，也不推断条件初始化、动态属性或外部副作用。
 
 显式变更 `LIVE_SCHEMA` 走 `dump_live()` / `restore_live(version, data)` 的整类交接。宿主也可通过 `system_services.refresh` 获取 `(changes, undo)`，用 `change.previous_type` 定位自己管理的旧实例。若需让新描述符触发自动换类，用 `live_type_bases` 和 `live_descriptors` 分别登记已加载的直接基类和描述符类型，格式为 `模块:类型`。只给受信类型声明此权限。服务提供者可用 `live_service_descriptors` 登记 `服务名.成员名`，用于原类已存在同类型描述符的无参声明。
+
+随包清单的 `system_services.live_enum_owners` 可登记已加载的原生枚举外层类型，格式为 `模块:类型`。仅从该类型字典核对嵌套类型与成员。`live_cache_decorators` 可登记同插件内受信的同步缓存工厂，格式为 `模块:函数`，接受整型关键字参数 `maxsize` 和 `max_bytes`。工厂应返回保留 `__wrapped__`、提供 `cache_clear()` 的包装函数。工厂在更新时会执行，只登记无外部副作用的实现。标准库 `lru_cache(maxsize=...)` 无需登记。新缓存装饰器仅适用于模块级普通函数，上限分别为 65,536 条和 64 MiB。已有私有函数加上缓存后，原来的直接引用仍调用原位更新过的函数，重新查询模块属性可使用新缓存。
 
 `drifox_zero.loaders.live_source.reload_status(name)` 在提交成功后给出 `methods_replaced`、`fields_migrated`、`instances_checked`、`instances_rebuilt` 和 `signals_connected`。计数只包含引擎和适配器明确记录的操作，不包含自定义代码内部的动作。`validation=not_applicable` 表示没有实例检查或重建。失败查看 `stage`、`reason`、`file` 和 `symbol`。
 

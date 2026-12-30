@@ -87,7 +87,10 @@ def test_reading_position_restored_after_background_stream_growth(flow):
         w = mw.chat_layout.itemAt(i).widget()
         if isinstance(w, MessageCard) and getattr(w, "role", "") == "assistant":
             last_card = w
-    assert last_card is not None and last_card.height() > 500
+    # Servo 冷启动时先给出 40 px 的网页占位。等同一条末尾回复排版完成，
+    # 再模拟用户滚入正文，避免把占位高度当成可供阅读的文档。
+    assert last_card is not None and last_card._message_index == len(msgs) - 1
+    qtbot.waitUntil(lambda: last_card.height() > 500, timeout=5000)
     bar = mw.chat_scroll_area.verticalScrollBar()
     y_card = last_card.mapTo(mw.chat_container, last_card.rect().topLeft()).y()
     target = max(0, min(y_card + 100, bar.maximum() - 500))
@@ -289,8 +292,11 @@ def test_visible_questions_load_without_scrolling(flow, monkeypatch, stage):
     if switch_away:
         # 分别在仍是占位、已建卡但正文尚未渲染时切走。
         if stage == "queued":
-            qtbot.waitUntil(lambda: bool(mw._batch_cards[1]))
-            assert mw._batch_cards[1][0] in mw._pending_lazy_cards
+            # 尾批的定时器已经启动。暂停下一批的唤醒，避免在 waitUntil 两次采样之间渲染完。
+            with monkeypatch.context() as patch:
+                patch.setattr(mw._lazy_batch_timer, "start", lambda delay: None)
+                qtbot.waitUntil(lambda: bool(mw._batch_cards[1]))
+                assert mw._batch_cards[1][0] in mw._pending_lazy_cards
         session = mw.session_manager.get_current_session()
         engine, _ = _start_running_session(flow, session, sid)
         mw._switch_to_session_by_id("ui-questions-b")

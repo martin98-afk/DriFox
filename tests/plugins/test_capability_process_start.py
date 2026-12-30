@@ -377,3 +377,52 @@ def test_confirmation_fails_closed_without_a_frontend(monkeypatch):
 
     monkeypatch.setattr("plugins.tool_runtime.dependencies.confirm_process", None)
     assert not _confirm_dialog("test", ["executable"], "")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX 独立进程组")
+def test_exit_reaps_plugin_descendant_without_touching_unrelated_child(tmp_path):
+    import psutil
+
+    from plugins.tool_runtime.capabilities.process_registry import ProcessRegistry
+
+    marker = tmp_path / "grandchild"
+    unrelated = subprocess.Popen(_sleep_cmd(15))
+    script = (
+        "import pathlib,subprocess,sys,time;"
+        "child=subprocess.Popen([sys.executable,'-c','import time;time.sleep(15)']);"
+        "pathlib.Path(sys.argv[1]).write_text(str(child.pid));time.sleep(15)"
+    )
+    registry = ProcessRegistry.get_instance()
+    child = None
+    try:
+        info = _pool({"process.start"})["process.start"]([sys.executable, "-c", script, str(marker)])
+        deadline = time.monotonic() + 4
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        child = psutil.Process(int(marker.read_text()))
+        assert registry.kill_all() == 1
+        assert registry.kill_all() == 0
+        assert not psutil.pid_exists(info["pid"])
+        child.wait(timeout=1)
+        assert unrelated.poll() is None
+    finally:
+        if child and child.is_running():
+            child.kill()
+        unrelated.kill()
+        unrelated.wait()
+
+
+def test_shutdown_rejects_late_process_and_allows_host_restart():
+    from plugins.tool_runtime.capabilities.process_registry import ProcessRecord, ProcessRegistry
+
+    registry = ProcessRegistry.get_instance()
+    registry.shutdown()
+    with pytest.raises(RuntimeError, match="退出"):
+        registry.check_limit("probe")
+    with subprocess.Popen(_sleep_cmd(5)) as proc:
+        record = ProcessRecord("probe", "tool", proc.pid, "sleep", time.time(), proc)
+        with pytest.raises(RuntimeError, match="已回收"):
+            registry.register(record)
+        assert proc.poll() is not None
+    registry.reopen()
+    registry.check_limit("probe")

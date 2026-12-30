@@ -2,10 +2,11 @@
 
 from importlib import import_module
 
+import pytest
 from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt, QTimer
 from PyQt5.QtGui import QMouseEvent
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication, QDialog, QGraphicsDropShadowEffect, QWidget
+from PyQt5.QtWidgets import QApplication, QDialog, QGraphicsDropShadowEffect, QPushButton, QWidget
 
 from plugins.qt_frontend.qt import InfoBarIcon, MaskDialogBase, Theme
 
@@ -32,6 +33,96 @@ def test_cleaner_exec_uses_host_local_coordinates(qtbot):
     for target, mask, panel in snapshots:
         assert target == mask
         assert (panel.center() - mask.center()).manhattanLength() <= 2
+
+
+@pytest.mark.parametrize("target", ["是", "否", "确定", "遮罩"])
+def test_file_tree_mask_exec_with_native_sibling(qtbot, target):
+    """原生工作台已隐藏时，仍须从窗口分发点击。直接点按钮会绕过 Qt 的模态拦截。"""
+    cards = import_module("plugins.file-tree.ui.cards")
+    host = QWidget()
+    qtbot.addWidget(host)
+    host.resize(900, 600)
+    background = QPushButton("背景", host)
+    background.setGeometry(host.rect())
+    native = QWidget(host)
+    native.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
+    host.show()
+    native.hide()
+    clicks = []
+    background.clicked.connect(lambda: clicks.append("背景"))
+
+    def interact():
+        dialog = host.findChild(MaskDialogBase)
+        handle = dialog.windowHandle()
+        assert handle is not None
+        if target == "遮罩":
+            qtbot.mouseClick(handle, Qt.MouseButton.LeftButton, pos=QPoint(10, 10))
+            return
+        if target == "确定":
+            edit = dialog._edit
+            qtbot.mouseClick(handle, Qt.MouseButton.LeftButton, pos=edit.mapTo(dialog, edit.rect().center()))
+            qtbot.keyClick(handle, Qt.Key.Key_X)
+        button = next(b for b in dialog.findChildren(QPushButton) if b.text() == target)
+        button.clicked.connect(lambda: clicks.append(target))
+        qtbot.mouseClick(handle, Qt.MouseButton.LeftButton, pos=button.mapTo(dialog, button.rect().center()))
+
+    def abort():
+        clicks.append("超时")
+        QDialog.done(host.findChild(MaskDialogBase), QDialog.Rejected)
+
+    guard = QTimer(host)
+    guard.setSingleShot(True)
+    guard.timeout.connect(abort)
+    guard.start(1200)
+    QTimer.singleShot(50, interact)
+    if target == "确定":
+        result = cards._styled_input_dialog({}, "新建文件", parent_widget=host)
+        expected = ("x", True)
+    else:
+        result = cards._styled_message_box({}, cards.QMessageBox.Question, "确认", "继续？", parent_widget=host)
+        expected = cards.QMessageBox.Yes if target == "是" else cards.QMessageBox.No
+    guard.stop()
+    assert clicks == ([] if target == "遮罩" else [target])
+    assert result == expected
+
+
+def test_mask_exec_takes_keyboard_focus_from_background(qtbot):
+    from PyQt5.QtWidgets import QLineEdit
+
+    from plugins.qt_frontend.widgets.common_dialogs import ConfirmDialog
+
+    host = QWidget()
+    qtbot.addWidget(host)
+    host.resize(900, 600)
+    edit = QLineEdit(host)
+    edit.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
+    host.show()
+    edit.setFocus()
+    qtbot.waitUntil(edit.hasFocus)
+    dialog = ConfirmDialog("确认", "继续？", parent=host)
+
+    def escape():
+        qtbot.keyClick(host.windowHandle(), Qt.Key.Key_X)
+        qtbot.keyClick(host.windowHandle(), Qt.Key.Key_Escape)
+
+    guard = QTimer(host)
+    guard.setSingleShot(True)
+    guard.timeout.connect(dialog.accept)
+    guard.start(1200)
+    QTimer.singleShot(50, escape)
+    result = dialog.exec_()
+    guard.stop()
+    assert edit.text() == ""
+    assert result == QDialog.Rejected
+
+
+def test_standalone_mask_remains_modal(qtbot):
+    dialog = MaskDialogBase()
+    qtbot.addWidget(dialog)
+    dialog.resize(400, 240)
+    dialog.open()
+    assert QApplication.activeModalWidget() is dialog
+    dialog.hide()
 
 
 def test_mask_shadow_drag_and_close(qtbot):

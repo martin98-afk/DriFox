@@ -49,3 +49,15 @@
 运行以下离屏回归可以验证主线程在数据库迁移被阻塞时仍能处理定时事件，并覆盖失败重试、并发保存和中断恢复。
 
     QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/core/test_session_startup_migration.py -q
+
+## 桌面退出与会话恢复
+
+触发退出时先隐藏窗口和托盘。保存窗口会话后再注销窗口，等后台快照结束，按原顺序补交失败的记录和流式片段。最后提交 SQLite 并写入正常退出标记，再释放单实例锁。旧标记在打开数据库时消费，空闲页回收移到可中断的后台维护中。远程 MCP 关闭与这些步骤并行，所有远程连接共用 75 毫秒等待时间。本地进程单独回收。
+
+默认 SQLite 引擎的最后一次提交若被写锁阻塞，分别间隔 50 和 150 毫秒重试，避免为每条记录叠加数据库的 5 秒等待。仍失败时，退出码为 1，保留完整性检查。应用把未提交的会话记录或片段按会话写入数据目录下的 `pending-sessions/*.pending`，使用私有临时文件、刷盘和原子改名。重新打开数据库时，在同一事务内比对原会话版本和尾部片段编号再补交，成功后删除恢复文件。若版本已变化或无法核对，保留 `.conflict` 文件供核对，避免覆盖后续编辑。恢复文件含会话内容，应与数据库同等保护。磁盘耗尽或目录不可写可能导致备用写入也失败。
+
+针对锁库、多会话、残留子进程及界面隐藏顺序的回归可用以下命令运行。
+
+```bash
+QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/core/test_message_log.py tests/core/test_partial_reply_flush.py tests/core/test_mcp_shutdown.py tests/core/test_lsp_shutdown.py tests/plugins/test_capability_process_start.py tests/widgets/test_desktop_exit.py
+```

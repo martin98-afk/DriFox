@@ -93,12 +93,8 @@ def preload_openai_resources() -> None:
     多个 worker 线程（对话/子智能体/压缩/摘要）首次同时访问不同端点时，
     Python 3.14 的 import 锁会检测到循环等待并抛 deadlock。
 
-    本函数在启动早期（worker 线程创建前）一次性完成全部导入；
-    内部加锁保证即使被并发调用也只会执行一次。
-
-    ⚠️ 冷导入实测 4-5s（`import openai` 3.5s + `openai.resources` 1.9s），
-    同步调用会实打实阻塞调用方线程；因此只在首次构造 client 时调用，
-    不在启动期预导入（启动稳态不常驻 openai）。
+    桌面和交互终端在首次构造客户端时导入。已有输入的单次 CLI 请求可在组件发现期间
+    并发预加载，启动空窗口时不占用 SDK 常驻内存。两条路径使用同一把锁。
     """
     global _OPENAI_RESOURCES_LOADED
     if _OPENAI_RESOURCES_LOADED:
@@ -108,6 +104,8 @@ def preload_openai_resources() -> None:
             return
         import importlib
 
+        # SDK 本身不可用时保留重试机会，避免对每个端点重复尝试失败的根模块导入。
+        importlib.import_module("openai")
         for module_name in _OPENAI_RESOURCES_MODULES:
             try:
                 importlib.import_module(module_name)
@@ -138,10 +136,12 @@ def build_openai_client(api_key: str, base_url: str, timeout=None, extra_headers
     返回：
         openai.OpenAI 实例。api_key 为空时不发送 Authorization 头。
     """
+    from .model_http import LOCAL_MODEL_MOUNTS, instrument_client
+
+    # 预加载仍在进行时，先等待同一把锁，避免两个线程按相反顺序导入 SDK。
+    preload_openai_resources()
     from openai import OpenAI
 
-    # 兜底：构造 client 前确保 resources 子模块已加载（主线程已预导入时无开销）
-    preload_openai_resources()
     # 版本一致性自检（进程级一次）：插件 deps 带进第二份 httpx 时提前留痕
     _check_http_stack_hygiene()
 
@@ -159,8 +159,11 @@ def build_openai_client(api_key: str, base_url: str, timeout=None, extra_headers
             transport=_StripAuthTransport(),
             verify=system_ssl_context(),
         )
+    elif base_url and httpx.URL(base_url).host in {"localhost", "127.0.0.1", "::1"}:
+        from openai import DefaultHttpxClient
+
+        kwargs["http_client"] = DefaultHttpxClient(mounts=LOCAL_MODEL_MOUNTS)
     # 发送次数归调用方管理，SDK 不再套第二层重试。
-    from .model_http import instrument_client
 
     client = OpenAI(**kwargs, max_retries=0)
     instrument_client(client._client)

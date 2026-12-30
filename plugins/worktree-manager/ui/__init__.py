@@ -15,15 +15,19 @@ _PLUGIN_NAME = "worktree-manager"
 __all__ = ["WorktreeService", "register_ui"]
 
 
+def _create_page(parent=None):
+    from .worktree_page import SystemWorktreePage
+
+    return SystemWorktreePage(parent=parent)
+
+
 def register_ui(registry) -> None:
     try:
-        from .worktree_page import SystemWorktreePage
-
         registry.register_floating_card(
             plugin_name=_PLUGIN_NAME,
             card_id=_PLUGIN_NAME,
             title="工作树",
-            widget_class=SystemWorktreePage,
+            widget_class=_create_page,
             container="left",
             metadata={"sidebar_group": "custom"},
         )

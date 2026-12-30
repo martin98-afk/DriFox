@@ -8,10 +8,10 @@
 - "恢复"按钮(撤销图标)调用 controller.restore_user()
 """
 
-import time as _time
+from typing import NamedTuple
 
 from PyQt5 import sip
-from PyQt5.QtCore import Qt, pyqtSignal, QTimer
+from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 from PyQt5.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -25,10 +25,11 @@ from ....qt.controls import ComboBox, SwitchButton
 
 from ....dependencies import tools_tool_metadata, tools_registry
 from ....dependencies import tool_classifier
-from ....utils.design_tokens import Colors, font_size_css
+from ....utils.design_tokens import Colors, font_size_css, opaque_surface_color, readable_text_on
 from ....utils.appearance import get_font_family_css, get_icon
 from .system_card_frame import SystemCardFrame
 from ...elided_label import _ElidedLabel
+from ...inline_disclosure import DisclosureMotion, InlinePanelHeader
 
 OFF_BEHAVIOR_OPTIONS = [
     ("deny", "直接拒绝"),
@@ -41,24 +42,7 @@ MAX_TEMPLATE_VISIBLE_ITEMS = 8
 # 右上角下拉占位项：各工具关闭策略不一致时显示，仅作展示、不可选中
 MIXED_OPTION = ("__mixed__", "未统一")
 
-# ── 行/组样式常量模板（模块级：rebuild 中大量重复 setStyleSheet，
-#    模板化减少 Python 层重复字符串构造，QSS 规则与内联写法完全一致） ──
-_TRANSPARENT_STYLE = "background: transparent; border: none;"
-_TEXT_LABEL_STYLE = "color: {color}; background: transparent; border: none; {weight}{font_size} {font_family}"
-_SOURCE_TAG_STYLE = (
-    "background-color: {color}; color: white; "
-    "{font_size} {font_family} font-weight: bold; padding: 1px 6px; border-radius: 4px;"
-)
-_GROUP_FRAME_STYLE = """
-    QFrame {{
-        background: transparent;
-        border: 1px solid {border_color};
-        border-radius: 8px;
-    }}
-"""
-_GROUP_HEADER_STYLE = "background: {bg}; border: none; border-radius: 8px;"
-
-# 工具来源标签样式（参考 hook 配置卡片的 sourceLabel 色块风格）
+# 保留来源格式化函数的颜色返回值，面板中的标签按当前主题统一着色。
 # - builtin（内置）：灰色 #888
 # - system（系统插件）：红色 #e74c3c
 # - user（用户插件）：绿色 #2ecc71
@@ -88,6 +72,80 @@ def _format_source_label(source: str, plugin_root_kind: str = "") -> tuple:
     return color, _SOURCE_TAG_COLORS[kind][1]
 
 
+def _fit_policy_combo(combo, label):
+    # 预留左右内边距、边框与箭头。Qt 默认按拉丁字母估算，四个汉字仍可能被截断。
+    combo.ensurePolished()
+    combo.setMinimumWidth(combo.fontMetrics().horizontalAdvance(label) + 48)
+
+
+class _ToolDetails(NamedTuple):
+    """只保留展示值，热更新后不持有旧插件的实现或对象。"""
+
+    name: str
+    title: str
+    description: str
+    dangerous: bool
+    source: str
+    root_kind: str
+
+
+class _ToolGroup(QFrame):
+    def __init__(self, title, dangerous, parent):
+        super().__init__(parent)
+        self.setObjectName("toolGroup")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(1, 1, 1, 1)
+        layout.setSpacing(0)
+        self.header = InlinePanelHeader(title, "", self)
+        self.switch = SwitchButton(self.header)
+        self.switch.setAccessibleName(f"启用整组工具 {title}")
+        controls = self.header.layout()
+        assert isinstance(controls, QHBoxLayout)
+        controls.insertWidget(controls.indexOf(self.header.disclosure), self.switch)
+        layout.addWidget(self.header)
+        self.body = QWidget(self)
+        self.rows = QVBoxLayout(self.body)
+        self.rows.setContentsMargins(10, 4, 42, 8)
+        self.rows.setSpacing(3)
+        layout.addWidget(self.body)
+        self.names = []
+        self._summary = ""
+        self.dangerous = dangerous
+        self.expanded = dangerous
+        self.motion = DisclosureMotion(self.body, self.updateGeometry)
+        self.motion.progressChanged.connect(self.header.disclosure.set_progress)
+        self.header.clicked.connect(self.toggle)
+        self.set_expanded(dangerous, animate=False)
+
+    def toggle(self):
+        self.set_expanded(not self.expanded)
+
+    def set_expanded(self, expanded, *, animate=True):
+        self.expanded = expanded
+        self.header.set_expanded(expanded)
+        self.motion.set_expanded(expanded, animate=animate)
+
+    def sync(self, toggles):
+        count = sum(toggles.get(name, True) for name in self.names)
+        enabled = count == len(self.names)
+        if self.switch.isChecked() != enabled:
+            self.switch.blockSignals(True)
+            self.switch.setChecked(enabled)
+            self.switch.blockSignals(False)
+        summary = f"{count}/{len(self.names)} 已启用"
+        if self.dangerous:
+            summary += " · 含危险操作"
+        if summary != self._summary:
+            self._summary = summary
+            self.header.set_extra(summary)
+
+    def hideEvent(self, a0):
+        event = a0
+        if self.motion.toggling:
+            self.motion.set_expanded(self.expanded, animate=False)
+        super().hideEvent(event)
+
+
 class ToolControlCardContent(QWidget):
     """工具控制卡片内容 — 分组折叠 + 独立开关"""
 
@@ -102,8 +160,9 @@ class ToolControlCardContent(QWidget):
         self._controller = controller  # ToolPermissionController
         self._toggle_widgets: dict = {}
         self._policy_combos: dict = {}  # tool_name -> ComboBox(关闭策略,仅关闭时显示)
-        self._group_switches: dict = {}
-        self._group_labels: dict = {}  # group_name -> (QLabel, tool_names) 用于刷新"启用数/总数"
+        self._groups: dict[str, _ToolGroup] = {}
+        self._details: dict[str, _ToolDetails] = {}
+        self._rendered: dict[str, _ToolDetails] = {}
         self._built = False  # 首次 show_content 才构建,避免启动即耗 CPU
         self._rebuild_pending = False  # 合并同批 registry 变更,避免逐个排队全量重建
         self._queued_built = False  # 排队时刻的 _built 快照(重建与否据此判定)
@@ -250,7 +309,7 @@ class ToolControlCardContent(QWidget):
         agent_name = self._controller.get_active_agent_name() if self._controller else None
         enabled = sum(1 for v in toggles.values() if v)
         logger.debug(f"[ToolCard] togglesChanged: agent={agent_name}, enabled={enabled}/{len(toggles)}")
-        self._apply_toggles()
+        self._apply_toggles(toggles)
         # 向上层转发,触发主窗口工具栏按钮数字刷新
         self.togglesChanged.emit(toggles)
 
@@ -267,6 +326,7 @@ class ToolControlCardContent(QWidget):
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(0, 4, 0, 4)
         self._layout.setSpacing(8)
+        self._layout.addStretch()
 
     def _on_active_agent_changed(self):
         """智能体激活状态变化时,刷新开关为 agent 的 active 值"""
@@ -282,82 +342,106 @@ class ToolControlCardContent(QWidget):
         self._apply_toggles()
 
     def refresh_style(self):
-        """主题/字体变更时刷新样式
-
-        未构建时跳过；**隐藏时不全量重建**，仅标记 _needs_rebuild 延迟到下次
-        show_content——与 _do_rebuild 的隐藏延迟策略一致。主题切换会对所有
-        「显示过但当前隐藏」的卡片调用本方法，隐藏卡片全量重建（~200ms/张）
-        是主题切换卡顿的组成部分；可见才重建可消除。
-        """
         if not self._built:
             return
-        if self.isVisible():
-            self._rebuild()
-        else:
+        if not self.isVisible():
             self._needs_rebuild = True
+            return
+        self._apply_styles()
+
+    def _apply_styles(self):
+        Colors.refresh()
+        font = get_font_family_css()
+        badge_bg = opaque_surface_color(Colors.TEXT_ACCENT, 24, Colors.CONTENT_BG).name()
+        badge_ink = readable_text_on(badge_bg, Colors.TEXT_ACCENT, min_ratio=4.5)
+        danger = opaque_surface_color(Colors.REALTIME_ERROR, 190, Colors.TEXT_PRIMARY).name()
+        style = f"""
+            QFrame#toolGroup {{ border: 1px solid {Colors.BORDER}; border-radius: 8px; background: transparent; }}
+            QLabel#toolName, QLabel#dangerousTool, QLabel#toolDescription {{
+                color: {Colors.TEXT_PRIMARY}; background: transparent; border: none; {font_size_css(12)} {font}
+            }}
+            QLabel#dangerousTool {{ color: {danger}; font-weight: 600; }}
+            QLabel#toolDescription {{ color: {Colors.TEXT_SECONDARY}; {font_size_css(10)} }}
+            QLabel#toolSource {{
+                color: {badge_ink}; background: {badge_bg}; {font_size_css(10)} {font}
+                font-weight: 500; padding: 1px 6px; border-radius: 5px;
+            }}
+            QLabel#toolSource[userPlugin="true"] {{
+                color: {Colors.TEXT_PRIMARY}; background: {Colors.HOVER_BG};
+            }}
+        """
+        if self.styleSheet() == style:
+            return
+        self.setStyleSheet(style)
+        for group in self._groups.values():
+            group.header.refresh_style()
+        for combo in self._policy_combos.values():
+            _fit_policy_combo(combo, "直接拒绝")
+
+    @staticmethod
+    def _place(layout, index, widget):
+        item = layout.itemAt(index)
+        if item is None or item.widget() is not widget:
+            layout.removeWidget(widget)
+            layout.insertWidget(index, widget)
 
     def _rebuild(self):
-        """全量重建内容"""
-        from loguru import logger
+        """按工具名同步展示数据。保留现有折叠状态、焦点和未变化行的下拉框。"""
+        self._built = True
+        self._needs_rebuild = False
+        self._apply_styles()
+        # 先触发首次加载，再从同一份注册表分组快照读取展示信息。
+        all_tools = tool_classifier.get_all_tools()
+        toggles = tool_classifier.get_default_toggles(all_tools)
+        if self._controller:
+            toggles.update(self._controller.get_toggles())
+        groups = self._get_groups()
+        active = dict(groups)
+        if self._rendered != self._details:
+            self._close_all_combo_menus()
+            QToolTip.hideText()
+        for name, old in self._rendered.items():
+            if self._details.get(name) == old:
+                continue
+            row = self._toggle_widgets.pop(name).parentWidget()
+            self._policy_combos.pop(name, None)
+            row.parentWidget().layout().removeWidget(row)
+            row.hide()
+            row.deleteLater()
 
-        t0 = _time.monotonic()
-
-        self._built = True  # 标记已构建
-
-        # ★ 幽灵窗口防护：清空旧行前先关闭所有行内 ComboBox 下拉菜单，
-        # 并隐藏正在显示的原生 tooltip。
-        # 1) 销毁行之前隐藏下拉列表。
-        # 2) 原生 QToolTip（行内 label/switch 均 setToolTip）：悬停中的
-        #    tooltip 是 Windows 无边框原生窗口，rebuild 销毁其宿主控件时
-        #    tooltip 被强制中断，Windows 为其创建的 SysShadow 系统阴影
-        #    窗口可能残留「空白/半透明小窗一闪即逝」（实测确认）。
-        #    先 hideText 走正常隐藏路径，Windows 正常清理阴影。
-        self._close_all_combo_menus()
-        QToolTip.hideText()
-
-        # ★ 性能优化：重建期间冻结重绘，避免每 addWidget 触发一次布局/绘制
-        # （实测 30 行构建 125ms → 84ms，-33%）。构建完成后恢复并统一刷新。
-        updates_enabled = self.updatesEnabled()
-        self.setUpdatesEnabled(False)
-        try:
-            while self._layout.count():
-                item = self._layout.takeAt(0)
-                if item.widget():
-                    item.widget().deleteLater()
-            self._toggle_widgets.clear()
-            self._policy_combos.clear()
-            self._group_switches.clear()
-            self._group_labels.clear()
-
-            # 从 controller 获取当前生效的 toggles
-            if self._controller:
-                toggles = self._controller.get_toggles()
-                agent = self._controller.get_active_agent_name()
-                logger.debug(
-                    f"[ToolCard] _rebuild: agent={agent}, toggles_enabled={sum(1 for v in toggles.values() if v)}/{len(toggles)}"
-                )
-            else:
-                toggles = {}
-                logger.info("[ToolCard] _rebuild: controller=None!")
-
-            # 确保所有工具都在 toggles 中
-            all_tools = tool_classifier.get_all_tools()
-            defaults = tool_classifier.get_default_toggles(all_tools)
-            for name in all_tools:
-                if name not in toggles:
-                    toggles[name] = defaults[name]
-
-            # 按组构建（registry 动态分组，组内危险工具在前）
-            groups = self._get_groups()
-            for group_name, tool_names in groups:
-                self._build_group(group_name, tool_names, toggles)
-
-            self._layout.addStretch()
-        finally:
-            self.setUpdatesEnabled(updates_enabled)
-            self.update()
-
-        logger.debug(f"[ToolCard] _rebuild done: {(_time.monotonic() - t0) * 1000:.0f} ms, groups={len(groups)}")
+        for index, (title, names) in enumerate(groups):
+            dangerous = any(self._details[name].dangerous for name in names)
+            group = self._groups.get(title)
+            if group is None:
+                group = _ToolGroup(title, dangerous, self)
+                self._groups[title] = group
+                group.switch.checkedChanged.connect(lambda on, g=group: self._on_group_toggled(g.names, on))
+            elif dangerous and not group.dangerous:
+                # 插件新增危险操作时不能因旧的安全分组默认为折叠而藏起提示。
+                group.set_expanded(True, animate=False)
+            group.dangerous = dangerous
+            group.names = names
+            self._place(self._layout, index, group)
+            for position, name in enumerate(names):
+                switch = self._toggle_widgets.get(name)
+                if switch is None:
+                    row = self._build_tool_row(self._details[name], toggles, group.body)
+                else:
+                    row = switch.parentWidget()
+                self._place(group.rows, position, row)
+                if row.isHidden():
+                    row.show()
+            if self._controller is None:
+                group.sync(toggles)
+            group.motion.refresh_target()
+        # 先迁移跨组的行，再销毁已撤销的组。
+        for title in self._groups.keys() - active.keys():
+            group = self._groups.pop(title)
+            self._layout.removeWidget(group)
+            group.hide()
+            group.deleteLater()
+        self._rendered = self._details
+        self._apply_toggles(toggles)
 
     def _get_groups(self) -> list:
         """从 registry 动态聚合分组：[(group_name, [tool_name, ...]), ...]
@@ -381,14 +465,27 @@ class ToolControlCardContent(QWidget):
                 ),
             )
             self._groups_cache = [(g, [r.name for r in tools]) for g, tools in ordered]
+            self._details = {
+                r.name: _ToolDetails(
+                    r.name,
+                    r.display_cn_name or r.name,
+                    r.description,
+                    r.danger == tools_tool_metadata.DANGER_DANGEROUS,
+                    r.source,
+                    (r.metadata or {}).get("_plugin_root_kind", ""),
+                )
+                for _, tools in ordered
+                for r in tools
+            }
             self._groups_cache_version = version
         return self._groups_cache
 
-    def _apply_toggles(self):
+    def _apply_toggles(self, toggles=None):
         """轻量级更新所有开关状态,不全量重建 widget"""
         if not self._controller:
             return
-        toggles = self._controller.get_toggles()
+        if toggles is None:
+            toggles = self._controller.get_toggles()
 
         # 更新单个工具开关
         for tool_name, sw in self._toggle_widgets.items():
@@ -402,16 +499,16 @@ class ToolControlCardContent(QWidget):
         # 与行渲染/右上角"未统一"判定共用 get_active_tool_behavior_map,口径一致
         # ★ 懒创建配套：开启行无 combo（_policy_combos 缺失）；开关切为关闭时
         # 动态补建并插入行布局，切回开启时仅隐藏不销毁（保留下一次快速显示）。
-        policies_map = self._controller.get_active_tool_behavior_map()
+        policies_map = self._controller.get_active_tool_behavior_map() if not all(toggles.values()) else {}
         for tool_name, sw in self._toggle_widgets.items():
             enabled = toggles.get(tool_name, True)
             combo = self._policy_combos.get(tool_name)
             if not enabled:
+                policy = policies_map.get(tool_name, self._controller.get_behavior())
                 if combo is None:
-                    combo = self._create_policy_combo(tool_name, sw.parentWidget().layout(), sw)
+                    combo = self._create_policy_combo(tool_name, sw.parentWidget().layout(), sw, policy)
                 elif combo.isHidden():
                     combo.setVisible(True)
-                policy = policies_map.get(tool_name, self._controller.get_behavior())
                 idx = combo.findData(policy)
                 if idx >= 0 and idx != combo.currentIndex():
                     combo.blockSignals(True)
@@ -420,152 +517,37 @@ class ToolControlCardContent(QWidget):
             elif combo is not None and not combo.isHidden():
                 combo.setVisible(False)
 
-        # 更新整组开关 + 组标题"启用数/总数"
-        for group_name, tool_names in self._get_groups():
-            gs = self._group_switches.get(group_name)
-            if gs:
-                all_on = all(toggles.get(t, True) for t in tool_names)
-                if gs.isChecked() != all_on:
-                    gs.blockSignals(True)
-                    gs.setChecked(all_on)
-                    gs.blockSignals(False)
-            label_info = self._group_labels.get(group_name)
-            if label_info:
-                label, names = label_info
-                enabled_count = sum(1 for t in names if toggles.get(t, True))
-                new_text = f"{group_name} ({enabled_count}/{len(names)})"
-                if label.text() != new_text:
-                    label.setText(new_text)
+        for group in self._groups.values():
+            group.sync(toggles)
 
-    def _refresh_stats(self):
-        """仅刷新各整组开关状态(不全量重建)"""
-        if not self._controller:
-            return
-        toggles = self._controller.get_toggles()
-        for group_name, tool_names in self._get_groups():
-            gs = self._group_switches.get(group_name)
-            if gs:
-                all_on = all(toggles.get(t, True) for t in tool_names)
-                gs.blockSignals(True)
-                gs.setChecked(all_on)
-                gs.blockSignals(False)
-
-    def _build_group(self, group_name: str, tool_names: list, all_toggles: dict):
-        """构建一个工具组（组内危险工具数驱动配色）"""
-        Colors.refresh()
-        # 组内是否含危险工具：含 → 红系主题；全安全 → 绿系主题
-        has_danger = any(tools_registry().get_danger(t) == tools_tool_metadata.DANGER_DANGEROUS for t in tool_names)
-        border_color = "rgba(34,197,94,0.2)" if not has_danger else "rgba(255,80,80,0.2)"
-        header_bg = "rgba(34,197,94,0.06)" if not has_danger else "rgba(255,80,80,0.08)"
-
-        group = QFrame()
-        group.setStyleSheet(_GROUP_FRAME_STYLE.format(border_color=border_color))
-        group_layout = QVBoxLayout(group)
-        group_layout.setContentsMargins(0, 0, 0, 0)
-        group_layout.setSpacing(0)
-
-        # 组头
-        header = QWidget()
-        header.setStyleSheet(_GROUP_HEADER_STYLE.format(bg=header_bg))
-        header.setCursor(Qt.PointingHandCursor)
-        header_layout = QHBoxLayout(header)
-        header_layout.setContentsMargins(10, 8, 10, 8)
-
-        enabled_count = sum(1 for t in tool_names if all_toggles.get(t, True))
-        label = QLabel(f"{group_name} ({enabled_count}/{len(tool_names)})")
-        label.setStyleSheet(
-            _TEXT_LABEL_STYLE.format(
-                color=Colors.TEXT_PRIMARY,
-                weight="font-weight: 600; ",
-                font_size=font_size_css(12),
-                font_family=get_font_family_css(),
-            )
-        )
-        header_layout.addWidget(label)
-        header_layout.addStretch()
-        self._group_labels[group_name] = (label, list(tool_names))
-
-        # 整组开关
-        all_on = all(all_toggles.get(t, True) for t in tool_names)
-        group_switch = SwitchButton()
-        group_switch.setChecked(all_on)
-        header_layout.addWidget(group_switch)
-        header_layout.addSpacing(12)
-        self._group_switches[group_name] = group_switch
-
-        group_layout.addWidget(header)
-
-        # 折叠体
-        body = QWidget()
-        body.setStyleSheet(_TRANSPARENT_STYLE)
-        body_layout = QVBoxLayout(body)
-        body_layout.setContentsMargins(10, 6, 14, 8)
-        body_layout.setSpacing(3)
-
-        for tool_name in tool_names:
-            row = self._build_tool_row(tool_name, all_toggles)
-            body_layout.addWidget(row)
-
-        group_layout.addWidget(body)
-        self._layout.addWidget(group)
-
-        # 点击组头切换折叠
-        header.mousePressEvent = lambda e, b=body: b.setVisible(not b.isVisible())
-
-        # 整组开关连接
-        group_switch.checkedChanged.connect(lambda checked, names=tool_names: self._on_group_toggled(names, checked))
-
-        # 安全组默认折叠
-        if not has_danger:
-            body.setVisible(False)
-
-    def _build_tool_row(self, tool_name: str, all_toggles: dict) -> QWidget:
-        """构建单个工具行（中文名 + 来源标签 + 危险标记 + registry 描述）"""
-        row = QWidget()
-        row.setStyleSheet(_TRANSPARENT_STYLE)
+    def _build_tool_row(self, details: _ToolDetails, toggles: dict, parent) -> QWidget:
+        row = QWidget(parent)
         row_layout = QHBoxLayout(row)
         row_layout.setContentsMargins(0, 3, 0, 3)
         row_layout.setSpacing(8)
-
-        enabled = all_toggles.get(tool_name, True)
-
-        # 工具元数据（registry 驱动：中文名 / 描述 / 危险级别）
-        meta = tools_registry().get_meta(tool_name)
-        display_name = meta.get("cn_name") or tool_name
-        desc = meta.get("description", "")
-        is_danger = meta.get("danger") == tools_tool_metadata.DANGER_DANGEROUS
-        source = meta.get("source", "builtin")
-        # root_kind 经 plugin_tool_loader 写入 metadata（_plugin_root_kind），
-        # builtin 工具走 trusted 种子路径，无 metadata 时按 builtin 兜底。
-        reg = tools_registry().get(tool_name)
-        plugin_root_kind = (reg.metadata or {}).get("_plugin_root_kind", "") if reg is not None else ""
-
-        name_label = QLabel(display_name)
+        tool_name, display_name, desc, is_danger, source, plugin_root_kind = details
+        name_label = QLabel(row)
+        name_label.setTextFormat(Qt.TextFormat.PlainText)
+        name_label.setObjectName("dangerousTool" if is_danger else "toolName")
+        name_label.setText(f"⚠ {display_name}" if is_danger else display_name)
         if is_danger:
-            # 危险工具：名字加 🔥 标记 + 微红着色
-            name_label.setText(f"🔥 {display_name}")
-            name_label.setStyleSheet(
-                _TEXT_LABEL_STYLE.format(
-                    color="#ff6b6b", weight="", font_size=font_size_css(12), font_family=get_font_family_css()
-                )
-            )
             name_label.setToolTip(f"{display_name}（危险操作：{desc or '可能修改系统状态'}）")
         else:
-            name_label.setStyleSheet(
-                _TEXT_LABEL_STYLE.format(
-                    color=Colors.TEXT_PRIMARY, weight="", font_size=font_size_css(12), font_family=get_font_family_css()
-                )
-            )
             name_label.setToolTip(f"{display_name}（安全操作）")
 
-        # 来源标签（与 hook 配置卡片 sourceLabel 一致：彩色小色块 + 文字）
+        # 来源标签保留完整插件名提示，避免多个系统插件都只显示相同前缀。
         # 布局顺序：来源 tag → 工具名 → 描述
-        source_color, source_text = _format_source_label(source, plugin_root_kind)
-        source_label = QLabel(source_text)
-        source_label.setStyleSheet(
-            _SOURCE_TAG_STYLE.format(color=source_color, font_size=font_size_css(10), font_family=get_font_family_css())
-        )
-        source_label.setFixedHeight(18)
+        _, source_text = _format_source_label(source, plugin_root_kind)
+        if plugin_root_kind == "system" and source.startswith("plugin:system-"):
+            # 系统插件的前七个字符相同，优先保留能区分来源的部分。
+            short_name = source.removeprefix("plugin:system-")
+            source_text = short_name[:10] + ("…" if len(short_name) > 10 else "")
+        source_label = QLabel(source_text, row)
+        source_label.setTextFormat(Qt.TextFormat.PlainText)
+        source_label.setObjectName("toolSource")
+        source_label.setProperty("userPlugin", plugin_root_kind == "user")
+        source_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        source_label.setMinimumSize(76, 18)
         # tooltip 提示完整 plugin 名 + 描述
         if source.startswith("plugin:"):
             full_plugin = source[len("plugin:") :]
@@ -577,48 +559,32 @@ class ToolControlCardContent(QWidget):
 
         row_layout.addWidget(name_label)
 
-        desc_label = _ElidedLabel(desc)
-        desc_label.setStyleSheet(
-            _TEXT_LABEL_STYLE.format(
-                color=Colors.TEXT_SECONDARY, weight="", font_size=font_size_css(10), font_family=get_font_family_css()
-            )
-        )
+        desc_label = _ElidedLabel(desc, row)
+        desc_label.setObjectName("toolDescription")
         # stretch=1：吃掉 source/name 之后到 switch 之间的全部剩余水平空间，
         # 把开关推到行尾靠右对齐。_ElidedLabel 自身已设 SizePolicy.Ignored/Preferred，
         # 宽度完全由布局分配决定，正好配合 stretch=1 的"占满剩余"语义。
         row_layout.addWidget(desc_label, 1)
 
-        sw = SwitchButton()
-        sw.setChecked(enabled)
+        sw = SwitchButton(row)
+        sw.setAccessibleName(f"启用{display_name}" + ("（危险操作）" if is_danger else ""))
+        sw.setChecked(toggles.get(tool_name, True))
         row_layout.addWidget(sw)
         self._toggle_widgets[tool_name] = sw
 
         sw.checkedChanged.connect(lambda checked, name=tool_name: self._on_tool_toggled(name, checked))
 
-        # 关闭策略下拉(仅开关关闭时创建): ask=询问用户 / deny=直接拒绝
-        # ★ 懒创建优化：开启状态的工具不创建 ComboBox（34 工具全开时省
-        # 34 次 combo 创建 + 行布局项），_apply_toggles 在开关切为关闭时
-        # 动态补建（插入到 switch 前）、切回开启时仅隐藏不销毁。
-        # 策略取自 get_active_tool_behavior_map(与右上角"未统一"判定同源同口径)
-        if not enabled:
-            self._create_policy_combo(tool_name, row_layout, sw)
-
         return row
 
-    def _create_policy_combo(self, tool_name: str, row_layout: QHBoxLayout, sw: SwitchButton) -> ComboBox:
-        """创建工具行关闭策略下拉并插入行布局（switch 之前）
-
-        懒创建入口：_build_tool_row 仅关闭行创建；_apply_toggles 在开关
-        切换为关闭时动态补建。值口径与行渲染一致（get_active_tool_behavior_map）。
-        """
-        policy = self._controller.get_active_tool_behavior_map().get(tool_name, "deny") if self._controller else "deny"
-        policy_combo = ComboBox()
+    def _create_policy_combo(self, tool_name: str, row_layout: QHBoxLayout, sw: SwitchButton, policy: str) -> ComboBox:
+        """同一批只读取一份关闭策略，按需创建下拉框。"""
+        policy_combo = ComboBox(sw.parentWidget())
         for value, label in OFF_BEHAVIOR_OPTIONS:
             policy_combo.addItem(label, userData=value)
         idx = policy_combo.findData(policy)
         if idx >= 0:
             policy_combo.setCurrentIndex(idx)
-        policy_combo.setFixedWidth(110)  # 固定宽度,防止撑宽行布局
+        _fit_policy_combo(policy_combo, "直接拒绝")
         policy_combo.setToolTip("该工具关闭后：询问用户 / 直接拒绝")
         if sw is not None:
             row_layout.insertWidget(row_layout.indexOf(sw), policy_combo)
@@ -719,7 +685,7 @@ class ToolControlCardContent(QWidget):
     def hide_content(self):
         """卡片隐藏时关闭行内下拉菜单 + 隐藏原生 tooltip（幽灵窗口补漏）
 
-        用户开着 combo 菜单直接关卡片时，Qt.Popup 是独立顶层窗口、不随父
+        用户开着 combo 菜单直接关卡片时，Qt.WindowType.Popup 是独立顶层窗口、不随父
         widget 隐藏 → 下次 show 时残留。隐藏前先关全部菜单可消除。
         原生 QToolTip 同理：悬停中的 tooltip 宿主控件随卡片隐藏，Windows
         SysShadow 阴影窗口可能残留，先 hideText 走正常隐藏路径。
@@ -743,13 +709,10 @@ class ToolControlCardFrame(SystemCardFrame):
 
         self.title_label.setText("工具控制")
         # 使用主题感知 SVG 图标代替 emoji
-        self.icon_label.show()
-        self.icon_label.setPixmap(get_icon("工具").pixmap(18, 18))
-        self.icon_label.setFixedSize(18, 18)
+        self.set_icon_svg("工具")
 
         # ========== 右上角下拉框:智能体权限预设(仅作用于当前标签页) ==========
         self._template_combo = ComboBox(self)
-        self._template_combo.setFixedHeight(26)
         self._template_combo.setToolTip("套用智能体的工具权限预设(仅作用于当前标签)")
         self._template_combo.setMaxVisibleItems(MAX_TEMPLATE_VISIBLE_ITEMS)
         self._populate_template_combo()
@@ -764,6 +727,8 @@ class ToolControlCardFrame(SystemCardFrame):
         # 与 per-tool 策略对齐:一致显示该策略,不一致显示"未统一"
         self._sync_behavior_combo()
         self._behavior_combo.currentIndexChanged.connect(self._on_behavior_changed)
+        _fit_policy_combo(self._behavior_combo, "直接拒绝")
+        _fit_policy_combo(self._template_combo, "用户自定义")
 
         # 标题栏右侧文字提示标签
         self._behavior_label = QLabel("关闭时：", self)
@@ -784,7 +749,7 @@ class ToolControlCardFrame(SystemCardFrame):
         self._restore_btn = QPushButton("恢复", self)
         self._restore_btn.setIcon(get_icon("撤销"))
         self._restore_btn.setFixedHeight(26)
-        self._restore_btn.setCursor(Qt.PointingHandCursor)
+        self._restore_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._restore_btn.setStyleSheet(
             f"QPushButton {{"
             f"  color: #fff; background: rgba(255,149,0,0.85); "
@@ -841,15 +806,15 @@ class ToolControlCardFrame(SystemCardFrame):
     def refresh_style(self):
         """主题/字体变更时刷新卡片样式
 
-        super().refresh_style() 内部 _refresh_content_children 已递归刷新
-        _content_layout 子控件（含 _card.refresh_style），**不再显式调用
-        _card.refresh_style()**——原实现每次主题刷新固定双 _rebuild（plan
-        定位的直接根因）。_card.refresh_style 自身带隐藏延迟策略（可见才
-        全量重建），此处只补 frame 级样式。
+        内容区由父类递归刷新，隐藏时会延迟到下一次打开。这里只补充标题区的样式。
         """
         super().refresh_style()
-        # 刷新主题感知图标（浅色/深色切换后更新图标颜色）
-        self.icon_label.setPixmap(get_icon("工具").pixmap(18, 18))
+        _fit_policy_combo(self._behavior_combo, "直接拒绝")
+        _fit_policy_combo(self._template_combo, "用户自定义")
+        label_style = f"color: {Colors.TEXT_SECONDARY}; {font_size_css(12)} {get_font_family_css()}"
+        for label in (self._preset_label, self._behavior_label):
+            if label.styleSheet() != label_style:
+                label.setStyleSheet(label_style)
         self._active_agent_icon.setPixmap(get_icon("设置-subagent").pixmap(16, 16))
         self.update()
 
@@ -956,11 +921,11 @@ class ToolControlCardFrame(SystemCardFrame):
         name = self._template_combo.itemData(idx)
         if not name:
             return
+        from loguru import logger
+
         from ....qt.info_bar import InfoBar, InfoBarPosition
 
         try:
-            from loguru import logger
-
             from ....dependencies import agents as _agents_service
 
             agent = _agents_service().get_agent(name)

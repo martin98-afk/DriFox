@@ -203,3 +203,21 @@ def test_session_manage_select_streaming_spawns_tab(reg, monkeypatch):
     assert api is not None and api["select"]("s-1") is True
     assert spawned and spawned[0][1].get("session_record") is record
     assert loaded == [], "流式路径不得原地加载（会打断当前对话）"
+
+
+def test_workspace_dialog_is_limited_to_active_non_temporary_project():
+    from unittest.mock import Mock
+
+    from plugins.qt_frontend.capabilities.history_core import _project_workspace_dialog
+
+    edit = Mock(return_value="当前")
+    host = SimpleNamespace(_current_project="当前", _is_temp_scope=False, _on_edit_project=edit)
+    show = _project_workspace_dialog(host)
+    assert not show("其他")
+    assert not show("")
+    host._is_temp_scope = True
+    assert not show("当前")
+    edit.assert_not_called()
+    host._is_temp_scope = False
+    assert show("当前")
+    edit.assert_called_once_with("当前", workspaces_only=True)

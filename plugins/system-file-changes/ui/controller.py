@@ -1,5 +1,6 @@
 """按卡片合并刷新请求；文件读取和行数比较均在后台完成。"""
 
+from itertools import islice
 from weakref import WeakKeyDictionary, WeakSet, ref
 
 from loguru import logger
@@ -9,6 +10,38 @@ from PyQt5.QtCore import QObject, QThreadPool, Qt, pyqtSignal
 from drifox_zero.sdk import collect_operations_for_round, collect_tool_call_ids
 
 from .snapshots import compute_file_changes
+
+
+class _CallHistory:
+    """每张卡按首次出现顺序合并流式登记、落库消息与结果事件。"""
+
+    __slots__ = ("ids", "_order", "_last", "_size")
+
+    def __init__(self):
+        self.ids = {}
+        self._order = self._last = None
+        self._size = 0
+
+    def merge_order(self, order):
+        # MessageCard 只在流式登记时追加 id → 序号，清卡时整表清空。
+        # 热重载、换表、缩短或非标准序号均从完整的登记表补齐。
+        if type(order) is not dict or not order:
+            self._order = None
+            if order:
+                self.ids.update(dict.fromkeys(order))
+            return
+        added = len(order) - self._size
+        if order is self._order and added >= 0 and order.get(self._last) == self._size - 1:
+            if not added:
+                return
+            if added == 1:
+                self.ids[next(reversed(order))] = None
+            else:
+                for key in reversed(list(islice(reversed(order), added))):
+                    self.ids[key] = None
+        else:
+            self.ids.update(dict.fromkeys(order))
+        self._order, self._last, self._size = order, next(reversed(order)), len(order)
 
 
 class ChangesController(QObject):
@@ -25,7 +58,7 @@ class ChangesController(QObject):
 
     def on_card(self, event):
         host, card = event["host"], event["card"]
-        if card is None or sip.isdeleted(card):
+        if not self.active or card is None or sip.isdeleted(card):
             return
         # 事件带 session_id 时按它归属（后台会话的驻留卡片不属于当前 UI 会话）；
         # 缺省回退当前会话（原有 UI 回调/历史渲染路径）。
@@ -41,19 +74,22 @@ class ChangesController(QObject):
         # 写入 _tool_call_order）。热重载补回时 _message_batch 里的当前回合 batch
         # 仍是空列表（消息只在落盘后才进 batch），只靠 messages 会拿到空集 →
         # 整个回合的编辑丢失。以卡片表为基座，messages 与事件 id 追加。
-        ids = list(getattr(card, "_tool_call_order", None) or ())
+        order = getattr(card, "_tool_call_order", None)
+        messages = event.get("messages")
         if "messages" in event:
-            ids.extend(collect_tool_call_ids(event["messages"], 0, len(event["messages"])))
+            ids = collect_tool_call_ids(messages, 0, len(messages))
+            if not order and not ids:
+                return
         else:
-            ids.append(event["tool_call_id"])
-        ids = list(dict.fromkeys(ids))
-        if not ids:
-            return
-        calls = self.calls.setdefault(card, {})
-        calls.update(dict.fromkeys(ids))
-        # 空 messages 属流式中的补回，不按历史折叠面板
-        history = bool(event.get("messages"))
-        self.pending[ref(card)] = (ref(host), sid, tuple(calls), history)
+            ids = (event["tool_call_id"],)
+        calls = self.calls.get(card)
+        if calls is None:
+            self.calls[card] = calls = _CallHistory()
+        calls.merge_order(order)
+        for key in ids:
+            calls.ids[key] = None
+        # 排队时只更新目标。等后台空闲再取一次不可变快照，空 messages 的补回不折叠。
+        self.pending[ref(card)] = (ref(host), sid, bool(messages))
         self._start_next()
 
     def restore_open_cards(self):
@@ -75,10 +111,11 @@ class ChangesController(QObject):
             return
         while self.pending:
             card_ref = next(iter(self.pending))
-            host_ref, sid, ids, history = self.pending.pop(card_ref)
+            host_ref, sid, history = self.pending.pop(card_ref)
             host, card = host_ref(), card_ref()
             if card is None or sip.isdeleted(card) or not self._current(host, sid):
                 continue
+            ids = tuple(self.calls[card].ids)
             recorder = host.backend.file_recorder
             self.busy = True
 
@@ -123,6 +160,7 @@ class ChangesController(QObject):
     def close(self):
         self.active = False
         self.pending.clear()
+        self.calls.clear()
         for card in list(self.cards):
             if not sip.isdeleted(card):
                 panel = card.get_inline_panel("file-changes")

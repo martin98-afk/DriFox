@@ -17,19 +17,11 @@ const head = el('div', 'tree-head');
 head.setAttribute('data-drifox-titlebar', '');
 const host = el('div', 'tree-body');
 const foot = el('div', 'tree-foot');
-const state = {tab:'history', rows:[], projects:[], preferences:{}};
-const expanded = new Map();
-const teams = new Set();
-const teamKey = row => JSON.stringify([row.project, row.team]);
-let prefs = {};
-let pendingPrefs = {};
 let prefSeq = 0;
 // 后台异步归档中的行：先从本地列表隐藏，完成后由 data 事件确认/清掉，
 // 超时（失败或丢通知）自动回滚显示。
-const archiving = new Set();
 let archivingTimer = 0;
 // 每个分区和项目都有自己的进度。相反方向从已显示的进度开始，所有行共享一拍。
-const folds = new Map();
 let foldFrame = 0;
 // 「已归档 / 全部聊天」切换后下一轮 draw 对整个列表做一次高度裁切展开。
 let pendingTabExpand = false;
@@ -43,19 +35,17 @@ let contentSearchTimer = 0;
 let appliedQuery = null;
 let visualRevision = 0;
 let scrollTimer = null;
-let stateRowById = new Map();
 let stateMemberById = new Map();
 let selectedRow = null;
 const memberOwners = new Map();
 const projected = {history:new Map(), member:new Map(), project:new Map()};
 let searchIndexPending = false;
-const limitedProjects = new Map();
-let projectCounts = new Map();
 // 状态补丁先到、对应行还没进 state.rows（新会话 / 切 tab 瞬间）时暂存，
 // 下一次 apply(data) 重建索引后重放，避免 patch 静默丢失。
 const pendingState = {rows:{}, members:{}, unreadRows:{}, unreadMembers:{}};
 // 快捷切换在单独的列表中进行，退出时还原原树的折叠和滚动位置。
 let searchTop = null;
+let treeWasVirtual = false;
 let activeKey = '';
 let activePosition = -1;
 
@@ -67,6 +57,8 @@ function resultIndex(rows) {
     return rows.findIndex(item => rowKey(item) === activeKey);
 }
 let statusFilter = '';
+const SEARCH_PENDING = '正在搜索正文…';
+const SEARCH_FAILED = '正文搜索失败';
 let contentStatus = '';
 let contentRunning = false;
 const statusNames = {'':'全部状态', unread:'未读', waiting:'等待回答', running:'运行中', error:'出错'};
@@ -77,13 +69,16 @@ const search = kit.search({placeholder:'搜索会话', label:'搜索会话', onI
         return;
     }
     if (searchTop === null) searchTop = host.scrollTop;
-    resetSearch(value.trim().toLowerCase());
+    const term = value.trim().toLowerCase();
+    // 大小写或首尾空格变化不打断正文搜索，也不把键盘光标送回首行。失败后允许重试。
+    if (term && term === query && contentStatus !== SEARCH_FAILED) return;
+    resetSearch(term);
     const seq = contentSearchSeq;
     if (query.length >= 3 && state.tab !== 'archived') {
-        contentStatus = '正在搜索正文…';
+        contentStatus = SEARCH_PENDING;
         contentSearchTimer = window.setTimeout(() => searchContent(seq), 260);
     }
-    draw(null, true);
+    draw(null, 0);
 }});
 const projectOverview = control('项目纵览', 'folder', e => menu(e.currentTarget, overviewMenu()));
 const closeButton = control('关闭', 'close', () => state.embedded ? closeSearch() : act('close'));
@@ -101,7 +96,9 @@ const resultContext = el('span', 'result-context');
 const resultProgress = el('span', 'result-progress');
 resultProgress.setAttribute('aria-hidden', 'true');
 resultProgress.append(el('i'));
-summary.append(resultCount, resultContext);
+// 无结果时可见提示在虚拟列表里，状态区同步一份以便辅助技术读出变化。
+const emptyStatus = el('span', 'empty-status');
+summary.append(resultCount, resultContext, emptyStatus);
 const shortcuts = el('span', 'search-shortcuts');
 const enterLabel = el('span');
 shortcuts.append(el('kbd', null, '↑↓'), '选择', el('kbd', null, '↵'), enterLabel);
@@ -144,13 +141,16 @@ function closeSearch() {
     resetSearch();
     search.input.blur();
     if (state.embedded) head.style.display = 'none';
-    draw();
-    if (top !== null) host.scrollTop = top;
+    draw(null, top);
 }
 
-drifox.on('open-search', openSearch);
+// 侧栏搜索按钮切换：未打开则打开，已打开则收起（/、Esc 等路径改过状态后仍以当前态为准）。
+drifox.on('open-search', () => {
+    if (searchTop === null) openSearch();
+    else closeSearch();
+});
 search.input.addEventListener('keydown', e => {
-    if (e.isComposing || e.keyCode === 229) {
+    if (e.isComposing || e.keyCode === 229 || search.classList.contains('composing')) {
         if (e.key === 'Escape') e.stopImmediatePropagation();
         return;
     }
@@ -161,7 +161,11 @@ search.input.addEventListener('keydown', e => {
         return;
     }
     if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || searchTop === null) return;
-    const step = e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : 0;
+    let step = e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : 0;
+    if (e.key === 'PageDown' || e.key === 'PageUp') {
+        const rows = Math.max(1, Math.floor(host.clientHeight / rowHeight()));
+        step = e.key === 'PageDown' ? rows : -rows;
+    }
     if (!step && e.key !== 'Enter') return;
     const index = resultIndex(list.items);
     if (index < 0) return;
@@ -260,13 +264,17 @@ async function searchContent(seq, requestId) {
             return;
         }
         contentHits = new Map(result.results.map(item => [item.session_id, item]));
-        contentStatus = result.failed ? '正文搜索失败' : '';
+        contentStatus = result.failed ? SEARCH_FAILED : '';
     } catch {
         if (seq !== contentSearchSeq) return;
-        contentStatus = '正文搜索失败';
+        contentStatus = SEARCH_FAILED;
     }
     contentRunning = false;
-    draw();
+    // 每次新查询已清除旧命中。正文没有补充结果时，只需更新提示，不再扫描和投影全部会话。
+    if (contentHits.size) return draw();
+    const empty = list.items[0]?.kind === 'empty';
+    syncContentStatus(!empty);
+    if (empty) list.patch(0, emptyResult());
 }
 
 const list = kit.list(host, {
@@ -276,13 +284,28 @@ const list = kit.list(host, {
     equal: sameTreeItem,
     revision: () => visualRevision,
     // 输入时结果数量频繁跨过阈值。搜索始终只挂载可见行，保留视口和可复用的节点。
-    virtualThreshold: () => searchTop === null ? 100 : 0,
+    // 「最近」默认收起 11 行。已虚拟化时留出两次分页的余量，避免反复销毁视口和焦点。
+    virtualThreshold: () => searchTop !== null ? 0 : treeWasVirtual ? 80 : 100,
     // 虚拟列表/尺寸变化自己 rAF 重排行（不经过 draw）→ 行重排后再同步覆盖层坐标
     onRender: () => {
+        syncCaptionFades();
         scheduleResizeColumns();
         scheduleRunStateOverlay();
         if (marked.size) paintSelection();
     },
+});
+// 回弹不会改变 scrollTop。让覆盖层在整段位移中跟随行内状态点，回位后再测坐标。
+let pulling = false;
+host.addEventListener('drifox-elastic-start', () => {
+    pulling = true;
+    clearSessionPreview();
+    clearPress();
+    if (slidingRow) stopCaptionSlide(slidingRow);
+    beginRunStateScroll();
+});
+host.addEventListener('drifox-elastic-end', () => {
+    pulling = false;
+    endRunStateScroll();
 });
 host.addEventListener('scroll', () => {
     clearSessionPreview();
@@ -324,6 +347,117 @@ function fit(text, cls, fade) {
     if (fade) span.dataset.fade = '';
     return span;
 }
+
+// 只量已经挂载的会话标题；尺寸观察覆盖右侧按钮/徽标显隐，不在滚动或动效中轮询。
+const captionFadeWidth = 24;
+const captionSegmenter = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter() : null;
+const observedCaptions = new Set();
+const pendingCaptions = new Set();
+const captionObserver = window.ResizeObserver && new ResizeObserver(entries => {
+    for (const {target} of entries) queueCaptionFade(target);
+});
+let captionFadeFrame = 0;
+let captionMeasureContext;
+function syncCaptionFades() {
+    const mounted = new Set(host.querySelectorAll(':is(.history, .archived) .caption'));
+    for (const box of observedCaptions) {
+        if (!mounted.has(box)) {
+            captionObserver?.unobserve(box);
+            observedCaptions.delete(box);
+        }
+    }
+    for (const box of mounted) {
+        if (!observedCaptions.has(box)) {
+            observedCaptions.add(box);
+            captionObserver?.observe(box);
+        }
+        queueCaptionFade(box);
+    }
+}
+function queueCaptionFade(box) {
+    pendingCaptions.add(box);
+    if (captionFadeFrame) return;
+    captionFadeFrame = requestAnimationFrame(() => {
+        captionFadeFrame = 0;
+        // 先读所有尺寸，再更新文字节点，避免逐行触发同步布局。
+        const updates = [];
+        for (const caption of pendingCaptions) {
+            if (!host.contains(caption)) continue;
+            const change = measureCaptionFade(caption);
+            if (change) updates.push(change);
+        }
+        pendingCaptions.clear();
+        for (const update of updates) update();
+    });
+}
+function measureCaptionFade(box) {
+    const text = box.firstElementChild;
+    const full = text.textContent;
+    const width = box.clientWidth;
+    if (!width || box.hasAttribute('data-slide')) return;
+    const natural = text.scrollWidth;
+    const sig = JSON.stringify([full, width, query, visualRevision]);
+    if (text._captionFadeSig === sig) return;
+    const steps = [];
+    if (natural > width) {
+        const ends = captionSegmenter ? Array.from(captionSegmenter.segment(full),
+            part => part.index + part.segment.length) : Array.from(full, ch => ch.length);
+        if (!captionSegmenter) for (let i = 1; i < ends.length; i++) ends[i] += ends[i - 1];
+        // Servo 的 Range 返回整个文本节点的框；用同字体 Canvas 量前缀，并对齐 DOM 总宽。
+        const ctx = captionMeasureContext ||= document.createElement('canvas').getContext('2d');
+        if (ctx) {
+            ctx.font = getComputedStyle(text).font;
+            const printable = value => value.replace(/[\t\n\r\f ]+/g, ' ').trimStart();
+            const total = ctx.measureText(printable(full).trimEnd()).width;
+            if (total > 0) {
+                const advance = end => ctx.measureText(printable(full.slice(0, end))).width * natural / total;
+                const fadeWidth = Math.min(width, captionFadeWidth);
+                const start = width - fadeWidth;
+                let lo = 0, hi = ends.length;
+                while (lo < hi) {
+                    const mid = (lo + hi) >> 1;
+                    if (advance(ends[mid]) <= start) lo = mid + 1;
+                    else hi = mid;
+                }
+                // 按可见部分的中心取透明度，只切分右缘附近，不拆整行文字。
+                let left = lo ? advance(ends[lo - 1]) : 0;
+                for (let i = lo; i < ends.length && left < width; i++) {
+                    const right = advance(ends[i]);
+                    const center = (Math.max(start, left) + Math.min(width, right)) / 2;
+                    const level = Math.min(3, Math.floor(4 * (center - start) / fadeWidth));
+                    steps.push([ends[i - 1] || 0, ends[i], level]);
+                    left = right;
+                }
+            }
+        }
+    }
+    const paint = JSON.stringify([full, query, steps]);
+    return () => {
+        text._captionFadeSig = sig;
+        if (text._captionFadePaint === paint) return;
+        text._captionFadePaint = paint;
+        if (!steps.length) return highlightInto(text, full, query);
+        highlightInto(text, full, query, (start, end, marked) => {
+            const parent = marked ? el('mark', 'hl') : text;
+            function append(from, to, level) {
+                if (to <= from) return;
+                const value = full.slice(from, to);
+                parent.append(level == null ? document.createTextNode(value) :
+                    el('span', 'caption-fade caption-fade-' + level, value));
+            }
+            for (const [from, to, level] of steps) {
+                if (from >= end) break;
+                if (to <= start) continue;
+                append(start, from);
+                append(Math.max(start, from), Math.min(end, to), level);
+                start = Math.min(end, to);
+            }
+            append(start, end);
+            if (marked) text.append(parent);
+        });
+    };
+}
+window.addEventListener('resize', syncCaptionFades);
 
 // 会话/项目标题 hover 滑动：溢出时按超出量平移内层文本展示全文。
 // Servo 每次平移都可能重绘页面。按实际经过时间插值，单程最多 36 步，迟到的帧直接跳过。
@@ -387,6 +521,7 @@ function stopCaptionSlide(row) {
         slide.box.style.removeProperty('--read-position');
     }
     if (slide.text) slide.text.style.transform = '';
+    if (slide.box && observedCaptions.has(slide.box)) queueCaptionFade(slide.box);
     row._slide = null;
 }
 
@@ -410,43 +545,6 @@ function stateBadge(state) {
 }
 
 // 运行状态归类：question→等待回答，error→出错，其他非空（streaming/thinking）→运行中
-function stateKind(state) {
-    if (!state || state === 'idle') return '';
-    if (state === 'question') return 'waiting';
-    if (state === 'error') return 'error';
-    return 'running';
-}
-
-// 项目行状态摘要：按项目聚合其下会话的运行状态计数（state.rows 原始数据）。
-// 团队行按成员各自状态计（成员是独立会话窗口），无成员时退回团队行自身状态；
-// 置顶会话也算入所属项目，正在归档的（archiving）不计。
-function addRowCounts(bucket, row, delta) {
-    // 团队成员优先，全部空闲时才采用团队自身状态，避免重复计数。
-    let counted = false;
-    if (row.team) {
-        for (const member of row.members || []) {
-            const kind = stateKind(member.state);
-            if (kind) { bucket[kind] += delta; counted = true; }
-        }
-    }
-    const kind = !counted && stateKind(row.state);
-    if (kind) bucket[kind] += delta;
-}
-
-function projectStateCounts() {
-    const out = new Map();
-    for (const row of state.rows || []) {
-        if (row.temp || archiving.has(row.id)) continue;
-        let bucket = out.get(row.project);
-        if (!bucket) {
-            bucket = {running:0, waiting:0, error:0};
-            out.set(row.project, bucket);
-        }
-        addRowCounts(bucket, row, 1);
-    }
-    return out;
-}
-
 function stateCountsTitle(item) {
     const parts = [];
     if (item.runCount > 0) parts.push(item.runCount + ' 运行中');
@@ -457,19 +555,28 @@ function stateCountsTitle(item) {
 
 // 项目行状态摘要节点：按 运行→等待→报错 固定顺序显示 符号+数字，0 不显示，全 0 返回 null。
 // 用独立类名（不挂 .run-state）：静态小号符号，避免被 Qt 覆盖层按 14px 帧重画。
-function projectCountBadge(item) {
+function projectCountBadge(item, box = null) {
     const cells = [['running', item.runCount, '运行中'], ['waiting', item.waitCount, '等待回答'],
         ['error', item.errCount, '出错']];
     if (!cells.some(([, n]) => n > 0)) return null;
-    const box = el('span', 'project-state-counts');
+    if (!box) box = el('span', 'project-state-counts');
     box.title = stateCountsTitle(item);
+    let used = 0;
     for (const [kind, n, label] of cells) {
         if (!(n > 0)) continue;
-        const cell = el('span', 'state-count ' + kind);
-        cell.title = n + ' 个会话' + label;
-        cell.append(el('span', 'state-dot'), el('span', null, String(n)));
-        box.append(cell);
+        let cell = box.children[used++];
+        if (!cell) {
+            cell = el('span');
+            cell.append(el('span', 'state-dot'), el('span'));
+            box.append(cell);
+        }
+        const title = n + ' 个会话' + label;
+        if (cell.title === title) continue;
+        cell.title = title;
+        cell.className = 'state-count ' + kind;
+        if (cell.lastChild.textContent !== String(n)) cell.lastChild.textContent = String(n);
     }
+    while (box.children.length > used) box.lastChild.remove();
     return box;
 }
 
@@ -541,35 +648,32 @@ function resetListContext(embedded) {
     resetSearch();
     statusFilter = '';
     searchTop = null;
+    treeWasVirtual = false;
     if (embedded) head.style.display = 'none';
     host.scrollTop = 0;
     callbacks = [];
 }
 
-function apply(data) {
-    // Python 侧按 rev 标记可见数据变化；同一文档生命周期内 rev 单调递增。
-    // 同 rev（重复刷新/回显）与更旧 rev（rpc 直接返回与 bridge 事件乱序时迟到）
-    // 都整轮跳过——旧快照会把列表顺序/选中态冲回去（新建会话时偶发跳回旧序）。
-    if (data && data.rev != null && state.rev != null && data.rev <= state.rev && state.rows) return;
-    const tabChanged = state.rev != null && data.tab != null && state.tab !== data.tab;
-    if (state.tab !== data.tab || state.windowId !== data.windowId || state.filter !== data.filter) {
-        resetListContext(data.embedded);
-    }
-    Object.assign(state, data);
-    if (tabChanged) {
-        // 换源时旧分组折叠动画不再适用于新列表，下一轮 draw 统一做整表展开。
-        folds.clear();
-        cancelTabCurtain();
-        pendingTabExpand = true;
-    }
-    host.classList.toggle('motion', !!state.motion);
-    searchInfo.classList.toggle('motion', !!state.motion);
-    if (!state.motion && slidingRow) stopCaptionSlide(slidingRow);
-    if (archiving.size) {
-        const present = new Set((state.rows || []).map(row => row.id));
-        for (const id of Array.from(archiving)) {
-            if (!present.has(id)) archiving.delete(id);
+function selectHistoryRow(id) {
+    if (selectedRow) selectedRow.selected = false;
+    selectedRow = stateRowById.get(id) || null;
+    if (selectedRow) selectedRow.selected = true;
+}
+
+function indexHistoryRows(delta) {
+    if (delta?.fronts) {
+        // 前插只涉及普通行。沿用团队成员索引，避免为每次续聊重建整张表。
+        for (const {drop, row} of delta.fronts) {
+            if (drop && drop !== row.id) stateRowById.delete(drop);
+            row.selected = false;
+            stateRowById.set(row.id, row);
         }
+        for (const [id, fields] of Object.entries(delta.edits || {})) {
+            const row = stateRowById.get(id);
+            if (row) Object.assign(row, fields);
+        }
+        selectHistoryRow(delta.id);
+        return;
     }
     stateRowById = new Map();
     stateMemberById = new Map();
@@ -583,6 +687,46 @@ function apply(data) {
             memberOwners.set(member.id, row);
         }
     }
+}
+
+function apply(data, delta = null) {
+    // Python 侧按 rev 标记可见数据变化；同一文档生命周期内 rev 单调递增。
+    // 同 rev（重复刷新/回显）与更旧 rev（rpc 直接返回与 bridge 事件乱序时迟到）
+    // 都整轮跳过——旧快照会把列表顺序/选中态冲回去（新建会话时偶发跳回旧序）。
+    if (data && data.rev != null && state.rev != null && data.rev <= state.rev && state.rows) return;
+    if (data.packed) {
+        data.rows = data.rows.map(row => {
+            if (!Array.isArray(row)) return row;
+            const [id, title, desc, project, meta] = row;
+            return {id, session_id:id, title, desc, project, branch:'', team:'', members:[],
+                selected:false, pinned:false, state:'', unread:false, meta};
+        });
+        delete data.packed;
+    }
+    const tabChanged = state.rev != null && data.tab != null && state.tab !== data.tab;
+    if (state.tab !== data.tab || state.windowId !== data.windowId || state.filter !== data.filter) {
+        resetListContext(data.embedded);
+    }
+    Object.assign(state, data);
+    titleOrders.clear();
+    if (tabChanged) {
+        // 换源时旧分组折叠动画不再适用于新列表，下一轮 draw 统一做整表展开。
+        folds.clear();
+        cancelTabCurtain();
+        pendingTabExpand = true;
+    }
+    host.dataset.drifoxElastic = state.motion ? 'on' : 'off';
+    host.classList.toggle('motion', !!state.motion);
+    searchInfo.classList.toggle('motion', !!state.motion);
+    search.classList.toggle('motion', !!state.motion);
+    if (!state.motion && slidingRow) stopCaptionSlide(slidingRow);
+    if (archiving.size) {
+        const present = new Set((state.rows || []).map(row => row.id));
+        for (const id of Array.from(archiving)) {
+            if (!present.has(id)) archiving.delete(id);
+        }
+    }
+    indexHistoryRows(delta);
     readPreferences();
     const embedded = !!state.embedded;
     if (lastEmbedded !== embedded) {
@@ -637,11 +781,6 @@ function filterProject(value) {
     drifox.rpc('filter_project', {value}).then(apply).catch(report);
 }
 
-function readPreferences() {
-    prefs = {pinned:[], folded:[], hidden:[], aliases:{}, sort:'recent', layout:'group', order:[], collapsed:[],
-        pinSort:'recent', pinOrder:[], sections:[], sectionOrder:[], orders:{}, ...state.preferences, ...pendingPrefs};
-}
-
 function change(values) {
     Object.assign(prefs, values);
     Object.assign(pendingPrefs, values);
@@ -671,10 +810,6 @@ function toggle(key, value) {
     change({[key]:Array.from(items)});
 }
 
-function nameOf(project) {
-    return Object.hasOwn(prefs.aliases, project) ? prefs.aliases[project] : project;
-}
-
 // 摘要中定位命中文字、合并空白和生成项目路径，只对实际挂载的结果做。
 function searchDetail(item) {
     const snippet = item.desc.replace(/\s+/g, ' ');
@@ -685,16 +820,22 @@ function searchDetail(item) {
     return parts.filter(Boolean).join(' · ');
 }
 
+function matchesStatus(row) {
+    return statusFilter === 'unread' ? !!row.unread : stateKind(row.state) === statusFilter;
+}
+
 // 搜索结果按会话去重，团队成员可独立进入。同一档按时间顺序追加，不重新排序。
 function searchRows() {
     const filtered = state.filter !== state.filterAll;
     const archive = state.tab === 'archived';
+    // 每次输入只建立一次隐藏项目集合，指定项目与归档保持独立的可见范围。
+    const hidden = !filtered && !archive && prefs.hidden.length ? new Set(prefs.hidden) : null;
     const groups = [[], [], [], [], []];
     const seen = new Set();
     const projects = new Map();
     let keepActive = false;
     function add(row, parent) {
-        if (statusFilter && !(statusFilter === 'unread' ? row.unread : stateKind(row.state) === statusFilter)) return;
+        if (statusFilter && !matchesStatus(row)) return;
         const project = parent.project;
         let info = projects.get(project);
         if (!info) {
@@ -745,225 +886,41 @@ function searchRows() {
     }
     for (const row of state.rows) {
         if (archiving.has(row.id)) continue;
-        if (filtered ? row.project !== state.filter : !archive && prefs.hidden.includes(row.project)) continue;
+        if (filtered ? row.project !== state.filter : hidden?.has(row.project)) continue;
         if (row.team && row.members.length) {
             for (const member of row.members) add(member, row);
         } else add(row, row);
     }
     const results = query ? groups[0].concat(groups[1], groups[2], groups[3], groups[4]) : groups[0];
-    if (!keepActive) activeKey = results.length ? rowKey(results[0]) : '';
+    if (!keepActive) {
+        // 当前行因已读或状态变化离开筛选结果时，保留原位置；新关键词和切换筛选从首行开始。
+        const index = activeKey && activePosition > 0 ? Math.min(activePosition, results.length - 1) : 0;
+        activeKey = results.length ? rowKey(results[index]) : '';
+    }
     clearStatus.hidden = !statusFilter;
     clearStatus.firstChild.textContent = statusFilter ? statusNames[statusFilter] + ' ×' : '';
     filterButton.classList.toggle('filtered', !!statusFilter);
-    const scope = filtered ? nameOf(state.filter) : query || statusFilter ? '' : archive ? '已归档' : '最近';
-    resultContext.textContent = (results.length && contentStatus) || scope;
-    shortcuts.hidden = !results.length || !!contentStatus || !!statusFilter;
     enterLabel.textContent = archive ? '操作' : '打开';
-    if (!results.length) {
-        const short = query && query.length < 3 && !archive;
-        const message = short ? '输入至少 3 个字符可搜索正文' : '没有匹配的会话';
-        results.push({id:'empty', kind:'empty', title:contentStatus || message});
-    }
+    syncContentStatus(!!results.length);
+    if (!results.length) results.push(emptyResult());
     return results;
 }
 
-function pushChatRows(result, rows, flat = false, zone = '') {
-    for (const row of rows) {
-        const opened = !!row.team && teams.has(teamKey(row));
-        const item = {...row, kind:'history', unread:!!row.unread, opened, selected:row.selected && !opened};
-        if (flat) item.flat = true;
-        if (zone) item.zone = zone;
-        result.push(item);
-        if (!opened) continue;
-        for (const member of row.members) {
-            result.push({...member, kind:'member', project:row.project, desc:member.title, title:member.name,
-                state:member.state || '', unread:!!member.unread, zone});
-        }
-    }
+function syncContentStatus(found) {
+    const scope = state.filter !== state.filterAll ? nameOf(state.filter)
+        : query || statusFilter ? '' : state.tab === 'archived' ? '已归档' : '最近';
+    resultContext.textContent = (found && contentStatus) || scope;
+    const message = found ? '' : emptyResult().title;
+    if (emptyStatus.textContent !== message) emptyStatus.textContent = message;
+    shortcuts.hidden = !found || !!contentStatus || !!statusFilter;
+    searchInfo.classList.toggle('pending', contentStatus === SEARCH_PENDING);
+    searchInfo.classList.toggle('failed', contentStatus === SEARCH_FAILED);
 }
 
-const RECENT_LIMIT = 10;  // 最近分组默认显示条数
-const RECENT_STEP = 10;  // 每次「展开更多」追加条数
-let recentLimit = RECENT_LIMIT;
-
-function sectionLabel(id, title, folded, extra) {
-    return {id, kind:'label', title, section:true, folded, ...extra};
-}
-
-// 最近分组：按最后用户发言时间倒序（state.rows 顺序）取前 N 条，方便追踪刚聊过的会话；
-// 临时会话（不落盘、不属于任何项目）排最前，只进本分组。默认显示 10 条，
-// 超出部分由「展开更多」逐页追加。
-function recentChatRows(rows) {
-    const out = [];
-    // 置顶区已展示的会话不再占用最近名额；折叠置顶区时仍可从最近进入。
-    if (!prefs.collapsed.includes('pins')) rows = rows.filter(row => !row.pinned);
-    const total = rows.length;
-    const limit = Math.max(RECENT_LIMIT, recentLimit);
-    const visible = rows.slice(0, limit);
-    pushChatRows(out, visible, true, 'recent');
-    if (total > RECENT_LIMIT) {
-        out.push({id:'recent', zone:'recent', kind:'more', full: visible.length >= total, remaining:total-visible.length,
-                  count: visible.length, step: RECENT_STEP});
-    }
-    return out;
-}
-
-// 会话沿用旧版 pinOrder 的稳定 ID。项目是整体，子行顺序另存，折叠和分页不改变插入位置。
-const projectKey = name => 'project:' + name;
-const entryKey = item => item.kind === 'project' ? projectKey(item.id) : item.id;
-const isProjectKey = key => key.startsWith('project:');
-const customSection = id => prefs.sections.find(section => section.id === id);
-const containerKeys = new Map();
-const placements = new Map();
-
-function sectionIds(sections = prefs.sections) {
-    const ids = ['pins', ...sections.map(s => s.id), 'recent', 'projects'];
-    return [...new Set([...prefs.sectionOrder.filter(id => ids.includes(id)), ...ids])];
-}
-
-function orderedKeys(keys, order, missing = -1) {
-    if (!order?.length) return keys;
-    const rank = new Map(order.map((key, index) => [key, index]));
-    return keys.sort((a,b) => (rank.get(a) ?? missing) - (rank.get(b) ?? missing));
-}
-
-function sortedChats(rows, container) {
-    const order = prefs.orders[container];
-    if (order) {
-        const rank = new Map(order.map((key, index) => [key, index]));
-        rows.sort((a,b) => (rank.get(a.id) ?? -1) - (rank.get(b.id) ?? -1));
-    } else if (container !== 'recent' && !Object.hasOwn(prefs.orders, container)) {
-        if (prefs.sort === 'oldest') rows.reverse();
-        if (prefs.sort === 'title') rows.sort((a,b) => a.title.localeCompare(b.title,'zh'));
-    }
-    containerKeys.set(container, rows.map(row => row.id));
-    return rows;
-}
-
-function treeRows() {
-    const filtered = state.filter !== state.filterAll;
-    const merged = prefs.layout === 'merged';
-    const folded = id => prefs.collapsed.includes(id);
-    const projects = filtered ? [state.filter] : state.projects.filter(p => !prefs.hidden.includes(p));
-    orderedKeys(projects, prefs.order, Infinity);
-    const groups = new Map(projects.map(name => [name, []]));
-    const countsByProject = projectStateCounts();
-    projectCounts = countsByProject;
-    placements.clear();
-    containerKeys.clear();
-    for (const section of prefs.sections) {
-        for (const key of section.items) placements.set(key, section.id);
-    }
-    for (const name of prefs.pinned) placements.set(projectKey(name), 'pins');
-    const mixed = new Map(['pins', ...prefs.sections.map(s => s.id)].map(id => [id, []]));
-    const recent = [], temp = [], rest = [];
-    for (const row of state.rows) {
-        if (archiving.has(row.id)) continue;
-        if (row.temp) {
-            if (!filtered) temp.push(row);
-            continue;
-        }
-        if (row.pinned) placements.set(row.id, 'pins');
-        if (!groups.has(row.project)) continue;
-        const section = placements.get(row.id);
-        if (section) {
-            mixed.get(section).push(row.id);
-            if (section === 'pins' && folded('pins')) recent.push(row);
-            continue;
-        }
-        groups.get(row.project).push(row);
-        recent.push(row);
-        if (!placements.has(projectKey(row.project))) rest.push(row);
-    }
-    const home = [];
-    for (const name of projects) {
-        const key = projectKey(name);
-        sortedChats(groups.get(name), key);
-        const section = placements.get(key);
-        if (section) mixed.get(section).push(key);
-        else home.push(key);
-    }
-    const result = [];
-    const recentRows = recentChatRows([...temp, ...sortedChats(recent, 'recent')]);
-    const continuing = merged && !folded('recent') && prefs.sort === 'recent';
-    const recentIds = new Set(recentRows.filter(row => row.kind === 'history').map(row => row.id));
-    if (merged) sortedChats(rest, 'merged');
-    containerKeys.set('projects', home);
-
-    function addSection(id, title, rows, extra) {
-        result.push(sectionLabel(id, title, folded(id), extra));
-        const visible = folded(id) && !folds.has('section:' + id) ? [] : rows;
-        for (const row of visible) {
-            row.sectionId = id;
-            result.push(row);
-        }
-    }
-    function addProject(rows, key) {
-        const project = key.slice(8);
-        const start = rows.length;
-        pushProjectRows(rows, project, groups.get(project), countsByProject.get(project));
-        for (let i = start + 1; i < rows.length; i++) rows[i].foldProject = key;
-    }
-    for (const id of sectionIds()) {
-        const rows = [];
-        if (id === 'recent') {
-            addSection(id, '最近', recentRows);
-        } else if (id === 'projects') {
-            if (folded(id) && !folds.has('section:' + id)) {
-                addSection(id, !merged ? '项目' : continuing ? '更早' : '全部会话', rows, {filter:state.filter});
-                continue;
-            }
-            if (merged) {
-                const remaining = continuing ? rest.filter(row => !recentIds.has(row.id)) : rest;
-                pushChatRows(rows, remaining, true);
-                if (continuing && !remaining.length && recentRows.length) {
-                    rows.push({id:'end', kind:'empty', title:'没有更早的会话'});
-                }
-            } else {
-                for (const key of home) addProject(rows, key);
-            }
-            addSection(id, !merged ? '项目' : continuing ? '更早' : '全部会话', rows, {filter:state.filter});
-        } else {
-            const pins = id === 'pins';
-            const section = customSection(id);
-            const keys = mixed.get(id);
-            if ((pins ? prefs.pinSort : section.sort) === 'manual') {
-                orderedKeys(keys, pins ? prefs.pinOrder : section.items);
-            }
-            containerKeys.set(id, keys);
-            for (const key of keys) {
-                if (isProjectKey(key)) addProject(rows, key);
-                else pushChatRows(rows, [stateRowById.get(key)], true, id);
-            }
-            if (!rows.length) {
-                if (pins) continue;
-                rows.push({kind:'empty', id, title:'将会话或项目拖到这里'});
-            }
-            addSection(id, pins ? '置顶' : section.name, rows, {canSort:keys.length > 1});
-        }
-    }
-    if (!projects.length && !temp.length && !prefs.sections.length) {
-        result.push({id:'empty', kind:'empty', title:'通过筛选恢复项目，或选择「新建对话」'});
-    }
-    return result;
-}
-
-function pushProjectRows(result, project, rows, counts) {
-    const folded = prefs.folded.includes(project);
-    // 置顶或移入分区的会话不在 rows 中，但仍有项目计数桶。
-    result.push({id:project, kind:'project', folded, empty:!counts, title:nameOf(project), pinned:prefs.pinned.includes(project),
-        runCount: counts ? counts.running : 0, waitCount: counts ? counts.waiting : 0,
-        errCount: counts ? counts.error : 0});
-    if (!rows.length || (folded && !folds.has(projectKey(project)))) return;
-    const limit = Math.max(4, expanded.get(project) || 4);
-    const full = limit >= rows.length;
-    const visible = rows.slice(0, limit);
-    if (!full) limitedProjects.set(project, new Set(visible.map(r => r.id)));
-    const current = rows.find(r => r.selected);
-    if (current && !visible.includes(current)) visible[visible.length - 1] = current;
-    pushChatRows(result, visible);
-    if (rows.length > 4) result.push({id:project, kind:'more', full, count:visible.length,
-        remaining:rows.length-visible.length});
+function emptyResult() {
+    const short = query && query.length < 3 && state.tab !== 'archived';
+    const message = short ? '输入至少 3 个字符可搜索正文' : '没有匹配的会话';
+    return {id:'empty', kind:'empty', title:contentStatus || message};
 }
 
 let rowHeightRevision = -1;
@@ -1029,6 +986,7 @@ let pointerHoverRow = null;
 function clearPointerHover() {
     if (!pointerHoverRow) return;
     if (pointerHoverRow.classList.contains('project')) syncToolbarLayout();
+    else if (pointerHoverRow.querySelector('.chat-side')) scheduleResizeColumns(0);
     pointerHoverRow.classList.remove('pointer-hover');
     pointerHoverRow = null;
 }
@@ -1043,6 +1001,7 @@ function syncPointerHover() {
     if (!target) return;
     pointerHoverRow = target;
     target.classList.add('pointer-hover');
+    if (target.querySelector('.chat-side')) scheduleResizeColumns(0);
 }
 
 document.addEventListener('pointermove', e => {
@@ -1066,8 +1025,9 @@ function indexProjected(shown) {
     });
 }
 
-function draw(more = null, resetTop = false) {
+function draw(more = null, restoreTop = null) {
     if (!prefs.hidden) return;
+    if (pulling) document.dispatchEvent(new Event('drifox-elastic-cancel'));
     const archive = state.tab === 'archived';
     const filtered = state.filter !== state.filterAll;
     const searching = searchTop !== null;
@@ -1080,8 +1040,10 @@ function draw(more = null, resetTop = false) {
             .map(r => ({...r, kind:'archived'}))
         : treeRows();
     if (archive && !searching) {
-        rows.unshift({id:'archive', kind:'label', title:'已归档'});
-        if (rows.length === 1) rows.push({id:'none', kind:'empty', title:'暂无归档会话'});
+        rows.unshift({id:'archive', kind:'label', title:'已归档', filter:state.filter});
+        if (rows.length === 1) {
+            rows.push({id:'none', kind:'empty', title:filtered ? '此项目暂无归档会话' : '暂无归档会话'});
+        }
     }
     const height = rowHeight();
     // 虚拟列表只比较已挂载节点，交给 kit.list 即可。
@@ -1096,9 +1058,10 @@ function draw(more = null, resetTop = false) {
     // 搜索每次按键都会换一份结果，只在收到状态补丁时才需要定位未挂载的行。
     searchIndexPending = searching;
     if (!searching) indexProjected(shown);
-    // 更新搜索栏后再归顶，让滚动定位和虚拟列表共用这次布局。
-    if (resetTop) host.scrollTop = 0;
-    list.update(shown, height);
+    // 按键筛选先归顶，与列表测量共用一次布局。关闭搜索时直接挂载原视口。
+    if (restoreTop === 0) host.scrollTop = 0;
+    list.update(shown, height, restoreTop || null);
+    if (!searching) treeWasVirtual = list.isVirtual();
     if (pendingTabExpand) {
         pendingTabExpand = false;
         startTabExpand(shown, height);
@@ -1149,7 +1112,10 @@ function scheduleResizeColumns(delay = 64) {
             '.chat-side, .label-actions, .label > .tool, .reset-filter, .project > .tool, .project-state-counts, .draft-note'
         )) {
             const r = part.getBoundingClientRect();
-            if (!r.width || r.bottom <= view.top || r.top >= view.bottom) continue;
+            // 未悬停的普通会话没有按钮，右栏宽度为零。仍要保留行尾的空白和选中背景，
+            // 否则整个列表没有状态点时，拖动分栏会把标题当作普通网页整体拉伸。
+            if (!r.height || r.bottom <= view.top || r.top >= view.bottom) continue;
+            if (!r.width && !part.classList.contains('chat-side')) continue;
             const row = part.parentElement;
             edges.set(row, Math.min(edges.get(row) ?? Infinity, r.left));
         }
@@ -1256,7 +1222,7 @@ function beginRunStateScroll() {
     }, 160);
 }
 function endRunStateScroll() {
-    if (!host.classList.contains('run-state-scrolling')) return;
+    if (pulling || !host.classList.contains('run-state-scrolling')) return;
     if (host.classList.contains('run-state-animating')) {
         // 高度过渡中坐标是中间帧：撤掉滚动标记即可（静态点样式仍由 animating 接管），
         // 由 beginRunStateAnimate 的结束定时器重新上报
@@ -1298,7 +1264,7 @@ function syncRunStateOverlay() {
     }).catch(() => { runStateOverlaySig = ''; });
 }
 window.addEventListener('resize', scheduleRunStateOverlay);
-// 会话行的操作和时间共用同一列，状态点固定。只在项目或分组的工具栏显隐时重新量列宽。
+// 操作出现后标题会让位。只在切换行时重测分界，行内移动不重复测量。
 let hoveredToolbarRow = null;
 function trackHoveredToolbar(row) {
     if (row === hoveredToolbarRow) return;
@@ -1308,7 +1274,7 @@ function trackHoveredToolbar(row) {
 host.addEventListener('pointerover', e => {
     scheduleSessionPreview(e.buttons || e.target.closest?.('.chat-actions') ? null :
         e.target.closest?.('.list-item.history, .list-item.member, .list-item.archived'));
-    trackHoveredToolbar(e.target.closest?.('.list-item.project, .list-item.label') || null);
+    trackHoveredToolbar(e.target.closest?.('.list-item.project, .list-item.label, .list-item.history, .list-item.archived') || null);
 }, {passive:true});
 host.addEventListener('pointerleave', () => {
     clearSessionPreview();
@@ -1323,10 +1289,8 @@ window.__drifoxResyncRunState = function () {
     if (!host.classList.contains('run-state-scrolling')) scheduleRunStateOverlay();
 };
 
-const formatMeta = meta => (meta || '').replace('分钟前','分').replace('小时前','时').replace('天前','天');
-
 // 行结构键：这些字段变化会改变 DOM 结构（图标/按钮/类名），需整行重建；
-// 其余字段（title/meta/state/selected/opened/members 数量）走增量更新。
+// 其余字段（title/state/selected/opened/members 数量）走增量更新。
 function rowShape(item) {
     if (item.kind === 'member') return ['member', item.id, item.project || '', item.name || ''].join('|');
     return ['chat', item.kind, item.id, item.team || '', item.path || '', item.flat ? 1 : 0,
@@ -1337,29 +1301,28 @@ function setUnread(b, parts, item) {
     const want = !!item.unread;
     if (parts.unread === want) return;
     parts.unread = want;
-    if (parts.side) parts.side.classList.toggle('has-unread', want);
     if (parts.unreadDot) { parts.unreadDot.remove(); parts.unreadDot = null; }
     if (!want) return;
     const dot = el('span', 'unread-dot');
     dot.title = '未读';
     dot.setAttribute('aria-hidden', 'true');
-    if (parts.side) parts.side.insertBefore(dot, parts.time);
+    if (parts.side) parts.side.append(dot);
     else if (parts.caption) b.insertBefore(dot, parts.caption);
     else b.append(dot);
     parts.unreadDot = dot;
 }
 
 function setRowState(node, b, parts, item) {
-    if (parts.state !== item.state) {
+    // 思考和输出共用同一枚运行环，保留原节点及其位置。
+    if (stateKind(parts.state) !== stateKind(item.state)) {
         parts.state = item.state;
         if (parts.stateBadge) { parts.stateBadge.remove(); parts.stateBadge = null; }
         const badge = stateBadge(item.state);
         if (badge) {
-            if (parts.side) parts.side.insertBefore(badge, parts.time);
-            else b.append(badge);
+            if (parts.side) parts.side.append(badge);
+            else b.insertBefore(badge, parts.caption);
             parts.stateBadge = badge;
         }
-        // 运行中（有状态徽标）不显示右侧时间
         if (parts.side) {
             parts.side.classList.toggle('has-state', !!badge);
             parts.side.classList.toggle('state-error', item.state === 'error');
@@ -1412,13 +1375,12 @@ function updateRow(node, item) {
         parts.title = item.title;
         const title = chatCaption(b, item);
         parts.captionText.textContent = title;
-        parts.captionText.dataset.full = title;
-        parts.captionText._fitSig = '';
+        parts.captionText._captionFadePaint = null;
+        parts.captionText._captionFadeSig = null;
+        queueCaptionFade(parts.caption);
         if (node._slide) stopCaptionSlide(node);
     }
     if (node._item.desc !== item.desc) b.setAttribute('aria-description', item.desc || '');
-    const meta = formatMeta(item.meta);
-    if (parts.time.textContent !== meta) parts.time.textContent = meta;
     setRowState(node, b, parts, item);
     if (item.team) {
         const opened = String(!!item.opened);
@@ -1452,6 +1414,18 @@ function renderRow(node, item) {
     }
     // 滚动或搜索换词可让同一节点换 ID，按钮回调始终取节点当前绑定的会话。
     if (prev && prev.id !== item.id && node._parts && updateRow(node, item)) return;
+    // 推送只改项目计数时不重建标题和按钮，否则会打断键盘焦点、标题滑动与折叠动效。
+    if (prev && item.kind === 'project' &&
+        (prev.runCount !== item.runCount || prev.waitCount !== item.waitCount || prev.errCount !== item.errCount) &&
+        sameTreeItem({...prev, runCount:item.runCount, waitCount:item.waitCount, errCount:item.errCount}, item)) {
+        const button = node.querySelector('.project-name');
+        const current = node.querySelector('.project-state-counts');
+        const badge = projectCountBadge(item, current);
+        if (!badge) current?.remove();
+        else if (!current) button.after(badge);
+        button.title = badge ? item.id + ' · ' + badge.title : item.id;
+        return;
+    }
     // 折叠只改按钮状态，保留键盘焦点、拖拽命中和箭头的过渡起点。
     if (prev && (item.section || item.kind === 'project') && prev.folded !== item.folded &&
         sameTreeItem({...prev, folded:item.folded}, item)) {
@@ -1498,6 +1472,12 @@ function renderRow(node, item) {
         } else {
             node.append(el('span','grow',item.title));
         }
+        if (item.filter && item.filter !== state.filterAll) {
+            const reset = control(nameOf(item.filter), 'close', () => filterProject(state.filterAll), 'reset-filter');
+            reset.title = '当前项目：' + nameOf(item.filter) + ' · 点击显示全部项目';
+            reset.setAttribute('aria-label', reset.title);
+            node.append(reset);
+        }
         if (item.id === 'pins') {
             const actions = el('div', 'label-actions');
             if (item.canSort) {
@@ -1511,12 +1491,6 @@ function renderRow(node, item) {
                 control('新建会话','compose',() => act('new_session')));
             node.append(actions);
         } else if (item.id === 'projects') {
-            if (state.filter !== state.filterAll) {
-                const reset = control(nameOf(state.filter), 'close', () => filterProject(state.filterAll), 'reset-filter');
-                reset.title = '当前项目：' + nameOf(state.filter) + ' · 点击显示全部项目';
-                reset.setAttribute('aria-label', reset.title);
-                node.append(reset);
-            }
             const actions = el('div', 'label-actions');
             actions.append(control('筛选与整理项目','sliders', e => settingsMenu(e.currentTarget)),
                 prefs.layout === 'merged'
@@ -1712,8 +1686,12 @@ function paintFoldRows() {
     clipFoldRows('project');
     clipFoldRows('section');
     clipFoldRows('tab');
-    for (const {node, units} of movingRows) {
-        node.style.setProperty('--fold-height', (rowHeightPx * units) + 'px');
+    // 仅裁切边界附近的行在变化。避免每帧重写整组的 CSS 变量。
+    for (const row of movingRows) {
+        const height = rowHeightPx * row.units;
+        if (row.height === height) continue;
+        row.height = height;
+        row.node.style.setProperty('--fold-height', height + 'px');
     }
 }
 
@@ -1740,21 +1718,28 @@ function syncFoldRows() {
 
 function stepFolds(now) {
     foldFrame = 0;
-    let finished = false;
+    let finished = false, collapsed = false;
     for (const [key, motion] of folds) {
         const t = Math.max(0, Math.min(1, (now - motion.start) / motion.duration));
         motion.value = motion.to + (motion.from - motion.to) * (1 - t) ** 2;
         if (t === 1 || !state.motion || document.hidden || list.isVirtual()) {
             folds.delete(key);
             finished = true;
+            if (motion.to === 0) collapsed = true;
         }
     }
-    if (finished) draw();
-    else paintFoldRows();
+    // 收起完成才需要从列表移除子行。展开、翻页和切换归档在起始帧已经提交全部行。
+    if (collapsed) draw();
+    else if (finished) {
+        syncFoldRows();
+        syncPointerHover();
+    } else paintFoldRows();
     if (folds.size) foldFrame = requestAnimationFrame(stepFolds);
 }
 
 function toggleFold(field, id, key) {
+    // 键盘折叠会移除拖动源或命中行，先取消待提交的拖动帧。
+    cancelDrag();
     // 虚拟列表按固定行高计算窗口，直接切换可见集合，滚动时不临时装载整组。
     if (state.motion && !list.isVirtual() && !document.hidden) {
         const to = Number(prefs[field].includes(id));
@@ -1765,7 +1750,18 @@ function toggleFold(field, id, key) {
     } else {
         folds.delete(key);
     }
+    const focused = document.activeElement;
     toggle(field, id);
+    // 整个分区开合可能切换虚拟/普通列表。只把焦点交还被重建的原开关。
+    const selector = field === 'folded' ? '.project-name' : '.section-toggle';
+    if (!focused || focused.isConnected || !focused.matches(selector) ||
+        focused.closest('.list-item')?._item.id !== id) return;
+    for (const button of host.querySelectorAll(selector)) {
+        if (button.closest('.list-item')._item.id === id) {
+            button.focus({preventScroll:true});
+            break;
+        }
+    }
 }
 
 function toggleProjectFold(project) {
@@ -1832,7 +1828,7 @@ function renderChat(node,item) {
     b.removeAttribute('title');
     b.setAttribute('aria-description', item.desc || '');
     const caption = el('span', 'caption');
-    const captionText = fit(chatCaption(b, item), 'caption-text', true);
+    const captionText = el('span', 'caption-text', chatCaption(b, item));
     caption.append(captionText);
     let detail = null;
     if (item.zone === 'search') {
@@ -1854,17 +1850,15 @@ function renderChat(node,item) {
     }
     const side = el('div', 'chat-side');
     const runState = stateBadge(item.state);
-    const time = el('span', 'time', formatMeta(item.meta));
     if (runState) {
         side.append(runState);
         side.classList.add('has-state');
         if (item.state === 'error') side.classList.add('state-error');
     }
-    side.append(time);
     if (!member) side.append(chatActions(item, current));
     node.append(b, side);
     node._parts = {kind:'chat', b, caption, captionText, detail, side, stateBadge: runState, state: item.state,
-        time, title: item.title, selected: !!item.selected, memberCount, unread: false, unreadDot: null};
+        title: item.title, selected: !!item.selected, memberCount, unread: false, unreadDot: null};
     setUnread(b, node._parts, item);
     node.onmouseenter = () => startCaptionSlide(node);
     node.onmouseleave = () => stopCaptionSlide(node);
@@ -2123,7 +2117,7 @@ function cancelDrag() {
     if (!d.ghost) return;
     suppressClick = true;
     window.setTimeout(() => { suppressClick = false; }, 100);
-    if (d.frame) cancelAnimationFrame(d.frame);
+    if (d.frame != null) cancelAnimationFrame(d.frame);
     d.ghost.remove();
     d.indicator.remove();
     d.target?.classList.remove('drop-inside');
@@ -2148,10 +2142,18 @@ function dragMove(e) {
         if (d.items.length > 1) d.ghost.append(el('span','drag-count',String(d.items.length)));
         d.indicator = el('div', 'drag-indicator');
         d.indicator.append(el('span', 'drag-dot'));
-        document.body.append(d.ghost, d.indicator);
     }
     e.preventDefault();
-    updateDrag(d);
+    scheduleDrag(d);
+}
+
+// 同一帧只测最后一个指针位置。边缘滚动共用这次调度，换向或离开边缘时不沿用旧速度。
+function scheduleDrag(d) {
+    if (d.frame != null) return;
+    d.frame = requestAnimationFrame(() => {
+        d.frame = null;
+        if (drag === d) updateDrag(d);
+    });
 }
 
 // 子行共享父项目的分区槽位。分区或项目重排时插入线跨过下属的所有行。
@@ -2216,65 +2218,79 @@ function dropAt(d, row, offset, icon, top, height) {
     return around(section === 'projects' ? 'merged' : section, row.id, {after, y});
 }
 
-function updateDrag(d) {
-    const box = host.getBoundingClientRect();
-    const inside = d.x >= box.left && d.x < box.right && d.y >= box.top && d.y < box.bottom;
-    const height = rowHeight();
-    d.ghost.style.left = Math.max(box.left+4, Math.min(d.x+10, box.right-160)) + 'px';
-    d.ghost.style.top = (d.y+height+14 < box.bottom ? d.y+12 : d.y-height-12) + 'px';
-    d.target?.classList.remove('drop-inside');
-    d.target = null;
-    d.indicator.style.display = 'none';
-    d.drop = null;
-    if (!inside) return;
-    const margin = Math.max(16, box.height*.03);
-    const speed = d.y < box.top+margin ? -4 : d.y >= box.bottom-margin ? 4 : 0;
-    if (speed && !d.frame) {
-        d.frame = requestAnimationFrame(() => {
-            d.frame = null;
-            if (drag !== d) return;
+// 先读命中位置，再更新浮层，避免 elementFromPoint 强制提交刚修改的浮层布局。
+function locateDrop(d, box, scroll = false) {
+    if (d.x < box.left || d.x >= box.right || d.y < box.top || d.y >= box.bottom) return null;
+    if (scroll) {
+        const margin = Math.max(16, box.height*.03);
+        const speed = d.y < box.top+margin ? -4 : d.y >= box.bottom-margin ? 4 : 0;
+        if (speed) {
             const prev = host.scrollTop;
-            host.scrollTop += speed;
-            if (prev !== host.scrollTop) updateDrag(d);
-        });
+            host.scrollTop = prev + speed;
+            if (prev !== host.scrollTop) scheduleDrag(d);
+        }
+    }
+    if (d.item.kind !== 'label' && !host.scrollTop && d.y < box.top+12 &&
+        !list.items.some(r => r.kind === 'label' && r.id === 'pins')) {
+        return {dest:'pins', y:box.top+2, pinHint:true};
     }
     const hit = document.elementFromPoint(d.x,d.y);
     const node = hit?.closest('.list-item');
     const row = node?._item;
-    let drop;
-    if (d.item.kind !== 'label' && !host.scrollTop && d.y < box.top+12 &&
-        !list.items.some(r => r.kind === 'label' && r.id === 'pins')) {
-        drop = {dest:'pins',y:box.top+2};
-        d.ghost.firstChild.textContent = '置顶 · ' + d.item.title;
-    } else {
-        d.ghost.firstChild.textContent = d.item.title;
-        if (!row) {
-            const last = list.items[list.items.length-1];
-            if (!last || !host.lastElementChild || d.y < box.top+list.items.length*height-host.scrollTop) return;
-            const section = last.sectionId || last.id;
-            const dest = d.item.kind === 'label' ? 'sections' : section;
-            if (dest === 'projects' && d.item.kind !== 'project') return;
-            if (dest === 'recent' && d.item.kind === 'project') return;
-            drop = {dest,before:null,y:box.top+list.items.length*height-host.scrollTop};
-        } else {
-            const rect = node.getBoundingClientRect();
-            drop = dropAt(d, row, d.y-rect.top, !!hit.closest('.folder-glyph'), rect.top, rect.height);
+    if (!row) {
+        const last = list.items[list.items.length-1];
+        const y = box.top+list.items.length*rowHeight()-host.scrollTop;
+        if (!last || !host.lastElementChild || d.y < y) return null;
+        const dest = d.item.kind === 'label' ? 'sections' : last.sectionId || last.id;
+        if (dest === 'projects' && d.item.kind !== 'project') return null;
+        if (dest === 'recent' && d.item.kind === 'project') return null;
+        return {dest,before:null,y};
+    }
+    const rect = node.getBoundingClientRect();
+    const drop = dropAt(d, row, d.y-rect.top, !!hit.closest('.folder-glyph'), rect.top, rect.height);
+    if (drop && drop.y == null) drop.target = node;
+    return drop;
+}
+
+function updateDrag(d) {
+    const box = host.getBoundingClientRect();
+    const drop = locateDrop(d, box, true);
+    const height = rowHeight();
+    const x = Math.max(box.left+4, Math.min(d.x+10, box.right-160));
+    let y = d.y+height+14 < box.bottom ? d.y+12 : d.y-height-12;
+    if (drop && drop.y != null) {
+        const gap = drop.y >= d.y ? d.y-42 : d.y+12;
+        if (gap > box.top && gap+30 < box.bottom) y = gap;
+        const left = isProjectKey(drop.dest) ? 26 : 8;
+        const top = Math.max(box.top+1, Math.min(box.bottom-1,drop.y))-1;
+        Object.assign(d.indicator.style, {display:'block', width:(box.width-left-14)+'px',
+            transform:'translate('+(box.left+left)+'px,'+top+'px)'});
+    } else d.indicator.style.display = 'none';
+    if (d.target !== drop?.target) {
+        d.target?.classList.remove('drop-inside');
+        d.target = drop?.target;
+        d.target?.classList.add('drop-inside');
+    }
+    d.ghost.style.transform = 'translate('+x+'px,'+y+'px)';
+    if (!d.ghost.isConnected) document.body.append(d.ghost, d.indicator);
+    // Servo 不会自动画省略号。首次显示和置顶提示切换时量一次，拖动中不按帧重排标题。
+    const caption = drop?.pinHint ? '置顶 · ' + d.item.title : d.item.title;
+    if (d.caption !== caption) {
+        d.caption = caption;
+        const label = d.ghost.firstChild;
+        label.textContent = caption;
+        const width = label.clientWidth;
+        if (width && label.scrollWidth > width) {
+            if (d.ctx === undefined) {
+                try { d.ctx = document.createElement('canvas').getContext('2d'); }
+                catch (_) { d.ctx = null; }
+            }
+            if (d.ctx) {
+                d.ctx.font = getComputedStyle(label).font;
+                label.textContent = fitSummary(caption, width, d.ctx);
+            }
         }
     }
-    if (!drop) return;
-    if (drop.y != null) {
-        const gap = drop.y >= d.y ? d.y-42 : d.y+12;
-        if (gap > box.top && gap+30 < box.bottom) d.ghost.style.top = gap+'px';
-    }
-    d.drop = drop;
-    if (drop.y == null) {
-        d.target = node;
-        node.classList.add('drop-inside');
-        return;
-    }
-    const left = isProjectKey(drop.dest) ? 26 : 8;
-    Object.assign(d.indicator.style, {display:'block',left:(box.left+left)+'px',width:(box.width-left-14)+'px',
-        top:(Math.max(box.top+1,Math.min(box.bottom-1,drop.y))-1)+'px'});
 }
 
 function dragEnd(e) {
@@ -2283,7 +2299,8 @@ function dragEnd(e) {
     if (d.ghost) {
         d.x = e.clientX;
         d.y = e.clientY;
-        updateDrag(d);
+        // 松手可能早于下一帧或在另一个项目上，按最终坐标提交，不再滚动。
+        d.drop = locateDrop(d, host.getBoundingClientRect());
     }
     cancelDrag();
     if (!d.drop) return;
@@ -2306,6 +2323,8 @@ function dragEnd(e) {
 
 host.addEventListener('lostpointercapture', e => { if (e.target === host) cancelDrag(); });
 window.addEventListener('blur', cancelDrag);
+window.addEventListener('pagehide', cancelDrag);
+document.addEventListener('visibilitychange', () => { if (document.hidden) cancelDrag(); });
 document.addEventListener('keydown', e => {
     if (e.key === 'Escape' && (drag || marked.size)) {
         e.preventDefault();
@@ -2316,7 +2335,8 @@ document.addEventListener('keydown', e => {
 }, true);
 document.addEventListener('pointerdown', () => { suppressClick = false; }, true);
 document.addEventListener('click', e => {
-    if (!suppressClick) return;
+    // 仅拦截拖动松手产生的指针点击，键盘激活和无障碍点击的 detail 为 0。
+    if (!suppressClick || e.detail === 0) return;
     suppressClick = false;
     e.stopPropagation();
     e.preventDefault();
@@ -2488,9 +2508,26 @@ function patchProjected(kind, id, fields) {
 
 function applyDelta(delta) {
     if (state.tab !== 'history' || (state.rev != null && delta.rev <= state.rev)) return;
-    if (state.rev == null || delta.base > state.rev) {
+    if (delta.reload || state.rev == null || delta.base > state.rev) {
         // 文档重建或桥接消息有缺口，先恢复完整模型。
         drifox.rpc('data').then(apply).catch(report);
+        return;
+    }
+    if (delta.fronts) {
+        // 在副本上依次回放同一拍的续聊和新建。文档已换过列表时直接取权威快照。
+        const rows = state.rows.slice();
+        for (const {remove, drop, row} of delta.fronts) {
+            const old = drop && rows[remove];
+            const mismatch = drop ? old?.id !== drop : remove !== rows.length;
+            if (mismatch || old?.team || old?.members?.length || row.team || row.members?.length
+                || (drop !== row.id && stateRowById.has(row.id)) || stateRowById.size !== state.rows.length) {
+                drifox.rpc('data').then(apply).catch(report);
+                return;
+            }
+            if (drop) rows.splice(remove, 1);
+            rows.unshift(row);
+        }
+        apply({...state, rows, rev:delta.rev, windowId:delta.windowId}, delta);
         return;
     }
     let regroup = false;
@@ -2498,13 +2535,15 @@ function applyDelta(delta) {
         const row = stateRowById.get(id);
         if (!row) continue;
         if (searchTop !== null || (prefs.sort === 'title' && 'title' in fields)) regroup = true;
+        if ('title' in fields) {
+            titleOrders.delete(projectKey(row.project));
+            titleOrders.delete('merged');
+        }
         Object.assign(row, fields);
         if (!regroup) patchProjected('history', id, fields);
     }
     const previous = selectedRow;
-    selectedRow = stateRowById.get(delta.id) || null;
-    if (previous) previous.selected = false;
-    if (selectedRow) selectedRow.selected = true;
+    selectHistoryRow(delta.id);
     state.rev = delta.rev;
     if (state.windowId !== delta.windowId) {
         // 与切换窗口的完整快照保持相同的搜索、拖拽和滚动语义。
@@ -2546,6 +2585,14 @@ function applyStatePatch(payload) {
     const unreadRows = payload.unreadRows || {};
     const unreadMembers = payload.unreadMembers || {};
     const affected = new Set();
+    let regroup = false;
+    function updateStatus(item, key, value) {
+        // 未读与运行状态是独立条件。只在进出当前筛选集合时才需要重排。
+        const check = statusFilter && !regroup;
+        const matched = check && matchesStatus(item);
+        item[key] = value;
+        if (check && matched !== matchesStatus(item)) regroup = true;
+    }
     function beforeChange(row) {
         if (!row || row.temp || archiving.has(row.id) || affected.has(row) || searchTop !== null) return;
         const bucket = projectCounts.get(row.project);
@@ -2559,7 +2606,7 @@ function applyStatePatch(payload) {
         delete pendingState.rows[id];
         if (row.state !== rowStates[id]) {
             beforeChange(row);
-            row.state = rowStates[id];
+            updateStatus(row, 'state', rowStates[id]);
         }
     }
     for (const id in memberStates) {
@@ -2568,23 +2615,22 @@ function applyStatePatch(payload) {
         delete pendingState.members[id];
         if (member.state !== memberStates[id]) {
             beforeChange(memberOwners.get(id));
-            member.state = memberStates[id];
+            updateStatus(member, 'state', memberStates[id]);
         }
     }
     for (const id in unreadRows) {
         const row = stateRowById.get(id);
         if (!row) { pendingState.unreadRows[id] = !!unreadRows[id]; continue; }
         delete pendingState.unreadRows[id];
-        if (!!row.unread !== !!unreadRows[id]) row.unread = !!unreadRows[id];
+        if (!!row.unread !== !!unreadRows[id]) updateStatus(row, 'unread', !!unreadRows[id]);
     }
     for (const id in unreadMembers) {
         const member = stateMemberById.get(id);
         if (!member) { pendingState.unreadMembers[id] = !!unreadMembers[id]; continue; }
         delete pendingState.unreadMembers[id];
-        if (!!member.unread !== !!unreadMembers[id]) member.unread = !!unreadMembers[id];
+        if (!!member.unread !== !!unreadMembers[id]) updateStatus(member, 'unread', !!unreadMembers[id]);
     }
-    // 状态筛选会改变成员集合，普通模式仍只原位更新徽标。
-    if (statusFilter) {
+    if (regroup) {
         draw();
         return;
     }

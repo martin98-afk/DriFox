@@ -9,6 +9,7 @@ import json
 import mimetypes
 import os
 import re
+import tempfile
 import threading
 import time
 import uuid
@@ -28,6 +29,34 @@ from .store import uid as _id
 mcp_clients = use("service.tool_runtime:mcp_clients")
 
 PLUGIN_NAME = "system-bot"
+
+
+def latest_matches(rows, *, key):
+    """两个搜索入口各用原有的时间键，保留时间相同时的遍历顺序。"""
+    batch = []
+    for row in rows:
+        batch.append(row)
+        if len(batch) == 1024:
+            batch.sort(key=key, reverse=True)
+            del batch[200:]
+    batch.sort(key=key, reverse=True)
+    return batch[:200]
+
+
+def _extension_matches(data, terms):
+    for group, field, fallback in (("bots", "chat", "Bot"), ("rooms", "log", "群聊")):
+        for target in data[group]:
+            for line in target.get(field) or ():
+                text = str(line.get("text") or "")
+                # 长正文的关键词可能集中在开头。前缀全命中即可返回，未命中仍检查全文及跨界词。
+                if len(text) > 2048:
+                    prefix = text[:128].casefold()
+                    if all(term in prefix for term in terms):
+                        yield target.get("name") or fallback, line, text
+                        continue
+                folded = text.casefold()
+                if all(term in folded for term in terms):
+                    yield target.get("name") or fallback, line, text
 
 
 class Services:
@@ -68,7 +97,10 @@ class Services:
         return snapshot
 
     def _snapshot_locked(self) -> dict[str, Any]:
-        snapshot = {
+        return self.project(self._raw_snapshot_locked())
+
+    def _raw_snapshot_locked(self) -> dict[str, Any]:
+        return {
             "state": {
                 "version": 1,
                 "bots": self.data["bots"],
@@ -119,7 +151,6 @@ class Services:
             + sum(len(bot["chat"]) for bot in self.data["bots"])
             + sum(len(room["log"]) for room in self.data["rooms"]),
         }
-        return self.project(snapshot)
 
     def _upload_attachment(self, payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action") or "")
@@ -138,7 +169,7 @@ class Services:
                 "size": size,
                 "mimeType": str(payload.get("mimeType") or mimetypes.guess_type(name)[0] or "application/octet-stream"),
                 "offset": 0,
-                "chunks": [],
+                "file": None,
             }
             return {"id": upload_id}
         upload_id = str(payload.get("id") or "")
@@ -146,10 +177,12 @@ class Services:
         if upload is None:
             raise ValueError("附件上传已过期，请重新选择文件。")
         if action == "cancel":
-            self.uploads.pop(upload_id, None)
+            self._cancel_attachment(upload_id)
             return {"cancelled": True}
         if action == "chunk":
             chunk = str(payload.get("chunk") or "")
+            if len(chunk) > 48_000:
+                raise ValueError("附件数据块顺序或大小无效。")
             try:
                 offset = int(payload.get("offset") or 0)
                 data = base64.b64decode(chunk, validate=True)
@@ -161,23 +194,46 @@ class Services:
                 or upload["offset"] + len(chunk) > ((upload["size"] + 2) // 3) * 4
             ):
                 raise ValueError("附件数据块顺序或大小无效。")
-            upload["chunks"].append(data)
+            # 在目标目录边收边写，完成时只做原子改名。尚未上传数据的请求不占文件句柄。
+            if data:
+                if upload["file"] is None:
+                    root = self.path.parent / "attachments"
+                    root.mkdir(parents=True, exist_ok=True)
+                    upload["file"] = tempfile.NamedTemporaryFile(dir=root, suffix=".tmp", delete_on_close=False)
+                try:
+                    upload["file"].write(data)
+                except OSError:
+                    self._cancel_attachment(upload_id)
+                    raise
             upload["offset"] += len(chunk)
             return {"received": upload["offset"]}
         if action != "finish":
             raise ValueError("未知附件操作。")
-        data = b"".join(upload["chunks"])
-        if len(data) != upload["size"]:
+        stream = upload["file"]
+        if stream is None or stream.tell() != upload["size"]:
             raise ValueError("附件上传未完整，请重新选择文件。")
-        root = self.path.parent / "attachments"
-        root.mkdir(parents=True, exist_ok=True)
         suffix = Path(upload["name"]).suffix[:20]
-        path = root / f"{_id()}{suffix}"
-        temporary = path.with_name(path.name + ".tmp")
-        temporary.write_bytes(data)
-        os.replace(temporary, path)
-        self.uploads.pop(upload_id, None)
-        return {"name": upload["name"], "path": str(path), "size": len(data), "mimeType": upload["mimeType"]}
+        path = Path(stream.name).with_name(f"{_id()}{suffix}")
+        self.uploads.pop(upload_id)
+        with stream:
+            stream.close()
+            os.replace(stream.name, path)
+        return {"name": upload["name"], "path": str(path), "size": upload["size"], "mimeType": upload["mimeType"]}
+
+    def _cancel_attachment(self, upload_id):
+        stream = self.uploads.pop(upload_id)["file"]
+        if stream is not None:
+            with stream:
+                pass
+
+    def close_uploads(self):
+        for key in tuple(self.uploads):
+            try:
+                self._cancel_attachment(key)
+            except OSError as exc:
+                logger.warning("清理 Bot 附件临时文件失败: {}", exc)
+        self.skill_uploads.clear()
+        self.secret_transfers.clear()
 
     def _attachment_preview(self, payload: dict[str, Any]) -> dict[str, str]:
         with self.lock:
@@ -1267,8 +1323,10 @@ class Services:
             files = 0
             total = 0
             if root.is_dir():
+                # 未完成的分块上传还不属于用户附件。
+                pending = {Path(u["file"].name) for u in self.uploads.values() if u["file"] is not None}
                 for item in root.iterdir():
-                    if item.is_file():
+                    if item not in pending and item.is_file():
                         files += 1
                         try:
                             total += item.stat().st_size
@@ -1288,36 +1346,21 @@ class Services:
             return {"index": dict(self.usage_index)}
         if action == "search":
             terms = [term.casefold() for term in str(payload.get("query") or "").split() if term.strip()]
-            results: list[dict[str, Any]] = []
-            if terms:
-                for bot in self.data["bots"]:
-                    for line in bot.get("chat") or []:
-                        text = str(line.get("text") or "")
-                        if all(term in text.casefold() for term in terms):
-                            results.append(
-                                {
-                                    "name": bot.get("name") or "Bot",
-                                    "who": line.get("who") or "",
-                                    "at": line.get("at") or "",
-                                    "text": text[:2000],
-                                    "sessionId": None,
-                                }
-                            )
-                for room in self.data["rooms"]:
-                    for line in room.get("log") or []:
-                        text = str(line.get("text") or "")
-                        if all(term in text.casefold() for term in terms):
-                            results.append(
-                                {
-                                    "name": room.get("name") or "群聊",
-                                    "who": line.get("who") or "",
-                                    "at": line.get("at") or "",
-                                    "text": text[:2000],
-                                    "sessionId": None,
-                                }
-                            )
-            results.sort(key=lambda row: str(row.get("at") or ""), reverse=True)
-            return {"results": results[:200]}
+            if not terms:
+                return {"results": []}
+            rows = latest_matches(_extension_matches(self.data, terms), key=lambda row: str(row[1].get("at") or ""))
+            return {
+                "results": [
+                    {
+                        "name": name,
+                        "who": line.get("who") or "",
+                        "at": line.get("at") or "",
+                        "text": text[:2000],
+                        "sessionId": None,
+                    }
+                    for name, line, text in rows
+                ]
+            }
         if action == "apiToken":
             ext = self._extensions_config_locked()
             token = uuid.uuid4().hex

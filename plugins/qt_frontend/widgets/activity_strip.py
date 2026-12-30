@@ -31,6 +31,7 @@ class ActivityStrip:
         self._on_activate = on_activate
         self._ids: list[str] = []  # index → session_id（与 panel 的 tab index 对齐）
         self._rows: dict[str, conversation_activity.ActivityRow] = {}
+        self._positions: dict[str, int] = {}
         self._active_session = ""
         self._unread: set[str] = set()  # 后台运行结束、未读滞留的会话（行保留，蓝闪至已读）
         self._muted = False  # 数据投影期间（增删行 → TabPanel 自动选中/发 tabSelected）不触发会话激活
@@ -45,10 +46,12 @@ class ActivityStrip:
         return list(self._ids)
 
     def index_of(self, session_id: str) -> int:
-        try:
-            return self._ids.index(session_id)
-        except ValueError:
-            return -1
+        idx = self._positions.get(session_id, -1)
+        if idx < 0 or (idx < len(self._ids) and self._ids[idx] == session_id):
+            return idx
+        # 中间删行后按需重建。批量倒序移除不会反复移动后缀索引。
+        self._positions = {sid: i for i, sid in enumerate(self._ids)}
+        return self._positions.get(session_id, -1)
 
     def session_at(self, index: int) -> str:
         return self._ids[index] if 0 <= index < len(self._ids) else ""
@@ -85,6 +88,7 @@ class ActivityStrip:
             if idx < 0:
                 # 行 ↔ session_id 随 add_tab 一起登记（add_tab 内会同步重建工作区树）
                 idx = int(self._panel.add_tab(title=row.title or "对话", session_id=session_id))
+                self._positions[session_id] = len(self._ids)
                 self._ids.append(session_id)
             self._render(idx, row)
             self._rows[session_id] = row
@@ -217,6 +221,7 @@ class ActivityStrip:
         try:
             self._panel.remove_tab(idx)
             del self._ids[idx]
+            del self._positions[session_id]
         finally:
             self._muted = prev_muted
 

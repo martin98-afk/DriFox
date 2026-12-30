@@ -65,15 +65,32 @@ class SessionStream:
 
     def __init__(self):
         self._chunks = {}
+        self._packed = {}
 
     def append(self, key, text):
-        self._chunks.setdefault(key, []).append(text)
+        parts = self._chunks.get(key)
+        if parts is None:
+            self._chunks[key] = [text]
+            return
+        parts.append(text)
+        # 只合并新到的一批短片段，不反复复制前缀。大块沿用原引用，避免单个表情拓宽整批长正文。
+        if len(parts) >= 128:
+            packed = self._packed.setdefault(key, [])
+            if sum(map(len, parts)) <= 2048:
+                packed.append("".join(parts))
+            else:
+                packed.extend(parts)
+            parts.clear()
 
     def clear(self):
         self._chunks.clear()
+        self._packed.clear()
 
     def snapshot(self):
-        return {key: "".join(parts) for key, parts in self._chunks.items()}
+        return {
+            key: "".join(prefix + parts if (prefix := self._packed.get(key)) else parts)
+            for key, parts in self._chunks.items()
+        }
 
     def dump_live(self):
         return self.snapshot()
@@ -90,7 +107,8 @@ class SessionStream:
     def validate_live(self):
         return all(
             key in ("text", "reasoning") and all(isinstance(part, str) for part in parts)
-            for key, parts in self._chunks.items()
+            for group in (self._packed, self._chunks)
+            for key, parts in group.items()
         )
 
 

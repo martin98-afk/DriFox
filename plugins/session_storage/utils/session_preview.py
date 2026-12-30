@@ -87,6 +87,24 @@ def _clip_preview(text: str, max_len: int) -> str:
     return cut + "..."
 
 
+_PLAIN_WORD = re.compile(r"\S+")
+
+
+def _plain_prefix(text: str, limit: int) -> str:
+    """只折叠预览需要的空白，多取一字供截断判断。"""
+    parts = []
+    remaining = limit + 1
+    for word in _PLAIN_WORD.finditer(text):
+        if parts:
+            remaining -= 1
+        size = min(remaining, word.end() - word.start())
+        parts.append(text[word.start() : word.start() + size])
+        remaining -= size
+        if not remaining:
+            break
+    return " ".join(parts)
+
+
 def get_reply_preview(content: Any, max_len: int = 100) -> str:
     """把 assistant 回复原文清洗成通知正文预览（单行纯文本）。
 
@@ -98,6 +116,9 @@ def get_reply_preview(content: Any, max_len: int = 100) -> str:
     由调用方决定兜底文案。
     """
     raw = str(content or "")
+    # 排除所有行级、行内及协议语法（含数字列表的句点和右括号）。
+    if len(raw) >= 4096 and 0 <= max_len <= 512 and not any(c in raw for c in "#>*-+_|[~`<.)"):
+        return _clip_preview(_plain_prefix(raw, max_len), max_len)
     if not raw.strip():
         return ""
 

@@ -319,12 +319,8 @@ def test_startup_observes_registrations_without_guessing_from_manifest(plugin_re
         write(root / folder / "entry.py", "def register(registry): pass")
     pm.rescan_plugin(NAME)
     host._pm_for_deferred = pm
-    watcher = SimpleNamespace(scan_now=lambda **kw: None, _loaded={NAME: {"test"}})
-    providers = SimpleNamespace(ensure_loaded=lambda: None, provider_sources=lambda: [f"plugin:{NAME}"])
-    monkeypatch.setattr(dependencies, "plugin_tool_loader", SimpleNamespace(ensure_plugin_tool_watcher=lambda: watcher))
-    monkeypatch.setattr(dependencies, "provider_loader", SimpleNamespace(ensure_provider_watcher=lambda: watcher))
-    provider_type = SimpleNamespace(get_instance=lambda: providers)
-    monkeypatch.setattr(dependencies, "provider_registry", SimpleNamespace(ProviderRegistry=provider_type))
+    for loader in ("plugin_tool_loader", "provider_loader"):
+        monkeypatch.setattr(dependencies, loader, SimpleNamespace(align_enabled=lambda: {NAME}))
     monkeypatch.setattr(runtime_component_loader, "warmup_runtime_components", lambda: {"model_adapters": {NAME}})
     host._deferred_rescan_plugin_tools()
     host._deferred_warmup_providers()
@@ -478,3 +474,57 @@ def test_batch_runtime_snapshots_are_current_and_read_settings_once(tmp_path, mo
         group["active"]["components"].clear()
         enabled.add("disabled")
         disabled.clear()
+
+
+
+def test_reload_receipts_track_attempts_and_safe_diagnostic(plugin_reload_host, monkeypatch):
+    pm, host = plugin_reload_host
+    manifest = install(pm, "skills")
+    root = manifest.parent.parent
+    path = root / "skills/example.py"
+    reg = get_reloader_registry()
+    reg.register("skills", lambda ctx: True)
+    host._reload_single_plugin(NAME, "skills")
+    first = pm.runtime_snapshot(NAME)["receipts"]["skills"]
+    assert first["stage"] == "dispatch" and first["state"] == "active"
+    assert first["attempt"] == first["active_attempt"] and first["elapsed_ms"] >= 0
+
+    def fault(ctx):
+        compile("broken =", str(path), "exec")
+
+    reg.register("skills", fault)
+    monkeypatch.setattr(host, "_component_registered", lambda name, component: True)
+    host._reload_single_plugin(NAME, "skills")
+    failed = pm.runtime_snapshot(NAME)["receipts"]["skills"]
+    assert failed["attempt"] > first["attempt"]
+    assert failed["active_attempt"] == first["active_attempt"] and failed["state"] == "retained"
+    assert failed["reason"] == "syntax" and failed["error_type"] == "SyntaxError"
+    assert failed["file"] == "skills/example.py" and failed["line"] == 1
+
+    # Returned snapshots can be edited by a consumer without changing the stored receipt.
+    failed["file"] = "mutated"
+    assert pm.runtime_snapshot(NAME)["receipts"]["skills"]["file"] == "skills/example.py"
+    reg.register("skills", lambda ctx: True)
+    host._reload_single_plugin(NAME, "skills")
+    fixed = pm.runtime_snapshot(NAME)["receipts"]["skills"]
+    assert fixed["state"] == "active" and fixed["attempt"] == fixed["active_attempt"] > first["attempt"]
+    assert "file" not in fixed and "reason" not in fixed
+
+
+def test_reload_receipts_ignore_superseded_generation(plugin_reload_host):
+    pm, host = plugin_reload_host
+    install(pm, "skills")
+    reg = get_reloader_registry()
+
+    def outer(ctx):
+        running = pm.runtime_snapshot(NAME)["receipts"]["skills"]
+        assert running["state"] == "loading"
+        reg.register("skills", lambda inner: True)
+        host._reload_single_plugin(NAME, "skills")
+        return False
+
+    reg.register("skills", outer)
+    host._reload_single_plugin(NAME, "skills")
+    current = pm.runtime_snapshot(NAME)["receipts"]["skills"]
+    assert current["state"] == "active" and current["attempt"] == current["active_attempt"]
+    assert current["attempt"] > 1 and "reason" not in current

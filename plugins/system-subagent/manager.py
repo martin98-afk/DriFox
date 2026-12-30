@@ -142,20 +142,24 @@ class SubAgentTaskStore:
         self._ready = False
         self._warned = False
 
-    def ensure(self) -> bool:
-        if self._ready:
+    def ensure(self, *, extra_schema=()) -> bool:
+        if self._ready and not extra_schema:
             return True
         if self._db is None:
             if not self._warned:
                 logger.warning("[SubAgentManager] storage.db 不可用，任务日志不落库")
                 self._warned = True
             return False
-        ok, _ = self._db.execute(
+        statement = (
             f"CREATE TABLE IF NOT EXISTS {self._table} ("
             "task_id TEXT PRIMARY KEY, agent_name TEXT, task_description TEXT, "
             "session_id TEXT, status TEXT, result TEXT, error TEXT, logs TEXT, "
             "summary TEXT, created_at TEXT, updated_at TEXT)"
         )
+        if extra_schema:
+            ok, _ = self._db.ensure_schema((statement, *extra_schema))
+        else:
+            ok, _ = self._db.execute(statement)
         self._ready = bool(ok)
         return self._ready
 

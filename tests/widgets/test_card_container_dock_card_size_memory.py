@@ -249,6 +249,24 @@ class TestHorizontalPerCardSizeMemory:
 
 
 class TestVerticalPerCardSizeMemory:
+    def test_remove_last_dock_card_while_window_moves(self, qtbot, monkeypatch):
+        """拖动窗口时卸载卡片，松手后不再有 resize 可触发一次补算。"""
+        from plugins.qt_frontend.utils import window_drag_state
+
+        w = _MiniBottomHost()
+        qtbot.addWidget(w)
+        w.resize(900, 600)
+        w.show()
+        container = w._bottom_container
+        w._card_manager.show_card("card_a", w._window_id)
+        qtbot.waitUntil(lambda: container.height() > 0 and not container._layout.reveal_height)
+        monkeypatch.setattr(window_drag_state, "any_window_dragging", True)
+        container.remove_card("card_a")
+        w._card_a.hide()
+        window_drag_state.any_window_dragging = False
+        qtbot.waitUntil(lambda: w._splitter.sizes()[1] == 0, timeout=1500)
+        assert not container._layout.reveal_height
+
     def test_bottom_per_card_height_memory(self):
         """BOTTOM 高度按卡片记忆：A 拉高 300，B 恢复 natural，A 恢复 300"""
         w = _MiniBottomHost()

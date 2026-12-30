@@ -223,6 +223,8 @@ class Scene:
         self.batches = []
         self.back = []
         self.owned = {}
+        self._floating = set()
+        self._parked = None
         self.token = object()
         self.exit_key = None
         self.on_exit: Callable[[], None] | None = None
@@ -312,6 +314,56 @@ class Scene:
         setattr(widget, attr, self.token)
         undo.callback(delattr, widget, attr)
 
+    def _retire_owned(self, key, widget):
+        if self._parked is None:
+            _drop(widget)
+        elif _alive(widget):
+            # 暂存本代控件，不调用 retire_live、不换代信号或销毁自定义状态。
+            widget.hide()
+            widget.setParent(None)
+            self._parked[key] = widget
+
+    def park(self):
+        """仅用于同一 Qt 事件轮的候选布局试载；还回宿主控件并保留本代实例。"""
+        if self._parked is not None:
+            raise RuntimeError("布局已在试载")
+        groups, redo = self.plan(), self.back.copy()
+        focused = self.desktop.focusWidget()
+        self._parked = {}
+        try:
+            self.clear()
+        except BaseException:
+            self.discard_parked()
+            raise
+        self.back.clear()
+
+        def revive():
+            if self._parked is None:
+                raise RuntimeError("旧布局已退役")
+            try:
+                for group in groups:
+                    self.apply(group, replay=True)
+                if self._parked:
+                    raise RuntimeError("旧布局存在未恢复的控件")
+                self.back = redo
+                if _alive(focused):
+                    focused.setFocus()
+            except BaseException:
+                try:
+                    self.clear()
+                finally:
+                    self.discard_parked()
+                raise
+            self._parked = None
+
+        return revive
+
+    def discard_parked(self):
+        if self._parked is not None:
+            parked, self._parked = self._parked, None
+            for widget in parked.values():
+                _drop(widget)
+
     def step(self, step, nodes, undo):
         focus = None
         op = step["op"]
@@ -380,20 +432,30 @@ class Scene:
                 raise ValueError("没有可用父控件")
             if step.get("place") == "cover":
                 self._claim(self.desktop, undo, "_studio_cover_by")
-            children = set(parent.children())
-            try:
-                w = factory(parent, deepcopy(options))
-                if not isinstance(w, QWidget) or w.parentWidget() is not parent or w in children or w.isWindow():
-                    raise ValueError("工厂需要返回直属的新 QWidget")
-            except BaseException:
-                for child in parent.children():
-                    if child not in children and isinstance(child, QWidget):
-                        _drop(child)
-                raise
-            undo.callback(_drop, w)
+            if self._parked is not None:
+                w = self._parked.get(key)
+                if not _alive(w):
+                    raise RuntimeError("暂存控件已销毁或缺失")
+                w.setParent(parent)
+                del self._parked[key]
+            else:
+                children = set(parent.children())
+                try:
+                    w = factory(parent, deepcopy(options))
+                    if not isinstance(w, QWidget) or w.parentWidget() is not parent or w in children or w.isWindow():
+                        raise ValueError("工厂需要返回直属的新 QWidget")
+                except BaseException:
+                    for child in parent.children():
+                        if child not in children and isinstance(child, QWidget):
+                            _drop(child)
+                    raise
+            undo.callback(self._retire_owned, key, w)
             self._claim(w, undo, "_studio_added_by")
             self.owned[key] = nodes[key] = w
             undo.callback(self.owned.pop, key, None)
+            if step.get("place") == "float" and kind in {"label", "button", "row", "column"}:
+                self._floating.add(w)
+                undo.callback(self._floating.discard, w)
         else:
             raise ValueError("请选择 add、move 或 style")
         _position(w, target, step, undo)
@@ -412,13 +474,22 @@ class Scene:
             self.exit_key.deleteLater()
         self.exit_key = None
 
+    def _fit_floating(self):
+        # 浮层没有父布局代为调整尺寸。字号、内边距和子项都就位后再测量，
+        # 固定宽高仍由 Qt 的最小/最大尺寸约束，插件自绘控件保留自己的尺寸。
+        for widget in self._floating:
+            if _alive(widget):
+                widget.adjustSize()
+
     def apply(self, steps, *, replay=False):
         if not isinstance(steps, list) or not steps or sum(len(s) for s, _ in self.batches) + len(steps) > 128:
             raise ValueError("请提交非空操作，当前方案最多 128 项")
         nodes = self.nodes()
         with ExitStack() as undo:
+            undo.callback(self._fit_floating)
             for step in steps:
                 self.step(step, nodes, undo)
+            self._fit_floating()
             self.batches.append((deepcopy(steps), undo.pop_all()))
         if not replay:
             self.back.clear()

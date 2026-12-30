@@ -890,6 +890,48 @@ def matching_tools(conn, names):
             yield tool
 
 
+class _MCPEventLoop(asyncio.EventLoop):
+    """记录 SDK 在本循环为 stdio 创建的进程，避免全局替换 SDK 或扫描系统进程。"""
+
+    def __init__(self, lifespans):
+        super().__init__()
+        self._lifespans = lifespans
+        self._stdio = {}
+
+    async def subprocess_exec(self, protocol_factory, program, *args, **kwargs):
+        task = asyncio.current_task()
+        conn = self._lifespans.get(task)
+        transport, protocol = await super().subprocess_exec(protocol_factory, program, *args, **kwargs)
+        if conn is not None and conn.server_type == "stdio":
+            self._stdio[task] = transport, kwargs.get("start_new_session", False)
+            task.add_done_callback(self._forget_stdio)
+        return transport, protocol
+
+    def _forget_stdio(self, task):
+        # 启动器已退出也可能留下同组后代，尤其是 npx/uvx 等包装命令。
+        self.signal_stdio(task, force=True)
+        self._stdio.pop(task, None)
+
+    def signal_stdio(self, task, *, force):
+        if task not in self._stdio:
+            return
+        transport, own_group = self._stdio[task]
+        exited = transport.get_returncode() is not None
+        if own_group:
+            from .child_process import signal_group
+
+            signal_group(transport.get_pid(), force=force, leader_exited=exited)
+        elif not exited:
+            try:
+                # Windows 的进程树由 SDK 自己持有的 Job 一并回收。
+                if force:
+                    transport.kill()
+                else:
+                    transport.terminate()
+            except ProcessLookupError:
+                pass
+
+
 class MCPClientManager:
     """
     MCP 客户端管理器（全局单例）
@@ -959,6 +1001,9 @@ class MCPClientManager:
         # 读取目录、权限和离线索引不需要导入 SDK 或占用事件循环。
         self._startup_lock = threading.Lock()
         self._shutdown = threading.Event()
+        self._stop_requested = asyncio.Event()
+        # 只在 MCP 循环上增删。热断开会先从连接表摘除，进程尚未必已回收。
+        self._lifespans: dict[asyncio.Task, MCPServerConnection] = {}
 
     def _ensure_loop(self):
         with self._startup_lock:
@@ -986,11 +1031,16 @@ class MCPClientManager:
         self._loop_ready = threading.Event()
 
         def _run():
-            self._loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(self._loop)
+            loop = self._loop = _MCPEventLoop(self._lifespans)
+            asyncio.set_event_loop(loop)
             self._loop_ready.set()
-            if not self._shutdown.is_set():
-                self._loop.run_forever()
+            try:
+                if not self._shutdown.is_set():
+                    loop.run_until_complete(self._stop_requested.wait())
+                # 仍在原事件循环内退出各自的 async with，不能让 Qt 线程直接关闭传输。
+                loop.run_until_complete(self._drain_at_exit())
+            finally:
+                loop.close()
 
         self._thread = threading.Thread(target=_run, name="mcp-eventloop", daemon=True)
         self._thread.start()
@@ -1299,8 +1349,7 @@ class MCPClientManager:
         适用场景：服务器使用 --transport http 参数，启动后输出 URL 到 stdout
         （如 @brave/brave-search-mcp-server --transport http）
         """
-        from mcp.client.session import ClientSession
-        from mcp.client.streamable_http import streamablehttp_client
+        from .child_process import attach_job, launch_options, reap_server
 
         command = conn.config.get("command", "")
         args = conn.config.get("args", [])
@@ -1318,7 +1367,18 @@ class MCPClientManager:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=merged_env,
+            **launch_options(),
         )
+        job = attach_job(process.pid)
+        try:
+            await self._use_http_process(conn, process)
+        finally:
+            # 等 URL、握手与已连接状态都在保护范围内，取消启动也必须回收。
+            await reap_server(process, job)
+
+    async def _use_http_process(self, conn: MCPServerConnection, process) -> None:
+        from mcp.client.session import ClientSession
+        from mcp.client.streamable_http import streamablehttp_client
 
         found_url = None
         try:
@@ -1345,21 +1405,12 @@ class MCPClientManager:
 
             await _find_url()
         except asyncio.TimeoutError:
-            # 超时未找到 URL，尝试杀掉进程后回退到 stdio
-            try:
-                process.kill()
-            except Exception:
-                pass
             raise TimeoutError(
                 f"启动服务器 '{conn.name}' 后未能在 stdout 中找到 URL（15秒超时），"
                 f"请确认服务器使用了正确的 --transport 参数"
             )
 
         if not found_url:
-            try:
-                process.kill()
-            except Exception:
-                pass
             raise RuntimeError(f"启动服务器 '{conn.name}' 后未能从输出中解析到 URL")
 
         # 清理 URL 中的尾部分隔符
@@ -1369,29 +1420,18 @@ class MCPClientManager:
         logger.info(f"[MCP] '{conn.name}' 获取到 URL: {found_url}")
 
         # 阶段二：用获取到的 URL 建立 HTTP 连接
-        # 保持子进程运行（HTTP 服务器进程），连接关闭时杀掉进程
-        try:
-            async with streamablehttp_client(
-                url=found_url, **_http_client_kwargs(found_url)
-            ) as (read_stream, write_stream, _):
-                async with ClientSession(read_stream, write_stream) as session:
-                    await session.initialize()
-                    result = await session.list_tools()
-                    conn.session = session
-                    conn.tools = result.tools
-                    conn._ready_event.set()
-                    logger.info(f"[MCP] '{conn.name}' HTTP 连接成功，发现 {len(conn.tools)} 个工具")
-                    await conn._disconnect_event.wait()
-        finally:
-            # 断开连接时杀掉子进程
-            try:
-                process.terminate()
-                try:
-                    await asyncio.wait_for(process.wait(), timeout=5)
-                except asyncio.TimeoutError:
-                    process.kill()
-            except Exception:
-                pass
+        # 此服务随本地进程销毁，不额外等待它确认 HTTP DELETE。
+        async with streamablehttp_client(
+            url=found_url, terminate_on_close=False, **_http_client_kwargs(found_url)
+        ) as (read_stream, write_stream, _):
+            async with ClientSession(read_stream, write_stream) as session:
+                await session.initialize()
+                result = await session.list_tools()
+                conn.session = session
+                conn.tools = result.tools
+                conn._ready_event.set()
+                logger.info(f"[MCP] '{conn.name}' HTTP 连接成功，发现 {len(conn.tools)} 个工具")
+                await conn._disconnect_event.wait()
 
     # ── 连接操作 ──────────────────────────────────────
 
@@ -1668,6 +1708,9 @@ class MCPClientManager:
                     self._connections[name] = conn
                 return False, reject
 
+        # 同名旧连接的回收可能跨过退出信号。禁止此后再启动进程。
+        if self._shutdown.is_set():
+            return False, "MCP 已关闭"
         conn = MCPServerConnection(name, config)
         conn.recovery_target = target
         conn._disconnect_event = asyncio.Event()
@@ -1688,6 +1731,8 @@ class MCPClientManager:
 
         # 在后台事件循环中启动生命周期 Task
         conn._task = asyncio.ensure_future(self._server_lifespan(conn), loop=self._loop)
+        self._lifespans[conn._task] = conn
+        conn._task.add_done_callback(self._lifespans.pop)
 
         # 等待就绪或出错
         try:
@@ -1722,6 +1767,8 @@ class MCPClientManager:
             logger.error(f"[MCP] {msg}")
             return False, msg
 
+        if self._shutdown.is_set():
+            return False, "MCP 已关闭"
         conn.set_state(MCPState.CONNECTED)
         with self._lock:
             self._connected = True
@@ -2458,16 +2505,77 @@ class MCPClientManager:
     def release(self):
         MCPClientManager._ref_count = max(0, MCPClientManager._ref_count - 1)
         logger.debug(f"[MCP] release, ref_count={MCPClientManager._ref_count}")
-        if MCPClientManager._ref_count == 0 and self._connected:
+        if MCPClientManager._ref_count == 0 and self._connected and not self._shutdown.is_set():
             self.disconnect_all_sync()
 
-    def shutdown(self):
-        """彻底关闭后台事件循环（进程退出时调用）"""
-        if self._connected:
-            self.disconnect_all_sync(keep_record=False)
+    def begin_shutdown(self) -> None:
+        """应用退出专用。先禁止新连接，再通知原循环并行收尾，不阻塞窗口关闭。"""
+        if self._shutdown.is_set():
+            return
         self._shutdown.set()
-        if self._loop and not self._loop.is_closed():
-            self._loop.call_soon_threadsafe(self._loop.stop)
+        loop = self._loop
+        if loop and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(self._stop_requested.set)
+            except RuntimeError:
+                if not loop.is_closed():
+                    raise
+
+    async def _drain_at_exit(self) -> None:
+        with self._lock:
+            self._connections.clear()
+            self._ephemeral.clear()
+            self._connected = False
+
+        # 就绪的连接先走协议关闭；握手中的任务还未等到 disconnect_event，需主动取消。
+        # 同时通知所有连接，远程 DELETE 共用一次等待时间，本地进程独立回收。
+        remote, local = set(), set()
+        for task, conn in tuple(self._lifespans.items()):
+            if task.done():
+                continue
+            conn.set_state(MCPState.DISABLED)
+            conn._disconnect_event.set()
+            if not conn._ready_event.is_set() and not task.cancelling():
+                task.cancel()
+            if conn.server_type == "stdio" or conn.config.get("command"):
+                local.add(task)
+            else:
+                remote.add(task)
+        if remote:
+            _, pending = await asyncio.wait(remote, timeout=0.075)
+            for task in pending:
+                task.cancel()
+        # SDK 负责关闭 stdin 和 wait。对忽略 EOF 或孙进程持有管道的服务，
+        # 在原循环内向其独立组发信号，所有本地服务共享宽限期。
+        loop = asyncio.get_running_loop()
+        for timeout, force in ((0.15, False), (0.15, True)):
+            if not local:
+                break
+            _, local = await asyncio.wait(local, timeout=timeout)
+            for task in local:
+                loop.signal_stdio(task, force=force)
+        if local:
+            await asyncio.wait(local, timeout=1.0)
+
+        # 让连接回调先结算，再撤销仍在探活或等待工具结果的调用。
+        await asyncio.sleep(0)
+        remaining = asyncio.all_tasks() - {asyncio.current_task()}
+        for task in remaining:
+            if not task.cancelling():
+                task.cancel()
+        if remaining:
+            _, pending = await asyncio.wait(remaining, timeout=0.1)
+            if pending:
+                logger.warning(f"[MCP] 退出时仍有 {len(pending)} 个异步任务未响应取消")
+
+    def shutdown(self) -> None:
+        """Qt 事件循环返回后再等待回收。重复调用及从未启动过的管理器均安全。"""
+        self.begin_shutdown()
+        thread = self._thread
+        if thread and thread is not threading.current_thread() and thread.is_alive():
+            thread.join(timeout=3.0)
+            if thread.is_alive():
+                logger.error("[MCP] 退出时后台循环未能如期结束")
 
 
 # ═══════════════════════════════════════════════════════════

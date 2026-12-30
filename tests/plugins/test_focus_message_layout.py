@@ -258,3 +258,20 @@ def test_cancel_summary_settles_row(focus, qtbot):
     card.update_context_activity({"kind": "running"})
     card.finish_streaming(force_dock_off=True)
     assert [b["event"]["kind"] for b in card._content_data] == ["interrupted"]
+
+
+def test_qt_planned_code_reuses_closed_fences_until_finish(focus, qtbot):
+    from plugins.qt_frontend.widgets.markdown_block_viewer import MarkdownBlockViewer
+
+    viewer = MarkdownBlockViewer()
+    qtbot.addWidget(viewer)
+    viewer._output_mode = focus
+    source = [{"type": "text", "text": "```html\n<p>第一段</p>\n```\n\n继续", "_output_phase": "final"}]
+    original = viewer._planned_items(source)
+    source[0]["text"] += "回复"
+    updated = viewer._planned_items(source)
+    assert updated[0][1] is original[0][1]
+    assert "继续回复" in updated[1][1]["html"]
+    viewer._streaming = False
+    assert viewer._planned_items(source) == updated
+    assert viewer._parse_cache == (None, None)

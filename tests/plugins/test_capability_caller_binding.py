@@ -33,6 +33,43 @@ def test_repeated_callback_binds_destroyed_once():
         resolve.forget_host("same-host")
 
 
+def test_deferred_tab_deletion_keeps_replacement_and_uses_one_native_slot(qapp):
+    from PyQt5.QtCore import QCoreApplication, QEvent
+    from PyQt5.QtWidgets import QWidget
+
+    old, current = QWidget(), QWidget()
+    baseline = old.receivers(old.destroyed)
+    resolve.note_host("switching", old)
+    resolve.note_host("closing", old)
+    connections = old.receivers(old.destroyed) - baseline
+    resolve.note_host("switching", current)
+    old.deleteLater()
+    QCoreApplication.sendPostedEvents(old, QEvent.DeferredDelete)
+    assert "closing" not in resolve._plugin_hosts
+    assert resolve._plugin_hosts["switching"] is current
+    current.deleteLater()
+    QCoreApplication.sendPostedEvents(current, QEvent.DeferredDelete)
+    assert "switching" not in resolve._plugin_hosts
+    assert connections == 1
+
+
+def test_background_binding_cleans_up_if_tab_closes_before_delivery(qapp):
+    from threading import Thread
+
+    from PyQt5.QtCore import QCoreApplication, QEvent
+    from PyQt5.QtWidgets import QWidget
+
+    old = QWidget()
+    worker = Thread(target=resolve.note_host, args=("late-bind", old))
+    worker.start()
+    worker.join(timeout=3)
+    assert not worker.is_alive() and resolve._plugin_hosts["late-bind"] is old
+    old.deleteLater()
+    QCoreApplication.sendPostedEvents(old, QEvent.DeferredDelete)
+    qapp.processEvents()
+    assert "late-bind" not in resolve._plugin_hosts
+
+
 def test_explicit_name_cannot_borrow_a_second_plugins_manifest(tmp_path, monkeypatch):
     reg = CapabilityRegistry()
     reg.register("session.read", lambda _: "allowed", surface="tool")

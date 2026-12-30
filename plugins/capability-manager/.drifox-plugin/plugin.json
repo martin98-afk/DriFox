@@ -24,6 +24,8 @@
         "service.conversation_engine:hook_events",
         "service.extension_host:component_items",
         "service.extension_host:host_service",
+        "service.extension_host:mcp_sources",
+        "service.extension_host:ui_catalog",
         "service.foundation:settings",
         "service.qt_frontend:global_card_controller",
         "service.qt_frontend:registry",

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from ...dependencies import base_tokens
-from ...contracts.context_policy import SummaryCandidates, SummaryRequest, user_text
+from ...contracts.context_policy import SummaryCandidates, SummaryRequest, user_text_parts
 
 
 def _msg_fingerprint(msg: Any) -> Tuple:
@@ -54,7 +54,7 @@ def _msg_fingerprint(msg: Any) -> Tuple:
     return (
         str(msg.get("role") or ""),
         c_sig,
-        user_text(msg, "") if msg.get("params") else None,
+        user_text_parts(msg) if msg.get("params") else None,
         msg.get("reasoning_content"),
         tc_sig,
         str(msg.get("tool_call_id") or ""),
@@ -163,16 +163,21 @@ class ContextView:
 
         # 即使消息对象相同也要重新取指纹，防止嵌套字段被原地改写。
         if len(new_msgs) == len(old_fps):
-            new_fps = old_fps.copy()
-            new_tokens = self._per_msg_tokens.copy()
+            new_fps = old_fps
+            new_tokens = self._per_msg_tokens
             count = None
             for i, msg in enumerate(new_msgs):
                 fp = _msg_fingerprint(msg)
                 if fp != old_fps[i]:
                     if count is None:
+                        # 等价投影复用两份数组。首次发现差异后再复制，避免污染共享视图。
+                        new_fps = old_fps.copy()
+                        new_tokens = self._per_msg_tokens.copy()
                         count = base_tokens.per_message_tokens
                     new_fps[i] = fp
                     new_tokens[i] = count(msg)
+            if count is None and self._used_cache is not None:
+                return
         else:
             pre = 0
             limit = min(len(old_fps), len(new_msgs))

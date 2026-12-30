@@ -41,9 +41,12 @@ def revision(raw: bytes) -> bytes:
 def expire():
     now = time.monotonic()
     with _lock:
-        for path, (_, _, until) in tuple(_cache.items()):
-            if until <= now:
-                del _cache[path]
+        # prepare 持锁按写入时间重新插到末尾，命中不续期，过期项只可能在队首。
+        while _cache:
+            path = next(iter(_cache))
+            if _cache[path][2] > now:
+                break
+            del _cache[path]
 
 
 def prepare(path: Path, source: str, *, compiler=None):

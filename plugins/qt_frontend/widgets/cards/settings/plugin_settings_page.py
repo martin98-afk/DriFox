@@ -48,13 +48,14 @@ from loguru import logger
 from drifox_zero.capabilities.catalog import expand, get as capability_spec
 from ....dependencies import plugin_display
 from drifox_zero.kernel import COMPONENT_ORDER
-from ....dependencies import plugin_config_registry
-from ....utils.design_tokens import Colors
+from ....dependencies import config_schemas
+from ....utils.design_tokens import Colors, set_style_sheet_if_changed
 from ....utils.scroll_tuning import install_fast_wheel, scroll_wheel_to
 from .plugin_config_form import PluginConfigForm, evaluate_config_status
 from .plugin_components_card import _component_display_name
 
-_SEARCH_DEBOUNCE_MS = 180
+# 同一帧内的输入合并，连续键入时按最新条件刷新。
+_SEARCH_DEBOUNCE_MS = 16
 _LIST_WIDTH = 252
 _STATUS_FILTERS = {
     "configured": "有配置", "todo": "待配置", "runtime": "运行异常", "model": "涉及模型", "none": "无配置", "all": "全部",
@@ -77,7 +78,7 @@ _MODEL_USE_CAPS = frozenset(
 )
 # 类型下拉最多直接可见的档位数，超出滚动（默认 -1 会按屏幕高度撑满）
 _TYPE_COMBO_MAX_VISIBLE_ITEMS = 10
-_STATE_RANK = {"missing": 0, "unconfigured": 1, "ok": 2, "none": 3}
+_STATE_RANK = {"missing": 0, "unconfigured": 1, "ok": 1, "none": 3}
 _LEVEL_CN = {"low": "低", "medium": "中", "high": "高", "none": "无"}
 
 
@@ -141,6 +142,8 @@ class PluginEntry:
     # 运行期是否取用大模型（按 manifest capabilities 推断，见 _MODEL_USE_CAPS）
     uses_model: bool = False
     runtime: dict = field(default_factory=dict)
+    schema: Any = None
+    _search_text: str | None = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def runtime_problem(self) -> bool:
@@ -153,6 +156,24 @@ class PluginEntry:
         if not state or (not self.enabled and state == "stopped"):
             return intent
         return f"{intent} · {_RUNTIME_TEXT[state]}"
+
+    @property
+    def needs_config(self) -> bool:
+        # 旧插件的文本字段全空只能说明尚未填写，不能据此判定缺少必填项。
+        return self.state == "missing"
+
+    @property
+    def list_status(self) -> str:
+        status = self.status_text
+        if self.runtime_problem:
+            status += " · 运行异常"
+        if self.needs_config:
+            status += " · 待配置"
+            if self.missing:
+                status += "（缺少" + "、".join(self.missing) + "）"
+        elif self.state == "unconfigured":
+            status += " · 文本项未填写"
+        return status
 
     @property
     def has_config(self) -> bool:
@@ -170,27 +191,36 @@ class PluginEntry:
     def matches(self, keyword: str) -> bool:
         if not keyword:
             return True
+        # 一轮刷新只索引静态展示字段。状态按当前值匹配，配置值不进索引。
+        if self._search_text is None:
+            self._search_text = self._build_search_text()
+        index = self._search_text
+        status = self.list_status.casefold()
+        return all(word in index or word in status for word in keyword.split())
+
+    def _build_search_text(self) -> str:
         info = self.info
         terms = [plugin_display.plugin_display_name(info.manifest), info.name, info.description, *self.components]
-        terms.append(self.status_text)
+        keywords = info.manifest.get("keywords")
+        if isinstance(keywords, list):
+            terms.extend(word for word in keywords if isinstance(word, str))
         if self.runtime.get("state") == "blocked":
             terms.append(self.runtime.get("reason"))
         terms.extend(info.manifest.get("capabilities") or [])
         terms.extend(card.title for card in self.custom_cards)
-        schema = plugin_config_registry.PluginConfigRegistry.get_instance().get(info.name)
+        schema = self.schema
         if schema is not None:
             terms.append(schema.title)
             for item in schema.form_fields:
                 terms.extend((item.label, item.key, item.description, item.collapsed_group))
         # 可把插件名、字段名分开输入，例如「语音 Key」。不索引用户填写的值。
-        index = "\n".join(str(text).casefold() for text in terms if text)
-        return all(word in index for word in keyword.split())
+        return "\n".join(str(text).casefold() for text in terms if text)
 
 
 class _PluginListRow(QWidget):
     """插件列表行：状态点 + 图标 + 名称（单行，参考服务商列表）；点击切换右侧详情。
 
-    状态只靠圆点颜色表达：红=待配置、灰=已停用、绿=正常；版本/组件数进详情页看。
+    红点提示缺少必填项或运行异常，灰点表示停用。悬停或使用读屏可查看具体原因。
     """
 
     clicked = pyqtSignal(str)  # plugin_name
@@ -214,13 +244,14 @@ class _PluginListRow(QWidget):
 
         self._dot = QLabel(self)
         self._dot.setFixedSize(8, 8)
+        policy = self._dot.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        self._dot.setSizePolicy(policy)
         layout.addWidget(self._dot, 0, Qt.AlignVCenter)
 
         self._icon = QLabel(self)
         self._icon.setFixedSize(24, 24)
-        pix = _plugin_icon(entry.info, 24)
-        if pix is not None:
-            self._icon.setPixmap(pix)
+        self.refresh_icon()
         layout.addWidget(self._icon, 0, Qt.AlignVCenter)
 
         self._name = BodyLabel(plugin_display.plugin_display_name(entry.info.manifest), self)
@@ -233,7 +264,8 @@ class _PluginListRow(QWidget):
 
     def _apply_style(self) -> None:
         # 选中底色由列表共用的主题指示器绘制，切换时不再刷新子控件样式。
-        self.setStyleSheet(
+        set_style_sheet_if_changed(
+            self,
             "#pluginListRow { background: transparent; border: 1px solid transparent;"
             " border-radius: 10px; }"
             f"#pluginListRow:hover {{ background: {Colors.HOVER_BG}; }}"
@@ -242,7 +274,13 @@ class _PluginListRow(QWidget):
 
     def refresh_icon(self) -> None:
         """主题深浅切换后按对应侧重解码图标（构造时烧死的 pixmap 不跟主题）"""
+        # 配色或字号变化时，同一图标沿用标签中的像素。重载或换屏后重新解码。
+        path = _plugin_icon_path(self._entry.info)
+        key = (path, self._icon.devicePixelRatioF())
+        if path and self.__dict__.get("_icon_source") == key:
+            return
         pix = _plugin_icon(self._entry.info, 24)
+        self._icon_source = key if pix is not None else None
         if pix is not None:
             self._icon.setPixmap(pix)
         else:
@@ -250,6 +288,7 @@ class _PluginListRow(QWidget):
 
     def bind_entry(self, entry: PluginEntry) -> None:
         self._entry = entry
+        self._icon_source = None  # 热更新可能原地替换同名图标
         title = plugin_display.plugin_display_name(entry.info.manifest)
         if self._name.text() != title:
             self._name.setText(title)
@@ -263,13 +302,9 @@ class _PluginListRow(QWidget):
         style = f"background: {_state_color(self._entry)}; border-radius: 4px;"
         if self._dot.styleSheet() != style:
             self._dot.setStyleSheet(style)
-        self._dot.setVisible(
-            state in ("missing", "unconfigured") or not self._entry.enabled or self._entry.runtime_problem
-        )
+        self._dot.setVisible(self._entry.needs_config or not self._entry.enabled or self._entry.runtime_problem)
 
-        status = self._entry.status_text
-        if state in ("missing", "unconfigured"):
-            status += " · 待配置"
+        status = self._entry.list_status
         self.setAccessibleDescription(status)
         self.setToolTip(f"{self._name.text()} · {status}")
 
@@ -368,7 +403,11 @@ def _font_px(widget: QWidget, delta: int) -> None:
         from ....utils.design_tokens import get_ui_font_size, scale_font_size
 
         px = scale_font_size(max(9, get_ui_font_size() + delta))
-        widget.setStyleSheet(f"font-size: {px}px;")
+        # 颜色与字号一次写入，避免主题刷新中先清空文字色、随后再逐行补色。
+        role = _PAINT_RULES.get(widget.objectName())
+        color = Colors.TEXT_PRIMARY if role == "primary" else Colors.TEXT_SECONDARY if role == "secondary" else ""
+        prefix = f"color: {color};" if color else ""
+        set_style_sheet_if_changed(widget, f"{prefix}font-size: {px}px;")
     except Exception:
         pass
 
@@ -381,7 +420,7 @@ def _refresh_hint_fonts(root: QWidget) -> None:
         px = scale_font_size(max(11, get_ui_font_size() - 3))
         for label in root.findChildren(QLabel):
             if label.objectName() == "configHint":
-                label.setStyleSheet(f"color: {Colors.TEXT_SECONDARY}; font-size: {px}px;")
+                set_style_sheet_if_changed(label, f"color: {Colors.TEXT_SECONDARY}; font-size: {px}px;")
     except Exception:
         pass
 
@@ -433,25 +472,30 @@ def _paint_theme_colors(root: QWidget) -> None:
         for label in root.findChildren(QLabel):
             if label.objectName() == "permBadge":
                 color = getattr(Colors, label.property("colorToken"))
-                label.setStyleSheet(f"color: {color}; border: 1px solid {color}; border-radius: 4px;")
+                set_style_sheet_if_changed(label, f"color: {color}; border: 1px solid {color}; border-radius: 4px;")
                 continue
             role = _PAINT_RULES.get(label.objectName())
             if not role:
                 continue
             # 只换颜色，保留样式表里已有的字号（说明文字 base-3、分组标题 12px）
             css = re.sub(r"color:\s*[^;]+;", "", label.styleSheet() or "")
-            label.setStyleSheet(f"color: {palette[role]};" + css)
+            set_style_sheet_if_changed(label, f"color: {palette[role]};" + css)
     except Exception:
         pass
+
+
+def _plugin_icon_path(info):
+    try:
+        cfg = getattr(info, "icon_config", None)
+        return cfg.get("dark" if isDarkTheme() else "light") if cfg else None
+    except Exception:
+        return None
 
 
 def _plugin_icon(info: Any, size: int) -> Optional[QPixmap]:
     """插件图标 → 指定尺寸 pixmap；缺失/解析失败返回 None（不留空图标框）"""
     try:
-        cfg = getattr(info, "icon_config", None)
-        if not cfg:
-            return None
-        path = cfg.get("dark" if isDarkTheme() else "light")
+        path = _plugin_icon_path(info)
         if not path:
             return None
         pix = QIcon(str(path)).pixmap(size, size)
@@ -461,7 +505,7 @@ def _plugin_icon(info: Any, size: int) -> Optional[QPixmap]:
 
 
 def _state_color(entry: PluginEntry) -> str:
-    if entry.runtime_problem or entry.state in ("missing", "unconfigured"):
+    if entry.runtime_problem or entry.needs_config:
         return Colors.ERROR
     if not entry.enabled:
         return Colors.TEXT_MUTED
@@ -640,9 +684,10 @@ class _PluginDetailView(QWidget):
 
     def _build_config_page(self, entry: PluginEntry) -> QWidget:
         self._form = None
+        self._search_cards = {}
         if entry.custom_cards:
             return self._build_custom_cards_page(entry)
-        schema = plugin_config_registry.PluginConfigRegistry.get_instance().get(entry.info.name)
+        schema = config_schemas.get(entry.info.name)
         if schema is None:
             return _EmptyHint(
                 "此插件没有可配置项",
@@ -685,6 +730,7 @@ class _PluginDetailView(QWidget):
                     card.setExpand(True)
             except Exception:
                 pass
+            self._search_cards[info.card_id] = card
             layout.addWidget(card)
             # SystemCardFrame 基类构造时 setVisible(False)（平时由 CardManager 管显隐）；
             # 详情页内嵌没有 CardManager，不显式显示就会整页空白。
@@ -871,6 +917,9 @@ class _PluginDetailView(QWidget):
 class PluginSettingsPage(QWidget):
     """插件设置页：搜索 + 类型/状态筛选 + 插件列表 + 详情。"""
 
+    # 搜索行和两栏需要在旧父对象内交接，由 refresh_live 负责结构迁移。
+    live_ui_managed_layouts = ("_build_ui",)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._entries: List[PluginEntry] = []
@@ -905,7 +954,7 @@ class PluginSettingsPage(QWidget):
         self._header_widgets: tuple = ()
         self._search = SearchLineEdit(self._sidebar)
         self._search.setPlaceholderText("搜索插件")
-        self._search.setToolTip("搜索插件、配置字段或能力名称")
+        self._search.setToolTip("搜索插件、配置字段、能力或状态，如「待配置」「未填写」「运行异常」")
         self._search.setClearButtonEnabled(True)
         self._search.setMinimumHeight(32)
         self._search_timer = QTimer(self)
@@ -1171,15 +1220,15 @@ class PluginSettingsPage(QWidget):
             self._monitor_button.setFocus()
 
     def _retry_plugin(self, name: str) -> None:
-        from ....dependencies import host_service
+        from ....dependencies import ui_control
 
         try:
-            host_service().retry_plugin(name)
+            ui_control.retry_plugin(name)
         except Exception as exc:
             logger.warning(f"[PluginSettingsPage] 重试 {name} 失败: {exc}")
         self.reload()
 
-    def reload(self, force: bool = False) -> None:
+    def reload(self, force: bool = False, *, preferred_plugin: str = "") -> None:
         """重建条目与列表（插件装卸 / 热重载 / 设置页打开时调用）"""
         if self._monitor is not None and self._monitor.isVisible():
             self._monitor.refresh()
@@ -1192,6 +1241,15 @@ class PluginSettingsPage(QWidget):
         self._entries = entries
         self._rebuild_type_options()
         self._rebuild_rows()
+        # 全局搜索首次跳转时直接构造目标详情，避免短暂加载列表首项及其插件。
+        if preferred_plugin:
+            self._current = preferred_plugin
+            if self._filter == "configured" and any(
+                e.info.name == preferred_plugin and not e.has_config for e in entries
+            ):
+                self._filter = "all"
+                with QSignalBlocker(self._status_combo):
+                    self._status_combo.setCurrentIndex(self._status_combo.findData("all"))
         self._apply_filter(refresh_detail=True)
 
     @staticmethod
@@ -1202,7 +1260,6 @@ class PluginSettingsPage(QWidget):
         manifest 版本/描述/能力、config_schema 字段、自定义设置卡实现。
         这些不变时非 force reload 会把「插件设置没刷新」误判成「无变化」。
         """
-        registry = plugin_config_registry.PluginConfigRegistry.get_instance()
         signature = []
         for e in entries:
             manifest = e.info.manifest or {}
@@ -1219,7 +1276,7 @@ class PluginSettingsPage(QWidget):
                     str(manifest.get("version") or ""),
                     str(manifest.get("description") or ""),
                     tuple(sorted(str(c) for c in (manifest.get("capabilities") or []))),
-                    registry.get(e.info.name),
+                    e.schema,
                     # 类对象按身份比较：热重载换了新类 → 不等 → 强制重建
                     tuple(
                         (getattr(card, "card_id", ""), getattr(card, "widget_class", None))
@@ -1231,9 +1288,9 @@ class PluginSettingsPage(QWidget):
 
     def _collect_entries(self) -> List[PluginEntry]:
         try:
-            from ....dependencies import extensions_manager
+            from ....dependencies import plugin_catalog
 
-            pm = extensions_manager()
+            pm = plugin_catalog
             if not pm.is_initialized():
                 return []
             plugins = pm.list_plugins()
@@ -1254,17 +1311,15 @@ class PluginSettingsPage(QWidget):
             logger.warning(f"[PluginSettingsPage] 读取插件自定义设置卡失败: {e}")
 
         entries: List[PluginEntry] = []
-        # 一次刷新只读一次启用列表。宿主单独热更新前仍兼容逐项查询。
-        batch = getattr(pm, "runtime_snapshots", None)
-        snapshot = batch(plugins).get if batch else getattr(pm, "runtime_snapshot", None)
-        registry = plugin_config_registry.PluginConfigRegistry.get_instance()
+        snapshots = pm.runtime_snapshots(plugins)
+        schemas = {s.plugin_name: s for s in config_schemas.list_schemas()}
         for p in plugins:
-            schema = registry.get(p.name)
-            state, missing = evaluate_config_status(p.name) if schema is not None else ("none", [])
+            schema = schemas.get(p.name)
+            state, missing = evaluate_config_status(p.name, schema) if schema is not None else ("none", [])
             comps = sorted(k for k, v in (p.components or {}).items() if v)
             # expand 展开通配（`model.*` / `*`），否则通配声明会被字符串比对漏掉
             caps = expand(p.manifest.get("capabilities") or [])
-            runtime = (snapshot(p.name) if snapshot else None) or {}
+            runtime = snapshots.get(p.name) or {}
             entries.append(
                 PluginEntry(
                     info=p,
@@ -1273,6 +1328,7 @@ class PluginSettingsPage(QWidget):
                     state=state,
                     missing=missing,
                     has_schema=schema is not None,
+                    schema=schema,
                     components=comps,
                     custom_cards=list(custom_map.get(p.name, [])),
                     uses_model=bool(caps & _MODEL_USE_CAPS),
@@ -1356,6 +1412,12 @@ class PluginSettingsPage(QWidget):
         self._type_combo.setCurrentIndex(keys.index(self._type_filter))
         self._type_combo.blockSignals(False)
 
+    def show_search_results(self, query: str) -> None:
+        """从系统设置进入多个匹配项时，复用列表搜索并显示被过滤的结果。"""
+        self._close_monitor()
+        self._search.setText(query)
+        self._reset_filters(keep_query=True)
+
     def _recover_empty_search(self) -> None:
         # 有匹配却被条件挡住时只解除筛选，避免用户必须重新输入。
         self._reset_filters(keep_query=self._excluded_matches > 0)
@@ -1409,7 +1471,7 @@ class PluginSettingsPage(QWidget):
         if self._filter == "none":
             return not entry.has_config
         if self._filter == "todo":
-            return entry.state in ("missing", "unconfigured")
+            return entry.needs_config
         if self._filter == "runtime":
             return entry.runtime_problem
         if self._filter == "model":
@@ -1423,7 +1485,7 @@ class PluginSettingsPage(QWidget):
 
     def _update_counts(self) -> None:
         total = len(self._entries)
-        todo = sum(1 for e in self._entries if e.state in ("missing", "unconfigured"))
+        todo = sum(1 for e in self._entries if e.needs_config)
         configured = sum(1 for e in self._entries if e.has_config)
         counts = {
             "configured": configured,
@@ -1467,6 +1529,25 @@ class PluginSettingsPage(QWidget):
         if not self._row_timer.isActive():
             QTimer.singleShot(0, self._reveal_selected_row)
         return True
+
+    def reveal_setting(self, item) -> bool:
+        from .setting_results import reveal_control, reveal_custom
+
+        detail = self._detail
+        if self._current != item.plugin:
+            return False
+        if item.section == "auto":
+            return True
+        if item.section != "config":
+            return reveal_control(detail, detail._seg)
+        if detail._form is not None:
+            form = detail._form
+            return reveal_control(form, form.search_target(item.key, item.title))
+        return any(
+            reveal_custom(panel, item)
+            for card_id, panel in detail._search_cards.items()
+            if not item.card or item.card == card_id
+        )
 
     def _reveal_selected_row(self) -> None:
         name, self._reveal_name = self._reveal_name, None
@@ -1536,7 +1617,7 @@ class PluginSettingsPage(QWidget):
         _font_px(self._detail._title, 3)
         _font_px(self._detail._meta, -1)
         _refresh_hint_fonts(self._detail)
-        self._detail_frame.setStyleSheet(_detail_frame_css())
+        set_style_sheet_if_changed(self._detail_frame, _detail_frame_css())
         if self._monitor is not None:
             self._monitor.refresh_style()
             self._monitor.refresh()

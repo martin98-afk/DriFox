@@ -9,15 +9,20 @@ from loguru import logger
 from . import db
 
 
+def _create_page(parent=None, context=None):
+    from .cards import ShareHistoryCard
+
+    return ShareHistoryCard(parent=parent, context=context)
+
+
 def register_ui(registry):
     from . import sync
-    from .cards import ShareHistoryCard
 
     registry.register_workbench_tab(
         plugin_name="share-history",
         page_id="share-history",
         label="分享记录",
-        widget_class=ShareHistoryCard,
+        widget_class=_create_page,
         metadata={"order_hint": 20},
     )
     # 旧宿主自行写入与同步历史，插件只注册工作台，避免导出产生重复记录。

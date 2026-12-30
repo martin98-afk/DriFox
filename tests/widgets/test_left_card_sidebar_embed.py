@@ -27,8 +27,11 @@ if _REPO_ROOT not in sys.path:
 from PyQt5.QtCore import QCoreApplication, QEventLoop, Qt, QTimer
 from PyQt5.QtWidgets import QApplication, QWidget
 
-QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
-app = QApplication(["test"])
+# 同一进程只能有一个 QApplication。保留强引用，避免退出时重复销毁 Qt 对象。
+app = QApplication.instance()
+if app is None:
+    QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
+    app = QApplication(["test"])
 
 from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 from plugins.qt_frontend.widgets.tab_manager_window import (

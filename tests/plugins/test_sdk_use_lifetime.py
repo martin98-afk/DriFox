@@ -118,6 +118,34 @@ def test_ui_module_identity_and_explicit_restore(env, monkeypatch):
         webview_imports.retire_ui_package(NAME)
 
 
+def test_batch_validates_once_per_call_and_scopes_every_link(env, monkeypatch):
+    from drifox_zero.loaders._source_file import read_source
+
+    reg, manifest, load = env
+    other = "service.backend:list"
+    reg.register(other, lambda _: lambda: 2, surface="runtime")
+    write(manifest, json.dumps({"name": NAME, "capabilities": [CID, other]}))
+    module = load(__drifox_service_origin__=(NAME, "ui"))
+    exec(compile("def batch(*ids): return use(*ids)", module.__file__, "exec"), vars(module))
+    reads = []
+
+    def counted(path, *args):
+        reads.append(path)
+        return read_source(path, *args)
+
+    monkeypatch.setattr(application, "read_source", counted)
+    first, second = module.batch(other, CID)
+    assert reads == [manifest]
+    assert (first(), second()) == (2, 1)
+    write(manifest, json.dumps({"name": NAME, "capabilities": [CID]}))
+    with pytest.raises(PermissionError, match=other):
+        module.batch(CID, other)
+    load()
+    for handle in (first, second):
+        with pytest.raises(PermissionError):
+            handle()
+
+
 def test_same_size_manifest_with_original_timestamp_is_rechecked(env):
     _, manifest, load = env
     module = load(__drifox_runtime_scope__=PluginScope(NAME))

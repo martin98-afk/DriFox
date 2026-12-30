@@ -87,7 +87,8 @@ def run(case, name, out, seed=17) -> dict:
         rounds=rows,
         closed=False,
     )
-    with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
+    base = "/private/tmp" if Path("/private/tmp").is_dir() else None
+    with tempfile.TemporaryDirectory(dir=base) as tmp:
         prev = None
         turn = 1
         retries = 0

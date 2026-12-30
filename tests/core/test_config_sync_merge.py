@@ -340,6 +340,23 @@ class TestUploadUnit:
 class TestConfigMergeLww:
     """app.config 的 LWW 合并（用户报障：删掉的服务商同步后复活）"""
 
+    def test_oauth_new_login_keeps_local_record_and_replaces_tombstone(self, svc):
+        profile = {"provider_name": "OpenAI Codex (OAuth)", "API_URL": "https://example.test"}
+        old = {**profile, "config_id": "old", "API_KEY": "seed-a"}
+        new = {**profile, "config_id": "new", "API_KEY": "seed-b"}
+        key = "LLM.SavedProviders.old"
+        local = {"LLM": {"SavedProviders": {"old": old}}}
+        meta = {"version": 1, "clock": 20, "entries": {key: {"h": "h", "t": 20, "d": True}}}
+        remote = {"LLM": {"SavedProviders": {"new": new}}, "System": {"SyncMeta": json.dumps(meta)}}
+        svc._save_base_config(local)
+        svc._config_path.write_bytes(json.dumps(local).encode())
+        for _ in range(2):
+            svc._apply_config_merge(json.dumps(remote).encode())
+            data = json.loads(svc._config_path.read_bytes())
+            assert data["LLM"]["SavedProviders"] == {"old": old, "new": new}
+            record = json.loads(data["System"]["SyncMeta"])["entries"][key]
+            assert not record.get("d") and record["t"] > 20
+
     def test_remote_provider_delete_propagates(self, svc):
         local_meta = {
             "version": 1,

@@ -4,9 +4,11 @@
 class History(tuple):
     """保留指纹元组的比较语义，兼容热更新前已存在的快照。"""
 
+    kinds: tuple[str, ...]
+
     def __new__(cls, hashes, sample):
         history = super().__new__(cls, hashes)
-        history.kinds = tuple(_kind(item) for item in sample)
+        history.kinds = tuple(map(_kind, sample))
         return history
 
 
@@ -15,11 +17,12 @@ def _kind(item):
     if not isinstance(item, dict):
         return "other"
     role = item.get("role")
-    if item.get("type") == "function_call_output" or role == "tool":
+    item_type = item.get("type")
+    if item_type == "function_call_output" or role == "tool":
         return "tool_result"
-    if item.get("type") == "function_call" or item.get("tool_calls"):
+    if item_type == "function_call" or item.get("tool_calls"):
         return "tool_call"
-    if item.get("type") == "reasoning":
+    if item_type == "reasoning":
         return "reasoning"
     content = item.get("content")
     label = role if role in ("assistant", "user", "system", "developer") else "other"

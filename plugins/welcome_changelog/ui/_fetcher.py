@@ -3,13 +3,11 @@
 
 线程模型：
 - ``ChangelogFetcher`` 继承 ``QThread``，在子线程经能力池 ``net.http`` 拉取；
-- 完成后 ``emit finished`` / ``error`` 到 ``_Bridge``（主线程 QObject），
-  PyQt 跨线程自动 ``QueuedConnection``，所有缓存写与 ``UIEventBus.publish``
-  都在**主线程**执行，避免 MessageCard 子线程触碰 PyQt 控件。
+- 线程以结果字段交接数据，仅在 Qt 自带的 finished 信号到达主线程后刷新缓存和页面。
+  不能用 run() 内提前发出的信号释放最后一个 QThread 引用。
 
 模块级单例：
 - ``_cache``：进程内缓存 ``{releases, fetched_at, etag}``
-- ``_bridge``：主线程 QObject 桥接器（懒构造，需 Qt 事件循环）
 - ``_active_fetcher``：当前在跑的 fetcher（避免并发）
 """
 
@@ -22,7 +20,7 @@ from html import escape
 from typing import List, Optional
 
 from loguru import logger
-from PyQt5.QtCore import QObject, QThread, Qt, pyqtSignal
+from PyQt5.QtCore import QThread, Qt, pyqtSlot
 
 _REPO = "martin98-afk/DriFox"
 _CACHE_TTL = 3600  # 1h
@@ -34,8 +32,6 @@ _cache: dict = {}  # {releases, fetched_at, etag, last_error}
 _cache_lock = threading.Lock()
 _active_fetcher: Optional["ChangelogFetcher"] = None
 _fetcher_lock = threading.Lock()
-_bridge: Optional["_Bridge"] = None
-_bridge_lock = threading.Lock()
 
 
 def _caps(cap_id):
@@ -47,15 +43,6 @@ def _caps(cap_id):
     from drifox_zero.sdk import caps_for
 
     return caps_for(cap_id)
-
-
-def _get_bridge() -> "_Bridge":
-    """懒构造主线程桥接器（首次调用需在 Qt 主线程上下文内）。"""
-    global _bridge
-    with _bridge_lock:
-        if _bridge is None:
-            _bridge = _Bridge()
-        return _bridge
 
 
 def _publish_refresh() -> None:
@@ -128,19 +115,13 @@ def _ensure_fetcher() -> None:
             return
         etag = _cache.get("etag", "")
         fetcher = ChangelogFetcher(etag=etag)
-        bridge = _get_bridge()
-        # 跨线程 QueuedConnection：fetcher 在子线程 emit，bridge slot 跑在主线程
-        fetcher.finished.connect(bridge.on_finished, Qt.AutoConnection)
-        fetcher.error.connect(bridge.on_error, Qt.AutoConnection)
+        fetcher.finished.connect(fetcher.deliver, Qt.ConnectionType.QueuedConnection)
         _active_fetcher = fetcher
     fetcher.start()
 
 
 def _on_finished_main(payload: list) -> None:
     """304 也要续期并通知正在显示加载状态的页面。"""
-    global _active_fetcher
-    with _fetcher_lock:
-        _active_fetcher = None
     with _cache_lock:
         if payload:
             data = payload[0]
@@ -153,9 +134,6 @@ def _on_finished_main(payload: list) -> None:
 
 def _on_error_main(msg: str) -> None:
     """主线程槽：fetcher 错误回调。错误也派发刷新，让卡片展示错误占位。"""
-    global _active_fetcher
-    with _fetcher_lock:
-        _active_fetcher = None
     logger.warning(f"[{_PLUGIN_NAME}] 拉取失败: {msg}")
     with _cache_lock:
         _cache["last_error"] = msg
@@ -163,39 +141,36 @@ def _on_error_main(msg: str) -> None:
 
 
 def clear_cache_for_tests() -> None:
-    """测试钩子：重置缓存 + 活动 fetcher + bridge。"""
-    global _active_fetcher, _bridge
+    """测试钩子，等待模拟请求结束，忽略已排队的旧回执。"""
+    global _active_fetcher
+    with _fetcher_lock:
+        worker, _active_fetcher = _active_fetcher, None
+    if worker is not None:
+        worker.wait()
     with _cache_lock:
         _cache.clear()
-    with _fetcher_lock:
-        _active_fetcher = None
-    with _bridge_lock:
-        _bridge = None
-
-
-class _Bridge(QObject):
-    """主线程 QObject 桥接器。
-
-    PyQt 跨线程自动 ``QueuedConnection``：fetcher 子线程 ``emit`` →
-    本对象的 slot 跑在主线程，所有缓存写与 ``UIEventBus.publish`` 都安全。
-    """
-
-    def on_finished(self, payload: list) -> None:
-        _on_finished_main(payload)
-
-    def on_error(self, msg: str) -> None:
-        _on_error_main(msg)
 
 
 class ChangelogFetcher(QThread):
-    """QThread 后台拉 GitHub Releases；emit finished(list) / error(str)。"""
+    """后台取数。QThread 对象本身属于创建它的主线程。"""
 
-    finished = pyqtSignal(list)
-    error = pyqtSignal(str)
+    @pyqtSlot()
+    def deliver(self) -> None:
+        global _active_fetcher
+        with _fetcher_lock:
+            if _active_fetcher is not self:
+                return
+            _active_fetcher = None
+        if self._error:
+            _on_error_main(self._error)
+        else:
+            _on_finished_main(self._payload)
 
     def __init__(self, etag: str = "", parent=None):
         super().__init__(parent)
         self._etag = etag
+        self._payload: list[dict] = []
+        self._error = ""
         # 能力函数在主线程取好，子线程只做调用（池构建会解析宿主窗口）
         try:
             self._request = _caps("net.http")
@@ -214,7 +189,7 @@ class ChangelogFetcher(QThread):
 
     def run(self) -> None:
         if not callable(self._request):
-            self.error.emit("无法连接更新服务，请检查更新日志插件的网络权限。")
+            self._error = "无法连接更新服务，请检查更新日志插件的网络权限。"
             return
         headers = {
             "Accept": "application/vnd.github+json",
@@ -227,23 +202,22 @@ class ChangelogFetcher(QThread):
             out = self._request(url, headers=headers, timeout=8.0)
             status = int(out.get("status") or 0)
         except Exception:
-            self.error.emit("暂时无法连接 GitHub，请检查网络后重试。")
+            self._error = "暂时无法连接 GitHub，请检查网络后重试。"
             return
         if status == 304:
-            self.finished.emit([])
             return
         if status == 429 or (status == 403 and "rate limit" in str(out.get("text")).lower()):
-            self.error.emit("GitHub 暂时限制了请求次数，请稍后重试。")
+            self._error = "GitHub 暂时限制了请求次数，请稍后重试。"
             return
         if status != 200 or not out.get("ok"):
-            self.error.emit("暂时无法获取更新日志，请检查网络后重试。")
+            self._error = "暂时无法获取更新日志，请检查网络后重试。"
             return
         try:
             data = json.loads(out.get("text") or "")
             if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
                 raise ValueError
-        except (TypeError, ValueError):
-            self.error.emit("更新日志格式异常，请稍后重试。")
+        except TypeError, ValueError:
+            self._error = "更新日志格式异常，请稍后重试。"
             return
         new_etag = self._header(out.get("headers") or {}, "ETag")
         releases: List[dict] = []
@@ -278,4 +252,4 @@ class ChangelogFetcher(QThread):
                     "html_url": item.get("html_url", ""),
                 }
             )
-        self.finished.emit([{"releases": releases, "etag": new_etag}])
+        self._payload = [{"releases": releases, "etag": new_etag}]

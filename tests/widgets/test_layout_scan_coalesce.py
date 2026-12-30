@@ -237,6 +237,40 @@ def test_placeholder_dispatch_in_view_and_near(qapp):
     win._virtual_scroll_timer.start.assert_called_once()
 
 
+def test_replayed_slots_allow_one_ordinary_wheel_prefetch(qapp, monkeypatch):
+    """普通滚速时已缓存的可见行也应放行下一张正文，换向及同一输入不得重复补卡。"""
+    import time
+
+    from plugins.qt_frontend.widgets import history_prefetch
+
+    win, layout, body = _make_scan_window()
+    slot = QWidget(body)
+    slot.setFixedHeight(600)
+    layout.addWidget(slot)
+    win._batch_placeholders = {23: slot}
+    win._incremental_visible_batch_count = 8
+    win._virtual_scroll_buffer = 1
+    win._pending_lazy_cards = []
+    win._restore_placeholders_in_viewport = MagicMock(return_value=0)
+    body._retained_handoff = body._scene_rows = True
+    body._session_scene = MagicMock(active={23: slot}, prepared=1)
+    _flush(body, win.chat_scroll_area, 100)
+    win._history_motion = (time.monotonic(), 1100)
+    win._history_prefetch_top = 150
+    advance = MagicMock()
+    monkeypatch.setattr(history_prefetch, "continue_input", advance)
+
+    win._sync_visible_cards_on_scroll()
+    win._history_prefetch_top = 150
+    win._sync_visible_cards_on_scroll()
+    win._history_motion = (time.monotonic(), -1100)
+    win._history_prefetch_top = 150
+    win._sync_visible_cards_on_scroll()
+    assert advance.call_count == 1
+    assert advance.call_args.args[1] == -1
+    assert all(not call.kwargs for call in win._restore_placeholders_in_viewport.call_args_list)
+
+
 def test_degenerate_layout_dispatches_nothing(qapp):
     """全部零高（degenerate）→ rng=None → 占位分派双不动作（对齐原占位分支）。"""
     win, layout, container = _make_scan_window(viewport_h=200)
@@ -277,3 +311,116 @@ def test_live_tail_does_not_restore_the_entire_loaded_history(qapp):
     history.hide()
     _flush(container, win.chat_scroll_area, 480)
     assert win._resolve_viewport_range() == (0, 119)
+
+
+def test_native_scan_skips_far_heights_and_finds_out_of_order_rows(qtbot):
+    """离屏行不必逐个读高。布局异步传播时，末行仍可能落回视口内。"""
+    from plugins.qt_frontend.widgets.modules.chat_area_module import ChatMessageLayout
+
+    class Slot(QWidget):
+        reads = 0
+
+        def height(self):
+            self.reads += 1
+            return super().height()
+
+    win = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
+    area = win.chat_scroll_area = QScrollArea()
+    qtbot.addWidget(area)
+    body = QWidget()
+    layout = win.chat_layout = ChatMessageLayout(body, area)
+    area.setWidget(body)
+    area.resize(400, 200)
+    body.resize(400, 4000)
+    slots = [Slot(body) for _ in range(32)]
+    for slot in slots:
+        slot.setFixedHeight(100)
+        layout.addWidget(slot)
+    win._batch_placeholders = dict(enumerate(slots))
+    win._virtual_scroll_buffer = 1
+    win._incremental_visible_batch_count = 8
+    area.show()
+    QApplication.processEvents()
+    layout.setEnabled(False)
+    for i, slot in enumerate(slots):
+        slot.move(0, i * 110)
+        slot.reads = 0
+
+    assert win._scan_chat_layout_once()["rng"] == (0, 1)
+    slots[-1].move(0, 50)
+    assert win._scan_chat_layout_once()["rng"] == (0, 31)
+    assert win._viewport_batch_range() == (0, 31)
+    assert all(slot.reads == 0 for slot in slots[4:-1])
+    assert slots[-1].reads == 2
+
+
+def test_native_placeholder_hints_follow_reindex_and_replacement(qtbot):
+    from plugins.qt_frontend.widgets.modules.chat_area_module import ChatMessageLayout
+
+    class Slots(dict):
+        reads = 0
+
+        def items(self):
+            self.reads += 1
+            return super().items()
+
+    win = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
+    area = win.chat_scroll_area = QScrollArea()
+    qtbot.addWidget(area)
+    body = win.chat_container = QWidget()
+    win.chat_layout = ChatMessageLayout(body, area)
+    area.setWidget(body)
+    win._batch_placeholders = Slots()
+    win._virtual_scroll_buffer = 1
+    win._incremental_visible_batch_count = 2
+    for i in range(32):
+        assert win._install_batch_placeholder(i, 100, i)
+    area.resize(350, 240)
+    area.show()
+    QApplication.processEvents()
+    before = win._scan_chat_layout_once()
+    assert before["ph_in_view"] and win._batch_placeholders.reads == 0
+    start, end = before["rng"]
+    win._batch_placeholders = Slots((i + 1, w) for i, w in win._batch_placeholders.items())
+    assert win._viewport_batch_range() == (start + 1, end + 1)
+    assert win._batch_placeholders.reads == 1
+    assert win._viewport_batch_range() == (start + 1, end + 1)
+    assert win._batch_placeholders.reads == 1
+    win._batch_placeholders[1] = QWidget(body)
+    assert win._viewport_batch_range() == (start + 2, end + 1)
+
+
+def test_reading_offset_reuses_members_but_reads_live_position(qtbot):
+    from plugins.qt_frontend.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.modules.chat_area_module import ChatMessageLayout
+
+    win = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
+    area = win.chat_scroll_area = QScrollArea()
+    qtbot.addWidget(area)
+    body = win.chat_container = QWidget()
+    layout = win.chat_layout = ChatMessageLayout(body, area)
+    area.setWidget(body)
+    body.resize(400, 900)
+    area.resize(400, 300)
+    area.show()
+    layout.setAlignment(Qt.AlignTop)
+    _add_card(layout, body, height=150)
+    cards = [MessageCard(role="assistant", parent=body) for _ in range(2)]
+    for card in cards:
+        card.setFixedHeight(100)
+        card.installEventFilter = MagicMock()
+        card.removeEventFilter = MagicMock()
+        layout.addWidget(card)
+    _flush(body, area, 140)
+    win._user_intentionally_away_from_bottom = True
+    layout.message_widgets()
+    layout.itemAt = MagicMock(wraps=layout.itemAt)
+    for prefer_bottom, expected in ((False, cards[0]), (True, cards[1])):
+        win._remember_reading_offset(None, prefer_bottom=prefer_bottom)
+        assert win._viewport_reading_anchor == (expected, expected.y() - 140)
+        win._forget_reading_offset()
+    cards[0].move(0, 500)
+    win._remember_reading_offset(None)
+    assert win._viewport_reading_anchor[0] is cards[1]
+    win._forget_reading_offset()
+    layout.itemAt.assert_not_called()

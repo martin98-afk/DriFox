@@ -486,6 +486,8 @@ def test_dock_drag_threshold_cancel_and_release(qtbot):
     assert grip is not None
     qtbot.waitUntil(lambda: grip.isVisible() and card.width() > 80)
     _hover(card, 18)
+    # 展开时卡片已按最终宽度排版，但外框仍在裁剪。等拖柄中心露出再校验实际命中层。
+    qtbot.waitUntil(lambda: grip.visibleRegion().contains(grip.rect().center()))
     start = grip.mapToGlobal(grip.rect().center())
     assert tm.childAt(tm.mapFromGlobal(start)) is grip
     right = tm.mapToGlobal(QPoint(tm.width() - 50, tm.height() // 2))

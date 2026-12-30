@@ -556,7 +556,6 @@ class TerminalGroup(QWidget):
             anim.finished.connect(self._panel_hidden)
         self._panel_anim = anim
         anim.start()
-        anim.start()
 
     def _panel_hidden(self):
         if self._panel_anim is not None and self._panel_anim.state() == QAbstractAnimation.Running:

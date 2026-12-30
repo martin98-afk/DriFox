@@ -30,6 +30,7 @@ def main():
         path.relative_to(engine).as_posix(): path.read_text(encoding="utf-8")
         for path in sorted((engine / "drifox_zero").rglob("*.py"))
     }
+    sources["drifox_zero/node.cjs"] = (engine / "drifox_zero/node.cjs").read_text(encoding="utf-8")
     declarations = {"provides": {}, "surfaces": {}}
     for plugin in bundled().values():
         for key, items in declarations.items():

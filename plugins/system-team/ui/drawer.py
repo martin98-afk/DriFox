@@ -1,6 +1,6 @@
 """团队会话与发起会话共用输入区的一个抽屉位置。"""
 
-from collections import Counter, defaultdict
+from collections import Counter
 
 from PyQt5 import sip
 from PyQt5.QtCore import QEvent, QRect, QSize, Qt, QTimer
@@ -496,7 +496,6 @@ class TeamDrawers:
         except Exception:
             records = []
         counts = Counter(str(m.get("agent_name") or "") for m in records)
-        cur_sid = session_id(self.host.get_current_window())
         members = []
         reader = _permission_reader() if hasattr(Member, "detail") else None
         for m in sorted(records, key=lambda x: str(x.get("agent_name") or "") != "leader"):

@@ -45,3 +45,39 @@ def test_settings_search_keyboard(ui_app, qtbot, ui_capture):
     search.setText("API Key")
     qtbot.keyClick(search, Qt.Key_Return)
     assert clicks == [1, 1]
+
+
+@pytest.mark.ui
+def test_setting_page_keys_and_expired_notices(ui_app, qtbot, ui_capture):
+    from PyQt5 import sip
+
+    from plugins.qt_frontend.qt.info_bar import InfoBar
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+
+    card = LLMSettingsCard()
+    qtbot.addWidget(card)
+    card.resize(1050, 620)
+    card.show()
+    search = card._nav_search
+    search.setFocus()
+    search.setText("模型")
+    qtbot.waitUntil(lambda: card._search_results is not None and card._search_results.isVisible())
+    view = card._search_results
+    assert view is not None
+    viewport = view.viewport()
+    assert viewport is not None
+    original = card._current_tab
+    qtbot.keyClick(search, Qt.Key.Key_PageDown)
+    assert view.currentIndex().row() > 1 and card._current_tab == original
+    assert viewport.rect().contains(view.visualRect(view.currentIndex()))
+    qtbot.keyClick(search, Qt.Key.Key_PageUp)
+    assert view.currentIndex().row() == 0
+    unrelated = InfoBar.info("正在同步", "测试", parent=card, duration=-1)
+    card._unavailable_setting(view.current_item())
+    notice = card._search_notice
+    assert notice.isVisible()
+    search.setText("外观")
+    assert sip.isdeleted(notice) or not notice.isVisible()
+    qtbot.keyClick(search, Qt.Key.Key_Return)
+    assert card._current_tab == "appearance" and unrelated.isVisible()
+    unrelated.close()

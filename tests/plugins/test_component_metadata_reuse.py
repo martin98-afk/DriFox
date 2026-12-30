@@ -15,6 +15,7 @@ from tools.eol_guard import write_text_keep_eol
     [
         ("context_tiers", "a.py", "raise RuntimeError\nclass Tier:\n    order=0\n    label='甲'\n", "order 0 · 甲"),
         ("commands", "a.md", "---\nname: 甲\n---\n正文", "甲"),
+        ("agents", "a.md", "---\nname: plan\ndisplay_name: 甲\n---\n正文", "甲"),
     ],
 )
 def test_equal_size_edit_with_preserved_mtime(tmp_path, component, file, source, label):

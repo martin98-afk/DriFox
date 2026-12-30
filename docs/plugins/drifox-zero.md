@@ -2,7 +2,13 @@
 
 ## 从哪里开始
 
-`main.py` 与 `cli.py` 负责指定分发根和选择入口。桌面进程在加载插件前还处理 macOS 分配器、日志隐私设置和多进程引导。`drifox_zero.application.launch` 从清单里找到对应的服务入口，调用 `desktop`、`cli` 或 `ui-preview`。运行时只依赖标准库的引擎可以单独安装，见[独立运行示例](../../drifox-zero/README.md)。
+独立开发从 [Zero 命令行](../../drifox-zero/README.md#用-zero-开发一个产品) 开始。安装 `drifox-zero` 后即可创建 Python、JavaScript、TypeScript、Swift 和网页前端插件。入口、依赖和前端可以分开替换。运行示例见 [ServiceProject 和 Pulse](../../drifox-zero/README.md#从一个入口运行多语言项目)。
+
+`python cli.py plugin` 属于 DriFox 的 `plugins/cli`。服务模板、组合、检查、试载、回归用例、类型生成和调用均复用 `drifox_zero.dev`。DriFox 提供分发能力、SDK 导入约束、用户目录保护、Qt、工具、MCP 和安装链接。独立的 `zero inspect DIR` 查询项目服务，DriFox 的 `plugin inspect ID` 查询分发能力。`frontend` 提供标准网页资源和服务请求，DriFox 原生卡片仍使用 UI 扩展点。
+
+跨语言界面可以从 [TypeScript、JavaScript 与 Swift 原生界面示例](managed-extensions.md#用目标语言直接开发界面) 开始。独立引擎负责 stdio 协议，宿主前端负责控件和可信原生视图的生命周期。
+
+`main.py` 与 `cli.py` 负责指定分发根和选择入口。桌面进程在加载插件前还处理 macOS 分配器、日志隐私设置和多进程引导。`drifox_zero.application.launch` 从清单里找到对应的服务入口，调用 `desktop`、`zero-desktop`、`cli` 或 `ui-preview`。运行时只依赖标准库的引擎可以单独安装，见[独立运行示例](../../drifox-zero/README.md)。
 
 | 位置 | 负责的工作 |
 | --- | --- |
@@ -17,6 +23,8 @@
 | `plugins/cli/` | 命令行入口、单次执行和无窗口服务进程 |
 | `plugins/frontend-gateway/` | 会话协议的标准输入输出和本机 HTTP 传输、客户端库 |
 | `plugins/system-im/` | 取用会话能力，管理网关实例，向具体平台插件提供服务 |
+
+高频 Python 操作可在插件激活时取出受保护的服务句柄。独立宿主支持 `ServiceProject.bind`。对不需要调用者身份的可信同步服务，见 [可撤销的直接绑定](../../drifox-zero/README.md#可撤销的直接绑定)。Node 宿主若要让受信的纯函数和宿主同进程运行，须单独授权具体调用链与源码版本。见 [高频调用](../../drifox-zero/README.md#高频调用)。DriFox 默认的跨语言授权只适用于独立进程。
 
 ### 谁可以调用什么
 
@@ -70,7 +78,7 @@
 
 ### 替换前端
 
-入口在首次发现插件前调用 `configure(root, mode=...)`。Qt 插件的 `system_services.modes` 只包含 `desktop` 和 `ui-preview`。命令行以 `cli` 模式启动，即使分发目录保留了 Qt 源码，也不加载该前端。服务声明中的 `ui` 表示能力池的调用范围，后台运行时也可以访问其中的会话和事件服务。
+入口在首次发现插件前调用 `configure(root, mode=...)`。Qt 插件的 `system_services.modes` 包含 `desktop`、`zero-desktop` 和 `ui-preview`。`zero-desktop` 通过两个 Zero 契约装配原生 Qt 与扩展宿主，见[独立预览与验证](zero-desktop.md)。命令行以 `cli` 模式启动，即使分发目录保留了 Qt 源码，也不加载该前端。服务声明中的 `ui` 表示能力池的调用范围，后台运行时也可以访问其中的会话和事件服务。
 
 `foundation` 提供线程、定时器及事件派发。Qt 入口负责安装事件循环适配器，由 `qt_frontend/session_client.py` 将会话事件转为 Qt 信号。无窗口入口依靠同一调度接口等待任务。需要更换客户端时，先看[前端协议和可选角色](frontend.md)。只处理会话的客户端通过 `session.command`、`session.state` 和 `session.events` 即可接入。
 
@@ -130,6 +138,8 @@ def apply(ctx):
 
 ## 在用户目录开发插件
 
+需要同时生成服务和 UI、试跑一批数据或接入其他语言时，从[用一个函数接上服务和卡片](managed-extensions.md#用一个函数接上服务和卡片)开始。
+
 在仓库根目录执行 `python cli.py plugin --help`。打包的命令行使用 `drifox plugin`。以下命令会新建一个带健康检查的普通服务插件。它发布 `service.echo-demo:ping`，调用返回 `"pong"`。
 
 ```bash
@@ -145,7 +155,7 @@ python cli.py plugin unlink ~/work/echo-demo
 - `link` 按宿主的数据目录解析规则在用户插件目录创建符号链接。源码运行默认使用当前工作目录下的 `.drifox/plugins/`，设置 `DRIFOX_DATA_DIR` 后使用其下的 `plugins/`。链接可能触发运行中宿主的文件监听。与系统插件重名或目标被占用时会拒绝操作。Windows 需要有创建符号链接的权限。
 - `unlink` 传入原始源码目录，只移除指向该目录的链接，保留源码和配置。
 - `check` 读取清单，校验宿主与 API 版本、能力名、组件和 Python 源码。检查 UI 和服务入口时还会检查同步注册函数。静态检查不会导入待测插件，也不验证外部依赖、设备环境或真实运行授权。默认有错误时返回非零退出码，`--strict` 同时将警告视为失败。
-- `test` 会在新的注册表中实际执行指定普通服务插件，检查首次加载、再次发布、注入依赖、声明的服务和资源释放。只对可信源码执行。独立服务会实际启动并检查换代。用 `--with-plugin DIR` 明确指定同级服务依赖，默认不扫描其他插件，也不自动提供真实的宿主能力。UI 插件可用 `preview` 离屏预览。参见[开发验证](managed-extensions.md#不安装插件也能验证)。
+- `test` 会在新的注册表中实际执行指定普通服务插件，检查首次加载、再次发布、注入依赖、声明的服务和资源释放。只对可信源码执行。独立服务会实际启动并检查换代。用 `--with-plugin DIR` 明确指定同级服务依赖，或在可信项目中用 `--with-deps` 解析清单的必需服务。`check` 和 `run` 也支持这两种选择。默认不扫描其他插件，也不自动提供真实的宿主能力。UI 插件可用 `preview` 离屏预览。参见[开发验证](managed-extensions.md#不安装插件也能验证)。
 
 ### 查能力和生成类型
 
@@ -241,13 +251,22 @@ live_ui_builders = ("_setup_content", "_build_side_nav")
 live_ui_styles = (("_nav_search", "_nav_search_style"), ("_nav_frame", "_nav_frame_style"))
 ```
 
+在两个已加载模块中一起保存新函数和引用它的 `from .helper import format_title` 时，引擎会先安装导出，再绑定导入。若本批新增导入互相依赖，事务会在修改定义前停止。运行监控显示 `import_cycle` 对应的文件、行号和符号。可以把共用定义移到不依赖调用方的已加载模块，或者先单独保存导出。
+
+支持直接使用标准库的 `@contextmanager` 和 `@asynccontextmanager` 新增生成器函数或方法，也支持用有界整数、浮点数字面量的加减乘除和整除定义常量，例如 `BUFFER_LIMIT = 4 * 1024 * 1024`。同名但来自其他来源的装饰器不会被调用。默认参数可引用已导入的枚举成员。
+
 ### 多个文件一起保存时如何隔离失败
 
-默认整个插件的待处理变更一起提交或回滚。随包插件可以在清单顶层用 `reload_groups` 声明经过核对的独立文件组，组名映射到插件内相对路径列表。`reload_paths` 仍决定哪些文件触发更新。当前 Qt 前端登记了隔离视图、上下文用量、输入区和侧栏四组。比如 `loaders/isolated_ui.py` 更换基类被拒绝后，单独保存 `widgets/context_usage_ring.py` 可以刷新旧窗口，隔离视图仍保留上次可用的定义。
+默认整个插件的待处理变更一起提交或回滚。随包插件可以在清单顶层用 `reload_groups` 声明经过核对的独立文件组，组名映射到插件内相对路径列表。`reload_paths` 仍决定哪些文件触发更新。当前 Qt 前端登记了隔离视图、上下文用量、输入区、侧栏和卡片拖拽五组。比如 `loaders/isolated_ui.py` 更换基类被拒绝后，单独保存 `widgets/context_usage_ring.py` 可以刷新旧窗口，隔离视图仍保留上次可用的定义。
 
 - 同组文件一起提交。引擎沿已声明文件的旧版和候选版静态导入关系合并相关组，包括没有修改的中间文件。通过宿主属性、共享状态、注册表等方式关联的代码，需要维护者放进同一组。引擎无法从 Python 源码推断所有运行时依赖。
-- 手动整包刷新、涉及清单、服务入口或未分组文件的批次继续整体处理。缺少基线、声明冲突、发现星号导入或无法确认的动态导入、超过检查预算时也不拆分。
+- 同次保存涉及未分组文件时整批处理。手动整包刷新、涉及清单、服务或包入口、缺少基线、声明冲突或超过检查预算时也不拆分。
+- 若一组控件能在其他模块仍用旧版时独立运行，可把组名加入清单顶层的 `reload_independent_saves` 列表。之后单独保存该组时，其他组和未分组模块之前失败的改动可以继续等待。例如主窗口删除了已连接的方法，随后单独保存 `widgets/cards/card_dock_handle.py`，下一次拖拽就能使用新版预览，主窗口仍用原回调。
+- `qt_frontend` 还开启了 `"reload_independent_modules": true`。单独保存一个已跟踪的未分组普通模块时，可以暂缓无关的失败批次。已分组的模块仍服从原组规则。其他插件默认关闭该选项。
+- 上述独立保存要求新代码兼容旧调用方。引擎检查本组旧版和候选版经已声明成员到达的导入关系，不重新解析等待中的调用方。若本组依赖待修复的代码，发现星号导入、动态导入，或本组与其他文件上次在同一事务中失败，仍一起重试。
 - 独立组失败后，只在该组或关联组再次保存时重试，整包刷新也会重试。一次保存中若有新失败，其他可独立提交的组仍会完成。用 `plugin_inspect` 查看 `qt_frontend` 的 `detail.reload`。部分成功时 `state` 为 `partial`，`applied` 和 `pending` 分别列出本次通过和仍待修复的路径。每个成功的事务单独推进 `generation`。
+
+监听线程预先分析导入关系。引擎按包名与源码内容摘要复用最多 128 份静态导入名集合，不缓存语法树或模块对象。提交时仍核对磁盘内容。见[分组、桌面压力测试与 Cordis 4 对照](../../benchmarks/zero-qt-reload-windows.md)。
 
 ### 已打开窗口的字段和局部控件
 
@@ -282,11 +301,24 @@ capsule_layout.addWidget(host.probe_button)
 - 可在同一个已加载文件中新增简单的 Qt 子类，例如 `class QuickProbe(QPushButton)`，再用 `host.probe_button = QuickProbe()` 创建。允许的直接基类由随包插件的 `system_services.live_type_bases` 指定。类体支持普通方法、文档字符串、`pass`、简单字面量及清单 `live_descriptors` 登记的信号声明，不接受任意装饰器、自定义元类或其他类体调用。构造器仍会执行，避免在其中启动任务、写文件或连接长期存活的外部服务。
 - 单独新建文件、循环或条件分支生成控件、工厂函数和无法定位的布局不保证自动显示。需要运行排列逻辑时可用前文的 `mount_row`，需要业务状态交接时可用下文的迁移或重建协议。自动移除只处理本次运行中由布局更新创建的实例。
 
+要加一个搜索框，先从 `PyQt5.QtWidgets` 导入 `QLineEdit`，再把以下代码加到能定位已有布局的构建方法中。示例中的 `self.search_now` 应为宿主方法。
+
+```python
+self.search = QLineEdit(self)
+self.search.setPlaceholderText("查找")
+self.search.returnPressed.connect(self.search_now)
+layout.addWidget(self.search)
+```
+
+`QLineEdit`、`QPlainTextEdit` 和 `QTextEdit` 需要具名字段和空白初始内容。`QLineEdit` 支持将 `returnPressed`、`textEdited` 或 `editingFinished` 直接连接到宿主方法。保持构造、信号连接和所在布局不变时，修改提示或宽度、调整插入位置都会复用原对象，保留各窗口的草稿、选区和撤销记录。如果移除或重建会丢失任一窗口的非空草稿，这一批会回滚。
+
+已有 `refresh_live` 自行迁移布局的页面可以在类上声明 `live_ui_managed_layouts = ("_build_ui",)`。Qt 仍会更新展示属性，跳过这个方法的通用布局装配。回调要用 `undo` 登记恢复操作，避免两次创建同一组控件。可参考[插件设置页](../../plugins/qt_frontend/widgets/cards/settings/plugin_settings_page.py)。
+
 ### 重建有状态的控件
 
 [局部替换逻辑](../../plugins/qt_frontend/widgets/live_component.py) 沿 Qt 父链查找唯一持有该实例的字段。控件须是父控件布局的直接成员，可通过 `type(widget)(parent)` 创建，提供 `export_live_state()` 导出可深拷贝的业务数据，用 `restore_live_state(state)` 恢复并返回 `True`。符合条件时自动识别。上下文圆环、编码用量圆环和余额控件采用此方式。
 
-对简单叶控件，添加、删除或修改直接声明的 `pyqtSignal()` 或 `pyqtSignal(str)` 等信号会自动触发换类，不在旧类型上直接写描述符。支持未被遮蔽的 `str/int/float/bool/bytes/object` 参数；旧实例必须可以交接，不能安全替换时保留上一代。复杂类可显式升级 `LIVE_SCHEMA`，同样须满足控件交接协议。不要在模块外长期缓存旧类或旧控件引用。
+对简单叶控件，添加、删除或修改直接声明的 `pyqtSignal()` 或 `pyqtSignal(str)` 等信号会自动触发换类，不在旧类型上直接写描述符。支持未被遮蔽的 `str/int/float/bool/bytes/object/list/dict/tuple` 参数；旧实例必须可以交接，不能安全替换时保留上一代。复杂类可显式升级 `LIVE_SCHEMA`，同样须满足控件交接协议。不要在模块外长期缓存旧类或旧控件引用。
 
 构造器只有新增可迁移字段时保留旧实例，其他实质变化默认触发重建。需要维护子控件别名或额外信号时可显式绑定，例如思考强度按钮。
 
@@ -328,7 +360,9 @@ def refresh_live(self, *, undo):
     self.badge.setText(self.current_label())
 ```
 
-同一事务内有语法错误、回调报错或服务入口试载失败时，会还原引擎记录的定义和登记过的界面状态。修复问题文件后重新保存会重试关联变更。在文件顶部可以从已加载模块新增 `from … import …`，例如 `from PyQt5.QtWidgets import QPushButton`，在本次运行里新增的普通方法、函数、不可变字面量常量和此类导入，也可以通过还原源码撤回。如果程序已重新绑定该名称，热重载会保留运行中的绑定。引擎只读取现有模块字典，不调用动态属性。引入尚未加载的模块、替换已有导入、删除原有定义、改变类的基类、信号声明或不兼容的参数列表需要重新装载，涉及现有 Qt 对象时需要重启。已经执行的任意外部副作用无法撤销。
+同一事务内有语法错误、回调报错或服务入口试载失败时，会还原引擎记录的定义和登记过的界面状态。修复问题文件后重新保存会重试关联变更。在文件顶部可以从已加载模块新增 `from … import …`，例如 `from PyQt5.QtWidgets import QPushButton`，在本次运行里新增的普通方法、函数、不可变字面量常量和此类导入，也可以通过还原源码撤回。如果程序已重新绑定该名称，热重载会保留运行中的绑定。引擎只读取现有模块字典，不调用动态属性。[私有声明、缓存和简单辅助类](plugin-reload.md#可以原位发布的常见改动)可在检查通过后原位更新。未受管的新导入、替换已有导入、删除原有公开方法、改变已有类的基类或不兼容的参数列表通常需要重新装载。涉及现有 Qt 对象时，需要适配器支持状态交接或重启。已经执行的任意外部副作用无法撤销。
+
+类中重复定义同名方法时，清理已被覆盖且没有装饰器、默认值或中间引用的普通方法可以在线生效。若同时删掉启动时实际绑定的方法，回执会给出 `definition_removed`、原方法的限定名和**旧版**行号。恢复该定义后保存可以重试，确认要删除则重启应用。
 
 ## 验证
 
@@ -342,15 +376,32 @@ uv run python tools/verify_zero_reload.py --subagent --artifacts /tmp/drifox-sub
 uv run python tools/verify_zero_reload.py --mailbox --artifacts /tmp/drifox-mailbox
 uv run python tools/verify_zero_reload.py --history --artifacts /tmp/drifox-history
 uv run python tools/verify_zero_reload.py --stress --artifacts /tmp/drifox-stress
+uv run python -m tools.verify_zero_workflow --artifacts /tmp/drifox-workflow
+uv run pytest tests/ui/test_zero_development_workflow.py -m ui
 uv run pytest tests/ui/test_zero_live_reload.py tests/ui/test_zero_live_components.py -m ui
 QT_QPA_PLATFORM=offscreen uv run pytest tests/perf/test_zero_reload_focus.py -m perf -s
 ```
+
+[连续开发验收](../../tools/verify_zero_workflow.py)在临时分发副本启动离屏桌面和独立输入窗口。桌面、IM 与后台会话通过本机 HTTP 模型接收不同回复。模型在第 8 和第 24 帧设置同步点，让编辑与故障发生在回合内。窗口、监听器、插件宿主、服务进程、工具执行器和会话存储均走应用的实际路径。
+
+- 在已打开的主窗口新增槽，在同一批文件中添加工具栏搜索框、点击按钮、跨模块导入和实现。向独立视图和隔离服务同时注入故障，核对无关更新仍能生效且旧服务仍可调用。
+- 修复后模拟健康检查失败，再连续原子替换输入模块 12 次，核对两个窗口的最终宽度、独立草稿、选区和撤销记录。尝试移除有内容的搜索框，清空后撤回整个功能，核对五个 Qt 文件的磁盘版本和发布版本一致。
+- 可追加 `--showcase ../drifox-plugins2/plugins/showcase` 验证本机的成果展示社区插件，pytest 使用环境变量 `DRIFOX_TEST_SHOWCASE` 指定同一目录。仅复制该插件清单和工具入口到临时目录。A 版调用尚未结束时发布并调用 B 版，拒绝语法错误的 C 版，修复后再恢复原版。每次都校验工具实际返回的文件和类型。
+- `result.json` 中 `stages` 记录每一步看到的最近一次 Qt 热更新回执，`max_gap_after_ms` 是从该阶段到下一阶段之间的最大心跳间隔。`heartbeat_ms` 由 10 ms 定时器采样，包含流式渲染、文件通知、截图等开销，不能直接当作重载耗时。`rendered` 为真时还核对了 Servo 正文首尾与会话归属。截图和日志随 `--artifacts` 输出。
 
 单独运行 `test_zero_reload_focus.py` 可以测量一个能力提供者变更时对 4097 个池的影响，以及大文件重载时主线程提交耗时和 Qt 心跳间隔。大文件样本取自 `main_widget.py`，只更新临时模块末尾的探针常量，不执行原模块。端到端耗时从提交后台准备任务开始，不含文件监听。要测量保存到控件生效的时间，请看 `--stress` 生成的 `result.json` 中的 `input_reload`。
 
 单独运行 `tests/ui/test_zero_live_components.py` 可在隔离副本中复现隔离视图先报错、圆环新增字段和变更绘制、定时器变更触发重建、发布前健康检查失败以及两组先后恢复。测试还会在运行中加入新按钮，通过工具预览、点击、移动并撤回，验证前端重建回滚、连续重建和单控件重建，核对 Qt 像素、布局、信号、草稿撤销与重做、会话和后端身份。用 `--stream` 检查重建期间桌面、IM 与后台会话的流式输出和落盘结果，用 `--history` 检查原历史页能否继续交互。
 
-验证脚本只编辑临时分发副本。它从桌面入口启动离屏 Qt，等待真实文件事件，依次验证首窗保存、原始界面、只修改默认输入提示并还原、跨文件布局变化、新增辅助方法和按钮、只改常量后的按钮文案与点击、布局失败回滚、首次输入框更新、语法错误、修复重试、回调失败和还原。侧栏部分验证省略标签、提示、布局、样式与既有点击槽的更新，在按钮尺寸无效时检查回滚。设置页部分还会在输入搜索词后修改标题、导航按钮、搜索提示和样式，模拟样式回调出错，恢复源码并点返回按钮。输出包含各阶段截图和 `result.json`。脚本会直接读取窗口截图上的发送按钮像素，检查蓝色、橙色、紫色之间的变化和出错后的回滚。脚本同时检查窗口、输入控件、已挂载模块、后端、会话和 IM 作用域的身份，以及草稿、光标、撤销和信号行为。
+验证脚本只编辑临时分发副本。它从桌面入口启动离屏 Qt，等待真实文件事件，依次验证首窗保存、原始界面、只修改默认输入提示并还原、跨文件布局变化、新增辅助方法和按钮、只改常量后的按钮文案与点击、布局失败回滚、首次输入框更新、语法错误、修复重试、回调失败和还原。侧栏部分验证省略标签、提示、布局、样式与既有点击槽的更新，在按钮尺寸无效时检查回滚。脚本还模拟旧控件隐藏后继续抓取鼠标，在更新和回滚后从离屏顶层窗口点击侧栏与输入框，检查槽调用和输入焦点。设置页部分还会在输入搜索词后修改标题、导航按钮、搜索提示和样式，模拟样式回调出错，恢复源码并点返回按钮。输出包含各阶段截图和 `result.json`。脚本会直接读取窗口截图上的发送按钮像素，检查蓝色、橙色、紫色之间的变化和出错后的回滚。脚本同时检查窗口、输入控件、已挂载模块、后端、会话和 IM 作用域的身份，以及草稿、光标、撤销和信号行为。
+
+排查热更新后页面无法点击时，可按进程号比对日志里的 `[ReloadInput]`。重载后和关闭到后台前会记录三栏容器、模态框、弹出菜单、鼠标抓取者，以及标题栏、侧栏和输入框的 Qt 命中结果。macOS 还记录对应的原生视图类型。日志不含输入内容和指针坐标。网页切换文档时清理旧页对话框，有锚点的单选和多选下拉都使用非模态弹层。
+
+macOS 上若打开文件树时日志从 `shell=ready splitter=ready` 变成 `shell=native splitter=native`，应检查工作台子控件是否调用了 `QWidget.winId()`。这会让祖先和同级控件也创建原生视图，可能影响整个内容区的鼠标事件。文件树的菜单、树视图、搜索框和宿主共用一个事件过滤器，只有顶层 `QMenu` 显示后才通过已有的 `windowHandle()` 设置菜单底色。热更新不会撤销已创建的原生视图，验证修复时请从新进程开始。
+
+如果灰色遮罩已经显示，确认按钮和输入框却都点不动，可检查 `MaskDialogBase` 是否因同级原生控件获得了 `QWindow`。内嵌弹窗由遮罩拦截背景点击，`exec_()` 仍会等待结果。对这种子控件启用窗口级模态会阻断宿主的输入。独立弹窗保留 Qt 的窗口级模态。回归测试见 `tests/widgets/test_native_ui.py`，从窗口句柄投递鼠标事件才能覆盖这条路径。
+
+重载后两分钟内，窗口会核对点击和滚轮事件是否到达内容区控件。`delivered=False` 表示窗口收到了事件，但目标控件未收到。若五秒内两个不同的可用内容控件连续漏收鼠标按下，松开后会将三栏共同父控件隐藏并立即显示一次，保留主窗、会话和输入草稿。正常送达、单个按钮无响应或滚轮丢失不会触发恢复。恢复不会补点，也不会关闭模态框或抢走正在拖动的鼠标。
 
 要在已经打开的窗口中修改默认输入提示，可以编辑 `SendableTextEdit._DEFAULT_INPUT_TIP`。保存时控件会按当前宽度重新计算显示内容。团队收件人提示和正在轮播的提示继续使用各自的内容，草稿和光标位置保持不变。
 

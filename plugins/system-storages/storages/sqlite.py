@@ -78,6 +78,12 @@ class SqliteStorageEngine:
         """message_extras 懒读（UI 渲染 / agent_trace Thinking 回看）。"""
         return self._store.load_msg_extras(session_id, idxs)
 
+    def prepare_branch_save(self, messages: list):
+        return self._repo.prepare_branch_save(messages)
+
+    def get_session_header(self, session_id: str) -> dict | None:
+        return self._store.get_session_header(session_id)
+
     def get_full_session(self, session_id: str) -> dict | None:
         return self._repo.get_full_session(session_id) if self._repo is not None else None
 
@@ -149,6 +155,9 @@ class SqliteStorageEngine:
 
     def archive_sessions_by_project(self, project: str) -> int:
         return self._store.archive_sessions_by_project(project)
+
+    def schedule_subagent_cleanup(self, days: int) -> None:
+        self._store.schedule_subagent_cleanup(days)
 
     def clear_old_subagent_tasks(self, days: int = 7) -> int:
         return self._store.clear_old_subagent_tasks(days)

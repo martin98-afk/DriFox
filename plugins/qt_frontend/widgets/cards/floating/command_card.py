@@ -29,11 +29,13 @@ from ....qt.controls import ScrollArea, TransparentToolButton
 from ....dependencies import command_parser
 from ....ui_plugin_registry import UIPluginRegistry
 from ....dependencies import base_state
-from ....utils.design_tokens import CardStyles, Colors, font_size_css, get_unified_scrollbar_style, make_scroll_content_opaque
+from ....utils.design_tokens import Colors, font_size_css, make_scroll_content_opaque
 from ....utils.scroll_tuning import install_fast_wheel
+from ....utils.theme_style import apply_theme_qss
 from ....utils.appearance import get_font_family_css, get_icon
 from ....dependencies import base_resources
 from ..card_container import CardContainer
+from .completion_panel import CompletionPanel
 from .completion_row import CompletionKey, CompletionRow
 from ...elided_label import _ElidedLabel
 
@@ -736,20 +738,28 @@ class ValueItemWidget(CompletionRow):
         layout.setContentsMargins(12, 0, 12, 0)
         layout.setSpacing(0)
 
-        self._text_label = QLabel(self._value)
+        self._text_label = _ElidedLabel(self._value)
         self._text_label.setObjectName("valueLabel")
         self._text_label.setTextFormat(Qt.PlainText)
         self._text_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-        self._text_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-        layout.addWidget(self._text_label)
+        self._text_label.setMinimumWidth(0)
+        layout.addWidget(self._text_label, 1)
+        self._tab_hint = CompletionKey(self, 38)
+        layout.addWidget(self._tab_hint)
 
         self._apply_style()
+
+    def set_selected(self, selected: bool, *, animate=True):
+        if self._selected != selected:
+            super().set_selected(selected, animate=animate)
+            self._tab_hint.set_action(tab=True)
 
     def bind(self, entry, selected: bool):
         self._value, self._description = _split_value_entry(entry)
         self._text_label.setText(self._value)
         self._selected = selected
         self._sync_selection()
+        self._tab_hint.set_action(tab=True)
 
     def _apply_style(self):
         self._text_label.setStyleSheet(
@@ -780,7 +790,7 @@ class ValueItemWidget(CompletionRow):
         return self._description
 
 
-class CommandCard(QWidget):
+class CommandCard(CompletionPanel):
     """斜杠命令卡片"""
 
     commandSelected = pyqtSignal(str, str)  # name, display_type（"command"/"prompt"/"agent"/"skill"/""）
@@ -861,12 +871,7 @@ class CommandCard(QWidget):
     def _setup_ui(self):
         # 自身填充父容器宽度
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        # 自定义 QWidget 子类不设 WA_StyledBackground 时，QSS 写的背景/边框/圆角
-        # 一行都不会绘制（见 CardStyles.floating 说明）。
-        self.setAttribute(Qt.WA_StyledBackground, True)
-
         Colors.refresh()
-        self._apply_self_style()
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -893,14 +898,8 @@ class CommandCard(QWidget):
         self._scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         Colors.refresh()
-        self._scroll_area.setStyleSheet(f"""
-            QScrollArea, QScrollArea * {{
-                background: transparent;
-                border: none;
-                padding: 0;
-                margin: 0;
-            }}
-{get_unified_scrollbar_style(8)}
+        self._scroll_area.setStyleSheet("""
+            QScrollArea, QScrollArea * { background: transparent; border: none; padding: 0; margin: 0; }
         """)
 
         self._scroll_content = QWidget()
@@ -937,80 +936,27 @@ class CommandCard(QWidget):
         self._detail_container.setStyleSheet("background: transparent; border: none;")
         layout.addWidget(self._detail_container)
 
-    def _apply_self_style(self):
-        """应用 CommandCard 自身的表面样式（背景/边框/圆角）。
-
-        统一走 CardStyles.floating：旧写法用 REALTIME_BG 底 + REALTIME_BORDER
-        饱和蓝描边 + 上圆角 8 / 下直角，浅色主题下底色与对话区几乎同色、
-        而容器已留 8px 内边距使卡片底部悬空，直角反而割裂。
-
-        抽出为独立方法以便主题切换时重新调用。
-        """
-        Colors.refresh()
-        style = CardStyles.floating("CommandCard", alpha=255, border="rgba(128,128,128,0.32)")
-        self.setStyleSheet(style + "CommandCard {border-radius: 16px;}")
-
     def _apply_content_surface(self):
-        """主列表内容层不透明实底（滚动 blit 前置条件，视觉等价）
+        """主列表内容层保持不透明，允许滚动时复用像素。"""
+        make_scroll_content_opaque(self._scroll_content, Colors.CARD_BG.format(alpha=255), 250, Colors.CONTENT_BG)
 
-        卡片表面是 CardStyles.floating 的 alpha=250 CARD_BG，下层为浮层承托底。
-        """
-        make_scroll_content_opaque(
-            self._scroll_content, Colors.CARD_BG.format(alpha=255), 250, Colors.CONTENT_BG
-        )
-
-    def _apply_scroll_area_styles(self, scroll_area: "ScrollArea"):
-        """应用列表/参数/值三个滚动区的统一样式（滚动条 + viewport）
-
-        Args:
-            scroll_area: 目标 QScrollArea（_detail_params_scroll / _detail_value_scroll）
-        """
-        Colors.refresh()
-        scroll_area.setStyleSheet(f"""
-            QScrollArea {{ background: transparent; border: none; }}
-{get_unified_scrollbar_style(4)}
-        """)
+    @staticmethod
+    def _apply_scroll_area_styles(scroll_area: "ScrollArea"):
+        scroll_area.setStyleSheet("QScrollArea { background: transparent; border: none; }")
         scroll_area.viewport().setStyleSheet("background: transparent; border: none;")
 
     def refresh_style(self):
-        """响应主题切换：刷新 CommandCard 内所有主题相关的样式
-
-        覆盖范围：
-        - CommandCard 自身（背景 / 边框 / 圆角）
-        - detail 容器内的静态 widget（描述 / 位置参数提示 / 静态 hint）
-        - detail 滚动区（参数列表 + 值选择列表）
-        - 命令列表 widget（CommandItemWidget._apply_style）
-        - 参数列表 widget（ParameterItemWidget.refresh_style）
-        - 值选择列表项（按当前选中状态）
-        - 分隔线（如有，刷新颜色）
-        """
-        Colors.refresh()
-        # 1. CommandCard 自身
-        self._apply_self_style()
-        # 1.1 主列表内容层实底同步（随主题重算）
+        """同步面板、命令、参数和值选择行，保留当前输入和选中状态。"""
+        self._refresh_surface(self._scroll_area)
         self._apply_content_surface()
-        # 1.4 主命令列表滚动区（滚动条颜色随主题，保持原始 8px 宽度）
-        if hasattr(self, "_scroll_area") and self._scroll_area is not None:
-            self._scroll_area.setStyleSheet(f"""
-                QScrollArea, QScrollArea * {{
-                    background: transparent;
-                    border: none;
-                    padding: 0;
-                    margin: 0;
-                }}
-                {get_unified_scrollbar_style(8)}
-            """)
         # 1.5 列表顶部描述 tooltip（主题感知）
         self._apply_desc_tooltip_style()
         # 2. detail 容器内的静态 widget
         self._apply_detail_desc_style()
         self._apply_detail_positional_hint_style()
         self._apply_detail_hint_style()
-        # 3. detail 滚动区
-        if hasattr(self, "_detail_params_scroll") and self._detail_params_scroll is not None:
-            self._apply_scroll_area_styles(self._detail_params_scroll)
-        if hasattr(self, "_detail_value_scroll") and self._detail_value_scroll is not None:
-            self._apply_scroll_area_styles(self._detail_value_scroll)
+        for area in (self._detail_params_scroll, self._detail_value_scroll):
+            apply_theme_qss(area.verticalScrollBar())
         # 参数和值列表与主列表共用浮动卡底色。
         for content in (self._detail_params_content, self._detail_value_content):
             make_scroll_content_opaque(content, Colors.CARD_BG.format(alpha=255), 250, Colors.CONTENT_BG)
@@ -1430,10 +1376,11 @@ class CommandCard(QWidget):
         item_count = len(self._filtered_items)
         divider_count = self._divider_count
         total_items = item_count + divider_count
+        # 直接输入完整命令时没有主列表，窗口缩放也不能覆盖参数区的高度。
+        if self._detail_mode:
+            return
         if total_items == 0:
             self.setFixedHeight(0)
-            return
-        if self._detail_mode:
             return
 
         if self._completion_budget is not None:
@@ -2155,11 +2102,26 @@ class CommandCard(QWidget):
         first = max(0, min(remaining, offset // ITEM_HEIGHT - VIRTUAL_BUFFER_SLOTS))
         if not force and first == self._value_window_start:
             return
+        delta = first - self._value_window_start
         self._value_window_start = first
         self._detail_value_layout.setContentsMargins(0, first * ITEM_HEIGHT, 0, (remaining - first) * ITEM_HEIGHT)
-        for index, row in enumerate(self._value_widgets, first):
-            row.bind(self._value_entries[index], index == self._selected_value_index)
-            row.show()
+        rows = self._value_widgets
+        # 仅移动离开视口的行，保留重叠区的排版与选中动效。池顺序随布局一起更新，
+        # 以便随后缩小搜索结果时仍从首行开始显示。
+        if not force and 0 < abs(delta) < count:
+            for _ in range(abs(delta)):
+                old, new = (0, count - 1) if delta > 0 else (count - 1, 0)
+                row = rows.pop(old)
+                rows.insert(new, row)
+                self._detail_value_layout.insertWidget(new, row)
+            self._value_pool[:count] = rows
+            changed = range(count - delta, count) if delta > 0 else range(-delta)
+        else:
+            changed = range(count)
+        for offset in changed:
+            index = first + offset
+            rows[offset].bind(self._value_entries[index], index == self._selected_value_index)
+            rows[offset].show()
         self._detail_value_layout.activate()
 
     def _selected_value_entry(self):

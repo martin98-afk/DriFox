@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -179,7 +180,7 @@ def test_contract_matches_provider_and_types_do_not_treat_declarations_as_regist
     assert declared["contract"]["version"] == protocol["version"]
     assert declared["contract"]["actions"] == protocol["commands"]
     desktop = cli(tmp_path, "capabilities", "window.list", "--surface", "ui")
-    assert desktop["items"][0]["modes"] == ["desktop", "ui-preview"]
+    assert desktop["items"][0]["modes"] == ["desktop", "ui-preview", "zero-desktop"]
     python = run(tmp_path, "cli.py", "plugin", "types").stdout
     compile(python, "generated.py", "exec")
     typescript = run(tmp_path, "cli.py", "plugin", "types", "--lang", "typescript").stdout
@@ -336,3 +337,53 @@ def test_generated_tool_activates_service_only_on_first_call(plugin_reload_host,
     finally:
         watcher.unload_plugin(client.name)
         registry.clear()
+
+
+
+def test_typescript_mcp_scaffold_actual_stdio_roundtrip(tmp_path):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js is unavailable")
+    version = subprocess.check_output([node, "--version"], text=True).strip()
+    if int(version.split(".")[0].removeprefix("v")) < 24:
+        pytest.skip("TypeScript template requires Node 24 or newer")
+    path = tmp_path / "typescript-demo"
+    result = cli(tmp_path, "init", path, "--template", "mcp-typescript")
+    assert result["mcp"] == "typescript-demo"
+    cli(tmp_path, "check", path, "--strict")
+    config = json.loads((path / ".mcp.json").read_text())
+    server = config["mcpServers"]["typescript-demo"]
+    assert server["enabled"] is False
+    assert server["args"] == ["${CLAUDE_PLUGIN_ROOT}/server.mts"]
+    messages = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "ping", "arguments": {}}},
+    ]
+    completed = subprocess.run(
+        [node, str(path / "server.mts")], text=True, capture_output=True, timeout=15,
+        input="".join(json.dumps(message) + "\n" for message in messages),
+    )
+    assert completed.returncode == 0, completed.stderr
+    replies = [json.loads(line) for line in completed.stdout.splitlines()]
+    assert [reply["id"] for reply in replies] == [1, 2, 3]
+    assert replies[0]["result"]["protocolVersion"] == "2025-11-25"
+    assert replies[1]["result"]["tools"][0]["name"] == "ping"
+    assert replies[2]["result"]["content"][0]["text"] == "pong"
+
+
+def test_typescript_mcp_config_check_is_static(tmp_path):
+    path = tmp_path / "mcp-check"
+    cli(tmp_path, "init", path, "--template", "mcp-typescript")
+    config = path / ".mcp.json"
+    write(config, "{invalid")
+    result = cli(tmp_path, "check", path, "--strict", code=1)
+    assert any(".mcp.json:1:" in s for s in result["errors"])
+    write(config, json.dumps({"mcpServers": {"bad-url": {"type": "http", "url": ""},
+                                           "wrong": {"type": "stdio", "command": "node",
+                                                     "args": ["${PLUGIN_ROOT}/server.mts"], "enabled": "false"}}}))
+    result = cli(tmp_path, "check", path, "--strict", code=1)
+    assert any(".url" in s for s in result["errors"])
+    assert any("CLAUDE_PLUGIN_ROOT" in s for s in result["errors"])
+    assert any(".enabled" in s for s in result["errors"])

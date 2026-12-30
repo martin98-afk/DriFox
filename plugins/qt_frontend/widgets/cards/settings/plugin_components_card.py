@@ -137,18 +137,58 @@ def invalidate_token_cache() -> None:
     _tokens_cache.clear()
 
 
-def _estimate_tools_tokens(plugin_name: str) -> tuple:
-    """按默认主对话估算工具定义大小，同时保留管理页需要的注册数量。"""
+def _tool_counts(plugin_names: set[str]) -> dict[str, tuple[int, int, int]]:
+    """同一批统计共享注册表和投影，只保存计数，不持有工具对象或 schema。"""
     from ....dependencies import schemas as _schemas_service
     from ....dependencies import tools_registry
 
     _schemas_service.ensure_plugin_tools_loaded()
     entries = tools_registry().list()
-    names = {entry.name for entry in entries if entry.source == f"plugin:{plugin_name}"}
+    names_by_source = {f"plugin:{name}": set() for name in plugin_names}
+    for entry in entries:
+        names = names_by_source.get(entry.source)
+        if names is not None:
+            names.add(entry.name)
     schemas = _schemas_service.compact_tool_schemas([entry.schema for entry in entries])
-    visible = [schema for schema in schemas if schema["function"]["name"] in names]
-    tokens = sum(base_tokens.estimate_tokens(json.dumps(schema, ensure_ascii=False, sort_keys=True)) for schema in visible)
-    return tokens, len(names), len(visible)
+    wanted = set().union(*names_by_source.values())
+    counts = {}
+    for schema in schemas:
+        name = schema["function"]["name"]
+        if name in wanted:
+            tokens, visible = counts.get(name, (0, 0))
+            size = base_tokens.estimate_tokens(json.dumps(schema, ensure_ascii=False, sort_keys=True))
+            counts[name] = tokens + size, visible + 1
+    results = {}
+    for plugin in plugin_names:
+        names = names_by_source[f"plugin:{plugin}"]
+        tokens = visible = 0
+        for name in names:
+            size, count = counts.get(name, (0, 0))
+            tokens += size
+            visible += count
+        results[plugin] = tokens, len(names), visible
+    return results
+
+
+def _estimate_tools_tokens(plugin_name: str) -> tuple:
+    return _tool_counts({plugin_name})[plugin_name]
+
+
+def _prime_tool_counts(entries, enabled):
+    missing = {
+        name
+        for name, _, _, comps in entries
+        if "tools" in comps and (name, "tools") not in _tokens_cache and enabled(name)
+    }
+    if len(missing) < 2:
+        return
+    try:
+        results = _tool_counts(missing)
+    except Exception:
+        # 单个异常 schema 仍由原有逐插件路径隔离和记录。
+        return
+    for name, result in results.items():
+        _tokens_cache[(name, "tools")] = result
 
 
 def estimate_component_tokens(plugin_name: str, component: str) -> tuple:
@@ -784,9 +824,9 @@ class PluginComponentsCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         self._search_bar.textChanged.connect(self._on_search_text_changed)
 
     def _pm(self):
-        from ....dependencies import extensions_manager
+        from ....dependencies import component_switches
 
-        return extensions_manager()
+        return component_switches
 
     def _collect_entries(self) -> List[tuple]:
         """[(name, is_system, description, [components])]，system 优先、同名按字母序
@@ -1043,7 +1083,7 @@ class PluginComponentsCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         """现枚举细项并构建行（首次展开时调用）"""
         items = self._component_items(plugin_name, component)
         section.load_component_items(
-            component, items, lambda item_id: pm.is_item_enabled(plugin_name, component, item_id)
+            component, items, pm.item_filter(plugin_name, component)
         )
 
     def _on_items_expanding(self, plugin_name: str, component: str):
@@ -1056,7 +1096,7 @@ class PluginComponentsCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         if row is not None and row.is_loaded and not row.is_stale:
             # 已构建且数据未过期：同步启用状态 + 复位可见性即可（重建会频繁
             # deleteLater，且没必要——行集合只随组件开关变，那时会标 stale）
-            row.sync_item_states(lambda item_id: pm.is_item_enabled(plugin_name, component, item_id))
+            row.sync_item_states(pm.item_filter(plugin_name, component))
             row.set_all_items_visible()
         else:
             self._ensure_items_loaded(section, plugin_name, component, pm)
@@ -1113,6 +1153,7 @@ class PluginComponentsCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
             total = 0
             component_off = 0
             tokens = 0
+            _prime_tool_counts(self._entries, lambda name: f"{name}:tools" not in keys)
             for name, _is_system, _desc, comps in self._entries:
                 for comp in comps:
                     total += 1
@@ -1144,7 +1185,7 @@ class PluginComponentsCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
 
     def _on_component_toggled(self, plugin_name: str, component: str, enabled: bool):
         try:
-            from ....dependencies import host_service
+            from ....dependencies import ui_control
 
             pm = self._pm()
             if pm.is_component_enabled(plugin_name, component) == enabled:
@@ -1172,11 +1213,11 @@ class PluginComponentsCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
                 if not enabled:
                     items = self._component_items(plugin_name, component)
                     section.reload_component_items(
-                        component, items, lambda item_id: pm.is_item_enabled(plugin_name, component, item_id)
+                        component, items, pm.item_filter(plugin_name, component)
                     )
                     self._adjust_view_size()
             self._defer_hot_reload(
-                host_service().on_plugin_component_toggled,
+                ui_control.on_plugin_component_toggled,
                 plugin_name,
                 component,
                 enabled,
@@ -1188,7 +1229,7 @@ class PluginComponentsCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
     def _on_item_toggled(self, plugin_name: str, component: str, item_id: str, enabled: bool):
         """单个工具 / 智能体的开关"""
         try:
-            from ....dependencies import host_service
+            from ....dependencies import ui_control
 
             pm = self._pm()
             if pm.is_item_enabled(plugin_name, component, item_id) == enabled:
@@ -1209,7 +1250,7 @@ class PluginComponentsCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
             # 不重建细项行：列表里这一项本来就在（_component_items 会从
             # 禁用集里补回被停用的项），重建只会让整片开关闪一下
             self._defer_hot_reload(
-                host_service().on_plugin_item_toggled, plugin_name, component, item_id, enabled
+                ui_control.on_plugin_item_toggled, plugin_name, component, item_id, enabled
             )
         except Exception as e:
             logger.error(f"[PluginComponentsCard] 切换细项 {plugin_name}:{component}:{item_id} 失败: {e}")
@@ -1260,6 +1301,7 @@ class PluginComponentsCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         try:
             pm = self._pm()
             total = 0
+            _prime_tool_counts(self._entries, lambda name: pm.is_component_enabled(name, "tools"))
             for name, _is_system, _desc, comps in self._entries:
                 for comp in comps:
                     if not pm.is_component_enabled(name, comp):
@@ -1291,7 +1333,7 @@ class PluginComponentsCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
                         section.reload_component_items(
                             comp,
                             items,
-                            lambda item_id, p=section.plugin_name, c=comp: pm.is_item_enabled(p, c, item_id),
+                            pm.item_filter(section.plugin_name, comp),
                         )
             self._refresh_summary_text()
             self._adjust_view_size()

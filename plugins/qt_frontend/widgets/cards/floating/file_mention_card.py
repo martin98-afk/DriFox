@@ -14,10 +14,10 @@ import re
 import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Dict, List, NamedTuple, Optional, Set, Tuple
 
 from loguru import logger
-from PyQt5.QtCore import QFileSystemWatcher, QSize, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QFileSystemWatcher, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QMouseEvent, QPainter, QPixmap
 from PyQt5.QtWidgets import (
     QHBoxLayout,
@@ -33,15 +33,16 @@ if TYPE_CHECKING:
 from ....qt.controls import ScrollArea
 from ....utils.design_tokens import (
     Animations,
-    CardStyles,
     Colors,
     font_size_css,
-    get_unified_scrollbar_style,
     qcolor_from_token,
+    set_style_sheet_if_changed,
 )
-from ....utils.motion import LoopTimer
+from ....utils.motion import HoverMotion, LoopTimer
 from ....utils.scroll_tuning import install_fast_wheel
 from ....utils.appearance import get_font_family_css, get_icon
+from ..._bounded_caches import _BoundedLRUCache
+from .completion_panel import CompletionPanel
 from .completion_row import CompletionKey, CompletionRow
 from ...elided_label import _ElidedLabel
 from ...waiting_dots import DOTS_WIDTH, PERIOD_MS, paint_waiting_dots
@@ -196,6 +197,13 @@ def _get_always_ignore():
 
 def _file_sort_key(item):
     return item["type"] != "dir", item["name"].lower()
+
+
+class _FileMatches(NamedTuple):
+    files: list[dict[str, str]]
+    size: int
+    ranked: list[dict[str, str]]
+    raw: list[dict[str, str]]
 
 
 class _DirectoryIndex:
@@ -356,16 +364,42 @@ class _ScanIndicator(QWidget):
         paint_waiting_dots(painter, accent, (self.width() - DOTS_WIDTH) / 2, self.height() / 2, phase)
 
 
-class _CrumbLabel(QLabel):
-    """面包屑可点击路径段（点击跳转到该层级目录）"""
+class _CrumbLabel(_ElidedLabel):
+    """目录名过长时就地省略，点击仍按完整路径跳转。"""
 
-    clicked = pyqtSignal()
+    clicked = pyqtSignal(str)
+
+    def __init__(self):
+        super().__init__()
+        self.target = ""
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        self.setFixedHeight(BREADCRUMB_HEIGHT)
+        self.setCursor(Qt.PointingHandCursor)
+        self._hover = HoverMotion(self)
+
+    def minimumSizeHint(self):
+        # 为短目录保留原宽，长段优先省略中间部分。总宽不够时由路径条统一收窄。
+        return QSize(min(56, self.sizeHint().width()), BREADCRUMB_HEIGHT)
 
     def mousePressEvent(self, event: QMouseEvent):
         if event.button() == Qt.LeftButton:
-            self.clicked.emit()
+            self.clicked.emit(self.target)
         else:
             super().mousePressEvent(event)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        progress = self._hover.progress
+        if not progress:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(qcolor_from_token(Colors.TEXT_ACCENT))
+        painter.setOpacity(progress)
+        width = self.width() * (0.5 + 0.5 * progress)
+        painter.drawRoundedRect(QRectF((self.width() - width) / 2, self.height() - 4, width, 2), 1, 1)
+        painter.end()
 
 
 class FileMentionItemWidget(CompletionRow):
@@ -450,13 +484,16 @@ class FileMentionItemWidget(CompletionRow):
 
     def refresh_theme(self):
         """主题变更时更新文字、命中标记和当前选中态。"""
-        self._desc_label.setStyleSheet(f"""
+        set_style_sheet_if_changed(
+            self._desc_label,
+            f"""
             QLabel {{
                 color: {Colors.TEXT_SECONDARY};
                 {get_font_family_css()} {font_size_css(12)};
                 background: transparent;
             }}
-        """)
+        """,
+        )
         self._icon_key = None
         # 重跑显示更新：有 query 时按当前主题色重设搜索高亮
         self._update_display()
@@ -587,7 +624,7 @@ class FileMentionItemWidget(CompletionRow):
         return self._data
 
 
-class FileMentionCard(QWidget):
+class FileMentionCard(CompletionPanel):
     """文件提及卡片 — 输入 @ 时展开显示当前目录文件"""
 
     fileSelected = pyqtSignal(str)  # file path
@@ -604,6 +641,7 @@ class FileMentionCard(QWidget):
         super().__init__(parent)
         self._all_items: List[Dict[str, str]] = []
         self._filtered_items: List[Dict[str, str]] = []
+        self._group_starts: list[int] = []
         self._selected_index = 0
         self._last_selected_index = -1
         self._selected_path = None
@@ -617,7 +655,7 @@ class FileMentionCard(QWidget):
         self._additional_roots: tuple[str, ...] = ()
         self._file_cache: List[Dict[str, str]] = []
         self._directory_index = None
-        self._file_search = None
+        self._file_searches = _BoundedLRUCache(max_entries=4)
         self._cache_dirty = True
         self._gitignore_patterns: List[str] = []  # .gitignore 模式缓存
         self._ignore_rules: "IgnoreRules" = IgnoreRules([])  # 预编译的 gitignore 规则（扫描前更新）
@@ -626,7 +664,6 @@ class FileMentionCard(QWidget):
         self._pending_refresh = False  # 扫描完成后是否需要刷新显示
         self._pending_query = ""  # 扫描期间缓存的 query（完成后用于刷新）
         self._scan_thread: Optional[threading.Thread] = None  # 后台扫描线程引用
-        self._last_query = ""  # 上次过滤的 query，用于增量剪枝
         self._scan_generation = 0  # 扫描代次：根目录切换时递增，用于丢弃过期后台扫描结果
         self._rendered_count = 0
         self._window_start = 0
@@ -714,13 +751,7 @@ class FileMentionCard(QWidget):
 
     def _setup_ui(self):
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        # 自定义 QWidget 子类不设 WA_StyledBackground 时，QSS 写的背景/边框/圆角
-        # 一行都不会绘制（见 CardStyles.floating 说明）。
-        self.setAttribute(Qt.WA_StyledBackground, True)
-
         Colors.refresh()
-        style = CardStyles.floating("FileMentionCard", alpha=255, border="rgba(128,128,128,0.32)")
-        self.setStyleSheet(style + "FileMentionCard {border-radius: 16px;}")
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -730,13 +761,14 @@ class FileMentionCard(QWidget):
         self._breadcrumb_bar = QWidget(self)
         self._breadcrumb_bar.setAttribute(Qt.WA_StyledBackground, True)
         self._breadcrumb_bar.setFixedHeight(BREADCRUMB_HEIGHT)
+        self._breadcrumb_bar.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self._breadcrumb_bar.setStyleSheet("background: transparent; border: none;")
         crumb_layout = QHBoxLayout(self._breadcrumb_bar)
         crumb_layout.setContentsMargins(12, 0, 12, 0)
         crumb_layout.setSpacing(4)
         crumb_layout.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self._crumb_layout = crumb_layout
-        self._crumb_labels: List[QWidget] = []
+        self._crumb_labels: List[QLabel] = []
         layout.addWidget(self._breadcrumb_bar)
 
         # 滚动区域
@@ -746,14 +778,8 @@ class FileMentionCard(QWidget):
         self._scroll_area.setFrameShape(ScrollArea.NoFrame)
         self._scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        self._scroll_area.setStyleSheet(f"""
-            QScrollArea, QScrollArea * {{
-                background: transparent;
-                border: none;
-                padding: 0;
-                margin: 0;
-            }}
-            {get_unified_scrollbar_style(8)}
+        self._scroll_area.setStyleSheet("""
+            QScrollArea, QScrollArea * { background: transparent; border: none; padding: 0; margin: 0; }
         """)
 
         self._scroll_content = QWidget()
@@ -778,34 +804,8 @@ class FileMentionCard(QWidget):
         self._indicator.setVisible(loading)
 
     def refresh_style(self):
-        """响应主题切换：重烘焙卡片表面 + 滚动区 QSS + 已渲染条目
-
-        卡片表面走 CardStyles.floating（CARD_BG/BORDER 主题源色），只在
-        __init__ 烘焙一次会停留构造时主题（浅色构建 → 切深色后白底停留）。
-        滚动条色取自 Colors.SCROLLBAR_HANDLE_BG（主题源属性），随主题重建并
-        强制 unpolish/polish 即时生效。已渲染条目的文字/高亮色同理，逐个
-        refresh_theme（懒加载下通常仅几十个，成本可忽略）。
-        """
-        Colors.refresh()
-        style = CardStyles.floating("FileMentionCard", alpha=255, border="rgba(128,128,128,0.32)")
-        self.setStyleSheet(style + "FileMentionCard {border-radius: 16px;}")
-        if hasattr(self, "_scroll_area") and self._scroll_area is not None:
-            self._scroll_area.setStyleSheet(f"""
-                QScrollArea, QScrollArea * {{
-                    background: transparent;
-                    border: none;
-                    padding: 0;
-                    margin: 0;
-                }}
-                {get_unified_scrollbar_style(8)}
-            """)
-            self._scroll_area.viewport().setStyleSheet("background: transparent; border: none; padding: 0; margin: 0;")
-            for sb in (self._scroll_area.verticalScrollBar(), self._scroll_area.horizontalScrollBar()):
-                if sb is not None:
-                    sb_style = sb.style()
-                    if sb_style is not None:
-                        sb_style.unpolish(sb)
-                        sb_style.polish(sb)
+        """同步浮层颜色、已显示及待复用条目、路径导航。"""
+        self._refresh_surface(self._scroll_area)
         # 已渲染条目：文字色/高亮色随主题
         for w in (*self._item_widgets, *self._spare_rows):
             try:
@@ -823,7 +823,7 @@ class FileMentionCard(QWidget):
         if root_dir != self._root_dir or extras != self._additional_roots:
             if self._root_dir:
                 self._file_cache.clear()
-            self._file_search = None
+            self._file_searches.clear()
             self._directory_index = None
             # 等待新目录时，旧行不能再响应 Enter 或继续显示。
             self._filter_timer.stop()
@@ -837,21 +837,14 @@ class FileMentionCard(QWidget):
             self._browse_rel = ""
             self._cache_dirty = True
             self._scan_generation += 1  # 使进行中的后台扫描结果作废
-            self._update_fs_watcher()
+            self._reset_fs_watcher()
 
-    def _update_fs_watcher(self):
-        """重置文件系统监视器：移除旧路径，监视新根目录
-
-        切换项目/根目录时，同时清理旧快照和监视器，避免累积泄漏。
-        """
+    def _reset_fs_watcher(self):
+        """换项目时先移除旧路径。新根目录由后台扫描校验，回到主线程后再监听。"""
         if self._watched_dirs:
             self._fs_watcher.removePaths(list(self._watched_dirs))
             self._watched_dirs.clear()
         self._dir_snapshots.clear()
-        for root in (self._root_dir, *self._additional_roots):
-            if root and os.path.isdir(root):
-                self._watched_dirs.add(root)
-                self._fs_watcher.addPath(root)
 
     def _on_directory_changed(self, path: str):
         """目录内容变化 → 收集变化目录，启动防抖定时器，到期后增量更新缓存
@@ -920,7 +913,7 @@ class FileMentionCard(QWidget):
 
     def _sort_file_cache(self):
         """重新排序文件缓存（目录优先，同名不区分大小写）"""
-        self._file_search = None
+        self._file_searches.clear()
         self._file_cache.sort(key=_file_sort_key)
         self._directory_index = None
 
@@ -1327,7 +1320,7 @@ class FileMentionCard(QWidget):
         - 旧实现 >2000 文件时静默丢弃，@ 精确搜索也搜不到；
         - 新实现扫描全部文件（上限仅作防呆），且 UI 全程不卡。
         """
-        if not self._root_dir or not os.path.isdir(self._root_dir):
+        if not self._root_dir:
             self._scan_unavailable()
             return
         if self._scan_thread and self._scan_thread.is_alive():
@@ -1345,14 +1338,20 @@ class FileMentionCard(QWidget):
         )
 
         def worker():
+            payload = (gen, None, None, None, False)
             try:
+                # Windows 网络盘或离线盘上的目录检查也可能阻塞，不能在首个 @ 的信号里做。
+                if not os.path.isdir(root_dir):
+                    return
+                roots = [root_dir, *(path for path in extras if os.path.isdir(path))]
                 patterns = [] if extras else FileMentionCard._parse_gitignore(Path(root_dir))
                 rules = IgnoreRules.compile(patterns)
                 if extras:
                     result = FileMentionCard._scan_workspaces((root_dir, *extras), max_items)
                 else:
                     result = _scan_tree(root_dir, rules, max_items)
-                result[0].sort(key=_file_sort_key)
+                items, snapshots, _, truncated = result
+                items.sort(key=_file_sort_key)
                 # 首次 @ 需初始化存储并读取历史标题。复用本次扫描线程，结果随同目录一起校验。
                 sessions = None
                 if prefetch:
@@ -1361,14 +1360,14 @@ class FileMentionCard(QWidget):
                     except Exception as exc:
                         logger.debug(f"[FileMention] 会话预取失败: {exc}")
                         sessions = []
-                payload = (gen, *result, patterns, rules, project, sessions, _DirectoryIndex(result[0]))
+                payload = (gen, items, snapshots, roots, truncated, patterns, rules, project, sessions, _DirectoryIndex(items))
             except Exception as e:  # noqa: BLE001
                 logger.warning(f"[FileMention] 后台扫描异常: {e}")
-                payload = (gen, None, None, None, False)
-            try:
-                self._scanFinished.emit(payload)
-            except RuntimeError:
-                pass  # 读取结束前宿主已关闭并销毁卡片。
+            finally:
+                try:
+                    self._scanFinished.emit(payload)
+                except RuntimeError:
+                    pass  # 读取结束前宿主已关闭并销毁卡片。
 
         self._scan_thread = threading.Thread(target=worker, name="file-mention-scan", daemon=True)
         self._scan_thread.start()
@@ -1388,7 +1387,7 @@ class FileMentionCard(QWidget):
 
     def _on_scan_finished(self, result):
         """后台扫描完成（主线程）：应用缓存、注册监视器、按需刷新显示"""
-        gen, items, snapshots, _watched, truncated, *metadata = result
+        gen, items, snapshots, roots, truncated, *metadata = result
         self._scan_thread = None
         self._scanning = False
 
@@ -1401,7 +1400,7 @@ class FileMentionCard(QWidget):
             return
 
         self._show_scan_indicator(False)
-        self._file_search = None
+        self._file_searches.clear()
         self._file_cache = items
         self._dir_snapshots = snapshots
 
@@ -1409,8 +1408,10 @@ class FileMentionCard(QWidget):
         # macOS 上 addPath 实测 30ms/个（Qt 为每条路径建独立 FSEvents 流），
         # 本仓 1009 个非忽略目录 = 主线程冻结约 30 秒；MainThreadWatchdog
         # 抓到的 1022ms 只是其中一段（同一次阻塞只报一次，日志看不出全貌）。
-        # 现在只监听根目录（_update_fs_watcher 已注册），深层新增/删除由
-        # 缓存 TTL 重扫兜底（_CACHE_TTL_S，后台线程扫描本仓仅 32ms）。
+        # 只在本次扫描仍属于当前项目时监听根目录，深层变化由缓存 TTL 重扫兜底。
+        for root in roots:
+            if root not in self._watched_dirs and self._fs_watcher.addPath(root):
+                self._watched_dirs.add(root)
         self._cache_at = time.monotonic()
 
         if metadata:
@@ -1524,44 +1525,58 @@ class FileMentionCard(QWidget):
         if self._filter_timer.isActive() or self._binding_window:
             return
         if self._windowed:
-            self._bind_window(value // ITEM_HEIGHT)
+            # 换向和小步滚动优先用足两侧缓冲。按最大展开高度预留，含底部可能露出的半行。
+            first, offset = divmod(value, ITEM_HEIGHT)
+            end = min(first + MAX_VISIBLE_ITEMS + bool(offset), len(self._filtered_items))
+            if first < self._window_start or end > self._window_start + self._rendered_count:
+                self._bind_window(first)
 
     def _search_files(self, query: str):
         """直接调用 load_items 的调用方仍可同步获取完整结果。"""
         for _ in self._search_file_steps(query):
             pass
-        assert self._file_search is not None
-        return self._file_search[3]
+        return self._file_searches[query].ranked
 
     def _search_file_steps(self, query):
-        """未完成的批次只留在生成器里。换词或关闭时丢弃，不污染下一次增量搜索。"""
+        """只保留已完成的查询。输入撤销时复用排序，改词时从最长可用前缀继续。"""
         files = self._file_cache
+        searches = self._file_searches
+        if searches:
+            previous = next(iter(searches.values()))
+            if previous.files is not files or previous.size != len(files):
+                searches.clear()
+            elif query in searches:
+                searches.move_to_end(query)
+                return
+
         candidates = files
         boolean = "|" in query or "&" in query
-        if self._file_search is not None:
-            source, size, prior, ranked, raw = self._file_search
-            if source is files and size == len(files):
-                if query == prior:
-                    return
-                if query.startswith(prior):
-                    if boolean:
-                        # 新增或分支会扩大集合。末组已有条件时追加与条件才可沿用。
-                        last = prior.rsplit("|", 1)[-1]
-                        if (
-                            ("|" in prior or "&" in prior)
-                            and "|" not in query[len(prior) :]
-                            and any(part.strip() for part in last.split("&"))
-                        ):
-                            candidates = raw
-                    elif len(prior) >= 3 or len(query) < 3:
-                        # 第三个字符开始允许模糊匹配，前两键没命中的文件可能重新出现。
-                        candidates = raw
+        for prior in sorted(searches, key=len, reverse=True):
+            if not query.startswith(prior):
+                continue
+            if boolean:
+                # 新增或分支会扩大集合。末组已有条件时追加与条件才可沿用。
+                last = prior.rsplit("|", 1)[-1]
+                if not (
+                    ("|" in prior or "&" in prior)
+                    and "|" not in query[len(prior) :]
+                    and any(part.strip() for part in last.split("&"))
+                ):
+                    continue
+            elif len(prior) < 3 <= len(query):
+                # 第三个字符开始允许模糊匹配，前两键没命中的文件可能重新出现。
+                continue
+            candidates = searches[prior].raw
+            break
 
         if boolean:
             ranked = raw = yield from self._boolean_matches(candidates, query)
         else:
             ranked, raw = yield from self._rank_files(candidates, query)
-        self._file_search = (files, len(files), query, ranked, raw)
+        # 只留最近四次，并限制总条目数。只引用原文件，不复制文件元数据。
+        searches[query] = _FileMatches(files, len(files), ranked, raw)
+        while len(searches) > 1 and sum(len(entry.raw) for entry in searches.values()) > MAX_SCAN_ITEMS:
+            searches.popitem(last=False)
 
     @staticmethod
     def _batches(candidates):
@@ -1660,56 +1675,47 @@ class FileMentionCard(QWidget):
     # ================= 面包屑 / 目录浏览（DSH 式层级导航） =================
 
     def _update_breadcrumb(self):
-        """重建面包屑路径条：根段「工作区」+ 当前浏览层各级段
-
-        点击任一段跳转到该层级（根段回根目录）。每次 load_items 后调用。
-
-        [PERF] 段签名未变化时直接跳过：load_items 随每次按键触发，
-        全量 deleteLater + 新建 QLabel 是无谓的布局抖动。
-        """
+        """进入子目录和逐层返回时复用前面的路径段，原位更新点击目标与主题。"""
         root_name = "工作区" if self._additional_roots else os.path.basename(self._root_dir) or "工作区"
         sig = (root_name, self._browse_rel)
         if sig == self._breadcrumb_sig:
             return
         self._breadcrumb_sig = sig
-        # 清空旧段
-        while self._crumb_layout.count():
-            item = self._crumb_layout.takeAt(0)
-            w = item.widget()
-            if w is not None:
-                w.hide()
-                w.deleteLater()
-        self._crumb_labels.clear()
-
-        segments: List[tuple] = [("", root_name)]
+        names = [root_name]
         if self._browse_rel:
-            acc = ""
-            for part in self._browse_rel.split("/"):
-                acc = f"{acc}/{part}" if acc else part
-                segments.append((acc, part))
+            names.extend(self._browse_rel.split("/"))
+        labels = self._crumb_labels
+        while len(labels) > 2 * len(names) - 1:
+            old = labels.pop()
+            self._crumb_layout.removeWidget(old)
+            old.hide()
+            old.deleteLater()
 
-        for i, (rel, name) in enumerate(segments):
-            if i > 0:
-                sep = QLabel("›")
-                sep.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-                sep.setStyleSheet(
-                    f"QLabel {{ color: {Colors.TEXT_SECONDARY}; {get_font_family_css()} {font_size_css(12)}; background: transparent; }}"
+        font = f"{get_font_family_css()} {font_size_css(12)}"
+        path = ""
+        for i, name in enumerate(names):
+            if i:
+                path = f"{path}/{name}" if path else name
+                if len(labels) == 2 * i - 1:
+                    sep = QLabel("›")
+                    sep.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+                    self._crumb_layout.addWidget(sep)
+                    labels.append(sep)
+                set_style_sheet_if_changed(
+                    labels[2 * i - 1], f"QLabel {{ color: {Colors.TEXT_SECONDARY}; {font}; background: transparent; }}"
                 )
-                self._crumb_layout.addWidget(sep)
-                self._crumb_labels.append(sep)
-            is_last = i == len(segments) - 1
-            lbl = _CrumbLabel(name)
-            color = Colors.TEXT_PRIMARY if is_last else Colors.REALTIME_TEXT_SECONDARY
-            lbl.setStyleSheet(
-                f"QLabel {{ color: {color}; {get_font_family_css()} {font_size_css(12)}; background: transparent; }}"
-            )
-            lbl.setCursor(Qt.PointingHandCursor)
-            try:
-                lbl.clicked.connect(lambda rel=rel: self._enter_dir(rel))
-            except RuntimeError:
-                continue
-            self._crumb_layout.addWidget(lbl)
-            self._crumb_labels.append(lbl)
+            if len(labels) == 2 * i:
+                crumb = _CrumbLabel()
+                crumb.clicked.connect(self._enter_dir)
+                self._crumb_layout.addWidget(crumb)
+                labels.append(crumb)
+            label = labels[2 * i]
+            assert isinstance(label, _CrumbLabel)
+            label.target = path
+            label.setAccessibleName(name)
+            label.setText(name)
+            color = Colors.TEXT_PRIMARY if i == len(names) - 1 else Colors.REALTIME_TEXT_SECONDARY
+            set_style_sheet_if_changed(label, f"QLabel {{ color: {color}; {font}; background: transparent; }}")
 
     def _resolve_browse_rel(self, rel_no_slash: str) -> str:
         """把输入框回填的浏览层路径解析到缓存中的真实目录 relative_path
@@ -1774,7 +1780,13 @@ class FileMentionCard(QWidget):
     def _ensure_rendered(self, idx: int) -> bool:
         """远距离跳转只定位目标窗口。"""
         if self._windowed and not self._window_start <= idx < self._window_start + self._rendered_count:
-            self._bind_window(max(0, idx - MAX_VISIBLE_ITEMS // 2))
+            # 与 ensureWidgetVisible 的落点一致。向上时目标在首行，向下时在末行。
+            # 若仅把目标放在中间，随后的滚动回调会立刻再绑定一次。
+            first = idx
+            if idx >= self._window_start:
+                height = min(MAX_VISIBLE_ITEMS * ITEM_HEIGHT, self._scroll_area.viewport().height())
+                first = max(0, ((idx + 1) * ITEM_HEIGHT - height) // ITEM_HEIGHT)
+            self._bind_window(first)
         return 0 <= idx - self._window_start < len(self._item_widgets)
 
     def _commit_selection(self, idx: int) -> bool:
@@ -1844,10 +1856,10 @@ class FileMentionCard(QWidget):
             target = next((s for s in reversed(starts) if s < cur), None)
         if target is None:
             return False
-        if not self._commit_selection(target):
-            return False
+        # 先让滚动条定位并绑定目标行，再高亮。先选中会先滚到视口末行，
+        # 再滚到组头，跨组时会连续重绑两次可见行。
         self._scroll_group_to_top(target)
-        return True
+        return self._commit_selection(target)
 
     def _scroll_group_to_top(self, target_idx: int):
         """分组跳转后让该分类顶部（分组标题行）对齐视口顶部"""
@@ -2169,7 +2181,6 @@ class FileMentionCard(QWidget):
             self.load_items(self._current_query)
             self._filter_timer.stop()
             QTimer.singleShot(0, self._deferred_container_expand)
-        old = self._last_selected_index - self._window_start
         # 标题补入或目录刷新时，短列表和滚动窗口都应保留选择。
         # 逐行核对当前路径，避免排序变化后 Enter 指向另一个文件。
         if (
@@ -2186,34 +2197,17 @@ class FileMentionCard(QWidget):
             first = self._scroll_area.verticalScrollBar().value() // ITEM_HEIGHT
             self._bind_window(first, reset=True, preserve=True)
             return
-        if 0 <= old < len(self._item_widgets):
-            self._item_widgets[old].set_selected(False, animate=False)
-        self._selected_index = 0
+        # 分组标题不可选。绑定行之前就给出首个目标，让连续输入时底色和键帽保持稳定。
+        # 方向键和鼠标移动仍由 _update_selection 做过渡。
+        self._selected_index = self._group_starts[0] if self._group_starts else 0
         self._render_incremental()
-        if self._filtered_items:
-            self._select_first_selectable()
-
-    def _select_first_selectable(self):
-        """重置并选中第一个可选条目（跳过开头的分组标题/空态提示行）
-
-        强制重置 _last_selected_index 为 -1，确保 _update_selection 总能生效：
-        _render_incremental 可能创建了新 widget，而 _last_selected_index 若仍为 0
-        （上次选中值），old_idx == new_idx 守卫会跳过，新 widget 的 index 0 得不到
-        选中状态。首项为分组标题行时用 select_next 跳到第一个可选条目。
-        """
-        if not self._filtered_items:
-            return
-        self._last_selected_index = -1
-        self._selected_index = 0
-        self._update_selection()
-        if self._is_section_index(0):
-            self.select_next()
+        self._update_selection(scroll_into_view=False)
 
     def _deferred_select_first(self):
         """延迟一帧选中第一个可选项（新 widget 创建后 style 可能延迟生效）"""
         try:
-            if self._item_widgets:
-                self._select_first_selectable()
+            if self._item_widgets and self._group_starts:
+                self._commit_selection(self._group_starts[0])
         except RuntimeError:
             pass
 

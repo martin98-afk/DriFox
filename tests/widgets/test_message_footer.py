@@ -1,7 +1,7 @@
 """开放文档页脚的布局、状态过渡和插件交互。"""
 
 import pytest
-from PyQt5.QtCore import QAbstractAnimation, Qt
+from PyQt5.QtCore import QAbstractAnimation, QEvent, Qt
 
 from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 from plugins.qt_frontend.utils.design_tokens import Animations
@@ -39,6 +39,28 @@ def test_footer_order_and_plugin_callbacks(qtbot, registry, monkeypatch):
     assert calls == [copy, "assistant"]
     with qtbot.waitSignal(card.modelLabelClicked):
         qtbot.mouseClick(card._footer_model_label, Qt.LeftButton)
+
+
+def test_copy_empty_reply_preserves_clipboard_and_reports_reason(qtbot, registry, monkeypatch):
+    from PyQt5.QtWidgets import QApplication
+
+    from plugins.qt_frontend.widgets import message_card
+
+    card = _card(qtbot)
+    copy = card._assistant_action_btns.layout().itemAt(0).widget()
+    notices = []
+    monkeypatch.setattr(message_card, "show_immediate_tooltip", lambda button, text: notices.append((button, text)))
+    clipboard = QApplication.clipboard()
+    clipboard.setText("保留原内容")
+    qtbot.mouseClick(copy, Qt.LeftButton)
+    assert clipboard.text() == "保留原内容"
+    assert notices == [(copy, "这条回复没有可复制的文字")]
+    assert not hasattr(copy, "_copy_reset_timer")
+
+    card.set_content("回复正文")
+    qtbot.mouseClick(copy, Qt.LeftButton)
+    assert clipboard.text() == "回复正文"
+    assert copy._copy_reset_timer.isActive()
 
 
 def test_stream_handoff_keeps_metadata_in_place(qtbot, registry, monkeypatch):
@@ -159,3 +181,176 @@ def test_wave_is_seamless_and_keeps_screen_reader_status(qtbot, registry, monkey
     card.stop_streaming_anim()
     assert actions._phase == pytest.approx(0.42)
     assert actions.accessibleName() == "回复操作"
+
+
+def test_footer_releases_reloaded_callbacks_and_resets_slow_provider(qtbot, registry):
+    import weakref
+
+    from PyQt5.QtWidgets import QToolButton
+
+    calls = []
+
+    def register(version):
+        registry.register_footer_stat("demo", "speed", lambda ctx: {"text": version})
+        registry.register_footer_action(
+            "demo", "action", tooltip="插件", role="both", on_click=lambda ctx: calls.append(version)
+        )
+
+    register("old")
+    old_stat = weakref.ref(registry.get_footer_stat("speed"))
+    old_action = weakref.ref(registry.get_footer_action("action"))
+    card = _card(qtbot)
+    user = MessageCard("user")
+    qtbot.addWidget(user)
+    card._refresh_footer_stats()
+    card._footer_provider_blocked.add("speed")
+    (button,) = [b for b in card.findChildren(QToolButton) if b.toolTip() == "插件"]
+    register("new")
+    assert old_stat() is None and old_action() is None
+    card._refresh_footer_stats()
+    label = card._footer_stat_labels["speed"]
+    assert label is not None and label.text() == "new"
+    button.click()
+    user._ensure_user_actions()
+    (user_button,) = [b for b in user.findChildren(QToolButton) if b.toolTip() == "插件"]
+    user_button.click()
+    assert calls == ["new", "new"]
+    registry.unload_plugin("demo")
+    card._refresh_footer_stats()
+    assert label.isHidden()
+    registry.register_footer_action("other", "action", role="both", on_click=lambda ctx: calls.append("wrong"))
+    button.click()
+    user_button.click()
+    assert calls == ["new", "new"]
+
+
+@pytest.mark.parametrize("motion", [False, True])
+def test_user_keyboard_copy_survives_pointer_leave_and_tab_to_sibling(qtbot, qapp, registry, monkeypatch, motion):
+    from PyQt5.QtWidgets import QLineEdit, QVBoxLayout, QWidget
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: motion)
+    host = QWidget()
+    qtbot.addWidget(host)
+    row = QVBoxLayout(host)
+    field = QLineEdit(host)
+    row.addWidget(field)
+    card = MessageCard("user", parent=host, animate_entry=False)
+    card.set_content("回复前的问题")
+    row.addWidget(card)
+    host.show()
+    qapp.processEvents()
+    field.setFocus()
+    qapp.sendEvent(card, QEvent(QEvent.Enter))
+    actions = card._user_action_btns
+    copy, undo = [actions.layout().itemAt(i).widget() for i in range(2)]
+    QWidget.setTabOrder(field, copy)
+    QWidget.setTabOrder(copy, undo)
+    qapp.processEvents()
+    if motion:
+        actions._reveal.setCurrentTime(40)
+    qtbot.keyClick(field, Qt.Key_Tab)
+    assert copy.hasFocus() and actions.action_opacity == 1
+    focused = copy.grab().toImage()
+    qapp.sendEvent(card, QEvent(QEvent.Leave))
+    assert actions.isVisible() and not actions._reveal.state() and copy.hasFocus()
+    qtbot.keyClick(copy, Qt.Key_Space)
+    assert qapp.clipboard().text() == "回复前的问题"
+    assert copy._copy_reset_timer.isActive() and focused != copy.grab().toImage()
+    qtbot.keyClick(copy, Qt.Key_Tab)
+    qapp.processEvents()
+    assert undo.hasFocus() and not actions._reveal.state() and actions.isVisible()
+    qtbot.keyClick(undo, Qt.Key_Backtab)
+    qapp.processEvents()
+    assert copy.hasFocus()
+    qtbot.keyClick(copy, Qt.Key_Backtab)
+    qapp.processEvents()
+    if motion:
+        actions._reveal.setCurrentTime(actions._reveal.duration())
+    assert field.hasFocus() and actions.isHidden() and actions.action_opacity == 0
+
+
+def test_footer_duplicate_hover_and_disable_stop_pending_frames(qtbot, qapp, registry, monkeypatch):
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    card = _card(qtbot)
+    copy = card._assistant_action_btns.layout().itemAt(0).widget()
+    qapp.sendEvent(copy, QEvent(QEvent.Enter))
+    anim = copy._fade
+    anim.setCurrentTime(30)
+    mid = copy._hover
+    qapp.sendEvent(copy, QEvent(QEvent.Enter))
+    assert anim.currentTime() == 30 and copy._hover == mid
+    qapp.sendEvent(copy, QEvent(QEvent.Leave))
+    assert copy._hover == mid and 0 < anim.duration() < Animations.HOVER_MS
+    copy.setEnabled(False)
+    assert not anim.state() and copy._hover == 0
+
+
+def test_stream_handoff_does_not_render_previous_time_with_new_duration(qtbot, registry, monkeypatch):
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    card = _card(qtbot)
+    group = card._assistant_action_btns
+    group.set_streaming(True)
+    anim = group._animation
+    anim.setCurrentTime(800)
+    phase = group._phase
+    frames = []
+    anim.valueChanged.connect(frames.append)
+    group.set_streaming(False)
+    assert group._phase == phase and group.action_opacity == 0
+    assert not any(frames)
+    anim.setCurrentTime(90)
+    assert 0 < group.action_opacity < 1
+    frames.clear()
+    group.set_streaming(True)
+    assert group._phase == group.action_opacity == 0 and not any(frames)
+    anim.setCurrentTime(200)
+    assert group._phase > 0
+
+
+def test_reduced_motion_interrupts_running_wave(qtbot, registry, monkeypatch):
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    actions = _card(qtbot)._assistant_action_btns
+    actions.set_streaming(True)
+    anim = actions._animation
+    assert anim.state() == QAbstractAnimation.Running
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    anim.setCurrentTime(400)
+    assert anim.state() == QAbstractAnimation.Stopped
+    assert actions.streaming and actions.action_opacity == 0 and actions.accessibleName() == "生成中"
+    actions.set_streaming(False)
+    assert actions.action_opacity == 1 and not anim.state()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_user_actions_reachable_without_hover(qtbot, qapp, registry, monkeypatch, reverse):
+    from PyQt5.QtWidgets import QLineEdit, QVBoxLayout, QWidget
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    host = QWidget()
+    qtbot.addWidget(host)
+    row = QVBoxLayout(host)
+    start = QLineEdit(host)
+    row.addWidget(start)
+    card = MessageCard("user", parent=host, animate_entry=False)
+    row.addWidget(card)
+    end = QLineEdit(host)
+    row.addWidget(end)
+    host.show()
+    qapp.processEvents()
+    if reverse:
+        start, end = end, start
+    start.setFocus()
+    assert card._user_action_btns is None
+    key = Qt.Key_Backtab if reverse else Qt.Key_Tab
+    names = ["复制", "撤销到这里", "删除"]
+    if reverse:
+        names.reverse()
+    for _ in range(2):
+        for name in names:
+            qtbot.keyClick(qapp.focusWidget(), key)
+            assert qapp.focusWidget().accessibleName() == name
+            assert card._user_action_btns.action_opacity == 1
+        qtbot.keyClick(qapp.focusWidget(), key)
+        qapp.processEvents()
+        assert end.hasFocus() and card._user_action_btns.isHidden()
+        start.setFocus()

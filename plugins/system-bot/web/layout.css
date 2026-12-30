@@ -244,6 +244,12 @@
   border-radius:18px;padding:10px 12px!important;gap:6px!important;box-shadow:0 3px 14px #00000008
 }
 [data-dri=chat] #send[data-composer-card]:focus-within{border-color:var(--bt-accent)!important;box-shadow:0 0 0 3px var(--dri-tint)}
+[data-dri=chat] .dri-model-setup:not([hidden]){
+  order:-5;display:flex;align-items:center;flex-wrap:wrap;gap:4px;flex:0 0 100%;min-width:0;
+  box-sizing:border-box;padding:4px 8px;border-radius:10px;background:var(--dri-tint);font-size:13px;
+}
+[data-dri=chat] .dri-model-setup span{overflow-wrap:anywhere;flex:1 1 155px}
+[data-dri=chat] #send .dri-model-setup button{color:var(--bt-accent);font-weight:600}
 [data-dri=chat] #send #content{order:-4;flex:0 0 100%;width:100%;box-sizing:border-box;padding:2px 4px;font-size:15px;color:var(--dri-input-ink)}
 [data-dri=chat] #send #content::placeholder{color:var(--bt-ink-2)}
 [data-dri=chat] #send #plus{background:var(--bt-hover);border:0;box-shadow:none}
@@ -423,3 +429,20 @@
 .dri-reference{max-width:100%;border-inline-start:2px solid currentColor;padding-left:9px;margin:2px 0 8px;font-size:12px}
 .dri-reference summary{cursor:pointer;overflow-wrap:anywhere}
 .dri-reference>div{max-height:24vh;white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere}
+
+[data-dri=chat] #send .dri-material:not([hidden]){
+  order:-5;flex:0 0 100%;min-width:0;display:flex;align-items:center;flex-wrap:wrap;
+  padding:4px 6px;gap:2px;box-sizing:border-box;background:var(--dri-tint);border-radius:10px;font-size:12px
+}
+[data-dri=chat] #send .dri-material>span{padding:0 5px;color:var(--bt-ink);flex:1 1 152px}
+[data-dri=chat] #send .dri-material button{font-weight:550;color:var(--bt-accent);padding:4px 6px}
+[data-dri=chat][data-small] #send .dri-material button span{display:inline}
+[data-dri=chat] .feature-card .dri-remaining{color:var(--bt-accent);font-weight:550}
+
+[data-dri=chat] #send #dri-chat-only{border:1px solid var(--bt-line-2);border-radius:8px;flex-shrink:0;padding:5px 8px}
+[data-dri=chat] #send #dri-chat-only[hidden]{display:none}
+[data-dri=chat] #send #dri-chat-only[aria-pressed=true]{color:var(--dri-text);background:var(--dri-tint);border-color:var(--bt-accent)}
+[data-dri=chat] #send #dri-chat-only[aria-pressed=true]::before{content:"✓"}
+[data-dri=chat] #transcript .dri-chat-stamp{display:block;color:inherit;opacity:.72;font-size:11px;margin-bottom:3px}
+[data-dri=chat][data-small] #send .dri-material>span{flex-basis:100%}
+[data-dri=chat][data-small] #send #dri-chat-only{padding-inline:5px}

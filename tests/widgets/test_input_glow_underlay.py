@@ -311,6 +311,47 @@ def test_send_fade_reverses_and_respects_reduced_motion(qtbot, monkeypatch):
     assert button._fade.state() == button._fade.Stopped
 
 
+@pytest.mark.parametrize("ratio", [1.0, 1.25, 1.5, 1.75, 2.0])
+def test_outline_matches_full_render_at_fractional_offsets(qtbot, ratio):
+    from PyQt5.QtCore import QRectF
+    from PyQt5.QtGui import QPainter, QPixmap
+
+    glow = _make_underlay()
+    qtbot.addWidget(glow)
+    glow.set_color(QColor("#2573c6"), dark=True)
+    glow.set_glow(0, 0, 42, 4)
+    bounds = QRectF(0, 0, 320, 160)
+
+    def render(rect, shift, cached):
+        image = QPixmap(round(320 * ratio), round(160 * ratio))
+        image.setDevicePixelRatio(ratio)
+        image.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(image)
+        painter.translate(shift, 3 - shift)
+        if cached:
+            glow._draw_outline(painter, rect, bounds)
+        else:
+            glow._paint_outline(painter, rect)
+        painter.end()
+        raster = image.toImage()
+        return raster.constBits().asstring(raster.sizeInBytes())
+
+    for shift in range(4):
+        rect = QRectF(12, 12, 277 + shift, 101 + 2 * shift)
+        cache = None
+        for target in (rect, rect.adjusted(0, 0, 8, 4)):
+            expected = render(target, shift, False)
+            actual = render(target, shift, True)
+            if cache is None:
+                cache = glow._ring_image
+                assert cache is not None and cache.width() < 80 * ratio
+            else:
+                assert glow._ring_image is cache
+            # 整数缩放逐字节相同。分数缩放时 Qt 光栅器对长短路径的抗锯齿舍入略有差异。
+            error = max(abs(a - b) for a, b in zip(expected, actual, strict=True))
+            assert error <= (0 if ratio.is_integer() else 5)
+
+
 def test_resize_reuses_outline_without_rescaling_corners(qtbot):
     w = _make_underlay()
     qtbot.addWidget(w)

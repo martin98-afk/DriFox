@@ -15,6 +15,8 @@ from loguru import logger
 
 from ..dependencies import request_control
 
+# 仅让模型客户端直连常用本机端点，保留外部服务和重定向的代理配置。
+LOCAL_MODEL_MOUNTS = {"all://127.0.0.1": None, "all://localhost": None, "all://[::1]": None}
 _BLOCK_SIZE = 16 * 1024
 _TAIL_DEADLINE: ContextVar[float | None] = ContextVar("http_tail_deadline", default=None)
 
@@ -145,4 +147,4 @@ def build_model_http_client() -> httpx.Client:
             if os.path.isdir(bundle)
             else ssl.create_default_context(cafile=bundle)
         )
-    return instrument_client(httpx.Client(verify=verify))
+    return instrument_client(httpx.Client(verify=verify, mounts=LOCAL_MODEL_MOUNTS))

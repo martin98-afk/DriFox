@@ -709,6 +709,27 @@ def test_script_file_reuse_and_args(worker, tmp_path):
     assert "args" in bad_args, bad_args
 
 
+def test_visual_delivery_returns_verified_references_and_keeps_panel(worker, tmp_path):
+    load_tools("artifacts-manager", "show_artifacts")
+    expose(worker, "show_artifacts")
+    (tmp_path / "画面.png").write_bytes(b"fixture")
+    (tmp_path / "回放.mp4").write_bytes(b"fixture")
+    results = []
+    worker.tool_result_received.connect(lambda *args: results.append(args[-1]))
+    content = invoke(
+        worker,
+        """
+        const items = ['画面.png','回放.mp4','missing.png'].map(path => ({path, description:'预览'}));
+        return tools.show_artifacts({items}).text;
+        """,
+    )
+    text = json.loads(content)
+    assert f"![预览]({tmp_path.as_posix()}/画面.png)" in text
+    assert f"[播放视频]({tmp_path.as_posix()}/回放.mp4)" in text
+    assert text.count("![") == 1
+    assert [Path(item["path"]).name for item in results[-1].artifacts] == ["画面.png", "回放.mp4"]
+
+
 def test_artifact_and_output_budget(worker, tmp_path):
     (tmp_path / "deliver.txt").write_text("hello", encoding="utf-8")
     worker._current_tool_calls = {

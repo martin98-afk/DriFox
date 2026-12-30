@@ -167,17 +167,12 @@ def _reload_tools(ctx: ReloadContext) -> Any:
     """
     from .dependencies import plugin_tool_loader
 
-    watcher = plugin_tool_loader.ensure_plugin_tool_watcher()
-    if watcher is None:
-        return False
-    if ctx.plugin is None:
-        watcher.unload_plugin(ctx.plugin_name)
-    else:
-        options = {"incremental": True} if getattr(ctx, "incremental", False) else {}
-        if watcher.reload_plugin(ctx.plugin_name, **options) is False:
-            return False
-        watcher._notify_reloaded()
-    return True
+    return plugin_tool_loader.change_plugin(
+        ctx.plugin_name,
+        ctx.plugin is not None,
+        incremental=getattr(ctx, "incremental", False),
+        notify=True,
+    )
 
 
 def _reload_providers(ctx: ReloadContext) -> Any:
@@ -189,14 +184,7 @@ def _reload_providers(ctx: ReloadContext) -> Any:
     """
     from .dependencies import provider_loader
 
-    watcher = provider_loader.ensure_provider_watcher()
-    if watcher is None:
-        return False
-    if ctx.plugin is None:
-        watcher.unload_plugin(ctx.plugin_name)
-    else:
-        return watcher.reload_plugin(ctx.plugin_name) is not False
-    return True
+    return provider_loader.change_plugin(ctx.plugin_name, ctx.plugin is not None)
 
 
 def _reload_team_templates(ctx: ReloadContext) -> Any:
@@ -351,8 +339,9 @@ def _purge_gateway_plugin_modules(plugin_name: str) -> None:
     # 新版模块由 RuntimeComponentLoader 按对象身份清理。这里只处理旧入口遗留的引用，
     # 避免插件名含下划线时误删邻居，也不要为了单个插件在事件线程做全堆回收。
     prefix = f"drifox_rt_gateways_{plugin_name}"
+    prefixes = (prefix + "_", prefix + ".")
     for name, module in sys.modules.copy().items():
-        if name != prefix and not name.startswith((prefix + "_", prefix + ".")):
+        if name != prefix and not name.startswith(prefixes):
             continue
         if getattr(module, "__drifox_runtime_owner__", None) is not None:
             continue

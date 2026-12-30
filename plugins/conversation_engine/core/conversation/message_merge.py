@@ -11,6 +11,7 @@ hook 注入；收尾 / 工具迭代落盘时用本模块把 worker 快照与当�
 
 from __future__ import annotations
 
+from collections import deque
 from typing import Any, Dict, List
 
 import orjson
@@ -83,13 +84,20 @@ def worker_message_fingerprint(message: Dict[str, Any]):
     try:
         # ChatSession.normalize_message 会为普通 user 补上 params={}，
         # worker 快照可能没有该键。比较时只忽略这个规范化无关差异。
-        comparable = dict(message)
-        if comparable.get("role") == "user" and comparable.get("params") == {}:
-            comparable.pop("params", None)
-        if comparable.get("role") == "assistant":
-            comparable.pop("elapsed", None)
-        if comparable.get("role") == "assistant" or _is_internal_hook(comparable):
-            comparable.pop("_identity", None)
+        role = message.get("role")
+        strip_params = role == "user" and message.get("params") == {}
+        strip_elapsed = role == "assistant" and "elapsed" in message
+        strip_identity = "_identity" in message and (role == "assistant" or _is_internal_hook(message))
+        if strip_params or strip_elapsed or strip_identity or type(message) is not dict:
+            comparable = dict(message)
+            if strip_params:
+                comparable.pop("params", None)
+            if strip_elapsed:
+                comparable.pop("elapsed", None)
+            if strip_identity:
+                comparable.pop("_identity", None)
+        else:
+            comparable = message
         return orjson.dumps(comparable, option=orjson.OPT_SORT_KEYS)
     except Exception:
         return repr(message)
@@ -116,22 +124,44 @@ def merge_worker_messages(
         return incoming
 
     incoming_keys = {}
-    incoming_slots: dict[Any, list[int]] = {}
-    # 倒序压栈，重复 ID 仍取最后一项，重复指纹则按原顺序逐个消费。
-    # 普通工具结果和系统消息不会补写元数据或追加，避免为大段输出常驻一份 JSON。
-    for index in range(len(incoming) - 1, -1, -1):
-        message = incoming[index]
-        if not isinstance(message, dict):
-            continue
+    # 重复 ID 取最后一项。无 ID 的匹配按需前进，只为错位的消息保留指纹。
+    for index, message in enumerate(incoming):
         if (key := worker_message_key(message)) is not None:
-            incoming_keys.setdefault(key, index)
-        if message.get("role") in ("user", "assistant") or message.get("_partial"):
-            fingerprint = worker_message_fingerprint(message)
-            if isinstance(fingerprint, bytes):
-                # orjson 的短结果也可能持有数 KiB 的编码缓冲区。索引仅保留精确长度的副本，
-                # 查找时的临时指纹仍直接比较，序列化失败的 repr 字符串保持原样。
-                fingerprint = memoryview(fingerprint).tobytes()
-            incoming_slots.setdefault(fingerprint, []).append(index)
+            incoming_keys[key] = index
+
+    remaining = enumerate(incoming)
+    skipped: dict[bytes | str, int | deque[int]] = {}
+
+    def find_slot(target: bytes | str) -> int | None:
+        slots = skipped.get(target)
+        if isinstance(slots, int):
+            del skipped[target]
+            return slots
+        if slots is not None:
+            index = slots.popleft()
+            if not slots:
+                del skipped[target]
+            return index
+        for index, candidate in remaining:
+            if not isinstance(candidate, dict):
+                continue
+            if candidate.get("role") not in ("user", "assistant") and not candidate.get("_partial"):
+                continue
+            fingerprint = worker_message_fingerprint(candidate)
+            if fingerprint == target:
+                return index
+            # orjson 短结果也可能持有数 KiB 缓冲区，仅在需要驻留时复制。
+            previous = skipped.get(fingerprint)
+            if previous is None:
+                if isinstance(fingerprint, bytes):
+                    fingerprint = memoryview(fingerprint).tobytes()
+                skipped[fingerprint] = index
+            elif isinstance(previous, int):
+                skipped[fingerprint] = deque((previous, index))
+            else:
+                previous.append(index)
+        return None
+
     incoming_max_ts = max_message_ts_ms(incoming)
     worker_has_reply = _worker_has_reply_after_latest_user(incoming)
     merged = list(incoming)
@@ -158,11 +188,10 @@ def merge_worker_messages(
         role = message.get("role")
         if role not in ("user", "assistant") and not message.get("_partial"):
             continue
-        slots = incoming_slots.get(worker_message_fingerprint(message))
-        if slots:
+        matched_index = find_slot(worker_message_fingerprint(message))
+        if matched_index is not None:
             # 没有稳定 ID 的历史消息按出现次数匹配。这样两条正文相同
             # 的独立用户消息不会因为同一个 fallback key 被吞掉。
-            matched_index = slots.pop()
             is_assistant = role == "assistant"
             if is_assistant or _is_internal_hook(message):
                 matched = incoming[matched_index]

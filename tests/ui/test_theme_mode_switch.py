@@ -162,3 +162,28 @@ def test_open_file_tree_and_workspace_update_in_place(ui_app, qtbot, monkeypatch
         epoch = ThemeRefreshCoordinator.get_appearance_epoch()
         theme_mode.set_mode(original_mode, save=False)
         qtbot.waitUntil(lambda: ThemeRefreshCoordinator.get_appearance_epoch() > epoch)
+
+
+def test_theme_round_trip_refreshes_panel_shown_between_changes(ui_app, qtbot):
+    """快速切回原主题时，期间打开的工具面板必须跟随最终配色。"""
+    chat = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
+    original = theme_mode.current_mode()
+    theme_mode.set_mode("dark", save=False)
+    qtbot.waitUntil(lambda: type(chat)._theme_batch_timer is None)
+    theme_mode.set_mode("light", save=False)
+    chat._toggle_tool_control_card()
+    frame = chat._tool_control_card
+    try:
+        # 同一轮事件中完成构建和切回，不让 30 ms 合并定时器提前运行。
+        frame.refresh_style()
+        light = frame._card.styleSheet()
+        assert Colors.TEXT_PRIMARY in light
+        theme_mode.set_mode("dark", save=False)
+        qtbot.waitUntil(lambda: type(chat)._theme_batch_timer is None and frame._card.isVisible())
+        assert frame._card.styleSheet() != light
+        assert Colors.TEXT_PRIMARY in frame._card.styleSheet()
+    finally:
+        chat._toggle_tool_control_card()
+        theme_mode.set_mode(original, save=False)
+        qtbot.waitUntil(lambda: type(chat)._theme_batch_timer is None)

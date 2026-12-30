@@ -1,5 +1,6 @@
 """真实目录、异步扫描及菜单状态切换。"""
 
+import os
 from importlib import import_module
 from threading import Event, current_thread, main_thread
 
@@ -129,6 +130,88 @@ def test_bulk_refresh_preserves_index_and_sort(qapp):
     model.refresh_root(files("kjfed12"))
     assert [model.index(i, 0).data() for i in range(model.rowCount())] == list("12defjk")
     assert kept.isValid() and kept.row() == 3 and kept.data() == "e"
+
+
+def test_tree_refresh_middle_keeps_sibling_anchors_and_types(qapp, tmp_path):
+    model = cards.FileTreeModel()
+
+    def files(*names, folder=tmp_path):
+        return [cards._DirEntry(name, str(folder / name), name.startswith("dir")) for name in names]
+
+    entries = files("dir1", "dir2", "a", "b", "c")
+    model.set_project(str(tmp_path), entries)
+    model.populate_children(entries[0].path, files("inside", folder=tmp_path / "dir1"))
+    model.populate_children(entries[1].path, files("removed", folder=tmp_path / "dir2"))
+    child = QPersistentModelIndex(model.index(0, 0, model.index(0, 0)))
+    removed = QPersistentModelIndex(model.index(0, 0, model.index(1, 0)))
+    last = QPersistentModelIndex(model.index(4, 0))
+    changes = []
+    model.rowsInserted.connect(lambda parent, start, end: changes.append(("add", start, end)))
+    model.rowsRemoved.connect(lambda parent, start, end: changes.append(("drop", start, end)))
+    # 首尾不变，文件夹被同名文件替换，右侧兄弟的持久索引需要平移。
+    replacement = cards._DirEntry("dir2", entries[1].path, False)
+    model.refresh_root(files("dir1", "a", "b", "bb", "c") + [replacement])
+    assert child.data() == "inside" and child.parent().row() == 0
+    assert not removed.isValid() and not model.find_node(str(tmp_path / "dir2" / "removed"))
+    assert not model.find_node(replacement.path).is_dir
+    assert last.data() == "c" and last.row() == 4
+    assert changes == [("drop", 1, 1), ("add", 3, 3), ("add", 5, 5)]
+    changes.clear()
+    model.refresh_root(files("dir1", "a", "b", "c") + [replacement])
+    assert changes == [("drop", 3, 3)] and last.row() == 3
+    changes.clear()
+    # 插入排序键相同的新项时，已有节点仍排在它前面。
+    model.refresh_root(files("dir1", "a", "B", "b", "c") + [replacement])
+    assert changes == [("add", 3, 3)]
+    assert [n.name for n in model._root_entries] == ["dir1", "a", "b", "B", "c", "dir2"]
+
+
+def test_index_reuses_ancestors_and_filter_handles_noncanonical_paths(qapp, tmp_path, monkeypatch):
+    folder = tmp_path / "level1" / "level2"
+    docs = [str(folder / f"note{i}") for i in range(50)]
+    index = {"root": str(tmp_path), "items": [("note", path) for path in docs]}
+    result = scanner.match_name_index(index, "note")
+    assert result["dirs"] == [str(folder.parent), str(folder)] and result["matches"] == docs
+    model = cards.FileTreeModel()
+    entries = [cards._DirEntry(f"note{i}", path, False) for i, path in enumerate(docs)]
+    entries[1].path = os.path.join(str(folder), ".", "note1")
+    model.set_project(str(folder), entries)
+    proxy = cards.FileTreeFilterProxy()
+    proxy.setSourceModel(model)
+    assert proxy.rowCount() == 50
+    normalized = []
+    path_key = proxy._path_key
+    monkeypatch.setattr(proxy, "_path_key", lambda path: normalized.append(path) or path_key(path))
+    proxy.set_search_text("note", docs[:2])
+    assert [proxy.index(i, 0).data() for i in range(proxy.rowCount())] == ["note0", "note1"]
+    assert sorted(normalized) == sorted([*docs[:2], entries[1].path])
+    other = cards.FileTreeModel()
+    other.set_project(str(folder), entries[2:])
+    proxy.setSourceModel(other)
+    assert proxy.rowCount() == 0
+    proxy.set_loaded_matches("note4", {docs[4]}, set())
+    assert proxy.index(0, 0).data() == "note4"
+
+
+def test_tree_copy_and_cut_keep_filtered_and_unfiltered_selection(qtbot, tmp_path, monkeypatch):
+    card = cards.FileTreeCard()
+    qtbot.addWidget(card)
+    card._project_root = str(tmp_path)
+    entries = [cards._DirEntry(name, str(tmp_path / name), False) for name in ("aa", "ab", "bb", "bc")]
+    card._source_model.set_project(str(tmp_path), entries)
+    card._tree_view.selectAll()
+    with monkeypatch.context() as patch:
+        patch.setattr(card._tree_view, "selected_source_paths", lambda: pytest.fail("连续选区无需逐行取索引"))
+        card.copy_to_clipboard()
+        assert card._clipboard == [(e.path, False) for e in entries]
+        card.cut_to_clipboard()
+        assert card._clipboard == [(e.path, True) for e in entries]
+    card._proxy_model.set_loaded_matches("b", {e.path for e in entries[1:]}, set())
+    card._tree_view.selectAll()
+    card.copy_to_clipboard()
+    assert card._clipboard == [(e.path, False) for e in entries[1:]]
+    card.cut_to_clipboard()
+    assert card._clipboard == [(e.path, True) for e in entries[1:]]
 
 
 def test_project_arrow_and_count_interrupt(qtbot, monkeypatch):

@@ -50,6 +50,9 @@ def live_key(index: int) -> str:
     return f"{LIVE_KEY_PREFIX}{index}"
 
 
+_FINGERPRINT_CHUNK = 128 * 1024
+
+
 def fingerprint(*parts: Any) -> str:
     """稳定内容指纹（12 位 sha1）。
 
@@ -58,8 +61,50 @@ def fingerprint(*parts: Any) -> str:
     """
     h = hashlib.sha1()
     for part in parts:
-        h.update(str(part).encode("utf-8", "replace"))
+        text = str(part)
+        if len(text) <= _FINGERPRINT_CHUNK:
+            h.update(text.encode("utf-8", "replace"))
+        else:
+            # 长正文和思考块分段编码，避免生成与整条消息等长的临时字节串。
+            for start in range(0, len(text), _FINGERPRINT_CHUNK):
+                h.update(text[start : start + _FINGERPRINT_CHUNK].encode("utf-8", "replace"))
         h.update(b"\x1f")
+    return h.hexdigest()[:12]
+
+
+# 普通 data URI 在 dict 的 repr 中不需要转义。大图分段喂给同一套指纹格式，
+# 避免首帧同时构造完整的 repr、UTF-8 副本。特殊字符、嵌套对象仍交给原生 repr。
+_LITERAL_ASCII = bytes(c for c in range(32, 127) if c not in b"'\\")
+
+
+def image_fingerprint(image: dict, compact: bool) -> str:
+    """与 fingerprint("image", str(image), compact) 逐字节一致。"""
+    if type(image) is not dict or len(image) > 8:
+        return fingerprint("image", str(image), compact)
+    items = tuple(image.items())
+    if not all(type(k) is str and type(v) is str for k, v in items):
+        return fingerprint("image", str(image), compact)
+    url = next((v for k, v in items if k == "url"), "")
+    if len(url) < _FINGERPRINT_CHUNK or not url.isascii():
+        return fingerprint("image", str(image), compact)
+
+    h = hashlib.sha1(b"image\x1f{")
+    for i, (key, value) in enumerate(items):
+        if i:
+            h.update(b", ")
+        if key != "url":
+            h.update(f"{key!r}: {value!r}".encode("utf-8", "replace"))
+            continue
+        h.update(b"'url': '")
+        for start in range(0, len(url), _FINGERPRINT_CHUNK):
+            chunk = url[start : start + _FINGERPRINT_CHUNK].encode("ascii")
+            if chunk.translate(None, _LITERAL_ASCII):
+                return fingerprint("image", str(image), compact)
+            h.update(chunk)
+        h.update(b"'")
+    h.update(b"}\x1f")
+    h.update(str(compact).encode("utf-8", "replace"))
+    h.update(b"\x1f")
     return h.hexdigest()[:12]
 
 

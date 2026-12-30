@@ -42,6 +42,7 @@ def _make_edit_card():
     card._login_running = False
     card._login_cancel = None
     card.loginBtn = MagicMock()
+    card._login_status = MagicMock()
     card.window = MagicMock(return_value=MagicMock())
     return card
 

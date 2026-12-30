@@ -167,15 +167,16 @@ class WebViewPool:
         process = getattr(chat_owner, "_chat_servo_process", None)
         return process is not None and getattr(viewer, "_process", None) is process
 
-    def can_reuse_chat(self, chat_owner):
+    def can_reuse_chat(self, chat_owner, *, allow_raster=False):
         return any(
-            self._matches_owner(viewer, chat_owner) and self._is_usable(viewer)
+            (allow_raster or not viewer.__dict__.get("_raster_canvas"))
+            and self._matches_owner(viewer, chat_owner) and self._is_usable(viewer)
             for viewer in self._bucket("chat", False)
         )
 
     # ── 借出 / 归还 ─────────────────────────────────────────────────
 
-    def acquire(self, light: bool = False, *, chat_owner=None, kind: str = "chat"):
+    def acquire(self, light: bool = False, *, chat_owner=None, kind: str = "chat", allow_raster=False):
         """从池里取一个可复用的 viewer；没有则返回 None（调用方新建）。"""
         if not self.enabled:
             return None
@@ -183,6 +184,8 @@ class WebViewPool:
         self._stats["acquire"] += 1
         bucket = self._bucket(kind, light)
         for viewer in list(bucket):
+            if not allow_raster and viewer.__dict__.get("_raster_canvas"):
+                continue
             if not self._matches_owner(viewer, chat_owner):
                 continue
             bucket.remove(viewer)
@@ -196,6 +199,7 @@ class WebViewPool:
             # kill 成功的实例走上方 evict 分支销毁、kill 失败的已回滚，此处覆盖
             # 未来新增置位路径遗漏回滚的情况，保证复用行为与未回收实例一致
             viewer.__dict__.pop("_transfer_in_pool", None)
+            viewer.__dict__.pop("_pool_idle_since", None)
             viewer._heal_suppressed = False
             # [R2 #13] 新卡接管时通道开关重评（同 reset_for_reuse 归还路径，此处
             # 兜底覆盖池外遗留置 False 的情况）。惰性 import：本模块被启动链
@@ -277,7 +281,22 @@ class WebViewPool:
         self._schedule_idle_gc()
         self._stats["release"] += 1
         self._failures = 0
+        if view_id and kind == "chat" and _idle_gc_enabled():
+            retire = getattr(process, "retire_if_all_pooled", None)
+            if retire is not None and retire(host):
+                self._discard_host_pages(process)
         return True
+
+    def _discard_host_pages(self, process) -> None:
+        # 只移除该进程的空闲视图，插件和其他宿主沿用自己的回收期限。
+        for bucket in self._idle.values():
+            for page in list(bucket):
+                if getattr(page, "_process", None) is process:
+                    bucket.remove(page)
+                    self._stats["evicted"] += 1
+                    self._safe_delete(page)
+        if not any(self._idle.values()):
+            self._cancel_idle_gc()
 
     def clear(self) -> None:
         """清空池并销毁视图，每个 ServoView 负责释放自己的进程。"""

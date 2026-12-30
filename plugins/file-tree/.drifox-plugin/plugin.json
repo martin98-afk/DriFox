@@ -22,8 +22,10 @@
     "capabilities": [
         "ui.icons",
         "file.open",
+        "service.qt_frontend:video_poster",
         "task.background",
         "window.workbench",
+        "project.workspace_dialog",
         "window.host",
         "input.read",
         "input.write",

@@ -18,7 +18,10 @@ available_sessions[].session_id（完整值）再 switch。
     S2       | after_close  |              | <=S2基线+1 |    |          | 关完回落基线+1 以内（T16）    |
     S3       | t0/+30/+60/+120 |           |       |         |          | 无 200MB 级阶梯且回落>50MB    |
 """
-import argparse, json, time, urllib.request
+import argparse
+import json
+import time
+import urllib.request
 
 _CLOSE_BTN = {'class': 'TransparentToolButton'}  # TabItem._close_btn（tab_panel.py:624）
 # 无 objectName；hover 才可见（:783 setVisible(False)）；两段式确认（:1072 首点变「确认关闭」）。

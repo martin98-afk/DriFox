@@ -721,6 +721,12 @@ def _hide_assistant_card():
         _ui_registry.hide_floating_card_globally(CARD_ID)
 
 
+def _create_page(parent=None):
+    from .assistant_card import AssistantCardWidget
+
+    return AssistantCardWidget(parent=parent)
+
+
 def register_ui(registry) -> None:
     """注册 assistant_hub 的 UI 组件。"""
     global _ui_registry
@@ -728,8 +734,6 @@ def register_ui(registry) -> None:
     store, _ = sys.modules[_SHARED_MANAGER_MODULE].AssistantManager.get_instance().subagent_store()
     for profile in store.list():
         store.publish(profile)
-    # 延迟 import — 卡片依赖 PyQt5
-    from .assistant_card import AssistantCardWidget
 
     icons_dir = _plugin_icons_dir()
     icon_dark = str(Path(icons_dir) / "icon.svg")
@@ -739,7 +743,7 @@ def register_ui(registry) -> None:
     registry.register_floating_card(
         plugin_name="assistant_hub",
         card_id=CARD_ID,
-        widget_class=AssistantCardWidget,
+        widget_class=_create_page,
         container="full",
         title="助手中心",
         default_visible=False,

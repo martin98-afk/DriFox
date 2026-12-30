@@ -18,7 +18,6 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
-import subprocess
 import sys
 import time
 from functools import cache
@@ -76,6 +75,8 @@ class LspClient:
         self.config: _Config = config
         self.workspace_root = workspace_root
         self._client: Optional[Any] = None  # JsonRPCClient
+        self._spawn_lock = asyncio.Lock()
+        self._job = None
         self._started = False
         self._diag_callback: Optional[Callable[[str, list], None]] = None
         self._diag_future: Optional[asyncio.Future] = None
@@ -136,12 +137,13 @@ class LspClient:
             )
             return False
 
+        client = None
         try:
             # 覆盖前先回收旧 client（部分启动态：_client 存在但 _started=False），
             # 否则旧 transport / 子进程泄漏。
             if self._client is not None:
                 await self.stop()
-            self._client = JsonRPCClient()
+            client = self._client = JsonRPCClient()
 
             # 注册诊断回调
             if lsp:
@@ -183,10 +185,14 @@ class LspClient:
             # 启动子进程
             args = [exe, *self.config.args]
             logger.debug(f"[LspClient:{self.config.name}] 启动: {' '.join(args)}")
-            start_kwargs = {}
-            if sys.platform == "win32":
-                start_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-            await self._client.start_io(*args, **start_kwargs)
+            from ..toolkit.child_process import attach_job, launch_options
+
+            # 只保护创建进程和登记句柄，不持锁等待远端 initialize。
+            async with self._spawn_lock:
+                if client is not self._client:
+                    return False
+                await client.start_io(*args, **launch_options())
+                self._job = attach_job(client._server.pid)
 
             # initialize 握手
             root = Path(self.workspace_root)
@@ -204,6 +210,8 @@ class LspClient:
             server_name = _get(si, "name", self.config.name) if si else self.config.name
             server_version = _get(si, "version", "?") if si else "?"
 
+            if client is not self._client:
+                return False
             # 发送 initialized
             self._client.protocol.notify(lsp.INITIALIZED, lsp.InitializedParams())
 
@@ -212,45 +220,42 @@ class LspClient:
             logger.info(f"[LspClient:{self.config.name}] ✅ 已连接 {server_name} v{server_version}")
             return True
 
+        except asyncio.CancelledError:
+            if client is self._client:
+                await self.stop()
+            raise
         except Exception as e:
-            logger.error(f"[LspClient:{self.config.name}] 启动失败: {e}")
-            await self.stop()
+            if client is self._client:
+                logger.error(f"[LspClient:{self.config.name}] 启动失败: {e}")
+                await self.stop()
             return False
 
     async def stop(self) -> None:
         """停止 LSP 服务器进程（含部分启动态：_client 存在但 _started=False 也要回收）"""
-        client = self._client
-        if not client:
-            self._started = False
-            return
-
-        was_started = self._started
-        try:
-            if was_started and (lsp := _protocol()[0]):
-                await client.protocol.send_request_async(lsp.SHUTDOWN, None)
-                client.protocol.notify(lsp.EXIT, None)
-        except Exception:
-            pass
-        finally:
+        async with self._spawn_lock:
+            client = self._client
+            was_started = self._started
+            job, self._job = self._job, None
             self._started = False
             self._client = None
-            try:
-                client._stop_event.set()
-            except Exception:
-                pass
-            # 部分启动态（握手未完成）server 可能已拉起：直接终止并回收进程
-            if not was_started:
-                server = getattr(client, "_server", None)
-                if server is not None and getattr(server, "returncode", None) is None:
-                    try:
-                        server.terminate()
-                        await asyncio.wait_for(server.wait(), timeout=2.0)
-                    except Exception:
-                        try:
-                            server.kill()
-                        except Exception:
-                            pass
-            await asyncio.sleep(0.2)
+        if client is None:
+            return
+
+        graceful = False
+        try:
+            if was_started and (lsp := _protocol()[0]):
+                await asyncio.wait_for(client.protocol.send_request_async(lsp.SHUTDOWN, None), timeout=0.25)
+                client.protocol.notify(lsp.EXIT, None)
+                graceful = True
+        except Exception as exc:
+            logger.debug(f"[LspClient:{self.config.name}] 未收到正常退出确认: {exc}")
+        finally:
+            client._stop_event.set()
+            server = getattr(client, "_server", None)
+            if server is not None:
+                from ..toolkit.child_process import reap_server
+
+                await reap_server(server, job, graceful=graceful)
             # [E9] server 已停：打开文件集合与保活计数/延时任务全量清空（重启后重 open）
             for t in self._keepalive_closer_tasks.values():
                 t.cancel()

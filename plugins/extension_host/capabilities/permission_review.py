@@ -101,11 +101,25 @@ def footprint(manifest: dict) -> dict:
     spec = manifest.get("service_process")
     if isinstance(spec, dict) and spec.get("sandbox") in ("scoped", "wasi"):
         isolation.append(spec["sandbox"])
-    return {
+    result = {
         "compatibility": "capabilities" not in manifest and not (isinstance(version, int) and version >= 2),
         "capabilities": scope,
         "isolation": isolation,
     }
+    from drifox_zero.loaders.stdio_ui import ViewSpec, uses_stdio_ui
+
+    if uses_stdio_ui(manifest):
+        ui = ViewSpec.parse(manifest)
+        result["stdio"] = {"runtime": ui.stdio.runtime, "entry": ui.stdio.entry, "view": ui.view}
+    elif isinstance(spec, dict) and "stdio" in spec:
+        from drifox_zero.loaders._stdio_service import StdioSpec
+
+        if "sandbox" in spec:
+            raise ValueError("外部运行时不能声明 Python 沙箱")
+        # 与启动时共用声明校验。收据只绑定标识与文件名，不读取本机解释器配置。
+        stdio = StdioSpec.parse(spec["stdio"])
+        result["stdio"] = {"runtime": stdio.runtime, "entry": stdio.entry}
+    return result
 
 
 def grant_issue(path, name, manifest):
@@ -123,7 +137,12 @@ def grant_issue(path, name, manifest):
         if approval["name"] != name or approval["schema"] != 1:
             return "插件身份已变化，需要重新确认权限"
         allowed = approval["scope"]
+        if not isinstance(allowed, dict):
+            return "无法读取插件权限记录，请重新确认"
         actual = footprint(manifest)
+        # 旧收据没有 stdio。新增、撤掉或更换运行时及入口均须重新审查。
+        if ("stdio" in allowed) != ("stdio" in actual) or allowed.get("stdio") != actual.get("stdio"):
+            return "插件外部运行时或入口发生变化，请重新确认"
         if set(allowed["isolation"]) - set(actual["isolation"]):
             return "插件进程隔离范围发生变化，请重新确认"
         additions = set(actual["capabilities"]) - set(allowed["capabilities"])

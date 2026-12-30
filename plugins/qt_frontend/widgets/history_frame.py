@@ -27,6 +27,14 @@ class FrameStore:
         self.items = {}
         self.used = 0
         self.budget = budget
+        # 弱引用的回调也不能强持有缓存，否则整个帧池要等循环 GC 才能释放。
+        owner = ref(self)
+
+        def discard(key):
+            if (store := owner()) is not None:
+                store._discard(key)
+
+        self._on_collect = discard
 
     def _discard(self, key):
         frame = self.items.pop(key, None)
@@ -35,7 +43,7 @@ class FrameStore:
         return frame
 
     def put(self, slot, frame):
-        key = ref(slot, self._discard)
+        key = ref(slot, self._on_collect)
         self._discard(key)
         charge = len(frame.data)
         if charge >= self.budget:

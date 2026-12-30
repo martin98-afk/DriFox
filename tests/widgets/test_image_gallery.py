@@ -58,6 +58,22 @@ def test_collect_session_images_from_unrendered_batches(tmp_path):
     assert [Path(img.path).name for img in images] == ["a.png", "b.png", "c.png"]
 
 
+def test_collect_mixed_markup_skips_code_and_does_not_cache_deleted_paths(tmp_path):
+    html = _png(tmp_path / "figure.png", 0x123456)
+    other = _png(tmp_path / "second.png", 0xABCDEF)
+    ignored = _png(tmp_path / "code.png", 0x445566)
+    body = (
+        "普通中文回复没有插图。" * 1000
+        + f'\n<IMG ALT="图" SRC="{html}">\n'
+        + f"\n`![示例]({ignored})`\n![正文](<{other}>)\n"
+        + f'\n~~~html\n<img src="{ignored}">\n~~~\n'
+    )
+    host = _FakeHost([[{"role": "assistant", "content": body}]], [], tmp_path)
+    assert [img.path for img in collect_session_preview_images(host)] == [other, html]
+    Path(other).unlink()
+    assert [img.path for img in collect_session_preview_images(host)] == [html]
+
+
 def test_collect_read_image_from_rendered_card(tmp_path):
     target = _png(tmp_path / "shot.png", 0x123456)
     view = ResultView(True, (Image(target, 176, 120, 1),))

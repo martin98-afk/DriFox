@@ -153,6 +153,38 @@ def test_input_write_direct_host_unchanged(qtbot):
     assert host.input_area.toPlainText() == "first"
 
 
+def test_input_write_focus_survives_full_page_switch(qtbot, monkeypatch):
+    from PyQt5.QtWidgets import QPushButton, QStackedWidget
+
+    from plugins.qt_frontend.capabilities import ui_core
+
+    monkeypatch.setattr(ui_core, "_resolve_tab_window", lambda: None)
+    host = QStackedWidget()
+    qtbot.addWidget(host)
+    page = QPushButton("试制插件")
+    chat = QWidget()
+    action = QPushButton("打开侧栏", chat)
+    host.input_area = QTextEdit(chat)
+    host.addWidget(page)
+    host.addWidget(chat)
+    host.show()
+
+    def reveal():
+        host.setCurrentWidget(chat)
+        # 模拟切页时 Qt 先把焦点交给聊天页第一个可操作按钮。
+        action.setFocus()
+
+    host._show_conversation_view = reveal
+    write = ui_core._input_write(host)
+    write("已有草稿", focus=False)
+    assert host.focusWidget() is action
+    host.setCurrentWidget(page)
+    write("制作插件", append=True, focus=True)
+    assert host.focusWidget() is host.input_area
+    assert host.input_area.textCursor().atEnd()
+    assert host.input_area.toPlainText() == "已有草稿\n制作插件"
+
+
 def test_input_write_no_area_raises(qtbot):
     """两处都无输入区：维持显式报错（不静默）"""
     from plugins.qt_frontend.capabilities.ui_core import _input_write

@@ -64,7 +64,10 @@ def receipt(job, rows, user) -> dict:
     verified = LABELS.get(status) or str(status)
     note = verified
     if total:
-        note += f"。已记录 {calls} 次工具调用，恢复前请检查文件和外部操作，避免重复执行。"
+        note += f"。已记录 {total} 次工具请求"
+        if total > calls:
+            note += f"，保留 {calls} 条明细"
+        note += "。恢复前请检查文件和外部操作，避免重复执行。"
     return dict(
         events=events,
         note=note,
@@ -79,14 +82,13 @@ def receipt(job, rows, user) -> dict:
     )
 
 
-def resume_plan(target, rows, members, root):
+def resume_plan(target, rows, members, job):
+    root = job.get("rootUserId", job["userId"])
+    direct = job.get("directIds")
     plan = next((r for r in rows if r.get("assignments") and r.get("kind") in ("plan", "resume")), None)
-    if not plan:
+    if not plan and not direct:
         return None
-    ids = {b["id"] for b in members}
-    lead = target.get("adminId") or target["id"]
-    if plan.get("botId") != lead or lead not in ids:
-        raise ValueError("管理员已变更，请检查后重新规划。")
+    ids = {b["id"]: b["name"] for b in members}
     # 多次恢复时，交付物可能来自更早的同一任务。不能复用之后无关对话的结果。
     source = next((i for i, r in enumerate(lines(target)) if r["id"] == root), None)
     if source is None:
@@ -99,6 +101,22 @@ def resume_plan(target, rows, members, root):
         elif in_task and row.get("kind") == "reply" and "durationMs" in row:
             results[row["id"]] = row
     graph, outputs, steps = {}, {}, []
+    if direct:
+        if len(set(direct)) != len(direct) or any(key not in ids for key in direct):
+            raise ValueError("原回复成员已变更，请重新核对。")
+        if job["directMode"] != target.get("executionMode", "parallel"):
+            raise ValueError("群聊串并行设置已变更，请重新核对。")
+        for key in direct:
+            steps.append(dict(botId=key, name=ids[key]))
+            if rid := job["directResults"].get(key):
+                row = results.get(rid)
+                if not row or row.get("botId") != key or not row["text"].strip():
+                    raise ValueError("已完成的成员回复缺失，不能自动续做。")
+                outputs[key] = row
+        return dict(direct=True, steps=steps, outputs=outputs)
+    lead = target.get("adminId") or target["id"]
+    if not plan or plan.get("botId") != lead or lead not in ids:
+        raise ValueError("管理员已变更，请检查后重新规划。")
     for step in plan["assignments"]:
         key, deps = step["botId"], step["dependsOn"]
         if key == lead or key not in ids or key in graph:

@@ -34,6 +34,8 @@ from loguru import logger
 
 from drifox_zero import turns
 
+from ..core.modelmeta.model_catalog import recent_models
+
 if TYPE_CHECKING:
     from drifox_zero.capabilities.scope import PluginScope
 
@@ -346,6 +348,12 @@ class ProviderRegistry:
             if self._providers.get(provider.name) is not replace:
                 logger.warning(f"[ProviderRegistry] 服务商「{provider.name}」已注册，跳过重复注册 (source={source})")
                 return False
+            # 系统和用户插件统一处理。仅在默认型号被精简时改用本插件的可选型号。
+            if provider.models:
+                original = provider.models
+                provider.models = recent_models(original)
+                if provider.default_model in original and provider.default_model not in provider.models:
+                    provider.default_model = provider.models[0]
             provider.source = source
             self._providers[provider.name] = provider
             logger.debug(f"[ProviderRegistry] 已注册服务商: {provider.name} (source={source})")
@@ -526,11 +534,8 @@ class ProviderRegistry:
     def get_merged_provider_models(self) -> Dict[str, List[str]]:
         """PROVIDER_MODELS 与 models.dev 动态数据的合并结果（constants 同名函数替代）。
 
-        合并规则与原 constants.get_merged_provider_models 一致：
-        - 插件模型始终保留，且排在前面。
-        - 动态模型按服务商追加，去重（不区分大小写）。
-        - models.dev 未覆盖的服务商保持原样。
-        - 同步失败或禁用时，完全回退到插件模型。
+        插件优先，动态模型按服务商追加、去重。合并后统一按系列保留近两代。
+        同步失败或禁用时，回退到插件模型。
         """
         static = self.provider_models()
         try:
@@ -552,7 +557,7 @@ class ProviderRegistry:
                 if key and key not in seen_lower:
                     merged_models.append(model)
                     seen_lower.add(key)
-            merged[provider_name] = merged_models
+            merged[provider_name] = recent_models(merged_models)
         return merged
 
     # ── 查询执行（余额 / 套餐用量）─────────────────────────

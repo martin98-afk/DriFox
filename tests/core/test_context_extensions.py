@@ -258,13 +258,14 @@ def test_custom_text_sample_and_error_isolation(registry, monkeypatch):
 
 
 def test_draft_preview_follows_step_and_keeps_sample_for_comparison(registry, monkeypatch):
+    from plugins.qt_frontend.dependencies import context_editor
     from plugins.qt_frontend.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
 
     page = ContextPipelinePage.__new__(ContextPipelinePage)
     page.__dict__.update(
         stage="send",
         page="steps",
-        registry=registry,
+        registry=context_editor,
         draft=PipelineLayout(),
         selected_tier="",
         selected_group="",

@@ -18,7 +18,7 @@ import pytest
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication
 
-QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
+QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts, True)
 
 
 @pytest.fixture(scope="module")
@@ -106,6 +106,34 @@ class TestGeometryDirectDispatch:
         assert page._dom_text_len == -1
         report(610, width, viewer._geometry_epoch)
         assert reports == [502, 612] and viewer._inner_scroll_range() == (12, 210)
+
+    def test_width_change_waits_for_current_measurement_even_when_height_matches(self, viewer):
+        from plugins.qt_frontend.widgets.message_card import MessageCard
+
+        viewer.set_full_card_height(True)
+        viewer.setFixedSize(936, 800)
+        card = MessageCard(role="assistant")
+        card.viewer = viewer
+        card._viewer_async_height = True
+        card._last_applied_viewer_height = 800
+
+        def measure(width):
+            payload = f"pywebview_height:798|0|800|0|4567|1|{width}|{viewer._geometry_epoch}"
+            viewer.page().javaScriptConsoleMessage(0, payload, 0, "")
+
+        try:
+            measure(936)
+            assert card.is_layout_height_settled()
+            viewer.setFixedWidth(512)
+            measure(936)
+            assert not card.is_layout_height_settled()
+            measure(512)
+            assert card.is_layout_height_settled()
+            viewer.reset_for_reuse()
+            assert "_last_reported_width" not in viewer.__dict__
+        finally:
+            card.viewer = None
+            card.deleteLater()
 
     def test_empty_rebuild_does_not_publish_a_temporary_height(self, viewer):
         viewer._markdown_text = "旧正文" * 120

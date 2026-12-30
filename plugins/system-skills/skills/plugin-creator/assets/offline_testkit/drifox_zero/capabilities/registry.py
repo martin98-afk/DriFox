@@ -29,6 +29,8 @@ logger = logging.getLogger(__name__)
 
 _UNSET = object()
 _CACHE_MAX = 512
+_EMPTY_IDS: frozenset[str] = frozenset()
+_EMPTY_MAPPING = MappingProxyType({})
 
 
 def _capability_signature(raw: object) -> tuple[str, ...] | str:
@@ -43,6 +45,43 @@ def _capability_signature(raw: object) -> tuple[str, ...] | str:
     return repr(raw)
 
 
+class _SpecUsers:
+    """多数服务只对应一种声明。第二种声明出现时才建立多读者弱索引。"""
+
+    __slots__ = ("_key", "_single", "_many", "__weakref__")
+
+    def __init__(self, key: tuple, spec: PoolSpec):
+        self._key = key
+        self._single: ReferenceType[PoolSpec] | None = ReferenceType(spec)
+        self._many: WeakValueDictionary[tuple, PoolSpec] | None = None
+
+    def add(self, key: tuple, spec: PoolSpec) -> None:
+        if self._many is None:
+            self._many = WeakValueDictionary()
+            if self._single is not None and (first := self._single()) is not None:
+                self._many[self._key] = first
+            self._key = ()
+            self._single = None
+        self._many[key] = spec
+
+    def collect_into(self, affected: dict) -> None:
+        if self._many is not None:
+            affected.update(self._many.items())
+        elif self._single is not None and (spec := self._single()) is not None:
+            affected[self._key] = spec
+
+    def discard(self, key: tuple) -> None:
+        if self._many is not None:
+            self._many.pop(key, None)
+        elif self._key == key:
+            self._single = None
+
+    def __len__(self) -> int:
+        if self._many is not None:
+            return len(self._many)
+        return int(self._single is not None and self._single() is not None)
+
+
 class _TrialState(local):
     def __init__(self) -> None:
         self.scopes: dict[tuple[str, str], PluginScope] = {}
@@ -50,7 +89,7 @@ class _TrialState(local):
 
 
 class _Entry:
-    __slots__ = ("provider", "owner", "experimental", "publication", "resolve_service")
+    __slots__ = ("provider", "owner", "experimental", "publication", "resolve_service", "direct")
 
     def __init__(self, provider: CapabilityProvider, owner: str, experimental: bool):
         self.provider = provider
@@ -58,6 +97,7 @@ class _Entry:
         self.experimental = experimental
         self.publication: ReferenceType | None = None
         self.resolve_service: Callable | None = None
+        self.direct = False
 
 
 class _ProviderBatch:
@@ -103,6 +143,31 @@ class _ProviderBatch:
             self.entries[cap_id, surface] = _Entry(provider, owner, experimental)
 
 
+class _Subscriptions:
+    """按登记顺序逆向卸载。首次单独退订时才建立身份索引，允许同一连接重复登记。"""
+
+    __slots__ = ("ordered", "_index")
+
+    def __init__(self):
+        self.ordered: dict[int, tuple[Any, Any]] = {}
+        self._index: dict[tuple[int, int], list[int]] | None = None
+
+    def add(self, signal, slot):
+        pair = (signal, slot)
+        token = id(pair)
+        self.ordered[token] = pair
+        if self._index is not None:
+            self._index.setdefault((id(signal), id(slot)), []).append(token)
+
+    def forget(self, signal, slot):
+        if self._index is None:
+            self._index = {}
+            for token, (s, cb) in self.ordered.items():
+                self._index.setdefault((id(s), id(cb)), []).append(token)
+        for token in self._index.pop((id(signal), id(slot)), ()):
+            del self.ordered[token]
+
+
 class CapabilityRegistry:
     """能力注册表单例。"""
 
@@ -142,7 +207,7 @@ class CapabilityRegistry:
         # 反向索引只存键。重定向时旧实现不被索引持有，撤销和按声明建池无需扫过无关别名。
         self._aliases_by_id: dict[str, set[tuple[str, str]]] = {}
         self._declared_cache: Dict[str, tuple] = {}
-        self._plugin_subs: Dict[str, List[Tuple[Any, Any]]] = {}
+        self._plugin_subs: Dict[str, _Subscriptions] = {}
         # host 无关的瞬时池缓存：(plugin, surface, declared 签名) -> pool。
         # 无宿主的调用点每次现建池，若不缓存则重建的池 _audited 恒空
         # → 审计日志每次调用都刷一行（实测 example.read 满屏）。
@@ -152,6 +217,7 @@ class CapabilityRegistry:
         self._audited: Set[Tuple[str, str, str]] = set()
         # 版本戳通知已发出的池按需刷新。缓存只淘汰能看见变更的规格。
         self._effects: dict[tuple[str, str], dict[Any, None]] = {}
+        self._direct_calls: WeakValueDictionary[tuple[str, str], WeakSet] | None = None
         self._entries_version: int = 0
         self._surface_versions: dict[str, int] = {}
         self._pool_specs: OrderedDict[tuple, PoolSpec] = OrderedDict()
@@ -161,7 +227,7 @@ class CapabilityRegistry:
         self._plugin_specs: dict[str, set[tuple]] = {}
         # 规格被有界缓存淘汰后，插件手里的长寿命池仍须收到撤销。弱索引不延长实现的寿命。
         self._live_specs: WeakValueDictionary[tuple, PoolSpec] = WeakValueDictionary()
-        self._service_users: WeakValueDictionary[tuple, WeakValueDictionary] = WeakValueDictionary()
+        self._service_users: WeakValueDictionary[tuple, _SpecUsers] = WeakValueDictionary()
 
     # ── 单例 ──
 
@@ -359,6 +425,16 @@ class CapabilityRegistry:
 
     def _providers_changed(self, changed: dict[str, set[str]], full: set[str]) -> None:
         """一次提交只失效一次。旧键重定向同时通知原能力和新能力的使用者。"""
+        if self._direct_calls:
+            from .direct import revoke
+
+            for surface, ids in changed.items():
+                for cid in ids:
+                    revoke(self._direct_calls.pop((cid, surface), None))
+            if full:
+                for key in tuple(self._direct_calls):
+                    if key[1] in full:
+                        revoke(self._direct_calls.pop(key, None))
         self._entries_version += 1
         for surface, ids in changed.items():
             if not ids.isdisjoint(self.UNGATED):
@@ -375,8 +451,8 @@ class CapabilityRegistry:
             legacy = False
             for cid in ids:
                 legacy |= not cid.startswith("service.")
-                if group := self._service_users.get((side, cid)):
-                    affected.update(group.items())
+                if (group := self._service_users.get((side, cid))) is not None:
+                    group.collect_into(affected)
             if legacy and (spec := self._live_specs.get((side, None))) is not None:
                 affected[side, None] = spec
         for key, spec in affected.items():
@@ -386,7 +462,7 @@ class CapabilityRegistry:
             del self._live_specs[key]
             # 闲置旧池可能存活很久。只让新规格参与下一次发布，避免反复遍历已失效的订阅。
             for group in spec.service_groups:
-                group.pop(key, None)
+                group.discard(key)
             spec.service_groups = ()
             for sig in tuple(self._cache_users.get(key, ())):
                 self._evict_spec(sig)
@@ -738,30 +814,27 @@ class CapabilityRegistry:
         spec = self._live_specs.get(key)
         if spec is None:
             allowed, ungated = self._select(surface, declared)
-            ids = frozenset(allowed | ungated)
-            # 只共享不可变索引。宿主、授权、作用域和惰性值仍逐池绑定。
-            spec = PoolSpec(
-                MappingProxyType({cid: self._entries[cid, surface] for cid in ids}),
-                frozenset(ungated),
-                MappingProxyType(
-                    {
-                        key[0]: self._legacy_entries[key]
-                        for cid in ids
-                        for key in self._aliases_by_id.get(cid, ())
-                        if key[1] == surface
-                    }
-                ),
-                ids,
-            )
+            # 空表和空集合没有版本状态，大量等待提供者就绪的池可以共享。
+            public = frozenset(ungated) if ungated else _EMPTY_IDS
+            ids = public.union(allowed) if allowed else public
+            providers = MappingProxyType({cid: self._entries[cid, surface] for cid in ids}) if ids else _EMPTY_MAPPING
+            aliases = {
+                alias[0]: self._legacy_entries[alias]
+                for cid in ids
+                for alias in self._aliases_by_id.get(cid, ())
+                if alias[1] == surface
+            }
+            spec = PoolSpec(providers, public, MappingProxyType(aliases) if aliases else _EMPTY_MAPPING, ids)
             groups = []
             for cid in declared or ():
                 if cid.startswith("service."):
                     spec.has_service_grants = True
                 group = self._service_users.get((surface, cid))
                 if group is None:
-                    group = WeakValueDictionary()
+                    group = _SpecUsers(key, spec)
                     self._service_users[surface, cid] = group
-                group[key] = spec
+                else:
+                    group.add(key, spec)
                 groups.append(group)
             spec.service_groups = tuple(groups)
             self._live_specs[key] = spec
@@ -965,7 +1038,11 @@ class CapabilityRegistry:
     def track_subscription(self, plugin: str, signal: Any, slot: Any) -> None:
         with self._lock:
             self._ensure_open()
-            self._plugin_subs.setdefault(plugin or "", []).append((signal, slot))
+            key = plugin or ""
+            group = self._plugin_subs.get(key)
+            if group is None:
+                group = self._plugin_subs[key] = _Subscriptions()
+            group.add(signal, slot)
 
     def forget_subscription(self, plugin: str, signal: Any, slot: Any) -> None:
         """已在宿主退订，只移除该连接的卸载登记。"""
@@ -974,8 +1051,8 @@ class CapabilityRegistry:
             pairs = self._plugin_subs.get(key)
             if pairs is None:
                 return
-            pairs[:] = [(s, cb) for s, cb in pairs if s is not signal or cb is not slot]
-            if not pairs:
+            pairs.forget(signal, slot)
+            if not pairs.ordered:
                 del self._plugin_subs[key]
 
     def release_plugin(self, plugin: str, *, surface: str | None = None, cleanup: ExitStack | None = None) -> int:
@@ -1004,7 +1081,8 @@ class CapabilityRegistry:
                 if surface is None or sig[1] == surface:
                     self._evict_spec(sig)
             self._declared_cache.pop(plugin, None)
-            pairs = self._plugin_subs.pop(plugin or "", []) if surface in (None, primary_surface()) else []
+            group = self._plugin_subs.pop(plugin or "", None) if surface in (None, primary_surface()) else None
+            pairs = group.ordered.values() if group is not None else ()
             # 组件锁可能延迟清理。先原子撤掉服务表，防止订阅者看到已关闭的残缺版本。
             notify = None
             if any(scope.publications for scope in scopes):

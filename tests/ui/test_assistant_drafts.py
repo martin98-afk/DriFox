@@ -1,6 +1,7 @@
 """欢迎页与助手中心写入草稿，使用真实输入框和插件能力池。"""
 
 import sys
+from importlib import import_module
 from pathlib import Path
 
 import pytest
@@ -102,7 +103,8 @@ def test_undo_keeps_dropped_files_and_inline_mentions(assistant, tmp_path, monke
         area.insert_file_mention(str(path))
     chat._on_files_dropped([str(path)])
     original = area.toPlainText()
-    card = sys.modules["ui_plugin_assistant_hub.assistant_card"]
+    # 助手卡在首次触发动作时才导入。只提前加载要替换确认框的模块。
+    card = import_module("ui_plugin_assistant_hub.assistant_card")
     monkeypatch.setattr(card, "_confirm_dialog", lambda *args, **kwargs: True)
     try:
         assert registry.dispatch_welcome_action("assistant-hub-new", "", {"window_id": chat._window_id})

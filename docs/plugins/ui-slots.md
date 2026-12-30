@@ -130,8 +130,8 @@ def register_ui(registry):
        # 宿主侧：MessageCard.ensure_inline_panel / get_inline_panel / remove_inline_panel
        # 取用：registry.attach_card_inline_panel(panel_id, main_widget=mw) → 实例
        #        registry.detach_card_inline_panel(panel_id)（卸载路径，按窗口分桶）
-       # 可选：自绘标题的面板实现 inline_tab() 和 set_tabbed(True) 后可以合并到回复底部。
-       # inline_tab() 无内容时返回 None，否则返回含 title、count、icon、summary 的字典。
+       # metadata={"while_streaming": True} 的面板只在当前流中创建，流结束时自动移除。
+       # 合并到回复底部可实现 set_tabbed(True) 和 inline_tab()。后者无内容时返回 None，否则返回含 title、count、icon、summary 的字典。
        # 可选 extra 提供额外统计，live 标识运行中，open 建议初始展开。内容变化后发出 heightChanged。
        # 合并后 set_tabbed(True) 隐藏自身标题并展开内容，宿主按注册顺序负责切页、铺平和收放。
        # 列表行可复用 drifox_zero.sdk.InlinePanelStyle。layout_row(layout, icon_width, detail=True)
@@ -656,6 +656,30 @@ def register_ui(registry):
 左侧导航一级分页（插在「插件」项之后），插件页面自主布局，适合复杂配置界面。
 页面懒实例化：首次进入该页才构造；插件卸载/停用后导航项与页面随 `unload_plugin`
 自动移除，热重载后按新 widget_class 重建。
+
+### 全局设置搜索
+
+用户可以按标题、分组、插件名、字段标识和关键词搜索。多个词用空格分隔。每个结果展示设置项和上级路径，同名项可按所属插件区分。方向键选择，回车或单击定位，Esc 清空。定位只展开面板和提示位置，不会执行目标按钮或切换业务开关。
+
+宿主自动索引 `config_schema` 的可见字段和 `collapsed_group`，跳过 `hidden: true` 和用户填写的值。自定义卡和独立设置页可以在注册时传入同一种 `metadata`，页面尚未创建时也可搜索。
+
+```python
+def register_ui(registry):
+    registry.register_settings_card(
+        "my-plugin", "network", "网络工具", NetworkCard,
+        metadata={
+            "search_items": [
+                {"key": "probe", "path": ["路由", "高级", "转发", "试连"], "keywords": ["测试连接"]},
+            ],
+        },
+    )
+```
+
+- `key` 在当前卡或页面内保持唯一、稳定。与清单字段同名时优先使用自定义路径。`path` 从面板内部开始，最后一段是设置项标题。宿主补齐插件和卡片名称，层数不限。`keywords` 可省略。
+- `search_items` 也可以是返回上述条目序列的无参函数。只使用轻量的公开描述信息。索引首次搜索时建立并复用，插件重载后更新。避免构造面板、读取配置值、访问网络或执行耗时工作。
+- 将 Qt 目标控件的 `objectName` 或 `settingKey` 属性设成 `key`。宿主激活祖先选项卡、堆叠页、工具箱和支持 `setExpand(True)` 的折叠容器，滚动并短暂高亮。旧卡片也可按可访问名称或唯一匹配的静态标签定位。
+- 懒建子页可以在面板实现 `reveal_setting(self, key)`，准备好子页并返回所属的目标 QWidget。异步或 Web 面板可返回 `True`，由插件完成展开、滚动和高亮。不能定位时返回 `None`，宿主继续尝试上述 Qt 查找。不要调用业务按钮、自动开启依赖项或提交表单。
+- 未提供字段或搜索声明的面板只能按页面入口搜索。宿主不会为了索引遍历未打开的插件控件或网页。
 
 ### `target`（context_menu_action）
 

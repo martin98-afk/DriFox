@@ -5,7 +5,7 @@ from functools import lru_cache
 from html import escape
 from pathlib import Path
 
-from PyQt5.QtCore import QObject, QUrl, pyqtSlot
+from PyQt5.QtCore import QEvent, QObject, Qt, QTimer, QUrl, pyqtSlot
 from PyQt5.QtGui import QCursor, QGuiApplication
 from PyQt5.QtWebChannel import QWebChannel
 from PyQt5.QtWidgets import (
@@ -22,8 +22,8 @@ from drifox_zero.sdk import DEFAULT_DARK_THEME, DEFAULT_LIGHT_THEME
 from drifox_zero.sdk import theme_manager
 
 from . import controller
-from .api import live_rows, selection
 from .approval import Approval
+from .presets import MATERIAL_PROMPTS, REVIEW_PROMPT
 from .storage_scan import StorageScan
 
 WEB = Path(__file__).resolve().parents[1] / "web"
@@ -141,12 +141,17 @@ class Bridge(QObject):
                     else:
                         QToolTip.hideText()
                 result = True
+            elif channel == "drifox.presentation":
+                self.pane.presentation_ready()
+                result = True
             elif channel == "drifox.copy":
                 clipboard = QGuiApplication.clipboard()
                 if not clipboard:
                     raise ValueError("系统剪贴板不可用")
                 clipboard.setText(payload["text"])
                 result = True
+            elif channel in ("team.state", "team.bootstrap"):
+                return self.pane.c.api.web_state(channel)
             elif channel == "drifox.storage":
                 result = self.storage(payload)
             elif channel == "drifox.attach":
@@ -173,6 +178,11 @@ class Pane(QWidget):
         self.compact = False
         self.view = None
         self.approval = None
+        self._loading_hint = None
+        self._presentation_ready = False
+        self._loading_timer = QTimer(self)
+        self._loading_timer.setSingleShot(True)
+        self._loading_timer.timeout.connect(self._loading_timeout)
         self.layout_box = QVBoxLayout(self)
         self.layout_box.setSpacing(0)
         self.layout_box.setContentsMargins(0, 0, 0, 0)
@@ -216,8 +226,16 @@ class Pane(QWidget):
         self.channel.registerObject("piBot", self.bridge)
         view.page().setWebChannel(self.channel)
         self._appearance = self.theme()
+        self._show_loading_hint()
         config = json.dumps(
-            dict(driSide=self.side, driVisible=True, driTheme=self._appearance, driCompact=self.compact)
+            dict(
+                driSide=self.side,
+                driVisible=True,
+                driTheme=self._appearance,
+                driCompact=self.compact,
+                driReviewPrompt=REVIEW_PROMPT,
+                driMaterialPrompts=MATERIAL_PROMPTS,
+            )
         )
         html = (
             '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
@@ -229,6 +247,77 @@ class Pane(QWidget):
         view.setHtml(html, QUrl.fromLocalFile(str(WEB) + "/"))
         self.sync_approval()
 
+    def _show_loading_hint(self):
+        if self.view is None:
+            return
+        # 原生占位不依赖网页脚本或 Servo 首帧，也不建立额外 WebView。
+        hint = self._loading_hint = QLabel("正在加载智能体列表…" if self.side else "正在加载 Bot 对话…", self.view)
+        hint.setObjectName("botLoadingHint")
+        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        hint.setWordWrap(True)
+        hint.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        hint.setGeometry(self.view.rect())
+        self._recolor_loading_hint()
+        hint.raise_()
+        hint.show()
+        self.view.installEventFilter(self)
+        self.view.framePresented.connect(self._loading_frame)
+        self.view.loadFinished.connect(self._loading_navigation)
+        self._loading_timer.start(8000)
+
+    def _recolor_loading_hint(self):
+        if self._loading_hint is not None:
+            ink = self._appearance[self._appearance["base"]]["text"]
+            self._loading_hint.setStyleSheet(f"color: {ink}; background: transparent;")
+
+    def eventFilter(self, a0, a1):
+        obj, event = a0, a1
+        view = self.view
+        if (
+            view is not None
+            and obj is view
+            and event is not None
+            and event.type() == QEvent.Type.Resize
+            and self._loading_hint is not None
+        ):
+            self._loading_hint.setGeometry(view.rect())
+        return super().eventFilter(obj, event)
+
+    def presentation_ready(self):
+        """网页的样式已可见；等合成回执再让出原生占位。"""
+        if self._loading_hint is None or self.c.closed or self._presentation_ready:
+            return
+        self._presentation_ready = True
+        # 静态页可能已先于桥回执送达最终画面，此后不再发帧。
+        self._loading_timer.start(500)
+
+    def _loading_frame(self):
+        if self._presentation_ready:
+            self._finish_loading_hint()
+
+    def _loading_navigation(self, ok):
+        if not ok:
+            # 让 Servo 自己的错误页露出来，不把失败伪装为持续加载。
+            self._finish_loading_hint()
+
+    def _loading_timeout(self):
+        if self._presentation_ready:
+            self._finish_loading_hint()
+        elif self._loading_hint is not None:
+            self._loading_hint.setText("加载时间较长，请稍候…")
+
+    def _finish_loading_hint(self):
+        hint, self._loading_hint = self._loading_hint, None
+        if hint is None:
+            return
+        self._loading_timer.stop()
+        if self.view is not None:
+            self.view.removeEventFilter(self)
+            self.view.framePresented.disconnect(self._loading_frame)
+            self.view.loadFinished.disconnect(self._loading_navigation)
+        hint.hide()
+        hint.deleteLater()
+
     def hideEvent(self, a0):
         if not self.side:
             self.c.reading = False
@@ -239,7 +328,7 @@ class Pane(QWidget):
         if self.view is not None and not self.c.closed:
             self.view.page().runJavaScript(f"window.__drifoxEmit?.({json.dumps(event)},{json.dumps(value)})")
 
-    def theme(self):
+    def theme(self) -> dict:
         theme_id = theme_manager.get_current_theme_id()
         light = theme_manager.is_light_theme(theme_id)
         if not theme_manager.get_theme(theme_id):
@@ -256,6 +345,7 @@ class Pane(QWidget):
         appearance = self.theme()
         if getattr(self, "_appearance", None) != appearance:
             self._appearance = appearance
+            self._recolor_loading_hint()
             self.emit_web("theme", appearance)
             if self.approval:
                 self.approval.recolor(appearance)
@@ -263,6 +353,8 @@ class Pane(QWidget):
     def sync(self):
         if self.isVisible() and not self.c.fault:
             self.sync_approval()
+            from .api import selection
+
             self.emit_web("sync", selection(self.c.current))
 
     def error(self, text):
@@ -274,6 +366,8 @@ class Pane(QWidget):
 
     def progress(self, key, changed):
         if self.isVisible() and self.c.current["id"] == key and key in self.c.active:
+            from .api import live_rows
+
             rows = live_rows(self.c.current, self.c.active[key].job, self.c.pending.get(key, ()), changed)
             for row in rows:
                 if row.pop("aside", False):

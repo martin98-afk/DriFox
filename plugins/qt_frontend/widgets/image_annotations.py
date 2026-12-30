@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from PyQt5.QtCore import QObject, QPointF, QRectF, QTemporaryFile, QThreadPool, Qt, QTimer, pyqtSignal, pyqtSlot
-from PyQt5.QtGui import QBrush, QColor, QFont, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap
+from PyQt5.QtGui import QBrush, QColor, QFont, QFontMetrics, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap
 from PyQt5.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -39,7 +39,7 @@ PALETTE_TIPS = ("红色", "黄色", "绿色", "蓝色", "黑色", "白色")
 PEN_WIDTHS = (2.5, 5.0)
 
 _TOOLBAR_QSS = """
-QFrame#imageAnnotationTools {
+QFrame#imageAnnotationTools, QFrame#imageZoomTools {
     background: rgba(28, 28, 30, 0.95);
     border: 1px solid rgba(255, 255, 255, 0.12);
     border-radius: 12px;
@@ -165,12 +165,79 @@ class _GlyphButton(QToolButton):
             painter.setPen(QPen(QColor(110, 179, 255, 108), 1))
             painter.setBrush(QColor(10, 132, 255, 58))
             painter.drawRoundedRect(rect, radius, radius)
-        elif self._hover.progress and self.isEnabled():
+        elif (self._hover.progress or self.isDown()) and self.isEnabled():
             painter.setPen(Qt.NoPen)
-            painter.setBrush(QColor(255, 255, 255, round(26 * self._hover.progress)))
+            painter.setBrush(QColor(255, 255, 255, 50 if self.isDown() else round(26 * self._hover.progress)))
             painter.drawRoundedRect(rect, radius, radius)
         color = QColor(255, 255, 255, 244 if self.isEnabled() else 88)
         self._glyph(painter, rect, color, self.isChecked())
+
+
+class ImageZoomTools(QFrame):
+    """固定宽度的缩放工具栏，倍率变化不引起相邻按钮位移。"""
+
+    def __init__(self, view: "ImageLightbox"):
+        super().__init__(view)
+        self.setObjectName("imageZoomTools")
+        self.setAttribute(Qt.WA_StyledBackground)
+        self.setAttribute(Qt.WA_NoMousePropagation)
+        self.setStyleSheet(_TOOLBAR_QSS)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(4, 3, 4, 3)
+        layout.setSpacing(4)
+        self.minus = _GlyphButton(self, _tool_icon(AppIcon.ZOOM_OUT, 18), tooltip="缩小（−）")
+        self.percent = _GlyphButton(self, self._paint_scale, tooltip="原始大小（1）")
+        self.percent.setFixedWidth(64)
+        self.plus = _GlyphButton(self, _tool_icon(AppIcon.ZOOM_IN, 18), tooltip="放大（+）")
+        self.fit_button = _GlyphButton(self, _tool_icon(AppIcon.FIT_PAGE, 18), tooltip="适应窗口（0）")
+        divider = QFrame(self)
+        divider.setFixedSize(1, 18)
+        divider.setStyleSheet("background: rgba(255, 255, 255, 0.18); border: none;")
+        for control in (self.minus, self.percent, self.plus, divider, self.fit_button):
+            layout.addWidget(control)
+        self.minus.clicked.connect(lambda: view.zoom_step(1 / 1.25))
+        self.plus.clicked.connect(lambda: view.zoom_step(1.25))
+        self.percent.clicked.connect(lambda: view.zoom(1.0, QPointF(view.rect().center())))
+        self.fit_button.clicked.connect(view.fit)
+        self.dismiss = _GlyphButton(view, _tool_icon(AppIcon.CLOSE, 18), size=36, tooltip="关闭预览（Esc）")
+        self.dismiss.clicked.connect(view.reject)
+        self.adjustSize()
+        self._normal_width = self.width()
+        self._controls_layout = layout
+
+    def place(self, required_status):
+        view = self.parentWidget()
+        width = view.width()
+        self.dismiss.move(max(0, width - 48), 12)
+        # 空间不足时优先显示页码或读写状态。关闭按钮和快捷键始终可用。
+        left = (width - self._normal_width) // 2
+        reserve = QFontMetrics(view._status_font).horizontalAdvance(required_status) if required_status else 0
+        minimum = max(56, reserve + 44)
+        # 仅在原居中布局放不下时借用右侧空隙。按钮和字号不变，关闭按钮至少留 4px 间隔。
+        layout = self._controls_layout
+        compact = left < minimum
+        spacing = 2 if compact else 4
+        if layout.spacing() != spacing:
+            layout.setSpacing(spacing)
+            self.adjustSize()
+        if compact:
+            left = minimum
+        self.setVisible(left + self.width() <= self.dismiss.x() - 4)
+        self.move(left, 10)
+
+    def set_scale(self, scale):
+        text = f"{scale * 100:.0f}%" if 0.01 <= scale < 1000 else f"{scale:.2g}×"
+        if text != self.percent.text():
+            self.percent.setText(text)
+            self.percent.setAccessibleDescription(text)
+
+    def _paint_scale(self, painter, rect, color, checked):
+        font = painter.font()
+        font.setPixelSize(13)
+        font.setWeight(QFont.DemiBold)
+        painter.setFont(font)
+        painter.setPen(color)
+        painter.drawText(rect, Qt.AlignCenter, self.percent.text())
 
 
 @dataclass
@@ -647,8 +714,18 @@ class ImageAnnotations(QFrame):
             self.marks.pop()
             self._refresh()
 
-    def draw(self, painter: QPainter):
-        _draw_marks(painter, self.marks)
+    def draw(self, painter: QPainter, visible: QRectF | None = None):
+        # painter 已缩放到原图坐标。按笔宽扩展脏区后再筛选，保留跨边界的圆头和抗锯齿。
+        marks = self.marks
+        if visible is not None and marks:
+            area = visible.adjusted(-2 / self.view.scale, -2 / self.view.scale, 2 / self.view.scale, 2 / self.view.scale)
+
+            def intersects(mark):
+                pad = mark.pen.widthF() * 0.5
+                return mark.path.controlPointRect().adjusted(-pad, -pad, pad, pad).intersects(area)
+
+            marks = filter(intersects, marks)
+        _draw_marks(painter, marks)
         if self.stroke:
             _draw_marks(painter, (self.stroke,))
 
@@ -681,7 +758,7 @@ class ImageAnnotations(QFrame):
         self.finish_text()
         job = self._save_job = _SaveAnnotations(self.output_dir, self.view.image.toImage(), self.marks)
         self.setEnabled(False)
-        self.view.update(0, 0, self.view.width(), 60)
+        self.view._update_status()
         job.finished.connect(self._saved, Qt.QueuedConnection)
         QThreadPool.globalInstance().start(job.run)
 
@@ -697,7 +774,7 @@ class ImageAnnotations(QFrame):
             return
         self._save_job = None
         self.setEnabled(True)
-        self.view.update(0, 0, self.view.width(), 60)
+        self.view._update_status()
         if file is None:
             QMessageBox.warning(self.view, "无法保存标注图片", error)
             return

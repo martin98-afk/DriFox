@@ -28,6 +28,38 @@ class DirectoryTests(unittest.IsolatedAsyncioTestCase):
         entry.write_bytes(source.encode())
         return entry
 
+    async def test_service_project_loads_transitive_services_and_awaits_the_current_operation(self):
+        from drifox_zero import ServiceProject
+
+        def consumer(name, upstream):
+            self.store(
+                name,
+                f"""inject = ["{upstream}:read"]
+async def apply(ctx):
+    read = ctx["{upstream}:read"]
+    async def twice():
+        return 2 * await read()
+    ctx.provide("read", twice)
+""",
+                upstream,
+                dependencies={"plugins": {upstream: "*"}},
+            )
+
+        def publish(value):
+            self.store("source", f"async def read(): return {value}\ndef apply(ctx): ctx.provide('read', read)")
+
+        publish(3)
+        consumer("middle", "source")
+        consumer("target", "middle")
+        self.store("ignored", "raise AssertionError()")
+        async with ServiceProject(self.path / "target") as project:
+            self.assertEqual(project.changed, ("source", "middle", "target"))
+            self.assertEqual(await project.call("read"), 12)
+            publish(4)
+            self.assertEqual(await project.reload(), ("source",))
+            self.assertEqual(await project.call("read"), 16)
+        self.assertTrue(project.manager.ctx.closed)
+
     async def test_revocation_before_delivery_discards_result_even_after_regrant(self):
         from unittest.mock import patch
 
@@ -744,6 +776,27 @@ def apply(ctx):
         await self.manager.aclose()
         self.assertCountEqual(log, ["start app", "start other"])
 
+    async def test_confined_source_checks_opened_windows_path_before_reading(self):
+        import os
+        from unittest.mock import patch
+
+        from drifox_zero.loaders import _source_file
+
+        if os.name != "nt":
+            self.skipTest("仅 Windows 通过已打开的句柄核对路径")
+        entry = self.store("sample", "async def apply(ctx): pass").resolve()
+        with patch.object(Path, "resolve", side_effect=AssertionError("普通盘符不应再次打开路径")):
+            self.assertEqual(_source_file.read_source(entry, 100, confined=True), entry.read_bytes())
+
+        def redirected(handle, output, capacity, flags):
+            output.value = "\\\\?\\" + str(entry.with_name("different.py"))
+            return len(output.value)
+
+        with patch.object(_source_file, "_final_path", redirected), patch.object(os, "read") as read:
+            with self.assertRaises(PermissionError):
+                _source_file.read_source(entry, 100, confined=True)
+            read.assert_not_called()
+
     async def test_portable_read_retries_short_reads_and_closes_handles(self):
         import os
         from unittest.mock import patch
@@ -761,6 +814,9 @@ def apply(ctx):
         with patch.object(os, "O_NOFOLLOW_ANY", 0, create=True), patch.object(os, "read", short_read):
             self.assertEqual(read_source(entry, 100, confined=True), entry.read_bytes())
             self.assertEqual(read_source(entry, 5, confined=True), entry.read_bytes()[:5])
+            previous = len(descriptors)
+            self.assertEqual(read_source(entry), entry.read_bytes())
+            self.assertEqual(len(descriptors), previous + 1)
             previous = len(descriptors)
             # 非受限入口也应按小文件大小读取，短读仍补齐到上限或文件尾。
             self.assertEqual(read_source(entry, 2 * 1024 * 1024), entry.read_bytes())

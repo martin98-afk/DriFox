@@ -318,3 +318,43 @@ def test_cold_open_feedback_waits_for_content_and_cancels(popup, monkeypatch, qt
             popup._open_timer.start(1)
             qtbot.waitUntil(lambda: popup._reveal_progress == 1)
         assert popup._loading_hint is None and not popup._open_timer.isActive()
+
+
+@pytest.mark.parametrize("measured_first", [True, False])
+def test_measured_picker_waits_for_painted_frame(popup, qtbot, monkeypatch, measured_first):
+    """高度回报、慢帧提示可能以任意顺序到达。空帧不能揭开底栏。"""
+    from PyQt5.QtGui import QImage
+
+    class View(picker.QWidget):
+        framePresented = picker.pyqtSignal()
+
+    monkeypatch.setattr(picker.ModelSelectorCardContent, "showEvent", lambda self, event: None)
+    card = popup.content
+    view = card._view = View(card)
+    view.resize(320, 220)
+    scale = view.devicePixelRatioF()
+    image = view._image = QImage(round(320 * scale), round(220 * scale), QImage.Format_ARGB32)
+    image.fill(0)
+    for cancel in (True, False):
+        card._web_height = 0
+        popup.show_at()
+        if measured_first:
+            card._on_web_height(220)
+        popup._open_timer.start(1)
+        qtbot.waitUntil(lambda: popup._loading_hint is not None or popup._reveal_progress > 0)
+        assert popup._loading_hint is not None and popup._loading_hint.isVisible()
+        if not measured_first:
+            card._on_web_height(220)
+            assert popup._open_timer.interval() == 1200
+        view.framePresented.emit()
+        assert popup._reveal_progress == 0 and popup._waiting_frame
+        if cancel:
+            qtbot.keyClick(popup, picker.Qt.Key_Escape)
+            assert popup.isHidden()
+            view.framePresented.emit()
+            assert popup._reveal_progress == 0
+        else:
+            image.setPixel(image.width() // 2, image.height() - 1, 0xFFFFFFFF)
+            view.framePresented.emit()
+            qtbot.waitUntil(lambda: popup._reveal_progress == 1)
+        assert not popup._waiting_frame and not popup._open_timer.isActive() and popup._loading_hint is None

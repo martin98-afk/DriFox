@@ -49,6 +49,25 @@ def _visible(card):
     )
 
 
+def test_row_offsets_match_full_layout_after_out_of_order_measurements():
+    from bisect import bisect_right
+    from itertools import accumulate
+
+    offsets = import_module("plugins.share-history.ui.record_viewport")._RowOffsets(1025, 100)
+    sizes = [100] * 1025
+    for row, delta in [(1024, 17), (0, -20), (512, 81), (32, -40), (511, 20), (0, 3)]:
+        sizes[row] += delta
+        offsets.add(row, delta)
+        expected = list(accumulate(sizes, initial=6))
+        assert list(offsets) == expected
+        assert offsets[-1] == expected[-1]
+        for pixel in (0, expected[row] - 1, expected[row], expected[-1]):
+            assert bisect_right(offsets, pixel) == bisect_right(expected, pixel)
+    for invalid in (-1, 1025):
+        with pytest.raises(IndexError):
+            offsets.add(invalid, 10)
+
+
 def test_jump_resize_and_search(history, qtbot, qapp):
     card = history
     bar = card._scroll.verticalScrollBar()
@@ -103,6 +122,49 @@ def test_recycled_row_stops_motion_and_retheme(history, monkeypatch, qapp):
     monkeypatch.setattr(ui.Animations, "motion_enabled", lambda: False)
     QApplication.sendEvent(row, QEvent(QEvent.Enter))
     assert row._hover == 1 and not motion.state()
+
+
+def test_find_and_copy_local_file_after_reuse(history, monkeypatch, qtbot, qapp, tmp_path):
+    clipboard = Mock()
+    monkeypatch.setattr(ui.QApplication, "clipboard", lambda: clipboard)
+    monkeypatch.setattr(ui.InfoBar, "success", Mock())
+    monkeypatch.setattr(ui.InfoBar, "warning", Mock())
+    paths = [tmp_path / (("同名访谈笔记" * 7) + suffix + ".json") for suffix in ("初稿", "终稿")]
+    records = _records(2)
+    for record, path in zip(records, paths, strict=True):
+        write_text_keep_eol(path, "{}")
+        record.update(title="同一场访谈", file_path=str(path))
+    history.resize(320, 584)
+    history._on_records_loaded(records)
+    qapp.processEvents()
+    first, last = _visible(history)
+    for row, path in zip((first, last), paths, strict=True):
+        assert row._filename.text().endswith(".json") and row._filename.text() != path.name
+        assert row._filename.toolTip() == str(path)
+        assert row._filename.geometry().right() < row._path_btn.x()
+        assert row._delete_btn.geometry().right() < row.width()
+        assert row._open_btn.text() == "定位"
+    history._search_input.setText("终稿 " + records[1]["upload_url"])
+    qapp.processEvents()
+    assert _visible(history) == [last] and history._status_lb.text() == "1 / 2"
+    qtbot.mouseClick(last._path_btn, Qt.LeftButton)
+    clipboard.setText.assert_called_once_with(str(paths[1]))
+
+    # 复用后复制新记录的路径。文件在页面显示期间移走时不可把旧路径写入剪贴板。
+    item = ui._RecordItem(records[0])
+    qtbot.addWidget(item)
+    assert item.try_reuse(records[1])
+    item.show()
+    assert item._filename.accessibleName() == paths[1].name
+    assert paths[1].name in item._open_btn.accessibleName()
+    clipboard.reset_mock()
+    qtbot.mouseClick(item._path_btn, Qt.LeftButton)
+    clipboard.setText.assert_called_once_with(str(paths[1]))
+    paths[1].rename(tmp_path / "已移动.json")
+    qtbot.mouseClick(item._path_btn, Qt.LeftButton)
+    clipboard.setText.assert_called_once()
+    qtbot.waitUntil(lambda: item._path_btn.isHidden() and item._download_btn.isVisible())
+    ui.InfoBar.warning.assert_called_once()
 
 
 def test_download_survives_filter_and_refresh(history, monkeypatch, qtbot, tmp_path):
@@ -272,3 +334,63 @@ def test_search_entire_share_history_and_clear_scope(qtbot, tmp_path, monkeypatc
     card._clear_btn.click()
     assert db.get_records() == [] and not card._clear_btn.isEnabled()
     ui.InfoBar.success.assert_called_once()
+
+
+def test_duplicate_downloads_leave_original_and_each_other_intact(qtbot, tmp_path, monkeypatch):
+    from io import BytesIO
+    from pathlib import Path
+    from urllib import request
+
+    root = tmp_path / "sessions"
+    root.mkdir()
+    existing = root / "项目复盘.json"
+    write_text_keep_eol(existing, "本地原件")
+    monkeypatch.setattr(ui, "get_share_dir", lambda: tmp_path)
+    monkeypatch.setattr(ui, "update_record_file_path", Mock())
+    monkeypatch.setattr(ui.InfoBar, "success", Mock())
+    monkeypatch.setattr(request, "urlopen", lambda req, timeout: BytesIO(req.full_url.encode()))
+    items = [ui._RecordItem(dict(record, title="项目复盘")) for record in _records(2)]
+    for item in items:
+        qtbot.addWidget(item)
+        item.show()
+        qtbot.mouseClick(item._download_btn, Qt.LeftButton)
+    qtbot.waitUntil(lambda: all(item._open_btn is not None for item in items))
+    assert existing.read_text() == "本地原件"
+    assert len(set(root.glob("*.json"))) == 3
+    for item in items:
+        assert Path(item._record["file_path"]).read_text() == item._record["upload_url"]
+
+
+@pytest.mark.parametrize("linked", [True, False])
+def test_open_after_file_moved_offers_recovery(qtbot, tmp_path, monkeypatch, linked):
+    path = tmp_path / "项目复盘.json"
+    write_text_keep_eol(path, "临时")
+    record = dict(_records(1)[0], file_path=str(path))
+    if not linked:
+        record["upload_url"] = ""
+    item = ui._RecordItem(record)
+    qtbot.addWidget(item)
+    monkeypatch.setattr(ui.InfoBar, "warning", Mock())
+    item.show()
+    path.unlink()
+    qtbot.mouseClick(item._open_btn, Qt.LeftButton)
+    assert item._open_btn is None
+    ui.InfoBar.warning.assert_called_once()
+    if linked:
+        assert item._download_btn.isEnabled() and item._import_btn.isEnabled()
+    else:
+        assert item._missing_btn.isEnabled() is False and item._import_btn is None
+
+
+def test_unavailable_download_folder_keeps_retry_and_import(qtbot, tmp_path, monkeypatch):
+    item = ui._RecordItem(_records(1)[0])
+    qtbot.addWidget(item)
+    write_text_keep_eol(tmp_path / "sessions", "已有文件")
+    monkeypatch.setattr(ui, "get_share_dir", lambda: tmp_path)
+    monkeypatch.setattr(ui.InfoBar, "error", Mock())
+    item.show()
+    qtbot.mouseClick(item._download_btn, Qt.LeftButton)
+    ui.InfoBar.error.assert_called_once()
+    assert item._download_btn.isEnabled() and item._download_btn.text() == "重试"
+    assert item._import_btn.isEnabled() and item._download_worker is None
+    assert (tmp_path / "sessions").read_text() == "已有文件"

@@ -15,7 +15,6 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import os
-import subprocess
 import sys
 import threading
 import time
@@ -42,6 +41,20 @@ def get_lsp_manager() -> "LspManager":
     if _lsp_manager_instance is None:
         _lsp_manager_instance = LspManager()
     return _lsp_manager_instance
+
+
+async def _diagnostic_output(args, timeout):
+    """CLI 回退同样持有子进程。超时和退出取消都要结束进程并取回退出码。"""
+    from ..toolkit.child_process import attach_job, launch_options, reap_server
+
+    proc = await asyncio.create_subprocess_exec(
+        *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, **launch_options()
+    )
+    job = attach_job(proc.pid)
+    try:
+        return await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    finally:
+        await reap_server(proc, job)
 
 
 class LspManager:
@@ -75,6 +88,7 @@ class LspManager:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._loop_thread: Optional[threading.Thread] = None
         self._loop_ready = threading.Event()
+        self._stopping = False
 
     # ── 事件循环管理 ──────────────────────────────────────────
 
@@ -172,9 +186,60 @@ class LspManager:
 
     # ── 生命周期 ──────────────────────────────────────────────
 
+    @staticmethod
+    def _pending_key(config: LspServerConfig) -> str:
+        from ..execution import mcp_lsp_safety as safety
+
+        args = [config.command, *(config.args or [])]
+        key = safety.server_key("lsp", config.plugin_name, config.name, safety.config_hash(config.command, args))
+        if safety.is_session_denied(key) or not safety.is_pending_confirm_by_key(key):
+            return ""
+        return key
+
+    def server_status(self) -> list[dict]:
+        """只返回供设置页展示的值，客户端与工作线程留在工具插件。"""
+        result = []
+        for name, client in tuple(self._clients.items()):
+            config = client.config
+            try:
+                installed = bool(client.is_command_available())
+            except Exception:
+                installed = False
+            result.append({
+                "name": name,
+                "extensions": tuple(config.extension_to_language or ()),
+                "installed": installed,
+                "running": bool(client.is_running),
+                "can_install": bool(config.install_hint),
+                "pending_key": self._pending_key(config),
+            })
+        return result
+
+    def install_hint(self, name: str) -> str:
+        client = self._clients.get(name)
+        return str(client.config.install_hint or "") if client else ""
+
+    def approve_pending(self, key: str) -> bool:
+        """只接受当前配置的待确认项。热更新换了命令时旧页面不能放行新进程。"""
+        from ..execution import mcp_lsp_safety
+
+        if not key or self._stopping:
+            return False
+        for client in tuple(self._clients.values()):
+            if self._pending_key(client.config) != key:
+                continue
+            mcp_lsp_safety.confirm_by_key(key, allow=True)
+            loop = self._loop
+            if loop is not None and loop.is_running():
+                asyncio.run_coroutine_threadsafe(self._ensure_started(client), loop)
+            return True
+        return False
+
     async def start_all(self) -> None:
         """启动所有已注册的 LSP 服务器（必须在持久 loop 中调用）"""
-        for name, client in self._clients.items():
+        for name, client in list(self._clients.items()):
+            if self._stopping:
+                return
             success = await client.start()
             if success:
                 logger.info(f"[LspManager] ✅ {name} 已启动")
@@ -190,9 +255,23 @@ class LspManager:
         logger.debug("[LspManager] start_all 已提交到后台事件循环")
 
     async def stop_all(self) -> None:
-        for client in self._clients.values():
-            await client.stop()
-        logger.info("[LspManager] 所有 LSP 服务器已停止")
+        clients = list(self._clients.items())
+        results = await asyncio.gather(*(client.stop() for _, client in clients), return_exceptions=True)
+        for (name, _), result in zip(clients, results):
+            if isinstance(result, BaseException):
+                logger.warning(f"[LspManager] 回收 {name} 失败: {result}")
+
+    async def _shutdown_clients(self) -> None:
+        self._stopping = True
+        await self.stop_all()
+        # 专属事件循环内可能还有热卸载摘除的进程，以及等待 initialize 的请求。
+        pending = asyncio.all_tasks() - {asyncio.current_task()}
+        if pending:
+            _, pending = await asyncio.wait(pending, timeout=0.05)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.wait(pending, timeout=1.5)
 
     def shutdown(self) -> None:
         """H3：显式关闭持久事件循环线程（插件热重载 / 应用退出调用）。
@@ -203,8 +282,8 @@ class LspManager:
         if loop is None:
             return
         try:
-            future = asyncio.run_coroutine_threadsafe(self.stop_all(), loop)
-            future.result(timeout=10)
+            future = asyncio.run_coroutine_threadsafe(self._shutdown_clients(), loop)
+            future.result(timeout=3)
         except Exception as e:
             logger.warning(f"[LspManager] shutdown 停止客户端异常: {e}")
         try:
@@ -221,6 +300,7 @@ class LspManager:
                 pass
         self._loop = None
         self._initialized = False
+        self._stopping = False
 
     # ── 增量热重载 ───────────────────────────────────────────
 
@@ -308,6 +388,8 @@ class LspManager:
         return len(to_remove)
 
     async def _ensure_started(self, client: LspClient) -> bool:
+        if self._stopping:
+            return False
         if client.is_running:
             return True
         return await client.start()
@@ -466,7 +548,6 @@ class LspManager:
         系统插件的 CLI fallback → 内置源 → proceed；用户插件的 → need_confirm
         （用户可在 LSP 设置卡确认一次）。不传/空串 → 非内置，会被拦。
         """
-        import asyncio.subprocess
 
         from ..execution.mcp_lsp_safety import gate_server_launch
 
@@ -479,17 +560,8 @@ class LspManager:
         ):
             return None, "", False, "CLI 启动被安全门禁拦截"
 
-        subprocess_kwargs = {}
-        if sys.platform == "win32":
-            subprocess_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *args,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                **subprocess_kwargs,
-            )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            stdout, stderr = await _diagnostic_output(args, timeout)
         except asyncio.TimeoutError:
             return None, "", True, ""
         except Exception as e:
@@ -508,7 +580,6 @@ class LspManager:
     @staticmethod
     async def _raw_cli_diagnostics(file_path: str, args: list, source_path: str = "") -> Optional[str]:
         """通用 CLI 调用 + 原始 stdout 返回（不解析）。"""
-        import asyncio.subprocess
 
         from ..execution.mcp_lsp_safety import gate_server_launch
 
@@ -521,17 +592,8 @@ class LspManager:
         ):
             return "[CLI] 启动被安全门禁拦截"
 
-        subprocess_kwargs = {}
-        if sys.platform == "win32":
-            subprocess_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *args,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                **subprocess_kwargs,
-            )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=30.0)
+            stdout, stderr = await _diagnostic_output(args, 30.0)
         except asyncio.TimeoutError:
             return "(CLI 超时 30s)"
         except Exception as e:
@@ -548,7 +610,6 @@ class LspManager:
 
         file.ts(2,7): error TS2322: Type 'string' is not assignable to type 'number'.
         """
-        import asyncio.subprocess
         import re
 
         from ..execution.mcp_lsp_safety import gate_server_launch
@@ -562,17 +623,8 @@ class LspManager:
         ):
             return "[CLI] 启动被安全门禁拦截"
 
-        subprocess_kwargs = {}
-        if sys.platform == "win32":
-            subprocess_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *args,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                **subprocess_kwargs,
-            )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=30.0)
+            stdout, stderr = await _diagnostic_output(args, 30.0)
         except asyncio.TimeoutError:
             return "(tsc CLI 超时 30s)"
         except Exception as e:

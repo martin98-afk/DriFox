@@ -4,8 +4,10 @@
 输入历史镜像/落账、历史模式附件恢复、附件登记与芯片重建、用户文本与多模态
 附件组装（`image_path_to_data_uri` 已抽到 helpers）。
 """
+
 from __future__ import annotations
 
+import ntpath
 import os
 import re
 import threading
@@ -15,16 +17,70 @@ from typing import Optional
 import orjson as json
 from loguru import logger
 from PyQt5.QtCore import QTimer, Qt
+from PyQt5.QtGui import QCursor
+from PyQt5.QtWidgets import QLayout, QSizePolicy, QSpacerItem, QWidget
 
+from ...utils.motion import Animations
+from ..file_drop import handle_file_drag
 from ..bottom_input_area import (
     AttachmentChip,
     AttachmentOverflowChip,
+    _mention_basename,
+    placeholder_matches,
     strip_placeholders,
 )
-from .helpers import image_path_to_data_uri as _image_path_to_data_uri
+from .helpers import image_path_to_data_uri as _image_path_to_data_uri, persist_original_attachment
+
+
+def _expand_file_references(text: str, paths: list[str]) -> tuple[str, list[str]]:
+    """按正文顺序一次展开，同名文件依附件顺序消耗。保留正文和路径间的边界。"""
+    if "[[" not in text:
+        return text, paths
+    queues: dict[str, list[str]] = {}
+    referenced = set()
+    for path in paths:
+        name = _mention_basename(path)
+        if "\\" in name and f"[[{name}]]" not in text:
+            # 相对的 Windows 路径可以来自旧历史。本机合法反斜线文件名仍优先按原样命中。
+            name = ntpath.basename(name)
+        # 带右方括号的文件名不属于通用占位符语法，仍按完整字面量匹配。
+        if "]" in name:
+            token = f"[[{name}]]"
+            if token in text:
+                text = text.replace(token, f" {path} ", 1)
+                referenced.add(path)
+        else:
+            queues.setdefault(name, []).append(path)
+    for queue in queues.values():
+        queue.reverse()
+    parts, pos = [], 0
+    for match in placeholder_matches(text):
+        parts.append(text[pos : match.start()])
+        if queue := queues.get(match[1]):
+            path = queue.pop()
+            parts.append(f" {path} ")
+            referenced.add(path)
+        pos = match.end()
+    parts.append(text[pos:])
+    return "".join(parts), [path for path in paths if path not in referenced]
+
+
+class _PageGap(QSpacerItem):
+    """末页空位只参与排版，不创建控件，也不加入附件和焦点序列。"""
+
+    def __init__(self):
+        super().__init__(*AttachmentChip._MEDIA_SIZE, QSizePolicy.Fixed, QSizePolicy.Fixed)
+
+    def isEmpty(self):
+        # FlowLayout 默认忽略空的布局项，分页空位需要保留完整的一格。
+        return False
 
 
 class AttachmentInputMixin:
+    _MAX_VISIBLE_CHIPS: int
+    _attachments: list[str]
+    _attach_container: QWidget
+    _attach_layout: QLayout
 
     def _load_input_history(self, retry: int = 0):
         """从数据库加载输入历史到输入框
@@ -96,7 +152,17 @@ class AttachmentInputMixin:
                 if history is None:
                     return
                 cache = list(history)
+            refs = []
+            if isinstance(getattr(self.input_area, "_session_refs", None), list):
+                refs = self.input_area.session_references(text.strip())
             merged = self._merge_input_history_cache(cache, text, attachments)
+            if (
+                merged is cache and cache and isinstance(cache[0], dict)
+                and (cache[0].get("_session_refs") or []) != refs
+            ):
+                merged = [{"text": text.strip(), "attachments": list(attachments or [])}, *cache[:49]]
+            if refs:
+                merged[0]["_session_refs"] = refs
             self._input_history_cache = merged
             self.input_area.load_history(merged)
             if store:
@@ -108,7 +174,10 @@ class AttachmentInputMixin:
                 def _bg_record():
                     try:
                         with lock:
-                            store.add_input_history(text, attachments)
+                            if refs:
+                                store.add_input_history(text, attachments, session_refs=refs)
+                            else:
+                                store.add_input_history(text, attachments)
                     except Exception as e:
                         logger.warning(f"[InputHistory] 后台落账失败: {e}")
 
@@ -121,13 +190,10 @@ class AttachmentInputMixin:
         self._history_working_attachments = self._attachments.copy()
 
     def _on_history_attachments_restored(self, paths: list):
-        """历史浏览模式切换条目 — 恢复对应的附件芯片
-
-        在历史模式中切换条目时，清理当前所有附件芯片，
-        然后根据历史条目保存的路径列表重建 AttachmentChip。
-        """
-        self._clear_attachments()
-        self._add_attachments([p for p in paths or [] if os.path.exists(p)])
+        """回看时直接切换到目标附件，避免先清空再显示的闪动和重复解码。"""
+        self._attachments[:] = [p for p in dict.fromkeys(paths or []) if p and os.path.exists(p)]
+        self._attachment_page = 0
+        self._sync_input_draft_attachments()
         self._rebuild_attachment_chips()
         if self.input_area._history_index >= 0:
             self._restore_missing_file_mentions()
@@ -137,8 +203,41 @@ class AttachmentInputMixin:
         self._on_history_attachments_restored(self._history_working_attachments)
         # working line 经 toPlainText() 保存时胶囊已展开成 [[basename]]，
         # setPlainText 回填后需依进入时保存的附件路径把占位符转回胶囊
-        self.input_area.convert_placeholders_to_mentions(self._history_working_attachments)
+        refs = getattr(self.input_area, "_history_working_refs", None)
+        if refs:
+            self.input_area.convert_placeholders_to_mentions(self._history_working_attachments, refs)
+        else:
+            self.input_area.convert_placeholders_to_mentions(self._history_working_attachments)
         self._restore_missing_file_mentions()
+
+    def _handle_attachment_drag(self, obj, event) -> bool:
+        """对话列（含限宽留白）、消息和输入卡共用一个附件投放区。"""
+        edit = self.__dict__.get("input_area")
+        if edit is None or not edit.isVisible() or not edit.isEnabled() or edit.isReadOnly():
+            return False
+        window = self.window()
+        area = getattr(window, "_chat_wrapper", self)
+        viewport = edit.viewport()
+        if obj not in (area, self.chat_container, self._input_card, self._attach_container, edit, viewport):
+            return False
+        # 设置或全页插件切入时，动画下层的对话可能仍报告可见。
+        stack = getattr(window, "_content_stack", None)
+        if (stack is not None and stack.currentIndex() != 0) or not self._is_tab_active():
+            return False
+
+        def attach(paths):
+            # 在正文里按落点插入，其他位置沿用光标并保留草稿选区的文字。
+            if obj is viewport:
+                edit.setTextCursor(edit.cursorForPosition(event.pos()))
+            else:
+                cursor = edit.textCursor()
+                if cursor.hasSelection():
+                    cursor.setPosition(cursor.selectionEnd())
+                    edit.setTextCursor(cursor)
+            self._on_files_dropped(paths)
+            edit.setFocus(Qt.OtherFocusReason)
+
+        return handle_file_drag(area, event, attach)
 
     def _on_files_dropped(self, paths: list[str]):
         """输入框内部动作已完成排版；外部拖放及插件引用在这里补一次插入。"""
@@ -156,6 +255,7 @@ class AttachmentInputMixin:
     def _refresh_attachment_presentation(self):
         """在线升级时，保留原输入控件与正文，只迁移旧附件的表现形式。"""
         from ..attachment_media import is_media
+
         edit = self.input_area
         for path in self._attachments:
             if is_media(path):
@@ -170,9 +270,13 @@ class AttachmentInputMixin:
 
     def _restore_inline_files(self, paths):
         from ..attachment_media import is_media
+
+        files = [p for p in paths if not is_media(p)]
+        if not files:
+            return
         edit = self.input_area
         present = set(edit.inline_file_paths())
-        missing = [p for p in paths if not is_media(p) and p not in present]
+        missing = [p for p in files if p not in present]
         if missing:
             from PyQt5.QtGui import QTextCursor
 
@@ -182,6 +286,7 @@ class AttachmentInputMixin:
     def _on_media_restored(self, old, paths):
         """按媒体顺序回放撤销，普通胶囊由文档自己的撤销链路同步。"""
         from ..attachment_media import is_media
+
         if old == paths:
             return
         self._attachments[:] = [p for p in self._attachments if not is_media(p)] + paths
@@ -259,6 +364,8 @@ class AttachmentInputMixin:
 
     def _clear_attachment_chips(self):
         """移除附件栏中所有 chip widget（不动 self._attachments）"""
+        if turn := self.__dict__.get("_attachment_turn"):
+            turn.hide()
         while self._attach_layout.count():
             item = self._attach_layout.takeAt(0)
             widget = item.widget() if item else None
@@ -295,6 +402,9 @@ class AttachmentInputMixin:
         chip.removed.connect(self._remove_attachment)
         chip.imagePreviewRequested.connect(self._preview_input_image, Qt.QueuedConnection)
         self._attach_layout.addWidget(chip)
+        # addWidget 默认下一拍才 show，FlowLayout 会把这段时间的整排新图当成空行。
+        if self._attach_container.isVisible():
+            chip.show()
 
     def _rendered_chips(self):
         """当前已渲染的（路径序列, 溢出 chip）
@@ -315,16 +425,40 @@ class AttachmentInputMixin:
         return paths, overflow_chip
 
     def _next_attachment_page(self):
-        from ..attachment_media import is_media
-        size = self._MAX_VISIBLE_CHIPS
-        pages = max(1, (sum(map(is_media, self._attachments)) + size - 1) // size)
-        self._attachment_page = (self._attachment_page + 1) % pages
-        self._rebuild_attachment_chips()
+        self._turn_attachment_page(1)
 
-    def _rebuild_attachment_chips(self):
-        """每页最多显示 12 项。分页只改变展示，发送顺序仍由 _attachments 决定。"""
+    def _previous_attachment_page(self):
+        self._turn_attachment_page(-1)
+
+    def _turn_attachment_page(self, direction):
         from ..attachment_media import is_media
-        media = [p for p in self._attachments if is_media(p)]
+        from ..attachment_preview import AttachmentPageTurn
+
+        size = self._MAX_VISIBLE_CHIPS
+        media = [path for path in self._attachments if is_media(path)]
+        pages = (len(media) + size - 1) // size
+        if pages < 2:
+            return
+        turn = self.__dict__.get("_attachment_turn")
+        frames = []
+        if self._attach_container.isVisible() and Animations.motion_enabled():
+            if turn is None:
+                turn = self._attachment_turn = AttachmentPageTurn(self._attach_container)
+            # 只让图片随上一页移出，关闭按钮和悬停框不能烘进转场。
+            for chip in self._attach_container.findChildren(AttachmentChip):
+                chip.sync_media_hover(False)
+            frames = turn.capture(self._attach_layout)
+        self._attachment_page = (self._attachment_page + direction) % pages
+        self._rebuild_attachment_chips(media=media)
+        if turn is not None and frames:
+            turn.play(frames, direction)
+
+    def _rebuild_attachment_chips(self, *, media=None):
+        """按窗口约定限制每页项数。分页只改变展示，发送顺序仍由 _attachments 决定。"""
+        from ..attachment_media import is_media
+
+        if media is None:
+            media = [p for p in self._attachments if is_media(p)]
         edit = self.__dict__.get("input_area")
         if edit is not None:
             edit._media_restored = self._on_media_restored
@@ -334,13 +468,28 @@ class AttachmentInputMixin:
         page = self._attachment_page = min(getattr(self, "_attachment_page", 0), pages - 1)
         visible = media[page * size : (page + 1) * size]
         rendered, overflow_chip = self._rendered_chips()
+        # 同一路径可能已被新文件覆盖。只在回填时核对当前页的文件版本，
+        # 正常打字、附件增删和翻页不增加 stat 调用。
+        if rendered and (
+            self.__dict__.get("_restoring_input_draft") or getattr(edit, "_setting_history_text", False)
+        ):
+            for i in range(self._attach_layout.count()):
+                chip = self._attach_layout.itemAt(i).widget()
+                if isinstance(chip, AttachmentChip) and chip.filepath in visible and chip._preview is not None:
+                    chip._preview.refresh()
         if rendered != visible or (overflow_chip and pages == 1):
+            if turn := self.__dict__.get("_attachment_turn"):
+                turn.hide()
             # 仅摘下布局项。保留仍在本页的控件、焦点和正在解码的缩略图。
             kept = {}
             more = None
             while self._attach_layout.count():
                 item = self._attach_layout.takeAt(0)
+                if item is None:
+                    break
                 chip = item.widget()
+                if chip is None:
+                    continue
                 if chip is overflow_chip and pages > 1:
                     more = item
                 elif isinstance(chip, AttachmentChip) and chip.filepath in visible:
@@ -355,15 +504,26 @@ class AttachmentInputMixin:
                     self._attach_layout.addItem(kept.pop(path))
                 else:
                     self._render_attachment_chip(path)
+            if pages > 1:
+                for _ in range(size - len(visible)):
+                    self._attach_layout.addItem(_PageGap())
             if more is not None:
                 self._attach_layout.addItem(more)
         if pages > 1:
             if overflow_chip is None:
                 overflow_chip = AttachmentOverflowChip(total - size, total, self._attach_container)
                 overflow_chip.activated.connect(self._next_attachment_page)
+                overflow_chip.previous.connect(self._previous_attachment_page)
                 self._attach_layout.addWidget(overflow_chip)
             overflow_chip.set_counts(total - size, total, page, pages)
-        self._attach_container.setVisible(bool(total))
+        tray = self._attach_container
+        tray.setVisible(bool(total))
+        if rendered != visible and tray.isVisible():
+            # 先完成补位，再按屏幕上的实际鼠标位置命中。无需等待下一次鼠标移动。
+            self._attach_layout.activate()
+            hit = tray.childAt(tray.mapFromGlobal(QCursor.pos()))
+            for chip in tray.findChildren(AttachmentChip):
+                chip.sync_media_hover(hit is chip or (hit is not None and chip.isAncestorOf(hit)))
 
     def _replace_image_attachment(self, old: str, new: str):
         if old in self._attachments:
@@ -374,6 +534,7 @@ class AttachmentInputMixin:
     def _remove_attachment(self, path: str):
         """移除指定附件（点 chip 的 × 触发）"""
         from ..attachment_media import is_media
+
         if path not in self._attachments:
             return
         if is_media(path):
@@ -383,7 +544,7 @@ class AttachmentInputMixin:
         self._rebuild_attachment_chips()
         # 同步清理正文里的引用：inline 胶囊优先，兼容遗留的 [[basename]] 字面文本
         if not is_media(path) and not self.input_area.remove_mention_objects(path):
-            self.input_area.remove_placeholder(os.path.basename(path))
+            self.input_area.remove_placeholder(_mention_basename(path))
 
     def _on_attachments_removed_from_text(self, names: list):
         """正文里的 [[basename]] 被删除 → 同步移除附件栏对应的 chip
@@ -395,6 +556,7 @@ class AttachmentInputMixin:
         删附件 → 删正文引用；删正文引用 → 删附件。
         """
         from ..attachment_media import is_media
+
         if not self._attachments:
             return
         # 同名文件和同标题上下文要保留仍在文档中的那一份。
@@ -403,7 +565,7 @@ class AttachmentInputMixin:
         present = set(edit.inline_file_paths()) if edit is not None else set()
         kept = []
         for path in self._attachments:
-            name = os.path.basename(path)
+            name = _mention_basename(path)
             if pending[name] and not is_media(path) and path not in present:
                 pending[name] -= 1
             else:
@@ -441,6 +603,7 @@ class AttachmentInputMixin:
     def _prepare_attachments(self, text, paths, supports_vision):
         """正文只展开需要按路径读取的文件，媒体原路径仅保留在本地元数据。"""
         from ..attachment_media import is_media
+
         media = [p for p in paths if is_media(p)] if supports_vision else []
         if not media:
             return self._build_user_text_with_attachments(text, paths), []
@@ -463,8 +626,6 @@ class AttachmentInputMixin:
             return strip_placeholders(user_text).replace("  ", " ").strip()
 
         # 引用正文最后拼入，避免网页里的 [[...]]、代码缩进被占位符清理误改。
-        import ntpath
-
         from ...utils.input_context import read_context
 
         contexts, files = [], []
@@ -474,32 +635,10 @@ class AttachmentInputMixin:
                 files.append(path)
             else:
                 contexts.append(context)
-        attachments = files
-
-        # 第一轮：替换文本中出现的 [[basename]] 占位符
-        # 同名文件使用 count=1 左到右逐次替换，每个附件占一个 [[basename]]
-        # 路径前后各补一个空格：占位符可能与 @提及胶囊（展开为 "@名字"）或中文
-        # 正文紧邻，直接替换会产生 "@空D:\..." 这类 mention 与路径粘连的不可读
-        # 文本（提及语义与路径边界双双失效，2026-09-16 回溯发送乱码根因）。
-        referenced = set()
-        for p in attachments:
-            # 历史记录可能来自 Windows，ntpath 同时支持两种路径分隔符。
-            basename = ntpath.basename(p)
-            placeholder = f"[[{basename}]]"
-            if placeholder in user_text:
-                user_text = user_text.replace(placeholder, f" {p} ", 1)
-                referenced.add(p)
-
-        # 第二轮：未在文本中引用的附件拼到末尾
-        remaining = [p for p in attachments if p not in referenced]
+        user_text, remaining = _expand_file_references(user_text, files)
         if remaining:
-            parts = [user_text.rstrip()]
-            for p in remaining:
-                parts.append(p)
-            user_text = "\n".join(parts)
+            user_text = "\n".join([user_text.rstrip(), *remaining])
 
-        # 第三轮：清除残留的 [[xxx]] 占位符（不匹配任何附件）
-        user_text = strip_placeholders(user_text)
         # 压缩占位符替换/清除产生的连续水平空白（保留换行，路径多行结构不动）
         user_text = re.sub(r"[^\S\n]{2,}", " ", user_text).strip()
 
@@ -507,23 +646,19 @@ class AttachmentInputMixin:
             return "\n\n".join(part for part in (user_text, *contexts) if part)
         return user_text
 
-    def _encode_image_attachments_to_multimodal(self, user_text: str, image_paths: list, model_name: str) -> list | None:
+    def _encode_image_attachments_to_multimodal(
+        self, user_text: str, image_paths: list, model_name: str, *, session_id: str = ""
+    ) -> list | None:
         """把图片附件编码为 OpenAI multimodal 格式的 user content
 
-        同步执行，但只在 _on_send_clicked 的 QTimer 推迟闭包内调用，
-        此时 UI 已渲染、用户看到"等待 AI"状态，不会感知主线程短暂阻塞。
-
-        [A2] 图片不再 base64 常驻 content：读原图 → data URI → 立即走
-        _persist_vision_image_blocks_impl 单块路径落盘（sha1 去重 + 原子写），
-        content 直接构造 type=image_ref 引用块。data URI 只在本函数栈内瞬态
-        存在（persist 失败时降级保留原 image_url 块，行为同旧版）；发送时由
-        _materialize_for_send 物化、出口 revoke 还原。
+        普通发送由编码线程调用，插话可能在主线程执行。无需转码的本地图片直接
+        分块保存为 image_ref。其余媒体沿用 URI 编码路径，落盘失败时保留 image_url。
 
         Returns:
             multimodal content 列表（[text, image_url|image_ref, ...]），
             或 None（编码失败/无图片）。
         """
-        sid = getattr(self, "_current_session_id", "") or ""
+        sid = session_id or getattr(self, "_current_session_id", "") or ""
         image_blocks = []
         from ..attachment_media import extra_media_uris, is_video
         from ...dependencies import constants
@@ -531,6 +666,10 @@ class AttachmentInputMixin:
         # 普通图片优先，保持回看时图片落盘副本与本地路径一一对应。
         for img_path in sorted(image_paths, key=is_video):
             if os.path.splitext(img_path)[1].lower() in constants.IMAGE_EXTENSIONS:
+                original = persist_original_attachment(img_path, sid)
+                if original is not None:
+                    image_blocks.append(original)
+                    continue
                 uri = _image_path_to_data_uri(img_path)
                 uris = [uri] if uri else []
             else:

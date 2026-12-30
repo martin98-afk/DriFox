@@ -254,3 +254,48 @@ def test_idle_worker_releases_its_compiler_and_accepts_next_batch(tmp_path, monk
         if prepared:
             prepared[-1].join(timeout=3)
     assert closed == [prepared[0], prepared[-1]]
+
+
+def test_complex_bundled_source_batch_queues_only_multiple_large_sources(tmp_path):
+    small, large = tmp_path / "small.py", tmp_path / "large.py"
+    small.write_bytes(b"x" * 1024)
+    large.write_bytes(b"x" * (256 * 1024))
+    assert not batch_preflight.needs_source_queue([(2, large)])
+    assert not batch_preflight.needs_source_queue([(2, small), (3, large)])
+    assert batch_preflight.needs_source_queue([(2, small), (2, large)])
+
+
+def test_bundled_source_resave_allows_only_one_more_preflight(plugin_reload_host, monkeypatch):
+    from drifox_zero import distribution
+    from plugins.extension_host.host import _ReloadBatch
+
+    pm, host = plugin_reload_host
+    name = "queued-source"
+    root = pm._SYSTEM_PLUGIN_DIR / name
+    manifest = root / ".drifox-plugin/plugin.json"
+    manifest.parent.mkdir(parents=True)
+    write(manifest, '{"name":"queued-source"}')
+    assert pm.rescan_plugin(name)
+    monkeypatch.setattr(distribution, "bundled", lambda: {name: {}})
+    first, second = root / "one.py", root / "two.py"
+    host._pending_source_paths = {name: {first, second}}
+    host._pending_preflight = {name: (root, {"services": {str(first)}})}
+    calls = []
+
+    class Compiler:
+        def submit(self, name, root, files, callback):
+            calls.append(files)
+    host._batch_compiler = Compiler()
+    batch = _ReloadBatch({name: {(name, "services")}})
+    try:
+        assert host._prepare_batch_target(batch, name)
+        assert calls == [{"services": {str(first), str(second)}}]
+        for expected in (True, False):
+            batch.preparing = False
+            batch.prepared = name
+            host._pending_preflight[name] = (root, {"services": {str(second)}})
+            assert host._prepare_batch_target(batch, name) is expected
+        assert len(calls) == 2
+        assert not host._pending_preflight
+    finally:
+        host._batch_compiler = None

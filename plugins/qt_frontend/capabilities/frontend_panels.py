@@ -186,10 +186,10 @@ def _validate(field, value):
 
 def preferences(host, ctx):
     """和插件自己的 plugin.config.* 分开，仅显式授权的设置前端可用。"""
-    from ..dependencies import event_bus, plugin_config_registry, plugin_config_store
+    from ..dependencies import event_bus, config_schemas, plugin_config_store
 
     def invoke(action, *, plugin, key="", expected=None, value=None):
-        schema = plugin_config_registry.PluginConfigRegistry.get_instance().get(plugin)
+        schema = config_schemas.get(plugin)
         if not schema:
             if action == "list":
                 return []

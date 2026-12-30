@@ -142,6 +142,34 @@ def test_welcome_tab_plugin_unload_still_schedules_welcome_refresh(qtbot, fresh_
     assert calls, "占 welcome 槽位的插件卸载后必须调度欢迎卡片刷新"
 
 
+def test_button_reuse_respects_reload_and_anchor_order(widget, fresh_registry, monkeypatch):
+    calls = []
+    monkeypatch.setattr(widget, "_on_plugin_input_button_clicked", lambda info: info.on_click({}))
+    layout = widget._toolbar_capsule.layout()
+    builtin = QWidget(widget._toolbar_capsule)
+    builtin.setObjectName("builtin")
+    layout.addWidget(builtin)
+    register = fresh_registry.register_input_button
+    register("one", "first", position="start", on_click=lambda ctx: calls.append("old"))
+    register("two", "second", position="after:first", on_click=lambda ctx: calls.append("kept"))
+    widget._build_plugin_input_buttons()
+    old, kept = widget._plugin_input_buttons
+    widget._build_plugin_input_buttons()
+    assert [layout.itemAt(i).widget() for i in range(3)] == [old, kept, builtin]
+    register("one", "first", position="end", on_click=lambda ctx: calls.append("new"))
+    widget._build_plugin_input_buttons()
+    # 尚未处理的 end 按钮不能被 after:first 当作旧锚点。
+    current = layout.itemAt(2).widget()
+    assert [layout.itemAt(i).widget() for i in range(2)] == [builtin, kept]
+    assert current is not old and old.parentWidget() is None
+    kept.click()
+    current.click()
+    assert calls == ["kept", "new"]
+    fresh_registry.unload_plugin("two")
+    widget._build_plugin_input_buttons()
+    assert [layout.itemAt(i).widget() for i in range(layout.count())] == [builtin, current]
+
+
 if __name__ == "__main__":
     import sys
 

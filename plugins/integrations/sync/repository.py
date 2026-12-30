@@ -393,12 +393,78 @@ def sync_providers(records, *, include_api_keys=True):
     return result
 
 
+def is_oauth_provider(row):
+    """不在同步线程启动服务商加载。兼容旧配置与尚未完成注册的 OAuth 条目。"""
+    from ..dependencies import provider_registry
+
+    name = str(row.get("provider_name") or "").strip()
+    if not name:
+        return False
+    if name.casefold().endswith("(oauth)"):
+        return True
+    provider = provider_registry.ProviderRegistry.get_instance().peek(name)
+    if provider is None:
+        # 旧配置没有登录方式标记。这三种历史名称也没有 OAuth 后缀，冷启动时先保护其登录。
+        return name in {"CodeBuddy", "CodeBuddy International", "GitHub Copilot"}
+    return callable((provider.capabilities or {}).get("login_hook"))
+
+
+def note_imported_login(previous, incoming):
+    """配置和密钥包可以同步，但没有本机登录的设备不能抢先消费一次性续期凭据。"""
+    from drifox_zero.sdk import OAuthCache
+
+    key = str(incoming.get("API_KEY") or "").strip()
+    if not key or key.startswith("enc:") or key == (previous or {}).get("API_KEY"):
+        return
+    if is_oauth_provider(incoming):
+        OAuthCache.mark_imported(key)
+
+
+def bound_credential(row):
+    """旧版随机 ID 允许原位修改密钥。新配置按 URL 和密钥派生 ID，换号必然换 ID。"""
+    from ..dependencies import provider_profiles
+
+    return bool(row.get("API_KEY") and row.get("config_id") == provider_profiles.compute_provider_config_id(row))
+
+
+def check_oauth_identity(previous, incoming):
+    """相同 ID 不能把本机凭据绑定到另一端点，也不能静默换密钥。"""
+    if not previous or not is_oauth_provider(previous):
+        return
+    for field_name in ("provider_name", "API_URL", "API_KEY"):
+        if not previous.get(field_name) or field_name not in incoming:
+            continue
+        if field_name == "API_KEY" and (not incoming[field_name] or not bound_credential(previous)):
+            continue
+        if previous[field_name] != incoming[field_name]:
+            raise SyncError("同一 OAuth 配置 ID 对应不同凭据或地址，请分别保存两个登录。")
+
+
+def retained_oauth_logins(local, incoming):
+    """另一端重新登录会同时删旧 ID、增新 ID。保留独立登录，绝不把旧密钥移给新 ID。
+
+    只有同一服务商、同一端点、同一配置名发生替换时才保护旧记录。单独删除仍然传播。
+    """
+    def identity(row):
+        provider = str(row.get("provider_name") or "")
+        return provider, str(row.get("API_URL") or "").rstrip("/"), str(row.get("name") or provider)
+
+    added = {identity(incoming[uid]) for uid in incoming.keys() - local.keys() if isinstance(incoming[uid], dict)}
+    if not added:
+        return {}
+    return {
+        uid: row for uid, row in local.items()
+        if uid not in incoming and isinstance(row, dict) and identity(row) in added and is_oauth_provider(row)
+    }
+
+
 def restore_providers(existing, incoming, *, remove_missing=False):
     """恢复供应商配置，沿用云端 config_id，确保模型选择和钥匙串索引一致。"""
     incoming_records = sync_providers(incoming)
     result = dict(existing)
     if remove_missing:
         incoming_ids = set(incoming_records)
+        incoming_ids.update(retained_oauth_logins(sync_providers(existing), incoming_records))
         result = {
             config_id: info
             for config_id, info in result.items()
@@ -415,7 +481,13 @@ def restore_providers(existing, incoming, *, remove_missing=False):
         key = ids[0] if ids else uid
         if not ids and key in existing:
             raise SyncError("本机供应商标识冲突。")
-        result[key] = {**result.get(key, {"config_id": key, "API_KEY": ""}), **row}
+        previous = result.get(key, {"config_id": key, "API_KEY": ""})
+        if previous.get("API_KEY") and is_oauth_provider(previous):
+            check_oauth_identity(previous, row)
+            if not row.get("API_KEY"):
+                row = {**row, "API_KEY": previous["API_KEY"]}
+        result[key] = {**previous, **row}
+        note_imported_login(previous, result[key])
     return result
 
 
@@ -573,6 +645,7 @@ def transfer(repo, local, path, vault=None, *, expected_base=None):
     base_providers = ((base or {}).get("LLM") or {}).get("SavedProviders", {})
     local_providers = (local_view.get("LLM") or {}).get("SavedProviders", {})
     remote_providers = (remote_view.get("LLM") or {}).get("SavedProviders", {})
+    retained = retained_oauth_logins(local_providers, remote_providers)
     deleted_locally = set()
     deleted_remotely = set()
     for uid, previous in base_providers.items():
@@ -583,7 +656,7 @@ def transfer(repo, local, path, vault=None, *, expected_base=None):
                 deleted_locally.add(uid)
             else:
                 conflicts.append((f"LLM.SavedProviders.{uid}", None))
-        elif remote_record is missing and local_record is not missing:
+        elif remote_record is missing and local_record is not missing and uid not in retained:
             deleted_remotely.add(uid)
             if local_record != previous:
                 conflicts.append((f"LLM.SavedProviders.{uid}", local_record))
@@ -612,6 +685,7 @@ def transfer(repo, local, path, vault=None, *, expected_base=None):
                         continue
                     previous = base_providers.get(uid, {})
                     dest = target.setdefault(uid, {})
+                    check_oauth_identity(dest, record)
                     for field_name, field_value in record.items():
                         old_field = previous.get(field_name, missing)
                         current_field = dest.get(field_name, missing)
@@ -620,7 +694,7 @@ def transfer(repo, local, path, vault=None, *, expected_base=None):
                             and current_field is not missing
                             and current_field
                             and not field_value
-                            and (base is None or old_field is missing or not old_field)
+                            and (base is None or old_field is missing or not old_field or is_oauth_provider(dest))
                         ):
                             # 首次绑定或旧基准没有记 API_KEY 时，云端遗留的空字段
                             # 不能清掉本机现有密钥。下一次同步会把本机 key 上传。

@@ -21,7 +21,25 @@ import urllib.request
 
 DEFAULT_TIMEOUT = 30.0
 _SSL_CONTEXT = None
-_CACHE_LOCK = threading.Lock()
+
+
+class OAuthTransportError(RuntimeError):
+    """区分代理尚未建连与已发出、结果未知的请求，便于调用方决定能否重试。"""
+
+    def __init__(self, url, cause):
+        import socket
+
+        super().__init__(f"{url} 请求异常：{cause}")
+        reason = getattr(cause, "reason", cause)
+        self.tunnel_status = 0
+        prefix = "Tunnel connection failed: "
+        if str(reason).startswith(prefix):
+            status = str(reason)[len(prefix) :].split(" ", 1)[0]
+            if status.isdigit() and len(status) == 3:
+                self.tunnel_status = int(status)
+        self.transient = self.tunnel_status in (502, 503, 504) or isinstance(
+            reason, (ConnectionError, TimeoutError, socket.gaierror)
+        )
 
 
 class OAuthCancelled(RuntimeError):
@@ -79,7 +97,7 @@ def request_json(
         if not allow_error:
             raise RuntimeError(f"{url} HTTP {e.code}: {raw[:200]}") from e
     except OSError as e:
-        raise RuntimeError(f"{url} 请求异常：{e}") from e
+        raise OAuthTransportError(url, e) from e
     try:
         return status, json.loads(raw)
     except (json.JSONDecodeError, ValueError):
@@ -146,31 +164,104 @@ def jwt_payload(token):
 def cache_dir(name):
     from drifox_zero.sdk import get_app_data_dir
 
-    directory = get_app_data_dir() / f"{name}_oauth" / "cache"
-    directory.mkdir(parents=True, exist_ok=True)
-    return directory
+    return get_app_data_dir() / f"{name}_oauth" / "cache"
+
+
+def _cache(name):
+    from drifox_zero.sdk import OAuthCache
+
+    return OAuthCache(f"{name}_oauth", directory=cache_dir(name))
 
 
 def _cache_path(name, api_key):
-    digest = hashlib.sha1(api_key.encode("utf-8")).hexdigest()[:12]
-    return cache_dir(name) / f"{digest}.json"
+    return _cache(name).path(api_key)
 
 
 def cache_get(name, api_key):
-    try:
-        entry = json.loads(_cache_path(name, api_key).read_text(encoding="utf-8"))
-        return entry if isinstance(entry, dict) else {}
-    except (OSError, json.JSONDecodeError, ValueError):
-        return {}
+    return _cache(name).get(api_key)
 
 
 def cache_put(name, api_key, **fields):
-    """merge 写入（保留已有的 account_id 等字段）。"""
-    with _CACHE_LOCK:
-        entry = cache_get(name, api_key)
-        entry.update(fields)
-        _cache_path(name, api_key).write_text(json.dumps(entry), encoding="utf-8")
-    return entry
+    return _cache(name).put(api_key, **fields)
+
+
+class RefreshError(RuntimeError):
+    """可安全写入日志的续期错误。"""
+
+    def __init__(self, message, *, terminal=False):
+        super().__init__(message)
+        self.terminal = terminal
+
+
+def refresh_error(provider, status, data):
+    """只报告已知错误标识，服务端的原文可能包含用户凭据。"""
+    code = data.get("error") if isinstance(data, dict) else None
+    if isinstance(code, dict):
+        code = code.get("code") or code.get("type")
+    known = (
+        "invalid_grant", "invalid_client", "invalid_token", "access_denied", "refresh_token_reused",
+        "refresh_token_expired", "refresh_token_invalidated", "refresh_token_revoked", "invalid_refresh_token",
+    )
+    detail = f"（{code}）" if code in known else ""
+    hint = "请重新登录" if status in (400, 401, 403) else "请稍后重试"
+    terminal = code in ("refresh_token_reused", "refresh_token_expired", "refresh_token_invalidated", "refresh_token_revoked")
+    return RefreshError(f"{provider} 令牌刷新失败：HTTP {status}{detail}，{hint}", terminal=terminal)
+
+
+def fresh(entry, skew):
+    # 短有效期服务商不能被固定 5 分钟提前量推入每次请求都刷新的状态。
+    expires = entry.get("expires_at") or 0
+    lifetime = max(0, expires - (entry.get("issued_at") or 0))
+    return bool(entry.get("access_token")) and expires > time.time() + min(skew, lifetime / 4)
+
+
+def session(name, config, refresh, skew, *, force=False):
+    """一次登录一个续期事务。排队者复读磁盘，响应头、用量、模型列表共用结果。"""
+    key = str((config or {}).get("API_KEY") or "").strip()
+    if not key:
+        return {}
+    store = _cache(name)
+    if not force:
+        entry = store.get(key)
+        if fresh(entry, skew):
+            return entry
+    with store.locked(key):
+        entry = store.get(key)
+        now = time.time()
+        if fresh(entry, skew) and (not force or now - entry.get("issued_at", 0) < 10):
+            return entry
+        # 一次失败不应因多个动态头、401 重试及后台用量查询反复消费同一续期令牌。
+        if entry.get("transferred"):
+            raise RefreshError("本次授权已经保存，请使用已保存的供应商配置")
+        if entry.get("refresh_denied"):
+            if not force and fresh(entry, 0):
+                return entry
+            raise RefreshError("此登录已不能续期，请重新登录", terminal=True)
+        if entry.get("retry_after", 0) > now:
+            if not force and fresh(entry, 0):
+                return entry
+            raise RefreshError("上次续期失败，稍后自动重试")
+        try:
+            return refresh(key, store, entry)
+        except RuntimeError as exc:
+            if isinstance(exc, RefreshError) and exc.terminal:
+                entry = store.put(key, refresh_denied=True)
+            else:
+                store.put(key, retry_after=time.time() + (60 if isinstance(exc, RefreshError) else 10))
+            if not force and fresh(entry, 0):
+                return entry
+            raise
+
+
+def force_refresh(name, config, refresh, skew):
+    from loguru import logger
+
+    try:
+        return bool(session(name, config, refresh, skew, force=True).get("access_token"))
+    except Exception as exc:
+        reason = str(exc) if isinstance(exc, RefreshError) else type(exc).__name__
+        logger.warning(f"[{name} OAuth] 401 后续期失败：{reason}")
+        return False
 
 
 def interruptible_sleep(seconds, cancel_event=None):

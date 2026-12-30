@@ -189,11 +189,10 @@ def page_dialog(parent, event):
                     above = parent.mapToGlobal(QPoint(int(x), int(y))).y() - size.height()
                     py = above if above >= area.top() else max(area.top(), area.bottom() - size.height())
             dialog.move(px, py)
-            # 单选下拉由 ServoView._show_control 用非模态 show() 打开，避免 macOS 把 QDialog.open()
-            # 转成窗口 Sheet 导致锁死在父窗口居中；记下的坐标在 show() 后再次落位。
+            # 单选和多选都由宿主非模态显示，避免 macOS 将有锚点的下拉转换为窗口 Sheet。
             dialog._servo_popup_pos = (px, py)
+            dialog.setProperty("_servo_select_popup", True)
             if not event["multiple"]:
-                dialog.setProperty("_servo_select_popup", True)
                 choices.itemClicked.connect(
                     lambda item: dialog.accept() if item.flags() & Qt.ItemIsEnabled else None
                 )

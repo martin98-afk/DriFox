@@ -78,6 +78,38 @@ def test_edit_delete_undo_truncate_and_duplicate_positions(store):
     assert repo.get_by_project("默认项目")[0]["messages"][4]["content"] == "4"
 
 
+def test_equal_long_bodies_are_shared_across_read_batches_without_sharing_mutations(store):
+    repo = store.session_repo
+    sid = "shared-bodies"
+    texts = ["文件内容🦊" * 250 + tail for tail in "ABC"]
+    messages = [
+        {"role": "tool", "content": texts[i % 3], "tool_call_id": str(i), "arguments": {"values": [i]}}
+        for i in range(830)
+    ]
+    messages[0] = messages[-1].copy()
+    for edit in (False, True):
+        if edit:
+            messages[405]["content"] = "中途修改"
+        assert repo.save({"session_id": sid, "messages": messages})
+        for rows in (repo.get(sid)["messages"], repo.get_full_messages(sid)):
+            assert [r["content"] for r in rows] == [m["content"] for m in messages]
+            assert [r["tool_call_id"] for r in rows] == [m["tool_call_id"] for m in messages]
+            assert len({id(r["content"]) for r in rows}) == 3 + edit
+            assert rows[0] is not rows[-1]
+            rows[0]["content"] = "仅编辑此处"
+            assert rows[-1]["content"] == texts[829 % 3]
+            if "arguments" in rows[0]:
+                rows[0]["arguments"]["values"].clear()
+                assert rows[-1]["arguments"]["values"] == [829]
+            else:
+                assert rows[0]["_x_idx"] == 0
+                assert rows[-1]["arguments"]["values"] == [829]
+
+    window = repo.get_message_window(sid, before_index=829, limit=802)["messages"]
+    assert len({id(m["content"]) for m in window}) == 4
+    assert [m["message_index"] for m in window] == list(range(27, 829))
+
+
 def test_history_extras_follow_edited_positions_without_full_replay(store, monkeypatch):
     repo = store.session_repo
     sid = "sparse-extras"
@@ -298,6 +330,45 @@ os._exit(0)
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize("legacy,limited", [(False, False), (True, False), (False, True)])
+def test_partial_replay_keeps_first_metadata_and_exact_channel_order(store, legacy, limited):
+    conn = store._db._conn
+    conn.execute("PRAGMA reverse_unordered_selects=ON")
+    conn.execute("INSERT INTO session_message_events VALUES ('s',1,0,0,X'')")
+    insert = (
+        "INSERT INTO session_stream_parts(session_id,revision,field,piece,stamp,model,config) VALUES(?,?,?,?,?,?,?)"
+    )
+    conn.execute(insert, ("s", 2, "content", "另一版本", "x", None, None))
+    conn.execute(insert, ("t", 1, "content", "另一会话", "x", None, None))
+    conn.execute(insert, ("s", 1, "reasoning_content", "首", "2026-01-02 12:34:56.123", "first", "a"))
+    expected = {
+        "_partial": True,
+        "role": "assistant",
+        "content": "",
+        "reasoning_content": "首",
+        "timestamp": "2026-01-02 12:34:56",
+        "model_name": "first",
+        "config_id": "a",
+    }
+    assert message_log.read_messages(conn, "s", 1, 3) == [expected]
+    for i in range(600):
+        channel = "reasoning_content" if i % 3 == 0 else "content"
+        if legacy and i % 5 == 0:
+            channel = "extra"
+        part = f"片段{i}\x00"
+        conn.execute(insert, ("s", 1, channel, part, "later", "second", "b"))
+        expected[channel] = expected.get(channel, "") + part
+    original = conn.getlimit(sqlite3.SQLITE_LIMIT_LENGTH)
+    if limited:
+        conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1024)
+    try:
+        assert message_log.read_messages(conn, "s", 1, 3) == [expected]
+        page = message_log.read_message_window(conn, "s", 1, None, 2, 3)
+        assert page["messages"] == [{**expected, "message_index": 0}]
+    finally:
+        conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, original)
 
 
 def test_immediate_updates_and_no_writes_on_flush(store, monkeypatch, tmp_path):
@@ -710,3 +781,84 @@ def test_digest_snapshot_limits_do_not_hide_edits(store, monkeypatch):
         message["meta"]["n"] += 1
     assert repo.save({"session_id": "budget", "messages": messages})
     assert repo.get_full_messages("budget") == messages
+
+
+def test_exit_retries_only_missing_fragments_before_marking_clean(store, monkeypatch, tmp_path):
+    hm = history(store, monkeypatch, tmp_path)
+    monkeypatch.setattr(HistoryManager, "_instance", hm)
+    hm.save_session([{"role": "user", "content": "问题"}], session_id="last")
+    append = store.append_stream_part
+    assert hm.append_stream_part("last", "content", "开头", "", "")
+    monkeypatch.setattr(store, "append_stream_part", lambda *args: False)
+    assert not hm.append_stream_part("last", "content", "中间", "", "")
+    assert not hm.append_stream_part("last", "content", "结尾", "", "")
+    flag = tmp_path / "clean_shutdown.flag"
+    assert not SessionStore.mark_clean_shutdown()
+    assert not flag.exists()
+    monkeypatch.setattr(store, "append_stream_part", append)
+    assert SessionStore.mark_clean_shutdown()
+    assert flag.exists()
+    assert store.get_full_messages("last")[-1]["content"] == "开头中间结尾"
+    assert not hm._failed_parts
+
+
+def test_locked_database_recovers_pending_sessions_and_fragments_once(store, monkeypatch, tmp_path):
+    import time
+
+    hm = history(store, monkeypatch, tmp_path)
+    monkeypatch.setattr(HistoryManager, "_instance", hm)
+    hm.save_session([{"role": "user", "content": "问题"}], session_id="last")
+    assert hm.append_stream_part("last", "content", "开头", "", "")
+    db = store._db._conn
+    locker = sqlite3.connect(store._db_path)
+    try:
+        db.execute("PRAGMA busy_timeout=1")
+        locker.execute("BEGIN IMMEDIATE")
+        assert not hm.append_stream_part("last", "content", "结尾", "", "")
+        with pytest.raises(OSError):
+            hm.save_session([{"role": "user", "content": "新会话"}], session_id="new")
+        assert not hm.append_stream_part("new", "content", "新回复", "", "")
+        db.execute("PRAGMA busy_timeout=5000")
+        start = time.monotonic()
+        assert not SessionStore.mark_clean_shutdown()
+        assert time.monotonic() - start < 1.5
+        assert not (tmp_path / "clean_shutdown.flag").exists()
+    finally:
+        locker.close()
+    backups = {path: path.read_bytes() for path in (tmp_path / "pending-sessions").glob("*.pending")}
+    assert len(backups) == 2
+    store.close()
+    reopened = SessionStore(str(tmp_path))
+    assert reopened.get_full_messages("last")[-1]["content"] == "开头结尾"
+    assert [m["content"] for m in reopened.get_full_messages("new")] == ["新会话", "新回复"]
+    assert not any(path.exists() for path in backups)
+    # 模拟补交后、删除恢复文件前进程退出。后续即使会话已编辑也不允许覆盖。
+    assert reopened.append_stream_part("last", "content", "新内容", "", "")
+    for path, data in backups.items():
+        path.write_bytes(data)
+    reopened.close()
+    reopened = SessionStore(str(tmp_path))
+    assert reopened.get_full_messages("last")[-1]["content"] == "开头结尾新内容"
+    assert [m["content"] for m in reopened.get_full_messages("new")] == ["新会话", "新回复"]
+
+
+@pytest.mark.parametrize("raises", [True, False])
+def test_retry_retains_only_unconfirmed_suffix(store, monkeypatch, tmp_path, raises):
+    hm = history(store, monkeypatch, tmp_path)
+    seen = []
+
+    def write(sid, field, text, model, config):
+        if text == "2" and len(seen) == 2:
+            seen.append("failed")
+            if raises:
+                raise OSError("busy")
+            return False
+        seen.append(text)
+        return True
+
+    monkeypatch.setattr(store, "append_stream_part", write)
+    hm._failed_parts["retry"] = [("content", str(i), "", "") for i in range(5)]
+    assert not hm._commit_pending("retry", schedule_retry=False)
+    assert hm._commit_pending("retry", schedule_retry=False)
+    assert seen == ["0", "1", "failed", "2", "3", "4"]
+    assert not hm._failed_parts

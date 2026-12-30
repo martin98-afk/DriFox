@@ -203,7 +203,7 @@ def test_task_progress_tolerates_missing_fields(cb):
 def test_cache_put_keeps_uid_and_daily(cb, monkeypatch, tmp_path):
     """刷新 token 时不得丢掉 uid / nickname / daily（每日任务幂等标记靠它）。"""
     monkeypatch.setattr(cb, "_CACHE_DIR", tmp_path)
-    monkeypatch.setattr(cb, "_CACHE", {})
+    monkeypatch.setattr(cb._STORE, "directory", tmp_path)
     entry = cb._cache_put("rt-1", "at-1", uid="uid-1", nickname="昵称")
     entry["daily"] = {"date": "2026-10-28", "done": {"adopt": True}}
     cb._save_entry(entry)

@@ -448,8 +448,8 @@ def test_manifest_can_lower_but_not_raise_host_budgets(reg, monkeypatch):
     assert task.cancelled() and task.snapshot()["status"] == "timeout"
 
 
-def test_trace_collector_lifetime_is_independent(reg, qtbot, monkeypatch):
-    from plugins.agent_trace.ui.trace_collector import TraceCollector
+def test_trace_collector_lifetime_is_independent(reg, qtbot, monkeypatch, trace_collector_class):
+    TraceCollector = trace_collector_class
     from PyQt5 import sip
     from types import SimpleNamespace
 

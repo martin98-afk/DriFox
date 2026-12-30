@@ -308,6 +308,9 @@ class SubAgentSessionCard(BaseSettingsCard):
         self._summary: Dict[str, Any] = {}
         self._logs_provider: Optional[Callable[[], Dict]] = None
         self._bound_session_id = ""
+        self._thread_id = ""
+        self._draft_action = "send"
+        self._drafts: dict[tuple[str, str, str], tuple[str, str]] = {}
         self._last_log_count = 0
         self._result_appended = False
         # 当前页面是空态页（无日志内容）：
@@ -326,7 +329,8 @@ class SubAgentSessionCard(BaseSettingsCard):
         # 短日志也从顶部开始排列。
         self.scroll_area.setAlignment(Qt.AlignTop)
 
-        self.layout().setContentsMargins(10, 8, 10, 7)
+        # 主会话下沿留白为面板 6px 加输入区 10px，工作台外框已经留出 3px。
+        self.layout().setContentsMargins(10, 8, 10, 13)
         self._header_layout.setContentsMargins(5, 0, 0, 0)
         self._header_layout.setSpacing(8)
         self.title_label.setMinimumWidth(1)
@@ -419,7 +423,10 @@ class SubAgentSessionCard(BaseSettingsCard):
 
     def _update_input(self):
         action = self._action.currentData()
-        self._message.setEnabled(action in {"send", "fork", "answer"})
+        editable = action in {"send", "fork", "answer"}
+        if editable:
+            self._draft_action = action
+        self._message.setEnabled(editable)
         self._message.setPlaceholderText(
             {
                 "send": "给子代理的消息",
@@ -448,6 +455,9 @@ class SubAgentSessionCard(BaseSettingsCard):
                 extra["question_id"] = questions[labels.index(selected)]["event_id"]
                 action = "send"
             response = facade.control_thread(session_id, action, self._thread_id, message=message, **extra)
+            # show_session 可能同步切换到下一轮；先清除已投递内容，避免它被存回旧草稿。
+            if message:
+                self._message.clear()
             if response.get("task_ids"):
                 facade.show_session(response["turn_id"], self._agent_name)
                 feedback = ""
@@ -457,8 +467,6 @@ class SubAgentSessionCard(BaseSettingsCard):
                 )
             if response.get("resume_error"):
                 feedback = "答复已保存。恢复失败：" + response["resume_error"]
-            if message:
-                self._message.clear()
         except (ValueError, TypeError, RuntimeError) as exc:
             feedback = str(exc)
         self._thread_feedback.setText(feedback)
@@ -624,24 +632,70 @@ class SubAgentSessionCard(BaseSettingsCard):
             str(log.get("result", "") or ""),
         )
 
-    def _merge_thread_logs(
-        self,
-        facade: Any,
-        session_id: str,
-        thread_id: str,
-        logs: List[Dict[str, Any]],
-    ) -> List[Dict[str, Any]]:
-        """读取同一子线程的全部轮次，避免追问后只显示新轮次。"""
-        store = getattr(facade, "thread_store", None)
-        history = getattr(store, "history", None)
-        if not callable(history) or not thread_id:
-            return list(logs or [])
+    @staticmethod
+    def _append_log_event(rows, event, turn):
+        payload = event.get("payload")
+        if event.get("kind") == "input" and isinstance(payload, str):
+            row = {"type": "input", "content": payload}
+        elif event.get("kind") in _LOG_EVENT_TYPES and isinstance(payload, dict):
+            row = dict(payload)
+        else:
+            return
+        if turn:
+            row["turn_id"] = turn
+        rows.append(row)
+
+    def _read_log_delta(self, store, session_id, thread_id, heads):
+        """复用当前卡片已展示的行，保留原来的全线程 50 × 200 条事件上限。"""
+        from weakref import ref
+
+        headers = {row["turn_id"]: row for row in heads}
+        bounds = {turn: (row["first_seq"] or 0, row["last_seq"] or 0) for turn, row in headers.items()}
+        cursor, self._log_cursor = getattr(self, "_log_cursor", None), None
+        after, count = 0, 0
+        by_turn = {turn: [] for turn in headers}
+        if cursor is not None:
+            owner, scope, previous, last, size, groups = cursor
+            if (
+                owner() is store
+                and scope == (session_id, thread_id)
+                and all(
+                    turn in bounds and bounds[turn][0] == start and bounds[turn][1] >= end
+                    for turn, (start, end) in previous.items()
+                )
+                and all(turn in previous or start > last for turn, (start, _) in bounds.items())
+            ):
+                after, count = last, size
+                by_turn.update(groups)
+
+        # 连续轮次按轮查索引，避免每一页都让 SQLite 对其它轮的长正文排序。
+        # 跨轮迟到的日志按全线程序号取页，保持事件截断位置和原始显示顺序。
+        spans = sorted((start, end, turn) for turn, (start, end) in bounds.items() if end > after)
+        if len(spans) > 50 or any(a[1] >= b[0] for a, b in zip(spans, spans[1:])):
+            spans = [(0, max(span[1] for span in spans), "")]
+        for _, end, turn in spans:
+            while after < end and count < 10_000:
+                events = store.log_page(session_id, thread_id, after, end, min(200, 10_000 - count), turn)
+                if not events:
+                    raise ValueError("读取时日志范围发生变化")
+                for event in events:
+                    seq = event["seq"]
+                    if not after < seq <= end:
+                        raise ValueError("事件序号未递增")
+                    owner_turn = event["turn_id"]
+                    self._append_log_event(by_turn[owner_turn], event, headers[owner_turn]["turn_id"])
+                    after = seq
+                    count += 1
+        self._log_cursor = (ref(store), (session_id, thread_id), bounds, after, count, by_turn)
+        return headers, by_turn.copy()
+
+    def _read_log_pages(self, store: Any, session_id: str, thread_id: str):
+        history = store.history
         headers = {}
         by_turn = {}
-        read_headers = getattr(store, "turn_headers", None)
-        if callable(read_headers):
+        if callable(getattr(store, "turn_headers", None)):
             try:
-                headers = {row["turn_id"]: row for row in read_headers(session_id, thread_id)}
+                headers = {row["turn_id"]: row for row in store.turn_headers(session_id, thread_id)}
                 by_turn = {key: [] for key in headers}
             except (TypeError, ValueError, RuntimeError) as exc:
                 logger.debug(f"[system-subagent] 读取轮次标题失败: {exc}")
@@ -659,16 +713,65 @@ class SubAgentSessionCard(BaseSettingsCard):
                 page_max = max(page_max, int(event.get("seq", 0) or 0))
                 turn = str(event.get("turn_id") or "")
                 rows = by_turn.setdefault(turn, [])
-                payload = event.get("payload")
-                if event.get("kind") == "input" and isinstance(payload, str):
-                    rows.append({"type": "input", "content": payload})
-                elif event.get("kind") in _LOG_EVENT_TYPES and isinstance(payload, dict):
-                    rows.append(dict(payload))
+                self._append_log_event(rows, event, turn)
             if page_max <= after:
                 break
             after = page_max
             if len(events) < 200:
                 break
+
+        return headers, by_turn
+
+    def _unpersisted_logs(self, rows, logs, active):
+        """任务表通常只带最近 200 条。匹配完尾部即停止，不为整轮历史创建去重表。"""
+        if not logs:
+            return []
+        pending = [(self._log_key(log), log) for log in logs if isinstance(log, dict)]
+        needed = Counter(key for key, _ in pending)
+        unmatched = len(pending)
+        for row in reversed(rows):
+            key = self._log_key(row)
+            if needed[key]:
+                needed[key] -= 1
+                unmatched -= 1
+                if not unmatched:
+                    return []
+
+        # 按原先从前向后抵消的语义保留同键的最后几条，附加字段可能不同。
+        overlay = []
+        for key, log in reversed(pending):
+            if needed[key]:
+                needed[key] -= 1
+                overlay.append(dict(log, turn_id=active) if active else dict(log))
+        overlay.reverse()
+        return overlay
+
+    def _merge_thread_logs(
+        self,
+        facade: Any,
+        session_id: str,
+        thread_id: str,
+        logs: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """读取同一子线程的全部轮次，避免追问后只显示新轮次。"""
+        store = getattr(facade, "thread_store", None)
+        history = getattr(store, "history", None)
+        if not callable(history) or not thread_id:
+            self._log_cursor = None
+            return list(logs or [])
+        # 只有明确提供追加日志边界的存储才复用已读行。旧服务、热替换和异常均保留完整读取路径。
+        read_headers = getattr(store, "log_headers", None)
+        if callable(read_headers) and callable(getattr(store, "log_page", None)):
+            try:
+                heads = read_headers(session_id, thread_id)
+                headers, by_turn = self._read_log_delta(store, session_id, thread_id, heads)
+            except (AttributeError, KeyError, TypeError, ValueError, RuntimeError) as exc:
+                logger.debug(f"[system-subagent] 日志增量读取失败，重新加载: {exc}")
+                self._log_cursor = None
+                headers, by_turn = self._read_log_pages(store, session_id, thread_id)
+        else:
+            self._log_cursor = None
+            headers, by_turn = self._read_log_pages(store, session_id, thread_id)
 
         # task_store 只覆盖当前 turn。按出现次数抵消已经记过的事件，
         # 同一轮的重复输出和各轮同名工具均原样保留。
@@ -676,20 +779,15 @@ class SubAgentSessionCard(BaseSettingsCard):
             return list(logs or [])
         active = (self._task_id or next(reversed(by_turn))) if any(by_turn) else ""
         rows = by_turn.setdefault(active, [])
-        overlap = Counter(self._log_key(log) for log in rows)
-        for log in logs or []:
-            if not isinstance(log, dict):
-                continue
-            key = self._log_key(log)
-            if overlap[key]:
-                overlap[key] -= 1
-            else:
-                rows.append(dict(log))
+        # 临时任务表可能原位改写或撤回流式尾部，绝不把这部分并入持久事件游标。
+        overlay = self._unpersisted_logs(rows, logs, active)
 
         merged = []
         for number, (turn, entries) in enumerate(by_turn.items(), 1):
             if not turn:
                 merged.extend(entries)
+                if not active:
+                    merged.extend(overlay)
                 continue
             header = headers.get(turn, {})
             merged.append({
@@ -697,12 +795,24 @@ class SubAgentSessionCard(BaseSettingsCard):
                 "turn_id": turn,
                 "data": {"number": number, "prompt": header.get("prompt", ""), "status": header.get("status", "")},
             })
-            merged.extend(dict(entry, turn_id=turn) for entry in entries)
+            merged.extend(entries)
+            if turn == active:
+                merged.extend(overlay)
         return merged
 
     # ───────────────────────────────────────────────────────────
     # 对外接口
     # ───────────────────────────────────────────────────────────
+
+    def _save_draft(self) -> None:
+        """卡片在不同任务之间复用。仅在卡片内存中保留最近的草稿。"""
+        text = self._message.text()
+        if not text or not self._thread_id or not self._bound_session_id or not self._task_id:
+            return
+        key = (self._bound_session_id, self._thread_id, self._task_id)
+        self._drafts[key] = (self._draft_action, text)
+        if len(self._drafts) > 32:
+            self._drafts.pop(next(iter(self._drafts)))
 
     def load(
         self,
@@ -724,6 +834,8 @@ class SubAgentSessionCard(BaseSettingsCard):
         """
         # 重置状态（卡片复用：可能切换到另一个任务）
         self._stop_polling()
+        self._log_cursor = None
+        self._save_draft()
         self._task_id = task_id
         self._no_task.hide()
         self._read_task.setChecked(False)
@@ -739,8 +851,10 @@ class SubAgentSessionCard(BaseSettingsCard):
             self._thread_id = ""
         self._align_composer()
         self._thread_controls.setVisible(bool(self._thread_id))
-        self._action.setCurrentIndex(0)
-        self._message.clear()
+        key = (self._bound_session_id, self._thread_id, self._task_id)
+        action, draft = self._drafts.pop(key, ("send", ""))
+        self._action.setCurrentIndex(self._action.findData(action))
+        self._message.setText(draft)
         self._thread_feedback.hide()
         self._agent_name = (summary or {}).get("display_name") or agent_name
         self._ensure_web_view()
@@ -785,6 +899,7 @@ class SubAgentSessionCard(BaseSettingsCard):
     def clear(self):
         """清除内容，停止轮询，释放 WebEngine 页面与临时文件"""
         self._stop_polling()
+        self._log_cursor = None
         self._task_id = ""
         self._no_task.show()
         self._thread_controls.hide()
@@ -821,6 +936,7 @@ class SubAgentSessionCard(BaseSettingsCard):
         全量重灌不依赖内存态，runJavaScript 三处消费点均有 None 早退守卫。
         """
         self._stop_polling()
+        self._log_cursor = None
         if self._message_card is not None:
             self._message_card.deleteLater()
             self._message_card = None
@@ -849,9 +965,8 @@ class SubAgentSessionCard(BaseSettingsCard):
             # （摘要栏在、日志区空）。_logs/_summary 内存态仍在，全量重灌即可。
             if self._web_view is None:
                 self._ensure_web_view()
-                if self._logs_provider is not None:
-                    self._poll_update()
-                self._render_logs()
+                if self._logs_provider is None or not self._poll_update():
+                    self._render_logs()
             return
         try:
             data = facade.latest_task()
@@ -860,6 +975,7 @@ class SubAgentSessionCard(BaseSettingsCard):
             return
         if not data or not data.get("found"):
             if self._bound_session_id != session_id:
+                self._save_draft()
                 self.clear()
             return
         task_id = data.get("task_id", "")
@@ -876,27 +992,28 @@ class SubAgentSessionCard(BaseSettingsCard):
 
     def _stop_polling(self):
         """停止轮询定时器"""
-        if self._poll_timer is not None:
+        timer, self._poll_timer = self._poll_timer, None
+        if timer is not None:
             try:
-                self._poll_timer.stop()
-            except Exception:
+                timer.stop()
+                timer.deleteLater()
+            except RuntimeError:
                 pass
-            self._poll_timer = None
 
     # ───────────────────────────────────────────────────────────
     # 轮询实时更新
     # ───────────────────────────────────────────────────────────
 
-    def _poll_update(self):
-        """轮询最新日志并增量更新右侧内容"""
+    def _poll_update(self) -> bool:
+        """返回本次是否已经渲染正文，避免重新打开卡片时重复排版。"""
         if self._logs_provider is None:
             self._stop_polling()
-            return
+            return False
 
         try:
             data = self._logs_provider()
             if not data or not data.get("found"):
-                return
+                return False
 
             logs = data.get("logs", [])
             summary = dict(data.get("summary") or {})
@@ -920,7 +1037,8 @@ class SubAgentSessionCard(BaseSettingsCard):
                         self._stop_polling()
                     else:
                         self._auto_scroll_latest()
-                return
+                    return True
+                return False
 
             # 流式片段可能原位增长，终态也可能只更新结果和轮次标题。
             if logs == self._logs and all(
@@ -930,15 +1048,17 @@ class SubAgentSessionCard(BaseSettingsCard):
                 self._update_summary_bar()
                 if status not in _ACTIVE_STATUSES and not self._has_active_turn():
                     self._stop_polling()
-                return
+                return False
 
             # ── 有更新 → 检查用户是否在底部（自动滚动） ──
             self._check_and_update(logs, summary, status)
+            return bool(logs) and self._message_card is not None
 
         except Exception as e:
             import logging
 
             logging.warning(f"[SubAgentSessionCard] 轮询更新失败: {e}")
+            return False
 
     def _check_and_update(self, logs, summary, status):
         """检查用户滚动位置后执行更新。"""
@@ -1099,20 +1219,16 @@ class SubAgentSessionCard(BaseSettingsCard):
 
     def _render_logs(self):
         """以 MessageCard 同款样式渲染日志"""
-        if not self._logs:
-            self._empty_page = True
-            status = self._summary.get("status", "")
-            if status == "finished":
-                # 已完成但日志为空 — DB 可能无数据，显示友好提示
-                self._load_html(self._build_empty_html(msg="该任务已完成，但日志记录为空（可能是旧数据）。"))
+        self._empty_page = not self._logs
+        # MessageCard 不消费独立页面。仅旧版 WebView 或覆写了加载入口的接收方需要这份 HTML。
+        load = self._load_html
+        if hasattr(self._web_view, "setHtml") or getattr(load, "__func__", None) is not SubAgentSessionCard._load_html:
+            if self._logs:
+                load(self._build_html())
+            elif self._summary.get("status") == "finished":
+                load(self._build_empty_html(msg="该任务已完成，但日志记录为空（可能是旧数据）。"))
             else:
-                self._load_html(self._build_empty_html())
-            self._sync_message_card()
-            return
-
-        self._empty_page = False
-        # 保留 HTML 生成入口供旧调试探针读取，但实际页面只使用 MessageCard。
-        self._load_html(self._build_html())
+                load(self._build_empty_html())
         self._sync_message_card()
 
     def _load_html(self, html: str):

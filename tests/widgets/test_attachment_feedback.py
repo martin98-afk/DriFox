@@ -104,6 +104,23 @@ def _image(color):
     return image
 
 
+def test_repeat_send_while_paste_is_saving(qtbot):
+    from PyQt5.QtCore import QTimer
+
+    edit = SendableTextEdit()
+    qtbot.addWidget(edit)
+    edit.insertPlainText("请比较这两张图")
+    saving = Event()
+    edit._pending_image_saves.append(saving)
+    sent = []
+    edit.sendMessageRequested.connect(lambda: sent.append(saving.is_set()))
+    # 发送等待图片落盘时仍在处理事件。此时再次点击不能抢发未保存的附件。
+    QTimer.singleShot(0, lambda: qtbot.mouseClick(edit.send_btn, Qt.LeftButton))
+    QTimer.singleShot(10, saving.set)
+    qtbot.keyClick(edit, Qt.Key_Return)
+    assert sent == [True]
+
+
 def test_preview_does_not_block_reflow_or_load_twice(qtbot, tmp_path, monkeypatch):
     path = str(tmp_path / "照片.png")
     assert _image(Qt.red).save(path)
@@ -141,6 +158,83 @@ def test_preview_does_not_block_reflow_or_load_twice(qtbot, tmp_path, monkeypatc
     assert len(threads) == 1
     assert preview.pixmap().width() == 220
     assert preview.grab().toImage().pixelColor(bounds.width() // 2, bounds.height() // 2).red() > 200
+
+
+def test_compact_file_mention_opens_without_tooltip(qtbot, qapp, tmp_path):
+    from PyQt5.QtCore import QEvent, QPoint
+    from PyQt5.QtGui import QHelpEvent
+    from PyQt5.QtWidgets import QToolTip, QWidget
+
+    host = QWidget()
+    qtbot.addWidget(host)
+    opened = []
+    host._on_open_file_requested = opened.append
+    edit = SendableTextEdit(host)
+    edit.resize(540, 110)
+    name = "2026 项目文档与测试附件详细情况一览表.xlsx"
+    target = tmp_path / name
+    target.touch()
+    path = str(target)
+    edit.insert_file_mention(path)
+    edit.insertPlainText("正文")
+    host.show()
+    qapp.processEvents()
+    obj = edit.document().find(chr(65532))
+    fmt = obj.charFormat()
+    assert not fmt.toolTip()
+    fmt.setToolTip("旧草稿的悬浮提示")
+    obj.setCharFormat(fmt)
+    left = edit.cursorRect(QTextCursor(edit.document()))
+    right = edit.cursorRect(obj)
+    from PyQt5.QtGui import QFontMetrics
+
+    pill = edit._file_mention_object
+    assert pill._MAX_TEXT_WIDTH is None
+    fm = QFontMetrics(edit.document().defaultFont())
+    full = fm.horizontalAdvance(name)
+    icon = pill._icon_size_for(pill._pill_height(fm))
+    expected = full + pill._PAD_LEFT + icon + pill._GAP + pill._PAD_RIGHT
+    assert abs((right.x() - left.x()) - expected) <= 1
+    view = edit.viewport()
+    for x in (left.x() + 3, right.x() - 3):
+        point = QPoint(x, left.center().y())
+        qapp.sendEvent(view, QHelpEvent(QEvent.ToolTip, point, view.mapToGlobal(point)))
+        assert QToolTip.text() != "旧草稿的悬浮提示"
+        qtbot.mouseClick(view, Qt.LeftButton, pos=point)
+    assert opened == [path, path]
+    qtbot.mouseClick(view, Qt.LeftButton, Qt.ShiftModifier, pos=point)
+    qtbot.mouseClick(view, Qt.LeftButton, pos=point + QPoint(40, 0))
+    qtbot.mousePress(view, Qt.LeftButton, pos=point)
+    qtbot.mouseRelease(view, Qt.LeftButton, pos=point + QPoint(45, 0))
+    assert opened == [path, path]
+    edit.setTextCursor(obj)
+    qtbot.keyClick(edit, Qt.Key_O, Qt.ControlModifier)
+    assert opened == [path] * 3
+    assert edit.toPlainText() == f"[[{name}]] 正文"
+
+
+def test_inline_file_mention_shows_full_folder_name(qtbot, qapp, tmp_path):
+    import os
+
+    from PyQt5.QtGui import QFontMetrics
+
+    edit = SendableTextEdit()
+    qtbot.addWidget(edit)
+    edit.resize(540, 110)
+    edit.show()
+    qapp.processEvents()
+    folder = tmp_path / "非常长的项目资料归档文件夹名称"
+    folder.mkdir()
+    edit.insert_file_mention(str(folder) + os.sep)
+    assert edit.toPlainText() == f"[[{folder.name}]] "
+    obj = edit.document().find(chr(65532))
+    pill = edit._file_mention_object
+    fm = QFontMetrics(edit.document().defaultFont())
+    icon = pill._icon_size_for(pill._pill_height(fm))
+    expected = fm.horizontalAdvance(folder.name) + pill._PAD_LEFT + icon + pill._GAP + pill._PAD_RIGHT
+    left = edit.cursorRect(QTextCursor(edit.document()))
+    right = edit.cursorRect(obj)
+    assert abs((right.x() - left.x()) - expected) <= 1
 
 
 def test_existing_media_tooltips_retire_only_on_live_commit(qtbot, qapp, tmp_path):
@@ -192,7 +286,6 @@ def test_media_only_send_and_history_no_object_characters(qtbot):
 
 
 def test_vision_paths_follow_model_switch_and_preserve_file_content(tmp_path, monkeypatch):
-    from plugins.qt_frontend.dependencies import model_metadata
     from plugins.qt_frontend.utils.input_context import create_context
 
     monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
@@ -207,9 +300,8 @@ def test_vision_paths_follow_model_switch_and_preserve_file_content(tmp_path, mo
     assert all(p not in vision and p in plain for p in media)
     assert all(file in t and "原始内容 [[不替换]]" in t for t in (plain, vision))
     entry = {"input_meta": {"_raw_input_text": raw, "_input_attachments": paths}}
-    monkeypatch.setattr(model_metadata, "resolve_model_capabilities", lambda config: config)
-    assert host._queued_attachments(dict(entry, text=plain), {"supports_vision": True}) == (vision, media)
-    assert host._queued_attachments(dict(entry, text=vision, image_paths=media), {"supports_vision": False}) == (plain, [])
+    assert host._queued_attachments(dict(entry, text=plain), {"声明_支持图像": True}) == (vision, media)
+    assert host._queued_attachments(dict(entry, text=vision, image_paths=media), {"声明_支持图像": False}) == (plain, [])
 
 
 def test_local_video_uses_sample_frames_without_paths(qapp, tmp_path, monkeypatch):

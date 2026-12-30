@@ -4,7 +4,7 @@
 复刻 openhanako AgentTab 的单列结构（DriFox 化）：
 
     ┌────────────────────────────────────┐
-    │        ArcCardStack 弧形卡片堆叠     │
+    │        ArcCardStack 助手选择区     │
     │   名称 + ★主助手 + 操作行（重命名等）  │
     │   基本信息（昵称 / 称呼 / 用户头像）      │
     │   关于 Ta（人格 chips 切换）          │
@@ -28,6 +28,7 @@ from PyQt5.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -173,6 +174,27 @@ def fill_prompt(prompt: str, *, window_id: str = "", from_card: bool = False) ->
     return True
 
 
+class _AssistantName(QLabel):
+    """保留操作区宽度，名称太长时可悬停查看全文。"""
+
+    def __init__(self):
+        super().__init__()
+        self.setTextFormat(Qt.PlainText)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+
+    def setText(self, text):  # noqa: N802
+        self.setToolTip(text)
+        self.setAccessibleName(text)
+        self._fit()
+
+    def _fit(self):
+        super().setText(self.fontMetrics().elidedText(self.accessibleName(), Qt.ElideRight, self.width()))
+
+    def resizeEvent(self, event):  # noqa: N802
+        super().resizeEvent(event)
+        self._fit()
+
+
 class AssistantCardWidget(QWidget):
     """助手中心主卡片（单列滚动页）。"""
 
@@ -266,7 +288,7 @@ class AssistantCardWidget(QWidget):
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
 
-        # 1. 弧形卡片堆叠：置顶固定（不随下方分区滚动）
+        # 1. 助手选择区：置顶固定（不随下方分区滚动）
         self._stack = ArcCardStack()
         self._stack.selectionChanged.connect(self._on_select)
         self._stack.createRequested.connect(self._on_create)
@@ -294,12 +316,12 @@ class AssistantCardWidget(QWidget):
         self._avatar = RoundAvatar(size=44, text="?", color="#7C3AED", parent=self)
         self._avatar.setToolTip("头像跟随人格，切换人格自动更换")
         name_row.addWidget(self._avatar)
-        self._name_label = QLabel("(未选择)")
+        self._name_label = _AssistantName()
         self._name_label.setStyleSheet(
             f"color: {Colors.TEXT_PRIMARY}; background: transparent; border: none;"
             f"{get_font_family_css()} {font_size_css(20)}; font-weight: 700;"
         )
-        name_row.addWidget(self._name_label)
+        name_row.addWidget(self._name_label, 1)
         # 主助手星标：仅色点+tooltip，不做胶囊徽章
         self._primary_badge = QLabel("★")
         self._primary_badge.setToolTip("主助手")
@@ -308,8 +330,7 @@ class AssistantCardWidget(QWidget):
             f"{get_font_family_css()} {font_size_css(14)};"
         )
         self._primary_badge.hide()
-        name_row.addWidget(self._primary_badge)
-        name_row.addStretch()
+        name_row.insertWidget(1, self._primary_badge)
         for text, handler, danger in (
             ("设为主助手", self._on_set_primary, False),
             ("删除此助手", self._on_delete, True),
@@ -559,10 +580,13 @@ class AssistantCardWidget(QWidget):
         self._avatar.set_text("?")
 
     def _bind_editor(self, aid: str) -> None:
-        self._active_aid = aid
+        # 保存信号按当前助手落盘，切换前先提交输入，避免延迟回调丢失改名或写到另一助手。
+        self._profile.flush_pending_save()
         a = self._mgr.get(aid)
         if not a:
             return
+        self._active_aid = aid
+        self._profile.bind(a.name or a.id, a.user_addressing or self._mgr.user_name())
         # 选中仅加载编辑器（记忆/经验/置顶数据源均显式传 aid）；
         # 全局身份只看主助手，@提及是会话级临时切换
         ap = self._mgr.assistant_avatar_path(aid)
@@ -584,7 +608,6 @@ class AssistantCardWidget(QWidget):
                 return
             self._pending_bind = None
             mgr = self._mgr
-            self._profile.bind(a.name or a.id, a.user_addressing or mgr.user_name())
             shown = mgr.display_user_avatar_path(aid_capture)
             self._profile.set_user_avatar(shown, a.user_addressing or mgr.user_name())
             self._about.set_persona(a.yuan)
@@ -739,8 +762,7 @@ class AssistantCardWidget(QWidget):
         if name:
             self._name_label.setText(name)
             self._avatar.set_text(name)
-        if a.primary:
-            self._reload_all(select_aid=a.id)
+            self._stack.set_name(a.id, name)
 
     # ══════════════════════════════════════════════════
     #  用户头像（消息身份行显示）
@@ -1057,10 +1079,11 @@ class AssistantCardWidget(QWidget):
         a = self._mgr.get(self._active_aid)
         if not a:
             return
+        if a.tool_access == mode:
+            return
         a.tool_access = str(mode or "full")
         self._mgr.update(a)
         self._tool_access.set_mode(a.tool_access)
-        self._notify(f"预置工具已切换为「{mode}」，下一条消息生效")
 
     def _on_view_experience(self, category: str) -> None:
         if not self._active_aid:

@@ -243,7 +243,9 @@ def test_regular_plugin_drag_to_composer_and_back(ui_app, qtbot, ui_capture):
         qtbot.wait(350)
         _send_drag(grip, QEvent.MouseButtonPress, grip.mapToGlobal(grip.rect().center()))
         _send_drag(grip, QEvent.MouseMove, tm.mapToGlobal(tm.rect().center()))
-        assert not grip._thumbnail.geometry().contains(grip._preview._areas["completion"].center())
+        assert not grip._thumbnail.geometry().contains(
+            grip._preview.mapToGlobal(grip._preview._areas["completion"].center())
+        )
         ui_capture(tm, "plugin-drag-overview")
         target = tm.mapToGlobal(grip._preview._areas["completion"].center())
         _send_drag(grip, QEvent.MouseMove, target)
@@ -313,6 +315,7 @@ def test_unopened_session_entry_can_dock_directly_and_return(ui_app, qtbot):
         assert card.toPlainText() == "保留我的改动"
     finally:
         reg.unload_plugin(owner)
+        window.input_area.clear()  # 同一项目的空白会话会沿用本例写入的草稿。
         _reset_to_empty_session(window)
 
 
@@ -412,13 +415,16 @@ def test_window_can_return_from_composer_without_closing(ui_app, qtbot, ui_captu
             if target == "window":
                 _send_drag(grip, QEvent.MouseMove, tm.mapToGlobal(grip._preview._areas["left"].center()))
                 assert grip._preview.target == "left"
-                assert grip._preview._areas["left"].contains(grip._thumbnail.geometry().center())
+                assert grip._preview._areas["left"].contains(
+                    grip._preview.mapFromGlobal(grip._thumbnail.geometry().center())
+                )
                 ui_capture(tm, "plugin-drag-sidebar")
             point = tm.mapToGlobal(grip._preview._areas[target].center())
             _send_drag(grip, QEvent.MouseMove, point)
             assert grip._preview.target == target
             if target == "window":
-                assert grip._preview._areas["window"].bottom() < grip._thumbnail.y() < 80
+                local = grip._preview.mapFromGlobal(grip._thumbnail.pos())
+                assert grip._preview._areas["window"].bottom() < local.y() < 80
                 ui_capture(tm, "plugin-drag-window")
             _send_drag(grip, QEvent.MouseButtonRelease, point)
             if target == "completion":
@@ -460,4 +466,5 @@ def test_completion_session_bound_docked_then_trash(ui_app, qtbot):
         assert fresh is not draft and fresh.toPlainText() == "原始输入"
     finally:
         reg.unload_plugin(owner)
+        window.input_area.clear()  # 同一项目的空白会话会沿用本例写入的草稿。
         _reset_to_empty_session(window)

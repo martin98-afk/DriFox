@@ -1,0 +1,16 @@
+{
+  "name": "zero_desktop",
+  "display_name": {"zh": "Zero 桌面"},
+  "description": "按契约装配原生桌面和扩展运行时",
+  "type": "system",
+  "version": "1.0.0",
+  "api_version": 2,
+  "components": {"services": true},
+  "capabilities": [],
+  "system_services": {
+    "modes": ["zero-desktop"],
+    "entries": {"zero-desktop": "launch"},
+    "uses": ["frontend.desktop", "desktop.runtime"]
+  },
+  "reload_paths": {"composition.py": ["services"]}
+}

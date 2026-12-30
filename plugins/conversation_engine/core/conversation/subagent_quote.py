@@ -29,7 +29,8 @@ _REPLY_MARKER = re.compile(r"(`+|~{3,})|<(/?)think\s*>", re.IGNORECASE)
 
 def visible_reply(text: str) -> str:
     """去掉子代理结果中的思考块。截断的思考不能成为主会话的回信。"""
-    if not text or "<" not in text:
+    # 只有开标签能触发删除。大量含比较运算符的代码无需逐字符匹配 Markdown。
+    if not text or ("<t" not in text and "<T" not in text):
         return text
     parts = []
     code = ""
@@ -129,7 +130,9 @@ def extract_quote_meta(msg: Any) -> Optional[Dict[str, Any]]:
     from .message_content import content_to_text  # 延迟导入避免模块循环
 
     text = content_to_text(msg.get("content", "")).replace("\r\n", "\n")
-    text = re.sub(r"<[^>]*-hook>(.*?)</[^>]*-hook>", r"\1", text, flags=re.DOTALL).strip()
+    if "-hook>" in text:
+        text = re.sub(r"<[^>]*-hook>(.*?)</[^>]*-hook>", r"\1", text, flags=re.DOTALL)
+    text = text.strip()
     if not text:
         text = str(msg.get("_subagent_mail", {}).get("body") or "").strip() if has_envelope else ""
     if not text:
@@ -158,18 +161,16 @@ def extract_quote_meta(msg: Any) -> Optional[Dict[str, Any]]:
         thread_id, turn_id = tid_m.group(1), tid_m.group(2)
         head_part, _, tail_part = rest.partition(tid_m.group(0))
         prompt = head_part.strip()
-        lines = tail_part.split("\n")
-        # 首行若是「。请用 subagent_thread(...) 回答。」模型指令而后面还有正文，剥掉首行
-        if len(lines) > 1 and "subagent_thread" in lines[0] and "请用" in lines[0]:
-            lines = lines[1:]
-        elif len(lines) == 1:
-            # 单行包裹：辅助对策——按 "回答。" 切掉模型提示尾（一般 body 在新行才有）
-            truncated = lines[0]
-            idx = truncated.find("回答。")
-            if "subagent_thread" in truncated and idx >= 0:
-                truncated = truncated[idx + len("回答。") :]
-            lines = [truncated]
-        body = "\n".join(lines).lstrip("。 \n").strip()
+        # 只检查首行，长回复正文不拆行再拼接。
+        end = tail_part.find("\n")
+        if end >= 0:
+            if tail_part.find("subagent_thread", 0, end) >= 0 and tail_part.find("请用", 0, end) >= 0:
+                tail_part = tail_part[end + 1 :]
+        elif "subagent_thread" in tail_part:
+            idx = tail_part.find("回答。")
+            if idx >= 0:
+                tail_part = tail_part[idx + len("回答。") :]
+        body = tail_part.lstrip("。 \n").strip()
     else:
         task_m = _LEGACY_TASK_ID.search(rest)
         if task_m:

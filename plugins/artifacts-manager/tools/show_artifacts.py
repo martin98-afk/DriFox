@@ -8,11 +8,12 @@ UI 与落库全走宿主通用链路：``ToolResult.artifacts`` → chat_worker 
 每个成果可带一句 ``description``（这个文件是干什么的、用户拿它能做什么），
 显示在成果栏条目上。不读文件内容、不复制、不移动、不生成文件。
 """
+
 import os
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from drifox_zero.sdk import ToolResult
+from drifox_zero.sdk import IMAGE_EXTENSIONS, ToolResult
 
 GROUP_READ = "文件读取"
 MAX_PATHS = 8
@@ -22,7 +23,7 @@ _SCHEMA = {
     "function": {
         "name": "show_artifacts",
         "description": (
-            "把已存在的文件放入当前消息卡片成果栏，供用户预览/打开/拖拽导出。用于交付成品：图表、报告、导出、截图。"
+            "把本轮成品放入成果栏，供预览、打开或拖拽导出。视频有播放入口，图片、视频返回可在正文引用的 Markdown。"
             "每项必须写 description：文件干什么、用户拿它能做什么。"
             "相对路径按会话工作目录解析，工作目录外必须给绝对路径。不读内容、不生成、不复制、不移动。一次最多 8 个。"
         ),
@@ -83,6 +84,31 @@ def _parse_entries(kwargs):
     return entries
 
 
+def _preview(args: dict) -> str:
+    """折叠头只列成果说明，完整路径仍可在参数区查看。"""
+    entries = _parse_entries(args) or []
+    labels = [desc or Path(path).name for path, desc in entries[:2]]
+    result = " · ".join(" ".join(label.split())[:40] for label in labels)
+    return f"{result} 等 {len(entries)} 项" if len(entries) > 2 else result
+
+
+def _reference(path: Path) -> str:
+    """已核实的媒体给出正文写法，原生路径仍由成果栏持有。"""
+    ext = path.suffix.lower()
+    if ext in IMAGE_EXTENSIONS or ext == ".svg":
+        label = "![预览]"
+    elif ext in {".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi", ".ogv"}:
+        label = "[播放视频]"
+    else:
+        return str(path)
+    target = path.as_posix()
+    if any(c in target for c in '<>[]\r\n\t"`\\'):
+        target = path.as_uri()
+    elif any(c in target for c in " ()"):
+        target = f"<{target}>"
+    return f"{label}({target})"
+
+
 def _show_impl(tool_ctx, **kwargs):
     workdir = Path(tool_ctx["workdir"]) if tool_ctx.get("workdir") else None
     entries = _parse_entries(kwargs)
@@ -97,8 +123,8 @@ def _show_impl(tool_ctx, **kwargs):
     skipped = []
     for p, desc in entries:
         try:
-            full = _resolve(workdir, p)
-        except (OSError, ValueError):
+            full = _resolve(workdir, p).absolute()
+        except OSError, RuntimeError, ValueError:
             skipped.append(p)
             continue
         if not full.is_file():
@@ -121,7 +147,7 @@ def _show_impl(tool_ctx, **kwargs):
     lines = [f"已放入成果栏（{len(items)} 项）："]
     for it in items:
         desc = it.get("description")
-        lines.append(f"- {it['path']}" + (f" — {desc}" if desc else ""))
+        lines.append(f"- {_reference(Path(it['path']))}" + (f" — {desc}" if desc else ""))
     if skipped:
         lines.append(f"跳过 {len(skipped)} 项（不存在或不是文件）：{', '.join(skipped)}")
     if truncated:
@@ -134,6 +160,7 @@ def register(registry):
         "show_artifacts",
         _SCHEMA,
         impl=_show_impl,
+        preview=_preview,
         danger="safe",
         icon="folder",
         cn_name="展示成果",

@@ -170,7 +170,7 @@ def test_budget_does_not_drop_tools_if_discovery_is_unavailable():
 
 def test_auto_defers_specialists_without_losing_pins_or_team():
     tools = _schemas(
-        "read", "grep", "edit", "write", "bash", "show_artifacts", "tool_search", "tool_execute",
+        "read", "grep", "edit", "write", "bash", "show_artifacts", "capture_preview", "tool_search", "tool_execute",
         "programmatic", "multi_edit", "subagent", "team_manage", "team_send_message",
     )
     before = deepcopy(tools)
@@ -180,7 +180,7 @@ def test_auto_defers_specialists_without_losing_pins_or_team():
         return [s["function"]["name"] for s in project_tools(schemas, cfg, **kwargs)]
 
     direct = [
-        "read", "grep", "edit", "write", "bash", "show_artifacts",
+        "read", "grep", "edit", "write", "bash", "show_artifacts", "capture_preview",
         "tool_search", "tool_execute", "programmatic", "multi_edit",
     ]
     assert names(tools) == direct

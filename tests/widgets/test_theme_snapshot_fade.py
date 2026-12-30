@@ -77,6 +77,7 @@ def test_reentry_keeps_single_overlay(qapp, monkeypatch):
     if calls[1][2]:  # 动画态：旧层销毁、新层驻留
         assert not second.isHidden(), "新层须驻留"
         assert first.isHidden() or not first.isVisible(), "旧层须已销毁/隐藏"
+        assert not first._fade_anim.state(), "销毁延后期间旧层不能再推进或完成动画"
     else:  # 直通态：两次都同步清理
         assert first.isHidden() and second.isHidden()
     h.close()

@@ -107,9 +107,10 @@ class ReviewBridge(ClipboardBridge):
             path = create_context(title, text)
         except OSError, ValueError:
             return "保存审阅引用失败"
-        editor.files_dropped.emit([path])
+        # 先移到末尾，避免内联引用替换用户在草稿里选中的正文。
         cursor = editor.textCursor()
         cursor.movePosition(QTextCursor.End)
         editor.setTextCursor(cursor)
+        editor.files_dropped.emit([path])
         editor.setFocus()
         return ""

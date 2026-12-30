@@ -6,7 +6,7 @@
 - 卡片成果栏面板：``register_card_inline_panel(panel_id="artifacts")``，
   面板类见 ``artifact_panel.InlineArtifactPanel``。
 - 成果展示工具：``tools/show_artifacts.py``，返回 ``ToolResult.artifacts``，
-  由宿主通用链路投递到本面板。
+  由宿主通用链路投递到本面板。正文图片由助手的 Markdown 引用决定，工具返回时只更新成果栏。
 
 宿主契约：
 

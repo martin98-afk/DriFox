@@ -20,6 +20,15 @@ def panel(qtbot):
     widget._stop_anim_timer()
 
 
+def test_hide_after_animation_cleanup(panel):
+    del panel._anim_timer
+    try:
+        panel.hide()
+        assert panel.isHidden()
+    finally:
+        panel._anim_timer = None
+
+
 def test_removing_question_tab_stops_idle_animation(panel, qtbot):
     panel.add_tab("等待回答")
     panel.update_tab_question(0, True)

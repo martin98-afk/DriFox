@@ -77,8 +77,9 @@ from ..utils.scroll_tuning import install_fast_wheel
 from ..utils.appearance import get_font_family_css, get_icon, get_unified_font
 from .cards.settings.personal_account_row import PersonalAccountRow
 from .elided_label import _ElidedLabel
+from .file_drop import FILE_DRAG_EVENTS, handle_file_drag
 from .grid_menu import GridEntry, GridMenu
-from .rounded_menu import ActionMenu, RoundedMenu
+from .rounded_menu import ActionMenu
 from .simple_hover_tooltip import install_hover_tooltip
 from .workspace_tree import (
     _SCROLLBAR_RESERVE,
@@ -144,6 +145,9 @@ _TREE_INDENT_TAB = 14
 _TREE_INDENT_SESSION = 42
 # 单个项目下最多渲染的非置顶历史会话条数（侧栏窄，防止一次性构建上百行；置顶不受限）
 _TREE_MAX_SESSIONS = 50
+
+_EXPANDED_LEFT = 6
+_EXPANDED_RIGHT = 8
 
 
 # 项目头像（缩写 + 稳定色）缓存：颜色由 crc32(name) 决定，与会话无关，可安全缓存。
@@ -909,7 +913,7 @@ class _PluginGridMenu(GridMenu):
                 pressed = getattr(self, "_context_entry", None)
                 self._context_entry = None
                 payload = obj.property("pluginPayload")
-                if payload is not None and pressed is obj.entry:
+                if payload is not None and pressed is obj.entry and obj.visibleRegion().contains(event.pos()):
                     self._show_cell_context(obj, payload, event.pos())
             return True
         return super().eventFilter(obj, event)
@@ -2324,10 +2328,10 @@ _NEW_CHAT_MENU_ICON_CACHE: dict = {}
 
 
 def _make_new_chat_menu_icon(kind: str, px: int) -> QIcon:
-    """「新建对话」更多菜单图标：沙漏（临时对话页）/ 放大镜（搜索会话）。
+    """「新建对话」行尾搜索按钮图标：放大镜（搜索会话）；沙漏（临时对话页）保留。
 
-    两枚图标统一 1.9 线性描边、同一灰阶（浅色 #4b5563 / 深色 #d6d9de），
-    按 px 渲染后由 QIcon 缩放到菜单图标框，HiDPI 下保持清晰。
+    统一 1.9 线性描边、同一灰阶（浅色 #4b5563 / 深色 #d6d9de），
+    按 px 渲染后由 QIcon 缩放，HiDPI 下保持清晰。
     """
     color = "#d6d9de" if isDarkTheme() else "#4b5563"
     key = (kind, int(px), color)
@@ -2603,9 +2607,9 @@ class UIPluginRow(_SidebarRow):
             self._icon_theme_is_dark = _is_dark
             if self._plugin_name:
                 try:
-                    from ..dependencies import extensions_manager
+                    from ..dependencies import plugin_catalog
 
-                    pm = extensions_manager()
+                    pm = plugin_catalog
                     plugin = pm.get_plugin(self._plugin_name)
                     icon_config = getattr(plugin, "icon_config", None) if plugin else None
                     icon_path = icon_config.get("dark" if _is_dark else "light") if icon_config else None
@@ -2685,6 +2689,7 @@ class TabPanel(QWidget):
     newSessionInWorkspaceRequested = pyqtSignal(str, str)  # 工作区树：在 项目 + 工作树 下新建对话页
     openSessionRecordRequested = pyqtSignal(object)  # 工作区树：打开历史会话（轻量会话记录 dict）
     newProjectRequested = pyqtSignal()  # 工作区树：标题行「+」新建项目（选文件夹流程）
+    projectFoldersDropped = pyqtSignal(list)
 
     def __init__(self, parent=None, *, defer_content=False):
         super().__init__(parent)
@@ -2849,9 +2854,9 @@ class TabPanel(QWidget):
         self._plugin_separator_2.setVisible(False)
         layout.addWidget(self._plugin_separator_2)
 
-        # ── 顶部：「新建对话」行（复用插件行 uiPluginRow 布局惯例）+ 模式按钮 ──
-        # 历史页可用时直接显示搜索，三点菜单保留旧入口。
-        # 收起态隐藏文案与三点，只留 icon（46px 窄条容不下）。
+        # ── 顶部：「新建对话」行（复用插件行 uiPluginRow 布局惯例）──
+        # 历史页可用时行尾显示搜索按钮：点击打开、再点收起（旧三点菜单已移除）。
+        # 收起态隐藏文案与搜索按钮，只留 icon（46px 窄条容不下）。
         # ★ 分支入口已迁移到助手消息卡片页脚（用户可在任意一条消息处分支）。
         self._top_bar = QWidget(self)
         top_layout = QHBoxLayout(self._top_bar)
@@ -2881,25 +2886,13 @@ class TabPanel(QWidget):
         self._history_search_btn.setCursor(Qt.PointingHandCursor)
         self._history_search_btn.clicked.connect(self._open_history_search)
         self._history_search_btn.hide()
+        self._history_search_btn.installEventFilter(self)
         new_row_layout.addWidget(self._history_search_btn)
-        # 行尾三点：更多新建方式（临时对话页收在菜单里，不再单独占一个按钮）
-        # 与标题栏「切换页面」同一外观：24×24 点击区、16px 横向三点、同款 hover。
-        self._new_more_btn = QPushButton(self._new_chat_row)
-        self._new_more_btn.setIcon(get_icon("更多"))
-        self._new_more_btn.setIconSize(QSize(scale_icon_size(16), scale_icon_size(16)))
-        self._new_more_btn.setFixedSize(24, 24)
-        self._new_more_btn.setStyleSheet(get_icon_button_style())
-        self._new_more_btn.setCursor(Qt.PointingHandCursor)
-        self._new_more_btn.setAccessibleName("更多对话操作")
-        self._new_more_btn.clicked.connect(self._show_new_chat_menu)
-        for button in (self._history_search_btn, self._new_more_btn):
-            button.installEventFilter(self)
-        new_row_layout.addWidget(self._new_more_btn)
         self._new_chat_row.mousePressEvent = self._on_new_chat_row_clicked
         top_layout.addWidget(self._new_chat_row, 1)
         self._update_new_chat_icon()
         # 项目统一 hover tooltip（禁用 Qt 原生样式）。只挂行级一份：
-        # filter 覆盖整行几何（含 icon/文案/三点按钮），子控件穿越不闪断；
+        # filter 覆盖整行几何（含 icon/搜索按钮），子控件穿越不闪断；
         # 子控件再单独挂会造成同屏双 tooltip 叠加。
         install_hover_tooltip(self._new_chat_row, "新建对话")
 
@@ -2947,9 +2940,11 @@ class TabPanel(QWidget):
         self._history_host = QWidget(self)
         self._history_host.setObjectName("historyWebHost")
         self._history_host.setStyleSheet("background: transparent;")
-        _history_layout = QVBoxLayout(self._history_host)
-        _history_layout.setContentsMargins(0, 0, 0, 0)
-        _history_layout.setSpacing(0)
+        from .tab_manager_window import _DockRevealLayout
+
+        self._history_layout = _DockRevealLayout(self._history_host)
+        self._history_layout.setContentsMargins(0, 0, 0, 0)
+        self._history_layout.setSpacing(0)
         self._history_page = None
         self._history_host.setVisible(False)
         layout.addWidget(self._history_host, 1)
@@ -3006,6 +3001,12 @@ class TabPanel(QWidget):
         self._apply_scroll_surface(self._tree_widget)
         self._tree_scroll.setVisible(False)
         layout.addWidget(self._tree_scroll, 1)
+
+        # 只接收历史列表的投放，保留插件自带列表、导航和账户栏的交互。
+        self._project_drop_targets = (self._history_host, self._scroll_area.viewport(), self._tree_scroll.viewport())
+        for target in self._project_drop_targets:
+            target.setAcceptDrops(True)
+            target.installEventFilter(self)
 
         # ── 标题栏 tab 配套列表区域 ──
         # 与原生会话列表 / 工作区树共用同一块伸缩空间，保留上方「新建对话」
@@ -3153,9 +3154,9 @@ class TabPanel(QWidget):
         except Exception:
             sidebar_items = []
 
-        from ..dependencies import extensions_manager
+        from ..dependencies import plugin_catalog
 
-        pm = extensions_manager()
+        pm = plugin_catalog
 
         # 用户固定（pin）：优先级最高，固定项置常驻区顶部
         # 条目采集/分组/排序与能力池 plugin.entries 共用同一实现（registries/sidebar_entries）
@@ -3300,12 +3301,10 @@ class TabPanel(QWidget):
             logger.error(f"[TabPanel] 侧边栏插件项 {info.item_id} 回调失败：{e}")
 
     # ── 侧边栏收起/展开 ──
-    def set_animating(self, animating: bool):
-        """标记侧边栏宽度动画进行中：动画期间抑制 resizeEvent 自动展开
-
-        由 TabManagerWindow 宽度动画开始/结束时调用。
-        """
+    def set_animating(self, animating: bool, *, reveal_width: int = 0):
+        """按钮开合期间由外框裁剪历史页。手动拖拽仍逐帧重排。"""
         self._animating = animating
+        self._history_layout.set_reveal_width(max(0, reveal_width - _EXPANDED_LEFT - _EXPANDED_RIGHT))
 
     def set_dragging_splitter(self, dragging: bool):
         """标记用户正按住 splitter 把手拖动（拖拽会话开关）
@@ -3421,10 +3420,9 @@ class TabPanel(QWidget):
         self._apply_platform_compact_style(self._collapsed)
 
         if self._collapsed:
-            # 收起时新建行只剩 icon（46px 窄条容不下文案与三点）
+            # 收起时新建行只剩 icon（46px 窄条容不下文案与搜索按钮）
             if getattr(self, "_new_chat_row", None) is not None:
                 self._new_chat_label.setVisible(False)
-                self._new_more_btn.setVisible(False)
                 # 图标居中（与插件行同一图标轴），内边距归零让行宽 = rail 宽
                 self._new_chat_row.layout().setContentsMargins(0, 4, 0, 4)
                 self._new_chat_row.layout().setAlignment(self._new_chat_icon, Qt.AlignHCenter)
@@ -3434,7 +3432,6 @@ class TabPanel(QWidget):
             # 展开时恢复新建行完整形态
             if getattr(self, "_new_chat_row", None) is not None:
                 self._new_chat_label.setVisible(True)
-                self._new_more_btn.setVisible(True)
                 self._new_chat_row.layout().setAlignment(self._new_chat_icon, Qt.Alignment())
                 self._new_chat_row.layout().setContentsMargins(8, 0, 6, 0)
             # 展开时恢复 个人 完整显示
@@ -3487,7 +3484,7 @@ class TabPanel(QWidget):
             self.layout().setContentsMargins(0, top, 4, 0)
         else:
             # 展开态折中留白：左 6 / 右 8 / 底 2（mac 顶部 38 为标题栏让位）
-            self.layout().setContentsMargins(6, top, 8, 2)
+            self.layout().setContentsMargins(_EXPANDED_LEFT, top, _EXPANDED_RIGHT, 2)
         self._list_layout.setContentsMargins(0, 0, 0 if compact else 6, 0)
         if compact:
             self._top_bar.layout().setContentsMargins(0, 4, 0, 2)
@@ -3541,9 +3538,9 @@ class TabPanel(QWidget):
         entries = list(getattr(self, "_custom_plugin_entries", []))
         if not entries:
             return
-        from ..dependencies import extensions_manager
+        from ..dependencies import plugin_catalog
 
-        pm = extensions_manager()
+        pm = plugin_catalog
         anchor = self._custom_plugin_row
         # 位置：左缘对齐窗口（侧栏）左缘，从按钮下缘向下展开。弹窗与按钮同
         # 一条竖轴，点完按钮鼠标只需往下移；下方放不下时翻到按钮上方。
@@ -3784,9 +3781,9 @@ class TabPanel(QWidget):
         if info is None:
             return
         try:
-            from ..dependencies import extensions_manager
+            from ..dependencies import plugin_catalog
 
-            icon = self._get_plugin_icon(extensions_manager(), info.plugin_name)
+            icon = self._get_plugin_icon(plugin_catalog, info.plugin_name)
             if icon is not None and not icon.isNull():
                 self._custom_plugin_row.set_icon(icon)
         except Exception:  # noqa: BLE001
@@ -3804,15 +3801,22 @@ class TabPanel(QWidget):
             self._new_chat_icon.setPixmap(_tint_pixmap(pm, Colors.TEXT_ACCENT))
 
     def _on_new_chat_row_clicked(self, event):
-        """「新建对话」行点击 = 普通新建对话页（三点按钮自身消费事件不冒泡）"""
+        """「新建对话」行点击 = 普通新建对话页（搜索按钮自身消费事件不冒泡）"""
         from PyQt5.QtCore import Qt as _Qt
 
         if event.button() == _Qt.LeftButton:
             self.newTabRequested.emit()
 
+    def release_project_drop_targets(self):
+        for target in self._project_drop_targets:
+            target.setAcceptDrops(False)
+
     def eventFilter(self, obj, event):
+        if event.type() in FILE_DRAG_EVENTS and obj in self._project_drop_targets and not self._collapsed:
+            if handle_file_drag(obj, event, self.projectFoldersDropped.emit, project=True):
+                return True
         # 行内按钮共用一个悬浮提示，横向移入按钮时切换文案。
-        if obj is self._new_more_btn or obj is self._history_search_btn:
+        if obj is self._history_search_btn:
             if event.type() == QEvent.Enter:
                 self._new_chat_row.setToolTip(obj.accessibleName())
             elif event.type() in (QEvent.Leave, QEvent.Hide):
@@ -3820,55 +3824,15 @@ class TabPanel(QWidget):
         return super().eventFilter(obj, event)
 
     def _open_history_search(self):
+        """行尾搜索按钮：交给历史页按当前状态切换（点击打开、再点收起）。"""
         page = self._history_page
         if callable(getattr(page, "open_search", None)) and page.isVisible():
             page.open_search()
 
-    def _show_new_chat_menu(self):
-        """行尾三点菜单：新建临时对话页、搜索会话。
-
-        定位与样式对齐标题栏「切换页面」菜单：右缘对齐锚点、下沉 5px；
-        RoundedMenu 保证 macOS 不走原生 NSMenu，QSS 圆角/行高才能生效。
-        图标与文字用确定几何：图标左缩 6px（距菜单外缘 12px），文字左 padding
-        12px + Qt 固定 4px 图标文字间隔 - 图标左缩 6px = 10px 间距。
-        """
-        from PyQt5.QtCore import QPoint
-
-        menu = RoundedMenu(self._new_more_btn)
-        # QSS 的 font-size 只影响绘制，QMenu 的 sizeHint 仍按默认字体算宽度，
-        # 图标宽度会被漏算导致菜单过窄；把菜单字体设成同一像素字号让宽度算对。
-        _menu_font = get_unified_font(13)
-        _menu_font.setPixelSize(scale_font_size(13))
-        menu.setFont(_menu_font)
-        icon_px = scale_icon_size(16)
-        if icon_px != 16:
-            # QMenu 图标框由 PM_SmallIconSize 决定，QSS 的 QMenu::icon width/height
-            # 在 Windows 下不生效（只认 left）；字号放大后图标仍 16px 会与文字比例失衡。
-            menu._icon_size_style = _MenuIconSizeStyle(icon_px)
-            menu.setStyle(menu._icon_size_style)
-        menu.setStyleSheet(
-            self._tab_menu_stylesheet()
-            + f"QMenu::item {{ padding: 7px 12px 7px 12px; border-radius: 7px; {get_font_family_css()} }}"
-            + "QMenu::icon { left: 6px; }"
-        )
-        temp_action = menu.addAction(_make_new_chat_menu_icon("temp", icon_px), "新建临时对话页")
-        page = self._history_page
-        search_action = None
-        if callable(getattr(page, "open_search", None)) and page.isVisible():
-            search_action = menu.addAction(_make_new_chat_menu_icon("search", icon_px), "搜索会话")
-        pos = self._new_more_btn.rect().bottomRight() + QPoint(1 - menu.sizeHint().width(), 5)
-        pos.setX(max(pos.x(), -self._new_more_btn.x()))
-        action = menu.exec_(self._new_more_btn.mapToGlobal(pos))
-        menu.deleteLater()
-        if action == temp_action:
-            self.newTempTabRequested.emit()
-        elif search_action is not None and action == search_action and page is self._history_page:
-            self._open_history_search()
-
     def _refresh_top_bar_style(self):
         """刷新顶部行样式：「新建对话」行（颜色/字体/图标）+ 图标按钮（主题图标/图标尺寸）
 
-        [PERF] QSS 走同串短路；图标（新建会话 pixmap / 「⋯」）
+        [PERF] QSS 走同串短路；图标（新建会话 pixmap / 搜索）
         仅在明暗模式翻转或图标尺寸变化时重建——主题刷新会每轮走到这里，
         纯色切换下图标本身不变。
         """
@@ -3886,13 +3850,9 @@ class TabPanel(QWidget):
         if getattr(self, "_top_bar_icon_sig", None) != _icon_sig:
             self._top_bar_icon_sig = _icon_sig
             self._update_new_chat_icon()
-            # 「⋯」是主题感知图标：明暗翻转时重取，避免位图缓存停留在旧配色
-            if getattr(self, "_new_more_btn", None) is not None:
-                self._new_more_btn.setIcon(get_icon("更多"))
+            # 搜索是主题感知图标：明暗翻转时重取，避免位图缓存停留在旧配色
             self._history_search_btn.setIcon(_make_new_chat_menu_icon("search", _icon_px))
-        for _btn in (self._new_more_btn, self._history_search_btn):
-            if _btn is not None:
-                _btn.setIconSize(QSize(_icon_px, _icon_px))
+        self._history_search_btn.setIconSize(QSize(_icon_px, _icon_px))
 
     def _batch_adding(self) -> bool:
         return getattr(self, "_batch_add_depth", 0) > 0
@@ -4932,9 +4892,12 @@ class TabPanel(QWidget):
         history_active = show_history and page is not None
         if not self._collapsed:
             self._top_bar.layout().setContentsMargins(3, 6, 5, 0 if history_active else 8)
+        # 同一空间只给一个列表，避免两者短暂平分高度，导致 Web 页多排版一帧。
+        if not history_active:
+            self._history_host.hide()
         self._scroll_area.setVisible(not tree_active and not history_active)
-        self._history_host.setVisible(history_active)
         if history_active:
+            self._history_host.show()
             self._stop_anim_timer()
         elif self._streaming_count + self._question_count + self._error_count + self._unread_count:
             self._ensure_anim_timer()
@@ -5081,11 +5044,11 @@ class TabPanel(QWidget):
         widget.setVisible(not use_button)
         button = self._list_expand_button
         if use_button:
-            from ..dependencies import extensions_manager
+            from ..dependencies import plugin_catalog
 
             icon = QIcon(info.icon_path)
             if icon.isNull():
-                icon = self._get_plugin_icon(extensions_manager(), info.plugin_name)
+                icon = self._get_plugin_icon(plugin_catalog, info.plugin_name)
             button.setIcon(icon if icon and not icon.isNull() else get_icon("tab切换"))
             label = f"展开{info.label or tab_id}列表"
             button.setToolTip(label)
@@ -5821,8 +5784,10 @@ class TabPanel(QWidget):
 
     def hideEvent(self, event):
         super().hideEvent(event)
-        if self._anim_timer is not None:
-            self._anim_timer.stop()
+        # 父窗口销毁时 Qt 仍可能投递隐藏事件，Python 实例属性已先被清掉。
+        timer = getattr(self, "_anim_timer", None)
+        if timer is not None:
+            timer.stop()
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -6143,7 +6108,7 @@ class TabPanel(QWidget):
                 pass
 
     def _tab_menu_stylesheet(self) -> str:
-        """右键菜单统一样式（TabItem 菜单、团队框菜单与「新建对话」三点菜单共用）
+        """右键菜单统一样式（TabItem 菜单与团队框菜单共用）
 
         外观由 get_popup_menu_style 统一：与标题栏「切换页面」弹窗同圆角、
         同底、同行高亮，避免同一侧栏里两个「⋯」弹出两种风格。
@@ -6192,31 +6157,24 @@ class TabPanel(QWidget):
                 self._cancel_team_close_confirm(team_id)
 
     def contextMenuEvent(self, event):
-        """显示右键菜单
+        """显示右键菜单：侧栏仅团队框 header 保留团队菜单。
 
-        右键点击了哪个标签页就操作哪个标签页；
-        如果没有点击到任何标签页（如点击空白区域），则操作当前选中的标签页。
-        团队框 header 命中时弹出团队专属菜单（不回退到当前选中 tab 的菜单）。
+        普通会话/空白区域不再弹原生菜单（会话操作由历史 Web 页自身的右键菜单
+        提供；「新建对话」行等非列表区域的右键事件直接吞掉，不回退到当前选中
+        会话的菜单）。
         """
-        # ── 确定右键点击对应的标签页索引 ──
-        clicked_index = self._active_index  # 默认回退到当前选中
         container = self._active_list_container()
         list_pos = container.mapFromGlobal(event.globalPos())
         child = container.childAt(list_pos)
         while child is not None and child is not container:
-            if isinstance(child, TabItem):
-                if child in self._items:
-                    clicked_index = self._items.index(child)
-                break
             if child.objectName() in ("teamGroup", "teamGroupHeader"):
-                # 团队框 header：弹团队菜单（此前会错位回退到 _active_index 的 tab 菜单）
+                # 团队框 header：弹团队菜单
                 team_id = child.property("teamId")
                 if team_id:
                     self._show_team_context_menu(team_id, event.globalPos())
                     return
             child = child.parentWidget()
-
-        self.show_member_menu(clicked_index, event.globalPos())
+        event.accept()
 
     def show_member_menu(self, clicked_index: int, global_pos: QPoint):
         """普通标签和抽屉成员复用单会话菜单。"""

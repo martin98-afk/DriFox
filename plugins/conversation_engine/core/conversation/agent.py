@@ -533,9 +533,8 @@ class AgentManager:
             # （运行时 toggle 靠卸载生效，这里兜住重启后的场景）
             if not pm.is_component_enabled(plugin.name, "agents"):
                 return
-            agent_dir = plugin.path / "agents"
-            if agent_dir.exists():
-                self._load_agents_from_dir(agent_dir, source_plugin=plugin.name)
+            # _load_agents_from_dir 已负责检查目录是否存在。
+            self._load_agents_from_dir(plugin.path / "agents", source_plugin=plugin.name)
         except (ImportError, Exception):
             pass
 
@@ -548,7 +547,7 @@ class AgentManager:
             if not pm.is_component_enabled(plugin.name, "hooks"):
                 return
             hooks_dir = plugin.path / "hooks"
-            if not hooks_dir.exists() or not hooks_dir.is_dir():
+            if not hooks_dir.is_dir():
                 return
             # 使用插件名作为 skill_name，确保每个插件的 hooks 独立可寻址
             # is_system_plugin 用于标记系统内置插件的 hook，在 UI 上禁止删除
@@ -655,6 +654,8 @@ class AgentManager:
         agent_dir = plugin.path / "agents"
         if agent_dir.exists():
             self._load_agents_from_dir(agent_dir, source_plugin=plugin_name)
+        else:
+            _agent_file_cache.pop(plugin_name, None)
 
         count = len(self._plugin_agents.get(plugin_name, set()))
         logger.info(
@@ -760,13 +761,18 @@ class AgentManager:
             from ...dependencies import extensions_manager
 
             pm = extensions_manager()
-            if pm.is_initialized():
+            manager = self._hook_manager
+            if manager is not None and pm.is_initialized():
+                has_source = getattr(manager, "_has_hook_source", None)
                 for plugin in pm.get_enabled_plugins():
                     hooks_dir = plugin.path / "hooks"
-                    hooks_file = hooks_dir / "hooks.json"
-                    if hooks_dir.exists() and hooks_dir.is_dir():
-                        self._hook_manager._clear_config_watcher(str(hooks_file))
-                        self._hook_manager.unregister_skill_hooks(plugin.name)
+                    hooks_file = str(hooks_dir / "hooks.json")
+                    # 两项注销均为空操作时无需访问磁盘。兼容旧版管理器仍按目录判断。
+                    if has_source is not None and not has_source(plugin.name, hooks_file):
+                        continue
+                    if hooks_dir.is_dir():
+                        manager._clear_config_watcher(hooks_file)
+                        manager.unregister_skill_hooks(plugin.name)
         except (ImportError, Exception):
             pass
 
@@ -820,6 +826,7 @@ class AgentManager:
         # 缓存 key：插件名（增量重载）或目录路径（后备目录加载）
         cache_key = source_plugin or str(agents_dir)
         file_cache = _agent_file_cache.setdefault(cache_key, {})
+        stale = set(file_cache)
 
         # 逐条 Loaded DEBUG 在冷启动首扫可达 50+ 条，每条一次管道写入（10 个
         # enqueue sink 串行 put），管道满时阻塞主线程（2026-11-06 实测 500ms）。
@@ -829,6 +836,7 @@ class AgentManager:
         for md_file in agents_dir.glob("*.md"):
             try:
                 fpath = str(md_file)
+                stale.discard(fpath)
                 try:
                     mtime = md_file.stat().st_mtime
                 except OSError:
@@ -872,6 +880,7 @@ class AgentManager:
         for yaml_file in agents_dir.glob("*.yaml"):
             try:
                 fpath = str(yaml_file)
+                stale.discard(fpath)
                 try:
                     mtime = yaml_file.stat().st_mtime
                 except OSError:
@@ -901,6 +910,10 @@ class AgentManager:
                     target_dict[agent.name] = agent
             except Exception as e:
                 logger.error(f"[AgentManager] Failed to load {yaml_file}: {e}")
+
+        # 两类文件都扫描完再释放已删除或改名的旧条目，保留仍在目录中的停用项。
+        for path in stale:
+            file_cache.pop(path, None)
 
     def _parse_markdown_agent(self, file_path: Path) -> Optional[Agent]:
         content = file_path.read_text(encoding="utf-8")

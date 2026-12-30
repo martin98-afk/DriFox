@@ -94,30 +94,6 @@ class _FakeScanner:
     def scan(self):
         self.finished.emit([])
 
-# stub 全局滚动条样式（真实 get_unified_scrollbar_style 首调 ~1.7s，测试不承受）
-import types  # noqa: E402
-
-if "plugins.qt_frontend.utils.design_tokens" not in sys.modules or not hasattr(
-    sys.modules.get("plugins.qt_frontend.utils.design_tokens"), "_ft_stubbed"
-):
-    # ⚠️ 必须以真实模块为蓝本浅拷贝，**不能**用空壳 ModuleType 替换：
-    # 空壳会让后续所有 `from plugins.qt_frontend.utils.design_tokens import X` 命中半成品，
-    # 报 ImportError(cannot import name 'X' ... (unknown location))，连累
-    # 同目录按文件名排序在后的 30+ 个测试模块收集失败（收集期即污染，
-    # 且原先从不恢复）。这里只覆盖目标函数，其余属性全部透传。
-    import importlib as _importlib
-
-    try:
-        _real = _importlib.import_module("plugins.qt_frontend.utils.design_tokens")
-    except Exception:  # pragma: no cover - 极早期环境问题
-        _real = None
-    if _real is not None:
-        stub = types.ModuleType("plugins.qt_frontend.utils.design_tokens")
-        stub.__dict__.update(_real.__dict__)
-        stub._ft_stubbed = True
-        stub.get_unified_scrollbar_style = lambda width=6: f"QScrollBar:vertical {{ width: {width}px; }}"
-        sys.modules["plugins.qt_frontend.utils.design_tokens"] = stub
-
 
 def _make_ctx(**overrides):
     ctx = {
@@ -243,7 +219,7 @@ class TestExpandQueueTimeout:
             # 挂一个未加载目录在队首，模拟扫描永不回调
             stuck = str(sub)
             card._source_model.mark_loading(stuck)  # 占位 loading：node.loaded 保持 False
-            card._pending_expand = [stuck, str(root)]
+            card._pending_expand.extend([stuck, str(root)])
             monkeypatch.setattr(cards_mod, "_EXPAND_WAIT_TIMEOUT_S", 0.0)  # 立即超时
             card._pending_expand_since = 1.0  # 已等待很久
             card._process_expand_queue()
@@ -255,6 +231,7 @@ class TestExpandQueueTimeout:
             card._cleanup_worker()
             card.deleteLater()
             QApplication.processEvents()
+
 
 class TestFolderBtnIconColor:
     """树顶栏「在文件夹中打开」按钮主图标必须随主题 secondary 色显式着色
@@ -269,9 +246,7 @@ class TestFolderBtnIconColor:
         try:
             seen = []
             orig_set_icon = type(card._folder_btn).set_icon
-            card._folder_btn.set_icon = (
-                lambda icon: (seen.append(icon), orig_set_icon(card._folder_btn, icon))
-            )
+            card._folder_btn.set_icon = lambda icon: (seen.append(icon), orig_set_icon(card._folder_btn, icon))
 
             card._apply_latest_theme()
 
@@ -279,6 +254,7 @@ class TestFolderBtnIconColor:
 
             # 像素级断言：非透明像素的最大亮度应达 secondary 灰（默认黑图标≈0）
             from PyQt5.QtGui import QColor
+
             secondary = card._colors.get("text_secondary", QColor(150, 150, 150))
             img = seen[-1].pixmap(32, 32).toImage()
             opaque = [
@@ -305,9 +281,7 @@ class TestFolderBtnIconColor:
             card.set_context(_make_ctx(is_dark=False))
             seen = []
             orig_set_icon = type(card._folder_btn).set_icon
-            card._folder_btn.set_icon = (
-                lambda icon: (seen.append(icon), orig_set_icon(card._folder_btn, icon))
-            )
+            card._folder_btn.set_icon = lambda icon: (seen.append(icon), orig_set_icon(card._folder_btn, icon))
 
             card._apply_latest_theme()
 

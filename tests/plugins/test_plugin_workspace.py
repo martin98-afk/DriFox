@@ -188,3 +188,26 @@ def test_installed_creation_skills_resolve_from_bundle(deployed, monkeypatch):
         assert "plugin_workspace" in body if name != "ui-plugin-studio" else "request.json" in body
         for term in ("git clone", "python scripts/", "--host-root", "--stage", "python ../plugin-creator"):
             assert term not in body
+
+
+
+def test_atomic_layout_manifest_check(deployed, tmp_path):
+    run = runpy.run_path(str(deployed / "skills/plugin-creator/scripts/workspace.py"))["workspace"]
+    root = tmp_path / "user"
+    run(root, "create", "pure-layout", ui="desktop")
+    draft = root / "plugin-drafts/pure-layout"
+    manifest = draft / ".drifox-plugin/plugin.json"
+    data = json.loads(manifest.read_bytes())
+    write(draft / "ui/__init__.py", "def register_ui(registry): registry.mount_layout([])\n")
+    data["ui_atomic_layout"] = True
+    for grants, worker in (([], False), (["service.desktop-studio:layout", "session.state"], False),
+                           (["service.desktop-studio:layout"], True)):
+        invalid = dict(data, capabilities=grants)
+        if worker:
+            invalid["ui_worker"] = {"actions": ["run"]}
+        write(manifest, json.dumps(invalid))
+        with pytest.raises(ValueError, match="事务布局"):
+            run(root, "check", "pure-layout", ui="desktop")
+    data["capabilities"] = ["service.desktop-studio:layout"]
+    write(manifest, json.dumps(data))
+    assert "尚未运行或安装" in run(root, "check", "pure-layout", ui="desktop")

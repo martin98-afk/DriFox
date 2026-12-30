@@ -11,7 +11,7 @@
 5. ``ChatSession.is_temp`` to_dict/from_dict 往返（旧记录无字段默认 False）
 6. hook 执行 cwd 回退窗口工作目录（context.project_root；temp 页即 tmp 目录）
 7. ``_resolve_project_workdir`` temp 页短路（DB 三级链会错拿源项目目录）
-8. temp 页 Tab 视觉：无项目色块图标；右键菜单无「分支标签页」入口
+8. temp 页 Tab 视觉：无项目色块图标
 """
 import ast
 import json
@@ -482,55 +482,8 @@ class TestResolveProjectWorkdirTempShortCircuit:
 
 
 # ═══════════════════════════════════════════════════════════════
-# 8. temp 页 Tab 视觉：无色块、无分支入口
+# 8. temp 页 Tab 视觉：无色块
 # ═══════════════════════════════════════════════════════════════
-def _trigger_context_menu(panel, pick: str):
-    """模拟在标签页 0 上右键并选中 pick 项（与 test_tab_context_switch_session 同款）"""
-    from PyQt5.QtCore import QPoint
-    from PyQt5.QtWidgets import QMenu
-
-    class _FakeMenu:
-        def __init__(self):
-            self.actions = []
-            self._menu = QMenu()
-
-        def addAction(self, text):
-            act = MagicMock()
-            act.text.return_value = text
-            self.actions.append(act)
-            return act
-
-        def addSeparator(self):
-            return None
-
-        def setStyleSheet(self, *a, **kw):
-            return None
-
-        def exec_(self, *a, **kw):
-            for act in self.actions:
-                if act.text() == pick:
-                    return act
-            return None
-
-        def close(self):
-            return None
-
-        def deleteLater(self):
-            self._menu.deleteLater()
-
-    fake = _FakeMenu()
-
-    class _Ev:
-        def globalPos(self):
-            return QPoint(5, 5)
-
-    with patch("plugins.qt_frontend.widgets.tab_panel.QMenu", return_value=fake), patch.object(
-        panel, "_active_list_container", return_value=panel._list_layout.parentWidget() or panel
-    ), patch.object(panel, "childAt", return_value=None):
-        panel.contextMenuEvent(_Ev())
-    return fake
-
-
 @pytest.fixture
 def panel(qtbot):
     from plugins.qt_frontend.widgets.tab_panel import TabPanel
@@ -555,48 +508,11 @@ class TestTempTabVisual:
         item.set_project("DR", "#4A90D9")
         assert not item._icon_widget.isHidden()
 
-    def test_temp_tab_context_menu_hides_branch_item(self, panel):
-        """temp 页右键菜单无「分支标签页」入口（分支对不落盘页无意义）"""
-        panel.add_tab("临时 · 新对话")
-        host = SimpleNamespace(_window_id="win_77", _activity_strip=SimpleNamespace(session_at=lambda i: "sid"), _is_temp_session=lambda sid: True)
-        with patch.object(panel, "_resolve_tab_host", return_value=host):
-            fake = _trigger_context_menu(panel, "分支标签页")
-        labels = [a.text() for a in fake.actions]
-        assert "分支标签页" not in labels
-        assert "新建标签页" in labels
-        assert "新建临时对话页" in labels
-
-    def test_normal_tab_context_menu_keeps_branch_item(self, panel):
-        """对照：普通页右键菜单保留「分支标签页」"""
-        panel.add_tab("普通会话")
-        host = SimpleNamespace(_window_id="win_01", _activity_strip=SimpleNamespace(session_at=lambda i: "sid"), _is_temp_session=lambda sid: False)
-        with patch.object(panel, "_resolve_tab_host", return_value=host):
-            fake = _trigger_context_menu(panel, "分支标签页")
-        labels = [a.text() for a in fake.actions]
-        assert "分支标签页" in labels
-
-    def test_cancel_menu_on_temp_tab_emits_nothing(self, panel):
-        """review M1：temp 页右键后 ESC 取消（exec_ 返回 None），不得误发任何请求
-
-        根因：branch_action 预初始化为 None，menu.exec_() 取消时也返回 None，
-        旧代码 None == None 为 True → 误发 tabBranchRequested。
-        """
-        panel.add_tab("临时 · 新对话")
-        host = SimpleNamespace(_window_id="win_77", _activity_strip=SimpleNamespace(session_at=lambda i: "sid"), _is_temp_session=lambda sid: True)
-        emitted: list = []
-        panel.tabBranchRequested.connect(lambda i: emitted.append(("branch", i)))
-        panel.tabCloseRequested.connect(lambda i: emitted.append(("close", i)))
-        panel.newTabRequested.connect(lambda: emitted.append(("new", None)))
-        panel.newTempTabRequested.connect(lambda: emitted.append(("new_temp", None)))
-        with patch.object(panel, "_resolve_tab_host", return_value=host):
-            _trigger_context_menu(panel, "__cancelled__")
-        assert emitted == [], emitted
-
 
 class TestHoverTooltipChildTraversal:
     """tooltip 子控件穿越修复：Leave 时光标仍在控件几何内不隐藏
 
-    场景：「新建对话」行含子控件（icon/文案/三点按钮），鼠标移入子控件时
+    场景：「新建对话」行含子控件（icon/文案/搜索按钮），鼠标移入子控件时
     行收到 Leave——旧行为直接隐藏 tooltip，表现为"显示一下又立马消失"。
     """
 
@@ -606,11 +522,11 @@ class TestHoverTooltipChildTraversal:
         return QEvent(QEvent.Type.Leave)
 
     def test_row_installs_single_filter(self, panel):
-        """行只挂一份 filter（三点按钮不重复安装，防同屏双 tooltip 叠加）"""
+        """行只挂一份 filter（搜索按钮不重复安装，防同屏双 tooltip 叠加）"""
         from plugins.qt_frontend.widgets.simple_hover_tooltip import get_hover_filter
 
         assert get_hover_filter(panel._new_chat_row) is not None
-        assert get_hover_filter(panel._new_more_btn) is None
+        assert get_hover_filter(panel._history_search_btn) is None
 
     def test_leave_with_cursor_inside_geometry_keeps_tooltip(self, panel, qtbot):
         """Leave 时光标仍在行几何内（= 移到子控件上）→ 不隐藏"""
@@ -653,12 +569,13 @@ class TestHoverTooltipChildTraversal:
 
 
 class TestNewChatRow:
-    """顶栏改版：icon + 「新建对话」行 + 三点菜单（独立临时按钮已移除）"""
+    """顶栏：icon + 「新建对话」行 + 行尾搜索按钮（更多菜单已移除）"""
 
-    def test_row_widgets_exist_and_legacy_buttons_removed(self, panel):
-        """新行存在；旧版双按钮（_new_btn/_new_temp_btn）不再创建"""
+    def test_row_widgets_exist_and_more_removed(self, panel):
+        """新行存在；旧版双按钮与行尾三点菜单不再创建"""
         assert getattr(panel, "_new_chat_row", None) is not None
-        assert getattr(panel, "_new_more_btn", None) is not None
+        assert getattr(panel, "_history_search_btn", None) is not None
+        assert not hasattr(panel, "_new_more_btn")
         assert not hasattr(panel, "_new_btn")
         assert not hasattr(panel, "_new_temp_btn")
 
@@ -674,43 +591,33 @@ class TestNewChatRow:
         panel._on_new_chat_row_clicked(event)
         assert emitted == ["new"]
 
-    def test_more_menu_emits_temp_request(self, panel):
-        """历史插件未加载时仍能从更多菜单新建临时对话。"""
-        emitted = []
-        panel.newTempTabRequested.connect(lambda: emitted.append("temp"))
-        with patch.object(panel, "_history_page", None), patch("plugins.qt_frontend.widgets.tab_panel.RoundedMenu") as menu_cls:
-            menu = menu_cls.return_value
-            menu.sizeHint.return_value.width.return_value = 168
-            menu.exec_.return_value = menu.addAction.return_value
-            panel._show_new_chat_menu()
-        menu.addAction.assert_called_once()
-        icon, label = menu.addAction.call_args.args
-        assert label == "新建临时对话页" and not icon.isNull()
-        assert emitted == ["temp"]
-
-    def test_more_menu_opens_history_search(self, panel):
+    def test_search_btn_forwards_to_history_page(self, panel):
+        """行尾搜索按钮交给历史页切换搜索（开关状态由页面 JS 维护）。"""
         page = MagicMock()
         page.isVisible.return_value = True
-        with patch.object(panel, "_history_page", page), patch("plugins.qt_frontend.widgets.tab_panel.RoundedMenu") as menu_cls:
-            menu = menu_cls.return_value
-            menu.sizeHint.return_value.width.return_value = 168
-            search = object()
-            menu.addAction.side_effect = [object(), search]
-            menu.exec_.return_value = search
-            panel._show_new_chat_menu()
-        assert [call.args[-1] for call in menu.addAction.call_args_list] == ["新建临时对话页", "搜索会话"]
+        with patch.object(panel, "_history_page", page):
+            panel._open_history_search()
         page.open_search.assert_called_once_with()
 
-    def test_collapse_hides_label_and_more_btn(self, panel):
-        """收起态：新建行只剩 icon（文案与三点隐藏）"""
+    def test_search_btn_skips_when_page_unavailable(self, panel):
+        """历史页缺失或不可见时不转发。"""
+        with patch.object(panel, "_history_page", None):
+            panel._open_history_search()  # 不抛异常即可
+        page = MagicMock()
+        page.isVisible.return_value = False
+        with patch.object(panel, "_history_page", page):
+            panel._open_history_search()
+        page.open_search.assert_not_called()
+
+    def test_collapse_hides_label_and_search_btn(self, panel):
+        """收起态：新建行只剩 icon（文案与搜索按钮隐藏）"""
         panel._collapsed = True
         panel._update_toggle_button(switch_ui=True)
         assert panel._new_chat_label.isHidden()
-        assert panel._new_more_btn.isHidden()
+        assert panel._history_search_btn.isHidden()
         panel._collapsed = False
         panel._update_toggle_button(switch_ui=True)
         assert not panel._new_chat_label.isHidden()
-        assert not panel._new_more_btn.isHidden()
 
 
 # ═══════════════════════════════════════════════════════════════

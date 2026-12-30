@@ -1,6 +1,6 @@
 """窗口内模态卡片，遮罩铺满宿主，只有卡片投影参与模糊。"""
 
-from PyQt5.QtCore import QEvent, Qt, QTimer, QVariantAnimation
+from PyQt5.QtCore import QEvent, Qt, QTimer, QVariantAnimation, pyqtSlot
 from PyQt5.QtGui import QColor, QPainter
 from PyQt5.QtWidgets import QDialog, QFrame, QGraphicsDropShadowEffect, QGraphicsOpacityEffect, QHBoxLayout, QVBoxLayout
 
@@ -129,6 +129,13 @@ class MaskDialogBase(QDialog):
         self._set_opacity(start)
 
     def showEvent(self, a0):
+        # exec_ / open 会在显示前设置窗口模态。原生兄弟控件会让遮罩也获得 QWindow，
+        # 此时 Qt 会阻断宿主和遮罩内的点击。内嵌弹窗由整窗遮罩拦截背景，仍由 exec_ 等待结果。
+        if not self.isWindow() and self.isModal():
+            self.setWindowModality(Qt.WindowModality.NonModal)
+            # 保留表单指定的输入焦点。纯确认框也要接收 Esc，不能把按键发给遮罩后的编辑器。
+            if self.focusWidget() is None:
+                self.setFocus(Qt.FocusReason.PopupFocusReason)
         self._deadline.stop()
         self._closing_result = None
         self._drag_offset = None
@@ -173,6 +180,7 @@ class MaskDialogBase(QDialog):
             self.setShadowEffect(*self._shadow_style)
         self.update()
 
+    @pyqtSlot()
     def _finish_fade(self):
         self._deadline.stop()
         self._fade.stop()

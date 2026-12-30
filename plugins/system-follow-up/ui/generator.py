@@ -107,6 +107,7 @@ class Controller(QObject):
             subscribe("tab_switched", self._schedule)
             subscribe("session:turn_ended", self.ended.emit)
             subscribe("session_removed", self._removed)
+            subscribe("plugin.config.changed", self._config_changed)
 
         self._bridge = _EventBridge()
         self._bridge.session_event.connect(self._on_backend_session_event, Qt.QueuedConnection)
@@ -118,6 +119,20 @@ class Controller(QObject):
             sid = getattr(win, "_current_session_id", "")
             if sid and sid in self._cache:
                 self._schedule({"window_id": wid, "session_id": sid})
+
+    def _config_changed(self, event):
+        if self._closed or event.get("plugin_name") != _PLUGIN or event.get("key") != "follow_up_enabled":
+            return
+        pool = _pool_for()
+        if pool is None or pool["plugin.config.read"]("follow_up_enabled", True):
+            return
+        # 已发出的请求可能稍后返回，关闭后不再展示旧结果或占用 Tab。
+        for info in self._inflight.values():
+            info["cancelled"].set()
+        self._inflight.clear()
+        for wid, _sid in list(self._leases):
+            self._safe_dismiss_area(self._owned_windows().get(wid))
+        self._leases.clear()
 
     def stop(self):
         self._closed = True
@@ -570,7 +585,7 @@ class Controller(QObject):
             return
 
         pool = self._pool(window_id) or self._pool("")
-        if pool is None or "model.complete" not in pool:
+        if pool is None or "model.complete" not in pool or not pool["plugin.config.read"]("follow_up_enabled", True):
             return
         model = self._model_name(pool)
         key = _turn_key(sid, model, turns)
@@ -720,7 +735,7 @@ class Controller(QObject):
             return
 
         pool = self._pool(wid)
-        if pool is None or "input.suggest" not in pool:
+        if pool is None or "input.suggest" not in pool or not pool["plugin.config.read"]("follow_up_enabled", True):
             return
 
         slot = (wid, sid)
@@ -897,7 +912,7 @@ class Controller(QObject):
         if self._closed or sid not in self._run_sids:
             return
         pool = self._pool(wid)
-        if pool is None or "model.complete" not in pool:
+        if pool is None or "model.complete" not in pool or not pool["plugin.config.read"]("follow_up_enabled", True):
             return
 
         draft = self._drafts.get(sid, "")

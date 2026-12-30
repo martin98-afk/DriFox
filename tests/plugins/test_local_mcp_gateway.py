@@ -27,7 +27,9 @@ def _post(gw, payload, path="/mcp/browser"):
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=5) as r:
+    # 测试网关只监听回环地址，避免系统代理截走本机握手。
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=5) as r:
         return r.status, json.loads(r.read())
 
 
@@ -99,3 +101,58 @@ def test_tools_call_legacy_text_handler_unchanged(gateway):
                     path="/mcp/bili")
     assert body["result"]["content"] == [{"type": "text", "text": "PONG"}]
     assert body["result"]["isError"] is True
+
+
+def test_registration_skips_reverse_dns_and_retries_thread_failure(monkeypatch):
+    import socket
+    import threading
+
+    from plugins.tool_runtime.runtime import local_mcp_gateway as module
+
+    monkeypatch.setattr(module, "_gateway", None)
+    monkeypatch.setattr(socket, "getfqdn", lambda *args: pytest.fail("回环地址无需反向 DNS"))
+    assert module.get_gateway(create=False) is None
+
+    def fail_start(self):
+        raise RuntimeError("thread unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", fail_start)
+        with pytest.raises(RuntimeError, match="thread unavailable"):
+            module.get_gateway()
+        assert module.get_gateway(create=False) is None
+    gateway = module.get_gateway()
+    try:
+        assert gateway.port and gateway is module.get_gateway(create=False)
+        assert _post(gateway, {"jsonrpc": "2.0", "id": 1, "method": "initialize"})[0] == 200
+    finally:
+        gateway.stop()
+
+
+def test_simultaneous_first_access_publishes_only_started_gateway(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from plugins.tool_runtime.runtime import local_mcp_gateway as module
+
+    entered, release = Event(), Event()
+    starts = []
+
+    def start(gateway):
+        starts.append(gateway)
+        entered.set()
+        assert release.wait(5)
+        gateway._port = 12345
+
+    monkeypatch.setattr(module, "_gateway", None)
+    monkeypatch.setattr(module.LocalMcpGateway, "start", start)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(module.get_gateway)
+        assert entered.wait(5)
+        try:
+            assert module._gateway is None
+            second = executor.submit(module.get_gateway)
+        finally:
+            release.set()
+        assert first.result() is second.result()
+        assert starts == [first.result()] and second.result().port == 12345

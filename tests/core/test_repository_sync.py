@@ -910,6 +910,13 @@ def test_manual_preferences_roundtrip(qtbot, monkeypatch, tmp_path):
     monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     svc = cs.ConfigSyncService.get_instance()
     cfg = Settings.get_instance()
+    # 此场景使用未锁定的空配置，不能继承上一个密码迁移场景留下的待解锁凭据。
+    monkeypatch.setattr(cfg, "file", tmp_path / "app.config")
+    monkeypatch.setattr(cfg, "_secrets_locked", False)
+    monkeypatch.setattr(cfg, "_cipher_backup", {})
+    monkeypatch.setattr(cfg, "_provider_vault_ciphertext", "")
+    monkeypatch.setattr(cfg, "_pending_cloud_secret_mode", "")
+    monkeypatch.setattr(cfg.llm_saved_providers, "value", {})
     monkeypatch.setattr(cfg, "save", Mock())
     monkeypatch.setattr(cfg.personal_cloud_auto, "value", False)
     monkeypatch.setattr(cfg.llm_notify_enabled, "value", False)
@@ -1089,7 +1096,9 @@ def test_password_sync_roundtrip(qtbot, monkeypatch, tmp_path):
         disk = cfg.file.read_bytes()
         assert b"fictional-test-key" not in disk
         assert is_ciphertext(next(iter(json.loads(disk)["LLM"]["SavedProviders"].values()))["API_KEY"])
-        repo.read.return_value = repo.write.call_args.args[0], "sha"
+        # 恢复时远端内容已一致就不会回写，下一轮仍应读取原来的远端数据。
+        if repo.write.called:
+            repo.read.return_value = repo.write.call_args.args[0], "sha"
         repo.write.reset_mock()
         assert sync()[0]
         repo.write.assert_not_called()

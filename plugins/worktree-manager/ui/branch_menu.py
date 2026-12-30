@@ -17,7 +17,8 @@ from types import MethodType
 from weakref import WeakMethod, ref
 
 from loguru import logger
-from PyQt5.QtCore import QEvent, QSize, Qt, pyqtSlot
+from PyQt5 import sip
+from PyQt5.QtCore import QEvent, QSize, Qt, QTimer, pyqtSlot
 from PyQt5.QtWidgets import (
     QApplication,
     QFrame,
@@ -165,7 +166,9 @@ def _switch_local_branch(host, repo_root: str, branch: str) -> None:
     section._WORKTREE_POOL.start(worker)
 
 
-def _prompt_new_worktree(host, repo_root: str, main_branch: str = "", *, additional: str = "") -> None:
+def _prompt_new_worktree(
+    host, repo_root: str, main_branch: str = "", *, additional: str = "", suggested_branch: str = ""
+) -> None:
     """输入分支名 → 后台新建子工作树 → 成功后切到新工作树。"""
     from drifox_zero.sdk import SingleInputDialog
 
@@ -183,7 +186,7 @@ def _prompt_new_worktree(host, repo_root: str, main_branch: str = "", *, additio
     dialog = SingleInputDialog(
         title="新建子工作树",
         hint=f"从 <b>{main_branch or '当前分支'}</b> 创建新分支：",
-        default_text=f"{os.path.basename(repo_root.rstrip('/\\\\'))}/",
+        default_text=suggested_branch or f"{os.path.basename(repo_root.rstrip('/\\\\'))}/",
         confirm_text="创建",
         cancel_text="取消",
         parent=parent,
@@ -368,6 +371,7 @@ class WorktreeMenu(QWidget):
         self.new_worktree.setEnabled(bool(self._repo_root))
         self._group.hide()
         self._local_branches = []
+        self._branches_ready = False
         self.list.clear()
         for entry in self._entries:
             item = QListWidgetItem(get_icon("folder"), entry["label"], self.list)
@@ -392,6 +396,8 @@ class WorktreeMenu(QWidget):
         if self._branch_loader is None or self.sender() is not self._branch_loader.signals:
             return
         self._branch_loader = None
+        # Git 查询失败也会返回空列表，未拿到分支清单时不建议新建。
+        self._branches_ready = bool(branches)
         checked_out = {entry["branch"] for entry in self._entries}
         names = [name for name in branches if name not in checked_out]
         icon = get_icon("分支")
@@ -435,10 +441,13 @@ class WorktreeMenu(QWidget):
     def _filter(self, query: str) -> None:
         matches = self.list.filter_rows(query or "", keep_current=True)
         self.search.set_match_count(matches, self.list.count())
+        self._suggested_branch = query.strip() if not matches and self._branches_ready and self._repo_root else ""
         if self._branch_loader is not None:
             self._empty.setText("正在加载本地分支…")
         elif self.list.count() == 0:
             self._empty.setText("当前目录没有可用的分支或工作树")
+        elif self._suggested_branch:
+            self._empty.setText("未找到分支，按回车新建子工作树")
         else:
             self._empty.setText("没有匹配的分支")
         self.list.setVisible(matches > 0)
@@ -456,6 +465,9 @@ class WorktreeMenu(QWidget):
         return None
 
     def _choose_current(self) -> None:
+        if self._suggested_branch and self.isVisible():
+            self._new_worktree()
+            return
         item = self.list.currentItem()
         if item is None or item.isHidden():
             item = self._first_visible()
@@ -494,16 +506,21 @@ class WorktreeMenu(QWidget):
 
     def _new_worktree(self) -> None:
         """关闭菜单后弹输入框新建子工作树（避免嵌套事件循环里访问已销毁的菜单）。"""
-        host = self._host
+        host_ref = self._host_ref
         repo_root = self._repo_root
         main_branch = self._main_branch
+        additional = self._workdir if self._workspace.currentIndex() > 0 else ""
+        suggested_branch = self._suggested_branch
         self.close()
-        if host is None:
-            return
-        if self._workspace.currentIndex() > 0:
-            _prompt_new_worktree(host, repo_root, main_branch, additional=self._workdir)
-        else:
-            _prompt_new_worktree(host, repo_root, main_branch)
+
+        # 回车事件结束前进入模态循环会提前销毁搜索框，导致 Qt 在派发按键时崩溃。
+        def prompt():
+            host = host_ref()
+            if host is None or (isinstance(host, QWidget) and sip.isdeleted(host)):
+                return
+            _prompt_new_worktree(host, repo_root, main_branch, additional=additional, suggested_branch=suggested_branch)
+
+        QTimer.singleShot(0, prompt)
 
     def _manage_worktrees(self) -> None:
         self.close()

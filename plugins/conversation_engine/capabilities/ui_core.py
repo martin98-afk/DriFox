@@ -192,7 +192,7 @@ def _session_read(host: Any):
     给副本而非对象：插件无法直接 mutate 会话（改会话走 session.write / manage）。
     """
 
-    def read(window_id: str = "", session_id: str = "") -> dict:
+    def read(window_id: str = "", session_id: str = "", *, runtime_only: bool = False) -> dict:
         target_host = host
         if str(window_id or "").strip():
             target_host = _resolve_window_by_id(str(window_id))
@@ -213,6 +213,27 @@ def _session_read(host: Any):
         if session is None:
             return {"session_id": "", "name": "", "messages": [], "system_prompt": ""}
         session_id = str(getattr(session, "session_id", "") or "")
+        if runtime_only:
+            # 仅借阅此客户端持有的会话，不绑定前台、不创建 runner、不返回推理和审批载荷。
+            if not want_sid or session_id != want_sid or not backend.owns_session(want_sid):
+                return {}
+            service = backend.bind_service()
+            state = service.frontend_snapshot(want_sid)
+            pending = state.get("pending") or {}
+            # 只读目标会话现有的工作线程，不能借用前台窗口的生成进度。
+            runner = service.runner_of(want_sid) if state["running"] else None
+            get_worker = getattr(getattr(runner, "engine", None), "get_current_worker", None)
+            worker = get_worker() if callable(get_worker) else None
+            count = getattr(worker, "pending_delivery_chars", 0)
+            return {
+                "session_id": want_sid,
+                "running": state["running"],
+                "request_id": state["request_id"],
+                "queued": state["queued"],
+                "pending": {key: pending.get(key) for key in ("type", "call_id")},
+                "text": (state.get("stream") or {}).get("text") or "",
+                "pending_chars": count if isinstance(count, int) and count > 0 else 0,
+            }
 
         def load_extras(idxs: list) -> dict:
             """按消息序号懒读 extras（reasoning 等大字段，按需加载）。"""
@@ -238,22 +259,117 @@ def _session_read(host: Any):
     return read
 
 
+def _session_thread(host: Any):
+    """以现有客户端为执行环境，创建或恢复独立会话，不绑定窗口。"""
+    from ..core.conversation.delegated_threads import prepare
+
+    def open_thread(window_id, *, source_id="", session_id="", project="", title=""):
+        client = _resolve_window_by_id(window_id)
+        if not client or bool(source_id) == bool(session_id):
+            return {}
+        backend = client.backend
+        if session_id:
+            history = backend.history_manager
+            record = history.peek_session_record(session_id) or history.get_session_by_session_id(
+                session_id, cache_messages=False
+            )
+            if not record or record.get("archived") or record.get("is_temp") or record.get("team_run_id"):
+                return {}
+            if "background_owner" in (record.get("metadata") or {}):
+                return {}
+            if backend.bind_service().runner_of(session_id) and not backend.owns_session(session_id):
+                return {}
+            session = backend.get_current_session(session_id)
+            if session is None:
+                backend.register_owned_session(record)
+                session = backend._load_session_from_history(session_id)
+            if not session or session.session_id != session_id:
+                return {}
+        else:
+            if not backend.owns_session(source_id):
+                return {}
+            if source_id in client.open_threads and not backend.ensure_session_runner(source_id):
+                return {}
+            session = prepare(backend, source_id, project=project, title=title[:120], draft=True)
+            if not title:
+                session.name = "新对话"
+        sid = session.session_id
+        if not (session.metadata.get("model") or {}).get("model_name"):
+            cfg = client._get_current_model_config() or {}
+            session.metadata["model"] = {
+                "model_name": cfg.get("模型名称", ""),
+                "config_id": cfg.get("config_id", ""),
+                "provider_name": cfg.get("provider_name", ""),
+            }
+        if not backend.ensure_session_runner(sid, session):
+            if not session_id:
+                backend.forget_session(sid)
+            return {}
+        client.open_threads[sid] = {}
+        return {"session_id": sid, "window_id": window_id}
+
+    return {"open": open_thread}
+
+
 def _session_list(host: Any):
     """历史会话列表（只读元数据，不含完整消息）。"""
 
-    def list_sessions() -> list:
-        sm = getattr(host, "session_manager", None)
+    def list_sessions(*, window_id: str = "", metadata_only: bool = False) -> list:
+        target = _resolve_window_by_id(window_id) if window_id else host
+        sm = getattr(target, "session_manager", None)
         if sm is None:
             return []
         out = []
-        for s in getattr(sm, "sessions", None) or []:
-            out.append(
-                {
-                    "session_id": str(getattr(s, "session_id", "") or ""),
-                    "title": str(getattr(s, "title", "") or ""),
-                    "message_count": len(getattr(s, "messages", None) or []),
-                }
-            )
+        sessions = list(getattr(sm, "sessions", None) or [])
+        threads = getattr(target, "open_threads", {}) if metadata_only else {}
+        existing = {s.session_id for s in sessions}
+        # 桌面切走后仍在运行的会话可能只在 runner 中，按本客户端归属补齐。
+        if metadata_only:
+            runners = getattr(target.backend, "_session_runners", {})
+            if isinstance(runners, dict):
+                for sid, runner in list(runners.items()):
+                    if sid not in existing and sid not in threads and target.backend.owns_session(sid):
+                        state = target.backend.session_snapshot(sid)
+                        if state.get("running") or state.get("pending") or state.get("queued"):
+                            sessions.append(runner.session)
+        for sid, cached in list(threads.items()):
+            if sid in existing:
+                continue
+            if not target.backend.owns_session(sid):
+                threads.pop(sid, None)
+                continue
+            if thread := target.backend.get_current_session(sid):
+                sessions.append(thread)
+            elif cached and target.backend.history_manager.peek_session_record(sid):
+                out.append(dict(cached))
+            else:
+                threads.pop(sid, None)
+        for s in sessions:
+            sid = str(getattr(s, "session_id", "") or "")
+            title = str(getattr(s, "title", "") or getattr(s, "name", "") or "")
+            if metadata_only:
+                # 不触碰 messages，轮询会话列表时不能逐个唤醒已释放的历史消息。
+                if not sid or not target.backend.owns_session(sid):
+                    continue
+                meta = getattr(s, "metadata", None) or {}
+                model = meta.get("model") or {}
+                out.append(
+                    {
+                        "session_id": sid,
+                        "title": title,
+                        "project": str(getattr(s, "originating_project", "") or meta.get("project") or ""),
+                        "empty": not (getattr(s, "message_count", 0) or getattr(s, "_messages", None)),
+                        "model": str(model.get("model_name") or "") if isinstance(model, dict) else "",
+                        "config_id": str(model.get("config_id") or "") if isinstance(model, dict) else "",
+                    }
+                )
+                if sid in threads:
+                    out[-1]["thread"] = True
+                    threads[sid] = dict(out[-1])
+            else:
+                out.append(
+                    {"session_id": sid, "title": title, "message_count": len(getattr(s, "messages", None) or [])}
+                )
         return out
 
     return list_sessions
@@ -453,7 +569,7 @@ def _session_control(host: Any):
     queue = get_action_queue()
     backend = getattr(host, "backend", None)
 
-    def interrupt(*, window_id="", expected_session_id="") -> bool:
+    def interrupt(*, window_id="", expected_session_id="", request_id="") -> bool:
         if window_id or expected_session_id:
             # [并发] 定向中断：按 session_id 经统一服务停止该会话的 run；
             # 不得调 window._on_stop_clicked（那只停窗口当前会话，会误停用户眼前的会话）。
@@ -467,6 +583,8 @@ def _session_control(host: Any):
 
                 svc = ConversationService.get_instance()
                 snap = svc.snapshot(str(expected_session_id)) or {}
+                if request_id:
+                    return snap.get("request_id") == request_id and svc.cancel_request(expected_session_id, request_id)
                 if not snap.get("running") and not snap.get("queued"):
                     return False
                 return bool(svc.stop(str(expected_session_id)))
@@ -501,7 +619,61 @@ def _session_control(host: Any):
         attachments=None,
         event_id: str = "",
         subagent_mail=None,
+        request_id: str = "",
+        direct_background: bool = False,
     ) -> bool:
+        if direct_background:
+            client = _live_session(window_id, expected_session_id)
+            if not client or mode != "queue" or event_id or request_id:
+                return False
+        if direct_background and expected_session_id != client.backend._ui_session_id:
+            sid = expected_session_id
+            if not str(text or "").strip() and not attachments:
+                return False
+            runner = client.backend.ensure_session_runner(sid)
+            if not runner:
+                return False
+            session = runner.session
+            extra = {}
+            if attachments:
+                build = client.listeners.get("prepare_attachments")
+                if not build:
+                    return False
+                text, extra = build(sid, text, attachments)
+            if session.metadata.pop("_thread_draft", False):
+                if not session.topic_summary:
+                    session.set_topic_summary(
+                        " ".join(str(extra.get("_raw_input_text", text)).split())[:60] or "附件消息"
+                    )
+                client.backend.trigger_session_start_hook(session)
+            return bool(
+                client.backend.send_to_session(
+                    sid, text, session=session, title=session.name, project=session.originating_project, **extra
+                )
+            )
+        if request_id:
+            # 限本轮的用户插话必须走 worker 的插话回收路径。普通 mailbox 会留给下一轮。
+            if mode != "hook" or not event_id or not str(text or "").strip() or attachments:
+                return False
+            target = _live_session(window_id or wid, expected_session_id)
+            if not target:
+                return False
+            state = target.backend.session_snapshot(expected_session_id)
+            if not state.get("running") or state.get("request_id") != request_id or state.get("pending"):
+                return False
+            from ..core.conversation.backend import _put_hook_message
+
+            return _put_hook_message(
+                target.backend._hook_message_queue,
+                {
+                    "role": "user",
+                    "content": text,
+                    "_turn_id": event_id,
+                    "_interject": True,
+                    "_interject_text": text,
+                    "_delivery_session_id": expected_session_id,
+                },
+            )
         if event_id:
             if not expected_session_id or not str(text or "").strip():
                 return False
@@ -883,4 +1055,5 @@ def register(registry) -> None:
     bind("session.persist", _session_persist, surface="ui", owner="conversation_engine")
     bind("session.interrupt", _session_interrupt, surface="ui", owner="conversation_engine")
     bind("session.new", _session_new, surface="ui", owner="conversation_engine")
+    bind("session.thread", _session_thread, surface="ui", owner="conversation_engine")
     bind("session.send", _session_send, surface="ui", owner="conversation_engine")

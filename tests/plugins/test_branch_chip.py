@@ -131,7 +131,9 @@ def test_worktree_menu_new_button_opens_prompt(branch_mod, qapp, monkeypatch, tm
     )
     monkeypatch.setattr(menu_mod.GitWorktreeDetector, "get_repo_info", staticmethod(lambda *a, **k: info))
     prompts = []
-    monkeypatch.setattr(menu_mod, "_prompt_new_worktree", lambda host, root, branch: prompts.append((host, root, branch)))
+    monkeypatch.setattr(
+        menu_mod, "_prompt_new_worktree", lambda host, root, branch, **opts: prompts.append((host, root, branch, opts))
+    )
     host = SimpleNamespace(
         _current_project="DriFox-Servo",
         _resolve_project_workdir=lambda: str(repo),
@@ -141,8 +143,9 @@ def test_worktree_menu_new_button_opens_prompt(branch_mod, qapp, monkeypatch, tm
     menu.open()
     try:
         menu.new_worktree.click()
-        assert prompts == [(host, str(repo), "dev")]
         assert not menu.isVisible()
+        qapp.processEvents()
+        assert prompts == [(host, str(repo), "dev", {"additional": "", "suggested_branch": ""})]
     finally:
         if not sip.isdeleted(menu):
             menu.close()

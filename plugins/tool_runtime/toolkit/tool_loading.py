@@ -2,7 +2,7 @@
 
 from collections.abc import Iterable
 
-from .capability_overview import DISCOVERY_RULE, OVERVIEW_PREFIX, overview
+from .capability_overview import DISCOVERY_RULE, OVERVIEW_PREFIX, overview, overview_variants
 
 _DISCOVERY = {"tool_search", "tool_execute"}
 # 新会话常用入口。其余工具仍可按用途发现，显式固定和助手档位优先。
@@ -14,6 +14,7 @@ _DIRECT = _DISCOVERY | {
     "edit",
     "bash",
     "show_artifacts",
+    "capture_preview",
     "programmatic",
     "question",
     "skill",
@@ -179,6 +180,26 @@ def _fit_tools(tools: list[dict], pins: set[str], model: str, budget: int) -> li
     ]
     if len(lines) < len(original_lines):
         by_name["tool_search"] = {**search, "function": {**fn, "description": "\n".join(lines)}}
+    preview = next((s for s in original_lines if s.startswith(OVERVIEW_PREFIX)), "")
+    variants = overview_variants(preview)
+    base = by_name["tool_search"]
+
+    def with_preview(items, extra):
+        fn = base["function"]
+        desc = (fn.get("description") or "") + "\n" + extra
+        updated = {**base, "function": {**fn, "description": desc}}
+        return [updated if s is base else s for s in items]
+
+    # 只有概览过大时先降级展示，不因此挤掉本来放得下的直调工具。
+    if len(variants) > 1:
+        direct = list(by_name.values())
+        if base_tokens.count_tools_tokens(direct, model) <= budget:
+            for shorter in variants[1:]:
+                candidate = with_preview(direct, shorter)
+                if base_tokens.count_tools_tokens(candidate, model) <= budget:
+                    return candidate
+            return direct
+
     required = [s for name, s in by_name.items() if name in keep]
     # 给延后加载的提示留空间。若必要项已超预算，交由请求层做最终检查。
     remaining = budget - base_tokens.count_tools_tokens(required, model) - 100
@@ -201,18 +222,14 @@ def _fit_tools(tools: list[dict], pins: set[str], model: str, budget: int) -> li
             break
         shown.append(name)
         available -= len(name) + 1
-    hint = "窗口较小，以下工具也请按需搜索：" + "、".join(shown) if shown else ""
-    preview = next((s for s in original_lines if s.startswith(OVERVIEW_PREFIX)), "")
+    hint = "另按需搜索：" + "、".join(shown) if shown else ""
     selected = [s for name, s in by_name.items() if name in keep]
-    # 按实测剩余空间恢复概览，放不下时只保留延后项提示，绝不截断参数定义。
-    base = by_name["tool_search"]
-    fn = base["function"]
-    for extra in dict.fromkeys(("\n".join(filter(None, (preview, hint))), hint, preview)):
+    # 优先同时保留目录和本次延后项，按完整请求中的工具开销复核，不截断参数定义。
+    options = ["\n".join(filter(None, (line, hint))) for line in variants]
+    for extra in dict.fromkeys([*options, hint, *variants]):
         if not extra:
             continue
-        desc = (fn.get("description") or "") + "\n" + extra
-        updated = {**base, "function": {**fn, "description": desc}}
-        candidate = [updated if s is base else s for s in selected]
+        candidate = with_preview(selected, extra)
         if base_tokens.count_tools_tokens(candidate, model) <= budget:
             return candidate
     return selected

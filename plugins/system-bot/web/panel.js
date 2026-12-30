@@ -3265,15 +3265,18 @@
     return b;
   }
   var RUN_LABELS = { admitting: "准备派发", dispatching: "派发中", planning: "管理员规划中", running: "执行中", queued: "排队中", waiting_user: "等待你回答", waiting_approval: "等待审批或交互回答", waiting_teammates: "等待队友", completed: "回合结束，尚未独立验收", failed: "执行失败", error: "发生错误", needs_review: "需要核对", cancelled: "已停止", skipped: "上一轮未结束，已跳过", unknown: "旧记录，结果未知", dispatched: "已派发，结果未知", paused: "已暂停", scheduled: "已安排" };
-  async function mountFileWaits({ body, call, getState, notice, isCurrent, refresh, selectChat, createBot }) {
+  async function mountFileWaits({ body, call, getState, notice, isCurrent, refresh, selectChat, editBot, preferredId }) {
     const section2 = el("section", "", "feature-card");
     section2.append(el("h3", "文件条件等待"), el("p", "文件出现，或大小／修改时间改变后，再交给 Bot 执行。等待期间不调用模型；需要 DriFox 保持运行。", "feature-note"));
     body.append(section2);
     const view = await call("team.fileWaits", { action: "list" });
     if (!isCurrent()) return;
+    const bots = getState().bots;
     for (const wait of view.waits) {
       const row3 = el("section", "", "feature-card");
       row3.append(el("strong", wait.relative), el("p", { waiting: "正在等待", triggered: "已触发", expired: "已到期", cancelled: "已取消", error: "需要核对" }[wait.status] || wait.status), el("p", wait.task), el("small", "到期：" + new Date(wait.expiresAt).toLocaleString()));
+      const owner = bots.find(b => b.id === wait.botId);
+      row3.append(el("p", "执行 Bot · " + (owner?.name || "已移除"), "feature-note"));
       if (wait.error) row3.append(el("p", wait.error, "message-error"));
       if (wait.status === "waiting") row3.append(button("取消等待", async () => {
         await call("team.fileWaits", { action: "cancel", id: wait.id });
@@ -3285,15 +3288,16 @@
     }
     const form = el("form", "", "feature-form"), target = el("select");
     target.setAttribute("aria-label", "执行条件任务的 Bot");
-    for (const bot of getState().bots.filter((b) => b.role !== "Administrator" || b.agentMode === "agent")) {
+    for (const bot of bots.filter((b) => b.role !== "Administrator" || b.agentMode === "agent")) {
       const option = el("option", bot.name);
       option.value = bot.id;
+      option.selected = bot.id === preferredId;
       target.append(option);
     }
     if (!target.options.length) {
       section2.append(
         el("p", "请新建执行 Bot，或把主机器人的「私聊执行方式」改为「直接执行，不分派」。", "feature-note"),
-        button("新建执行 Bot", createBot, notice)
+        button("新建执行 Bot", () => editBot(), notice)
       );
       return;
     }
@@ -3318,7 +3322,23 @@
     hours.value = "24";
     const save = el("button", "创建文件等待", "soft-button");
     save.type = "submit";
-    form.append(label("执行 Bot", target), label("相对文件路径", relative), label("触发条件", kind), label("后续任务", task), label("多少小时后到期", hours), save);
+    const controls = el("div", "", "feature-form");
+    const folder = el("p", "", "feature-note");
+    folder.style.overflowWrap = "anywhere";
+    const fields = [label("相对文件路径", relative), label("触发条件", kind), label("后续任务", task), label("多少小时后到期", hours), save];
+    form.append(label("执行 Bot", target), folder, controls);
+    function showWorkspace() {
+      const bot = bots.find(b => b.id === target.value);
+      if (!bot?.workDir) {
+        folder.textContent = "文件等待需要固定目录。请先在这个 Bot 的设置中指定工作文件夹。";
+        controls.replaceChildren(button("打开 Bot 设置", () => editBot(bot), notice));
+      } else {
+        folder.textContent = "工作文件夹 · " + bot.workDir;
+        controls.replaceChildren(...fields);
+      }
+    }
+    target.onchange = showWorkspace;
+    showWorkspace();
     const create = el("details");
     create.append(el("summary", "新建文件等待"), form);
     section2.append(create);
@@ -3676,7 +3696,7 @@
         eye.disabled = false;
       }
     };
-    const note = el("p", "兼容 POST /v1/audio/speech，返回 MP3 音频。密钥加密保存在本机。云端更自然的音色通常按文字量计费，并非免费；也可填写本机兼容服务。系统音色由 Windows 已安装的语音决定。", "feature-note");
+    const note = el("p", "兼容 POST /v1/audio/speech，返回 MP3 音频。密钥加密保存在本机。云端更自然的音色通常按文字量计费，并非免费；也可填写本机兼容服务。可用的系统音色取决于本机安装的语音。", "feature-note");
     panel.append(note);
     const sync = () => {
       for (const n of [url, ttsModel, voice, secret, ref]) n.parentElement.hidden = output.value !== "custom";
@@ -4400,7 +4420,7 @@
       target.onchange = safe(() => secrets(target.value));
       const id = target.value, view = await call("team.secrets", { botId: id });
       if (!target.isConnected) return;
-      info("密钥仅供此 Bot 的 MCP 环境变量引用，模型工具不会返回明文。保存在 Windows 当前用户加密的独立密钥库中，重装插件后仍可使用。");
+      info("密钥仅供此 Bot 的 MCP 环境变量引用，模型工具不会返回明文。由 DriFox 的密钥库保存。");
       if (view.error) info(view.error);
       for (const r of view.requests.filter((r2) => r2.status === "pending")) info("待填写：" + r.name + (r.reason ? " · " + r.reason : ""));
       for (const e of view.entries) {
@@ -4461,7 +4481,7 @@
           throw error;
         }
         await secrets(id);
-        notice("密钥已导入，并用当前电脑的 Windows 账号重新加密。");
+        notice("密钥已导入本机的 DriFox 密钥库。");
       })));
     }
     async function mcp(botId, editing) {
@@ -4551,6 +4571,14 @@
           if (!card2.isConnected) return;
           status.textContent = result.note;
           controls.replaceChildren();
+          if (result.needsMaterial) {
+            controls.append(button2("补充" + result.needsMaterial, () => {
+              card2.closest("dialog")?.close();
+              window.driFillMaterial(j.roomId, j.task);
+            }));
+          }
+          if (result.reusedMembers?.length) controls.append(el("p", "已交回 · " + result.reusedMembers.join("、"), "dri-reused"));
+          if (result.resumeMembers?.length) controls.append(el("p", "待回复 · " + result.resumeMembers.join("、"), "dri-remaining"));
           for (const t of result.tools) controls.append(el("p", t.name + " · " + t.calls + " 次请求 · 失败 " + t.failures + " 次 · 取消 " + t.cancelled + " 次"));
           if (result.result) controls.append(el("pre", result.result, "dri-recovery-output"));
           if (result.inputFound && (result.resultFound && !result.nativeRunning || result.ownRunning)) controls.append(button2(result.nativeRunning ? "接回运行中的任务" : "接回已保存结果", safe(async () => {
@@ -4560,7 +4588,8 @@
           })));
           if (result.canRetry) for (const action of ["continue", "retry"]) {
             if (action === "continue" && !result.canContinue) continue;
-            const label = result.resumeCount === 0 ? "仅重新汇总" : result.resumeCount > 0 ?
+            const label = result.resumeMembers ? "仅请 " + result.resumeCount + " 位成员续答" :
+              result.resumeCount === 0 ? "仅重新汇总" : result.resumeCount > 0 ?
               "续做 " + result.resumeCount + " 项并汇总" : "继续未完成步骤";
             const b = button2(action === "continue" ? label : "重新尝试原任务", safe(async () => {
               if (b.dataset.confirm !== "yes") {
@@ -5371,7 +5400,7 @@
     async function secrets(options = {}) {
       const token = show2("密钥", { page: "secrets" }), bots2 = getState().bots, view = await call("team.secrets", {});
       if (!isCurrent(token)) return;
-      const entries = view.entries.map((e) => ({ ...e, bot: bots2.find((b) => b.id === e.botId) || { id: e.botId, name: e.botId === "@apps" ? "应用连接配置" : e.botId === "@speech" ? "共享语音密钥" : "已移除的 Bot" } })), text = el("p", "Bot 请求过的密钥。模型不会收到密钥明文；密钥由 Windows 当前用户加密保存，供已授权的 MCP 与命令工具使用。", "bt-secret-about"), list = section("密钥 · " + entries.length), card2 = list.querySelector(".bt-set-card");
+      const entries = view.entries.map((e) => ({ ...e, bot: bots2.find((b) => b.id === e.botId) || { id: e.botId, name: e.botId === "@apps" ? "应用连接配置" : e.botId === "@speech" ? "共享语音密钥" : "已移除的 Bot" } })), text = el("p", "Bot 请求过的密钥。密钥由 DriFox 的密钥库保存，供已授权的 MCP 与命令工具使用。", "bt-secret-about"), list = section("密钥 · " + entries.length), card2 = list.querySelector(".bt-set-card");
       if (!entries.length) card2.append(row("还没有密钥。Bot 需要时，会在对话里弹出一张卡片。", ""));
       for (const item of entries) {
         const purpose = textInput(item.name + " 用途备注", "例如：用于读取项目资料");
@@ -5864,9 +5893,11 @@
         await mountFileWaits({
           body, call, getState, notice, isCurrent: () => token === generation,
           refresh: () => schedules(null, botId, destination), selectChat,
-          createBot: () => {
-            dialog.close();
-            editEntity("bot");
+          preferredId: botId || (destination?.kind === "bot" ? destination.id : null),
+          editBot: bot => {
+            // 已有 Bot 复用当前设置窗口，关闭事件会卸下刚挂载的表单。
+            if (!bot) dialog.close();
+            return editEntity("bot", bot);
           }
         });
         return;
@@ -5876,7 +5907,17 @@
       prompt.placeholder = "具体任务、输入、输出和验收要求";
       prompt.value = editing?.prompt || "";
       prompt.rows = 4;
-      name.required = prompt.required = true;
+      prompt.required = true;
+      name.required = !!editing?.id;
+      const suggestedName = () => Array.from(prompt.value.trim().split(/[\r\n]/, 1)[0].trim()).slice(0, 40).join("");
+      if (!editing?.id) {
+        const preview = () => {
+          const title = suggestedName();
+          name.placeholder = title ? "自动取名 · " + title : "留空时使用任务内容的第一行";
+        };
+        prompt.addEventListener("input", preview);
+        preview();
+      }
       const target = select(choices,
         editing?.id ? editing.targetKind + ":" + editing.targetId :
         destination ? destination.kind + ":" + destination.id : botId ? "bot:" + botId : choices[0]?.[0]);
@@ -5935,7 +5976,8 @@
       const cancel = button3("取消", () => fromDraft ? dialog.close() : schedules(null, botId, destination));
       const actions = el("div", "", "dri-schedule-actions");
       actions.append(cancel, save);
-      form.append(label4("名称", name), label4("发送给", target), label4("任务内容", prompt), label4("何时执行", kind), when, errorText, actions);
+      form.append(label4(editing?.id ? "名称" : "名称（选填）", name), label4("发送给", target),
+        label4("任务内容", prompt), label4("何时执行", kind), when, errorText, actions);
       form.noValidate = true;
       const clearError = () => {
         errorText.textContent = "";
@@ -5955,7 +5997,7 @@
         event.preventDefault();
         if (save.disabled) return;
         clearError();
-        if (!name.value.trim()) return invalid(name, "请填写任务名称。");
+        if (editing?.id && !name.value.trim()) return invalid(name, "请填写任务名称。");
         if (!recipients.has(target.value)) return invalid(target, "请选择接收任务的智能体或群聊。");
         if (!prompt.value.trim()) return invalid(prompt, "请填写任务内容。");
         const once = kind.value === "at";
@@ -5981,7 +6023,7 @@
         try {
           const [targetKind, targetId] = target.value.split(":");
           await call("team.schedule.save", {
-            id: editing?.id, title: name.value, prompt: prompt.value, targetKind, targetId,
+            id: editing?.id, title: name.value.trim() || suggestedName(), prompt: prompt.value, targetKind, targetId,
             when: { kind: kind.value, at: scheduled?.toISOString() || null, time: time.value,
               minutes: interval, timeZone: zone.value.trim(), weekdays }
           });
@@ -7542,10 +7584,23 @@
     document.addEventListener("pointerdown", outside);
     document.addEventListener("keydown", escape, true);
     app.addEventListener("scroll", scroll, true);
+    function chooseModel(button, models, select) {
+      if (trigger === button) return close();
+      const menu = show2(button, "选择聊天模型");
+      let group = "";
+      for (const item of models) {
+        if (group !== item.providerName) {
+          group = item.providerName;
+          menu.append(el("div", group, "bt-model-group"));
+        }
+        choice(menu, item.alias || item.label || item.key, false, () => select(item.key));
+      }
+      menu.querySelector("button")?.focus();
+    }
     return { update() {
       updateModel();
       updateFolders();
-    }, close, dispose() {
+    }, chooseModel, close, dispose() {
       close();
       document.removeEventListener("pointerdown", outside);
       document.removeEventListener("keydown", escape, true);
@@ -7849,8 +7904,8 @@
       }
     }
     return {
-      submit(target, content, attachments = [], references = []) {
-        const entry = { id: crypto.randomUUID(), clientMessageId: null, target: { ...target }, content, attachments: structuredClone(attachments), references: structuredClone(references), at: (/* @__PURE__ */ new Date()).toISOString() };
+      submit(target, content, attachments = [], references = [], noTools = false) {
+        const entry = { id: crypto.randomUUID(), clientMessageId: null, target: { ...target }, content, noTools, attachments: structuredClone(attachments), references: structuredClone(references), at: (/* @__PURE__ */ new Date()).toISOString() };
         entry.clientMessageId = entry.id;
         entries.set(entry.id, entry);
         void deliver(entry);
@@ -7871,7 +7926,7 @@
         for (const id of accepted) entries.delete(id);
       },
       lines(target) {
-        return [...entries.values()].filter((e) => e.target.kind === target?.kind && e.target.id === target?.id).map((e) => ({ id: e.id, clientMessageId: e.id, who: "User", text: e.content, attachments: e.attachments, references:e.references, at: e.at, delivery: e.delivery, error: e.error }));
+        return [...entries.values()].filter((e) => e.target.kind === target?.kind && e.target.id === target?.id).map((e) => ({ id: e.id, clientMessageId: e.id, who: "User", text: e.content, attachments: e.attachments, references:e.references, noTools:e.noTools, at: e.at, delivery: e.delivery, error: e.error }));
       }
     };
   }
@@ -8972,7 +9027,7 @@
         load(item);
       });
       const manage = button4("管理工具", "bt-more", () => window.driTools(item.id));
-      const note = el("div", "可在对话底部为当前成员开启本轮只读授权。写入、命令、联网及 MCP 调用仍需逐次确认。", "bt-note");
+      const note = el("div", "在对话底部可为当前成员本轮允许只读操作，也可单独允许或停用终端。终端可改写文件和联网。", "bt-note");
       body.append(section2("工具与权限", manage, note));
       if (item.instructions) body.append(section2("说明", aboutContent(item.instructions, { open: openAbout.has(item.id), onToggle: (value) => value ? openAbout.add(item.id) : openAbout.delete(item.id) })));
       else body.append(section2("说明", button4("在 Bot 设置里添加说明", "bt-more", () => openSettings(item))));
@@ -11445,7 +11500,7 @@
     };
     const questionsUI = createQuestions({ app, getQuestions: chatQuestions, answer: answerChatQuestion, nameOf: (id) => bot(id)?.name || "Bot", onError: (error) => notice(error.message || String(error)) });
     const composerDrafts = /* @__PURE__ */ new Map(), selectionKey = (value) => value ? value.kind + ":" + value.id : "";
-    const outbox = createOutbox({ send: (entry) => invoke(entry.target.kind === "room" ? "team.group.send" : "team.private.send", { [entry.target.kind === "room" ? "roomId" : "botId"]: entry.target.id, content: entry.content, attachments: entry.attachments, references: entry.references, clientMessageId: entry.id }), onChange: () => {
+    const outbox = createOutbox({ send: (entry) => invoke(entry.target.kind === "room" ? "team.group.send" : "team.private.send", { [entry.target.kind === "room" ? "roomId" : "botId"]: entry.target.id, content: entry.content, attachments: entry.attachments, references: entry.references, noTools: entry.noTools, clientMessageId: entry.id }), onChange: () => {
       if (!closed) render();
     } });
     const reactions = createReactions({ save: (input3) => invoke("team.react", input3), onChange: () => {
@@ -11554,6 +11609,17 @@
           !referencesDraft.length && chatQuestions().some(q => q.status === "pending"))) return false;
       return Boolean(item && (selected2?.kind === "room" ? groupWorking(item) : selected2?.kind === "bot" && (stoppingBots.has(item.id) || workingJobs(state, selected2).length)));
     }
+    let chatOnly = false;
+    const chatOnlyButton = el("button", "仅对话", "dri-action");
+    chatOnlyButton.type = "button";
+    chatOnlyButton.id = "dri-chat-only";
+    chatOnlyButton.title = "仅本次消息，所有参与成员都不调用工具。再次点击取消。";
+    chatOnlyButton.onclick = () => {
+      chatOnly = !chatOnly;
+      updateComposerAction();
+      $("content").focus({preventScroll:true});
+    };
+    $("submit").before(chatOnlyButton);
     function updateComposerAction() {
       window.driAsideMode?.();
       const item = current(), group = selected2?.kind === "room", working = conversationWorking(item), stopping = Boolean(working && (group ? item.stoppingWork || stoppingGroups.has(item.id) : stoppingBots.has(item.id))), submit = $("submit"), action = working ? "stop" : "send";
@@ -11564,7 +11630,12 @@
         submit.dataset.action = action;
       }
       submit.type = working ? "button" : "submit";
-      submit.disabled = working ? stopping : !item || attachmentComposer.busy || /^\/(?:btw|side)\s*$/i.test($("content").value) || !$("content").value.trim() && !attachmentsDraft.length;
+      const missingMaterial = window.driCheckMaterial?.();
+      const materialReview = group && $("content").value.trimStart().startsWith(window.driReviewPrompt);
+      chatOnlyButton.hidden = working || materialReview || /^\/(?:btw|side)(?:\s|$)/i.test($("content").value);
+      chatOnlyButton.setAttribute("aria-pressed", String(chatOnly));
+      chatOnlyButton.setAttribute("aria-label", chatOnly ? "本次仅对话，不调用工具，点击取消" : "本次仅对话，不调用工具");
+      submit.disabled = working ? stopping : missingMaterial || !item || attachmentComposer.busy || /^\/(?:btw|side)\s*$/i.test($("content").value) || !$("content").value.trim() && !attachmentsDraft.length;
       submit.setAttribute("aria-label", working ? stopping ? group ? "正在停止本群" : "正在停止" : group ? "停止本群" : "停止回复" : "发送消息");
       submit.title = working ? stopping ? "正在停止…" : group ? "停止本群全部工作" : "停止当前对话的回复和执行" : "发送消息";
       submit.setAttribute("aria-busy", String(stopping));
@@ -11719,6 +11790,8 @@
       return wrap;
     }
     function select2(kind, id, lineId) {
+      if (!setupHint.hidden) pickers.close();
+      setupHint.hidden = true;
       if (!window.driSide) newChat.close();
       messageAttachments.close();
       textQuote.close();
@@ -11730,7 +11803,7 @@
       renamingTarget = null;
       detailsPreview.reset();
       if (editing) closeSettings();
-      composerDrafts.set(selectionKey(selected2), { content: $("content").value, attachments: attachmentsDraft, references: referencesDraft });
+      composerDrafts.set(selectionKey(selected2), { content: $("content").value, attachments: attachmentsDraft, references: referencesDraft, chatOnly });
       selected2 = { kind, id };
       localStorage.setItem("pi-bot.selection", JSON.stringify(selected2));
       chatKey = "";
@@ -11738,6 +11811,7 @@
       $("content").value = saved?.content || "";
       attachmentsDraft = saved?.attachments || [];
       referencesDraft = saved?.references || [];
+      chatOnly = saved?.chatOnly || false;
       $("content").style.height = "28px";
       hideMentions();
       renderDraft();
@@ -12100,6 +12174,7 @@
             const wrap2 = el("div", "", "bt-urow"), bubble2 = el("div", "", "bt-ububble");
             wrap2.dataset.lineId = line.id;
             if (!freshConversation && !seenLines.has(line.jobId || line.id)) wrap2.dataset.btEnter = "new";
+            if (line.noTools || line.switchedToChat) bubble2.append(el("small", line.switchedToChat ? "中途转为仅对话" : "仅对话", "dri-chat-stamp"));
             appendAttachments(bubble2, line);
             for (const [index, ref] of (line.references || []).entries()) {
               if (!ref.text) continue;
@@ -13096,7 +13171,7 @@
       permission.type = "button";
       permission.onclick = () => window.driTools(item.id);
       body.append(permission);
-      body.append(el("p", "输入 @成员名 指定回答者，或用 @all 邀请所有成员。可在对话底部为当前成员开启本轮只读授权。写入、命令、联网及 MCP 调用仍需逐次确认。", "pi-relay-help"));
+      body.append(el("p", "输入 @成员名 指定回答者，或用 @all 邀请所有成员。在对话底部可为当前成员本轮允许只读操作，也可单独允许或停用终端。终端可改写文件和联网。", "pi-relay-help"));
       const workspaceEntry = el("button", "打开工作台", "bt-more");
       workspaceEntry.type = "button";
       workspaceEntry.onclick = () => invoke("drifox.action",{button:"workspace"});
@@ -13559,7 +13634,9 @@
       const prompt = $("content").value.trim();
       const fromDraft = prompt && !/^\/(?:btw|side)(?:\s|$)/i.test(prompt) &&
         !attachmentsDraft.length && !referencesDraft.length;
-      const task = fromDraft ? {prompt, title:prompt.split(/\r?\n/)[0].slice(0,40)} : null;
+      if (fromDraft && chatOnly) return notice("仅对话只适用于本次发送。请先取消仅对话，再设置定时任务。");
+      if (fromDraft && window.driCheckMaterial?.()) return notice("请补充材料后再创建定时任务。");
+      const task = fromDraft ? {prompt} : null;
       features.schedules(task, void 0, selected2).catch(error => notice(error.message));
     };
     function renderDraft() {
@@ -13826,12 +13903,54 @@
         if (!event.repeat) $("send").requestSubmit();
       }
     };
+    const setupHint = el("div", "", "dri-model-setup");
+    setupHint.hidden = true;
+    setupHint.setAttribute("role", "status");
+    $("send").prepend(setupHint);
+    function showModelSetup(missing) {
+      const member = bot(missing.botId);
+      const choose = member && missing.models.length;
+      const message = choose ? "请为 " + member.name + " 选择聊天模型" : "请先配置聊天模型";
+      const provider = el("button", "配置供应商", "dri-action");
+      provider.type = "button";
+      provider.onclick = async () => {
+        try {
+          await call("drifox.openProviders");
+          setupHint.hidden = true;
+        } catch { /* call 已显示操作提示 */ }
+      };
+      setupHint.replaceChildren(el("span", "未发送，" + message + "。"));
+      if (choose) {
+        const pick = el("button", "选择模型", "dri-action");
+        pick.type = "button";
+        pick.setAttribute("aria-haspopup", "menu");
+        pick.onclick = () => pickers.chooseModel(pick, missing.models, async (modelKey) => {
+          if (setupHint.hidden || !setupHint.contains(pick)) return;
+          pick.disabled = true;
+          try {
+            const patch = { modelKey, thinkingLevel: "off" };
+            state = appearanceSaver.overlay(await call("team.bot.patch", { id: member.id, patch }));
+            render();
+            if (!setupHint.hidden && setupHint.contains(pick)) {
+              setupHint.hidden = true;
+              $("content").focus();
+            }
+          } catch {
+            pick.disabled = false;
+          }
+        });
+        setupHint.append(pick);
+      }
+      setupHint.append(provider);
+      setupHint.hidden = false;
+    }
     $("send").onsubmit = async (event) => {
       event.preventDefault();
       if (answerSending || attachmentComposer.busy || conversationWorking()) return;
       if (!selected2 || !current() || composing || !$("content").value.trim() && !attachmentsDraft.length) return;
       const target2 = { ...selected2 }, content = $("content").value.trim() ? $("content").value : "请查看附件。", attachments = attachmentsDraft, references = referencesDraft;
-      const question = /^\/(?:btw|side)(?:\s|$)/i.test(content) ? null : chatQuestions().find((q) => q.status === "pending");
+      const aside = /^\/(?:btw|side)(?:\s|$)/i.test(content);
+      const question = aside ? null : chatQuestions().find((q) => q.status === "pending");
       if (question && !attachments.length && !references.length) {
         answerSending = true;
         try {
@@ -13847,14 +13966,38 @@
         }
         return;
       }
+      if (window.driCheckMaterial?.()) {
+        $("content").focus();
+        return;
+      }
+      // 提交前只读检查。等待期间切换会话或修改草稿，都不能让旧的回调清空新输入。
+      const input = $("content").value, files = attachments.slice(), refs = references.slice(), noTools = chatOnly;
+      answerSending = true;
+      try {
+        const missing = await call("drifox.modelSetup", { id: target2.id, aside, content });
+        const unchanged = (now, before) => now.length === before.length && now.every((item, i) => item === before[i]);
+        if (closed || selectionKey(selected2) !== selectionKey(target2) || $("content").value !== input || chatOnly !== noTools ||
+            !unchanged(attachmentsDraft, files) || !unchanged(referencesDraft, refs) ||
+            composing || attachmentComposer.busy || conversationWorking()) return;
+        if (missing) {
+          showModelSetup(missing);
+          return;
+        }
+      } catch {
+        return;
+      } finally {
+        answerSending = false;
+      }
+      setupHint.hidden = true;
       $("content").value = "";
       $("content").style.height = "28px";
       attachmentsDraft = [];
       referencesDraft = [];
+      if (!aside) chatOnly = false;
       hideMentions();
       renderDraft();
       notice("");
-      outbox.submit(target2, content, attachments, references);
+      outbox.submit(target2, content, attachments, references, noTools);
       transcriptNavigation.latest();
       $("content").focus();
     };

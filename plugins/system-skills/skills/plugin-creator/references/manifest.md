@@ -266,6 +266,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `workdir.read` / `workdir.write` | 工作目录读 / 切换 | ui（read 含 tool） |
 | `project.read` / `project.write` | 项目读（当前/清单/元数据/根目录）/ 写（切换·新建·归档·导入导出·拖拽） | ui |
 | `project.roots` | 读取已打开窗口的项目根路径，优先当前窗口 | ui |
+| `project.workspace_dialog` | 打开当前项目的工作区设置，由用户选择并确认路径。临时对话和非当前项目不可用 | ui |
 | `project.workdir` | **写库式**切换项目工作目录（关键文档登记 + 持久化 + 根目录标记恢复）；与 `workdir.write`（会话内）互补 | ui |
 | `branch.refresh` | 失效分支检测缓存并刷新标题栏分支标签 | ui |
 | `theme.read` | 主题 id/名称/配色/字体/字号 | ui |
@@ -279,6 +280,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `ui.diff.review` | UI 线程取得准备函数，后台准备补丁，回 UI 线程展示。会话失效取消 | ui |
 | `ui.session_preview` | 传入页面对象创建会话预览卡，随页面销毁，可锚定到列表行 | ui |
 | `ui.post` | 将当前插件的回调投递到 Qt 主线程 | ui |
+| `ui.provider.connect_local` | 为本插件注册的本机服务商同步聊天模型，保留手动连接和已有选择 | ui |
 | `ui.welcome.refresh` | 请求刷新本插件当前显示的欢迎页 | ui |
 | `ui.tray.notify` | 通过系统托盘发送通知 | ui |
 | `ui.icons` | 主题图标集，原生控件也可用 SDK 的 `AppIcon` | ui |

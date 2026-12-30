@@ -33,6 +33,46 @@ from ..dependencies import base_paths
 from ..utils.db_manager import DatabaseManager
 
 
+class _SearchBackfill:
+    """每个库最多一个临时回填线程。队列仅保存会话 ID，退出后由库内的待办恢复。"""
+
+    def __init__(self, path: str, stop: threading.Event):
+        self._path = path
+        self._stop = stop
+        self._lock = threading.Lock()
+        self._pending: set[str] = set()
+        self._running = False
+
+    def schedule(self, sid: str) -> None:
+        with self._lock:
+            if self._stop.is_set():
+                return
+            self._pending.add(sid)
+            if not self._running:
+                threading.Thread(target=self._run, name="SessionStore-search", daemon=True).start()
+                self._running = True
+
+    def _run(self) -> None:
+        from contextlib import closing
+
+        from .message_log import backfill_session
+
+        while True:
+            with self._lock:
+                if not self._pending or self._stop.is_set():
+                    self._running = False
+                    return
+                sid = self._pending.pop()
+            try:
+                uri = Path(self._path).resolve().as_uri() + "?mode=rw"
+                with closing(sqlite3.connect(uri, uri=True)) as conn:
+                    conn.set_progress_handler(lambda: int(self._stop.is_set()), 10000)
+                    backfill_session(conn, sid, self._stop)
+            except Exception as exc:
+                if not self._stop.is_set():
+                    logger.warning(f"[SessionStore] 索引回填失败，保留原文搜索: {exc}")
+
+
 class SessionStore:
     """SQLite 会话存储层，提供原子性持久化（单例模式）"""
 
@@ -68,6 +108,16 @@ class SessionStore:
         self._db: Optional[DatabaseManager] = None
         self._local = threading.local()
         self._maintenance_stop = threading.Event()
+        self._subagent_cleanup: threading.Thread | None = None
+        # 打开时就消费旧标记。极快退出时，维护线程可能还没开始，不能误删新标记。
+        self._previous_clean_shutdown = False
+        try:
+            (Path(db_dir) / self._CLEAN_SHUTDOWN_FLAG).unlink()
+            self._previous_clean_shutdown = True
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            logger.warning(f"[SessionStore] 无法清除上次退出标记: {exc}")
         self._initialized = False
 
         # 初始化子模块（将在 _init_schema 中完成）
@@ -78,26 +128,98 @@ class SessionStore:
         self._init_schema()
 
     @classmethod
-    def mark_clean_shutdown(cls):
-        """标记数据库正常关闭，并增量回收剩余空闲页
+    def mark_clean_shutdown(cls) -> bool:
+        """退出标记只在最后一次提交成功后写入。不能依靠退出时已不再运行的定时器。"""
+        from ..utils.history_manager import flush_history_for_exit, pending_history_for_exit
 
-        1. 写入 clean_shutdown.flag 跳过下次启动的完整性检查
-        2. 调用 compact_database() 分 3 批回收剩余 freelist（每批 1000 页 ≈ 4MB）
-        """
         instance = cls._instance
         if instance is None or not instance.is_initialized:
-            return
+            return flush_history_for_exit()
         instance._maintenance_stop.set()
+        # 最后一次提交有自己的重试间隔，不能再为每条待写记录叠加 5s busy_timeout。
+        with instance._db._write_lock:
+            conn = instance._db._conn
+            timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+            conn.execute("PRAGMA busy_timeout=0")
         try:
+            return instance._finish_session_writes(flush_history_for_exit, pending_history_for_exit)
+        finally:
+            with instance._db._write_lock:
+                conn.execute(f"PRAGMA busy_timeout={timeout}")
 
-            flag_path = Path(base_paths.get_app_data_dir()) / cls._CLEAN_SHUTDOWN_FLAG
+    def _finish_session_writes(self, flush_history, pending_history) -> bool:
+        import time
+
+        for delay in (0, 0.05, 0.15):
+            if delay:
+                time.sleep(delay)
+            try:
+                if not flush_history():
+                    continue
+                if self._db.flush():
+                    break
+            except Exception:
+                logger.exception("[SessionStore] 退出时保存会话失败")
+        else:
+            logger.error("[SessionStore] 会话仍未提交，保留下次启动的完整性检查")
+            if pending := pending_history(self):
+                self._backup_pending(pending)
+            return False
+
+        try:
+            flag_path = Path(self._db_dir) / self._CLEAN_SHUTDOWN_FLAG
             flag_path.write_text("1", encoding="utf-8")
-        except Exception:
-            pass
+        except OSError as exc:
+            logger.warning(f"[SessionStore] 写入正常退出标记失败: {exc}")
+        return True
 
-        for _ in range(3):
-            if not instance.compact_database(max_pages=1000):
-                break
+    def _backup_pending(self, failed: dict) -> None:
+        """数据库持续忙时，独立保存未提交内容。正常退出不创建额外文件。"""
+        import tempfile
+
+        from .serde import serialize
+
+        directory = Path(self._db_dir) / "pending-sessions"
+        for sid, (record, parts) in failed.items():
+            try:
+                directory.mkdir(mode=0o700, exist_ok=True)
+                payload = {"session_id": sid, "record": record, "parts": parts}
+                try:
+                    payload["version"] = self._session_repo.exit_version(sid)
+                except sqlite3.Error:
+                    # 连读取都受阻时仍保留原始内容。无法核对版本的文件不能自动覆盖历史。
+                    payload["version"] = None
+                data = serialize(payload)
+                with tempfile.NamedTemporaryFile(dir=directory, delete=False) as file:
+                    file.write(data)
+                    file.flush()
+                    os.fsync(file.fileno())
+                path = Path(file.name)
+                if payload["version"] is None:
+                    path.replace(path.with_suffix(".conflict"))
+                    logger.error(f"[SessionStore] 读取会话版本失败，已暂存 {sid} 供核对")
+                else:
+                    path.replace(path.with_suffix(".pending"))
+                    logger.warning(f"[SessionStore] 已暂存未提交会话 {sid}，下次启动自动补交")
+            except Exception:
+                logger.exception(f"[SessionStore] 无法暂存会话 {sid}")
+
+    def _recover_pending(self) -> None:
+        from .serde import deserialize
+
+        directory = Path(self._db_dir) / "pending-sessions"
+        if not directory.is_dir():
+            return
+        for path in directory.glob("*.pending"):
+            try:
+                if self._session_repo.restore_pending(deserialize(path.read_bytes())):
+                    path.unlink()
+                else:
+                    # 另一个实例可能已保存了后续消息，保留原文件供核对，禁止覆盖。
+                    path.rename(path.with_suffix(".conflict"))
+                    logger.warning(f"[SessionStore] 恢复时会话已变更，保留冲突副本 {path.stem}")
+            except Exception:
+                logger.exception(f"[SessionStore] 会话补交失败，保留恢复文件 {path.name}")
 
     def _exec(self, conn: Optional[sqlite3.Connection], sql: str, params: tuple = ()) -> Tuple[bool, Any]:
         """在指定连接执行 SQL，返回 (success, result)；conn=None 时用主连接
@@ -130,16 +252,6 @@ class SessionStore:
             logger.warning("[SessionStore] 数据库未连接，跳过检查")
             return
 
-        # 检查是否为正常关闭后的首次启动
-        clean_shutdown = False
-        try:
-            flag_path = Path(base_paths.get_app_data_dir()) / self._CLEAN_SHUTDOWN_FLAG
-            if flag_path.exists():
-                clean_shutdown = True
-                flag_path.unlink(missing_ok=True)
-        except Exception:
-            pass
-
         try:
             # 检查 WAL 模式
             success, result = self._exec(conn, "PRAGMA journal_mode")
@@ -152,7 +264,7 @@ class SessionStore:
                 self._exec(conn, "PRAGMA wal_checkpoint(PASSIVE)")
 
             # 正常关闭后跳过完整行检查（PRAGMA integrity_check 在数据库较大时较慢）
-            if clean_shutdown:
+            if self._previous_clean_shutdown:
                 logger.debug("[SessionStore] 上次正常关闭，跳过完整性检查")
                 return
 
@@ -256,6 +368,12 @@ class SessionStore:
                 self._backfill_sessions(conn, stop)
                 if not stop.is_set():
                     drain_pending_search(conn, stop)
+                # 旧的退出维护放到可中断的独立连接，避免占用最后一次会话提交。
+                if not stop.is_set() and conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 2:
+                    for _ in range(3):
+                        if stop.is_set() or not conn.execute("PRAGMA freelist_count").fetchone()[0]:
+                            break
+                        conn.execute("PRAGMA incremental_vacuum(1000)").fetchall()
         except Exception as exc:
             if not stop.is_set():
                 logger.warning(f"[SessionStore] 后台维护异常（下次启动继续）: {exc}")
@@ -393,7 +511,7 @@ class SessionStore:
     def compact_database(self, max_pages: int = 1000) -> bool:
         """增量回收空闲页 (PRAGMA incremental_vacuum)
 
-        适合在应用退出时调用, 每次最多回收 max_pages 页 (默认 1000 页 ≈ 4MB).
+        适合空闲时调用, 每次最多回收 max_pages 页 (默认 1000 页 ≈ 4MB).
         比 VACUUM 友好的地方: 分批执行, 不会长时间阻塞数据库.
 
         Returns:
@@ -609,7 +727,9 @@ class SessionStore:
                 except Exception:
                     pass
                 # 初始化子模块
-                self._session_repo = SessionRepository(self._db)
+                search = _SearchBackfill(self._db_path, self._maintenance_stop)
+                self._session_repo = SessionRepository(self._db, schedule_index=search.schedule)
+                self._recover_pending()
                 self._file_op_repo = FileOperationRepository(self._db)
                 self._subagent_log_repo = SubAgentLogRepository(self._db)
                 self._input_history_repo = InputHistoryRepository(self._db)
@@ -859,6 +979,9 @@ class SessionStore:
             return self._session_repo.save(session)
         return False
 
+    def get_session_header(self, session_id: str) -> dict | None:
+        return self._session_repo.get_session_header(session_id) if self._session_repo else None
+
     def get_session(self, session_id: str) -> Optional[Dict]:
         """获取会话"""
         if self._session_repo:
@@ -952,8 +1075,9 @@ class SessionStore:
             conn = self._db._conn
             if conn is None:
                 return None
-            row = conn.execute("SELECT data_version,history_epoch() FROM pragma_data_version").fetchone()
-            return (id(conn), *row)
+            from . import message_log
+
+            return message_log.session_change_token(conn)
 
     def search_session_content(self, query: str, **kwargs) -> list[dict] | None:
         from .session_search import search_database
@@ -1199,6 +1323,23 @@ class SessionStore:
 
 
 
+    def schedule_subagent_cleanup(self, days: int) -> None:
+        """只捕获当前库的路径和停止信号，窗口和主连接都不交给清理线程。"""
+        with self._instance_lock:
+            if not self.is_initialized or self._maintenance_stop.is_set():
+                return
+            worker = getattr(self, "_subagent_cleanup", None)
+            if worker is not None and worker.is_alive():
+                return
+            worker = threading.Thread(
+                target=SubAgentLogRepository.clean_database,
+                args=(self._db_path, self._maintenance_stop, days),
+                name="SessionStore-subagent-cleanup",
+                daemon=True,
+            )
+            worker.start()
+            self._subagent_cleanup = worker
+
     def clear_old_subagent_tasks(self, days: int = 7) -> int:
         """清理旧子智能体任务"""
         if self._subagent_log_repo:
@@ -1250,10 +1391,10 @@ class SessionStore:
 
     # ==================== 输入历史操作（委托给 InputHistoryRepository）====================
 
-    def add_input_history(self, content: str, attachments: Optional[list] = None) -> bool:
+    def add_input_history(self, content: str, attachments: Optional[list] = None, *, session_refs=None) -> bool:
         """添加输入历史"""
         if self._input_history_repo:
-            return self._input_history_repo.add(content, attachments)
+            return self._input_history_repo.add(content, attachments, session_refs=session_refs)
         return False
 
     def get_input_history(self, limit: int = 50) -> Optional[list]:

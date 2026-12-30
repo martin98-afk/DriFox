@@ -22,6 +22,130 @@ def _change(owner, name, before="pass", after="pass"):
     return Change(sys.modules[__name__], owner, name, parse(before), parse(after))
 
 
+def test_reload_releases_only_hidden_mouse_grab_in_its_own_window(qtbot, qapp):
+    from PyQt5.QtWidgets import QDialog
+
+    window = QWidget()
+    window.get_current_window = lambda: None
+    other = QWidget()
+    child = QWidget(window)
+    foreign = QWidget(other)
+    for root in (window, other):
+        qtbot.addWidget(root)
+        root.show()
+
+    def check():
+        live_ui.schedule_input_check(window, "qt_frontend")
+        qtbot.waitUntil(lambda: not window._reload_input_pending)
+
+    try:
+        # 正在拖动、暂时换父后重新显示的控件都保留鼠标。
+        child.grabMouse()
+        check()
+        assert QWidget.mouseGrabber() is child
+        child.hide()
+        live_ui.schedule_input_check(window, "qt_frontend")
+        child.show()
+        check()
+        assert QWidget.mouseGrabber() is child
+        child.hide()
+        check()
+        assert QWidget.mouseGrabber() is None
+
+        foreign.grabMouse()
+        foreign.hide()
+        check()
+        assert QWidget.mouseGrabber() is foreign
+        foreign.releaseMouse()
+
+        dialog = QDialog(window)
+        dialog.open()
+        check()
+        assert qapp.activeModalWidget() is dialog
+        dialog.reject()
+    finally:
+        if grab := QWidget.mouseGrabber():
+            grab.releaseMouse()
+
+
+def test_reload_recovers_only_after_two_different_content_targets_miss_clicks(qtbot, qapp):
+    from PyQt5.QtCore import QObject, Qt
+    from PyQt5.QtTest import QTest
+
+    window = QWidget()
+    qtbot.addWidget(window)
+    window.resize(560, 320)
+    window.get_current_window = lambda: None
+    shell = window._shell_content = QWidget(window)
+    shell.setGeometry(0, 40, 560, 280)
+    toggle = QPushButton("侧栏开关", window)
+    sidebar = QPushButton("会话", shell)
+    sidebar.move(10, 80)
+    editor = QLineEdit("保留草稿", shell)
+    editor.move(210, 210)
+    window.show()
+    qtbot.waitUntil(editor.isVisible)
+    editor.setFocus()
+    editor.setSelection(1, 2)
+    clicks = []
+    toggle.clicked.connect(lambda: clicks.append("toggle"))
+    sidebar.clicked.connect(lambda: clicks.append("sidebar"))
+
+    class BlockContent(QObject):
+        blocked = True
+        hides = 0
+
+        def eventFilter(self, obj, event):
+            if obj is shell and event.type() == QEvent.Hide:
+                self.hides += 1
+                self.blocked = False
+            return self.blocked and obj in (sidebar, editor) and event.type() == QEvent.MouseButtonPress
+
+    def click(widget):
+        point = widget.mapTo(window, widget.rect().center())
+        assert window.childAt(point) is widget
+        QTest.mouseClick(window.windowHandle(), Qt.LeftButton, pos=point)
+        qapp.processEvents()
+
+    blocker = BlockContent(window)
+    qapp.installEventFilter(blocker)
+    try:
+        live_ui.schedule_input_check(window, "qt_frontend")
+        qtbot.waitUntil(lambda: not window._reload_input_pending)
+        click(toggle)
+        click(sidebar)
+        click(sidebar)
+        assert clicks == ["toggle"] and blocker.hides == 0
+        # 重新加载和切出窗口均清掉上轮记录，不能把两次独立的异常合并。
+        live_ui.schedule_input_check(window, "qt_frontend")
+        qtbot.waitUntil(lambda: not window._reload_input_pending)
+        click(editor)
+        assert blocker.hides == 0
+        qapp.sendEvent(window.windowHandle(), QEvent(QEvent.WindowDeactivate))
+        click(sidebar)
+        assert blocker.hides == 0
+        # 中间有成功的内容点击，之前的失配不能再累计。
+        blocker.blocked = False
+        click(editor)
+        blocker.blocked = True
+        click(sidebar)
+        assert blocker.hides == 0
+        editor.setSelection(1, 2)
+        click(editor)
+        assert blocker.hides == 1 and window.isVisible() and shell.isVisible()
+        assert editor.text() == "保留草稿" and editor.selectedText() == "留草"
+        assert clicks == ["toggle"]  # 不重放丢失的点击
+        click(sidebar)
+        click(editor)
+        assert clicks == ["toggle", "sidebar"] and editor.hasFocus()
+        blocker.blocked = True
+        click(sidebar)
+        click(editor)
+        assert blocker.hides == 1
+    finally:
+        qapp.removeEventFilter(blocker)
+
+
 def test_cached_button_repaints_on_code_change_and_restores_after_rollback(qtbot, monkeypatch):
     from PyQt5.QtGui import QColor
 
@@ -363,3 +487,41 @@ def test_declared_builder_and_child_styles_restore_together_on_failed_callback(q
     assert host.input.placeholderText() == "搜索设置"
     assert host.input.text() == "通用" and host.input.isUndoAvailable()
     assert not host.external.styleSheet() and not host.input.styleSheet()
+
+
+def test_build_ui_replays_typed_fields_and_undo_without_retaining_defaults(qtbot):
+    class Window(QWidget):
+        pass
+
+    host = Window()
+    qtbot.addWidget(host)
+    host.title = QLabel("旧标题", host)
+    initial = 'text: str = "旧标题"\nself.title: QLabel = QLabel(text, self)'
+    with ReloadTransaction() as undo:
+        live_ui.refresh((_change(Window, "_build_ui", initial, initial.replace("旧", "新")),), undo)
+        assert host.title.text() == "新标题"
+        assert "_live_ui_defaults" not in vars(host.title)
+    assert host.title.text() == "旧标题"
+
+
+def test_sparse_refresh_visits_each_widget_once_across_nested_windows(qtbot):
+    from PyQt5.QtCore import Qt
+
+    hits = []
+
+    class Target(QWidget):
+        def refresh_live(self, *, undo):
+            hits.append(self)
+
+    class Derived(Target):
+        pass
+
+    root = Target()
+    qtbot.addWidget(root)
+    child = Derived(root)
+    dialog = Derived(root, Qt.WindowType.Window)
+    leaf = Derived(dialog)
+    with ReloadTransaction() as undo:
+        live_ui.refresh((_change(Target, "refresh_live"), _change(Derived, "paintEvent")), undo)
+        undo.commit()
+    assert len(hits) == 4 and set(hits) == {root, child, dialog, leaf}

@@ -201,3 +201,26 @@ def test_patch_blocks_freezes_collapsible_transition(src: str):
     body = src[i : src.index("dest.insertBefore(frag, anchor)", i)]
     assert "freezeCollapseTransitions(made)" in body
     assert "freezeCollapseTransitions([container])" in src
+
+
+def test_theme_change_keeps_streamed_code_until_font_change(monkeypatch, qapp):
+    blocks = [
+        {"type": "text", "text": "```python\ndef value():\n    return 42\n```\n"},
+        {"type": "text", "text": "继续解释"},
+    ]
+    ctx = RenderCtx(streaming=True, pygments_style="dracula", icon_prefix="qrc:/icons", code_font_size=13)
+    viewer = _make_viewer(monkeypatch, blocks)
+    page = viewer._page
+    assert isinstance(page, _StubPage)
+    monkeypatch.setattr(CodeWebViewer, "_v2_render_ctx", lambda self: ctx)
+    assert viewer._perform_update_v2()
+    page.js_calls.clear()
+    viewer._needs_full_render = False
+    ctx = RenderCtx(streaming=True, pygments_style="friendly", icon_prefix="qrc:/icons_light", code_font_size=13)
+    blocks[-1]["text"] += "，下一行"
+    assert viewer._perform_update_v2()
+    assert "_c1.innerHTML=''" not in "".join(page.js_calls)
+    page.js_calls.clear()
+    ctx = RenderCtx(streaming=True, pygments_style="friendly", icon_prefix="qrc:/icons_light", code_font_size=17)
+    assert viewer._perform_update_v2()
+    assert "_c1.innerHTML=''" in "".join(page.js_calls)

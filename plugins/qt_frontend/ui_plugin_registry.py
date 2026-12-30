@@ -10,10 +10,11 @@ import inspect
 import json
 import os
 import re
+import stat
 import threading
 import weakref
 from dataclasses import dataclass, field
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
@@ -42,9 +43,18 @@ def _create_floating_card(widget_class, parent):
     existing = set(parent.children())
     try:
         return widget_class(parent=parent)
-    except Exception:
+    except Exception as exc:
+        # 工厂导入失败时没有卡片。构造中断时只撤走异常栈上的新实例，保留同期创建的其它子控件。
+        partial = set()
+        if not isinstance(widget_class, type):
+            tb = exc.__traceback__
+            while tb is not None:
+                if tb.tb_frame.f_code.co_name == "__init__":
+                    partial.add(id(tb.tb_frame.f_locals.get("self")))
+                tb = tb.tb_next
         for widget in parent.findChildren(QWidget, options=Qt.FindDirectChildrenOnly):
-            if widget not in existing and isinstance(widget, widget_class):
+            matches = isinstance(widget, widget_class) if isinstance(widget_class, type) else id(widget) in partial
+            if widget not in existing and matches:
                 widget.hide()
                 widget.setParent(None)
                 QWidget.deleteLater(widget)
@@ -528,7 +538,7 @@ class FloatingCardInfo:
 
     plugin_name: str
     card_id: str
-    widget_class: type
+    widget_class: type | Callable[..., Any]
     container: str
     title: str = ""
     default_visible: bool = False
@@ -853,7 +863,7 @@ class WindowInfo:
     Attributes:
         plugin_name: 所属插件名
         window_id: 窗口唯一 ID（open_window/命令联动键）
-        widget_class: QWidget 子类（窗口内容页，填满客户区）
+        widget_class: QWidget 子类或创建窗口内容页的控件工厂
         title: 窗口标题（标题栏显示）
         icon_path: 标题栏图标路径（缺省用 DriFox 图标）
         width / height: 默认窗口几何
@@ -867,7 +877,7 @@ class WindowInfo:
 
     plugin_name: str
     window_id: str
-    widget_class: type
+    widget_class: type | Callable[..., Any]
     title: str = ""
     icon_path: str = ""
     width: int = 640
@@ -955,6 +965,13 @@ class SettingsTabInfo:
     metadata: Dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass
+class _DeferredLayoutResult:
+    """原生用户布局的同步注册成功不代表延迟 mount 已成功。"""
+
+    ok: bool = True
+
+
 def _serialized(method):
     """同一注册表实例内的加载/卸载串行化
 
@@ -971,7 +988,8 @@ def _serialized(method):
         from drifox_zero.capabilities.injection import defer_injections
 
         with defer_injections(), self._load_lock:
-            return method(self, *args, **kwargs)
+            result = method(self, *args, **kwargs)
+        return result.ok if isinstance(result, _DeferredLayoutResult) else result
 
     return _wrapper
 
@@ -1000,7 +1018,7 @@ class UIPluginRegistry:
         # 插件注册的消息卡内嵌面板：{panel_id: CardInlinePanelInfo}
         self._card_inline_panels: Dict[str, CardInlinePanelInfo] = {}
         # 内嵌面板当前挂载的卡片（弱引用，避免阻止卡片回收）
-        self._inline_panel_cards: Dict[str, Dict[str, Any]] = {}
+        self._inline_panel_cards: Dict[str, Dict[tuple[str, str], Any]] = {}
         self._welcome_tabs: Dict[str, WelcomeTabInfo] = {}
         # 欢迎卡片插件点击动作：{action: WelcomeActionInfo}
         self._welcome_actions: Dict[str, WelcomeActionInfo] = {}
@@ -1036,6 +1054,7 @@ class UIPluginRegistry:
         self._services: Dict[str, tuple] = {}  # name -> (plugin_name, instance)
         # 右侧工作台页签槽位：{page_id: WorkbenchTabInfo}
         self._workbench_tabs: Dict[str, WorkbenchTabInfo] = {}
+        self._pending_workbench_registration: Optional[bool] = None
         # right 容器卡片的工作区 tab 登记簿：{card_id: host_window_id}
         # ★ right 容器卡片不再挂对话区右侧停靠区，改挂工作台（WorkbenchPanel）
         #   动态 tab 页。此类卡片不走 CardManager（无互斥/堆叠需求，关闭即摘 tab），
@@ -1501,7 +1520,11 @@ class UIPluginRegistry:
 
         任一条不满足就静默丢弃该条目（插件的一部分能力失效，但不影响卡片其余渲染）。
         """
-        out: Dict[str, str] = {}
+        return {key: path for key, (path, _) in self.fence_asset_metadata(plugin_name, assets).items()}
+
+    def fence_asset_metadata(self, plugin_name: str, assets: Dict[str, str]) -> Dict[str, tuple[str, int]]:
+        """一次 stat 同时校验文件类型、大小并取得骨架缓存所需的修改时间。"""
+        out: Dict[str, tuple[str, int]] = {}
         root = self._plugin_paths.get(str(plugin_name))
         if not root or not assets:
             return out
@@ -1516,14 +1539,12 @@ class UIPluginRegistry:
                 continue
             if not path.startswith(prefix):
                 continue
-            if not os.path.isfile(path):
-                continue
             try:
-                if os.path.getsize(path) > self.FENCE_ASSET_MAX_BYTES:
-                    continue
-            except OSError:
+                info = os.stat(path)
+            except OSError, ValueError:
                 continue
-            out[key] = path
+            if stat.S_ISREG(info.st_mode) and info.st_size <= self.FENCE_ASSET_MAX_BYTES:
+                out[key] = (path, int(info.st_mtime))
         return out
 
     def get_tag_renderer(self, tag_name: str) -> Optional[TagRendererInfo]:
@@ -1857,7 +1878,7 @@ class UIPluginRegistry:
         # 旧卡摘除：同 (窗口, 会话) 桶内只保留最新卡片上的实例
         host_wid = str(getattr(mw, "_window_id", "") or "")
         sid = str(session_id if session_id is not None else getattr(mw, "_current_session_id", "") or "")
-        bucket = f"{host_wid}:{sid}"
+        bucket = (host_wid, sid)
         win_refs = self._inline_panel_cards.setdefault(panel_id, {})
         prev = win_refs.get(bucket)
         prev_card = prev() if isinstance(prev, weakref.ref) else prev
@@ -1870,9 +1891,18 @@ class UIPluginRegistry:
         if not callable(ensure):
             return None
         panel = ensure(panel_id)
-        if panel is not None:
+        if panel is not None and prev_card is not target:
+            owner = weakref.ref(self)
+
+            def forget(dead):
+                # 旧卡可能晚于迁卡、卸载或重装才回收，只移除它自己的登记。
+                registry = owner()
+                refs = registry._inline_panel_cards.get(panel_id) if registry is not None else None
+                if refs is not None and refs.get(bucket) is dead:
+                    refs.pop(bucket, None)
+
             try:
-                win_refs[bucket] = weakref.ref(target)
+                win_refs[bucket] = weakref.ref(target, forget)
             except TypeError:
                 win_refs[bucket] = target
         return panel
@@ -1933,7 +1963,7 @@ class UIPluginRegistry:
         self,
         plugin_name: str,
         card_id: str,
-        widget_class: type,
+        widget_class: type | Callable[..., Any],
         container: str,
         title: str = "",
         default_visible: bool = False,
@@ -1947,7 +1977,7 @@ class UIPluginRegistry:
         Args:
             plugin_name: 所属插件名
             card_id: 卡片唯一 ID
-            widget_class: QWidget 子类
+            widget_class: QWidget 子类或接受 parent 关键字的控件工厂
             container: "top" | "bottom" | "left" | "right" | "full" | "completion"
                        completion 挂在当前对话的输入框上方，与 / 和 @ 互斥。
                        （Tab 模式下卡片挂在 Tab 窗口级全局容器的对应方位；
@@ -2421,11 +2451,31 @@ class UIPluginRegistry:
         self._workbench_tabs[page_id] = info
         # 联动命令：与浮动卡一致，页面注册即获得直达命令
         self._register_command_for_workbench_tab(info)
-        # 通知工作台面板 reconcile（热加载新插件页时无需重启即可见；
-        # 启动期面板尚未创建，publish 无人订阅，装配时自会 sync）
+        if getattr(self, "_pending_workbench_registration", None) is None:
+            self._notify_workbench_tabs()
+        else:
+            self._pending_workbench_registration = True
+
+    @staticmethod
+    def _notify_workbench_tabs() -> None:
         from .dependencies import base_events, event_bus
 
         event_bus().publish(base_events.EV_WORKBENCH_TABS_CHANGED)
+
+    @contextmanager
+    def _batch_workbench_registration(self):
+        """同一入口可连续注册多页。查询和命令立即可用，成功后再同步一次面板。"""
+        if getattr(self, "_pending_workbench_registration", None) is not None:
+            yield
+            return
+        self._pending_workbench_registration = False
+        try:
+            yield
+            changed = self._pending_workbench_registration
+        finally:
+            self._pending_workbench_registration = None
+        if changed:
+            self._notify_workbench_tabs()
 
     def unregister_workbench_tabs(self, plugin_name: str) -> None:
         """注销某插件的全部工作台页签（插件卸载时调用）"""
@@ -2436,9 +2486,8 @@ class UIPluginRegistry:
             if cmd_name is not None:
                 self.unregister_ui_command(cmd_name)
         if removed:
-            from .dependencies import base_events, event_bus
-
-            event_bus().publish(base_events.EV_WORKBENCH_TABS_CHANGED)
+            # 卸载仍要同步摘掉旧页，避免旧组件在下一代注册时继续处理事件。
+            self._notify_workbench_tabs()
 
     def get_workbench_tabs(self) -> List[WorkbenchTabInfo]:
         """获取全部工作台页签（按注册序返回）"""
@@ -2710,6 +2759,14 @@ class UIPluginRegistry:
         if removed:
             self._sync_titlebar_widgets()
 
+    def _mount_titlebar_after_injection(self, plugin_name: str) -> None:
+        # 分支控件挂载时会立即消费同一插件发布的服务。在注册锁内服务尚未生效，
+        # 即使稍后绑定成功，控件也会因错过首次检测而一直隐藏。只同步提交后的当前注册表。
+        from drifox_zero.capabilities.injection import after_deferred_injections
+
+        if any(info.plugin_name == plugin_name for info in self._titlebar_widgets.values()):
+            after_deferred_injections(plugin_name, self._sync_titlebar_widgets)
+
     def _sync_titlebar_widgets(self) -> None:
         """直接加载、卸载和失败回滚也要同步窗口，避免下次点击进入已失效的插件包。"""
         from PyQt5.QtCore import QThread, QTimer
@@ -2946,6 +3003,9 @@ class UIPluginRegistry:
             return
         self._footer_stats[stat_id] = info
 
+    def get_footer_stat(self, stat_id: str) -> Optional[FooterStatInfo]:
+        return self._footer_stats.get(stat_id)
+
     def get_footer_stats(self) -> List[FooterStatInfo]:
         """获取全部页脚信息项（priority 降序 → 注册序）"""
         items = sorted(self._footer_stats.values(), key=lambda i: -i.priority)
@@ -2988,6 +3048,9 @@ class UIPluginRegistry:
             return
         self._footer_actions[action_id] = info
 
+    def get_footer_action(self, action_id: str) -> Optional[FooterActionInfo]:
+        return self._footer_actions.get(action_id)
+
     def get_footer_actions(self) -> List[FooterActionInfo]:
         """获取全部页脚插件按钮（priority 降序 → 注册序）"""
         items = sorted(self._footer_actions.values(), key=lambda i: -i.priority)
@@ -2999,7 +3062,7 @@ class UIPluginRegistry:
         self,
         plugin_name: str,
         window_id: str,
-        widget_class: type,
+        widget_class: type | Callable[..., Any],
         title: str = "",
         icon_path: str = "",
         width: int = 640,
@@ -5385,6 +5448,18 @@ class UIPluginRegistry:
             prev_id = panel._tab_id_at(panel.current_tab())
         except Exception:
             prev_id = None
+        with getattr(panel, "batch_tab_updates", nullcontext)():
+            self._project_workbench_tabs(scope, panel, target)
+        # 还原摘除前所在页签（若摘除的正是当前卡片页，则保持 Qt 选定的邻近页）
+        if prev_id is not None:
+            try:
+                restore_idx = panel._tab_id_index(prev_id)
+                if restore_idx is not None and panel.current_tab() != restore_idx:
+                    panel.set_current_tab(restore_idx)
+            except Exception:
+                pass
+
+    def _project_workbench_tabs(self, scope: str, panel, target: set) -> None:
         # 关：当前挂载但不属于目标标签页的卡片 tab。
         # ★ 只摘 tab 不清 scopes 集合——这是「临时隐藏」（其他标签页仍保留打开记录），
         #   走 _close_workbench_card_tab 会把用户关闭语义混进来误清其他标签页的集合。
@@ -5412,14 +5487,6 @@ class UIPluginRegistry:
             self._sync_workbench_plugin_tabs_to(scope, panel)
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[UIPluginRegistry] 同步动态页签投影失败: {e}")
-        # 还原摘除前所在页签（若摘除的正是当前卡片页，则保持 Qt 选定的邻近页）
-        if prev_id is not None:
-            try:
-                restore_idx = panel._tab_id_index(prev_id)
-                if restore_idx is not None and panel.current_tab() != restore_idx:
-                    panel.set_current_tab(restore_idx)
-            except Exception:
-                pass
 
     # ── 插件动态工作台页签（window.workbench.open_tab / close_tab / update_tab） ──
 
@@ -5727,8 +5794,13 @@ class UIPluginRegistry:
 
     def close_plugin_tabs_for_plugin(self, plugin_name: str) -> None:
         """插件卸载：关闭并清理其名下全部动态页签"""
-        for key in list(self._plugin_tab_owners.get(plugin_name, ())):
-            self._close_plugin_tab_now(key, user=False)
+        keys = list(self._plugin_tab_owners.get(plugin_name, ()))
+        if not keys:
+            return
+        panel = self._workbench_panel()
+        with getattr(panel, "batch_tab_updates", nullcontext)():
+            for key in keys:
+                self._close_plugin_tab_now(key, user=False)
 
     def _sync_workbench_plugin_tabs_to(self, scope: str, panel: Any) -> None:
         """切换对话标签页：按目标作用域摘挂动态插件页签（widget 保留，切回恢复）"""
@@ -5902,12 +5974,14 @@ class UIPluginRegistry:
         """普通启用复用已成功注册的同目录插件；显式热重载仍重新执行模块。"""
         if plugin_path is not None and self.is_loaded(plugin_name) and plugin_name in self._ui_signatures:
             loaded_path = self._plugin_paths.get(plugin_name)
-            if loaded_path and Path(loaded_path) == plugin_path and (plugin_path / "ui" / "__init__.py").is_file():
+            if loaded_path and Path(loaded_path) == plugin_path and (
+                plugin_name in self._isolated_ui or (plugin_path / "ui" / "__init__.py").is_file()
+            ):
                 return True
         return self.load_plugin(plugin_name, plugin_path)
 
     @_serialized
-    def load_plugin(self, plugin_name: str, plugin_path) -> bool:
+    def load_plugin(self, plugin_name: str, plugin_path) -> bool | _DeferredLayoutResult:
         """加载插件的 ui 组件
 
         Args:
@@ -5922,23 +5996,13 @@ class UIPluginRegistry:
         if plugin_path is None:
             return False
         ui_init = plugin_path / "ui" / "__init__.py"
-        if not ui_init.is_file():
-            if ui_init.exists():
-                logger.error(f"[UIPluginRegistry] UI 入口不是普通文件，保留原注册: {ui_init}")
-                return False
-            # 组件消失（ui/ 目录被删或 __init__.py 被删）：不能当作「无需加载」直接返回。
-            # 旧版本的注册项（渲染器/卡片/按钮/设置卡）与已挂载实例仍留在注册表和界面上，
-            # 若不卸载，热重载会把「组件已删除」永久当成「组件未加载」→ 残留到进程重启。
-            # unload_plugin 幂等：确无任何注册时内部直接返回 False，不会误伤。
-            self.unload_plugin(plugin_name)
-            return False
         # 记录插件根路径：fence 渲染器的 assets 以插件根为基准声明，
         # 宿主注入时要按此拼成 file:// URL（见 resolve_fence_assets）。
         old_path = self._plugin_paths.get(plugin_name)
         try:
-            from .dependencies import extensions_manager
+            from .dependencies import plugin_catalog
 
-            info = extensions_manager().get_plugin(plugin_name)
+            info = plugin_catalog.get_plugin(plugin_name)
             if info is not None and info.path == plugin_path:
                 manifest = info.manifest
             else:
@@ -5947,6 +6011,30 @@ class UIPluginRegistry:
 
                 path = plugin_path / ".drifox-plugin/plugin.json"
                 manifest = json.loads(read_manifest_bytes(path)) if path.exists() else {}
+            from drifox_zero.loaders.stdio_ui import uses_stdio_ui
+
+            if uses_stdio_ui(manifest):
+                from .loaders.stdio_ui import mount as mount_stdio
+
+                owner = info if info is not None and info.path == plugin_path else None
+                return mount_stdio(self, plugin_name, plugin_path, manifest, owner)
+            if not ui_init.is_file():
+                if ui_init.exists():
+                    logger.error(f"[UIPluginRegistry] UI 入口不是普通文件，保留原注册: {ui_init}")
+                    return False
+                # 普通 Python 入口被移除，释放该插件的注册和已挂载实例。
+                self.unload_plugin(plugin_name)
+                return False
+            atomic = manifest.get("ui_atomic_layout", False)
+            if atomic is not False or plugin_name in self.__dict__.get("_atomic_layouts", {}):
+                from .loaders.atomic_layout import LAYOUT
+
+                if (
+                    atomic is not True
+                    or set(manifest.get("capabilities") or ()) != {LAYOUT}
+                    or {"ui_worker", "ui_process", "service_process"}.intersection(manifest)
+                ):
+                    raise ValueError("事务布局要求 ui_atomic_layout=true、仅 layout 能力且无独立进程入口")
             if "ui_worker" in manifest and {"ui_process", "service_process"}.intersection(manifest):
                 raise ValueError("ui_worker 与完整进程隔离入口互斥")
             if "ui_process" in manifest:
@@ -5978,7 +6066,7 @@ class UIPluginRegistry:
             return False
 
         from drifox_zero.loaders._entrypoint import call_entry, execute_entry
-        from .loaders.webview_imports import preflight_children, restore_ui_package, ui_package
+        from .loaders.webview_imports import preflight_children, ui_package
 
         # 先校验并编译同一份源码。编辑中间态不得触发卸载、断连、销毁窗口或执行旧字节码。
         try:
@@ -6033,15 +6121,25 @@ class UIPluginRegistry:
             logger.error(f"[UIPluginRegistry] 插件 {plugin_name} 源码预检失败，保留原注册: {e}")
             return False
 
+        # 纯布局入口可显式选择独立试载。一般 UI 注册点/进程隔离仍走原装卸路径。
+        if atomic:
+            try:
+                from .loaders.atomic_layout import load
+
+                return load(self, plugin_name, plugin_path, spec, entry_code, previous)
+            except Exception as exc:
+                logger.error(f"[UIPluginRegistry] {plugin_name} 事务布局试载失败，保留原版本: {exc}")
+                return False
+
         # 丢弃本插件残留的过期恢复条目（上一轮 standalone unload / 回滚失败的残留），
         # 仅保留其他插件的条目——避免跨插件泄漏导致已删除卡片的错误恢复。
         self._pending_card_restore = [e for e in self._pending_card_restore if e[0] != plugin_name]
         if previous or self.is_loaded(plugin_name):
             self.unload_plugin(plugin_name)
 
-        try:
-            import sys
+        import sys
 
+        try:
             importlib.invalidate_caches()
             module = importlib.util.module_from_spec(spec)
             self._plugin_paths[plugin_name] = str(plugin_path)
@@ -6060,12 +6158,12 @@ class UIPluginRegistry:
             before_tabs = {k for k, v in self._welcome_tabs.items() if v.plugin_name == plugin_name}
             if views:
                 self._native_views[plugin_name] = views.activate()
-            call_entry(register_func, views or self)
-            if sys.modules.get(module_name) is not module:
-                raise RuntimeError("UI 入口在注册期间被替换或卸载")
+            with self._batch_workbench_registration():
+                call_entry(register_func, views or self)
+                if sys.modules.get(module_name) is not module:
+                    raise RuntimeError("UI 入口在注册期间被替换或卸载")
             self._loaded_plugins.add(plugin_name)
-            if any(info.plugin_name == plugin_name for info in self._titlebar_widgets.values()):
-                self._sync_titlebar_widgets()
+            self._mount_titlebar_after_injection(plugin_name)
             logger.debug(f"[UIPluginRegistry] Loaded UI components for plugin: {plugin_name}")
             # P2-2：记录 ui/ 目录 mtime 签名（静默写入兑底轮询基准）
             try:
@@ -6087,48 +6185,90 @@ class UIPluginRegistry:
                     self._show_floating_card(cid, main_widget=mw)
                 except Exception as re:
                     logger.warning(f"[UIPluginRegistry] 恢复可见卡片 {cid} 失败: {re}")
+            if "service.desktop-studio:layout" in (manifest.get("capabilities") or ()):
+                from drifox_zero.capabilities.injection import after_deferred_injections
+
+                verdict = _DeferredLayoutResult()
+
+                def validate_layout():
+                    from drifox_zero.capabilities.registry import CapabilityRegistry
+
+                    # 依赖尚未发布时 waiting 是正常的；只裁决本次注册中实际失败的布局。
+                    if sys.modules.get(module_name) is not module:
+                        return
+                    bindings = CapabilityRegistry.get_instance().dependency_snapshot(plugin_name)["bindings"]
+                    if not any(
+                        item["surface"] == "ui"
+                        and item["status"] == "failed"
+                        and "service.desktop-studio:layout" in item["required"]
+                        for item in bindings
+                    ):
+                        return
+                    verdict.ok = False
+                    logger.error(f"[UIPluginRegistry] {plugin_name} 原生布局激活失败，回滚 UI")
+                    # 回调在加载锁释放后执行。重新验证模块身份，避免撤销随后已生效的更新。
+                    self._rollback_layout_activation(
+                        plugin_name, module_name, module, old_module, previous, old_path, previous_views
+                    )
+
+                after_deferred_injections(plugin_name, validate_layout)
+                return verdict
             return True
         except Exception as e:
             logger.error(f"[UIPluginRegistry] Failed to load UI for {plugin_name}: {e}")
-            # exec/register 中途失败也可能已建定时器、子模块和注册项。
-            self.unload_plugin(plugin_name)
-            # 恢复已拥有的模块，旧入口重新注册成功后才标记为可用。
-            if old_module is not None:
-                try:
-                    restore_ui_package(plugin_name, old_module, previous)
-                    if old_path is not None:
-                        self._plugin_paths[plugin_name] = old_path
-                    reg = getattr(old_module, "register_ui", None)
-                    if not callable(reg):
-                        raise RuntimeError("旧 UI 入口不可用")
-                    if previous_views:
-                        self._native_views[plugin_name] = previous_views.activate()
+            self._restore_previous_ui(plugin_name, module_name, old_module, previous, old_path, previous_views)
+            return False
+
+    @_serialized
+    def _rollback_layout_activation(self, plugin_name, module_name, module, old_module, previous, old_path, previous_views):
+        import sys
+
+        if sys.modules.get(module_name) is module:
+            self._restore_previous_ui(plugin_name, module_name, old_module, previous, old_path, previous_views)
+
+    def _restore_previous_ui(self, plugin_name, module_name, old_module, previous, old_path, previous_views):
+        import sys
+
+        from loguru import logger
+        from drifox_zero.loaders._entrypoint import call_entry
+        from .loaders.webview_imports import restore_ui_package
+
+        # exec/register 或延迟布局 mount 失败；清理候选，再按原模块重新注册。
+        self.unload_plugin(plugin_name)
+        if old_module is not None:
+            try:
+                restore_ui_package(plugin_name, old_module, previous)
+                if old_path is not None:
+                    self._plugin_paths[plugin_name] = old_path
+                reg = getattr(old_module, "register_ui", None)
+                if not callable(reg):
+                    raise RuntimeError("旧 UI 入口不可用")
+                if previous_views:
+                    self._native_views[plugin_name] = previous_views.activate()
+                with self._batch_workbench_registration():
                     call_entry(reg, previous_views or self)
                     if sys.modules.get(module_name) is not old_module:
                         raise RuntimeError("旧 UI 入口在回滚期间被替换或卸载")
-                    self._loaded_plugins.add(plugin_name)
-                    self._sync_titlebar_widgets()
-                    logger.warning(f"[UIPluginRegistry] 已回滚 {plugin_name} 至上一版本 UI 注册")
-                except Exception as re:
-                    # 旧入口也可能只注册了一部分，不能在离开加载锁时激活这些依赖。
-                    from drifox_zero.capabilities.registry import CapabilityRegistry
+                self._loaded_plugins.add(plugin_name)
+                self._mount_titlebar_after_injection(plugin_name)
+                logger.warning(f"[UIPluginRegistry] 已回滚 {plugin_name} 至上一版本 UI 注册")
+            except Exception as re:
+                from drifox_zero.capabilities.registry import CapabilityRegistry
 
-                    CapabilityRegistry.get_instance().release_plugin(plugin_name, surface="ui")
-                    # 回滚也失败时清理部分注册，不把失败实例伪装成已就绪。
-                    self.unload_plugin(plugin_name)
-                    logger.error(f"[UIPluginRegistry] 回滚失败 {plugin_name}（{re}），等待下一次更新")
-            else:
-                logger.warning(
-                    f"[UIPluginRegistry] {plugin_name} 首次加载失败且无旧版本可回滚，"
-                    f"用户修复文件后下次 watchfiles 重载将自动重试"
-                )
-            return False
+                CapabilityRegistry.get_instance().release_plugin(plugin_name, surface="ui")
+                self.unload_plugin(plugin_name)
+                logger.error(f"[UIPluginRegistry] 回滚失败 {plugin_name}（{re}），等待下一次更新")
+        else:
+            logger.warning(
+                f"[UIPluginRegistry] {plugin_name} 首次加载失败且无旧版本可回滚，"
+                f"用户修复文件后下次 watchfiles 重载将自动重试"
+            )
 
     def register_subagent_executor(self, plugin_name: str, kind: str, factory) -> bool:
         """登记本 UI 插件拥有的子代理执行器，在组件卸载时自动摘除。"""
-        from .dependencies import subagent_executor_registry
+        from .dependencies import register_executor
 
-        return subagent_executor_registry.SubAgentExecutorRegistry.get_instance().register(kind, factory, plugin_name)
+        return register_executor(kind, factory, plugin_name)
 
     def reload_plugin(self, plugin_name: str, plugin_path) -> bool:
         """重新加载插件 UI（先卸载后加载）"""
@@ -6188,6 +6328,7 @@ class UIPluginRegistry:
         """
         from loguru import logger
 
+        self.__dict__.get("_atomic_layouts", {}).pop(plugin_name, None)
         if views := getattr(self, "_native_views", {}).pop(plugin_name, None):
             views.close()
         if controller := self._isolated_ui.pop(plugin_name, None):
@@ -6219,9 +6360,9 @@ class UIPluginRegistry:
                     call_entry(unload_ui, self)
         except Exception as e:
             logger.warning(f"[UIPluginRegistry] unload_ui 回调失败 ({plugin_name}): {e}")
-        from .dependencies import subagent_executor_registry
+        from .dependencies import remove_executors
 
-        subagent_executor_registry.SubAgentExecutorRegistry.get_instance().unregister_plugin(plugin_name)
+        remove_executors(plugin_name)
         # 清理前记录被移除的类型。新版本删掉渲染器时，已显示的块也要回到默认展示。
         self._custom_refresh.retire(k for k, v in self._content_renderers.items() if v.plugin_name == plugin_name)
         self._content_renderers = {k: v for k, v in self._content_renderers.items() if v.plugin_name != plugin_name}
@@ -6348,7 +6489,8 @@ class UIPluginRegistry:
         # 清理进程内 MCP gateway 中该插件登记的 handler
         try:
             from .dependencies import local_mcp_gateway
-            local_mcp_gateway.get_gateway().unregister_plugin(plugin_name)
+            if (gateway := local_mcp_gateway.get_gateway(create=False)) is not None:
+                gateway.unregister_plugin(plugin_name)
         except Exception as e:
             logger.debug(f"[UIPluginRegistry] MCP handler 清理失败: {e}")
         # 清理通用区域条目（Phase E）；settings: 分区中 auto_config_card 条目保留（同上）
@@ -6824,9 +6966,9 @@ class UIPluginRegistry:
 
         # 注入插件图标路径（供卡片在头部/标题等位置展示）
         try:
-            from .dependencies import extensions_manager
+            from .dependencies import plugin_catalog
 
-            pm = extensions_manager()
+            pm = plugin_catalog
             pi = pm.get_plugin(card_info.plugin_name)
             if pi and pi.icon_config:
                 icon_info = {}
@@ -7013,6 +7155,11 @@ class UIPluginRegistry:
             self._context_providers.pop(key, None)
             self._window_main_widgets.pop(key, None)
             self._card_widget_instances.pop(key, None)
+        # 兼容不能创建弱引用的自定义卡片。按窗口精确清理，保留其他窗口的同名会话。
+        for refs in list(self._inline_panel_cards.values()):
+            for bucket in list(refs):
+                if bucket[0] == window_id:
+                    refs.pop(bucket, None)
         # 插件 → 作用域绑定里指向该作用域的条目一并清掉（后台线程会拿它解析 host）
         from .dependencies import extensions_capabilities
 

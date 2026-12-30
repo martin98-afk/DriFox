@@ -8,7 +8,9 @@ from pathlib import Path
 
 
 class ServiceImage:
-    def __init__(self, path, ids, timeout, sandbox, *, wasi_root=None, wasi_lifetime=None):
+    def __init__(
+        self, path, ids, timeout, sandbox, *, wasi_root=None, wasi_lifetime=None, stdio=None, stdio_lifetime=None
+    ):
         from .process_service import _copy
 
         self.temp = tempfile.TemporaryDirectory(prefix="drifox-image-")
@@ -16,6 +18,8 @@ class ServiceImage:
         self.ids = ids
         self.timeout = timeout
         self.sandbox = sandbox
+        self.stdio = stdio
+        self.stdio_lifetime = stdio_lifetime
         self.wasi_root = wasi_root
         self.wasi_lifetime = wasi_lifetime
         self.generation = 0
@@ -28,15 +32,27 @@ class ServiceImage:
         self.stateful = False
         self.failures = []
         try:
-            _copy(path, self.path, "services", private=sandbox == "wasi")
-            if not (self.path / "services/__init__.py").is_file():
+            self.source = path
+            self.executable = stdio.executable(path) if stdio else None
+            self.revisions = {} if stdio else None
+            _copy(path, self.path, "services", private=sandbox == "wasi" or stdio is not None, revisions=self.revisions)
+            entry = stdio.entry if stdio else "__init__.py"
+            if not (self.path / "services" / entry).is_file():
                 raise ValueError("缺少服务入口")
         except BaseException:
             self.close()
             raise
 
+    def verify_stdio(self, root):
+        from ._service_code import revision
+        from .process_service import snapshot_files
+
+        current = {file.relative_to(root): revision(data) for file, data in snapshot_files(root, private=True)}
+        if self.stdio is None or self.revisions != current or self.stdio.executable(root) != self.executable:
+            raise RuntimeError("试载期间外部运行时、入口或资源已改变")
+
     def available(self):
-        return not self.closed and (self.active is None or self.active.process.is_alive())
+        return not self.closed and (self.active is None or self.active.is_alive())
 
     def wake(self, *, probe=True):
         from ._service_worker import serve_restricted
@@ -46,7 +62,14 @@ class ServiceImage:
             raise RuntimeError("服务已撤销")
         if self.active is not None:
             return
-        if self.sandbox == "wasi":
+        if self.stdio is not None:
+            from ._stdio_service import StdioWorker
+
+            # 唤醒和崩溃重启也要复核授权，不能沿用已经撤销或替换的运行时。
+            if self.stdio.executable(self.source) != self.executable:
+                raise PermissionError("外部运行时授权已变更，请重载服务")
+            worker = StdioWorker(self.path, self.ids, self.timeout, self.stdio, self.executable, self.stdio_lifetime)
+        elif self.sandbox == "wasi":
             if self.wasi_root is None:
                 raise PermissionError("未配置 WASI 运行时")
             worker = _Worker(

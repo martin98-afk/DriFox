@@ -2,6 +2,7 @@
 """system-title-generator 插件：清单契约与纯生成链。"""
 import json
 from pathlib import Path
+from unittest.mock import Mock
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[2] / "plugins" / "system-title-generator"
 
@@ -208,3 +209,17 @@ def test_controller_restart_reconnects_bridge(monkeypatch):
     bridge.resultReady.emit("w-1", "s-1", "标题")
     assert committed == [("w-1", "标题")]
     second.stop()
+
+
+def test_disabled_title_uses_local_fallback_without_request(monkeypatch):
+    module = _load_generator()
+    committed = []
+    pool = _pool(commits=committed)
+    pool["plugin.config.read"] = lambda key, default: False if key == "title_enabled" else default
+    pool["model.complete"] = Mock()
+    ctrl = module._TitleController(pool)
+    monkeypatch.setattr(ctrl, "_refresh_pool", lambda: None)
+    ctrl._on_title_request({"window_id": "w", "session_id": "s-1", "fallback": "本地标题"})
+    assert committed == [("w", "本地标题")]
+    assert not ctrl._inflight
+    pool["model.complete"].assert_not_called()

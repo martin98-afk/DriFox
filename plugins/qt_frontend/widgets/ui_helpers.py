@@ -19,7 +19,7 @@ import re
 import time
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Callable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple
 
 from loguru import logger
 from PyQt5.QtCore import QEvent, QRect, Qt, QTimer, QVariantAnimation, pyqtSignal
@@ -32,6 +32,9 @@ from ..utils.motion import retarget
 from ..utils.appearance import get_icon
 from . import MessageCard
 from .elided_label import _ElidedLabel
+
+if TYPE_CHECKING:
+    from .question_edge_navigator import QuestionBatchIndex
 
 __all__ = [
     # 代码保存辅助
@@ -578,6 +581,7 @@ class PreparedHistory:
     message_count: int
     batches: list
     previews: list
+    batch_index: "QuestionBatchIndex"
 
     def matches(self, session):
         return (
@@ -588,15 +592,30 @@ class PreparedHistory:
 
 
 def is_short_cached_history(record):
-    """仅短会话在主线程直接恢复。冷记录即使只有一轮也可能需要解压长回复。"""
+    """冷记录、长会话和需要计算大段书签摘要的旧记录交给后台准备。"""
     messages = record.get("messages") if record else None
-    return bool(messages) and len(messages) < 200
+    if not messages or len(messages) >= 200:
+        return False
+    # 无轮次 ID 的提问用全文生成书签键。只读字符串长度，避免在点击回调里编码或拼接正文。
+    remaining = 256 * 1024
+    for message in messages:
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        turn_id = message.get("_turn_id")
+        if isinstance(turn_id, str) and turn_id:
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            remaining -= len(content)
+            if remaining < 0:
+                return False
+    return True
 
 
 def prepare_history_display(session, *, consolidated=False, scan_tool_args=True):
     """从同一规范快照构建历史回复批次和提问预览。"""
     from ..dependencies import engine_messages
-    from .question_edge_navigator import question_previews
+    from .question_edge_navigator import QuestionBatchIndex, question_previews
 
     # 刚从记录恢复的会话由 ChatSession.from_dict 完成规范化，此时尚未发布给窗口。
     messages = session.messages if consolidated else engine_messages.consolidate_messages(session.messages, owner=session)
@@ -610,9 +629,10 @@ def prepare_history_display(session, *, consolidated=False, scan_tool_args=True)
     # 同步切换不遍历所有工具参数。未预检的批次仍在真正建卡时独立深拷贝。
     if scan_tool_args and isinstance(batches, RestoredHistoryBatches):
         batches.prepare_tool_copies(i for i, batch in enumerate(batches) if batch[0]["role"] != "user")
-    return PreparedHistory(
-        session, session._messages_version, len(session.messages), batches, question_previews(messages)
-    )
+    legacy_keys: dict[int, str | None] = {}
+    previews = question_previews(messages, legacy_keys=legacy_keys)
+    index = QuestionBatchIndex(batches, legacy_keys=legacy_keys)
+    return PreparedHistory(session, session._messages_version, len(session.messages), batches, previews, index)
 
 
 def collect_tool_call_ids(messages: list, start_idx: int, end_idx: int) -> list:
@@ -628,22 +648,30 @@ def collect_tool_call_ids(messages: list, start_idx: int, end_idx: int) -> list:
         tool_call_id 列表
     """
     call_ids = []
-    for i in range(start_idx, end_idx):
-        if i >= len(messages):
-            break
+    seen = set()
+
+    def add(tid):
+        if not tid:
+            return
+        # 同一调用通常同时出现在请求和结果里。保留首次出现顺序，兼容旧记录中的非字符串 ID。
+        try:
+            if tid in seen:
+                return
+            seen.add(tid)
+        except TypeError:
+            if tid in call_ids:
+                return
+        call_ids.append(tid)
+
+    for i in range(start_idx, min(end_idx, len(messages))):
         msg = messages[i]
         role = msg.get("role")
         if role == "assistant":
-            tool_calls = msg.get("tool_calls", [])
-            for tc in tool_calls:
+            for tc in msg.get("tool_calls", ()):
                 if isinstance(tc, dict):
-                    tid = tc.get("id")
-                    if tid and tid not in call_ids:
-                        call_ids.append(tid)
+                    add(tc.get("id"))
         elif role == "tool":
-            tid = msg.get("tool_call_id")
-            if tid and tid not in call_ids:
-                call_ids.append(tid)
+            add(msg.get("tool_call_id"))
     return call_ids
 
 
@@ -832,6 +860,8 @@ def build_node_preview_data(messages: list, content_getter: Optional[Callable] =
 
     node_data = []
     current_user_msg = None
+    # 与提问刻度一样，每次刷新只解析一次服务，下一次刷新仍跟随插件换代。
+    is_hook = engine_messages.is_hook_message
 
     for msg in messages:
         if msg.get("role") == "user":
@@ -839,7 +869,7 @@ def build_node_preview_data(messages: list, content_getter: Optional[Callable] =
             # hook 注入的团队邮件，不在时间线显示为节点。与
             # group_messages_for_display 的 _is_hook_message 过滤保持一致，
             # 避免节点数与批次映射错位；非流式普通任务邮件仍生成节点。
-            if engine_messages.is_hook_message(msg):
+            if is_hook(msg):
                 continue
             content = content_getter(msg.get("content", ""))[:max_len]
             current_user_msg = content
@@ -1298,10 +1328,12 @@ def save_or_archive_session(
         op = getattr(session, "originating_project", "") or ""
         if op:
             resolved_project = op
-    target_session_id = current_session_id or (session.session_id if session else None)
+    # 项目归属与下方写入必须使用同一会话，窗口缓存可能尚未跟上。
+    source_session_id = getattr(session, "session_id", None) if session is not None else None
+    target_session_id = source_session_id or current_session_id
     if resolved_project is None and target_session_id and history_manager:
         try:
-            existing = history_manager.get_session_by_session_id(target_session_id)
+            existing = history_manager.get_session_header(target_session_id)
             if existing:
                 existing_project = existing.get("project")
                 # 仅当字段确实非空才采用（避免空字符串污染）
@@ -1316,13 +1348,11 @@ def save_or_archive_session(
     # 🛡️ 会话 ID 以 session 本体为权威：current_session_id 只是调用方缓存，
     # 后台 finalize / 多标签页并发下可能滞后。旧实现优先用它定位记录，
     # 一旦两者不一致，A 会话的消息会被写进 B 会话（标题保留、内容串台）。
-    source_session_id = getattr(session, "session_id", None) if session is not None else None
     if current_session_id and source_session_id and current_session_id != source_session_id:
         logger.warning(
             f"[SessionSave] session_id 不一致，以会话本体为准: cached={current_session_id[:8]} "
             f"session={source_session_id[:8]}"
         )
-    target_session_id = source_session_id or current_session_id
 
     save_kwargs = dict(compaction_info)
     if resolved_project is not None:

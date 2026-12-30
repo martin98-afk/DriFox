@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from functools import cache
-from typing import Any
+from typing import TYPE_CHECKING, Any, overload
 
 from drifox_zero import distribution
 from drifox_zero.live import LiveObject as LiveObject
+
+if TYPE_CHECKING:
+    from drifox_zero.application import _Link
 
 
 @cache
@@ -66,8 +69,16 @@ def __dir__():
     return _exports()[2]
 
 
-def use(cid: str):
-    """绑定随包插件清单中精确列出的运行时接口，不接收调用方自报的插件名。"""
+@overload
+def use(cid: str) -> _Link: ...
+
+
+@overload
+def use(cid: str, second: str, /, *others: str) -> tuple[_Link, ...]: ...
+
+
+def use(cid: str, *additional: str) -> _Link | tuple[_Link, ...]:
+    """绑定清单声明的运行时接口。多个 ID 按传入顺序返回各自的句柄，仅本次共用来源校验。"""
     import sys
     from pathlib import Path
 
@@ -82,15 +93,21 @@ def use(cid: str):
     from drifox_zero.application import _grants, _Link, _ScopedLink
     from drifox_zero.capabilities.registry import CapabilityRegistry
 
-    if len(parts) < 2 or not cid.startswith("service.") or cid not in _grants(parts[0]):
+    if len(parts) < 2 or not cid.startswith("service."):
         raise PermissionError(f"未声明运行时服务 {cid}")
     name = parts[0]
+    grants = _grants(name)
+    ids = (cid, *additional)
+    for service_id in ids:
+        if not service_id.startswith("service.") or service_id not in grants:
+            raise PermissionError(f"未声明运行时服务 {service_id}")
     namespace = caller.f_globals
+    module = None
     if "__drifox_runtime_scope__" in namespace:
-        return _ScopedLink(cid, name, namespace["__drifox_runtime_scope__"])
-    if "__drifox_tool_scope__" in namespace:
-        return _ScopedLink(cid, name, namespace["__drifox_tool_scope__"]())
-    if "__drifox_service_origin__" in namespace:
+        scope = namespace["__drifox_runtime_scope__"]
+    elif "__drifox_tool_scope__" in namespace:
+        scope = namespace["__drifox_tool_scope__"]()
+    elif "__drifox_service_origin__" in namespace:
         owner, surface = namespace["__drifox_service_origin__"]
         if owner != name:
             raise PermissionError("未安装组件或组件身份不符")
@@ -98,5 +115,8 @@ def use(cid: str):
         if module is None or vars(module) is not namespace:
             raise PermissionError("服务调用模块已卸载")
         scope = CapabilityRegistry.get_instance().scope_for(name, surface)
-        return _ScopedLink(cid, name, scope, module=module)
-    return _Link(cid, name)
+    else:
+        return tuple(_Link(key, name) for key in ids) if additional else _Link(cid, name)
+    if additional:
+        return tuple(_ScopedLink(key, name, scope, module=module) for key in ids)
+    return _ScopedLink(cid, name, scope, module=module)

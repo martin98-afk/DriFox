@@ -157,6 +157,33 @@ def _context_policy():
     )
 
 
+def _context_editor():
+    from . import context_editor
+
+    return exports(context_editor, *context_editor.__all__)
+
+
+def _transport_choices():
+    from ..registries.transport_registry import TransportRegistry
+
+    return tuple(
+        (tid, getattr(transport, "display_name", None) or tid)
+        for tid, transport in TransportRegistry.get_instance().transports().items()
+    )
+
+
+def _register_executor(kind, factory, plugin_name):
+    from ..registries.subagent_executor_registry import SubAgentExecutorRegistry
+
+    return SubAgentExecutorRegistry.get_instance().register(kind, factory, plugin_name)
+
+
+def _remove_executors(plugin_name):
+    from ..registries.subagent_executor_registry import SubAgentExecutorRegistry
+
+    return SubAgentExecutorRegistry.get_instance().unregister_plugin(plugin_name)
+
+
 def _context_policy_registry():
     from ..registries import context_policy_registry
 
@@ -383,7 +410,7 @@ def _protocol_dispatch():
 def _provider_loader():
     from ..loaders import provider_loader
 
-    return exports(provider_loader, "ensure_provider_watcher")
+    return exports(provider_loader, "registered_plugins", "align_enabled", "change_plugin")
 
 
 def _provider_profiles():
@@ -394,6 +421,9 @@ def _provider_profiles():
         "ProviderConfigCollision",
         "apply_provider_save",
         "chat_fallback_candidate",
+        "compute_provider_config_id",
+        "clean_provider_lists",
+        "recent_models",
         "detect_provider_family",
         "get_provider_profile",
         "resolve_capability_type",
@@ -548,7 +578,24 @@ def _model_selection():
     return exports(selection, "provider_configs", "provider_models", "resolve_config")
 
 
+def _provider_catalog():
+    from . import provider_catalog
+
+    return exports(
+        provider_catalog,
+        "get",
+        "names",
+        "capability_types",
+        "has_balance_support",
+        "ensure_loaded",
+        "is_ready",
+        "add_ready_listener",
+        all="all_providers",
+    )
+
+
 def register(services):
+    services.interface("provider_catalog", _provider_catalog)
     services.interface("model_selection", _model_selection)
     services.interface("provider_models", _provider_models)
     services.provide("agents", _agents)
@@ -572,6 +619,10 @@ def register(services):
     services.interface("context_activity", _context_activity)
     services.interface("context_policy", _context_policy)
     services.interface("context_policy_registry", _context_policy_registry)
+    services.interface("context_editor", _context_editor)
+    services.provide("transport_choices", _transport_choices)
+    services.provide("register_executor", _register_executor)
+    services.provide("remove_executors", _remove_executors)
     services.interface("context_settings", _context_settings)
     services.interface("conversation_activity", _conversation_activity)
     services.interface("dialogue_engine", _dialogue_engine)

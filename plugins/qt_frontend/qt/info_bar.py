@@ -90,12 +90,45 @@ class _NoticeLabel(QLabel):
         return hint
 
 
+class _NoticePointer(QObject):
+    """每个窗口只监听一次穿透点击，跳过排队中和带操作按钮的通知。"""
+
+    bars = ()
+
+    def track(self, bars):
+        if bool(self.bars) != bool(bars):
+            app = QApplication.instance()
+            if bars:
+                app.installEventFilter(self)
+            else:
+                app.removeEventFilter(self)
+        self.bars = bars
+
+    def eventFilter(self, watched, event):
+        if event.type() in (QEvent.MouseMove, QEvent.MouseButtonPress):
+            host = self.parent()
+            if not isinstance(watched, QWidget) or watched.window() is not host.window():
+                return False
+            pos = host.mapFromGlobal(event.globalPos())
+            for bar in self.bars:
+                if (
+                    not sip.isdeleted(bar)
+                    and bar.isVisible()
+                    and bar.testAttribute(Qt.WA_TransparentForMouseEvents)
+                    and bar.geometry().contains(pos)
+                ):
+                    bar.close()
+                    break
+        return False
+
+
 class _NoticeStack(list):
     """同一宿主、同一方向只用一条时间线，连发时各条通知保持相对顺序。"""
 
     def __init__(self):
         super().__init__()
         self.area = None
+        self.pointer = None
         self.motion = QVariantAnimation()
         self.motion.valueChanged.connect(self._step)
         self.moves = []
@@ -134,6 +167,18 @@ class InfoBarManager(QObject):
         self._follow = QTimer(self)
         self._follow.setInterval(80)
         self._follow.timeout.connect(self._follow_content)
+        from ..utils.theme_manager import theme_manager
+
+        # 生命周期与位置管理器一致。短时间发布大量通知也只登记一个主题回调。
+        theme_manager.register_refresh_target(self)
+
+    def refresh_theme(self):
+        for parent, group in tuple(self.infoBars.items()):
+            if sip.isdeleted(parent):
+                continue
+            for bar in tuple(group):
+                if not sip.isdeleted(bar):
+                    bar.refresh_theme()
 
     def _follow_content(self):
         for parent, group in list(self.infoBars.items()):
@@ -171,6 +216,9 @@ class InfoBarManager(QObject):
             else:
                 group.motion.stop()
                 group.moves.clear()
+                if group.pointer is not None:
+                    group.pointer.track(())
+                    group.pointer.deleteLater()
                 parent.removeEventFilter(self)
                 del self.infoBars[parent]
 
@@ -198,8 +246,12 @@ class InfoBarManager(QObject):
                 offset = 8
         previous = None
         limit = max(120, area.width() - (16 if group.area else 28))
+        # 侧栏或工作台仅平移内容区时无需再次测量所有通知的文字。
+        size_changed = previous_area != group.area and (
+            previous_area is None or group.area is None or previous_area.size() != group.area.size()
+        )
         for bar in group:
-            if bar is entering or bar is changed or limit != bar.maximumWidth() or previous_area != group.area:
+            if bar is entering or bar is changed or limit != bar.maximumWidth() or size_changed:
                 bar._fit(limit, max(80, area.height() - 16) if group.area else None)
         # 常驻确认按请求顺序展示，其余优先展示最近的反馈，避免上下两端同时挤出内容区。
         visible = set(group)
@@ -248,6 +300,11 @@ class InfoBarManager(QObject):
                 group.moves.append((bar, start, y))
             previous = bar
             offset += bar.height() + 8
+        passive = tuple(bar for bar in visible if bar.testAttribute(Qt.WA_TransparentForMouseEvents))
+        if passive and group.pointer is None:
+            group.pointer = _NoticePointer(parent)
+        if group.pointer is not None:
+            group.pointer.track(passive)
         # 短时间连续替换时上一条可能还没挪开。整组直接补位，保证新通知在窗口内。
         if entering is not None and (entering.y() < 0 or entering.geometry().bottom() >= parent.height()):
             group._step(1.0)
@@ -282,8 +339,6 @@ class InfoBar(QFrame):
         parent=None,
     ):
         super().__init__(parent)
-        from ..utils.design_tokens import CardStyles, Colors, font_size_css
-
         # 主窗口的上下提示共享同一内容区，分开堆叠在窄窗口里会相互遮住。
         if position != InfoBarPosition.NONE and hasattr(parent, "notification_area"):
             position = InfoBarPosition.BOTTOM
@@ -298,28 +353,11 @@ class InfoBar(QFrame):
         self.duration = duration
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setObjectName("drifoxNotification")
-        edge = {
-            InfoBarIcon.ERROR: Colors.ERROR,
-            InfoBarIcon.WARNING: Colors.WARNING,
-            InfoBarIcon.SUCCESS: Colors.SUCCESS,
-        }.get(icon, Colors.SYSTEM_ACCENT)
-        self.setStyleSheet(
-            CardStyles.floating("#drifoxNotification", alpha=255)
-            + f"""
-            #drifoxNotification QLabel {{
-                color: {Colors.TEXT_PRIMARY};
-                background: transparent;
-                {font_size_css(13)}
-            }}
-            #drifoxNotification QLabel#notificationDetail {{ color: {Colors.TEXT_SECONDARY}; }}
-        """
-        )
         row = QHBoxLayout(self)
         row.setContentsMargins(12, 10, 10, 10)
         row.setSpacing(10)
         self.iconWidget = InfoIconWidget(icon, self)
-        if isinstance(icon, InfoBarIcon):
-            self.iconWidget.set_tone(edge)
+        self.refresh_theme()
         alignment = Qt.AlignmentFlag.AlignTop if orient == Qt.Orientation.Vertical else Qt.AlignmentFlag.AlignVCenter
         row.addWidget(self.iconWidget, 0, alignment)
         self.widgetLayout = QVBoxLayout() if orient == Qt.Orientation.Vertical else QHBoxLayout()
@@ -348,6 +386,31 @@ class InfoBar(QFrame):
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self._dismiss)
 
+    def refresh_theme(self):
+        from ..utils.design_tokens import CardStyles, Colors, font_size_css, set_style_sheet_if_changed
+
+        icon = self._notice_icon
+        edge = {
+            InfoBarIcon.ERROR: Colors.ERROR,
+            InfoBarIcon.WARNING: Colors.WARNING,
+            InfoBarIcon.SUCCESS: Colors.SUCCESS,
+        }.get(icon, Colors.SYSTEM_ACCENT)
+        set_style_sheet_if_changed(
+            self,
+            CardStyles.floating("#drifoxNotification", alpha=255)
+            + f"""
+            #drifoxNotification QLabel {{
+                color: {Colors.TEXT_PRIMARY};
+                background: transparent;
+                {font_size_css(13)}
+            }}
+            #drifoxNotification QLabel#notificationDetail {{ color: {Colors.TEXT_SECONDARY}; }}
+        """,
+        )
+        if isinstance(icon, InfoBarIcon):
+            self.iconWidget.set_tone(edge)
+            self.iconWidget.update()
+
     def _fit(self, limit, available):
         self.setMaximumWidth(limit)
         if available and not self._horizontal:
@@ -355,7 +418,16 @@ class InfoBar(QFrame):
             self.iconWidget.setVisible(limit >= 320)
         if available and self._horizontal and self.widgetLayout.count() == 2:
             # 窄栏里标题与正文上下排列，避免标题被挤成逐字竖排。
-            stacked = (self._action is not None or limit < 460) and self.titleLabel.text() and self.contentLabel.text()
+            fixed = 64 + (34 if self._closable and self.duration <= 0 else 0)
+            stacked = (
+                self.titleLabel.text()
+                and self.contentLabel.text()
+                and (
+                    self._action is not None
+                    or limit < 460
+                    or self.titleLabel.sizeHint().width() + self.contentLabel.sizeHint().width() + fixed > limit
+                )
+            )
             self.widgetLayout.setDirection(QBoxLayout.TopToBottom if stacked else QBoxLayout.LeftToRight)
             self.widgetLayout.setSpacing(4 if stacked else 8)
         preferred = self.sizeHint()
@@ -403,11 +475,7 @@ class InfoBar(QFrame):
         self.resize(width, height)
 
     def eventFilter(self, watched, event):
-        if event.type() in (QEvent.MouseMove, QEvent.MouseButtonPress) and self.testAttribute(
-            Qt.WA_TransparentForMouseEvents
-        ):
-            if self.isVisible() and self.rect().contains(self.mapFromGlobal(event.globalPos())):
-                self.close()
+        # 旧进程仍引用该方法，删除会整批拒绝前端热重载。新通知由窗口的 _NoticePointer 统一处理。
         return super().eventFilter(watched, event)
 
     def enterEvent(self, event):
@@ -441,13 +509,10 @@ class InfoBar(QFrame):
             InfoBarManager.make(self.position).add(self)
         self.raise_()
         if self.duration > 0:
-            if self.testAttribute(Qt.WA_TransparentForMouseEvents):
-                QApplication.instance().installEventFilter(self)
             self._timer.start(self.duration)
 
     def hideEvent(self, a0):
         self._timer.stop()
-        QApplication.instance().removeEventFilter(self)
         if self.position != InfoBarPosition.NONE:
             InfoBarManager.make(self.position).remove(self)
         super().hideEvent(a0)
@@ -457,24 +522,36 @@ class InfoBar(QFrame):
         super().closeEvent(a0)
 
     @classmethod
-    def new(cls, *args, **kwargs):
-        bar = cls(*args, **kwargs)
-        parent = bar.parentWidget()
-        if bar.duration > 0 and bar.position != InfoBarPosition.NONE and hasattr(parent, "notification_area"):
-            group = InfoBarManager.make(bar.position).infoBars.get(parent, ())
+    def new(
+        cls,
+        icon,
+        title,
+        content="",
+        orient=Qt.Orientation.Horizontal,
+        isClosable=True,
+        position=InfoBarPosition.TOP,
+        duration=2500,
+        parent=None,
+    ):
+        # 主窗口统一在底部堆叠。先查重，避免连发时构造大量用不到的控件和样式表。
+        if duration > 0 and position != InfoBarPosition.NONE and hasattr(parent, "notification_area"):
+            group = InfoBarManager.make(InfoBarPosition.BOTTOM).infoBars.get(parent, ())
             for other in group:
                 if (
                     not sip.isdeleted(other)
-                    and other.duration == bar.duration
+                    and other.duration == duration
+                    and other._horizontal == (orient == Qt.Orientation.Horizontal)
+                    and other._closable == isClosable
                     and other._action is None
                     and other.widgetLayout.count() == 2
-                    and other._notice_icon == bar._notice_icon
-                    and other.titleLabel.text() == bar.titleLabel.text()
-                    and other.contentLabel.text() == bar.contentLabel.text()
+                    and other._notice_icon == icon
+                    and other.titleLabel.text() == title
+                    and other.contentLabel.text() == content
                 ):
-                    other._timer.start()
-                    bar.deleteLater()
+                    if other._detail_scroll is None or other._timer.isActive():
+                        other._timer.start()
                     return other
+        bar = cls(icon, title, content, orient, isClosable, position, duration, parent)
         bar.show()
         return bar
 

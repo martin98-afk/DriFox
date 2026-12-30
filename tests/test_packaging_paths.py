@@ -1,5 +1,7 @@
 """打包路径配置回归测试：防止 editable 子包再次漏出 PyInstaller pathex 或引用已删除资产。"""
 
+import platform
+import runpy
 from importlib.machinery import PathFinder
 from pathlib import Path
 
@@ -42,3 +44,11 @@ def test_packaged_wasi_helpers_available_next_to_the_process_loader():
         source = f"drifox-zero/drifox_zero/loaders/{name}"
         assert (source, "drifox_zero/loaders") in build.bundle_data
         assert (ROOT / source).is_file()
+
+
+def test_windows_package_includes_notification_player_and_wavs(monkeypatch):
+    monkeypatch.setattr(platform, "system", lambda: "Windows")
+    windows = runpy.run_path(str(ROOT / "build.py"))
+    assert "winsound" in windows["_hidden_imports"]
+    sounds = "plugins/qt_frontend/resources/sounds"
+    assert (sounds, sounds) in windows["bundle_data"]

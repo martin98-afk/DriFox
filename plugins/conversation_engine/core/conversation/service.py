@@ -644,10 +644,11 @@ class ConversationService:
     # ───────────── 锁外执行（回调 / 钩子）─────────────
     def _flush_deferred_hooks(self) -> None:
         with self._lock:
+            if not self._deferred_hooks and not self._interaction_notes:
+                return
             hooks, self._deferred_hooks = self._deferred_hooks, []
-            notes = self._interaction_notes
-            self._interaction_notes = []
-            listeners = list(self._question_listeners)
+            notes, self._interaction_notes = self._interaction_notes, []
+            listeners = tuple(self._question_listeners) if notes else ()
         if notes and listeners:
             for session_id, event, data, version in notes:
                 for listener in listeners:

@@ -281,3 +281,34 @@ def test_cache_version_bumped_to_6():
     from plugins.conversation_engine.core.commands import builtin_commands as bc
 
     assert bc._CACHE_VERSION == 6
+
+
+@pytest.mark.parametrize("reload", [False, True])
+def test_command_signature_and_registration_share_one_directory_scan(tmp_path, monkeypatch, reload):
+    from unittest.mock import Mock
+
+    from plugins.conversation_engine.core.commands import builtin_commands as commands
+    from plugins.conversation_engine.core.commands.command_manager import CommandManager
+    from tools.eol_guard import write_text_keep_eol
+
+    file = tmp_path / "demo" / "commands" / "original.md"
+    file.parent.mkdir(parents=True)
+    write_text_keep_eol(file, "---\ndescription: 示例\ntype: prompt\n---\n正文")
+    sources = Mock(side_effect=[[file]])
+    agents = Mock(side_effect=[[]])
+    manager = CommandManager()
+    monkeypatch.setattr(CommandManager, "_instance", manager)
+    monkeypatch.setattr(commands, "_registered", False)
+    monkeypatch.setattr(commands, "_last_reload_time", 0)
+    monkeypatch.setattr(commands, "_last_source_key", None)
+    monkeypatch.setattr(commands, "_get_command_sources", sources)
+    monkeypatch.setattr(commands, "_get_agent_files", agents)
+    monkeypatch.setattr(commands, "_get_cache_file", lambda: tmp_path / "commands_cache.json")
+    monkeypatch.setattr(commands, "event_bus", Mock())
+    if reload:
+        assert commands.reload_all_commands()
+    else:
+        commands.register_all_commands()
+    sources.assert_called_once_with()
+    agents.assert_called_once_with()
+    assert manager.get_command("original").prompt_text == "正文"

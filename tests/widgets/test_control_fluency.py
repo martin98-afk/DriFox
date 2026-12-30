@@ -47,6 +47,53 @@ def test_default_tool_tint_reverses_and_resets(qapp, qtbot, monkeypatch):
     assert motion.progress == 0
 
 
+def test_button_release_feedback_is_immediate_reusable_and_cancellable(qtbot, monkeypatch):
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    for button in (TransparentToolButton(), PrimaryPushButton("打开")):
+        qtbot.addWidget(button)
+        button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        button.resize(90, 32)
+        button.show()
+        events = []
+        button.clicked.connect(events.append)
+        idle = button.grab().toImage()
+        qtbot.mouseClick(button, Qt.MouseButton.LeftButton)
+        motion = button._release_motion
+        assert motion is not None
+        assert events == [False] and motion.duration() == Animations.PRESS_MS
+        first = button.grab().toImage()
+        motion.setCurrentTime(motion.duration() // 3)
+        middle = button.grab().toImage()
+        assert first != middle and middle != idle
+        qtbot.keyClick(button, Qt.Key.Key_Space)
+        assert events == [False, False] and button._release_motion is motion
+        assert button.grab().toImage() == first
+        motion.setCurrentTime(motion.duration())
+        assert button.grab().toImage() == idle
+        button.click()
+        button.hide()
+        assert not motion.state()
+        button.show()
+        button.click()
+        button.setEnabled(False)
+        assert not motion.state()
+        button.setEnabled(True)
+        button.setCheckable(True)
+        button.click()
+        assert button.isChecked() and not motion.state()
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    tool = TransparentToolButton()
+    qtbot.addWidget(tool)
+    tool.show()
+    tool.click()
+    assert tool._release_motion is None
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    tool.setStyleSheet("background: red")
+    tool.click()
+    assert tool._release_motion is None
+
+
 def test_style_follows_token_changes_and_keeps_custom_button(qapp, qtbot, monkeypatch):
     edit = LineEdit()
     primary = PrimaryPushButton()

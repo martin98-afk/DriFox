@@ -875,13 +875,18 @@ class TestSourceLabelRender:
         card = ToolControlCardContent(controller=pc)
         card.show_content()
 
-        # 收集来源标签文本（内置 / 纯插件名）
-        all_labels = card.findChildren(QLabel)
-        source_texts = {lbl.text() for lbl in all_labels}
-        # 至少存在系统插件来源标签（拆分后 system-tools 显示截断为 system-t…）或内置标签
-        assert (
-            "system" in source_texts or "system-t…" in source_texts or "内置" in source_texts
-        ), f"缺来源标签: {source_texts}"
+        # 每个工具均有可见来源文字，省略公共前缀的标签仍可通过提示查看完整插件名。
+        assert card._toggle_widgets
+        for name, switch in card._toggle_widgets.items():
+            source = reg.get(name).source
+            label = switch.parentWidget().findChild(QLabel, "toolSource")
+            assert label is not None and label.text()
+            if source.startswith("plugin:"):
+                assert source.removeprefix("plugin:") in label.toolTip()
+                if source == "plugin:system-core":
+                    assert label.text() == "core"
+            else:
+                assert label.text() == "内置"
 
         card.deleteLater()
         pc.close()

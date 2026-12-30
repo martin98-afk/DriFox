@@ -415,7 +415,12 @@ def test_project_drafts_survive_switch_and_blocked_send(ui_app, qtbot, monkeypat
         assert window._missing_model_warning is warning
         assert not editor.send_btn.is_stop_mode() and editor.send_btn._send_enabled
         assert editor.toPlainText() == "第二份"
-        ui_capture(ui_app["tm"], "choose-model")
+        tm = ui_app["tm"]
+        viewer = window._welcome_card_cache[window._window_id].viewer
+        qtbot.waitUntil(lambda: warning.geometry().bottom() < viewer._title.mapTo(tm, QPoint()).y())
+        if viewer._icon.isVisible() and viewer._icon.mapTo(tm, QPoint()).y() - tm.notification_area().top() > 120:
+            assert warning.geometry().bottom() < viewer._icon.mapTo(tm, QPoint()).y()
+        ui_capture(tm, "choose-model")
         choose_model = next(b for b in warning.findChildren(QPushButton) if b.text() == "选择模型")
         QTest.mouseClick(choose_model, Qt.LeftButton)
         qtbot.waitUntil(window._model_selector_visible)
@@ -531,6 +536,9 @@ def test_welcome_motion_interruption_and_first_send(ui_app, qtbot, monkeypatch):
         qtbot.waitUntil(lambda: card.viewer is not None and footer.isVisible())
         qtbot.waitUntil(lambda: footer.height() == footer.sizeHint().height())
         home = composer.geometry()
+        assert composer.layout().contentsMargins().bottom() == 4
+        assert not window.chat_scroll_area.viewport().graphicsEffect().isEnabled()
+        assert not window._chat_viewport._solid_fade.isVisible()
         card.set_welcome_mode("motion-demo")
         assert footer._outgoing is not None
         footer._motion.pause()
@@ -555,7 +563,8 @@ def test_welcome_motion_interruption_and_first_send(ui_app, qtbot, monkeypatch):
         window._on_send_clicked("测试首条消息")
         assert footer._outgoing is not None
         qtbot.waitUntil(lambda: footer.isHidden() and composer.geometry().bottom() == window.height() - 2)
-        assert window._bottom_toolbar_strip.geometry().bottom() == composer.geometry().bottom() - 4
+        assert composer.layout().contentsMargins().bottom() == 10
+        assert window._bottom_toolbar_strip.geometry().bottom() == composer.geometry().bottom() - 10
         assert footer._outgoing is None
     finally:
         registry.unload_plugin(owner)

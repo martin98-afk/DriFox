@@ -21,7 +21,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 _SRC_PATH = _REPO_ROOT / "plugins" / "qt_frontend" / "main_widget.py"
 
 def _make_host(initial_sid: str = "sid-a"):
-    class _Host:
+    class _Host(SimpleNamespace):
         _is_destroyed = False
         _input_draft_texts = {}
         _restoring_input_draft = False

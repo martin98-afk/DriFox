@@ -18,6 +18,54 @@
     const SCROLL_IDLE_MS = 120;
     const defaultThickness = 10;
 
+    // 仅本地插件界面：真正触及边界后上报一次矩形。Qt 直接平移最新画面，
+    // 不逐帧写样式、重排虚拟列表或等待 Servo 的下一次页面绘制。
+    if (/*DRIFOX_WHEEL*/false) {
+        let current = null;
+        function finish(cancel) {
+            if (!current) return;
+            const node = current;
+            current = null;
+            if (cancel) console.log("drifox-scroll-edge:[]");
+            node.dispatchEvent(new Event("drifox-elastic-end"));
+        }
+        window.__drifoxWheelDone = () => finish(false);
+        function cancel() { finish(true); }
+        function wheel(event) {
+            const dy = event.deltaY;
+            if (!dy || dragging || event.buttons || event.ctrlKey || event.metaKey || event.altKey ||
+                event.shiftKey || event.defaultPrevented || Math.abs(event.deltaX) > Math.abs(dy)) return;
+            let node = null;
+            for (let el = event.target; el?.nodeType === 1 && el !== root; el = el.parentElement) {
+                if (el.scrollHeight <= el.clientHeight + 1 || !axes(el, false)[0]) continue;
+                if (dy < 0 ? el.scrollTop > 0 : el.scrollTop + el.clientHeight < el.scrollHeight - 1) return;
+                node = el;
+            }
+            if (!node || node.dataset.drifoxElastic === "off") return;
+            if (current && current !== node) cancel();
+            const style = getComputedStyle(node);
+            if (style.transform !== "none" || (style.clipPath && style.clipPath !== "none")) return;
+            const rect = node.getBoundingClientRect();
+            const bar = innerBars[0];
+            const inset = bar.visible && bar.target === node ? targetStyle(node).thickness : 0;
+            if (!current) {
+                current = node;
+                node.dispatchEvent(new Event("drifox-elastic-start"));
+            }
+            console.log("drifox-scroll-edge:" + JSON.stringify([
+                rect.left / innerWidth, rect.top / innerHeight,
+                (rect.right - inset) / innerWidth, rect.bottom / innerHeight, dy
+            ]));
+        }
+        window.addEventListener("wheel", wheel, {passive:true});
+        window.addEventListener("scroll", e => { if (e.target === current) cancel(); }, true);
+        window.addEventListener("resize", cancel);
+        window.addEventListener("blur", cancel);
+        document.addEventListener("visibilitychange", cancel);
+        document.addEventListener("mousedown", cancel, true);
+        document.addEventListener("drifox-elastic-cancel", cancel);
+    }
+
     function targetStyle(target) {
         const style = getComputedStyle(target);
         const number = (name, fallback, minimum = 0) => {

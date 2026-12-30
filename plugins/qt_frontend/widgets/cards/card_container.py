@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 from typing import Dict, Optional
 
-from PyQt5.QtCore import Qt, QEasingCurve, QEvent, QPropertyAnimation, QTimer, pyqtSignal
+from PyQt5.QtCore import Qt, QEasingCurve, QEvent, QPropertyAnimation, QRect, QTimer, pyqtSignal
 from PyQt5.QtWidgets import QSizePolicy, QVBoxLayout, QWidget
 
 from ...utils.design_tokens import Animations, Colors
@@ -9,6 +9,24 @@ from .card_manager import CardManager, ContainerType
 
 
 TRANSPARENT_OVERLAY_PROP = "transparentOverlay"
+
+
+class _BottomRevealLayout(QVBoxLayout):
+    """展开时只改变外框的可见高度，让网页、长列表和按钮保持最终排版。"""
+
+    reveal_height = 0
+
+    def setGeometry(self, rect):
+        if rect.height() < self.reveal_height:
+            rect = QRect(rect)
+            rect.setHeight(self.reveal_height)
+        super().setGeometry(rect)
+
+    def finish_reveal(self):
+        if self.reveal_height:
+            self.reveal_height = 0
+            self.invalidate()
+            self.activate()
 
 
 class CardContainer(QWidget):
@@ -150,7 +168,7 @@ class CardContainer(QWidget):
             self.setMinimumHeight(0)
             self.setMaximumHeight(0)  # 默认折叠
 
-        self._layout = QVBoxLayout(self)
+        self._layout = _BottomRevealLayout(self) if self._container_type == ContainerType.BOTTOM else QVBoxLayout(self)
         if self._horizontal:
             self._layout.setContentsMargins(4, 0, 4, 0)  # 左右停靠区：横向 padding
         else:
@@ -779,12 +797,12 @@ class CardContainer(QWidget):
         连续触发 _do_expand（每次都会 activate 布局 → 级联 Resize → 再触发）。
         卡片 show/hide 事件仍立即展开，防止父容器高度为 0 时卡片不可见。
         """
-        # 拖拽期间仍须处理覆盖层显隐，否则首次打开全页卡会只切换左栏。
-        # 覆盖层不调整 splitter，只有 resize 重算需要节流。
+        # 移动窗口只节流连续的几何变化。显隐和卸载是一次性事件，
+        # 松手不会再收到 Resize，丢弃它们会让停靠区永久占用空槽。
         try:
             from ...utils.window_drag_state import any_window_dragging
 
-            if any_window_dragging and (not self._overlay_mode or source == "resize"):
+            if any_window_dragging and source == "resize":
                 return
         except ImportError:
             pass
@@ -894,6 +912,8 @@ class CardContainer(QWidget):
         # 取消进行中的动画，避免叠加造成跳变
         if self._expand_animation is not None and self._expand_animation.state() == QPropertyAnimation.Running:
             self._expand_animation.stop()
+            if isinstance(self._layout, _BottomRevealLayout):
+                self._layout.finish_reveal()
             try:
                 self._expand_animation.finished.disconnect()
             except (TypeError, RuntimeError):
@@ -1021,7 +1041,16 @@ class CardContainer(QWidget):
                     self._set_axis_min(min_floor)
                     self._set_axis_max(self._EXPAND_MAX)
                     self._restore_dock_size(target)
+                    if isinstance(self._layout, _BottomRevealLayout) and self._layout.reveal_height:
+                        # 槽位已到位时 setSizes 会早退，但外框可能还停在上一帧。
+                        # 先同步实际几何再放开裁剪，避免网页在收尾时缩回一帧。
+                        if self.height() != self._dock_slot_size():
+                            self._dock_splitter.refresh()
+                        self._layout.finish_reveal()
 
+                if isinstance(self._layout, _BottomRevealLayout) and target > current_h:
+                    # 停靠槽先分配到位，外框再从当前高度展开。直到最终分配完成才解锁子布局。
+                    self._layout.reveal_height = min(target, chat_h)
                 on_expand_done = _release_to_splitter
                 # 记录本次展开目标（已含最小占比），供 _restore_dock_size 精确 setSizes
                 self._last_expand_target = target

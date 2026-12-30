@@ -179,7 +179,7 @@ class _Rail(_Surface):
             )
             # 消费点击：默认实现 ignore 会把事件继续冒泡给主窗口
             event.accept()
-            self.nav.choose(row)
+            self.nav.choose(row, mouse=True)
             return
         super().mousePressEvent(event)
 
@@ -449,7 +449,7 @@ class _Preview(_Surface):
                 self._scrubbing = True
                 self._scrub(event.x())
             else:
-                self.nav.choose(self.nav.current)
+                self.nav.choose(self.nav.current, mouse=True)
 
     def mouseMoveEvent(self, event):
         if self._scrubbing and self.scrub_rect.isValid() and self.nav.opened:
@@ -470,10 +470,12 @@ class EdgeNavigator(QWidget):
 
     itemActivated = pyqtSignal(int)
     bookmarkToggled = pyqtSignal(str, bool)
+    _keep_open_on_mouse_activation = False
 
     def __init__(self, viewport, *, native_overlay=False, item_unit="项", accessible_name="条目刻度"):
         super().__init__(viewport)
         self.viewport = viewport
+        self._top_inset = self._bottom_inset = 0
         self.native_overlay = native_overlay
         self.item_unit = item_unit
         self.rows = []
@@ -609,9 +611,20 @@ class EdgeNavigator(QWidget):
         self.marked_rows = [i for i, row in enumerate(self.rows) if row.key in self.bookmarks] if self.bookmarks else []
         self._refresh_slots()
 
+    def set_viewport_insets(self, top, bottom):
+        """滚动区有悬浮控件时，刻度和预览均限制在可阅读范围。"""
+        self._top_inset, self._bottom_inset = top, bottom
+        if self.isVisible() and self.rows:
+            self._refresh_slots()
+            self._sync_lens()
+            self._layout_timer.start(0)
+
+    def _available_height(self):
+        return max(0, self.viewport.height() - self._top_inset - self._bottom_inset)
+
     def _refresh_slots(self):
         # 每格只记首个书签。几何或书签变化时计算一次，绘制和命中不再反复读取视口高度。
-        capacity = max(1, (self.viewport.height() * 2 // 3 - 2 * _PAD) // _PITCH)
+        capacity = max(1, (self._available_height() * 2 // 3 - 2 * _PAD) // _PITCH)
         count = min(len(self.rows), capacity)
         self._slot_marks = [None] * count
         if self.marked_rows:
@@ -741,7 +754,7 @@ class EdgeNavigator(QWidget):
             origin = QPoint(x, y)
         else:
             origin = self.viewport.mapTo(self.layer_parent, QPoint())
-        return origin + QPoint(0, (self.viewport.height() - height) // 2)
+        return origin + QPoint(0, self._top_inset + (self._available_height() - height) // 2)
 
     def _set_layer_visible(self, widget, visible):
         widget.setVisible(visible)
@@ -787,7 +800,7 @@ class EdgeNavigator(QWidget):
             if _wds.any_window_dragging:
                 return
         if preview_only and self.preview.isVisible() and not self._layout_timer.isActive():
-            self._sync_preview(self.preview.width(), self.viewport.height())
+            self._sync_preview(self.preview.width(), self._available_height())
             return
         window = self.window()
         self._layout_timer.stop()
@@ -801,6 +814,7 @@ class EdgeNavigator(QWidget):
             self._popup_region = self._visible_popup_region()
             self.occlusion_timer.start()
         bounds = self.viewport.rect()
+        bounds.setHeight(self._available_height())
         height = min(bounds.height(), 2 * _PAD + self.count_visible() * _PITCH)
         origin = self._rail_origin(height)
         left = origin.x() - self.viewport.mapToGlobal(QPoint()).x() if self.native_overlay else 0
@@ -835,7 +849,7 @@ class EdgeNavigator(QWidget):
         if self.surface is None or self.preview is None:
             return
         rail = self.surface.geometry()
-        viewport_height = self.viewport.height()
+        viewport_height = self._available_height()
         top = (viewport_height - rail.height()) // 2
         height = self.preview.anchor_height
         y = round(top + _PAD + (self.lens + 0.5) * _PITCH - height / 2)
@@ -950,10 +964,11 @@ class EdgeNavigator(QWidget):
         if not self._pointer_over_layers():
             self.collapse()
 
-    def choose(self, idx):
+    def choose(self, idx, *, mouse=False):
         if 0 <= idx < len(self.rows):
             logger.debug(f"[EdgeNavigator] choose row={idx} rows={len(self.rows)}")
-            self.collapse()
+            if not (mouse and self._keep_open_on_mouse_activation):
+                self.collapse()
             cast(pyqtBoundSignal, self.itemActivated).emit(idx)
         else:
             logger.warning(f"[EdgeNavigator] choose ignored row={idx} rows={len(self.rows)}")

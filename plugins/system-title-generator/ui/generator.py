@@ -154,7 +154,12 @@ class _TitleController:
                 return
             self._inflight.add((window_id, session_id))
         self._refresh_pool()
-        model_query = str(self._pool["plugin.config.read"]("title_model", "") or "")
+        read = self._pool["plugin.config.read"]
+        if not read("title_enabled", True):
+            title = " ".join(str(payload.get("fallback") or "").split())
+            self._on_result(window_id, session_id, title)
+            return
+        model_query = str(read("title_model", "") or "")
         threading.Thread(
             target=self._generate,
             args=(
@@ -211,6 +216,8 @@ class _TitleController:
     def _on_result(self, window_id: str, session_id: str, title: str) -> None:
         with self._lock:
             self._inflight.discard((window_id, session_id))
+        if not title:
+            return
         try:
             # 定向到发起窗口 + 发起会话：无参会解析到全局活跃窗口，切会话后误杀/误写结果。
             current = self._pool["session.read"](window_id, session_id=session_id) or {}

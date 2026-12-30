@@ -184,3 +184,93 @@ def test_update_tab_icon_shows_in_panel(qapp):
         host.deleteLater()
         panel.deleteLater()
         reg.reset()
+
+
+def test_switch_and_unload_sync_tab_bar_once(qtbot, monkeypatch):
+    reg = UIPluginRegistry()
+    monkeypatch.setattr(UIPluginRegistry, "_instance", reg)
+    host = _Host()
+    qtbot.addWidget(host)
+    panel = WorkbenchPanel(host)
+    monkeypatch.setattr(host, "workbench_panel", panel)
+    _setup(reg, panel)
+    pages = [QWidget() for _ in range(8)]
+    for i, page in enumerate(pages):
+        assert reg.open_workbench_plugin_tab("demo", str(i), str(i), page)
+    keep = QWidget()
+    panel.open_card_tab("keep", "保留", keep)
+    before = panel._tab_buttons[-1]
+    scans, changes = [], []
+    panel.current_tab_changed.connect(changes.append)
+    specs = panel._tab_specs
+
+    def counted():
+        scans.append(1)
+        return specs()
+
+    monkeypatch.setattr(panel, "_tab_specs", counted)
+    reg.sync_workbench_cards_to_tab("scope-b")
+    assert panel._tab_ids == ["keep"] and panel._tab_buttons == [before]
+    assert len(scans) == 1
+    reg.sync_workbench_cards_to_tab("scope-a")
+    assert len(scans) == 2 and panel.current_tab_id() == "keep"
+    assert panel._stack.currentWidget() is keep
+    for i, page in enumerate(pages):
+        assert panel._card_tabs[f"plugin-tab:demo:{i}"]["widget"] is page
+    reg.close_plugin_tabs_for_plugin("demo")
+    assert len(scans) == 3 and panel._tab_ids == ["keep"]
+    assert panel._tab_buttons == [before] and panel._stack.currentWidget() is keep
+    assert not changes and not reg._plugin_tabs
+
+
+def test_registered_pages_batch_load_rollback_and_unload(qtbot, monkeypatch, tmp_path):
+    from tools.eol_guard import write_text_keep_eol
+
+    reg = UIPluginRegistry()
+    monkeypatch.setattr(UIPluginRegistry, "_instance", reg)
+    host = _Host()
+    qtbot.addWidget(host)
+    panel = WorkbenchPanel(host)
+    keep = QWidget()
+    panel.open_card_tab("keep", "保留", keep)
+    scans = []
+    specs = panel._tab_specs
+
+    def counted():
+        scans.append(tuple(panel._plugin_infos))
+        return specs()
+
+    monkeypatch.setattr(panel, "_tab_specs", counted)
+    entry = tmp_path / "ui/__init__.py"
+    entry.parent.mkdir()
+    source = (
+        "from PyQt5.QtWidgets import QWidget\n"
+        "def register_ui(reg):\n"
+        "    for i in range(8):\n"
+        "        reg.register_workbench_tab('multi', f'item-{i}', str(i), QWidget)\n"
+    )
+    write_text_keep_eol(entry, source)
+    pages = tuple(f"item-{i}" for i in range(8))
+    try:
+        assert reg.load_plugin("multi", tmp_path)
+        assert scans == [pages]
+        for page in pages:
+            assert panel.open_plugin_page(page, activate=False)
+        scans.clear()
+        write_text_keep_eol(entry, source.replace("item-", "failed-") + "    raise RuntimeError('bad edit')\n")
+        assert not reg.reload_plugin("multi", tmp_path)
+        assert scans[0] == () and scans[-1] == pages
+        assert len(scans) <= 3 and not any("failed-0" in snapshot for snapshot in scans)
+        assert panel._stack.currentWidget() is keep
+        assert panel._tab_ids == ["keep"]
+        reg.register_workbench_tab("multi", "extra", "新页", QWidget)
+        assert "extra" in panel._plugin_infos
+        assert panel.open_plugin_page("extra")
+        for page in pages:
+            assert panel.open_plugin_page(page, activate=False)
+        scans.clear()
+        assert reg.unload_plugin("multi")
+        assert scans == [()]
+        assert panel.current_tab_id() == "keep" and panel._stack.currentWidget() is keep
+    finally:
+        reg.unload_plugin("multi")

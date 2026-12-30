@@ -25,6 +25,8 @@ import time
 from typing import Any, Dict, List, Sequence
 
 from markdown.treeprocessors import Treeprocessor
+from pygments.formatters import HtmlFormatter
+from pygments.token import Name, Punctuation, Text, Whitespace
 
 from ..card_markdown import new_card_markdown
 from ..card_render_core import (
@@ -61,6 +63,7 @@ from .blocks import (
     BlockRender,
     RenderCtx,
     fingerprint,
+    image_fingerprint,
     live_key,
 )
 from .cache import BlockCache, SegmentPrefix
@@ -221,24 +224,20 @@ def _thread_markdown():
     return md
 
 
-def _thread_formatter(style: str, font_size: int):
-    """线程局部 Pygments formatter（style / 字号变化时重建）。"""
-    key = (style, font_size)
-    if getattr(_tls, "fmt_key", None) != key:
-        from pygments.formatters import HtmlFormatter
+class _BlockFormatter(HtmlFormatter):
+    """普通标识符、标点与空白继承正文色，减少长回复重排时需要遍历的节点。"""
 
-        pre_color = "#D4D4D4" if style == "dracula" else "#1a1a1a"
-        _tls.fmt = HtmlFormatter(
-            style=style,
-            linenos=False,
-            noclasses=True,
-            cssclass="code-block",
-            prestyles=(
-                "margin:0; padding:0; background:transparent; "
-                f"font-family: Consolas, monospace; font-size:{font_size}px; color:{pre_color};"
-            ),
-        )
-        _tls.fmt_key = key
+    def format_unencoded(self, tokensource, outfile):
+        # 仅匹配基础类型，保留 Name.Function、Name.Class 等带专门颜色的子类型。
+        plain = (Name, Punctuation, Whitespace)
+        tokens = ((Text if kind in plain else kind, value) for kind, value in tokensource)
+        super().format_unencoded(tokens, outfile)
+
+
+def _thread_formatter():
+    """令牌只输出类名，字号和深浅配色由代码容器与页面的 #hl-css 控制。"""
+    if not hasattr(_tls, "fmt"):
+        _tls.fmt = _BlockFormatter(noclasses=False)
     return _tls.fmt
 
 
@@ -268,7 +267,7 @@ def _plain_block_html(source: str) -> str | None:
 
 def _convert(md_text: str, ctx: RenderCtx) -> str:
     """markdown 串 → HTML（含代码块包装与图片路径解析）。"""
-    if len(md_text) < 12000 and (plain := _plain_block_html(md_text)) is not None:
+    if (plain := _plain_block_html(md_text)) is not None:
         return plain
     md = _thread_markdown()
     md.reset()
@@ -280,7 +279,7 @@ def _convert(md_text: str, ctx: RenderCtx) -> str:
         html,
         icon_prefix=ctx.icon_prefix or None,
         font_size=ctx.code_font_size,
-        formatter=_thread_formatter(ctx.pygments_style, ctx.code_font_size),
+        formatter=_thread_formatter(),
     )
     return number_ordered_lists(_resolve_image_src(html))
 
@@ -500,7 +499,14 @@ def _bk_sig(block: Dict[str, Any], ctx: RenderCtx) -> tuple:
         )
 
     if btype in ("image_url", "input_image", "image"):
-        u = str(block.get("image_url", "")) or str(block.get("image", ""))
+        # 常见图片块是 {"url": data_uri, "detail": ...}。逐帧 str(dict) 会拷贝整张
+        # 图且每次得到新对象。仅对短的纯字符串映射保留有序快照，原地修改仍失效。
+        image = block.get("image_url", "")
+        if type(image) is dict and len(image) <= 8:
+            items = tuple(image.items())
+            if all(type(k) is str and type(v) is str for k, v in items):
+                return ("image_url", items, ctx.compact)
+        u = str(image) or str(block.get("image", ""))
         return (id(u), u, ctx.compact)
 
     # text 与未知类型统一按文本处理（与 ensure_content_blocks 的兜底语义一致）
@@ -546,9 +552,10 @@ def _block_key_uncached(block: Dict[str, Any], ctx: RenderCtx, completed: bool) 
         )
 
     if btype in ("image_url", "input_image", "image"):
-        return KIND_IMAGE, fingerprint(
-            "image", str(block.get("image_url", "")) or str(block.get("image", "")), ctx.compact
-        )
+        image = block.get("image_url", "")
+        if type(image) is dict:
+            return KIND_IMAGE, image_fingerprint(image, ctx.compact)
+        return KIND_IMAGE, fingerprint("image", str(image) or str(block.get("image", "")), ctx.compact)
 
     if btype == "custom":
         return KIND_CUSTOM, fingerprint("custom", block.get("custom_type", ""), repr(block.get("data")), ctx.compact)

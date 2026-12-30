@@ -61,6 +61,7 @@ class Studio(QObject):
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self.start)
         self.layers: list[Scene] = []
+        self._leases = {}
         self.last_fault = ""
         self._mount_seq = 0
         self.timer.start(250)
@@ -75,7 +76,7 @@ class Studio(QObject):
                 self.timer.start(1200)
                 return
             # 用户插件可以比桌面更早加载。窗口就绪后再唤醒它们的 inject。
-            self.registry.publish_service(LAYOUT, self.pool, self, methods=("mount", "targets", "health"))
+            self.registry.publish_service(LAYOUT, self.pool, self, methods=("mount", "stage", "targets", "health"))
         except Exception:
             logging.getLogger(__name__).exception("布局服务启动失败")
 
@@ -149,7 +150,7 @@ class Studio(QObject):
                     QTimer.singleShot(0, withdraw)
                     return
 
-    def mount(self, steps, *, widgets=None, health=None):
+    def mount(self, steps, *, widgets=None, health=None, validate=False):
         """每次注入独占一份可撤销布局，不写入用户手工保存的方案。"""
         self._check_thread()
         scene = self.ensure()
@@ -184,22 +185,40 @@ class Studio(QObject):
                 timer.stop()
                 timer.deleteLater()
                 self.layers.remove(layer)
+                self._leases.pop(unmount, None)
                 layer.on_exit = None
-                layer.clear()
-                layer.back.clear()
-                scene.revision += 1
-            try:
-                self.registry.remove_layout_mount(mount_id)
-            except Exception:  # noqa: BLE001
-                pass
+                try:
+                    layer.clear()
+                finally:
+                    try:
+                        layer.discard_parked()
+                        layer.back.clear()
+                        scene.revision += 1
+                    finally:
+                        try:
+                            self.registry.remove_layout_mount(mount_id)
+                        except Exception:  # noqa: BLE001
+                            pass
 
         layer.on_exit = unmount
         try:
             layer.apply(steps)
+            if validate and health is not None:
+                from inspect import iscoroutine, isgenerator
+
+                result = health()
+                if iscoroutine(result) or isgenerator(result):
+                    result.close()
+                if result is not True:
+                    raise RuntimeError("候选布局健康检查未通过")
         except BaseException:
-            timer.deleteLater()
+            try:
+                layer.clear()
+            finally:
+                timer.deleteLater()
             raise
         self.layers.append(layer)
+        self._leases[unmount] = layer
         if health is not None or layer.exit_key is not None:
             timer.timeout.connect(observe)
             timer.start()
@@ -215,6 +234,44 @@ class Studio(QObject):
             except Exception:  # noqa: BLE001
                 pass
         return unmount
+
+    def stage(self, token, previous, steps, *, widgets=None, health=None):
+        """宿主内部试载；不向插件开放一个可遗漏提交/回滚的半成品事务。"""
+        self._check_thread()
+        if token is None or token is not self.registry.__dict__.get("_atomic_layout_token"):
+            raise PermissionError("仅允许 UI 试载入口准备事务布局")
+        restore = None
+        layer = self._leases.get(previous)
+        if layer is not None:
+            try:
+                restore = layer.park()
+            except BaseException:
+                # 旧组件已损坏而无法归还时必须撤回，不保留半套不可用布局。
+                previous()
+                raise
+
+        def resume():
+            # 试载间若已明确卸载/撤权，不能把已退役的上一代重新挂回。
+            if restore is not None and layer in self.layers and layer._parked is not None:
+                try:
+                    restore()
+                except BaseException:
+                    previous()
+                    raise
+
+        try:
+            candidate = self.mount(steps, widgets=widgets, health=health, validate=True)
+        except BaseException:
+            resume()
+            raise
+
+        def rollback():
+            try:
+                candidate()
+            finally:
+                resume()
+
+        return candidate, rollback
 
     def submit(self, window, session, action, **args):
         future = Future()
@@ -287,6 +344,8 @@ class Studio(QObject):
                 except Exception:  # noqa: BLE001
                     pass
             layer.clear()
+            layer.discard_parked()
+        self._leases.clear()
         if self.scene is not None and not sip.isdeleted(self.scene.desktop):
             self.scene.desktop.activeTabChanged.disconnect(self.follow)
             self.scene.clear()

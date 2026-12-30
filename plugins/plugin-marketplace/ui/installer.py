@@ -518,13 +518,14 @@ class PluginInstaller:
         system_dir = getattr(self, "_system_dir", None)
         if system_dir is not None and system_dir.is_dir():
             disabled_set = self._load_disabled_names()
+            core_names = self._non_disableable_names()
             try:
                 for entry in os.scandir(system_dir):
                     if not entry.is_dir() or entry.name in result:
                         continue
                     # 名单制分类：黑名单（system/plugin-marketplace）→ 核心插件（仅更新，
                     # 不可禁用）；其余（含 manifest type=system 的内置插件）→ 可禁用/启用
-                    if entry.name in self._non_disableable_names():
+                    if entry.name in core_names:
                         result[entry.name] = "system"
                     else:
                         result[entry.name] = "builtin_disabled" if entry.name in disabled_set else "builtin_enabled"
@@ -538,16 +539,8 @@ class PluginInstaller:
 
     @staticmethod
     def _non_disableable_names() -> set:
-        """不可禁用核心插件名单（单一数据源：PluginManager._NON_DISABLEABLE）。
-
-        getattr 兼底：兼容测试用 __new__ 手赋属性的构造（import 失败等）。
-        """
-        try:
-
-
-            return set(extensions_plugin_management.PluginManager._NON_DISABLEABLE)
-        except Exception:
-            return {"system", "plugin-marketplace"}
+        """不可禁用的插件由宿主决定，市场只读取名单。"""
+        return set(extensions_plugin_management.core_plugin_names())
 
     @staticmethod
     def _read_version_full(plugin_dir: Path) -> Tuple[Optional[str], Optional[dict]]:
@@ -1395,6 +1388,8 @@ class PluginInstaller:
                     from .review import summarize, verifier
 
                     verifier(name, summarize(baseline))(actual)
+                elif isinstance(actual, dict) and "stdio" in permissions.footprint(actual):
+                    raise PermissionError(f"{name} 使用外部运行时，请先在插件市场确认运行时和入口")
             if not isinstance(actual, dict) or actual.get("name", name) != name:
                 raise ValueError(f"{name} 的下载清单 plugin.json 缺失或名称不符")
 

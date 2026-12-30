@@ -18,14 +18,17 @@
 from __future__ import annotations
 
 import itertools
+import os
 import threading
 from typing import Any, Callable, Optional
 
 from loguru import logger
+from PyQt5 import sip
 from PyQt5.QtCore import QCoreApplication, QObject, Qt, pyqtSignal, pyqtSlot
 
 _AUDIT_SINK_ADDED = False
 _RLOCK = threading.RLock()
+_CALLER_LOCK = threading.Lock()
 _REQ_IDS = itertools.count(1)
 
 
@@ -38,15 +41,21 @@ class DriverTimeoutError(TimeoutError):
 
 
 def _ensure_audit_sink() -> None:
-    """审计日志落 logs/ui_driver.log（幂等；logs/ 目录由主程序保证存在）。"""
+    """审计日志只注册一次。并发离屏测试各自轮转，避免 Windows 文件占用冲突。"""
     global _AUDIT_SINK_ADDED
     if _AUDIT_SINK_ADDED:
         return
-    try:
-        logger.add("logs/ui_driver.log", rotation="5 MB", retention=3, level="DEBUG", enqueue=False)
-    except Exception:  # noqa: BLE001 — sink 添加失败不阻断驱动
-        pass
-    _AUDIT_SINK_ADDED = True
+    with _RLOCK:
+        if _AUDIT_SINK_ADDED:
+            return
+        path = "logs/ui_driver.log"
+        if os.environ.get("PYTEST_CURRENT_TEST") and (root := os.environ.get("DRIFOX_DATA_DIR")):
+            path = os.path.join(root, "logs", f"ui_driver-{os.getpid()}.log")
+        try:
+            logger.add(path, rotation="5 MB", retention=3, level="DEBUG", enqueue=False)
+        except Exception:  # noqa: BLE001 — sink 添加失败不阻断驱动
+            pass
+        _AUDIT_SINK_ADDED = True
 
 
 # ── ARM 总闸 ──
@@ -83,11 +92,14 @@ class _MainCaller(QObject):
 
     def __init__(self, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
-        # receiver 自身住主线程（parent=app），跨线程 emit 自动走 QueuedConnection
+        # 接收者归属应用线程，跨线程 emit 自动走 QueuedConnection。
         self.requested.connect(self._run)
 
     @pyqtSlot(int, object)
     def _run(self, req_id: int, fn: Callable[[], Any]) -> None:
+        # 工作线程首次构造时必须无父级，等到主线程收到请求才能交给应用托管。
+        if self.parent() is None:
+            self.setParent(QCoreApplication.instance())
         try:
             self.done.emit(req_id, (True, fn()))
         except Exception as exc:  # noqa: BLE001 — 异常打包回传调用线程重抛
@@ -101,22 +113,31 @@ _caller: Optional[_MainCaller] = None
 def init_main_caller() -> None:
     """主线程内显式构造 _MainCaller（线程亲和性=主线程）。
 
-    必须在主线程调用（如 main.py 启动链）；若留给首个工作线程 invoke 惰性
-    构造，_MainCaller 的 thread affinity 会错误落在工作线程上，queued 请求
-    永不派发（S3b/M2 e2e 实测：invoke 全部 15s 超时）。
+    正常桌面启动时提前创建。独立驱动也可以在首次投递时惰性创建。
     """
-    global _caller
     _get_caller()
 
 
 def _get_caller() -> _MainCaller:
     global _caller
-    if _caller is None:
+    if _caller is not None and not sip.isdeleted(_caller):
+        return _caller
+    # 不与等待回包的锁共用，主线程预热和首次后台投递并发时也能处理事件。
+    with _CALLER_LOCK:
+        if _caller is not None and not sip.isdeleted(_caller):
+            return _caller
         app = QCoreApplication.instance()
         if app is None:
             raise RuntimeError("QApplication 未创建，无法投递主线程")
-        _caller = _MainCaller(app)
-    return _caller
+        if QThread_currentIsAppThread():
+            caller = _MainCaller(app)
+        else:
+            # Qt 不允许直接跨线程设置 parent。否则首次操作会在工作线程执行，
+            # 线程退出后其他请求还会投到已经停止的事件循环。
+            caller = _MainCaller()
+            caller.moveToThread(app.thread())
+        _caller = caller
+        return caller
 
 
 def invoke(fn: Callable[[], Any], timeout_ms: int = 15000) -> Any:

@@ -163,10 +163,9 @@ class ModelCapabilityEditDialog(MaskDialogBase):
         """
         options = [("自动", "")]
         try:
-            from ..dependencies import transport_registry
+            from ..dependencies import transport_choices
 
-            for tid, transport in transport_registry.TransportRegistry.get_instance().transports().items():
-                options.append((getattr(transport, "display_name", None) or tid, f"transport:{tid}"))
+            options.extend((label, f"transport:{tid}") for tid, label in transport_choices())
         except Exception:
             pass
         return tuple(options)

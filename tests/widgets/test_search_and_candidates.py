@@ -133,3 +133,24 @@ def test_motion_preference_uses_native_workspace_when_loaded(monkeypatch):
     monkeypatch.setitem(sys.modules, "objc", None)
     monkeypatch.setitem(sys.modules, "AppKit", SimpleNamespace(NSWorkspace=ns_class))
     assert Animations._detect_reduce_motion() is True
+
+
+def test_motion_override_only_read_when_it_can_change_the_result(monkeypatch):
+    calls = []
+    always = False
+
+    def override():
+        calls.append(True)
+        return always
+
+    monkeypatch.setattr(Animations, "_motion_override", staticmethod(override))
+    monkeypatch.setattr(Animations, "_reduce_motion", False)
+    monkeypatch.setattr(Animations, "_detect_reduce_motion", staticmethod(lambda: True))
+    assert all(Animations.motion_enabled() for _ in range(60))
+    assert not calls
+    Animations.refresh_reduce_motion()
+    assert not Animations.motion_enabled()
+    always = True
+    assert Animations.motion_enabled()
+    always = False
+    assert not Animations.motion_enabled()

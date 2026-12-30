@@ -12,6 +12,73 @@ from plugins.qt_frontend import live_ui
 from plugins.qt_frontend.widgets import live_layout, live_timers
 
 
+def test_only_mounted_windows_receive_module_changes(qtbot, monkeypatch):
+    from plugins.qt_frontend.contracts.ui_module import UIModule
+    from plugins.qt_frontend.widgets import ui_composition
+
+    class Toolbar(UIModule):
+        __module__ = "plugins.qt_frontend.widgets.modules.test_toolbar"
+        module_id = "probe"
+
+        def build(self, host):
+            host.calls = 0
+
+        def refresh_live(self, host, *, undo):
+            host.calls += 1
+
+    class Override(Toolbar):
+        pass
+
+    windows = [QWidget(), QWidget()]
+    for host in windows:
+        qtbot.addWidget(host)
+        ui_composition.mount(host, Toolbar())
+    ui_composition.mount(windows[1], Override())
+    assert windows[1] not in ui_composition.mounted_hosts()
+    monkeypatch.setattr(live_ui, "_matching_widgets", lambda *args: pytest.fail("不应遍历全部会话"))
+    with ReloadTransaction() as undo:
+        live_ui.refresh([Change(sys.modules[__name__], Toolbar, "refresh_live", None, None)], undo)
+        undo.commit()
+    assert [w.calls for w in windows] == [1, 0]
+
+
+def test_page_refresh_owns_layout_but_keeps_presentation_updates(qtbot, monkeypatch):
+    class Page(QWidget):
+        live_ui_managed_layouts = ("_build_ui",)
+
+        def refresh_live(self, *, undo):
+            assert not hasattr(self, "action")
+            self.action = QWidget(self)
+            layout.addWidget(self.action)
+            undo.callback(delattr, self, "action")
+            undo.callback(self.action.setParent, None)
+
+    page = Page()
+    qtbot.addWidget(page)
+    layout = QHBoxLayout(page)
+    before = ast.parse("def _build_ui(self): pass").body[0]
+    after = ast.parse(
+        "def _build_ui(self):\n"
+        "    self.action = QWidget(self)\n"
+        "    self.layout().addWidget(self.action)\n"
+        "    self.action.setToolTip('运行')\n"
+    ).body[0]
+    change = Change(sys.modules[__name__], Page, "_build_ui", before, after)
+    with monkeypatch.context() as patch:
+        patch.setattr(page, "refresh_live", lambda required: None)
+        with pytest.raises(ValueError, match="refresh_live"), ReloadTransaction() as undo:
+            live_ui.refresh([change], undo)
+    assert layout.count() == 0
+    for commit in (False, True):
+        with ReloadTransaction() as undo:
+            live_ui.refresh([change], undo)
+            assert layout.count() == 1 and page.action.toolTip() == "运行"
+            if commit:
+                undo.commit()
+        assert hasattr(page, "action") is commit
+        assert layout.count() == int(commit)
+
+
 def test_one_analysis_per_refresh_but_independent_resources(qtbot, monkeypatch):
     class Panel(QWidget):
         def tick(self):
@@ -40,9 +107,9 @@ def test_one_analysis_per_refresh_but_independent_resources(qtbot, monkeypatch):
     placements = live_layout._placements
     timer_plan = live_timers._timer_plan
 
-    def track_layout(method, receiver):
+    def track_layout(method, receiver, previous=None):
         layouts.append(method)
-        return placements(method, receiver)
+        return placements(method, receiver, previous)
 
     def track_timer(old, new):
         timers.append(new)

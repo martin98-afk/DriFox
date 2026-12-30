@@ -212,8 +212,9 @@ def test_process_preflight_stays_out_of_watchdog_frames(tmp_path, monkeypatch):
     """与看门狗同时抓栈时，宿主只能看到预处理请求，不能持有编译器的 Python 帧。"""
     from concurrent import interpreters
 
-    if sys.platform != "win32":
+    if sys.platform not in ("win32", "darwin"):
         monkeypatch.setattr(tool_preflight, "_use_process", lambda: True)
+    assert tool_preflight._use_process()
     monkeypatch.setattr(interpreters, "create", lambda: pytest.fail("预处理不应创建子解释器"))
     path = tmp_path / "panel.py"
     source = b"def value(): return 1\n" + b"# test\n" * 8000
@@ -291,6 +292,29 @@ def test_packaged_analyzer_spawns_without_executing_module(tmp_path):
     finally:
         compiler.close()
     assert not compiler.process.is_alive()
+
+
+def test_import_scan_isolated_and_fallback_agree(tmp_path, monkeypatch):
+    from drifox_zero.loaders import _reload_groups
+
+    marker = tmp_path / "ran"
+    source = f"open({str(marker)!r}, 'x').close()\nfrom . import sibling\n".encode() + b"# test\n" * 8000
+    package = "plugins.sample.widgets"
+    expected = _reload_groups.scan_imports(source, package)
+    assert source_preflight.scan_imports(source, package) == expected
+
+    def unexpected(*args):
+        pytest.fail("大文件不应在宿主解释器解析导入")
+
+    monkeypatch.setattr(_reload_groups, "scan_imports", unexpected)
+    with ThreadPoolExecutor(1) as pool:
+        try:
+            assert pool.submit(source_preflight.scan_imports, source, package).result() == expected
+            with pytest.raises(ValueError):
+                pool.submit(source_preflight.scan_imports, source + b"__import__('sys')\n", package).result()
+        finally:
+            pool.submit(tool_preflight.close_compiler).result()
+    assert not marker.exists()
 
 
 def test_analyzer_exits_cleanly_when_parent_closes_between_requests():

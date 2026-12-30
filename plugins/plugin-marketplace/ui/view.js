@@ -17,6 +17,8 @@ let filterOpen = false;
 let loadingMore = false;
 let browseSig = '';
 let searchTimer = null;
+let submittedQuery = null;
+let returnToSearch = false;
 let proxySig = '';
 let cardMap = new Map();
 
@@ -419,6 +421,8 @@ function closeDetail() {
     backdrop.classList.remove('open');
     drawer.classList.remove('open');
     if (!filterOpen) app.body.classList.remove('mk-locked');
+    if (returnToSearch) app.search.focus();
+    returnToSearch = false;
 }
 
 /* 安装前权限确认：居中模态，就地确认后直接开始安装，不再跳右侧抽屉 */
@@ -1120,6 +1124,8 @@ function cardNode(p) {
     card.setAttribute('aria-label', (p.display || p.name) + '，查看详情');
     card.addEventListener('click', () => openDetail(p.name));
     card.addEventListener('keydown', (e) => {
+        // 内嵌安装、更新、打开目录等按钮使用自身的键盘激活行为。
+        if (e.target !== card) return;
         if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
             openDetail(p.name);
@@ -1692,12 +1698,41 @@ function switchTab(tab) {
 }
 
 function onTabClick(key) {
+    submittedQuery = null;
     activeTab = key;
     applyTab(key);
     setView({ tab: key });
 }
 
+// 回车时按最新输入定位，不能借用防抖期间上一条查询的结果。
+app.search.input.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229 || e.repeat) return;
+    if (detailName || installConfirm || filterOpen) return;
+    const query = app.search.input.value.trim();
+    if (!query) return;
+    e.preventDefault();
+    submittedQuery = query;
+    setView({ query, tab: 'browse' });
+});
+
+function showSubmittedResult() {
+    if (!submittedQuery || state.query !== submittedQuery || activeTab !== 'browse') return;
+    submittedQuery = null;
+    if (document.activeElement !== app.search.input || detailName || installConfirm || filterOpen) return;
+    const first = browseContent.querySelector('.mk-card');
+    if (!first) return;
+    first.focus();
+    if (state.matched_total === 1) {
+        returnToSearch = true;
+        openDetail(first.dataset.name);
+    }
+}
+
 function onSearchInput(value) {
+    // Servo 连续键入时，已提交的同值 input 事件可能晚于 Enter 抵达。
+    if (submittedQuery === value.trim()) return;
+    submittedQuery = null;
+    if (value.trim() && activeTab !== 'browse') switchTab('browse');
     if (searchTimer) clearTimeout(searchTimer);
     if (!value) {
         searchTimer = null;
@@ -1768,6 +1803,7 @@ function applyState() {
     renderSources();
     applyProxy();
     if (detailName) renderDrawer();
+    showSubmittedResult();
 }
 
 /* ── 事件订阅 ───────────────────────────────────────────── */

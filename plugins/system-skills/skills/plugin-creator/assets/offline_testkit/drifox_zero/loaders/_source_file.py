@@ -9,10 +9,35 @@ _OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
+if os.name == "nt":
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    _final_path = ctypes.WinDLL("kernel32", use_last_error=True).GetFinalPathNameByHandleW
+    _final_path.argtypes = (wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD)
+    _final_path.restype = wintypes.DWORD
+
+    def _check_open_path(fd: int, path: Path) -> None:
+        # 从当前文件句柄读规范路径，避免 resolve() 重开文件，也能发现父目录被换成联接。
+        # 普通盘符路径以外的命名空间和超长路径仍走 pathlib 的完整规范化。
+        buffer = ctypes.create_unicode_buffer(512)
+        length = _final_path(msvcrt.get_osfhandle(fd), buffer, len(buffer), 0)
+        if not length:
+            raise ctypes.WinError(ctypes.get_last_error())
+        actual = buffer.value if length < len(buffer) else ""
+        if actual.startswith("\\\\?\\") and actual[5:7] == ":\\":
+            if str(path) == actual[4:] or path == Path(actual[4:]) or path == Path(actual):
+                return
+        elif path.resolve(strict=True) == path:
+            return
+        raise PermissionError(f"服务路径包含链接 {path.name}")
+
+
 def read_source(path: Path, limit: int = -1, *, confined: bool = False, private: bool = False) -> bytes:
     """拒绝链接和设备。保存期间若路径被替换，不把前后两份文件当作同一版。"""
     no_links = getattr(os, "O_NOFOLLOW_ANY", 0) if confined else 0
-    if confined and not no_links and path.resolve(strict=True) != path:
+    if confined and os.name != "nt" and not no_links and path.resolve(strict=True) != path:
         raise PermissionError(f"服务路径包含链接 {path.name}")
     before = path.lstat()
     if not stat.S_ISREG(before.st_mode):
@@ -22,12 +47,15 @@ def read_source(path: Path, limit: int = -1, *, confined: bool = False, private:
         opened = os.fstat(fd)
         if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(before, opened):
             raise PermissionError(f"读取时源码位置已改变 {path.name}")
+        if confined and os.name == "nt":
+            _check_open_path(fd, path)
         if private and opened.st_nlink != 1:
             raise PermissionError(f"隔离服务文件不能有其它硬链接 {path.name}")
-        if limit >= 0 and min(limit, opened.st_size) <= 256 * 1024 + 1:
-            # 清单、入口和预检共用小文件路径。按实际大小多探一个字节，避免为每个入口分配整包预算。
-            size = min(limit, opened.st_size)
-            source = os.read(fd, min(limit, size + 1))
+        size = min(limit, opened.st_size) if limit >= 0 else opened.st_size
+        if size <= 256 * 1024 + 1 and (limit >= 0 or size > 0):
+            # UI 子模块与热更新快照常读完整文件。小文件直接从已验证的句柄读取，
+            # 避免每次创建 BufferedReader。上限允许时多探一个字节，检测并发增长。
+            source = os.read(fd, size + 1 if limit < 0 or limit > size else size)
             if len(source) > size:
                 raise OSError(f"服务文件长度已改变 {path.name}")
             if len(source) < size:

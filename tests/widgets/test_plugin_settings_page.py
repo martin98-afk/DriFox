@@ -30,10 +30,12 @@ class _FakePM:
     def is_initialized(self) -> bool:
         return True
 
-    def get_theme_paths(self):
-        from plugins.qt_frontend.utils.theme_manager import _BUILTIN_THEMES_DIR
+    def runtime_snapshots(self, plugins):
+        snapshot = getattr(self, "runtime_snapshot", lambda name: None)
+        return {p.name: snapshot(p.name) for p in plugins}
 
-        return [_BUILTIN_THEMES_DIR]
+    def get_theme_paths(self):
+        return [Path(__file__).resolve().parents[2] / "plugins/system-themes/themes"]
 
     def list_plugins(self):
         return list(self._plugins)
@@ -217,7 +219,7 @@ def test_runtime_filter_retry_and_reopen(env, qapp, monkeypatch):
         status.update(state="active", components={"ui": "active", "mcp": "active"}, issues={})
 
     monkeypatch.setattr(env, "runtime_snapshot", lambda n: status.copy() if n == browser.name else None, raising=False)
-    monkeypatch.setattr("plugins.qt_frontend.dependencies.host_service", lambda: SimpleNamespace(retry_plugin=retry))
+    monkeypatch.setattr("plugins.qt_frontend.dependencies.ui_control", SimpleNamespace(retry_plugin=retry))
     page = page_mod.PluginSettingsPage()
     page.reload()
     _pump(qapp)
@@ -264,6 +266,37 @@ def test_filter_pending(env, qapp):
     page._status_combo.setCurrentIndex(page._status_combo.findData("todo"))
     visible = [r._entry.info.name for r in page._rows if not r.isHidden()]
     assert visible == ["voice-reply"]
+
+
+def test_optional_empty_settings_are_not_missing_and_status_words_are_searchable(env, qtbot, monkeypatch):
+    original = page_mod.evaluate_config_status
+
+    def status(name, schema=None):
+        return ("unconfigured", []) if name == "git-panel" else original(name, schema)
+
+    monkeypatch.setattr(page_mod, "evaluate_config_status", status)
+    page = page_mod.PluginSettingsPage()
+    qtbot.addWidget(page)
+    page.resize(980, 600)
+    page.show()
+    page.reload(force=True)
+    qtbot.waitUntil(lambda: len(page._rows) == 3)
+    rows = {r._entry.info.name: r for r in page._rows}
+    normal, missing = rows["git-panel"], rows["voice-reply"]
+    assert normal._dot.isHidden() and missing._dot.isVisible()
+    assert "待配置" not in normal.toolTip() and "在线 Key" in missing.toolTip()
+    assert normal._icon.x() == missing._icon.x()
+    assert page._status_combo.itemText(page._status_combo.findData("todo")) == "待配置 1"
+    for query, plugin in [("待配置", "voice-reply"), ("未填写", "git-panel")]:
+        page._search.setText(query)
+        page._apply_filter()
+        assert page._visible_names == {plugin}
+    normal._entry.runtime = {"state": "blocked", "reason": "缺少运行时"}
+    normal.update_entry("unconfigured", [])
+    page._search.setText("运行异常")
+    page._apply_filter()
+    assert page._visible_names == {"git-panel"}
+    assert normal._dot.isVisible() and "已拦截" in normal.toolTip()
 
 
 def test_filter_model_users(env, qapp):
@@ -443,6 +476,7 @@ def test_settings_search_opens_matching_page(env, qapp):
         ("回车", "common"),
         ("发送", "common"),
         ("ENTER 排队", "common"),
+        ("消息队列", "common"),
         ("缓存", "provider"),
         ("刷新 模型缓存", "provider"),
     ):
@@ -485,6 +519,95 @@ def test_settings_search_routes_to_matching_plugin(env, qtbot, fresh_ui_registry
     assert card.showing_plugin_settings("browser")
     assert card._nav_frame.isHidden()
     assert card.__dict__.get("_nav_anim") is None
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"), [("语音 Key", "voice-reply"), ("git-panel", "git-panel"), ("browser", "browser")]
+)
+def test_settings_search_finds_plugin_names_and_fields(env, qtbot, query, expected):
+    from PyQt5.QtCore import Qt
+
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+
+    card = LLMSettingsCard()
+    qtbot.addWidget(card)
+    card._nav_search.setText(query)
+    assert card.pluginSettingsPage is None
+    assert card._nav_match == "plugins"
+    qtbot.keyClick(card._nav_search, Qt.Key_Return)
+    assert card.showing_plugin_settings(expected)
+
+
+def test_settings_search_uses_public_plugin_keywords_in_both_lists(env, qtbot):
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+
+    for plugin in env.list_plugins():
+        if plugin.name in {"browser", "git-panel"}:
+            plugin.manifest["keywords"] = ["团队协作", "页面助手" if plugin.name == "browser" else "项目助手"]
+    card = LLMSettingsCard()
+    qtbot.addWidget(card)
+    card._nav_search.setText("页面助手")
+    assert card._nav_plugin_matches == {"browser"}
+    card._nav_search.setText("团队协作")
+    assert card._nav_plugin_matches == {"browser", "git-panel"}
+    card._nav_buttons["plugins"].click()
+    assert card.pluginSettingsPage._visible_names == {"browser", "git-panel"}
+
+
+def test_settings_search_reuses_fields_until_reload(env, qtbot, fresh_ui_registry, monkeypatch):
+    from plugins.extension_host.contracts.plugin_config import PluginConfigSchema
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+
+    card = LLMSettingsCard()
+    qtbot.addWidget(card)
+    registry = PluginConfigRegistry.get_instance()
+    reads = []
+    fields = PluginConfigSchema.form_fields.fget
+
+    def counted(schema):
+        reads.append(schema.plugin_name)
+        return fields(schema)
+
+    monkeypatch.setattr(PluginConfigSchema, "form_fields", property(counted))
+    for query in ("引", "引擎", "语音 引擎"):
+        card._nav_search.setText(query)
+        assert card._nav_plugin_matches == {"voice-reply"}
+    assert reads.count("voice-reply") == 1
+    assert card.pluginSettingsPage is None
+
+    registry.register(
+        parse_config_schema(
+            "voice-reply",
+            {
+                "title": "音频",
+                "fields": [{"key": "speed", "label": "朗读速度", "type": "number"}],
+            },
+        )
+    )
+    fresh_ui_registry.register_settings_card("browser", "new", "页面录制", QWidget)
+    card.rebuild_plugin_cards()
+    assert not card._nav_plugin_matches
+    card._nav_search.setText("朗读速度")
+    assert card._nav_plugin_matches == {"voice-reply"}
+    card._nav_search.setText("页面录制")
+    assert card._nav_plugin_matches == {"browser"}
+    assert reads.count("voice-reply") == 2
+    assert card.pluginSettingsPage is None
+
+
+def test_settings_search_transfers_ambiguous_plugin_query(env, qtbot, fresh_ui_registry):
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+
+    for plugin in ("browser", "git-panel"):
+        fresh_ui_registry.register_settings_card(plugin, plugin + "-config", "批量导出", QWidget)
+    card = LLMSettingsCard()
+    qtbot.addWidget(card)
+    card._nav_search.setText("批量导出")
+    assert card.pluginSettingsPage is None
+    card._nav_buttons["plugins"].click()
+    page = card.pluginSettingsPage
+    assert page._search.text() == "批量导出"
+    assert page._visible_names == {"browser", "git-panel"}
 
 
 def test_hide_during_plugin_navigation_finishes_layout(env, qtbot, monkeypatch):
@@ -808,6 +931,47 @@ def test_single_line_row_structure(env, qapp):
     assert row._dot.x() < row._icon.x() < row._name.x(), "圆点应在图标前、图标在名称前"
 
 
+def test_row_reuses_icon_until_source_or_plugin_changes(env, qapp, qtbot, monkeypatch, tmp_path):
+    from PyQt5.QtGui import QColor, QPixmap
+
+    paths = {"light": "day.svg", "dark": "night.svg"}
+    info = _info(tmp_path, "day-night", icon=paths)
+    info.path.mkdir()
+    for filename in paths.values():
+        (info.path / filename).touch()
+    env._plugins.append(info)
+    calls = []
+    dark = False
+
+    def load(info, size):
+        if info.name != "day-night" or size != 24:
+            return None
+        calls.append(dark)
+        pix = QPixmap(size, size)
+        pix.fill(QColor("#7799aa" if dark else "#112233"))
+        return pix
+
+    monkeypatch.setattr(page_mod, "_plugin_icon", load)
+    monkeypatch.setattr(page_mod, "isDarkTheme", lambda: dark)
+    page = page_mod.PluginSettingsPage()
+    qtbot.addWidget(page)
+    page.reload()
+    _pump(qapp)
+    row = next(r for r in page._rows if r._entry.info is info)
+    assert calls == [False]
+    page.refresh_style()
+    assert calls == [False]
+    dark = True
+    page.refresh_style()
+    assert calls == [False, True]
+    pix = row._icon.pixmap()
+    assert pix is not None and pix.toImage().pixelColor(0, 0).name() == "#7799aa"
+    # 强制刷新即使路径未变也要重读，保留原行和焦点。
+    page.reload(force=True)
+    _pump(qapp)
+    assert row in page._rows and calls == [False, True, True]
+
+
 def test_icons_refresh_on_theme_toggle(env, qapp, monkeypatch):
     """主题深浅切换后列表行与详情页图标按对应侧重解码"""
     from PyQt5.QtGui import QColor, QPixmap
@@ -1109,6 +1273,10 @@ def test_settings_capability_routes_bound_plugin(env, qapp, monkeypatch, tmp_pat
     top = TopCardContainer()
     top.setParent(shell)
     controller = controllers.GlobalCardController(shell, top)
+    # 控制器归属当前主窗口，测试外壳也必须是当前实例，才能走真实的跳转检查。
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
+
+    monkeypatch.setattr(TabManagerWindow, "get_instance", staticmethod(lambda: shell))
     monkeypatch.setattr(controllers, "_controller", controller)
     settings = LLMSettingsCard()
     controller._settings_popup = settings
@@ -1223,3 +1391,311 @@ def test_same_order_reload_reuses_rows_and_replaces_content(env, qapp, qtbot, mo
     page._search.setText("新标题")
     page._apply_filter()
     assert [r._entry.info.name for r in page._rows if not r.isHidden()] == ["z6"]
+
+
+def test_global_search_routes_nested_cards_by_path_without_running_actions(env, fresh_ui_registry, qtbot):
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtWidgets import QPushButton, QScrollArea, QTabWidget, QVBoxLayout
+
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+
+    created = []
+    clicked = []
+
+    class DeepCard(QWidget):
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            created.append(self)
+            self.tabs = QTabWidget(self)
+            QVBoxLayout(self).addWidget(self.tabs)
+            self.tabs.addTab(QWidget(), "普通")
+            self.container = QScrollArea()
+            self.container.setWidgetResizable(True)
+            self.container.setFixedHeight(170)
+            self.tabs.addTab(self.container, "高级")
+            self.body = QWidget()
+            layout = QVBoxLayout(self.body)
+            self.body.setMinimumHeight(1400)
+            self.body.hide()
+            layout.addStretch(1)
+            self.button = QPushButton("试连", self.body)
+            self.button.setObjectName("probe")
+            self.button.clicked.connect(lambda: clicked.append(True))
+            layout.addWidget(self.button)
+            self.container.setWidget(self.body)
+
+        def setExpand(self, opened):
+            self.body.setVisible(opened)
+
+    for name in ("browser", "git-panel"):
+        fresh_ui_registry.register_settings_card(
+            name,
+            name + "-net",
+            "网络工具",
+            DeepCard,
+            metadata={
+                "search_items": [{"key": "probe", "path": ["路由", "高级", "转发", "试连"], "keywords": ["测试连接"]}]
+            },
+        )
+    card = LLMSettingsCard()
+    qtbot.addWidget(card)
+    card.set_fullwindow_mode(True)
+    card.resize(1050, 620)
+    card.show()
+    search = card._nav_search
+    search.setText("高级 测试连接")
+    qtbot.waitUntil(lambda: card._search_results is not None)
+    view = card._search_results
+    items = view.model().items
+    assert len(items) == 2 and created == []
+    assert card.pluginSettingsPage is None
+    target = next(i for i, item in enumerate(items) if item.plugin == "browser")
+    index = view.model().index(target)
+    assert index.data() == "插件设置 › browser › 配置 › 网络工具 › 路由 › 高级 › 转发 › 试连"
+    qtbot.mouseClick(view.viewport(), Qt.LeftButton, pos=view.visualRect(index).center())
+    page = card.pluginSettingsPage
+    assert page.selected_plugin() == "browser"
+    chosen = page._detail._search_cards["browser-net"]
+    qtbot.waitUntil(lambda: not chosen.button.visibleRegion().isEmpty())
+    assert created == [chosen]
+    assert chosen.tabs.currentIndex() == 1
+    assert chosen.container.verticalScrollBar().value() > 0
+    assert chosen.button.findChild(QWidget, "settingSearchHighlight") is not None
+    assert search.text() == "高级 测试连接"
+    assert card._current_result().plugin == "browser"
+    qtbot.keyClick(search, Qt.Key_Down)
+    qtbot.keyClick(search, Qt.Key_Return)
+    assert page.selected_plugin() == "git-panel"
+    assert not clicked
+
+
+def test_global_search_separates_hidden_fields_and_lazy_tab_routes(env, fresh_ui_registry, qtbot):
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtWidgets import QLineEdit, QVBoxLayout
+
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+
+    calls = []
+
+    class Page(QWidget):
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self.edit = QLineEdit("do-not-index-42", self)
+            QVBoxLayout(self).addWidget(self.edit)
+            calls.append("init")
+
+        def reveal_setting(self, key):
+            calls.append(key)
+            return self.edit
+
+    def entries():
+        calls.append("entries")
+        return [{"key": "advanced", "path": ["传输", "HTTP", "出站", "超时"]}]
+
+    fresh_ui_registry.register_settings_tab("browser", "http", "连接", Page, metadata={"search_items": entries})
+    card = LLMSettingsCard()
+    qtbot.addWidget(card)
+    card.resize(1020, 600)
+    card.show()
+    for word in ("出", "出站", "连接 超时"):
+        card._nav_search.setText(word)
+        assert card._current_result().key == "advanced"
+    assert calls == ["entries"]
+    qtbot.keyClick(card._nav_search, Qt.Key_Return)
+    qtbot.waitUntil(lambda: "advanced" in calls)
+    panel = card._plugin_tab_pages["tab:browser:http"]
+    assert panel.edit.findChild(QWidget, "settingSearchHighlight") is not None
+    assert panel.edit.text() == "do-not-index-42"
+    card._nav_search.setText("do-not-index-42")
+    assert card._current_result() is None
+    fresh_ui_registry.unload_plugin("browser")
+    card.rebuild_plugin_cards()
+    card._nav_search.setText("出站")
+    assert card._current_result() is None
+
+
+def test_global_search_expands_only_target_group_and_excludes_internal_data(env, qtbot, tmp_path, monkeypatch):
+    import json
+
+    from PyQt5.QtCore import Qt
+
+    from plugins.extension_host.managers.plugin_config_store import PluginConfigStore
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+
+    name = "system-context"
+    manifest = json.loads((Path(__file__).parents[2] / "plugins" / name / ".drifox-plugin/plugin.json").read_text())
+    registry = PluginConfigRegistry()
+    registry.register(parse_config_schema(name, manifest["config_schema"]))
+    monkeypatch.setattr(PluginConfigRegistry, "get_instance", staticmethod(lambda: registry))
+    monkeypatch.setattr(PluginConfigStore, "_path", lambda self, plugin: tmp_path / plugin / "config.json")
+    monkeypatch.setattr(page_mod.PluginConfigForm, "_load_model_tree", lambda self: [])
+    env._plugins = [PluginInfo(name=name, manifest=manifest, path=tmp_path / name, plugin_type="system")]
+    env._enabled.add(name)
+
+    card = LLMSettingsCard()
+    qtbot.addWidget(card)
+    card.set_fullwindow_mode(True)
+    card.resize(1050, 620)
+    card.show()
+    search = card._nav_search
+    search.setText("context_pipeline_layout")
+    assert card._current_result() is None
+    search.setText("预算触发 自动压缩线")
+    assert card._current_result().key == "system-context::codex_auto_compact_limit"
+    search.setText("工具结果处理 命令失败")
+    assert card.pluginSettingsPage is None
+    assert card._current_result().path == (
+        "插件设置",
+        "上下文管理",
+        "配置",
+        "工具结果处理",
+        "命令失败日志落盘阈值（字符）",
+    )
+    qtbot.keyClick(search, Qt.Key_Return)
+    form = card.pluginSettingsPage._detail._form
+    control = form._rows["command_error_threshold"]
+    qtbot.waitUntil(lambda: not control.visibleRegion().isEmpty())
+    assert control.findChild(QWidget, "settingSearchHighlight") is not None
+    assert [name for name, (button, _) in form._groups.items() if button.isChecked()] == ["工具结果处理"]
+    assert form._groups["摘要与原文保留"][0].isVisible()
+    form._groups["摘要与原文保留"][0].click()
+    search.setText("摘要上限")
+    qtbot.keyClick(search, Qt.Key_Return)
+    qtbot.keyClick(search, Qt.Key_Escape)
+    assert form._groups["摘要与原文保留"][0].isChecked()
+    assert not search.text()
+
+
+def test_global_search_legacy_card_uses_unique_static_label(env, fresh_ui_registry, qtbot):
+    from PyQt5.QtWidgets import QHBoxLayout, QLabel, QTextEdit
+
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+
+    class Legacy(QWidget):
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self.edit = QTextEdit(self)
+            self.edit.setPlainText("user-text-815")
+            layout = QHBoxLayout(self)
+            layout.addWidget(QLabel("生成提示词", self))
+            layout.addWidget(self.edit)
+
+    registry = PluginConfigRegistry.get_instance()
+    registry.register(
+        parse_config_schema(
+            "git-panel",
+            {
+                "title": "Git 提交描述生成",
+                "fields": [{"key": "prompt", "label": "提交描述生成提示词", "type": "textarea"}],
+            },
+        )
+    )
+    fresh_ui_registry.register_settings_card("git-panel", "git", "提交描述", Legacy)
+    card = LLMSettingsCard()
+    qtbot.addWidget(card)
+    card.show()
+    card._nav_search.setText("提交描述生成提示词")
+    card._open_nav_match()
+    panel = card.pluginSettingsPage._detail._search_cards["git"]
+    assert panel.edit.findChild(QWidget, "settingSearchHighlight") is not None
+    card._nav_search.setText("user-text-815")
+    assert card._current_result() is None
+
+
+def test_global_search_subagent_click_with_older_loaded_choice_list(
+    env, fresh_ui_registry, qtbot, monkeypatch, tmp_path
+):
+    """热重载期间旧版 choice_list 已在内存，第一次搜索才加载结果列表。"""
+    import importlib.util
+    import sys
+
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtWidgets import QCheckBox, QVBoxLayout
+
+    from plugins.qt_frontend.widgets import choice_list
+    from plugins.qt_frontend.widgets.cards.settings import setting_results
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+
+    class Profiles(QWidget):
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self.switch = QCheckBox("按任务难度分级", self)
+            self.switch.setObjectName("tiered_models")
+            QVBoxLayout(self).addWidget(self.switch)
+
+    name = "system-subagent"
+    env._plugins.append(_info(tmp_path, name, display_name="子代理"))
+    env._enabled.add(name)
+    fresh_ui_registry.register_settings_card(
+        name,
+        "profiles",
+        "模型档案",
+        Profiles,
+        metadata={"search_items": [{"key": "tiered_models", "path": ["按任务难度分级"]}]},
+    )
+    card = LLMSettingsCard()
+    qtbot.addWidget(card)
+    card.set_fullwindow_mode(True)
+    card.resize(1100, 800)
+    card.show()
+    card._set_active_page("personal")
+
+    spec = importlib.util.spec_from_file_location(setting_results.__name__, setting_results.__file__)
+    module = importlib.util.module_from_spec(spec)
+    with monkeypatch.context() as patch:
+        patch.delattr(choice_list, "ChoiceMarkMixin", raising=False)
+        patch.setitem(sys.modules, spec.name, module)
+        spec.loader.exec_module(module)
+        card._nav_search.setText("子代理")
+        qtbot.waitUntil(lambda: card._search_results is not None and card._search_results.isVisible())
+        view = card._search_results
+        assert card._current_tab == "personal"
+        assert view.model().items[0].plugin == name
+        first = view.model().index(0, 0)
+        qtbot.mouseClick(view.viewport(), Qt.LeftButton, pos=view.visualRect(first).center())
+        assert card.showing_plugin_settings(name)
+        row = next(i for i, item in enumerate(view.model().items) if item.key == "tiered_models")
+        idx = view.model().index(row, 0)
+        qtbot.mouseClick(view.viewport(), Qt.LeftButton, pos=view.visualRect(idx).center())
+        switch = card.pluginSettingsPage._detail._search_cards["profiles"].switch
+        assert switch.findChild(QWidget, "settingSearchHighlight") is not None
+        assert not switch.isChecked()
+        assert card._nav_search.text() == "子代理"
+
+        card._refresh_after_hot_reload()
+        restored = card.pluginSettingsPage._detail._search_cards["profiles"].switch
+        assert restored is not switch
+        assert restored.findChild(QWidget, "settingSearchHighlight") is not None
+        assert not restored.isChecked()
+
+
+def test_search_reuses_metadata_but_reloads_after_schema_change(env, qtbot, monkeypatch):
+    page = page_mod.PluginSettingsPage()
+    qtbot.addWidget(page)
+    page.reload(force=True)
+    entries = {e.info.name: e for e in page._entries}
+    entry = entries["voice-reply"]
+    build = page_mod.PluginEntry._build_search_text
+    calls = []
+
+    def count(self):
+        calls.append(self.info.name)
+        return build(self)
+
+    monkeypatch.setattr(page_mod.PluginEntry, "_build_search_text", count)
+    assert entry.matches("语音")
+    assert entry.matches("语音 key")
+    assert not entry.matches("新标题")
+    assert calls == ["voice-reply"]
+    registry = PluginConfigRegistry.get_instance()
+    old = registry.get("voice-reply")
+    try:
+        changed = parse_config_schema("voice-reply", {"title": "新标题", "fields": [{"key": "other", "type": "text"}]})
+        assert changed is not None
+        registry.register(changed)
+        page.reload()
+        replaced = next(e for e in page._entries if e.info.name == "voice-reply")
+        assert replaced is not entry and replaced.matches("新标题")
+        assert not replaced.matches("api_key")
+    finally:
+        registry.register(old)

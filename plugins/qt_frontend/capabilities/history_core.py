@@ -77,6 +77,9 @@ def _session_history(host: Any):
     def list_archived() -> list:
         return list(_history().get_archived_sessions() or [])
 
+    def list_archived_with_metadata() -> list:
+        return list(_history().get_archived_sessions(include_metadata=True) or [])
+
     def list_projects() -> list:
         return list(_history().get_project_list() or [])
 
@@ -134,6 +137,7 @@ def _session_history(host: Any):
     return {
         "list": list_sessions,
         "archived": list_archived,
+        "archived_with_metadata": list_archived_with_metadata,
         "projects": list_projects,
         "find_index": find_index,
         "session": get_session,
@@ -475,6 +479,20 @@ def _project_read(host: Any):
     }
 
 
+def _project_workspace_dialog(host: Any):
+    """仅提供用户确认的工作区设置入口，不授予项目改名、归档或删除权限。"""
+
+    def show(project: str) -> bool:
+        if not project or project != getattr(host, "_current_project", "") or getattr(host, "_is_temp_scope", False):
+            return False
+        edit = getattr(host, "_on_edit_project", None)
+        if not callable(edit):
+            return False
+        return edit(project, workspaces_only=True) is not None
+
+    return show
+
+
 def _project_write(host: Any):
     """项目写面。
 
@@ -736,6 +754,7 @@ def register(registry) -> None:
     registry.register("session.history.write", _session_history_write, surface="ui", owner="qt_frontend")
     registry.register("session.manage", _session_manage, surface="ui", owner="qt_frontend")
     registry.register("project.read", _project_read, surface="ui", owner="qt_frontend")
+    registry.register("project.workspace_dialog", _project_workspace_dialog, surface="ui", owner="qt_frontend")
     registry.register("project.write", _project_write, surface="ui", owner="qt_frontend")
     registry.register("team.member.open", _team_member_open, surface="ui", owner="qt_frontend")
     registry.register("team.session", _team_session, surface="ui", owner="qt_frontend")

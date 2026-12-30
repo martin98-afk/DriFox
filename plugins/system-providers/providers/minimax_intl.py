@@ -46,8 +46,6 @@ def register(registry):
                 "DeepSeek-Flash",
                 "MiniMax-M4",
                 "MiniMax-M3.1-Flash",
-                "MiniMax-M3",
-                "MiniMax-M2.7-highspeed",
             ],
             models_dev_id="minimax",
             family="minimax_intl",

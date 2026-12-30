@@ -39,6 +39,18 @@ class ListDictValidator(config_items.ConfigValidator):
             return value
         return []
 
+
+class ProviderListValidator(config_items.ConfigValidator):
+    """配置加载、云端回填和本机编辑共用同一模型目录规则。"""
+
+    def correct(self, value):
+        if not value:
+            return value
+        from ..dependencies import provider_profiles
+
+        return provider_profiles.clean_provider_lists(value)
+
+
 class OptionalFolderPathValidator(config_items.ConfigValidator):
     """可空目录路径：空 = 用内置默认；非空时按存在性校验，但**不自动建目录**。
 
@@ -923,7 +935,7 @@ class Settings(config_items.QConfig):
     auto_start = config_items.ConfigItem("General", "AutoStart", False, config_items.BoolValidator())
 
     # 版本信息
-    current_version = "v0.8.0"
+    current_version = "v0.8.2"
     # 构建变体：pyqt5 | pyside6。同一 Release 同时挂两套安装包，更新器据此选包，
     # 插件市场据此选官方插件库分支（pyqt5 → main，pyside6 → pyside6）。
     # CI 构建期由 release.yml 的 Inject build_variant 步骤按 matrix 覆写，缺省取本分支值。
@@ -1004,7 +1016,7 @@ class Settings(config_items.QConfig):
 
     # ========== 大模型对话默认配置 ==========
     # 保存的免费/自定义服务商配置
-    llm_saved_providers = config_items.ConfigItem("LLM", "SavedProviders", {})
+    llm_saved_providers = config_items.ConfigItem("LLM", "SavedProviders", {}, ProviderListValidator())
     # 按模型名覆盖的参数（最大Token、温度、思考相关等），key=模型名
     llm_model_overrides = config_items.ConfigItem("LLM", "ModelOverrides", {})
     # 最近选择的模型
@@ -1031,6 +1043,8 @@ class Settings(config_items.QConfig):
     # 主智能体选择（单选，通过 inject_agent_identity hook 注入系统提示词）
     llm_primary_agent = config_items.ConfigItem("LLM", "PrimaryAgent", "")
     llm_agent_runtime = config_items.ConfigItem("LLM", "AgentRuntime", "fox-runtime")
+    # 控制主助手主动制作和展示视觉成果的偏好，不限制用户明确请求的工具。
+    llm_visual_preference = config_items.ConfigItem("LLM", "VisualPreference", True, config_items.BoolValidator())
     # 智能体完成通知
     llm_notify_enabled = config_items.ConfigItem("LLM", "NotifyEnabled", True, config_items.BoolValidator())
     # 窗口在焦点时不触发通知（关闭后窗口在前台也通知）
@@ -1042,7 +1056,7 @@ class Settings(config_items.QConfig):
     llm_notify_sound = config_items.OptionsConfigItem(
         "LLM",
         "NotifySound",
-        "beep",
+        "short",
         config_items.OptionsValidator(config_items.NOTIFICATION_SOUNDS),
     )
     # 繁忙时 Enter 键行为（仅智能体运行时生效；Ctrl+Enter 恒为另一行为）
@@ -1111,6 +1125,8 @@ class Settings(config_items.QConfig):
     ui_message_identity = config_items.ConfigItem("UI", "MessageIdentity", False, config_items.BoolValidator())
 
     ui_startup_animation = config_items.ConfigItem("UI", "StartupAnimation", "system/fox-startup")
+    # 早期版本可能自动保存 FullStartupAnimation=false。仅用户明确选择提前进入才缩短动画。
+    ui_early_entry = config_items.ConfigItem("UI", "EarlyStartupEntry", False, config_items.BoolValidator())
 
     # 系统「减少动态效果」关闭时是否仍播放动效（外观页「始终播放动效」）。
     # 默认 False = 尊重系统辅助功能偏好；True 时不查询系统开关。

@@ -190,6 +190,42 @@ def wait_web(qtbot, pane):
 
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_first_show_loading_hint_hands_off_to_real_frame(bot, qtbot):
+    chat, side = bot.webview.Chat(), bot.webview.Sidebar()
+    for pane, width in ((chat, 780), (side, 280)):
+        qtbot.addWidget(pane)
+        pane.resize(width, 500)
+        assert pane.view is None  # 首显之前不启动额外的 Servo
+        pane.show()
+        hint = pane._loading_hint
+        assert hint is not None and not hint.isHidden()
+        qtbot.waitUntil(hint.isVisible, timeout=1000)
+        assert "正在加载" in hint.text()
+        # 空白帧或 loadFinished(True) 都不代表 CSS 内容已经可见。
+        pane.view.framePresented.emit()
+        pane._loading_navigation(True)
+        assert pane._loading_hint is hint and hint.isVisible()
+        wait_web(qtbot, pane)
+        qtbot.waitUntil(lambda: pane._loading_hint is None, timeout=5000)
+        assert pane._presentation_ready
+        view = pane.view
+        pane.hide()
+        pane.show()
+        assert pane.view is view and pane._loading_hint is None
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_loading_hint_does_not_cover_native_navigation_error(bot, qtbot):
+    pane = bot.webview.Chat()
+    qtbot.addWidget(pane)
+    pane.resize(780, 500)
+    pane.show()
+    assert pane._loading_hint is not None
+    pane.view.loadFinished.emit(False)
+    assert pane._loading_hint is None and not pane._loading_timer.isActive()
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 def test_selection_and_cancel(bot, qtbot, monkeypatch):
     ready = threading.Event()
 
@@ -238,6 +274,39 @@ def test_selection_and_cancel(bot, qtbot, monkeypatch):
     assert a["chat"][-2]["text"] == "第一段"
     assert not b["chat"] and c.data["jobs"][-1]["status"] == "stopped"
     assert "迟到" not in c.store.path.read_text()
+
+
+def test_missing_group_models_keep_partial_replies_and_aside_target(bot, monkeypatch):
+    c = bot.controller()
+    first, admin = c.current, bot.store.new_bot("B")
+    c.data["bots"] = [first, admin]
+    c.data["rooms"].append(dict(id="g", members=[first["id"], admin["id"]], adminId=admin["id"]))
+    checks = []
+
+    def resolve(member):
+        checks.append(member["id"])
+        if member.get("modelKey") != "working":
+            raise ValueError("缺少模型")
+        return {"模型名称": "working"}
+
+    monkeypatch.setattr(bot.model, "resolve", resolve)
+    monkeypatch.setattr(c.api, "models", lambda: [{"key": "working"}])
+    query = "drifox.modelSetup"
+    assert c.api.invoke(query, {"id": "g"}) == {"botId": first["id"], "models": []}
+    assert checks == [first["id"]]
+    admin["modelKey"] = "removed"
+    assert not c.api.invoke(query, {"id": "g"})["models"]
+    first["modelKey"] = "working"
+    assert c.api.invoke(query, {"id": "g"}) is None
+    assert c.api.invoke(query, {"id": "g", "content": "@B 只请你回复"}) == {
+        "botId": admin["id"],
+        "models": [{"key": "working"}],
+    }
+    assert c.api.invoke(query, {"id": "g", "aside": True}) == {
+        "botId": admin["id"],
+        "models": [{"key": "working"}],
+    }
+    assert not c.data["jobs"]
 
 
 @pytest.mark.parametrize("mode", ["parallel", "serial"])
@@ -406,6 +475,11 @@ def test_openai_sse(bot, qtbot, monkeypatch, tmp_path):
             assert "bash" in {t["function"]["name"] for t in requests[0]["tools"]}
             release.set()
             qtbot.waitUntil(lambda: not c.active)
+            assert c.current["chat"][-1]["text"] == "流式回复"
+            # 用真实序列化和本地 SSE 传输确认仅对话请求没有携带工具定义。
+            c.api.invoke("team.private.send", dict(botId=key, content="仅对话检查", noTools=True))
+            qtbot.waitUntil(lambda: not c.active)
+            assert len(requests) == 3 and not requests[-1].get("tools")
             assert c.current["chat"][-1]["text"] == "流式回复"
         finally:
             release.set()
@@ -1295,8 +1369,9 @@ def test_registered_skill_pack_and_project(bot, qtbot, monkeypatch, tmp_path, sk
     path = tmp_path / "guide"
     path.mkdir()
     write_text_keep_eol(path / "skill.md", "---\nname: guide\n---\n项目约定 A")
-    registry = ContributionRegistry.get_instance()
-    monkeypatch.setattr(registry, "_data", {})
+    # 独立的注册表同时隔离技能源与其快照，避免后续测试读到项目里的 guide。
+    registry = ContributionRegistry()
+    monkeypatch.setattr(ContributionRegistry, "get_instance", staticmethod(lambda: registry))
     registry.register_skill_source(
         "demo", "project", lambda wd: [dict(name="guide", path=str(wd / "guide"), source="project", auto_enable=True)]
     )
@@ -1531,6 +1606,69 @@ def test_file_wait_without_worker_opens_bot_creator(bot, qtbot):
 
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_file_wait_uses_selected_bot_and_shows_its_workspace(bot, qtbot, tmp_path):
+    c = bot.controller()
+    c.api.invoke("team.bot.save", dict(name="编辑", workDir=str(tmp_path)))
+    c.api.invoke("team.bot.save", dict(name="验收"))
+    worker = next(b for b in c.data["bots"] if b["name"] == "验收")
+    c.select(worker)
+    chat = bot.webview.Chat()
+    qtbot.addWidget(chat)
+    chat.resize(730, 680)
+    chat.show()
+    wait_web(qtbot, chat)
+
+    def js(code):
+        return evaluate(qtbot, chat, "const target=root.querySelector('[aria-label^=执行条件任务]');" + code)
+
+    js("root.getElementById('dri-schedule').click();return true")
+    qtbot.waitUntil(lambda: bool(js("return !!target")))
+    assert js("target.closest('details').open=true;return target.value") == worker["id"]
+    assert "固定目录" in js("return target.form.textContent")
+    assert not js("return !!target.form.querySelector('button[type=submit]')")
+    js("target.selectedIndex=0;target.dispatchEvent(new Event('change'));return true")
+    assert str(tmp_path) in js("return target.form.textContent")
+    assert js("return !!target.form.querySelector('button[type=submit]')")
+    js("""target.selectedIndex=1;target.dispatchEvent(new Event('change'));
+        target.form.querySelector('button').click();return true""")
+    qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('.pi-settings[open] #bot-form #bot-work-dir')")))
+    assert js("return root.getElementById('bot-id').value") == worker["id"]
+    assert not c.data["schedules"]
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+@pytest.mark.parametrize("custom", ["", "  周末出行  "])
+def test_new_schedule_title_preview_and_override(bot, qtbot, custom):
+    c = bot.controller()
+    chat = bot.webview.Chat()
+    qtbot.addWidget(chat)
+    chat.resize(730, 640)
+    chat.show()
+    wait_web(qtbot, chat)
+
+    def js(code):
+        return evaluate(qtbot, chat, "const form=root.querySelector('.dri-schedule-editor form');" + code)
+
+    js("root.getElementById('dri-schedule').click();return true")
+    qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('.dri-schedule-header button')")))
+    js("root.querySelector('.dri-schedule-header button').click();return true")
+    qtbot.waitUntil(lambda: bool(js("return !!form")))
+    assert js("return !form.querySelector('input').required")
+    js(f"form.querySelector('input').value={json.dumps(custom)};return true")
+    js("""const prompt=form.querySelector('textarea');
+        prompt.value='  \\n  整理展馆开放时间  \\n按距离排序';
+        prompt.dispatchEvent(new Event('input',{bubbles:true}));
+        form.querySelector('.dri-schedule-times button').click();return true""")
+    assert js("return form.querySelector('input').placeholder") == "自动取名 · 整理展馆开放时间"
+    assert js("return form.querySelector('input').value") == custom
+    js("form.querySelector('button[type=submit]').click();return true")
+    qtbot.waitUntil(lambda: bool(c.data["schedules"]))
+    task = c.data["schedules"][0]
+    assert task["title"] == (custom.strip() or "整理展馆开放时间")
+    assert task["prompt"].endswith("按距离排序")
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 def test_schedule_from_group_draft(bot, qtbot):
     c = bot.controller()
     c.api.invoke("team.bot.save", dict(name="编辑"))
@@ -1581,10 +1719,15 @@ def test_schedule_from_group_draft(bot, qtbot):
         form.querySelector('button[type=submit]').click();return true""")
     qtbot.waitUntil(lambda: bool(c.data["schedules"]))
     task = c.data["schedules"][0]
+    assert task["title"] == "整理周报"
     assert task["targetId"] == room["id"] and task["prompt"] == "整理周报" and task["when"]["kind"] == "every"
-    qtbot.waitUntil(lambda: bool(js("""return Array.from(root.querySelectorAll('.feature-card')).some(
+    qtbot.waitUntil(
+        lambda: bool(
+            js("""return Array.from(root.querySelectorAll('.feature-card')).some(
         card => card.textContent.includes('发送给 群聊 · 评审') && card.textContent.includes('下次执行')
-    )""")))
+    )""")
+        )
+    )
 
 
 def test_bot_theme_migration(bot):
@@ -1836,6 +1979,180 @@ def test_composer_drag_selection(bot, qtbot):
     for kind in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
         QApplication.sendEvent(view, QKeyEvent(kind, Qt.Key.Key_X, Qt.KeyboardModifier.NoModifier, "x"))
     qtbot.waitUntil(lambda: js("return t.value") == "一二三四五六七八x文字测试")
+
+
+def test_terminal_grant_per_member_and_turn(bot, qtbot, monkeypatch, tmp_path):
+    c = bot.controller()
+    a, b = c.current, bot.store.new_bot("B")
+    c.data["bots"].append(b)
+    for member in (a, b):
+        member.update(workDir=str(tmp_path), hostTools=["bash", "list"])
+    group = dict(id="g", name="G", log=[], members=[a["id"], b["id"]], adminId=a["id"], replyMode="everyone")
+    c.data["rooms"].append(group)
+    calls = {"Chief": ["list"] + ["bash"] * 5, "B": ["bash"]}
+    results = {}
+
+    def stream(config, messages, *rest):
+        name = config["模型名称"]
+        outputs = [m["content"] for m in messages if m["role"] == "tool"]
+        i = len(outputs)
+        if i == len(calls[name]):
+            results[name] = outputs
+            yield StreamEvent("content_delta", text="完成")
+            return
+        tool = calls[name][i]
+        args = dict(path=".") if tool == "list" else dict(command=f"echo probe-{i}", description="检查环境")
+        yield StreamEvent("tool_call_done", tool_call_id=str(i), name=tool, arguments=json.dumps(args))
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    assert c.start(group, "查找资料")
+    prompts = []
+    while c.active:
+        qtbot.waitUntil(lambda: bool(c.pending.get("g")) or not c.active)
+        if c.active:
+            req = c.pending["g"][0]
+            prompts.append((req["bot"], req["name"]))
+            c.answer("g", req, "terminal-task" if req["name"] == "bash" else "read-task")
+    assert sorted(prompts) == [("B", "bash"), ("Chief", "bash"), ("Chief", "list")]
+    assert "probe-0" in results["B"][0]
+    assert all(f"probe-{i}" in results["Chief"][i] for i in range(1, 6))
+    assert c.start(group, "@B 继续")
+    qtbot.waitUntil(lambda: bool(c.pending.get("g")) or not c.active)
+    assert c.pending["g"][0]["name"] == "bash"
+    c.stop("g")
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_terminal_buttons_and_disabled_batch(bot, qtbot, monkeypatch, tmp_path):
+    c = bot.controller()
+    b = c.current
+    b.update(workDir=str(tmp_path), hostTools=["bash", "list"])
+    marker = tmp_path / "keep.txt"
+    marker.write_bytes(b"keep")
+    results = []
+
+    def stream(config, messages, tools, *rest):
+        if messages[-1]["role"] == "user":
+            for i, command in enumerate(("echo first", "echo second", "rm keep.txt", "echo last")):
+                args = dict(command=command, description="测试终端审批")
+                yield StreamEvent(
+                    "tool_call_done", tool_call_id=str(i), index=i, name="bash", arguments=json.dumps(args)
+                )
+        elif messages[-1]["tool_call_id"] == "3":
+            results.extend(m["content"] for m in messages if m["role"] == "tool")
+            assert {s["function"]["name"] for s in tools} == {"list"}
+            yield StreamEvent("tool_call_done", tool_call_id="4", name="list", arguments='{"path":"."}')
+        else:
+            results.append(messages[-1]["content"])
+            yield StreamEvent("content_delta", text="改用文件工具完成")
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    chat = bot.webview.Chat()
+    qtbot.addWidget(chat)
+    chat.resize(480, 540)
+    chat.show()
+    wait_web(qtbot, chat)
+    assert c.start(b, "测试终端授权")
+    qtbot.waitUntil(lambda: chat.approval is not None)
+    panel = chat.approval
+    assert panel.terminal.isVisible() and panel.read.isHidden()
+    assert panel.terminal_off.isVisible() and panel.once.isVisible()
+    assert chat.width() == 480
+    chat.sync_approval()
+    assert chat.approval is panel
+    with pytest.raises(ValueError):
+        c.api.invoke("team.question.answer", dict(id=panel.request["id"], text="terminal-task"))
+    panel.terminal.click()
+    qtbot.waitUntil(lambda: chat.approval is not None)
+    panel = chat.approval
+    assert "rm keep.txt" in panel.detail.toPlainText()
+    assert panel.terminal.isHidden() and panel.terminal_off.isVisible()
+    panel.decide("terminal-task")
+    assert chat.approval is panel
+    panel.terminal_off.click()
+    qtbot.waitUntil(lambda: chat.approval is not None)
+    panel = chat.approval
+    assert panel.request["name"] == "list" and panel.read.isVisible()
+    assert panel.terminal.isHidden() and panel.terminal_off.isHidden()
+    panel.read.click()
+    qtbot.waitUntil(lambda: not c.active)
+    assert "first" in results[0] and "second" in results[1]
+    assert all("停用终端" in text for text in results[2:4])
+    assert marker.name in results[4] and marker.read_bytes() == b"keep"
+    assert b["chat"][-1]["text"] == "改用文件工具完成"
+
+
+def test_terminal_policy_rechecked_for_each_command(bot, qtbot, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    ht = bot.api.hosttools
+    c = bot.controller()
+    b = c.current
+    b.update(workDir=str(tmp_path), hostTools=["bash"])
+    toggles = {}
+    settings = SimpleNamespace(
+        tool_toggles=SimpleNamespace(value=toggles),
+        tool_permission_policy=SimpleNamespace(value={}),
+        tool_off_behavior=SimpleNamespace(value="ask"),
+    )
+    monkeypatch.setattr(ht, "base_settings", lambda: settings)
+    verdict = "allow"
+
+    def check(name, args, *, workdir):
+        assert name == "bash" and workdir == tmp_path.resolve()
+        return verdict
+
+    monkeypatch.setattr(ht, "sandbox", SimpleNamespace(sandbox_check_tool=check, is_delete_command=lambda cmd: False))
+    outputs = []
+
+    def stream(config, messages, *rest):
+        nonlocal verdict
+        if messages[-1]["role"] == "tool":
+            outputs.append(messages[-1]["content"])
+        i = len(outputs)
+        if i == 4:
+            yield StreamEvent("content_delta", text="结束")
+            return
+        verdict = ["allow", "confirm", "deny", "allow"][i]
+        toggles["bash"] = i != 3
+        args = dict(command=f"echo probe-{i}", description="测试")
+        yield StreamEvent("tool_call_done", tool_call_id=str(i), name="bash", arguments=json.dumps(args))
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    key = b["id"]
+    assert c.start(b, "检查授权")
+    for index, policy in [(0, "allow"), (1, "confirm"), (3, "confirm")]:
+        qtbot.waitUntil(lambda: bool(c.pending.get(key)) or not c.active)
+        req = c.pending[key][0]
+        assert f"probe-{index}" in req["detail"] and req["terminal"] == policy
+        c.answer(key, req, "terminal-task" if index == 0 else False)
+    qtbot.waitUntil(lambda: not c.active)
+    assert "probe-0" in outputs[0] and "拒绝" in outputs[1] and "拦截" in outputs[2] and "拒绝" in outputs[3]
+
+
+def test_terminal_denial_survives_new_description_and_grant(bot, qtbot, monkeypatch, tmp_path):
+    c = bot.controller()
+    b = c.current
+    b.update(workDir=str(tmp_path), hostTools=["bash"])
+
+    def stream(config, messages, *rest):
+        if messages[-1]["role"] == "user":
+            for i, command in enumerate(("echo denied", "echo allowed", "echo denied")):
+                args = dict(command=command, description=f"说明 {i}")
+                yield StreamEvent(
+                    "tool_call_done", tool_call_id=str(i), index=i, name="bash", arguments=json.dumps(args)
+                )
+        else:
+            yield StreamEvent("content_delta", text=messages[-1]["content"])
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    key = b["id"]
+    assert c.start(b, "检查拒绝记录")
+    for decision in (False, "terminal-task"):
+        qtbot.waitUntil(lambda: bool(c.pending.get(key)))
+        c.answer(key, c.pending[key][0], decision)
+    qtbot.waitUntil(lambda: not c.active)
+    assert "已跳过重复请求" in b["chat"][-1]["text"]
 
 
 def test_read_grant_bounds(bot, tmp_path, monkeypatch):
@@ -2502,3 +2819,350 @@ def test_web_reference_shares_only_confirmed_excerpt(bot, qtbot, monkeypatch):
     assert c.start(c.current, "再核对")
     qtbot.waitUntil(lambda: not c.active)
     assert "交付物正文" in histories[-1] and "已更新的原文" not in histories[-1]
+
+
+def review_room(bot):
+    c = bot.controller()
+    people = [c.current, *(bot.store.new_bot(name) for name in ("文档", "分析", "核查"))]
+    c.data["bots"] = people
+    ids = [b["id"] for b in people]
+    room = dict(
+        id="g", name="方案讨论", log=[], members=ids, adminId=ids[0], replyMode="admin", executionMode="parallel"
+    )
+    c.data["rooms"].append(room)
+    c.select(room)
+    return room
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_review_starter_needs_material_and_never_uses_tools(bot, qtbot, monkeypatch):
+    c = bot.controller()
+    room = review_room(bot)
+    chat = bot.webview.Chat()
+    qtbot.addWidget(chat)
+    chat.resize(510, 590)
+    chat.show()
+    wait_web(qtbot, chat)
+    calls = []
+
+    def stream(cfg, messages, tools, *args):
+        calls.append((cfg["模型名称"], messages, tools))
+        yield StreamEvent("content_delta", text="风险与建议")
+
+    def js(code):
+        return evaluate(
+            qtbot, chat, "const input=root.getElementById('content'),send=root.getElementById('submit');" + code
+        )
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    js("root.querySelector('.dri-starters button').click();return true")
+    prefix = js("return input.value")
+    assert prefix.startswith("@all ") and js("return send.disabled")
+    js("root.querySelector('.dri-starters button').click();root.getElementById('send').requestSubmit();return true")
+    assert js("return input.value") == prefix
+    assert js("return root.querySelector('.dri-material:not([hidden])').textContent.includes('方案')")
+    with pytest.raises(ValueError, match="方案"):
+        c.api.invoke("team.group.send", dict(roomId="g", content=prefix))
+    assert not c.data["jobs"] and not calls and not room["log"]
+    js("""input.value="下周试运行两天";input.dispatchEvent(new Event('input'));
+        root.querySelector('.dri-starters button').click();return true""")
+    assert js("return input.value") == prefix + "下周试运行两天"
+    assert js("return !send.disabled && root.querySelector('.dri-material').textContent.includes('不调用工具')")
+    js("send.click();return true")
+    qtbot.waitUntil(lambda: len(calls) == 4 and not c.active)
+    assert all(not tools and "下周试运行两天" in messages[-1]["content"] for _, messages, tools in calls)
+    assert all("hostTools" not in b for b in c.members(room))
+    assert c.start(room, "@文档 请查看项目")
+    qtbot.waitUntil(lambda: not c.active)
+    assert len(calls) == 5 and calls[-1][2]
+
+
+@pytest.mark.parametrize("mode", ["parallel", "serial"])
+def test_direct_recovery_reuses_only_settled_replies(bot, qtbot, monkeypatch, mode):
+    c = bot.controller()
+    room = review_room(bot)
+    room["executionMode"] = mode
+    calls = []
+    histories = []
+    phase = 0
+
+    def stream(cfg, messages, *rest):
+        name = cfg["模型名称"]
+        calls.append(name)
+        histories.append(json.dumps(messages, ensure_ascii=False))
+        if (phase == 0 and name == "文档") or (phase < 2 and name == "核查"):
+            yield StreamEvent("content_delta", text="未完成的草稿")
+            raise ValueError("模拟中断")
+        yield StreamEvent("content_delta", text=name + "交回")
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    assert c.start(room, "@all 核查本次方案")
+    qtbot.waitUntil(lambda: not c.active)
+    assert len(calls) == 4
+    first = c.data["jobs"][-1]
+    room["log"].append(bot.store.line("User", "无关任务"))
+    invoke = c.api.invoke
+    check = dict(action="inspect", jobId=first["id"])
+    members = room["members"]
+    room["members"] = members[:-1]
+    assert not invoke("team.recovery", check)["canContinue"]
+    room["members"] = members
+    room["executionMode"] = "parallel" if mode == "serial" else "serial"
+    assert not invoke("team.recovery", check)["canContinue"]
+    room["executionMode"] = mode
+    for phase, missing in [(1, ["文档", "核查"]), (2, ["核查"])]:
+        job = c.data["jobs"][-1]
+        report = invoke("team.recovery", dict(action="inspect", jobId=job["id"]))
+        assert report["resumeMembers"] == missing
+        assert report["resumeCount"] == len(missing) and report["canContinue"]
+        start = len(calls)
+        invoke("team.recovery", dict(action="continue", jobId=job["id"], confirm=True))
+        qtbot.waitUntil(lambda: not c.active)
+        assert sorted(calls[start:]) == sorted(missing)
+        if mode == "serial" and phase == 1:
+            assert "分析交回" not in histories[start]
+            assert "分析交回" in histories[start + 1] and "文档交回" in histories[start + 1]
+        for history in histories[start:]:
+            assert "无关任务" not in history and "未完成的草稿" not in history and "核查本次方案" in history
+    assert c.data["jobs"][-1]["status"] == "completed" and first["dismissed"]
+    assert not any(row.get("kind") == "summary" for row in room["log"])
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_one_message_chat_only_draft_and_retry(bot, qtbot, monkeypatch):
+    c = bot.controller()
+    room = review_room(bot)
+    chat = bot.webview.Chat()
+    qtbot.addWidget(chat)
+    chat.resize(360, 540)
+    chat.show()
+    wait_web(qtbot, chat)
+    calls = []
+
+    def stream(cfg, messages, tools, *args):
+        calls.append((cfg["模型名称"], bool(tools)))
+        if cfg["模型名称"] == "文档" and len(calls) <= 4:
+            raise ValueError("模拟中断")
+        yield StreamEvent("content_delta", text="已收到")
+
+    def js(code):
+        return evaluate(
+            qtbot,
+            chat,
+            """const input=root.getElementById('content'),mode=root.getElementById('dri-chat-only'),
+                send=root.getElementById('submit');"""
+            + code,
+        )
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    assert js("return !!mode && !mode.hidden")
+    js("""input.value="@all 一起讨论";input.dispatchEvent(new Event('input'));mode.click();return true""")
+    assert js("return mode.getAttribute('aria-pressed')==='true' && send.getBoundingClientRect().right<=innerWidth")
+    c.select(c.data["bots"][1])
+    qtbot.waitUntil(lambda: js("return !input.value && mode.getAttribute('aria-pressed')==='false'"))
+    c.select(room)
+    qtbot.waitUntil(lambda: js("return !!input.value && mode.getAttribute('aria-pressed')==='true'"))
+    js("send.click();return true")
+    qtbot.waitUntil(lambda: len(calls) == 4 and not c.active)
+    assert not any(has_tools for _, has_tools in calls)
+    assert js("return mode.getAttribute('aria-pressed')==='false'")
+    job = c.data["jobs"][-1]
+    assert job["noTools"] and job["status"] == "error"
+    c.api.invoke("team.recovery", dict(action="continue", jobId=job["id"], confirm=True))
+    qtbot.waitUntil(lambda: not c.active)
+    assert calls[4:] == [("文档", False)]
+    qtbot.waitUntil(lambda: js("return send.dataset.action==='send' && !root.querySelector('.dri-system button')"))
+    js("""input.value="@文档 正常任务";input.dispatchEvent(new Event('input'));send.click();return true""")
+    qtbot.waitUntil(lambda: len(calls) == 6 and not c.active)
+    assert calls[-1] == ("文档", True)
+
+
+def test_parallel_approval_refresh_and_writes(bot, monkeypatch):
+    from queue import SimpleQueue
+    from types import SimpleNamespace
+
+    c = bot.controller()
+    room = review_room(bot)
+    user = bot.store.line("User", "@all 检查")
+    room["log"].append(user)
+    job = dict(userId=user["id"], toolCalls=0, status="running")
+    queue = SimpleQueue()
+    c.active["g"] = SimpleNamespace(job=job, events=queue)
+    c.pending["g"] = []
+    writes, changes = [], []
+    c.changed.connect(lambda: changes.append(len(c.pending["g"])))
+    monkeypatch.setattr(c.store, "save", lambda: writes.append(True))
+    try:
+        for member in c.members(room):
+            row = bot.store.line(member["name"], "", botId=member["id"])
+            queue.put(("begin", row))
+            queue.put(("tool", row["id"], "list"))
+            queue.put(("ask", dict(name="list", botId=member["id"], done=threading.Event())))
+        c.drain()
+        assert changes == [4] and len(writes) == 1
+        for req in list(c.pending["g"]):
+            c.answer("g", req, False)
+            assert req["done"].is_set() and req["answer"] is False
+        assert changes == [4, 3, 2, 1, 0] and len(writes) == 1
+    finally:
+        c.active.clear()
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_old_empty_review_repair_with_attachment(bot, qtbot, monkeypatch, tmp_path):
+    from PyQt5.QtWidgets import QFileDialog
+
+    c = bot.controller()
+    room = review_room(bot)
+    msg = bot.store.line("User", bot.api.presets.REVIEW_PROMPT)
+    room["log"].extend(
+        [
+            msg,
+            bot.store.line("核查", "旧回复不能当作材料", botId=room["members"][3]),
+            bot.store.line("System", "已停止生成", recoveryId="old"),
+        ]
+    )
+    old = dict(
+        id="old",
+        task=msg["text"],
+        at=msg["at"],
+        status="stopped",
+        targetId="g",
+        roomId="g",
+        botId=room["adminId"],
+        userId=msg["id"],
+        persisted=True,
+        toolCalls=7,
+    )
+    c.data["jobs"].append(old)
+    chat = bot.webview.Chat()
+    qtbot.addWidget(chat)
+    chat.resize(335, 580)
+    chat.show()
+    wait_web(qtbot, chat)
+    calls = []
+
+    def stream(cfg, messages, tools, *args):
+        calls.append((json.dumps(messages, ensure_ascii=False), tools))
+        yield StreamEvent("content_delta", text="完成评审")
+
+    def js(code):
+        return evaluate(
+            qtbot,
+            chat,
+            """const input=root.getElementById('content'),send=root.getElementById('submit');
+            const refill=Array.from(root.querySelectorAll('button')).find(b=>b.textContent==='补充方案');"""
+            + code,
+        )
+
+    file = tmp_path / "plan.txt"
+    file.write_bytes(b"trial for two days")
+    monkeypatch.setattr(QFileDialog, "getOpenFileNames", lambda *args: ([str(file)], ""))
+    monkeypatch.setattr(bot.model, "stream", stream)
+    js("root.querySelector('.dri-system button').click();return true")
+    qtbot.waitUntil(lambda: js("return !!refill"))
+    assert not js("return !!root.querySelector('[data-recovery]')")
+    with pytest.raises(ValueError):
+        c.api.invoke("team.recovery", dict(action="retry", jobId="old", confirm=True))
+    js("refill.click();return true")
+    qtbot.waitUntil(lambda: js("return input.value.trim().startsWith('@all ') && send.disabled"))
+    assert not calls
+    js("root.querySelector('.dri-material button').click();return true")
+    qtbot.waitUntil(lambda: js("return !send.disabled && !root.getElementById('attachments-draft').hidden"))
+    js("send.click();return true")
+    qtbot.waitUntil(lambda: len(calls) == 4 and not c.active)
+    assert all("trial for two days" in text and "旧回复" not in text and not tools for text, tools in calls)
+    assert room["log"][0] is msg
+
+
+def test_review_uses_only_submitted_material(bot, qtbot, monkeypatch):
+    c = bot.controller()
+    room = review_room(bot)
+    room["log"].append(bot.store.line("User", "之前的草案"))
+    for member in c.members(room):
+        c.data["memories"]["bot:" + member["id"]] = [dict(text="旧偏好", scope="own")]
+    calls = []
+
+    def stream(cfg, messages, tools, *args):
+        calls.append((json.dumps(messages, ensure_ascii=False), tools))
+        yield StreamEvent("content_delta", text="已收到")
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    presets = bot.api.presets
+    for template in presets.MATERIAL_PROMPTS:
+        with pytest.raises(ValueError, match="请先补充"):
+            c.start(room, template + "：  ", refs=[dict(text=" ")])
+    prompt = presets.REVIEW_PROMPT
+    assert c.start(room, prompt, refs=[dict(text="确认引用的新草案")])
+    qtbot.waitUntil(lambda: not c.active)
+    assert len(calls) == 4
+    for history, tools in calls:
+        assert "确认引用的新草案" in history and not tools
+        assert "旧偏好" not in history and "之前的草案" not in history
+    path = c.store.home / "attachments" / "sample.bin"
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(bytes([255, 0, 1]))
+    assert c.start(room, prompt, files=[dict(name=path.name, path=str(path))])
+    qtbot.waitUntil(lambda: not c.active)
+    assert len(calls) == 4 and "评审附件" in c.data["jobs"][-1]["error"]
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_switch_running_group_to_chat_only(bot, qtbot, monkeypatch, tmp_path):
+    c = bot.controller()
+    room = review_room(bot)
+    room["workDir"] = str(tmp_path)
+    for member in c.members(room):
+        member.update(hostTools=["bash", "list"])
+    chat = bot.webview.Chat()
+    qtbot.addWidget(chat)
+    chat.resize(480, 540)
+    chat.show()
+    wait_web(qtbot, chat)
+    delayed = threading.Event()
+    calls = []
+    results = []
+
+    def stream(cfg, messages, tools, *args):
+        name = cfg["模型名称"]
+        calls.append((name, bool(tools)))
+        if not tools:
+            results.append([r["content"] for r in messages if r["role"] == "tool"])
+            yield StreamEvent("content_delta", text="根据已有材料回复")
+            return
+        if name == "核查":
+            delayed.wait(5)
+        for i in range(2):
+            yield StreamEvent(
+                "tool_call_done",
+                tool_call_id=str(i),
+                index=i,
+                name="bash",
+                arguments=json.dumps(dict(command="echo blocked", description="测试命令")),
+            )
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    assert c.start(room, "@all 讨论")
+    try:
+        qtbot.waitUntil(lambda: len(c.pending.get("g", [])) == 3 and len(calls) == 4)
+        panel = chat.approval
+        requests = c.pending["g"][:]
+        assert panel.chat_only.isVisible() and chat.width() == 480
+        panel.chat_only.click()
+        assert not c.pending["g"] and chat.approval is None
+        assert all(req["done"].is_set() and req["answer"] is False for req in requests)
+    finally:
+        delayed.set()
+    qtbot.waitUntil(lambda: not c.active)
+    assert len(calls) == 8 and len(results) == 4
+    assert all(len(outputs) == 2 and all("blocked" not in o for o in outputs) for outputs in results)
+    job = c.data["jobs"][-1]
+    assert job["noTools"] and job["status"] == "completed"
+    events = [e for m in room["log"] for e in m.get("toolEvents", [])]
+    assert len(events) == 8 and all(e["status"] == "cancelled" for e in events)
+    report = c.api.invoke("team.recovery", dict(action="receipt", jobId=job["id"]))
+    assert report["tools"] == [dict(name="bash", calls=8, failures=0, cancelled=8)]
+    assert c.start(room, "@文档 下一轮")
+    qtbot.waitUntil(lambda: bool(c.pending.get("g")))
+    assert calls[-1] == ("文档", True)
+    c.stop("g")

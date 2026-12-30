@@ -15,7 +15,6 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 import orjson as json
@@ -25,7 +24,12 @@ from ...dependencies import dispatch
 from . import events as ev
 
 if TYPE_CHECKING:
-    from .chat_session import ChatSession
+    from .. import ToolExecutor
+    from ..engines.ui import ChatEngine
+    from ..hooks.hook_manager import HookManager
+    from .agent import AgentManager
+    from .chat_session import ChatSession, SessionManager
+    from .memory_manager import MemoryManagerCore
 
 # Auto-compact 防重复触发冷却（秒）
 _AUTO_COMPACT_COOLDOWN = 30.0
@@ -63,8 +67,6 @@ def get_session_storage():
     from ...dependencies import active_storage
 
     return active_storage()
-
-
 
 
 def reload_global_hooks(path: str) -> None:
@@ -1154,10 +1156,8 @@ class ChatBackend:
             _hm = self._history_manager
             _sm = self._session_manager
             if _hm is not None and _sm is not None and hasattr(_hm, "release_messages_except"):
-                def _on_evict(_sid: str) -> None:
-                    active = {s.session_id for s in _sm.sessions}
-                    _hm.release_messages_except(active)
-                _sm.set_on_evict(_on_evict)
+                # 热更新后仍从当前的历史管理器取得释放函数，避免保留旧版绑定方法。
+                _sm.set_history_release(lambda active: _hm.release_messages_except(active))
         except Exception as e:
             logger.warning(f"[ChatBackend] 注入 evict 释放回调失败（跳过）: {e}")
 
@@ -1259,7 +1259,8 @@ class ChatBackend:
             except Exception:
                 pass
             from ...dependencies import lsp_manager
-            get_lsp_manager = lsp_manager.get_lsp_manager  # noqa: F401
+
+            _ = lsp_manager.get_lsp_manager
         except Exception as e:
             logger.warning(f"[ChatBackend] LSP import 预热失败（非致命）: {e}")
 
@@ -2256,7 +2257,7 @@ class ChatBackend:
                 target=self._drain_runner_session_persists,
                 args=(history_manager,),
                 name="drifox-session-persist",
-                daemon=True,
+                daemon=False,
             )
             thread.start()
         except Exception as exc:  # noqa: BLE001 - thread creation failure falls back to the original path
@@ -2500,8 +2501,6 @@ class ChatBackend:
         ``session_id`` 非空时事件归属该会话（每会话 runner 引擎）；空时沿用窗口
         当前流的 ``_service_session``（旧每窗口引擎兼容路径）。
         """
-        from .service import ConversationService
-
         svc = self._service_instance()
         if svc is None:
             return

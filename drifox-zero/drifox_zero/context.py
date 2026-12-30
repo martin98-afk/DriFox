@@ -10,7 +10,7 @@ from types import FunctionType
 from typing import TYPE_CHECKING, Any, cast
 
 from .capabilities import catalog
-from .capabilities.pool import CapabilityDenied, CapabilityPool, _ServiceView, _guard_call
+from .capabilities.pool import CapabilityDenied, CapabilityPool, _guard_call, _ServiceView
 from .capabilities.registry import CapabilityRegistry
 from .capabilities.scope import PluginScope, TrialSetups
 
@@ -66,6 +66,86 @@ class _Registration(TrialSetups):
             }
             effects = detach_inactive(registry, (), entries)
         refresh_services(registry, effects, withdrawing=True)
+
+
+class _EventListener:
+    """每个订阅只保存一份状态，退订和旧快照共享同一个失效标记。"""
+
+    __slots__ = ("lock", "listeners", "scope", "event", "callback", "prepend", "remove_once", "removed")
+
+    def __init__(self, registry, scope, event, callback, prepend):
+        self.lock = registry._lock
+        self.listeners = registry._listeners
+        self.scope = scope
+        self.event = event
+        self.callback = callback
+        self.prepend = prepend
+        self.remove_once: Callable | None = None
+        self.removed = False
+
+    def subscribe(self):
+        with self.lock:
+            self.subscribe_locked()
+
+    def subscribe_locked(self):
+        if self.scope.closed or self.removed:
+            return
+        listeners = self.listeners
+        handlers = listeners.get(self.event)
+        if self.prepend:
+            if not isinstance(handlers, OrderedDict):
+                handlers = listeners[self.event] = OrderedDict(handlers or {})
+            handlers[self] = self
+            handlers.move_to_end(self, last=False)
+            return
+        if handlers is None:
+            handlers = listeners[self.event] = {}
+        handlers[self] = self
+
+    def unsubscribe(self):
+        with self.lock:
+            self.removed = True
+            # 试载期间还未发布，及时放掉排队的绑定方法和回调引用。
+            if (pending := self.scope.pending_setups) is not None:
+                pending.pop(self.subscribe, None)
+            listeners = self.listeners
+            if handlers := listeners.get(self.event):
+                handlers.pop(self, None)
+                if not handlers:
+                    listeners.pop(self.event, None)
+        # 旧分发快照可能跨越异步等待，退订后不再让它持有插件回调。
+        self.callback = None
+        self.remove_once = None
+
+    def take(self):
+        with self.lock:
+            return self.claim()
+
+    def claim(self):
+        if self.scope.closed or self.removed:
+            return None
+        callback = self.callback
+        if self.remove_once is not None:
+            self.remove_once()
+        return callback
+
+
+def _dispatch_cascade(handlers, params, finish):
+    # 模块级递归避免闭包自引用，让事件参数在链结束时即可释放。
+    for listener in handlers:
+        if (fn := listener.take()) is None:
+            continue
+        called = False
+
+        def proceed():
+            nonlocal called
+            if called:
+                raise RuntimeError("不能重复调用下一层")
+            called = True
+            return _dispatch_cascade(handlers, params, finish)
+
+        return fn(*params, proceed)
+    return finish()
 
 
 class Context:
@@ -315,33 +395,29 @@ class Context:
     def _view(self, ids: Iterable[str], *, lookup: bool = False) -> CapabilityPool:
         if self._pool is not None:
             return self._pool
-        with self.registry._lock:
-            # 独立引擎的短依赖链按需取值。长清单、应用开放能力和受限分支沿用共享索引。
-            if (
-                isinstance(ids, tuple)
-                and 0 < len(ids) <= 4
-                and not self.registry.UNGATED
-                and all(cid.startswith("service.") for cid in ids)
-            ):
-                # 单项查找只保留最近的服务视图，不缓存原始实现。清单入口走上面的受限池。
-                if lookup and len(ids) == 1 and self.surface != "runtime":
+        registry, scope = self.registry, self._scope
+        with registry._lock:
+            # 单项查找复用最近的受限视图。已命中的服务 ID 无需再枚举或判定前缀。
+            if isinstance(ids, tuple) and not registry.UNGATED and 0 < len(ids) <= 4:
+                if lookup and len(ids) == 1 and scope.surface != "runtime":
                     cid = ids[0]
                     recent = self._last_service
                     if recent is not None and recent[0] == cid:
                         cached = recent[1]
-                        if (
-                            cached._grant is self._scope.grant
-                            and cached._surface_version == self.registry._surface_versions.get(self.surface, 0)
+                        if cached._grant is scope.grant and cached._surface_version == registry._surface_versions.get(
+                            scope.surface, 0
                         ):
-                            self.registry._ensure_open()
+                            registry._ensure_open()
                             return cached
-                    pool = _ServiceView.from_services(self.registry, self._scope, ids)
-                    entry = pool._providers.get(cid)
-                    if entry is not None and entry.publication is not None:
-                        self._last_service = (cid, pool)
-                    return pool
-                return _ServiceView.from_services(self.registry, self._scope, ids)
-            return self.registry._build_pool_locked(self.surface, None, self.name, ids, False, self._scope)
+                    if cid.startswith("service."):
+                        pool = _ServiceView.from_services(registry, scope, ids)
+                        entry = pool._providers.get(cid)
+                        if entry is not None and entry.publication is not None:
+                            self._last_service = (cid, pool)
+                        return pool
+                elif all(cid.startswith("service.") for cid in ids):
+                    return _ServiceView.from_services(registry, scope, ids)
+            return registry._build_pool_locked(self.surface, None, self.name, ids, False, scope)
 
     def get(self, key: str, default: Any = None) -> Any:
         cid = self._id(key)
@@ -451,12 +527,19 @@ class Context:
 
                 if child._pool is not None and child._scope.pending_setups is not None:
                     child._absent = tuple(cid for cid, binding in bindings if binding is None)
-                child._bound = {
-                    # 显式带上本上下文插件身份；不依赖内层服务包装器已注入的调用者。
-                    cid: _guard_call(ready[cid], check, published=True, caller=scope.plugin)
-                    for cid, binding in bindings
-                    if binding is not None and binding.publication is not None
-                }
+                bound = {}
+                for cid, binding in bindings:
+                    if binding is None or binding.publication is None:
+                        continue
+                    action = ready[cid]
+                    guarded = _guard_call(action, check, published=True, caller=scope.plugin)
+                    if binding.direct:
+                        from .capabilities.direct import inject as inject_direct
+
+                        with self.registry._lock:
+                            guarded = inject_direct(action, guarded, scope)
+                    bound[cid] = guarded
+                child._bound = bound
             child._ready = ready if self._pool is not None else None
             try:
                 with child._registration() as batch:
@@ -509,59 +592,17 @@ class Context:
     def on(self, event: str, callback: Callable, *, once: bool = False, prepend: bool = False) -> Callable:
         if not callable(callback):
             raise TypeError("事件监听器必须可调用")
-        listeners = self.registry._listeners
-        lock = self.registry._lock
-        scope = self._scope
-        token = object()
-
-        def subscribe():
-            with lock:
-                if self.closed or removed:
-                    return
-                handlers = listeners.get(event)
-                # 普通事件仍用 dict。只在首次前插时升级，后续前插与退订均无需复制整表。
-                if prepend:
-                    if not isinstance(handlers, OrderedDict):
-                        handlers = listeners[event] = OrderedDict(handlers or {})
-                    handlers[token] = take
-                    handlers.move_to_end(token, last=False)
-                else:
-                    if handlers is None:
-                        handlers = listeners[event] = {}
-                    handlers[token] = take
-
-        def unsubscribe():
-            nonlocal removed
-            with lock:
-                removed = True
-                if handlers := listeners.get(event):
-                    handlers.pop(token, None)
-                    if not handlers:
-                        listeners.pop(event, None)
-
-        def claim():
-            # take 只通过已提交的监听表发布。退订在同一把锁下标记失效，旧快照也能观察到。
-            if scope.closed or removed:
-                return None
+        listener = _EventListener(self.registry, self._scope, event, callback, prepend)
+        with self.registry._lock:
+            remove = self.on_dispose(listener.unsubscribe)
             if once:
-                remove()
-            return callback
-
-        def take(locked=False):
-            if locked:
-                return claim()
-            with lock:
-                return claim()
-
-        with lock:
-            removed = False
-            remove = self.on_dispose(unsubscribe)
+                listener.remove_once = remove
             # 试载和嵌套挂载期间，旧实例仍是唯一可以接收事件的一代。
             pending = self._scope.pending_setups
             if pending is None:
-                subscribe()
+                listener.subscribe_locked()
             else:
-                pending[subscribe] = None
+                pending[listener.subscribe] = None
         return remove
 
     def once(self, event: str, callback: Callable, *, prepend: bool = False) -> Callable:
@@ -571,7 +612,8 @@ class Context:
         if self.closed:
             raise RuntimeError("所属插件已卸载")
         with self.registry._lock:
-            return tuple(self.registry._listeners.get(event, {}).values())
+            handlers = self.registry._listeners.get(event)
+            return tuple(handlers.values()) if handlers else ()
 
     def emit(self, event: str, *args, **kwargs) -> list:
         # 只有一个订阅时，快照和认领只需一次加锁。回调仍在锁外运行，允许重入和卸载。
@@ -583,8 +625,7 @@ class Context:
             if not handlers:
                 return []
             if len(handlers) == 1:
-                take = next(iter(handlers.values()))
-                fn = take(True)  # 已持有注册表锁
+                fn = next(iter(handlers.values())).claim()  # 已持有注册表锁
                 pending = None
             else:
                 pending = tuple(handlers.values())
@@ -594,28 +635,32 @@ class Context:
             return [fn(*args, **kwargs) if kwargs else fn(*args)]
         # 前一个回调可以移除后一个，因此不能提前认领整批。
         if kwargs:
-            return [fn(*args, **kwargs) if (fn := take()) is not None else None for take in pending]
-        return [fn(*args) if (fn := take()) is not None else None for take in pending]
+            return [fn(*args, **kwargs) if (fn := listener.take()) is not None else None for listener in pending]
+        return [fn(*args) if (fn := listener.take()) is not None else None for listener in pending]
 
     async def emit_async(self, event: str, *args, **kwargs) -> list:
         """并发执行全部监听器。收齐所有结果后按登记顺序返回，失败时统一报告。"""
+        if not (listeners := self._listeners(event)):
+            return []
         import asyncio
 
-        async def dispatch(take):
-            fn = take()
+        async def dispatch(listener):
+            fn = listener.take()
             value = fn(*args, **kwargs) if fn is not None else None
             # 使用单元素元组区分正常返回的异常对象与实际抛出的异常。
             return (await value if inspect.isawaitable(value) else value,)
 
-        outcomes = await asyncio.gather(*(dispatch(take) for take in self._listeners(event)), return_exceptions=True)
+        outcomes = await asyncio.gather(
+            *(dispatch(listener) for listener in listeners), return_exceptions=True
+        )
         if errors := [result for result in outcomes if isinstance(result, BaseException)]:
             raise BaseExceptionGroup(f"事件 {event} 分发失败", errors)
         return [result[0] for result in outcomes if isinstance(result, tuple)]
 
     def bail(self, event: str, *args, **kwargs):
         """按顺序查询，首个非 None 值即为结果，包括 False 和 0。"""
-        for take in self._listeners(event):
-            if (fn := take()) is not None:
+        for listener in self._listeners(event):
+            if (fn := listener.take()) is not None:
                 result = fn(*args, **kwargs)
                 if inspect.isawaitable(result):
                     if inspect.iscoroutine(result):
@@ -625,8 +670,8 @@ class Context:
                     return result
 
     async def bail_async(self, event: str, *args, **kwargs):
-        for take in self._listeners(event):
-            if (fn := take()) is not None:
+        for listener in self._listeners(event):
+            if (fn := listener.take()) is not None:
                 result = fn(*args, **kwargs)
                 if inspect.isawaitable(result):
                     result = await result
@@ -637,25 +682,10 @@ class Context:
         """最后一个参数是终点函数，每个监听器可以决定是否继续。异步链由调用方 await。"""
         if not args or not callable(args[-1]):
             raise TypeError("cascade 需要终点函数")
-        params, finish = args[:-1], args[-1]
-        handlers = iter(self._listeners(event))
-
-        def dispatch():
-            called = False
-
-            def proceed():
-                nonlocal called
-                if called:
-                    raise RuntimeError("不能重复调用下一层")
-                called = True
-                return dispatch()
-
-            for take in handlers:
-                if (fn := take()) is not None:
-                    return fn(*params, proceed)
-            return finish()
-
-        return dispatch()
+        listeners = self._listeners(event)
+        if not listeners:
+            return args[-1]()
+        return _dispatch_cascade(iter(listeners), args[:-1], args[-1])
 
     def plugin(self, plugin, config=_UNSET, *, name: str | None = None, inject=None, optional=()) -> Fork:
         """挂载函数或具有 apply 方法的对象。返回只控制这一挂载实例的句柄。"""

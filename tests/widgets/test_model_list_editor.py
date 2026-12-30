@@ -526,6 +526,12 @@ class TestEditorCandidates:
         assert "shared" not in got, "已在主列表的必须排除"
         assert "in-main" not in got
 
+    def test_refresh_candidates_uses_main_and_fetched_versions(self, editor):
+        editor.set_models(["gpt-6"])
+        editor.set_candidate_models(["gpt-4", "gpt-5-2025-08-07", "team/gpt-4"])
+        editor.refresh_candidates(fetched_models=["gpt-5"])
+        assert editor.get_candidate_models() == ["gpt-5", "team/gpt-4"]
+
     def test_refresh_candidates_follows_provider_switch(self, editor, monkeypatch):
         """切服务商 → 候选区跟随（不同服务商取不同词典）"""
         import plugins.foundation.constants as constants

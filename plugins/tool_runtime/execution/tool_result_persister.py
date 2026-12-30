@@ -23,9 +23,11 @@ import hashlib
 import json as stdjson
 import re
 import time
+from collections import deque
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from dataclasses import dataclass, field
 from typing import Any, Dict, List, Tuple
 
 import orjson
@@ -57,6 +59,7 @@ _FAILURE_PERSIST_LIMIT = 50_000
 #   _FAILURE_PERSIST_LIMIT    失败结果兜底（本函数新增，不随用户配置变）
 #   _HARD_PERSIST_LIMIT       单条绝对上限（凌驾于一切豁免之上）
 
+
 def needs_persist(
     content_len: int,
     success: bool,
@@ -81,6 +84,7 @@ def needs_persist(
         return content_len > failure_limit
     return content_len > single_threshold
 
+
 def is_command_failure(result: Dict[str, Any]) -> bool:
     content = result.get("content")
     return (
@@ -90,17 +94,46 @@ def is_command_failure(result: Dict[str, Any]) -> bool:
     )
 
 
+# 与 str.splitlines() 同口径，包括 CRLF、独立 CR 和 Unicode 分隔符。
+_LINE_SEPARATORS = r"\n\r\v\f\x1c-\x1e\x85\u2028\u2029"
+_LINE_BREAK = re.compile(rf"\r\n|[{_LINE_SEPARATORS}]")
+# 一次搜索整段日志，避免逐行创建字符串和执行正则。E 后的空白不能跨行。
+_DIAGNOSTIC = re.compile(
+    rf"(?=[aeft])(?:(?<=[{_LINE_SEPARATORS}])(?:E[^\S{_LINE_SEPARATORS}]|FAILED\b|ERROR\b|Traceback\b)"
+    r"|\b(?:AssertionError|error CS\d+|error\[E\d+\]))",
+    re.I,
+)
+
+
 def _command_failure_preview(content: str, file_path: str) -> str:
-    lines = content.splitlines()
-    # 末尾通常有测试汇总；首个错误附近通常有断言、具体值或编译器定位。
-    diagnostic = re.compile(r"^(?:E\s+|FAILED\b|ERROR\b|Traceback\b)|\b(?:AssertionError|error CS\d+|error\[E\d+\])", re.I)
-    selected = next((i for i in range(1, len(lines)) if diagnostic.search(lines[i])), None)
+    first = _LINE_BREAK.search(content)
+    header = content[: first.start()] if first else content
     middle = ""
-    if selected is not None:
-        middle = "\n".join(lines[max(1, selected - 2):selected + 7])[:1100]
-    tail = "\n".join(line[-1000:] for line in lines[-12:])[-1000:]
+    if first and (error := _DIAGNOSTIC.search(content, first.end())):
+        # 从出错行前两行起，保留到出错行后六行；不重复第一行的命令状态。
+        recent = deque(_LINE_BREAK.finditer(content, 0, error.start()), maxlen=3)
+        start = recent[0].end()
+        # 合并 CRLF 最多把长度减半，只在有边界的片段上拆行。
+        rows = content[start : start + 2202].splitlines()
+        middle = "\n".join(rows[: len(recent) + 6])[:1100]
+    tail = "\n".join(content[-2002:].splitlines()[-12:])[-1000:]
     excerpt = "\n".join(part for part in (middle if middle not in tail else "", tail) if part)
-    return f"<persisted-output>\n{lines[0]}\n完整日志（用 read 分段读取）：{file_path}\n{excerpt}\n</persisted-output>"
+    return f"<persisted-output>\n{header}\n完整日志（用 read 分段读取）：{file_path}\n{excerpt}\n</persisted-output>"
+
+
+_WRAP_WIDTH = 100
+_CHUNK_CHARS = 640 * _WRAP_WIDTH
+
+
+def _payload_chunks(content: str, wrap: bool) -> Iterator[bytes]:
+    """按字符分块，保持原有每 100 字符换行、末尾无额外换行和孤立代理项替换规则。"""
+    for start in range(0, len(content), _CHUNK_CHARS):
+        chunk = content[start : start + _CHUNK_CHARS]
+        if wrap:
+            if start:
+                yield b"\n"
+            chunk = "\n".join(chunk[i : i + _WRAP_WIDTH] for i in range(0, len(chunk), _WRAP_WIDTH))
+        yield chunk.encode("utf-8", errors="replace")
 
 
 def _load_skip_tools() -> frozenset:
@@ -253,9 +286,7 @@ class ToolResultPersister:
             #    适用范围：完整链路上 SKIP_TOOLS 已由 tool_offload.apply 的 indices
             #    前置排除（同源集合，实测 same set），此处的绕过只在直接调 process
             #    的路径（测试/脚本/其他调用方）生效；保留是为了表达「>200K 优先于名单」。
-            forced = content_len > _HARD_PERSIST_LIMIT or (
-                success is False and content_len > _FAILURE_PERSIST_LIMIT
-            )
+            forced = content_len > _HARD_PERSIST_LIMIT or (success is False and content_len > _FAILURE_PERSIST_LIMIT)
             if not forced:
                 # 3/4/5) 跳过工具 / 空内容 / 非 bash 格式的失败结果
                 if name in SKIP_TOOLS or content_len == 0:
@@ -267,9 +298,7 @@ class ToolResultPersister:
 
             tc_id = r.get("tool_call_id", "")
             # 已冻结的结果复用路径和预览。
-            if tc_id in self._frozen or needs_persist(
-                content_len, success, single_threshold, hit_cf
-            ):
+            if tc_id in self._frozen or needs_persist(content_len, success, single_threshold, hit_cf):
                 try:
                     persisted_path = self._frozen.get(tc_id) or self._persist(r, content)
                 except Exception as e:
@@ -351,7 +380,7 @@ class ToolResultPersister:
     # ============== 私有方法 ==============
 
     @staticmethod
-    def _try_format_content(content: str, wrap_width: int = 100) -> str:
+    def _try_format_content(content: str, wrap_width: int = _WRAP_WIDTH) -> str:
         """
         尝试格式化内容以提高 LLM 可读性。
 
@@ -366,7 +395,7 @@ class ToolResultPersister:
             try:
                 parsed = orjson.loads(content.strip())
                 return orjson.dumps(parsed, option=orjson.OPT_INDENT_2).decode("utf-8")
-            except (orjson.JSONDecodeError, TypeError, ValueError):
+            except orjson.JSONDecodeError, TypeError, ValueError:
                 pass
 
         # 2) 非 JSON 超长单行 -> 强制换行
@@ -392,12 +421,22 @@ class ToolResultPersister:
         tc_id = r.get("tool_call_id", "unknown")
         name = r.get("name", "unknown")
 
-        # 写入前格式化: 如果内容是 JSON, prettify 为多行格式
-        formatted = content if original else self._try_format_content(content)
-
-        # 用格式化后的内容计算 hash
-        payload = formatted.encode("utf-8", errors="replace")
-        content_hash = hashlib.sha256(payload).hexdigest()[:16]
+        # 大段日志、原文和无换行输出按块编码。先计算原有文件名，重复结果无需再次写盘。
+        if len(content) > _CHUNK_CHARS and (original or not _JSON_PREFIX.match(content)):
+            wrap = not original and "\n" not in content
+            formatted_chars = len(content) + ((len(content) - 1) // _WRAP_WIDTH if wrap else 0)
+            was_formatted = wrap
+            digest = hashlib.sha256()
+            for chunk in _payload_chunks(content, wrap):
+                digest.update(chunk)
+            content_hash = digest.hexdigest()[:16]
+            payload = _payload_chunks(content, wrap)
+        else:
+            formatted = content if original else self._try_format_content(content)
+            formatted_chars = len(formatted)
+            was_formatted = formatted != content
+            payload = formatted.encode("utf-8", errors="replace")
+            content_hash = hashlib.sha256(payload).hexdigest()[:16]
         ts = int(time.time() * 1000)
         # 同一结果在恢复/重试后仍生成相同引用；调用 ID 来自供应商，不直接用作路径。
         call_hash = hashlib.sha256(str(tc_id).encode()).hexdigest()[:16]
@@ -416,8 +455,8 @@ class ToolResultPersister:
             "tool_name": name,
             "arguments": _clip_meta_args(r.get("arguments", {})),
             "original_chars": len(content),
-            "formatted_chars": len(formatted),
-            "was_formatted": formatted != content,
+            "formatted_chars": formatted_chars,
+            "was_formatted": was_formatted,
             "saved_at": ts,
             "session_id": self._session_id,
         }
@@ -425,9 +464,12 @@ class ToolResultPersister:
         return str(file_path.resolve())
 
     @staticmethod
-    def _write_atomic(path: Path, data: bytes) -> None:
+    def _write_atomic(path: Path, data: bytes | Iterable[bytes]) -> None:
         with NamedTemporaryFile(dir=path.parent, delete_on_close=False) as tmp:
-            tmp.write(data)
+            if isinstance(data, bytes):
+                tmp.write(data)
+            else:
+                tmp.writelines(data)
             tmp.close()
             Path(tmp.name).replace(path)
 
@@ -447,7 +489,7 @@ class ToolResultPersister:
 
         try:
             parsed = orjson.loads(content.strip())
-        except (orjson.JSONDecodeError, TypeError, ValueError):
+        except orjson.JSONDecodeError, TypeError, ValueError:
             return ""
 
         # 收集结构信息
@@ -532,4 +574,3 @@ class ToolResultPersister:
             )
 
         return block
-

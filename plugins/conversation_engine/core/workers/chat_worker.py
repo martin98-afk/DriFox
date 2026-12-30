@@ -4,6 +4,7 @@ Chat Worker - OpenAI 对话执行器
 """
 
 from collections import Counter
+from functools import lru_cache
 
 import concurrent.futures
 import gc
@@ -353,6 +354,79 @@ def compress_data_uri(data_uri: str, max_bytes: int = 5 * 1024 * 1024) -> str:
     return image_utils.compress_data_uri(data_uri, max_bytes)
 
 
+class _VisionBatch:
+    """按压缩后的编码长度保留最长前缀。第一张始终保留，超限后只计省略数。"""
+
+    _IMAGE_LIMIT = 5 * 1024 * 1024
+    _TOTAL_LIMIT = 8 * 1024 * 1024
+
+    def __init__(self) -> None:
+        self.uris: list[str] = []
+        self.omitted = 0
+        self.compressed = 0
+        self._size = 0
+
+    def _accept(self, size: int) -> bool:
+        if self.omitted or (self.uris and self._size + size > self._TOTAL_LIMIT):
+            self.omitted += 1
+            return False
+        self._size += size
+        return True
+
+    def _add_compressed(self, uri: str) -> None:
+        self.compressed += 1
+        if self._accept(len(uri) - uri.index(",") - 1):
+            self.uris.append(uri)
+
+    def add_encoded(self, mime: str, data: str) -> None:
+        if self.omitted:
+            self.omitted += 1
+            return
+        if type(data) is str and "," not in mime:
+            if len(data) > self._IMAGE_LIMIT:
+                from ...dependencies import image_utils
+
+                compressed = image_utils.compress_image_payload(mime, data)
+                if compressed is not None:
+                    self._add_compressed(compressed)
+                    return
+            if self._accept(len(data)):
+                self.uris.append(f"data:{mime};base64,{data}")
+            return
+
+        uri = f"data:{mime};base64,{data}"
+        size = len(uri) - uri.index(",") - 1
+        if size > self._IMAGE_LIMIT:
+            compressed = compress_data_uri(uri)
+            if compressed != uri:
+                self._add_compressed(compressed)
+                return
+        if self._accept(size):
+            self.uris.append(uri)
+
+    def add_file(self, path: str, mime: str) -> None:
+        import base64
+
+        # 仍核对可读性，读失败的路径不计入省略数。一次只持有一张原图。
+        with open(path, "rb") as stream:
+            if self.omitted:
+                while stream.read(128 * 1024):
+                    pass
+                self.omitted += 1
+                return
+            raw = stream.read()
+        size = ((len(raw) + 2) // 3) * 4
+        if size > self._IMAGE_LIMIT:
+            from ...dependencies import image_utils
+
+            compressed = image_utils.compress_image_bytes(raw)
+            if compressed is not None:
+                self._add_compressed(compressed)
+                return
+        if self._accept(size):
+            self.uris.append(f"data:{mime};base64," + base64.b64encode(raw).decode("ascii"))
+
+
 def _build_deny_message(reason: str) -> str:
     """构造工具被拒绝时的结果文案（模型侧可见）
 
@@ -364,13 +438,6 @@ def _build_deny_message(reason: str) -> str:
     if reason:
         msg += f". User feedback: {reason}"
     return msg
-
-
-# [PERF] tool_call args 规范化 memo（候选 6）：循环检测路径对同一 args 串
-# 反复 loads+dumps（大 JSON 10KB 级有感）。规范化是确定性纯函数，按
-# args 原串 memo 安全。上限 256 条，超限整表清空（防大串膨胀，放弃精细淘汰）。
-_TOOL_ARGS_NORM_CACHE: Dict[str, str] = {}
-_TOOL_ARGS_NORM_CACHE_MAX = 256
 
 
 def _normalize_json_whitespace(s: str) -> str:
@@ -385,6 +452,13 @@ def _normalize_json_whitespace(s: str) -> str:
     except Exception:
         # 退化：去掉所有空白（包括换行/制表）
         return re.sub(r"\s+", "", s)
+
+
+@lru_cache(maxsize=256)
+def _cached_tool_part(name: str, args: str, single: bool) -> str:
+    # 单调用只缓存最终签名，多调用仍需按完整字符串排序。
+    part = f"{name}|{_normalize_json_whitespace(args)}"
+    return hashlib.sha256(part.encode("utf-8")).hexdigest() if single else part
 
 
 def _build_token_usage(last_usage: Dict[str, Any], cache_stats=None) -> Dict[str, Any]:
@@ -1211,13 +1285,15 @@ class OpenAIChatWorker(dispatch.Worker):
                     # 除临时状态，避免覆盖生产者写入的附件或元数据。
                     for existing_item in target:
                         if message_key(existing_item) == key and existing_item.get("_interject_pending") is True:
-                            pending_to_clear.append(existing_item)
+                            pending_to_clear.append((existing_item, msg))
                             break
                     continue
                 target.append(msg)
                 if key is not None:
                     existing_keys.add(key)
-        for message in pending_to_clear:
+        for message, injected in pending_to_clear:
+            if "_session_snapshots" in injected:
+                message["_session_snapshots"] = injected["_session_snapshots"]
             message.pop("_interject_pending", None)
 
     def _append_injected_messages_transactional(
@@ -1441,7 +1517,12 @@ class OpenAIChatWorker(dispatch.Worker):
         if strategy := self.__dict__.get("_runtime_strategy"):
             strategy.invalidate()
         # 必须在任何降级 return 之前剥净：无 hook_manager 时消息直接原样注入。
+        from ..context.session_reference import ReferencedContext, reference_ids
+
         pending_ctx = msg.pop("_interject_pending_ctx", None) or {}
+        if refs := msg.get("_session_refs"):
+            pending_ctx["pending_session_refs"] = reference_ids(refs)
+            msg["_session_snapshots"] = {}
         import os
 
         from ..conversation.backend import _make_hook_message
@@ -1511,6 +1592,8 @@ class OpenAIChatWorker(dispatch.Worker):
                     for r in results:
                         if r.success and r.output and r.add_to_context:
                             out.append(_make_hook_message(event_name, r.output, r.status_message))
+                            if refs and event_name == "PreUserMessage" and isinstance(r.output, ReferencedContext):
+                                msg["_session_snapshots"].update(r.output.snapshots)
                 except Exception as e:
                     logger.debug(f"[Interject] {event_name} hook 触发失败: {e}")
         except Exception as e:
@@ -2055,6 +2138,11 @@ class OpenAIChatWorker(dispatch.Worker):
         except Exception:
             return None
 
+    @property
+    def pending_delivery_chars(self) -> int:
+        """只报告等待交付核验的正文字数，不对外提供候选稿或思考过程。"""
+        return self._chunks_total_len if self.__dict__.get("_hold_delivery") else 0
+
     def _emit_with_callback(self, signal_name: str, signal, *args) -> None:
         """发射信号并尝试直接回调（已废弃，推荐使用 _emit_via_event_bus）
 
@@ -2570,22 +2658,13 @@ class OpenAIChatWorker(dispatch.Worker):
         if len(recent_assistants) < threshold:
             return None
 
-        # 计算每个 assistant 消息的签名：sorted([(name, normalized_args)]) 的 sha256
-        signatures = []
-        for msg in recent_assistants:
-            sig = OpenAIChatWorker._compute_tool_call_signature(msg.get("tool_calls") or [])
-            signatures.append(sig)
-
-        # 检查最近 threshold 轮是否完全一致
-        if len(set(signatures)) == 1:
-            tool_calls = recent_assistants[0].get("tool_calls") or []
-            return {
-                "rounds": threshold,
-                "signature": signatures[0],
-                "tool_calls": tool_calls,
-            }
-
-        return None
+        # 保留轮数不足时零计算的路径，出现不同签名即可排除循环。
+        tool_calls = recent_assistants[0]["tool_calls"]
+        signature = OpenAIChatWorker._compute_tool_call_signature(tool_calls)
+        for msg in recent_assistants[1:]:
+            if OpenAIChatWorker._compute_tool_call_signature(msg["tool_calls"]) != signature:
+                return None
+        return {"rounds": threshold, "signature": signature, "tool_calls": tool_calls}
 
     @staticmethod
     def _compute_tool_call_signature(tool_calls: List[Dict]) -> str:
@@ -2597,26 +2676,30 @@ class OpenAIChatWorker(dispatch.Worker):
         - 去除 JSON token（`{}` `,` `:` `"`）周围的装饰性空格
         - 但保留字符串 value 内部的空格（如 "hello world"）
 
-        [PERF] 规范化走模块级 memo（候选 6）：同一 args 串重复签名计算
-        直接复用缓存，json.loads+dumps 仅首次执行。
+        短参数按最近使用顺序淘汰，长参数不进入全局缓存。
         """
         parts = []
+        single = len(tool_calls) == 1
         for tc in tool_calls:
             func = tc.get("function") or {}
             name = (func.get("name") or "").strip()
             raw = func.get("arguments") or ""
             args = raw.strip() if isinstance(raw, str) else stdjson.dumps(raw, sort_keys=True, default=str)
-            cached = _TOOL_ARGS_NORM_CACHE.get(args)
-            if cached is None:
-                cached = _normalize_json_whitespace(args)
-                if len(args) <= 8192:
-                    if len(_TOOL_ARGS_NORM_CACHE) >= _TOOL_ARGS_NORM_CACHE_MAX:
-                        _TOOL_ARGS_NORM_CACHE.clear()
-                    _TOOL_ARGS_NORM_CACHE[args] = cached
-            parts.append(f"{name}|{cached}")
+            if len(args) <= 8192 and len(name) <= 256:
+                part = _cached_tool_part(name, args, single)
+                if single:
+                    return part
+            else:
+                part = f"{name}|{_normalize_json_whitespace(args)}"
+            parts.append(part)
         parts.sort()
-        canonical = "\n".join(parts)
-        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        # 逐项编码，避免同时持有整批拼接文本及其 UTF-8 副本。
+        digest = hashlib.sha256()
+        for i, part in enumerate(parts):
+            if i:
+                digest.update(b"\n")
+            digest.update(part.encode("utf-8"))
+        return digest.hexdigest()
 
     # [A34] _truncate_repetitive_tool_calls 已拆除：用户裁决「主程序不对上下文
     # 做任何操作」，重复轮次自动裁剪（含插入终止提示）随静默清理路径一并退场；
@@ -3077,7 +3160,6 @@ class OpenAIChatWorker(dispatch.Worker):
                 if msg.get("role") == "assistant":
                     break
                 if msg.get("_handoff_received") and msg.get("_hook_event") == "SessionStart":
-                    event = {"kind": "handoff"}
                     event = {"kind": "handoff"}
                     handoff_content = handoff_content_from_message(msg)
                     if handoff_content:
@@ -4369,10 +4451,7 @@ class OpenAIChatWorker(dispatch.Worker):
                                 msg["content"] = existing + _nv_hint
             return False
 
-        # ---- 收集所有可注入的图片 data_uri ----
-        import base64
-
-        data_uris = []
+        batch = _VisionBatch()
 
         for r in tool_results:
             if not isinstance(r, dict) or not r.get("success"):
@@ -4383,7 +4462,7 @@ class OpenAIChatWorker(dispatch.Worker):
             images = tools_results.as_image_list(r.get("image_data"))
             if images:
                 for img in images:
-                    data_uris.append(f"data:{img.get('mime') or 'image/png'};base64,{img['data']}")
+                    batch.add_encoded(str(img.get("mime") or "image/png"), img["data"])
                 logger.debug(f"[Vision] {tool_name} 图片注入(协议B): {len(images)} 张")
                 continue
 
@@ -4416,8 +4495,6 @@ class OpenAIChatWorker(dispatch.Worker):
                             img_path = m.group(1)
             if img_path and os.path.isfile(img_path):
                 try:
-                    with open(img_path, "rb") as f:
-                        img_data = base64.b64encode(f.read()).decode("utf-8")
                     ext = os.path.splitext(img_path)[1].lower()
                     mime_map = {
                         ".png": "image/png",
@@ -4428,38 +4505,16 @@ class OpenAIChatWorker(dispatch.Worker):
                         ".bmp": "image/bmp",
                     }
                     mime = mime_map.get(ext, "image/png")
-                    data_uris.append(f"data:{mime};base64,{img_data}")
+                    batch.add_file(img_path, mime)
                 except Exception as e:
                     logger.warning(f"[Vision] Failed to read screenshot {img_path}: {e}")
 
+        data_uris = batch.uris
         if not data_uris:
             return False
-
-        # ---- 图片大小检查：超过 5MB 的自动压缩，防止 API 400 (media exceeds size limit) ----
-        # 根因：4K 屏截图 PNG 可达 5-12MB，base64 后 7-16MB，超过 MiniMax 等 API 的 10MB 限制。
-        # PyInstaller 环境下因缺少 PIL 等可选库，PNG 略大，更易触发。
-        compressed_count = 0
-        for i, du in enumerate(data_uris):
-            b64_part = du.split(",", 1)[1] if "," in du else ""
-            if len(b64_part) > 5 * 1024 * 1024:  # 5MB 阈值（留余量给 API 10MB 限制）
-                compressed = compress_data_uri(du)
-                if compressed != du:
-                    data_uris[i] = compressed
-                    compressed_count += 1
-        if compressed_count:
-            logger.info(f"[Vision] 已压缩 {compressed_count}/{len(data_uris)} 张图片以避免 API 大小限制")
-
-        # 总量预算：多图（如 bili_frames 6 帧）叠加会超 API 10MB 限制。
-        # 逐张压完仍超限时丢末尾，并在提示文本写明省略数，避免模型幻觉「看到了全部」。
-        _VISION_TOTAL_BUDGET = 8 * 1024 * 1024
-        omitted = 0
-
-        def _b64_len(du: str) -> int:
-            return len(du.split(",", 1)[1]) if "," in du else 0
-
-        while len(data_uris) > 1 and sum(_b64_len(d) for d in data_uris) > _VISION_TOTAL_BUDGET:
-            data_uris.pop()
-            omitted += 1
+        omitted = batch.omitted
+        if batch.compressed:
+            logger.info(f"[Vision] 已压缩 {batch.compressed}/{len(data_uris) + omitted} 张图片以避免 API 大小限制")
         if omitted:
             logger.info(f"[Vision] 总量超预算，已省略末尾 {omitted} 张图片")
 
@@ -6788,11 +6843,21 @@ class OpenAIChatWorker(dispatch.Worker):
             )
 
     def _handle_error(self, error):
+        # SDK 本身可能在构建类型时失败。此时不能依赖它分派异常，否则独立会话会等到超时。
+        try:
+            _OE = _get_openai_errors()
+        except Exception as exc:
+            logger.warning(f"[ChatWorker] 模型客户端异常类型加载失败: {type(exc).__name__}")
+            self._emit_with_callback(
+                "error_occurred",
+                self.error_occurred,
+                "模型客户端初始化失败，请完整退出并重新打开 DriFox 后重试。",
+            )
+            return
+
         fail_status = self._classify_error_for_health(error)
         if fail_status:
             self._report_health(fail_status)
-
-        _OE = _get_openai_errors()
 
         error_msg = str(error)
 
@@ -7025,8 +7090,7 @@ def _compact_process_heap():
     MainThreadWatchdog 抓到 5 次，最长 695ms（且回收过程顺带析构了 httpx
     client，见 ``_close_http_client``）。
 
-    改走 memory_governor 的节流版：默认只收年轻代（毫秒级），全代按
-    「次数 ≥8 且距上次 ≥120s」节流。每轮对话都付一次 stop-the-world 不值。
+    清理时仅请求部分回收，全代回收由解释器自动调度，避免在收尾时强制扫描整个堆。
 
     T11：移除 Windows HeapCompact / Linux malloc_trim（T10 实测 HeapCompact
     在 Python 3.14 下必抛 access violation，纯属无效开销）。

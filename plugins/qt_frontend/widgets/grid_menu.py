@@ -4,7 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from PyQt5.QtCore import QRect, QRectF, QSize, Qt, QVariantAnimation
-from PyQt5.QtGui import QFont, QIcon, QPainter, QPen
+from PyQt5.QtGui import QCursor, QFont, QIcon, QPainter, QPen
 from PyQt5.QtWidgets import QFrame, QGridLayout, QPushButton, QScrollArea, QToolButton, QWidget
 
 from ..utils.design_tokens import (
@@ -41,6 +41,7 @@ class _GridCell(QToolButton):
         self._close_button = None
         self.entry = None
         self.keyboard = False
+        self._key_tint = False
         self.setFont(menu._cell_font)
         self.setObjectName("pluginGridCell" if self._stacked else "pageGridCell")
         self.setToolButtonStyle(Qt.ToolButtonTextUnderIcon if self._stacked else Qt.ToolButtonTextBesideIcon)
@@ -53,16 +54,15 @@ class _GridCell(QToolButton):
             self.setContextMenuPolicy(Qt.NoContextMenu)
             self.installEventFilter(menu)
 
-    def bind(self, entry, width, current, keyboard):
-        if (
-            self.entry is entry
-            and self.width() == width
-            and self.property("current") == current
-            and self.keyboard == keyboard
-        ):
+    def bind(self, entry, width, current):
+        if self.entry is entry and self.width() == width and self.property("current") == current:
             return
-        self.keyboard = keyboard
         if self.entry is not entry:
+            # 关掉中间页时下一页留在同一格，不会再收到 Enter，底色应接续。
+            if self._menu._hover_cell is self and self.visibleRegion().contains(self.mapFromGlobal(QCursor.pos())):
+                self.keyboard = self._key_tint = False
+            else:
+                self._reset_feedback()
             # 按住后滚动复用格子，松手不能触发新条目。
             self.setDown(False)
             if self._close_button:
@@ -105,6 +105,24 @@ class _GridCell(QToolButton):
         self._level = value
         self.update()
 
+    def _reset_feedback(self):
+        if self._motion is not None:
+            self._motion.stop()
+        self._level = 0.0
+        self.keyboard = False
+        self._key_tint = False
+
+    def set_keyboard(self, active):
+        if self.keyboard == active:
+            return
+        # 焦点框随方向键立即移动，底色与鼠标共用一次可折返的过渡。
+        self.keyboard = active
+        highlighted = active or self._menu._hover_cell is self
+        if highlighted:
+            self._key_tint = active
+        self._hover(float(highlighted))
+        self.update()
+
     def _hover(self, target):
         if self._motion is None and target and Animations.motion_enabled():
             self._motion = QVariantAnimation(self)
@@ -113,7 +131,7 @@ class _GridCell(QToolButton):
             self._motion,
             self._level,
             target,
-            duration=Animations.HOVER_MS,
+            duration=round(Animations.HOVER_MS * abs(target - self._level)),
             curve=Animations.EASE_HOVER,
             epsilon=1 / 255,
         ):
@@ -123,16 +141,17 @@ class _GridCell(QToolButton):
         if handler := install_hover_tooltip(self):
             handler.eventFilter(self, event)
         super().enterEvent(event)
-        self._hover(1.0)
+        self._menu._set_hover_cell(self)
 
     def leaveEvent(self, event):
         super().leaveEvent(event)
-        self._hover(0.0)
+        if self._menu._hover_cell is self:
+            self._menu._set_hover_cell(None)
 
     def hideEvent(self, event):
-        if self._motion is not None:
-            self._motion.stop()
-        self._level = 0.0
+        if self._menu._hover_cell is self:
+            self._menu._hover_cell = None
+        self._reset_feedback()
         super().hideEvent(event)
 
     def paintEvent(self, event):
@@ -155,9 +174,9 @@ class _GridCell(QToolButton):
             painter.setFont(font)
         if self._level or self.isDown() or self.keyboard:
             tint = qcolor_from_token(Colors.HOVER_BG)
-            if self.keyboard or self.isDown():
+            if self._key_tint or self.isDown():
                 tint = qcolor_from_token(Colors.TEXT_ACCENT)
-                tint.setAlpha(40 if self.isDown() else 22)
+                tint.setAlpha(40 if self.isDown() else round(22 * self._level))
             else:
                 tint.setAlphaF(tint.alphaF() * self._level)
             if self.keyboard:
@@ -190,6 +209,7 @@ class GridMenu(RoundedMenu):
         self._limit = max(self.CELL_H, limit)
         self._index = next((i for i, entry in enumerate(entries) if entry.key == current), -1)
         self._keyboard = False
+        self._hover_cell = None
         self._cells = []
         self._start = 0
         self._fallback_icon = get_icon("工具")
@@ -197,10 +217,7 @@ class GridMenu(RoundedMenu):
         self._cell_font = get_unified_font()
         self._cell_font.setPixelSize(scale_font_size(12 if stacked else 11))
         self._content = QWidget()
-        grid = self._grid = QGridLayout(self._content)
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setSpacing(self.GAP)
-        grid.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        self._grid = None
         self._step = self.CELL_H + self.GAP
         self._visible_rows = (self._limit + self.GAP) // self._step
         self._area = None
@@ -224,7 +241,7 @@ class GridMenu(RoundedMenu):
         return area
 
     def _size_grid(self, columns, width):
-        if getattr(self, "_cols", columns) != columns:
+        if self._grid is not None and self._cols != columns:
             for slot, cell in enumerate(self._cells):
                 self._grid.addWidget(cell, slot // columns, slot % columns)
         self._cols = columns
@@ -236,6 +253,11 @@ class GridMenu(RoundedMenu):
         count = len(self._entries)
         # 常用的小型插件菜单保留每个按钮的身份，滚动时无需换绑提示和右键目标。
         self._capacity = count if self._stacked and count <= 24 else min(count, (visible + 3) * columns)
+        if self._grid is None and not self._cells and self._capacity == count:
+            grid = self._grid = QGridLayout(self._content)
+            grid.setContentsMargins(0, 0, 0, 0)
+            grid.setSpacing(self.GAP)
+            grid.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         self._content.setFixedHeight(height)
         offset = 0
         if self._area is not None:
@@ -249,18 +271,25 @@ class GridMenu(RoundedMenu):
         last = max(0, len(self._entries) - self._capacity)
         start = min(first, (last + self._cols - 1) // self._cols * self._cols)
         if not force and start == self._start:
+            self._sync_hover()
             return
+        # 固定行高的大网格按条目绝对位置摆放。跨行时只把离开缓冲区的格子
+        # 转到另一端，重叠行连同图标、提示和位置保持不动。
+        delta = start - self._start
         self._start = start
-        self._grid.setContentsMargins(0, start // self._cols * self._step, 0, 0)
+        if not force and abs(delta) < self._capacity:
+            self._cells = self._cells[delta:] + self._cells[:delta]
         while len(self._cells) > self._capacity:
             cell = self._cells.pop()
-            self._grid.removeWidget(cell)
+            if self._grid is not None:
+                self._grid.removeWidget(cell)
             cell.hide()
             cell.deleteLater()
         for slot in range(self._capacity):
             if slot == len(self._cells):
                 self._cells.append(_GridCell(self))
-                self._grid.addWidget(self._cells[slot], slot // self._cols, slot % self._cols)
+                if self._grid is not None:
+                    self._grid.addWidget(self._cells[slot], slot // self._cols, slot % self._cols)
             cell = self._cells[slot]
             if start + slot >= len(self._entries):
                 cell.hide()
@@ -268,13 +297,45 @@ class GridMenu(RoundedMenu):
                 cell.setProperty("pluginPayload" if self._stacked else "tabId", None)
                 continue
             entry = self._entries[start + slot]
-            cell.bind(
-                entry, self._cell_width, entry.key == self._current, self._keyboard and self._index == start + slot
-            )
+            if not force and cell.entry is entry:
+                continue
+            if self._grid is None:
+                row, col = divmod(start + slot, self._cols)
+                if self.isRightToLeft():
+                    col = self._cols - 1 - col
+                cell.move(col * (self._cell_width + self.GAP), row * self._step)
+            cell.bind(entry, self._cell_width, entry.key == self._current)
+            cell.set_keyboard(self._keyboard and self._index == start + slot)
             if cell.isHidden():
                 cell.show()
-        if self.isVisible():
+        if self._grid is not None and self.isVisible():
             self._grid.activate()
+        self._sync_hover()
+
+    def _set_hover_cell(self, cell):
+        old = self._hover_cell
+        if old is cell:
+            return
+        self._hover_cell = cell
+        if old is not None and not old.keyboard:
+            old._hover(0.0)
+        if cell is not None and not cell.keyboard:
+            cell._key_tint = False
+            cell._hover(1.0)
+
+    def _sync_hover(self):
+        # 滚动时光标可以静止，Qt 不一定发出 Enter/Leave。仅命中测试一次，
+        # 包括按钮右上的关闭子控件，不遍历整屏格子。
+        if not self.isVisible() or (self._hover_cell is None and not self.underMouse()):
+            return
+        hit = self.childAt(self.mapFromGlobal(QCursor.pos()))
+        if isinstance(hit, QPushButton):
+            hit = hit.parentWidget()
+        self._set_hover_cell(hit if isinstance(hit, _GridCell) else None)
+
+    def leaveEvent(self, event):
+        self._set_hover_cell(None)
+        super().leaveEvent(event)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -288,9 +349,27 @@ class GridMenu(RoundedMenu):
             bar.setValue(min(top, max(bar.value(), top + self.CELL_H - self._area.viewport().height())))
         for slot, cell in enumerate(self._cells):
             selected = self._keyboard and self._start + slot == self._index
-            if cell.keyboard != selected:
-                cell.keyboard = selected
-                cell.update()
+            cell.set_keyboard(selected)
+
+    def _index_visible(self):
+        # 视口外仍可能有一行缓冲按钮，仅凭索引或 isVisible 会误触。
+        slot = self._index - self._start
+        if not 0 <= slot < len(self._cells):
+            return False
+        cell = self._cells[slot]
+        return cell.entry is not None and cell.visibleRegion().contains(cell.rect().center())
+
+    def _navigation_start(self, forward):
+        if self._area is None:
+            return 0 if forward else len(self._entries) - 1
+        # 滚走原焦点后，正向从当前屏首个完整行开始，反向从末行开始。
+        top = self._area.verticalScrollBar().value()
+        if forward:
+            row = (top + self._step - 1) // self._step
+            return min(len(self._entries) - 1, row * self._cols)
+        bottom = top + self._area.viewport().height()
+        rows = (bottom + self.GAP) // self._step
+        return min(len(self._entries), rows * self._cols) - 1
 
     def keyPressEvent(self, event):
         key = event.key()
@@ -309,8 +388,8 @@ class GridMenu(RoundedMenu):
                 self._index = 0
             elif key == Qt.Key_End:
                 self._index = count - 1
-            elif self._index < 0:
-                self._index = 0 if moves[key] > 0 else count - 1
+            elif not self._index_visible():
+                self._index = self._navigation_start(moves[key] > 0)
             else:
                 self._index = min(count - 1, max(0, self._index + moves[key]))
             self._keyboard = True
@@ -318,6 +397,7 @@ class GridMenu(RoundedMenu):
             event.accept()
         elif key in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space) and self._keyboard and 0 <= self._index < count:
             event.accept()
-            self._pick(self._entries[self._index].key)
+            if self._index_visible():
+                self._pick(self._entries[self._index].key)
         else:
             super().keyPressEvent(event)

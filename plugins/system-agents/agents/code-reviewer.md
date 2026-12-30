@@ -1,4 +1,5 @@
 ---
+display_name: 审查方案与代码规范
 name: code-reviewer
 description: Use this agent when a major project step has been completed and needs to be reviewed against the original plan and coding standards.
 mode: subagent

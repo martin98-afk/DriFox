@@ -20,6 +20,12 @@ from collections import OrderedDict
 from typing import NamedTuple
 from pathlib import Path
 
+try:
+    from compression import zstd as _codec
+except ImportError:
+    # 精简版 Python 可能未构建可选扩展 _zstd。
+    import zlib as _codec
+
 MAX_BYTES = 4 * 1024 * 1024
 _AUTO_VERIFY_BYTES = 256 * 1024
 MAX_CACHE = 24 * 1024 * 1024
@@ -38,6 +44,23 @@ def decode(raw: bytes) -> str:
     return raw.decode("utf-8-sig")
 
 
+def editable_utf8(raw: bytes) -> bool:
+    """只读前几行时分段校验整个快照，避免为页外字符分配整份宽字符串。"""
+    if b"\0" in raw:
+        return False
+    # UTF-8 的 BOM 本身也是合法字符。预览仍由 utf-8-sig 去掉文件开头的 BOM。
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    view = memoryview(raw)
+    chunk = 64 * 1024
+    try:
+        for start in range(0, len(raw), chunk):
+            decoder.decode(view[start : start + chunk])
+        decoder.decode(b"", final=True)
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
 def lock(path: Path):
     return _LOCKS[hash(path.resolve()) % len(_LOCKS)]
 
@@ -51,74 +74,131 @@ class Snapshot(NamedTuple):
     windows: tuple[tuple[int, int], ...] = ()  # 半开字符区间，不允许整行操作
 
 
+class _Packed(NamedTuple):
+    size: int
+    data: bytes
+
+
+_Payload = bytes | _Packed
+
+
+def _pack(raw: bytes) -> _Payload:
+    # 索引按完整内容比较。压缩结果与普通 bytes 分开，原文即使恰好是另一份压缩帧也不会相等。
+    if len(raw) >= 64 * 1024:
+        packed = _codec.compress(raw, 1)
+        if len(packed) <= len(raw) * 3 // 4:
+            return _Packed(len(raw), packed)
+    return raw
+
+
+class _Stored(NamedTuple):
+    owner: tuple
+    path: Path
+    payload: _Payload
+    visible: tuple[tuple[int, int], ...]
+    full_visible: bool
+    windows: tuple[tuple[int, int], ...]
+
+    @property
+    def raw(self) -> bytes:
+        # 兼容旧加载器迁移快照时读取 item.raw。
+        if isinstance(self.payload, bytes):
+            return self.payload
+        return _codec.decompress(self.payload.data)
+
+    def snapshot(self, raw: bytes | None = None) -> Snapshot:
+        return Snapshot(
+            self.owner, self.path, self.raw if raw is None else raw, self.visible, self.full_visible, self.windows
+        )
+
+
+def _raw_size(payload: _Payload) -> int:
+    return len(payload) if isinstance(payload, bytes) else payload.size
+
+
 class Store:
-    protocol = 8
+    protocol = 9
 
     def __init__(self):
-        self.refs: OrderedDict[str, Snapshot] = OrderedDict()
+        self.refs: OrderedDict[str, _Stored] = OrderedDict()
         self.pending: OrderedDict[str, tuple] = OrderedDict()
         self.size = 0
-        # 相同原始字节只计一次，权限仍由各自的 owner/path/visible/windows 决定。
-        self._payloads: dict[bytes, tuple[bytes, int]] = {}
-        # 只关联仍在快照池中的不可变字节，不缓存路径、正文、AST 或编辑权限。
-        self._fingerprints: dict[bytes, str] = {}
-        self._python_spans: OrderedDict[bytes, tuple] = OrderedDict()
+        # 按压缩前的字节数和原来的引用顺序淘汰，不延长或缩短任何编辑权限。
+        self._payloads: dict[_Payload, tuple[_Payload, int]] = {}
+        self._fingerprints: dict[_Payload, str] = {}
+        self._python_spans: OrderedDict[_Payload, tuple] = OrderedDict()
+        self._hot: tuple[bytes, _Packed] | None = None
+
+    def _key(self, raw: bytes) -> _Payload:
+        # 连续分页和刚签发引用后的索引查询复用同一编码。压缩、比较均在全局锁外。
+        hot = self._hot
+        return hot[1] if hot is not None and hot[0] == raw else _pack(raw)
 
     def fingerprint(self, raw: bytes) -> str:
+        payload = self._key(raw)
         with _GUARD:
-            cached = self._fingerprints.get(raw)
+            cached = self._fingerprints.get(payload)
         if cached is not None:
             return cached
         tag = hashlib.blake2s(raw, digest_size=2).hexdigest()
         with _GUARD:
-            if shared := self._payloads.get(raw):
+            if shared := self._payloads.get(payload):
                 self._fingerprints[shared[0]] = tag
         return tag
 
     def python_spans(self, raw: bytes):
+        if not self._python_spans:
+            return None
+        payload = self._key(raw)
         with _GUARD:
-            spans = self._python_spans.get(raw)
+            spans = self._python_spans.get(payload)
             if spans is not None:
-                self._python_spans.move_to_end(raw)
+                self._python_spans.move_to_end(payload)
             return spans
 
     def remember_python_spans(self, raw: bytes, spans):
         # 极端嵌套可能产生大量很长的限定名。只保留四份小索引。
         if len(spans) > 4096 or sum(len(name) for _, _, name in spans) > 65536:
             return
+        payload = self._key(raw)
         with _GUARD:
-            if shared := self._payloads.get(raw):
+            if shared := self._payloads.get(payload):
                 self._python_spans[shared[0]] = tuple(spans)
                 if len(self._python_spans) > 4:
                     self._python_spans.popitem(last=False)
 
-    def _retain(self, key: str, item: Snapshot):
-        raw, count = self._payloads.get(item.raw, (item.raw, 0))
-        self._payloads[raw] = raw, count + 1
-        self.refs[key] = item if item.raw is raw else item._replace(raw=raw)
-        self.size += (0 if count else len(raw)) + 64 * (len(item.visible) + len(item.windows))
+    def _retain(self, key: str, item: _Stored):
+        payload, count = self._payloads.get(item.payload, (item.payload, 0))
+        self._payloads[payload] = payload, count + 1
+        self.refs[key] = item if item.payload is payload else item._replace(payload=payload)
+        self.size += (0 if count else _raw_size(payload)) + 64 * (len(item.visible) + len(item.windows))
         while self.size > MAX_CACHE or len(self.refs) > 128:
             _, old = self.refs.popitem(last=False)
             self.size -= 64 * (len(old.visible) + len(old.windows))
-            raw, count = self._payloads[old.raw]
+            payload, count = self._payloads[old.payload]
             if count == 1:
-                del self._payloads[raw]
-                self._fingerprints.pop(raw, None)
-                self._python_spans.pop(raw, None)
-                self.size -= len(raw)
+                del self._payloads[payload]
+                self._fingerprints.pop(payload, None)
+                self._python_spans.pop(payload, None)
+                if self._hot is not None and self._hot[1] is payload:
+                    self._hot = None
+                self.size -= _raw_size(payload)
             else:
-                self._payloads[raw] = raw, count - 1
+                self._payloads[payload] = payload, count - 1
 
-    def issue(self, owner: tuple, path: Path, raw: bytes, visible: list[tuple[int, int]], *, full: bool = False, windows=()) -> str | None:
+    def issue(
+        self, owner: tuple, path: Path, raw: bytes, visible: list[tuple[int, int]], *, full: bool = False, windows=()
+    ) -> str | None:
         if len(raw) > MAX_BYTES:
             return None
-        item = Snapshot(owner, path.resolve(), raw, tuple(visible), full, tuple(windows))
+        item = _Stored(owner, path.resolve(), self._key(raw), tuple(visible), full, tuple(windows))
         if len(raw) + 64 * (len(item.visible) + len(item.windows)) > MAX_CACHE:
             return None
         with _GUARD:
-            shared = self._payloads.get(raw)
+            shared = self._payloads.get(item.payload)
             if shared:
-                item = item._replace(raw=shared[0])
+                item = item._replace(payload=shared[0])
+            self._hot = (raw, item.payload) if isinstance(item.payload, _Packed) and len(raw) <= 1024 * 1024 else None
             for key, old in reversed(self.refs.items()):
                 if old == item:
                     self.refs.move_to_end(key)
@@ -127,35 +207,50 @@ class Store:
             self._retain(key, item)
             return key
 
+    def _snapshot(self, item: _Stored) -> Snapshot:
+        hot = self._hot
+        return item.snapshot(hot[0] if hot is not None and hot[1] is item.payload else None)
+
     def find(self, owner: tuple, path: Path, ref: str | None = None) -> Snapshot:
+        if ref is None:
+            latest = self.latest(owner, path)
+            if latest is None:
+                raise ValueError("找不到此会话该文件的读取快照，请先 read 或 grep 获取 ref")
+            return latest[1]
         target = path.resolve()
         with _GUARD:
-            if ref is None:
-                latest = self.latest(owner, target)
-                if latest is None:
-                    raise ValueError("找不到此会话该文件的读取快照，请先 read 或 grep 获取 ref")
-                return latest[1]
             item = self.refs.get(ref)
             if item is None or (item.owner, item.path) != (owner, target):
                 raise ValueError("引用已过期或会话、路径不匹配，请重新 read")
-            return item
+        return self._snapshot(item)
+
+    def latest_entry(self, owner: tuple, path: Path) -> tuple[str, _Stored] | None:
+        # 分页缓存和编辑入口只需要引用号或存在性，避免为此解压整份文件。
+        target = path.resolve()
+        with _GUARD:
+            for key, item in reversed(self.refs.items()):
+                if item.owner == owner and item.path == target:
+                    return key, item
+        return None
 
     def latest(self, owner: tuple, path: Path) -> tuple[str, Snapshot] | None:
-        target = path.resolve()
-        with _GUARD:
-            return next(((key, value) for key, value in reversed(self.refs.items())
-                         if value.owner == owner and value.path == target), None)
+        entry = self.latest_entry(owner, path)
+        return (entry[0], self._snapshot(entry[1])) if entry else None
 
     def matching(self, owner: tuple, path: Path, raw: bytes | None) -> tuple[Snapshot, ...]:
-        if raw is None:
+        if raw is None or len(raw) > MAX_BYTES:
             return ()
         target = path.resolve()
+        payload = self._key(raw)
         with _GUARD:
-            shared = self._payloads.get(raw)
+            shared = self._payloads.get(payload)
             if shared is None:
                 return ()
-            return tuple(value for value in self.refs.values()
-                         if value.raw is shared[0] and value.owner == owner and value.path == target)
+            return tuple(
+                value.snapshot(raw)
+                for value in self.refs.values()
+                if value.payload is shared[0] and value.owner == owner and value.path == target
+            )
 
     def save(self, owner: tuple, path: Path, operations: list[tuple[str | None, dict]]) -> str:
         payload_size = sum(len(str(item)) for _, item in operations)
@@ -168,7 +263,9 @@ class Store:
                 self.pending.popitem(last=False)
         return token
 
-    def resume(self, owner: tuple, path: Path, token: str, ref: str | None, corrections: list[dict]) -> list[tuple[str | None, dict]]:
+    def resume(
+        self, owner: tuple, path: Path, token: str, ref: str | None, corrections: list[dict]
+    ) -> list[tuple[str | None, dict]]:
         with _GUARD:
             pending = self.pending.get(token)
         if pending is None or pending[:2] != (owner, path.resolve()):
@@ -220,6 +317,7 @@ def state(ctx: dict) -> tuple[Store, tuple]:
         store = ws["get"]("file_edit_v2")
         if (
             getattr(store, "protocol", None) != Store.protocol
+            or not callable(getattr(store, "latest_entry", None))
             or not callable(getattr(store, "latest", None))
             or not callable(getattr(store, "matching", None))
         ):
@@ -227,13 +325,27 @@ def state(ctx: dict) -> tuple[Store, tuple]:
             previous = store
             store = Store()
             if (
-                getattr(previous, "protocol", None) in (4, 5, 6, 7, 8)
+                getattr(previous, "protocol", None) in (4, 5, 6, 7, 8, 9)
                 and isinstance(getattr(previous, "refs", None), OrderedDict)
                 and isinstance(getattr(previous, "pending", None), OrderedDict)
                 and isinstance(getattr(previous, "size", None), int)
             ):
+                migrated: dict[bytes, _Payload] = {}
                 for key, item in previous.refs.items():
-                    store._retain(key, item)
+                    raw = item.raw
+                    if raw not in migrated:
+                        migrated[raw] = _pack(raw)
+                    store._retain(
+                        key,
+                        _Stored(
+                            item.owner,
+                            item.path,
+                            migrated[raw],
+                            item.visible,
+                            getattr(item, "full_visible", False),
+                            getattr(item, "windows", ()),
+                        ),
+                    )
                 store.pending = previous.pending.copy()
             ws["set"]("file_edit_v2", store)
     return store, owner

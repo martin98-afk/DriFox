@@ -92,6 +92,12 @@ def _plugin_config():
     return exports(plugin_config, "PluginConfigValues")
 
 
+def _config_schemas():
+    from . import desktop_plugins
+
+    return exports(desktop_plugins, "list_schemas", get="get_schema")
+
+
 def _plugin_config_registry():
     from ..registries import plugin_config_registry
 
@@ -113,7 +119,7 @@ def _plugin_display():
 def _plugin_management():
     from ..managers import plugin_manager
 
-    return exports(plugin_manager, "PluginManager", has_tool_register="_has_tool_register")
+    return exports(plugin_manager, "core_plugin_names", "runtime_snapshots", has_tool_register="_has_tool_register")
 
 
 def _public():
@@ -139,6 +145,33 @@ def _roots():
     )
 
 
+def _desktop_runtime():
+    from . import desktop_runtime
+
+    return exports(desktop_runtime, "steps", "reload_idle_ms", "prepare_indexes")
+
+
+def _ui_sources():
+    from . import ui_sources
+
+    return exports(
+        ui_sources,
+        "animation_options",
+        "animation_entry",
+        "resolve_animation",
+        "validate_trial",
+        "bundled_exists",
+        "studio_resource",
+        "theme_paths",
+    )
+
+
+def _ui_startup():
+    from . import ui_startup
+
+    return exports(ui_startup, "plan", "load", "hold", "preview", "finish_watcher_baseline", "replay_config_cards")
+
+
 def _tool_preflight():
     from ..loaders import tool_preflight
 
@@ -151,7 +184,75 @@ def _bind_imports(module, directory):
     bind_imports(module, directory)
 
 
+def _ui_catalog():
+    from . import desktop_plugins
+
+    return exports(
+        desktop_plugins,
+        "list_plugins",
+        "get_plugin",
+        "is_enabled",
+        "get_enabled_plugins",
+        "is_initialized",
+        "is_safe_mode",
+        "runtime_snapshot",
+        "runtime_snapshots",
+        "get_global_hooks_file",
+        "get_skills_with_plugin",
+        "is_component_enabled",
+        "disabled_items",
+    )
+
+
+def _component_switches():
+    from . import desktop_plugins
+
+    return exports(
+        desktop_plugins,
+        "get_enabled_plugins",
+        "disabled_keys",
+        "disabled_items",
+        "is_component_enabled",
+        "is_item_enabled",
+        "item_filter",
+        "set_component_enabled",
+        "set_item_enabled",
+    )
+
+
+def _mcp_sources():
+    from . import desktop_plugins
+
+    return exports(
+        desktop_plugins,
+        "is_initialized",
+        "get_mcp_servers",
+        "add_mcp_server",
+        "update_mcp_server",
+        "remove_mcp_server",
+    )
+
+
+def _ui_control():
+    from . import desktop_plugins
+
+    return exports(
+        desktop_plugins,
+        "subscribe",
+        "on_plugin_component_toggled",
+        "on_plugin_item_toggled",
+        "retry_plugin",
+        "reload_plugin_targeted",
+        "watcher_pause",
+        "stop",
+    )
+
+
 def register(services):
+    services.interface("ui_catalog", _ui_catalog)
+    services.interface("component_switches", _component_switches)
+    services.interface("mcp_sources", _mcp_sources)
+    services.interface("ui_control", _ui_control)
     services.provide("bind_imports", _bind_imports)
     services.provide("host_service", _host_service)
     services.interface("builtin_reloaders", _builtin_reloaders)
@@ -163,6 +264,7 @@ def register(services):
     services.interface("host", _host)
     services.interface("permission_review", _permission_review)
     services.interface("plugin_config", _plugin_config)
+    services.interface("config_schemas", _config_schemas)
     services.interface("plugin_config_registry", _plugin_config_registry)
     services.interface("plugin_config_store", _plugin_config_store)
     services.interface("plugin_display", _plugin_display)
@@ -170,3 +272,6 @@ def register(services):
     services.interface("public", _public)
     services.interface("roots", _roots)
     services.interface("tool_preflight", _tool_preflight)
+    services.interface("desktop_runtime", _desktop_runtime)
+    services.interface("ui_startup", _ui_startup)
+    services.interface("ui_sources", _ui_sources)

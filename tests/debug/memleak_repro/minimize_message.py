@@ -119,7 +119,7 @@ def stage_M0_baseline(app, rounds: int) -> List[Dict[str, Any]]:
     """M0：纯 QWidget，不引入 MessageCard。"""
     from PyQt5.QtWidgets import QWidget  # type: ignore
     snaps: List[Dict[str, Any]] = []
-    snaps.append(_snap(f"M0:r0:init"))
+    snaps.append(_snap("M0:r0:init"))
     chat_widget, layout = _make_chat_widget()
     for i in range(1, rounds + 1):
         w = QWidget(chat_widget)
@@ -139,7 +139,7 @@ def stage_M1_no_setmsg(app, rounds: int) -> List[Dict[str, Any]]:
     """M1：MessageCard(role="user") 但不调用 set_message。"""
     from plugins.qt_frontend.widgets.message_card import MessageCard  # type: ignore
     snaps: List[Dict[str, Any]] = []
-    snaps.append(_snap(f"M1:r0:init"))
+    snaps.append(_snap("M1:r0:init"))
     chat_widget, layout = _make_chat_widget()
     for i in range(1, rounds + 1):
         card = MessageCard(role="user")
@@ -158,7 +158,7 @@ def stage_M2_setplain(app, rounds: int) -> List[Dict[str, Any]]:
     """M2：MessageCard + setPlainText（短文本）。"""
     from plugins.qt_frontend.widgets.message_card import MessageCard  # type: ignore
     snaps: List[Dict[str, Any]] = []
-    snaps.append(_snap(f"M2:r0:init"))
+    snaps.append(_snap("M2:r0:init"))
     chat_widget, layout = _make_chat_widget()
     for i in range(1, rounds + 1):
         card = MessageCard(role="user")
@@ -185,7 +185,7 @@ def stage_M6_weakref(app, rounds: int) -> List[Dict[str, Any]]:
     import weakref
     from plugins.qt_frontend.widgets.message_card import MessageCard  # type: ignore
     snaps: List[Dict[str, Any]] = []
-    snaps.append(_snap(f"M6:r0:init"))
+    snaps.append(_snap("M6:r0:init"))
 
     alive: "weakref.WeakSet[MessageCard]" = weakref.WeakSet()
     orig_init = MessageCard.__init__
@@ -248,7 +248,7 @@ def stage_M3_setmarkdown(app, rounds: int) -> List[Dict[str, Any]]:
     """M3：MessageCard + 长文本（对齐 T1 message 场景）。"""
     from plugins.qt_frontend.widgets.message_card import MessageCard  # type: ignore
     snaps: List[Dict[str, Any]] = []
-    snaps.append(_snap(f"M3:r0:init"))
+    snaps.append(_snap("M3:r0:init"))
     chat_widget, layout = _make_chat_widget()
     text = "消息长内容。" * 50  # ~500 字符
     for i in range(1, rounds + 1):
@@ -275,7 +275,7 @@ def stage_M4_manual_cleanup(app, rounds: int) -> List[Dict[str, Any]]:
     """M4：M3 + 手动 card.cleanup() 再 deleteLater（验证 cleanup 影响）。"""
     from plugins.qt_frontend.widgets.message_card import MessageCard  # type: ignore
     snaps: List[Dict[str, Any]] = []
-    snaps.append(_snap(f"M4:r0:init"))
+    snaps.append(_snap("M4:r0:init"))
     chat_widget, layout = _make_chat_widget()
     text = "消息长内容。" * 50
     for i in range(1, rounds + 1):
@@ -320,7 +320,7 @@ def stage_M5_disconnect_signal(app, rounds: int) -> List[Dict[str, Any]]:
     """M5：M3 + 主动 disconnect contentHeightChanged 信号（验证信号影响）。"""
     from plugins.qt_frontend.widgets.message_card import MessageCard  # type: ignore
     snaps: List[Dict[str, Any]] = []
-    snaps.append(_snap(f"M5:r0:init"))
+    snaps.append(_snap("M5:r0:init"))
     chat_widget, layout = _make_chat_widget()
     text = "消息长内容。" * 50
     for i in range(1, rounds + 1):

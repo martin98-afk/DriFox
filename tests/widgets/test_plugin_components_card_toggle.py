@@ -306,3 +306,34 @@ class TestSideEffectOnlyRow:
         row = _row(card)
         assert row._side_effect_only is False
         assert not row.switch.isHidden()
+
+
+def test_tool_summary_projects_registry_once(monkeypatch):
+    from types import SimpleNamespace
+
+    from plugins.qt_frontend import dependencies
+    from plugins.qt_frontend.widgets.cards.settings import plugin_components_card as card
+
+    entries = [
+        SimpleNamespace(name=name, source=f"plugin:{owner}", schema={"function": {"name": name}})
+        for name, owner in [("read", "a"), ("hidden", "a"), ("edit", "b"), ("other", "c")]
+    ]
+    registry = MagicMock()
+    registry.list.return_value = entries
+    schemas = MagicMock()
+    schemas.compact_tool_schemas.side_effect = lambda items: items[:1] + items[2:]
+    monkeypatch.setattr(dependencies, "tools_registry", lambda: registry)
+    monkeypatch.setattr(dependencies, "schemas", schemas)
+    monkeypatch.setattr(card, "_tokens_cache", {})
+    rows = [(name, False, "", ["tools"]) for name in "abcd"]
+    for _ in range(2):
+        card._prime_tool_counts(rows, lambda name: name != "c")
+    registry.list.assert_called_once()
+    schemas.compact_tool_schemas.assert_called_once()
+    assert ("c", "tools") not in card._tokens_cache
+    assert card.estimate_component_tokens("d", "tools") == (0, 0, 0)
+    for name in "ab":
+        assert card.estimate_component_tokens(name, "tools") == card._estimate_tools_tokens(name)
+    assert card.estimate_component_tokens("a", "tools")[1:] == (2, 1)
+    card.invalidate_token_cache()
+    assert not card._tokens_cache

@@ -167,7 +167,7 @@ def places_env(fresh_registry, monkeypatch):
     )
     from plugins.qt_frontend import dependencies as fe_deps
 
-    monkeypatch.setattr(fe_deps, "extensions_manager", lambda: pm)
+    monkeypatch.setattr(fe_deps, "plugin_catalog", pm)
     return reg, pm, called
 
 

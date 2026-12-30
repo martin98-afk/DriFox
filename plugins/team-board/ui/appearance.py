@@ -201,7 +201,6 @@ class LaneView(QTableView):
         bands = self._bands(model, spans, header, viewport)
         if not bands:
             return
-        c = self.board.colors
         p = QPainter(viewport)
         p.setRenderHint(QPainter.Antialiasing)
         for col, left, size, top, bottom, _rows, ended in bands:

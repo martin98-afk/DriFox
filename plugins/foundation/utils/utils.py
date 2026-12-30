@@ -488,6 +488,32 @@ def get_skill_by_name(name: str, project_dir: str | None = None) -> dict | None:
     return None
 
 
+def _plugin_skill_paths(name: str, owner: str | None) -> list[Path]:
+    """只使用通过插件和组件开关的技能源。带命名空间时也保留别名解析。"""
+    from ..dependencies import extensions_manager
+
+    pm = extensions_manager()
+    if not pm.is_initialized():
+        return []
+    sources = pm.get_skills_with_plugin()
+    if not owner:
+        return [item["path"] / name / "SKILL.md" for item in reversed(sources)]
+    if not name or Path(name).name != name or name in (".", ".."):
+        return []
+    for item in sources:
+        if item["plugin_name"] != owner:
+            continue
+        base = item["path"]
+        direct = base / name / "SKILL.md"
+        if direct.is_file():
+            return [direct]
+        for skill in _directory_skills(base, owner, item["is_system"]):
+            folder = Path(skill["path"])
+            if name in (skill["name"], folder.name):
+                return [folder / "SKILL.md", folder / "skill.md"]
+    return []
+
+
 def load_skill(name: str, project_dir: str | None = None) -> tuple[bool, str, str]:
     """加载指定技能，返回 (成功, 内容, 工作目录)
 
@@ -509,33 +535,18 @@ def load_skill(name: str, project_dir: str | None = None) -> tuple[bool, str, st
         target_plugin, _, skill_name = name.partition(":")
         name = skill_name
 
-    # 基础搜索路径
-    search_paths = [
+    # 指定命名空间时，不允许同名的本地技能代替已禁用的插件。
+    search_paths = [] if target_plugin else [
         Path(__file__).parent.parent / "skills" / name / "SKILL.md",
         Path(__file__).parent.parent / ".opencode" / "skills" / name / "SKILL.md",
         get_app_data_dir() / "skills" / name / "SKILL.md",
         Path.home() / ".agents" / "skills" / name / "SKILL.md",
     ]
 
-    # 插件路径（PluginManager 已初始化时添加为最高优先级）
     try:
-        from ..dependencies import extensions_manager
-        pm = extensions_manager()
-        if pm.is_initialized():
-            if target_plugin:
-                # 限定到指定插件
-                for plugin in pm._iter_enabled_plugins():
-                    if plugin.name == target_plugin:
-                        p = plugin.path / "skills" / name / "SKILL.md"
-                        search_paths.insert(0, p)
-                        break
-            else:
-                # 无前缀：按优先级扫描全部
-                for item in pm.get_skills_with_plugin():
-                    p = item["path"] / name / "SKILL.md"
-                    search_paths.insert(0, p)
-    except (ImportError, Exception):
-        pass
+        search_paths[:0] = _plugin_skill_paths(name, target_plugin)
+    except Exception as exc:
+        logger.debug(f"查找插件技能失败 {raw_name}: {exc}")
 
     found_path = None
     for path in search_paths:
@@ -544,7 +555,7 @@ def load_skill(name: str, project_dir: str | None = None) -> tuple[bool, str, st
             break
 
     # 回退：按 frontmatter name 查找（处理 name ≠ 文件夹名的场景）
-    if not found_path:
+    if not found_path and not target_plugin:
         skill_info = get_skill_by_name(name, project_dir)
         if skill_info:
             skill_dir = Path(skill_info["path"])
@@ -581,7 +592,13 @@ def serialize_for_json(obj, large_list_threshold=1000):
     else:
         # 其他类型：尝试转为字符串
         try:
-            json.dumps(obj)  # 测试是否可序列化
+            # 归档前的兼容性校验也要分批。保留列表层级、原编码器和整列失败语义，
+            # 不为逐条写入的消息临时分配一份完整会话。自定义容器仍走原始入口。
+            if type(obj) is list and len(obj) > 32:
+                for start in range(0, len(obj), 32):
+                    json.dumps(obj[start : start + 32])
+            else:
+                json.dumps(obj)
             return obj
         except (TypeError, ValueError):
             return None

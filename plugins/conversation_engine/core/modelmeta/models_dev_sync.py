@@ -13,6 +13,7 @@ models.dev 模型元数据同步模块。
 """
 
 import codecs
+import io
 import json
 import tempfile
 import threading
@@ -95,13 +96,75 @@ def _share_cached_capabilities(cache: dict) -> None:
             flat[name] = caps
 
 
+def _decode_indexed_cache(parts: dict[str, msgspec.Raw]) -> dict:
+    """大目录先比对两个索引的原文，避免同时构造两份能力字典及其费用、描述。"""
+    flat_key = "model_capabilities"
+    partition_key = "model_capabilities_partitioned"
+    flat: dict[str, Any] = msgspec.json.decode(parts[flat_key], type=dict[str, msgspec.Raw])
+    partitions: dict[str, dict[str, Any]] = msgspec.json.decode(
+        parts[partition_key], type=dict[str, dict[str, msgspec.Raw]]
+    )
+    # 只有来自单个服务商的记录可以复用。多家同名时全局值是独立的合并结果。
+    unpack = msgspec.json.Decoder().decode
+    unique: dict[str, dict | None] = {}
+    for partition in partitions.values():
+        for name, encoded in partition.items():
+            caps = unpack(encoded)
+            partition[name] = caps
+            if name in unique or not isinstance(caps, dict):
+                unique[name] = None
+                continue
+            other = flat.get(name)
+            if other is None or other == encoded:
+                unique[name] = caps
+            else:
+                # 不同分区的合并值只解码一次。旧文件可能仅键顺序、缩进或转义不同。
+                value = unpack(other)
+                flat[name] = value
+                unique[name] = caps if value == caps else None
+
+    for name, encoded in flat.items():
+        caps = unique.get(name)
+        if caps is not None:
+            flat[name] = caps
+        elif isinstance(encoded, msgspec.Raw):
+            flat[name] = unpack(encoded)
+
+    result = {}
+    for key, part in parts.items():
+        if key == flat_key:
+            result[key] = flat
+        elif key == partition_key:
+            result[key] = partitions
+        else:
+            result[key] = unpack(part)
+    return result
+
+
+def _read_cache_bytes(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        logger.warning(f"[models.dev] 读取缓存失败: {e}")
+        return None
+
+
 def _load_cache(cache_path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
     """读取本地缓存。不存在或解析失败返回 None。"""
-    path = cache_path or _get_cache_path()
-    if not path.exists():
-        return None
+    raw = _read_cache_bytes(cache_path or _get_cache_path())
+    return _decode_cache(raw) if raw is not None else None
+
+
+def _decode_cache(raw: bytes) -> dict | None:
     try:
-        raw = path.read_bytes()
+        if len(raw) >= 128 * 1024:
+            try:
+                return _decode_indexed_cache(msgspec.json.decode(raw, type=dict[str, msgspec.Raw]))
+            except KeyError, msgspec.DecodeError:
+                # 旧缓存可缺少分区或含非标准数值，仍按原来的宽松路径读取。
+                pass
         try:
             cache = msgspec.json.decode(raw)
         except msgspec.DecodeError:
@@ -115,16 +178,52 @@ def _load_cache(cache_path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
         return None
 
 
+def _catalog_chunks(data: dict, *, partitions: bool = False):
+    """按模型分批编码，避免同时持有完整目录的宽字符字符串和 UTF-8 副本。"""
+    from itertools import islice
+
+    def encode(value) -> bytes:
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "backslashreplace")
+
+    def mapping(items: dict):
+        if len(items) <= 128:
+            yield encode(items)
+            return
+        yield b"{"
+        entries = iter(items.items())
+        first = True
+        while batch := dict(islice(entries, 128)):
+            if not first:
+                yield b","
+            yield encode(batch)[1:-1]
+            first = False
+        yield b"}"
+
+    yield b"{"
+    for index, (key, value) in enumerate(data.items()):
+        if index:
+            yield b","
+        # 使用同一编码器处理键名、非有限数和旧目录中的代理码点。
+        if isinstance(value, dict) and isinstance(key, str):
+            yield encode(key) + b":"
+            if not partitions and key == "model_capabilities_partitioned":
+                yield from _catalog_chunks(value, partitions=True)
+            else:
+                yield from mapping(value)
+        else:
+            yield encode({key: value})[1:-1]
+    yield b"}"
+
+
 def _save_cache(data: Dict[str, Any], cache_path: Optional[Path] = None) -> None:
     """保存缓存到本地。"""
     path = cache_path or _get_cache_path()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        # 批量编码，避免缩进输出时逐字段占用解释器。保留旧目录允许的非有限数与代理码点。
-        payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "backslashreplace")
         # 启动同步和前台读取可重叠。关闭文件后再原子替换，失败时仍可使用旧目录。
         with tempfile.NamedTemporaryFile(dir=path.parent, delete_on_close=False) as pending:
-            pending.write(payload)
+            for chunk in _catalog_chunks(data):
+                pending.write(chunk)
             pending.close()
             Path(pending.name).replace(path)
     except Exception as e:
@@ -146,7 +245,10 @@ def _is_cache_valid(cache: Optional[Dict[str, Any]]) -> bool:
     timestamp = cache.get("_cached_at")
     if not isinstance(timestamp, (int, float)):
         return False
-    return (time.time() - timestamp) < CACHE_TTL_SECONDS
+    try:
+        return (time.time() - timestamp) < CACHE_TTL_SECONDS
+    except OverflowError:
+        return False
 
 
 def _is_content_version_stale(cache: Optional[Dict[str, Any]]) -> bool:
@@ -160,6 +262,41 @@ def _is_content_version_stale(cache: Optional[Dict[str, Any]]) -> bool:
     if not cache:
         return False
     return cache.get("_content_version") != CACHE_CONTENT_VERSION
+
+
+def _cache_for_refresh(path: Path, force: bool) -> tuple[dict | None, bytes | None]:
+    """刷新时保留同一版回退数据，避免在网络请求期间一直持有旧目录的对象树。"""
+    raw = _read_cache_bytes(path)
+    if raw is None:
+        return None, None
+    if len(raw) >= 128 * 1024:
+        from compression import zstd
+
+        try:
+            if not force:
+                parts = msgspec.json.decode(raw, type=dict[str, msgspec.Raw])
+                header = {
+                    key: msgspec.json.decode(parts[key])
+                    for key in ("_schema_version", "_content_version", "_cached_at")
+                    if key in parts
+                }
+                if _is_cache_valid(header) and not _is_content_version_stale(header):
+                    return _decode_indexed_cache(parts), None
+            # 另一线程或实例可能在拉取期间替换文件。回退必须使用拉取前的内容。
+            # 单次压缩会按完整原文大小再分配一个输出缓冲区。
+            compressor = zstd.ZstdCompressor(level=1)
+            compressor.set_pledged_input_size(len(raw))
+            view = memoryview(raw)
+            step = 128 * 1024
+            with io.BytesIO() as data:
+                for start in range(0, len(raw), step):
+                    data.write(compressor.compress(view[start : start + step]))
+                data.write(compressor.flush())
+                return None, data.getvalue()
+        except KeyError, ValueError, RecursionError, OverflowError, zstd.ZstdError:
+            # 缺分区、旧格式或压缩失败时保留完整读取路径。
+            pass
+    return _decode_cache(raw), None
 
 
 # ============================================================
@@ -234,9 +371,12 @@ def _fetch_url(url: str, timeout: float = 30.0) -> Optional[bytes]:
 
     try:
         with httpx.Client(timeout=httpx.Timeout(timeout)) as client:
-            resp = client.get(url)
-            resp.raise_for_status()
-            return resp.content
+            # httpx 的响应和流互相引用。逐块取解码后的字节，避免整个目录在响应环中等到下次 GC。
+            with client.stream("GET", url) as resp, io.BytesIO() as data:
+                resp.raise_for_status()
+                for chunk in resp.iter_bytes():
+                    data.write(chunk)
+                return data.getvalue()
     except Exception as e:
         logger.warning(f"[models.dev] 拉取失败: {e}")
         return None
@@ -516,7 +656,10 @@ def load_dynamic_models(
     网络失败不会抛异常，而是回退到缓存/空数据。
     """
     path = cache_path or _get_cache_path()
-    cache = _load_cache(path)
+    if allow_network:
+        cache, fallback = _cache_for_refresh(path, force)
+    else:
+        cache, fallback = _load_cache(path), None
 
     # 重拉判定：force / 结构失效 / 内容版本偏低（开发者更新了产出逻辑）
     need_refresh = force or (not _is_cache_valid(cache)) or _is_content_version_stale(cache)
@@ -552,6 +695,10 @@ def load_dynamic_models(
                         fetched_at=cache["_cached_at"],
                     )
             # 远程失败：回退到缓存（即使过期）
+            if fallback is not None:
+                from compression import zstd
+
+                cache = _decode_cache(zstd.decompress(fallback))
             if cache is not None:
                 logger.info("[models.dev] 远程拉取失败，使用过期缓存")
             else:

@@ -83,7 +83,6 @@ def build_window(total_batches=24, visible=8):
         "_message_batch": [[_msg(i)] for i in range(total_batches)],
         "_batch_placeholders": {},
         "_batch_placeholder_overhead": {},
-        "_history_load_threshold": 48,
     }.items():
         setattr(win, key, value)
 

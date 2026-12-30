@@ -134,6 +134,12 @@ def _local_mcp_gateway():
     return exports(local_mcp_gateway, "get_gateway")
 
 
+def _lsp_settings():
+    from ..lsp.lsp_manager import get_lsp_manager
+
+    return exports(get_lsp_manager(), "server_status", "install_hint", "approve_pending", "shutdown")
+
+
 def _lsp_manager():
     from ..lsp import lsp_manager
 
@@ -181,7 +187,13 @@ def _nested_calls():
 def _plugin_tool_loader():
     from ..loaders import plugin_tool_loader
 
-    return exports(plugin_tool_loader, "ensure_plugin_tool_watcher", "startup_steps")
+    return exports(plugin_tool_loader, "startup_steps", "registered_plugins", "align_enabled", "change_plugin")
+
+
+def _subscribe_reloads(callback):
+    from ..loaders.plugin_tool_loader import subscribe_reloads
+
+    return subscribe_reloads(callback)
 
 
 def _process_job():
@@ -228,6 +240,7 @@ def _schemas():
     return exports(
         toolkit,
         "compact_tool_schemas",
+        "copy_tool_schemas",
         "get_builtin_tools_schema",
         ensure_plugin_tools_loaded="_ensure_plugin_tools_loaded",
     )
@@ -361,6 +374,7 @@ def register(services):
     services.provide("sandbox_config", _sandbox_config)
     services.provide("teams", _teams)
     services.provide("templates", _templates)
+    services.provide("subscribe_reloads", _subscribe_reloads)
     services.interface("capability_delivery", _capability_delivery)
     services.interface("capability_embeddings", _capability_embeddings)
     services.interface("capability_experience", _capability_experience)
@@ -378,6 +392,7 @@ def register(services):
     services.interface("invocations", _invocations)
     services.interface("local_mcp_gateway", _local_mcp_gateway)
     services.interface("lsp_manager", _lsp_manager)
+    services.interface("lsp_settings", _lsp_settings)
     services.interface("mcp", _mcp)
     services.interface("mcp_lsp_safety", _mcp_lsp_safety)
     services.interface("mcp_recovery", _mcp_recovery)

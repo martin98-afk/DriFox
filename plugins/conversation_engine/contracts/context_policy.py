@@ -39,12 +39,19 @@ CACHE_INVALIDATE = "invalidate"  # 破坏前缀，cache 失效
 TIER_FAILURE_LIMIT = 2
 
 
-def user_text(message: dict, content: str) -> str:
-    """与 Chat 序列化共享的附加上下文拼接规则，保持参数插入顺序。"""
+def user_text_parts(message: dict) -> tuple[str, ...]:
+    """按发送顺序取附加上下文。增量计量只需快照各段，无需复制拼接后的全文。"""
     params = message.get("params")
     if message.get("role") != "user" or not isinstance(params, dict) or not params:
+        return ()
+    return tuple(str(v[1]) for v in params.values() if isinstance(v, (tuple, list)) and len(v) > 1)
+
+
+def user_text(message: dict, content: str) -> str:
+    """与 Chat 序列化共享的附加上下文拼接规则，保持参数插入顺序。"""
+    parts = user_text_parts(message)
+    if not parts:
         return content
-    parts = [str(v[1]) for v in params.values() if isinstance(v, (tuple, list)) and len(v) > 1]
     return "\n\n".join(p for p in (*parts, content) if p)
 
 
@@ -56,6 +63,65 @@ def needs_tool_projection(message: Dict[str, Any]) -> bool:
 def prefix_digest(messages: list[dict], count: int) -> str:
     """校验摘要覆盖的原文。忽略时间、头像、耗时等 UI 后补字段，编辑正文或工具调用必失效。"""
     return prefix_digests(messages, {count})[count]
+
+
+_CHECKPOINT_CHUNK = 16 * 1024
+_CHECKPOINT_DEPTH = 6
+
+
+def _has_long_text(value: Any, parents: tuple[int, ...] = ()) -> bool:
+    """短消息保持整条走 C 编码器。只探测分段编码器能处理的标准容器和深度。"""
+    if type(value) is str:
+        return len(value) > _CHECKPOINT_CHUNK
+    # 从消息字段（深度 1）开始。循环引用直接交回 JSON 编码器报错，避免展开重复分支。
+    if type(value) not in (dict, tuple, list) or len(parents) + 1 >= _CHECKPOINT_DEPTH or id(value) in parents:
+        return False
+    parents += (id(value),)
+    for part in value.values() if type(value) is dict else value:
+        if type(part) is str:
+            if len(part) > _CHECKPOINT_CHUNK:
+                return True
+        elif _has_long_text(part, parents):
+            return True
+    return False
+
+
+def _update_large_field(update, encode, value, depth: int = 0) -> None:
+    """沿用检查点的 JSON 字节格式。大图、长正文及附加上下文只暂存一段转义结果。"""
+    if type(value) is str and len(value) > _CHECKPOINT_CHUNK:
+        # ensure_ascii=False 按码点转义，分段间没有状态。双引号只在整串首尾写入。
+        import orjson
+
+        update(b'"')
+        for start in range(0, len(value), _CHECKPOINT_CHUNK):
+            piece = value[start : start + _CHECKPOINT_CHUNK]
+            try:
+                quoted = orjson.dumps(piece)
+            except orjson.JSONEncodeError:
+                # 孤立代理码点沿用原来的 UnicodeEncodeError。
+                quoted = encode(piece).encode("utf-8")
+            update(memoryview(quoted)[1:-1])
+            del quoted
+        update(b'"')
+    elif depth < _CHECKPOINT_DEPTH and type(value) in (tuple, list):
+        update(b"[")
+        for index, item in enumerate(value):
+            if index:
+                update(b", ")
+            _update_large_field(update, encode, item, depth + 1)
+        update(b"]")
+    elif depth < _CHECKPOINT_DEPTH and type(value) is dict and all(type(k) is str for k in value):
+        update(b"{")
+        for index, key in enumerate(sorted(value)):
+            if index:
+                update(b", ")
+            update(encode(key).encode("utf-8"))
+            update(b": ")
+            _update_large_field(update, encode, value[key], depth + 1)
+        update(b"}")
+    else:
+        # 非字符串键、自定义对象和更深的嵌套仍由原编码器负责转换与循环引用检查。
+        update(encode(value).encode("utf-8"))
 
 
 def prefix_digests(messages: list[dict], offsets: set[int]) -> dict[int, str]:
@@ -87,9 +153,20 @@ def prefix_digests(messages: list[dict], offsets: set[int]) -> dict[int, str]:
             fields += ("failed",)
         # params 会被 chat 序列化器拼接到用户原文，按发送顺序校验。无附加参数的旧指纹仍有效。
         params = msg.get("params")
-        if role == "user" and isinstance(params, dict) and params:
-            fields += (list(params.items()),)
-        digest.update(encode(fields).encode("utf-8"))
+        ordered_params = list(params.items()) if role == "user" and isinstance(params, dict) and params else None
+        if ordered_params:
+            fields += (ordered_params,)
+        content = fields[1]
+        reasoning = fields[6]
+        if (
+            _has_long_text(content)
+            or _has_long_text(reasoning)
+            or (calls and any(call and len(call["function"]["arguments"]) > _CHECKPOINT_CHUNK for call in calls))
+            or (ordered_params and _has_long_text(ordered_params))
+        ):
+            _update_large_field(digest.update, encode, fields)
+        else:
+            digest.update(encode(fields).encode("utf-8"))
         if i + 1 in offsets:
             results[i + 1] = digest.hexdigest()
     return results

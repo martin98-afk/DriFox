@@ -21,7 +21,6 @@ from PyQt5.QtWidgets import QHBoxLayout, QLabel, QLineEdit, QScrollArea, QVBoxLa
 from drifox_zero.sdk import (
     BodyLabel,
     CaptionLabel,
-    ConfirmDialog,
     PrimaryPushButton,
     StrongBodyLabel,
     SwitchButton,
@@ -32,7 +31,6 @@ from drifox_zero.sdk import (
 from drifox_zero.sdk import MODEL_TIERS, normalize_model_profiles
 from drifox_zero.sdk import bind_theme_qss, caps_for, font_size_css, get_icon, replay_theme_qss
 from drifox_zero.sdk import get_font_family_css
-from drifox_zero.sdk import ModelPickerRow, build_model_tree
 
 _PLUGIN_NAME = "system-subagent"
 # 与 plugins.conversation_engine.contracts.subagent._PROFILE_ID_RE 同口径：小写字母开头，最长 48
@@ -175,8 +173,8 @@ class _ProfileRow(QWidget):
         self.setObjectName("subagentProfileRow")
         # QWidget 子类不置位则 QSS 的 background/border 完全不绘制——
         # 行分隔线此前就是这样静默失效的，四行档案看不出边界。
-        self.setAttribute(Qt.WA_StyledBackground, True)
-        self.setAttribute(Qt.WA_Hover, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self._id_edit: Optional[QLineEdit] = None
         self._build(tree)
         bind_theme_qss(self, self._qss)
@@ -191,7 +189,7 @@ class _ProfileRow(QWidget):
         # 等级色条：独立控件而非行 border，行间自然留白，四段互不相连
         self._tier_bar = QWidget(self)
         self._tier_bar.setObjectName("subagentTierBar")
-        self._tier_bar.setAttribute(Qt.WA_StyledBackground, True)
+        self._tier_bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self._tier_bar.setFixedWidth(3)
         layout.addWidget(self._tier_bar)
 
@@ -237,6 +235,8 @@ class _ProfileRow(QWidget):
         else:
             layout.addLayout(right, 2)
 
+        from drifox_zero.sdk import ModelPickerRow
+
         self._model = ModelPickerRow(tree, follow_label=_FOLLOW_UNIFIED, parent=self)
         # 不固定宽度：固定值会把「服务商 + 模型名」截成半截，右列拉伸后能看全
         self._model.setMinimumWidth(_MODEL_MIN_W)
@@ -251,7 +251,8 @@ class _ProfileRow(QWidget):
             right.addWidget(cancel)
             right.addWidget(confirm)
             for box in (self._name, self._desc, self._id_edit):
-                box.returnPressed.connect(confirm.click)
+                if box is not None:
+                    box.returnPressed.connect(confirm.click)
         else:
             # 常驻可见：删除是高频动作，藏进 hover 等于只给鼠标留路径
             remove = TransparentToolButton(get_icon("删除"), self)
@@ -264,6 +265,8 @@ class _ProfileRow(QWidget):
             self._model.valueChanged.connect(lambda _value: self._commit())
 
     def _confirm_remove(self):
+        from drifox_zero.sdk import ConfirmDialog
+
         name = self._name.text().strip() or self._profile["id"]
         dialog = ConfirmDialog(
             title="删除模型档案",
@@ -386,6 +389,8 @@ class ModelProfilesCard(QWidget):
         title = StrongBodyLabel("模型档案", self)
         layout.addWidget(title)
 
+        from drifox_zero.sdk import ModelPickerRow
+
         self._unified = ModelPickerRow(self._tree, follow_label=_FOLLOW_UNIFIED, parent=self)
         self._unified.setMinimumWidth(_MODEL_MIN_W)
         self._unified.valueChanged.connect(lambda _value: self._save_general())
@@ -405,7 +410,7 @@ class ModelProfilesCard(QWidget):
         switch_box = QWidget(self)
         switch_layout = QHBoxLayout(switch_box)
         switch_layout.setContentsMargins(0, 0, 0, 0)
-        switch_layout.addWidget(self._enabled, 0, Qt.AlignLeft)
+        switch_layout.addWidget(self._enabled, 0, Qt.AlignmentFlag.AlignLeft)
         switch_layout.addStretch(1)
         layout.addLayout(
             _field_row(
@@ -438,11 +443,31 @@ class ModelProfilesCard(QWidget):
         self._add_button.clicked.connect(self._start_add)
         add_row = QHBoxLayout()
         add_row.setContentsMargins(0, 8, 0, 0)
-        add_row.addWidget(self._add_button, 0, Qt.AlignLeft)
+        add_row.addWidget(self._add_button, 0, Qt.AlignmentFlag.AlignLeft)
         add_row.addStretch(1)
         layout.addLayout(add_row)
 
     # ── 配置读写 ────────────────────────────────────────
+
+    @staticmethod
+    def search_items():
+        yield {"key": "subagent_model", "path": ["统一模型"]}
+        yield {"key": "tiered_models", "path": ["按任务难度分级"]}
+        yield {"key": "model_profiles", "path": ["新建档案"], "keywords": ["新增模型档案"]}
+        for tier, label in (("top", "顶级"), ("high", "高级"), ("medium", "中级"), ("basic", "基础")):
+            yield {"key": "model_" + tier, "path": [label, "模型"]}
+            yield {"key": "label_" + tier, "path": [label, "档案名称"]}
+            yield {"key": "desc_" + tier, "path": [label, "档案描述"]}
+
+    def reveal_setting(self, key):
+        general = {"subagent_model": self._unified, "tiered_models": self._enabled, "model_profiles": self._add_button}
+        if key in general:
+            return general[key]
+        field, _, tier = key.partition("_")
+        for row in self._rows_host.findChildren(_ProfileRow):
+            if row._profile["id"] == tier:
+                return {"model": row._model, "label": row._name, "desc": row._desc}.get(field)
+        return None
 
     def _load_model_tree(self) -> list:
         """服务商树（provider.list × model.enumerate，按插件 manifest 授权裁剪）。"""
@@ -450,6 +475,8 @@ class ModelProfilesCard(QWidget):
         enumerate_models = caps_for("model.enumerate", plugin=_PLUGIN_NAME, surface="ui")
         if not callable(list_providers) or not callable(enumerate_models):
             return []
+        from drifox_zero.sdk import build_model_tree
+
         return build_model_tree(list_providers, enumerate_models)
 
     def _read_value(self, key: str, default: Any = "") -> Any:
@@ -508,7 +535,7 @@ class ModelProfilesCard(QWidget):
         """按当前档案重绘全部行（只在增删后调用）。"""
         while self._rows_layout.count():
             item = self._rows_layout.takeAt(0)
-            widget = item.widget()
+            widget = item.widget() if item is not None else None
             if widget is not None:
                 widget.setParent(None)
                 widget.deleteLater()
@@ -595,7 +622,7 @@ class ModelProfilesCard(QWidget):
     def _show_error(self, message: str) -> None:
         self._error.setText(message)
         self._error.setVisible(True)
-        if self._editor is not None:
+        if self._editor is not None and self._editor._id_edit is not None:
             self._editor._id_edit.setFocus()
             self._editor._id_edit.selectAll()
             QTimer.singleShot(50, self._reveal_editor)

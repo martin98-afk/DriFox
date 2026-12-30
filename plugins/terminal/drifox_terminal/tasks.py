@@ -1,6 +1,5 @@
 """终端插件拥有的后台 PTY。每次运行有独立的进程树和可回放的原始终端流。"""
 
-import atexit
 import codecs
 import os
 import queue
@@ -16,6 +15,7 @@ from loguru import logger
 
 from drifox_zero.sdk import caps_for
 
+from . import TaskStore, shared_store
 from .shell import PlatformPty
 
 
@@ -140,10 +140,12 @@ class TerminalTask:
 
 
 class BackgroundTaskManager:
-    def __init__(self):
-        self._tasks = {}
-        self._lock = threading.RLock()
-        self._callbacks = []
+    def __init__(self, store=None):
+        store = store if store is not None else TaskStore()
+        self._tasks = store.tasks
+        self._lock = store.lock
+        self._callbacks = store.callbacks
+        self.shutdown = store.shutdown
 
     def on_task_event(self, callback):
         with self._lock:
@@ -251,15 +253,5 @@ class BackgroundTaskManager:
         output = task.tail(max(1, int(lines or 100)))
         return f"任务: {task_id}\n状态: {task.status}\nPID: {task.pid}\n命令: {task.command}\n---\n{output}"
 
-    def shutdown(self):
-        with self._lock:
-            tasks = tuple(self._tasks.values())
-            self._tasks.clear()
-            for task in tasks:
-                task.stopping.set()
-        for task in tasks:
-            task.thread.join(5)
 
-
-manager = BackgroundTaskManager()
-atexit.register(manager.shutdown)
+manager = BackgroundTaskManager(shared_store)

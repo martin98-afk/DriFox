@@ -275,6 +275,49 @@ class SubAgentLogRepository:
         )
         return success
 
+    @classmethod
+    def clean_database(cls, path, stop, days: int) -> None:
+        """分批删除过期日志。只读扫描不占用写锁，提交前复核时间，允许关闭时中断。"""
+        import sqlite3
+        from contextlib import closing
+        from pathlib import Path
+
+        if stop.is_set():
+            return
+        deleted = 0
+        cutoff = (datetime.now() - timedelta(days=days)).isoformat()
+        try:
+            uri = Path(path).resolve().as_uri() + "?mode=rw"
+            with closing(sqlite3.connect(uri, uri=True)) as conn:
+                conn.set_progress_handler(lambda: int(stop.is_set()), 10000)
+                if not conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (cls.TABLE_NAME,)
+                ).fetchone():
+                    return
+                # 不创建空日志表，也不在空库上开启写事务。
+                start = -(1 << 63)
+                while not stop.is_set():
+                    rows = conn.execute(
+                        f'SELECT rowid FROM "{cls.TABLE_NAME}" WHERE rowid >= ? AND updated_at < ? ORDER BY rowid LIMIT 128',
+                        (start, cutoff),
+                    ).fetchall()
+                    if not rows or stop.is_set():
+                        break
+                    params = ",".join("?" for _ in rows)
+                    with conn:
+                        deleted += conn.execute(
+                            f'DELETE FROM "{cls.TABLE_NAME}" WHERE rowid IN ({params}) AND updated_at < ?',
+                            (*(row[0] for row in rows), cutoff),
+                        ).rowcount
+                    if len(rows) < 128 or rows[-1][0] == (1 << 63) - 1:
+                        break
+                    start = rows[-1][0] + 1
+            if deleted:
+                logger.info(f"[Cleanup] 已清理 {deleted} 条子代理日志（保留{days}天）")
+        except Exception as exc:
+            if not stop.is_set():
+                logger.warning(f"[Cleanup] 子代理日志清理异常: {exc}")
+
     def clear_old_tasks(self, days: int = 7) -> int:
         """清理旧任务（默认保留7天）"""
         if not self._ensure_table():

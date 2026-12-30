@@ -641,7 +641,7 @@ registerPage('capabilities', function (row) {
             title.append(el('strong','',tabs[name]),el('div','ca-note',preview));
             const summary=keyword&&found.length?found.length+' 项匹配':!items.length?'暂无':(name==='lsp'?'运行中 ':'已启用 ')+count;
             const countText=name==='skills'?summary.replace('已启用','常用'):summary;
-            tile.append(title,el('span','ca-number',page.error||countText),el('span','ca-arrow'));
+            tile.append(title,el('span','ca-number',page.error?'加载失败，点击重试':countText),el('span','ca-arrow'));
             if(page.unknown)tile.title=page.unknown+' 组暂无明细，未计入数量';
             wall.append(tile);
         }
@@ -872,10 +872,16 @@ registerPage('capabilities', function (row) {
         // 完整列表已挂载时按行筛选，直接搜索进入的局部列表仍按需创建。
         const searchable=!servers && !keyword && filter==='全部' && data.groups.every(g=>g.items.length);
         const sections=[];
+        let excludedMatches=0;
         for(const g of data.groups||[]){
             const off=g.available===false||g.checked===false;
             const terms=keyword?keyword.split(/\s+/).filter(w=>!match(g,w)):[];
-            const items=g.items.filter(it=>terms.every(w=>match(it,w))&&accepts(it,g));
+            const items=g.items.filter(it=>{
+                if(!terms.every(w=>match(it,w)))return false;
+                if(accepts(it,g))return true;
+                if(keyword)excludedMatches++;
+                return false;
+            });
             if(!items.length&&(data.rows||g.items.length||!match(g,keyword)||filter!=='全部'))continue;
 
             const head=el('div','ca-line ca-group'),caption=el('div','ca-grow');
@@ -1259,12 +1265,24 @@ registerPage('capabilities', function (row) {
             opened=false;root.classList.remove('reading');
             if(!list.childElementCount){
                 const empty=el('div','ca-empty-text');
-                empty.append(el('p','ca-note',tab==='mcp'&&!keyword?'还没有服务，可添加或导入。':'没有匹配的条目'));
-                if(keyword||filter!=='全部')empty.append(button('显示全部',()=>{filter='全部';q.value='';q.oninput()}));
+                if(excludedMatches){
+                    empty.append(el('p','ca-note',`当前筛选隐藏了 ${excludedMatches} 个匹配项`),
+                        button('显示匹配项',()=>{filter='全部';q.oninput();q.focus()}));
+                }else{
+                    const initialHints={
+                        mcp:'还没有服务，可添加或导入。',
+                        hooks:'还没有钩子。点击上方「添加」，设置何时自动执行操作。',
+                        skills:'还没有技能。点击上方「导入」，从本机选择技能。',
+                        lsp:'暂无语言服务。可在插件市场查找对应语言的 LSP 插件。'
+                    };
+                    const initial=!keyword&&filter==='全部';
+                    empty.append(el('p','ca-note',initial?(initialHints[tab]||'暂无'+tabs[tab]):'没有匹配的条目'));
+                    if(keyword||filter!=='全部')empty.append(button('显示全部',()=>{filter='全部';q.value='';q.oninput();q.focus()}));
+                }
                 list.append(empty);
             }
             selected='';lastSelByTab[tab]='';
-            clearDetail('没有匹配的条目');
+            clearDetail('');
             return;
         }
 
@@ -1779,7 +1797,13 @@ registerPage('capabilities', function (row) {
         const targetTop=listPosBag[tab]||0;
         const mainTopPrev=main.scrollTop;
         ++docRequest;main.textContent='';main.classList.toggle('panes',!!data?.groups);if(!data)return;
-        if(data.error){main.textContent=data.error;return}
+        if(data.error){
+            const notice=el('div','ca-empty-text');
+            notice.setAttribute('role','status');
+            notice.append(el('p','ca-note',tabs[tab]+'暂时无法加载'),button('重新加载',()=>load(tab,true)));
+            main.append(notice);
+            return;
+        }
         const keyword=q.value.trim().toLowerCase();
         if(tab!=='overview')filters();
         if(tab==='overview'){

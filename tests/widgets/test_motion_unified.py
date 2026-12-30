@@ -112,6 +112,36 @@ def test_fade_can_reverse_and_snap_during_playback(qapp, monkeypatch):
     assert finished == ["snap"]
 
 
+def test_fade_finish_drops_callback_and_can_restart(qtbot, monkeypatch):
+    import gc
+    import weakref
+
+    from PyQt5.QtWidgets import QWidget
+
+    from plugins.qt_frontend.utils.motion import fade_widget
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    widget = QWidget()
+    qtbot.addWidget(widget)
+    events = []
+
+    def reverse():
+        events.append("out")
+        fade_widget(widget, 1.0, duration=100, on_finished=lambda: events.append("in"))
+
+    ref = weakref.ref(reverse)
+    assert fade_widget(widget, 0.0, duration=100, on_finished=reverse)
+    del reverse
+    gc.collect()
+    animation = widget._fade_anim
+    animation.setCurrentTime(100)
+    assert events == ["out"] and widget._fade_anim is animation
+    assert ref() is None
+    animation.setCurrentTime(100)
+    assert events == ["out", "in"]
+    assert widget._fade_effect.opacity() == pytest.approx(1.0)
+
+
 def test_retarget_skips_subpixel_change(qapp):
     """<1px 的变化不值得一次完整动画（否则是无意义的抖动）"""
     from PyQt5.QtCore import QVariantAnimation
@@ -308,7 +338,45 @@ def test_composer_hover_reverses_without_reset_frame(qtbot, monkeypatch):
     assert hover.progress == 0 and not hover.state()
 
 
+def test_large_card_settles_before_first_oversized_paint(qtbot, monkeypatch):
+    from PyQt5.QtWidgets import QGraphicsOpacityEffect, QWidget
+
+    from plugins.qt_frontend.utils.design_tokens import fade_in_widget
+
+    monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: True))
+    viewport = QWidget()
+    qtbot.addWidget(viewport)
+    viewport.resize(860, 400)
+    card = QWidget(viewport)
+    card.resize(800, 200)
+    viewport.show()
+    fade_in_widget(card)
+    initial = card.graphicsEffect()
+    card.resize(800, 320)
+    assert initial is not None and card.graphicsEffect() is initial
+    # Servo 返回真实正文高度时，不能为整个长页面合成离屏透明图。
+    card.resize(800, 30000)
+    assert card.graphicsEffect() is None and card._fade_anim is None
+    assert not viewport.grab().isNull()
+    fade_in_widget(card)
+    assert card.graphicsEffect() is None
+
+    # 相同的逻辑尺寸在高分屏上需要更多像素。
+    card.resize(800, 1800)
+    monkeypatch.setattr(card, "devicePixelRatioF", lambda: 2.0)
+    fade_in_widget(card)
+    assert card.graphicsEffect() is None
+
+    card.resize(800, 200)
+    fade_in_widget(card)
+    replacement = QGraphicsOpacityEffect(card)
+    card.setGraphicsEffect(replacement)
+    card.resize(800, 30000)
+    assert card.graphicsEffect() is replacement
+
+
 def test_entry_fade_releases_effect_without_removing_replacement(qtbot, monkeypatch):
+    from PyQt5 import sip
     from PyQt5.QtWidgets import QGraphicsOpacityEffect, QWidget
 
     from plugins.qt_frontend.utils.design_tokens import Animations, fade_in_widget
@@ -319,10 +387,11 @@ def test_entry_fade_releases_effect_without_removing_replacement(qtbot, monkeypa
     fade_in_widget(widget, 30)
     qtbot.waitUntil(lambda: widget.graphicsEffect() is None)
     fade_in_widget(widget, 60)
+    previous = widget._fade_anim
     effect = QGraphicsOpacityEffect(widget)
     widget.setGraphicsEffect(effect)
     qtbot.wait(100)
-    assert widget.graphicsEffect() is effect
+    assert widget.graphicsEffect() is effect and sip.isdeleted(previous)
 
 
 @pytest.mark.parametrize("enabled", [True, False])

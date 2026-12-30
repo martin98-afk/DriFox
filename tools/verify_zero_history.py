@@ -19,7 +19,7 @@ def drive_history(app, root):
 
     directory = root / "plugins/qt_frontend"
     target = directory / "widgets/bottom_input_area.py"
-    source = target.read_text()
+    source = target.read_text(encoding="utf-8")
     host = PluginHostService.get_instance()
     while True:
         windows = {type(w).__name__: w for w in app.allWidgets() if w.isVisible()}
@@ -102,7 +102,7 @@ def drive_history(app, root):
     store = root / "plugins/session_storage"
     loaded = store / "utils/history_manager.py"
     manifest = store / ".drifox-plugin/plugin.json"
-    old = manifest.read_text()
+    old = manifest.read_text(encoding="utf-8")
     changed = json.loads(old)
     changed["capabilities"] = []
     moved = loaded.with_suffix(".missing")
@@ -111,7 +111,8 @@ def drive_history(app, root):
     try:
         # 删除已跟踪的文件会保留旧模块，单独改名不再构成不兼容迁移。
         # 同路径放入改变模块初始化的有效源码，验证拒绝更新后旧界面仍能切换。
-        write(loaded, moved.read_text().replace("import copy\n", "import copy\nimport decimal\n", 1))
+        # 添加已加载模块的 import 现已支持热替换，用模块级调用验证初始化变更。
+        write(loaded, moved.read_text(encoding="utf-8") + "\ncopy.copy(())\n")
         write(manifest, json.dumps(changed, ensure_ascii=False))
         yield from wait(lambda: store in _retry, "没有捕获不兼容迁移")
         yield from click("zero-first", "migration")

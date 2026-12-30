@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""SpinBox 滚轮守卫：数字框不再吃滚轮改值，滚轮交给外层滚动容器。
+"""应用级滚轮入口，普通 Qt 视口按需接入，数字框把滚轮交给外层滚动容器。
 
 ## 背景
 
@@ -24,21 +24,36 @@ from __future__ import annotations
 
 from loguru import logger
 
-from PyQt5.QtCore import QEvent, QObject
-from PyQt5.QtWidgets import QAbstractScrollArea, QAbstractSpinBox, QApplication
+from PyQt5.QtCore import QEvent, QObject, Qt
+from PyQt5.QtWidgets import QAbstractScrollArea, QAbstractSpinBox, QApplication, QScrollBar, QWidget
 
+from .scroll_tuning import ensure_wheel_filter, scroll_wheel_to
 from .ui_event_guard import install_event_guard
 
 
 class _SpinBoxWheelGuard(QObject):
-    """应用级事件过滤器：SpinBox 的滚轮转给外层滚动区。"""
+    """应用级滚轮入口，保留数字框防误改行为。"""
 
-    def eventFilter(self, obj, event):  # noqa: N802 - Qt 回调
-        if event.type() != QEvent.Wheel or not isinstance(obj, QAbstractSpinBox):
+    def eventFilter(self, a0, a1):  # noqa: N802 - Qt 回调
+        obj, event = a0, a1
+        if event is None or event.type() != QEvent.Type.Wheel or not isinstance(obj, QWidget):
             return False
-        event.ignore()
-        self._forward_to_scroll_area(obj, event)
-        return True
+        if isinstance(obj, QAbstractSpinBox):
+            event.ignore()
+            self._forward_to_scroll_area(obj, event)
+            return True
+
+        parent = obj.parentWidget()
+        if isinstance(parent, QAbstractScrollArea) and parent.viewport() is obj:
+            # 只安装一次，让控件上的过滤器正常处理当前事件，避免同一拍滚两次。
+            ensure_wheel_filter(parent)
+        elif isinstance(obj, QScrollBar) and obj.orientation() == Qt.Orientation.Vertical and parent is not None:
+            area = parent.parentWidget()
+            if isinstance(area, QAbstractScrollArea) and area.verticalScrollBar() is obj and not obj.isSliderDown():
+                flt = ensure_wheel_filter(area)
+                if flt is not None:
+                    return flt.handle_wheel(event)
+        return False
 
     @staticmethod
     def _forward_to_scroll_area(widget, event) -> None:
@@ -47,7 +62,7 @@ class _SpinBoxWheelGuard(QObject):
         while parent is not None:
             if isinstance(parent, QAbstractScrollArea):
                 try:
-                    parent.wheelEvent(event)
+                    scroll_wheel_to(parent, event)
                 except Exception as e:  # noqa: BLE001 — 滚动失败也不该影响交互
                     logger.debug(f"[WheelGuard] 转交滚轮失败: {e}")
                 return
@@ -66,6 +81,6 @@ def install_guard(app=None) -> bool:
     if getattr(app, "_drifox_spinbox_wheel_guard", None) is not None:
         return False
     guard = _SpinBoxWheelGuard(app)
-    install_event_guard(app, QEvent.Wheel, guard)
-    app._drifox_spinbox_wheel_guard = guard  # 挂住引用，防止被 GC 后过滤器失效
+    install_event_guard(app, QEvent.Type.Wheel, guard)
+    app.__dict__["_drifox_spinbox_wheel_guard"] = guard  # 挂住引用，防止被 GC 后过滤器失效
     return True

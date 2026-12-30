@@ -11,7 +11,7 @@
 静默销毁，无 on_close 通知；插件侧如需清理，在其 widget 析构中自理。
 """
 
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 from PyQt5.QtCore import QPoint
 from PyQt5.QtGui import QGuiApplication, QIcon
@@ -142,7 +142,7 @@ class PluginWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if icon is not None:
             self.titleBar.set_window_icon(icon)
 
-    def _build_content(self, widget_class: type, context_provider=None) -> QWidget:
+    def _build_content(self, widget_class: type | Callable[..., QWidget], context_provider=None) -> QWidget:
         """创建内容页；widget_class 初始化失败时退回空 QWidget（不炸弹窗）
 
         context_provider: 可选拉模型上下文提供者（无参回调），构造后按

@@ -20,6 +20,7 @@ API Key 字段存长效 refresh_token，聊天请求自动换取短效 access_to
 
 import threading
 import time
+import weakref
 from pathlib import Path
 
 from drifox_zero.sdk import ProviderDef
@@ -39,8 +40,8 @@ SLOW_DOWN_PENALTY_SEC = 5
 
 _CACHE_NAME = "openai_codex"
 _REFRESH_SKEW_SEC = 5 * 60
-_REFRESH_LOCK = threading.Lock()
 _SHARED = None
+_reauth_notice = threading.Lock()
 
 
 def _shared():
@@ -67,55 +68,43 @@ def _account_id_from_token(oa, access):
 # ── 凭据缓存与刷新 ─────────────────────────────────────────────
 
 
-def _fresh_entry(llm_config):
-    """返回未临期的缓存条目 dict；过期/未登录返回 {}。"""
-    api_key = str((llm_config or {}).get("API_KEY", "") or "").strip()
-    if not api_key:
-        return {}
-    entry = _shared().cache_get(_CACHE_NAME, api_key)
-    access = str(entry.get("access_token") or "")
-    if access and float(entry.get("expires_at") or 0) > time.time() + _REFRESH_SKEW_SEC:
-        return entry
-    return {}
-
-
-def _do_refresh(api_key):
+def _do_refresh(api_key, store, entry):
     oa = _shared()
-    entry = oa.cache_get(_CACHE_NAME, api_key)
-    refresh = str(entry.get("refresh_token") or api_key)
+    refresh = store.renewal_key(api_key, entry)
     status, data = oa.request_json(
         TOKEN_URL,
         form_body={"grant_type": "refresh_token", "refresh_token": refresh, "client_id": CLIENT_ID},
         allow_error=True,
     )
     if status != 200 or not isinstance(data, dict) or not data.get("access_token"):
-        raise RuntimeError(f"OpenAI Codex 令牌刷新失败：HTTP {status}，请重新登录")
+        raise oa.refresh_error("OpenAI Codex", status, data)
     access = str(data["access_token"])
     account_id = _account_id_from_token(oa, access) or str(entry.get("account_id") or "")
-    new_entry = oa.cache_put(
-        _CACHE_NAME,
+    return store.put(
         api_key,
         access_token=access,
         refresh_token=str(data.get("refresh_token") or refresh),
-        expires_at=time.time() + float(data.get("expires_in") or 3600) - _REFRESH_SKEW_SEC,
+        expires_at=time.time() + float(data.get("expires_in") or 3600),
         account_id=account_id,
         issued_at=time.time(),
     )
-    return new_entry
 
 
 def _get_entry(llm_config):
-    entry = _fresh_entry(llm_config)
-    if entry:
-        return entry
-    api_key = str((llm_config or {}).get("API_KEY", "") or "").strip()
-    if not api_key:
-        return {}
-    with _REFRESH_LOCK:
-        entry = _fresh_entry(llm_config)
-        if entry:
-            return entry
-        return _do_refresh(api_key)
+    return _shared().session(_CACHE_NAME, llm_config, _do_refresh, _REFRESH_SKEW_SEC)
+
+
+def _notify_reauth(*, access_valid=False):
+    # 仅在发起请求时提示一次，避免用量轮询或多个并发请求反复弹窗。
+    if not _reauth_notice.acquire(blocking=False):
+        return
+    if not _notify_desktop(
+        "Codex 需要重新授权",
+        ("当前仍可对话，但无法自动续期。" if access_valid else "登录已失效。")
+        + "请在设置 → 供应商中登录 Codex，等 DriFox 显示授权成功后保存。",
+        duration=10000,
+    ):
+        _reauth_notice.release()
 
 
 def _authorization(llm_config):
@@ -125,9 +114,13 @@ def _authorization(llm_config):
     except Exception as e:
         from loguru import logger
 
+        if getattr(e, "terminal", False):
+            _notify_reauth()
         logger.warning(f"[OpenAI Codex OAuth] 获取访问令牌失败：{e}")
         return ""
     access = str(entry.get("access_token") or "")
+    if entry.get("refresh_denied"):
+        _notify_reauth(access_valid=bool(access))
     return f"Bearer {access}" if access else ""
 
 
@@ -141,22 +134,7 @@ def _account_id_header(llm_config):
 
 
 def _force_refresh(llm_config):
-    """401 自愈：忽略本地过期时间强制换新 access_token。"""
-    from loguru import logger
-
-    api_key = str((llm_config or {}).get("API_KEY", "") or "").strip()
-    if not api_key:
-        return False
-    with _REFRESH_LOCK:
-        entry = _shared().cache_get(_CACHE_NAME, api_key)
-        if time.time() - float(entry.get("issued_at") or 0) < 10:
-            return bool(entry.get("access_token"))
-        try:
-            _do_refresh(api_key)
-            return True
-        except Exception as e:
-            logger.warning(f"[OpenAI Codex OAuth] 401 后强制刷新失败：{e}")
-            return False
+    return _shared().force_refresh(_CACHE_NAME, llm_config, _do_refresh, _REFRESH_SKEW_SEC)
 
 
 _EXTRA_HEADERS = {
@@ -177,8 +155,42 @@ def _as_int(value, default=0):
         return default
 
 
-def _request_device(oa):
-    status, data = oa.request_json(DEVICE_USER_CODE_URL, json_body={"client_id": CLIENT_ID}, allow_error=True)
+def _device_request(oa, url, cancel_event, *, deadline=None, interval=1, **body):
+    """短暂断网不丢掉当前设备码。授权码只在代理确定尚未建隧道时重试。"""
+    from loguru import logger
+
+    exchange = url == TOKEN_URL
+    delays = (2, 4, 8, 12, 16, 20)
+    for attempt in range(len(delays) + 1):
+        if cancel_event is not None and cancel_event.is_set():
+            raise oa.OAuthCancelled()
+        if deadline is not None and time.monotonic() >= deadline:
+            raise RuntimeError("设备码已过期，请重新登录")
+        try:
+            status, data = oa.request_json(url, allow_error=True, **body)
+        except oa.OAuthTransportError as exc:
+            if not exc.transient:
+                raise
+            if exchange and not exc.tunnel_status:
+                raise RuntimeError("授权码已提交，但未收到确认。请检查网络后重新登录。") from None
+            reason = f"代理连接失败（{exc.tunnel_status}）" if exc.tunnel_status else "网络连接中断"
+        else:
+            if exchange or status not in (408, 429, 500, 502, 503, 504):
+                return status, data
+            reason = f"授权服务暂不可用（HTTP {status}）"
+            if status == 429:
+                interval += SLOW_DOWN_PENALTY_SEC
+        if attempt == len(delays):
+            raise RuntimeError(f"{reason}，多次重试未成功。请检查网络后重新登录。")
+        delay = max(interval, delays[attempt])
+        if deadline is not None:
+            delay = min(delay, max(0, deadline - time.monotonic()))
+        logger.warning(f"[OpenAI Codex OAuth] {reason}，{delay:g} 秒后重试（第 {attempt + 1} 次）")
+        oa.interruptible_sleep(delay, cancel_event)
+
+
+def _request_device(oa, cancel_event=None):
+    status, data = _device_request(oa, DEVICE_USER_CODE_URL, cancel_event, json_body={"client_id": CLIENT_ID})
     if status == 404:
         raise RuntimeError("OpenAI Codex 设备码登录未在该服务启用")
     if status != 200 or not isinstance(data, dict) or not data.get("device_auth_id"):
@@ -188,13 +200,16 @@ def _request_device(oa):
 
 def _poll_device_token(oa, device, cancel_event):
     interval = max(1.0, float(_as_int(device.get("interval"), 5)))
-    deadline = time.time() + 15 * 60
+    deadline = time.monotonic() + 15 * 60
     oa.interruptible_sleep(interval, cancel_event)
-    while time.time() < deadline:
-        status, data = oa.request_json(
+    while time.monotonic() < deadline:
+        status, data = _device_request(
+            oa,
             DEVICE_TOKEN_URL,
+            cancel_event,
+            interval=interval,
+            deadline=deadline,
             json_body={"device_auth_id": device["device_auth_id"], "user_code": device["user_code"]},
-            allow_error=True,
         )
         if status == 200 and isinstance(data, dict):
             if data.get("authorization_code") and data.get("code_verifier"):
@@ -221,13 +236,15 @@ def _poll_device_token(oa, device, cancel_event):
 
 
 def _do_login(oa, cancel_event):
-    device = _request_device(oa)
+    device = _request_device(oa, cancel_event)
     user_code = str(device.get("user_code") or "")
     oa.open_browser(DEVICE_VERIFICATION_URI)
     oa.copy_to_clipboard(user_code)
     polled = _poll_device_token(oa, device, cancel_event)
-    status, data = oa.request_json(
+    status, data = _device_request(
+        oa,
         TOKEN_URL,
+        cancel_event,
         form_body={
             "grant_type": "authorization_code",
             "client_id": CLIENT_ID,
@@ -235,7 +252,6 @@ def _do_login(oa, cancel_event):
             "code_verifier": polled["code_verifier"],
             "redirect_uri": DEVICE_REDIRECT_URI,
         },
-        allow_error=True,
     )
     if status != 200 or not isinstance(data, dict) or not data.get("access_token"):
         raise RuntimeError(f"OpenAI Codex 换取令牌失败（HTTP {status}）")
@@ -250,7 +266,7 @@ def _do_login(oa, cancel_event):
         api_key,
         access_token=access,
         refresh_token=refresh,
-        expires_at=time.time() + float(data.get("expires_in") or 3600) - _REFRESH_SKEW_SEC,
+        expires_at=time.time() + float(data.get("expires_in") or 3600),
         account_id=account_id,
         issued_at=time.time(),
     )
@@ -266,8 +282,43 @@ def _login(cancel_event=None):
         raise RuntimeError("登录已中止") from None
     return {
         "api_key": api_key,
-        "info": "登录成功（ChatGPT 订阅）：API Key 为长效续期令牌，user_code 已复制到剪贴板，请保存",
+        "info": "DriFox 已收到 Codex 授权，请点击「保存」使新登录生效。",
     }
+
+
+def _login_identity(oa, entry):
+    # 仅比较本机 OAuth 客户端收到的两次登录。不能凭相同 workspace 推断是同一用户。
+    claims = oa.jwt_payload(entry.get("access_token"))
+    if not isinstance(claims, dict) or str(claims.get("iss", "")).rstrip("/") != AUTH_BASE:
+        return None
+    if claims.get("client_id") != CLIENT_ID or not claims.get("sub"):
+        return None
+    workspace = _account_id_from_token(oa, entry.get("access_token"))
+    if not workspace or workspace != entry.get("account_id"):
+        return None
+    return claims["sub"], workspace
+
+
+def _recover_login(previous, draft):
+    """用户明确保存、原登录已被拒绝且同账号时，按一次本机轮换更新原配置。"""
+    oa = _shared()
+    store = oa._cache(_CACHE_NAME)
+    if not previous or not draft or previous == draft or not store.get(previous).get("refresh_denied"):
+        return False
+    first, second = sorted((previous, draft), key=store.path)
+    with store.locked(first), store.locked(second):
+        old, new = store.get(previous), store.get(draft)
+        if not old.get("refresh_denied") or new.get("refresh_denied") or not oa.fresh(new, 0):
+            return False
+        if not new.get("refresh_token") or new.get("issued_at", 0) <= old.get("issued_at", 0):
+            return False
+        identity = _login_identity(oa, old)
+        if not identity or identity != _login_identity(oa, new):
+            return False
+        # 只有原配置负责续期。草稿不再持有令牌，排队中的模型查询也不能重用它。
+        store.put(previous, **new)
+        store.put(draft, access_token="", refresh_token="", expires_at=0, transferred=True)
+        return True
 
 
 def _fetch_models(config):
@@ -315,25 +366,26 @@ _TIBO_SEEN_MAX = 200
 _tibo_lock = threading.Lock()
 _tibo_seen = None  # set[str] | None，None = 尚未从磁盘加载
 _tibo_watcher_started = False
+_tibo_stop = threading.Event()
 
 
-def _notify_desktop(title: str, message: str) -> bool:
+def _notify_desktop(title: str, message: str, *, duration: int = 0) -> bool:
     """经能力池 ui.notify（InfoBar）弹提示；返回是否已交给宿主。"""
     try:
         from drifox_zero.sdk import caps_for
 
         notify = caps_for("ui.notify", plugin="system-providers", surface="ui")
         if notify is not None:
-            # duration=0：InfoBar 不自动关闭，只能手动点关闭按钮
-            notify(title, message, kind="info", duration=0)
+            # 重置公告保留常驻行为，授权提示定时消失，避免重新登录后仍遮挡对话。
+            notify(title, message, kind="info", duration=duration)
             return True
         from loguru import logger
 
-        logger.debug("[OpenAI Codex OAuth] ui.notify 能力不可用，跳过重置公告提示")
+        logger.debug("[OpenAI Codex OAuth] ui.notify 能力不可用，跳过通知")
     except Exception as e:
         from loguru import logger
 
-        logger.debug(f"[OpenAI Codex OAuth] 重置公告提示发送失败: {e}")
+        logger.debug(f"[OpenAI Codex OAuth] 通知发送失败: {e}")
     return False
 
 
@@ -418,7 +470,7 @@ def _check_tibo_reset() -> None:
 
     无状态文件（首次）只播种现有公告不补弹历史；发送失败不记 seen 下轮重试。
     """
-    if not _tibo_acquire_check_slot():
+    if _tibo_stop.is_set() or not _tibo_acquire_check_slot():
         return
 
     # 公告无需登录，复用现有 JSON 客户端，避免空载轮询引入额外的 requests 依赖树。
@@ -430,7 +482,7 @@ def _check_tibo_reset() -> None:
     except RuntimeError:
         # 自定义代理、证书等环境保留原请求路径。
         status, data = _usage().http_json(_TIBO_FEED_URL, headers=headers)
-    if status != 200 or not isinstance(data, dict):
+    if _tibo_stop.is_set() or status != 200 or not isinstance(data, dict):
         return
     tweets = data.get("tweets")
     if not isinstance(tweets, list):
@@ -472,29 +524,37 @@ def _check_tibo_reset() -> None:
 
 
 def _start_tibo_watcher() -> None:
-    """启动后台守护线程检查 Tibo 重置公告：不依赖当前选中的 provider。
-
-    仅在桌面前端接入后启动。
-    """
+    """仅桌面启用，每次注册的后台轮询随入口卸载或回滚结束。"""
     global _tibo_watcher_started
-    if _tibo_watcher_started:
+    if _tibo_watcher_started or _tibo_stop.is_set():
         return
-    from drifox_zero.sdk import frontend_attached
+    from drifox_zero.sdk import frontend_attached, pool_for
 
     if not frontend_attached():
         return
-    _tibo_watcher_started = True
+    pool = pool_for(surface="ui")
+    if pool is None:
+        return
 
     def _loop():
-        time.sleep(10)
-        while True:
+        delay = 10.0
+        while not _tibo_stop.wait(delay):
             try:
                 _check_tibo_reset()
             except Exception:
                 pass
-            time.sleep(_TIBO_FEED_INTERVAL_S)
+            delay = _TIBO_FEED_INTERVAL_S
 
-    threading.Thread(target=_loop, daemon=True, name="codex-tibo-reset-watch").start()
+    with _tibo_lock:
+        if _tibo_watcher_started or _tibo_stop.is_set():
+            return
+        try:
+            pool.on_dispose(_tibo_stop.set)
+            threading.Thread(target=_loop, daemon=True, name="codex-tibo-reset-watch").start()
+        except RuntimeError:
+            # 入口已退役或解释器正在关闭，不影响服务商注册及手动查询。
+            return
+        _tibo_watcher_started = True
 
 
 def _fetch_usage(config):
@@ -531,31 +591,33 @@ def _usage():
     return _USAGE_MOD
 
 
+def _register_and_watch(registry, provider):
+    if registry.register(provider) is not False:
+        # 临时注册表也可能直接被丢弃。终结器仅持有退出信号，不反向持有定义或模块。
+        weakref.finalize(provider, _tibo_stop.set)
+        _start_tibo_watcher()
+
+
 def register(registry):
     """注册 OpenAI Codex (OAuth) 服务商定义"""
-    _start_tibo_watcher()
-    registry.register(
+    _register_and_watch(
+        registry,
         ProviderDef(
             name="OpenAI Codex (OAuth)",
             icon="openai-codex",
             api_url=CODEX_BASE_URL,
             auth_type="bearer",
-            default_model="gpt-6.1-sol",
+            default_model="gpt-6.2-sol",
             default_params={
                 "温度": 0.7,
                 "最大Token": 200000,
             },
             register_url="https://chatgpt.com/",
-            # 兜底池（未拉取模型列表时）：对齐 ChatGPT 订阅 /models 当前在售型号，
-            # 旧 gpt-5.3-codex / gpt-5.2 已被 ChatGPT 订阅通道下线（400 model_not_found）。
+            # 订阅账号可用范围以登录后返回的模型为准。
             models=[
-                "gpt-6.1-sol",
-                "gpt-6.1-terra",
                 "gpt-6.2-sol",
+                "gpt-6.2-astra",
                 "gpt-6.3-astra",
-                "gpt-6-sol",
-                "gpt-6-luna",
-                "gpt-5.6-luna",
             ],
             models_dev_id="openai",
             family="openai_codex_oauth",
@@ -569,10 +631,11 @@ def register(registry):
                 "session_header": "session-id",
                 "extra_headers": _EXTRA_HEADERS,
                 "login_hook": _login,
+                "recover_login_hook": _recover_login,
                 "models_hook": _fetch_models,
                 "auth_error_hook": _force_refresh,
-                "login_hint": "已打开浏览器并复制 user_code 到剪贴板：粘贴后自动回填（可点「中止」退出）",
+                "login_hint": "在浏览器粘贴设备码并授权。回到此页，等 DriFox 确认授权成功后再保存。",
             },
             coding_plan_fetcher=_fetch_usage,
-        )
+        ),
     )

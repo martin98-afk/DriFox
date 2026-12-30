@@ -21,7 +21,7 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
     white-space: nowrap;
 }
 .pe-field .pe-value { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; }
-.pe-field .input { flex: 1; height: 32px; font-size: .88em; }
+.pe-field .input { flex: 1; min-width: 0; height: 32px; font-size: .88em; }
 .pe-field .input.mono { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: .84em; }
 .pe-field .pe-icon { flex: 0 0 auto; width: 22px; height: 22px; border-radius: var(--r-xs); }
 .pe-field .pe-readonly { font-size: .9em; color: var(--text); }
@@ -66,6 +66,15 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
 .pe-toggle-label { font-size: .84em; color: var(--text-secondary); white-space: nowrap; }
 .pe-field .pe-toggle-group + .pe-toggle-group { margin-left: 8px; }
 .pe-field-toolbar .pe-toggle-group:last-of-type { margin-right: 8px; }
+/* 窄窗保留两个开关与操作按钮，按可用宽度换行。 */
+.pe-field-toolbar .pe-value { flex-wrap: wrap; justify-content: flex-end; }
+@media (max-width: 540px) {
+    .pe-field-toolbar { flex-direction: column; align-items: stretch; gap: 6px; padding-block: 8px; }
+    .pe-field-toolbar .pe-label { flex: auto; text-align: left; }
+    .pe-field-toolbar .pe-value { flex: auto; justify-content: space-between; }
+    .pe-field-toolbar .pe-toggle-group:first-child,
+    .pe-field-toolbar .pe-toggle-group + .pe-toggle-group { margin: 0; }
+}
 .pe-select { flex: 0 1 260px; height: 32px; }
 .pe-section-head {
     font-size: .8em;
@@ -91,7 +100,28 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
 .models { display: flex; flex-direction: column; gap: 10px; }
 .models-toolbar { display: flex; align-items: center; gap: 8px; }
 .models-toolbar .plugins-search { min-width: 0; }
+@media (min-height: 320px) {
+    .models-toolbar.pinned {
+        position: sticky;
+        top: 0;
+        z-index: 3;
+        padding-block: 6px;
+        background: var(--surface);
+        border-bottom: 1px solid var(--border);
+    }
+}
 .models-toolbar > .action { flex: 0 0 auto; }
+.models-toolbar .models-top[hidden] { display: none; }
+.models-toolbar .models-top:not([hidden]) {
+    display: flex; align-items: center; justify-content: center;
+    width: 28px; height: 28px; padding: 0;
+    animation: model-batch var(--hover-ms) ease-out;
+}
+.models-top::before {
+    content: ""; width: 8px; height: 8px;
+    border-left: 1.6px solid currentColor; border-top: 1.6px solid currentColor;
+    transform: translateY(2px) rotate(45deg);
+}
 .models-status { display: flex; align-items: center; min-width: 0; min-height: 28px; }
 .models-status .plugins-summary { display: block; color: var(--text-secondary); }
 .models-status .plugins-summary[hidden] { display: none; }
@@ -115,6 +145,9 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
 .models [tabindex]:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .model-head .sortable:hover { color: var(--text-secondary); }
 .model-head .sortable[data-sort-active="true"] { color: var(--accent); }
+.models .plugins-empty { overflow-wrap: anywhere; }
+.models .models-add-row:not([hidden]) ~ .plugins-empty .model-add-suggestion { display: none; }
+.models .plugins-empty .action { display: block; margin: 10px auto 0; color: var(--accent); }
 .models-add-row { display: flex; align-items: center; gap: 8px; }
 .models-add-row[hidden] { display: none; }
 .models-add-input { flex: 1; min-width: 180px; height: 32px; }
@@ -190,7 +223,18 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
 /* 全选只更新颜色。仅交互中的行创建过渡，避免整张表同时逐帧重绘。 */
 .model-row:hover, .model-row:focus-within { transition: background-color var(--hover-ms) ease-out; }
 .model-row + .model-row { border-top: 1px solid var(--border); }
-.model-row:hover { background: var(--hover); }
+.model-row:hover, .model-row:focus-within { background: var(--hover); }
+.models-list.windowed .model-row { min-height: var(--row-step); }
+.model-row:focus-within { position: relative; }
+.model-row:focus-within::before {
+    content: ""; position: absolute; left: 0; width: 3px; height: 1.15em;
+    top: calc(50% - .575em); border-radius: 2px; background: var(--accent);
+    animation: model-focus var(--hover-ms) ease-out;
+}
+@keyframes model-focus { from { opacity: .4; transform: scaleY(.5); } to { opacity: 1; transform: scaleY(1); } }
+.models-status .plugins-summary { font-variant-numeric: tabular-nums; }
+.models-batch-bar:not([hidden]) { animation: model-batch var(--hover-ms) ease-out; }
+@keyframes model-batch { from { opacity: .5; transform: translateY(2px); } to { opacity: 1; transform: none; } }
 .model-row[data-selected="true"] { background: var(--selected); }
 .model-row[data-enabled="false"] .model-name { color: var(--text-secondary); }
 .model-row[data-selected="true"] .model-name { color: var(--text); }
@@ -274,6 +318,8 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
 @media (max-width: 620px) {
     .model-head .model-prices, .model-head-tail { display: none; }
     .model-row { align-items: flex-start; padding: 8px; }
+    .models-list.windowed .model-row { align-items: center; }
+    .models-list.windowed .model-check { margin-top: 0; }
     .model-head { padding-inline: 8px; }
     .model-check { margin-top: 4px; }
     .model-row .model-text { flex: 1 1 0; }
@@ -337,9 +383,33 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
 .models-cand-head:focus-visible, .models-cand-chip:focus-visible {
     outline: 2px solid var(--accent); outline-offset: -2px;
 }
+.models-cand-nav { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin: 4px 0; }
+.models-cand-nav[hidden] { display: none; }
+.models-cand-nav .hint-wrap { flex: 1 1 128px; }
+.models-cand-nav .input { height: 30px; font-size: .86em; }
+.models-cand-controls { display: flex; align-items: center; gap: 4px; margin-left: auto; }
+.models-cand-controls span {
+    min-width: 64px; text-align: center; font-size: .82em; font-variant-numeric: tabular-nums;
+    color: var(--text-secondary);
+}
+.models-cand-controls button {
+    border: 0; background: transparent; color: var(--text); border-radius: var(--r-sm);
+    width: 30px; height: 30px; cursor: pointer; transition: background-color var(--hover-ms) ease-out;
+}
+.models-cand-controls button::before {
+    content: ''; display: inline-block; width: 6px; height: 6px;
+    border-top: 1.5px solid currentColor; border-right: 1.5px solid currentColor;
+    transform: translateX(1px) rotate(-135deg);
+}
+.models-cand-controls button:last-child::before { transform: translateX(-1px) rotate(45deg); }
+.models-cand-controls button:disabled { opacity: .35; cursor: default; }
+.models-cand-controls button:enabled:hover { background: var(--hover); color: var(--accent); }
+.models-cand-controls button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .models-cand-body { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 0; }
 .models-cand-body[hidden] { display: none; }
 .models-cand-chip {
+    max-width: 100%; overflow-wrap: anywhere;
+    transition: background-color var(--hover-ms) ease-out, border-color var(--hover-ms) ease-out;
     padding: 3px 9px;
     border: 1px solid var(--border);
     border-radius: 12px;
@@ -349,7 +419,7 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
     font-size: .8em;
     cursor: pointer;
 }
-.models-cand-chip:hover { border-color: var(--accent); color: var(--accent); }
+.models-cand-chip:hover { border-color: var(--accent); color: var(--accent); background: var(--selected); }
 mark.hl {
     /* 匹配标记不挤占已量好的文字宽度。 */
     padding: 0;
@@ -474,6 +544,7 @@ function makeInput(row) {
             (row.toggle ? ' pe-field-toggle' : '') +
             (row.toggles ? ' pe-field-toolbar' : '')
     );
+    if (row.key && !row.toggles) wrap.dataset.setting = row.key;
     wrap.appendChild(el('span', 'pe-label', row.title || ''));
     if (row.icon) {
         const img = el('img', 'pe-icon');
@@ -489,6 +560,7 @@ function makeInput(row) {
     } else if (row.toggles) {
         for (const t of row.toggles) {
             const group = el('span', 'pe-toggle-group');
+            group.dataset.setting = t.key;
             group.appendChild(el('span', 'pe-toggle-label', t.label || ''));
             group.appendChild(makeSwitch({ key: t.key }, !!state.values[t.key], ''));
             value.appendChild(group);
@@ -518,6 +590,7 @@ function makeInput(row) {
         const b = el('button', btn.danger ? 'action small danger' : 'action small', btn.label);
         b.type = 'button';
         b.dataset.action = btn.action || '';
+        if (btn.action) b.dataset.setting = btn.action;
         b.addEventListener('click', () => bridge && bridge.invoke(btn.action));
         value.appendChild(b);
     }
@@ -525,14 +598,22 @@ function makeInput(row) {
     return wrap;
 }
 
-function makeModels(row) {
+// 全页共用滚动监听。重载服务商后不保留旧列表与回调。
+function syncModelWindows() {
+    for (const list of document.querySelectorAll('.models-list.windowed')) list.syncWindow();
+}
+window.addEventListener('scroll', syncModelWindows, {passive: true});
+window.addEventListener('resize', syncModelWindows);
+
+function makeModels(row, onAvailability) {
     const box = el('div', 'models');
     box.dataset.key = row.key;
 
     let items = (row.items || []).map(item => ({...item}));
     // 缓存以条目为键，保留同名的不同实例。
+    const windowLimit = 160;
     const rowCache = new WeakMap();
-    let visibleCount = 0;
+    let results = [];
     let keyword = '';
     let onlyEnabled = false;
     let sortKey = '';
@@ -542,10 +623,16 @@ function makeModels(row) {
     let selectStamp = 0;
 
     const toolbar = el('div', 'models-toolbar');
+    // 搜索和添加都从清单开头操作。直接勾选、改开关时保持原阅读位置。
+    function revealStart() {
+        if (items.length > windowLimit && box.getBoundingClientRect().top < 0)
+            box.scrollIntoView({block:'start'});
+    }
     const search = el('div', 'plugins-search');
     const input = el('input', 'input');
     input.type = 'text';
     input.spellcheck = false;
+    if (row.key === 'pe_models') search.dataset.setting = 'pe:model:search';
     input.placeholder = row.search_placeholder || '搜索模型';
     input.setAttribute('aria-label', row.search_placeholder || '搜索');
     search.appendChild(input);
@@ -564,6 +651,7 @@ function makeModels(row) {
         onlyEnabled = !onlyEnabled;
         only.dataset.active = onlyEnabled ? 'true' : 'false';
         only.setAttribute('aria-pressed', only.dataset.active);
+        revealStart();
         render();
     });
     toolbar.appendChild(only);
@@ -574,17 +662,29 @@ function makeModels(row) {
     status.appendChild(summary);
     toolbar.insertBefore(status, only);
     let addRow = null;
+    let pendingAdd = null;
     if (row.add_action) {
         const addToggle = el('button', 'action small', '+ 添加');
         addToggle.type = 'button';
         addToggle.addEventListener('click', () => {
             if (!addRow) return;
             addRow.hidden = !addRow.hidden;
-            if (!addRow.hidden) addRow.querySelector('input').focus();
+            addRow.syncPending();
+            if (!addRow.hidden) {
+                revealStart();
+                addRow.querySelector('input').focus();
+            }
             reportHeight();
         });
         toolbar.appendChild(addToggle);
     }
+    const toTop = el('button', 'action small models-top');
+    toTop.type = 'button';
+    toTop.title = '回到表单顶部';
+    toTop.setAttribute('aria-label', toTop.title);
+    toTop.hidden = true;
+    toTop.addEventListener('click', () => window.scrollTo(0, 0));
+    toolbar.appendChild(toTop);
     box.appendChild(toolbar);
 
     if (row.add_action) {
@@ -592,15 +692,46 @@ function makeModels(row) {
         addRow.hidden = true;
         const addInput = el('input', 'input models-add-input');
         addInput.type = 'text';
+        addInput.dataset.setting = row.add_action;
         addInput.placeholder = row.add_placeholder || '输入模型名，回车添加';
         const doAdd = () => {
             const value = addInput.value.trim();
             if (!value) return;
             addInput.value = '';
+            addRow.syncPending();
+            if (addInput.__syncHint) addInput.__syncHint();
+            if (keyword && !matchesQuery(value)) box.__search('');
             bridge && bridge.invoke(row.add_action + ':' + value);
         };
+        // 仅提交用户实际输入的名称，搜不到时自动带入的关键词不算新增。
+        let edited = false;
+        addRow.syncPending = () => {
+            if (!addInput.value) edited = false;
+            // 收起时舍弃自动带入的旧搜索词，保留用户手动编辑的草稿。
+            if (addRow.hidden && !edited && addInput.value) {
+                addInput.value = '';
+                if (addInput.__syncHint) addInput.__syncHint();
+            }
+            const next = edited && !addRow.hidden && addInput.value.trim() ? doAdd : null;
+            if (pendingAdd === next) return;
+            pendingAdd = next;
+            updateSummary();
+        };
+        addInput.addEventListener('input', () => {
+            edited = true;
+            addRow.syncPending();
+        });
         addInput.addEventListener('keydown', (e) => {
-            if (e.key !== 'Enter') return;
+            if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229) {
+                e.preventDefault();
+                e.stopPropagation();
+                addRow.hidden = true;
+                addRow.syncPending();
+                input.focus();
+                reportHeight();
+                return;
+            }
+            if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229 || e.repeat) return;
             e.preventDefault();
             doAdd();
         });
@@ -620,28 +751,31 @@ function makeModels(row) {
         const btn = el('button', b.danger ? 'action small danger' : 'action small', b.label);
         btn.type = 'button';
         btn.addEventListener('click', () => {
-            const names = [...box.querySelectorAll('.model-row[data-selected="true"]')].map(
-                r => r.dataset.model
-            );
+            const names = results.filter(item => selection.has(item)).map(item => item.name);
             if (!names.length) return;
             bridge && bridge.invoke(b.action + ':' + JSON.stringify(names));
         });
         batchBar.appendChild(btn);
     }
-    // 点击单行不查询整张表。按行节点区分名称相同的模型，批量提交仍按屏幕顺序。
+    // 选择属于数据项，滚出视口不丢失。重名模型独立选择，提交时按完整筛选结果排序。
     const selection = new Set();
-    const setSelected = (line, value) => {
-        if (selection.has(line) === value) return;
-        if (value) selection.add(line);
-        else selection.delete(line);
+    const setSelected = (item, value) => {
+        if (selection.has(item) === value) return;
+        if (value) selection.add(item);
+        else selection.delete(item);
+        const line = rowCache.get(item)?.line;
+        if (!line) return;
         line.dataset.selected = String(value);
         line.firstElementChild.setAttribute('aria-checked', String(value));
     };
     const clearSel = el('button', 'action small', '清除');
     clearSel.type = 'button';
-    clearSel.addEventListener('click', () => {
-        for (const line of selection) setSelected(line, false);
+    const clearSelection = () => {
+        for (const item of selection) setSelected(item, false);
         anchorModel = null;
+    };
+    clearSel.addEventListener('click', () => {
+        clearSelection();
         updateBatchBar();
     });
     batchBar.appendChild(clearSel);
@@ -649,7 +783,7 @@ function makeModels(row) {
 
     const updateBatchBar = () => {
         const selected = selection.size;
-        const total = visibleCount;
+        const total = results.length;
         summary.hidden = selected !== 0;
         batchBar.hidden = selected === 0;
         batchCount.textContent = selected ? '已选 ' + selected + ' 项' : '';
@@ -664,6 +798,28 @@ function makeModels(row) {
 
     const list = el('div', 'models-list');
     list.addEventListener('keydown', e => {
+        if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+        if (e.target.matches('.model-check')) {
+            if (e.key === 'Escape') {
+                e.preventDefault();
+                e.stopPropagation();
+                input.focus();
+                toolbar.scrollIntoView({block:'nearest'});
+                return;
+            }
+            const index = results.indexOf(e.target.parentNode.modelItem);
+            const next = {ArrowDown: index + 1, ArrowUp: index - 1, Home: 0, End: results.length - 1};
+            if (e.key === 'PageDown' || e.key === 'PageUp') {
+                const height = window.innerHeight - (items.length > windowLimit ? toolbar.offsetHeight : 0);
+                const page = Math.max(1, Math.floor(height / e.target.parentNode.offsetHeight) - 1);
+                next[e.key] = index + (e.key === 'PageDown' ? page : -page);
+            }
+            if (Object.hasOwn(next, e.key)) {
+                e.preventDefault();
+                focusRow(next[e.key]);
+                return;
+            }
+        }
         if (!e.target.matches('.sortable, .model-check, .model-head-check')) return;
         if (e.key !== 'Enter' && e.key !== ' ') return;
         e.preventDefault();
@@ -682,14 +838,46 @@ function makeModels(row) {
     candHead.setAttribute('aria-expanded', 'false');
     const candBody = el('div', 'models-cand-body');
     candBody.hidden = true;
-    let choices = [];
-    // 折叠期间不创建数千个按钮。更新列表只移动有变化的候选，保留其余按钮的焦点。
+    // 候选来自平台全量目录。只挂当前页，筛选仍覆盖全部候选，不影响上方已启用的模型。
+    const pageSize = 48;
+    let choices = [], page = 0;
+    const nav = el('div', 'models-cand-nav');
+    nav.hidden = true;
+    const find = el('input', 'input');
+    find.type = 'text';
+    find.placeholder = '筛选候选模型';
+    find.spellcheck = false;
+    find.setAttribute('aria-label', '筛选候选模型');
+    const controls = el('div', 'models-cand-controls');
+    const count = el('span');
+    count.setAttribute('aria-live', 'polite');
+    const prev = el('button'), next = el('button');
+    prev.type = next.type = 'button';
+    prev.title = '上一页';
+    next.title = '下一页';
+    prev.setAttribute('aria-label', '上一页候选模型');
+    next.setAttribute('aria-label', '下一页候选模型');
+    controls.append(prev, count, next);
+    nav.append(find, controls);
+
     const syncChoices = () => {
+        nav.hidden = choices.length <= pageSize;
+        if (nav.hidden) find.value = '';
+        if (find.__syncHint) find.__syncHint();
+        const q = find.value.trim().toLowerCase();
+        const results = q ? choices.filter(it => it.name.toLowerCase().includes(q)) : choices;
+        const pages = Math.ceil(results.length / pageSize);
+        page = Math.max(0, Math.min(page, pages - 1));
+        prev.disabled = page === 0;
+        next.disabled = page + 1 >= pages;
+        count.textContent = pages ? (page + 1) + ' / ' + pages : '未找到';
+        count.title = '匹配 ' + results.length + ' 项';
+        const shown = results.slice(page * pageSize, (page + 1) * pageSize);
         const keep = new Map(Array.from(candBody.children, node => [node.textContent, node]));
-        const wanted = new Set(choices.map(c => c.name));
+        const wanted = new Set(shown.map(c => c.name));
         for (const [name, node] of keep) if (!wanted.has(name)) node.remove();
         let cursor = candBody.firstElementChild;
-        for (const cand of choices) {
+        for (const cand of shown) {
             let chip = keep.get(cand.name);
             if (!chip) {
                 chip = el('button', 'models-cand-chip', cand.name);
@@ -706,10 +894,32 @@ function makeModels(row) {
         if (candBody.hidden) candBody.textContent = '';
         else syncChoices();
     };
+    const turnPage = value => {
+        page = value;
+        syncChoices();
+        reportHeight();
+    };
+    prev.addEventListener('click', () => turnPage(page - 1));
+    next.addEventListener('click', () => turnPage(page + 1));
+    find.addEventListener('input', () => turnPage(0));
+    find.addEventListener('keydown', e => {
+        if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+        if (e.key === 'Escape' && find.value) {
+            find.value = '';
+            turnPage(0);
+        } else if (e.key === 'Enter' || e.key === 'ArrowDown') {
+            candBody.firstElementChild?.focus();
+        } else if (e.key === 'PageDown' || e.key === 'PageUp') {
+            turnPage(page + (e.key === 'PageDown' ? 1 : -1));
+        } else return;
+        e.preventDefault();
+        e.stopPropagation();
+    });
     updateChoices(row.candidates || []);
     candHead.addEventListener('click', () => {
         const open = candHead.getAttribute('aria-expanded') === 'true';
-        if (!open && !candBody.firstElementChild) syncChoices();
+        if (open) nav.hidden = true;
+        else syncChoices();
         candHead.setAttribute('aria-expanded', open ? 'false' : 'true');
         candBody.hidden = open;
         reportHeight();
@@ -719,15 +929,23 @@ function makeModels(row) {
         if (chip && bridge) bridge.invoke('pe:model:restore:' + chip.textContent);
     });
     candidates.appendChild(candHead);
+    candidates.appendChild(nav);
     candidates.appendChild(candBody);
     box.appendChild(candidates);
 
-    const matches = (text, q) => (text || '').toLowerCase().includes(q);
+    const searchTerms = () => keyword.trim().toLowerCase().split(/\s+/);
+    const matchesQuery = (name, terms = searchTerms()) => {
+        const lower = name.toLowerCase();
+        return terms.every(term => lower.includes(term));
+    };
+    const matchingModels = () => {
+        if (!keyword.trim()) return items;
+        const terms = searchTerms();
+        return items.filter(it => matchesQuery(it.name, terms));
+    };
 
     const visible = () => {
-        const q = keyword.trim().toLowerCase();
-        let out = items;
-        if (q) out = out.filter(it => matches(it.name, q));
+        let out = matchingModels();
         if (onlyEnabled) out = out.filter(it => it.enabled);
         if (sortKey) {
             const value = (it) => {
@@ -754,42 +972,45 @@ function makeModels(row) {
     const selectModelRow = (line, e) => {
         selectStamp = Date.now();
         if (line.parentNode !== list) return;
+        const item = line.modelItem;
         if (e && e.shiftKey && anchorModel) {
-            const rows = attached.map(item => rowCache.get(item).line);
-            const idx = rows.indexOf(line);
-            const anchorIdx = rows.indexOf(anchorModel);
+            const idx = results.indexOf(item);
+            const anchorIdx = results.indexOf(anchorModel);
             if (idx >= 0 && anchorIdx >= 0) {
                 const lo = Math.min(anchorIdx, idx);
                 const hi = Math.max(anchorIdx, idx);
-                for (let i = lo; i <= hi; i++) setSelected(rows[i], true);
+                for (let i = lo; i <= hi; i++) setSelected(results[i], true);
                 updateBatchBar();
                 return;
             }
         }
-        setSelected(line, !selection.has(line));
-        anchorModel = line;
+        setSelected(item, !selection.has(item));
+        anchorModel = item;
         updateBatchBar();
     };
 
     const updateSummary = () => {
         const off = items.filter(it => !it.enabled).length;
+        if (onAvailability) onAvailability(items.length - off, items.length, pendingAdd);
         summary.textContent =
             (row.total_text_prefix || '共 ') +
             items.length +
             ' 个 · 停用 ' +
             off +
             ' 个' +
-            (keyword.trim() || onlyEnabled ? ' · 显示 ' + visibleCount + ' 个' : '');
+            (keyword.trim() || onlyEnabled ? ' · 显示 ' + results.length + ' 个' : '');
     };
 
     const columns = new Map();
     let head = null, attached = [];
     const render = ({keepSelection = false, reorderOnly = false} = {}) => {
-        const rows = visible();
-        visibleCount = rows.length;
+        results = visible();
+        const rows = results;
         if (!keepSelection) {
-            anchorModel = null;
-            for (const line of selection) setSelected(line, false);
+            clearSelection();
+        } else if (onlyEnabled) {
+            for (const item of selection) if (!item.enabled) setSelected(item, false);
+            if (!anchorModel?.enabled) anchorModel = null;
         }
         if (!head && rows.length) {
             head = el('div', 'model-head');
@@ -802,7 +1023,7 @@ function makeModels(row) {
                 // 已全选则全部取消；半选或未选则全选（普通点击已自带非互斥勾选，不再切换）
                 const next = headCheck.dataset.checked !== 'true';
                 anchorModel = null;
-                for (const item of attached) setSelected(rowCache.get(item).line, next);
+                for (const item of results) setSelected(item, next);
                 updateBatchBar();
             });
             head.appendChild(headCheck);
@@ -834,17 +1055,6 @@ function makeModels(row) {
             head.appendChild(headPrices);
             head.appendChild(headCell('状态', 'enabled', 'model-head-tail'));
         }
-        // 仅摘下被过滤的行，保留其余行的开关状态、焦点和排版。
-        const wanted = new Set(rows);
-        for (const item of attached) {
-            if (!wanted.has(item)) {
-                const line = rowCache.get(item).line;
-                if (line === anchorModel) anchorModel = null;
-                setSelected(line, false);
-                line.remove();
-            }
-        }
-        attached = rows;
         if (head) {
             if (!rows.length) head.remove();
             else if (!head.parentNode) list.appendChild(head);
@@ -857,11 +1067,89 @@ function makeModels(row) {
             if (active) cell.dataset.order = sortDesc ? 'desc' : 'asc';
             else if (cell.dataset.order) delete cell.dataset.order;
         }
+        toolbar.classList.toggle('pinned', items.length > windowLimit);
+        list.classList.toggle('windowed', rows.length > windowLimit);
+        const changed = mountRows(true);
+        // 小列表排序无需重复测宽。长列表的窗口里可能出现从未绘制过的模型。
+        if (reorderOnly) {
+            if (changed) fitAll(list);
+            updateBatchBar();
+            return;
+        }
+        empty.hidden = rows.length !== 0;
+        if (!rows.length) {
+            const hidden = onlyEnabled && matchingModels().length;
+            empty.textContent = hidden ? '符合条件的模型尚未启用。' : keyword.trim()
+                ? '未找到匹配「' + keyword.trim() + '」的模型' : row.empty || '暂无模型';
+            if (hidden || addRow) {
+                const action = el('button', 'action small', hidden ? '显示停用的模型' : '手动添加模型');
+                action.type = 'button';
+                if (!hidden) action.classList.add('model-add-suggestion');
+                action.addEventListener('click', () => {
+                    if (hidden) {
+                        only.click();
+                        input.focus();
+                        return;
+                    }
+                    const field = addRow.querySelector('input');
+                    if (!field.value) field.value = keyword.trim();
+                    if (field.__syncHint) field.__syncHint();
+                    addRow.hidden = false;
+                    addRow.syncPending();
+                    field.focus();
+                    field.select();
+                    reportHeight();
+                });
+                empty.appendChild(action);
+            }
+        }
+        updateSummary();
+        fitAll(list);
+        updateBatchBar();
+        reportHeight();
+    };
+
+    // 仍使用整页滚动条。上下空白保留完整行程，小清单沿用自然行高。
+    let first = 0, step = 0;
+    function mountRows(force, target) {
+        const windowed = results.length > windowLimit;
+        let start = 0, end = results.length;
+        if (windowed) {
+            if (!force && (window.innerWidth <= 1 || !list.offsetWidth)) return false;
+            const font = parseFloat(getComputedStyle(list).fontSize) || 16;
+            const stride = window.innerWidth <= 620 ? Math.max(100, Math.ceil(font * 7.1)) :
+                Math.max(56, Math.ceil(font * 3.2 + 12));
+            const offset = head.isConnected ? -head.getBoundingClientRect().bottom : 0;
+            const top = target ?? Math.floor(offset / stride);
+            const count = Math.ceil(window.innerHeight / stride) + 1;
+            const pad = Math.max(6, Math.ceil(count / 2));
+            if (!force && stride === step && top >= first + 2 && top + count <= first + attached.length - 2)
+                return false;
+            start = Math.min(Math.max(0, top - pad), Math.max(0, end - count - pad * 2));
+            end = Math.min(end, start + count + pad * 2);
+            if (!force && first === start && end - start === attached.length && step === stride) return false;
+            step = stride;
+            list.style.setProperty('--row-step', step + 'px');
+        }
+        // 跨屏定位后可一步回到保存区，首屏不额外占用搜索栏宽度。
+        toTop.hidden = start === 0;
+        first = start;
+        if (head) head.style.marginBottom = start ? (start * step) + 'px' : '';
+        list.style.paddingBottom = end < results.length ? ((results.length - end) * step) + 'px' : '';
+        const rows = results.slice(start, end);
+        const wanted = new Set(rows);
+        for (const item of attached) {
+            if (wanted.has(item)) continue;
+            rowCache.get(item).line.remove();
+            if (items.length > windowLimit) rowCache.delete(item);
+        }
+        attached = rows;
+        let added = false;
         let cursor = head && head.nextSibling;
         for (const item of rows) {
             const cached = rowCache.get(item);
             if (cached) {
-                if (!reorderOnly && cached.name.getAttribute('data-query') !== keyword) {
+                if (cached.name.getAttribute('data-query') !== keyword) {
                     cached.name.setAttribute('data-query', keyword);
                 }
                 if (cursor === cached.line) cursor = cursor.nextSibling;
@@ -871,10 +1159,12 @@ function makeModels(row) {
                 } else list.insertBefore(cached.line, cursor);
                 continue;
             }
+            added = true;
             const line = el('div', 'model-row');
+            line.modelItem = item;
             line.dataset.model = item.name;
             line.dataset.enabled = item.enabled ? 'true' : 'false';
-            line.dataset.selected = 'false';
+            line.dataset.selected = String(selection.has(item));
 
             line.addEventListener('click', (e) => {
                 // 行内开关/能力按钮各自处理，不触发选中
@@ -897,7 +1187,7 @@ function makeModels(row) {
             check.tabIndex = 0;
             check.setAttribute('role', 'checkbox');
             check.setAttribute('aria-label', '选择 ' + item.name);
-            check.setAttribute('aria-checked', 'false');
+            check.setAttribute('aria-checked', String(selection.has(item)));
             line.appendChild(check);
 
             const text = el('div', 'model-text');
@@ -962,24 +1252,50 @@ function makeModels(row) {
             rowCache.set(item, {line, name, control});
             list.insertBefore(line, cursor);
         }
-        // 排序只调整原有行的顺序，列宽、文字、总高度均未变。避免在点击回调内强制整表排版。
-        if (reorderOnly) {
-            updateBatchBar();
-            return;
-        }
-        empty.hidden = rows.length !== 0;
-        if (!rows.length) {
-            empty.textContent = keyword.trim()
-                ? '未找到匹配「' + keyword.trim() + '」的模型'
-                : row.empty || '暂无模型';
-        }
-        updateSummary();
-        fitAll(list);
-        // 仅行数和内容变化需同步读布局。勾选仅在等高工具栏内换内容。
-        updateBatchBar();
-        reportHeight();
-    };
+        return added;
+    }
 
+    list.syncWindow = () => {
+        if (mountRows(false)) fitAll(list);
+    };
+    new ResizeObserver(() => {
+        if (results.length > windowLimit && list.isConnected) list.syncWindow();
+    }).observe(box);
+
+    function focusRow(index) {
+        const pos = Math.min(Math.max(0, index), results.length - 1);
+        if (pos < 0) return;
+        if ((pos < first || pos >= first + attached.length) && mountRows(true, pos)) fitAll(list);
+        const line = rowCache.get(results[pos]).line;
+        line.firstElementChild.focus();
+        line.scrollIntoView({block:'nearest'});
+        if (items.length > windowLimit) {
+            const overlap = toolbar.getBoundingClientRect().bottom - line.getBoundingClientRect().top;
+            if (overlap > 0) window.scrollBy(0, -overlap);
+        }
+    }
+
+    function updateEnabled(item, enabled) {
+        if (item.enabled === enabled) return;
+        item.enabled = enabled;
+        state.values['pe:model_on:' + item.name] = enabled;
+        const cached = rowCache.get(item);
+        if (!cached) return;
+        cached.line.dataset.enabled = String(enabled);
+        cached.control.setAttribute('aria-checked', String(enabled));
+    }
+    function refreshStates() {
+        // 仅开关改变且不影响可见顺序时，沿用已排版的文字与当前焦点。
+        if (onlyEnabled || sortKey === 'enabled') return render();
+        clearSelection();
+        updateSummary();
+        updateBatchBar();
+    }
+    box.__setStates = (names, enabled) => {
+        const targets = new Set(names);
+        for (const item of items) if (targets.has(item.name)) updateEnabled(item, enabled);
+        refreshStates();
+    };
     box.__setItems = (next, nextChoices) => {
         // 仅开关变化时原位更新。价格、能力或操作变化仍重建对应行。
         const previous = new Map();
@@ -988,49 +1304,55 @@ function makeModels(row) {
             if (!previous.has(item.name)) previous.set(item.name, []);
             previous.get(item.name).push(item);
         }
+        const before = items;
         items = (next || []).map(item => {
             const old = previous.get(item.name)?.pop();
             // 开关由页面修改，不能让调用方复用的数组提前改掉上次的值。
             if (!old || JSON.stringify({...old, enabled: item.enabled}) !== JSON.stringify(item)) return {...item};
-            if (old.enabled !== item.enabled) {
-                old.enabled = item.enabled;
-                const cached = rowCache.get(old);
-                if (cached) {
-                    cached.line.dataset.enabled = String(item.enabled);
-                    cached.control.setAttribute('aria-checked', String(item.enabled));
-                }
-            }
+            updateEnabled(old, item.enabled);
             return old;
         });
+        if (!nextChoices && items.length === before.length && items.every((item, i) => item === before[i]))
+            return refreshStates();
         if (nextChoices) updateChoices(nextChoices);
         render();
     };
 
+    const applySearch = () => {
+        timer = null;
+        keyword = input.value;
+        revealStart();
+        render();
+    };
     input.addEventListener('input', () => {
         clear.hidden = !input.value;
         if (timer) clearTimeout(timer);
-        timer = setTimeout(() => {
-            timer = null;
-            keyword = input.value;
-            render();
-        }, 16);
+        timer = setTimeout(applySearch, 16);
     });
-    const reset = () => {
+    box.__search = query => {
         if (timer) clearTimeout(timer);
-        timer = null;
-        input.value = '';
+        input.value = query;
         if (input.__syncHint) input.__syncHint();
-        clear.hidden = true;
-        keyword = '';
-        render();
+        clear.hidden = !query;
+        applySearch();
     };
     input.addEventListener('keydown', (e) => {
-        if (e.key !== 'Escape' || !input.value) return;
-        e.preventDefault();
-        reset();
+        if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+        if (e.key === 'ArrowDown' || e.key === 'Enter') {
+            if (timer) {
+                clearTimeout(timer);
+                applySearch();
+            }
+            e.preventDefault();
+            focusRow(0);
+        } else if (e.key === 'Escape' && input.value) {
+            e.preventDefault();
+            e.stopPropagation();
+            box.__search('');
+        }
     });
     clear.addEventListener('click', () => {
-        reset();
+        box.__search('');
         input.focus();
     });
 
@@ -1038,6 +1360,14 @@ function makeModels(row) {
     return box;
 }
 
+window.__filterProviderModels = function (query) {
+    document.querySelector('.models[data-key="pe_models"]')?.__search(query);
+};
+
+window.__setModelStates = function (names, enabled) {
+    const box = document.querySelector('.models[data-key="pe_models"]');
+    if (box) box.__setStates(names, enabled);
+};
 window.__setModels = function (items, candidates) {
     const box = document.querySelector('.models');
     if (box && box.__setItems) box.__setItems(items || [], candidates);

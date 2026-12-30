@@ -113,7 +113,8 @@ class ActivityTable:
         ts: Optional[float] = None,
     ) -> bool:
         """按事件推进状态；返回是否产生了对 UI 可见的变化。"""
-        if not session_id:
+        # 高频内容事件不改变活动状态，无需读时钟、争用表锁或分配临时对象。
+        if not session_id or event_type == ev.STREAM_CHUNK or event_type == ev.REASONING:
             return False
         payload = payload or {}
         now = time() if ts is None else ts

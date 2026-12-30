@@ -2,13 +2,37 @@
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
+from weakref import ref
 
 from loguru import logger
 
 from .agent import PermissionResolver
 from .config import ConversationConfig, PermissionStrategy
 from .core import ConversationCore
-from ..workers.chat_worker import OpenAIChatWorker
+
+
+def _worker_reference(worker):
+    # 当前任务、停止快照或延迟队列负责保活。排队中的通知不应再反向持有工作线程。
+    try:
+        return ref(worker)
+    except TypeError:
+        # 自定义工厂可能返回没有 __weakref__ 的槽类，保留原来的强引用语义。
+        return lambda: worker
+
+
+def _default_worker():
+    # 保留运行期替换入口，构造执行器时不加载网络工作线程。
+    if "OpenAIChatWorker" in globals():
+        return globals()["OpenAIChatWorker"]
+    from ..workers.chat_worker import OpenAIChatWorker
+
+    return OpenAIChatWorker
+
+
+def __getattr__(name: str):
+    if name == "OpenAIChatWorker":
+        return _default_worker()
+    raise AttributeError(name)
 
 
 class ConversationExecutor:
@@ -32,7 +56,7 @@ class ConversationExecutor:
         self._config = config
         self._tool_executor = tool_executor
         self._agent_manager = agent_manager
-        self._worker_factory = worker_factory or OpenAIChatWorker  # 默认用 OpenAIChatWorker
+        self._worker_factory = worker_factory
 
         self._current_worker: Optional[Any] = None  # 不再硬编码 OpenAIChatWorker
         self._is_streaming = False
@@ -120,12 +144,13 @@ class ConversationExecutor:
             # 可选：LoopPolicy 插件 id（引擎级声明，不改全局激活槽）
             "loop_policy_id": getattr(self._config, "loop_policy_id", None),
         }
-        worker = self._worker_factory(**worker_kwargs)
+        factory = self._worker_factory or _default_worker()
+        worker = factory(**worker_kwargs)
         # 分批更新时仍可能拿到旧版工作线程。只给支持运行时的内置线程绑定本轮选择。
         if (
             getattr(self._config, "primary_runtime", False)
-            and self._worker_factory is OpenAIChatWorker
             and hasattr(worker, "agent_runtime")
+            and factory is _default_worker()
         ):
             from ...registries.agent_runtime_registry import resolve_runtime
 
@@ -134,18 +159,18 @@ class ConversationExecutor:
             worker.runtime_isolated = bool(getattr(self._config, "isolated_runtime", False))
             worker.runtime_temporary = worker.runtime_isolated or bool(getattr(session, "is_temp", False))
         self._current_worker = worker
+        owner = _worker_reference(worker)
         if session_ticket:
-            self._current_worker._session_ticket = session_ticket
+            worker._session_ticket = session_ticket
 
         # 始终绑定启动时捕获的会话。后台标签页结束时不能改写当前选中的会话。
         install = getattr(session, "install_context_checkpoint", None)
         if callable(install):
-            owner = self._current_worker
             checkpoint_callback = callbacks.get("context_checkpoint")
 
             def install_if_current(checkpoint):
                 # 取消订阅时，已排入主线程队列的回调可能仍会执行。
-                if self._current_worker is owner:
+                if (active := owner()) is not None and self._current_worker is active:
                     install(checkpoint)
                     if checkpoint_callback is not None:
                         checkpoint_callback(checkpoint)
@@ -155,14 +180,15 @@ class ConversationExecutor:
 
         # Worker 完成后重置流式状态（start 前连接，避免竞态）
         # 传入 worker 引用用于身份检查，防止旧 worker 的 finished 信号擦除新 worker
-        current_worker = self._current_worker
-        current_worker.finished.connect(
-            lambda w=current_worker: self._on_worker_finished(w)
-        )
+        def on_finished():
+            if (finished := owner()) is not None:
+                self._on_worker_finished(finished)
+
+        worker.finished.connect(on_finished)
 
         # 启动
         self._is_streaming = True
-        self._current_worker.start()
+        worker.start()
 
         # 通知 stream 开始
         cb = callbacks.get("stream_started")
@@ -222,10 +248,14 @@ class ConversationExecutor:
                 if w is worker:
                     return
             self._pending_cleanup_workers.append((worker, time.monotonic()))
+        owner = _worker_reference(worker)
+
+        def on_finished():
+            if (finished := owner()) is not None:
+                self._on_deferred_worker_finished(finished)
+
         try:
-            worker.finished.connect(
-                lambda w=worker: self._on_deferred_worker_finished(w)
-            )
+            worker.finished.connect(on_finished)
         except (TypeError, RuntimeError):
             pass
         # 竞态兜底：连接 finished 时线程恰好已退出（信号已发出不会再触发），
@@ -236,49 +266,64 @@ class ConversationExecutor:
         self._start_cleanup_watchdog()
 
     def _on_deferred_worker_finished(self, worker):
-        """B6: worker 线程结束后执行延迟收尾（cleanup）"""
+        """完成通知和看门狗可能同时到达，只有取出队列项的一方负责收尾。"""
         with self._pending_cleanup_lock:
             for i, (w, _) in enumerate(self._pending_cleanup_workers):
                 if w is worker:
                     del self._pending_cleanup_workers[i]
                     break
+            else:
+                return
+            if not self._pending_cleanup_workers and self._watchdog_timer is not None:
+                self._watchdog_timer.cancel()
+                self._watchdog_timer = None
         self._finalize_worker_cleanup(worker)
 
-    # ========== 延迟清理看门狗（M10：兜底回收卡死 worker） ==========
-
     def _start_cleanup_watchdog(self):
-        """M10: 启动/续期看门狗（队列非空时周期扫描，防无限泄漏）"""
-        if self._watchdog_timer is not None and self._watchdog_timer.is_alive():
-            return
+        """队列非空时只允许一只定时器。安装和撤销与队列变化共用锁。"""
         with self._pending_cleanup_lock:
-            has_pending = bool(self._pending_cleanup_workers)
-        if not has_pending:
-            self._watchdog_timer = None
-            return
-        self._watchdog_timer = threading.Timer(30.0, self._cleanup_watchdog_scan)
-        self._watchdog_timer.daemon = True
-        self._watchdog_timer.start()
+            if not self._pending_cleanup_workers or self._watchdog_timer is not None:
+                return
+            timer = threading.Timer(30.0, self._cleanup_watchdog_scan)
+            timer.daemon = True
+            self._watchdog_timer = timer
+        try:
+            timer.start()
+        except RuntimeError:
+            with self._pending_cleanup_lock:
+                if self._watchdog_timer is timer:
+                    self._watchdog_timer = None
+            logger.warning("[ConversationExecutor] 无法启动延迟清理定时器")
 
     def _cleanup_watchdog_scan(self):
-        """M10: 扫描延迟清理队列，对 >60s 未退出的 worker 强制中断+回收（最后兜底）"""
-        now = time.monotonic()
+        """补收漏发 finished 的任务。超时只请求协作式中断，运行中的资源不能提前释放。"""
         with self._pending_cleanup_lock:
-            snapshot = list(self._pending_cleanup_workers)
-        for w, ts in snapshot:
-            if now - ts <= 60.0:
-                continue
-            try:
-                with self._pending_cleanup_lock:
-                    self._pending_cleanup_workers.remove((w, ts))
-            except ValueError:
-                pass
-            # 只请求协作式中断。结束通知仍负责回收，避免在任务使用资源时清理。
-            if not getattr(w, "_executor_cleaned", False):
+            # Timer 在回调返回前始终 is_alive()，先释放本轮名额。已撤销的回调不能覆盖新定时器。
+            if self._watchdog_timer is not threading.current_thread():
+                return
+            self._watchdog_timer = None
+            snapshot = tuple(self._pending_cleanup_workers)
+        now = time.monotonic()
+        try:
+            for worker, since in snapshot:
                 try:
-                    w.requestInterruption()
-                except Exception as e:
-                    logger.debug(f"[ConversationExecutor] watchdog cleanup error: {e}")
-        self._start_cleanup_watchdog()
+                    if not worker.isRunning():
+                        self._on_deferred_worker_finished(worker)
+                    elif since is not None and now - since >= 60.0:
+                        with self._pending_cleanup_lock:
+                            for i, (w, stamp) in enumerate(self._pending_cleanup_workers):
+                                if w is worker and stamp == since:
+                                    # 每个任务只发一次中断，继续检查退出状态以防结束通知丢失。
+                                    self._pending_cleanup_workers[i] = (worker, None)
+                                    break
+                            else:
+                                continue
+                        if not getattr(worker, "_executor_cleaned", False):
+                            worker.requestInterruption()
+                except Exception as exc:
+                    logger.debug(f"[ConversationExecutor] watchdog cleanup error: {exc}")
+        finally:
+            self._start_cleanup_watchdog()
 
     def _make_permission_checker(self) -> Optional[Callable[[str, dict], str]]:
         """根据权限策略生成权限检查器"""
@@ -517,8 +562,14 @@ class ConversationExecutor:
             worker.cancel()
             worker.requestInterruption()
             if worker.isRunning():
-                # B6: 等待退出（2000→1500ms）。超时不再同步 cleanup（避免与仍在运行的
-                # worker 线程数据竞争），转入延迟清理队列，线程退出后由 finished 信号收尾。
+                # 交互窗口已作废本轮回调，不在主线程 join 网络任务。显式 stop 的快照等待仍走原路径。
+                if (
+                    threading.current_thread() is threading.main_thread()
+                    and getattr(self._config, "permission_strategy", None) == PermissionStrategy.INTERACTIVE
+                ):
+                    self._schedule_deferred_cleanup(worker)
+                    return
+                # 后台清理和非交互消费者仍保留原来的同步等待预算。
                 if not worker.wait(1500):
                     logger.warning(
                         "[ConversationExecutor] Worker did not stop within 1.5s, "

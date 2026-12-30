@@ -18,6 +18,8 @@
 
 from typing import Any, Callable, Dict, Iterable, List, Tuple
 
+from .model_catalog import recent_models
+
 # payload 中恒写入的表单键（名称保持历史键名，勿改：它们是磁盘配置的实际字段）
 FORM_KEYS = ("API_URL", "API_KEY", "模型名称", "认证方式", "name", "capability_type")
 
@@ -38,9 +40,10 @@ def filter_disabled_models(models: Iterable[Any], provider_info: Dict[str, Any])
         except Exception:
             disabled = []
     if not isinstance(disabled, list):
-        return list(models)
+        disabled = []
     dset = {str(m) for m in disabled}
-    return [m for m in models if m not in dset]
+    visible = recent_models(models, provider_info.get("模型名称"), dset)
+    return [m for m in visible if m not in dset]
 
 
 def is_model_disabled(model: str, provider_info: Dict[str, Any]) -> bool:
@@ -103,8 +106,12 @@ def build_provider_save_plan(
     old_models = old_info.get("模型列表") or []
     confirm_clear = (not models) and bool(old_models)
 
-    enabled = [m for m in models if m not in set(disabled)]
     model_value = str(form_values.get("model", "") or "").strip()
+    models = recent_models(models, model_value, disabled)
+    kept = set(models)
+    disabled = [m for m in disabled if m in kept]
+    off = set(disabled)
+    enabled = [m for m in models if m not in off]
     if model_value not in enabled:
         model_value = enabled[0] if enabled else ""
 

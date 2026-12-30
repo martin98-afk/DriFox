@@ -58,6 +58,14 @@ def test_bottom_drag_tracks_pointer(ui_app, qtbot, monkeypatch, corner, opening)
             anim.setCurrentTime(anim.duration() // 4)
             qtbot.waitUntil(lambda: handle.isVisible() and 0 < dock.height() < splitter.sizes()[1], timeout=1000)
             assert dock.maximumHeight() < splitter.sizes()[1]
+            # 底栏滑入时按钮和网页保持终高，不跟随外框逐帧重排。
+            assert card.height() == anim.endValue()
+            card.heights.clear()
+            for step in (3, 5, 6):
+                anim.setCurrentTime(anim.duration() * step // 8)
+                QApplication.processEvents()
+                assert card.height() == anim.endValue() and dock.height() < card.height()
+            assert not card.heights
         else:
             qtbot.waitUntil(lambda: card.isVisible() and dock._is_expanded() and dock.height() > 120)
             # 先用普通拖动留下记忆，再从原位置往两个方向拖，包含回到按下位置。

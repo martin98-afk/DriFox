@@ -349,3 +349,20 @@ def test_cached_agents_skip_disabled_item(pm_stub, cmd_env):
     assert count == 1
     assert CommandType.AGENT in _agent_entries(cmd_mgr, "alpha")
     assert CommandType.AGENT not in _agent_entries(cmd_mgr, "beta")
+
+
+def test_rescan_releases_deleted_files_but_keeps_disabled_items(pm_stub, tmp_path):
+    import plugins.conversation_engine.core.conversation.agent as agent_mod
+
+    folder = tmp_path / "agents"
+    keep = folder / "keep.md"
+    _write_agent_md(keep, "keep", "disabled")
+    pm_stub[1]["disabled"].add("demo:agents:keep")
+    for index in range(10):
+        old = folder / f"old-{index}.yaml"
+        _write_agent_yaml(old, "old", "removed")
+        _bare_manager(agent_mod)._load_agents_from_dir(folder, source_plugin="demo")
+        assert set(agent_mod._agent_file_cache["demo"]) == {str(old), str(keep)}
+        old.unlink()
+    _bare_manager(agent_mod)._load_agents_from_dir(folder, source_plugin="demo")
+    assert set(agent_mod._agent_file_cache["demo"]) == {str(keep)}

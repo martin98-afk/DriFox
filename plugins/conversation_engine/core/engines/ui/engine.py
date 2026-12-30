@@ -36,13 +36,34 @@ from ....dependencies import schemas as _schemas_service
 _PRESEND_TIMEOUT_MS = 30_000
 
 
+def _copy_tools(tools: List[Dict]) -> List[Dict]:
+    # 热更新时旧服务仍可能在处理前一轮，保留原深拷贝路径。
+    clone = getattr(_schemas_service, "copy_tool_schemas", copy.deepcopy)
+    return clone(tools)
+
+
 def _tools_schema_hash(tools: List[Dict]) -> str:
-    """工具 schema 内容指纹（日志对账用，方便定位「哪一轮前缀变了」）"""
-    try:
-        blob = json.dumps(tools, sort_keys=True, ensure_ascii=False)
-    except TypeError, ValueError:
-        blob = repr(tools)
-    return hashlib.md5(blob.encode("utf-8")).hexdigest()[:8]
+    """沿用完整 JSON 的日志指纹。大目录按批编码，避免同时持有整份宽字符串和 UTF-8。"""
+    batch = 32
+    if type(tools) is not list or len(tools) <= batch:
+        try:
+            blob = json.dumps(tools, sort_keys=True, ensure_ascii=False)
+        except TypeError, ValueError:
+            blob = repr(tools)
+        return hashlib.md5(blob.encode("utf-8")).hexdigest()[:8]
+
+    digest = hashlib.md5(b"[")
+    for start in range(0, len(tools), batch):
+        try:
+            group = json.dumps(tools[start : start + batch], sort_keys=True, ensure_ascii=False)
+        except TypeError, ValueError:
+            # 任一批含非 JSON 类型时，整个目录仍按原来的 repr 计算。
+            return hashlib.md5(repr(tools).encode("utf-8")).hexdigest()[:8]
+        if start:
+            digest.update(b", ")
+        digest.update(memoryview(group.encode("utf-8"))[1:-1])
+    digest.update(b"]")
+    return digest.hexdigest()[:8]
 
 
 def _restore_tool_order(session, key: tuple, tools: list, pins: set | None) -> list:
@@ -638,7 +659,7 @@ class UIEngine(BaseEngine):
         结果确定，不会让同一会话的快照内容漂移。
         """
         snap = self._model_tools_snapshot(session_id, llm_config)
-        return copy.deepcopy(snap["tools"])
+        return _copy_tools(snap["tools"])
 
     # ========== 消息发送 ==========
 
@@ -679,6 +700,7 @@ class UIEngine(BaseEngine):
         # ---- 提取原始输入元数据（全量附件 + 占位符正文，供撤回保真回填）----
         _input_attachments = kwargs.pop("_input_attachments", None)
         _raw_input_text = kwargs.pop("_raw_input_text", None)
+        session_refs = kwargs.pop("_session_refs", None)
 
         # ---- 提取 hook_event 标记（团队任务邮件等），写入 session 消息时打标 ----
         hook_event = kwargs.pop("_hook_event", None)
@@ -717,11 +739,10 @@ class UIEngine(BaseEngine):
             # ⚠️ metadata.pop 必须在主线程（避免与 worker 线程竞态）
             pending_cmd = session.metadata.pop("_pending_command", None) if session else None
             pending_skill = session.metadata.pop("_pending_skill", None) if session else None
-            # 引用历史会话（@ 卡片「会话」分类）：同款 metadata pending 机制，
-            # 由 inject_session_reference hook 加载并浓缩注入（只保留用户问题
-            # 与助手正式回答，剔除工具/思考内容）
-            pending_session_refs = session.metadata.pop("_pending_session_refs", None) if session else None
+            # 从本条消息取得，不让排队、系统插话或已删除的引用串到下一轮。
+            from ...context.session_reference import reference_ids
 
+            pending_session_refs = reference_ids(session_refs) if session_refs else []
             pre_user_ctx = {
                 "message": user_text,
                 "session_id": _session_id,
@@ -763,6 +784,7 @@ class UIEngine(BaseEngine):
             input_attachments=_input_attachments,
             turn_id=kwargs.pop("_turn_id", None),
             raw_input_text=_raw_input_text,
+            session_refs=session_refs,
             ephemeral=_ephemeral,
         )
         # 允许调用者在等待预处理时处理取消、切换会话和其他任务。
@@ -1461,6 +1483,7 @@ class _PreSendWorker(dispatch.Worker):
         delivery_id: str | None = None,
         hook_injected: bool = False,
         raw_input_text: str | None = None,
+        session_refs: list | None = None,
         ephemeral: bool = False,
     ):
         super().__init__()
@@ -1488,6 +1511,7 @@ class _PreSendWorker(dispatch.Worker):
         self._delivery_id = delivery_id
         self._hook_injected = hook_injected
         self._raw_input_text = raw_input_text
+        self._session_refs = session_refs
         self._ephemeral = ephemeral
 
         # 结果
@@ -1506,14 +1530,19 @@ class _PreSendWorker(dispatch.Worker):
             return
         try:
             self._do_hooks_and_build()
+            if not self._error and not self.isInterruptionRequested():
+                # 第一次发送时在已有的预处理线程完成导入，主线程只负责构造和接线。
+                from ...workers import chat_worker  # noqa: F401
         except Exception as e:
             logger.exception(f"[PreSendWorker] Unexpected error: {e}")
             self._error = str(e)
 
     def _do_hooks_and_build(self):
         """执行 hooks → 注入 session → build_messages → tools"""
+        from ...context.session_reference import ReferencedContext
         from ...conversation.backend import _inject_hook_to_session
 
+        snapshots = {}
         hook_mgr = self._hook_mgr
         session = self._session
         user_text = self._user_text
@@ -1542,6 +1571,8 @@ class _PreSendWorker(dispatch.Worker):
                 for r in results:
                     if r.success and r.output:
                         _inject_hook_to_session(inject_to_session, event_name, r.output, r.status_message)
+                        if event_name == "PreUserMessage" and isinstance(r.output, ReferencedContext):
+                            snapshots.update(r.output.snapshots)
 
         # 可靠内部投递（子代理完成/进展、其它 session.send hook）已经由
         # 生产端完成上下文分类。它不能再次触发用户输入 hooks，否则会把
@@ -1580,6 +1611,9 @@ class _PreSendWorker(dispatch.Worker):
                 _add_kwargs["_image_attachments"] = self._image_attachments
             if self._input_attachments:
                 _add_kwargs["_input_attachments"] = self._input_attachments
+            if self._session_refs:
+                _add_kwargs["_session_refs"] = self._session_refs
+                _add_kwargs["_session_snapshots"] = snapshots
             if self._raw_input_text is not None:
                 _add_kwargs["_raw_input_text"] = self._raw_input_text
             duplicate_delivery = retry_mail
@@ -1611,7 +1645,7 @@ class _PreSendWorker(dispatch.Worker):
                 from ....dependencies import tool_loading
 
                 rule = tool_loading.discovery_rule(snapshot)
-                self._available_tools = copy.deepcopy(snapshot["tools"])
+                self._available_tools = _copy_tools(snapshot["tools"])
             else:
                 self._available_tools = snapshot
         elif self._current_agent:

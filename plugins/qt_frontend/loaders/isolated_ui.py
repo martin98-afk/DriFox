@@ -640,10 +640,15 @@ def mount(registry, name, path, spec, runtime=None):
         raise ValueError("独立 UI 需要 1 到 16 个视图")
     prior = registry._isolated_ui.get(name)
     if prior:
-        if prior.path != path or prior.layout != layout:
+        if not isinstance(prior, Controller) or prior.path != path or prior.layout != layout:
             raise ValueError("改变独立 UI 布局需要重新启用")
         status = prior.snapshot()
         if not spec.get("lazy") or status["pending"] or status["generation"] or status["error"]:
+            # 在发起换代的同一轮事件中清除未发出的输入。否则在途帧的回调可能在
+            # 候选进程启动期间重新启动定时器，把上一帧的点击发给旧进程。
+            for widget in tuple(prior.visible):
+                widget._events.clear()
+                widget._drag = False
             prior.reload()
     else:
         if any(

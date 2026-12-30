@@ -34,6 +34,7 @@ def _session_files():
         session_repository,
         "SEND_IMAGE_TOTAL_BUDGET_BYTES",
         "merge_extras_into",
+        "persist_image_chunks",
         "revive_vision_image_refs",
         omitted_image_placeholder="_omitted_image_placeholder",
         persist_vision_image_blocks_impl="_persist_vision_image_blocks_impl",
@@ -73,7 +74,14 @@ def _token_usage_stats():
 def _image_utils():
     from ..utils import image_utils
 
-    return exports(image_utils, "compress_data_uri", "revoke_vision_blocks")
+    return exports(
+        image_utils,
+        "compress_data_uri",
+        "compress_image_bytes",
+        "compress_image_payload",
+        "iter_decoded_image",
+        "revoke_vision_blocks",
+    )
 
 
 def register(services):

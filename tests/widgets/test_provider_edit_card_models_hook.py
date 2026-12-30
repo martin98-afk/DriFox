@@ -139,6 +139,15 @@ def test_models_hook_success_populates_main_list(card_with_hook):
         assert card.modelListEditor.get_models().count(model) == 1
 
 
+def test_refresh_replaces_obsolete_entries_and_keeps_switches(card_with_hook):
+    card = card_with_hook(lambda config: [])
+    card.modelListEditor.set_models(["glm-4", "glm-5", "custom"])
+    card.modelListEditor.set_disabled_models(["custom"])
+    card._on_fetch_success(["glm-4", "glm-5.3", "glm-5.4"])
+    assert card.modelListEditor.get_models() == ["glm-5.3", "glm-5.4", "custom"]
+    assert card.modelListEditor.get_disabled_models() == ["custom"]
+
+
 def test_on_fetch_failed_shows_reason(monkeypatch):
     """失败提示应带插件给出的原因（不再是一句笼统文案）"""
     from plugins.qt_frontend.widgets.cards.settings import provider_edit_card as mod
@@ -181,3 +190,18 @@ def test_codebuddy_hook_signature_accepts_config():
     exec(compile(src, str(path), "exec"), module.__dict__)  # noqa: S102
     params = list(inspect.signature(module._fetch_models).parameters)
     assert params and params[0] == "config", "UI 侧按位置传入 config，首参名必须为 config"
+
+
+def test_native_login_does_not_save_old_key_while_waiting(card_with_hook, monkeypatch):
+    from plugins.qt_frontend.qt.info_bar import InfoBar
+
+    monkeypatch.setattr(InfoBar, "warning", lambda *a, **kw: None)
+    card = card_with_hook(lambda cfg: [])
+    saved = []
+    card.saved.connect(lambda _, data: saved.append(data["API_KEY"]))
+    card.apiKeyEdit.setText("old")
+    card._login_running = True
+    card._on_save()
+    assert not saved
+    card._login_running = False
+    card.dispose()

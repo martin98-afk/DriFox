@@ -1,4 +1,4 @@
-"""设置类卡片模块 - History、Memory、ModelConfig 等配置类卡片
+"""设置卡片按需导出。
 
 [PERF] PEP 562 懒加载：原顶层全家桶导致任何 settings 卡 import 都拉全部兄弟
 （mcp_setting_card → mcp ~750ms、llm_settings_card → gateway
@@ -9,12 +9,9 @@ import typing as _typing
 
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "BaseSettingsCard": (".base_settings_card", "BaseSettingsCard"),
-    "HookEditCard": (".hook_setting_card", "HookEditCard"),
     "SkillListSettingCard": (".list_setting_card", "SkillListSettingCard"),
     "LLMSettingsCard": (".llm_settings_card", "LLMSettingsCard"),
     "MCPEditCard": (".mcp_setting_card", "MCPEditCard"),
-    "MemoryCardContent": (".memory_card", "MemoryCardContent"),
-    "TAB_PROJECT_NOTES": (".memory_card", "TAB_PROJECT_NOTES"),
     "ModelConfigCard": (".model_config_card", "ModelConfigCard"),
     "ProviderEditCard": (".provider_edit_card", "ProviderEditCard"),
     "ProviderListSettingCard": (".provider_setting_card", "ProviderListSettingCard"),
@@ -39,12 +36,9 @@ def __dir__() -> list[str]:
 
 __all__ = [
     "BaseSettingsCard",
-    "MemoryCardContent",
-    "TAB_PROJECT_NOTES",
     "ModelConfigCard",
     "LLMSettingsCard",
     "MCPEditCard",
-    "HookEditCard",
     "SkillListSettingCard",
     "ProviderListSettingCard",
     "ProviderEditCard",

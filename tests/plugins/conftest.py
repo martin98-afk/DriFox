@@ -74,3 +74,24 @@ def preserve_capability_runtime(monkeypatch):
     if CapabilityRegistry._instance is not None:
         monkeypatch.setattr(CapabilityRegistry, "_instance", CapabilityRegistry._instance)
         monkeypatch.setattr(bootstrap, "_READY", dict(bootstrap._READY))
+
+
+@pytest.fixture(scope="session")
+def node_for_template():
+    """仅在运行跨语言模板时检查本机 Node.js 能否直接加载 TypeScript。"""
+    import shutil
+    import subprocess
+    from functools import cache
+
+    @cache
+    def resolve(template):
+        node = shutil.which("node")
+        if not node:
+            pytest.skip("需要 Node.js")
+        if template.startswith("typescript"):
+            mode = subprocess.check_output([node, "-p", "!!process.features.typescript"], text=True, timeout=10)
+            if mode.strip() != "true":
+                pytest.skip("需要支持原生 TypeScript 的 Node.js")
+        return node
+
+    return resolve

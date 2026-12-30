@@ -1,32 +1,19 @@
 """将当前标签的 DOM、控制台和网络数据交给本地 Web 工具面板。"""
 
+import re
+
 from PyQt5 import sip
 from PyQt5.QtCore import QTimer
 
 _NETWORK_SCRIPT = r"""
 (() => {
   if (window.__drifoxInspectorStop) window.__drifoxInspectorStop();
-  const queue = {console:[], network:[]};
+  const queue = {network:[]};
   window.__drifoxInspectorQueue = queue;
   const push = (list, value, limit) => {
     list.push(value);
     if (list.length > limit) list.splice(0, list.length - limit);
   };
-  const format = value => {
-    if (typeof value === "string") return value;
-    try { return JSON.stringify(value) ?? String(value); }
-    catch (_) { return String(value); }
-  };
-  const methods = ["log", "debug", "info", "warn", "error", "assert", "trace", "table"];
-  const originals = {};
-  for (const method of methods) {
-    if (typeof console[method] !== "function") continue;
-    originals[method] = console[method];
-    console[method] = function(...args) {
-      push(queue.console, "[" + method + "] " + args.map(format).join(" ").slice(0,8000), 500);
-      return originals[method].apply(this, args);
-    };
-  }
   const emit = item => push(queue.network, item, 1000);
   const seenResources = new Set();
   const addResource = entry => {
@@ -77,7 +64,6 @@ _NETWORK_SCRIPT = r"""
   };
   window.__drifoxInspectorStop = () => {
     if (observer) observer.disconnect();
-    for (const [method, original] of Object.entries(originals)) console[method] = original;
     if (window.fetch !== originalFetch) window.fetch = originalFetch;
     if (XMLHttpRequest.prototype.open !== xhrOpen) XMLHttpRequest.prototype.open = xhrOpen;
     if (XMLHttpRequest.prototype.send !== xhrSend) XMLHttpRequest.prototype.send = xhrSend;
@@ -86,6 +72,30 @@ _NETWORK_SCRIPT = r"""
   };
 })();
 """
+
+
+def _turnstile_hint(text):
+    """仅解释 Cloudflare 公布的客户端错误码，网页日志不触发浏览器操作。"""
+    match = re.fullmatch(r"\[Cloudflare Turnstile\] Error: ([0-9]{6})\.?", text.strip())
+    if not match:
+        return ""
+    code = match[1]
+    if code in {"110100", "110110", "400020", "400070"}:
+        return "请联系网站管理员检查 Turnstile 站点密钥。"
+    if code in {"110200", "400021"}:
+        return "请联系网站管理员检查当前域名的 Turnstile 授权。"
+    if code in {"110600", "110620"}:
+        return "验证超时，请刷新页面后重试。"
+    if code == "200100":
+        return "请检查系统时间和网络缓存。"
+    if code == "200500":
+        return "验证框加载失败，请检查网络能否访问 challenges.cloudflare.com。"
+    if code.startswith(("300", "600")):
+        return (
+            "通用验证失败。Cloudflare 判定行为疑似自动化，错误码未说明具体原因。"
+            "可在内置浏览器新标签页打开官方诊断工具 https://debug.challenges.cloudflare.com/"
+        )
+    return ""
 
 
 class Inspector:
@@ -126,7 +136,12 @@ class Inspector:
         self.sites.clear()
 
     def diagnostic(self, level, text):
-        self.shell.send("log", ["console", f"[Servo · {level}] {text[:8000]}"])
+        # Servo 已提供控制台事件。只显示一次，避免替换网页方法和重复序列化对象。
+        if level == "network" and text.startswith(("data:", "blob:")):
+            return
+        hint = _turnstile_hint(text) if level in {"Warn", "Error"} else ""
+        line = f"[Servo · {level}] {text[:8000]}"
+        self.shell.send("log", ["console", f"{line}  {hint}" if hint else line])
 
     def _poll(self):
         view = self.view
@@ -148,8 +163,6 @@ class Inspector:
             self._poll_pending = False
             if view is not self.view or sip.isdeleted(view) or not isinstance(events, dict):
                 return
-            for message in events.get("console", []):
-                self.shell.send("log", ["console", str(message)[:8000]])
             for item in events.get("network", []):
                 if isinstance(item, dict):
                     self._network_item(item)
@@ -157,8 +170,7 @@ class Inspector:
         view.page().runJavaScript(
             """(() => {
                 const queue = window.__drifoxInspectorQueue;
-                if (!queue) return {console:[], network:[]};
-                return {console:queue.console.splice(0), network:queue.network.splice(0)};
+                return {network:queue ? queue.network.splice(0) : []};
             })()""",
             receive,
         )
@@ -174,7 +186,7 @@ class Inspector:
             size = max(0, int(item.get("size") or 0))
         except TypeError, ValueError:
             return
-        state = f"{status}" if status else "失败" if item.get("error") else "完成"
+        state = f"{status}" if status else "失败" if item.get("error") else "状态未知"
         detail = f"{method}  {state}  {url}  · {duration} ms"
         if size:
             detail += f" · {size} B"

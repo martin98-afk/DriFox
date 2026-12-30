@@ -14,19 +14,28 @@ from PyQt5.QtWidgets import QApplication, QStackedWidget, QWidget
 from drifox_zero.sdk import caps_for, theme_manager
 
 from . import data
-from .browser_view import BrowserView
-from .design_mode import DesignMode
-from .devtools import Inspector
-from .downloads import open_folder, save_link
 from .redirect_config import DEFAULT_CONFIG, get_config
-from .shell import BrowserNotice, BrowserShell
-from .shortcuts import install_shortcuts
 from .theme import theme_colors
 from .url_bar import is_blank_page, normalize_url
 
 _CURRENT_CARD = None
 _OPEN_CARDS: list = []  # 所有存活的非隐身浏览器卡片（一个卡片 = 一个工作台页签）
 _PASSWORD_SCRIPT = (Path(__file__).parent / "password_manager.js").read_text(encoding="utf-8")
+_PAGE_EVENTS = """((probe) => {
+    const events = {
+        candidate: window.__drifoxPasswordCandidate || null,
+        lookup: window.__drifoxPasswordLookup || null,
+    };
+    window.__drifoxPasswordCandidate = null;
+    window.__drifoxPasswordLookup = null;
+    if (probe && "turnstile" in window) {
+        // 只检查顶层文档中的组件标记，不读取验证结果或访问子框架。
+        try {
+            events.turnstile = !!document.querySelector('input[type="hidden"][name="cf-turnstile-response"],.cf-turnstile');
+        } catch {}
+    }
+    return events;
+})"""
 _FAVICON_FORMATS = {
     "rgba8": (QImage.Format_RGBA8888, 4),
     "bgra8": (QImage.Format_ARGB32, 4),
@@ -70,6 +79,10 @@ def _alive(widget):
 
 
 def _forget_open_card(card):
+    global _CURRENT_CARD
+    # 父窗口销毁子控件时不会调用 Python 的 deleteLater。
+    if _CURRENT_CARD is card:
+        _CURRENT_CARD = None
     try:
         _OPEN_CARDS.remove(card)
     except ValueError:
@@ -144,6 +157,12 @@ class BrowserWindowCard(QWidget):
     closed = pyqtSignal()
 
     def __init__(self, parent=None, *, private=False, url="", tab_id=""):
+        # 注册命令和恢复最近页面只依赖卡片类型。创建浏览器时才载入网页外壳与调试组件。
+        from .design_mode import DesignMode
+        from .devtools import Inspector
+        from .shell import BrowserNotice, BrowserShell
+        from .shortcuts import install_shortcuts
+
         super().__init__(parent)
         global _CURRENT_CARD
         self.private = private
@@ -155,13 +174,13 @@ class BrowserWindowCard(QWidget):
         self.activity = []
         self._pending_passwords = {}
         self._active_password_prompt = None
-        self._password_poll_pending = False
-        self._password_poll_generation = 0
-        self._password_poll_timer = QTimer(self)
-        self._password_poll_timer.setInterval(100)
-        self._password_poll_timer.timeout.connect(self._poll_password_candidate)
+        self._page_poll_pending = False
+        self._page_poll_generation = 0
+        self._page_poll_timer = QTimer(self)
+        self._page_poll_timer.setInterval(100)
+        self._page_poll_timer.timeout.connect(self._poll_page_events)
         if not private:
-            self._password_poll_timer.start()
+            self._page_poll_timer.start()
         self._h264_checked = False
         self.control_epoch = 0
         self.running = 0
@@ -254,6 +273,7 @@ class BrowserWindowCard(QWidget):
                 "url": entry["url"],
                 "title": entry["title"],
                 "loading": entry["loading"],
+                "turnstile": entry.get("turnstile", False),
                 "favicon": entry["favicon"],
                 "home": self.home,
                 "private": self.private,
@@ -347,6 +367,8 @@ class BrowserWindowCard(QWidget):
         return self._entry["url"]
 
     def _setup_view(self, url=""):
+        from .browser_view import BrowserView
+
         view = BrowserView(self._stack, private=self.private)
         self._view = view
         self._entry = {"url": "about:blank", "title": "新标签页", "loading": False, "favicon": ""}
@@ -385,7 +407,7 @@ class BrowserWindowCard(QWidget):
             return True
         self.dismiss()
         self._design_mode.stop()
-        self._entry.update(url="about:blank", title="新标签页", loading=False, favicon="")
+        self._entry.update(url="about:blank", title="新标签页", loading=False, favicon="", turnstile=False)
         view.show_start_page()
         self._changed()
         return True
@@ -393,6 +415,8 @@ class BrowserWindowCard(QWidget):
     def _update(self, view, **values):
         if view is not self._current_view():
             return
+        if values.get("loading") or ("url" in values and values["url"] != self.current_url()):
+            self._entry.pop("turnstile", None)
         self._entry.update(values)
         self._changed()
 
@@ -456,33 +480,36 @@ class BrowserWindowCard(QWidget):
                 return True
         return False
 
-    def _poll_password_candidate(self):
-        if self.private or self._password_poll_pending or sip.isdeleted(self):
+    def _poll_page_events(self):
+        if self.private or self._page_poll_pending or sip.isdeleted(self):
             return
         view = self._current_view()
         if view is None or sip.isdeleted(view):
             return
-        origin = self._origin(view.url().toString())
+        page_url = view.url().toString()
+        origin = self._origin(page_url)
         if not origin:
             return
-        self._password_poll_pending = True
-        self._password_poll_generation += 1
-        generation = self._password_poll_generation
+        self._page_poll_pending = True
+        self._page_poll_generation += 1
+        generation = self._page_poll_generation
 
         def reset_pending():
-            if generation == self._password_poll_generation:
-                self._password_poll_pending = False
+            if generation == self._page_poll_generation:
+                self._page_poll_pending = False
 
         QTimer.singleShot(1500, reset_pending)
 
         def receive(events):
-            if generation != self._password_poll_generation:
+            if generation != self._page_poll_generation:
                 return
-            self._password_poll_pending = False
+            self._page_poll_pending = False
             if sip.isdeleted(self) or view is not self._current_view():
                 return
             if self._origin(view.url().toString()) != origin or not isinstance(events, dict):
                 return
+            if probe and not self._entry["loading"] and page_url == self.current_url():
+                self._show_verification_hint(view, events.get("turnstile") is True)
             candidate = events.get("candidate")
             if isinstance(candidate, dict) and candidate.get("type") == "save":
                 if self._origin(candidate.get("origin", "")) == origin:
@@ -504,16 +531,16 @@ class BrowserWindowCard(QWidget):
                         self._layout_views()
                         self._shell.send("passwordMatches", [origin, rows])
 
-        view.page().runJavaScript(
-            """(() => {
-                const candidate = window.__drifoxPasswordCandidate || null;
-                const lookup = window.__drifoxPasswordLookup || null;
-                window.__drifoxPasswordCandidate = null;
-                window.__drifoxPasswordLookup = null;
-                return {candidate, lookup};
-            })()""",
-            receive,
-        )
+        # 沿用现有消息往返，约每秒检查一次组件。普通页面不扫描 DOM。
+        probe = generation % 10 == 1 and not self._entry["loading"] and self.isVisible()
+        view.page().runJavaScript(_PAGE_EVENTS + ("(true)" if probe else "(false)"), receive)
+
+    def _show_verification_hint(self, view, visible):
+        if visible == self._entry.get("turnstile", False):
+            return
+        self._update(view, turnstile=visible)
+        if visible:
+            self._set_status("验证遇到问题时，点地址栏右侧图标用系统浏览器打开")
 
     def _show_password_prompt(self, view, origin, username, password):
         if self._active_password_prompt is not None:
@@ -741,16 +768,30 @@ class BrowserWindowCard(QWidget):
     def _query(self, kind):
         if self.private:
             return
-        token = self._requests[kind] = object()
+        # 每种面板只允许一项在途查询。刷新期间再有更新，旧结果照常丢弃，
+        # 完成时重新读最新状态，避免慢盘上积压查询和捕获整个卡片的回调。
+        if kind in self._requests:
+            self._requests[kind] = True
+            return
+        self._requests[kind] = False
 
         def receive(rows, error=""):
-            if self._requests.get(kind) is not token:
+            if kind not in self._requests or sip.isdeleted(self):
                 return
-            items = [{k: v for k, v in row.items() if k != "icon"} for row in rows]
-            self._records[kind] = items
-            self._shell.send("records", [kind, items, error])
+            if self._requests.pop(kind):
+                self._query(kind)
+                return
+            # 历史和下载查询只返回展示字段，直接交给面板，省去主线程逐行复制。
+            if kind == "bookmarks":
+                rows = [{k: v for k, v in row.items() if k != "icon"} for row in rows]
+            self._records[kind] = rows
+            self._shell.send("records", [kind, rows, error])
 
-        self._loader.load(kind, receive, on_error=lambda e: receive([], f"读取失败 · {e}"))
+        try:
+            self._loader.load(kind, receive, on_error=lambda e: receive([], f"读取失败 · {e}"))
+        except Exception:
+            self._requests.pop(kind, None)
+            raise
 
     def _refresh_download_panel(self):
         if self._panel == "downloads":
@@ -910,6 +951,8 @@ class BrowserWindowCard(QWidget):
             (data.clear_history if value == "history" else data.clear_downloads)()
             self._query(value)
         elif action == "folder":
+            from .downloads import open_folder
+
             folder = QStandardPaths.writableLocation(QStandardPaths.DownloadLocation)
             if value:
                 folder = next((r["path"] for r in self._records.get("downloads", []) if r["id"] == value), "")
@@ -927,6 +970,8 @@ class BrowserWindowCard(QWidget):
             QApplication.clipboard().setText(value or self.current_url())
             self._set_status("链接已复制")
         elif action == "save" and not self.private:
+            from .downloads import save_link
+
             save_link(self, value or self.current_url())
         elif action == "screenshot" and not self.private and not self.home:
             from .control_server import capture
@@ -934,6 +979,8 @@ class BrowserWindowCard(QWidget):
             result = capture(view)
             self._set_status(result.get("error", "截图已保存"))
             if result["ok"]:
+                from .downloads import open_folder
+
                 open_folder(result["path"])
         else:
             handlers = {
@@ -971,23 +1018,22 @@ class BrowserWindowCard(QWidget):
             self.closed.emit()
 
     def deleteLater(self):
-        global _CURRENT_CARD
+        was_current = _CURRENT_CARD is self
         _forget_open_card(self)
-        if _CURRENT_CARD is self:
-            _CURRENT_CARD = None
-            if not self._wb_tab_id:
-                from .incognito import close_all_incognito_windows
+        if was_current and not self._wb_tab_id:
+            from .incognito import close_all_incognito_windows
 
-                close_all_incognito_windows()
+            close_all_incognito_windows()
         try:
             self._design_mode.stop()
         except Exception:
             pass
+        self._requests.clear()
         self._loader.cleanup()
         self._timer.stop()
-        self._password_poll_timer.stop()
-        self._password_poll_generation += 1
-        self._password_poll_pending = False
+        self._page_poll_timer.stop()
+        self._page_poll_generation += 1
+        self._page_poll_pending = False
         self._pending_passwords.clear()
         self.busy.stop()
         self._inspector.detach()

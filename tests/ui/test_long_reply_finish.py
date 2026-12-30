@@ -4,6 +4,34 @@ import pytest
 
 
 @pytest.mark.ui
+def test_entry_fade_finishes_when_servo_reports_full_height(ui_app, qtbot, monkeypatch):
+    from benchmarks.bench_scene_fluency import _long_md
+    from plugins.qt_frontend.utils.design_tokens import Animations, fade_in_widget
+    from tests.ui.test_history_first_paint import _reset_to_empty_session
+
+    chat = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
+    _reset_to_empty_session(chat)
+    monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: True))
+    try:
+        card = chat._append_assistant_message()
+        card.ensure_rendered()
+        if card.graphicsEffect() is None:
+            fade_in_widget(card)
+        # 延长测试里的淡入，避免把 Servo 首次加载慢于动画时长误判为通过。
+        anim = card._fade_anim
+        anim.setDuration(30000)
+        card.append_text(_long_md(48000))
+        card.finish_streaming()
+        qtbot.waitUntil(lambda: card.height() > 10000 and card.isVisible(), timeout=10000)
+        assert card.graphicsEffect() is None and card._fade_anim is None
+        qtbot.waitUntil(lambda: bool(card.viewer._v2_last), timeout=10000)
+        assert not chat.chat_scroll_area.viewport().grab().isNull()
+    finally:
+        _reset_to_empty_session(chat)
+
+
+@pytest.mark.ui
 def test_long_reply_final_patch_after_cleanup(ui_app, qtbot, monkeypatch):
     from threading import current_thread, main_thread
 

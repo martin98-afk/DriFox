@@ -9,12 +9,21 @@ from __future__ import annotations
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable, Dict, List, Optional
+from socketserver import TCPServer
+from typing import Any, Callable, Dict, List, Literal, Optional, overload
 from urllib.parse import urlparse
 
 from loguru import logger
 
 ProtocolVersion = "2025-06-18"
+
+
+class _LoopbackServer(ThreadingHTTPServer):
+    def server_bind(self) -> None:
+        # 固定使用 IPv4 回环地址。HTTPServer 会额外做反向 DNS，慢解析时阻塞插件注册。
+        TCPServer.server_bind(self)
+        self.server_name = str(self.server_address[0])
+        self.server_port = self.server_address[1]
 
 
 class _Entry:
@@ -47,7 +56,7 @@ class LocalMcpGateway:
             gw = self
 
             class Handler(BaseHTTPRequestHandler):
-                def log_message(self, fmt, *args):
+                def log_message(self, format, *args):
                     pass
 
                 def do_POST(self):
@@ -75,12 +84,16 @@ class LocalMcpGateway:
                     self.end_headers()
                     self.wfile.write(payload)
 
-            server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            server = _LoopbackServer(("127.0.0.1", 0), Handler)
+            try:
+                t = threading.Thread(target=server.serve_forever, daemon=True, name="local-mcp-gateway")
+                t.start()
+            except BaseException:
+                # 尚未进入 serve_forever，不能调用 shutdown 等待退出。
+                server.server_close()
+                raise
             self._server = server
             self._port = server.server_address[1]
-            t = threading.Thread(target=server.serve_forever, daemon=True,
-                                 name="local-mcp-gateway")
-            t.start()
             self._thread = t
             logger.info(f"[LocalMcpGateway] 已启动 127.0.0.1:{self._port}")
             return self._port
@@ -150,12 +163,25 @@ class LocalMcpGateway:
 
 
 _gateway: Optional[LocalMcpGateway] = None
+_gateway_lock = threading.Lock()
 
 
-def get_gateway() -> LocalMcpGateway:
-    """取进程内 MCP 网关单例（插件调本地 MCP server 用）。首次调用时创建。"""
+@overload
+def get_gateway(*, create: Literal[True] = True) -> LocalMcpGateway: ...
+
+
+@overload
+def get_gateway(*, create: bool) -> LocalMcpGateway | None: ...
+
+
+def get_gateway(*, create: bool = True) -> LocalMcpGateway | None:
+    """首次使用时启动网关。清理路径传 create=False，避免为卸载开启监听。"""
     global _gateway
+    # UI 注册与工具运行线程可能同时首次访问。仅在监听线程启动成功后发布实例。
     if _gateway is None:
-        _gateway = LocalMcpGateway()
-        _gateway.start()
+        with _gateway_lock:
+            if _gateway is None and create:
+                gateway = LocalMcpGateway()
+                gateway.start()
+                _gateway = gateway
     return _gateway

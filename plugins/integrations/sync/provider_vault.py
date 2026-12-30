@@ -2,7 +2,7 @@
 
 import json
 
-from .repository import SyncError
+from .repository import SyncError, bound_credential, is_oauth_provider, note_imported_login
 from ..dependencies import secret_store
 
 VAULT = "ProviderKeysV1"
@@ -43,6 +43,7 @@ class ProviderVault:
         self.password = ""
         self.local = {}
         self.restored = {}
+        self.oauth_ids = set()
         self.keys = {}
         self.blob = None
         if self.mode != secret_store.MODE_PASSWORD:
@@ -56,6 +57,8 @@ class ProviderVault:
             value = info.get("API_KEY")
             if isinstance(value, str) and value and not secret_store.is_ciphertext(value):
                 self.local[uid] = value
+                if bound_credential(info) and is_oauth_provider(info):
+                    self.oauth_ids.add(uid)
 
     def merge(self, remote, base):
         if remote is not None and not secret_store.is_ciphertext(remote):
@@ -69,6 +72,8 @@ class ProviderVault:
         for uid, value in self.local.items():
             current = cloud.get(uid)
             if current and value != current:
+                if uid in self.oauth_ids:
+                    raise SyncError("同一 OAuth 配置 ID 对应不同凭据，已保留两端登录。")
                 if value == previous.get(uid):
                     continue
                 if current != previous.get(uid):
@@ -91,6 +96,7 @@ class ProviderVault:
             if (info.get("API_KEY") or "") != self.local.get(uid, ""):
                 raise SyncError("同步期间本机密钥已更改，请重新同步。")
             result[key] = {**info, "API_KEY": self.restored[uid]}
+            note_imported_login(info, result[key])
         return result
 
     def status(self, cfg):

@@ -142,6 +142,10 @@ def _live_session(window_id, session_id):
         win = next((w for w in alive_window_instances() if w._window_id == window_id), None)
     if win is None or getattr(win, "_is_destroyed", False):
         return None
+    # 独立线程不会进入 SessionManager 的前台槽位。
+    owns = getattr(getattr(win, "backend", None), "owns_session", None)
+    if callable(owns) and owns(session_id):
+        return win
     # [统一会话] 单窗口多活跃会话：目标会话可以是窗口内任意会话（含后台运行会话），
     # 不再只认窗口当前会话；会话存在（SessionManager 持有）即解析成功。
     try:
@@ -189,6 +193,8 @@ def _permission_control(host: Any):
         if (
             not win
             or not call_id
+            # 人工审批卡属于当前显示的会话。不同会话可以有相同的调用编号。
+            or getattr(win.session_manager.get_current_session(), "session_id", None) != session_id
             or win._pending_permission_id != call_id
             or win.__dict__.get("_manual_permission_id") != call_id
         ):
@@ -539,10 +545,10 @@ def _question_control(host: Any, ctx: Any):
             return False
         payload = str(text or "")
         card_id = str(getattr(target, "_question_tool_call_id", "") or "")
-        if call_id and card_id and card_id == call_id:
+        sid = str(session_id or "")
+        if call_id and card_id == call_id and (not sid or _window_session_id(target) == sid):
             return bool(target.question_control_answer(payload))
         # 后台会话（或当前会话未弹卡）：按服务挂起载荷校验身份后按会话提交
-        sid = str(session_id or "")
         if sid:
             pending = _pending_question(target, sid)
             if pending and call_id and str(pending.get("call_id") or "") == call_id:
@@ -940,12 +946,13 @@ def _input_write(host: Any):
             area.setPlainText(current + sep + text)
         else:
             area.setPlainText(text)
+        # 全屏插件切回聊天时会重选焦点。等页面显示后再聚焦，避免首个按钮接走下一次按键。
+        _back_to_chat()
         if focus:
             area.setFocus()
             cursor = area.textCursor()
             cursor.movePosition(cursor.End)
             area.setTextCursor(cursor)
-        _back_to_chat()
 
     return write
 
@@ -1528,11 +1535,11 @@ def _plugin_entries(host: Any):
             「位置」聚合全部 UI 扩展点、布局服务挂载（如聊天区浮层/桌面覆盖）
             与显式 UI 命令。插件扩展用它补全没有标准入口的界面改造/UI 插件。
             """
-            from ..dependencies import extensions_manager
+            from ..dependencies import plugin_catalog
             from ..plugin_places import collect_catalog
 
             try:
-                pm = extensions_manager()
+                pm = plugin_catalog
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"[plugin.entries] 插件清单不可用：{exc}")
                 pm = None
@@ -1570,10 +1577,10 @@ def _plugin_entries(host: Any):
         def icon_path(plugin_name: str) -> str:
             """插件当前主题图标路径（与 TabPanel 侧栏同源解析）"""
             try:
-                from ..dependencies import extensions_manager
+                from ..dependencies import plugin_catalog
                 from ..qt.config import isDarkTheme
 
-                plugin = extensions_manager().get_plugin(plugin_name)
+                plugin = plugin_catalog.get_plugin(plugin_name)
                 icon_config = getattr(plugin, "icon_config", None) if plugin else None
                 if not icon_config:
                     return ""
@@ -1791,6 +1798,9 @@ def register(registry) -> None:
     registry.register("ui.dialog", _ui_dialog, surface="ui", owner="qt_frontend")
     registry.register("ui.clipboard.write", _ui_clipboard_write, surface="ui", owner="qt_frontend")
     registry.register("ui.url.open", _ui_url_open, surface="ui", owner="qt_frontend")
+    from .local_provider import connect_local
+
+    registry.register("ui.provider.connect_local", connect_local, surface="ui", owner="qt_frontend")
     registry.register("ui.settings.open", _ui_settings_open, surface="ui", owner="qt_frontend")
     registry.register("ui.settings.close", _ui_settings_close, surface="ui", owner="qt_frontend")
     registry.register("ui.post", _ui_post, surface="ui", owner="qt_frontend")

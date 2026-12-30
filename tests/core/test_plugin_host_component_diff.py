@@ -13,8 +13,6 @@ reload_plugin_subsystems，而首拍组件的 rescan_plugin 已消费插件级 c
 
 from pathlib import Path
 
-import pytest
-
 from plugins.extension_host.host import PluginHostService
 from plugins.extension_host.managers.plugin_manager import PluginInfo
 
@@ -29,19 +27,17 @@ def _make_plugin(name: str, components: dict) -> PluginInfo:
 
 
 class _FakePluginManager:
-    """最小 PluginManager 替身：list_plugins + is_enabled"""
+    """最小 PluginManager 替身：get_enabled_plugins + disabled_keys"""
 
     def __init__(self, plugins, enabled=None):
         self._plugins = plugins
         self._enabled = enabled
 
-    def list_plugins(self):
-        return self._plugins
+    def get_enabled_plugins(self):
+        return [p for p in self._plugins if self._enabled is None or p.name in self._enabled]
 
-    def is_enabled(self, name):
-        if self._enabled is None:
-            return True
-        return name in self._enabled
+    def disabled_keys(self):
+        return frozenset()
 
 
 # ================================================================
@@ -61,8 +57,8 @@ class TestDetectUnloadedComponents:
         # a/tools 已注册，a/ui 未注册；b/tools 探测失败(None 不算漏)
         monkeypatch.setattr(
             PluginHostService,
-            "_component_registered",
-            lambda self, pname, comp: {"a": {"tools": True, "ui": False}, "b": {}}[pname].get(comp),
+            "_registration_probe",
+            lambda self: lambda pname, comp: {"a": {"tools": True, "ui": False}, "b": {}}[pname].get(comp),
         )
         missed = host._detect_unloaded_components(pm)
         assert missed == {"a": ["ui"]}
@@ -70,7 +66,7 @@ class TestDetectUnloadedComponents:
     def test_skips_disabled_plugins(self, monkeypatch):
         host = _make_host()
         pm = _FakePluginManager([_make_plugin("off", {"tools": True})], enabled=[])
-        monkeypatch.setattr(PluginHostService, "_component_registered", lambda self, p, c: False)
+        monkeypatch.setattr(PluginHostService, "_registration_probe", lambda self: lambda p, c: False)
         assert host._detect_unloaded_components(pm) == {}
 
     def test_skips_plugin_without_components(self):
@@ -82,7 +78,7 @@ class TestDetectUnloadedComponents:
         """探测返回 None（无法判定）→ 宁漏不误，不进补载清单"""
         host = _make_host()
         pm = _FakePluginManager([_make_plugin("x", {"tools": True, "agents": True})])
-        monkeypatch.setattr(PluginHostService, "_component_registered", lambda self, p, c: None)
+        monkeypatch.setattr(PluginHostService, "_registration_probe", lambda self: lambda p, c: None)
         assert host._detect_unloaded_components(pm) == {}
 
 
@@ -96,19 +92,20 @@ class _FakeToolRegistryEntry:
         self.source = source
 
 
-class _FakeToolWatcher:
-    def __init__(self, loaded, registry_entries):
-        self._loaded = loaded
-        self._registry = type("R", (), {"list": staticmethod(lambda: registry_entries)})()
+def _tool_watcher(loaded, registry_entries):
+    from plugins.tool_runtime.loaders.plugin_tool_loader import PluginToolWatcher
+
+    registry = type("R", (), {"list": staticmethod(lambda: registry_entries)})()
+    watcher = PluginToolWatcher(registry, roots=[])
+    watcher._loaded = loaded
+    return watcher
 
 
 class TestComponentRegistered:
     def test_tools_registered_via_loaded_memory(self, monkeypatch):
         import plugins.tool_runtime.loaders.plugin_tool_loader as ptl
 
-        monkeypatch.setattr(
-            ptl, "ensure_plugin_tool_watcher", lambda: _FakeToolWatcher({"p1": {"t1"}}, [])
-        )
+        monkeypatch.setattr(ptl, "ensure_plugin_tool_watcher", lambda: _tool_watcher({"p1": {"t1"}}, []))
         host = _make_host()
         assert host._component_registered("p1", "tools") is True
 
@@ -117,7 +114,7 @@ class TestComponentRegistered:
         import plugins.tool_runtime.loaders.plugin_tool_loader as ptl
 
         entries = [_FakeToolRegistryEntry("plugin:p1"), _FakeToolRegistryEntry("builtin:x")]
-        monkeypatch.setattr(ptl, "ensure_plugin_tool_watcher", lambda: _FakeToolWatcher({}, entries))
+        monkeypatch.setattr(ptl, "ensure_plugin_tool_watcher", lambda: _tool_watcher({}, entries))
         host = _make_host()
         assert host._component_registered("p1", "tools") is True
         assert host._component_registered("p2", "tools") is False
@@ -125,11 +122,9 @@ class TestComponentRegistered:
     def test_providers_via_registry_sources(self, monkeypatch):
         import plugins.conversation_engine.loaders.provider_loader as pl
 
-        class _FakeProviderWatcher:
-            class _registry:
-                provider_sources = staticmethod(lambda: {"plugin:p9"})
-
-        monkeypatch.setattr(pl, "ensure_provider_watcher", lambda: _FakeProviderWatcher())
+        registry = type("R", (), {"provider_sources": staticmethod(lambda: {"plugin:p9"})})()
+        watcher = pl.ProviderWatcher(registry, roots=[])
+        monkeypatch.setattr(pl, "ensure_provider_watcher", lambda: watcher)
         host = _make_host()
         assert host._component_registered("p9", "providers") is True
         assert host._component_registered("p8", "providers") is False

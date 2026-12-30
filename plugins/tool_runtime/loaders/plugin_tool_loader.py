@@ -100,8 +100,10 @@ def _iter_tool_modules(plugin_root: Path, only: str = ""):
         return
     aliases = {p.path: p.name for p in pm.list_plugins() if p.path.name != p.name} if pm.is_initialized() else {}
     candidates = ((d, aliases.get(d, d.name)) for d in _roots_service.ordered_plugin_dirs(plugin_root))
+    # 有序列表来自本轮 iterdir，直接复用目录项信息。定向重载仍独立检查磁盘。
+    selected_dir = _roots_service.is_selected_plugin_dir
     for plugin_dir, plugin_name in candidates:
-        if not plugin_dir.is_dir() or not _roots_service.is_selected_plugin_dir(plugin_dir):
+        if not plugin_dir.info.is_dir() or not selected_dir(plugin_dir):
             continue
         tools_dir = plugin_dir / "tools"
         if tools_dir.is_dir():
@@ -302,7 +304,8 @@ class _ToolTrial:
         for path, digest in self.digests.items():
             if hashlib.sha256(read_entry_text(path).encode()).digest() != digest:
                 raise RuntimeError(f"工具源码已改变: {path.name}")
-        if any(not _is_item_enabled(self.name, name) for name in names):
+        enabled = _tool_item_gate() if len(names) > 1 else _is_item_enabled
+        if any(not enabled(self.name, name) for name in names):
             raise RuntimeError("工具已停用")
         self.check_origin()
 
@@ -518,6 +521,21 @@ def _is_component_enabled(plugin_name: str, component: str = "tools") -> bool:
         return True
 
 
+def _tool_item_gate():
+    """只为一次无插件回调的遍历读取开关，注册和自检之后必须另取最新集合。"""
+    from ..dependencies import base_settings
+
+    try:
+        disabled = frozenset(base_settings().disabled_plugin_components.value or ())
+    except Exception:
+        return _is_item_enabled
+
+    def enabled(plugin_name, item_id):
+        return f"{plugin_name}:tools" not in disabled and f"{plugin_name}:tools:{item_id}" not in disabled
+
+    return enabled
+
+
 def _is_item_enabled(plugin_name: str, item_id: str, component: str = "tools") -> bool:
     """按细项级禁用集过滤单个工具的注册（D10：只关掉某一个工具）
 
@@ -603,6 +621,43 @@ def load_plugin_tools(
     for _ in _load_steps(loaded, registry, plugin_roots, root_tracker):
         pass
     return loaded
+
+
+def subscribe_reloads(callback) -> bool:
+    watcher = ensure_plugin_tool_watcher()
+    if watcher is None:
+        return False
+    watcher.on_tools_reloaded(callback)
+    return True
+
+
+def registered_plugins() -> set[str] | None:
+    watcher = ensure_plugin_tool_watcher()
+    return watcher.registered_plugins() if watcher is not None else None
+
+
+def align_enabled() -> set[str] | None:
+    watcher = ensure_plugin_tool_watcher()
+    if watcher is None:
+        return None
+    watcher.scan_now(force=False)
+    return watcher.loaded_plugins()
+
+
+def change_plugin(name: str, enabled: bool, *, incremental=False, notify=False) -> bool:
+    """重载、注销和通知归属同一个工具加载器，调用方不持有 watcher。"""
+    watcher = ensure_plugin_tool_watcher()
+    if watcher is None:
+        return False
+    if not enabled:
+        watcher.unload_plugin(name)
+        return True
+    options = {"incremental": True} if incremental else {}
+    if watcher.reload_plugin(name, **options) is False:
+        return False
+    if notify:
+        watcher._notify_reloaded()
+    return True
 
 
 def startup_steps():
@@ -797,6 +852,18 @@ class PluginToolWatcher:
         # 用途：UI 弹风险通知等。仅 watcher 轮询路径触发，
         # 显式 scan_now()（启动对齐 / 插件启停）不触发——那些场景用户已知情。
         self._reload_listeners: List[Callable[[], None]] = []
+
+    def loaded_plugins(self) -> set[str]:
+        """只报告已实际注册工具的插件，供启动回执使用。"""
+        return {name for name, items in self._loaded.copy().items() if items}
+
+    def registered_plugins(self) -> set[str]:
+        """按工具来源补齐其他路径直接写入注册表的条目。"""
+        names = self.loaded_plugins()
+        for tool in self._registry.list():
+            if isinstance(tool.source, str) and tool.source.startswith("plugin:"):
+                names.add(tool.source.removeprefix("plugin:"))
+        return names
 
     def _align_enabled(self, cleanup: ExitStack) -> None:
         """启动对齐只处理来源差异。保留导入时已经注册的工具、能力池与过滤器。"""
@@ -1047,7 +1114,7 @@ class PluginToolWatcher:
                     if incremental and index and prior is None and not old_overrides:
                         prior = index.startup_index(before, owned)
                     if incremental and index and prior and index.helpers == prior.helpers and not old_overrides:
-                        reusable = prior.reusable(trial, old_modules, before, owned, _is_item_enabled)
+                        reusable = prior.reusable(trial, old_modules, before, owned, _tool_item_gate())
                         trial.check_origin()
                     for root, path in trial.entries:
                         text = None

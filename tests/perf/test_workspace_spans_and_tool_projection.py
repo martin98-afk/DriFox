@@ -47,6 +47,18 @@ def test_scroll_across_projects(qapp, qtbot):
 
     assert "62-1" in _measure("128 projects, 80 scroll steps", scroll)
 
+    bar.setValue(0)
+    qapp.processEvents()
+
+    def toggle():
+        tree._on_header_toggled("p0")
+        qapp.processEvents()
+        tree._on_header_toggled("p0")
+        qapp.processEvents()
+        return set(tree._rows)
+
+    assert "0-0" in _measure("128 projects, fold and reopen", toggle)
+
 
 def test_plugin_tool_projection():
     from plugins.tool_runtime.toolkit.tool_loading import project_tools

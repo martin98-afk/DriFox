@@ -159,7 +159,7 @@ TASKS = {
     "todowrite": ["创建待办清单"],
     "todoread": ["查看待办列表"],
     "update_handoff": ["生成新会话交接文档"],
-    "show_artifacts": ["把生成的文件放入成果栏"],
+    "show_artifacts": ["把生成的文件放入成果栏", "在汇报中展示生成的视频", "交付截图和图表", "show the exported video"],
     "memory_read": ["读取项目记忆"],
     "memory_write": ["将编码规范写入项目记忆"],
     "skill": ["加载一个已有技能"],
@@ -341,6 +341,8 @@ def test_hints_for_deferred_tools_and_negative_controls(coding):
     assert not _hint(coding, "跑一下单元测试", projected)
     for query in ("不要修改文件", "只解释 Git 的概念", "无需运行测试", "你好", "别执行 git status"):
         assert "bash" not in _hint(coding, query, small)
+    for query in ("打开本地图片", "查看视频源码", "不要展示生成的视频", "只解释怎么交付截图"):
+        assert "show_artifacts" not in _hint(coding, query, small)
     coding.denied.add("background_task")
     assert "background_task" not in _hint(coding, "在后台启动前端开发服务器", small)
 
@@ -389,8 +391,15 @@ def _dispatch(worker, tool, args):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="使用 POSIX shell")
-def test_only_search_and_forward_exposed_real_red_green(coding, tmp_path):
+def test_only_search_and_forward_exposed_real_red_green(coding, tmp_path, monkeypatch):
     import shlex
+
+    from plugins.extension_host.managers.plugin_manager import PluginManager
+
+    # 独立 worker 也要读到 system-core 清单声明的文件版本库能力。
+    manager = PluginManager()
+    monkeypatch.setattr(PluginManager, "get_instance", classmethod(lambda cls: manager))
+    assert manager._discover_and_register("system-core") is not None
 
     tools = [coding.reg.get(n).schema for n in ("tool_search", "tool_execute")]
     approvals = []

@@ -15,17 +15,32 @@ from tools.fake_llm import _MODEL, _build_text, _Handler, _split_chunks
 _CHUNKS = 40
 
 
+def _is_follow_up(request):
+    """只识别续写器的完整请求形态。普通对话引用相同提示词仍须计数。"""
+    messages = request.get("messages", [])
+    return (
+        not request.get("tools")
+        and len(messages) >= 4
+        and messages[0].get("role") == "system"
+        and str(messages[0].get("content")).startswith("你是输入框的续写器。")
+        and messages[-2].get("role") == "assistant"
+        and messages[-1].get("role") == "user"
+        and messages[-1].get("content") == '根据上面的对话预测下一条用户输入。仅输出 {"suggestion":"…"} 或 {"suggestion":null}。'
+    )
+
+
 @contextmanager
 def loopback(
     project, root, *, handoff=False, subagent=False, mailbox=False, team_mail=False, team=False,
-    context=False, chunks_count=_CHUNKS
+    context=False, chunks_count=_CHUNKS, handler_class=_Handler
 ):
     """在临时数据目录安装一个普通下游平台。仅监听本机随机端口。"""
     if team or team_mail:
         config = root / "data/plugin_data/system-team/config.json"
         config.parent.mkdir(parents=True, exist_ok=True)
         write(config, json.dumps({"enabled": True}))
-    requests = []
+    posts, requests, follow_ups = [], [], []
+    request_lock = threading.Lock()
     delegate = None
     if context:
         from tools.verify_zero_context import ContextRun
@@ -53,35 +68,37 @@ def loopback(
         delegate = Delegation(project, root)
         shutil.copy2(project / "tools/verify_zero_subagent.py", root / "tools")
 
-    class LocalModel(_Handler):
+    class LocalModel(handler_class):
         chunks = chunks_count
         interval = 0.01 if subagent or context else 4.0 / chunks_count
 
         def tool_request(self, request):
             # 追问推荐会带上原对话，不能让它触发团队操作或覆盖压缩验证的工具回执。
             messages = request.get("messages", [])
-            if any(
-                m.get("role") == "system" and "预测用户最可能输入的下一句话" in str(m.get("content")) for m in messages
-            ):
-                self.reply = "NONE"
+            if _is_follow_up(request):
+                follow_ups.append(self.path)
+                self.reply = '{"suggestion":null}'
                 self.chunks = 1
                 return None
+            # 等真实请求体可用后才推进同步点，避免后台续写提前放行第三条会话。
+            with request_lock:
+                requests.append(self.path)
+                if len(requests) == 2 and delegate is None:
+                    write(root / "both-started", "yes")
+                if len(requests) == 3:
+                    write(root / "third-started", "yes")
             if team:
                 return delegate.tool_request(self, request)
             if delegate is not None:
                 return delegate.tool_request(self, messages)
-            return None
+            return super().tool_request(request)
 
         def do_POST(self):
             if team and (root / "team-model-failure").exists():
                 self.send_error(403, "Local model rejection for team retry test")
                 self.close_connection = True
                 return
-            requests.append(self.path)
-            if len(requests) == 2 and delegate is None:
-                write(root / "both-started", "yes")
-            if len(requests) == 3:
-                write(root / "third-started", "yes")
+            posts.append(self.path)
             return super().do_POST()
 
     for name in ("fake_llm.py", "verify_zero_stream.py", "verify_zero_components.py"):
@@ -168,6 +185,8 @@ def probe(action):
             thread.join(timeout=3)
     if delegate is None:
         assert requests == ["/v1/chat/completions"] * (5 if handoff else 3), requests
+        # 额外 POST 必须逐一识别，错误路径、格式错误或非流式重试都不能静默漏过。
+        assert posts == ["/v1/chat/completions"] * (len(requests) + len(follow_ups)), posts
 
 
 def resume_in_js(project, root, env, python):

@@ -15,7 +15,7 @@ from tests.widgets.test_v2_stream_reveal_slice import _make_viewer
 pytestmark = pytest.mark.perf
 
 
-@pytest.mark.parametrize("kind", ["table", "list"])
+@pytest.mark.parametrize("kind", ["table", "list", "ordered", "heading"])
 @pytest.mark.parametrize("incremental", [False, True], ids=["full", "incremental"])
 def test_growing_rows(qapp, monkeypatch, kind, incremental):
     if not incremental:
@@ -29,8 +29,12 @@ def test_growing_rows(qapp, monkeypatch, kind, incremental):
         source = "| 参数 | 默认 | 说明 |\n|---|---|---|\n" + "".join(
             f"| 参数{i} | 0.1 | **动态值** |\n" for i in range(420)
         )
+    elif kind in {"ordered", "heading"}:
+        source = "".join(f"{i + 1}. **测试** `config_{i}`，需要检查这段文字的渲染速度。\n" for i in range(390))
     else:
         source = "".join(f"- **测试** {i}. 需要检查这段文字的渲染速度。\n" for i in range(390))
+    if kind == "heading":
+        source = "### 参数说明\n\n" + source
     blocks = [{"type": "text", "text": ""}]
     viewer = _make_viewer(monkeypatch, blocks)
     sizes = []
@@ -57,7 +61,7 @@ def test_growing_rows(qapp, monkeypatch, kind, incremental):
     )
 
 
-@pytest.mark.parametrize("kind", ["table", "list"])
+@pytest.mark.parametrize("kind", ["table", "list", "ordered"])
 @pytest.mark.skipif(servo_host_path() is None, reason="需要 Servo 宿主")
 def test_append_rows_servo_layout(qtbot, stream_card, kind):  # noqa: F811
     """在同一张消息卡里交错测全替换与行复用，读 offsetHeight 强制排版。"""
@@ -65,7 +69,9 @@ def test_append_rows_servo_layout(qtbot, stream_card, kind):  # noqa: F811
     table = kind == "table"
     header = "| 参数 | 默认 | 说明 |\n|---|---|---|\n" if table else ""
     rows = [f"| 参数{i} | 0.1 | **动态值** |\n" if table else f"- **描述** 条目{i} 的内容\n" for i in range(110)]
-    selector = "tbody > tr" if table else "ul > li"
+    if kind == "ordered":
+        rows = [f"{i + 1}. **描述** 条目{i} 的内容\n" for i in range(110)]
+    selector = {"table": "tbody > tr", "list": "ul > li", "ordered": "ol > li"}[kind]
     card.append_text(header + "".join(rows[:100]))
     qtbot.waitUntil(
         lambda: (

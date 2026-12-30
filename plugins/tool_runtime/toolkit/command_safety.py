@@ -107,7 +107,6 @@ WINDOWS_BUILTIN_COMMANDS = frozenset(
         "lock",
         "mem",
         "mirror",
-        "mkdir",
         "mode",
         "more",
         "msbackup",

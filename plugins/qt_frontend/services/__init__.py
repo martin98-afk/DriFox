@@ -1,14 +1,20 @@
 """桌面前端的启动、装配与能力发布。重型 Qt 模块在入口真正调用时才导入。"""
 
 
-def _launch():
+def _run_desktop(*, runtime, instance="Drifox"):
     from ..utils.thread_guard import install_guard, start_watchdog
 
     install_guard()
     start_watchdog()
     from ..desktop import main
 
-    return main()
+    return main(runtime=runtime, instance=instance)
+
+
+def _launch():
+    from ..dependencies import desktop_runtime
+
+    return _run_desktop(runtime=desktop_runtime)
 
 
 def _preview(root, name):
@@ -20,34 +26,18 @@ def _preview(root, name):
         from ..dispatch import install_dispatcher
 
         install_dispatcher()
-        from drifox_zero.capabilities import catalog
+        from ..dependencies import ui_startup
 
-        from ..dependencies import extensions_manager
-
-        manager = extensions_manager()
-        info = manager._scan_one_plugin_dir(root, "user", activate=False)
-        if not info or info.load_blocked or not info.has_component("ui"):
-            raise ValueError("宿主拒绝加载，请检查清单、API 版本和 UI 目录")
-        if info.manifest_warnings:
-            raise ValueError(f"清单有问题 {info.manifest_warnings}")
-        unknown = catalog.unknown_declared(info.manifest.get("capabilities", []))
-        if unknown:
-            raise ValueError(f"未识别的能力 {unknown}")
-        if manager.get_plugin(name) is not None:
-            raise ValueError(f"预览需要独立的加载环境 {name}")
-        manager._plugins[name] = info
-        registry = _registry()
-        try:
-            if not registry.load_plugin(name, root):
-                raise ValueError("真实 UI 注册失败，请查看 register_ui 和导入错误")
-            entries = [(k, v.container, v) for k, v in registry.get_floating_cards().items() if v.plugin_name == name]
-            entries += [(w.window_id, "window", w) for w in registry.get_window_infos() if w.plugin_name == name]
-            yield entries
-        finally:
+        with ui_startup.preview(root, name):
+            registry = _registry()
             try:
-                registry.unload_plugin(name)
+                if not registry.load_plugin(name, root):
+                    raise ValueError("真实 UI 注册失败，请查看 register_ui 和导入错误")
+                entries = [(k, v.container, v) for k, v in registry.get_floating_cards().items() if v.plugin_name == name]
+                entries += [(w.window_id, "window", w) for w in registry.get_window_infos() if w.plugin_name == name]
+                yield entries
             finally:
-                manager._plugins.pop(name, None)
+                registry.unload_plugin(name)
 
     return load()
 
@@ -86,6 +76,13 @@ def _timer(pool, interval_ms, callback):
     return timer(pool, interval_ms, callback)
 
 
+def _video_poster(path, *, max_side=384):
+    """调用方在后台取本地视频封面，不启动播放器。"""
+    from ..utils.video_poster import video_poster
+
+    return video_poster(path, max_side=max_side)
+
+
 def _refresh_views(changes, undo):
     from ..live_ui import refresh
 
@@ -108,7 +105,9 @@ def register_system(services):
         services.provide("confirm_process", frontend.confirm_process)
         services.provide("subagent", frontend.subagent)
         services.provide("launch", _launch)
+        services.provide("run_desktop", _run_desktop)
         services.provide("preview", _preview)
+        services.provide("video_poster", _video_poster)
         services.provide("refresh_views", _refresh_views)
         services.provide("modules", _modules)
         services.provide("registry", _registry)

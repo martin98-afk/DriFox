@@ -29,6 +29,7 @@ class Grant:
     """同一批池和已取出的函数共享上限。旧许可只收窄，闲置期间也不能漏掉一次撤权。"""
 
     ceiling: frozenset[str] | None = None
+    _direct_calls = None
 
 
 _generations = count(1)
@@ -37,13 +38,26 @@ _generations = count(1)
 class CleanupStack:
     """一次绑定只需清理动作，不分配整套插件授权、发布表和代号。"""
 
-    __slots__ = ("_callbacks", "_lock", "closed", "plugin")
+    __slots__ = ("_callbacks", "_lock", "_closed", "plugin", "_direct_calls")
 
     def __init__(self, plugin: str) -> None:
         self.plugin = plugin
-        self.closed = False
+        self._closed = False
+        self._direct_calls = None
         self._lock = threading.Lock()
         self._callbacks: dict[object, Callable[[], object]] = {}
+
+    @property
+    def closed(self):
+        return self._closed
+
+    @closed.setter
+    def closed(self, value):
+        self._closed = value
+        if value and self._direct_calls:
+            from .direct import revoke
+
+            revoke(self._direct_calls)
 
     def on_dispose(self, callback: Callable[[], object]) -> Callable[[], None]:
         """返回可提前执行的清理函数。手动释放与卸载并发时，只有一个调用方能取到动作。"""
@@ -55,13 +69,7 @@ class CleanupStack:
                 raise RuntimeError(f"插件 {self.plugin} 已卸载，不能继续登记清理动作")
             self._callbacks[token] = callback
 
-        def dispose() -> None:
-            with self._lock:
-                action = self._callbacks.pop(token, None)
-            if action is not None:
-                _run_cleanup(action)
-
-        return dispose
+        return _DisposeHandle(self, token)
 
     def close(self) -> None:
         with self._lock:
@@ -72,6 +80,27 @@ class CleanupStack:
                 _run_cleanup(action)
             except Exception:
                 logger.exception(f"[Capability] 插件 {self.plugin} 释放资源失败，继续清理")
+
+
+class _DisposeHandle:
+    """句柄只保存栈和令牌，避免每个常驻订阅都持有函数和闭包单元。"""
+
+    __slots__ = ("_stack", "_token", "__weakref__")
+
+    def __init__(self, stack: CleanupStack, token: object) -> None:
+        self._stack: CleanupStack | None = stack
+        self._token = token
+
+    def __call__(self) -> None:
+        stack = self._stack
+        if stack is None:
+            return
+        with stack._lock:
+            action = stack._callbacks.pop(self._token, None)
+            # 调用方可能长期保存退订句柄，不再通过它持有插件作用域。
+            self._stack = None
+        if action is not None:
+            _run_cleanup(action)
 
 
 class TrialSetups(dict):
@@ -179,6 +208,10 @@ class PluginScope(CleanupStack):
         self._previous.add(self.grant)
         for grant in self._previous:
             grant.ceiling = declared if grant.ceiling is None else grant.ceiling & declared
+            if grant._direct_calls:
+                from .direct import revoke
+
+                revoke(grant._direct_calls)
         self.grant = Grant()
 
     def close(self) -> None:
@@ -209,13 +242,9 @@ class BranchScope(PluginScope):
         self.source_bindings = parent.source_bindings
         self.dispose = parent.on_dispose(self.close)
 
-    @property
+    @CleanupStack.closed.getter
     def closed(self):
         return self._closed or self.parent.closed
-
-    @closed.setter
-    def closed(self, value):
-        self._closed = value
 
     @property
     def pending_setups(self):

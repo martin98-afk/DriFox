@@ -7,19 +7,22 @@
 - 预览显示上限 TEXT_MAX_LINES（20000 行）与本模块的限流阈值解耦：超过
   HIGHLIGHT_MAX_BYTES / HIGHLIGHT_MAX_LINES 只关高亮、文本照常显示，
   所以放大显示上限不会让高亮跟着变贵
-  超过 HIGHLIGHT_MAX_BYTES / HIGHLIGHT_MAX_LINES 直接不高亮，避免同步卡 UI
+
 
 配色：暗色取 One Dark，亮色取 Solarized Light，跟随卡片主题切换。
 """
 
 import os
-from typing import Dict, List, Optional, Tuple
+from functools import lru_cache
+from time import perf_counter
+from typing import Callable, Dict, List, Optional, Tuple
 
+from PyQt5.QtCore import QTimer
 from PyQt5.QtGui import QColor, QFont, QSyntaxHighlighter, QTextCharFormat, QTextDocument
 
 # ── 限流阈值 ──────────────────────────────────────────────
 
-HIGHLIGHT_MAX_BYTES = 256 * 1024  # 超过纯文本预览（全文 lex 是同步 CPU 活）
+HIGHLIGHT_MAX_BYTES = 256 * 1024  # 超过只显示纯文本
 HIGHLIGHT_MAX_LINES = 4000
 
 # ── 配色表 ────────────────────────────────────────────────
@@ -40,6 +43,7 @@ _PALETTE: Dict[str, Tuple[str, str, bool, bool]] = {
 # ── token → 样式键 ────────────────────────────────────────
 
 
+@lru_cache(maxsize=256)
 def _style_of(ttype) -> str:
     """pygments token 类型 → 样式键（空串表示沿用默认文字色）"""
     try:
@@ -108,13 +112,17 @@ def find_lexer(path: str):
 # ── 分桶 ──────────────────────────────────────────────────
 
 
-def build_spans(text: str, lexer) -> List[List[Tuple[int, int, str]]]:
-    """把整段文本 lex 成 ``spans[行号] = [(起, 止, 样式键), ...]``（字符下标，不含换行）"""
+def build_spans(
+    text: str, lexer, is_cancelled: Optional[Callable[[], bool]] = None
+) -> List[List[Tuple[int, int, str]]]:
+    """把整段文本 lex 成 ``spans[行号] = [(起, 止, 样式键), ...]``（Qt UTF-16 偏移，不含换行）"""
     line_count = text.count("\n") + 1
     spans: List[List[Tuple[int, int, str]]] = [[] for _ in range(line_count)]
     line = 0
     col = 0
-    for ttype, value in lexer.get_tokens(text):
+    for index, (ttype, value) in enumerate(lexer.get_tokens(text)):
+        if index % 256 == 0 and is_cancelled and is_cancelled():
+            return []
         if not value:
             continue
         style = _style_of(ttype)
@@ -123,13 +131,17 @@ def build_spans(text: str, lexer) -> List[List[Tuple[int, int, str]]]:
             if i:
                 line += 1
                 col = 0
+            # Qt 以 UTF-16 计数，表情符号后的关键字不能错一列。
+            width = len(part) if part.isascii() else len(part.encode("utf-16-le")) // 2
             if part and style and 0 <= line < line_count:
-                spans[line].append((col, col + len(part), style))
-            col += len(part)
+                spans[line].append((col, col + width, style))
+            col += width
     return spans
 
 
-def analyze(path: str, text: str) -> Tuple[List[List[Tuple[int, int, str]]], str, str]:
+def analyze(
+    path: str, text: str, is_cancelled: Optional[Callable[[], bool]] = None
+) -> Tuple[List[List[Tuple[int, int, str]]], str, str]:
     """分析文本，返回 ``(spans, 语言名, 跳过原因)``；跳过原因为空串表示高亮可用"""
     try:
         size = os.path.getsize(path)
@@ -143,7 +155,7 @@ def analyze(path: str, text: str) -> Tuple[List[List[Tuple[int, int, str]]], str
     if lexer is None:
         return [], "", "unknown"
     try:
-        return build_spans(text, lexer), label, ""
+        return build_spans(text, lexer, is_cancelled), label, ""
     except Exception:
         return [], "", "failed"
 
@@ -159,11 +171,18 @@ class CodeHighlighter(QSyntaxHighlighter):
         self._spans: List[List[Tuple[int, int, str]]] = []
         self._formats: Dict[str, QTextCharFormat] = {}
         self._is_dark = True
+        self._batch = QTimer(self)
+        self._batch.setSingleShot(True)
+        self._batch.timeout.connect(self._paint_batch)
+        self._next_block = 0
+        self._first_block = 0
         self.set_theme(is_dark=True)
 
     # ── 主题 ──
 
     def set_theme(self, is_dark: bool = True) -> None:
+        if self._formats and self._is_dark == bool(is_dark):
+            return
         self._is_dark = bool(is_dark)
         self._formats = {}
         for key, (dark, light, bold, italic) in _PALETTE.items():
@@ -174,17 +193,50 @@ class CodeHighlighter(QSyntaxHighlighter):
             if italic:
                 fmt.setFontItalic(True)
             self._formats[key] = fmt
-        self.rehighlight()
+        if self._spans:
+            self._repaint()
 
     # ── 内容 ──
 
-    def clear(self) -> None:
+    def clear(self, *, replacing_text: bool = False) -> None:
+        self._batch.stop()
+        if not self._spans:
+            return
         self._spans = []
-        self.rehighlight()
+        # 紧接 setPlainText 会整体替换文档，不必先给旧文件逐行去色。
+        if not replacing_text:
+            self.rehighlight()
 
-    def set_spans(self, spans: List[List[Tuple[int, int, str]]]) -> None:
-        self._spans = spans or []
-        self.rehighlight()
+    def set_spans(self, spans: List[List[Tuple[int, int, str]]], first_block: int = 0) -> None:
+        if not spans:
+            self.clear()
+            return
+        self._spans = spans
+        self._first_block = first_block
+        self._repaint()
+
+    def _repaint(self) -> None:
+        self._batch.stop()
+        if self.document().blockCount() <= 256:
+            self.rehighlight()
+            return
+        self._next_block = 0
+        self._paint_batch()
+
+    def _paint_batch(self) -> None:
+        # 从当前视口开始，先画屏内行。整批 rehighlight 会阻断大文件的滚动和切换。
+        doc = self.document()
+        if not self._spans or doc is None:
+            return
+        total = doc.blockCount()
+        deadline = perf_counter() + 0.003
+        while self._next_block < total:
+            row = (self._first_block + self._next_block) % total
+            self.rehighlightBlock(doc.findBlockByNumber(row))
+            self._next_block += 1
+            if self._next_block < total and perf_counter() >= deadline:
+                self._batch.start(1)
+                return
 
     def has_spans(self) -> bool:
         return bool(self._spans)
@@ -200,7 +252,7 @@ class CodeHighlighter(QSyntaxHighlighter):
         number = block.blockNumber()
         if number < 0 or number >= len(self._spans):
             return
-        length_limit = len(text)
+        length_limit = block.length() - 1
         for start, end, style in self._spans[number]:
             fmt = self._formats.get(style)
             if fmt is None or start >= length_limit:

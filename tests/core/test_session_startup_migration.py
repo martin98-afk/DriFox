@@ -206,3 +206,23 @@ def test_destroyed_owner_does_not_resume(qapp, monkeypatch):
     QTimer.singleShot(20, loop.quit)
     loop.exec_()
     assert callbacks == []
+
+
+def test_startup_io_falls_back_when_thread_unavailable(qapp, monkeypatch):
+    owner = QObject()
+    events = []
+
+    def refuse_start(thread):
+        assert thread.name == "startup-logging"
+        raise RuntimeError("无法启动工作线程")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", refuse_start)
+        preheat.run_startup_io(
+            owner,
+            lambda: events.append("logging"),
+            lambda: events.append("continue"),
+            lambda: events.append("error"),
+            name="startup-logging",
+        )
+    assert events == ["logging", "continue"]

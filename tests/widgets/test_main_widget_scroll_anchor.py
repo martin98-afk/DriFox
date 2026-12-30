@@ -330,6 +330,23 @@ def test_mixed_scroll_pins_settled_visible_reply_instead_of_estimate():
     visible.installEventFilter.assert_called_once_with(win)
 
 
+def test_height_batch_keeps_reading_card_after_reserved_rows_are_released():
+    """归还画布预留行后，上沿估高卡增高仍须按同一张阅读卡补偿。"""
+    body = MagicMock()
+    body._frame_budget = True
+    body._servo_scroll_watch = MagicMock(_mixed_rows=False)
+    visible = MagicMock()
+    visible.parentWidget.return_value = body
+    win = _make_window(
+        chat_container=body,
+        _history_motion=(1, 4500),
+        _viewport_reading_anchor=(visible, 214),
+    )
+    assert win._mixed_height_anchor() is visible
+    win._history_motion = (2, -4500)
+    assert win._mixed_height_anchor() is None
+
+
 def test_user_scroll_refreshes_reading_anchor():
     """实际滚动值落地后记录当前可见消息，供后续异步布局变化保位。"""
     capture = MagicMock()
@@ -645,6 +662,26 @@ def _make_anchor_window(card_top, card_height, value, maximum=5000, streaming=Fa
 
     card.heightChanged.connect(win._on_message_card_height_changed)
     return win, card, bar
+
+
+@pytest.mark.parametrize("frame_budget", [False, True])
+def test_prefetched_history_cannot_schedule_a_late_bottom_scroll(qapp, frame_budget):
+    win, card, _ = _make_anchor_window(card_top=0, card_height=200, value=5000)
+    win._seeding_history = frame_budget
+    win._is_loading_history_batches = False
+    win._scroll_to_bottom = MagicMock()
+    win._scroll_diag = MagicMock()
+    win._is_view_at_bottom = lambda: True
+    card._content_just_loaded = True
+    card.heightChanged.emit(200)
+    win._scroll_to_bottom.assert_not_called()
+    assert not card._content_just_loaded
+
+    # 同一窗口随后收到真正的新消息，仍可正常跟随。
+    del win._seeding_history
+    card._content_just_loaded = True
+    card.heightChanged.emit(200)
+    win._scroll_to_bottom.assert_called_once()
 
 
 def test_settled_height_resumes_quota_without_rebuilding_neighbors(qapp):
@@ -1396,6 +1433,73 @@ def test_small_wheel_up_survives_delayed_layout_at_bottom(qtbot):
     assert win._should_follow_bottom()
 
 
+@pytest.mark.parametrize("shift", [130, -110])
+def test_wheel_keeps_remaining_distance_when_earlier_reply_reflows(qtbot, monkeypatch, shift):
+    """滚轮走到一半时，上方回复的高度回报只能移动坐标原点，不能吞掉余下半格。"""
+    from PyQt5.QtWidgets import QScrollArea, QWidget
+
+    from plugins.qt_frontend.utils.motion import Animations
+    from plugins.qt_frontend.utils.scroll_tuning import install_fast_wheel
+
+    monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: True))
+    win, container, layout = _make_placeholder_window()
+    area = win.chat_scroll_area = QScrollArea()
+    qtbot.addWidget(area)
+    area.setWidgetResizable(True)
+    area.resize(400, 320)
+    above, card = QWidget(container), QWidget(container)
+    above.setFixedHeight(600)
+    card.setFixedHeight(2200)
+    layout.addWidget(above)
+    layout.addWidget(card)
+    area.setWidget(container)
+    area.show()
+    install_fast_wheel(area, native_scrollbar=False, smooth_ms=160)
+    wheel = area._drifox_fast_wheel_filter
+    wheel._elapsed = MagicMock()
+    bar = area.verticalScrollBar()
+    assert bar is not None
+    bar.setValue(card.y() + 300)
+    wheel._elapsed.elapsed.return_value = 0
+    wheel._scroll_by(bar, -120)
+    wheel._elapsed.elapsed.return_value = 80
+    wheel._tick()
+    assert bar.value() == card.y() + 240
+    win._viewport_reading_anchor = (card, -240)
+    above.setFixedHeight(600 + shift)
+    layout.activate()
+    win._restore_reading_offset()
+    assert bar.value() == card.y() + 240
+    wheel._elapsed.elapsed.return_value = 160
+    wheel._tick()
+    assert bar.value() == card.y() + 180
+    assert not wheel._timer.isActive()
+
+
+@pytest.mark.parametrize("operation", ["_reset_bottom_follow", "_lock_scroll_after_jump"])
+def test_explicit_navigation_cancels_wheel_at_same_position(qtbot, monkeypatch, operation):
+    from PyQt5.QtWidgets import QScrollArea
+
+    from plugins.qt_frontend.utils.motion import Animations
+    from plugins.qt_frontend.utils.scroll_tuning import install_fast_wheel
+
+    monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: True))
+    area = QScrollArea()
+    qtbot.addWidget(area)
+    win = _make_window(chat_scroll_area=area, _scroll_bottom_timer=MagicMock(), _release_viewport_hold=MagicMock())
+    install_fast_wheel(area, native_scrollbar=False, smooth_ms=160)
+    bar = area.verticalScrollBar()
+    assert bar is not None
+    bar.setRange(0, 2000)
+    bar.setValue(800)
+    wheel = area._drifox_fast_wheel_filter
+    wheel._scroll_by(bar, -120)
+    assert wheel._timer.isActive()
+    getattr(win, operation)()
+    assert not wheel._timer.isActive() and wheel._anim_bar is None
+    assert bar.value() == 800
+
+
 def test_reading_offset_stays_in_reply_after_estimated_height_shrinks(qtbot):
     from PyQt5.QtWidgets import QScrollArea, QWidget
 
@@ -1513,3 +1617,28 @@ def test_scroll_button_uses_the_same_visible_bottom_as_follow():
     area.widget().height.return_value = 1400
     win._update_scroll_to_bottom_button()
     button.set_visible_pref.assert_called_with(True)
+
+
+def test_stalled_frame_still_prepares_sustained_wheel_steps():
+    from time import monotonic
+
+    body = MagicMock()
+    body._retained_handoff = True
+    body._servo_scroll_watch._frame_cost = 0.18
+    body._servo_scroll_watch._checked_mix = True
+    body._servo_scroll_watch._mixed_rows = 385
+    win = _make_window(
+        chat_container=body,
+        _history_motion=(monotonic(), 2000),
+        _history_travel=(96, 96, 96, 96),
+    )
+    # 主线程繁忙，连续四次方向不变的大步长仍足以在数拍内穿过一屏。
+    assert win._history_lookahead(600, -1) >= 1800
+    assert win._history_lookahead(600, 1) == 1200
+    body._servo_scroll_watch._mixed_rows = 0
+    assert win._history_lookahead(600, -1) == 1200
+    body._servo_scroll_watch._mixed_rows = 385
+    win._history_travel = (96,)
+    assert win._history_lookahead(600, -1) == 1200
+    win._history_travel = (96, 96, 12, 12)
+    assert win._history_lookahead(600, -1) == 1200

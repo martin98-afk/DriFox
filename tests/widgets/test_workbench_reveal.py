@@ -111,3 +111,42 @@ def test_interrupt_animation_restores_content_layout(workbench, qapp):
     assert tm._workbench_frame.layout().isEnabled()
     assert tm.workbench_panel.updatesEnabled() and page.isVisible()
     assert page.width() == tm.workbench_panel.width()
+
+
+@pytest.mark.parametrize("axis", ["horizontal", "bottom"])
+def test_splitter_takes_over_opening_workbench(workbench, qtbot, axis):
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtWidgets import QSplitter
+
+    tm, page = workbench
+    tm.set_workbench_visible(True, animate=True)
+    anim = tm._wb_anim
+    anim.setDuration(3000)
+    # 等 Qt 装好实际把手；刚 show 时还是 100 × 30 的默认矩形。
+    qtbot.waitUntil(lambda: tm._splitter_right_handle.width() == tm._splitter.handleWidth())
+    anim.setCurrentTime(1900)
+    assert anim.state() == anim.Running
+    unrelated = QSplitter()
+    qtbot.addWidget(unrelated)
+    tm._splitter_corners.dragStarted.emit(unrelated)
+    assert anim.state() == anim.Running
+    width = tm._splitter.sizes()[2]
+    if axis == "horizontal":
+        handle = tm._splitter_right_handle
+        qtbot.mousePress(handle, Qt.LeftButton)
+        try:
+            assert anim.state() == anim.Stopped
+            assert tm._splitter.sizes()[2] == width
+            tm._splitter.moveSplitter(handle.x() - 24, 2)
+            dragged = tm._splitter.sizes()
+            qtbot.wait(50)
+            assert dragged == tm._splitter.sizes() and dragged[2] == width + 24
+        finally:
+            qtbot.mouseRelease(handle, Qt.LeftButton)
+    else:
+        tm._splitter_corners.dragStarted.emit(tm._chat_vsplitter)
+        assert anim.state() == anim.Stopped
+        assert tm._splitter.sizes()[2] == int(anim.endValue())
+    assert tm._wb_anim_finished_cb is None
+    assert tm._workbench_frame.layout().isEnabled()
+    assert tm.workbench_panel.updatesEnabled() and page.isVisible()

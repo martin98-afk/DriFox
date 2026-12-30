@@ -46,8 +46,23 @@ def _sweep():
     with _lock:
         _timer = None
         _pending.update(keep)
-        if _pending:
-            _schedule(max(0.01, min(x._deadline for x in _pending) - time.monotonic()))
+        # 卸载插件时弱引用可随时失效，包括判空和遍历之间。
+        deadline = min((x._deadline for x in _pending), default=None)
+        if deadline is not None:
+            _schedule(max(0.01, deadline - time.monotonic()))
+
+
+class _Build:
+    """每个缓存键独立构建。切换版本或清理缓存时不用等待旧任务。"""
+
+    def __init__(self, *args, **kwargs):
+        self._lock = threading.RLock()
+
+    def resolve(self, factory, args, kwargs):
+        with self._lock:
+            if not hasattr(self, "value"):
+                self.value = factory(*args, **kwargs)
+            return self.value
 
 
 class IdleCache:
@@ -55,20 +70,28 @@ class IdleCache:
 
     def __init__(self, factory):
         self._factory = factory
-        self._cached = lru_cache(maxsize=1)(factory)
+        self._cached = lru_cache(maxsize=1)(_Build)
+        self._current = None
         self._lock = threading.Lock()
         self._deadline = 0.0
         update_wrapper(self, factory)
 
     def __call__(self, *args, **kwargs):
         with self._lock:
-            cache = self._cached
-        result = cache(*args, **kwargs)
-        with self._lock:
-            if cache is self._cached:
-                self._deadline = time.monotonic() + _IDLE_SECONDS
-        _track(self)
-        return result
+            # 先缓存构建任务。直接用 lru_cache 包装工厂时，并发未命中会各自加载一份模型。
+            old = self._current
+            job = self._current = self._cached(*args, **kwargs)
+        del old  # 在锁外释放上一版资源
+        try:
+            return job.resolve(self._factory, args, kwargs)
+        finally:
+            # 失败不会写入 value，下一次可重试。失败的参数也必须能在空闲后释放。
+            with self._lock:
+                current = job is self._current
+                if current:
+                    self._deadline = time.monotonic() + _IDLE_SECONDS
+            if current:
+                _track(self)
 
     def cache_info(self):
         return self._cached.cache_info()
@@ -81,7 +104,8 @@ class IdleCache:
             if self._deadline > now:
                 return False
             old = self._cached
-            self._cached = lru_cache(maxsize=1)(self._factory)
+            self._cached = lru_cache(maxsize=1)(_Build)
+            self._current = None
             self._deadline = 0.0
         del old
         return True

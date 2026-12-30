@@ -754,7 +754,7 @@ def test_load_dynamic_models_empty_when_no_cache_and_fetch_fails(monkeypatch, tm
 def test_get_merged_provider_models_deduplicates_and_keeps_static_first(monkeypatch):
     dynamic = sync.DynamicModelsResult(
         provider_models={
-            "DeepSeek": ["deepseek-chat", "deepseek-new"],
+            "DeepSeek": ["deepseek-flash", "deepseek-chat", "deepseek-v4-flash", "deepseek-new"],
         },
         model_capabilities={},
         from_cache=False,
@@ -771,8 +771,10 @@ def test_get_merged_provider_models_deduplicates_and_keeps_static_first(monkeypa
     merged_models = merged["DeepSeek"]
     # 静态模型在前
     assert merged_models[0] == static_models[0]
-    # 去重：deepseek-chat 只出现一次
-    assert merged_models.count("deepseek-chat") == 1
+    # 静态和动态的正式 ID 只保留一次，旧名称不能被动态目录重新加回。
+    assert merged_models.count("deepseek-flash") == 1
+    assert "deepseek-chat" not in merged_models
+    assert "deepseek-v4-flash" not in merged_models
     assert "deepseek-new" in merged_models
     # 静态模型顺序不变
     assert merged_models[: len(static_models)] == static_models

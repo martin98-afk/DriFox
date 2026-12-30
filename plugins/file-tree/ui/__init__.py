@@ -14,11 +14,17 @@ _PAGE_ID = "file-tree"
 _HOST_REGISTRY = None
 
 
+def _create_page(parent=None, context=None):
+    """首次打开时才加载预览器和多媒体后端，注册和文件接管不依赖页面实例。"""
+    from .cards import FileTreeCard
+
+    return FileTreeCard(parent=parent, context=context)
+
+
 def register_ui(registry):
     """注册 file-tree 的 UI 组件，子模块的换代由加载器按对象身份处理。"""
     global _HOST_REGISTRY
     _HOST_REGISTRY = registry
-    from .cards import FileTreeCard
 
     # 注册工作台页签（右侧边栏常驻；自动注册对应命令 /file-tree）
     # order_hint=15 只决定页签排列位置（排在最后）；default_landing=True 才是
@@ -27,7 +33,7 @@ def register_ui(registry):
         plugin_name="file-tree",
         page_id=_PAGE_ID,
         label="文件树",
-        widget_class=FileTreeCard,
+        widget_class=_create_page,
         priority=10,
         metadata={"source": "system", "order_hint": 15, "default_landing": True},
     )
@@ -55,9 +61,9 @@ def _can_open(path: str) -> bool:
     ⚠️ 判定表依赖 Qt（图片后缀来自 ``QImageReader.supportedImageFormats()``），
     只做主线程只读查询；宿主的接管链本身就在主线程调用。
     """
-    from .preview import detect_kind
-
     try:
+        from .preview import detect_kind
+
         return bool(detect_kind(path))
     except Exception:
         return False

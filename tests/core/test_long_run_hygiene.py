@@ -104,6 +104,11 @@ def test_hot_reload_respects_lazy_capability_pages(visible):
         else:
             host._reload.start.assert_not_called()
     page.refresh(host)
+    if not visible:
+        # 隐藏期间可能已有排队的刷新，应该只作废缓存。再次显示时补刷一次。
+        host.call_js.assert_not_called()
+        host.isVisible = lambda: True
+        page.refresh(host)
     host.call_js.assert_called_once_with("refreshCapabilities")
     assert not hasattr(host, "hookListCard") and not hasattr(host, "mcpListCard")
 

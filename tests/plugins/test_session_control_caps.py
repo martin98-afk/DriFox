@@ -175,3 +175,65 @@ def test_missing_backend_safe_fallback():
     assert api["send"]("y", mode="skip") is True
     assert [a["action"] for a in q.peek("w-no-backend")] == ["send", "send"]
     q.clear("w-no-backend")
+
+
+def test_session_metadata_and_runtime_do_not_read_history(monkeypatch):
+    from types import SimpleNamespace
+
+    from plugins.conversation_engine.capabilities import ui_core
+
+    class Session:
+        session_id = "a"
+        name = "会话标题"
+        metadata = {"model": {"model_name": "demo", "config_id": "p"}}
+
+        @property
+        def messages(self):
+            raise AssertionError("只查状态不能唤醒历史消息")
+
+    w, backend = _busy_window("w", True)
+    session = Session()
+    w.session_manager.sessions = [session, SimpleNamespace(session_id="foreign")]
+    backend.owns_session.side_effect = lambda sid: sid == "a"
+    backend._session_by_id.side_effect = lambda sid: session if sid == "a" else SimpleNamespace(session_id=sid)
+    backend.bind_service.return_value.frontend_snapshot.return_value = {
+        "running": True,
+        "request_id": "r",
+        "queued": 1,
+        "stream": {"text": "正文", "reasoning": "私有"},
+        "pending": {"type": "permission_requested", "call_id": "c", "args": "私有"},
+    }
+    monkeypatch.setattr(ui_core, "_resolve_window_by_id", lambda wid: w)
+    rows = ui_core._session_list(w)(window_id="w", metadata_only=True)
+    assert [(s["session_id"], s["title"], s["model"]) for s in rows] == [("a", "会话标题", "demo")]
+    read = ui_core._session_read(w)
+    assert read("w", "foreign", runtime_only=True) == {}
+    service = backend.bind_service.return_value
+    worker = SimpleNamespace(pending_delivery_chars=37, _response_chunks=["私有草稿"])
+    service.runner_of.return_value.engine.get_current_worker.return_value = worker
+    data = read("w", "a", runtime_only=True)
+    service.runner_of.assert_called_once_with("a")
+    assert data["pending_chars"] == 37
+    service.frontend_snapshot.return_value["running"] = False
+    assert read("w", "a", runtime_only=True)["pending_chars"] == 0
+    assert data["text"] == "正文" and data["queued"] == 1 and "私有" not in str(data)
+    assert data["pending"] == {"type": "permission_requested", "call_id": "c"}
+
+
+def test_session_interjection_requires_live_request(monkeypatch):
+    from plugins.conversation_engine.capabilities import ui_core
+
+    w, backend = _busy_window("w", True)
+    monkeypatch.setattr(ui_core, "_resolve_window_by_id", lambda wid: w)
+    send = _session_control(w)["send"]
+    state = {"running": True, "request_id": "run"}
+    backend.session_snapshot.return_value = state
+    args = dict(window_id="w", expected_session_id="a", mode="hook", event_id="e")
+    assert not send("旧", request_id="other", **args)
+    state["pending"] = {"type": "question_requested"}
+    assert not send("待答", request_id="run", **args)
+    state.pop("pending")
+    assert send("本轮", request_id="run", **args)
+    entry = backend._hook_message_queue.get_nowait()
+    assert entry["_delivery_session_id"] == "a" and entry["_interject_text"] == "本轮"
+    assert backend._hook_message_queue.empty()

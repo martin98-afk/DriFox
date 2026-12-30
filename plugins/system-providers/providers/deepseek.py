@@ -17,7 +17,7 @@ def register(registry):
             icon="deepseek",
             api_url="https://api.deepseek.com",
             auth_type="bearer",
-            default_model="deepseek-chat",
+            default_model="deepseek-flash",
             default_params={
                 "温度": 0.7,
                 "最大Token": 200000,
@@ -26,7 +26,7 @@ def register(registry):
             },
             register_url="https://platform.deepseek.com/api_keys",
             models=[
-                "deepseek-v4-flash",
+                "deepseek-flash",
                 "deepseek-v4-pro",
             ],
             models_dev_id="deepseek",

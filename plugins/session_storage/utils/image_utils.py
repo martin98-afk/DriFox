@@ -5,70 +5,181 @@
 需要压缩超大 data URI，直接反向 import workers 会形成 store → workers 的反向依赖。
 """
 
+import base64
+import binascii
+import hashlib
 from collections import OrderedDict
+from io import BytesIO
 from pathlib import Path
+from sys import getsizeof
 from threading import Lock
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, List, Optional
 
 from loguru import logger
-from io import BytesIO
 
 # ── B1：压缩结果 LRU（内容寻址，跨轮/跨 worker 命中）──
-# 键 = data URI 摘要（sha1），值 = 压缩后 data URI。同一落盘文件每次 revive
-# 生成的 data URI 字节相同 → 摘要相同 → 第二轮起直接命中，不再重复图像
-# 解码/缩放/编码（实测单张 >5MB 图压缩瞬时峰值 = 输入 2.75 倍，重复触发代价高）。
+# 同一附件的原始字节与内嵌 URI 分开寻址，共享条数和字节预算。
 _COMPRESS_CACHE: "OrderedDict[str, str]" = OrderedDict()
 _COMPRESS_CACHE_MAX = 4
+_COMPRESS_CACHE_BYTES = 12 * 1024 * 1024
+_DEFAULT_LIMIT = 5 * 1024 * 1024
+_DIGEST_CHUNK = 128 * 1024
+_NON_BASE64 = bytes(
+    i for i in range(256) if i not in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+)
 _COMPRESS_CACHE_LOCK = Lock()
 
 
-def _data_uri_digest(data_uri: str) -> str:
+def _data_uri_digest(data_uri: str, *, header: str = "") -> str:
     """data URI 稳定摘要（LRU 键与 revoke 的压缩图判定共用，保证口径一致）。"""
-    import hashlib
+    digest = hashlib.sha1()
+    if header:
+        digest.update(header.encode("ascii", "ignore"))
+    for start in range(0, len(data_uri), _DIGEST_CHUNK):
+        digest.update(data_uri[start : start + _DIGEST_CHUNK].encode("ascii", "ignore"))
+    return digest.hexdigest()
 
-    return hashlib.sha1(data_uri.encode("ascii", "ignore")).hexdigest()
+
+def iter_decoded_image(url: str, offset: int, *, errors: str = "strict"):
+    """按完整四字符组解码。旧数据中的空白或其他非字母表字符不计入组长。"""
+    carry = b""
+    for start in range(offset, len(url), _DIGEST_CHUNK):
+        part = url[start : start + _DIGEST_CHUNK]
+        if "=" in part or start + _DIGEST_CHUNK >= len(url):
+            # 异常中段填充可能终止解码，不能另起一组。
+            yield base64.b64decode(carry + url[start:].encode("ascii", errors))
+            return
+        if not carry and part.isascii():
+            try:
+                # binascii 直接借用 ASCII 原串，避免再分配同长度的字节副本。
+                decoded = binascii.a2b_base64(part, strict_mode=True)
+            except ValueError:
+                pass
+            else:
+                yield decoded
+                continue
+        block = carry + part.encode("ascii", errors).translate(None, _NON_BASE64)
+        end = len(block) - len(block) % 4
+        carry = block[end:]
+        yield base64.b64decode(block[:end])
+
+
+def _decoded_digest(url: str, offset: int) -> str:
+    """与落盘文件名使用相同的解码和摘要。"""
+    digest = hashlib.sha1()
+    for chunk in iter_decoded_image(url, offset):
+        digest.update(chunk)
+    return digest.hexdigest()[:16]
+
+
+def _compress_bytes(img_bytes: bytes, max_bytes: int, encoded_size: int) -> str:
+    from PIL import Image
+
+    with Image.open(BytesIO(img_bytes)) as image:
+        orig_w, orig_h = image.size
+        scale = min(1.0, max(0.1, (max_bytes / max(len(img_bytes), 1)) ** 0.5 * 0.8))
+        image.thumbnail((max(64, int(orig_w * scale)), max(64, int(orig_h * scale))))
+        new_w, new_h = image.size
+        buf = BytesIO()
+        with image.convert("RGB") as rgb:
+            rgb.save(buf, "JPEG", quality=85)
+
+    compressed_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    logger.warning(
+        f"[Vision] 图片压缩完成: {orig_w}x{orig_h} → {new_w}x{new_h}, "
+        f"base64: {encoded_size} → {len(compressed_b64)} bytes "
+        f"({(1 - len(compressed_b64) / encoded_size) * 100:.1f}%)"
+    )
+    return f"data:image/jpeg;base64,{compressed_b64}"
+
+
+def _cached(digest: str) -> str | None:
+    with _COMPRESS_CACHE_LOCK:
+        cached = _COMPRESS_CACHE.get(digest)
+        if cached is not None:
+            _COMPRESS_CACHE.move_to_end(digest)
+        return cached
+
+
+def _remember(digest: str, compressed: str) -> None:
+    if getsizeof(compressed) > _COMPRESS_CACHE_BYTES:
+        return
+    with _COMPRESS_CACHE_LOCK:
+        _COMPRESS_CACHE[digest] = compressed
+        _COMPRESS_CACHE.move_to_end(digest)
+        while (
+            len(_COMPRESS_CACHE) > _COMPRESS_CACHE_MAX
+            or sum(map(getsizeof, _COMPRESS_CACHE.values())) > _COMPRESS_CACHE_BYTES
+        ):
+            _COMPRESS_CACHE.popitem(last=False)
+
+
+def compress_image_bytes(raw: bytes) -> str | None:
+    """附件与历史共用同一编码器。未超限或解码失败时由调用方保留原始 MIME 和字节。"""
+    size = ((len(raw) + 2) // 3) * 4
+    if size <= _DEFAULT_LIMIT:
+        return None
+    key = "raw:" + hashlib.sha1(raw).hexdigest()
+    cached = _cached(key)
+    if cached is not None:
+        return cached
+    try:
+        compressed = _compress_bytes(raw, _DEFAULT_LIMIT, size)
+    except Exception as exc:
+        logger.warning(f"[Vision] 图片压缩异常: {exc}，返回原始图片")
+        return None
+    _remember(key, compressed)
+    return compressed
+
+
+def compress_image_payload(mime: str, data: str) -> str | None:
+    """工具已分离 MIME 和正文。直接解码 ASCII 字符串，与完整 URI 共用压缩结果。"""
+    if len(data) <= _DEFAULT_LIMIT:
+        return None
+    digest = _data_uri_digest(data, header=f"data:{mime};base64,")
+    cached = _cached(digest)
+    if cached is not None:
+        return cached
+    try:
+        raw = binascii.a2b_base64(data)
+        compressed = _compress_bytes(raw, _DEFAULT_LIMIT, len(data))
+    except Exception as exc:
+        logger.warning(f"[Vision] 图片压缩异常: {exc}，返回原始图片")
+        return None
+    _remember(digest, compressed)
+    return compressed
+
+
+def persisted_image_uri(path: Path, mime: str) -> str:
+    """超限落盘图直接压缩原始字节。由恢复侧按文件版本缓存，不再驻留一份原图编码。"""
+    raw = path.read_bytes()
+    if ((len(raw) + 2) // 3) * 4 > _DEFAULT_LIMIT and "," not in mime:
+        compressed = compress_image_bytes(raw)
+        if compressed is not None:
+            return compressed
+        return f"data:{mime};base64," + base64.b64encode(raw).decode("ascii")
+    return compress_data_uri(f"data:{mime};base64," + base64.b64encode(raw).decode("ascii"))
 
 
 def _compress_impl(data_uri: str, max_bytes: int) -> str:
-    """compress_data_uri 的原压缩体（抽出让 LRU 命中率可测）。"""
-    # 解析 data URI
+    """仅内嵌输入需要解码。"""
     header_end = data_uri.find(",")
     if header_end == -1:
         return data_uri
-    b64_data = data_uri[header_end + 1 :]
-
     try:
-        import base64
-
-        img_bytes = base64.b64decode(b64_data)
-        from PIL import Image
-
-        with Image.open(BytesIO(img_bytes)) as image:
-            orig_w, orig_h = image.size
-            scale = min(1.0, max(0.1, (max_bytes / max(len(img_bytes), 1)) ** 0.5 * 0.8))
-            image.thumbnail((max(64, int(orig_w * scale)), max(64, int(orig_h * scale))))
-            new_w, new_h = image.size
-            buf = BytesIO()
-            image.convert("RGB").save(buf, "JPEG", quality=85)
-
-        compressed_b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
-        logger.warning(
-            f"[Vision] 图片压缩完成: {orig_w}x{orig_h} → {new_w}x{new_h}, "
-            f"base64: {len(b64_data)} → {len(compressed_b64)} bytes "
-            f"({(1 - len(compressed_b64) / len(b64_data)) * 100:.1f}%)"
-        )
-        return f"data:image/jpeg;base64,{compressed_b64}"
-
+        # 复用持久化路径的分组解码规则。避免整段 base64 切片和整段 ASCII 副本并存。
+        with BytesIO() as decoded:
+            for chunk in iter_decoded_image(data_uri, header_end + 1):
+                decoded.write(chunk)
+            raw = decoded.getvalue()
+        return _compress_bytes(raw, max_bytes, len(data_uri) - header_end - 1)
     except Exception as e:
         logger.warning(f"[Vision] 图片压缩异常: {e}，返回原始图片")
         return data_uri
 
 
-def compress_data_uri(data_uri: str, max_bytes: int = 5 * 1024 * 1024) -> str:
-    """压缩 data URI 图片，确保 base64 数据不超过 max_bytes。
-
-    使用 Pillow加载并等比缩小，
-    避免依赖 PIL（PyInstaller 打包时已被移除）。
+def compress_data_uri(data_uri: str, max_bytes: int = _DEFAULT_LIMIT) -> str:
+    """超过阈值时使用 Pillow 等比缩小并转为 JPEG，解码失败保留原图。
 
     Args:
         data_uri: 原始 data URI（如 data:image/png;base64,xxx）
@@ -87,19 +198,14 @@ def compress_data_uri(data_uri: str, max_bytes: int = 5 * 1024 * 1024) -> str:
         return data_uri
 
     digest = _data_uri_digest(data_uri)
-    with _COMPRESS_CACHE_LOCK:
-        cached = _COMPRESS_CACHE.get(digest)
-        if cached is not None:
-            _COMPRESS_CACHE.move_to_end(digest)
-            return cached
-
+    if max_bytes != _DEFAULT_LIMIT:
+        digest = f"{max_bytes}:{digest}"
+    cached = _cached(digest)
+    if cached is not None:
+        return cached
     compressed = _compress_impl(data_uri, max_bytes)
     if compressed is not data_uri:
-        # 只缓存「压缩确实发生」的结果；原样返回的路径下次走 b64 长度快检查即可
-        with _COMPRESS_CACHE_LOCK:
-            _COMPRESS_CACHE[digest] = compressed
-            while len(_COMPRESS_CACHE) > _COMPRESS_CACHE_MAX:
-                _COMPRESS_CACHE.popitem(last=False)
+        _remember(digest, compressed)
     return compressed
 
 
@@ -118,7 +224,7 @@ def revoke_vision_blocks(
       验证通过才还原**——任何反推错误（如压缩图被 LRU 驱逐后误判）都会因
       文件不存在而放弃还原，保留 data URI，不产生指向失效文件的 image_ref
     - 压缩图：摘要命中压缩 LRU（``compress_data_uri`` 缓存键）→ 保留 data
-      URI（压缩结果 ≤5MB 且 LRU 上限 4 条，滞留有界 ≈20MB 上限）
+      URI（压缩缓存最多 4 条、12 MiB）
     - 幂等：image_ref/其他类型块跳过，重复调用零操作
 
     Args:
@@ -131,13 +237,12 @@ def revoke_vision_blocks(
     Returns:
         实际还原的块数
     """
-    import base64 as _base64
-    import hashlib as _hashlib
-
     if root_dir is None:
         from ..dependencies import base_paths  # 与 revive 读侧同源（app_paths）
 
         root_dir = base_paths.get_app_data_dir()
+        if root_dir is None:
+            return 0
     sid_list = [str(s or "") for s in (session_id if isinstance(session_id, (list, tuple, set)) else [session_id])]
     base_dirs = [Path(root_dir) / "screenshots" / "persisted" / s for s in sid_list]
     restored = 0
@@ -159,11 +264,14 @@ def revoke_vision_blocks(
                 continue
             # 压缩图保留 data URI（摘要命中压缩 LRU 即认定经过压缩）
             with _COMPRESS_CACHE_LOCK:
-                if _data_uri_digest(url) in _COMPRESS_CACHE:
-                    continue
+                cached = any(":" not in key for key in _COMPRESS_CACHE)
+            if cached:
+                key = _data_uri_digest(url)
+                with _COMPRESS_CACHE_LOCK:
+                    if key in _COMPRESS_CACHE:
+                        continue
             try:
-                raw = _base64.b64decode(url[header_end + 1 :])
-                digest = _hashlib.sha1(raw).hexdigest()[:16]
+                digest = _decoded_digest(url, header_end + 1)
             except Exception:  # noqa: BLE001 — 解码失败保留原块
                 continue
             meta = url[5:header_end]  # "image/png;base64"，与 persist 写入口径同源

@@ -85,3 +85,11 @@ def test_table_after_list_renders():
     html = _render_markdown_to_html_cached_impl(src)
     assert "<table" in html
     assert "<li>条目" in html
+
+
+def test_long_script_with_pipes_and_table_at_end():
+    script = "```sh\n" + "cat input | grep -v pattern\n" * 300 + "```\n"
+    assert _normalize_table_blocks(script) == script
+    for divider in ("-|:", "\u3000:--\t| --:\r", "| -| - |", "---|---"):
+        table = f"a|b\n{divider}\nc|d"
+        assert _normalize_table_blocks(script + table + "\nend") == script + "\n" + table + "\n\nend"

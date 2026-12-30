@@ -11,9 +11,7 @@
 - **env 白名单**：进程只继承宿主环境的白名单子集 + 插件显式增量，
   宿主密钥类环境变量（API key 等）不再泄漏给插件启动的进程。
 
-非 Windows 平台：Job 不可用（is_supported() False），靠持有 Popen 引用
-proc.kill() 终止；宿主退出时非 Windows 的子进程不保证被杀（POSIX 无
-kill-on-close 等价物，接受该平台差异，日志明示）。
+POSIX 使用独立进程组。正常退出时按登记的组回收，异常中止不享有 Windows Job 的内核保证。
 """
 
 from __future__ import annotations
@@ -27,6 +25,7 @@ from typing import Any, Optional
 from loguru import logger
 
 from ..toolkit import process_job
+from ..toolkit.child_process import signal_group
 
 # 限额：per-plugin 并发进程数 / 全局进程总数
 MAX_PER_PLUGIN = 8
@@ -74,7 +73,8 @@ class ProcessRecord:
     argv0: str
     started_at: float
     proc: Any  # subprocess.Popen（类型宽松避免测试环境 import 负担）
-    job: Optional[process_job.ProcessJob] = None  # Job 不可用或 assign 失败时 None
+    job: Optional[process_job.ProcessJob] = None
+    own_group: bool = False
 
 
 class ProcessRegistry:
@@ -90,6 +90,7 @@ class ProcessRegistry:
     def __init__(self) -> None:
         self._records: dict[str, list[ProcessRecord]] = {}
         self._guard = threading.Lock()
+        self._closing = False
         self._approved: set[str] = set()
         self._denied: set[str] = set()
 
@@ -113,6 +114,8 @@ class ProcessRegistry:
         """启动前限额检查，超限抛 RuntimeError（调用方直接透传给插件）。"""
         self._prune()
         with self._guard:
+            if self._closing:
+                raise RuntimeError("宿主正在退出，无法启动新进程")
             per = len(self._records.get(plugin, ()))
             total = sum(len(v) for v in self._records.values())
         if per >= MAX_PER_PLUGIN:
@@ -125,7 +128,13 @@ class ProcessRegistry:
 
     def register(self, record: ProcessRecord) -> None:
         with self._guard:
-            self._records.setdefault(record.plugin, []).append(record)
+            closing = self._closing
+            if not closing:
+                self._records.setdefault(record.plugin, []).append(record)
+        if closing:
+            # 进程创建可能跨过宿主退出广播，不能让晚到的登记逃过回收。
+            self._terminate(record)
+            raise RuntimeError("宿主正在退出，已回收新进程")
         logger.debug(
             f"[process.start] 登记插件={record.plugin} name={record.name} "
             f"pid={record.pid} 当前该插件进程数={self.count_for(record.plugin)}"
@@ -182,7 +191,7 @@ class ProcessRegistry:
                     target=self._terminate_records,
                     args=(plugin, records),
                     name=f"plugin-proc-kill-{plugin}",
-                    daemon=True,
+                    daemon=False,
                 ).start()
                 return
             except RuntimeError:
@@ -197,6 +206,16 @@ class ProcessRegistry:
         if records:
             logger.info(f"[process.start] 已回收插件 {plugin} 的 {killed}/{len(records)} 个进程")
         return killed
+
+    def reopen(self) -> None:
+        """同一进程重新启动插件宿主时允许新登记。"""
+        with self._guard:
+            self._closing = False
+
+    def shutdown(self) -> int:
+        with self._guard:
+            self._closing = True
+        return self.kill_all()
 
     def kill_all(self) -> int:
         """终止全部插件进程（宿主退出兜底；Windows 上 OS 兜底已足够，此为显式保险）。"""
@@ -227,16 +246,14 @@ class ProcessRegistry:
     def _terminate(r: ProcessRecord) -> bool:
         """终止单条记录对应的进程树。幂等，失败仅告警。"""
         try:
-            if r.proc.poll() is not None:
-                return False  # 已退出
-            if r.job is not None:
-                r.job.kill()
-            else:
+            exited = r.proc.poll() is not None
+            if r.own_group:
+                signal_group(r.pid, force=True, leader_exited=exited)
+            if exited:
+                return False
+            if r.job is None or not r.job.kill():
                 r.proc.kill()
-            try:
-                r.proc.wait(timeout=5)
-            except Exception:
-                pass
+            r.proc.wait(timeout=2)
             return True
         except Exception as e:
             logger.warning(f"[process.start] 终止进程失败 plugin={r.plugin} pid={r.pid}: {e}")
@@ -265,6 +282,8 @@ class ProcessRegistry:
                 else:
                     self._records.pop(plugin, None)
         for r in dropped:
+            if r.own_group:
+                signal_group(r.pid, force=True, leader_exited=True)
             job = getattr(r, "job", None)
             if job is not None:
                 try:

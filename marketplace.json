@@ -4,36 +4,9 @@
     "homepage": "https://github.com/martin98-afk/DriFox",
     "plugins": [
         {
-            "name": "agent_trace",
-            "description": "智能体轨迹查看器 — 常驻顶部 tab，一键展开当前消息列表所有隐藏内容（system / user / hook / assistant / tool）以及每个步骤的耗时，类似 DeepSeek Harness 的轨迹面板",
-            "version": "0.1.0",
-            "author": "DriFox Contributors",
-            "license": "GPL-3.0-or-later",
-            "categories": [
-                "ui"
-            ],
-            "source": {
-                "type": "git-subdir",
-                "url": "https://github.com/martin98-afk/DriFox",
-                "path": "plugins/agent_trace",
-                "ref": "master"
-            },
-            "components": {
-                "ui": true
-            },
-            "display_name": {
-                "zh": "智能体轨迹"
-            },
-            "homepage": "https://github.com/martin98-afk/DriFox",
-            "icon": {
-                "light": "icons/icon_light.svg",
-                "dark": "icons/icon.svg"
-            }
-        },
-        {
             "name": "artifacts-manager",
-            "description": "DriFox 内置成果栏：消息卡片内嵌成果展示面板，并提供 show_artifacts 工具让模型把需要用户查看的文件放入成果栏",
-            "version": "1.1.0",
+            "description": "在消息卡片中展示成果。capture_preview 可在独立浏览器中预览本地网页、录制动效，show_artifacts 可登记已有文件。",
+            "version": "1.2.0",
             "author": "DriFox Team",
             "license": "GPL-3.0-or-later",
             "categories": [
@@ -48,6 +21,7 @@
             },
             "components": {
                 "ui": true,
+                "hooks": true,
                 "tools": true
             },
             "display_name": {
@@ -386,6 +360,40 @@
             "display_name": {
                 "zh": "外部集成"
             },
+            "icon": {
+                "light": "icon.svg",
+                "dark": "icon_dark.svg"
+            }
+        },
+        {
+            "name": "mobile-remote",
+            "description": "在手机或电脑浏览器中继续对话、查看实时回复和处理授权。支持同一 Wi-Fi、Tailscale 专网和公网。",
+            "version": "0.9.0",
+            "author": "DriFox Team",
+            "license": "GPL-3.0-or-later",
+            "categories": [
+                "ui"
+            ],
+            "source": {
+                "type": "git-subdir",
+                "url": "https://github.com/martin98-afk/DriFox",
+                "path": "plugins/mobile-remote",
+                "ref": "master"
+            },
+            "components": {
+                "ui": true
+            },
+            "display_name": {
+                "zh": "远程对话",
+                "en": "Remote Chat"
+            },
+            "keywords": [
+                "mobile",
+                "remote",
+                "pwa",
+                "chat",
+                "phone"
+            ],
             "icon": {
                 "light": "icon.svg",
                 "dark": "icon_dark.svg"
@@ -1271,6 +1279,11 @@
             "display_name": {
                 "zh": "子代理"
             },
+            "keywords": [
+                "子智能体",
+                "子助手",
+                "子任务模型"
+            ],
             "homepage": "https://github.com/martin98-afk/DriFox",
             "icon": {
                 "light": "icon.svg",
@@ -1301,6 +1314,11 @@
             "display_name": {
                 "zh": "内置团队工具"
             },
+            "keywords": [
+                "团队协作",
+                "多智能体",
+                "组队"
+            ],
             "homepage": "https://github.com/martin98-afk/DriFox",
             "icon": {
                 "light": "icon.svg",
@@ -1600,6 +1618,26 @@
             "icon": {
                 "light": "icon.svg",
                 "dark": "icon_dark.svg"
+            }
+        },
+        {
+            "name": "zero_desktop",
+            "description": "按契约装配原生桌面和扩展运行时",
+            "version": "1.0.0",
+            "author": "unknown",
+            "license": "GPL-3.0-or-later",
+            "categories": [],
+            "source": {
+                "type": "git-subdir",
+                "url": "https://github.com/martin98-afk/DriFox",
+                "path": "plugins/zero_desktop",
+                "ref": "master"
+            },
+            "components": {
+                "services": true
+            },
+            "display_name": {
+                "zh": "Zero 桌面"
             }
         }
     ]

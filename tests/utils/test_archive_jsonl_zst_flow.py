@@ -3,6 +3,8 @@
 
 from datetime import datetime
 
+import pytest
+
 import plugins.session_storage.utils.history_manager as history_module
 from plugins.session_storage.utils.history_manager import HistoryManager
 
@@ -46,6 +48,25 @@ def test_write_archive_file_creates_jsonl_zst(monkeypatch, tmp_path):
     assert [x["session_id"] for x in got] == ["s1"]
     assert set(got[0]) == {"path", "name", "session_id", "title"}
     assert got[0]["title"] == "会话一"
+
+
+def test_archive_metadata_reuses_headers_without_expanding_default_fields(monkeypatch, tmp_path):
+    mgr = _make_manager(monkeypatch, tmp_path)
+    sample = dict(_sample_session(), preview="新归档预览")
+    assert mgr._write_archive_file(sample, archived_by="manual")
+    (mgr.archive_dir / "legacy.json").write_bytes(
+        b'{"session_id":"old","title":"legacy","project":"old-project","preview":"old-preview"}'
+    )
+    assert all(set(row) == {"path", "name", "session_id", "title"} for row in mgr.get_archived_sessions())
+    monkeypatch.setattr(history_module, "read_archive_header", lambda path: pytest.fail(f"重复读取归档 {path}"))
+    rows = {r["session_id"]: r for r in mgr.get_archived_sessions(include_metadata=True)}
+    assert (rows["s1"]["project"], rows["s1"]["preview"], rows["s1"]["last_time"]) == (
+        "默认项目",
+        "新归档预览",
+        sample["last_time"],
+    )
+    assert (rows["old"]["project"], rows["old"]["preview"]) == ("old-project", "old-preview")
+    assert all("messages" not in row for row in rows.values())
 
 
 def test_import_from_json_reads_jsonl_zst_archive(monkeypatch, tmp_path):

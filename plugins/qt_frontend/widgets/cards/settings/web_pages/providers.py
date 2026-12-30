@@ -5,6 +5,15 @@ NAME = "providers"
 
 STYLE = """/* 供应商统一页：列表 / 供应商墙 / 表单共用同一搜索框与网格 */
 .providers-app { display: flex; flex-direction: column; gap: 12px; }
+.providers-app .pr-guide { margin: 0; }
+.pr-empty { overflow-wrap: anywhere; }
+.provider-model-link { color: var(--accent); }
+.provider-row[data-default="true"] .provider-use { display: none; }
+@media (max-width: 620px) {
+    .provider-row.filtered { flex-wrap: wrap; }
+    .provider-row.filtered .provider-text { flex-basis: 110px; }
+    .provider-row.filtered .provider-actions { margin-left: auto; }
+}
 
 /* 顶部模型缓存栏：对齐 codefox 首行刷新模型缓存 */
 .pr-catalog {
@@ -158,6 +167,7 @@ STYLE = """/* 供应商统一页：列表 / 供应商墙 / 表单共用同一搜
 }
 .provider-desc {
     overflow: hidden;
+    text-overflow: ellipsis;
     white-space: nowrap;
     font-size: .78em;
     color: var(--text-muted);
@@ -214,6 +224,16 @@ STYLE = """/* 供应商统一页：列表 / 供应商墙 / 表单共用同一搜
 /* 表单视图：头 + 分区，全部随外层页面滚动 */
 .pr-form { display: flex; flex-direction: column; gap: 12px; }
 .pr-form-head { display: flex; align-items: center; gap: 9px; }
+/* 跳到模型后仍能直接保存或返回。表单与长清单各留一行，避免两个工具栏重叠。 */
+@media (min-height: 400px) {
+    .pr-form { --form-head-h: max(42px, 2.8em); }
+    .pr-form-head {
+        position: sticky; top: 0; z-index: 4; min-height: var(--form-head-h);
+        background: var(--surface); border-bottom: 1px solid var(--border);
+    }
+    .pr-form .models-toolbar.pinned { top: var(--form-head-h); }
+    .pr-form .models, .pr-form .pe-field, .pr-form .model-row { scroll-margin-top: var(--form-head-h); }
+}
 .pr-form-title {
     flex: 1; min-width: 0; margin: 0;
     font-size: 1.18em; font-weight: 650; color: var(--text);
@@ -307,6 +327,9 @@ function makeProviders(row) {
 
     const matches = (text, q) => (text || '').toLowerCase().includes(q);
 
+    const guide = el('div', 'section-desc pr-guide');
+    app.appendChild(guide);
+
     // ── 第一行：模型缓存 + 手动刷新 ────────────────────────────────
     const catalogBar = el('div', 'pr-catalog');
     const catalogLeft = el('div', 'pr-catalog-left');
@@ -320,6 +343,7 @@ function makeProviders(row) {
     catalogLeft.appendChild(catalogMeta);
     const catalogBtn = el('button', 'action small pr-catalog-refresh', '刷新模型缓存');
     catalogBtn.type = 'button';
+    catalogBtn.dataset.setting = 'catalog_refresh';
     catalogBtn.innerHTML = '<span>刷新模型缓存</span>';
     catalogBtn.addEventListener('click', () => {
         if (catalogBtn.disabled) return;
@@ -384,6 +408,7 @@ function makeProviders(row) {
     input.placeholder = row.search_placeholder || '搜索供应商 / 模型';
     input.setAttribute('aria-label', row.search_placeholder || '搜索供应商');
     search.appendChild(input);
+    search.dataset.setting = 'provider_search';
     const clear = el('button', 'plugins-clear');
     clear.type = 'button';
     clear.setAttribute('aria-label', '清空搜索');
@@ -394,6 +419,7 @@ function makeProviders(row) {
     toolbar.appendChild(summary);
     const customBtn = el('button', 'action small pr-custom', '自定义供应商');
     customBtn.type = 'button';
+    customBtn.dataset.setting = 'add_custom';
     customBtn.title = '填写自己的 API 地址和模型名称';
     customBtn.hidden = true;
     customBtn.addEventListener('click', () => {
@@ -402,6 +428,7 @@ function makeProviders(row) {
     toolbar.appendChild(customBtn);
     const actionBtn = el('button', 'action small pr-primary', row.add_label || '添加供应商');
     actionBtn.type = 'button';
+    actionBtn.dataset.setting = 'add_provider';
     toolbar.appendChild(actionBtn);
     app.appendChild(toolbar);
 
@@ -422,7 +449,12 @@ function makeProviders(row) {
     function restoreSearch(placeholder, aria) {
         keyword = searches[view];
         input.value = keyword;
-        input.placeholder = placeholder;
+        // Servo 的输入提示已经由独立文字层接管，切页时不能再叠加原生占位符。
+        const hint = search.querySelector('.field-hint');
+        if (hint) {
+            hint.textContent = placeholder;
+            input.__syncHint();
+        } else input.placeholder = placeholder;
         input.setAttribute('aria-label', aria || placeholder);
         clear.hidden = !keyword;
     }
@@ -480,13 +512,29 @@ function makeProviders(row) {
         });
     }
 
+    function matchProvider(item, words) {
+        const terms = words.filter(word => !matches(item.search || item.name, word));
+        if (!terms.length) return item;
+        // 所有剩余关键词必须落在同一个模型上，避免把两个模型拼成一次匹配。
+        const hits = (item.search_models || []).filter(([name]) => terms.every(word => matches(name, word)));
+        if (!hits.length) return null;
+        const [name, enabled] = hits[0];
+        const more = hits.length > 1 ? ' 等 ' + hits.length + ' 个模型' : '';
+        return {...item, desc: name + (enabled ? '' : '（未启用）') + more,
+            modelQuery: hits.length === 1 ? name : terms.join(' ')};
+    }
+
     function renderList() {
         const q = keyword.trim().toLowerCase();
+        const words = q.split(/\s+/);
         listRoot.textContent = '';
         let matched = 0;
         const total = groups.reduce((n, g) => n + ((g.items || []).length), 0);
+        guide.textContent = total ? '点击供应商可设为默认。要切换当前对话的模型，请点击输入框下方的模型名称。'
+            : '先添加供应商，再回到对话选择模型。';
         for (const group of groups) {
-            const items = (group.items || []).filter((it) => !q || matches(it.search || it.name, q));
+            const rows = group.items || [];
+            const items = q ? rows.map(item => matchProvider(item, words)).filter(Boolean) : rows;
             if (q && !items.length) continue;
             matched += items.length;
             const section = el('section', 'plugin-group provider-group');
@@ -496,12 +544,12 @@ function makeProviders(row) {
             const anchor = el('span', 'provider-group-anchor');
             anchor.style.background = group.color || 'var(--text-muted)';
             headMain.appendChild(anchor);
-            headMain.appendChild(el('span', 'plugin-name', group.label || ''));
+            headMain.appendChild(el('span', 'plugin-name', (group.label || '') + '（' + items.length + '）'));
             head.appendChild(headMain);
             section.appendChild(head);
             const rowsBox = el('div', 'pr-list-rows');
             for (const item of items) {
-                const line = el('div', 'provider-row');
+                const line = el('div', q ? 'provider-row filtered' : 'provider-row');
                 line.dataset.key = item.key || '';
                 line.dataset.provider = item.id || '';
                 line.dataset.default = item.default ? 'true' : 'false';
@@ -538,13 +586,27 @@ function makeProviders(row) {
                     line.appendChild(dot);
                 }
                 const actions = el('div', 'provider-actions');
-                const edit = el('button', 'action small', '编辑');
+                const edit = el('button', 'action small', item.modelQuery ? '管理模型' : '编辑');
+                if (item.modelQuery) edit.classList.add('provider-model-link');
+                edit.setAttribute('aria-label', edit.textContent + ' · ' + item.name);
                 edit.type = 'button';
                 edit.addEventListener('click', (e) => {
                     e.stopPropagation();
-                    if (bridge) bridge.invoke('provider:edit:' + (item.id || ''));
+                    if (!bridge) return;
+                    if (item.modelQuery) bridge.invoke('provider:models:' + JSON.stringify([item.id, item.modelQuery]));
+                    else bridge.invoke('provider:edit:' + (item.id || ''));
                 });
                 actions.appendChild(edit);
+                if (q) {
+                    const use = el('button', 'action small provider-use', '设为默认');
+                    use.type = 'button';
+                    use.setAttribute('aria-label', '将 ' + item.name + ' 设为默认供应商');
+                    use.addEventListener('click', (e) => {
+                        e.stopPropagation();
+                        if (bridge && input.value === keyword) bridge.invoke('provider:select:' + item.id);
+                    });
+                    actions.appendChild(use);
+                }
                 const del = el('button', 'action small danger', '删除');
                 del.type = 'button';
                 del.addEventListener('click', (e) => {
@@ -553,7 +615,12 @@ function makeProviders(row) {
                 });
                 actions.appendChild(del);
                 line.appendChild(actions);
-                const select = () => { if (bridge) bridge.invoke('provider:select:' + (item.id || '')); };
+                // 搜索用于查找配置，不能在打开匹配模型时意外改写默认供应商。
+                const select = () => {
+                    if (input.value !== keyword) return;
+                    if (q) edit.click();
+                    else if (bridge) bridge.invoke('provider:select:' + (item.id || ''));
+                };
                 line.addEventListener('click', select);
                 line.addEventListener('keydown', (e) => {
                     if (e.target !== line || (e.key !== 'Enter' && e.key !== ' ')) return;
@@ -567,6 +634,8 @@ function makeProviders(row) {
             attachGroupSorter(rowsBox, group);
         }
         if (q) {
+            guide.textContent = !matched ? '这里只搜索已保存的供应商和模型。新供应商可以从模板中添加。'
+                : matched === 1 ? '按回车或点击结果即可编辑。' : '点击结果可编辑配置。按回车可选中第一项。';
             summary.textContent = '共 ' + total + ' 个供应商 · 匹配 ' + matched;
         } else {
             summary.textContent = totalText || ('共 ' + total + ' 个供应商');
@@ -575,7 +644,16 @@ function makeProviders(row) {
             const empty = el('div', 'pr-empty', q
                 ? '没有找到匹配「' + keyword.trim() + '」的供应商'
                 : emptyText);
-            if (!q && total === 0) {
+            if (q) {
+                const find = el('button', 'action small', '在供应商模板中搜索');
+                find.type = 'button';
+                find.onclick = () => {
+                    searches.wall = input.value.trim();
+                    method = '';
+                    actionBtn.click();
+                };
+                empty.appendChild(find);
+            } else if (total === 0) {
                 const add = el('button', 'action small', row.add_label || '添加供应商');
                 add.type = 'button';
                 add.addEventListener('click', () => actionBtn.click());
@@ -666,7 +744,7 @@ function makeProviders(row) {
         reportHeight();
     }
 
-    function renderFormSection(section) {
+    function renderFormSection(section, onAvailability) {
         const rows = section.rows || [];
         const inputRows = rows.filter((r) => r.type !== 'models');
         const modelRows = rows.filter((r) => r.type === 'models');
@@ -693,7 +771,7 @@ function makeProviders(row) {
         }
         if (!inputRows.length) host.hidden = true;
         for (const mrow of modelRows) {
-            sec.appendChild(makeModels(mrow));
+            sec.appendChild(makeModels(mrow, onAvailability));
         }
         return sec;
     }
@@ -713,14 +791,39 @@ function makeProviders(row) {
         back.addEventListener('click', () => { if (bridge) bridge.invoke('provider:inline_back'); });
         const save = el('button', 'action small pr-primary pr-form-save', '保存');
         save.type = 'button';
-        save.addEventListener('click', () => { if (bridge) bridge.invoke('provider:inline_save'); });
+        save.title = '保存当前配置 (Ctrl / ⌘ + S)';
+        save.setAttribute('aria-keyshortcuts', 'Control+S Meta+S');
+        form.addEventListener('keydown', e => {
+            if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || e.isComposing || e.keyCode === 229) return;
+            if (e.key?.toLowerCase() !== 's') return;
+            e.preventDefault();
+            if (!e.repeat) save.click();
+        });
+        let addBeforeSave = null;
+        save.addEventListener('click', () => {
+            if (!bridge) return;
+            if (addBeforeSave) addBeforeSave();
+            bridge.invoke('provider:inline_save');
+        });
         actions.appendChild(back);
         actions.appendChild(save);
         head.appendChild(title);
         head.appendChild(actions);
         form.appendChild(head);
+        const notice = el('div', 'section-desc pr-guide');
+        notice.setAttribute('role', 'status');
+        notice.hidden = true;
+        form.appendChild(notice);
+        const onAvailability = (enabled, total, pendingAdd) => {
+            addBeforeSave = pendingAdd;
+            notice.hidden = enabled > 0 || !!pendingAdd;
+            save.textContent = pendingAdd ? '添加并保存' : enabled ? '保存' : '仅保存配置';
+            notice.textContent = enabled ? '' : total
+                ? '所有模型都已停用。打开需要的模型开关后即可使用。'
+                : '还没有模型。填写连接信息后，点击「获取模型列表」或手动添加模型。';
+        };
         for (const section of data.sections || []) {
-            form.appendChild(renderFormSection(section));
+            form.appendChild(renderFormSection(section, onAvailability));
         }
         if (typeof enhanceHints === 'function') enhanceHints(formRoot);
         fitAll(formRoot);
@@ -732,6 +835,7 @@ function makeProviders(row) {
         if (view !== 'form') searches[view] = input.value;
         if (timer) { clearTimeout(timer); timer = null; }
         view = target;
+        guide.hidden = target === 'form';
         catalogBar.hidden = target === 'wall';
         syncMethods();
         listRoot.hidden = target !== 'list';
@@ -740,6 +844,7 @@ function makeProviders(row) {
         toolbar.hidden = target === 'form';
         customBtn.hidden = target !== 'wall';
         if (target === 'wall') {
+            guide.textContent = '选择接入方式和供应商。使用自己的 API 地址时，选「自定义供应商」。';
             actionBtn.textContent = '返回列表';
             actionBtn.classList.add('pr-return');
             actionBtn.classList.remove('pr-primary');
@@ -775,28 +880,29 @@ function makeProviders(row) {
     });
     input.addEventListener('keydown', (e) => {
         if (e.isComposing || e.keyCode === 229) return;
-        if (e.key === 'Enter' && view === 'wall' && input.value.trim()) {
+        if (e.key === 'Enter' && input.value.trim() && !e.ctrlKey && !e.metaKey && !e.altKey) {
             e.preventDefault();
             if (e.repeat) return;
-            // 快速输入后直接回车也要按最新文字匹配，避免打开上一次的模板。
+            // 快速输入后按本次文字匹配，避免打开上一次的结果。
             clearTimeout(timer);
             keyword = input.value;
-            renderWall();
-            const hits = wallRoot.querySelectorAll('.pr-wall-tile');
+            if (view === 'wall') renderWall();
+            else renderList();
+            const hits = view === 'wall' ? wallRoot.querySelectorAll('.pr-wall-tile')
+                : listRoot.querySelectorAll('.provider-row');
             if (hits.length === 1) hits[0].click();
             else if (hits.length > 1) hits[0].focus();
             return;
         }
         if (e.key !== 'Escape' || !input.value) return;
         e.preventDefault();
-        input.value = '';
-        clear.hidden = true;
-        keyword = '';
-        if (view === 'wall') renderWall();
-        else if (view === 'list') renderList();
+        e.stopPropagation();
+        clear.click();
     });
     clear.addEventListener('click', () => {
+        clearTimeout(timer);
         input.value = '';
+        if (input.__syncHint) input.__syncHint();
         clear.hidden = true;
         keyword = '';
         if (view === 'wall') renderWall();
@@ -805,6 +911,11 @@ function makeProviders(row) {
     });
 
     app.__setView = applyView;
+    app.__syncDefault = id => {
+        for (const group of groups) {
+            for (const item of group.items || []) item.default = item.id === id;
+        }
+    };
     app.__setForm = renderForm;
     app.__setCatalog = function (next) {
         catalog = Object.assign({}, catalog, next || {});
@@ -858,6 +969,7 @@ window.__setProviderList = function (key, row) {
 };
 
 window.__setProviderDefault = function (configId) {
+    document.querySelector('.providers-app')?.__syncDefault(configId);
     for (const row of document.querySelectorAll('.provider-row')) {
         const isDefault = row.dataset.provider === configId;
         row.dataset.default = isDefault ? 'true' : 'false';

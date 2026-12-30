@@ -36,6 +36,30 @@ def group_js(qtbot, monkeypatch):
     return js
 
 
+def test_late_first_frame_keeps_a_visible_step_without_restarting(group_js):
+    # 模拟点击后首个合成时隙已晚于整个 120ms 动效。下一帧应直接收尾。
+    assert group_js("""
+        (() => {
+            document.documentElement.classList.add('dfx-full-card');
+            document.documentElement.removeAttribute('data-reduce-motion');
+            window._dfxMotion = {matches:false};
+            function tick(now) {
+                cancelAnimationFrame(foldFrame);
+                stepFolds(now);
+                return groupPanel.offsetHeight;
+            }
+            const frames = [];
+            for (const opened of [true, false]) {
+                headerButton.click();
+                const start = foldFrames.get(groupPanel).start;
+                const middle = tick(start + 160);
+                frames.push(middle > 1 && middle < 89, tick(start + 177), foldFrames.size);
+            }
+            return frames;
+        })()
+    """) == [True, 90, 0, True, 0, 0]
+
+
 def test_initial_collapsed_groups_skip_geometry(group_js):
     assert group_js("panelReads") == 0
 

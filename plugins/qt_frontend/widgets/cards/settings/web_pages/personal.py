@@ -21,8 +21,8 @@ STYLE = """
 .pi .pi-nick-edit:hover {background:#ffffff3d;transform:none}
 .pi .pi-nick-edit:focus-visible {outline:2px solid #ffd2af;outline-offset:2px}
 .pi .pi-nick-edit svg {width:16px;height:16px;color:#fff}
-.pi-nickedit {display:inline-flex;align-items:center;flex-wrap:wrap;gap:8px}
-.pi-nick-input {font:inherit;font-size:1.65em;font-weight:700;line-height:1.35;color:#fff;background:#ffffff24;border:1px solid #ffffff80;border-radius:8px;padding:1px 10px;width:11em;max-width:56vw}
+.pi-nickedit {min-width:0;max-width:100%;display:inline-flex;align-items:center;flex-wrap:wrap;gap:8px}
+.pi-nick-input {font:inherit;font-size:1.65em;font-weight:700;line-height:1.35;color:#fff;background:#ffffff24;border:1px solid #ffffff80;border-radius:8px;padding:1px 10px;width:11em;min-width:0;max-width:100%}
 .pi-nick-input:focus {outline:2px solid #ffd2af;outline-offset:1px}
 .pi .pi-nick-save, .pi .pi-nick-cancel {border:0;border-radius:6px;padding:5px 12px;font-size:.8em;font-weight:600;white-space:nowrap}
 .pi .pi-nick-save {background:#fff;color:#1a1730}
@@ -83,6 +83,7 @@ STYLE = """
 
 /* Token 用量：GitHub 贡献图式热力格 + 悬停明细 */
 .pi-range {flex-shrink:0;font-size:.92em;color:var(--text-secondary)}
+.pi .pi-retry {flex-shrink:0;font-size:.88em;padding:4px 10px}
 .pi-heatwrap {position:relative;margin-top:12px}
 .pi-heat {display:block;width:100%;height:auto;overflow:visible}
 .pi-heat:empty {display:none}
@@ -221,12 +222,13 @@ registerPage('personal', function(row) {
         <line data-met="1" x1="0" y1="0" x2="60" y2="-23" stroke="#ffd8b0" stroke-width="1.4" stroke-linecap="round" transform="translate(-300 -300)"/>
       </svg>
       <div class="pi-photo"><svg viewBox="0 0 80 80" aria-hidden="true"><circle cx="40" cy="40" r="40" fill="#44365f"/><path fill="#ff9851" d="M9 13l22 11h18l22-11-5 35-26 21L14 48Z"/><path fill="#ffe2b7" d="M14 48l11-7 12 10 3 9 3-9 12-10 11 7-26 21Z"/><path fill="#28223b" d="M21 35l12 6 2 6-9-3ZM59 35l-12 6-2 6 9-3ZM34 55h12l-6 7Z"/></svg><img hidden alt="账户头像"></div>
-      <div class="pi-id"><div class="pi-kicker">DRIFOX</div><div class="pi-namerow"><span class="pi-name"></span><button class="pi-nick-edit" type="button" aria-label="编辑本机昵称" title="独立于云账户，只用于本机显示"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h4l10-10-4-4L4 16Z"/><path d="M13.5 6.5l4 4"/></svg></button><span class="pi-nickedit" hidden><input class="pi-nick-input" maxlength="40" aria-label="本机昵称"><button class="pi-nick-save" type="button">保存</button><button class="pi-nick-cancel" type="button">取消</button></span></div><div class="pi-caption"></div></div>
+      <div class="pi-id"><div class="pi-kicker">DRIFOX</div><div class="pi-namerow" data-setting="personal_name" aria-live="polite"><span class="pi-name"></span><button class="pi-nick-edit" type="button" aria-label="编辑本机昵称" title="独立于云账户，只用于本机显示"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h4l10-10-4-4L4 16Z"/><path d="M13.5 6.5l4 4"/></svg></button><span class="pi-nickedit" hidden><input class="pi-nick-input" maxlength="40" aria-label="本机昵称" placeholder="输入昵称"><button class="pi-nick-save" type="button">保存</button><button class="pi-nick-cancel" type="button">取消</button></span></div><div class="pi-caption"></div></div>
     </div>
-    <div class="pi-card">
+    <div class="pi-card" data-setting="usage">
       <div class="pi-head">
         <div class="pi-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 20V11M9.5 20V4M15 20v-7M20.5 20V14"/></svg>Token 用量</div>
         <span class="pi-range">过去一年</span>
+        <button type="button" class="pi-retry" data-do="retryUsage" hidden>重新统计</button>
       </div>
       <div class="pi-heatwrap">
         <svg class="pi-heat" role="img" aria-label="过去一年每日 token 用量热力图"></svg>
@@ -274,7 +276,7 @@ registerPage('personal', function(row) {
         </div>
       </div>
     </div>
-    <div class="pi-card">
+    <div class="pi-card" data-setting="cloud_sync">
       <div class="pi-head">
         <div class="pi-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 18a5 5 0 0 1-1-10 7 7 0 0 1 13.4 1 4.5 4.5 0 0 1 .1 9M12 21V11m-4 4 4-4 4 4"/></svg>账户云同步</div>
         <span class="pi-badge"></span>
@@ -295,7 +297,7 @@ registerPage('personal', function(row) {
       <div class="pi-buttons">
         <button class="pi-provider" data-do="gitee"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="12" fill="#d93241"/><path d="M18 6H9q-3 0-3 3v6q0 3 3 3h6q3 0 3-3v-4h-7v2h5v2q0 1-1 1H9q-1 0-1-1V9q0-1 1-1h9Z" fill="white"/></svg>使用 Gitee 登录</button>
         <button class="pi-provider" data-do="github"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 1a11 11 0 0 0-3.5 21.4v-2.8c-3 .6-3.6-1.3-3.6-1.3-.5-1.3-1.3-1.6-1.3-1.6-1-.7.1-.7.1-.7 1.1.1 1.7 1.2 1.7 1.2 1 1.7 2.7 1.2 3.3.9.1-.7.4-1.2.7-1.5-2.5-.3-5-1.2-5-5.5 0-1.2.4-2.2 1.1-3-.1-.3-.5-1.4.1-3 0 0 .9-.3 3.1 1.1a11 11 0 0 1 5.7 0c2.1-1.4 3.1-1.1 3.1-1.1.6 1.6.2 2.7.1 3 .7.8 1.1 1.8 1.1 3 0 4.3-2.5 5.2-5 5.5.4.4.8 1.1.8 2.2v3.6A11 11 0 0 0 12 1Z"/></svg>使用 GitHub 登录</button>
-        <button data-do="sync"><span>立即同步</span></button><button data-do="cancel">取消登录</button>
+        <button data-do="cancel" hidden>取消登录</button>
       </div>
       <div class="pi-stats" hidden>
         <div class="pi-stat"><b class="pi-stat-providers"></b><span>可同步供应商</span></div>
@@ -307,13 +309,13 @@ registerPage('personal', function(row) {
         <span></span>
       </div>
     </div>
-    <div class="pi-card">
+    <div class="pi-card" data-setting="auto_sync">
       <div class="pi-line">
         <div class="pi-text"><div class="pi-label">自动同步</div><div class="pi-desc pi-auto-desc"></div></div>
         <button class="pi-toggle pi-auto-toggle" role="switch" aria-label="自动同步"></button>
       </div>
     </div>
-    <div class="pi-card">
+    <div class="pi-card" data-setting="secret_mode">
       <div class="pi-line">
         <div class="pi-text"><div class="pi-label">API Key 加密方式</div><div class="pi-desc pi-secret-status" role="status"></div></div>
         <button class="pi-toggle pi-secret-toggle" role="switch" aria-label="API Key 加密"></button>
@@ -351,6 +353,8 @@ registerPage('personal', function(row) {
             nickInput.value = profile.nickname || '';
             nickInput.focus();
             nickInput.select();
+        } else {
+            nickEditBtn.focus();
         }
     };
     nickEditBtn.addEventListener('click', () => setNickEditing(true));
@@ -361,7 +365,8 @@ registerPage('personal', function(row) {
         if (bridge) bridge.setValue('nickname', value);
     });
     nickInput.addEventListener('keydown', e => {
-        if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); nickSave.click(); }
+        if (e.isComposing) return;
+        if (e.key === 'Enter') { e.preventDefault(); nickSave.click(); }
         else if (e.key === 'Escape') { e.preventDefault(); nickCancel.click(); }
     });
     for (const button of box.querySelectorAll('[data-do]')) {
@@ -387,10 +392,10 @@ registerPage('personal', function(row) {
     const pad2 = n => (n < 10 ? '0' : '') + n;
     const fmtDayKey = d => d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
     const fmtMonthDay = d => pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
-    const trimZeros = s => s.replace(/[.]?0+$/, '');
-    const fmtTokens = n => n >= 1e9 ? trimZeros((n / 1e9).toFixed(2)) + 'B'
-        : n >= 1e6 ? trimZeros((n / 1e6).toFixed(2)) + 'M'
-        : n >= 1e3 ? trimZeros((n / 1e3).toFixed(n >= 1e5 ? 0 : 1)) + 'K' : String(Math.round(n));
+    // 转回数字只去掉小数末尾的零，保留 100K、120K 等整数的量级。
+    const fmtTokens = n => n >= 1e9 ? Number((n / 1e9).toFixed(2)) + 'B'
+        : n >= 1e6 ? Number((n / 1e6).toFixed(2)) + 'M'
+        : n >= 1e3 ? Number((n / 1e3).toFixed(n >= 1e5 ? 0 : 1)) + 'K' : String(Math.round(n));
     let heatItems = [], heatCur = -1, usageRenderedKey = '';
     const heatPalette = () => document.documentElement.getAttribute('data-scheme') === 'dark'
         ? ['#22252b', '#0e3a6e', '#1a5aa8', '#2f80e0', '#69b3ff']
@@ -530,10 +535,14 @@ registerPage('personal', function(row) {
             return;
         }
         const key = JSON.stringify(u) + '|' + (document.documentElement.getAttribute('data-scheme') || 'light');
+        const retry = action('retryUsage');
+        retry.hidden = !u.stale;
+        retry.disabled = !!profile.usageLoading;
+        retry.textContent = profile.usageLoading ? '统计中…' : '重新统计';
         if (key === usageRenderedKey) return;
         usageRenderedKey = key;
         find('.pi-usage-note').textContent = u.stale
-            ? '暂时无法刷新，显示上次统计结果。重新打开此页会重试。'
+            ? '统计失败，保留上次的用量数据。'
             : '数据来自本机会话历史，只在本机统计，不随云同步上传。';
         const daysMap = u.days || {};
         const now = new Date();
@@ -556,7 +565,8 @@ registerPage('personal', function(row) {
         const vals = items.map(it => it.total).filter(v => v > 0).sort((a, b) => a - b);
         if (!vals.length) {
             heatMsg.hidden = false;
-            heatMsg.textContent = u.stale ? '暂时无法刷新用量，请重新打开此页重试。' : '暂无 token 用量记录';
+            heatMsg.textContent = u.stale ? '暂时无法读取本机用量。' : '暂无 token 用量记录';
+            find('.pi-usage-note').textContent = '数据来自本机会话历史，只在本机统计，不随云同步上传。';
             heatItems = [];
             heatViewW = 0;
             heatViewH = 0;
@@ -720,9 +730,12 @@ registerPage('personal', function(row) {
         const account = find('.pi-account'), note = find('.pi-note');
         account.hidden = !p.connected;
         note.hidden = p.connected;
-        note.textContent = available ?
-            '在浏览器完成授权。首次同步以个人私有仓库中已有偏好为准。' :
-            '当前版本尚未启用浏览器授权。你仍可管理本机设置。';
+        const keyNote = p.encryption.mode === 'password'
+            ? 'API Key 使用密码加密后同步。'
+            : '当前设置会将 API Key 以明文同步到私有仓库。可在下方改用密码加密。';
+        note.textContent = available
+            ? '登录后会立即同步，首次以私有仓库中的偏好为准。' + keyNote
+            : '当前版本尚未启用浏览器授权。你仍可管理本机设置。';
         find('.pi-account-name').textContent = '@' + (p.login || '');
         find('.pi-account-sub span').textContent = p.provider + '  ·  私有仓库 DriFox_settings';
         for (const mark of box.querySelectorAll('.pi-mark')) mark.hidden = mark.dataset.provider !== p.provider;
@@ -736,16 +749,12 @@ registerPage('personal', function(row) {
         message.dataset.tone = p.status === 'error' ? 'error' : 'info';
         for (const name of ['Gitee','GitHub']) {
             const btn = action(name.toLowerCase());
-            btn.hidden = p.authorizing || p.connected;
-            btn.disabled = !p.logins[name];
-            if (!p.logins[name]) btn.lastChild.textContent = name + ' 暂不可用';
+            btn.hidden = p.authorizing || p.connected || !p.logins[name];
         }
-        // 立即同步有两个落点：已连接在账号条内，未连接在按钮行
-        for (const btn of box.querySelectorAll('[data-do="sync"]')) {
-            btn.disabled = busy || p.authorizing || (!p.connected && !available);
-            btn.classList.toggle('pi-spin', busy);
-            btn.lastElementChild.textContent = busy ? '同步中…' : '立即同步';
-        }
+        const sync = action('sync');
+        sync.disabled = !p.connected || busy;
+        sync.classList.toggle('pi-spin', busy);
+        sync.lastElementChild.textContent = busy ? '同步中…' : '立即同步';
         action('disconnect').disabled = busy;
         action('cancel').hidden = !p.authorizing;
         action('cancel').disabled = p.cancelling;
@@ -760,7 +769,9 @@ registerPage('personal', function(row) {
         find('.pi-secret-footer').hidden = !enc.locked && enc.mode !== 'password';
         action('secretPassword').textContent = enc.locked ? '输入密码解锁' : enc.hasPassword ? '修改密码' : '设置密码';
         action('secretForget').hidden = enc.locked || !enc.hasPassword;
-        find('.pi-auto-desc').textContent = p.auto ? '每小时检查一次，有变化才提交。' : '首次绑定后，仅在点击「立即同步」时同步。';
+        find('.pi-auto-desc').textContent = p.auto
+            ? (p.connected ? '每小时检查一次，有变化才提交。' : '登录后每小时检查一次，有变化才提交。')
+            : '首次同步后，仅在点击「立即同步」时同步。';
         renderUsage(p.tokenUsage);
         reportHeight();
     };

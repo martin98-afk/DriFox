@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from itertools import chain
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -29,7 +30,7 @@ LEGACY_SUFFIX = ".json"
 ARCHIVE_SCHEMA = 2
 
 # orjson 默认要求 str 键；旧 JSON 允许 int 键（json.dumps 会转字符串），保持兼容
-_ORJSON_OPTIONS = orjson.OPT_SORT_KEYS | orjson.OPT_NON_STR_KEYS
+_ORJSON_OPTIONS = orjson.OPT_SORT_KEYS | orjson.OPT_NON_STR_KEYS | orjson.OPT_APPEND_NEWLINE
 
 
 def archive_paths(directory: Path) -> List[Path]:
@@ -77,9 +78,11 @@ def write_session_archive(
 
     compressor = zstd.ZstdCompressor(level=DEFAULT_COMPRESSION_LEVEL)
     with open(path, "wb") as f:
-        f.write(compressor.compress(orjson.dumps(header, option=_ORJSON_OPTIONS) + b"\n"))
-        for msg in messages:
-            f.write(compressor.compress(orjson.dumps(msg, option=_ORJSON_OPTIONS) + b"\n"))
+        # zstd 通常会积攒多条消息才输出一块数据。
+        for row in chain((header,), messages):
+            if chunk := compressor.compress(orjson.dumps(row, option=_ORJSON_OPTIONS)):
+                f.write(chunk)
+                del chunk  # 下一条大消息编码时不再持有前一块压缩数据。
         f.write(compressor.flush())
 
 
@@ -118,14 +121,19 @@ def read_session_archive(path: Path) -> Dict[str, Any]:
     messages: List[Any] = []
     with zstd.open(path, "rb") as f:
         for line in f:
-            line = line.strip()
-            if not line:
-                continue
+            # 本地写出的对象行可带换行直接解码，避免为大工具结果再复制整行。
+            # 其它写法沿用原有空白清理，兼容旧归档和手动修复过的文件。
+            if not (line.startswith(b"{") and line.endswith(b"}\n")):
+                line = line.strip()
+                if not line:
+                    continue
             try:
                 obj = orjson.loads(line)
             except Exception as e:  # noqa: BLE001 - 坏行跳过，不毁整份归档
                 logger.warning(f"[ArchiveCodec] 跳过坏行 {path}: {e}")
                 continue
+            finally:
+                del line  # 在解压下一行前先释放本行字节串。
             if header is None:
                 if not isinstance(obj, dict):
                     raise ValueError(f"归档 header 不是 JSON 对象: {path}")

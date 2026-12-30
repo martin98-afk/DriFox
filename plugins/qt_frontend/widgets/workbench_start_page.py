@@ -222,6 +222,7 @@ _START_HTML = """
         <div class="search-box">
           <span class="s-ic"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg></span>
           <input id="q" type="text" role="combobox" aria-controls="pop" aria-expanded="false" aria-autocomplete="list"
+            aria-keyshortcuts="PageUp PageDown"
             aria-label="搜索网页或插件" placeholder="搜索网页、插件…" autocomplete="off" spellcheck="false">
           <span class="kbd" id="shortcut">Ctrl K</span>
           <button type="button" id="clearSearch" aria-label="清空搜索" title="清空搜索" hidden>
@@ -281,11 +282,16 @@ button{font-family:inherit}
 .start.managing .manager{display:flex}
 
 .search-wrap{position:relative;flex:0 0 auto}
-.search-box{display:flex;align-items:center;gap:10px;height:46px;padding:0 12px 0 14px;
+.search-box{position:relative;display:flex;align-items:center;gap:10px;height:46px;padding:0 12px 0 14px;
   background:var(--surface);border:1px solid var(--divider);border-radius:12px;
   transition:border-color var(--feedback,120ms) ease-out,box-shadow var(--feedback,120ms) ease-out}
 .search-box:focus-within{border-color:var(--accent);box-shadow:0 0 0 3px var(--hover)}
-.search-box .s-ic{display:inline-flex;color:var(--text-3);flex:0 0 auto}
+.search-box::after{content:'';position:absolute;left:40px;bottom:5px;width:24px;height:2px;border-radius:1px;
+  pointer-events:none;background:var(--accent);transform-origin:left;transform:scaleX(0);
+  transition:transform var(--feedback,120ms) ease-out}
+.search-box.composing::after{transform:scaleX(1)}
+.search-box .s-ic{display:inline-flex;color:var(--text-2);flex:0 0 auto}
+.search-box:focus-within .s-ic{color:var(--accent)}
 .search-box input{flex:1;min-width:0;border:0;outline:0;background:transparent;
   font-family:inherit;font-size:var(--fs-14);color:var(--text)}
 .search-box input::placeholder{color:var(--text-3)}
@@ -304,31 +310,38 @@ button{font-family:inherit}
 @keyframes open-results{from{opacity:.78}to{opacity:1}}
 .result-track{position:relative}
 .result-track .pop-item{position:absolute;left:0}
-#hitCount{margin-left:6px;color:var(--text-2);font-variant-numeric:tabular-nums}
+#hitMeter{display:inline-block;position:relative;margin-left:6px;color:var(--text-2);font-variant-numeric:tabular-nums}
+#hitPosition{color:var(--accent)}
+#hitMeter::after{content:'';position:absolute;bottom:-2px;left:0;right:0;height:2px;border-radius:1px;
+  background:var(--accent);transform-origin:left;transform:scaleX(var(--progress,0));
+  transition:transform var(--feedback,120ms) ease-out}
 @media (max-height:260px){
   .pop.searching>.pop-label,.pop.searching #pluginHits>.pop-label{display:none}
 }
 .pop-results{position:relative;min-height:0;max-height:min(360px,40vh);overflow-y:auto;overscroll-behavior:contain}
-.pop-label{font-size:var(--fs-10-5);color:var(--text-3);padding:5px 8px 3px}
+.pop-label{font-size:var(--fs-10-5);color:var(--text-2);padding:5px 8px 3px}
 .pop-item{appearance:none;border:0;background:transparent;width:100%;text-align:left;
   display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:7px;
   font-size:var(--fs-12-5);color:var(--text);cursor:pointer}
 .pop-item:hover{background:var(--hover)}
 .pop-item.sel{background:linear-gradient(var(--accent),var(--accent)) 2px center / 3px 1.15em no-repeat var(--selected);
   animation:point-result var(--feedback,120ms) ease-out}
-.pop-item.sel .pop-ic{color:var(--accent)}
+.pop-item:hover .pop-ic,.pop-item.sel .pop-ic{color:var(--accent)}
 @keyframes point-result{from{background-size:3px .55em}to{background-size:3px 1.15em}}
 .pop-item>span:nth-child(2){min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .pop-item,.ghost-btn{transition:background-color var(--feedback,120ms) ease-out}
 .pcard:focus-visible,.ghost-btn:focus-visible,.eye:focus-visible,.done-btn:focus-visible,.linkbtn:focus-visible{
   outline:2px solid var(--accent);outline-offset:-2px}
 .pop-ic{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;
-  color:var(--text-2);flex:0 0 auto}
+  color:var(--text-2);flex:0 0 auto;transition:opacity var(--feedback,120ms) ease-out}
+.pop-item:active .pop-ic{opacity:.72}
 .pop-ic img.ic{width:15px;height:15px}
 .pop-sub{margin-left:auto;flex-shrink:0;max-width:42%;overflow:hidden;white-space:nowrap;
   text-overflow:ellipsis;font-size:var(--fs-10-5);color:var(--text-3)}
 .pop-divider{height:1px;background:var(--divider);margin:4px 6px}
-.pop-foot{padding:4px 8px 2px;font-size:var(--fs-10-5);color:var(--text-3)}
+.pop-foot{padding:4px 8px 2px;font-size:var(--fs-10-5);color:var(--text-2)}
+.page-keys{display:none}
+@media (min-width:420px){.pop.paged .page-keys{display:inline}}
 
 .sec-head{display:flex;align-items:center;justify-content:space-between;margin:22px 2px 10px}
 .sec-title{font-size:var(--fs-13);font-weight:600;color:var(--text);letter-spacing:.01em}
@@ -336,7 +349,7 @@ button{font-family:inherit}
 .ghost-btn{appearance:none;border:0;background:transparent;color:var(--text-3);font-size:var(--fs-12);
   cursor:pointer;border-radius:6px;padding:3px 7px;display:inline-flex;align-items:center;gap:5px}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(168px,1fr));gap:8px}
-.pcard{appearance:none;font-family:inherit;display:flex;flex-direction:row;align-items:center;
+.pcard{height:max(54px,calc(var(--fs-14) * 1.5 + 22px));appearance:none;font-family:inherit;display:flex;flex-direction:row;align-items:center;
   justify-content:flex-start;gap:10px;padding:10px 12px;border:1px solid var(--divider);
   border-radius:12px;background:var(--surface);color:var(--text);cursor:pointer;text-align:left;
   transition:border-color var(--feedback,120ms) ease-out,transform var(--feedback,120ms) ease-out}
@@ -364,7 +377,7 @@ html[data-theme="dark"] img.ic.d.invert{filter:brightness(0) invert(1);opacity:.
 .mgr-hint{font-size:var(--fs-11);color:var(--text-3);margin:2px 0 9px}
 .mgr-list{position:relative;list-style:none;margin:0;padding:2px 2px 2px 0;flex:1;min-height:0;overflow:auto;
   display:flex;flex-direction:column;gap:6px}
-.mrow{display:flex;align-items:center;gap:8px;padding:7px 8px;border:1px solid var(--divider);
+.mrow{height:max(42px,calc(1.5em + 16px));display:flex;align-items:center;gap:8px;padding:7px 8px;border:1px solid var(--divider);
   border-radius:9px;background:var(--surface);font-size:var(--fs-12-5);cursor:grab;
   user-select:none;-webkit-user-select:none;touch-action:none;
   flex:0 0 auto;transition:border-color var(--feedback,120ms) ease-out}
@@ -402,13 +415,14 @@ _START_JS = r"""
 (function () {
   'use strict';
 
-  var entries = [];
+  var entries = [], entriesByKey = new Map();
+  var deferAbove = 128;
   var recentPlugins = [], recentPages = [];
   var popRequested = false;
   var query = '';
   var sel = 0;
   var hits = [];
-  var options = [];
+  var options = [], activeOption = null;
   var bridge = null;
   var mgrSort = null;
   var managerDirty = true, gridDirty = true;
@@ -426,10 +440,7 @@ _START_JS = r"""
   }
 
   function findEntry(key) {
-    for (var i = 0; i < entries.length; i++) {
-      if (entries[i].key === key) return entries[i];
-    }
-    return null;
+    return entriesByKey.get(key) || null;
   }
 
   // ── 与宿主握手（plugin_webview.setHtml 注入的传输通道）──
@@ -449,6 +460,8 @@ _START_JS = r"""
     } catch (e) {
       entries = [];
     }
+    entriesByKey.clear();
+    entries.forEach(function (e) { entriesByKey.set(e.key, e); });
     searchRows.clear();
     changedTiles.clear();
     managerDirty = gridDirty = true;
@@ -468,6 +481,7 @@ _START_JS = r"""
     var style = $('theme');
     if (style) style.textContent = css;
     document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+    fillCatalogView();
     if (popRequested) {
       if ($('popResults')) $('popResults').style.maxHeight = '';
       renderPop();
@@ -496,11 +510,44 @@ _START_JS = r"""
            '<img class="ic d' + inv + '" src="' + esc(e.dark || '') + '" alt="">';
   }
 
-  function tileHtml(e) {
-    return '<button type="button" class="pcard" data-key="' + esc(e.key) + '" title="打开 ' + esc(e.title) + '">' +
-      '<span class="pic">' + iconHtml(e) + '</span>' +
-      '<span class="pname">' + esc(e.title) + '</span>' +
-    '</button>';
+  function tileContent(e) {
+    return '<span class="pic">' + iconHtml(e) + '</span><span class="pname">' + esc(e.title) + '</span>';
+  }
+
+  function tileHtml(e, defer) {
+    var title = esc(e.title);
+    return '<button type="button" class="pcard" data-key="' + esc(e.key) + '" title="打开 ' + title +
+      '" aria-label="' + title + '">' + (defer ? '' : tileContent(e)) + '</button>';
+  }
+
+  // 两个视图保留完整的滚动范围和 Tab 顺序。点击、拖动期间都按稳定键取内容。
+  function fillEntry(node, managing) {
+    if (!node || node.firstElementChild) return;
+    var entry = findEntry(node.getAttribute('data-key'));
+    if (!entry) return;
+    node.innerHTML = managing ? managerContent(entry) : tileContent(entry);
+    if (managing) {
+      node.removeAttribute('tabindex');
+      node.removeAttribute('aria-label');
+    }
+  }
+
+  function fillCatalogView() {
+    if (entries.length <= deferAbove) return;
+    var managing = $('app').classList.contains('managing');
+    var list = $(managing ? 'mgrList' : 'grid');
+    var first = list.firstElementChild;
+    if (!first) return;
+    var rect = first.getBoundingClientRect();
+    if (!rect.height || !rect.width) return;
+    // 工作台随宽度换列，大字号时两种卡片都可能长高。一次测量后批量填入。
+    var step = rect.height + (managing ? 6 : 8);
+    var columns = managing ? 1 : Math.max(1, Math.round((list.clientWidth + 8) / (rect.width + 8)));
+    var top = managing ? list.scrollTop : -rect.top;
+    var bottom = top + (managing ? list.clientHeight : window.innerHeight);
+    var start = Math.max(0, Math.floor(top / step) - 5) * columns;
+    var end = Math.min(list.children.length, (Math.ceil(bottom / step) + 5) * columns);
+    for (var i = start; i < end; i++) fillEntry(list.children[i], managing);
   }
 
   // 宿主替换清单时一次性重建。管理页内的隐藏、恢复和排序只改动对应的卡片。
@@ -515,14 +562,18 @@ _START_JS = r"""
   function renderGrid() {
     if (!gridDirty) {
       if (changedTiles.size) syncTiles();
+      fillCatalogView();
       return;
     }
     gridDirty = false;
     var grid = $('grid'), items = entries.filter(function (e) { return !e.hidden; });
-    grid.innerHTML = items.map(tileHtml).join('');
+    // 窄屏 auto-fill 最多三列，较宽时为两列。首屏不依赖同步布局读数。
+    var initial = entries.length <= deferAbove ? items.length : (Math.ceil(window.innerHeight / 62) + 5) * 3;
+    grid.innerHTML = items.map(function (e, i) { return tileHtml(e, i >= initial); }).join('');
     tiles.clear();
     items.forEach(function (entry, i) { tiles.set(entry, grid.children[i]); });
     updateEmpty(items.length);
+    if (items.length > initial && $('view').scrollTop) fillCatalogView();
   }
 
   // 管理期间只更新可见列表和偏好。返回时逆序合并同一项的多次改动，
@@ -557,22 +608,31 @@ _START_JS = r"""
 
   function eyeLabel(e) { return (e.hidden ? '显示' : '隐藏') + '「' + e.title + '」'; }
 
+  // 拖动排序依赖真实兄弟节点。长目录保留每行的高度、顺序和 Tab 停靠点，
+  // 只在接近视口时解析图标和操作按钮，已显示的行继续复用。
+  function managerContent(e) {
+    var label = esc(eyeLabel(e));
+    return '<span class="grip">' + window.WebDragSort.gripHtml + '</span>' +
+      '<span class="mpic">' + iconHtml(e) + '</span>' +
+      '<span class="mname">' + esc(e.title) + '</span>' +
+      '<button type="button" class="eye" aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown" data-eye="' +
+        esc(e.key) + '" title="' + label + '" aria-label="' + label + '">' +
+        (e.hidden ? ICON_EYE_OFF : ICON_EYE) + '</button>';
+  }
+
   function renderManager() {
-    if (!managerDirty) return;
+    if (!managerDirty) { fillCatalogView(); return; }
     managerDirty = false;
     updateCount();
     if (mgrSort && mgrSort.isDragging()) mgrSort.cancel();
     var list = $('mgrList');
-    list.innerHTML = entries.map(function (e) {
-      return '<li class="mrow' + (e.hidden ? ' off' : '') + '" data-key="' + esc(e.key) + '">' +
-        '<span class="grip">' + ((window.WebDragSort && window.WebDragSort.gripHtml) || '<span class="wds-grip"></span>') + '</span>' +
-        '<span class="mpic">' + iconHtml(e) + '</span>' +
-        '<span class="mname">' + esc(e.title) + '</span>' +
-        '<button type="button" class="eye" aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown" data-eye="' + esc(e.key) + '" title="' +
-          esc(eyeLabel(e)) + '" aria-label="' + esc(eyeLabel(e)) + '">' +
-          (e.hidden ? ICON_EYE_OFF : ICON_EYE) + '</button>' +
-      '</li>';
+    var initial = entries.length <= deferAbove ? entries.length : Math.ceil(window.innerHeight / 48) + 5;
+    list.innerHTML = entries.map(function (e, i) {
+      var start = '<li class="mrow' + (e.hidden ? ' off' : '') + '" data-key="' + esc(e.key) + '"';
+      if (i >= initial) return start + ' tabindex="0" aria-label="' + esc(eyeLabel(e)) + '"></li>';
+      return start + '>' + managerContent(e) + '</li>';
     }).join('');
+    if (entries.length > initial && list.scrollTop) fillCatalogView();
   }
 
   function matchEntries() {
@@ -622,7 +682,21 @@ _START_JS = r"""
   }
 
   // 仅本次下拉中复用条目。清单、主题切换和收起都会释放旧图标。
-  var searchRows = new Map();
+  var searchRows = new Map(), maxSearchRows = 256;
+  function resultRow(i) {
+    var entry = hits[i], row = searchRows.get(entry);
+    if (!row) {
+      var tmp = document.createElement('div');
+      tmp.innerHTML = hitHtml(entry, i);
+      row = tmp.firstElementChild;
+      if (searchRows.size >= maxSearchRows) searchRows.clear();
+      searchRows.set(entry, row);
+    } else if (row.id !== 'hit-' + i) {
+      row.id = 'hit-' + i;
+      row.setAttribute('data-pick', i);
+    }
+    return row;
+  }
 
   // 大目录仅挂载可视行、上下缓冲和键盘目标。网页搜索始终在滚动区域外。
   var resultWindow = null, resultStep = 0;
@@ -651,9 +725,7 @@ _START_JS = r"""
     });
     function mount(i) {
       if (i >= hits.length || options[i]) return;
-      var tmp = document.createElement('div');
-      tmp.innerHTML = hitHtml(hits[i], i);
-      var row = tmp.firstElementChild;
+      var row = resultRow(i);
       row.style.top = (i * step) + 'px';
       row.style.height = step + 'px';
       row.setAttribute('aria-posinset', i + 1);
@@ -664,36 +736,37 @@ _START_JS = r"""
     }
     for (var i = start; i < end; i++) mount(i);
     mount(keep);
-    if (target === 0) list.scrollTop = 0;
   }
 
   function renderSearch(pop, q) {
     if (!pop.classList.contains('searching')) {
       pop.className = 'pop open searching';
-      pop.innerHTML = '<div id="pluginHits"><div class="pop-label">插件<span id="hitCount"></span></div>' +
+      pop.innerHTML = '<div id="pluginHits"><div class="pop-label">插件<span id="hitMeter"><span id="hitPosition"></span><span id="hitCount"></span></span></div>' +
         '<div class="pop-results" id="popResults"></div><div class="pop-divider"></div></div>' +
         '<div class="pop-label">网页</div>' +
         '<button type="button" class="pop-item" role="option" tabindex="-1">' +
         '<span class="pop-ic">' + ICON_GLOBE + '</span><span id="searchText"></span></button>' + FOOT;
     }
-    var selected = pop.querySelector('.sel');
-    if (selected) {
-      selected.classList.remove('sel');
-      selected.setAttribute('aria-selected', 'false');
-    }
     var text = $('searchText'), web = text.parentNode, list = $('popResults');
     text.textContent = '在浏览器中搜索“' + q + '”';
-    web.id = 'hit-' + hits.length;
-    web.setAttribute('data-pick', hits.length);
-    web.setAttribute('aria-posinset', hits.length + 1);
-    web.setAttribute('aria-setsize', hits.length + 1);
-    $('pluginHits').hidden = !hits.length;
-    var count = $('hitCount');
-    if (count.textContent !== String(hits.length)) count.textContent = hits.length;
+    if (web.id !== 'hit-' + hits.length) {
+      web.id = 'hit-' + hits.length;
+      web.setAttribute('data-pick', hits.length);
+      web.setAttribute('aria-posinset', hits.length + 1);
+      web.setAttribute('aria-setsize', hits.length + 1);
+      $('pluginHits').hidden = !hits.length;
+      $('hitCount').textContent = hits.length;
+      $('hitPosition').textContent = '';
+      $('hitMeter').style.removeProperty('--progress');
+      // 结果区最高 360 px，每行至少 28 px。长列表且宽度足够时再展示翻页提示。
+      pop.classList.toggle('paged', hits.length > 12);
+    }
     // 连续输入同一批插件共有的前缀时，仅更新网页搜索文案和键盘目标。
     var previous = resultWindow;
     if (previous && previous.items.length === hits.length &&
         hits.every(function (entry, i) { return entry === previous.items[i]; })) return previous.slots;
+    // 复用跨阈值的插件行，先断开旧轨道，避免缓存一行就连带保留整组。
+    if (previous) previous.track.replaceChildren();
     resultWindow = null;
     list.onscroll = null;
     if (hits.length > 128) {
@@ -711,18 +784,22 @@ _START_JS = r"""
       list.onscroll = function () { if (resultWindow && resultWindow.list === list) mountResults(); };
       return slots;
     }
-    if (searchRows.size + hits.length > 256) searchRows.clear();
     var missing = hits.filter(function (entry) { return !searchRows.has(entry); });
+    if (searchRows.size + missing.length > maxSearchRows) {
+      searchRows.clear();
+      missing = hits;
+    }
     if (missing.length) {
       var tmp = document.createElement('div');
       tmp.innerHTML = missing.map(hitHtml).join('');
       missing.forEach(function (entry, i) { searchRows.set(entry, tmp.children[i]); });
     }
     var rows = hits.map(function (entry, i) {
-      var row = searchRows.get(entry);
-      if (row.id !== 'hit-' + i) {
-        row.id = 'hit-' + i;
-        row.setAttribute('data-pick', i);
+      var row = resultRow(i);
+      if (row.hasAttribute('aria-posinset')) {
+        row.style.top = row.style.height = '';
+        row.removeAttribute('aria-posinset');
+        row.removeAttribute('aria-setsize');
       }
       return row;
     });
@@ -732,7 +809,7 @@ _START_JS = r"""
     return rows.concat(web);
   }
 
-  var FOOT = '<div class="pop-foot">↑↓ 选择 · ↵ 打开 · Esc 关闭</div>';
+  var FOOT = '<div class="pop-foot">↑↓ 选择 · <span class="page-keys">PgUp / PgDn 翻页 · </span>↵ 打开 · Esc 关闭</div>';
 
   // 只在展开或几何变化时测量。标题、网页操作和键盘提示留在结果滚动区之外。
   function fitPopup() {
@@ -779,25 +856,39 @@ _START_JS = r"""
 
   // 搜索结果变化后才重建列表。方向键只移动当前项，并且只滚动弹层。
   function selectHit(index) {
-    var prev = options[sel];
     if (resultWindow) mountResults(index);
     var row = options[index];
     if (!row) return;
-    if (prev && prev !== row) {
-      prev.classList.remove('sel');
-      prev.setAttribute('aria-selected', 'false');
+    // 先读几何再写选中样式，避免每次按键在样式更新后强制排版。
+    // 字号缩放会产生小数行高。用真实边界计算溢出，防止整数 offsetHeight 截掉最后一行。
+    if (!resultWindow && index < hits.length) {
+      var list = $('popResults');
+      if (index === 0) list.scrollTop = 0;
+      else {
+        var rect = row.getBoundingClientRect(), view = list.getBoundingClientRect();
+        if (rect.top < view.top) list.scrollTop -= Math.ceil(view.top - rect.top);
+        else if (rect.bottom > view.bottom) list.scrollTop += Math.ceil(rect.bottom - view.bottom);
+      }
+    }
+    // 连续输入时同一行可能换了序号。只更新指向，不重播选中动效。
+    if (activeOption !== row) {
+      if (activeOption) {
+        activeOption.classList.remove('sel');
+        activeOption.setAttribute('aria-selected', 'false');
+      }
+      activeOption = row;
+      row.classList.add('sel');
+      row.setAttribute('aria-selected', 'true');
     }
     sel = index;
-    row.classList.add('sel');
-    row.setAttribute('aria-selected', 'true');
-    $('q').setAttribute('aria-activedescendant', row.id);
-    // 推荐和搜索共用键盘导航。网页搜索操作和键盘提示始终在滚动区域外。
-    if (resultWindow || index === hits.length) return;
-    var list = $('popResults');
-    if (index === 0) { list.scrollTop = 0; return; }
-    var top = row.offsetTop, end = top + row.offsetHeight;
-    if (top < list.scrollTop) list.scrollTop = top;
-    else if (end > list.scrollTop + list.clientHeight) list.scrollTop = end - list.clientHeight;
+    if (hits.length > 1 && $('hitPosition')) {
+      var position = index < hits.length ? (index + 1) + ' / ' : '';
+      if ($('hitPosition').textContent !== position) $('hitPosition').textContent = position;
+      $('hitMeter').style.setProperty('--progress', position ? (index + 1) / hits.length : 0);
+    }
+    var input = $('q');
+    if (input.getAttribute('aria-activedescendant') !== row.id) input.setAttribute('aria-activedescendant', row.id);
+    if (resultWindow && index === 0) resultWindow.list.scrollTop = 0;
   }
 
   function renderAll() {
@@ -815,6 +906,7 @@ _START_JS = r"""
     // 历史异步返回前可能没有任何推荐。失焦或 Esc 后的迟到结果不能重新展开。
     searchRows.clear();
     resultWindow = null;
+    activeOption = null;
     popRequested = waiting === true;
     sel = 0;
     hits = [];
@@ -860,7 +952,13 @@ _START_JS = r"""
       popRequested = true;
       renderPop();
     }
-    input.addEventListener('input', function () {
+    var composing = false;
+    function setComposing(value) {
+      composing = value;
+      input.parentNode.classList.toggle('composing', value);
+    }
+    function applyQuery() {
+      if (query === input.value && popRequested) return;
       setQuery(input.value);
       sel = 0;
       hits = [];
@@ -869,6 +967,15 @@ _START_JS = r"""
         popRequested = true;
         renderPop();
       }
+    }
+    // 部分输入法的方向键和 Enter 未标记 isComposing。候选确认前保留结果与滚动位置。
+    input.addEventListener('compositionstart', function () { setComposing(true); });
+    input.addEventListener('compositionend', function () {
+      setComposing(false);
+      if (query !== input.value) applyQuery();
+    });
+    input.addEventListener('input', function (ev) {
+      if (!composing && !ev.isComposing) applyQuery();
     });
     $('clearSearch').addEventListener('mousedown', function (ev) { ev.preventDefault(); });
     $('clearSearch').addEventListener('click', function () {
@@ -878,21 +985,32 @@ _START_JS = r"""
     });
     input.addEventListener('focus', requestPop);
     input.addEventListener('click', requestPop);
-    input.addEventListener('blur', function () { hidePop(); });
+    input.addEventListener('blur', function () {
+      if (composing) setComposing(false);
+      hidePop();
+    });
     window.addEventListener('blur', function () { hidePop(); });
     window.addEventListener('resize', function () {
+      fillCatalogView();
       if (!$('pop').classList.contains('open')) return;
       fitPopup();
       selectHit(sel);
     });
     input.addEventListener('keydown', function (ev) {
-      if (ev.isComposing || ev.keyCode === 229) return;
+      if (composing || ev.isComposing || ev.keyCode === 229) return;
       if (ev.key === 'Escape') {
         ev.preventDefault(); closePop(); return;
       }
       if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp' || (ev.key === 'Enter' && query.trim())) requestPop();
       if (!options.length) return;
-      if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+      if ((ev.key === 'PageDown' || ev.key === 'PageUp') && !ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey) {
+        ev.preventDefault();
+        if (!hits.length) return;
+        var list = $('popResults');
+        var size = resultWindow ? resultWindow.step : options[0].offsetHeight;
+        var count = Math.max(1, Math.floor(list.clientHeight / Math.max(1, size)));
+        selectHit(Math.max(0, Math.min(options.length - 1, sel + (ev.key === 'PageDown' ? count : -count))));
+      } else if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
         ev.preventDefault();
         var step = ev.key === 'ArrowDown' ? 1 : -1;
         selectHit((sel + step + options.length) % options.length);
@@ -916,6 +1034,8 @@ _START_JS = r"""
     });
 
     var grid = $('grid');
+    $('view').addEventListener('scroll', fillCatalogView, {passive:true});
+    grid.addEventListener('focus', function (ev) { fillEntry(ev.target, false); }, true);
     var press = null, holdTimer = 0, dragged = null;
     function cancelHold() {
       clearTimeout(holdTimer);
@@ -990,6 +1110,14 @@ _START_JS = r"""
     });
 
     var managerList = $('mgrList');
+    managerList.addEventListener('scroll', fillCatalogView, {passive:true});
+    managerList.addEventListener('focus', function (ev) {
+      var row = ev.target;
+      if (row.parentNode !== managerList || row.tabIndex !== 0) return;
+      fillEntry(row, true);
+      var eye = row.querySelector('.eye');
+      if (eye) eye.focus();
+    }, true);
     function moved(row, from, to) {
       var entry = entries.splice(from, 1)[0];
       entries.splice(to, 0, entry);
@@ -1036,6 +1164,7 @@ _START_JS = r"""
         }
         return;
       }
+      if (composing || ev.isComposing || ev.keyCode === 229) return;
       if ((ev.ctrlKey || ev.metaKey) && String(ev.key || '').toLowerCase() === 'k') {
         ev.preventDefault();
         input.focus();
@@ -1123,6 +1252,7 @@ class WorkbenchStartPage(QWidget):
     webSearchRequested = pyqtSignal(str)
     prefsChanged = pyqtSignal(list, list)
     prefsResetRequested = pyqtSignal()
+    entriesRequested = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -1131,6 +1261,7 @@ class WorkbenchStartPage(QWidget):
         self._bridge: _StartBridge | None = None
         self._ready = False
         self._entries: List[Dict[str, Any]] = []
+        self._entries_pending = False
         self._recent_plugins: list[str] = []
         self._web_pages: list[dict[str, str]] = []
         self._history_request: object | None = None
@@ -1152,8 +1283,16 @@ class WorkbenchStartPage(QWidget):
 
     # ── 数据 ──
 
+    def defer_entries_if_hidden(self) -> bool:
+        """尚无文档的隐藏页只记一次失效。已有文档继续同步，保留原来的交互状态。"""
+        if self._view is not None or self.isVisible():
+            return False
+        self._entries_pending = True
+        return True
+
     def set_entries(self, entries: List[Dict[str, Any]]) -> None:
         """更新插件条目（顺序即网格/管理视图的显示顺序）"""
+        self._entries_pending = False
         if self._entries == entries:
             return
         self._entries = [dict(e) for e in (entries or [])]
@@ -1217,6 +1356,9 @@ class WorkbenchStartPage(QWidget):
     def showEvent(self, event) -> None:  # noqa: N802 - Qt 回调
         super().showEvent(event)
         self._idle_release_timer.stop()
+        if self._entries_pending:
+            # 首次文档创建之前同步整批图标，避免显示空网格或闪烁。
+            self.entriesRequested.emit()
         self._ensure_view()
         self.refresh_data()
 

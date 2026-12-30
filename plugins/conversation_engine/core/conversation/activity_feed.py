@@ -50,9 +50,13 @@ def tool_summary(kind, name, args):
         result = args[3]
         diff = result.get("diff") if isinstance(result, dict) else getattr(result, "diff", None)
         if isinstance(diff, str) and len(diff) <= 250_000:
-            lines = diff.splitlines()
-            added = sum(line.startswith("+") and not line.startswith("+++") for line in lines)
-            removed = sum(line.startswith("-") and not line.startswith("---") for line in lines)
+            # LF / CRLF 直接按行首计数。其它分隔符沿用 splitlines 的完整语义。
+            if any(sep in diff for sep in "\v\f\x1c\x1d\x1e\x85\u2028\u2029") or (
+                "\r" in diff and diff.count("\r") != diff.count("\r\n")
+            ):
+                diff = "\n".join(diff.splitlines())
+            added = diff.startswith("+") - diff.startswith("+++") + diff.count("\n+") - diff.count("\n+++")
+            removed = diff.startswith("-") - diff.startswith("---") + diff.count("\n-") - diff.count("\n---")
             if added or removed:
                 text += f"  +{added} −{removed}"
     return text

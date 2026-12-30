@@ -376,6 +376,7 @@ def test_ready_transition_can_be_interrupted_by_switch_or_scroll(qtbot, monkeypa
     gate.transition_to_ready(frame)
     old = gate._fading
     assert old.isVisible() and not gate.is_waiting and not host.reveals
+    assert old._fade_anim.duration() == hfp.Animations.PRESS_MS
     gate.begin("next", frame)
     assert old.isHidden() and gate._fading is None
     host.state = _state(session_id="next", pending=2, unrendered=2)

@@ -1,0 +1,15 @@
+{
+  "name": "swift-demo",
+  "version": "0.1.0",
+  "type": "user",
+  "api_version": 2,
+  "components": {"services": true},
+  "capabilities": ["service.swift-demo:ping"],
+  "service_contracts": {
+    "service.swift-demo:ping": {"summary": "读取当前配置的消息", "version": 1, "signature": "()"}
+  },
+  "service_process": {
+    "actions": ["ping"],
+    "stdio": {"runtime": "swift-demo", "entry": "config.json"}
+  }
+}

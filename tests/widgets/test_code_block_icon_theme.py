@@ -184,3 +184,47 @@ def test_highlight_memo_skips_oversized(monkeypatch):
     assert len(inner) > mbv._CODE_HIGHLIGHT_CACHE_MAX_ITEM_CHARS, "测试前提：输入应产生超限 HTML"
     assert all(k[0] != big_code for k in mbv._CODE_HIGHLIGHT_CACHE), "超限条目不得写入缓存"
     assert len(calls) == 1
+
+
+def test_v2_code_keeps_tokens_across_themes(crc, monkeypatch):
+    """深浅主题的正文应共用一次高亮，字号仍作用于外框。"""
+    from plugins.qt_frontend.widgets.render.block_render import RenderCtx, _render_text_block
+
+    calls = []
+    highlight = crc.highlight
+
+    def counted(*args):
+        calls.append(1)
+        return highlight(*args)
+
+    monkeypatch.setattr(crc, "highlight", counted)
+    text = "```python\ndef theme_probe():\n    return '示例'\n```\n"
+    crc._highlight_block_cached.cache_clear()
+    dark = RenderCtx(pygments_style="dracula", icon_prefix="qrc:/icons", code_font_size=13)
+    light = RenderCtx(pygments_style="friendly", icon_prefix="qrc:/icons_light", code_font_size=13)
+    larger = RenderCtx(pygments_style="friendly", code_font_size=16)
+    html = _render_text_block(text, dark, True, 0)[0]
+    assert '<span class="k">def</span>' in html
+    assert '<span class="nf">theme_probe</span>()' in html
+    assert '<span class="w">' not in html and '<span class="p">' not in html
+    assert _render_text_block(text, light, True, 0)[0] == html
+    assert _render_text_block(text, larger, True, 0)[0] == html.replace("font-size:13px", "font-size:16px")
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(("style", "paper"), [("friendly", "#eff1f5"), ("dracula", "#282a36")])
+def test_builtin_token_ink_remains_readable(crc, style, paper):
+    import re
+
+    from PyQt5.QtGui import QColor
+
+    from plugins.qt_frontend.utils.design_tokens import _contrast_ratio
+
+    css = crc.get_pygments_css(style)
+    inks = set(re.findall(r"\scolor: (#[0-9a-fA-F]{3,6})\b", css))
+    assert len(inks) >= 8
+    for ink in inks:
+        assert _contrast_ratio(QColor(ink), QColor(paper)) >= 4.5, (style, ink)
+    sample = ".code-content pre .c1 { background-color: #cccccc; color: #777777; font-style: italic }"
+    assert "background-color: #cccccc" in crc._readable_token_colors(sample, style)
+    assert crc._readable_token_colors(sample, "custom") == sample

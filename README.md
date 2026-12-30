@@ -37,6 +37,8 @@
 | macOS Apple Silicon | 打开 `.dmg`，将应用拖入「应用程序」 |
 | Linux x86_64 | 解压 `.tar.gz`，运行 `Drifox/Drifox` |
 
+Linux 打包及兼容性排查见 [Linux 发行包检查](docs/plugins/ui-workspace.md#linux-发行包兼容性检查)。
+
 1. **接入模型。** 在首次引导或系统设置中点「添加供应商」，填入 API Key，或按页面提示登录。使用 OpenAI 兼容服务时，选「自定义供应商」，填写 API URL 并启用目标聊天模型。[模型配置与排错](plugins/system-skills/skills/drifox-help/references/models.md)
 2. **打开项目。** 在项目菜单点「新建项目」，添加代码所在的文件夹。可以同时添加前端、服务端和文档目录，工具默认在主工作区运行。
 3. **开始对话。** 在输入框下方选择模型，输入 `@` 可以引用项目文件或旧会话。试着让助手带你熟悉仓库。

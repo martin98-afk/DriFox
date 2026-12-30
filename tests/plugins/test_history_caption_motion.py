@@ -73,3 +73,62 @@ def test_branch_suffix_stays_outside_clipped_title(qtbot, monkeypatch):
     js("updateRow(forkRow, {...forkRow._item, title:'已重命名'})")
     assert js("forkButton.classList.contains('branch-caption')") is False
     assert js("forkButton.querySelector('.caption-text').textContent") == "已重命名"
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
+def test_history_title_reserves_space_only_while_hovered(qtbot, monkeypatch):
+    web = import_module("plugins.history-manager.ui.history_web_page")
+    title = "检查侧栏长会话标题是否延伸到右边缘，悬停才给操作按钮让位"
+    records = [{"session_id": "s1", "project": "示例", "title": title}]
+    monkeypatch.setattr(web, "_api", {"session.history": {"list": lambda *args: records}}.get)
+    monkeypatch.setattr(web.HistoryPage, "_load_preferences", staticmethod(lambda: {"layout": "merged"}))
+    page = web.HistoryPage(context={"embedded": True})
+    qtbot.addWidget(page)
+    page.resize(300, 360)
+    page.show()
+    js = _reader(page, qtbot)
+    qtbot.waitUntil(lambda: page._ready and js("!!host.querySelector('.history .caption-text')") is True, timeout=10000)
+    js("""
+        window.titleRow = host.querySelector('.history');
+        window.titleBox = titleRow.querySelector('.caption');
+        window.actionBox = titleRow.querySelector('.chat-actions');
+    """)
+    assert js("titleRow.querySelector('.time') === null") is True
+    assert js("titleRow.querySelector('.caption-text').textContent") == title
+    assert js("actionBox.getBoundingClientRect().width") == 0
+    full_width = js("titleBox.clientWidth")
+    assert js("titleBox.firstElementChild.scrollWidth > titleBox.clientWidth") is True
+    no_title_background = """(() => {
+        const overlay = getComputedStyle(titleBox, '::before').backgroundImage;
+        return getComputedStyle(titleBox).backgroundColor === 'rgba(0, 0, 0, 0)' &&
+            (overlay === '' || overlay === 'none');
+    })()"""
+    assert js(no_title_background) is True
+    fade_levels = "[...titleBox.querySelectorAll('.caption-fade')].map(n => Number(getComputedStyle(n).opacity))"
+    qtbot.waitUntil(lambda: len(js(fade_levels)) >= 2)
+    levels = js(fade_levels)
+    assert levels == sorted(set(levels), reverse=True)
+    assert 0 < min(levels) < max(levels) < 1
+    assert js("titleBox.textContent") == title
+    js("titleBox.dataset.slide = ''")
+    assert all(level == 1 for level in js(fade_levels))
+    js("titleBox.removeAttribute('data-slide')")
+    assert js(fade_levels) == levels
+    initial_faded = js("titleBox.querySelector('.caption-fade').textContent")
+    js("titleRow.classList.add('pointer-hover', 'current')")
+    assert js("actionBox.getBoundingClientRect().width") > 0
+    assert js("titleBox.clientWidth") < full_width
+    assert js(no_title_background) is True
+    faded_text = "titleBox.querySelector('.caption-fade')?.textContent || ''"
+    qtbot.waitUntil(lambda: js(faded_text) not in ('', initial_faded))
+    js("titleRow.classList.remove('pointer-hover', 'current')")
+    assert js("titleBox.clientWidth") == full_width
+    qtbot.waitUntil(lambda: js(faded_text) == initial_faded)
+    page.resize(700, 360)
+    qtbot.waitUntil(lambda: js(fade_levels) == [])
+    page.resize(300, 360)
+    qtbot.waitUntil(lambda: js(faded_text) == initial_faded)
+    js("updateRow(titleRow, {...titleRow._item, title: '短标题'})")
+    assert js("titleBox.firstElementChild.scrollWidth < titleBox.clientWidth") is True
+    assert js(fade_levels) == []
+    assert js(no_title_background) is True

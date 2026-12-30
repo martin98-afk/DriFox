@@ -71,6 +71,13 @@ def _card_font(size: int, bold: bool = False) -> QFont:
     return font
 
 
+def _preview_colors() -> dict:
+    try:
+        return current_theme() or {}
+    except Exception:
+        return {}
+
+
 class TabHoverCard(QWidget):
     """标签页 hover 信息卡：自绘卡片，内容由 payload 驱动，尺寸随内容自适应。"""
 
@@ -155,13 +162,30 @@ class TabHoverCard(QWidget):
 
     def show_for(self, anchor: QWidget, panel: QWidget, payload: dict, *, row_rect: QRect | None = None) -> None:
         """在 anchor 行右侧（紧贴 panel 右缘）显示卡片。"""
+        previous = self._payload
         self._row_rect = row_rect
         self._payload = dict(payload or {})
         self._anchor_ref = weakref.ref(anchor)
         self._panel_ref = weakref.ref(panel)
+        visible = self.isVisible()
+        # 历史页会向已打开的预览推送状态。只变状态时复用正文和图标，
+        # 重绘包括项目名在内的整行（状态胶囊宽度变化时，项目名也会重新省略）。
+        if (
+            visible
+            and self._payload == previous | {"state": self._payload.get("state")}
+            and self._theme == _preview_colors()
+            and self._f_title == _card_font(14, bold=True)
+        ):
+            self._place()
+            if self._payload != previous:
+                self.update(0, _SHADOW, self.width(), _PAD + self._project_h + _GAP_PROJECT)
+            return
         self._prepare()
         self._place()
-        if not self.isVisible():
+        if visible:
+            # 相同行数的标题、摘要或时间变化不会触发 resize 或 showEvent。
+            self.update()
+        else:
             # 文字和窗口直接就位。只展开顶部的项目色带，避免透明浮窗牵动整窗合成。
             if retarget(self._motion, 0, 1, duration=Animations.HOVER_MS, curve=Animations.EASE_ENTER):
                 self._set_reveal(0.0)
@@ -190,12 +214,8 @@ class TabHoverCard(QWidget):
     # ── 尺寸与主题 ────────────────────────────────────────
 
     def _prepare(self) -> None:
-        theme: dict = {}
-        try:
-            theme = current_theme() or {}
-        except Exception:
-            theme = {}
-        self._theme = theme
+        theme = _preview_colors()
+        self._theme = dict(theme)
         self._c_bg = parse_color(theme.get("card_bg_solid", Colors.CARD_BG_SOLID))
         self._c_border = parse_color(theme.get("border", Colors.BORDER))
         self._c_text = parse_color(theme.get("text_primary", Colors.TEXT_PRIMARY))

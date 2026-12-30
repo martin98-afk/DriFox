@@ -11,6 +11,8 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
+from collections.abc import Set
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -63,13 +65,13 @@ def _trigger_ts(record: dict) -> str:
     return str(record.get("last_user_ts") or record.get("last_time") or "")
 
 
-def _known_session_ids(page) -> set[str]:
+def _known_session_ids(page) -> Set[str]:
     """当前行缓存里出现的所有会话 id（行 + 团队成员）。"""
     return page.__dict__.get("_known_ids", set())
 
 
 def _apply_unread_transitions(
-    page, states: dict[str, str], known: set[str] | None = None, current_id: str | None = None
+    page, states: dict[str, str], known: Set[str] | None = None, current_id: str | None = None
 ) -> bool:
     """把运行态 → 结束态的会话标成未读；返回未读集合是否有可见变化。"""
     box = page.__dict__
@@ -98,8 +100,8 @@ def _apply_unread_transitions(
     if current_id and current_id in unread and not box.get("_manual_unread_current"):
         unread.discard(current_id)
         changed = True
-    if known:
-        stale = unread - known
+    if unread and known:
+        stale = {sid for sid in unread if sid not in known}
         if stale:
             unread -= stale
             changed = True
@@ -207,6 +209,94 @@ def _text_edits(page, records: list[dict]) -> dict[int, dict] | None:
     return edits
 
 
+def _history_row(page, record, sid, project, run_id, members, selected, state, stamp):
+    return {
+        "id": f"{run_id}:{project}" if run_id else sid,
+        "session_id": sid,
+        "title": str(record.get("title") or record.get("team_name") or "未命名会话"),
+        "desc": str(record.get("preview") or ""),
+        "project": project,
+        "branch": page._branch(str(record.get("worktree_path") or "")),
+        "team": run_id,
+        "members": members,
+        "selected": selected,
+        "pinned": bool(record.get("pinned", False)),
+        "state": state,
+        "unread": False,
+        "meta": page._relative_time(stamp),
+    }
+
+
+def _prepend_history(page, records, current_id, states) -> bool:
+    """续聊或新建一条普通会话。只有余下记录逐条相同才可复用原投影。"""
+    before = page._rows_cache_records
+    if not before or len(records) not in (len(before), len(before) + 1):
+        return False
+    record = records[0]
+    sid = record.get("session_id")
+    stamp = _trigger_ts(record)
+    if (
+        not isinstance(sid, str)
+        or not sid
+        or sid == before[0].get("session_id")
+        or record.get("team_run_id")
+        or record.get("members")
+        or not stamp
+        or stamp < _trigger_ts(before[0])
+    ):
+        return False
+    rows, ids, members, times = page._rows_cache
+    # 到达历史上限时新会话会挤出末行。其他淘汰位置、团队拆合一律回退。
+    remove = page._row_index.get(sid, len(records) - 1)
+    if (
+        len(rows) != len(before)
+        or (remove < len(rows) and (not ids[remove] or rows[remove]["team"] or members[remove]))
+        or before[:remove] != records[1 : remove + 1]
+        or before[remove + 1 :] != records[remove + 1 :]
+    ):
+        return False
+
+    rows = rows.copy()  # 发往旧文档的快照仍保留原顺序
+    dropped = ""
+    if remove < len(rows):
+        dropped = ids.pop(remove)
+        rows.pop(remove)
+        members.pop(remove)
+        times.pop(remove)
+        page._preview_dirs.pop(dropped, None)
+        page._row_index.pop(dropped, None)
+    project = str(record.get("project") or "默认项目")
+    row = _history_row(page, record, sid, project, "", [], sid == current_id, states.get(sid, ""), stamp)
+    row["unread"] = sid in page._unread
+    if directory := record.get("worktree_path"):
+        page._preview_dirs[sid] = str(directory)
+    rows.insert(0, row)
+    ids.insert(0, sid)
+    members.insert(0, ())
+    times.insert(0, stamp)
+    for i in range(remove + 1):
+        if ids[i]:
+            page._row_index[ids[i]] = i
+        for member in members[i]:
+            if member:
+                page._row_index[member] = i
+    if dropped and before[remove].get("project") != project:
+        page._row_projects = {item["project"] for item in rows}
+    else:
+        page._row_projects.add(project)
+    selected = page._row_index.get(current_id)
+    page._selected_row = rows[selected]["id"] if selected is not None else ""
+    page._rows_cache = (rows, ids, members, times)
+    page._rows_cache_records = list(records)
+    page._ui_rev = page.__dict__.get("_ui_rev", 0) + 1
+    # 同一轮里旧位置上积累的标题/时间补丁不得覆盖新行。
+    if edits := page.__dict__.get("_pending_edits"):
+        edits.pop(sid, None)
+        edits.pop(dropped, None)
+    page.__dict__.setdefault("_pending_fronts", []).append({"remove": remove, "drop": dropped, "row": row})
+    return True
+
+
 def _current_rev(
     page, projects: list[str], window_id: str, finder: bool, embedded: bool, motion: bool, structure_extra=None
 ) -> int:
@@ -242,6 +332,7 @@ def _history_update(page, data: dict, previous: int | None) -> tuple[str, dict] 
     box = page.__dict__
     box["_last_emitted_rev"] = rev
     edits = box.pop("_pending_edits", None)
+    fronts = box.pop("_pending_fronts", None)
     if (
         page._tab == "history"
         and box.get("_rows_cache_key") is not None
@@ -253,13 +344,19 @@ def _history_update(page, data: dict, previous: int | None) -> tuple[str, dict] 
         if previous == rev:
             return None
         delta = {"id": box["_selected_row"], "windowId": data["windowId"], "rev": rev, "base": box["_structure_rev"]}
+        if fronts:
+            delta["fronts"] = fronts
         if edits:
             delta["edits"] = edits
-            # 文字补丁只留一轮，持有更早版本的调用方须取新快照。
+        if edits or fronts:
+            # 补丁只留一轮，持有更早版本的调用方须取新快照。
             box["_structure_rev"] = rev
         return "delta", delta
     if rev is not None and previous == rev:
         return None
+    # 点击请求可能基于不同版本且乱序返回。完整回包消耗了补丁，后续旧请求也须取整表。
+    if rev is not None and (edits or fronts):
+        box["_structure_rev"] = rev
     _mark_pushed_state(page)
     return "data", data
 
@@ -271,6 +368,22 @@ class HistoryPage(WebUIPage):
     _VIEW_RETENTION_MS = 120_000
 
     closed = pyqtSignal()
+
+    def _page_script(self) -> str:
+        if self._script_cache is None:
+            self._script_cache = self._read_asset("tree.js", "") + "\n" + self._read_asset("view.js", self.script)
+        return self._script_cache
+
+    def sidebar_data(self) -> dict:
+        """复用已绑定页面的全局行缓存。不要更改筛选、选中、未读或保存分区草稿。"""
+        rows = self._history_rows()
+        projects = set(self._project_names())
+        projects.update(row["project"] for row in rows if row.get("project") and not row.get("temp"))
+        return {
+            "rows": [dict(row, members=[dict(m) for m in row["members"]]) for row in rows],
+            "projects": sorted(projects),
+            "preferences": copy.deepcopy(self._preferences),
+        }
 
     def __init__(self, parent=None, context: dict | None = None):
         self.context = context or {}
@@ -538,14 +651,21 @@ class HistoryPage(WebUIPage):
         sessions = api.get("sessions")
         if callable(sessions):
             try:
-                rows = sessions() or []
+                rows = sessions()
             except Exception:
-                rows = []
-            for row in rows:
+                rows = None
+            stale = set()
+            for row in rows or ():
                 sid = str(row.get("session_id") or "")
                 state = str(row.get("state") or "")
-                if sid and state and state != "idle" and sid not in ended:
-                    out[sid] = state
+                if sid and state and state != "idle":
+                    if sid in ended:
+                        stale.add(sid)
+                    else:
+                        out[sid] = state
+            # 只需屏蔽窗口还没复位的旧状态。读取失败时保留标记，成功后释放已关闭的会话 ID。
+            if rows is not None and isinstance(ended, set):
+                ended.intersection_update(stale)
         states = api.get("states")
         if callable(states):
             try:
@@ -589,7 +709,7 @@ class HistoryPage(WebUIPage):
             pass
 
     def open_search(self) -> None:
-        """侧栏更多菜单唤起搜索，键盘输入直接交给历史页。"""
+        """侧栏搜索按钮：切换搜索栏显隐（点击打开、再点收起），键盘输入交给历史页。"""
         if self.isVisible() and self.view is not None:
             self.view.setFocus()
             self.emit("open-search", True)
@@ -705,6 +825,14 @@ class HistoryPage(WebUIPage):
         edits = None
         if cached is not None and self._rows_cache_key is not None and self._rows_cache_key[1] == temp_sig:
             edits = _text_edits(self, records)
+            if (
+                edits is None
+                and not temp_sig
+                and len(self.__dict__.get("_pending_fronts", ())) < 64
+                and _prepend_history(self, records, current_id, states)
+            ):
+                cached = self._rows_cache
+                edits = {}
         if edits is not None:
             rows, row_sids, member_sids, times = cached
             previous = self._rows_cache_key[0]
@@ -739,7 +867,12 @@ class HistoryPage(WebUIPage):
                         changed[row["id"]] = diff
             if bucket != self._time_bucket:
                 self._time_bucket = bucket
+                # 超过一周且已显示月日的标准时间不会按分钟变化。按当前本地日期判断，
+                # 跨时区或系统时间回拨到最近一周时仍交回原格式化器。
+                cutoff = (datetime.now() - timedelta(days=7)).date().isoformat()
                 for row, stamp in zip(rows, times):
+                    if len(stamp) == 19 and stamp < cutoff and row["meta"] == stamp[5:10]:
+                        continue
                     meta = self._relative_time(stamp)
                     if row["meta"] != meta:
                         row["meta"] = meta
@@ -750,6 +883,8 @@ class HistoryPage(WebUIPage):
                     pending.setdefault(sid, {}).update(fields)
                 self._ui_rev = self.__dict__.get("_ui_rev", 0) + 1
             return rows
+        self.__dict__.pop("_pending_fronts", None)
+        self.__dict__.pop("_pending_edits", None)
         self._member_lookup.clear()
         self._preview_dirs = {}
         rows = []
@@ -765,7 +900,7 @@ class HistoryPage(WebUIPage):
                 continue
             last_time = _trigger_ts(item)
             row_sids.append(sid)
-            member_sids.append([])
+            member_sids.append(())
             times.append(last_time)
             row_index[sid] = len(rows)
             rows.append(
@@ -823,28 +958,13 @@ class HistoryPage(WebUIPage):
             if row_sid:
                 row_index[row_sid] = len(rows)
             row_sids.append(row_sid)
-            member_sids.append(sids)
+            member_sids.append(sids or ())
             last_time = _trigger_ts(record)
             times.append(last_time)
-            rows.append(
-                {
-                    "id": f"{run_id}:{project}" if run_id else row_sid,
-                    "session_id": row_sid,
-                    "title": str(record.get("title") or record.get("team_name") or "未命名会话"),
-                    "desc": str(record.get("preview") or ""),
-                    "project": project,
-                    "branch": self._branch(str(record.get("worktree_path") or "")),
-                    "team": run_id,
-                    "members": members,
-                    "selected": selected,
-                    "pinned": bool(record.get("pinned", False)),
-                    "state": row_state,
-                    "unread": False,
-                    "meta": self._relative_time(last_time),
-                }
-            )
+            rows.append(_history_row(self, record, row_sid, project, run_id, members, selected, row_state, last_time))
         self._row_index = row_index
-        self._known_ids = set(row_index)
+        # 只读成员视图随前插和淘汰自动更新，避免再维护整份会话 ID 集合。
+        self._known_ids = row_index.keys()
         self._selected_row = rows[row_index[current_id]]["id"] if current_id in row_index else ""
         self._time_bucket = bucket
         self._row_projects = {row["project"] for row in rows if row["project"]}
@@ -901,7 +1021,8 @@ class HistoryPage(WebUIPage):
         if not api:
             return []
         try:
-            records = api["archived"]() or []
+            read_archives = api.get("archived_with_metadata") or api["archived"]
+            records = read_archives() or []
         except Exception:
             return []
 
@@ -909,7 +1030,7 @@ class HistoryPage(WebUIPage):
         for record in records:
             path = str(record.get("path") or "")
             title = str(record.get("title") or "已归档会话")
-            preview = ""
+            preview = str(record.get("preview") or "")
             last_user_ts = str(record.get("last_user_ts") or "")
             last_time = str(record.get("last_time") or "")
             # .jsonl.zst 的标题已由历史服务从压缩头读取，不能再按旧版纯文本 JSON 整包读取。
@@ -919,7 +1040,7 @@ class HistoryPage(WebUIPage):
                     title = str(meta.get("title") or title)
                     last_user_ts = str(meta.get("last_user_ts") or last_user_ts)
                     last_time = str(meta.get("last_time") or last_time)
-                    preview = str(meta.get("preview") or "")
+                    preview = str(meta.get("preview") or preview)
             rows.append(
                 {
                     "id": path or str(record.get("session_id") or title),
@@ -972,7 +1093,7 @@ class HistoryPage(WebUIPage):
         # 恢复/删除后 rows_version 不动，必须把行签名计入 meta_key 抬升 rev，
         # 否则宿主 refresh 与 rpc_data 回包的同 rev 快照都被前端 apply 丢弃。
         archive_signature = (
-            tuple((row.get("id", ""), row.get("title", "")) for row in rows)
+            tuple((row["id"], row["title"], row["project"], row["desc"], row["meta"]) for row in rows)
             if self._tab == "archived"
             else None
         )
@@ -1071,7 +1192,8 @@ class HistoryPage(WebUIPage):
         data = self._data()
         # JS 侧立即 apply 这份快照，同样记作已下发，避免随后的 refresh 重复推送
         self.__dict__["_last_emitted_rev"] = data.get("rev")
-        if self.__dict__.pop("_pending_edits", None):
+        fronts = self.__dict__.pop("_pending_fronts", None)
+        if self.__dict__.pop("_pending_edits", None) or fronts:
             self._structure_rev = data["rev"]
         _mark_pushed_state(self)
         # 队列里可能还排着更早入队的 data（refresh 的 0ms flush 尚未执行）：
@@ -1406,7 +1528,8 @@ class HistoryPage(WebUIPage):
 
     def rpc_mark_read(self, session_ids: list, read: bool = True) -> dict:
         """只更新本页已有会话，与后台任务完成产生的未读点共用一份状态。"""
-        ids = _known_session_ids(self).intersection(session_ids)
+        known = _known_session_ids(self)
+        ids = {sid for sid in session_ids if sid in known}
         if not ids:
             return self._result(False)
         if read:

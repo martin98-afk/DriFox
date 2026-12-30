@@ -12,14 +12,18 @@ from PyQt5.QtWidgets import QVBoxLayout, QWidget
 from plugins.qt_frontend.widgets import file_undo_review, ui_helpers
 from plugins.qt_frontend.widgets.diff_report_task import DiffReportQueue
 from plugins.qt_frontend.widgets.diff_snapshot import SnapshotReport
+from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 from tools.eol_guard import write_text_keep_eol
 
 panel_module = import_module("plugins.system-file-changes.ui.changes_panel")
 
 
 @pytest.fixture
-def owner(qtbot, tmp_path):
+def owner(qtbot, tmp_path, monkeypatch):
+    # 模拟本用例的活动窗口，避免绑定到其他测试留下的标签管理器。
     host = QWidget()
+    host.get_current_window = lambda: host
+    monkeypatch.setattr(TabManagerWindow, "get_instance", staticmethod(lambda: host))
     host._get_current_workdir = lambda: tmp_path
     host._current_session_id = "test"
     host._current_session_id_for_extras = lambda: host._current_session_id
@@ -215,7 +219,7 @@ def test_keeps_updated_row_and_cancels_pending_batches(qtbot, monkeypatch, owner
     assert panel.files.count() == 2 and panel.more.isHidden()
 
 
-@pytest.mark.parametrize("cancel", ["switch", "deactivate", "none"])
+@pytest.mark.parametrize("cancel", ["switch", "background", "deactivate", "none"])
 def test_open_diff_in_order_once_and_only_in_original_session(qtbot, monkeypatch, owner, changes, cancel):
     started, release = Event(), Event()
     original = ui_helpers.generate_multi_file_diff_html
@@ -242,6 +246,8 @@ def test_open_diff_in_order_once_and_only_in_original_session(qtbot, monkeypatch
         assert len(panel._reports._pending) == 2
         if cancel == "switch":
             owner._current_session_id = "other"
+        elif cancel == "background":
+            owner.get_current_window = lambda: None
         elif cancel == "deactivate":
             panel.deactivate()
     finally:

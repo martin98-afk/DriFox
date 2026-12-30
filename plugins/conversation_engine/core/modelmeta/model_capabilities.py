@@ -406,7 +406,22 @@ class _DisplayBatch:
 
     def __init__(self):
         self.profiles = {}
+        self.defaults = {}
         self.partitions = {}
+        self.providers = {}
+
+    @cached_property
+    def overrides(self):
+        from ...dependencies import base_configuration
+
+        return base_configuration.Settings.llm_model_overrides.value or {}
+
+    @cached_property
+    def catalog(self):
+        # 同一轮同步构建共用一份目录，避免每行分别为服务商分区和全局表获取锁。
+        from .models_dev_sync import get_dynamic_models
+
+        return get_dynamic_models()
 
     @cached_property
     def provider_ids(self):
@@ -436,12 +451,19 @@ def model_display_batch():
         _display_batch.reset(token)
 
 
+def _display_catalog():
+    batch = _display_batch.get()
+    if batch is not None:
+        return batch.catalog
+    from .models_dev_sync import get_dynamic_models
+
+    return get_dynamic_models()
+
+
 def _get_dynamic_model_capabilities(model_name: str) -> Optional[Dict[str, Any]]:
     """从 models.dev 动态缓存中查询模型能力，失败返回 None。"""
     try:
-        from .models_dev_sync import get_dynamic_models
-
-        dynamic = get_dynamic_models()
+        dynamic = _display_catalog()
         return dynamic.model_capabilities.get(model_name) or dynamic.model_capabilities.get(model_name.lower())
     except Exception:
         return None
@@ -465,9 +487,7 @@ def _get_partitioned_model_capabilities(model_name: str, provider: str) -> Optio
     （精确 → 小写，与扁平索引同款宽松度）。分区缺失（老缓存）或未命中 → None。
     """
     try:
-        from .models_dev_sync import get_dynamic_models
-
-        dynamic = get_dynamic_models()
+        dynamic = _display_catalog()
         partitioned = getattr(dynamic, "model_capabilities_partitioned", None) or {}
         if not partitioned:
             return None
@@ -507,9 +527,16 @@ def _get_provider_model_caps(name: str, provider: str) -> Dict[str, Any]:
     if not provider:
         return {}
     try:
-        from ...registries.provider_registry import ProviderRegistry
+        batch = _display_batch.get()
+        if batch is not None and provider in batch.providers:
+            pdef = batch.providers[provider]
+        else:
+            from ...registries.provider_registry import ProviderRegistry
 
-        pdef = ProviderRegistry.get_instance().get(provider)
+            pdef = ProviderRegistry.get_instance().get(provider)
+            # 私有网关可能没有插件声明，同一批里也只查询一次。
+            if batch is not None:
+                batch.providers[provider] = pdef
     except Exception:
         return {}
     declared = getattr(pdef, "model_capabilities", None)
@@ -881,6 +908,14 @@ def resolve_model_capabilities(
     model = str(cfg.get("模型名称", "") or "")
     provider = str(provider_name or cfg.get("provider_name", "") or "").strip()
 
+    caps = get_model_capabilities(model, provider) if model else {}
+    # 仅本轮展示目录内，未命中模型表、没有声明的行共享服务商默认值。
+    # 每行仍查模型表。来源追踪、匿名服务商和任何额外配置均走完整解析。
+    batch = _display_batch.get() if provider else None
+    use_defaults = not caps and sources is None and len(cfg) == 2 and "模型名称" in cfg and "provider_name" in cfg
+    if batch is not None and use_defaults and provider in batch.defaults:
+        return batch.defaults[provider].copy()
+
     fields = list(DECLARED_CAPABILITY_KEYS.values())
     out: Dict[str, Any] = {}
     src = sources if sources is not None else None
@@ -901,9 +936,6 @@ def resolve_model_capabilities(
         src[field] = "declared"
 
     # L1：模型能力（动态 models.dev > 硬编码，已在 get_model_capabilities 内归并）
-    caps: Dict[str, Any] = {}
-    if model:
-        caps = get_model_capabilities(model, provider)
     for field in fields:
         if field in out:
             continue
@@ -924,7 +956,6 @@ def resolve_model_capabilities(
     # L3：family 能力（providers 插件按 family 聚合声明）
     if any(src.get(f) is None for f in fields):
         # 未指定服务商时按模型配置推断，不能在不同模型之间共用档案。
-        batch = _display_batch.get() if provider else None
         if batch is not None and provider in batch.profiles:
             profile = batch.profiles[provider]
         else:
@@ -963,6 +994,8 @@ def resolve_model_capabilities(
         # 生效层跟随档位来源：归一由档位声明触发，弹窗来源列与档位一致
         src["thinking_param"] = src.get("reasoning_effort_values") or "declared"
 
+    if batch is not None and use_defaults and provider in batch.profiles:
+        batch.defaults[provider] = out.copy()
     return out
 
 
@@ -986,10 +1019,16 @@ def resolve_capabilities_for_model(
     try:
         # 延迟导入：model_declarations 顶层依赖本模块的六键表，避免循环 import
         from .model_declarations import read_declarations
-        from ...dependencies import base_configuration
 
-        overrides = base_configuration.Settings.llm_model_overrides.value or {}
-        declared = read_declarations(overrides, provider, model)
+        batch = _display_batch.get()
+        if batch is not None:
+            overrides = batch.overrides
+        else:
+            from ...dependencies import base_configuration
+
+            overrides = base_configuration.Settings.llm_model_overrides.value
+        if overrides:
+            declared = read_declarations(overrides, provider, model)
     except Exception:
         declared = {}
     cfg: Dict[str, Any] = {"模型名称": model, "provider_name": provider}

@@ -14,7 +14,6 @@ _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     # 核心卡片（已迁移到 cards/settings/）
     "BaseSettingsCard":   (".cards.settings.base_settings_card", "BaseSettingsCard"),
     "LLMSettingsCard":    (".cards.settings.llm_settings_card", "LLMSettingsCard"),
-    "MemoryCardContent":  (".cards.settings.memory_card", "MemoryCardContent"),
     "ModelConfigCard":    (".cards.settings.model_config_card", "ModelConfigCard"),
     "ProviderEditCard":   (".cards.settings.provider_edit_card", "ProviderEditCard"),
     # 输入区
@@ -61,7 +60,6 @@ __all__ = [
     "ModelConfigCard",
     # 悬浮组件
     "QuestionFloatingWidget",
-    "MemoryCardContent",
     "ProviderEditCard",
     "AttachmentChip",
     "SendableTextEdit",

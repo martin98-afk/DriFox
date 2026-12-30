@@ -96,6 +96,50 @@ def test_adjacent_compact_needs_exact_snapshot_credit(page, monkeypatch, reason)
     assert not view._frames_paused and not control.has_snapshot()
 
 
+@pytest.mark.parametrize(
+    "reason", ["ok", "stale", "budget", "preserve", "unverified", "band", "scale", "stream", "unsettled", "visible"]
+)
+def test_adjacent_reserved_page_parks_before_resizing(page, monkeypatch, reason):
+    view, control, bar = page
+    watch = control._scroll
+    view.move(0, 100 if reason == "visible" else 260)
+    view._retained_handoff = view._retained_frontier = view._incremental_canvas = view._paired_surface = True
+    view._frame_budget = view._sparse_canvas = view._retained_scene = True
+    view._history_frame_verified = reason != "unverified"
+    view._preserve_hidden_frame = reason == "preserve"
+    view._paint_y = int(reason == "band")
+    view._streaming = reason == "stream"
+    view.settled = reason != "unsettled"
+    if reason == "stale":
+        view._image_generation = -1
+    watch._mixed_rows = view._reserve_rows = 320
+    width, height = view._image.width(), view._image.height()
+    image = QImage(width, height * 2, QImage.Format_RGBA8888_Premultiplied)
+    image.setDevicePixelRatio(view.devicePixelRatioF() + (reason == "scale"))
+    image.fill(0xFF112233)
+    image.setPixel(0, height - 1, 0xFF445566)
+    view._image = image
+    expected = image.copy(0, 0, width, height)
+    monkeypatch.setattr(servo_canvas, "_CACHE_BYTES", expected.sizeInBytes() - (reason == "budget"))
+    resizes = []
+    view._resize_page = lambda: resizes.append(view._frames_paused)
+
+    watch._idle.start(90)
+    watch._trim()
+    assert not view._frames_paused and view._image is image
+    watch._idle.stop()
+    watch._settled()
+    assert not hasattr(view, "_reserve_rows")
+    if reason != "ok":
+        assert resizes == [False] and view._image is image and not control.has_snapshot()
+        return
+    assert resizes == [True] and view._frames_paused and control.has_snapshot()
+    assert control not in watch.resident and servo_canvas._SNAPSHOTS[control] < expected.sizeInBytes()
+    bar.setValue(200)
+    watch._settled()
+    assert not view._frames_paused and not control.has_snapshot() and view._image == expected
+
+
 @pytest.mark.parametrize("reason", ["visible", "stream", "chart", "resize", "offscreen", "detach"])
 def test_offscreen_growth_cannot_delay_visible_content(page, reason):
     view, control, bar = page
@@ -439,3 +483,25 @@ def test_new_allocation_schedules_trim_but_cached_scroll_does_not(page, monkeypa
     bar.setValue(0)
     watch._trim()
     assert view._frames_paused
+
+
+def test_scroll_idle_does_not_resize_a_new_handoff_before_its_first_frame(page):
+    from time import monotonic
+    from types import SimpleNamespace
+
+    view, control, _ = page
+    watch = control._scroll
+    view.settled = view._frame_budget = True
+    view._history_frame_verified = False
+    view._reserve_rows = 385
+    cover = SimpleNamespace(_started=monotonic())
+    view._page = SimpleNamespace(_history_cover=cover)
+    resized = []
+    view._resize_page = lambda: resized.append(True)
+    watch._idle.stop()
+    watch._settled()
+    assert not resized and not view._frames_paused and watch._idle.isActive()
+    cover._started -= 1
+    watch._idle.stop()
+    watch._settled()
+    assert resized == [True] and not hasattr(view, "_reserve_rows")

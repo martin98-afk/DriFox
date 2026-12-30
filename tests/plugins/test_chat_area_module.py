@@ -40,7 +40,7 @@ def test_compose_builds_chat_area(fresh_registry, qapp):
     assert host.layout() is not None
 
 
-def test_session_bar_mounts_above_viewport_and_forwards_wheel(qapp):
+def test_session_bar_mounts_above_viewport_and_forwards_wheel(qapp, qtbot):
     from PyQt5.QtCore import QPoint, QPointF, Qt
     from PyQt5.QtGui import QWheelEvent
     from PyQt5.QtWidgets import QVBoxLayout, QWidget
@@ -132,7 +132,7 @@ def test_session_bar_mounts_above_viewport_and_forwards_wheel(qapp):
         False,
     )
     qapp.sendEvent(header, event)
-    assert scrollbar.value() > 0
+    qtbot.waitUntil(lambda: scrollbar.value() > 0, timeout=500)
 
     header.set_welcome_mode(True)
     qapp.processEvents()

@@ -145,6 +145,7 @@ class WebView(QWidget):
     urlChanged = pyqtSignal(QUrl)
     titleChanged = pyqtSignal(str)
     renderProcessTerminated = pyqtSignal(int, int)
+    framePresented = pyqtSignal()
     controlWheel = pyqtSignal(float, float, float)
     popupRequested = pyqtSignal(str)
     diagnosticMessage = pyqtSignal(str, str)
@@ -238,6 +239,7 @@ class WebView(QWidget):
             user_zoom=True,
         )
         if not remote:
+            view._local_ui_wheel = True
             install_web_title_bar(view)
         view._select_style_source = self._select_style_source
         view.setPageZoom(self._zoom)
@@ -255,6 +257,7 @@ class WebView(QWidget):
         view.loadStarted.connect(self.loadStarted)
         view.loadStarted.connect(self._apply_inspector)
         view.loadFinished.connect(self.loadFinished)
+        view.framePresented.connect(self.framePresented)
         view.urlChanged.connect(self.urlChanged)
         view.titleChanged.connect(self.titleChanged)
         view.renderProcessTerminated.connect(self.renderProcessTerminated)
@@ -340,6 +343,7 @@ class WebView(QWidget):
                 old.statusTextChanged.disconnect(self.statusTextChanged)
                 old.faviconChanged.disconnect(self.faviconChanged)
             old.loadFinished.disconnect(self.loadFinished)
+            old.framePresented.disconnect(self.framePresented)
             old.urlChanged.disconnect(self.urlChanged)
             old.titleChanged.disconnect(self.titleChanged)
             old.renderProcessTerminated.disconnect(self.renderProcessTerminated)

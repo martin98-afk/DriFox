@@ -5,7 +5,7 @@ import sys
 import wave
 from array import array
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 from PyQt5.QtWidgets import QApplication, QFileDialog
@@ -32,6 +32,7 @@ def cfg(monkeypatch, tmp_path, qapp):
 
 
 def test_catalog_wav_contents_and_legacy_settings(cfg):
+    assert cfg.llm_notify_sound.defaultValue == "short"
     assert cfg.llm_notify_sound.options == list(sounds.NOTIFICATION_SOUNDS)
     clips = set()
     for key in cfg.llm_notify_sound.options:
@@ -45,9 +46,16 @@ def test_catalog_wav_contents_and_legacy_settings(cfg):
             continue
         with wave.open(str(sounds._SOUND_DIR / f"{key}.wav")) as f:
             assert f.getnchannels() == 1 and f.getsampwidth() == 2
+            assert f.getframerate() == 48000 and f.getcomptype() == "NONE"
             assert 0.1 <= f.getnframes() / f.getframerate() <= 1
             raw = f.readframes(f.getnframes())
-            assert 1500 < max(map(abs, array("h", raw))) < 32767
+            samples = array("h", raw)
+            assert len(samples) == f.getnframes()
+            assert samples[0] == samples[-1] == 0
+            assert 1500 < max(map(abs, samples)) < 16384
+            # 除了瞬时峰值，也要保证整段有足够的能量，避免极短的尖峰掩盖静音。
+            rms = (sum(x * x for x in samples) / len(samples)) ** 0.5
+            assert 750 < rms < 2000, (key, rms)
             assert raw not in clips
             clips.add(raw)
     assert len(clips) >= 8
@@ -56,6 +64,7 @@ def test_catalog_wav_contents_and_legacy_settings(cfg):
 
 
 def test_player_switches_and_cancels_pending_audio(monkeypatch, qapp):
+    monkeypatch.setattr(sounds, "_WINDOWS", False)
     media = pytest.importorskip("PyQt5.QtMultimedia")
     effect = Mock(Ready=2, Error=3)
     effect.status.return_value = 1
@@ -84,6 +93,78 @@ def test_player_switches_and_cancels_pending_audio(monkeypatch, qapp):
     sounds.play_notification_sound("bell")
     loaded()
     assert beep.call_count == 2
+    effect.deleteLater.assert_called_once()
+    effect.status.return_value = 2
+    sounds.play_notification_sound("bell")
+    assert create.call_count == 2
+    assert effect.play.call_count == 2
+    assert beep.call_count == 2
+
+
+@pytest.fixture
+def windows_audio(monkeypatch, qapp):
+    native = SimpleNamespace(PlaySound=Mock(), SND_FILENAME=0x20000, SND_ASYNC=1, SND_NODEFAULT=2)
+    monkeypatch.setitem(sys.modules, "winsound", native)
+    monkeypatch.setattr(sounds, "_WINDOWS", True)
+    monkeypatch.setattr(sounds, "_windows_active", False)
+    monkeypatch.setattr(sounds, "_effect", None)
+    monkeypatch.setattr(sounds, "_pending", False)
+    monkeypatch.setattr(QApplication, "beep", Mock())
+    return native.PlaySound
+
+
+def test_windows_native_all_sounds_and_cancel(windows_audio, monkeypatch, tmp_path):
+    folder = tmp_path / "应用 安装目录"
+    folder.mkdir()
+    original = sounds._SOUND_DIR
+    monkeypatch.setattr(sounds, "_SOUND_DIR", folder)
+    monkeypatch.setitem(sys.modules, "PyQt5.QtMultimedia", None)
+    expected = []
+    for key in sounds.NOTIFICATION_SOUNDS:
+        if key in ("none", "beep"):
+            continue
+        path = folder / f"{key}.wav"
+        path.write_bytes((original / path.name).read_bytes())
+        sounds.play_notification_sound(key)
+        expected.append(call(str(path), 0x20003))
+    sounds.play_notification_sound("none")
+    sounds.play_notification_sound("none")
+    assert windows_audio.call_args_list == [*expected, call(None, 0)]
+    QApplication.beep.assert_not_called()
+    sounds.play_notification_sound("short")
+    sounds.play_notification_sound("beep")
+    windows_audio.assert_called_with(None, 0)
+    QApplication.beep.assert_called_once()
+
+
+def test_windows_native_failure_retries_same_file_and_cancels_stale_qt(windows_audio, monkeypatch):
+    media = pytest.importorskip("PyQt5.QtMultimedia")
+    effect = Mock(Ready=2, Error=3)
+    effect.status.return_value = 2
+    monkeypatch.setattr(media, "QSoundEffect", Mock(return_value=effect))
+    sounds.play_notification_sound("short")
+    windows_audio.side_effect = [RuntimeError("busy"), None, OSError("device changed"), None]
+    sounds.play_notification_sound("bass")
+    windows_audio.assert_called_with(None, 0)
+    assert effect.setSource.call_args.args[0].toLocalFile() == (sounds._SOUND_DIR / "bass.wav").as_posix()
+    effect.play.assert_called_once()
+
+    effect.status.return_value = 1
+    sounds.play_notification_sound("glass")
+    assert sounds._pending
+    sounds.play_notification_sound("bubble")
+    effect.status.return_value = 2
+    effect.statusChanged.connect.call_args.args[0]()
+    effect.play.assert_called_once()
+    QApplication.beep.assert_not_called()
+
+
+def test_windows_missing_backends_do_not_break_notification(windows_audio, monkeypatch):
+    monkeypatch.setitem(sys.modules, "winsound", None)
+    monkeypatch.setitem(sys.modules, "PyQt5.QtMultimedia", None)
+    sounds.play_notification_sound("wood")
+    sounds.play_notification_sound("none")
+    QApplication.beep.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -215,6 +296,30 @@ def test_unsupported_options_and_cancel_are_not_saved(cfg, monkeypatch):
     assert cfg.auto_start.value and json.loads(cfg.file.read_bytes())["General"]["AutoStart"]
 
 
+def test_visual_preference_persists_and_refreshes_open_sessions(cfg, monkeypatch):
+    from plugins.conversation_engine.core.conversation.backend import ChatBackend
+
+    sessions = {key: SimpleNamespace(system_prompt="old", _system_prompt_agent="build") for key in ("a", "b")}
+    backend = SimpleNamespace(session_manager=SimpleNamespace(sessions=sessions))
+    monkeypatch.setattr(ChatBackend, "active_instances", lambda: (backend,))
+    card = LLMSettingsCard.__new__(LLMSettingsCard)
+    card.cfg = cfg
+    card.commonWebSection = Mock()
+    item = cfg.llm_visual_preference
+    assert item.defaultValue is True and card._common_values()["visual_preference"] is True
+    card._write_common_value("visual_preference", "false")
+    assert item.value is False and json.loads(cfg.file.read_bytes())["LLM"]["VisualPreference"] is False
+    assert all(not s.system_prompt and not s._system_prompt_agent for s in sessions.values())
+    item.value = True
+    cfg.load()
+    assert card._common_values()["visual_preference"] is False
+    sessions["a"].system_prompt = "text"
+    card._write_common_value("visual_preference", "false")
+    assert sessions["a"].system_prompt == "text"
+    card._write_common_value("visual_preference", "true")
+    assert item.value is True and not sessions["a"].system_prompt
+
+
 def test_existing_cards_follow_switch_without_viewer_replacement(cfg, qtbot):
     from plugins.qt_frontend.widgets.message_card import MessageCard
 
@@ -259,7 +364,9 @@ def test_servo_common_settings_write_preview_and_reopen(qtbot, cfg, monkeypatch)
         qtbot.waitUntil(lambda: bool(results), timeout=5000)
         return results[0]
 
-    assert js("return document.querySelectorAll('button.switch').length") == 8
+    visual_checked = """return document.querySelector('[data-key="visual_preference"]').getAttribute('aria-checked')"""
+    assert js(visual_checked) == "true"
+    assert js("return document.querySelectorAll('button.switch').length") == 9
     if sys.platform != "win32":
         assert js("return document.querySelectorAll('button.switch:disabled').length") == 2
     for key in (
@@ -268,6 +375,7 @@ def test_servo_common_settings_write_preview_and_reopen(qtbot, cfg, monkeypatch)
         "crash_notify",
         "single_instance",
         "message_identity",
+        "visual_preference",
         "qt_renderer",
     ):
         item = getattr(cfg, card._COMMON_ITEMS[key])
@@ -296,10 +404,14 @@ def test_servo_common_settings_write_preview_and_reopen(qtbot, cfg, monkeypatch)
     for attr in card._COMMON_ITEMS.values():
         item = getattr(cfg, attr)
         assert on_disk[item.group][item.name] == item.value
+    assert js(visual_checked) == "false"
+    cfg.llm_visual_preference.value = True
+    qtbot.waitUntil(lambda: js(visual_checked) == "true")
     cfg.llm_agent_runtime.value = "builtin"
     cfg.llm_notify_sound.value = "none"
     qtbot.waitUntil(lambda: js("""return document.querySelector('[data-action="preview_notify_sound"]').disabled"""))
     cfg.load()
+    qtbot.waitUntil(lambda: js(visual_checked) == "false")
     qtbot.waitUntil(
         lambda: js("""return document.querySelector('[data-key="notify_sound"] .select').textContent""") == "木敲"
     )

@@ -17,8 +17,11 @@
 import importlib.util
 import os
 import sys
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
 from PyQt5.QtCore import QItemSelectionModel
 from PyQt5.QtWidgets import QApplication
 
@@ -55,17 +58,101 @@ cards_mod = _load_module("file_tree_state_ui.cards", _PLUGIN_UI / "cards.py")
 
 FileTreeCard = cards_mod.FileTreeCard
 _same_path = cards_mod._same_path
+_scan_dir = scanner_mod.scan_directory
 
 
-def _scan_dir(d):
-    """同步扫描目录（与 _TreeScanner.scan 相同逻辑）"""
-    entries = []
-    with os.scandir(d) as it:
-        for entry in sorted(it, key=lambda e: (not e.is_dir(), e.name.lower())):
-            if not scanner_mod._should_show(entry.name, entry.is_dir()):
-                continue
-            entries.append(scanner_mod._DirEntry(name=entry.name, path=entry.path, is_dir=entry.is_dir()))
-    return entries
+def _worker_result(directory):
+    scanner = scanner_mod._TreeScanner(str(directory))
+    results, errors = [], []
+    scanner.finished.connect(results.append)
+    scanner.error.connect(errors.append)
+    scanner.scan()
+    return results, errors
+
+
+class TestDirectoryScan:
+    def test_only_visible_entries_sorted_and_type_checked_once(self, monkeypatch, tmp_path):
+        checked, sorted_names = [], []
+
+        class Name(str):
+            def lower(self):
+                sorted_names.append(self)
+                return super().lower()
+
+        def entry(name, folder=False):
+            def is_dir():
+                checked.append(name)
+                return folder
+
+            return SimpleNamespace(name=Name(name), path=str(tmp_path / name), is_dir=is_dir)
+
+        entries = [
+            entry("z.txt"),
+            entry("Zebra", True),
+            entry(".git", True),
+            entry("a.txt"),
+            entry("A.txt"),
+            entry(".secret"),
+            entry(".config", True),
+            entry("Thumbs.db"),
+        ]
+        monkeypatch.setattr(scanner_mod, "os", SimpleNamespace(path=os.path, scandir=lambda d: nullcontext(entries)))
+        expected = [(".config", True), ("Zebra", True), ("a.txt", False), ("A.txt", False), ("z.txt", False)]
+        sync = _scan_dir(str(tmp_path))
+        results, errors = _worker_result(tmp_path)
+        assert not errors and len(results) == 1
+        for items in (sync, results[0]):
+            assert [(e.name, e.is_dir) for e in items] == expected
+        assert checked == [e.name for e in entries] * 2
+        assert sorted(sorted_names) == sorted([name for name, _ in expected] * 2)
+
+    def test_symlink_types_and_paths(self, tmp_path):
+        folder = tmp_path / "folder"
+        folder.mkdir()
+        target = tmp_path / "file"
+        target.touch()
+        try:
+            (tmp_path / "zdir").symlink_to(folder, target_is_directory=True)
+            (tmp_path / "afile").symlink_to(target)
+            (tmp_path / "broken").symlink_to(tmp_path / "missing")
+        except OSError as exc:
+            pytest.skip(f"无法创建软链接: {exc}")
+        expected = [("folder", True), ("zdir", True), ("afile", False), ("broken", False), ("file", False)]
+        results, errors = _worker_result(tmp_path)
+        assert not errors and len(results) == 1
+        for items in (_scan_dir(str(tmp_path)), results[0]):
+            assert [(e.path, e.is_dir) for e in items] == [(str(tmp_path / name), is_dir) for name, is_dir in expected]
+
+    def test_unavailable_entry_path_skips_only_that_item(self, monkeypatch, tmp_path):
+        class Missing:
+            name = "gone"
+
+            def is_dir(self):
+                return False
+
+            @property
+            def path(self):
+                raise FileNotFoundError(self.name)
+
+        entries = [Missing(), SimpleNamespace(name="ok", path="/ok", is_dir=lambda: False)]
+        monkeypatch.setattr(scanner_mod, "os", SimpleNamespace(path=os.path, scandir=lambda d: nullcontext(entries)))
+        results, errors = _worker_result(tmp_path)
+        assert not errors and len(results) == 1
+        for items in (_scan_dir(str(tmp_path)), results[0]):
+            assert [e.name for e in items] == ["ok"]
+
+    def test_type_failure_does_not_publish_partial_results(self, monkeypatch, tmp_path):
+        def denied():
+            raise PermissionError("type unavailable")
+
+        entries = [
+            SimpleNamespace(name="ok", path="/ok", is_dir=lambda: False),
+            SimpleNamespace(name="bad", path="/bad", is_dir=denied),
+        ]
+        monkeypatch.setattr(scanner_mod, "os", SimpleNamespace(path=os.path, scandir=lambda d: nullcontext(entries)))
+        assert _scan_dir(str(tmp_path)) == []
+        results, errors = _worker_result(tmp_path)
+        assert not results and len(errors) == 1 and "type unavailable" in errors[0]
 
 
 # ── 同步桩：替换 QThread / _TreeScanner，规避无头环境 QThread 崩溃 ──
@@ -150,7 +237,6 @@ class TestSamePath:
 
     def test_case_insensitive_on_windows(self, monkeypatch):
         import ntpath
-        from types import SimpleNamespace
 
         # 在非 Windows 平台也执行 Windows 路径规则，不改变全局 os.path。
         monkeypatch.setattr(cards_mod, "os", SimpleNamespace(path=ntpath))
@@ -225,6 +311,29 @@ class TestRootRefreshKeepsState:
 
 class TestProjectSwitchRestoresState:
     """换项目（真 reset）→ 切回：按项目根缓存的视图状态还原"""
+
+    def test_multiple_branches_restore_parent_first(self, tmp_path, monkeypatch):
+        paths = [tmp_path / "a", tmp_path / "b", tmp_path / "a" / "z", tmp_path / "b" / "c"]
+        for path in paths:
+            path.mkdir()
+            (path / "file.txt").touch()
+        card = _make_card(tmp_path, monkeypatch)
+        try:
+            card._async_load_tree()
+            for path in paths:
+                card._source_model.populate_children(str(path), _scan_dir(str(path)))
+                _expand(card, str(path))
+            state = card._snapshot_view_state()
+            expected = list(map(str, paths))
+            assert state["expanded"] == expected
+            card._tree_view.collapseAll()
+            card._restore_view_state(state)
+            assert not card._pending_expand
+            assert _expanded_paths(card) == state["expanded"] == expected
+        finally:
+            card._cleanup_worker()
+            card.deleteLater()
+            QApplication.processEvents()
 
     def test_switch_back_restores_expansion(self, tmp_path, monkeypatch):
         root_a = tmp_path / "projA"

@@ -13,8 +13,7 @@
   `icons/light/scroll_to_bottom.svg`（浅色主题，`#333333`），由
   `generate_icon_qrc.py` 自动生成浅色变体，qrc 编译进 `plugins/foundation/utils/icons_*.py`。
   加载顺序见 `_load_theme_icon()`：qrc → 源码树文件 → 内联 SVG 按主题着色（兜底）。
-- 定位锚点是 `chat_scroll_area`（不是 host）：它天然位于 top/bottom 卡容器之间，
-  底边正好是「对话区结束、输入区开始」的位置，不需要去推算输入框高度。
+- 以滚动区的实际阅读范围为锚点，避开底部输入框及补全、状态卡片。
 - 事件过滤父级与锚点的 Resize/Move/Show 来重定位，不引入额外定时器。
 """
 
@@ -225,6 +224,7 @@ class ScrollToBottomButton(QPushButton):
     def paintEvent(self, a0):
         super().paintEvent(a0)
         progress = self._hover.progress
+        # 只要有阅读进度就绘制圆弧；悬停只改变高亮。
         if not self._position and progress <= 0 and not self.isDown():
             return
         painter = QPainter(self)
@@ -262,8 +262,9 @@ class ScrollToBottomButton(QPushButton):
             return
         try:
             geo = anchor.geometry()
-            x = geo.right() - self.width() - _MARGIN_RIGHT
-            y = geo.bottom() - self.height() - _MARGIN_BOTTOM
+            view = getattr(self.parentWidget(), "_chat_viewport", None)
+            x = geo.right() - self.width() - (11 if view else _MARGIN_RIGHT)
+            y = geo.bottom() - getattr(view, "bottom", 0) - self.height() - (9 if view else _MARGIN_BOTTOM)
             self.move(max(0, x), max(0, y))
             self.raise_()
         except RuntimeError:

@@ -1,6 +1,7 @@
 """用真实宿主验证 Qt 输入、表单回执、Web API 和帧传输。"""
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 import select
 import socket
 import sys
@@ -122,7 +123,7 @@ def test_form_control_roundtrip(page, qtbot, tmp_path, kind):
         path.touch()
         dialog.setDirectory(str(tmp_path))
         dialog.findChild(QLineEdit, "fileNameEdit").setText(path.name)
-        qtbot.waitUntil(lambda: dialog.selectedFiles() == [str(path)])
+        qtbot.waitUntil(lambda: [Path(name) for name in dialog.selectedFiles()] == [path])
         dialog.accept()
         script, expected = "target.files[0]?.name", path.name
     qtbot.waitUntil(lambda: evaluate(page, qtbot, script) == expected)

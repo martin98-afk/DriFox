@@ -252,9 +252,10 @@ def test_denial_cannot_be_upgraded_to_lease():
     assert not grant.approve(grant.identity, "call", "read", "target", "target")
 
 
-def test_consumer_hints_disappear_when_service_is_revoked(services, monkeypatch):
+def test_consumer_hints_disappear_when_service_is_revoked(services, monkeypatch, optional_trace_ui):
     driver, pool, _, unload, _ = services
-    from plugins.agent_trace.ui.trace_card import _fox_status
+    if optional_trace_ui:
+        _fox_status = importlib.import_module("agent-trace.ui.trace_card")._fox_status
 
     team = importlib.import_module("plugins.system-team.ui.drawer")
     subagent = importlib.import_module("plugins.system-subagent.ui.session_card")
@@ -262,12 +263,14 @@ def test_consumer_hints_disappear_when_service_is_revoked(services, monkeypatch)
     driver.run(make_turn("s"))
     grant = driver.delegate("s", "task", "role", set())
     driver.run_child(make_turn("s", task="task"), grant)
-    assert "Fox" in _fox_status("s")
+    if optional_trace_ui:
+        assert "Fox" in _fox_status("s")
     assert "Fox" in team._member_detail(team._permission_reader(), "s")
     assert "delegation_end" in subagent._runtime_hint("s", "task")
     assert not subagent._runtime_hint("other", "task")
     unload()
-    assert not _fox_status("s")
+    if optional_trace_ui:
+        assert not _fox_status("s")
     assert not team._member_detail(team._permission_reader(), "s")
     assert not subagent._runtime_hint("s", "task")
 

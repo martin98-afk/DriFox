@@ -283,7 +283,7 @@
       },
       "model.set": {
         "level": "high",
-        "summary": "设置窗口的供应商与模型（只改窗口实例态，不写全局默认；可按 window_id 定向指定窗口）",
+        "summary": "设置供应商与模型（可按 window_id 和 session_id 指定会话，不写全局默认）",
         "surfaces": [
           "ui"
         ]
@@ -504,6 +504,13 @@
         ],
         "level": "medium",
         "summary": "写库式持久化项目工作目录（project_workdir 表，与 workdir.write 的会话内切换互补）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "project.workspace_dialog": {
+        "level": "medium",
+        "summary": "弹出当前项目的工作区设置，由用户选择并确认文件夹，不允许插件指定路径或更改项目名",
         "surfaces": [
           "ui"
         ]
@@ -760,7 +767,7 @@
       },
       "session.list": {
         "level": "medium",
-        "summary": "历史会话列表与元数据",
+        "summary": "会话列表与元数据，支持按窗口仅读取打开会话的标题、项目与模型",
         "surfaces": [
           "ui"
         ]
@@ -795,7 +802,7 @@
       },
       "session.read": {
         "level": "medium",
-        "summary": "当前 session_id 与消息列表（可按 window_id 定向到指定窗口）",
+        "summary": "会话消息与状态（UI 可按 window_id 和 session_id 只读运行状态与实时正文）",
         "surfaces": [
           "tool",
           "ui"
@@ -846,8 +853,9 @@
       "session.thread": {
         "level": "high",
         "style": "value",
-        "summary": "创建后台普通会话，读取本会话派发目标的状态与正文并订阅状态变化",
+        "summary": "创建独立后台会话，工具端读取委派结果，UI 端可在后台恢复个人会话",
         "surfaces": [
+          "ui",
           "tool"
         ]
       },
@@ -1199,6 +1207,16 @@
         ],
         "level": "medium",
         "summary": "将当前插件的回调投递到 Qt 主线程",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "ui.provider.connect_local": {
+        "flags": [
+          "guard"
+        ],
+        "level": "high",
+        "summary": "为插件自身注册的本机服务商同步聊天模型，不覆盖手动连接或切换已有选择",
         "surfaces": [
           "ui"
         ]

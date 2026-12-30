@@ -8,11 +8,17 @@
 import copy
 import hashlib
 from collections import OrderedDict
+from compression import zstd
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from datetime import datetime
+from math import copysign
 from pathlib import Path
-from threading import RLock, Thread
-from typing import Any, Dict, List, Optional, Tuple
+from sys import getsizeof
+from threading import RLock, Thread, current_thread, main_thread
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
+import orjson
 from loguru import logger
 
 from . import message_log
@@ -39,6 +45,10 @@ _DIGEST_SNAPSHOT_SESSIONS = 2
 _DIGEST_SNAPSHOT_BYTES = 8 * 1024 * 1024
 _DIGEST_SNAPSHOT_ITEM_BYTES = 256 * 1024
 _EXTRAS_BASELINE_SESSIONS = 32
+# 长会话之间再按摘要数量淘汰，避免 32 份历史均达到数万条。当前写入的会话优先。
+_BASELINE_DIGEST_LIMIT = 65536
+_SNAPSHOT_ITEMS = 128
+_PACK_AS_BYTES = object()
 # 剥离哨兵：轻量消息携带的绝对索引（int）。渲染/轨迹懒读据此定位 extras 行；
 # 老消息与保活窗内消息无哨兵 → 字段本就在消息里，无需查表。
 OFFLOAD_IDX_FIELD = "_x_idx"
@@ -320,36 +330,79 @@ def _light_msg_fingerprint(msg: Any) -> tuple:
     ))
 
 
-def _persist_inline_image(url: str, out_dir: Path, saved: dict[tuple[str, bytes], str]) -> tuple[str, str]:
-    """临时解码缓冲只存活一张图，成功发布后仅缓存文件名。"""
-    import base64
+# 只记编码内容到原图文件名的映射，跨会话复用时仍逐次检查目标路径。
+_IMAGE_STEMS: OrderedDict[bytes, str] = OrderedDict()
+_IMAGE_STEMS_LOCK = RLock()
+
+
+def _image_extension(meta: str) -> str:
+    return ".png" if "png" in meta else (".jpg" if "jpeg" in meta or "jpg" in meta else ".bin")
+
+
+def _publish_image_chunks(chunks, out_dir: Path, ext: str) -> str:
+    """原图与内嵌图共用相同的文件名与原子发布步骤。"""
     import os
     import tempfile
 
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=out_dir, suffix=".tmp", delete_on_close=False) as tmp:
+        digest = hashlib.sha1()
+        for chunk in chunks:
+            digest.update(chunk)
+            tmp.write(chunk)
+        stem = digest.hexdigest()[:16]
+        target = out_dir / (stem + ext)
+        if not target.exists():
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            tmp.close()
+            os.replace(tmp.name, target)
+    return stem
+
+
+def persist_image_chunks(chunks, mime: str, session_id: str, root_dir) -> dict:
+    """直接保存无需转码的本地附件。读取和发送尺寸策略由调用方决定。"""
+    out_dir = Path(root_dir) / "screenshots" / "persisted" / session_id
+    meta = mime + ";base64"
+    ext = _image_extension(meta)
+    name = _publish_image_chunks(chunks, out_dir, ext) + ext
+    return {"type": "image_ref", "image_ref": {"file": name, "meta": meta, "session_id": session_id}}
+
+
+def _persist_inline_image(url: str, out_dir: Path, saved: dict[tuple[str, bytes], str]) -> tuple[str, str]:
+    """流式写入并计算旧版文件名，不保留原图和编码副本。"""
+    from ..utils.image_utils import _decoded_digest, iter_decoded_image
+
     header_end = url.index(",")
     meta = url[5:header_end]
-    payload = url[header_end + 1 :].encode("ascii")
-    key = (meta, hashlib.sha256(payload).digest())
-    name = saved.get(key)
-    if name is None:
-        raw = base64.b64decode(payload)
-        del payload
-        ext = ".png" if "png" in meta else (".jpg" if "jpeg" in meta or "jpg" in meta else ".bin")
-        name = hashlib.sha1(raw).hexdigest()[:16] + ext
-        target = out_dir / name
-        if not target.exists():
-            out_dir.mkdir(parents=True, exist_ok=True)
-            # 每个写入者独占临时文件，并发保存相同截图也只发布完整内容。
-            tmp = tempfile.NamedTemporaryFile(dir=out_dir, suffix=".tmp", delete=False)
-            try:
-                with tmp:
-                    tmp.write(raw)
-                    tmp.flush()
-                    os.fsync(tmp.fileno())
-                os.replace(tmp.name, target)
-            finally:
-                Path(tmp.name).unlink(missing_ok=True)
-        saved[key] = name
+    offset = header_end + 1
+    digest = hashlib.sha256()
+    step = 128 * 1024
+    for start in range(offset, len(url), step):
+        digest.update(url[start : start + step].encode("ascii"))
+    fingerprint = digest.digest()
+    key = (meta, fingerprint)
+    if key in saved:
+        return saved[key], meta
+    ext = _image_extension(meta)
+    with _IMAGE_STEMS_LOCK:
+        stem = _IMAGE_STEMS.get(fingerprint)
+        if stem:
+            _IMAGE_STEMS.move_to_end(fingerprint)
+    if not stem or not (out_dir / (stem + ext)).exists():
+        try:
+            stem = _publish_image_chunks(iter_decoded_image(url, offset), out_dir, ext)
+        except OSError:
+            # 旧会话目录可能只读，已有文件仍可引用。
+            stem = stem or _decoded_digest(url, offset)
+            if not (out_dir / (stem + ext)).exists():
+                raise
+        with _IMAGE_STEMS_LOCK:
+            _IMAGE_STEMS[fingerprint] = stem
+            if len(_IMAGE_STEMS) > 256:
+                _IMAGE_STEMS.popitem(last=False)
+    name = stem + ext
+    saved[key] = name
     return name, meta
 
 
@@ -417,6 +470,7 @@ def _has_inline_data_image_blocks(messages: List[Any]) -> bool:
 # 上限 ≈20MB，防长会话多图常驻。
 _REVIVE_CACHE: "OrderedDict[tuple, str]" = OrderedDict()
 _REVIVE_CACHE_MAX = 4
+_REVIVE_CACHE_BYTES = 20 * 1024 * 1024
 _REVIVE_CACHE_LOCK = RLock()
 # 发送前图片总量预算（data URI 字符数）：多图长会话 revive 后 base64 膨胀
 # 可把请求体推过服务商字节上限（OpenCode Go 64 MiB → 413）。48 MiB 给文本/
@@ -437,15 +491,13 @@ def revive_vision_image_refs(messages: List[Any], root_dir=None, max_total_bytes
     因此调用方无需知道会话上下文（chat_worker / gateway 读侧均可直用）。
 
     - 读 ``<root_dir>/screenshots/persisted/<session_id>/<file>`` → base64 data URI
-    - >5MB 的 data URI 走 ``plugins.session_storage.utils.image_utils.compress_data_uri`` 压缩
+    - 编码后超过 5 MiB 的图片先压缩再编码，避免完整原图在字符串与字节间往返
     - 文件缺失/IO 失败 → 替换为 text 占位块（不抛错）
     - ``max_total_bytes`` 非空（发送侧预算）：按消息从新到旧累计内嵌 data URI
       字节数，超出预算的较早图片降级为「图片已省略」文本占位（不读盘/不编码），
       最新一张始终保留；消息里已有的 data:image 块同样计入预算。不传该参数
       保持原有全量恢复语义（读侧 / 序列化出口）。
     """
-    import base64 as _base64
-
     if root_dir is None:
         from ..dependencies import base_paths
 
@@ -453,10 +505,11 @@ def revive_vision_image_refs(messages: List[Any], root_dir=None, max_total_bytes
     base_dir = Path(root_dir) / "screenshots" / "persisted"
     # 同一次 revive 调用内按 (session_id, file, mime) 复用编码结果；失败/空
     # 结果分支不缓存保持逐块重试语义；同一 ref 的编码结果确定性，重复编码纯浪费。
-    encode_cache: Dict[tuple, str] = {}
+    # 剩余预算只会减少。已超预算的引用仅记 None，避免整批被省略的图片驻留至发送准备结束。
+    encode_cache: dict[tuple, str | None] = {}
 
-    def _revive_ref(block: Dict[str, Any]) -> Tuple[str, str]:
-        """单个 image_ref 块 → (data_uri, 文件名)；失败/缺失返回 ("", 文件名)。"""
+    def _revive_ref(block: Dict[str, Any], remaining: int | None = None) -> tuple[str | None, str]:
+        """返回 data URI 与文件名。空串表示失效，None 表示超预算。"""
         ref = block.get("image_ref") or {}
         fname = str(ref.get("file") or "")
         sid = str(ref.get("session_id") or "")
@@ -464,37 +517,36 @@ def revive_vision_image_refs(messages: List[Any], root_dir=None, max_total_bytes
         try:
             cache_key = (sid, fname, str(ref.get("meta") or "image/png").split(";")[0])
             if cache_key in encode_cache:
-                data_uri = encode_cache.get(cache_key) or ""
+                data_uri = encode_cache[cache_key]
             else:
                 fpath = base_dir / sid / fname
-                if fname and fpath.exists():
-                    # 跨调用缓存：mtime+size 变了自动 miss（文件被替换即重编）
-                    try:
-                        _st = fpath.stat()
-                        rkey = (sid, fname, _st.st_mtime_ns, _st.st_size)
-                    except OSError:
-                        rkey = None
-                    if rkey is not None:
-                        with _REVIVE_CACHE_LOCK:
-                            cached = _REVIVE_CACHE.get(rkey)
-                            if cached is not None:
-                                _REVIVE_CACHE.move_to_end(rkey)
-                                data_uri = cached
+                if fname:
+                    # 一次 stat 同时检查存在性和版本，隔离不同目录与 MIME。
+                    stat = fpath.stat()
+                    rkey = (str(fpath.absolute()), cache_key[2], stat.st_mtime_ns, stat.st_size)
+                    with _REVIVE_CACHE_LOCK:
+                        cached = _REVIVE_CACHE.get(rkey)
+                        if cached is not None:
+                            _REVIVE_CACHE.move_to_end(rkey)
+                            data_uri = cached
                     if not data_uri:
-                        raw = fpath.read_bytes()
-                        mime = cache_key[2]
-                        b64 = _base64.b64encode(raw).decode("ascii")
-                        data_uri = f"data:{mime};base64,{b64}"
                         from ..utils import image_utils
 
-                        data_uri = image_utils.compress_data_uri(data_uri)
-                        if rkey is not None:
+                        data_uri = image_utils.persisted_image_uri(fpath, cache_key[2])
+                        # 超大图仍完整返回，压缩失败时也不让原图长期占满缓存。
+                        if getsizeof(data_uri) <= _REVIVE_CACHE_BYTES:
                             with _REVIVE_CACHE_LOCK:
                                 _REVIVE_CACHE[rkey] = data_uri
-                                while len(_REVIVE_CACHE) > _REVIVE_CACHE_MAX:
+                                _REVIVE_CACHE.move_to_end(rkey)
+                                while (
+                                    len(_REVIVE_CACHE) > _REVIVE_CACHE_MAX
+                                    or sum(map(getsizeof, _REVIVE_CACHE.values())) > _REVIVE_CACHE_BYTES
+                                ):
                                     _REVIVE_CACHE.popitem(last=False)
-                if data_uri:
-                    encode_cache[cache_key] = data_uri
+            if data_uri:
+                if remaining is not None and len(data_uri) > remaining:
+                    data_uri = None
+                encode_cache[cache_key] = data_uri
         except OSError:
             data_uri = ""
         except Exception:  # noqa: BLE001 — 解码失败降级占位
@@ -541,15 +593,15 @@ def revive_vision_image_refs(messages: List[Any], root_dir=None, max_total_bytes
                 if kept_any and total >= max_total_bytes:
                     content[bi] = {"type": "text", "text": _omitted_image_placeholder(fname)}
                     continue
-                data_uri, fname = _revive_ref(block)
+                data_uri, fname = _revive_ref(block, max_total_bytes - total if kept_any else None)
+                if data_uri is None:
+                    content[bi] = {"type": "text", "text": _omitted_image_placeholder(fname)}
+                    continue
                 if not data_uri:
                     content[bi] = {
                         "type": "text",
                         "text": f"[图片已失效：{_ref_basename(fname or 'unknown')}]",
                     }
-                    continue
-                if kept_any and total + len(data_uri) > max_total_bytes:
-                    content[bi] = {"type": "text", "text": _omitted_image_placeholder(fname)}
                     continue
                 total += len(data_uri)
                 kept_any = True
@@ -735,22 +787,116 @@ def extract_last_user_ts_from_log(conn, session_id: str, head: int) -> str:
     return ""
 
 
+class _SnapshotNumber:
+    """字典快照用 JSON 数字语义比较，区分 True、1、1.0 和正负零。"""
+
+    __slots__ = ("value",)
+
+    def __init__(self, value):
+        self.value = value
+
+    def __eq__(self, other):
+        value = self.value
+        if value is other:
+            return True
+        if type(value) is not type(other) or value != other:
+            return False
+        return type(value) is not float or value != 0.0 or copysign(1, value) == copysign(1, other)
+
+
+_SNAPSHOT_TRUE = _SnapshotNumber(True)
+_SNAPSHOT_FALSE = _SnapshotNumber(False)
+
+
+class _PackedSnapshot(NamedTuple):
+    """大对象快照。轻量正文与完整消息分开判等，预算仍按原始 JSON 字节计算。"""
+
+    payload: bytes
+    compressed: bool = False
+    light: bool = False
+
+    @property
+    def raw(self) -> bytes:
+        return zstd.decompress(self.payload) if self.compressed else self.payload
+
+
+def _snapshot_bytes(raw: bytes, *, light: bool = False) -> bytes | _PackedSnapshot:
+    # 大工具结果常有重复的键、路径和代码。压缩收益有限时保留原字节，避免每次保存都解压。
+    if len(raw) >= 16 * 1024:
+        packed = zstd.compress(raw, 1)
+        if len(packed) <= len(raw) // 2:
+            return _PackedSnapshot(packed, compressed=True, light=light)
+    compact = memoryview(raw).tobytes()
+    return compact if light else _PackedSnapshot(compact)
+
+
+def _light_snapshot(value) -> bool:
+    return isinstance(value, bytes) or (isinstance(value, _PackedSnapshot) and value.light)
+
+
+def _clone_snapshot(value: Any, room: list[int]) -> Any:
+    """复制可变容器，复用不可变纯量。复杂对象超出预算时改存紧凑字节。"""
+    kind = type(value)
+    if kind is not dict and kind is not list:
+        return copy.deepcopy(value)
+    room[0] -= len(value) + 1
+    if room[0] < 0:
+        return _PACK_AS_BYTES
+    result = value.copy()
+    for key, item in (value.items() if kind is dict else enumerate(value)):
+        child = type(item)
+        if child is str or item is None:
+            continue
+        if child is bool:
+            result[key] = _SNAPSHOT_TRUE if item else _SNAPSHOT_FALSE
+        elif child is int or child is float:
+            result[key] = _SnapshotNumber(item)
+        else:
+            cloned = _clone_snapshot(item, room)
+            if cloned is _PACK_AS_BYTES:
+                return _PACK_AS_BYTES
+            result[key] = cloned
+    return result
+
+
+class _BranchWrite(NamedTuple):
+    snapshots: list
+    keys: list[bytes]
+    sizes: list[int]
+    packed: dict[bytes, tuple[bytes, bytes | None]]
+
+
+def _large_search_input(messages: list) -> bool:
+    """只看正文长度，避免在界面线程提前拼接、转换或编码整份输入。"""
+    remaining = 256 * 1024
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, str):
+            remaining -= len(content)
+            if remaining <= 0:
+                return True
+    return False
+
+
 class SessionRepository:
     """会话数据仓储，处理会话的 CRUD 操作"""
 
     TABLE_NAME = "sessions"
     DB_FILENAME = "sessions.db"
 
-    def __init__(self, db_manager):
+    def __init__(self, db_manager, *, schedule_index=None):
         """
         Args:
             db_manager: DatabaseManager 实例
         """
         self._db = db_manager
+        self._schedule_index = schedule_index
+        self._branch_write: ContextVar[_BranchWrite | None] = ContextVar("branch_write", default=None)
         # 已提交版本和对象引用。事务内核对版本，重启和淘汰后可由日志重建。
         self._content_hash_cache: OrderedDict[str, tuple] = OrderedDict()
-        # 完整消息存独立副本，轻量消息只存核对过的正文 bytes，None 为未缓存。
-        # 两种表示不可互相命中，否则去掉引用的普通消息可能重新带上旧扩展字段。
+        self._baseline_version: tuple | None = None
+        # 完整消息存独立副本或 _PackedSnapshot，轻量消息只存已核对的正文 bytes，None 为未缓存。
+        # 两类快照不可互相命中，否则去掉引用的普通消息可能重新带上旧扩展字段。
         self._digest_snapshot: OrderedDict[str, tuple[list, list[bytes], list[int]]] = OrderedDict()
         # RLock 而非 Lock：get() 可能在持锁状态下再次访问缓存。
         self._cache_lock = RLock()
@@ -890,6 +1036,7 @@ class SessionRepository:
                 ok = self._save_locked(session, sid)
             except Exception as e:
                 self._content_hash_cache.pop(sid, None)
+                self._digest_snapshot.pop(sid, None)
                 logger.error(f"[SessionRepository] 会话事务回滚 {sid}: {e}")
                 return False
         if ok:
@@ -906,12 +1053,30 @@ class SessionRepository:
         conn = self._db._conn
         reused: dict[int, bytes | None] = {}
         old, digests, _ = self._digest_snapshot.get(session_id, ([], [], []))
-        for key, body in message_log.light_bodies(conn, session_id, list(pending), len(messages)):
+        # 同一批轻量消息再次提交时，只需确认引用仍然存在，避免从 SQLite 取回全部正文。
+        if (
+            len(pending) >= 32
+            and len(messages) <= 4 * len(pending)
+            and all(
+                (i := indices[0]) < len(old) and digests[i] == key and _light_snapshot(old[i])
+                for key, indices in pending.items()
+            )
+            and message_log.light_keys_present(conn, session_id, pending)
+        ):
+            rows = ((key, None) for key in list(pending))
+        else:
+            rows = message_log.light_bodies(conn, session_id, list(pending), len(messages))
+        for key, body in rows:
             # 查询仍须确认对象存在。相同摘要的正文不可变，复用已校验的字节可省去反复解压。
             indices = pending.pop(key)
             first = indices[0]
             previous = old[first] if first < len(old) and digests[first] == key else None
-            original = previous if isinstance(previous, bytes) else message_log.canonical_bytes(deserialize(body))
+            if isinstance(previous, bytes):
+                original = previous
+            elif isinstance(previous, _PackedSnapshot) and previous.light:
+                original = previous.raw
+            else:
+                original = message_log.canonical_bytes(deserialize(body))
             extra = None
             for index in indices:
                 msg = messages[index]
@@ -933,27 +1098,43 @@ class SessionRepository:
         return reused
 
     def _prepare_messages(self, messages, session_id):
-        from ..dependencies import base_paths
-
-        # 仅复制可能被补齐或替换的可变容器。索引是视图属性，不参与正文身份计算。
-        # 普通纯文本会话无需执行补齐和图片扫描，也无需复制历史消息。
-        if all(OFFLOAD_IDX_FIELD not in msg and not isinstance(msg.get("content"), list) for msg in messages):
-            return list(messages), {}
-        prepared = []
-        for msg in messages:
-            if OFFLOAD_IDX_FIELD in msg or isinstance(msg.get("content"), list):
-                msg = dict(msg)
-                if isinstance(msg.get("content"), list):
-                    msg["content"] = list(msg["content"])
-            prepared.append(msg)
-        # 带不可变引用的轻量消息优先按引用读取。撤销可能恢复已不在当前索引中的对象。
+        # 一次定位需要复制的消息、旧索引和图片。普通文本不复制字典，也不扫描图片。
+        prepared = list(messages)
         pending: dict[bytes, list[int]] = {}
+        legacy = []
+        has_blocks = False
         for index, msg in enumerate(prepared):
-            if OFFLOAD_IDX_FIELD in msg and (ref := msg.pop("_x_ref", None)):
-                if not any(msg.get(f) for f in OFFLOAD_FIELDS):
-                    msg.pop(OFFLOAD_IDX_FIELD)
-                    pending.setdefault(bytes.fromhex(ref), []).append(index)
-        prepared, failed = _backfill_offload_light_messages_impl(prepared, session_id, self)
+            blocks = isinstance(msg.get("content"), list)
+            if OFFLOAD_IDX_FIELD not in msg and not blocks:
+                continue
+            msg = prepared[index] = dict(msg)
+            if blocks:
+                msg["content"] = list(msg["content"])
+                has_blocks = True
+            if OFFLOAD_IDX_FIELD not in msg:
+                continue
+            ref = msg.pop("_x_ref", None)
+            if any(msg.get(f) for f in OFFLOAD_FIELDS):
+                # 已含扩展字段的完整消息不需要使用轻量引用。
+                msg.pop(OFFLOAD_IDX_FIELD)
+            elif ref:
+                # 撤销可能恢复已不在当前索引中的对象，优先使用不可变引用。
+                msg.pop(OFFLOAD_IDX_FIELD)
+                pending.setdefault(bytes.fromhex(ref), []).append(index)
+            else:
+                legacy.append(msg)
+        if legacy:
+            self._backfill_legacy_messages(legacy, session_id)
+        if has_blocks:
+            from ..dependencies import base_paths
+
+            prepared = _persist_vision_image_blocks_impl(prepared, session_id, base_paths.get_app_data_dir())
+        reused = self._resolve_light_refs(session_id, prepared, pending) if pending else {}
+        return prepared, reused
+
+    def _backfill_legacy_messages(self, legacy: list[dict], session_id: str) -> None:
+        """只为没有不可变引用的旧消息回填扩展字段，不修改调用方的原始消息。"""
+        _, failed = _backfill_offload_light_messages_impl(legacy, session_id, self)
         if failed:
             # 索引不可读时只能从不可变正文恢复，绝不能把缺字段的快照当成完整版本。
             conn = self._db._conn
@@ -961,68 +1142,148 @@ class SessionRepository:
             if not raw or not (head := message_log.revision(raw[0])):
                 raise RuntimeError("无法回填旧消息字段")
             original = message_log.read_messages(conn, session_id, head, KEEP_RECENT_ROUNDS, full=True)
-            for msg in prepared:
-                if OFFLOAD_IDX_FIELD in msg and not any(msg.get(f) for f in OFFLOAD_FIELDS):
-                    source = original[msg[OFFLOAD_IDX_FIELD]]
-                    msg.update({f: source[f] for f in OFFLOAD_FIELDS if f in source})
-        for msg in prepared:
-            if OFFLOAD_IDX_FIELD in msg and any(msg.get(f) for f in OFFLOAD_FIELDS):
+            for msg in legacy:
+                source = original[msg[OFFLOAD_IDX_FIELD]]
+                msg.update({f: source[f] for f in OFFLOAD_FIELDS if f in source})
+        for msg in legacy:
+            if any(msg.get(f) for f in OFFLOAD_FIELDS):
                 msg.pop(OFFLOAD_IDX_FIELD)
-        prepared = _persist_vision_image_blocks_impl(prepared, session_id, base_paths.get_app_data_dir())
-        reused = self._resolve_light_refs(session_id, prepared, pending) if pending else {}
-        return prepared, reused
+
+    def prepare_branch_save(self, messages: list):
+        """在后台预压缩分支快照。只在调用者指定的创建范围内复用，绝不在后台写库。"""
+        snapshots, keys, sizes = [], [], []
+        packed = {}
+        remaining = _DIGEST_SNAPSHOT_BYTES
+        for msg in messages:
+            # 图片持久化和轻量引用解析依赖目标会话，保留原路径。
+            if OFFLOAD_IDX_FIELD in msg or isinstance(msg.get("content"), list):
+                return nullcontext()
+            snapshot = _clone_snapshot(msg, [_SNAPSHOT_ITEMS])
+            if snapshot is _PACK_AS_BYTES:
+                return nullcontext()
+            raw = message_log.canonical_bytes(msg)
+            key = hashlib.sha256(raw).digest()
+            if key not in packed:
+                body, extra = message_log.pack_object(msg, OFFLOAD_FIELDS)
+                remaining -= len(body) + len(extra or b"")
+                if remaining < 0:
+                    return nullcontext()
+                packed[key] = body, extra
+            snapshots.append(snapshot)
+            keys.append(key)
+            sizes.append(len(raw))
+
+        # 对象表按摘要主键排序。原始顺序和重复位置由 keys 保留。
+        prepared = _BranchWrite(snapshots, keys, sizes, {key: packed[key] for key in sorted(packed)})
+
+        @contextmanager
+        def use_prepared():
+            with self._branch_write.set(prepared):
+                yield
+
+        return use_prepared()
 
     def _compute_digests(self, session_id: str, messages: list, reused: dict[int, bytes | None]) -> list[bytes]:
         """有界的独立快照用于检测嵌套编辑，不能直接保存调用方的可变对象。"""
         old, digests, sizes = self._digest_snapshot.get(session_id, ([], [], []))
-        prefix = len(old)
-        if prefix and not reused and len(messages) >= prefix and messages[:prefix] == old:
-            # 纯追加仍由 CPython 比较旧前缀，不序列化历史。未缓存的槽为 None，必定失配。
+        # 只改最后一条、截短和纯追加都可按 C 层的列表比较复用历史，不序列化普通正文。
+        prefix = 0 if reused else min(len(old), len(messages))
+        if prefix and messages[prefix - 1] != old[prefix - 1]:
+            prefix -= 1
+        if prefix and messages[:prefix] == (old if prefix == len(old) else old[:prefix]):
             self._digest_snapshot.move_to_end(session_id)
-            if len(messages) == prefix:
+            if len(messages) == prefix == len(old):
                 return digests
-            snapshot, current, weights = old.copy(), digests.copy(), sizes.copy()
+            snapshot, current, weights = old[:prefix], digests[:prefix], sizes[:prefix]
         else:
             prefix = 0
             snapshot, current, weights = [], [], []
         remaining = _DIGEST_SNAPSHOT_BYTES - sum(weights)
         for i in range(prefix, len(messages)):
             msg = messages[i]
-            if i not in reused and i < len(old) and msg == old[i]:
-                current.append(digests[i])
+            previous = old[i] if i < len(old) else None
+            key = reused.get(i)
+            if key is not None:
+                unchanged = _light_snapshot(previous) and digests[i] == key
+            elif previous is None or i in reused:
+                unchanged = False
+            elif isinstance(previous, _PackedSnapshot):
+                unchanged = not previous.light and orjson.dumps(msg) == previous.raw
+            else:
+                unchanged = msg == previous
+
+            if unchanged:
+                raw = None
                 size = sizes[i]
-                saved = old[i]
-            elif (key := reused.get(i)) is not None:
-                current.append(key)
-                previous = old[i] if i < len(old) and digests[i] == key else None
-                saved = previous if isinstance(previous, bytes) else message_log.canonical_bytes(msg)
-                size = len(saved)
+                current.append(digests[i])
             else:
                 raw = message_log.canonical_bytes(msg)
-                current.append(hashlib.sha256(raw).digest())
                 size = len(raw)
-                saved = None
-            if size <= _DIGEST_SNAPSHOT_ITEM_BYTES and size <= remaining:
-                remaining -= size
-                snapshot.append(saved if saved is not None else copy.deepcopy(msg))
-                weights.append(size)
-            else:
+                current.append(key if key is not None else hashlib.sha256(raw).digest())
+            if size > _DIGEST_SNAPSHOT_ITEM_BYTES or size > remaining:
                 snapshot.append(None)
                 weights.append(0)
+                continue
+            if raw is None:
+                saved = previous
+            elif key is not None:
+                # orjson 的短 bytes 也可能持有数 KiB 的分配。仅首次驻留时复制有效字节。
+                saved = _snapshot_bytes(raw, light=True)
+            else:
+                saved = _clone_snapshot(msg, [_SNAPSHOT_ITEMS])
+                if saved is _PACK_AS_BYTES:
+                    # 快照本身只判相等，跳过键排序。变更后仍按规范化 JSON 计算摘要。
+                    saved = _snapshot_bytes(orjson.dumps(msg))
+            remaining -= size
+            snapshot.append(saved)
+            weights.append(size)
+        self._remember_digests(session_id, snapshot, current, weights)
+        return current
+
+    def _remember_digests(self, session_id: str, snapshot: list, current: list[bytes], weights: list[int]) -> None:
         self._digest_snapshot[session_id] = (snapshot, current, weights)
         self._digest_snapshot.move_to_end(session_id)
         if len(self._digest_snapshot) > _DIGEST_SNAPSHOT_SESSIONS:
             self._digest_snapshot.popitem(last=False)
-        return current
 
-    def _save_locked(self, session: Dict, session_id: str) -> bool:
+    def exit_version(self, sid: str) -> list:
+        """退出恢复只认同一版会话和同一段流式尾部。老库的正文没有日志版本号。"""
+        with self._db._read_lock:
+            row = self._db._conn.execute(
+                """SELECT messages, updated_at, (SELECT MAX(id) FROM session_stream_parts WHERE session_id=?)
+                   FROM sessions WHERE session_id=?""",
+                (sid, sid),
+            ).fetchone()
+        if row is None:
+            return []
+        raw, updated, part = row
+        blob = raw.encode() if isinstance(raw, str) else raw or b""
+        return [hashlib.sha256(blob).hexdigest(), updated, part]
+
+    def restore_pending(self, pending: dict) -> bool:
+        sid = pending["session_id"]
+        with self._cache_lock:
+            return self._save_locked(pending["record"] or {}, sid, pending=pending)
+
+    def _save_locked(self, session: Dict, session_id: str, *, pending=None) -> bool:
         with self._db.atomic_write() as conn:
+            if pending is not None:
+                # 比较和补交同属一个写事务，避免并发重启或文件尚未删除时重复追加。
+                if self.exit_version(session_id) != pending["version"]:
+                    return False
+                if not session:
+                    for part in pending["parts"]:
+                        message_log.append_part(conn, session_id, *part)
+                    return True
             ok, rows = self._execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,))
             if not ok:
                 raise RuntimeError(rows)
             old = rows[0] if rows else {}
             raw = old.get("messages")
             head = message_log.revision(raw)
+            # 日志归并会重用版本号。其它写入方可能在两次保存之间换掉整段历史。
+            if self._content_hash_cache and self._baseline_version != message_log.session_change_token(conn):
+                self._content_hash_cache.clear()
             cached = self._content_hash_cache.get(session_id)
             if head and cached and cached[0] == head:
                 previous = cached[1]
@@ -1039,10 +1300,45 @@ class SessionRepository:
                 prior = message_log.replay(conn, session_id, base)
                 head = message_log.append_change(conn, session_id, base, prior, previous, legacy, OFFLOAD_FIELDS)
             messages, refs = self._prepare_messages(session["messages"], session_id)
-            current = self._compute_digests(session_id, messages, refs)
+            prepared = self._branch_write.get() if not head and not refs else None
+            # 以最终规范化结果逐项核对，源会话或钩子引起的任何差异都回退到普通写入。
+            if prepared is not None and prepared.snapshots == messages:
+                current, packed = prepared.keys, prepared.packed
+                # 首次续写沿用分支基线，仍受普通快照相同的单条和总字节限制。
+                snapshot, weights = prepared.snapshots.copy(), prepared.sizes.copy()
+                remaining = _DIGEST_SNAPSHOT_BYTES
+                for index, size in enumerate(weights):
+                    if size > _DIGEST_SNAPSHOT_ITEM_BYTES or size > remaining:
+                        snapshot[index] = None
+                        weights[index] = 0
+                    else:
+                        remaining -= size
+                self._remember_digests(session_id, snapshot, current, weights)
+            else:
+                current = self._compute_digests(session_id, messages, refs)
+                packed = None
             changed = not head or previous != current
+            # 只推迟大批量首写的派生索引。后续追加、编辑仍随正文提交，不能漏掉后台游标之前的新对象。
+            schedule_index = self._schedule_index
+            defer_index = (
+                not head
+                and schedule_index is not None
+                and current_thread() is main_thread()
+                and _large_search_input(messages)
+                and conn.execute("SELECT 1 FROM sqlite_master WHERE name='session_search_keys'").fetchone() is not None
+            )
             if changed:
-                head = message_log.append_change(conn, session_id, head, previous, current, messages, OFFLOAD_FIELDS)
+                head = message_log.append_change(
+                    conn,
+                    session_id,
+                    head,
+                    previous,
+                    current,
+                    messages,
+                    OFFLOAD_FIELDS,
+                    defer_index=defer_index,
+                    packed=packed,
+                )
                 if head > _AUTO_COMPACT_EVENTS:
                     message_log.compact_session(conn, session_id, head, keep=_AUTO_COMPACT_KEEP)
                     head = _AUTO_COMPACT_KEEP
@@ -1098,10 +1394,26 @@ class SessionRepository:
                     f"ON CONFLICT(session_id) DO UPDATE SET {updates}, updated_at=excluded.updated_at",
                     (*session_data.values(), now, now),
                 )
+            if pending is not None:
+                for part in pending["parts"]:
+                    message_log.append_part(conn, session_id, *part)
+            # 在事务结束前取版本，避免把紧随其后的外部写入当成本次提交。
+            version = message_log.session_change_token(conn)
+        if defer_index and schedule_index is not None:
+            try:
+                schedule_index(session_id)
+            except Exception as exc:
+                # 消息已提交，待办会在下次启动时恢复，不能误报保存失败。
+                logger.warning(f"[SessionRepository] 全文索引延后回填: {exc}")
+        self._baseline_version = version
         self._content_hash_cache[session_id] = (head, current)
         self._content_hash_cache.move_to_end(session_id)
-        if len(self._content_hash_cache) > _EXTRAS_BASELINE_SESSIONS:
-            self._content_hash_cache.popitem(last=False)
+        total = sum(len(keys) for _, keys in self._content_hash_cache.values())
+        while len(self._content_hash_cache) > _EXTRAS_BASELINE_SESSIONS or (
+            len(self._content_hash_cache) > 1 and total > _BASELINE_DIGEST_LIMIT
+        ):
+            _, (_, evicted) = self._content_hash_cache.popitem(last=False)
+            total -= len(evicted)
         return True
 
     def _reclaim_freelist_if_needed(self, threshold_pages: int = 5000, reclaim_pages: int = 500):
@@ -1613,6 +1925,30 @@ class SessionRepository:
         except Exception as e:
             logger.error(f"[SessionRepository] get_all_lightweight 异常: {e}")
             return None
+
+    def get_session_header(self, session_id: str) -> dict | None:
+        """只查切换和保存所需的字段，不载入正文，也不失效消息摘要缓存。"""
+        if not self.is_initialized or not session_id:
+            return None
+        ok, rows = self._execute(
+            "SELECT session_id, title, project, message_count, updated_at, worktree_path, metadata, "
+            "team_run_id, team_name, agent_name, team_members, pinned, context_usage, "
+            "last_api_prompt_tokens, last_api_message_count, last_api_prompt_from_usage, "
+            "token_calibration, token_calibration_model "
+            f"FROM {self.TABLE_NAME} WHERE session_id = ?",
+            (session_id,),
+        )
+        if not ok:
+            logger.warning(f"[SessionRepository] 会话信息读取失败: {rows}")
+            return None
+        if not rows:
+            return None
+        header = dict(rows[0])
+        header["last_time"] = header.pop("updated_at")
+        header["name"] = header["title"]
+        header["metadata"] = _parse_session_metadata(header["metadata"])
+        header["pinned"] = bool(header["pinned"])
+        return header
 
     def get_system_prompt(self, session_id: str) -> str:
         """单列取 system_prompt（轻量列表不再 SELECT 该列后的按需回查入口）。

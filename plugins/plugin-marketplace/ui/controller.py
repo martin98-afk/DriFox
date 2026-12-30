@@ -25,7 +25,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Callable, Optional
 from urllib.parse import urlparse
 
 from drifox_zero.deps_loader import check_host_compat, check_platform, host_version_string
@@ -60,7 +60,7 @@ _LOCAL_TASK_KINDS = ("enable", "disable", "uninstall")
 
 _DEV_PLUGINS_DIR = Path(__file__).resolve().parent.parent.parent.parent / "plugins"
 
-# 注册表引用：由 ui/__init__.py 的 register_ui 注入（无 Qt 界面依赖）
+# 注册表引用由 MarketplacePage 初始化时注入，卸载时清除。
 ui_registry = None
 
 # ── 精选分组配置 ────────────────────────────────────────────
@@ -1601,6 +1601,9 @@ class MarketplaceController(QObject):
         manifest = self._preview_manifest(meta)
         if not isinstance(manifest, dict):
             return False
+        processes = (manifest.get("service_process"), manifest.get("ui_worker"))
+        if any(isinstance(item, dict) and "stdio" in item for item in processes):
+            return False
         caps = manifest.get("capabilities")
         if isinstance(caps, list):
             return len(caps) == 0
@@ -1732,6 +1735,8 @@ class MarketplaceController(QObject):
         self._permission_reviews.pop(name)
         if review["operation"] == "local":
             previous = self._local_reviews.pop(name, None)
+            if review.get("invalid_stdio"):
+                return {"ok": False, "message": "请先修复外部运行时或入口声明"}
             if not previous or self._installed_grant(name) != previous or self._is_plugin_task_active(name):
                 return {"ok": False, "message": "本地清单已改变，请重新审查"}
             path, manifest = previous
@@ -2269,7 +2274,6 @@ class MarketplaceController(QObject):
 
     def _records_payload(self) -> list:
         out = []
-        now = time.time()
         for rec in get_records().get(limit=50):
             meta = rec.get("meta") or {}
             ts = rec.get("time", 0) or 0
@@ -2646,7 +2650,6 @@ class MarketplaceController(QObject):
     def _kickoff_icons(self, plugins: list) -> None:
         """为缺少本地/缓存图标的可见插件后台拉取远程图标（按主题）"""
         from . import _squircle_avatar as avatar_mod
-        from ._squircle_avatar import _ICON_CACHE_EXTS
 
         dark = _is_dark()
         theme = "dark" if dark else "light"

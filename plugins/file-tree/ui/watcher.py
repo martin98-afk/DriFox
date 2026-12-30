@@ -98,12 +98,18 @@ class _DirectoryEvents(QObject):
 
 
 class _WatchWorker(QObject):
-    changed = pyqtSignal(str)
-    applied = pyqtSignal(object)
+    changed = pyqtSignal(object, str)
+    applied = pyqtSignal(object, object)
 
     def __init__(self):
         super().__init__()
+        # 清空后，排队中的通知可能晚于线程销毁。传独立标记，主线程不用再解引用发送者。
+        self.token = object()
         self.watcher = None
+
+    @pyqtSlot(str)
+    def _notify(self, path):
+        self.changed.emit(self.token, path)
 
     @pyqtSlot(object)
     def apply(self, paths):
@@ -112,7 +118,7 @@ class _WatchWorker(QObject):
                 self.watcher = _DirectoryEvents(self) if sys.platform == "darwin" else QFileSystemWatcher(self)
             except OSError:
                 self.watcher = QFileSystemWatcher(self)
-            self.watcher.directoryChanged.connect(self.changed)
+            self.watcher.directoryChanged.connect(self._notify)
         current = set(self.watcher.directories())
         removed = current.difference(paths)
         if removed:
@@ -120,7 +126,7 @@ class _WatchWorker(QObject):
         added = [path for path in paths if path not in current and os.path.isdir(path)]
         if added:
             self.watcher.addPaths(added)
-        self.applied.emit(tuple(self.watcher.directories()))
+        self.applied.emit(self.token, tuple(self.watcher.directories()))
 
 
 class _DirWatcher(QObject):
@@ -185,16 +191,18 @@ class _DirWatcher(QObject):
         self._sent = tuple(self._paths)
         self._sync.emit(self._sent)
 
-    def _on_applied(self, paths):
-        if self._worker is None or self.sender() is not self._worker:
+    @pyqtSlot(object, object)
+    def _on_applied(self, token, paths):
+        if self._worker is None or token is not self._worker.token:
             return
         self.active_paths = paths
         self._busy = False
         if self._sent != tuple(self._paths) and not self._batch.isActive():
             self._flush_pending()
 
-    def _on_watched_change(self, path):
-        if self.sender() is self._worker and path in self._paths:
+    @pyqtSlot(object, str)
+    def _on_watched_change(self, token, path):
+        if self._worker is not None and token is self._worker.token and path in self._paths:
             self._on_dir_changed(path)
 
     def remove_path(self, path: str):
