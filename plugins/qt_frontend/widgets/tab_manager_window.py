@@ -4184,15 +4184,16 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             self._mount_workbench_frame()
             return
 
-        # 固定默认面板宽度（_DEFAULT_PANEL_WIDTH + _FRAME_PADDING_X 补偿 #tabFrame 边距），不记忆
-        frame_w = _DEFAULT_PANEL_WIDTH + _FRAME_PADDING_X
-        self._splitter.setSizes([frame_w, max(0, self.width() - frame_w)])
-
-        # 恢复侧边栏收起状态（必须在 splitter sizes 设置之后执行）
-        QTimer.singleShot(0, self._restore_sidebar_collapsed)
-
         # 应用样式（使用 _apply_theme_stylesheet 以确保 objectName 选择器生效）
         self._apply_theme_stylesheet()
+        # 壳已显示，但新挂入的 splitter 还没分到窗口宽度。先同步布局，
+        # 再在首帧前按配置落位；不泵事件队列，避免启动流程重入。
+        self._tab_panel.set_auto_collapse_suppressed(True)
+        self._splitter.show()
+        self._startup_sidebar_layout_pending = True
+        if self.isVisible():
+            self._finish_startup_sidebar_layout()
+        QTimer.singleShot(0, self._restore_sidebar_collapsed)
         if self._splitter_corners is not None:
             from .servo_view import ServoView
 
@@ -5417,6 +5418,18 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             return  # 空间不足，保持折叠
         self._wb_collapsed_by_squeeze = False
         self._apply_workbench_visible(True, animate=True, preserve_sidebar=True)
+
+    def _finish_startup_sidebar_layout(self):
+        if not self.__dict__.pop("_startup_sidebar_layout_pending", False):
+            return
+        panel = self._tab_panel
+        panel.set_auto_collapse_suppressed(True)
+        try:
+            self._shell_layout.activate()
+            self._shell_content.layout().activate()
+            self._apply_restored_panel_width()
+        finally:
+            panel.set_auto_collapse_suppressed(False)
 
     def _restore_sidebar_collapsed(self):
         """启动时按配置恢复侧边栏折叠态 + 面板宽度（规则 4：记住用户选择）
@@ -7982,6 +7995,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         except Exception:
             pass
         with self._suppress_fade_activation():
+            if not getattr(self, "_first_window_ready", False):
+                # 首屏草稿没有会话记录，应继承启动折叠偏好。
+                self._sidebar_collapsed_by_scope.setdefault(
+                    self._wb_scope_key(), bool(base_settings().ui_sidebar_collapsed.value)
+                )
             self._apply_active_window_switch(draft, -1)
         # 启动占位期间由 main 决定何时揭示主窗口，避免挂载草稿时抢在动画前显示。
         if not self.isVisible() and getattr(self, "_boot_placeholder", None) is None:
@@ -8453,6 +8471,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._trace_mac_titlebar_state("main.show_event.after_refresh")
         # [T30] 窗口重新显示可见性恢复点：补刷隐藏期置脏的顶层容器
         self._refresh_theme_dirty_frames()
+        self._finish_startup_sidebar_layout()
 
     def _refresh_mac_fullsize_content(self) -> None:
         """macOS：强制重算 NSWindow 的 fullSizeContentView 布局
