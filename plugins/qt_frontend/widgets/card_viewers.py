@@ -36,13 +36,16 @@ from PyQt5.QtCore import (
     pyqtSignal,
 )
 from PyQt5.QtGui import (
+    QAbstractTextDocumentLayout,
     QColor,
     QFontMetrics,
     QImage,
     QKeySequence,
     QPainter,
+    QPalette,
     QPixmap,
     QRegion,
+    QTextBlockFormat,
     QTextCharFormat,
     QTextCursor,
     QTextDocument,
@@ -2200,6 +2203,16 @@ class CodeWebViewer(ServoView):
             self._sync_visible_band()
         if self._reflow_frame is not None and self._paint_during_reflow(self._reflow_frame):
             return
+        if (doc := self.__dict__.get("_cold_document")) is not None:
+            if self._cold_history_excerpt(resumed=True, text_limit=8193) == self._cold_document_source:
+                painter = QPainter(self)
+                painter.translate(14, 0)
+                context = QAbstractTextDocumentLayout.PaintContext()
+                context.palette.setColor(QPalette.Text, QColor(Colors.TEXT_PRIMARY))
+                doc.documentLayout().draw(painter, context)
+                painter.end()
+                return
+            self._cold_document = self._cold_document_source = None
         # 冷启动超过首屏保护时间时，原有的 40px 正文区域仍可显示短回复。
         # 不写入网页帧、不改变高度，滚动与回收仍以真正的正文回报为准。
         if not self._is_js_ready and self._is_history and (excerpt := self._cold_history_excerpt()):
@@ -2211,15 +2224,50 @@ class CodeWebViewer(ServoView):
             painter.setFont(font)
             painter.setPen(QColor(Colors.TEXT_PRIMARY))
             rect = self.rect().adjusted(14, 0, -14, 0)
-            line = painter.fontMetrics().elidedText(excerpt, Qt.ElideRight, max(0, rect.width()))
+            line = painter.fontMetrics().elidedText(" ".join(excerpt.split()), Qt.ElideRight, max(0, rect.width()))
             painter.drawText(rect, Qt.AlignLeading | Qt.AlignVCenter | Qt.TextSingleLine, line)
             painter.end()
             return
         super().paintEvent(event)
 
-    def _cold_history_excerpt(self):
+    def _prepare_cold_document(self, width):
+        """网页尚未启动时先展示普通长段落。真实高度、测量状态和帧缓存仍由网页提交。"""
+        if width < 240 or (self._is_js_ready and not self._streaming):
+            return
+        text = self._cold_history_excerpt(resumed=True, text_limit=8193)
+        if not isinstance(text, str) or not 512 <= len(text) <= 8192:
+            return
+        paragraphs = text.rstrip("\n").split("\n\n")
+        if "_" in text or len(paragraphs) > 192:
+            return
+        if any(not re.fullmatch(r"\w[\w ，。！？、：；,.!?]*", p) for p in paragraphs):
+            return
+        font = self.font()
+        font.setFamily(chat_font_family())
+        font.setPixelSize(scale_font_size(14))
+        font.setBold(False)
+        doc = QTextDocument()
+        doc.setUndoRedoEnabled(False)
+        doc.setDefaultFont(font)
+        doc.setDocumentMargin(0)
+        doc.setPlainText("\n".join(paragraphs))
+        fmt = QTextBlockFormat()
+        fmt.setLineHeight(font.pixelSize() * 1.75, QTextBlockFormat.FixedHeight)
+        fmt.setBottomMargin(8)
+        cursor = QTextCursor(doc)
+        cursor.select(QTextCursor.Document)
+        cursor.mergeBlockFormat(fmt)
+        doc.setTextWidth(width - 28)
+        height = math.ceil(doc.size().height())
+        if height > min(8192, self.body_max_height_cap()):
+            return
+        self._cold_document_source = text
+        self._cold_document = doc
+        self.setFixedHeight(height)
+
+    def _cold_history_excerpt(self, *, resumed=False, text_limit=2048):
         page = self.__dict__.get("_page")
-        if self._streaming or self._error or self.__dict__.get("_exporting_image"):
+        if (self._streaming and not resumed) or self._error or self.__dict__.get("_exporting_image"):
             return ""
         if page is None or page.__dict__.get("_history_cover") or page._dom_text_len > 0:
             return ""
@@ -2229,17 +2277,26 @@ class CodeWebViewer(ServoView):
             card = card.parentWidget()
         if card is None:
             return ""
+        blocks = card.__dict__.get("_content_data")
+        if not isinstance(blocks, list) or len(blocks) != 1 or not isinstance(blocks[0], dict):
+            return ""
+        block = blocks[0]
+        if block.get("type") != "text" or block.get("_pend") or block.get("_output_phase"):
+            return ""
+        text = block.get("text")
+        if not isinstance(text, str) or not text or len(text) >= text_limit:
+            return ""
+        # 切回驻留的流式卡只读当前已回填的单个公开文本块，绝不访问后台缓冲。
+        if self._streaming:
+            return text if card.__dict__.get("role") == "assistant" else ""
+        if not self._is_history or text != self._markdown_text:
+            return ""
         from .history_scene import can_reserve
 
         message = card.__dict__.get("_source_message") or {}
-        blocks = card.__dict__.get("_content_data")
-        if not isinstance(message, dict) or not can_reserve(message) or message["content"] != self._markdown_text:
+        if not isinstance(message, dict) or not can_reserve(message, text_limit=text_limit):
             return ""
-        if not isinstance(blocks, list) or len(blocks) != 1 or not isinstance(blocks[0], dict):
-            return ""
-        if blocks[0].get("type") != "text" or blocks[0].get("text") != self._markdown_text:
-            return ""
-        return " ".join(self._markdown_text.split())
+        return text if message["content"] == text else ""
 
     def _covers_static_view(self):
         # 尺寸与倍率匹配的短页完全位于当前绘制带中。曝光事件无需重查屏幕、映射与滚速。
@@ -9878,6 +9935,9 @@ class CodeWebViewer(ServoView):
 
     @_markdown_text.setter
     def _markdown_text(self, value: str) -> None:
+        if "_cold_document" in self.__dict__ and value != self._cold_document_source:
+            self.__dict__.pop("_cold_document")
+            self.__dict__.pop("_cold_document_source", None)
         self.__dict__["_md_text"] = value
         self.__dict__["_stream_scan"] = None
         self.__dict__["_block_scan"] = None

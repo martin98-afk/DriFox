@@ -279,10 +279,10 @@ class RasterScene:
             painter.drawImage(QRectF(0, y / ratio, width / ratio, (end - y) / ratio), image)
 
 
-def can_reserve(message):
+def can_reserve(message, *, text_limit=2048):
     text = message.get("content")
     return (
-        message.get("role") == "assistant" and isinstance(text, str) and 0 < len(text) < 2048
+        message.get("role") == "assistant" and isinstance(text, str) and 0 < len(text) < text_limit
         and not message.get("tool_calls") and not message.get("reasoning_content") and not message.get("_output_phase")
         and not message.get("_image_attachments")
         and not any(tag in text for tag in ("<", "](", "![", "://", "```", "~~~", "$", "|"))

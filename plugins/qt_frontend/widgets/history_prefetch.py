@@ -1,6 +1,7 @@
 """首屏落定后，用空闲配额准备历史方向的第一组真实页面。"""
 
 import os
+import sys
 from weakref import ref
 
 from PyQt5 import sip
@@ -13,8 +14,6 @@ def initial_run(window):
     """首次打开长历史时，按页面配额组装连续的普通问答，最靠近底部的回复先派发。"""
     if "DRIFOX_FIRST_PAINT_BATCHES" in os.environ or os.getenv("DRIFOX_SESSION_SCENE") == "0":
         return 0
-    import sys
-
     from .card_render_core import _qt_renderer_enabled
     from .history_scene import can_reserve
     from .servo_view import _canvas_options
@@ -27,7 +26,9 @@ def initial_run(window):
     if not window.chat_container.devicePixelRatioF().is_integer() or not window._is_lazy_render_page_active():
         return 0
     # 不提高原配额，也不提前建工具、图片或链接卡。最多触及一个共享表面。
-    limit = min(8, window._effective_max_rendered_cards())
+    # Windows 的可移植像素行需要经 CPU 复制，首拍只提交同一脚本组的四页。
+    # 其余页面仍由空闲预取按视口距离推进，避免远页占用首屏的排版和读回时间。
+    limit = min(4 if sys.platform == "win32" else 8, window._effective_max_rendered_cards())
     if limit < 2:
         return 0
     pairs = 0
@@ -38,6 +39,10 @@ def initial_run(window):
             or user[0].get("role") != "user" or not isinstance(user[0].get("content"), str)
             or user[0].get("_image_attachments") or not can_reserve(reply[0])
         ):
+            break
+        # 多行长正文不能同时用 40px 骨架代替多张占位，否则远端页面也会
+        # 被当成首屏。保持正常的尾轮优先加载，邻页按实际滚动范围逐张补齐。
+        if sys.platform == "win32" and len(reply[0]["content"]) > 256:
             break
         pairs += 1
         if pairs >= limit:
@@ -51,6 +56,10 @@ def _bank_page(window, viewport, start, depth):
     from .history_scene import can_reserve
 
     above, _ = window._restore_batch_margins(*viewport)
+    if sys.platform == "win32":
+        # 与回收器的近邻保留范围一致，避免为远端截图拆掉刚预建的可交互页面。
+        reserve = window.chat_container.__dict__.get("_seed_reserve", 0)
+        above = max(above, window._virtual_buffer_batches() + 2 * reserve)
     # 绝不触碰恢复圈。会话场景保存的是同一个等高槽位的真实像素。
     for index in range(start - above - 1, max(-1, start - depth - 1), -1):
         cards = window._batch_cards[index]
@@ -140,6 +149,14 @@ def seed_history(chat):
             return
         # 单拍至多一张网页，每轮只看相邻的两个槽位。
         start = viewport[0]
+        if sys.platform == "win32" and window._rendered_card_count >= 4:
+            # 先让邻近的四页完成排版。提前派发下一组会与它们争用像素读回，
+            # 造成更远的页面已经可读、轻拖后落到的相邻页却仍是空骨架。
+            nearby = window._batch_cards[max(0, start - 8) : viewport[1] + 1]
+            if any(cards and not window._batch_fully_rendered(cards) for cards in nearby):
+                if retries:
+                    QTimer.singleShot(64, lambda: advance(remaining, retries - 1))
+                return
         depth = window._virtual_buffer_batches() + 2 * reserve
         if bank:
             # 最多额外推进八对问答，遇到复杂交互或配额耗尽即停。

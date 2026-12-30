@@ -11038,7 +11038,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     def _ensure_height_batch(self) -> "HeightCommitBatch | None":
         """惰性创建高度批量提交器（需要 chat_scroll_area 已构建）。"""
-        batch = getattr(self, "_height_batch", None)
+        batch = self.__dict__.get("_height_batch")
         if batch is not None:
             return batch
         scroll_area = getattr(self, "chat_scroll_area", None)
@@ -15061,6 +15061,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             bar = self.chat_scroll_area.verticalScrollBar()
             height = self.chat_scroll_area.viewport().height()
             distance = self._history_lookahead(height, ahead)
+            # 首次微调只预取半屏，避免离得很远的原生气泡换掉估高，打断当前滚动。
+            # 视口内占位始终立即恢复，连续输入或整格滚轮保持原有预取距离。
+            if self.__dict__.get("_fine_wheel_until", 0) > time.monotonic():
+                distance = min(distance, height // 2)
             low = bar.value() + (height if ahead > 0 else -distance)
             edge = vp_end if ahead > 0 else vp_start
             horizon = 8
@@ -22657,7 +22661,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         dy = event.angleDelta().y() if pixel.isNull() else pixel.y()
         if not dy:
             return  # 手势结束的零位移事件不能释放刚建好的阅读锚点
+        fine_start = not pixel.isNull() and abs(dy) < 24 and not self._has_recent_user_scroll_input()
         self._mark_user_scroll_input()
+        if sys.platform in ("win32", "linux"):
+            self._fine_wheel_until = self._user_scroll_input_until if fine_start else 0
+            if (batch := self._ensure_height_batch()) is not None:
+                batch.begin_wheel(self._user_scroll_input_until)
         self.__dict__.pop("_history_seed_token", None)
         bar = self.chat_scroll_area.verticalScrollBar()
         if not pixel.isNull() and getattr(self.__dict__.get("chat_container"), "_servo_paired_surface", False):
@@ -23024,7 +23033,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
 
         # 如果正在往顶部加载历史批次（用户主动向上滚动触发），不滚动到底部
-        if self._is_loading_history_batches:
+        # 空闲预取替换的是已存在的历史槽位，不能为它排队滚底。排队到执行
+        # 之间窗口可能已经切走，之后的后台增长需留给重新激活时校准。
+        # _seeding_history 的值是帧预算开关，只有键的存在表示正在预取。
+        if self._is_loading_history_batches or "_seeding_history" in self.__dict__:
             sender._content_just_loaded = False
             return
 
@@ -23401,6 +23413,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._hydrate_streaming_card_from_runner(runner, card, kept=pending_kept)
             with contextlib.suppress(Exception):
                 card.start_streaming_anim()
+            if sys.platform == "win32" and pending_kept and isinstance(card, MessageCard):
+                from .widgets.card_viewers import CodeWebViewer
+
+                if isinstance(card.viewer, CodeWebViewer) and not card._layout_height_pinned:
+                    card.viewer._prepare_cold_document(card.width())
             self._resume_card_footer_tracking(card, worker)
             # 后台会话不会收到界面重试通知；切回时以该会话 worker 的实时状态为准。
             retry = self.backend.worker_state(session_id, details="retry")

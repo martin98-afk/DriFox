@@ -20,6 +20,7 @@ import base64
 import math
 import os
 import re
+import sys
 import time
 import weakref
 from datetime import datetime
@@ -5078,6 +5079,12 @@ class MessageCard(SimpleCardWidget):
                 # 欢迎卡片懒渲染：set_welcome_content 在 viewer 创建前存的内容
                 self.set_content(self._pending_welcome_md)
                 self._pending_welcome_md = None
+
+            if (
+                sys.platform == "win32" and cover is None and not self._layout_height_pinned
+                and self.role == "assistant" and isinstance(self.viewer, CodeWebViewer)
+            ):
+                self.viewer._prepare_cold_document(self.width())
 
             if (
                 cover is not None and self.viewer.__dict__.get("_scene_replay")

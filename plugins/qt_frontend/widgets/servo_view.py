@@ -669,10 +669,10 @@ def _servo_diag_interval_ms() -> int:
 
 
 def _canvas_options(platform, requested, portable=False):
-    """桌面端本地画布。未经原机验证的平台需要显式开启。"""
+    """本地聊天共享画布。Windows 使用可移植像素行，保留独立页面回退。"""
     if platform == "darwin" and requested != "0":
         return {"canvas": True, "native_rows": not portable}
-    if platform in ("win32", "linux") and requested == "1":
+    if (platform == "win32" and requested is None) or (platform in ("win32", "linux") and requested == "1"):
         return {"canvas": True, "native_rows": False}
     return {}
 
