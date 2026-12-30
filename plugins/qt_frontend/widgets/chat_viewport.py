@@ -2,9 +2,11 @@
 
 from weakref import ref
 
-from PyQt5.QtCore import QEvent, QPoint, QRect, Qt
+from PyQt5.QtCore import QEvent, QPoint, QRect, QSize, Qt
 from PyQt5.QtGui import QBrush, QColor, QLinearGradient, QPainter, QPaintEvent, QPixmap, QRegion
 from PyQt5.QtWidgets import QApplication, QGraphicsOpacityEffect, QWidget, QWidgetItem
+
+from ..utils.scroll_tuning import ScrollIdleTimer
 
 
 def reading_bounds(host, origin=0):
@@ -29,12 +31,22 @@ def restored_offset(host, offset, height):
 class _ViewportFade(QGraphicsOpacityEffect):
     """透明视口局部刷新时，避免 Qt 为小块渐隐重绘整列可见消息。"""
 
+    _MAX_SURFACE_PIXELS = 4 * 1024 * 1024  # 32 位像素约 16 MiB
+
     def __init__(self, area):
         super().__init__(area.viewport())
         self._dirty = None
         self._mask_key = None
         self._opaque_rows = (0, 0)
+        self._surface = None
+        self._release_timer = ScrollIdleTimer(self, 250)
+        self._release_timer.timeout.connect(self._release_surface)
+        self.enabledChanged.connect(self._release_surface)
         area.installEventFilter(self)
+
+    def _release_surface(self):
+        self._release_timer.stop()
+        self._surface = None
 
     def set_gradient(self, gradient, top_end, bottom_start):
         self._opaque_rows = (top_end, bottom_start)
@@ -45,8 +57,10 @@ class _ViewportFade(QGraphicsOpacityEffect):
         if isinstance(a1, QPaintEvent):
             viewport = self.parent()
             self._dirty = (
-                a1.rect().translated(-viewport.pos()) if self.isEnabled() and isinstance(viewport, QWidget) else None
+                a1.region().translated(-viewport.pos()) if self.isEnabled() and isinstance(viewport, QWidget) else None
             )
+        elif a1 is not None and a1.type() in (QEvent.Hide, QEvent.Resize):
+            self._release_surface()
         return False
 
     def draw(self, painter):
@@ -59,41 +73,60 @@ class _ViewportFade(QGraphicsOpacityEffect):
         bounds = viewport.rect()
         ratio = viewport.devicePixelRatioF()
         step = ratio.as_integer_ratio()[1]
-        rect = dirty.intersected(bounds)
+        region = dirty.intersected(bounds)
+        rect = region.boundingRect()
         # 非常规缩放若要向左上扩展过多才能对齐，就保留原生绘制。
         if rect.isEmpty() or step > 16:
             super().draw(painter)
             return
 
         # 分数缩放时原点对齐物理像素，保持文字与整屏绘制的栅格一致。
-        if step > 1:
-            # 视口相对整窗也可能偏半个像素，给系统裁剪边界留一圈余量。
-            rect.adjust(-1, -1, 1, 1)
-            rect.adjust(-(rect.x() % step), -(rect.y() % step), 0, 0)
-            rect = rect.intersected(bounds)
-        surface = QPixmap(rect.size() * ratio)
+        if step > 1 and (rect != bounds or region.rectCount() > 1):
+            # 多处同时刷新时保留中间的空洞，避开未变的卡片。视口相对整窗
+            # 可能偏半个像素，每块分别给系统裁剪边界留一圈余量。
+            aligned = QRegion()
+            for part in region.rects():
+                part.adjust(-1, -1, 1, 1)
+                part.adjust(-(part.x() % step), -(part.y() % step), 0, 0)
+                aligned |= QRegion(part)
+            region = aligned.intersected(bounds)
+            rect = region.boundingRect()
+        # 局部绘制保留文字原有的横坐标。字形恰好落在临时画布的 x=0 时，
+        # Qt 的字体栅格化可能与整屏绘制不同。只让脏区里的控件参与绘制。
+        size = QSize(rect.right() + 1, rect.height()) * ratio
+        full = rect == bounds and region.rectCount() == 1
+        surface = self._surface if full else None
+        if surface is None or surface.size() != size or surface.paintingActive():
+            surface = QPixmap(size)
         if surface.isNull():
             super().draw(painter)
             return
         surface.setDevicePixelRatio(ratio)
         surface.fill(Qt.GlobalColor.transparent)
         layer = QPainter(surface)
-        viewport.render(layer, QPoint(), QRegion(rect), QWidget.RenderFlag.DrawChildren)
+        viewport.render(layer, QPoint(rect.x(), 0), region, QWidget.RenderFlag.DrawChildren)
+        pixels = surface.rect()
+        pixels.setLeft(round(rect.x() * ratio))
         # 整屏滚动只混合上下两条渐变。中间完全不透明，文字和图片不用再过一次遮罩。
         top, bottom = self._opaque_rows
         if rect.top() < top or rect.bottom() >= bottom:
             layer.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
             if bottom > top and rect.top() < bottom and rect.bottom() >= top:
-                middle = QRegion(0, top - rect.y(), rect.width(), bottom - top)
-                layer.setClipRegion(QRegion(0, 0, rect.width(), rect.height()) - middle)
+                middle = QRegion(rect.x(), top - rect.y(), rect.width(), bottom - top)
+                layer.setClipRegion(QRegion(rect.x(), 0, rect.width(), rect.height()) - middle)
             if rect.top() == 0:
-                layer.fillRect(bounds, self.opacityMask())
+                layer.fillRect(rect, self.opacityMask())
             else:
                 layer.scale(1 / ratio, 1 / ratio)
                 source = QRect(0, round(rect.y() * ratio), 1, surface.height())
-                layer.drawPixmap(surface.rect(), self._mask_column(bounds, ratio), source)
+                layer.drawPixmap(pixels, self._mask_column(bounds, ratio), source)
         layer.end()
-        painter.drawPixmap(rect.topLeft(), surface)
+        painter.drawPixmap(rect.topLeft(), surface, pixels)
+        # 连续滚动只复用分配，下一帧仍会清空并绘制最新内容。每个可见视口
+        # 最多留一张约 16 MiB 的画布，停滚 250 ms 或隐藏时归还。
+        if full and size.width() * size.height() <= self._MAX_SURFACE_PIXELS:
+            self._surface = surface
+            self._release_timer.start()
 
     def _mask_column(self, bounds, ratio):
         # 纵向渐变从视口顶端栅格化一列，避免从局部起点插值产生舍入色差。

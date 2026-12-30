@@ -106,6 +106,9 @@ def test_partial_fade_matches_native_pixels(qapp, qtbot, rect):
 
 def test_footer_updates_leave_body_alone_and_handle_multiple_regions(qapp, qtbot):
     area, text, footer = _scene(qtbot)
+    middle = _Content(area.viewport())
+    middle.setGeometry(20, 240, 500, 100)
+    middle.show()
     _install(area, _ViewportFade(area))
     qapp.processEvents()
     text.paints.clear()
@@ -116,7 +119,58 @@ def test_footer_updates_leave_body_alone_and_handle_multiple_regions(qapp, qtbot
     assert not text.paints
     assert len(footer.paints) == 5
     assert all(rect.width() < 65 and rect.height() < 35 for rect in footer.paints)
+    middle.paints.clear()
     text.update(10, 10, 50, 20)
     footer.update(5, 105, 53, 23)
     qapp.processEvents()
     assert text.paints and len(footer.paints) == 6
+    assert not middle.paints
+
+
+def test_reused_surface_is_cleared_and_released_on_idle(qapp, qtbot):
+    area, text, _ = _scene(qtbot)
+    effect = _ViewportFade(area)
+    _install(area, effect)
+    qapp.processEvents()
+    initial = _render(area, area.rect())
+    surface = effect._surface
+    assert surface is not None
+    text.hide()
+    qapp.processEvents()
+    changed = _render(area, area.rect())
+    assert effect._surface is surface
+    assert changed != initial
+    text.show()
+    qapp.processEvents()
+    assert _render(area, area.rect()) == initial
+    assert effect._surface is surface
+    qtbot.waitUntil(lambda: effect._surface is None, timeout=1500)
+    assert not effect._release_timer.isActive()
+    _render(area, QRect(105, 207, 45, 20))
+    assert effect._surface is None
+
+
+def test_fade_drops_unused_or_oversized_surface(qapp, qtbot, monkeypatch):
+    area, _, _ = _scene(qtbot)
+    effect = _ViewportFade(area)
+    _install(area, effect)
+    qapp.processEvents()
+    expected = _render(area, area.rect())
+    assert effect._surface is not None
+    effect.setEnabled(False)
+    assert effect._surface is None
+    effect.setEnabled(True)
+    monkeypatch.setattr(effect, "_MAX_SURFACE_PIXELS", 100)
+    assert _render(area, area.rect()) == expected
+    assert effect._surface is None
+    monkeypatch.delattr(effect, "_MAX_SURFACE_PIXELS")
+    assert _render(area, area.rect()) == expected
+    assert effect._surface is not None
+    area.resize(610, 715)
+    assert effect._surface is None
+    qapp.processEvents()
+    _render(area, area.rect())
+    assert effect._surface is not None
+    area.hide()
+    assert effect._surface is None
+    assert not effect._release_timer.isActive()

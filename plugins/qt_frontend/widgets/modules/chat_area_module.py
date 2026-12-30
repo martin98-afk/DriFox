@@ -22,12 +22,12 @@ PR3 扩展（多区域主题插件基础设施）：
 import os
 from collections.abc import Callable
 
-from PyQt5.QtCore import QEvent, QRectF, Qt, QTimer, QVariantAnimation
+from PyQt5.QtCore import QEvent, QRectF, Qt, QVariantAnimation
 from PyQt5.QtGui import QPainter
 from PyQt5.QtWidgets import QApplication, QScrollBar, QStyle, QStyleOptionSlider, QVBoxLayout
 
 from ...contracts.ui_module import UIModule
-from ...utils.scroll_tuning import install_fast_wheel
+from ...utils.scroll_tuning import ScrollIdleTimer, install_fast_wheel
 
 
 def _resolve_chat_image(image: str) -> str:
@@ -143,9 +143,7 @@ class _ChatScrollBar(QScrollBar):
 
     def __init__(self, orientation, parent):
         super().__init__(orientation, parent)
-        self._idle = QTimer(self)
-        self._idle.setSingleShot(True)
-        self._idle.setInterval(650)
+        self._idle = ScrollIdleTimer(self, 650)
         self._idle.timeout.connect(self._fade_out)
         self._motion = QVariantAnimation(self)
         self._motion.valueChanged.connect(self._set_opacity)
@@ -367,8 +365,6 @@ class ChatAreaModule(UIModule):
         host.chat_layout.setSpacing(6)  # 消息间距（2026-09-23 收敛：8→6，配合卡片内边距收紧）
         host.chat_layout.setAlignment(Qt.AlignBottom)
         host.chat_scroll_area.setWidget(host.chat_container)
-        # 聊天区同样关掉平滑动画：流式期每帧逐帧滚动会把整视口重绘叠加到
-        # 渲染负载上；接管器保留连续滚轮加速，一次 setValue 到位。
         install_chat_scrolling(host.chat_scroll_area)
         # [PERF #I2] 纯色主题刷等价实底启用滚动 blit（壁纸主题保持透明，见函数 docstring）
         apply_chat_surface_opaque(host)

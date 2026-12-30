@@ -93,7 +93,7 @@ from .utils.design_tokens import (
 )
 from .utils.theme_manager import theme_manager
 from .utils.provider_icons import get_provider_icon
-from .utils.scroll_tuning import set_anchored_value, set_wheel_input_hook
+from .utils.scroll_tuning import ScrollIdleTimer, set_anchored_value, set_wheel_input_hook
 from .dependencies import base_paths
 from .utils.appearance import get_font_family_css, get_icon
 
@@ -1726,9 +1726,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # [T-006] 配额硬约束：批次 -> 最近一次卸载时刻（2s 冷却，防卸载-重建抖动）
         self._recent_unload_at: Dict[int, float] = {}
         # 滚动停止后延迟回收
-        self._virtual_scroll_timer = QTimer(self)
-        self._virtual_scroll_timer.setSingleShot(True)
-        self._virtual_scroll_timer.setInterval(500)  # 滚动停止 500ms 后再回收，避免连续滚动反复重建
+        self._virtual_scroll_timer = ScrollIdleTimer(self, 500)  # 停滚后再回收，避免连续滚动反复重建
         self._virtual_scroll_timer.timeout.connect(self._recycle_out_of_view_batches)
         self._chat_page_hidden = False
         self._reshow_token = None
@@ -15140,17 +15138,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         return restored
 
     def _schedule_restore_continuation(self) -> None:
-        # 新滚动会重启 500ms 防抖。只在视口仍静止时续跑，不捕获旧会话或旧布局下标。
-        # 补建和回收可能同时超出预算，一帧只安排一次后续检查。
-        if self.__dict__.get("_idle_restore_scheduled") or "_virtual_scroll_timer" not in self.__dict__:
-            return
-        self._idle_restore_scheduled = True
-        QTimer.singleShot(16, self._continue_idle_restore)
-
-    def _continue_idle_restore(self) -> None:
-        self._idle_restore_scheduled = False
-        if not self._is_destroyed and not self._virtual_scroll_timer.isActive():
-            self._recycle_out_of_view_batches()
+        # 空闲补卡和贴底校准本身也会预约 500 ms 回收。用同一个计时器提前到
+        # 下一帧，避免每补一张又等半秒。新滚动会推迟它，隐藏或切会话会取消它。
+        if (timer := self.__dict__.get("_virtual_scroll_timer")) is not None:
+            timer.start(16)
 
     def _restore_pending_placeholder_batches(self, pending_restore: list[tuple[int, int]]) -> int:
         """静止后也分拍补建，下一拍重新读取当前视口，不保留已过期的布局位置。"""
@@ -15210,7 +15201,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         ``[len-12, len]``，会让保留区间覆盖整张表 —— 回收范围恒为空、配额淘汰
         也永远找不到候选（20 批以内的会话尤其明显：全表都被判为「附近」）。
         """
-        if self.__dict__.get("_chat_page_hidden") or self._is_virtual_recycling or not self._batch_cards:
+        if (
+            self.__dict__.get("_is_destroyed")
+            or self.__dict__.get("_chat_page_hidden")
+            or self._is_virtual_recycling
+            or not self._batch_cards
+        ):
             return
         # 🐛 跳转/历史加载期间禁止回收：`_load_history_to_index` 会把目标批次
         # prepend 到布局顶部，而此刻视口往往仍在消息列表底部 —— 新批次连同

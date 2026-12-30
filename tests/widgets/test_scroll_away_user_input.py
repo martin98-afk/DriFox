@@ -276,3 +276,50 @@ def test_loading_older_history_rechecks_anchor_position():
     win._on_scroll_changed(15)
     win._load_more_history_batches.assert_called_once()
     anchor.assert_called_once_with(prefer_bottom=True)
+
+
+def test_chat_viewport_and_forwarded_wheel_mark_once_before_moving(qapp, qtbot, monkeypatch):
+    from PyQt5.QtCore import QPoint, Qt
+    from PyQt5.QtGui import QWheelEvent
+    from PyQt5.QtWidgets import QScrollArea, QWidget
+
+    from plugins.qt_frontend.utils.motion import Animations
+    from plugins.qt_frontend.utils.scroll_tuning import install_fast_wheel, scroll_wheel_to
+
+    monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: True))
+
+    win = _make_win()
+    QWidget.__init__(win)
+    area = win.chat_scroll_area = QScrollArea()
+    qtbot.addWidget(area)
+    install_fast_wheel(area, native_scrollbar=False)
+    bar = area.verticalScrollBar()
+    content = QWidget()
+    content.setFixedSize(200, 1500)
+    area.setWidget(content)
+    area.resize(300, 240)
+    area.show()
+    qtbot.waitUntil(lambda: bar.maximum() > 500)
+    bar.setValue(500)
+    seen = []
+    win._mark_user_scroll_input = lambda: seen.append(bar.value())
+    win._wire_user_scroll_input()
+    viewport = area.viewport()
+    pos = viewport.rect().center()
+
+    def wheel():
+        return QWheelEvent(
+            pos, viewport.mapToGlobal(pos), QPoint(0, 5), QPoint(), Qt.NoButton, Qt.NoModifier, Qt.ScrollUpdate, False
+        )
+
+    direct = wheel()
+    qapp.sendEvent(viewport, direct)
+    assert direct.isAccepted() and bar.value() == 495
+    assert seen == [500]
+    assert scroll_wheel_to(area, wheel())
+    assert bar.value() == 490 and seen == [500, 495]
+    # 即使到达边界且没有 valueChanged，也必须收到这次上滚意图。
+    bar.setValue(0)
+    qapp.sendEvent(viewport, wheel())
+    assert seen == [500, 495, 0]
+    win.deleteLater()

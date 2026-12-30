@@ -31,7 +31,7 @@ time = _TimeProxy()
 from loguru import logger
 from PyQt5.QtCore import QMetaObject, QTimer, Qt, pyqtSlot
 
-from ...utils.scroll_tuning import cancel_wheel_animation, set_anchored_value, set_wheel_input_hook
+from ...utils.scroll_tuning import cancel_wheel_animation, has_wheel_input_hook, set_anchored_value, set_wheel_input_hook
 from ..chat_viewport import restored_offset
 from .constants import (
     AT_BOTTOM_TOLERANCE,
@@ -729,7 +729,7 @@ class ScrollFollowMixin:
         """把「真实用户滚动输入」接入 away 状态机（幂等）。
 
         away 置位只认这条链（见 `_on_scroll_changed`）：
-        - 滚轮 / 触控板：捕获视口和滚动条的 Wheel 事件。
+        - 滚轮 / 触控板：视口由接管器通知，滚动条直接捕获 Wheel 事件。
         - 卡片转发的滚轮：viewer / MessageCard 到边界后直接调
           ``scroll_wheel_to`` 滚外层，**不经过** viewport 过滤器 —— 靠接管器
           上的输入回调补上（漏掉这一条时，鼠标停在卡片上滚轮永远不算用户
@@ -765,9 +765,9 @@ class ScrollFollowMixin:
         except (AttributeError, RuntimeError):
             return
         try:
-            if (
-                obj is area.verticalScrollBar()
-                or (include_viewport and obj is area.viewport())
+            # 接管器会在移动前通知宿主。原生滚动条和没有接管器的视口仍由此处兜底。
+            if obj is area.verticalScrollBar() or (
+                include_viewport and obj is area.viewport() and not has_wheel_input_hook(area)
             ):
                 self._mark_user_scroll_input()
         except RuntimeError:

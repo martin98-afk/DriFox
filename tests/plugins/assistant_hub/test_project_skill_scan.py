@@ -60,3 +60,17 @@ def test_linked_project_skill_uses_resolved_target(tmp_path, monkeypatch):
     row, = project_skills.provider(tmp_path)
     assert row["name"] == "linked"
     assert row["path"] == str(link.resolve()) == str(target.resolve())
+
+
+def test_missing_skill_folder_does_not_initialize_assistants(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(project_skills, "enabled_for_active_assistant", lambda: calls.append(True) or False)
+    assert project_skills.provider(tmp_path) == []
+    assert not calls
+    root = project_skills.skills_root(tmp_path)
+    assert project_skills.watched_dirs(tmp_path) == [root]
+    folder = root / "example"
+    folder.mkdir(parents=True)
+    write_text_keep_eol(folder / "SKILL.md", "example")
+    assert project_skills.provider(tmp_path) == []
+    assert calls == [True]

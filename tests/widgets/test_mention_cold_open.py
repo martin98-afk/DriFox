@@ -296,3 +296,30 @@ def test_warm_workspace_does_not_flash_no_match_before_session_results(qtbot, mo
     finally:
         release.set()
     qtbot.waitUntil(lambda: card._item_widgets[0].item_data["name"] == "无匹配结果")
+
+
+def test_root_checks_run_in_scan_thread_and_only_valid_roots_are_watched(qtbot, tmp_path, monkeypatch):
+    import os
+
+    card = FileMentionCard()
+    qtbot.addWidget(card)
+    monkeypatch.setattr(card, "_fetch_session_items", lambda project: [])
+    first, second, missing = (tmp_path / name for name in ("first", "second", "missing"))
+    first.mkdir()
+    second.mkdir()
+    checks = []
+    is_dir = os.path.isdir
+
+    def checked(path):
+        if path in (str(first), str(second), str(missing)):
+            checks.append((path, threading.current_thread()))
+        return is_dir(path)
+
+    monkeypatch.setattr(os.path, "isdir", checked)
+    card.show_card(str(first), "", additional_roots=(str(second), str(missing)))
+    qtbot.waitUntil(lambda: not card._cache_dirty)
+    assert checks and all(thread is not threading.main_thread() for _, thread in checks)
+    assert card._watched_dirs == {str(first), str(second)}
+    card.show_card(str(second), "")
+    qtbot.waitUntil(lambda: not card._cache_dirty)
+    assert card._watched_dirs == {str(second)}
