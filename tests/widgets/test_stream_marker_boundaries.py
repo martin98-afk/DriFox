@@ -51,3 +51,45 @@ def test_fences_with_inline_markers_and_indented_lookalikes():
     text = "\n\n".join((intro, code, other, "未完成"))
     assert core._extract_closed_segments(text) == (len(text) - 3, [intro, code, other])
     assert core._extract_closed_segments(text, start=len(intro) + 2) == (len(text) - 3, [code, other])
+
+
+def test_prose_chunks_check_each_fence_tail_once(monkeypatch):
+    visits = []
+    original = core._fence_line_marks
+
+    def track(text, offset=0):
+        visits.append(offset)
+        return original(text, offset)
+
+    monkeypatch.setattr(core, "_fence_line_marks", track)
+    state = StreamScan.initial()
+    text = ""
+    for chunk in ["普通正文\n"] * 100 + ["~", "~"]:
+        text += chunk
+        state = state.advance(text)
+        assert not state.fence[0]
+    assert len(visits) == 102
+    text += "~svg"
+    state = state.advance(text)
+    assert state.fence == ("~~~", len(text) - 6)
+    assert state.chart_fence == core._scan_chart_fences(text)
+
+
+def test_scan_retains_extra_fields_and_rechecks_registration(monkeypatch):
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class ExtendedScan(StreamScan):
+        extra: str = ""
+
+    tags = ["plan"]
+    monkeypatch.setattr(core, "_registered_tag_names_safe", lambda: list(tags))
+    first = ExtendedScan(extra="保留").advance("<plan>正文")
+    second = first.advance("<plan>正文。")
+    assert isinstance(second, ExtendedScan) and second.extra == "保留"
+    assert first.tags == second.tags == ("plan",) and second.tail_cut == 0
+    tags.clear()
+    text = "<plan>正文。继续"
+    third = second.advance(text)
+    assert isinstance(third, ExtendedScan) and third.extra == "保留"
+    assert not third.tags and third.tail_cut == len(text)

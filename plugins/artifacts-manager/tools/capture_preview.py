@@ -11,6 +11,7 @@ from drifox_zero.sdk import ToolResult
 
 _MEDIA = (
     ("preview.png", "页面预览", b"\x89PNG\r\n\x1a\n"),
+    ("motion.mp4", "播放录屏", b"ftyp"),
     ("motion.webm", "播放录屏", b"\x1aE\xdf\xa3"),
     ("motion.gif", "动画预览", b"GIF8"),
 )
@@ -20,8 +21,9 @@ _SCHEMA = {
     "function": {
         "name": "capture_preview",
         "description": (
-            "生成本地网页的真实截图并在成果栏展示。需要录制动画、游戏或模拟时选 video，"
-            "额外录下 6 秒页面运动。仅支持项目内静态 HTML 与本地资源，无登录态、无外网，不录系统桌面。"
+            "为复杂独立网页或指定要实拍的页面生成截图并登记。简单 UI 方案按 visualization 行内展示即可。"
+            "video 额外录约 6 秒，优先 H.264 MP4，不可用时回退 WebM 或 GIF。"
+            "仅支持项目内静态 HTML 与本地资源，无登录态、无外网，不录系统桌面。"
             "通过会话 bash 使用 Python Playwright，返回可在进展和最终答复复用的 Markdown。"
         ),
         "parameters": {
@@ -38,11 +40,17 @@ _SCHEMA = {
 
 # 在命令工具内运行，沿用会话权限、取消、超时和工作目录。不从工作目录导入 Python 模块。
 _SCRIPT = r"""
-import base64, io, mimetypes, re, site, sys, time
+import base64, io, mimetypes, os, re, shutil, site, subprocess, sys, time
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 sys.path.append(site.getusersitepackages())
-from playwright.sync_api import sync_playwright, Error
+try:
+    from playwright.sync_api import sync_playwright, Error
+except ModuleNotFoundError as e:
+    # Windows 项目虚拟环境常没有 Playwright，尝试系统 Python 一次。
+    if e.name != 'playwright' or sys.platform != 'win32' or len(sys.argv) != 4:
+        raise
+    sys.exit(subprocess.call(['py', '-3', *sys.orig_argv[1:], 'retry']))
 
 root = Path.cwd().resolve()
 source = (root / sys.argv[1]).resolve(strict=True)
@@ -71,15 +79,36 @@ def serve(route):
                     headers={'Content-Security-Policy': "default-src 'self' data: blob: 'unsafe-inline'; object-src 'none'; frame-src 'none'; form-action 'none'"})
     route.abort()
 
+def encode_mp4(ffmpeg):
+    src = dest/'motion.webm'
+    if not ffmpeg or not src.is_file():
+        return
+    tmp = dest/'encoding.mp4'
+    try:
+        subprocess.run([ffmpeg,'-nostdin','-v','error','-n','-protocol_whitelist','file','-i',str(src),
+            '-an','-c:v','libx264','-preset','veryfast','-crf','18','-pix_fmt','yuv420p',
+            '-movflags','+faststart',str(tmp)], check=True, timeout=15)
+        with tmp.open('rb') as f:
+            if f.read(12)[4:8] != b'ftyp':
+                return
+        tmp.replace(dest/'motion.mp4')
+        src.unlink()
+    except (OSError, subprocess.SubprocessError):
+        print('MP4 encoding unavailable')
+    finally:
+        tmp.unlink(missing_ok=True)
+
 def browser_video(browser, page):
     # 无 Playwright ffmpeg 时用空白页编码。只传入当前标签页的图像，不请求摄像头或桌面权限。
     encoder = browser.new_page()
     try:
-        encoder.evaluate('''() => {
+        ext = encoder.evaluate('''() => {
             const c = document.createElement('canvas');
             c.width = 1280; c.height = 720;
             const ctx = c.getContext('2d');
-            const r = new MediaRecorder(c.captureStream(12), {mimeType:'video/webm'});
+            const mp4 = 'video/mp4;codecs=avc1.42001f';
+            const mimeType = MediaRecorder.isTypeSupported(mp4) ? mp4 : 'video/webm';
+            const r = new MediaRecorder(c.captureStream(12), {mimeType});
             window.addFrame = async data => {
                 const img = new Image();
                 img.src = 'data:image/jpeg;base64,'+data;
@@ -96,6 +125,7 @@ def browser_video(browser, page):
                 };
                 r.stop();
             });
+            return mimeType === mp4 ? 'mp4' : 'webm';
         }''')
         start = time.monotonic()
         for i in range(72):
@@ -107,7 +137,7 @@ def browser_video(browser, page):
         video_data = base64.b64decode(encoder.evaluate("()=>finish()"))
         if not video_data:
             raise RuntimeError('empty video')
-        (dest/'motion.webm').write_bytes(video_data)
+        (dest/('motion.'+ext)).write_bytes(video_data)
     finally:
         encoder.close()
 
@@ -130,7 +160,8 @@ with sync_playwright() as pw:
         browser = pw.chromium.launch(channel='chrome', headless=True)
     options = dict(viewport={'width':1280,'height':720}, accept_downloads=False, service_workers='block')
     movie = False
-    if video:
+    ffmpeg = os.getenv('DRIFOX_FFMPEG') or shutil.which('ffmpeg')
+    if video and ffmpeg:
         ctx = None
         try:
             ctx = browser.new_context(**options, record_video_dir=str(dest), record_video_size=options['viewport'])
@@ -168,6 +199,8 @@ with sync_playwright() as pw:
         recording.save_as(str(dest/'motion.webm'))
         recording.delete()
     browser.close()
+    if video:
+        encode_mp4(ffmpeg)
     print("video:" if video else "image:", "page errors:",len(errors))
 """
 
@@ -221,13 +254,22 @@ def _capture_impl(tool_ctx, path="", mode="auto", **kwargs):
             if f.resolve() != f or not f.is_file() or (size := f.stat().st_size) <= len(header):
                 continue
             with f.open("rb") as media:
+                if name.endswith(".mp4"):
+                    # ISO BMFF 的第一个 box 以 4 字节长度开头，后面才是 ftyp。
+                    box_size = int.from_bytes(media.read(4), "big")
+                    if not 16 <= box_size < size:
+                        continue
                 if media.read(len(header)) != header:
                     continue
         except OSError:
             continue
         items.append({"path": str(f), "description": label, "size": size})
-        prefix = "" if name.endswith(".webm") else "!"
+        prefix = "" if name.endswith((".mp4", ".webm")) else "!"
         lines.append(f"{prefix}[{label}]({f.as_uri()})")
+        if name == "motion.webm":
+            lines.append("H.264 MP4 编码不可用，已保留 WebM。可配置支持 libx264 的 FFmpeg。")
+        if name != "preview.png":
+            break
     if not items or not items[0]["path"].endswith(".png"):
         return ToolResult(False, error="未找到本轮预览文件，请检查浏览器环境和页面路径")
     output = str(run.get("text", ""))

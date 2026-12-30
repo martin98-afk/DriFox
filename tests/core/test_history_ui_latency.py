@@ -118,3 +118,47 @@ def test_interrupted_index_resumes_without_losing_or_reviving_messages(history, 
     assert not conn.execute("SELECT 1 FROM session_search_pending").fetchone()
     assert conn.execute("SELECT COUNT(*) FROM session_search_keys").fetchone()[0] == len(_large_history())
     assert list(message_log.fts_match(conn, "上半段定位")) == ["keep"]
+
+
+def test_branch_reuses_only_verified_snapshot_and_preserves_duplicates(history, monkeypatch):
+    engine = history._session_store
+    original = msg("原始", "assistant", reasoning_content="完整思考", tool_calls=[{"value": True}])
+    messages = [original, msg("中间"), original]
+    repo = engine.store.session_repo
+    prepared = repo.prepare_branch_save(messages)
+    with prepared, monkeypatch.context() as patch:
+        patch.setattr(message_log, "pack_object", lambda *_: pytest.fail("不应重新压缩"))
+        put(history, "branch", messages)
+    assert engine.get_full_session("branch")["messages"] == messages
+    # 嵌套的 True 和 1 用普通字典比较会误判相同。写入与后续增量保存都须识别。
+    before_edit = repo.prepare_branch_save(messages)
+    original["tool_calls"][0]["value"] = 1
+    with before_edit:
+        put(history, "modified", messages)
+    put(history, "branch", messages)
+    for sid in ("branch", "modified"):
+        restored = engine.get_full_session(sid)["messages"]
+        assert type(restored[-1]["tool_calls"][0]["value"]) is int
+        assert restored[0]["reasoning_content"] == "完整思考"
+
+
+def test_failed_initial_write_never_publishes_background_work(history, monkeypatch):
+    engine = history._session_store
+    repo = engine.store.session_repo
+    calls = []
+    monkeypatch.setattr(repo, "_schedule_index", calls.append)
+    messages = _large_history()
+    append = message_log.append_change
+
+    def abort(*args, **kwargs):
+        append(*args, **kwargs)
+        raise OSError("模拟提交失败")
+
+    with repo.prepare_branch_save(messages), monkeypatch.context() as patch:
+        patch.setattr(message_log, "append_change", abort)
+        assert not engine.save_session({"session_id": "failed", "messages": messages})
+    assert not calls and engine.get_session_header("failed") is None
+    assert not engine.store._db._conn.execute("SELECT 1 FROM session_search_pending").fetchone()
+    assert "failed" not in repo._digest_snapshot
+    put(history, "failed", messages)
+    assert calls == ["failed"]

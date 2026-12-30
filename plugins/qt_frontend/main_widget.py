@@ -1351,6 +1351,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     _reload_ctx_ready = pyqtSignal(int, str, object, str)
     # 冷打开在后台读完正文和工具附加字段，一次交给主线程。
     _history_load_ready = pyqtSignal(object, object)
+    _branch_ready = pyqtSignal(object, object, str)
     _interrupt_complete = pyqtSignal(object, object)  # 中断完成后主线程回调
     # [PERF] 图片附件后台编码完成回主线程：上下文打包 dict（含 user_content）
     _deferred_send_ready = pyqtSignal(object)
@@ -1748,6 +1749,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._reload_ctx_ready.connect(self._on_reload_ctx_ready)
 
         self._history_load_ready.connect(self._on_history_load_ready)
+        self._branch_ready.connect(self._on_branch_ready)
         self._pending_history_load = None
         # 正在异步加载的目标会话 id（重复点击同会话时据此识别已在本窗口加载中）
         self._loading_session_id = ""
@@ -2481,7 +2483,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """
         logger.debug(f"[_safe_duplicate_window] ENTER branch={branch}")
         try:
-            self._duplicate_window(branch=branch)
+            if not branch or not self._prepare_large_branch():
+                self._duplicate_window(branch=branch)
         except BaseException:
             import traceback
 
@@ -3370,7 +3373,59 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 没有分支数据，创建新会话
             self._create_new_session()
 
-    def _create_branched_session(self, messages: List[Dict], name: str, project: str = ""):
+    def _prepare_large_branch(self, messages=None, name="") -> bool:
+        """只延后界面操作。同步调用方和短对话仍在返回前完成创建。"""
+        source = self.session_manager.get_current_session()
+        if not source or source.is_temp or self.__dict__.get("_is_temp_scope"):
+            return False
+        rows = source.messages if messages is None else messages
+        if len(rows) < 500 and sum(len(m["content"]) for m in rows if isinstance(m.get("content"), str)) < 256 * 1024:
+            return False
+
+        # 源会话可能仍在流式输出。点击时隔离全部可变字段，后台不读取窗口或活动会话。
+        snapshot = copy.deepcopy(rows)
+        sid = source.session_id
+        title = name or f"{source.name or '对话'} [分支]"
+        project = self._current_project
+        history = self.history_manager
+        # 复用导航的取消机制。目标会话尚未创建，不能和任何历史记录合并。
+        request = self._pending_history_load = _HistoryLoadRequest("", None, "")
+        self._loading_session_id = ""
+
+        def prepare():
+            from .widgets.ui_helpers import prepare_history_display
+
+            if request is not self._pending_history_load:
+                return None
+            detached = ChatSession()
+            detached.messages = snapshot
+            display = prepare_history_display(detached)
+            if request is not self._pending_history_load:
+                return None
+            return display, history.prepare_branch_save(snapshot)
+
+        def ready(result, error):
+            if request is self._pending_history_load:
+                self._branch_ready.emit(request, (sid, title, project, snapshot, result), error)
+
+        self._gen_thread_pool.start(_CtxUsageSnapshotTask(prepare, ready), 1)
+        return True
+
+    def _on_branch_ready(self, request, payload, error):
+        if self._is_destroyed or request is not self._pending_history_load:
+            return
+        self._pending_history_load = None
+        sid, title, project, snapshot, prepared = payload
+        tm = TabManagerWindow.get_instance()
+        if not tm or tm._single_view() is not self or tm._current_view_session_id() != sid:
+            return
+        if error:
+            logger.warning(f"[Branch] 后台准备失败，改用同步分支: {error}")
+        tm.spawn_tab(
+            self, branch=True, branch_messages=snapshot, branch_name=title, project=project, prepared_branch=prepared
+        )
+
+    def _create_branched_session(self, messages: List[Dict], name: str, project: str = "", *, prepared_branch=None):
         """创建分支会话并渲染消息
 
         Args:
@@ -3443,7 +3498,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._virtual_scroll_timer.stop()
         session = self.backend.create_session()
         # 深拷贝隔离：源会话后台流式会继续写入其消息 dict，浅拷贝会串改分支快照
-        session.messages = copy.deepcopy(messages)
+        if prepared_branch is None:
+            session.messages = copy.deepcopy(messages)
+            display, write = None, contextlib.nullcontext()
+        else:
+            display, write = prepared_branch
+            # 只接管本次请求独有的快照。后续绑定若改变消息，显示入口会拒绝旧版本。
+            session.messages = display.session.messages
+            display.session = session
+            display.version = session._messages_version
         session.name = name
         session.topic_summary = name  # 同步 topic_summary，避免 _display_current_session 覆盖 title_edit
         # 记录分支所属项目(走 metadata 而非新增字段,保持核心数据模型不变)
@@ -3486,11 +3549,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self.input_area._initializing = False
 
         # 复用现有的会话显示逻辑
-        self._display_current_session()
+        self._display_current_session(prepared_history=display)
 
         # 分支创建即为一次变更，不能等到关窗才持久化。
         if session.messages:
-            self._commit_message_change()
+            with write:
+                self._commit_message_change()
 
         # 🆕 会话数据变更统一通知：分支创建新会话后历史面板 UI 需同步最新数据
         # （被分支的旧会话已 autosave 入库）+ 欢迎卡片失效 + 跨窗口广播
@@ -22467,12 +22531,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         # 含该 round 的全部消息（含本条助手回复）→ 新会话的初始上下文
         cutoff = round_ranges[resolved_round][1]
-        branch_messages = [copy.deepcopy(m) for m in canonical_messages[:cutoff]]
+        branch_messages = canonical_messages[:cutoff]
         if not branch_messages:
             return
 
         base_name = (session.name or "对话").replace(" [分支]", "")
         branch_name = f"{base_name} [分支]"
+        if self._prepare_large_branch(branch_messages, branch_name):
+            return
         project = self._current_project
 
         tm = TabManagerWindow.get_instance() or TabManagerWindow.create_instance()

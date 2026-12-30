@@ -363,3 +363,70 @@ def test_import_protects_local_archives_and_existing_files(ui_app, qtbot, tmp_pa
     assert len(bars) == 1
     assert all(path.name in bars[0].contentLabel.text() for path in files)
     bars[0].close()
+
+
+@pytest.mark.parametrize("action", ["activity", "cancel", "card", "title"])
+def test_large_branch_preparation(ui_app, qtbot, monkeypatch, action):
+    chat, tm = ui_app["chat_window"], ui_app["tm"]
+    qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
+    _reset_to_empty_session(chat)
+    history = chat.history_manager
+    source = _seed_history(chat, _make_messages(300, False), "branch-" + action)
+    chat._switch_to_session_by_id(source)
+    current = chat.session_manager.get_current_session()
+    original = current.messages[0]["content"]
+    entered, release, completed = Event(), Event(), Event()
+    main = get_ident()
+    prepare = history.prepare_branch_save
+    workers = []
+
+    def delayed(messages):
+        workers.append(get_ident())
+        entered.set()
+        try:
+            assert release.wait(5)
+            return prepare(messages)
+        finally:
+            completed.set()
+
+    monkeypatch.setattr(history, "prepare_branch_save", delayed)
+    monkeypatch.setattr(tm._activity_strip, "session_at", lambda index: source)
+    created = None
+    try:
+        if action == "card":
+            chat._on_branch_from_card_requested(259)
+        elif action == "title":
+            chat._safe_duplicate_window(branch=True)
+        else:
+            tm._on_tab_branch_requested(0)
+        qtbot.waitUntil(entered.is_set)
+        assert len(workers) == 1 and main not in workers
+        assert chat._current_session_id == source
+        chat.input_area.setPlainText("等待期间仍能打字")
+        if action == "cancel":
+            assert _session_manage(chat)["request_select"](source)
+            release.set()
+            qtbot.waitUntil(completed.is_set)
+            qtbot.wait(50)
+            assert chat._current_session_id == source
+            assert chat.input_area.toPlainText() == "等待期间仍能打字"
+            return
+        current.messages[0]["content"] = "此后源会话有修改"
+        with qtbot.waitSignal(chat._branch_ready, timeout=8000):
+            release.set()
+        created = chat._current_session_id
+        assert created != source
+        branch = chat.session_manager.get_current_session()
+        assert chat._prepared_history.matches(branch)
+        assert len(branch.messages) == (520 if action == "card" else 600)
+        assert branch.messages[0]["content"] == original
+        assert chat._current_project == "UI测试项目"
+        saved = history._session_store.get_full_session(created)
+        assert len(saved["messages"]) == len(branch.messages)
+        assert saved["messages"][0]["content"] == original
+    finally:
+        release.set()
+        chat.input_area.clear()
+        _reset_to_empty_session(chat)
+        for sid in {source, created} - {None}:
+            history.delete_history_by_id(sid, missing_ok=True)

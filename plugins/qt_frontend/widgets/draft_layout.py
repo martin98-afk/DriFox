@@ -32,7 +32,6 @@ class DraftLayout(QTimer):
         doc = edit.document()
         assert doc is not None
         self._count = doc.blockCount()
-        doc.contentsChange.connect(self._changed)
         edit.cursorPositionChanged.connect(self._check_cursor)
         bar = edit.verticalScrollBar()
         assert bar is not None
@@ -44,6 +43,7 @@ class DraftLayout(QTimer):
 
     @property
     def tail_row(self) -> int:
+        """已连续排版的文末区域起点。全文就绪时为 0，文末仍待排时为总段数。"""
         return self._hidden[-1][1] if self._hidden else 0
 
     def replace(self, insert: Callable[[str], None], text: str, *, show_tail: bool) -> None:
@@ -136,9 +136,7 @@ class DraftLayout(QTimer):
         else:
             self.stop()
 
-    def _changed(self, position: int, removed: int, added: int) -> None:
-        doc = self._edit.document()
-        assert doc is not None
+    def on_contents_change(self, doc: QTextDocument, position: int, added: int) -> None:
         previous, self._count = self._count, doc.blockCount()
         if self.loading_text is not None and added:
             # 普通 setPlainText 保留原生文首光标，撤回消息随后还会移至文末。

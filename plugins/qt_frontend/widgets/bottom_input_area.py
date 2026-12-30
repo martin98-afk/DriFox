@@ -1254,9 +1254,11 @@ class SendableTextEdit(TextEdit):
         current = self.document()
         assert current is not None
         source = None
-        if not pos and not removed and added > 1 and added == current.characterCount():
-            layout = self.__dict__.get("_draft_layout")
-            if layout:
+        layout = self.__dict__.get("_draft_layout")
+        if layout is not None:
+            # 高亮器初始化时会同步排版。先折起离屏段落，防止 Qt 将点击位置映射到未显示的行。
+            layout.on_contents_change(current, pos, added)
+            if not pos and not removed and added > 1 and added == current.characterCount():
                 source = layout.loading_text
         if self._placeholder_highlighter is None:
             self._check_placeholder_start(current, pos, added, source)
@@ -2935,15 +2937,18 @@ class SendableTextEdit(TextEdit):
         else:
             self.sendMessageRequested.emit()
 
-    def resizeEvent(self, event):
-        changed = event.size().width() != event.oldSize().width()
+    def resizeEvent(self, a0) -> None:
+        if a0 is None:
+            return
+        previous_width = a0.oldSize().width()
+        changed = a0.size().width() != previous_width
         anchor = None
         # QTextEdit 在 resizeEvent 里同步换行。先留下视口和光标附近的段落，避免每个拖动事件重排全文。
-        if changed and event.oldSize().width() > 0 and not getattr(self, "_ime_composing", False):
+        if changed and previous_width > 0 and not getattr(self, "_ime_composing", False):
             doc = self.document()
             if doc is not None and doc.blockCount() > 1 and (doc.blockCount() >= 256 or doc.characterCount() >= 32768):
                 anchor = self._ensure_draft_layout().before_resize()
-        super().resizeEvent(event)
+        super().resizeEvent(a0)
         if anchor is not None:
             self._draft_layout.after_resize(*anchor)
         self._position_send_button()
@@ -3851,6 +3856,27 @@ class SendableTextEdit(TextEdit):
         super().closeEvent(event)
 
 
+def _outline_axis(start, length, shift, ratio, cap, pad):
+    """仅从直边减去整物理像素，保留两个圆角在目标画布上的亚像素位置。"""
+    physical, step = ratio.as_integer_ratio()
+    first = start * ratio + shift
+    origin = math.floor((first - pad * ratio) / physical) * physical
+    minimum = 2 * cap + 4
+    span = minimum + (length - minimum) % step
+    last = first + span * ratio
+    # 源切片用整物理像素，目标还原为控件局部坐标。相邻切片共用分界线。
+    src = (
+        0,
+        math.ceil(first + cap * ratio) - origin,
+        math.floor(last - cap * ratio) - origin,
+        math.ceil(last + pad * ratio) - origin,
+    )
+    near = (origin - shift) / ratio
+    far = near + length - span
+    dest = (near, near + src[1] / ratio, far + src[2] / ratio, far + src[3] / ratio)
+    return (first - origin) / ratio, span, src, dest
+
+
 class InputGlowUnderlay(QWidget):
     """沿输入框和工具栏的共同外轮廓绘制投影与焦点环，鼠标事件穿透。"""
 
@@ -4033,42 +4059,55 @@ class InputGlowUnderlay(QWidget):
         if rect.adjusted(inset, 1, -inset, -1).contains(dirty) or rect.adjusted(1, inset, -1, -inset).contains(dirty):
             return
         # 圆角保持原始像素，直边只需一小段样本。拖宽、换行和多行粘贴复用同一张图。
-        ratio = self.devicePixelRatioF()
-        cap = self._radius + 2
-        side = 2 * cap + 4
-        pad = max(10, self._ambient_blur + 1, self._primary_blur + 1)
-        extent = side + 2 * pad
         painter = QPainter(self)
-        if min(rect.width(), rect.height()) < side or extent * ratio > 512 or not float(ratio).is_integer():
-            # 分数缩放时角的子像素相位取决于位置，按实际轮廓绘制以免产生接缝。
-            self._paint_outline(painter, rect)
-        else:
-            key = (
-                ratio, self._radius, self._dark, self._color.rgb(),
-                self._primary_alpha, self._primary_blur, self._ambient_alpha, self._ambient_blur,
-            )
-            if key != self._ring_key or self._ring_image is None:
-                pixels = round(extent * ratio)
-                image = QPixmap(pixels, pixels)
-                image.setDevicePixelRatio(ratio)
-                image.fill(Qt.transparent)
-                layer = QPainter(image)
-                self._paint_outline(layer, QRectF(pad, pad, side, side))
-                layer.end()
-                self._ring_key, self._ring_image = key, image
-            edge = cap + pad
-            src = (0, edge, edge + 4, extent)
-            xs = (rect.left() - pad, rect.left() + cap, rect.right() - cap, rect.right() + pad)
-            ys = (rect.top() - pad, rect.top() + cap, rect.bottom() - cap, rect.bottom() + pad)
-            for x, y in ((0, 0), (1, 0), (2, 0), (0, 1), (2, 1), (0, 2), (1, 2), (2, 2)):
-                dest = QRectF(xs[x], ys[y], xs[x + 1] - xs[x], ys[y + 1] - ys[y])
-                if dirty.intersects(dest):
-                    source = QRectF(
-                        src[x] * ratio, src[y] * ratio,
-                        (src[x + 1] - src[x]) * ratio, (src[y + 1] - src[y]) * ratio,
-                    )
-                    painter.drawPixmap(dest, self._ring_image, source)
+        self._draw_outline(painter, rect, dirty)
         painter.end()
+
+    def _draw_outline(self, painter: QPainter, rect: QRectF, dirty: QRectF) -> None:
+        ratio = painter.device().devicePixelRatioF()
+        step = ratio.as_integer_ratio()[1]
+        cap = self._radius + 2
+        pad = max(10, self._ambient_blur + 1, self._primary_blur + 1)
+        side = 2 * cap + 4
+        transform = painter.deviceTransform()
+        if (
+            step > 4
+            or min(rect.width(), rect.height()) < side
+            or (side + 2 * (pad + step)) * ratio > 512
+            or transform.m11() != ratio
+            or transform.m22() != ratio
+            or transform.isRotating()
+        ):
+            self._paint_outline(painter, rect)
+            return
+
+        left, width, sx, xs = _outline_axis(rect.x(), rect.width(), transform.dx(), ratio, cap, pad)
+        top, height, sy, ys = _outline_axis(rect.y(), rect.height(), transform.dy(), ratio, cap, pad)
+        sample = QRectF(left, top, width, height)
+        key = (
+            ratio,
+            self._radius,
+            self._dark,
+            self._color.rgb(),
+            sample,
+            self._primary_alpha,
+            self._primary_blur,
+            self._ambient_alpha,
+            self._ambient_blur,
+        )
+        if key != self._ring_key or self._ring_image is None:
+            image = QPixmap(sx[3], sy[3])
+            image.setDevicePixelRatio(ratio)
+            image.fill(Qt.GlobalColor.transparent)
+            layer = QPainter(image)
+            self._paint_outline(layer, sample)
+            layer.end()
+            self._ring_key, self._ring_image = key, image
+        for x, y in ((0, 0), (1, 0), (2, 0), (0, 1), (2, 1), (0, 2), (1, 2), (2, 2)):
+            dest = QRectF(xs[x], ys[y], xs[x + 1] - xs[x], ys[y + 1] - ys[y])
+            if dirty.intersects(dest):
+                source = QRectF(sx[x], sy[y], sx[x + 1] - sx[x], sy[y + 1] - sy[y])
+                painter.drawPixmap(dest, self._ring_image, source)
 
     def hideEvent(self, event):
         if self._glow_anim is not None and self._glow_anim.state() == QVariantAnimation.Running:
