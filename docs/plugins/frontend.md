@@ -2,6 +2,14 @@
 
 接入对话、工具调用和历史记录时，客户端只需要三个能力。`session.command` 执行命令，`session.state` 读取状态，`session.events` 订阅增量。后端保存模型配置、工具执行状态和原始会话。桌面客户端可以继续使用 Qt 的窗口、主题和布局，独立客户端可按自己的界面渲染这些数据。
 
+## 前端与后端的进程边界
+
+需要在关闭或替换前端后继续生成时，让独立进程运行 `cli.py serve --port 0`，由该进程加载服务插件和 `frontend-gateway`。在所有可信客户端中复用同一个服务地址和令牌。旧客户端退出时停止订阅即可，不要调用 `stop` 或 `close`。新客户端重新握手，用同一 `session_id` 打开会话，按上次已消费的 `seq` 补读事件。如果收到 `snapshot`，用它替换旧视图。已确认的消息不要重复发送。
+
+`--stdio` 适合由一个客户端管理的子进程。标准输入关闭时服务也会退出。现有 Qt 桌面默认通过进程内客户端连接本地会话。单独运行 `serve` 会创建独立的后端实例，不能接管另一个进程内尚未落库的生成任务。请勿让多个后端同时写同一会话。
+
+`session.state` 的 `excerpt` 查询可为独立前端生成已打开会话的当前纯文本摘录。它沿用上下文服务的长度限制和内容过滤规则，保留工具摘要，过滤系统消息、Hook、推理和工具结果。已发消息引用应优先显示该轮保存的快照，不能用当前摘录替代历史快照。该查询不提供历史快照，也不授予额外的历史访问权。
+
 ## 在 Qt 中接续当前对话
 
 独立前端默认使用自己的会话。要把正在生成的原会话呈现在另一套界面里，另外声明高权限的 `session.active`，仅限 Qt 主线程。可用[整窗插件入口](desktop-studio.md#让模型自己试运行和修复)自动路由。也可在已授权的 UI 回调中直接调用。
@@ -113,6 +121,7 @@ export async function connect(url, token) {
 | `list()` | `session.state` 的 `sessions` 查询，返回可见的历史会话 |
 | `open({title, project, agent, model})` | `session.command` 的 `open` 操作，创建会话。传入 `{session_id}` 可恢复已有会话。返回 `session_id` 和 `seq` |
 | `state(sid)` | `session.state` 的 `snapshot` 查询。返回消息、在途的 `stream`、交互请求 `pending`、`usage`、`context_activity`、运行状态和 `seq` |
+| `excerpt(sid)` | `session.state` 的 `excerpt` 查询，返回 `session_id`、`title`、`content_type` 和 `content`。需先打开该会话 |
 | `status(sid)` | `session.state` 的 `status` 查询，只返回 `session_id`、`seq`、`request_id`、`running`、`queued`、`busy` |
 | `send(sid, text, requestId)` | `session.command` 的 `send`，返回本次的 `request_id`。重试同一请求时沿用原 ID、正文和交互能力 |
 | `events(sid, seq)` | `session.events` 按 `after` 游标读增量，`wait_ms` 可取 0 至 25,000。客户端支持通过 `AbortSignal` 结束监听 |

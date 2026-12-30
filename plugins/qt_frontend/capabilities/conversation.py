@@ -14,7 +14,7 @@ from .title_core import _session_title_commit
 
 def _session_focus(host: Any):
     def focus(window_id: str = "", session_id: str = "", *, reopen: bool = False) -> bool:
-        if not session_id or (not window_id and not reopen):
+        if not isinstance(session_id, str) or not session_id.strip() or (not window_id and not reopen):
             return False
         tm = ui_core._resolve_tab_window()
         if not window_id:

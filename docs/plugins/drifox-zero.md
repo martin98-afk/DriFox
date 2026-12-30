@@ -149,6 +149,27 @@ def apply(ctx):
 
 提供方在其 UI 作用域内调用 `pool.inject(["browser.register"], lambda ready: ready["browser.register"](open_url))`。注册操作与使用操作分别授权，调用者无需知道提供方的插件名。卸载、撤权后旧处理函数失效，释放旧登记不会误删新登记。管理插件清单中的 `provides` 声明可审查的操作和允许的调用面。增加另一种浏览器只需取得同一个注册能力。增加全新的公共操作时，由负责该领域的管理插件定义操作契约，避免让一个通用转发方法代理所有权限。
 
+### 只读预览的数据契约
+
+`document.preview` 接受一个由字符串字段组成的对象。提供方在自己的界面中创建和释放文档，调用者不传控件、文档实例、窗口或回调。以下示例先显示占位文字，再用同一能力句柄提交一次正文。
+
+```python
+from uuid import uuid4
+
+preview = pool["document.preview"]
+key = uuid4().hex
+accepted = preview({
+    "op": "open", "id": key, "title": "会话摘录", "content_type": "text/plain",
+    "session_id": sid, "status": "当前摘录", "content": "正在读取…",
+})
+if accepted:
+    preview({"op": "update", "id": key, "content": text})
+```
+
+已有完整正文时可直接在 `open` 中提交。每次打开生成新 ID。`session_id` 和 `status` 可省略。延迟更新只能交给接受该请求的同一代提供者。文件树切换到其他文档后会丢弃旧更新。只有用户点击“打开原会话”时，文件树才通过 `session.focus(session_id=sid, reopen=True)` 请求当前前端导航。缺少该能力时仍可阅读文档。独立进程使用[会话协议](frontend.md#前端与后端的进程边界)取数据，自行渲染。
+
+### 启动入口
+
 主程序启动时，随包前端在自己的清单声明 `implements` 中的 `interaction.entries`、`interaction.entry.register` 权限和入口所需的启动模式。前端在注册回调里调用 `pool["interaction.entry.register"](mode, launch)`。管理插件通过 `contribute_all` 收集当次可用入口，重名报错，回调结束后写权限失效。独立 Zero 分发也可声明自己的直接启动入口。
 
 ## 在用户目录开发插件

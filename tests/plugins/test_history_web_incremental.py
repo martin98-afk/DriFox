@@ -161,6 +161,83 @@ def test_history_content_search_scopes_to_visible_session_and_team_member_ids(mo
     reg.clear()
 
 
+def test_remote_thread_visible_before_first_persist_and_merged_after_finish(monkeypatch):
+    web = _web()
+    records = _records()
+    states = {}
+    calls = []
+
+    def opened(*, window_id, metadata_only):
+        calls.append((window_id, metadata_only))
+        return [
+            dict(session_id="bg", thread=True, title="手机首问", project="项目 P", empty=True),
+            dict(session_id="draft", thread=True, title="未发送", empty=True),
+            dict(session_id="other", title="内部任务"),
+        ]
+
+    def api(cap):
+        if cap == "session.list":
+            return opened
+        return _api_for(records)(cap)
+
+    monkeypatch.setattr(web, "_api", api)
+    page = _make_page(web)
+    page.context = {}
+    page._snapshot = lambda: {"session_id": "s0", "window_id": "w0"}
+    page._runtime_states = lambda ended=None: dict(states)
+    page._project_names = lambda: ["项目 P"]
+    page._data = lambda: web.HistoryPage._data(page)
+    page.refresh = lambda: web.HistoryPage.refresh(page)
+    page.refresh()
+    assert not calls
+    states.update(bg="streaming", other="streaming")
+    web.HistoryPage._on_activity(page, {"session_id": "bg", "state": "streaming"})
+    rows = page._rows_cache[0]
+    assert [r["session_id"] for r in rows] == ["bg", "s0", "s1"]
+    assert rows[0]["state"] == "streaming" and rows[0]["title"] == "手机首问"
+    assert rows[1]["selected"] and not rows[0]["selected"]
+    assert page.emitted[-1][0] == "delta" and page.emitted[-1][1]["fronts"][0]["row"]["id"] == "bg"
+    for _ in range(5):
+        page._emit_state_refresh()
+    assert calls == [("w0", True)]
+    assert len(records) == 2
+
+    # 终态早于数据库写入。先保留原行和未读，落盘后使用正式标题且不能重复。
+    states.clear()
+    web.HistoryPage._on_activity(page, {"session_id": "bg", "state": ""})
+    assert page._rows_cache[0][0]["unread"]
+    records.insert(0, dict(session_id="bg", title="正式标题", project="项目 P", last_user_ts="2026-12-31 00:01:00"))
+    page.refresh()
+    rows = page._rows_cache[0]
+    assert [r["session_id"] for r in rows] == ["bg", "s0", "s1"]
+    assert rows[0]["title"] == "正式标题" and rows[0]["unread"]
+    assert not page._thread_rows
+
+
+def test_remote_threads_concurrent_completion_and_missing_save(monkeypatch):
+    web = _web()
+    page = _make_page(web)
+    clock = [1.0]
+    monkeypatch.setattr(web.time, "monotonic", lambda: clock[0])
+    threads = [dict(session_id=sid, thread=True, title=sid) for sid in ("a", "b", "c")]
+    monkeypatch.setattr(web, "_api", lambda cap: lambda **kw: threads)
+    snapshot = {"window_id": "w0", "session_id": "s0"}
+    # c 在侧栏收到第一次刷新前已经结束，最终保存还没完成。
+    page._pending_finished = {"c"}
+    rows = web._with_running_threads(page, [], snapshot, {"a": "streaming", "b": "question"})
+    assert [r["session_id"] for r in rows] == ["c", "b", "a"]
+    page._pending_finished.clear()
+    page._known_ids = {"a", "b", "c"}
+    page._unread = {"b", "c"}
+    recorded = [{"session_id": "c", "title": "已保存"}]
+    rows = web._with_running_threads(page, recorded, snapshot, {"a": "streaming"})
+    assert [r["session_id"] for r in rows] == ["b", "a", "c"]
+    clock[0] += 6
+    rows = web._with_running_threads(page, recorded, snapshot, {"a": "streaming"})
+    assert [r["session_id"] for r in rows] == ["a", "c"]
+    assert page._unread == {"c"}
+
+
 def test_state_refresh_emits_incremental_state_only(monkeypatch):
     """状态变化只推变化的行/成员（state 事件），不再重传全量 data。"""
     web = _web()

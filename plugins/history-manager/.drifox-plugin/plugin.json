@@ -23,6 +23,7 @@
     "ui.icons",
     "ui.session_preview",
     "session.history",
+    "session.list",
     "task.background",
     "session.history.write",
     "session.manage",

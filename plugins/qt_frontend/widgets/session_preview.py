@@ -2,7 +2,6 @@
 
 import threading
 import weakref
-
 from uuid import uuid4
 
 from PyQt5.QtCore import QObject, Qt, QTimer, pyqtSignal, pyqtSlot
@@ -42,11 +41,17 @@ class _ReferenceRequest(QObject):
 
     def start(self, title):
         snapshot = self._card is not None
-        if not self._preview({
-            "op": "open", "id": self._id, "title": title, "content_type": "text/plain",
-            "content": "等待本轮引用写入…" if snapshot else "正在读取引用内容…",
-            "session_id": self._sid, "status": "发送时快照" if snapshot else "当前摘录",
-        }):
+        if not self._preview(
+            {
+                "op": "open",
+                "id": self._id,
+                "title": title,
+                "content_type": "text/plain",
+                "content": "等待本轮引用写入…" if snapshot else "正在读取引用内容…",
+                "session_id": self._sid,
+                "status": "发送时快照" if snapshot else "当前摘录",
+            }
+        ):
             self.deleteLater()
             return False
         if snapshot:
@@ -66,13 +71,13 @@ class _ReferenceRequest(QObject):
         try:
             self.loaded.emit(text)
         except RuntimeError:
-            pass  # 已切走，文档由预览页释放
+            pass  # 输入框已销毁，不再投递正文
 
     def _read_snapshot(self):
         card = self._card()
         try:
             text = _snapshot(card, self._sid) if card is not None else ""
-        except (RuntimeError, AttributeError):
+        except RuntimeError, AttributeError:
             text = ""
         if text is None and self._attempts < 30:
             if not self._attempts:
@@ -87,11 +92,14 @@ class _ReferenceRequest(QObject):
     @pyqtSlot(str)
     def _show_body(self, text):
         if not text:
-            text = ("未找到可引用的内容。原会话可能已移除或没有可用正文。" if self._card is None
-                    else "本次没有可用的引用快照。可尝试打开原会话。")
+            text = (
+                "未找到可引用的内容。原会话可能已移除或没有可用正文。"
+                if self._card is None
+                else "本次没有可用的引用快照。可尝试打开原会话。"
+            )
         try:
             self._preview({"op": "update", "id": self._id, "content": text})
-        except (PermissionError, RuntimeError):
+        except PermissionError, RuntimeError:
             pass  # 等待期间已撤权或卸载。
         finally:
             self.deleteLater()

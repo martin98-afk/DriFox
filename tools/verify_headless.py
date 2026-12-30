@@ -204,10 +204,10 @@ def verify(python=sys.executable, *, desktop_source=False):
                     assert line, (root / "runtime.log").read_text(errors="replace")[-2600:]
                     ready = json.loads(line)
                     assert ready["type"] == "ready" and ready["transport"] == "http"
-                    client(ready["url"])
                     client(ready["url"], "detach")
                     assert server.poll() is None
                     client(ready["url"], "resume")
+                    client(ready["url"])
                 finally:
                     server.terminate()
                     try:

@@ -413,11 +413,13 @@ async function replaceFrontend(url, phase) {
   const client = httpSessionClient(url, process.env.DRIFOX_FRONTEND_TOKEN, features)
   await client.handshake()
   if (phase === "detach") {
-    const { session_id, seq } = await client.open({ title: "前端进程退出验收" })
-    await client.send(session_id, "前端关闭后继续生成", "detach-turn")
+    const config_id = (await client.options()).providers[0].id
+    const { session_id, seq } = await client.open({ title: "前端进程退出验收", model: { config_id } })
+    // 普通对话验证正文增量。涉及实际操作的请求由运行时先核验交付证据。
+    await client.send(session_id, "你好，请讲一个小故事", "detach-turn")
     for await (const event of client.events(session_id, seq)) {
       if (event.type === "stream_chunk" && event.text) {
-        assert.ok(event.text.length < expected.length)
+        assert.ok(event.text.length < expected.length, JSON.stringify(event).slice(0, 400))
         await writeFile("detached.json", JSON.stringify({ session_id, seq: event.seq, text: event.text }))
         console.log(JSON.stringify({ detached: true }))
         return

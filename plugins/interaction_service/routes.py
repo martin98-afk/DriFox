@@ -89,9 +89,9 @@ class DocumentRoute(Route):
         def invoke(payload, *args, **kwargs):
             if args or kwargs or type(payload) is not dict:
                 return False
-            if any(type(k) is not str or type(v) is not str for k, v in payload.items()):
-                return False
             request = payload.copy()
+            if any(type(k) is not str or type(v) is not str for k, v in request.items()):
+                return False
             op = request.get("op")
             key = request.get("id")
             if not key or len(key) > 128 or "content" not in request:

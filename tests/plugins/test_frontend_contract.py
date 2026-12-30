@@ -70,11 +70,14 @@ def test_backend_has_no_qt_imports_or_named_frontend_services():
         "runtime_service", "runtime_bridge", "fox-runtime", "model_service", "model_backend",
         "context_service", "context_pipeline", "hook_service", "hook_dispatch",
     )
+    roots = [ROOT / "drifox-zero/drifox_zero", ROOT / "fox-runtime/src/fox_runtime"]
     for folder in directories:
         plugin = ROOT / "plugins" / folder
-        assert plugin.is_dir()
         manifest = (plugin.parent if plugin.name == "services" else plugin) / ".drifox-plugin/plugin.json"
         assert "service.qt_frontend:" not in manifest.read_text(encoding="utf-8")
+        roots.append(plugin)
+    for plugin in roots:
+        assert plugin.is_dir()
         for path in plugin.rglob("*.py"):
             if "deps" in path.parts:
                 continue

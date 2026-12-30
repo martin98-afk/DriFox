@@ -70,6 +70,54 @@ def _known_session_ids(page) -> Set[str]:
     return page.__dict__.get("_known_ids", set())
 
 
+def _with_running_threads(page, records, snapshot, states):
+    """后台首轮早于历史入库。只借用本窗口已经启动的网页线程，不保存空草稿。"""
+    box = page.__dict__
+    pending = box.setdefault("_thread_rows", {})
+    active = {sid for sid, state in states.items() if state in ("streaming", "thinking", "question")}
+    candidates = (active | box.get("_pending_finished", set())) - _known_session_ids(page)
+    candidates.discard(snapshot.get("session_id"))
+    if not candidates and not pending:
+        return records
+
+    saved = {record.get("session_id") for record in records}
+    candidates -= saved
+    window_id = snapshot.get("window_id")
+    if candidates and window_id and callable(opened := _api("session.list")):
+        try:
+            sessions = opened(window_id=window_id, metadata_only=True)
+        except Exception as exc:
+            logger.debug("读取后台会话列表失败: {}", exc)
+            sessions = []
+        for item in sessions or []:
+            sid = item.get("session_id")
+            if sid in candidates and item.get("thread"):
+                pending[sid] = {
+                    "session_id": sid,
+                    "title": item.get("title") or "新对话",
+                    "project": item.get("project") or "默认项目",
+                    "last_user_ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                }
+
+    # 终态通知可能先于异步历史写入。仅对尚未入库的结束行短时补查，失败不留下幽灵行。
+    now = time.monotonic()
+    waiting = False
+    for sid, row in list(pending.items()):
+        if sid in saved:
+            del pending[sid]
+        elif sid in active:
+            row.pop("_expires", None)
+        elif now >= row.setdefault("_expires", now + 5):
+            del pending[sid]
+            box.get("_unread", set()).discard(sid)
+        else:
+            waiting = True
+    timer = box.get("_thread_timer")
+    if waiting and timer is not None and not timer.isActive() and page.isVisible():
+        timer.start()
+    return [*reversed(pending.values()), *records] if pending else records
+
+
 def _apply_unread_transitions(
     page, states: dict[str, str], known: Set[str] | None = None, current_id: str | None = None
 ) -> bool:
@@ -432,6 +480,10 @@ class HistoryPage(WebUIPage):
         self._state_timer.setSingleShot(True)
         self._state_timer.setInterval(120)
         self._state_timer.timeout.connect(self._emit_state_refresh)
+        self._thread_timer = QTimer(self)
+        self._thread_timer.setSingleShot(True)
+        self._thread_timer.setInterval(350)
+        self._thread_timer.timeout.connect(self.refresh)
         # 低频对账：状态/未读事件偶发丢失时按推送基线补发（不可见页不取数）
         self._state_reconcile_timer = QTimer(self)
         self._state_reconcile_timer.setInterval(30_000)
@@ -515,6 +567,7 @@ class HistoryPage(WebUIPage):
             if post_to_main(lambda p=payload: self._on_activity(p)):
                 return
         ended_now = False
+        new_row = False
         if isinstance(payload, dict) and "state" in payload and "event_type" not in payload:
             sid = str(payload.get("session_id") or "")
             state = str(payload.get("state") or "")
@@ -523,6 +576,7 @@ class HistoryPage(WebUIPage):
                 callback_states = box.setdefault("_callback_states", {})
                 prev = callback_states.get(sid, "")
                 if state:
+                    new_row = not prev and sid not in _known_session_ids(self)
                     callback_states[sid] = state
                     box.setdefault("_ended_sids", set()).discard(sid)
                 else:
@@ -542,8 +596,8 @@ class HistoryPage(WebUIPage):
                     return
             except RuntimeError:
                 return
-        if ended_now:
-            # 结束是最敏感时刻：不等 120ms 节流窗口，立即按推送基线补发差异
+        if ended_now or new_row:
+            # 新会话首现和结束都不等工具事件的 120ms 节流窗口。
             self._emit_state_refresh()
             return
         # 活动事件高频（每次工具调用一对）：节流合并——首个事件启动定时器，
@@ -575,6 +629,19 @@ class HistoryPage(WebUIPage):
             return
         ended = self.__dict__.get("_ended_sids")
         states = self._runtime_states(ended) if ended else self._runtime_states()
+        # 状态补丁只能改已有行。新出现的会话需要先建行，后台结束时再与正式记录对齐。
+        box = self.__dict__
+        previous = box.get("_pushed_states", box.get("_last_states", {}))
+        threads = box.get("_thread_rows", {})
+        started = (states.keys() - previous.keys()) | box.get("_pending_finished", set())
+        if (
+            started - _known_session_ids(self)
+            or started.intersection(threads)
+            or (previous.keys() - states.keys()).intersection(threads)
+            or box.get("_pending_fronts")
+        ):
+            self.refresh()
+            return
         _sync_activity(self, states, publish=True)
 
     def _sync_run_state_overlay(self, raise_top: bool = True) -> None:
@@ -622,9 +689,10 @@ class HistoryPage(WebUIPage):
         overlay = getattr(self, "_run_state_overlay", None)
         if overlay is not None:
             overlay.pause()
-        timer = getattr(self, "_state_reconcile_timer", None)
-        if timer is not None:
-            timer.stop()
+        for key in ("_state_reconcile_timer", "_thread_timer"):
+            timer = getattr(self, key, None)
+            if timer is not None:
+                timer.stop()
         super().hideEvent(event)
 
     def refresh_style(self) -> None:
@@ -799,9 +867,11 @@ class HistoryPage(WebUIPage):
         except Exception:
             return []
 
-        current_id = str(self._snapshot().get("session_id") or "")
+        snapshot = self._snapshot()
+        current_id = str(snapshot.get("session_id") or "")
         ended = self.__dict__.get("_ended_sids")
         states = self._runtime_states(ended) if ended else self._runtime_states()
+        records = _with_running_threads(self, records, snapshot, states)
         # 当前窗口的临时会话（不落盘、不属于任何项目）：只进「最近」分组
         temp_api = api.get("temp_sessions") if isinstance(api, dict) else None
         try:
