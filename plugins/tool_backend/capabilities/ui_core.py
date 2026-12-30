@@ -7,7 +7,7 @@ from typing import Any
 from loguru import logger
 
 from . import process_core
-from ._shared_policy import tool_policy_api as _tool_policy_api
+from .tool_read import tool_read as _tool_read
 
 from .injection import tool_inject
 
@@ -150,30 +150,6 @@ def _project_workdir(host: Any):
 
 def _sync_working_directory(host: Any):
     return host._sync_working_directory
-
-
-def _tool_read(host: Any):
-    """工具注册表的只读查询面（不含注册/修改，那是 tool.inject）。"""
-
-    def api() -> dict:
-        from ..toolkit.registry import ToolRegistry
-
-        reg = ToolRegistry.get_instance()
-        return {
-            "names": reg.names,
-            "schemas": reg.schemas,
-            "get": reg.get,
-            "has": reg.has,
-            "groups": reg.group_map,
-            "is_no_prune": reg.is_no_prune,
-            "is_no_offload": reg.is_no_offload,
-            "is_danger": reg.get_danger,
-            "is_protected": reg.is_protected,
-            # 工具权限策略（tool_search 中转前的安全判定）
-            "policy": _tool_policy_api(),
-        }
-
-    return api
 
 
 def _tool_register(host: Any, ctx: Any):

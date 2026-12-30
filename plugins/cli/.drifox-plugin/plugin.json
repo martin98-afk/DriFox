@@ -15,8 +15,9 @@
     "services": true
   },
   "capabilities": [
+    "interaction.entry.register",
     "service.session_service:chat_session",
-    "service.model_service:provider_registry",
+    "service.model_service:provider_catalog",
     "service.session_service:session_command",
     "service.session_service:session_state",
     "service.session_service:session_subscribe",
@@ -35,8 +36,8 @@
     "service.tool_service:workspace"
   ],
   "system_services": {
-    "entries": {
-      "cli": "launch"
+    "implements": {
+      "interaction.entries": "register_entries"
     }
   },
   "reload_paths": {

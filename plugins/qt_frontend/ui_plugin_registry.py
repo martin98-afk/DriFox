@@ -2790,12 +2790,6 @@ class UIPluginRegistry:
 
     # ── 通用服务槽 ──
 
-    def register_service(self, name: str, instance: Any, plugin_name: str = "") -> None:
-        """兼容未使用能力池的旧插件，不能覆盖已经公布的具名能力。"""
-        if name.startswith("service."):
-            raise ValueError(f"具名服务须使用 publish_service 发布 {name}")
-        self._services[name] = (plugin_name, instance)
-
     def publish_service(self, cap_id, pool, instance, *, methods, properties=()) -> None:
         """插件持自己的 UI 池发布操作，表内只留旧名称到受控接口的映射。"""
         from drifox_zero.capabilities.catalog import service_owner
@@ -2813,18 +2807,12 @@ class UIPluginRegistry:
         from .ui_services import PublishedService
 
         entry = self._services.get(name)
-        if entry is None:
-            if name.startswith("service."):
-                # 旧扩展只登记过短名称，不影响新扩展的完整 ID。
-                entry = self._services.get(name.partition(":")[2])
-            else:
-                candidates = [e for key, e in self._services.items() if key.endswith(":" + name)]
-                entry = candidates[0] if len(candidates) == 1 else None
-        if entry is None:
+        if entry is None and not name.startswith("service."):
+            candidates = [e for key, e in self._services.items() if key.endswith(":" + name)]
+            entry = candidates[0] if len(candidates) == 1 else None
+        if entry is None or not isinstance(entry[1], PublishedService):
             return None
         service = entry[1]
-        if not isinstance(service, PublishedService):
-            return service
         import sys
 
         from .dependencies import extensions_capabilities
@@ -6317,12 +6305,6 @@ class UIPluginRegistry:
                 f"用户修复文件后下次 watchfiles 重载将自动重试"
             )
 
-    def register_subagent_executor(self, plugin_name: str, kind: str, factory) -> bool:
-        """登记本 UI 插件拥有的子代理执行器，在组件卸载时自动摘除。"""
-        from .dependencies import register_executor
-
-        return register_executor(kind, factory, plugin_name)
-
     def reload_plugin(self, plugin_name: str, plugin_path) -> bool:
         """重新加载插件 UI（先卸载后加载）"""
         return self.load_plugin(plugin_name, plugin_path)
@@ -6466,9 +6448,6 @@ class UIPluginRegistry:
                     call_entry(unload_ui, UIEntry(self, plugin_name, views))
         except Exception as e:
             logger.warning(f"[UIPluginRegistry] unload_ui 回调失败 ({plugin_name}): {e}")
-        from .dependencies import remove_executors
-
-        remove_executors(plugin_name)
         # 清理前记录被移除的类型。新版本删掉渲染器时，已显示的块也要回到默认展示。
         self._custom_refresh.retire(k for k, v in self._content_renderers.items() if v.plugin_name == plugin_name)
         self._content_renderers = {k: v for k, v in self._content_renderers.items() if v.plugin_name != plugin_name}

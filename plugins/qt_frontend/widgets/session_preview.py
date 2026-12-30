@@ -123,19 +123,17 @@ def show_reference(edit, link):
         owner = owner.parentWidget()
     if not callable(getattr(host, "handle_recommended_question", None)):
         host = None
-    from ..ui_plugin_registry import UIPluginRegistry
+    from drifox_zero.sdk import caps_for
 
-    page = UIPluginRegistry.get_instance().open_workbench_page("file-tree")
-    preview = getattr(page, "preview_readonly", None)
-    if not callable(preview):
-        from ..qt.info_bar import InfoBar
-
-        InfoBar.warning("无法预览会话", "请启用或更新文件树插件。", parent=edit.window())
-        return
+    preview = caps_for("document.preview", surface="ui")
     Colors.refresh()
     document = _ReferenceDocument(link.session_id, host, card)
-    if preview(
+    if preview and preview(
         link.title, document, status="发送时快照" if card is not None else "当前摘录",
         action_text="打开原会话", on_action=document.open_source if host is not None else None,
     ):
         document.start()
+    else:
+        from ..qt.info_bar import InfoBar
+
+        InfoBar.warning("无法预览会话", "没有可用的文档预览插件。", parent=edit.window())

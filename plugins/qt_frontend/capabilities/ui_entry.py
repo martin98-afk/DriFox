@@ -37,10 +37,8 @@ _CONTROLS = frozenset(
 )
 _ENTRY_CONTROLS = _CONTROLS | {
     "publish_service",
-    "register_service",
     "register_sync_directory",
     "register_sync_file",
-    "register_subagent_executor",
     "subscribe_event",
     "get_ui_module",
     "list_ui_module_ids",
@@ -55,11 +53,19 @@ _ENTRY_CONTROLS = _CONTROLS | {
 }
 
 
-def _forward(registry, name, scope):
+def _forward(registry, name, scope, plugin):
     # 返回普通函数，避免从绑定方法的 __self__ 取到宿主注册表。
     def call(*args, **kwargs):
         if scope is not None and scope.closed:
             raise PermissionError("插件 UI 作用域已关闭")
+        if name in {"register_sync_directory", "register_sync_file", "subscribe_event"}:
+            if (args[0] if args else kwargs.get("plugin_name")) != plugin:
+                raise PermissionError("不能为其他插件登记资源")
+        elif name == "publish_service":
+            from drifox_zero.capabilities.catalog import service_owner
+
+            if service_owner(args[0] if args else kwargs.get("cap_id", "")) != plugin:
+                raise PermissionError("不能为其他插件发布服务")
         return getattr(registry, name)(*args, **kwargs)
 
     return call
@@ -101,7 +107,7 @@ class UIEntry:
             scope = caps.scope_for(plugin, "ui")
             self.__resolve_slots = _slot_resolver(registry, plugin, views, caps, scope)
         self.__controls = MappingProxyType(
-            {} if views is not None else {name: _forward(registry, name, scope) for name in names}
+            {} if views is not None else {name: _forward(registry, name, scope, plugin) for name in names}
         )
 
     def __getitem__(self, name):

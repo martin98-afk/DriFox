@@ -685,7 +685,7 @@ def _run_status():
 def _run_providers(args):
     """列出已配置的模型供应商"""
     try:
-        from .dependencies import provider_registry
+        from .dependencies import provider_catalog
         from .dependencies import base_settings
 
         settings = base_settings()
@@ -714,7 +714,7 @@ def _run_providers(args):
             print("  (暂无已保存的供应商配置)")
             print()
             print("  可用内置供应商:")
-            registry = provider_registry.ProviderRegistry.get_instance()
+            registry = provider_catalog
             for pname in registry.names():
                 default_model = (registry.get(pname).default_model or "").strip() or "未设默认模型"
                 print(f"    \033[33m{pname}\033[0m  \033[90m({default_model})\033[0m")

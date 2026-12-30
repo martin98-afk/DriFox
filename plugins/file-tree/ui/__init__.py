@@ -8,12 +8,6 @@ from loguru import logger
 # 本插件接管的是哪个工作台页（也是 workbench:page 的 entry_id）
 _PAGE_ID = "file-tree"
 
-# 宿主在 register_ui 里传进来的注册表实例。仅作能力面的兜底通路：
-# 能力池瞬时不可用（declared 解析失败 / provider 未注册）时，插件自己的页
-# 仍能取到，不让「预览打开」因为一条旁路能力失效而整个掉到系统默认程序。
-_HOST_REGISTRY = None
-
-
 def _create_page(parent=None, context=None):
     """首次打开时才加载预览器和多媒体后端，注册和文件接管不依赖页面实例。"""
     from .cards import FileTreeCard
@@ -23,8 +17,11 @@ def _create_page(parent=None, context=None):
 
 def register_ui(registry):
     """注册 file-tree 的 UI 组件，子模块的换代由加载器按对象身份处理。"""
-    global _HOST_REGISTRY
-    _HOST_REGISTRY = registry
+    from drifox_zero.sdk import pool_for
+
+    pool_for(surface="ui").inject(
+        ["document.preview.register"], lambda ready: ready["document.preview.register"](_preview_document)
+    )
 
     # 注册工作台页签（右侧边栏常驻；自动注册对应命令 /file-tree）
     # order_hint=15 只决定页签排列位置（排在最后）；default_landing=True 才是
@@ -65,34 +62,15 @@ def _can_open(path: str) -> bool:
 
 
 def _workbench_page():
-    """取文件树页实例：能力池 window.workbench 优先，宿主注册表兜底
+    from drifox_zero.sdk import caps_for
 
-    ⚠️ 能力面是首选通路（授权与卸载清理都归能力池）；但页面访问是插件
-    自己的页，能力面瞬时不可用时不该让预览功能完全失效——register_ui 传入
-    的注册表是宿主显式交给插件的对象，不是绕过授权的私有 import。
-    """
-    try:
-        from drifox_zero.sdk import caps_for
+    workbench = caps_for("window.workbench", surface="ui")
+    return workbench["page"](_PAGE_ID) if workbench else None
 
-        workbench = caps_for("window.workbench", plugin="file-tree", surface="ui")
-        if workbench is not None:
-            page = workbench["page"](_PAGE_ID)
-            if page is not None:
-                return page
-            logger.debug("[file-tree] window.workbench 未返回页面，尝试注册表兜底")
-        else:
-            logger.warning("[file-tree] window.workbench 能力不可用，走注册表兜底")
-    except Exception as e:
-        logger.warning(f"[file-tree] window.workbench 取页异常，走注册表兜底: {e}")
-    registry = _HOST_REGISTRY
-    opener = getattr(registry, "open_workbench_page", None) if registry is not None else None
-    if not callable(opener):
-        return None
-    try:
-        return opener(_PAGE_ID)
-    except Exception as e:
-        logger.warning(f"[file-tree] 注册表兜底取页失败: {e}")
-        return None
+
+def _preview_document(title, document, **options):
+    page = _workbench_page()
+    return bool(page and page.preview_readonly(title, document, **options))
 
 
 def _open_file(path: str, meta: Optional[dict] = None) -> bool:

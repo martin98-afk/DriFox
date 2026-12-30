@@ -954,7 +954,8 @@ def test_external_executor_dispatch_without_local_model(store, manager, monkeypa
         return runtime.SubAgentExecutor(**kwargs)
 
     reg = SubAgentExecutorRegistry.get_instance()
-    reg.register("acp", factory, "fixture")
+    factory.id = "acp"
+    reg.register(factory, source="plugin:fixture")
     monkeypatch.setattr(runtime.SubAgentExecutor, "start", lambda self: None)
     ctx = {"session_id": "session", "sub_agent_manager": manager}
     try:
@@ -968,25 +969,34 @@ def test_external_executor_dispatch_without_local_model(store, manager, monkeypa
 
 def test_adapter_plugin_lifecycle_and_followup(store, manager, tmp_path, monkeypatch):
     from plugins.session_backend.core.conversation.agent import Agent
-    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.extension_host.loaders.runtime_component_loader import RuntimeComponentLoader
     from plugins.runtime_bridge.registries.subagent_executor_registry import SubAgentExecutorRegistry
 
-    plugins = UIPluginRegistry()
+    from tools.eol_guard import write_text_keep_eol
     registry = SubAgentExecutorRegistry()
     monkeypatch.setattr(SubAgentExecutorRegistry, "get_instance", lambda: registry)
-    source = tmp_path / "ui" / "__init__.py"
-    source.parent.mkdir()
+    plugins = RuntimeComponentLoader("subagent_executors", registry)
+    root = tmp_path / "fixture-adapter"
+    source = root / "subagent_executors" / "remote.py"
+    source.parent.mkdir(parents=True)
+    (root / ".drifox-plugin").mkdir()
+    write_text_keep_eol(root / ".drifox-plugin/plugin.json", json.dumps({
+        "name": root.name, "version": "1.0.0", "components": {"subagent_executors": True},
+        "capabilities": ["runtime.executor.register"]
+    }))
     code = """from drifox_zero.sdk import ExternalSubAgentExecutor
 
 class Remote(ExternalSubAgentExecutor):
+    id = "acp"
     def execute_turn(self, messages, model):
         return f"{self.executor_spec['provider']}/{model}/{len(messages)}"
 
-def register_ui(registry):
-    registry.register_subagent_executor("fixture-adapter", "acp", Remote)
+def register(pool):
+    pool["runtime.executor.register"](Remote)
 """
-    source.write_text(code, encoding="utf-8")
-    assert plugins.load_plugin("fixture-adapter", tmp_path)
+    write_text_keep_eol(source, code)
+    plugins.scan_roots([tmp_path])
+    assert registry.kinds() == ["acp"]
     try:
         agent = Agent.from_dict({"name": "remote", "model": "demo", "executor": {"kind": "acp", "provider": "test"}})
         manager._agent_manager.get_agent = lambda name: agent
@@ -1000,8 +1010,8 @@ def register_ui(registry):
         follow = tools._subagent_thread_impl(ctx, thread_id=thread, action="send", message="second")
         assert follow.success, follow.error
         assert store.messages(follow.content["turn_id"])[-1]["content"] == "test/demo/5"
-        source.write_text(code.replace('"acp"', '"replacement"'), encoding="utf-8")
-        assert plugins.reload_plugin("fixture-adapter", tmp_path)
+        write_text_keep_eol(source, code.replace('"acp"', '"replacement"'))
+        assert plugins.reload_plugin("fixture-adapter")
         assert registry.kinds() == ["replacement"]
         assert not tools.dispatch_task(ctx, "remote", "third").success
     finally:
@@ -1012,13 +1022,16 @@ def register_ui(registry):
 def test_acp_stdio_echo_from_plugin(store, manager, monkeypatch, tmp_path):
     pytest.importorskip("acp", reason="通过 uv run --with agent-client-protocol 安装可选协议测试依赖")
     from plugins.session_backend.core.conversation.agent import AgentManager
-    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.extension_host.loaders.runtime_component_loader import RuntimeComponentLoader
 
     demo = Path(__file__).parent / "e2e" / "acp-echo"
-    registry = UIPluginRegistry()
+    from plugins.runtime_bridge.registries.subagent_executor_registry import SubAgentExecutorRegistry
+
+    registry = RuntimeComponentLoader("subagent_executors", SubAgentExecutorRegistry.get_instance())
     manifest = json.loads((demo / ".drifox-plugin/plugin.json").read_text(encoding="utf-8"))
-    assert manifest["components"]["ui"] and manifest["components"]["agents"]
-    assert registry.load_plugin(manifest["name"], demo)
+    assert manifest["components"]["subagent_executors"] and manifest["components"]["agents"]
+    registry.scan_roots([demo.parent])
+    assert SubAgentExecutorRegistry.get_instance().has(manifest["name"])
     try:
         agent = AgentManager(str(demo / "agents")).get_agent("acp-echo")
         assert agent is not None and agent.is_external()

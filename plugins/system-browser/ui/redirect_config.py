@@ -7,19 +7,14 @@
 配置项（DEFAULT_CONFIG 说明）：
 - enabled         全局总开关：False 时所有拦截全部失效（走原系统逻辑）
 - intercept_web   拦截「打开网页」（http/https，覆盖全部入口：
-                  webbrowser.open / QDesktopServices / os.startfile / bash start）
+                  前端点击 / 工具打开）
                   → 内置浏览器
-- intercept_html  拦截「打开本地 html 文件」（file:// / os.startfile /
+- intercept_html  拦截「打开本地 html 文件」（file:// /
                   磁盘 .html 路径）→ 内置浏览器
 
 （v1.3.2 及之前为 intercept_system / intercept_shell / intercept_html 三开关，
  本版按需求收敛为「网页 / HTML」两类语义开关；旧配置文件加载时自动迁移：
  intercept_web = intercept_system OR intercept_shell，任一开则网页拦截保持开。）
-
-⚠️ 热重载陷阱（v1.4.0 修复「拦截失效」的根因）：external_open 的代理函数
-不再顶层 from .redirect_config import should_intercept —— 顶层 import 会在
-热重载后冻结为旧模块实例，旧模块的 ConfigStore 单例不再从磁盘 reload，
-导致设置弹窗里的开关怎么改都不生效。代理函数改为调用时动态解析当前模块。
 
 线程安全 + 原子写，模式与 ip-switcher/ui/config.py 一致，但存储目录改为
 插件自身数据目录（用户明确选择，不走 user-custom）。
@@ -39,7 +34,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "enabled": True,
     # 拦截打开网页（http/https，system / shell / startfile 全入口统一开关）
     "intercept_web": True,
-    # 拦截打开本地 html 文件（file:// / os.startfile / 磁盘 .html 路径）
+    # 拦截打开本地 html 文件（file:// / 磁盘 .html 路径）
     "intercept_html": True,
 }
 
@@ -228,7 +223,7 @@ def _is_local_doc(url: str, suffix_re: "re.Pattern") -> bool:
     if _is_http(u):
         return False
     if u.lower().startswith("file://"):
-        return bool(suffix_re.search(u))
+        return bool(suffix_re.search(u.split("#", 1)[0].split("?", 1)[0]))
     # 无协议字符串（本地路径/相对文件名）：带后缀即视为本地文件。
     # 排除带 scheme:// 的（ftp://x/a.pdf 等仍走原逻辑；http/https 已在前面剔除）
     if not suffix_re.search(u):

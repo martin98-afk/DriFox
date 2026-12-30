@@ -21,6 +21,7 @@
     ],
     "capabilities": [
         "ui.slots",
+        "ui.url.open",
         "ui.icons",
         "config.read",
         "input.write",

@@ -3,7 +3,7 @@
 from drifox_zero.application import link
 
 chat_session = link("service.session_service:chat_session")
-provider_registry = link("service.model_service:provider_registry")
+provider_catalog = link("service.model_service:provider_catalog")
 extensions_components = link("service.extension_host:components")
 extensions_manager = link("service.extension_host:manager")
 http_client = link("service.foundation:http_client")

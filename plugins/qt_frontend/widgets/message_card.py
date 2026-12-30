@@ -3132,9 +3132,9 @@ class MessageCard(SimpleCardWidget):
             return
         try:
             from PyQt5.QtCore import QUrl
-            from PyQt5.QtGui import QDesktopServices
+            from ..links import open_link
 
-            QDesktopServices.openUrl(QUrl(url_str))
+            open_link(QUrl(url_str))
         except Exception:
             pass
 

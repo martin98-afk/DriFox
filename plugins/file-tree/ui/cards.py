@@ -82,6 +82,7 @@ from .preview import (
     _FindBar,
     _SplitButton,
     detect_kind,
+    request_browser,
 )
 from .scanner import NameQuery, _DirEntry, _TreeScanner, build_name_index, match_name_index
 from .sticky_scroll import StickyScrollOverlay
@@ -2738,6 +2739,10 @@ class FileTreeCard(QWidget):
         # 系统操作置顶：打开类动作是右键最高频入口，不再埋到菜单底部
         if item_path:
             if not is_dir:
+                if item_path.lower().endswith((".htm", ".html", ".xhtml")):
+                    _act(icons.VIEW, "在浏览器中打开").triggered.connect(
+                        lambda: self._open_web_page(item_path)
+                    )
                 _act(icons.APPLICATION, "用默认程序打开").triggered.connect(
                     lambda: self._open_file(item_path)
                 )
@@ -3565,8 +3570,18 @@ class FileTreeCard(QWidget):
                 pass
         return ok
 
+    def _open_web_page(self, path):
+        from PyQt5.QtCore import QUrl
+
+        if not request_browser(QUrl.fromLocalFile(path)):
+            self._open_file(path)
+
     def _on_file_activated(self, path: str) -> None:
         """双击分流：可预览类型 → 独立工作台页签（能力不可用回退卡片内预览），其余仍交系统默认程序"""
+        from PyQt5.QtCore import QUrl
+
+        if request_browser(QUrl.fromLocalFile(path)):
+            return
         if detect_kind(path):
             if not self._open_preview_tab(path):
                 self._open_preview(path)

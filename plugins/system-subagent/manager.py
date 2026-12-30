@@ -17,7 +17,7 @@ from loguru import logger
 from drifox_zero.sdk import MainTimer, ServiceEvent, is_main_thread
 
 databases = use("service.session_storage:databases")
-subagent_executor_registry = use("service.runtime_service:subagent_executor_registry")
+create_executor = use("service.runtime_service:create_executor")
 tools_registry = use("service.tool_service:registry")
 
 SubAgentExecutor = use("service.runtime_service:delegation").SubAgentExecutor
@@ -1325,7 +1325,7 @@ class SubAgentManager:
             # 轮数上限：agent.steps 显式声明优先（None=激活策略兜底，默认 subagent 策略 30）
             max_iterations = agent.steps
 
-            spawn = subagent_executor_registry.create_executor
+            spawn = create_executor
             if parent:
                 spawn = partial(parent.spawn, spawn)
             executor = spawn(

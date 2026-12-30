@@ -21,6 +21,8 @@ class EchoClient:
 
 
 class EchoExecutor(ExternalSubAgentExecutor):
+    id = "acp-echo"
+
     def execute_turn(self, messages, model):
         return asyncio.run(self.exchange(messages[-1]["content"]))
 
@@ -38,5 +40,5 @@ class EchoExecutor(ExternalSubAgentExecutor):
         return "".join(client.chunks)
 
 
-def register_ui(registry):
-    registry.register_subagent_executor("acp-echo", "acp-echo", EchoExecutor)
+def register(pool):
+    pool["runtime.executor.register"](EchoExecutor)

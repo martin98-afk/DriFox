@@ -2566,6 +2566,18 @@ def _json_document(
     )
 
 
+def request_browser(url: QUrl) -> bool:
+    if url.isLocalFile() and not url.toLocalFile().lower().endswith((".htm", ".html", ".xhtml")):
+        return False
+    if url.scheme() not in ("http", "https", "file"):
+        return False
+    try:
+        handler = caps_for("browser.open", surface="ui")
+        return bool(handler and handler(url.toString(QUrl.FullyEncoded)))
+    except (PermissionError, RuntimeError):
+        return False
+
+
 class _MdLinkBridge(QObject):
     """markdown 渲染页的链接桥：JS 拦截 <a> 点击后交给宿主打开"""
 
@@ -4375,18 +4387,22 @@ class FilePreviewPage(QWidget):
             self._render_rich_qt(self._kind, self._path, self._md_text)
 
     def _open_md_link(self, href: str) -> None:
-        """markdown 渲染页链接点击：外部地址/相对文件交给系统默认程序打开"""
+        """网页和本地 HTML 请求浏览器，其他目标保留系统打开方式"""
         href = (href or "").strip()
         if not href or href.startswith("#"):
             return
         url = QUrl(href)
         if url.scheme() in ("http", "https", "mailto", "file"):
-            QDesktopServices.openUrl(url)
+            if not request_browser(url):
+                QDesktopServices.openUrl(url)
             return
         base = os.path.dirname(self._path)
         target = os.path.normpath(os.path.join(base, href.split("#", 1)[0]))
         if os.path.exists(target):
-            QDesktopServices.openUrl(QUrl.fromLocalFile(target))
+            local = QUrl.fromLocalFile(target)
+            local.setFragment(url.fragment())
+            if not request_browser(local):
+                QDesktopServices.openUrl(local)
 
     def _render_rich(self, kind: str, path: str, text: str) -> None:
         """渲染 markdown/HTML/SVG/CSV/JSON：优先插件 WebView，失败回退 QTextBrowser"""

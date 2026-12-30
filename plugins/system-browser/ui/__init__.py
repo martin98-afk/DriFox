@@ -2,11 +2,11 @@
 
 from pathlib import Path
 
-from drifox_zero.sdk import caps_for
+from drifox_zero.sdk import caps_for, pool_for
 
 from .browser_window import BrowserWindowCard
 from .data import load_recent_web_pages
-from .external_open import install_redirect, uninstall_redirect
+from .external_open import _get_dispatcher, open_url
 from .mcp_handler import MCP_TOOLS, mcp_handle
 
 
@@ -35,7 +35,8 @@ def register_ui(registry):
             "recent_web_pages": load_recent_web_pages,
         },
     )
-    install_redirect()
+    _get_dispatcher()
+    pool_for(surface="ui").inject(["browser.register"], lambda ready: ready["browser.register"](open_url))
     register = caps_for("mcp.register", surface="ui")
     if register:
         register("browser", mcp_handle, tools=MCP_TOOLS)
@@ -44,5 +45,4 @@ def register_ui(registry):
 def unload_ui(registry):
     from .incognito import close_all_incognito_windows
 
-    uninstall_redirect()
     close_all_incognito_windows()

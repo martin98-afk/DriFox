@@ -248,7 +248,13 @@ class MobileRemoteSettingsPage(QScrollArea, DeviceActions):
                 self._status.show()
 
     def _tailscale(self):
-        QDesktopServices.openUrl(QUrl(DOWNLOAD))
+        from drifox_zero.sdk import caps_for
+
+        route = caps_for("ui.url.open", surface="ui")
+        if route:
+            route(DOWNLOAD)
+        else:
+            QDesktopServices.openUrl(QUrl(DOWNLOAD))
 
     def _close_tunnel(self):
         self._allow_browser = False

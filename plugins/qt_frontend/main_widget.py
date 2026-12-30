@@ -21859,7 +21859,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         渲染层原样携带完整路径；解析与存在性检查都在宿主做，失败给可见提示
         （旧实现静默吞异常，点了没反应无从排查）。
 
-        ★ 交系统程序之前先问插件接管方（``registry.try_open_local_file``）：
+        ★ 交系统程序之前先问插件接管方（``file.open``）：
           文件树等插件可把可预览的文件（代码 / md / json / 图片）直接开在自己的
           预览页里，不跳出应用。无人接管（或接管失败）时行为与改动前完全一致。
 
@@ -21894,15 +21894,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             meta = {"tool_call_id": call_id} if call_id else None
             if call_id:
                 meta["diff"] = self._resolve_tool_diff_text(call_id)
-            # 插件接管优先（内部已保证单插件异常不影响降级）
-            try:
-                from .ui_plugin_registry import UIPluginRegistry
+            from drifox_zero.sdk import caps_for
 
-                if UIPluginRegistry.get_instance().try_open_local_file(str(target), meta):
-                    return
-            except Exception as e:
-                logger.debug(f"[MainWidget] 插件接管打开失败，回退系统程序: {e}")
-            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(target))):
+            files = caps_for("file.open", surface="ui")
+            opened = files["open"](str(target), meta=meta) if files else QDesktopServices.openUrl(
+                QUrl.fromLocalFile(str(target))
+            )
+            if not opened:
                 raise OSError(f"系统未能打开 {target.name}，请检查是否已安装对应的应用。")
         except Exception as e:
             logger.error(f"[MainWidget] 打开工具卡路径失败: {raw} -> {e}")

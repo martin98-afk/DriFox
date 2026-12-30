@@ -50,7 +50,7 @@
         "ui.events",
         "ui.notify",
         "ui.card.show",
-        "service.runtime_service:subagent_executor_registry",
+        "service.runtime_service:create_executor",
         "service.runtime_service:delegation",
         "service.extension_host:capabilities",
         "service.qt_frontend:registry",

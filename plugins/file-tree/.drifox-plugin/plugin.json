@@ -23,6 +23,8 @@
         "ui.slots",
         "ui.icons",
         "file.open",
+        "browser.open",
+        "document.preview.register",
         "service.qt_frontend:video_poster",
         "task.background",
         "window.workbench",

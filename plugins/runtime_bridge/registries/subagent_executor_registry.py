@@ -9,6 +9,7 @@ from __future__ import annotations
 import threading
 from typing import Any, Callable, Dict, Optional
 
+from drifox_zero import turns
 from loguru import logger
 
 BUILTIN_KIND = "builtin"
@@ -17,13 +18,24 @@ BUILTIN_KIND = "builtin"
 class SubAgentExecutorRegistry:
     """executor kind → 执行器类（或工厂）。单例。"""
 
+    reload_fields = ("_factories",)
+
     def __init__(self) -> None:
         self._factories: Dict[str, tuple[str, Callable[..., Any]]] = {}
         self._lock = threading.Lock()
 
     # ── 注册 ──
 
-    def register(self, kind: str, factory: Callable[..., Any], plugin_name: str) -> bool:
+    def register(self, factory, *, source: str) -> bool:
+        kind = getattr(factory, "id", "")
+        if not source.startswith("plugin:") or kind != str(kind).strip().lower():
+            raise ValueError("执行器需要来源及规范的小写标识")
+        return self._add(kind, factory, source.removeprefix("plugin:"))
+
+    def unregister_source(self, source: str) -> int:
+        return self.unregister_plugin(source.removeprefix("plugin:"))
+
+    def _add(self, kind: str, factory: Callable[..., Any], plugin_name: str) -> bool:
         """注册执行器工厂。``kind`` 为小写标识（builtin 保留，不允许覆盖）。"""
         kind = str(kind or "").strip().lower()
         if not plugin_name.strip():
@@ -60,14 +72,17 @@ class SubAgentExecutorRegistry:
 
     # ── 查询 ──
 
+    @turns.reader
     def has(self, kind: str) -> bool:
         with self._lock:
             return str(kind or "").strip().lower() in self._factories
 
+    @turns.reader
     def kinds(self) -> list:
         with self._lock:
             return sorted(self._factories)
 
+    @turns.reader
     def get_factory(self, kind: str) -> Optional[Callable[..., Any]]:
         with self._lock:
             entry = self._factories.get(str(kind or "").strip().lower())

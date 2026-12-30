@@ -54,7 +54,7 @@
         "plugin.config.read",
         "window.host",
         "window.current",
-        "service.runtime_service:subagent_executor_registry",
+        "service.runtime_service:executor_kinds",
         "service.extension_host:contribution_registry"
     ]
 }

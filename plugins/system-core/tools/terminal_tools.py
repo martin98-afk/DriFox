@@ -374,6 +374,48 @@ _CMD_MISSING_UNIX_TOOL = re.compile(
 )
 
 
+def _browser_target(command: str, workdir: Path) -> str:
+    """只识别单独的打开命令。组合命令、额外参数与变量仍交给 shell。"""
+    match = re.fullmatch(
+        r'\s*(?:cmd(?:\.exe)?\s+/c\s+)?(start|explorer(?:\.exe)?|open|xdg-open)\s+([^\r\n]+)',
+        command, re.I,
+    )
+    if not match:
+        return ""
+    action, rest = match.groups()
+    if action.lower() == "start":
+        rest = re.sub(r'^"[^"]*"\s+', "", rest)
+        rest = re.sub(r"^(?:/(?:min|max|b|wait|normal)\s+)*", "", rest, flags=re.I)
+    token = re.fullmatch(r"(?:\"([^\"$\x60]+)\"|'([^']+)'|([^\s;&|<>()\"'$^\x60]+))\s*", rest)
+    if not token:
+        return ""
+    target = next(value for value in token.groups() if value is not None)
+    if re.match(r"https?://", target, re.I):
+        return target
+    if re.search(r"\.x?html?$", target, re.I):
+        if target.lower().startswith("file://"):
+            return target
+        return (Path(workdir) / target).resolve().as_uri()
+    if re.fullmatch(r"(?:localhost|127\.0\.0\.1)(?::\d+)?(?:/.*)?", target, re.I):
+        return "http://" + target
+    if re.fullmatch(r"(?:[\w-]+\.)+(?:com|org|net|cn|io|dev|ai)(?::\d+)?(?:/.*)?", target, re.I):
+        return "https://" + target
+    return ""
+
+
+def _redirect_shell(command: str, workdir: Path) -> str:
+    try:
+        if target := _browser_target(command, workdir):
+            from drifox_zero.sdk import caps_for
+
+            open_in_browser = caps_for("browser.open", surface="tool")
+            if open_in_browser and open_in_browser(target):
+                return target
+    except Exception as exc:
+        logger.debug(f"浏览器不可用，继续执行原命令 {exc}")
+    return ""
+
+
 class TerminalTools:
     def __init__(self, owner):
         self._owner = owner
@@ -408,6 +450,9 @@ class TerminalTools:
             classification = classify_command(command)
             if classification == "block":
                 return ToolResult(False, error=f"命令被安全策略拦截: {command}")
+
+            if url := _redirect_shell(command, self.workdir):
+                return ToolResult(True, content=f"🌐 已在 DriFox 内置浏览器打开: {url}")
 
             # ── 内联脚本自动转临时文件（Windows cmd 无法可靠处理多行/嵌套引号）──
             command, tmp_script = _rewrite_inline_script(command)

@@ -326,6 +326,8 @@ def test_qt_only_declares_scoped_desktop_queries_and_actions():
             "service.context_service:pipeline",
             "service.model_service:transport_registry",
             "service.runtime_service:subagent_executor_registry",
+            "service.runtime_service:register_executor",
+            "service.runtime_service:remove_executors",
             "service.tool_service:lsp_manager",
         }
     )
@@ -338,8 +340,6 @@ def test_qt_only_declares_scoped_desktop_queries_and_actions():
         "service.model_service:provider_catalog",
         "service.context_service:context_editor",
         "service.model_service:transport_choices",
-        "service.runtime_service:register_executor",
-        "service.runtime_service:remove_executors",
         "service.tool_service:lsp_settings",
     } <= grants
 

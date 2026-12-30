@@ -25,8 +25,8 @@
       "runtime.connection",
       "runtime.loop_policy",
       "runtime.loop_policy_registry",
-      "runtime.register_executor",
-      "runtime.remove_executors",
+      "runtime.create_executor",
+      "runtime.executor_kinds",
       "runtime.runtime_audit_api",
       "runtime.subagent",
       "runtime.subagent_executor_registry",
@@ -48,7 +48,8 @@
     },
     "components": {
       "loop_policies": 140,
-      "agent_runtimes": 215
+      "agent_runtimes": 215,
+      "subagent_executors": 216
     },
     "provides": {
       "runtime.policy.register": {
@@ -80,6 +81,16 @@
         "flags": [
           "entry_only"
         ]
+      },
+      "runtime.executor.register": {
+        "level": "high",
+        "summary": "在子代理执行器入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
+        ],
+        "flags": [
+          "entry_only"
+        ]
       }
     },
     "registrations": {
@@ -90,6 +101,10 @@
       "agent_runtimes": {
         "capability": "runtime.register",
         "registry": "runtime_registry.AgentRuntimeRegistry"
+      },
+      "subagent_executors": {
+        "capability": "runtime.executor.register",
+        "registry": "subagent_executor_registry.SubAgentExecutorRegistry"
       }
     },
     "registration_port": "runtime.implementation.register"

@@ -105,6 +105,7 @@ def _required_runtime(name, cid, registry):
     action = cid.partition(":")[2]
     return (
         action == declarations.get("refresh")
+        or action == declarations.get("entry_router")
         or (action == "initialize" and bool(declarations.get("initialize")))
         or action in declarations.get("extensions", {}).values()
         or action in declarations.get("entries", {}).values()

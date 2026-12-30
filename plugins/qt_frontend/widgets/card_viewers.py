@@ -612,7 +612,7 @@ class ConsoleMonitorPage(QObject):
                 try:
                     url_str = msg.split("open_url:", 1)[1]
                     from PyQt5.QtCore import QUrl
-                    from PyQt5.QtGui import QDesktopServices
+                    from ..links import open_link
 
                     from .attachment_media import is_video
 
@@ -621,7 +621,7 @@ class ConsoleMonitorPage(QObject):
                         # 与成果栏一致，优先使用应用内视频预览，失效文件由宿主提示。
                         _defer_emit(self, lambda: self.openFileRequested.emit(url.toLocalFile(), ""))
                     else:
-                        QDesktopServices.openUrl(url)
+                        open_link(url)
                 except Exception:
                     pass
             elif "open_file:" in msg:
@@ -15873,7 +15873,8 @@ def _get_image_nam():
 def _download_and_preview(url_str: str, parent=None) -> None:
     """远程图片异步下载 → 预览；失败回退系统默认程序打开。"""
     from PyQt5.QtCore import QUrl
-    from PyQt5.QtGui import QDesktopServices, QPixmap
+    from PyQt5.QtGui import QPixmap
+    from ..links import open_link
     from PyQt5.QtNetwork import QNetworkRequest
 
     def _on_finished(reply):
@@ -15885,7 +15886,7 @@ def _download_and_preview(url_str: str, parent=None) -> None:
         except Exception:
             pass
         try:
-            QDesktopServices.openUrl(QUrl(url_str))
+            open_link(QUrl(url_str))
         except Exception:
             pass
         finally:
@@ -15896,7 +15897,7 @@ def _download_and_preview(url_str: str, parent=None) -> None:
         reply.finished.connect(lambda _r=reply: _on_finished(_r))
     except Exception:
         try:
-            QDesktopServices.openUrl(QUrl(url_str))
+            open_link(QUrl(url_str))
         except Exception:
             pass
 

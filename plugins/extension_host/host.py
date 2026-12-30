@@ -2287,17 +2287,6 @@ class PluginHostService:
         except (Exception, SystemExit) as e:
             errors["windows"] = type(e).__name__
             logger.warning(f"[PluginHost] 摘除插件窗口服务失败 ({plugin_name}): {e}")
-        # 6) 子代理执行器：外部执行器（ACP 等）由插件注册，卸载后必须摘掉，
-        #    否则残留工厂会被已删插件的类继续调用（幽灵执行器）。
-        try:
-            from .dependencies import subagent_executor_registry
-
-            n = subagent_executor_registry.SubAgentExecutorRegistry.get_instance().unregister_plugin(plugin_name)
-            if n:
-                logger.info(f"[PluginHost] 已摘除插件 '{plugin_name}' 子代理执行器 {n} 个")
-        except (Exception, SystemExit) as e:
-            errors["executors"] = type(e).__name__
-            logger.warning(f"[PluginHost] 摘除插件子代理执行器失败 ({plugin_name}): {e}")
         return errors
 
     @staticmethod

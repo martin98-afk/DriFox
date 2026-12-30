@@ -6,7 +6,7 @@ from weakref import WeakValueDictionary
 
 from PyQt5 import sip
 from PyQt5.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, QUrl, QVariantAnimation, pyqtSignal
-from PyQt5.QtGui import QColor, QDesktopServices, QPainter, QPen, QPolygonF
+from PyQt5.QtGui import QColor, QPainter, QPen, QPolygonF
 from PyQt5.QtWidgets import (
     QAbstractButton,
     QComboBox,
@@ -280,7 +280,9 @@ class HyperlinkButton(TransparentPushButton):
         self.url = QUrl(url)
 
     def _open(self):
-        QDesktopServices.openUrl(self.url)
+        from ..links import open_link
+
+        open_link(self.url)
 
 
 @lru_cache(maxsize=32)

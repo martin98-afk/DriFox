@@ -898,7 +898,7 @@ class _McpListBridge(QObject):
         QTimer.singleShot(0, lambda: self._hot_connect(name, config, force=True))
 
     def _open_get_url(self, name: str) -> None:
-        import webbrowser
+        from ....links import open_link
 
         from ....dependencies import mcp_recovery
 
@@ -907,7 +907,7 @@ class _McpListBridge(QObject):
         if not url:
             return
         try:
-            webbrowser.open(url)
+            open_link(url)
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[MCP] 打开申请页失败：{type(e).__name__}")
 
@@ -2270,9 +2270,9 @@ class CapabilityActions:
         if not url.lower().startswith(("http://", "https://", "mailto:")):
             return
         try:
-            import webbrowser
+            from ....links import open_link
 
-            webbrowser.open(url)
+            open_link(url)
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[LLMSettingsCard] 打开链接失败 {url}: {e}")
 

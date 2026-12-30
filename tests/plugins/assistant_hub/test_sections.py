@@ -271,7 +271,7 @@ def test_subagent_editor_round_trips_external_profile(tmp_path, monkeypatch):
     page = _load("subagent_page", "subagent_page.py")
     monkeypatch.setattr(page, "_persona_choices", lambda: {"none": "纯净助手"})
     registry = SubAgentExecutorRegistry()
-    registry.register("acp", lambda **kw: None, "demo")
+    registry.register(type("Demo", (), {"id": "acp"}), source="plugin:demo")
     monkeypatch.setattr(SubAgentExecutorRegistry, "get_instance", lambda: registry)
     contributions = ContributionRegistry()
     monkeypatch.setattr(ContributionRegistry, "get_instance", lambda: contributions)

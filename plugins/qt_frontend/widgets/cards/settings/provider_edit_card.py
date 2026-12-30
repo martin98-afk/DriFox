@@ -823,11 +823,11 @@ class ProviderEditCard(QWidget):
         """打开帮助链接"""
         default_cfg = constants.provider_default_config(name)
         if default_cfg:
-            import webbrowser
+            from ....links import open_link
 
             url = default_cfg.get("获取地址", "")
             if url:
-                webbrowser.open(url)
+                open_link(url)
 
     def _current_capability_type(self) -> str:
         """当前生效的能力类型（保存与拉取共用同一取值策略）。

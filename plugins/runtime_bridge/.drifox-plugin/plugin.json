@@ -66,8 +66,8 @@
     "turn_bound": true,
     "implements": {
       "runtime.run_scoped": "run_scoped",
-      "runtime.register_executor": "register_executor",
-      "runtime.remove_executors": "remove_executors",
+      "runtime.create_executor": "create_executor",
+      "runtime.executor_kinds": "executor_kinds",
       "runtime.loop_policy": "loop_policy",
       "runtime.loop_policy_registry": "loop_policy_registry",
       "runtime.subagent": "subagent",

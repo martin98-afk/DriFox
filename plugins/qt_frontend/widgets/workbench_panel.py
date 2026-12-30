@@ -1069,12 +1069,12 @@ class WorkbenchPanel(QWidget):
             from urllib.parse import quote
 
             from PyQt5.QtCore import QUrl
-            from PyQt5.QtGui import QDesktopServices
+            from ..links import open_link
 
             url = QUrl(query)
             if url.scheme() not in ("http", "https") or not url.host():
                 url = QUrl("https://www.bing.com/search?q=" + quote(query))
-            QDesktopServices.openUrl(url)
+            open_link(url)
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[WorkbenchPanel] 打开系统浏览器搜索失败: {e}")
 

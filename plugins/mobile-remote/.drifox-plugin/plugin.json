@@ -26,6 +26,7 @@
   },
   "capabilities": [
     "ui.slots",
+    "ui.url.open",
     "session.list",
     "session.read",
     "session.send",

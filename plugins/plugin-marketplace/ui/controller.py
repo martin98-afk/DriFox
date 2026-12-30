@@ -2634,7 +2634,11 @@ class MarketplaceController(QObject):
         if not isinstance(url, str) or not url.startswith(("http://", "https://")):
             return {"ok": False}
         try:
-            webbrowser.open(url)
+            from drifox_zero.sdk import caps_for
+
+            route = caps_for("ui.url.open", surface="ui")
+            if not (route(url) if route else webbrowser.open(url)):
+                return {"ok": False}
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[Marketplace] 打开链接失败: {e}")
             return {"ok": False}

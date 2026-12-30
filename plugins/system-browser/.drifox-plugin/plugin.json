@@ -18,7 +18,7 @@
     "min_host_version": "0.7.9",
     "capabilities": [
         "ui.slots",
-        "tool.read",
+        "browser.register",
         "ui.notify",
         "ui.card.show",
         "input.read",

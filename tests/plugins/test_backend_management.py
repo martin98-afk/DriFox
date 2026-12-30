@@ -17,6 +17,7 @@ from drifox_zero.loaders.registration import contribute, registrations
 
 ROOT = Path(__file__).resolve().parents[2] / "plugins"
 MANAGERS = {
+    "interaction_service",
     "session_service",
     "runtime_service",
     "tool_service",
@@ -79,6 +80,8 @@ def test_private_service_cannot_be_requested_by_frontend():
 def test_registration_owners_and_wildcards():
     caps = {spec["capability"]: owner for owner, spec in registrations().values()}
     assert caps == {
+        "interaction.entry.register": "interaction_service",
+        "runtime.executor.register": "runtime_service",
         "runtime.register": "runtime_service",
         "runtime.policy.register": "runtime_service",
         "model.adapter.register": "model_service",

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from . import process_core
-from ._shared_policy import tool_policy_api as _tool_policy_api
+from .tool_read import tool_read as _tool_read
 
 from .injection import tool_inject
 
@@ -282,31 +282,6 @@ def _team_spawn(host: Any):
         "sync_caller_context": sync_caller_context,
         "clear_caller_context": clear_caller_context,
     }
-
-
-def _tool_read(host: Any):
-    """工具注册表只读面（与 ui_core 的同名能力语义一致）。"""
-
-    def api() -> dict:
-        from ..toolkit.registry import ToolRegistry
-
-        reg = ToolRegistry.get_instance()
-        return {
-            "names": reg.names,
-            "version": reg.version,
-            "list": reg.list,
-            "schemas": reg.schemas,
-            "get": reg.get,
-            "has": reg.has,
-            "groups": reg.group_map,
-            "is_no_prune": reg.is_no_prune,
-            "is_no_offload": reg.is_no_offload,
-            "is_danger": reg.get_danger,
-            "is_protected": reg.is_protected,
-            "policy": _tool_policy_api(),
-        }
-
-    return api
 
 
 def publish(services):

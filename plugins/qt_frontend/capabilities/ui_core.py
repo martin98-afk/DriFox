@@ -1112,18 +1112,18 @@ def _ui_clipboard_write(host: Any):
 
 
 def _ui_url_open(host: Any):
-    """只允许外部浏览器打开有效网页地址，不执行本地文件和其他协议。"""
+    """只允许打开有效网页地址，不执行本地文件和其他协议。"""
 
     def open_url(url: str) -> bool:
         if not isinstance(url, str) or threading.current_thread() is not threading.main_thread():
             return False
         from PyQt5.QtCore import QUrl
-        from PyQt5.QtGui import QDesktopServices
+        from ..links import open_link
 
         target = QUrl(url, QUrl.StrictMode)
         if not target.isValid() or target.scheme() not in ("https", "http") or not target.host():
             return False
-        return QDesktopServices.openUrl(target)
+        return open_link(target)
 
     return open_url
 

@@ -32,7 +32,16 @@ def _register_history(registry):
         return page
 
     service.bind_page_factory(create)
-    registry.register_service("history", service, plugin_name="test-history")
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+
+    cid = "service.history-manager:history"
+    registry._remove_services("history-manager")
+    pool = CapabilityRegistry.get_instance().build_pool(
+        surface="ui", plugin="history-manager", host=None, declared={cid}
+    )
+    registry.publish_service(
+        cid, pool, service, methods=("create_page", "pages", "visible_page", "refresh", "sidebar_data", "sidebar_script")
+    )
     return service
 
 
@@ -56,7 +65,7 @@ def test_history_service_changes_without_sidebar_button_changes(panel, fresh_reg
         assert replacement.pages() == [panel._history_page]
         assert panel._history_host.layout().count() == 1
 
-        fresh_registry.unload_plugin("test-history")
+        fresh_registry.unload_plugin("history-manager")
         panel.refresh_ui_plugins()
         assert panel._history_page is None
         assert not panel._history_host.isVisibleTo(panel)
@@ -170,7 +179,7 @@ def test_history_unload_restores_latest_rows_and_animation(panel, fresh_registry
             _register_history(fresh_registry)
             panel.refresh_ui_plugins()
             layout.assert_not_called()
-            fresh_registry.unload_plugin("test-history")
+            fresh_registry.unload_plugin("history-manager")
             panel.refresh_ui_plugins()
             layout.assert_called_once()
         row = panel._items[0]

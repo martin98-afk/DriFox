@@ -163,10 +163,8 @@ def test_only_slots_are_exposed(fresh_registry):
     entry = UIEntry(fresh_registry, "demo")
     for name in dir(fresh_registry):
         if name.startswith(("register_", "unregister_")) and name not in {
-            "register_service",
             "register_sync_directory",
             "register_sync_file",
-            "register_subagent_executor",
         }:
             assert not hasattr(entry, name), name
     assert not hasattr(entry, "get_instance")
@@ -287,10 +285,8 @@ def test_builtin_ui_uses_slots(fresh_registry):
 
     root = Path(__file__).resolve().parents[2] / "plugins"
     private = {name for name in dir(fresh_registry) if name.startswith(("register_", "unregister_"))} - {
-        "register_service",
         "register_sync_directory",
         "register_sync_file",
-        "register_subagent_executor",
     }
     for path in root.glob("*/ui/**/*.py"):
         if path.relative_to(root).parts[0] == "qt_frontend":

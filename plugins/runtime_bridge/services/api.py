@@ -3,16 +3,16 @@
 from drifox_zero.application import exports
 
 
-def _register_executor(kind, factory, plugin_name):
+def _create_executor(*args, **kwargs):
+    from ..registries.subagent_executor_registry import create_executor
+
+    return create_executor(*args, **kwargs)
+
+
+def _executor_kinds():
     from ..registries.subagent_executor_registry import SubAgentExecutorRegistry
 
-    return SubAgentExecutorRegistry.get_instance().register(kind, factory, plugin_name)
-
-
-def _remove_executors(plugin_name):
-    from ..registries.subagent_executor_registry import SubAgentExecutorRegistry
-
-    return SubAgentExecutorRegistry.get_instance().unregister_plugin(plugin_name)
+    return SubAgentExecutorRegistry.get_instance().kinds()
 
 
 def _loop_policy():
@@ -38,7 +38,7 @@ def _subagent():
 def _subagent_executor_registry():
     from ..registries import subagent_executor_registry
 
-    return exports(subagent_executor_registry, "SubAgentExecutorRegistry", "create_executor")
+    return exports(subagent_executor_registry, "SubAgentExecutorRegistry")
 
 
 def _delegation():
@@ -73,8 +73,8 @@ def _team_review_api():
 
 def register(services):
     services.provide("run_scoped", _run_scoped)
-    services.provide("register_executor", _register_executor)
-    services.provide("remove_executors", _remove_executors)
+    services.provide("create_executor", _create_executor)
+    services.provide("executor_kinds", _executor_kinds)
     services.interface("loop_policy", _loop_policy)
     services.interface("loop_policy_registry", _loop_policy_registry)
     services.interface("subagent", _subagent)

@@ -91,6 +91,14 @@ def _workbench(host, monkeypatch):
     panel.setGeometry(700, 0, 500, 500)
     panel.show()
     ui = import_module("plugins.file-tree.ui")
+    from drifox_zero.capabilities.bootstrap import ensure_registered
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+
+    ensure_registered("ui")
+    capabilities = CapabilityRegistry.get_instance()
+    pool = capabilities.build_pool(surface="ui", plugin="file-tree", host=host, declared={"document.preview.register"})
+    release = pool["document.preview.register"](ui._preview_document)
+    host.destroyed.connect(lambda: release())
     info = WorkbenchTabInfo("file-tree", "file-tree", "文件树", ui._create_page)
     registry = UIPluginRegistry.get_instance()
     monkeypatch.setattr(registry, "get_workbench_tabs", lambda: [info])

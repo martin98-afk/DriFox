@@ -226,6 +226,25 @@ class _Contract(_Link):
         return callback(*args, **kwargs)
 
 
+def contributors(role: str):
+    """多个实现可向同一契约登记。与 optional 共用调用者授权、停用与换代检查。"""
+    name = _consumer(sys._getframe(1))
+    if not name or role not in bundled()[name]["system_services"].get("uses", ()):
+        raise PermissionError(f"{name} 未声明契约 {role}")
+    ensure_runtime()
+    registry = CapabilityRegistry.get_instance()
+    if name in registry._service_disabled:
+        raise PermissionError(f"{name} 已停用")
+    result = []
+    for owner, cid in implementations(role):
+        if owner in registry._service_disabled:
+            continue
+        pool = registry.build_pool(host=None, surface="runtime", plugin=name, declared={cid})
+        if cid in pool:
+            result.append((owner, pool[cid]))
+    return tuple(result)
+
+
 def operations():
     """为受信管理插件绑定清单中声明的下游契约。实现始终在调用时解析。"""
     owner = _consumer(sys._getframe(1))
@@ -273,6 +292,12 @@ def launch(mode: str, *args, **kwargs):
         routes = info["system_services"].get("entries", {})
         if mode in routes:
             entries.append(f"service.{owner}:{routes[mode]}")
+    if not entries:
+        # 分发可提供统一入口解析器。独立分发的精确入口仍可单独启动。
+        for owner, info in bundled().items():
+            if action := info["system_services"].get("entry_router"):
+                entries.append(f"service.{owner}:{action}")
+        args = (mode, *args)
     if len(entries) != 1:
         raise RuntimeError(f"启动模式 {mode} 需要唯一的入口插件，实际为 {entries}")
     for name, info in bundled().items():

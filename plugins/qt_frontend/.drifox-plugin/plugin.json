@@ -15,6 +15,7 @@
     "services": true
   },
   "capabilities": [
+    "interaction.entry.register",
     "service.session_service:create_team_member",
     "service.tool_service:settings_action",
     "model.enumerate",
@@ -56,8 +57,6 @@
     "service.session_service:session_hooks",
     "service.session_service:session_state",
     "service.session_service:session_subscribe",
-    "service.runtime_service:register_executor",
-    "service.runtime_service:remove_executors",
     "service.model_service:transport_choices",
     "service.extension_host:bind_imports",
     "service.extension_host:builtin_reloaders",
@@ -157,14 +156,13 @@
     "service.tool_service:tool_permission_controller",
     "service.tool_service:workspace",
     "service.worktree-manager:worktree",
+    "browser.open",
+    "file.open",
+    "document.preview",
     "session.title.commit"
   ],
   "system_services": {
     "modes": ["desktop", "ui-preview", "zero-desktop"],
-    "entries": {
-      "desktop": "launch",
-      "ui-preview": "preview"
-    },
     "sdk": {
       "register_chat_frontend": "frontend_binding.register_chat_frontend",
       "Action": "menus.Action",
@@ -406,7 +404,7 @@
       },
       "ui.url.open": {
         "level": "medium",
-        "summary": "使用系统浏览器打开 HTTP 或 HTTPS 链接",
+        "summary": "打开 HTTP 或 HTTPS 链接，内置浏览器未接管时使用系统浏览器",
         "surfaces": [
           "ui"
         ],
@@ -917,6 +915,7 @@
       "PyQt5.QtWidgets:QToolButton", "PyQt5.QtWidgets:QCheckBox", "PyQt5.QtWidgets:QFrame"
     ],
     "implements": {
+      "interaction.entries": "register_entries",
       "frontend.desktop": "run_desktop",
       "frontend.plugins": "frontend_plugins",
       "frontend.appearance": "frontend_appearance",

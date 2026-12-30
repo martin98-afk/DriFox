@@ -794,9 +794,9 @@ class ProviderEditWebCard(QWidget):
         cfg = constants.provider_default_config(self._provider_type)
         url = (cfg or {}).get("获取地址", "")
         if url:
-            import webbrowser
+            from ....links import open_link
 
-            webbrowser.open(url)
+            open_link(url)
 
     def _set_login_result(self, text: str) -> None:
         self._login_result = text

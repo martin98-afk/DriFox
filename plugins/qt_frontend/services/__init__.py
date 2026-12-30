@@ -89,6 +89,12 @@ def _refresh_views(changes, undo):
     refresh(changes, undo)
 
 
+def _register_entries(pool):
+    register = pool["interaction.entry.register"]
+    register("desktop", _launch)
+    register("ui-preview", _preview)
+
+
 def register_system(services):
     if services.surface == "runtime":
         services.provide("bind_owner", _bind_owner)
@@ -104,9 +110,8 @@ def register_system(services):
         services.provide("hook_draft", frontend.hook_draft)
         services.provide("confirm_process", frontend.confirm_process)
         services.provide("subagent", frontend.subagent)
-        services.provide("launch", _launch)
+        services.provide("register_entries", _register_entries)
         services.provide("run_desktop", _run_desktop)
-        services.provide("preview", _preview)
         services.provide("video_poster", _video_poster)
         services.provide("refresh_views", _refresh_views)
         services.provide("modules", _modules)
