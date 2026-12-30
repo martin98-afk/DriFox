@@ -716,7 +716,10 @@ class TestMediaAndRichKinds:
                 QTest.mouseClick(player_view._play_btn, Qt.LeftButton)
             assert len(plays) == 3
             assert plays[0] is None
-            assert isinstance(plays[1], QGraphicsVideoItem)
+            item = player_view._video_output
+            assert isinstance(item, QGraphicsVideoItem)
+            # Windows 必须在场景首绘前连接已有表面，切回音频仍应解绑。
+            assert plays[1] is (item.videoSurface() if sys.platform == "win32" else item)
             assert plays[2] is None
             assert active_outputs == [plays[1], None]
             assert page.load(str(v))

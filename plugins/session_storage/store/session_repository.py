@@ -859,6 +859,13 @@ def _clone_snapshot(value: Any, room: list[int]) -> Any:
     return result
 
 
+class _BranchWrite(NamedTuple):
+    snapshots: list
+    keys: list[bytes]
+    sizes: list[int]
+    packed: dict[bytes, tuple[bytes, bytes | None]]
+
+
 def _large_search_input(messages: list) -> bool:
     """只看正文长度，避免在界面线程提前拼接、转换或编码整份输入。"""
     remaining = 256 * 1024
@@ -884,7 +891,7 @@ class SessionRepository:
         """
         self._db = db_manager
         self._schedule_index = schedule_index
-        self._branch_write = ContextVar("branch_write", default=None)
+        self._branch_write: ContextVar[_BranchWrite | None] = ContextVar("branch_write", default=None)
         # 已提交版本和对象引用。事务内核对版本，重启和淘汰后可由日志重建。
         self._content_hash_cache: OrderedDict[str, tuple] = OrderedDict()
         self._baseline_version: tuple | None = None
@@ -1166,9 +1173,12 @@ class SessionRepository:
             keys.append(key)
             sizes.append(len(raw))
 
+        # 对象表按摘要主键排序。原始顺序和重复位置由 keys 保留。
+        prepared = _BranchWrite(snapshots, keys, sizes, {key: packed[key] for key in sorted(packed)})
+
         @contextmanager
         def use_prepared():
-            with self._branch_write.set((snapshots, keys, sizes, packed)):
+            with self._branch_write.set(prepared):
                 yield
 
         return use_prepared()
@@ -1227,11 +1237,14 @@ class SessionRepository:
             remaining -= size
             snapshot.append(saved)
             weights.append(size)
+        self._remember_digests(session_id, snapshot, current, weights)
+        return current
+
+    def _remember_digests(self, session_id: str, snapshot: list, current: list[bytes], weights: list[int]) -> None:
         self._digest_snapshot[session_id] = (snapshot, current, weights)
         self._digest_snapshot.move_to_end(session_id)
         if len(self._digest_snapshot) > _DIGEST_SNAPSHOT_SESSIONS:
             self._digest_snapshot.popitem(last=False)
-        return current
 
     def exit_version(self, sid: str) -> list:
         """退出恢复只认同一版会话和同一段流式尾部。老库的正文没有日志版本号。"""
@@ -1289,25 +1302,42 @@ class SessionRepository:
             messages, refs = self._prepare_messages(session["messages"], session_id)
             prepared = self._branch_write.get() if not head and not refs else None
             # 以最终规范化结果逐项核对，源会话或钩子引起的任何差异都回退到普通写入。
-            if prepared is not None and prepared[0] == messages:
-                old_messages, current, sizes, packed = prepared
-                self._digest_snapshot.pop(session_id, None)
+            if prepared is not None and prepared.snapshots == messages:
+                current, packed = prepared.keys, prepared.packed
+                # 首次续写沿用分支基线，仍受普通快照相同的单条和总字节限制。
+                snapshot, weights = prepared.snapshots.copy(), prepared.sizes.copy()
+                remaining = _DIGEST_SNAPSHOT_BYTES
+                for index, size in enumerate(weights):
+                    if size > _DIGEST_SNAPSHOT_ITEM_BYTES or size > remaining:
+                        snapshot[index] = None
+                        weights[index] = 0
+                    else:
+                        remaining -= size
+                self._remember_digests(session_id, snapshot, current, weights)
             else:
                 current = self._compute_digests(session_id, messages, refs)
                 packed = None
             changed = not head or previous != current
             # 只推迟大批量首写的派生索引。后续追加、编辑仍随正文提交，不能漏掉后台游标之前的新对象。
+            schedule_index = self._schedule_index
             defer_index = (
                 not head
-                and self._schedule_index is not None
+                and schedule_index is not None
                 and current_thread() is main_thread()
                 and _large_search_input(messages)
                 and conn.execute("SELECT 1 FROM sqlite_master WHERE name='session_search_keys'").fetchone() is not None
             )
             if changed:
                 head = message_log.append_change(
-                    conn, session_id, head, previous, current, messages, OFFLOAD_FIELDS,
-                    defer_index=defer_index, packed=packed,
+                    conn,
+                    session_id,
+                    head,
+                    previous,
+                    current,
+                    messages,
+                    OFFLOAD_FIELDS,
+                    defer_index=defer_index,
+                    packed=packed,
                 )
                 if head > _AUTO_COMPACT_EVENTS:
                     message_log.compact_session(conn, session_id, head, keep=_AUTO_COMPACT_KEEP)
@@ -1369,9 +1399,9 @@ class SessionRepository:
                     message_log.append_part(conn, session_id, *part)
             # 在事务结束前取版本，避免把紧随其后的外部写入当成本次提交。
             version = message_log.session_change_token(conn)
-        if defer_index:
+        if defer_index and schedule_index is not None:
             try:
-                self._schedule_index(session_id)
+                schedule_index(session_id)
             except Exception as exc:
                 # 消息已提交，待办会在下次启动时恢复，不能误报保存失败。
                 logger.warning(f"[SessionRepository] 全文索引延后回填: {exc}")

@@ -7809,6 +7809,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         branch: bool = False,
         branch_messages: "list | None" = None,
         branch_name: "str | None" = None,
+        prepared_branch=None,
         temp_scope: bool = False,
     ) -> "OpenAIChatToolWindow | None":
         """单窗口化：不再新建窗口；把目标会话绑定到唯一对话视图并返回它。
@@ -7849,7 +7850,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                         ((cur_session.name or "对话") if cur_session is not None else "对话") + " [分支]"
                     )
                     view._create_branched_session(
-                        messages, name, project=project or getattr(source_window, "_current_project", "") or ""
+                        messages,
+                        name,
+                        project=project or getattr(source_window, "_current_project", "") or "",
+                        prepared_branch=prepared_branch,
                     )
                     with self._suppress_fade_activation():
                         self._apply_active_window_switch(view, -1)
@@ -7890,7 +7894,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             return
 
         def branch():
-            if self._current_view_session_id() == sid:
+            if self._current_view_session_id() == sid and not view._prepare_large_branch():
                 self.spawn_tab(view, branch=True)
 
         # 连点其它会话会撤销待执行的分支，避免对新选中的会话执行旧操作。

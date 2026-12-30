@@ -2751,7 +2751,11 @@ class _MediaPlayerView(QWidget):
             player.stop()
             # 同一个页面可从视频切到音频；音频不能继承旧的视频输出。
             if self._video_attached != video_mode:
-                player.setVideoOutput(self._video_output if video_mode else None)
+                output = self._video_output if video_mode else None
+                if video_mode and sys.platform == "win32" and isinstance(self._video, _SceneVideoView):
+                    # QGraphicsVideoItem 首绘才连接表面。封面遮挡时 DirectShow 会因无输出而报 InvalidMedia。
+                    output = output.videoSurface()
+                player.setVideoOutput(output)
                 self._video_attached = video_mode
             # Windows 后端刚开始解码就同步卸载可能卡住，合并同一轮事件里的视频切换。
             if video_mode and sys.platform == "win32":

@@ -42,7 +42,7 @@ from __future__ import annotations
 import bisect
 import re
 from dataclasses import dataclass, replace
-from functools import lru_cache
+from functools import lru_cache, partial
 
 __all__ = ["StreamScan"]
 
@@ -71,9 +71,9 @@ def _live_slice_min_chars() -> int:
     return int(CodeWebViewer._LIVE_SLICE_MIN_CHARS)
 
 
-def _tag_pairs() -> tuple:
-    """当前生效的协议标签对：`((name, open_tag, close_tag), ...)`。"""
-    names = ("think", "tool") + tuple(_core()._registered_tag_names_safe())
+@lru_cache(maxsize=8)
+def _tag_pairs(names: tuple) -> tuple:
+    """只缓存标签名对应的文本，不持有注册表或插件。"""
     return tuple((name, f"<{name}>", f"</{name}>") for name in names)
 
 
@@ -150,6 +150,7 @@ class StreamScan:
         if not text:
             return cls()
         return cls().advance(text)
+
     # ── 增量推进 ──
 
     def advance(self, text: str) -> "StreamScan":
@@ -165,9 +166,13 @@ class StreamScan:
         if size == self.n:
             return self
 
-        pairs = _tag_pairs()
+        # 每次推进取一次当前模块和标签表，热更新后下一批仍会读取新注册。
+        core = _core()
+        names = ("think", "tool") + tuple(core._registered_tag_names_safe())
+        pairs = _tag_pairs(names)
         # ① 围栏状态机（行级）：只吃完整行，尾行用「预览态」参与输出。
         line_pos, marker, open_pos, chart_pos, lang = _advance_fences(
+            core,
             text,
             self.fence_line_pos,
             self.fence_marker,
@@ -175,10 +180,11 @@ class StreamScan:
             self.chart_pos,
             self.fence_lang,
         )
-        if line_pos < size:
+        # 最短围栏为三个字符。保留给下一批的两个尾字符无需重放。
+        if size - line_pos >= 3:
             # 尾行（还没换行）：从快照重放一次，只用于输出态，不提交。
             _, out_marker, out_open, out_chart, _ = _advance_fences(
-                text, line_pos, marker, open_pos, chart_pos, lang, include_partial=True
+                core, text, line_pos, marker, open_pos, chart_pos, lang, include_partial=True
             )
         else:
             out_marker, out_open, out_chart = marker, open_pos, chart_pos
@@ -186,23 +192,30 @@ class StreamScan:
         # ② 标签状态机：注册表变化时整表重建（罕见，一次性 O(n)）。
         states = self.tag_states
         tag_pos = self.tag_upto
-        if tuple(state[0] for state in states) != tuple(pair[0] for pair in pairs):
+        if tuple(state[0] for state in states) != names:
             states = tuple((name, 0, 0, -1, -1, -1) for name, _o, _c in pairs)
             tag_pos = 0
         tag_pos, states = _advance_tags(text, tag_pos, states, pairs)
-        tag_open = tuple(
-            first for (_n, _delta, depth, first, _lo, _lc) in states if depth > 0 and first >= 0
+        tags = (
+            self.tags
+            if states is self.tag_states
+            else tuple(
+                name
+                for (name, delta, _d, _f, last_open, last_close) in states
+                if _count_unclosed(name, delta, last_open, last_close)
+            )
         )
 
         chart_fence = (out_chart, bool(out_marker))
         # 早退口径必须与 `_has_unclosed_think_or_tool` 一致：think/tool 用「开闭计数差」，
         # 注册 tag 用「最后 open 之后没有 close」+ 尾部半截标签正则。只看深度会让
         # 「开启数 == 闭合数但深度 > 0」的文本（嵌套错位）在本侧截尾、全量不截。
-        if _tag_unclosed(states) or _partial_tag_tail(text) or out_chart >= 0:
+        if tags or out_chart >= 0 or _partial_tag_tail(core, text):
+            tag_open = (first for (_n, _delta, depth, first, _lo, _lc) in states if depth > 0 and first >= 0)
             tail_cut = min(size, out_chart if out_chart >= 0 else size, *tag_open)
         else:
             tail_cut = size
-        svg_cut, svg_pending, svg_anchor = _advance_svg(text, self.svg_pending, self.svg_anchor)
+        svg_cut, svg_pending, svg_anchor = _advance_svg(text, self.svg_pending, self.svg_anchor, core)
 
         # ④ prose：重叠窗 + 行首对齐。
         prose, prose_upto = _advance_prose(text, self.n, self.prose)
@@ -230,8 +243,9 @@ class StreamScan:
         slice_from = self.slice_to if has_candidate else max(0, self.n - 1)
         _scanned = size - min(self.fence_line_pos, self.tag_upto, _svg_from, slice_from)
 
-        return replace(
-            self,
+        # 已提供全部字段，直接构造可省去每批遍历字段的开销。子类仍保留自己的额外状态。
+        build = StreamScan if type(self) is StreamScan else partial(replace, self)
+        return build(
             n=size,
             tail_cut=tail_cut,
             svg_cut=svg_cut,
@@ -244,11 +258,7 @@ class StreamScan:
             slice_verified_upto=max(self.slice_verified_upto, slice_to),
             fence_marker=marker,
             fence_open_pos=open_pos,
-            tags=tuple(
-                name
-                for (name, delta, _d, _f, last_open, last_close) in states
-                if _count_unclosed(name, delta, last_open, last_close)
-            ),
+            tags=tags,
             fence_lang=lang,
             chart_pos=chart_pos,
             fence_line_pos=line_pos,
@@ -264,6 +274,7 @@ class StreamScan:
 
 
 # ── 围栏状态机（复刻 `_scan_chart_fences` 的行级语义）──
+
 
 def _apply_fence_line(line, start, marker, open_pos, chart_pos, lang):
     """处理已确认缩进匹配的围栏候选行。"""
@@ -290,7 +301,7 @@ def _apply_fence_line(line, start, marker, open_pos, chart_pos, lang):
 
 
 def _advance_fences(
-    text: str, pos: int, marker: str, open_pos: int, chart_pos: int, lang: str, include_partial: bool = False
+    core, text: str, pos: int, marker: str, open_pos: int, chart_pos: int, lang: str, include_partial: bool = False
 ) -> tuple:
     """按围栏标记跳跃推进，只检查包含完整候选标记的行。
 
@@ -300,7 +311,6 @@ def _advance_fences(
     `include_partial=True` 时把「还没换行的尾行」也应用进返回值（只用于输出态，
     调用方不提交它）；False 时尾行留给下一帧重算。
     """
-    core = _core()
     size = len(text)
     for line_start, start, end in core._fence_line_marks(text, pos):
         if line_start != start and not text[line_start:start].isspace():
@@ -372,15 +382,10 @@ def _count_unclosed(name: str, delta: int, last_open: int, last_close: int) -> b
     return last_open >= 0 and last_close < last_open
 
 
-def _tag_unclosed(states: tuple) -> bool:
-    return any(_count_unclosed(name, delta, lo, lc) for (name, delta, _d, _f, lo, lc) in states)
-
-
-def _partial_tag_tail(text: str) -> bool:
-    """尾部半截协议标签：`_has_unclosed_registered_tag` 的宽松拦口径。"""
-    core = _core()
-    return core._PARTIAL_TAG_TAIL_RE.search(text[-core._PARTIAL_TAG_TAIL_WINDOW:]) is not None
-
+def _partial_tag_tail(core, text: str) -> bool:
+    """尾部半截协议标签，与完整扫描采用相同的窗口。"""
+    start = max(0, len(text) - core._PARTIAL_TAG_TAIL_WINDOW)
+    return core._PARTIAL_TAG_TAIL_RE.search(text, start) is not None
 
 
 def _safe_tag_upto(text: str, pos: int, size: int, pairs: tuple) -> int:
@@ -408,13 +413,14 @@ _SVG_STYLE_CLOSE_RE = re.compile(r"</style\s*>", re.I)
 _SVG_OVERLAP = 5
 
 
-def _advance_svg(text: str, pending: tuple, anchor: int) -> tuple:
+def _advance_svg(text: str, pending: tuple, anchor: int, core=None) -> tuple:
     """返回可显示的末尾、尚未闭合的结构和下次可直接跳过的前缀长度。
 
     保留原文绝对位置以维持行首语义。已确认的闭合标签不需复读，
     仍可能因后续字符改变的闭栏和残缺属性则保留开头供下帧复核。
     """
-    core = _core()
+    if core is None:
+        core = _core()
     size = len(text)
     pos = anchor
     if not pending:
@@ -431,7 +437,7 @@ def _advance_svg(text: str, pending: tuple, anchor: int) -> tuple:
             else:
                 token = rematch.group().lstrip().lower()
                 line_end = text.find("\n", rematch.end())
-                info = text[rematch.end(): line_end if line_end >= 0 else size].strip().lower()
+                info = text[rematch.end() : line_end if line_end >= 0 else size].strip().lower()
                 new_meta = (token, info, line_end >= 0)
                 if new_meta != meta:
                     meta = new_meta
@@ -469,7 +475,7 @@ def _advance_svg(text: str, pending: tuple, anchor: int) -> tuple:
         anchor = start
         if token[0] in "`~":
             line_end = text.find("\n", match.end())
-            info = text[match.end(): line_end if line_end >= 0 else size].strip().lower()
+            info = text[match.end() : line_end if line_end >= 0 else size].strip().lower()
             meta = (token, info, line_end >= 0)
             search_from = line_end + 1 if line_end >= 0 else size
             end = _svg_try_close(text, "fence", start, meta, search_from)
@@ -545,6 +551,7 @@ def _svg_cut_of(kind: str, start: int, meta, size: int) -> int:
 
 # ── prose ──
 
+
 def _advance_prose(text: str, prev_n: int, prev_prose: bool) -> tuple:
     """返回 `(prose, prose_upto)`。
 
@@ -568,6 +575,7 @@ def _advance_prose(text: str, prev_n: int, prev_prose: bool) -> tuple:
 
 
 # ── ``` 位置 ──
+
 
 def _collect_backticks(text: str, pos: int) -> tuple:
     out = []
@@ -598,7 +606,7 @@ def _seg_has_protocol_tag(text: str, start: int, end: int) -> bool:
     """在原文的待切区间检查开闭标记，避免复制整段。"""
     if text.find("<", start, end) < 0:
         return False
-    for _name, open_tag, close_tag in _tag_pairs():
+    for _name, open_tag, close_tag in _tag_pairs(("think", "tool") + tuple(_core()._registered_tag_names_safe())):
         if text.find(open_tag, start, end) >= 0 or text.find(close_tag, start, end) >= 0:
             return True
     return False

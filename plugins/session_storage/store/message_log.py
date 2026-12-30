@@ -272,20 +272,22 @@ def append_change(
         # 正文与待办同一事务提交。回填完成前，搜索通过 session_search_pending 直接核对原文。
         conn.execute("INSERT OR IGNORE INTO session_search_pending(session_id) VALUES(?)", (sid,))
         indexed = False
-    for i in range(start, end):
-        key = current[i]
-        if key in seen:
-            continue
-        seen.add(key)
-        msg = messages[i]
-        body, extra = packed[key] if packed and key in packed else pack_object(msg, fields)
-        inserted = conn.execute(
-            """INSERT INTO session_message_objects(session_id,digest,body,extra)
-               VALUES(?,?,?,?) ON CONFLICT(session_id,digest) DO NOTHING""",
-            (sid, key, body, extra),
-        )
-        if indexed and inserted.rowcount:
-            _fts_put(conn, sid, key, msg)
+    insert = """INSERT INTO session_message_objects(session_id,digest,body,extra)
+                VALUES(?,?,?,?) ON CONFLICT(session_id,digest) DO NOTHING"""
+    if packed is not None and not indexed and not previous:
+        # 分支首写已对整份消息做过校验与去重，逐条建立索引时仍需检查 rowcount。
+        conn.executemany(insert, ((sid, key, body, extra) for key, (body, extra) in packed.items()))
+    else:
+        for i in range(start, end):
+            key = current[i]
+            if key in seen:
+                continue
+            seen.add(key)
+            msg = messages[i]
+            body, extra = packed[key] if packed is not None else pack_object(msg, fields)
+            inserted = conn.execute(insert, (sid, key, body, extra))
+            if indexed and inserted.rowcount:
+                _fts_put(conn, sid, key, msg)
     next_head = head + 1
     conn.execute(
         "INSERT INTO session_message_events(session_id,revision,position,removed,refs) VALUES(?,?,?,?,?)",

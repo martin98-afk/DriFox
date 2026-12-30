@@ -188,7 +188,8 @@ _SANITIZE_FILENAME_PATTERN = re.compile(r'[<>:"/\\|?*]')
 
 def merge_session_messages(messages: List[Dict]) -> List[Dict]:
     # 持久化必须看到任意历史编辑，不能复用仅检查尾部窗口的显示缓存。
-    return [item for msg in messages or [] if (item := engine_messages.normalize_message(msg))]
+    normalize = engine_messages.normalize_message
+    return [item for msg in messages or [] if (item := normalize(msg))]
 
 
 def extract_message_preview(messages: List[Dict], max_len: int = 50) -> str:
@@ -2650,7 +2651,8 @@ class HistoryManager:
 
         store = self._session_store
         if isinstance(store, SessionBranchSaveCapability):
-            return store.prepare_branch_save(merge_session_messages(messages))
+            merged = merge_session_messages(messages)
+            return store.prepare_branch_save(self._ensure_message_timestamps(merged, datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
         return nullcontext()
 
     def get_session_header(self, session_id: str, *, allow_full_read: bool = True) -> dict | None:

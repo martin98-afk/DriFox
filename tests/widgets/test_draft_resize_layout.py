@@ -60,6 +60,16 @@ def test_few_long_paragraphs_restore_and_resize(editor, qtbot, history):
     assert editor.textCursor().atEnd() and editor.cursorRect().intersects(editor.viewport().rect())
 
 
+def test_highlighted_draft_hit_test_during_initial_layout(editor, qtbot):
+    text = "[[文字占位]]\n" + "中文日志🥕 0123456789 abcdefghijklmnopqrstuvwxyz\n" * 2500 + "末行"
+    editor.restore_draft_text(text)
+    editor.moveCursor(QTextCursor.MoveOperation.End)
+    hit = editor.cursorForPosition(QPoint(4, 8))
+    assert hit.block().isVisible() and hit.blockNumber() > 2450
+    _settle(editor, qtbot)
+    assert editor.cursorRect().intersects(editor.viewport().rect())
+
+
 @pytest.mark.parametrize("at_top", [True, False])
 def test_scroll_away_from_caret_and_resume_typing(editor, qtbot, at_top):
     text = _open(editor, qtbot)
