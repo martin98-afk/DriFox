@@ -117,7 +117,7 @@ FACETS: Dict[str, FacetSpec] = {
 }
 
 
-def build_facet(facet_id: str) -> Callable[[], Any]:
+def build_facet(facet_id: str, *, target=None) -> Callable[[], Any]:
     """构造能力的 ``api()`` 闭包（provider 直接返回它）。
 
     Raises:
@@ -126,6 +126,6 @@ def build_facet(facet_id: str) -> Callable[[], Any]:
     spec = FACETS[facet_id]
 
     def api() -> ReadOnlyFacade:
-        return ReadOnlyFacade(spec.resolve(), spec.methods, facet_id)
+        return ReadOnlyFacade(target if target is not None else spec.resolve(), spec.methods, facet_id)
 
     return api

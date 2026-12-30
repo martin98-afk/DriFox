@@ -2,6 +2,7 @@
 
 import time
 
+from ..core.modelmeta.selection import ContextWindow
 from .model_exchange import ModelExchange, resolve_context_budget
 
 
@@ -21,6 +22,7 @@ def model_info(config):
 class SessionModel(ModelExchange):
     def __init__(self, owner):
         self._owner = owner
+        self._window = ContextWindow(owner._llm_config)
         super().__init__(
             messages=[],
             session_messages=owner._current_session_messages,
@@ -84,6 +86,8 @@ class SessionModel(ModelExchange):
             raise InterruptedError("会话已结束")
         if self._worker_lifetime_reason():
             raise TimeoutError("已达到会话运行预算")
+        # 同一轮的后续模型请求使用最新窗口，连接和服务商仍固定为本轮选项。
+        self.llm_config = self._window.refresh(self.llm_config)
         self._clear_pending_response_state()
         messages = [
             dict(self._owner.tool_messages.get(m.get("tool_call_id"), m)) if m.get("role") == "tool" else m

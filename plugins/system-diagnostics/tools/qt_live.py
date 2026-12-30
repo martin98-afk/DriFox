@@ -7,13 +7,14 @@ from drifox_zero.sdk import ToolResult, make_summarize_from_preview
 
 def _preview(tool_ctx, *, target="frontend", image=True):
     pool = tool_ctx.get("capabilities")
-    if pool is None or "service.qt_frontend:live_preview" not in pool:
+    key = "service.qt_frontend:live_preview" if pool and "service.qt_frontend:live_preview" in pool else "service.backend_host:live_preview"
+    if pool is None or key not in pool:
         return ToolResult(False, error="当前进程未提供或未授权 Qt 预览")
     try:
-        report, png = pool["service.qt_frontend:live_preview"](
+        report, png = pool[key](
             session=tool_ctx.get("session_id") or "", target=target, image=image
         )
-    except (ValueError, PermissionError, TimeoutError, RuntimeError) as exc:
+    except (ValueError, PermissionError, TimeoutError, RuntimeError, ConnectionError) as exc:
         return ToolResult(False, error=str(exc))
     return ToolResult(True, content=json.dumps(report, ensure_ascii=False), data=report, image_data=png)
 
@@ -24,16 +25,17 @@ def _title(args):
 
 def _rebuild(tool_ctx, *, target, generation, frontend_generation):
     pool = tool_ctx.get("capabilities")
-    if pool is None or "service.qt_frontend:live_rebuild" not in pool:
+    key = "service.qt_frontend:live_rebuild" if pool and "service.qt_frontend:live_rebuild" in pool else "service.backend_host:live_rebuild"
+    if pool is None or key not in pool:
         return ToolResult(False, error="当前进程未提供或未授权 Qt 重建")
     try:
-        report = pool["service.qt_frontend:live_rebuild"](
+        report = pool[key](
             session=tool_ctx.get("session_id") or "",
             target=target,
             generation=generation,
             frontend_generation=frontend_generation,
         )
-    except (ValueError, PermissionError, TimeoutError, RuntimeError) as exc:
+    except (ValueError, PermissionError, TimeoutError, RuntimeError, ConnectionError) as exc:
         return ToolResult(False, error=str(exc))
     except Exception as exc:
         return ToolResult(False, error=f"Qt 重建未完成（{type(exc).__name__}）")

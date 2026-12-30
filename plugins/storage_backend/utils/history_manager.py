@@ -3204,6 +3204,11 @@ class HistoryManager:
         #    构造期间即使主线程把它替换掉，旧 dict 内容也不会被改写。
         with self._history_lock:
             existing = self._history_by_id.get(session_id)
+        if existing is None and self._use_sqlite:
+            # 另一进程可能刚写入首条消息。先核对数据库版本，再决定是否确实没有该会话。
+            self._reload_if_db_changed()
+            with self._history_lock:
+                existing = self._history_by_id.get(session_id)
         if existing is None:
             return False
 

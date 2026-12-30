@@ -191,7 +191,7 @@ def _exercise_review(root, chat, manager, by, wait, change, submit, snap):
 
     for i in [0, 1]:
         yield from request(i)
-        yield from wait(lambda: len(manager.permissions._pending) == i + 1 or prompted, "pending " + str(i))
+        yield from wait(lambda: manager.pending_permission_count() == i + 1 or prompted, "pending " + str(i))
         assert not prompted
     yield 200
     write(root / "release", "1")
@@ -215,14 +215,14 @@ def _exercise_review(root, chat, manager, by, wait, change, submit, snap):
     expected = [by["build"], by["plan"], by["build"]]
     try:
         yield from wait(lambda: review_view() and visible_reviews() == expected, "three pending quotes", 8)
-        assert chat._is_streaming and len(manager.permissions._pending) == 1
+        assert chat._is_streaming and manager.pending_permission_count() == 1
         yield 400
         snap("before-reply")
     finally:
         write(root / "leader-returned", "1")
     yield from result(2)
     yield from wait(lambda: (root / "decisions").read_text() == "3", "one-time decision")
-    assert not prompted and not manager.permissions._pending
+    assert not prompted and not manager.pending_permission_count()
     yield from wait(lambda: not chat._is_streaming, "leader settled")
     # 同一轮里第二位申请人的详情和跳转必须指向他自己的会话。
     yield from wait(review_view, "review quote ready")
@@ -272,7 +272,7 @@ def _exercise_review(root, chat, manager, by, wait, change, submit, snap):
         )
     yield 600
     snap("writes")
-    assert not prompted and not manager.permissions._pending
+    assert not prompted and not manager.pending_permission_count()
     saved = chat.backend.session_store.get_full_messages(by["leader"])
     routes = [m["_team_mail"] for m in saved if str(m.get("_team_mail", {}).get("id", "")).startswith("approval_")]
     assert len(routes) == len(set(m["id"] for m in routes)) == 5

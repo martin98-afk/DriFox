@@ -6176,7 +6176,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         trigger_hook: bool = True,
     ):
         """提交界面当前选择。创建、入队、Hook 和持久化由会话服务统一执行。"""
-        from .dependencies import create_team_member
 
         if not isinstance(model_selection, dict) or not model_selection.get("model_name"):
             target = self._team_member_model_selection(model_profile) if hasattr(self, "_team_member_model_selection") else None
@@ -6185,12 +6184,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 info = (getattr(self, "_valid_configs", None) or {}).get(cid) or {}
                 model_selection = dict(config_id=cid, model_name=name, provider_name=info.get("provider_name"))
         try:
-            return create_team_member(
-                self.backend, agent_name, run_id=run_id, team_label=team_label or team_name,
+            return self.backend.create_team_member(
+                agent_name, run_id=run_id, team_label=team_label or team_name,
                 model_profile=model_profile, model_selection=model_selection, agent_runtime=agent_runtime,
                 is_leader=is_leader, initial_messages=initial_messages, title=title, project=project,
                 default_project=self.__dict__.get("_current_project") or "默认项目",
-                trigger_hook=trigger_hook, manager=self._get_team_manager(), history=self.history_manager,
+                trigger_hook=trigger_hook,
             )
         except Exception:
             logger.exception("[team] 创建成员会话失败 {}", agent_name)
@@ -6644,9 +6643,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 member_ids = [legacy]
             wanted = {}
             for mid in member_ids:
-                path = tm._mailbox_dir("default", mid)
-                path.mkdir(parents=True, exist_ok=True)
-                wanted[str(path)] = mid
+                wanted[tm.mailbox_path(mid)] = mid
             # 移除已不在成员表的旧路径
             for p in list(getattr(self, "_team_watch_paths", set())):
                 if p not in wanted:

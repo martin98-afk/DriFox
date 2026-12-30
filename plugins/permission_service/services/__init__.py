@@ -5,7 +5,7 @@ def register_system(services):
     from drifox_zero.capabilities.contributions import publish_contracts
 
     publish_contracts(services, "permission.implementation.register")
-    from ..bindings import factory, operation
+    from ..bindings import factory, operation, route
 
     if services.surface == "runtime":
         services.provide("rules", operation("permission.rules"))
@@ -14,4 +14,4 @@ def register_system(services):
         services.provide("broker_api", operation("permission.broker_api"))
         services.provide("session_interaction_api", operation("permission.session_interaction_api"))
     elif services.surface == "ui":
-        services.register("session.interaction", factory("permission.ui_session_interaction"))
+        services.register("session.interaction", route("session.interaction", "permission.ui_session_interaction"))

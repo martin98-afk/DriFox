@@ -226,7 +226,7 @@ def _team_dispatch(host: Any):
     def dispatch(sid, run_id, leader, text):
         from ..team.team_manager import TeamManager
 
-        manager = TeamManager.get_instance()
+        manager = getattr(getattr(host, "backend", None), "team_client", None) or TeamManager.get_instance()
         sessions = getattr(host, "session_manager", None)
         current = sessions.get_current_session() if sessions else None
         if not sid or getattr(current, "session_id", None) != sid or not run_id or not leader or not text:
@@ -251,7 +251,7 @@ def _team_read(host: Any):
     """
     from .facets import build_facet
 
-    return build_facet("team.read")
+    return build_facet("team.read", target=getattr(getattr(host, "backend", None), "team_client", None))
 
 
 def publish(services):

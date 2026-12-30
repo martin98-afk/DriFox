@@ -31,7 +31,9 @@ def register_services(pool):
         subscribe("plugin.component.stopping", service.on_component_stopping)
         subscribe("plugin.component.ready", service.on_component_ready)
         subscribe("plugin.runtime.ready", lambda _: service.sync_platforms())
-        if ready["plugin.config.read"]("service_enabled", True):
+        from drifox_zero.sdk import use
+
+        if use("service.backend_host:side")() != "backend" and ready["plugin.config.read"]("service_enabled", True):
             service.start()
 
     pool.inject(["session.background", "ui.events", "plugin.config.read"], publish)

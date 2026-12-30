@@ -59,6 +59,7 @@
         "service.tool_service:catalog",
         "service.system-subagent:runtime",
         "service.fox-runtime:hooks",
+        "service.backend_host:subagents",
         "service.tool_service:child_session"
     ],
     "config_schema": {

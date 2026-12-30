@@ -428,16 +428,17 @@ def drive_stream(app, root):
     assert registry.has("service.session_service:stream_probe", "runtime")
     assert chat._is_streaming and chat._current_assistant_card is card and not (data / "delivered").exists()
     bridge = "runtime_bridge"
-    bridge_generation = reload_status(bridge).get("generation", 0)
+    def bridge_status():
+        return backend._transport.channel.call("verify_bridge")
+
+    assert backend._transport.process.pid != os.getpid()
+    bridge_generation = bridge_status()["version"]
     business = root / "plugins" / bridge / "connection.py"
-    live = sys.modules["plugins.runtime_bridge.connection"]
-    assert business in _sources
     business_body = business.read_text(encoding="utf-8")
-    live.VERSION_PROOF = set()
     marker = "    def _close(self, error=\"\"):"
     assert marker in business_body
     write(business, business_body.replace(marker, marker + "\n        VERSION_PROOF.add(self.session_id)"))
-    yield from wait(lambda: reload_status(bridge).get("generation", 0) > bridge_generation, "business changed")
+    yield from wait(lambda: bridge_status()["version"] > bridge_generation, "business changed")
     if frozen:
         import multiprocessing
 
@@ -503,15 +504,15 @@ def drive_stream(app, root):
     for view in probes.values():
         assert len(view.received) == 1
         view.deleteLater()
-    assert session not in live.VERSION_PROOF
+    assert session not in set(bridge_status()["proof"])
     trace("progress", len(partial), len(card._stream_text_snapshot()), box.height())
     tm.grab().save(str(root / "stage-stream-live.png"))
     yield from wait(lambda: not chat._is_streaming, "finish", 18)
     assert card.get_plain_text().strip() == expected
     yield from wait(lambda: worker.snapshot()["generation"] > 1, "isolated service recovered")
     yield from wait(lambda: (data / "delivered").exists(), "IM complete", 18)
-    yield from wait(lambda: extra_id in live.VERSION_PROOF, "new session used new implementation")
-    assert live.VERSION_PROOF == {extra_id}, live.VERSION_PROOF
+    yield from wait(lambda: extra_id in set(bridge_status()["proof"]), "new session used new implementation")
+    assert set(bridge_status()["proof"]) == {extra_id}, set(bridge_status()["proof"])
     # 工作线程进入收尾方法时可能还未投递终态。提前断开订阅会取消尚未完成的请求。
     yield from wait(lambda: any(e["type"] in ("run_finished", "run_stopped") for e in updates), "parallel completion")
     assert updates[-1]["type"] == "run_finished" and updates[-1]["ok"], updates[-1]

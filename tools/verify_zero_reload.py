@@ -72,6 +72,15 @@ def verify(
             (root / path).mkdir()
         from tools.eol_guard import write_text_keep_eol
 
+        if stream or history or scenario is not None:
+            shutil.copy2(project / "tools/verify_zero_components.py", root / "tools")
+            entry = root / "main.py"
+            write_text_keep_eol(entry, entry.read_text().replace(
+                '            return launch("backend", channel)',
+                '            from tools.verify_zero_components import install_backend_probe\n'
+                '            install_backend_probe()\n'
+                '            return launch("backend", channel)',
+            ))
         if scenario is not None:
             # 调用方只在临时副本布置模型连接、项目样本和事件循环中的验收步骤。
             stack.enter_context(scenario(project, root))

@@ -193,6 +193,11 @@ class TeamManager:
     def _mailboxes_dir(self, team_name: str) -> Path:
         return self._team_dir(team_name) / "mailboxes"
 
+    def mailbox_path(self, member_id: str) -> str:
+        path = self._mailbox_dir(self.DEFAULT_TEAM, member_id)
+        path.mkdir(parents=True, exist_ok=True)
+        return str(path)
+
     def _mailbox_dir(self, team_name: str, window_id: str) -> Path:
         return self._mailboxes_dir(team_name) / window_id
 
@@ -2382,6 +2387,10 @@ class TeamManager:
             _, _, board = self._task_list(from_window, team_name)
             if task_id not in board["items"]:
                 raise ValueError("关联任务必须属于发件人所在团队")
+
+    def pending_permission_count(self):
+        with self._data_lock:
+            return len(self.permissions._pending)
 
     def review_permission(self, actor: str, request_id: str, decision: str, reason: str = "") -> None:
         """仅通过工具的执行会话答复一个尚在等待的请求。"""

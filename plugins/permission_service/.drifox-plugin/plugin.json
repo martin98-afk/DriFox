@@ -14,7 +14,7 @@
   "components": {
     "services": true
   },
-  "capabilities": [],
+  "capabilities": ["service.backend_host:session_route"],
   "system_services": {
     "turn_bound": true,
     "uses": [

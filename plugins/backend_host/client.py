@@ -14,7 +14,10 @@ from uuid import uuid4
 from drifox_zero.distribution import root
 from drifox_zero.sdk import pool_for
 
-from .channel import Channel
+from . import ports
+from .channel import Channel, TEAM_OPERATIONS, MODEL_SETTINGS
+from .dependencies import settings
+from .dependencies import actions, event_bus, agent_policy
 from .dependencies import chat_session
 
 _lock = threading.Lock()
@@ -53,6 +56,7 @@ class Desktop:
         self.windows = {}
         self.views = {}
         self.frontend = None
+        self.watches = []
         local, remote = socket.socketpair()
         try:
             with remote:
@@ -61,6 +65,7 @@ class Desktop:
             local.close()
             raise
         self.channel = Channel(local, self._receive, self._disconnect)
+        ports.channel = self.channel
         try:
             self.channel.start()
             ready = self.channel.call("hello", timeout=45)
@@ -70,9 +75,27 @@ class Desktop:
             self.close()
             raise
         atexit.register(self.close)
+        if ports.role == "frontend":
+            config = settings()
+            for key in MODEL_SETTINGS:
+                item = getattr(config, key)
+                sub = item.valueChanged.connect(partial(self._setting, key))
+                self.watches.append((item.valueChanged, sub))
+                self._setting(key, item.value)
+
+    def _setting(self, name, value):
+        if not self.channel.closed.is_set():
+            self.channel.send(op="setting", data=dict(name=name, value=value))
+
+    def _unwatch(self):
+        while self.watches:
+            signal, sub = self.watches.pop()
+            signal.disconnect(sub)
+
 
     def close(self):
         atexit.unregister(self.close)
+        self._unwatch()
         self.channel.close()
         try:
             self.process.wait(4)
@@ -85,6 +108,7 @@ class Desktop:
                 self.process.wait()
 
     def _disconnect(self):
+        self._unwatch()
         for (token, event), handler in tuple(self.listeners.items()):
             if event == "error_occurred":
                 handler("独立后端已断开，请重新打开会话")
@@ -98,6 +122,17 @@ class Desktop:
             if self.frontend is None:
                 self.frontend = pool_for(plugin="backend_host", surface="ui")
             return bool(self.frontend and self.frontend[op](data["target"]))
+        if op == "port":
+            return ports.deliver(**data)
+        if op == "membership":
+            return event_bus().publish("team.membership_changed", **data)
+        if op == "action":
+            scope = data["scope"]
+            if scope in self.windows:
+                args = scope, data["action"], data["payload"]
+                if not data.get("immediate") or not actions.submit_immediate(*args):
+                    actions.get_action_queue().enqueue(*args)
+            return
         if op == "activity":
             row = data["row"]
             for callback in tuple(self.activity_listeners):
@@ -112,6 +147,8 @@ class Desktop:
         if data["member"] and handler:
             handler = handler.get(data["member"])
         if handler:
+            for index in data["sessions"]:
+                data["args"][index] = self._mirror(data["token"], data["args"][index])
             handler(*data["args"], **data["kwargs"])
 
     def activity(self, name, *args, **kwargs):
@@ -155,7 +192,9 @@ class Desktop:
         # 在界面编辑期间到达的旧快照不能覆盖本地编辑。只合并未改动的字段。
         current = session.to_dict(consolidated=False)
         for key in current.keys() & record.keys():
-            if key in ("session_id", "message_count") or current[key] != base[key]:
+            if key in ("session_id", "message_count"):
+                continue
+            if current[key] != base[key] and (key != "messages" or record[key] == base[key]):
                 continue
             if current[key] != record[key]:
                 setattr(session, key, record[key])
@@ -183,9 +222,15 @@ class Desktop:
                                    sessions=positions, edits=edits, **extra)
         for sid, changes in edits.items():
             self.views[token][sid][1].update(deepcopy(changes))
+        if name == "trigger_hook" and result:
+            return [SimpleNamespace(**entry) for entry in result]
+        if name == "get_primary_agents":
+            return [agent_policy.Agent.from_dict(item) for item in result]
+        if name == "get_agent" and result:
+            return agent_policy.Agent.from_dict(result)
         if name == "sessions":
             return [self._mirror(token, item) for item in result]
-        if name in ("create_session", "create_detached_session", "get_current_session",
+        if name in ("create_session", "create_team_member", "create_detached_session", "get_current_session",
                     "resolve_session_for_runner", "session_by_id"):
             return self._mirror(token, result)
         if name == "forget_session" and args:
@@ -220,6 +265,17 @@ class Desktop:
 
     def state(self, token, name, *args, **kwargs):
         return self._request("state", token, name, args, kwargs)
+
+
+class TeamClient:
+    def __getattr__(self, name):
+        if name not in TEAM_OPERATIONS:
+            raise AttributeError(name)
+
+        def invoke(*args, **kwargs):
+            return connect().channel.call("team", name=name, args=args, kwargs=kwargs)
+
+        return invoke
 
 
 def activity(name):

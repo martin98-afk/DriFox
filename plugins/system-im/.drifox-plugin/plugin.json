@@ -37,6 +37,7 @@
         "ui.events",
         "ui.icons",
         "session.background",
+        "service.backend_host:side",
         "project.read",
         "agent.read",
         "provider.list",

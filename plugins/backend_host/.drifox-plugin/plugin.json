@@ -18,6 +18,11 @@
     "document.preview.register",
     "service.extension_host:host_service",
     "service.foundation:dispatch",
+    "service.foundation:event_bus",
+    "service.session_service:action_queue",
+    "service.tool_service:teams",
+    "service.tool_service:results",
+    "service.session_service:agent_policy",
     "service.frontend-gateway:serve",
     "service.session_service:activity",
     "service.session_service:chat_session",
@@ -25,7 +30,8 @@
     "service.session_service:session_state",
     "service.session_service:session_subscribe",
     "service.tool_service:workspace",
-    "service.tool_service:tool_permission_controller"
+    "service.tool_service:tool_permission_controller",
+    "service.foundation:settings"
   ],
   "system_services": {
     "implements": {
@@ -46,6 +52,12 @@
       "services"
     ],
     "dependencies.py": [
+      "services"
+    ],
+    "ports.py": [
+      "services"
+    ],
+    "routes.py": [
       "services"
     ]
   }

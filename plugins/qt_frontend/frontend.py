@@ -5,6 +5,19 @@ from loguru import logger
 from .dependencies import dispatch
 
 
+def handle_remote(action, scope, request):
+    from .live_preview import _active, preview
+
+    if action not in ("preview", "rebuild"):
+        raise ValueError("未知前端请求")
+    target = _active(scope, request.pop("session"))
+    if action == "preview":
+        return preview(*target, **request)
+    from .live_frontend import rebuild
+
+    return rebuild(*target, **request)
+
+
 def available():
     return dispatch.frontend_attached()
 

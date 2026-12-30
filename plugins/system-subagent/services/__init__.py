@@ -127,7 +127,18 @@ class Managers:
 
 def register_services(pool):
     def provide(ready):
+        from .remote import Backend, Frontend
+
+        port = use("service.backend_host:subagents")()
+        if port.side == "frontend":
+            client = Frontend(port, pool.hold_reload)
+            ready.on_dispose(client.close)
+            ready.provide("service.system-subagent:runtime", client.get)
+            return
         managers = Managers(ready, pool.hold_reload)
+        if port.side == "backend":
+            bridge = Backend(port, managers)
+            ready.on_dispose(bridge.close)
         # 服务撤销后数据库能力会立即失效。宿主停止时先归档仍在等待模型的任务。
         events = ready.branch("ui.events")
         events["ui.events"]()["subscribe"]("plugin.host.stopping", lambda _: managers.close())

@@ -7,11 +7,11 @@ import threading
 import time
 from functools import lru_cache
 from pathlib import Path
-from types import SimpleNamespace
 
 from loguru import logger
 
 from .dependencies import (
+    tools_results,
     agent_runtime_api,
     broker_api,
     conversation_hooks,
@@ -521,13 +521,14 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
             raw = self._results.pop(cid, None)
             self._progress.mark(cid, "exec")
             if meta := event.get("details"):
-                raw = SimpleNamespace(
+                raw = tools_results.ToolResult(
                     success=ok,
+                    error="" if ok else text,
                     content=text,
                     **{k: meta[k] for k in ("diff", "image_data", "data", "artifacts") if k in meta},
                 )
             if name in self._native and cid in self._started:
-                receipt = raw or SimpleNamespace(success=ok, content=text, error="" if ok else text)
+                receipt = raw or tools_results.ToolResult(success=ok, content=text, error="" if ok else text)
                 if strategy := getattr(self, "_runtime_strategy", None):
                     strategy.capture(cid, name, args, receipt)
                 if evidence := self._session_events.evidence:
@@ -581,7 +582,7 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
                 cid,
                 name,
                 args,
-                raw if raw is not None else SimpleNamespace(success=ok, content=text, error="" if ok else text),
+                raw if raw is not None else tools_results.ToolResult(success=ok, content=text, error="" if ok else text),
             )
 
     def _close(self, error=""):

@@ -140,7 +140,11 @@ class Client:
 
     def _get_session_model_config(self, sid):
         resolve = self.listeners.get("session_model")
-        return resolve(sid) if resolve else self._get_current_model_config()
+        if resolve:
+            return resolve(sid)
+        session = self.backend._session_by_id(sid) if sid else None
+        choice = (session.metadata or {}).get("model") if session is not None else None
+        return ModelSelection(choice)._get_current_model_config() if choice else self._get_current_model_config()
 
     def selection(self):
         current = self._get_current_model_config() or {}
@@ -202,6 +206,10 @@ class Client:
         backend = self.backend
         if name in _COMMANDS:
             return _COMMANDS[name](backend, *args, **kwargs)
+        if name == "create_team_member":
+            from ..core.conversation.team_member import create_team_member
+
+            return create_team_member(backend, *args, **kwargs)
         if name == "initialize":
             return self.initialize(*args, **kwargs)
         if name == "set_session_model":
@@ -269,6 +277,8 @@ class Client:
             return tuple(backend._ui_callbacks_wrapped)
         if name == "memory_ready":
             return backend.memory_manager is not None
+        if name == "permissions":
+            return backend.tool_permission_controller.snapshot()
         if name == "tools_ready":
             return backend.tool_resources is not None
         if name == "recorder_ready":

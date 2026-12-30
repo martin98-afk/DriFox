@@ -6,7 +6,11 @@ from functools import partial
 
 from drifox_zero.sdk import pool_for
 
-from .channel import Channel
+from . import ports
+from .routes import Routes
+from .channel import Channel, TEAM_OPERATIONS, MODEL_SETTINGS, tool_result
+from .dependencies import settings
+from .dependencies import actions, event_bus, teams
 from .dependencies import activity, chat_session, command, dispatch, permissions, plugin_host, state, subscribe, workspace
 
 
@@ -14,12 +18,22 @@ class Server:
     def __init__(self, sock):
         self.stopped = threading.Event()
         self.channel = Channel(sock, self.receive, self.stopped.set)
+        self.routes = Routes(self.channel)
         self.windows = {}
         self.controllers = {}
         self.listeners = {}
 
     def _notify(self, token, event, member, *args, **kwargs):
-        self.channel.send(op="notice", data=dict(token=token, event=event, member=member, args=args, kwargs=kwargs))
+        values = list(args)
+        if (member or event) in ("tool_result_received", "background_tool_result") and len(values) >= 4:
+            values[3] = tool_result(values[3])
+        sessions = []
+        for index, value in enumerate(values):
+            if isinstance(value, chat_session.ChatSession):
+                sessions.append(index)
+                values[index] = value.to_dict(consolidated=False)
+        self.channel.send(op="notice", data=dict(token=token, event=event, member=member,
+                                                 args=values, kwargs=kwargs, sessions=sessions))
 
     def _subscribe(self, token, name, members):
         key = token, name
@@ -60,8 +74,25 @@ class Server:
 
     def receive(self, op, *, token="", name="", args=(), kwargs=None, sessions=(), edits=None, **data):
         kwargs = kwargs or {}
+        if op == "setting":
+            if name not in MODEL_SETTINGS:
+                raise PermissionError("未知模型设置")
+            getattr(settings(), name).value = data["value"]
+            return
+        if op == "route":
+            return self.routes.invoke(name, args=args, kwargs=kwargs, **data)
+        if op == "unsubscribe":
+            return self.routes.close(data["key"])
+        if op == "port":
+            return ports.deliver(args=args, kwargs=kwargs, **data)
         if op == "hello":
             return {"version": 1, "pid": os.getpid()}
+        if op == "team":
+            if name not in TEAM_OPERATIONS:
+                raise ValueError("未知团队操作")
+            if name == "set_active_window_ids" and args:
+                args[0] = set(args[0])
+            return getattr(teams(), name)(*args, **kwargs)
         if op == "activity":
             if name not in ("list_active", "activity", "dismiss_error", "stop", "pending_count", "snapshot", "sweep"):
                 raise ValueError("未知活动请求")
@@ -99,6 +130,12 @@ class Server:
             result = command(token, name, *args, **kwargs)
         else:
             raise ValueError("未知后端操作")
+        if name == "trigger_hook" and result:
+            return [dict(success=entry.success, output=entry.output, status_message=entry.status_message) for entry in result]
+        if name == "get_primary_agents":
+            return [agent.to_dict() for agent in result]
+        if name == "get_agent" and result is not None:
+            return result.to_dict()
         if name == "sessions":
             return [session.to_dict(consolidated=False) for session in result]
         if isinstance(result, chat_session.ChatSession):
@@ -113,27 +150,55 @@ class Server:
             return False
         return self.channel.call(route, target=target, timeout=5)
 
+    def membership(self, payload):
+        self.channel.send(op="membership", data=payload)
+
+    def transfer(self, scope):
+        if scope in self.windows.values():
+            for item in actions.get_action_queue().take_pending(scope):
+                self.channel.send(op="action", data=dict(scope=scope, **item))
+
+    def immediate(self, action, scope, payload):
+        if scope not in self.windows.values():
+            return False
+        self.channel.send(op="action", data=dict(scope=scope, action=action, payload=payload, immediate=True))
+        return True
+
     def serve(self):
         pool = pool_for(plugin="backend_host", surface="ui")
         if pool is None:
             raise RuntimeError("未建立交互能力池")
         for route, register in (("browser.open", "browser.register"), ("document.preview", "document.preview.register")):
             pool[register](partial(self.reverse, route))
+        handlers = {name: partial(self.immediate, name) for name in ("team_spawn", "team_leave")}
+        for name, handler in handlers.items():
+            actions.register_immediate_handler(name, handler)
+        actions.add_enqueue_observer(self.transfer)
+        event_bus().subscribe("team.membership_changed", self.membership)
         activity.add_activity_listener(self.changed)
         try:
             self.channel.start()
             dispatch.wait_for(self.stopped.is_set)
         finally:
+            for name, handler in handlers.items():
+                actions.unregister_immediate_handler(name, handler)
+            actions.remove_enqueue_observer(self.transfer)
+            event_bus().unsubscribe("team.membership_changed", self.membership)
             activity.remove_activity_listener(self.changed)
+            for key in tuple(self.routes.subscriptions):
+                self.routes.close(key)
             self.channel.close()
             for token in tuple(self.windows):
                 self._detach(token)
 
 
 def run(sock):
+    ports.role = "backend"
+    server = Server(sock)
+    ports.channel = server.channel
     host = plugin_host()
     try:
         host.start_runtime()
-        Server(sock).serve()
+        server.serve()
     finally:
         host.stop()

@@ -86,7 +86,7 @@ def open_owned(backend, owner, session_id="", *, title="", project="默认项目
     def selection():
         return _selection(session.metadata.get("model"))
 
-    def info(*, usage=False):
+    def info(*, usage=False, vision=False):
         snap = service.snapshot(sid)
         config = _model(catalog, selection())
         data = dict(
@@ -100,6 +100,10 @@ def open_owned(backend, owner, session_id="", *, title="", project="默认项目
             running=snap["running"],
             queued=snap["queued"],
         )
+        if vision:
+            from ...dependencies import model_capabilities_api
+
+            data["supports_vision"] = bool(model_capabilities_api.resolve_model_capabilities(config).get("supports_vision"))
         if usage and config:
             from ...dependencies import usage_api
             session_usage = usage_api.session_usage

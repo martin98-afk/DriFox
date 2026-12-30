@@ -141,6 +141,11 @@ class WindowActionQueue:
                 logger.debug(f"[ActionQueue] 入队观察者异常: {e}")
         return True
 
+    def take_pending(self, window_id: str) -> List[dict]:
+        """完整移交给远端界面，保留仍在等待本轮终态的动作。"""
+        with self._lock:
+            return list(self._queues.pop(window_id, ()))
+
     def peek(self, window_id: str) -> List[dict]:
         """只读插件也能查看队列，交接文档只允许执行处理器读取。"""
         result = []

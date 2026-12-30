@@ -10,7 +10,7 @@ from PyQt5 import sip
 from PyQt5.QtCore import QObject, pyqtSignal
 
 from .dependencies import (
-    active_storage, agents, engine_memory, shared_history, backend_connect,
+    active_storage, agents, engine_memory, shared_history, backend_connect, teams,
 )
 
 
@@ -173,6 +173,7 @@ class SessionClient(QObject):
     selected_agent = property(lambda self: self._read("agent"))
     turn_callbacks = property(lambda self: self._read("callbacks"))
     current_project = property(lambda self: self._read("project"), lambda self, value: self._send("set_project", value))
+    team_client = property(lambda self: teams())
     agent_manager = property(lambda self: agents())
     memory_manager = property(lambda self: engine_memory() if self._read("memory_ready") else None)
     history_manager = property(lambda self: shared_history())
@@ -194,7 +195,10 @@ class SessionClient(QObject):
         return self._read("worker", sid, **kwargs)
 
     def apply_agent_permissions(self, name):
-        return self._send("apply_agent_permissions", name)
+        applied = self._send("apply_agent_permissions", name)
+        if applied and self._controller is not None:
+            self._controller.restore_snapshot(self._read("permissions"))
+        return applied
 
     set_session_model = partialmethod(_send, "set_session_model")
     bind_ui_session = partialmethod(_send, "select")
@@ -246,12 +250,9 @@ class SessionClient(QObject):
 
     owns_session = partialmethod(_read, "owns_session")
     get_current_session = partialmethod(_read, "get_current_session")
-    def get_primary_agents(self):
-        return self.agent_manager.list_primary_agents()
-
-    def get_agent(self, name):
-        return self.agent_manager.get_agent(name)
-
+    get_primary_agents = partialmethod(_read, "get_primary_agents")
+    get_agent = partialmethod(_read, "get_agent")
+    create_team_member = partialmethod(_send, "create_team_member")
     active_view = partialmethod(_read, "active_view")
     session_snapshot = partialmethod(_read, "session_snapshot")
     approval_state = partialmethod(_read, "approval_state")

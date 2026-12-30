@@ -17,27 +17,57 @@ def prepare(project, root):
     yield
 
 
-def invoke_tool(chat, name, args, *, session=None):
-    """经实际工具注册表、工作线程和能力池回到 Qt 线程。"""
+def install_backend_probe():
+    """只在临时验收副本装配，正式应用不对外提供绕过审批的工具执行入口。"""
     from concurrent.futures import ThreadPoolExecutor
 
-    from plugins.tool_backend.execution.workspace import executor_for
-    from plugins.tool_backend.toolkit.registry import ToolRegistry
+    from plugins.backend_host.server import Server, dispatch
 
-    executor = executor_for(chat.backend.tool_resources.scope_id)
-    entry = ToolRegistry.get_instance().get(name)
-    assert executor is not None and entry is not None, name
-    owner = "plugin:desktop-studio" if name == "qt_design" else "plugin:system-diagnostics"
-    assert entry.source == owner and entry.danger == "dangerous"
+    original = Server.receive
+
+    def receive(self, op, **data):
+        if op == "verify_bridge":
+            import sys
+            from drifox_zero.loaders.live_source import reload_status
+
+            live = sys.modules["plugins.runtime_bridge.connection"]
+            if not hasattr(live, "VERSION_PROOF"):
+                live.VERSION_PROOF = set()
+            return dict(version=reload_status("runtime_bridge").get("generation", 0), proof=list(live.VERSION_PROOF))
+        if op != "verify_tool":
+            return original(self, op, **data)
+        from plugins.tool_backend.execution.workspace import executor_for
+        from plugins.tool_backend.toolkit.registry import ToolRegistry
+
+        name = data["name"]
+        executor = executor_for(self.windows[data["token"]])
+        entry = ToolRegistry.get_instance().get(name)
+        assert executor is not None and entry is not None, name
+        owner = "plugin:desktop-studio" if name == "qt_design" else "plugin:system-diagnostics"
+        assert entry.source == owner and entry.danger == "dangerous"
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(executor.bind(name, context={"session_id": data["session"]}), data["params"])
+            future.add_done_callback(lambda _: dispatch.post(lambda: None))
+            dispatch.wait_for(future.done)
+            return future.result().to_dict()
+
+    Server.receive = receive
+
+
+def invoke_tool(chat, name, args, *, session=None):
+    """经实际后端执行器、工具能力池和反向连接回到 Qt 线程。"""
+    from concurrent.futures import ThreadPoolExecutor
+    from drifox_zero.sdk import ToolResult
+
+    desktop = chat.backend._transport
     sid = chat.backend.selected_session_id if session is None else session
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(
-            executor.bind(name, context={"session_id": sid}),
-            args,
+            desktop.channel.call, "verify_tool", token=chat.backend._key, name=name, params=args, session=sid,
         )
         while not future.done():
             yield 20
-        return future.result()
+        return ToolResult(**future.result())
 
 
 def drive(app, root):
