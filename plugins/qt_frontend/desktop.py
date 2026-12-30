@@ -940,7 +940,7 @@ def main(*, runtime, instance="Drifox"):
         from .widgets import card_render_core  # noqa: F401
 
         yield None
-        from .widgets import card_viewers  # noqa: F401
+        from .widgets import card_viewers, webview_pool, history_scene  # noqa: F401
 
         yield None
         from .widgets import ui_helpers  # noqa: F401
@@ -1065,7 +1065,7 @@ def main(*, runtime, instance="Drifox"):
             # （照本函数 mcp/skills 预热先例；与主线程 import 在锁上互让，时序上
             # 预热先跑）。
             try:
-                from .widgets import card_viewers  # noqa: F401
+                from .widgets import card_viewers, webview_pool, history_scene  # noqa: F401
                 import markdown  # noqa: F401
             except Exception:
                 logger.exception("[Startup] card_viewers/markdown 预导入失败（非致命）")

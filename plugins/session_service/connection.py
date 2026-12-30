@@ -3,7 +3,7 @@
 from copy import deepcopy
 from functools import partial
 from types import SimpleNamespace
-from drifox_zero.application import link, notification
+from drifox_zero.application import link, notification, submit
 
 actions = link("service.session_service:action_queue")
 agent_policy = link("service.session_service:agent_policy")
@@ -42,6 +42,8 @@ def activity(name):
             if close := _listeners.pop(args[0], None):
                 close()
             return
+        if name == "list_active" and _client is not None and _client.clients:
+            return sorted(_client.active.values(),key=lambda row:(row.updated_at,row.seq), reverse=True)
         result = _activity(name)(*args, **kwargs)
         if name == "list_active":
             return [_row(row) for row in result]
@@ -54,9 +56,21 @@ class SessionViews:
     def __init__(self):
         self.views = {}
         self.clients = {}
+        self.current = {}
+        self.versions = {}
+        self.stats = {}
         self.watches = []
+        self.active = {}
+
+    def _activity_changed(self,sid,row):
+        if row is None:
+            self.active.pop(sid,None)
+        else:
+            self.active[sid] = _row(row)
 
     def _watch(self):
+        self.watches.append(_activity("add_activity_listener")(notification(self._activity_changed)))
+        self.active = {row.session_id:row for row in map(_row,_activity("list_active")())}
         config = settings()
         names, stop = observe_members(
             notification(lambda payload: event_bus().publish("team.membership_changed", **payload))
@@ -82,7 +96,18 @@ class SessionViews:
                 if token not in self.clients:
                     return
                 for index in sessions:
-                    values[index] = self._mirror(token, values[index])
+                    if index=="messages":
+                        view = self.views[token].get(values[0])
+                        if view is None or self.current.get(token)!=values[0]:
+                            return
+                        values[0] = list(view[1]["messages"])
+                    elif isinstance(values[index],str):
+                        view = self.views[token].get(values[index])
+                        if view is None:
+                            return
+                        values[index] = view[0]
+                    else:
+                        values[index] = self._mirror(token, values[index])
                 handler(*values, **options)
 
             return deliver
@@ -115,7 +140,39 @@ class SessionViews:
                 base[key] = deepcopy(record[key])
         return session
 
-    def _request(self, op, token, name, args, kwargs):
+    def _refresh(self, token, delta):
+        if not delta or token not in self.clients:
+            return
+        version = delta["version"]
+        last = self.versions.get(token,0)
+        if version <= last:
+            return
+        sid = delta["sid"]
+        if "record" in delta:
+            self._mirror(token,delta["record"])
+            self.current[token] = sid
+        elif version != last + 1 or self.current.get(token) != sid or sid not in self.views[token]:
+            self._refresh(token,self.clients[token]["snapshot"]())
+            return
+        else:
+            session, base = self.views[token][sid]
+            for key, value in delta["changes"].items():
+                if getattr(session,key) == base[key]:
+                    setattr(session,key,value)
+                base[key] = deepcopy(value)
+            if "tail" in delta:
+                offset, tail = delta["tail"]
+                if offset > len(base["messages"]):
+                    self._refresh(token,self.clients[token]["snapshot"]())
+                    return
+                base["messages"][offset:] = deepcopy(tail)
+                if session.messages != base["messages"]:
+                    session.messages = deepcopy(base["messages"])
+        if "cache" in delta:
+            self.stats[token] = delta["cache"]
+        self.versions[token] = version
+
+    def _request(self, op, token, name, args, kwargs, *, settled=None):
         positions = []
         args = list(args)
         for group in (args, kwargs):
@@ -127,17 +184,43 @@ class SessionViews:
                     self.views[token].setdefault(session.session_id, (session, deepcopy(group[index])))
         edits = {}
         if op == "command":
-            for sid, (session, base) in self.views[token].items():
+            targets = {self.current.get(token), kwargs.get("_target_session_id")}
+            targets.update((args if isinstance(i,int) else kwargs)[i]["session_id"] for i in positions)
+            if args and isinstance(args[0],str):
+                targets.add(args[0])
+            for sid in targets:
+                if sid not in self.views[token]:
+                    continue
+                session, base = self.views[token][sid]
                 current = session.to_dict(consolidated=False)
                 changed = {k: v for k, v in current.items() if k != "message_count" and base[k] != v}
                 if changed:
                     edits[sid] = changed
-        result, skipped = self.clients[token]["request"](
-            name, args, kwargs, positions, edits if op == "command" else None
-        )
+        request = self.clients[token]["request"]
+        policy = kwargs.pop("_permission_snapshot", None) if name=="send_message_to_engine" else None
+        payload = name, args, kwargs, positions, edits if op == "command" else None, self.versions.get(token,0), policy
+        if settled is not None:
+            def complete(reply):
+                if token not in self.clients:
+                    return
+                try:
+                    result = self._accept(token, name, args, edits, reply.result())
+                except Exception as error:
+                    settled(False, error)
+                else:
+                    settled(result, None)
+            submit(request, complete, *payload)
+            return
+        return self._accept(token, name, args, edits, request(*payload))
+
+    def _accept(self,token,name,args,edits,reply):
+        result, skipped, delta = reply
+        self._refresh(token,delta)
         for sid, changes in edits.items():
             accepted = {k: v for k, v in changes.items() if k not in skipped.get(sid, ())}
-            self.views[token][sid][1].update(deepcopy(accepted))
+            if sid in self.views[token]:
+                session, base = self.views[token][sid]
+                base.update(deepcopy({k:v for k,v in accepted.items() if getattr(session,k)==v}))
         if name == "trigger_hook" and result:
             return [SimpleNamespace(**entry) for entry in result]
         if name == "get_primary_agents":
@@ -157,6 +240,8 @@ class SessionViews:
             return self._mirror(token, result)
         if name == "forget_session" and args:
             self.views[token].pop(args[0], None)
+            if self.current.get(token)==args[0]:
+                self.current.pop(token,None)
         if name == "owned":
             return frozenset(result)
         return result
@@ -167,7 +252,9 @@ class SessionViews:
             try:
                 if not self.clients:
                     self._watch()
-                client = open_client(scope, notification(partial(self._action, scope)))
+                def refresh(delta):
+                    self._refresh(token,delta)
+                client = open_client(scope, notification(partial(self._action, scope)), notification(refresh))
             except BaseException:
                 if not self.clients:
                     self._unwatch()
@@ -177,6 +264,9 @@ class SessionViews:
             self.views[token] = {}
             return token
         if name == "detach":
+            self.current.pop(token,None)
+            self.versions.pop(token,None)
+            self.stats.pop(token,None)
             self.views.pop(token, None)
             try:
                 if client := self.clients.pop(token, None):
@@ -185,6 +275,9 @@ class SessionViews:
                 if not self.clients:
                     self._unwatch()
             return
+        if name == "submit_message":
+            settled, text = args
+            return self._request("command",token,"send_message_to_engine",(text,),kwargs,settled=settled)
         if name == "permissions":
             return self.clients[token]["permissions"](args[0])
         if name == "finalize_stop":
@@ -196,4 +289,16 @@ class SessionViews:
             self.watches.pop()()
 
     def state(self, token, name, *args, **kwargs):
+        if args and args[0] == self.current.get(token) and token in self.stats:
+            if name == "worker" and kwargs.get("details")=="cache":
+                return self.stats[token][0]
+            if name == "get_last_cache_stats":
+                return self.stats[token][1]
+        if name in ("session_by_id","get_current_session") and args and args[0] and args[0]==self.current.get(token):
+            return self.views[token][args[0]][0]
+        if name == "get_current_session" and not args and not kwargs:
+            if token not in self.current:
+                self._refresh(token,self.clients[token]["snapshot"]())
+            sid = self.current.get(token)
+            return self.views[token][sid][0] if sid else None
         return self._request("state", token, name, args, kwargs)

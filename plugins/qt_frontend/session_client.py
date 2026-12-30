@@ -223,7 +223,13 @@ class SessionClient(QObject):
     set_session_context = partialmethod(_send, "set_session_context")
     reset_project_context_dedup = partialmethod(_send, "reset_project_context_dedup")
     send_to_session = partialmethod(_send, "send_to_session")
-    send_message_to_engine = partialmethod(_send, "send_message_to_engine")
+    def send_message_to_engine(self, text, *, _settled=None, **kwargs):
+        if _settled is None:
+            return self._send("send_message_to_engine",text,**kwargs)
+        if self._controller is not None:
+            kwargs["_permission_snapshot"] = self._controller.snapshot()
+        self._transport.command(self._key, "submit_message", _settled, text, **kwargs)
+        return None
     deliver_internal_message = partialmethod(_send, "deliver_internal_message")
     save_messages_to_session = partialmethod(_send, "save_messages_to_session")
     forget_internal_delivery = partialmethod(_send, "forget_internal_delivery")

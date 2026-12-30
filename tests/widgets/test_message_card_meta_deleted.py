@@ -155,7 +155,7 @@ def test_send_fail_rollback_clears_current_card():
     tree = ast.parse(src_path.read_text(encoding="utf-8"))
     finish = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_finish_deferred_send")
     # 发送后可能先遇到取消或失去会话所有权的分支，只有当前请求失败才回滚当前卡片。
-    rollback = next(n for n in finish.body if isinstance(n, ast.If) and ast.unparse(n.test) == "not sent")
+    rollback = next(n for n in ast.walk(finish) if isinstance(n, ast.If) and ast.unparse(n.test) == "not sent")
     body = ast.unparse(rollback.body)
     assert "deleteLater()" in body, "回滚分支必须 deleteLater 助手卡片"
     assert "_current_assistant_card = None" in body, (

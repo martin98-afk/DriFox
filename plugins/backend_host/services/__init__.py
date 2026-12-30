@@ -13,13 +13,20 @@ def _worker(sock):
     from ..dependencies import dispatch, plugin_host
 
     node = ProcessPool(sock, post=dispatch.post, describe=_context, worker=True)
-    host = plugin_host()
+    host = None
+
+    def start():
+        nonlocal host
+        host = plugin_host()
+        host.start_runtime()
+
     try:
-        node.join(host.start_runtime)
+        node.join(start)
         dispatch.wait_for(node.stopped.is_set)
     finally:
         node.close()
-        host.stop()
+        if host is not None:
+            host.stop()
 
 
 def _entries(pool):
@@ -31,7 +38,7 @@ def _desktop():
     from drifox_zero.process_pool import start_process
     from ..dependencies import dispatch
 
-    hub = start_process(entry="main.py", flag="--backend-worker", post=dispatch.post, describe=_context)
+    hub = start_process(entry="main.py", flag="--backend-worker", post=dispatch.post, describe=_context, parallel=True)
     try:
         yield
     finally:

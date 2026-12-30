@@ -10,7 +10,7 @@ from weakref import ref
 
 from drifox_zero.capabilities.bootstrap import ensure_runtime
 from drifox_zero.capabilities.registry import CapabilityRegistry
-from drifox_zero.capabilities.references import notification as notification
+from drifox_zero.capabilities.references import notification as notification, submit as submit
 from drifox_zero.distribution import bundled, extension_bindings, implementations, root
 from drifox_zero.loaders._source_file import read_source
 

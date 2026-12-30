@@ -24017,77 +24017,92 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 或引擎报错提前返回，脏标记也能确保关闭窗口/新建会话时不会漏存。
         self._session_dirty = True
         reply_token = self._reply_token
-        sent = self.backend.send_message_to_engine(user_text, _target_session_id=_session_sid, **engine_kwargs)
-        # 预处理期间被取消的请求可能尚未写入会话。只摘这种占位，保留已经落定的提问。
-        if self._reply_token is not reply_token or self._current_assistant_card is not assistant_card:
+        def settled(sent, error=None):
+            nonlocal session
+            if getattr(self, "_is_destroyed", False):
+                return
+            if error is not None:
+                logger.warning(f"[Session] 提交失败 {_session_sid[:8]}: {error}")
+            # 预处理期间被取消的请求可能尚未写入会话。只摘这种占位，保留已经落定的提问。
+            if self._reply_token is not reply_token or self._current_assistant_card is not assistant_card:
+                if self.__dict__.get("_pending_fresh_draft_card") is assistant_card:
+                    self._pending_fresh_draft_card = None
+                if not sent and not (session and turn_id and any(engine_messages.user_turn_id(msg) == turn_id for msg in session.messages)):
+                    self._discard_deferred_cards(assistant_card, user_card)
+                return
+            if not self._is_streaming:
+                if self.__dict__.get("_pending_fresh_draft_card") is assistant_card:
+                    self._pending_fresh_draft_card = None
+                return
+            if not sent:
+                self._is_streaming = False
+                self._toggle_send_stop(False)
+                assistant_card.deleteLater()
+                # 🆕 补清引用：deleteLater 是延迟删除（下一轮事件循环 C++ 对象才销毁），
+                # 若不置 None，期间 _refresh_context_usage_indicator 等仍会取到
+                # _current_assistant_card 并访问已删除 QLabel → RuntimeError。
+                # 与 L13885-13886 规范写法对齐。
+                self._current_assistant_card = None
+                if self.__dict__.get("_pending_fresh_draft_card") is assistant_card:
+                    self._pending_fresh_draft_card = None
+                self._response_start_time = None
+                if user_card is not None and getattr(user_card, "_restore_on_rejection", False) is True:
+                    # 引擎创建失败时提问尚未写入会话，屏幕上的气泡只是占位。不要覆盖发送后新写的草稿。
+                    stored = session and any(engine_messages.user_turn_id(msg) == turn_id for msg in session.messages)
+                    detail = "提问已保留在当前会话中。"
+                    if not stored:
+                        user_card.deleteLater()
+                        if not self.input_area.toPlainText() and not self._attachments:
+                            original = raw_input_text if raw_input_text is not None else user_text
+                            self._restore_input_after_undo(user_card, original, input_attachments)
+                            detail = "已恢复输入，请稍后重试。"
+                        else:
+                            detail = "已保留新草稿，原提问可从输入历史找回。"
+                    InfoBar.warning("对话未能启动", detail, parent=self.window(), duration=5000)
+                return
+
+            # 同步 batch 结构：_message_batch 已包含新 user batch
+            self._sync_batch_structures()
+            # 给新创建的用户卡片设置正确的 _message_index（_append_user_message 中未设置）
+            self._fix_new_card_message_index(user_text=user_text)
+            # 修复：扩展可见范围以覆盖新增的 batch，否则回收机制会误删新卡片            # 🔧 T5：同时推进 start（否则回收范围为空）+ 登记新卡片（否则永不可回收）
+            self._advance_visible_batch_window()
+            self._register_new_cards_into_batches()
+
+            # 🆕 发送纪元 +1：新一轮 worker 已启动。压缩守卫（_post_compact_guard）
+            # 依赖 epoch 判定"清空后新 worker"，其结果不得被当作旧快照丢弃
+            # （团队成员自动压缩后回复不可见 bug 修复核心点之一）
+            self._send_epoch += 1
+
+            # 标题生成决策（该不该生成）由宿主统一判定后通知插件
+            if session is None:
+                session = self.session_manager.get_current_session()
+            self._publish_title_request()
+            # 用户问题已写入 session，立即刷新徽章（无需等流式结束）
+            self._update_history_questions_badge()
+            # 并发排队（跨会话并行槽已满）：服务已接受但本会话 run 未启动。
+            # 标 queued；真正的 stream_started 到来时 _on_stream_started 会切回 streaming。
+            try:
+                _sid = getattr(session, "session_id", "") or ""
+                _snap = self.backend.session_snapshot(_sid) if _sid else {}
+                if _snap and _snap.get("queued") and not _snap.get("running"):
+                    self._set_ai_state("queued")
+            except Exception:  # noqa: BLE001 - 状态标记失败不影响发送
+                pass
+            # 空会话 Ctrl+Enter 发送：本轮已真正启动，新建草稿页承接下一个任务
             if self.__dict__.get("_pending_fresh_draft_card") is assistant_card:
                 self._pending_fresh_draft_card = None
-            if not sent and not (session and turn_id and any(engine_messages.user_turn_id(msg) == turn_id for msg in session.messages)):
-                self._discard_deferred_cards(assistant_card, user_card)
-            return
-        if not self._is_streaming:
-            if self.__dict__.get("_pending_fresh_draft_card") is assistant_card:
-                self._pending_fresh_draft_card = None
-            return
-        if not sent:
-            self._is_streaming = False
-            self._toggle_send_stop(False)
-            assistant_card.deleteLater()
-            # 🆕 补清引用：deleteLater 是延迟删除（下一轮事件循环 C++ 对象才销毁），
-            # 若不置 None，期间 _refresh_context_usage_indicator 等仍会取到
-            # _current_assistant_card 并访问已删除 QLabel → RuntimeError。
-            # 与 L13885-13886 规范写法对齐。
-            self._current_assistant_card = None
-            if self.__dict__.get("_pending_fresh_draft_card") is assistant_card:
-                self._pending_fresh_draft_card = None
-            self._response_start_time = None
-            if user_card is not None and getattr(user_card, "_restore_on_rejection", False) is True:
-                # 引擎创建失败时提问尚未写入会话，屏幕上的气泡只是占位。不要覆盖发送后新写的草稿。
-                stored = session and any(engine_messages.user_turn_id(msg) == turn_id for msg in session.messages)
-                detail = "提问已保留在当前会话中。"
-                if not stored:
-                    user_card.deleteLater()
-                    if not self.input_area.toPlainText() and not self._attachments:
-                        original = raw_input_text if raw_input_text is not None else user_text
-                        self._restore_input_after_undo(user_card, original, input_attachments)
-                        detail = "已恢复输入，请稍后重试。"
-                    else:
-                        detail = "已保留新草稿，原提问可从输入历史找回。"
-                InfoBar.warning("对话未能启动", detail, parent=self.window(), duration=5000)
-            return
+                self._open_fresh_draft_after_send()
 
-        # 同步 batch 结构：_message_batch 已包含新 user batch
-        self._sync_batch_structures()
-        # 给新创建的用户卡片设置正确的 _message_index（_append_user_message 中未设置）
-        self._fix_new_card_message_index(user_text=user_text)
-        # 修复：扩展可见范围以覆盖新增的 batch，否则回收机制会误删新卡片            # 🔧 T5：同时推进 start（否则回收范围为空）+ 登记新卡片（否则永不可回收）
-        self._advance_visible_batch_window()
-        self._register_new_cards_into_batches()
-
-        # 🆕 发送纪元 +1：新一轮 worker 已启动。压缩守卫（_post_compact_guard）
-        # 依赖 epoch 判定"清空后新 worker"，其结果不得被当作旧快照丢弃
-        # （团队成员自动压缩后回复不可见 bug 修复核心点之一）
-        self._send_epoch += 1
-
-        # 标题生成决策（该不该生成）由宿主统一判定后通知插件
-        if session is None:
-            session = self.session_manager.get_current_session()
-        self._publish_title_request()
-        # 用户问题已写入 session，立即刷新徽章（无需等流式结束）
-        self._update_history_questions_badge()
-        # 并发排队（跨会话并行槽已满）：服务已接受但本会话 run 未启动。
-        # 标 queued；真正的 stream_started 到来时 _on_stream_started 会切回 streaming。
         try:
-            _sid = getattr(session, "session_id", "") or ""
-            _snap = self.backend.session_snapshot(_sid) if _sid else {}
-            if _snap and _snap.get("queued") and not _snap.get("running"):
-                self._set_ai_state("queued")
-        except Exception:  # noqa: BLE001 - 状态标记失败不影响发送
-            pass
-        # 空会话 Ctrl+Enter 发送：本轮已真正启动，新建草稿页承接下一个任务
-        if self.__dict__.get("_pending_fresh_draft_card") is assistant_card:
-            self._pending_fresh_draft_card = None
-            self._open_fresh_draft_after_send()
+            sent = self.backend.send_message_to_engine(
+                user_text, _target_session_id=_session_sid, _settled=settled, **engine_kwargs
+            )
+        except (OSError, RuntimeError, LookupError, ValueError, TypeError) as exc:
+            settled(False, exc)
+        else:
+            if sent is not None:
+                settled(sent)
 
     # ── 繁忙时发送：插话 / 排队 ──────────────────────────────────────
 

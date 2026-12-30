@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import weakref
+from concurrent.futures import Future
 from dataclasses import fields, is_dataclass
 from enum import Enum
 from pathlib import Path
@@ -22,6 +23,37 @@ def notification(callback):
 
     setattr(emit, "__zero_notification__", True)
     return emit
+
+
+def submit(operation, done, /, *args, **kwargs):
+    """以调用顺序提交能力操作，完成回调收到 Future。远端结果投递回所属主循环。"""
+    result = Future()
+    if not isinstance(operation, RemoteCall):
+        try:
+            result.set_result(operation(*args, **kwargs))
+        except Exception as exc:
+            result.set_exception(exc)
+        done(result)
+        return
+
+    def complete(reply):
+        try:
+            data = reply.result()
+            if operation.check:
+                operation.check()
+            result.set_result(operation.table.decode(data, operation.check))
+        except Exception as exc:
+            result.set_exception(exc)
+        done(result)
+
+    try:
+        if operation.check:
+            operation.check()
+        arguments = operation.table.encode([args, kwargs], operation.check)
+        operation.table.channel.submit("invoke", complete, key=operation.key, member="", arguments=arguments)
+    except Exception as exc:
+        result.set_exception(exc)
+        done(result)
 
 
 class RemoteCall:

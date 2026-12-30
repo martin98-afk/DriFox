@@ -262,7 +262,7 @@ class ProcessPool:
                     self.process.kill()
                     self.process.wait()
 
-    def spawn(self, remote, entry, flag):
+    def spawn(self, remote, entry, flag, *, parallel=False):
         """私有句柄只继承给指定子进程。握手时由协调端下发部署表。"""
         from .loaders._service_worker import encode, receive
 
@@ -294,8 +294,25 @@ class ProcessPool:
         sock.settimeout(None)
         # 先接通双向调用，再启动插件。注册函数可在启动期间绑定主机已发布的能力。
         self.channel.start()
-        self._index(self.channel.call("start", timeout=45))
-        self.ready = True
+        if not parallel:
+            self._index(self.channel.call("start", timeout=45))
+            self.ready = True
+            return
+        initial = set(map(tuple,ready["available"]))
+        def started(reply):
+            if self.stopped.is_set():
+                return
+            try:
+                now = set(map(tuple, reply.result()))
+                self._index(now-initial)
+                self.receive("publish", entries=[(*key,False) for key in initial-now])
+                self.ready = True
+            except Exception:
+                self.close()
+                raise
+        # 首次绑定排在启动命令之后。窗口外壳可以在执行端准备服务的同时启动。
+        self.channel.submit("start",started,timeout=45)
+        self._index(initial)
 
     def join(self, start):
         from .loaders._service_worker import encode, receive
@@ -307,15 +324,15 @@ class ProcessPool:
         self.install(plan["routes"], plan["placements"])
         self._index(plan["available"])
         self._startup = start
-        sock.sendall(encode(dict(version=1, pid=os.getpid())))
+        sock.sendall(encode(dict(version=1, pid=os.getpid(), available=self.available())))
         self.channel.start()
 
 
-def start_process(*, entry, flag, post, describe=lambda host: None):
+def start_process(*, entry, flag, post, describe=lambda host: None, parallel=False):
     left, right = socket.socketpair()
     hub = ProcessPool(left, post=post, describe=describe)
     try:
-        hub.spawn(right, entry, flag)
+        hub.spawn(right, entry, flag, parallel=parallel)
     except BaseException:
         right.close()
         hub.close()

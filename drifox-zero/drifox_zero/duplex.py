@@ -26,6 +26,7 @@ class DuplexChannel:
         self.lock = threading.Lock()
         self.writing = threading.Lock()
         self.incoming = queue.SimpleQueue()
+        self._metrics = {}
         self.owner = threading.current_thread()
         self.reader = threading.Thread(target=self._read, name="zero-duplex-reader", daemon=True)
 
@@ -55,10 +56,59 @@ class DuplexChannel:
         raw = encode(frame, default=self.default, limit=self.limit)
         with self.writing:
             self.socket.sendall(raw)
+            self._record("frames", 1)
+            self._record("bytes", len(raw))
+
+    def _record(self, key, amount):
+        with self.lock:
+            self._metrics[key] = self._metrics.get(key, 0) + amount
+
+    def metrics(self):
+        with self.lock:
+            return dict(self._metrics)
+
+    def submit(self, operation, done, *, timeout=30, **data):
+        # 和同步调用共用发送队列，避免取消、切换会话等后续命令越过本次提交。
+        request = next(self.sequence)
+        future = Future()
+        started = time.monotonic()
+
+        def expire():
+            with self.lock:
+                pending = self.pending.pop(request, None)
+            if pending is not None:
+                pending.set_exception(TimeoutError(f"等待操作 {operation} 超时"))
+
+        deadline = threading.Timer(timeout, expire)
+        deadline.daemon = True
+
+        def deliver(result):
+            deadline.cancel()
+            self._record("async_seconds", time.monotonic() - started)
+            self.post(lambda: done(result))
+
+        future.add_done_callback(deliver)
+        with self.lock:
+            if self.closed.is_set():
+                raise ConnectionError("进程连接已断开")
+            self.pending[request] = future
+        self._record("async_calls", 1)
+        try:
+            self.send(request=request, op=operation, data=data)
+        except Exception as exc:
+            with self.lock:
+                pending = self.pending.pop(request, None)
+            if pending is not None:
+                pending.set_exception(exc)
+        else:
+            deadline.start()
+        return request
 
     def call(self, operation, *, timeout=30, **data):
         request = next(self.sequence)
         future = Future()
+        started = time.monotonic()
+        self._record("calls", 1)
         # 两个主线程可能同时调用对方。等待时只派发对端的请求，不运行 UI 和通知队列。
         inbox = self.incoming if threading.current_thread() is self.owner else None
         with self.lock:
@@ -83,6 +133,10 @@ class DuplexChannel:
         except TimeoutError:
             raise TimeoutError(f"等待操作 {operation} 超时") from None
         finally:
+            elapsed = time.monotonic() - started
+            self._record("wait_seconds", elapsed)
+            if inbox is not None:
+                self._record("owner_wait_seconds", elapsed)
             with self.lock:
                 self.pending.pop(request, None)
 

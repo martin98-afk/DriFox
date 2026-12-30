@@ -1,11 +1,13 @@
 """可编辑的会话投影，所有修改均按客户端归属和运行状态提交。"""
 
 from contextlib import ExitStack
+from copy import deepcopy
+from threading import RLock
 from functools import partial
 
 from ..core.conversation import action_queue
 from ..core.conversation.chat_session import ChatSession
-from ..dependencies import base_settings, event_bus, tool_permission_controller
+from ..dependencies import base_settings, dispatch, event_bus, tool_permission_controller
 from . import clients
 
 _RESULT_FIELDS = (
@@ -78,7 +80,46 @@ def _apply(client, edits):
     return skipped
 
 
-def open_client(scope, action):
+class Projection:
+    """每个窗口只跟踪当前会话。切换或丢失版本时发全量，其余只发差异。"""
+
+    def __init__(self, client):
+        self.client = client
+        self.version = 0
+        self.last = None
+        self.stats = None
+        self.lock = RLock()
+
+    def update(self, *, full=False):
+        with self.lock:
+            current = self.client.state("get_current_session")
+            data = current.to_dict(consolidated=False) if current else {}
+            sid = data.get("session_id")
+            previous = self.last
+            stats = (self.client.state("worker",sid,details="cache"),self.client.state("get_last_cache_stats",sid)) if sid else (None,None)
+            if full or previous is None or previous.get("session_id") != sid:
+                delta = {"record":data}
+                self.last = deepcopy(data)
+            else:
+                changes = {k:v for k,v in data.items() if k != "message_count" and previous.get(k) != v}
+                if not changes and self.stats == stats:
+                    return None
+                delta = {"changes":changes}
+                if "messages" in changes:
+                    items = changes.pop("messages")
+                    old = previous["messages"]
+                    common = next((i for i,(a,b) in enumerate(zip(old,items)) if a!=b), min(len(old),len(items)))
+                    delta["tail"] = (common,items[common:])
+                    old[common:] = deepcopy(items[common:])
+                previous.update(deepcopy(changes))
+            if full or self.stats != stats or "record" in delta:
+                self.stats = deepcopy(stats)
+                delta["cache"] = stats
+            self.version += 1
+            return dict(version=self.version, sid=sid, **delta)
+
+
+def open_client(scope, action, refresh):
     if not scope:
         raise ValueError("会话客户端需要作用域")
     stack = ExitStack()
@@ -87,6 +128,7 @@ def open_client(scope, action):
     if client is None:
         clients.command(token, "detach")
         raise LookupError("未找到刚创建的会话客户端")
+    projection = Projection(client)
     controller = None
 
     def transfer(target):
@@ -100,12 +142,49 @@ def open_client(scope, action):
         action(action=name, payload=payload, immediate=True)
         return True
 
+    # 同一轮的正文和推理分别聚合，遇到控制事件、切换或关闭前先交付已有片段。
+    chunks = {}
+    deadline = None
+
+    def flush():
+        nonlocal deadline
+        if deadline is not None:
+            deadline.cancel()
+            deadline = None
+        pending = list(chunks.items())
+        chunks.clear()
+        for (handler, kind), pieces in pending:
+            _event(handler,kind,"".join(pieces))
+
+    def deliver(callback, name, *args, **kwargs):
+        nonlocal deadline
+        if name in {"content_received","stream_chunk","reasoning_content_received","reasoning_content"} and len(args)==1 and isinstance(args[0],str) and not kwargs:
+            if chunks and (name.startswith("reasoning") != next(iter(chunks))[1].startswith("reasoning")):
+                flush()
+            chunks.setdefault((callback,name),[]).append(args[0])
+            if deadline is None:
+                deadline = dispatch.call_later(6, flush)
+            return
+        if name != "ui_session_event" and chunks:
+            flush()
+        if name in {"user_added","session_created", "session_changed", "session_deleted", "session_run_finished",
+                    "stream_started", "messages_updated", "stream_finished", "error", "context_updated", "session_event"}:
+            if delta := projection.update():
+                refresh(delta)
+        if name == "user_added" and len(args)==1 and isinstance(args[0],ChatSession) and projection.last and args[0].session_id==projection.last["session_id"]:
+            callback([args[0].session_id], kwargs, [0])
+            return
+        if name=="messages_updated" and len(args)==1 and projection.last and args[0]==projection.last["messages"]:
+            callback([projection.last["session_id"]],kwargs,["messages"])
+            return
+        _event(callback, name, *args, **kwargs)
+
     def subscribe(name, callback):
         if name == "turn":
-            return client.subscribe(name, {k: partial(_event, cb, k) for k, cb in callback.items()})
+            return client.subscribe(name, {k: partial(deliver, cb, k) for k, cb in callback.items()})
         if name == "prepare_attachments":
             return client.subscribe(name, callback)
-        return client.subscribe(name, partial(_event, callback, name))
+        return client.subscribe(name, partial(deliver, callback, name))
 
     def permissions(snapshot):
         nonlocal controller
@@ -115,21 +194,29 @@ def open_client(scope, action):
             client.command("set_tool_permission_controller", controller)
         controller.restore_snapshot(snapshot)
 
-    def request(name, args, kwargs, sessions, edits=None):
+    def request(name, args, kwargs, sessions, edits=None, version=0, policy=None):
         if clients.by_scope(scope) is not client:
             raise LookupError("会话连接已关闭")
         if name in ("replace_sessions", "set_tool_permission_controller", "attach", "detach"):
             raise ValueError("未知客户端操作")
+        if chunks and edits is not None:
+            flush()
+        if policy is not None:
+            permissions(policy)
         skipped = _apply(client, edits) if edits else {}
         for index in sessions:
             group = args if isinstance(index, int) else kwargs
             record = group[index]
             group[index] = client.state("session_by_id", record["session_id"]) or ChatSession.from_dict(record)
         invoke = client.command if edits is not None else client.state
-        return _project(name, invoke(name, *args, **kwargs)), skipped
+        result = invoke(name, *args, **kwargs)
+        # 同步命令可先于已排队的变更通知返回。用版本号保证返回时当前会话已经切换。
+        delta = projection.update(full=version != projection.version) if edits is not None else None
+        return _project(name, result), skipped, delta
 
     with stack:
         stack.callback(clients.command, token, "detach")
+        stack.callback(flush)
         action_queue.add_enqueue_observer(transfer)
         stack.callback(action_queue.remove_enqueue_observer, transfer)
         for name in ("team_spawn", "team_leave"):
@@ -138,7 +225,7 @@ def open_client(scope, action):
             stack.callback(action_queue.unregister_immediate_handler, name, handler)
         lifetime = stack.pop_all()
     # 客户端仅保留操作和标识，不持有执行器。
-    return dict(token=token, request=request, subscribe=subscribe, permissions=permissions, close=lifetime.close)
+    return dict(token=token, snapshot=partial(projection.update,full=True), request=request, subscribe=subscribe, permissions=permissions, close=lifetime.close)
 
 
 def observe(callback):
