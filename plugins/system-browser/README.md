@@ -19,7 +19,9 @@
 
 普通标签页识别到 Cloudflare Turnstile 组件时，地址栏右侧会显示「系统打开」，窄窗口仅高亮图标。出现提示只表示页面包含验证组件。若验证无法完成，可点该按钮用系统默认浏览器打开当前网址，并在同一个系统浏览器中继续注册、登录和后续操作。浏览器只传递网址（包括查询参数和片段），不会自动跳转或同步表单、Cookie 和登录状态。隐身窗口保留原来的外部打开图标，不做组件检测。
 
-需要排查时，在操作前按 F12 打开「控制台」。对于可识别的 Turnstile 错误，控制台保留原始错误码并附上[官方错误码说明](https://developers.cloudflare.com/turnstile/troubleshooting/client-side-errors/error-codes/)对应的中文建议。通用失败码无法单独确定原因。报告时只需提供公开页面地址及六位错误码，请勿发送验证码、Cookie 或完整控制台记录。
+需要排查时，在操作前按 F12 打开「控制台」。控制台直接显示 Servo 的原生日志，不替换网页的 console 方法，也不展示内联资源的大段数据。网络面板中的「状态未知」表示没有可用的 HTTP 状态码，无法据此判断请求成败。
+
+对于可识别的 Turnstile 错误，控制台保留原始错误码并附上[官方错误码说明](https://developers.cloudflare.com/turnstile/troubleshooting/client-side-errors/error-codes/)对应的中文建议。通用失败码无法单独确定原因。报告时只需提供公开页面地址及六位错误码，请勿发送验证码、Cookie 或完整控制台记录。
 
 ## 与 AI 协作
 

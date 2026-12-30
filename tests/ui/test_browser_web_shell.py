@@ -509,6 +509,35 @@ def test_devtools_shows_remote_dom_console_and_network(browser, qtbot, remote_pa
     qtbot.waitUntil(lambda: not card._tools)
 
 
+def test_devtools_preserves_console_and_marks_unknown_status(browser, qtbot, remote_page):
+    """原生控制台只记录一次，不额外调用页面的序列化钩子。"""
+    from ui_plugin_system_browser.control_server import _run_js_sync
+
+    card, shell = browser
+    card._navigate_to_url(remote_page)
+    qtbot.waitUntil(lambda: not card._entry["loading"])
+    view = card._current_view()
+    _run_js_sync(view, "window.originalLog = console.log; true")
+    card.open_devtools()
+    qtbot.waitUntil(lambda: "DOM probe content" in shell("document.getElementById('source').textContent"))
+    assert _run_js_sync(view, "console.log === window.originalLog") is True
+    assert _run_js_sync(view, """(() => {
+        let calls = 0;
+        console.log('single-probe', {toJSON(){ calls++; return 'unused' }});
+        return calls;
+    })()""") == 0
+    console = "document.getElementById('console').textContent"
+    qtbot.waitUntil(lambda: "single-probe" in shell(console))
+    card._inspector.diagnostic("network", "data:text/plain,inline-probe")
+    card._inspector._network_item({"url": remote_page + "no-status"})
+    network = "document.getElementById('network').textContent"
+    qtbot.waitUntil(lambda: "no-status" in shell(network))
+    assert "状态未知" in shell(network)
+    assert "inline-probe" not in shell(console)
+    assert shell(console).count("single-probe") == 1
+    card.open_devtools()
+
+
 def test_turnstile_external_keeps_route_only_on_click(browser, qtbot, monkeypatch, remote_page):
     """动态加载的验证框只提示用户，离开注册界面时还原地址栏。"""
     from ui_plugin_system_browser import external_open
