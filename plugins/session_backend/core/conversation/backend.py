@@ -2057,8 +2057,9 @@ class ChatBackend:
             "error",
         ):
             return
-        if self._ui_session_id == session_id and name in self._ui_callbacks_wrapped:
-            # 当前绑定 UI 的会话：收尾落盘由 UI 回调接管（避免 merge 双写/插话重复）
+        foreground = self._ui_session_id == session_id and name in self._ui_callbacks_wrapped
+        # 前台也必须先更新权威消息。界面只补充展示字段并负责前台落盘。
+        if foreground and name != "messages_updated":
             return
         runner = self._session_runners.get(session_id)
         if runner is None:
@@ -2109,6 +2110,8 @@ class ChatBackend:
             merged = merge_worker_messages(messages, current)
             merged = self._stamp_runner_elapsed(runner, merged)
             session.set_messages(merged, preserve_compaction=False)
+            if foreground:
+                return
         else:
             # [并发] stream_finished/error 可能先于最后一批 messages_updated 到达：
             # 事件参数里若带 worker 消息快照（list[dict]），落盘前同样合并，避免丢最后回复。

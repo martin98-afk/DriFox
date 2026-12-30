@@ -323,7 +323,7 @@ class Turn:
         def invoke(cid, name, args):
             nonlocal succeeded
             self.token.check()
-            self.send("tool", rid, name)
+            self.send("tool", rid, dict(name=name, callId=cid))
             cancelled = False
             signature = (name, "")
             try:
@@ -360,7 +360,7 @@ class Turn:
             )
             if not failed and ingested and isinstance(preview := ingested[0].get("content"), str):
                 record["preview"] = preview
-            self.send("tool_end", rid, record)
+            self.send("tool_end", rid, dict(record, callId=cid))
             content = ingested[0]["content"] if ingested else str(output)
             return dict(ok=not failed, content=content)
 

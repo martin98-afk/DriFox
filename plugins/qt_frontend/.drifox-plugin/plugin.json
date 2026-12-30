@@ -145,6 +145,7 @@
     "service.tool_service:security_settings",
     "service.tool_service:team_members",
     "service.tool_service:teams",
+    "service.tool_service:report_member_activity",
     "service.tool_service:template_manager",
     "service.tool_service:template_types",
     "service.tool_service:templates",

@@ -96,20 +96,24 @@ class Projection:
             data = current.to_dict(consolidated=False) if current else {}
             sid = data.get("session_id")
             previous = self.last
-            stats = (self.client.state("worker",sid,details="cache"),self.client.state("get_last_cache_stats",sid)) if sid else (None,None)
+            stats = (
+                (self.client.state("worker", sid, details="cache"), self.client.state("get_last_cache_stats", sid))
+                if sid
+                else (None, None)
+            )
             if full or previous is None or previous.get("session_id") != sid:
-                delta = {"record":data}
+                delta = {"record": data}
                 self.last = deepcopy(data)
             else:
-                changes = {k:v for k,v in data.items() if k != "message_count" and previous.get(k) != v}
+                changes = {k: v for k, v in data.items() if k != "message_count" and previous.get(k) != v}
                 if not changes and self.stats == stats:
                     return None
-                delta = {"changes":changes}
+                delta = {"changes": changes}
                 if "messages" in changes:
                     items = changes.pop("messages")
                     old = previous["messages"]
-                    common = next((i for i,(a,b) in enumerate(zip(old,items)) if a!=b), min(len(old),len(items)))
-                    delta["tail"] = (common,items[common:])
+                    common = next((i for i, (a, b) in enumerate(zip(old, items)) if a != b), min(len(old), len(items)))
+                    delta["tail"] = (common, items[common:])
                     old[common:] = deepcopy(items[common:])
                 previous.update(deepcopy(changes))
             if full or self.stats != stats or "record" in delta:
@@ -154,28 +158,56 @@ def open_client(scope, action, refresh):
         pending = list(chunks.items())
         chunks.clear()
         for (handler, kind), pieces in pending:
-            _event(handler,kind,"".join(pieces))
+            _event(handler, kind, "".join(pieces))
 
     def deliver(callback, name, *args, **kwargs):
         nonlocal deadline
-        if name in {"content_received","stream_chunk","reasoning_content_received","reasoning_content"} and len(args)==1 and isinstance(args[0],str) and not kwargs:
+        if (
+            name in {"content_received", "stream_chunk", "reasoning_content_received", "reasoning_content"}
+            and len(args) == 1
+            and isinstance(args[0], str)
+            and not kwargs
+        ):
             if chunks and (name.startswith("reasoning") != next(iter(chunks))[1].startswith("reasoning")):
                 flush()
-            chunks.setdefault((callback,name),[]).append(args[0])
+            chunks.setdefault((callback, name), []).append(args[0])
             if deadline is None:
                 deadline = dispatch.call_later(6, flush)
             return
-        if name != "ui_session_event" and chunks:
+        state_event = (
+            name == "ui_session_event"
+            and len(args) > 1
+            and isinstance(args[1], dict)
+            and args[1].get("type") not in {"stream_chunk", "reasoning"}
+        )
+        if chunks and (name != "ui_session_event" or state_event):
             flush()
-        if name in {"user_added","session_created", "session_changed", "session_deleted", "session_run_finished",
-                    "stream_started", "messages_updated", "stream_finished", "error", "context_updated", "session_event"}:
+        if state_event or name in {
+            "user_added",
+            "session_created",
+            "session_changed",
+            "session_deleted",
+            "session_run_finished",
+            "stream_started",
+            "messages_updated",
+            "stream_finished",
+            "error",
+            "context_updated",
+            "session_event",
+        }:
             if delta := projection.update():
                 refresh(delta)
-        if name == "user_added" and len(args)==1 and isinstance(args[0],ChatSession) and projection.last and args[0].session_id==projection.last["session_id"]:
+        if (
+            name == "user_added"
+            and len(args) == 1
+            and isinstance(args[0], ChatSession)
+            and projection.last
+            and args[0].session_id == projection.last["session_id"]
+        ):
             callback([args[0].session_id], kwargs, [0])
             return
-        if name=="messages_updated" and len(args)==1 and projection.last and args[0]==projection.last["messages"]:
-            callback([projection.last["session_id"]],kwargs,["messages"])
+        if name == "messages_updated" and len(args) == 1 and projection.last and args[0] == projection.last["messages"]:
+            callback([projection.last["session_id"]], kwargs, ["messages"])
             return
         _event(callback, name, *args, **kwargs)
 
@@ -209,7 +241,11 @@ def open_client(scope, action, refresh):
             record = group[index]
             group[index] = client.state("session_by_id", record["session_id"]) or ChatSession.from_dict(record)
         invoke = client.command if edits is not None else client.state
+        submitting = name == "send_message_to_engine" and kwargs.pop("_receipt", False)
         result = invoke(name, *args, **kwargs)
+        if submitting:
+            state = client.state("session_snapshot", kwargs.get("_target_session_id")) if result else {}
+            result = bool(result), bool(state.get("queued") and not state.get("running"))
         # 同步命令可先于已排队的变更通知返回。用版本号保证返回时当前会话已经切换。
         delta = projection.update(full=version != projection.version) if edits is not None else None
         return _project(name, result), skipped, delta
@@ -225,7 +261,14 @@ def open_client(scope, action, refresh):
             stack.callback(action_queue.unregister_immediate_handler, name, handler)
         lifetime = stack.pop_all()
     # 客户端仅保留操作和标识，不持有执行器。
-    return dict(token=token, snapshot=partial(projection.update,full=True), request=request, subscribe=subscribe, permissions=permissions, close=lifetime.close)
+    return dict(
+        token=token,
+        snapshot=partial(projection.update, full=True),
+        request=request,
+        subscribe=subscribe,
+        permissions=permissions,
+        close=lifetime.close,
+    )
 
 
 def observe(callback):

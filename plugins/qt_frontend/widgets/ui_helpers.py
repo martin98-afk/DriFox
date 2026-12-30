@@ -2132,6 +2132,11 @@ def create_assistant_card_widget(
         scene = getattr(parent, "__dict__", {}).get("_session_scene")
         if scene is not None and source_message is None:
             scene.render_stream(card)
+        elif source_message is None and animate_entry:
+            # 先展示占位，下一帧初始化正文视图。已到达的内容由 MessageCard 缓存。
+            from PyQt5.QtCore import QTimer
+
+            QTimer.singleShot(8, card.ensure_rendered)
         else:
             card.ensure_rendered()
 

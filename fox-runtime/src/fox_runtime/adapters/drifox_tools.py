@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..ports import ToolSpec
+from ..ports import ToolSpec, run_sync
 
 
 class DriFoxToolPort:
@@ -41,6 +41,6 @@ class DriFoxToolPort:
             if cancel_event.is_set():
                 raise RuntimeError("tool execution cancelled")
             session_id = str(metadata.get("session_id", ""))
-            return self.executor.execute(name, arguments, session_id=session_id)
+            return await run_sync(metadata, cancel_event, self.executor.execute, name, arguments, session_id=session_id)
 
         return execute

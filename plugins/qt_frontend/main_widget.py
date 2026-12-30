@@ -9361,22 +9361,21 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     def _sync_team_member_runtime_status(self, state: str) -> None:
         """将 AI 状态同步到团队成员 runtime 状态（按当前会话成员身份；非成员静默跳过）"""
-        from .dependencies import teams
+        from drifox_zero.application import submit
+        from .dependencies import report_member_activity
 
         member_id = _mw_team_member_id(self)
         if not member_id:
             return
+
+        def done(reply):
+            if error := reply.exception():
+                logger.debug(f"[Team] 成员状态同步失败: {error}")
+
         try:
-            tm = teams()
-            if not tm.is_team_member(member_id):
-                return
-        except Exception:
-            return
-        if state in ("thinking", "streaming", "question"):
-            tm.set_member_runtime_status(member_id, "busy")
-        elif state == "idle":
-            tm.set_member_runtime_status(member_id, "idle")
-        # error 等其余状态不覆盖（重试期保持 busy，避免闪烁）
+            submit(report_member_activity, done, member_id, state)
+        except (LookupError, RuntimeError, OSError):
+            logger.debug("[Team] 团队服务未就绪")
 
     # ══════════════════════════════════════════════════════════════
 
@@ -23773,7 +23772,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         # 推迟 send_message 到下一 event loop tick：
         # 让 Qt 先把刚刚创建的 user/assistant 卡片 + STOP 按钮绘制到屏幕，
-        # 再开始执行 hook 注入 + LLM 消息构建（这两步会同步阻塞主线程）。
+        # 接着提交命令，后端完成 Hook 和模型消息构建后异步回执。
         # 用户立即看到"等待 AI"状态，AI 响应在下一 tick 启动 → 消除"卡一下"的感知。
         def _do_deferred_send():
             if getattr(self, "_is_destroyed", False):
@@ -24017,7 +24016,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 或引擎报错提前返回，脏标记也能确保关闭窗口/新建会话时不会漏存。
         self._session_dirty = True
         reply_token = self._reply_token
-        def settled(sent, error=None):
+
+        def settled(sent, error=None, queued=False):
             nonlocal session
             if getattr(self, "_is_destroyed", False):
                 return
@@ -24080,15 +24080,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._publish_title_request()
             # 用户问题已写入 session，立即刷新徽章（无需等流式结束）
             self._update_history_questions_badge()
-            # 并发排队（跨会话并行槽已满）：服务已接受但本会话 run 未启动。
-            # 标 queued；真正的 stream_started 到来时 _on_stream_started 会切回 streaming。
-            try:
-                _sid = getattr(session, "session_id", "") or ""
-                _snap = self.backend.session_snapshot(_sid) if _sid else {}
-                if _snap and _snap.get("queued") and not _snap.get("running"):
-                    self._set_ai_state("queued")
-            except Exception:  # noqa: BLE001 - 状态标记失败不影响发送
-                pass
+            if queued:
+                self._set_ai_state("queued")
             # 空会话 Ctrl+Enter 发送：本轮已真正启动，新建草稿页承接下一个任务
             if self.__dict__.get("_pending_fresh_draft_card") is assistant_card:
                 self._pending_fresh_draft_card = None

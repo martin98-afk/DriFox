@@ -207,9 +207,11 @@ class SubAgentExecutor:
         self._last_result = None
         self._execution_error = None
         # 在途阶段（API/工具）计数：>0 表示阻塞操作正在执行，stall 看门狗豁免
+        self._flight_lock = threading.Lock()
         self._in_flight_depth = 0
         self._in_flight_since: Optional[float] = None
         # ★ T24：ask 权限等待（主线程弹窗响应后 set event，超时按拒绝）
+        self._permission_serializer = threading.Lock()
         self._permission_event = threading.Event()
         self._permission_allow = False
         self._permission_answered = False
@@ -268,16 +270,18 @@ class SubAgentExecutor:
     @contextmanager
     def _in_flight_phase(self):
         """可重入在途区间。最外层进入记起点，最外层退出刷新活跃时间。"""
-        self._in_flight_depth += 1
-        if self._in_flight_depth == 1:
-            self._in_flight_since = time.time()
+        with self._flight_lock:
+            self._in_flight_depth += 1
+            if self._in_flight_depth == 1:
+                self._in_flight_since = time.time()
         try:
             yield
         finally:
-            self._in_flight_depth -= 1
-            if self._in_flight_depth == 0:
-                self._in_flight_since = None
-                self._last_activity_time = time.time()
+            with self._flight_lock:
+                self._in_flight_depth -= 1
+                if self._in_flight_depth == 0:
+                    self._in_flight_since = None
+                    self._last_activity_time = time.time()
 
     def _set_activity(self, phase: str, detail: str = "") -> None:
         """Publish a deduplicated phase update for the task's visible status row."""
@@ -320,6 +324,7 @@ class SubAgentExecutor:
             self._cancel_reason = reason or "Task cancelled"
         self._is_cancelled = True
         self._resume_event.set()
+        self._permission_event.set()
 
     @property
     def is_paused(self) -> bool:
@@ -1837,6 +1842,13 @@ class SubAgentExecutor:
         return "allow"
 
     def _ask_permission(self, tool_name: str, arguments: dict, timeout: float = 30.0) -> bool:
+        # 同一子任务共用答复事件，只在等待审批时互斥。
+        with self._permission_serializer:
+            if self._is_cancelled:
+                return False
+            return self._wait_permission(tool_name, arguments, timeout)
+
+    def _wait_permission(self, tool_name: str, arguments: dict, timeout: float) -> bool:
         """成员的子任务沿用所属团队的 Leader，其他会话由原审批方答复，超时拒绝。"""
         from .team_review import review_member_tool
 
@@ -1855,8 +1867,9 @@ class SubAgentExecutor:
         except Exception as e:
             logger.warning(f"[SubAgent] permission_requested emit failed: {e}")
             return False
-        self._permission_event.wait(timeout)
-        return self._permission_allow
+        if not self._is_cancelled:
+            self._permission_event.wait(timeout)
+        return self._permission_allow and not self._is_cancelled
 
     def respond_permission(self, allow: bool):
         """主线程响应权限询问结果（ask 分支继续执行/拒绝）。"""

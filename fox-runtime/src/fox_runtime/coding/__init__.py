@@ -9,7 +9,7 @@ import signal
 import tempfile
 import time
 
-from ..ports import ToolSpec
+from ..ports import ToolSpec, run_sync
 
 FILE_TOOLS = ("read", "write", "edit", "multi_edit", "grep", "list", "glob", "scan_repo")
 CODING_TOOLS = (*FILE_TOOLS, "bash")
@@ -101,7 +101,7 @@ def create_coding_tools(
                     if on_result and evidence:
                         on_result(metadata, files.ToolResult(evidence["exit_code"] == 0, data=evidence))
             impl = getattr(files, "_" + name + "_impl")
-            result = impl(dict(ctx, **options), **arguments)
+            result = await run_sync(metadata, cancel_event, impl, dict(ctx, **options), **arguments)
             if on_result:
                 on_result(metadata, result)
             if not result.success:

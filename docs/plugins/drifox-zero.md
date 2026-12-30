@@ -144,6 +144,10 @@ def apply(ctx):
 
 业务插件继续使用 `pool[能力名]` 或已声明的 `link`。调用可以嵌套，返回值可以含可撤销的操作。调用方和提供方都检查权限。数据按值传递，回调按引用传递。无需返回值的通知可用 `drifox_zero.application.notification` 标识。关闭分支会释放对端的作用域，提供者被替换后旧引用不能继续调用。断线时撤销远端注册，等待中的调用失败。当前桌面支持一个后端执行进程，连接丢失后需要重启桌面。
 
+握手完成后，桌面以异步方式启动后端插件，同时准备窗口。需要回执的操作可用 `drifox_zero.application.submit(operation, done, *args, **kwargs)` 提交。远端操作按同一连接的发送顺序排队，完成或失败后由本地调度器将 Future 交给 `done`。本地实现可能立即完成。提交成功只代表已经发出，收到超时也不能据此自动重发。
+
+引擎调试时可用 `ProcessPool.channel.metrics()` 对比操作前后的累计计数。同步调用数和等待秒数为 `calls`、`wait_seconds`，其中所属主线程等待为 `owner_wait_seconds`。异步次数和耗时为 `async_calls`、`async_seconds`。发送量用 `frames` 和 `bytes` 统计，不记录消息正文。
+
 分发维护者将需要跨进程的契约放在所属管理插件的 `system_services.process_pool` 中。例如工具管理插件可以在 `exports.worker.runtime` 中列出 `service.tool_service:workspace`。由主进程提供的交互能力列在 `exports.host` 的对应调用面。返回服务对象的工厂还要在 `interfaces` 中声明允许调用的方法、信号或子接口。调用方无需登记对端地址，也不能通过任意属性名访问对象。
 
 随包扩展可用 `service_placement.location` 选择服务的执行位置，并在 `service_placement.exports` 中声明自己的服务接口，参见 `system-subagent`。用户目录中的清单不能扩大这个范围。未列入部署表的能力继续使用本地注册规则。独立语言插件的 `service_process`、网关的 HTTP 和 stdio 协议各自保留原有入口。

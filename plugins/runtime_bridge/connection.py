@@ -172,6 +172,10 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
                 messages=copy.deepcopy(self._messages),
                 tools=copy.deepcopy(list(available.values())),
                 native=sorted(self._native),
+                ordered_tools=[
+                    name for name, entry in self._entries.items()
+                    if (getattr(entry, "metadata", None) or {}).get("ordered_calls")
+                ],
                 temporary=getattr(self, "runtime_temporary", False),
                 state=self.options.get("runtime_state", {}),
             )
@@ -437,7 +441,8 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
         try:
             self._begin(call_id, name, args, False)
             if name == "question":
-                return {"ok": True, "content": self._nested_question(call_id, args, float("inf"))}
+                with self._permission_serializer:
+                    return {"ok": True, "content": self._nested_question(call_id, args, float("inf"))}
             result, value, ok = self._call_external(name, args, call_id, expected=self._mcp_targets.get(call_id))
             if result is not None:
                 self._results[call_id] = result
@@ -555,6 +560,10 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
             self._current_session_messages.append(row)
             self._batch.append(self._current_session_messages[-1])
             if not self._calls:
+                if len(self._batch) > 1:
+                    # 卡片按完成时间刷新，持久化、审计投影与下一轮推理按模型原始顺序配对。
+                    order = {cid: i for i, cid in enumerate(self._current_tool_calls)}
+                    self._batch.sort(key=lambda row: order[row["tool_call_id"]])
                 events = self._session_events
                 for observer in (events.evidence, events.review):
                     if observer:
@@ -619,8 +628,13 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
         messages = list(self._current_session_messages)
         if self._partial:
             messages.append(dict(role="assistant", content=self._partial))
-        for cid, (name, _) in self._calls.copy().items():
+        calls = self._calls.copy()
+        for cid, (name, _) in calls.items():
             messages.append(dict(role="tool", name=name, tool_call_id=cid, content="已中止", success=False))
+        if calls and self._batch:
+            count = len(calls) + len(self._batch)
+            order = {cid: i for i, cid in enumerate(self._current_tool_calls)}
+            messages[-count:] = sorted(messages[-count:], key=lambda row: order[row["tool_call_id"]])
         return messages
 
     @property

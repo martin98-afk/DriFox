@@ -10,7 +10,7 @@ from weakref import ref
 
 from drifox_zero.capabilities.bootstrap import ensure_runtime
 from drifox_zero.capabilities.registry import CapabilityRegistry
-from drifox_zero.capabilities.references import notification as notification, submit as submit
+from drifox_zero.capabilities.references import notification as notification, submit as _submit
 from drifox_zero.distribution import bundled, extension_bindings, implementations, root
 from drifox_zero.loaders._source_file import read_source
 
@@ -134,6 +134,13 @@ class _Link:
             return self(key)
         except KeyError:
             raise AttributeError(f"{self._cid} 未发布 {key}") from None
+
+
+def submit(operation, done, /, *args, **kwargs):
+    """异步提交已绑定的操作，保持能力池的授权和调用顺序。"""
+    if isinstance(operation, _Link):
+        operation = operation._bind()[operation._cid]
+    _submit(operation, done, *args, **kwargs)
 
 
 class _ScopedLink(_Link):

@@ -127,13 +127,32 @@ class References:
             except OSError:
                 pass
 
+    def _identity(self, obj):
+        # UI 重载会先释放旧引用再取新引用。底层对象仍存活时保留同一个标识。
+        index = id(obj)
+
+        def forget(ref):
+            with self.lock:
+                entry = self.identities.get(index)
+                if entry and entry[2] is ref:
+                    del self.identities[index]
+
+        entry = self.identities.get(index)
+        if entry is None or (entry[2] is not None and entry[2]() is not obj):
+            try:
+                ref = weakref.ref(obj, forget)
+            except TypeError:
+                ref = None
+            self.identities[index] = entry = (uuid4().hex, set(), ref)
+        return entry
+
     def drop(self, key):
         with self.lock:
             entry = self.entries.pop(key, None)
             if entry is not None and entry[2]:
                 identity = self.identities[id(entry[0])]
                 identity[1].discard(key)
-                if not identity[1]:
+                if not identity[1] and identity[2] is None:
                     del self.identities[id(entry[0])]
 
     def discard(self, check):
@@ -233,7 +252,7 @@ class References:
             with self.lock:
                 # 不借用对象相等性。即使两个对象的值相等，调用也应到达各自实例。
                 for obj, ref in interfaces:
-                    token, handles = self.identities.setdefault(id(obj), (uuid4().hex, set()))
+                    token, handles, _ = self._identity(obj)
                     handles.add(ref["key"])
                     ref["identity"] = token
                 self.entries.update(staged)

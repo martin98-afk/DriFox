@@ -298,20 +298,22 @@ class ProcessPool:
             self._index(self.channel.call("start", timeout=45))
             self.ready = True
             return
-        initial = set(map(tuple,ready["available"]))
+        initial = set(map(tuple, ready["available"]))
+
         def started(reply):
             if self.stopped.is_set():
                 return
             try:
                 now = set(map(tuple, reply.result()))
-                self._index(now-initial)
-                self.receive("publish", entries=[(*key,False) for key in initial-now])
+                self._index(now - initial)
+                self.receive("publish", entries=[(*key, False) for key in initial - now])
                 self.ready = True
             except Exception:
                 self.close()
                 raise
+
         # 首次绑定排在启动命令之后。窗口外壳可以在执行端准备服务的同时启动。
-        self.channel.submit("start",started,timeout=45)
+        self.channel.submit("start", started, timeout=45)
         self._index(initial)
 
     def join(self, start):

@@ -65,7 +65,10 @@ try:
         desktop.command(key, "select", session.session_id, session)
         session.name = "编辑的标题"
         desktop.command(key, "set_project", "测试")
-        assert desktop.state(key, "get_current_session") is session
+        before = hub.channel.metrics()["calls"]
+        for _ in range(200):
+            assert desktop.state(key, "get_current_session") is session
+        assert hub.channel.metrics()["calls"] == before
         assert session.name == "编辑的标题"
     first, second = keys
     assert desktop.state(first, "selected") != desktop.state(second, "selected")

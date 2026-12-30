@@ -24,7 +24,9 @@ class DuplexChannel:
         self.sequence = itertools.count(1)
         self.closed = threading.Event()
         self.lock = threading.Lock()
-        self.writing = threading.Lock()
+        # 弱引用清理可在任意分配点发送撤销帧，统计不得再获取请求表的锁。
+        self.writing = threading.RLock()
+        self.measuring = threading.RLock()
         self.incoming = queue.SimpleQueue()
         self._metrics = {}
         self.owner = threading.current_thread()
@@ -56,15 +58,16 @@ class DuplexChannel:
         raw = encode(frame, default=self.default, limit=self.limit)
         with self.writing:
             self.socket.sendall(raw)
+        with self.measuring:
             self._record("frames", 1)
             self._record("bytes", len(raw))
 
     def _record(self, key, amount):
-        with self.lock:
+        with self.measuring:
             self._metrics[key] = self._metrics.get(key, 0) + amount
 
     def metrics(self):
-        with self.lock:
+        with self.measuring:
             return dict(self._metrics)
 
     def submit(self, operation, done, *, timeout=30, **data):
@@ -111,12 +114,12 @@ class DuplexChannel:
         self._record("calls", 1)
         # 两个主线程可能同时调用对方。等待时只派发对端的请求，不运行 UI 和通知队列。
         inbox = self.incoming if threading.current_thread() is self.owner else None
+        if inbox is not None:
+            future.add_done_callback(lambda _: inbox.put(None))
         with self.lock:
             if self.closed.is_set():
                 raise ConnectionError("进程连接已断开")
             self.pending[request] = future
-            if inbox is not None:
-                future.add_done_callback(lambda _: inbox.put(None))
         try:
             self.send(request=request, op=operation, data=data)
             if inbox is None:

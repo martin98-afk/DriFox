@@ -46,7 +46,17 @@ def register_system(services):
         services.provide("security_settings", operation("tool.security_settings"))
         services.provide("subscribe_reloads", operation("tool.subscribe_reloads"))
         services.provide("team_members", operation("tool.team_members"))
-        services.provide("teams", operation("tool.teams"))
+        teams = operation("tool.teams")
+        services.provide("teams", teams)
+
+        def report_member_activity(member_id, state):
+            if state not in ("thinking", "streaming", "question", "idle"):
+                return
+            manager = teams()
+            if manager.is_team_member(member_id):
+                manager.set_member_runtime_status(member_id, "idle" if state == "idle" else "busy")
+
+        services.provide("report_member_activity", report_member_activity)
         services.provide("template_manager", operation("tool.template_manager"))
         services.provide("template_types", operation("tool.template_types"))
         services.provide("templates", operation("tool.templates"))

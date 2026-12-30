@@ -21,6 +21,7 @@
         "worker": {
           "runtime": [
             "service.tool_service:teams",
+            "service.tool_service:report_member_activity",
             "service.tool_service:workspace"
           ]
         }

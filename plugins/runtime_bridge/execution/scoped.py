@@ -58,16 +58,17 @@ def _run(driver, session_id, messages, tools, *, config, complete, invoke, cance
 
     def external(cid, name, args):
         nonlocal failure
-        # 同一成员一次只处理一个审批。授权绑定模型返回的原始参数，消费后立即失效。
+        # 只保护一次性授权的校验与消费。交互由调用方按自身的审批域互斥。
         with lock:
             if stopped() or name not in allowed or pending.get(cid) != (name, args):
                 return dict(ok=False, content="工具调用不在本轮授权范围内")
             del pending[cid]
-            try:
-                return invoke(cid, name, args)
-            except Exception as exc:
+        try:
+            return invoke(cid, name, args)
+        except Exception as exc:
+            with lock:
                 failure = exc
-                raise
+            raise
 
     services = agent_runtime_api.RuntimeServices(
         emit=lambda event: None,

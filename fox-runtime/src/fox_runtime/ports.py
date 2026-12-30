@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -11,6 +12,18 @@ from .models import AssistantResponse, JsonObject, Message, ModelRequest
 
 
 MaybeAwaitable = Any | Awaitable[Any]
+
+
+async def run_sync(metadata, cancel_event, func, /, *args, **kwargs):
+    """单次调用走原线程。并发批次复制上下文，排队期间被取消的调用不再启动。"""
+    def invoke():
+        if cancel_event.is_set():
+            raise InterruptedError("tool execution cancelled")
+        return func(*args, **kwargs)
+
+    if metadata.get("parallel_batch"):
+        return await asyncio.to_thread(invoke)
+    return invoke()
 
 
 async def resolve(value: MaybeAwaitable) -> Any:
@@ -48,7 +61,7 @@ class ToolSpec:
     parameters: JsonObject = field(default_factory=lambda: {"type": "object"})
     execute: Callable[..., MaybeAwaitable] | None = None
     danger: str = "low"
-    execution_mode: str = "sequential"
+    execution_mode: str = "parallel"
     source: str = "builtin"
 
     def schema(self) -> JsonObject:

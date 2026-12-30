@@ -396,10 +396,15 @@ class Controller(QObject):
                             self.tool_previews[ref] = preview
                             if len(self.tool_previews) > 24:
                                 self.tool_previews.pop(next(iter(self.tool_previews)))
-                        row["toolEvents"][-1].update(value)
+                        cid = value.get("callId")
+                        for item in reversed(row["toolEvents"]):
+                            if item.get("callId") == cid and item["status"] == "running":
+                                item.update(value)
+                                break
                     elif event == "tool":
-                        row.setdefault("toolEvents", []).append(dict(name=value, status="running", at=now()))
-                        row.setdefault("tools", []).append(value)
+                        tool = value if isinstance(value, dict) else dict(name=value)
+                        row.setdefault("toolEvents", []).append(dict(tool, status="running", at=now()))
+                        row.setdefault("tools", []).append(tool["name"])
                         turn.job["toolCalls"] += 1
                 if event in ("usage", "ask", "tool", "tool_end", "assignments", "settled"):
                     checkpoint = True

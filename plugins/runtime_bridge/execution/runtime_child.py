@@ -25,6 +25,7 @@ def run_child(task, messages, tools, llm_config):
     schemas = [t.get("function", t) for t in tools or ()]
     allowed = {fn["name"] for fn in schemas}
     calls = {}
+    batch_order = {}
     used = set()
     queue = []
     done = threading.Event()
@@ -56,10 +57,12 @@ def run_child(task, messages, tools, llm_config):
                 task.thinking_received.emit(task.task_id, reasoning)
             if answer:
                 task._add_log("ai_response", answer)
+            batch_order.clear()
             for item in event.get("calls", ()):
                 cid = item["id"]
                 if not cid or cid in calls or cid in used:
                     raise ValueError("子任务工具调用标识重复")
+                batch_order[cid] = len(batch_order)
                 calls[cid] = (item["name"], copy.deepcopy(item["arguments"]))
                 row.setdefault("tool_calls", []).append(
                     dict(
@@ -78,6 +81,10 @@ def run_child(task, messages, tools, llm_config):
         else:
             return
         history.append(row)
+        if kind == "result" and not calls and len(batch_order) > 1:
+            history[-len(batch_order) :] = sorted(
+                history[-len(batch_order) :], key=lambda result: batch_order[result["tool_call_id"]]
+            )
         if store is not None and not calls:
             store.checkpoint(task.task_id, history)
 

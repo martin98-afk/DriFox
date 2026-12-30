@@ -9,6 +9,7 @@ plain assistant response or a terminal condition is reached.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
 import uuid
 import json
@@ -30,6 +31,7 @@ from .ports import (
     ToolRegistry,
     TranscriptStore,
     resolve,
+    run_sync,
 )
 from .transcript import InMemoryTranscriptStore
 
@@ -332,22 +334,38 @@ class AgentEngine:
         ledger.validate()
 
     async def _execute_tools(self, session: AgentSession, run_id: str, calls: list[ToolCall], metadata: dict[str, Any], cancel_event: asyncio.Event, on_event: EventSink | None, parent_run_id: str, step: int) -> list[ToolResult]:
-        if not calls:
-            return []
-        parallel = all(
-            (tool := self.tools.get(call.name)) is not None and tool.execution_mode == "parallel"
-            for call in calls
-        )
-        if parallel:
-            return list(await asyncio.gather(*(self._execute_one(session, run_id, call, metadata, cancel_event, on_event, parent_run_id, step) for call in calls)))
         results: list[ToolResult] = []
-        for call in calls:
-            if cancel_event.is_set():
-                break
-            results.append(await self._execute_one(session, run_id, call, metadata, cancel_event, on_event, parent_run_id, step))
+
+        async def execute(call, parallel):
+            return await self._execute_one(
+                session, run_id, call, metadata, cancel_event, on_event, parent_run_id, step, parallel=parallel
+            )
+
+        # 只有显式要求独占的工具形成屏障。未知工具独立报错，不影响其余调用并发。
+        start = 0
+        while start < len(calls) and not cancel_event.is_set():
+            end = start
+            while end < len(calls):
+                tool = self.tools.get(calls[end].name)
+                if tool is not None and tool.execution_mode != "parallel":
+                    break
+                end += 1
+            if end <= start + 1:
+                results.append(await execute(calls[start], False))
+                start += 1
+                continue
+            # 等待同批全部收尾。事件按完成时间投递，回填模型的结果按请求顺序排列。
+            batch = await asyncio.gather(
+                *(execute(call, True) for call in calls[start:end]), return_exceptions=True
+            )
+            for result in batch:
+                if isinstance(result, BaseException):
+                    raise result
+                results.append(result)
+            start = end
         return results
 
-    async def _execute_one(self, session: AgentSession, run_id: str, call: ToolCall, metadata: dict[str, Any], cancel_event: asyncio.Event, on_event: EventSink | None, parent_run_id: str, step: int) -> ToolResult:
+    async def _execute_one(self, session: AgentSession, run_id: str, call: ToolCall, metadata: dict[str, Any], cancel_event: asyncio.Event, on_event: EventSink | None, parent_run_id: str, step: int, *, parallel: bool = False) -> ToolResult:
         async def rejected(reason):
             await self._emit(
                 on_event, EventType.TOOL_COMPLETED, session, run_id,
@@ -420,7 +438,14 @@ class AgentEngine:
             execute = tool.execute
             if execute is None:
                 return ToolResult(call.id, call.name, f"tool has no executor: {call.name}", is_error=True)
-            value = await resolve(execute(call.arguments, metadata={**metadata, "call_id": call.id}, cancel_event=cancel_event))
+            info = {**metadata, "call_id": call.id, "parallel_batch": parallel}
+            if cancel_event.is_set():
+                raise InterruptedError("tool execution cancelled")
+            if parallel and not inspect.iscoroutinefunction(execute):
+                pending = await run_sync(info, cancel_event, execute, call.arguments, metadata=info, cancel_event=cancel_event)
+            else:
+                pending = execute(call.arguments, metadata=info, cancel_event=cancel_event)
+            value = await resolve(pending)
             result = ToolResult(call.id, call.name, value)
         except Exception as exc:
             result = ToolResult(call.id, call.name, str(exc), is_error=True)

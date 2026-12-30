@@ -1,9 +1,10 @@
 """Fox 完整会话驱动。"""
 
 import asyncio
+import os
 import sqlite3
 import sys
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from threading import Lock
 
@@ -15,6 +16,7 @@ from fox_runtime.adaptive import AdaptiveAudit, DelegatedLease
 from fox_runtime.governance import RunJournal
 from fox_runtime.hooks import HookRegistry
 from fox_runtime.observations import NATIVE, observe
+from fox_runtime.ports import run_sync
 from loguru import logger
 
 
@@ -99,6 +101,7 @@ class FoxSession:
         self._loop = self._session = None
         self._native = {}
         self._details = {}
+        self._batch_locks = {}
         self._repeated = None
         self._replays = 0
         self.audit = None
@@ -219,9 +222,21 @@ class FoxSession:
         self.services.emit(dict(type="assistant", **reply))
         self.services.hook("PostAssistantMessage", {"assistant_response": reply["text"]})
         calls = [ToolCall.from_dict(c) for c in reply["calls"]]
+        self._batch_locks.clear()
         self.audit.usage(reply["usage"])
         metadata = {"reasoning_content": reply["reasoning"]} if reply.get("reasoning") else {}
         return AssistantResponse(reply["text"], calls, reply["usage"], metadata)
+
+    def _target_lock(self, name, args):
+        # 同一文件的读改写按模型顺序进入授权与执行，其他目标互不等待。
+        if name == "question" or name in self.config.get("ordered_tools", ()):
+            key = name
+        elif name in ("read", "write", "edit", "multi_edit") and isinstance(path := args.get("path"), str):
+            root = Path(self.config.get("cwd") or ".")
+            key = (root / Path(os.path.expandvars(path)).expanduser()).resolve()
+        else:
+            return nullcontext()
+        return self._batch_locks.setdefault(key, asyncio.Lock())
 
     def _bind(self, fn):
         from fox_runtime import ToolSpec
@@ -242,19 +257,23 @@ class FoxSession:
             route = before.get("target", {})
             target = route.get("name", name)
             args = route.get("arguments", args)
-            impl = self._native.get(target)
-            if impl:
-                approval = self.services.authorize(cid, target, args)
-                if not approval["ok"]:
-                    raise PermissionError(approval["content"])
-                try:
-                    metadata = dict(metadata, context=approval.get("context", {}))
-                    value = await impl.execute(args, metadata=metadata, cancel_event=cancel_event)
-                    result = {"ok": True, "content": value}
-                except Exception as exc:
-                    result = {"ok": False, "content": str(exc)}
-            else:
-                result = self.services.invoke(cid, target, args)
+            guard = self._target_lock(target, args) if metadata.get("parallel_batch") else nullcontext()
+            async with guard:
+                if self.services.cancelled() or cancel_event.is_set():
+                    raise InterruptedError("已中止")
+                impl = self._native.get(target)
+                if impl:
+                    approval = await run_sync(metadata, cancel_event, self.services.authorize, cid, target, args)
+                    if not approval["ok"]:
+                        raise PermissionError(approval["content"])
+                    try:
+                        metadata = dict(metadata, context=approval.get("context", {}))
+                        value = await impl.execute(args, metadata=metadata, cancel_event=cancel_event)
+                        result = {"ok": True, "content": value}
+                    except Exception as exc:
+                        result = {"ok": False, "content": str(exc)}
+                else:
+                    result = await run_sync(metadata, cancel_event, self.services.invoke, cid, target, args)
             after = self.services.hook("PostToolUse", {"id": cid, **result})
             if not result["ok"]:
                 raise RuntimeError(result["content"])

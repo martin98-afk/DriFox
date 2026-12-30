@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+from threading import Lock, RLock
 
 from .. import toolkit
 from ..dependencies import base_settings
@@ -105,6 +106,8 @@ class Session:
     """每个成员独立使用一个执行器，保留本轮 read/grep 的快照供 edit 校验。"""
 
     def __init__(self):
+        self._approval_lock = RLock()
+        self._executor_lock = Lock()
         self._executor = None
         self.cwd = None
         self.terminal_mode = "ask"
@@ -150,10 +153,18 @@ class Session:
         # 改写用途说明或超时不能重新申请已拒绝的同一条命令。
         identity = args.get("command") if name == "bash" and name in host else args
         signature = (name, json.dumps(identity, sort_keys=True, ensure_ascii=False))
-        if signature in self._refused:
-            return ToolFailure("用户本轮已拒绝此操作，已跳过重复请求"), signature
+        with self._approval_lock:
+            if signature in self._refused:
+                return ToolFailure("用户本轮已拒绝此操作，已跳过重复请求"), signature
 
         def ask(name, detail, *, terminal=None):
+            with self._approval_lock:
+                token.check_tool()
+                if signature in self._refused:
+                    return False
+                return request(name, detail, terminal)
+
+        def request(name, detail, terminal):
             scope = read_scope(name, args, workspace, host)
             if scope is not None and scope == self._granted_root:
                 return True
@@ -175,6 +186,7 @@ class Session:
                 session,
                 cid,
                 host[name][1],
+                signature,
                 ask,
                 token,
                 check_skill,
@@ -183,7 +195,7 @@ class Session:
             output = _execute_local(name, args, tools, folder, ask, token)
         return output, signature
 
-    def _execute_host(self, name, args, folder, session, call_id, entry, ask, token, check_skill=None):
+    def _execute_host(self, name, args, folder, session, call_id, entry, signature, ask, token, check_skill=None):
         cwd = Path(folder).expanduser().resolve(strict=True)
         if not cwd.is_dir():
             raise ValueError("工作目录不存在，请检查 Bot 设置")
@@ -193,8 +205,11 @@ class Session:
         else:
             detail = f"工作目录  {cwd}\n" + json.dumps(args, ensure_ascii=False)
         if name == "bash":
-            if failure := self._approve_terminal(args, cwd, detail, ask):
-                return failure
+            with self._approval_lock:
+                if signature in self._refused:
+                    return ToolFailure("用户本轮已拒绝此操作，已跳过重复请求")
+                if failure := self._approve_terminal(args, cwd, detail, ask):
+                    return failure
         elif ask(name, detail) is not True:
             return ToolFailure("用户已拒绝")
         token.check()
@@ -207,9 +222,12 @@ class Session:
             if check_skill is None:
                 return ToolFailure("未配置技能授权")
             check_skill(args, str(cwd))
-        if self._executor is None:
-            self.cwd = cwd
-            self._executor = resources.open_resources(workdir=str(cwd))
+        with self._executor_lock:
+            if self._executor is None:
+                self.cwd = cwd
+                self._executor = resources.open_resources(workdir=str(cwd))
+            elif self.cwd != cwd:
+                raise ValueError("工作目录已变更，请重新发起任务")
         token.check_tool()
         registration = ToolRegistry.get_instance().get(name)
         if registration is None or _view(registration) is not entry:

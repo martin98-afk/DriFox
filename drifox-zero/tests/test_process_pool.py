@@ -136,3 +136,35 @@ def test_worker_can_bind_host_during_startup(pair):
     assert seen == [8] and worker.ready
     with pytest.raises(ValueError):
         host.channel.call("start")
+
+
+def test_submit_preserves_order_without_waiting_for_service(pair):
+    from drifox_zero.application import submit
+
+    host, worker = pair
+    started, release = threading.Event(), threading.Event()
+    calls, results = [], []
+
+    def read(n):
+        calls.append(n)
+        if n == 1:
+            started.set()
+            assert release.wait(3)
+        return n
+
+    worker.registry.register(READ, lambda _: read, surface=SIDE, owner="measure")
+    wait_for(lambda: READ in consumer(host))
+    operation = consumer(host)[READ]
+    try:
+        submit(operation, results.append, 1)
+        assert started.wait(2)
+        submit(operation, results.append, 2)
+        assert not results
+    finally:
+        release.set()
+    wait_for(lambda: len(results) == 2)
+    assert calls == [1, 2]
+    assert [reply.result() for reply in results] == calls
+    stats = host.channel.metrics()
+    assert stats["async_calls"] == 2
+    assert stats["bytes"] > 0 and stats["frames"] >= 3
