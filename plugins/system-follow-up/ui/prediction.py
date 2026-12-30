@@ -35,7 +35,7 @@ def _is_user_anchor(msg: dict) -> bool:
         return False
     if msg.get("_hook_injected") or msg.get("_hook_event"):
         return False
-    if msg.get("_subagent_mail") or msg.get("_compaction_summary") or msg.get("_turn_steering"):
+    if msg.get("_subagent_mail") or msg.get("_compaction_summary"):
         return False
     if msg.get("_interject_pending") or msg.get("_partial") or msg.get("error"):
         return False
@@ -74,7 +74,7 @@ def conversation(messages: list) -> list[dict]:
         role = msg.get("role")
         if role not in ("assistant", "user"):
             continue
-        if msg.get("_subagent_mail") or msg.get("_compaction_summary") or msg.get("_turn_steering"):
+        if msg.get("_subagent_mail") or msg.get("_compaction_summary"):
             continue
         if msg.get("_interject_pending") or msg.get("_partial") or msg.get("error"):
             break

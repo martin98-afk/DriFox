@@ -5,7 +5,6 @@ import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 
@@ -16,11 +15,10 @@ from plugins.tool_runtime.execution.tool_executor import ToolExecutor
 from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 from drifox_zero import sdk
 from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools
-from plugins.conversation_engine.session_events import TurnEvents
 from plugins.tool_runtime.toolkit import compact_tool_schemas
 from plugins.tool_runtime.toolkit.tool_loading import project_tools, fit_tool_budget
 from plugins.assistant_hub.tools import schema_filter
-from tests.core.test_capability_learning import lab as lab
+from tests.core.tool_discovery_fixtures import lab as lab
 
 # 每组预期的是本仓库可用的首选入口，多文件修改按路径逐个 edit。
 TASKS = {
@@ -245,8 +243,6 @@ def test_strict_phrase_search_and_specialized_command(coding):
     assert "## bash" not in coding.call("tool_search", queries=["git status NonExistentProduct"]).content
     coding.add("git_status", "Show working tree status")
     assert re.findall(r"\[工具\] ([\w-]+)", coding.search("git status"))[0] == "git_status"
-    small = [coding.reg.get(n).schema for n in ("tool_search", "tool_execute")]
-    assert "git_status" in _hint(coding, "git status", small)
 
 
 def test_multi_step_routing_uses_different_tools(coding):
@@ -257,8 +253,6 @@ def test_multi_step_routing_uses_different_tools(coding):
     ]:
         page = coding.search(query, top_k=len(expected))
         assert re.findall(r"\[工具\] ([\w-]+)", page) == expected, page
-        small = [coding.reg.get(n).schema for n in ("tool_search", "tool_execute")]
-        assert " → ".join(expected) in _hint(coding, query, small)
 
 
 def test_snapshots_and_deferred_recovery(coding, monkeypatch):
@@ -280,7 +274,6 @@ def test_snapshots_and_deferred_recovery(coding, monkeypatch):
                 assert "read" in names
                 read = next(s["function"] for s in available if s["function"]["name"] == "read")
                 assert "本地图片" in read["description"] and "path" in read["parameters"]["required"]
-                assert not _hint(coding, "查看本地图片", available)
             if limit == 8192 and mode != "search":
                 assert {"read", "grep", "bash"} <= names
             for tool in TASKS.keys() - names:
@@ -291,72 +284,24 @@ def test_snapshots_and_deferred_recovery(coding, monkeypatch):
             assert schema_filter.filter_tools_schema(rest, {}) == rest
 
 
-def _hint(coding, text, schemas):
-    session = ChatSession()
-    session.add_user_message(text)
-    worker = SimpleNamespace(
-        tools=schemas, tool_executor=coding.ex, session_messages=session.messages, _append_to_api_cache=Mock()
-    )
-    events = TurnEvents("session-A")
-    messages = []
-    events.before_request(worker, messages)
-    events.before_request(worker, messages)
-    assert len(messages) <= 1
-    assert len(str(messages)) < 460
-    return messages[0]["content"] if messages else ""
-
-
-def test_short_unique_builtin_can_skip_search(coding, monkeypatch):
-    schemas = [coding.reg.get(n).schema for n in ("tool_search", "tool_execute")]
+def test_explicit_query_checks_current_permissions(coding):
     query = "列出当前文件夹下有哪些子目录"
-    entry = coding.reg.get("list")
-    note = _hint(coding, query, schemas)
-    assert 'tool_execute(tool_name="list"' in note, note
-    assert json.loads(note.split("参数定义 ", 1)[1].splitlines()[0]) == entry.schema["function"]["parameters"]
-    assert not _hint(coding, query, [*schemas, entry.schema])
-    assert not _hint(coding, query, schemas[:1])
-    coding.denied.add("tool_execute")
-    assert "参数定义 " not in _hint(coding, query, schemas)
-    coding.denied.clear()
-    with monkeypatch.context() as mp:
-        mp.setitem(entry.metadata, "_plugin_root_kind", "user")
-        assert "参数定义 " not in _hint(coding, query, schemas)
-    with monkeypatch.context() as mp:
-        mp.setitem(entry.schema["function"], "parameters", {"type": "object", "description": "x" * 280})
-        assert "参数定义 " not in _hint(coding, query, schemas)
+    assert "[工具] list " in coding.search(query)
     coding.denied.add("list")
-    assert "list" not in _hint(coding, query, schemas)
+    assert "[工具] list " not in coding.search(query)
+    assert "## list\n" not in coding.call("tool_search", tool_names=["list"]).content
 
 
-def test_hints_for_deferred_tools_and_negative_controls(coding):
-    projected = project_tools(coding.schemas, coding.cfg)
-    small = fit_tool_budget(projected, {"context_limit": 4096}, set())
-    direct = {s["function"]["name"] for s in small}
-    only_gateways = [coding.reg.get(n).schema for n in ("tool_search", "tool_execute")]
-    for name, queries in TASKS.items():
-        for query in queries:
-            hint = _hint(coding, query, small)
-            assert (name in hint) == (name not in direct), (query, name, direct, hint)
-            assert name in _hint(coding, query, only_gateways), (query, name)
-    assert not _hint(coding, "跑一下单元测试", projected)
-    for query in ("不要修改文件", "只解释 Git 的概念", "无需运行测试", "你好", "别执行 git status"):
-        assert "bash" not in _hint(coding, query, small)
-    for query in ("打开本地图片", "查看视频源码", "不要展示生成的视频", "只解释怎么交付截图"):
-        assert "show_artifacts" not in _hint(coding, query, small)
-    coding.denied.add("background_task")
-    assert "background_task" not in _hint(coding, "在后台启动前端开发服务器", small)
-
-
-def test_readonly_search_hint_and_execution_agree(coding, tmp_path, monkeypatch):
+def test_readonly_search_and_execution_agree(coding, tmp_path, monkeypatch):
     mode = SimpleNamespace(tool_access_for=lambda sid: "readonly")
     monkeypatch.setattr(schema_filter, "_get_manager", lambda: mode)
     coding.reg.register_schema_filter("assistant_hub", schema_filter.filter_tools_schema)
-    small = [coding.reg.get(n).schema for n in ("tool_search", "tool_execute")]
     assert "## read" in coding.call("tool_search", tool_names=["read"]).content
     assert "## write" not in coding.call("tool_search", tool_names=["write"]).content
     assert "[工具] write " not in coding.search("创建文件")
-    assert "background_task" not in _hint(coding, "启动本地开发服务器", small)
-    assert "lsp" in _hint(coding, "查找符号引用", small)
+    assert "[工具] background_task " not in coding.search("启动本地开发服务器")
+    assert "[工具] lsp " in coding.search("查找符号引用")
+    small = [coding.reg.get(n).schema for n in ("tool_search", "tool_execute")]
     worker = OpenAIChatWorker(
         [],
         [],
@@ -542,18 +487,10 @@ def test_small_ui_snapshot_reads_png_without_search(coding, tmp_path, monkeypatc
     assert any(m.get("_hook_event") == "vision_inject" for m in seen[1])
 
 
-def test_one_missing_short_definition_in_coding_sequence(coding, monkeypatch):
-    schemas = [coding.reg.get(n).schema for n in ("tool_search", "tool_execute", "grep", "read")]
-    query = "先快速熟悉项目结构，然后搜索项目代码，然后打开 src/main.py"
-    entry = coding.reg.get("scan_repo")
-    note = _hint(coding, query, schemas)
-    assert "scan_repo → grep → read" in note
-    assert 'tool_execute(tool_name="scan_repo"' in note and "tool_search(" not in note
-    assert json.loads(note.split("参数定义 ", 1)[1].splitlines()[0]) == entry.schema["function"]["parameters"]
-    assert not _hint(coding, query, [*schemas, entry.schema])
-    assert "参数定义 " not in _hint(coding, query, schemas[:2])
-    with monkeypatch.context() as mp:
-        mp.setitem(entry.metadata, "_plugin_root_kind", "user")
-        assert "参数定义 " not in _hint(coding, query, schemas)
+def test_missing_short_definition_requires_explicit_lookup(coding):
+    page = coding.call("tool_search", tool_names=["scan_repo"])
+    assert page.success and "## scan_repo" in page.content
+    schema = json.loads(page.content.split("```json\n", 1)[1].split("\n```", 1)[0])
+    assert schema == coding.reg.get("scan_repo").schema["function"]["parameters"]
     coding.denied.add("scan_repo")
-    assert "scan_repo" not in _hint(coding, query, schemas)
+    assert "## scan_repo" not in coding.call("tool_search", tool_names=["scan_repo"]).content

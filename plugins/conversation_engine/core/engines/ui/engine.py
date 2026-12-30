@@ -163,8 +163,8 @@ class UIEngine(BaseEngine):
         # 动机：tools 在请求前缀最外层，服务端 prompt cache 按前缀匹配；
         # 每轮从活注册表聚合 → 工具热重载即击穿整段缓存。
         # 冻结粒度：换会话 / 换 agent / 进出团队才换代（见 _tools_snapshot_key）。
-        # 插件工具增删改、MCP 启停一律不换代：新增工具由 PluginChanged hook
-        # 注入 schema + tool_execute 中转调用，移除工具调用时返 Unknown tool。
+        # 插件工具增删改、MCP 启停一律不换代：新增工具经 tool_search
+        # 查询定义后用 tool_execute 中转调用，移除工具调用时返 Unknown tool。
         self._tools_snapshot: Optional[Dict[str, Any]] = None
         self._tools_snapshot_lock = threading.Lock()
         self._recent_tool_snapshots = OrderedDict()
@@ -534,7 +534,7 @@ class UIEngine(BaseEngine):
 
         冻结语义（见 get_session_tools_schema）：插件工具增删改、热重载、
         MCP 启停一律不换代，保证 tools 前缀稳定、服务端 KV 缓存可复用。
-        新工具经 PluginChanged hook 注入 schema + tool_execute 中转调用。
+        新工具经 tool_search 按需查询定义 + tool_execute 中转调用。
         换会话 / 换 agent / 进出团队属显式动作，换代可接受（system prompt
         本身也变了，缓存段本来就会断）。
         """
@@ -652,8 +652,8 @@ class UIEngine(BaseEngine):
         """本轮发送用工具 schema（会话内冻结）。
 
         冻结动机：tools 是请求前缀最外层，任何变动都会击穿服务端 prompt cache。
-        插件工具增删改、热重载、MCP 启停均不影响快照——新工具经 PluginChanged
-        hook 注入 schema 后用 tool_execute 中转调用，调用时按注入的最新 schema 传参。
+        插件工具增删改、热重载、MCP 启停均不影响快照——新工具经 tool_search
+        查询当前定义后用 tool_execute 中转调用。
         同一窗口保留最近 8 个会话，切 agent / 进出团队时重新建立（_tools_snapshot_key）。
         角色裁剪（agent.permission/tools → denied）只读静态配置，同一 key 下
         结果确定，不会让同一会话的快照内容漂移。
@@ -862,14 +862,10 @@ class UIEngine(BaseEngine):
         llm_config: Dict,
     ) -> List[Dict]:
         """委托给 ContextBudgetAllocator 构建消息"""
-        from ....dependencies import tool_loading
-
-        snapshot = self._get_tools_snapshot(session.session_id)
         return self._conversation_core.context_builder.build_messages(
             session=session,
             llm_config=llm_config,
             current_agent=self._current_agent,
-            tool_guidance=tool_loading.discovery_rule(snapshot),
         )
 
     def get_context_usage_snapshot(
@@ -953,13 +949,9 @@ class UIEngine(BaseEngine):
                             pass
             except Exception:
                 system_prompt = ""
-        from ....dependencies import tool_loading
-
         sid = str(getattr(session, "session_id", "") or "")
         # 预算裁剪保留搜索和中转入口。统一缓存命中时无需重复对工具分词。
         frozen = self._get_tools_snapshot(sid)
-        if rule := tool_loading.discovery_rule(frozen):
-            system_prompt = f"{system_prompt}\n\n{rule}" if system_prompt else rule
         model = str(llm_config.get("模型名称", "gpt-4o") or "gpt-4o")
         # 本地估算校正系数（除数）：服务商能力 > app.config 覆盖 > 模型名兜底
         ratio = resolve_token_ratio(llm_config, model)
@@ -1637,14 +1629,10 @@ class _PreSendWorker(dispatch.Worker):
         session_id = str(getattr(self._session, "session_id", "") or "")
         # 防御式取值：__new__ 构造的测试桩不经过 __init__
         _tools_provider = getattr(self, "_tools_provider", None)
-        rule = ""
         if _tools_provider is not None:
             # 引擎会话级快照：会话内冻结，保证 tools 前缀稳定（不随热重载漂移）
             snapshot = _tools_provider(session_id)
             if isinstance(snapshot, dict):
-                from ....dependencies import tool_loading
-
-                rule = tool_loading.discovery_rule(snapshot)
                 self._available_tools = _copy_tools(snapshot["tools"])
             else:
                 self._available_tools = snapshot
@@ -1669,7 +1657,6 @@ class _PreSendWorker(dispatch.Worker):
             self._session,  # 使用捕获的 session，避免 loop.exec() 期间会话切换导致不一致
             self._llm_config,
             current_agent=self._current_agent,
-            **({"tool_guidance": rule} if rule else {}),
         )
         if self._ephemeral and self._user_text:
             # session 里没有这条消息（未写盘），但本轮请求需要一条 user 消息驱动生成

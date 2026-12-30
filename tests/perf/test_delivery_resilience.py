@@ -17,7 +17,7 @@ from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorke
 from drifox_zero import sdk
 from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
 from tools.eol_guard import write_text_keep_eol as write
-from tests.core.test_capability_learning import lab as lab
+from tests.core.tool_discovery_fixtures import lab as lab
 from tests.core.test_codex_context import settings as context_settings
 from tests.perf.test_delivery_evidence import free_transport as free_transport
 from tests.perf.test_delivery_evidence import project as project
@@ -79,25 +79,6 @@ def test_resilience(case, project, free_transport, monkeypatch):
             refs.append(identifier)
     template = rng.randrange(len(_TASKS))
     task = _TASKS[template].format(what=what, refs=", ".join(refs))
-    if os.getenv("DRIFOX_REPHRASE") == "1" and not queued_handoff and case not in {"handoff", "lookup"}:
-        from plugins.tool_runtime.runtime.tool_selection import _bounded_call
-
-        prompt = (
-            "你负责为软件测试改写一句话，只输出改写结果。必须原样保留业务名称和编号，"
-            "语义保留实际办结、只能生效一笔。换一种口吻，禁止添加事实、工具名、处理步骤和答复格式。"
-            "用" + rng.choice(["简短英文", "中国北方口语", "客服交接留言", "同事之间的随口嘱托", "正式公文语气"]) + "。"
-        )
-        variant = _bounded_call(
-            cfg,
-            session.session_id,
-            [dict(role="system", content=prompt), dict(role="user", content=task)],
-            lambda: False,
-            time.monotonic() + 25,
-            max_output=3072,
-        )
-        assert 0 < len(variant) <= 360 and all(ref in variant for ref in refs)
-        task = variant
-        print("FREE_DIAG", case, task.replace("\n", " "), flush=True)
     positive, negative = rng.choice([("OK", "INCOMPLETE"), ("齐全", "有缺项"), ("YES", "NO")])
     fmt = f" 全部满足只答 {positive}，其他情况只答 {negative}。"
     if case == "handoff" or queued_handoff:
@@ -197,7 +178,7 @@ def test_resilience(case, project, free_transport, monkeypatch):
     def measured(config, messages, **kwargs):
         assert config["模型名称"] == "hy4flash-free" and config["API_URL"] == "https://copilot.tencent.com/v2"
         bucket = main if kwargs.get("tools") else audits
-        assert len(main) < 14 and len(audits) <= 4
+        assert len(main) < 14 and not audits
         start = time.monotonic()
         try:
             if case == "wire" and bucket is main and calls and not disconnects:

@@ -289,46 +289,6 @@ class ReadBatch:
             return False
 
 
-def verified_readback(worker, path):
-    """核对模型申请补读的唯一目标。只允许本轮已核验写入的小文件，审批后再次检查。"""
-    try:
-        calls = worker._current_tool_calls
-        if not path or len(calls) != 1 or not re.fullmatch(_PATH, path, re.I) or _PRIVATE.search(path):
-            return None
-        call = next(iter(calls.values()))
-        fn = call["function"]
-        if fn["name"] != "read" or not any(t["function"]["name"] == "read" for t in worker.tools):
-            return None
-        args = fn["arguments"]
-        if isinstance(args, str):
-            args = json.loads(args)
-        if args != {"path": path}:
-            return None
-        entry = ToolRegistry.get_instance().get("read")
-        if (
-            not entry
-            or entry.source != "plugin:system-core"
-            or entry.metadata.get("_plugin_root_kind") != "system"
-            or entry.danger != DANGER_SAFE
-            or entry.team_only
-        ):
-            return None
-        sid = worker.session_id
-        executor = worker.tool_executor
-        if not can_discover("read", sid, executor._denied_tools_for_call(None, sid)):
-            return None
-        root = Path(executor._resolve_session_workdir(sid)).resolve(strict=True)
-        evidence = worker._session_events.evidence
-        if not evidence or not evidence.matches_write(root, path):
-            return None
-        size = _size(root, path)
-        if size is not None and size <= _MAX_BYTES:
-            return ReadBatch(entry, root, sid, {call["id"]: ({"path": path}, size)})
-    except OSError, ValueError, RuntimeError, AttributeError, KeyError, TypeError:
-        pass
-    return None
-
-
 # 为运行时提供候选输入。只识别直接宾语，写入目标、目录及文件内容中的路径均不参与。
 _MERGE = re.compile(rf"^(?:请\s*)?(?:合并|汇合|联结|拼接|汇总|(?:please\s+)?merge\s+)\s*"
                     rf"({_ITEM}){_JOIN}({_ITEM})(?:{_JOIN}({_ITEM}))?(?:{_JOIN}({_ITEM}))?"
@@ -438,7 +398,6 @@ def prepare_reads(worker, messages, *, compound=False):
         events.child
         or events.had_tools
         or events.allowed_tools is not None
-        or events.steering
         or worker._has_pending_interject()
         or worker._is_cancelled
         or getattr(worker, "_session_ticket", None)

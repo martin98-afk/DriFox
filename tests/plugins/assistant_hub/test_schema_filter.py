@@ -113,14 +113,14 @@ def test_register_wires_registry(monkeypatch):
     assert len(out) == 6
 
 
-def test_search_snapshot_advertises_servers_only(monkeypatch):
+def test_search_snapshot_does_not_advertise_servers(monkeypatch):
     _patch_manager(monkeypatch, "search")
     names = ["tool_search", "tool_execute", "mcp__wiki__read_page", "mcp__wiki__find"]
     schemas = [{"function": {"name": name, "description": name}} for name in names]
     result = m.filter_tools_schema(schemas, {})
     assert [s["function"]["name"] for s in result] == names[:2]
     description = result[0]["function"]["description"]
-    assert description.count("wiki") == 1 and "read_page" not in description
+    assert "wiki" not in description and "read_page" not in description
     assert schemas[0]["function"]["description"] == "tool_search"
 
 
@@ -130,28 +130,23 @@ def test_coding_exposes_registered_core_tools_and_discovery_in_snapshot_order(mo
     schemas = [{"function": {"name": name, "description": name}} for name in names]
     result = m.filter_tools_schema(schemas, {"session_id": "coding-session"})
     assert [s["function"]["name"] for s in result] == ["bash", "tool_search", "multi_edit", "read", "tool_execute", "grep"]
-    assert "docs" in result[1]["function"]["description"]
+    assert "docs" not in result[1]["function"]["description"]
     assert schemas[2]["function"]["description"] == "tool_search"
 
 
-def test_disabled_learning_hides_inactive_fields_only_from_new_snapshot(monkeypatch):
+def test_search_protocol_is_identical_for_all_management_settings(monkeypatch):
     from copy import deepcopy
-    from types import SimpleNamespace
 
     from plugins.assistant_hub.tools import tool_search_tools
 
     _patch_manager(monkeypatch, "full")
     schemas = [deepcopy(tool_search_tools._SCHEMA), deepcopy(tool_search_tools._EXECUTE_SCHEMA)]
     before = deepcopy(schemas)
-    entry = SimpleNamespace(source="plugin:assistant_hub", schema=tool_search_tools._SCHEMA)
-    monkeypatch.setattr(m, "_tool_api", lambda: {"get": lambda name: entry})
     projected = m.filter_tools_schema(schemas, {"ai_capability_management": False})
     props = projected[0]["function"]["parameters"]["properties"]
     assert props["mode"]["enum"] == ["search", "discover", "list"]
     assert "experience" not in props["mode"]["description"]
-    assert set(props) == set(before[0]["function"]["parameters"]["properties"]) - {"checks", "experience_id"}
+    assert not {"checks", "experience_id"}.intersection(props) and projected == before
     assert m.filter_tools_schema(schemas, {"ai_capability_management": True}) == before
     assert m.filter_tools_schema(schemas, {"nested_call": True}) == before
     assert schemas == before
-    entry.source = "plugin:custom"
-    assert m.filter_tools_schema(schemas, {"ai_capability_management": False}) == before

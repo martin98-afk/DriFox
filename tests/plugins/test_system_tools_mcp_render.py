@@ -1,10 +1,5 @@
 # -*- coding: utf-8 -*-
-"""test_system_tools_mcp_render — mcp_manage 临时开启成功的名录式渲染单测。
-
-背景：渲染曾把全部工具的完整 Parameters JSON 灌给模型（一台 15 工具的
-服务器可达数万字符）。改为名录式（名 + 一句话描述）后，参数详情由模型
-用 tool_search 的 tool_names 按需查询。
-"""
+"""MCP 服务管理不携带工具名录或优先调用建议。"""
 
 import importlib.util
 import sys
@@ -26,26 +21,24 @@ def _schema(name: str, desc: str, params: dict | None = None) -> dict:
     return {"type": "function", "function": fn}
 
 
-def test_catalog_style_without_parameters():
-    """名录式：名 + 描述一行一个；不再灌完整 Parameters JSON"""
+def test_enable_reports_service_state_only():
     out = m._mcp_render_enabled(
         "browser",
         [
             _schema("mcp__browser__navigate", "打开网页\n第二行不该出现", {"type": "object", "properties": {"url": {}}}),
             _schema("mcp__browser__click", "点击元素"),
+            _schema("mcp__browser__get_status", "检查状态"),
         ],
     )
-    assert "- mcp__browser__navigate：打开网页" in out
-    assert "第二行" not in out, "多行描述只取首行"
-    assert "Parameters" not in out and '"url"' not in out, "参数详情不进名录（按需 tool_search 查）"
+    assert "3 个可用工具" in out and "MCP·browser" in out
+    assert all(term not in out for term in ("mcp__", "打开网页", "点击元素", "检查状态", "优先", "url"))
     assert "tool_search" in out, "必须引导模型去 tool_search 查参数"
     assert 'mcp_manage(action="disable", name="browser")' in out
 
 
-def test_long_description_truncated():
-    out = m._mcp_render_enabled("srv", [_schema("t", "长" * 200)])
-    assert ("长" * 100 + "…") in out
-    assert ("长" * 101) not in out
+def test_status_never_advertises_tool_names():
+    out = m._mcp_render_list([{"name": "demo", "state": "connected", "enabled": True, "tools": ["private"]}])
+    assert "1 个工具" in out and "private" not in out
 
 
 def test_empty_schemas_hint():

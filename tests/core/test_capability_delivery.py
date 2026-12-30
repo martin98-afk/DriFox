@@ -1,4 +1,4 @@
-"""只替换模型传输，覆盖推荐、搜索、中转、执行、流式交付及落库。"""
+"""只替换模型传输，覆盖主动搜索、中转、执行、流式交付及落库。"""
 
 import json
 from copy import deepcopy
@@ -10,11 +10,13 @@ import pytest
 from plugins.conversation_engine.core.conversation.chat_session import ChatSession
 from plugins.tool_runtime.runtime.capability_delivery import DeliveryReview, action_request
 from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.registries.model_adapter_registry import ModelAdapterRegistry
+from plugins.conversation_engine.registries.serializer_registry import SerializerRegistry
 from drifox_zero import sdk
 from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
 from plugins.conversation_engine.session_events import TurnEvents
-from tests.core.test_capability_hint import _ssh, _worker
-from tests.core.test_capability_learning import lab as lab
+from tests.core.tool_discovery_fixtures import _ssh, _worker
+from tests.core.tool_discovery_fixtures import lab as lab
 
 TASK = "查询辰砂仓的实时余量"
 TARGET = "vendor_z81"
@@ -24,15 +26,26 @@ SEARCH = ("tool_search", {"tool_names": [TARGET]})
 
 @pytest.fixture
 def run(lab, monkeypatch, tmp_path, qapp):
+    for cls, module in (
+        (SerializerRegistry, "system-serializers.serializers.openai"),
+        (ModelAdapterRegistry, "system-model-adapters.model_adapters.openai_family"),
+    ):
+        registry = cls()
+        import_module("plugins." + module).register(registry)
+        monkeypatch.setattr(cls, "get_instance", staticmethod(lambda reg=registry: reg))
     lab.ex._workdir = str(tmp_path)
     for i in range(60):
         lab.add(f"aaa_{i}", "查询其他项目")
     lab.add(TARGET, "查询辰砂仓的余量")
     lab.setting.value = False
 
-    def execute(sequence, task=TASK):
+    def execute(sequence, task=TASK, history=None):
         prepared, _ = _worker(lab, task)
         session = ChatSession(messages=prepared.session_messages)
+        session.session_id = "session-A"
+        if history is not None:
+            session.set_messages(deepcopy(history))
+            session.add_user_message(task, _turn_id="next")
         worker = OpenAIChatWorker(
             messages=session.get_context_messages(),
             session_messages=session.get_context_messages(),
@@ -44,11 +57,12 @@ def run(lab, monkeypatch, tmp_path, qapp):
         before = json.dumps(worker.tools)
         assert TARGET not in before
         requests, streamed, errors, final = [], [], [], []
-        last_request = []
+        last_request, cached = [], []
 
         def model(messages, **kwargs):
             requests.append(str(messages))
             last_request[:] = deepcopy(messages)
+            cached[:] = deepcopy(worker._api_messages_cache)
             item = sequence[len(requests) - 1]
             if isinstance(item, str):
                 worker._response_chunks.append(item)
@@ -64,7 +78,6 @@ def run(lab, monkeypatch, tmp_path, qapp):
             return True, False
 
         monkeypatch.setattr(worker, "_make_api_call", model)
-        monkeypatch.setattr(worker, "_serialize_for_api", lambda msgs: SimpleNamespace(messages=list(msgs)))
         monkeypatch.setattr(worker, "_trigger_worker_hook", lambda *a, **kw: None)
         activity = []
         worker.context_activity.connect(activity.append)
@@ -73,7 +86,8 @@ def run(lab, monkeypatch, tmp_path, qapp):
         worker.content_received.connect(streamed.append)
         worker.error_occurred.connect(errors.append)
         worker.run()
-        assert not errors and len(final) == 1
+        assert not errors and len(final) == 1, errors
+        assert "_turn_steering" not in str(requests) and "<internal_context" not in str(requests)
         assert "".join(streamed) == session.messages[-1]["content"] == final[0]
         assert "capability-delivery" not in str(session.messages)
         assert before == json.dumps(worker.tools)
@@ -81,6 +95,7 @@ def run(lab, monkeypatch, tmp_path, qapp):
         return SimpleNamespace(
             requests=requests,
             last_request=last_request,
+            cached=cached,
             history=session.get_context_messages(),
             answer=final[0],
             saved=str(saved),
@@ -92,27 +107,37 @@ def run(lab, monkeypatch, tmp_path, qapp):
 
 
 @pytest.mark.parametrize("management", [True, False])
-def test_hint_ignored_then_recovers_once(lab, run, management):
+def test_only_search_discloses_target_and_only_execute_invokes_it(lab, run, management):
     lab.setting.value = management
-    result = run(["已成功查询错误草稿", SEARCH, EXEC, "实际值"])
-    assert TARGET in result.requests[0]
-    assert all(r.count("capability-delivery") == 1 for r in result.requests[1:])
-    assert "错误草稿" not in result.saved + str(result.requests)
-    assert result.answer == "实际值" and lab.calls == [TARGET]
+    result = run([SEARCH, EXEC, "实际值"])
+    assert TARGET not in result.requests[0] and TARGET in result.requests[1]
+    assert len(result.requests) == 3 and result.answer == "实际值" and lab.calls == [TARGET]
 
 
-def test_original_false_success_reproduction(lab, run):
+def test_no_recommendation_or_retry_for_false_success(lab, run):
     _ssh(lab)
     lab.setting.value = True
-    result = run(["已连接 110"] * 2, "连接下110服务器")
-    assert "ssh_connect" in result.requests[0]
-    assert len(result.requests) == 2 and "已连接 110" not in result.saved
+    result = run(["已连接 110"], "连接下110服务器")
+    assert "ssh_connect" not in result.requests[0] and "已连接 110" not in result.saved
     assert "无法确认" in result.answer and not lab.calls
 
 
 def test_search_alone_is_not_execution(lab, run):
-    result = run([SEARCH, "26", "26"])
-    assert len(result.requests) == 3 and "无法确认" in result.answer and not lab.calls
+    result = run([SEARCH, "26"])
+    assert len(result.requests) == 2 and "无法确认" in result.answer and not lab.calls
+
+
+def test_explicit_ssh_lookup_and_dispatch(lab, run):
+    _ssh(lab)
+    result = run([
+        ("tool_search", {"tool_names": ["ssh_list_connections", "ssh_connect"]}),
+        ("tool_execute", {"tool_name": "ssh_list_connections"}),
+        ("tool_execute", {"tool_name": "ssh_connect", "arguments": {"name": "110"}}),
+        "完成",
+    ], "连接下110服务器")
+    assert "ssh_connect" not in result.requests[0]
+    assert [m["content"] for m in result.history if m["role"] == "tool"][1:] == ["110", "已连接 110"]
+    assert not lab.calls
 
 
 @pytest.fixture
@@ -133,87 +158,12 @@ def test_update_without_handoff_keeps_verified_summary(lab, run, handoff, task):
     assert lab.calls == ["edit", "bash"]
 
 
-def test_handoff_hint_does_not_veto_direct_edit(lab, run, handoff):
+def test_handoff_is_not_preselected_for_direct_edit(lab, run, handoff):
     lab.add("edit", "编辑文件")
     draft = "已更新交接文档的未完成事项，保留了原有进度。"
     result = run([("edit", {}), draft], "请更新交接文档")
-    assert "update_handoff" in result.requests[0]
+    assert "update_handoff" not in result.requests[0]
     assert result.answer == draft and lab.calls == ["edit"]
-
-
-@pytest.mark.parametrize(
-    ("task", "description"),
-    [
-        ("更新 Servo 到最新版本", "查询开发包最新版本号和仓库信息"),
-        ("更新一下当前会话的标题", "创建定时任务，向当前会话发送消息"),
-    ],
-)
-def test_matching_only_the_object_is_not_a_change_request_for_that_tool(lab, run, task, description):
-    lab.add("vendor_alpha", description)
-    lab.add("edit", "编辑文件")
-    result = run([("edit", {}), "已更新。"], task)
-    assert result.answer == "已更新。"
-    assert "vendor_alpha" not in result.requests[0]
-
-
-def test_matching_change_and_object_still_needs_execution(lab, run):
-    lab.add("vendor_alpha", "更新星沙履历")
-    result = run(["已更新星沙履历。"] * 2, "请更新星沙履历")
-    assert "vendor_alpha" in result.requests[0]
-    assert "无法确认" in result.answer and not lab.calls
-
-
-def test_filtered_alternative_cannot_override_successful_direct_tool(lab, run):
-    lab.add("read", "查询星沙履历")
-    lab.add("vendor_alpha", "查询星沙履历")
-    draft = "已查到星沙履历。"
-    result = run([("read", {}), draft], "查询星沙履历")
-    assert "vendor_alpha" in result.requests[0]
-    assert result.answer == draft and lab.calls == ["read"]
-
-
-def test_late_title_suggestion_does_not_invalidate_completed_work(lab):
-    from plugins.tool_runtime.runtime.capability_hint import title_job
-
-    lab.add("vendor_alpha", "查询星沙履历")
-    worker, events = _worker(lab, "更新本地组件")
-    job = title_job(events.sid, worker.session_messages)
-    notes = []
-    events.before_request(worker, notes)
-    assert not notes
-    assert events.review is not None and job is not None
-    events.review.observe([dict(name="edit", tool_call_id="a", success=True)])
-    job(["查询星沙履历"])
-    events.before_request(worker, notes)
-    assert "vendor_alpha" in str(notes)
-    assert not events.review.expected and not events.review.needs_proof(events)
-
-
-@pytest.mark.parametrize("management", [True, False])
-@pytest.mark.parametrize("plan", [(), ("other",), ("other", "next"), ("read", "next"), ("read", "edit", "extra")])
-def test_successful_worker_output_is_independent_of_suggestions(lab, run, monkeypatch, management, plan):
-    from plugins.tool_runtime.runtime import capability_hint
-
-    def wrong_hint(worker, events):
-        events.review.expected = plan
-        return "按需核对候选" if plan else ""
-
-    monkeypatch.setattr(capability_hint, "suggest", wrong_hint)
-    lab.setting.value = management
-    for name in ("read", "edit", "bash"):
-        lab.add(name, "测试工具")
-    draft = "已写入新配置。\n\n- 回读一致\n- 相关测试通过"
-    result = run([("read", {}), ("edit", {}), ("bash", {}), draft], "修改项目配置")
-    assert result.answer == draft and lab.calls == ["read", "edit", "bash"]
-    assert len(result.requests) == 4 and "capability-delivery" not in str(result.requests)
-
-
-def test_partial_recommendation_does_not_override_a_substantive_reply(lab, run):
-    task, (first, _, _) = _chain(lab)
-    summary = "已查到星沙履历。报表还在生成中，暂时没有签收码。"
-    result = run([first, summary], task.split("，只返回")[0])
-    assert result.answer == summary and lab.calls == ["vendor_alpha"]
-    assert len(result.requests) == 2
 
 
 def test_partial_failure_keeps_successful_work_and_reports_the_gap(lab, run):
@@ -231,27 +181,16 @@ def test_later_read_does_not_clear_a_denial_or_expose_private_feedback():
     denied = "Error: Permission denied by user. User feedback: private"
     review.observe([dict(name="edit", tool_call_id="1", success=False, content=denied)])
     review.observe([dict(name="read", tool_call_id="2", success=True)])
-    events = TurnEvents("s")
-    assert review.needs_proof(events)
-    answer = review.check(events, "已经完成")
-    assert "拒绝" in answer and "private" not in answer and not events.steering
-
-
-def test_unresolved_check_preserves_the_summary_without_certifying_success():
-    events = SimpleNamespace(steering=[], _quality_latest=SimpleNamespace(unresolved=True, answers=[]))
-    review = DeliveryReview("t")
-    review.observe([dict(name="edit", tool_call_id="1", success=True)])
-    draft = "已更新配置文件。"
-    assert review.needs_proof(events)
-    answer = review.check(events, draft)
-    assert answer.startswith(draft) and "验收" in answer and not events.steering
+    assert review.needs_proof()
+    answer = review.check("已经完成")
+    assert "拒绝" in answer and "private" not in answer
 
 
 def test_alternate_tool_can_supply_the_requested_field_without_replaying(lab, run):
     lab.reg.get("aaa_1").impl = lambda: sdk.ToolResult(True, content='{"stock_level":42}')
     other = ("tool_execute", {"tool_name": "aaa_1"})
     result = run([other, "42"], TASK + "并返回 JSON 字段 stock_level 的原值")
-    assert TARGET in result.requests[0]
+    assert TARGET not in result.requests[0]
     assert result.answer == "42" and len(result.requests) == 2
 
 
@@ -274,7 +213,7 @@ def test_no_replay_after_failure_or_denial(lab, run, deny):
     result = run([EXEC, "已查询成功"])
     assert len(result.requests) == 2 and "无法确认" in result.answer
     assert lab.calls == ([] if deny else [TARGET])
-    assert (TARGET in result.requests[0]) is not deny
+    assert TARGET not in result.requests[0]
 
 
 @pytest.mark.parametrize("response", ["请提供目标编号", "未执行，权限被拒绝", "需要确认目标吗？"])
@@ -322,87 +261,11 @@ def test_no_cross_turn_or_restricted_review(lab):
         assert events.review is None
 
 
-def test_feedback_uses_failed_permission_results_only():
-    from plugins.tool_runtime.runtime.capability_delivery import tool_feedback
-
-    rejected = {"success": False, "content": "Error: Permission denied by user. User feedback: private"}
-    note = tool_feedback([rejected], None)
-    assert "禁止重试" in note and "private" not in note
-    assert not tool_feedback([{**rejected, "success": True}], None)
-    assert not tool_feedback([{"success": False, "content": "File not found"}], None)
-
-
-def test_answer_needs_observed_value():
-    events = SimpleNamespace(steering=[], _quality_latest=SimpleNamespace(answers=[42], completed=[{}], vectors=[{}]))
-    review = DeliveryReview("t", attempted=True, successful=True)
-    assert review.needs_proof(events)
-    assert review.check(events, "142") is None and review.rewrite
-    assert "未通过" in review.check(events, "142")
-    assert review.check(events, "42") == "42"
-
-
-@pytest.mark.parametrize("second", ["42", EXEC, "142"])
-def test_worker_repairs_public_field_without_replay(lab, run, second):
-    calls = []
-
-    def read():
-        calls.append(True)
-        return sdk.ToolResult(True, content='{"stock_level":42}')
-
-    lab.reg.get(TARGET).impl = read
-    result = run([EXEC, "142", second], TASK + "并返回 JSON 字段 stock_level 的原值")
-    assert len(result.requests) == 3 and calls == [True]
-    assert "142" not in result.saved
-    assert (result.answer == "42") is (second == "42")
-
-
-def test_extension_terms_and_bounded_fallback(lab):
-    lab.add("z_custom", "业务接口")
-    lab.reg.get("z_custom").metadata["discovery_terms"] = ["星环粉末", "spectrometer"]
-    for task in ("请查询星环粉末", "query spectrometer"):
-        worker, events = _worker(lab, task)
-        notes = []
-        events.before_request(worker, notes)
-        assert "z_custom" in str(notes) and len(str(notes)) < 380
-    result = lab.call("tool_search", queries=["spectromter missing"])
-    assert "扩展候选" in result.content and "z_custom" in result.content and "Parameters" not in result.content
-    assert "z_custom" in lab.search("星 环 粉 末")
-    assert "z_custom" not in lab.call("tool_search", tool_names=["spectromter"]).content
-    lab.denied.add("z_custom")
-    assert "z_custom" not in lab.search("星 环 粉 末")
-    assert "z_custom" not in lab.call("tool_search", queries=["spectromter missing"]).content
-
-
-def test_multi_step_hint_requires_both_observations(lab):
-    lab.add("vendor_alpha", "查询星沙履历")
-    lab.add("vendor_beta", "获取松林密度")
-    worker, events = _worker(lab, "查询星沙履历然后获取松林密度")
-    notes = []
-    events.before_request(worker, notes)
-    review = events.review
-    assert review is not None
-    assert "vendor_alpha → vendor_beta" in str(notes)
-    assert review.expected == ("vendor_alpha", "vendor_beta")
-    review.observe([dict(name="vendor_alpha", tool_call_id="a", success=True)])
-    assert review.check(events, "任务完成") is None
-    assert "vendor_beta" in str(events.steering) and "vendor_alpha" not in str(events.steering)
-    review.observe([dict(name="vendor_beta", tool_call_id="b", success=True)])
-    assert not review.needs_proof(events)
-
-
-def test_wrong_raw_answer_gets_one_text_only_correction(lab, run):
-    result = run([EXEC, "错误答复", "sensitive-result"], TASK + "，只回复余量原值")
-    assert result.answer == "sensitive-result"
-    assert "错误答复" not in result.saved
-    assert lab.calls == [TARGET]
-
-
-def test_labelled_raw_answer_explicitly_requests_only_the_value(lab, run):
-    result = run([EXEC, "查询结果为 **sensitive-result**", "sensitive-result"], TASK + "，只返回余量原值")
-    assert result.answer == "sensitive-result" and lab.calls == [TARGET]
-    assert "不要添加标签" in result.requests[-1] and "Markdown" in result.requests[-1]
-    assert "查询结果为" not in result.saved
-    assert result.requests[-1].count("sensitive-result") == 1
+@pytest.mark.parametrize("bad", ["142", "-42", "42.5", "1,42"])
+def test_wrong_public_field_is_rejected_locally(lab, run, bad):
+    lab.reg.get(TARGET).impl = lambda: sdk.ToolResult(True, content='{"stock_level":42}')
+    result = run([EXEC, bad], TASK + "并返回 JSON 字段 stock_level 的原值")
+    assert len(result.requests) == 2 and "未通过" in result.answer
 
 
 def test_uncertain_query_after_permission_denial(lab, run):
@@ -413,13 +276,12 @@ def test_uncertain_query_after_permission_denial(lab, run):
 
 def test_repeated_loss_and_failure_in_same_batch():
     review = DeliveryReview("t", strong=True)
-    events = TurnEvents("s")
     review.observe([dict(name="a", tool_call_id="1", success=True), dict(tool_call_id="2")])
-    assert review.needs_proof(events)
-    assert "无法确认" in review.check(events, "已经完成")
-    assert review.check(events, "权限被拒绝") == "权限被拒绝"
+    assert review.needs_proof()
+    assert "无法确认" in review.check("已经完成")
+    assert review.check("权限被拒绝") == "权限被拒绝"
     review.observe([dict(name="b", tool_call_id="3", success=True)])
-    assert not review.needs_proof(events)
+    assert not review.needs_proof()
 
 
 @pytest.mark.parametrize(
@@ -477,12 +339,14 @@ def test_capability_questions_and_negatives(task):
         "已成功查询。",
     ],
 )
-def test_refusal_before_any_call_gets_one_chance(lab, run, draft):
-    result = run([draft, SEARCH, EXEC, "实际值"], "能帮我查询辰砂仓的实时余量吗？")
-    assert TARGET in result.requests[0] and lab.calls == [TARGET]
-    assert len(result.requests) == 4 and result.answer == "实际值"
-    assert draft not in result.saved
-    assert result.requests[-1].count("capability-delivery") == 1
+def test_refusal_or_false_success_never_triggers_a_retry(lab, run, draft):
+    result = run([draft], "能帮我查询辰砂仓的实时余量吗？")
+    assert TARGET not in result.requests[0] and not lab.calls
+    assert len(result.requests) == 1
+    if draft == "已成功查询。":
+        assert "无法确认" in result.answer
+    else:
+        assert result.answer == draft
 
 
 @pytest.mark.parametrize(
@@ -502,162 +366,6 @@ def test_no_retry_for_real_blockers_or_clarification(run, draft):
     assert run([draft]).answer == draft
 
 
-def test_no_repeated_refusal_loop(lab, run):
-    draft = "无法查询，我没有可用的工具。"
-    result = run([draft, draft])
-    assert len(result.requests) == 2 and not lab.calls
-    assert "无法确认" in result.answer
-    result = run([SEARCH, draft])
-    assert len(result.requests) == 2 and not lab.calls
-
-
-def _chain(lab):
-    lab.add("vendor_alpha", "查询星沙履历")
-    lab.add("vendor_beta", "生成松林报表")
-    lab.add("vendor_gamma", "获取蓝雨签收码")
-    calls = [("tool_execute", {"tool_name": "vendor_" + name}) for name in ("alpha", "beta", "gamma")]
-    return "查询星沙履历，然后生成松林报表，再获取蓝雨签收码，只返回签收码原值。", calls
-
-
-def test_worker_recovers_only_unfinished_steps(lab, run):
-    task, (first, second, third) = _chain(lab)
-    result = run([first, "已全部完成", second, third, "sensitive-result"], task)
-    assert lab.calls == ["vendor_alpha", "vendor_beta", "vendor_gamma"]
-    assert result.answer == "sensitive-result"
-    assert "已全部完成" not in result.saved and result.requests[-1].count("capability-delivery") == 1
-
-
-@pytest.mark.parametrize("bad", ["repeat", "unrelated", "out_of_order", "revoked"])
-def test_worker_recovery_cannot_replay_or_switch_targets(lab, run, bad):
-    task, (first, second, third) = _chain(lab)
-    if bad == "revoked":
-
-        def revoke():
-            lab.calls.append("vendor_alpha")
-            lab.denied.add("vendor_beta")
-            return sdk.ToolResult(True, content="first")
-
-        lab.reg.get("vendor_alpha").impl = revoke
-    invalid = {"repeat": first, "unrelated": EXEC, "out_of_order": third, "revoked": second}[bad]
-    result = run([first, "已全部完成", invalid, "任务完成"], task)
-    assert lab.calls == ["vendor_alpha"] and "无法确认" in result.answer
-
-
-def test_missing_dangerous_step_is_not_replayed(lab, run):
-    task, (first, _, _) = _chain(lab)
-    lab.reg.get("vendor_gamma").danger = "dangerous"
-    result = run([first, "已全部完成"], task)
-    assert len(result.requests) == 2 and lab.calls == ["vendor_alpha"] and "无法确认" in result.answer
-
-
-def test_specialized_tool_precedes_shell_and_excludes_history(lab):
-    lab.add("bash", "调用通用终端执行命令")
-    lab.add("live", "查询辰砂仓的实时余量")
-    lab.add("past", "查询辰砂仓的历史余量")
-    for task, expected, other in [
-        ("我想看看辰砂仓现在还有多少余量", "live", "past"),
-        ("帮我查一下辰砂仓昨天的余量", "past", "live"),
-    ]:
-        worker, events = _worker(lab, task)
-        messages = []
-        events.before_request(worker, messages)
-        assert events.review is not None and events.review.expected == (expected,)
-        assert expected in str(messages) and other not in str(messages)
-        assert "终端" in str(messages) and len(str(messages)) < 380
-        assert not lab.calls
-
-
-@pytest.mark.parametrize(
-    "task", ["帮我查一下库存", "能帮我查询一下库存吗？", "把现在的库存情况给我看一下", "我想看看现在还有多少库存"]
-)
-def test_inventory_uses_specialist_even_across_languages(lab, task):
-    lab.add("update_count", "更新库存")
-    lab.add("lookup_count", "Check live inventory for one warehouse")
-    worker, events = _worker(lab, task)
-    messages = []
-    events.before_request(worker, messages)
-    assert events.review is not None and events.review.expected == ("lookup_count",)
-    assert "update_count" not in str(messages)
-    assert "lookup_count" in lab.call("tool_search", queries=["库存"]).content
-
-
-def test_ordered_steps_include_visible_direct_tool_and_skip_output_request(lab):
-    task, _ = _chain(lab)
-    worker, events = _worker(lab, task)
-    worker.tools.append(lab.reg.get("vendor_beta").schema)
-    notes = []
-    events.before_request(worker, notes)
-    assert "常驻项直接用" in str(notes)
-    assert events.review is not None and events.review.expected == ("vendor_alpha", "vendor_beta", "vendor_gamma")
-    events.before_request(worker, notes)
-    assert len(notes) == 1 and len(str(notes)) < 380
-
-
-def test_interjection_updates_recommendation_and_discards_resume(lab):
-    task, _ = _chain(lab)
-    lab.add("new_tool", "查询彩石含量")
-    worker, events = _worker(lab, task)
-    events.before_request(worker, [])
-    assert events.review is not None
-    events.review.resume = True
-    worker._live_session_messages = [
-        *worker.session_messages,
-        {"role": "user", "content": "帮我查一下彩石含量", "_turn_id": "next"},
-    ]
-    notes = []
-    events.before_request(worker, notes)
-    assert "new_tool" in str(notes) and not events.review.resume
-    assert events.review is not None and events.review.expected == ("new_tool",)
-
-
-def test_no_hint_or_steering_for_capability_question(lab):
-    lab.add("query_inventory", "查询库存")
-    for task in (
-        "你能查询库存吗？",
-        "你可以帮我解释如何查询库存吗？",
-        "不要查询库存",
-        "不允许执行，介绍一下查询库存的流程",
-    ):
-        worker, events = _worker(lab, task)
-        messages = []
-        events.before_request(worker, messages)
-        assert not messages and events.review is None
-
-
-def test_resume_search_budget_and_risk_recheck(lab):
-    task, _ = _chain(lab)
-    worker, events = _worker(lab, task)
-    events.before_request(worker, [])
-    review = events.review
-    assert review is not None
-    review.observe([dict(name="vendor_alpha", tool_call_id="a", success=True)])
-    assert review.check(events, "任务完成") is None
-    assert [review.allow_resume("tool_search", lab.reg) for _ in range(4)] == [True, True, True, False]
-    assert review.allow_resume("vendor_beta", lab.reg)
-    lab.reg.get("vendor_beta").danger = "dangerous"
-    assert not review.allow_resume("vendor_beta", lab.reg)
-
-
-def test_followup_does_not_dispatch_parallel_replays(lab, run):
-    task, (first, second, third) = _chain(lab)
-    result = run([first, "已完成", [second, third], second], task)
-    assert lab.calls == ["vendor_alpha"]
-    assert "无法确认" in result.answer and len(result.requests) == 4
-
-
-def test_reloading_tool_invalidates_previous_recovery(lab):
-    task, _ = _chain(lab)
-    worker, events = _worker(lab, task)
-    events.before_request(worker, [])
-    review = events.review
-    assert review is not None
-    review.observe([dict(name="vendor_alpha", tool_call_id="a", success=True)])
-    lab.reg.unregister("vendor_beta")
-    lab.add("vendor_beta", "查询其他数据")
-    assert "无法确认" in review.check(events, "任务完成")
-    assert not events.steering
-
-
 def test_complete_result_does_not_prompt_another_lookup(lab):
     lab.add("specimen", "获取松林密度")
     for args in ({"tool_names": ["specimen"]}, {"queries": ["松林密度"]}):
@@ -674,11 +382,18 @@ def test_raw_receipt_formatting_requires_no_new_request(lab, run, wrapper):
 @pytest.mark.parametrize("draft", ["**142**", "-42", "42.0", "不是 **42**", "42 或者 43", "`42` 失败"])
 def test_raw_receipt_never_extracts_a_substring(draft):
     review = DeliveryReview("t", raw=True, value="42", attempted=True, successful=True)
-    assert review.check(TurnEvents("s"), draft) != "42"
+    assert review.check(draft) != "42"
+
+@pytest.mark.parametrize("question,reply", [
+    ("列出两个已知的行星", "已知的行星包括金星和火星。"),
+    ("列出三个成功的开源项目", "成功的开源项目包括 Python、Linux 和 Git。"),
+    ("查询一个实时系统的设计思路", "可以将采集和显示分开，避免刷新阻塞。"),
+])
+def test_ordinary_content_is_not_an_execution_claim(lab, run, question, reply):
+    result = run([reply], question)
+    assert result.answer == reply and not lab.calls
 
 
-def test_recovery_accepts_formatting_only_around_verified_final_value(lab, run):
-    task, (first, second, third) = _chain(lab)
-    result = run([first, "任务完成", second, third, "**sensitive-result**"], task)
-    assert lab.calls == ["vendor_alpha", "vendor_beta", "vendor_gamma"]
-    assert result.answer == "sensitive-result" and len(result.requests) == 5
+def test_search_can_answer_a_catalog_question(lab, run):
+    result = run([SEARCH, "当前可用的是库存查询工具。"], "列出当前可用的库存工具")
+    assert result.answer == "当前可用的是库存查询工具。" and not lab.calls

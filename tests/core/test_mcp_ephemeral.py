@@ -657,7 +657,7 @@ def test_recovery_with_loopback_mcp_sdk(patch_pm, monkeypatch):
         monkeypatch.setattr(search, "_tool_api", lambda kind: api)
         manage = module._mcp_manage_impl
         listed = manage(ctx, action="list").content
-        assert "demo" in listed and "连接后列出工具" in listed and "0 个工具" not in listed
+        assert "demo" in listed and "连接后可查工具" in listed and "0 个工具" not in listed
         assert mgr.get_discovery_status()[0]["name"] == "demo"
         offline = search._search_impl(ctx, mode="list")
         assert offline.success and "demo" in offline.content and "enable" in offline.content
@@ -665,7 +665,7 @@ def test_recovery_with_loopback_mcp_sdk(patch_pm, monkeypatch):
         module.__drifox_demand__.expire(float("inf"))
         enabled = manage(ctx, action="enable", name="demo")
         assert enabled.success, enabled.error
-        assert "mcp__demo__ping" in enabled.content
+        assert "mcp__demo__ping" not in enabled.content and "tool_search" in enabled.content
         assert methods == ["initialize","initialize","notifications/initialized","tools/list"]
         assert not mgr.get_tool_schemas() and mgr.ephemeral_names() == {"demo"}
         module.__drifox_demand__.expire(float("inf"))

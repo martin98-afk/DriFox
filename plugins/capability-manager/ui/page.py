@@ -22,7 +22,6 @@ from .importers import (
 
 (
     base_settings,
-    capability_experience,
     capability_management,
     component_items,
     global_card_controller,
@@ -32,12 +31,10 @@ from .importers import (
     plugin_catalog,
     schemas,
     tool_loading,
-    tool_selection,
     tools_registry,
     ui_registry,
 ) = use(
     "service.foundation:settings",
-    "service.tool_runtime:capability_experience",
     "service.tool_runtime:capability_management",
     "service.extension_host:component_items",
     "service.qt_frontend:global_card_controller",
@@ -47,7 +44,6 @@ from .importers import (
     "service.extension_host:ui_catalog",
     "service.tool_runtime:schemas",
     "service.tool_runtime:tool_loading",
-    "service.tool_runtime:tool_selection",
     "service.tool_runtime:registry",
     "service.qt_frontend:registry",
 )
@@ -87,7 +83,6 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
                 "skills": self._skill_detail,
                 "import": self._import_payload,
                 "hook_form": self._hook_form,
-                "learning": capability_experience.records,
             },
             file_providers={"skills": self._skill_file},
         )
@@ -184,18 +179,8 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
     def write_value(self, key, raw):
         if key == "ai_capability_management":
             if raw in ("true", "false"):
-
-
                 capability_management.set_management_enabled(self.cfg, raw == "true")
                 self._reload.start()
-        elif key in ("tool_selection", "tool_selection_model"):
-            from drifox_zero.sdk import MODES
-
-            if key == "tool_selection" and raw in MODES:
-                self.cfg.set(self.cfg.tool_selection, raw, save=True)
-            elif key == "tool_selection_model" and (raw == "" or raw in tool_selection.model_choices(self.cfg)):
-                self.cfg.set(self.cfg.tool_selection_model, raw, save=True)
-            self._reload.start()
         elif key == "tool_loading":
             if raw in ("true", "false"):
                 self.cfg.set(self.cfg.tool_loading, "auto" if raw == "true" else "full", save=True)
@@ -609,9 +594,6 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
             loading = {
                 "mode": self.cfg.tool_loading.value,
                 "ready": can_defer(names),
-                "selection": self.cfg.tool_selection.value,
-                "selectorModel": self.cfg.tool_selection_model.value,
-                "selectorModels": tool_selection.model_choices(self.cfg),
                 "managed": bool(self.cfg.ai_capability_management.value),
                 "managerAvailable": self._component_switches().is_item_enabled(
                     "capability-manager", "tools", "manage_capabilities"

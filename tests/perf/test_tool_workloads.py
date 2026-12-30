@@ -11,8 +11,7 @@ import pytest
 from plugins.assistant_hub.tools import tool_search_tools as search
 from plugins.tool_runtime.toolkit import compact_tool_schemas
 from plugins.tool_runtime.toolkit.registry import ToolRegistry
-from tests.core.test_capability_learning import lab as lab
-from tests.core.test_tool_selection import setup as selection_lab
+from tests.core.tool_discovery_fixtures import lab as lab
 from tests.plugins.test_local_ptc import invoke, worker as worker
 
 pytestmark = pytest.mark.perf
@@ -82,12 +81,11 @@ def test_sparse_search(tmp_path):
         measure("grep " + pattern, find, [f"{i:03}.py" for i in range(0, 256, 64)])
 
 
-def test_two_step_discovery(selection_lab):
-    """选择模型使用本地响应。若发现页缺参数，将两份定义合并在一次查询里取回。"""
+def test_two_step_discovery(lab):
+    """若发现页缺参数，将两份定义合并在一次查询里取回。"""
     from drifox_zero.sdk import ToolResult
 
-    state = selection_lab
-    state.events.selection.task = "查询销售额，然后生成销售报告"
+    state = lab
     state.add("sales_total", "查询销售额", lambda tool_ctx: ToolResult(True, content="173"))
     state.add("sales_report", "生成销售报告", lambda tool_ctx, amount: ToolResult(True, content=f"合计 {amount}"))
     state.reg.get("sales_report").schema["function"]["parameters"] = {
@@ -95,7 +93,6 @@ def test_two_step_discovery(selection_lab):
         "properties": {"amount": {"type": "string"}},
         "required": ["amount"],
     }
-    state.responses = ['{"pick":[1,2]}']
     page = state.search("查询销售额", "生成销售报告", top_k=2)
     names = re.findall(r"\[工具\] (\w+)", page)
     assert names == ["sales_total", "sales_report"]
@@ -116,4 +113,4 @@ def test_two_step_discovery(selection_lab):
         assert result.success
         arguments = {"amount": result.content}
     assert arguments == {"amount": "合计 173"}
-    print(f"tool_search={searches} selector_requests={len(state.inputs)}")
+    print(f"tool_search={searches}")

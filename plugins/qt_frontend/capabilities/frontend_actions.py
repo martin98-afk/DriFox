@@ -61,7 +61,7 @@ _FIELDS = {
         "ui_workbench_visible": "显示工作台",
     },
     "render": {"qt_message_renderer": "Qt 消息渲染"},
-    "tools": {"tool_loading": "工具加载方式", "tool_selection": "工具选择方式"},
+    "tools": {"tool_loading": "工具加载方式"},
 }
 
 

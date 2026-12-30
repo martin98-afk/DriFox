@@ -110,12 +110,12 @@ def run_repeated_tools(monkeypatch, paths, *, limit=8, changing=False):
     return executed, requests, saved[-1], errors, answers
 
 
-def test_stall_redirects_without_replaying_or_persisting_hints(monkeypatch):
+def test_stall_is_blocked_without_replaying_or_persisting_hints(monkeypatch):
     executed, requests, saved, errors, answers = run_repeated_tools(monkeypatch, ["a"] * 9 + ["b"])
     assert not errors and answers == ["done"]
     assert executed == ["a"] * 8 + ["b"]
-    for n in (3, 5, 8):
-        assert requests[n][-1].get("_turn_steering") and 'source="loop-policy"' in requests[n][-1]["content"]
+    assert all(r[-1]["role"] == "tool" for r in requests[1:])
+    assert "_turn_steering" not in str(requests) and "loop-policy" not in str(requests)
     assert not any(m.get("_turn_steering") for m in saved)
     results = [m for m in saved if m["role"] == "tool"]
     assert [m["tool_call_id"] for m in results] == [f"call_{i}" for i in range(10)]

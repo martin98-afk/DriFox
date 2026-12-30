@@ -91,21 +91,6 @@ def test_older_search_hits(history, count):
     assert len(hits) == 1 and hits[0]["message_index"] == count - 1
 
 
-def test_authorized_plugin_overview(monkeypatch):
-    from plugins.tool_runtime.toolkit.capability_overview import overview
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
-
-    registry = ToolRegistry()
-    monkeypatch.setattr(ToolRegistry, "_instance", registry)
-    tools = [{"name": f"tool_{i}", "description": f"读取文件 {i} 的内容"} for i in range(5000)]
-    with registry.notify_batch():
-        for i, fn in enumerate(tools):
-            registry.register(fn["name"], {}, source="plugin:bench", danger="safe", group=f"操作组{i % 10}")
-    summary = _measure("overview 5000 grouped", lambda: overview(tools, (), ()))
-    assert all(f"操作组{i}" in summary for i in range(10))
-    registry.clear()
-    assert "读取文件的内容" in _measure("overview 5000 descriptions", lambda: overview(tools, (), ()))
-
 
 @pytest.mark.parametrize("count", [20, 160])
 def test_repeated_search_candidates(history, count):

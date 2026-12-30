@@ -3,7 +3,6 @@
 import hashlib
 import json
 import re
-from collections import deque
 from concurrent.futures import Future
 
 from loguru import logger
@@ -43,49 +42,7 @@ def manual_override(cfg, kind, name):
     cfg.set(cfg.ai_capability_state, state, save=True)
 
 
-def record_use(executor, session_id, tool, args, success):
-    """每个执行器只留最近 128 次结果。仅保存会话、能力名及成功标记。"""
-    if not session_id or (tool in _DIRECT and tool != "skill") or tool == "manage_skill":
-        return
-    kind, name = ("skill", args.get("name")) if tool == "skill" else ("tool", tool)
-    if not isinstance(name, str) or not name or len(name) > 160:
-        return
-    history = vars(executor).setdefault("_capability_history", deque(maxlen=128))
-    history.append((session_id, kind, name, bool(success)))
-
-
-def _review(cfg, state, denied, session_id, executor):
-    history = getattr(executor, "_capability_history", None)
-    pins = {"tool": pinned_names(cfg), "skill": set(cfg.llm_enabled_skills.value or [])}
-    counts = {}
-    for sid, kind, name, ok in history.copy() if history and session_id else ():
-        key = f"{kind}:{name}"
-        if sid != session_id or name in denied or (kind == "skill" and "skill" in denied) or state.get(key) == "manual":
-            continue
-        if ok is None:
-            # 只统计最近一次实际收藏变更以后的证据。
-            counts.pop(key, None)
-            continue
-        row = counts.setdefault(key, {"kind": kind, "name": name, "success": 0, "failed": 0})
-        row["success" if ok else "failed"] += 1
-    from .capability_quality import disputed_for_review
-
-    disputed = disputed_for_review(executor, session_id)
-    suggestions = []
-    for key, row in counts.items():
-        pinned = row["name"] in pins[row["kind"]]
-        if pinned and state.get(key) == "pinned" and row["failed"] >= 2 and row["failed"] > row["success"]:
-            suggestions.append({**row, "consider": "unpin"})
-        elif not pinned and key not in disputed and row["success"] >= 2 and not row["failed"]:
-            suggestions.append({**row, "consider": "pin"})
-    suggestions.sort(key=lambda r: r["success"] + r["failed"], reverse=True)
-    return json.dumps(
-        {"建议": suggestions[:5], "说明": "仅本会话近期结果。按需选一项改进，在后续真实任务验证，无新证据就停止。"},
-        ensure_ascii=False,
-    )
-
-
-def manage(request, *, denied=(), session_id="", executor=None):
+def manage(request, *, denied=()):
     from ..dependencies import extensions_host
 
     result = Future()
@@ -94,7 +51,7 @@ def manage(request, *, denied=(), session_id="", executor=None):
         if not result.set_running_or_notify_cancel():
             return
         try:
-            content = _apply(base_settings(), request, denied, session_id, executor)
+            content = _apply(base_settings(), request, denied)
             result.set_result(ToolResult(True, content=content))
         except ValueError as exc:
             result.set_result(ToolResult(False, error=str(exc)))
@@ -108,13 +65,11 @@ def manage(request, *, denied=(), session_id="", executor=None):
     return result.result()
 
 
-def _apply(cfg, req, denied, session_id="", executor=None):
+def _apply(cfg, req, denied):
     if cfg.ai_capability_management.value is not True or "manage_capabilities" in denied:
         raise ValueError("AI 接管未授权。请尊重用户当前设置。")
     action, kind, name = (str(req.get(k) or "").strip() for k in ("action", "kind", "name"))
     state = dict(cfg.ai_capability_state.value or {})
-    if action == "review":
-        return _review(cfg, state, denied, session_id, executor)
     if action == "list":
         page = req.get("page", 1)
         if not isinstance(page, int) or page < 1:
@@ -169,7 +124,7 @@ def _apply(cfg, req, denied, session_id="", executor=None):
     elif kind == "tool" and action in ("enable", "disable"):
         message = _toggle_tool(cfg, state, name, action == "enable")
     elif kind in ("tool", "skill") and action in ("pin", "unpin"):
-        message = _favorite(cfg, state, kind, name, action == "pin", session_id, executor)
+        message = _favorite(cfg, state, kind, name, action == "pin")
     else:
         raise ValueError("工具和技能用 pin/unpin，工具和钩子用 enable/disable，保存钩子用 save。")
     state["last"] = message
@@ -177,7 +132,7 @@ def _apply(cfg, req, denied, session_id="", executor=None):
     return message
 
 
-def _favorite(cfg, state, kind, name, pin, session_id, executor):
+def _favorite(cfg, state, kind, name, pin):
     from ..toolkit.registry import ToolRegistry
     from ..dependencies import base_resources
 
@@ -213,9 +168,6 @@ def _favorite(cfg, state, kind, name, pin, session_id, executor):
     else:
         raise ValueError("只能移除 AI 自己添加的常用项。")
     cfg.set(item, values, save=True)
-    history = getattr(executor, "_capability_history", None)
-    if history is not None and session_id:
-        history.append((session_id, kind, name, None))
     return f"已将「{name}」{'加入' if pin else '移出'}{label}，新对话生效。"
 
 

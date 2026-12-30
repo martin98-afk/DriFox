@@ -35,11 +35,10 @@ def _backend(host: Any):
 def _manage_capabilities(host: Any, ctx: Any):
     if ctx.plugin != "capability-manager":
         return None
-    from functools import partial
 
     from ..runtime.capability_management import manage
 
-    return partial(manage, executor=host) if host is not None else manage
+    return manage
 
 
 def _lsp(host: Any):

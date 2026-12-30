@@ -87,13 +87,11 @@ def test_session_start_has_no_agent_inventory():
     assert "inject_subagent" not in json.dumps(hooks)
 
 
-def test_large_skill_inventory_and_changes_have_bounded_previews(skills_hook, patch_sdk):
+def test_large_skill_inventory_has_bounded_preview(skills_hook, patch_sdk):
     entries = _skills(*[(f"skill{i}", "d" * 400, True) for i in range(500)])
     patch_sdk(entries, enabled=["skill499"])
     preview = skills_hook.hook("SessionStart", {})
     assert len(preview) < 1900 and "skill499" in preview and "manage_skill" in preview
-    changes = _load("format_tool_changes").hook("PluginChanged", {"diff": {"tools_added": ["tool"] * 5000}})
-    assert len(changes) < 300 and "5000" in changes and "tool_search" in changes
 
 
 def test_skill_and_mcp_paging(patch_sdk, monkeypatch, tmp_path):

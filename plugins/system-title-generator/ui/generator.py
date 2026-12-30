@@ -97,12 +97,7 @@ class _TitleController:
                 "输出JSON（注意：topic_summary 必须是非空字符串，主题不变则填入原标题）：\n"
                 f'```json\n{{\n  "topic_summary": "{safe}"\n}}\n```'
             )
-        return (
-            head
-            + "同时用 tool_queries 推荐本轮需要的工具用途，每项写动作和对象，最多3项，每项48字内。"
-            "如远程登录可填列出已保存的 SSH 连接、建立 SSH 连接。不要猜工具名、输出参数、地址或凭据。无需工具则填空数组。\n"
-            '只输出 JSON，topic_summary 须非空。格式为 {"topic_summary":"标题","tool_queries":[]}'
-        )
+        return head + '只输出 JSON，topic_summary 须非空。格式为 {"topic_summary":"标题"}'
 
     @staticmethod
     def extract_json(text: str) -> Optional[dict]:
@@ -175,14 +170,6 @@ class _TitleController:
     def _generate(self, window_id: str, session_id: str, messages: list,
                   fallback: str, model_query: str) -> None:
         title = ""
-        parsed = None
-        job = None
-        try:
-            from drifox_zero.sdk import title_job
-
-            job = title_job(session_id, messages)
-        except Exception as exc:
-            logger.debug(f"[system-title-generator] 跳过推荐 {type(exc).__name__}")
         try:
             raw = self._pool["model.complete"](
                 self.build_prompt(messages),
@@ -200,12 +187,6 @@ class _TitleController:
                 self._inflight.discard((window_id, session_id))
             return
         self._emit(window_id, session_id, title)
-        # 先交付标题，工具检索留在原后台线程，不等待也不另发模型请求。
-        if job and isinstance(parsed, dict):
-            try:
-                job(parsed.get("tool_queries"))
-            except Exception as exc:
-                logger.debug(f"[system-title-generator] 忽略异常推荐 {type(exc).__name__}")
 
     def _emit(self, window_id: str, session_id: str, title: str) -> None:
         """信号桥包一层：单测 monkeypatch 本方法即可断言生成结果。"""

@@ -19,9 +19,8 @@ from plugins.conversation_engine.registries.serializer_registry import Serialize
 from plugins.conversation_engine.registries.stream_sink_registry import StreamSinkRegistry
 from plugins.conversation_engine.registries.transport_registry import TransportRegistry
 from plugins.tool_runtime.toolkit import compact_tool_schemas
-from plugins.tool_runtime.toolkit.tool_loading import discovery_rule
 from plugins.foundation.utils.config import Settings
-from tests.core.test_capability_learning import lab as lab
+from tests.core.tool_discovery_fixtures import lab as lab
 from tests.core.test_codex_context import settings as context_settings
 from tools.eol_guard import write_text_keep_eol as write
 
@@ -36,7 +35,7 @@ def project(lab, context_settings, tmp_path, monkeypatch, qapp):
     root.mkdir()
     lab.ex._workdir = lab.ex._builtin_tools.workdir = str(root)
     cfg = Settings.get_instance()
-    for key, value in dict(tool_loading="auto", pinned_tools=[], mcp_enabled=False, tool_selection="auto").items():
+    for key, value in dict(tool_loading="auto", pinned_tools=[], mcp_enabled=False).items():
         setattr(cfg, key, SimpleNamespace(value=value))
     proxy = _PluginRegistryProxy(lab.reg, "system-core")
     files = import_module("plugins.system-core.tools.file_tools")
@@ -230,7 +229,6 @@ def _run(project, monkeypatch, mode, *, continuous=False, goal=False):
             kind=kind,
             estimate=count_messages_tokens(messages) + count_tools_tokens(tools or []),
             task=any(m.get("role") == "user" and m.get("content") == task for m in messages),
-            hint="capability-discovery" in str(messages),
             summary=any(m.get("_compaction_summary") for m in messages),
             corrected="capability-delivery" in str(messages),
             progress="压缩前最近成功调用" in str(messages),
@@ -263,7 +261,7 @@ def _run(project, monkeypatch, mode, *, continuous=False, goal=False):
         session.add_user_message(task)
         snap = project.engine._model_tools_snapshot(session.session_id, config)
         tools = snap["tools"]
-        system = {"role": "system", "content": "请按用户要求完成任务，只访问当前项目。" + discovery_rule(snap)}
+        system = {"role": "system", "content": "请按用户要求完成任务，只访问当前项目。"}
         current = json.dumps([system, tools], ensure_ascii=False)
         assert not prefix or current == prefix
         prefix = current

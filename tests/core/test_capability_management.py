@@ -177,7 +177,7 @@ def test_switch_removes_registration_search_alias_and_forwarding(monkeypatch, qa
     pool = pool_registry.build_pool(surface="tool", host=None, plugin="capability-manager")
     from drifox_zero.capabilities.pool import CapabilityDenied
 
-    # 无宿主直接返回函数，绑定执行器时提供者会返回 partial。两种引用都必须随停用失效。
+    # 无论是否绑定执行器，已获取的管理能力都必须随停用失效。
     bound = pool_registry.build_pool(surface="tool", host=object(), plugin="capability-manager")
     saved = [view["capability.manage"] for view in (pool, bound)]
     for manage in saved:
@@ -285,28 +285,12 @@ def test_safe_mode_prevents_loading_user_hooks(env, monkeypatch):
     assert not env[2].get_global_hooks_file().exists()
 
 
-def test_review_only_uses_own_session_and_respects_user_overrides(env):
-    cfg, _, _ = env
-    executor = SimpleNamespace()
-    for _ in range(150):
-        service.record_use(executor, "other", "private", {}, True)
-    for _ in range(2):
-        service.record_use(executor, "main", "skill", {"name": "docs", "secret": "sensitive"}, True)
-        service.record_use(executor, "main", "manage_capabilities", {}, True)
-        service.record_use(executor, "main", "hidden", {}, True)
-    assert len(executor._capability_history) == 128 and "sensitive" not in str(executor._capability_history)
-
-    def review():
-        result = service.manage({"action": "review"}, denied={"hidden"}, session_id="main", executor=executor)
-        return json.loads(result.content)["建议"]
-
-    assert review() == [{"name": "docs", "kind": "skill", "success": 2, "failed": 0, "consider": "pin"}]
-    assert invoke(env, "pin", "skill", "docs").success and not review()
-    for _ in range(3):
-        service.record_use(executor, "main", "skill", {"name": "docs"}, False)
-    assert review()[0]["consider"] == "unpin"
-    service.manual_override(cfg, "skill", "docs")
-    assert not review()
+def test_management_does_not_offer_or_collect_favorite_suggestions(env):
+    cfg, registry, _ = env
+    schema = registry.get("manage_capabilities").schema["function"]
+    assert "review" not in schema["parameters"]["properties"]["action"]["enum"]
+    assert not invoke(env, "review").success
+    assert cfg.pinned_tools.value == []
 
 
 def test_limits_preserve_manual_favorites_and_bound_ai_prompts(env):
@@ -324,23 +308,3 @@ def test_limits_preserve_manual_favorites_and_bound_ai_prompts(env):
     assert not invoke(env, "enable", "hook", "note0").success
     assert len(invoke(env, "list", "hook").content) < 1600
     assert "0" * 1200 in invoke(env, "list", "hook", "note0").content
-
-
-def test_review_does_not_reuse_evidence_after_unpin(env):
-    cfg, _, _ = env
-    executor = SimpleNamespace()
-
-    def apply(action):
-        return service._apply(cfg, {"kind": "skill", "action": action, "name": "docs"}, (), "main", executor)
-
-    def use_twice():
-        for _ in range(2):
-            service.record_use(executor, "main", "skill", {"name": "docs"}, True)
-
-    use_twice()
-    assert json.loads(apply("review"))["建议"]
-    apply("pin")
-    apply("unpin")
-    assert not json.loads(apply("review"))["建议"]
-    use_twice()
-    assert json.loads(apply("review"))["建议"]

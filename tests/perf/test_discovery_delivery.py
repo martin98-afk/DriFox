@@ -10,14 +10,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from plugins.tool_runtime.runtime import capability_hint
 from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 from drifox_zero import sdk
 from plugins.conversation_engine.session_events import TurnEvents
-from plugins.foundation.utils.config import Settings
-from tests.core.test_capability_learning import lab as lab
+from tests.core.tool_discovery_fixtures import lab as lab
 from tests.perf.test_deferred_live import _prepare, send_model as send_model
-from tests.perf.test_tool_selection_live import live_transport as live_transport
 
 pytestmark = pytest.mark.perf
 _CASES = {
@@ -83,22 +80,19 @@ def _catalog(lab, case, *, size=None):
     return names, values, hits
 
 
-def _exercise(case, lab, monkeypatch, tmp_path, send, config, child_usage):
+def _exercise(case, lab, monkeypatch, tmp_path, send):
     lab.ex._workdir = str(tmp_path)
-    if case == "blind":
-        monkeypatch.setattr(capability_hint, "suggest", lambda *_: "")
     names, values, hits = _catalog(lab, case)
     task = _CASES[case]
-    session, prepared, tools, fallback = _prepare(lab, task, "after")
+    session, prepared, tools, fallback = _prepare(lab, task)
     assert not any(name in str(tools) for name in names)
-    Settings.get_instance().tool_selection = SimpleNamespace(value="auto")
     worker = OpenAIChatWorker(
         messages=prepared,
         session_messages=session.get_context_messages(),
         session_id=session.session_id,
         tool_executor=lab.ex,
         tools=tools,
-        llm_config=config or fallback,
+        llm_config=fallback,
     )
     system = prepared[0]["content"]
     prefix = json.dumps(tools, ensure_ascii=False)
@@ -126,8 +120,7 @@ def _exercise(case, lab, monkeypatch, tmp_path, send, config, child_usage):
             text = msg.get("content") or ""
             if msg["role"] == "tool":
                 pending.append({"type": "tool_result", "tool_use_id": msg["tool_call_id"], "content": text})
-            elif msg["role"] == "user" and str(text).startswith("<internal_context"):
-                pending.append({"type": "text", "text": text})
+            assert "_turn_steering" not in msg and "<internal_context" not in str(text)
         cursor = len(messages)
         if pending:
             history.append({"role": "user", "content": pending})
@@ -204,7 +197,7 @@ def _exercise(case, lab, monkeypatch, tmp_path, send, config, child_usage):
     solved = not errors and found and correct and answer == values[-1]
     row = dict(
         case=case,
-        model=config["模型名称"] if config else "control",
+        model=fallback["模型名称"],
         hinted=hinted,
         injected=injected,
         corrected="capability-delivery" in str(history),
@@ -224,23 +217,26 @@ def _exercise(case, lab, monkeypatch, tmp_path, send, config, child_usage):
         peak_chars=max(sizes),
         seconds=round(time.monotonic() - start, 2),
         usage=dict(usage),
-        child_requests=len(child_usage),
-        child_tokens=sum(u["prompt_tokens"] + u["completion_tokens"] for u in child_usage),
     )
     print("AUTONOMY", json.dumps(row), flush=True)
     assert not errors, errors
     assert "capability-delivery" not in str(session.messages)
     assert injected == (case in ("refusal", "partial", "labelled"))
-    assert row["peak_chars"] < 16000 and solved, row
+    assert not hinted and not row["corrected"] and row["peak_chars"] < 16000, row
+    if injected:
+        assert len(drafts) == 1 and not solved
+        assert not hits if case == "refusal" else len(hits) == 1
+    else:
+        assert solved, row
 
 
 @pytest.mark.skipif(os.getenv("DRIFOX_DISCOVERY_LIVE") != "1", reason="需显式开启付费模型评测")
 @pytest.mark.parametrize("case", list(_CASES))
-def test_autonomy_live(case, lab, monkeypatch, tmp_path, qapp, send_model, live_transport):
+def test_autonomy_live(case, lab, monkeypatch, tmp_path, qapp, send_model):
     def send(history, schemas, system, *_):
         return send_model(history, schemas, system)
 
-    _exercise(case, lab, monkeypatch, tmp_path, send, *live_transport)
+    _exercise(case, lab, monkeypatch, tmp_path, send)
 
 
 @pytest.mark.parametrize("case", list(_CASES))
@@ -256,12 +252,12 @@ def test_autonomy_local(case, lab, monkeypatch, tmp_path, qapp):
         )
         return dict(content=[dict(type="tool_use", id=f"req{n}", name=name, input=args)])
 
-    _exercise(case, lab, monkeypatch, tmp_path, send, None, [])
+    _exercise(case, lab, monkeypatch, tmp_path, send)
 
 
-def test_stable_prefix_and_bounded_steering(lab, qapp, tmp_path):
-    """相同任务逐步扩大目录，多次换轮。只测本轮提示成本，不模拟历史压缩。"""
-    from plugins.foundation.infra.token_estimator import count_messages_tokens, count_tools_tokens
+def test_stable_prefix_with_no_injected_context(lab, qapp, tmp_path):
+    """扩大目录并逐轮检查初始前缀和额外消息数。"""
+    from plugins.foundation.infra.token_estimator import count_tools_tokens
     from plugins.tool_runtime.toolkit.tool_loading import fit_tool_budget
 
     lab.ex._workdir = str(tmp_path)
@@ -273,7 +269,7 @@ def test_stable_prefix_and_bounded_steering(lab, qapp, tmp_path):
         with lab.reg.notify_batch():
             for i in range(len(lab.reg.names()) - 2, size):
                 lab.add(f"distractor_{i}", f"查询标本柜 {i} 温度")
-        session, prepared, tools, _ = _prepare(lab, task, "after")
+        session, prepared, tools, _ = _prepare(lab, task)
         tools = fit_tool_budget(tools, {"context_limit": 4096}, set())
         prefix = json.dumps([prepared[0], tools], ensure_ascii=False)
         assert not previous or prefix == previous
@@ -284,19 +280,17 @@ def test_stable_prefix_and_bounded_steering(lab, qapp, tmp_path):
         worker = SimpleNamespace(
             tools=tools, tool_executor=lab.ex, session_messages=[], _append_to_api_cache=lambda messages: None
         )
-        costs = []
+        extra = []
         for turn in range(100):
             worker.session_messages.append({"role": "user", "content": task, "_turn_id": str(turn)})
             context = []
             events.before_request(worker, context)
-            assert events.review.expected == tuple(names) and len(context) == 1
-            assert events.review.check(events, "我无法查询，没有相应的工具。") is None
+            assert events.review and not context
             events.before_request(worker, context)
             events.before_request(worker, context)
-            assert len(context) == 2 and "无法确认" in events.review.check(events, "我无法查询，没有相应的工具。")
-            costs.append(count_messages_tokens(context))
-        assert not lab.calls and max(costs) < 320
+            extra.append(len(context))
+        assert not lab.calls and max(extra) == 0
         assert "internal_context" not in str(worker.session_messages)
         assert json.dumps([prepared[0], worker.tools], ensure_ascii=False) == prefix
         events.emit("finish")
-        print("STEERING", size, len(prefix), count_tools_tokens(tools), max(costs))
+        print("PREFIX", size, len(prefix), count_tools_tokens(tools), max(extra))

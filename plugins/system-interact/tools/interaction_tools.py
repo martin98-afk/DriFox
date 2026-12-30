@@ -293,7 +293,7 @@ _MCP_MANAGE_SCHEMA = {
     "function": {
         "name": "mcp_manage",
         "description": (
-            "MCP 默认 list 查全部状态。已连接用 tool_search。按需服务 enable 获取定义后用 tool_execute，"
+            "MCP 默认 list 查全部状态。已连接用 tool_search。按需服务 enable 后用 tool_search 查定义，再用 tool_execute，"
             "用完必须 disable，不自动超时。已关闭的服务不可启动。"
         ),
         "parameters": {
@@ -348,9 +348,7 @@ def _mcp_render_list(status: list, page=1) -> str:
             state = "待连接"
         # 未连接的按需服务尚无当前工具定义，避免把未知数量误报为零。
         pending = tag == "按需" and not item.get("connected")
-        if pending:
-            tools = []
-        inventory = "连接后列出工具" if pending else f"{len(tools)} 个工具"
+        inventory = "连接后可查工具" if pending else f"{len(tools)} 个工具"
         line = f"- {name}（{tag}·{state}，{inventory}）"
         if tag == "按需" and item.get("state") not in ("failed", "auth_expired", "connecting"):
             line += f" → 可临时开启：action=\"enable\", name=\"{name}\""
@@ -363,77 +361,21 @@ def _mcp_render_list(status: list, page=1) -> str:
         lines.append(line)
         if item.get("state") == "failed" and not item.get("can_recover"):
             lines.append("    请用户在「能力管理 → MCP」中检查此服务，确认修复后再重试。")
-        if tools:
-            lines.append(f"    工具：{', '.join(tools[:5])}" + ("…" if len(tools) > 5 else ""))
     if start + 12 < len(status):
         lines.append(f"下一页 page={page + 1}")
     lines.append("")
-    lines.append(
-        "说明：已列出的工具可直接调用，其余用 tool_search 查询后用 tool_execute 调用。"
-        "「临时开启」的工具需经 tool_execute(tool_name=..., arguments={...}) 中转调用。"
-    )
+    lines.append("用 tool_search 查询工具定义，按需工具用 tool_execute 调用。")
     return "\n".join(lines)
-
-
-def _status_tool(server, schemas):
-    """只从当前目录识别状态查询，不能把任意名字里含 status 的写操作当成探针。"""
-    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", server):
-        return None
-    prefix = f"mcp__{server}__"
-    tools = {s.get("function", {}).get("name"): s for s in schemas}
-    for action in ("get_addon_status", "get_connection_status", "get_status", "get_health", "health_check"):
-        if schema := tools.get(prefix + action):
-            return schema
-    return None
 
 
 def _mcp_render_enabled(name: str, schemas: list) -> str:
-    """临时开启成功 → 只渲染工具名录（名 + 一句话描述），不含参数。
-
-    为什么不渲染完整 schema：一台服务器的全部工具参数动辄数万字符，灌
-    一次就吃掉大块上下文，而模型当轮通常只用一两个工具。参数详情让模型
-    用 tool_search 的 tool_names 按需查（tool_search 的搜索面已含临时
-    开启的服务器），用时才查、查了就调。
-    """
-    if not schemas:
-        return f"MCP 服务器 '{name}' 已临时开启，但未发现任何工具。"
-    lines = [
-        f"MCP 服务器 '{name}' 已临时开启，共 {len(schemas)} 个工具。",
-        "它们的定义**不在**常驻工具列表里，调用须用 tool_execute(tool_name=工具名, arguments=参数对象)。",
-        f"参数详情用 tool_search(tool_names=[\"工具名\"]) 按需查询；用完请 mcp_manage(action=\"disable\", name=\"{name}\") 回收。",
-        "",
-    ]
-    probe = _status_tool(name, schemas)
-    if probe:
-        fn = probe["function"]
-        target = fn["name"]
-        params = fn.get("parameters") or {}
-        fields = params.get("properties") or {}
-        # 部分探针还支持更新及传递用户原文。只展示关闭更新、提示为空的默认调用。
-        read_only_default = (
-            isinstance(fields, dict)
-            and fields.keys() <= {"update", "user_prompt"}
-            and all(isinstance(field, dict) for field in fields.values())
-            and ("update" not in fields or fields["update"].get("default") is False)
-            and ("user_prompt" not in fields or fields["user_prompt"].get("default") == "")
-        )
-        if params.get("type") == "object" and read_only_default and not params.get("required"):
-            route = f'tool_execute(tool_name="{target}", arguments={{}})'
-        else:
-            route = f'tool_search(tool_names=["{target}"]) 查参数，再用 tool_execute 调用'
-        lines.insert(1, f"已连接的是 MCP 服务，目标应用状态未知。涉及应用操作时，优先用 {route} 核实。"
-                        "未连通不等于未安装。若用户要求打开应用，先正常启动再复查。未获授权不要安装、更新或替换插件，勿改持久配置。")
-        schemas = [probe, *(s for s in schemas if s is not probe)]
-    if len(schemas) > 12:
-        lines.append(f"仅列 12 个。用 tool_search(mode='list', group='MCP·{name}') 分页浏览全部。")
-    for schema in schemas[:12]:
-        fn = schema.get("function", {}) or {}
-        desc_lines = (fn.get("description") or "（无描述）").strip().splitlines()
-        desc = desc_lines[0].strip() if desc_lines else "（无描述）"
-        if len(desc) > 100:
-            desc = desc[:100] + "…"
-        lines.append(f"- {fn.get('name', '?')}：{desc}")
-    return "\n".join(lines)
+    """开启只报告连接结果；工具名、描述和参数均由主动查询返回。"""
+    inventory = f"有 {len(schemas)} 个可用工具" if schemas else "未发现任何工具"
+    return (
+        f"MCP 服务器 '{name}' 已临时开启，{inventory}。服务已连接不代表目标应用已就绪。"
+        f'用 tool_search(mode="list", group="MCP·{name}") 查目录，'
+        f'用完请 mcp_manage(action="disable", name="{name}") 回收。'
+    )
 
 
 def _mcp_manage_impl(tool_ctx, **kwargs):

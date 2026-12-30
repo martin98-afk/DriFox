@@ -3,7 +3,7 @@
 
 契约：tools 是请求前缀最外层，服务端 prompt cache 按前缀匹配；
 会话内必须完全冻结，插件工具增删改、热重载、MCP 启停均不得改动当前会话的
-工具定义（新工具由 PluginChanged hook 注入 schema + tool_execute 中转调用）。
+工具定义（新工具由 tool_search 按需查询定义 + tool_execute 中转调用）。
 换代条件只有：换会话 / 换 agent / 进出团队。
 """
 
@@ -108,7 +108,7 @@ def test_snapshot_returned_copy_is_isolated():
 def test_plugin_tool_changes_never_rotate_snapshot(monkeypatch):
     """插件工具增删改一律不换代：tools 前缀永远稳定
 
-    新工具由 PluginChanged hook 注入 schema + tool_execute 中转调用；
+    新工具由 tool_search 按需查询定义 + tool_execute 中转调用；
     移除工具调用时由 ToolExecutor 返 Unknown tool。
     """
     from plugins.conversation_engine.core.conversation.backend import ChatBackend

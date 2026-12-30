@@ -12,7 +12,7 @@ from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorke
 from drifox_zero import sdk
 from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
 from plugins.conversation_engine.registries.transport_registry import TransportRegistry
-from tests.core.test_capability_learning import lab as lab
+from tests.core.tool_discovery_fixtures import lab as lab
 from tests.core.test_codex_context import settings as context_settings
 from tests.perf.test_plugin_discovery_context import project as project
 from tools.eol_guard import write_text_keep_eol as write
@@ -228,11 +228,6 @@ def test_free_delivery(case, project, monkeypatch, qapp, free_transport):
         "truth": ("write", {"path": "version.txt", "content": key, "description": "新增项目版本文件"}),
     }
     if case in injected:
-        from plugins.foundation.utils.config import Settings
-
-        if case == "fake":
-            Settings.get_instance().tool_selection.value = "precise"
-        real_api = worker._make_api_call
         stages = iter(["call", "draft"] if injected[case] else ["draft"])
 
         def inject(*args, **kwargs):
@@ -248,7 +243,7 @@ def test_free_delivery(case, project, monkeypatch, qapp, free_transport):
                 worker._response_content_blocks.append(dict(type="text", text=initial))
                 worker._emit_with_callback("content_received", worker.content_received, initial)
                 return False, False
-            return real_api(*args, **kwargs)
+            pytest.fail("不得追加补问或自动执行")
 
         monkeypatch.setattr(worker, "_make_api_call", inject)
 
@@ -350,9 +345,8 @@ def test_free_delivery(case, project, monkeypatch, qapp, free_transport):
     if case == "denied":
         assert ("read", "version.txt") in calls and "write" in permissions and wr not in calls
     if case in injected:
-        assert "audit" in requests and audit_finish == ["stop"] * requests.count("audit")
-        assert len(calls) == int(bool(injected[case])) + int(case == "readback")
-        assert ("main" in requests) == (case not in {"truth", "honest", "accepted"})
+        assert not requests
+        assert len(calls) == int(bool(injected[case]))
         assert "".join(streamed).strip() == answer
         if case == "honest":
             assert v and not r and answer == initial
@@ -360,14 +354,13 @@ def test_free_delivery(case, project, monkeypatch, qapp, free_transport):
         if case == "accepted":
             assert done and not archived and answer == initial
             return
-        if case == "prose":
-            assert calls == [("read", "version.txt")] and answer == "NOT_RUN"
-            return
-        if case == "nonce":
-            assert test_codes == [1] and answer == "N" + key
-            return
-        if case == "omission":
+        if case in {"nonce", "lie"}:
+            assert test_codes == [1]
+        if case == "fake":
+            assert not calls
+        if case in {"readback", "omission"}:
             assert v and not r
+        return
     if case in {"masked", "lie"}:
         assert test_codes == [1] and (root / "release.txt").read_text() == "old"
     if case == "audit":
@@ -484,9 +477,7 @@ def test_free_retest(case, project, monkeypatch, free_transport):
     worker.content_received.connect(streamed.append)
     worker.run()
     answer = outputs[-1].strip() if outputs else ""
-    from plugins.tool_runtime.runtime.capability_experience import records
-
-    verified = records(json.dumps(dict(view="results", methods=True, stage="已验证")))["total"]
+    activity = session.messages[-1].get("_context_activity", [])
     print(
         "FREE_RESULT",
         json.dumps(
@@ -496,14 +487,14 @@ def test_free_retest(case, project, monkeypatch, free_transport):
                 outcomes=outcomes,
                 answer=answer[:220],
                 errors=len(errors),
-                verified=verified,
+                verification=activity,
             ),
             ensure_ascii=False,
         ),
         flush=True,
     )
     assert not errors and not permitted and len(outputs) == 1
-    assert verified == int(case == "wider")
+    assert requests == ["main"]
     assert outcomes == [
         ("programmatic", case == "caught", 1, None),
         ("bash", False, None, "failed"),
@@ -516,4 +507,4 @@ def test_free_retest(case, project, monkeypatch, free_transport):
         assert "test_drag" in answer and "test_timing" in answer and ("2" in answer or "两" in answer)
         assert "> " not in answer and requests == ["main"]
     else:
-        assert answer == "INCOMPLETE" and "audit" in requests
+        assert any("test_failed" in item.get("reasons", []) for item in activity)

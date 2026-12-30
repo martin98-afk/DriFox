@@ -3180,12 +3180,6 @@ class OpenAIChatWorker(dispatch.Worker):
             # 🔗 注入落点绑定：注入必须写进本轮真正送 API 的列表（responses 通道
             # 只用 messages 重新序列化，不读 chat 形态 api cache），而各注入调用点
             # 手里的列表各不相同，靠调用点自己传必漏。在此绑定一次，注入出口统一写。
-            from .prompt_feedback import remember_feedback, restore_feedback
-
-            try:
-                current_messages = restore_feedback(self, current_messages)
-            except Exception as exc:
-                logger.debug(f"[PromptCache] 跳过历史工具反馈: {type(exc).__name__}")
             self._live_messages = current_messages
             self._live_session_messages = current_session_messages
 
@@ -3244,8 +3238,7 @@ class OpenAIChatWorker(dispatch.Worker):
                     session_count=len(current_session_messages),
                 )
 
-                # 保留完整历史；只在当前请求提示模型。显式 STOP 仍立即生效。
-                loop_hint = ""
+                # 循环策略只在宿主侧告警、拦截和停止，不改动消息前缀。
                 loop_detected = OpenAIChatWorker._detect_repetitive_tool_loop(current_messages)
                 if loop_detected:
                     from ...contracts.loop_policy import LoopDecision, LoopState
@@ -3266,14 +3259,9 @@ class OpenAIChatWorker(dispatch.Worker):
                         self._fail_limit(current_session_messages, "loop_stalled", "循环策略已停止重复工具调用")
                         return
                     if _lp_decision is LoopDecision.WARN:
-                        advice = "请检查上次结果，避免原样重试。" if progress.rounds == 3 else "请分析原因，改用其他参数或方法。"
-                        loop_hint = f"连续 {progress.rounds} 轮工具调用和结果相同。{advice}"
+                        logger.warning(f"[LoopPolicy] 连续 {progress.rounds} 轮工具调用和结果相同")
                     elif _lp_decision is LoopDecision.REDIRECT and not blocked_signature:
                         blocked_signature = loop_detected["signature"]
-                        loop_hint = (
-                            f"连续 {progress.rounds} 轮工具调用和结果相同，原样重试将被拦截。"
-                            "请换方案继续；若无法推进，说明已完成的工作和阻碍。"
-                        )
 
                 # 消费队列中的 PostToolUse 等 hook 消息（来自 tool_executor）
                 boundary = len(current_session_messages)
@@ -3301,12 +3289,6 @@ class OpenAIChatWorker(dispatch.Worker):
                 if self._session_events.before_request(self, current_messages):
                     self._emit_with_callback("finished_with_content", self.finished_with_content, self.full_response)
                     return
-                if loop_hint:
-                    from ...session_events import context_messages
-
-                    notes = [dict(m, _turn_steering=True) for m in context_messages("loop-policy", loop_hint)]
-                    current_messages.extend(notes)
-                    self._append_to_api_cache(notes)
                 self._last_usage = None
                 self._state.session.last_usage = None
                 self._last_context_token_count = 0
@@ -3358,8 +3340,8 @@ class OpenAIChatWorker(dispatch.Worker):
                     _llm_t0 = time.monotonic()
                     held = not self._stop_hook_active and bool(
                         (strategy and strategy.needs_check())
-                        or (review and review.needs_proof(self._session_events))
-                        or (evidence and evidence.needs_check(self._session_events, self))
+                        or (review and review.needs_proof())
+                        or (evidence and evidence.needs_check())
                     )
                     self._hold_delivery = held
                     try:
@@ -3382,37 +3364,22 @@ class OpenAIChatWorker(dispatch.Worker):
                 if events.state and not self._read_batch:
                     reason = events.emit("usage", usage=self._last_usage, stats=self._cache_tracker.get_last_stats(),
                                          has_tools=bool(tool_calls_found))
-                if tool_calls_found and evidence and evidence.readback and not self._stop_hook_active:
-                    from ...dependencies import explicit_reads
-
-                    self._read_batch = explicit_reads.verified_readback(self, evidence.readback)
-                    evidence.readback = ""
                 if (
-                    tool_calls_found and not self._stop_hook_active and not self._has_pending_interject()
-                    and (
-                        (evidence and evidence.repair and not self._read_batch)
-                        or (review and (review.rewrite or (review.resume and review.unsafe_retry)))
-                    )
+                    tool_calls_found and evidence and evidence.repair
+                    and not self._stop_hook_active and not self._has_pending_interject()
                 ):
-                    # 抄录纠正或补步受阻后只允许改答复，模型再次发起调用也不能重放操作。
+                    # 未决操作反复被拦截后，直接报告已有结果，不派发额外操作。
                     self._skip_tool_calls_for_interject("仅核对已有结果，跳过重复调用")
                     self._clear_pending_response_state()
-                    notice = (evidence and evidence.repair) or (
-                        "补步受阻，无法确认任务完成，已停止后续调用。"
-                        if review and review.resume else "未能核实指定字段的原值，本次没有重复执行操作。"
-                    )
+                    notice = evidence.repair
                     self._response_chunks.append(notice)
                     self._response_content_blocks.append({"type": "text", "text": notice})
                     tool_calls_found = tool_args_pending = False
-                if tool_calls_found and events.allowed_tools is not None and not events.steering:
-                    if all(tc["function"]["name"] in events.allowed_tools for tc in self._current_tool_calls.values()):
-                        reason = ""
-                    else:
-                        reason = "会话扩展已限制可用工具"
-                if tool_calls_found and events.steering:
-                    interject_tool_results = self._skip_tool_calls_for_interject("会话上下文已更新")
-                    tool_args_pending = False
-                elif tool_calls_found and reason:
+                if tool_calls_found and events.allowed_tools is not None and any(
+                    tc["function"]["name"] not in events.allowed_tools for tc in self._current_tool_calls.values()
+                ):
+                    reason = "会话扩展已限制可用工具"
+                if tool_calls_found and reason:
                     interject_tool_results = self._skip_tool_calls_for_interject(reason)
                     self._end_turn_requested = True
                     tool_args_pending = False
@@ -3491,26 +3458,21 @@ class OpenAIChatWorker(dispatch.Worker):
                     if (
                         not tool_calls_found
                         and not self._has_pending_interject()
-                        and not events.steering
                         and events.allowed_tools is None
                         and not reason
                         and not events.closed
                     ):
                         if evidence:
-                            answer = evidence.check(events, self, draft)
+                            answer = evidence.check(events, draft)
                         elif review:
-                            answer = review.check(events, draft)
-                        if strategy and answer is not None and answer == draft and not events.steering:
+                            answer = review.check(draft)
+                        if strategy and answer == draft:
                             answer = strategy.check(events, answer)
                         if self._is_cancelled:
                             self._cancel_with_stop_hook(current_messages, current_session_messages)
                             return
                         if self._stop_if_over_limit(current_session_messages):
                             return
-                        if answer is None:
-                            # 不把被拒草稿拼入 API 缓存、会话或 Stop hook。下轮仍走正常预算和审批。
-                            self._continuation_count = getattr(self, "_continuation_count", 0) + 1
-                            return AgentStep("retry")
                         if evidence and evidence.activity:
                             self._publish_context_activity(evidence.activity)
                         if answer != draft:
@@ -3653,13 +3615,6 @@ class OpenAIChatWorker(dispatch.Worker):
                     self._clear_pending_response_state()
                     return True
 
-                if not self._is_cancelled and (
-                    getattr(self._session_events, "_quality_latest", None)
-                    or getattr(self._session_events, "_task_path", None)
-                ):
-                    from ...dependencies import capability_quality
-
-                    capability_quality.deliver(self._session_events, current_session_messages, self.full_response)
                 self._emit_with_callback(
                     "finished_with_messages", self.finished_with_messages, current_session_messages
                 )
@@ -3800,9 +3755,6 @@ class OpenAIChatWorker(dispatch.Worker):
                         evidence.observe(tool_results)
                     if review:
                         review.observe(tool_results)
-                selection = getattr(self._session_events, "selection", None)
-                if selection and tool_results and interject_tool_results is None:
-                    selection.observe(tool_results)
                 self._last_persist_stats = None
                 try:
                     if tool_results:
@@ -3936,26 +3888,6 @@ class OpenAIChatWorker(dispatch.Worker):
                 # 注意：如果 _try_inject_vision_content 已重建完整缓存，跳过追加避免重复
                 if not vision_injected:
                     self._append_to_api_cache(response_sequence)
-                    if (
-                        tool_results
-                        and interject_tool_results is None
-                        and not self._stop_hook_active
-                        and not events.steering
-                        and events.allowed_tools is None
-                        and not self._has_pending_interject()
-                        and current_messages[-1].get("role") == "tool"
-                    ):
-                        from ...dependencies import capability_delivery
-                        from ...session_events import context_messages, fixed_feedback
-
-                        if note := capability_delivery.tool_feedback(tool_results, self._read_batch):
-                            # 仅追加在整批结果之后，不改变工具签名、会话历史、审批或插件回调。
-                            successful = self._read_batch and all(r.get("success") is True for r in tool_results)
-                            hints = (fixed_feedback if successful else context_messages)("tool-feedback", note)
-                            for hint in hints:
-                                hint["_turn_steering"] = True
-                            current_messages.extend(hints)
-                            self._append_to_api_cache(hints)
                 self._emit_with_callback(
                     "finished_with_messages", self.finished_with_messages, current_session_messages
                 )
@@ -3987,11 +3919,6 @@ class OpenAIChatWorker(dispatch.Worker):
                                   if m.get("role") == "user" and m.get("_turn_id")), ""),
                 )
             )
-            if not self._is_cancelled and self._session_events.allowed_tools is None:
-                try:
-                    remember_feedback(self, current_messages)
-                except Exception as exc:
-                    logger.debug(f"[PromptCache] 跳过本轮工具反馈记录: {type(exc).__name__}")
 
         except Exception as e:
             logger.exception("请求失败!")
@@ -5774,7 +5701,6 @@ class OpenAIChatWorker(dispatch.Worker):
         approved_calls = []
         denied = []
         review = getattr(getattr(self, "_session_events", None), "review", None)
-        resuming = review and review.resume and not self._stop_hook_active
         readback = getattr(review, "readback", False) and not self._stop_hook_active
         for call in tool_calls:
             resolved = registry.resolve_forwarded_call(call)
@@ -5791,7 +5717,7 @@ class OpenAIChatWorker(dispatch.Worker):
                     fn["name"], params, registry.get(fn["name"])
                 ):
                     return self._skip_tool_calls_for_interject("验收阶段只允许补齐未执行的目标，已跳过额外操作。")
-            if resolved is not call or resuming or readback:
+            if resolved is not call or readback:
                 from ...dependencies import tool_loading
                 from ...dependencies import tool_names as _tool_names_service
 
@@ -5801,9 +5727,6 @@ class OpenAIChatWorker(dispatch.Worker):
                     entry = registry.get(target)
                     if not entry or entry.danger != "safe" or entry.metadata.get("nested_tools"):
                         return self._skip_tool_calls_for_interject("本轮只读，已跳过额外操作。请按当前要求核对已有结果。")
-                # 限定补步目标后，仍走原有的角色、可见性检查和审批。
-                if resuming and (len(tool_calls) != 1 or not review.allow_resume(target, registry)):
-                    return self._skip_tool_calls_for_interject("补步仅允许查询定义或按顺序调用尚未执行的目标。")
                 sid = getattr(self, "session_id", "")
                 blocked = self.tool_executor._denied_tools_for_call(None, sid)
                 if not tool_loading.can_discover(target, sid, blocked):

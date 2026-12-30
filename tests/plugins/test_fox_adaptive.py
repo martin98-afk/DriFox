@@ -68,7 +68,7 @@ def test_non_action_cannot_trigger_repair(text):
     s = start()
     assert not s.begin(task(text), eligible=True)
     assert not s.needs_check()
-    assert s.check(NS(steering=[]), "已完成") == "已完成"
+    assert s.check(NS(), "已完成") == "已完成"
     assert not s.audit.corrected
 
 
@@ -157,7 +157,7 @@ def test_unchanged_literal_does_not_invalidate_real_verified_edit(tmp_path):
     assert not s.audit.gaps()
     assert not change("noop-after", "x=0", "x=0").success
     assert not s.audit.gaps()
-    assert s.check(NS(steering=[]), "7") == "7"
+    assert s.check(NS(), "7") == "7"
     assert file.read_text() == "x=0\ny=7\n"
     assert not change("invalid", "", "y=3").success
     assert "write" in s.audit.gaps()
@@ -229,12 +229,12 @@ def test_deterministic_failure_is_corrected_without_replaying_edit():
 def test_acceptance_rejects_stale_tests_then_uses_fresh_receipt():
     s = start()
     s.begin(task("修改 sample.py 并运行测试。"), eligible=False)
-    events = NS(steering=[])
+    events = NS()
     passed = ToolResult(True, data={"exit_code": 0, "test_summary": "passed"})
     s.capture("old", "bash", {"command": "pytest"}, passed)
     s.capture("write", "edit", {"path": "sample.py"}, ToolResult(True, data={"write_verified": True}))
-    assert s.needs_check() and s.check(events, "测试全部通过") is None
-    assert events.steering and "test" in s.audit.gaps()
+    assert s.needs_check() and "尚未核实" in s.check(events, "测试全部通过")
+    assert not hasattr(events, "steering") and "test" in s.audit.gaps()
     s.capture("new", "bash", {"command": "pytest"}, passed)
     assert s.check(events, "测试全部通过") == "测试全部通过"
     assert not s.audit.gaps()
@@ -248,20 +248,18 @@ def test_failed_attempt_does_not_veto_detailed_summary(draft):
     s.capture("edit", "edit", {"path": "layout.py"}, ToolResult(True, data={"write_verified": True}))
     passed = ToolResult(True, data={"exit_code": 0, "test_summary": "passed"})
     s.capture("new", "bash", {"command": "pytest -k sidebar --show-capture=no"}, passed)
-    events = NS(steering=[])
+    events = NS()
     assert s.check(events, draft) == draft
-    assert not events.steering and not s.audit.corrected
+    assert not hasattr(events, "steering") and not s.audit.corrected
     assert s.audit.gaps() == ["test"]  # 保留未结清的回执，不能当作学习成功。
-    assert s.check(events, "测试全部通过。") is None
-    assert "未确认复测通过" in str(events.steering)
+    assert "未确认复测通过" in s.check(events, "测试全部通过。")
     assert s.check(events, draft) == draft
 
 
 def test_unverified_answer_is_not_published_or_retried_forever():
     s = start()
     s.begin(task("修改 sample.py 并运行测试。"), eligible=False)
-    events = NS(steering=[])
-    assert s.check(events, "已完成") is None
+    events = NS()
     assert "尚未核实" in (s.check(events, "已完成") or "")
     assert s.check(events, "尚未执行测试") == "尚未执行测试"
     s.invalidate()
@@ -448,7 +446,7 @@ def test_repair_cannot_replay_effects_or_run_arbitrary_commands():
     s = start()
     s.begin(task("修改 sample.py 并运行测试。"), eligible=False)
     s.capture("ok", "edit", {"path": "sample.py"}, ToolResult(True, data={"write_verified": True}))
-    assert s.check(NS(steering=[]), "已完成") is None
+    assert "尚未核实" in s.check(NS(), "已完成")
     entry = NS(source="plugin:system-core", metadata={"_plugin_root_kind": "system"}, danger="safe")
     assert s.correction_allowed("read", {"path": "sample.py"}, entry)
     assert not s.correction_allowed("write", {"path": "sample.py"}, entry)
@@ -496,9 +494,9 @@ def _run_delivery(monkeypatch, task_text, replies):
 
 
 def test_worker_rejects_unverified_claim_before_delivery(monkeypatch):
-    seen, delivered, _ = _run_delivery(monkeypatch, "修改 items.py 并运行测试。", ["已完成", "尚未运行测试"])
-    assert len(seen) == 2 and any("runtime-check" in t for t in seen[-1])
-    assert delivered == ["尚未运行测试"]
+    seen, delivered, _ = _run_delivery(monkeypatch, "修改 items.py 并运行测试。", ["已完成"])
+    assert len(seen) == 1 and "runtime-check" not in str(seen)
+    assert len(delivered) == 1 and "尚未核实" in delivered[0]
 
 
 def test_worker_preserves_summary_and_stores_failed_attempt_separately(monkeypatch):
@@ -510,8 +508,7 @@ def test_worker_preserves_summary_and_stores_failed_attempt_separately(monkeypat
 
     def with_receipts(strategy, worker, **kwargs):
         begin(strategy, worker, **kwargs)
-        evidence = worker._session_events.evidence = TurnEvidence(task_text)
-        worker._session_events.selection = None
+        evidence = worker._session_events.evidence = TurnEvidence()
         entry = NS(source="plugin:system-core", name="bash")
         for cid, ok in [("red", False), ("green", True)]:
             args = {"command": "pytest -k sidebar" + (" --show-capture=no" if ok else "")}
