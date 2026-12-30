@@ -95,12 +95,12 @@ class _ScrollMotion(QObject):
             self.release()
             return True
 
-        limit = min(88, height * 0.15)
+        limit = min(48, height * 0.10)
         if limit < 1:
             return False
         current = abs(self._goal if self._idle.isActive() else self._offset)
         distance = limit * current / max(0.01, limit - current)
-        distance += 0.55 * abs(delta) * (1 if precise else 40 / 120)
+        distance += 0.32 * abs(delta) * (1 if precise else 40 / 120)
         goal = (1 if delta > 0 else -1) * limit * distance / (limit + distance)
         if precise and not inertia:
             self._frame.stop()

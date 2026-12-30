@@ -87,6 +87,64 @@ def test_pull_resistance_reverse_and_inertia(area, qtbot):
     assert body.y() < base
 
 
+def test_bottom_bounce_distance_is_reduced(area, qtbot):
+    install_fast_wheel(area)
+    body, bar = area.widget(), area.verticalScrollBar()
+    height = area.viewport().height()
+    bar.setValue(bar.maximum())
+    base = body.y()
+    limit = min(48, height * 0.1)
+    offsets = []
+    for _ in range(6):
+        wheel(area.viewport(), -40)
+        offsets.append(base - body.y())
+    assert 0 < offsets[0] < offsets[2] < offsets[-1]
+    assert offsets[-1] - offsets[-2] < offsets[1] - offsets[0]
+    assert offsets[-1] < limit
+    assert bar.value() == bar.maximum()
+    wheel(area.viewport(), 0, Qt.ScrollEnd)
+    qtbot.waitUntil(lambda: body.y() == base, timeout=600)
+
+
+def test_tall_view_bottom_bounce_cap_and_notch(qtbot, monkeypatch):
+    from plugins.qt_frontend.utils.scroll_elasticity import ScrollElasticity
+
+    monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: True))
+    area = QScrollArea()
+    qtbot.addWidget(area)
+    body = QWidget()
+    body.setFixedSize(200, 1500)
+    area.setWidget(body)
+    area.resize(320, 600)
+    area.show()
+    bar = area.verticalScrollBar()
+    qtbot.waitUntil(lambda: bar.maximum() > 0)
+    install_fast_wheel(area)
+    bar.setValue(bar.maximum())
+    base = body.y()
+    wheel(area.viewport(), -40)
+    motion = area._drifox_fast_wheel_filter._elastic
+    assert 5 < base - body.y() < 12
+    motion.release()
+    qtbot.waitUntil(lambda: motion._offset == 0.0, timeout=600)
+    base = body.y()
+    motion.pull(Qt.NoScrollPhase, -120, False, area.viewport().height())
+    qtbot.wait(75)
+    notch_offset = base - body.y()
+    assert 6 < notch_offset < 13
+    motion.release()
+    qtbot.waitUntil(lambda: motion._offset == 0.0, timeout=600)
+    assert body.y() == base
+
+    # 即使连续猛推，拉伸也不会越过新上限。
+    for _ in range(15):
+        wheel(area.viewport(), -120)
+        qtbot.wait(15)
+    assert 36 < base - body.y() <= 48
+    wheel(area.viewport(), 0, Qt.ScrollEnd, mouse=False)
+    qtbot.waitUntil(lambda: body.y() == base, timeout=600)
+
+
 def test_notch_over_bar_and_programmatic_change(area, qtbot):
     bar, body = area.verticalScrollBar(), area.widget()
     bar.setValue(bar.maximum())
