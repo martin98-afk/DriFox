@@ -232,7 +232,15 @@ def test_initial_run_respects_quota_and_complex_cards(scene_data, monkeypatch):
     chat._is_lazy_render_page_active = lambda: True
     chat._effective_max_rendered_cards = lambda: 5
     chat._message_batch = [[{"role": role, "content": "问题或答复"}] for role in ["user", "assistant"] * 20]
-    assert initial_run(chat) == 10
+    from plugins.qt_frontend.widgets import history_prefetch
+
+    with monkeypatch.context() as platform:
+        platform.setattr(history_prefetch, "sys", SimpleNamespace(platform="darwin"))
+        assert initial_run(chat) == 10
+        platform.setattr(history_prefetch, "sys", SimpleNamespace(platform="win32"))
+        assert initial_run(chat) == 8
+        platform.setitem(chat._message_batch[-1][0], "content", "长段落" * 100)
+        assert not initial_run(chat)
     chat._message_batch[-7][0]["tool_calls"] = [{}]
     assert initial_run(chat) == 6
     chat._message_batch[-2][0]["_image_attachments"] = ["图"]
@@ -279,3 +287,40 @@ def test_angle_wheel_and_invalidation(scene_data, monkeypatch):
     scene.eventFilter(data.body, QEvent(QEvent.Hide))
     scene.restore()
     assert not scene.active
+
+
+def test_windows_prefetch_waits_for_nearby_pages_and_yields_to_input(scene_data, monkeypatch):
+    from plugins.qt_frontend.widgets import history_prefetch
+
+    pending = []
+    monkeypatch.setattr(history_prefetch, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(history_prefetch, "QTimer", SimpleNamespace(singleShot=lambda ms, f: pending.append(f)))
+    chat = scene_data.chat
+    chat.chat_container._servo_paired_surface = True
+    chat._history_drag_full = True
+    chat._is_lazy_render_page_active = chat._is_view_at_bottom = lambda: True
+    chat._has_recent_user_scroll_input = chat._is_jump_in_flight = lambda: False
+    chat._loading_session = chat._is_virtual_recycling = False
+    chat._pending_lazy_cards = []
+    chat._history_first_paint_gate = lambda: SimpleNamespace(is_waiting=False)
+    chat._effective_max_rendered_cards = lambda: 10
+    chat._rendered_card_count = 4
+    chat._message_batch *= 5
+    chat._batch_cards = [None] + [[object()] for _ in range(4)]
+    chat._viewport_batch_range = lambda: (4, 4)
+    chat._batch_fully_rendered = lambda cards: cards is not chat._batch_cards[1]
+    chat._virtual_buffer_batches = lambda: 8
+    restored = []
+    chat._expand_history_at = restored.append
+    chat._is_widget_alive = lambda slot: False
+
+    history_prefetch.seed_history(chat)
+    pending.pop()()
+    assert not restored and len(pending) == 1
+    chat._batch_fully_rendered = lambda cards: True
+    pending.pop()()
+    assert restored == [0]
+    history_prefetch.seed_history(chat)
+    chat._has_recent_user_scroll_input = lambda: True
+    pending.pop()()
+    assert restored == [0] and not pending

@@ -664,6 +664,26 @@ def _make_anchor_window(card_top, card_height, value, maximum=5000, streaming=Fa
     return win, card, bar
 
 
+@pytest.mark.parametrize("frame_budget", [False, True])
+def test_prefetched_history_cannot_schedule_a_late_bottom_scroll(qapp, frame_budget):
+    win, card, _ = _make_anchor_window(card_top=0, card_height=200, value=5000)
+    win._seeding_history = frame_budget
+    win._is_loading_history_batches = False
+    win._scroll_to_bottom = MagicMock()
+    win._scroll_diag = MagicMock()
+    win._is_view_at_bottom = lambda: True
+    card._content_just_loaded = True
+    card.heightChanged.emit(200)
+    win._scroll_to_bottom.assert_not_called()
+    assert not card._content_just_loaded
+
+    # 同一窗口随后收到真正的新消息，仍可正常跟随。
+    del win._seeding_history
+    card._content_just_loaded = True
+    card.heightChanged.emit(200)
+    win._scroll_to_bottom.assert_called_once()
+
+
 def test_settled_height_resumes_quota_without_rebuilding_neighbors(qapp):
     win, card, _ = _make_anchor_window(card_top=0, card_height=1200, value=300, away=True)
     win._quota_waiting_for_height = True

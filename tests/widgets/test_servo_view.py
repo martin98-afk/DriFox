@@ -26,7 +26,9 @@ from plugins.qt_frontend.widgets.servo_view import (
 @pytest.mark.parametrize("platform", ("darwin", "win32", "linux", "other"))
 def test_local_canvas_transport(platform):
     assert not _canvas_options(platform, "0")
-    assert bool(_canvas_options(platform, None)) == (platform == "darwin")
+    assert bool(_canvas_options(platform, None)) == (platform in ("darwin", "win32"))
+    if platform == "win32":
+        assert _canvas_options(platform, None) == {"canvas": True, "native_rows": False}
     options = _canvas_options(platform, "1")
     if platform == "other":
         assert not options

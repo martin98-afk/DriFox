@@ -18,6 +18,7 @@
 
 import os
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -504,3 +505,58 @@ def test_resize_before_document_ready_defers_height():
     _do_resize_check(viewer)
     assert not viewer._height_report_pending
     assert viewer.calls == ["reportHeight();"]
+
+
+def test_wheel_combines_history_above_viewport_without_extending_deadline(harness, qapp, qtbot):
+    h = harness([100] * 6, scroll_to=320)
+    batch = h.batch()
+    above, recycled = h.cards[:2]
+    above.viewer._is_history = recycled.viewer._is_history = True
+    batch.begin_wheel(time.monotonic() + 0.6)
+    deadline = batch._wheel_until
+    batch.submit(above, 140)
+    batch.submit(recycled, 120)
+    batch.discard(recycled)
+    batch.begin_wheel(time.monotonic() + 0.6)
+    batch.submit(above, 170)
+    batch.submit(h.cards[3], 115)
+    h.flush(qapp)
+    assert h.cards[3].emitted == [115]
+    assert batch._wheel_until == deadline
+    assert not above.emitted
+    qtbot.waitUntil(lambda: not batch.active, timeout=1000)
+    assert above.emitted == [170]
+    assert not recycled.emitted
+    assert above._queued_height_batch is None
+
+
+@pytest.mark.parametrize("kind", ["visible", "stream", "toggle"])
+def test_wheel_keeps_interactive_height_updates_on_current_frame(harness, qapp, kind):
+    h = harness([100] * 6, scroll_to=320)
+    batch = h.batch()
+    batch.begin_wheel(time.monotonic() + 0.6)
+    card = h.cards[3 if kind == "visible" else 0]
+    card.viewer._is_history = True
+    card.viewer._streaming = kind == "stream"
+    if kind == "toggle":
+        card.viewer._confirmed_toggle_height = 130
+    batch.submit(card, 130)
+    h.flush(qapp)
+    assert card.emitted == [130]
+    batch.end()
+
+
+def test_wheel_commits_pending_card_when_it_enters_viewport(harness, qapp):
+    h = harness([100] * 6, scroll_to=320)
+    batch = h.batch()
+    above = h.cards[1]
+    above.viewer._is_history = True
+    batch.begin_wheel(time.monotonic() + 0.6)
+    batch.submit(above, 130)
+    h.flush(qapp)
+    assert not above.emitted
+    batch.begin_wheel(time.monotonic() + 0.6)
+    h.scroll_area.verticalScrollBar().setValue(120)
+    h.flush(qapp)
+    assert above.emitted == [130]
+    batch.end()
