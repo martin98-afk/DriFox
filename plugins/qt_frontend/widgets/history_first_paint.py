@@ -320,6 +320,7 @@ class HistoryFirstPaintGate(QObject):
         self._layout_quiet_since = 0.0
         self._visible_stable_samples = 0
         self._settled_bottom_viewport = False
+        self._settled_reading_viewport = False
         self._hint_visible = False
 
     # ── 观测（测试 / 诊断用） ──────────────────────────────
@@ -502,6 +503,8 @@ class HistoryFirstPaintGate(QObject):
         state = self._read_state()
         if state is None:
             self._settled_bottom_viewport = False
+            self._settled_reading_viewport = False
+            self._last_visible_sig = None
             # 几何不可用（窗口未布局/最小化/宿主属性缺失）：只等硬超时
             if elapsed >= MAX_WAIT_MS:
                 self.reveal(stick_bottom=True)
@@ -542,6 +545,9 @@ class HistoryFirstPaintGate(QObject):
         # 两拍均为完整尾屏且屏幕坐标未变，屏外布局可以在既有贴底跟随下继续。
         bottom_ready = bottom_viewport and self._settled_bottom_viewport
         self._settled_bottom_viewport = bottom_viewport
+        reading_viewport = settled and at_reading_position and bool(state.get("settled_reading_viewport"))
+        reading_ready = reading_viewport and self._settled_reading_viewport
+        self._settled_reading_viewport = reading_viewport
         # 冷启动可能用完布局的整个期限。只给带原图交接标记的混排首组单独计启动期。
         # 进入首个可执行文档后开始算排版时间，卡死时总等待仍有界，手动滚动始终优先。
         opening = state.get("opening_pending", False)
@@ -554,7 +560,7 @@ class HistoryFirstPaintGate(QObject):
             # 只允许一次交接。一直没有文档的进程不会获得这段额外等待。
             ready_cap = launch_cap + MAX_WAIT_MS if self._opening_launch else launch_cap
             self._launch_wait_ms = min(elapsed, ready_cap) if opening else 0
-        if settled and visible_stable and (bottom_ready or (not opening and quiet_ms >= hold_ms)):
+        if settled and visible_stable and (bottom_ready or reading_ready or (not opening and quiet_ms >= hold_ms)):
             self.reveal(stick_bottom=not at_reading_position, animate=True)
             return
 

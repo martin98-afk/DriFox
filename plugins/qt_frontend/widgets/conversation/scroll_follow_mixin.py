@@ -904,7 +904,11 @@ class ScrollFollowMixin:
                     with self._programmatic_scroll():
                         bar.setValue(round(_mn + fraction * (_mx - _mn)))
             return
-        if self.__dict__.get("_viewport_reading_anchor"):
+        if self.__dict__.get("_jump_reading_card") is not None:
+            # 卡片 Move 可能先于 Qt 更新滚动上界，那一拍只能贴到旧上界。
+            # rangeChanged 仍在布局提交内，用新范围立即补齐，不能等定时器（绘制可能先到）。
+            self._realign_history_question()
+        elif self.__dict__.get("_viewport_reading_anchor"):
             self._restore_reading_offset()
         else:
             self._follow_landed_bottom()
